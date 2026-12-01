@@ -1,0 +1,4 @@
+(executable
+ (name osmq)
+ (public_name osmq)
+ (libraries cmdliner))

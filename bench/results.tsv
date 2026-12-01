@@ -1,0 +1,5 @@
+date	label	kernel	impl	elements	ns_per_element
+2026-12-01T15:31:08Z	m0	sum_int32	ocaml	10000000	2.9783
+2026-12-01T15:31:08Z	m0	delta_decode_int64	ocaml	10000000	3.5983
+2026-12-01T15:31:08Z	m0	sum_int32	rust	10000000	2.4216
+2026-12-01T15:31:08Z	m0	delta_decode_int64	rust	10000000	1.1450

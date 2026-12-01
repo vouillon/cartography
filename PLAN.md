@@ -1,0 +1,367 @@
+# Implementation plan: columnar engine, OSM pipeline, offline web map
+
+Companion to `Columnar OSM Database & Offline Web Mapping Architecture.md` (the "design note").
+This plan says what to build, in what order, how each step is checked, and where it departs from the design note.
+
+## 1. Starting point
+
+### What the old code (`~/sources/osm`) teaches
+
+| Old code | Verdict | Why |
+| :-- | :-- | :-- |
+| `database/column.ml`, `join.ml`, `projection.ml`, `sorting.ml` | Rewrite | Every column is an untyped stream of 63-bit ints. Joins take four positional columns and return two. Each step names its output file by hand. `osm/highway.ml` is 500 lines of this for what is about six relational statements. |
+| `TODO.txt` wishes: track sortedness and uniqueness, combine filters with streaming instead of materialising, recompute only what changed, size sorts to available memory, readahead | Adopt as requirements | They are exactly the features of a planner with physical properties, pipelined execution and a materialisation cache. |
+| `generic/protobuf.ml`, `osm/parser.ml` | Port | Working PBF decoder, a good OCaml reference implementation. |
+| `osm/multipolygons.ml` (ring stitching, nesting, old-style tags) | Port the algorithm | It becomes the group-aggregate UDF of Stage 2. Its `XXX` notes list the edge cases to test. |
+| `osm/douglas_peucker.ml`, `clipping.ml`, `line_smoothing.ml`, `geometry.ml` (Hilbert) | Port as needed | Small, self-contained. |
+| `osm/contraction.ml`, `routing.ml` | Drop, keep as reference | Classic contraction hierarchies over a dynamic graph, needing about 100 GB for the planet. Replaced by CCH. |
+| `database/rtree.ml` | Rewrite, same idea | Already Hilbert-sorted and filled sequentially through an append stream, with nearest-point search. The new one keeps the principle and changes the node layout (blocked SoA, 4 KB pages) and the build (group-aggregates in the engine). |
+| `osm/linear.ml`, `surfaces.ml`, `category.ml` | Mine for rules | Feature classification, leaf packing and the simplification notes (shared nodes, size-tiered trees) feed M5 and M6b. I only skimmed these, so what is reusable is to be confirmed. |
+| `WebGL/lines.ml`, `polygons.ml` | Reuse the ideas | Line tessellation and polygon shaders are the seed of the new renderer. |
+| `osm/coastline.ml` | Port | Coastlines came from a separate shapefile. The design note forgets them (see §6). |
+
+### This machine
+
+4 cores / 8 threads (i7-1165G7, AVX2 and AVX-512), 30 GB RAM, **22 GB of free disk**.
+OCaml 5.4.0, dune, a pinned `wasm_of_ocaml` dev build, rustc 1.99 with `wasm32-unknown-unknown`, `wasm-opt`, node.
+Not installed: `osmium`, GDAL, `wasm-bindgen`/`wasm-pack`.
+
+Consequences:
+
+- Development datasets are Monaco (tests, seconds) and Île-de-France (benchmarks, about 300 MB of PBF).
+- France (about 5 GB of PBF) needs roughly 20 to 30 GB of scratch space, so it needs disk freed or an external drive.
+- Europe and the planet are a late milestone on rented hardware (32 cores, 128 GB, 2 TB NVMe). Nothing before that milestone may depend on it.
+
+## 2. Principles
+
+1. **The API is the product.** The engine exists because the old one was unreadable. Every milestone that adds an operator also rewrites a piece of OSM pipeline with it, and that code is reviewed for readability.
+2. **Vertical slice first.** A map of Monaco with a route on it, in the browser, before any optimisation. Then widen: bigger data, faster kernels, more features.
+3. **Generic means "the operators OSM needs, with no OSM in them".** The operator set is derived from the pipeline. Non-goals: SQL, a cost-based optimiser, updates and transactions, general hash joins (until something needs one).
+4. **OCaml first, Rust behind a fixed seam.** Each kernel has an OCaml reference implementation. Rust replaces it only after a profile says so, and the OCaml version stays as the differential-test oracle.
+5. **Every stage has an oracle.** Engine operators against naive list implementations (QCheck), geometry against osmium/GDAL, CCH against plain Dijkstra, the renderer against screenshots.
+6. **The design note's numbers are hypotheses.** Each one becomes a benchmark with a recorded result, not a target (see §6).
+
+## 3. Repository layout
+
+```
+osm-ng/
+  engine/          OCaml: generic columnar engine (no OSM knowledge)
+    buffer/        off-heap typed buffers, mmap, arena, memory budget
+    kernels/       OCaml reference kernels + externals to the Rust ones
+    storage/       column files, encodings, row groups, zone maps, catalog
+    plan/          expressions, logical plan, physical properties, planner
+    exec/          push pipelines, operators, domain pool, spill
+  kernels-rs/      Rust crate: hot kernels, C ABI (native staticlib + wasm32)
+  osm/             OCaml: PBF reader, base tables, assembly, tags, tiers
+  spatial/         OCaml: Hilbert keys, packed R-tree build/query, simplify, triangulate
+  routing/         graph extraction (OCaml), CCH build (Rust), chunk writer
+  runtime-rs/      Rust → wasm32: R-tree query, CCH customise/query, decoders
+  web/             browser app: worker, OPFS cache, renderer, UI
+  tools/           CLI (`osmq`): load, run, explain, inspect, export-parquet
+  test/ bench/     oracles, datasets, benchmark harness with recorded results
+```
+
+## 4. The engine
+
+### 4.1 User-facing API
+
+Three ideas remove the low-level feel of the old API:
+
+- **Logical types, not physical widths.** A column is `int`, `float`, `bool`, `string` (dictionary-encoded) or `list of T`. Bit widths, delta encoding and dictionaries are storage decisions the user never writes.
+- **Named, typed columns and composable queries.** A query is a value. Nothing runs until it is written or iterated.
+- **The planner owns sort order and temporaries.** No hand-named intermediate files, no manual "sort, then join, then permute back".
+
+Typing: expressions are statically typed (`int Expr.t`, `string Expr.t`). Table schemas are checked when the plan is built, before any data is read, not by the OCaml type checker. Row-typed schemas through objects or a ppx can come later if the dynamic check proves annoying.
+
+Two sketches serve as readability acceptance tests. The first is way assembly (Stage 1 of the design note), restricted to highways:
+
+```ocaml
+open Engine
+open Osm.Base            (* Way_tags.{way,key,value}, Way_nodes.{way,seq,node}, Nodes.{id,lon,lat} *)
+
+let highways =
+  Q.scan Way_tags.table
+  |> Q.filter E.(Way_tags.key = string "highway")
+  |> Q.select [ Way_tags.way; Way_tags.value |> as_ "category" ]
+
+let highway_nodes =
+  Q.scan Way_nodes.table
+  |> Q.semi_join ~on:[ Way_nodes.way, Way_tags.way ] highways
+
+let located =
+  highway_nodes
+  |> Q.join ~on:[ Way_nodes.node, Nodes.id ] (Q.scan Nodes.table)
+  |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
+
+let ways =
+  located
+  |> Q.group_by [ Way_nodes.way ]
+       [ Agg.list Nodes.lon; Agg.list Nodes.lat
+       ; Agg.first Way_nodes.node |> as_ "first_node"
+       ; Agg.last  Way_nodes.node |> as_ "last_node" ]
+  |> Q.with_column "hilbert"
+       E.(hilbert (list_mid_range Nodes.lon) (list_mid_range Nodes.lat))
+
+let () = Db.materialize db "highway/ways" (ways |> Q.order_by [ col "hilbert" ])
+```
+
+The second is what the old `highway.ml` actually did, routing graph extraction. A vertex is a node used twice or more, or a way endpoint. Ways are cut at vertices:
+
+```ocaml
+let refcount =
+  highway_nodes
+  |> Q.group_by [ Way_nodes.node ] [ Agg.count |> as_ "uses" ]
+
+let marked =
+  highway_nodes
+  |> Q.join ~on:[ Way_nodes.node, Way_nodes.node ] (refcount |> Q.alias "rc")
+  |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
+  |> Q.with_column "is_vertex"
+       E.(col "uses" >= int 2 || is_first_in Way_nodes.way || is_last_in Way_nodes.way)
+  (* segment number within the way: vertices seen so far, this row excluded *)
+  |> Q.with_column "segment"
+       E.(running_sum (to_int (col "is_vertex")) ~within:Way_nodes.way ~exclusive:true)
+
+let edges =
+  marked
+  |> Q.repeat_boundary ~when_:(col "is_vertex") ~bump:(col "segment")
+       (* an interior vertex ends one edge and starts the next *)
+  |> Q.group_by [ Way_nodes.way; col "segment" ]
+       [ Agg.first Way_nodes.node |> as_ "source"
+       ; Agg.last  Way_nodes.node |> as_ "target"
+       ; Agg.list  Way_nodes.node |> as_ "shape" ]
+```
+
+`Q.repeat_boundary` is the one awkward step and its final shape is an open point for M1: it may be better expressed as a generic "split list at flags, sharing the cut element" aggregate.
+
+Column naming rule: a column descriptor is bound to its table, so `Way_nodes.node` is unambiguous. When the same table appears twice in a query (self-joins, super-relations), one side must be given `Q.alias`, and its columns are then referred to as `col "alias.name"`. An ambiguous reference is a plan-time error.
+
+Further API surface:
+
+- `Q.explain` prints the physical plan with the properties of each edge (`sorted_by`, `unique`, `dense`, row estimate).
+- `Agg.udf` receives a group as column slices plus an output builder. Multipolygon assembly, triangulation and simplification use it.
+- `Q.iter_batches` and typed cursors are the escape hatch for imperative code.
+- `Db.materialize` stores a fingerprint of the plan and its inputs, and skips the work when nothing changed. This is the "rules" item of the old TODO.
+
+### 4.2 Operator set (derived from the pipeline)
+
+| Operator | Needed by |
+| :-- | :-- |
+| Scan with projection and zone-map predicate pushdown | everything |
+| Filter, project, computed columns | tag filters, Hilbert keys, bboxes |
+| External sort (radix on fixed-width keys), top-level and per-partition | Hilbert ordering, re-sorting by `(way, seq)` |
+| Merge join: inner, left, semi, anti | WayNodes ⋈ Nodes, RelWays ⋈ Ways, active-way pruning |
+| Lookup join on a dense key (gather with prefetch) | Strategy B of the design note, dense id remapping |
+| Range partition, k-way merge (loser tree) | out-of-core joins and sorts |
+| Sorted group-aggregate with built-in aggregates and UDFs | way assembly, relation assembly, R-tree levels |
+| List columns (offsets + child), `unnest` | geometries, tag lists, way node lists |
+| Distinct, union of sorted inputs, `row_number` | used-node sets, dense ids |
+| Ordered window expressions within a group: running sum, first/last flags, lag | cutting ways at junctions, ring-closing vertex removal |
+| Sink: column files, R-tree, chunk files | all outputs |
+
+### 4.3 Planner
+
+Rule-based. Each plan edge carries `sorted_by`, `unique`, `dense(key)` and `partitioned_by`. The rules:
+
+- Both inputs sorted on the key: merge join, no sort.
+- Build side keyed by a dense integer and fitting the memory budget (per partition if needed): lookup join.
+- Otherwise: sort the unsorted side, then merge join.
+- A requested order already implied by the properties is elided.
+- Filters and projections are pushed to scans. Adjacent non-breaking operators fuse into one pipeline.
+
+Sortedness of base tables is recorded by the loader and verified while writing, never assumed (see §6 on PBF order).
+
+### 4.4 Execution
+
+- **Batches** of 4,096 rows over off-heap buffers, with selection vectors for filters.
+- **Push-based pipelines**, broken only at sort, partition and join-build.
+- **Parallelism** over OCaml 5 domains with a fixed pool. Work units are row groups, so ordered pipelines keep their order by reassembling chunks by index.
+- **Memory budget** given at start-up. Sort and partition spill to scratch files when over budget.
+- **I/O** with `pread`/`pwrite` and explicit readahead for sequential scans, `mmap` for random access to finished tables.
+
+### 4.5 Storage
+
+One directory per table, one file per column, a manifest with schema, row count, sort order and plan fingerprint.
+Row groups of 65,536 rows, each with min/max zone maps. Encodings per row group: plain, delta + bit-packing, dictionary, run-length, with optional zstd on top.
+This is deliberately not Parquet: page-aligned, mmap-friendly layouts matter more than interchange. `osmq export-parquet` (Rust, `arrow`/`parquet` crates) exists for inspection with DuckDB, which also serves as an oracle for query results.
+
+### 4.6 The OCaml/Rust seam
+
+- All column data lives in `Bigarray`s (off the OCaml heap, never moved by the GC).
+- A kernel is a function over raw pointers and lengths: `(src ptrs, len, selection, dst ptrs) -> count`. The same signature is implemented in OCaml and in Rust.
+- Batch-sized kernels (microseconds) are `[@@noalloc]` externals with unboxed arguments.
+- Long kernels (sorting a run, decoding a PBF blob, building a CCH) release the runtime lock, so they do not delay stop-the-world sections of other domains.
+- `kernels-rs` builds as a static library linked by dune, and the subset needed in the browser also builds for `wasm32`.
+- Expected first candidates for Rust, to be confirmed by profiles: radix sort and partition, bit-packing codecs, merge and gather joins, PBF blob inflate and varint decode, Hilbert keys.
+
+## 5. Milestones
+
+Each milestone ends with something that runs, a test oracle, and recorded benchmark numbers.
+
+### M0. Skeleton and oracles (small)
+
+- dune workspace, Rust crate wired into the build, CI script, `osmq` stub.
+- Install `osmium-tool` and GDAL. Fetch Monaco and Île-de-France extracts.
+- Benchmark harness that appends results to a versioned file.
+
+Exit: `dune build && dune test` runs an OCaml test calling one Rust kernel.
+
+### M1. Engine core, in memory (large)
+
+- Buffers, batches, logical types, expressions, schema checking.
+- Only the operators M2 and M3 use, in OCaml reference form: scan, filter, project, in-memory sort, merge join, sorted group-aggregate with UDFs, list columns, distinct.
+- Planner limited to property tracking and sort elision, with `explain`.
+- Column files with plain and delta/bit-packed encodings.
+
+M1 is deliberately not the whole of §4. Window expressions arrive with M7, pushdown and the lookup join with M4. The API is then shaped by pipeline code as it is written, and each addition is driven by a query that needs it.
+
+Exit: QCheck differential tests of every operator against a naive list-of-rows implementation. The way assembly sketch above runs on synthetic tables.
+
+### M2. PBF to base tables (medium)
+
+- Port the PBF reader. Blobs decoded in parallel across domains, output order preserved.
+- Base tables: `nodes`, `node_tags`, `ways`, `way_nodes`, `way_tags`, `relations`, `rel_members`, `rel_tags`, plus the string dictionary.
+- Check the `Sort.Type_then_ID` header feature and verify order while writing. Unsorted input takes a sort path.
+
+The normalised base layer is kept on disk (as the old `base/` was). Every derived product is then a query over it, and nothing downstream re-parses PBF.
+
+Exit: row counts and checksums of ids, coordinates and tags match `osmium` output for Monaco and Île-de-France.
+
+### M3. Geometry assembly (large)
+
+- Stage 1: way assembly as the query of §4.1, on Strategy A (sort-merge), since generic operators give it for free.
+- Stage 2: relation assembly. Port ring stitching, winding, nesting and old-style tag lifting as an `Agg.udf`. One pass of super-relation expansion.
+- Point features: tagged nodes (about 300 million on the planet: POIs, place names, peaks) as their own table, filtered by tag relevance.
+- Dangling references through left joins and a per-feature completeness flag.
+- Polygon-or-line decision from tags (the old `surfaces.ml` and `category.ml` likely hold the rules; to be confirmed).
+- Coastlines: import the prebuilt land/water polygons from osmdata.openstreetmap.de, as the old code did. Assembling coastlines ourselves is deferred.
+
+Exit: feature counts, total line length and total polygon area within tolerance of `ogr2ogr`/`osmium export` on both extracts. A list of the multipolygons that differ, each explained.
+
+### M4. Out-of-core and parallel execution (large)
+
+- External radix sort, range partitioning, loser-tree merge, spill under a memory budget.
+- Domain pool and row-group parallelism.
+- Lookup join on dense keys (Strategy B as a generic operator). Benchmark A against B.
+- First Rust kernels, chosen from profiles.
+
+Exit: Île-de-France end to end under a 2 GB budget with identical output to the in-memory run. France once disk is available. Scaling curve from 1 to 8 threads recorded.
+
+### M5. Spatial layout and index (medium)
+
+- Hilbert keys, Hilbert-ordered feature tables (points, lines, polygons), feature bboxes.
+- Static packed R-tree builder as a chain of group-aggregates, with the blocked 4 KB node layout.
+- Size tiers for oversized features. Shattering of long lines and huge polygons on a coarse grid.
+- Tag model: promoted dictionary columns for the top keys, CSR for the long tail. Tag bundles only if measurements justify them.
+- Query API: bbox, k-nearest, point-in-polygon. A SIMD node scan in Rust.
+
+Exit: bbox and k-NN results equal to brute force on random queries. Measured index size and query latencies replace the design note's table.
+
+### M6a. First pixels (small, can start right after M3)
+
+- One uncompressed file for Monaco: Hilbert-ordered lines and polygons, a handful of hard-coded style classes, polygons triangulated at build time.
+- A page that loads the whole file and draws it with WebGL2, with pan and zoom.
+
+No tiers, no chunks, no R-tree on the client, no worker. Its purpose is to exercise the path from PBF to pixels early and to exercise the `wasm_of_ocaml` plus Rust split of §7 on real code.
+
+Exit: Monaco on screen, recognisable.
+
+### M6b. Scalable map delivery (large)
+
+- Importance tiers 0 to 3 with simplified geometry, compiled style classes (`style_class`, `z_order`, `min_zoom`), build-time triangulation.
+- Chunk files aligned on R-tree subtrees, and a manifest.
+- `runtime-rs` (wasm32): chunk decoding and R-tree query in a worker.
+- Renderer: WebGL2, lines and polygons only, fed by transferable buffers. No labels yet.
+- Static file server with HTTP range requests. No OPFS yet.
+
+Exit: pan and zoom Île-de-France at 60 fps on this laptop, frame times recorded. Screenshot regression tests on fixed views.
+
+### M7. Routing (large)
+
+- Graph extraction as engine queries over the base layer: node reference counts across routable ways, vertices where the count is 2 or more, at way endpoints (otherwise dead ends vanish), and where the node carries a barrier; ways split into edges with length and attributes. This must use `way_nodes`, not assembled geometry (see §6).
+- Profiles (port `profile_car.ml`, `profile_pedestrian.ml`), oneway and access flags, barriers folded onto edges.
+- Oracle: bidirectional Dijkstra in OCaml.
+- CCH in Rust: nested-dissection order by inertial flow, contraction, customisation by triangle relaxation, elimination-tree query, path unpacking. RoutingKit and KIT's `rust_road_router` are the references to read first.
+- Snap-to-road with the R-tree. Route drawn in the M6a or M6b viewer, dragging a waypoint.
+
+Exit: distances equal to Dijkstra on 10,000 random pairs per profile. Customisation and query times measured natively and in wasm.
+
+### M8. Offline application (medium)
+
+- OPFS storage in a worker with `FileSystemSyncAccessHandle`, a small page cache, persistent storage request.
+- Region selection against the manifest, download, atomic swap, content-addressed chunks.
+- CCH split into cell chunks and a separator skeleton, per-cell customisation, partial-download queries.
+- Depends on M6b for chunked map delivery.
+- The `.cchcell` layout of the design note is a starting sketch. Freeze the format only after M7 measurements.
+
+Exit: download a region, go offline (service worker), pan and route. Routes inside downloaded cells equal the full-graph routes.
+
+### M9. Cartography (large, can run in parallel with M7 and M8)
+
+- Text: glyph atlas (SDF), point labels, labels along lines, collision grid in the worker.
+- Label anchors computed at build time. Icons. Road casing and layering by `z_order`.
+- A style definition compiled to style classes at build time.
+
+Exit: a map a person would use for navigation at every zoom level, judged on a fixed set of reference views.
+
+### M10. Planet scale (medium, rented hardware)
+
+- Europe, then planet. Join skew handling for giant relations.
+- Storage profiles: zstd on disk, bit-packed in RAM. Measure the footprint table of the design note.
+- Rust replacements for whatever still dominates profiles.
+
+Exit: planet build completes under a stated memory budget, with measured time, I/O volume and output sizes.
+
+### M11. Later, in rough priority order
+
+Turn restrictions by selective junction expansion. Turn-by-turn guidance and alternatives. Elevation (Copernicus GLO-30 DEM, with bridge and tunnel interpolation). Search (FST plus postings, admin hierarchy by spatial join). Incremental updates with pinned CCH partitions. Own coastline assembly. WebGPU backend.
+
+### Dependencies
+
+```
+M0 → M1 → M2 → M3 → M6a
+                M3 → M5 → M6b → M8, M9
+                M3 → M4 (needed for France and beyond, not for the slice)
+           M2 → M7 (graph extraction needs only base tables; display needs M6a)
+                M4 + M5 + M7 → M10
+```
+
+The shortest path to a routed map in the browser is M0, M1, M2, M3, M6a, M7, on in-memory execution with Monaco. M5 and M6b then make it scale to Île-de-France and beyond.
+
+## 6. Departures from the design note
+
+| Design note | Problem | Plan |
+| :-- | :-- | :-- |
+| Routing topology kept as `first_node_id`/`last_node_id` | Roads cross at interior way nodes. Endpoints alone lose most junctions. They suffice only for ring stitching. | Extract the routing graph from `way_nodes` reference counts before node ids are dropped (M7). |
+| Untagged nodes dropped at ingestion | Barriers, turn restrictions and graph extraction need node identity. | Keep the normalised base layer on disk. Geometry tables are derived from it. |
+| "PBF elements are sorted by id" | A convention, announced by an optional header feature, not a format guarantee. | Check the header, verify while reading, sort if needed (M2). |
+| §7 renders with MapLibre GL JS and MLT in PMTiles. §8 and §9.3 render from LOD R-trees with a custom client. | Two different products. | Decided: custom renderer over LOD R-tree chunks. MapLibre, MLT and PMTiles are out of scope. |
+| Coastlines and sea polygons | Not mentioned. OSM coastlines are not ordinary polygons. | Import prebuilt land polygons first (M3). |
+| Elevation | No data source named. | Copernicus GLO-30, deferred to M11. |
+| Planet in 3 to 4 minutes, about 800 GB of I/O | Implies over 3 GB/s sustained, including inflating 90 GB of PBF. Unverified, and it looks optimistic. | Benchmark. No target until M4 gives real numbers. |
+| Point-in-polygon in 1.5 to 4 µs including a block decompression | Unverified. Decompressing a block may alone cost that much. | Measure in M5. |
+| Engine overhead table (1.3x to 2x of bespoke) | No source. | Strategy A against B in M4 is the measurement. |
+| Tag bundles, relative u16 bboxes, `10^-6` quantisation | Size optimisations with real complexity cost. | Only after the M10 footprint measurement shows what dominates. |
+| `.cchcell` byte layout | Specified before any CCH exists. | Treat as a sketch. Freeze after M7. |
+
+## 7. Decisions
+
+### Settled
+
+- **Renderer: custom**, WebGL2 first, over LOD R-tree chunks. One format serves display, picking and offline sync. Text and label placement are ours to build (M9). No tile pipeline, so §7's MapLibre/MLT/PMTiles material in the design note is dropped, and its §8.1 and §9.3 become the reference.
+- **Client: OCaml through `wasm_of_ocaml` for the application, Rust for kernels.**
+  - OCaml side: UI, renderer orchestration (WebGL calls, scene and style tables, label collision), manifest and download logic, and the format readers shared with the build side.
+  - Rust side (`runtime-rs`, `wasm32-unknown-unknown`, linear memory): chunk decoding, R-tree search, CCH customisation and query, running in a worker.
+  - Interface: a small hand-written C-style export table (pointers and lengths into the Rust memory), no `wasm-bindgen`. The OCaml side sees results as typed arrays wrapped in Bigarrays.
+  - Wrapping is zero-copy: a typed array over the Rust memory or over an OPFS read buffer becomes a Bigarray directly, and can be sliced with `Bigarray.Array1.sub`. So the engine's Bigarray-based readers run unchanged in the browser.
+  - One rule to design around: growing the Rust module's memory detaches every typed-array view on it. Either the Rust side works in arenas preallocated at start-up, or the OCaml side re-creates its views after any call that can allocate.
+  - To decide in M6b: whether the OCaml application also runs in the worker, or only on the main thread with the worker being pure Rust plus a thin JS shim.
+
+### Open
+
+Each has a default the plan assumes, to be revisited when measurements arrive.
+
+1. **Stage 1 join.** Default: Strategy A first, Strategy B added in M4 as the generic dense-key lookup join, then chosen by measurement.
+2. **Schema typing.** Default: typed expressions with plan-time schema checks. Alternative: fully static row types through a ppx.
+3. **Storage format.** Default: own column files with a Parquet exporter for inspection. Alternative: Arrow IPC or Parquet as the native format, which costs control over page alignment and mmap layout.
+4. **Hardware for France and the planet.** France needs about 30 GB of scratch disk on this machine. The planet needs a rented server for M10.

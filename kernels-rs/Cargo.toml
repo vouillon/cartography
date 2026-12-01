@@ -1,0 +1,17 @@
+[package]
+name = "kernels_rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+# Nothing may unwind through a [@@noalloc] external.
+panic = "abort"

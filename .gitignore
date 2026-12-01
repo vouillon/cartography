@@ -1,0 +1,9 @@
+_build/
+target/
+data/
+*.install
+*.swp
+*~
+.merlin
+scratch/
+_build-*/

@@ -1,0 +1,29 @@
+; A manual `cargo build` in the source tree creates target/; keep dune out of it.
+(dirs :standard \ target)
+
+; Cargo's target directory is _build/cargo-target, outside the dune context:
+; dune deletes unknown files inside _build/default, which would make every
+; rebuild a cold one. Dune only sees the copied archive. Dependencies are
+; declared so that editing any .rs file or Cargo.toml reruns the rule.
+
+(rule
+ (targets libkernels_rs.a)
+ (deps
+  Cargo.toml
+  (source_tree src))
+ (action
+  (progn
+   (run
+    cargo
+    build
+    --offline
+    --release
+    --quiet
+    --manifest-path
+    %{dep:Cargo.toml}
+    --target-dir
+    %{workspace_root}/../cargo-target)
+   (run
+    cp
+    %{workspace_root}/../cargo-target/release/libkernels_rs.a
+    %{targets}))))
