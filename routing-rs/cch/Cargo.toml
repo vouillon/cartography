@@ -1,0 +1,12 @@
+[package]
+name = "cch"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "CCH runtime: customisation, elimination-tree query, unpacking (no_std + alloc)"
+
+[lib]
+# rlib for cch-build and tests; cdylib for the wasm32 module.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]

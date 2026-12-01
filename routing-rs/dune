@@ -1,0 +1,3 @@
+; Standalone cargo workspace, not built by dune (yet). Keep dune out of
+; cargo's target directory and the generated fixtures.
+(dirs :standard \ target fixtures)

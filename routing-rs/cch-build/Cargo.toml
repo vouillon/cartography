@@ -1,0 +1,13 @@
+[package]
+name = "cch-build"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "CCH build side: inertial-flow nested dissection, contraction, Dijkstra oracle, CLI"
+
+[dependencies]
+cch = { path = "../cch" }
+
+[[bin]]
+name = "cch"
+path = "src/bin/cch.rs"

@@ -1,0 +1,24 @@
+# Routing core: Customizable Contraction Hierarchies (PLAN.md M7).
+#
+# Two crates:
+#   cch/        runtime: zero dependencies, `no_std` + `alloc`; graph and CCH
+#               file readers/writers over byte slices, customisation, query,
+#               path unpacking, and a provisional C-style export table.
+#               Builds for wasm32-unknown-unknown.
+#   cch-build/  build side: nested-dissection order (inertial flow),
+#               contraction, Dijkstra oracle, test-graph generators, CLI.
+[workspace]
+resolver = "3"
+members = ["cch", "cch-build"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"
+
+# Tests run real graphs; keep checks on but optimise.
+[profile.dev]
+opt-level = 2
+overflow-checks = true
+debug-assertions = true
