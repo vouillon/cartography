@@ -1,0 +1,3 @@
+(library
+ (name osm_pbf)
+ (libraries engine_buffer camlzip))

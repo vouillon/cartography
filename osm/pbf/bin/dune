@@ -1,0 +1,3 @@
+(executable
+ (name pbf_stats)
+ (libraries osm_pbf camlzip unix))

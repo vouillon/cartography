@@ -1,0 +1,47 @@
+; Tests of the PBF reader (osm/pbf). Data files in data/ are optional:
+; tests that need them print SKIP when they are absent. Globs (rather than
+; plain dependencies) let a missing file be an empty dependency set.
+
+(executables
+ (names test_wire test_pbf gen_synthetic)
+ (modules pbf_encoder pbf_gen test_wire test_pbf gen_synthetic)
+ (libraries
+  osm_pbf
+  engine_buffer
+  camlzip
+  qcheck-core
+  qcheck-core.runner))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:test_wire.exe})))
+
+(rule
+ (alias runtest)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run %{exe:test_pbf.exe})))
+
+(rule
+ (targets synthetic.osm.pbf)
+ (action
+  (run %{exe:gen_synthetic.exe} %{targets})))
+
+(rule
+ (alias runtest)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   sh
+   %{dep:run_oracles.sh}
+   %{exe:../../osm/pbf/bin/pbf_stats.exe}
+   %{dep:oracle.py}
+   %{dep:osmium_check.py}
+   %{dep:synthetic.osm.pbf}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))
