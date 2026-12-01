@@ -18,9 +18,17 @@
       when needed and always joins by merge.
 
     Every error in a query (unknown or ambiguous column, type mismatch, ...) raises
-    {!Query_error} with a message naming the column and listing the available ones. *)
+    {!Query_error} with a message naming the column and listing the available ones. Errors
+    in stored data raise {!Storage_error}.
+
+    Tables live in memory ({!Table.build}) or in a database directory ({!Db}); queries are
+    the same over both. *)
 
 exception Query_error of string
+
+exception Storage_error of string
+(** A stored table or database is missing, truncated, corrupted, or does not match its
+    declaration; or data written to a table does not satisfy its declared order. *)
 
 (** Logical types. *)
 module Type : sig
@@ -214,15 +222,20 @@ end
     output is a new column: it is no longer bound to the table of its argument, so refer
     to it with [col "name"].
 
-    Nulls are skipped by {!sum}, {!min}, {!max} and {!list}, which return null when the
-    group has no non-null value ({!list} returns an empty list). {!first} and {!last}
-    return the value of the first or last row, null or not. Rows of a group are seen in
-    the order of the input. *)
+    Nulls are skipped by {!sum}, {!xor}, {!min}, {!max} and {!list}, which return null
+    when the group has no non-null value ({!list} returns an empty list). {!first} and
+    {!last} return the value of the first or last row, null or not. Rows of a group are
+    seen in the order of the input. *)
 module Agg : sig
   val count : int E.t
   (** Number of rows. *)
 
   val sum : int E.t -> int E.t
+  (** Wraps around on overflow, modulo 2{^ 63} (OCaml [int] arithmetic). *)
+
+  val xor : int E.t -> int E.t
+  (** Bitwise exclusive or. *)
+
   val sum_float : float E.t -> float E.t
   val min : 'a E.t -> 'a E.t
   val max : 'a E.t -> 'a E.t
@@ -234,6 +247,41 @@ module Agg : sig
   (** [udf name result_type inputs f]: for each group, [f group out] reads the inputs of
       the group with {!Group.column} and adds exactly one value (possibly null) to [out].
   *)
+end
+
+(** Columns built from off-heap buffers, without going through OCaml lists: the input of
+    {!Table.of_column} for loaders that produce data in bulk.
+
+    The buffers are shared, not copied (except by {!ints_of_int32s}), and must not be
+    modified afterwards. [?validity], when given, has one byte per row, 0 meaning null.
+    @raise Invalid_argument if lengths, codes or offsets are inconsistent. *)
+module Column : sig
+  type 'a t = 'a Engine_core.Column.t
+
+  val length : 'a t -> int
+  val ints : ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> int t
+  val ints_of_int32s : ?validity:Engine_buffer.uint8s -> Engine_buffer.int32s -> int t
+  val floats : ?validity:Engine_buffer.uint8s -> Engine_buffer.float64s -> float t
+
+  val bools : ?validity:Engine_buffer.uint8s -> Engine_buffer.uint8s -> bool t
+  (** A non-zero byte is [true]. *)
+
+  type dictionary
+  (** A table of strings, which string columns index. *)
+
+  val dictionary : string array -> dictionary
+  (** The array may contain duplicates. *)
+
+  val strings :
+    ?validity:Engine_buffer.uint8s -> dictionary -> Engine_buffer.int32s -> string t
+  (** [strings d indices]: row [i] is the string at index [indices.{i}] of the array [d]
+      was made from. Columns made from the same dictionary share it. *)
+
+  val lists : ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> 'a t -> 'a list t
+  (** [lists offsets elements]: row [i] holds elements [offsets.{i}] to
+      [offsets.{i+1} - 1]. *)
+
+  val of_list : 'a Type.t -> 'a list -> 'a t
 end
 
 (** Tables: declarations of named, typed columns, and in-memory data.
@@ -268,6 +316,9 @@ module Table : sig
   val values_opt : 'a E.t -> 'a option list -> values
   (** Same, [None] being null. *)
 
+  val of_column : 'a E.t -> 'a Column.t -> values
+  (** [of_column Nodes.id (Column.ints ids)]. *)
+
   val build : ?sorted_by:Exprs.t -> ?unique:Exprs.t -> def -> values list -> t
   (** A table with one {!values} per declared column. [~sorted_by] declares the row order
       (lexicographic, nulls first) and [~unique] a key; both are verified, and then used
@@ -280,7 +331,8 @@ module Table : sig
   val to_rows : t -> Value.t list list
 
   val to_string : ?max_rows:int -> t -> string
-  (** Aligned text with a header line. *)
+  (** Aligned text with a header line. Of a stored table, only the row groups holding the
+      rows shown are read. *)
 end
 
 (** Physical plans, for inspection. *)
@@ -415,4 +467,109 @@ module Q : sig
   val to_rows : ?batch_size:int -> t -> Value.t list list
   val iter_batches : ?batch_size:int -> (Batch.t -> unit) -> t -> unit
   val iter_rows : ?batch_size:int -> (Row.t -> unit) -> t -> unit
+end
+
+(** Databases: directories of stored tables.
+
+    {[
+    let db = Db.open_ "monaco.db" in
+    let nodes = Db.table db "base/nodes" ~def:Nodes.def in
+    Q.scan nodes |> Q.filter E.(Nodes.lat > int 437_000_000) |> Q.to_rows
+    ]}
+
+    A stored table is a {!Table.t} like any other: scans stream it from disk, one row
+    group (65,536 rows) at a time, through memory mapping. Its declared order and unique
+    keys were verified when it was written and are used by the planner.
+
+    All string columns of a database share one dictionary, so equal strings of different
+    tables of a database have equal integer codes: equality (filters on a constant, join
+    and group_by keys) is decided on codes; only ordering compares bytes.
+
+    Writing is atomic per table: a table appears complete or not at all. A database has
+    one writer at a time (not enforced). *)
+module Db : sig
+  type t
+
+  val create : string -> t
+  (** Opens the database in this directory, creating it if needed.
+      @raise Storage_error if the directory is not empty and not a database. *)
+
+  val open_ : string -> t
+  (** @raise Storage_error if the directory is not a database. *)
+
+  val path : t -> string
+
+  val tables : t -> string list
+  (** Paths of the tables (e.g. ["base/nodes"]), sorted. *)
+
+  val mem : t -> string -> bool
+
+  val table : ?def:Table.def -> t -> string -> Table.t
+  (** [table ~def db path]: the stored table, bound to the declaration [def], whose
+      descriptors can then be used in queries; [def] must declare exactly the stored
+      columns, with the same types (in any order). Without [~def], columns are referred to
+      by name ([col "id"]).
+      @raise Storage_error if the table is missing or corrupted, or does not match [def].
+  *)
+
+  val drop : t -> string -> unit
+
+  val materialize : ?row_group_size:int -> t -> string -> Q.t -> unit
+  (** [materialize db path q] runs the query and streams its output into the table [path]
+      (replacing it if it exists). The table records the order and unique keys the planner
+      knows of the output. Output column names must be distinct. [?row_group_size] is for
+      tests. *)
+
+  (** Streaming writers, for loaders. *)
+  module Writer : sig
+    type db := t
+    type t
+
+    val create :
+      ?sorted_by:Exprs.t ->
+      ?unique:Exprs.t ->
+      ?row_group_size:int ->
+      db ->
+      string ->
+      Table.def ->
+      t
+    (** [create db path def] starts writing the table [path] with the columns of [def].
+        [~sorted_by] and [~unique] declare properties as in {!Table.build}; they are
+        verified as rows are added. *)
+
+    val add : t -> Table.values list -> unit
+    (** Appends rows: one {!Table.values} per column of the declaration, all of the same
+        length, typically {!Table.of_column}.
+        @raise Storage_error
+          if the rows break the declared order or keys (the writer is then aborted). *)
+
+    val add_batch : t -> Batch.t -> unit
+    (** Appends the rows of a query batch, taking each column of the declaration from the
+        batch column of the same name. *)
+
+    val rows : t -> int
+
+    val commit : t -> unit
+    (** Makes the table visible, replacing any previous table of that path. *)
+
+    val abort : t -> unit
+    (** Discards what was written. *)
+  end
+
+  type column_info = { name : string; ty : string; bytes : int }
+
+  type info = {
+    rows : int;
+    row_groups : int;
+    row_group_size : int;
+    columns : column_info list;
+    sorted_by : string list;
+    unique : string list list;
+    bytes : int;  (** Every file of the table. *)
+  }
+
+  val info : t -> string -> info
+
+  val dictionary_info : t -> int * int
+  (** Strings and bytes on disk of the database dictionary. *)
 end

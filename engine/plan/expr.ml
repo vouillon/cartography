@@ -46,6 +46,7 @@ type _ t =
 and _ agg =
   | Count : int agg
   | Sum : int t -> int agg
+  | Xor : int t -> int agg
   | Sum_float : float t -> float agg
   | Min : 'a t -> 'a agg
   | Max : 'a t -> 'a agg
@@ -88,6 +89,7 @@ let rec static_type : type a. a t -> a Type.t option = function
       match a with
       | Count -> Some Type.Int
       | Sum _ -> Some Type.Int
+      | Xor _ -> Some Type.Int
       | Sum_float _ -> Some Type.Float
       | Min e | Max e | First e | Last e -> static_type e
       | List e -> Option.map (fun ty -> Type.List ty) (static_type e)
@@ -138,6 +140,7 @@ let rec describe : type a. a t -> string = function
 and agg_name : type a. a agg -> string = function
   | Count -> "Agg.count"
   | Sum _ -> "Agg.sum"
+  | Xor _ -> "Agg.xor"
   | Sum_float _ -> "Agg.sum_float"
   | Min _ -> "Agg.min"
   | Max _ -> "Agg.max"
@@ -148,7 +151,7 @@ and agg_name : type a. a agg -> string = function
 
 and agg_arg : type a. a agg -> any option = function
   | Count | Udf _ -> None
-  | Sum e -> Some (Any e)
+  | Sum e | Xor e -> Some (Any e)
   | Sum_float e -> Some (Any e)
   | Min e -> Some (Any e)
   | Max e -> Some (Any e)

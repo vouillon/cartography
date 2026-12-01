@@ -1,0 +1,4 @@
+(test
+ (name test_storage)
+ (libraries engine engine_buffer engine_core engine_storage unix qcheck-core
+  qcheck-core.runner))

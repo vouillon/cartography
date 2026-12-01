@@ -1,0 +1,17 @@
+(** Streaming verification of a declared sort order and of unique keys, over the rows of a
+    table as they are written.
+
+    The order is checked between consecutive rows, across chunks. A unique key is checked
+    within each run of rows that agree on the longest prefix of the sort order made of key
+    columns: those runs are adjacent, so only one run's keys are kept in memory. A key not
+    covered by any prefix of the order is checked over the whole table, with all its
+    values in memory. Nulls are equal to each other, as everywhere in the engine. *)
+
+type t
+
+val create :
+  table:string -> names:string array -> sorted_by:int list -> unique:int list list -> t
+
+val add : t -> Column.any array -> unit
+(** The next rows.
+    @raise Storage_error.Error naming the table, the columns and the offending rows. *)

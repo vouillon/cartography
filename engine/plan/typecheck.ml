@@ -104,6 +104,7 @@ let rec agg : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_agg =
       match a with
       | Expr.Count -> Any_agg Count
       | Expr.Sum x -> Any_agg (Sum (check ~context s Type.Int x))
+      | Expr.Xor x -> Any_agg (Xor (check ~context s Type.Int x))
       | Expr.Sum_float x -> Any_agg (Sum_float (check ~context s Type.Float x))
       | Expr.Min x ->
           let (Any r) = expr ~context s x in

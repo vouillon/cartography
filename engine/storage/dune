@@ -1,0 +1,6 @@
+(library
+ (name engine_storage)
+ (modules_without_implementation codec_sig)
+ (flags
+  (:standard -open Engine_core))
+ (libraries engine_buffer engine_core unix))

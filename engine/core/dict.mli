@@ -1,13 +1,25 @@
 (** String dictionaries: the storage of [string] columns.
 
     A dictionary maps each distinct string to a dense code. It only grows, so a code, once
-    given, stays valid. Codes carry no order: comparing two strings for order always
-    compares the strings. Two columns can compare codes for equality only when they share
-    the same dictionary. *)
+    given, stays valid, and no string has two codes. Codes carry no order: comparing two
+    strings for order always compares the strings. Two columns can compare codes for
+    equality only when they share the same dictionary.
+
+    A dictionary may start from a read-only base held in off-heap buffers (typically a
+    memory-mapped file): its strings are then read in place, and the hash index used by
+    {!find} and {!add} is built on first use. Dictionaries are not thread-safe. *)
 
 type t
+type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
 
 val create : unit -> t
+
+val of_buffers : data:chars -> ends:Engine_buffer.int64s -> t
+(** A dictionary whose first strings are
+    [String.sub data ends.{i-1} (ends.{i} - ends.{i-1})] ([ends.{-1}] being 0), followed
+    by those added later. The buffers are shared, not copied, and must not change. A
+    duplicated string raises [Invalid_argument] when the index is built.
+    @raise Invalid_argument if the ends decrease or go past [data]. *)
 
 val add : t -> string -> int
 (** The code of the string, adding it if needed. *)
@@ -17,4 +29,11 @@ val find : t -> string -> int option
 val get : t -> int -> string
 (** @raise Invalid_argument if the code is not in the dictionary. *)
 
+val compare : t -> int -> t -> int -> int
+(** [compare d1 c1 d2 c2] compares string [c1] of [d1] with string [c2] of [d2], in byte
+    order (as [String.compare]), without copying the strings. *)
+
 val size : t -> int
+
+val base_size : t -> int
+(** Number of strings in the base given to {!of_buffers} (0 for {!create}). *)

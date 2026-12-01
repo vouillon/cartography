@@ -3,6 +3,7 @@ module P = Engine_plan
 module X = Engine_exec
 
 exception Query_error = P.Error.Error
+exception Storage_error = Engine_storage.Storage_error.Error
 
 module Type = struct
   type 'a t = 'a D.Type.t
@@ -137,6 +138,7 @@ module Agg = struct
 
   let count = Agg Count
   let sum e = Agg (Sum e)
+  let xor e = Agg (Xor e)
   let sum_float e = Agg (Sum_float e)
   let min e = Agg (Min e)
   let max e = Agg (Max e)
@@ -144,6 +146,53 @@ module Agg = struct
   let last e = Agg (Last e)
   let list e = Agg (List e)
   let udf name ret inputs f = Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
+end
+
+module Column = struct
+  module C = D.Column
+  module B = Engine_buffer
+
+  type 'a t = 'a C.t
+
+  let length = C.length
+  let ints ?validity b = C.of_ints ?validity b
+
+  let ints_of_int32s ?validity b =
+    C.of_ints ?validity
+      (B.init B.int64 (B.length b) (fun i ->
+           Int64.of_int32 (Bigarray.Array1.unsafe_get b i)))
+
+  let floats ?validity b = C.of_floats ?validity b
+  let bools ?validity b = C.of_bools ?validity b
+
+  type dictionary = { dict : D.Dict.t; codes : int array; identity : bool }
+
+  let dictionary table =
+    let dict = D.Dict.create () in
+    let codes = Array.map (D.Dict.add dict) table in
+    let identity = ref true in
+    Array.iteri (fun i c -> if c <> i then identity := false) codes;
+    { dict; codes; identity = !identity }
+
+  let strings ?validity { dict; codes; identity } indices =
+    let n = Array.length codes in
+    let len = B.length indices in
+    for i = 0 to len - 1 do
+      let k = Int32.to_int (Bigarray.Array1.unsafe_get indices i) in
+      if k < 0 || k >= n then
+        invalid_arg
+          (Printf.sprintf "Column.strings: index %d at row %d, table of %d strings" k i n)
+    done;
+    let indices =
+      if identity then indices
+      else
+        B.init B.int32 len (fun i ->
+            Int32.of_int codes.(Int32.to_int (Bigarray.Array1.unsafe_get indices i)))
+    in
+    C.of_codes ?validity dict indices
+
+  let lists ?validity offsets values = C.of_offsets ?validity offsets values
+  let of_list = C.of_list
 end
 
 module Table = struct
@@ -274,4 +323,71 @@ module Q = struct
     P.Table.make ~name:"result"
       (Array.to_list
          (Array.mapi (fun i (e : P.Schema.entry) -> (e.name, columns.(i))) q.schema))
+end
+
+module Db = struct
+  module Db = Engine_db.Db
+
+  type t = Db.t
+
+  let create = Db.create
+  let open_ = Db.open_
+  let path = Db.path
+  let tables = Db.tables
+  let mem = Db.mem
+  let table = Db.table
+  let drop = Db.drop
+  let materialize = Db.materialize
+
+  module Writer = struct
+    type t = { w : Db.Writer.t; def : P.Table.def; name : string }
+
+    let create ?sorted_by ?unique ?row_group_size db name def =
+      { w = Db.Writer.create ?sorted_by ?unique ?row_group_size db name def; def; name }
+
+    let add w values = Db.Writer.add w.w values
+    let rows w = Db.Writer.rows w.w
+    let commit w = Db.Writer.commit w.w
+    let abort w = Db.Writer.abort w.w
+
+    let add_batch w (b : Batch.t) =
+      let column (name, _) =
+        match
+          List.filter
+            (fun i -> b.schema.(i).P.Schema.name = name)
+            (List.init (Array.length b.schema) Fun.id)
+        with
+        | [ i ] -> b.batch.columns.(i)
+        | l ->
+            Db.Writer.abort w.w;
+            P.Error.fail "Db.Writer.add_batch %s: %d batch columns are named %s (in %s)"
+              w.name (List.length l) name (P.Schema.describe b.schema)
+      in
+      let columns = Array.of_list (List.map column (P.Table.declared w.def)) in
+      let columns =
+        match b.batch.selection with
+        | None -> columns
+        | Some _ ->
+            let rows = Array.init (D.Batch.rows b.batch) (D.Batch.row b.batch) in
+            Array.map
+              (fun (D.Column.Any c) -> D.Column.Any (D.Column.gather c rows))
+              columns
+      in
+      Db.Writer.add_columns w.w columns
+  end
+
+  type column_info = Db.column_info = { name : string; ty : string; bytes : int }
+
+  type info = Db.info = {
+    rows : int;
+    row_groups : int;
+    row_group_size : int;
+    columns : column_info list;
+    sorted_by : string list;
+    unique : string list list;
+    bytes : int;
+  }
+
+  let info = Db.info
+  let dictionary_info = Db.dictionary_info
 end

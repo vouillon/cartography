@@ -1,0 +1,30 @@
+; M2 exit check: PBF -> base tables -> engine queries, compared with osmium.
+; Data files are optional: missing ones (and a missing osmium) print SKIP.
+
+(executable
+ (name base_stats)
+ (modules base_stats)
+ (libraries engine osm_base osm_pbf camlzip unix))
+
+(rule
+ (alias runtest)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   sh
+   %{dep:run_base_check.sh}
+   %{exe:base_stats.exe}
+   %{dep:../pbf/osmium_check.py}
+   %{dep:osmium_keys.py}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))
+
+(copy_files
+ (files ../pbf/{pbf_encoder,pbf_gen}.ml))
+
+(test
+ (name test_load)
+ (modules test_load pbf_encoder pbf_gen)
+ (libraries engine osm_base camlzip unix qcheck-core qcheck-core.runner))

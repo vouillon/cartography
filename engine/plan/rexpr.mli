@@ -37,6 +37,7 @@ val ty : 'a t -> 'a Type.t
 type _ agg =
   | Count : int agg
   | Sum : int t -> int agg
+  | Xor : int t -> int agg
   | Sum_float : float t -> float agg
   | Min : 'a t -> 'a agg
   | Max : 'a t -> 'a agg

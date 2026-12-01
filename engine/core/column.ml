@@ -15,6 +15,7 @@ type any = Any : 'a t -> any
 let ty c = c.ty
 let length c = c.length
 let data c = c.data
+let validity c = c.validity
 let is_null c i = match c.validity with None -> false | Some v -> A.get v i = 0
 
 let rec get : type a. a t -> int -> a =
@@ -53,6 +54,13 @@ let cast (type a) (ty : a Type.t) (Any c) : a t =
         (Printf.sprintf "Column.cast: %s column used as %s" (Type.to_string c.ty)
            (Type.to_string ty))
 
+let rec dict : type a. a t -> Dict.t option =
+ fun c ->
+  match c.data with
+  | Strings { dict; _ } -> Some dict
+  | Lists { values; _ } -> dict values
+  | _ -> None
+
 let compare_at (type a) (a : a t) i (b : a t) j =
   match (is_null a i, is_null b j) with
   | true, true -> 0
@@ -60,9 +68,60 @@ let compare_at (type a) (a : a t) i (b : a t) j =
   | false, true -> 1
   | false, false -> (
       match (a.data, b.data) with
-      | Strings x, Strings y when x.dict == y.dict && A.get x.codes i = A.get y.codes j ->
-          0
+      | Strings x, Strings y ->
+          let cx = Int32.to_int (A.get x.codes i)
+          and cy = Int32.to_int (A.get y.codes j) in
+          if x.dict == y.dict && cx = cy then 0 else Dict.compare x.dict cx y.dict cy
       | _ -> Type.compare a.ty (get a i) (get b j))
+
+(* ---- Columns over existing buffers ---- *)
+
+let check_validity name n = function
+  | Some v when B.length v <> n ->
+      invalid_arg
+        (Printf.sprintf "Column.%s: %d validity bytes for %d rows" name (B.length v) n)
+  | _ -> ()
+
+let of_ints ?validity b =
+  check_validity "of_ints" (B.length b) validity;
+  { ty = Type.Int; length = B.length b; data = Ints b; validity }
+
+let of_floats ?validity b =
+  check_validity "of_floats" (B.length b) validity;
+  { ty = Type.Float; length = B.length b; data = Floats b; validity }
+
+let of_bools ?validity b =
+  check_validity "of_bools" (B.length b) validity;
+  { ty = Type.Bool; length = B.length b; data = Bools b; validity }
+
+let of_codes ?validity dict codes =
+  let n = B.length codes in
+  check_validity "of_codes" n validity;
+  let size = Dict.size dict in
+  let valid i = match validity with None -> true | Some v -> A.get v i <> 0 in
+  for i = 0 to n - 1 do
+    let c = Int32.to_int (A.unsafe_get codes i) in
+    if (c < 0 || c >= size) && valid i then
+      invalid_arg
+        (Printf.sprintf "Column.of_codes: code %d at row %d, dictionary of %d strings" c i
+           size)
+  done;
+  { ty = Type.String; length = n; data = Strings { codes; dict }; validity }
+
+let of_offsets ?validity offsets values =
+  let n = B.length offsets - 1 in
+  if n < 0 then invalid_arg "Column.of_offsets: no offsets";
+  check_validity "of_offsets" n validity;
+  if values.validity <> None then invalid_arg "Column.of_offsets: elements with nulls";
+  for i = 0 to n - 1 do
+    if A.get offsets i > A.get offsets (i + 1) then
+      invalid_arg "Column.of_offsets: decreasing offsets"
+  done;
+  if A.get offsets 0 < 0L || Int64.to_int (A.get offsets n) > values.length then
+    invalid_arg "Column.of_offsets: offsets out of the elements";
+  { ty = Type.List values.ty; length = n; data = Lists { offsets; values }; validity }
+
+(* ---- Builders ---- *)
 
 module Builder = struct
   type 'col column = 'col t
@@ -109,7 +168,7 @@ module Builder = struct
       | Type.List elt ->
           let offsets = B.create B.int64 initial in
           A.set offsets 0 0L;
-          Lists { offsets; values = create elt }
+          Lists { offsets; values = create ?dict elt }
     in
     { ty; store; length = 0; validity = B.create B.uint8 initial; has_null = false }
 
@@ -167,17 +226,70 @@ module Builder = struct
         A.set s.offsets (n + 1) (A.get s.offsets n));
     b.length <- n + 1
 
-  let add_from (type a) (b : a t) (c : a column) i =
-    if is_null c i then add_null b
-    else
-      match (b.store, c.data) with
-      | Strings s, Strings src when s.dict == src.dict ->
-          reserve b ~valid:true;
-          let n = b.length in
-          s.codes <- grow B.int32 s.codes (n + 1);
-          A.set s.codes n (A.get src.codes i);
-          b.length <- n + 1
-      | _ -> add b (get c i)
+  (* [dst.{dpos + k} <- src.{spos + k}]: a loop for short ranges, where
+     creating sub-arrays for a blit costs more than the copy. *)
+  let copy src spos dst dpos len =
+    if len < 32 then
+      for k = 0 to len - 1 do
+        A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
+      done
+    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+
+  let rec append : type a. a t -> a column -> pos:int -> len:int -> unit =
+   fun b c ~pos ~len ->
+    if pos < 0 || len < 0 || pos + len > c.length then invalid_arg "Builder.append";
+    let n = b.length in
+    b.validity <- grow B.uint8 b.validity (n + len);
+    (match c.validity with
+    | None ->
+        if len < 32 then
+          for k = 0 to len - 1 do
+            A.unsafe_set b.validity (n + k) 1
+          done
+        else A.fill (A.sub b.validity n len) 1
+    | Some v ->
+        copy v pos b.validity n len;
+        for k = 0 to len - 1 do
+          if A.unsafe_get v (pos + k) = 0 then b.has_null <- true
+        done);
+    (match (b.store, c.data) with
+    | Ints s, Ints src ->
+        s.buf <- grow B.int64 s.buf (n + len);
+        copy src pos s.buf n len
+    | Floats s, Floats src ->
+        s.buf <- grow B.float64 s.buf (n + len);
+        copy src pos s.buf n len
+    | Bools s, Bools src ->
+        s.buf <- grow B.uint8 s.buf (n + len);
+        for k = 0 to len - 1 do
+          A.unsafe_set s.buf (n + k) (if A.unsafe_get src (pos + k) <> 0 then 1 else 0)
+        done
+    | Strings s, Strings src ->
+        s.codes <- grow B.int32 s.codes (n + len);
+        if s.dict == src.dict then copy src.codes pos s.codes n len
+        else
+          for k = 0 to len - 1 do
+            let code =
+              if is_null c (pos + k) then 0
+              else
+                Dict.add s.dict
+                  (Dict.get src.dict (Int32.to_int (A.unsafe_get src.codes (pos + k))))
+            in
+            A.unsafe_set s.codes (n + k) (Int32.of_int code)
+          done
+    | Lists s, Lists src ->
+        s.offsets <- grow B.int64 s.offsets (n + len + 1);
+        let first = Int64.to_int (A.get src.offsets pos) in
+        let last = Int64.to_int (A.get src.offsets (pos + len)) in
+        let shift = Int64.of_int (s.values.length - first) in
+        for k = 1 to len do
+          A.unsafe_set s.offsets (n + k)
+            (Int64.add (A.unsafe_get src.offsets (pos + k)) shift)
+        done;
+        append s.values src.values ~pos:first ~len:(last - first));
+    b.length <- n + len
+
+  let add_from b c i = append b c ~pos:i ~len:1
 
   let rec finish : type a. a t -> a column =
    fun b ->
@@ -196,13 +308,19 @@ module Builder = struct
     { ty = b.ty; length = len; data; validity }
 end
 
-let dict_of (type a) (c : a t) : Dict.t option =
-  match c.data with Strings { dict; _ } -> Some dict | _ -> None
-
 let gather c rows =
-  let b = Builder.create ?dict:(dict_of c) c.ty in
+  let b = Builder.create ?dict:(dict c) c.ty in
   Array.iter (fun i -> if i < 0 then Builder.add_null b else Builder.add_from b c i) rows;
   Builder.finish b
+
+let with_dict d c =
+  match dict c with
+  | None -> c
+  | Some d' when d' == d -> c
+  | Some _ ->
+      let b = Builder.create ~dict:d c.ty in
+      Builder.append b c ~pos:0 ~len:c.length;
+      Builder.finish b
 
 let of_list ty l =
   let b = Builder.create ty in

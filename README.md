@@ -29,3 +29,15 @@ dune exec bench/main.exe -- -label <label>
 
 Prints ns/element for each kernel and implementation and appends the same results to `bench/results.tsv`.
 Options: `-n` elements (default 10M), `-runs` timed runs, best kept (default 7), `-o` output file.
+
+## Databases and base tables
+
+```sh
+dune exec tools/osmq.exe -- load data/monaco-latest.osm.pbf monaco.db   # PBF -> base tables
+dune exec tools/osmq.exe -- tables monaco.db                            # schemas, sizes, bytes/row
+dune exec tools/osmq.exe -- show monaco.db base/way_tags --limit 10 --columns way,key
+dune exec examples/way_assembly.exe -- data/monaco-latest.osm.pbf      # highway assembly on Monaco
+```
+
+A database is a directory: one directory per table (a manifest and one file per column, in row groups of 65,536 rows), plus a dictionary shared by all string columns.
+`test/base` checks the base tables of the files in `data/` against `osmium` (skipped when either is missing).

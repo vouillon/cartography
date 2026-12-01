@@ -1,0 +1,3 @@
+(library
+ (name osm_base)
+ (libraries engine engine_buffer osm_pbf))

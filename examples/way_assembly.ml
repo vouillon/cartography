@@ -1,11 +1,38 @@
-(* Way assembly restricted to highways: the first sketch of PLAN.md §4.1,
-   run on a small synthetic dataset. *)
+(* Way assembly restricted to highways: the first sketch of PLAN.md §4.1.
+
+   way_assembly.exe               on a small synthetic dataset, in memory
+   way_assembly.exe FILE.osm.pbf  loads FILE into a temporary database, runs on it
+   way_assembly.exe DB_DIR        on a database loaded by `osmq load`
+
+   The query section is the same in all cases: only the tables behind the
+   Osm_base descriptors change. *)
 
 open Engine
 
-(* ---- Synthetic base tables, standing in for Osm.Base ---- *)
+(* The tables the query uses: Osm_base descriptors, bound to data. *)
+module type BASE = sig
+  module Nodes : sig
+    include module type of Osm_base.Nodes
 
-module Osm_base = struct
+    val table : Table.t
+  end
+
+  module Way_tags : sig
+    include module type of Osm_base.Way_tags
+
+    val table : Table.t
+  end
+
+  module Way_nodes : sig
+    include module type of Osm_base.Way_nodes
+
+    val table : Table.t
+  end
+end
+
+(* ---- Synthetic base tables, in memory ---- *)
+
+module Synthetic : BASE = struct
   (* Coordinates in 1e-7 degree, around Monaco. Node [k] sits on a grid. *)
   let node_ids = List.init 16 (fun k -> k + 1)
   let lon_of k = 74_200_000 + (k mod 4 * 2_000)
@@ -23,10 +50,7 @@ module Osm_base = struct
     ]
 
   module Nodes = struct
-    let def = Table.define "nodes"
-    let id = Table.int def "id"
-    let lon = Table.int def "lon"
-    let lat = Table.int def "lat"
+    include Osm_base.Nodes
 
     let table =
       Table.build def ~sorted_by:[ id ] ~unique:[ id ]
@@ -38,10 +62,7 @@ module Osm_base = struct
   end
 
   module Way_tags = struct
-    let def = Table.define "way_tags"
-    let way = Table.int def "way"
-    let key = Table.string def "key"
-    let value = Table.string def "value"
+    include Osm_base.Way_tags
 
     let rows =
       List.concat_map
@@ -58,10 +79,7 @@ module Osm_base = struct
   end
 
   module Way_nodes = struct
-    let def = Table.define "way_nodes"
-    let way = Table.int def "way"
-    let seq = Table.int def "seq"
-    let node = Table.int def "node"
+    include Osm_base.Way_nodes
 
     let rows =
       List.concat_map (fun (w, _, nodes) -> List.mapi (fun s n -> (w, s, n)) nodes) ways
@@ -75,6 +93,41 @@ module Osm_base = struct
         ]
   end
 end
+
+(* ---- Or the base tables of a database ---- *)
+
+let rec remove path =
+  match (Unix.lstat path).st_kind with
+  | Unix.S_DIR ->
+      Array.iter (fun f -> remove (Filename.concat path f)) (Sys.readdir path);
+      Unix.rmdir path
+  | _ -> Sys.remove path
+  | exception Unix.Unix_error _ -> ()
+
+let stored db : (module BASE) =
+  let module T = (val Osm_base.tables db) in
+  (module T)
+
+let base : (module BASE) =
+  match Sys.argv with
+  | [| _ |] -> (module Synthetic)
+  | [| _; file |] when Filename.check_suffix file ".pbf" ->
+      let dir = Filename.temp_file "way_assembly" ".db" in
+      Sys.remove dir;
+      at_exit (fun () -> remove dir);
+      let db = Db.create dir in
+      let t0 = Unix.gettimeofday () in
+      let s = Osm_base.load db file in
+      Printf.printf "loaded %s: %d nodes, %d ways, %d way nodes in %.2f s\n\n" file s.nodes
+        s.ways s.way_nodes
+        (Unix.gettimeofday () -. t0);
+      stored db
+  | [| _; dir |] -> stored (Db.open_ dir)
+  | _ ->
+      prerr_endline "usage: way_assembly.exe [FILE.osm.pbf | DB_DIR]";
+      exit 2
+
+module Osm_base = (val base)
 
 open Osm_base
 
@@ -112,4 +165,9 @@ let () =
   let result = ways |> Q.order_by [ col "hilbert" ] in
   print_string (Q.explain result);
   print_newline ();
-  print_string (Table.to_string (Q.to_table result))
+  let t0 = Unix.gettimeofday () and c0 = Sys.time () in
+  let table = Q.to_table result in
+  let wall = Unix.gettimeofday () -. t0 and cpu = Sys.time () -. c0 in
+  print_string (Table.to_string ~max_rows:5 table);
+  if Array.length Sys.argv > 1 then
+    Printf.printf "\n%d ways in %.2f s (%.2f s CPU)\n" (Table.length table) wall cpu

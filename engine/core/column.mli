@@ -25,6 +25,7 @@ type any = Any : 'a t -> any
 val ty : 'a t -> 'a Type.t
 val length : _ t -> int
 val data : 'a t -> 'a data
+val validity : _ t -> Engine_buffer.uint8s option
 val is_null : _ t -> int -> bool
 
 val get : 'a t -> int -> 'a
@@ -39,17 +40,46 @@ val sub : 'a t -> pos:int -> len:int -> 'a t
 val cast : 'a Type.t -> any -> 'a t
 (** @raise Invalid_argument if the column has another type. *)
 
+val dict : _ t -> Dict.t option
+(** The dictionary of a string column, or of the strings inside a list column. *)
+
 val compare_at : 'a t -> int -> 'a t -> int -> int
 (** [compare_at a i b j] compares row [i] of [a] with row [j] of [b]: nulls first, then
-    {!Type.compare}. Strings are compared through their codes only when both columns share
-    a dictionary. *)
+    {!Type.compare}. Strings of the same dictionary with the same code are equal without
+    looking at the strings. *)
 
 val gather : 'a t -> int array -> 'a t
 (** [gather c rows] has the rows of [c] at the given indices, in that order. An index of
     [-1] gives a null. Strings keep the dictionary of [c]. *)
 
+val with_dict : Dict.t -> 'a t -> 'a t
+(** The same values, with every string (including inside lists) coded in the given
+    dictionary, adding strings to it as needed. Returns the column itself when it already
+    uses that dictionary. *)
+
 val of_list : 'a Type.t -> 'a list -> 'a t
 val of_options : 'a Type.t -> 'a option list -> 'a t
+
+(** {1 Columns over existing buffers}
+
+    The buffers are shared, not copied. [validity], when given, has one byte per row, 0
+    meaning null.
+    @raise Invalid_argument if lengths, string codes or list offsets are inconsistent. *)
+
+val of_ints : ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> int t
+val of_floats : ?validity:Engine_buffer.uint8s -> Engine_buffer.float64s -> float t
+
+val of_bools : ?validity:Engine_buffer.uint8s -> Engine_buffer.uint8s -> bool t
+(** Any non-zero byte is [true]. *)
+
+val of_codes :
+  ?validity:Engine_buffer.uint8s -> Dict.t -> Engine_buffer.int32s -> string t
+(** Codes under nulls are not checked. *)
+
+val of_offsets :
+  ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> 'a t -> 'a list t
+(** [of_offsets offsets values]: row [i] holds elements [offsets.{i}] to
+    [offsets.{i+1} - 1] of [values], which must have no nulls. *)
 
 (** Growable columns. *)
 module Builder : sig
@@ -58,8 +88,9 @@ module Builder : sig
   type any = Any : 'a t -> any
 
   val create : ?dict:Dict.t -> 'a Type.t -> 'a t
-  (** [?dict] is the dictionary of a string column: giving the dictionary of the source
-      columns makes {!add_from} copy codes instead of strings. *)
+  (** [?dict] is the dictionary of the strings of the column (also inside lists): giving
+      the dictionary of the source columns makes {!add_from} and {!append} copy codes
+      instead of strings. *)
 
   val ty : 'a t -> 'a Type.t
   val length : _ t -> int
@@ -68,6 +99,9 @@ module Builder : sig
 
   val add_from : 'a t -> 'a column -> int -> unit
   (** Appends row [i] of the column, null or not. *)
+
+  val append : 'a t -> 'a column -> pos:int -> len:int -> unit
+  (** Appends rows [\[pos, pos + len)] of the column, copying buffers in bulk. *)
 
   val finish : 'a t -> 'a column
   (** The column of the values added so far. The builder must not be used afterwards. *)

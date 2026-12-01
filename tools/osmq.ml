@@ -1,11 +1,184 @@
 open Cmdliner
+open Engine
 
 let version = "0.0.0"
 
 let version_cmd =
-  let run () = print_endline version in
+  let run () =
+    print_endline version;
+    0
+  in
   Cmd.v (Cmd.info "version" ~doc:"Print the version.") Term.(const run $ const ())
+
+(* Errors in data or arguments are reported on one line, without a backtrace. *)
+let guard f =
+  try
+    f ();
+    0
+  with
+  | Storage_error msg
+  | Query_error msg
+  | Osm_base.Load_error msg
+  | Failure msg
+  | Invalid_argument msg
+  | Sys_error msg ->
+      prerr_endline ("osmq: " ^ msg);
+      1
+  | Osm_pbf.Wire.Malformed msg | Osm_pbf.Wire.Unsupported msg ->
+      prerr_endline ("osmq: invalid PBF file: " ^ msg);
+      1
+
+let db_arg ~pos:p =
+  Arg.(
+    required
+    & pos p (some string) None
+    & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
+
+(* ---- load ---- *)
+
+let load file dir domains =
+  guard (fun () ->
+      let t0 = Unix.gettimeofday () in
+      let db = Db.create dir in
+      let s = Osm_base.load ?domains db file in
+      let dt = Unix.gettimeofday () -. t0 in
+      Printf.printf "loaded %s into %s in %.2f s (%d blocks)\n" file dir dt s.blocks;
+      Printf.printf "  header: sorted type then id announced: %b\n"
+        (Osm_pbf.Header.sorted_type_then_id s.header);
+      List.iter
+        (fun (name, n) -> Printf.printf "  %-12s %10d rows\n" name n)
+        [
+          ("nodes", s.nodes);
+          ("node_tags", s.node_tags);
+          ("ways", s.ways);
+          ("way_nodes", s.way_nodes);
+          ("way_tags", s.way_tags);
+          ("relations", s.relations);
+          ("rel_members", s.rel_members);
+          ("rel_tags", s.rel_tags);
+        ])
+
+let load_cmd =
+  let file =
+    Arg.(
+      required & pos 0 (some file) None & info [] ~docv:"FILE" ~doc:"An .osm.pbf file.")
+  in
+  let domains =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "domains" ] ~docv:"N" ~doc:"Domains decoding the file in parallel.")
+  in
+  Cmd.v
+    (Cmd.info "load"
+       ~doc:"Load a PBF file into the base tables (base/nodes, base/way_nodes, ...).")
+    Term.(const load $ file $ db_arg ~pos:1 $ domains)
+
+(* ---- tables ---- *)
+
+let human n =
+  let f = float_of_int n in
+  if f >= 1e9 then Printf.sprintf "%.2f GB" (f /. 1e9)
+  else if f >= 1e6 then Printf.sprintf "%.2f MB" (f /. 1e6)
+  else if f >= 1e3 then Printf.sprintf "%.1f kB" (f /. 1e3)
+  else Printf.sprintf "%d B" n
+
+let tables dir =
+  guard (fun () ->
+      let db = Db.open_ dir in
+      let total = ref 0 in
+      List.iter
+        (fun name ->
+          let i = Db.info db name in
+          total := !total + i.bytes;
+          let key l = String.concat ", " l in
+          Printf.printf "%s: %d rows, %d row groups, %s%s%s\n" name i.rows i.row_groups
+            (human i.bytes)
+            (if i.sorted_by = [] then "" else ", sorted by (" ^ key i.sorted_by ^ ")")
+            (String.concat "" (List.map (fun u -> ", unique (" ^ key u ^ ")") i.unique));
+          List.iter
+            (fun (c : Db.column_info) ->
+              Printf.printf "  %-12s %-14s %10s  %6.2f bytes/row\n" c.name c.ty
+                (human c.bytes)
+                (if i.rows = 0 then 0. else float_of_int c.bytes /. float_of_int i.rows))
+            i.columns)
+        (Db.tables db);
+      let strings, bytes = Db.dictionary_info db in
+      total := !total + bytes;
+      Printf.printf "dictionary: %d strings, %s\n" strings (human bytes);
+      Printf.printf "total: %s\n" (human !total))
+
+let tables_cmd =
+  Cmd.v
+    (Cmd.info "tables"
+       ~doc:"List the tables of a database: schemas, row counts, sizes on disk.")
+    Term.(const tables $ db_arg ~pos:0)
+
+(* ---- show ---- *)
+
+exception Enough
+
+(* Aligned columns, as Table.to_string. *)
+let format header rows total =
+  let widths =
+    List.fold_left
+      (fun ws row -> List.map2 (fun w s -> max w (String.length s)) ws row)
+      (List.map String.length header)
+      rows
+  in
+  let line cells =
+    String.concat " | "
+      (List.map2 (fun w s -> s ^ String.make (w - String.length s) ' ') widths cells)
+    |> String.trim
+  in
+  let sep = String.concat "-+-" (List.map (fun w -> String.make w '-') widths) in
+  List.iter print_endline (line header :: sep :: List.map line rows);
+  if total > List.length rows then Printf.printf "... (%d rows)\n" total
+
+let show dir name limit columns =
+  guard (fun () ->
+      let db = Db.open_ dir in
+      let table = Db.table db name in
+      let q =
+        match columns with
+        | None -> Q.scan table
+        | Some cs ->
+            Q.scan table
+            |> Q.select (Exprs.of_list (List.map (fun c -> E.Any (col c)) cs))
+      in
+      let rows = ref [] and n = ref 0 in
+      (try
+         Q.iter_rows
+           (fun r ->
+             if !n >= limit then raise Enough;
+             rows := List.map Value.to_string (Row.values r) :: !rows;
+             incr n)
+           q
+       with Enough -> ());
+      let unqualified c =
+        match String.rindex_opt c '.' with
+        | Some i -> String.sub c (i + 1) (String.length c - i - 1)
+        | None -> c
+      in
+      format (List.map unqualified (Q.columns q)) (List.rev !rows) (Table.length table))
+
+let show_cmd =
+  let name =
+    Arg.(required & pos 1 (some string) None & info [] ~docv:"TABLE" ~doc:"Table path.")
+  in
+  let limit =
+    Arg.(value & opt int 20 & info [ "limit" ] ~docv:"N" ~doc:"Rows shown (default 20).")
+  in
+  let columns =
+    Arg.(
+      value
+      & opt (some (list string)) None
+      & info [ "columns" ] ~docv:"A,B,..." ~doc:"Columns shown (default all).")
+  in
+  Cmd.v
+    (Cmd.info "show" ~doc:"Print the first rows of a table.")
+    Term.(const show $ db_arg ~pos:0 $ name $ limit $ columns)
 
 let () =
   let info = Cmd.info "osmq" ~version ~doc:"Columnar OSM engine command line." in
-  exit (Cmd.eval (Cmd.group info [ version_cmd ]))
+  exit (Cmd.eval' (Cmd.group info [ version_cmd; load_cmd; tables_cmd; show_cmd ]))

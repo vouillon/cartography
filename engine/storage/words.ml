@@ -1,0 +1,36 @@
+module A = Bigarray.Array1
+module B = Engine_buffer
+
+type t = { mutable buf : B.int64s; mutable len : int }
+
+let create () = { buf = B.create B.int64 1024; len = 0 }
+let clear w = w.len <- 0
+let length w = w.len
+let buffer w = w.buf
+
+let reserve w n =
+  let pos = w.len in
+  if pos + n > A.dim w.buf then begin
+    let buf = B.create B.int64 (max (pos + n) (2 * A.dim w.buf)) in
+    A.blit (A.sub w.buf 0 pos) (A.sub buf 0 pos);
+    w.buf <- buf
+  end;
+  w.len <- pos + n;
+  pos
+
+let push w v =
+  let pos = reserve w 1 in
+  A.unsafe_set w.buf pos v
+
+let output oc w =
+  let chunk = 8192 in
+  let bytes = Bytes.create (8 * chunk) in
+  let pos = ref 0 in
+  while !pos < w.len do
+    let n = min chunk (w.len - !pos) in
+    for k = 0 to n - 1 do
+      Bytes.set_int64_le bytes (8 * k) (A.unsafe_get w.buf (!pos + k))
+    done;
+    Out_channel.output oc bytes 0 (8 * n);
+    pos := !pos + n
+  done

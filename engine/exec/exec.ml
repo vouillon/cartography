@@ -15,11 +15,9 @@ let builder_for (Type.Any ty) = Builder.Any (Builder.create ty)
 
 (* A builder that copies codes from strings of this column's dictionary. *)
 let builder_like (Column.Any c) =
-  let dict =
-    match Column.data c with Column.Strings { dict; _ } -> Some dict | _ -> None
-  in
-  Builder.Any (Builder.create ?dict (Column.ty c))
+  Builder.Any (Builder.create ?dict:(Column.dict c) (Column.ty c))
 
+let any_dict (Column.Any c) = Column.dict c
 let gather_any (Column.Any c) rows = Column.Any (Column.gather c rows)
 let column_length (Column.Any c) = Column.length c
 
@@ -46,16 +44,17 @@ let emit ~batch_size (columns : Column.any array) order sink =
 
 (* ---- Sources and streaming operators ---- *)
 
+(* Chunks of a stored table (row groups) are read one at a time. *)
 let scan ~batch_size table sink =
-  let columns = Array.map snd (Table.columns table) in
-  let n = Table.length table in
-  let pos = ref 0 in
-  while !pos < n do
-    let len = min batch_size (n - !pos) in
-    let sub (Column.Any c) = Column.Any (Column.sub c ~pos:!pos ~len) in
-    sink.push { length = len; columns = Array.map sub columns; selection = None };
-    pos := !pos + len
-  done;
+  Table.iter_chunks table (fun columns ->
+      let n = if Array.length columns = 0 then 0 else column_length columns.(0) in
+      let pos = ref 0 in
+      while !pos < n do
+        let len = min batch_size (n - !pos) in
+        let sub (Column.Any c) = Column.Any (Column.sub c ~pos:!pos ~len) in
+        sink.push { length = len; columns = Array.map sub columns; selection = None };
+        pos := !pos + len
+      done);
   sink.finish ()
 
 let filter pred sink =
@@ -102,10 +101,19 @@ let collector (schema : Schema.t) =
         builders := Some bs;
         bs
   in
-  let push b =
+  let push (b : Batch.t) =
     let bs = get b in
-    Batch.iter_rows b (fun i ->
-        Array.iteri (fun k bld -> add_from bld b.columns.(k) i) bs)
+    match b.selection with
+    | None ->
+        Array.iteri
+          (fun k (Builder.Any bld) ->
+            Builder.append bld
+              (Column.cast (Builder.ty bld) b.columns.(k))
+              ~pos:0 ~len:b.length)
+          bs
+    | Some _ ->
+        Batch.iter_rows b (fun i ->
+            Array.iteri (fun k bld -> add_from bld b.columns.(k) i) bs)
   in
   let result () =
     match !builders with
@@ -209,18 +217,36 @@ type accumulator = {
 
 let accumulator (Rexpr.Any_agg agg) =
   let ty = Rexpr.agg_ty agg in
-  let out = ref (Builder.create ty) in
+  (* The output builder shares the dictionary of the argument (known once a
+     batch is seen), so that strings pass through as codes. *)
+  let dict = ref None in
+  let out = ref None in
+  let builder () =
+    match !out with
+    | Some b -> b
+    | None ->
+        let b = Builder.create ?dict:!dict ty in
+        out := Some b;
+        b
+  in
   let take () =
-    let c = Builder.finish !out in
-    out := Builder.create ty;
+    let c = Builder.finish (builder ()) in
+    out := None;
     Column.Any c
   in
   let arg e =
     let col = ref None in
-    ((fun b -> col := Some (Eval.eval e b)), fun () -> Option.get !col)
+    ( (fun b ->
+        let c = Eval.eval e b in
+        if !dict = None then dict := Column.dict c;
+        col := Some c),
+      fun () -> Option.get !col )
   in
   let make prepare step emit = { prepare; step; emit; take } in
-  let add_opt = function Some v -> Builder.add !out v | None -> Builder.add_null !out in
+  let add_opt = function
+    | Some v -> Builder.add (builder ()) v
+    | None -> Builder.add_null (builder ())
+  in
   let fold e init f result =
     let prepare, col = arg e in
     let state = ref init in
@@ -230,25 +256,34 @@ let accumulator (Rexpr.Any_agg agg) =
         add_opt (result !state);
         state := init)
   in
-  let pick e take_first =
+  (* Keeps a reference to the chosen row, copied to the output at the end of
+     the group. *)
+  let choose e keep =
     let prepare, col = arg e in
     let row = ref None in
     make prepare
-      (fun i -> if (not take_first) || Option.is_none !row then row := Some (col (), i))
+      (fun i ->
+        let c = col () in
+        match !row with
+        | Some (c', i') when not (keep c' i' c i) -> ()
+        | _ -> row := Some (c, i))
       (fun () ->
         (match !row with
-        | Some (c, i) -> Builder.add_from !out c i
-        | None -> Builder.add_null !out);
+        | Some (c, i) -> Builder.add_from (builder ()) c i
+        | None -> Builder.add_null (builder ()));
         row := None)
   in
+  let pick e take_first = choose e (fun _ _ _ _ -> not take_first) in
   let extremum e better =
-    let ty = Rexpr.ty e in
-    fold e None
-      (fun best v ->
-        match best with
-        | Some b when not (better (Type.compare ty v b)) -> best
-        | _ -> Some v)
-      Fun.id
+    let prepare, step, emit =
+      let a =
+        choose e (fun c' i' c i ->
+            (not (Column.is_null c i))
+            && (Column.is_null c' i' || better (Column.compare_at c i c' i')))
+      in
+      (a.prepare, a.step, a.emit)
+    in
+    make prepare step emit
   in
   match agg with
   | Rexpr.Count ->
@@ -256,16 +291,41 @@ let accumulator (Rexpr.Any_agg agg) =
       make ignore
         (fun _ -> incr n)
         (fun () ->
-          Builder.add !out !n;
+          Builder.add (builder ()) !n;
           n := 0)
   | Rexpr.Sum e -> fold e None (fun s v -> Some (Option.value s ~default:0 + v)) Fun.id
+  | Rexpr.Xor e -> fold e None (fun s v -> Some (Option.value s ~default:0 lxor v)) Fun.id
   | Rexpr.Sum_float e ->
       fold e None (fun s v -> Some (Option.value s ~default:0. +. v)) Fun.id
   | Rexpr.Min e -> extremum e (fun c -> c < 0)
   | Rexpr.Max e -> extremum e (fun c -> c > 0)
   | Rexpr.First e -> pick e true
   | Rexpr.Last e -> pick e false
-  | Rexpr.List e -> fold e [] (fun l v -> v :: l) (fun l -> Some (List.rev l))
+  | Rexpr.List e ->
+      (* Elements are copied as they come, then wrapped as one list. *)
+      let prepare, col = arg e in
+      let (Type.List elt) = ty in
+      let elems = ref None in
+      let elements () =
+        match !elems with
+        | Some b -> b
+        | None ->
+            let b = Builder.create ?dict:!dict elt in
+            elems := Some b;
+            b
+      in
+      make prepare
+        (fun i ->
+          let c = col () in
+          if not (Column.is_null c i) then Builder.add_from (elements ()) c i)
+        (fun () ->
+          let values = Builder.finish (elements ()) in
+          elems := None;
+          let offsets =
+            Engine_buffer.init Engine_buffer.int64 2 (fun k ->
+                if k = 0 then 0L else Int64.of_int (Column.length values))
+          in
+          Builder.append (builder ()) (Column.of_offsets offsets values) ~pos:0 ~len:1)
   | Rexpr.Udf { name; inputs; f; _ } ->
       let inputs = Array.of_list inputs in
       let builders () =
@@ -290,9 +350,10 @@ let accumulator (Rexpr.Any_agg agg) =
                    (fst inputs.(k), Slice.Any (Slice.of_column c)))
                  !rows)
           in
-          let before = Builder.length !out in
-          f { Expr.length = !count; inputs = slices } !out;
-          let added = Builder.length !out - before in
+          let out = builder () in
+          let before = Builder.length out in
+          f { Expr.length = !count; inputs = slices } out;
+          let added = Builder.length out - before in
           if added <> 1 then
             Error.fail
               "Agg.udf %s: the function must add exactly one value per group, it added %d"
@@ -303,31 +364,49 @@ let accumulator (Rexpr.Any_agg agg) =
 let group_by ~batch_size (schema : Schema.t) keys aggs sink =
   let accs = Array.map accumulator aggs in
   let key_types = List.map (fun k -> schema.(k).Schema.ty) keys in
-  let new_key_builders () = Array.of_list (List.map builder_for key_types) in
-  let key_builders = ref (new_key_builders ()) in
+  (* Key builders share the dictionaries of the input's key columns. *)
+  let key_dicts = ref (List.map (fun _ -> None) keys) in
+  let new_key_builders () =
+    Array.of_list
+      (List.map2
+         (fun (Type.Any ty) dict -> Builder.Any (Builder.create ?dict ty))
+         key_types !key_dicts)
+  in
+  let key_builders = ref None in
+  let builders () =
+    match !key_builders with
+    | Some bs -> bs
+    | None ->
+        let bs = new_key_builders () in
+        key_builders := Some bs;
+        bs
+  in
   let current = ref None (* first row of the current group *) and groups = ref 0 in
   let flush () =
     if !groups > 0 then begin
       let columns =
         Array.append
-          (Array.map finish_any !key_builders)
+          (Array.map finish_any (builders ()))
           (Array.map (fun a -> a.take ()) accs)
       in
       sink.push { length = !groups; columns; selection = None };
-      key_builders := new_key_builders ();
+      key_builders := None;
       groups := 0
     end
   in
   let close_group () =
     (match !current with
     | Some ((b : Batch.t), i) ->
-        List.iteri (fun k key -> add_from !key_builders.(k) b.columns.(key) i) keys
+        let bs = builders () in
+        List.iteri (fun k key -> add_from bs.(k) b.columns.(key) i) keys
     | None -> ());
     Array.iter (fun a -> a.emit ()) accs;
     incr groups;
     if !groups >= batch_size then flush ()
   in
   let push (b : Batch.t) =
+    if Option.is_none !current then
+      key_dicts := List.map (fun k -> any_dict b.columns.(k)) keys;
     Array.iter (fun a -> a.prepare b) accs;
     Batch.iter_rows b (fun i ->
         (match !current with

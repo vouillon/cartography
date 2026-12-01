@@ -49,6 +49,7 @@ let rec ty : type a. a t -> a Type.t = function
 type _ agg =
   | Count : int agg
   | Sum : int t -> int agg
+  | Xor : int t -> int agg
   | Sum_float : float t -> float agg
   | Min : 'a t -> 'a agg
   | Max : 'a t -> 'a agg
@@ -68,6 +69,7 @@ type any_agg = Any_agg : 'a agg -> any_agg
 let agg_ty : type a. a agg -> a Type.t = function
   | Count -> Type.Int
   | Sum _ -> Type.Int
+  | Xor _ -> Type.Int
   | Sum_float _ -> Type.Float
   | Min e | Max e | First e | Last e -> ty e
   | List e -> Type.List (ty e)
@@ -117,6 +119,7 @@ let agg_to_string (type a) name (a : a agg) =
   match a with
   | Count -> "count"
   | Sum e -> call "sum" e
+  | Xor e -> call "xor" e
   | Sum_float e -> call "sum_float" e
   | Min e -> call "min" e
   | Max e -> call "max" e

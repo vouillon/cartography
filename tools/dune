@@ -1,4 +1,4 @@
 (executable
  (name osmq)
  (public_name osmq)
- (libraries cmdliner))
+ (libraries engine osm_base osm_pbf unix cmdliner))

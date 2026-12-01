@@ -16,15 +16,9 @@ let fresh_id () =
 
 let of_table table =
   Array.map
-    (fun (name, Column.Any c) ->
-      {
-        id = fresh_id ();
-        name;
-        ty = Type.Any (Column.ty c);
-        origin = Some (Table.id table);
-        alias = None;
-      })
-    (Table.columns table)
+    (fun (name, ty) ->
+      { id = fresh_id (); name; ty; origin = Some (Table.id table); alias = None })
+    (Table.schema table)
 
 let display e =
   match (e.alias, e.origin) with

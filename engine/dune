@@ -1,3 +1,9 @@
 (library
  (name engine)
- (libraries engine_core engine_plan engine_exec))
+ (libraries
+  engine_buffer
+  engine_core
+  engine_plan
+  engine_exec
+  engine_storage
+  engine_db))
