@@ -1,0 +1,176 @@
+type table_id = { id : int; table : string }
+type 'a column_ref = { table : table_id; name : string; ty : 'a Type.t }
+type int_op = Add | Sub | Mul | Div | Mod
+type float_op = Fadd | Fsub | Fmul | Fdiv
+type cmp = Eq | Ne | Lt | Le | Gt | Ge
+
+type _ t =
+  | Const : 'a Type.t * 'a -> 'a t
+  | Column : 'a column_ref -> 'a t
+  | Name : string * 'a Type.t option -> 'a t
+  | As : string * 'a t -> 'a t
+  | Int_op : int_op * int t * int t -> int t
+  | Float_op : float_op * float t * float t -> float t
+  | Compare : cmp * 'a t * 'a t -> bool t
+  | And : bool t * bool t -> bool t
+  | Or : bool t * bool t -> bool t
+  | Not : bool t -> bool t
+  | Is_null : 'a t -> bool t
+  | Coalesce : 'a t * 'a t -> 'a t
+  | If : bool t * 'a t * 'a t -> 'a t
+  | Float_of_int : int t -> float t
+  | Int_of_bool : bool t -> int t
+  | List_length : 'a list t -> int t
+  | List_min : 'a list t -> 'a t
+  | List_max : 'a list t -> 'a t
+  | Func1 : {
+      name : string;
+      arg : 'a Type.t;
+      ret : 'b Type.t;
+      f : 'a -> 'b;
+      x : 'a t;
+    }
+      -> 'b t
+  | Func2 : {
+      name : string;
+      arg1 : 'a Type.t;
+      arg2 : 'b Type.t;
+      ret : 'c Type.t;
+      f : 'a -> 'b -> 'c;
+      x : 'a t;
+      y : 'b t;
+    }
+      -> 'c t
+  | Agg : 'a agg -> 'a t
+
+and _ agg =
+  | Count : int agg
+  | Sum : int t -> int agg
+  | Sum_float : float t -> float agg
+  | Min : 'a t -> 'a agg
+  | Max : 'a t -> 'a agg
+  | First : 'a t -> 'a agg
+  | Last : 'a t -> 'a agg
+  | List : 'a t -> 'a list agg
+  | Udf : {
+      name : string;
+      ret : 'a Type.t;
+      inputs : any list;
+      f : group -> 'a Column.Builder.t -> unit;
+    }
+      -> 'a agg
+
+and any = Any : 'a t -> any
+and group = { length : int; inputs : (any * Slice.any) list }
+
+let rec static_type : type a. a t -> a Type.t option = function
+  | Const (ty, _) -> Some ty
+  | Column c -> Some c.ty
+  | Name (_, ty) -> ty
+  | As (_, e) -> static_type e
+  | Int_op _ -> Some Type.Int
+  | Int_of_bool _ -> Some Type.Int
+  | List_length _ -> Some Type.Int
+  | Float_op _ -> Some Type.Float
+  | Float_of_int _ -> Some Type.Float
+  | Compare _ -> Some Type.Bool
+  | And _ -> Some Type.Bool
+  | Or _ -> Some Type.Bool
+  | Not _ -> Some Type.Bool
+  | Is_null _ -> Some Type.Bool
+  | Coalesce (a, b) | If (_, a, b) -> (
+      match static_type a with Some ty -> Some ty | None -> static_type b)
+  | List_min l | List_max l -> (
+      match static_type l with Some (Type.List ty) -> Some ty | None -> None)
+  | Func1 { ret; _ } -> Some ret
+  | Func2 { ret; _ } -> Some ret
+  | Agg a -> (
+      match a with
+      | Count -> Some Type.Int
+      | Sum _ -> Some Type.Int
+      | Sum_float _ -> Some Type.Float
+      | Min e | Max e | First e | Last e -> static_type e
+      | List e -> Option.map (fun ty -> Type.List ty) (static_type e)
+      | Udf { ret; _ } -> Some ret)
+
+let rec strip : type a. a t -> any = function As (_, e) -> strip e | e -> Any e
+
+let same_ref a b =
+  Obj.repr a == Obj.repr b
+  ||
+  match (strip a, strip b) with
+  | Any (Column c), Any (Column d) -> c.table.id = d.table.id && c.name = d.name
+  | Any (Name (n, _)), Any (Name (m, _)) -> n = m
+  | _ -> false
+
+let cmp_name = function
+  | Eq -> "="
+  | Ne -> "<>"
+  | Lt -> "<"
+  | Le -> "<="
+  | Gt -> ">"
+  | Ge -> ">="
+
+let rec describe : type a. a t -> string = function
+  | Const (Type.String, v) -> Printf.sprintf "%S" v
+  | Const (ty, v) -> Value.to_string (Value.of_typed ty v)
+  | Column c -> c.table.table ^ "." ^ c.name
+  | Name (n, _) -> Printf.sprintf "col %S" n
+  | As (n, e) -> Printf.sprintf "%s as %s" (describe e) n
+  | Int_op _ | Float_op _ | And _ | Or _ | Not _ -> "an arithmetic or boolean expression"
+  | Compare (op, a, b) ->
+      Printf.sprintf "(%s %s %s)" (describe a) (cmp_name op) (describe b)
+  | Is_null e -> Printf.sprintf "is_null(%s)" (describe e)
+  | Coalesce _ -> "coalesce(...)"
+  | If _ -> "if_(...)"
+  | Float_of_int e -> Printf.sprintf "to_float(%s)" (describe e)
+  | Int_of_bool e -> Printf.sprintf "to_int(%s)" (describe e)
+  | List_length e -> Printf.sprintf "list_length(%s)" (describe e)
+  | List_min e -> Printf.sprintf "list_min(%s)" (describe e)
+  | List_max e -> Printf.sprintf "list_max(%s)" (describe e)
+  | Func1 { name; _ } | Func2 { name; _ } -> name ^ "(...)"
+  | Agg (Udf { name; _ }) -> "Agg.udf " ^ name
+  | Agg a -> (
+      match agg_arg a with
+      | Some (Any e) -> agg_name a ^ "(" ^ describe e ^ ")"
+      | None -> agg_name a)
+
+and agg_name : type a. a agg -> string = function
+  | Count -> "Agg.count"
+  | Sum _ -> "Agg.sum"
+  | Sum_float _ -> "Agg.sum_float"
+  | Min _ -> "Agg.min"
+  | Max _ -> "Agg.max"
+  | First _ -> "Agg.first"
+  | Last _ -> "Agg.last"
+  | List _ -> "Agg.list"
+  | Udf _ -> "Agg.udf"
+
+and agg_arg : type a. a agg -> any option = function
+  | Count | Udf _ -> None
+  | Sum e -> Some (Any e)
+  | Sum_float e -> Some (Any e)
+  | Min e -> Some (Any e)
+  | Max e -> Some (Any e)
+  | First e -> Some (Any e)
+  | Last e -> Some (Any e)
+  | List e -> Some (Any e)
+
+let strip_as : type a. a t -> a t = function As (_, e) -> e | e -> e
+
+let ref_name : type a. a t -> string option = function
+  | Column c -> Some c.name
+  | Name (n, _) -> (
+      match String.index_opt n '.' with
+      | Some i -> Some (String.sub n (i + 1) (String.length n - i - 1))
+      | None -> Some n)
+  | _ -> None
+
+let default_name : type a. a t -> string option = function
+  | As (n, _) -> Some n
+  | (Column _ | Name _) as e -> ref_name e
+  | Agg Count -> Some "count"
+  | Agg (Udf { name; _ }) -> Some name
+  | Agg a -> (
+      match agg_arg a with Some (Any e) -> ref_name (strip_as e) | None -> None)
+  | _ -> None

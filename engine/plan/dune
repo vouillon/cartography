@@ -1,0 +1,5 @@
+(library
+ (name engine_plan)
+ (flags
+  (:standard -open Engine_core))
+ (libraries engine_buffer engine_core))

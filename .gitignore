@@ -1,6 +1,6 @@
 _build/
 target/
-data/
+/data/
 *.install
 *.swp
 *~

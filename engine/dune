@@ -1,0 +1,3 @@
+(library
+ (name engine)
+ (libraries engine_core engine_plan engine_exec))

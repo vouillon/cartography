@@ -1,0 +1,277 @@
+module D = Engine_core
+module P = Engine_plan
+module X = Engine_exec
+
+exception Query_error = P.Error.Error
+
+module Type = struct
+  type 'a t = 'a D.Type.t
+
+  let int = D.Type.Int
+  let float = D.Type.Float
+  let bool = D.Type.Bool
+  let string = D.Type.String
+  let list ty = D.Type.List ty
+  let to_string = D.Type.to_string
+end
+
+module Value = struct
+  include D.Value
+end
+
+module E = struct
+  open P.Expr
+
+  type 'a t = 'a P.Expr.t
+  type any = P.Expr.any = Any : 'a t -> any
+
+  let int x = Const (D.Type.Int, x)
+  let float x = Const (D.Type.Float, x)
+  let bool x = Const (D.Type.Bool, x)
+  let string x = Const (D.Type.String, x)
+  let col ?ty name = Name (name, ty)
+  let as_ name e = As (name, e)
+  let ( + ) a b = Int_op (Add, a, b)
+  let ( - ) a b = Int_op (Sub, a, b)
+  let ( * ) a b = Int_op (Mul, a, b)
+  let ( / ) a b = Int_op (Div, a, b)
+  let ( mod ) a b = Int_op (Mod, a, b)
+  let ( +. ) a b = Float_op (Fadd, a, b)
+  let ( -. ) a b = Float_op (Fsub, a, b)
+  let ( *. ) a b = Float_op (Fmul, a, b)
+  let ( /. ) a b = Float_op (Fdiv, a, b)
+  let to_float a = Float_of_int a
+  let to_int a = Int_of_bool a
+  let ( = ) a b = Compare (Eq, a, b)
+  let ( <> ) a b = Compare (Ne, a, b)
+  let ( < ) a b = Compare (Lt, a, b)
+  let ( <= ) a b = Compare (Le, a, b)
+  let ( > ) a b = Compare (Gt, a, b)
+  let ( >= ) a b = Compare (Ge, a, b)
+  let ( && ) a b = And (a, b)
+  let ( || ) a b = Or (a, b)
+  let not a = Not a
+  let is_null a = Is_null a
+  let coalesce a b = Coalesce (a, b)
+  let if_ c ~then_ ~else_ = If (c, then_, else_)
+  let list_length l = List_length l
+  let list_min l = List_min l
+  let list_max l = List_max l
+  let func1 name arg ret f x = Func1 { name; arg; ret; f; x }
+  let func2 name arg1 arg2 ret f x y = Func2 { name; arg1; arg2; ret; f; x; y }
+end
+
+let col = E.col
+let as_ = E.as_
+
+module Exprs = struct
+  type t = P.Exprs.t = [] : t | ( :: ) : 'a E.t * t -> t
+
+  let of_list = P.Exprs.of_list
+end
+
+module On = struct
+  type t = P.On.t = [] : t | ( :: ) : ('a E.t * 'a E.t) * t -> t
+  type pair = P.On.pair = Pair : 'a E.t * 'a E.t -> pair
+
+  let of_list = P.On.of_list
+end
+
+module Slice = struct
+  type 'a t = 'a D.Slice.t
+
+  let length = D.Slice.length
+  let is_null = D.Slice.is_null
+  let get = D.Slice.get
+  let get_opt = D.Slice.get_opt
+  let to_list = D.Slice.to_list
+end
+
+module Builder = struct
+  type 'a t = 'a D.Column.Builder.t
+
+  let add = D.Column.Builder.add
+  let add_null = D.Column.Builder.add_null
+end
+
+(* The static type of a column reference used from OCaml code. *)
+let static_type ~context e =
+  match P.Expr.static_type e with
+  | Some ty -> ty
+  | None ->
+      P.Error.fail
+        "%s: the type of %s is not known here; write col ~ty:Type.int (or another type)"
+        context (P.Expr.describe e)
+
+let cast_column ~context (type a) (ty : a D.Type.t) (D.Column.Any c) : a D.Column.t =
+  match D.Type.equal (D.Column.ty c) ty with
+  | Some Equal -> c
+  | None ->
+      P.Error.fail "%s: the column has type %s, not %s" context
+        (D.Type.to_string (D.Column.ty c))
+        (D.Type.to_string ty)
+
+module Group = struct
+  type t = P.Expr.group
+
+  let length (g : t) = g.length
+
+  let column (type a) (g : t) (e : a E.t) : a Slice.t =
+    let context = "Group.column" in
+    let ty = static_type ~context e in
+    match List.find_opt (fun (P.Expr.Any x, _) -> P.Expr.same_ref x e) g.inputs with
+    | None ->
+        P.Error.fail "%s: %s is not one of the inputs declared in Agg.udf" context
+          (P.Expr.describe e)
+    | Some (_, D.Slice.Any s) -> (
+        match D.Type.equal (D.Slice.ty s) ty with
+        | Some Equal -> s
+        | None ->
+            P.Error.fail "%s: %s has type %s, not %s" context (P.Expr.describe e)
+              (D.Type.to_string (D.Slice.ty s))
+              (D.Type.to_string ty))
+end
+
+module Agg = struct
+  open P.Expr
+
+  let count = Agg Count
+  let sum e = Agg (Sum e)
+  let sum_float e = Agg (Sum_float e)
+  let min e = Agg (Min e)
+  let max e = Agg (Max e)
+  let first e = Agg (First e)
+  let last e = Agg (Last e)
+  let list e = Agg (List e)
+  let udf name ret inputs f = Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
+end
+
+module Table = struct
+  include P.Table
+end
+
+module Plan = struct
+  type t = P.Physical.t
+  type join_kind = P.Logical.join_kind = Inner | Left | Semi | Anti
+
+  type operator =
+    | Scan of string
+    | Filter
+    | Project
+    | Sort
+    | Merge_join of join_kind
+    | Group_by
+    | Distinct
+
+  let operator (p : t) =
+    match p.op with
+    | P.Physical.Scan table -> Scan (P.Table.name table)
+    | P.Physical.Filter _ -> Filter
+    | P.Physical.Project _ -> Project
+    | P.Physical.Sort _ -> Sort
+    | P.Physical.Merge_join { kind; _ } -> Merge_join kind
+    | P.Physical.Group_by _ -> Group_by
+    | P.Physical.Distinct -> Distinct
+
+  let inputs (p : t) = p.inputs
+
+  let names (p : t) positions =
+    List.map (fun i -> P.Schema.display p.schema.(i)) positions
+
+  let columns (p : t) = Array.to_list (Array.map P.Schema.display p.schema)
+  let sorted_by_positions = P.Physical.sorted_by_positions
+  let unique_positions = P.Physical.unique_positions
+  let sorted_by p = names p (sorted_by_positions p)
+  let unique p = List.map (names p) (unique_positions p)
+
+  let rec count f p =
+    List.fold_left (fun n i -> n + count f i) (if f (operator p) then 1 else 0) (inputs p)
+
+  let to_string = P.Physical.to_string
+end
+
+module Batch = struct
+  type t = { schema : P.Schema.t; batch : D.Batch.t }
+
+  let length b = D.Batch.rows b.batch
+
+  let column (type a) b (e : a E.t) : a Slice.t =
+    let context = "Batch.column" in
+    let ty = static_type ~context e in
+    let i = P.Schema.resolve ~context b.schema e in
+    D.Slice.of_batch b.batch (cast_column ~context ty b.batch.columns.(i))
+end
+
+module Row = struct
+  type t = { batch : Batch.t; row : int (* physical *) }
+
+  let get_opt (type a) r (e : a E.t) : a option =
+    let context = "Row.get" in
+    let ty = static_type ~context e in
+    let i = P.Schema.resolve ~context r.batch.schema e in
+    D.Column.get_opt (cast_column ~context ty r.batch.batch.columns.(i)) r.row
+
+  let get r e =
+    match get_opt r e with
+    | Some v -> v
+    | None -> invalid_arg ("Row.get: null value for " ^ P.Expr.describe e)
+
+  let values r =
+    Array.to_list
+      (Array.map (fun (D.Column.Any c) -> D.Column.value c r.row) r.batch.batch.columns)
+end
+
+module Q = struct
+  type t = P.Logical.t
+
+  let scan = P.Logical.scan
+  let filter = P.Logical.filter
+  let select = P.Logical.select
+  let with_column = P.Logical.with_column
+  let join ~on = P.Logical.join Inner ~on
+  let left_join ~on = P.Logical.join Left ~on
+  let semi_join ~on = P.Logical.join Semi ~on
+  let anti_join ~on = P.Logical.join Anti ~on
+  let order_by = P.Logical.order_by
+  let group_by = P.Logical.group_by
+  let distinct = P.Logical.distinct
+  let alias = P.Logical.alias
+  let columns (q : t) = Array.to_list (Array.map P.Schema.display q.schema)
+  let plan = P.Physical.plan
+  let explain q = Plan.to_string (plan q)
+
+  let iter_batches ?batch_size f (q : t) =
+    X.Exec.run ?batch_size (plan q)
+      { push = (fun batch -> f { Batch.schema = q.schema; batch }); finish = ignore }
+
+  let iter_rows ?batch_size f q =
+    iter_batches ?batch_size
+      (fun b -> D.Batch.iter_rows b.batch (fun row -> f { Row.batch = b; row }))
+      q
+
+  let to_rows ?batch_size q =
+    let rows = ref [] in
+    iter_rows ?batch_size (fun r -> rows := Row.values r :: !rows) q;
+    List.rev !rows
+
+  let to_table ?batch_size (q : t) =
+    Array.iter
+      (fun (e : P.Schema.entry) ->
+        match
+          List.filter
+            (fun (e' : P.Schema.entry) -> e'.name = e.name)
+            (Array.to_list q.schema)
+        with
+        | _ :: _ :: _ as l ->
+            P.Error.fail
+              "Q.to_table: several output columns are named %s (%s); rename with \
+               Q.select ... as_"
+              e.name
+              (String.concat ", " (List.map P.Schema.display l))
+        | _ -> ())
+      q.schema;
+    let columns = X.Exec.collect ?batch_size (plan q) in
+    P.Table.make ~name:"result"
+      (Array.to_list
+         (Array.mapi (fun i (e : P.Schema.entry) -> (e.name, columns.(i))) q.schema))
+end

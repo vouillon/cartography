@@ -1,0 +1,3 @@
+(library
+ (name engine_core)
+ (libraries engine_buffer))

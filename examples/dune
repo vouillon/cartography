@@ -1,0 +1,3 @@
+(executable
+ (name way_assembly)
+ (libraries engine spatial))
