@@ -1,0 +1,199 @@
+open Map_format
+open Map_pack
+
+type tags = (string * string) list
+type geometry = Area | Line
+type layer = { pass : Map_pack.pass; z : int; paint : Map_pack.paint }
+
+type style_class = {
+  name : string;
+  geometry : geometry;
+  select : tags -> bool;
+  layers : layer list;
+}
+
+(* ---- Tag predicates ---- *)
+
+let is key values tags =
+  match List.assoc_opt key tags with Some v -> List.mem v values | None -> false
+
+let has key tags = match List.assoc_opt key tags with Some v -> v <> "no" | None -> false
+let any ps tags = List.exists (fun p -> p tags) ps
+let all ps tags = List.for_all (fun p -> p tags) ps
+let not_ p tags = not (p tags)
+
+let int_tag key ~low ~high tags =
+  match Option.bind (List.assoc_opt key tags) int_of_string_opt with
+  | Some n -> low <= n && n <= high
+  | None -> false
+
+let in_tunnel = is "tunnel" [ "yes"; "culvert" ]
+
+(* ---- Paints ---- *)
+
+let hex ?(a = 1.) c =
+  let f k = float ((c lsr k) land 0xff) /. 255. in
+  { r = f 16; g = f 8; b = f 0; a }
+
+let no_width = { metres = 0.; min_px = 0.; max_px = 0. }
+
+let fill ?(min_zoom = 0.) ~z colour =
+  { pass = Fill; z; paint = { colour; width = no_width; extra_px = 0.; min_zoom } }
+
+let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(extra_px = 0.) ~z colour width =
+  { pass; z; paint = { colour; width; extra_px; min_zoom } }
+
+let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
+let pixels px = { metres = 0.; min_px = px; max_px = px }
+
+let area name select layers = { name; geometry = Area; select; layers }
+let line name select layers = { name; geometry = Line; select; layers }
+
+(* A road: a casing (darker, 2 px wider) under an inline. Every casing (z 60..67) is
+   drawn before every inline (z 70..77), so that crossing roads merge; within each, the
+   more important roads come later. *)
+let road name ~rank ~values ~m ~min_px ?(casing_zoom = 12.) ?(min_zoom = 0.) ~colour ~casing () =
+  let width = metres m ~min_px in
+  line name
+    (all [ is "highway" values; not_ in_tunnel ])
+    [
+      stroke ~pass:Casing ~min_zoom:(Float.max min_zoom casing_zoom) ~extra_px:2. ~z:(60 + rank)
+        casing width;
+      stroke ~min_zoom ~z:(70 + rank) colour width;
+    ]
+
+let links l = l @ List.map (fun v -> v ^ "_link") l
+let vehicle_roads =
+  links [ "motorway"; "trunk"; "primary"; "secondary"; "tertiary" ]
+  @ [ "residential"; "unclassified"; "living_street"; "road"; "service" ]
+
+let rails = [ "rail"; "light_rail"; "narrow_gauge"; "tram"; "subway"; "funicular"; "monorail" ]
+
+(* ---- The table ----
+
+   Colours mostly follow OSM Carto, some from the old Cairo renderer (osm_display.ml).
+   z: landuse 10..18, water 20..25, tunnels 28, pedestrian areas 30, buildings 40,
+   paths 50, road casings 60, road inlines 70, rail 80, boundaries 90, coastline 95. *)
+
+let classes =
+  [|
+    (* Areas, most specific first. *)
+    area "building"
+      (all [ has "building" ])
+      [ fill ~min_zoom:12. ~z:40 (hex 0xd9d0c9); stroke ~pass:Outline ~min_zoom:16. ~z:41 (hex 0xb9a99c) (pixels 1.) ];
+    area "water"
+      (any
+         [
+           is "natural" [ "water" ];
+           has "water";
+           is "landuse" [ "reservoir"; "basin" ];
+           is "leisure" [ "swimming_pool" ];
+           is "amenity" [ "fountain" ];
+           is "waterway" [ "riverbank"; "dock"; "canal" ];
+         ])
+      [ fill ~z:20 (hex 0xaad3df) ];
+    area "pier" (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ]) [ fill ~z:22 (hex 0xe6e1da) ];
+    area "pedestrian_area"
+      (any
+         [
+           is "highway" [ "pedestrian"; "footway"; "platform"; "living_street" ];
+           has "area:highway";
+           is "place" [ "square" ];
+           is "railway" [ "platform" ];
+           is "public_transport" [ "platform" ];
+         ])
+      [ fill ~min_zoom:13. ~z:30 (hex 0xdddde8) ];
+    area "sport" (is "leisure" [ "pitch"; "track"; "sports_centre"; "stadium" ]) [ fill ~z:16 (hex 0xaae0cb) ];
+    area "parking"
+      (is "amenity" [ "parking"; "motorcycle_parking"; "bicycle_parking"; "parking_space" ])
+      [ fill ~min_zoom:13. ~z:18 (hex 0xeeeeee) ];
+    area "wood" (any [ is "natural" [ "wood"; "scrub" ]; is "landuse" [ "forest" ] ]) [ fill ~z:14 (hex 0xadd19e) ];
+    area "park"
+      (any
+         [
+           is "leisure" [ "park"; "garden"; "playground"; "dog_park"; "golf_course" ];
+           is "landuse" [ "recreation_ground"; "cemetery"; "village_green" ];
+         ])
+      [ fill ~z:12 (hex 0xc8facc) ];
+    area "grass"
+      (any [ is "landuse" [ "grass"; "meadow"; "flowerbed" ]; is "natural" [ "grassland"; "heath" ] ])
+      [ fill ~z:12 (hex 0xcdebb0) ];
+    area "rock" (is "natural" [ "bare_rock"; "scree"; "shingle" ]) [ fill ~z:14 (hex 0xe4dcd3) ];
+    area "sand" (is "natural" [ "beach"; "sand" ]) [ fill ~z:14 (hex 0xfff1ba) ];
+    area "glacier" (is "natural" [ "glacier" ]) [ fill ~z:14 (hex 0xddecec) ];
+    area "farmland"
+      (is "landuse"
+         [ "farmland"; "farmyard"; "orchard"; "vineyard"; "allotments"; "greenhouse_horticulture"; "plant_nursery" ])
+      [ fill ~z:10 (hex 0xeef0d5) ];
+    area "residential" (is "landuse" [ "residential" ]) [ fill ~z:10 (hex 0xe0dfdf) ];
+    area "commercial" (is "landuse" [ "commercial"; "retail" ]) [ fill ~z:10 (hex 0xf2dad9) ];
+    area "industrial"
+      (is "landuse" [ "industrial"; "railway"; "construction"; "brownfield"; "quarry"; "garages" ])
+      [ fill ~z:10 (hex 0xebdbe8) ];
+    (* Boundaries are areas (relations) drawn by their rings only: never filled. *)
+    area "admin_boundary"
+      (all [ is "boundary" [ "administrative" ]; int_tag "admin_level" ~low:2 ~high:4 ])
+      [ stroke ~pass:Outline ~z:91 (hex 0xa77ca9) (pixels 2.) ];
+    area "admin_local"
+      (all [ is "boundary" [ "administrative" ]; int_tag "admin_level" ~low:5 ~high:8 ])
+      [ stroke ~pass:Outline ~min_zoom:12. ~z:90 (hex 0xc3a6c4) (pixels 1.) ];
+    (* Lines. Vehicle roads and railways in tunnels are drawn muted, under buildings;
+       other tunnels (footways) are not drawn. *)
+    line "tunnel"
+      (all [ in_tunnel; any [ is "highway" vehicle_roads; is "railway" rails ] ])
+      [ stroke ~min_zoom:13. ~z:28 (hex 0xd2cfcc) (metres 5. ~min_px:0.8 ~max_px:16.) ];
+    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6 ~colour:(hex 0xe892a2)
+      ~casing:(hex 0xdc2a67) ();
+    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:18. ~min_px:1.5 ~colour:(hex 0xf9b29c)
+      ~casing:(hex 0xc84e2f) ();
+    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:16. ~min_px:1.4 ~colour:(hex 0xfcd6a4)
+      ~casing:(hex 0xa06b00) ();
+    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:14. ~min_px:1.2
+      ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
+    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:12. ~min_px:1.0 ~colour:(hex 0xffffff)
+      ~casing:(hex 0x8f8f8f) ();
+    road "minor" ~rank:2 ~values:[ "residential"; "unclassified"; "living_street"; "road" ] ~m:9.
+      ~min_px:0.8 ~casing_zoom:13. ~min_zoom:11. ~colour:(hex 0xffffff) ~casing:(hex 0xb5b5b5) ();
+    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8 ~casing_zoom:14.
+      ~min_zoom:13. ~colour:(hex 0xdddde8) ~casing:(hex 0xa5a5a5) ();
+    road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6 ~casing_zoom:14. ~min_zoom:13.
+      ~colour:(hex 0xffffff) ~casing:(hex 0xb5b5b5) ();
+    line "footway"
+      (all [ is "highway" [ "footway"; "path"; "bridleway"; "corridor" ]; not_ in_tunnel ])
+      [ stroke ~min_zoom:14. ~z:50 (hex 0xfa8072) (metres 1.5 ~min_px:0.8 ~max_px:4.) ];
+    line "cycleway"
+      (all [ is "highway" [ "cycleway" ]; not_ in_tunnel ])
+      [ stroke ~min_zoom:13. ~z:51 (hex 0x3355ff) (metres 1.5 ~min_px:0.8 ~max_px:4.) ];
+    line "track"
+      (all [ is "highway" [ "track" ]; not_ in_tunnel ])
+      [ stroke ~min_zoom:13. ~z:52 (hex 0x996600) (metres 2.5 ~min_px:0.8 ~max_px:5.) ];
+    line "steps"
+      (all [ is "highway" [ "steps" ]; not_ in_tunnel ])
+      [ stroke ~min_zoom:15. ~z:53 (hex 0xe0604f) (metres 2. ~min_px:1.5 ~max_px:6.) ];
+    line "rail"
+      (all [ is "railway" rails; not_ in_tunnel ])
+      [ stroke ~z:80 (hex 0x707070) (metres 2.5 ~min_px:1.2 ~max_px:5.) ];
+    line "river"
+      (is "waterway" [ "river"; "canal" ])
+      [ stroke ~z:24 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
+    line "stream"
+      (is "waterway" [ "stream"; "ditch"; "drain" ])
+      [ stroke ~min_zoom:12. ~z:25 (hex 0xaad3df) (metres 2. ~min_px:0.7 ~max_px:6.) ];
+    line "coastline" (is "natural" [ "coastline" ]) [ stroke ~z:95 (hex 0x4a7fae) (pixels 1.5) ];
+  |]
+
+let count = Array.length classes
+let name i = classes.(i).name
+
+let classify geometry tags =
+  let rec go i =
+    if i = count then -1
+    else
+      let c = classes.(i) in
+      if c.geometry = geometry && c.select tags then i else go (i + 1)
+  in
+  go 0
+
+let has_fill i = List.exists (fun l -> l.pass = Fill) classes.(i).layers
+let has_stroke i = List.exists (fun l -> l.pass <> Fill) classes.(i).layers
+let background = hex 0xf2efe9

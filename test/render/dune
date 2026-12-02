@@ -1,0 +1,14 @@
+; M6a map pack: format, style table, index bounds and area conservation on the data
+; files (missing ones print SKIP).
+
+(test
+ (name test_render)
+ (libraries engine osm_base osm_geometry osm_render map_format)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))

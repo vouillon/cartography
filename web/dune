@@ -1,0 +1,20 @@
+; M6a viewer: OCaml compiled to WebAssembly (main.bc.wasm.js + main.bc.wasm.assets/) and,
+; from the same sources, to JavaScript (main.bc.js). See README.md.
+(executable
+ (name main)
+ (modes js wasm)
+ (libraries js_of_ocaml map_format)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+; A directory to serve: dune build --build-dir _build-web @web/site
+(rule
+ (alias site)
+ (deps
+  index.html
+  main.bc.js
+  main.bc.wasm.js
+  (glob_files_rec main.bc.wasm.assets/**)
+  (glob_files data/*.pack))
+ (action
+  (progn)))

@@ -1,0 +1,80 @@
+#!/bin/sh
+# Headless smoke test of the viewer: for each pack of web/data/ (monaco, liechtenstein),
+# loads the page in headless Chrome (software GL), waits for the first frame, and checks:
+# no console or WebGL error, a non-blank canvas (pixel statistics), zero-copy section
+# views, and that dragging and wheel-zooming (real input events) keep the point under the
+# cursor in place; at device pixel ratio 2, that the drawing buffer doubles and follows
+# a window resize; prints the HUD statistics and frame times. Also loads Monaco with the
+# js_of_ocaml build (?target=js). Prints SKIP and exits 0 when no headless browser starts.
+#
+#   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
+set -e
+cd "$(dirname "$0")/../.."
+dune build --build-dir _build-web @web/site
+SITE=_build-web/default/web
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-smoke-XXXXXX")
+PORT=${PORT:-8765}
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SITE" > "$WORK/http.log" 2>&1 &
+SERVER=$!
+trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
+sleep 1
+python3 - "$WORK" "$PORT" "$SITE" <<'PY'
+import json, os, sys
+work, port, site = sys.argv[1:4]
+shots = []
+for name in ['monaco', 'liechtenstein']:
+    if os.path.exists(f'{site}/data/{name}.pack'):
+        shots.append({'name': name, 'query': f'pack=data/{name}.pack', 'width': 800, 'height': 600, 'bench': 5,
+                      'interact': True})
+if os.path.exists(f'{site}/data/monaco.pack'):
+    shots.append({'name': 'monaco-dpr2', 'query': 'pack=data/monaco.pack', 'width': 800, 'height': 600, 'dpr': 2,
+                  'resize': [640, 480]})
+    shots.append({'name': 'monaco-js', 'query': 'pack=data/monaco.pack&target=js', 'width': 800, 'height': 600, 'bench': 5})
+json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
+          open(f'{work}/plan.json', 'w'))
+if not shots:
+    print('SKIP: no pack in web/data/ (osmq render-pack DB --out web/data/monaco.pack)')
+PY
+[ -s "$WORK/plan.json" ] || exit 0
+set +e
+node web/test/shoot.mjs "$WORK/plan.json" > "$WORK/out.json"
+code=$?
+set -e
+if [ $code -eq 2 ]; then echo "SKIP: no headless browser"; cat "$WORK/out.json"; exit 0; fi
+python3 - "$WORK/out.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print('browser:', d['browser'])
+failed = 0
+for r in d['results']:
+    problems = []
+    if r['state'] != 'ready': problems.append(f"not ready: {r['state']}")
+    if r['errors']: problems.append(f"console errors: {r['errors']}")
+    if r.get('gl_errors'): problems.append(f"GL errors: {r['gl_errors']}")
+    p = r.get('pixels') or {}
+    if p.get('nonBackground', 0) < 0.02: problems.append(f"canvas nearly blank: {p}")
+    if p.get('colours', 0) < 20: problems.append(f"too few colours: {p}")
+    if r.get('zero_copy') is not True: problems.append('sections copied (zero_copy false)')
+    i = r.get('interaction')
+    if i:
+        close = lambda p, q: abs(p[0] - q[0]) < 0.5 and abs(p[1] - q[1]) < 0.5
+        if not close(i['after_drag'], [400, 250]): problems.append(f"drag: point at {i['after_drag']}, expected (400, 250)")
+        if not close(i['after_wheel'], [400, 250]): problems.append(f"wheel: point moved to {i['after_wheel']}")
+        if abs(i['zoom_after'] - i['zoom_before'] - 1) > 1e-6: problems.append(f"wheel: zoom {i['zoom_before']} -> {i['zoom_after']}")
+    a = r.get('after_resize')
+    if a:
+        dpr = (r.get('stats') or {}).get('dpr', 1)
+        if p.get('width') != 800 * dpr: problems.append(f"drawing buffer {p.get('width')} wide at dpr {dpr}")
+        if a['canvas'] != [640 * dpr, 480 * dpr]: problems.append(f"after resize: drawing buffer {a['canvas']}")
+        if a['frames_after'] <= a['frames_before']: problems.append('no redraw after resize')
+        c = a['old_centre_now_at']
+        if abs(c[0] - 320) > 0.5 or abs(c[1] - 240) > 0.5: problems.append(f"after resize: old centre at {c}")
+    s = r.get('stats') or {}
+    print(f"{'ok  ' if not problems else 'FAIL'} {r['name']}: load {r['load_ms']} ms, z {s.get('zoom', 0):.2f}, "
+          f"{s.get('drawCalls')} draw calls, {s.get('triangles')} triangles, {s.get('segments')} segments, "
+          f"{p.get('nonBackground', 0):.1%} non-background, {p.get('colours')} colours, "
+          f"frame {s.get('frameMs', 0):.1f} ms CPU (HUD mean), {r.get('bench_ms', 0):.0f} ms to completion (bench)")
+    for pr in problems: print('     ', pr)
+    failed += bool(problems)
+sys.exit(1 if failed else 0)
+PY

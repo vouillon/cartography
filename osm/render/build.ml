@@ -1,0 +1,335 @@
+open Engine
+open Map_format
+module F = Osm_geometry.Feature_tables
+module P = F.Polygons
+module L = F.Lines
+module C = F.Coastlines
+module Rules = Osm_geometry.Rules
+module Geom = Spatial_geom.Geom
+module Triangulate = Spatial_geom.Triangulate
+
+type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t }
+
+let tables_of_db db = { polygons = P.table db; lines = L.table db; coastlines = C.table db }
+
+(* ---- Classification ---- *)
+
+let style_class geometry keys values =
+  E.func2 "style_class" Type.(list string) Type.(list string) Type.int
+    (fun keys values -> Style.classify geometry (Rules.zip keys values))
+    keys values
+
+let classified table geometry ~keys ~values =
+  Q.scan table
+  |> Q.with_column "style_class" (style_class geometry keys values)
+  |> Q.filter E.(col "style_class" >= int 0)
+
+let classified_polygons t = classified t.polygons Area ~keys:P.tag_keys ~values:P.tag_values
+let classified_lines t = classified t.lines Line ~keys:L.tag_keys ~values:L.tag_values
+let classified_coastlines t = classified t.coastlines Line ~keys:C.tag_keys ~values:C.tag_values
+let class_has f = E.func1 "class_has" Type.int Type.bool f (col "style_class")
+
+(* ---- Extent and projection ---- *)
+
+(* The centres of the filled areas, one row each. *)
+let centres t =
+  classified_polygons t
+  |> Q.filter (class_has Style.has_fill)
+  |> Q.select
+       [
+         E.((P.min_lon + P.max_lon) / int 2) |> as_ "lon";
+         E.((P.min_lat + P.max_lat) / int 2) |> as_ "lat";
+         P.osm_type;
+         P.osm_id;
+       ]
+  (* One row per element, as the planner must know for the window below: the table is
+     not declared unique on (osm_type, osm_id). *)
+  |> Q.group_by [ P.osm_type; P.osm_id ] [ Agg.first (col "lon") |> as_ "lon"; Agg.first (col "lat") |> as_ "lat" ]
+
+(* The extent of the bulk of the data: from the 0.1th to the 99.9th percentile of the
+   centres of the filled areas, on each axis. Lines, boundaries and the few areas that
+   reach far beyond the extract are left out: the Rhine and its banks run from
+   Liechtenstein to Lake Constance, the maritime boundary of Monaco would make its
+   extent twenty times too large. *)
+let extent t =
+  let n = Table.length (Q.to_table (centres t)) in
+  let range axis =
+    let ranks = [ n / 1000; n - 1 - (n / 1000) ] in
+    let values = ref [] in
+    centres t
+    |> Q.window ~within:[] ~order_by:[ col axis; P.osm_type; P.osm_id ] [ Win.index |> as_ "rank" ]
+    |> Q.filter (E.func1 "is_percentile" Type.int Type.bool (fun r -> List.mem r ranks) (col "rank"))
+    |> Q.iter_rows (fun r -> values := Row.get r (col ~ty:Type.int axis) :: !values);
+    match !values with [ hi; lo ] -> Some (lo, hi) | [ v ] -> Some (v, v) | _ -> None
+  in
+  match (range "lon", range "lat") with
+  | Some (min_lon, max_lon), Some (min_lat, max_lat) -> Some (min_lon, min_lat, max_lon, max_lat)
+  | _ -> None
+
+let deg x = float x *. 1e-7
+
+let frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat : Map_pack.frame =
+  let x0 = Mercator.x_of_lon (deg min_lon) and x1 = Mercator.x_of_lon (deg max_lon) in
+  let y0 = Mercator.y_of_lat (deg min_lat) and y1 = Mercator.y_of_lat (deg max_lat) in
+  let origin_x = Float.round ((x0 +. x1) /. 2.) and origin_y = Float.round ((y0 +. y1) /. 2.) in
+  {
+    origin_x;
+    origin_y;
+    min_x = x0 -. origin_x;
+    min_y = y0 -. origin_y;
+    max_x = x1 -. origin_x;
+    max_y = y1 -. origin_y;
+    units_per_metre = Mercator.units_per_metre (Mercator.lat_of_y origin_y);
+  }
+
+let project (f : Map_pack.frame) ~lon ~lat =
+  (Mercator.x_of_lon (deg lon) -. f.origin_x, Mercator.y_of_lat (deg lat) -. f.origin_y)
+
+let xs (f : Map_pack.frame) lons =
+  E.func1 "mercator_x" Type.(list int) Type.(list float)
+    (List.map (fun lon -> Mercator.x_of_lon (deg lon) -. f.origin_x))
+    lons
+
+let ys (f : Map_pack.frame) lats =
+  E.func1 "mercator_y" Type.(list int) Type.(list float)
+    (List.map (fun lat -> Mercator.y_of_lat (deg lat) -. f.origin_y))
+    lats
+
+(* ---- Fills ---- *)
+
+(* The triangles of a multipolygon, as indices into its vertices. Triangulation runs on
+   the integer coordinates (exact predicates); Mercator is monotone in both axes and
+   nearly affine over one polygon, so the triangles stay valid once projected. *)
+let triangles lons lats rings polygons =
+  let mp =
+    {
+      Geom.Multi_polygon.coords = Geom.Coords.of_arrays (Array.of_list lons) (Array.of_list lats);
+      rings = Array.of_list rings;
+      polygons = Array.of_list polygons;
+    }
+  in
+  let out = Geom.Ints.create () in
+  for p = 0 to Geom.Multi_polygon.num_polygons mp - 1 do
+    Triangulate.polygon ~offset:mp.rings.(mp.polygons.(p)) (Geom.Multi_polygon.polygon mp p) out
+  done;
+  Array.to_list (Geom.Ints.to_array out)
+
+let triangulate =
+  E.func "triangulate" Type.(list int)
+    [
+      (Type.(list int), P.lons); (Type.(list int), P.lats); (Type.(list int), P.rings); (Type.(list int), P.polygons);
+    ]
+    triangles
+
+let fills t ~frame =
+  classified_polygons t
+  |> Q.filter (class_has Style.has_fill)
+  |> Q.order_by [ col "style_class"; P.hilbert; P.osm_type; P.osm_id ]
+  |> Q.select
+       [
+         col "style_class";
+         P.osm_type;
+         P.osm_id;
+         xs frame P.lons |> as_ "xs";
+         ys frame P.lats |> as_ "ys";
+         P.rings;
+         triangulate |> as_ "triangles";
+       ]
+
+(* ---- Strokes ---- *)
+
+let strokes t ~frame =
+  let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) in
+  let lines q ~lons ~lats ~hilbert =
+    q
+    |> Q.select
+         [
+           col "style_class";
+           hilbert |> as_ "hilbert";
+           xs frame lons |> as_ "xs";
+           ys frame lats |> as_ "ys";
+           one_part lons |> as_ "parts";
+           E.bool false |> as_ "closed";
+         ]
+  in
+  let rings =
+    classified_polygons t
+    |> Q.filter (class_has Style.has_stroke)
+    |> Q.select
+         [
+           col "style_class";
+           P.hilbert |> as_ "hilbert";
+           xs frame P.lons |> as_ "xs";
+           ys frame P.lats |> as_ "ys";
+           P.rings |> as_ "parts";
+           E.bool true |> as_ "closed";
+         ]
+  in
+  Q.union
+    [
+      rings;
+      classified_lines t |> lines ~lons:L.lons ~lats:L.lats ~hilbert:L.hilbert;
+      classified_coastlines t |> lines ~lons:C.lons ~lats:C.lats ~hilbert:C.hilbert;
+    ]
+  |> Q.order_by [ col "style_class"; col "hilbert" ]
+
+(* ---- Growable buffers ---- *)
+
+module Grow (K : sig
+  type elt
+  type kind
+
+  val kind : (elt, kind) Bigarray.kind
+end) =
+struct
+  type t = { mutable a : (K.elt, K.kind, Bigarray.c_layout) Bigarray.Array1.t; mutable n : int }
+
+  let create () = { a = Bigarray.Array1.create K.kind Bigarray.c_layout 1024; n = 0 }
+
+  let add t x =
+    let cap = Bigarray.Array1.dim t.a in
+    if t.n = cap then begin
+      let b = Bigarray.Array1.create K.kind Bigarray.c_layout (2 * cap) in
+      Bigarray.Array1.blit t.a (Bigarray.Array1.sub b 0 cap);
+      t.a <- b
+    end;
+    Bigarray.Array1.unsafe_set t.a t.n x;
+    t.n <- t.n + 1
+
+  let length t = t.n
+  let contents t = Bigarray.Array1.sub t.a 0 t.n
+end
+
+module F32 = Grow (struct
+  type elt = float
+  type kind = Bigarray.float32_elt
+
+  let kind = Bigarray.float32
+end)
+
+module I32 = Grow (struct
+  type elt = int32
+  type kind = Bigarray.int32_elt
+
+  let kind = Bigarray.int32
+end)
+
+(* ---- The pack ---- *)
+
+type stats = {
+  features : int array;
+  fill_vertices : int;
+  triangles : int;
+  line_points : int;
+  segments : int;
+  batches : int;
+  farthest : float;
+}
+
+let ints = Type.(list int)
+let floats = Type.(list float)
+
+(* Ranges of the classes in a buffer, filled in class order. *)
+let ranges () = Array.make Style.count (0, 0)
+
+let extend r c ~first ~last =
+  let f, n = r.(c) in
+  r.(c) <- (if n = 0 then (first, last - first) else (f, last - f))
+
+let pack t =
+  let frame =
+    match extent t with
+    | Some (min_lon, min_lat, max_lon, max_lat) -> frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
+    | None -> failwith "render-pack: no filled area to draw"
+  in
+  let features = Array.make Style.count 0 in
+  (* Fills: vertices, then the triangles offset by the first vertex of the feature. *)
+  let fill_xy = F32.create () and fill_idx = I32.create () and fill_ranges = ranges () in
+  Q.iter_rows
+    (fun r ->
+      let c = Row.get r (col ~ty:Type.int "style_class") in
+      let base = F32.length fill_xy / 2 and first = I32.length fill_idx in
+      List.iter2
+        (fun x y ->
+          F32.add fill_xy x;
+          F32.add fill_xy y)
+        (Row.get r (col ~ty:floats "xs"))
+        (Row.get r (col ~ty:floats "ys"));
+      List.iter (fun i -> I32.add fill_idx (Int32.of_int (base + i))) (Row.get r (col ~ty:ints "triangles"));
+      features.(c) <- features.(c) + 1;
+      extend fill_ranges c ~first ~last:(I32.length fill_idx))
+    (fills t ~frame);
+  (* Strokes: each part (closed again for rings) followed by a break point. *)
+  let line_xy = F32.create () and line_ranges = ranges () in
+  let point x y =
+    F32.add line_xy x;
+    F32.add line_xy y
+  in
+  Q.iter_rows
+    (fun r ->
+      let c = Row.get r (col ~ty:Type.int "style_class") in
+      let xs = Array.of_list (Row.get r (col ~ty:floats "xs")) in
+      let ys = Array.of_list (Row.get r (col ~ty:floats "ys")) in
+      let parts = Array.of_list (Row.get r (col ~ty:ints "parts")) in
+      let closed = Row.get r (col ~ty:Type.bool "closed") in
+      let first = F32.length line_xy / 2 in
+      for k = 0 to Array.length parts - 2 do
+        let a = parts.(k) and b = parts.(k + 1) in
+        if b - a >= 2 then begin
+          for i = a to b - 1 do
+            point xs.(i) ys.(i)
+          done;
+          if closed then point xs.(a) ys.(a);
+          point Map_pack.break Map_pack.break
+        end
+      done;
+      if not (Style.has_fill c) then features.(c) <- features.(c) + 1;
+      extend line_ranges c ~first ~last:(F32.length line_xy / 2))
+    (strokes t ~frame);
+  let batches =
+    Style.classes |> Array.to_list
+    |> List.mapi (fun c (cls : Style.style_class) ->
+        List.map
+          (fun (l : Style.layer) ->
+            let kind, (first, count) =
+              match l.pass with
+              | Fill -> (Map_pack.Triangles, fill_ranges.(c))
+              | Outline | Casing | Inline -> (Segments, line_ranges.(c))
+            in
+            { Map_pack.cls = c; kind; pass = l.pass; z = l.z; first; count; paint = l.paint })
+          cls.layers)
+    |> List.concat
+    |> List.stable_sort (fun (a : Map_pack.batch) b -> compare a.z b.z)
+    |> Array.of_list
+  in
+  let p =
+    {
+      Map_pack.frame;
+      background = Style.background;
+      classes = Array.map (fun (c : Style.style_class) -> c.name) Style.classes;
+      batches;
+      fill_xy = F32.contents fill_xy;
+      fill_idx = I32.contents fill_idx;
+      line_xy = F32.contents line_xy;
+    }
+  in
+  Map_pack.check p;
+  ( p,
+    {
+      features;
+      fill_vertices = F32.length fill_xy / 2;
+      triangles = I32.length fill_idx / 3;
+      line_points = F32.length line_xy / 2;
+      segments = Map_pack.segments p;
+      batches = Array.length batches;
+      farthest =
+        List.fold_left
+          (fun m a ->
+            let r = ref m in
+            for i = 0 to Bigarray.Array1.dim a - 1 do
+              let v = Float.abs a.{i} in
+              if not (Map_pack.is_break v) then r := Float.max !r v
+            done;
+            !r)
+          0. [ p.fill_xy; p.line_xy ];
+    } )

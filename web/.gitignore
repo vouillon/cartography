@@ -1,0 +1,2 @@
+# Map packs are build products: osmq render-pack DB --out web/data/NAME.pack
+data/*.pack

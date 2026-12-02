@@ -1,0 +1,39 @@
+(** A thin layer over WebGL2: context creation, shader programs, buffers uploaded from
+    Bigarrays, error collection. Everything else is called directly on the context. *)
+
+open Js_of_ocaml
+
+type ctx = WebGL2.renderingContext Js.t
+
+val create : ?msaa:bool -> Dom_html.canvasElement Js.t -> ctx
+(** A WebGL2 context with MSAA ([antialias], unless [~msaa:false]), no alpha channel, no
+    depth buffer.
+    @raise Failure if WebGL2 is not available. *)
+
+val program : ctx -> name:string -> vertex:string -> fragment:string -> WebGL.program Js.t
+(** Compiles and links. @raise Failure with the info log. *)
+
+val attrib : ctx -> WebGL.program Js.t -> string -> int
+(** @raise Failure if the program has no such active attribute. *)
+
+val uniform : ctx -> WebGL.program Js.t -> string -> 'a WebGL.uniformLocation Js.t
+
+val typed_array :
+  ('t, 'b, 'e) Typed_array.kind ->
+  ('b, 'e, Bigarray.c_layout) Bigarray.Array1.t ->
+  ('t, 'b, 'e) Typed_array.typedArray Js.t
+(** The typed array behind a Bigarray: the same memory, no copy (with wasm_of_ocaml and
+    js_of_ocaml, a Bigarray is a typed array plus a header). *)
+
+val static_buffer : ctx -> WebGL.bufferTarget -> #Typed_array.arrayBufferView Js.t -> WebGL.buffer Js.t
+(** A buffer with [STATIC_DRAW] contents, left bound to the target. *)
+
+val check : ctx -> string -> unit
+(** Records [getError] (if any) with a context message: see {!errors}. *)
+
+val errors : unit -> string list
+(** GL errors and failures recorded so far, oldest first; each is also logged with
+    [console.error]. *)
+
+val report : string -> unit
+(** Records an error message. *)

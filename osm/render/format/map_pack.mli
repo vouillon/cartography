@@ -1,0 +1,129 @@
+(** The map pack of M6a: one file holding a whole extract, ready to draw.
+
+    A {!Container} with magic ["OSMPACK\000"], version 1, and these sections:
+
+    {v
+    name         type  elements   contents
+    frame        f64   8          origin_x, origin_y, min_x, min_y, max_x, max_y,
+                                  units_per_metre, 0
+    background   f32   4          r, g, b, a of the land (nothing drawn)
+    class_names  u8    bytes      style class names, each followed by '\n'
+    batches      i32   8 per      class, kind, pass, z, first, count, 0, 0
+                       batch
+    paints       f32   12 per     r, g, b, a, width_m, min_px, max_px, extra_px,
+                       batch      min_zoom, 0, 0, 0
+    fill_xy      f32   2 per      fill vertices (x, y)
+                       vertex
+    fill_idx     u32   3 per      triangles: indices into fill_xy
+                       triangle
+    line_xy      f32   2 per      polylines (x, y); consecutive lines are separated
+                       point      by one break point ({!break})
+    v}
+
+    {b Coordinates.} Web Mercator metres ({!Mercator}) relative to the origin
+    [(origin_x, origin_y)], the rounded centre of the frame's extent, stored as [float32]. The
+    farthest coordinates of the slice's extracts are 34 km from the origin (the maritime
+    boundary of Monaco) and 61 km (the Rhine, north of Liechtenstein; [osmq render-pack]
+    prints this figure): below 2{^16} m, so the float32 spacing is at most
+    [2{^16-24}] m = 3.9 mm, a fortieth of a pixel at zoom 20 (0.15 Mercator metre per
+    pixel), and finer near the origin, where the data is. The client keeps the camera
+    relative to the same origin in float64 and passes only differences of the order of
+    the extent to the GPU. Larger regions (M6b) need one origin per chunk.
+
+    {b Batches} are the draw calls, in drawing order (increasing [z], each one a layer of
+    a style class): the style table compiled to what the client needs, so that the client
+    has no style of its own.
+    - [kind] 0 (triangles): indices [first .. first + count - 1] of [fill_idx].
+    - [kind] 1 (segments): points [first .. first + count - 1] of [line_xy], drawn as the
+      [count - 1] segments between consecutive points; a segment touching a break point is
+      not drawn. The stroke is [width_px] wide ({!width_px}) with round joins and caps.
+    - [pass]: 0 fill, 1 outline (a stroke along the rings of an area class), 2 casing, 3
+      inline (road casing: the same lines drawn twice, wider and darker first; the
+      style puts every road casing below every road inline, so junctions merge).
+    - [min_zoom]: the batch is not drawn below this zoom.
+
+    All batches of a class share its geometry: its triangles and its lines are contiguous
+    ranges, and features are in Hilbert order within a class. *)
+
+type colour = { r : float; g : float; b : float; a : float }
+(** Components in [\[0, 1\]], not premultiplied. *)
+
+type width = {
+  metres : float;  (** Ground metres; 0 for a constant pixel width. *)
+  min_px : float;
+  max_px : float;
+}
+
+type kind = Triangles | Segments
+type pass = Fill | Outline | Casing | Inline
+
+type paint = {
+  colour : colour;
+  width : width;  (** Unused by fills. *)
+  extra_px : float;  (** Added to the clamped width: a casing's two borders. *)
+  min_zoom : float;
+}
+
+type batch = { cls : int; kind : kind; pass : pass; z : int; first : int; count : int; paint : paint }
+
+type frame = {
+  origin_x : float;
+  origin_y : float;
+  min_x : float;
+  min_y : float;
+  max_x : float;
+  max_y : float;
+      (** The extent of the bulk of the data, relative to the origin: what the client
+          frames initially. Features may lie outside it (the build trims the outermost
+          0.1% of the filled areas, see [Osm_render.Build.extent]). *)
+  units_per_metre : float;  (** {!Mercator.units_per_metre} at the origin. *)
+}
+
+type float32s = Container.float32s
+type int32s = Container.int32s
+
+type t = {
+  frame : frame;
+  background : colour;
+  classes : string array;
+  batches : batch array;
+  fill_xy : float32s;
+  fill_idx : int32s;
+  line_xy : float32s;
+}
+
+val magic : string
+val version : int
+
+val break : float
+(** The coordinates of a break point in [line_xy]: [1e30] (both). *)
+
+val is_break : float -> bool
+(** [abs x > 1e29]. *)
+
+val width_px : frame -> paint -> zoom:float -> float
+(** The width of a stroke in CSS pixels: [metres] converted to pixels at the zoom (or 0
+    when [metres = 0]), clamped to [\[min_px, max_px\]], plus [extra_px]. *)
+
+val to_bytes : t -> bytes
+
+val read : ?indices:bool -> Container.source -> t
+(** Reads and {!check}s a pack (with [?indices] as for {!check}). The arrays are those of the source (in place when the
+    source allows it).
+    @raise Container.Format_error *)
+
+val check : ?indices:bool -> t -> unit
+(** Section sizes, triangle indices within [fill_xy] (unless [~indices:false]: a WebGL
+    client may skip that scan, since WebGL itself rejects out-of-range indices at draw
+    time), batch ranges within their buffers,
+    class ids within [classes], batches sorted by [z], the casing of a class before its
+    inline.
+    @raise Container.Format_error otherwise. *)
+
+val triangles : t -> int
+val segments : t -> int
+(** Drawable segments of [line_xy] (not touching a break point). *)
+
+val kind_code : kind -> int
+val pass_code : pass -> int
+val pass_name : pass -> string

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>osm-ng map</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #f2efe9; }
+  #map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #map:active { cursor: grabbing; }
+  #hud { position: fixed; left: 8px; top: 8px; z-index: 1; padding: 4px 6px; white-space: pre;
+         font: 12px/1.35 ui-monospace, monospace; color: #222; background: rgba(255, 255, 255, 0.85);
+         pointer-events: none; }
+</style>
+</head>
+<body>
+<script>
+  // ?target=js loads the js_of_ocaml build of the same OCaml code instead of the
+  // wasm_of_ocaml one; ?hud=0 hides the overlay (screenshots).
+  const params = new URLSearchParams(location.search);
+  if (params.get('hud') === '0') document.head.insertAdjacentHTML('beforeend', '<style>#hud{display:none}</style>');
+  const script = document.createElement('script');
+  script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
+  document.body.appendChild(script);
+</script>
+</body>
+</html>

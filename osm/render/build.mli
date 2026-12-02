@@ -1,0 +1,78 @@
+(** The map pack of an extract ({!Map_format.Map_pack}), built from the feature tables
+    of [geometry/] ({!Osm_geometry.Feature_tables}) by engine queries:
+
+    + the features are classified: a [style_class] column computed from their tags
+      ({!Style.classify}); features without a class are dropped;
+    + the extent of the bulk of the filled areas gives the frame (the Mercator origin);
+    + areas with a fill get their coordinates projected and their multipolygon
+      triangulated ({!Spatial_geom.Triangulate}) by row functions;
+    + lines, coastlines and the rings of areas with a stroke (outlines, boundaries) are
+      projected into one stream of polylines;
+    + both streams are sorted by class then Hilbert key, and appended to the buffers of
+      the pack, which records the range of each class: the layers of {!Style.classes}
+      become the batches, sorted by [z]. *)
+
+open Engine
+open Map_format
+
+type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t }
+(** Bound to the declarations of {!Osm_geometry.Feature_tables}. *)
+
+val tables_of_db : Db.t -> tables
+
+(** {1 The queries} *)
+
+val style_class : Style.geometry -> string list E.t -> string list E.t -> int E.t
+(** {!Style.classify} of the tags of a row ([-1]: no class). *)
+
+val classified_polygons : tables -> Q.t
+(** The polygons with a class: their columns and [style_class]. *)
+
+val extent : tables -> (int * int * int * int) option
+(** [min_lon, min_lat, max_lon, max_lat] of the bulk of the data: from the 0.1th to the 99.9th
+    percentile of the centres of the classified areas with a fill, on each axis (a window
+    query ranking them). Lines, boundaries and the few areas reaching far beyond the
+    extract (a river and its banks flowing out of it, a maritime boundary) are left
+    out. The frame's origin is its centre, and the client's initial view fits it. [None]
+    when there is no filled area. *)
+
+val fills : tables -> frame:Map_pack.frame -> Q.t
+(** The polygons of classes with a fill: [style_class], [osm_type], [osm_id], projected
+    [xs], [ys] (float lists, relative to the origin), [rings] and [triangles] (vertex
+    indices, three per triangle), sorted by [style_class] then Hilbert key. *)
+
+val strokes : tables -> frame:Map_pack.frame -> Q.t
+(** The polylines of classes with a stroke: [style_class], [hilbert], [xs], [ys], [parts]
+    (offsets of the parts in [xs], as {!Osm_geometry.Feature_tables.Polygons.rings}, with
+    the final offset) and [closed] (rings: the first point is repeated at the end),
+    sorted by [style_class] then [hilbert]. *)
+
+val triangles : int list -> int list -> int list -> int list -> int list
+(** [triangles lons lats rings polygons]: the row function behind [triangles] in {!fills}:
+    {!Spatial_geom.Triangulate} of each polygon of the multipolygon, on the integer
+    coordinates, as indices into its vertices. *)
+
+(** {1 Projection} *)
+
+val frame_of_extent : min_lon:int -> min_lat:int -> max_lon:int -> max_lat:int -> Map_pack.frame
+(** Coordinates in 1e-7 degree. The origin is the centre of the extent in Mercator
+    metres, rounded to the metre. *)
+
+val project : Map_pack.frame -> lon:int -> lat:int -> float * float
+(** Mercator metres relative to the origin (float64, before rounding to float32). *)
+
+(** {1 The pack} *)
+
+type stats = {
+  features : int array;  (** Per class. *)
+  fill_vertices : int;
+  triangles : int;
+  line_points : int;  (** Including the break points. *)
+  segments : int;
+  batches : int;
+  farthest : float;
+      (** The largest coordinate (absolute value, Mercator metres from the origin): its
+          float32 spacing bounds the rounding of the pack's coordinates. *)
+}
+
+val pack : tables -> Map_pack.t * stats

@@ -1,0 +1,45 @@
+(** The style of M6a: a small table of hard-coded style classes (PLAN §9.3, "compiled
+    style classes").
+
+    A class says which features it takes (a predicate on their tags) and how to draw
+    them: a list of layers, each a fill or a stroke at a [z] (drawing order) with a
+    minimum zoom. The table is plain data: {!Build} classifies the features with it
+    through an engine query and exports the layers into the map pack ({!Map_format.Map_pack},
+    section [batches]), so the client has no style of its own.
+
+    Classification: a feature gets the first class of its geometry (in table order) whose
+    predicate holds; features with no class are not drawn. Areas come from
+    [geometry/polygons]; lines from [geometry/lines] and [geometry/coastlines]. An area
+    class may also stroke its rings (building outlines, administrative boundaries). *)
+
+open Map_format
+
+type tags = (string * string) list
+type geometry = Area | Line
+type layer = { pass : Map_pack.pass; z : int; paint : Map_pack.paint }
+
+type style_class = {
+  name : string;
+  geometry : geometry;
+  select : tags -> bool;
+  layers : layer list;
+}
+
+val classes : style_class array
+(** In classification order; a class id is its index. *)
+
+val count : int
+val name : int -> string
+
+val classify : geometry -> tags -> int
+(** The class id of a feature, or [-1] when it has none. *)
+
+val has_fill : int -> bool
+(** The class has a [Fill] layer (its polygons are triangulated). *)
+
+val has_stroke : int -> bool
+(** The class has a stroke layer: for an area class, its rings are also stored as lines. *)
+
+val background : Map_pack.colour
+(** The colour of land where nothing is drawn: neutral, since sea polygons are not built
+    yet (the sea is the background too, only the coastline line separates it). *)
