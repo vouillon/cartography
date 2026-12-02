@@ -12,6 +12,8 @@
   #hud { position: fixed; left: 8px; top: 8px; z-index: 1; padding: 4px 6px; white-space: pre;
          font: 12px/1.35 ui-monospace, monospace; color: #222; background: rgba(255, 255, 255, 0.85);
          pointer-events: none; }
+  #routing { position: fixed; right: 8px; top: 8px; z-index: 1; padding: 4px; display: flex; gap: 4px;
+             font: 13px ui-sans-serif, sans-serif; background: rgba(255, 255, 255, 0.85); }
 </style>
 </head>
 <body>
@@ -19,7 +21,7 @@
   // ?target=js loads the js_of_ocaml build of the same OCaml code instead of the
   // wasm_of_ocaml one; ?hud=0 hides the overlay (screenshots).
   const params = new URLSearchParams(location.search);
-  if (params.get('hud') === '0') document.head.insertAdjacentHTML('beforeend', '<style>#hud{display:none}</style>');
+  if (params.get('hud') === '0') document.head.insertAdjacentHTML('beforeend', '<style>#hud,#routing{display:none}</style>');
   const script = document.createElement('script');
   script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
   document.body.appendChild(script);

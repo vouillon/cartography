@@ -1,0 +1,141 @@
+// Headless Chrome through the DevTools protocol, with no dependency (Node >= 22:
+// global fetch and WebSocket): the shared part of shoot.mjs and route.mjs.
+
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export const candidates = (plan) => [plan.chrome, '/usr/bin/google-chrome', '/snap/bin/chromium', '/usr/bin/chromium'].filter(
+  (c) => c && existsSync(c),
+);
+
+// Software GL by default, so results do not depend on the machine. OSM_NG_GL=gpu uses the
+// real GPU (ANGLE on EGL), for meaningful frame times; OSM_NG_GL=<angle backend> picks
+// another ANGLE backend (e.g. vulkan).
+export const defaultGl = process.env.OSM_NG_GL || 'swiftshader';
+const glFlags = (gl) =>
+  gl === 'swiftshader'
+    ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+    : ['--enable-gpu', '--ignore-gpu-blocklist', `--use-angle=${gl === 'gpu' ? 'gl-egl' : gl}`];
+
+export async function launch(bin, plan, gl = defaultGl) {
+  const profile = mkdtempSync(join(plan.tmp || tmpdir(), 'osm-ng-chrome-'));
+  const proc = spawn(
+    bin,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--no-first-run',
+      '--disable-gpu-sandbox',
+      ...glFlags(gl),
+      '--hide-scrollbars',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${profile}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+  let stderr = '';
+  proc.stderr.on('data', (d) => (stderr += d));
+  for (let i = 0; i < 300; i++) {
+    const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    if (m) return { proc, profile, ws: m[1] };
+    if (proc.exitCode !== null) break;
+    await sleep(100);
+  }
+  proc.kill('SIGKILL');
+  rmSync(profile, { recursive: true, force: true });
+  throw new Error(`${bin} did not start: ${stderr.slice(0, 500)}`);
+}
+
+export class Cdp {
+  constructor(url) {
+    this.ws = new WebSocket(url);
+    this.id = 0;
+    this.pending = new Map();
+    this.listeners = [];
+    this.ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id !== undefined && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      } else for (const l of this.listeners) l(msg);
+    };
+  }
+  open() {
+    return new Promise((resolve, reject) => {
+      this.ws.onopen = resolve;
+      this.ws.onerror = reject;
+    });
+  }
+  send(method, params = {}, sessionId) {
+    const id = ++this.id;
+    this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+}
+
+export async function evaluate(cdp, session, expression) {
+  const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, session);
+  if (r.exceptionDetails) throw new Error(`${expression}: ${JSON.stringify(r.exceptionDetails).slice(0, 400)}`);
+  return r.result.value;
+}
+
+
+// Starts the first browser of the candidates that works: { proc, profile, ws, bin },
+// or null with the reasons in tried.
+export async function start(plan, tried, gl = defaultGl) {
+  for (const bin of candidates(plan)) {
+    try {
+      const b = await launch(bin, plan, gl);
+      b.bin = bin;
+      b.gl = gl;
+      return b;
+    } catch (e) {
+      tried.push(String(e.message).slice(0, 300));
+    }
+  }
+  return null;
+}
+
+export async function stop(browser) {
+  browser.proc.kill('SIGKILL');
+  await sleep(300);
+  rmSync(browser.profile, { recursive: true, force: true });
+}
+
+// Opens a page in a new target and waits for window.__map.ready (or failed):
+// { targetId, sessionId, state, errors, load_ms, detach }.
+export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 120000 }) {
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const errors = [];
+  const listener = (msg) => {
+    if (msg.sessionId !== sessionId) return;
+    if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'assert'))
+      errors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
+    if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+    if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') errors.push(`${msg.params.entry.text} ${msg.params.entry.url || ''}`);
+  };
+  cdp.listeners.push(listener);
+  for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
+  const t0 = Date.now();
+  await cdp.send('Page.navigate', { url }, sessionId);
+  let state = null;
+  while (Date.now() - t0 < timeout_ms) {
+    state = await evaluate(cdp, sessionId, 'window.__map ? (window.__map.ready ? "ready" : (window.__map.failed || null)) : null').catch(() => null);
+    if (state) break;
+    await sleep(200);
+  }
+  const detach = async () => {
+    cdp.listeners = cdp.listeners.filter((l) => l !== listener);
+    await cdp.send('Target.closeTarget', { targetId });
+  };
+  return { targetId, sessionId, state, errors, load_ms: Date.now() - t0, detach };
+}

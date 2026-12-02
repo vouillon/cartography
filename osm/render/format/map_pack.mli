@@ -101,6 +101,20 @@ val break : float
 val is_break : float -> bool
 (** [abs x > 1e29]. *)
 
+val x_of_lon : frame -> int -> float
+(** A longitude in 10{^-7} degree (OSM fixed point) to [x] in the frame: Mercator metres
+    from the origin. The one projection of the build side: the map pack and the routing
+    pack ({!Route_pack}) both use it, so a route overlays the map exactly. *)
+
+val y_of_lat : frame -> int -> float
+val project : frame -> lon:int -> lat:int -> float * float
+
+val frame_floats : frame -> float array
+(** The 8 values of the [frame] section. *)
+
+val frame_of_floats : (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> frame
+(** @raise Container.Format_error if fewer than 7 values. *)
+
 val width_px : frame -> paint -> zoom:float -> float
 (** The width of a stroke in CSS pixels: [metres] converted to pixels at the zoom (or 0
     when [metres = 0]), clamped to [\[min_px, max_px\]], plus [extra_px]. *)

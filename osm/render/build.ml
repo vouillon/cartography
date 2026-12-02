@@ -82,17 +82,16 @@ let frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat : Map_pack.frame =
     units_per_metre = Mercator.units_per_metre (Mercator.lat_of_y origin_y);
   }
 
-let project (f : Map_pack.frame) ~lon ~lat =
-  (Mercator.x_of_lon (deg lon) -. f.origin_x, Mercator.y_of_lat (deg lat) -. f.origin_y)
+let project = Map_pack.project
 
 let xs (f : Map_pack.frame) lons =
   E.func1 "mercator_x" Type.(list int) Type.(list float)
-    (List.map (fun lon -> Mercator.x_of_lon (deg lon) -. f.origin_x))
+    (List.map (Map_pack.x_of_lon f))
     lons
 
 let ys (f : Map_pack.frame) lats =
   E.func1 "mercator_y" Type.(list int) Type.(list float)
-    (List.map (fun lat -> Mercator.y_of_lat (deg lat) -. f.origin_y))
+    (List.map (Map_pack.y_of_lat f))
     lats
 
 (* ---- Fills ---- *)

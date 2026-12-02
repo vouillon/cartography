@@ -7,6 +7,15 @@
 //!     customise for each metric (default: every edge attribute), run N
 //!     random queries with unpacking, compare with Dijkstra, print timings
 //! cch stats CCH
+//! cch route PACK QUERIES [--polyline 1]
+//!     the reference of the browser tests: for each line `metric x0 y0 x1 y1
+//!     max_dist` of QUERIES (frame coordinates, f64 as printed by
+//!     JavaScript), snaps both points and routes through the runtime's
+//!     export table (the code of the wasm module, natively); prints one line
+//!     per query (see `cmd_route`), and the polyline after it if asked
+//! cch bench-pack PACK [--queries N] [--runs R] [--seed S]
+//!     timings of the runtime on a routing pack: open, customisation per
+//!     metric, snap, route (queries, unpacking, polyline)
 //! ```
 
 use cch_build::cch::{Cch, Graph, INF, Metric, Query};
@@ -24,7 +33,7 @@ fn die(msg: &str) -> ! {
 }
 
 fn usage() -> ! {
-    die("usage: cch build GRAPH OUT.cch [--leaf N] [--fraction F]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH")
+    die("usage: cch build GRAPH OUT.cch [--leaf N] [--fraction F]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -227,12 +236,168 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
     }
 }
 
+/// One output line per query:
+/// `snap0 snap1 route cost length_dm points arcs kind edge0 seg0 edge1 seg1 x0 y0 x1 y1`
+/// (statuses as in `cch::ffi`; route fields 0 unless both snaps were found;
+/// the snapped points last, shortest round-trip `f64`), then with
+/// `--polyline 1` a line `P x y x y ...` (the polyline's `f32` values).
+fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
+    use cch_build::cch::ffi::*;
+    let polyline = num(o, "polyline", 0u32) == 1;
+    let bytes = read(pack_path);
+    let mut rt = cch_build::runtime::Runtime::open(&bytes).unwrap_or_else(|e| die(&format!("{pack_path}: rt_open error {e}")));
+    let metrics = rt.out()[OUT_PROFILES] as u32 + 1;
+    for k in 0..metrics {
+        if rt.customize(k) != OK {
+            die("customisation failed");
+        }
+    }
+    let text = std::fs::read_to_string(queries).unwrap_or_else(|e| die(&format!("{queries}: {e}")));
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<f64> = line.split_whitespace().map(|w| w.parse().unwrap_or_else(|_| die(&format!("{queries}:{}: bad number {w}", i + 1)))).collect();
+        if f.len() != 6 {
+            die(&format!("{queries}:{}: expected metric x0 y0 x1 y1 max_dist", i + 1));
+        }
+        let k = f[0] as u32;
+        let s0 = rt.snap(0, k, f[1], f[2], f[5]);
+        let s1 = rt.snap(1, k, f[3], f[4], f[5]);
+        let r = if s0 == OK && s1 == OK { rt.route(k) } else { ERR_NO_SNAP };
+        let o = rt.out();
+        let g = |i: usize| if r == OK { o[i] } else { 0.0 };
+        let sn = |slot: usize, i: usize| o[OUT_SNAP + SNAP_LEN * slot + i];
+        out.push_str(&format!(
+            "{s0} {s1} {r} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+            g(OUT_COST), g(OUT_LENGTH_DM), g(OUT_POINTS), g(OUT_PATH_ARCS), g(OUT_KIND),
+            sn(0, SNAP_EDGE), sn(0, SNAP_SEG), sn(1, SNAP_EDGE), sn(1, SNAP_SEG),
+            sn(0, SNAP_X), sn(0, SNAP_Y), sn(1, SNAP_X), sn(1, SNAP_Y)
+        ));
+        if polyline {
+            out.push('P');
+            if r == OK {
+                for v in rt.polyline() {
+                    out.push_str(&format!(" {v:?}"));
+                }
+            }
+            out.push('\n');
+        }
+    }
+    print!("{out}");
+}
+
+fn loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg").map_or_else(|_| "?".into(), |l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+}
+
+/// Timings of the runtime through its export table. Every figure is the
+/// minimum over `runs` passes (the machine may be loaded: the load average is
+/// printed with them), each pass timing `queries` operations as one block.
+fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
+    use cch_build::cch::ffi::*;
+    let queries: usize = num(o, "queries", 10_000);
+    let runs: usize = num(o, "runs", 5).max(1);
+    let seed: u64 = num(o, "seed", 1);
+    let bytes = read(pack_path);
+    println!("load average before: {}", loadavg());
+    let mut opens = Vec::new();
+    for _ in 0..runs {
+        let t = Instant::now();
+        let rt = cch_build::runtime::Runtime::open(&bytes).unwrap_or_else(|e| die(&format!("rt_open error {e}")));
+        opens.push(t.elapsed());
+        drop(rt);
+    }
+    opens.sort();
+    let mut rt = cch_build::runtime::Runtime::open(&bytes).unwrap();
+    let pack = cch_build::cch::pack::Pack::from_bytes(&bytes).unwrap();
+    println!(
+        "pack {pack_path}: {} bytes, {} nodes, {} arcs, {} edges, {} segments; runtime allocates {:.1} MB at open; zero-copy {}",
+        bytes.len(), rt.out()[OUT_NODES], rt.out()[OUT_ARCS], rt.out()[OUT_EDGES], rt.out()[OUT_SEGMENTS], rt.out()[OUT_BYTES] / 1e6,
+        rt.out()[OUT_ZERO_COPY] == 1.0
+    );
+    println!("open (copy, parse, validate, components, snapping tree, allocations): min {} median {}", ms(opens[0]), ms(opens[runs / 2]));
+    let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in pack.shape_xy.as_chunks::<2>().0 {
+        ext = [ext[0].min(p[0] as f64), ext[1].min(p[1] as f64), ext[2].max(p[0] as f64), ext[3].max(p[1] as f64)];
+    }
+    let metrics = pack.metric_count() as u32;
+    let names: Vec<&str> = pack.profiles.iter().copied().chain(std::iter::once("length_dm")).collect();
+    let min = |v: &mut Vec<Duration>| {
+        v.sort();
+        v[0]
+    };
+    for k in 0..metrics {
+        // Snapping restricted to the largest strongly connected component.
+        let w = pack.weights(k as usize);
+        let open = (0..pack.edge_count())
+            .filter(|&e| pack.edge_arcs[e].iter().any(|&a| a != cch_build::cch::INVALID && w[a as usize] != INF))
+            .count();
+        let snappable = pack.edge_mask.iter().filter(|&&m| m & (1 << k) != 0).count();
+        let mut t = Vec::new();
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            if rt.customize(k) != OK {
+                die("customisation failed");
+            }
+            t.push(t0.elapsed());
+        }
+        let custom = min(&mut t);
+        let mut rng = Rng::new(seed);
+        let pts: Vec<(f64, f64)> = (0..2 * queries)
+            .map(|_| (ext[0] + rng.unit() * (ext[2] - ext[0]), ext[1] + rng.unit() * (ext[3] - ext[1])))
+            .collect();
+        // Each pass snaps both points of every query, then does the step measured.
+        let mut pass = |step: &mut dyn FnMut(&mut cch_build::runtime::Runtime)| {
+            let mut v = Vec::new();
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                for i in 0..queries {
+                    let (a, b) = (pts[2 * i], pts[2 * i + 1]);
+                    if rt.snap(0, k, a.0, a.1, f64::INFINITY) == OK && rt.snap(1, k, b.0, b.1, f64::INFINITY) == OK {
+                        step(&mut rt);
+                    }
+                }
+                v.push(t0.elapsed());
+            }
+            min(&mut v)
+        };
+        let snaps = pass(&mut |_| ());
+        let costs = pass(&mut |rt| {
+            rt.route_cost(k);
+        });
+        let routes = pass(&mut |rt| {
+            rt.route(k);
+        });
+        let (mut found, mut q, mut points) = (0usize, 0.0, 0.0);
+        for i in 0..queries {
+            let (a, b) = (pts[2 * i], pts[2 * i + 1]);
+            if rt.snap(0, k, a.0, a.1, f64::INFINITY) == OK && rt.snap(1, k, b.0, b.1, f64::INFINITY) == OK && rt.route(k) == OK {
+                found += 1;
+                q += rt.out()[OUT_QUERIES];
+                points += rt.out()[OUT_POINTS];
+            }
+        }
+        let per = |d: Duration| d.as_secs_f64() * 1e6 / queries as f64;
+        println!(
+            "metric {:<9} {snappable} of {open} open edges snappable ({} outside the largest component); customise {}; snap {:.2} µs; \
+             query {:.2} µs ({:.1} CCH queries); unpack + polyline {:.2} µs ({:.0} points); route {:.2} µs; {found} routes of {queries}",
+            names[k as usize], open - snappable, ms(custom), per(snaps) / 2.0, per(costs) - per(snaps), q / found.max(1) as f64,
+            per(routes) - per(costs), points / found.max(1) as f64, per(routes) - per(snaps)
+        );
+    }
+    println!("load average after: {} (minimum of {runs} passes each)", loadavg());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("build") if args.len() >= 3 => cmd_build(&args[1], &args[2], &opts(&args[3..])),
         Some("check") if args.len() >= 3 => cmd_check(&args[1], &args[2], &opts(&args[3..])),
         Some("stats") if args.len() == 2 => cmd_stats(&args[1]),
+        Some("route") if args.len() >= 3 => cmd_route(&args[1], &args[2], &opts(&args[3..])),
+        Some("bench-pack") if args.len() >= 2 => cmd_bench_pack(&args[1], &opts(&args[2..])),
         _ => usage(),
     }
 }

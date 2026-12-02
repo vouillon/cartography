@@ -1,0 +1,90 @@
+//! The routing runtime through its export table ([`cch::ffi`]), as the
+//! browser calls it: a safe wrapper for the native tests and the `cch route`
+//! reference tool, so that they run exactly the code path of the wasm
+//! module.
+
+use cch::ffi::{self, Handle, OUT_LEN, OUT_POINTS};
+
+/// An open routing pack.
+pub struct Runtime {
+    h: *mut Handle,
+}
+
+impl Runtime {
+    /// Copies `bytes` into an `rt_alloc` buffer and opens it. `Err` holds
+    /// `rt_error()`.
+    pub fn open(bytes: &[u8]) -> Result<Self, i32> {
+        let p = ffi::rt_alloc(bytes.len());
+        if p.is_null() {
+            return Err(ffi::ERR_ARG);
+        }
+        // SAFETY: `p` holds `bytes.len()` writable bytes; `rt_open` takes it.
+        let h = unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            ffi::rt_open(p, bytes.len())
+        };
+        if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+    }
+
+    /// The result record.
+    pub fn out(&self) -> &[f64] {
+        // SAFETY: an open handle's record has OUT_LEN values and lives as long
+        // as the handle.
+        unsafe { core::slice::from_raw_parts(ffi::rt_out(self.h), OUT_LEN) }
+    }
+
+    /// The points of the last route, `x, y` interleaved.
+    pub fn polyline(&self) -> &[f32] {
+        let n = self.out()[OUT_POINTS] as usize;
+        // SAFETY: the arena holds at least the points written by the last route.
+        unsafe { core::slice::from_raw_parts(ffi::rt_polyline(self.h), 2 * n) }
+    }
+
+    /// Address of the polyline arena (checks that it never moves).
+    pub fn polyline_ptr(&self) -> *const f32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_polyline(self.h) }
+    }
+
+    /// `rt_customize`.
+    pub fn customize(&mut self, metric: u32) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_customize(self.h, metric) }
+    }
+
+    /// `rt_customize_weights`.
+    pub fn customize_weights(&mut self, metric: u32, w: &[u32]) -> i32 {
+        // SAFETY: open handle, `w` readable and aligned.
+        unsafe { ffi::rt_customize_weights(self.h, metric, w.as_ptr(), w.len()) }
+    }
+
+    /// `rt_snap`.
+    pub fn snap(&mut self, slot: u32, metric: u32, x: f64, y: f64, max_dist: f64) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_snap(self.h, slot, metric, x, y, max_dist) }
+    }
+
+    /// `rt_route`, with the path.
+    pub fn route(&mut self, metric: u32) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_route(self.h, metric, 0) }
+    }
+
+    /// `rt_route` with `ROUTE_COST_ONLY`.
+    pub fn route_cost(&mut self, metric: u32) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_route(self.h, metric, ffi::ROUTE_COST_ONLY) }
+    }
+
+    /// The raw handle (tests of argument checking).
+    pub fn raw(&self) -> *mut Handle {
+        self.h
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // SAFETY: opened once, closed once.
+        unsafe { ffi::rt_close(self.h) }
+    }
+}

@@ -5,13 +5,15 @@
 # views, and that dragging and wheel-zooming (real input events) keep the point under the
 # cursor in place; at device pixel ratio 2, that the drawing buffer doubles and follows
 # a window resize; prints the HUD statistics and frame times. Also loads Monaco with the
-# js_of_ocaml build (?target=js). Prints SKIP and exits 0 when no headless browser starts.
+# js_of_ocaml build (?target=js), and Monaco with routing on (drag and zoom unchanged, no
+# point placed by a drag). Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
 set -e
+BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --build-dir _build-web @web/site
-SITE=_build-web/default/web
+dune build --build-dir "$BUILD" @web/site
+SITE=$BUILD/default/web
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-smoke-XXXXXX")
 PORT=${PORT:-8765}
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SITE" > "$WORK/http.log" 2>&1 &
@@ -30,6 +32,10 @@ if os.path.exists(f'{site}/data/monaco.pack'):
     shots.append({'name': 'monaco-dpr2', 'query': 'pack=data/monaco.pack', 'width': 800, 'height': 600, 'dpr': 2,
                   'resize': [640, 480]})
     shots.append({'name': 'monaco-js', 'query': 'pack=data/monaco.pack&target=js', 'width': 800, 'height': 600, 'bench': 5})
+if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/data/routing.wasm'):
+    # Pan and zoom unchanged with routing on (a drag is not a click).
+    shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
+                  'height': 600, 'interact': True, 'evals': ['__map.routing', '__map.routeState().logged']})
 json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
           open(f'{work}/plan.json', 'w'))
 if not shots:
@@ -69,6 +75,10 @@ for r in d['results']:
         if a['frames_after'] <= a['frames_before']: problems.append('no redraw after resize')
         c = a['old_centre_now_at']
         if abs(c[0] - 320) > 0.5 or abs(c[1] - 240) > 0.5: problems.append(f"after resize: old centre at {c}")
+    if r['name'] == 'monaco-routing':
+        e = r.get('evals') or {}
+        if e.get('__map.routing') is not True: problems.append('routing not enabled')
+        if e.get('__map.routeState().logged') != 0: problems.append('the drag placed a point')
     s = r.get('stats') or {}
     print(f"{'ok  ' if not problems else 'FAIL'} {r['name']}: load {r['load_ms']} ms, z {s.get('zoom', 0):.2f}, "
           f"{s.get('drawCalls')} draw calls, {s.get('triangles')} triangles, {s.get('segments')} segments, "

@@ -12,7 +12,10 @@
 //!
 //! Scratch arrays are allocated once per topology and reset along the two
 //! tree paths at the start of the next query, so a query touches only its
-//! search space.
+//! search space. The unpacking stacks are reserved to their bounds in
+//! [`Query::new`] and never grow: [`Query::distance`] and
+//! [`Query::path_into`] allocate nothing (the runtime's memory rule, see
+//! [`crate::ffi`]).
 
 use crate::customize::Metric;
 use crate::topology::Cch;
@@ -55,6 +58,9 @@ pub enum UnpackError {
     NoPath,
     /// The metric does not belong to this topology.
     Inconsistent,
+    /// The caller's buffer (or a stack, which cannot happen on a valid
+    /// topology) is too small for the path.
+    Overflow,
 }
 
 impl Query {
@@ -70,8 +76,11 @@ impl Query {
             last_t: INVALID,
             meet: INVALID,
             dist: INF,
-            stack: Vec::new(),
-            top: Vec::new(),
+            // Bounds: `top` holds at most the two tree paths (2n arcs); the
+            // unpacking stack at most one pending arc per rank below the
+            // arc being expanded, plus one (see `unpack`).
+            stack: Vec::with_capacity(n + 2),
+            top: Vec::with_capacity(2 * n + 2),
             visited: 0,
         }
     }
@@ -144,8 +153,49 @@ impl Query {
     pub fn path(&mut self, cch: &Cch, metric: &Metric, edges: &mut Vec<u32>, nodes: &mut Vec<u32>) -> Result<(), UnpackError> {
         edges.clear();
         nodes.clear();
+        nodes.push(match self.last_s {
+            INVALID => INVALID,
+            s => cch.order[s as usize],
+        });
+        let r = self.unpack(cch, metric, |e, v| {
+            edges.push(e);
+            nodes.push(v);
+            true
+        });
+        if r.is_err() {
+            nodes.clear();
+        }
+        r
+    }
+
+    /// Unpacks the path of the last [`Query::distance`] into `edges` (in
+    /// travel order) without allocating; returns the number of edges, or
+    /// [`UnpackError::Overflow`] if `edges` is too short.
+    pub fn path_into(&mut self, cch: &Cch, metric: &Metric, edges: &mut [u32]) -> Result<usize, UnpackError> {
+        let mut k = 0;
+        self.unpack(cch, metric, |e, _| {
+            if k == edges.len() {
+                return false;
+            }
+            edges[k] = e;
+            k += 1;
+            true
+        })?;
+        Ok(k)
+    }
+
+    /// Calls `emit(edge, head node)` for each original edge of the path, in
+    /// travel order; `emit` returns false to stop with an overflow.
+    fn unpack(&mut self, cch: &Cch, metric: &Metric, mut emit: impl FnMut(u32, u32) -> bool) -> Result<(), UnpackError> {
         if self.meet == INVALID || self.dist == INF {
             return Err(UnpackError::NoPath);
+        }
+        fn push(v: &mut Vec<Step>, s: Step) -> Result<(), UnpackError> {
+            if v.len() == v.capacity() {
+                return Err(UnpackError::Overflow);
+            }
+            v.push(s);
+            Ok(())
         }
         // Top-level arcs: forward half (collected backwards from the meeting
         // node, then reversed), then backward half.
@@ -157,7 +207,7 @@ impl Query {
                 return Err(UnpackError::Inconsistent);
             }
             let lo = cch.arc_tail(arc);
-            self.top.push(Step { arc, lo, hi: v, up: true });
+            push(&mut self.top, Step { arc, lo, hi: v, up: true })?;
             v = lo;
         }
         self.top.reverse();
@@ -168,13 +218,12 @@ impl Query {
                 return Err(UnpackError::Inconsistent);
             }
             let lo = cch.arc_tail(arc);
-            self.top.push(Step { arc, lo, hi: v, up: false });
+            push(&mut self.top, Step { arc, lo, hi: v, up: false })?;
             v = lo;
         }
-        nodes.push(cch.order[self.last_s as usize]);
         for i in 0..self.top.len() {
             self.stack.clear();
-            self.stack.push(self.top[i]);
+            push(&mut self.stack, self.top[i])?;
             while let Some(st) = self.stack.pop() {
                 let a = st.arc as usize;
                 let (mid, edge) = if st.up { (metric.up_mid[a], metric.up_edge[a]) } else { (metric.down_mid[a], metric.down_edge[a]) };
@@ -182,12 +231,14 @@ impl Query {
                     if edge == INVALID {
                         return Err(UnpackError::Inconsistent);
                     }
-                    edges.push(edge);
-                    nodes.push(cch.order[if st.up { st.hi } else { st.lo } as usize]);
+                    if !emit(edge, cch.order[if st.up { st.hi } else { st.lo } as usize]) {
+                        return Err(UnpackError::Overflow);
+                    }
                     continue;
                 }
                 // The middle node is strictly below both endpoints, so the
-                // recursion (here an explicit stack) terminates.
+                // recursion (here an explicit stack) terminates, and the stack
+                // holds at most one pending arc per rank below the top one.
                 let (Some(z_lo), Some(z_hi)) = (cch.find_arc(mid, st.lo), cch.find_arc(mid, st.hi)) else {
                     return Err(UnpackError::Inconsistent);
                 };
@@ -197,12 +248,12 @@ impl Query {
                 let from_hi_up = Step { arc: z_hi, lo: mid, hi: st.hi, up: true }; // mid → hi
                 if st.up {
                     // lo → mid → hi: push in reverse travel order.
-                    self.stack.push(from_hi_up);
-                    self.stack.push(to_lo_down);
+                    push(&mut self.stack, from_hi_up)?;
+                    push(&mut self.stack, to_lo_down)?;
                 } else {
                     // hi → mid → lo
-                    self.stack.push(from_lo_up);
-                    self.stack.push(to_hi_down);
+                    push(&mut self.stack, from_lo_up)?;
+                    push(&mut self.stack, to_hi_down)?;
                 }
             }
         }

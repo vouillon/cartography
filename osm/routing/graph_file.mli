@@ -15,4 +15,29 @@ type stats = { nodes : int; arcs : int; length_dm : int; open_arcs : (string * i
 (** [length_dm]: total over the undirected edges. [open_arcs]: per profile. *)
 
 val write : string -> vertices:Table.t -> edges:Table.t -> stats
-(** [write file ~vertices ~edges] (tables of {!Route_tables}). *)
+(** [write file ~vertices ~edges] (tables of {!Route_tables}): {!build}, then {!to_bytes}. *)
+
+(** {1 In memory} *)
+
+type t = {
+  lon : int array;
+  lat : int array;  (** Per node (vertex id), 1e-7 degree. *)
+  first_out : int array;  (** CSR offsets, [nodes + 1]. *)
+  head : int array;  (** Per arc. *)
+  length : int array;  (** Per arc: [length_dm] of its edge. *)
+  metrics : (string * int array) list;  (** Per profile, per arc; [0xFFFFFFFF]: closed. *)
+  arc_edge : int array;
+      (** Per arc: [2 e + r], [e] the edge it comes from (numbered below), [r = 1] when the
+          arc runs from the edge's target to its source. *)
+  edge_rows : int array;
+      (** The edges: rows of [routing/edges] (positions in table order) that gave at least
+          one arc, in table order. *)
+  total_length_dm : int;  (** Over all rows of [routing/edges]. *)
+}
+
+val build : vertices:Table.t -> edges:Table.t -> t
+(** Arcs are grouped by tail; within a tail, in table order of their edges, the forward
+    arc first. *)
+
+val to_bytes : t -> bytes
+val stats : t -> stats

@@ -1,0 +1,396 @@
+open Js_of_ocaml
+open Map_format
+
+let now () = Js.to_float (Performance.performance##now)
+
+let colour r g b : Map_pack.colour = { r = float r /. 255.; g = float g /. 255.; b = float b /. 255.; a = 1. }
+
+(* Colours absent from the style table (osm/render/style.ml), so that the tests can
+   find the route's pixels. *)
+let route_inline = colour 138 43 226
+let route_casing = colour 60 10 90
+let marker_outline = colour 255 255 255
+let marker_fill = [| colour 0 160 80; colour 232 56 13 |]
+let marker_radius = 7.
+let log_capacity = 4096
+let log_fields = 21
+
+type point = { qx : float; qy : float }
+
+type t = {
+  renderer : Renderer.t;
+  routing : Routing.t;
+  mutable profile : int;
+  points : point option array;  (** Query points of slots 0 and 1. *)
+  route_layer : Renderer.overlay;
+  marker_layer : Renderer.overlay;
+  markers : Typed_array.float32Array Js.t;  (** o, o, break, d, d, break *)
+  mutable snap_ms : float;
+  mutable route_ms : float;
+  customize_ms : float array;  (** Per metric; nan until customised. *)
+  mutable status : int;  (** Of the last route; 2: none attempted. *)
+  log : (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t;
+  mutable logged : int;
+}
+
+let routing t = t.routing
+let profile t = t.profile
+let profile_names t = (Routing.header t.routing).h_profiles
+
+let customize t k =
+  if not (Routing.is_customized t.routing k) then begin
+    let t0 = now () in
+    Routing.customize t.routing k;
+    t.customize_ms.(k) <- now () -. t0
+  end
+
+let create renderer routing ~profile =
+  let markers = new%js Typed_array.float32Array 12 in
+  let t =
+    {
+      renderer;
+      routing;
+      profile;
+      points = [| None; None |];
+      route_layer = Renderer.overlay renderer ~capacity:(Routing.polyline_capacity routing);
+      marker_layer = Renderer.overlay renderer ~capacity:6;
+      markers;
+      snap_ms = nan;
+      route_ms = nan;
+      customize_ms = Array.make (Routing.metric_count routing) nan;
+      status = 2;
+      log = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout (log_capacity * log_fields);
+      logged = 0;
+    }
+  in
+  customize t profile;
+  t
+
+(* ---- Overlays ---- *)
+
+let update_markers t =
+  let r = t.routing in
+  let set i x y =
+    Typed_array.set t.markers (2 * i) (Js.number_of_float x);
+    Typed_array.set t.markers ((2 * i) + 1) (Js.number_of_float y)
+  in
+  let batches = ref [] in
+  Array.iteri
+    (fun slot p ->
+      Option.iter
+        (fun (p : point) ->
+          let s = Routing.snapped r slot in
+          let x, y = if s.found then (s.x, s.y) else (p.qx, p.qy) in
+          set (3 * slot) x y;
+          set ((3 * slot) + 1) x y;
+          set ((3 * slot) + 2) Map_pack.break Map_pack.break;
+          let first = 3 * slot in
+          batches :=
+            (`Outline, { Renderer.first; count = 2; colour = marker_outline; width_px = (2. *. marker_radius) +. 4. })
+            :: (`Fill, { Renderer.first; count = 2; colour = marker_fill.(slot); width_px = 2. *. marker_radius })
+            :: !batches)
+        p)
+    t.points;
+  Renderer.set_overlay_points t.renderer t.marker_layer t.markers ~points:6;
+  (* Outlines first, then fills, so a marker's outline never covers the other's fill. *)
+  let pick k = List.filter_map (fun (k', b) -> if k = k' then Some b else None) (List.rev !batches) in
+  Renderer.set_overlay_batches t.marker_layer (pick `Outline @ pick `Fill)
+
+let update_route t =
+  let r = t.routing in
+  if t.status = 0 then begin
+    let n = Routing.points r in
+    Renderer.set_overlay_points t.renderer t.route_layer (Routing.polyline r) ~points:n;
+    Renderer.set_overlay_batches t.route_layer
+      [
+        { first = 0; count = n; colour = route_casing; width_px = 9. };
+        { first = 0; count = n; colour = route_inline; width_px = 5. };
+      ]
+  end
+  else Renderer.set_overlay_batches t.route_layer []
+
+(* ---- Snapping and routing ---- *)
+
+let log_entry t =
+  let r = t.routing in
+  let base = t.logged mod log_capacity * log_fields in
+  let put i v = t.log.{base + i} <- v in
+  let s0 = Routing.snapped r 0 and s1 = Routing.snapped r 1 in
+  let ok = t.status = 0 in
+  let g v = if ok then v else 0. in
+  List.iteri put
+    [
+      float t.profile; s0.qx; s0.qy; s1.qx; s1.qy;
+      (if s0.found then 0. else 1.); (if s1.found then 0. else 1.); float t.status;
+      g (Routing.cost r); g (Routing.length_dm r); g (float (Routing.points r)); g (float (Routing.path_arcs r));
+      g (float (Routing.kind r)); float s0.edge; float s0.seg; float s1.edge; float s1.seg; s0.x; s0.y; s1.x; s1.y;
+    ];
+  t.logged <- t.logged + 1
+
+let reroute t =
+  let r = t.routing in
+  (match t.points with
+  | [| Some _; Some _ |] when (Routing.snapped r 0).found && (Routing.snapped r 1).found ->
+      let t0 = now () in
+      t.status <- Routing.route r ~metric:t.profile;
+      t.route_ms <- now () -. t0;
+      if t.status < 0 then Gl.report (Printf.sprintf "routing: rt_route error %d" t.status);
+      log_entry t
+  | _ -> t.status <- 2);
+  update_route t;
+  update_markers t
+
+let snap_slot t slot =
+  Option.iter
+    (fun p ->
+      let t0 = now () in
+      let s =
+        Routing.snap t.routing ~slot ~metric:t.profile ~x:p.qx ~y:p.qy ~max_dist:Float.infinity
+      in
+      t.snap_ms <- now () -. t0;
+      if s < 0 then Gl.report (Printf.sprintf "routing: rt_snap error %d" s))
+    t.points.(slot)
+
+let set_point t slot x y =
+  t.points.(slot) <- Some { qx = x; qy = y };
+  snap_slot t slot;
+  reroute t
+
+let click t x y = set_point t (if t.points.(0) = None then 0 else 1) x y
+
+let set_profile t k =
+  if k >= 0 && k < Array.length (profile_names t) then begin
+    customize t k;
+    t.profile <- k;
+    snap_slot t 0;
+    snap_slot t 1;
+    reroute t
+  end
+
+let clear t =
+  t.points.(0) <- None;
+  t.points.(1) <- None;
+  t.status <- 2;
+  update_route t;
+  update_markers t
+
+let marker_at t cam (px, py) =
+  let near slot =
+    match t.points.(slot) with
+    | None -> false
+    | Some p ->
+        let s = Routing.snapped t.routing slot in
+        let x, y = if s.found then (s.x, s.y) else (p.qx, p.qy) in
+        let sx, sy = Camera.to_screen cam (x, y) in
+        Float.hypot (sx -. px) (sy -. py) <= marker_radius +. 6.
+  in
+  if near 1 then Some 1 else if near 0 then Some 0 else None
+
+(* ---- HUD ---- *)
+
+let duration ds =
+  let s = Float.round (ds /. 10.) in
+  if s < 60. then Printf.sprintf "%.0f s" s
+  else if s < 3600. then Printf.sprintf "%.0f min %02.0f s" (Float.of_int (truncate (s /. 60.))) (Float.rem s 60.)
+  else Printf.sprintf "%.0f h %02.0f min" (Float.of_int (truncate (s /. 3600.))) (Float.rem (s /. 60.) 60.)
+
+let hud_lines t =
+  let r = t.routing in
+  let name = (profile_names t).(t.profile) in
+  let custom =
+    String.concat " "
+      (List.filter_map Fun.id
+         (Array.to_list
+            (Array.mapi
+               (fun k ms ->
+                 if Float.is_nan ms || k >= Array.length (profile_names t) then None
+                 else Some (Printf.sprintf "%s %.1f ms" (profile_names t).(k) ms))
+               t.customize_ms)))
+  in
+  let route =
+    match t.status with
+    | 0 ->
+        Printf.sprintf "route %s: %.2f km, %s (%s, %d arcs, %d points)" name (Routing.length_dm r /. 1e4)
+          (duration (Routing.cost r))
+          (if Routing.kind r = 1 then "along one edge" else Printf.sprintf "%d CCH queries" (Routing.queries r))
+          (Routing.path_arcs r) (Routing.points r)
+    | 1 -> Printf.sprintf "route %s: no route between these points" name
+    | 2 when t.points.(0) = None -> Printf.sprintf "route %s: click to set the origin" name
+    | 2 -> Printf.sprintf "route %s: click to set the destination" name
+    | s -> Printf.sprintf "route %s: error %d" name s
+  in
+  (* performance.now() is coarse (0.1 ms in Chrome without cross-origin isolation). *)
+  let ms x = if Float.is_nan x then "-" else if x < 0.1 then "<0.1 ms" else Printf.sprintf "%.1f ms" x in
+  [
+    route;
+    Printf.sprintf "snap %s · route %s (queries + unpack + polyline) · customise %s" (ms t.snap_ms) (ms t.route_ms) custom;
+  ]
+
+(* ---- Test hook ---- *)
+
+let log t =
+  let n = min t.logged log_capacity in
+  let a = new%js Typed_array.float64Array (n * log_fields) in
+  for e = 0 to n - 1 do
+    let src = (t.logged - n + e) mod log_capacity * log_fields in
+    for i = 0 to log_fields - 1 do
+      Typed_array.set a ((e * log_fields) + i) (Js.number_of_float t.log.{src + i})
+    done
+  done;
+  a
+
+let clear_log t = t.logged <- 0
+let inj = Js.Unsafe.inject
+let jfloat x = inj (Js.number_of_float x)
+
+let state t =
+  let r = t.routing in
+  let slot i =
+    match t.points.(i) with
+    | None -> inj Js.null
+    | Some p ->
+        let s = Routing.snapped r i in
+        inj
+          (Js.Unsafe.obj
+             [|
+               ("qx", jfloat p.qx); ("qy", jfloat p.qy); ("found", inj (Js.bool s.found)); ("x", jfloat s.x);
+               ("y", jfloat s.y); ("edge", jfloat (float s.edge)); ("dist", jfloat s.dist);
+             |])
+  in
+  inj
+    (Js.Unsafe.obj
+       [|
+         ("profile", inj (Js.string (profile_names t).(t.profile)));
+         ("metric", jfloat (float t.profile));
+         ("origin", slot 0);
+         ("destination", slot 1);
+         ("status", jfloat (float t.status));
+         ("cost", jfloat (Routing.cost r));
+         ("lengthDm", jfloat (Routing.length_dm r));
+         ("points", jfloat (float (Routing.points r)));
+         ("snapMs", jfloat t.snap_ms);
+         ("routeMs", jfloat t.route_ms);
+         ("customizeMs", inj (Js.array (Array.map Js.number_of_float t.customize_ms)));
+         ("logged", jfloat (float t.logged));
+         ("viewsMade", jfloat (float (Routing.views_made r)));
+         ("memoryBytes", jfloat (float (Routing.memory_bytes r)));
+         ("runtimeBytes", jfloat (float (Routing.runtime_bytes r)));
+         ("zeroCopy", inj (Js.bool (Routing.record r 48 = 1.)));
+       |])
+
+let route_many t (queries : Js.Unsafe.any) =
+  let r = t.routing in
+  let qs : Js.Unsafe.any Js.js_array Js.t = Js.Unsafe.coerce queries in
+  let n = qs##.length in
+  let results = new%js Typed_array.float64Array (16 * n) in
+  let routes = ref 0 and sum_cost = ref 0. and sum_length = ref 0. in
+  let snap_ms = ref 0. and route_ms = ref 0. and attempted = ref 0 in
+  for i = 0 to n - 1 do
+    let q : Js.number Js.t Js.js_array Js.t = Js.Unsafe.coerce (Js.Optdef.get (Js.array_get qs i) (fun () -> assert false)) in
+    let f j = Js.float_of_number (Js.Optdef.get (Js.array_get q j) (fun () -> Js.number_of_float nan)) in
+    let k = int_of_float (f 0) in
+    customize t k;
+    let t0 = now () in
+    let s0 = Routing.snap r ~slot:0 ~metric:k ~x:(f 1) ~y:(f 2) ~max_dist:(f 5) in
+    let s1 = Routing.snap r ~slot:1 ~metric:k ~x:(f 3) ~y:(f 4) ~max_dist:(f 5) in
+    let t1 = now () in
+    snap_ms := !snap_ms +. (t1 -. t0);
+    let st =
+      if s0 = 0 && s1 = 0 then begin
+        let st = Routing.route r ~metric:k in
+        route_ms := !route_ms +. (now () -. t1);
+        incr attempted;
+        st
+      end
+      else -4
+    in
+    let ok = st = 0 in
+    if ok then begin
+      incr routes;
+      sum_cost := !sum_cost +. Routing.cost r;
+      sum_length := !sum_length +. Routing.length_dm r
+    end;
+    let g v = if ok then v else 0. in
+    let a = Routing.snapped r 0 and b = Routing.snapped r 1 in
+    List.iteri
+      (fun j v -> Typed_array.set results ((16 * i) + j) (Js.number_of_float v))
+      [
+        float s0; float s1; float st; g (Routing.cost r); g (Routing.length_dm r); g (float (Routing.points r));
+        g (float (Routing.path_arcs r)); g (float (Routing.kind r)); float a.edge; float a.seg; float b.edge;
+        float b.seg; a.x; a.y; b.x; b.y;
+      ]
+  done;
+  (* The markers' snaps were overwritten: restore them. *)
+  snap_slot t 0;
+  snap_slot t 1;
+  reroute t;
+  inj
+    (Js.Unsafe.obj
+       [|
+         ("results", inj results);
+         ("count", jfloat (float n));
+         ("routes", jfloat (float !routes));
+         ("attempted", jfloat (float !attempted));
+         ("sumCost", jfloat !sum_cost);
+         ("sumLength", jfloat !sum_length);
+         ("snapMs", jfloat !snap_ms);
+         ("routeMs", jfloat !route_ms);
+         ("viewsMade", jfloat (float (Routing.views_made r)));
+         ("memoryBytes", jfloat (float (Routing.memory_bytes r)));
+       |])
+
+let timings t (queries : Js.Unsafe.any) ~runs =
+  let r = t.routing in
+  let qs : Js.Unsafe.any Js.js_array Js.t = Js.Unsafe.coerce queries in
+  let n = qs##.length in
+  let q =
+    Array.init n (fun i ->
+        let q : Js.number Js.t Js.js_array Js.t = Js.Unsafe.coerce (Js.Optdef.get (Js.array_get qs i) (fun () -> assert false)) in
+        Array.init 6 (fun j -> Js.float_of_number (Js.Optdef.get (Js.array_get q j) (fun () -> Js.number_of_float nan))))
+  in
+  Array.iter (fun a -> customize t (int_of_float a.(0))) q;
+  (* Each block snaps both points of every query, then does the step measured; the
+     minimum of [runs] blocks. *)
+  let block step =
+    let best = ref infinity in
+    for _ = 1 to runs do
+      let t0 = now () in
+      Array.iter
+        (fun a ->
+          let k = int_of_float a.(0) in
+          if
+            Routing.snap r ~slot:0 ~metric:k ~x:a.(1) ~y:a.(2) ~max_dist:a.(5) = 0
+            && Routing.snap r ~slot:1 ~metric:k ~x:a.(3) ~y:a.(4) ~max_dist:a.(5) = 0
+          then step k)
+        q;
+      best := Float.min !best (now () -. t0)
+    done;
+    !best
+  in
+  let snaps = block (fun _ -> ()) in
+  let costs = block (fun k -> ignore (Routing.route ~cost_only:true r ~metric:k)) in
+  let routes = block (fun k -> ignore (Routing.route r ~metric:k)) in
+  let customize_ms =
+    Array.init (Routing.metric_count r) (fun k ->
+        let best = ref infinity in
+        for _ = 1 to runs do
+          let t0 = now () in
+          Routing.customize r k;
+          best := Float.min !best (now () -. t0)
+        done;
+        !best)
+  in
+  snap_slot t 0;
+  snap_slot t 1;
+  reroute t;
+  let us x = jfloat (1000. *. x /. float (max 1 n)) in
+  inj
+    (Js.Unsafe.obj
+       [|
+         ("count", jfloat (float n));
+         ("snapUs", jfloat (1000. *. snaps /. float (max 1 (2 * n))));
+         ("queryUs", us (costs -. snaps));
+         ("unpackUs", us (routes -. costs));
+         ("routeUs", us (routes -. snaps));
+         ("customizeMs", inj (Js.array (Array.map Js.number_of_float customize_ms)));
+       |])

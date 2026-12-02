@@ -51,6 +51,25 @@ let pass_of_code = function
   | 3 -> Inline
   | p -> fail "unknown batch pass %d" p
 
+let x_of_lon (f : frame) lon = Mercator.x_of_lon (float lon *. 1e-7) -. f.origin_x
+let y_of_lat (f : frame) lat = Mercator.y_of_lat (float lat *. 1e-7) -. f.origin_y
+let project f ~lon ~lat = (x_of_lon f lon, y_of_lat f lat)
+
+let frame_floats f =
+  [| f.origin_x; f.origin_y; f.min_x; f.min_y; f.max_x; f.max_y; f.units_per_metre; 0. |]
+
+let frame_of_floats fr =
+  if Array1.dim fr < 7 then fail "frame: %d values" (Array1.dim fr);
+  {
+    origin_x = fr.{0};
+    origin_y = fr.{1};
+    min_x = fr.{2};
+    min_y = fr.{3};
+    max_x = fr.{4};
+    max_y = fr.{5};
+    units_per_metre = fr.{6};
+  }
+
 let width_px f p ~zoom =
   let w = p.width in
   let px = w.metres *. f.units_per_metre *. Mercator.pixels_per_unit ~zoom in
@@ -63,10 +82,7 @@ let paint_floats = 12
 
 let to_bytes t =
   let f = t.frame in
-  let frame =
-    Array1.of_array float64 c_layout
-      [| f.origin_x; f.origin_y; f.min_x; f.min_y; f.max_x; f.max_y; f.units_per_metre; 0. |]
-  in
+  let frame = Array1.of_array float64 c_layout (frame_floats f) in
   let n = Array.length t.batches in
   let ints = Array1.create int32 c_layout (n * batch_ints) in
   let floats = Array1.create float32 c_layout (n * paint_floats) in
@@ -135,19 +151,7 @@ let check ?(indices = true) t =
 
 let read ?indices src =
   let c = Container.read ~magic ~version src in
-  let fr = Container.f64s c "frame" in
-  if Array1.dim fr < 7 then fail "frame: %d values" (Array1.dim fr);
-  let frame =
-    {
-      origin_x = fr.{0};
-      origin_y = fr.{1};
-      min_x = fr.{2};
-      min_y = fr.{3};
-      max_x = fr.{4};
-      max_y = fr.{5};
-      units_per_metre = fr.{6};
-    }
-  in
+  let frame = frame_of_floats (Container.f64s c "frame") in
   let bg = Container.f32s c "background" in
   if Array1.dim bg <> 4 then fail "background: %d values" (Array1.dim bg);
   let background = { r = bg.{0}; g = bg.{1}; b = bg.{2}; a = bg.{3} } in

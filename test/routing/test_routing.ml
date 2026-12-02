@@ -309,6 +309,97 @@ let detail_tests () =
   | [ (_, 1, 2, _, _, _); (_, 4, 5, _, _, _) ] -> ()
   | _ -> failwith "dangling: edges 1-2 and 4-5"
 
+(* ---- The routing pack (osmq routing-pack, without the Rust CCH) ---- *)
+
+module Route_pack = Map_format.Route_pack
+module Map_pack = Map_format.Map_pack
+
+(* Builds the pack of an extracted graph (the CCH is a placeholder: the Rust side is
+   tested in routing-rs), writes and reads it back, and checks it against the tables:
+   arcs to edges and directions, shapes (projected in the frame, ends at the vertices),
+   segments (all of them, once, in Hilbert order). *)
+let check_routing_pack ~name ~vertices ~edges =
+  let lons = ref [] and lats = ref [] in
+  Q.scan vertices
+  |> Q.iter_rows (fun r ->
+      lons := Row.get r Route_tables.Vertices.lon :: !lons;
+      lats := Row.get r Route_tables.Vertices.lat :: !lats);
+  let mn l = List.fold_left min max_int l and mx l = List.fold_left max min_int l in
+  let frame : Map_pack.frame =
+    if !lons = [] then
+      { origin_x = 0.; origin_y = 0.; min_x = 0.; min_y = 0.; max_x = 0.; max_y = 0.; units_per_metre = 1. }
+    else
+      let x0 = Map_format.Mercator.x_of_lon (float (mn !lons) *. 1e-7) in
+      let y0 = Map_format.Mercator.y_of_lat (float (mn !lats) *. 1e-7) in
+      { origin_x = Float.round x0; origin_y = Float.round y0; min_x = 0.; min_y = 0.; max_x = float (mx !lons - mn !lons);
+        max_y = 1.; units_per_metre = 1. }
+  in
+  let pack, stats = Routing_pack.build ~frame ~cch:(fun g -> "cch of " ^ string_of_int (String.length g)) ~vertices ~edges in
+  let back = Route_pack.read (Map_format.Container.source_of_string (Bytes.to_string (Route_pack.to_bytes pack))) in
+  let fail fmt = Printf.ksprintf (fun s -> Error (name ^ ": routing pack: " ^ s)) fmt in
+  let g = Graph_file.build ~vertices ~edges in
+  let u32 a i = Int32.to_int a.{i} land 0xFFFF_FFFF in
+  let ne = Bigarray.Array1.dim back.shape_first - 1 in
+  let f32 x = Int32.float_of_bits (Int32.bits_of_float x) in
+  let module E = Route_tables.Edges in
+  let rows = Dynarray.create () in
+  Q.scan edges
+  |> Q.iter_rows (fun r ->
+      Dynarray.add_last rows (Row.get r E.source, Row.get r E.target, Row.get r E.lons, Row.get r E.lats));
+  let rows = Dynarray.to_array rows in
+  try
+    if back.frame <> frame || back.profiles <> [| "car"; "bicycle"; "foot" |] || back.graph <> pack.graph
+       || back.cch <> pack.cch
+    then raise (Failure "header or nested files differ after the round trip");
+    if ne <> Array.length g.edge_rows || ne <> stats.edges then raise (Failure "edge count");
+    (* Arcs: their edge's row has the same ends, in the arc's direction. *)
+    let tails = Array.make (Array.length g.head) 0 in
+    Array.iteri (fun u o -> if u < Array.length g.first_out - 1 then for a = o to g.first_out.(u + 1) - 1 do tails.(a) <- u done) g.first_out;
+    let has = Array.make (2 * ne) false in
+    Array.iteri
+      (fun a h ->
+        let ae = u32 back.arc_edge a in
+        let e = ae / 2 and r = ae mod 2 in
+        if has.(ae) then raise (Failure "two arcs in one direction of an edge");
+        has.(ae) <- true;
+        let s, t, _, _ = rows.(g.edge_rows.(e)) in
+        if (if r = 0 then (s, t) else (t, s)) <> (tails.(a), h) then
+          raise (Failure (Printf.sprintf "arc %d: not the edge's ends" a)))
+      g.head;
+    (* Shapes: the projected shape of the row, its ends at the vertices. *)
+    let vx = Array.make (Array.length g.lon) 0. and vy = Array.make (Array.length g.lon) 0. in
+    Array.iteri (fun v lon -> vx.(v) <- f32 (Map_pack.x_of_lon frame lon); vy.(v) <- f32 (Map_pack.y_of_lat frame g.lat.(v))) g.lon;
+    for e = 0 to ne - 1 do
+      let s, t, lons, lats = rows.(g.edge_rows.(e)) in
+      if not (has.(2 * e) || has.((2 * e) + 1)) then raise (Failure "edge without arc");
+      let first = u32 back.shape_first e and last = u32 back.shape_first (e + 1) - 1 in
+      if last - first + 1 <> List.length lons then raise (Failure "shape length");
+      List.iteri
+        (fun i (lon, lat) ->
+          if back.shape_xy.{2 * (first + i)} <> f32 (Map_pack.x_of_lon frame lon)
+             || back.shape_xy.{(2 * (first + i)) + 1} <> f32 (Map_pack.y_of_lat frame lat)
+          then raise (Failure "shape point"))
+        (List.combine lons lats);
+      if (back.shape_xy.{2 * first}, back.shape_xy.{(2 * first) + 1}) <> (vx.(s), vy.(s))
+         || (back.shape_xy.{2 * last}, back.shape_xy.{(2 * last) + 1}) <> (vx.(t), vy.(t))
+      then raise (Failure (Printf.sprintf "edge %d: shape ends are not its vertices" e))
+    done;
+    (* Segments: each once, in Hilbert order of their midpoints. *)
+    let segs = Array.init (Bigarray.Array1.dim back.snap_seg) (u32 back.snap_seg) in
+    let all = ref [] in
+    for e = ne - 1 downto 0 do
+      for k = u32 back.shape_first (e + 1) - 2 downto u32 back.shape_first e do
+        all := k :: !all
+      done
+    done;
+    if List.sort compare (Array.to_list segs) <> !all then raise (Failure "segments: not every segment once");
+    let mid c k = (back.shape_xy.{(2 * k) + c} +. back.shape_xy.{(2 * (k + 1)) + c}) /. 2. in
+    let sorted = List.sort compare !all |> Array.of_list in
+    let order = Routing_pack.hilbert_order (Array.map (mid 0) sorted) (Array.map (mid 1) sorted) in
+    if Array.map (fun i -> sorted.(i)) order <> segs then raise (Failure "segments: not in Hilbert order");
+    Ok stats
+  with Failure m -> fail "%s" m
+
 (* ---- Random synthetic graphs ---- *)
 
 let gen_tags vocabulary =
@@ -391,8 +482,11 @@ let random_test =
       | Error msg -> QCheck.Test.fail_report msg
       | Ok () -> (
           match check_export ~name:"random" reference ~vertices:r.vertices ~edges:r.edges with
-          | Ok _ -> true
-          | Error msg -> QCheck.Test.fail_report msg))
+          | Error msg -> QCheck.Test.fail_report msg
+          | Ok _ -> (
+              match check_routing_pack ~name:"random" ~vertices:r.vertices ~edges:r.edges with
+              | Ok _ -> true
+              | Error msg -> QCheck.Test.fail_report msg)))
 
 (* ---- Profiles: two implementations of the same rules ---- *)
 
@@ -463,9 +557,12 @@ let check_file file =
         in
         match
           ( compare_graphs ~name expected actual,
-            check_export ~name reference ~vertices:r.vertices ~edges:r.edges )
+            check_export ~name reference ~vertices:r.vertices ~edges:r.edges,
+            check_routing_pack ~name ~vertices:r.vertices ~edges:r.edges )
         with
-        | Ok (), Ok arcs ->
+        | Ok (), Ok arcs, Ok ps ->
+            Printf.printf "ok: %s: routing pack: %d edges, %d shape points, %d segments; arcs, shapes and segments \
+                           agree with the tables\n%!" name ps.edges ps.shape_points ps.segments;
             Printf.printf
               "ok: %s: same %d vertices (and dense ids), same %d edges (way, ends, length, \
                times, shape) as the reference; exported file: same %d arcs; route rows with \
@@ -473,7 +570,7 @@ let check_file file =
               name (List.length actual.vertices) (List.length actual.edges) arcs
               (match dangling with [ [ v ] ] -> Value.to_string v | _ -> "?")
               (c1 -. c0) (c2 -. c1)
-        | Error msg, _ | _, Error msg ->
+        | Error msg, _, _ | _, Error msg, _ | _, _, Error msg ->
             print_endline msg;
             exit 1)
   end

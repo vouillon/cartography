@@ -26,6 +26,28 @@ val draw : t -> Camera.t -> stats
 (** Clears and draws the whole pack at the camera's view, on a drawing buffer of
     [width * dpr] by [height * dpr] device pixels. *)
 
+(** {1 Overlays}
+
+    Dynamic polylines drawn on top of the map after its batches (a route, markers),
+    with the same line program: each overlay is a points texture of fixed capacity,
+    filled from a typed array ([texSubImage2D] of the rows used, from the array
+    itself: no copy), and a list of batches of its points, drawn like segment batches
+    (a break point, {!Map_format.Map_pack.break}, separates lines; a segment of length
+    0 is a disc). The static path is unchanged. *)
+
+type overlay
+type overlay_batch = { first : int; count : int; colour : Map_format.Map_pack.colour; width_px : float }
+(** Points [first .. first + count - 1]; [width_px] in CSS pixels. *)
+
+val overlay : t -> capacity:int -> overlay
+(** A new overlay, drawn after those created before. Allocates the texture once. *)
+
+val set_overlay_points : t -> overlay -> Js_of_ocaml.Typed_array.float32Array Js_of_ocaml.Js.t -> points:int -> unit
+(** Uploads the first [points] points (x, y interleaved, frame coordinates) of the
+    array. @raise Invalid_argument above the capacity. *)
+
+val set_overlay_batches : overlay -> overlay_batch list -> unit
+
 val gl : t -> Gl.ctx
 
 val set_kinds : t -> Map_format.Map_pack.kind list -> unit

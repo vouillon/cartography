@@ -22,7 +22,8 @@ let average_ms t =
 
 let kilo n = if n >= 10_000 then Printf.sprintf "%.0fk" (float n /. 1e3) else string_of_int n
 
-let show t ~zoom (s : Renderer.stats) ~info =
+let show ?(lines = []) t ~zoom (s : Renderer.stats) ~info =
+  let extra = lines in
   let lines =
     [
       Printf.sprintf "z %.2f · %d draw calls · %s triangles · %s segments" zoom s.draw_calls
@@ -30,6 +31,7 @@ let show t ~zoom (s : Renderer.stats) ~info =
       Printf.sprintf "frame %.2f ms (CPU, mean of last %d)" (average_ms t) (min t.n window);
       info;
     ]
+    @ extra
     @ List.map (fun e -> "error: " ^ e) (Gl.errors ())
   in
   t.div##.textContent := Js.some (Js.string (String.concat "\n" lines))

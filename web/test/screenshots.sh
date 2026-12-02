@@ -3,13 +3,14 @@
 # liechtenstein.pack), 800x600, HUD shown, headless Chrome with software GL (SwiftShader),
 # PNGs quantised with pngquant when available. Prints the measurements as JSON.
 set -e
+BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --build-dir _build-web @web/site
+dune build --build-dir "$BUILD" @web/site
 OUT=web/screenshots
 mkdir -p "$OUT"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-shots-XXXXXX")
 PORT=${PORT:-8766}
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory _build-web/default/web > "$WORK/http.log" 2>&1 &
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$BUILD/default/web" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1

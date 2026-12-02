@@ -1,0 +1,428 @@
+//! The routing runtime through its export table (`cch::ffi`), against the
+//! oracles: snapping equals the exhaustive nearest segment, routes between
+//! mid-edge positions equal Dijkstra on the graph with virtual endpoints,
+//! polylines start and end at the snapped points, follow the shapes and
+//! measure the route's length; no call after `rt_open` allocates. On
+//! synthetic packs and on the packs of `web/data/` built by
+//! `osmq routing-pack` (skipped, visibly, when absent).
+
+use cch_build::cch::ffi::*;
+use cch_build::cch::pack::Pack;
+use cch_build::oracle::{self, RouteOracle};
+use cch_build::rng::Rng;
+use cch_build::runtime::Runtime;
+use cch_build::synth;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::PathBuf;
+
+// ---- Allocation counting (per thread: tests run in parallel) ----
+
+struct Counting;
+
+thread_local! {
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn allocs() -> u64 {
+    ALLOCS.with(|c| c.get())
+}
+
+/// Runs `f`, adding its allocations to `count`.
+fn counted<T>(count: &mut u64, f: impl FnOnce() -> T) -> T {
+    let a = allocs();
+    let r = f();
+    *count += allocs() - a;
+    r
+}
+
+// ---- Checks ----
+
+/// How to measure a polyline on the ground, in decimetres.
+enum Ground {
+    /// Frame units are metres.
+    Plane,
+    /// Web Mercator metres from an origin `y`: scale by `cos(latitude)`, and
+    /// to the haversine sphere of `routing/edges` lengths.
+    Mercator { origin_y: f64 },
+}
+
+fn ground_dm(ground: &Ground, p: &[f32]) -> f64 {
+    let mut l = 0.0;
+    for w in p.as_chunks::<2>().0.windows(2) {
+        let (ax, ay, bx, by) = (w[0][0] as f64, w[0][1] as f64, w[1][0] as f64, w[1][1] as f64);
+        let d = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        l += match ground {
+            Ground::Plane => d,
+            Ground::Mercator { origin_y } => {
+                let r = 6_378_137.0;
+                let lat = 2.0 * (((ay + by) / 2.0 + origin_y) / r).exp().atan() - std::f64::consts::FRAC_PI_2;
+                d * lat.cos() * 6_371_008.8 / r
+            }
+        };
+    }
+    l * 10.0
+}
+
+#[derive(Default, Debug)]
+struct Tally {
+    queries: usize,
+    snapped: usize,
+    routes: usize,
+    direct: usize,
+    same_edge: usize,
+    no_route: usize,
+    max_len_err: f64,
+    allocs: u64,
+}
+
+/// A query point: uniform in the extent, or near a random segment.
+fn query_point(rng: &mut Rng, pack: &Pack, extent: [f64; 4]) -> (f64, f64) {
+    let u = |r: &mut Rng| r.below_u32(1 << 24) as f64 / (1 << 24) as f64;
+    if rng.below_u32(5) < 3 {
+        let (x, y) = (u(rng), u(rng));
+        (extent[0] + x * (extent[2] - extent[0]), extent[1] + y * (extent[3] - extent[1]))
+    } else {
+        let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+        on_segment(rng, pack, s)
+    }
+}
+
+fn on_segment(rng: &mut Rng, pack: &Pack, s: u32) -> (f64, f64) {
+    let t = rng.below_u32(1001) as f64 / 1000.0;
+    let (ax, ay) = pack.point(s);
+    let (bx, by) = pack.point(s + 1);
+    let off = |r: &mut Rng| (r.below_u32(2001) as f64 - 1000.0) / 1000.0;
+    (ax + t * (bx - ax) + off(rng), ay + t * (by - ay) + off(rng))
+}
+
+fn check_snap(rt: &mut Runtime, pack: &Pack, slot: u32, k: u32, (x, y): (f64, f64), max: f64, t: &mut Tally) -> Option<(u32, f64)> {
+    let st = counted(&mut t.allocs, || rt.snap(slot, k, x, y, max));
+    let expected = oracle::snap(pack, k as usize, x, y, max);
+    let o = rt.out();
+    let rec = &o[OUT_SNAP + SNAP_LEN * slot as usize..][..SNAP_LEN];
+    match expected {
+        None => {
+            assert_eq!(st, NOT_FOUND, "snap ({x}, {y}) metric {k}: found, expected none");
+            assert_eq!(rec[SNAP_FOUND], 0.0);
+            None
+        }
+        Some((s, frac)) => {
+            assert_eq!(st, OK, "snap ({x}, {y}) metric {k}");
+            assert_eq!(rec[SNAP_FOUND], 1.0);
+            assert_eq!(rec[SNAP_SEG], s.seg as f64, "snap ({x}, {y}) metric {k}: segment");
+            assert_eq!(rec[SNAP_EDGE], s.edge as f64);
+            assert_eq!((rec[SNAP_T], rec[SNAP_X], rec[SNAP_Y]), (s.t, s.x, s.y));
+            assert_eq!(rec[SNAP_DIST], s.d2.sqrt());
+            assert_eq!(rec[SNAP_FRAC], frac, "fraction");
+            assert_eq!((rec[SNAP_QX], rec[SNAP_QY], rec[SNAP_METRIC]), (x, y, k as f64));
+            let [u, v] = pack.edge_ends[s.edge as usize];
+            assert_eq!((rec[SNAP_U], rec[SNAP_V]), (u as f64, v as f64));
+            t.snapped += 1;
+            Some((s.edge, frac))
+        }
+    }
+}
+
+/// Random queries for every metric: snaps, routes and polylines against the
+/// oracles. `same_edge`: share of destinations put on the origin's edge.
+fn check_pack(name: &str, bytes: &[u8], extent: [f64; 4], ground: Ground, queries: usize, seed: u64) -> Tally {
+    let pack = Pack::from_bytes(bytes).expect("pack");
+    let mut rt = Runtime::open(bytes).expect("rt_open");
+    let mut ro = RouteOracle::new(&pack);
+    let mut rng = Rng::new(seed);
+    let mut t = Tally::default();
+    let shape_points: HashSet<(u32, u32)> =
+        pack.shape_xy.as_chunks::<2>().0.iter().map(|p| (p[0].to_bits(), p[1].to_bits())).collect();
+    let (out_ptr, poly_ptr) = (rt.out().as_ptr(), rt.polyline_ptr());
+    let metrics = pack.metric_count() as u32;
+    assert_eq!(rt.out()[OUT_PROFILES], (metrics - 1) as f64);
+    // rt_alloc buffers are 8-aligned: every section is used in place.
+    assert_eq!(rt.out()[OUT_ZERO_COPY], 1.0, "{name}: rt_open copied a section");
+    for k in 0..metrics {
+        assert_eq!(rt.route(k), ERR_NOT_CUSTOMIZED);
+        assert_eq!(counted(&mut t.allocs, || rt.customize(k)), OK);
+    }
+    let length_metric = metrics - 1;
+    for q in 0..queries * metrics as usize {
+        let k = (q % metrics as usize) as u32;
+        t.queries += 1;
+        let p0 = query_point(&mut rng, &pack, extent);
+        // Mostly unlimited; sometimes a radius that may find nothing.
+        let max = if rng.below_u32(8) == 0 { (rng.below_u32(50) + 1) as f64 } else { f64::INFINITY };
+        let Some(s) = check_snap(&mut rt, &pack, 0, k, p0, max, &mut t) else { continue };
+        let p1 = if rng.below_u32(4) == 0 {
+            let r = pack.points(s.0);
+            t.same_edge += 1;
+            let seg = r.start + rng.below_u32(r.end - r.start - 1);
+            on_segment(&mut rng, &pack, seg)
+        } else {
+            query_point(&mut rng, &pack, extent)
+        };
+        let Some(e) = check_snap(&mut rt, &pack, 1, k, p1, f64::INFINITY, &mut t) else { continue };
+        let st = counted(&mut t.allocs, || rt.route(k));
+        let expected = ro.cost(&pack, pack.weights(k as usize), s, e);
+        let o = rt.out().to_vec();
+        match expected {
+            None => {
+                assert_eq!(st, NOT_FOUND, "{name}: route metric {k} {p0:?} -> {p1:?}: expected none, got {}", o[OUT_COST]);
+                assert_eq!(o[OUT_KIND], 0.0);
+                t.no_route += 1;
+                continue;
+            }
+            Some(c) => {
+                assert_eq!(st, OK, "{name}: route metric {k} {p0:?} -> {p1:?}: expected {c}");
+                assert_eq!(o[OUT_COST], c as f64, "{name}: route metric {k} {p0:?} -> {p1:?}: cost");
+            }
+        }
+        t.routes += 1;
+        if o[OUT_KIND] == 1.0 {
+            t.direct += 1;
+            assert_eq!(s.0, e.0);
+        }
+        if k == length_metric {
+            assert_eq!(o[OUT_COST], o[OUT_LENGTH_DM], "length metric: cost is the length");
+        }
+        // Polyline: from the snapped origin to the snapped destination, through
+        // shape points, as long as the route.
+        let p = rt.polyline();
+        let n = p.len() / 2;
+        assert_eq!(n as f64, o[OUT_POINTS]);
+        assert!(n >= 2);
+        let s0 = &o[OUT_SNAP..][..SNAP_LEN];
+        let s1 = &o[OUT_SNAP + SNAP_LEN..][..SNAP_LEN];
+        assert_eq!((p[0], p[1]), (s0[SNAP_X] as f32, s0[SNAP_Y] as f32));
+        assert_eq!((p[2 * n - 2], p[2 * n - 1]), (s1[SNAP_X] as f32, s1[SNAP_Y] as f32));
+        for i in 1..n - 1 {
+            assert!(shape_points.contains(&(p[2 * i].to_bits(), p[2 * i + 1].to_bits())), "polyline point {i} is not a shape point");
+        }
+        let measured = ground_dm(&ground, p);
+        let len = o[OUT_LENGTH_DM];
+        let rounding = 0.5 * (o[OUT_PATH_ARCS] + 3.0) + 1e-6 * len;
+        let tolerance = match ground {
+            Ground::Plane => rounding,
+            Ground::Mercator { .. } => rounding + 3e-3 * len,
+        };
+        let err = (measured - len).abs();
+        if len > 1000.0 {
+            t.max_len_err = t.max_len_err.max(err / len);
+        }
+        assert!(err <= tolerance, "{name}: polyline {measured:.1} dm, route {len} dm (metric {k}, {} arcs)", o[OUT_PATH_ARCS]);
+        // The cost alone (no unpacking) agrees.
+        let (cost, kind) = (o[OUT_COST], o[OUT_KIND]);
+        let st2 = counted(&mut t.allocs, || rt.route_cost(k));
+        assert_eq!((st2, rt.out()[OUT_COST], rt.out()[OUT_KIND], rt.out()[OUT_POINTS]), (OK, cost, kind, 0.0));
+    }
+    assert_eq!(t.allocs, 0, "{name}: calls after rt_open allocated");
+    assert_eq!((rt.out().as_ptr(), rt.polyline_ptr()), (out_ptr, poly_ptr));
+    t
+}
+
+#[test]
+fn synthetic_packs() {
+    let mut total = Tally::default();
+    for seed in 0..24u64 {
+        let mut rng = Rng::new(seed);
+        let n = [2, 3, 10, 40, 200, 800][seed as usize % 6];
+        let s = synth::pack(&mut rng, n, 1000.0, seed % 2 == 1);
+        let t = check_pack(&format!("synthetic {seed}"), &s.bytes, s.extent, Ground::Plane, 150, seed + 100);
+        total.queries += t.queries;
+        total.routes += t.routes;
+        total.direct += t.direct;
+        total.same_edge += t.same_edge;
+        total.no_route += t.no_route;
+        total.max_len_err = total.max_len_err.max(t.max_len_err);
+    }
+    let _ = writeln!(std::io::stderr(), "synthetic packs: {total:?}");
+    assert!(total.direct > 50 && total.routes > 2000, "coverage: {total:?}");
+    // Snapping keeps to the largest strongly connected component of each metric.
+    assert_eq!(total.no_route, 0, "a route between two snapped points is missing");
+}
+
+fn real(name: &str, queries: usize) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/data").join(format!("{name}.routing"));
+    let Ok(bytes) = std::fs::read(&path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {name}: {} not found; build it with osmq routing-pack DB --map web/data/{name}.pack --out web/data/{name}.routing",
+            path.display()
+        );
+        return;
+    };
+    let pack = Pack::from_bytes(&bytes).expect("pack");
+    let mut extent = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in pack.shape_xy.as_chunks::<2>().0 {
+        let (x, y) = (p[0] as f64, p[1] as f64);
+        extent = [extent[0].min(x), extent[1].min(y), extent[2].max(x), extent[3].max(y)];
+    }
+    let origin_y = pack.frame[1];
+    drop(pack);
+    let queries = std::env::var("OSM_NG_ROUTE_QUERIES").ok().and_then(|q| q.parse().ok()).unwrap_or(queries);
+    let t = check_pack(name, &bytes, extent, Ground::Mercator { origin_y }, queries, 7);
+    let _ = writeln!(std::io::stderr(), "{name}: {t:?}");
+    assert!(t.routes > queries);
+    assert_eq!(t.no_route, 0, "{name}: a route between two snapped points is missing");
+}
+
+#[test]
+fn monaco() {
+    real("monaco", 1500);
+}
+
+#[test]
+fn liechtenstein() {
+    real("liechtenstein", 1000);
+}
+
+#[test]
+fn errors_are_codes() {
+    let mut rng = Rng::new(5);
+    let s = synth::pack(&mut rng, 30, 100.0, false);
+    // Not a pack, truncated, corrupted: null and ERR_FORMAT, no panic.
+    for bad in [&b"nonsense"[..], &s.bytes[..s.bytes.len() - 1], &s.bytes[..100]] {
+        assert_eq!(Runtime::open(bad).err(), Some(ERR_FORMAT));
+    }
+    let pack = Pack::from_bytes(&s.bytes).unwrap();
+    let corrupt = |section: &str, value: u32| {
+        let mut b = s.bytes.clone();
+        let c = cch_build::cch::flat::Container::parse(&s.bytes, cch_build::cch::pack::MAGIC, 1).unwrap();
+        let sec = c.get(section).unwrap();
+        let off = sec.bytes.as_ptr() as usize - s.bytes.as_ptr() as usize;
+        b[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        b
+    };
+    let points = (pack.shape_xy.len() / 2) as u32;
+    for (sec, v) in [("arc_edge", 2 * pack.edge_count() as u32), ("snap_seg", points - 1), ("shape_first", 5), ("shape_xy", f32::NAN.to_bits())] {
+        assert_eq!(Runtime::open(&corrupt(sec, v)).err(), Some(ERR_FORMAT), "corrupt {sec}");
+    }
+    assert!(Runtime::open(&s.bytes).is_ok());
+    // Null handles and bad arguments.
+    let null = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(rt_customize(null, 0), ERR_ARG);
+        assert_eq!(rt_snap(null, 0, 0, 0.0, 0.0, 1.0), ERR_ARG);
+        assert_eq!(rt_route(null, 0, 0), ERR_ARG);
+        assert!(rt_out(null).is_null() && rt_polyline(null).is_null());
+        rt_close(null);
+        assert!(rt_open(null.cast(), 10).is_null());
+        assert_eq!(rt_error(), ERR_ARG);
+    }
+    let mut rt = Runtime::open(&s.bytes).unwrap();
+    let m = pack.metric_count() as u32;
+    assert_eq!(rt.customize(m), ERR_METRIC);
+    assert_eq!(rt.snap(2, 0, 1.0, 1.0, 1e9), ERR_ARG);
+    assert_eq!(rt.snap(0, m, 1.0, 1.0, 1e9), ERR_METRIC);
+    assert_eq!(rt.route(0), ERR_NOT_CUSTOMIZED);
+    assert_eq!(rt.customize(0), OK);
+    assert_eq!(rt.route(0), ERR_NO_SNAP);
+    assert_eq!(rt.route(m), ERR_METRIC);
+    assert_eq!(rt.customize_weights(0, &[1, 2, 3]), ERR_ARG);
+    assert_eq!(rt.snap(0, 0, f64::NAN, 0.0, f64::INFINITY), NOT_FOUND);
+    assert_eq!(rt.snap(0, 0, 1e7, 1e7, 1.0), NOT_FOUND);
+    assert_eq!(rt.out()[OUT_STATUS] as i32, NOT_FOUND);
+    assert_eq!(rt.out()[OUT_SNAP + SNAP_FOUND], 0.0);
+}
+
+#[test]
+fn custom_weights_and_reuse() {
+    // A custom metric in a slot routes like Dijkstra with those weights, and
+    // customising again with the pack's weights restores the routes.
+    let mut rng = Rng::new(9);
+    let s = synth::pack(&mut rng, 300, 1000.0, true);
+    let pack = Pack::from_bytes(&s.bytes).unwrap();
+    let mut rt = Runtime::open(&s.bytes).unwrap();
+    let mut ro = RouteOracle::new(&pack);
+    let w: Vec<u32> = pack.weights(1).iter().map(|&x| if x == cch_build::cch::INF { x } else { x * 3 + 1 }).collect();
+    assert_eq!(rt.customize_weights(1, &w), OK);
+    let mut agree = 0;
+    for _ in 0..300 {
+        let a = query_point(&mut rng, &pack, s.extent);
+        let b = query_point(&mut rng, &pack, s.extent);
+        if rt.snap(0, 1, a.0, a.1, f64::INFINITY) != OK || rt.snap(1, 1, b.0, b.1, f64::INFINITY) != OK {
+            continue;
+        }
+        let o = rt.out();
+        let sa = (o[OUT_SNAP + SNAP_EDGE] as u32, o[OUT_SNAP + SNAP_FRAC]);
+        let sb = (o[OUT_SNAP + SNAP_LEN + SNAP_EDGE] as u32, o[OUT_SNAP + SNAP_LEN + SNAP_FRAC]);
+        let st = rt.route(1);
+        match ro.cost(&pack, &w, sa, sb) {
+            Some(c) => {
+                assert_eq!((st, rt.out()[OUT_COST]), (OK, c as f64));
+                agree += 1;
+            }
+            None => assert_eq!(st, NOT_FOUND),
+        }
+        assert_eq!(rt.customize(1), OK);
+        let st = rt.route(1);
+        match ro.cost(&pack, pack.weights(1), sa, sb) {
+            Some(c) => assert_eq!((st, rt.out()[OUT_COST]), (OK, c as f64)),
+            None => assert_eq!(st, NOT_FOUND),
+        }
+        assert_eq!(rt.customize_weights(1, &w), OK);
+    }
+    assert!(agree > 100);
+}
+
+#[test]
+fn largest_scc_is_a_largest_component() {
+    use cch_build::cch::pack::largest_scc;
+    for seed in 0..200u64 {
+        let mut rng = Rng::new(seed);
+        let n = 1 + rng.below_u32(30) as usize;
+        let m = rng.below_u32(3 * n as u32 + 1) as usize;
+        let edges: Vec<(u32, u32)> = (0..m).map(|_| (rng.below_u32(n as u32), rng.below_u32(n as u32))).collect();
+        let open: Vec<bool> = (0..m).map(|_| rng.below_u32(5) != 0).collect();
+        let (g, ids) = cch_build::cch::Graph::from_edges(n, &edges, vec![0; n], vec![0; n]).unwrap();
+        let mut open_arc = vec![false; m];
+        for (i, &id) in ids.iter().enumerate() {
+            open_arc[id as usize] = open[i];
+        }
+        // Reachability by search from every node.
+        let reach: Vec<Vec<bool>> = (0..n)
+            .map(|s| {
+                let mut seen = vec![false; n];
+                let mut todo = vec![s];
+                seen[s] = true;
+                while let Some(u) = todo.pop() {
+                    for a in g.out_edges(u as u32) {
+                        let v = g.head[a] as usize;
+                        if open_arc[a] && !seen[v] {
+                            seen[v] = true;
+                            todo.push(v);
+                        }
+                    }
+                }
+                seen
+            })
+            .collect();
+        let scc_size = |u: usize| (0..n).filter(|&v| reach[u][v] && reach[v][u]).count();
+        let largest = (0..n).map(scc_size).max().unwrap();
+        let main = largest_scc(&g.first_out, &g.head, |a| open_arc[a]);
+        let members: Vec<usize> = (0..n).filter(|&u| main[u]).collect();
+        assert_eq!(members.len(), largest, "seed {seed}: size");
+        let u = members[0];
+        for &v in &members {
+            assert!(reach[u][v] && reach[v][u], "seed {seed}: not strongly connected");
+        }
+        assert_eq!(scc_size(u), largest, "seed {seed}: not maximal");
+    }
+}

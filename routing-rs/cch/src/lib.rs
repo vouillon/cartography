@@ -17,7 +17,13 @@
 //! - [`customize`]: metric-dependent basic customisation (triangle
 //!   relaxation), re-runnable for any metric over the same topology.
 //! - [`query`]: elimination-tree query and path unpacking.
-//! - [`ffi`]: a provisional C-style export table for the wasm module.
+//! - [`pack`]: the routing pack (graph, CCH, edge shapes, snappable
+//!   segments) that the client loads.
+//! - [`snap`]: nearest open road segment (a packed R-tree built at load).
+//! - [`route`]: routing between snapped positions (mid-edge endpoints),
+//!   distance, time and polyline, with no allocation after load.
+//! - [`ffi`]: the C-style export table of the wasm module (and of the native
+//!   tests and tools), with its memory protocol.
 //!
 //! Conventions:
 //!
@@ -36,12 +42,19 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
+// Linked for the cdylib's allocator and panic handler (see `ffi`), and used
+// for `f64::sqrt` (a single IEEE instruction natively and in wasm, so both
+// give the same results). No host API is used: no files, threads or clocks.
+extern crate std;
 
 pub mod customize;
 pub mod ffi;
 pub mod flat;
 pub mod graph;
+pub mod pack;
 pub mod query;
+pub mod route;
+pub mod snap;
 pub mod topology;
 
 pub use customize::Metric;

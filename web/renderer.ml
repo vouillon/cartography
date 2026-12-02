@@ -98,9 +98,19 @@ type line_program = {
   l_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
+type overlay_batch = { first : int; count : int; colour : Map_pack.colour; width_px : float }
+
+type overlay = {
+  o_texture : WebGL.texture Js.t;
+  o_width : int;
+  o_capacity : int;
+  mutable o_batches : overlay_batch list;
+}
+
 type t = {
   gl : Gl.ctx;
   pack : Map_pack.t;
+  mutable overlays : overlay list;
   fill : fill_program;
   line : line_program;
   fill_vao : WebGL2.vertexArrayObject Js.t;
@@ -115,19 +125,22 @@ type stats = { draw_calls : int; triangles : int; segments : int }
 let gl t = t.gl
 let set_kinds t k = t.kinds <- k
 
-(* line_xy as an RG32F texture of [width] texels per row, uploaded row by row from the
-   pack's typed array (srcOffset into the same view: no copy, no padding). *)
-let points_texture (gl : Gl.ctx) (xy : Map_pack.float32s) =
-  let n = Bigarray.Array1.dim xy / 2 in
-  let width = min 4096 (gl##getParameter gl##._MAX_TEXTURE_SIZE_) in
-  let rows = max 1 ((n + width - 1) / width) in
+(* Points as an RG32F texture of [width] texels per row, [capacity] points. *)
+let texture_width (gl : Gl.ctx) = min 4096 (gl##getParameter gl##._MAX_TEXTURE_SIZE_)
+
+let points_storage (gl : Gl.ctx) ~width ~capacity =
+  let rows = max 1 ((capacity + width - 1) / width) in
   let tex = gl##createTexture in
   gl##bindTexture gl##._TEXTURE_2D_ tex;
   gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RG32F_ width rows;
   List.iter
     (fun (p, v) -> gl##texParameteri gl##._TEXTURE_2D_ p v)
     [ (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST); (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST) ];
-  let view = Gl.typed_array Typed_array.Float32 xy in
+  tex
+
+(* Uploads the first [n] points of [view] (x, y interleaved) into the bound texture,
+   row by row from the same typed array (srcOffset: no copy, no padding). *)
+let upload_points (gl : Gl.ctx) ~width view n =
   (* FLOAT as a texel type: missing from the binding's pixelType constants. *)
   let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
   let full = n / width in
@@ -135,7 +148,14 @@ let points_texture (gl : Gl.ctx) (xy : Map_pack.float32s) =
     gl##texSubImage2D_withOffset gl##._TEXTURE_2D_ 0 0 0 width full gl##._RG_ float_texels view 0;
   if n mod width > 0 then
     gl##texSubImage2D_withOffset gl##._TEXTURE_2D_ 0 0 full (n mod width) 1 gl##._RG_ float_texels view
-      (2 * full * width);
+      (2 * full * width)
+
+(* line_xy as a texture, uploaded from the pack's typed array. *)
+let points_texture (gl : Gl.ctx) (xy : Map_pack.float32s) =
+  let n = Bigarray.Array1.dim xy / 2 in
+  let width = texture_width gl in
+  let tex = points_storage gl ~width ~capacity:n in
+  upload_points gl ~width (Gl.typed_array Typed_array.Float32 xy) n;
   (width, tex)
 
 let create (gl : Gl.ctx) (pack : Map_pack.t) =
@@ -177,7 +197,37 @@ let create (gl : Gl.ctx) (pack : Map_pack.t) =
   let points_width, points = points_texture gl pack.line_xy in
   gl##bindVertexArray_ Js.null;
   Gl.check gl "uploading the pack";
-  { gl; pack; fill; line; fill_vao; line_vao; points; points_width; kinds = [ Triangles; Segments ] }
+  {
+    gl;
+    pack;
+    overlays = [];
+    fill;
+    line;
+    fill_vao;
+    line_vao;
+    points;
+    points_width;
+    kinds = [ Triangles; Segments ];
+  }
+
+let overlay t ~capacity =
+  let gl = t.gl in
+  let width = texture_width gl in
+  let o =
+    { o_texture = points_storage gl ~width ~capacity; o_width = width; o_capacity = capacity; o_batches = [] }
+  in
+  Gl.check gl "creating an overlay";
+  t.overlays <- t.overlays @ [ o ];
+  o
+
+let set_overlay_points t o view ~points =
+  if points > o.o_capacity then invalid_arg "Renderer.set_overlay_points: over capacity";
+  let gl = t.gl in
+  gl##bindTexture gl##._TEXTURE_2D_ o.o_texture;
+  upload_points gl ~width:o.o_width view points;
+  Gl.check gl "uploading overlay points"
+
+let set_overlay_batches o batches = o.o_batches <- batches
 
 let premultiplied (c : Map_pack.colour) = (c.r *. c.a, c.g *. c.a, c.b *. c.a, c.a)
 
@@ -241,6 +291,27 @@ let draw t (cam : Camera.t) =
             segments := !segments + bt.count - 1
         | _ -> ())
     t.pack.batches;
+  (* Overlays: dynamic polylines on top, each from its own points texture, with the
+     line program. *)
+  List.iter
+    (fun o ->
+      List.iter
+        (fun b ->
+          if b.count > 1 then begin
+            use `Line;
+            gl##bindTexture gl##._TEXTURE_2D_ o.o_texture;
+            gl##uniform1i t.line.l_width o.o_width;
+            colour t.line.l_colour b.colour;
+            gl##uniform1f t.line.l_half_width (Js.float (b.width_px *. cam.dpr /. 2.));
+            gl##uniform1i t.line.l_first b.first;
+            gl##drawArrays gl##._TRIANGLES 0 (6 * (b.count - 1));
+            incr calls;
+            segments := !segments + b.count - 1;
+            (* The next static batch must rebind the pack's texture. *)
+            current := `None
+          end)
+        o.o_batches)
+    t.overlays;
   gl##bindVertexArray_ Js.null;
   Gl.check gl "drawing";
   { draw_calls = !calls; triangles = !triangles; segments = !segments }

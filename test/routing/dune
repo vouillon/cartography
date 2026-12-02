@@ -9,6 +9,7 @@
   osm_base
   osm_routing
   routing_reference
+  map_format
   spatial
   unix
   qcheck-core

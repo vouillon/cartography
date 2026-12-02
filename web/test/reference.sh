@@ -7,12 +7,13 @@
 set -e
 DB=$1
 [ -d "$DB" ] || { echo "usage: $0 MONACO_DB"; exit 2; }
+BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --build-dir _build-web ./tools/osmq.exe @web/site
-OSMQ=$PWD/_build-web/default/tools/osmq.exe
+dune build --build-dir "$BUILD" ./tools/osmq.exe @web/site
+OSMQ=$PWD/$BUILD/default/tools/osmq.exe
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-reference-XXXXXX")
 PORT=${PORT:-8767}
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory _build-web/default/web > "$WORK/http.log" 2>&1 &
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$BUILD/default/web" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1

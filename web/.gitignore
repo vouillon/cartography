@@ -1,2 +1,6 @@
 # Map packs are build products: osmq render-pack DB --out web/data/NAME.pack
 data/*.pack
+# Routing packs and the routing runtime: osmq routing-pack DB --map data/NAME.pack --out
+# web/data/NAME.routing; routing-rs/build-wasm.sh
+data/*.routing
+data/*.wasm

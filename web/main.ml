@@ -1,7 +1,11 @@
-(* The M6a viewer: fetches a map pack, draws it, pans and zooms.
+(* The viewer: fetches a map pack, draws it, pans and zooms; with a routing pack
+   (M7), routes between clicked points.
 
    URL parameters: [pack] (default data/monaco.pack), [view=lon,lat,zoom] (default: the
-   whole extent). [window.__map] is a debug and test hook (see web/README.md). *)
+   whole extent), [routing] (a routing pack: enables routing), [wasm] (the routing
+   runtime, default data/routing.wasm), [profile] (car, bicycle, foot),
+   [route=lon,lat;lon,lat]. [window.__map] is a debug and test hook (see
+   web/README.md). *)
 
 open Js_of_ocaml
 open Map_format
@@ -19,6 +23,7 @@ type app = {
   info : string;
   mutable stats : Renderer.stats;
   mutable scheduled : bool;
+  mutable route : Route_ui.t option;
 }
 
 (* ---- Drawing ---- *)
@@ -38,7 +43,8 @@ let render app =
   let t0 = now () in
   app.stats <- Renderer.draw app.renderer app.cam;
   Hud.record_frame app.hud (now () -. t0);
-  Hud.show app.hud ~zoom:app.cam.zoom app.stats ~info:app.info
+  let lines = match app.route with Some r -> Route_ui.hud_lines r | None -> [] in
+  Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info
 
 (* Redraws at the next animation frame, once, only when something changed. *)
 let request app =
@@ -57,13 +63,27 @@ let position app (e : #Dom_html.mouseEvent Js.t) =
   let r = app.canvas##getBoundingClientRect in
   (Js.to_float e##.clientX -. Js.to_float r##.left, Js.to_float e##.clientY -. Js.to_float r##.top)
 
+(* With routing: a click (press and release within 4 pixels, not the second click of
+   a double click) sets the origin, then the destination; pressing a marker drags it,
+   rerouting at every move. Anything else pans and zooms as before. *)
 let install_input app =
   let pointers = Hashtbl.create 4 in
   let canvas = app.canvas in
+  let dragging = ref None and on_marker = ref false and down_at = ref (0., 0.) and moved = ref 0. in
   let on typ f = ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false) in
+  let frame_point p = Camera.of_screen app.cam p in
   on Dom_html.Event.pointerdown (fun e ->
       canvas##setPointerCapture e##.pointerId;
-      Hashtbl.replace pointers e##.pointerId (position app e);
+      let p = position app e in
+      if Hashtbl.length pointers = 0 then begin
+        down_at := p;
+        moved := 0.
+      end;
+      (match app.route with
+      | Some r when Hashtbl.length pointers = 0 -> dragging := Route_ui.marker_at r app.cam p
+      | _ -> dragging := None);
+      on_marker := !dragging <> None;
+      Hashtbl.replace pointers e##.pointerId p;
       Js._false);
   on Dom_html.Event.pointermove (fun e ->
       let id = e##.pointerId in
@@ -71,24 +91,39 @@ let install_input app =
       | None -> ()
       | Some (x0, y0) ->
           let ((x1, y1) as p1) = position app e in
-          (match Hashtbl.fold (fun k p acc -> if k = id then acc else p :: acc) pointers [] with
-          | [] -> Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0)
-          | (ox, oy) :: _ ->
-              (* Pinch: the midpoint pans, the distance zooms. *)
-              let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
-              let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
-              Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
-              let d0 = Float.hypot (x0 -. ox) (y0 -. oy) and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
-              if d0 > 1. && d1 > 1. then Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0)));
+          moved := Float.max !moved (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
+          (match (!dragging, app.route) with
+          | Some slot, Some r ->
+              let x, y = frame_point p1 in
+              Route_ui.set_point r slot x y
+          | _ -> (
+              match Hashtbl.fold (fun k p acc -> if k = id then acc else p :: acc) pointers [] with
+              | [] -> Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0)
+              | (ox, oy) :: _ ->
+                  (* Pinch: the midpoint pans, the distance zooms. *)
+                  let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
+                  let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
+                  Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
+                  let d0 = Float.hypot (x0 -. ox) (y0 -. oy) and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
+                  if d0 > 1. && d1 > 1. then Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0))));
           Hashtbl.replace pointers id p1;
           request app);
       Js._false);
   let up e =
     Hashtbl.remove pointers e##.pointerId;
+    if Hashtbl.length pointers = 0 then dragging := None;
     Js._false
   in
   on Dom_html.Event.pointerup up;
   on Dom_html.Event.pointercancel up;
+  on Dom_html.Event.click (fun e ->
+      (match app.route with
+      | Some r when !moved <= 4. && (Js.Unsafe.coerce e)##.detail <= 1 && not !on_marker ->
+          let x, y = frame_point (position app e) in
+          Route_ui.click r x y;
+          request app
+      | _ -> ());
+      Js._false);
   on Dom_html.Event.dblclick (fun e ->
       Camera.zoom_at app.cam (position app e) 1.;
       request app;
@@ -107,6 +142,40 @@ let install_input app =
             request app;
             Js._true))
        Js._false)
+
+(* The profile selector and a button to clear the route. *)
+let install_panel app r =
+  let panel = Dom_html.createDiv document in
+  panel##.id := Js.string "routing";
+  let select = Dom_html.createSelect document in
+  select##.id := Js.string "profile";
+  Array.iteri
+    (fun k name ->
+      let o = Dom_html.createOption document in
+      o##.value := Js.string (string_of_int k);
+      o##.textContent := Js.some (Js.string name);
+      Dom.appendChild select o)
+    (Route_ui.profile_names r);
+  select##.value := Js.string (string_of_int (Route_ui.profile r));
+  ignore
+    (Dom_html.addEventListener select Dom_html.Event.change
+       (Dom_html.handler (fun _ ->
+            Route_ui.set_profile r (int_of_string (Js.to_string select##.value));
+            request app;
+            Js._true))
+       Js._false);
+  let clear = Dom_html.createButton document in
+  clear##.textContent := Js.some (Js.string "clear");
+  ignore
+    (Dom_html.addEventListener clear Dom_html.Event.click
+       (Dom_html.handler (fun _ ->
+            Route_ui.clear r;
+            request app;
+            Js._true))
+       Js._false);
+  Dom.appendChild panel select;
+  Dom.appendChild panel clear;
+  Dom.appendChild document##.body panel
 
 (* ---- The debug and test hook: window.__map ---- *)
 
@@ -151,6 +220,24 @@ let pixel_stats app =
       ("nonBackground", Js.Unsafe.inject (Js.float (float !differ /. float (w * h))));
       ("colours", Js.Unsafe.inject (Hashtbl.length colours));
     |]
+
+(* Draws, then reads the colours (r, g, b) at CSS positions [[x, y], ...]. *)
+let pixels app (points : Js.Unsafe.any) =
+  render app;
+  let gl = Renderer.gl app.renderer in
+  let pts : Js.number Js.t Js.js_array Js.t Js.js_array Js.t = Js.Unsafe.coerce points in
+  let px = new%js Typed_array.uint8Array 4 in
+  let h = app.canvas##.height in
+  let out =
+    Array.init pts##.length (fun i ->
+        let p = Js.Optdef.get (Js.array_get pts i) (fun () -> Js.array [||]) in
+        let c j = Js.float_of_number (Js.Optdef.get (Js.array_get p j) (fun () -> Js.number_of_float 0.)) in
+        let x = int_of_float (c 0 *. app.cam.dpr) and y = int_of_float (c 1 *. app.cam.dpr) in
+        gl##readPixels x (h - 1 - y) 1 1 gl##._RGBA gl##._UNSIGNED_BYTE_ px;
+        Js.array [| Typed_array.unsafe_get px 0; Typed_array.unsafe_get px 1; Typed_array.unsafe_get px 2 |])
+  in
+  Gl.check gl "readPixels";
+  Js.array out
 
 (* n frames, each forced to completion by reading one pixel back. *)
 let bench app n =
@@ -211,6 +298,47 @@ let install_hook app ~zero_copy =
               | "none" -> []
               | _ -> [ Triangles; Segments ]))));
   set "errors" (f (Js.wrap_callback (fun () -> js_list (Gl.errors ()))));
+  set "frameToScreen"
+    (f (Js.wrap_callback (fun x y ->
+            let sx, sy = Camera.to_screen app.cam (Js.to_float x, Js.to_float y) in
+            Js.array [| Js.float sx; Js.float sy |])));
+  set "screenToFrame"
+    (f (Js.wrap_callback (fun x y ->
+            let fx, fy = Camera.of_screen app.cam (Js.to_float x, Js.to_float y) in
+            Js.array [| Js.float fx; Js.float fy |])));
+  set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
+  set "routing" (f (Js.bool (app.route <> None)));
+  Option.iter
+    (fun r ->
+      set "routeState" (f (Js.wrap_callback (fun () -> Route_ui.state r)));
+      set "routeLog" (f (Js.wrap_callback (fun () -> Route_ui.log r)));
+      set "clearRouteLog" (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
+      set "setProfile"
+        (f (Js.wrap_callback (fun name ->
+                (match Array.find_index (( = ) (Js.to_string name)) (Route_ui.profile_names r) with
+                | Some k -> Route_ui.set_profile r k
+                | None -> ());
+                render app)));
+      set "setRoute"
+        (f (Js.wrap_callback (fun x0 y0 x1 y1 ->
+                Route_ui.set_point r 0 (Js.to_float x0) (Js.to_float y0);
+                Route_ui.set_point r 1 (Js.to_float x1) (Js.to_float y1);
+                render app)));
+      set "clearRoute"
+        (f (Js.wrap_callback (fun () ->
+                Route_ui.clear r;
+                render app)));
+      set "routeTimings"
+        (f (Js.wrap_callback (fun queries runs ->
+                let res = Route_ui.timings r queries ~runs:(int_of_float (Js.float_of_number runs)) in
+                render app;
+                res)));
+      set "routeMany"
+        (f (Js.wrap_callback (fun queries ->
+                let res = Route_ui.route_many r queries in
+                render app;
+                res))))
+    app.route;
   set "zeroCopy" (f (Js.bool zero_copy));
   set "classes" (f (js_list (Array.to_list app.pack.classes)));
   set "ready" (f Js._true)
@@ -233,7 +361,7 @@ let fail hud msg =
   Hud.show_errors hud;
   Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "failed") (Js.Unsafe.inject (Js.string msg))
 
-let start hud url buf ~fetch_ms =
+let start hud url buf ~fetch_ms ~routing =
   let t0 = now () in
   (* The index scan is left to WebGL, which validates index ranges at draw time. *)
   let pack = Map_pack.read ~indices:false (Pack_source.of_array_buffer buf) in
@@ -262,8 +390,29 @@ let start hud url buf ~fetch_ms =
       info;
       stats = { draw_calls = 0; triangles = 0; segments = 0 };
       scheduled = false;
+      route = None;
     }
   in
+  (match routing with
+  | None -> ()
+  | Some (r, routing_info) ->
+      let h = Routing.header r in
+      if h.h_frame.origin_x <> pack.frame.origin_x || h.h_frame.origin_y <> pack.frame.origin_y then
+        Gl.report
+          (Printf.sprintf "routing pack framed at (%.0f, %.0f), map at (%.0f, %.0f): routing disabled"
+             h.h_frame.origin_x h.h_frame.origin_y pack.frame.origin_x pack.frame.origin_y)
+      else begin
+        let profile =
+          match param "profile" with
+          | Some p -> Option.value (Array.find_index (( = ) p) h.h_profiles) ~default:0
+          | None -> 0
+        in
+        let ru = Route_ui.create renderer r ~profile in
+        app.route <- Some ru;
+        install_panel app ru;
+        Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "routingInfo")
+          (Js.Unsafe.inject (Js.string routing_info))
+      end);
   resize app;
   let f = pack.frame in
   Camera.fit app.cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
@@ -274,8 +423,53 @@ let start hud url buf ~fetch_ms =
       | _ -> ())
   | _ -> ());
   install_input app;
+  (* route=lon,lat;lon,lat *)
+  (match (app.route, param "route") with
+  | Some r, Some spec -> (
+      let point s =
+        match List.map float_of_string_opt (String.split_on_char ',' s) with
+        | [ Some lon; Some lat ] -> Some (Mercator.x_of_lon lon -. f.origin_x, Mercator.y_of_lat lat -. f.origin_y)
+        | _ -> None
+      in
+      match List.map point (String.split_on_char ';' spec) with
+      | [ Some (x0, y0); Some (x1, y1) ] ->
+          Route_ui.set_point r 0 x0 y0;
+          Route_ui.set_point r 1 x1 y1
+      | _ -> Gl.report ("bad route parameter: " ^ spec))
+  | _ -> ());
   render app;
   install_hook app ~zero_copy
+
+let fetch_buffer url =
+  Fetch.fetch (Js.string url)
+  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
+      if not (Js.to_bool r##.ok) then
+        Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
+      else r##arrayBuffer)
+
+(* The routing runtime and pack, when asked for: instantiated and opened, with a
+   line for the HUD. *)
+let load_routing () =
+  match param "routing" with
+  | None -> Promise.resolve None
+  | Some url ->
+      let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
+      let t0 = now () in
+      Promise.all [ fetch_buffer wasm; fetch_buffer url ]
+      |> Promise.then_ (function
+        | [ w; p ] ->
+            let fetch_ms = now () -. t0 in
+            Routing.instantiate w
+            |> Promise.map (fun exports ->
+                let t1 = now () in
+                let r = Routing.open_ exports p in
+                let open_ms = now () -. t1 in
+                Some
+                  ( r,
+                    Printf.sprintf "%s: %.0f kB, wasm %.0f kB · fetch %.0f ms · open %.1f ms · %d kB allocated"
+                      url (float p##.byteLength /. 1e3) (float w##.byteLength /. 1e3) fetch_ms open_ms
+                      (Routing.runtime_bytes r / 1000) ))
+        | _ -> assert false)
 
 let () =
   Js.Unsafe.set Js.Unsafe.global (Js.string "__map") (Js.Unsafe.obj [| ("ready", Js.Unsafe.inject Js._false) |]);
@@ -286,15 +480,15 @@ let () =
     try f x with
     | Container.Format_error m -> fail hud ("invalid pack: " ^ m)
     | Failure m -> fail hud m
-    | e -> fail hud (Printexc.to_string e)
+    | e -> fail hud (Printf.sprintf "%s" (Printexc.to_string e))
   in
+  let map = fetch_buffer url |> Promise.map (fun buf -> (buf, now () -. t0)) in
   ignore
-    (Fetch.fetch (Js.string url)
-    |> Promise.then_ (fun (r : Fetch.response Js.t) ->
-        if not (Js.to_bool r##.ok) then
-          Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
-        else r##arrayBuffer)
-    |> Promise.map (guard (fun buf -> start hud url buf ~fetch_ms:(now () -. t0)))
+    (Promise.all [ Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (load_routing ()) ]
+    |> Promise.map
+         (guard (function
+           | [ `Map (buf, fetch_ms); `Routing routing ] -> start hud url buf ~fetch_ms ~routing
+           | _ -> assert false))
     |> Promise.catch (fun e ->
         let text : Js.js_string Js.t = Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] in
         fail hud (Printf.sprintf "loading %s: %s" url (Js.to_string text));

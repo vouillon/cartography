@@ -1,0 +1,165 @@
+//! Synthetic routing packs for the tests: random road networks with shapes,
+//! oneway and closed directions per profile, parallel edges, loops and
+//! zero-length segments, built into a pack the way `osmq routing-pack` does
+//! (graph, CCH, arc → edge map, shapes, segments).
+
+use crate::rng::Rng;
+use crate::{OrderConfig, build};
+use cch::pack::{LENGTH, Parts};
+use cch::{Graph, INF};
+
+/// Profiles of the synthetic packs.
+pub const PROFILES: [&str; 3] = ["car", "bicycle", "foot"];
+
+/// A generated pack and what it was made of.
+pub struct Synth {
+    /// The pack file.
+    pub bytes: Vec<u8>,
+    /// Extent of the points: min x, min y, max x, max y.
+    pub extent: [f64; 4],
+}
+
+fn len_dm(xs: &[(f32, f32)]) -> u32 {
+    let l: f64 = xs
+        .windows(2)
+        .map(|w| {
+            let (dx, dy) = (w[1].0 as f64 - w[0].0 as f64, w[1].1 as f64 - w[0].1 as f64);
+            (dx * dx + dy * dy).sqrt()
+        })
+        .sum();
+    (l * 10.0 + 0.5) as u32
+}
+
+/// A random pack of about `n` vertices in a square of `size` metres.
+/// Coordinates are frame metres; the graph's lon/lat are the same values
+/// rounded (they only steer the CCH order). `shuffle_segments` writes the
+/// segments in random order instead of edge order (results must not depend
+/// on it).
+pub fn pack(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool) -> Synth {
+    let pts: Vec<(f32, f32)> =
+        (0..n).map(|_| ((rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32, (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32)).collect();
+    // Undirected edges: to a few near vertices (in a random sample), a few
+    // long ones, parallel edges and loops.
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for u in 0..n {
+        let mut near: Vec<(f32, u32)> = (0..12)
+            .map(|_| rng.below_u32(n))
+            .filter(|&v| v != u)
+            .map(|v| {
+                let (dx, dy) = (pts[u as usize].0 - pts[v as usize].0, pts[u as usize].1 - pts[v as usize].1);
+                (dx * dx + dy * dy, v)
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, v) in near.iter().take(1 + rng.below_u32(3) as usize) {
+            pairs.push((u, v));
+        }
+        if rng.below_u32(10) == 0 {
+            pairs.push((u, u)); // a loop
+        }
+    }
+    for _ in 0..n / 20 + 1 {
+        let (u, v) = (rng.below_u32(n), rng.below_u32(n));
+        pairs.push((u, v));
+        if rng.below_u32(2) == 0 {
+            pairs.push((u, v)); // parallel
+        }
+    }
+    // Shapes and arcs.
+    let mut shape_first = vec![0u32];
+    let mut shape: Vec<(f32, f32)> = Vec::new();
+    let mut arcs: Vec<(u32, u32)> = Vec::new();
+    let mut arc_edge: Vec<u32> = Vec::new();
+    let mut weights: Vec<Vec<u32>> = vec![Vec::new(); PROFILES.len()];
+    let mut length: Vec<u32> = Vec::new();
+    for &(u, v) in &pairs {
+        let (a, b) = (pts[u as usize], pts[v as usize]);
+        let mut s = vec![a];
+        let inner = if u == v { 2 + rng.below_u32(3) } else { rng.below_u32(4) };
+        for i in 1..=inner {
+            let f = i as f32 / (inner + 1) as f32;
+            let j = |r: &mut Rng| (r.below_u32(2001) as f32 - 1000.0) / 1000.0 * (size as f32 / 200.0);
+            let p = (a.0 + (b.0 - a.0) * f + j(rng), a.1 + (b.1 - a.1) * f + j(rng));
+            s.push(p);
+            if rng.below_u32(8) == 0 {
+                s.push(p); // a zero-length segment
+            }
+        }
+        s.push(b);
+        let l = len_dm(&s);
+        // Per profile and direction: open (time proportional to length, with
+        // a per-profile speed and some noise) or closed.
+        let mut w = [[INF; 2]; 3];
+        for (p, wp) in w.iter_mut().enumerate() {
+            let oneway = rng.below_u32(4) == 0;
+            let closed = rng.below_u32(10) < [3, 1, 1][p];
+            if closed {
+                continue;
+            }
+            let speed = [14, 5, 1][p] + rng.below_u32(3);
+            let t = (l / speed).max(rng.below_u32(2)); // zero weights happen
+            wp[0] = t;
+            if !oneway {
+                wp[1] = t + rng.below_u32(3);
+            }
+            if oneway && rng.below_u32(2) == 0 {
+                wp.swap(0, 1);
+            }
+        }
+        let open = |d: usize| w.iter().any(|wp| wp[d] != INF);
+        if !open(0) && !open(1) {
+            continue;
+        }
+        let e = (shape_first.len() - 1) as u32;
+        for (d, (t, h)) in [(u, v), (v, u)].into_iter().enumerate() {
+            if open(d) {
+                arcs.push((t, h));
+                arc_edge.push(2 * e + d as u32);
+                for p in 0..3 {
+                    weights[p].push(w[p][d]);
+                }
+                length.push(l);
+            }
+        }
+        shape.extend_from_slice(&s);
+        shape_first.push(shape.len() as u32);
+    }
+    let lon: Vec<i32> = pts.iter().map(|p| p.0 as i32).collect();
+    let lat: Vec<i32> = pts.iter().map(|p| p.1 as i32).collect();
+    let (mut g, ids) = Graph::from_edges(n as usize, &arcs, lon, lat).expect("graph");
+    let permute = |a: &[u32]| {
+        let mut out = vec![0u32; a.len()];
+        for (i, &id) in ids.iter().enumerate() {
+            out[id as usize] = a[i];
+        }
+        out
+    };
+    g.set_attr(LENGTH, permute(&length)).unwrap();
+    for (p, name) in PROFILES.iter().enumerate() {
+        g.set_attr(name, permute(&weights[p])).unwrap();
+    }
+    let arc_edge = permute(&arc_edge);
+    let (cch, _) = build(&g, &OrderConfig::default());
+    let mut segs: Vec<u32> = Vec::new();
+    for e in 0..shape_first.len() - 1 {
+        segs.extend(shape_first[e]..shape_first[e + 1] - 1);
+    }
+    if shuffle_segments {
+        for i in (1..segs.len()).rev() {
+            segs.swap(i, rng.below_u32(i as u32 + 1) as usize);
+        }
+    }
+    let xy: Vec<f32> = shape.iter().flat_map(|p| [p.0, p.1]).collect();
+    let bytes = Parts {
+        frame: [0.0, 0.0, 0.0, 0.0, size, size, 1.0, 0.0],
+        profiles: &PROFILES,
+        graph: &g.to_bytes(),
+        cch: &cch.to_bytes(),
+        arc_edge: &arc_edge,
+        shape_first: &shape_first,
+        shape_xy: &xy,
+        snap_seg: &segs,
+    }
+    .to_bytes();
+    Synth { bytes, extent: [0.0, 0.0, size, size] }
+}

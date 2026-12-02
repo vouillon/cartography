@@ -1,6 +1,8 @@
 //! CCH build side (native, uses `std` freely): nested-dissection order by
 //! inertial flow, contraction into a [`cch::Cch`] topology, the Dijkstra
-//! oracle, random test graphs and statistics. The runtime half
+//! oracle, random test graphs and statistics; the routing runtime through its
+//! export table ([`runtime`]), its oracles ([`oracle`]) and synthetic routing
+//! packs ([`synth`]). The runtime half
 //! (customisation, query, unpacking, file readers) lives in the `cch`
 //! crate and is re-exported here.
 
@@ -8,9 +10,12 @@ pub mod contract;
 pub mod dijkstra;
 pub mod flow;
 pub mod generate;
+pub mod oracle;
 pub mod order;
 pub mod rng;
+pub mod runtime;
 pub mod stats;
+pub mod synth;
 pub mod undirected;
 
 pub use cch;
