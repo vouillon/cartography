@@ -68,9 +68,7 @@ let rec expr : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any =
       | ty ->
           Error.fail "%s: list_append to %s, which has type %s" context (Expr.describe l)
             (Type.to_string ty))
-  | Expr.Func1 { name; arg; ret; f; x } -> Any (Func1 { name; ret; f; x = check arg x })
-  | Expr.Func2 { name; arg1; arg2; ret; f; x; y } ->
-      Any (Func2 { name; ret; f; x = check arg1 x; y = check arg2 y })
+  | Expr.Func { name; ret; args; f } -> Any (Func { name; ret; args = check_args ~context s args; f })
   | Expr.Agg _ ->
       Error.fail
         "%s: %s is an aggregate; aggregates are only allowed in the aggregate list of \
@@ -109,6 +107,11 @@ and check : type a b. context:string -> Schema.t -> a Type.t -> b Expr.t -> a Re
   | Some Equal -> r
   | None -> mismatch ~context e (Rexpr.ty r) expected
 
+and check_args : type f r. context:string -> Schema.t -> (f, r) Expr.args -> (f, r) Rexpr.args =
+ fun ~context s -> function
+  | Expr.Nil -> Rexpr.Nil
+  | Expr.Arg (ty, x, rest) -> Rexpr.Arg (check ~context s ty x, check_args ~context s rest)
+
 let rec agg : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_agg =
  fun ~context s e ->
   match e with
@@ -138,12 +141,44 @@ let rec agg : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_agg =
           let inputs =
             List.map (fun (Expr.Any x) -> (Expr.Any x, expr ~context s x)) inputs
           in
-          Any_agg (Udf { name; ret; inputs; f }))
+          Any_agg (Udf { name; ret; inputs; f })
+      | Expr.Udf_record { r_name; _ } ->
+          Error.fail
+            "%s: the multi-output aggregate %s is only allowed directly in the aggregate \
+             list of Q.group_by (its outputs are named after its declaration, without as_)"
+            context r_name)
   | _ ->
       Error.fail
         "%s: %s is not an aggregate; the aggregate list of Q.group_by takes Agg.count, \
          Agg.sum, Agg.list, ..."
         context (Expr.describe e)
+
+let record_uid = ref 0
+
+let aggs : type a.
+    context:string ->
+    Schema.t ->
+    a Expr.t ->
+    [ `Single of Rexpr.any_agg | `Record of (string * Type.any * Rexpr.any_agg) list ] =
+ fun ~context s e ->
+  match e with
+  | Expr.Agg (Expr.Udf_record ({ r_name; outputs; r_inputs; _ } as udf)) ->
+      incr record_uid;
+      let record =
+        {
+          Rexpr.uid = !record_uid;
+          name = r_name;
+          inputs = List.map (fun (Expr.Any x) -> (Expr.Any x, expr ~context s x)) r_inputs;
+          outputs = Array.of_list outputs;
+          udf;
+        }
+      in
+      `Record
+        (List.mapi
+           (fun index (name, Type.Any ty) ->
+             (name, Type.Any ty, Rexpr.Any_agg (Rexpr.Field { record; index; ty })))
+           outputs)
+  | e -> `Single (agg ~context s e)
 
 let rec win : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_win =
  fun ~context s e ->

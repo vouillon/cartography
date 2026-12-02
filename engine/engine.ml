@@ -20,6 +20,16 @@ module Value = struct
   include D.Value
 end
 
+module Args = struct
+  type (_, _) t =
+    | [] : ('r, 'r) t
+    | ( :: ) : ('a Type.t * 'a P.Expr.t) * ('f, 'r) t -> ('a -> 'f, 'r) t
+
+  let rec to_expr : type f r. (f, r) t -> (f, r) P.Expr.args = function
+    | [] -> P.Expr.Nil
+    | (ty, x) :: rest -> P.Expr.Arg (ty, x, to_expr rest)
+end
+
 module E = struct
   open P.Expr
 
@@ -60,8 +70,9 @@ module E = struct
   let list_min l = List_min l
   let list_max l = List_max l
   let list_append l x = List_append (l, x)
-  let func1 name arg ret f x = Func1 { name; arg; ret; f; x }
-  let func2 name arg1 arg2 ret f x y = Func2 { name; arg1; arg2; ret; f; x; y }
+  let func name ret args f = Func { name; ret; args = Args.to_expr args; f }
+  let func1 name arg ret f x = func name ret [ (arg, x) ] f
+  let func2 name arg1 arg2 ret f x y = func name ret [ (arg1, x); (arg2, y) ] f
 end
 
 let col = E.col
@@ -135,8 +146,17 @@ module Group = struct
               (D.Type.to_string ty))
 end
 
+module Record = struct
+  type t = P.Expr.record_out
+
+  let set r e v = P.Expr.record_set r e (Some v)
+  let set_opt r e v = P.Expr.record_set r e v
+end
+
 module Agg = struct
   open P.Expr
+
+  type record = P.Expr.record
 
   let count = Agg Count
   let sum e = Agg (Sum e)
@@ -148,6 +168,20 @@ module Agg = struct
   let last e = Agg (Last e)
   let list e = Agg (List e)
   let udf name ret inputs f = Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
+
+  let udf_record name def inputs f =
+    if P.Table.declared def = [] then
+      P.Error.fail "Agg.udf_record %s: the declaration %s has no column" name
+        (P.Table.def_name def);
+    Agg
+      (Udf_record
+         {
+           r_name = name;
+           origin = P.Table.def_id def;
+           outputs = P.Table.declared def;
+           r_inputs = P.Exprs.to_list inputs;
+           r_f = f;
+         })
 end
 
 module Win = struct
@@ -227,6 +261,7 @@ module Plan = struct
     | Distinct
     | Window
     | Limit
+    | Union
 
   let operator (p : t) =
     match p.op with
@@ -239,6 +274,7 @@ module Plan = struct
     | P.Physical.Distinct -> Distinct
     | P.Physical.Window _ -> Window
     | P.Physical.Limit _ -> Limit
+    | P.Physical.Union -> Union
 
   let scanned_columns (p : t) =
     match p.op with
@@ -319,6 +355,7 @@ module Q = struct
     w
 
   let limit = P.Logical.limit
+  let union = P.Logical.union
   let bind = P.Logical.bind
   let alias = P.Logical.alias
   let columns (q : t) = Array.to_list (Array.map P.Schema.display q.schema)

@@ -14,6 +14,7 @@ type op =
   | Distinct
   | Window of { within : int list; order_by : string list; funcs : Rexpr.any_win array }
   | Limit of int
+  | Union
 
 type t = { op : op; schema : Schema.t; props : props; inputs : t list }
 
@@ -266,6 +267,14 @@ let rec plan_node (q : Logical.t) =
     | Logical.Limit (n, input) ->
         let input = plan_node input in
         { op = Limit n; schema = q.schema; props = input.props; inputs = [ input ] }
+    | Logical.Union inputs ->
+        (* Rows of each input in turn: no order, no unique key known. *)
+        {
+          op = Union;
+          schema = q.schema;
+          props = { sorted_by = []; unique = []; monotone = [] };
+          inputs = List.map plan_node inputs;
+        }
   in
   (* Same columns and ids; [q.schema] may carry other labels (alias). *)
   { p with schema = q.schema }
@@ -399,6 +408,30 @@ let rec prune p needed =
   | Limit n, [ input ] ->
       let input, m = prune input needed in
       node (Limit n) [ input ] (kept_of m)
+  | Union, inputs ->
+      (* Every input must give exactly the kept columns, in the same positions: pruning
+         may keep more, which a projection then drops. *)
+      let kept = List.sort_uniq compare needed in
+      let exactly input =
+        let input, m = prune input kept in
+        if kept_of m = kept && Array.length input.schema = List.length kept then input
+        else
+          let exprs =
+            List.map
+              (fun i ->
+                let (Type.Any ty) = input.schema.(m.(i)).Schema.ty in
+                Rexpr.Any (Rexpr.Input (ty, m.(i))))
+              kept
+          in
+          let schema = Array.of_list (List.map (fun i -> input.schema.(m.(i))) kept) in
+          {
+            op = Project (Array.of_list exprs);
+            schema;
+            props = restrict input.props (Schema.ids schema);
+            inputs = [ input ];
+          }
+      in
+      node Union (List.map exactly inputs) kept
   | _ -> invalid_arg "Physical.prune: malformed plan"
 
 let plan q =
@@ -467,7 +500,16 @@ let op_to_string p =
       Printf.sprintf "group_by %s: %s"
         (keys (List.hd p.inputs).schema ks)
         (outputs (List.length ks)
-           (fun (Rexpr.Any_agg a) -> Rexpr.agg_to_string input_name a)
+           (let seen = ref [] in
+            fun (Rexpr.Any_agg a) ->
+              match a with
+              | Rexpr.Field { record; index; _ } when List.mem record.uid !seen ->
+                  (* The inputs were shown with the first output of the record. *)
+                  Printf.sprintf "%s(...).%s" record.name (fst record.outputs.(index))
+              | Rexpr.Field { record; _ } ->
+                  seen := record.uid :: !seen;
+                  Rexpr.agg_to_string input_name a
+              | _ -> Rexpr.agg_to_string input_name a)
            (Array.to_list aggs))
   | Distinct -> "distinct"
   | Window { within; order_by; funcs } ->
@@ -479,6 +521,7 @@ let op_to_string p =
            (fun (Rexpr.Any_win w) -> Rexpr.win_to_string input_name w)
            (Array.to_list funcs))
   | Limit n -> Printf.sprintf "limit %d" n
+  | Union -> "union"
 
 let to_string p =
   let b = Buffer.create 256 in

@@ -215,7 +215,67 @@ type accumulator = {
   take : unit -> Column.any;  (** The output so far; starts a new one. *)
 }
 
-let accumulator (Rexpr.Any_agg agg) =
+(* The rows of the current group for the inputs of a user-defined aggregate. *)
+type group_rows = {
+  g_prepare : Batch.t -> unit;
+  g_step : int -> unit;
+  g_group : unit -> Expr.group;  (** The group so far; starts a new one. *)
+}
+
+let group_rows (inputs : (Expr.any * Rexpr.any) list) =
+  let inputs = Array.of_list inputs in
+  (* Builders take the dictionaries of the input columns, so that strings are copied as
+     codes. *)
+  let dicts = Array.make (Array.length inputs) None in
+  let builders () =
+    Array.mapi
+      (fun k (_, Rexpr.Any e) -> Builder.Any (Builder.create ?dict:dicts.(k) (Rexpr.ty e)))
+      inputs
+  in
+  let rows = ref None and count = ref 0 and cols = ref [||] in
+  let get () =
+    match !rows with
+    | Some r -> r
+    | None ->
+        let r = builders () in
+        rows := Some r;
+        r
+  in
+  {
+    g_prepare =
+      (fun b ->
+        cols := Array.map (fun (_, Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs;
+        Array.iteri (fun k c -> if dicts.(k) = None then dicts.(k) <- any_dict c) !cols);
+    g_step =
+      (fun i ->
+        incr count;
+        let r = get () in
+        Array.iteri (fun k bld -> add_from bld !cols.(k) i) r);
+    g_group =
+      (fun () ->
+        let r = get () in
+        let inputs =
+          Array.to_list
+            (Array.mapi
+               (fun k bld ->
+                 let (Column.Any c) = finish_any bld in
+                 (fst inputs.(k), Slice.Any (Slice.of_column c)))
+               r)
+        in
+        let g = { Expr.length = !count; inputs } in
+        rows := None;
+        count := 0;
+        g);
+  }
+
+(* A multi-output aggregate, shared by its fields within one group_by. *)
+type record_state = {
+  rows : group_rows;
+  mutable owner : int option;  (** The field that computes the record. *)
+  mutable out : Expr.record_out option;  (** Of the last group. *)
+}
+
+let accumulator records (Rexpr.Any_agg agg) =
   let ty = Rexpr.agg_ty agg in
   (* The output builder shares the dictionary of the argument (known once a
      batch is seen), so that strings pass through as codes. *)
@@ -327,42 +387,51 @@ let accumulator (Rexpr.Any_agg agg) =
           in
           Builder.append (builder ()) (Column.of_offsets offsets values) ~pos:0 ~len:1)
   | Rexpr.Udf { name; inputs; f; _ } ->
-      let inputs = Array.of_list inputs in
-      let builders () =
-        Array.map
-          (fun (_, Rexpr.Any e) -> Builder.Any (Builder.create (Rexpr.ty e)))
-          inputs
-      in
-      let rows = ref (builders ()) and count = ref 0 in
-      let cols = ref [||] in
-      make
-        (fun b ->
-          cols := Array.map (fun (_, Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs)
-        (fun i ->
-          incr count;
-          Array.iteri (fun k bld -> add_from bld !cols.(k) i) !rows)
-        (fun () ->
-          let slices =
-            Array.to_list
-              (Array.mapi
-                 (fun k bld ->
-                   let (Column.Any c) = finish_any bld in
-                   (fst inputs.(k), Slice.Any (Slice.of_column c)))
-                 !rows)
-          in
+      let rows = group_rows inputs in
+      make rows.g_prepare rows.g_step (fun () ->
           let out = builder () in
           let before = Builder.length out in
-          f { Expr.length = !count; inputs = slices } out;
+          f (rows.g_group ()) out;
           let added = Builder.length out - before in
           if added <> 1 then
             Error.fail
               "Agg.udf %s: the function must add exactly one value per group, it added %d"
-              name added;
-          rows := builders ();
-          count := 0)
+              name added)
+  | Rexpr.Field { record; index; _ } ->
+      (* The record is computed by the first of its fields (see [group_by]); every field
+         copies its own output. *)
+      let shared = Option.get (Hashtbl.find_opt records record.uid) in
+      let owner = shared.owner = None in
+      if owner then shared.owner <- Some index;
+      make
+        (if owner then shared.rows.g_prepare else ignore)
+        (if owner then shared.rows.g_step else ignore)
+        (fun () ->
+          if owner then begin
+            let out = Expr.record_out record.udf in
+            record.udf.r_f (shared.rows.g_group ()) out;
+            shared.out <- Some out
+          end;
+          let out = Option.get shared.out in
+          match out.slots.(index) with
+          | Expr.Unset -> Builder.add_null (builder ())
+          | Expr.Set (ty', v) -> (
+              match Type.equal ty' ty with
+              | Some Equal -> Builder.add (builder ()) v
+              | None -> assert false (* checked by Record.set *)))
 
 let group_by ~batch_size (schema : Schema.t) keys aggs sink =
-  let accs = Array.map accumulator aggs in
+  let records = Hashtbl.create 4 in
+  Array.iter
+    (fun (Rexpr.Any_agg a) ->
+      match a with
+      | Rexpr.Field { record; _ } when not (Hashtbl.mem records record.uid) ->
+          Hashtbl.add records record.uid
+            { rows = group_rows record.inputs; owner = None; out = None }
+      | _ -> ())
+    aggs;
+  (* In order: the first field of a record computes it before the others copy it. *)
+  let accs = Array.map (accumulator records) aggs in
   let key_types = List.map (fun k -> schema.(k).Schema.ty) keys in
   (* Key builders share the dictionaries of the input's key columns. *)
   let key_dicts = ref (List.map (fun _ -> None) keys) in
@@ -589,6 +658,10 @@ let rec run ?(batch_size = default_batch_size) (p : Physical.t) sink =
       in
       (if n > 0 then
          try run ~batch_size input { push; finish = ignore } with Done -> ());
+      sink.finish ()
+  | Physical.Union, inputs ->
+      (* Each input in turn, finished once at the end. *)
+      List.iter (fun input -> run ~batch_size input { sink with finish = ignore }) inputs;
       sink.finish ()
   | _ -> invalid_arg "Exec.run: malformed plan"
 

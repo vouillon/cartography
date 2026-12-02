@@ -14,6 +14,10 @@ type int_op = Add | Sub | Mul | Div | Mod
 type float_op = Fadd | Fsub | Fmul | Fdiv
 type cmp = Eq | Ne | Lt | Le | Gt | Ge
 
+type record = Record
+(** The (phantom) type of a multi-output aggregate: it is not a column type, the aggregate
+    stands for several columns. *)
+
 type _ t =
   | Const : 'a Type.t * 'a -> 'a t
   | Null : 'a Type.t -> 'a t
@@ -36,26 +40,16 @@ type _ t =
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
   | List_append : 'a list t * 'a t -> 'a list t
-  | Func1 : {
-      name : string;
-      arg : 'a Type.t;
-      ret : 'b Type.t;
-      f : 'a -> 'b;
-      x : 'a t;
-    }
-      -> 'b t
-  | Func2 : {
-      name : string;
-      arg1 : 'a Type.t;
-      arg2 : 'b Type.t;
-      ret : 'c Type.t;
-      f : 'a -> 'b -> 'c;
-      x : 'a t;
-      y : 'b t;
-    }
-      -> 'c t
+  | Func : { name : string; ret : 'r Type.t; args : ('f, 'r) args; f : 'f } -> 'r t
+      (** A user function of any number of arguments: [f] has type
+          ['a1 -> ... -> 'an -> 'r]. *)
   | Agg : 'a agg -> 'a t
   | Win : 'a win -> 'a t
+
+(** The arguments of a user function, with their types. *)
+and (_, _) args =
+  | Nil : ('r, 'r) args
+  | Arg : 'a Type.t * 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
 
 and _ agg =
   | Count : int agg
@@ -74,6 +68,26 @@ and _ agg =
       f : group -> 'a Column.Builder.t -> unit;
     }
       -> 'a agg
+  | Udf_record : record_udf -> record agg
+      (** Several output columns, computed together once per group. *)
+
+and record_udf = {
+  r_name : string;
+  origin : table_id;  (** The declaration of the outputs. *)
+  outputs : (string * Type.any) list;
+  r_inputs : any list;
+  r_f : group -> record_out -> unit;
+}
+
+(** The output row of a multi-output aggregate, for one group. *)
+and record_out = {
+  out_name : string;
+  out_origin : table_id;
+  fields : (string * Type.any) array;
+  slots : slot array;
+}
+
+and slot = Unset | Set : 'a Type.t * 'a -> slot
 
 (** Window functions: computed for each row from the rows of its partition, in the
     window's order (see [Q.window]). *)
@@ -115,3 +129,11 @@ val agg_prefixed_name : 'a t -> string option
 
 val cmp_name : cmp -> string
 (** ["="], ["<>"], ... *)
+
+val record_out : record_udf -> record_out
+(** A fresh output row, every field unset (null). *)
+
+val record_set : record_out -> 'a t -> 'a option -> unit
+(** Sets a field, given by a descriptor of the output declaration or by [col ~ty "name"];
+    [None] makes it null.
+    @raise Error.Error if it is not an output or its type differs. *)

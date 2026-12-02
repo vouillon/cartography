@@ -225,6 +225,71 @@ let routing_graph_cmd =
           routing/vertices and routing/edges; optionally export it.")
     Term.(const routing_graph $ db_arg ~pos:0 $ out $ explain)
 
+(* ---- assemble ---- *)
+
+let assemble dir explain =
+  guard (fun () ->
+      let open Osm_geometry in
+      let db = Db.open_ dir in
+      let base = Assemble.base_of_db db in
+      let total = ref 0. in
+      let stage name f =
+        let c0 = Sys.time () and t0 = Unix.gettimeofday () in
+        let t = f () in
+        let cpu = Sys.time () -. c0 in
+        total := !total +. cpu;
+        Printf.printf "  %-11s %8d rows  %6.2f s CPU  %6.2f s wall\n%!" name (Table.length t) cpu
+          (Unix.gettimeofday () -. t0);
+        t
+      in
+      Printf.printf "assembling the geometry of %s\n" dir;
+      let r = Assemble.run ~stage (Assemble.in_db db) base in
+      Printf.printf "  total       %6.2f s CPU\n" !total;
+      let count q = List.length (Q.to_rows q) in
+      let count_true t c = count (Q.scan t |> Q.filter c) in
+      Printf.printf "relations: %d multipolygon/boundary with way members, %d old-style (tags lifted)\n"
+        (Table.length r.relations)
+        (count_true r.relations Feature_tables.Relations.old_style);
+      Printf.printf "  %d members of type relation ignored (super-relations)\n"
+        (count (Assemble.relation_members_ignored base));
+      Printf.printf "areas: %d assembled, %d incomplete, %d with diagnostics, %d without polygon\n"
+        (Table.length r.areas)
+        (count_true r.areas E.(not Feature_tables.Areas.complete))
+        (count_true r.areas E.(Feature_tables.Areas.diagnostics <> string ""))
+        (count_true r.areas E.(list_length Feature_tables.Areas.polygons = int 1));
+      Printf.printf "absorbed member ways: %d; incomplete lines: %d\n" (Table.length r.absorbed)
+        (count_true r.lines E.(not Feature_tables.Lines.complete));
+      Printf.printf "coastlines: %d ways (sea polygons pending: prebuilt land polygons not imported)\n"
+        (Table.length r.coastlines);
+      if explain then
+        List.iter
+          (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
+          [
+            ("way_shapes", Assemble.way_shapes base);
+            ("ways", Assemble.ways base ~shapes:r.way_shapes);
+            ("relations", Assemble.relations base ~ways:r.ways);
+            ("areas", Assemble.areas base ~shapes:r.way_shapes ~ways:r.ways);
+            ( "absorbed",
+              Assemble.absorbed base ~ways:r.ways ~relations:r.relations ~areas:r.areas );
+            ( "polygons",
+              Assemble.polygons ~areas:r.areas ~ways:r.ways ~relations:r.relations
+                ~absorbed:r.absorbed );
+            ("lines", Assemble.lines ~ways:r.ways ~absorbed:r.absorbed);
+            ("coastlines", Assemble.coastlines ~ways:r.ways);
+            ("points", Assemble.points base);
+          ])
+
+let assemble_cmd =
+  let explain =
+    Arg.(value & flag & info [ "explain" ] ~doc:"Print the plans of the assembly queries.")
+  in
+  Cmd.v
+    (Cmd.info "assemble"
+       ~doc:
+         "Assemble the geometry from the base tables into geometry/points, geometry/lines, \
+          geometry/polygons, geometry/coastlines (and intermediate stages under geometry/).")
+    Term.(const assemble $ db_arg ~pos:0 $ explain)
+
 let () =
   let info = Cmd.info "osmq" ~version ~doc:"Columnar OSM engine command line." in
-  exit (Cmd.eval' (Cmd.group info [ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd ]))
+  exit (Cmd.eval' (Cmd.group info [ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd ]))

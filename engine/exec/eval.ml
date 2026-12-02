@@ -25,6 +25,16 @@ let test op c =
   | Expr.Gt -> c > 0
   | Expr.Ge -> c >= 0
 
+(* Evaluated arguments of a user function, typed like its arguments. *)
+type (_, _) cols = Nil : ('r, 'r) cols | Cons : 'a Column.t * ('f, 'r) cols -> ('a -> 'f, 'r) cols
+
+let rec apply : type f r. (f, r) cols -> f -> int -> r option =
+ fun cols f i ->
+  match cols with
+  | Nil -> Some f
+  | Cons (c, rest) -> (
+      match Column.get_opt c i with None -> None | Some v -> apply rest (f v) i)
+
 let eval e (b : Batch.t) =
   let n = b.length in
   let active = Batch.active b in
@@ -123,8 +133,13 @@ let eval e (b : Batch.t) =
     | List_append (l, x) ->
         let ty = Rexpr.ty l in
         map2 ty (go l) (go x) (fun l x -> Some (l @ [ x ]))
-    | Func1 { ret; f; x; _ } -> map1 ret (go x) (fun v -> Some (f v))
-    | Func2 { ret; f; x; y; _ } -> map2 ret (go x) (go y) (fun a b -> Some (f a b))
+    | Func { ret; args; f; _ } ->
+        let cols = columns args in
+        build ret (fun i -> apply cols f i)
+  (* The arguments, evaluated; a null argument gives a null result. *)
+  and columns : type f r. (f, r) Rexpr.args -> (f, r) cols = function
+    | Rexpr.Nil -> Nil
+    | Rexpr.Arg (x, rest) -> Cons (go x, columns rest)
   in
   go e
 

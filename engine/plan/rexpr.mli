@@ -21,15 +21,9 @@ type _ t =
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
   | List_append : 'a list t * 'a t -> 'a list t
-  | Func1 : { name : string; ret : 'b Type.t; f : 'a -> 'b; x : 'a t } -> 'b t
-  | Func2 : {
-      name : string;
-      ret : 'c Type.t;
-      f : 'a -> 'b -> 'c;
-      x : 'a t;
-      y : 'b t;
-    }
-      -> 'c t
+  | Func : { name : string; ret : 'r Type.t; args : ('f, 'r) args; f : 'f } -> 'r t
+
+and (_, _) args = Nil : ('r, 'r) args | Arg : 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
 
 type any = Any : 'a t -> any
 
@@ -53,6 +47,17 @@ type _ agg =
       f : Expr.group -> 'a Column.Builder.t -> unit;
     }
       -> 'a agg
+  | Field : { record : record; index : int; ty : 'a Type.t } -> 'a agg
+
+(** A multi-output aggregate, shared by the [Field]s that read its outputs (one per output
+    column kept). Fields with the same [uid] are computed together. *)
+and record = {
+  uid : int;
+  name : string;
+  inputs : (Expr.any * any) list;
+  outputs : (string * Type.any) array;
+  udf : Expr.record_udf;
+}
 
 type any_agg = Any_agg : 'a agg -> any_agg
 

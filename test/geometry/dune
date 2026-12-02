@@ -1,0 +1,23 @@
+; M3 geometry assembly: synthetic base tables (test_geometry), and the feature tables
+; of the data files against GDAL and osmium (oracle; prints SKIP without the data or
+; the tools).
+
+(test
+ (name test_geometry)
+ (modules test_geometry)
+ (libraries engine osm_base osm_geometry spatial_geom))
+
+(test
+ (name oracle)
+ (modules oracle)
+ (libraries engine osm_base osm_geometry spatial_geom)
+ (deps
+  ogr_oracle.py
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{dep:ogr_oracle.py}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))

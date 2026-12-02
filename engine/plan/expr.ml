@@ -3,6 +3,7 @@ type 'a column_ref = { table : table_id; name : string; ty : 'a Type.t }
 type int_op = Add | Sub | Mul | Div | Mod
 type float_op = Fadd | Fsub | Fmul | Fdiv
 type cmp = Eq | Ne | Lt | Le | Gt | Ge
+type record = Record
 
 type _ t =
   | Const : 'a Type.t * 'a -> 'a t
@@ -25,26 +26,13 @@ type _ t =
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
   | List_append : 'a list t * 'a t -> 'a list t
-  | Func1 : {
-      name : string;
-      arg : 'a Type.t;
-      ret : 'b Type.t;
-      f : 'a -> 'b;
-      x : 'a t;
-    }
-      -> 'b t
-  | Func2 : {
-      name : string;
-      arg1 : 'a Type.t;
-      arg2 : 'b Type.t;
-      ret : 'c Type.t;
-      f : 'a -> 'b -> 'c;
-      x : 'a t;
-      y : 'b t;
-    }
-      -> 'c t
+  | Func : { name : string; ret : 'r Type.t; args : ('f, 'r) args; f : 'f } -> 'r t
   | Agg : 'a agg -> 'a t
   | Win : 'a win -> 'a t
+
+and (_, _) args =
+  | Nil : ('r, 'r) args
+  | Arg : 'a Type.t * 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
 
 and _ agg =
   | Count : int agg
@@ -63,6 +51,24 @@ and _ agg =
       f : group -> 'a Column.Builder.t -> unit;
     }
       -> 'a agg
+  | Udf_record : record_udf -> record agg
+
+and record_udf = {
+  r_name : string;
+  origin : table_id;
+  outputs : (string * Type.any) list;
+  r_inputs : any list;
+  r_f : group -> record_out -> unit;
+}
+
+and record_out = {
+  out_name : string;
+  out_origin : table_id;
+  fields : (string * Type.any) array;
+  slots : slot array;
+}
+
+and slot = Unset | Set : 'a Type.t * 'a -> slot
 
 and _ win =
   | Index : int win
@@ -100,8 +106,7 @@ let rec static_type : type a. a t -> a Type.t option = function
       match static_type l with
       | Some ty -> Some ty
       | None -> Option.map (fun ty -> Type.List ty) (static_type x))
-  | Func1 { ret; _ } -> Some ret
-  | Func2 { ret; _ } -> Some ret
+  | Func { ret; _ } -> Some ret
   | Agg a -> (
       match a with
       | Count -> Some Type.Int
@@ -110,7 +115,8 @@ let rec static_type : type a. a t -> a Type.t option = function
       | Sum_float _ -> Some Type.Float
       | Min e | Max e | First e | Last e -> static_type e
       | List e -> Option.map (fun ty -> Type.List ty) (static_type e)
-      | Udf { ret; _ } -> Some ret)
+      | Udf { ret; _ } -> Some ret
+      | Udf_record _ -> None)
   | Win w -> (
       match w with
       | Index -> Some Type.Int
@@ -158,8 +164,9 @@ let rec describe : type a. a t -> string = function
   | List_max e -> Printf.sprintf "list_max(%s)" (describe e)
   | List_append (l, x) -> Printf.sprintf "list_append(%s, %s)" (describe l) (describe x)
   | Win w -> win_describe w
-  | Func1 { name; _ } | Func2 { name; _ } -> name ^ "(...)"
+  | Func { name; _ } -> name ^ "(...)"
   | Agg (Udf { name; _ }) -> "Agg.udf " ^ name
+  | Agg (Udf_record { r_name; _ }) -> "Agg.udf_record " ^ r_name
   | Agg a -> (
       match agg_arg a with
       | Some (Any e) -> agg_name a ^ "(" ^ describe e ^ ")"
@@ -185,9 +192,10 @@ and agg_name : type a. a agg -> string = function
   | Last _ -> "Agg.last"
   | List _ -> "Agg.list"
   | Udf _ -> "Agg.udf"
+  | Udf_record _ -> "Agg.udf_record"
 
 and agg_arg : type a. a agg -> any option = function
-  | Count | Udf _ -> None
+  | Count | Udf _ | Udf_record _ -> None
   | Sum e | Xor e -> Some (Any e)
   | Sum_float e -> Some (Any e)
   | Min e -> Some (Any e)
@@ -211,6 +219,7 @@ let default_name : type a. a t -> string option = function
   | (Column _ | Name _) as e -> ref_name e
   | Agg Count -> Some "count"
   | Agg (Udf { name; _ }) -> Some name
+  | Agg (Udf_record { r_name; _ }) -> Some r_name
   | Agg a -> (
       match agg_arg a with Some (Any e) -> ref_name (strip_as e) | None -> None)
   | Win Index -> Some "index"
@@ -219,7 +228,7 @@ let default_name : type a. a t -> string option = function
   | _ -> None
 
 let agg_prefixed_name : type a. a t -> string option = function
-  | Agg (Count | Udf _) -> None
+  | Agg (Count | Udf _ | Udf_record _) -> None
   | Agg a as e -> (
       match default_name e with
       | Some n ->
@@ -228,3 +237,47 @@ let agg_prefixed_name : type a. a t -> string option = function
           Some (fn ^ "_" ^ n)
       | None -> None)
   | _ -> None
+
+(* ---- Outputs of a multi-output aggregate ---- *)
+
+let record_out (r : record_udf) =
+  let fields = Array.of_list r.outputs in
+  {
+    out_name = r.r_name;
+    out_origin = r.origin;
+    fields;
+    slots = Array.make (Array.length fields) Unset;
+  }
+
+let record_set : type a. record_out -> a t -> a option -> unit =
+ fun out e v ->
+  let fail fmt = Error.fail ("Record.set (%s): " ^^ fmt) out.out_name in
+  let name =
+    match strip e with
+    | Any (Column c) when c.table.id = out.out_origin.id -> c.name
+    | Any (Column c) ->
+        fail "%s.%s is not an output; the outputs are the columns of %s" c.table.table
+          c.name out.out_origin.table
+    | Any (Name (n, _)) -> n
+    | _ -> fail "%s is not an output column" (describe e)
+  in
+  let rec find k =
+    if k >= Array.length out.fields then
+      fail "no output %s; the outputs are %s" name
+        (String.concat ", " (Array.to_list (Array.map fst out.fields)))
+    else if fst out.fields.(k) = name then k
+    else find (k + 1)
+  in
+  let k = find 0 in
+  let (Type.Any declared) = snd out.fields.(k) in
+  match static_type e with
+  | None -> fail "the type of %s is not known here; write col ~ty" (describe e)
+  | Some ty -> (
+      match Type.equal ty declared with
+      | None ->
+          fail "%s has type %s, used as %s" name (Type.to_string declared)
+            (Type.to_string ty)
+      | Some Equal -> (
+          match v with
+          | Some v -> out.slots.(k) <- Set (ty, v)
+          | None -> out.slots.(k) <- Unset))

@@ -22,6 +22,7 @@ and node =
       input : t;
     }  (** Output: the input columns, then one column per function. *)
   | Limit of int * t
+  | Union of t list  (** At least one input; same column names and types. *)
 
 val scan : Table.t -> t
 val filter : bool Expr.t -> t -> t
@@ -36,6 +37,11 @@ val group_by : Exprs.t -> Exprs.t -> t -> t
 val distinct : t -> t
 val window : within:Exprs.t -> order_by:Exprs.t -> Exprs.t -> t -> t
 val limit : int -> t -> t
+
+val union : t list -> t
+(** The rows of each input in turn. The inputs must have the same column names and
+    types, in the same order. Output columns are new (fresh ids, no alias); a column keeps
+    its origin when every input has the same. *)
 
 val bind : Table.def -> t -> t
 (** The same rows, with the columns of the declaration, in its order: each declared

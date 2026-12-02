@@ -1,0 +1,54 @@
+(** Geometry in the engine: the area assembly aggregate, conversions between the stored
+    layout and {!Spatial_geom.Geom}, and measures as expressions. *)
+
+open Engine
+open Spatial_geom
+
+(** {1 Area assembly} *)
+
+(** The outputs of {!assemble} (as in {!Feature_tables.Areas}). *)
+module Assembled : sig
+  val def : Table.def
+  val lons : int list E.t
+  val lats : int list E.t
+  val rings : int list E.t
+  val polygons : int list E.t
+  val complete : bool E.t
+  val diagnostics : string E.t
+end
+
+val assemble :
+  way:int E.t ->
+  role:string E.t ->
+  first_node:int E.t ->
+  last_node:int E.t ->
+  lons:int list E.t ->
+  lats:int list E.t ->
+  complete:bool E.t ->
+  Agg.record E.t
+(** The aggregate assembling the member ways of a group (one area) into a multipolygon
+    with {!Ring_assembly.assemble}, members taken in input order. Each input row is a
+    member way: its id, role, first and last node references, located nodes and
+    completeness; [complete] is null for a way missing from the extract.
+
+    A member way that is missing, has no node, or has a missing node is left out, and the
+    area is then incomplete (as GDAL and osmium do: a ring with a missing node is not
+    guessed). *)
+
+val diagnostic_kinds : Ring_assembly.diagnostic list -> string
+(** As in {!Feature_tables.Areas.diagnostics}. *)
+
+(** {1 Conversions} *)
+
+val coords : int list -> int list -> Geom.Coords.t
+
+val multi_polygon : int list -> int list -> int list -> int list -> Geom.Multi_polygon.t
+(** [multi_polygon lons lats rings polygons]. *)
+
+(** {1 Measures} *)
+
+val length_m : int list E.t -> int list E.t -> float E.t
+(** [length_m lons lats]: {!Measure.length_m} of a line. *)
+
+val area_m2 : int list E.t -> int list E.t -> int list E.t -> int list E.t -> float E.t
+(** [area_m2 lons lats rings polygons]: {!Measure.multi_polygon_area_m2}. *)

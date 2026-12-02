@@ -58,6 +58,16 @@ module Value : sig
   val to_string : t -> string
 end
 
+(** The arguments of a user function ({!E.func}), with their types, written as a list
+    literal: [[ (Type.int, Nodes.lon); (Type.(list string), col "keys") ]] (the
+    parentheses may be left out). As for {!Exprs}, opening [Engine] does not bring these
+    constructors into scope. *)
+module Args : sig
+  type (_, _) t =
+    | [] : ('r, 'r) t
+    | ( :: ) : ('a Type.t * 'a Engine_plan.Expr.t) * ('f, 'r) t -> ('a -> 'f, 'r) t
+end
+
 (** Expressions: typed computations over the columns of a row.
 
     Open locally to write them: [E.(Way_tags.key = string "highway")].
@@ -143,9 +153,20 @@ module E : sig
 
   (** {1 User functions} *)
 
+  val func : string -> 'r Type.t -> ('f, 'r) Args.t -> 'f -> 'r t
+  (** [func name result_type [ (ty1, x1); ...; (tyn, xn) ] f] applies
+      [f : ty1 -> ... -> tyn -> result] to the values of its arguments, row by row; the
+      result is null when an argument is null. The types are checked against the
+      arguments when the query is built. The name is used by [Q.explain]:
+      {[
+      E.func "independent" Type.bool
+        [ Type.(list string), col "keys"; Type.(list string), col "values" ]
+        (fun keys values -> ...)
+      ]} *)
+
   val func1 : string -> 'a Type.t -> 'b Type.t -> ('a -> 'b) -> 'a t -> 'b t
-  (** [func1 name arg_type result_type f x] applies [f] to each non-null value. The name
-      is used by [Q.explain]. *)
+  (** [func1 name arg_type result_type f x] is [func name result_type [ (arg_type, x) ] f].
+  *)
 
   val func2 :
     string ->
@@ -220,6 +241,19 @@ module Group : sig
       @raise Query_error otherwise. *)
 end
 
+(** The output row of a multi-output aggregate ({!Agg.udf_record}), for one group. *)
+module Record : sig
+  type t
+
+  val set : t -> 'a E.t -> 'a -> unit
+  (** [set r Out.col v] sets an output, given by a descriptor of the output declaration
+      (or [col ~ty "name"]). Outputs not set are null; setting twice keeps the last value.
+      @raise Query_error if it is not an output. *)
+
+  val set_opt : t -> 'a E.t -> 'a option -> unit
+  (** [None] is null. *)
+end
+
 (** Aggregates, for the aggregate list of {!Q.group_by}.
 
     Each has a default output name: ["count"] for {!count}, the name of the UDF, or the
@@ -255,6 +289,33 @@ module Agg : sig
   (** [udf name result_type inputs f]: for each group, [f group out] reads the inputs of
       the group with {!Group.column} and adds exactly one value (possibly null) to [out].
   *)
+
+  type record
+  (** A multi-output aggregate: not a column type, it stands for several columns. *)
+
+  val udf_record :
+    string -> Engine_plan.Table.def -> Exprs.t -> (Group.t -> Record.t -> unit) -> record E.t
+  (** [udf_record name outputs inputs f]: an aggregate with one output column per column
+      of the declaration [outputs], computed together once per group: [f group r] reads
+      the inputs as for {!udf} and sets outputs with {!Record.set}.
+      {[
+      module Shape = struct
+        let def = Table.define "shape"
+        let lons = Table.list def Type.int "lons"
+        let lats = Table.list def Type.int "lats"
+      end
+
+      let shape =
+        Agg.udf_record "shape" Shape.def [ Way_nodes.seq; Nodes.lon; Nodes.lat ]
+          (fun g r -> Record.set r Shape.lons ...; Record.set r Shape.lats ...)
+
+      ... |> Q.group_by [ Way_nodes.way ] [ shape; Agg.count ]
+      ]}
+      In the aggregate list, it gives the output columns in declaration order, named like
+      them (it takes no [as_]), and bound to the declaration: [Shape.lons] then refers to
+      the output. Outputs that the query does not use are still set by [f] but not kept.
+      The declaration must be complete when [udf_record] is called.
+      @raise Query_error if the declaration has no column. *)
 end
 
 (** Window functions, for the list of {!Q.window}.
@@ -396,6 +457,7 @@ module Plan : sig
     | Distinct
     | Window
     | Limit
+    | Union
 
   val operator : t -> operator
 
@@ -522,6 +584,13 @@ module Q : sig
   val limit : int -> t -> t
   (** [limit n q]: the first [n] rows of [q], in its output order. Reading stops once they
       are produced. *)
+
+  val union : t list -> t
+  (** [union [ q1; q2; ... ]]: the rows of [q1], then those of [q2], ... (union all: no
+      duplicate is removed). The inputs must have the same column names and types in the
+      same order (use {!select} to align them). The output columns are new: refer to them
+      by name ([col "name"]), or by the descriptors of a declaration when every input was
+      bound to it ({!bind}). The planner knows no order or unique key of the result. *)
 
   val bind : Table.def -> t -> t
   (** [bind def q]: the same rows, with the columns of the declaration [def] in its order;

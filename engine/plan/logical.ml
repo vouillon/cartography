@@ -17,6 +17,7 @@ and node =
       input : t;
     }
   | Limit of int * t
+  | Union of t list
 
 let join_kind_name = function
   | Inner -> "join"
@@ -177,27 +178,43 @@ let group_by keys aggs q =
     || List.exists (fun (j, d) -> j <> k && d = Some name) (List.mapi (fun j d -> (j, d)) defaults)
   in
   let agg_entries =
-    List.mapi
-      (fun k (Expr.Any e) ->
-        let name =
-          match (Expr.default_name e, Expr.agg_prefixed_name e) with
-          | Some n, Some prefixed when taken n k -> prefixed
-          | Some n, _ -> n
-          | None, _ ->
-              Error.fail "%s: the aggregate %s needs a name: add |> as_ \"name\"" context
-                (Expr.describe e)
-        in
-        check_new_name ~context name;
-        let (Rexpr.Any_agg a) = Typecheck.agg ~context q.schema e in
-        ( Rexpr.Any_agg a,
-          {
-            Schema.id = Schema.fresh_id ();
-            name;
-            ty = Type.Any (Rexpr.agg_ty a);
-            origin = None;
-            alias = None;
-          } ))
-      aggs
+    List.concat
+      (List.mapi
+         (fun k (Expr.Any e) ->
+           match Typecheck.aggs ~context q.schema e with
+           | `Record fields ->
+               (* One column per output, named and bound like the columns of the
+                  output declaration. *)
+               let origin =
+                 match e with
+                 | Expr.Agg (Expr.Udf_record { origin; _ }) -> Some origin
+                 | _ -> None
+               in
+               List.map
+                 (fun (name, ty, agg) ->
+                   (agg, { Schema.id = Schema.fresh_id (); name; ty; origin; alias = None }))
+                 fields
+           | `Single (Rexpr.Any_agg a) ->
+               let name =
+                 match (Expr.default_name e, Expr.agg_prefixed_name e) with
+                 | Some n, Some prefixed when taken n k -> prefixed
+                 | Some n, _ -> n
+                 | None, _ ->
+                     Error.fail "%s: the aggregate %s needs a name: add |> as_ \"name\""
+                       context (Expr.describe e)
+               in
+               check_new_name ~context name;
+               [
+                 ( Rexpr.Any_agg a,
+                   {
+                     Schema.id = Schema.fresh_id ();
+                     name;
+                     ty = Type.Any (Rexpr.agg_ty a);
+                     origin = None;
+                     alias = None;
+                   } );
+               ])
+         aggs)
   in
   let schema =
     Array.of_list (List.map (fun i -> q.schema.(i)) keys @ List.map snd agg_entries)
@@ -249,6 +266,39 @@ let window ~within ~order_by funcs q =
 let limit n q =
   if n < 0 then Error.fail "Q.limit: negative count %d" n;
   { node = Limit (n, q); schema = q.schema }
+
+let union qs =
+  let context = "Q.union" in
+  match qs with
+  | [] -> Error.fail "%s: no input" context
+  | first :: rest ->
+      let width = Array.length first.schema in
+      List.iteri
+        (fun k q ->
+          let differ () =
+            Error.fail "%s: input %d has columns (%s), input 0 has (%s)" context (k + 1)
+              (Schema.describe q.schema) (Schema.describe first.schema)
+          in
+          if Array.length q.schema <> width then differ ();
+          Array.iteri
+            (fun i (e : Schema.entry) ->
+              let (Type.Any a) = e.ty in
+              let (Type.Any b) = first.schema.(i).ty in
+              if e.name <> first.schema.(i).name || Type.equal a b = None then differ ())
+            q.schema)
+        rest;
+      let schema =
+        Array.mapi
+          (fun i (e : Schema.entry) ->
+            let origin =
+              if List.for_all (fun q -> q.schema.(i).Schema.origin = e.origin) rest then
+                e.origin
+              else None
+            in
+            { e with id = Schema.fresh_id (); origin; alias = None })
+          first.schema
+      in
+      { node = Union qs; schema }
 
 let alias name q =
   check_new_name ~context:"Q.alias" name;

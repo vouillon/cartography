@@ -1,0 +1,90 @@
+open Engine
+open Spatial_geom
+module RA = Ring_assembly
+
+module Assembled = struct
+  let def = Table.define "assembled"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let rings = Table.list def Type.int "rings"
+  let polygons = Table.list def Type.int "polygons"
+  let complete = Table.bool def "complete"
+  let diagnostics = Table.string def "diagnostics"
+end
+
+let coords lons lats = Geom.Coords.of_arrays (Array.of_list lons) (Array.of_list lats)
+
+let multi_polygon lons lats rings polygons =
+  { Geom.Multi_polygon.coords = coords lons lats; rings = Array.of_list rings;
+    polygons = Array.of_list polygons }
+
+let diagnostic_kinds diagnostics =
+  List.map
+    (function
+      | RA.Empty_member _ -> "empty-member"
+      | Duplicate_member _ -> "duplicate-member"
+      | Unclosed_chain _ -> "unclosed"
+      | Degenerate_ring _ -> "degenerate"
+      | Self_intersecting_ring _ -> "self-intersection"
+      | Coincident_rings _ -> "coincident"
+      | Role_mismatch _ -> "role-mismatch")
+    diagnostics
+  |> List.sort_uniq compare |> String.concat ","
+
+let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
+  Agg.udf_record "assemble" Assembled.def
+    [ way; role; first_node; last_node; lons; lats; complete ]
+    (fun g out ->
+      let column e = Group.column g e in
+      let way = column way and role = column role in
+      let first_node = column first_node and last_node = column last_node in
+      let lons = column lons and lats = column lats and complete = column complete in
+      let incomplete = ref false in
+      let members =
+        List.filter_map
+          (fun i ->
+            match (Slice.get_opt complete i, Slice.get_opt lons i) with
+            | Some true, Some (_ :: _ as xs) ->
+                Some
+                  {
+                    RA.way_id = Slice.get way i;
+                    first_node = Slice.get first_node i;
+                    last_node = Slice.get last_node i;
+                    coords = coords xs (Slice.get lats i);
+                    role = RA.role_of_string (Option.value ~default:"" (Slice.get_opt role i));
+                  }
+            | _ ->
+                incomplete := true;
+                None)
+          (List.init (Group.length g) Fun.id)
+      in
+      let polygons =
+        match members with
+        | [] -> Geom.Multi_polygon.empty
+        | _ ->
+            let result = RA.assemble (Array.of_list members) in
+            Record.set out Assembled.diagnostics (diagnostic_kinds result.diagnostics);
+            result.polygons
+      in
+      let xs, ys = Geom.Coords.to_arrays polygons.coords in
+      Record.set out Assembled.lons (Array.to_list xs);
+      Record.set out Assembled.lats (Array.to_list ys);
+      Record.set out Assembled.rings (Array.to_list polygons.rings);
+      Record.set out Assembled.polygons (Array.to_list polygons.polygons);
+      Record.set out Assembled.complete (not !incomplete);
+      if members = [] then Record.set out Assembled.diagnostics "")
+
+(* ---- Measures ---- *)
+
+let ints = Type.(list int)
+
+let length_m lons lats =
+  E.func2 "length_m" ints ints Type.float
+    (fun lons lats -> Measure.length_m (coords lons lats))
+    lons lats
+
+let area_m2 lons lats rings polygons =
+  E.func "area_m2" Type.float
+    [ (ints, lons); (ints, lats); (ints, rings); (ints, polygons) ]
+    (fun lons lats rings polygons ->
+      Measure.multi_polygon_area_m2 (multi_polygon lons lats rings polygons))

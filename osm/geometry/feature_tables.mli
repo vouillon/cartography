@@ -1,0 +1,211 @@
+(** The tables of assembled geometry, stored under [geometry/].
+
+    Conventions shared by all of them:
+    - Coordinates are integers in 1e-7 degree, as in the base tables. A line or ring is
+      two parallel lists [lons], [lats].
+    - Tags are the element's stored tags (all but the discarded keys, see {!Rules}) as two
+      parallel lists [tag_keys], [tag_values], sorted by key. This is a CSR layout (the
+      list offsets, then key and value codes in the database dictionary), one row per
+      feature, so a style rule is a function of the row: see {!Rules.tag}.
+    - A feature has a bounding box [min_lon], [min_lat], [max_lon], [max_lat] (a point is
+      its own box: [lon], [lat]) and a [hilbert] key, {!Spatial.Hilbert.of_lon_lat} of the
+      centre of the box. The feature tables are sorted by [hilbert], then the OSM id.
+    - [complete] is false when some node or member way referenced by the feature is
+      missing from the extract (the geometry is then built from what is present).
+
+    Feature tables: {!Points}, {!Lines}, {!Polygons}, {!Coastlines}. Intermediate
+    stages, kept for inspection and validation: {!Way_shapes}, {!Ways}, {!Relations},
+    {!Absorbed}, {!Areas}. *)
+
+open Engine
+
+(** {1 Intermediate stages} *)
+
+module Way_shapes : sig
+  (** Every way with nodes, its nodes located. Sorted by [way], unique. *)
+
+  val path : string
+  val def : Table.def
+  val way : int E.t
+
+  val lons : int list E.t
+  val lats : int list E.t
+  (** The located nodes, in way order (missing nodes are skipped). *)
+
+  val first_node : int E.t
+  val last_node : int E.t
+  (** The first and last node references (located or not). *)
+
+  val closed : bool E.t
+  (** [first_node = last_node] and at least 4 node references. *)
+
+  val complete : bool E.t
+  (** Every referenced node is present. *)
+
+  val table : Db.t -> Table.t
+end
+
+module Ways : sig
+  (** The ways that are features (a significant tag), with their shape and what they are.
+      Sorted by [way], unique. *)
+
+  val path : string
+  val def : Table.def
+  val way : int E.t
+  val tag_keys : string list E.t
+  val tag_values : string list E.t
+
+  val kind : string E.t
+  (** ["line"], ["area"] or ["coastline"]: {!Rules.way_kind}. *)
+
+  val lons : int list E.t
+  val lats : int list E.t
+  val first_node : int E.t
+  val last_node : int E.t
+  val complete : bool E.t
+  val table : Db.t -> Table.t
+end
+
+module Relations : sig
+  (** The relations assembled as areas ([type=multipolygon] or [type=boundary]) that have
+      way members, with their tags ({!Rules.lift}). Sorted by [rel], unique. *)
+
+  val path : string
+  val def : Table.def
+  val rel : int E.t
+  val tag_keys : string list E.t
+  val tag_values : string list E.t
+
+  val old_style : bool E.t
+  (** The tags were lifted from the outer ways. *)
+
+  val table : Db.t -> Table.t
+end
+
+module Absorbed : sig
+  (** Member ways absorbed by a relation (see {!Rules}) that is emitted (it gave a
+      polygon and has a significant tag): not emitted on their own. Sorted by [way],
+      unique. *)
+
+  val path : string
+  val def : Table.def
+  val way : int E.t
+  val table : Db.t -> Table.t
+end
+
+module Areas : sig
+  (** Every area assembled: the relations of {!Relations} and the closed area ways of
+      {!Ways} (absorbed or not), whether or not they gave a polygon. Sorted by [osm_type],
+      [osm_id], unique. *)
+
+  val path : string
+  val def : Table.def
+
+  val osm_type : string E.t
+  (** ["way"] or ["relation"]. *)
+
+  val osm_id : int E.t
+
+  val lons : int list E.t
+  val lats : int list E.t
+  (** The vertices of every ring, without closing vertex; outer rings counter-clockwise,
+      holes clockwise. *)
+
+  val rings : int list E.t
+  (** Ring offsets into the vertices: ring [k] is vertices [rings[k]] to
+      [rings[k+1] - 1] ([number of rings + 1] offsets, from 0). *)
+
+  val polygons : int list E.t
+  (** Polygon offsets into the rings: polygon [p] is rings [polygons[p]] to
+      [polygons[p+1] - 1], the first being its outer ring. Together, {!Geom.Multi_polygon}
+      ([of_arrays lons lats], [rings], [polygons]). No polygon: [[0]]. *)
+
+  val complete : bool E.t
+
+  val diagnostics : string E.t
+  (** The kinds of {!Spatial_geom.Ring_assembly.diagnostic} reported, sorted, separated by
+      commas (["unclosed,role-mismatch"]); [""] when none. Kinds: [empty-member],
+      [duplicate-member], [unclosed], [degenerate], [self-intersection], [coincident],
+      [role-mismatch]. *)
+
+  val table : Db.t -> Table.t
+end
+
+(** {1 Features} *)
+
+module Points : sig
+  (** Nodes that are features: a significant tag ({!Rules}). Sorted by [hilbert],
+      [osm_id]. *)
+
+  val path : string
+  val def : Table.def
+  val osm_id : int E.t
+  val lon : int E.t
+  val lat : int E.t
+  val tag_keys : string list E.t
+  val tag_values : string list E.t
+  val hilbert : int E.t
+  val table : Db.t -> Table.t
+end
+
+(** The columns of {!Lines} and {!Coastlines}. *)
+module type LINES = sig
+  val path : string
+  val def : Table.def
+
+  val osm_id : int E.t
+  (** Way id. *)
+
+  val lons : int list E.t
+  val lats : int list E.t
+  (** At least 2 located nodes (ways with fewer are not emitted). *)
+
+  val first_node : int E.t
+  val last_node : int E.t
+  val complete : bool E.t
+  val tag_keys : string list E.t
+  val tag_values : string list E.t
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  val hilbert : int E.t
+  val table : Db.t -> Table.t
+end
+
+module Lines : LINES
+(** Ways that are features and not areas: open ways, and closed ways that are not areas
+    ({!Rules}), except coastlines and absorbed member ways. Sorted by [hilbert],
+    [osm_id]. *)
+
+module Coastlines : LINES
+(** [natural=coastline] ways (closed or not). Sea and land polygons are not built: the
+    plan is to import prebuilt ones. Sorted by [hilbert], [osm_id]. *)
+
+module Polygons : sig
+  (** Areas that gave at least one polygon and are features: closed area ways (not
+      absorbed) and multipolygon or boundary relations with a significant tag (after
+      lifting). One row per OSM element, holding a multipolygon. Sorted by [hilbert],
+      [osm_type], [osm_id]. *)
+
+  val path : string
+  val def : Table.def
+  val osm_type : string E.t
+  val osm_id : int E.t
+  val lons : int list E.t
+  val lats : int list E.t
+  val rings : int list E.t
+  val polygons : int list E.t
+  (** As in {!Areas}. *)
+
+  val complete : bool E.t
+  val diagnostics : string E.t
+  val tag_keys : string list E.t
+  val tag_values : string list E.t
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  val hilbert : int E.t
+  val table : Db.t -> Table.t
+end

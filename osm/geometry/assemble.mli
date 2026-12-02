@@ -1,0 +1,76 @@
+(** Geometry assembly: the feature tables of {!Feature_tables}, built from the base tables
+    by queries.
+
+    Stages, each a query over the base tables and the previous stages, materialised as a
+    table:
+    + [way_shapes]: every way with its nodes located (a left join, so missing nodes are
+      detected), as coordinate lists;
+    + [ways]: the ways that are features, with their stored tags and shape, classified as
+      line, area or coastline ({!Rules.way_kind});
+    + [relations]: the multipolygon and boundary relations, with their tags (old-style
+      tags lifted from the outer ways, {!Rules.lift});
+    + [areas]: every area (relation, or closed area way) assembled from its member ways
+      by {!Shapes.assemble};
+    + [absorbed]: the outer member ways, without independent tags, of the relations that
+      are emitted (a polygon and a significant tag): not emitted on their own;
+    + [polygons], [lines], [coastlines], [points]: the feature tables, with bounding box
+      and Hilbert key, sorted by it.
+
+    Rules: see {!Rules}. Members of relations that are relations (super-relations) or
+    nodes are ignored. *)
+
+open Engine
+
+type base = {
+  nodes : Table.t;
+  node_tags : Table.t;
+  way_nodes : Table.t;
+  way_tags : Table.t;
+  rel_members : Table.t;
+  rel_tags : Table.t;
+}
+(** The base tables used (bound to the {!Osm_base} declarations). *)
+
+val base_of_db : Db.t -> base
+
+type store = path:string -> Table.def -> Q.t -> Table.t
+(** Materialises a query as the table of a declaration. *)
+
+val in_db : Db.t -> store
+val in_memory : store
+
+(** {1 The queries} *)
+
+val way_shapes : base -> Q.t
+val ways : base -> shapes:Table.t -> Q.t
+val relations : base -> ways:Table.t -> Q.t
+val areas : base -> shapes:Table.t -> ways:Table.t -> Q.t
+val absorbed : base -> ways:Table.t -> relations:Table.t -> areas:Table.t -> Q.t
+val polygons : areas:Table.t -> ways:Table.t -> relations:Table.t -> absorbed:Table.t -> Q.t
+val lines : ways:Table.t -> absorbed:Table.t -> Q.t
+val coastlines : ways:Table.t -> Q.t
+val points : base -> Q.t
+
+val area_relations : base -> Q.t
+(** The ids ([rel]) of the multipolygon and boundary relations (one row per [type] tag). *)
+
+val relation_members_ignored : base -> Q.t
+(** The members of type relation of the multipolygon and boundary relations
+    ({!Osm_base.Rel_members} columns). *)
+
+(** {1 All stages} *)
+
+type result = {
+  way_shapes : Table.t;
+  ways : Table.t;
+  relations : Table.t;
+  areas : Table.t;
+  absorbed : Table.t;
+  polygons : Table.t;
+  lines : Table.t;
+  coastlines : Table.t;
+  points : Table.t;
+}
+
+val run : ?stage:(string -> (unit -> Table.t) -> Table.t) -> store -> base -> result
+(** Runs the stages in order; [stage name f] wraps each (e.g. to time it). *)

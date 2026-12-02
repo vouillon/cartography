@@ -17,15 +17,9 @@ type _ t =
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
   | List_append : 'a list t * 'a t -> 'a list t
-  | Func1 : { name : string; ret : 'b Type.t; f : 'a -> 'b; x : 'a t } -> 'b t
-  | Func2 : {
-      name : string;
-      ret : 'c Type.t;
-      f : 'a -> 'b -> 'c;
-      x : 'a t;
-      y : 'b t;
-    }
-      -> 'c t
+  | Func : { name : string; ret : 'r Type.t; args : ('f, 'r) args; f : 'f } -> 'r t
+
+and (_, _) args = Nil : ('r, 'r) args | Arg : 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
 
 type any = Any : 'a t -> any
 
@@ -47,8 +41,7 @@ let rec ty : type a. a t -> a Type.t = function
   | If (_, a, _) -> ty a
   | List_min l | List_max l -> ( match ty l with Type.List t -> t)
   | List_append (l, _) -> ty l
-  | Func1 { ret; _ } -> ret
-  | Func2 { ret; _ } -> ret
+  | Func { ret; _ } -> ret
 
 type _ agg =
   | Count : int agg
@@ -67,6 +60,15 @@ type _ agg =
       f : Expr.group -> 'a Column.Builder.t -> unit;
     }
       -> 'a agg
+  | Field : { record : record; index : int; ty : 'a Type.t } -> 'a agg
+
+and record = {
+  uid : int;
+  name : string;
+  inputs : (Expr.any * any) list;
+  outputs : (string * Type.any) array;
+  udf : Expr.record_udf;
+}
 
 type any_agg = Any_agg : 'a agg -> any_agg
 
@@ -78,6 +80,7 @@ let agg_ty : type a. a agg -> a Type.t = function
   | Min e | Max e | First e | Last e -> ty e
   | List e -> Type.List (ty e)
   | Udf { ret; _ } -> ret
+  | Field { ty; _ } -> ty
 
 let int_op = function
   | Expr.Add -> "+"
@@ -115,8 +118,10 @@ let to_string name e =
     | List_min a -> Printf.sprintf "list_min(%s)" (go a)
     | List_max a -> Printf.sprintf "list_max(%s)" (go a)
     | List_append (l, x) -> Printf.sprintf "list_append(%s, %s)" (go l) (go x)
-    | Func1 { name; x; _ } -> Printf.sprintf "%s(%s)" name (go x)
-    | Func2 { name; x; y; _ } -> Printf.sprintf "%s(%s, %s)" name (go x) (go y)
+    | Func { name; args; _ } -> Printf.sprintf "%s(%s)" name (String.concat ", " (go_args args))
+  and go_args : type f r. (f, r) args -> string list = function
+    | Nil -> []
+    | Arg (x, rest) -> go x :: go_args rest
   in
   go e
 
@@ -135,6 +140,10 @@ let agg_to_string (type a) name (a : a agg) =
   | Udf { name = n; inputs; _ } ->
       Printf.sprintf "%s(%s)" n
         (String.concat ", " (List.map (fun (_, Any e) -> to_string name e) inputs))
+  | Field { record; index; _ } ->
+      Printf.sprintf "%s(%s).%s" record.name
+        (String.concat ", " (List.map (fun (_, Any e) -> to_string name e) record.inputs))
+        (fst record.outputs.(index))
 
 type _ win =
   | Index : int win
@@ -189,8 +198,10 @@ let inputs e =
     | List_length a -> go a
     | List_min a | List_max a -> go a
     | List_append (l, x) -> go l; go x
-    | Func1 { x; _ } -> go x
-    | Func2 { x; y; _ } -> go x; go y
+    | Func { args; _ } -> go_args args
+  and go_args : type f r. (f, r) args -> unit = function
+    | Nil -> ()
+    | Arg (x, rest) -> go x; go_args rest
   in
   go e;
   List.sort_uniq compare !acc
@@ -216,8 +227,10 @@ let rec map_inputs : type a. (int -> int) -> a t -> a t =
   | List_min a -> List_min (m a)
   | List_max a -> List_max (m a)
   | List_append (l, x) -> List_append (m l, m x)
-  | Func1 r -> Func1 { r with x = m r.x }
-  | Func2 r -> Func2 { r with x = m r.x; y = m r.y }
+  | Func r -> Func { r with args = map_args f r.args }
+
+and map_args : type g r. (int -> int) -> (g, r) args -> (g, r) args =
+ fun f -> function Nil -> Nil | Arg (x, rest) -> Arg (map_inputs f x, map_args f rest)
 
 let agg_inputs (type a) (a : a agg) =
   match a with
@@ -226,7 +239,7 @@ let agg_inputs (type a) (a : a agg) =
   | Sum_float e -> inputs e
   | Min e | Max e | First e | Last e -> inputs e
   | List e -> inputs e
-  | Udf { inputs = l; _ } ->
+  | Udf { inputs = l; _ } | Field { record = { inputs = l; _ }; _ } ->
       List.sort_uniq compare (List.concat_map (fun (_, Any e) -> inputs e) l)
 
 let map_agg_inputs (type a) f (a : a agg) : a agg =
@@ -242,6 +255,11 @@ let map_agg_inputs (type a) f (a : a agg) : a agg =
   | Last e -> Last (m e)
   | List e -> List (m e)
   | Udf r -> Udf { r with inputs = List.map (fun (x, Any e) -> (x, Any (m e))) r.inputs }
+  | Field r ->
+      (* Every field of a record is mapped with the same function: the copies stay
+         equivalent, and are still recognised by [uid]. *)
+      let inputs = List.map (fun (x, Any e) -> (x, Any (m e))) r.record.inputs in
+      Field { r with record = { r.record with inputs } }
 
 let win_inputs (type a) (w : a win) =
   match w with

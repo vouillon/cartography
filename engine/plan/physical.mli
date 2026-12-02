@@ -40,6 +40,7 @@ type op =
           ([order_by], column names for display: those columns need not be read); the
           output appends one column per function. *)
   | Limit of int
+  | Union  (** The rows of each input in turn. *)
 
 type t = { op : op; schema : Schema.t; props : props; inputs : t list }
 

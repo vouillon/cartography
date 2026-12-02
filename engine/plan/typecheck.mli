@@ -19,6 +19,15 @@ val agg : context:string -> Schema.t -> 'a Expr.t -> Rexpr.any_agg
 (** Resolves an item of an aggregate list (an aggregate, possibly under [as_]).
     @raise Error.Error if it is not an aggregate. *)
 
+val aggs :
+  context:string ->
+  Schema.t ->
+  'a Expr.t ->
+  [ `Single of Rexpr.any_agg | `Record of (string * Type.any * Rexpr.any_agg) list ]
+(** An item of an aggregate list: a single aggregate (see {!agg}), or a multi-output
+    aggregate resolved as one [Rexpr.Field] per output (name, type, field), all sharing
+    one fresh record. *)
+
 val win : context:string -> Schema.t -> 'a Expr.t -> Rexpr.any_win
 (** A window function (possibly under [as_]).
     @raise Error.Error if the expression is not one. *)

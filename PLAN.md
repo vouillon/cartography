@@ -11,9 +11,10 @@ This plan says what to build, in what order, how each step is checked, and where
 | M1 engine core, storage, `Db.materialize` | Done, in memory only. Window operator, `Q.limit` and projection pushdown were added with M7. |
 | M2 PBF to base tables | Done. Exit check matches osmium on Monaco and Liechtenstein. |
 | Geometry library (`spatial/geom`) | Done ahead of M3: ring assembly, predicates, triangulation, clipping, polylabel. |
-| M3 geometry assembly through the engine | Next |
+| M3 geometry assembly through the engine | Done: points, lines, polygons and coastlines tables, validated against GDAL and osmium. Pending: sea polygons, super-relations. |
 | M7 routing | CCH core (Rust) and graph extraction (engine queries) done and agree with Dijkstra. Missing: snapping, display, wasm integration. |
-| M4, M5, M6, M8 to M11 | Not started |
+| M5 spatial index, M6a first pixels | Next |
+| M4, M6b, M8 to M11 | Not started |
 
 Resolved API point: `Q.repeat_boundary` of the second sketch in §4.1 was not needed. `Q.window` with `Win.lead` turns node rows into hops, `Win.running_count` numbers the pieces, and a plain `group_by` builds the edges (see `osm/routing/extract.ml`).
 

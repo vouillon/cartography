@@ -825,6 +825,7 @@ let steps tb =
     ("group_by k1, rc", Q.group_by [ A.k1; col "rc" ] [ Agg.count |> as_ "n" ]);
     ("order_by k1, k2", Q.order_by [ A.k1; A.k2 ]);
     ("limit 5", Q.limit 5);
+    ("union with itself", fun q -> Q.union [ q; q |> Q.filter E.(A.v > int 0) ]);
     (* Window then a step relying on its order, made more frequent. *)
     ( "window k1 by k2, group_by k1, rc",
       fun q ->
@@ -1263,6 +1264,221 @@ let hilbert_tests () =
     done
   done
 
+
+(* ---- User functions of any arity ---- *)
+
+let func_test =
+  test "func: three and four arguments, nulls, no argument"
+    G.(pair gen_b_rows gen_batch_size)
+    (fun (rows, bs) -> Printf.sprintf "batch=%d\n%s" bs (show_rows rows))
+    (fun (rows, batch_size) ->
+      let f3 =
+        E.func "f3" Type.int
+          [ (Type.int, B.k1); (Type.string, B.k2); (Type.int, B.w) ]
+          (fun k s w -> (100 * k) + (10 * String.length s) + w)
+      in
+      let f4 =
+        E.func "f4" Type.(list int)
+          [ Type.(list int), B.l; Type.int, B.w; Type.int, col "k1"; Type.string, B.k2 ]
+          (fun l w k s -> List.map (fun x -> x + w + k + String.length s) l)
+      in
+      let f0 = E.func "f0" Type.string [] "c" in
+      let q =
+        Q.scan (build_b rows)
+        |> Q.select [ f3 |> as_ "f3"; f4 |> as_ "f4"; f0 |> as_ "f0" ]
+      in
+      let expected =
+        List.map
+          (fun r ->
+            let k = R.get r 0 and s = R.get r 1 and w = R.get r 2 and l = R.get r 3 in
+            [
+              (match (k, s, w) with
+              | Value.Int k, Value.String s, Value.Int w ->
+                  Value.Int ((100 * k) + (10 * String.length s) + w)
+              | _ -> Value.Null);
+              (match (l, w, k, s) with
+              | Value.List l, Value.Int w, Value.Int k, Value.String s ->
+                  Value.List
+                    (List.map
+                       (function
+                         | Value.Int x -> Value.Int (x + w + k + String.length s)
+                         | _ -> assert false)
+                       l)
+              | _ -> Value.Null);
+              Value.String "c";
+            ])
+          rows
+      in
+      check_rows ~name:"func" expected (Q.to_rows ~batch_size q))
+
+(* ---- Multi-output aggregates ---- *)
+
+module Stats = struct
+  let def = Table.define "stats"
+  let n = Table.int def "n"
+  let total = Table.int def "total"
+  let names = Table.list def Type.string "names"
+  let last_f = Table.float def "last_f"
+end
+
+module Ends = struct
+  let def = Table.define "ends"
+  let first_k2 = Table.string def "first_k2"
+  let rows = Table.int def "rows"
+end
+
+(* Non-null [v]: how many, their sum (null if none); non-null [k2] values; the
+   last [f], null or not. *)
+let stats =
+  Agg.udf_record "stats" Stats.def [ A.v; A.k2; A.f ] (fun g r ->
+      let v = Group.column g A.v and k2 = Group.column g A.k2 and f = Group.column g A.f in
+      let vs = List.filter_map (Slice.get_opt v) (List.init (Slice.length v) Fun.id) in
+      Record.set r Stats.n (List.length vs);
+      if vs <> [] then Record.set r Stats.total (List.fold_left ( + ) 0 vs);
+      Record.set r Stats.names
+        (List.filter_map (Slice.get_opt k2) (List.init (Slice.length k2) Fun.id));
+      let n = Group.length g in
+      Record.set_opt r Stats.last_f (if n = 0 then None else Slice.get_opt f (n - 1)))
+
+let ends =
+  Agg.udf_record "ends" Ends.def [ A.k2 ] (fun g r ->
+      let k2 = Group.column g A.k2 in
+      if Group.length g > 0 then Record.set_opt r Ends.first_k2 (Slice.get_opt k2 0);
+      Record.set r (col ~ty:Type.int "rows") (Group.length g))
+
+let ref_stats rows =
+  let vs = List.filter_map (fun r -> match R.get r 2 with Value.Int x -> Some x | _ -> None) rows in
+  [
+    Value.Int (List.length vs);
+    (if vs = [] then Value.Null else Value.Int (List.fold_left ( + ) 0 vs));
+    Value.List (List.filter (( <> ) Value.Null) (List.map (fun r -> R.get r 1) rows));
+    (match List.rev rows with [] -> Value.Null | r :: _ -> R.get r 3);
+  ]
+
+let ref_ends rows =
+  [ (match rows with [] -> Value.Null | r :: _ -> R.get r 1); Value.Int (List.length rows) ]
+
+let udf_record_test =
+  test ~count:500 "udf_record: several outputs, with other aggregates, subsets"
+    G.(
+      quad gen_a_rows
+        (oneof_list [ []; [ 0 ]; [ 1 ]; [ 0; 1 ] ])
+        (oneof_list layouts) gen_batch_size)
+    (fun (rows, keys, _, bs) ->
+      Printf.sprintf "batch=%d keys=%s\n%s" bs
+        (String.concat "," (List.map string_of_int keys))
+        (show_rows rows))
+    (fun (rows, keys, layout, batch_size) ->
+      let rows, t =
+        make_input build_a a_columns (if keys = [] then Unsorted else layout) keys rows
+      in
+      let key_exprs = Exprs.of_list (List.map (List.nth a_columns) keys) in
+      let q =
+        Q.scan t
+        |> Q.group_by key_exprs
+             (Exprs.of_list
+                [ E.Any stats; E.Any Agg.count; E.Any ends; E.Any (Agg.max A.v |> as_ "mx") ])
+      in
+      let gs = R.groups keys rows in
+      let gs = if keys = [] && gs = [] then [ ([], []) ] else gs in
+      let expected =
+        List.map
+          (fun (k, rs) -> k @ ref_stats rs @ [ R.count rs ] @ ref_ends rs @ [ R.max 2 rs ])
+          gs
+      in
+      let nk = List.length keys in
+      (* A subset of the outputs, through their descriptors. *)
+      let subset = q |> Q.select [ Stats.names; Ends.rows; col "mx" ] in
+      let expected_subset =
+        List.map (fun r -> [ R.get r (nk + 2); R.get r (nk + 6); R.get r (nk + 7) ]) expected
+      in
+      let total_only = q |> Q.select [ Stats.total ] in
+      check_bags ~name:"udf_record" expected (Q.to_rows ~batch_size q)
+      && check_bags ~name:"subset" expected_subset (Q.to_rows ~batch_size subset)
+      && check_bags ~name:"one output"
+           (List.map (fun r -> [ R.get r (nk + 1) ]) expected)
+           (Q.to_rows ~batch_size total_only))
+
+(* ---- Union ---- *)
+
+let union_test =
+  test "union: rows of each input in turn, then other operators"
+    G.(quad gen_a_rows gen_b_rows (pair (oneof_list layouts) (oneof_list layouts)) gen_batch_size)
+    (fun (a, b, _, bs) ->
+      Printf.sprintf "batch=%d\n%s\n--\n%s" bs (show_rows a) (show_rows b))
+    (fun (a, b, (la, lb), batch_size) ->
+      let a, ta = make_input build_a a_columns la [ 0 ] a in
+      let b, tb = make_input build_b b_columns lb [ 1 ] b in
+      let left = Q.scan ta |> Q.filter E.(A.v > int 0) |> Q.select [ A.k1; A.k2; A.v ] in
+      let right = Q.scan tb |> Q.select [ B.k1; B.k2; B.w |> as_ "v" ] in
+      let u = Q.union [ left; right; left ] in
+      let left_rows =
+        List.filter_map
+          (fun r ->
+            match R.get r 2 with
+            | Value.Int v when v > 0 -> Some [ R.get r 0; R.get r 1; R.get r 2 ]
+            | _ -> None)
+          a
+      in
+      let right_rows = List.map (fun r -> [ R.get r 0; R.get r 1; R.get r 2 ]) b in
+      let all = left_rows @ right_rows @ left_rows in
+      let grouped =
+        u
+        |> Q.group_by [ col "k2" ] [ Agg.count; Agg.sum (col "v") |> as_ "s"; Agg.list (col "k1") |> as_ "ks" ]
+      in
+      let joined =
+        u |> Q.select [ col "k2" ] |> Q.join ~on:[ (col "k2", A.k2) ] (Q.scan ta |> Q.alias "t")
+        |> Q.select [ col "k2"; col "t.v" ]
+      in
+      check_rows ~name:"union" all (Q.to_rows ~batch_size u)
+      && check_rows ~name:"union, no column used"
+           [ [ Value.Int (List.length all) ] ]
+           (Q.to_rows ~batch_size (u |> Q.group_by [] [ Agg.count ]))
+      && check_bags ~name:"union + group_by"
+           (R.group_by [ 1 ] R.[ count; sum 2; list 0 ] all)
+           (Q.to_rows ~batch_size grouped)
+      && check_rows ~name:"union + order_by"
+           (R.sort_by [ 1; 2 ] all)
+           (Q.to_rows ~batch_size (u |> Q.order_by [ col "k2"; col "v" ]))
+      && check_bags ~name:"union, one column, join"
+           (R.join R.Inner ~lkeys:[ 0 ] ~rkeys:[ 1 ] ~right_width:4
+              (List.map (fun r -> [ R.get r 1 ]) all)
+              a
+           |> List.map (fun r -> [ R.get r 0; R.get r 3 ]))
+           (Q.to_rows ~batch_size joined))
+
+let union_api_tests () =
+  (* Descriptors still refer to the columns when every input is bound to the same
+     declaration. *)
+  let t = build_a [ [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ] ] in
+  let u = Q.union [ Q.scan t; Q.scan t |> Q.filter E.(A.v > int 0) ] in
+  expect "union keeps origin" (Q.to_rows (u |> Q.select [ A.k2 ]) = [ [ Value.String "x" ]; [ Value.String "x" ] ]);
+  expect "union plan" (Plan.count (( = ) Plan.Union) (Q.plan u) = 1);
+  expect "union: nothing known" (Plan.sorted_by (Q.plan u) = [] && Plan.unique (Q.plan u) = []);
+  (match Q.union [ Q.scan t; Q.scan t |> Q.select [ A.k1 ] ] with
+  | _ -> failwith "union of different schemas accepted"
+  | exception Query_error _ -> ());
+  (match Q.union [] with
+  | _ -> failwith "empty union accepted"
+  | exception Query_error _ -> ());
+  (* A record aggregate under as_, or in a select, is refused. *)
+  (match Q.scan t |> Q.group_by [ A.k1 ] [ stats |> as_ "s" ] with
+  | _ -> failwith "udf_record under as_ accepted"
+  | exception Query_error _ -> ());
+  (match
+     Q.scan t
+     |> Q.group_by [ A.k1 ]
+          [ Agg.udf_record "bad" Ends.def [ A.k2 ] (fun _ r -> Record.set r Stats.n 1) ]
+     |> Q.to_rows
+   with
+  | _ -> failwith "Record.set of a foreign column accepted"
+  | exception Query_error _ -> ());
+  let explain =
+    Q.explain (Q.scan t |> Q.group_by [ A.k1 ] [ stats ])
+  in
+  expect "explain shows the record once"
+    (List.length (String.split_on_char '(' explain) < 12)
+
 let unit name f =
   QCheck.Test.make ~name ~count:1 QCheck.unit (fun () ->
       f ();
@@ -1287,6 +1503,9 @@ let () =
       window_order_test;
       limit_test;
       bind_test;
+      func_test;
+      udf_record_test;
+      union_test;
       properties_test;
       unit "planner: sort elision" elision_tests;
       unit "naming: sketch 2 join, typed rows" naming_tests;
@@ -1294,4 +1513,5 @@ let () =
       unit "strings: dictionaries and order" string_tests;
       unit "errors: plan-time and table declarations" error_tests;
       unit "hilbert keys" hilbert_tests;
+      unit "union and udf_record: API" union_api_tests;
     ]
