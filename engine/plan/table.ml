@@ -1,9 +1,15 @@
 type decl = Decl : 'a Expr.column_ref -> decl
 type def = { def_id : Expr.table_id; mutable decls : decl list (* in reverse *) }
 
+type zone = Unknown | No_value | Range of int64 * int64
+
 type data =
   | Columns of Column.any array
-  | Chunks of { count : int; read : int -> int list -> Column.any array }
+  | Chunks of {
+      starts : int array;  (** [count + 1] row offsets: chunk [i] is rows [starts.(i)] to [starts.(i+1) - 1]. *)
+      read : int -> int list -> Column.any array;
+      zone : int -> int -> zone;
+    }
 
 type t = {
   id : Expr.table_id;
@@ -216,11 +222,15 @@ let make ?(sorted_by = []) ?(unique = []) ~name columns =
     unique;
   }
 
-let chunked def ~length ~chunks ~read ~sorted_by ~unique =
+let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ~sorted_by ~unique
+    () =
+  if chunk_rows < 1 then invalid_arg "Table.chunked: chunk_rows";
+  let count = (length + chunk_rows - 1) / chunk_rows in
+  let starts = Array.init (count + 1) (fun i -> min length (i * chunk_rows)) in
   {
     id = def.def_id;
     schema = schema_of_def def;
-    data = Chunks { count = chunks; read };
+    data = Chunks { starts; read; zone };
     length;
     sorted_by;
     unique;
@@ -239,15 +249,111 @@ let schema t = t.schema
 let sorted_by t = t.sorted_by
 let unique t = t.unique
 
-let iter_chunks ?columns t f =
+(* Chunk boundaries, reader and zones, of any table (an in-memory one is a single
+   chunk, without zones). *)
+let chunk_view t =
+  match t.data with
+  | Chunks { starts; read; zone } -> (starts, read, zone)
+  | Columns c ->
+      ( (if t.length = 0 then [| 0 |] else [| 0; t.length |]),
+        (fun _ columns -> Array.of_list (List.map (fun j -> c.(j)) columns)),
+        fun _ _ -> Unknown )
+
+let chunk_count t =
+  let starts, _, _ = chunk_view t in
+  Array.length starts - 1
+
+let chunk_start t i =
+  let starts, _, _ = chunk_view t in
+  starts.(i)
+
+let zone t ~chunk ~column =
+  let _, _, zone = chunk_view t in
+  zone chunk column
+
+let read_chunk ?columns t i =
+  let all = List.init (Array.length t.schema) Fun.id in
+  let starts, read, _ = chunk_view t in
+  if i < 0 || i >= Array.length starts - 1 then invalid_arg "Table.read_chunk";
+  read i (Option.value columns ~default:all)
+
+(* The chunk holding row [row] (a row of the table). *)
+let chunk_of_row starts row =
+  let lo = ref 0 and hi = ref (Array.length starts - 2) in
+  while !lo < !hi do
+    let mid = (!lo + !hi + 1) / 2 in
+    if starts.(mid) <= row then lo := mid else hi := mid - 1
+  done;
+  !lo
+
+let iter_chunks ?columns ?(keep = fun _ -> true) t f =
   let all = List.init (Array.length t.schema) Fun.id in
   let columns = Option.value columns ~default:all in
-  match t.data with
-  | Columns c -> f (Array.of_list (List.map (fun j -> c.(j)) columns))
-  | Chunks { count; read } ->
-      for i = 0 to count - 1 do
-        f (read i columns)
-      done
+  let starts, read, _ = chunk_view t in
+  for i = 0 to Array.length starts - 2 do
+    if keep i then f (read i columns)
+  done
+
+let slice t ranges =
+  let starts, read, zone = chunk_view t in
+  (* Pieces [(chunk, pos, len)] (positions within the chunk), in row order. *)
+  let pieces = ref [] and previous = ref 0 in
+  List.iter
+    (fun (a, b) ->
+      if a < !previous || b < a || b > t.length then
+        invalid_arg
+          (Printf.sprintf
+             "Table.slice %s: range [%d, %d) is not increasing, disjoint and within the %d \
+              rows"
+             t.id.table a b t.length);
+      previous := b;
+      (* Split at chunk boundaries. *)
+      let rec split a =
+        if a < b then begin
+          let c = chunk_of_row starts a in
+          let stop = min b starts.(c + 1) in
+          pieces := (c, a - starts.(c), stop - a) :: !pieces;
+          split stop
+        end
+      in
+      split a)
+    ranges;
+  (* One chunk of the slice per chunk of [t] touched. *)
+  let groups =
+    List.fold_left
+      (fun acc (c, pos, len) ->
+        match acc with
+        | (c', l) :: rest when c' = c -> (c, (pos, len) :: l) :: rest
+        | _ -> (c, [ (pos, len) ]) :: acc)
+      [] (List.rev !pieces)
+    |> List.rev_map (fun (c, l) -> (c, Array.of_list (List.rev l)))
+    |> Array.of_list
+  in
+  let n = Array.length groups in
+  let new_starts = Array.make (n + 1) 0 in
+  Array.iteri
+    (fun k (_, l) ->
+      new_starts.(k + 1) <- new_starts.(k) + Array.fold_left (fun s (_, len) -> s + len) 0 l)
+    groups;
+  let read k columns =
+    let c, l = groups.(k) in
+    let full = read c columns in
+    let chunk_len = starts.(c + 1) - starts.(c) in
+    match l with
+    | [| (0, len) |] when len = chunk_len -> full
+    | [| (pos, len) |] ->
+        Array.map (fun (Column.Any col) -> Column.Any (Column.sub col ~pos ~len)) full
+    | _ ->
+        let rows =
+          Array.concat (Array.to_list (Array.map (fun (pos, len) -> Array.init len (( + ) pos)) l))
+        in
+        Array.map (fun (Column.Any col) -> Column.Any (Column.gather col rows)) full
+  in
+  {
+    t with
+    data = Chunks { starts = new_starts; read; zone = (fun k j -> zone (fst groups.(k)) j) };
+    length = new_starts.(n);
+  }
 
 exception Enough
 

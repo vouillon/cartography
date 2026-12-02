@@ -78,18 +78,28 @@ val of_columns :
 (** A table of the declaration [def] from columns in declaration order, with properties
     as positions, not verified (query results). *)
 
+type zone =
+  | Unknown  (** No information. *)
+  | No_value  (** Every value of the column in the chunk is null (or there is no row). *)
+  | Range of int64 * int64
+      (** Minimum and maximum of the non-null values, of an [int] column. *)
+(** What is known of the values of a column in a chunk, to skip chunks (zone maps). *)
+
 val chunked :
   def ->
   length:int ->
-  chunks:int ->
+  chunk_rows:int ->
   read:(int -> int list -> Column.any array) ->
+  ?zone:(int -> int -> zone) ->
   sorted_by:int list ->
   unique:int list list ->
+  unit ->
   t
-(** A table whose data is read on demand: [read i columns] gives chunk [i] (of
-    [chunks]), one column per position of [columns] (positions in declaration order). The chunks together hold [length]
-    rows. Properties are given as positions and are not verified here (the caller has done
-    it, e.g. when writing the data). *)
+(** A table whose data is read on demand, in chunks of [chunk_rows] rows (the last may
+    be shorter): [read i columns] gives chunk [i], one column per position of [columns]
+    (positions in declaration order), and [zone i j] what is known of column [j] in chunk
+    [i] (default {!Unknown}). Properties are given as positions and are not verified here
+    (the caller has done it, e.g. when writing the data). *)
 
 val define_like : string -> (string * Type.any) list -> def
 (** A new declaration with these columns. *)
@@ -104,10 +114,32 @@ val column_names : t -> string list
 val schema : t -> (string * Type.any) array
 (** Column names and types. *)
 
-val iter_chunks : ?columns:int list -> t -> (Column.any array -> unit) -> unit
+val iter_chunks :
+  ?columns:int list -> ?keep:(int -> bool) -> t -> (Column.any array -> unit) -> unit
 (** Calls the function on the data, chunk by chunk, in row order (an in-memory table is a
     single chunk). With [~columns] (positions), only those columns are read and passed, in
-    that order. *)
+    that order. With [~keep], only the chunks [i] such that [keep i] are read. *)
+
+val read_chunk : ?columns:int list -> t -> int -> Column.any array
+(** [read_chunk t i]: chunk [i] (all columns, or those at the positions [columns]). *)
+
+val chunk_count : t -> int
+
+val chunk_start : t -> int -> int
+(** The first row of a chunk ([chunk_start t (chunk_count t)] is the length). *)
+
+val zone : t -> chunk:int -> column:int -> zone
+(** {!Unknown} for in-memory tables. *)
+
+val slice : t -> (int * int) list -> t
+(** [slice t [ (a1, b1); (a2, b2); ... ]]: the rows [\[a1, b1)], then [\[a2, b2)], ...
+    of [t]: the same declaration (its descriptors refer to the slice's columns), order
+    and unique keys (a subsequence keeps them). Reading the slice reads only the chunks of
+    [t] holding some of these rows, each once (one chunk of the slice per chunk of [t]
+    touched), and keeps their zones (still true of a subset).
+    @raise Invalid_argument
+      if the ranges are not increasing, disjoint and within the table (empty ranges are
+      allowed). *)
 
 val sorted_by : t -> int list
 (** Positions of the declared sort columns. *)

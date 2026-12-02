@@ -227,7 +227,7 @@ let routing_graph_cmd =
 
 (* ---- assemble ---- *)
 
-let assemble dir explain =
+let assemble dir explain row_group_size =
   guard (fun () ->
       let open Osm_geometry in
       let db = Db.open_ dir in
@@ -243,7 +243,7 @@ let assemble dir explain =
         t
       in
       Printf.printf "assembling the geometry of %s\n" dir;
-      let r = Assemble.run ~stage (Assemble.in_db db) base in
+      let r = Assemble.run ~stage (Assemble.in_db ?row_group_size db) base in
       Printf.printf "  total       %6.2f s CPU\n" !total;
       let count q = List.length (Q.to_rows q) in
       let count_true t c = count (Q.scan t |> Q.filter c) in
@@ -283,13 +283,67 @@ let assemble_cmd =
   let explain =
     Arg.(value & flag & info [ "explain" ] ~doc:"Print the plans of the assembly queries.")
   in
+  let row_group_size =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "row-group-size" ] ~docv:"N"
+          ~doc:"Rows per row group of the feature tables (default 65536).")
+  in
   Cmd.v
     (Cmd.info "assemble"
        ~doc:
          "Assemble the geometry from the base tables into geometry/points, geometry/lines, \
           geometry/polygons, geometry/coastlines (and intermediate stages under geometry/).")
-    Term.(const assemble $ db_arg ~pos:0 $ explain)
+    Term.(const assemble $ db_arg ~pos:0 $ explain $ row_group_size)
+
+(* ---- render-pack ---- *)
+
+let render_pack dir out explain =
+  guard (fun () ->
+      let open Osm_render in
+      let db = Db.open_ dir in
+      let tables = Build.tables_of_db db in
+      let c0 = Sys.time () and t0 = Unix.gettimeofday () in
+      let pack, s = Build.pack tables in
+      let bytes = Map_format.Map_pack.to_bytes pack in
+      Out_channel.with_open_bin out (fun oc -> Out_channel.output_bytes oc bytes);
+      Printf.printf "wrote %s: %s, %.2f s CPU, %.2f s wall\n" out (human (Bytes.length bytes))
+        (Sys.time () -. c0)
+        (Unix.gettimeofday () -. t0);
+      Printf.printf "  fill: %d vertices, %d triangles; lines: %d points, %d segments; %d batches\n"
+        s.fill_vertices s.triangles s.line_points s.segments s.batches;
+      let spacing x = Int32.float_of_bits (Int32.succ (Int32.bits_of_float x)) -. x in
+      Printf.printf "  farthest coordinate %.0f m from the origin: float32 spacing %.1f mm there\n"
+        s.farthest (1000. *. spacing s.farthest);
+      Array.iteri
+        (fun c n -> if n > 0 then Printf.printf "  %-16s %6d features\n" (Style.name c) n)
+        s.features;
+      if explain then
+        List.iter
+          (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
+          [
+            ("fills", Build.fills tables ~frame:pack.frame);
+            ("strokes", Build.strokes tables ~frame:pack.frame);
+          ])
+
+let render_pack_cmd =
+  let out =
+    Arg.(
+      required
+      & opt (some string) None
+      & info [ "out" ] ~docv:"FILE.pack" ~doc:"The map pack to write (see web/README.md).")
+  in
+  let explain =
+    Arg.(value & flag & info [ "explain" ] ~doc:"Print the plans of the pack queries.")
+  in
+  Cmd.v
+    (Cmd.info "render-pack"
+       ~doc:
+         "Build the map pack of the browser viewer (M6a) from the geometry tables: style \
+          classes, triangulated areas, polylines, in one file.")
+    Term.(const render_pack $ db_arg ~pos:0 $ out $ explain)
 
 let () =
   let info = Cmd.info "osmq" ~version ~doc:"Columnar OSM engine command line." in
-  exit (Cmd.eval' (Cmd.group info [ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd ]))
+  exit (Cmd.eval' (Cmd.group info ([ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd; render_pack_cmd ] @ Index_cmd.cmds)))

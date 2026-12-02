@@ -44,9 +44,10 @@ let emit ~batch_size (columns : Column.any array) order sink =
 
 (* ---- Sources and streaming operators ---- *)
 
-(* Chunks of a stored table (row groups) are read one at a time. *)
-let scan ~batch_size table columns sink =
-  Table.iter_chunks ~columns table (fun columns ->
+(* Chunks of a stored table (row groups) are read one at a time; those for which
+   [keep] is false are skipped. *)
+let scan ?keep ~batch_size table columns sink =
+  Table.iter_chunks ~columns ?keep table (fun columns ->
       let n = if Array.length columns = 0 then 0 else column_length columns.(0) in
       let pos = ref 0 in
       while !pos < n do
@@ -56,6 +57,69 @@ let scan ~batch_size table columns sink =
         pos := !pos + len
       done);
   sink.finish ()
+
+(* ---- Zone maps ----
+
+   A filter right above a scan skips the chunks where one of the conjuncts of its
+   condition, of the form [column op constant] on an int column, is false for every
+   value in the chunk's [min, max] range (or where the column is all null, since a
+   comparison with null is never true). The filter still runs on the chunks kept. *)
+
+let rec conjuncts (e : bool Rexpr.t) =
+  match e with Rexpr.And (a, b) -> conjuncts a @ conjuncts b | e -> [ e ]
+
+let flip (c : Expr.cmp) : Expr.cmp =
+  match c with Lt -> Gt | Le -> Ge | Gt -> Lt | Ge -> Le | Eq -> Eq | Ne -> Ne
+
+(* [(position in the scan's output, op, constant)]. *)
+let int_input : type a. a Rexpr.t -> int option = function
+  | Rexpr.Input (Type.Int, i) -> Some i
+  | _ -> None
+
+let int_const : type a. a Rexpr.t -> int option = function
+  | Rexpr.Const (Type.Int, c) -> Some (c : int)
+  | _ -> None
+
+let int_bound (e : bool Rexpr.t) =
+  match e with
+  | Rexpr.Compare (cmp, a, b) -> (
+      match (int_input a, int_const b, int_const a, int_input b) with
+      | Some i, Some c, _, _ -> Some (i, cmp, c)
+      | _, _, Some c, Some i -> Some (i, flip cmp, c)
+      | _ -> None)
+  | _ -> None
+
+let may_hold (cmp : Expr.cmp) c (mn, mx) =
+  match cmp with
+  | Eq -> mn <= c && c <= mx
+  | Ne -> not (mn = c && mx = c)
+  | Lt -> mn < c
+  | Le -> mn <= c
+  | Gt -> mx > c
+  | Ge -> mx >= c
+
+let zone_filter table columns preds =
+  let columns = Array.of_list columns in
+  match List.filter_map int_bound (List.concat_map conjuncts preds) with
+  | [] -> None
+  | bounds ->
+      Some
+        (fun chunk ->
+          List.for_all
+            (fun (i, cmp, c) ->
+              match Table.zone table ~chunk ~column:columns.(i) with
+              | Table.Unknown -> true
+              | Table.No_value -> false
+              | Table.Range (mn, mx) -> may_hold cmp c (Int64.to_int mn, Int64.to_int mx))
+            bounds)
+
+(* A chain of filters over a scan: the scan and the conditions, outermost first. *)
+let rec filtered_scan (p : Physical.t) =
+  match (p.op, p.inputs) with
+  | Physical.Scan { table; columns }, [] -> Some (table, columns, [])
+  | Physical.Filter pred, [ input ] ->
+      Option.map (fun (t, c, preds) -> (t, c, pred :: preds)) (filtered_scan input)
+  | _ -> None
 
 let filter pred sink =
   { sink with push = (fun b -> Option.iter sink.push (Eval.filter pred b)) }
@@ -614,7 +678,12 @@ let window within (funcs : Rexpr.any_win array) sink =
 let rec run ?(batch_size = default_batch_size) (p : Physical.t) sink =
   match (p.op, p.inputs) with
   | Physical.Scan { table; columns }, [] -> scan ~batch_size table columns sink
-  | Physical.Filter pred, [ input ] -> run ~batch_size input (filter pred sink)
+  | Physical.Filter pred, [ input ] -> (
+      match filtered_scan p with
+      | Some (table, columns, preds) ->
+          let sink = List.fold_left (fun sink pred -> filter pred sink) sink preds in
+          scan ?keep:(zone_filter table columns preds) ~batch_size table columns sink
+      | None -> run ~batch_size input (filter pred sink))
   | Physical.Project exprs, [ input ] -> run ~batch_size input (project exprs sink)
   | Physical.Sort keys, [ input ] ->
       let columns = collect ~batch_size input in

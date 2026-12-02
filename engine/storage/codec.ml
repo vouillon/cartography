@@ -1,6 +1,9 @@
 module A = Bigarray.Array1
 module B = Engine_buffer
 
+(* Buffer parameters are annotated with their full types: without, accesses compile to
+   generic, allocating C calls (caml_ba_get_N) instead of inline loads. *)
+
 let packed_words ~len ~width = ((len * width) + 63) / 64
 
 let bit_width v =
@@ -13,7 +16,7 @@ let check name b ~pos ~len =
   try B.check_range b ~pos ~len
   with Invalid_argument msg -> invalid_arg (Printf.sprintf "Codec.%s: %s" name msg)
 
-let min_max x ~pos ~len =
+let min_max (x : B.int64s) ~pos ~len =
   check "min_max" x ~pos ~len;
   if len = 0 then invalid_arg "Codec.min_max: empty range";
   let mn = ref (A.unsafe_get x pos) and mx = ref (A.unsafe_get x pos) in
@@ -24,7 +27,7 @@ let min_max x ~pos ~len =
   done;
   (!mn, !mx)
 
-let delta_min_max x ~pos ~len =
+let delta_min_max (x : B.int64s) ~pos ~len =
   check "delta_min_max" x ~pos ~len;
   if len < 2 then invalid_arg "Codec.delta_min_max: fewer than 2 elements";
   let d0 = Int64.sub (A.unsafe_get x (pos + 1)) (A.unsafe_get x pos) in
@@ -39,7 +42,7 @@ let delta_min_max x ~pos ~len =
 let mask width = if width >= 64 then -1L else Int64.pred (Int64.shift_left 1L width)
 
 (* Writes value [k] (already offset) into the zeroed words at [dst]. *)
-let put words dst width k v =
+let put (words : B.int64s) dst width k v =
   let bit = k * width in
   let w = dst + (bit lsr 6) and shift = bit land 63 in
   A.unsafe_set words w (Int64.logor (A.unsafe_get words w) (Int64.shift_left v shift));
@@ -49,12 +52,12 @@ let put words dst width k v =
          (A.unsafe_get words (w + 1))
          (Int64.shift_right_logical v (64 - shift)))
 
-let zero words ~dst ~n =
+let zero (words : B.int64s) ~dst ~n =
   for i = dst to dst + n - 1 do
     A.unsafe_set words i 0L
   done
 
-let pack x ~pos ~len ~base ~width words ~dst =
+let pack (x : B.int64s) ~pos ~len ~base ~width (words : B.int64s) ~dst =
   if width < 0 || width > 64 then invalid_arg "Codec.pack: width";
   check "pack" x ~pos ~len;
   let n = packed_words ~len ~width in
@@ -67,7 +70,7 @@ let pack x ~pos ~len ~base ~width words ~dst =
     done
   end
 
-let pack_deltas x ~pos ~len ~base ~width words ~dst =
+let pack_deltas (x : B.int64s) ~pos ~len ~base ~width (words : B.int64s) ~dst =
   if width < 0 || width > 64 then invalid_arg "Codec.pack_deltas: width";
   check "pack_deltas" x ~pos ~len;
   let count = max 0 (len - 1) in
@@ -82,7 +85,7 @@ let pack_deltas x ~pos ~len ~base ~width words ~dst =
     done
   end
 
-let unpack words ~pos ~width ~base out ~dst ~len =
+let unpack (words : B.int64s) ~pos ~width ~base (out : B.int64s) ~dst ~len =
   if width < 0 || width > 64 then invalid_arg "Codec.unpack: width";
   check "unpack" words ~pos ~len:(packed_words ~len ~width);
   check "unpack" out ~pos:dst ~len;
@@ -109,13 +112,13 @@ let unpack words ~pos ~width ~base out ~dst ~len =
     done
   end
 
-let prefix_sum x ~pos ~len =
+let prefix_sum (x : B.int64s) ~pos ~len =
   check "prefix_sum" x ~pos ~len;
   for i = pos + 1 to pos + len - 1 do
     A.unsafe_set x i (Int64.add (A.unsafe_get x i) (A.unsafe_get x (i - 1)))
   done
 
-let pack_bits bytes ~pos ~len words ~dst =
+let pack_bits (bytes : B.uint8s) ~pos ~len (words : B.int64s) ~dst =
   check "pack_bits" bytes ~pos ~len;
   let n = packed_words ~len ~width:1 in
   check "pack_bits" words ~pos:dst ~len:n;
@@ -128,7 +131,7 @@ let pack_bits bytes ~pos ~len words ~dst =
     end
   done
 
-let unpack_bits words ~pos bytes ~dst ~len =
+let unpack_bits (words : B.int64s) ~pos (bytes : B.uint8s) ~dst ~len =
   check "unpack_bits" words ~pos ~len:(packed_words ~len ~width:1);
   check "unpack_bits" bytes ~pos:dst ~len;
   for k = 0 to len - 1 do
@@ -137,7 +140,7 @@ let unpack_bits words ~pos bytes ~dst ~len =
       (Int64.to_int (Int64.logand (Int64.shift_right_logical w (k land 63)) 1L))
   done
 
-let count_zero_bytes bytes ~pos ~len =
+let count_zero_bytes (bytes : B.uint8s) ~pos ~len =
   check "count_zero_bytes" bytes ~pos ~len;
   let n = ref 0 in
   for k = pos to pos + len - 1 do
@@ -146,7 +149,7 @@ let count_zero_bytes bytes ~pos ~len =
   !n
 
 (* FNV-style mixing of both 32-bit halves of each word, on native ints. *)
-let checksum words ~pos ~len =
+let checksum (words : B.int64s) ~pos ~len =
   check "checksum" words ~pos ~len;
   let prime = 0x100000001b3 in
   let h = ref 0x4bf29ce484222325 in

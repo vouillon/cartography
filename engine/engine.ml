@@ -417,6 +417,7 @@ module Db = struct
   let mem = Db.mem
   let table = Db.table
   let drop = Db.drop
+  let attachment = Db.attachment
   let materialize = Db.materialize
 
   module Writer = struct

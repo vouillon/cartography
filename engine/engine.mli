@@ -440,6 +440,18 @@ module Table : sig
   val to_string : ?max_rows:int -> t -> string
   (** Aligned text with a header line. Of a stored table, only the row groups holding the
       rows shown are read. *)
+
+  val slice : t -> (int * int) list -> t
+  (** [slice t [ (a1, b1); (a2, b2); ... ]]: the rows [\[a1, b1)], then [\[a2, b2)],
+      ... of [t] (positions from 0, in the table's order). The slice has the declaration
+      of [t], so the same descriptors refer to its columns, and keeps its order and
+      unique keys. Scanning it reads only the row groups of a stored table that hold some
+      of these rows, each once, and only the columns the query uses:
+      {[
+      Q.scan (Table.slice lines [ (256, 512) ]) |> Q.select [ Lines.osm_id ]
+      ]}
+      @raise Invalid_argument
+        if the ranges are not increasing, disjoint and within the table. *)
 end
 
 (** Physical plans, for inspection. *)
@@ -524,7 +536,12 @@ module Q : sig
   val scan : Table.t -> t
 
   val filter : bool E.t -> t -> t
-  (** Keeps the rows where the condition is true. *)
+  (** Keeps the rows where the condition is true.
+
+      Directly over a scan of a stored table, the condition prunes row groups by their
+      zone maps: a row group is not read when a conjunct [c op k] ([c] an [int] column,
+      [k] a constant, [op] a comparison, either side) is false for every value between
+      the minimum and the maximum of [c] in that group. *)
 
   val select : Exprs.t -> t -> t
   (** [select items q]: one output column per item. An item is a column reference, or any
@@ -666,6 +683,14 @@ module Db : sig
   *)
 
   val drop : t -> string -> unit
+
+  val attachment : t -> string -> string -> string
+  (** [attachment db table name]: the path of a file attached to a table, for data
+      derived from it (e.g. a spatial index), which the caller writes and reads. It lives
+      in the table's directory, so replacing or dropping the table removes it.
+      @raise Storage_error if the table does not exist.
+      @raise Invalid_argument
+        if [name] is not made of letters a-z, digits, ['_'] and ['-']. *)
 
   val materialize : ?row_group_size:int -> t -> string -> Q.t -> unit
   (** [materialize db path q] runs the query and streams its output into the table [path]

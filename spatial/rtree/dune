@@ -1,0 +1,4 @@
+; Static packed Hilbert R-tree over stored tables (M5).
+(library
+ (name spatial_rtree)
+ (libraries engine engine_plan engine_core engine_buffer spatial_geom unix))

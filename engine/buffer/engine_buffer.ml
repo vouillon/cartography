@@ -12,7 +12,32 @@ let int64 = Bigarray.int64
 let uint8 = Bigarray.int8_unsigned
 let float64 = Bigarray.float64
 let create kind n = A.create kind Bigarray.c_layout n
-let init kind n f = A.init kind Bigarray.c_layout n f
+(* One loop per kind of element, so that each is compiled with inline accesses (a
+   loop polymorphic in the kind makes a C call and an allocation per element). *)
+let init (type a b) (kind : (a, b) Bigarray.kind) n (f : int -> a) : (a, b) t =
+  let b : (a, b) t = create kind n in
+  (match kind with
+  | Bigarray.Int32 ->
+      for i = 0 to n - 1 do
+        A.unsafe_set b i (f i)
+      done
+  | Bigarray.Int64 ->
+      for i = 0 to n - 1 do
+        A.unsafe_set b i (f i)
+      done
+  | Bigarray.Int8_unsigned ->
+      for i = 0 to n - 1 do
+        A.unsafe_set b i (f i)
+      done
+  | Bigarray.Float64 ->
+      for i = 0 to n - 1 do
+        A.unsafe_set b i (f i)
+      done
+  | _ ->
+      for i = 0 to n - 1 do
+        A.unsafe_set b i (f i)
+      done);
+  b
 let length = A.dim
 
 let check_range b ~pos ~len =

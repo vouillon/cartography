@@ -40,6 +40,13 @@ val table : ?def:Table.def -> t -> string -> Table.t
     @raise Storage_error.Error if the table is missing, corrupted or does not match [def].
 *)
 
+val attachment : t -> string -> string -> string
+(** [attachment db table name]: the path of a file attached to a table, for data derived
+    from it (e.g. a spatial index). It lives in the table's directory, so replacing or
+    dropping the table removes it. The file itself is the caller's: it may not exist.
+    @raise Storage_error if the table does not exist.
+    @raise Invalid_argument if [name] is not made of letters a-z, digits, '_' and '-'. *)
+
 val drop : t -> string -> unit
 
 (** Streaming table writers. *)

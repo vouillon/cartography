@@ -94,6 +94,10 @@ let open_table db name =
 let table ?def db name =
   let tf = open_table db name in
   let m = Table_file.manifest tf in
+  if m.row_group_size < 1 || m.row_groups <> (m.rows + m.row_group_size - 1) / m.row_group_size
+  then
+    fail "%s: table %s: %d row groups of %d rows do not hold %d rows" db.path name
+      m.row_groups m.row_group_size m.rows;
   let stored = Array.of_list m.columns in
   let def, order =
     match def with
@@ -136,9 +140,28 @@ let table ?def db name =
   let read i columns =
     Array.of_list (List.map (fun p -> Table_file.read_column tf i order.(p)) columns)
   in
-  Table.chunked def ~length:m.rows ~chunks:m.row_groups ~read
+  (* Zone maps of int columns (those of other types are not used). *)
+  let zone i p =
+    match snd stored.(order.(p)) with
+    | Type.Any Type.Int -> (
+        match Table_file.zone tf i order.(p) with
+        | Some (mn, mx) -> Table.Range (mn, mx)
+        | None -> Table.No_value)
+    | _ -> Table.Unknown
+  in
+  Table.chunked def ~length:m.rows ~chunk_rows:m.row_group_size ~read ~zone
     ~sorted_by:(List.map declared_position m.sorted_by)
     ~unique:(List.map (List.map declared_position) m.unique)
+    ()
+
+let attachment db name file =
+  let dir = table_dir db name in
+  if not (is_table dir) then fail "%s: no table %s" db.path name;
+  let valid_char = function 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true | _ -> false in
+  if file = "" || not (String.for_all valid_char file) then
+    invalid_arg
+      (Printf.sprintf "Db.attachment: invalid name %S (letters a-z, digits, '_', '-')" file);
+  Filename.concat dir ("attached-" ^ file)
 
 let drop db name =
   let dir = table_dir db name in

@@ -36,7 +36,11 @@ val base_of_db : Db.t -> base
 type store = path:string -> Table.def -> Q.t -> Table.t
 (** Materialises a query as the table of a declaration. *)
 
-val in_db : Db.t -> store
+val in_db : ?row_group_size:int -> Db.t -> store
+(** [?row_group_size] (default 65,536) applies to the feature tables (points, lines,
+    polygons, coastlines): smaller row groups make reading a few rows by position (a
+    spatial index's leaf page) cheaper, since a read decodes whole row groups. *)
+
 val in_memory : store
 
 (** {1 The queries} *)

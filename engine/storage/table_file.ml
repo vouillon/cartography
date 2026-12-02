@@ -170,6 +170,7 @@ let read_column t i j =
   let (Type.Any ty) = t.types.(j) in
   Column.Any (Column_file.read t.files.(j) ty ~dict:t.dict i)
 
+let zone t i j = Column_file.zone t.files.(j) i
 let read t i = Array.init (Array.length t.files) (read_column t i)
 
 let column_bytes dir (m : Manifest.t) =

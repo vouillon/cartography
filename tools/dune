@@ -1,4 +1,4 @@
 (executable
  (name osmq)
  (public_name osmq)
- (libraries engine osm_base osm_pbf osm_routing osm_geometry unix cmdliner))
+ (libraries engine osm_base osm_pbf osm_routing osm_geometry osm_render map_format spatial_rtree unix cmdliner))

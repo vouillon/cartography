@@ -23,8 +23,12 @@ let base_of_db db =
 
 type store = path:string -> Table.def -> Q.t -> Table.t
 
-let in_db db ~path def q =
-  Db.materialize db path (Q.bind def q);
+let feature_paths =
+  Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path ]
+
+let in_db ?row_group_size db ~path def q =
+  let row_group_size = if List.mem path feature_paths then row_group_size else None in
+  Db.materialize ?row_group_size db path (Q.bind def q);
   Db.table db path ~def
 
 let in_memory ~path:_ def q = Q.to_table ~def q
