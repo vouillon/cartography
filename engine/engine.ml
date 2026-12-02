@@ -5,6 +5,17 @@ module X = Engine_exec
 exception Query_error = P.Error.Error
 exception Storage_error = Engine_storage.Storage_error.Error
 
+module Config = struct
+  module S = Engine_exec.Settings
+
+  let set_memory_budget = S.set_memory
+  let memory_budget = S.memory
+  let set_domains = S.set_domains
+  let domains = S.domains
+  let parse_size = S.parse_size
+  let scratch_peak () = Atomic.get Engine_exec.Scratch.max_peak
+end
+
 module Type = struct
   type 'a t = 'a D.Type.t
 
@@ -205,7 +216,7 @@ module Column = struct
   let length = C.length
   let ints ?validity b = C.of_ints ?validity b
 
-  let ints_of_int32s ?validity b =
+  let ints_of_int32s ?validity (b : B.int32s) =
     C.of_ints ?validity
       (B.init B.int64 (B.length b) (fun i ->
            Int64.of_int32 (Bigarray.Array1.unsafe_get b i)))
@@ -257,6 +268,7 @@ module Plan = struct
     | Project
     | Sort
     | Merge_join of join_kind
+    | Lookup_join of join_kind
     | Group_by
     | Distinct
     | Window
@@ -270,6 +282,7 @@ module Plan = struct
     | P.Physical.Project _ -> Project
     | P.Physical.Sort _ -> Sort
     | P.Physical.Merge_join { kind; _ } -> Merge_join kind
+    | P.Physical.Lookup_join { kind; _ } -> Lookup_join kind
     | P.Physical.Group_by _ -> Group_by
     | P.Physical.Distinct -> Distinct
     | P.Physical.Window _ -> Window

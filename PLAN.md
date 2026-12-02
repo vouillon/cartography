@@ -15,8 +15,9 @@ This plan says what to build, in what order, how each step is checked, and where
 | M7 routing | Done: graph extraction, CCH in Rust, routing pack, snapping, and routing in the browser (click, drag, three profiles) through the Rust wasm module. Browser results equal native ones. Missing: turn restrictions, worker. |
 | M5 spatial index | Done: packed Hilbert R-tree, size tiers, bbox, nearest and point-in-polygon queries equal to brute force. Finding: query cost is row-group decoding, so spatially queried tables need small row groups or leaf-aligned decode units (M6b). |
 | M6a first pixels | Done: Monaco and Liechtenstein in the browser through a WebGL2 renderer in OCaml (wasm_of_ocaml), one pack file, no labels. |
-| M4 engine performance | In progress |
-| M6b, M8 to M11 | Not started |
+| M4 engine performance | Done: typed batch evaluation, radix sort, order-preserving lookup join, memory budget with spill, domain pool, unsorted PBF input. Pipelines cost 3 to 6 times fewer instructions and give byte-identical tables under tiny budgets and several domains. Not run: Île-de-France under 2 GB (Luxembourg under 64 MB stood in). Open: group_by, UDF aggregates and joins are single-domain; the budget does not bound lookup indexes or mapped pages. |
+| M6b scalable map delivery | Next |
+| M8 to M11 | Not started |
 
 Resolved API point: `Q.repeat_boundary` of the second sketch in §4.1 was not needed. `Q.window` with `Win.lead` turns node rows into hops, `Win.running_count` numbers the pieces, and a plain `group_by` builds the edges (see `osm/routing/extract.ml`).
 

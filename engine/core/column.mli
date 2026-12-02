@@ -28,6 +28,10 @@ val data : 'a t -> 'a data
 val validity : _ t -> Engine_buffer.uint8s option
 val is_null : _ t -> int -> bool
 
+val bytes : _ t -> int
+(** Size of the column's buffers (a view counts the rows it shows; dictionaries are not
+    counted): for memory accounting. *)
+
 val get : 'a t -> int -> 'a
 (** The value at a row. Meaningless if the row is null. *)
 
@@ -50,7 +54,21 @@ val compare_at : 'a t -> int -> 'a t -> int -> int
 
 val gather : 'a t -> int array -> 'a t
 (** [gather c rows] has the rows of [c] at the given indices, in that order. An index of
-    [-1] gives a null. Strings keep the dictionary of [c]. *)
+    [-1] gives a null. Strings keep the dictionary of [c].
+    @raise Invalid_argument if an index is out of [\[-1, length c)]. *)
+
+val gather_chunks : 'a t array -> int array -> int array -> 'a t
+(** [gather_chunks chunks ids offsets]: row [k] is row [offsets.(k)] of
+    [chunks.(ids.(k))]. The chunks must not be empty.
+    @raise Invalid_argument if an index is out of bounds. *)
+
+val comparator : 'a t -> 'a t -> int -> int -> int
+(** [comparator a b] is [compare_at a _ b _], specialised once to the representation of
+    the columns: apply it to the columns, then call the result per row. *)
+
+val equality : 'a t -> 'a t -> int -> int -> bool
+(** [equality a b i j] is [compare_at a i b j = 0] (nulls equal to each other), with
+    string codes of a shared dictionary compared as integers. *)
 
 val with_dict : Dict.t -> 'a t -> 'a t
 (** The same values, with every string (including inside lists) coded in the given
@@ -87,8 +105,9 @@ module Builder : sig
   type 'a t
   type any = Any : 'a t -> any
 
-  val create : ?dict:Dict.t -> 'a Type.t -> 'a t
-  (** [?dict] is the dictionary of the strings of the column (also inside lists): giving
+  val create : ?capacity:int -> ?dict:Dict.t -> 'a Type.t -> 'a t
+  (** [?capacity] is the number of rows expected (the builder grows as needed beyond).
+      [?dict] is the dictionary of the strings of the column (also inside lists): giving
       the dictionary of the source columns makes {!add_from} and {!append} copy codes
       instead of strings. *)
 

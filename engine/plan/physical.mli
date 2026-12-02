@@ -13,8 +13,11 @@
     - drop an [order_by] whose order already holds;
     - run [group_by], [distinct] and [window] as streaming operators over sorted input,
       sorting only when needed;
-    - always join by merge, sorting only the inputs that are not already sorted on the
-      join keys (in some common order of the key pairs).
+    - join by merge when both inputs are sorted on the join keys (in some common order of
+      the key pairs); otherwise, when there is one [int] key and the right input is unique
+      on it (or for a semi or anti join), by lookup: the right input is indexed on its
+      key and the left one streams in its own order, which the output keeps; otherwise by
+      merge, sorting the inputs that are not sorted on the keys.
 
     Then it prunes columns: every operator, down to the scans, carries only the columns
     used above it, so a scan of a stored table decodes only those. *)
@@ -32,6 +35,9 @@ type op =
       left_keys : int list;
       right_keys : int list;
     }  (** Inputs: left, right. Both sorted on the keys, pairwise. *)
+  | Lookup_join of { kind : Logical.join_kind; left_key : int; right_key : int }
+      (** Inputs: left (streamed, in any order), right (indexed on its key, which is
+          unique for inner and left joins). The output is in the left order. *)
   | Group_by of { keys : int list; aggs : Rexpr.any_agg array }
       (** Input: rows with equal keys are adjacent. *)
   | Distinct  (** Input: equal rows are adjacent. *)
@@ -43,6 +49,10 @@ type op =
   | Union  (** The rows of each input in turn. *)
 
 type t = { op : op; schema : Schema.t; props : props; inputs : t list }
+
+val set_lookup_joins : bool -> unit
+(** [false] makes the planner join by merge only (Strategy A of the design note), for
+    benchmarks; default [true]. *)
 
 val plan : Logical.t -> t
 (** @raise Error.Error

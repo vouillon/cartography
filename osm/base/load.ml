@@ -30,10 +30,20 @@ type writers = {
   rel_tags : Db.Writer.t;
 }
 
-let create_writers db =
+(* The eight writers. Sorted: on the base table paths, with their declared order and
+   keys (verified while writing). Staged: for an unsorted file, on temporary paths,
+   without declarations; the base tables are then written in order from them. *)
+let staging = "load-staging"
+
+let staged_path path = staging ^ "/" ^ Filename.basename path
+
+let create_writers ?(staged = false) db =
   let created = ref [] in
   let w ~sorted_by ?unique path def =
-    let w = Db.Writer.create ~sorted_by ?unique db path def in
+    let w =
+      if staged then Db.Writer.create db (staged_path path) def
+      else Db.Writer.create ~sorted_by ?unique db path def
+    in
     created := w :: !created;
     w
   in
@@ -188,40 +198,90 @@ let add_block w (b : Block.t) =
       ]
   end
 
-let load ?domains db file =
+exception Unsorted of string
+
+let stats_of header blocks w =
+  let rows (w : Db.Writer.t) = Db.Writer.rows w in
+  {
+    header;
+    blocks;
+    nodes = rows w.nodes;
+    node_tags = rows w.node_tags;
+    ways = rows w.ways;
+    way_nodes = rows w.way_nodes;
+    way_tags = rows w.way_tags;
+    relations = rows w.relations;
+    rel_members = rows w.rel_members;
+    rel_tags = rows w.rel_tags;
+  }
+
+(* Every block into the writers; with [~check], stops at the first block out of order. *)
+let read_blocks ?domains ~check file w =
   Osm_pbf.Reader.with_file file (fun reader ->
       let header = Osm_pbf.Reader.header reader in
-      let w = create_writers db in
       let order = Osm_pbf.Order.create () and blocks = ref 0 in
       (try
          Osm_pbf.Reader.iter ?domains reader (fun b ->
-             Osm_pbf.Order.add order b;
-             (match Osm_pbf.Order.violation order with
-             | Some v ->
-                 raise
-                   (Error
-                      (Printf.sprintf
-                         "%s is not sorted by type then id (%s); loading an unsorted \
-                          file needs the external sort of milestone M4 (sort it first \
-                          with `osmium sort`)"
-                         file (Osm_pbf.Order.to_string v)))
-             | None -> ());
+             if check then begin
+               Osm_pbf.Order.add order b;
+               match Osm_pbf.Order.violation order with
+               | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
+               | None -> ()
+             end;
              incr blocks;
              add_block w b);
          List.iter Db.Writer.commit (all w)
        with e ->
          List.iter Db.Writer.abort (all w);
          raise e);
-      let rows (w : Db.Writer.t) = Db.Writer.rows w in
-      {
-        header;
-        blocks = !blocks;
-        nodes = rows w.nodes;
-        node_tags = rows w.node_tags;
-        ways = rows w.ways;
-        way_nodes = rows w.way_nodes;
-        way_tags = rows w.way_tags;
-        relations = rows w.relations;
-        rel_members = rows w.rel_members;
-        rel_tags = rows w.rel_tags;
-      })
+      (header, !blocks))
+
+(* The key each base table is sorted by, as the sort of its staged copy. *)
+let sort_keys =
+  [
+    (Nodes.path, Nodes.def, Exprs.[ Nodes.id ]);
+    (Node_tags.path, Node_tags.def, Exprs.[ Node_tags.node; Node_tags.key ]);
+    (Ways.path, Ways.def, Exprs.[ Ways.id ]);
+    (Way_nodes.path, Way_nodes.def, Exprs.[ Way_nodes.way; Way_nodes.seq ]);
+    (Way_tags.path, Way_tags.def, Exprs.[ Way_tags.way; Way_tags.key ]);
+    (Relations.path, Relations.def, Exprs.[ Relations.id ]);
+    (Rel_members.path, Rel_members.def, Exprs.[ Rel_members.rel; Rel_members.seq ]);
+    (Rel_tags.path, Rel_tags.def, Exprs.[ Rel_tags.rel; Rel_tags.key ]);
+  ]
+
+(* An unsorted file: every block into staged tables, then each base table written from
+   its staged table sorted by the engine (an external sort under the memory budget),
+   through writers that verify the declared order and keys. The staged tables are
+   dropped in every case. *)
+let load_unsorted ?domains db file =
+  let drop_staging () =
+    List.iter
+      (fun (path, _, _) -> if Db.mem db (staged_path path) then Db.drop db (staged_path path))
+      sort_keys;
+    try Unix.rmdir (Filename.concat (Db.path db) staging) with Unix.Unix_error _ -> ()
+  in
+  Fun.protect ~finally:drop_staging (fun () ->
+      let header, blocks = read_blocks ?domains ~check:false file (create_writers ~staged:true db) in
+      let w = create_writers db in
+      (try
+         List.iter2
+           (fun (path, def, keys) (writer : Db.Writer.t) ->
+             Db.table db (staged_path path) ~def
+             |> Q.scan |> Q.order_by keys
+             |> Q.iter_batches (Db.Writer.add_batch writer))
+           sort_keys (all w);
+         List.iter Db.Writer.commit (all w)
+       with
+      | Storage_error msg ->
+          List.iter Db.Writer.abort (all w);
+          raise (Error (Printf.sprintf "%s (not sorted, loaded through a sort): %s" file msg))
+      | e ->
+          List.iter Db.Writer.abort (all w);
+          raise e);
+      stats_of header blocks w)
+
+let load ?domains db file =
+  let w = create_writers db in
+  match read_blocks ?domains ~check:true file w with
+  | header, blocks -> stats_of header blocks w
+  | exception Unsorted _ -> load_unsorted ?domains db file

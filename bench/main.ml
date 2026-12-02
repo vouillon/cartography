@@ -11,7 +11,7 @@ let n = ref 10_000_000
 let runs = ref 7
 let output = ref "bench/results.tsv"
 
-let header = "date\tlabel\tkernel\timpl\telements\tns_per_element\n"
+let header = "date\tlabel\tbench\titem\tmetric\tvalue\n"
 
 (* Best of [runs]: [setup] runs untimed before each timed call of [f]. *)
 let time_ns ~setup f =
@@ -44,6 +44,16 @@ let () =
   let deltas = B.init B.int64 n (fun _ -> Int64.of_int (Random.int 1000)) in
   let i64 = B.create B.int64 n in
   let reset () = Bigarray.Array1.blit deltas i64 in
+  (* Radix sort: random 34-bit keys (node ids of the planet), with row indices. *)
+  let keys0 = B.init B.int64 n (fun _ -> Int64.of_int (Random.full_int (1 lsl 34))) in
+  let keys = B.create B.int64 n and idx = B.create B.int32 n in
+  let tk = B.create B.int64 n and ti = B.create B.int32 n in
+  let reset_sort () =
+    Bigarray.Array1.blit keys0 keys;
+    for i = 0 to n - 1 do
+      Bigarray.Array1.unsafe_set idx i (Int32.of_int i)
+    done
+  in
   let impls = [ ("ocaml", (module K.Reference : K.Kernel_sig.S)); ("rust", (module K.Rust)) ] in
   let results =
     List.concat_map
@@ -55,6 +65,9 @@ let () =
         ; ( "delta_decode_int64"
           , impl
           , time_ns ~setup:reset (fun () -> M.delta_decode_int64 i64 ~pos:0 ~len:n) )
+        ; ( "radix_sort_34bit"
+          , impl
+          , time_ns ~setup:reset_sort (fun () -> M.radix_sort keys idx tk ti ~len:n ~bits:34) )
         ])
       impls
   in
@@ -66,6 +79,6 @@ let () =
     (fun (kernel, impl, ns) ->
       let per = ns /. float_of_int n in
       Printf.printf "%-20s %-6s %8.3f ns/element\n" kernel impl per;
-      Printf.fprintf oc "%s\t%s\t%s\t%s\t%d\t%.4f\n" date !label kernel impl n per)
+      Printf.fprintf oc "%s\t%s\tkernel/%s\t%s\tns_per_element@%d\t%.4f\n" date !label kernel impl n per)
     results;
   close_out oc

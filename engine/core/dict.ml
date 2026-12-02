@@ -9,7 +9,15 @@ type t = {
   mutable tail : string array;  (** Strings added after the base. *)
   mutable tail_size : int;
   mutable index : (string, int) Hashtbl.t option;
+  lock : Mutex.t;  (** For [index], [find] and [add]: queries run on several domains. *)
+  mutable cache : (int * string) array;
+      (** Base strings read recently, direct-mapped by code (allocated on first use):
+          reading the same string again does not copy it again. Each slot holds an
+          immutable pair, so that domains racing on a slot see a consistent one. *)
 }
+
+let cache_size = 1 lsl 16
+let no_entry = (-1, "")
 
 let empty_chars = A.create Bigarray.char Bigarray.c_layout 0
 
@@ -21,6 +29,8 @@ let create () =
     tail = Array.make 16 "";
     tail_size = 0;
     index = None;
+    lock = Mutex.create ();
+    cache = [||];
   }
 
 let of_buffers ~data ~ends =
@@ -32,7 +42,16 @@ let of_buffers ~data ~ends =
       invalid_arg "Dict.of_buffers: string ends are not increasing within the data";
     prev := e
   done;
-  { data; ends; base = n; tail = Array.make 16 ""; tail_size = 0; index = None }
+  {
+    data;
+    ends;
+    base = n;
+    tail = Array.make 16 "";
+    tail_size = 0;
+    index = None;
+    lock = Mutex.create ();
+    cache = [||];
+  }
 
 let size d = d.base + d.tail_size
 let base_size d = d.base
@@ -42,9 +61,17 @@ let stop d i = Int64.to_int (A.unsafe_get d.ends i)
 let get d code =
   if code < 0 || code >= size d then invalid_arg "Dict.get";
   if code >= d.base then d.tail.(code - d.base)
-  else
-    let s = start d code in
-    String.init (stop d code - s) (fun k -> A.unsafe_get d.data (s + k))
+  else begin
+    if Array.length d.cache = 0 then d.cache <- Array.make cache_size no_entry;
+    let slot = code land (cache_size - 1) in
+    match Array.unsafe_get d.cache slot with
+    | c, str when c = code -> str
+    | _ ->
+        let s = start d code in
+        let str = String.init (stop d code - s) (fun k -> A.unsafe_get d.data (s + k)) in
+        Array.unsafe_set d.cache slot (code, str);
+        str
+  end
 
 let index d =
   match d.index with
@@ -60,9 +87,10 @@ let index d =
       d.index <- Some h;
       h
 
-let find d s = Hashtbl.find_opt (index d) s
+let find d s = Mutex.protect d.lock (fun () -> Hashtbl.find_opt (index d) s)
 
 let add d s =
+  Mutex.protect d.lock @@ fun () ->
   let h = index d in
   match Hashtbl.find_opt h s with
   | Some code -> code

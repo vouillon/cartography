@@ -6,6 +6,10 @@ type any = Any : 'a t -> any
 val of_column : 'a Column.t -> 'a t
 (** All the rows of the column. *)
 
+val of_range : 'a Column.t -> pos:int -> len:int -> 'a t
+(** Rows [\[pos, pos + len)] of the column, without copying.
+    @raise Invalid_argument if they are not within the column. *)
+
 val of_batch : Batch.t -> 'a Column.t -> 'a t
 (** The selected rows of a column of the batch. *)
 

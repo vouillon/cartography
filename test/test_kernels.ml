@@ -71,6 +71,55 @@ let reference_delta =
       done;
       to_array b = expected)
 
+(* ---- Radix sort ---- *)
+
+(* Keys of [bits] significant bits: random, from a few values (many ties), or extreme. *)
+let gen_radix =
+  let open QCheck.Gen in
+  let* bits = oneof_weighted [ (1, return 0); (1, return 1); (3, int_range 2 63); (2, return 64) ] in
+  let mask = if bits = 64 then -1L else Int64.pred (Int64.shift_left 1L bits) in
+  let key =
+    oneof_weighted
+      [
+        (3, map (fun x -> Int64.logand x mask) int64);
+        (2, map (fun i -> Int64.logand (Int64.of_int i) mask) (int_range 0 5));
+        (1, oneof_list [ 0L; mask; Int64.logand Int64.min_int mask; Int64.logand Int64.max_int mask ]);
+      ]
+  in
+  let+ keys = array_size size key in
+  (bits, keys)
+
+let print_radix (bits, keys) =
+  Printf.sprintf "bits=%d [|%s|]" bits
+    (String.concat "; " (Array.to_list (Array.map Int64.to_string keys)))
+
+let radix_with (sort : B.int64s -> B.int32s -> B.int64s -> B.int32s -> len:int -> bits:int -> unit)
+    (bits, keys) =
+  let n = Array.length keys in
+  let k = of_array B.int64 keys and i = B.init B.int32 n Int32.of_int in
+  (* Scratch longer than needed, with garbage. *)
+  let tk = B.init B.int64 (n + 3) (fun _ -> 42L) and ti = B.init B.int32 (n + 3) (fun _ -> 7l) in
+  sort k i tk ti ~len:n ~bits;
+  (to_array k, to_array i)
+
+let radix_sort =
+  QCheck.Test.make ~name:"radix_sort: rust = reference" ~count:1000
+    (QCheck.make gen_radix ~print:print_radix)
+    (fun c -> radix_with Rust.radix_sort c = radix_with Ref.radix_sort c)
+
+(* The reference against a stable sort of (key, index) by unsigned key. *)
+let reference_radix =
+  QCheck.Test.make ~name:"radix_sort: reference = stable sort" ~count:1000
+    (QCheck.make gen_radix ~print:print_radix)
+    (fun ((_, keys) as c) ->
+      let expected =
+        Array.mapi (fun i k -> (k, Int32.of_int i)) keys
+        |> Array.to_list
+        |> List.stable_sort (fun (a, _) (b, _) -> Int64.unsigned_compare a b)
+      in
+      let k, i = radix_with Ref.radix_sort c in
+      Array.to_list (Array.map2 (fun a b -> (a, b)) k i) = expected)
+
 (* Fixed edge cases, independent of the generator's luck. *)
 let check name cond = if not cond then failwith ("edge case failed: " ^ name)
 
@@ -107,9 +156,14 @@ let edge_cases () =
     ; ("delta negative len", fun () -> Rust.delta_decode_int64 one64 ~pos:0 ~len:(-1))
     ; ("ref sum too long", fun () -> ignore (Ref.sum_int32 one ~pos:1 ~len:1))
     ];
+  (* Large enough for the Rust stub to release the runtime lock. *)
+  let n = 200_000 in
+  let keys = Array.init n (fun i -> Int64.of_int ((i * 7919) mod 1000)) in
+  check "radix sort, runtime lock released"
+    (radix_with Rust.radix_sort (10, keys) = radix_with Ref.radix_sort (10, keys));
   print_endline "edge cases: ok"
 
 let () =
   edge_cases ();
   QCheck_base_runner.run_tests_main
-    [ sum_int32; delta_decode_int64; reference_sum; reference_delta ]
+    [ sum_int32; delta_decode_int64; reference_sum; reference_delta; radix_sort; reference_radix ]

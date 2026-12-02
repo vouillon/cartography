@@ -1,0 +1,21 @@
+(** Lookup of rows by a unique integer key: the build side of a lookup join.
+
+    The keys are kept sorted (they usually already are: a check, no sort), with a radix
+    directory over their range: the range is cut into about as many buckets as there are
+    keys, and the directory gives the first key of each bucket. Dense keys (range close
+    to the count) make it a direct array, one key per bucket; sparse or clustered keys
+    cost a short search within a bucket. Memory: 12 bytes per key plus 4 per bucket. *)
+
+type t
+
+val build : ?unique:bool -> int Column.t -> t
+(** The index of the non-null values of the column, mapped to their rows.
+    @raise Invalid_argument
+      if a value appears twice and [unique] (the default) is true; when it is false, the
+      first row of each value is kept. *)
+
+val find : t -> int -> int
+(** The row holding the key, or [-1]. *)
+
+val length : t -> int
+val bytes : t -> int

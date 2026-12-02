@@ -14,11 +14,12 @@ type writer = {
   mutable rows : int;
   mutable groups : int;
   check : Order_check.t;
+  mutable pending : unit Engine_pool.Pool.promise list;
 }
 
-let new_builders dict columns =
+let new_builders ?capacity dict columns =
   Array.map
-    (fun (_, Type.Any ty) -> Column.Builder.Any (Column.Builder.create ~dict ty))
+    (fun (_, Type.Any ty) -> Column.Builder.Any (Column.Builder.create ?capacity ~dict ty))
     columns
 
 let create ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_group_size =
@@ -51,16 +52,29 @@ let create ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_group_size =
     groups = 0;
     check =
       Order_check.create ~table:name ~names:(Array.map fst columns) ~sorted_by ~unique;
+    pending = [];
   }
 
 let rows w = w.rows
 
+(* Pages are encoded and written by tasks of the domain pool, one per column, while rows
+   keep coming; a column file's pages are still written in order, as each flush first
+   waits for the previous one. *)
+let wait w =
+  let pending = w.pending in
+  w.pending <- [];
+  List.iter Engine_pool.Pool.await pending
+
 let flush w =
-  Array.iteri
-    (fun i (Column.Builder.Any b) ->
-      Column_file.add w.files.(i) (Column.Builder.finish b))
-    w.builders;
-  w.builders <- new_builders w.dict w.columns;
+  wait w;
+  w.pending <-
+    Array.to_list
+      (Array.mapi
+         (fun i (Column.Builder.Any b) ->
+           let c = Column.Builder.finish b in
+           Engine_pool.Pool.async (fun () -> Column_file.add w.files.(i) c))
+         w.builders);
+  w.builders <- new_builders ~capacity:(min w.row_group_size 65_536) w.dict w.columns;
   w.groups <- w.groups + 1
 
 let buffered w =
@@ -111,6 +125,7 @@ let add w (cols : Column.any array) =
 
 let finish w =
   if buffered w > 0 then flush w;
+  wait w;
   Array.iter Column_file.close w.files;
   let m =
     {
@@ -126,7 +141,9 @@ let finish w =
   Manifest.write w.dir m;
   m
 
-let abort w = Array.iter Column_file.abort w.files
+let abort w =
+  (try wait w with _ -> ());
+  Array.iter Column_file.abort w.files
 
 (* ---- Reading ---- *)
 

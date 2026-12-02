@@ -91,6 +91,7 @@ val chunked :
   chunk_rows:int ->
   read:(int -> int list -> Column.any array) ->
   ?zone:(int -> int -> zone) ->
+  ?scratch:string ->
   sorted_by:int list ->
   unique:int list list ->
   unit ->
@@ -143,6 +144,10 @@ val slice : t -> (int * int) list -> t
 
 val sorted_by : t -> int list
 (** Positions of the declared sort columns. *)
+
+val scratch : t -> string option
+(** Where queries reading this table may write temporary files ([?scratch] of
+    {!chunked}: the [.tmp/] directory of the table's database). *)
 
 val unique : t -> int list list
 (** Positions of the declared unique keys. *)

@@ -1,3 +1,11 @@
 (executable
  (name main)
+ (modules main)
  (libraries engine_buffer engine_kernels mtime mtime.clock unix))
+
+; Pipelines on PBF extracts (see the header of pipelines.ml):
+;   dune exec --build-dir _build-m4 ./bench/pipelines.exe -- run -label L data/*.pbf
+(executable
+ (name pipelines)
+ (modules pipelines settings)
+ (libraries engine engine_plan osm_base osm_routing osm_geometry spatial unix))

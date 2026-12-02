@@ -15,7 +15,9 @@
       before any data is read; nothing runs until the query is turned into a table or
       iterated.
     - The planner owns sort order: it knows which inputs are sorted or unique, sorts only
-      when needed and always joins by merge.
+      when needed, and joins by merge or by lookup (see {!Q.join}).
+    - Queries run within a memory budget, spilling to scratch files beyond it, and on
+      several domains (see {!Config}); results do not depend on either.
 
     Every error in a query (unknown or ambiguous column, type mismatch, ...) raises
     {!Query_error} with a message naming the column and listing the available ones. Errors
@@ -29,6 +31,41 @@ exception Query_error of string
 exception Storage_error of string
 (** A stored table or database is missing, truncated, corrupted, or does not match its
     declaration; or data written to a table does not satisfy its declared order. *)
+
+(** Execution settings, global to the process. *)
+module Config : sig
+  val set_memory_budget : int option -> unit
+  (** The memory budget, in bytes (default [None]: no limit). It bounds what the pipeline
+      breakers running at the same time (sort buffers, join build sides) hold in memory:
+      beyond it, sorts write sorted runs to scratch files and merge them, merge joins read
+      their right input back from scratch files, and lookup joins whose right input does
+      not fit are partitioned by key range. Results do not depend on the budget. Outside
+      the budget: batches flowing through streaming operators (a few per operator), the
+      result of {!Q.to_table}, string dictionaries, and the index of a lookup join's
+      partition (12 to 16 bytes per row). Scratch files go to the [.tmp/] directory of
+      the database of the first stored table a query reads (the system temporary
+      directory for in-memory tables), and are removed when the query ends.
+      @raise Invalid_argument if not positive. *)
+
+  val memory_budget : unit -> int option
+
+  val set_domains : int -> unit
+  (** Number of domains running queries (default 1). *)
+
+  val domains : unit -> int
+
+  val parse_size : string -> int option
+  (** ["512"], ["64k"], ["64M"], ["2G"] (powers of 1024). *)
+
+  (** On its first query, the engine sets the GC's [custom_major_ratio] to 200 (unless
+      [OCAMLRUNPARAM] sets [M]): column buffers are short-lived bigarrays, and with the
+      default ratio their memory makes the major GC run far more often than the OCaml
+      heap needs (measured: 14% fewer instructions, 30% fewer cycles, 14% more peak RSS
+      on the routing extraction of Luxembourg). *)
+
+  val scratch_peak : unit -> int
+  (** The largest peak of scratch files (bytes) of the queries run so far. *)
+end
 
 (** Logical types. *)
 module Type : sig
@@ -465,6 +502,7 @@ module Plan : sig
     | Project
     | Sort
     | Merge_join of join_kind
+    | Lookup_join of join_kind  (** Merge or lookup join (see {!Q.join}). *)
     | Group_by
     | Distinct
     | Window
@@ -555,7 +593,17 @@ module Q : sig
       pair refers to the left input, the right member to the right input. The output has
       the columns of both inputs; refer to a column present on both sides by its
       descriptor (the left one wins when only one side is aliased) or as
-      [col "alias.name"]. Null keys never match. *)
+      [col "alias.name"]. Null keys never match.
+
+      The planner joins by merge when both inputs are sorted on the keys. Otherwise, with
+      one [int] key pair and a right input known unique on its key (a declared key, a
+      [group_by] on it, ...), it joins by lookup: the right input is indexed on its key
+      and the left input streams through in its own order, which the output keeps (so
+      [way_nodes |> join ~on:[ Way_nodes.node, Nodes.id ] nodes] stays in [(way, seq)]
+      order); a right input too large for the memory budget is partitioned by key range.
+      Semi and anti joins on one [int] key take the lookup too (the right input need not
+      be unique). In the other cases, the inputs not sorted on the keys are sorted, then
+      merged. [Q.explain] shows the choice. *)
 
   val left_join : on:On.t -> t -> t -> t
   (** Same, and keeps the left rows without a match, with nulls on the right. *)

@@ -1,3 +1,12 @@
 (test
  (name test_engine)
- (libraries engine engine_core spatial qcheck-core qcheck-core.runner))
+ (modules test_engine reference)
+ (libraries engine engine_core engine_plan engine_exec spatial unix qcheck-core
+  qcheck-core.runner))
+
+; The executor's typed paths and kernels against their generic oracles.
+(test
+ (name test_exec)
+ (modules test_exec)
+ (libraries engine_buffer engine_core engine_plan engine_exec engine_kernels engine_pool qcheck-core
+  qcheck-core.runner))

@@ -4,7 +4,7 @@
     an optional selection vector. When present, the selection lists, in increasing order,
     the physical rows that are part of the batch; the other rows are to be ignored (a
     filter only computes a selection, it does not copy). Columns computed for a batch have
-    a value at every selected row; unselected rows are null. *)
+    a value at every selected row; values at unselected rows are unspecified. *)
 
 type t = {
   length : int;  (** Physical length of every column. *)

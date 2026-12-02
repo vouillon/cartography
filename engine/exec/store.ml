@@ -1,0 +1,199 @@
+module CF = Engine_storage.Column_file
+
+let columns_bytes (cols : Column.any array) =
+  Array.fold_left (fun n (Column.Any c) -> n + Column.bytes c) 0 cols
+
+let columns_length (cols : Column.any array) =
+  if Array.length cols = 0 then 0
+  else
+    let (Column.Any c) = cols.(0) in
+    Column.length c
+
+(* Chunks on disk: one column file per column, one page per chunk. Dictionaries stay
+   in memory, per chunk and column: strings are spilled as codes and read back with
+   the same dictionary, never recoded. *)
+type disk = {
+  dir : string;
+  mutable writers : CF.writer array option;
+  mutable files : CF.t array option;
+  mutable dicts : Dict.t option array list;  (** Per chunk, in reverse. *)
+  mutable dicts_arr : Dict.t option array array;
+  mutable lengths : int list;
+  mutable count : int;
+  mutable bytes : int;
+}
+
+type t = {
+  scratch : Scratch.t;
+  types : Type.any array;
+  mutable mem : Column.any array list;  (** In reverse. *)
+  mutable mem_bytes : int;
+  mutable disk : disk option;
+  mutable rows : int;
+  mutable closed : bool;
+}
+
+let create scratch types =
+  { scratch; types; mem = []; mem_bytes = 0; disk = None; rows = 0; closed = false }
+
+let length t = t.rows
+let spilled t = t.disk <> None
+
+let disk t =
+  match t.disk with
+  | Some d -> d
+  | None ->
+      let dir = Scratch.path t.scratch "run" in
+      Unix.mkdir dir 0o755;
+      let writers =
+        Array.mapi (fun j _ -> CF.create (Filename.concat dir (string_of_int j))) t.types
+      in
+      let d =
+        {
+          dir;
+          writers = Some writers;
+          files = None;
+          dicts = [];
+          dicts_arr = [||];
+          lengths = [];
+          count = 0;
+          bytes = 0;
+        }
+      in
+      t.disk <- Some d;
+      d
+
+let write_chunk t (cols : Column.any array) =
+  let d = disk t in
+  let ws = Option.get d.writers in
+  Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
+  d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+  d.lengths <- columns_length cols :: d.lengths;
+  d.count <- d.count + 1
+
+(* Moves the chunks held in memory to disk, freeing their reservation. *)
+let spill t =
+  List.iter (write_chunk t) (List.rev t.mem);
+  t.mem <- [];
+  Scratch.release t.scratch t.mem_bytes;
+  t.mem_bytes <- 0
+
+let add_columns t (cols : Column.any array) =
+  if t.closed then invalid_arg "Store.add: closed";
+  let n = columns_length cols in
+  if n > 0 then begin
+    let bytes = columns_bytes cols in
+    if not (Scratch.try_reserve t.scratch bytes) then begin
+      spill t;
+      Scratch.force t.scratch bytes
+    end;
+    t.mem <- cols :: t.mem;
+    t.mem_bytes <- t.mem_bytes + bytes;
+    t.rows <- t.rows + n
+  end
+
+let add t (b : Batch.t) = add_columns t (Keys.compact b).columns
+
+let add_to_disk t (cols : Column.any array) =
+  if t.closed then invalid_arg "Store.add_to_disk: closed";
+  let n = columns_length cols in
+  if n > 0 then begin
+    spill t;
+    write_chunk t cols;
+    t.rows <- t.rows + n
+  end
+
+let close t =
+  if not t.closed then begin
+    t.closed <- true;
+    match t.disk with
+    | None -> ()
+    | Some d ->
+        Option.iter (Array.iter CF.close) d.writers;
+        d.writers <- None;
+        let names = Array.mapi (fun j _ -> Filename.concat d.dir (string_of_int j)) t.types in
+        d.bytes <- Array.fold_left (fun n f -> n + (Unix.stat f).st_size) 0 names;
+        Scratch.account t.scratch d.bytes;
+        d.files <- Some (Array.map CF.open_ names);
+        d.dicts_arr <- Array.of_list (List.rev d.dicts)
+  end
+
+let chunk_lengths t =
+  close t;
+  let disk = match t.disk with None -> [] | Some d -> List.rev d.lengths in
+  Array.of_list (disk @ List.rev_map columns_length t.mem)
+
+let disk_chunks t = match t.disk with None -> 0 | Some d -> d.count
+let chunk_count t = disk_chunks t + List.length t.mem
+
+let no_dict = Dict.create ()
+
+let read_disk t d i =
+  let files = Option.get d.files in
+  Array.mapi
+    (fun j (Type.Any ty) ->
+      let dict =
+        match d.dicts_arr.(i).(j) with Some dict -> dict | None -> no_dict
+      in
+      Column.Any (CF.read files.(j) ty ~dict i))
+    t.types
+
+let chunks t =
+  close t;
+  let disk = match t.disk with None -> 0 | Some d -> d.count in
+  let mem = Array.of_list (List.rev t.mem) in
+  (disk, mem)
+
+let read t i =
+  let disk, mem = chunks t in
+  if i < disk then read_disk t (Option.get t.disk) i else mem.(i - disk)
+
+let iter t f =
+  let n = chunk_count t in
+  for i = 0 to n - 1 do
+    f (read t i)
+  done
+
+(* All the rows as one chunk. *)
+let to_columns t =
+  let n = chunk_count t in
+  if n = 1 then read t 0
+  else
+    let builders =
+      Array.map (fun (Type.Any ty) -> Column.Builder.Any (Column.Builder.create ~capacity:t.rows ty)) t.types
+    in
+    let first = ref true in
+    iter t (fun cols ->
+        if !first then begin
+          (* Builders take the first chunk's dictionaries, so that codes are copied. *)
+          first := false;
+          Array.iteri
+            (fun j (Column.Any c) ->
+              builders.(j) <-
+                Column.Builder.Any
+                  (Column.Builder.create ~capacity:t.rows ?dict:(Column.dict c) (Column.ty c)))
+            cols
+        end;
+        Array.iteri
+          (fun j (Column.Builder.Any b) ->
+            Column.Builder.append b (Column.cast (Column.Builder.ty b) cols.(j)) ~pos:0
+              ~len:(columns_length cols))
+          builders);
+    Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) builders
+
+let memory_bytes t = t.mem_bytes
+
+let free t =
+  Scratch.release t.scratch t.mem_bytes;
+  t.mem_bytes <- 0;
+  t.mem <- [];
+  t.closed <- true;
+  match t.disk with
+  | None -> ()
+  | Some d ->
+      Option.iter (Array.iter CF.abort) d.writers;
+      d.writers <- None;
+      d.files <- None;
+      Scratch.remove_tree d.dir;
+      Scratch.account t.scratch (-d.bytes);
+      t.disk <- None

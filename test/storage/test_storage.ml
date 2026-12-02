@@ -615,9 +615,41 @@ let unit name f =
       f ();
       true)
 
+(* Violations exactly at the boundary between two chunks given to a writer (the first
+   row of a chunk against the last row of the previous one), and within a chunk. *)
+let boundary_tests () =
+  let row i s = [ Value.Int i; Value.String s; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] in
+  let with_db f = with_dir (fun dir -> f (Db.create dir)) in
+  let rejected ?sorted_by ?unique chunks =
+    with_db (fun db ->
+        match write_rows ?sorted_by ?unique db "t" chunks with
+        | () -> false
+        | exception Storage_error _ -> not (Db.mem db "t"))
+  in
+  let accepted ?sorted_by ?unique chunks =
+    with_db (fun db ->
+        write_rows ?sorted_by ?unique db "t" chunks;
+        Db.mem db "t")
+  in
+  let check name ok = if not ok then failwith ("boundary check failed: " ^ name) in
+  check "order across chunks" (rejected ~sorted_by:[ T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 0 "a" ] ]);
+  check "order within a chunk" (rejected ~sorted_by:[ T.i ] [ [ row 2 "a"; row 1 "a" ] ]);
+  check "equal across chunks is sorted" (accepted ~sorted_by:[ T.i ] [ [ row 1 "a" ]; [ row 1 "a" ] ]);
+  check "unique (sorted) across chunks"
+    (rejected ~sorted_by:[ T.i ] ~unique:[ T.i ] [ [ row 1 "a" ]; [ row 1 "b" ] ]);
+  check "unique (unsorted) across chunks"
+    (rejected ~unique:[ T.i ] [ [ row 1 "a"; row 5 "a" ]; [ row 3 "b"; row 1 "b" ] ]);
+  check "unique with a sort prefix, across chunks"
+    (rejected ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 1 "a" ] ]);
+  check "unique with a sort prefix, new run"
+    (accepted ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 1 "b" ] ]);
+  check "unique with nulls"
+    (rejected ~unique:[ T.i ] [ [ row 1 "a"; [ Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ]; [ [ Value.Null; Value.String "x"; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ] ])
+
 let () =
   QCheck_base_runner.run_tests_main
     [
+      unit "db: order and keys checked across chunk boundaries" boundary_tests;
       codec_test;
       page_test;
       roundtrip_test;

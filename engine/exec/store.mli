@@ -1,0 +1,44 @@
+(** Buffered rows of a pipeline breaker, within the memory budget.
+
+    Batches are kept in memory (compacted, as chunks) while the budget allows; when a
+    reservation fails, the chunks held so far are written to a run in the query's
+    scratch space and their memory released. Reading gives back the same chunks in the
+    same order, wherever they are; strings keep their dictionaries (they are written as
+    codes, the dictionaries stay in memory). *)
+
+type t
+
+val create : Scratch.t -> Type.any array -> t
+(** A store for rows of these column types. *)
+
+val add : t -> Batch.t -> unit
+val add_columns : t -> Column.any array -> unit
+
+val add_to_disk : t -> Column.any array -> unit
+(** Appends a chunk directly to disk (for runs that are written once and read later). *)
+
+val length : t -> int
+(** Rows. *)
+
+val spilled : t -> bool
+val memory_bytes : t -> int
+
+val chunk_count : t -> int
+(** Chunks (after which nothing can be added). *)
+
+val chunk_lengths : t -> int array
+(** Rows of each chunk (after which nothing can be added). *)
+
+val read : t -> int -> Column.any array
+(** Chunk [i], in the order added (decoded from disk, or the one in memory). *)
+
+val iter : t -> (Column.any array -> unit) -> unit
+
+val to_columns : t -> Column.any array
+(** All the rows, as one chunk in memory (outside the budget). *)
+
+val free : t -> unit
+(** Releases the memory and removes the files. *)
+
+val columns_bytes : Column.any array -> int
+val columns_length : Column.any array -> int

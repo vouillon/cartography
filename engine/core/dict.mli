@@ -7,7 +7,9 @@
 
     A dictionary may start from a read-only base held in off-heap buffers (typically a
     memory-mapped file): its strings are then read in place, and the hash index used by
-    {!find} and {!add} is built on first use. Dictionaries are not thread-safe. *)
+    {!find} and {!add} is built on first use. {!find} and {!add} may be called from
+    several domains (they take a lock); {!get} and {!compare} read without locking, which
+    is safe for codes obtained before. *)
 
 type t
 type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t

@@ -1,0 +1,14 @@
+; M4: the pipelines give byte-identical tables whatever the memory budget and the
+; number of domains (on Monaco and Liechtenstein; prints SKIP without the data files).
+
+(test
+ (name test_out_of_core)
+ (libraries engine osm_base osm_routing osm_geometry spatial unix)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))

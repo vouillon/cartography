@@ -1,6 +1,7 @@
 (* The loader on generated PBF files: every base table holds exactly the
-   elements of the file (tags sorted by key within each element); an
-   unsorted file is rejected and leaves no table behind. *)
+   elements of the file (tags sorted by key within each element), whether the
+   file is sorted or not (then it takes the sort path); an unsorted file with
+   duplicate ids is rejected and leaves no table behind. *)
 
 open Engine
 module E = Pbf_encoder
@@ -192,7 +193,70 @@ let load_test =
 
 (* ---- Unsorted files ---- *)
 
-let unsorted_test () =
+(* The elements of a sorted file, in a random order (types interleaved), cut into
+   blocks: the loader takes the sort path, and the tables are those of the sorted file. *)
+let shuffled_test =
+  QCheck.Test.make ~name:"load: shuffled files give the tables of the sorted file" ~count:60
+    (QCheck.make
+       G.(
+         let* els = gen_elements in
+         let groups =
+           List.map (fun n -> E.Dense [ n ]) els.nodes
+           @ List.map (fun w -> E.Ways [ w ]) els.ways
+           @ List.map (fun r -> E.Relations [ r ]) els.relations
+         in
+         let* shuffled = shuffle_list groups in
+         let* cut = int_range 1 7 in
+         let* memory = oneof_list [ None; Some 1 ] in
+         return (els, shuffled, cut, memory))
+       ~print:(fun (e, _, cut, memory) ->
+         Printf.sprintf "%d nodes, %d ways, %d relations, cut %d, memory %s"
+           (List.length e.nodes) (List.length e.ways) (List.length e.relations) cut
+           (match memory with None -> "unlimited" | Some m -> string_of_int m)))
+    (fun (els, groups, cut, memory) ->
+      with_dir (fun dir ->
+          let file = dir ^ ".pbf" in
+          let rec chunks = function
+            | [] -> []
+            | l ->
+                List.filteri (fun i _ -> i < cut) l :: chunks (List.filteri (fun i _ -> i >= cut) l)
+          in
+          let blocks =
+            List.map
+              (fun gs ->
+                {
+                  E.granularity = 100;
+                  lat_offset = 0;
+                  lon_offset = 0;
+                  groups = gs;
+                  metadata = false;
+                  compression = E.Zlib;
+                })
+              (chunks groups)
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              Sys.remove file;
+              Config.set_memory_budget None)
+            (fun () ->
+              E.write_file file (E.encode_file blocks);
+              let db = Db.create dir in
+              Config.set_memory_budget memory;
+              ignore (Osm_base.load ~domains:2 db file : Osm_base.stats);
+              let db = Db.open_ dir in
+              List.for_all
+                (fun (name, rows) ->
+                  let actual = Table.to_rows (Db.table db name) in
+                  actual = rows
+                  || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name
+                       (show_rows rows) (show_rows actual))
+                (expected els)
+              && Db.tables db = List.sort compare (List.map fst (expected els))
+              && Sys.readdir (Filename.concat dir ".tmp") = [||]
+              && not (Sys.file_exists (Filename.concat dir "load-staging")))))
+
+(* Duplicate ids in an unsorted file: rejected, nothing left behind. *)
+let duplicates_test () =
   let node nid = { E.nid; lat = 0; lon = 0; ntags = [ ("k", "v") ] } in
   let block groups =
     {
@@ -206,17 +270,16 @@ let unsorted_test () =
   in
   let cases =
     [
-      ( "node after way",
+      ( "node twice, after a way",
         [
           block [ E.Dense [ node 1 ]; E.Ways [ { wid = 1; refs = []; wtags = [] } ] ];
-          block [ E.Dense [ node 2 ] ];
-        ],
-        "block 1: node 2 after way 1" );
-      ("decreasing ids", [ block [ E.Dense [ node 5; node 3 ] ] ], "node 3 after node 5");
+          block [ E.Dense [ node 1 ] ];
+        ] );
+      ("decreasing ids, then a duplicate", [ block [ E.Dense [ node 5; node 3; node 5 ] ] ]);
     ]
   in
   List.iter
-    (fun (name, blocks, fragment) ->
+    (fun (name, blocks) ->
       with_dir (fun dir ->
           let file = dir ^ ".pbf" in
           Fun.protect
@@ -225,7 +288,7 @@ let unsorted_test () =
               E.write_file file (E.encode_file blocks);
               let db = Db.create dir in
               match Osm_base.load db file with
-              | _ -> failwith (name ^ ": unsorted file loaded")
+              | _ -> failwith (name ^ ": file with duplicate ids loaded")
               | exception Osm_base.Load_error msg ->
                   let contains s sub =
                     let n = String.length sub in
@@ -234,7 +297,7 @@ let unsorted_test () =
                     in
                     go 0
                   in
-                  if not (contains msg fragment && contains msg "not sorted") then
+                  if not (contains msg "not sorted" && contains msg "unique") then
                     failwith (Printf.sprintf "%s: message %S" name msg);
                   if Db.tables db <> [] then failwith (name ^ ": tables left behind");
                   if Sys.readdir (Filename.concat dir ".tmp") <> [||] then
@@ -245,8 +308,9 @@ let () =
   QCheck_base_runner.run_tests_main
     [
       load_test;
-      QCheck.Test.make ~name:"load: unsorted files rejected, nothing written" ~count:1
-        QCheck.unit (fun () ->
-          unsorted_test ();
+      shuffled_test;
+      QCheck.Test.make ~name:"load: unsorted files with duplicate ids rejected, nothing written"
+        ~count:1 QCheck.unit (fun () ->
+          duplicates_test ();
           true);
     ]

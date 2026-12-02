@@ -30,6 +30,17 @@ let rec get : type a. a t -> int -> a =
       and hi = Int64.to_int (A.get offsets (i + 1)) in
       List.init (hi - lo) (fun k -> get values (lo + k))
 
+let rec bytes : type a. a t -> int =
+ fun c ->
+  let v = match c.validity with None -> 0 | Some _ -> c.length in
+  v
+  +
+  match c.data with
+  | Ints _ | Floats _ -> 8 * c.length
+  | Bools _ -> c.length
+  | Strings _ -> 4 * c.length
+  | Lists { values; _ } -> (8 * (c.length + 1)) + bytes values
+
 let get_opt c i = if is_null c i then None else Some (get c i)
 let value c i = if is_null c i then Value.Null else Value.of_typed c.ty (get c i)
 
@@ -155,22 +166,23 @@ module Builder = struct
 
   let initial = 16
 
-  let rec create : type a. ?dict:Dict.t -> a Type.t -> a t =
-   fun ?dict ty ->
+  let rec create : type a. ?capacity:int -> ?dict:Dict.t -> a Type.t -> a t =
+   fun ?(capacity = initial) ?dict ty ->
+    let capacity = max 1 capacity in
     let store : a store =
       match ty with
-      | Type.Int -> Ints { buf = B.create B.int64 initial }
-      | Type.Float -> Floats { buf = B.create B.float64 initial }
-      | Type.Bool -> Bools { buf = B.create B.uint8 initial }
+      | Type.Int -> Ints { buf = B.create B.int64 capacity }
+      | Type.Float -> Floats { buf = B.create B.float64 capacity }
+      | Type.Bool -> Bools { buf = B.create B.uint8 capacity }
       | Type.String ->
           let dict = match dict with Some d -> d | None -> Dict.create () in
-          Strings { codes = B.create B.int32 initial; dict }
+          Strings { codes = B.create B.int32 capacity; dict }
       | Type.List elt ->
-          let offsets = B.create B.int64 initial in
+          let offsets = B.create B.int64 (capacity + 1) in
           A.set offsets 0 0L;
           Lists { offsets; values = create ?dict elt }
     in
-    { ty; store; length = 0; validity = B.create B.uint8 initial; has_null = false }
+    { ty; store; length = 0; validity = B.create B.uint8 capacity; has_null = false }
 
   let ty b = b.ty
   let length b = b.length
@@ -227,8 +239,31 @@ module Builder = struct
     b.length <- n + 1
 
   (* [dst.{dpos + k} <- src.{spos + k}]: a loop for short ranges, where
-     creating sub-arrays for a blit costs more than the copy. *)
-  let copy src spos dst dpos len =
+     creating sub-arrays for a blit costs more than the copy. One function per
+     element kind: a loop polymorphic in the kind compiles to a C call and an
+     allocation per element. *)
+  let copy_i64 (src : B.int64s) spos (dst : B.int64s) dpos len =
+    if len < 32 then
+      for k = 0 to len - 1 do
+        A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
+      done
+    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+
+  let copy_f64 (src : B.float64s) spos (dst : B.float64s) dpos len =
+    if len < 32 then
+      for k = 0 to len - 1 do
+        A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
+      done
+    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+
+  let copy_u8 (src : B.uint8s) spos (dst : B.uint8s) dpos len =
+    if len < 32 then
+      for k = 0 to len - 1 do
+        A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
+      done
+    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+
+  let copy_i32 (src : B.int32s) spos (dst : B.int32s) dpos len =
     if len < 32 then
       for k = 0 to len - 1 do
         A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
@@ -248,17 +283,17 @@ module Builder = struct
           done
         else A.fill (A.sub b.validity n len) 1
     | Some v ->
-        copy v pos b.validity n len;
+        copy_u8 v pos b.validity n len;
         for k = 0 to len - 1 do
           if A.unsafe_get v (pos + k) = 0 then b.has_null <- true
         done);
     (match (b.store, c.data) with
     | Ints s, Ints src ->
         s.buf <- grow B.int64 s.buf (n + len);
-        copy src pos s.buf n len
+        copy_i64 src pos s.buf n len
     | Floats s, Floats src ->
         s.buf <- grow B.float64 s.buf (n + len);
-        copy src pos s.buf n len
+        copy_f64 src pos s.buf n len
     | Bools s, Bools src ->
         s.buf <- grow B.uint8 s.buf (n + len);
         for k = 0 to len - 1 do
@@ -266,7 +301,7 @@ module Builder = struct
         done
     | Strings s, Strings src ->
         s.codes <- grow B.int32 s.codes (n + len);
-        if s.dict == src.dict then copy src.codes pos s.codes n len
+        if s.dict == src.dict then copy_i32 src.codes pos s.codes n len
         else
           for k = 0 to len - 1 do
             let code =
@@ -289,7 +324,34 @@ module Builder = struct
         append s.values src.values ~pos:first ~len:(last - first));
     b.length <- n + len
 
-  let add_from b c i = append b c ~pos:i ~len:1
+  (* One row: the common case of gathers, without the range machinery of [append]. *)
+  let add_from : type a. a t -> a column -> int -> unit =
+   fun b c i ->
+    if i < 0 || i >= c.length then invalid_arg "Builder.add_from";
+    match (b.store, c.data) with
+    | Lists _, _ -> append b c ~pos:i ~len:1
+    | Strings s, Strings src when s.dict != src.dict -> append b c ~pos:i ~len:1
+    | _ ->
+        let valid =
+          match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0
+        in
+        reserve b ~valid;
+        let n = b.length in
+        (match (b.store, c.data) with
+        | Ints s, Ints src ->
+            s.buf <- grow B.int64 s.buf (n + 1);
+            A.unsafe_set s.buf n (A.unsafe_get src i)
+        | Floats s, Floats src ->
+            s.buf <- grow B.float64 s.buf (n + 1);
+            A.unsafe_set s.buf n (A.unsafe_get src i)
+        | Bools s, Bools src ->
+            s.buf <- grow B.uint8 s.buf (n + 1);
+            A.unsafe_set s.buf n (if A.unsafe_get src i <> 0 then 1 else 0)
+        | Strings s, Strings src ->
+            s.codes <- grow B.int32 s.codes (n + 1);
+            A.unsafe_set s.codes n (A.unsafe_get src.codes i)
+        | Lists _, _ -> assert false);
+        b.length <- n + 1
 
   let rec finish : type a. a t -> a column =
    fun b ->
@@ -308,10 +370,218 @@ module Builder = struct
     { ty = b.ty; length = len; data; validity }
 end
 
-let gather c rows =
-  let b = Builder.create ?dict:(dict c) c.ty in
-  Array.iter (fun i -> if i < 0 then Builder.add_null b else Builder.add_from b c i) rows;
-  Builder.finish b
+(* ---- Gather ---- *)
+
+(* Typed loops (see [Builder.copy_i64]); [-1] gives 0. *)
+let gather_i64 (src : B.int64s) (rows : int array) =
+  let n = Array.length rows in
+  let dst = B.create B.int64 n in
+  for k = 0 to n - 1 do
+    let i = Array.unsafe_get rows k in
+    if i >= 0 then A.unsafe_set dst k (A.unsafe_get src i) else A.unsafe_set dst k 0L
+  done;
+  dst
+
+let gather_f64 (src : B.float64s) (rows : int array) =
+  let n = Array.length rows in
+  let dst = B.create B.float64 n in
+  for k = 0 to n - 1 do
+    let i = Array.unsafe_get rows k in
+    if i >= 0 then A.unsafe_set dst k (A.unsafe_get src i) else A.unsafe_set dst k 0.
+  done;
+  dst
+
+let gather_u8 (src : B.uint8s) (rows : int array) =
+  let n = Array.length rows in
+  let dst = B.create B.uint8 n in
+  for k = 0 to n - 1 do
+    let i = Array.unsafe_get rows k in
+    A.unsafe_set dst k (if i >= 0 then A.unsafe_get src i else 0)
+  done;
+  dst
+
+let gather_i32 (src : B.int32s) (rows : int array) =
+  let n = Array.length rows in
+  let dst = B.create B.int32 n in
+  for k = 0 to n - 1 do
+    let i = Array.unsafe_get rows k in
+    if i >= 0 then A.unsafe_set dst k (A.unsafe_get src i) else A.unsafe_set dst k 0l
+  done;
+  dst
+
+let rec gather : type a. a t -> int array -> a t =
+ fun c rows ->
+  let n = Array.length rows in
+  let missing = ref false in
+  for k = 0 to n - 1 do
+    let i = Array.unsafe_get rows k in
+    if i < -1 || i >= c.length then invalid_arg "Column.gather: index out of bounds";
+    if i < 0 then missing := true
+  done;
+  let validity =
+    match c.validity with
+    | None when not !missing -> None
+    | None ->
+        let v = B.create B.uint8 n in
+        for k = 0 to n - 1 do
+          A.unsafe_set v k (if Array.unsafe_get rows k < 0 then 0 else 1)
+        done;
+        Some v
+    | Some v ->
+        let g = gather_u8 v rows in
+        let nulls = ref false in
+        for k = 0 to n - 1 do
+          if A.unsafe_get g k = 0 then nulls := true
+        done;
+        if !nulls then Some g else None
+  in
+  let data : a data =
+    match c.data with
+    | Ints src -> Ints (gather_i64 src rows)
+    | Floats src -> Floats (gather_f64 src rows)
+    | Bools src ->
+        let g = gather_u8 src rows in
+        for k = 0 to n - 1 do
+          if A.unsafe_get g k <> 0 then A.unsafe_set g k 1
+        done;
+        Bools g
+    | Strings { codes; dict } -> Strings { codes = gather_i32 codes rows; dict }
+    | Lists { offsets; values } ->
+        let off = B.create B.int64 (n + 1) in
+        A.unsafe_set off 0 0L;
+        let total = ref 0 in
+        for k = 0 to n - 1 do
+          let i = Array.unsafe_get rows k in
+          if i >= 0 then
+            total :=
+              !total
+              + Int64.to_int (A.unsafe_get offsets (i + 1))
+              - Int64.to_int (A.unsafe_get offsets i);
+          A.unsafe_set off (k + 1) (Int64.of_int !total)
+        done;
+        let elements = Array.make !total 0 in
+        let p = ref 0 in
+        for k = 0 to n - 1 do
+          let i = Array.unsafe_get rows k in
+          if i >= 0 then
+            for e = Int64.to_int (A.unsafe_get offsets i)
+                to Int64.to_int (A.unsafe_get offsets (i + 1)) - 1 do
+              Array.unsafe_set elements !p e;
+              incr p
+            done
+        done;
+        Lists { offsets = off; values = gather values elements }
+  in
+  { c with length = n; data; validity }
+
+(* Rows [offsets.(k)] of [chunks.(ids.(k))]: typed loops when every chunk has the same
+   representation (and dictionary), a builder otherwise. *)
+let gather_chunks (type a) (chunks : a t array) (ids : int array) (offsets : int array) : a t =
+  let n = Array.length ids in
+  if Array.length offsets <> n then invalid_arg "Column.gather_chunks";
+  for k = 0 to n - 1 do
+    let c = ids.(k) in
+    if c < 0 || c >= Array.length chunks || offsets.(k) < 0 || offsets.(k) >= chunks.(c).length then
+      invalid_arg "Column.gather_chunks: index out of bounds"
+  done;
+  if Array.length chunks = 1 then gather chunks.(0) offsets
+  else
+    let validity () =
+      if Array.for_all (fun c -> c.validity = None) chunks then None
+      else
+        Some
+          (B.init B.uint8 n (fun k ->
+               match chunks.(ids.(k)).validity with
+               | None -> 1
+               | Some v -> A.unsafe_get v offsets.(k)))
+    in
+    let same_dict =
+      match chunks.(0).data with
+      | Strings { dict; _ } ->
+          Array.for_all
+            (fun (c : string t) -> match c.data with Strings s -> s.dict == dict)
+            chunks
+      | _ -> false
+    in
+    match chunks.(0).data with
+    | Ints _ ->
+        let src = Array.map (fun (c : int t) -> match c.data with Ints x -> x) chunks in
+        let dst = B.create B.int64 n in
+        for k = 0 to n - 1 do
+          A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src ids.(k)) offsets.(k))
+        done;
+        { (chunks.(0)) with length = n; data = Ints dst; validity = validity () }
+    | Floats _ ->
+        let src = Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks in
+        let dst = B.create B.float64 n in
+        for k = 0 to n - 1 do
+          A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src ids.(k)) offsets.(k))
+        done;
+        { (chunks.(0)) with length = n; data = Floats dst; validity = validity () }
+    | Strings { dict; _ } when same_dict ->
+        let src = Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks in
+        let dst = B.create B.int32 n in
+        for k = 0 to n - 1 do
+          A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src ids.(k)) offsets.(k))
+        done;
+        { (chunks.(0)) with length = n; data = Strings { codes = dst; dict }; validity = validity () }
+    | _ ->
+        (* The chunks' dictionary if they share one; otherwise a fresh one, never adding
+           to a shared dictionary (this may run on several domains). *)
+        let d = dict chunks.(0) in
+        let shared = Array.for_all (fun c -> match (dict c, d) with Some a, Some b -> a == b | None, None -> true | _ -> false) chunks in
+        let b = Builder.create ~capacity:n ?dict:(if shared then d else None) chunks.(0).ty in
+        for k = 0 to n - 1 do
+          Builder.add_from b chunks.(ids.(k)) offsets.(k)
+        done;
+        Builder.finish b
+
+(* ---- Typed comparisons ---- *)
+
+let null_aware a b f =
+  match (a.validity, b.validity) with
+  | None, None -> f
+  | _ -> (
+      fun i j ->
+        match (is_null a i, is_null b j) with
+        | true, true -> 0
+        | true, false -> -1
+        | false, true -> 1
+        | false, false -> f i j)
+
+let comparator (type a) (a : a t) (b : a t) : int -> int -> int =
+  match (a.data, b.data) with
+  | Ints x, Ints y ->
+      null_aware a b (fun i j ->
+          Int.compare (Int64.to_int (A.get x i)) (Int64.to_int (A.get y j)))
+  | Floats x, Floats y -> null_aware a b (fun i j -> Float.compare (A.get x i) (A.get y j))
+  | Bools x, Bools y ->
+      null_aware a b (fun i j -> Bool.compare (A.get x i <> 0) (A.get y j <> 0))
+  | Strings x, Strings y ->
+      null_aware a b (fun i j ->
+          let cx = Int32.to_int (A.get x.codes i) and cy = Int32.to_int (A.get y.codes j) in
+          if x.dict == y.dict && cx = cy then 0 else Dict.compare x.dict cx y.dict cy)
+  | _ -> fun i j -> compare_at a i b j
+
+let equality (type a) (a : a t) (b : a t) : int -> int -> bool =
+  match (a.data, b.data) with
+  | Ints x, Ints y -> (
+      match (a.validity, b.validity) with
+      | None, None -> fun i j -> Int64.equal (A.get x i) (A.get y j)
+      | _ ->
+          fun i j ->
+            let ni = is_null a i and nj = is_null b j in
+            if ni || nj then ni && nj else Int64.equal (A.get x i) (A.get y j))
+  | Strings x, Strings y when x.dict == y.dict -> (
+      match (a.validity, b.validity) with
+      | None, None -> fun i j -> Int32.equal (A.get x.codes i) (A.get y.codes j)
+      | _ ->
+          fun i j ->
+            let ni = is_null a i and nj = is_null b j in
+            if ni || nj then ni && nj else Int32.equal (A.get x.codes i) (A.get y.codes j))
+  | _ ->
+      let c = comparator a b in
+      fun i j -> c i j = 0
 
 let with_dict d c =
   match dict c with

@@ -1,0 +1,186 @@
+(* External sort.
+
+   Batches are buffered (compacted) within the memory budget. When the budget is
+   exhausted, the buffer is sorted and written as a run to the scratch space; at the end,
+   the runs are merged with a loser tree. Without spilling, the buffer is sorted and
+   emitted directly. Sorting a buffer: its key columns are concatenated and sorted by
+   {!Permutation.sort} (radix for integer, boolean and string keys); the other columns
+   are gathered from the buffered chunks, a batch at a time. *)
+
+let concat (chunks : Column.any array array) j =
+  let (Column.Any c0) = chunks.(0).(j) in
+  let total = Array.fold_left (fun n cols -> n + Store.columns_length cols) 0 chunks in
+  (* The chunks' dictionary if they share one (never adding to a shared one: runs are
+     sorted on several domains). *)
+  let shared =
+    Array.for_all
+      (fun (cols : Column.any array) ->
+        match (cols.(j), Column.dict c0) with
+        | Column.Any c, Some d -> ( match Column.dict c with Some d' -> d == d' | None -> false)
+        | _, None -> true)
+      chunks
+  in
+  let dict = if shared then Column.dict c0 else None in
+  let b = Column.Builder.create ~capacity:total ?dict (Column.ty c0) in
+  Array.iter
+    (fun (cols : Column.any array) ->
+      let c = Column.cast (Column.ty c0) cols.(j) in
+      Column.Builder.append b c ~pos:0 ~len:(Column.length c))
+    chunks;
+  Column.Any (Column.Builder.finish b)
+
+(* The sort permutation of buffered chunks, as global row numbers. *)
+let permutation (chunks : Column.any array array) keys =
+  if Array.length chunks = 1 then Permutation.sort chunks.(0) keys
+  else
+    let key_columns = Array.of_list (List.map (concat chunks) keys) in
+    Permutation.sort key_columns (List.init (List.length keys) Fun.id)
+
+(* Emits the rows of [chunks] in [order], in batches of [batch_size]. *)
+let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Column.any array -> unit)
+    =
+  let starts =
+    let s = Array.make (Array.length chunks + 1) 0 in
+    Array.iteri (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols) chunks;
+    s
+  in
+  let chunk_of r =
+    let lo = ref 0 and hi = ref (Array.length chunks - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi + 1) / 2 in
+      if starts.(mid) <= r then lo := mid else hi := mid - 1
+    done;
+    !lo
+  in
+  let n = Array.length order in
+  let width = if Array.length chunks = 0 then 0 else Array.length chunks.(0) in
+  (* The chunks of an output batch, renumbered: [local.(c)] for chunk [c]. *)
+  let local = Array.make (Array.length chunks) (-1) in
+  let pos = ref 0 in
+  while !pos < n do
+    let len = min batch_size (n - !pos) in
+    let ids = Array.make len 0 and offsets = Array.make len 0 in
+    let used = ref [] and count = ref 0 in
+    for k = 0 to len - 1 do
+      let r = order.(!pos + k) in
+      let c = if Array.length chunks = 1 then 0 else chunk_of r in
+      if local.(c) < 0 then begin
+        local.(c) <- !count;
+        incr count;
+        used := c :: !used
+      end;
+      ids.(k) <- local.(c);
+      offsets.(k) <- r - starts.(c)
+    done;
+    let used = Array.of_list (List.rev !used) in
+    Array.iter (fun c -> local.(c) <- -1) used;
+    emit
+      (Array.init width (fun j ->
+           let (Column.Any c0) = chunks.(0).(j) in
+           let ty = Column.ty c0 in
+           Column.Any
+             (Column.gather_chunks
+                (Array.map (fun c -> Column.cast ty chunks.(c).(j)) used)
+                ids offsets)));
+    pos := !pos + len
+  done
+
+(* Runs whose last row is not after the next run's first row: their concatenation is
+   sorted (and stable), no merge needed. *)
+let in_sequence keys (runs : Store.t array) =
+  let ok = ref true in
+  for i = 0 to Array.length runs - 2 do
+    if !ok then begin
+      let a = runs.(i) and b = runs.(i + 1) in
+      let last = Store.read a (Store.chunk_count a - 1) and first = Store.read b 0 in
+      if Merge.compare_rows keys last (Store.columns_length last - 1) first 0 > 0 then ok := false
+    end
+  done;
+  !ok
+
+let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
+  let chunks = ref [] and bytes = ref 0 in
+  (* Runs being written (in order), and runs written (in reverse order). *)
+  let pending = Queue.create () and written = ref [] in
+  let buffered () = Array.of_list (List.rev !chunks) in
+  let release () =
+    Scratch.release scratch !bytes;
+    bytes := 0;
+    chunks := []
+  in
+  let await_oldest () = written := Engine_pool.Pool.await (Queue.pop pending) :: !written in
+  (* Runs are sorted and written by tasks of the domain pool while the next one fills;
+     each keeps its memory reserved until written. At most one run per domain is in
+     flight, so that the memory held stays within a few runs. *)
+  let write_run () =
+    let cs = buffered () and reserved = !bytes in
+    bytes := 0;
+    chunks := [];
+    let task =
+      Engine_pool.Pool.async (fun () ->
+          let run = Store.create scratch types in
+          Fun.protect
+            ~finally:(fun () -> Scratch.release scratch reserved)
+            (fun () ->
+              emit_sorted ~batch_size cs (permutation cs keys) (Store.add_to_disk run);
+              ignore (Store.chunk_count run : int);
+              run))
+    in
+    (* If the query fails, the task is waited for before the scratch space goes. *)
+    Scratch.on_cleanup scratch (fun () -> Store.free (Engine_pool.Pool.await task));
+    Queue.push task pending;
+    while Queue.length pending >= Engine_pool.Pool.domains () do
+      await_oldest ()
+    done
+  in
+  let push (b : Batch.t) =
+    let cols = (Keys.compact b).columns in
+    if Store.columns_length cols > 0 then begin
+      let n = Store.columns_bytes cols in
+      if not (Scratch.try_reserve scratch n) then begin
+        if !chunks <> [] then write_run ();
+        Scratch.force scratch n
+      end;
+      chunks := cols :: !chunks;
+      bytes := !bytes + n
+    end
+  in
+  let finish () =
+    let to_sink cols =
+      sink.push { Batch.length = Store.columns_length cols; columns = cols; selection = None }
+    in
+    if Queue.is_empty pending && !written = [] then begin
+      if !chunks <> [] then begin
+        let cs = buffered () in
+        Fun.protect ~finally:release (fun () ->
+            emit_sorted ~batch_size cs (permutation cs keys) to_sink)
+      end
+    end
+    else begin
+      if !chunks <> [] then write_run ();
+      while not (Queue.is_empty pending) do
+        await_oldest ()
+      done;
+      let runs = Array.of_list (List.rev !written) in
+      Fun.protect
+        ~finally:(fun () -> Array.iter Store.free runs)
+        (fun () ->
+          if in_sequence keys runs then Array.iter (fun r -> Store.iter r to_sink) runs
+          else
+            let sources =
+              Array.map
+                (fun r ->
+                  let i = ref 0 in
+                  Merge.source (fun () ->
+                      if !i < Store.chunk_count r then begin
+                        incr i;
+                        Some (Store.read r (!i - 1))
+                      end
+                      else None))
+                runs
+            in
+            Merge.merge ~batch_size ~keys types sources sink.push)
+    end;
+    sink.finish ()
+  in
+  { Sink.push; finish }

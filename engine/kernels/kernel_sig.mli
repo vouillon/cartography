@@ -12,4 +12,18 @@ module type S = sig
   (** In-place inclusive prefix sum, i.e. delta decoding with the first
       element as base: element [i] becomes the sum of elements [pos..i].
       Arithmetic wraps modulo 2{^64}. *)
+
+  val radix_sort :
+    Engine_buffer.int64s ->
+    Engine_buffer.int32s ->
+    Engine_buffer.int64s ->
+    Engine_buffer.int32s ->
+    len:int ->
+    bits:int ->
+    unit
+  (** [radix_sort keys idx tmp_keys tmp_idx ~len ~bits] sorts the first [len] pairs
+      [(keys.{i}, idx.{i})] by key, the key read as an unsigned 64-bit integer, of which
+      only the low [bits] bits (0 to 64) may be non-zero. The sort is stable: pairs with
+      equal keys keep their order. The result is in [keys] and [idx]; [tmp_keys] and
+      [tmp_idx], of at least [len] elements, are scratch space. *)
 end

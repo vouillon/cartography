@@ -150,6 +150,7 @@ let table ?def db name =
     | _ -> Table.Unknown
   in
   Table.chunked def ~length:m.rows ~chunk_rows:m.row_group_size ~read ~zone
+    ~scratch:(Filename.concat db.path ".tmp")
     ~sorted_by:(List.map declared_position m.sorted_by)
     ~unique:(List.map (List.map declared_position) m.unique)
     ()

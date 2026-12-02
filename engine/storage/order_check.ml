@@ -1,3 +1,12 @@
+(* Keys of the rest columns, when they are all ints and the row has no null: hashed as
+   ints rather than as values (see [int_rest]). *)
+module Ints_tbl = Hashtbl.Make (struct
+  type t = int array
+
+  let equal (a : t) b = a = b
+  let hash (a : t) = Array.fold_left (fun h x -> (h * 1_000_003) lxor x) 17 a land max_int
+end)
+
 let fail = Storage_error.fail
 
 type key_check = {
@@ -5,6 +14,7 @@ type key_check = {
   prefix : int list;  (** Sort columns grouping the rows; the run is checked as a unit. *)
   rest : int list;  (** Key columns outside the prefix. *)
   seen : (Value.t list, int) Hashtbl.t;  (** Rest values in the current run -> row. *)
+  ints : int Ints_tbl.t;  (** The same, for chunks whose rest columns are ints without nulls. *)
 }
 
 type t = {
@@ -30,20 +40,11 @@ let create ~table ~names ~sorted_by ~unique =
           prefix;
           rest = List.filter (fun k -> not (List.mem k prefix)) key;
           seen = Hashtbl.create 16;
+          ints = Ints_tbl.create 16;
         })
       unique
   in
   { table; names; sorted_by; keys; previous = None; row = 0 }
-
-let compare_on positions (a : Column.any array) i (b : Column.any array) j =
-  let rec go = function
-    | [] -> 0
-    | k :: ks ->
-        let (Column.Any x) = a.(k) in
-        let c = Column.compare_at x i (Column.cast (Column.ty x) b.(k)) j in
-        if c <> 0 then c else go ks
-  in
-  go positions
 
 let names t ks = String.concat ", " (List.map (fun k -> t.names.(k)) ks)
 
@@ -68,6 +69,54 @@ let duplicate t kc cols i other row =
   fail "table %s is declared unique on (%s), but rows %d and %d are both %s" t.table
     (names t kc.key) other row (show t cols kc.key i)
 
+(* Typed comparisons between rows of two chunks, built once per chunk. *)
+let comparator positions (a : Column.any array) (b : Column.any array) =
+  let cmps =
+    List.map
+      (fun k ->
+        let (Column.Any x) = a.(k) in
+        Column.comparator x (Column.cast (Column.ty x) b.(k)))
+      positions
+  in
+  fun i j ->
+    let rec go = function
+      | [] -> 0
+      | c :: cs ->
+          let r = c i j in
+          if r <> 0 then r else go cs
+    in
+    go cmps
+
+module Ints = Ints_tbl
+
+(* For rest columns that are all ints: the key of a row as ints, or [None] if one is
+   null (rows with nulls use the value table: a row with a null can only be equal to
+   another with a null in the same column). *)
+let int_rest (cols : Column.any array) rest =
+  let columns =
+    List.map
+      (fun k ->
+        match cols.(k) with
+        | Column.Any c -> (
+            match Column.data c with Column.Ints x -> Some (x, Column.validity c) | _ -> None))
+      rest
+  in
+  if List.for_all Option.is_some columns then
+    let xs = Array.of_list (List.map Option.get columns) in
+    Some
+      (fun i ->
+        if
+          Array.exists
+            (fun (_, v) -> match v with Some v -> Bigarray.Array1.get v i = 0 | None -> false)
+            xs
+        then None
+        else
+          Some
+            (Array.map
+               (fun ((x : Engine_buffer.int64s), _) -> Int64.to_int (Bigarray.Array1.get x i))
+               xs))
+  else None
+
 let add t (cols : Column.any array) =
   let n =
     if Array.length cols = 0 then 0
@@ -75,30 +124,60 @@ let add t (cols : Column.any array) =
       let (Column.Any c) = cols.(0) in
       Column.length c
   in
-  for i = 0 to n - 1 do
-    let row = t.row + i in
-    (match t.previous with
-    | None -> ()
-    | Some (pc, pi) ->
-        if t.sorted_by <> [] && compare_on t.sorted_by pc pi cols i > 0 then
-          fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-            t.table (names t t.sorted_by) row (show t cols t.sorted_by i) (row - 1)
-            (show t pc t.sorted_by pi);
-        List.iter
-          (fun kc ->
-            if compare_on kc.prefix pc pi cols i <> 0 then
-              begin if kc.rest <> [] then Hashtbl.reset kc.seen
+  if n > 0 then begin
+    (* Comparisons with the previous row: within the chunk, or the last of the previous
+       chunk for the first row. *)
+    let within_sorted = comparator t.sorted_by cols cols in
+    let across_sorted =
+      match t.previous with Some (pc, _) -> comparator t.sorted_by pc cols | None -> fun _ _ -> 0
+    in
+    let prefixes =
+      List.map
+        (fun kc ->
+          ( comparator kc.prefix cols cols,
+            (match t.previous with
+            | Some (pc, _) -> comparator kc.prefix pc cols
+            | None -> fun _ _ -> 0),
+            if kc.rest = [] then None else int_rest cols kc.rest ))
+        t.keys
+    in
+    for i = 0 to n - 1 do
+      let row = t.row + i in
+      let previous = if i > 0 then Some (cols, i - 1) else t.previous in
+      (match previous with
+      | None -> ()
+      | Some (pc, pi) ->
+          let c = if i > 0 then within_sorted (i - 1) i else across_sorted pi i in
+          if t.sorted_by <> [] && c > 0 then
+            fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+              t.table (names t t.sorted_by) row (show t cols t.sorted_by i) (row - 1)
+              (show t pc t.sorted_by pi);
+          List.iter2
+            (fun kc (within, across, _) ->
+              let same = (if i > 0 then within (i - 1) i else across pi i) = 0 in
+              if not same then begin
+                if kc.rest <> [] then begin
+                  Hashtbl.reset kc.seen;
+                  Ints.reset kc.ints
+                end
               end
-            else if kc.rest = [] then duplicate t kc cols i (row - 1) row)
-          t.keys);
-    List.iter
-      (fun kc ->
-        if kc.rest <> [] then
-          let v = values cols kc.rest i in
-          match Hashtbl.find_opt kc.seen v with
-          | Some other -> duplicate t kc cols i other row
-          | None -> Hashtbl.add kc.seen v row)
-      t.keys;
-    t.previous <- Some (cols, i)
-  done;
-  t.row <- t.row + n
+              else if kc.rest = [] then duplicate t kc cols i (row - 1) row)
+            t.keys prefixes);
+      List.iter2
+        (fun kc (_, _, ints) ->
+          if kc.rest <> [] then
+            match Option.bind ints (fun key -> key i) with
+            | Some v -> (
+                match Ints.find_opt kc.ints v with
+                | Some other -> duplicate t kc cols i other row
+                | None -> Ints.add kc.ints v row)
+            | None -> (
+                let v = values cols kc.rest i in
+                match Hashtbl.find_opt kc.seen v with
+                | Some other -> duplicate t kc cols i other row
+                | None -> Hashtbl.add kc.seen v row))
+        t.keys prefixes
+    done;
+    t.previous <- Some (cols, n - 1);
+    t.row <- t.row + n
+  end

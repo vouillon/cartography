@@ -41,7 +41,8 @@ include module type of Tables
 (** {1 Loading} *)
 
 exception Load_error of string
-(** The PBF file cannot be loaded as it is (it is not sorted). *)
+(** The PBF file cannot be loaded: it is not sorted and two elements of a type have the
+    same id (or two members of a relation the same position). *)
 
 type stats = Load.stats = {
   header : Osm_pbf.Header.t;
@@ -62,7 +63,12 @@ val load : ?domains:int -> Db.t -> string -> stats
     {!Osm_pbf.Reader.iter}) and writes the eight tables, replacing them if they exist.
     Each table is written atomically; they are committed together at the end.
 
-    The file must be sorted by type then id (the [Sort.Type_then_ID] convention, which is
-    verified, whether the header announces it or not).
-    @raise Load_error if it is not.
+    A file sorted by type then id (the [Sort.Type_then_ID] convention, verified whether
+    the header announces it or not) is written in one pass. A file that is not sorted is
+    read again from the start into staged tables ([load-staging/...], dropped
+    afterwards), from which the base tables are written sorted by the engine (an external
+    sort within {!Engine.Config.set_memory_budget}); the result is the same as for the
+    sorted file, except for the codes of the database dictionary, given in order of
+    appearance.
+    @raise Load_error if an unsorted file has two elements of a type with the same id.
     @raise Osm_pbf.Wire.Malformed if it is not a valid PBF file. *)

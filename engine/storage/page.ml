@@ -74,7 +74,7 @@ let encode_plain w x ~pos ~len =
   A.blit (A.sub x pos len) (A.sub (Words.buffer w) dst len)
 
 (* Runs of equal values: (values, lengths). *)
-let runs_of x ~pos ~len =
+let runs_of (x : B.int64s) ~pos ~len =
   let r = ref 0 in
   for i = pos to pos + len - 1 do
     if i = pos || A.unsafe_get x i <> A.unsafe_get x (i - 1) then incr r

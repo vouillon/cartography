@@ -1,0 +1,475 @@
+module A = Bigarray.Array1
+module B = Engine_buffer
+
+(* Growable int arrays, for the row pairs of a join. *)
+module Ivec = struct
+  type t = { mutable a : int array; mutable n : int }
+
+  let create () = { a = Array.make 256 0; n = 0 }
+
+  let push v x =
+    if v.n = Array.length v.a then begin
+      let a = Array.make (2 * v.n) 0 in
+      Array.blit v.a 0 a 0 v.n;
+      v.a <- a
+    end;
+    Array.unsafe_set v.a v.n x;
+    v.n <- v.n + 1
+
+  let sub v pos len = Array.sub v.a pos len
+end
+
+let gather_all (cols : Column.any array) rows =
+  Array.map (fun (Column.Any c) -> Column.Any (Column.gather c rows)) cols
+
+let selection_of (v : Ivec.t) =
+  let s = B.create B.int32 v.n in
+  for k = 0 to v.n - 1 do
+    A.unsafe_set s k (Int32.of_int (Array.unsafe_get v.a k))
+  done;
+  s
+
+(* Semi and anti joins keep left rows: a selection on the left batch. *)
+let push_selection (sink : Sink.t) (b : Batch.t) (keep : Ivec.t) =
+  if keep.n > 0 then
+    if keep.n = b.length then sink.push { b with selection = None }
+    else sink.push { b with selection = Some (selection_of keep) }
+
+let null_key (b : Batch.t) keys =
+  let nullable =
+    List.filter_map
+      (fun k ->
+        let (Column.Any c) = b.columns.(k) in
+        if Column.validity c = None then None else Some (Column.Any c))
+      keys
+  in
+  match nullable with
+  | [] -> fun _ -> false
+  | cs -> fun i -> List.exists (fun (Column.Any c) -> Column.is_null c i) cs
+
+let length (cols : Column.any array) =
+  if Array.length cols = 0 then 0
+  else
+    let (Column.Any c) = cols.(0) in
+    Column.length c
+
+(* ---- Merge join ---- *)
+
+(* The right input: one chunk in memory, or the chunks of a store read on demand, the
+   current ones cached (the merge only moves forward). *)
+type right = {
+  rows : int;
+  starts : int array;  (** [chunks + 1] first rows. *)
+  get : int -> Column.any array;  (** Chunk [c]. *)
+  drop_before : int -> unit;  (** Chunks before [c] are no longer needed. *)
+}
+
+let right_of_columns cols =
+  let n = length cols in
+  { rows = n; starts = [| 0; n |]; get = (fun _ -> cols); drop_before = ignore }
+
+let right_of_store store =
+  let lengths = Store.chunk_lengths store in
+  let starts = Array.make (Array.length lengths + 1) 0 in
+  Array.iteri (fun i l -> starts.(i + 1) <- starts.(i) + l) lengths;
+  let cache = Hashtbl.create 4 in
+  {
+    rows = starts.(Array.length lengths);
+    starts;
+    get =
+      (fun c ->
+        match Hashtbl.find_opt cache c with
+        | Some cols -> cols
+        | None ->
+            let cols = Store.read store c in
+            Hashtbl.replace cache c cols;
+            cols);
+    drop_before =
+      (fun c ->
+        Hashtbl.filter_map_inplace (fun c' cols -> if c' < c then None else Some cols) cache);
+  }
+
+let chunk_of (r : right) j =
+  let lo = ref 0 and hi = ref (Array.length r.starts - 2) in
+  while !lo < !hi do
+    let mid = (!lo + !hi + 1) / 2 in
+    if r.starts.(mid) <= j then lo := mid else hi := mid - 1
+  done;
+  !lo
+
+(* Right rows, [-1] giving nulls, as columns. *)
+let gather_right (r : right) (types : Type.any array) (rows : int array) =
+  if Array.length r.starts = 2 then gather_all (r.get 0) rows
+  else
+    Array.mapi
+      (fun j (Type.Any ty) ->
+        let b = Column.Builder.create ~capacity:(Array.length rows) ty in
+        let b =
+          (* Builders take the dictionary of the first chunk, so that codes are copied. *)
+          if r.rows = 0 then b
+          else
+            let (Column.Any c) = (r.get (chunk_of r (max 0 rows.(0)))).(j) in
+            Column.Builder.create ~capacity:(Array.length rows) ?dict:(Column.dict c) ty
+        in
+        Array.iter
+          (fun row ->
+            if row < 0 then Column.Builder.add_null b
+            else
+              let c = chunk_of r row in
+              Column.Builder.add_from b (Column.cast ty (r.get c).(j)) (row - r.starts.(c)))
+          rows;
+        Column.Any (Column.Builder.finish b))
+      types
+
+let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any array) (right : right)
+    (sink : Sink.t) =
+  let m = right.rows in
+  (* Left rows come in key order, so the start of the matching run of right rows only
+     moves forward. The last run is cached for duplicate left keys. *)
+  let lo = ref 0 and run_start = ref (-1) and run_stop = ref (-1) in
+  let push (b : Batch.t) =
+    (* One comparator per right chunk met in this batch; the right rows compared are
+       mostly in the chunk of the previous comparison. *)
+    let single = Array.length right.starts = 2 in
+    let comparators = Hashtbl.create 2 in
+    let comparator c =
+      match Hashtbl.find_opt comparators c with
+      | Some f -> f
+      | None ->
+          let f = Keys.compare_pairs b.columns left_keys (right.get c) right_keys in
+          Hashtbl.replace comparators c f;
+          f
+    in
+    (* Only called on right rows that exist ([j < m]). *)
+    let last_chunk = ref (-1) and last_cmp = ref (fun _ _ -> 0) in
+    let cmp i j =
+      let c = !last_chunk in
+      if c < 0 || ((not single) && (j < right.starts.(c) || j >= right.starts.(c + 1))) then begin
+        let c = if single then 0 else chunk_of right j in
+        last_chunk := c;
+        last_cmp := comparator c
+      end;
+      !last_cmp i (j - right.starts.(!last_chunk))
+    in
+    let null = null_key b left_keys in
+    let matches i =
+      if null i then (0, 0)
+      else begin
+        while !lo < m && cmp i !lo > 0 do
+          incr lo
+        done;
+        if !run_start = !lo && !run_stop > !run_start && cmp i !run_start = 0 then
+          (!run_start, !run_stop)
+        else begin
+          let hi = ref !lo in
+          while !hi < m && cmp i !hi = 0 do
+            incr hi
+          done;
+          run_start := !lo;
+          run_stop := !hi;
+          (!lo, !hi)
+        end
+      end
+    in
+    (match kind with
+    | Logical.Semi | Logical.Anti ->
+        let keep = Ivec.create () in
+        let semi = kind = Logical.Semi in
+        Batch.iter_rows b (fun i ->
+            let lo, hi = matches i in
+            if hi > lo = semi then Ivec.push keep i);
+        push_selection sink b keep
+    | Logical.Inner | Logical.Left ->
+        let lrows = Ivec.create () and rrows = Ivec.create () in
+        let left = kind = Logical.Left in
+        Batch.iter_rows b (fun i ->
+            let lo, hi = matches i in
+            if hi > lo then
+              for j = lo to hi - 1 do
+                Ivec.push lrows i;
+                Ivec.push rrows j
+              done
+            else if left then begin
+              Ivec.push lrows i;
+              Ivec.push rrows (-1)
+            end);
+        let n = lrows.n in
+        let pos = ref 0 in
+        while !pos < n do
+          let len = min batch_size (n - !pos) in
+          let l = Ivec.sub lrows !pos len and r = Ivec.sub rrows !pos len in
+          sink.push
+            {
+              length = len;
+              columns = Array.append (gather_all b.columns l) (gather_right right right_types r);
+              selection = None;
+            };
+          pos := !pos + len
+        done);
+    if m > 0 then right.drop_before (chunk_of right (min !lo (m - 1)))
+  in
+  { sink with push }
+
+(* ---- Lookup join ----
+
+   The right side is unique on one int key: each left row has at most one match, found
+   in a {!Key_index}. The output follows the left rows, in their order. *)
+
+let lookup_join kind left_key right_key (right : Column.any array) (sink : Sink.t) =
+  let unique = match kind with Logical.Inner | Logical.Left -> true | _ -> false in
+  let index = Key_index.build ~unique (Column.cast Type.Int right.(right_key)) in
+  let push (b : Batch.t) =
+    let key = Column.cast Type.Int b.columns.(left_key) in
+    let x = match Column.data key with Column.Ints x -> x in
+    let null = Column.validity key <> None in
+    let find i =
+      if null && Column.is_null key i then -1
+      else Key_index.find index (Int64.to_int (A.unsafe_get x i))
+    in
+    match kind with
+    | Logical.Semi | Logical.Anti ->
+        let keep = Ivec.create () in
+        let semi = kind = Logical.Semi in
+        Batch.iter_rows b (fun i -> if find i >= 0 = semi then Ivec.push keep i);
+        push_selection sink b keep
+    | Logical.Left when b.selection = None ->
+        (* Every left row, in place: only the right side is gathered. *)
+        let r = Array.init b.length find in
+        sink.push { b with columns = Array.append b.columns (gather_all right r) }
+    | Logical.Inner | Logical.Left ->
+        let lrows = Ivec.create () and rrows = Ivec.create () in
+        let left = kind = Logical.Left in
+        Batch.iter_rows b (fun i ->
+            let r = find i in
+            if r >= 0 || left then begin
+              Ivec.push lrows i;
+              Ivec.push rrows r
+            end);
+        if lrows.n > 0 then
+          sink.push
+            {
+              length = lrows.n;
+              columns =
+                Array.append
+                  (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
+                  (gather_all right (Ivec.sub rrows 0 rrows.n));
+              selection = None;
+            }
+  in
+  { sink with push }
+
+(* ---- Partitioned lookup join ----
+
+   When the right side does not fit in the memory budget (its store spilled): it is
+   sorted by its key (unless it already is), and cut into ranges of keys whose rows fit
+   in half the budget. Left rows are numbered (a sequence column), routed to the
+   partition of their key, and spilled there in their order. Each partition is then
+   joined in memory, its output spilled; the outputs, each in sequence order, are merged
+   on the sequence number, which restores the order of the left input (Strategy B of
+   the design note, with a loser tree). *)
+
+(* Rows of the chunks, as one chunk. *)
+let concat_chunks (types : Type.any array) (chunks : Column.any array list) =
+  match chunks with
+  | [ c ] -> c
+  | _ ->
+      let chunks = Array.of_list chunks in
+      Array.mapi
+        (fun j (Type.Any ty) ->
+          (* The chunks' dictionary if they share one (never adding to a shared one:
+             this runs on several domains). *)
+          let dicts = Array.map (fun (cols : Column.any array) -> match cols.(j) with Column.Any c -> Column.dict c) chunks in
+          let dict =
+            if Array.length dicts > 0 && Array.for_all (fun d -> match (d, dicts.(0)) with Some a, Some b -> a == b | _ -> false) dicts
+            then dicts.(0)
+            else None
+          in
+          let total = Array.fold_left (fun n c -> n + Store.columns_length c) 0 chunks in
+          let b = Column.Builder.create ~capacity:total ?dict ty in
+          Array.iter
+            (fun (cols : Column.any array) ->
+              let c = Column.cast ty cols.(j) in
+              Column.Builder.append b c ~pos:0 ~len:(Column.length c))
+            chunks;
+          Column.Any (Column.Builder.finish b))
+        types
+
+let int_column (cols : Column.any array) k = Column.cast Type.Int cols.(k)
+
+(* The first and last keys of a chunk ([min_int] for null: nulls sort first). *)
+let key_range (cols : Column.any array) key =
+  let c = int_column cols key in
+  let n = Column.length c in
+  let at i = if Column.is_null c i then min_int else Column.get c i in
+  (at 0, at (n - 1))
+
+let sorted_by_key store key =
+  let ok = ref true and prev = ref min_int in
+  Store.iter store (fun cols ->
+      let c = int_column cols key in
+      for i = 0 to Column.length c - 1 do
+        let v = if Column.is_null c i then min_int else Column.get c i in
+        if v < !prev then ok := false;
+        prev := v
+      done);
+  !ok
+
+let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
+    (left_types : Type.any array) (right_types : Type.any array) (build : Store.t)
+    (sink : Sink.t) =
+  (* The build side in key order. *)
+  let build =
+    if sorted_by_key build right_key then build
+    else begin
+      let sorted = Store.create scratch right_types in
+      let s =
+        Sort_op.sort ~batch_size ~scratch ~keys:[ right_key ] right_types
+          { push = Store.add sorted; finish = ignore }
+      in
+      Store.iter build (fun cols ->
+          s.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
+      s.finish ();
+      Store.free build;
+      sorted
+    end
+  in
+  (* Partitions: consecutive chunks of at most [budget / 2] bytes, cut where the key
+     increases strictly, so that each key is in one partition. *)
+  let chunks = Store.chunk_count build in
+  let firsts = Array.make chunks 0 and lasts = Array.make chunks 0 and sizes = Array.make chunks 0 in
+  for c = 0 to chunks - 1 do
+    let cols = Store.read build c in
+    let a, b = key_range cols right_key in
+    firsts.(c) <- a;
+    lasts.(c) <- b;
+    sizes.(c) <- Store.columns_bytes cols
+  done;
+  let cuts = ref [ 0 ] and acc = ref 0 in
+  for c = 0 to chunks - 1 do
+    if c > 0 && !acc + sizes.(c) > budget / 2 && firsts.(c) > lasts.(c - 1) then begin
+      cuts := c :: !cuts;
+      acc := 0
+    end;
+    acc := !acc + sizes.(c)
+  done;
+  let cuts = Array.of_list (List.rev !cuts) in
+  let parts = Array.length cuts in
+  (* Lower key bound of each partition (the first is open). *)
+  let lower = Array.mapi (fun p c -> if p = 0 then min_int else firsts.(c)) cuts in
+  let partition_of k =
+    let lo = ref 0 and hi = ref (parts - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi + 1) / 2 in
+      if lower.(mid) <= k then lo := mid else hi := mid - 1
+    done;
+    !lo
+  in
+  (* Probe rows, numbered, per partition. *)
+  let probe_types = Array.append left_types [| Type.Any Type.Int |] in
+  let probes = Array.init parts (fun _ -> Store.create scratch probe_types) in
+  let pending = Array.make parts [] and pending_rows = Array.make parts 0 in
+  let flush p =
+    if pending.(p) <> [] then begin
+      Store.add_columns probes.(p) (concat_chunks probe_types (List.rev pending.(p)));
+      pending.(p) <- [];
+      pending_rows.(p) <- 0
+    end
+  in
+  let seq = ref 0 in
+  let push (b : Batch.t) =
+    let b = Keys.compact b in
+    let n = b.length in
+    if n > 0 then begin
+      let numbers = Engine_buffer.init Engine_buffer.int64 n (fun i -> Int64.of_int (!seq + i)) in
+      seq := !seq + n;
+      let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
+      let key = int_column cols left_key in
+      let rows = Array.make parts [] in
+      for i = n - 1 downto 0 do
+        let p = if Column.is_null key i then 0 else partition_of (Column.get key i) in
+        rows.(p) <- i :: rows.(p)
+      done;
+      Array.iteri
+        (fun p l ->
+          if l <> [] then begin
+            let r = Array.of_list l in
+            pending.(p) <- gather_all cols r :: pending.(p);
+            pending_rows.(p) <- pending_rows.(p) + Array.length r;
+            if pending_rows.(p) >= batch_size then flush p
+          end)
+        rows
+    end
+  in
+  let finish () =
+    let out_types =
+      match kind with
+      | Logical.Inner | Logical.Left -> Array.concat [ left_types; right_types; [| Type.Any Type.Int |] ]
+      | Logical.Semi | Logical.Anti -> probe_types
+    in
+    let outputs = Array.init parts (fun _ -> Store.create scratch out_types) in
+    let width = Array.length left_types in
+    Fun.protect
+      ~finally:(fun () ->
+        Array.iter Store.free probes;
+        Array.iter Store.free outputs;
+        Store.free build)
+      (fun () ->
+        for p = 0 to parts - 1 do
+          flush p;
+          ignore (Store.chunk_count probes.(p) : int)
+        done;
+        (* Partitions are independent: joined by tasks of the domain pool. *)
+        Engine_pool.Pool.iter ~n:parts (fun p ->
+          if Store.length probes.(p) > 0 then begin
+            let stop = if p + 1 < parts then cuts.(p + 1) else chunks in
+            let right = concat_chunks right_types (List.init (stop - cuts.(p)) (fun k -> Store.read build (cuts.(p) + k))) in
+            let bytes = Store.columns_bytes right in
+            Scratch.force scratch bytes;
+            Fun.protect
+              ~finally:(fun () -> Scratch.release scratch bytes)
+              (fun () ->
+                let join =
+                  lookup_join kind left_key right_key right
+                    {
+                      push =
+                        (fun (o : Batch.t) ->
+                          let o = Keys.compact o in
+                          (* Move the sequence column (after the left columns) last. *)
+                          let cols =
+                            match kind with
+                            | Logical.Semi | Logical.Anti -> o.columns
+                            | Logical.Inner | Logical.Left ->
+                                let n = Array.length o.columns in
+                                Array.init n (fun j ->
+                                    if j < width then o.columns.(j)
+                                    else if j = n - 1 then o.columns.(width)
+                                    else o.columns.(j + 1))
+                          in
+                          Store.add_columns outputs.(p) cols);
+                      finish = ignore;
+                    }
+                in
+                Store.iter probes.(p) (fun cols ->
+                    join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
+                Store.free probes.(p));
+            ignore (Store.chunk_count outputs.(p) : int)
+          end);
+        (* The outputs, merged back into the order of the left input. *)
+        let sources =
+          Array.map
+            (fun st ->
+              let i = ref 0 in
+              Merge.source (fun () ->
+                  if !i < Store.chunk_count st then begin
+                    incr i;
+                    Some (Store.read st (!i - 1))
+                  end
+                  else None))
+            outputs
+        in
+        let last = Array.length out_types - 1 in
+        Merge.merge ~batch_size ~keys:[ last ] out_types sources (fun (o : Batch.t) ->
+            sink.push { o with columns = Array.sub o.columns 0 last }));
+    sink.finish ()
+  in
+  { Sink.push; finish }

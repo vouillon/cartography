@@ -34,10 +34,43 @@ let db_arg ~pos:p =
     & pos p (some string) None
     & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
 
+(* ---- Engine settings ---- *)
+
+let memory_opt =
+  Arg.(
+    value
+    & opt (some string) None
+    & info [ "memory" ] ~docv:"SIZE"
+        ~doc:
+          "Memory budget of the query engine (e.g. 512M, 2G): sorts and joins beyond it spill \
+           to the database's .tmp/ directory. Default: no limit.")
+
+let apply_engine_options memory domains =
+  Option.iter Config.set_domains domains;
+  Option.iter
+    (fun m ->
+      match Config.parse_size m with
+      | Some b -> Config.set_memory_budget (Some b)
+      | None ->
+          prerr_endline ("osmq: invalid --memory " ^ m);
+          exit 2)
+    memory
+
+(* [--memory SIZE --domains N], for the commands that run queries. *)
+let engine_options =
+  let domains =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "domains" ] ~docv:"N" ~doc:"Domains running the queries (default 1).")
+  in
+  Term.(const apply_engine_options $ memory_opt $ domains)
+
 (* ---- load ---- *)
 
 let load file dir domains =
   guard (fun () ->
+      Option.iter Config.set_domains domains;
       let t0 = Unix.gettimeofday () in
       let db = Db.create dir in
       let s = Osm_base.load ?domains db file in
@@ -67,12 +100,15 @@ let load_cmd =
     Arg.(
       value
       & opt (some int) None
-      & info [ "domains" ] ~docv:"N" ~doc:"Domains decoding the file in parallel.")
+      & info [ "domains" ] ~docv:"N"
+          ~doc:"Domains decoding the file in parallel (and running the sorts of an unsorted file).")
   in
   Cmd.v
     (Cmd.info "load"
        ~doc:"Load a PBF file into the base tables (base/nodes, base/way_nodes, ...).")
-    Term.(const load $ file $ db_arg ~pos:1 $ domains)
+    Term.(
+      const (fun memory -> apply_engine_options memory None; load)
+      $ memory_opt $ file $ db_arg ~pos:1 $ domains)
 
 (* ---- tables ---- *)
 
@@ -223,7 +259,7 @@ let routing_graph_cmd =
        ~doc:
          "Extract the routing graph from the base tables into routing/ways, routing/points, \
           routing/vertices and routing/edges; optionally export it.")
-    Term.(const routing_graph $ db_arg ~pos:0 $ out $ explain)
+    Term.(const (fun () -> routing_graph) $ engine_options $ db_arg ~pos:0 $ out $ explain)
 
 (* ---- assemble ---- *)
 
@@ -295,7 +331,7 @@ let assemble_cmd =
        ~doc:
          "Assemble the geometry from the base tables into geometry/points, geometry/lines, \
           geometry/polygons, geometry/coastlines (and intermediate stages under geometry/).")
-    Term.(const assemble $ db_arg ~pos:0 $ explain $ row_group_size)
+    Term.(const (fun () -> assemble) $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size)
 
 (* ---- render-pack ---- *)
 
@@ -342,8 +378,8 @@ let render_pack_cmd =
        ~doc:
          "Build the map pack of the browser viewer (M6a) from the geometry tables: style \
           classes, triangulated areas, polylines, in one file.")
-    Term.(const render_pack $ db_arg ~pos:0 $ out $ explain)
+    Term.(const (fun () -> render_pack) $ engine_options $ db_arg ~pos:0 $ out $ explain)
 
 let () =
   let info = Cmd.info "osmq" ~version ~doc:"Columnar OSM engine command line." in
-  exit (Cmd.eval' (Cmd.group info ([ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd; render_pack_cmd ] @ Index_cmd.cmds)))
+  exit (Cmd.eval' (Cmd.group info ([ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd; render_pack_cmd ] @ Index_cmd.cmds @ Routing_pack_cmd.cmds)))

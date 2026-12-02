@@ -10,6 +10,7 @@ type op =
       left_keys : int list;
       right_keys : int list;
     }
+  | Lookup_join of { kind : Logical.join_kind; left_key : int; right_key : int }
   | Group_by of { keys : int list; aggs : Rexpr.any_agg array }
   | Distinct
   | Window of { within : int list; order_by : string list; funcs : Rexpr.any_win array }
@@ -67,6 +68,9 @@ let restrict props present =
 let ids_of schema positions = List.map (fun i -> schema.(i).Schema.id) positions
 let positions_of schema ids = List.map (Schema.position_of_id schema) ids
 let names schema ids = String.concat ", " (List.map (fun id -> Schema.display schema.(Schema.position_of_id schema id)) ids)
+
+let lookup_joins = Atomic.make true
+let set_lookup_joins b = Atomic.set lookup_joins b
 
 (* ---- Nodes ---- *)
 
@@ -138,6 +142,30 @@ let merge_join kind keys schema left right =
       (fun best c -> if cost c < cost best then c else best)
       (List.hd candidates) candidates
   in
+  (* The lookup join rule: one int key, a right side unique on it (or a semi or anti
+     join, which only asks whether a key exists), and a merge join that would need a
+     sort. Then the right side is indexed and the left side streams in its own order. *)
+  let lookup =
+    Atomic.get lookup_joins
+    &&
+    match (keys, perm) with
+    | [ (l, _) ], [ (_, r) ] ->
+        left.schema.(l).Schema.ty = Type.Any Type.Int
+        && cost perm > 0
+        && (match kind with
+           | Logical.Inner | Logical.Left -> rows_distinct_on right.props [ r ]
+           | Logical.Semi | Logical.Anti -> true)
+    | _ -> false
+  in
+  if lookup then
+    let l, r = List.hd keys in
+    {
+      op = Lookup_join { kind; left_key = l; right_key = r };
+      schema;
+      props = left.props;
+      inputs = [ left; right ];
+    }
+  else
   let left = ensure_sorted left (List.map fst perm) in
   let right = ensure_sorted right (List.map snd perm) in
   let unique =
@@ -351,6 +379,24 @@ let rec prune p needed =
           let left, ml = prune left (ln @ left_keys) in
           let right, mr = prune right (rn @ right_keys) in
           join ml mr left right (kept_of ml @ List.map (fun i -> i + wl) (kept_of mr)))
+  | Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
+      let wl = Array.length left.schema in
+      let join ml mr left right kept =
+        node
+          (Lookup_join { kind; left_key = ml.(left_key); right_key = mr.(right_key) })
+          [ left; right ] kept
+      in
+      match kind with
+      | Logical.Semi | Logical.Anti ->
+          let left, ml = prune left (left_key :: needed) in
+          let right, mr = prune right [ right_key ] in
+          join ml mr left right (kept_of ml)
+      | Logical.Inner | Logical.Left ->
+          let ln = List.filter (fun i -> i < wl) needed in
+          let rn = List.filter_map (fun i -> if i >= wl then Some (i - wl) else None) needed in
+          let left, ml = prune left (left_key :: ln) in
+          let right, mr = prune right (right_key :: rn) in
+          join ml mr left right (kept_of ml @ List.map (fun i -> i + wl) (kept_of mr)))
   | Group_by { keys; aggs }, [ input ] ->
       let nk = List.length keys in
       let kept_aggs =
@@ -496,6 +542,11 @@ let op_to_string p =
               (fun a b ->
                 Schema.display l.schema.(a) ^ " = " ^ Schema.display r.schema.(b))
               left_keys right_keys))
+  | Lookup_join { kind; left_key; right_key } ->
+      let l = List.nth p.inputs 0 and r = List.nth p.inputs 1 in
+      Printf.sprintf "lookup %s on %s = %s" (Logical.join_kind_name kind)
+        (Schema.display l.schema.(left_key))
+        (Schema.display r.schema.(right_key))
   | Group_by { keys = ks; aggs } ->
       Printf.sprintf "group_by %s: %s"
         (keys (List.hd p.inputs).schema ks)

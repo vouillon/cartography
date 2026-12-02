@@ -1,8 +1,9 @@
 (** Evaluation of resolved expressions over a batch.
 
     Each operator of an expression is applied to whole columns: [eval] returns a column of
-    the batch's physical length, with a value at each selected row (null at the others).
-    This is where kernels plug in.
+    the batch's physical length, with a value at each selected row (the values at the other
+    rows are unspecified). Common cases ([int], [float], [bool] columns, string codes) run
+    typed loops over the buffers; the others fall back to {!Eval_ref}.
 
     Null semantics: operators return null when an argument is null, except [is_null],
     [coalesce], [if_] (a null condition takes the else branch), and [&&] / [||], which
