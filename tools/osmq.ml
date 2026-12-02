@@ -116,8 +116,6 @@ let tables_cmd =
 
 (* ---- show ---- *)
 
-exception Enough
-
 (* Aligned columns, as Table.to_string. *)
 let format header rows total =
   let widths =
@@ -146,15 +144,10 @@ let show dir name limit columns =
             Q.scan table
             |> Q.select (Exprs.of_list (List.map (fun c -> E.Any (col c)) cs))
       in
-      let rows = ref [] and n = ref 0 in
-      (try
-         Q.iter_rows
-           (fun r ->
-             if !n >= limit then raise Enough;
-             rows := List.map Value.to_string (Row.values r) :: !rows;
-             incr n)
-           q
-       with Enough -> ());
+      let rows = ref [] in
+      Q.iter_rows
+        (fun r -> rows := List.map Value.to_string (Row.values r) :: !rows)
+        (Q.limit limit q);
       let unqualified c =
         match String.rindex_opt c '.' with
         | Some i -> String.sub c (i + 1) (String.length c - i - 1)
@@ -179,6 +172,59 @@ let show_cmd =
     (Cmd.info "show" ~doc:"Print the first rows of a table.")
     Term.(const show $ db_arg ~pos:0 $ name $ limit $ columns)
 
+(* ---- routing-graph ---- *)
+
+let routing_graph dir out explain =
+  guard (fun () ->
+      let open Osm_routing in
+      let db = Db.open_ dir in
+      let base = Extract.base_of_db db in
+      let stage name f =
+        let c0 = Sys.time () in
+        let t = f () in
+        Printf.printf "  %-9s %8d rows  %6.2f s CPU\n%!" name (Table.length t) (Sys.time () -. c0);
+        t
+      in
+      Printf.printf "extracting the routing graph of %s\n" dir;
+      let r = Extract.run ~stage (Extract.in_db db) base in
+      if explain then
+        List.iter
+          (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
+          [
+            ("ways", Extract.ways base);
+            ("points", Extract.points base ~ways:r.ways);
+            ("vertices", Extract.vertices ~points:r.points);
+            ("edges", Extract.edges ~ways:r.ways ~points:r.points ~vertices:r.vertices);
+          ];
+      Option.iter
+        (fun file ->
+          let c0 = Sys.time () in
+          let s = Graph_file.write file ~vertices:r.vertices ~edges:r.edges in
+          Printf.printf
+            "wrote %s: %d nodes, %d directed edges, total length %.1f km, %.2f s CPU\n" file
+            s.nodes s.arcs
+            (float s.length_dm /. 1e4)
+            (Sys.time () -. c0);
+          List.iter (fun (p, k) -> Printf.printf "  %-8s %d directed edges open\n" p k) s.open_arcs)
+        out)
+
+let routing_graph_cmd =
+  let out =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "out" ] ~docv:"FILE.graph" ~doc:"Write the graph in the OSMGRAPH format of routing-rs.")
+  in
+  let explain =
+    Arg.(value & flag & info [ "explain" ] ~doc:"Print the plans of the extraction queries.")
+  in
+  Cmd.v
+    (Cmd.info "routing-graph"
+       ~doc:
+         "Extract the routing graph from the base tables into routing/ways, routing/points, \
+          routing/vertices and routing/edges; optionally export it.")
+    Term.(const routing_graph $ db_arg ~pos:0 $ out $ explain)
+
 let () =
   let info = Cmd.info "osmq" ~version ~doc:"Columnar OSM engine command line." in
-  exit (Cmd.eval' (Cmd.group info [ version_cmd; load_cmd; tables_cmd; show_cmd ]))
+  exit (Cmd.eval' (Cmd.group info [ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd ]))

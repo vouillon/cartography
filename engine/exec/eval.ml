@@ -70,6 +70,7 @@ let eval e (b : Batch.t) =
   let rec go : type a. a Rexpr.t -> a Column.t = function
     | Input (ty, i) -> Column.cast ty b.columns.(i)
     | Const (ty, v) -> build ty (fun _ -> Some v)
+    | Null ty -> build ty (fun _ -> None)
     | Int_op (op, x, y) -> map2 Type.Int (go x) (go y) (int_op op)
     | Float_op (op, x, y) ->
         map2 Type.Float (go x) (go y) (fun a b -> Some (float_op op a b))
@@ -119,6 +120,9 @@ let eval e (b : Batch.t) =
     | List_max x ->
         let (Type.List ty) = Rexpr.ty x in
         map1 ty (go x) (extremum ty (fun c -> c > 0))
+    | List_append (l, x) ->
+        let ty = Rexpr.ty l in
+        map2 ty (go l) (go x) (fun l x -> Some (l @ [ x ]))
     | Func1 { ret; f; x; _ } -> map1 ret (go x) (fun v -> Some (f v))
     | Func2 { ret; f; x; y; _ } -> map2 ret (go x) (go y) (fun a b -> Some (f a b))
   in

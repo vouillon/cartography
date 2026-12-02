@@ -296,6 +296,7 @@ let compute_test =
                engine_bexpr p |> as_ "p";
                A.k2;
                E.coalesce A.v (E.int 100) |> as_ "c";
+               E.(if_ (A.v > int 0) ~then_:(null Type.int) ~else_:A.v) |> as_ "n";
              ]
       in
       let expected =
@@ -306,6 +307,7 @@ let compute_test =
               value_of_bool (ref_bexpr r p);
               R.get r 1;
               (match R.get r 2 with Value.Null -> Value.Int 100 | v -> v);
+              (match R.get r 2 with Value.Int x when x > 0 -> Value.Null | v -> v);
             ])
       in
       check_rows ~name:"select" expected (Q.to_rows ~batch_size q))
@@ -323,6 +325,7 @@ let list_functions_test =
                E.list_min B.l |> as_ "lo";
                E.list_max B.l |> as_ "hi";
                E.(if_ (B.w > int 0) ~then_:(to_float B.w) ~else_:(float 0.5)) |> as_ "x";
+               E.list_append B.l B.w |> as_ "app";
              ]
       in
       let expected =
@@ -344,6 +347,9 @@ let list_functions_test =
               (match R.get r 2 with
               | Value.Int w when w > 0 -> Value.Float (float_of_int w)
               | _ -> Value.Float 0.5);
+              (match (R.get r 3, R.get r 2) with
+              | Value.List l, (Value.Int _ as w) -> Value.List (l @ [ w ])
+              | _ -> Value.Null);
             ])
           rows
       in
@@ -622,6 +628,154 @@ let distinct_test =
         (Q.to_rows ~batch_size narrow)
       && check_bags ~name:"wide" (R.distinct rows) (Q.to_rows ~batch_size wide))
 
+
+let sorts q = Plan.count (( = ) Plan.Sort) (Q.plan q)
+
+(* ---- Window ---- *)
+
+(* Within/order choices; each is total on rows deduplicated on (k1, v). *)
+type win_keys = { within : int list; order : int list }
+
+let win_choices =
+  [
+    { within = [ 0 ]; order = [ 2 ] };
+    { within = []; order = [ 0; 2 ] };
+    { within = [ 1; 0 ]; order = [ 2 ] };
+    { within = [ 2 ]; order = [ 0 ] };
+  ]
+
+let win_funcs =
+  Exprs.
+    [
+      Win.index;
+      Win.is_first;
+      Win.is_last;
+      Win.running_sum A.v |> as_ "rs";
+      Win.running_sum ~exclusive:true A.v |> as_ "rsx";
+      Win.running_count E.(A.v > int 0) |> as_ "rc";
+      Win.running_count ~exclusive:true E.(A.k2 = string "x") |> as_ "rcx";
+      Win.lag A.k2 |> as_ "prev_k2";
+      Win.lead A.f |> as_ "next_f";
+      Win.lag A.v |> as_ "prev_v";
+    ]
+
+let ref_win_funcs =
+  R.
+    [
+      Index;
+      Is_first;
+      Is_last;
+      Running_sum { exclusive = false; col = 2 };
+      Running_sum { exclusive = true; col = 2 };
+      Running_count
+        {
+          exclusive = false;
+          cond = (fun r -> match get r 2 with Value.Int x -> Some (x > 0) | _ -> None);
+        };
+      Running_count
+        {
+          exclusive = true;
+          cond =
+            (fun r -> match get r 1 with Value.String s -> Some (s = "x") | _ -> None);
+        };
+      Lag 1;
+      Lead 3;
+      Lag 2;
+    ]
+
+let window_test =
+  test ~count:500 "window: all functions, partitions, input orders, upstream filter"
+    G.(
+      quad gen_a_rows (oneof_list win_choices)
+        (pair (oneof_list [ Unsorted; By_keys; Unique_sorted; Unique_unsorted ]) bool)
+        gen_batch_size)
+    (fun (rows, k, _, bs) ->
+      Printf.sprintf "batch=%d within=%s order=%s\n%s" bs
+        (String.concat "," (List.map string_of_int k.within))
+        (String.concat "," (List.map string_of_int k.order))
+        (show_rows rows))
+    (fun (rows, { within; order }, (layout, filtered), batch_size) ->
+      (* Unique on (k1, v), declared so; the layout only changes the input order. *)
+      let rows = dedupe_on [ 0; 2 ] rows in
+      let rows, t =
+        match layout with
+        | Unsorted | Unique_unsorted ->
+            (rows, build_a ~unique:[ A.k1; A.v ] rows)
+        | By_keys | Unique_sorted | By_other ->
+            let rows = R.sort_by (within @ order) rows in
+            ( rows,
+              build_a
+                ~sorted_by:(Exprs.of_list (List.map (List.nth a_columns) (within @ order)))
+                ~unique:[ A.k1; A.v ] rows )
+      in
+      let keep r = match R.get r 2 with Value.Int 3 -> false | _ -> true in
+      let input = Q.scan t in
+      let input = if filtered then input |> Q.filter E.(coalesce A.v (int 0) <> int 3) else input in
+      let exprs l = Exprs.of_list (List.map (List.nth a_columns) l) in
+      let q = input |> Q.window ~within:(exprs within) ~order_by:(exprs order) win_funcs in
+      let expected =
+        R.window ~within ~order ref_win_funcs
+          (if filtered then List.filter keep rows else rows)
+      in
+      check_bags ~name:"window" expected (Q.to_rows ~batch_size q))
+
+(* After a running count, the output is sorted by (within, count, order):
+   grouping on (within, count) and re-ordering by (within, order) need no
+   sort, and give the right rows. *)
+let window_order_test =
+  test "window: running count order, then group_by and order_by without sorts"
+    G.(pair gen_a_rows gen_batch_size)
+    (fun (rows, bs) -> Printf.sprintf "batch=%d\n%s" bs (show_rows rows))
+    (fun (rows, batch_size) ->
+      let rows = dedupe_on [ 0; 2 ] rows in
+      let t = build_a ~unique:[ A.k1; A.v ] rows in
+      let w =
+        Q.scan t
+        |> Q.window ~within:[ A.k1 ] ~order_by:[ A.v ]
+             [ Win.running_count E.(A.k2 = string "x") |> as_ "seg" ]
+      in
+      let grouped =
+        w |> Q.group_by [ A.k1; col "seg" ] [ Agg.count; Agg.list A.v |> as_ "vs" ]
+      in
+      let reordered = w |> Q.order_by [ A.k1; A.v ] in
+      let windowed =
+        R.window ~within:[ 0 ] ~order:[ 2 ]
+          [
+            R.Running_count
+              {
+                exclusive = false;
+                cond =
+                  (fun r ->
+                    match R.get r 1 with Value.String s -> Some (s = "x") | _ -> None);
+              };
+          ]
+          rows
+      in
+      if sorts grouped <> 1 || sorts reordered <> 1 then
+        QCheck.Test.fail_reportf "unexpected sorts:\n%s\n%s" (Q.explain grouped)
+          (Q.explain reordered);
+      check_rows ~name:"order_by" windowed (Q.to_rows ~batch_size reordered)
+      && check_rows ~name:"group_by"
+           (R.group_by [ 0; 4 ] R.[ count; list 2 ] windowed)
+           (Q.to_rows ~batch_size grouped))
+
+(* ---- Limit ---- *)
+
+let limit_test =
+  test "limit: first rows, after a sort, upstream of a group_by"
+    G.(triple gen_a_rows (int_range 0 15) gen_batch_size)
+    (fun (rows, n, bs) -> Printf.sprintf "batch=%d n=%d\n%s" bs n (show_rows rows))
+    (fun (rows, n, batch_size) ->
+      let t = build_a rows in
+      let first l = List.filteri (fun i _ -> i < n) l in
+      check_rows ~name:"scan" (first rows) (Q.to_rows ~batch_size (Q.scan t |> Q.limit n))
+      && check_rows ~name:"sorted"
+           (first (R.sort_by [ 2 ] rows))
+           (Q.to_rows ~batch_size (Q.scan t |> Q.order_by [ A.v ] |> Q.limit n))
+      && check_rows ~name:"count"
+           [ [ Value.Int (min n (List.length rows)) ] ]
+           (Q.to_rows ~batch_size (Q.scan t |> Q.limit n |> Q.group_by [] [ Agg.count ])))
+
 (* ---- Planner: claimed properties hold ---- *)
 
 let holds_sorted rows positions =
@@ -658,13 +812,45 @@ let steps tb =
         ~on:[ (A.k1, B.k1) ]
         (Q.scan tb |> Q.group_by [ B.k1 ] [ Agg.max B.w |> as_ "w" ]) );
     ("alias", Q.alias "x");
+    ( "window k1 by k2",
+      Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ]
+        [
+          Win.index;
+          Win.running_count E.(A.v > int 0) |> as_ "rc";
+          Win.lag A.v |> as_ "pv";
+        ] );
+    ( "window by k2, k1",
+      Q.window ~within:[] ~order_by:[ A.k2; A.k1 ]
+        [ Win.is_last; Win.running_sum A.v |> as_ "rs" ] );
+    ("group_by k1, rc", Q.group_by [ A.k1; col "rc" ] [ Agg.count |> as_ "n" ]);
+    ("order_by k1, k2", Q.order_by [ A.k1; A.k2 ]);
+    ("limit 5", Q.limit 5);
+    (* Window then a step relying on its order, made more frequent. *)
+    ( "window k1 by k2, group_by k1, rc",
+      fun q ->
+        q
+        |> Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ]
+             [ Win.running_count E.(A.v > int 0) |> as_ "rc" ]
+        |> Q.group_by [ A.k1; col "rc" ] [ Agg.count |> as_ "n" ] );
+    ( "window k1 by k2, filter, order_by k1, k2",
+      fun q ->
+        q
+        |> Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ]
+             [ Win.running_count ~exclusive:true E.(A.v > int 0) |> as_ "rc2"; Win.index |> as_ "ix" ]
+        |> Q.filter E.(A.v <> int 1)
+        |> Q.order_by [ A.k1; A.k2 ] );
+    ( "window k1 by k2, select without rc",
+      fun q ->
+        q
+        |> Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ] [ Win.running_count E.(A.v > int 0) |> as_ "rc3" ]
+        |> Q.select [ A.k1; A.k2; A.v ] );
   |]
 
 let properties_test =
   let gen =
     G.(
       tup5 gen_a_rows gen_b_rows (oneof_list layouts)
-        (list_size (int_range 1 6) (int_range 0 17))
+        (list_size (int_range 1 6) (int_range 0 (Array.length (steps (build_b [])) - 1)))
         gen_batch_size)
   in
   test ~count:500 "planner: claimed sorted_by and unique hold, at every step" gen
@@ -688,6 +874,13 @@ let properties_test =
             QCheck.Test.fail_reportf "after %s: not sorted by %s\n%s\n%s" name
               (String.concat ", " (Plan.sorted_by p))
               (Plan.to_string p) (show_rows rows);
+          List.iter
+            (fun m ->
+              let without = List.filter (( <> ) m) sorted in
+              if not (holds_sorted rows without) then
+                QCheck.Test.fail_reportf "after %s: monotone column %d cannot be skipped\n%s\n%s"
+                  name m (Plan.to_string p) (show_rows rows))
+            (Plan.monotone_positions p);
           List.iter
             (fun key ->
               if not (holds_unique rows key) then
@@ -724,7 +917,6 @@ module Nd = struct
       [ Table.values id [ 7; 8; 9 ]; Table.values x [ 70; 80; 90 ] ]
 end
 
-let sorts q = Plan.count (( = ) Plan.Sort) (Q.plan q)
 let expect name cond = if not cond then failwith ("planner check failed: " ^ name)
 
 let elision_tests () =
@@ -833,6 +1025,95 @@ let naming_tests () =
     (wn |> Q.filter E.(Wn.seq > int 0));
   expect "batches" (!total = 4)
 
+
+(* ---- Bind ---- *)
+
+let bind_test =
+  test "bind: same rows, read through the declaration's descriptors"
+    G.(pair gen_a_rows gen_batch_size)
+    (fun (rows, bs) -> Printf.sprintf "batch=%d\n%s" bs (show_rows rows))
+    (fun (rows, batch_size) ->
+      let q =
+        Q.scan (build_a rows)
+        |> Q.select [ A.v |> as_ "x"; A.k1 |> as_ "id" ]
+        |> Q.bind Nd.def
+        |> Q.filter E.(Nd.x > int 0)
+      in
+      let expected =
+        List.filter_map
+          (fun r ->
+            match R.get r 2 with
+            | Value.Int x when x > 0 -> Some [ R.get r 0; R.get r 2 ]
+            | _ -> None)
+          rows
+      in
+      let t = Q.to_table ~batch_size ~def:Nd.def q in
+      check_rows ~name:"bind" expected (Q.to_rows ~batch_size q)
+      && check_rows ~name:"to_table ~def" expected
+           (Q.to_rows ~batch_size (Q.scan t |> Q.select [ Nd.id; Nd.x ])))
+
+(* ---- Window, bind, naming, pruning (fixed plans) ---- *)
+
+let scanned q =
+  let rec go p =
+    (match Plan.scanned_columns p with Some c -> [ c ] | None -> [])
+    @ List.concat_map go (Plan.inputs p)
+  in
+  go (Q.plan q)
+
+let api_tests () =
+  let wn = Q.scan Wn.table and nd = Q.scan Nd.table in
+  (* The second sketch of PLAN.md: no sort at all on (way, seq) input. *)
+  let w =
+    wn
+    |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.seq ]
+         [ Win.is_first; Win.is_last; Win.lead Wn.node |> as_ "next" ]
+  in
+  expect "window on sorted input" (sorts w = 0);
+  let seg =
+    w
+    |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.seq ]
+         [ Win.running_count (col "is_first") |> as_ "seg" ]
+  in
+  expect "second window on the same order" (sorts seg = 0);
+  expect "group_by on a running count" (sorts (seg |> Q.group_by [ Wn.way; col "seg" ] [ Agg.count ]) = 0);
+  expect "window rows"
+    (Q.to_rows (w |> Q.select [ col "is_first"; col "is_last"; col "next" ])
+    = Value.
+        [
+          [ Bool true; Bool false; Int 8 ];
+          [ Bool false; Bool true; Null ];
+          [ Bool true; Bool false; Int 9 ];
+          [ Bool false; Bool false; Int 7 ];
+          [ Bool false; Bool true; Null ];
+        ]);
+  expect "window on another order sorts"
+    (sorts (wn |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.node; Wn.seq ] [ Win.index ]) = 1);
+  (* Default names of aggregates of the same column. *)
+  expect "aggregate names"
+    (Q.columns (wn |> Q.group_by [ Wn.way ] [ Agg.min Wn.node; Agg.max Wn.node; Agg.first Wn.way; Agg.list Wn.seq ])
+    = [ "way_nodes.way"; "min_node"; "max_node"; "first_way"; "seq" ]);
+  (* Bind: results read through descriptors. *)
+  let bound = wn |> Q.select [ Wn.node |> as_ "x"; Wn.way |> as_ "id" ] |> Q.bind Nd.def in
+  expect "bind columns" (Q.columns bound = [ "nodes.id"; "nodes.x" ]);
+  let seen = ref [] in
+  Q.iter_rows (fun r -> seen := (Row.get r Nd.id, Row.get r Nd.x) :: !seen) bound;
+  expect "bind rows" (List.rev !seen = [ (1, 7); (1, 8); (2, 8); (2, 9); (2, 7) ]);
+  expect "bind keeps the order" (Plan.sorted_by (Q.plan bound) = [ "nodes.id" ]);
+  (* Limit stops early and keeps properties. *)
+  expect "limit" (Q.to_rows (wn |> Q.select [ Wn.node ] |> Q.limit 2) = Value.[ [ Int 7 ]; [ Int 8 ] ]);
+  (* Pruning: scans read only the columns used. *)
+  expect "prune filter/select" (scanned (wn |> Q.filter E.(Wn.node > int 7) |> Q.select [ Wn.way ]) = [ [ "way"; "node" ] ]);
+  expect "prune semi join right side"
+    (scanned (nd |> Q.semi_join ~on:[ (Nd.id, Wn.node) ] wn) = [ [ "id"; "x" ]; [ "node" ] ]);
+  expect "prune count" (scanned (wn |> Q.group_by [] [ Agg.count ]) = [ [ "way" ] ]);
+  expect "prune join"
+    (scanned (wn |> Q.join ~on:[ (Wn.node, Nd.id) ] nd |> Q.select [ Nd.x ])
+    = [ [ "node" ]; [ "id"; "x" ] ]);
+  expect "prune window"
+    (scanned (w |> Q.select [ col "next" ]) = [ [ "way"; "node" ] ]);
+  expect "no pruning at the root" (scanned wn = [ [ "way"; "seq"; "node" ] ])
+
 (* ---- String dictionaries ---- *)
 
 module S1 = struct
@@ -915,8 +1196,16 @@ let error_tests () =
   error_test "duplicate output names"
     ~expect:[ "named way (way_nodes.way and way_nodes.way)" ] (fun () ->
       wn |> Q.select [ Wn.way; Wn.way ]);
-  error_test "aggregate named like a key" ~expect:[ "named way (way_nodes.way and way)" ]
-    (fun () -> wn |> Q.group_by [ Wn.way ] [ Agg.first Wn.way ]);
+  error_test "explicit name like a key" ~expect:[ "named way (way_nodes.way and way)" ]
+    (fun () -> wn |> Q.group_by [ Wn.way ] [ Agg.first Wn.node |> as_ "way" ]);
+  error_test "window order not total" ~expect:[ "not total"; "way_nodes.node" ] (fun () ->
+      wn |> Q.window ~within:[ Wn.node ] ~order_by:[] [ Win.index ]);
+  error_test "window function outside a window" ~expect:[ "only allowed in the list of Q.window" ]
+    (fun () -> wn |> Q.with_column "i" Win.index);
+  error_test "window function needs a name" ~expect:[ "needs a name" ] (fun () ->
+      wn |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.seq ] [ Win.lag Wn.node ]);
+  error_test "bind: missing column" ~expect:[ "no output column x" ] (fun () ->
+      wn |> Q.select [ Wn.way |> as_ "id"; Wn.seq |> as_ "y" ] |> Q.bind Nd.def);
   error_test "existing column" ~expect:[ "already exists" ] (fun () ->
       wn |> Q.with_column "seq" (E.int 1));
   error_test "aggregate result is a new column" ~expect:[ "col \"node\"" ] (fun () ->
@@ -994,9 +1283,14 @@ let () =
       group_by_test;
       group_by_left_join_test;
       distinct_test;
+      window_test;
+      window_order_test;
+      limit_test;
+      bind_test;
       properties_test;
       unit "planner: sort elision" elision_tests;
       unit "naming: sketch 2 join, typed rows" naming_tests;
+      unit "window, bind, aggregate names, limit, pruning" api_tests;
       unit "strings: dictionaries and order" string_tests;
       unit "errors: plan-time and table declarations" error_tests;
       unit "hilbert keys" hilbert_tests;

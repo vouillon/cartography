@@ -77,6 +77,9 @@ module E : sig
   val bool : bool -> bool t
   val string : string -> string t
 
+  val null : 'a Type.t -> 'a t
+  (** The null value of a type. *)
+
   (** {1 Columns} *)
 
   val col : ?ty:'a Type.t -> string -> 'a t
@@ -134,6 +137,9 @@ module E : sig
   (** Smallest element; null for an empty list. *)
 
   val list_max : 'a list t -> 'a t
+
+  val list_append : 'a list t -> 'a t -> 'a list t
+  (** [list_append l x]: [l] with [x] added at the end; null if [l] or [x] is null. *)
 
   (** {1 User functions} *)
 
@@ -217,10 +223,12 @@ end
 (** Aggregates, for the aggregate list of {!Q.group_by}.
 
     Each has a default output name: ["count"] for {!count}, the name of the UDF, or the
-    name of the argument column (e.g. [Agg.list Nodes.lon] is named ["lon"]). Use [as_]
-    for another name, which is required when the argument is a computed expression. The
-    output is a new column: it is no longer bound to the table of its argument, so refer
-    to it with [col "name"].
+    name of the argument column (e.g. [Agg.list Nodes.lon] is named ["lon"]). When that
+    name is already taken, by a key or by the default name of another aggregate of the
+    list, it is prefixed by the aggregate's name: [[ Agg.min v; Agg.max v ]] are named
+    ["min_v"] and ["max_v"]. Use [as_] for another name, which is required when the
+    argument is a computed expression. The output is a new column: it is no longer bound
+    to the table of its argument, so refer to it with [col "name"].
 
     Nulls are skipped by {!sum}, {!xor}, {!min}, {!max} and {!list}, which return null
     when the group has no non-null value ({!list} returns an empty list). {!first} and
@@ -247,6 +255,44 @@ module Agg : sig
   (** [udf name result_type inputs f]: for each group, [f group out] reads the inputs of
       the group with {!Group.column} and adds exactly one value (possibly null) to [out].
   *)
+end
+
+(** Window functions, for the list of {!Q.window}.
+
+    A window function computes a value for each row from the rows of its partition (the
+    rows with the same [~within] keys), taken in the window's [~order_by] order:
+    {[
+    way_nodes
+    |> Q.window ~within:[ Way_nodes.way ] ~order_by:[ Way_nodes.seq ]
+         [ Win.is_first; Win.lead Way_nodes.node |> as_ "next_node" ]
+    ]}
+    {!index}, {!is_first} and {!is_last} are named after themselves by default; the
+    others need [as_]. *)
+module Win : sig
+  val index : int E.t
+  (** Position of the row in its partition, from 0. *)
+
+  val is_first : bool E.t
+  (** The row is the first of its partition. *)
+
+  val is_last : bool E.t
+
+  val running_sum : ?exclusive:bool -> int E.t -> int E.t
+  (** Sum of the values from the start of the partition up to this row, included (or
+      excluded with [~exclusive:true], so the first row gets 0). Nulls count as 0; the
+      result is never null. *)
+
+  val running_count : ?exclusive:bool -> bool E.t -> int E.t
+  (** Number of rows where the condition is true, from the start of the partition up to
+      this row, included (or excluded with [~exclusive:true]). The planner knows it never
+      decreases along the window's order: the output is sorted by [~within], then the
+      count, then [~order_by] (so a [group_by] on [~within] and the count needs no sort). *)
+
+  val lag : 'a E.t -> 'a E.t
+  (** The value on the previous row of the partition; null on the first row. *)
+
+  val lead : 'a E.t -> 'a E.t
+  (** The value on the next row of the partition; null on the last row. *)
 end
 
 (** Columns built from off-heap buffers, without going through OCaml lists: the input of
@@ -348,8 +394,14 @@ module Plan : sig
     | Merge_join of join_kind
     | Group_by
     | Distinct
+    | Window
+    | Limit
 
   val operator : t -> operator
+
+  val scanned_columns : t -> string list option
+  (** Of a scan: the columns it reads (only those used by the plan). *)
+
   val inputs : t -> t list
 
   val columns : t -> string list
@@ -362,6 +414,11 @@ module Plan : sig
   (** The output has no two rows equal on any of these keys. *)
 
   val sorted_by_positions : t -> int list
+
+  val monotone_positions : t -> int list
+  (** Columns of [sorted_by] that may be left out: the output is also sorted by
+      [sorted_by] without any one of them (a window's running count). *)
+
   val unique_positions : t -> int list list
 
   val count : (operator -> bool) -> t -> int
@@ -447,6 +504,31 @@ module Q : sig
   (** Removes duplicate rows (nulls are equal to each other). The output order is
       unspecified. *)
 
+  val window : within:Exprs.t -> order_by:Exprs.t -> Exprs.t -> t -> t
+  (** [window ~within ~order_by funcs q]: the rows of [q], each with one more column per
+      window function (see {!Win}), computed over its partition (the rows with the same
+      [~within] keys; [~within:[]] makes the whole input one partition) in the order of
+      [~order_by].
+
+      The order must be total: the planner must know that no two rows agree on all the
+      [~within] and [~order_by] columns (e.g. [Way_nodes.way], [Way_nodes.seq], a unique
+      key of the base table), so that the result never depends on the order rows happened
+      to arrive in. Otherwise [Query_error], raised here.
+
+      The output is sorted by [~within] (the order of the keys being the planner's choice,
+      as for {!group_by}), then [~order_by]. The input is sorted that way first, unless it
+      already is; then the operator streams, holding one batch back. *)
+
+  val limit : int -> t -> t
+  (** [limit n q]: the first [n] rows of [q], in its output order. Reading stops once they
+      are produced. *)
+
+  val bind : Table.def -> t -> t
+  (** [bind def q]: the same rows, with the columns of the declaration [def] in its order;
+      [q] must have exactly the declared columns (by name, with the same types). The
+      descriptors of [def] then refer to them, e.g. to read results with
+      [Row.get r Edges.source] instead of [Row.get r (col ~ty:Type.int "source")]. *)
+
   val alias : string -> t -> t
   (** [alias "a" q]: the columns of [q] can then be referred to as [col "a.name"], and a
       descriptor that also matches a non-aliased column refers to that one. Needed when a
@@ -460,9 +542,11 @@ module Q : sig
   val explain : t -> string
   (** The physical plan with the properties of each operator's output. *)
 
-  val to_table : ?batch_size:int -> t -> Table.t
-  (** Runs the query. Output column names must be distinct. [?batch_size] (default 4096)
-      is for tests. *)
+  val to_table : ?batch_size:int -> ?def:Table.def -> t -> Table.t
+  (** Runs the query. Output column names must be distinct. The table records the order
+      and unique keys the planner knows of the output. With [~def], the result is the
+      table of that declaration (see {!bind}), so its descriptors refer to its columns.
+      [?batch_size] (default 4096) is for tests. *)
 
   val to_rows : ?batch_size:int -> t -> Value.t list list
   val iter_batches : ?batch_size:int -> (Batch.t -> unit) -> t -> unit

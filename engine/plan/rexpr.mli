@@ -4,6 +4,7 @@
 
 type _ t =
   | Const : 'a Type.t * 'a -> 'a t
+  | Null : 'a Type.t -> 'a t
   | Input : 'a Type.t * int -> 'a t  (** Column at this position. *)
   | Int_op : Expr.int_op * int t * int t -> int t
   | Float_op : Expr.float_op * float t * float t -> float t
@@ -19,6 +20,7 @@ type _ t =
   | List_length : 'a list t -> int t
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
+  | List_append : 'a list t * 'a t -> 'a list t
   | Func1 : { name : string; ret : 'b Type.t; f : 'a -> 'b; x : 'a t } -> 'b t
   | Func2 : {
       name : string;
@@ -60,3 +62,33 @@ val to_string : (int -> string) -> 'a t -> string
 (** Prints an expression, naming input columns with the given function. *)
 
 val agg_to_string : (int -> string) -> 'a agg -> string
+
+(** Resolved window functions. *)
+type _ win =
+  | Index : int win
+  | Is_first : bool win
+  | Is_last : bool win
+  | Running_sum : { exclusive : bool; x : int t } -> int win
+  | Running_count : { exclusive : bool; cond : bool t } -> int win
+  | Lag : 'a t -> 'a win
+  | Lead : 'a t -> 'a win
+
+type any_win = Any_win : 'a win -> any_win
+
+val win_ty : 'a win -> 'a Type.t
+val win_to_string : (int -> string) -> 'a win -> string
+
+val is_counter : 'a win -> bool
+(** [Index] and [Running_count]: non-decreasing along the window's order within a partition. *)
+
+(** {1 Input positions}
+
+    For projection pushdown: the input positions an expression reads, and the same
+    expression reading its inputs at other positions. *)
+
+val inputs : 'a t -> int list
+val agg_inputs : 'a agg -> int list
+val win_inputs : 'a win -> int list
+val map_inputs : (int -> int) -> 'a t -> 'a t
+val map_agg_inputs : (int -> int) -> 'a agg -> 'a agg
+val map_win_inputs : (int -> int) -> 'a win -> 'a win

@@ -5,7 +5,7 @@
     open Osm_base
 
     let highways db =
-      Q.scan (Db.table db Way_tags.path ~def:Way_tags.def)
+      Q.scan (Way_tags.table db)
       |> Q.filter E.(Way_tags.key = string "highway")
     ]}
 
@@ -33,70 +33,10 @@
 open Engine
 
 include module type of Tables
-(** @inline *)
+(** @inline
 
-(** {1 Tables of a database} *)
-
-(** The descriptors of each table, with [table], the stored table of a database. *)
-module type TABLES = sig
-  module Nodes : sig
-    include module type of Nodes
-
-    val table : Table.t
-  end
-
-  module Node_tags : sig
-    include module type of Node_tags
-
-    val table : Table.t
-  end
-
-  module Ways : sig
-    include module type of Ways
-
-    val table : Table.t
-  end
-
-  module Way_nodes : sig
-    include module type of Way_nodes
-
-    val table : Table.t
-  end
-
-  module Way_tags : sig
-    include module type of Way_tags
-
-    val table : Table.t
-  end
-
-  module Relations : sig
-    include module type of Relations
-
-    val table : Table.t
-  end
-
-  module Rel_members : sig
-    include module type of Rel_members
-
-    val table : Table.t
-  end
-
-  module Rel_tags : sig
-    include module type of Rel_tags
-
-    val table : Table.t
-  end
-end
-
-(** [module Base = Osm_base.Bind (struct let db = db end)]: then [Base.Nodes.table] is the
-    stored table and [Base.Nodes.id] the same descriptor as [Osm_base.Nodes.id].
-    @raise Storage_error if a table is missing or does not match its declaration. *)
-module Bind (_ : sig
-  val db : Db.t
-end) : TABLES
-
-val tables : Db.t -> (module TABLES)
-(** {!Bind}, as a first-class module. *)
+    Each table module gives [table db], the stored table bound to the module's
+    descriptors ([Q.scan (Nodes.table db)], then [Nodes.id] in expressions). *)
 
 (** {1 Loading} *)
 

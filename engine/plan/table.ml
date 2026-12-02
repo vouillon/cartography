@@ -3,7 +3,7 @@ type def = { def_id : Expr.table_id; mutable decls : decl list (* in reverse *) 
 
 type data =
   | Columns of Column.any array
-  | Chunks of { count : int; read : int -> Column.any array }
+  | Chunks of { count : int; read : int -> int list -> Column.any array }
 
 type t = {
   id : Expr.table_id;
@@ -22,6 +22,7 @@ let fresh_id table =
 
 let define name = { def_id = fresh_id name; decls = [] }
 let def_name def = def.def_id.table
+let def_id def = def.def_id
 let declared def = List.rev_map (fun (Decl c) -> (c.Expr.name, Type.Any c.ty)) def.decls
 
 let check_name ~what name =
@@ -185,7 +186,16 @@ let build ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
   List.iter (verify_unique t) unique;
   t
 
-let make ~name columns =
+let of_columns def columns ~sorted_by ~unique =
+  let length =
+    if Array.length columns = 0 then 0
+    else
+      let (Column.Any c) = columns.(0) in
+      Column.length c
+  in
+  { id = def.def_id; schema = schema_of_def def; data = Columns columns; length; sorted_by; unique }
+
+let make ?(sorted_by = []) ?(unique = []) ~name columns =
   let schema =
     Array.of_list
       (List.map (fun (n, Column.Any c) -> (n, Type.Any (Column.ty c))) columns)
@@ -202,8 +212,8 @@ let make ~name columns =
     schema;
     data = Columns columns;
     length;
-    sorted_by = [];
-    unique = [];
+    sorted_by;
+    unique;
   }
 
 let chunked def ~length ~chunks ~read ~sorted_by ~unique =
@@ -229,12 +239,14 @@ let schema t = t.schema
 let sorted_by t = t.sorted_by
 let unique t = t.unique
 
-let iter_chunks t f =
+let iter_chunks ?columns t f =
+  let all = List.init (Array.length t.schema) Fun.id in
+  let columns = Option.value columns ~default:all in
   match t.data with
-  | Columns c -> f c
+  | Columns c -> f (Array.of_list (List.map (fun j -> c.(j)) columns))
   | Chunks { count; read } ->
       for i = 0 to count - 1 do
-        f (read i)
+        f (read i columns)
       done
 
 exception Enough

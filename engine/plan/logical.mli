@@ -15,6 +15,13 @@ and node =
   | Order_by of int list * t
   | Group_by of { keys : int list; aggs : Rexpr.any_agg array; input : t }
   | Distinct of t
+  | Window of {
+      within : int list;
+      order_by : int list;
+      funcs : Rexpr.any_win array;
+      input : t;
+    }  (** Output: the input columns, then one column per function. *)
+  | Limit of int * t
 
 val scan : Table.t -> t
 val filter : bool Expr.t -> t -> t
@@ -27,5 +34,13 @@ val join : join_kind -> on:On.t -> t -> t -> t
 val order_by : Exprs.t -> t -> t
 val group_by : Exprs.t -> Exprs.t -> t -> t
 val distinct : t -> t
+val window : within:Exprs.t -> order_by:Exprs.t -> Exprs.t -> t -> t
+val limit : int -> t -> t
+
+val bind : Table.def -> t -> t
+(** The same rows, with the columns of the declaration, in its order: each declared
+    column is the output column of the same name and type, whose descriptor then refers
+    to it. *)
+
 val alias : string -> t -> t
 val join_kind_name : join_kind -> string

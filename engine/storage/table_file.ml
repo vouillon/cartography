@@ -166,12 +166,11 @@ let open_ ~dir ~dict =
 
 let manifest t = t.manifest
 
-let read t i =
-  Array.mapi
-    (fun j f ->
-      let (Type.Any ty) = t.types.(j) in
-      Column.Any (Column_file.read f ty ~dict:t.dict i))
-    t.files
+let read_column t i j =
+  let (Type.Any ty) = t.types.(j) in
+  Column.Any (Column_file.read t.files.(j) ty ~dict:t.dict i)
+
+let read t i = Array.init (Array.length t.files) (read_column t i)
 
 let column_bytes dir (m : Manifest.t) =
   List.mapi

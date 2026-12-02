@@ -8,31 +8,14 @@
    Osm_base descriptors change. *)
 
 open Engine
+open Osm_base
 
-(* The tables the query uses: Osm_base descriptors, bound to data. *)
-module type BASE = sig
-  module Nodes : sig
-    include module type of Osm_base.Nodes
-
-    val table : Table.t
-  end
-
-  module Way_tags : sig
-    include module type of Osm_base.Way_tags
-
-    val table : Table.t
-  end
-
-  module Way_nodes : sig
-    include module type of Osm_base.Way_nodes
-
-    val table : Table.t
-  end
-end
+(* The tables the query uses: data behind the Osm_base descriptors. *)
+type base = { nodes : Table.t; way_tags : Table.t; way_nodes : Table.t }
 
 (* ---- Synthetic base tables, in memory ---- *)
 
-module Synthetic : BASE = struct
+module Synthetic = struct
   (* Coordinates in 1e-7 degree, around Monaco. Node [k] sits on a grid. *)
   let node_ids = List.init 16 (fun k -> k + 1)
   let lon_of k = 74_200_000 + (k mod 4 * 2_000)
@@ -49,49 +32,42 @@ module Synthetic : BASE = struct
       (15, [ ("highway", "service"); ("name", "Impasse") ], [ 15; 11; 7; 3 ]);
     ]
 
-  module Nodes = struct
-    include Osm_base.Nodes
-
-    let table =
+  let nodes =
+    Nodes.(
       Table.build def ~sorted_by:[ id ] ~unique:[ id ]
         [
           Table.values id node_ids;
           Table.values lon (List.map lon_of node_ids);
           Table.values lat (List.map lat_of node_ids);
-        ]
-  end
+        ])
 
-  module Way_tags = struct
-    include Osm_base.Way_tags
-
+  let way_tags =
     let rows =
       List.concat_map
         (fun (w, tags, _) -> List.sort compare tags |> List.map (fun (k, v) -> (w, k, v)))
         ways
-
-    let table =
+    in
+    Way_tags.(
       Table.build def ~sorted_by:[ way; key ] ~unique:[ way; key ]
         [
           Table.values way (List.map (fun (w, _, _) -> w) rows);
           Table.values key (List.map (fun (_, k, _) -> k) rows);
           Table.values value (List.map (fun (_, _, v) -> v) rows);
-        ]
-  end
+        ])
 
-  module Way_nodes = struct
-    include Osm_base.Way_nodes
-
+  let way_nodes =
     let rows =
       List.concat_map (fun (w, _, nodes) -> List.mapi (fun s n -> (w, s, n)) nodes) ways
-
-    let table =
+    in
+    Way_nodes.(
       Table.build def ~sorted_by:[ way; seq ] ~unique:[ way; seq ]
         [
           Table.values way (List.map (fun (w, _, _) -> w) rows);
           Table.values seq (List.map (fun (_, s, _) -> s) rows);
           Table.values node (List.map (fun (_, _, n) -> n) rows);
-        ]
-  end
+        ])
+
+  let base = { nodes; way_tags; way_nodes }
 end
 
 (* ---- Or the base tables of a database ---- *)
@@ -104,13 +80,12 @@ let rec remove path =
   | _ -> Sys.remove path
   | exception Unix.Unix_error _ -> ()
 
-let stored db : (module BASE) =
-  let module T = (val Osm_base.tables db) in
-  (module T)
+let stored db =
+  { nodes = Nodes.table db; way_tags = Way_tags.table db; way_nodes = Way_nodes.table db }
 
-let base : (module BASE) =
+let base =
   match Sys.argv with
-  | [| _ |] -> (module Synthetic)
+  | [| _ |] -> Synthetic.base
   | [| _; file |] when Filename.check_suffix file ".pbf" ->
       let dir = Filename.temp_file "way_assembly" ".db" in
       Sys.remove dir;
@@ -127,10 +102,6 @@ let base : (module BASE) =
       prerr_endline "usage: way_assembly.exe [FILE.osm.pbf | DB_DIR]";
       exit 2
 
-module Osm_base = (val base)
-
-open Osm_base
-
 (* ---- Expressions used below ---- *)
 
 let list_mid_range l = E.((list_min l + list_max l) / int 2)
@@ -139,17 +110,17 @@ let hilbert = Spatial.Hilbert.expr
 (* ---- The query ---- *)
 
 let highways =
-  Q.scan Way_tags.table
+  Q.scan base.way_tags
   |> Q.filter E.(Way_tags.key = string "highway")
   |> Q.select [ Way_tags.way; Way_tags.value |> as_ "category" ]
 
 let highway_nodes =
-  Q.scan Way_nodes.table
+  Q.scan base.way_nodes
   |> Q.semi_join ~on:[ Way_nodes.way, Way_tags.way ] highways
 
 let located =
   highway_nodes
-  |> Q.join ~on:[ Way_nodes.node, Nodes.id ] (Q.scan Nodes.table)
+  |> Q.join ~on:[ Way_nodes.node, Nodes.id ] (Q.scan base.nodes)
   |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
 
 let ways =

@@ -421,6 +421,15 @@ let queries t u =
            ] );
     ("order_by", t |> Q.order_by [ T.s; T.f; T.i ]);
     ("group_by join", u |> Q.group_by [ U.s; U.k ] [ Agg.count; Agg.sum U.v ]);
+    (* Column pruning: these read a few columns of the stored tables. *)
+    ("select lists", t |> Q.filter E.(T.b = bool true) |> Q.select [ T.sl; T.ill ]);
+    ( "window on u",
+      u
+      |> Q.group_by [ U.k; U.s ] [ Agg.max U.v |> as_ "v" ]
+      |> Q.window ~within:[ U.k ] ~order_by:[ U.s ]
+           [ Win.lag (col "v") |> as_ "pv"; Win.running_count E.(col "v" > int 0) |> as_ "n" ]
+      |> Q.select [ U.k; col "pv"; col "n" ] );
+    ("limit", u |> Q.select [ U.v ] |> Q.limit 7);
   ]
 
 let query_test =
@@ -439,6 +448,10 @@ let query_test =
           let td = Db.table db "t" ~def:T.def and ud = Db.table db "u" ~def:U.def in
           (* The stored table keeps the declared order. *)
           Plan.sorted_by (Q.plan (Q.scan ud)) = [ "u.k" ]
+          (* Only the columns used are decoded. *)
+          && Plan.scanned_columns
+               (List.hd (Plan.inputs (Q.plan (Q.scan td |> Q.select [ T.s; T.l ]))))
+             = Some [ "s"; "l" ]
           && List.for_all2
                (fun (name, mem) (_, disk) ->
                  let expected = sort_rows (Q.to_rows mem) in

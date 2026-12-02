@@ -1,0 +1,73 @@
+open Engine
+
+let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
+
+(* One descriptor per profile and direction, named [<profile>_<dir>_<suffix>]. *)
+let per_direction def suffix =
+  let cols =
+    List.concat_map
+      (fun (p : Profile.t) ->
+        List.map
+          (fun d -> ((p.name, d), Table.int def (p.name ^ "_" ^ dir_name d ^ "_" ^ suffix)))
+          [ Profile.Forward; Profile.Backward ])
+      Profile.all
+  in
+  fun (p : Profile.t) d -> List.assoc (p.name, d) cols
+
+let per_profile def suffix =
+  let cols = List.map (fun (p : Profile.t) -> (p.name, Table.bool def (p.name ^ "_" ^ suffix))) Profile.all in
+  fun (p : Profile.t) -> List.assoc p.name cols
+
+module Ways = struct
+  let path = "routing/ways"
+  let def = Table.define "ways"
+  let table db = Db.table db path ~def
+  let way = Table.int def "way"
+  let speed = per_direction def "kmh"
+end
+
+module Points = struct
+  let path = "routing/points"
+  let def = Table.define "points"
+  let table db = Db.table db path ~def
+  let way = Table.int def "way"
+  let seq = Table.int def "seq"
+  let node = Table.int def "node"
+  let lon = Table.int def "lon"
+  let lat = Table.int def "lat"
+  let is_vertex = Table.bool def "is_vertex"
+  let piece = Table.int def "piece"
+  let next_node = Table.int def "next_node"
+  let next_lon = Table.int def "next_lon"
+  let next_lat = Table.int def "next_lat"
+  let hop_out = Table.bool def "hop_out"
+  let hop_in = Table.bool def "hop_in"
+  let blocked = per_profile def "blocked"
+end
+
+module Vertices = struct
+  let path = "routing/vertices"
+  let def = Table.define "vertices"
+  let table db = Db.table db path ~def
+  let vertex = Table.int def "vertex"
+  let node = Table.int def "node"
+  let lon = Table.int def "lon"
+  let lat = Table.int def "lat"
+  let blocked = per_profile def "blocked"
+end
+
+module Edges = struct
+  let path = "routing/edges"
+  let def = Table.define "edges"
+  let table db = Db.table db path ~def
+  let source = Table.int def "source"
+  let target = Table.int def "target"
+  let way = Table.int def "way"
+  let piece = Table.int def "piece"
+  let source_node = Table.int def "source_node"
+  let target_node = Table.int def "target_node"
+  let length_dm = Table.int def "length_dm"
+  let time = per_direction def "ds"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+end

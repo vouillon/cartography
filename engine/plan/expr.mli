@@ -16,6 +16,7 @@ type cmp = Eq | Ne | Lt | Le | Gt | Ge
 
 type _ t =
   | Const : 'a Type.t * 'a -> 'a t
+  | Null : 'a Type.t -> 'a t
   | Column : 'a column_ref -> 'a t
   | Name : string * 'a Type.t option -> 'a t
       (** [col "name"] or [col "alias.name"], optionally typed. *)
@@ -34,6 +35,7 @@ type _ t =
   | List_length : 'a list t -> int t
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
+  | List_append : 'a list t * 'a t -> 'a list t
   | Func1 : {
       name : string;
       arg : 'a Type.t;
@@ -53,6 +55,7 @@ type _ t =
     }
       -> 'c t
   | Agg : 'a agg -> 'a t
+  | Win : 'a win -> 'a t
 
 and _ agg =
   | Count : int agg
@@ -72,6 +75,17 @@ and _ agg =
     }
       -> 'a agg
 
+(** Window functions: computed for each row from the rows of its partition, in the
+    window's order (see [Q.window]). *)
+and _ win =
+  | Index : int win
+  | Is_first : bool win
+  | Is_last : bool win
+  | Running_sum : { exclusive : bool; x : int t } -> int win
+  | Running_count : { exclusive : bool; cond : bool t } -> int win
+  | Lag : 'a t -> 'a win
+  | Lead : 'a t -> 'a win
+
 and any = Any : 'a t -> any
 
 and group = { length : int; inputs : (any * Slice.any) list }
@@ -90,10 +104,14 @@ val describe : 'a t -> string
 (** A short description for error messages. *)
 
 val default_name : 'a t -> string option
-(** The output name of an expression in a select list or an aggregate list: the [as_]
-    name, the column name of a reference, ["count"], the name of a UDF, or the column name
-    of the argument of a built-in aggregate on a column. [None] for other computed
-    expressions. *)
+(** The output name of an expression in a select list, an aggregate list or a window list:
+    the [as_] name, the column name of a reference, ["count"], the name of a UDF, the column
+    name of the argument of a built-in aggregate on a column, or ["index"], ["is_first"],
+    ["is_last"]. [None] for other computed expressions. *)
+
+val agg_prefixed_name : 'a t -> string option
+(** For a built-in aggregate on a column without [as_]: its name prefixed by the
+    aggregate's ([min_v] for [Agg.min v]), used when the default name is taken. *)
 
 val cmp_name : cmp -> string
 (** ["="], ["<>"], ... *)

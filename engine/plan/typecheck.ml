@@ -9,6 +9,7 @@ let rec expr : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any =
   let check ty e = check ~context s ty e in
   match e with
   | Expr.Const (ty, v) -> Any (Const (ty, v))
+  | Expr.Null ty -> Any (Null ty)
   | Expr.Column _ | Expr.Name _ -> (
       let i = Schema.resolve ~context s e in
       let (Type.Any ty) = s.(i).ty in
@@ -60,6 +61,13 @@ let rec expr : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any =
       | ty ->
           Error.fail "%s: list_max of %s, which has type %s" context (Expr.describe l)
             (Type.to_string ty))
+  | Expr.List_append (l, x) -> (
+      let (Any rl) = expr ~context s l in
+      match Rexpr.ty rl with
+      | Type.List ty -> Any (List_append (rl, check ty x))
+      | ty ->
+          Error.fail "%s: list_append to %s, which has type %s" context (Expr.describe l)
+            (Type.to_string ty))
   | Expr.Func1 { name; arg; ret; f; x } -> Any (Func1 { name; ret; f; x = check arg x })
   | Expr.Func2 { name; arg1; arg2; ret; f; x; y } ->
       Any (Func2 { name; ret; f; x = check arg1 x; y = check arg2 y })
@@ -67,6 +75,11 @@ let rec expr : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any =
       Error.fail
         "%s: %s is an aggregate; aggregates are only allowed in the aggregate list of \
          Q.group_by"
+        context (Expr.describe e)
+  | Expr.Win _ ->
+      Error.fail
+        "%s: %s is a window function; window functions are only allowed in the list of \
+         Q.window"
         context (Expr.describe e)
 
 (* [b] must have the type of [a], already resolved as [ra]. *)
@@ -130,4 +143,29 @@ let rec agg : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_agg =
       Error.fail
         "%s: %s is not an aggregate; the aggregate list of Q.group_by takes Agg.count, \
          Agg.sum, Agg.list, ..."
+        context (Expr.describe e)
+
+let rec win : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_win =
+ fun ~context s e ->
+  match e with
+  | Expr.As (_, e) -> win ~context s e
+  | Expr.Win w -> (
+      match w with
+      | Expr.Index -> Any_win Index
+      | Expr.Is_first -> Any_win Is_first
+      | Expr.Is_last -> Any_win Is_last
+      | Expr.Running_sum { exclusive; x } ->
+          Any_win (Running_sum { exclusive; x = check ~context s Type.Int x })
+      | Expr.Running_count { exclusive; cond } ->
+          Any_win (Running_count { exclusive; cond = check ~context s Type.Bool cond })
+      | Expr.Lag x ->
+          let (Any r) = expr ~context s x in
+          Any_win (Lag r)
+      | Expr.Lead x ->
+          let (Any r) = expr ~context s x in
+          Any_win (Lead r))
+  | _ ->
+      Error.fail
+        "%s: %s is not a window function; the list of Q.window takes Win.index, \
+         Win.running_sum, Win.lag, ..."
         context (Expr.describe e)

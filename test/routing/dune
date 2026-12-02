@@ -1,0 +1,23 @@
+; M7 graph extraction: queries (osm_routing) against the independent reference
+; (ref/), on synthetic elements and on the data files (missing ones print SKIP).
+
+(test
+ (name test_routing)
+ (modules test_routing)
+ (libraries
+  engine
+  osm_base
+  osm_routing
+  routing_reference
+  spatial
+  unix
+  qcheck-core
+  qcheck-core.runner)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))

@@ -1,0 +1,234 @@
+open Engine
+open Osm_base
+open Route_tables
+
+type base = { nodes : Table.t; node_tags : Table.t; way_nodes : Table.t; way_tags : Table.t }
+
+let base_of_db db =
+  {
+    nodes = Nodes.table db;
+    node_tags = Node_tags.table db;
+    way_nodes = Way_nodes.table db;
+    way_tags = Way_tags.table db;
+  }
+
+type store = path:string -> Table.def -> Q.t -> Table.t
+
+let in_db db ~path def q =
+  Db.materialize db path (Q.bind def q);
+  Db.table db path ~def
+
+let in_memory ~path:_ def q = Q.to_table ~def q
+
+(* ---- Profiles as aggregates over the tags of an element ---- *)
+
+let tags g key value =
+  let k = Group.column g key and v = Group.column g value in
+  List.init (Group.length g) (fun i -> (Slice.get k i, Slice.get v i))
+
+let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
+
+(* The speed of a way for a profile and direction, from the way's tags. *)
+let way_speed (p : Profile.t) d =
+  Agg.udf
+    (p.name ^ "_" ^ dir_name d ^ "_kmh")
+    Type.int [ Way_tags.key; Way_tags.value ]
+    (fun g out ->
+      let s = p.way (tags g Way_tags.key Way_tags.value) in
+      match if d = Forward then s.forward else s.backward with
+      | Some kmh -> Builder.add out kmh
+      | None -> Builder.add_null out)
+
+(* Whether a node blocks a profile, from the node's tags. *)
+let node_blocks (p : Profile.t) =
+  Agg.udf (p.name ^ "_blocked") Type.bool [ Node_tags.key; Node_tags.value ] (fun g out ->
+      Builder.add out (p.blocks (tags g Node_tags.key Node_tags.value)))
+
+let each_profile f = Exprs.of_list (List.concat_map f Profile.all)
+let both_directions f = [ f Profile.Forward; f Profile.Backward ]
+
+(* ---- Routable ways ---- *)
+
+let ways base =
+  let candidates =
+    Q.scan base.way_tags
+    |> Q.filter
+         E.(
+           Way_tags.key = string "highway"
+           || (Way_tags.key = string "route" && Way_tags.value = string "ferry"))
+  in
+  let speeds = each_profile (fun p -> both_directions (fun d -> E.Any (way_speed p d))) in
+  let open_somewhere =
+    List.concat_map (fun p -> both_directions (fun d -> E.(not (is_null (Ways.speed p d))))) Profile.all
+    |> function
+    | [] -> E.bool false
+    | c :: cs -> List.fold_left (fun a b -> E.(a || b)) c cs
+  in
+  Q.scan base.way_tags
+  |> Q.semi_join ~on:[ (Way_tags.way, Way_tags.way) ] (candidates |> Q.alias "candidate")
+  |> Q.group_by [ Way_tags.way ] speeds
+  |> Q.bind Ways.def
+  |> Q.filter open_somewhere
+
+(* ---- Points: the way nodes, flagged where ways are cut ---- *)
+
+let barriers base =
+  Q.scan base.node_tags
+  |> Q.semi_join
+       ~on:[ (Node_tags.node, Node_tags.node) ]
+       (Q.scan base.node_tags
+       |> Q.filter E.(Node_tags.key = string "barrier")
+       |> Q.alias "barrier")
+  |> Q.group_by [ Node_tags.node ] (each_profile (fun p -> [ E.Any (node_blocks p) ]))
+
+let points base ~ways =
+  let route_rows =
+    Q.scan base.way_nodes |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
+  in
+  let uses = route_rows |> Q.group_by [ Way_nodes.node ] [ Agg.count |> as_ "uses" ] in
+  let blocked (p : Profile.t) =
+    let name = p.name ^ "_blocked" in
+    E.(coalesce (col name) (bool false)) |> as_ name
+  in
+  route_rows
+  (* Everything known about each node: coordinates (null when the node is missing
+     from the extract), number of uses by routable ways, barrier. *)
+  |> Q.left_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
+  |> Q.left_join ~on:[ (Way_nodes.node, Way_nodes.node) ] (uses |> Q.alias "rc")
+  |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (barriers base)
+  |> Q.with_column "located" E.(not (is_null Nodes.id))
+  |> Q.with_column "barrier" E.(not (is_null Node_tags.node))
+  (* Neighbours along the way. *)
+  |> Q.window ~within:[ Way_nodes.way ] ~order_by:[ Way_nodes.seq ]
+       [
+         Win.is_first;
+         Win.is_last;
+         Win.lag (col "located") |> as_ "prev_located";
+         Win.lead (col "located") |> as_ "next_located";
+         Win.lag Way_nodes.node |> as_ "prev_node";
+         Win.lead Way_nodes.node |> as_ "next_node";
+         Win.lead Nodes.lon |> as_ "next_lon";
+         Win.lead Nodes.lat |> as_ "next_lat";
+       ]
+  (* A way is cut at junctions, ends, barriers and next to missing nodes
+     ([prev_located] is null only on the first row, which is a vertex anyway). *)
+  |> Q.with_column "is_vertex"
+       E.(
+         col "located"
+         && (col "uses" >= int 2
+            || col "barrier"
+            || col "is_first"
+            || col "is_last"
+            || not (col "prev_located")
+            || not (col "next_located")))
+  (* The k-th edge of a way starts at its k-th vertex. *)
+  |> Q.window ~within:[ Way_nodes.way ] ~order_by:[ Way_nodes.seq ]
+       [ Win.running_count (col "is_vertex") |> as_ "piece" ]
+  |> Q.filter (col "located")
+  |> Q.select
+       (Exprs.of_list
+          ([
+             E.Any Way_nodes.way;
+             E.Any Way_nodes.seq;
+             E.Any Way_nodes.node;
+             E.Any Nodes.lon;
+             E.Any Nodes.lat;
+             E.Any (col "is_vertex");
+             E.Any (col "piece");
+             E.Any (col "next_node");
+             E.Any (col "next_lon");
+             E.Any (col "next_lat");
+             (* A hop joins two consecutive, located, distinct nodes. *)
+             E.Any
+               (E.(coalesce (col "next_located") (bool false) && Way_nodes.node <> col "next_node")
+               |> as_ "hop_out");
+             E.Any
+               (E.(coalesce (col "prev_located") (bool false) && Way_nodes.node <> col "prev_node")
+               |> as_ "hop_in");
+           ]
+          @ List.map (fun p -> E.Any (blocked p)) Profile.all))
+
+(* ---- Vertices: the ends of edges, numbered in Hilbert order ---- *)
+
+let vertices ~points =
+  Q.scan points
+  |> Q.filter E.(Points.is_vertex && (Points.hop_in || Points.hop_out))
+  |> Q.group_by [ Points.node ]
+       (Exprs.of_list
+          ([ E.Any (Agg.first Points.lon); E.Any (Agg.first Points.lat) ]
+          @ List.map (fun p -> E.Any (Agg.first (Points.blocked p))) Profile.all))
+  |> Q.with_column "hilbert" (Spatial.Hilbert.expr (col "lon") (col "lat"))
+  |> Q.window ~within:[] ~order_by:[ col "hilbert"; Points.node ] [ Win.index |> as_ "vertex" ]
+  |> Q.select
+       (Exprs.of_list
+          ([ E.Any (col "vertex"); E.Any Points.node; E.Any (col "lon"); E.Any (col "lat") ]
+          @ List.map (fun (p : Profile.t) -> E.Any (col (p.name ^ "_blocked"))) Profile.all))
+
+(* ---- Edges: runs of hops between vertices ---- *)
+
+let length_dm = E.func2 "length_dm" Type.(list int) Type.(list int) Type.int Geo.length_dm
+
+let travel_time (p : Profile.t) d =
+  let blocked =
+    E.(col ("source." ^ p.name ^ "_blocked") || col ("target." ^ p.name ^ "_blocked"))
+  in
+  let time =
+    E.func2 "time_ds" Type.int Type.int Type.int
+      (fun length speed -> Profile.time_ds ~length_dm:length ~speed_kmh:speed)
+      (col "length_dm") (Ways.speed p d)
+  in
+  E.(if_ blocked ~then_:(null Type.int) ~else_:time)
+  |> as_ (p.name ^ "_" ^ dir_name d ^ "_ds")
+
+let edges ~ways ~points ~vertices =
+  Q.scan points
+  |> Q.filter Points.hop_out
+  |> Q.group_by [ Points.way; Points.piece ]
+       [
+         Agg.first Points.node |> as_ "source_node";
+         Agg.last Points.next_node |> as_ "target_node";
+         Agg.list Points.lon |> as_ "lons";
+         Agg.list Points.lat |> as_ "lats";
+         Agg.last Points.next_lon |> as_ "end_lon";
+         Agg.last Points.next_lat |> as_ "end_lat";
+       ]
+  |> Q.join ~on:[ (Points.way, Ways.way) ] (Q.scan ways)
+  |> Q.join ~on:[ (col "source_node", Vertices.node) ] (Q.scan vertices |> Q.alias "source")
+  |> Q.join ~on:[ (col "target_node", Vertices.node) ] (Q.scan vertices |> Q.alias "target")
+  |> Q.with_column "shape_lons" E.(list_append (col "lons") (col "end_lon"))
+  |> Q.with_column "shape_lats" E.(list_append (col "lats") (col "end_lat"))
+  |> Q.with_column "length_dm" (length_dm (col "shape_lons") (col "shape_lats"))
+  |> Q.select
+       (Exprs.of_list
+          ([
+             E.Any (col "source.vertex" |> as_ "source");
+             E.Any (col "target.vertex" |> as_ "target");
+             E.Any Points.way;
+             E.Any Points.piece;
+             E.Any (col "source_node");
+             E.Any (col "target_node");
+             E.Any (col "length_dm");
+           ]
+          @ List.concat_map
+              (fun p -> both_directions (fun d -> E.Any (travel_time p d)))
+              Profile.all
+          @ [ E.Any (col "shape_lons" |> as_ "lons"); E.Any (col "shape_lats" |> as_ "lats") ]))
+  |> Q.order_by [ col "source"; Points.way; Points.piece ]
+
+(* ---- All of it ---- *)
+
+type result = { ways : Table.t; points : Table.t; vertices : Table.t; edges : Table.t }
+
+let run ?(stage = fun _ f -> f ()) (store : store) base =
+  let ways = stage "ways" (fun () -> store ~path:Ways.path Ways.def (ways base)) in
+  let points =
+    stage "points" (fun () -> store ~path:Points.path Points.def (points base ~ways))
+  in
+  let vertices =
+    stage "vertices" (fun () -> store ~path:Vertices.path Vertices.def (vertices ~points))
+  in
+  let edges =
+    stage "edges" (fun () ->
+        store ~path:Edges.path Edges.def (edges ~ways ~points ~vertices))
+  in
+  { ways; points; vertices; edges }

@@ -1,0 +1,3 @@
+(library
+ (name osm_routing)
+ (libraries engine osm_base spatial))

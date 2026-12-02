@@ -1,0 +1,85 @@
+(** The tables of the routing graph, stored under [routing/] (all sorted, see each).
+    Per-profile columns are named after the profile: [car_fwd_kmh], [car_blocked],
+    [car_fwd_ds], ... *)
+
+open Engine
+
+module Ways : sig
+  (** Routable ways and their speeds. Sorted by [way], unique. *)
+
+  val path : string
+  val def : Table.def
+  val way : int E.t
+
+  val speed : Profile.t -> Profile.direction -> int E.t
+  (** km/h, null when closed. *)
+
+  val table : Db.t -> Table.t
+end
+
+module Points : sig
+  (** The located nodes of routable ways, in way order, with what cutting needs. Sorted
+      by [way], [piece], [seq]. *)
+
+  val path : string
+  val def : Table.def
+  val way : int E.t
+  val seq : int E.t
+  val node : int E.t
+  val lon : int E.t
+  val lat : int E.t
+
+  val is_vertex : bool E.t
+  (** The way is cut here. *)
+
+  val piece : int E.t
+  (** Number of the edge of the way that starts here or runs through here. *)
+
+  val next_node : int E.t
+  val next_lon : int E.t
+  val next_lat : int E.t
+
+  val hop_out : bool E.t
+  (** A hop starts here: the next node of the way is located and is another node. *)
+
+  val hop_in : bool E.t
+  val blocked : Profile.t -> bool E.t
+  val table : Db.t -> Table.t
+end
+
+module Vertices : sig
+  (** Sorted by [vertex] (dense, from 0, in Hilbert order of the coordinates), unique; also
+      unique on [node]. *)
+
+  val path : string
+  val def : Table.def
+  val vertex : int E.t
+  val node : int E.t
+  val lon : int E.t
+  val lat : int E.t
+  val blocked : Profile.t -> bool E.t
+  val table : Db.t -> Table.t
+end
+
+module Edges : sig
+  (** Sorted by [source], [way], [piece]. *)
+
+  val path : string
+  val def : Table.def
+  val source : int E.t
+  val target : int E.t
+  val way : int E.t
+  val piece : int E.t
+  val source_node : int E.t
+  val target_node : int E.t
+  val length_dm : int E.t
+
+  val time : Profile.t -> Profile.direction -> int E.t
+  (** Deciseconds, [Forward] from source to target; null when closed. *)
+
+  val lons : int list E.t
+  val lats : int list E.t
+  (** The shape, source first, target last. *)
+
+  val table : Db.t -> Table.t
+end

@@ -30,6 +30,7 @@ module E = struct
   let float x = Const (D.Type.Float, x)
   let bool x = Const (D.Type.Bool, x)
   let string x = Const (D.Type.String, x)
+  let null ty = Null ty
   let col ?ty name = Name (name, ty)
   let as_ name e = As (name, e)
   let ( + ) a b = Int_op (Add, a, b)
@@ -58,6 +59,7 @@ module E = struct
   let list_length l = List_length l
   let list_min l = List_min l
   let list_max l = List_max l
+  let list_append l x = List_append (l, x)
   let func1 name arg ret f x = Func1 { name; arg; ret; f; x }
   let func2 name arg1 arg2 ret f x y = Func2 { name; arg1; arg2; ret; f; x; y }
 end
@@ -148,6 +150,18 @@ module Agg = struct
   let udf name ret inputs f = Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
 end
 
+module Win = struct
+  open P.Expr
+
+  let index = Win Index
+  let is_first = Win Is_first
+  let is_last = Win Is_last
+  let running_sum ?(exclusive = false) x = Win (Running_sum { exclusive; x })
+  let running_count ?(exclusive = false) cond = Win (Running_count { exclusive; cond })
+  let lag x = Win (Lag x)
+  let lead x = Win (Lead x)
+end
+
 module Column = struct
   module C = D.Column
   module B = Engine_buffer
@@ -211,16 +225,27 @@ module Plan = struct
     | Merge_join of join_kind
     | Group_by
     | Distinct
+    | Window
+    | Limit
 
   let operator (p : t) =
     match p.op with
-    | P.Physical.Scan table -> Scan (P.Table.name table)
+    | P.Physical.Scan { table; _ } -> Scan (P.Table.name table)
     | P.Physical.Filter _ -> Filter
     | P.Physical.Project _ -> Project
     | P.Physical.Sort _ -> Sort
     | P.Physical.Merge_join { kind; _ } -> Merge_join kind
     | P.Physical.Group_by _ -> Group_by
     | P.Physical.Distinct -> Distinct
+    | P.Physical.Window _ -> Window
+    | P.Physical.Limit _ -> Limit
+
+  let scanned_columns (p : t) =
+    match p.op with
+    | P.Physical.Scan { table; columns } ->
+        let names = Array.of_list (P.Table.column_names table) in
+        Some (List.map (fun i -> names.(i)) columns)
+    | _ -> None
 
   let inputs (p : t) = p.inputs
 
@@ -229,6 +254,7 @@ module Plan = struct
 
   let columns (p : t) = Array.to_list (Array.map P.Schema.display p.schema)
   let sorted_by_positions = P.Physical.sorted_by_positions
+  let monotone_positions = P.Physical.monotone_positions
   let unique_positions = P.Physical.unique_positions
   let sorted_by p = names p (sorted_by_positions p)
   let unique p = List.map (names p) (unique_positions p)
@@ -284,6 +310,16 @@ module Q = struct
   let order_by = P.Logical.order_by
   let group_by = P.Logical.group_by
   let distinct = P.Logical.distinct
+
+  (* Planned at once, so that an order that is not total is reported where the
+     window is written. *)
+  let window ~within ~order_by funcs q =
+    let w = P.Logical.window ~within ~order_by funcs q in
+    ignore (P.Physical.plan w : P.Physical.t);
+    w
+
+  let limit = P.Logical.limit
+  let bind = P.Logical.bind
   let alias = P.Logical.alias
   let columns (q : t) = Array.to_list (Array.map P.Schema.display q.schema)
   let plan = P.Physical.plan
@@ -303,7 +339,8 @@ module Q = struct
     iter_rows ?batch_size (fun r -> rows := Row.values r :: !rows) q;
     List.rev !rows
 
-  let to_table ?batch_size (q : t) =
+  let to_table ?batch_size ?def (q : t) =
+    let q = match def with Some d -> bind d q | None -> q in
     Array.iter
       (fun (e : P.Schema.entry) ->
         match
@@ -319,10 +356,16 @@ module Q = struct
               (String.concat ", " (List.map P.Schema.display l))
         | _ -> ())
       q.schema;
-    let columns = X.Exec.collect ?batch_size (plan q) in
-    P.Table.make ~name:"result"
-      (Array.to_list
-         (Array.mapi (fun i (e : P.Schema.entry) -> (e.name, columns.(i))) q.schema))
+    let p = plan q in
+    let columns = X.Exec.collect ?batch_size p in
+    let sorted_by = P.Physical.sorted_by_positions p
+    and unique = P.Physical.unique_positions p in
+    match def with
+    | Some d -> P.Table.of_columns d columns ~sorted_by ~unique
+    | None ->
+        P.Table.make ~sorted_by ~unique ~name:"result"
+          (Array.to_list
+             (Array.mapi (fun i (e : P.Schema.entry) -> (e.name, columns.(i))) q.schema))
 end
 
 module Db = struct

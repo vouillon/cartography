@@ -100,3 +100,60 @@ let last col : agg =
 
 let list col : agg = fun rs -> Value.List (non_null col rs)
 let distinct rows = List.sort_uniq compare_rows rows
+
+(* Window functions: rows sorted by [within @ order], partitions are runs of
+   equal [within] values, each row extended with one value per function. *)
+type win =
+  | Index
+  | Is_first
+  | Is_last
+  | Running_sum of { exclusive : bool; col : int }
+  | Running_count of { exclusive : bool; cond : row -> bool option }
+  | Lag of int
+  | Lead of int
+
+let partitions within rows =
+  let rec go acc current = function
+    | [] -> List.rev (match current with [] -> acc | c -> List.rev c :: acc)
+    | r :: rs -> (
+        match current with
+        | c :: _ when compare_on within c r = 0 -> go acc (r :: current) rs
+        | [] -> go acc [ r ] rs
+        | c -> go (List.rev c :: acc) [ r ] rs)
+  in
+  go [] [] rows
+
+let window ~within ~order funcs rows =
+  let rows = sort_by (within @ order) rows in
+  List.concat_map
+    (fun part ->
+      let a = Array.of_list part in
+      let n = Array.length a in
+      let prefix_sum upto f =
+        let s = ref 0 in
+        for j = 0 to upto do
+          s := !s + f a.(j)
+        done;
+        !s
+      in
+      List.init n (fun i ->
+          a.(i)
+          @ List.map
+              (function
+                | Index -> Value.Int i
+                | Is_first -> Value.Bool (i = 0)
+                | Is_last -> Value.Bool (i = n - 1)
+                | Running_sum { exclusive; col } ->
+                    Value.Int
+                      (prefix_sum
+                         (if exclusive then i - 1 else i)
+                         (fun r -> match get r col with Value.Int x -> x | _ -> 0))
+                | Running_count { exclusive; cond } ->
+                    Value.Int
+                      (prefix_sum
+                         (if exclusive then i - 1 else i)
+                         (fun r -> if cond r = Some true then 1 else 0))
+                | Lag col -> if i = 0 then Value.Null else get a.(i - 1) col
+                | Lead col -> if i = n - 1 then Value.Null else get a.(i + 1) col)
+              funcs))
+    (partitions within rows)

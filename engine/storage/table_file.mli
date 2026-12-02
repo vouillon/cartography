@@ -53,5 +53,8 @@ val manifest : t -> Manifest.t
 val read : t -> int -> Column.any array
 (** Decodes row group [i], all columns. *)
 
+val read_column : t -> int -> int -> Column.any
+(** [read_column t i j] decodes column [j] of row group [i]. *)
+
 val column_bytes : string -> Manifest.t -> int list
 (** Size on disk of each column file of the table in this directory. *)

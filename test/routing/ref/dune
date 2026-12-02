@@ -1,0 +1,19 @@
+(library
+ (name routing_reference)
+ (modules routing_reference)
+ (libraries osm_pbf))
+
+(executable
+ (name ref_stats)
+ (modules ref_stats)
+ (libraries routing_reference))
+
+(executable
+ (name ref_test)
+ (modules ref_test)
+ (libraries routing_reference))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:ref_test.exe})))

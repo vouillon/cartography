@@ -45,8 +45,8 @@ let emit ~batch_size (columns : Column.any array) order sink =
 (* ---- Sources and streaming operators ---- *)
 
 (* Chunks of a stored table (row groups) are read one at a time. *)
-let scan ~batch_size table sink =
-  Table.iter_chunks table (fun columns ->
+let scan ~batch_size table columns sink =
+  Table.iter_chunks ~columns table (fun columns ->
       let n = if Array.length columns = 0 then 0 else column_length columns.(0) in
       let pos = ref 0 in
       while !pos < n do
@@ -425,11 +425,126 @@ let group_by ~batch_size (schema : Schema.t) keys aggs sink =
   in
   { push; finish }
 
+(* ---- Window ---- *)
+
+(* A batch received but not emitted yet: its rows (without selection), the
+   evaluated arguments of the functions, and where partitions start. *)
+type pending = { batch : Batch.t; args : Column.any option array; starts : bool array }
+
+let compact (b : Batch.t) =
+  match b.selection with
+  | None -> b
+  | Some _ ->
+      let rows = Array.init (Batch.rows b) (Batch.row b) in
+      {
+        length = Array.length rows;
+        columns = Array.map (fun c -> gather_any c rows) b.columns;
+        selection = None;
+      }
+
+(* Input sorted by partition, then by the window's order. Each batch is
+   held back until the first row of the next one is known, which tells
+   whether its last row ends a partition and gives [lead] its value. *)
+let window within (funcs : Rexpr.any_win array) sink =
+  let arg (Rexpr.Any_win w) b : Column.any option =
+    let ev e = Some (Column.Any (Eval.eval e b)) in
+    match w with
+    | Rexpr.Running_sum { x; _ } -> ev x
+    | Rexpr.Running_count { cond; _ } -> ev cond
+    | Rexpr.Lag e | Rexpr.Lead e -> ev e
+    | Rexpr.Index | Rexpr.Is_first | Rexpr.Is_last -> None
+  in
+  (* State carried from row to row, across batches. *)
+  let counters = Array.make (Array.length funcs) 0 in
+  let previous = ref None (* the last emitted batch *) in
+  let pending = ref None in
+  let emit p ~last_ends ~(next : pending option) =
+    let n = p.batch.length in
+    let ends i = if i < n - 1 then p.starts.(i + 1) else last_ends in
+    let column k (Rexpr.Any_win w) =
+      let ty = Rexpr.win_ty w in
+      let args = Option.map (Column.cast ty) in
+      let out =
+        Builder.create ?dict:(Option.bind p.args.(k) any_dict) ty
+      in
+      let add_from (c : Column.any option) i = add_from (Builder.Any out) (Option.get c) i in
+      (match w with
+      | Rexpr.Index ->
+          for i = 0 to n - 1 do
+            counters.(k) <- (if p.starts.(i) then 0 else counters.(k) + 1);
+            Builder.add out counters.(k)
+          done
+      | Rexpr.Is_first -> for i = 0 to n - 1 do Builder.add out p.starts.(i) done
+      | Rexpr.Is_last -> for i = 0 to n - 1 do Builder.add out (ends i) done
+      | Rexpr.Running_sum { exclusive; _ } ->
+          let x = Column.cast Type.Int (Option.get p.args.(k)) in
+          for i = 0 to n - 1 do
+            if p.starts.(i) then counters.(k) <- 0;
+            let before = counters.(k) in
+            counters.(k) <- before + Option.value (Column.get_opt x i) ~default:0;
+            Builder.add out (if exclusive then before else counters.(k))
+          done
+      | Rexpr.Running_count { exclusive; _ } ->
+          let c = Column.cast Type.Bool (Option.get p.args.(k)) in
+          for i = 0 to n - 1 do
+            if p.starts.(i) then counters.(k) <- 0;
+            let before = counters.(k) in
+            if Column.get_opt c i = Some true then counters.(k) <- before + 1;
+            Builder.add out (if exclusive then before else counters.(k))
+          done
+      | Rexpr.Lag _ ->
+          ignore (args None : _ option);
+          for i = 0 to n - 1 do
+            if p.starts.(i) then Builder.add_null out
+            else if i > 0 then add_from p.args.(k) (i - 1)
+            else
+              let q = Option.get !previous in
+              add_from q.args.(k) (q.batch.length - 1)
+          done
+      | Rexpr.Lead _ ->
+          for i = 0 to n - 1 do
+            if ends i then Builder.add_null out
+            else if i < n - 1 then add_from p.args.(k) (i + 1)
+            else add_from (Option.get next).args.(k) 0
+          done);
+      Column.Any (Builder.finish out)
+    in
+    sink.push
+      {
+        length = n;
+        columns = Array.append p.batch.columns (Array.mapi column funcs);
+        selection = None;
+      };
+    previous := Some p
+  in
+  let push (b : Batch.t) =
+    if Batch.rows b > 0 then begin
+      let b = compact b in
+      let starts =
+        Array.init b.length (fun i ->
+            if i > 0 then not (same_on b.columns (i - 1) b.columns i within)
+            else
+              match !pending with
+              | None -> true
+              | Some p -> not (same_on p.batch.columns (p.batch.length - 1) b.columns 0 within))
+      in
+      let e = { batch = b; args = Array.map (fun f -> arg f b) funcs; starts } in
+      Option.iter (fun p -> emit p ~last_ends:starts.(0) ~next:(Some e)) !pending;
+      pending := Some e
+    end
+  in
+  let finish () =
+    Option.iter (fun p -> emit p ~last_ends:true ~next:None) !pending;
+    pending := None;
+    sink.finish ()
+  in
+  { push; finish }
+
 (* ---- Plans ---- *)
 
 let rec run ?(batch_size = default_batch_size) (p : Physical.t) sink =
   match (p.op, p.inputs) with
-  | Physical.Scan table, [] -> scan ~batch_size table sink
+  | Physical.Scan { table; columns }, [] -> scan ~batch_size table columns sink
   | Physical.Filter pred, [ input ] -> run ~batch_size input (filter pred sink)
   | Physical.Project exprs, [ input ] -> run ~batch_size input (project exprs sink)
   | Physical.Sort keys, [ input ] ->
@@ -453,6 +568,28 @@ let rec run ?(batch_size = default_batch_size) (p : Physical.t) sink =
   | Physical.Group_by { keys; aggs }, [ input ] ->
       run ~batch_size input (group_by ~batch_size input.schema keys aggs sink)
   | Physical.Distinct, [ input ] -> run ~batch_size input (distinct sink)
+  | Physical.Window { within; funcs; _ }, [ input ] ->
+      run ~batch_size input (window within funcs sink)
+  | Physical.Limit n, [ input ] ->
+      (* Stops the input once [n] rows have gone through. *)
+      let exception Done in
+      let seen = ref 0 in
+      let push (b : Batch.t) =
+        let k = Batch.rows b in
+        if !seen + k <= n then begin
+          seen := !seen + k;
+          sink.push b
+        end
+        else begin
+          let rows = List.init (n - !seen) (Batch.row b) in
+          seen := n;
+          Option.iter sink.push (Batch.select b rows)
+        end;
+        if !seen >= n then raise Done
+      in
+      (if n > 0 then
+         try run ~batch_size input { push; finish = ignore } with Done -> ());
+      sink.finish ()
   | _ -> invalid_arg "Exec.run: malformed plan"
 
 and collect ?batch_size p =

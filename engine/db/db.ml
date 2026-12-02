@@ -132,9 +132,9 @@ let table ?def db name =
     let rec go i = if order.(i) = p then i else go (i + 1) in
     go 0
   in
-  let read i =
-    let cols = Table_file.read tf i in
-    Array.map (fun p -> cols.(p)) order
+  (* Only the requested columns are decoded. *)
+  let read i columns =
+    Array.of_list (List.map (fun p -> Table_file.read_column tf i order.(p)) columns)
   in
   Table.chunked def ~length:m.rows ~chunks:m.row_groups ~read
     ~sorted_by:(List.map declared_position m.sorted_by)

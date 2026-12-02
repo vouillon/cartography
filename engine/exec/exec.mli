@@ -2,9 +2,9 @@
 
     A plan runs as push-based pipelines. A source (a scan, or the output of a pipeline
     breaker) pushes batches of at most [batch_size] rows into a chain of sinks. Scan,
-    filter, project, merge join (probe side), group_by and distinct stream; sort and the
-    build (right) side of a merge join break the pipeline: their input is first collected
-    in memory.
+    filter, project, merge join (probe side), group_by, distinct, window (holding one
+    batch back) and limit (which stops its input early) stream; sort and the build (right)
+    side of a merge join break the pipeline: their input is first collected in memory.
 
     Row order is deterministic: a sort is stable, a merge join emits rows in the order of
     its left input and, for each left row, the matching right rows in their order; within

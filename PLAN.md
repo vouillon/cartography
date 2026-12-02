@@ -3,6 +3,20 @@
 Companion to `Columnar OSM Database & Offline Web Mapping Architecture.md` (the "design note").
 This plan says what to build, in what order, how each step is checked, and where it departs from the design note.
 
+## Status (2026-12-02)
+
+| Milestone | State |
+| :-- | :-- |
+| M0 skeleton | Done |
+| M1 engine core, storage, `Db.materialize` | Done, in memory only. Window operator, `Q.limit` and projection pushdown were added with M7. |
+| M2 PBF to base tables | Done. Exit check matches osmium on Monaco and Liechtenstein. |
+| Geometry library (`spatial/geom`) | Done ahead of M3: ring assembly, predicates, triangulation, clipping, polylabel. |
+| M3 geometry assembly through the engine | Next |
+| M7 routing | CCH core (Rust) and graph extraction (engine queries) done and agree with Dijkstra. Missing: snapping, display, wasm integration. |
+| M4, M5, M6, M8 to M11 | Not started |
+
+Resolved API point: `Q.repeat_boundary` of the second sketch in §4.1 was not needed. `Q.window` with `Win.lead` turns node rows into hops, `Win.running_count` numbers the pieces, and a plain `group_by` builds the edges (see `osm/routing/extract.ml`).
+
 ## 1. Starting point
 
 ### What the old code (`~/sources/osm`) teaches

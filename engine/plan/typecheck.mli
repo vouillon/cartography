@@ -18,3 +18,7 @@ val check : context:string -> Schema.t -> 'a Type.t -> 'b Expr.t -> 'a Rexpr.t
 val agg : context:string -> Schema.t -> 'a Expr.t -> Rexpr.any_agg
 (** Resolves an item of an aggregate list (an aggregate, possibly under [as_]).
     @raise Error.Error if it is not an aggregate. *)
+
+val win : context:string -> Schema.t -> 'a Expr.t -> Rexpr.any_win
+(** A window function (possibly under [as_]).
+    @raise Error.Error if the expression is not one. *)

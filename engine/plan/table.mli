@@ -31,6 +31,7 @@ val bool : def -> string -> bool Expr.t
 val string : def -> string -> string Expr.t
 val list : def -> 'a Type.t -> string -> 'a list Expr.t
 val def_name : def -> string
+val def_id : def -> Expr.table_id
 
 (** {1 Data} *)
 
@@ -67,20 +68,26 @@ val build : ?sorted_by:Exprs.t -> ?unique:Exprs.t -> def -> values list -> t
       when a column is missing or given twice, lengths differ, or a declared property does
       not hold. *)
 
-val make : name:string -> (string * Column.any) list -> t
-(** A table from columns, with a new declaration and no declared properties (query
-    results). *)
+val make :
+  ?sorted_by:int list -> ?unique:int list list -> name:string -> (string * Column.any) list -> t
+(** A table from columns, with a new declaration (query results). The properties, given
+    as positions, are not verified (the planner established them). *)
+
+val of_columns :
+  def -> Column.any array -> sorted_by:int list -> unique:int list list -> t
+(** A table of the declaration [def] from columns in declaration order, with properties
+    as positions, not verified (query results). *)
 
 val chunked :
   def ->
   length:int ->
   chunks:int ->
-  read:(int -> Column.any array) ->
+  read:(int -> int list -> Column.any array) ->
   sorted_by:int list ->
   unique:int list list ->
   t
-(** A table whose data is read on demand: [read i] gives chunk [i] (of [chunks]), one
-    column per declared column, in declaration order. The chunks together hold [length]
+(** A table whose data is read on demand: [read i columns] gives chunk [i] (of
+    [chunks]), one column per position of [columns] (positions in declaration order). The chunks together hold [length]
     rows. Properties are given as positions and are not verified here (the caller has done
     it, e.g. when writing the data). *)
 
@@ -97,9 +104,10 @@ val column_names : t -> string list
 val schema : t -> (string * Type.any) array
 (** Column names and types. *)
 
-val iter_chunks : t -> (Column.any array -> unit) -> unit
+val iter_chunks : ?columns:int list -> t -> (Column.any array -> unit) -> unit
 (** Calls the function on the data, chunk by chunk, in row order (an in-memory table is a
-    single chunk). *)
+    single chunk). With [~columns] (positions), only those columns are read and passed, in
+    that order. *)
 
 val sorted_by : t -> int list
 (** Positions of the declared sort columns. *)

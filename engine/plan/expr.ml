@@ -6,6 +6,7 @@ type cmp = Eq | Ne | Lt | Le | Gt | Ge
 
 type _ t =
   | Const : 'a Type.t * 'a -> 'a t
+  | Null : 'a Type.t -> 'a t
   | Column : 'a column_ref -> 'a t
   | Name : string * 'a Type.t option -> 'a t
   | As : string * 'a t -> 'a t
@@ -23,6 +24,7 @@ type _ t =
   | List_length : 'a list t -> int t
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
+  | List_append : 'a list t * 'a t -> 'a list t
   | Func1 : {
       name : string;
       arg : 'a Type.t;
@@ -42,6 +44,7 @@ type _ t =
     }
       -> 'c t
   | Agg : 'a agg -> 'a t
+  | Win : 'a win -> 'a t
 
 and _ agg =
   | Count : int agg
@@ -61,11 +64,21 @@ and _ agg =
     }
       -> 'a agg
 
+and _ win =
+  | Index : int win
+  | Is_first : bool win
+  | Is_last : bool win
+  | Running_sum : { exclusive : bool; x : int t } -> int win
+  | Running_count : { exclusive : bool; cond : bool t } -> int win
+  | Lag : 'a t -> 'a win
+  | Lead : 'a t -> 'a win
+
 and any = Any : 'a t -> any
 and group = { length : int; inputs : (any * Slice.any) list }
 
 let rec static_type : type a. a t -> a Type.t option = function
   | Const (ty, _) -> Some ty
+  | Null ty -> Some ty
   | Column c -> Some c.ty
   | Name (_, ty) -> ty
   | As (_, e) -> static_type e
@@ -83,6 +96,10 @@ let rec static_type : type a. a t -> a Type.t option = function
       match static_type a with Some ty -> Some ty | None -> static_type b)
   | List_min l | List_max l -> (
       match static_type l with Some (Type.List ty) -> Some ty | None -> None)
+  | List_append (l, x) -> (
+      match static_type l with
+      | Some ty -> Some ty
+      | None -> Option.map (fun ty -> Type.List ty) (static_type x))
   | Func1 { ret; _ } -> Some ret
   | Func2 { ret; _ } -> Some ret
   | Agg a -> (
@@ -94,6 +111,14 @@ let rec static_type : type a. a t -> a Type.t option = function
       | Min e | Max e | First e | Last e -> static_type e
       | List e -> Option.map (fun ty -> Type.List ty) (static_type e)
       | Udf { ret; _ } -> Some ret)
+  | Win w -> (
+      match w with
+      | Index -> Some Type.Int
+      | Running_sum _ -> Some Type.Int
+      | Running_count _ -> Some Type.Int
+      | Is_first -> Some Type.Bool
+      | Is_last -> Some Type.Bool
+      | Lag e | Lead e -> static_type e)
 
 let rec strip : type a. a t -> any = function As (_, e) -> strip e | e -> Any e
 
@@ -116,6 +141,7 @@ let cmp_name = function
 let rec describe : type a. a t -> string = function
   | Const (Type.String, v) -> Printf.sprintf "%S" v
   | Const (ty, v) -> Value.to_string (Value.of_typed ty v)
+  | Null _ -> "null"
   | Column c -> c.table.table ^ "." ^ c.name
   | Name (n, _) -> Printf.sprintf "col %S" n
   | As (n, e) -> Printf.sprintf "%s as %s" (describe e) n
@@ -130,12 +156,23 @@ let rec describe : type a. a t -> string = function
   | List_length e -> Printf.sprintf "list_length(%s)" (describe e)
   | List_min e -> Printf.sprintf "list_min(%s)" (describe e)
   | List_max e -> Printf.sprintf "list_max(%s)" (describe e)
+  | List_append (l, x) -> Printf.sprintf "list_append(%s, %s)" (describe l) (describe x)
+  | Win w -> win_describe w
   | Func1 { name; _ } | Func2 { name; _ } -> name ^ "(...)"
   | Agg (Udf { name; _ }) -> "Agg.udf " ^ name
   | Agg a -> (
       match agg_arg a with
       | Some (Any e) -> agg_name a ^ "(" ^ describe e ^ ")"
       | None -> agg_name a)
+
+and win_describe : type a. a win -> string = function
+  | Index -> "Win.index"
+  | Is_first -> "Win.is_first"
+  | Is_last -> "Win.is_last"
+  | Running_sum { x; _ } -> Printf.sprintf "Win.running_sum(%s)" (describe x)
+  | Running_count { cond; _ } -> Printf.sprintf "Win.running_count(%s)" (describe cond)
+  | Lag e -> Printf.sprintf "Win.lag(%s)" (describe e)
+  | Lead e -> Printf.sprintf "Win.lead(%s)" (describe e)
 
 and agg_name : type a. a agg -> string = function
   | Count -> "Agg.count"
@@ -176,4 +213,18 @@ let default_name : type a. a t -> string option = function
   | Agg (Udf { name; _ }) -> Some name
   | Agg a -> (
       match agg_arg a with Some (Any e) -> ref_name (strip_as e) | None -> None)
+  | Win Index -> Some "index"
+  | Win Is_first -> Some "is_first"
+  | Win Is_last -> Some "is_last"
+  | _ -> None
+
+let agg_prefixed_name : type a. a t -> string option = function
+  | Agg (Count | Udf _) -> None
+  | Agg a as e -> (
+      match default_name e with
+      | Some n ->
+          let fn = agg_name a in
+          let fn = String.sub fn 4 (String.length fn - 4) (* drop "Agg." *) in
+          Some (fn ^ "_" ^ n)
+      | None -> None)
   | _ -> None

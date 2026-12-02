@@ -10,6 +10,13 @@ and node =
   | Order_by of int list * t
   | Group_by of { keys : int list; aggs : Rexpr.any_agg array; input : t }
   | Distinct of t
+  | Window of {
+      within : int list;
+      order_by : int list;
+      funcs : Rexpr.any_win array;
+      input : t;
+    }
+  | Limit of int * t
 
 let join_kind_name = function
   | Inner -> "join"
@@ -160,13 +167,23 @@ let group_by keys aggs q =
   let context = "Q.group_by" in
   let keys = key_positions ~context q keys in
   let aggs = Exprs.to_list aggs in
+  (* An aggregate of a column is named like the column, unless that name is taken
+     by a key or by another aggregate: then it is prefixed by the aggregate's name
+     ([min_v], [max_v]). Explicit [as_] names are never changed. *)
+  let defaults = List.map (fun (Expr.Any e) -> Expr.default_name e) aggs in
+  let key_names = List.map (fun i -> q.schema.(i).Schema.name) keys in
+  let taken name k =
+    List.mem name key_names
+    || List.exists (fun (j, d) -> j <> k && d = Some name) (List.mapi (fun j d -> (j, d)) defaults)
+  in
   let agg_entries =
-    List.map
-      (fun (Expr.Any e) ->
+    List.mapi
+      (fun k (Expr.Any e) ->
         let name =
-          match Expr.default_name e with
-          | Some n -> n
-          | None ->
+          match (Expr.default_name e, Expr.agg_prefixed_name e) with
+          | Some n, Some prefixed when taken n k -> prefixed
+          | Some n, _ -> n
+          | None, _ ->
               Error.fail "%s: the aggregate %s needs a name: add |> as_ \"name\"" context
                 (Expr.describe e)
         in
@@ -193,9 +210,94 @@ let group_by keys aggs q =
 
 let distinct q = { node = Distinct q; schema = q.schema }
 
+let window ~within ~order_by funcs q =
+  let context = "Q.window" in
+  let within = key_positions ~context:(context ^ " ~within") q within in
+  let order_by = key_positions ~context:(context ^ " ~order_by") q order_by in
+  let funcs =
+    List.map
+      (fun (Expr.Any e) ->
+        let name =
+          match Expr.default_name e with
+          | Some n -> n
+          | None ->
+              Error.fail "%s: the window function %s needs a name: add |> as_ \"name\""
+                context (Expr.describe e)
+        in
+        check_new_name ~context name;
+        if Array.exists (fun (en : Schema.entry) -> en.name = name) q.schema then
+          Error.fail "%s: a column named %s already exists. Available columns: %s" context
+            name (Schema.describe q.schema);
+        let (Rexpr.Any_win w) = Typecheck.win ~context q.schema e in
+        ( Rexpr.Any_win w,
+          {
+            Schema.id = Schema.fresh_id ();
+            name;
+            ty = Type.Any (Rexpr.win_ty w);
+            origin = None;
+            alias = None;
+          } ))
+      (Exprs.to_list funcs)
+  in
+  let schema = Array.append q.schema (Array.of_list (List.map snd funcs)) in
+  check_distinct_names ~context (Array.of_list (List.map snd funcs));
+  {
+    node = Window { within; order_by; funcs = Array.of_list (List.map fst funcs); input = q };
+    schema;
+  }
+
+let limit n q =
+  if n < 0 then Error.fail "Q.limit: negative count %d" n;
+  { node = Limit (n, q); schema = q.schema }
+
 let alias name q =
   check_new_name ~context:"Q.alias" name;
   {
     q with
     schema = Array.map (fun (en : Schema.entry) -> { en with alias = Some name }) q.schema;
+  }
+
+let bind def q =
+  let context = "Q.bind " ^ Table.def_name def in
+  let declared = Table.declared def in
+  let describe_decl () =
+    String.concat ", "
+      (List.map (fun (n, Type.Any ty) -> n ^ " : " ^ Type.to_string ty) declared)
+  in
+  if List.length declared <> Array.length q.schema then
+    Error.fail "%s: the query has columns (%s), the declaration (%s)" context
+      (Schema.describe q.schema) (describe_decl ());
+  let position (name, Type.Any ty) =
+    match
+      List.filter
+        (fun i -> q.schema.(i).Schema.name = name)
+        (List.init (Array.length q.schema) Fun.id)
+    with
+    | [ i ] ->
+        let (Type.Any found) = q.schema.(i).ty in
+        if Type.equal found ty = None then
+          Error.fail "%s: column %s has type %s, declared %s" context name
+            (Type.to_string found) (Type.to_string ty);
+        i
+    | [] ->
+        Error.fail "%s: no output column %s. Available columns: %s" context name
+          (Schema.describe q.schema)
+    | _ -> Error.fail "%s: several output columns are named %s" context name
+  in
+  let positions = List.map position declared in
+  {
+    node =
+      Project
+        ( Array.of_list
+            (List.map
+               (fun i ->
+                 let (Type.Any ty) = q.schema.(i).ty in
+                 Rexpr.Any (Rexpr.Input (ty, i)))
+               positions),
+          q );
+    schema =
+      Array.of_list
+        (List.map
+           (fun i -> { (q.schema.(i)) with origin = Some (Table.def_id def); alias = None })
+           positions);
   }

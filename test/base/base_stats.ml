@@ -109,30 +109,29 @@ let () =
       p "header.sort_type_then_id: %s"
         (if Osm_pbf.Header.sorted_type_then_id s.header then "yes" else "no");
       let t0 = Unix.gettimeofday () and c0 = Sys.time () in
-      let module B = Osm_base.Bind (struct
-        let db = Db.open_ dir
-      end) in
-      summary B.Nodes.table B.Nodes.id ~count:(Some "nodes.count") ~prefix:"nodes.id";
-      summary B.Nodes.table B.Nodes.lon ~count:None ~prefix:"nodes.lon";
-      summary B.Nodes.table B.Nodes.lat ~count:None ~prefix:"nodes.lat";
-      summary B.Ways.table B.Ways.id ~count:(Some "ways.count") ~prefix:"ways.id";
-      summary B.Relations.table B.Relations.id ~count:(Some "relations.count")
+      let db = Db.open_ dir in
+      let open Osm_base in
+      summary (Nodes.table db) Nodes.id ~count:(Some "nodes.count") ~prefix:"nodes.id";
+      summary (Nodes.table db) Nodes.lon ~count:None ~prefix:"nodes.lon";
+      summary (Nodes.table db) Nodes.lat ~count:None ~prefix:"nodes.lat";
+      summary (Ways.table db) Ways.id ~count:(Some "ways.count") ~prefix:"ways.id";
+      summary (Relations.table db) Relations.id ~count:(Some "relations.count")
         ~prefix:"relations.id";
-      tag_stats "nodes" B.Node_tags.table B.Node_tags.node B.Node_tags.key
-        B.Node_tags.value;
-      tag_stats "ways" B.Way_tags.table B.Way_tags.way B.Way_tags.key B.Way_tags.value;
-      tag_stats "relations" B.Rel_tags.table B.Rel_tags.rel B.Rel_tags.key
-        B.Rel_tags.value;
-      summary B.Way_nodes.table B.Way_nodes.node ~count:(Some "ways.refs")
+      tag_stats "nodes" (Node_tags.table db) Node_tags.node Node_tags.key
+        Node_tags.value;
+      tag_stats "ways" (Way_tags.table db) Way_tags.way Way_tags.key Way_tags.value;
+      tag_stats "relations" (Rel_tags.table db) Rel_tags.rel Rel_tags.key
+        Rel_tags.value;
+      summary (Way_nodes.table db) Way_nodes.node ~count:(Some "ways.refs")
         ~prefix:"ways.refs";
-      summary B.Rel_members.table B.Rel_members.member ~count:(Some "relations.members")
+      summary (Rel_members.table db) Rel_members.member ~count:(Some "relations.members")
         ~prefix:"relations.members";
       let by_type = Hashtbl.create 3 in
-      Q.scan B.Rel_members.table
-      |> Q.group_by [ B.Rel_members.member_type ] [ Agg.count ]
+      Q.scan (Rel_members.table db)
+      |> Q.group_by [ Rel_members.member_type ] [ Agg.count ]
       |> Q.iter_rows (fun r ->
           Hashtbl.replace by_type
-            (Row.get r B.Rel_members.member_type)
+            (Row.get r Rel_members.member_type)
             (Row.get r (int "count")));
       List.iter
         (fun t ->
@@ -140,12 +139,12 @@ let () =
             (Option.value ~default:0 (Hashtbl.find_opt by_type t)))
         [ "node"; "way"; "relation" ];
       single
-        (Q.scan B.Rel_members.table
-        |> Q.group_by [] [ Agg.sum (role_crc B.Rel_members.role) |> as_ "crc" ])
+        (Q.scan (Rel_members.table db)
+        |> Q.group_by [] [ Agg.sum (role_crc Rel_members.role) |> as_ "crc" ])
         (fun r ->
           p "relations.roles_crc_sum: %d"
             (Option.value ~default:0 (Row.get_opt r (int "crc"))));
-      key_histogram "nodes" B.Node_tags.table B.Node_tags.key;
-      key_histogram "ways" B.Way_tags.table B.Way_tags.key;
-      key_histogram "relations" B.Rel_tags.table B.Rel_tags.key;
+      key_histogram "nodes" (Node_tags.table db) Node_tags.key;
+      key_histogram "ways" (Way_tags.table db) Way_tags.key;
+      key_histogram "relations" (Rel_tags.table db) Rel_tags.key;
       p "time.queries_s: %.2f (%.2f CPU)" (Unix.gettimeofday () -. t0) (Sys.time () -. c0))
