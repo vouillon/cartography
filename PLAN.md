@@ -288,6 +288,9 @@ Exit: Monaco on screen, recognisable.
 - `runtime-rs` (wasm32): chunk decoding and R-tree query in a worker.
 - Renderer: WebGL2, lines and polygons only, fed by transferable buffers. No labels yet.
 - Static file server with HTTP range requests. No OPFS yet.
+- Polygon fill: compare build-time triangulation with stencil-then-cover, as the old Android renderer did (`~/sources/osm/Android/OpenGL/app/src/main/java/org/vouillon/app/Scene.java`: two-sided stencil with increment on front faces and decrement on back faces, colour writes off, then a cover pass of the same geometry testing stencil ≠ 0 and resetting it, with MSAA for edges; its notes suggest triangle fans with primitive restart). Measure fill cost, pack size and build time on both, then pick one, since the choice changes the pack format.
+- Chunk geometry laid out for vertex pulling: raw points, per-feature offsets and a style index, usable through instancing in WebGL2 and through storage buffers in WebGPU.
+- WebGPU as a second backend behind the same renderer interface (proposed, to be confirmed), with timestamp queries to decide what is worth moving to compute shaders.
 
 Exit: pan and zoom Île-de-France at 60 fps on this laptop, frame times recorded. Screenshot regression tests on fixed views.
 
