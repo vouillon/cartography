@@ -55,7 +55,8 @@ takes the frame (the Mercator origin) from the map pack, so that routes overlay 
 exactly; without it the frame is computed from the geometry tables as `render-pack`
 does (same result). The client refuses a routing pack whose origin differs from the map's.
 
-URL parameters: `routing=` (enables routing; without it the page is the plain viewer),
+URL parameters: `routing=` (the routing pack; by default the file next to the map pack
+with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
 `route=lon,lat;lon,lat` (sets both points at load).
 

@@ -447,12 +447,19 @@ let fetch_buffer url =
         Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
       else r##arrayBuffer)
 
-(* The routing runtime and pack, when asked for: instantiated and opened, with a
-   line for the HUD. *)
-let load_routing () =
+(* The routing runtime and pack, instantiated and opened, with a line for the HUD.
+   [routing=URL] names the pack and must load; [routing=0] disables routing. Without the
+   parameter, the pack next to the map pack (same name, extension [.routing]) is used
+   when it is there, and the page is the plain viewer otherwise. *)
+let rec load_routing ~pack =
   match param "routing" with
-  | None -> Promise.resolve None
-  | Some url ->
+  | Some "0" -> Promise.resolve None
+  | None ->
+      let sibling = Filename.remove_extension pack ^ ".routing" in
+      load_routing_from sibling |> Promise.catch (fun _ -> Promise.resolve None)
+  | Some url -> load_routing_from url
+
+and load_routing_from url =
       let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
       let t0 = now () in
       Promise.all [ fetch_buffer wasm; fetch_buffer url ]
@@ -484,7 +491,7 @@ let () =
   in
   let map = fetch_buffer url |> Promise.map (fun buf -> (buf, now () -. t0)) in
   ignore
-    (Promise.all [ Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (load_routing ()) ]
+    (Promise.all [ Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (load_routing ~pack:url) ]
     |> Promise.map
          (guard (function
            | [ `Map (buf, fetch_ms); `Routing routing ] -> start hud url buf ~fetch_ms ~routing
