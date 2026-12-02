@@ -1,0 +1,5 @@
+; Pure geometry algorithms over struct-of-arrays coordinate views.
+; Depends only on the stable buffer aliases, not on the engine.
+(library
+ (name spatial_geom)
+ (libraries engine_buffer))

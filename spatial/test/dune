@@ -1,0 +1,28 @@
+; Random geometry generators shared by the tests and the benchmark.
+(library
+ (name geom_gen)
+ (modules geom_gen))
+
+; Unit and property tests of the geometry library.
+(test
+ (name test_geom)
+ (modules test_geom)
+ (libraries spatial_geom geom_gen qcheck-core qcheck-core.runner))
+
+; External oracle: assembly and areas against GDAL and osmium on the
+; Monaco and Liechtenstein extracts. Skips (printing SKIP) when the data
+; or the tools are absent.
+(test
+ (name oracle)
+ (modules oracle opl)
+ (libraries spatial_geom)
+ (deps oracle_gdal.py)
+ (action
+  (run %{test} %{dep:oracle_gdal.py})))
+
+; Timings on large synthetic inputs, run by hand:
+;   dune exec --build-dir _build-geom ./spatial/test/bench_geom.exe
+(executable
+ (name bench_geom)
+ (modules bench_geom)
+ (libraries spatial_geom geom_gen))
