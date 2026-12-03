@@ -3,7 +3,7 @@
     {b Upload.} A chunk needs no decoding: its points section (float32, relative to the
     chunk's origin) is uploaded as an RG32F texture straight from the typed array viewing
     the fetched bytes; its triangle indices (u16 or u32) as an element buffer from their
-    view; its rings (stencil fills) are copied into two small [Int32Array]s kept on the
+    view (coded triangles: decoded first, on the main thread); its rings (stencil fills) are copied into two small [Int32Array]s kept on the
     CPU (the arguments of [multiDrawArraysWEBGL]). Nothing else is kept: the fetched
     buffer can be collected once a chunk is uploaded.
 
@@ -23,7 +23,19 @@
     [camera - origin], computed in float64. *)
 
 
-type fill = Triangles | Stencil
+type fill =
+  | Triangles  (** Triangle indices of the chunks, uploaded as they are. *)
+  | Triangles_coded
+      (** Coded triangles ({!Map_format.Tri_codec}), decoded to an index buffer at upload,
+          then drawn as [Triangles]. *)
+  | Stencil
+
+type decoder =
+  | Direct  (** {!Map_format.Tri_codec.decode}: straight into a typed array (default). *)
+  | Via_bytes  (** Into OCaml bytes, then copied to a typed array (to compare). *)
+  | Wasm of Tri_wasm.t
+      (** The Rust decoder ([data/tricodec.wasm]), from the chunk's bytes as fetched
+          ([upload ~raw]); without them, [Direct]. *)
 
 type fans =
   | Fan_indices
@@ -34,19 +46,24 @@ type fans =
 
 type t
 
-val create : ?fans:fans -> Gl.ctx -> Map_format.Map_manifest.t -> fill:fill -> t
+val create : ?fans:fans -> ?decoder:decoder -> Gl.ctx -> Map_format.Map_manifest.t -> fill:fill -> t
 (** [fans] (default [Fan_indices]; [Multi_draw] needs [WEBGL_multi_draw]): how the
     stencil path draws its fans. *)
 (** @raise Failure if the chunks lack what [fill] needs. *)
 
 val fill : t -> fill
+
+val last_decode_ms : t -> float
+(** The time the last {!upload} spent decoding coded triangles (0 for other fills). *)
 val fans : t -> fans
 val overlays : t -> Overlay.t
 
 type chunk
 (** A chunk on the GPU. *)
 
-val upload : t -> index:int -> Map_format.Map_chunk.t -> chunk
+val upload : ?raw:Js_of_ocaml.Typed_array.arrayBuffer Js_of_ocaml.Js.t * int * int -> t -> index:int -> Map_format.Map_chunk.t -> chunk
+(** [raw]: the buffer the chunk was read from, its position and length (for the wasm
+    decoder). *)
 val free : t -> chunk -> unit
 
 val bytes : chunk -> int

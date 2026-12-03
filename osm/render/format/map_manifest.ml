@@ -30,6 +30,7 @@ type t = {
   buckets : int;
   layer_step : int;
   triangles : bool;
+  coded : bool;
   rings : bool;
   fanout : int;
   tiers : tier array;
@@ -120,7 +121,11 @@ let to_bytes t =
       ("layers", I32 layer_ints);
       ("paints", F32 paints);
       ( "meta",
-        F64 (f64 [| float t.fanout; b2f t.triangles; b2f t.rings; t.data_length; float t.buckets; float t.layer_step; 0.; 0. |]) );
+        F64
+          (f64
+             [|
+               float t.fanout; b2f t.triangles; b2f t.rings; t.data_length; float t.buckets; float t.layer_step; b2f t.coded; 0.;
+             |]) );
       ("data_file", Bytes t.data);
       ("tiers", F64 (f64 (Array.concat (Array.to_list tiers))));
       ("chunks", F64 (f64 chunks));
@@ -260,6 +265,7 @@ let read src =
       layers;
       fanout = int_of meta.{0};
       triangles = meta.{1} <> 0.;
+      coded = Array1.dim meta > 6 && meta.{6} <> 0.;
       rings = meta.{2} <> 0.;
       data_length = meta.{3};
       buckets = int_of meta.{4};

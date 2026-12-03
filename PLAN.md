@@ -16,8 +16,8 @@ This plan says what to build, in what order, how each step is checked, and where
 | M5 spatial index | Done: packed Hilbert R-tree, size tiers, bbox, nearest and point-in-polygon queries equal to brute force. Finding: query cost is row-group decoding, so spatially queried tables need small row groups or leaf-aligned decode units (M6b). |
 | M6a first pixels | Done: Monaco and Liechtenstein in the browser through a WebGL2 renderer in OCaml (wasm_of_ocaml), one pack file, no labels. |
 | M4 engine performance | Done: typed batch evaluation, radix sort, order-preserving lookup join, memory budget with spill, domain pool, unsorted PBF input. Pipelines cost 3 to 6 times fewer instructions and give byte-identical tables under tiny budgets and several domains. Not run: Île-de-France under 2 GB (Luxembourg under 64 MB stood in). Open: group_by, UDF aggregates and joins are single-domain; the budget does not bound lookup indexes or mapped pages. |
-| M6b scalable map delivery | Done, pending commit: four zoom tiers, range-fetched chunks with a manifest, bounded cache, sea polygons, bridge layering. Fill path undecided (M6c). |
-| M6c fill path decision on a phone | Planned |
+| M6b scalable map delivery | Done: four zoom tiers, range-fetched chunks with a manifest, bounded cache, sea polygons, bridge layering. Fill path undecided (M6c). |
+| M6c fill path decision on a phone | Preparation done: two-bit triangulation codec (`triangles-coded`, coded triangles cost 2.3% of explicit indices; a coded map is within 2% of a stencil map gzipped), Rust wasm decoder (20 ns/triangle), benchmark mode, phone harness, release build. Laptop GPU time: triangles ≈ coded < stencil < stencil-multi. The measurement on a real phone and the decision remain. |
 | M8 to M11 | Not started |
 
 Resolved API point: `Q.repeat_boundary` of the second sketch in §4.1 was not needed. `Q.window` with `Win.lead` turns node rows into hops, `Win.running_count` numbers the pieces, and a plain `group_by` builds the edges (see `osm/routing/extract.ml`).

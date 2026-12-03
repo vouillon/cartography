@@ -30,8 +30,9 @@ void main() {
 }
 |}
 
-type fill = Triangles | Stencil
+type fill = Triangles | Triangles_coded | Stencil
 type fans = Fan_indices | Multi_draw
+type decoder = Direct | Via_bytes | Wasm of Tri_wasm.t
 
 type fill_program = {
   fp : WebGL.program Js.t;
@@ -76,16 +77,21 @@ type t = {
   vao : WebGL2.vertexArrayObject Js.t;
   overlays : Overlay.t;
   multi : Js.Unsafe.any option;  (** WEBGL_multi_draw *)
+  decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
+  mutable last_decode_ms : float;
   flat_layers : Map_manifest.layer array;  (** Sorted by style z: layering off. *)
 }
 
 let width = 1024
 
-let create ?(fans = Fan_indices) (gl : Gl.ctx) (m : Map_manifest.t) ~fill =
+let now () = Js.to_float (Performance.performance##now)
+
+let create ?(fans = Fan_indices) ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) ~fill =
   (match fill with
-  | Triangles when not m.triangles -> failwith "this map has no triangles (built with --fill stencil)"
+  | Triangles when not m.triangles -> failwith "this map has no triangle indices (see osmq render-chunks --fill)"
+  | Triangles_coded when not m.coded -> failwith "this map has no coded triangles (built without --fill triangles-coded or all)"
   | Stencil when not m.rings -> failwith "this map has no rings (built with --fill triangles)"
   | _ -> ());
   let p = Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment in
@@ -120,12 +126,15 @@ let create ?(fans = Fan_indices) (gl : Gl.ctx) (m : Map_manifest.t) ~fill =
     vao = gl##createVertexArray;
     overlays = Overlay.create gl;
     multi;
+    decoder;
     kinds = [ Triangles; Segments ];
     layering = true;
+    last_decode_ms = 0.;
     flat_layers;
   }
 
 let fill t = t.fill
+let last_decode_ms t = t.last_decode_ms
 let overlays t = t.overlays
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
@@ -135,18 +144,42 @@ let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
 
-let upload t ~index (c : Map_chunk.t) =
+let upload ?raw t ~index (c : Map_chunk.t) =
   let gl = t.gl and m = t.manifest in
   let n = Map_chunk.points c in
   let texture = Line_program.texture gl ~width c.points in
   let tex_bytes = Line_program.texture_bytes ~width ~points:n in
+  (* Coded triangles: decoded to an index buffer here, straight into a typed array (or
+     into bytes, then copied: [decoder=bytes], to compare). *)
+  t.last_decode_ms <- 0.;
+  let indices : [ `Indices of Map_chunk.indices | `Bytes of Typed_array.arrayBufferView Js.t * bool ] =
+    match t.fill with
+    | Triangles_coded when Map_chunk.has_coded c ->
+        let t0 = now () in
+        let r =
+          match (t.decoder, raw) with
+          | Direct, _ | Wasm _, None -> `Indices (Tri_codec.decode c)
+          | Via_bytes, _ ->
+              let b = Tri_codec.decode_bytes c in
+              `Bytes ((Typed_array.Bytes.to_uint8Array b :> Typed_array.arrayBufferView Js.t), n > Map_chunk.max_u16_points)
+          | Wasm w, Some (buf, pos, len) ->
+              `Bytes (Tri_wasm.decode w buf ~pos ~len ~indices:(3 * Map_chunk.triangle_count c))
+        in
+        t.last_decode_ms <- now () -. t0;
+        r
+    | _ -> `Indices c.indices
+  in
   let elements =
-    match (t.fill, c.indices) with
-    | Triangles, Map_chunk.U16 a ->
+    match (t.fill, indices) with
+    | (Triangles | Triangles_coded), `Bytes (a, wide) ->
+        gl##bindVertexArray t.vao;
+        let b = Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_ a in
+        if wide then Some (b, gl##._UNSIGNED_INT_, 4) else Some (b, gl##._UNSIGNED_SHORT_, 2)
+    | (Triangles | Triangles_coded), `Indices (Map_chunk.U16 a) ->
         gl##bindVertexArray t.vao;
         let b = Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_ (Gl.typed_array Typed_array.Int16_unsigned a) in
         Some (b, gl##._UNSIGNED_SHORT_, 2)
-    | Triangles, U32 a ->
+    | (Triangles | Triangles_coded), `Indices (U32 a) ->
         gl##bindVertexArray t.vao;
         let b = Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_ (Gl.typed_array Typed_array.Int32_signed a) in
         Some (b, gl##._UNSIGNED_INT_, 4)
@@ -219,7 +252,7 @@ let upload t ~index (c : Map_chunk.t) =
     groups;
     bytes =
       tex_bytes
-      + (match elements with Some (_, _, s) -> s * Map_chunk.index_count c | None -> 0)
+      + (match elements with Some (_, _, s) -> s * 3 * Map_chunk.triangle_count c | None -> 0)
       + (match fan_elements with
         | Some (_, _, s) -> s * Array.fold_left (fun a (_, n) -> a + n) 0 fan_ranges
         | None -> 0)
@@ -346,7 +379,7 @@ let draw t (cam : Camera.t) passes =
             let key = (l.cls * m.buckets) + l.bucket in
             match (l.kind, t.fill) with
             | Triangles, Stencil -> stencil_layer l key chunks
-            | Triangles, Triangles ->
+            | Triangles, (Triangles | Triangles_coded) ->
                 let first = ref true in
                 List.iter
                   (fun c ->

@@ -9,6 +9,14 @@
  (preprocess
   (pps js_of_ocaml-ppx)))
 
+; The dune profile of the build (release or dev), recorded by the benchmarks.
+(rule
+ (targets build_info.ml)
+ (action
+  (with-stdout-to
+   build_info.ml
+   (echo "let profile = \"%{profile}\"\n"))))
+
 ; A directory to serve: dune build --build-dir _build-web @web/site
 (rule
  (alias site)

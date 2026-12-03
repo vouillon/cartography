@@ -68,8 +68,17 @@ let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memo
             s.tier.shattered s.tier.rows s.tier.vertices_in s.tier.vertices_out s.chunks (mb s.bytes) (kb (pick 0))
             (kb (pick (n / 2))) (kb (pick (n - 1))) s.points s.triangles s.rings s.tier_seconds s.chunk_seconds
             s.triangulation_seconds;
-          Printf.printf "      bytes: points %s, indices %s, rings %s, features %s\n" (mb s.point_bytes) (mb s.index_bytes)
-            (mb s.ring_bytes) (mb s.feature_bytes);
+          Printf.printf "      bytes: points %s, indices %s, coded triangles %s, rings %s, features %s\n" (mb s.point_bytes)
+            (mb s.index_bytes) (mb s.coded_bytes) (mb s.ring_bytes) (mb s.feature_bytes);
+          if m.coded then begin
+            let explicit = List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features in
+            Printf.printf "      coded: %d features with triangles, %d explicit (%.3f%%)%s\n" (s.coded_features + explicit) explicit
+              (100. *. float explicit /. float (max 1 (s.coded_features + explicit)))
+              (String.concat ""
+                 (List.filter_map
+                    (fun (f, n) -> if n > 0 then Some (Printf.sprintf ", %s %d" (Map_format.Tri_codec.failure_name f) n) else None)
+                    s.explicit_features))
+          end;
           let top =
             Array.to_list (Array.mapi (fun c v -> (v, c)) s.tier.class_vertices)
             |> List.sort compare |> List.rev |> List.filteri (fun i (v, _) -> i < 6 && v > 0)
@@ -94,11 +103,18 @@ let render_chunks_cmd =
   let fill =
     Arg.(
       value
-      & opt (enum [ ("triangles", Chunk_build.Triangles); ("stencil", Stencil); ("both", Both) ]) Chunk_build.Triangles
+      & opt
+          (enum
+             [
+               ("triangles", Chunk_build.Triangles); ("triangles-coded", Triangles_coded); ("stencil", Stencil);
+               ("both", Both); ("all", All);
+             ])
+          Chunk_build.Triangles
       & info [ "fill" ] ~docv:"MODE"
           ~doc:
-            "How areas are filled: $(b,triangles) (indices of a build-time triangulation), $(b,stencil) (rings, for \
-             stencil-then-cover on the client), $(b,both).")
+            "How areas are filled: $(b,triangles) (indices of a build-time triangulation), $(b,triangles-coded) (the same \
+             triangles, two bits each, decoded to indices on the client), $(b,stencil) (rings, for stencil-then-cover on \
+             the client), $(b,both) (indices and rings), $(b,all) (indices, coded triangles and rings).")
   in
   let fanout = Arg.(value & opt int 16 & info [ "fanout" ] ~docv:"N" ~doc:"Fanout of the chunk tree.") in
   let snap =

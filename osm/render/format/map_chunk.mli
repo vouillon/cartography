@@ -15,6 +15,9 @@
                                     feature_count
     indices     u16   3 per         triangles (optional): indices into points; u32 when
              or u32   triangle      the chunk has more than 65,535 points
+    tri_topology u8   bytes         triangles coded by Tri_codec (optional, with tri_bits):
+    tri_bits    u8    bytes         the walks of the features and two bits per triangle;
+                                    they decode to the same index buffer as [indices]
     ring_first  i32   1 per ring    first point of each filled ring (optional, with
     ring_count  i32   1 per ring    ring_count): the rings, for stencil-then-cover fans
     feat_point  i32   1 per feature first point of each feature
@@ -39,7 +42,10 @@
     - a class with a fill only stores its rings as their points alone (no closing point,
       no break): only triangles and rings refer to them.
     Triangles of the triangulation path index the points of the chunk (a group's
-    triangles refer to its own points). Rings (stencil path) are ranges of points: the
+    triangles refer to its own points). They are stored as indices, or coded
+    ({!Tri_codec}: a quarter of a byte per triangle plus a few bytes per feature), or
+    both; either way a group's [index_first] and [index_count] are its range in the
+    index buffer (the [indices] section, or the buffer the coded sections decode to). Rings (stencil path) are ranges of points: the
     vertices of one closed ring, in order (counter-clockwise outer rings, clockwise
     holes), to draw as a triangle fan.
 
@@ -77,6 +83,11 @@ type group = {
 
 type indices = No_indices | U16 of Container.uint16s | U32 of int32s
 
+type coded = {
+  topology : string;  (** Section [tri_topology]: varints, see {!Tri_codec}. *)
+  bits : string;  (** Section [tri_bits]: two bits per triangle, four to a byte. *)
+}
+
 type t = {
   tier : int;
   origin_x : float;
@@ -85,6 +96,7 @@ type t = {
   points : float32s;
   groups : group array;
   indices : indices;
+  coded : coded option;  (** The triangles, coded ({!Tri_codec.decode} gives the indices). *)
   ring_first : int32s;  (** Empty when the chunk has no rings section. *)
   ring_count : int32s;
   feat_point : int32s;
@@ -101,8 +113,16 @@ val max_u16_points : int
 
 val has_rings : t -> bool
 val has_indices : t -> bool
+val has_coded : t -> bool
+
+val triangle_count : t -> int
+(** From the groups: what the indices or the coded triangles hold. *)
+
 val points : t -> int
+
 val index_count : t -> int
+(** The length of the [indices] section (0 without it). *)
+
 val index_get : t -> int -> int
 
 (** {1 Feature info} *)

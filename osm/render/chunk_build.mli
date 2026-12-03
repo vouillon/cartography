@@ -8,7 +8,8 @@
     of the M6a pack, so routing packs built for it overlay the map) and appended to the
     current chunk until it would exceed the target size (or 65,535 points, beyond which
     indices would not fit in 16 bits; a single larger feature gets a chunk of its own,
-    with 32-bit indices). A chunk is therefore a contiguous run of the tier's features,
+    with 32-bit indices); its size is estimated from the sections the fill option
+    writes. A chunk is therefore a contiguous run of the tier's features,
     and a leaf of the tier's tree in the manifest. Each chunk is written at the next
     multiple of 64 bytes of the data file; its hash is BLAKE2b-128 of its bytes.
 
@@ -19,8 +20,12 @@ open Engine
 
 type fill =
   | Triangles  (** Triangle indices (build-time ear clipping). *)
+  | Triangles_coded
+      (** The same triangles coded with two bits each ({!Map_format.Tri_codec}), decoded
+          to indices on the client. *)
   | Stencil  (** Rings only (stencil-then-cover on the client, no triangulation). *)
-  | Both
+  | Both  (** Triangle indices and rings. *)
+  | All  (** Triangle indices, coded triangles and rings (for comparisons). *)
 
 type options = {
   target_bytes : int;  (** Chunk size to aim for (default 128 KB). *)
@@ -44,6 +49,10 @@ type tier_stats = {
   index_bytes : int;
   ring_bytes : int;
   feature_bytes : int;
+  coded_bytes : int;  (** Sections [tri_topology] and [tri_bits]. *)
+  coded_features : int;  (** Features with triangles, coded. *)
+  explicit_features : (Map_format.Tri_codec.failure * int) list;
+      (** Features with triangles the codec left as explicit indices, by reason. *)
   tier_seconds : float;  (** CPU of the tier table (classification, simplification, sort). *)
   chunk_seconds : float;  (** CPU of the chunks, triangulation included. *)
   triangulation_seconds : float;

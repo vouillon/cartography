@@ -27,3 +27,23 @@
    %{test}
    %{project_root}/data/monaco-latest.osm.pbf
    %{project_root}/data/liechtenstein-latest.osm.pbf)))
+
+; M6c: the two-bit triangle codec on fixed and random polygons, and malformed streams.
+(test
+ (name test_codec)
+ (modules test_codec)
+ (libraries map_format spatial_geom geom_gen qcheck-core qcheck-core.runner))
+
+; The reference indices of the Rust decoder's differential test (tricodec-rs):
+;   dump_decoded MAP.map OUT.bin
+(executable
+ (name dump_decoded)
+ (modules dump_decoded)
+ (libraries map_format))
+
+; M6c: boundaries shared point for point between area features, per tier:
+;   shared_edges DB [WORK_DB]
+(executable
+ (name shared_edges)
+ (modules shared_edges)
+ (libraries engine osm_render))

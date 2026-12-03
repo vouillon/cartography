@@ -12,6 +12,8 @@ type request = {
   mutable status : int;  (** 0 in flight, 1 done, 2 aborted, 3 failed *)
 }
 
+type timing = { chunk : int; length : int; triangles : int; read_ms : float; decode_ms : float; upload_ms : float }
+
 type stats = {
   tier : int;
   visible : int;
@@ -25,6 +27,8 @@ type stats = {
   uploads : int;
   upload_ms : float;
   upload_max_ms : float;
+  decode_ms : float;
+  decode_max_ms : float;
   complete : bool;
   fallback : int;
   drawn_chunks : int;
@@ -57,6 +61,9 @@ type t = {
   mutable uploads : int;
   mutable upload_ms : float;
   mutable upload_max_ms : float;
+  mutable decode_ms : float;
+  mutable decode_max_ms : float;
+  mutable timings : timing list;
   mutable zero_copy : bool;
 }
 
@@ -89,6 +96,9 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     uploads = 0;
     upload_ms = 0.;
     upload_max_ms = 0.;
+    decode_ms = 0.;
+    decode_max_ms = 0.;
+    timings = [];
     zero_copy = false;
   }
 
@@ -136,21 +146,34 @@ let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
     (fun i ->
       let e = t.m.chunks.(i) in
       let t0 = now () in
+      let read_ms = ref 0. and decode_ms = ref 0. and triangles = ref 0 in
       (match
          Map_chunk.read ~indices:false (Container.sub_source src ~pos:(int_of_float (e.offset -. base)) ~len:e.length)
        with
-      | c ->
+      | c -> (
+          read_ms := now () -. t0;
+          triangles := Map_chunk.triangle_count c;
           t.zero_copy <- Pack_source.shares_buffer buf c.points <> None;
-          let g = Chunk_renderer.upload t.renderer ~index:i c in
-          t.states.(i) <- Loaded g;
-          Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+          match Chunk_renderer.upload ~raw:(buf, int_of_float (e.offset -. base), e.length) t.renderer ~index:i c with
+          | g ->
+              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
+              t.states.(i) <- Loaded g;
+              Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+          | exception Container.Format_error msg ->
+              t.states.(i) <- Absent;
+              Gl.report (Printf.sprintf "chunk %d: %s" i msg))
       | exception Container.Format_error msg ->
           t.states.(i) <- Absent;
           Gl.report (Printf.sprintf "chunk %d: %s" i msg));
       let dt = now () -. t0 in
       t.uploads <- t.uploads + 1;
       t.upload_ms <- t.upload_ms +. dt;
-      t.upload_max_ms <- Float.max t.upload_max_ms dt)
+      t.upload_max_ms <- Float.max t.upload_max_ms dt;
+      t.decode_ms <- t.decode_ms +. !decode_ms;
+      t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
+      t.timings <-
+        { chunk = i; length = e.length; triangles = !triangles; read_ms = !read_ms; decode_ms = !decode_ms; upload_ms = dt -. !read_ms -. !decode_ms }
+        :: t.timings)
     r.range.items
 
 let rec start t (range : int Chunk_policy.range) =
@@ -285,6 +308,8 @@ let stats t =
     uploads = t.uploads;
     upload_ms = t.upload_ms;
     upload_max_ms = t.upload_max_ms;
+    decode_ms = t.decode_ms;
+    decode_max_ms = t.decode_max_ms;
     complete = t.fallback < 0 && List.for_all (loaded t) t.visible;
     fallback = t.fallback;
     drawn_chunks = List.fold_left (fun n l -> n + List.length l) 0 t.drawn;
@@ -292,6 +317,28 @@ let stats t =
   }
 
 let settled t = t.live = [] && List.for_all (loaded t) t.visible
+let timings t = List.rev t.timings
+let clear_timings t = t.timings <- []
+let forget_tier t = t.tier <- None
+
+let reset t =
+  List.iter
+    (fun r ->
+      finish t r 2;
+      r.controller##abort)
+    t.live;
+  Array.iteri
+    (fun i s ->
+      match s with
+      | Loaded c ->
+          Chunk_renderer.free t.renderer c;
+          t.states.(i) <- Absent;
+          Lru.remove t.lru i
+      | Loading -> t.states.(i) <- Absent
+      | Absent -> ())
+    t.states;
+  t.drawn <- [];
+  t.tier <- None
 
 let log t =
   Js.Unsafe.inject

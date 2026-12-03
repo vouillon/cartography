@@ -1,5 +1,8 @@
 // Headless Chrome through the DevTools protocol, with no dependency (Node >= 22:
-// global fetch and WebSocket): the shared part of shoot.mjs and route.mjs.
+// global fetch and WebSocket): the shared part of shoot.mjs, route.mjs, chunks.mjs and
+// phone.mjs. A browser is either launched here (start) or attached to (attach: a
+// browser already running with a DevTools port, such as Chrome on a phone reached
+// through `adb forward`), which is then never killed: stop() only closes the socket.
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
@@ -103,15 +106,43 @@ export async function start(plan, tried, gl = defaultGl) {
   return null;
 }
 
+// Attaches to a running browser: its WebSocket endpoint from
+// http://HOST:PORT/json/version (a desktop Chrome started with --remote-debugging-port,
+// or Chrome on a phone through `adb forward tcp:PORT localabstract:chrome_devtools_remote`).
+// { ws, version, attached: true }, or throws after timeout_ms.
+export async function attach(endpoint, { timeout_ms = 10000 } = {}) {
+  const url = /^https?:/.test(endpoint) ? endpoint : `http://127.0.0.1:${endpoint}`;
+  const t0 = Date.now();
+  let last;
+  while (Date.now() - t0 < timeout_ms) {
+    try {
+      const r = await fetch(`${url}/json/version`);
+      const v = await r.json();
+      if (v.webSocketDebuggerUrl) return { ws: v.webSocketDebuggerUrl, version: v, attached: true };
+      last = new Error(`no webSocketDebuggerUrl in ${JSON.stringify(v).slice(0, 200)}`);
+    } catch (e) {
+      last = e;
+    }
+    await sleep(250);
+  }
+  throw new Error(`no browser to attach to at ${url}: ${last && last.message}`);
+}
+
+// Stops a launched browser; for an attached one, only closes our socket.
 export async function stop(browser) {
+  if (browser.attached) {
+    try { browser.cdp?.ws.close(); } catch {}
+    return;
+  }
   browser.proc.kill('SIGKILL');
   await sleep(300);
   rmSync(browser.profile, { recursive: true, force: true });
 }
 
 // Opens a page in a new target and waits for window.__map.ready (or failed):
-// { targetId, sessionId, state, errors, load_ms, detach }.
-export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 120000 }) {
+// { targetId, sessionId, state, errors, load_ms, detach }. With emulate: false (an
+// attached phone), the page keeps the device's own viewport and pixel ratio.
+export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 120000, emulate = true }) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const errors = [];
@@ -124,7 +155,7 @@ export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 
   };
   cdp.listeners.push(listener);
   for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);
-  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
+  if (emulate) await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
   const t0 = Date.now();
   await cdp.send('Page.navigate', { url }, sessionId);
   let state = null;

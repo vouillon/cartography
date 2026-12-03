@@ -31,6 +31,16 @@ open Js_of_ocaml
 
 type t
 
+type timing = {
+  chunk : int;
+  length : int;  (** Bytes. *)
+  triangles : int;
+  read_ms : float;  (** {!Map_format.Map_chunk.read} (views, checks). *)
+  decode_ms : float;  (** Coded triangles to indices (0 for other fills). *)
+  upload_ms : float;  (** The rest: textures and buffers. *)
+}
+(** The main-thread time of one chunk's arrival. *)
+
 type stats = {
   tier : int;
   visible : int;  (** Chunks of the tier in the view. *)
@@ -44,6 +54,8 @@ type stats = {
   uploads : int;
   upload_ms : float;  (** Main-thread time to read and upload the chunks, in all. *)
   upload_max_ms : float;
+  decode_ms : float;  (** Of which decoding coded triangles, in all. *)
+  decode_max_ms : float;
   complete : bool;  (** All visible chunks of the tier are drawn (no fallback). *)
   fallback : int;  (** The tier drawn underneath, or -1. *)
   drawn_chunks : int;
@@ -74,6 +86,17 @@ val passes : t -> Chunk_renderer.chunk list list
 val stats : t -> stats
 val settled : t -> bool
 (** Nothing in flight and the current tier complete. *)
+
+val timings : t -> timing list
+(** Every chunk received since the start or {!clear_timings}, in order. *)
+
+val clear_timings : t -> unit
+
+val forget_tier : t -> unit
+(** The next {!update} chooses the tier from the zoom alone (no hysteresis). *)
+
+val reset : t -> unit
+(** Aborts every request and frees every chunk: a cold cache (benchmarks). *)
 
 val set_tier : t -> int option -> unit
 (** Forces a tier ([None]: by zoom). *)

@@ -2,9 +2,11 @@
 """A static file server with HTTP range requests (the chunked maps of M6b are fetched
 by range), threaded, for the viewer and its tests.
 
-    python3 web/serve.py DIR [--port 8000] [--latency MS] [--log FILE]
+    python3 web/serve.py DIR [--port 8000] [--bind ADDR] [--latency MS] [--log FILE]
 
-Serves DIR on 127.0.0.1. A request with "Range: bytes=a-b" (one range; "a-" and "-n"
+Serves DIR on 127.0.0.1 (--bind 0.0.0.0: on every interface, for a phone on the same
+network; anyone who can reach the machine can then read DIR, so use it on a trusted
+network only, and prefer `adb reverse` over USB). A request with "Range: bytes=a-b" (one range; "a-" and "-n"
 too) gets 206 Partial Content with Content-Range, or 416 when out of the file; other
 requests get the whole file. --latency delays every response by MS milliseconds (to
 test fallbacks and cancellation, which a local server is too fast to exercise).
@@ -104,12 +106,15 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('directory')
     p.add_argument('--port', type=int, default=8000)
+    p.add_argument('--bind', default='127.0.0.1', help='address to listen on (default 127.0.0.1)')
     p.add_argument('--latency', type=float, default=0)
     p.add_argument('--log')
     a = p.parse_args()
-    server = ThreadingHTTPServer(('127.0.0.1', a.port), make_handler(a.directory, a.latency, a.log))
+    server = ThreadingHTTPServer((a.bind, a.port), make_handler(a.directory, a.latency, a.log))
     server.daemon_threads = True
-    print(f'serving {a.directory} on http://127.0.0.1:{a.port}/', file=sys.stderr, flush=True)
+    if a.bind != '127.0.0.1':
+        print(f'WARNING: serving {a.directory} to every host that can reach {a.bind}:{a.port}', file=sys.stderr, flush=True)
+    print(f'serving {a.directory} on http://{a.bind}:{a.port}/', file=sys.stderr, flush=True)
     server.serve_forever()
 
 

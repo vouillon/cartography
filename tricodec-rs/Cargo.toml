@@ -1,0 +1,35 @@
+# Decoder of the coded triangles of map chunks (Tri_codec, M6c) for the
+# browser: zero dependencies, `no_std` and no allocation in the decoder
+# (caller-provided slices), a C-style export table and a fixed memory
+# protocol (src/ffi.rs). Builds for wasm32-unknown-unknown (build-wasm.sh).
+#
+# Its own workspace (not part of routing-rs). The OCaml decoder
+# (osm/render/format/tri_codec.ml) is the oracle of the differential test.
+[workspace]
+resolver = "3"
+
+[package]
+name = "tricodec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Tri_codec decoder: coded triangles of map chunks to index buffers (no_std, no alloc)"
+
+[lib]
+# rlib for the tests and examples; cdylib for the wasm32 module.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"
+
+# Tests run real chunks and the fuzz: keep checks on (overflow checks
+# included) but optimise.
+[profile.dev]
+opt-level = 2
+overflow-checks = true
+debug-assertions = true

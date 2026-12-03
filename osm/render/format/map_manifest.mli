@@ -25,7 +25,7 @@
     layers       i32   8 per layer    cls, kind, pass, z, bucket, 0, 0, 0 (drawing order)
     paints       f32   12 per layer   as Map_pack
     meta         f64   8              fanout, triangles (0/1), rings (0/1), data length,
-                                      buckets, layer_step, 0, 0
+                                      buckets, layer_step, coded (0/1), 0
     data_file    u8    bytes          name of the data file, relative to the manifest
     tiers        f64   8 per tier     min_zoom, max_zoom, tolerance_m, grid_m,
                                       chunk_first, chunk_count, level_first, level_count
@@ -78,7 +78,10 @@ type t = {
   layers : layer array;
   buckets : int;  (** Layering buckets: [0 .. buckets - 1]. *)
   layer_step : int;  (** A layer of bucket [b] is drawn at its style [z] plus [b * layer_step]. *)
-  triangles : bool;  (** The chunks have triangle indices. *)
+  triangles : bool;  (** The chunks have triangle indices (section [indices]). *)
+  coded : bool;
+      (** The chunks have coded triangles (sections [tri_topology], [tri_bits],
+          {!Tri_codec}); a map may have both, and rings too ([--fill all]). *)
   rings : bool;  (** The chunks have rings (stencil-then-cover fills). *)
   fanout : int;
   tiers : tier array;

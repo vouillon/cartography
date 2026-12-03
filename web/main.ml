@@ -29,8 +29,11 @@ type app = {
   background : Map_pack.colour;
   hud : Hud.t;
   info : string;
+  info_url : string;
   mutable stats : Renderer.stats;
   mutable scheduled : bool;
+  mutable held : bool;  (** A benchmark draws: no redraw of our own. *)
+  dpr_override : float option;  (** [dpr=]: the device pixel ratio to draw at. *)
   mutable route : Route_ui.t option;
 }
 
@@ -40,7 +43,7 @@ let resize app =
   let c = app.cam in
   c.width <- float app.canvas##.clientWidth;
   c.height <- float app.canvas##.clientHeight;
-  c.dpr <- Js.to_float window##.devicePixelRatio;
+  c.dpr <- (match app.dpr_override with Some d -> d | None -> Js.to_float window##.devicePixelRatio);
   let w = int_of_float (Float.round (c.width *. c.dpr))
   and h = int_of_float (Float.round (c.height *. c.dpr)) in
   if app.canvas##.width <> w then app.canvas##.width := w;
@@ -57,7 +60,7 @@ let chunk_lines app =
         Printf.sprintf "tier %d%s · chunks: %d visible, %d loaded, %d in flight, %d drawn · %s fill" s.tier
           (if s.fallback >= 0 then Printf.sprintf " (drawing tier %d under it)" s.fallback else "")
           s.visible s.loaded s.in_flight s.drawn_chunks
-          (match Chunk_renderer.fill r with Triangles -> "triangle" | Stencil -> "stencil");
+          (match Chunk_renderer.fill r with Triangles -> "triangle" | Triangles_coded -> "coded triangle" | Stencil -> "stencil");
         Printf.sprintf "cache %.1f / %.0f MB · fetched %.1f MB in %d requests (%d aborted) · upload %.2f ms/chunk (max %.1f)"
           (mb (float s.cached_bytes)) (mb (float s.limit_bytes)) (mb s.fetched_bytes) s.requests s.aborted
           (if s.uploads = 0 then 0. else s.upload_ms /. float s.uploads)
@@ -81,7 +84,7 @@ let render app =
 
 (* Redraws at the next animation frame, once, only when something changed. *)
 let request app =
-  if not app.scheduled then begin
+  if not (app.scheduled || app.held) then begin
     app.scheduled <- true;
     ignore
       (window##requestAnimationFrame
@@ -300,6 +303,37 @@ let bench app n =
 
 let js_list l = Js.array (Array.of_list (List.map Js.string l))
 
+let fill_name app =
+  match app.scene with
+  | Pack _ -> "pack"
+  | Chunked (r, _) -> (
+      match (Chunk_renderer.fill r, Chunk_renderer.fans r) with
+      | Triangles, _ -> "triangles"
+      | Triangles_coded, _ -> "triangles-coded"
+      | Stencil, Fan_indices -> "stencil"
+      | Stencil, Multi_draw -> "stencil-multi")
+
+(* What the benchmark mode (Bench) needs of the page. *)
+let bench_env app =
+  {
+    Bench.gl = app.gl;
+    canvas = app.canvas;
+    cam = app.cam;
+    frame = app.frame;
+    loader = (match app.scene with Chunked (_, l) -> Some l | Pack _ -> None);
+    render =
+      (fun () ->
+        render app;
+        app.stats);
+    resize = (fun () -> resize app);
+    hold =
+      (fun b ->
+        app.held <- b;
+        if not b then request app);
+    fill = fill_name app;
+    map = app.info_url;
+  }
+
 let install_hook app ~(zero_copy : Js.Unsafe.any) =
   let f = Js.Unsafe.inject in
   let hook = (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) in
@@ -359,13 +393,22 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                       ("uploads", f c.uploads);
                       ("uploadMs", f (Js.float c.upload_ms));
                       ("uploadMaxMs", f (Js.float c.upload_max_ms));
+                      ("decodeMs", f (Js.float c.decode_ms));
+                      ("decodeMaxMs", f (Js.float c.decode_max_ms));
                       ("complete", f (Js.bool c.complete));
                       ("fallback", f c.fallback);
                       ("drawnChunks", f c.drawn_chunks);
                     ]);
               o)));
   set "pixelStats" (f (Js.wrap_callback (fun () -> pixel_stats app)));
-  set "bench" (f (Js.wrap_callback (fun n -> Js.float (bench app n))));
+  (* bench(n): n frames to completion; bench(name or {...}): the benchmark mode. *)
+  set "bench"
+    (f (Js.wrap_callback (fun (arg : Js.Unsafe.any) ->
+            if Js.to_string (Js.typeof arg) = "number" then f (Js.float (bench app (int_of_float (Js.float_of_number (Js.Unsafe.coerce arg)))))
+            else
+              match Bench.of_spec arg with
+              | Ok (path, mode, frames) -> Promise.to_any (Bench.run (bench_env app) ?mode ?frames path)
+              | Error e -> Promise.to_any (Promise.reject (Promise.error_of_exn (Failure e))))));
   set "only"
     (f (Js.wrap_callback (fun kinds ->
             let k : Map_pack.kind list =
@@ -394,12 +437,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
           |]
       in
       set "settled" settled;
-      set "fill"
-        (f (Js.string
-              (match (Chunk_renderer.fill r, Chunk_renderer.fans r) with
-              | Triangles, _ -> "triangles"
-              | Stencil, Fan_indices -> "stencil"
-              | Stencil, Multi_draw -> "stencil-multi")));
+      set "fill" (f (Js.string (fill_name app)));
       set "multiDraw" (f (Js.bool (Chunk_renderer.multi_draw r)));
       set "setTier"
         (f (Js.wrap_callback (fun k ->
@@ -414,7 +452,17 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
         (f (Js.wrap_callback (fun b ->
                 Chunk_renderer.set_layering r (Js.to_bool b);
                 render app)));
-      set "requestLog" (f (Js.wrap_callback (fun () -> Chunk_loader.log l))));
+      set "requestLog" (f (Js.wrap_callback (fun () -> Chunk_loader.log l)));
+      set "chunkTimings"
+        (f (Js.wrap_callback (fun () ->
+                Js.array
+                  (Array.of_list
+                     (List.map
+                        (fun (c : Chunk_loader.timing) ->
+                          Js.array
+                            (Array.map Js.float
+                               [| float c.chunk; float c.length; float c.triangles; c.read_ms; c.decode_ms; c.upload_ms |]))
+                        (Chunk_loader.timings l)))))));
   set "gpuBench"
     (Js.Unsafe.fun_call
        (Js.Unsafe.js_expr
@@ -500,7 +548,7 @@ let fail hud msg =
   Hud.show_errors hud;
   Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "failed") (Js.Unsafe.inject (Js.string msg))
 
-let start hud ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
+let start hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
   let app =
     {
       canvas;
@@ -511,8 +559,11 @@ let start hud ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~
       background;
       hud;
       info;
+      info_url = url;
       stats = { draw_calls = 0; triangles = 0; segments = 0 };
       scheduled = false;
+      held = false;
+      dpr_override = Option.bind (param "dpr") float_of_string_opt |> Option.map (Float.max 0.25);
       route = None;
     }
   in
@@ -562,6 +613,19 @@ let start hud ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~
   | _ -> ());
   render app;
   install_hook app ~zero_copy;
+  (* bench=NAME (benchmode=warm|cold, frames=N): the benchmark mode, once loaded. *)
+  (match param "bench" with
+  | Some name -> (
+      match Bench.find name with
+      | None ->
+          Gl.report
+            (Printf.sprintf "bench: no path named %s (%s)" name
+               (String.concat ", " (List.map (fun (p : Bench.path) -> p.name) Bench.paths)))
+      | Some path ->
+          let mode = if param "benchmode" = Some "cold" then Bench.Cold else Warm in
+          let frames = Option.bind (param "frames") int_of_string_opt in
+          ignore (Bench.run (bench_env app) ~mode ?frames path : Js.Unsafe.any Promise.t))
+  | None -> ());
   app
 
 let new_canvas ~stencil =
@@ -587,9 +651,13 @@ let start_pack hud url buf ~fetch_ms ~routing =
       (float buf##.byteLength /. 1e3) fetch_ms read_ms upload_ms zero_copy (Gl.renderer_name gl)
   in
   ignore
-    (start hud ~scene:(Pack (renderer, pack)) ~gl ~canvas ~frame:pack.frame ~background:pack.background ~info
+    (start hud ~url ~scene:(Pack (renderer, pack)) ~gl ~canvas ~frame:pack.frame ~background:pack.background ~info
        ~overlays:(Renderer.overlays renderer) ~zero_copy:(Js.Unsafe.inject (Js.bool zero_copy)) ~routing
       : app)
+
+(* The Rust decoder of coded triangles (data/tricodec.wasm, decoder=wasm, the default when
+   it loads), for chunked maps; decoder=ocaml or bytes: the OCaml one. *)
+let tricodec : Tri_wasm.t option ref = ref None
 
 let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -599,11 +667,18 @@ let start_map hud url buf ~fetch_ms ~routing =
     match param "fill" with
     | Some ("stencil" | "stencil-multi") -> Stencil
     | Some "triangles" -> Triangles
-    | _ -> if m.triangles then Triangles else Stencil
+    | Some "triangles-coded" -> Triangles_coded
+    | _ -> if m.triangles then Triangles else if m.coded then Triangles_coded else Stencil
   in
   let canvas, gl = new_canvas ~stencil:(fill = Stencil) in
   let fans : Chunk_renderer.fans = if param "fill" = Some "stencil-multi" then Multi_draw else Fan_indices in
-  let renderer = Chunk_renderer.create ~fans gl m ~fill in
+  let decoder : Chunk_renderer.decoder =
+    match (param "decoder", !tricodec) with
+    | Some "bytes", _ -> Via_bytes
+    | Some "ocaml", _ | _, None -> Direct
+    | _, Some w -> Wasm w
+  in
+  let renderer = Chunk_renderer.create ~fans ~decoder gl m ~fill in
   let data_url = Filename.concat (Filename.dirname url) m.data in
   let app = ref None in
   let on_change () = Option.iter request !app in
@@ -620,7 +695,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     Js.Unsafe.inject (Js.wrap_callback (fun () -> Js.bool (Chunk_loader.stats loader).zero_copy))
   in
   let a =
-    start hud ~scene:(Chunked (renderer, loader)) ~gl ~canvas ~frame:m.frame ~background:m.background ~info
+    start hud ~url ~scene:(Chunked (renderer, loader)) ~gl ~canvas ~frame:m.frame ~background:m.background ~info
       ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
   in
   app := Some a
@@ -631,6 +706,14 @@ let fetch_buffer url =
       if not (Js.to_bool r##.ok) then
         Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
       else r##arrayBuffer)
+
+let load_tricodec ~chunked =
+  if (not chunked) || param "decoder" = Some "ocaml" || param "decoder" = Some "bytes" then Promise.resolve ()
+  else
+    fetch_buffer (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
+    |> Promise.then_ Tri_wasm.instantiate
+    |> Promise.map (fun t -> tricodec := Some t)
+    |> Promise.catch (fun _ -> Promise.resolve ())
 
 (* The routing runtime and pack, instantiated and opened, with a line for the HUD.
    [routing=URL] names the pack and must load; [routing=0] disables routing. Without the
@@ -680,10 +763,14 @@ let () =
   in
   let map = fetch_buffer url |> Promise.map (fun buf -> (buf, now () -. t0)) in
   ignore
-    (Promise.all [ Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (load_routing ~pack:url) ]
+    (Promise.all
+       [
+         Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (load_routing ~pack:url);
+         Promise.map (fun () -> `Tricodec) (load_tricodec ~chunked);
+       ]
     |> Promise.map
          (guard (function
-           | [ `Map (buf, fetch_ms); `Routing routing ] ->
+           | [ `Map (buf, fetch_ms); `Routing routing; `Tricodec ] ->
                (if chunked then start_map else start_pack) hud url buf ~fetch_ms ~routing
            | _ -> assert false))
     |> Promise.catch (fun e ->

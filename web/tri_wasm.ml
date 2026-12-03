@@ -1,0 +1,40 @@
+open Js_of_ocaml
+
+type t = { exports : Js.Unsafe.any; mutable in_bytes : int; mutable max_indices : int }
+
+let abi_version = 1
+let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
+
+let call (e : Js.Unsafe.any) name args : int =
+  int_of_float (Js.float_of_number (Js.Unsafe.meth_call e name args : Js.number Js.t))
+
+let memory e : Typed_array.arrayBuffer Js.t = Js.Unsafe.get (Js.Unsafe.get e "memory") "buffer"
+
+let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
+  let wasm = Js.Unsafe.get Js.Unsafe.global "WebAssembly" in
+  Promise.of_any (Js.Unsafe.meth_call wasm "instantiate" [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
+  |> Promise.map (fun r ->
+      let exports = Js.Unsafe.get (Js.Unsafe.get r "instance") "exports" in
+      let v = call exports "td_version" [||] in
+      if v <> abi_version then failwith (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v abi_version);
+      { exports; in_bytes = 0; max_indices = 0 })
+
+let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~indices =
+  let e = t.exports in
+  if len > t.in_bytes || indices > t.max_indices then begin
+    (* Reserve with some room, so that growing is rare. *)
+    let in_bytes = max len t.in_bytes and max_indices = max indices t.max_indices in
+    if call e "td_reserve" [| num in_bytes; num max_indices |] <> 1 then
+      raise (Map_format.Container.Format_error "tricodec.wasm: td_reserve failed");
+    t.in_bytes <- in_bytes;
+    t.max_indices <- max_indices
+  end;
+  let mem = memory e in
+  let input = call e "td_input" [||] in
+  let dst = new%js Typed_array.uint8Array_inBuffer mem input len in
+  dst##set_fromTypedArray (new%js Typed_array.uint8Array_inBuffer buf pos len) 0;
+  let n = call e "td_decode" [| num len |] in
+  if n < 0 then raise (Map_format.Container.Format_error (Printf.sprintf "tricodec.wasm: decoding error %d" n));
+  let out = call e "td_output" [||] in
+  if call e "td_index_bytes" [||] = 4 then ((new%js Typed_array.uint32Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), true)
+  else ((new%js Typed_array.uint16Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), false)

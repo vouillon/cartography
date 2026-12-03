@@ -16,6 +16,7 @@ module Chunk_build = Osm_render.Chunk_build
 module Style = Osm_render.Style
 module Geom = Spatial_geom.Geom
 module Measure = Spatial_geom.Measure
+module Tri_codec = Map_format.Tri_codec
 
 let failures = ref 0
 
@@ -58,6 +59,7 @@ let synthetic_chunk () : Map_chunk.t =
           ring_count = 0; feature_first = 1; feature_count = 1 };
       |];
     indices = U16 (u16 [| 0; 1; 2 |]);
+    coded = None;
     ring_first = i32 [| 0 |];
     ring_count = i32 [| 3 |];
     feat_point = i32 [| 0; 3 |];
@@ -154,6 +156,7 @@ let synthetic_manifest ~fanout ~counts =
     buckets = 2;
     layer_step = 50;
     triangles = true;
+    coded = false;
     rings = false;
     fanout;
     tiers = Array.of_list (List.rev !tiers);
@@ -373,7 +376,7 @@ let ring_area (p : Map_chunk.float32s) a n =
 let check_map name db ~dir =
   let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
   let c0 = Sys.time () in
-  let options = { Chunk_build.default_options with fill = Both } in
+  let options = { Chunk_build.default_options with fill = All } in
   let m, stats = Chunk_build.build ~options db (Build.tables_of_db db) ~manifest ~data in
   Printf.printf "     built in %.1f s CPU: %d chunks, %.2f MB\n" (Sys.time () -. c0) (Array.length m.chunks) (m.data_length /. 1048576.);
   let file = read_file data in
@@ -400,6 +403,45 @@ let check_map name db ~dir =
       done)
     chunks;
   check (name ^ ": chunk boxes contain their points") (!outside = 0) (string_of_int !outside);
+  (* Coded triangles (M6c): per group, the same triangles as the stored indices, each
+     wound the same way. *)
+  let differ = ref 0 and decode_errors = ref 0 and coded_chunks = ref 0 in
+  let triples (c : Map_chunk.t) (g : Map_chunk.group) =
+    List.init (g.index_count / 3) (fun t ->
+        let v j = Map_chunk.index_get c (g.index_first + (3 * t) + j) in
+        let a = v 0 and b = v 1 and d = v 2 in
+        if a <= b && a <= d then (a, b, d) else if b <= d then (b, d, a) else (d, a, b))
+    |> List.sort compare
+  in
+  Array.iter
+    (fun (c : Map_chunk.t) ->
+      if Map_chunk.has_coded c then begin
+        incr coded_chunks;
+        match Tri_codec.decode c with
+        | indices ->
+            let d = { c with indices } in
+            Array.iter (fun g -> if triples c g <> triples d g then incr differ) c.groups
+        | exception Container.Format_error e ->
+            incr decode_errors;
+            Printf.printf "     decode: %s\n" e
+      end)
+    chunks;
+  check (Printf.sprintf "%s: coded triangles = stored indices, per group (%d chunks)" name !coded_chunks)
+    (!differ = 0 && !decode_errors = 0 && !coded_chunks > 0)
+    (Printf.sprintf "%d groups differ, %d chunks not decoded" !differ !decode_errors);
+  Array.iteri
+    (fun k (s : Chunk_build.tier_stats) ->
+      let explicit = List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features in
+      Printf.printf "     tier %d: %d features with triangles, %d explicit%s; indices %d bytes, coded %d bytes\n" k
+        (s.coded_features + explicit) explicit
+        (String.concat ""
+           (List.filter_map
+              (fun (f, n) -> if n > 0 then Some (Printf.sprintf ", %s %d" (Tri_codec.failure_name f) n) else None)
+              s.explicit_features))
+        s.index_bytes s.coded_bytes;
+      check (Printf.sprintf "%s: tier %d: no round-trip failure of the codec" name k)
+        (List.assoc Tri_codec.Round_trip s.explicit_features = 0) "")
+    stats;
   (* Every row of each tier table is in exactly one chunk of that tier: same multiset of
      (type, id, piece flag, points). *)
   Array.iteri
@@ -495,7 +537,7 @@ let test_db name db ~work =
     if not (Sys.file_exists dir2) then Sys.mkdir dir2 0o755;
     Config.set_domains 2;
     Config.set_memory_budget (Some (16 * 1024 * 1024));
-    let options = { Chunk_build.default_options with fill = Both } in
+    let options = { Chunk_build.default_options with fill = All } in
     let _ = Chunk_build.build ~options db (Build.tables_of_db db) ~manifest:(Filename.concat dir2 (name ^ ".map")) ~data:(Filename.concat dir2 (name ^ ".chunks")) in
     Config.set_domains 1;
     Config.set_memory_budget None;

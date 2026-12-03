@@ -35,6 +35,7 @@ type group = {
 }
 
 type indices = No_indices | U16 of Container.uint16s | U32 of int32s
+type coded = { topology : string; bits : string }
 
 type t = {
   tier : int;
@@ -44,6 +45,7 @@ type t = {
   points : float32s;
   groups : group array;
   indices : indices;
+  coded : coded option;
   ring_first : int32s;
   ring_count : int32s;
   feat_point : int32s;
@@ -57,10 +59,13 @@ let max_u16_points = 65_535
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let has_rings t = Array1.dim t.ring_first > 0 || Array1.dim t.ring_count > 0
 let has_indices t = t.indices <> No_indices
+let has_coded t = t.coded <> None
 let points t = Array1.dim t.points / 2
 
 let index_count t =
   match t.indices with No_indices -> 0 | U16 a -> Array1.dim a | U32 a -> Array1.dim a
+
+let triangle_count t = Array.fold_left (fun n g -> n + (g.index_count / 3)) 0 t.groups
 
 let index_get t i =
   match t.indices with
@@ -107,6 +112,9 @@ let to_bytes t =
   Container.to_bytes ~magic ~version
     ([ ("chunk", Container.F64 header); ("points", F32 t.points); ("groups", I32 groups) ]
     @ (match t.indices with No_indices -> [] | U16 a -> [ ("indices", Container.U16 a) ] | U32 a -> [ ("indices", U32 a) ])
+    @ (match t.coded with
+      | None -> []
+      | Some c -> [ ("tri_topology", Container.Bytes c.topology); ("tri_bits", Bytes c.bits) ])
     @ (if has_rings t then [ ("ring_first", Container.I32 t.ring_first); ("ring_count", I32 t.ring_count) ] else [])
     @ [ ("feat_point", I32 t.feat_point); ("feat_info", I32 t.feat_info); ("feat_id", F64 t.feat_id) ])
 
@@ -119,6 +127,13 @@ let check ?(indices = true) t =
   if Array1.dim t.points mod 2 <> 0 then fail "points: odd length";
   let ni = index_count t in
   if ni mod 3 <> 0 then fail "indices: length %d not a multiple of 3" ni;
+  (* The groups' index ranges are into the indices section when there is one, else into
+     the buffer the coded triangles decode to (Tri_codec), else empty. *)
+  let ni =
+    if has_indices t then ni
+    else if has_coded t then Array.fold_left (fun n g -> n + max 0 g.index_count) 0 t.groups
+    else 0
+  in
   (match t.indices with U16 _ when np > max_u16_points -> fail "u16 indices for %d points" np | _ -> ());
   let nr = Array1.dim t.ring_first and nf = Array1.dim t.feat_point in
   if Array1.dim t.ring_count <> nr then fail "ring_first and ring_count differ in length";
@@ -157,7 +172,7 @@ let check ?(indices = true) t =
       done)
     t.groups;
   if !p <> np || !i <> ni || !r <> nr || !f <> nf then fail "sections longer than the groups";
-  if indices then
+  if indices && has_indices t then
     for k = 0 to ni - 1 do
       let v = index_get t k in
       if v >= np then fail "index %d = %d: out of the %d points" k v np
@@ -195,6 +210,12 @@ let read ?indices:scan src =
     | Some { Container.dtype = Container.U32; _ } -> U32 (Container.u32s c "indices")
     | Some e -> fail "indices: element type %s" (Container.dtype_name e.dtype)
   in
+  let coded =
+    match (Container.find c "tri_topology", Container.find c "tri_bits") with
+    | None, None -> None
+    | Some _, Some _ -> Some { topology = Container.bytes c "tri_topology"; bits = Container.bytes c "tri_bits" }
+    | _ -> fail "tri_topology and tri_bits: one without the other"
+  in
   let empty = Array1.create int32 c_layout 0 in
   let rings name = match Container.find c name with None -> empty | Some _ -> Container.i32s c name in
   let t =
@@ -206,6 +227,7 @@ let read ?indices:scan src =
       points = Container.f32s c "points";
       groups;
       indices;
+      coded;
       ring_first = rings "ring_first";
       ring_count = rings "ring_count";
       feat_point = Container.i32s c "feat_point";

@@ -28,6 +28,10 @@
 //    ("size": [w, h] for another canvas size; "fill": "stencil-multi" for the WEBGL_multi_draw fans)
 //  { "kind": "compare_fill", "maps": {"triangles": url, "stencil": url}, "views": [...], "max_far": 0.001 }
 //      The two fill paths at the same views: pixel comparison as for equivalence.
+//  { "kind": "compare", "a": [map, fill], "b": [map, fill], "views": [...], "exact": true, "max_far": 0.001 }
+//      Any two (map, fill) pairs at the same views: with exact, every pixel must be equal
+//      (the same points and the same triangles: a map built with --fill all, drawn with
+//      fill=triangles and fill=triangles-coded); else as compare_fill.
 //  { "kind": "tiers", "map": ..., "full": 3, "views": [[name, lon, lat, zoom, tier], ...] }
 //      A coarse tier against the full data at the same view (measured, no threshold).
 // "equivalence" also takes "points": [[lon, lat, [r, g, b], what, min_zoom], ...]: known
@@ -246,6 +250,31 @@ async function compareFill(cdp, su) {
   }
 }
 
+async function compareAny(cdp, su) {
+  report.push(`comparison: ${su.a.join(' ')} against ${su.b.join(' ')}${su.exact ? ' (pixel for pixel)' : ''}`);
+  for (const [name, lon, lat, zoom] of su.views) {
+    const imgs = [];
+    for (const [map, fill] of [su.a, su.b]) {
+      const page = await open(cdp, plan.base, `map=${map}&routing=0&fill=${fill}&hud=0&view=${lon},${lat},${zoom}`);
+      await evaluate(cdp, page.sessionId, '__map.settled(120000)');
+      const f = await evaluate(cdp, page.sessionId, '__map.fill');
+      if (f !== fill) fail(`${name}: ${map} drew ${f}, not ${fill}`);
+      imgs.push(await canvas(cdp, page.sessionId));
+      const errs = await errorsOf(cdp, page);
+      if (errs.length) fail(`${name} ${map} ${fill}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+      await page.detach();
+    }
+    const [x, y] = imgs;
+    let equal = 0;
+    for (let i = 0; i < x.px.length; i += 4) if (x.px[i] === y.px[i] && x.px[i + 1] === y.px[i + 1] && x.px[i + 2] === y.px[i + 2]) equal++;
+    const unequal = x.px.length / 4 - equal;
+    const c = compare(x, y);
+    note(`${name} (z ${zoom}): ${unequal} pixels not equal of ${x.px.length / 4}; differing beyond AA tolerance ${(100 * c.differ).toFixed(3)}%, far from an edge ${(100 * c.far).toFixed(3)}%`);
+    if (su.exact && unequal) fail(`${name}: ${unequal} pixels differ`);
+    if (su.max_far !== undefined && c.far > su.max_far) fail(`${name}: differ away from edges: ${(100 * c.far).toFixed(3)}%`);
+  }
+}
+
 // Simplification artefacts, measured: a coarse tier against the full data (the last
 // tier) at the same view, near the coarse tier's most detailed zoom.
 async function tiers(cdp, su) {
@@ -291,6 +320,7 @@ try {
     else if (su.kind === 'path') await path(browser.cdp, su);
     else if (su.kind === 'views') results[su.name || su.map + ':' + (su.fill || 'triangles')] = await views(browser.cdp, su);
     else if (su.kind === 'compare_fill') await compareFill(browser.cdp, su);
+    else if (su.kind === 'compare') await compareAny(browser.cdp, su);
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
   }
 } finally {
