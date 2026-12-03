@@ -15,3 +15,9 @@
  (name bench_geom)
  (modules bench_geom)
  (libraries spatial_geom geom_gen))
+
+; Sea polygons from coastline ways.
+(test
+ (name test_coastline)
+ (modules test_coastline)
+ (libraries spatial_geom geom_gen qcheck-core qcheck-core.runner))

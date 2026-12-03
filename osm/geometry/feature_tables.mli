@@ -13,9 +13,9 @@
     - [complete] is false when some node or member way referenced by the feature is
       missing from the extract (the geometry is then built from what is present).
 
-    Feature tables: {!Points}, {!Lines}, {!Polygons}, {!Coastlines}. Intermediate
+    Feature tables: {!Points}, {!Lines}, {!Polygons}, {!Coastlines}, {!Sea}. Intermediate
     stages, kept for inspection and validation: {!Way_shapes}, {!Ways}, {!Relations},
-    {!Absorbed}, {!Areas}. *)
+    {!Absorbed}, {!Areas}, {!Sea_assembly}. *)
 
 open Engine
 
@@ -179,15 +179,11 @@ module Lines : LINES
     [osm_id]. *)
 
 module Coastlines : LINES
-(** [natural=coastline] ways (closed or not). Sea and land polygons are not built: the
-    plan is to import prebuilt ones. Sorted by [hilbert], [osm_id]. *)
+(** [natural=coastline] ways (closed or not). The water they bound is {!Sea}. Sorted by
+    [hilbert], [osm_id]. *)
 
-module Polygons : sig
-  (** Areas that gave at least one polygon and are features: closed area ways (not
-      absorbed) and multipolygon or boundary relations with a significant tag (after
-      lifting). One row per OSM element, holding a multipolygon. Sorted by [hilbert],
-      [osm_type], [osm_id]. *)
-
+(** The columns of {!Polygons} and {!Sea}. *)
+module type POLYGONS = sig
   val path : string
   val def : Table.def
   val osm_type : string E.t
@@ -207,5 +203,73 @@ module Polygons : sig
   val max_lon : int E.t
   val max_lat : int E.t
   val hilbert : int E.t
+  val table : Db.t -> Table.t
+end
+
+module Polygons : POLYGONS
+(** Areas that gave at least one polygon and are features: closed area ways (not
+    absorbed) and multipolygon or boundary relations with a significant tag (after
+    lifting). One row per OSM element, holding a multipolygon. Sorted by [hilbert],
+    [osm_type], [osm_id]. *)
+
+module Sea : POLYGONS
+(** The water inside the extract's rectangle, built from {!Coastlines} (see {!Sea_assembly}
+    and {!Spatial_geom.Coastline}), cut on a grid: one row per grid cell holding water,
+    with the layout of {!Polygons} so that it is drawn and indexed like any polygon
+    table. [osm_type] is ["sea"], [osm_id] a synthetic id (1, 2, ... in the order of
+    the cells: by row from the south, then from the west), the tags are
+    [natural=sea], [diagnostics] are the kinds reported by the assembly (the same on
+    every row), [complete] is false when a coastline way has a missing node. Sorted by
+    [hilbert], [osm_type], [osm_id]. Empty without coastline in the rectangle (or
+    without rectangle). *)
+
+module Sea_assembly : sig
+  (** One row: the water of the extract's rectangle before the grid split, with what
+      the assembly found ({!Spatial_geom.Coastline.stats}). *)
+
+  val path : string
+  val def : Table.def
+
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  (** The rectangle; null when none was given. *)
+
+  val lons : int list E.t
+  val lats : int list E.t
+  val rings : int list E.t
+  val polygons : int list E.t
+  (** As in {!Areas}: outer rings counter-clockwise, holes clockwise. *)
+
+  val complete : bool E.t
+  (** Every coastline way has all its nodes. *)
+
+  val ways : int E.t
+  val chains : int E.t
+  val closed_chains : int E.t
+
+  val inner_rings : int E.t
+  (** Closed chains inside the rectangle (islands and lakes). *)
+
+  val outside_chains : int E.t
+  val pieces : int E.t
+  val crossings : int E.t
+  val dangling : int E.t
+  val walk_rings : int E.t
+  val islands : int E.t
+  val lakes : int E.t
+
+  val background : string E.t
+  (** ["walk"] (coastlines cross the rectangle), ["sea"] or ["land"] (they do not). *)
+
+  val diagnostics : string E.t
+  (** The kinds of {!Spatial_geom.Coastline.diagnostic} reported, sorted, separated by
+      commas; [""] when none. Also ["no-rectangle"] when there are coastline ways but no
+      rectangle was given. *)
+
+  val messages : string list E.t
+  (** One line per diagnostic (at most 1000). *)
+
   val table : Db.t -> Table.t
 end

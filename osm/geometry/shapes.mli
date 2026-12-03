@@ -52,3 +52,9 @@ val length_m : int list E.t -> int list E.t -> float E.t
 
 val area_m2 : int list E.t -> int list E.t -> int list E.t -> int list E.t -> float E.t
 (** [area_m2 lons lats rings polygons]: {!Measure.multi_polygon_area_m2}. *)
+
+(** {1 Bounding box and Hilbert key} *)
+
+val with_bbox : lons:int list E.t -> lats:int list E.t -> Q.t -> Q.t
+(** Adds the columns [min_lon], [min_lat], [max_lon], [max_lat] of the vertices and
+    [hilbert], {!Spatial.Hilbert.expr} of the centre of the box. *)

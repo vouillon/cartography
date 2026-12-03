@@ -21,3 +21,23 @@
    %{dep:ogr_oracle.py}
    %{project_root}/data/monaco-latest.osm.pbf
    %{project_root}/data/liechtenstein-latest.osm.pbf)))
+
+; Sea polygons (geometry/sea) on the data files: areas, known points, invariants, the
+; R-tree point query, and 10,000 points against a land polygon built with GDAL
+; (sea_oracle.py). Missing files or tools print SKIP.
+(test
+ (name test_sea)
+ (modules test_sea)
+ (libraries engine osm_base osm_pbf osm_geometry spatial_geom spatial_rtree unix)
+ (deps
+  sea_oracle.py
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf)
+  (glob_files %{project_root}/data/luxembourg-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{dep:sea_oracle.py}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf
+   %{project_root}/data/luxembourg-latest.osm.pbf)))

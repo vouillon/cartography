@@ -88,3 +88,16 @@ let area_m2 lons lats rings polygons =
     [ (ints, lons); (ints, lats); (ints, rings); (ints, polygons) ]
     (fun lons lats rings polygons ->
       Measure.multi_polygon_area_m2 (multi_polygon lons lats rings polygons))
+
+(* ---- Bounding box and Hilbert key ---- *)
+
+let with_bbox ~lons ~lats q =
+  q
+  |> Q.with_column "min_lon" (E.list_min lons)
+  |> Q.with_column "min_lat" (E.list_min lats)
+  |> Q.with_column "max_lon" (E.list_max lons)
+  |> Q.with_column "max_lat" (E.list_max lats)
+  |> Q.with_column "hilbert"
+       (Spatial.Hilbert.expr
+          E.((col "min_lon" + col "max_lon") / int 2)
+          E.((col "min_lat" + col "max_lat") / int 2))

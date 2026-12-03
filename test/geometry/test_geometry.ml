@@ -273,6 +273,32 @@ let () =
   check "coastline is neither line nor polygon"
     ((not (List.mem 70 line_ids)) && polygon "way" 70 = None);
   check "untagged way 80 is not a line" (not (List.mem 80 line_ids));
+  (* sea: without a rectangle, none; with one, the coastline ring 70 (clockwise: water
+     enclosed by land, a right triangle of 0.001 degree) is the only water, cut on a grid
+     of 0.0005 degree into 3 pieces (the fourth cell only touches it) *)
+  check "sea: none without a rectangle"
+    (Table.length r.sea = 0 && column r.sea_assembly Sea_assembly.diagnostics = [ "no-rectangle" ]);
+  let rect = { Clip.xmin = lon 0; ymin = lat 0; xmax = lon 99 + 10_000; ymax = lat 99 + 10_000 } in
+  let rs = Assemble.run ~extract:rect ~sea_cell:5_000 Assemble.in_memory base in
+  let pieces = column rs.sea Sea.osm_id in
+  let area2 =
+    List.fold_left2
+      (fun s ((xs, ys), rings) polygons -> s + Coastline.area2 (Shapes.multi_polygon xs ys rings polygons))
+      0
+      (List.combine (List.combine (column rs.sea Sea.lons) (column rs.sea Sea.lats)) (column rs.sea Sea.rings))
+      (column rs.sea Sea.polygons)
+  in
+  check "sea: the lake ring, one piece per grid cell"
+    (List.sort compare pieces = [ 1; 2; 3 ] && area2 = 10_000 * 10_000);
+  check "sea: tags, type, order"
+    (List.for_all (( = ) [ "natural" ]) (column rs.sea Sea.tag_keys)
+    && List.for_all (( = ) [ "sea" ]) (column rs.sea Sea.tag_values)
+    && List.for_all (( = ) "sea") (column rs.sea Sea.osm_type)
+    && List.sort compare (column rs.sea Sea.hilbert) = column rs.sea Sea.hilbert);
+  check "sea: assembly"
+    (column rs.sea_assembly Sea_assembly.lakes = [ 1 ]
+    && column rs.sea_assembly Sea_assembly.background = [ "land" ]
+    && column rs.sea_assembly Sea_assembly.diagnostics = [ "" ]);
   (* nodes *)
   check "points: tagged nodes with a significant tag" (List.sort compare point_ids = [ 2; 4 ]);
   let tags = ref [] in

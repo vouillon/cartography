@@ -14,7 +14,9 @@
     + [absorbed]: the outer member ways, without independent tags, of the relations that
       are emitted (a polygon and a significant tag): not emitted on their own;
     + [polygons], [lines], [coastlines], [points]: the feature tables, with bounding box
-      and Hilbert key, sorted by it.
+      and Hilbert key, sorted by it;
+    + [sea_assembly], [sea]: the water inside the extract's rectangle, from the
+      coastlines ({!Coast}), cut on a grid.
 
     Rules: see {!Rules}. Members of relations that are relations (super-relations) or
     nodes are ignored. *)
@@ -53,6 +55,13 @@ val absorbed : base -> ways:Table.t -> relations:Table.t -> areas:Table.t -> Q.t
 val polygons : areas:Table.t -> ways:Table.t -> relations:Table.t -> absorbed:Table.t -> Q.t
 val lines : ways:Table.t -> absorbed:Table.t -> Q.t
 val coastlines : ways:Table.t -> Q.t
+
+val sea_assembly : ?extract:Spatial_geom.Clip.rect -> coastlines:Table.t -> unit -> Q.t
+(** {!Coast.assembly}. *)
+
+val sea : ?cell:int -> assembly:Table.t -> unit -> Q.t
+(** {!Coast.pieces}: reads the assembly table when called. *)
+
 val points : base -> Q.t
 
 val area_relations : base -> Q.t
@@ -73,8 +82,19 @@ type result = {
   polygons : Table.t;
   lines : Table.t;
   coastlines : Table.t;
+  sea_assembly : Table.t;
+  sea : Table.t;
   points : Table.t;
 }
 
-val run : ?stage:(string -> (unit -> Table.t) -> Table.t) -> store -> base -> result
-(** Runs the stages in order; [stage name f] wraps each (e.g. to time it). *)
+val run :
+  ?stage:(string -> (unit -> Table.t) -> Table.t) ->
+  ?extract:Spatial_geom.Clip.rect ->
+  ?sea_cell:int ->
+  store ->
+  base ->
+  result
+(** Runs the stages in order; [stage name f] wraps each (e.g. to time it). [?extract] is
+    the rectangle of the sea polygons, normally the PBF header's bounding box
+    ({!Coast.extract_of_header}); without it the sea table is empty. [?sea_cell]: the grid
+    step of the sea pieces (default {!Coast.default_cell}). *)

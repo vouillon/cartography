@@ -122,9 +122,32 @@ module Coastlines = Make_lines (struct
   let name = "coastlines"
 end)
 
-module Polygons = struct
-  let path = "geometry/polygons"
-  let def = Table.define "polygons"
+module type POLYGONS = sig
+  val path : string
+  val def : Table.def
+  val osm_type : string E.t
+  val osm_id : int E.t
+  val lons : int list E.t
+  val lats : int list E.t
+  val rings : int list E.t
+  val polygons : int list E.t
+  val complete : bool E.t
+  val diagnostics : string E.t
+  val tag_keys : string list E.t
+  val tag_values : string list E.t
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  val hilbert : int E.t
+  val table : Db.t -> Table.t
+end
+
+module Make_polygons (N : sig
+  val name : string
+end) : POLYGONS = struct
+  let path = "geometry/" ^ N.name
+  let def = Table.define N.name
   let osm_type = Table.string def "osm_type"
   let osm_id = Table.int def "osm_id"
   let lons = Table.column def ints "lons"
@@ -140,5 +163,42 @@ module Polygons = struct
   let max_lon = Table.int def "max_lon"
   let max_lat = Table.int def "max_lat"
   let hilbert = Table.int def "hilbert"
+  let table db = Db.table db path ~def
+end
+
+module Polygons = Make_polygons (struct
+  let name = "polygons"
+end)
+
+module Sea = Make_polygons (struct
+  let name = "sea"
+end)
+
+module Sea_assembly = struct
+  let path = "geometry/sea_assembly"
+  let def = Table.define "sea_assembly"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let lons = Table.column def ints "lons"
+  let lats = Table.column def ints "lats"
+  let rings = Table.column def ints "rings"
+  let polygons = Table.column def ints "polygons"
+  let complete = Table.bool def "complete"
+  let ways = Table.int def "ways"
+  let chains = Table.int def "chains"
+  let closed_chains = Table.int def "closed_chains"
+  let inner_rings = Table.int def "inner_rings"
+  let outside_chains = Table.int def "outside_chains"
+  let pieces = Table.int def "pieces"
+  let crossings = Table.int def "crossings"
+  let dangling = Table.int def "dangling"
+  let walk_rings = Table.int def "walk_rings"
+  let islands = Table.int def "islands"
+  let lakes = Table.int def "lakes"
+  let background = Table.string def "background"
+  let diagnostics = Table.string def "diagnostics"
+  let messages = Table.column def strings "messages"
   let table db = Db.table db path ~def
 end

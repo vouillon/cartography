@@ -24,7 +24,7 @@ let base_of_db db =
 type store = path:string -> Table.def -> Q.t -> Table.t
 
 let feature_paths =
-  Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path ]
+  Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path; Sea.path ]
 
 let in_db ?row_group_size db ~path def q =
   let row_group_size = if List.mem path feature_paths then row_group_size else None in
@@ -47,18 +47,7 @@ let tag_lists tags ~owner ~key ~value =
          Agg.max (Rules.significant_key key) |> as_ "significant";
        ]
 
-(* ---- Bounding box and Hilbert key ---- *)
-
-let with_bbox ~lons ~lats q =
-  q
-  |> Q.with_column "min_lon" (E.list_min lons)
-  |> Q.with_column "min_lat" (E.list_min lats)
-  |> Q.with_column "max_lon" (E.list_max lons)
-  |> Q.with_column "max_lat" (E.list_max lats)
-  |> Q.with_column "hilbert"
-       (Spatial.Hilbert.expr
-          E.((col "min_lon" + col "max_lon") / int 2)
-          E.((col "min_lat" + col "max_lat") / int 2))
+let with_bbox = Shapes.with_bbox
 
 (* ---- Ways ---- *)
 
@@ -327,10 +316,15 @@ type result = {
   polygons : Table.t;
   lines : Table.t;
   coastlines : Table.t;
+  sea_assembly : Table.t;
+  sea : Table.t;
   points : Table.t;
 }
 
-let run ?(stage = fun _ f -> f ()) (store : store) base =
+let sea_assembly = Coast.assembly
+let sea = Coast.pieces
+
+let run ?(stage = fun _ f -> f ()) ?extract ?sea_cell (store : store) base =
   let step name path def q = stage name (fun () -> store ~path def (q ())) in
   let shapes = step "way_shapes" Way_shapes.path Way_shapes.def (fun () -> way_shapes base) in
   let ways = step "ways" Ways.path Ways.def (fun () -> ways base ~shapes) in
@@ -345,5 +339,16 @@ let run ?(stage = fun _ f -> f ()) (store : store) base =
   in
   let lines = step "lines" Lines.path Lines.def (fun () -> lines ~ways ~absorbed) in
   let coastlines = step "coastlines" Coastlines.path Coastlines.def (fun () -> coastlines ~ways) in
+  let sea_assembly =
+    step "sea_assembly" Sea_assembly.path Sea_assembly.def (fun () ->
+        Coast.assembly ?extract ~coastlines ())
+  in
+  let sea =
+    step "sea" Sea.path Sea.def (fun () ->
+        Coast.pieces ?cell:sea_cell ~assembly:sea_assembly ())
+  in
   let points = step "points" Points.path Points.def (fun () -> points base) in
-  { way_shapes = shapes; ways; relations; areas; absorbed; polygons; lines; coastlines; points }
+  {
+    way_shapes = shapes; ways; relations; areas; absorbed; polygons; lines; coastlines; sea_assembly;
+    sea; points;
+  }
