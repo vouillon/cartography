@@ -10,6 +10,7 @@ pub mod cells;
 pub mod contract;
 pub mod cutter;
 pub mod dijkstra;
+pub mod fetchsim;
 pub mod flow;
 pub mod generate;
 pub mod group;

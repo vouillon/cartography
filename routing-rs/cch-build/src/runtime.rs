@@ -66,6 +66,14 @@ impl Runtime {
         unsafe { ffi::rt_cells_hybrid(self.h, on as u32) }
     }
 
+    /// The cells the last route needs (`rt_cells_needed`).
+    pub fn needed(&self) -> Vec<u32> {
+        let n = self.out()[ffi::OUT_NEED_COUNT] as usize;
+        // SAFETY: open cell handle; the list has at least `n` entries.
+        let p = unsafe { ffi::rt_cells_needed(self.h) };
+        if p.is_null() || n == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(p, n) }.to_vec() }
+    }
+
     /// The result record.
     pub fn out(&self) -> &[f64] {
         // SAFETY: an open handle's record has OUT_LEN values and lives as long

@@ -194,6 +194,9 @@ let rec drive t gen step k =
 
 let need_cell t () = Routing.fetch_cells t.routing [ Routing.need_cell t.routing ]
 
+(* A route names every cell its path needs: all fetched at once. *)
+let need_cells t () = Routing.fetch_cells t.routing (Routing.need_cells t.routing)
+
 let snap_step t slot () =
   match t.points.(slot) with
   | None -> `Done
@@ -217,7 +220,7 @@ let route_step t () =
       let t0 = now () in
       t.status <- Routing.route r ~metric:t.profile;
       t.route_ms <- now () -. t0;
-      if t.status = 2 then `Fetch (need_cell t)
+      if t.status = 2 then `Fetch (need_cells t)
       else begin
         if t.status < 0 then Gl.report (Printf.sprintf "routing: rt_route error %d" t.status);
         log_entry t;
@@ -228,7 +231,8 @@ let route_step t () =
       `Done
 
 (* Strict mode: before routing, the cells around both endpoints (their box, grown by a
-   quarter of its diagonal and 500 m) are fetched, so that the route can use them. *)
+   quarter of its diagonal and 500 m) are fetched, so that the route can use them: those
+   with a segment box (a k-d split of the cell's snappable segments) meeting it. *)
 let around_endpoints t =
   match Routing.cells t.routing with
   | Some c when (not c.hybrid) && (Routing.snapped t.routing 0).found && (Routing.snapped t.routing 1).found ->

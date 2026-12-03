@@ -16,11 +16,11 @@
 //!     per profile group: SPEC is `;`-separated groups of `,`-separated
 //!     profiles, `length` naming the group of the length metric (default
 //!     `car;bicycle,foot,length`)
-//! cch cells PACK.routing OUT [--max N] [--hybrid 0|1]
+//! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
-//! cch cell-curve PACK.routing --max N1,N2,...
+//! cch cell-curve PACK.routing --max-bytes B1,B2,... [--max N]
 //!     figures of the cut for several cell sizes (bytes, gzip, boundaries)
-//! cch bench-cells OUT [--runs R] [--queries N]
+//! cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]
 //!     the cell runtime: loads, customisation (all, one cell + T, T), routes, memory
 //! cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]
 //!     customise for each metric (default: every edge attribute), run N
@@ -52,7 +52,7 @@ fn die(msg: &str) -> ! {
 }
 
 fn usage() -> ! {
-    die("usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--hybrid 0|1]\n       cch cell-curve PACK --max N1,N2\n       cch bench-cells OUT [--runs R] [--queries N]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
+    die("usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -177,15 +177,29 @@ fn cmd_filter(graph_path: &str, profiles: &str, out: &str) {
     println!("wrote {out}: {} of {} arcs open to {profiles}, {} of {} vertices", arc.len(), g.edge_count(), vertex.len(), g.node_count());
 }
 
-/// Cuts a routing pack into cells (format 3): writes OUT.rcells (manifest)
-/// and OUT.rchunks; `--max N` (cell size, vertices), `--hybrid 0|1`.
+/// The options of the cut: `--max N` (most vertices of a cell, default no
+/// limit), `--max-bytes B` (most bytes of a cell with its geometry) or
+/// `--cells N` (a group's bytes over N, when larger; defaults:
+/// [`cch_build::cells::CutOptions`]'s), `--boxes N` (boxes per cell for
+/// snapping), `--hybrid 0|1`.
+fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
+    let d = cch_build::cells::CutOptions::default();
+    cch_build::cells::CutOptions {
+        max_vertices: num(o, "max", d.max_vertices),
+        max_bytes: num(o, "max-bytes", d.max_bytes),
+        cells: num(o, "cells", d.cells),
+        hybrid: num(o, "hybrid", 1u32) == 1,
+        boxes: num(o, "boxes", d.boxes),
+    }
+}
+
+/// Cuts a routing pack into cells (format 4): writes OUT.rcells (manifest)
+/// and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
-    let max: u32 = num(o, "max", 20_000);
-    let hybrid = num(o, "hybrid", 1u32) == 1;
     let bytes = read(pack_path);
     let pack = cch_build::cch::pack::Pack::from_bytes(&bytes).unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
     let t = Instant::now();
-    let cp = cch_build::cells::split(&pack, max, hybrid);
+    let cp = cch_build::cells::split_with(&pack, &cut_options(o));
     let dt = t.elapsed();
     let (m, c) = (format!("{out}.rcells"), format!("{out}.rchunks"));
     std::fs::write(&m, &cp.manifest).unwrap_or_else(|e| die(&format!("{m}: {e}")));
@@ -294,38 +308,39 @@ fn print_cell_stats(s: &cch_build::cells::CellStats) {
         let total: usize = v.iter().map(|x| x[3]).sum();
         let n = gs.nodes;
         println!(
-            "group {g} ({}): {n} vertices, {} cells; T {} vertices ({:.2}%), {} arcs, {} bytes (+ geometry {} bytes); hybrid defaults {} bytes",
-            gs.metrics.join(","), gs.cells, gs.t_nodes, 100.0 * gs.t_nodes as f64 / n.max(1) as f64, gs.t_arcs, gs.t_bytes, gs.t_geom_bytes, gs.ext_bytes
+            "group {g} ({}): {n} vertices, {} cells; T {} vertices ({:.2}%), {} arcs, {} bytes (+ geometry {} bytes); hybrid defaults {} bytes ({:.1}% of the directions set); {} cell boxes",
+            gs.metrics.join(","), gs.cells, gs.t_nodes, 100.0 * gs.t_nodes as f64 / n.max(1) as f64, gs.t_arcs, gs.t_bytes, gs.t_geom_bytes, gs.ext_bytes,
+            100.0 * gs.ext_set as f64 / gs.ext_all.max(1) as f64, gs.boxes
         );
         println!("  cell vertices min/median/max {n0}/{n1}/{n2}; boundary {b0}/{b1}/{b2} (total {}); boundary pairs {p0}/{p1}/{p2}", v.iter().map(|x| x[1]).sum::<usize>());
         println!("  cell bytes min/median/max {y0}/{y1}/{y2}, total {total}; with its geometry chunks {q0}/{q1}/{q2}");
     }
-    println!("geometry: {} chunks, {} bytes; manifest {} bytes", s.geoms, s.geom_bytes, s.manifest_bytes);
+    println!("geometry: {} chunks, {} bytes, copies {} bytes; manifest {} bytes", s.geoms, s.geom_bytes, s.geom_copy_bytes, s.manifest_bytes);
 }
 
 /// The cut-size curve: for each `--max` (comma-separated), the figures of
 /// the cut and gzip sizes (per group: T, median and largest cell, with
 /// their geometry; all).
 fn cmd_cell_curve(pack_path: &str, o: &[(String, String)]) {
-    let maxes: Vec<u32> = o.iter().filter(|(k, _)| k == "max").flat_map(|(_, v)| v.split(',').map(|x| x.parse().unwrap_or_else(|_| die("bad --max"))).collect::<Vec<u32>>()).collect();
+    let maxes: Vec<u64> = o.iter().filter(|(k, _)| k == "max-bytes").flat_map(|(_, v)| v.split(',').map(|x| x.parse().unwrap_or_else(|_| die("bad --max-bytes"))).collect::<Vec<u64>>()).collect();
     let bytes = read(pack_path);
     let pack = cch_build::cch::pack::Pack::from_bytes(&bytes).unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
     println!("pack {pack_path}: {} bytes, gzip {}", bytes.len(), gzip_len(&bytes));
     for max in maxes {
-        let cp = cch_build::cells::split(&pack, max, true);
+        let cp = cch_build::cells::split_with(&pack, &cch_build::cells::CutOptions { max_bytes: max, ..cut_options(o) });
         let mf = cch_build::cch::cells::Manifest::from_bytes(&cp.manifest).unwrap();
         // A part's bytes: its routing chunk and its geometry chunks.
         let part_bytes = |p: usize| -> Vec<u8> {
             let mut v = Vec::new();
             for &q in mf.geoms_of(p) {
-                let (b, e) = mf.range(mf.geom_chunk[q as usize] as usize);
+                let (b, e) = mf.range(mf.geom_chunk_of(q as usize, mf.part_group[p] as usize).unwrap());
                 v.extend_from_slice(&cp.chunks[b as usize..e as usize]);
             }
             let (b, e) = mf.range(mf.part_chunk[p] as usize);
             v.extend_from_slice(&cp.chunks[b as usize..e as usize]);
             v
         };
-        println!("\n--max {max}");
+        println!("\n--max-bytes {max}");
         print_cell_stats(&cp.stats);
         for g in 0..mf.groups() {
             let t = mf.t_part(g);
@@ -360,6 +375,7 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
     use cch_build::cch::cellrt::{CellRouter, SnapResult};
     let runs: usize = num(o, "runs", 5).max(1);
     let queries: usize = num(o, "queries", 2000);
+    let only_t = num(o, "only-t", 0u32) == 1;
     let manifest = read(&format!("{prefix}.rcells"));
     let chunks = read(&format!("{prefix}.rchunks"));
     let boxed = |b: &[u8]| -> (Box<[u64]>, usize) {
@@ -374,7 +390,7 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
     println!("load average before: {}; peak RSS so far {} KB", loadavg(), vm_hwm_kb());
     let open = || {
         let (b, l) = boxed(&manifest);
-        CellRouter::new(b, l).unwrap_or_else(|e| die(&format!("manifest: {e}")))
+        CellRouter::new(b, l).unwrap_or_else(|e| die(&format!("manifest: {e} (an older cell pack: rebuild it with cch cells)")))
     };
     // Loads part `p` and what it needs.
     let load = |r: &mut CellRouter, p: usize| {
@@ -409,6 +425,7 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
         return;
     }
     let mut r = open();
+    r.resume_permille = num(o, "permille", r.resume_permille);
     let metrics = r.metric_count();
     let names: Vec<String> = r.manifest().profiles.iter().map(|s| s.to_string()).chain(std::iter::once("length_dm".into())).collect();
     for g in 0..r.manifest().groups() {
@@ -466,36 +483,71 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
         }
         // One more cell: each cell (up to 40, the largest first) unloaded,
         // T customised, then loaded again: the T step, full and incremental.
+        // Each timing is the minimum of `reps` repetitions of the same
+        // unload / customise / load / customise sequence (the noise of a
+        // loaded machine is one-sided).
         let nt = r.manifest().group_info(g, cch_build::cch::cells::GROUP_T_NODES);
-        let (mut inc_t, mut full_t, mut verts) = (Vec::new(), Vec::new(), Vec::new());
-        for &p in by.iter().take(40) {
-            for incremental in [false, true] {
-                r.incremental = incremental;
-                r.unload(r.manifest().part_chunk[p] as usize).unwrap();
-                r.customize(k).unwrap();
-                load(&mut r, p);
-                r.customize_cells(k).unwrap();
-                let t = Instant::now();
-                r.customize_skeleton(k).unwrap();
-                let dt = t.elapsed();
-                if incremental {
-                    inc_t.push(dt);
-                    verts.push(r.last_t_vertices);
-                } else {
-                    full_t.push(dt);
+        let reps: usize = num(o, "reps", 3).max(1);
+        let (mut inc_t, mut full_t, mut verts, mut ratio) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut modes = [0usize; 4];
+        let (mut un_inc, mut un_full, mut un_ratio, mut un_modes) = (Vec::new(), Vec::new(), Vec::new(), [0usize; 4]);
+        for &p in by.iter().take(num(o, "cells", 40)) {
+            let mut best = [Duration::MAX; 2];
+            let mut best_un = [Duration::MAX; 2];
+            for _ in 0..reps {
+                for incremental in [false, true] {
+                    r.incremental = incremental;
+                    r.unload(r.manifest().part_chunk[p] as usize).unwrap();
+                    let t = Instant::now();
+                    r.customize(k).unwrap();
+                    let b = &mut best_un[incremental as usize];
+                    *b = (*b).min(t.elapsed());
+                    if incremental {
+                        un_modes[(r.last_t_mode as usize).min(3)] += 1;
+                    }
+                    load(&mut r, p);
+                    r.customize_cells(k).unwrap();
+                    let t = Instant::now();
+                    r.customize_skeleton(k).unwrap();
+                    let dt = t.elapsed();
+                    let b = &mut best[incremental as usize];
+                    *b = (*b).min(dt);
                 }
             }
+            verts.push(r.last_t_vertices);
+            modes[(r.last_t_mode as usize).min(3)] += 1;
+            full_t.push(best[0]);
+            inc_t.push(best[1]);
+            ratio.push(best[1].as_secs_f64() / best[0].as_secs_f64().max(1e-9));
+            un_full.push(best_un[0]);
+            un_inc.push(best_un[1]);
+            un_ratio.push(best_un[1].as_secs_f64() / best_un[0].as_secs_f64().max(1e-9));
         }
+        un_inc.sort();
+        un_full.sort();
+        un_ratio.sort_by(f64::total_cmp);
         r.incremental = true;
         inc_t.sort();
         full_t.sort();
         verts.sort();
-        let q = |v: &[Duration], f: f64| v.get(((v.len() as f64 - 1.0) * f) as usize).copied().unwrap_or_default();
+        ratio.sort_by(f64::total_cmp);
+        let q = |v: &[Duration], f: f64| v.get(((v.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or_default();
+        let qr = |f: f64| ratio.get(((ratio.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
+        let dist = |v: &[Duration]| format!("{}/{}/{}/{}", ms(q(v, 0.0)), ms(q(v, 0.5)), ms(q(v, 0.95)), ms(q(v, 1.0)));
         println!(
-            "metric {:<9} T after loading one cell ({} cells, all others loaded): full {} (median); incremental min {} median {} max {}; T vertices recomputed median {} of {nt} (max {})",
-            names[k], inc_t.len(), ms(q(&full_t, 0.5)), ms(q(&inc_t, 0.0)), ms(q(&inc_t, 0.5)), ms(q(&inc_t, 1.0)),
+            "metric {:<9} T after loading one cell ({} cells, all others loaded; min/median/p95/max, best of {reps}): full {}; incremental {}; \
+             incremental/full per cell median {:.2} p95 {:.2} max {:.2}; modes full/decrease/recompute/resumed {:?}; T vertices recomputed median {} of {nt} (max {})",
+            names[k], inc_t.len(), dist(&full_t), dist(&inc_t), qr(0.5), qr(0.95), qr(1.0), modes,
             verts.get(verts.len() / 2).copied().unwrap_or(0), verts.last().copied().unwrap_or(0)
         );
+        let qu = |f: f64| un_ratio.get(((un_ratio.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
+        println!(
+            "metric {:<9} T after unloading one cell: full {}; incremental {}; incremental/full per cell median {:.2} p95 {:.2} max {:.2}; modes (of {reps} runs each) {:?}",
+            names[k], dist(&un_full), dist(&un_inc), qu(0.5), qu(0.95), qu(1.0), un_modes
+        );
+        if only_t {
+            continue;
+        }
         // Routes: random points in the cells' extent.
         let mut rng = Rng::new(7);
         let pts: Vec<(f64, f64)> = (0..2 * queries).map(|_| (ext[0] + rng.unit() * (ext[2] - ext[0]), ext[1] + rng.unit() * (ext[3] - ext[1]))).collect();
@@ -523,6 +575,9 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
     }
     println!("runtime bytes with all cells and every metric customised: {:.1} MB; peak RSS {} KB", r.bytes() as f64 / 1e6, vm_hwm_kb());
     drop(r);
+    if only_t {
+        return;
+    }
     // Per group: T and the three largest cells, its first metric.
     for g in 0..cch_build::cch::cells::Manifest::from_bytes(&manifest).unwrap().groups() {
         let mut r = open();
@@ -1122,6 +1177,76 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
     println!("load average after: {} (minimum of {runs} passes each)", loadavg());
 }
 
+/// The browser's fetching of a cell pack, simulated natively
+/// ([`cch_build::fetchsim`]): per profile, from a fresh start, a short route
+/// in strict mode and a long one in hybrid mode (`--short`, `--long`:
+/// LON0,LAT0,LON1,LAT1), with byte ranges at most `--gap` bytes apart
+/// merged; the requests, the bytes, the cells fetched by cause against the
+/// cells the path lies in.
+fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
+    use cch_build::fetchsim::{Cause, Sim, project};
+    let manifest = read(&format!("{prefix}.rcells"));
+    let chunks = read(&format!("{prefix}.rchunks"));
+    let gap: u64 = num(o, "gap", 16384);
+    let quad = |name: &str, default: [f64; 4]| -> [f64; 4] {
+        o.iter().rev().find(|(k, _)| k == name).map_or(default, |(_, v)| {
+            let x: Vec<f64> = v.split(',').map(|s| s.parse().unwrap_or_else(|_| die(&format!("bad --{name}")))).collect();
+            if x.len() != 4 {
+                die(&format!("bad --{name}"));
+            }
+            [x[0], x[1], x[2], x[3]]
+        })
+    };
+    // Luxembourg's cases of web/test/route.sh.
+    let short = quad("short", [6.1265, 49.6095, 6.1345, 49.6130]);
+    let long = quad("long", [5.98, 49.495, 6.16, 50.11]);
+    let kb = |b: u64| format!("{:.0} kB", b as f64 / 1e3);
+    if let Err(e) = cch_build::cch::cells::Manifest::from_bytes(&manifest) {
+        die(&format!("{prefix}.rcells: {e} (an older cell pack: rebuild it with cch cells)"));
+    }
+    println!("{prefix}: chunks {}, gap {gap} bytes", kb(chunks.len() as u64));
+    let profiles: Vec<String> = Sim::new(&manifest, &chunks, gap).r.manifest().profiles.iter().map(|s| s.to_string()).collect();
+    for (k, name) in profiles.iter().enumerate() {
+        for (hybrid, q, what) in [(false, short, "short strict"), (true, long, "long hybrid")] {
+            let mut s = Sim::new(&manifest, &chunks, gap);
+            s.r.set_hybrid(hybrid).unwrap();
+            s.start(k);
+            let (b0, r0) = (s.bytes, s.requests);
+            let a = project(s.r.manifest(), q[0], q[1]);
+            let b = project(s.r.manifest(), q[2], q[3]);
+            let g = s.r.group_of(k);
+            let first = s.r.manifest().group_info(g, cch_build::cch::cells::GROUP_FIRST_CELL) as usize;
+            let ncells = s.r.manifest().group_info(g, cch_build::cch::cells::GROUP_CELLS) as usize;
+            // Cells whose box holds each endpoint.
+            let holding = |(x, y): (f64, f64)| {
+                (first..first + ncells).filter(|&c| {
+                    let bb = &s.r.manifest().cell_bbox[4 * c..4 * c + 4];
+                    bb[0] as f64 <= x && x <= bb[2] as f64 && bb[1] as f64 <= y && y <= bb[3] as f64
+                }).count()
+            };
+            let (ha, hb) = (holding(a), holding(b));
+            let path = s.route(k, a, b);
+            let cells_of = |c: Cause| -> Vec<usize> { (first..first + ncells).filter(|&i| s.cause[i] == Some(c)).map(|i| i - first).collect() };
+            let fetched: Vec<usize> = (first..first + ncells).filter(|&i| s.cause[i].is_some()).collect();
+            let fetched_bytes: u64 = fetched.iter().map(|&c| s.part_bytes(s.r.manifest().cell_part(c))).sum();
+            let (needed, needed_bytes) = match &path {
+                Some(parts) => {
+                    let cs: Vec<usize> = parts.iter().filter_map(|&p| s.r.manifest().part_cell(p as usize)).collect();
+                    let nb: u64 = cs.iter().map(|&c| s.part_bytes(s.r.manifest().cell_part(c))).sum();
+                    (cs.iter().map(|c| c - first).collect::<Vec<_>>(), nb)
+                }
+                None => (Vec::new(), 0),
+            };
+            println!(
+                "{name:<8} {what:<12}: start {} in {r0} requests; then +{} in {} requests; {} of {ncells} cells fetched ({} with geometry): snap {:?}, box {:?}, unpack {:?}; \
+                 path in {} cells {:?} ({}); endpoints in {ha} and {hb} cell boxes",
+                kb(b0), kb(s.bytes - b0), s.requests - r0, fetched.len(), kb(fetched_bytes), cells_of(Cause::Snap), cells_of(Cause::Box), cells_of(Cause::Unpack),
+                needed.len(), needed, kb(needed_bytes)
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -1132,6 +1257,7 @@ fn main() {
         Some("cells") if args.len() >= 3 => cmd_cells(&args[1], &args[2], &opts(&args[3..])),
         Some("regroup") if args.len() >= 3 => cmd_regroup(&args[1], &args[2], &opts(&args[3..])),
         Some("perfect") if args.len() >= 3 => cmd_perfect(&args[1], &args[2], &opts(&args[3..])),
+        Some("cell-fetch") if args.len() >= 2 => cmd_cell_fetch(&args[1], &opts(&args[2..])),
         Some("cell-curve") if args.len() >= 2 => cmd_cell_curve(&args[1], &opts(&args[2..])),
         Some("bench-cells") if args.len() >= 2 => cmd_bench_cells(&args[1], &opts(&args[2..])),
         Some("custom") if args.len() >= 3 => cmd_custom(&args[1], &args[2], &opts(&args[3..])),

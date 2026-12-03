@@ -408,46 +408,47 @@ async function cellsRegion(cdp, r, target) {
   await page.detach();
 }
 
-// Bytes per profile, each on a fresh page: start, a short route (strict), then a long
-// one (hybrid, the profile's defaults and the cells unpacking asks for).
+// Bytes and requests per profile, each phase on a fresh page: start (the manifest and
+// the profile's T), then a short route (strict); start, then a long route (hybrid: the
+// profile's defaults and the cells unpacking asks for). Figures beyond the start.
 async function cellsBytes(cdp, r) {
   const c = r.cells;
   const pack = join(r.data || plan.data, `${r.name}.routing`);
   for (const profile of ['car', 'bicycle', 'foot']) {
     const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${c.view.join(',')}&profile=${profile}`;
-    const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
-    const s = page.sessionId;
-    if (page.state !== 'ready') {
-      fail(`${r.name} cells bytes ${profile}: page not ready: ${page.state}`);
+    const phase = async (hybrid, ends, what) => {
+      const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
+      const s = page.sessionId;
+      if (page.state !== 'ready') {
+        fail(`${r.name} cells bytes ${profile} ${what}: page not ready: ${page.state}`);
+        await page.detach();
+        return null;
+      }
+      const st0 = await waitSettled(cdp, s, 0);
+      const g = st0.cells.group;
+      if (hybrid) await evaluate(cdp, s, '__map.routeHybrid(true)');
+      const q0 = await toFrame(cdp, s, await px(cdp, s, ends.from));
+      const q1 = await toFrame(cdp, s, await px(cdp, s, ends.to));
+      await evaluate(cdp, s, `__map.clearRouteLog(); __map.setRoute(${q0[0]}, ${q0[1]}, ${q1[0]}, ${q1[1]}) || 0`);
+      const st = await waitSettled(cdp, s, 1);
+      const lg = await routeLog(cdp, s);
+      const cmp = compareLog(pack, lg.slice(-1), `${r.name} bytes ${profile} ${what}`);
+      if (!lg.length || lg[lg.length - 1][7] !== 0) fail(`${r.name} bytes ${profile} ${what}: no route`);
+      st.cells.groups.forEach((x, i) => {
+        if (i !== g && (x.skeleton || x.loaded)) fail(`${r.name} bytes ${profile} ${what}: group ${i} fetched`);
+      });
+      const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
+      if (errors.length) fail(`${r.name} cells bytes: errors ${JSON.stringify(errors).slice(0, 500)}`);
       await page.detach();
-      continue;
-    }
-    let st = await waitSettled(cdp, s, 0);
-    const start = st.cells.fetched;
-    const g = st.cells.group;
-    const q0 = await toFrame(cdp, s, await px(cdp, s, c.short.from));
-    const q1 = await toFrame(cdp, s, await px(cdp, s, c.short.to));
-    await evaluate(cdp, s, `__map.clearRouteLog(); __map.setRoute(${q0[0]}, ${q0[1]}, ${q1[0]}, ${q1[1]}) || 0`);
-    st = await waitSettled(cdp, s, 1);
-    const shortLog = await routeLog(cdp, s);
-    const sb = compareLog(pack, shortLog.slice(-1), `${r.name} bytes ${profile} short`);
-    const short = st.cells.fetched, shortCells = st.cells.groups[g].loaded;
-    await evaluate(cdp, s, '__map.routeHybrid(true)');
-    const l0 = await toFrame(cdp, s, await px(cdp, s, c.long.from));
-    const l1 = await toFrame(cdp, s, await px(cdp, s, c.long.to));
-    await evaluate(cdp, s, `__map.clearRouteLog(); __map.setRoute(${l0[0]}, ${l0[1]}, ${l1[0]}, ${l1[1]}) || 0`);
-    st = await waitSettled(cdp, s, 1);
-    const longLog = await routeLog(cdp, s);
-    const lb = compareLog(pack, longLog.slice(-1), `${r.name} bytes ${profile} long`);
-    st.cells.groups.forEach((x, i) => {
-      if (i !== g && (x.skeleton || x.loaded)) fail(`${r.name} bytes ${profile}: group ${i} fetched`);
-    });
-    note(`bytes ${profile} (group ${g}, ${st.cells.groups[g].cells} cells): start ${kB(start)}; short route (strict) ${kB(short)} total, ` +
-      `${shortCells} cells, = native: ${sb.bad === 0 ? 'yes' : 'NO'}; then long route (hybrid) ${kB(st.cells.fetched)} total, ${st.cells.groups[g].loaded} cells, ` +
-      `= native: ${lb.bad === 0 ? 'yes' : 'NO'}; ${st.cells.fetches} requests`);
-    const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
-    if (errors.length) fail(`${r.name} cells bytes: errors ${JSON.stringify(errors).slice(0, 500)}`);
-    await page.detach();
+      return { g, cells: st.cells.groups[g].cells, start: st0.cells.fetched, startReq: st0.cells.fetches, bytes: st.cells.fetched - st0.cells.fetched,
+               req: st.cells.fetches - st0.cells.fetches, loaded: st.cells.groups[g].loaded, same: cmp.bad === 0, km: lg.length ? lg[lg.length - 1][9] / 1e4 : 0 };
+    };
+    const sh = await phase(false, c.short, 'short');
+    const lo = await phase(true, c.long, 'long');
+    if (!sh || !lo) continue;
+    note(`bytes ${profile} (group ${sh.g}, ${sh.cells} cells): start ${kB(sh.start)} (manifest included) in ${sh.startReq} range requests; ` +
+      `short route (strict, ${sh.km.toFixed(2)} km) +${kB(sh.bytes)} in ${sh.req} requests, ${sh.loaded} cells, = native: ${sh.same ? 'yes' : 'NO'}; ` +
+      `long route from a fresh start (hybrid, ${lo.km.toFixed(2)} km) +${kB(lo.bytes)} in ${lo.req} requests, ${lo.loaded} cells, = native: ${lo.same ? 'yes' : 'NO'}`);
   }
 }
 
@@ -478,8 +479,10 @@ if (!browser) {
 try {
   const version = await browser.cdp.send('Browser.getVersion');
   console.log(`browser: ${version.product} (${browser.bin}), GL: ${browser.gl}`);
-  for (const target of plan.targets) for (const r of plan.regions) if (r.cases.length || plan.random) await region(browser.cdp, r, target);
-  for (const target of plan.targets) for (const r of plan.regions) if (r.cells) await cellsRegion(browser.cdp, r, target);
+  if (!plan.bytesOnly) {
+    for (const target of plan.targets) for (const r of plan.regions) if (r.cases.length || plan.random) await region(browser.cdp, r, target);
+    for (const target of plan.targets) for (const r of plan.regions) if (r.cells) await cellsRegion(browser.cdp, r, target);
+  }
   for (const r of plan.regions) if (r.cells) await cellsBytes(browser.cdp, r);
 } finally {
   await stop(browser);

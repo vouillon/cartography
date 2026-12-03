@@ -66,10 +66,12 @@ let frame_of db map =
       | Some (min_lon, min_lat, max_lon, max_lat) -> Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
-(* The cell pack (format 3) of the pack, by the Rust tool. *)
-let run_cells binary pack ~max =
+(* The cell pack (format 4) of the pack, by the Rust tool; [kib]: the cells' target
+   size (0: the tool's default). *)
+let run_cells binary pack ~kib =
   let prefix = Filename.remove_extension pack in
-  let cmd = Filename.quote_command binary [ "cells"; pack; prefix; "--max"; string_of_int max ] in
+  let size = if kib > 0 then [ "--max-bytes"; string_of_int (kib * 1024); "--cells"; "0" ] else [] in
+  let cmd = Filename.quote_command binary ([ "cells"; pack; prefix ] @ size) in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
   | Unix.WEXITED 0 -> ()
@@ -103,7 +105,7 @@ let routing_pack dir out map cch cells groups =
       Printf.printf "  %d edges, %d shape points, %d segments to snap to\n" s.edges s.shape_points s.segments;
       Printf.printf "  frame origin %.0f %.0f (%s)\n" frame.origin_x frame.origin_y
         (match map with Some f -> "from " ^ f | None -> "computed from the geometry tables");
-      Option.iter (fun max -> run_cells (cch_binary cch) out ~max) cells)
+      Option.iter (fun kib -> run_cells (cch_binary cch) out ~kib) cells)
 
 let routing_pack_cmd =
   let out =
@@ -133,11 +135,13 @@ let routing_pack_cmd =
   let cells =
     Arg.(
       value
-      & opt (some int) None
-      & info [ "cells" ] ~docv:"N"
+      & opt ~vopt:(Some 0) (some int) None
+      & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells of at most $(docv) vertices per group (format 3, M8): \
-             FILE.rcells (manifest) and FILE.rchunks, next to FILE.routing.")
+            "Also write the pack in cells (format 4, M8): FILE.rcells (manifest) and FILE.rchunks, \
+             next to FILE.routing. Cells of at most about $(docv) KiB each (routing data and \
+             geometry); without a value, the tool's default (512 KiB, or a hundredth of the \
+             group when larger).")
   in
   let groups =
     Arg.(

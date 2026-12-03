@@ -2,20 +2,21 @@
 // against incremental (the wasm counterpart of the "T after loading one cell"
 // line of `cch bench-cells`).
 //
-//   node cch/wasm-cells.mjs ROUTING.wasm PREFIX [CELLS]
+//   node cch/wasm-cells.mjs ROUTING.wasm PREFIX [CELLS] [REPS]
 //
 // PREFIX.rcells and PREFIX.rchunks are a cell pack (format 3). Per metric:
 // every part of its group is loaded; then each of the CELLS largest cells
 // (default 40) is unloaded, the metric customised, the cell loaded again, its
 // cells step run, and the T step timed: once with the incremental
-// customisation off (T in full), once on. Prints min / median / max of each
-// and the T vertices recomputed (V8). The two results are bit-identical by the
+// customisation off (T in full), once on, each the best of REPS (default 3)
+// runs. Prints min / median / p95 / max of each, of their ratio per cell,
+// the modes taken and the T vertices recomputed (V8). The two results are bit-identical by the
 // native tests (cch-build/tests/cells.rs, check_incremental).
 
 import { readFileSync } from "node:fs";
 
-const [wasmPath, prefix, cellsArg = "40"] = process.argv.slice(2);
-const maxCells = Number(cellsArg);
+const [wasmPath, prefix, cellsArg = "40", repsArg = "3"] = process.argv.slice(2);
+const maxCells = Number(cellsArg), reps = Number(repsArg);
 
 // Mirrors of cch/src/ffi.rs and cch/src/cells.rs.
 const OUT = { PROFILES: 1, T_VERTICES: 55, T_MODE: 56 };
@@ -66,14 +67,19 @@ const loadChunk = (c) => {
   if (s !== 0) throw new Error(`rt_cells_load ${c}: ${s}`);
   loaded.add(c);
 };
+// The group of a part (per group: its T part, then its cells').
+const ng = group.length / 6;
+const partGroup = (p) => { let g = 0; for (let i = 0; i < ng; i++) if (group[6 * i + 5] <= p) g = i; return g; };
 const loadPart = (p) => {
-  for (let i = partGeomFirst[p]; i < partGeomFirst[p + 1]; i++) loadChunk(geomChunk[partGeom[i]]);
+  // The part's group's copy of each geometry chunk (format 4: geom_chunk is Q x G).
+  const g = partGroup(p);
+  for (let i = partGeomFirst[p]; i < partGeomFirst[p + 1]; i++) loadChunk(geomChunk[partGeom[i] * ng + g]);
   loadChunk(partChunk[p]);
 };
 const ok = (s, what) => { if (s !== 0) throw new Error(`${what}: ${s}`); };
 
 const names = [...new TextDecoder().decode(section(manifest, "profiles", Uint8Array)).split("\n").filter((s) => s), "length_dm"];
-const q = (v, f) => v[Math.floor((v.length - 1) * f)];
+const q = (v, f) => v[Math.round((v.length - 1) * f)];
 const ms = (v) => `${v.toFixed(2)} ms`;
 for (let k = 0; k < names.length; k++) {
   const g = metricGroup[k];
@@ -83,28 +89,35 @@ for (let k = 0; k < names.length; k++) {
   const cells = [];
   for (let c = 0; c < nc; c++) cells.push(c);
   cells.sort((a, b) => cellStats[4 * (firstCell(g) + b) + 2] - cellStats[4 * (firstCell(g) + a) + 2] || a - b);
-  const full = [], inc = [], verts = [];
+  const full = [], inc = [], verts = [], ratio = [];
+  const modes = [0, 0, 0, 0];
   for (const c of cells.slice(0, maxCells)) {
     const p = fp + 1 + c;
-    for (const incremental of [0, 1]) {
-      ok(x.rt_cells_incremental(h, incremental), "incremental");
-      ok(x.rt_cells_unload(h, partChunk[p]), "unload");
-      loaded.delete(partChunk[p]);
-      ok(x.rt_customize(h, k), "customise");
-      loadPart(p);
-      ok(x.rt_cells_customize(h, k, 1), "cells step");
-      const t = performance.now();
-      ok(x.rt_cells_customize(h, k, 2), "T step");
-      const dt = performance.now() - t;
-      if (incremental) {
-        inc.push(dt);
-        verts.push(out()[OUT.T_VERTICES]);
-      } else full.push(dt);
+    // Best of REPS runs of the same sequence (noise is one-sided).
+    const best = [Infinity, Infinity];
+    for (let rep = 0; rep < reps; rep++) {
+      for (const incremental of [0, 1]) {
+        ok(x.rt_cells_incremental(h, incremental), "incremental");
+        ok(x.rt_cells_unload(h, partChunk[p]), "unload");
+        loaded.delete(partChunk[p]);
+        ok(x.rt_customize(h, k), "customise");
+        loadPart(p);
+        ok(x.rt_cells_customize(h, k, 1), "cells step");
+        const t = performance.now();
+        ok(x.rt_cells_customize(h, k, 2), "T step");
+        best[incremental] = Math.min(best[incremental], performance.now() - t);
+      }
     }
+    verts.push(out()[OUT.T_VERTICES]);
+    modes[Math.min(3, out()[OUT.T_MODE])]++;
+    full.push(best[0]);
+    inc.push(best[1]);
+    ratio.push(best[1] / Math.max(best[0], 1e-6));
   }
-  for (const v of [full, inc, verts]) v.sort((a, b) => a - b);
+  for (const v of [full, inc, verts, ratio]) v.sort((a, b) => a - b);
+  const dist = (v) => [0, 0.5, 0.95, 1].map((f) => ms(q(v, f))).join("/");
   console.log(
-    `metric ${names[k].padEnd(9)} T after loading one cell (${inc.length} cells, all others loaded, wasm): ` +
-    `full min ${ms(q(full, 0))} median ${ms(q(full, 0.5))}; incremental min ${ms(q(inc, 0))} median ${ms(q(inc, 0.5))} max ${ms(q(inc, 1))}; ` +
-    `T vertices recomputed median ${q(verts, 0.5)} of ${nt} (max ${q(verts, 1)})`);
+    `metric ${names[k].padEnd(9)} T after loading one cell (${inc.length} cells, all others loaded, wasm; min/median/p95/max, best of ${reps}): ` +
+    `full ${dist(full)}; incremental ${dist(inc)}; incremental/full per cell median ${q(ratio, 0.5).toFixed(2)} p95 ${q(ratio, 0.95).toFixed(2)} max ${q(ratio, 1).toFixed(2)}; ` +
+    `modes full/decrease/recompute/resumed ${JSON.stringify(modes)}; T vertices recomputed median ${q(verts, 0.5)} of ${nt} (max ${q(verts, 1)})`);
 }

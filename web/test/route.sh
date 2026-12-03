@@ -11,7 +11,8 @@
 #                                 MAP=pack runs on the M6a packs instead of the chunked maps;
 #                                 REGIONS="monaco liechtenstein luxembourg" the regions run
 #                                 (luxembourg only with a luxembourg.routing; a heavy run);
-#                                 CELLS=0 skips the cell packs of M8; ROUTING_DATA=DIR also takes
+#                                 CELLS=0 skips the cell packs of M8; BYTES_ONLY=1 only measures
+#                                 the bytes and requests of the cell packs per profile; ROUTING_DATA=DIR also takes
 #                                 NAME.routing from DIR when web/data has none, copied into the
 #                                 site for the run only, e.g. a Luxembourg pack kept out of web/data)
 set -e
@@ -27,7 +28,9 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-route-XXXXXX")
 COPIED=
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK" $COPIED' EXIT INT TERM
 for r in monaco liechtenstein luxembourg; do
-  case $r in monaco) max=1000;; liechtenstein) max=4000;; *) max=20000;; esac
+  # Small packs: small cells (several per group, so that they are fetched lazily);
+  # Luxembourg: the tool's default (512 KiB cells).
+  case $r in monaco) size="--max-bytes 65536 --cells 0";; liechtenstein) size="--max-bytes 131072 --cells 0";; *) size=;; esac
   pack=web/data/$r.routing
   if [ ! -f $pack ] && [ -n "${ROUTING_DATA:-}" ] && [ -f "$ROUTING_DATA/$r.routing" ]; then
     pack=$ROUTING_DATA/$r.routing
@@ -35,7 +38,7 @@ for r in monaco liechtenstein luxembourg; do
     COPIED="$COPIED $SITE/data/$r.routing"
   fi
   if [ -f $pack ]; then
-    routing-rs/target/release/cch cells $pack "$SITE/data/$r" --max $max > /dev/null
+    routing-rs/target/release/cch cells $pack "$SITE/data/$r" $size > /dev/null
   fi
 done
 PORT=${PORT:-8768}
@@ -88,7 +91,7 @@ for r in regions:
 plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'cch': 'routing-rs/target/release/cch', 'data': 'web/data',
         'out': 'web/screenshots' if shots else None, 'targets': ['wasm', 'js'],
         'gl': [gl] if gl else ['gpu', 'swiftshader'], 'random': int(random), 'regions': regions, 'timeout_ms': 120000,
-        'map': map_kind}
+        'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}
 json.dump(plan, open(f'{work}/plan.json', 'w'))
 if not regions:
     print('SKIP: no routing pack in web/data/ (osmq routing-pack DB --map web/data/monaco.pack --out web/data/monaco.routing)')

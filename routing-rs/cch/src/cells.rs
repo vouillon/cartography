@@ -1,4 +1,4 @@
-//! The routing pack in cells (the routing pack format 3, PLAN.md M8): for
+//! The routing pack in cells (the cell pack format 4, PLAN.md M8): for
 //! each profile group, its CCH cut along its separator tree into independent
 //! cell chunks and the separator skeleton T above them; the edge geometry
 //! in chunks of its own, shared by the groups. Each chunk is loadable on its
@@ -23,14 +23,16 @@
 //!
 //! # Geometry
 //!
-//! An edge's geometry (shape, snapping segments, length, id) is stored once,
-//! whatever the groups it belongs to. The *key* of an edge is its part in
-//! each group it belongs to (none for the others); a *geometry chunk* holds
-//! the edges of one key. So each geometry chunk is needed by exactly one
-//! part of each group of its key, and a part needs exactly the geometry
-//! chunks whose key names it: a client routing with one group never fetches
-//! another group's structure, nor the geometry of edges outside its group,
-//! and a geometry chunk shared by two groups is fetched once.
+//! The *key* of an edge is its part in each group it belongs to (none for
+//! the others); a *geometry chunk* (shape, snapping segments, length, id of
+//! the edges of one key) is needed by exactly one part of each group of its
+//! key, and a part needs exactly the geometry chunks whose key names it: a
+//! client routing with one group never fetches another group's structure,
+//! nor the geometry of edges outside its group. A geometry chunk has one
+//! identity (its id, its edges once in memory) and one *copy* in the file
+//! per group of its key, next to the part of that group needing it (see
+//! the layout below): a client fetches the copies of its group, and one
+//! that already has a geometry chunk from another group skips it.
 //!
 //! The edges of a part are the edges of its geometry chunks, in the order of
 //! the manifest's list (`part_geom`), each chunk's edges in its order: the
@@ -44,10 +46,16 @@
 //!
 //! Two files: the manifest `NAME.rcells` (small, fetched whole) and the
 //! chunks `NAME.rchunks` (each chunk a byte range given by the manifest).
-//! Every file and chunk is a [`crate::flat`] container, version 3.
+//! Every file and chunk is a [`crate::flat`] container, version 4.
+//!
+//! **Layout of the chunks file**: per group, its T's geometry copies, its
+//! T, its metrics' defaults; then per cell (in order) its geometry copies
+//! and its cell chunk. What a client fetches together (a part and its
+//! geometry; neighbouring cells, consecutive in the separator tree's order)
+//! is contiguous, and can be fetched in one range request.
 //!
 //! **Manifest** (magic `OSMRCMAN`), `G` groups, `M` cells (all groups), `P`
-//! parts (`G + M`), `Q` geometry chunks, `C` chunks:
+//! parts (`G + M`), `Q` geometry chunks, `C` chunks, `X` cell boxes:
 //!
 //! | name              | type | count | content |
 //! | :---------------- | :--- | :---- | :------ |
@@ -58,12 +66,14 @@
 //! | `group`           | u32  | 6 G   | per group: ranks, T vertices, T arcs, first cell, cells, first part |
 //! | `cell_rank`       | u32  | 2 M   | per cell (groups in order): first and one-past-last rank in its group |
 //! | `cell_bbox`       | f32  | 4 M   | extent of each cell's snappable segments (min x, min y, max x, max y; empty: +inf, +inf, -inf, -inf) |
+//! | `cell_box_first`  | u32  | M + 1 | offsets in `cell_boxes` (boxes) |
+//! | `cell_boxes`      | f32  | 4 X   | per cell, boxes covering its snappable segments (a k-d split of them; none for a cell without any), as `cell_bbox` |
 //! | `cell_mask`       | u32  | M     | the metrics of its group that may snap in it |
 //! | `cell_stats`      | u32  | 4 M   | vertices, boundary vertices, arcs, edges |
 //! | `part_chunk`      | u32  | P     | the routing chunk of each part: per group, T then its cells |
 //! | `part_geom_first` | u32  | P + 1 | offsets in `part_geom` |
 //! | `part_geom`       | u32  | ...   | the geometry chunks of each part (geometry ids, increasing) |
-//! | `geom_chunk`      | u32  | Q     | the chunk of each geometry chunk |
+//! | `geom_chunk`      | u32  | Q G   | the chunk of the copy of geometry chunk `q` for group `g` (`q G + g`; `0xFFFFFFFF` where `g` does not need it) |
 //! | `geom_edges`      | u32  | Q     | its number of edges |
 //! | `defaults_chunk`  | u32  | K     | the chunk of each metric's defaults (hybrid packs; `0xFFFFFFFF`: none) |
 //! | `chunk_offset`    | f64  | C + 1 | byte offsets in the chunks file |
@@ -83,11 +93,17 @@
 //! | edge sections    |      |        | routing data of its edges (below) |
 //!
 //! **Defaults of metric k** (magic `OSMRDFLT`), optional (the *hybrid*
-//! mode; fetched only when that mode is used with that metric): one
-//! section `ext`, u32, 4 aT of the metric's group: for each T arc, the best
-//! weight up and down through the cells' lower triangles (default weights,
-//! every cell) and the rank of the middle vertex of each (`0xFFFFFFFF` for
-//! none).
+//! mode; fetched only when that mode is used with that metric): for each
+//! direction of each T arc of the metric's group, up then down, the best
+//! weight through the cells' lower triangles (default weights, every cell)
+//! and the rank of the middle vertex, if any (only the arcs joining two
+//! boundary vertices of a cell have one):
+//!
+//! | name  | type | count       | content |
+//! | :---- | :--- | :---------- | :------ |
+//! | `set` | u32  | ⌈2 aT / 32⌉ | bit `2 a + d` (word `/ 32`, bit `% 32`): direction `d` of arc `a` has a default |
+//! | `w`   | u32  | S           | the weight of each direction set, in order |
+//! | `mid` | u32  | S           | its middle vertex's rank |
 //!
 //! **Cell** (magic `OSMRCELL`), `k` vertices, `B` boundary vertices, `a`
 //! arcs, `E` edges. Local vertex handles: `0..k` are the cell's ranks from
@@ -143,7 +159,7 @@ pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
 /// Format version of the five.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// `sizes[SIZE_EDGES]`: edges of the whole pack.
 pub const SIZE_EDGES: usize = 0;
@@ -240,6 +256,10 @@ pub struct Manifest<'a> {
     pub cell_bbox: Cow<'a, [f32]>,
     /// Per cell snapping mask.
     pub cell_mask: Cow<'a, [u32]>,
+    /// Offsets of each cell's boxes.
+    pub cell_box_first: Cow<'a, [u32]>,
+    /// Boxes of the cells' segments.
+    pub cell_boxes: Cow<'a, [f32]>,
     /// Per cell: nodes, boundary, arcs, edges.
     pub cell_stats: Cow<'a, [u32]>,
     /// Routing chunk of each part.
@@ -248,7 +268,7 @@ pub struct Manifest<'a> {
     pub part_geom_first: Cow<'a, [u32]>,
     /// Geometry chunks of each part.
     pub part_geom: Cow<'a, [u32]>,
-    /// Chunk of each geometry chunk.
+    /// Chunk of the copy of each geometry chunk for each group (`q G + g`).
     pub geom_chunk: Cow<'a, [u32]>,
     /// Edges of each geometry chunk.
     pub geom_edges: Cow<'a, [u32]>,
@@ -313,11 +333,13 @@ impl<'a> Manifest<'a> {
             cell_rank: c.u32s("cell_rank", Some(2 * m))?,
             cell_bbox: c.f32s("cell_bbox", Some(4 * m))?,
             cell_mask: c.u32s("cell_mask", Some(m))?,
+            cell_box_first: c.u32s("cell_box_first", Some(m + 1))?,
+            cell_boxes: c.f32s("cell_boxes", None)?,
             cell_stats: c.u32s("cell_stats", Some(4 * m))?,
             part_chunk: c.u32s("part_chunk", Some(np))?,
             part_geom_first,
             part_geom,
-            geom_chunk: c.u32s("geom_chunk", Some(nq))?,
+            geom_chunk: c.u32s("geom_chunk", Some(nq * ng))?,
             geom_edges: c.u32s("geom_edges", Some(nq))?,
             defaults_chunk: c.u32s("defaults_chunk", Some(metrics))?,
             chunk_offset: c.f64s("chunk_offset", Some(nc + 1))?,
@@ -366,8 +388,10 @@ impl<'a> Manifest<'a> {
         for (p, &ch) in mf.part_chunk.iter().enumerate() {
             name(ch, Chunk::Part(p as u32))?;
         }
-        for (q, &ch) in mf.geom_chunk.iter().enumerate() {
-            name(ch, Chunk::Geom(q as u32))?;
+        for (i, &ch) in mf.geom_chunk.iter().enumerate() {
+            if ch != INVALID {
+                name(ch, Chunk::Geom((i / ng) as u32))?;
+            }
         }
         for (k, &ch) in mf.defaults_chunk.iter().enumerate() {
             if ch != INVALID {
@@ -402,7 +426,18 @@ impl<'a> Manifest<'a> {
             }
             mf.part_edges.push(edges as u32);
         }
+        // A copy for each group needing a geometry chunk, and only those.
+        if seen.iter().zip(mf.geom_chunk.iter()).any(|(&p, &ch)| (p == INVALID) != (ch == INVALID)) || (0..nq).any(|q| seen[q * ng..(q + 1) * ng].iter().all(|&p| p == INVALID)) {
+            return Err(Error::Invalid("geometry copies"));
+        }
         mf.geom_part = seen;
+        if !mf.cell_boxes.len().is_multiple_of(4) {
+            return Err(Error::BadSection("cell_boxes"));
+        }
+        check_first_out(&mf.cell_box_first, m, mf.cell_boxes.len() / 4, "cell_box_first")?;
+        if mf.cell_boxes.as_chunks::<4>().0.iter().any(|b| !(b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3])) {
+            return Err(Error::Invalid("cell boxes"));
+        }
         let o = &mf.chunk_offset;
         if o.iter().any(|&x| !(x >= 0.0 && x <= 9.0e15 && x.fract() == 0.0)) || o.windows(2).any(|w| w[0] > w[1]) || o[0] != 0.0 {
             return Err(Error::Invalid("chunk offsets"));
@@ -466,6 +501,18 @@ impl<'a> Manifest<'a> {
     /// The geometry chunks of part `p`.
     pub fn geoms_of(&self, p: usize) -> &[u32] {
         &self.part_geom[self.part_geom_first[p] as usize..self.part_geom_first[p + 1] as usize]
+    }
+
+    /// The chunk of the copy of geometry chunk `q` for group `g`, if `g`
+    /// needs it.
+    pub fn geom_chunk_of(&self, q: usize, g: usize) -> Option<usize> {
+        let c = self.geom_chunk[q * self.groups() + g];
+        (c != INVALID).then_some(c as usize)
+    }
+
+    /// The boxes of cell `c`'s segments (4 values each).
+    pub fn boxes_of(&self, c: usize) -> &[f32] {
+        &self.cell_boxes[4 * self.cell_box_first[c] as usize..4 * self.cell_box_first[c + 1] as usize]
     }
 
     /// The part of group `g` needing geometry chunk `q`, if any.
@@ -751,11 +798,32 @@ impl<'a> Skeleton<'a> {
     }
 }
 
-/// The defaults of metric `k`: 4 values per T arc of its group.
-pub fn defaults_from_bytes<'a>(bytes: &'a [u8], k: usize, mf: &Manifest) -> Result<Cow<'a, [u32]>, Error> {
+/// The defaults of metric `k`, expanded: 4 values per T arc of its group
+/// (weight up, down; middle vertex up, down: `0xFFFFFFFF` for none).
+pub fn defaults_from_bytes(bytes: &[u8], k: usize, mf: &Manifest) -> Result<Vec<u32>, Error> {
     let c = Container::parse(bytes, DEFAULTS_MAGIC, VERSION)?;
     let g = mf.metric_group[k] as usize;
-    c.u32s("ext", Some(4 * mf.group_info(g, GROUP_T_ARCS) as usize))
+    let at = mf.group_info(g, GROUP_T_ARCS) as usize;
+    let set = c.u32s("set", Some((2 * at).div_ceil(32)))?;
+    let n: usize = set.iter().map(|w| w.count_ones() as usize).sum();
+    let (w, mid) = (c.u32s("w", Some(n))?, c.u32s("mid", Some(n))?);
+    if (2 * at) % 32 != 0 && set.last().is_some_and(|&x| x >> ((2 * at) % 32) != 0) {
+        return Err(Error::Invalid("defaults: bits past the arcs"));
+    }
+    if mid.iter().any(|&m| m == INVALID) {
+        return Err(Error::Invalid("defaults: no middle vertex"));
+    }
+    let mut ext = [INF, INF, INVALID, INVALID].repeat(at);
+    let mut j = 0;
+    for i in 0..2 * at {
+        if set[i / 32] >> (i % 32) & 1 != 0 {
+            let (a, d) = (i / 2, i % 2);
+            ext[4 * a + d] = w[j];
+            ext[4 * a + 2 + d] = mid[j];
+            j += 1;
+        }
+    }
+    Ok(ext)
 }
 
 /// A cell chunk.

@@ -155,6 +155,12 @@ let parse_groups spec profiles =
 (* ---- The pack in cells ---- *)
 
 let cells_magic = "OSMRCMAN"
+let cells_version = 4
+
+let cells_older =
+  "an older routing pack in cells (format 2: one topology for every profile; 3: geometry \
+   shared between groups, no cell boxes); rebuild it with cch cells or osmq routing-pack --cells \
+   (format 4)"
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
@@ -175,6 +181,8 @@ type cells_manifest = {
   c_geom_chunk : int array;
   c_defaults_chunk : int array;
   c_bbox : float array;
+  c_box_first : int array;
+  c_boxes : float array;
   c_mask : int array;
   c_cell_nodes : int array;
   c_cell_boundary : int array;
@@ -182,7 +190,7 @@ type cells_manifest = {
 }
 
 let read_cells_manifest (src : Container.source) =
-  let c = Container.read ~older ~magic:cells_magic ~version:3 src in
+  let c = Container.read ~older:cells_older ~magic:cells_magic ~version:cells_version src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
   let get_u32 name n =
@@ -205,13 +213,39 @@ let read_cells_manifest (src : Container.source) =
         if pg_first.(p) > pg_first.(p + 1) then fail "part_geom_first: decreasing";
         Array.sub pg pg_first.(p) (pg_first.(p + 1) - pg_first.(p)))
   in
-  let geom_chunk = get_u32 "geom_chunk" nq in
+  (* Per geometry chunk and group, its copy for the group (-1: none). *)
+  let geom_chunk =
+    let a = Container.u32s c "geom_chunk" in
+    if Array1.dim a <> nq * ng then fail "section geom_chunk: %d elements, expected %d" (Array1.dim a) (nq * ng);
+    Array.init (nq * ng) (fun i -> if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
+  in
   let offsets = Container.f64s c "chunk_offset" in
   if Array1.dim offsets <> nc + 1 then fail "chunk_offset: wrong length";
   let check_chunk name x = if x < 0 || x >= nc then fail "%s: no chunk %d" name x in
   Array.iter (check_chunk "part_chunk") part_chunk;
-  Array.iter (check_chunk "geom_chunk") geom_chunk;
-  Array.iter (Array.iter (fun q -> if q >= nq then fail "part_geom: no geometry chunk %d" q)) part_geom;
+  Array.iter (fun x -> if x >= 0 then check_chunk "geom_chunk" x) geom_chunk;
+  for q = 0 to nq - 1 do
+    if not (Array.exists (fun g -> geom_chunk.((q * ng) + g) >= 0) (Array.init ng Fun.id)) then
+      fail "geom_chunk: geometry chunk %d in no group" q
+  done;
+  (* Per group, its T part then its cells' parts. *)
+  let part_group p =
+    let g = ref (-1) in
+    for i = 0 to ng - 1 do
+      let t = group.((6 * i) + 5) in
+      if t <= p && p <= t + group.((6 * i) + 4) then g := i
+    done;
+    !g
+  in
+  Array.iteri
+    (fun p qs ->
+      let g = part_group p in
+      Array.iter
+        (fun q ->
+          if q >= nq then fail "part_geom: no geometry chunk %d" q;
+          if g < 0 || geom_chunk.((q * ng) + g) < 0 then fail "part_geom: part %d without its copy of %d" p q)
+        qs)
+    part_geom;
   let defaults =
     (* 0xFFFFFFFF: none (read as an int32, which fits on every platform). *)
     let a = Container.u32s c "defaults_chunk" in
@@ -222,6 +256,12 @@ let read_cells_manifest (src : Container.source) =
   let bbox = Container.f32s c "cell_bbox" in
   if Array1.dim bbox <> 4 * m then fail "cell_bbox: wrong length";
   let stats = get_u32 "cell_stats" (4 * m) in
+  let box_first = get_u32 "cell_box_first" (m + 1) in
+  let boxes = Container.f32s c "cell_boxes" in
+  if Array1.dim boxes <> 4 * box_first.(m) then fail "cell_box_first: does not span cell_boxes";
+  for i = 0 to m - 1 do
+    if box_first.(i) > box_first.(i + 1) then fail "cell_box_first: decreasing"
+  done;
   {
     c_frame = frame;
     c_profiles = profiles;
@@ -241,6 +281,8 @@ let read_cells_manifest (src : Container.source) =
     c_geom_chunk = geom_chunk;
     c_defaults_chunk = defaults;
     c_bbox = Array.init (4 * m) (fun i -> bbox.{i});
+    c_box_first = box_first;
+    c_boxes = Array.init (Array1.dim boxes) (fun i -> boxes.{i});
     c_mask = get_u32 "cell_mask" m;
     c_cell_nodes = Array.init m (fun i -> stats.(4 * i));
     c_cell_boundary = Array.init m (fun i -> stats.((4 * i) + 1));
@@ -266,16 +308,29 @@ let cell_part m c =
   let g = cell_group m c in
   m.c_group_t_part.(g) + 1 + c - m.c_group_first_cell.(g)
 
+let part_group m p =
+  let g = ref 0 in
+  for i = 0 to m.c_groups - 1 do
+    if m.c_group_t_part.(i) <= p then g := i
+  done;
+  !g
+
 let part_chunks m p =
-  Array.to_list (Array.map (fun q -> m.c_geom_chunk.(q)) m.c_part_geom.(p)) @ [ m.c_part_chunk.(p) ]
+  let g = part_group m p in
+  Array.to_list (Array.map (fun q -> m.c_geom_chunk.((q * m.c_groups) + g)) m.c_part_geom.(p)) @ [ m.c_part_chunk.(p) ]
 
 let defaults_chunk m k =
   let c = m.c_defaults_chunk.(k) in
   if m.c_hybrid && c >= 0 then Some c else None
 
 let cells_in_box m g x0 y0 x1 y1 =
+  let meets a i = a.(i) <= x1 && a.(i + 2) >= x0 && a.(i + 1) <= y1 && a.(i + 3) >= y0 in
   List.filter
     (fun c ->
-      let b i = m.c_bbox.((4 * c) + i) in
-      b 0 <= b 2 && b 0 <= x1 && b 2 >= x0 && b 1 <= y1 && b 3 >= y0)
+      (* Its bounding box, then one of its leaf boxes. *)
+      m.c_bbox.(4 * c) <= m.c_bbox.((4 * c) + 2)
+      && meets m.c_bbox (4 * c)
+      &&
+      let rec any b = b < m.c_box_first.(c + 1) && (meets m.c_boxes (4 * b) || any (b + 1)) in
+      any m.c_box_first.(c))
     (List.init m.c_group_cells.(g) (fun i -> m.c_group_first_cell.(g) + i))

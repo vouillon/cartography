@@ -25,15 +25,16 @@
 //! | `rt_cells_customize(handle, metric, step) -> status` | yes | `rt_customize` in two steps, to time them: 1 the loaded cells that need it, 2 T |
 //! | `rt_cells_hybrid(handle, on) -> status` | no | hybrid mode (default contributions of unloaded cells, if the pack has them) or strict |
 //! | `rt_cells_incremental(handle, on) -> status` | no | customise T incrementally (1, default) or in full every time (0: the reference, for timing) |
+//! | `rt_cells_needed(handle) -> *u32` | no | the cells the last `rt_route` needs (`out[OUT_NEED_COUNT]` of them, the first in `out[OUT_NEED_CELL]`); fixed address |
 //!
 //! On a cell handle, `rt_customize` customises the loaded cells that need it
 //! and T, and may allocate the first time a metric is customised on a part
 //! (16 bytes per arc); `rt_snap` returns `NEEDS_CELL` with the cell (index
 //! over all groups) in `out[OUT_NEED_CELL]` when an unloaded cell of the
 //! metric's group may hold a nearer road;
-//! `rt_route` returns `NEEDS_CELL` when unpacking crosses an unloaded cell
+//! `rt_route` returns `NEEDS_CELL` when unpacking crosses unloaded cells
 //! (hybrid mode only: in strict mode a route never leaves the loaded
-//! parts). `rt_customize_weights` is not available (`ERR_ARG`).
+//! parts), all of them listed at `rt_cells_needed`. `rt_customize_weights` is not available (`ERR_ARG`).
 //!
 //! Metrics are numbered as the pack's profiles, then the length metric
 //! (decimetres over the arcs of its profile group, ignoring the other
@@ -198,8 +199,12 @@ pub const OUT_SKELETON: usize = 54;
 /// Cell packs: T vertices recomputed by the last customisation of T.
 pub const OUT_T_VERTICES: usize = 55;
 /// Cell packs: how the last customisation of T ran: 0 in full, 1 decreases
-/// propagated, 2 vertices recomputed.
+/// propagated, 2 vertices recomputed, 3 either switched to the full pass part
+/// way.
 pub const OUT_T_MODE: usize = 56;
+/// Cell packs: the number of cells the last `rt_route` needs (after
+/// `NEEDS_CELL`; the list at `rt_cells_needed`), else 0.
+pub const OUT_NEED_COUNT: usize = 57;
 
 enum Engine {
     Mono(Owned<Router<'static>>),
@@ -475,6 +480,22 @@ pub unsafe extern "C" fn rt_cells_incremental(h: *mut Handle, on: u32) -> i32 {
     status(h, s)
 }
 
+/// The cells the last [`rt_route`] needs (`out[OUT_NEED_COUNT]` of them):
+/// a fixed address (allocated at open, one entry per cell); null for a
+/// monolithic or null handle.
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_needed(h: *mut Handle) -> *const u32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else { return core::ptr::null() };
+    match cells(h) {
+        Some(r) => r.needed_cells().as_ptr(),
+        None => core::ptr::null(),
+    }
+}
+
 /// Releases a handle and its pack buffer. Null is ignored.
 ///
 /// # Safety
@@ -694,12 +715,14 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
         h.out[i] = 0.0;
     }
     h.out[OUT_NEED_CELL] = -1.0;
+    h.out[OUT_NEED_COUNT] = 0.0;
     let with_path = flags & ROUTE_COST_ONLY == 0;
     let res: Result<Route, i32> = match &mut h.engine {
         Engine::Mono(r) => r.route(metric as usize, with_path).map_err(route_error),
         Engine::Cells(r) => r.route(metric as usize, with_path).map_err(|e| {
             if let CellError::NeedCell(c) = e {
                 h.out[OUT_NEED_CELL] = c as f64;
+                h.out[OUT_NEED_COUNT] = r.needed_cells().len() as f64;
             }
             cell_error(e)
         }),

@@ -101,20 +101,22 @@ val parse_groups : string -> string array -> int array
     exactly one group, every group with a profile.
     @raise Failure otherwise. *)
 
-(** {1 The routing pack in cells (format 3, M8)}
+(** {1 The routing pack in cells (format 4, M8)}
 
     Per profile group, its topology cut along its separator tree into cells (contiguous
-    rank ranges of whole subtrees) and the skeleton T above them; the edge geometry in
-    chunks of its own, one per set of parts that need it (an edge's part in each group it
-    belongs to), so a group never fetches another's structure and shared geometry is
-    fetched once (routing-rs/cch/src/cells.rs documents every section). Two files: the
-    manifest [NAME.rcells], read here, and the chunks [NAME.rchunks], each a byte range
-    given by the manifest, loaded by the runtime ([rt_cells_load]) after a hash check: a
-    part after its geometry chunks, a cell after its group's T. Written by
-    [cch cells PACK.routing NAME] (or [osmq routing-pack --cells N]) from a monolithic
-    pack, which stays the reference. *)
+    rank ranges of whole subtrees, sized by bytes) and the skeleton T above them; the edge
+    geometry in chunks of its own, one per set of parts that need it (an edge's part in
+    each group it belongs to), copied once per group needing it and laid out next to the
+    first part of that group needing it, so what a group fetches together is contiguous
+    (routing-rs/cch/src/cells.rs documents every section). Two files: the manifest
+    [NAME.rcells], read here, and the chunks [NAME.rchunks], each a byte range given by the
+    manifest, loaded by the runtime ([rt_cells_load]) after a hash check: a part after its
+    geometry chunks, a cell after its group's T. Written by [cch cells PACK.routing NAME]
+    (or [osmq routing-pack --cells]) from a monolithic pack, which stays the reference. *)
 
 val cells_magic : string
+
+val cells_version : int
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
@@ -132,9 +134,13 @@ type cells_manifest = {
   c_offsets : float array;  (** Chunk byte offsets, chunks + 1. *)
   c_part_chunk : int array;  (** Routing chunk of each part. *)
   c_part_geom : int array array;  (** Geometry chunks (ids) of each part. *)
-  c_geom_chunk : int array;  (** Chunk of each geometry chunk. *)
+  c_geom_chunk : int array;
+      (** Chunk of the copy of geometry chunk [q] for group [g], at [q * c_groups + g]; -1:
+          none (the group does not need it). *)
   c_defaults_chunk : int array;  (** Chunk of each metric's defaults, -1: none. *)
   c_bbox : float array;  (** Per cell: min x, min y, max x, max y of its snappable segments. *)
+  c_box_first : int array;  (** Per cell, its first box in [c_boxes] (cells + 1). *)
+  c_boxes : float array;  (** Boxes covering each cell's snappable segments (as [c_bbox]). *)
   c_mask : int array;  (** Per cell: the metrics of its group that may snap in it (bit set). *)
   c_cell_nodes : int array;
   c_cell_boundary : int array;
@@ -155,14 +161,16 @@ val t_part : cells_manifest -> int -> int
 val cell_part : cells_manifest -> int -> int
 (** The part of a cell (index over all groups). *)
 
+val part_group : cells_manifest -> int -> int
+
 val part_chunks : cells_manifest -> int -> int list
-(** The chunks a part needs, in loading order: its geometry chunks, then its routing
-    chunk (not its group's T). *)
+(** The chunks a part needs, in loading order: its group's copies of its geometry chunks,
+    then its routing chunk (not its group's T); consecutive in the chunks file. *)
 
 val defaults_chunk : cells_manifest -> int -> int option
 (** The chunk of the hybrid defaults of metric [k] (fetched only in the hybrid mode, for
     the metric in use), if the pack has them. *)
 
 val cells_in_box : cells_manifest -> int -> float -> float -> float -> float -> int list
-(** [cells_in_box m g x0 y0 x1 y1]: the cells of group [g] whose segment box meets the
-    box (frame coordinates). *)
+(** [cells_in_box m g x0 y0 x1 y1]: the cells of group [g] one of whose segment boxes
+    (a k-d split of its snappable segments) meets the box (frame coordinates). *)

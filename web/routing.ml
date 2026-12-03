@@ -19,6 +19,7 @@ let out_snap = 16
 let snap_len = 16
 let out_need_cell = 49
 let out_custom_cells = 52
+let out_need_count = 57
 
 type float64s = (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
 
@@ -26,6 +27,7 @@ type cells = {
   manifest : Route_pack.cells_manifest;
   chunks_url : string;
   loaded : bool array;  (** Per chunk. *)
+  kind : int array;  (** Per chunk, its loading rank: 0 geometry, 1 a T, 2 a cell, 3 defaults. *)
   pending : (int, unit Promise.t) Hashtbl.t;
   mutable fetched : float;  (** Bytes fetched (manifest included). *)
   mutable fetches : int;  (** HTTP requests. *)
@@ -119,6 +121,12 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
 
 (* ---- Cell packs (M8) ---- *)
 
+let chunk_kinds (m : Route_pack.cells_manifest) =
+  let k = Array.make (Route_pack.chunk_count m) 0 in
+  Array.iteri (fun p ch -> k.(ch) <- (if Array.mem p m.c_group_t_part then 1 else 2)) m.c_part_chunk;
+  Array.iter (fun ch -> if ch >= 0 then k.(ch) <- 3) m.c_defaults_chunk;
+  k
+
 let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
   let m = Route_pack.read_cells_manifest (Pack_source.of_array_buffer manifest) in
   let header : Route_pack.header =
@@ -147,6 +155,7 @@ let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
             manifest = m;
             chunks_url;
             loaded = Array.make (Route_pack.chunk_count m) false;
+            kind = chunk_kinds m;
             pending = Hashtbl.create 16;
             fetched = float len;
             fetches = 0;
@@ -200,12 +209,23 @@ let fetch_range url (offset, len) =
       else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
   |> Promise.map (fun ((b : Typed_array.arrayBuffer Js.t), whole) -> if whole then b##slice offset (offset + len) else b)
 
-(* Runs of consecutive chunk ids (adjacent in the file): one request each. *)
-let runs ids =
+(* Chunks closer than this in the file share a request (the bytes between them are
+   fetched and dropped). Measured on Luxembourg (cch cell-fetch --gap): from 0 to 64 KiB,
+   requests and bytes barely move, the related chunks being adjacent already. *)
+let gap = 16384
+
+(* Runs of chunks (sorted by offset) at most [gap] bytes apart: one request each. *)
+let runs m chunks =
+  let range = Route_pack.chunk_range m in
   List.fold_left
-    (fun acc ch -> match acc with (a, b) :: rest when ch = b + 1 -> (a, ch) :: rest | _ -> (ch, ch) :: acc)
-    [] ids
-  |> List.rev
+    (fun acc ch ->
+      let o, _ = range ch in
+      match acc with
+      | (a, b, l) :: rest when o - (fst (range b) + snd (range b)) <= gap -> (a, ch, ch :: l) :: rest
+      | _ -> (ch, ch, [ ch ]) :: acc)
+    []
+    (List.sort (fun a b -> compare (fst (range a)) (fst (range b))) chunks)
+  |> List.rev_map (fun (a, b, l) -> (a, b, List.rev l))
 
 let fetch_chunks t chunks =
   let c = cells_exn t in
@@ -214,30 +234,31 @@ let fetch_chunks t chunks =
   let waits = List.filter_map (fun ch -> Hashtbl.find_opt c.pending ch) chunks in
   if todo = [] then Promise.all waits |> Promise.map ignore
   else begin
-    let offset ch = fst (Route_pack.chunk_range c.manifest ch) in
-    let fetch (a, b) =
-      let o = offset a in
-      let e = offset b + snd (Route_pack.chunk_range c.manifest b) in
+    let range = Route_pack.chunk_range c.manifest in
+    let fetch (a, b, l) =
+      let o = fst (range a) in
+      let e = fst (range b) + snd (range b) in
       fetch_range c.chunks_url (o, e - o)
       |> Promise.map (fun (buf : Typed_array.arrayBuffer Js.t) ->
           c.fetched <- c.fetched +. float buf##.byteLength;
           c.fetches <- c.fetches + 1;
-          List.init (b - a + 1) (fun i ->
-              let ch = a + i in
-              let off, len = Route_pack.chunk_range c.manifest ch in
-              (ch, buf##slice (off - o) (off - o + len))))
+          List.map
+            (fun ch ->
+              let off, len = range ch in
+              (ch, buf##slice (off - o) (off - o + len)))
+            l)
     in
-    (* Loaded in increasing id order, after the pending chunks they may need: a chunk
-       never needs a later one (geometry before its parts, T before its cells). *)
+    (* Loaded after the pending chunks they may need, geometry first, then T, the
+       cells, the defaults (a part after its geometry, a cell after its T). *)
     let p =
-      Promise.all (List.map fetch (runs todo))
+      Promise.all (List.map fetch (runs c.manifest todo))
       |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> List.concat l))
       |> Promise.map (fun bufs ->
           List.iter
             (fun (ch, buf) ->
               Hashtbl.remove c.pending ch;
               if not c.loaded.(ch) then load_chunk t ch buf)
-            (List.sort (fun (a, _) (b, _) -> compare a b) bufs))
+            (List.sort (fun (a, _) (b, _) -> compare (c.kind.(a), a) (c.kind.(b), b)) bufs))
     in
     List.iter (fun ch -> Hashtbl.replace c.pending ch p) todo;
     p
@@ -269,6 +290,16 @@ let fetch_defaults t k =
   | Some d -> fetch_chunks t (part_needs c.manifest (Route_pack.t_part c.manifest c.manifest.c_metric_group.(k)) @ [ d ])
 
 let need_cell t = int_of_float t.out.{out_need_cell}
+
+let need_cells t =
+  let n = int_of_float t.out.{out_need_count} in
+  if n = 0 then [ need_cell t ]
+  else begin
+    let ptr = int_of_float (call t.exports "rt_cells_needed" [| num t.handle |]) in
+    check_views t;
+    let a = new%js Typed_array.uint32Array_inBuffer (memory t.exports) ptr n in
+    List.init n (fun i -> int_of_float (Js.float_of_number (Typed_array.unsafe_get a i)))
+  end
 
 let set_hybrid t on =
   let c = cells_exn t in

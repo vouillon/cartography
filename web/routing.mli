@@ -37,18 +37,21 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
 
     A cell pack ({!Map_format.Route_pack.read_cells_manifest}) is opened from its
     manifest; per profile group, the skeleton T and the cells are then fetched by HTTP
-    range from the chunks file with their geometry chunks (adjacent chunks in one
-    request) and loaded ([rt_cells_load]: each load may grow the memory and moves the
+    range from the chunks file with their geometry chunks (chunks at most 16 KiB apart
+    in the file in one request; the pack lays out what is fetched together contiguously)
+    and loaded ([rt_cells_load]: each load may grow the memory and moves the
     polyline arena, so the views are made again after it). A metric needs only its
     group's chunks: switching to a profile of another group fetches that group's T (and
     then its cells as they are asked for), never the other group's. A snap or a route
-    answers [2] when it needs an unloaded cell ({!need_cell}): fetch it ({!fetch_cells}),
+    answers [2] when it needs an unloaded cell ({!need_cell}; a route, in the hybrid
+    mode, names every cell its path needs: {!need_cells}): fetch them ({!fetch_cells}),
     customise and retry. *)
 
 type cells = {
   manifest : Map_format.Route_pack.cells_manifest;
   chunks_url : string;
   loaded : bool array;  (** Per chunk. *)
+  kind : int array;  (** Per chunk, its loading rank: 0 geometry, 1 a T, 2 a cell, 3 defaults. *)
   pending : (int, unit Promise.t) Hashtbl.t;
   mutable fetched : float;  (** Bytes fetched, manifest included. *)
   mutable fetches : int;  (** HTTP requests, manifest excluded. *)
@@ -94,6 +97,10 @@ val fetch_defaults : t -> int -> unit Promise.t
 
 val need_cell : t -> int
 (** The cell asked for by the last snap or route that answered 2. *)
+
+val need_cells : t -> int list
+(** Every cell the last route that answered 2 needs (the path's cells not loaded, in path
+    order; [[need_cell t]] after a snap). *)
 
 val set_hybrid : t -> bool -> bool
 (** Hybrid mode (when the pack has the defaults): routes through unloaded cells,

@@ -618,7 +618,8 @@ let group_tests () =
         if not (Astring_like.contains msg "rebuild") then failwith ("older pack: unclear message: " ^ msg)
   in
   old 1 Route_pack.magic (fun s -> ignore (Route_pack.read_header s));
-  old 2 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s))
+  old 2 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s));
+  old 3 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s))
 
 let () =
   let files = List.tl (Array.to_list Sys.argv) in
