@@ -3,7 +3,8 @@
    (missing ones print SKIP): tiers (simplification bounds, ring validity, shattering
    conserves length and area), chunks (every feature of a tier in exactly one chunk,
    boxes containing the geometry, triangles conserving area), tree search equal to brute
-   force on the real manifests, and byte-identical rebuilds (hash stability).
+   force on the real manifests, the lines joined end to end and the runs they are cut
+   into in the last tier, and byte-identical rebuilds (hash stability).
 
    OSM_NG_TEST_DB=DIR runs the extract checks on an existing assembled database too
    (e.g. Luxembourg), writing its tier tables there. *)
@@ -638,7 +639,11 @@ let check_lines name db tables =
       (* Vertices: the members' concatenated. *)
       let cx, cy = Line_merge.concat (List.map (fun (_, xs, ys, _, _, _, _, rev, _) -> (xs, ys, rev)) ms) in
       let k0, _, _, _, _, _, _, _, cycle = List.hd ms in
-      if cx <> xs || cy <> ys || Row.get r J.osm_id <> List.fold_left min max_int ways
+      let starts =
+        List.fold_left (fun (acc, at) (_, mx, _, _, _, _, _, _, _) -> (at :: acc, at + Array.length mx - 1)) ([], 0) ms
+        |> fst |> List.rev
+      in
+      if cx <> xs || cy <> ys || Row.get r J.osm_id <> List.fold_left min max_int ways || Row.get r J.starts <> starts
          || List.mapi (fun i (_, _, _, _, _, _, seq, _, _) -> seq = i) ms |> List.mem false
          || (let c, b, _ = k0 in (c, b) <> (Row.get r J.cls, Row.get r J.bucket))
       then incr bad_rows;
@@ -681,6 +686,107 @@ let check_lines name db tables =
   Printf.printf "     ends of one key per node: %s\n"
     (String.concat ", " (List.map (fun k -> Printf.sprintf "%s: %d" (if k = 5 then "5+" else string_of_int k) (Option.value ~default:0 (Hashtbl.find_opt degree k))) [ 1; 2; 3; 4; 5 ]))
 
+(* The runs of the last tier (joined lines cut at their ways' junctions, Tiers.chain_px),
+   against render/lines and against the same tier built without joining (in [work]):
+   - the open polylines of the tier (lines, and outlines cut as lines) have the same
+     segments as without joining (multiset per class and bucket, undirected): runs and
+     shattering only cut at vertices and on the same grid;
+   - the open line rows of the tier are named by the runs of render/lines
+     (Line_merge.runs at the tier's bound; bridges whole): each run by its smallest way,
+     every way in exactly one run, and a run of several ways within the bound once its
+     pieces are put together. *)
+let check_runs name db tables ~work =
+  let module J = Line_merge.Joined in
+  let module T = Tiers.Feature in
+  let last = Array.length Tiers.defaults - 1 in
+  let tier = Tiers.defaults.(last) in
+  let max_extent = Tiers.chain_m tier in
+  let segments = Hashtbl.create 4096 in
+  let add table d =
+    Q.scan table
+    |> Q.filter E.(not T.closed)
+    |> Q.iter_rows (fun r ->
+        let xs = Array.of_list (Row.get r T.lons) and ys = Array.of_list (Row.get r T.lats) in
+        let parts = Array.of_list (Row.get r T.parts) in
+        for k = 0 to Array.length parts - 2 do
+          for i = parts.(k) to parts.(k + 1) - 2 do
+            let p = (xs.(i), ys.(i)) and q = (xs.(i + 1), ys.(i + 1)) in
+            let key = (Row.get r T.cls, Row.get r T.bucket, min p q, max p q) in
+            Hashtbl.replace segments key (d + Option.value ~default:0 (Hashtbl.find_opt segments key))
+          done
+        done)
+  in
+  let joined = Db.table db (Printf.sprintf "render/tier%d" last) ~def:T.def in
+  add joined 1;
+  let other = Db.create (Filename.concat work "unjoined-db") in
+  let unjoined, _ = Tiers.build other tables ~index:last tier in
+  add unjoined (-1);
+  let differ = Hashtbl.fold (fun _ d acc -> if d <> 0 then acc + 1 else acc) segments 0 in
+  check (Printf.sprintf "%s: last tier: open polylines' segments as without joining (%d distinct)" name (Hashtbl.length segments))
+    (differ = 0) (Printf.sprintf "%d segments with a different count" differ);
+  (* The runs expected from render/lines. *)
+  let expected = Hashtbl.create 4096 and several = Hashtbl.create 4096 and seen = Hashtbl.create 4096 in
+  let bad = ref 0 and cut = ref 0 in
+  Q.scan (Db.table db "render/lines" ~def:J.def)
+  |> Q.iter_rows (fun r ->
+      let ways = Array.of_list (Row.get r J.ways) and starts = Array.of_list (Row.get r J.starts) in
+      let runs =
+        if Row.get r J.bucket > 0 then [ (0, Array.length ways - 1) ]
+        else Line_merge.runs ~max_extent (Array.of_list (Row.get r J.lons)) (Array.of_list (Row.get r J.lats)) starts
+      in
+      if List.length runs > 1 then incr cut;
+      List.iter
+        (fun (a, b) ->
+          let members = Array.sub ways a (b - a + 1) in
+          Array.iter (fun w -> Hashtbl.replace seen w (1 + Option.value ~default:0 (Hashtbl.find_opt seen w))) members;
+          let id = Array.fold_left min max_int members in
+          if Hashtbl.mem expected id then incr bad;
+          Hashtbl.replace expected id ();
+          if b > a && Row.get r J.bucket = 0 then Hashtbl.replace several id ())
+        runs);
+  let not_once = Hashtbl.fold (fun _ n acc -> if n <> 1 then acc + 1 else acc) seen 0 in
+  let line_classes = Hashtbl.create 64 in
+  Q.scan (Db.table db "render/lines" ~def:J.def) |> Q.iter_rows (fun r -> Hashtbl.replace line_classes (Row.get r J.cls) ());
+  (* The open line rows of the tier, by name: their union box; and rows of a line class
+     under another name (an extra cut, a bridge cut). *)
+  let lines = Hashtbl.create 4096 and unexpected = ref 0 in
+  Q.scan joined
+  |> Q.filter E.(T.osm_type = string "way" && not T.closed)
+  |> Q.iter_rows (fun r ->
+      if Hashtbl.mem line_classes (Row.get r T.cls) && not (Hashtbl.mem expected (Row.get r T.osm_id)) then incr unexpected;
+      if Hashtbl.mem expected (Row.get r T.osm_id) then begin
+        let id = Row.get r T.osm_id in
+        let b = (Row.get r T.min_lon, Row.get r T.min_lat, Row.get r T.max_lon, Row.get r T.max_lat) in
+        let u =
+          match Hashtbl.find_opt lines id with
+          | None -> b
+          | Some (a0, b0, a1, b1) ->
+              let x0, y0, x1, y1 = b in
+              (min a0 x0, min b0 y0, max a1 x1, max b1 y1)
+        in
+        Hashtbl.replace lines id u
+      end);
+  let missing = Hashtbl.fold (fun id () acc -> if Hashtbl.mem lines id then acc else acc + 1) expected 0 in
+  let too_big =
+    Hashtbl.fold
+      (fun id () acc ->
+        match Hashtbl.find_opt lines id with
+        | Some (x0, y0, x1, y1) ->
+            let w = float (x1 - x0) *. Line_merge.unit_m
+            and h = Mercator.y_of_lat (float y1 *. 1e-7) -. Mercator.y_of_lat (float y0 *. 1e-7) in
+            if Float.max w h > max_extent *. (1. +. 1e-9) then acc + 1 else acc
+        | None -> acc)
+      several 0
+  in
+  check
+    (Printf.sprintf "%s: last tier: %d runs (%d lines cut), each way in exactly one, each run in the tier under its smallest way" name
+       (Hashtbl.length expected) !cut)
+    (!bad = 0 && not_once = 0 && missing = 0 && !unexpected = 0)
+    (Printf.sprintf "%d duplicate names, %d ways not once, %d runs missing, %d rows of a line class under another name" !bad
+       not_once missing !unexpected);
+  check (Printf.sprintf "%s: last tier: runs of several ways within %.0f m" name max_extent) (too_big = 0)
+    (Printf.sprintf "%d runs larger" too_big)
+
 let lines_digest db =
   let module J = Line_merge.Joined in
   let b = Buffer.create 1024 in
@@ -694,6 +800,7 @@ let test_db name db ~work =
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
   let _, _, data, manifest = check_map name db ~dir in
   check_lines name db (Build.tables_of_db db);
+  check_runs name db (Build.tables_of_db db) ~work;
   if Sys.getenv_opt "OSM_NG_TEST_REBUILD" <> Some "0" then begin
     (* Hash stability: a second build, with two domains (small parallel chunks) and a small
        memory budget. *)

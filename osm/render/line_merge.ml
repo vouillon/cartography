@@ -117,6 +117,46 @@ let concat members =
     members;
   (Array.of_list (List.rev !xs), Array.of_list (List.rev !ys))
 
+(* ---- Runs: a joined line cut at its members' junctions ---- *)
+
+(* Mercator metres per 1e-7 degree of longitude. *)
+let unit_m = 2. *. Float.pi *. Map_format.Mercator.radius /. 360e7
+
+let runs ~max_extent lons lats starts =
+  let n = Array.length lons and k = Array.length starts in
+  if n <> Array.length lats || k = 0 || starts.(0) <> 0 then invalid_arg "Line_merge.runs";
+  let last_vertex i = if i + 1 < k then starts.(i + 1) else n - 1 in
+  (* The box of member [i], in Mercator metres. *)
+  let box i =
+    let x0 = ref infinity and x1 = ref neg_infinity and y0 = ref infinity and y1 = ref neg_infinity in
+    for v = starts.(i) to last_vertex i do
+      let x = float lons.(v) *. unit_m and y = Map_format.Mercator.y_of_lat (float lats.(v) *. 1e-7) in
+      x0 := Float.min !x0 x;
+      x1 := Float.max !x1 x;
+      y0 := Float.min !y0 y;
+      y1 := Float.max !y1 y
+    done;
+    (!x0, !y0, !x1, !y1)
+  in
+  let union (a0, b0, a1, b1) (c0, d0, c1, d1) = (Float.min a0 c0, Float.min b0 d0, Float.max a1 c1, Float.max b1 d1) in
+  let fits (x0, y0, x1, y1) = x1 -. x0 <= max_extent && y1 -. y0 <= max_extent in
+  if k = 1 || max_extent = infinity then [ (0, k - 1) ]
+  else begin
+    let out = ref [] in
+    let first = ref 0 and acc = ref (box 0) in
+    for i = 1 to k - 1 do
+      let b = box i in
+      let u = union !acc b in
+      if fits u then acc := u
+      else begin
+        out := (!first, i - 1) :: !out;
+        first := i;
+        acc := b
+      end
+    done;
+    List.rev ((!first, k - 1) :: !out)
+  end
+
 (* ---- Tags ---- *)
 
 let state tags =
@@ -289,6 +329,7 @@ module Joined = struct
   let lons = Table.list def Type.int "lons"
   let lats = Table.list def Type.int "lats"
   let ways = Table.list def Type.int "ways"
+  let starts = Table.list def Type.int "starts"
   let min_lon = Table.int def "min_lon"
   let min_lat = Table.int def "min_lat"
   let max_lon = Table.int def "max_lon"
@@ -301,6 +342,7 @@ module Concat = struct
   let lons = Table.list def Type.int "lons"
   let lats = Table.list def Type.int "lats"
   let ways = Table.list def Type.int "ways"
+  let starts = Table.list def Type.int "starts"
 end
 
 let joined lines places =
@@ -317,9 +359,15 @@ let joined lines places =
           |> List.map (fun i -> (Array.of_list (Slice.get lons i), Array.of_list (Slice.get lats i), Slice.get revs i))
         in
         let xs, ys = concat members in
+        (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
+        let starts =
+          List.fold_left (fun (acc, at) (l, _, _) -> (at :: acc, at + Array.length l - 1)) ([], 0) members
+          |> fst |> List.rev
+        in
         Record.set o Concat.lons (Array.to_list xs);
         Record.set o Concat.lats (Array.to_list ys);
-        Record.set o Concat.ways (Array.to_list (Array.map (Slice.get ids) order)))
+        Record.set o Concat.ways (Array.to_list (Array.map (Slice.get ids) order));
+        Record.set o Concat.starts starts)
   in
   let min_lon = col ~ty:Type.int "min_lon" and max_lon = col ~ty:Type.int "max_lon" in
   let min_lat = col ~ty:Type.int "min_lat" and max_lat = col ~ty:Type.int "max_lat" in
@@ -342,6 +390,7 @@ let joined lines places =
          Concat.lons;
          Concat.lats;
          Concat.ways;
+         Concat.starts;
          min_lon;
          min_lat;
          max_lon;

@@ -50,7 +50,7 @@ time to issue a frame (last 60 frames), and the load timings.
 
 ## Chunked maps (M6b)
 
-`osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines]`
+`osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256]`
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
 tables `render/tier<k>` to the database. Format version 2 (coded triangles only): maps
@@ -67,14 +67,34 @@ bridge or tunnel, nor at a node in the middle of a way. The joined line is named
 smallest way; `render/line_chains` maps every way to its line, position and direction
 (`render/lines` lists them too). `--no-join-lines` keeps one feature per way.
 Measured (Luxembourg; Ile-de-France): 157,703 lines become 105,209 (1,023,993 become
-617,820); the stroke-only classes of the full tier lose 30% of their features (37%) and
-6% of their points (10%: a junction saves a repeated vertex and a break point), with the
-same segments; the coarse tiers also lose 3% (tier 2) to 17% (tier 1) of their segments,
-as junctions are no longer kept by the simplification. The whole map: 88.79 to 85.46 MB
-(478.6 to 457.1 MB), 723 to 697 chunks. Drawing is the same up to antialiasing, except at
-the joints of bridges (no more square ends there). Joined lines are longer, so chunk
-boxes of the full tier grow: at street level, more chunks intersect the view (Luxembourg
-street view: 11 chunks and 1.84 MB instead of 8 and 1.48 MB).
+617,820); in tiers 1 and 2, the stroke-only classes lose 67% and 37% of their features (56%, 36%)
+and 3% (tier 2) to 17% (tier 1) of their segments, as junctions are no longer kept by
+the simplification; in the full tier, cut into runs (below), they lose 21% of their
+features (31%) and 4% of their points (8%: a junction saves a repeated vertex and a
+break point), with the same segments. The whole map: 88.79 to 85.97 MB (478.6 to 459.2
+MB), -3.2% (-4.0%), 57.5 to 56.8 MB gzipped chunk by chunk (291.7 to 286.6 MB); 723 to
+701 chunks (3,919 to 3,765). Drawing is the same up to antialiasing, except at the
+joints of bridges (no more square ends there).
+
+**Runs.** Whole joined lines are longer than their ways, and a chunk's box is the union
+of its features' boxes, so in the full tier they stretched the boxes of the street-level
+chunks and a view met more of them (Luxembourg street view: 11 chunks and 1.84 MB
+instead of 8 and 1.48 MB; averaged over views around the city centres, 1 to 6% more
+bytes at zoom 16.5 and 5 to 9% more at zoom 17.5). So the full tier cuts a joined line
+at its ways' junctions into runs of at most 256 pixels at zoom 16 (611 Mercator metres;
+a run of one way may be larger; bridges are left whole), each a feature named by its
+smallest way (`--chain-px PX` changes the bound, 0 keeps whole lines); the coarse tiers
+keep the whole lines, for simplification, and are unchanged by it. The runs give back
+0.5 MB of the 3.3 MB that joining saves on Luxembourg (2.1 of 21.5 MB on Ile-de-France),
+and street-level views fetch no more than with unjoined ways: Luxembourg street view
+5 chunks, 1.11 MB, 210 draw calls (unjoined 8, 1.48 MB, 316); at 1280 x 813, 11 chunks,
+1.36 MB, 397 draw calls (13, 1.60 MB, 489); Paris street view 16 chunks, 2.27 MB, 445
+draw calls (17, 2.28 MB, 484). Single views depend on where chunk boundaries fall: over a
+grid of views around the two city centres (zooms 14.5, 16.5 and 17.5, 800 x 600 and
+1280 x 813), the runs fetch 3 to 9% fewer bytes than unjoined ways in every case, and 9
+to 14% fewer than whole lines at zooms 16.5 and 17.5 (about as many at 14.5), computed
+from the manifests' boxes; moving chunk boundaries alone changes such figures by up to
+about 5%.
 
 **Tiers** (`osm/render/tiers.mli`): the map is stored four times, for zooms [0, 7),
 [7, 11), [11, 14) and [14, inf). A tier holds the classes whose smallest style
@@ -374,10 +394,13 @@ feature needed the round-trip fallback (`OSM_NG_TEST_DB` adds an assembled datab
 e.g. Luxembourg). It also checks the lines joined end to end against the lines they
 come from: every way in exactly one line, segments unchanged, every junction at an end
 of exactly the two ways joined there (same class, bucket, layer, bridge, tunnel), as
-many junctions as possible at each node; and the joined lines and the files identical on
-two domains under a 16 MB budget. `test_line_merge`: the pairing and chaining on
-synthetic junctions (T, X, symmetric Y, loops, layer, bridge, tunnel and class changes,
-duplicate, self-touching, closed and incomplete ways).
+many junctions as possible at each node; the runs of the full tier: the same segments
+as the full tier built without joining, every way in exactly one run, each run in the
+tier under its smallest way and, when of several ways, within the bound; and the joined
+lines and the files identical on two domains under a 16 MB budget. `test_line_merge`:
+the pairing and chaining on synthetic junctions (T, X, symmetric Y, loops, layer,
+bridge, tunnel and class changes, duplicate, self-touching, closed and incomplete
+ways), and the cutting into runs.
 `web/test/chunks.sh` compares the Rust and OCaml decoders on Monaco and Liechtenstein
 pixel for pixel (identical), and measures Luxembourg's views. `web/test/smoke.sh` loads
 the maps in both builds, with both decoders, and runs the benchmark mode (warm and cold)

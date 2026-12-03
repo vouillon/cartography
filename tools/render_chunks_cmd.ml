@@ -24,7 +24,7 @@ let memory (m : Memory.usage) =
   Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB" (gb m.anon) (gb m.heap)
     (gb (m.file + m.shmem)) (gb m.reserved)
 
-let render_chunks dir out name chunk_kb fanout snap min_area drop join_lines work memory_budget domains =
+let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines work memory_budget domains =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -52,6 +52,14 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop join_lines wor
                  drop_px = Option.value drop ~default:t.drop_px;
                }))
           Osm_render.Tiers.defaults
+      in
+      let tiers =
+        Array.map
+          (fun (t : Osm_render.Tiers.tier) ->
+            match chain with
+            | Some px when t.chain_px < infinity -> { t with chain_px = (if px <= 0. then infinity else px) }
+            | _ -> t)
+          tiers
       in
       let options = { Chunk_build.target_bytes = chunk_kb * 1024; fanout; tiers; join_lines } in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
@@ -130,6 +138,15 @@ let render_chunks_cmd =
       & opt (some float) None
       & info [ "drop-px" ] ~docv:"PX" ~doc:"Drop lines smaller than this (pixels at the tier's zoom).")
   in
+  let chain =
+    Arg.(
+      value
+      & opt (some float) None
+      & info [ "chain-px" ] ~docv:"PX"
+          ~doc:
+            "In the tiers that cut joined lines (the last), cut them at their ways' junctions into runs of at most \
+             this size (pixels at the tier's zoom; 0: never cut).")
+  in
   let join_lines =
     Term.(
       const not
@@ -159,6 +176,6 @@ let render_chunks_cmd =
     Term.(
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
-      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ join_lines $ work $ memory $ domains)
+      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ work $ memory $ domains)
 
 let cmds = [ render_chunks_cmd ]

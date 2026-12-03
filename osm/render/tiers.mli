@@ -38,6 +38,12 @@
     their outline) are cut as lines, so that the grid is never stroked. Classes with
     both a fill and an outline (buildings) are never shattered.
 
+    {b Joined lines} ({!Line_merge}) are cut first, in a tier with a finite [chain_px]
+    (the last: 256 pixels at zoom 16, 611 m), at their ways' junctions into runs no
+    larger than that (or than their largest way), each a feature named by its smallest
+    way; bridges are left whole ({!Line_merge.runs}). The coarse tiers keep the whole
+    chains. A run larger than [grid_px] is then shattered like any line.
+
     {b Layering}: see {!Layering}; the bucket is a column. *)
 
 open Engine
@@ -51,18 +57,23 @@ type tier = {
   min_area_px : float;  (** Filled areas: in square pixels; 0, nothing dropped. *)
   snap : bool;  (** Snap the simplified vertices to a grid of the tolerance. *)
   grid_px : float;
+  chain_px : float;
+      (** Joined lines larger than this (pixels at [detail_zoom], on either axis) are cut
+          into runs at their members' junctions ({!Line_merge.runs}); [infinity]: never. *)
 }
 
 val defaults : tier array
 (** [\[0, 7)], [\[7, 11)], [\[11, 14)], [\[14, inf)]; tolerance 0.5 pixel, drop below 1
     pixel, except the last tier (neither); grid of 1024 pixels (at zoom 16 for the last
-    tier: 2.4 km). *)
+    tier: 2.4 km); joined lines cut into runs of 256 pixels in the last tier only (611
+    m), whole in the others. *)
 
 val pixel_m : float -> float
 (** Mercator metres per pixel at a zoom. *)
 
 val tolerance_m : tier -> float
 val grid_m : tier -> float
+val chain_m : tier -> float
 
 val class_min_zoom : int -> float
 (** The smallest [min_zoom] of the layers of a class. *)
@@ -100,15 +111,16 @@ module Feature : sig
   val hilbert : int E.t
 end
 
-val sources : ?lines:Table.t -> Build.tables -> Q.t list
+val sources : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t list
 (** The classified features of every source table, in the schema of the tier tables
     without [piece] (one query per table: polygons, lines, coastlines, sea). A new source
     table is one more element of this list. With [~lines] ([render/lines], bound to
     {!Line_merge.Joined}), the lines and coastlines are taken from it, joined end to end
-    (one row per chain, named by its smallest way); else from the feature tables, one
-    row per way. *)
+    (one row per chain, named by its smallest way; with [~tier] of finite [chain_px], one
+    row per run of the chain, named by its smallest way); else from the feature tables,
+    one row per way. *)
 
-val classified : ?lines:Table.t -> Build.tables -> Q.t
+val classified : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t
 (** The union of {!sources}. *)
 
 type stats = {

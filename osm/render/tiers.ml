@@ -16,10 +16,11 @@ type tier = {
   min_area_px : float;
   snap : bool;
   grid_px : float;
+  chain_px : float;
 }
 
 let tier ?(detail_zoom = nan) ?(tolerance_px = 0.5) ?(drop_px = 1.) ?(min_area_px = 8.) ?(snap = false)
-    ?(grid_px = 1024.) min_zoom max_zoom =
+    ?(grid_px = 1024.) ?(chain_px = infinity) min_zoom max_zoom =
   {
     min_zoom;
     max_zoom;
@@ -29,6 +30,7 @@ let tier ?(detail_zoom = nan) ?(tolerance_px = 0.5) ?(drop_px = 1.) ?(min_area_p
     min_area_px;
     snap;
     grid_px;
+    chain_px;
   }
 
 let defaults =
@@ -36,12 +38,13 @@ let defaults =
     tier 0. 7.;
     tier 7. 11.;
     tier 11. 14.;
-    tier 14. infinity ~detail_zoom:16. ~tolerance_px:0. ~drop_px:0. ~min_area_px:0.;
+    tier 14. infinity ~detail_zoom:16. ~tolerance_px:0. ~drop_px:0. ~min_area_px:0. ~chain_px:256.;
   |]
 
 let pixel_m z = 2. *. Float.pi *. Mercator.radius /. 256. /. (2. ** z)
 let tolerance_m t = t.tolerance_px *. pixel_m t.detail_zoom
 let grid_m t = t.grid_px *. pixel_m t.detail_zoom
+let chain_m t = t.chain_px *. pixel_m t.detail_zoom
 
 (* Mercator metres per 1e-7 degree of longitude (and of latitude at the equator). *)
 let unit_m = 2. *. Float.pi *. Mercator.radius /. 360e7
@@ -97,6 +100,17 @@ end
 
 (* ---- Sources: each feature table mapped to one schema ---- *)
 
+let bounds xs ys =
+  let n = Array.length xs in
+  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+  for i = 0 to n - 1 do
+    x0 := min !x0 xs.(i);
+    x1 := max !x1 xs.(i);
+    y0 := min !y0 ys.(i);
+    y1 := max !y1 ys.(i)
+  done;
+  (!x0, !y0, !x1, !y1)
+
 let common ~cls ~bucket ~osm_type ~osm_id ~closed ~lons ~lats ~parts ~polygons ~box:(x0, y0, x1, y1) ~hilbert q =
   q
   |> Q.select
@@ -143,24 +157,84 @@ let raw_lines (module M : F.LINES) table =
        ~lats:M.lats ~parts:one_part ~polygons:no_polygon ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
        ~hilbert:M.hilbert
 
-(* The lines joined end to end (render/lines, {!Line_merge}): classified already. *)
-let joined table =
-  let module J = Line_merge.Joined in
-  let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) J.lons in
-  let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) J.lons in
-  Q.scan table
-  |> common ~cls:J.cls ~bucket:J.bucket ~osm_type:(E.string "way") ~osm_id:J.osm_id ~closed:(E.bool false) ~lons:J.lons
-       ~lats:J.lats ~parts:one_part ~polygons:no_polygon ~box:(J.min_lon, J.min_lat, J.max_lon, J.max_lat)
-       ~hilbert:J.hilbert
+(* The runs of the joined lines (Line_merge.runs), one row each. *)
+module Run = struct
+  let def = Table.define "line_run"
+  let osm_id = Table.int def "osm_id"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
+end
 
-let sources ?lines (t : Build.tables) =
+(* The lines joined end to end (render/lines, {!Line_merge}): classified already. With
+   a finite [chain_px], cut into runs at their members' junctions (bridges, bucket > 0,
+   are left whole: their square ends would show at the cut). *)
+let joined ?tier table =
+  let module J = Line_merge.Joined in
+  let max_extent = match tier with Some t -> chain_m t | None -> infinity in
+  let lines ~osm_id ~lons ~lats ~box ~hilbert q =
+    let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) lons in
+    let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) lons in
+    common ~cls:J.cls ~bucket:J.bucket ~osm_type:(E.string "way") ~osm_id ~closed:(E.bool false) ~lons ~lats
+      ~parts:one_part ~polygons:no_polygon ~box ~hilbert q
+  in
+  if max_extent < infinity then
+    Q.scan table
+    |> Q.flat_map "runs" Run.def
+         [ J.osm_id; J.bucket; J.lons; J.lats; J.ways; J.starts; J.min_lon; J.min_lat; J.max_lon; J.max_lat; J.hilbert ]
+         (fun r out ->
+           let emit ~osm_id ~lons ~lats (x0, y0, x1, y1) hilbert =
+             Rows.add out (fun o ->
+                 Record.set o Run.osm_id osm_id;
+                 Record.set o Run.lons lons;
+                 Record.set o Run.lats lats;
+                 Record.set o Run.min_lon x0;
+                 Record.set o Run.min_lat y0;
+                 Record.set o Run.max_lon x1;
+                 Record.set o Run.max_lat y1;
+                 Record.set o Run.hilbert hilbert)
+           in
+           let whole () =
+             emit ~osm_id:(Row.get r J.osm_id) ~lons:(Row.get r J.lons) ~lats:(Row.get r J.lats)
+               (Row.get r J.min_lon, Row.get r J.min_lat, Row.get r J.max_lon, Row.get r J.max_lat)
+               (Row.get r J.hilbert)
+           in
+           let starts = Array.of_list (Row.get r J.starts) in
+           if Row.get r J.bucket > 0 || Array.length starts = 1 then whole ()
+           else
+             let lons = Array.of_list (Row.get r J.lons) and lats = Array.of_list (Row.get r J.lats) in
+             match Line_merge.runs ~max_extent lons lats starts with
+             | [ _ ] -> whole ()
+             | runs ->
+                 let ways = Array.of_list (Row.get r J.ways) and n = Array.length lons in
+                 List.iter
+                   (fun (a, b) ->
+                     let v0 = starts.(a) and v1 = if b + 1 < Array.length starts then starts.(b + 1) else n - 1 in
+                     let xs = Array.sub lons v0 (v1 - v0 + 1) and ys = Array.sub lats v0 (v1 - v0 + 1) in
+                     let osm_id = Array.fold_left min max_int (Array.sub ways a (b - a + 1)) in
+                     let ((x0, y0, x1, y1) as box) = bounds xs ys in
+                     emit ~osm_id ~lons:(Array.to_list xs) ~lats:(Array.to_list ys) box
+                       (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)))
+                   runs)
+    |> lines ~osm_id:Run.osm_id ~lons:Run.lons ~lats:Run.lats ~box:(Run.min_lon, Run.min_lat, Run.max_lon, Run.max_lat)
+         ~hilbert:Run.hilbert
+  else
+    Q.scan table
+    |> lines ~osm_id:J.osm_id ~lons:J.lons ~lats:J.lats ~box:(J.min_lon, J.min_lat, J.max_lon, J.max_lat)
+         ~hilbert:J.hilbert
+
+let sources ?lines ?tier (t : Build.tables) =
   [
     areas t.polygons ~cls:(Build.style_class Area P.tag_keys P.tag_values) ~osm_type:P.osm_type ~osm_id:P.osm_id
       ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
       ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat) ~hilbert:P.hilbert;
   ]
   @ (match lines with
-    | Some table -> [ joined table ]
+    | Some table -> [ joined ?tier table ]
     | None -> [ raw_lines (module F.Lines) t.lines; raw_lines (module F.Coastlines) t.coastlines ])
   @ [
     areas t.sea ~cls:(Build.style_class Area F.Sea.tag_keys F.Sea.tag_values) ~osm_type:F.Sea.osm_type
@@ -168,20 +242,9 @@ let sources ?lines (t : Build.tables) =
       ~box:(F.Sea.min_lon, F.Sea.min_lat, F.Sea.max_lon, F.Sea.max_lat) ~hilbert:F.Sea.hilbert;
   ]
 
-let classified ?lines t = Q.union (sources ?lines t)
+let classified ?lines ?tier t = Q.union (sources ?lines ?tier t)
 
 (* ---- The row function: simplify, drop, shatter ---- *)
-
-let bounds xs ys =
-  let n = Array.length xs in
-  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
-  for i = 0 to n - 1 do
-    x0 := min !x0 xs.(i);
-    x1 := max !x1 xs.(i);
-    y0 := min !y0 ys.(i);
-    y1 := max !y1 ys.(i)
-  done;
-  (!x0, !y0, !x1, !y1)
 
 let deg v = float v *. 1e-7
 
@@ -464,7 +527,7 @@ let transformed tier q =
 let build ?lines db tables ~index tier =
   let raw = Printf.sprintf "render/tier%d-pieces" index and path = Printf.sprintf "render/tier%d" index in
   Db.materialize db raw
-    (classified ?lines tables
+    (classified ?lines ~tier tables
     |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
     |> transformed tier);
   let pieces = Q.scan (Db.table db raw) in

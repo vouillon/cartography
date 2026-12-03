@@ -91,6 +91,33 @@ let test_concat () =
   let xs, ys = LM.concat [ a; b ] in
   check "concat: reversed as needed, shared vertex once" (xs = [| 0; 1; 2; 3; 4 |] && ys = [| 10; 11; 12; 13; 14 |]) ""
 
+(* Runs: a line along the equator, members of 1000 units (about 111 m) each, then one of
+   5000 units, then two of 1000. *)
+let test_runs () =
+  let lons = [| 0; 1000; 2000; 3000; 8000; 9000; 10000 |] in
+  let lats = Array.make (Array.length lons) 0 in
+  let starts = [| 0; 1; 2; 3; 4; 5 |] in
+  let m = LM.unit_m in
+  let show l = String.concat " " (List.map (fun (a, b) -> Printf.sprintf "%d-%d" a b) l) in
+  let runs e = LM.runs ~max_extent:(e *. m) lons lats starts in
+  check "runs: infinity: one run" (LM.runs ~max_extent:infinity lons lats starts = [ (0, 5) ]) "";
+  check "runs: greedy from the first member, a run of one member may be larger"
+    (runs 2500. = [ (0, 1); (2, 2); (3, 3); (4, 5) ]) (show (runs 2500.));
+  check "runs: a bound reached exactly still fits" (runs 3000. = [ (0, 2); (3, 3); (4, 5) ]) (show (runs 3000.));
+  check "runs: a bound larger than the line: one run" (runs 20000. = [ (0, 5) ]) (show (runs 20000.));
+  (* Every member in exactly one run, in order, for many bounds. *)
+  let ok = ref true in
+  List.iter
+    (fun e ->
+      let r = runs e in
+      let members = List.concat_map (fun (a, b) -> List.init (b - a + 1) (fun i -> a + i)) r in
+      if members <> List.init 6 Fun.id then ok := false)
+    [ 1.; 500.; 999.; 1000.; 1001.; 4999.; 5000.; 7000.; 1e9 ];
+  check "runs: every member in exactly one run, in order" !ok "";
+  check "runs: inconsistent starts are rejected"
+    (match LM.runs ~max_extent:1. lons lats [| 1; 2 |] with _ -> false | exception Invalid_argument _ -> true)
+    ""
+
 (* ---- The queries, on a synthetic extract ---- *)
 
 type way = { id : int; nodes : (int * int * int) list; tags : (string * string) list; complete : bool }
@@ -238,6 +265,7 @@ let () =
   test_pair ();
   test_chains ();
   test_concat ();
+  test_runs ();
   test_queries ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;

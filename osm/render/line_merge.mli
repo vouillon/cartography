@@ -39,10 +39,32 @@
 
     {b Attributes.} A joined line keeps the class and bucket (equal for its ways) and
     gets the chain's id as its [osm_id]: the tier tables and chunks name a joined line
-    by its smallest way. The member ways are not lost: [render/line_chains] maps every
-    way of a chain of two or more to its chain, position and direction, and the
+    by its smallest way (a run, below, by its own smallest way). The member ways are not
+    lost: [render/line_chains] maps every way of a chain of two or more to its chain,
+    position and direction, and the
     [ways] column of [render/lines] lists them in order (for picking and, later, names
     for labels, which the tier tables do not keep today).
+
+    {b Runs.} A joined line is longer than its ways, and a chunk's box is the union of
+    its features' boxes: in the last tier, long joined lines stretched the boxes of the
+    street-level chunks, so that a view intersected more of them (averaged over views
+    around the centres of Luxembourg and Paris: 1 to 6% more bytes fetched than with
+    unjoined ways at zoom 16.5, 5 to 9% at zoom 17.5). So a tier may bound the joined
+    lines ({!Tiers.tier}[.chain_px], 256 pixels at zoom 16, 611 Mercator metres, in the
+    last tier only; the coarse tiers keep whole chains, for simplification): a line is
+    cut at its members' junctions into runs ({!runs}), never inside a way, so a run of
+    several ways is within the bound (a run of one way may be larger, as without
+    joining), the segments are unchanged, and each way is in exactly one run. Bridges
+    (bucket above 0) are not cut, as their square ends would show. A run is named by its
+    smallest way (the chain's id when the run is the whole chain): the [osm_id] of a
+    tier row of a line is always one of its ways, which [render/line_chains] maps to its
+    chain. The chain's id thus names the whole chain in the coarse tiers but, in the
+    last, only the run that holds that way; the members of a run are not stored, but
+    {!runs} on the row of [render/lines] at the tier's bound gives them again (bridges
+    whole). With the bound, street-level views fetch no more than with unjoined ways (3
+    to 9% fewer bytes over the same views), and the runs give back only part of the gain
+    of joining (Luxembourg's last tier: 59.26 MB whole chains, 59.77 MB runs, 60.89 MB
+    unjoined).
 
     {b In the engine} ({!materialize}): the ends of the lines (a row function, two rows
     per line), grouped by key and node (small groups: the ends at one node), give the
@@ -84,6 +106,18 @@ val concat : (int array * int array * bool) list -> int array * int array
 (** The vertices of a chain: its members' [(lons, lats, reversed)] in order, each
     reversed when said, the vertex shared with the previous member kept once.
     @raise Invalid_argument if a member does not start where the previous one ends. *)
+
+val unit_m : float
+(** Mercator metres per 1e-7 degree of longitude. *)
+
+val runs : max_extent:float -> int array -> int array -> int array -> (int * int) list
+(** [runs ~max_extent lons lats starts]: a joined line ([lons], [lats], its members
+    starting at the vertices [starts], the first at 0, each ending where the next
+    starts) cut at its members' junctions into runs of consecutive members, [(first,
+    last)] (inclusive), in order: greedily from the first member, a run takes the next
+    member while its box (in Mercator metres) stays within [max_extent] on both axes.
+    A run of one member may be larger (a way is never cut). [infinity]: one run.
+    @raise Invalid_argument on inconsistent arrays. *)
 
 (** {1 Tags} *)
 
@@ -135,6 +169,9 @@ module Joined : sig
   val lons : int list E.t
   val lats : int list E.t
   val ways : int list E.t  (** The member ways, in order. *)
+
+  val starts : int list E.t
+  (** The first vertex of each member (the last vertex of the previous one, shared). *)
 
   val min_lon : int E.t
   val min_lat : int E.t
