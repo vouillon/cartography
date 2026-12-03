@@ -1,4 +1,4 @@
-; The viewer (M6a) with routing (M7): OCaml compiled to WebAssembly (main.bc.wasm.js +
+; The viewer (M6a, M6b chunked maps) with routing (M7): OCaml compiled to WebAssembly (main.bc.wasm.js +
 ; main.bc.wasm.assets/) and, from the same sources, to JavaScript (main.bc.js). The
 ; routing runtime is Rust (routing-rs/build-wasm.sh writes data/routing.wasm). See
 ; README.md.
@@ -18,6 +18,8 @@
   main.bc.wasm.js
   (glob_files_rec main.bc.wasm.assets/**)
   (glob_files data/*.pack)
+  (glob_files data/*.map)
+  (glob_files data/*.chunks)
   (glob_files data/*.routing)
   (glob_files data/*.wasm))
  (action

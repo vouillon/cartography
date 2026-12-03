@@ -1,0 +1,139 @@
+(* osmq render-chunks: the chunked map of the browser client (M6b). *)
+
+open Cmdliner
+open Engine
+module Chunk_build = Osm_render.Chunk_build
+
+let guard f =
+  try
+    f ();
+    0
+  with
+  | Storage_error msg | Query_error msg | Failure msg | Invalid_argument msg | Sys_error msg
+  | Map_format.Container.Format_error msg
+  ->
+    prerr_endline ("osmq: " ^ msg);
+    1
+
+let kb n = Printf.sprintf "%.1f kB" (float n /. 1024.)
+let mb n = Printf.sprintf "%.2f MB" (float n /. 1048576.)
+
+let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memory domains =
+  guard (fun () ->
+      Option.iter Config.set_domains domains;
+      Option.iter
+        (fun m ->
+          match Config.parse_size m with
+          | Some b -> Config.set_memory_budget (Some b)
+          | None -> failwith ("invalid --memory " ^ m))
+        memory;
+      let db = Db.open_ dir in
+      let name =
+        match name with
+        | Some n -> n
+        | None -> Filename.remove_extension (Filename.basename (Filename.chop_suffix_opt ~suffix:"/" dir |> Option.value ~default:dir))
+      in
+      let manifest = Filename.concat out (name ^ ".map") and data = Filename.concat out (name ^ ".chunks") in
+      let coarse f (t : Osm_render.Tiers.tier) = if t.tolerance_px > 0. then f t else t in
+      let tiers =
+        Array.map
+          (coarse (fun t ->
+               {
+                 t with
+                 snap;
+                 min_area_px = Option.value min_area ~default:t.min_area_px;
+                 drop_px = Option.value drop ~default:t.drop_px;
+               }))
+          Osm_render.Tiers.defaults
+      in
+      let options = { Chunk_build.target_bytes = chunk_kb * 1024; fill; fanout; tiers } in
+      let c0 = Sys.time () and t0 = Unix.gettimeofday () in
+      (* The tier tables go to the database, or to --work (a read-only source). *)
+      let work_db = match work with Some w -> Db.create w | None -> db in
+      let m, stats = Chunk_build.build ~options work_db (Osm_render.Build.tables_of_db db) ~manifest ~data in
+      let manifest_bytes = (Unix.stat manifest).st_size in
+      Printf.printf "wrote %s (%s, %d chunks) and %s (%s): %.2f s CPU, %.2f s wall\n" manifest (kb manifest_bytes)
+        (Array.length m.chunks) data (mb (int_of_float m.data_length)) (Sys.time () -. c0)
+        (Unix.gettimeofday () -. t0);
+      Printf.printf
+        "tier  zooms        tol m   grid km  features   kept  shattered  rows     vertices in/out   chunks  bytes      \
+         min/median/max chunk     points  triangles  rings  tier s  chunk s (triang.)\n";
+      Array.iteri
+        (fun k (s : Chunk_build.tier_stats) ->
+          let tr = m.tiers.(k) in
+          let sz = s.chunk_sizes and n = Array.length s.chunk_sizes in
+          let pick i = if n = 0 then 0 else sz.(min (n - 1) i) in
+          Printf.printf "%-4d  %4.0f-%-6.0f %7.1f %8.1f  %8d %6d %9d %6d  %9d/%-9d %6d  %-10s %s/%s/%s %9d %9d %6d  %6.2f %6.2f (%.2f)\n"
+            k tr.min_zoom tr.max_zoom tr.tolerance_m (tr.grid_m /. 1000.) s.tier.input (s.tier.input - s.tier.dropped)
+            s.tier.shattered s.tier.rows s.tier.vertices_in s.tier.vertices_out s.chunks (mb s.bytes) (kb (pick 0))
+            (kb (pick (n / 2))) (kb (pick (n - 1))) s.points s.triangles s.rings s.tier_seconds s.chunk_seconds
+            s.triangulation_seconds;
+          Printf.printf "      bytes: points %s, indices %s, rings %s, features %s\n" (mb s.point_bytes) (mb s.index_bytes)
+            (mb s.ring_bytes) (mb s.feature_bytes);
+          let top =
+            Array.to_list (Array.mapi (fun c v -> (v, c)) s.tier.class_vertices)
+            |> List.sort compare |> List.rev |> List.filteri (fun i (v, _) -> i < 6 && v > 0)
+          in
+          Printf.printf "      vertices by class: %s\n"
+            (String.concat ", "
+               (List.map (fun (v, c) -> Printf.sprintf "%s %d" (Osm_render.Style.name c) v) top)))
+        stats)
+
+let render_chunks_cmd =
+  let out =
+    Arg.(required & opt (some string) None & info [ "out" ] ~docv:"DIR" ~doc:"Directory of the manifest and data file.")
+  in
+  let name =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "name" ] ~docv:"NAME"
+          ~doc:"Writes $(docv).map and $(docv).chunks (default: the database directory's name without extension).")
+  in
+  let chunk_kb = Arg.(value & opt int 128 & info [ "chunk-kb" ] ~docv:"KB" ~doc:"Target size of a chunk.") in
+  let fill =
+    Arg.(
+      value
+      & opt (enum [ ("triangles", Chunk_build.Triangles); ("stencil", Stencil); ("both", Both) ]) Chunk_build.Triangles
+      & info [ "fill" ] ~docv:"MODE"
+          ~doc:
+            "How areas are filled: $(b,triangles) (indices of a build-time triangulation), $(b,stencil) (rings, for \
+             stencil-then-cover on the client), $(b,both).")
+  in
+  let fanout = Arg.(value & opt int 16 & info [ "fanout" ] ~docv:"N" ~doc:"Fanout of the chunk tree.") in
+  let snap =
+    Arg.(value & flag & info [ "snap" ] ~doc:"Snap simplified vertices to a grid of the tolerance (coarse tiers).")
+  in
+  let min_area =
+    Arg.(
+      value
+      & opt (some float) None
+      & info [ "min-area-px" ] ~docv:"PX2" ~doc:"Drop filled areas smaller than this (square pixels at the tier's zoom).")
+  in
+  let drop =
+    Arg.(
+      value
+      & opt (some float) None
+      & info [ "drop-px" ] ~docv:"PX" ~doc:"Drop lines smaller than this (pixels at the tier's zoom).")
+  in
+  let work =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "work" ] ~docv:"DIR"
+          ~doc:"Write the tier tables to this database (created if needed) instead of DB_DIR, left untouched.")
+  in
+  let memory = Arg.(value & opt (some string) None & info [ "memory" ] ~docv:"SIZE" ~doc:"Memory budget of the engine.") in
+  let domains = Arg.(value & opt (some int) None & info [ "domains" ] ~docv:"N" ~doc:"Domains running the queries.") in
+  Cmd.v
+    (Cmd.info "render-chunks"
+       ~doc:
+         "Build the chunked map of the browser viewer (M6b) from the geometry tables: zoom tiers (simplified, \
+          oversized features shattered), cut into chunks fetched by HTTP range, and a manifest. Writes the tier tables \
+          render/tier<k> to the database.")
+    Term.(
+      const render_chunks
+      $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
+      $ out $ name $ chunk_kb $ fill $ fanout $ snap $ min_area $ drop $ work $ memory $ domains)
+
+let cmds = [ render_chunks_cmd ]

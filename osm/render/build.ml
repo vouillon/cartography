@@ -8,9 +8,14 @@ module Rules = Osm_geometry.Rules
 module Geom = Spatial_geom.Geom
 module Triangulate = Spatial_geom.Triangulate
 
-type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t }
+type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t; sea : Table.t }
 
-let tables_of_db db = { polygons = P.table db; lines = L.table db; coastlines = C.table db }
+let tables_of_db db =
+  let sea =
+    if Db.mem db F.Sea.path then F.Sea.table db
+    else Q.to_table ~def:F.Sea.def (Q.scan (P.table db) |> Q.filter (E.bool false))
+  in
+  { polygons = P.table db; lines = L.table db; coastlines = C.table db; sea }
 
 (* ---- Classification ---- *)
 
@@ -121,7 +126,11 @@ let triangulate =
     triangles
 
 let fills t ~frame =
-  classified_polygons t
+  (* The sea pieces (geometry/sea) have the columns of the polygons. *)
+  Q.union [ Q.scan t.polygons; Q.scan t.sea |> Q.bind P.def ]
+  |> Q.bind P.def
+  |> Q.with_column "style_class" (style_class Area P.tag_keys P.tag_values)
+  |> Q.filter E.(col "style_class" >= int 0)
   |> Q.filter (class_has Style.has_fill)
   |> Q.order_by [ col "style_class"; P.hilbert; P.osm_type; P.osm_id ]
   |> Q.select

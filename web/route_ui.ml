@@ -18,12 +18,12 @@ let log_fields = 21
 type point = { qx : float; qy : float }
 
 type t = {
-  renderer : Renderer.t;
+  overlays : Overlay.t;
   routing : Routing.t;
   mutable profile : int;
   points : point option array;  (** Query points of slots 0 and 1. *)
-  route_layer : Renderer.overlay;
-  marker_layer : Renderer.overlay;
+  route_layer : Overlay.layer;
+  marker_layer : Overlay.layer;
   markers : Typed_array.float32Array Js.t;  (** o, o, break, d, d, break *)
   mutable snap_ms : float;
   mutable route_ms : float;
@@ -44,16 +44,16 @@ let customize t k =
     t.customize_ms.(k) <- now () -. t0
   end
 
-let create renderer routing ~profile =
+let create overlays routing ~profile =
   let markers = new%js Typed_array.float32Array 12 in
   let t =
     {
-      renderer;
+      overlays;
       routing;
       profile;
       points = [| None; None |];
-      route_layer = Renderer.overlay renderer ~capacity:(Routing.polyline_capacity routing);
-      marker_layer = Renderer.overlay renderer ~capacity:6;
+      route_layer = Overlay.layer overlays ~capacity:(Routing.polyline_capacity routing);
+      marker_layer = Overlay.layer overlays ~capacity:6;
       markers;
       snap_ms = nan;
       route_ms = nan;
@@ -86,28 +86,28 @@ let update_markers t =
           set ((3 * slot) + 2) Map_pack.break Map_pack.break;
           let first = 3 * slot in
           batches :=
-            (`Outline, { Renderer.first; count = 2; colour = marker_outline; width_px = (2. *. marker_radius) +. 4. })
-            :: (`Fill, { Renderer.first; count = 2; colour = marker_fill.(slot); width_px = 2. *. marker_radius })
+            (`Outline, { Overlay.first; count = 2; colour = marker_outline; width_px = (2. *. marker_radius) +. 4. })
+            :: (`Fill, { Overlay.first; count = 2; colour = marker_fill.(slot); width_px = 2. *. marker_radius })
             :: !batches)
         p)
     t.points;
-  Renderer.set_overlay_points t.renderer t.marker_layer t.markers ~points:6;
+  Overlay.set_points t.overlays t.marker_layer t.markers ~points:6;
   (* Outlines first, then fills, so a marker's outline never covers the other's fill. *)
   let pick k = List.filter_map (fun (k', b) -> if k = k' then Some b else None) (List.rev !batches) in
-  Renderer.set_overlay_batches t.marker_layer (pick `Outline @ pick `Fill)
+  Overlay.set_batches t.marker_layer (pick `Outline @ pick `Fill)
 
 let update_route t =
   let r = t.routing in
   if t.status = 0 then begin
     let n = Routing.points r in
-    Renderer.set_overlay_points t.renderer t.route_layer (Routing.polyline r) ~points:n;
-    Renderer.set_overlay_batches t.route_layer
+    Overlay.set_points t.overlays t.route_layer (Routing.polyline r) ~points:n;
+    Overlay.set_batches t.route_layer
       [
         { first = 0; count = n; colour = route_casing; width_px = 9. };
         { first = 0; count = n; colour = route_inline; width_px = 5. };
       ]
   end
-  else Renderer.set_overlay_batches t.route_layer []
+  else Overlay.set_batches t.route_layer []
 
 (* ---- Snapping and routing ---- *)
 

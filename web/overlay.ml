@@ -1,0 +1,52 @@
+open Js_of_ocaml
+
+type layer = {
+  texture : WebGL.texture Js.t;
+  width : int;
+  capacity : int;
+  mutable batches : batch list;
+}
+
+and batch = { first : int; count : int; colour : Map_format.Map_pack.colour; width_px : float }
+
+type t = { gl : Gl.ctx; mutable layers : layer list }
+
+let create gl = { gl; layers = [] }
+
+let layer t ~capacity =
+  let gl = t.gl in
+  let width = Line_program.max_width gl in
+  let l = { texture = Line_program.storage gl ~width ~capacity; width; capacity; batches = [] } in
+  Gl.check gl "creating an overlay";
+  t.layers <- t.layers @ [ l ];
+  l
+
+let set_points t l view ~points =
+  if points > l.capacity then invalid_arg "Overlay.set_points: over capacity";
+  let gl = t.gl in
+  gl##bindTexture gl##._TEXTURE_2D_ l.texture;
+  Line_program.upload gl ~width:l.width view points;
+  Gl.check gl "uploading overlay points"
+
+let set_batches l b = l.batches <- b
+
+let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
+  let calls = ref 0 and segments = ref 0 and used = ref false in
+  List.iter
+    (fun l ->
+      List.iter
+        (fun b ->
+          if b.count > 1 then begin
+            if not !used then begin
+              Line_program.use lp ~ppu ~w ~h;
+              Line_program.set_centre lp cx cy;
+              used := true
+            end;
+            Line_program.bind_points lp ~texture:l.texture ~width:l.width;
+            Line_program.draw lp ~first:b.first ~count:b.count ~colour:b.colour ~half_width:(b.width_px *. dpr /. 2.);
+            incr calls;
+            segments := !segments + b.count - 1
+          end)
+        l.batches)
+    t.layers;
+  (!calls, !segments)

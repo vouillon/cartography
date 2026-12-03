@@ -1,0 +1,53 @@
+(** The stroke program, shared by the M6a renderer, the chunked renderer and the
+    overlays: vertex pulling from a points texture (RG32F, [width] texels per row; break
+    points, {!Map_format.Map_pack.break}, separate polylines). A draw of [count] points
+    from [first] issues [6 (count - 1)] vertices with no attribute: vertex [k] reads the
+    endpoints of segment [first + k / 6] with [texelFetch] and becomes corner [k mod 6]
+    of a quad around it, in device pixels, half a width plus one pixel of margin on each
+    side and past each end; the fragment shader keeps the pixels within half a width of
+    the segment (a capsule), with one pixel of antialiasing. Consecutive capsules overlap
+    into round joins and caps. *)
+
+open Js_of_ocaml
+
+type t
+
+val create : Gl.ctx -> t
+
+val use : t -> ppu:float -> w:float -> h:float -> unit
+(** Makes it current (program, its empty vertex array, texture unit 0) for a drawing
+    buffer of [w] by [h] device pixels at [ppu] device pixels per Mercator metre. *)
+
+val bind_points : t -> texture:WebGL.texture Js.t -> width:int -> unit
+
+val set_centre : t -> float -> float -> unit
+(** The view centre in the coordinates of the bound points (float32 on the GPU: pass
+    small differences). *)
+
+val draw : ?butt:bool -> t -> first:int -> count:int -> colour:Map_format.Map_pack.colour -> half_width:float -> unit
+(** [half_width] in device pixels; [count >= 2]. With [~butt:true], the ends of the
+    polylines (next to a break point) are cut square at the end point instead of
+    rounded (joins stay round); every polyline must then be followed by a break point. *)
+
+val premultiplied : Map_format.Map_pack.colour -> float * float * float * float
+
+val set_colour : Gl.ctx -> [ `vec4 ] WebGL.uniformLocation Js.t -> Map_format.Map_pack.colour -> unit
+(** Premultiplied. *)
+
+(** {1 Points textures} *)
+
+val max_width : Gl.ctx -> int
+(** [min 4096 MAX_TEXTURE_SIZE]. *)
+
+val storage : Gl.ctx -> width:int -> capacity:int -> WebGL.texture Js.t
+(** An RG32F texture for [capacity] points, left bound. *)
+
+val upload : Gl.ctx -> width:int -> Typed_array.float32Array Js.t -> int -> unit
+(** [upload gl ~width view n]: the first [n] points of [view] (x, y interleaved) into the
+    bound texture, row by row from the same typed array (srcOffset: no copy). *)
+
+val texture : Gl.ctx -> width:int -> Map_format.Map_pack.float32s -> WebGL.texture Js.t
+(** A texture holding exactly these points. *)
+
+val texture_bytes : width:int -> points:int -> int
+(** GPU bytes of such a texture. *)

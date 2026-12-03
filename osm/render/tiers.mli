@@ -1,0 +1,132 @@
+(** Zoom tiers (M6b, design note §8.1): the map stored several times, each copy holding
+    what is drawn over a range of zooms, with geometry simplified to that range. Built by
+    engine queries into one feature table per tier, sorted by Hilbert key.
+
+    {b Contents.} Tier [t], drawn at zooms [\[min_zoom, max_zoom)], holds the features
+    of the classes visible somewhere in that range: a class is in the tier when its
+    smallest [min_zoom] (over its layers, {!Style}) is below [max_zoom]. The last tier
+    (from zoom 14) holds every class, with the geometry unchanged.
+
+    {b Simplification} of the other tiers, at the scale of [max_zoom] (the most detailed
+    zoom the tier is drawn at), where a pixel is [p = 2 pi R / 256 / 2{^ max_zoom}]
+    Mercator metres:
+    + every line and ring is simplified ({!Spatial_geom.Simplify}, Douglas-Peucker)
+      with a tolerance of [tolerance_px * p], on projected coordinates (longitude, and
+      Mercator [y] in the same units), so that the tolerance is the same in every
+      direction; the kept vertices keep their exact coordinates. Rings that would fold
+      to nothing or lose their area are dropped ([~small:Drop]), so no ring has fewer
+      than 3 vertices, and a polygon whose outer ring is dropped is dropped. With
+      [snap] (off by default), the kept vertices are then moved to a grid of the
+      tolerance and consecutive duplicates removed, as the old renderer did
+      ([surfaces.ml]): measured on Luxembourg, it removes 0.3% of the coarse tiers'
+      bytes, and the float32 chunks gain nothing from small integers;
+    + filled areas smaller than [min_area_px] square pixels are dropped (8, as the
+      old renderer's area threshold), except the pieces of the sea (geometry/sea, cut
+      on a grid: dropping the small pieces along the coast would leave holes); lines and outlines whose box is smaller than
+      [drop_px] pixels on both axes are dropped.
+    Simplification is per feature: two features sharing a boundary (adjacent landuse,
+    an administrative boundary and the next one) are simplified apart, and their
+    shared parts may drift apart by up to the tolerance (gaps and overlaps of at most
+    [tolerance_px] pixels at [max_zoom]).
+
+    {b Oversized features} (box wider or taller than [grid_px] pixels at the tier's
+    grid zoom) are shattered on a grid of cells of that size ({!Spatial_geom.Clip},
+    aligned on the origin of longitudes and latitudes, in 1e-7 degree units): each
+    non-empty cell gives one row ([piece] 1, 2, ... in cell order; 0 for a whole
+    feature). Pieces of a line meet exactly; pieces of a polygon share their cut
+    vertices. Rings of an area class without fill (administrative boundaries, drawn by
+    their outline) are cut as lines, so that the grid is never stroked. Classes with
+    both a fill and an outline (buildings) are never shattered.
+
+    {b Layering}: see {!Layering}; the bucket is a column. *)
+
+open Engine
+
+type tier = {
+  min_zoom : float;
+  max_zoom : float;  (** [infinity] for the last tier. *)
+  detail_zoom : float;  (** The zoom of the pixel size below: [max_zoom], or 16 for the last tier. *)
+  tolerance_px : float;  (** 0: no simplification. *)
+  drop_px : float;  (** Lines and outlines: 0, nothing dropped. *)
+  min_area_px : float;  (** Filled areas: in square pixels; 0, nothing dropped. *)
+  snap : bool;  (** Snap the simplified vertices to a grid of the tolerance. *)
+  grid_px : float;
+}
+
+val defaults : tier array
+(** [\[0, 7)], [\[7, 11)], [\[11, 14)], [\[14, inf)]; tolerance 0.5 pixel, drop below 1
+    pixel, except the last tier (neither); grid of 1024 pixels (at zoom 16 for the last
+    tier: 2.4 km). *)
+
+val pixel_m : float -> float
+(** Mercator metres per pixel at a zoom. *)
+
+val tolerance_m : tier -> float
+val grid_m : tier -> float
+
+val class_min_zoom : int -> float
+(** The smallest [min_zoom] of the layers of a class. *)
+
+val in_tier : tier -> int -> bool
+
+(** The tier tables: one row per feature or piece. *)
+module Feature : sig
+  val def : Table.def
+  val cls : int E.t
+  val bucket : int E.t
+  val osm_type : string E.t  (** ["way"], ["relation"], or ["sea"] (geometry/sea). *)
+
+  val osm_id : int E.t
+  val piece : int E.t  (** 0: the whole feature; 1, 2, ...: pieces of a shattered one. *)
+
+  val closed : bool E.t
+  (** The parts are rings (stored without closing vertex, grouped into polygons); else
+      open polylines. *)
+
+  val lons : int list E.t
+  val lats : int list E.t
+
+  val parts : int list E.t
+  (** Offsets of the parts (rings or polylines) into the vertices, with the final one. *)
+
+  val polygons : int list E.t
+  (** Of rings: offsets of the polygons into the parts, with the final one (as
+      {!Osm_geometry.Feature_tables.Polygons.polygons}); [[0]] for polylines. *)
+
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  val hilbert : int E.t
+end
+
+val sources : Build.tables -> Q.t list
+(** The classified features of every source table, in the schema of the tier tables
+    without [piece] (one query per table: polygons, lines, coastlines). A new source
+    table is one more element of this list. *)
+
+val classified : Build.tables -> Q.t
+(** The union of {!sources}. *)
+
+type stats = {
+  input : int;  (** Features of the tier's classes. *)
+  dropped : int;  (** Removed by simplification or as too small. *)
+  shattered : int;  (** Features cut into pieces. *)
+  rows : int;  (** Rows of the tier table. *)
+  vertices_in : int;
+  vertices_out : int;
+  class_vertices : int array;  (** Vertices kept, per class. *)
+}
+
+val build : Db.t -> Build.tables -> index:int -> tier -> Table.t * stats
+(** Builds the table [render/tier<index>] of a database, sorted by [hilbert], [osm_type],
+    [osm_id], [piece] (a total order: the table does not depend on the engine's memory
+    budget or domains), and returns it. *)
+
+type shape = bool * int array * int array * int array * int array
+(** [closed], [lons], [lats], [parts], [polygons], as the columns of {!Feature}. *)
+
+val transform : tier -> cls:int -> shape -> shape list * bool
+(** [transform tier ~cls shape]: the row function of {!build}, for tests: the shapes
+    one feature becomes (none if dropped; one, unchanged, for the last tier when not
+    shattered), and whether it was shattered. *)

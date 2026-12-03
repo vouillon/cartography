@@ -3,7 +3,22 @@
 
 (test
  (name test_render)
+ (modules test_render)
  (libraries engine osm_base osm_geometry osm_render map_format)
+ (deps
+  (glob_files %{project_root}/data/monaco-latest.osm.pbf)
+  (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
+ (action
+  (run
+   %{test}
+   %{project_root}/data/monaco-latest.osm.pbf
+   %{project_root}/data/liechtenstein-latest.osm.pbf)))
+
+; M6b chunked maps: formats, client policies, tiers and chunks on the data files.
+(test
+ (name test_chunks)
+ (modules test_chunks)
+ (libraries engine osm_base osm_pbf osm_geometry osm_render spatial_geom map_format)
  (deps
   (glob_files %{project_root}/data/monaco-latest.osm.pbf)
   (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))

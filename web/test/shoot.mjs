@@ -43,9 +43,13 @@ async function shoot(cdp, shot) {
   const { sessionId, state, errors } = page;
   const result = { name: shot.name, query: shot.query, load_ms: page.load_ms, state, errors };
   if (state === 'ready') {
-    result.stats = await evaluate(cdp, sessionId, '__map.stats()');
+    // A chunked map: wait until the chunks of the view are loaded.
+    result.settled = await evaluate(cdp, sessionId, 'window.__map.settled ? __map.settled(60000) : null');
+    // pixelStats() draws a frame first, so that stats() describes a frame with every chunk in.
     result.pixels = await evaluate(cdp, sessionId, '__map.pixelStats()');
-    result.zero_copy = await evaluate(cdp, sessionId, '__map.zeroCopy');
+    result.stats = await evaluate(cdp, sessionId, '__map.stats()');
+    result.zero_copy = await evaluate(cdp, sessionId, 'typeof __map.zeroCopy === "function" ? __map.zeroCopy() : __map.zeroCopy');
+    result.renderer = await evaluate(cdp, sessionId, '__map.renderer');
     result.gl_errors = await evaluate(cdp, sessionId, '__map.errors()');
     result.points = await evaluate(
       cdp,

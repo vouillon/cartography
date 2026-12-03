@@ -51,7 +51,13 @@ let run_cch binary graph =
 
 let frame_of db map =
   match map with
-  | Some file -> (Map_pack.read ~indices:false (Map_format.Container.source_of_string (read_file file))).frame
+  | Some file ->
+      (* A map pack (M6a) or the manifest of a chunked map (M6b). *)
+      let bytes = read_file file in
+      let src = Map_format.Container.source_of_string bytes in
+      if String.length bytes >= 8 && String.sub bytes 0 8 = Map_format.Map_manifest.magic then
+        (Map_format.Map_manifest.read src).frame
+      else (Map_pack.read ~indices:false src).frame
   | None -> (
       let open Osm_render in
       match Build.extent (Build.tables_of_db db) with
@@ -92,7 +98,7 @@ let routing_pack_cmd =
       & opt (some string) None
       & info [ "map" ] ~docv:"FILE.pack"
           ~doc:
-            "Take the frame from this map pack (default: compute it from the geometry tables, as \
+            "Take the frame from this map pack or chunked map manifest (default: compute it from the geometry tables, as \
              render-pack does).")
   in
   let cch =

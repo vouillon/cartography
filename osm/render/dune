@@ -1,4 +1,5 @@
-; M6a: the map pack of an extract, built from the feature tables by engine queries.
+; M6a: the map pack of an extract; M6b: zoom tiers and chunked maps. Built from the
+; feature tables by engine queries.
 (library
  (name osm_render)
- (libraries engine osm_geometry spatial_geom map_format))
+ (libraries engine osm_geometry spatial spatial_geom map_format))

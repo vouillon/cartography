@@ -3,25 +3,27 @@ open Bigarray
 type int32s = (int32, int32_elt, c_layout) Array1.t
 type float32s = (float, float32_elt, c_layout) Array1.t
 type float64s = (float, float64_elt, c_layout) Array1.t
+type uint16s = (int, int16_unsigned_elt, c_layout) Array1.t
 
 exception Format_error of string
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Format_error s)) fmt
 
-type dtype = U8 | U32 | I32 | F32 | F64
+type dtype = U8 | U16 | U32 | I32 | F32 | F64
 
-let dtype_code = function U8 -> 1 | U32 -> 4 | I32 -> 5 | F32 -> 6 | F64 -> 7
+let dtype_code = function U8 -> 1 | U16 -> 2 | U32 -> 4 | I32 -> 5 | F32 -> 6 | F64 -> 7
 
 let dtype_of_code = function
   | 1 -> Some U8
+  | 2 -> Some U16
   | 4 -> Some U32
   | 5 -> Some I32
   | 6 -> Some F32
   | 7 -> Some F64
   | _ -> None
 
-let dtype_size = function U8 -> 1 | U32 | I32 | F32 -> 4 | F64 -> 8
-let dtype_name = function U8 -> "u8" | U32 -> "u32" | I32 -> "i32" | F32 -> "f32" | F64 -> "f64"
+let dtype_size = function U8 -> 1 | U16 -> 2 | U32 | I32 | F32 -> 4 | F64 -> 8
+let dtype_name = function U8 -> "u8" | U16 -> "u16" | U32 -> "u32" | I32 -> "i32" | F32 -> "f32" | F64 -> "f64"
 
 let header_len = 32
 let entry_len = 48
@@ -32,6 +34,7 @@ let align x = (x + 63) / 64 * 64
 
 type payload =
   | Bytes of string
+  | U16 of uint16s
   | U32 of int32s
   | I32 of int32s
   | F32 of float32s
@@ -39,6 +42,7 @@ type payload =
 
 let payload_info = function
   | Bytes s -> (U8, String.length s)
+  | U16 a -> (U16, Array1.dim a)
   | U32 a -> (U32, Array1.dim a)
   | I32 a -> (I32, Array1.dim a)
   | F32 a -> (F32, Array1.dim a)
@@ -46,6 +50,10 @@ let payload_info = function
 
 let blit_payload b off = function
   | Bytes s -> Bytes.blit_string s 0 b off (String.length s)
+  | U16 a ->
+      for i = 0 to Array1.dim a - 1 do
+        Bytes.set_uint16_le b (off + (2 * i)) (Array1.unsafe_get a i)
+      done
   | U32 a | I32 a ->
       for i = 0 to Array1.dim a - 1 do
         Bytes.set_int32_le b (off + (4 * i)) (Array1.unsafe_get a i)
@@ -100,6 +108,7 @@ let to_bytes ~magic ~version sections =
 type source = {
   length : int;
   sub_string : pos:int -> len:int -> string;
+  uint16s : pos:int -> len:int -> uint16s;
   int32s : pos:int -> len:int -> int32s;
   float32s : pos:int -> len:int -> float32s;
   float64s : pos:int -> len:int -> float64s;
@@ -116,6 +125,14 @@ let source_of_string s =
       (fun ~pos ~len ->
         check pos len 1;
         String.sub s pos len);
+    uint16s =
+      (fun ~pos ~len ->
+        check pos len 2;
+        let a = Array1.create int16_unsigned c_layout len in
+        for i = 0 to len - 1 do
+          Array1.unsafe_set a i (String.get_uint16_le s (pos + (2 * i)))
+        done;
+        a);
     int32s =
       (fun ~pos ~len ->
         check pos len 4;
@@ -191,6 +208,10 @@ let bytes t name =
   let e = get t name U8 in
   t.src.sub_string ~pos:e.offset ~len:e.count
 
+let u16s t name =
+  let e = get t name U16 in
+  t.src.uint16s ~pos:e.offset ~len:e.count
+
 let u32s t name =
   let e = get t name U32 in
   t.src.int32s ~pos:e.offset ~len:e.count
@@ -206,6 +227,36 @@ let f32s t name =
 let f64s t name =
   let e = get t name F64 in
   t.src.float64s ~pos:e.offset ~len:e.count
+
+let sub_source src ~pos ~len =
+  if pos < 0 || len < 0 || pos + len > src.length || pos mod 64 <> 0 then
+    fail "sub-source %d+%d out of the source (%d bytes) or not aligned on 64" pos len src.length;
+  let inside p l size =
+    if p < 0 || l < 0 || p + (l * size) > len then fail "range %d+%d*%d out of the sub-source (%d bytes)" p l size len
+  in
+  {
+    length = len;
+    sub_string =
+      (fun ~pos:p ~len:l ->
+        inside p l 1;
+        src.sub_string ~pos:(pos + p) ~len:l);
+    uint16s =
+      (fun ~pos:p ~len:l ->
+        inside p l 2;
+        src.uint16s ~pos:(pos + p) ~len:l);
+    int32s =
+      (fun ~pos:p ~len:l ->
+        inside p l 4;
+        src.int32s ~pos:(pos + p) ~len:l);
+    float32s =
+      (fun ~pos:p ~len:l ->
+        inside p l 4;
+        src.float32s ~pos:(pos + p) ~len:l);
+    float64s =
+      (fun ~pos:p ~len:l ->
+        inside p l 8;
+        src.float64s ~pos:(pos + p) ~len:l);
+  }
 
 let to_u32 x =
   match Int32.unsigned_to_int x with

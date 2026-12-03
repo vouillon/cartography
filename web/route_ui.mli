@@ -11,7 +11,7 @@ open Js_of_ocaml
 
 type t
 
-val create : Renderer.t -> Routing.t -> profile:int -> t
+val create : Overlay.t -> Routing.t -> profile:int -> t
 (** Customises the profile's metric now; the others when first selected. *)
 
 val routing : t -> Routing.t

@@ -10,7 +10,7 @@ OUT=web/screenshots
 mkdir -p "$OUT"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-shots-XXXXXX")
 PORT=${PORT:-8766}
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$BUILD/default/web" > "$WORK/http.log" 2>&1 &
+python3 web/serve.py "$BUILD/default/web" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1

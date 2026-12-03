@@ -41,5 +41,5 @@ val has_stroke : int -> bool
 (** The class has a stroke layer: for an area class, its rings are also stored as lines. *)
 
 val background : Map_pack.colour
-(** The colour of land where nothing is drawn: neutral, since sea polygons are not built
-    yet (the sea is the background too, only the coastline line separates it). *)
+(** The colour of land where nothing is drawn: neutral. The sea is drawn by the class
+    ["sea"] (the pieces of geometry/sea), when the database was assembled with them. *)

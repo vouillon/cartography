@@ -16,6 +16,10 @@ let of_array_buffer (buf : Typed_array.arrayBuffer Js.t) : Map_format.Container.
       (fun ~pos ~len ->
         check pos len 1;
         Typed_array.String.of_uint8Array (new%js Typed_array.uint8Array_inBuffer buf pos len));
+    uint16s =
+      (fun ~pos ~len ->
+        check pos len 2;
+        array1 (new%js Typed_array.uint16Array_inBuffer buf pos len));
     int32s =
       (fun ~pos ~len ->
         check pos len 4;

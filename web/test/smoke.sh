@@ -1,5 +1,6 @@
 #!/bin/sh
-# Headless smoke test of the viewer: for each pack of web/data/ (monaco, liechtenstein),
+# Headless smoke test of the viewer: for each pack of web/data/ (monaco, liechtenstein)
+# and each chunked map (monaco, liechtenstein, luxembourg: the chunks of the view loaded),
 # loads the page in headless Chrome (software GL), waits for the first frame, and checks:
 # no console or WebGL error, a non-blank canvas (pixel statistics), zero-copy section
 # views, and that dragging and wheel-zooming (real input events) keep the point under the
@@ -16,7 +17,7 @@ dune build --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-smoke-XXXXXX")
 PORT=${PORT:-8765}
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SITE" > "$WORK/http.log" 2>&1 &
+python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
@@ -28,6 +29,12 @@ for name in ['monaco', 'liechtenstein']:
     if os.path.exists(f'{site}/data/{name}.pack'):
         shots.append({'name': name, 'query': f'pack=data/{name}.pack', 'width': 800, 'height': 600, 'bench': 5,
                       'interact': True})
+for name in ['monaco', 'liechtenstein', 'luxembourg']:
+    if os.path.exists(f'{site}/data/{name}.map'):
+        shots.append({'name': f'{name}-map', 'query': f'map=data/{name}.map&routing=0', 'width': 800, 'height': 600, 'bench': 5,
+                      'interact': True})
+if os.path.exists(f'{site}/data/monaco.map'):
+    shots.append({'name': 'monaco-map-js', 'query': 'map=data/monaco.map&routing=0&target=js', 'width': 800, 'height': 600})
 if os.path.exists(f'{site}/data/monaco.pack'):
     shots.append({'name': 'monaco-dpr2', 'query': 'pack=data/monaco.pack', 'width': 800, 'height': 600, 'dpr': 2,
                   'resize': [640, 480]})

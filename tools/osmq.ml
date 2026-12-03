@@ -263,10 +263,17 @@ let routing_graph_cmd =
 
 (* ---- assemble ---- *)
 
-let assemble dir explain row_group_size =
+let assemble dir explain row_group_size pbf =
   guard (fun () ->
       let open Osm_geometry in
       let db = Db.open_ dir in
+      let extract =
+        Option.bind pbf (fun file ->
+            Option.map
+              (fun (b : Osm_pbf.Header.bbox) ->
+                Coast.extract_of_header ~left:b.left ~bottom:b.bottom ~right:b.right ~top:b.top)
+              (Osm_pbf.Reader.with_file file (fun r -> (Osm_pbf.Reader.header r).bbox)))
+      in
       let base = Assemble.base_of_db db in
       let total = ref 0. in
       let stage name f =
@@ -279,7 +286,7 @@ let assemble dir explain row_group_size =
         t
       in
       Printf.printf "assembling the geometry of %s\n" dir;
-      let r = Assemble.run ~stage (Assemble.in_db ?row_group_size db) base in
+      let r = Assemble.run ~stage ?extract (Assemble.in_db ?row_group_size db) base in
       Printf.printf "  total       %6.2f s CPU\n" !total;
       let count q = List.length (Q.to_rows q) in
       let count_true t c = count (Q.scan t |> Q.filter c) in
@@ -295,8 +302,21 @@ let assemble dir explain row_group_size =
         (count_true r.areas E.(list_length Feature_tables.Areas.polygons = int 1));
       Printf.printf "absorbed member ways: %d; incomplete lines: %d\n" (Table.length r.absorbed)
         (count_true r.lines E.(not Feature_tables.Lines.complete));
-      Printf.printf "coastlines: %d ways (sea polygons pending: prebuilt land polygons not imported)\n"
-        (Table.length r.coastlines);
+      Printf.printf "coastlines: %d ways\n" (Table.length r.coastlines);
+      Q.scan r.sea_assembly
+      |> Q.iter_rows (fun row ->
+          let module S = Feature_tables.Sea_assembly in
+          let get e = Row.get row e in
+          Printf.printf
+            "sea: %d pieces (grid), %d polygons before the split; %d chains (%d closed, %d rings \
+             inside, %d outside), %d border crossings, %d dangling ends, %d walk rings, %d \
+             islands, %d lakes, background %s; diagnostics [%s]\n"
+            (Table.length r.sea)
+            (List.length (get S.polygons) - 1)
+            (get S.chains) (get S.closed_chains) (get S.inner_rings) (get S.outside_chains)
+            (get S.crossings) (get S.dangling) (get S.walk_rings) (get S.islands) (get S.lakes)
+            (get S.background) (get S.diagnostics);
+          List.iter (Printf.printf "  %s\n") (get S.messages));
       if explain then
         List.iter
           (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
@@ -326,12 +346,23 @@ let assemble_cmd =
       & info [ "row-group-size" ] ~docv:"N"
           ~doc:"Rows per row group of the feature tables (default 65536).")
   in
+  let pbf =
+    Arg.(
+      value
+      & opt (some file) None
+      & info [ "pbf" ] ~docv:"FILE.osm.pbf"
+          ~doc:
+            "The PBF file the database was loaded from: its header's bounding box is the \
+             rectangle of the sea polygons (geometry/sea). Without it, no sea is built.")
+  in
   Cmd.v
     (Cmd.info "assemble"
        ~doc:
          "Assemble the geometry from the base tables into geometry/points, geometry/lines, \
-          geometry/polygons, geometry/coastlines (and intermediate stages under geometry/).")
-    Term.(const (fun () -> assemble) $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size)
+          geometry/polygons, geometry/coastlines, geometry/sea (and intermediate stages under \
+          geometry/).")
+    Term.(
+      const (fun () -> assemble) $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf)
 
 (* ---- render-pack ---- *)
 
@@ -382,4 +413,4 @@ let render_pack_cmd =
 
 let () =
   let info = Cmd.info "osmq" ~version ~doc:"Columnar OSM engine command line." in
-  exit (Cmd.eval' (Cmd.group info ([ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd; render_pack_cmd ] @ Index_cmd.cmds @ Routing_pack_cmd.cmds)))
+  exit (Cmd.eval' (Cmd.group info ([ version_cmd; load_cmd; tables_cmd; show_cmd; routing_graph_cmd; assemble_cmd; render_pack_cmd ] @ Index_cmd.cmds @ Routing_pack_cmd.cmds @ Render_chunks_cmd.cmds)))

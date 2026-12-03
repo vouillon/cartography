@@ -4,6 +4,7 @@
 //
 // PLAN.json: { "base": "http://127.0.0.1:8768/", "tmp": "dir", "cch": "routing-rs/target/release/cch",
 //   "data": "web/data", "out": "web/screenshots" or null, "targets": ["wasm", "js"],
+//   "map": "map" (the chunked map NAME.map, default) or "pack" (the M6a pack NAME.pack),
 //   "gl": ["gpu", "swiftshader"], "random": 10000,
 //   "regions": [ { "name": "monaco", "view": [lon, lat, zoom], "width": 800, "height": 600,
 //                  "box": [lon0, lat0, lon1, lat1],
@@ -120,15 +121,18 @@ async function routePixels(cdp, s, poly, width, height, ends) {
 
 async function region(cdp, r, target) {
   const pack = join(plan.data, `${r.name}.routing`);
-  const query = `pack=data/${r.name}.pack&routing=data/${r.name}.routing&view=${r.view.join(',')}` + (target === 'js' ? '&target=js' : '');
+  // The map: the chunked map (M6b, map=NAME.map) or the M6a pack (pack=NAME.pack).
+  const map = plan.map === 'pack' ? `pack=data/${r.name}.pack` : `map=data/${r.name}.map`;
+  const query = `${map}&routing=data/${r.name}.routing&view=${r.view.join(',')}` + (target === 'js' ? '&target=js' : '');
   const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
   const s = page.sessionId;
-  report.push(`${r.name} (${target}): ${page.state} in ${page.load_ms} ms`);
+  report.push(`${r.name} (${target}, ${plan.map === 'pack' ? 'M6a pack' : 'chunked map'}): ${page.state} in ${page.load_ms} ms`);
   if (page.state !== 'ready') {
     fail(`${r.name} ${target}: page not ready: ${page.state}`);
     await page.detach();
     return;
   }
+  if (plan.map !== 'pack' && !(await evaluate(cdp, s, '__map.settled(120000)'))) fail(`${r.name} ${target}: chunks not settled`);
   if (!(await evaluate(cdp, s, '__map.routing'))) fail(`${r.name} ${target}: routing not enabled`);
   note(await evaluate(cdp, s, '__map.routingInfo'));
   if ((await evaluate(cdp, s, '__map.routeState()')).zeroCopy !== true) fail(`${r.name} ${target}: the runtime copied sections of the pack`);

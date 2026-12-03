@@ -1,0 +1,85 @@
+(** Which chunks of a chunked map to fetch, keep and draw, for the current view.
+
+    {b Selection.} The tier is chosen from the zoom with hysteresis
+    ({!Map_format.Chunk_policy.choose_tier}); the chunks of that tier whose box meets the
+    view (widened by a margin) are found by walking the manifest's tree
+    ({!Map_format.Map_manifest.search}). The visible chunks of tier 0 (the coarsest, a
+    few small chunks) are always wanted too: they are the fallback that keeps frames from
+    going blank.
+
+    {b Fetching.} Missing chunks are requested by HTTP range on the data file, adjacent
+    ones coalesced into one request ({!Map_format.Chunk_policy.coalesce}, gaps up to
+    [max_gap] bytes, requests up to 1 MB), tier 0 first then nearest to the view centre,
+    at most [max_in_flight] at a time. A request none of whose chunks is still wanted
+    is aborted ([AbortController]). An answer of 200 (a server ignoring ranges) is
+    handled too (the chunks are then found at their offset in the whole file).
+
+    {b Upload.} Each chunk of an answer is read in place ({!Map_format.Map_chunk.read} on
+    a sub-source of the response's [ArrayBuffer], no copy) and uploaded
+    ({!Chunk_renderer.upload}); the buffer is then dropped.
+
+    {b Cache.} Uploaded chunks are kept in an LRU bounded by [limit] bytes (GPU bytes,
+    {!Chunk_renderer.bytes}); evicted chunks have their GPU resources freed. Wanted and
+    drawn chunks are never evicted (so the cache can exceed its limit only when one view
+    needs more).
+
+    {b Drawing} ({!passes}): the chunks of the current tier when all its visible ones are
+    loaded; otherwise first the tier nearest to it whose visible chunks are all loaded
+    (tier 0 at worst, once loaded), then the loaded chunks of the current tier on top. *)
+
+open Js_of_ocaml
+
+type t
+
+type stats = {
+  tier : int;
+  visible : int;  (** Chunks of the tier in the view. *)
+  loaded : int;  (** Chunks on the GPU. *)
+  in_flight : int;  (** Chunks being fetched. *)
+  cached_bytes : int;
+  limit_bytes : int;
+  fetched_bytes : float;
+  requests : int;
+  aborted : int;  (** Requests cancelled. *)
+  uploads : int;
+  upload_ms : float;  (** Main-thread time to read and upload the chunks, in all. *)
+  upload_max_ms : float;
+  complete : bool;  (** All visible chunks of the tier are drawn (no fallback). *)
+  fallback : int;  (** The tier drawn underneath, or -1. *)
+  drawn_chunks : int;
+  zero_copy : bool;  (** The last chunk read was a view of its response's buffer. *)
+}
+
+val create :
+  ?limit:int ->
+  ?max_in_flight:int ->
+  ?max_gap:int ->
+  ?margin:float ->
+  ?hysteresis:float ->
+  Chunk_renderer.t ->
+  Map_format.Map_manifest.t ->
+  data_url:string ->
+  on_change:(unit -> unit) ->
+  t
+(** [limit] in bytes (default 96 MB), [max_in_flight] 6, [max_gap] 32 kB, [margin] 0.1
+    (of the view's size, on each side), [hysteresis] 0.3 zoom levels. [on_change] is
+    called when chunks arrive (to redraw). *)
+
+val update : t -> Camera.t -> unit
+(** Selects, cancels, requests and evicts for the camera's view. *)
+
+val passes : t -> Chunk_renderer.chunk list list
+(** What to draw, for the view of the last {!update}. *)
+
+val stats : t -> stats
+val settled : t -> bool
+(** Nothing in flight and the current tier complete. *)
+
+val set_tier : t -> int option -> unit
+(** Forces a tier ([None]: by zoom). *)
+
+val set_limit : t -> int -> unit
+val manifest : t -> Map_format.Map_manifest.t
+val log : t -> Js.Unsafe.any
+(** Requests made: [[first, last, chunks, status]] (status: 0 in flight, 1 done, 2
+    aborted, 3 failed). *)

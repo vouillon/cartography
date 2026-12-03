@@ -10,12 +10,12 @@ let report msg =
 
 let errors () = List.rev !recorded
 
-let create ?(msaa = true) canvas =
+let create ?(msaa = true) ?(stencil = false) canvas =
   let attrs = WebGL.defaultContextAttributes in
   attrs##.antialias := Js.bool msaa;
   attrs##.alpha := Js._false;
   attrs##.depth := Js._false;
-  attrs##.stencil := Js._false;
+  attrs##.stencil := Js.bool stencil;
   attrs##.premultipliedAlpha := Js._true;
   match Js.Opt.to_option (WebGL2.getContextWithAttributes canvas attrs) with
   | Some gl -> gl
@@ -62,3 +62,10 @@ let static_buffer (gl : ctx) target data =
   gl##bindBuffer target b;
   gl##bufferData target data gl##._STATIC_DRAW_;
   b
+
+let renderer_name (gl : ctx) =
+  match Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_debug_renderer_info")) with
+  | Some ext ->
+      let code : int = Js.Unsafe.get ext (Js.string "UNMASKED_RENDERER_WEBGL") in
+      Js.to_string (Js.Unsafe.meth_call gl "getParameter" [| Js.Unsafe.inject code |])
+  | None -> Js.to_string (Js.Unsafe.meth_call gl "getParameter" [| Js.Unsafe.inject gl##._RENDERER |])

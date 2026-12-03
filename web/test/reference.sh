@@ -1,7 +1,8 @@
 #!/bin/sh
 # Geometry check of the viewer against an independent rasterisation (reference.py) at
-# three fixed views of Monaco, with thresholds. Needs the database the pack was built
-# from (osmq load + assemble) and web/data/monaco.pack.
+# three fixed views of Monaco, with thresholds, for the M6a pack and for the chunked map
+# (M6b, tier 3). Needs the database they were built from (osmq load + assemble) and
+# web/data/monaco.pack, web/data/monaco.map.
 #
 #   web/test/reference.sh /tmp/monaco.db
 set -e
@@ -13,7 +14,7 @@ dune build --build-dir "$BUILD" ./tools/osmq.exe @web/site
 OSMQ=$PWD/$BUILD/default/tools/osmq.exe
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-reference-XXXXXX")
 PORT=${PORT:-8767}
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$BUILD/default/web" > "$WORK/http.log" 2>&1 &
+python3 web/serve.py "$BUILD/default/web" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
@@ -22,10 +23,11 @@ python3 - "$WORK" "$PORT" $VIEWS <<'PY'
 import json, sys
 work, port, views = sys.argv[1], sys.argv[2], [v.split(':') for v in sys.argv[3:]]
 shots = []
-for name, lon, lat, zoom in views:
+for kind, source in [('pack', 'pack=data/monaco.pack'), ('map', 'map=data/monaco.map&layering=0')]:
+  for name, lon, lat, zoom in views:
     lon, lat = float(lon), float(lat)
     pts = [[lon + dx, lat + dy] for dx in (-0.003, 0, 0.003) for dy in (-0.002, 0, 0.002)]
-    shots.append({'name': name, 'query': f'pack=data/monaco.pack&hud=0&view={lon},{lat},{zoom}',
+    shots.append({'name': f'{kind}-{name}', 'query': f'{source}&routing=0&hud=0&view={lon},{lat},{zoom}',
                   'width': 800, 'height': 600, 'points': pts})
 json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots},
           open(f'{work}/plan.json', 'w'))
@@ -41,7 +43,8 @@ work, osmq, db, views = sys.argv[1], sys.argv[2], sys.argv[3], [v.split(':') for
 out = json.load(open(f'{work}/out.json'))
 plan = json.load(open(f'{work}/plan.json'))
 failed = 0
-for (name, lon, lat, zoom), shot, r in zip(views, plan['shots'], out['results']):
+for (name, lon, lat, zoom), shot, r in zip(views + views, plan['shots'], out['results']):
+    name = shot['name']
     json.dump({'lonlat': shot['points'], 'projected': r['points']}, open(f'{work}/{name}.points.json', 'w'))
     ref = json.loads(subprocess.run(['python3', '-I', 'web/test/reference.py', osmq, db, r['file'], lon, lat, zoom,
                                      f'{work}/{name}.points.json'], check=True, capture_output=True, text=True).stdout)

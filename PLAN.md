@@ -16,7 +16,8 @@ This plan says what to build, in what order, how each step is checked, and where
 | M5 spatial index | Done: packed Hilbert R-tree, size tiers, bbox, nearest and point-in-polygon queries equal to brute force. Finding: query cost is row-group decoding, so spatially queried tables need small row groups or leaf-aligned decode units (M6b). |
 | M6a first pixels | Done: Monaco and Liechtenstein in the browser through a WebGL2 renderer in OCaml (wasm_of_ocaml), one pack file, no labels. |
 | M4 engine performance | Done: typed batch evaluation, radix sort, order-preserving lookup join, memory budget with spill, domain pool, unsorted PBF input. Pipelines cost 3 to 6 times fewer instructions and give byte-identical tables under tiny budgets and several domains. Not run: Île-de-France under 2 GB (Luxembourg under 64 MB stood in). Open: group_by, UDF aggregates and joins are single-domain; the budget does not bound lookup indexes or mapped pages. |
-| M6b scalable map delivery | Next |
+| M6b scalable map delivery | Done, pending commit: four zoom tiers, range-fetched chunks with a manifest, bounded cache, sea polygons, bridge layering. Fill path undecided (M6c). |
+| M6c fill path decision on a phone | Planned |
 | M8 to M11 | Not started |
 
 Resolved API point: `Q.repeat_boundary` of the second sketch in §4.1 was not needed. `Q.window` with `Win.lead` turns node rows into hops, `Win.running_count` numbers the pieces, and a plain `group_by` builds the edges (see `osm/routing/extract.ml`).
@@ -295,6 +296,20 @@ Exit: Monaco on screen, recognisable.
 - Chunk geometry laid out for vertex pulling: raw points, per-feature offsets and a style index, usable through instancing in WebGL2 and through storage buffers in WebGPU.
 
 Exit: pan and zoom Île-de-France at 60 fps on this laptop, frame times recorded. Screenshot regression tests on fixed views.
+
+### M6c. Fill path decision, measured on a phone (medium)
+
+M6b measured stencil-then-cover against build-time triangulation on a laptop GPU only (triangulation 1.1 to 1.8 times faster, stencil 22% smaller). The decision waits for a phone, and for a third candidate that removes the byte cost of indices.
+
+- **Compact triangulation codec**, ported from `~/mountains/Corine/clc_codec.ml` (same author). A triangulation of a polygon with no interior vertex is a binary tree hanging from a boundary edge. Its preorder, with two bits per triangle (has a left child, has a right child), gives every apex, so no index is stored. Holes are handled by cutting the component along one interior edge per extra ring, which is what earcut's bridges already do. Encoder at build time in OCaml. Decoder at chunk load: a linear stack walk producing the index buffer, first in OCaml to measure, in Rust wasm if it shows up.
+  - Expected: indices go from 6 bytes per triangle (19.6 MB of Luxembourg's 79.5 MB full tier) to a quarter of a byte.
+  - The same codec stores boundaries shared between neighbouring features once, as arcs. Measure how often OSM polygons share boundaries point for point (landuse often does) before porting that part. If the rate is high, simplifying arcs instead of rings would also remove the cracks between simplified neighbours.
+- **Benchmark mode in the page**: a scripted pan and zoom path per extract, reporting frame-time percentiles from `requestAnimationFrame` timestamps, dropped frames, time to settled, per-chunk decode and upload times, bytes fetched and GPU bytes. GPU timer queries are used when the device has them.
+- **Phone harness**, following `~/mountains/PERFORMANCE.md`: Pixel 8a (Mali-G715), Chrome driven over CDP through `adb forward` to `chrome_devtools_remote`, the local server reached through `adb reverse`. `web/test/cdp.mjs` learns to attach to an existing browser instead of launching one. Keep the phone awake and check Chrome is in the foreground and the thermal status before each run. Release builds only.
+- **Variants compared**: triangles with shipped indices, triangles with the two-bit codec, stencil with a fan buffer, stencil with multi-draw. Views: Luxembourg country, region, city and street, Paris city and street, at the native device pixel ratio and at 1.
+- **Decision rule**: pick the variant with the best p95 frame time during the pan on the phone, unless two are within noise, in which case the smaller download wins. Remove the losing paths from the renderer and the chunk format.
+
+Exit: a table of the four variants on the phone and on the laptop, and one fill path left in the code.
 
 ### M7. Routing (large)
 
