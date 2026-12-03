@@ -200,6 +200,63 @@ let add_block w (b : Block.t) =
 
 exception Unsorted of string
 
+(* ---- The header ---- *)
+
+let write_header db (h : Osm_pbf.Header.t) =
+  let module H = Header in
+  let bbox f = Table.values_opt f in
+  let b g = [ Option.map g h.bbox ] in
+  let w = Db.Writer.create db H.path H.def in
+  (try
+     Db.Writer.add w
+       [
+         bbox H.left (b (fun b -> b.left));
+         bbox H.bottom (b (fun b -> b.bottom));
+         bbox H.right (b (fun b -> b.right));
+         bbox H.top (b (fun b -> b.top));
+         Table.values_opt H.source [ h.source ];
+         Table.values_opt H.writing_program [ h.writing_program ];
+         Table.values_opt H.replication_timestamp [ h.replication_timestamp ];
+         Table.values_opt H.replication_sequence_number [ h.replication_sequence_number ];
+         Table.values_opt H.replication_base_url [ h.replication_base_url ];
+         Table.values H.required_features [ h.required_features ];
+         Table.values H.optional_features [ h.optional_features ];
+       ]
+   with e ->
+     Db.Writer.abort w;
+     raise e);
+  Db.Writer.commit w
+
+let header db =
+  if not (Db.mem db Header.path) then None
+  else
+    let module H = Header in
+        let result = ref None in
+        Q.scan (H.table db)
+        |> Q.limit 1
+        |> Q.iter_rows (fun r ->
+               let get e = Row.get_opt r e in
+               let bbox =
+                 match (get H.left, get H.right, get H.top, get H.bottom) with
+                 | Some left, Some right, Some top, Some bottom ->
+                     Some { Osm_pbf.Header.left; right; top; bottom }
+                 | _ -> None
+               in
+               result :=
+                 Some
+                   {
+                     Osm_pbf.Header.required_features =
+                       Option.value ~default:[] (get H.required_features);
+                     optional_features = Option.value ~default:[] (get H.optional_features);
+                     bbox;
+                     writing_program = get H.writing_program;
+                     source = get H.source;
+                     replication_timestamp = get H.replication_timestamp;
+                     replication_sequence_number = get H.replication_sequence_number;
+                     replication_base_url = get H.replication_base_url;
+                   });
+        !result
+
 let stats_of header blocks w =
   let rows (w : Db.Writer.t) = Db.Writer.rows w in
   {
@@ -278,10 +335,13 @@ let load_unsorted ?domains db file =
       | e ->
           List.iter Db.Writer.abort (all w);
           raise e);
+      write_header db header;
       stats_of header blocks w)
 
 let load ?domains db file =
   let w = create_writers db in
   match read_blocks ?domains ~check:true file w with
-  | header, blocks -> stats_of header blocks w
+  | header, blocks ->
+      write_header db header;
+      stats_of header blocks w
   | exception Unsorted _ -> load_unsorted ?domains db file

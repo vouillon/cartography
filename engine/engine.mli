@@ -36,15 +36,28 @@ exception Storage_error of string
 module Config : sig
   val set_memory_budget : int option -> unit
   (** The memory budget, in bytes (default [None]: no limit). It bounds what the pipeline
-      breakers running at the same time (sort buffers, join build sides) hold in memory:
-      beyond it, sorts write sorted runs to scratch files and merge them, merge joins read
-      their right input back from scratch files, and lookup joins whose right input does
-      not fit are partitioned by key range. Results do not depend on the budget. Outside
-      the budget: batches flowing through streaming operators (a few per operator), the
-      result of {!Q.to_table}, string dictionaries, and the index of a lookup join's
-      partition (12 to 16 bytes per row). Scratch files go to the [.tmp/] directory of
-      the database of the first stored table a query reads (the system temporary
-      directory for in-memory tables), and are removed when the query ends.
+      breakers running at the same time hold in memory: beyond it, sorts write sorted
+      runs to scratch files and merge them, merge joins read their right input back from
+      scratch files, and lookup joins whose right input does not fit together with its
+      index (16 bytes per row) are partitioned by key range, each partition (rows and
+      index) taking at most [budget / (2 * domains)], since as many are joined at once.
+      Results do not depend on the budget.
+
+      Also counted, but held whatever the budget (other operators then spill earlier):
+      the input batches a user-defined aggregate holds for a group spanning several
+      batches; the results of parallel tasks waiting to be pushed downstream (at most
+      [2 * domains] row groups of a parallel scan, [domains + 1] chunks of a parallel
+      [group_by] or [window], the sorted runs of a parallel in-memory sort); the result of
+      {!Q.to_table} while the query runs.
+
+      Not counted: batches flowing through streaming operators (a few per operator),
+      string dictionaries, OCaml values built by user functions, the output builders of
+      a [group_by] (up to 4,096 groups), dead column buffers not yet collected by the GC,
+      and resident pages of mapped tables (reclaimable: see {!Memory}).
+
+      Scratch files go to the [.tmp/] directory of the database of the first stored table
+      a query reads (the system temporary directory for in-memory tables), and are
+      removed when the query ends.
       @raise Invalid_argument if not positive. *)
 
   val memory_budget : unit -> int option
@@ -57,14 +70,65 @@ module Config : sig
   val parse_size : string -> int option
   (** ["512"], ["64k"], ["64M"], ["2G"] (powers of 1024). *)
 
-  (** On its first query, the engine sets the GC's [custom_major_ratio] to 200 (unless
-      [OCAMLRUNPARAM] sets [M]): column buffers are short-lived bigarrays, and with the
-      default ratio their memory makes the major GC run far more often than the OCaml
-      heap needs (measured: 14% fewer instructions, 30% fewer cycles, 14% more peak RSS
-      on the routing extraction of Luxembourg). *)
+  (** On its first query, the engine tunes the memory management of column buffers
+      (bigarrays, short-lived). Without a memory budget, it sets the GC's
+      [custom_major_ratio] to 200 (unless [OCAMLRUNPARAM] sets [M]): their memory then
+      makes the major GC run far less often (measured: 14% fewer instructions, 30% fewer
+      cycles, 14% more peak RSS on the routing extraction of Luxembourg). With a budget
+      set by then, memory comes first: the ratio stays at 44, and buffers of 16 kB or
+      more are allocated as mappings of their own (glibc's [M_MMAP_THRESHOLD], unless
+      [MALLOC_MMAP_THRESHOLD_] is set), returned to the system when freed: with the
+      default threshold, freed buffers fragment malloc's arenas, which kept 3.4 GB of
+      free memory in the process on the Île-de-France assembly. This costs CPU time
+      (Île-de-France assembly, [--memory 2G]: one domain, 2.0 GB of anonymous memory
+      and 197-215 s of CPU, against 2.2 GB and 157 s with the default threshold and 2.7 GB
+      and 139 s with neither setting; four domains, 2.2 GB against 2.55 GB): setting
+      [MALLOC_MMAP_THRESHOLD_=33554432] trades the memory back for the time. The ratio
+      matters too, mostly with several domains: on four, [OCAMLRUNPARAM=M=100] took the
+      routing extraction from 78 s to 67 s of CPU (anonymous memory 1.64 to 1.74 GB) and
+      left the assembly at 232 s (2.2 to 2.3 GB). *)
 
   val scratch_peak : unit -> int
   (** The largest peak of scratch files (bytes) of the queries run so far. *)
+
+  val set_parallel_chunk_rows : int -> unit
+  (** With several domains, a [group_by] or a [window] (with partition keys) runs on all
+      of them: its input, sorted by the keys, is cut at key boundaries into chunks of
+      about this many rows (default 65,536), aggregated by tasks, the results put back in
+      order. An in-memory sort of more than 4 times as many rows sorts parts on tasks and
+      merges them. Small values are for tests. *)
+end
+
+(** Memory of the process, split by kind (Linux: [/proc/self/status]).
+
+    - [anon]: anonymous resident memory: the OCaml heap, column buffers (bigarrays,
+      including dead ones not yet collected) and other malloc'd memory. This is what the
+      memory budget bounds, up to the consumers it does not see (see
+      {!Config.set_memory_budget}).
+    - [file]: resident pages of mapped files (stored tables are read through [mmap]):
+      clean and reclaimable by the kernel, outside the budget.
+    - [shmem]: resident shared memory (e.g. mapped files of a tmpfs such as [/tmp]).
+    - [heap]: the OCaml major heap (part of [anon]).
+    - [reserved]: bytes reserved in the budget by running queries. *)
+module Memory : sig
+  type usage = Engine_exec.Memstat.usage = {
+    anon : int;
+    file : int;
+    shmem : int;
+    heap : int;
+    reserved : int;
+  }
+
+  val current : unit -> usage
+
+  val track : unit -> unit
+  (** Starts sampling every 50 ms on a thread, so that {!peak} sees short peaks. *)
+
+  val peak : unit -> usage
+  (** The largest value of each field since {!reset_peak}. *)
+
+  val reset_peak : unit -> unit
+  val to_string : usage -> string
 end
 
 (** Logical types. *)
@@ -325,7 +389,14 @@ module Agg : sig
   val udf : string -> 'a Type.t -> Exprs.t -> (Group.t -> 'a Builder.t -> unit) -> 'a E.t
   (** [udf name result_type inputs f]: for each group, [f group out] reads the inputs of
       the group with {!Group.column} and adds exactly one value (possibly null) to [out].
-  *)
+
+      {b User functions must be domain-safe.} With [Config.set_domains n > 1], groups are
+      aggregated on several domains at once (as are the rows of {!E.func} and
+      {!Q.flat_map}): a function must not mutate state shared between calls (a counter, a
+      cache, a buffer reused across calls), unless it is an [Atomic] or protected by a
+      [Mutex], and must not depend on the order of calls. State built once before the
+      query runs and only read afterwards (a [Hashtbl] of rules filled at module
+      initialisation) is fine. Results are then the same on any number of domains. *)
 
   type record
   (** A multi-output aggregate: not a column type, it stands for several columns. *)
@@ -508,6 +579,7 @@ module Plan : sig
     | Window
     | Limit
     | Union
+    | Flat_map of string  (** A row function ({!Q.flat_map}, {!Q.unnest}), by name. *)
 
   val operator : t -> operator
 
@@ -523,7 +595,8 @@ module Plan : sig
   (** The output is sorted by these columns. *)
 
   val unique : t -> string list list
-  (** The output has no two rows equal on any of these keys. *)
+  (** The output has no two rows equal on any of these keys. The empty key means at most
+      one row (a {!Q.group_by} without keys). *)
 
   val sorted_by_positions : t -> int list
 
@@ -562,6 +635,15 @@ module Row : sig
 
   val get_opt : t -> 'a E.t -> 'a option
   val values : t -> Value.t list
+end
+
+(** The output rows of a row function ({!Q.flat_map}), for one input row. *)
+module Rows : sig
+  type t
+
+  val add : t -> (Record.t -> unit) -> unit
+  (** [add out (fun r -> Record.set r Out.c v; ...)] emits one output row, its outputs set
+      with {!Record.set} (outputs not set are null). *)
 end
 
 (** Queries. *)
@@ -649,6 +731,57 @@ module Q : sig
   val limit : int -> t -> t
   (** [limit n q]: the first [n] rows of [q], in its output order. Reading stops once they
       are produced. *)
+
+  val flat_map :
+    ?ordinal:string -> string -> Table.def -> Exprs.t -> (Row.t -> Rows.t -> unit) -> t -> t
+  (** [flat_map name outputs inputs f q]: a row function, giving zero or more rows per row
+      of [q]. For each row, [f row out] reads the inputs with {!Row.get} (an input is a
+      column reference, or an expression named with [as_]; only they can be read) and
+      emits rows with {!Rows.add}:
+      {[
+      module Piece = struct
+        let def = Table.define "piece"
+        let lons = Table.list def Type.int "lons"
+        let lats = Table.list def Type.int "lats"
+      end
+
+      Q.scan shapes
+      |> Q.flat_map ~ordinal:"piece" "split" Piece.def [ Shapes.lons; Shapes.lats ]
+           (fun row out ->
+             List.iter
+               (fun (xs, ys) -> Rows.add out (fun r -> Record.set r Piece.lons xs; Record.set r Piece.lats ys))
+               (split (Row.get row Shapes.lons) (Row.get row Shapes.lats)))
+      ]}
+      Output: the columns of [q], repeated on each row emitted from a row, then one column
+      per column of the declaration [outputs] (bound to it: [Piece.lons] refers to the
+      output, while [Shapes.lons] still refers to the input column), then with
+      [~ordinal:"name"] an [int] column numbering the rows emitted from one input row from
+      0. A row from which [f] emits nothing is left out. Columns not used above are not
+      carried (the function still runs on every row).
+
+      Rows come out in the order of [q], those from one row together and in the order
+      emitted. The planner knows the order of [q] still holds (followed by the ordinal
+      when no two rows of [q] agree on that order) and, with the ordinal, that each unique
+      key of [q] plus the ordinal is unique (so after a [group_by] without keys, the
+      ordinal alone).
+
+      The function may run on several domains at once, on different rows (see
+      {!Agg.udf}); it must not depend on the order of calls.
+      @raise Query_error
+        if an input is not a reference nor named, or two outputs (or the ordinal) have
+        the same name, or the ordinal's name is taken by a column of [q]. *)
+
+  val unnest : ?ordinal:string -> Exprs.t -> t -> t
+  (** [unnest [ l1; l2; ... ] q]: one row per element of the list columns [l1], [l2], ...
+      of each row of [q], taken in parallel: the [k]-th output row of an input row holds
+      the [k]-th element of each list (null for a list shorter than the longest one). The
+      list columns are replaced by columns of their element type, with the same names
+      (refer to them with [col ~ty "name"]); the other columns are repeated. A row whose
+      lists are all empty or null gives no row. [~ordinal] adds the position [k], as for
+      {!flat_map}, of which this is a special case:
+      {[
+      Q.scan ways |> Q.unnest ~ordinal:"seq" [ Ways.lons; Ways.lats ]   (* one row per vertex *)
+      ]} *)
 
   val union : t list -> t
   (** [union [ q1; q2; ... ]]: the rows of [q1], then those of [q2], ... (union all: no

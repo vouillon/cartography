@@ -13,23 +13,21 @@
     an extract is cut where the extract's polygon crosses it, usually strictly inside
     the box: these dangling ends are closed by the fallback of
     {!Spatial_geom.Coastline} (a straight segment to the nearest side), which may cover
-    a little land or sea outside the extract's polygon. The header bounding box is not
-    stored in the database (the base layer does not keep the header), so the caller
-    passes it; without it there is no sea (the assembly row says ["no-rectangle"]).
+    a little land or sea outside the extract's polygon. The loader keeps the header in
+    the table [base/header] ({!extract_of_db}); the caller passes the rectangle, and
+    without it there is no sea (the assembly row says ["no-rectangle"]).
 
     {1 Engine shape}
 
     The stitching is global: one aggregate over the whole coastlines table (a [group_by]
     with no key feeding {!Spatial_geom.Coastline.sea}), giving one row. The grid split
-    then makes one row per cell; the engine has no operator turning a row into several
-    (unnest, or a table-valued function), so {!pieces} reads the assembly row when the
-    query is built, splits it in OCaml and starts the query from an in-memory table of
-    the pieces. A planet-scale version would need that operator, and a stitching that
-    does not hold every coastline in one group: chains stitched by a recursive
-    self-join on endpoint nodes (or per-partition stitching then a merge of the open
-    chains, which are few), the walk done per grid cell from the cell's border
-    crossings, and a cell-to-cell flood fill for the cells without coastline (what
-    osmcoastline does with its land polygons over the planet). *)
+    then makes one row per cell: a row function ({!Engine.Q.flat_map}) over that row,
+    numbered by its ordinal. A planet-scale version would need a stitching that does not
+    hold every coastline in one group: chains stitched by a recursive self-join on
+    endpoint nodes (or per-partition stitching then a merge of the open chains, which
+    are few), the walk done per grid cell from the cell's border crossings, and a
+    cell-to-cell flood fill for the cells without coastline (what osmcoastline does with
+    its land polygons over the planet). *)
 
 open Engine
 open Spatial_geom
@@ -42,11 +40,16 @@ val extract_of_header : left:int -> bottom:int -> right:int -> top:int -> Clip.r
 (** The rectangle of a PBF header bounding box (nanodegrees), rounded outwards to units
     of 1e-7 degree. *)
 
+val extract_of_db : Db.t -> Clip.rect option
+(** The rectangle of the header bounding box kept in the database ([base/header], see
+    {!Osm_base.header}); [None] if the database has no header table (loaded before it
+    existed) or the file's header has no bounding box. *)
+
 val assembly : ?extract:Clip.rect -> coastlines:Table.t -> unit -> Q.t
 (** One row ({!Feature_tables.Sea_assembly}) from the coastlines table
     ({!Feature_tables.Coastlines}). *)
 
 val pieces : ?cell:int -> assembly:Table.t -> unit -> Q.t
 (** The rows of {!Feature_tables.Sea}: the water of the assembly ({!Feature_tables.Sea_assembly}
-    table) split on the grid of step [cell] ({!Spatial_geom.Coastline.split}). Reads the
-    assembly table when called. *)
+    table) split on the grid of step [cell] ({!Spatial_geom.Coastline.split}), [osm_id]
+    numbering the pieces from 1 in the order of the split. *)

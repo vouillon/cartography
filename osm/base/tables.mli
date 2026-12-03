@@ -95,3 +95,29 @@ module Rel_tags : sig
   val key : string E.t
   val value : string E.t
 end
+
+(** The header of the PBF file, as one row (written by {!Osm_base.load}; databases loaded
+    before it existed have no such table). The bounding box is in nanodegrees, as in the
+    file; a field the file does not give is null. *)
+module Header : sig
+  val path : string
+  val def : Table.def
+
+  val table : Db.t -> Table.t
+  (** The stored table of the database, bound to [def]. *)
+
+  val left : int E.t
+  val bottom : int E.t
+  val right : int E.t
+  val top : int E.t
+  val source : string E.t
+  val writing_program : string E.t
+
+  val replication_timestamp : int E.t
+  (** Seconds since the epoch. *)
+
+  val replication_sequence_number : int E.t
+  val replication_base_url : string E.t
+  val required_features : string list E.t
+  val optional_features : string list E.t
+end

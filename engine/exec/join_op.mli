@@ -27,9 +27,10 @@ val merge_join :
 
 (** {1 Lookup join} *)
 
-val lookup_join : Logical.join_kind -> int -> int -> Column.any array -> Sink.t -> Sink.t
-(** [lookup_join kind left_key right_key right sink]: one [int] key; the right rows,
-    unique on it for inner and left joins, indexed by {!Key_index}. The output follows
+val lookup_join : Logical.join_kind -> int -> int -> Column.any array array -> Sink.t -> Sink.t
+(** [lookup_join kind left_key right_key chunks sink]: one [int] key; the right rows, in
+    chunks (at least one, never concatenated), unique on it for inner and left joins,
+    indexed by {!Key_index}. The output follows
     the left rows in their order (a left join over a batch without selection keeps the
     left columns as they are). *)
 
@@ -45,8 +46,9 @@ val lookup_join_partitioned :
   Store.t ->
   Sink.t ->
   Sink.t
-(** The same, for a right input in a store that spilled (which it takes over and frees):
-    the right input is sorted by key if needed and cut into key ranges of at most half
-    the budget; the left rows, numbered, are spilled to the partition of their key; the
+(** The same, for a right input that does not fit in the budget with its index, in a
+    store (which it takes over and frees): the right input is sorted by key if needed and
+    cut into key ranges whose rows and index take at most [budget / (2 * domains)] (as
+    many partitions are joined at once as there are domains); the left rows, numbered, are spilled to the partition of their key; the
     partitions are joined (in parallel, on the domain pool) and their outputs merged on
     the row numbers, which restores the left order. *)

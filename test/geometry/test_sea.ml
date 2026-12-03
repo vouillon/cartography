@@ -92,12 +92,16 @@ let in_pieces ps x y =
 let load pbf work =
   let db = Db.create (Filename.concat work "db") in
   let stats = Osm_base.load db pbf in
-  let extract =
+  (* The rectangle kept in base/header (what osmq assemble uses), the same as the one of
+     the file's header. *)
+  let extract = Coast.extract_of_db db in
+  let from_file =
     Option.map
       (fun (b : Osm_pbf.Header.bbox) ->
         Coast.extract_of_header ~left:b.left ~bottom:b.bottom ~right:b.right ~top:b.top)
       stats.header.bbox
   in
+  if extract <> from_file then failwith "base/header: not the bounding box of the file";
   (db, extract)
 
 let assembly_row t =

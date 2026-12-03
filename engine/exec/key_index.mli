@@ -19,3 +19,10 @@ val find : t -> int -> int
 
 val length : t -> int
 val bytes : t -> int
+
+val build_chunks : ?unique:bool -> int Column.t array -> t
+(** The same over the rows of several chunks, numbered in order across them. *)
+
+val bytes_per_row : int
+(** {!bytes} per indexed row, about (for the memory budget); building it takes 12 more
+    per row, briefly, when the keys are not sorted. *)

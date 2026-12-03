@@ -69,3 +69,20 @@ module Rel_tags = struct
   let key = Table.string def "key"
   let value = Table.string def "value"
 end
+
+module Header = struct
+  let path = "base/header"
+  let def = Table.define "header"
+  let table db = Db.table db path ~def
+  let left = Table.int def "left"
+  let bottom = Table.int def "bottom"
+  let right = Table.int def "right"
+  let top = Table.int def "top"
+  let source = Table.string def "source"
+  let writing_program = Table.string def "writing_program"
+  let replication_timestamp = Table.int def "replication_timestamp"
+  let replication_sequence_number = Table.int def "replication_sequence_number"
+  let replication_base_url = Table.string def "replication_base_url"
+  let required_features = Table.list def Type.string "required_features"
+  let optional_features = Table.list def Type.string "optional_features"
+end

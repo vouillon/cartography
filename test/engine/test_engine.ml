@@ -818,6 +818,28 @@ let limit_test =
 
 (* ---- Planner: claimed properties hold ---- *)
 
+module Fm = struct
+  let def = Table.define "fm"
+  let x = Table.int def "x"
+  let s = Table.string def "s"
+  let l = Table.list def Type.int "fl"
+end
+
+(* From (v, k2): |v| mod 4 rows (none for a null v), the j-th with x = v + j, s = k2 on
+   odd j only (null otherwise), fl = [0; ...; j-1]. *)
+let replicate ?ordinal q =
+  q
+  |> Q.flat_map ?ordinal "replicate" Fm.def [ A.v; A.k2 ] (fun row out ->
+      match Row.get_opt row A.v with
+      | None -> ()
+      | Some v ->
+          for j = 0 to (abs v mod 4) - 1 do
+            Rows.add out (fun r ->
+                Record.set r Fm.x (v + j);
+                if j mod 2 = 1 then Record.set_opt r Fm.s (Row.get_opt row A.k2);
+                Record.set r Fm.l (List.init j Fun.id))
+          done)
+
 let holds_sorted rows positions =
   let rec go = function
     | a :: (b :: _ as rest) -> R.compare_on positions a b <= 0 && go rest
@@ -842,6 +864,8 @@ let steps tb =
     ("group_by k1", Q.group_by [ A.k1 ] [ Agg.count; Agg.min A.v |> as_ "v" ]);
     ("group_by k1, k2", Q.group_by [ A.k1; A.k2 ] [ Agg.sum A.v |> as_ "v" ]);
     ("group_by k2", Q.group_by [ A.k2 ] [ Agg.first A.k1 |> as_ "k1" ]);
+    (* No key: one row, unique on the empty key. *)
+    ("group_by ()", Q.group_by [] [ Agg.min A.k1 |> as_ "k1"; Agg.count |> as_ "v" ]);
     ("distinct", Q.distinct);
     ("join b", Q.join ~on:[ (A.k1, B.k1) ] (Q.scan tb));
     ("left_join b", Q.left_join ~on:[ (A.k1, B.k1) ] (Q.scan tb));
@@ -865,6 +889,8 @@ let steps tb =
     ("group_by k1, rc", Q.group_by [ A.k1; col "rc" ] [ Agg.count |> as_ "n" ]);
     ("order_by k1, k2", Q.order_by [ A.k1; A.k2 ]);
     ("limit 5", Q.limit 5);
+    ("flat_map with ordinal", fun q -> q |> replicate ~ordinal:"n" |> Q.select [ A.k1; A.k2; A.v; col "n"; Fm.x ]);
+    ("flat_map", fun q -> q |> replicate |> Q.select [ A.k1; A.k2; A.v; Fm.s ]);
     ("union with itself", fun q -> Q.union [ q; q |> Q.filter E.(A.v > int 0) ]);
     (* Window then a step relying on its order, made more frequent. *)
     ( "window k1 by k2, group_by k1, rc",
@@ -1030,11 +1056,14 @@ let domains_test =
       let sequential = Q.to_rows ~batch_size q in
       Config.set_domains domains;
       Config.set_memory_budget budget;
+      (* Chunks of a parallel group_by or window: of a few rows, so that runs are cut. *)
+      Config.set_parallel_chunk_rows (1 + (rows mod 7));
       let parallel =
         Fun.protect
           ~finally:(fun () ->
             Config.set_domains 1;
-            Config.set_memory_budget None)
+            Config.set_memory_budget None;
+            Config.set_parallel_chunk_rows 65_536)
           (fun () -> Q.to_rows ~batch_size q)
       in
       Engine_exec.Budget.reserved () = 0
@@ -1679,6 +1708,97 @@ let udf_record_test =
            (List.map (fun r -> [ R.get r (nk + 1) ]) expected)
            (Q.to_rows ~batch_size total_only))
 
+(* ---- Row functions ---- *)
+
+let ref_replicate ~ordinal rows =
+  List.concat_map
+    (fun r ->
+      match R.get r 2 with
+      | Value.Int v ->
+          List.init (abs v mod 4) (fun j ->
+              r
+              @ [
+                  Value.Int (v + j);
+                  (if j mod 2 = 1 then R.get r 1 else Value.Null);
+                  Value.List (List.init j (fun i -> Value.Int i));
+                ]
+              @ if ordinal then [ Value.Int j ] else [])
+      | _ -> [])
+    rows
+
+let flat_map_test =
+  test ~count:500 "flat_map: rows per row, in order; pruning; unnest"
+    G.(triple gen_a_rows (oneof_list layouts) gen_batch_size)
+    (fun (rows, _, bs) -> Printf.sprintf "batch=%d\n%s" bs (show_rows rows))
+    (fun (rows, layout, batch_size) ->
+      let rows, t = make_input build_a a_columns layout [ 0 ] rows in
+      let with_ord = Q.scan t |> replicate ~ordinal:"n" in
+      let without = Q.scan t |> replicate in
+      let expected = ref_replicate ~ordinal:true rows in
+      let pick ks = List.map (fun r -> List.map (R.get r) ks) in
+      check_rows ~name:"flat_map" expected (Q.to_rows ~batch_size with_ord)
+      && check_rows ~name:"flat_map, no ordinal" (ref_replicate ~ordinal:false rows)
+           (Q.to_rows ~batch_size without)
+      && check_rows ~name:"flat_map, outputs only" (pick [ 4; 7 ] expected)
+           (Q.to_rows ~batch_size (with_ord |> Q.select [ Fm.x; col "n" ]))
+      && check_rows ~name:"flat_map, input only" (pick [ 0 ] expected)
+           (Q.to_rows ~batch_size (with_ord |> Q.select [ A.k1 ]))
+      (* Unnest of the list output back: one row per element, the ordinal its position. *)
+      && check_rows ~name:"unnest"
+           (List.concat_map
+              (fun r ->
+                match R.get r 6 with
+                | Value.List l ->
+                    List.mapi (fun i e -> [ R.get r 0; e; R.get r 4; Value.Int i ]) l
+                | _ -> [])
+              expected)
+           (Q.to_rows ~batch_size
+              (with_ord
+              |> Q.select [ A.k1; Fm.l; Fm.x ]
+              |> Q.unnest ~ordinal:"i" [ Fm.l ]))
+      (* Two lists of different lengths: padded with nulls. *)
+      && check_rows ~name:"unnest, two lists"
+           (List.concat_map
+              (fun r ->
+                match (R.get r 6, R.get r 4) with
+                | Value.List l, x ->
+                    let l2 = l @ [ x; x ] in
+                    List.mapi
+                      (fun i e -> [ (match List.nth_opt l i with Some v -> v | None -> Value.Null); e ])
+                      l2
+                | _ -> [])
+              expected)
+           (Q.to_rows ~batch_size
+              (with_ord
+              |> Q.select [ Fm.l; E.(list_append (list_append Fm.l Fm.x) Fm.x) |> as_ "l2" ]
+              |> Q.unnest [ Fm.l; col "l2" ])))
+
+let flat_map_api_tests () =
+  let t = build_a [ [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ] ] in
+  (* After a group_by without keys: the ordinal alone is unique, and orders the rows. *)
+  let one = Q.scan t |> Q.group_by [] [ Agg.max A.v |> as_ "v"; Agg.first A.k2 |> as_ "k2" ] in
+  let fm =
+    one
+    |> Q.flat_map ~ordinal:"n" "rep" Fm.def [ col ~ty:Type.int "v" ] (fun row out ->
+           for j = 1 to Row.get row (col ~ty:Type.int "v") do
+             Rows.add out (fun r -> Record.set r Fm.x j)
+           done)
+  in
+  expect "flat_map: ordinal unique" (Plan.unique (Q.plan fm) = [ [ "n" ] ]);
+  expect "flat_map: ordinal order" (Plan.count (( = ) Plan.Sort) (Q.plan (fm |> Q.order_by [ col "n" ])) = 0);
+  expect "flat_map: rows" (Q.to_rows (fm |> Q.select [ Fm.x; col "n" ]) = [ [ Value.Int 1; Value.Int 0 ]; [ Value.Int 2; Value.Int 1 ] ]);
+  (* Errors. *)
+  let fails name f = match f () with _ -> failwith (name ^ " accepted") | exception Query_error _ -> () in
+  fails "ordinal named like a column" (fun () -> Q.scan t |> replicate ~ordinal:"v");
+  fails "unnest of a non-list" (fun () -> Q.scan t |> Q.unnest [ A.v ]);
+  fails "unnamed computed input" (fun () ->
+      Q.scan t |> Q.flat_map "f" Fm.def [ E.(A.v + int 1) ] (fun _ _ -> ()));
+  fails "reading a column that is not an input" (fun () ->
+      Q.scan t |> Q.flat_map "f" Fm.def [ A.v ] (fun row _ -> ignore (Row.get row A.k1)) |> Q.to_rows);
+  fails "setting a foreign column" (fun () ->
+      Q.scan t |> Q.flat_map "f" Fm.def [ A.v ] (fun _ out -> Rows.add out (fun r -> Record.set r A.v 1)) |> Q.to_rows);
+  expect "explain" (contains (Q.explain (Q.scan t |> replicate ~ordinal:"n")) "flat_map replicate")
+
 (* ---- Union ---- *)
 
 let union_test =
@@ -1785,6 +1905,7 @@ let () =
       bind_test;
       func_test;
       udf_record_test;
+      flat_map_test;
       union_test;
       properties_test;
       budget_test;
@@ -1798,4 +1919,5 @@ let () =
       unit "errors: plan-time and table declarations" error_tests;
       unit "hilbert keys" hilbert_tests;
       unit "union and udf_record: API" union_api_tests;
+      unit "flat_map and unnest: API" flat_map_api_tests;
     ]

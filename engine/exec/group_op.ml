@@ -21,9 +21,26 @@ type group_rows = {
 
 (* A group within one batch is shown as slices of the batch's columns, without copying;
    one spanning several batches is copied into new columns. *)
-let group_rows (inputs : (Expr.any * Rexpr.any) list) =
+(* A group spanning several batches keeps them alive until it ends: their bytes are
+   reserved in the budget meanwhile (forced: the group must be held whole), so that other
+   operators spill earlier. *)
+let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
   let inputs = Array.of_list inputs in
   let cols = ref [||] and pieces = ref [] in
+  let held = ref 0 and counted = ref false in
+  let hold () =
+    match scratch with
+    | Some s when not !counted ->
+        counted := true;
+        let n = Store.columns_bytes !cols in
+        Scratch.force s n;
+        held := !held + n
+    | _ -> ()
+  in
+  let release () =
+    (match scratch with Some s -> Scratch.release s !held | None -> ());
+    held := 0
+  in
   let slice k ps : Slice.any =
     let _, Rexpr.Any e = inputs.(k) in
     let ty = Rexpr.ty e in
@@ -31,11 +48,19 @@ let group_rows (inputs : (Expr.any * Rexpr.any) list) =
     | [ ((cs : Column.any array), lo, hi) ] ->
         Slice.Any (Slice.of_range (Column.cast ty cs.(k)) ~pos:lo ~len:(hi - lo))
     | _ ->
+        (* The pieces' dictionary if they share one: never adding strings to a shared
+           dictionary (groups are aggregated on several domains). *)
+        let dict_of ((cs : Column.any array), _, _) =
+          let (Column.Any c) = cs.(k) in
+          Column.dict c
+        in
         let dict =
           match ps with
-          | ((cs : Column.any array), _, _) :: _ ->
-              let (Column.Any c) = cs.(k) in
-              Column.dict c
+          | p :: rest ->
+              let d = dict_of p in
+              if List.for_all (fun p' -> match (dict_of p', d) with Some a, Some b -> a == b | _ -> false) rest
+              then d
+              else None
           | [] -> None
         in
         let b = Builder.create ?dict ty in
@@ -47,12 +72,21 @@ let group_rows (inputs : (Expr.any * Rexpr.any) list) =
   in
   {
     g_prepare =
-      (fun b -> cols := Array.map (fun (_, Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs);
-    g_add = (fun lo hi -> if hi > lo then pieces := (!cols, lo, hi) :: !pieces);
+      (fun b ->
+        cols := Array.map (fun (_, Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs;
+        counted := false);
+    g_add =
+      (fun lo hi ->
+        if hi > lo then begin
+          (* The group started in an earlier batch: this one is held too. *)
+          (match !pieces with (c, _, _) :: _ when c != !cols -> hold () | _ -> ());
+          pieces := (!cols, lo, hi) :: !pieces
+        end);
     g_group =
       (fun () ->
         let ps = List.rev !pieces in
         pieces := [];
+        release ();
         let length = List.fold_left (fun n (_, lo, hi) -> n + hi - lo) 0 ps in
         {
           Expr.length;
@@ -81,7 +115,7 @@ let push_offset o v =
   A.unsafe_set o.buf o.len (Int64.of_int v);
   o.len <- o.len + 1
 
-let accumulator (type a) records (agg : a Rexpr.agg) =
+let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
   let ty = Rexpr.agg_ty agg in
   (* The output builder shares the dictionary of the argument (known once a batch is
      seen), so that strings pass through as codes. *)
@@ -242,7 +276,7 @@ let accumulator (type a) records (agg : a Rexpr.agg) =
             Column.Any (Column.of_offsets (B.sub o.buf ~pos:0 ~len:o.len) values));
       }
   | Rexpr.Udf { name; inputs; f; _ } ->
-      let rows = group_rows inputs in
+      let rows = group_rows ?scratch inputs in
       make rows.g_prepare rows.g_add (fun () ->
           let out = builder () in
           let before = Builder.length out in
@@ -277,18 +311,18 @@ let accumulator (type a) records (agg : a Rexpr.agg) =
 
 (* ---- The operator ---- *)
 
-let group_by ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
+let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
   let records = Hashtbl.create 4 in
   Array.iter
     (fun (Rexpr.Any_agg a) ->
       match a with
       | Rexpr.Field { record; _ } when not (Hashtbl.mem records record.uid) ->
           Hashtbl.add records record.uid
-            { rows = group_rows record.inputs; owner = None; out = None }
+            { rows = group_rows ?scratch record.inputs; owner = None; out = None }
       | _ -> ())
     aggs;
   (* In order: the first field of a record computes it before the others copy it. *)
-  let accs = Array.map (fun (Rexpr.Any_agg a) -> accumulator records a) aggs in
+  let accs = Array.map (fun (Rexpr.Any_agg a) -> accumulator ?scratch records a) aggs in
   let key_types = List.map (fun k -> schema.(k).Schema.ty) keys in
   (* Key builders share the dictionaries of the input's key columns. *)
   let key_dicts = ref (List.map (fun _ -> None) keys) in
@@ -334,17 +368,30 @@ let group_by ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
     incr groups;
     if !groups >= batch_size then flush ()
   in
+  let dicts_set = ref false in
+  let set_dicts (b : Batch.t) =
+    dicts_set := true;
+    key_dicts :=
+      List.map
+        (fun k ->
+          let (Column.Any c) = b.columns.(k) in
+          Column.dict c)
+        keys
+  in
+  (* Dictionaries taken from [prime] as if it had been the first batch. *)
+  Option.iter
+    (fun (b : Batch.t) ->
+      let b = Keys.compact b in
+      if b.length > 0 then begin
+        set_dicts b;
+        Array.iter (fun a -> a.prepare b) accs
+      end)
+    prime;
   let push (b : Batch.t) =
     let b = Keys.compact b in
     let n = b.length in
     if n > 0 then begin
-      if Option.is_none !last then
-        key_dicts :=
-          List.map
-            (fun k ->
-              let (Column.Any c) = b.columns.(k) in
-              Column.dict c)
-            keys;
+      if not !dicts_set then set_dicts b;
       Array.iter (fun a -> a.prepare b) accs;
       let starts = Keys.run_starts b.columns keys n in
       let continues =

@@ -15,6 +15,9 @@
     degree, as in the PBF format. Tag order within an element carries no meaning; tags are
     stored sorted by key.
 
+    The header of the file is kept as the one-row table [base/header] ({!Header}): its
+    bounding box, source, writing program and replication timestamp and sequence.
+
     Stored order and unique keys, verified when loading:
     {v
     table        sorted by        unique
@@ -70,5 +73,10 @@ val load : ?domains:int -> Db.t -> string -> stats
     sort within {!Engine.Config.set_memory_budget}); the result is the same as for the
     sorted file, except for the codes of the database dictionary, given in order of
     appearance.
+    The header of the file is written last, to [base/header].
     @raise Load_error if an unsorted file has two elements of a type with the same id.
     @raise Osm_pbf.Wire.Malformed if it is not a valid PBF file. *)
+
+val header : Db.t -> Osm_pbf.Header.t option
+(** The header of the file the database was loaded from, read from [base/header];
+    [None] for a database loaded before that table existed. *)

@@ -42,3 +42,6 @@ val free : t -> unit
 
 val columns_bytes : Column.any array -> int
 val columns_length : Column.any array -> int
+
+val spill : t -> unit
+(** Moves the chunks held in memory to the scratch files, releasing their reservation. *)

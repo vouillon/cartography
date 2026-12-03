@@ -57,9 +57,13 @@ val gather : 'a t -> int array -> 'a t
     [-1] gives a null. Strings keep the dictionary of [c].
     @raise Invalid_argument if an index is out of [\[-1, length c)]. *)
 
+val chunk_gatherer : 'a t array -> int array -> int array -> 'a t
+(** [chunk_gatherer chunks] is [gather_chunks chunks], with what depends only on the
+    chunks computed once (for many calls over the same chunks). *)
+
 val gather_chunks : 'a t array -> int array -> int array -> 'a t
 (** [gather_chunks chunks ids offsets]: row [k] is row [offsets.(k)] of
-    [chunks.(ids.(k))]. The chunks must not be empty.
+    [chunks.(ids.(k))], or null when [ids.(k) = -1]. The chunks must not be empty.
     @raise Invalid_argument if an index is out of bounds. *)
 
 val comparator : 'a t -> 'a t -> int -> int -> int

@@ -35,6 +35,7 @@ let open_ dir =
       fail "%s: the dictionary is corrupted (string ends out of order or past the data)"
         dir
   in
+  Dict.set_persistent dict;
   { dir; dict; persisted = count }
 
 let dict t = t.dict

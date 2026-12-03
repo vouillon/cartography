@@ -19,28 +19,41 @@ let length t = t.size
 
 let bytes t = (8 * A.dim t.keys) + (4 * A.dim t.rows) + (4 * A.dim t.dir)
 
-let build ?(unique = true) (c : int Column.t) =
-  let n = Column.length c in
-  let x = match Column.data c with Column.Ints x -> x in
-  (* Non-null keys with their rows, sorted by key. *)
+let bytes_per_row = 16
+
+let build_chunks ?(unique = true) (chunks : int Column.t array) =
+  (* Non-null keys with their rows (numbered across the chunks), sorted by key. *)
   let count = ref 0 in
-  for i = 0 to n - 1 do
-    if not (Column.is_null c i) then incr count
-  done;
+  Array.iter
+    (fun c ->
+      match Column.validity c with
+      | None -> count := !count + Column.length c
+      | Some _ ->
+          for i = 0 to Column.length c - 1 do
+            if not (Column.is_null c i) then incr count
+          done)
+    chunks;
   let size = !count in
   let keys = B.create B.int64 size and rows = B.create B.int32 size in
   let k = ref 0 and sorted = ref true and mn = ref max_int and mx = ref min_int in
-  for i = 0 to n - 1 do
-    if not (Column.is_null c i) then begin
-      let v = Int64.to_int (A.unsafe_get x i) in
-      if !k > 0 && v < Int64.to_int (A.unsafe_get keys (!k - 1)) then sorted := false;
-      if v < !mn then mn := v;
-      if v > !mx then mx := v;
-      A.unsafe_set keys !k (Int64.of_int v);
-      A.unsafe_set rows !k (Int32.of_int i);
-      incr k
-    end
-  done;
+  let base = ref 0 in
+  Array.iter
+    (fun c ->
+      let x = match Column.data c with Column.Ints x -> x in
+      let n = Column.length c in
+      for i = 0 to n - 1 do
+        if not (Column.is_null c i) then begin
+          let v = Int64.to_int (A.unsafe_get x i) in
+          if !k > 0 && v < Int64.to_int (A.unsafe_get keys (!k - 1)) then sorted := false;
+          if v < !mn then mn := v;
+          if v > !mx then mx := v;
+          A.unsafe_set keys !k (Int64.of_int v);
+          A.unsafe_set rows !k (Int32.of_int (!base + i));
+          incr k
+        end
+      done;
+      base := !base + n)
+    chunks;
   if not !sorted then begin
     (* Radix sort of (key - min) with the rows. *)
     let base = !mn in
@@ -112,3 +125,5 @@ let find t key =
       if Int64.to_int (A.unsafe_get t.keys !lo) = key then Int32.to_int (A.unsafe_get t.rows !lo)
       else -1
     end
+
+let build ?unique c = build_chunks ?unique [| c |]

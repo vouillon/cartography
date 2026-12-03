@@ -24,3 +24,11 @@ let parse_size s =
     match int_of_string_opt (String.trim digits) with
     | Some v when v > 0 -> Some (v * unit)
     | _ -> None
+
+let chunk_rows = Atomic.make 65_536
+
+let set_chunk_rows n =
+  if n < 1 then invalid_arg "Settings.set_chunk_rows";
+  Atomic.set chunk_rows n
+
+let chunk_rows () = Atomic.get chunk_rows

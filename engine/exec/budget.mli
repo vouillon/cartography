@@ -10,3 +10,12 @@ val force : int -> unit
 
 val release : int -> unit
 val reserved : unit -> int
+
+val peak : unit -> int
+(** The largest reservation since the start or the last {!reset_peak}. *)
+
+val reset_peak : unit -> unit
+
+val available : unit -> int
+(** Bytes still free in the budget ([max_int] without a budget; negative when forced
+    beyond it). *)

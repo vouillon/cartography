@@ -16,6 +16,16 @@ type op =
   | Window of { within : int list; order_by : string list; funcs : Rexpr.any_win array }
   | Limit of int
   | Union
+  | Flat_map of {
+      name : string;
+      inputs : Rexpr.any array;
+      passthrough : int list;
+      outputs : (string * Type.any) array;
+      origin : Expr.table_id;
+      kept : int list;
+      ordinal : bool;
+      f : Logical.row_fn;
+    }
 
 type t = { op : op; schema : Schema.t; props : props; inputs : t list }
 
@@ -275,6 +285,22 @@ let window ~within ~order_by funcs schema input =
     inputs = [ input ];
   }
 
+(* The rows of the input, each repeated for the rows the function emits from it, then the
+   ordinal: the input's order and keys still hold on the passthrough columns (keys only
+   with the ordinal appended); with the ordinal, the order extends with it when no two
+   input rows agree on that order. *)
+let flat_props props present ord =
+  let r = restrict props present in
+  match ord with
+  | None -> { r with unique = [] }
+  | Some o ->
+      let distinct = rows_distinct_on props r.sorted_by in
+      {
+        sorted_by = (if distinct then r.sorted_by @ [ o ] else r.sorted_by);
+        unique = List.map (fun u -> u @ [ o ]) r.unique;
+        monotone = (if distinct then [] else r.monotone);
+      }
+
 let rec plan_node (q : Logical.t) =
   let p =
     match q.node with
@@ -302,6 +328,27 @@ let rec plan_node (q : Logical.t) =
           schema = q.schema;
           props = { sorted_by = []; unique = []; monotone = [] };
           inputs = List.map plan_node inputs;
+        }
+    | Logical.Flat_map { name; inputs; outputs; origin; ordinal; f; input } ->
+        let input = plan_node input in
+        let w = Array.length input.schema in
+        let ord = if ordinal then Some q.schema.(Array.length q.schema - 1).Schema.id else None in
+        {
+          op =
+            Flat_map
+              {
+                name;
+                inputs;
+                passthrough = List.init w Fun.id;
+                outputs;
+                origin;
+                kept = List.init (Array.length outputs) Fun.id;
+                ordinal;
+                f;
+              };
+          schema = q.schema;
+          props = flat_props input.props (Schema.ids input.schema) ord;
+          inputs = [ input ];
         }
   in
   (* Same columns and ids; [q.schema] may carry other labels (alias). *)
@@ -478,6 +525,32 @@ let rec prune p needed =
           }
       in
       node Union (List.map exactly inputs) kept
+  | Flat_map { name; inputs; passthrough; outputs; origin; kept; ordinal; f }, [ input ] ->
+      let np = List.length passthrough and nk = List.length kept in
+      let pass = Array.of_list passthrough and kept_a = Array.of_list kept in
+      let needed = List.sort_uniq compare needed in
+      let need_pass = List.filter (fun j -> j < np) needed in
+      let need_out = List.filter (fun j -> j >= np && j < np + nk) needed in
+      let need_ord = ordinal && List.mem (np + nk) needed in
+      let used =
+        List.map (fun j -> pass.(j)) need_pass
+        @ List.concat_map (fun (Rexpr.Any e) -> Rexpr.inputs e) (Array.to_list inputs)
+      in
+      let input, m = prune input used in
+      node
+        (Flat_map
+           {
+             name;
+             inputs = Array.map (fun (Rexpr.Any e) -> Rexpr.Any (remap_expr m e)) inputs;
+             passthrough = List.map (fun j -> m.(pass.(j))) need_pass;
+             outputs;
+             origin;
+             kept = List.map (fun j -> kept_a.(j - np)) need_out;
+             ordinal = need_ord;
+             f;
+           })
+        [ input ]
+        (need_pass @ need_out @ if need_ord then [ np + nk ] else [])
   | _ -> invalid_arg "Physical.prune: malformed plan"
 
 let plan q =
@@ -501,7 +574,9 @@ let props_to_string p =
       [
         "unique: "
         ^ String.concat " "
-            (List.map (fun u -> "(" ^ names p.schema u ^ ")") p.props.unique);
+            (List.map
+               (fun u -> if u = [] then "(at most one row)" else "(" ^ names p.schema u ^ ")")
+               p.props.unique);
       ]
   in
   match sorted @ unique with [] -> "" | l -> "  [" ^ String.concat "; " l ^ "]"
@@ -573,6 +648,12 @@ let op_to_string p =
            (Array.to_list funcs))
   | Limit n -> Printf.sprintf "limit %d" n
   | Union -> "union"
+  | Flat_map { name; inputs; outputs; kept; ordinal; _ } ->
+      Printf.sprintf "flat_map %s(%s) -> %s%s" name
+        (String.concat ", "
+           (Array.to_list (Array.map (fun (Rexpr.Any e) -> Rexpr.to_string input_name e) inputs)))
+        (String.concat ", " (List.map (fun k -> fst outputs.(k)) kept))
+        (if ordinal then " + " ^ p.schema.(Array.length p.schema - 1).name else "")
 
 let to_string p =
   let b = Buffer.create 256 in

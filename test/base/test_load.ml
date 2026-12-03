@@ -181,9 +181,13 @@ let load_test =
             (fun () ->
               E.write_file file (E.encode_file (blocks_of ~dense ~cut els));
               let db = Db.create dir in
-              ignore (Osm_base.load ~domains:2 db file : Osm_base.stats);
+              let stats = Osm_base.load ~domains:2 db file in
               let db = Db.open_ dir in
-              List.for_all
+              (* The header is kept, and read back as it was in the file. *)
+              (Osm_base.header db = Some stats.header
+              || QCheck.Test.fail_reportf "base/header does not give back the file's header")
+              && Table.length (Db.table db "base/header") = 1
+              && List.for_all
                 (fun (name, rows) ->
                   let actual = Table.to_rows (Db.table db name) in
                   actual = rows
@@ -251,7 +255,7 @@ let shuffled_test =
                   || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name
                        (show_rows rows) (show_rows actual))
                 (expected els)
-              && Db.tables db = List.sort compare (List.map fst (expected els))
+              && Db.tables db = List.sort compare ("base/header" :: List.map fst (expected els))
               && Sys.readdir (Filename.concat dir ".tmp") = [||]
               && not (Sys.file_exists (Filename.concat dir "load-staging")))))
 

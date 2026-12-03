@@ -646,10 +646,47 @@ let boundary_tests () =
   check "unique with nulls"
     (rejected ~unique:[ T.i ] [ [ row 1 "a"; [ Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ]; [ [ Value.Null; Value.String "x"; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ] ])
 
+(* A group_by without keys has one row, known unique on the empty key ("at most one row"):
+   stored, the key is kept, read back and used by the planner; a manifest declaring it
+   over several rows is rejected. *)
+let empty_key_tests () =
+  with_dir (fun dir ->
+      let db = Db.create dir in
+      write_rows db "t" [ sample_rows ];
+      let q = Q.scan (Db.table db "t" ~def:T.def) |> Q.group_by [] [ Agg.count; Agg.max T.i |> as_ "max" ] in
+      assert (Plan.unique (Q.plan q) = [ [] ]);
+      Db.materialize db "one" q;
+      assert ((Db.info db "one").unique = [ [] ]);
+      let one = Db.table db "one" in
+      assert (Table.length one = 1);
+      assert (Table.to_rows one = Q.to_rows q);
+      (* The planner still knows it: no sort, a lookup join on any int column. *)
+      let p = Q.plan (Q.scan one |> Q.order_by [ col "max" ]) in
+      assert (Plan.count (( = ) Plan.Sort) p = 0);
+      let j = Q.scan (Db.table db "t" ~def:T.def) |> Q.join ~on:[ (T.i, col "count") ] (Q.scan one) in
+      assert (Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan j) = 1);
+      (* Empty: still readable. *)
+      Db.materialize db "none" (Q.scan one |> Q.filter E.(col "count" < int 0));
+      assert (Table.length (Db.table db "none") = 0 && (Db.info db "none").unique = [ [] ]);
+      (* A manifest claiming at most one row over two rows is corrupted. *)
+      let m = Filename.concat dir "t/manifest" in
+      let text = In_channel.with_open_bin m In_channel.input_all in
+      let text =
+        String.concat "\n"
+          (List.concat_map
+             (fun l -> if l = "end" then [ "unique"; l ] else [ l ])
+             (String.split_on_char '\n' text))
+      in
+      Out_channel.with_open_bin m (fun oc -> Out_channel.output_string oc text);
+      match Db.table db "t" with
+      | _ -> failwith "an empty key over several rows accepted"
+      | exception Storage_error _ -> ())
+
 let () =
   QCheck_base_runner.run_tests_main
     [
       unit "db: order and keys checked across chunk boundaries" boundary_tests;
+      unit "db: the empty unique key (at most one row)" empty_key_tests;
       codec_test;
       page_test;
       roundtrip_test;

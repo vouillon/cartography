@@ -16,3 +16,6 @@ type stats = {
 }
 
 val load : ?domains:int -> Engine.Db.t -> string -> stats
+
+val header : Engine.Db.t -> Osm_pbf.Header.t option
+(** See {!Osm_base}. *)

@@ -14,6 +14,7 @@ type t = {
       (** Base strings read recently, direct-mapped by code (allocated on first use):
           reading the same string again does not copy it again. Each slot holds an
           immutable pair, so that domains racing on a slot see a consistent one. *)
+  mutable persistent : bool;
 }
 
 let cache_size = 1 lsl 16
@@ -31,6 +32,7 @@ let create () =
     index = None;
     lock = Mutex.create ();
     cache = [||];
+    persistent = false;
   }
 
 let of_buffers ~data ~ends =
@@ -51,6 +53,7 @@ let of_buffers ~data ~ends =
     index = None;
     lock = Mutex.create ();
     cache = [||];
+    persistent = false;
   }
 
 let size d = d.base + d.tail_size
@@ -129,3 +132,6 @@ let compare d1 c1 d2 c2 =
           if a = b then go (k + 1) else Char.compare a b
       in
       go 0
+
+let set_persistent d = d.persistent <- true
+let persistent d = d.persistent

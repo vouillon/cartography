@@ -66,6 +66,8 @@ let values (cols : Column.any array) ks i =
     ks
 
 let duplicate t kc cols i other row =
+  if kc.key = [] then
+    fail "table %s has at most one row (unique on the empty key), but has a row %d" t.table row;
   fail "table %s is declared unique on (%s), but rows %d and %d are both %s" t.table
     (names t kc.key) other row (show t cols kc.key i)
 

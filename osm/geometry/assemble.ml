@@ -23,6 +23,8 @@ let base_of_db db =
 
 type store = path:string -> Table.def -> Q.t -> Table.t
 
+let intermediate_paths = Feature_tables.[ Way_shapes.path; Ways.path; Areas.path ]
+
 let feature_paths =
   Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path; Sea.path ]
 

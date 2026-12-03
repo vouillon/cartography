@@ -98,6 +98,35 @@ let in_sequence keys (runs : Store.t array) =
   done;
   !ok
 
+(* A buffer large enough, on several domains, when the copy its sorted runs make fits in
+   the budget: the chunks cut into one group per domain, of about equal rows. *)
+let parallel_min_rows () = 4 * Settings.chunk_rows ()
+
+let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
+  let rows = Array.fold_left (fun n c -> n + Store.columns_length c) 0 cs in
+  let d = Engine_pool.Pool.domains () in
+  if
+    (not (Engine_pool.Pool.parallel ()))
+    || rows < parallel_min_rows () || Array.length cs < 2
+    || not (Scratch.try_reserve scratch bytes)
+  then None
+  else begin
+    let target = (rows + d - 1) / d in
+    let groups = ref [] and current = ref [] and n = ref 0 in
+    Array.iter
+      (fun c ->
+        current := c :: !current;
+        n := !n + Store.columns_length c;
+        if !n >= target then begin
+          groups := Array.of_list (List.rev !current) :: !groups;
+          current := [];
+          n := 0
+        end)
+      cs;
+    if !current <> [] then groups := Array.of_list (List.rev !current) :: !groups;
+    Some (Array.of_list (List.rev !groups))
+  end
+
 let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   let chunks = ref [] and bytes = ref 0 in
   (* Runs being written (in order), and runs written (in reverse order). *)
@@ -145,6 +174,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       bytes := !bytes + n
     end
   in
+  let parallel_groups cs = parallel_groups_of ~scratch ~bytes:!bytes cs in
   let finish () =
     let to_sink cols =
       sink.push { Batch.length = Store.columns_length cols; columns = cols; selection = None }
@@ -153,7 +183,36 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       if !chunks <> [] then begin
         let cs = buffered () in
         Fun.protect ~finally:release (fun () ->
-            emit_sorted ~batch_size cs (permutation cs keys) to_sink)
+            match parallel_groups cs with
+            | Some groups ->
+                (* Runs sorted by pool tasks, kept in memory (their bytes reserved), merged
+                   stably in input order. *)
+                let copy = !bytes in
+                Fun.protect
+                  ~finally:(fun () -> Scratch.release scratch copy)
+                  (fun () ->
+                    let runs =
+                      Array.make (Array.length groups) [||]
+                    in
+                    Engine_pool.Pool.iter ~n:(Array.length groups) (fun g ->
+                        let out = ref [] in
+                        emit_sorted ~batch_size groups.(g) (permutation groups.(g) keys)
+                          (fun cols -> out := cols :: !out);
+                        runs.(g) <- Array.of_list (List.rev !out));
+                    let sources =
+                      Array.map
+                        (fun run ->
+                          let i = ref 0 in
+                          Merge.source (fun () ->
+                              if !i < Array.length run then begin
+                                incr i;
+                                Some run.(!i - 1)
+                              end
+                              else None))
+                        runs
+                    in
+                    Merge.merge ~batch_size ~keys types sources sink.push)
+            | None -> emit_sorted ~batch_size cs (permutation cs keys) to_sink)
       end
     end
     else begin

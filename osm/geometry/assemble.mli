@@ -98,3 +98,9 @@ val run :
     the rectangle of the sea polygons, normally the PBF header's bounding box
     ({!Coast.extract_of_header}); without it the sea table is empty. [?sea_cell]: the grid
     step of the sea pieces (default {!Coast.default_cell}). *)
+
+val intermediate_paths : string list
+(** The tables of {!run} that only feed later stages, the largest ones: [way_shapes],
+    [ways] and [areas] (what [osmq assemble --drop-intermediate] drops afterwards). The
+    feature tables (points, lines, polygons, coastlines, sea), [relations], [absorbed] and
+    [sea_assembly] (its diagnostics) are kept. *)

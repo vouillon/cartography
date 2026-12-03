@@ -30,7 +30,8 @@ let to_string m =
     (fun (name, Type.Any ty) -> line "column %S %s" name (Type.to_string ty))
     m.columns;
   if m.sorted_by <> [] then line "sorted_by %s" (names m.sorted_by);
-  List.iter (fun u -> line "unique %s" (names u)) m.unique;
+  (* An empty key: at most one row. *)
+  List.iter (fun u -> if u = [] then line "unique" else line "unique %s" (names u)) m.unique;
   line "end";
   Buffer.contents b
 
@@ -116,6 +117,9 @@ let of_string text =
     if names = [] then fail "manifest: empty key";
     List.map position names
   in
+  (* A unique key may be empty: the table has at most one row (a [group_by] without
+     keys). An order cannot. *)
+  let unique_key names = List.map position names in
   List.iteri
     (fun i (n, _) ->
       if List.exists (fun (n', _) -> n' = n) (List.filteri (fun j _ -> j < i) columns)
@@ -129,10 +133,12 @@ let of_string text =
       dictionary = field "dictionary";
       columns;
       sorted_by = (match !sorted with None -> [] | Some names -> key names);
-      unique = List.rev_map key !unique;
+      unique = List.rev_map unique_key !unique;
     }
   in
   if m.row_group_size < 1 then fail "manifest: row_group_size must be positive";
+  if List.mem [] m.unique && m.rows > 1 then
+    fail "manifest: %d rows, but declared unique on the empty key (at most one row)" m.rows;
   if m.row_groups <> (m.rows + m.row_group_size - 1) / m.row_group_size then
     fail "manifest: %d row groups for %d rows of %d" m.row_groups m.rows m.row_group_size;
   m

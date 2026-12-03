@@ -17,7 +17,9 @@
      geometry  geometry assembly (Osm_geometry.Assemble), into the database
 
    Metrics: cpu_s (user + system, all domains), user_s, wall_s, rss_mb (peak
-   resident set, VmHWM), instructions (user space, from perf), and cpu_s of
+   resident set, VmHWM), anon_mb and file_mb (peaks of anonymous memory and of resident
+   mapped-file pages, sampled), heap_mb (OCaml heap), budget_mb (peak reservation of the
+   memory budget), instructions (user space, from perf), and cpu_s of
    the sub-stages of routing and geometry ("routing/points", ...).
 
    The machine this runs on is shared: wall times are unreliable, CPU times
@@ -89,6 +91,8 @@ let highway_ways db =
   |> Q.order_by [ col "hilbert" ]
 
 let run_stage stage pbf dir ?domains () =
+  Memory.track ();
+  Memory.reset_peak ();
   let c0, u0 = cpu () and t0 = Unix.gettimeofday () in
   let rows =
     match stage with
@@ -123,6 +127,14 @@ let run_stage stage pbf dir ?domains () =
   print_metric "user_s" (u1 -. u0);
   print_metric "wall_s" (t1 -. t0);
   print_metric "rss_mb" (peak_rss_mb ());
+  (* Anonymous memory (heap, buffers: what the budget is about) apart from the resident
+     pages of mapped tables (reclaimable), sampled every 50 ms. *)
+  let m = Memory.peak () in
+  let mb n = float_of_int n /. 1048576. in
+  print_metric "anon_mb" (mb m.anon);
+  print_metric "file_mb" (mb (m.file + m.shmem));
+  print_metric "heap_mb" (mb m.heap);
+  print_metric "budget_mb" (mb m.reserved);
   print_metric "scratch_mb" (float_of_int (Engine.Config.scratch_peak ()) /. 1048576.);
   print_metric "rows" (float_of_int rows)
 
@@ -201,10 +213,16 @@ let date () =
 
 let header = "date\tlabel\tbench\titem\tmetric\tvalue\n"
 
-let run ~label ~runs ~output ~extra ~only files =
+let run ~label ~runs ~output ~extra ~only ~dir files =
   let self = Sys.executable_name in
-  let tmp = Filename.temp_file "bench" ".db" in
-  Sys.remove tmp;
+  let tmp =
+    match dir with
+    | Some d -> d
+    | None ->
+        let t = Filename.temp_file "bench" ".db" in
+        Sys.remove t;
+        t
+  in
   let date = date () in
   let results = ref [] in
   Fun.protect
@@ -256,6 +274,7 @@ let run ~label ~runs ~output ~extra ~only files =
 let () =
   let label = ref "dev" and runs = ref 3 and output = ref "bench/results.tsv" in
   let domains = ref None and memory = ref None and only = ref [] and no_lookup = ref false in
+  let dir = ref None in
   let anon = ref [] in
   let specs =
     [
@@ -265,6 +284,10 @@ let () =
       ("-domains", Arg.Int (fun d -> domains := Some d), "D domains");
       ("-memory", Arg.String (fun m -> memory := Some m), "BYTES memory budget (e.g. 64M)");
       ("-only", Arg.String (fun s -> only := s :: !only), "STAGE run only this stage (and load)");
+      ( "-dir",
+        Arg.String (fun d -> dir := Some d),
+        "DIR database directory (default: in the system temporary directory, often a tmpfs, \
+         whose mapped pages then count as shared memory); removed at the end" );
       ( "-no-lookup",
         Arg.Unit
           (fun () ->
@@ -284,7 +307,7 @@ let () =
   | "stage" :: [ stage; pbf; dir ] -> run_stage stage pbf dir ?domains:!domains ()
   | [ "digest"; dir ] -> digest dir
   | "run" :: files ->
-      run ~label:!label ~runs:!runs ~output:!output ~extra ~only:!only files
+      run ~label:!label ~runs:!runs ~output:!output ~extra ~only:!only ~dir:!dir files
   | _ ->
       prerr_endline "usage: pipelines.exe (run [options] PBF... | stage STAGE PBF DB)";
       exit 2

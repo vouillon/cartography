@@ -1,5 +1,7 @@
 type join_kind = Inner | Left | Semi | Anti
 
+type row_fn = Batch.t -> int -> ((Expr.record_out -> unit) -> unit) -> unit
+
 type t = { node : node; schema : Schema.t }
 
 and node =
@@ -18,6 +20,15 @@ and node =
     }
   | Limit of int * t
   | Union of t list
+  | Flat_map of {
+      name : string;
+      inputs : Rexpr.any array;
+      outputs : (string * Type.any) array;
+      origin : Expr.table_id;
+      ordinal : bool;
+      f : row_fn;
+      input : t;
+    }
 
 let join_kind_name = function
   | Inner -> "join"
@@ -227,6 +238,52 @@ let group_by keys aggs q =
 
 let distinct q = { node = Distinct q; schema = q.schema }
 
+let flat_map ~name ?ordinal ~origin ~outputs inputs make q =
+  let context = "Q.flat_map " ^ name in
+  let items = List.map (output_entry ~context q.schema) (Exprs.to_list inputs) in
+  let input_schema = Array.of_list (List.map snd items) in
+  check_distinct_names ~context:(context ^ " (inputs)") input_schema;
+  let outputs = Array.of_list outputs in
+  let out_entries =
+    Array.map
+      (fun (name, ty) ->
+        { Schema.id = Schema.fresh_id (); name; ty; origin = Some origin; alias = None })
+      outputs
+  in
+  let ord_entries =
+    match ordinal with
+    | None -> [||]
+    | Some name ->
+        check_new_name ~context name;
+        if Array.exists (fun (en : Schema.entry) -> en.name = name) q.schema then
+          Error.fail "%s: a column named %s already exists. Available columns: %s" context
+            name (Schema.describe q.schema);
+        [|
+          {
+            Schema.id = Schema.fresh_id ();
+            name;
+            ty = Type.Any Type.Int;
+            origin = None;
+            alias = None;
+          };
+        |]
+  in
+  check_distinct_names ~context (Array.append out_entries ord_entries);
+  {
+    node =
+      Flat_map
+        {
+          name;
+          inputs = Array.of_list (List.map fst items);
+          outputs;
+          origin;
+          ordinal = ordinal <> None;
+          f = make input_schema;
+          input = q;
+        };
+    schema = Array.concat [ q.schema; out_entries; ord_entries ];
+  }
+
 let window ~within ~order_by funcs q =
   let context = "Q.window" in
   let within = key_positions ~context:(context ^ " ~within") q within in
@@ -350,4 +407,18 @@ let bind def q =
         (List.map
            (fun i -> { (q.schema.(i)) with origin = Some (Table.def_id def); alias = None })
            positions);
+  }
+
+let reorder positions q =
+  {
+    node =
+      Project
+        ( Array.of_list
+            (List.map
+               (fun i ->
+                 let (Type.Any ty) = q.schema.(i).Schema.ty in
+                 Rexpr.Any (Rexpr.Input (ty, i)))
+               positions),
+          q );
+    schema = Array.of_list (List.map (fun i -> q.schema.(i)) positions);
   }

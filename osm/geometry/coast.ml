@@ -12,6 +12,13 @@ let extract_of_header ~left ~bottom ~right ~top =
   let up v = -down (-v) in
   { Clip.xmin = down left; ymin = down bottom; xmax = up right; ymax = up top }
 
+let extract_of_db db =
+  Option.bind (Osm_base.header db) (fun (h : Osm_pbf.Header.t) ->
+      Option.map
+        (fun (b : Osm_pbf.Header.bbox) ->
+          extract_of_header ~left:b.left ~bottom:b.bottom ~right:b.right ~top:b.top)
+        h.bbox)
+
 let background_name = function CL.Walk -> "walk" | Sea -> "sea" | Land -> "land"
 let max_messages = 1000
 
@@ -78,64 +85,46 @@ let sea_udf extract =
             (List.filteri (fun i _ -> i < max_messages) res.diagnostics
             |> List.map (Format.asprintf "%a" CL.pp_diagnostic)))
 
-(* The union of one query only forgets the unique key of the [group_by] (the empty key):
-   a stored table with an empty unique key cannot be read back ("manifest: empty key"),
-   an engine bug worked around here. *)
-let assembly ?extract ~coastlines () =
-  Q.union [ Q.scan coastlines |> Q.group_by [] [ sea_udf extract ] ]
+let assembly ?extract ~coastlines () = Q.scan coastlines |> Q.group_by [] [ sea_udf extract ]
 
 (* ---- Pieces ---- *)
 
-(* The pieces before their bounding box and Hilbert key. *)
-module Pieces = struct
-  let def = Table.define "sea_pieces"
-  let osm_type = Table.string def "osm_type"
-  let osm_id = Table.int def "osm_id"
+(* The outputs of the split, one row per grid cell. *)
+module Piece = struct
+  let def = Table.define "sea_piece"
   let lons = Table.list def Type.int "lons"
   let lats = Table.list def Type.int "lats"
   let rings = Table.list def Type.int "rings"
   let polygons = Table.list def Type.int "polygons"
-  let complete = Table.bool def "complete"
-  let diagnostics = Table.string def "diagnostics"
   let tag_keys = Table.list def Type.string "tag_keys"
   let tag_values = Table.list def Type.string "tag_values"
 end
 
+let split ~cell =
+  Q.flat_map ~ordinal:"piece" "split" Piece.def [ SA.lons; SA.lats; SA.rings; SA.polygons ]
+    (fun row out ->
+      let get e = Row.get row e in
+      let mp = Shapes.multi_polygon (get SA.lons) (get SA.lats) (get SA.rings) (get SA.polygons) in
+      List.iter
+        (fun (_, (mp : Geom.Multi_polygon.t)) ->
+          let xs, ys = Geom.Coords.to_arrays mp.coords in
+          Rows.add out (fun r ->
+              Record.set r Piece.lons (Array.to_list xs);
+              Record.set r Piece.lats (Array.to_list ys);
+              Record.set r Piece.rings (Array.to_list mp.rings);
+              Record.set r Piece.polygons (Array.to_list mp.polygons);
+              Record.set r Piece.tag_keys [ "natural" ];
+              Record.set r Piece.tag_values [ "sea" ]))
+        (CL.split ~cell mp))
+
 let pieces ?(cell = default_cell) ~assembly () =
-  let rows = ref [] in
-  Q.scan assembly |> Q.iter_rows (fun row -> rows := row :: !rows);
-  let parts, complete, diagnostics =
-    match !rows with
-    | [ row ] ->
-        let get e = Row.get row e in
-        let mp = Shapes.multi_polygon (get SA.lons) (get SA.lats) (get SA.rings) (get SA.polygons) in
-        (List.map snd (CL.split ~cell mp), get SA.complete, get SA.diagnostics)
-    | _ -> ([], true, "")
-  in
-  let each f = List.map f parts in
-  let xs (mp : Geom.Multi_polygon.t) = Array.to_list (fst (Geom.Coords.to_arrays mp.coords)) in
-  let ys (mp : Geom.Multi_polygon.t) = Array.to_list (snd (Geom.Coords.to_arrays mp.coords)) in
-  let t =
-    Table.build Pieces.def
-      [
-        Table.values Pieces.osm_type (each (fun _ -> "sea"));
-        Table.values Pieces.osm_id (List.mapi (fun i _ -> i + 1) parts);
-        Table.values Pieces.lons (each xs);
-        Table.values Pieces.lats (each ys);
-        Table.values Pieces.rings (each (fun mp -> Array.to_list mp.Geom.Multi_polygon.rings));
-        Table.values Pieces.polygons (each (fun mp -> Array.to_list mp.Geom.Multi_polygon.polygons));
-        Table.values Pieces.complete (each (fun _ -> complete));
-        Table.values Pieces.diagnostics (each (fun _ -> diagnostics));
-        Table.values Pieces.tag_keys (each (fun _ -> [ "natural" ]));
-        Table.values Pieces.tag_values (each (fun _ -> [ "sea" ]));
-      ]
-  in
-  Q.scan t
-  |> Shapes.with_bbox ~lons:Pieces.lons ~lats:Pieces.lats
+  Q.scan assembly
+  |> split ~cell
   |> Q.select
        [
-         Pieces.osm_type; Pieces.osm_id; Pieces.lons; Pieces.lats; Pieces.rings; Pieces.polygons;
-         Pieces.complete; Pieces.diagnostics; Pieces.tag_keys; Pieces.tag_values; col "min_lon";
-         col "min_lat"; col "max_lon"; col "max_lat"; col "hilbert";
+         E.string "sea" |> as_ "osm_type"; E.(col "piece" + int 1) |> as_ "osm_id"; Piece.lons;
+         Piece.lats; Piece.rings; Piece.polygons; SA.complete; SA.diagnostics; Piece.tag_keys;
+         Piece.tag_values;
        ]
-  |> Q.order_by [ col "hilbert"; Pieces.osm_type; Pieces.osm_id ]
+  |> Shapes.with_bbox ~lons:Piece.lons ~lats:Piece.lats
+  |> Q.order_by [ col "hilbert"; col "osm_type"; col "osm_id" ]

@@ -47,6 +47,18 @@ type op =
           output appends one column per function. *)
   | Limit of int
   | Union  (** The rows of each input in turn. *)
+  | Flat_map of {
+      name : string;
+      inputs : Rexpr.any array;  (** Arguments of the function, over the input. *)
+      passthrough : int list;  (** Input columns repeated on each output row. *)
+      outputs : (string * Type.any) array;  (** Declared outputs. *)
+      origin : Expr.table_id;  (** Their declaration. *)
+      kept : int list;  (** Indices of the outputs emitted, increasing. *)
+      ordinal : bool;  (** Whether the ordinal column is emitted (last). *)
+      f : Logical.row_fn;
+    }
+      (** Zero or more output rows per input row, in input order. Output: the passthrough
+          columns, the kept outputs, the ordinal. *)
 
 type t = { op : op; schema : Schema.t; props : props; inputs : t list }
 

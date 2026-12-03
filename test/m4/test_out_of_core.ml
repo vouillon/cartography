@@ -38,14 +38,16 @@ let stats db =
   Db.materialize db "stats/way_sizes"
     (Q.scan (Way_nodes.table db) |> Q.group_by [ Way_nodes.way ] [ Agg.count ])
 
-let build pbf dir ~memory ~domains =
+let build ?(chunk = 65_536) pbf dir ~memory ~domains =
   remove dir;
   Config.set_memory_budget memory;
   Config.set_domains domains;
+  Config.set_parallel_chunk_rows chunk;
   Fun.protect
     ~finally:(fun () ->
       Config.set_memory_budget None;
-      Config.set_domains 1)
+      Config.set_domains 1;
+      Config.set_parallel_chunk_rows 65_536)
     (fun () ->
       let db = Db.create dir in
       ignore (Osm_base.load db pbf : Osm_base.stats);
@@ -90,11 +92,18 @@ let check pbf configs =
         build pbf reference ~memory:None ~domains:1;
         List.iter
           (fun (config, memory, domains) ->
+            (* Configurations named "...-chunks-N" cut parallel group_by and window
+               inputs into chunks of N rows. *)
+            let chunk =
+              match String.split_on_char '-' config |> List.rev with
+              | n :: "chunks" :: _ -> int_of_string_opt n
+              | _ -> None
+            in
             let dir = base ^ "." ^ config in
             Fun.protect
               ~finally:(fun () -> remove dir)
               (fun () ->
-                build pbf dir ~memory ~domains;
+                build ?chunk pbf dir ~memory ~domains;
                 let tmp = Sys.readdir (Filename.concat dir ".tmp") in
                 match compare_dbs reference dir with
                 | Ok n when tmp = [||] ->
@@ -118,6 +127,12 @@ let () =
       ("budget-1M", Some (1024 * 1024), 1);
       ("domains-4", None, 4);
       ("budget-64k-domains-3", Some (64 * 1024), 3);
+      ("domains-4-chunks-97", None, 4);
     ];
-  check Sys.argv.(2) [ ("domains-4", None, 4); ("budget-256k-domains-3", Some (256 * 1024), 3) ];
+  check Sys.argv.(2)
+    [
+      ("domains-4", None, 4);
+      ("budget-256k-domains-3", Some (256 * 1024), 3);
+      ("budget-1M-domains-4-chunks-1000", Some (1024 * 1024), 4);
+    ];
   Printf.printf "scratch peak: %d kB\n" (Config.scratch_peak () / 1024)

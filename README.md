@@ -40,4 +40,8 @@ dune exec examples/way_assembly.exe -- data/monaco-latest.osm.pbf      # highway
 ```
 
 A database is a directory: one directory per table (a manifest and one file per column, in row groups of 65,536 rows), plus a dictionary shared by all string columns.
+`load` also keeps the file's header (bounding box, source, writing program, replication timestamp and sequence) as the one-row table `base/header`.
+`osmq assemble` takes the rectangle of the sea polygons from it; `--pbf FILE` overrides it, and a database loaded before this table existed gets no sea without `--pbf`.
+`osmq assemble --drop-intermediate` and `osmq routing-graph --drop-intermediate` drop the tables that only feed later stages (`geometry/way_shapes`, `geometry/ways`, `geometry/areas`; `routing/points`) and print the database size before and after.
+With `--memory`, stage summaries give peak anonymous memory (heap and column buffers, what the budget bounds) apart from mapped table pages (reclaimable).
 `test/base` checks the base tables of the files in `data/` against `osmium` (skipped when either is missing).

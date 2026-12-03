@@ -39,3 +39,9 @@ val size : t -> int
 
 val base_size : t -> int
 (** Number of strings in the base given to {!of_buffers} (0 for {!create}). *)
+
+val set_persistent : t -> unit
+(** Marks the dictionary as one whose codes are stored (a database's): the order in which
+    strings are added to it must not depend on scheduling. *)
+
+val persistent : t -> bool

@@ -115,6 +115,10 @@ let verify_unique t key =
   for k = 1 to t.length - 1 do
     let i = rows.(k - 1) and j = rows.(k) in
     if compare_rows t key i j = 0 then
+      if key = [] then
+        Error.fail "table %s has at most one row (unique on the empty key), but has %d"
+          t.id.table t.length
+      else
       Error.fail "table %s is declared unique on (%s), but rows %d and %d are both %s"
         t.id.table (key_names t key) i j (show_row t key j)
   done

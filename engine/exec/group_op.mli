@@ -5,6 +5,17 @@
     without copy). *)
 
 val group_by :
-  batch_size:int -> Schema.t -> int list -> Rexpr.any_agg array -> Sink.t -> Sink.t
+  ?scratch:Scratch.t ->
+  ?prime:Batch.t ->
+  batch_size:int ->
+  Schema.t ->
+  int list ->
+  Rexpr.any_agg array ->
+  Sink.t ->
+  Sink.t
 (** [group_by ~batch_size schema keys aggs sink]: the sink receiving the input (of schema
-    [schema]); one row per group pushed to [sink], keys then aggregates. *)
+    [schema]); one row per group pushed to [sink], keys then aggregates. With
+    [~scratch], the input batches a user-defined aggregate holds for a group spanning
+    several of them are counted in the memory budget while held. With [~prime], output
+    columns take the dictionaries of that batch, as if it had come first (see
+    {!Chunked}). *)

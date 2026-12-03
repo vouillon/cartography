@@ -97,29 +97,47 @@ let chunk_of (r : right) j =
   done;
   !lo
 
-(* Right rows, [-1] giving nulls, as columns. *)
+(* Right rows, [-1] giving nulls, as columns: gathered from the chunks they are in. *)
 let gather_right (r : right) (types : Type.any array) (rows : int array) =
   if Array.length r.starts = 2 then gather_all (r.get 0) rows
-  else
-    Array.mapi
-      (fun j (Type.Any ty) ->
+  else if Array.for_all (fun j -> j < 0) rows then
+    Array.map
+      (fun (Type.Any ty) ->
         let b = Column.Builder.create ~capacity:(Array.length rows) ty in
-        let b =
-          (* Builders take the dictionary of the first chunk, so that codes are copied. *)
-          if r.rows = 0 then b
-          else
-            let (Column.Any c) = (r.get (chunk_of r (max 0 rows.(0)))).(j) in
-            Column.Builder.create ~capacity:(Array.length rows) ?dict:(Column.dict c) ty
-        in
-        Array.iter
-          (fun row ->
-            if row < 0 then Column.Builder.add_null b
-            else
-              let c = chunk_of r row in
-              Column.Builder.add_from b (Column.cast ty (r.get c).(j)) (row - r.starts.(c)))
-          rows;
+        Array.iter (fun _ -> Column.Builder.add_null b) rows;
         Column.Any (Column.Builder.finish b))
       types
+  else begin
+    (* The chunks used, numbered locally. *)
+    let local = Hashtbl.create 4 and used = ref [] and count = ref 0 in
+    let ids =
+      Array.map
+        (fun j ->
+          if j < 0 then -1
+          else
+            let c = chunk_of r j in
+            match Hashtbl.find_opt local c with
+            | Some k -> k
+            | None ->
+                Hashtbl.add local c !count;
+                used := c :: !used;
+                incr count;
+                !count - 1)
+        rows
+    in
+    let used = Array.of_list (List.rev !used) in
+    let offsets =
+      Array.mapi (fun k j -> if j < 0 then 0 else j - r.starts.(used.(ids.(k)))) rows
+    in
+    let chunks = Array.map r.get used in
+    Array.mapi
+      (fun col (Type.Any ty) ->
+        Column.Any
+          (Column.gather_chunks
+             (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
+             ids offsets))
+      types
+  end
 
 let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any array) (right : right)
     (sink : Sink.t) =
@@ -215,9 +233,42 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
    The right side is unique on one int key: each left row has at most one match, found
    in a {!Key_index}. The output follows the left rows, in their order. *)
 
-let lookup_join kind left_key right_key (right : Column.any array) (sink : Sink.t) =
+let lookup_join kind left_key right_key (chunks : Column.any array array) (sink : Sink.t) =
   let unique = match kind with Logical.Inner | Logical.Left -> true | _ -> false in
-  let index = Key_index.build ~unique (Column.cast Type.Int right.(right_key)) in
+  let index =
+    Key_index.build_chunks ~unique
+      (Array.map (fun (cols : Column.any array) -> Column.cast Type.Int cols.(right_key)) chunks)
+  in
+  (* Right rows by global number, [-1] giving nulls: gathered from the chunks, without
+     concatenating them. *)
+  let starts = Array.make (Array.length chunks + 1) 0 in
+  Array.iteri (fun c cols -> starts.(c + 1) <- starts.(c) + length cols) chunks;
+  let chunk_of j =
+    let lo = ref 0 and hi = ref (Array.length chunks - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi + 1) / 2 in
+      if starts.(mid) <= j then lo := mid else hi := mid - 1
+    done;
+    !lo
+  in
+  let gatherers =
+    Array.mapi
+      (fun col (Column.Any c0) ->
+        let ty = Column.ty c0 in
+        let g =
+          Column.chunk_gatherer
+            (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
+        in
+        fun ids offsets -> Column.Any (g ids offsets))
+      chunks.(0)
+  in
+  let gather_right rows =
+    if Array.length chunks = 1 then gather_all chunks.(0) rows
+    else
+      let ids = Array.map (fun j -> if j < 0 then -1 else chunk_of j) rows in
+      let offsets = Array.mapi (fun k j -> if j < 0 then 0 else j - starts.(ids.(k))) rows in
+      Array.map (fun g -> g ids offsets) gatherers
+  in
   let push (b : Batch.t) =
     let key = Column.cast Type.Int b.columns.(left_key) in
     let x = match Column.data key with Column.Ints x -> x in
@@ -235,7 +286,7 @@ let lookup_join kind left_key right_key (right : Column.any array) (sink : Sink.
     | Logical.Left when b.selection = None ->
         (* Every left row, in place: only the right side is gathered. *)
         let r = Array.init b.length find in
-        sink.push { b with columns = Array.append b.columns (gather_all right r) }
+        sink.push { b with columns = Array.append b.columns (gather_right r) }
     | Logical.Inner | Logical.Left ->
         let lrows = Ivec.create () and rrows = Ivec.create () in
         let left = kind = Logical.Left in
@@ -252,7 +303,7 @@ let lookup_join kind left_key right_key (right : Column.any array) (sink : Sink.
               columns =
                 Array.append
                   (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
-                  (gather_all right (Ivec.sub rrows 0 rrows.n));
+                  (gather_right (Ivec.sub rrows 0 rrows.n));
               selection = None;
             }
   in
@@ -333,7 +384,7 @@ let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
       sorted
     end
   in
-  (* Partitions: consecutive chunks of at most [budget / 2] bytes, cut where the key
+  (* Partitions: consecutive chunks of at most [budget / (2 * domains)] bytes with their index, cut where the key
      increases strictly, so that each key is in one partition. *)
   let chunks = Store.chunk_count build in
   let firsts = Array.make chunks 0 and lasts = Array.make chunks 0 and sizes = Array.make chunks 0 in
@@ -342,11 +393,12 @@ let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
     let a, b = key_range cols right_key in
     firsts.(c) <- a;
     lasts.(c) <- b;
-    sizes.(c) <- Store.columns_bytes cols
+    sizes.(c) <- Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)
   done;
+  let target = max 1 (budget / (2 * Engine_pool.Pool.domains ())) in
   let cuts = ref [ 0 ] and acc = ref 0 in
   for c = 0 to chunks - 1 do
-    if c > 0 && !acc + sizes.(c) > budget / 2 && firsts.(c) > lasts.(c - 1) then begin
+    if c > 0 && !acc + sizes.(c) > target && firsts.(c) > lasts.(c - 1) then begin
       cuts := c :: !cuts;
       acc := 0
     end;
@@ -429,7 +481,7 @@ let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
               ~finally:(fun () -> Scratch.release scratch bytes)
               (fun () ->
                 let join =
-                  lookup_join kind left_key right_key right
+                  lookup_join kind left_key right_key [| right |]
                     {
                       push =
                         (fun (o : Batch.t) ->

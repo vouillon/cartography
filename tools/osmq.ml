@@ -208,17 +208,47 @@ let show_cmd =
     (Cmd.info "show" ~doc:"Print the first rows of a table.")
     Term.(const show $ db_arg ~pos:0 $ name $ limit $ columns)
 
+(* Peak memory of a stage: anonymous memory (heap, column buffers: what the budget is
+   about) apart from resident pages of mapped tables (reclaimable); scratch files: the
+   largest of the queries run so far. *)
+let memory_peak () =
+  let m = Memory.peak () in
+  let gb n = float_of_int n /. 1e9 in
+  Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB, scratch %.2f GB"
+    (gb m.anon) (gb m.heap) (gb (m.file + m.shmem)) (gb m.reserved)
+    (gb (Config.scratch_peak ()))
+
+(* Drops tables that only fed later stages, reporting the size of the database. *)
+let drop_tables db paths =
+  let size () =
+    List.fold_left (fun n t -> n + (Db.info db t).bytes) 0 (Db.tables db)
+    + snd (Db.dictionary_info db)
+  in
+  let before = size () in
+  List.iter (fun p -> if Db.mem db p then Db.drop db p) paths;
+  Printf.printf "dropped %s: database %s -> %s\n" (String.concat ", " paths) (human before)
+    (human (size ()))
+
+let drop_opt =
+  Arg.(
+    value & flag
+    & info [ "drop-intermediate" ]
+        ~doc:"Drop the intermediate tables afterwards (they only feed later stages).")
+
 (* ---- routing-graph ---- *)
 
-let routing_graph dir out explain =
+let routing_graph dir out explain drop =
   guard (fun () ->
       let open Osm_routing in
       let db = Db.open_ dir in
       let base = Extract.base_of_db db in
       let stage name f =
-        let c0 = Sys.time () in
+        let c0 = Sys.time () and t0 = Unix.gettimeofday () in
+        Memory.track ();
+        Memory.reset_peak ();
         let t = f () in
-        Printf.printf "  %-9s %8d rows  %6.2f s CPU\n%!" name (Table.length t) (Sys.time () -. c0);
+        Printf.printf "  %-9s %8d rows  %6.2f s CPU  %6.2f s wall  %s\n%!" name (Table.length t)
+          (Sys.time () -. c0) (Unix.gettimeofday () -. t0) (memory_peak ());
         t
       in
       Printf.printf "extracting the routing graph of %s\n" dir;
@@ -242,7 +272,9 @@ let routing_graph dir out explain =
             (float s.length_dm /. 1e4)
             (Sys.time () -. c0);
           List.iter (fun (p, k) -> Printf.printf "  %-8s %d directed edges open\n" p k) s.open_arcs)
-        out)
+        out;
+      (* routing/points (the way nodes with their cuts) only feeds the edges. *)
+      if drop then drop_tables db [ Route_tables.Points.path ])
 
 let routing_graph_cmd =
   let out =
@@ -259,30 +291,44 @@ let routing_graph_cmd =
        ~doc:
          "Extract the routing graph from the base tables into routing/ways, routing/points, \
           routing/vertices and routing/edges; optionally export it.")
-    Term.(const (fun () -> routing_graph) $ engine_options $ db_arg ~pos:0 $ out $ explain)
+    Term.(const (fun () -> routing_graph) $ engine_options $ db_arg ~pos:0 $ out $ explain $ drop_opt)
 
 (* ---- assemble ---- *)
 
-let assemble dir explain row_group_size pbf =
+let assemble dir explain row_group_size pbf drop =
   guard (fun () ->
       let open Osm_geometry in
       let db = Db.open_ dir in
+      (* The sea rectangle: the header's bounding box, of the file given with --pbf, or
+         else of base/header (absent from databases loaded by older versions). *)
       let extract =
-        Option.bind pbf (fun file ->
+        match pbf with
+        | Some file ->
             Option.map
               (fun (b : Osm_pbf.Header.bbox) ->
                 Coast.extract_of_header ~left:b.left ~bottom:b.bottom ~right:b.right ~top:b.top)
-              (Osm_pbf.Reader.with_file file (fun r -> (Osm_pbf.Reader.header r).bbox)))
+              (Osm_pbf.Reader.with_file file (fun r -> (Osm_pbf.Reader.header r).bbox))
+        | None when not (Db.mem db Osm_base.Header.path) ->
+            Printf.printf
+              "no base/header table (database loaded by an older osmq): no sea polygons; load \
+               the file again, or give it with --pbf\n";
+            None
+        | None ->
+            let r = Coast.extract_of_db db in
+            if r = None then print_endline "the PBF header has no bounding box: no sea polygons";
+            r
       in
       let base = Assemble.base_of_db db in
       let total = ref 0. in
       let stage name f =
         let c0 = Sys.time () and t0 = Unix.gettimeofday () in
+        Memory.track ();
+        Memory.reset_peak ();
         let t = f () in
         let cpu = Sys.time () -. c0 in
         total := !total +. cpu;
-        Printf.printf "  %-11s %8d rows  %6.2f s CPU  %6.2f s wall\n%!" name (Table.length t) cpu
-          (Unix.gettimeofday () -. t0);
+        Printf.printf "  %-11s %8d rows  %6.2f s CPU  %6.2f s wall  %s\n%!" name (Table.length t) cpu
+          (Unix.gettimeofday () -. t0) (memory_peak ());
         t
       in
       Printf.printf "assembling the geometry of %s\n" dir;
@@ -333,7 +379,8 @@ let assemble dir explain row_group_size pbf =
             ("lines", Assemble.lines ~ways:r.ways ~absorbed:r.absorbed);
             ("coastlines", Assemble.coastlines ~ways:r.ways);
             ("points", Assemble.points base);
-          ])
+          ];
+      if drop then drop_tables db Assemble.intermediate_paths)
 
 let assemble_cmd =
   let explain =
@@ -352,8 +399,9 @@ let assemble_cmd =
       & opt (some file) None
       & info [ "pbf" ] ~docv:"FILE.osm.pbf"
           ~doc:
-            "The PBF file the database was loaded from: its header's bounding box is the \
-             rectangle of the sea polygons (geometry/sea). Without it, no sea is built.")
+            "The PBF file whose header's bounding box is the rectangle of the sea polygons \
+             (geometry/sea), instead of the header kept by load in base/header (databases \
+             loaded by older versions have none, and then get no sea without this option).")
   in
   Cmd.v
     (Cmd.info "assemble"
@@ -362,7 +410,8 @@ let assemble_cmd =
           geometry/polygons, geometry/coastlines, geometry/sea (and intermediate stages under \
           geometry/).")
     Term.(
-      const (fun () -> assemble) $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf)
+      const (fun () -> assemble)
+      $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf $ drop_opt)
 
 (* ---- render-pack ---- *)
 

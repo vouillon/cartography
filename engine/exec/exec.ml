@@ -144,30 +144,28 @@ let distinct (sink : sink) =
    worker domains: each task reads a chunk, cuts it into batches and runs the chain on
    them; the calling domain pushes the results downstream in chunk order. *)
 
-(* The scan, and the operators above it, bottom-up. *)
+(* The scan, and the streaming operators above it that work row by row, bottom-up. *)
 let rec fragment (p : Physical.t) =
   match (p.op, p.inputs) with
   | Physical.Scan { table; columns }, [] -> Some (table, columns, [])
-  | (Physical.Filter _ | Physical.Project _), [ input ] ->
+  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ] ->
       Option.map (fun (t, c, ops) -> (t, c, ops @ [ p.op ])) (fragment input)
   | _ -> None
 
-let apply_ops ops (b : Batch.t) =
-  List.fold_left
-    (fun b op ->
-      match (b, op) with
-      | None, _ -> None
-      | Some b, Physical.Filter pred -> Eval.filter pred b
-      | Some (b : Batch.t), Physical.Project exprs ->
-          Some
-            {
-              b with
-              columns = Array.map (fun (Rexpr.Any e) -> Column.Any (Eval.eval e b)) exprs;
-            }
-      | Some _, _ -> invalid_arg "Exec.apply_ops")
-    (Some b) ops
+(* The operators of a fragment as a chain of sinks into [sink], bottom-up. *)
+let chain ~batch_size ops (sink : Sink.t) =
+  List.fold_right
+    (fun op sink ->
+      match op with
+      | Physical.Filter pred -> filter pred sink
+      | Physical.Project exprs -> project exprs sink
+      | Physical.Flat_map { name; inputs; passthrough; outputs; origin; kept; ordinal; f } ->
+          Flat_map_op.flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
+            ~origin f sink
+      | _ -> invalid_arg "Exec.chain")
+    ops sink
 
-let parallel_scan ~batch_size table columns ops sink =
+let parallel_scan ~batch_size ~scratch table columns ops sink =
   let rec leading = function Physical.Filter p :: rest -> p :: leading rest | _ -> [] in
   let keep = Option.value (zone_filter table columns (leading ops)) ~default:(fun _ -> true) in
   let chunks =
@@ -178,21 +176,27 @@ let parallel_scan ~batch_size table columns ops sink =
       let cols = Table.read_chunk ~columns table chunks.(k) in
       let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
       let out = ref [] and pos = ref 0 in
+      let local = chain ~batch_size ops { push = (fun b -> out := b :: !out); finish = ignore } in
       while !pos < n do
         let len = min batch_size (n - !pos) in
         let sub (Column.Any c) = Column.Any (Column.sub c ~pos:!pos ~len) in
-        Option.iter
-          (fun b -> out := b :: !out)
-          (apply_ops ops { length = len; columns = Array.map sub cols; selection = None });
+        local.push { length = len; columns = Array.map sub cols; selection = None };
         pos := !pos + len
       done;
-      List.rev !out)
-    (fun _ batches -> List.iter sink.push batches);
+      (* Results waiting to be pushed are counted in the budget (at most [2 * domains]
+         row groups are in flight). *)
+      let bytes = List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 !out in
+      Scratch.force scratch bytes;
+      (List.rev !out, bytes))
+    (fun _ (batches, bytes) ->
+      Fun.protect
+        ~finally:(fun () -> Scratch.release scratch bytes)
+        (fun () -> List.iter sink.push batches));
   sink.finish ()
 
 (* ---- Collecting ---- *)
 
-let collector (schema : Schema.t) =
+let collector ?scratch (schema : Schema.t) =
   let builders = ref None in
   let get b =
     match !builders with
@@ -205,6 +209,8 @@ let collector (schema : Schema.t) =
   let push (b : Batch.t) =
     let b = Keys.compact b in
     let bs = get b in
+    (* The result is counted in the budget until the query ends. *)
+    Option.iter (fun s -> Scratch.force s (Store.columns_bytes b.columns)) scratch;
     Array.iteri
       (fun k (Builder.Any bld) ->
         Builder.append bld (Column.cast (Builder.ty bld) b.columns.(k)) ~pos:0 ~len:b.length)
@@ -226,10 +232,11 @@ let types (schema : Schema.t) = Array.map (fun (e : Schema.entry) -> e.ty) schem
 let rec run_ctx ctx (p : Physical.t) sink =
   let batch_size = ctx.batch_size in
   match (p.op, p.inputs) with
-  | (Physical.Scan _ | Physical.Filter _ | Physical.Project _), _
+  | (Physical.Scan _ | Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), _
     when Engine_pool.Pool.parallel () && Option.is_some (fragment p) ->
       let table, columns, ops = Option.get (fragment p) in
-      if Table.chunk_count table > 1 then parallel_scan ~batch_size table columns ops sink
+      if Table.chunk_count table > 1 then
+        parallel_scan ~batch_size ~scratch:ctx.scratch table columns ops sink
       else run_sequential ctx p sink
   | _ -> run_sequential ctx p sink
 
@@ -248,34 +255,72 @@ and run_sequential ctx (p : Physical.t) sink =
       run_ctx ctx input
         (Sort_op.sort ~batch_size ~scratch:ctx.scratch ~keys (types input.schema) sink)
   | Physical.Merge_join { kind; left_keys; right_keys }, [ left; right ] ->
+      (* The right rows stay in the chunks of their store (in memory or spilled), read in
+         order: never concatenated. *)
       let store = store ctx right in
-      if Store.spilled store then
-        Fun.protect
-          ~finally:(fun () -> Store.free store)
-          (fun () ->
-            run_ctx ctx left
-              (Join_op.merge_join ~batch_size kind left_keys right_keys (types right.schema)
-                 (Join_op.right_of_store store) sink))
-      else
-        in_memory ctx.scratch store (fun right_columns ->
-            run_ctx ctx left
-              (Join_op.merge_join ~batch_size kind left_keys right_keys (types right.schema)
-                 (Join_op.right_of_columns right_columns) sink))
+      Fun.protect
+        ~finally:(fun () -> Store.free store)
+        (fun () ->
+          run_ctx ctx left
+            (Join_op.merge_join ~batch_size kind left_keys right_keys (types right.schema)
+               (Join_op.right_of_store store) sink))
   | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
+      (* The right rows and their index must fit in the budget together: otherwise the
+         join is partitioned by key range. *)
       let store = store ctx right in
+      let index_bytes = Key_index.bytes_per_row * Store.length store in
+      let fits = (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
       match Settings.memory () with
-      | Some budget when Store.spilled store ->
+      | Some budget when not fits ->
+          Store.spill store;
           run_ctx ctx left
             (Join_op.lookup_join_partitioned ~batch_size ~scratch:ctx.scratch ~budget kind
                left_key right_key (types left.schema) (types right.schema) store sink)
       | _ ->
-          in_memory ctx.scratch store (fun right_columns ->
-              run_ctx ctx left (Join_op.lookup_join kind left_key right_key right_columns sink)))
+          if not fits then Scratch.force ctx.scratch index_bytes;
+          Fun.protect
+            ~finally:(fun () ->
+              Scratch.release ctx.scratch index_bytes;
+              Store.free store)
+            (fun () ->
+              let chunks =
+                match Store.chunk_count store with
+                | 0 -> [| Store.to_columns store |]
+                | n -> Array.init n (Store.read store)
+              in
+              run_ctx ctx left (Join_op.lookup_join kind left_key right_key chunks sink)))
   | Physical.Group_by { keys; aggs }, [ input ] ->
-      run_ctx ctx input (Group_op.group_by ~batch_size input.schema keys aggs sink)
+      let make ~prime sink =
+        Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size input.schema keys aggs sink
+      in
+      run_ctx ctx input
+        (if keys <> [] && Engine_pool.Pool.parallel () then
+           let columns =
+             keys
+             @ List.concat_map
+                 (fun (Rexpr.Any_agg a) ->
+                   match a with
+                   | Rexpr.Min _ | Rexpr.Max _ | Rexpr.First _ | Rexpr.Last _ | Rexpr.List _ ->
+                       Rexpr.agg_inputs a
+                   | _ -> [])
+                 (Array.to_list aggs)
+           in
+           Chunked.sink ~scratch:ctx.scratch ~keys ~columns ~make sink
+         else make ~prime:None sink)
   | Physical.Distinct, [ input ] -> run_ctx ctx input (distinct sink)
   | Physical.Window { within; funcs; _ }, [ input ] ->
-      run_ctx ctx input (Window_op.window within funcs sink)
+      run_ctx ctx input
+        (if within <> [] && Engine_pool.Pool.parallel () then
+           Chunked.sink ~scratch:ctx.scratch ~keys:within
+             ~columns:
+               (within
+               @ List.concat_map
+                   (fun (Rexpr.Any_win w) ->
+                     match w with Rexpr.Lag _ | Rexpr.Lead _ -> Rexpr.win_inputs w | _ -> [])
+                   (Array.to_list funcs))
+             ~make:(fun ~prime:_ sink -> Window_op.window within funcs sink)
+             sink
+         else Window_op.window within funcs sink)
   | Physical.Limit n, [ input ] ->
       (* Stops the input once [n] rows have gone through. *)
       let exception Done in
@@ -295,20 +340,15 @@ and run_sequential ctx (p : Physical.t) sink =
       in
       (if n > 0 then try run_ctx ctx input { push; finish = ignore } with Done -> ());
       sink.finish ()
+  | Physical.Flat_map { name; inputs; passthrough; outputs; origin; kept; ordinal; f }, [ input ] ->
+      run_ctx ctx input
+        (Flat_map_op.flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
+           ~origin f sink)
   | Physical.Union, inputs ->
       (* Each input in turn, finished once at the end. *)
       List.iter (fun input -> run_ctx ctx input { sink with finish = ignore }) inputs;
       sink.finish ()
   | _ -> invalid_arg "Exec.run: malformed plan"
-
-(* The rows of a store that did not spill, as one chunk: the chunks are concatenated and
-   dropped, the reservation moves to the concatenation until [f] returns. *)
-and in_memory scratch store f =
-  let columns = Store.to_columns store in
-  let bytes = Store.columns_bytes columns in
-  Store.free store;
-  Scratch.force scratch bytes;
-  Fun.protect ~finally:(fun () -> Scratch.release scratch bytes) (fun () -> f columns)
 
 (* The rows of a plan in a store, within the memory budget. *)
 and store ctx (p : Physical.t) =
@@ -333,21 +373,34 @@ let default_scratch () = Filename.concat (Filename.get_temp_dir_name ()) "osm-ng
    heap hundreds of times per query. Raised once, unless OCAMLRUNPARAM sets it. *)
 let gc_tuned = Atomic.make false
 
-let tune_gc () =
-  if not (Atomic.exchange gc_tuned true) then
-    (let set_by_user =
-       match Sys.getenv_opt "OCAMLRUNPARAM" with
-       | Some p -> List.exists (fun o -> String.length o > 0 && o.[0] = 'M') (String.split_on_char ',' p)
-       | None -> false
-     in
-     if not set_by_user then Gc.set { (Gc.get ()) with custom_major_ratio = 200 })
+external set_mmap_threshold : int -> bool = "osmng_set_mmap_threshold"
 
-let run ?(batch_size = default_batch_size) (p : Physical.t) sink =
+let set_by_user c =
+  match Sys.getenv_opt "OCAMLRUNPARAM" with
+  | Some p -> List.exists (fun o -> String.length o > 0 && o.[0] = c) (String.split_on_char ',' p)
+  | None -> false
+
+(* With a memory budget, memory matters more than GC time: dead buffers are collected
+   sooner (default ratio, 44), and buffers of 16 kB and more are mappings of their own,
+   returned to the system when freed (unless MALLOC_MMAP_THRESHOLD_ is set). *)
+let tune_gc () =
+  if not (Atomic.exchange gc_tuned true) then begin
+    let budget = Settings.memory () <> None in
+    if not (set_by_user 'M') then
+      Gc.set { (Gc.get ()) with custom_major_ratio = (if budget then 44 else 200) };
+    if budget && Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None then
+      ignore (set_mmap_threshold 16384 : bool)
+  end
+
+let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   tune_gc ();
   let root = match scratch_root p with Some r -> r | None -> default_scratch () in
-  Scratch.with_scratch root (fun scratch -> run_ctx { batch_size; scratch } p sink)
+  Scratch.with_scratch root (fun scratch -> f { batch_size; scratch })
+
+let run ?batch_size (p : Physical.t) sink = with_ctx ?batch_size p (fun ctx -> run_ctx ctx p sink)
 
 let collect ?batch_size (p : Physical.t) =
-  let sink, result = collector p.schema in
-  run ?batch_size p sink;
-  result ()
+  with_ctx ?batch_size p (fun ctx ->
+      let sink, result = collector ~scratch:ctx.scratch p.schema in
+      run_ctx ctx p sink;
+      result ())

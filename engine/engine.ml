@@ -14,6 +14,11 @@ module Config = struct
   let domains = S.domains
   let parse_size = S.parse_size
   let scratch_peak () = Atomic.get Engine_exec.Scratch.max_peak
+  let set_parallel_chunk_rows = S.set_chunk_rows
+end
+
+module Memory = struct
+  include Engine_exec.Memstat
 end
 
 module Type = struct
@@ -274,6 +279,7 @@ module Plan = struct
     | Window
     | Limit
     | Union
+    | Flat_map of string
 
   let operator (p : t) =
     match p.op with
@@ -288,6 +294,7 @@ module Plan = struct
     | P.Physical.Window _ -> Window
     | P.Physical.Limit _ -> Limit
     | P.Physical.Union -> Union
+    | P.Physical.Flat_map { name; _ } -> Flat_map name
 
   let scanned_columns (p : t) =
     match p.op with
@@ -345,6 +352,12 @@ module Row = struct
       (Array.map (fun (D.Column.Any c) -> D.Column.value c r.row) r.batch.batch.columns)
 end
 
+module Rows = struct
+  type t = (P.Expr.record_out -> unit) -> unit
+
+  let add (t : t) f = t f
+end
+
 module Q = struct
   type t = P.Logical.t
 
@@ -368,6 +381,66 @@ module Q = struct
     w
 
   let limit = P.Logical.limit
+
+  let flat_map ?ordinal name def inputs f q =
+    P.Logical.flat_map ~name ?ordinal ~origin:(P.Table.def_id def)
+      ~outputs:(P.Table.declared def) inputs
+      (fun schema b ->
+        let batch = { Batch.schema; batch = b } in
+        fun row emit -> f { Row.batch; row } emit)
+      q
+
+  (* One output per list, of its element type, named like it; then the input's other
+     columns and the outputs in the input's column order. *)
+  let unnest ?ordinal lists (q : t) =
+    let context = "Q.unnest" in
+    let lists = P.Exprs.to_list lists in
+    if lists = [] then P.Error.fail "%s: no list column" context;
+    let positions =
+      List.map (fun (P.Expr.Any e) -> P.Schema.resolve ~context q.schema e) lists
+    in
+    let def = P.Table.define "unnest" in
+    List.iter
+      (fun i ->
+        match q.schema.(i).ty with
+        | D.Type.Any (D.Type.List elt) ->
+            ignore (P.Table.column def elt q.schema.(i).name : _ P.Expr.t)
+        | D.Type.Any ty ->
+            P.Error.fail "%s: %s has type %s, not a list" context
+              (P.Schema.display q.schema.(i))
+              (D.Type.to_string ty))
+      positions;
+    let fm =
+      P.Logical.flat_map ~name:"unnest" ?ordinal ~origin:(P.Table.def_id def)
+        ~outputs:(P.Table.declared def) (P.Exprs.of_list lists)
+        (fun _ (b : D.Batch.t) ->
+          (* Per input row: each list as an array of slots. *)
+          let slots_of (D.Column.Any c) i : P.Expr.slot array =
+            match D.Column.ty c with
+            | D.Type.List elt -> (
+                match D.Column.get_opt c i with
+                | None -> [||]
+                | Some l -> Array.of_list (List.map (fun v -> P.Expr.Set (elt, v)) l))
+            | _ -> assert false
+          in
+          fun row emit ->
+            let values = Array.map (fun c -> slots_of c row) b.columns in
+            let n = Array.fold_left (fun n a -> max n (Array.length a)) 0 values in
+            for k = 0 to n - 1 do
+              emit (fun (r : P.Expr.record_out) ->
+                  Array.iteri
+                    (fun j a -> if k < Array.length a then r.slots.(j) <- a.(k))
+                    values)
+            done)
+        q
+    in
+    let w = Array.length q.schema in
+    let rec index x = function [] -> None | y :: r -> if x = y then Some 0 else Option.map succ (index x r) in
+    let order =
+      List.init w (fun i -> match index i positions with Some j -> w + j | None -> i)
+      @ match ordinal with Some _ -> [ w + List.length positions ] | None -> []
+    in
+    P.Logical.reorder order fm
   let union = P.Logical.union
   let bind = P.Logical.bind
   let alias = P.Logical.alias
