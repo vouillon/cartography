@@ -49,13 +49,16 @@ const loadavg = () => osLoad().map((l) => l.toFixed(1)).join(' ');
 
 // ---- The native reference ----
 
-function native(pack, queries) {
+// With `polyline`, each route's polyline too (not for the random batches: on
+// Luxembourg, 10,000 polylines would be too much text).
+function native(pack, queries, polyline = true) {
   const file = join(plan.tmp, 'queries.txt');
   writeFileSync(file, queries.map((q) => q.map((v) => (v === Infinity ? 'inf' : String(v))).join(' ')).join('\n') + '\n');
-  const out = execFileSync(plan.cch, ['route', pack, file, '--polyline', '1'], { maxBuffer: 1 << 30 }).toString().trimEnd().split('\n');
+  const out = execFileSync(plan.cch, ['route', pack, file, '--polyline', polyline ? '1' : '0'], { maxBuffer: 1 << 30 }).toString().trimEnd().split('\n');
   const res = [];
-  for (let i = 0; i < out.length; i += 2)
-    res.push({ fields: out[i].split(' ').map(Number), polyline: out[i + 1].split(' ').slice(1).map((w) => Math.fround(Number(w))) });
+  const step = polyline ? 2 : 1;
+  for (let i = 0; i < out.length; i += step)
+    res.push({ fields: out[i].split(' ').map(Number), polyline: polyline ? out[i + 1].split(' ').slice(1).map((w) => Math.fround(Number(w))) : null });
   return res;
 }
 
@@ -120,7 +123,7 @@ async function routePixels(cdp, s, poly, width, height, ends) {
 // ---- One page: a region with a target build ----
 
 async function region(cdp, r, target) {
-  const pack = join(plan.data, `${r.name}.routing`);
+  const pack = join(r.data || plan.data, `${r.name}.routing`);
   // The map: the chunked map (M6b, map=NAME.map) or the M6a pack (pack=NAME.pack).
   const map = plan.map === 'pack' ? `pack=data/${r.name}.pack` : `map=data/${r.name}.map`;
   const query = `${map}&routing=data/${r.name}.routing&view=${r.view.join(',')}` + (target === 'js' ? '&target=js' : '');
@@ -222,7 +225,7 @@ async function region(cdp, r, target) {
     for (let i = 0; i < plan.random; i++)
       queries.push([i % 4, x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), 1e300]);
     const res = await evaluate(cdp, s, `(() => { const r = __map.routeMany(${JSON.stringify(queries)}); r.results = Array.from(r.results); return r; })()`);
-    const ref = native(pack, queries);
+    const ref = native(pack, queries, false);
     let bad = 0, sumCost = 0, sumLength = 0, routes = 0;
     for (let i = 0; i < queries.length; i++) {
       const mine = res.results.slice(16 * i, 16 * i + 16);
@@ -244,6 +247,128 @@ async function region(cdp, r, target) {
   }
   const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
   if (errors.length) fail(`${r.name} ${target}: errors ${JSON.stringify(errors).slice(0, 500)}`);
+  await page.detach();
+}
+
+// ---- Cell packs (M8) ----
+
+async function waitSettled(cdp, s, logged, timeout = 120000) {
+  const t0 = Date.now();
+  for (;;) {
+    const st = await evaluate(cdp, s, '__map.routeState()');
+    if (st.pending === 0 && st.logged >= logged) return st;
+    if (Date.now() - t0 > timeout) return st;
+    await sleep(50);
+  }
+}
+
+const kB = (b) => `${(b / 1e3).toFixed(0)} kB`;
+
+async function cellsRegion(cdp, r) {
+  const c = r.cells;
+  const pack = join(r.data || plan.data, `${r.name}.routing`);
+  const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${c.view.join(',')}`;
+  const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
+  const s = page.sessionId;
+  report.push(`${r.name} (cells, strict mode): ${page.state} in ${page.load_ms} ms`);
+  if (page.state !== 'ready') {
+    fail(`${r.name} cells: page not ready: ${page.state}`);
+    await page.detach();
+    return;
+  }
+  if (!(await evaluate(cdp, s, '__map.settled(120000)'))) fail(`${r.name} cells: chunks not settled`);
+  note(await evaluate(cdp, s, '__map.routingInfo'));
+  let st = await evaluate(cdp, s, '__map.routeState()');
+  if (!st.cells || st.cells.loaded !== 0) fail(`${r.name} cells: expected only T loaded, got ${JSON.stringify(st.cells)}`);
+  note(`start: T only, ${kB(st.cells.fetched)} fetched (manifest + T) of ${kB(st.cells.total)} of chunks; ${st.cells.count} cells`);
+  // Short route, strict mode, clicks.
+  const sh = c.short;
+  await evaluate(cdp, s, `(() => { const sel = document.getElementById('profile');
+    const o = Array.from(sel.options).find(o => o.textContent === ${JSON.stringify(sh.profile)});
+    sel.value = o.value; sel.dispatchEvent(new Event('change')); return 0; })()`);
+  await evaluate(cdp, s, `document.querySelector('#routing button').click(); __map.clearRouteLog(); 0`);
+  const p0 = await px(cdp, s, sh.from), p1 = await px(cdp, s, sh.to);
+  await click(cdp, s, p0);
+  await click(cdp, s, p1);
+  st = await waitSettled(cdp, s, 1);
+  const log = await routeLog(cdp, s);
+  if (log.length !== 1) fail(`${r.name} cells short: ${log.length} routes logged`);
+  else {
+    const { bad } = compareLog(pack, log, `${r.name} cells short`);
+    const e = log[0];
+    if (e[7] !== 0) fail(`${r.name} cells short: no route (status ${e[7]})`);
+    note(`short route (strict, ${sh.profile}): ${(e[9] / 1e4).toFixed(3)} km, = native monolithic: ${bad === 0 ? 'yes' : 'NO'}; ` +
+      `${st.cells.loaded} of ${st.cells.count} cells loaded, ${kB(st.cells.fetched)} fetched in ${st.cells.fetches} requests ` +
+      `(${(100 * st.cells.fetched / st.cells.total).toFixed(1)}% of the chunks); last customisation ${st.cells.customCells} cells ${st.cells.cellMs.toFixed(1)} ms, T ${st.cells.tMs.toFixed(1)} ms`);
+  }
+  // Drag the destination.
+  {
+    await evaluate(cdp, s, '__map.clearRouteLog(); 0');
+    const e = log[0] || [];
+    const start = (await evaluate(cdp, s, `__map.frameToScreen(${e[19]}, ${e[20]})`)).map(Math.round);
+    const goal = await px(cdp, s, c.drag);
+    await mouse(cdp, s, 'mousePressed', start[0], start[1], { clickCount: 1, buttons: 1 });
+    const steps = 8;
+    for (let i = 1; i <= steps; i++) {
+      const p = [Math.round(start[0] + ((goal[0] - start[0]) * i) / steps), Math.round(start[1] + ((goal[1] - start[1]) * i) / steps)];
+      await mouse(cdp, s, 'mouseMoved', p[0], p[1], { buttons: 1 });
+    }
+    await mouse(cdp, s, 'mouseReleased', goal[0], goal[1], { clickCount: 1 });
+    st = await waitSettled(cdp, s, 1);
+    const drag = await routeLog(cdp, s);
+    const dr = compareLog(pack, drag, `${r.name} cells drag`);
+    if (drag.length === 0) fail(`${r.name} cells drag: no route logged`);
+    note(`drag: ${drag.length} reroutes, all = native: ${dr.bad === 0 ? 'yes' : 'NO'}; ${st.cells.loaded} cells loaded, ${kB(st.cells.fetched)} fetched`);
+  }
+  // Long route, hybrid mode (lazy fetches while unpacking).
+  {
+    const ok = await evaluate(cdp, s, '__map.routeHybrid(true)');
+    if (!ok) fail(`${r.name} cells: no hybrid mode`);
+    await evaluate(cdp, s, `document.querySelector('#routing button').click(); __map.clearRouteLog(); 0`);
+    const before = (await evaluate(cdp, s, '__map.routeState()')).cells;
+    const q0 = await toFrame(cdp, s, await px(cdp, s, c.long.from));
+    const q1 = await toFrame(cdp, s, await px(cdp, s, c.long.to));
+    await evaluate(cdp, s, `(() => { const sel = document.getElementById('profile'); sel.value = '${c.long.metric}'; sel.dispatchEvent(new Event('change')); __map.clearRouteLog(); return 0; })()`);
+    const t0 = Date.now();
+    await evaluate(cdp, s, `__map.setRoute(${q0[0]}, ${q0[1]}, ${q1[0]}, ${q1[1]}) || 0`);
+    st = await waitSettled(cdp, s, 1);
+    const ms = Date.now() - t0;
+    const lg = await routeLog(cdp, s);
+    const last = lg.slice(-1);
+    const { bad } = compareLog(pack, last, `${r.name} cells long`);
+    if (!last.length || last[0][7] !== 0) fail(`${r.name} cells long: no route`);
+    note(`long route (hybrid, metric ${c.long.metric}): ${last.length ? (last[0][9] / 1e4).toFixed(3) : '?'} km in ${ms} ms, = native monolithic: ${bad === 0 ? 'yes' : 'NO'}; ` +
+      `cells ${before.loaded} -> ${st.cells.loaded} of ${st.cells.count}, fetched ${kB(st.cells.fetched - before.fetched)} more (${st.cells.fetches - before.fetches} requests)`);
+    await evaluate(cdp, s, '__map.routeHybrid(false)');
+  }
+  // Every cell, then random queries.
+  if (plan.random) {
+    const t0 = Date.now();
+    await evaluate(cdp, s, '__map.routeLoadAll().then(() => 0)');
+    st = await evaluate(cdp, s, '__map.routeState()');
+    note(`all cells: ${st.cells.loaded} of ${st.cells.count} loaded in ${Date.now() - t0} ms (fetch, load, customise), ${kB(st.cells.fetched)} fetched; ` +
+      `wasm memory ${(st.memoryBytes / 1048576).toFixed(1)} MB, runtime ${(st.runtimeBytes / 1048576).toFixed(1)} MB`);
+    const [x0, y1] = await toFrame(cdp, s, await px(cdp, s, [r.box[0], r.box[1]]));
+    const [x1, y0] = await toFrame(cdp, s, await px(cdp, s, [r.box[2], r.box[3]]));
+    let seed = 2463534242;
+    const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+    const queries = [];
+    for (let i = 0; i < plan.random; i++)
+      queries.push([i % 4, x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), x0 + rnd() * (x1 - x0), Math.min(y0, y1) + rnd() * Math.abs(y1 - y0), 1e300]);
+    const res = await evaluate(cdp, s, `(() => { const r = __map.routeMany(${JSON.stringify(queries)}); r.results = Array.from(r.results); return r; })()`);
+    const ref = native(pack, queries, false);
+    let bad = 0;
+    for (let i = 0; i < queries.length; i++) {
+      const d = differences(res.results.slice(16 * i, 16 * i + 16), ref[i].fields);
+      if (d.length && ++bad <= 3) fail(`${r.name} cells random query ${i}: ${d.join(', ')}`);
+    }
+    note(`random: ${queries.length} queries, ${res.routes} routes, every field = native monolithic: ${bad === 0 ? 'yes' : `NO (${bad})`}`);
+    const tm = await evaluate(cdp, s, `__map.routeTimings(${JSON.stringify(queries.slice(0, 2000))}, 5)`);
+    note(`  in-page timings (cells, all loaded): snap ${tm.snapUs.toFixed(1)} µs, CCH queries ${tm.queryUs.toFixed(1)} µs, unpack + polyline ${tm.unpackUs.toFixed(1)} µs ` +
+      `(customisation: see the HUD figures above; here it is a no-op, every part being up to date)`);
+  }
+  const errors = page.errors.concat(await evaluate(cdp, s, '__map.errors()'));
+  if (errors.length) fail(`${r.name} cells: errors ${JSON.stringify(errors).slice(0, 500)}`);
   await page.detach();
 }
 
@@ -274,7 +399,8 @@ if (!browser) {
 try {
   const version = await browser.cdp.send('Browser.getVersion');
   console.log(`browser: ${version.product} (${browser.bin}), GL: ${browser.gl}`);
-  for (const target of plan.targets) for (const r of plan.regions) await region(browser.cdp, r, target);
+  for (const target of plan.targets) for (const r of plan.regions) if (r.cases.length || plan.random) await region(browser.cdp, r, target);
+  for (const r of plan.regions) if (r.cells) await cellsRegion(browser.cdp, r);
 } finally {
   await stop(browser);
 }

@@ -5,6 +5,16 @@
 
 use cch::ffi::{self, Handle, OUT_LEN, OUT_POINTS};
 
+/// Copies bytes into an `rt_alloc` buffer (null for no bytes).
+fn copy_in(bytes: &[u8]) -> *mut u8 {
+    let p = ffi::rt_alloc(bytes.len());
+    if !p.is_null() {
+        // SAFETY: `p` holds `bytes.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+    }
+    p
+}
+
 /// An open routing pack.
 pub struct Runtime {
     h: *mut Handle,
@@ -24,6 +34,36 @@ impl Runtime {
             ffi::rt_open(p, bytes.len())
         };
         if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+    }
+
+    /// Opens a cell pack's manifest (`rt_cells_open`).
+    pub fn open_cells(manifest: &[u8]) -> Result<Self, i32> {
+        let p = copy_in(manifest);
+        if p.is_null() {
+            return Err(ffi::ERR_ARG);
+        }
+        // SAFETY: `p` holds the bytes; `rt_cells_open` takes it.
+        let h = unsafe { ffi::rt_cells_open(p, manifest.len()) };
+        if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+    }
+
+    /// `rt_cells_load` of a chunk.
+    pub fn load(&mut self, part: u32, bytes: &[u8]) -> i32 {
+        let p = copy_in(bytes);
+        // SAFETY: open handle; `p` holds the bytes and is taken.
+        unsafe { ffi::rt_cells_load(self.h, part, p, bytes.len()) }
+    }
+
+    /// `rt_cells_unload`.
+    pub fn unload(&mut self, part: u32) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_cells_unload(self.h, part) }
+    }
+
+    /// `rt_cells_hybrid`.
+    pub fn hybrid(&mut self, on: bool) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_cells_hybrid(self.h, on as u32) }
     }
 
     /// The result record.

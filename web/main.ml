@@ -735,15 +735,16 @@ and load_routing_from url =
         | [ w; p ] ->
             let fetch_ms = now () -. t0 in
             Routing.instantiate w
-            |> Promise.map (fun exports ->
+            |> Promise.then_ (fun exports ->
                 let t1 = now () in
-                let r = Routing.open_ exports p in
+                Routing.open_any exports p ~url ~hybrid:(param "routemode" = Some "hybrid")
+                |> Promise.map (fun r ->
                 let open_ms = now () -. t1 in
                 Some
                   ( r,
                     Printf.sprintf "%s: %.0f kB, wasm %.0f kB · fetch %.0f ms · open %.1f ms · %d kB allocated"
                       url (float p##.byteLength /. 1e3) (float w##.byteLength /. 1e3) fetch_ms open_ms
-                      (Routing.runtime_bytes r / 1000) ))
+                      (Routing.runtime_bytes r / 1000) )))
         | _ -> assert false)
 
 let () =

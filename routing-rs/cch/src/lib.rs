@@ -22,6 +22,10 @@
 //! - [`snap`]: nearest open road segment (a packed R-tree built at load).
 //! - [`route`]: routing between snapped positions (mid-edge endpoints),
 //!   distance, time and polyline, with no allocation after load.
+//! - [`cells`]: the routing pack in cells (version 2, M8): manifest, skeleton
+//!   T, cell chunks, each loadable from a byte range.
+//! - [`cellrt`]: routing on any set of loaded cells: decomposed customisation,
+//!   strict and hybrid modes, queries and unpacking that name a missing cell.
 //! - [`ffi`]: the C-style export table of the wasm module (and of the native
 //!   tests and tools), with its memory protocol.
 //!
@@ -47,6 +51,8 @@ extern crate alloc;
 // give the same results). No host API is used: no files, threads or clocks.
 extern crate std;
 
+pub mod cellrt;
+pub mod cells;
 pub mod customize;
 pub mod ffi;
 pub mod flat;

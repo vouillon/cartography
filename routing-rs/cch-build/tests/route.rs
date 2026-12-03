@@ -426,3 +426,37 @@ fn largest_scc_is_a_largest_component() {
         assert_eq!(scc_size(u), largest, "seed {seed}: not maximal");
     }
 }
+
+#[test]
+fn cell_pack_snap_and_route_do_not_allocate() {
+    // Loads and the first customisation allocate; snaps and routes do not.
+    for seed in 0..4u64 {
+        let mut rng = Rng::new(seed + 40);
+        let s = synth::pack(&mut rng, 600, 1000.0, true);
+        let pack = Pack::from_bytes(&s.bytes).unwrap();
+        let cp = cch_build::cells::split(&pack, 100, true);
+        let mf = cch_build::cch::cells::Manifest::from_bytes(&cp.manifest).unwrap();
+        let mut rt = Runtime::open_cells(&cp.manifest).unwrap();
+        for p in 0..=mf.cells() {
+            let (b, e) = mf.range(p);
+            assert_eq!(rt.load(p as u32, &cp.chunks[b as usize..e as usize]), OK);
+        }
+        let metrics = pack.metric_count() as u32;
+        for k in 0..metrics {
+            assert_eq!(rt.customize(k), OK);
+        }
+        let mut allocs = 0u64;
+        let mut routes = 0;
+        for q in 0..400 {
+            let k = q % metrics;
+            let (a, b) = (query_point(&mut rng, &pack, s.extent), query_point(&mut rng, &pack, s.extent));
+            let (s0, s1) = counted(&mut allocs, || (rt.snap(0, k, a.0, a.1, f64::INFINITY), rt.snap(1, k, b.0, b.1, f64::INFINITY)));
+            if s0 == OK && s1 == OK && counted(&mut allocs, || rt.route(k)) == OK {
+                routes += 1;
+                counted(&mut allocs, || rt.route_cost(k));
+            }
+        }
+        assert!(routes > 100);
+        assert_eq!(allocs, 0, "snaps and routes on a cell pack allocated");
+    }
+}

@@ -19,13 +19,26 @@
 //! | `rt_customize_weights(handle, metric, ptr, count) -> status` | no | same with caller weights (`u32` per arc, e.g. in an `rt_alloc` buffer) |
 //! | `rt_snap(handle, slot, metric, x, y, max_dist) -> status` | no | snaps a point (frame coordinates) into slot 0 (origin) or 1 (destination) |
 //! | `rt_route(handle, metric, flags) -> status` | no | routes from slot 0 to slot 1, writes the record and the polyline; flag `ROUTE_COST_ONLY` skips the unpacking (cost, kind and query counts only) |
+//! | `rt_cells_open(ptr, len) -> handle` | yes | a router over a cell pack ([`crate::cells`]): the manifest in an `rt_alloc` buffer, which it now owns; nothing loaded yet |
+//! | `rt_cells_load(handle, part, ptr, len) -> status` | yes | loads chunk `part` (0: the skeleton, `c + 1`: cell `c`) from an `rt_alloc` buffer, which it now owns (freed at once if invalid: `ERR_FORMAT`); the polyline arena may move |
+//! | `rt_cells_unload(handle, part) -> status` | no | unloads a part (0: everything) |
+//! | `rt_cells_customize(handle, metric, step) -> status` | yes | `rt_customize` in two steps, to time them: 1 the loaded cells that need it, 2 T |
+//! | `rt_cells_hybrid(handle, on) -> status` | no | hybrid mode (default contributions of unloaded cells, if the pack has them) or strict |
+//!
+//! On a cell handle, `rt_customize` customises the loaded cells that need it
+//! and T, and may allocate the first time a metric is customised on a part
+//! (16 bytes per arc); `rt_snap` returns `NEEDS_CELL` with the cell in
+//! `out[OUT_NEED_CELL]` when an unloaded cell may hold a nearer road;
+//! `rt_route` returns `NEEDS_CELL` when unpacking crosses an unloaded cell
+//! (hybrid mode only: in strict mode a route never leaves the loaded
+//! parts). `rt_customize_weights` is not available (`ERR_ARG`).
 //!
 //! Metrics are numbered as the pack's profiles, then the length metric
 //! (decimetres over every arc, ignoring profile restrictions: for tests).
 //!
 //! # Memory protocol
 //!
-//! Only `rt_alloc` and `rt_open` allocate, hence only they can grow the wasm
+//! Monolithic packs: only `rt_alloc` and `rt_open` allocate, hence only they can grow the wasm
 //! memory and detach typed-array views on it. `rt_open` allocates everything
 //! the other calls need, sized from the pack: the customised metrics (one per
 //! metric), the query and unpacking scratch (bounded stacks, see
@@ -37,6 +50,11 @@
 //! (of the record, of the polyline) after `rt_open` and keeps them until
 //! `rt_close`; checking that `memory.buffer` is still the same object after a
 //! call is cheap and catches a violation.
+//!
+//! Cell packs: `rt_alloc`, `rt_cells_open`, `rt_cells_load` and
+//! `rt_customize` may allocate; `rt_snap`, `rt_route` and `rt_cells_unload`
+//! do not. A caller re-creates its views after those calls if
+//! `memory.buffer` changed, and asks `rt_polyline` again after a load.
 //!
 //! # Status codes
 //!
@@ -60,8 +78,9 @@
 //! without touching any host API.
 
 use crate::Error;
+use crate::cellrt::{CellError, CellRouter, Owned, SnapResult};
 use crate::pack::Pack;
-use crate::route::{Kind, RouteError, Router};
+use crate::route::{Kind, Route, RouteError, Router};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
@@ -86,6 +105,11 @@ pub const ERR_OVERFLOW: i32 = -5;
 pub const ERR_INVALID: i32 = -6;
 /// `rt_open`: not a valid routing pack.
 pub const ERR_FORMAT: i32 = -7;
+
+/// Status: an unloaded cell is needed (`out[OUT_NEED_CELL]`).
+pub const NEEDS_CELL: i32 = 2;
+/// Status: the skeleton of a cell pack is not loaded.
+pub const ERR_NO_SKELETON: i32 = -8;
 
 /// `rt_route` flag: compute the cost only (no unpacking, length or polyline).
 pub const ROUTE_COST_ONLY: u32 = 1;
@@ -156,14 +180,37 @@ pub const SNAP_U: usize = 11;
 pub const SNAP_V: usize = 12;
 /// 1 when `rt_open` uses every array of the pack in place (no copy).
 pub const OUT_ZERO_COPY: usize = 48;
+/// Cell packs: the cell a call needs (after `NEEDS_CELL`), else -1.
+pub const OUT_NEED_CELL: usize = 49;
+/// Cell packs: number of cells.
+pub const OUT_CELLS: usize = 50;
+/// Cell packs: loaded cells.
+pub const OUT_LOADED: usize = 51;
+/// Cell packs: cells customised by the last `rt_customize`.
+pub const OUT_CUSTOM_CELLS: usize = 52;
+/// Cell packs: 1 in hybrid mode.
+pub const OUT_HYBRID: usize = 53;
+/// Cell packs: 1 when the skeleton is loaded.
+pub const OUT_SKELETON: usize = 54;
 
-/// A router over a pack in an owned buffer, and its result record.
+enum Engine {
+    Mono(Owned<Router<'static>>),
+    Cells(Box<CellRouter>),
+}
+
+/// A router over a pack (monolithic, or in cells) and its result record.
 pub struct Handle {
-    // Declared before `buffer`: dropped first, as it borrows from it.
-    router: Router<'static>,
+    engine: Engine,
     out: Box<[f64; OUT_LEN]>,
-    buffer: *mut u64,
-    words: usize,
+}
+
+/// Takes back an `rt_alloc` buffer.
+///
+/// # Safety
+/// `ptr` and `len` come from one `rt_alloc` call, not freed.
+unsafe fn take(ptr: *mut u8, len: usize) -> Box<[u64]> {
+    // SAFETY: by contract, `ptr` is a `Box<[u64]>` of `words(len)` words.
+    unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u64, words(len))) }
 }
 
 static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
@@ -202,17 +249,36 @@ pub extern "C" fn rt_error() -> i32 {
 }
 
 fn put_sizes(h: &mut Handle) {
-    let p = &h.router.pack;
     let o = &mut h.out;
     o[OUT_VERSION] = ABI_VERSION as f64;
-    o[OUT_PROFILES] = p.profiles.len() as f64;
-    o[OUT_POLY_CAPACITY] = h.router.polyline_capacity() as f64;
-    o[OUT_NODES] = p.graph.node_count() as f64;
-    o[OUT_ARCS] = p.graph.edge_count() as f64;
-    o[OUT_EDGES] = p.edge_count() as f64;
-    o[OUT_SEGMENTS] = p.snap_seg.len() as f64;
-    o[OUT_BYTES] = h.router.bytes() as f64;
-    o[OUT_ZERO_COPY] = if p.zero_copy() { 1.0 } else { 0.0 };
+    match &h.engine {
+        Engine::Mono(r) => {
+            let p = &r.pack;
+            o[OUT_PROFILES] = p.profiles.len() as f64;
+            o[OUT_POLY_CAPACITY] = r.polyline_capacity() as f64;
+            o[OUT_NODES] = p.graph.node_count() as f64;
+            o[OUT_ARCS] = p.graph.edge_count() as f64;
+            o[OUT_EDGES] = p.edge_count() as f64;
+            o[OUT_SEGMENTS] = p.snap_seg.len() as f64;
+            o[OUT_BYTES] = r.bytes() as f64;
+            o[OUT_ZERO_COPY] = if p.zero_copy() { 1.0 } else { 0.0 };
+            o[OUT_CELLS] = 0.0;
+        }
+        Engine::Cells(r) => {
+            let m = r.manifest();
+            o[OUT_PROFILES] = m.profiles.len() as f64;
+            o[OUT_POLY_CAPACITY] = r.polyline_capacity() as f64;
+            o[OUT_NODES] = m.sizes[crate::cells::SIZE_RANKS] as f64;
+            o[OUT_EDGES] = m.sizes[crate::cells::SIZE_EDGES] as f64;
+            o[OUT_SEGMENTS] = m.sizes[crate::cells::SIZE_SEGMENTS] as f64;
+            o[OUT_BYTES] = r.bytes() as f64;
+            o[OUT_CELLS] = m.cells() as f64;
+            o[OUT_LOADED] = r.loaded_cells() as f64;
+            o[OUT_HYBRID] = if r.hybrid() { 1.0 } else { 0.0 };
+            o[OUT_SKELETON] = if r.is_loaded(0) { 1.0 } else { 0.0 };
+            o[OUT_ZERO_COPY] = 0.0;
+        }
+    }
 }
 
 /// Opens a routing pack held in an [`rt_alloc`] buffer, taking ownership of
@@ -228,30 +294,156 @@ pub unsafe extern "C" fn rt_open(ptr: *mut u8, len: usize) -> *mut Handle {
         LAST_ERROR.store(ERR_ARG, Ordering::Relaxed);
         return core::ptr::null_mut();
     }
-    // SAFETY: the buffer is live and initialised (zeroed by `rt_alloc`, then
-    // written by the caller) and owned by the handle from now on; it is freed
-    // only in `rt_close`, after the borrowing router is dropped, so `'static`
-    // is never observed beyond the buffer's lifetime.
-    let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, len) };
-    match Pack::from_bytes(bytes) {
-        Ok(pack) => {
-            let mut h = Box::new(Handle {
-                router: Router::new(pack),
-                out: Box::new([0.0; OUT_LEN]),
-                buffer: ptr as *mut u64,
-                words: words(len),
-            });
-            put_sizes(&mut h);
-            LAST_ERROR.store(OK, Ordering::Relaxed);
-            Box::into_raw(h)
-        }
+    // SAFETY: by contract; the buffer is owned by the router from now on
+    // (freed with it, or now if the pack is invalid).
+    let buf = unsafe { take(ptr, len) };
+    match Owned::new(buf, len, |b| Pack::from_bytes(b).map(Router::new)) {
+        Ok(router) => open_handle(Engine::Mono(router)),
         Err(_) => {
-            // SAFETY: same contract as `rt_free`.
-            unsafe { rt_free(ptr, len) };
             LAST_ERROR.store(ERR_FORMAT, Ordering::Relaxed);
             core::ptr::null_mut()
         }
     }
+}
+
+fn open_handle(engine: Engine) -> *mut Handle {
+    let mut out = Box::new([0.0; OUT_LEN]);
+    out[OUT_NEED_CELL] = -1.0;
+    let mut h = Box::new(Handle { engine, out });
+    put_sizes(&mut h);
+    LAST_ERROR.store(OK, Ordering::Relaxed);
+    Box::into_raw(h)
+}
+
+/// Opens a cell pack's manifest held in an [`rt_alloc`] buffer, taking
+/// ownership of it. Nothing is loaded yet. Null on error ([`rt_error`]).
+///
+/// # Safety
+/// As [`rt_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_open(ptr: *mut u8, len: usize) -> *mut Handle {
+    if ptr.is_null() || len == 0 {
+        LAST_ERROR.store(ERR_ARG, Ordering::Relaxed);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: by contract.
+    let buf = unsafe { take(ptr, len) };
+    match CellRouter::new(buf, len) {
+        Ok(r) => open_handle(Engine::Cells(Box::new(r))),
+        Err(_) => {
+            LAST_ERROR.store(ERR_FORMAT, Ordering::Relaxed);
+            core::ptr::null_mut()
+        }
+    }
+}
+
+fn cells(h: &mut Handle) -> Option<&mut CellRouter> {
+    match &mut h.engine {
+        Engine::Cells(r) => Some(r),
+        Engine::Mono(_) => None,
+    }
+}
+
+/// Loads part `part` of a cell pack (0: the skeleton, `c + 1`: cell `c`)
+/// from an [`rt_alloc`] buffer, taking ownership of it in every case.
+///
+/// # Safety
+/// `h` is null or an open handle; `ptr` and `len` as for [`rt_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, part: u32, ptr: *mut u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        // SAFETY: by contract.
+        return match unsafe { handle(h) } {
+            Some(h) => status(h, ERR_ARG),
+            None => ERR_ARG,
+        };
+    }
+    // SAFETY: by contract.
+    let buf = unsafe { take(ptr, len) };
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let s = match cells(h) {
+        None => ERR_ARG,
+        Some(r) => match r.load(part as usize, buf, len) {
+            Ok(()) => OK,
+            Err(Error::Invalid("no such part")) | Err(Error::Invalid("load the skeleton first")) => ERR_ARG,
+            Err(_) => ERR_FORMAT,
+        },
+    };
+    put_sizes(h);
+    status(h, s)
+}
+
+/// Unloads part `part` (0: everything).
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_unload(h: *mut Handle, part: u32) -> i32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let s = match cells(h) {
+        Some(r) => {
+            if r.unload(part as usize).is_ok() {
+                OK
+            } else {
+                ERR_ARG
+            }
+        }
+        None => ERR_ARG,
+    };
+    put_sizes(h);
+    status(h, s)
+}
+
+/// One step of the customisation of a cell pack: 1 the cells, 2 T.
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_customize(h: *mut Handle, metric: u32, step: u32) -> i32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let s = match cells(h) {
+        Some(r) => {
+            let res = match step {
+                1 => r.customize_cells(metric as usize),
+                2 => r.customize_skeleton(metric as usize),
+                _ => Err(CellError::Route(RouteError::BadMetric)),
+            };
+            let n = r.last_customized_cells;
+            h.out[OUT_CUSTOM_CELLS] = n as f64;
+            match res {
+                Ok(()) => OK,
+                Err(e) => cell_error(e),
+            }
+        }
+        None => ERR_ARG,
+    };
+    put_sizes(h);
+    status(h, s)
+}
+
+/// Hybrid (`on` = 1) or strict (0) mode.
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_hybrid(h: *mut Handle, on: u32) -> i32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let s = match cells(h) {
+        Some(r) => {
+            if r.set_hybrid(on == 1).is_ok() {
+                OK
+            } else {
+                ERR_ARG
+            }
+        }
+        None => ERR_ARG,
+    };
+    put_sizes(h);
+    status(h, s)
 }
 
 /// Releases a handle and its pack buffer. Null is ignored.
@@ -263,14 +455,8 @@ pub unsafe extern "C" fn rt_close(h: *mut Handle) {
     if h.is_null() {
         return;
     }
-    // SAFETY: by contract; the router borrowing the buffer is dropped with
-    // the handle before the buffer is freed.
-    unsafe {
-        let b = Box::from_raw(h);
-        let (buffer, words) = (b.buffer, b.words);
-        drop(b);
-        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(buffer, words)));
-    }
+    // SAFETY: by contract; the router owns its buffers and frees them.
+    drop(unsafe { Box::from_raw(h) });
 }
 
 /// The handle behind a pointer, if not null.
@@ -304,7 +490,10 @@ pub unsafe extern "C" fn rt_out(h: *mut Handle) -> *mut f64 {
 pub unsafe extern "C" fn rt_polyline(h: *mut Handle) -> *const f32 {
     // SAFETY: by contract.
     match unsafe { handle(h) } {
-        Some(h) => h.router.polyline().as_ptr(),
+        Some(h) => match &h.engine {
+            Engine::Mono(r) => r.polyline().as_ptr(),
+            Engine::Cells(r) => r.polyline().as_ptr(),
+        },
         None => core::ptr::null(),
     }
 }
@@ -331,7 +520,17 @@ fn customize_status(r: Result<(), Error>) -> i32 {
 pub unsafe extern "C" fn rt_customize(h: *mut Handle, metric: u32) -> i32 {
     // SAFETY: by contract.
     let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
-    let s = customize_status(h.router.customize(metric as usize));
+    let s = match &mut h.engine {
+        Engine::Mono(r) => customize_status(r.customize(metric as usize)),
+        Engine::Cells(r) => match r.customize(metric as usize) {
+            Ok(()) => OK,
+            Err(e) => cell_error(e),
+        },
+    };
+    if let Engine::Cells(r) = &h.engine {
+        h.out[OUT_CUSTOM_CELLS] = r.last_customized_cells as f64;
+    }
+    put_sizes(h);
     status(h, s)
 }
 
@@ -349,8 +548,19 @@ pub unsafe extern "C" fn rt_customize_weights(h: *mut Handle, metric: u32, weigh
     }
     // SAFETY: by contract.
     let w = unsafe { core::slice::from_raw_parts(weights, count) };
-    let s = customize_status(h.router.customize_with(metric as usize, w));
+    let s = match &mut h.engine {
+        Engine::Mono(r) => customize_status(r.customize_with(metric as usize, w)),
+        Engine::Cells(_) => ERR_ARG,
+    };
     status(h, s)
+}
+
+fn cell_error(e: CellError) -> i32 {
+    match e {
+        CellError::Route(e) => route_error(e),
+        CellError::NoSkeleton => ERR_NO_SKELETON,
+        CellError::NeedCell(_) => NEEDS_CELL,
+    }
 }
 
 fn route_error(e: RouteError) -> i32 {
@@ -375,36 +585,67 @@ pub unsafe extern "C" fn rt_snap(h: *mut Handle, slot: u32, metric: u32, x: f64,
     if slot > 1 {
         return status(h, ERR_ARG);
     }
-    let r = h.router.snap(slot as usize, metric as usize, x, y, max_dist);
     let base = OUT_SNAP + SNAP_LEN * slot as usize;
+    h.out[OUT_NEED_CELL] = -1.0;
+    // (found, query x, y, metric, edge, segment, t, x, y, d2, frac, u, v)
+    let r: Result<Option<[f64; 13]>, i32> = match &mut h.engine {
+        Engine::Mono(r) => match r.snap(slot as usize, metric as usize, x, y, max_dist) {
+            Ok(true) => {
+                let e = r.endpoints[slot as usize].unwrap_or_default();
+                let [u, v] = r.pack.edge_ends[e.snap.edge as usize];
+                Ok(Some([
+                    1.0, e.qx, e.qy, e.metric as f64, e.snap.edge as f64, e.snap.seg as f64, e.snap.t, e.snap.x, e.snap.y, e.snap.d2, e.frac,
+                    u as f64, v as f64,
+                ]))
+            }
+            Ok(false) => Ok(None),
+            Err(e) => Err(route_error(e)),
+        },
+        Engine::Cells(r) => match r.snap(slot as usize, metric as usize, x, y, max_dist) {
+            Ok(SnapResult::Found) => {
+                let e = r.endpoints[slot as usize].unwrap_or_default();
+                let (edge, seg, u, v) = r.endpoint_ids(&e);
+                Ok(Some([1.0, e.qx, e.qy, e.metric as f64, edge as f64, seg as f64, e.snap.t, e.snap.x, e.snap.y, e.snap.d2, e.frac, u as f64, v as f64]))
+            }
+            Ok(SnapResult::None) => Ok(None),
+            Ok(SnapResult::NeedCell(c)) => {
+                h.out[OUT_NEED_CELL] = c as f64;
+                Err(NEEDS_CELL)
+            }
+            Err(e) => Err(cell_error(e)),
+        },
+    };
     let rec = &mut h.out[base..base + SNAP_LEN];
     rec.fill(0.0);
     let s = match r {
-        Ok(true) => {
-            let e = h.router.endpoints[slot as usize].unwrap_or_default();
-            let [u, v] = h.router.pack.edge_ends[e.snap.edge as usize];
-            rec[SNAP_FOUND] = 1.0;
-            rec[SNAP_METRIC] = e.metric as f64;
-            rec[SNAP_QX] = e.qx;
-            rec[SNAP_QY] = e.qy;
-            rec[SNAP_EDGE] = e.snap.edge as f64;
-            rec[SNAP_SEG] = e.snap.seg as f64;
-            rec[SNAP_T] = e.snap.t;
-            rec[SNAP_X] = e.snap.x;
-            rec[SNAP_Y] = e.snap.y;
-            rec[SNAP_DIST] = e.snap.d2.sqrt();
-            rec[SNAP_FRAC] = e.frac;
-            rec[SNAP_U] = u as f64;
-            rec[SNAP_V] = v as f64;
+        Ok(Some(v)) => {
+            rec[SNAP_FOUND] = v[0];
+            rec[SNAP_QX] = v[1];
+            rec[SNAP_QY] = v[2];
+            rec[SNAP_METRIC] = v[3];
+            rec[SNAP_EDGE] = v[4];
+            rec[SNAP_SEG] = v[5];
+            rec[SNAP_T] = v[6];
+            rec[SNAP_X] = v[7];
+            rec[SNAP_Y] = v[8];
+            rec[SNAP_DIST] = v[9].sqrt();
+            rec[SNAP_FRAC] = v[10];
+            rec[SNAP_U] = v[11];
+            rec[SNAP_V] = v[12];
             OK
         }
-        Ok(false) => {
+        Ok(None) => {
             rec[SNAP_METRIC] = metric as f64;
             rec[SNAP_QX] = x;
             rec[SNAP_QY] = y;
             NOT_FOUND
         }
-        Err(e) => route_error(e),
+        Err(e) => {
+            rec[SNAP_METRIC] = metric as f64;
+            rec[SNAP_QX] = x;
+            rec[SNAP_QY] = y;
+            e
+        }
     };
     status(h, s)
 }
@@ -421,7 +662,18 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
     for i in OUT_COST..=OUT_VISITED {
         h.out[i] = 0.0;
     }
-    let s = match h.router.route(metric as usize, flags & ROUTE_COST_ONLY == 0) {
+    h.out[OUT_NEED_CELL] = -1.0;
+    let with_path = flags & ROUTE_COST_ONLY == 0;
+    let res: Result<Route, i32> = match &mut h.engine {
+        Engine::Mono(r) => r.route(metric as usize, with_path).map_err(route_error),
+        Engine::Cells(r) => r.route(metric as usize, with_path).map_err(|e| {
+            if let CellError::NeedCell(c) = e {
+                h.out[OUT_NEED_CELL] = c as f64;
+            }
+            cell_error(e)
+        }),
+    };
+    let s = match res {
         Ok(r) => {
             let o = &mut h.out;
             o[OUT_COST] = r.cost as f64;
@@ -437,7 +689,7 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
             o[OUT_VISITED] = r.visited as f64;
             if r.kind == Kind::None { NOT_FOUND } else { OK }
         }
-        Err(e) => route_error(e),
+        Err(e) => e,
     };
     status(h, s)
 }

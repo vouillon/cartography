@@ -1,47 +1,103 @@
-//! Nested-dissection order by inertial flow.
+//! Nested-dissection order.
 //!
-//! A part of the graph is split as follows:
+//! 1. **Reduction** ([`crate::reduce`], `reduce`): trees hanging off the
+//!    graph are peeled, chains of degree-2 nodes become single edges; only
+//!    the core is dissected.
+//! 2. **Dissection** of the core. A part of the graph is split as follows:
+//!    - a part of at most `leaf_size` nodes is a *leaf cell*, ordered by a
+//!      greedy minimum-degree elimination inside the cell;
+//!    - a disconnected part is split into its connected components (no
+//!      separator needed); small components are packed together into leaf
+//!      cells (a disconnected cell is harmless);
+//!    - a connected part is cut by a node separator, the best over
+//!      `directions` inertial directions (projections on lines at angles
+//!      `k π / directions`):
+//!      - [`Cutter::FlowCutter`]: incremental max-flow from the two ends of
+//!        the inertial order, keeping the cut of least expansion with a
+//!        balance floor ([`crate::cutter`]);
+//!      - [`Cutter::Inertial`]: the first and last `source_fraction` of the
+//!        order as sources and sinks, a unit-capacity minimum edge cut,
+//!        turned into a node separator by a minimum vertex cover
+//!        ([`crate::flow`]); the smallest separator wins.
 //!
-//! 1. A part of at most `leaf_size` nodes is a *leaf cell*, ordered by a
-//!    greedy minimum-degree elimination inside the cell.
-//! 2. A disconnected part is split into its connected components (no
-//!    separator needed). Small components are packed together into leaf
-//!    cells; a disconnected cell is harmless.
-//! 3. A connected part is cut by *inertial flow*: for each of four
-//!    directions (east, north, north-east, south-east), project the nodes on
-//!    the direction, take the first and last `source_fraction` of them as
-//!    source and sink sets, and compute a minimum edge cut with unit
-//!    capacities ([`crate::flow::min_cut`]). The edge cut is turned into a
-//!    node separator by a minimum vertex cover of the cut edges
-//!    ([`crate::flow::cut_cover`]). The smallest separator wins (ties:
-//!    better balance, then direction order). The two sides minus the
-//!    separator are dissected recursively.
+//!    The two sides minus the separator are dissected recursively, in
+//!    parallel threads for large parts (`threads`).
+//! 3. **Splicing**: removed nodes go to the lowest ranks of the tree node
+//!    that owns what they hang from: peeled trees (in peel order: no fill)
+//!    first, then chains (nested bisection of each chain, so that its
+//!    elimination tree is logarithmic). A chain goes to the deeper of the
+//!    owners of its two ends (one is an ancestor of the other, since the
+//!    chain is a core edge). Trees that are whole components become leaf
+//!    cells under the root.
 //!
 //! Ranks are given in post-order: the children of a tree node first, then
-//! its own nodes (separator or cell). Separators therefore get the highest
-//! ranks of their part, and every tree node covers a contiguous rank range
-//! (see [`cch::SeparatorTree`]).
+//! its own nodes (spliced nodes, then separator or cell). Separators
+//! therefore get the highest ranks of their part, and every tree node covers
+//! a contiguous rank range (see [`cch::SeparatorTree`]).
 //!
-//! Deterministic: ties are always broken by node id, there is no hashing
-//! and no randomness. The recursion is driven by an explicit task stack.
+//! Deterministic for any number of threads: ties are broken by node id,
+//! there is no hashing and no randomness, and parallel results are stitched
+//! in child order.
 
+use crate::cutter::{FlowCutter, LocalGraph};
 use crate::flow::{self, FlowGraph, FREE, SINK, SOURCE};
+use crate::reduce::{Reduced, bisection_order};
 use crate::undirected::SymGraph;
 use cch::{INVALID, SeparatorTree};
 use std::borrow::Cow;
+
+/// How a connected part is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cutter {
+    /// Inertial flow (edge cut, then vertex cover), one flow per direction.
+    Inertial,
+    /// Incremental flow from the ends of the inertial order (node cuts).
+    FlowCutter,
+}
 
 /// Parameters of the dissection.
 #[derive(Clone, Debug)]
 pub struct OrderConfig {
     /// Parts of at most this many nodes become leaf cells (1..=64).
     pub leaf_size: usize,
-    /// Fraction of a part used as each of the source and sink sets.
+    /// [`Cutter::Inertial`]: fraction of a part used as each of the source
+    /// and sink sets.
     pub source_fraction: f64,
+    /// The cut algorithm.
+    pub cutter: Cutter,
+    /// Number of inertial directions (1..=16).
+    pub directions: usize,
+    /// Peel trees and contract chains first.
+    pub reduce: bool,
+    /// [`Cutter::FlowCutter`]: least share of the non-separator nodes on the
+    /// smaller side.
+    pub min_balance: f64,
+    /// [`Cutter::FlowCutter`]: initial share of each terminal set.
+    pub init_fraction: f64,
+    /// Threads (0: the machine's parallelism, at most 8).
+    pub threads: usize,
 }
 
 impl Default for OrderConfig {
     fn default() -> Self {
-        OrderConfig { leaf_size: 32, source_fraction: 0.25 }
+        OrderConfig {
+            leaf_size: 32,
+            source_fraction: 0.25,
+            cutter: Cutter::FlowCutter,
+            directions: 4,
+            reduce: true,
+            min_balance: 0.2,
+            init_fraction: 0.15,
+            threads: 0,
+        }
+    }
+}
+
+impl OrderConfig {
+    /// The M7 order: inertial flow on the whole graph, four directions, one
+    /// thread.
+    pub fn legacy() -> Self {
+        OrderConfig { cutter: Cutter::Inertial, reduce: false, threads: 1, ..OrderConfig::default() }
     }
 }
 
@@ -54,25 +110,68 @@ pub struct NestedDissection {
     pub tree: SeparatorTree<'static>,
 }
 
-enum Task {
-    /// Dissect these nodes as a child of tree node `parent`.
-    Dissect { nodes: Vec<u32>, parent: u32 },
-    /// Append the own nodes of tree node `id` and close its range.
-    Finish { id: u32, own: Vec<u32> },
+/// A part: a connected or disconnected piece of the core graph.
+struct Part {
+    /// Core ids of its nodes, ascending.
+    ids: Vec<u32>,
+    /// Local CSR (local ids = positions in `ids`).
+    first_out: Vec<u32>,
+    head: Vec<u32>,
 }
 
-struct Dissector<'g> {
-    g: &'g SymGraph,
-    x: Vec<f64>,
-    y: Vec<f64>,
-    cfg: OrderConfig,
-    /// Global → local index scratch, `INVALID` outside the current part.
-    local: Vec<u32>,
-    order: Vec<u32>,
+impl Part {
+    fn n(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// The sub-part induced by the local ids `keep` (ascending).
+    fn sub(&self, keep: &[u32], scratch: &mut Vec<u32>) -> Part {
+        scratch.clear();
+        scratch.resize(self.n(), INVALID);
+        for (i, &v) in keep.iter().enumerate() {
+            scratch[v as usize] = i as u32;
+        }
+        let mut first_out = Vec::with_capacity(keep.len() + 1);
+        first_out.push(0);
+        let mut head = Vec::new();
+        for &v in keep {
+            let (b, e) = (self.first_out[v as usize] as usize, self.first_out[v as usize + 1] as usize);
+            for &w in &self.head[b..e] {
+                let l = scratch[w as usize];
+                if l != INVALID {
+                    head.push(l);
+                }
+            }
+            first_out.push(head.len() as u32);
+        }
+        // Local ids are increasing with core ids, so lists stay sorted.
+        Part { ids: keep.iter().map(|&v| self.ids[v as usize]).collect(), first_out, head }
+    }
+}
+
+/// A dissection tree in pre-order: `parent` (relative), own nodes (core ids,
+/// in rank order).
+#[derive(Default)]
+struct Tree {
     parent: Vec<u32>,
-    begin: Vec<u32>,
-    own_begin: Vec<u32>,
-    end: Vec<u32>,
+    own: Vec<Vec<u32>>,
+}
+
+impl Tree {
+    /// Appends `t` as a child subtree of node `p`.
+    fn graft(&mut self, p: u32, t: Tree) {
+        let off = self.parent.len() as u32;
+        for (i, (q, own)) in t.parent.into_iter().zip(t.own).enumerate() {
+            self.parent.push(if i == 0 { p } else { q + off });
+            self.own.push(own);
+        }
+    }
+}
+
+struct Ctx<'a> {
+    cfg: &'a OrderConfig,
+    x: &'a [f64],
+    y: &'a [f64],
 }
 
 /// Computes a nested-dissection order of `g` using node coordinates (1e-7
@@ -83,177 +182,237 @@ pub fn nested_dissection(g: &SymGraph, lon: &[i32], lat: &[i32], cfg: &OrderConf
     let mut cfg = cfg.clone();
     cfg.leaf_size = cfg.leaf_size.clamp(1, 64);
     cfg.source_fraction = cfg.source_fraction.clamp(0.01, 0.5);
+    cfg.directions = cfg.directions.clamp(1, 16);
+    cfg.min_balance = cfg.min_balance.clamp(0.0, 0.5);
+    if cfg.threads == 0 {
+        cfg.threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
+    }
+    let red = if cfg.reduce { Reduced::new(g) } else { Reduced::identity(g) };
     // Equirectangular projection around the mean latitude.
     let mean_lat = if n == 0 { 0.0 } else { lat.iter().map(|&l| l as f64).sum::<f64>() / n as f64 };
     let k = (mean_lat * 1e-7).to_radians().cos();
-    let mut d = Dissector {
-        g,
-        x: lon.iter().map(|&l| l as f64 * k).collect(),
-        y: lat.iter().map(|&l| l as f64).collect(),
-        cfg,
-        local: vec![INVALID; n],
-        order: Vec::with_capacity(n),
-        parent: Vec::new(),
-        begin: Vec::new(),
-        own_begin: Vec::new(),
-        end: Vec::new(),
+    let x: Vec<f64> = red.core_nodes.iter().map(|&u| lon[u as usize] as f64 * k).collect();
+    let y: Vec<f64> = red.core_nodes.iter().map(|&u| lat[u as usize] as f64).collect();
+    let ctx = Ctx { cfg: &cfg, x: &x, y: &y };
+    let nc = red.core_count();
+    let core_tree = if nc == 0 {
+        Tree::default()
+    } else {
+        let part = Part { ids: (0..nc as u32).collect(), first_out: red.first_out.clone(), head: red.head.clone() };
+        dissect(&ctx, part, cfg.threads)
     };
-    if n > 0 {
-        d.run((0..n as u32).collect());
-    }
-    debug_assert_eq!(d.order.len(), n);
-    NestedDissection {
-        order: d.order,
-        tree: SeparatorTree {
-            parent: Cow::Owned(d.parent),
-            begin: Cow::Owned(d.begin),
-            own_begin: Cow::Owned(d.own_begin),
-            end: Cow::Owned(d.end),
-        },
-    }
+    assemble(g, &red, core_tree, &cfg)
 }
 
-impl Dissector<'_> {
-    fn run(&mut self, all: Vec<u32>) {
-        let mut stack = vec![Task::Dissect { nodes: all, parent: INVALID }];
-        while let Some(task) = stack.pop() {
-            match task {
-                Task::Finish { id, own } => {
-                    self.own_begin[id as usize] = self.order.len() as u32;
-                    self.order.extend_from_slice(&own);
-                    self.end[id as usize] = self.order.len() as u32;
-                }
-                Task::Dissect { nodes, parent } => {
-                    let id = self.parent.len() as u32;
-                    let start = self.order.len() as u32;
-                    self.parent.push(parent);
-                    self.begin.push(start);
-                    self.own_begin.push(start);
-                    self.end.push(start);
-                    let (own, children) = self.split(nodes);
-                    stack.push(Task::Finish { id, own });
-                    // Reverse, so that the first child is processed first.
-                    for c in children.into_iter().rev() {
-                        stack.push(Task::Dissect { nodes: c, parent: id });
-                    }
-                }
-            }
+/// Dissects a part: in parallel while threads remain and the part is large,
+/// then sequentially (explicit stack).
+fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
+    const PARALLEL_MIN: usize = 20_000;
+    if threads <= 1 || part.n() < PARALLEL_MIN {
+        return dissect_seq(ctx, part);
+    }
+    let (own, children) = split(ctx, &part, threads);
+    let mut t = Tree { parent: vec![INVALID], own: vec![own] };
+    // Large children share the threads; small ones run here.
+    let big = children.iter().filter(|c| c.n() >= PARALLEL_MIN).count();
+    let subtrees: Vec<Tree> = if big >= 2 {
+        let share = (threads / big).max(1);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = children
+                .into_iter()
+                .map(|c| if c.n() >= PARALLEL_MIN { Err(s.spawn(move || dissect(ctx, c, share))) } else { Ok(c) })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h {
+                    Ok(c) => dissect_seq(ctx, c),
+                    Err(h) => h.join().expect("dissection thread"),
+                })
+                .collect()
+        })
+    } else {
+        children.into_iter().map(|c| dissect(ctx, c, threads)).collect()
+    };
+    for st in subtrees {
+        t.graft(0, st);
+    }
+    t
+}
+
+fn dissect_seq(ctx: &Ctx, part: Part) -> Tree {
+    let mut t = Tree::default();
+    let mut stack: Vec<(Part, u32)> = vec![(part, INVALID)];
+    while let Some((p, parent)) = stack.pop() {
+        let id = t.parent.len() as u32;
+        let (own, children) = split(ctx, &p, 1);
+        t.parent.push(parent);
+        t.own.push(own);
+        // Reverse, so that the first child is numbered first (pre-order).
+        for c in children.into_iter().rev() {
+            stack.push((c, id));
         }
     }
+    t
+}
 
-    /// Builds the local graph of `nodes` (local ids = positions in `nodes`).
-    fn local_graph(&mut self, nodes: &[u32]) -> FlowGraph {
-        for (i, &u) in nodes.iter().enumerate() {
-            self.local[u as usize] = i as u32;
-        }
-        let mut fg = FlowGraph { first_out: Vec::with_capacity(nodes.len() + 1), ..Default::default() };
-        fg.first_out.push(0);
-        for &u in nodes {
-            let start = fg.head.len();
-            fg.head.extend(self.g.neighbors(u).iter().map(|&v| self.local[v as usize]).filter(|&l| l != INVALID));
-            fg.head[start..].sort_unstable();
-            fg.first_out.push(fg.head.len() as u32);
-        }
-        for &u in nodes {
-            self.local[u as usize] = INVALID;
-        }
-        fg.compute_twins();
-        fg
+/// Splits a part: its own nodes (core ids, rank order) and its children.
+fn split(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<Part>) {
+    let n = p.n();
+    let leaf = ctx.cfg.leaf_size;
+    if n <= leaf {
+        let own = min_degree_order(&p.first_out, &p.head).into_iter().map(|i| p.ids[i as usize]).collect();
+        return (own, Vec::new());
     }
-
-    /// Splits a part: returns its own nodes (in rank order) and its
-    /// children parts.
-    fn split(&mut self, nodes: Vec<u32>) -> (Vec<u32>, Vec<Vec<u32>>) {
-        let leaf = self.cfg.leaf_size;
-        if nodes.len() <= leaf {
-            let fg = self.local_graph(&nodes);
-            let own = min_degree_order(&fg).into_iter().map(|i| nodes[i as usize]).collect();
-            return (own, Vec::new());
-        }
-        let fg = self.local_graph(&nodes);
-        let comps = components(&fg);
-        if comps.len() > 1 {
-            // Pack small components into leaf cells, keep large ones apart.
-            let mut children: Vec<Vec<u32>> = Vec::new();
-            let mut pack: Vec<u32> = Vec::new();
-            for c in comps {
-                if c.len() > leaf {
-                    children.push(c.into_iter().map(|i| nodes[i as usize]).collect());
-                } else {
-                    if pack.len() + c.len() > leaf {
-                        children.push(std::mem::take(&mut pack));
-                    }
-                    pack.extend(c.into_iter().map(|i| nodes[i as usize]));
+    let mut scratch = Vec::new();
+    let comps = components(&p.first_out, &p.head);
+    if comps.len() > 1 {
+        // Pack small components into leaf cells, keep large ones apart.
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        let mut pack: Vec<u32> = Vec::new();
+        for c in comps {
+            if c.len() > leaf {
+                groups.push(c);
+            } else {
+                if pack.len() + c.len() > leaf {
+                    groups.push(std::mem::take(&mut pack));
                 }
+                pack.extend(c);
             }
-            if !pack.is_empty() {
-                children.push(pack);
-            }
-            return (Vec::new(), children);
         }
-        let (sep, a, b) = self.inertial_flow_cut(&nodes, &fg);
-        let to_global = |v: Vec<u32>| -> Vec<u32> { v.into_iter().map(|i| nodes[i as usize]).collect() };
-        let children: Vec<Vec<u32>> = [a, b].into_iter().filter(|p| !p.is_empty()).map(to_global).collect();
-        (to_global(sep), children)
+        if !pack.is_empty() {
+            groups.push(pack);
+        }
+        let children = groups
+            .into_iter()
+            .map(|mut g| {
+                g.sort_unstable();
+                p.sub(&g, &mut scratch)
+            })
+            .collect();
+        return (Vec::new(), children);
     }
+    let (sep, a, b) = cut(ctx, p, threads);
+    let children: Vec<Part> = [a, b].into_iter().filter(|s| !s.is_empty()).map(|s| p.sub(&s, &mut scratch)).collect();
+    (sep.into_iter().map(|i| p.ids[i as usize]).collect(), children)
+}
 
-    /// Best separator over the four directions, as local ids:
-    /// (separator, side A, side B).
-    fn inertial_flow_cut(&self, nodes: &[u32], fg: &FlowGraph) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-        let n = nodes.len();
-        let k = ((n as f64 * self.cfg.source_fraction) as usize).clamp(1, n / 2);
+/// The inertial order of a part for direction `d` of `k`.
+fn inertial_order(ctx: &Ctx, p: &Part, d: usize, k: usize) -> Vec<u32> {
+    let a = std::f64::consts::PI * d as f64 / k as f64;
+    let (dx, dy) = (a.cos(), a.sin());
+    let proj: Vec<f64> = p.ids.iter().map(|&u| dx * ctx.x[u as usize] + dy * ctx.y[u as usize]).collect();
+    let mut idx: Vec<u32> = (0..p.n() as u32).collect();
+    idx.sort_unstable_by(|&i, &j| proj[i as usize].total_cmp(&proj[j as usize]).then(i.cmp(&j)));
+    idx
+}
+
+/// Best separator of a connected part: (separator, side A, side B), local ids.
+fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let cfg = ctx.cfg;
+    let k = cfg.directions;
+    if cfg.cutter == Cutter::FlowCutter {
+        let g = LocalGraph { first_out: &p.first_out, head: &p.head };
+        let init = ((p.n() as f64 * cfg.init_fraction) as usize).max(1);
+        let run = |d: usize| -> Option<crate::cutter::Cut> {
+            let order = inertial_order(ctx, p, d, k);
+            FlowCutter::new(&g).run(&order, init, cfg.min_balance)
+        };
+        let results: Vec<Option<crate::cutter::Cut>> = if threads > 1 && k > 1 {
+            std::thread::scope(|s| {
+                let hs: Vec<_> = (0..k).map(|d| s.spawn(move || run(d))).collect();
+                hs.into_iter().map(|h| h.join().expect("cutter thread")).collect()
+            })
+        } else {
+            (0..k).map(run).collect()
+        };
+        // Least expansion, then better balance, then direction order.
+        let mut best: Option<crate::cutter::Cut> = None;
+        for c in results.into_iter().flatten() {
+            let score = |c: &crate::cutter::Cut| (c.sep.len() as u64, c.a.len().min(c.b.len()).max(1) as u64);
+            let take = match &best {
+                None => true,
+                Some(b) => {
+                    let (fc, sc) = score(&c);
+                    let (fb, sb) = score(b);
+                    fc * sb < fb * sc || (fc * sb == fb * sc && sc > sb)
+                }
+            };
+            if take {
+                best = Some(c);
+            }
+        }
+        if let Some(c) = best {
+            return (c.sep, c.a, c.b);
+        }
+        // No balanced cut in any direction (tiny or dense part): fall back.
+    }
+    inertial_flow_cut(ctx, p)
+}
+
+/// Inertial flow: best separator over the directions (edge cut + cover).
+fn inertial_flow_cut(ctx: &Ctx, p: &Part) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = p.n();
+    let mut fg = FlowGraph { first_out: p.first_out.clone(), head: p.head.clone(), twin: Vec::new() };
+    fg.compute_twins();
+    let k = ((n as f64 * ctx.cfg.source_fraction) as usize).clamp(1, n / 2);
+    // The M7 directions: east, north, north-east, south-east (for 4).
+    let dirs: Vec<(f64, f64)> = if ctx.cfg.directions == 4 {
         const S: f64 = std::f64::consts::FRAC_1_SQRT_2;
-        let dirs = [(1.0, 0.0), (0.0, 1.0), (S, S), (S, -S)];
-        // (score, separator, side A, side B)
-        type Candidate = ((usize, usize), Vec<u32>, Vec<u32>, Vec<u32>);
-        let mut best: Option<Candidate> = None;
-        let mut idx: Vec<u32> = (0..n as u32).collect();
-        let mut proj = vec![0f64; n];
-        let mut role = vec![FREE; n];
-        for (dx, dy) in dirs {
-            for (i, &u) in nodes.iter().enumerate() {
-                proj[i] = dx * self.x[u as usize] + dy * self.y[u as usize];
-            }
-            for (i, v) in idx.iter_mut().enumerate() {
-                *v = i as u32;
-            }
-            idx.sort_unstable_by(|&p, &q| {
-                proj[p as usize].total_cmp(&proj[q as usize]).then(nodes[p as usize].cmp(&nodes[q as usize]))
-            });
-            role.fill(FREE);
-            for &i in &idx[..k] {
-                role[i as usize] = SOURCE;
-            }
-            for &i in &idx[n - k..] {
-                role[i as usize] = SINK;
-            }
-            let cut = flow::min_cut(fg, &role);
-            let cover = flow::cut_cover(fg, &cut.source_side);
-            let (mut sep, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
-            for (i, &covered) in cover.iter().enumerate() {
-                if covered {
-                    sep.push(i as u32);
-                } else if cut.source_side[i] {
-                    a.push(i as u32);
-                } else {
-                    b.push(i as u32);
-                }
-            }
-            // Smaller separator first, then larger smaller side.
-            let score = (sep.len(), n - a.len().min(b.len()));
-            if best.as_ref().is_none_or(|(s, ..)| score < *s) {
-                best = Some((score, sep, a, b));
+        vec![(1.0, 0.0), (0.0, 1.0), (S, S), (S, -S)]
+    } else {
+        (0..ctx.cfg.directions)
+            .map(|d| {
+                let a = std::f64::consts::PI * d as f64 / ctx.cfg.directions as f64;
+                (a.cos(), a.sin())
+            })
+            .collect()
+    };
+    type Candidate = ((usize, usize), Vec<u32>, Vec<u32>, Vec<u32>);
+    let mut best: Option<Candidate> = None;
+    let mut idx: Vec<u32> = (0..n as u32).collect();
+    let mut proj = vec![0f64; n];
+    let mut role = vec![FREE; n];
+    for (dx, dy) in dirs {
+        for (i, &u) in p.ids.iter().enumerate() {
+            proj[i] = dx * ctx.x[u as usize] + dy * ctx.y[u as usize];
+        }
+        for (i, v) in idx.iter_mut().enumerate() {
+            *v = i as u32;
+        }
+        idx.sort_unstable_by(|&a, &b| proj[a as usize].total_cmp(&proj[b as usize]).then(a.cmp(&b)));
+        role.fill(FREE);
+        for &i in &idx[..k] {
+            role[i as usize] = SOURCE;
+        }
+        for &i in &idx[n - k..] {
+            role[i as usize] = SINK;
+        }
+        let cut = flow::min_cut(&fg, &role);
+        let cover = flow::cut_cover(&fg, &cut.source_side);
+        let (mut sep, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, &covered) in cover.iter().enumerate() {
+            if covered {
+                sep.push(i as u32);
+            } else if cut.source_side[i] {
+                a.push(i as u32);
+            } else {
+                b.push(i as u32);
             }
         }
-        let (_, sep, a, b) = best.expect("four directions tried");
-        (sep, a, b)
+        // Smaller separator first, then larger smaller side.
+        let score = (sep.len(), n - a.len().min(b.len()));
+        if best.as_ref().is_none_or(|(s, ..)| score < *s) {
+            best = Some((score, sep, a, b));
+        }
     }
+    let (_, sep, a, b) = best.expect("at least one direction");
+    (sep, a, b)
 }
 
 /// Connected components of a local graph, each sorted, in order of their
 /// smallest node.
-fn components(fg: &FlowGraph) -> Vec<Vec<u32>> {
-    let n = fg.node_count();
+fn components(first_out: &[u32], head: &[u32]) -> Vec<Vec<u32>> {
+    let n = first_out.len() - 1;
     let mut seen = vec![false; n];
     let mut comps = Vec::new();
     for s in 0..n {
@@ -266,7 +425,7 @@ fn components(fg: &FlowGraph) -> Vec<Vec<u32>> {
         while qi < comp.len() {
             let u = comp[qi] as usize;
             qi += 1;
-            for &v in &fg.head[fg.first_out[u] as usize..fg.first_out[u + 1] as usize] {
+            for &v in &head[first_out[u] as usize..first_out[u + 1] as usize] {
                 if !seen[v as usize] {
                     seen[v as usize] = true;
                     comp.push(v);
@@ -281,12 +440,12 @@ fn components(fg: &FlowGraph) -> Vec<Vec<u32>> {
 
 /// Greedy minimum-degree elimination order of a graph of at most 64 nodes,
 /// simulating fill with bit masks. Ties go to the lowest local id.
-fn min_degree_order(fg: &FlowGraph) -> Vec<u32> {
-    let n = fg.node_count();
+fn min_degree_order(first_out: &[u32], head: &[u32]) -> Vec<u32> {
+    let n = first_out.len() - 1;
     debug_assert!(n <= 64);
     let mut adj = vec![0u64; n];
     for (u, bits) in adj.iter_mut().enumerate() {
-        for &v in &fg.head[fg.first_out[u] as usize..fg.first_out[u + 1] as usize] {
+        for &v in &head[first_out[u] as usize..first_out[u + 1] as usize] {
             *bits |= 1u64 << v;
         }
     }
@@ -317,4 +476,152 @@ fn min_degree_order(fg: &FlowGraph) -> Vec<u32> {
         out.push(pick as u32);
     }
     out
+}
+
+/// Splices the removed nodes into the core tree and assigns ranks.
+fn assemble(g: &SymGraph, red: &Reduced, core: Tree, cfg: &OrderConfig) -> NestedDissection {
+    let n = g.node_count();
+    // Tree components: peeled nodes whose tree hangs from nothing, grouped by
+    // component (the component root is its last peeled node).
+    let mut comp_of = vec![INVALID; n];
+    let mut tree_comps: Vec<Vec<u32>> = Vec::new();
+    for &u in red.peeled.iter().rev() {
+        if red.root[u as usize] == INVALID {
+            // Its neighbours peeled earlier hang from it: same component. The
+            // last peeled node of a component has no remaining neighbour.
+            let c = g.neighbors(u).iter().map(|&w| comp_of[w as usize]).find(|&c| c != INVALID).unwrap_or(INVALID);
+            let c = if c == INVALID {
+                tree_comps.push(Vec::new());
+                (tree_comps.len() - 1) as u32
+            } else {
+                c
+            };
+            comp_of[u as usize] = c;
+        }
+    }
+    for &u in &red.peeled {
+        let c = comp_of[u as usize];
+        if c != INVALID {
+            tree_comps[c as usize].push(u); // peel order
+        }
+    }
+    // The final tree: the core tree, under a new empty root if tree
+    // components must be added beside it.
+    let mut t = Tree::default();
+    let core_root_offset;
+    if tree_comps.is_empty() {
+        core_root_offset = 0;
+        t = core;
+    } else {
+        t.parent.push(INVALID);
+        t.own.push(Vec::new());
+        core_root_offset = 1;
+        if !core.parent.is_empty() {
+            t.graft(0, core);
+        }
+    }
+    let k_core = t.parent.len();
+    // Own nodes of the core tree are core ids: to original ids.
+    for own in t.own.iter_mut() {
+        for v in own.iter_mut() {
+            *v = red.core_nodes[*v as usize];
+        }
+    }
+    // Owners and depths.
+    let mut depth = vec![0u32; k_core];
+    for i in 1..k_core {
+        depth[i] = depth[t.parent[i] as usize] + 1;
+    }
+    let mut owner = vec![INVALID; n];
+    for (i, own) in t.own.iter().enumerate() {
+        for &u in own {
+            owner[u as usize] = i as u32;
+        }
+    }
+    let _ = core_root_offset;
+    // Chains: to the deeper owner of their ends.
+    let mut extra_chain: Vec<Vec<u32>> = vec![Vec::new(); k_core];
+    for ch in &red.chains {
+        let (oa, ob) = (owner[ch.a as usize], owner[ch.b as usize]);
+        let o = if depth[oa as usize] >= depth[ob as usize] { oa } else { ob };
+        let start = extra_chain[o as usize].len();
+        bisection_order(&ch.nodes, &mut extra_chain[o as usize]);
+        for &c in &extra_chain[o as usize][start..] {
+            owner[c as usize] = o;
+        }
+    }
+    // Hanging trees: to the owner of their root, in peel order.
+    let mut extra_tree: Vec<Vec<u32>> = vec![Vec::new(); k_core];
+    for &u in &red.peeled {
+        let r = red.root[u as usize];
+        if r != INVALID {
+            extra_tree[owner[r as usize] as usize].push(u);
+        }
+    }
+    for i in 0..k_core {
+        if !extra_tree[i].is_empty() || !extra_chain[i].is_empty() {
+            let mut own = std::mem::take(&mut extra_tree[i]);
+            own.append(&mut extra_chain[i]);
+            own.append(&mut t.own[i]);
+            t.own[i] = own;
+        }
+    }
+    // Tree components: leaf cells under the root, small ones packed.
+    let leaf = cfg.leaf_size;
+    let mut pack: Vec<u32> = Vec::new();
+    let mut leaves: Vec<Vec<u32>> = Vec::new();
+    for c in tree_comps {
+        if c.len() > leaf {
+            leaves.push(c);
+        } else {
+            if pack.len() + c.len() > leaf {
+                leaves.push(std::mem::take(&mut pack));
+            }
+            pack.extend(c);
+        }
+    }
+    if !pack.is_empty() {
+        leaves.push(pack);
+    }
+    for l in leaves {
+        t.parent.push(0);
+        t.own.push(l);
+    }
+    // Ranks in post-order.
+    let k = t.parent.len();
+    let mut children: Vec<Vec<u32>> = vec![Vec::new(); k];
+    for i in 1..k {
+        children[t.parent[i] as usize].push(i as u32);
+    }
+    let (mut begin, mut own_begin, mut end) = (vec![0u32; k], vec![0u32; k], vec![0u32; k]);
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    if k > 0 {
+        // (node, next child index)
+        let mut stack: Vec<(u32, usize)> = vec![(0, 0)];
+        begin[0] = 0;
+        while let Some(&mut (v, ref mut next)) = stack.last_mut() {
+            let v = v as usize;
+            if *next < children[v].len() {
+                let c = children[v][*next];
+                *next += 1;
+                begin[c as usize] = order.len() as u32;
+                stack.push((c, 0));
+            } else {
+                own_begin[v] = order.len() as u32;
+                order.extend_from_slice(&t.own[v]);
+                end[v] = order.len() as u32;
+                stack.pop();
+            }
+        }
+    }
+    assert_eq!(order.len(), n, "every node is ordered once");
+    NestedDissection {
+        order,
+        tree: SeparatorTree {
+            parent: Cow::Owned(t.parent),
+            begin: Cow::Owned(begin),
+            own_begin: Cow::Owned(own_begin),
+            end: Cow::Owned(end),
+        },
+    }
 }

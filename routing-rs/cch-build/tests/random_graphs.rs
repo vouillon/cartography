@@ -184,3 +184,22 @@ fn deterministic_build() {
     let (b, _) = build(&g, &OrderConfig::default());
     assert_eq!(a.to_bytes(), b.to_bytes());
 }
+
+#[test]
+fn parallel_customisation_equals_sequential() {
+    for seed in 0..6u64 {
+        let mut rng = Rng::new(9000 + seed);
+        let mut el = EdgeList::geometric(&mut rng, 3000, 3, 0.2);
+        el.add_noise(&mut rng, 30, 10);
+        let g = el.into_graph();
+        let (cch, _) = build(&g, &cfg(32));
+        for w in metrics(&mut rng, g.edge_count()) {
+            let mut a = Metric::new(&cch);
+            let mut b = Metric::new(&cch);
+            a.customize(&cch, &w).unwrap();
+            cch_build::parallel::customize(&cch, &mut b, &w, 4).unwrap();
+            assert_eq!(a.w, b.w, "seed {seed}: weights");
+            assert_eq!(a.how, b.how, "seed {seed}: ways");
+        }
+    }
+}

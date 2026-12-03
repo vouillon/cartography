@@ -75,3 +75,50 @@ val read_header : Container.source -> header
 val read : Container.source -> t
 (** The whole pack (tests). Checks section sizes and offsets, not the nested files.
     @raise Container.Format_error *)
+
+(** {1 Version 2: the routing pack in cells (M8)}
+
+    The CCH is cut along its separator tree into cells (contiguous rank ranges of whole
+    subtrees) and the skeleton T above them (routing-rs/cch/src/cells.rs documents
+    every section). Two files: the manifest [NAME.rcells], read here, and the chunks
+    [NAME.rchunks]: chunk 0 is T, chunk [c + 1] is cell [c], each a byte range given by
+    the manifest, loaded by the runtime ([rt_cells_load]) after a hash check. Written by
+    [cch cells PACK.routing NAME] (or [osmq routing-pack --cells N]) from a version-1
+    pack, which stays the reference. *)
+
+val cells_magic : string
+
+type cells_manifest = {
+  c_frame : Map_pack.frame;
+  c_profiles : string array;
+  c_ranks : int;  (** Graph vertices. *)
+  c_cells : int;
+  c_t_nodes : int;
+  c_t_arcs : int;
+  c_edges : int;
+  c_points : int;  (** Shape points of the whole pack. *)
+  c_max_edge_points : int;
+  c_hybrid : bool;  (** T carries the default contributions of the cells. *)
+  c_offsets : float array;
+      (** Chunk byte offsets: T, cells, then (hybrid packs) the defaults of each metric,
+          end. *)
+  c_bbox : float array;  (** Per cell: min x, min y, max x, max y of its snappable segments. *)
+  c_mask : int array;  (** Per cell: the metrics that may snap in it (bit set). *)
+  c_cell_nodes : int array;
+  c_cell_boundary : int array;
+  c_bytes : int;  (** Manifest length. *)
+}
+
+val read_cells_manifest : Container.source -> cells_manifest
+(** @raise Container.Format_error *)
+
+val chunk_range : cells_manifest -> int -> int * int
+(** [chunk_range m part]: byte offset and length of chunk [part] (0: T, [c + 1]: cell
+    [c], then the defaults) in the chunks file. *)
+
+val defaults_part : cells_manifest -> int -> int option
+(** The chunk of the hybrid defaults of metric [k] (fetched only in the hybrid mode,
+    for the metric in use), if the pack has them. *)
+
+val cells_in_box : cells_manifest -> float -> float -> float -> float -> int list
+(** Cells whose segment box meets the box [x0 y0 x1 y1] (frame coordinates). *)

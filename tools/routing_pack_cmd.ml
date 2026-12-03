@@ -64,7 +64,16 @@ let frame_of db map =
       | Some (min_lon, min_lat, max_lon, max_lat) -> Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
-let routing_pack dir out map cch =
+(* The cell pack (version 2) of a version-1 pack, by the Rust tool. *)
+let run_cells binary pack ~max =
+  let prefix = Filename.remove_extension pack in
+  let cmd = Filename.quote_command binary [ "cells"; pack; prefix; "--max"; string_of_int max ] in
+  Printf.printf "running %s\n%!" cmd;
+  match Unix.system cmd with
+  | Unix.WEXITED 0 -> ()
+  | _ -> failwith (Printf.sprintf "%s failed" cmd)
+
+let routing_pack dir out map cch cells =
   guard (fun () ->
       let open Osm_routing in
       let db = Db.open_ dir in
@@ -83,7 +92,8 @@ let routing_pack dir out map cch =
       List.iter (fun (p, k) -> Printf.printf "  %-8s %d arcs open\n" p k) s.graph.open_arcs;
       Printf.printf "  %d edges, %d shape points, %d segments to snap to\n" s.edges s.shape_points s.segments;
       Printf.printf "  frame origin %.0f %.0f (%s)\n" frame.origin_x frame.origin_y
-        (match map with Some f -> "from " ^ f | None -> "computed from the geometry tables"))
+        (match map with Some f -> "from " ^ f | None -> "computed from the geometry tables");
+      Option.iter (fun max -> run_cells (cch_binary cch) out ~max) cells)
 
 let routing_pack_cmd =
   let out =
@@ -110,12 +120,21 @@ let routing_pack_cmd =
             "The CCH builder of routing-rs (default: \\$OSM_NG_CCH, else routing-rs/target/release/cch, \
              else cch from the PATH).")
   in
+  let cells =
+    Arg.(
+      value
+      & opt (some int) None
+      & info [ "cells" ] ~docv:"N"
+          ~doc:
+            "Also write the pack in cells of at most $(docv) vertices (version 2, M8): FILE.rcells \
+             (manifest) and FILE.rchunks, next to FILE.routing.")
+  in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
          "Build the routing pack of the browser client (M7): graph, CCH topology, edge shapes in \
           the map's frame, snapping segments, in one file. Extracts the routing graph first if \
           needed.")
-    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch)
+    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch $ cells)
 
 let cmds = [ routing_pack_cmd ]

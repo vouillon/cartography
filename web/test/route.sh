@@ -8,7 +8,12 @@
 # set, else the GPU when the browser starts with it, else SwiftShader.
 #
 #   web/test/route.sh            (SHOTS=1 also writes the route screenshots of web/screenshots/;
-#                                 MAP=pack runs on the M6a packs instead of the chunked maps)
+#                                 MAP=pack runs on the M6a packs instead of the chunked maps;
+#                                 REGIONS="monaco liechtenstein luxembourg" the regions run
+#                                 (luxembourg only with a luxembourg.routing; a heavy run);
+#                                 CELLS=0 skips the cell packs of M8; ROUTING_DATA=DIR also takes
+#                                 NAME.routing from DIR when web/data has none, copied into the
+#                                 site for the run only, e.g. a Luxembourg pack kept out of web/data)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
@@ -16,17 +21,33 @@ routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to dat
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
 dune build --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
+# Cell packs (M8) of the routing packs, written into the site (they are derived from
+# data/NAME.routing, the monolithic pack the native reference uses).
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-route-XXXXXX")
+COPIED=
+trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK" $COPIED' EXIT INT TERM
+for r in monaco liechtenstein luxembourg; do
+  case $r in monaco) max=1000;; liechtenstein) max=4000;; *) max=20000;; esac
+  pack=web/data/$r.routing
+  if [ ! -f $pack ] && [ -n "${ROUTING_DATA:-}" ] && [ -f "$ROUTING_DATA/$r.routing" ]; then
+    pack=$ROUTING_DATA/$r.routing
+    cp "$pack" "$SITE/data/$r.routing"
+    COPIED="$COPIED $SITE/data/$r.routing"
+  fi
+  if [ -f $pack ]; then
+    routing-rs/target/release/cch cells $pack "$SITE/data/$r" --max $max > /dev/null
+  fi
+done
 PORT=${PORT:-8768}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
-trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 sleep 1
-python3 - "$WORK" "$PORT" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" <<'PY'
+python3 - "$WORK" "$PORT" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" "${CELLS:-1}" "${REGIONS:-monaco liechtenstein luxembourg}" "${ROUTING_DATA:-}" <<'PY'
 import json, os, sys
-work, port, site, gl, shots, random, map_kind = sys.argv[1:8]
+work, port, site, gl, shots, random, map_kind, cells, wanted, extra = sys.argv[1:11]
+wanted = wanted.split()
 regions = []
-if os.path.exists(f'{site}/data/monaco.routing'):
+if 'monaco' in wanted and os.path.exists(f'{site}/data/monaco.routing'):
     rock, port_, harbour_east = [7.4206, 43.7312], [7.4235, 43.7355], [7.4262, 43.7372]
     regions.append({'name': 'monaco', 'view': [7.4225, 43.7342, 16], 'width': 800, 'height': 600,
                     'box': [7.4090, 43.7230, 7.4400, 43.7520],
@@ -37,13 +58,33 @@ if os.path.exists(f'{site}/data/monaco.routing'):
                          'drag': {'to': harbour_east, 'steps': 12}, 'shot': 'monaco-route-foot'},
                         {'name': 'rock-to-port', 'profile': 'bicycle', 'metric': 1, 'from': rock, 'to': port_,
                          'drag': {'slot': 0, 'to': [7.4180, 43.7322], 'steps': 6}}]})
-if os.path.exists(f'{site}/data/liechtenstein.routing'):
+if 'liechtenstein' in wanted and os.path.exists(f'{site}/data/liechtenstein.routing'):
     regions.append({'name': 'liechtenstein', 'view': [9.5300, 47.1700, 11.0], 'width': 800, 'height': 600,
                     'box': [9.4800, 47.0500, 9.6300, 47.2700],
                     'cases': [
                         {'name': 'balzers-to-ruggell', 'profile': 'car', 'metric': 0, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440],
                          'drag': {'to': [9.5560, 47.2280], 'steps': 8}, 'shot': 'liechtenstein-route'},
                         {'name': 'balzers-to-ruggell', 'profile': 'foot', 'metric': 2, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440]}]})
+# Cell packs: a short route in strict mode (cells fetched around the endpoints), a drag,
+# a long one in hybrid mode (cells fetched while unpacking), then every cell loaded and
+# the random queries.
+cell_cases = {
+    'monaco': {'view': [7.4225, 43.7342, 16], 'short': {'profile': 'foot', 'metric': 2, 'from': [7.4206, 43.7312], 'to': [7.4235, 43.7355]},
+               'drag': [7.4262, 43.7372], 'long': {'metric': 0, 'from': [7.4110, 43.7270], 'to': [7.4370, 43.7490]}},
+    'liechtenstein': {'view': [9.5210, 47.1410, 15], 'short': {'profile': 'car', 'metric': 0, 'from': [9.5175, 47.1395], 'to': [9.5250, 47.1430]},
+                      'drag': [9.5280, 47.1445], 'long': {'metric': 0, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440]}},
+    'luxembourg': {'view': [6.1300, 49.6110, 15], 'short': {'profile': 'car', 'metric': 0, 'from': [6.1265, 49.6095], 'to': [6.1345, 49.6130]},
+                   'drag': [6.1370, 49.6140], 'long': {'metric': 0, 'from': [5.9800, 49.4950], 'to': [6.1600, 50.1100]}},
+}
+if 'luxembourg' in wanted and os.path.exists(f'{site}/data/luxembourg.routing'):
+    regions.append({'name': 'luxembourg', 'view': [6.1300, 49.6110, 15], 'width': 800, 'height': 600,
+                    'box': [5.75, 49.45, 6.50, 50.17], 'cases': []})
+for r in regions:
+    # The monolithic pack the native reference reads.
+    if extra and not os.path.exists(f"web/data/{r['name']}.routing"):
+        r['data'] = extra
+    if cells == '1' and os.path.exists(f"{site}/data/{r['name']}.rcells"):
+        r['cells'] = cell_cases[r['name']]
 plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'cch': 'routing-rs/target/release/cch', 'data': 'web/data',
         'out': 'web/screenshots' if shots else None, 'targets': ['wasm', 'js'],
         'gl': [gl] if gl else ['gpu', 'swiftshader'], 'random': int(random), 'regions': regions, 'timeout_ms': 120000,

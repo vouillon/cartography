@@ -6,12 +6,16 @@
 //! (customisation, query, unpacking, file readers) lives in the `cch`
 //! crate and is re-exported here.
 
+pub mod cells;
 pub mod contract;
+pub mod cutter;
 pub mod dijkstra;
 pub mod flow;
 pub mod generate;
 pub mod oracle;
+pub mod reduce;
 pub mod order;
+pub mod parallel;
 pub mod rng;
 pub mod runtime;
 pub mod stats;
@@ -20,7 +24,7 @@ pub mod undirected;
 
 pub use cch;
 pub use contract::contract;
-pub use order::{NestedDissection, OrderConfig, nested_dissection};
+pub use order::{Cutter, NestedDissection, OrderConfig, nested_dissection};
 pub use undirected::SymGraph;
 
 use cch::{Cch, Graph};

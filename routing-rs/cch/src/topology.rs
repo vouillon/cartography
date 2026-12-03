@@ -256,7 +256,8 @@ impl<'a> Cch<'a> {
         let n = self.order.len();
         let a = self.up_head.len();
         let m = self.edge_arc.len();
-        if n >= INVALID as usize || a >= INVALID as usize || m >= INVALID as usize {
+        // Ranks and edge ids must fit 31 bits (`customize::How` tags edges with bit 31).
+        if n >= (1 << 31) || a >= INVALID as usize || m >= (1 << 31) {
             return Err(Error::Invalid("too large for u32 ids"));
         }
         if self.rank.len() != n || self.parent.len() != n {

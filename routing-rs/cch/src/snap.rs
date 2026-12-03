@@ -26,6 +26,45 @@ use crate::pack::Pack;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Snappable segments, as the tree sees them: the monolithic pack, or one
+/// part of a cell pack ([`crate::cellrt`]).
+pub trait Segments {
+    /// Number of segments.
+    fn count(&self) -> usize;
+    /// Segment `i`: index of its first point (the second is the next one).
+    fn first_point(&self, i: usize) -> u32;
+    /// Point `p`.
+    fn xy(&self, p: u32) -> (f64, f64);
+    /// Its edge.
+    fn edge(&self, i: usize) -> u32;
+    /// Metrics that may snap to its edge (bit set).
+    fn mask(&self, i: usize) -> u32;
+    /// The id ties are broken with (smallest first): the first point's index
+    /// in the whole pack.
+    fn tie(&self, i: usize) -> u32;
+}
+
+impl Segments for Pack<'_> {
+    fn count(&self) -> usize {
+        self.snap_seg.len()
+    }
+    fn first_point(&self, i: usize) -> u32 {
+        self.snap_seg[i]
+    }
+    fn xy(&self, p: u32) -> (f64, f64) {
+        self.point(p)
+    }
+    fn edge(&self, i: usize) -> u32 {
+        self.seg_edge[i]
+    }
+    fn mask(&self, i: usize) -> u32 {
+        self.edge_mask[self.seg_edge[i] as usize]
+    }
+    fn tie(&self, i: usize) -> u32 {
+        self.snap_seg[i]
+    }
+}
+
 /// Fanout of the tree.
 pub const FANOUT: usize = 16;
 
@@ -47,6 +86,9 @@ pub struct SnapTree {
 pub struct Snap {
     /// Segment (index of its first point in `shape_xy`).
     pub seg: u32,
+    /// The segment's tie-breaking id ([`Segments::tie`]; `seg` for a
+    /// monolithic pack).
+    pub tie: u32,
     /// Its edge.
     pub edge: u32,
     /// Position on the segment, 0 at its first point, 1 at the next.
@@ -87,41 +129,43 @@ fn may_hold(bd2: f64, best: f64) -> bool {
     bd2 <= best * (1.0 + 1e-9) + 1e-12
 }
 
-/// `a` before `b`: by distance, then segment id.
+/// `a` before `b`: by distance, then tie id.
 #[inline]
-fn better(d2: f64, seg: u32, best: &Option<Snap>) -> bool {
+pub fn better(d2: f64, tie: u32, best: &Option<Snap>) -> bool {
     match best {
         None => true,
-        Some(b) => d2 < b.d2 || (d2 == b.d2 && seg < b.seg),
+        Some(b) => d2 < b.d2 || (d2 == b.d2 && tie < b.tie),
     }
 }
 
-fn consider(pack: &Pack, i: usize, mask: u32, px: f64, py: f64, max_d2: f64, best: &mut Option<Snap>) {
-    if pack.edge_mask[pack.seg_edge[i] as usize] & mask == 0 {
+fn consider<S: Segments + ?Sized>(segs: &S, i: usize, mask: u32, px: f64, py: f64, max_d2: f64, best: &mut Option<Snap>) {
+    if segs.mask(i) & mask == 0 {
         return;
     }
-    let s = pack.snap_seg[i];
-    let (ax, ay) = pack.point(s);
-    let (bx, by) = pack.point(s + 1);
+    let s = segs.first_point(i);
+    let (ax, ay) = segs.xy(s);
+    let (bx, by) = segs.xy(s + 1);
     let (d2, t, x, y) = point_segment(px, py, ax, ay, bx, by);
-    if d2 <= max_d2 && better(d2, s, best) {
-        *best = Some(Snap { seg: s, edge: pack.seg_edge[i], t, x, y, d2 });
+    let tie = segs.tie(i);
+    if d2 <= max_d2 && better(d2, tie, best) {
+        *best = Some(Snap { seg: s, tie, edge: segs.edge(i), t, x, y, d2 });
     }
 }
 
 /// The nearest segment by exhaustive search: the oracle of [`SnapTree::nearest`].
-pub fn nearest_brute(pack: &Pack, metric: usize, px: f64, py: f64, max_d2: f64) -> Option<Snap> {
+pub fn nearest_brute<S: Segments + ?Sized>(segs: &S, metric: usize, px: f64, py: f64, max_d2: f64) -> Option<Snap> {
     let mut best = None;
-    for i in 0..pack.snap_seg.len() {
-        consider(pack, i, 1 << metric, px, py, max_d2, &mut best);
+    for i in 0..segs.count() {
+        consider(segs, i, 1 << metric, px, py, max_d2, &mut best);
     }
     best
 }
 
 impl SnapTree {
-    /// Builds the tree of a pack (allocates; the only allocation of snapping).
-    pub fn new(pack: &Pack) -> Self {
-        let s = pack.snap_seg.len();
+    /// Builds the tree of a set of segments (allocates; the only allocation
+    /// of snapping).
+    pub fn new<S: Segments + ?Sized>(segs: &S) -> Self {
+        let s = segs.count();
         let mut boxes = Vec::new();
         let mut masks = Vec::new();
         let mut level_start = vec![0];
@@ -129,12 +173,13 @@ impl SnapTree {
             let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut m = 0;
             for i in j * FANOUT..((j + 1) * FANOUT).min(s) {
-                let p = pack.snap_seg[i] as usize;
+                let p = segs.first_point(i);
                 for q in [p, p + 1] {
-                    let (x, y) = (pack.shape_xy[2 * q], pack.shape_xy[2 * q + 1]);
+                    let (x, y) = segs.xy(q);
+                    let (x, y) = (x as f32, y as f32);
                     b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
                 }
-                m |= pack.edge_mask[pack.seg_edge[i] as usize];
+                m |= segs.mask(i);
             }
             boxes.push(b);
             masks.push(m);
@@ -172,20 +217,34 @@ impl SnapTree {
     /// The nearest segment to `(px, py)` of an edge open to metric `metric`
     /// (bit `metric` of its mask), within squared distance `max_d2`, ties to
     /// the smallest segment id. Allocates nothing.
-    pub fn nearest(&mut self, pack: &Pack, metric: usize, px: f64, py: f64, max_d2: f64) -> Option<Snap> {
+    pub fn nearest<S: Segments + ?Sized>(&mut self, segs: &S, metric: usize, px: f64, py: f64, max_d2: f64) -> Option<Snap> {
+        self.nearest_from(segs, metric, px, py, max_d2, None)
+    }
+
+    /// Same as [`SnapTree::nearest`], starting from a candidate found
+    /// elsewhere (another part): returns the better of it and this tree's.
+    pub fn nearest_from<S: Segments + ?Sized>(
+        &mut self,
+        segs: &S,
+        metric: usize,
+        px: f64,
+        py: f64,
+        max_d2: f64,
+        start: Option<Snap>,
+    ) -> Option<Snap> {
         let levels = self.levels();
         if levels == 0 || metric >= 32 || !(px.is_finite() && py.is_finite()) {
-            return None;
+            return start;
         }
         let mask = 1u32 << metric;
-        let mut best: Option<Snap> = None;
+        let mut best: Option<Snap> = start;
         let bound = |best: &Option<Snap>| best.map_or(max_d2, |b| b.d2.min(max_d2));
         self.stack.clear();
         let root = self.level_start[levels - 1];
         if self.masks[root] & mask != 0 {
             self.stack.push(((levels - 1) as u32, 0, box_d2(&self.boxes[root], px, py)));
         }
-        let s = pack.snap_seg.len();
+        let s = segs.count();
         while let Some((level, node, bd2)) = self.stack.pop() {
             if !may_hold(bd2, bound(&best)) {
                 continue;
@@ -193,7 +252,7 @@ impl SnapTree {
             let (level, node) = (level as usize, node as usize);
             if level == 0 {
                 for i in node * FANOUT..((node + 1) * FANOUT).min(s) {
-                    consider(pack, i, mask, px, py, max_d2, &mut best);
+                    consider(segs, i, mask, px, py, max_d2, &mut best);
                 }
                 continue;
             }

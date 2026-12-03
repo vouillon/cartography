@@ -33,6 +33,53 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
     into the module and opens it.
     @raise Failure if the runtime rejects it. *)
 
+(** {1 Cell packs (M8)}
+
+    A cell pack ({!Map_format.Route_pack.read_cells_manifest}) is opened from its
+    manifest; the skeleton T and the cells are then fetched by HTTP range from the
+    chunks file and loaded one by one ([rt_cells_load]: each load may grow the memory
+    and moves the polyline arena, so the views are made again after it). A snap or a
+    route answers [2] when it needs an unloaded cell ({!need_cell}): fetch it
+    ({!fetch_part}), customise and retry. *)
+
+type cells = {
+  manifest : Map_format.Route_pack.cells_manifest;
+  chunks_url : string;
+  loaded : bool array;  (** Per chunk: 0 T, [c + 1] cell [c], then the defaults. *)
+  pending : (int, unit Promise.t) Hashtbl.t;
+  mutable fetched : float;  (** Bytes fetched, manifest included. *)
+  mutable fetches : int;
+  mutable cell_ms : float;  (** Last customisation: the cells' step, ms. *)
+  mutable t_ms : float;  (** ... and T's. *)
+  mutable custom_cells : int;  (** Cells customised by the last customisation. *)
+  mutable hybrid : bool;
+}
+
+val open_any : exports -> Typed_array.arrayBuffer Js.t -> url:string -> hybrid:bool -> t Promise.t
+(** A monolithic pack ({!open_}), or a cell pack's manifest ([url] ends in [.rcells]; the
+    chunks are [NAME.rchunks]): opened, the skeleton fetched and loaded, in the hybrid
+    mode if asked. *)
+
+val open_cells : exports -> Typed_array.arrayBuffer Js.t -> chunks_url:string -> t
+(** Opens a cell pack's manifest; nothing is loaded. *)
+
+val cells : t -> cells option
+val is_loaded : t -> int -> bool
+
+val fetch_part : t -> int -> unit Promise.t
+(** Fetches (once) and loads part [p] (0: T, [c + 1]: cell [c]); forgets the
+    customisations. *)
+
+val fetch_cells : t -> int list -> unit Promise.t
+(** Cells (ids). *)
+
+val need_cell : t -> int
+(** The cell asked for by the last snap or route that answered 2. *)
+
+val set_hybrid : t -> bool -> bool
+(** Hybrid mode (when the pack has the defaults): routes through unloaded cells,
+    unpacking asks for them. Strict (default): routes stay in the loaded cells. *)
+
 val header : t -> Map_format.Route_pack.header
 val metric_count : t -> int
 (** The profiles, then the length metric. *)
@@ -48,7 +95,8 @@ val views_made : t -> int
 (** Times the views were (re)made: 1 unless the memory rule was broken. *)
 
 val customize : t -> int -> unit
-(** @raise Failure on an error status. *)
+(** On a cell pack: the loaded cells that need it, then T (timed in {!cells}).
+    @raise Failure on an error status. *)
 
 val is_customized : t -> int -> bool
 

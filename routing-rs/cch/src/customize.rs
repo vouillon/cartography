@@ -18,37 +18,165 @@
 //! `a`, and the arc `(x, y)` is looked up in a per-node scratch array filled
 //! with the arcs of `x`. Cost: O(arcs + triangles) per customisation.
 //!
-//! For unpacking, each arc and direction also records how its weight was
-//! obtained: the winning original edge, or the middle node of the winning
-//! triangle. Ties keep the first candidate (lowest edge id, then lowest `z`),
-//! so results are deterministic.
+//! Layout: the two weights of an arc are stored together (`[up, down]`, one
+//! 8-byte load per arc of `z`), and how each was obtained in a parallel
+//! array written only on improvement ([`How`]): the winning original edge,
+//! or the middle node of the winning triangle. Ties keep the original edge
+//! (lowest edge id among parallel ones), then the lowest middle node, so
+//! results are deterministic and do not depend on the order in which
+//! independent parts are customised ([`relax`] is shared by the monolithic
+//! metric, the parallel native customisation and the cells of
+//! [`crate::cells`]).
+//!
+//! Additions saturate at [`INF`] (branch-free `saturating_add`).
 
 use crate::topology::{Cch, DIR_DOWN, DIR_UP};
 use crate::{Error, INF, INVALID};
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Weights of an arc: `[up, down]`.
+pub type Pair = [u32; 2];
+
+/// How an arc direction got its weight: [`NO_HOW`] (no path), `EDGE | e`
+/// for original edge `e`, otherwise the rank (or local index) of the middle
+/// node of a triangle.
+pub type How = u32;
+/// Tag of an original edge in a [`How`].
+pub const EDGE: u32 = 1 << 31;
+/// No way: the weight is [`INF`].
+pub const NO_HOW: u32 = INVALID;
+
+/// Whether a [`How`] is a triangle's middle node.
+#[inline]
+pub fn is_mid(h: How) -> bool {
+    h & EDGE == 0
+}
+
 /// Customised weights for one metric over one topology.
 ///
 /// Allocated once per topology ([`Metric::new`]) and refilled by every
 /// [`Metric::customize`]; nothing is allocated during customisation.
-/// Memory: 24 bytes per arc plus 4 per node.
+/// Memory: 16 bytes per arc plus 4 per node.
 #[derive(Clone, Debug)]
 pub struct Metric {
-    /// Weight `x → y` of each arc `(x, y)`, `x < y`.
-    pub up: Vec<u32>,
-    /// Weight `y → x` of each arc.
-    pub down: Vec<u32>,
-    /// Original edge realising `up` when `up_mid` is [`INVALID`].
-    pub up_edge: Vec<u32>,
-    /// Original edge realising `down` when `down_mid` is [`INVALID`].
-    pub down_edge: Vec<u32>,
-    /// Middle node (rank) of the triangle realising `up`, or [`INVALID`].
-    pub up_mid: Vec<u32>,
-    /// Middle node (rank) of the triangle realising `down`, or [`INVALID`].
-    pub down_mid: Vec<u32>,
+    /// `[up, down]` weights of each arc.
+    pub w: Vec<Pair>,
+    /// How each weight was obtained.
+    pub how: Vec<[How; 2]>,
     /// Scratch: arc id of `(x, y)` indexed by `y`, all [`INVALID`] between uses.
     node_arc: Vec<u32>,
+}
+
+/// The upward graph seen by [`relax`]: arc offsets per node, heads, and the
+/// downward index. Arcs `>= own_arcs` (the boundary pairs of a cell) take
+/// their heads from `head_extra`.
+#[derive(Clone, Copy)]
+pub struct Up<'a> {
+    /// Arc offsets, one per node plus one.
+    pub first_out: &'a [u32],
+    /// Heads of arcs `0..own_arcs`.
+    pub head: &'a [u32],
+    /// Heads of arcs `own_arcs..`.
+    pub head_extra: &'a [u32],
+    /// Number of arcs with heads in `head`.
+    pub own_arcs: usize,
+    /// Downward index offsets, one per node plus one.
+    pub down_first_out: &'a [u32],
+    /// Lower endpoint of each downward entry.
+    pub down_tail: &'a [u32],
+    /// Arc id of each downward entry.
+    pub down_arc: &'a [u32],
+}
+
+impl<'a> Up<'a> {
+    /// The view of a whole CCH.
+    pub fn of(cch: &'a Cch) -> Self {
+        Up {
+            first_out: &cch.up_first_out,
+            head: &cch.up_head,
+            head_extra: &[],
+            own_arcs: cch.up_head.len(),
+            down_first_out: &cch.down_first_out,
+            down_tail: &cch.down_tail,
+            down_arc: &cch.down_arc,
+        }
+    }
+
+    #[inline]
+    fn head_of(&self, a: usize) -> u32 {
+        if a < self.own_arcs { self.head[a] } else { self.head_extra[a - self.own_arcs] }
+    }
+}
+
+/// Relaxes the lower triangles of the arcs of every node of `xs`, in
+/// ascending order. `w` and `how` hold arcs `arc_base..arc_base + w.len()`
+/// (every arc read or written must be among them); `node_arc` is scratch
+/// indexed by node, all [`INVALID`] (and left so). `mid(z)` is the [`How`]
+/// recorded for middle node `z`; with `TIE`, an equal weight obtained
+/// through a middle node of lower `mid` replaces a middle node (needed when
+/// candidates do not arrive in ascending order, as when cell contributions
+/// were merged in first).
+///
+/// Fails if an upper triangle is not closed (not a chordal completion).
+#[allow(clippy::too_many_arguments)]
+pub fn relax<const TIE: bool>(
+    g: &Up,
+    xs: core::ops::Range<u32>,
+    arc_base: usize,
+    w: &mut [Pair],
+    how: &mut [[How; 2]],
+    node_arc: &mut [u32],
+    mid: impl Fn(u32) -> How,
+) -> Result<(), Error> {
+    let mut result = Ok(());
+    'nodes: for x in xs {
+        let (xb, xe) = (g.first_out[x as usize] as usize, g.first_out[x as usize + 1] as usize);
+        for a in xb..xe {
+            node_arc[g.head_of(a) as usize] = a as u32;
+        }
+        let (db, de) = (g.down_first_out[x as usize] as usize, g.down_first_out[x as usize + 1] as usize);
+        for k in db..de {
+            let z = g.down_tail[k];
+            let zx = g.down_arc[k] as usize;
+            let z_end = g.first_out[z as usize + 1] as usize;
+            let m = mid(z);
+            // Arcs of z are final (z < x) and not written below.
+            let [up_zx, down_zx] = w[zx - arc_base];
+            let heads = &g.head[zx + 1..z_end];
+            // The arcs (x, y) come after all arcs of z (x > z, and boundary
+            // pairs come after every own arc): split there.
+            let (wz, wx) = w[zx + 1 - arc_base..].split_at_mut(z_end - zx - 1);
+            let off = z_end;
+            for (i, &y) in heads.iter().enumerate() {
+                let xy = node_arc[y as usize];
+                if xy == INVALID {
+                    result = Err(Error::Invalid("upper triangle not closed: not a chordal completion"));
+                    break 'nodes;
+                }
+                let [up_zy, down_zy] = wz[i];
+                let cu = down_zx.saturating_add(up_zy);
+                let cd = down_zy.saturating_add(up_zx);
+                let r = &mut wx[xy as usize - off];
+                let h = &mut how[xy as usize - arc_base];
+                if cu < r[0] || (TIE && cu == r[0] && is_mid(h[0]) && h[0] > m) {
+                    r[0] = cu;
+                    h[0] = m;
+                }
+                if cd < r[1] || (TIE && cd == r[1] && is_mid(h[1]) && h[1] > m) {
+                    r[1] = cd;
+                    h[1] = m;
+                }
+            }
+        }
+        for a in xb..xe {
+            node_arc[g.head_of(a) as usize] = INVALID;
+        }
+    }
+    if result.is_err() {
+        node_arc.fill(INVALID);
+    }
+    result
 }
 
 impl Metric {
@@ -56,15 +184,41 @@ impl Metric {
     /// [`Metric::customize`] runs.
     pub fn new(cch: &Cch) -> Self {
         let a = cch.arc_count();
-        Metric {
-            up: vec![INF; a],
-            down: vec![INF; a],
-            up_edge: vec![INVALID; a],
-            down_edge: vec![INVALID; a],
-            up_mid: vec![INVALID; a],
-            down_mid: vec![INVALID; a],
-            node_arc: vec![INVALID; cch.node_count()],
+        Metric { w: vec![[INF; 2]; a], how: vec![[NO_HOW; 2]; a], node_arc: vec![INVALID; cch.node_count()] }
+    }
+
+    /// Weight of arc `a` going up (`x → y`) or down.
+    #[inline]
+    pub fn weight(&self, a: usize, up: bool) -> u32 {
+        self.w[a][if up { 0 } else { 1 }]
+    }
+
+    /// Sets the weights of the original edges (the best one per arc and
+    /// direction, lowest edge id on ties); everything else [`INF`].
+    pub fn init(&mut self, cch: &Cch, weights: &[u32]) -> Result<(), Error> {
+        let a = cch.arc_count();
+        if weights.len() != cch.edge_count() {
+            return Err(Error::Invalid("metric length differs from edge count"));
         }
+        if self.w.len() != a || self.node_arc.len() != cch.node_count() {
+            return Err(Error::Invalid("metric allocated for another topology"));
+        }
+        self.w.fill([INF; 2]);
+        self.how.fill([NO_HOW; 2]);
+        for (e, (&arc, &dir)) in cch.edge_arc.iter().zip(cch.edge_dir.iter()).enumerate() {
+            let wt = weights[e];
+            let d = match dir {
+                DIR_UP => 0,
+                DIR_DOWN => 1,
+                _ => continue,
+            };
+            let arc = arc as usize;
+            if wt < self.w[arc][d] {
+                self.w[arc][d] = wt;
+                self.how[arc][d] = EDGE | e as u32;
+            }
+        }
+        Ok(())
     }
 
     /// Customises for `weights`, one per original edge ([`INF`] = absent).
@@ -73,77 +227,14 @@ impl Metric {
     /// closed (the topology is not a chordal completion: a corrupt file).
     /// On failure the weights are unspecified but the object stays usable.
     pub fn customize(&mut self, cch: &Cch, weights: &[u32]) -> Result<(), Error> {
-        let a = cch.arc_count();
-        if weights.len() != cch.edge_count() {
-            return Err(Error::Invalid("metric length differs from edge count"));
-        }
-        if self.up.len() != a || self.node_arc.len() != cch.node_count() {
-            return Err(Error::Invalid("metric allocated for another topology"));
-        }
-        self.up.fill(INF);
-        self.down.fill(INF);
-        self.up_edge.fill(INVALID);
-        self.down_edge.fill(INVALID);
-        self.up_mid.fill(INVALID);
-        self.down_mid.fill(INVALID);
+        self.init(cch, weights)?;
+        let n = cch.node_count() as u32;
+        relax::<false>(&Up::of(cch), 0..n, 0, &mut self.w, &mut self.how, &mut self.node_arc, |z| z)
+    }
 
-        // Respect the metric: the best original edge per arc and direction.
-        for (e, (&arc, &dir)) in cch.edge_arc.iter().zip(cch.edge_dir.iter()).enumerate() {
-            let w = weights[e];
-            let arc = arc as usize;
-            match dir {
-                DIR_UP if w < self.up[arc] => {
-                    self.up[arc] = w;
-                    self.up_edge[arc] = e as u32;
-                }
-                DIR_DOWN if w < self.down[arc] => {
-                    self.down[arc] = w;
-                    self.down_edge[arc] = e as u32;
-                }
-                _ => {}
-            }
-        }
-
-        // Relax lower triangles, bottom-up.
-        let (up, down, up_mid, down_mid, node_arc) =
-            (&mut self.up, &mut self.down, &mut self.up_mid, &mut self.down_mid, &mut self.node_arc);
-        let mut result = Ok(());
-        'nodes: for x in 0..cch.node_count() as u32 {
-            for arc in cch.up_arcs(x) {
-                node_arc[cch.up_head[arc] as usize] = arc as u32;
-            }
-            for k in cch.down_entries(x) {
-                let z = cch.down_tail[k];
-                let zx = cch.down_arc[k] as usize;
-                let z_end = cch.up_first_out[z as usize + 1] as usize;
-                // Arcs of z are final (z < x) and not written below.
-                let (up_zx, down_zx) = (up[zx], down[zx]);
-                for zy in zx + 1..z_end {
-                    let xy = node_arc[cch.up_head[zy] as usize];
-                    if xy == INVALID {
-                        result = Err(Error::Invalid("upper triangle not closed: not a chordal completion"));
-                        break 'nodes;
-                    }
-                    let xy = xy as usize;
-                    let w = down_zx.saturating_add(up[zy]);
-                    if w < up[xy] {
-                        up[xy] = w;
-                        up_mid[xy] = z;
-                    }
-                    let w = down[zy].saturating_add(up_zx);
-                    if w < down[xy] {
-                        down[xy] = w;
-                        down_mid[xy] = z;
-                    }
-                }
-            }
-            for arc in cch.up_arcs(x) {
-                node_arc[cch.up_head[arc] as usize] = INVALID;
-            }
-        }
-        if result.is_err() {
-            node_arc.fill(INVALID);
-        }
-        result
+    /// The parts of the metric, for customisations driven from outside
+    /// (the parallel native one): weights, ways, and the node scratch.
+    pub fn parts_mut(&mut self) -> (&mut [Pair], &mut [[How; 2]], &mut [u32]) {
+        (&mut self.w, &mut self.how, &mut self.node_arc)
     }
 }

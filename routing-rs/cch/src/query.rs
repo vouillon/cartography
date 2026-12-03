@@ -17,7 +17,7 @@
 //! [`Query::path_into`] allocate nothing (the runtime's memory rule, see
 //! [`crate::ffi`]).
 
-use crate::customize::Metric;
+use crate::customize::{EDGE, Metric, NO_HOW, Pair, is_mid};
 use crate::topology::Cch;
 use crate::{INF, INVALID};
 use alloc::vec;
@@ -110,7 +110,7 @@ impl Query {
         self.reset(cch);
         self.visited = 0;
         let n = cch.node_count();
-        if s as usize >= n || t as usize >= n || self.fwd.len() != n || metric.up.len() != cch.arc_count() {
+        if s as usize >= n || t as usize >= n || self.fwd.len() != n || metric.w.len() != cch.arc_count() {
             return INF;
         }
         let (rs, rt) = (cch.rank[s as usize], cch.rank[t as usize]);
@@ -130,15 +130,15 @@ impl Query {
                     best = d;
                     meet = x;
                 }
-                relax(cch, &metric.up, &mut self.fwd, &mut self.fwd_pred, x, best);
-                relax(cch, &metric.down, &mut self.bwd, &mut self.bwd_pred, x, best);
+                relax(cch, &metric.w, 0, &mut self.fwd, &mut self.fwd_pred, x, best);
+                relax(cch, &metric.w, 1, &mut self.bwd, &mut self.bwd_pred, x, best);
                 x = cch.parent[x as usize];
                 y = x;
             } else if x < y {
-                relax(cch, &metric.up, &mut self.fwd, &mut self.fwd_pred, x, best);
+                relax(cch, &metric.w, 0, &mut self.fwd, &mut self.fwd_pred, x, best);
                 x = cch.parent[x as usize];
             } else {
-                relax(cch, &metric.down, &mut self.bwd, &mut self.bwd_pred, y, best);
+                relax(cch, &metric.w, 1, &mut self.bwd, &mut self.bwd_pred, y, best);
                 y = cch.parent[y as usize];
             }
         }
@@ -226,16 +226,17 @@ impl Query {
             push(&mut self.stack, self.top[i])?;
             while let Some(st) = self.stack.pop() {
                 let a = st.arc as usize;
-                let (mid, edge) = if st.up { (metric.up_mid[a], metric.up_edge[a]) } else { (metric.down_mid[a], metric.down_edge[a]) };
-                if mid == INVALID {
-                    if edge == INVALID {
-                        return Err(UnpackError::Inconsistent);
-                    }
-                    if !emit(edge, cch.order[if st.up { st.hi } else { st.lo } as usize]) {
+                let h = metric.how[a][if st.up { 0 } else { 1 }];
+                if h == NO_HOW {
+                    return Err(UnpackError::Inconsistent);
+                }
+                if !is_mid(h) {
+                    if !emit(h & !EDGE, cch.order[if st.up { st.hi } else { st.lo } as usize]) {
                         return Err(UnpackError::Overflow);
                     }
                     continue;
                 }
+                let mid = h;
                 // The middle node is strictly below both endpoints, so the
                 // recursion (here an explicit stack) terminates, and the stack
                 // holds at most one pending arc per rank below the top one.
@@ -263,16 +264,16 @@ impl Query {
 
 /// Relaxes the upward arcs of `x` with `weights` unless `x` is pruned.
 #[inline]
-fn relax(cch: &Cch, weights: &[u32], dist: &mut [u32], pred: &mut [u32], x: u32, best: u32) {
+fn relax(cch: &Cch, weights: &[Pair], d: usize, dist: &mut [u32], pred: &mut [u32], x: u32, best: u32) {
     let dx = dist[x as usize];
     if dx >= best {
         return;
     }
     for arc in cch.up_arcs(x) {
         let y = cch.up_head[arc] as usize;
-        let d = dx.saturating_add(weights[arc]);
-        if d < dist[y] {
-            dist[y] = d;
+        let nd = dx.saturating_add(weights[arc][d]);
+        if nd < dist[y] {
+            dist[y] = nd;
             pred[y] = arc as u32;
         }
     }

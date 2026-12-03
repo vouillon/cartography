@@ -156,7 +156,7 @@ impl<'a> Router<'a> {
 
     /// Bytes allocated by the router beyond the pack's own arrays (estimate).
     pub fn bytes(&self) -> usize {
-        self.metrics.len() * (24 * self.pack.cch.arc_count() + 4 * self.pack.graph.edge_count())
+        self.metrics.len() * (16 * self.pack.cch.arc_count() + 4 * self.pack.graph.edge_count())
             + 16 * self.pack.cch.node_count()
             + self.tree.bytes()
             + 4 * (self.path.len() + self.polyline.len())

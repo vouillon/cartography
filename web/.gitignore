@@ -10,3 +10,6 @@ data/*.chunks
 # Larger chunked maps kept out of the site's data/ (not copied into the build): e.g.
 # web/data/idf/ (Ile-de-France), linked in by EXTRA_DATA=web/data/idf web/test/phone.sh
 data/*/
+# Routing cell packs: osmq routing-pack ... --cells N (NAME.rcells, NAME.rchunks)
+data/*.rcells
+data/*.rchunks

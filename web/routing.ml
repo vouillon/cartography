@@ -17,12 +17,28 @@ let out_kind = 13
 let out_queries = 14
 let out_snap = 16
 let snap_len = 16
+let out_need_cell = 49
+let out_custom_cells = 52
 
 type float64s = (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+type cells = {
+  manifest : Route_pack.cells_manifest;
+  chunks_url : string;
+  loaded : bool array;  (** Per part: 0 T, c + 1 cell c. *)
+  pending : (int, unit Promise.t) Hashtbl.t;
+  mutable fetched : float;  (** Bytes fetched (manifest included). *)
+  mutable fetches : int;
+  mutable cell_ms : float;  (** Last customisation: the cells' step. *)
+  mutable t_ms : float;  (** ... and T's. *)
+  mutable custom_cells : int;
+  mutable hybrid : bool;
+}
 
 type t = {
   exports : exports;
   header : Route_pack.header;
+  cells : cells option;
   handle : float;  (** A pointer into the module's memory (a JS number). *)
   mutable buffer : Typed_array.arrayBuffer Js.t;  (** The memory the views are on. *)
   mutable out : float64s;
@@ -59,6 +75,17 @@ let make_views t =
 
 let check_views t = if not (Js.strict_equals (memory t.exports) t.buffer) then make_views t
 
+let now () = Js.to_float (Performance.performance##now)
+
+(* Copies a buffer into the module (rt_alloc may grow the memory). *)
+let copy_in exports (buf : Typed_array.arrayBuffer Js.t) =
+  let len = buf##.byteLength in
+  let ptr = call exports "rt_alloc" [| int len |] in
+  if ptr = 0. then failwith "routing: rt_alloc failed";
+  let dst = new%js Typed_array.uint8Array_inBuffer (memory exports) (int_of_float ptr) len in
+  dst##set_fromTypedArray (new%js Typed_array.uint8Array_fromBuffer buf) 0;
+  (ptr, len)
+
 let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   let header = Route_pack.read_header (Pack_source.of_array_buffer pack) in
   let len = pack##.byteLength in
@@ -75,6 +102,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
     {
       exports;
       header;
+      cells = None;
       handle;
       buffer = memory exports;
       out = dummy;
@@ -88,6 +116,113 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   if int_of_float t.out.{out_version} <> abi_version then
     failwith (Printf.sprintf "routing: runtime interface version %.0f, expected %d" t.out.{out_version} abi_version);
   t
+
+(* ---- Cell packs (M8) ---- *)
+
+let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
+  let m = Route_pack.read_cells_manifest (Pack_source.of_array_buffer manifest) in
+  let header : Route_pack.header =
+    {
+      h_frame = m.c_frame;
+      h_profiles = m.c_profiles;
+      h_bytes = m.c_bytes;
+      h_arcs = 0;
+      h_edges = m.c_edges;
+      h_shape_points = 0;
+      h_segments = 0;
+    }
+  in
+  let ptr, len = copy_in exports manifest in
+  let handle = call exports "rt_cells_open" [| num ptr; int len |] in
+  if handle = 0. then
+    failwith (Printf.sprintf "routing: rt_cells_open rejected the manifest (error %.0f)" (call exports "rt_error" [||]));
+  let t =
+    {
+      exports;
+      header;
+      cells =
+        Some
+          {
+            manifest = m;
+            chunks_url;
+            loaded = Array.make (Array.length m.c_offsets - 1) false;
+            pending = Hashtbl.create 16;
+            fetched = float len;
+            fetches = 0;
+            cell_ms = nan;
+            t_ms = nan;
+            custom_cells = 0;
+            hybrid = false;
+          };
+      handle;
+      buffer = memory exports;
+      out = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0;
+      poly = new%js Typed_array.float32Array 0;
+      poly_xy = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
+      views = 0;
+      customized = Array.make (Array.length m.c_profiles + 1) false;
+    }
+  in
+  make_views t;
+  t
+
+let cells t = t.cells
+let cells_exn t = match t.cells with Some c -> c | None -> invalid_arg "Routing: not a cell pack"
+
+(* A load moves the polyline arena (and may grow the memory): views again. *)
+let load_part t part (buf : Typed_array.arrayBuffer Js.t) =
+  let c = cells_exn t in
+  let ptr, len = copy_in t.exports buf in
+  let s = int_of_float (call t.exports "rt_cells_load" [| num t.handle; int part; num ptr; int len |]) in
+  make_views t;
+  if s <> 0 then failwith (Printf.sprintf "routing: chunk %d rejected (%d)" part s);
+  c.loaded.(part) <- true;
+  Array.fill t.customized 0 (Array.length t.customized) false
+
+let is_loaded t part = match t.cells with Some c -> c.loaded.(part) | None -> true
+
+let fetch_range url (offset, len) =
+  let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
+  init##.headers := Fetch.headers_of_list [ ("Range", Printf.sprintf "bytes=%d-%d" offset (offset + len - 1)) ];
+  Fetch.fetch_with_init (Js.string url) init
+  |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
+      let status = resp##.status in
+      if status <> 206 && status <> 200 then
+        Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url status)))
+      else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
+  |> Promise.map (fun ((b : Typed_array.arrayBuffer Js.t), whole) -> if whole then b##slice offset (offset + len) else b)
+
+let fetch_part t part =
+  let c = cells_exn t in
+  if c.loaded.(part) then Promise.resolve ()
+  else
+    match Hashtbl.find_opt c.pending part with
+    | Some p -> p
+    | None ->
+        let range = Route_pack.chunk_range c.manifest part in
+        let p =
+          fetch_range c.chunks_url range
+          |> Promise.map (fun buf ->
+              Hashtbl.remove c.pending part;
+              c.fetched <- c.fetched +. float buf##.byteLength;
+              c.fetches <- c.fetches + 1;
+              if not c.loaded.(part) then load_part t part buf)
+        in
+        Hashtbl.replace c.pending part p;
+        p
+
+let fetch_cells t cells = Promise.all (List.map (fun c -> fetch_part t (c + 1)) cells) |> Promise.map ignore
+let need_cell t = int_of_float t.out.{out_need_cell}
+
+let set_hybrid t on =
+  let c = cells_exn t in
+  let s = int_of_float (call t.exports "rt_cells_hybrid" [| num t.handle; int (if on then 1 else 0) |]) in
+  check_views t;
+  if s = 0 then begin
+    c.hybrid <- on;
+    Array.fill t.customized 0 (Array.length t.customized) false
+  end;
+  s = 0
 
 let header t = t.header
 let metric_count t = Array.length t.customized
@@ -103,8 +238,20 @@ let status t name args =
   s
 
 let customize t k =
-  let s = status t "rt_customize" [| num t.handle; int k |] in
-  if s <> 0 then failwith (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s);
+  (match t.cells with
+  | None ->
+      let s = status t "rt_customize" [| num t.handle; int k |] in
+      if s <> 0 then failwith (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s)
+  | Some c ->
+      let step i =
+        let t0 = now () in
+        let s = status t "rt_cells_customize" [| num t.handle; int k; int i |] in
+        if s <> 0 then failwith (Printf.sprintf "routing: customisation of metric %d failed (%d, step %d)" k s i);
+        now () -. t0
+      in
+      c.cell_ms <- step 1;
+      c.custom_cells <- int_of_float t.out.{out_custom_cells};
+      c.t_ms <- step 2);
   t.customized.(k) <- true
 
 let snap t ~slot ~metric ~x ~y ~max_dist =
@@ -141,3 +288,12 @@ let polyline_xy t = t.poly_xy
 let close t =
   ignore (call t.exports "rt_close" [| num t.handle |]);
   t.out <- Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0
+
+let open_any exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
+  let magic = Js.to_string (Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "(b => String.fromCharCode(...new Uint8Array(b, 0, Math.min(8, b.byteLength))))") [| Js.Unsafe.inject buf |]) in
+  if magic <> Route_pack.cells_magic then Promise.resolve (open_ exports buf)
+  else begin
+    let t = open_cells exports buf ~chunks_url:(Filename.remove_extension url ^ ".rchunks") in
+    if hybrid && not (set_hybrid t true) then failwith "routing: this cell pack has no hybrid defaults";
+    fetch_part t 0 |> Promise.map (fun () -> t)
+  end
