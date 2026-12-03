@@ -100,12 +100,15 @@ module Feature : sig
   val hilbert : int E.t
 end
 
-val sources : Build.tables -> Q.t list
+val sources : ?lines:Table.t -> Build.tables -> Q.t list
 (** The classified features of every source table, in the schema of the tier tables
-    without [piece] (one query per table: polygons, lines, coastlines). A new source
-    table is one more element of this list. *)
+    without [piece] (one query per table: polygons, lines, coastlines, sea). A new source
+    table is one more element of this list. With [~lines] ([render/lines], bound to
+    {!Line_merge.Joined}), the lines and coastlines are taken from it, joined end to end
+    (one row per chain, named by its smallest way); else from the feature tables, one
+    row per way. *)
 
-val classified : Build.tables -> Q.t
+val classified : ?lines:Table.t -> Build.tables -> Q.t
 (** The union of {!sources}. *)
 
 type stats = {
@@ -118,10 +121,10 @@ type stats = {
   class_vertices : int array;  (** Vertices kept, per class. *)
 }
 
-val build : Db.t -> Build.tables -> index:int -> tier -> Table.t * stats
+val build : ?lines:Table.t -> Db.t -> Build.tables -> index:int -> tier -> Table.t * stats
 (** Builds the table [render/tier<index>] of a database, sorted by [hilbert], [osm_type],
     [osm_id], [piece] (a total order: the table does not depend on the engine's memory
-    budget or domains), and returns it. *)
+    budget or domains), and returns it. [~lines]: as for {!sources}. *)
 
 type shape = bool * int array * int array * int array * int array
 (** [closed], [lons], [lats], [parts], [polygons], as the columns of {!Feature}. *)

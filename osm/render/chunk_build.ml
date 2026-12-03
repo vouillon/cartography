@@ -2,10 +2,9 @@ open Engine
 open Map_format
 module T = Tiers.Feature
 
-type fill = Triangles | Triangles_coded | Stencil | Both | All
-type options = { target_bytes : int; fill : fill; fanout : int; tiers : Tiers.tier array }
+type options = { target_bytes : int; fanout : int; tiers : Tiers.tier array; join_lines : bool }
 
-let default_options = { target_bytes = 128 * 1024; fill = Triangles; fanout = 16; tiers = Tiers.defaults }
+let default_options = { target_bytes = 128 * 1024; fanout = 16; tiers = Tiers.defaults; join_lines = true }
 
 type tier_stats = {
   tier : Tiers.stats;
@@ -15,10 +14,7 @@ type tier_stats = {
   features : int;
   points : int;
   triangles : int;
-  rings : int;
   point_bytes : int;
-  index_bytes : int;
-  ring_bytes : int;
   feature_bytes : int;
   coded_bytes : int;
   coded_features : int;
@@ -26,6 +22,13 @@ type tier_stats = {
   tier_seconds : float;
   chunk_seconds : float;
   triangulation_seconds : float;
+}
+
+type stats = {
+  lines : Line_merge.stats option;
+  line_seconds : float;
+  line_memory : Memory.usage;
+  tiers : tier_stats array;
 }
 
 let point_layout ~cls ~closed parts =
@@ -50,19 +53,14 @@ type feature = {
   ys : float array;
   parts : int array;
   triangles : int array;  (** Indices into the feature's vertices. *)
-  rings : bool;  (** Its rings are filled (stencil path). *)
   points : int;  (** {!point_layout}. *)
 }
 
 (* The bytes a feature adds to a chunk, to cut chunks of about the target size: coded
    triangles are counted as a few bytes of walk per ring and two bits per triangle. *)
-let feature_bytes ~indices ~coded f =
+let feature_bytes f =
   let nt = Array.length f.triangles / 3 in
-  (8 * f.points)
-  + (if indices then 2 * 3 * nt else 0)
-  + (if coded && nt > 0 then (4 * (Array.length f.parts - 1)) + 1 + ((nt + 3) / 4) else 0)
-  + (if f.rings then 8 * (Array.length f.parts - 1) else 0)
-  + 16
+  (8 * f.points) + (if nt > 0 then (4 * (Array.length f.parts - 1)) + 1 + ((nt + 3) / 4) else 0) + 16
 
 (* ---- Growable arrays ---- *)
 
@@ -95,7 +93,7 @@ let failure_index f =
   let rec go i = function [] -> assert false | g :: rest -> if g = f then i else go (i + 1) rest in
   go 0 Tri_codec.failures
 
-let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
+let encode ~tier ~coded_stats features : Map_chunk.t =
   (* Origin: the centre of the features' bounds, rounded to the metre. *)
   let b = ref Map_chunk.empty_box in
   List.iter
@@ -109,7 +107,7 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
     List.stable_sort (fun a b -> compare (a.cls, a.bucket) (b.cls, b.bucket)) features
   in
   let total_points = List.fold_left (fun n f -> n + f.points) 0 features in
-  let pts = Grow.create 0. and idx = Grow.create 0 and rf = Grow.create 0 and rc = Grow.create 0 in
+  let pts = Grow.create 0. in
   let fp = Grow.create 0 and fi = Grow.create 0l and fid = Grow.create 0. in
   let box = ref Map_chunk.empty_box in
   let point x y =
@@ -126,12 +124,12 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
   let current = ref None in
   (* Coded triangles: the features of a group with triangles, in order (points relative to
      the feature's first one). *)
-  let writer = Tri_codec.writer () and pending = ref [] in
+  let writer = Tri_codec.writer () and pending = ref [] and n_indices = ref 0 in
   let close_group () =
     match !current with
     | None -> ()
-    | Some (cls, bucket, p0, i0, r0, f0) ->
-        if coded && Grow.length idx > i0 then
+    | Some (cls, bucket, p0, i0, f0) ->
+        if !n_indices > i0 then
           List.iter
             (fun tris ->
               match Tri_codec.add_feature writer tris with
@@ -146,9 +144,7 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
             point_first = p0;
             point_count = (Grow.length pts / 2) - p0;
             index_first = i0;
-            index_count = Grow.length idx - i0;
-            ring_first = r0;
-            ring_count = Grow.length rf - r0;
+            index_count = !n_indices - i0;
             feature_first = f0;
             feature_count = Grow.length fp - f0;
           }
@@ -157,10 +153,10 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
   List.iter
     (fun f ->
       (match !current with
-      | Some (c, bk, _, _, _, _) when c = f.cls && bk = f.bucket -> ()
+      | Some (c, bk, _, _, _) when c = f.cls && bk = f.bucket -> ()
       | _ ->
           close_group ();
-          current := Some (f.cls, f.bucket, Grow.length pts / 2, Grow.length idx, Grow.length rf, Grow.length fp));
+          current := Some (f.cls, f.bucket, Grow.length pts / 2, !n_indices, Grow.length fp));
       let first_point = Grow.length pts / 2 in
       Grow.add fp first_point;
       Grow.add fi (Map_chunk.info ~cls:f.cls ~bucket:f.bucket ~osm_type:f.osm_type ~piece:f.piece);
@@ -170,16 +166,11 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
       let at = Array.make (Array.length f.xs) 0 in
       for k = 0 to Array.length f.parts - 2 do
         let a = f.parts.(k) and e = f.parts.(k + 1) in
-        let start = Grow.length pts / 2 in
         for v = a to e - 1 do
           at.(v) <- Grow.length pts / 2;
           point f.xs.(v) f.ys.(v)
         done;
         if f.closed then begin
-          if f.rings then begin
-            Grow.add rf start;
-            Grow.add rc (e - a)
-          end;
           if stroke then begin
             point f.xs.(a) f.ys.(a);
             break ()
@@ -187,20 +178,13 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
         end
         else break ()
       done;
-      Array.iter (fun v -> Grow.add idx at.(v)) f.triangles;
-      if coded then pending := Array.map (fun v -> at.(v) - first_point) f.triangles :: !pending)
+      n_indices := !n_indices + Array.length f.triangles;
+      pending := Array.map (fun v -> at.(v) - first_point) f.triangles :: !pending)
     features;
   close_group ();
   assert (Grow.length pts / 2 = total_points);
   let f32 g = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout (Grow.to_array g) in
   let i32 g = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout (Array.map Int32.of_int (Grow.to_array g)) in
-  let has_triangles = List.exists (fun f -> Array.length f.triangles > 0) features in
-  let indices : Map_chunk.indices =
-    if not (indices && has_triangles) then No_indices
-    else if total_points <= Map_chunk.max_u16_points then
-      U16 (Bigarray.Array1.of_array Bigarray.int16_unsigned Bigarray.c_layout (Grow.to_array idx))
-    else U32 (i32 idx)
-  in
   {
     tier;
     origin_x = ox;
@@ -208,10 +192,7 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
     box = !box;
     points = f32 pts;
     groups = Array.of_list (List.rev !groups);
-    indices;
-    coded = (if coded && has_triangles then Some { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer } else None);
-    ring_first = i32 rf;
-    ring_count = i32 rc;
+    coded = { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer };
     feat_point = i32 fp;
     feat_info = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout (Grow.to_array fi);
     feat_id = Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout (Grow.to_array fid);
@@ -219,9 +200,11 @@ let encode ~tier ~indices ~coded ~coded_stats features : Map_chunk.t =
 
 (* ---- The map ---- *)
 
-let triangulation_time = ref 0.
-
-let triangulate =
+(* The row function runs on several domains at once (engine.mli, "User functions must
+   be domain-safe"): the time it spends is summed in an atomic counter, in nanoseconds of
+   wall-clock time per call (so, over several domains, more than the elapsed time).
+   [Sys.time] would not do: it is the CPU time of the whole process, all domains. *)
+let triangulate ~time_ns =
   E.func "triangulate" Type.(list int)
     [
       (Type.int, T.cls); (Type.bool, T.closed); (Type.(list int), T.lons); (Type.(list int), T.lats);
@@ -229,9 +212,9 @@ let triangulate =
     ]
     (fun cls closed lons lats parts polygons ->
       if closed && Style.has_fill cls then begin
-        let t0 = Sys.time () in
+        let t0 = Unix.gettimeofday () in
         let r = Build.triangles lons lats parts polygons in
-        triangulation_time := !triangulation_time +. (Sys.time () -. t0);
+        ignore (Atomic.fetch_and_add time_ns (int_of_float ((Unix.gettimeofday () -. t0) *. 1e9)) : int);
         r
       end
       else [])
@@ -251,10 +234,17 @@ let build ?(options = default_options) db tables ~manifest ~data =
     | Some (min_lon, min_lat, max_lon, max_lat) -> Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
     | None -> failwith "render-chunks: no filled area to frame the map"
   in
-  let want_indices = (match options.fill with Triangles | Both | All -> true | Triangles_coded | Stencil -> false)
-  and want_coded = (match options.fill with Triangles_coded | All -> true | Triangles | Stencil | Both -> false)
-  and want_rings = (match options.fill with Stencil | Both | All -> true | Triangles | Triangles_coded -> false) in
-  let want_triangles = want_indices || want_coded in
+  let c0 = Sys.time () in
+  Memory.reset_peak ();
+  let lines, line_stats =
+    if options.join_lines then
+      let table, s = Line_merge.materialize db tables in
+      (Some table, Some s)
+    else (None, None)
+  in
+  let line_seconds = Sys.time () -. c0 in
+  let line_memory = Memory.peak () in
+  Memory.reset_peak ();
   let oc = open_out_bin data in
   let offset = ref 0 in
   let entries = Grow.create None in
@@ -265,17 +255,17 @@ let build ?(options = default_options) db tables ~manifest ~data =
       Array.iteri
         (fun index (tr : Tiers.tier) ->
           let c0 = Sys.time () in
-          let table, tstats = Tiers.build db tables ~index tr in
+          let table, tstats = Tiers.build ?lines db tables ~index tr in
           let c1 = Sys.time () in
-          triangulation_time := 0.;
+          let time_ns = Atomic.make 0 in
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 and pending_points = ref 0 in
-          let sizes = ref [] and n_features = ref 0 and n_points = ref 0 and n_tri = ref 0 and n_rings = ref 0 in
-          let b_points = ref 0 and b_index = ref 0 and b_rings = ref 0 and b_feat = ref 0 and b_coded = ref 0 in
+          let sizes = ref [] and n_features = ref 0 and n_points = ref 0 and n_tri = ref 0 in
+          let b_points = ref 0 and b_feat = ref 0 and b_coded = ref 0 in
           let coded_stats = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
           let emit () =
             if !pending <> [] then begin
-              let chunk = encode ~tier:index ~indices:want_indices ~coded:want_coded ~coded_stats (List.rev !pending) in
+              let chunk = encode ~tier:index ~coded_stats (List.rev !pending) in
               let bytes = Map_chunk.to_bytes chunk in
               let len = Bytes.length bytes in
               let pad = ((!offset + 63) / 64 * 64) - !offset in
@@ -298,29 +288,21 @@ let build ?(options = default_options) db tables ~manifest ~data =
               n_features := !n_features + nf;
               n_points := !n_points + np;
               n_tri := !n_tri + Map_chunk.triangle_count chunk;
-              Option.iter
-                (fun (c : Map_chunk.coded) -> b_coded := !b_coded + String.length c.topology + String.length c.bits)
-                chunk.coded;
-              n_rings := !n_rings + Bigarray.Array1.dim chunk.ring_first;
+              b_coded := !b_coded + String.length chunk.coded.topology + String.length chunk.coded.bits;
               b_points := !b_points + (8 * np);
-              b_index :=
-                !b_index
-                + (Map_chunk.index_count chunk * match chunk.indices with U32 _ -> 4 | U16 _ -> 2 | No_indices -> 0);
-              b_rings := !b_rings + (8 * Bigarray.Array1.dim chunk.ring_first);
               b_feat := !b_feat + (16 * nf);
               pending := [];
               pending_bytes := 0;
               pending_points := 0
             end
           in
-          let q = Q.scan table in
-          let q = if want_triangles then Q.with_column "triangles" triangulate q else q in
+          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~time_ns) in
           Q.iter_rows
             (fun r ->
               let cls = Row.get r T.cls and closed = Row.get r T.closed in
               let lons = Row.get r T.lons and lats = Row.get r T.lats in
               let parts = Array.of_list (Row.get r T.parts) in
-              let triangles = if want_triangles then Array.of_list (Row.get r (col ~ty:ints "triangles")) else [||] in
+              let triangles = Array.of_list (Row.get r (col ~ty:ints "triangles")) in
               let f =
                 {
                   cls;
@@ -333,11 +315,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   ys = Array.of_list (List.map (Map_pack.y_of_lat frame) lats);
                   parts;
                   triangles;
-                  rings = want_rings && closed && Style.has_fill cls;
                   points = point_layout ~cls ~closed parts;
                 }
               in
-              let fb = feature_bytes ~indices:want_indices ~coded:want_coded f in
+              let fb = feature_bytes f in
               if
                 !pending <> []
                 && (!pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points)
@@ -372,17 +353,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
               features = !n_features;
               points = !n_points;
               triangles = !n_tri;
-              rings = !n_rings;
               point_bytes = !b_points;
-              index_bytes = !b_index;
-              ring_bytes = !b_rings;
               feature_bytes = !b_feat;
               coded_bytes = !b_coded;
               coded_features = coded_stats.coded;
               explicit_features = List.mapi (fun i f -> (f, coded_stats.explicit.(i))) Tri_codec.failures;
               tier_seconds = c1 -. c0;
               chunk_seconds = Sys.time () -. c1;
-              triangulation_seconds = !triangulation_time;
+              triangulation_seconds = float (Atomic.get time_ns) *. 1e-9;
             }
             :: !stats)
         options.tiers);
@@ -394,9 +372,6 @@ let build ?(options = default_options) db tables ~manifest ~data =
       layers = Layering.layers ();
       buckets = Layering.buckets;
       layer_step = Layering.step;
-      triangles = want_indices;
-      coded = want_coded;
-      rings = want_rings;
       fanout = options.fanout;
       tiers = Array.of_list (List.rev !tiers);
       chunks = Array.map Option.get (Grow.to_array entries);
@@ -407,4 +382,4 @@ let build ?(options = default_options) db tables ~manifest ~data =
   in
   Map_manifest.check m;
   Out_channel.with_open_bin manifest (fun oc -> Out_channel.output_bytes oc (Map_manifest.to_bytes m));
-  (m, Array.of_list (List.rev !stats))
+  (m, { lines = line_stats; line_seconds; line_memory; tiers = Array.of_list (List.rev !stats) })

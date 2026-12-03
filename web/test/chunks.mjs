@@ -20,18 +20,18 @@
 //      fallback tier), the cache stays under its limit (unless one view needs more), no
 //      error; then pans fast (no wait between moves) and checks that requests were
 //      aborted. Prints the tiers, fallbacks, bytes and requests.
-//  { "kind": "views", "map": ..., "fill": "triangles"|"stencil", "views": [[name, lon, lat, zoom], ...],
+//  { "kind": "views", "map": ..., "params": "decoder=ocaml", "views": [[name, lon, lat, zoom], ...],
 //    "frames": 20, "shots": true }
 //      A fresh page per view (fast server): time to the settled frame, bytes fetched,
 //      requests, chunks, draw calls, GPU time per frame (EXT_disjoint_timer_query_webgl2,
 //      median of frames), CPU time to issue a frame, time to completion (bench: readPixels).
-//    ("size": [w, h] for another canvas size; "fill": "stencil-multi" for the WEBGL_multi_draw fans)
-//  { "kind": "compare_fill", "maps": {"triangles": url, "stencil": url}, "views": [...], "max_far": 0.001 }
-//      The two fill paths at the same views: pixel comparison as for equivalence.
-//  { "kind": "compare", "a": [map, fill], "b": [map, fill], "views": [...], "exact": true, "max_far": 0.001 }
-//      Any two (map, fill) pairs at the same views: with exact, every pixel must be equal
-//      (the same points and the same triangles: a map built with --fill all, drawn with
-//      fill=triangles and fill=triangles-coded); else as compare_fill.
+//    ("size": [w, h] for another canvas size; "params": more URL parameters)
+//  { "kind": "compare", "a": [map, params], "b": [map, params], "views": [...], "exact": true, "max_far": 0.001,
+//    "shots": true, "shot_prefix": "..." }
+//      Any two (map, URL parameters) pairs at the same views: with exact, every pixel must
+//      be equal (the same map decoded by the Rust and the OCaml decoders); else a pixel
+//      comparison as for equivalence, failing when the share of pixels differing far
+//      from an edge exceeds max_far (when given).
 //  { "kind": "tiers", "map": ..., "full": 3, "views": [[name, lon, lat, zoom, tier], ...] }
 //      A coarse tier against the full data at the same view (measured, no threshold).
 // "equivalence" also takes "points": [[lon, lat, [r, g, b], what, min_zoom], ...]: known
@@ -192,13 +192,13 @@ async function path(cdp, su) {
 }
 
 async function views(cdp, su) {
-  const fill = su.fill || 'triangles';
-  report.push(`views: ${su.map}, ${fill} fill, ${(su.size || [800, 600]).join('x')} (load ${loadavg()})`);
+  const params = su.params ? `&${su.params}` : '';
+  report.push(`views: ${su.map}${params}, ${(su.size || [800, 600]).join('x')} (load ${loadavg()})`);
   const total = su.data_length;
   const rows = [];
   for (const [name, lon, lat, zoom] of su.views) {
     const [cw, ch] = su.size || [800, 600];
-    const page = await open(cdp, plan.base, `map=${su.map}&routing=0&fill=${fill}&hud=${su.shots ? 1 : 0}&view=${lon},${lat},${zoom}`, cw, ch);
+    const page = await open(cdp, plan.base, `map=${su.map}&routing=0${params}&hud=${su.shots ? 1 : 0}&view=${lon},${lat},${zoom}`, cw, ch);
     const s = page.sessionId;
     const settled = await evaluate(cdp, s, '__map.settled(120000)');
     const t = await evaluate(cdp, s, 'performance.now()');
@@ -231,37 +231,17 @@ async function views(cdp, su) {
   return rows;
 }
 
-async function compareFill(cdp, su) {
-  report.push(`fill comparison: ${su.maps.triangles} (triangles) against ${su.maps.stencil} (stencil)`);
-  for (const [name, lon, lat, zoom] of su.views) {
-    const imgs = {};
-    for (const fill of ['triangles', 'stencil']) {
-      const page = await open(cdp, plan.base, `map=${su.maps[fill]}&routing=0&fill=${fill}&hud=0&view=${lon},${lat},${zoom}`);
-      await evaluate(cdp, page.sessionId, '__map.settled(120000)');
-      imgs[fill] = await canvas(cdp, page.sessionId);
-      if (su.shots && plan.out) await shot(cdp, page.sessionId, `${su.shot_prefix || ''}${name}-${fill}`);
-      const errs = await errorsOf(cdp, page);
-      if (errs.length) fail(`${name} ${fill}: errors ${JSON.stringify(errs).slice(0, 300)}`);
-      await page.detach();
-    }
-    const c = compare(imgs.triangles, imgs.stencil);
-    note(`${name} (z ${zoom}): pixels differing ${(100 * c.differ).toFixed(3)}%, far from an edge ${(100 * c.far).toFixed(3)}%`);
-    if (su.max_far !== undefined && c.far > su.max_far) fail(`${name}: fills differ away from edges: ${(100 * c.far).toFixed(3)}%`);
-  }
-}
-
 async function compareAny(cdp, su) {
   report.push(`comparison: ${su.a.join(' ')} against ${su.b.join(' ')}${su.exact ? ' (pixel for pixel)' : ''}`);
   for (const [name, lon, lat, zoom] of su.views) {
     const imgs = [];
-    for (const [map, fill] of [su.a, su.b]) {
-      const page = await open(cdp, plan.base, `map=${map}&routing=0&fill=${fill}&hud=0&view=${lon},${lat},${zoom}`);
+    for (const [k, [map, params]] of [su.a, su.b].entries()) {
+      const page = await open(cdp, plan.base, `map=${map}&routing=0${params ? '&' + params : ''}&hud=0&view=${lon},${lat},${zoom}`);
       await evaluate(cdp, page.sessionId, '__map.settled(120000)');
-      const f = await evaluate(cdp, page.sessionId, '__map.fill');
-      if (f !== fill) fail(`${name}: ${map} drew ${f}, not ${fill}`);
       imgs.push(await canvas(cdp, page.sessionId));
+      if (su.shots && plan.out) await shot(cdp, page.sessionId, `${su.shot_prefix || ''}${name}-${k === 0 ? 'a' : 'b'}`);
       const errs = await errorsOf(cdp, page);
-      if (errs.length) fail(`${name} ${map} ${fill}: errors ${JSON.stringify(errs).slice(0, 300)}`);
+      if (errs.length) fail(`${name} ${map} ${params}: errors ${JSON.stringify(errs).slice(0, 300)}`);
       await page.detach();
     }
     const [x, y] = imgs;
@@ -318,8 +298,7 @@ try {
   for (const su of plan.suites) {
     if (su.kind === 'equivalence') await equivalence(browser.cdp, su);
     else if (su.kind === 'path') await path(browser.cdp, su);
-    else if (su.kind === 'views') results[su.name || su.map + ':' + (su.fill || 'triangles')] = await views(browser.cdp, su);
-    else if (su.kind === 'compare_fill') await compareFill(browser.cdp, su);
+    else if (su.kind === 'views') results[su.name || su.map + (su.params ? ':' + su.params : '')] = await views(browser.cdp, su);
     else if (su.kind === 'compare') await compareAny(browser.cdp, su);
     else if (su.kind === 'tiers') await tiers(browser.cdp, su);
   }

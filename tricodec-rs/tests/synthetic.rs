@@ -183,8 +183,8 @@ fn errors() {
     let flat: Vec<i32> = gs.iter().flatten().copied().collect();
     let plain = container(
         b"OSMCHUNK",
-        1,
-        &[("points", 6, 2 * np, vec![0; 8 * np]), ("groups", 5, 10, i32s(&flat)), ("feat_point", 5, 1, i32s(&fp))],
+        2,
+        &[("points", 6, 2 * np, vec![0; 8 * np]), ("groups", 5, 8, i32s(&flat)), ("feat_point", 5, 1, i32s(&fp))],
     );
     assert_eq!(decode_u32s(&plain), Err(Error::NoCoded));
     let good = chunk(np, &gs, &fp, &[16], &[2]);
@@ -194,7 +194,10 @@ fn errors() {
     bad[0] = b'X';
     assert_eq!(decode_u32s(&bad), Err(Error::Container));
     let mut bad = good.clone();
-    bad[8] = 2;
+    bad[8] = 1; // version 1 (explicit indices, rings): refused
+    assert_eq!(decode_u32s(&bad), Err(Error::Container));
+    let mut bad = good.clone();
+    bad[8] = 3;
     assert_eq!(decode_u32s(&bad), Err(Error::Container));
     let mut bad = good.clone();
     bad[16] ^= 64;
@@ -207,7 +210,7 @@ fn errors() {
     assert_eq!(decode_u32s(&chunk(np, &g2, &fp, &[16], &[2])), Err(Error::Groups));
     assert_eq!(decode_u32s(&chunk(np, &gs, &[5], &[16], &[2])), Err(Error::Groups));
     let mut g2 = gs.clone();
-    g2[0][9] = i32::MAX;
+    g2[0][7] = i32::MAX;
     assert_eq!(decode_u32s(&chunk(np, &g2, &fp, &[16], &[2])), Err(Error::Groups));
     // Varint: truncated, too long.
     assert_eq!(quad(&[0x90], &[2]), Err(Error::Varint));

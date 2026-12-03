@@ -68,14 +68,15 @@ pub const MAX_U16_POINTS: usize = 65_535;
 pub const CHUNK_MAGIC: &[u8; 8] = b"OSMCHUNK";
 
 /// Version of the chunk format.
-pub const CHUNK_VERSION: u32 = 1;
+pub const CHUNK_VERSION: u32 = 2;
 
 /// Why a chunk does not decode. Each has a distinct code ([`Error::code`],
 /// the negative values of `td_decode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The chunk has no coded triangles (neither `tri_topology` nor
-    /// `tri_bits`).
+    /// `tri_bits`: not a chunk of format version 2, where both are always
+    /// present).
     NoCoded,
     /// Not a valid chunk container: header (magic, version, `file_len` not
     /// the length of the slice), section table (unknown type, misaligned

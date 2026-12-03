@@ -162,11 +162,12 @@ let source_of_string s =
 type entry = { name : string; dtype : dtype; offset : int; count : int }
 type t = { src : source; entries : entry list }
 
-let read ~magic ~version src =
+let read ?(older = "") ~magic ~version src =
   if src.length < header_len then fail "truncated header (%d bytes)" src.length;
   let h = src.sub_string ~pos:0 ~len:header_len in
   if String.sub h 0 8 <> magic then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
   let v = Int32.to_int (String.get_int32_le h 8) in
+  if v < version && older <> "" then fail "format version %d, older than %d: %s" v version older;
   if v <> version then fail "unsupported version %d (expected %d)" v version;
   let n = Int32.to_int (String.get_int32_le h 12) in
   let file_len = Int64.to_int (String.get_int64_le h 16) in

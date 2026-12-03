@@ -1,0 +1,156 @@
+(** Joining lines that meet end to end: roads, paths, railways, waterways and
+    coastlines split into several OSM ways become one polyline each, before the zoom
+    tiers ({!Tiers}) simplify and cut them. The old renderer ([~/sources/osm]) did the
+    same at display time: it chained the edges of a leaf, per category and layer, into
+    strokes ([osm_display.ml], [find_paths]).
+
+    {b What joins.} Two lines join at a node when:
+    - both are complete ways (every node located: the node's coordinates are then the
+      end vertex of both) that are not closed (a closed way's two ends are the same
+      node: it is a loop already, and joins nothing);
+    - the node is an {e end} of both (its first or last node: a line passing through
+      a node is never cut there, and nothing joins at a node in the middle of a line);
+    - they have the same {e key}: the style class ({!Style.classify}), the layering
+      bucket ({!Layering.bucket}) and the layer, bridge and tunnel state of their tags
+      ({!state}): so lines are never joined across a change of class, layer, bridge or
+      tunnel, even when the renderer would draw both alike.
+
+    {b Junctions.} At a node where exactly two ends of a key meet, they join. Where
+    three or more meet (a fork, a crossing of four ways ending there, duplicated ways),
+    the ends are paired by straightest continuation ({!pair}): the pair whose directions
+    out of the node are closest to opposite first, then the next among the ends left,
+    and so on (ties broken by way id and end), so that a road continues straight
+    through a junction and the side branch ends there; an odd end is left alone. Why
+    pair rather than leave such nodes unjoined: a through road then stays one polyline
+    across a fork, which is what simplification and the strokes' joins gain from, and
+    the rule is local (one node at a time) and deterministic. Rendering does not depend
+    on the pairing: every segment is a capsule, so a round join and two round caps draw
+    the same pixels; only bridges (square ends, [Line_program] [butt]) differ, where a
+    join replaces two square ends.
+
+    {b Chains.} Every line has at most one partner at each end, so the joined lines
+    form paths and cycles ({!chains}). A chain is identified by its smallest way id.
+    An open chain starts at the terminal way of smaller id, from its free end; a cycle
+    (a ring of ways, e.g. a roundabout split in several ways) starts at its smallest
+    way, in that way's direction, and comes back to its first vertex. Ways are reversed
+    as needed: nothing drawn depends on the direction of a line (the style has no
+    one-way arrows; when it gets some, [oneway] must join the key and only ways of
+    compatible directions may join).
+
+    {b Attributes.} A joined line keeps the class and bucket (equal for its ways) and
+    gets the chain's id as its [osm_id]: the tier tables and chunks name a joined line
+    by its smallest way. The member ways are not lost: [render/line_chains] maps every
+    way of a chain of two or more to its chain, position and direction, and the
+    [ways] column of [render/lines] lists them in order (for picking and, later, names
+    for labels, which the tier tables do not keep today).
+
+    {b In the engine} ({!materialize}): the ends of the lines (a row function, two rows
+    per line), grouped by key and node (small groups: the ends at one node), give the
+    links ({!pair}); the links, grouped by key, give the place of every joined way
+    ({!chains}: an aggregate over the links of one key, compact integers, not the
+    geometry); the lines, joined to their places and grouped by chain, are
+    concatenated ({!concat}). Every step sorts its input totally, so the result does
+    not depend on the number of domains or the memory budget. *)
+
+open Engine
+
+(** {1 The pure core} *)
+
+type end_ = {
+  way : int;
+  last : bool;  (** The way's last node (else its first). *)
+  dx : float;
+  dy : float;
+      (** Direction out of the node along the way, to its nearest vertex with other
+          coordinates (longitude difference scaled by the cosine of the latitude,
+          latitude difference); [(0, 0)] when the way has no such vertex. *)
+}
+
+val pair : end_ array -> (end_ * end_) list
+(** The ends of one key meeting at one node, paired (see above). Two ends of the same
+    way are never paired. Independent of the order of the array. *)
+
+type place = { member : int; chain : int; seq : int; reversed : bool }
+(** Way [member] is the [seq]-th of chain [chain], traversed backwards when
+    [reversed]. *)
+
+val chains : (int * bool * int * bool) array -> place array
+(** [chains links]: [(way, last, other, other_last)] joins the given end of [way] to
+    the given end of [other]; each link may be given once or from both sides. The
+    places of every way that has a link, sorted by way. Ways without link are alone
+    (not listed). Independent of the order of the array. *)
+
+val concat : (int array * int array * bool) list -> int array * int array
+(** The vertices of a chain: its members' [(lons, lats, reversed)] in order, each
+    reversed when said, the vertex shared with the previous member kept once.
+    @raise Invalid_argument if a member does not start where the previous one ends. *)
+
+(** {1 Tags} *)
+
+val state : Style.tags -> int
+(** The layer, bridge and tunnel state: [layer] (an integer, else 0, clamped to
+    [-100 .. 100]), [bridge] and [tunnel] present and not ["no"]. *)
+
+(** {1 The queries} *)
+
+(** The classified lines: {!Osm_geometry.Feature_tables.Lines} and
+    {!Osm_geometry.Feature_tables.Coastlines} with a style class, and their key. *)
+module Line : sig
+  val def : Table.def
+  val osm_id : int E.t
+  val cls : int E.t
+  val bucket : int E.t
+  val state : int E.t
+  val lons : int list E.t
+  val lats : int list E.t
+  val first_node : int E.t
+  val last_node : int E.t
+  val complete : bool E.t
+end
+
+val classified : Build.tables -> Q.t
+(** Bound to {!Line}. *)
+
+(** [render/line_chains]: the place of every way of a chain of two or more. *)
+module Place : sig
+  val def : Table.def
+  val way : int E.t
+  val chain : int E.t
+  val seq : int E.t  (** From 0. *)
+
+  val reversed : bool E.t
+  val cycle : bool E.t  (** The chain is a cycle. *)
+end
+
+val places : Q.t -> Q.t
+(** [places lines] ([lines] bound to {!Line}), bound to {!Place}, unique on [way]. *)
+
+(** [render/lines]: one row per chain (a joined line, or a line alone). *)
+module Joined : sig
+  val def : Table.def
+  val osm_id : int E.t  (** The chain: its smallest way. *)
+
+  val cls : int E.t
+  val bucket : int E.t
+  val lons : int list E.t
+  val lats : int list E.t
+  val ways : int list E.t  (** The member ways, in order. *)
+
+  val min_lon : int E.t
+  val min_lat : int E.t
+  val max_lon : int E.t
+  val max_lat : int E.t
+  val hilbert : int E.t
+end
+
+type stats = {
+  lines : int;  (** Classified lines. *)
+  joined : int;  (** Lines in chains of two or more. *)
+  chains : int;  (** Chains of two or more. *)
+  cycles : int;  (** Of which cycles. *)
+  rows : int;  (** Rows of [render/lines]: [lines - joined + chains]. *)
+}
+
+val materialize : Db.t -> Build.tables -> Table.t * stats
+(** Writes [render/line_chains] ({!places}, sorted by [way]) and [render/lines] (bound to
+    {!Joined}, sorted by [hilbert], [osm_id]), and returns the latter. *)

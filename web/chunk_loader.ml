@@ -148,7 +148,7 @@ let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
       let t0 = now () in
       let read_ms = ref 0. and decode_ms = ref 0. and triangles = ref 0 in
       (match
-         Map_chunk.read ~indices:false (Container.sub_source src ~pos:(int_of_float (e.offset -. base)) ~len:e.length)
+         Map_chunk.read (Container.sub_source src ~pos:(int_of_float (e.offset -. base)) ~len:e.length)
        with
       | c -> (
           read_ms := now () -. t0;

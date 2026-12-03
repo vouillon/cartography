@@ -5,8 +5,9 @@
    URL parameters: [pack] (default data/monaco.pack) or [map], [view=lon,lat,zoom]
    (default: the whole extent), [routing] (a routing pack: enables routing), [wasm] (the
    routing runtime, default data/routing.wasm), [profile] (car, bicycle, foot),
-   [route=lon,lat;lon,lat]; chunked maps: [fill=triangles|stencil], [tier=K] (force a
-   tier), [cache=MB], [layering=0]. [window.__map] is a debug and test hook (see
+   [route=lon,lat;lon,lat]; chunked maps: [decoder=ocaml|bytes] (the coded triangles
+   decoded by OCaml instead of the Rust wasm module), [tier=K] (force a tier),
+   [cache=MB], [layering=0]. [window.__map] is a debug and test hook (see
    web/README.md). *)
 
 open Js_of_ocaml
@@ -50,6 +51,7 @@ let resize app =
   if app.canvas##.height <> h then app.canvas##.height := h
 
 let mb x = x /. 1048576.
+let decoder_name = Chunk_renderer.decoder_name
 
 let chunk_lines app =
   match app.scene with
@@ -57,10 +59,9 @@ let chunk_lines app =
   | Chunked (r, l) ->
       let s = Chunk_loader.stats l in
       [
-        Printf.sprintf "tier %d%s · chunks: %d visible, %d loaded, %d in flight, %d drawn · %s fill" s.tier
+        Printf.sprintf "tier %d%s · chunks: %d visible, %d loaded, %d in flight, %d drawn · %s decoder" s.tier
           (if s.fallback >= 0 then Printf.sprintf " (drawing tier %d under it)" s.fallback else "")
-          s.visible s.loaded s.in_flight s.drawn_chunks
-          (match Chunk_renderer.fill r with Triangles -> "triangle" | Triangles_coded -> "coded triangle" | Stencil -> "stencil");
+          s.visible s.loaded s.in_flight s.drawn_chunks (decoder_name r);
         Printf.sprintf "cache %.1f / %.0f MB · fetched %.1f MB in %d requests (%d aborted) · upload %.2f ms/chunk (max %.1f)"
           (mb (float s.cached_bytes)) (mb (float s.limit_bytes)) (mb s.fetched_bytes) s.requests s.aborted
           (if s.uploads = 0 then 0. else s.upload_ms /. float s.uploads)
@@ -303,15 +304,7 @@ let bench app n =
 
 let js_list l = Js.array (Array.of_list (List.map Js.string l))
 
-let fill_name app =
-  match app.scene with
-  | Pack _ -> "pack"
-  | Chunked (r, _) -> (
-      match (Chunk_renderer.fill r, Chunk_renderer.fans r) with
-      | Triangles, _ -> "triangles"
-      | Triangles_coded, _ -> "triangles-coded"
-      | Stencil, Fan_indices -> "stencil"
-      | Stencil, Multi_draw -> "stencil-multi")
+let scene_decoder app = match app.scene with Pack _ -> "pack" | Chunked (r, _) -> decoder_name r
 
 (* What the benchmark mode (Bench) needs of the page. *)
 let bench_env app =
@@ -330,7 +323,7 @@ let bench_env app =
       (fun b ->
         app.held <- b;
         if not b then request app);
-    fill = fill_name app;
+    decoder = scene_decoder app;
     map = app.info_url;
   }
 
@@ -437,8 +430,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
           |]
       in
       set "settled" settled;
-      set "fill" (f (Js.string (fill_name app)));
-      set "multiDraw" (f (Js.bool (Chunk_renderer.multi_draw r)));
+      set "decoder" (f (Js.string (decoder_name r)));
       set "setTier"
         (f (Js.wrap_callback (fun k ->
                 let k = int_of_float (Js.float_of_number k) in
@@ -628,11 +620,11 @@ let start hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_c
   | None -> ());
   app
 
-let new_canvas ~stencil =
+let new_canvas () =
   let canvas = Dom_html.createCanvas document in
   canvas##.id := Js.string "map";
   Dom.appendChild document##.body canvas;
-  (canvas, Gl.create ~msaa:(param "msaa" <> Some "0") ~stencil canvas)
+  (canvas, Gl.create ~msaa:(param "msaa" <> Some "0") canvas)
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -642,7 +634,7 @@ let start_pack hud url buf ~fetch_ms ~routing =
   (* Evidence that reading did not copy: the vertex Bigarray is a view of the fetched
      buffer, at the offset of its section. *)
   let zero_copy = Pack_source.shares_buffer buf pack.fill_xy <> None in
-  let canvas, gl = new_canvas ~stencil:false in
+  let canvas, gl = new_canvas () in
   let t1 = now () in
   let renderer = Renderer.create gl pack in
   let upload_ms = now () -. t1 in
@@ -663,22 +655,14 @@ let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
   let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
   let read_ms = now () -. t0 in
-  let fill : Chunk_renderer.fill =
-    match param "fill" with
-    | Some ("stencil" | "stencil-multi") -> Stencil
-    | Some "triangles" -> Triangles
-    | Some "triangles-coded" -> Triangles_coded
-    | _ -> if m.triangles then Triangles else if m.coded then Triangles_coded else Stencil
-  in
-  let canvas, gl = new_canvas ~stencil:(fill = Stencil) in
-  let fans : Chunk_renderer.fans = if param "fill" = Some "stencil-multi" then Multi_draw else Fan_indices in
+  let canvas, gl = new_canvas () in
   let decoder : Chunk_renderer.decoder =
     match (param "decoder", !tricodec) with
     | Some "bytes", _ -> Via_bytes
     | Some "ocaml", _ | _, None -> Direct
     | _, Some w -> Wasm w
   in
-  let renderer = Chunk_renderer.create ~fans ~decoder gl m ~fill in
+  let renderer = Chunk_renderer.create ~decoder gl m in
   let data_url = Filename.concat (Filename.dirname url) m.data in
   let app = ref None in
   let on_change () = Option.iter request !app in

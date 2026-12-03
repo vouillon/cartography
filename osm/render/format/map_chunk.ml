@@ -28,13 +28,11 @@ type group = {
   point_count : int;
   index_first : int;
   index_count : int;
-  ring_first : int;
-  ring_count : int;
   feature_first : int;
   feature_count : int;
 }
 
-type indices = No_indices | U16 of Container.uint16s | U32 of int32s
+type indices = U16 of Container.uint16s | U32 of int32s
 type coded = { topology : string; bits : string }
 
 type t = {
@@ -44,34 +42,19 @@ type t = {
   box : box;
   points : float32s;
   groups : group array;
-  indices : indices;
-  coded : coded option;
-  ring_first : int32s;
-  ring_count : int32s;
+  coded : coded;
   feat_point : int32s;
   feat_info : int32s;
   feat_id : float64s;
 }
 
 let magic = "OSMCHUNK"
-let version = 1
+let version = 2
 let max_u16_points = 65_535
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
-let has_rings t = Array1.dim t.ring_first > 0 || Array1.dim t.ring_count > 0
-let has_indices t = t.indices <> No_indices
-let has_coded t = t.coded <> None
 let points t = Array1.dim t.points / 2
-
-let index_count t =
-  match t.indices with No_indices -> 0 | U16 a -> Array1.dim a | U32 a -> Array1.dim a
-
 let triangle_count t = Array.fold_left (fun n g -> n + (g.index_count / 3)) 0 t.groups
-
-let index_get t i =
-  match t.indices with
-  | No_indices -> invalid_arg "Map_chunk.index_get"
-  | U16 a -> a.{i}
-  | U32 a -> Container.to_u32 a.{i}
+let index_get a i = match a with U16 a -> a.{i} | U32 a -> Container.to_u32 a.{i}
 
 (* ---- Feature info ---- *)
 
@@ -93,7 +76,7 @@ let info_piece i = (Int32.to_int i lsr 14) land 1 = 1
 
 (* ---- Writing ---- *)
 
-let group_ints = 10
+let group_ints = 8
 let i32_of_list l = Array1.of_array int32 c_layout (Array.of_list (List.map Int32.of_int l))
 
 let to_bytes t =
@@ -104,41 +87,30 @@ let to_bytes t =
       (List.concat_map
          (fun g ->
            [
-             g.cls; g.bucket; g.point_first; g.point_count; g.index_first; g.index_count; g.ring_first; g.ring_count;
-             g.feature_first; g.feature_count;
+             g.cls; g.bucket; g.point_first; g.point_count; g.index_first; g.index_count; g.feature_first;
+             g.feature_count;
            ])
          (Array.to_list t.groups))
   in
   Container.to_bytes ~magic ~version
-    ([ ("chunk", Container.F64 header); ("points", F32 t.points); ("groups", I32 groups) ]
-    @ (match t.indices with No_indices -> [] | U16 a -> [ ("indices", Container.U16 a) ] | U32 a -> [ ("indices", U32 a) ])
-    @ (match t.coded with
-      | None -> []
-      | Some c -> [ ("tri_topology", Container.Bytes c.topology); ("tri_bits", Bytes c.bits) ])
-    @ (if has_rings t then [ ("ring_first", Container.I32 t.ring_first); ("ring_count", I32 t.ring_count) ] else [])
-    @ [ ("feat_point", I32 t.feat_point); ("feat_info", I32 t.feat_info); ("feat_id", F64 t.feat_id) ])
+    [
+      ("chunk", Container.F64 header); ("points", F32 t.points); ("groups", I32 groups);
+      ("tri_topology", Bytes t.coded.topology); ("tri_bits", Bytes t.coded.bits); ("feat_point", I32 t.feat_point);
+      ("feat_info", I32 t.feat_info); ("feat_id", F64 t.feat_id);
+    ]
 
 (* ---- Checking ---- *)
 
 let is_break x = Map_pack.is_break x
 
-let check ?(indices = true) t =
+let check t =
   let np = Array1.dim t.points / 2 in
   if Array1.dim t.points mod 2 <> 0 then fail "points: odd length";
-  let ni = index_count t in
-  if ni mod 3 <> 0 then fail "indices: length %d not a multiple of 3" ni;
-  (* The groups' index ranges are into the indices section when there is one, else into
-     the buffer the coded triangles decode to (Tri_codec), else empty. *)
-  let ni =
-    if has_indices t then ni
-    else if has_coded t then Array.fold_left (fun n g -> n + max 0 g.index_count) 0 t.groups
-    else 0
-  in
-  (match t.indices with U16 _ when np > max_u16_points -> fail "u16 indices for %d points" np | _ -> ());
-  let nr = Array1.dim t.ring_first and nf = Array1.dim t.feat_point in
-  if Array1.dim t.ring_count <> nr then fail "ring_first and ring_count differ in length";
+  (* The groups' index ranges are into the buffer the coded triangles decode to. *)
+  let ni = Array.fold_left (fun n g -> n + max 0 g.index_count) 0 t.groups in
+  let nf = Array1.dim t.feat_point in
   if Array1.dim t.feat_info <> nf || Array1.dim t.feat_id <> nf then fail "feature sections differ in length";
-  let p = ref 0 and i = ref 0 and r = ref 0 and f = ref 0 in
+  let p = ref 0 and i = ref 0 and f = ref 0 in
   Array.iteri
     (fun k g ->
       if k > 0 then begin
@@ -146,23 +118,13 @@ let check ?(indices = true) t =
         if compare (h.cls, h.bucket) (g.cls, g.bucket) >= 0 then fail "group %d: not sorted or not unique" k
       end;
       if g.cls < 0 || g.bucket < 0 then fail "group %d: class %d bucket %d" k g.cls g.bucket;
-      if g.point_first <> !p || g.index_first <> !i || g.ring_first <> !r || g.feature_first <> !f then
-        fail "group %d: ranges not contiguous" k;
-      if g.point_count < 0 || g.index_count < 0 || g.ring_count < 0 || g.feature_count < 0 then fail "group %d: negative count" k;
+      if g.point_first <> !p || g.index_first <> !i || g.feature_first <> !f then fail "group %d: ranges not contiguous" k;
+      if g.point_count < 0 || g.index_count < 0 || g.feature_count < 0 then fail "group %d: negative count" k;
       p := !p + g.point_count;
       i := !i + g.index_count;
-      r := !r + g.ring_count;
       f := !f + g.feature_count;
-      if !p > np || !i > ni || !r > nr || !f > nf then fail "group %d: range out of its section" k;
+      if !p > np || !i > ni || !f > nf then fail "group %d: range out of its section" k;
       if g.index_count mod 3 <> 0 then fail "group %d: %d indices" k g.index_count;
-      for j = g.ring_first to g.ring_first + g.ring_count - 1 do
-        let a = Int32.to_int t.ring_first.{j} and n = Int32.to_int t.ring_count.{j} in
-        if n < 3 || a < g.point_first || a + n > g.point_first + g.point_count then
-          fail "ring %d: %d+%d out of its group's points" j a n;
-        for q = a to a + n - 1 do
-          if is_break t.points.{2 * q} then fail "ring %d touches a break point" j
-        done
-      done;
       for j = g.feature_first to g.feature_first + g.feature_count - 1 do
         let a = Int32.to_int t.feat_point.{j} in
         let b = if j + 1 < g.feature_first + g.feature_count then Int32.to_int t.feat_point.{j + 1} else g.point_first + g.point_count in
@@ -171,17 +133,14 @@ let check ?(indices = true) t =
           fail "feature %d: class or bucket differs from its group" j
       done)
     t.groups;
-  if !p <> np || !i <> ni || !r <> nr || !f <> nf then fail "sections longer than the groups";
-  if indices && has_indices t then
-    for k = 0 to ni - 1 do
-      let v = index_get t k in
-      if v >= np then fail "index %d = %d: out of the %d points" k v np
-    done
+  if !p <> np || !i <> ni || !f <> nf then fail "sections longer than the groups"
 
 (* ---- Reading ---- *)
 
-let read ?indices:scan src =
-  let c = Container.read ~magic ~version src in
+let older = "a chunk of an older map (explicit, stencil or coded fills): rebuild the map with osmq render-chunks"
+
+let read src =
+  let c = Container.read ~older ~magic ~version src in
   let h = Container.f64s c "chunk" in
   if Array1.dim h < 7 then fail "chunk: %d values" (Array1.dim h);
   let g = Container.i32s c "groups" in
@@ -197,27 +156,11 @@ let read ?indices:scan src =
           point_count = v 3;
           index_first = v 4;
           index_count = v 5;
-          ring_first = v 6;
-          ring_count = v 7;
-          feature_first = v 8;
-          feature_count = v 9;
+          feature_first = v 6;
+          feature_count = v 7;
         })
   in
-  let indices =
-    match Container.find c "indices" with
-    | None -> No_indices
-    | Some { Container.dtype = Container.U16; _ } -> U16 (Container.u16s c "indices")
-    | Some { Container.dtype = Container.U32; _ } -> U32 (Container.u32s c "indices")
-    | Some e -> fail "indices: element type %s" (Container.dtype_name e.dtype)
-  in
-  let coded =
-    match (Container.find c "tri_topology", Container.find c "tri_bits") with
-    | None, None -> None
-    | Some _, Some _ -> Some { topology = Container.bytes c "tri_topology"; bits = Container.bytes c "tri_bits" }
-    | _ -> fail "tri_topology and tri_bits: one without the other"
-  in
-  let empty = Array1.create int32 c_layout 0 in
-  let rings name = match Container.find c name with None -> empty | Some _ -> Container.i32s c name in
+  let coded = { topology = Container.bytes c "tri_topology"; bits = Container.bytes c "tri_bits" } in
   let t =
     {
       tier = int_of_float h.{0};
@@ -226,16 +169,13 @@ let read ?indices:scan src =
       box = { min_x = h.{3}; min_y = h.{4}; max_x = h.{5}; max_y = h.{6} };
       points = Container.f32s c "points";
       groups;
-      indices;
       coded;
-      ring_first = rings "ring_first";
-      ring_count = rings "ring_count";
       feat_point = Container.i32s c "feat_point";
       feat_info = Container.i32s c "feat_info";
       feat_id = Container.f64s c "feat_id";
     }
   in
-  check ?indices:scan t;
+  check t;
   t
 
 let group_bounds t g =

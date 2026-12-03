@@ -15,7 +15,7 @@
     contiguous byte range of the data file). The manifest stores the levels above the
     chunks; {!search} walks them.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 1, and these sections:
+    A {!Container} with magic ["OSMMAP\000\000"], version 2, and these sections:
 
     {v
     name         type  elements       contents
@@ -24,8 +24,7 @@
     class_names  u8    bytes          as Map_pack
     layers       i32   8 per layer    cls, kind, pass, z, bucket, 0, 0, 0 (drawing order)
     paints       f32   12 per layer   as Map_pack
-    meta         f64   8              fanout, triangles (0/1), rings (0/1), data length,
-                                      buckets, layer_step, coded (0/1), 0
+    meta         f64   8              fanout, 0, 0, data length, buckets, layer_step, 0, 0
     data_file    u8    bytes          name of the data file, relative to the manifest
     tiers        f64   8 per tier     min_zoom, max_zoom, tolerance_m, grid_m,
                                       chunk_first, chunk_count, level_first, level_count
@@ -36,6 +35,10 @@
                                       tier, bottom-up)
     nodes        f64   4 per node     min_x, min_y, max_x, max_y
     v}
+
+    Version 1 (M6b, M6c) said which fill sections its chunks had (explicit indices,
+    coded triangles, rings); version 2 chunks always have coded triangles
+    ({!Map_chunk}). {!read} rejects version 1 with a message saying to rebuild the map.
 
     Boxes are frame coordinates (Mercator metres from the frame's origin). Offsets and
     lengths are bytes, stored as [f64] (exact up to 2{^ 53}; an OCaml [int] in the
@@ -78,11 +81,6 @@ type t = {
   layers : layer array;
   buckets : int;  (** Layering buckets: [0 .. buckets - 1]. *)
   layer_step : int;  (** A layer of bucket [b] is drawn at its style [z] plus [b * layer_step]. *)
-  triangles : bool;  (** The chunks have triangle indices (section [indices]). *)
-  coded : bool;
-      (** The chunks have coded triangles (sections [tri_topology], [tri_bits],
-          {!Tri_codec}); a map may have both, and rings too ([--fill all]). *)
-  rings : bool;  (** The chunks have rings (stencil-then-cover fills). *)
   fanout : int;
   tiers : tier array;
   chunks : chunk array;  (** Tier by tier. *)
@@ -104,7 +102,8 @@ val levels : fanout:int -> box array -> box array array
 val to_bytes : t -> bytes
 
 val read : Container.source -> t
-(** Reads and {!check}s a manifest. @raise Container.Format_error *)
+(** Reads and {!check}s a manifest. @raise Container.Format_error, also on a manifest
+    of format version 1 *)
 
 val check : t -> unit
 (** Section sizes, layers sorted by [z] with valid classes and buckets, tiers

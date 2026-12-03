@@ -29,9 +29,6 @@ type t = {
   layers : layer array;
   buckets : int;
   layer_step : int;
-  triangles : bool;
-  coded : bool;
-  rings : bool;
   fanout : int;
   tiers : tier array;
   chunks : chunk array;
@@ -41,7 +38,7 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 1
+let version = 2
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let hash_len = 16
 
@@ -112,7 +109,6 @@ let to_bytes t =
          (Array.to_list t.chunks))
   in
   Array.iter (fun c -> if String.length c.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: hash") t.chunks;
-  let b2f b = if b then 1. else 0. in
   Container.to_bytes ~magic ~version
     [
       ("frame", Container.F64 (f64 (Map_pack.frame_floats t.frame)));
@@ -123,9 +119,7 @@ let to_bytes t =
       ( "meta",
         F64
           (f64
-             [|
-               float t.fanout; b2f t.triangles; b2f t.rings; t.data_length; float t.buckets; float t.layer_step; b2f t.coded; 0.;
-             |]) );
+             [| float t.fanout; 0.; 0.; t.data_length; float t.buckets; float t.layer_step; 0.; 0. |]) );
       ("data_file", Bytes t.data);
       ("tiers", F64 (f64 (Array.concat (Array.to_list tiers))));
       ("chunks", F64 (f64 chunks));
@@ -179,8 +173,10 @@ let check_tree t =
 
 (* ---- Reading ---- *)
 
+let older = "a map built by an older osmq (explicit, stencil or coded fills): rebuild it with osmq render-chunks"
+
 let read src =
-  let c = Container.read ~magic ~version src in
+  let c = Container.read ~older ~magic ~version src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let bg = Container.f32s c "background" in
   if Array1.dim bg <> 4 then fail "background: %d values" (Array1.dim bg);
@@ -213,7 +209,7 @@ let read src =
         })
   in
   let meta = Container.f64s c "meta" in
-  if Array1.dim meta < 5 then fail "meta: %d values" (Array1.dim meta);
+  if Array1.dim meta < 6 then fail "meta: %d values" (Array1.dim meta);
   let tf = Container.f64s c "tiers" and cf = Container.f64s c "chunks" in
   let hashes = Container.bytes c "chunk_hash" in
   let lv = Container.i32s c "levels" and nd = Container.f64s c "nodes" in
@@ -264,12 +260,9 @@ let read src =
       classes;
       layers;
       fanout = int_of meta.{0};
-      triangles = meta.{1} <> 0.;
-      coded = Array1.dim meta > 6 && meta.{6} <> 0.;
-      rings = meta.{2} <> 0.;
       data_length = meta.{3};
       buckets = int_of meta.{4};
-      layer_step = (if Array1.dim meta > 5 then int_of meta.{5} else 0);
+      layer_step = int_of meta.{5};
       data = Container.bytes c "data_file";
       tiers;
       chunks;

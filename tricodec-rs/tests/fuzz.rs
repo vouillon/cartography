@@ -1,4 +1,4 @@
-//! Malformed chunks: real chunks (the first ones of `liechtenstein-coded`
+//! Malformed chunks: real chunks (the first ones of `liechtenstein`
 //! in `$TRICODEC_DATA_DIR`, default `../web/data`; random synthetic ones
 //! when absent) with random bytes of the coded streams, the groups and the
 //! feature offsets changed, truncated, or with another `file_len`. The
@@ -13,7 +13,7 @@ use tricodec::Chunk;
 
 /// Byte ranges of a chunk's sections, by name.
 fn section_range(bytes: &[u8], name: &[u8], dtype: DType) -> Option<(usize, usize)> {
-    let c = Container::parse(bytes, b"OSMCHUNK", 1).ok()?;
+    let c = Container::parse(bytes, b"OSMCHUNK", 2).ok()?;
     let s = c.section(name, dtype).ok()?;
     let start = s.bytes.as_ptr() as usize - bytes.as_ptr() as usize;
     Some((start, start + s.bytes.len()))
@@ -21,11 +21,11 @@ fn section_range(bytes: &[u8], name: &[u8], dtype: DType) -> Option<(usize, usiz
 
 fn real_chunks() -> Vec<Vec<u8>> {
     let dir = data_dir();
-    let (Ok(map), Ok(data)) = (std::fs::read(dir.join("liechtenstein-coded.map")), std::fs::read(dir.join("liechtenstein-coded.chunks")))
+    let (Ok(map), Ok(data)) = (std::fs::read(dir.join("liechtenstein.map")), std::fs::read(dir.join("liechtenstein.chunks")))
     else {
         return Vec::new();
     };
-    let c = Container::parse(&map, b"OSMMAP\0\0", 1).expect("manifest");
+    let c = Container::parse(&map, b"OSMMAP\0\0", 2).expect("manifest");
     let s = c.section(b"chunks", DType::F64).expect("chunks");
     let f = |i: usize| f64::from_le_bytes(s.bytes[8 * i..8 * i + 8].try_into().unwrap()) as usize;
     (0..s.count / 8)

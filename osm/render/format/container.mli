@@ -77,9 +77,10 @@ val sub_source : source -> pos:int -> len:int -> source
 type entry = { name : string; dtype : dtype; offset : int; count : int }
 type t
 
-val read : magic:string -> version:int -> source -> t
+val read : ?older:string -> magic:string -> version:int -> source -> t
 (** Checks the header (magic, version, length) and the section table (alignment, bounds).
-    @raise Format_error otherwise. *)
+    @raise Format_error otherwise; for a file of an older version, with the message
+    [older] when given (what to do about it). *)
 
 val entries : t -> entry list
 val find : t -> string -> entry option

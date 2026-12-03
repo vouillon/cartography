@@ -4,8 +4,8 @@
    and the outer ring, garbage), malformed streams. A coded feature must decode to the
    same triangles as a set, each wound the same way (so the same area, exactly); a feature
    the codec rejects is stored as explicit indices, which must decode as given. Counts of
-   the fallbacks by reason are printed. The extracts are checked in test_chunks (every
-   chunk built with --fill all: coded = stored indices). *)
+   the fallbacks by reason are printed. The extracts are checked in test_chunks (decoded
+   triangles = a triangulation computed again from the tier tables). *)
 
 module Tri_codec = Map_format.Tri_codec
 module Map_chunk = Map_format.Map_chunk
@@ -51,14 +51,10 @@ let chunk_of (features : (int * int array) list) : Map_chunk.t =
        else
          [|
            {
-             cls = 1; bucket = 0; point_first = 0; point_count = np; index_first = 0; index_count = nt; ring_first = 0;
-             ring_count = 0; feature_first = 0; feature_count = List.length features;
+             cls = 1; bucket = 0; point_first = 0; point_count = np; index_first = 0; index_count = nt; feature_first = 0; feature_count = List.length features;
            };
          |]);
-    indices = No_indices;
-    coded = Some { topology = Tri_codec.topology w; bits = Tri_codec.bits w };
-    ring_first = i32 [||];
-    ring_count = i32 [||];
+    coded = { topology = Tri_codec.topology w; bits = Tri_codec.bits w };
     feat_point = i32 (Array.of_list (List.rev !fp));
     feat_info =
       Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
@@ -231,7 +227,7 @@ let malformed () =
         (Geom.Coords.length p.coords, Triangulate.indices p))
   in
   let c = chunk_of base in
-  let coded = Option.get c.coded in
+  let coded = c.coded in
   let crashes = ref 0 and rejected = ref 0 and accepted = ref 0 and out_of_bounds = ref 0 in
   let np = Map_chunk.points c in
   let try_ c =
@@ -260,13 +256,13 @@ let malformed () =
       | 2 -> (String.sub coded.topology 0 (Random.State.int st (String.length coded.topology)), coded.bits)
       | _ -> (coded.topology, String.sub coded.bits 0 (Random.State.int st (max 1 (String.length coded.bits))))
     in
-    try_ { c with coded = Some { topology; bits } }
+    try_ { c with coded = { topology; bits } }
   done;
   (* Group counts that do not match. *)
   let g = c.groups.(0) in
   try_ { c with groups = [| { g with index_count = g.index_count + 3 } |] };
   try_ { c with groups = [| { g with index_count = g.index_count - 3 } |] };
-  try_ { c with coded = None };
+  try_ { c with coded = { topology = ""; bits = "" } };
   Printf.printf "     malformed streams: %d rejected, %d accepted (all indices in bounds: %b)\n" !rejected !accepted (!out_of_bounds = 0);
   check "malformed streams: Format_error or indices in bounds, never a crash" (!crashes = 0 && !out_of_bounds = 0)
     (Printf.sprintf "%d crashes, %d out of bounds" !crashes !out_of_bounds)

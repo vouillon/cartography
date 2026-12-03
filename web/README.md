@@ -38,9 +38,8 @@ URL parameters: `pack=` (default `data/monaco.pack`) or `map=` (a chunked map's
 manifest), `view=lon,lat,zoom` (default: fit the extent), `target=js` (the js_of_ocaml
 build), `hud=0` (hide the overlay), `msaa=0` (no multisampling), `dpr=X` (draw at
 this device pixel ratio instead of the device's, e.g. `dpr=1` on a phone). Chunked maps
-also take `fill=triangles|triangles-coded|stencil|stencil-multi` (the fill path, among
-those the map has; default the first of triangles, triangles-coded, stencil),
-`decoder=bytes` (coded triangles decoded through OCaml bytes, to compare), `tier=K`
+also take `decoder=ocaml` (the coded triangles decoded by `Map_format.Tri_codec`
+instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes), `tier=K`
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
 (ignore the bridge layers: the M6a drawing order), and `bench=PATH` with
 `benchmode=warm|cold` and `frames=N` (the benchmark mode, below).
@@ -51,10 +50,31 @@ time to issue a frame (last 60 frames), and the load timings.
 
 ## Chunked maps (M6b)
 
-`osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--fill triangles|triangles-coded|stencil|both|all]`
+`osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines]`
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
-tables `render/tier<k>` to the database.
+tables `render/tier<k>` to the database. Format version 2 (coded triangles only): maps
+built before (version 1: explicit indices, stencil rings or coded triangles) are refused
+with a message saying to rebuild them.
+
+**Lines joined end to end** (`osm/render/line_merge.mli`), before the tiers: lines,
+paths, railways, waterways and coastlines split into several ways become one polyline
+where two ways of the same style class, layering bucket and layer, bridge and tunnel
+tags meet at a node that ends both (complete, not closed ways); at a node where three or
+more such ends meet, they are paired by straightest continuation (ties by way id), so a
+through road continues and a branch ends. Never across a change of class, layer,
+bridge or tunnel, nor at a node in the middle of a way. The joined line is named by its
+smallest way; `render/line_chains` maps every way to its line, position and direction
+(`render/lines` lists them too). `--no-join-lines` keeps one feature per way.
+Measured (Luxembourg; Ile-de-France): 157,703 lines become 105,209 (1,023,993 become
+617,820); the stroke-only classes of the full tier lose 30% of their features (37%) and
+6% of their points (10%: a junction saves a repeated vertex and a break point), with the
+same segments; the coarse tiers also lose 3% (tier 2) to 17% (tier 1) of their segments,
+as junctions are no longer kept by the simplification. The whole map: 88.79 to 85.46 MB
+(478.6 to 457.1 MB), 723 to 697 chunks. Drawing is the same up to antialiasing, except at
+the joints of bridges (no more square ends there). Joined lines are longer, so chunk
+boxes of the full tier grow: at street level, more chunks intersect the view (Luxembourg
+street view: 11 chunks and 1.84 MB instead of 8 and 1.48 MB).
 
 **Tiers** (`osm/render/tiers.mli`): the map is stored four times, for zooms [0, 7),
 [7, 11), [11, 14) and [14, inf). A tier holds the classes whose smallest style
@@ -67,10 +87,10 @@ are cut as lines. Each tier is sorted by Hilbert key and cut into chunks of abou
 128 kB (a chunk is a contiguous run of features: a leaf of the tier's packed R-tree,
 whose upper levels are in the manifest).
 
-**Chunks** need no decoding: points as float32 relative to the chunk's origin (polylines
-and closed rings separated by break points, as M6a's `line_xy`), triangle indices (u16,
-u32 above 65,535 points) and/or rings (first point, count: stencil fills), per-feature
-offsets, class and OSM id, and one range per draw group (class, layering bucket).
+**Chunks**: points as float32 relative to the chunk's origin (polylines and closed rings
+separated by break points, as M6a's `line_xy`), the triangles of the filled areas coded
+(below, decoded to u16 indices, u32 above 65,535 points), per-feature offsets, class and
+OSM id, and one range per draw group (class, layering bucket).
 
 **Client** (`chunk_loader.mli`, `chunk_renderer.mli`, policies in
 `osm/render/format/chunk_policy.mli`, shared with the native tests): the tier from the
@@ -85,10 +105,9 @@ visible chunks of the tier are loaded, the nearest tier whose visible chunks are
 loaded is drawn underneath (tier 0 at worst), so frames are never blank once tier 0 is
 in. Drawing goes layer by layer (the style's z-order, bridges above, see
 `osm/render/layering.mli`), and within a layer chunk by chunk, each with the view
-centre relative to its origin. Polygon fills: build-time triangles (default), or
-stencil-then-cover with `fill=stencil` (fans from an element buffer built at upload)
-or `fill=stencil-multi` (`WEBGL_multi_draw`), on a map built with `--fill stencil` or
-`both`.
+centre relative to its origin. Polygon fills are the build-time triangles (M6c chose
+them over stencil-then-cover and explicit indices, measured on a Pixel 8a; both were
+removed).
 
 The HUD adds the tier (and the fallback tier drawn under it), chunks visible, loaded,
 in flight and drawn, the cache, the bytes fetched and requests (aborted), the
@@ -97,22 +116,20 @@ which tells a real GPU from SwiftShader).
 
 ## Coded triangles (M6c)
 
-`osmq render-chunks --fill triangles-coded` stores the triangles of the filled areas
+`osmq render-chunks` stores the triangles of the filled areas
 without indices: per feature, its boundary walk as runs of the chunk's points, and two
 bits per triangle (`osm/render/format/tri_codec.mli`, ported from the connectivity part
 of `~/mountains/Corine/clc_codec.ml`: a triangulation with no interior vertex is a
 binary tree hanging from a boundary edge; rings are joined by cutting along one
 interior edge per extra ring, which earcut's bridges are). The chunk sections
-`tri_topology` and `tri_bits` replace `indices`; the draw groups and the points are
-unchanged, and the client decodes the index buffer at upload (`fill=triangles-coded`),
-then draws exactly as `triangles`. A feature the codec cannot take (a triangle repeating
+`tri_topology` and `tri_bits` hold them; the client decodes the index buffer at upload,
+then draws indexed triangles. A feature the codec cannot take (a triangle repeating
 a point, a directed edge in two triangles, a point inside, a boundary that is not a
 disc: earcut's fallbacks on degenerate rings) keeps explicit indices inline (0 of
 402,123 features of Luxembourg's full tier, 13 of 158,555 in its coarser tiers; 3 of
 3.68 million in Ile-de-France's full tier); `osmq render-chunks` prints the count by
-reason. `--fill all` writes indices, coded triangles and rings in the same chunks (the
-pixel-for-pixel comparisons of `web/test/chunks.sh`); the manifest says which are there
-(`meta`: triangles, rings, coded).
+reason. Each feature is decoded again right after it is coded and compared with its
+triangulation at build time.
 
 Decoding runs on the main thread when a chunk arrives. By default it is the Rust
 decoder `tricodec-rs` (`data/tricodec.wasm`, 12 kB, built by `tricodec-rs/build-wasm.sh`;
@@ -120,7 +137,7 @@ decoder `tricodec-rs` (`data/tricodec.wasm`, 12 kB, built by `tricodec-rs/build-
 input arena and reads the indices from its output arena, see
 `tricodec-rs/src/ffi.rs`), loaded with the page; `decoder=ocaml` uses
 `Map_format.Tri_codec` instead (also the fallback when the module does not load).
-Measured on Luxembourg's coded map at four views, release builds, headless Chrome on
+Measured (M6c) on Luxembourg's coded map at four views, release builds, headless Chrome on
 this laptop (load average 2 to 4), per chunk of about 7,800 triangles: Rust 0.15 ms
 (20 ns per triangle; 31 ns from the js_of_ocaml build), OCaml 0.64 ms (82 ns; 97 ns in
 js_of_ocaml), against 0.1 ms to read a chunk and 0.2 to 0.3 ms to upload it: the OCaml
@@ -129,13 +146,13 @@ same indices in the same order (`cargo test` in `tricodec-rs/` with
 `TRICODEC_REFERENCE_DIR` holding dumps of `test/render/dump_decoded.exe MAP OUT`, and
 `node tricodec-rs/wasm-smoke.mjs web/data/tricodec.wasm DATA.chunks DUMP`).
 
-Sizes per tier, raw and gzipped chunk by chunk:
-`python3 web/test/sizes.py web/data/luxembourg.map web/data/luxembourg-coded.map
-web/data/luxembourg-stencil.map`.
+Sizes per tier, raw and gzipped chunk by chunk, and of the stroke-only classes (lines):
+`python3 web/test/sizes.py web/data/luxembourg.map DIR/luxembourg-unjoined.map` (a map
+built with `--no-join-lines --name luxembourg-unjoined`).
 
 ## Benchmark mode (M6c)
 
-`?map=data/luxembourg-coded.map&fill=triangles-coded&bench=lux-pan` (or
+`?map=data/luxembourg.map&bench=lux-pan` (or
 `__map.bench('lux-pan')` / `__map.bench({ name, path: [[lon, lat, zoom], ...], frames,
 mode })`, a promise) runs a scripted path (`web/bench.mli`: `lux-zoom` country to
 street, `lux-pan` street level across the city centre, `lux-mid` zoom 12, the fixed
@@ -149,7 +166,7 @@ measures with the loading. The result (frame-time percentiles from the
 first, CPU time to issue a frame, GPU time per frame by one
 `EXT_disjoint_timer_query_webgl2` query when the device has it, draw calls, per-chunk
 read/decode/upload times, bytes fetched, GPU bytes cached, time to settled, canvas size,
-pixel ratio, GPU, fill, build and profile, visibility) is shown at the bottom of the
+pixel ratio, GPU, decoder, build and profile, visibility) is shown at the bottom of the
 page and left in `window.__map.benchResult`.
 
 ## Release build
@@ -170,9 +187,9 @@ each switch: use a directory per profile.
 ## Measuring on a phone
 
 What you need: the phone (Pixel 8a) with Chrome, a USB cable, `adb` on this machine
-(`/usr/bin/adb`), the maps in `web/data/` (`luxembourg`, `luxembourg-coded`,
-`luxembourg-stencil`; for Paris, the Ile-de-France maps `paris`, `paris-coded`,
-`paris-stencil` in a directory of their own, e.g. `web/data/idf/`).
+(`/usr/bin/adb`), the maps in `web/data/` (`luxembourg`; for Paris, the Ile-de-France
+map `paris` in a directory of their own, e.g. `web/data/idf/`; other variants, such as
+`luxembourg-unjoined` and `paris-unjoined`, in that directory too).
 
 1. On the phone, once: Settings > About phone > tap "Build number" seven times
    (developer options); Settings > System > Developer options > "USB debugging" on.
@@ -192,8 +209,9 @@ What you need: the phone (Pixel 8a) with Chrome, a USB cable, `adb` on this mach
    It builds the release site, serves it on port 8790, makes it reachable from the
    phone as `http://127.0.0.1:8790/` (`adb reverse`), attaches to the phone's Chrome
    (`adb forward tcp:9222 localabstract:chrome_devtools_remote`), keeps the screen awake,
-   and runs every variant (triangles, triangles-coded, stencil, stencil-multi) on every
-   path at the native pixel ratio and at 1, three rounds in rotating order. Before each
+   and runs every variant (`--variants`: `coded`, the map with the Rust decoder,
+   default; `ocaml`, the same map with `decoder=ocaml`; any other `NAME`, the map
+   `<base>-NAME`, e.g. `unjoined`) on every path at the native pixel ratio and at 1, three rounds in rotating order. Before each
    run it checks that the screen is on, Chrome is in front (else the run is refused) and
    `dumpsys thermalservice` says status 0 (else it waits up to 3 minutes and flags the
    row `throttled`). Options are those of `web/test/phone.mjs` (`--variants`, `--paths`,
@@ -219,12 +237,10 @@ Pixel-sized viewport.
 Manual fallback, without USB: serve on the network (`PROFILE=release BIND=0.0.0.0
 web/serve.sh`; anyone on that network can then read the site: use a trusted network,
 stop it afterwards), and open on the phone
-`http://LAPTOP-IP:8000/?map=data/luxembourg-coded.map&fill=triangles-coded&bench=lux-pan`
+`http://LAPTOP-IP:8000/?map=data/luxembourg.map&bench=lux-pan`
 (`&dpr=1` for the pixel ratio 1, `&benchmode=cold` with the loading). The result appears
 at the bottom of the page after about 20 seconds; read the `frame p95` and `GPU` lines,
-reload for another round, and change `map=`/`fill=` for the other variants
-(`data/luxembourg.map&fill=triangles`, `data/luxembourg-stencil.map&fill=stencil` or
-`fill=stencil-multi`).
+reload for another round, and change `map=` for the other variants.
 
 ## Routing (M7)
 
@@ -260,8 +276,10 @@ times of the last snap, the last route (CCH queries, unpacking, polyline) and of
 customisation (each profile is customised when first selected).
 
 The routing pack (`osm/render/format/route_pack.mli`, one file): the routing graph
-(`OSMGRAPH`, with `edge:length_dm` and one travel-time metric per profile) and its CCH
-topology (`OSMCCH`) as nested files, the arc -> edge map, the edge shapes in the map's
+(`OSMGRAPH`, with `edge:length_dm` and one travel-time metric per profile) and one CCH
+topology (`OSMCCH`) per profile group (`osmq routing-pack --groups`, default
+`car;bicycle,foot,length`: the car network alone, the bicycle and foot networks
+together with the length metric) as nested files, the arc -> edge map, the edge shapes in the map's
 frame (`float32`, as `line_xy`), and the snappable segments in Hilbert order. The runtime
 (`routing-rs/cch/src/ffi.rs`, which documents the export table and the memory protocol)
 loads it in place, builds a packed R-tree over the segments (fanout 16, a profile mask per
@@ -323,6 +341,8 @@ MAP=pack web/test/route.sh                       # the same on the M6a packs
 node routing-rs/cch/wasm-smoke.mjs web/data/routing.wasm web/data/monaco.routing \
   routing-rs/target/release/cch                  # the wasm module = native, under Node
                                                  # (2000 queries per metric by default)
+node routing-rs/cch/wasm-cells.mjs web/data/routing.wasm PREFIX   # cell pack: T customisation in wasm,
+                                                 # full against incremental
 routing-rs/target/release/cch bench-pack web/data/liechtenstein.routing   # native timings
 ```
 
@@ -330,9 +350,9 @@ M6c additions:
 
 ```sh
 dune test --build-dir _build-web ./test/render   # also test_codec: the triangle codec
-web/test/phone.sh                                # the fill-path matrix on a phone (SKIP without one)
+web/test/phone.sh                                # the benchmark matrix on a phone (SKIP without one)
 DESKTOP=1 web/test/phone.sh --emulate 412x915x2.625   # the same on this machine's Chrome
-python3 web/test/sizes.py web/data/*.map         # bytes per tier, raw and gzipped, fill sections
+python3 web/test/sizes.py web/data/*.map         # bytes per tier, raw and gzipped; lines
 (cd tricodec-rs && cargo test --offline)         # Rust decoder: synthetic streams, fuzz, against OCaml dumps
 tricodec-rs/build-wasm.sh                        # web/data/tricodec.wasm
 dune exec --build-dir _build-web ./test/render/shared_edges.exe -- DB [WORK_DB]
@@ -346,14 +366,22 @@ collinear inserts, holes touching each other and the outer ring, walks over 256 
 garbage): coded features decode to the same triangles, same winding, same area, and
 refused ones come back from their explicit indices; 3,000 mutated or truncated streams
 give `Format_error` or indices within the points, never another exception.
-`test_chunks` builds every map with `--fill all` and checks, per draw group, that the
-coded triangles equal the stored indices (as triangles), and that no feature needed the
-round-trip fallback (`OSM_NG_TEST_DB` adds Luxembourg: 0 differences).
-`web/test/chunks.sh` compares `fill=triangles` and `fill=triangles-coded` on the
-`--fill all` maps of Monaco and Liechtenstein pixel for pixel (identical), Luxembourg's
-coded map with its triangles map (built apart: AA tolerance), and measures the coded
-map's views. `web/test/smoke.sh` loads the coded maps in both builds and runs the
-benchmark mode (warm and cold) on Monaco.
+`test_chunks` builds the maps of Monaco and Liechtenstein and checks, per draw group,
+that the decoded triangles equal a triangulation computed again from the tier table's
+rows (`Build.triangles`, independently of the chunk builder, mapped to the chunk's
+points), that the triangles' area equals the rings' in the last tier, and that no
+feature needed the round-trip fallback (`OSM_NG_TEST_DB` adds an assembled database,
+e.g. Luxembourg). It also checks the lines joined end to end against the lines they
+come from: every way in exactly one line, segments unchanged, every junction at an end
+of exactly the two ways joined there (same class, bucket, layer, bridge, tunnel), as
+many junctions as possible at each node; and the joined lines and the files identical on
+two domains under a 16 MB budget. `test_line_merge`: the pairing and chaining on
+synthetic junctions (T, X, symmetric Y, loops, layer, bridge, tunnel and class changes,
+duplicate, self-touching, closed and incomplete ways).
+`web/test/chunks.sh` compares the Rust and OCaml decoders on Monaco and Liechtenstein
+pixel for pixel (identical), and measures Luxembourg's views. `web/test/smoke.sh` loads
+the maps in both builds, with both decoders, and runs the benchmark mode (warm and cold)
+on Monaco.
 
 The scripts build into `_build-web` (set `OSM_NG_BUILD_DIR` to use another dune build
 directory).
@@ -459,7 +487,7 @@ error otherwise):
 | `readCanvas()` | draws, returns `{ width, height, rgba }` (base64, bottom row first) |
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
 | `settled(timeout)` | chunked map: a promise, true once the view's chunks are loaded and nothing is in flight |
-| `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `fill`, `multiDraw` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status]`), the fill path (`triangles`, `triangles-coded`, `stencil`, `stencil-multi`) |
+| `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status]`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
 | `classes` | style class names |
 | `frameToScreen(x, y)`, `screenToFrame(x, y)` | between frame coordinates (Mercator metres from the pack's origin) and CSS pixels |
 | `pixels([[x, y], ...])` | draws, returns the `[r, g, b]` under each CSS position |

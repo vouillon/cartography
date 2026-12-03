@@ -1,5 +1,5 @@
 #!/bin/sh
-# The fill-path benchmark matrix (M6c) on a phone over USB, driver phone.mjs; see
+# The benchmark matrix (M6c) on a phone over USB, driver phone.mjs; see
 # web/README.md "Measuring on a phone". Prints SKIP and exits 0 when no phone is
 # attached (`adb devices` lists none).
 #

@@ -18,7 +18,13 @@ let guard f =
 let kb n = Printf.sprintf "%.1f kB" (float n /. 1024.)
 let mb n = Printf.sprintf "%.2f MB" (float n /. 1048576.)
 
-let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memory domains =
+let gb n = float_of_int n /. 1e9
+
+let memory (m : Memory.usage) =
+  Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB" (gb m.anon) (gb m.heap)
+    (gb (m.file + m.shmem)) (gb m.reserved)
+
+let render_chunks dir out name chunk_kb fanout snap min_area drop join_lines work memory_budget domains =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -26,7 +32,8 @@ let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memo
           match Config.parse_size m with
           | Some b -> Config.set_memory_budget (Some b)
           | None -> failwith ("invalid --memory " ^ m))
-        memory;
+        memory_budget;
+      Memory.track ();
       let db = Db.open_ dir in
       let name =
         match name with
@@ -46,7 +53,7 @@ let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memo
                }))
           Osm_render.Tiers.defaults
       in
-      let options = { Chunk_build.target_bytes = chunk_kb * 1024; fill; fanout; tiers } in
+      let options = { Chunk_build.target_bytes = chunk_kb * 1024; fanout; tiers; join_lines } in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       (* The tier tables go to the database, or to --work (a read-only source). *)
       let work_db = match work with Some w -> Db.create w | None -> db in
@@ -55,22 +62,29 @@ let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memo
       Printf.printf "wrote %s (%s, %d chunks) and %s (%s): %.2f s CPU, %.2f s wall\n" manifest (kb manifest_bytes)
         (Array.length m.chunks) data (mb (int_of_float m.data_length)) (Sys.time () -. c0)
         (Unix.gettimeofday () -. t0);
+      (match stats.lines with
+      | None -> Printf.printf "lines not joined\n"
+      | Some l ->
+          Printf.printf
+            "lines joined: %d lines, %d of them in %d chains (%d cycles): %d rows; %.2f s CPU, %s\n" l.lines l.joined
+            l.chains l.cycles l.rows stats.line_seconds (memory stats.line_memory));
+      Printf.printf "tiers and chunks: %s, scratch %.2f GB\n" (memory (Memory.peak ())) (gb (Config.scratch_peak ()));
       Printf.printf
         "tier  zooms        tol m   grid km  features   kept  shattered  rows     vertices in/out   chunks  bytes      \
-         min/median/max chunk     points  triangles  rings  tier s  chunk s (triang.)\n";
+         min/median/max chunk     points  triangles  tier s  chunk s (triang.)\n";
       Array.iteri
         (fun k (s : Chunk_build.tier_stats) ->
           let tr = m.tiers.(k) in
           let sz = s.chunk_sizes and n = Array.length s.chunk_sizes in
           let pick i = if n = 0 then 0 else sz.(min (n - 1) i) in
-          Printf.printf "%-4d  %4.0f-%-6.0f %7.1f %8.1f  %8d %6d %9d %6d  %9d/%-9d %6d  %-10s %s/%s/%s %9d %9d %6d  %6.2f %6.2f (%.2f)\n"
+          Printf.printf "%-4d  %4.0f-%-6.0f %7.1f %8.1f  %8d %6d %9d %6d  %9d/%-9d %6d  %-10s %s/%s/%s %9d %9d  %6.2f %6.2f (%.2f)\n"
             k tr.min_zoom tr.max_zoom tr.tolerance_m (tr.grid_m /. 1000.) s.tier.input (s.tier.input - s.tier.dropped)
             s.tier.shattered s.tier.rows s.tier.vertices_in s.tier.vertices_out s.chunks (mb s.bytes) (kb (pick 0))
-            (kb (pick (n / 2))) (kb (pick (n - 1))) s.points s.triangles s.rings s.tier_seconds s.chunk_seconds
+            (kb (pick (n / 2))) (kb (pick (n - 1))) s.points s.triangles s.tier_seconds s.chunk_seconds
             s.triangulation_seconds;
-          Printf.printf "      bytes: points %s, indices %s, coded triangles %s, rings %s, features %s\n" (mb s.point_bytes)
-            (mb s.index_bytes) (mb s.coded_bytes) (mb s.ring_bytes) (mb s.feature_bytes);
-          if m.coded then begin
+          Printf.printf "      bytes: points %s, coded triangles %s, features %s\n" (mb s.point_bytes) (mb s.coded_bytes)
+            (mb s.feature_bytes);
+          begin
             let explicit = List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features in
             Printf.printf "      coded: %d features with triangles, %d explicit (%.3f%%)%s\n" (s.coded_features + explicit) explicit
               (100. *. float explicit /. float (max 1 (s.coded_features + explicit)))
@@ -86,7 +100,7 @@ let render_chunks dir out name chunk_kb fill fanout snap min_area drop work memo
           Printf.printf "      vertices by class: %s\n"
             (String.concat ", "
                (List.map (fun (v, c) -> Printf.sprintf "%s %d" (Osm_render.Style.name c) v) top)))
-        stats)
+        stats.tiers)
 
 let render_chunks_cmd =
   let out =
@@ -100,22 +114,6 @@ let render_chunks_cmd =
           ~doc:"Writes $(docv).map and $(docv).chunks (default: the database directory's name without extension).")
   in
   let chunk_kb = Arg.(value & opt int 128 & info [ "chunk-kb" ] ~docv:"KB" ~doc:"Target size of a chunk.") in
-  let fill =
-    Arg.(
-      value
-      & opt
-          (enum
-             [
-               ("triangles", Chunk_build.Triangles); ("triangles-coded", Triangles_coded); ("stencil", Stencil);
-               ("both", Both); ("all", All);
-             ])
-          Chunk_build.Triangles
-      & info [ "fill" ] ~docv:"MODE"
-          ~doc:
-            "How areas are filled: $(b,triangles) (indices of a build-time triangulation), $(b,triangles-coded) (the same \
-             triangles, two bits each, decoded to indices on the client), $(b,stencil) (rings, for stencil-then-cover on \
-             the client), $(b,both) (indices and rings), $(b,all) (indices, coded triangles and rings).")
-  in
   let fanout = Arg.(value & opt int 16 & info [ "fanout" ] ~docv:"N" ~doc:"Fanout of the chunk tree.") in
   let snap =
     Arg.(value & flag & info [ "snap" ] ~doc:"Snap simplified vertices to a grid of the tolerance (coarse tiers).")
@@ -132,6 +130,15 @@ let render_chunks_cmd =
       & opt (some float) None
       & info [ "drop-px" ] ~docv:"PX" ~doc:"Drop lines smaller than this (pixels at the tier's zoom).")
   in
+  let join_lines =
+    Term.(
+      const not
+      $ Arg.(
+          value & flag
+          & info [ "no-join-lines" ]
+              ~doc:"Keep every line as its own feature (by default, lines of the same class, layer, bridge and \
+                    tunnel state that meet end to end are joined into one polyline before the tiers)."))
+  in
   let work =
     Arg.(
       value
@@ -146,10 +153,12 @@ let render_chunks_cmd =
        ~doc:
          "Build the chunked map of the browser viewer (M6b) from the geometry tables: zoom tiers (simplified, \
           oversized features shattered), cut into chunks fetched by HTTP range, and a manifest. Writes the tier tables \
-          render/tier<k> to the database.")
+          render/tier<k> to the database, and the lines joined end to end, render/lines and render/line_chains \
+          (which way is in which line). Filled areas are triangulated at build time and their triangles coded \
+          with two bits each (decoded to indices by the client).")
     Term.(
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
-      $ out $ name $ chunk_kb $ fill $ fanout $ snap $ min_area $ drop $ work $ memory $ domains)
+      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ join_lines $ work $ memory $ domains)
 
 let cmds = [ render_chunks_cmd ]

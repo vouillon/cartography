@@ -451,8 +451,7 @@ let wide c = Map_chunk.points c > Map_chunk.max_u16_points
 (* The indices of a chunk, as ints. *)
 let decode_ints (c : Map_chunk.t) =
   match c.coded with
-  | None -> format_error "the chunk has no coded triangles"
-  | Some { topology; bits } ->
+  | { topology; bits } ->
       let np = Map_chunk.points c in
       let st = new_state ~topo:topology ~bits ~total:(total_indices c) in
       let nf = Bigarray.Array1.dim c.feat_point in
@@ -511,8 +510,6 @@ let decode c : Map_chunk.indices =
     done;
     U16 b
   end
-
-let with_indices (c : Map_chunk.t) = if Map_chunk.has_indices c then c else { c with indices = decode c }
 
 (* ---- The writer, with a round trip per feature ---- *)
 

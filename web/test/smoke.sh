@@ -7,7 +7,10 @@
 # cursor in place; at device pixel ratio 2, that the drawing buffer doubles and follows
 # a window resize; prints the HUD statistics and frame times. Also loads Monaco with the
 # js_of_ocaml build (?target=js), and Monaco with routing on (drag and zoom unchanged, no
-# point placed by a drag). Prints SKIP and exits 0 when no headless browser starts.
+# point placed by a drag). The chunked maps' triangles are decoded by the Rust wasm
+# decoder (data/tricodec.wasm), and with decoder=ocaml by the OCaml one (Monaco); the
+# benchmark mode runs on Monaco (warm and cold), in both builds. Prints SKIP and exits 0
+# when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
 set -e
@@ -35,16 +38,17 @@ for name in ['monaco', 'liechtenstein', 'luxembourg']:
                       'interact': True})
 if os.path.exists(f'{site}/data/monaco.map'):
     shots.append({'name': 'monaco-map-js', 'query': 'map=data/monaco.map&routing=0&target=js', 'width': 800, 'height': 600})
-# Coded triangles (M6c), both builds; the benchmark mode (a short path, warm then cold).
-bench = "__map.bench({name: 'monaco-pan', frames: 30}).then(r => [r.valid, r.frames, r.frameMs.n, r.fill])"
+# The decoders of the coded triangles (M6c), both builds; the benchmark mode (a short
+# path, warm then cold).
+bench = "__map.bench({name: 'monaco-pan', frames: 30}).then(r => [r.valid, r.frames, r.frameMs.n, r.decoder])"
 cold = "__map.bench({name: 'monaco-pan', frames: 30, mode: 'cold'}).then(r => [r.mode, r.chunks > 0, r.fetchedBytes > 0])"
-for name in ['monaco', 'liechtenstein']:
-    if os.path.exists(f'{site}/data/{name}-coded.map'):
-        shots.append({'name': f'{name}-coded', 'query': f'map=data/{name}-coded.map&routing=0&fill=triangles-coded', 'width': 800,
-                      'height': 600, 'bench': 5, 'interact': True, 'evals': ['__map.fill'] + ([bench, cold] if name == 'monaco' else [])})
-if os.path.exists(f'{site}/data/monaco-coded.map'):
-    shots.append({'name': 'monaco-coded-js', 'query': 'map=data/monaco-coded.map&routing=0&target=js', 'width': 800, 'height': 600,
-                  'evals': ['__map.fill', bench]})
+if os.path.exists(f'{site}/data/monaco.map'):
+    shots.append({'name': 'monaco-decoder-wasm', 'query': 'map=data/monaco.map&routing=0', 'width': 800, 'height': 600,
+                  'evals': ['__map.decoder', bench, cold]})
+    shots.append({'name': 'monaco-decoder-ocaml', 'query': 'map=data/monaco.map&routing=0&decoder=ocaml', 'width': 800,
+                  'height': 600, 'bench': 5, 'interact': True, 'evals': ['__map.decoder']})
+    shots.append({'name': 'monaco-decoder-wasm-js', 'query': 'map=data/monaco.map&routing=0&target=js', 'width': 800,
+                  'height': 600, 'evals': ['__map.decoder', bench]})
 if os.path.exists(f'{site}/data/monaco.pack'):
     shots.append({'name': 'monaco-dpr2', 'query': 'pack=data/monaco.pack', 'width': 800, 'height': 600, 'dpr': 2,
                   'resize': [640, 480]})
@@ -93,11 +97,12 @@ for r in d['results']:
         c = a['old_centre_now_at']
         if abs(c[0] - 320) > 0.5 or abs(c[1] - 240) > 0.5: problems.append(f"after resize: old centre at {c}")
     e = r.get('evals') or {}
-    if r['name'].endswith('-coded') or r['name'].endswith('-coded-js'):
-        if e.get('__map.fill') != 'triangles-coded': problems.append(f"fill {e.get('__map.fill')}, expected triangles-coded")
+    if '-decoder-' in r['name']:
+        want = 'ocaml' if '-ocaml' in r['name'] else 'wasm'
+        if e.get('__map.decoder') != want: problems.append(f"decoder {e.get('__map.decoder')}, expected {want}")
         for k, v in e.items():
             if k.startswith('__map.bench') and "'cold'" in k and v != ['cold', True, True]: problems.append(f'cold bench: {v}')
-            elif k.startswith('__map.bench') and "'cold'" not in k and v != [True, 30, 29, 'triangles-coded']: problems.append(f'bench: {v}')
+            elif k.startswith('__map.bench') and "'cold'" not in k and v != [True, 30, 29, want]: problems.append(f'bench: {v}')
     if r['name'] == 'monaco-routing':
         e = r.get('evals') or {}
         if e.get('__map.routing') is not True: problems.append('routing not enabled')

@@ -88,17 +88,11 @@ val encode_feature : int array -> (int array list * int list, failure) result
 (** {1 Decoding} *)
 
 val decode_bytes : Map_chunk.t -> bytes
-(** The index buffer of a chunk with coded triangles: [Map_chunk.triangle_count * 3]
-    indices, little-endian [u16] when the chunk has at most
-    {!Map_chunk.max_u16_points} points, else [u32]. Every index is checked to be
-    within its feature's points.
-    @raise Container.Format_error on a chunk without coded triangles, and on any
-    malformed stream (never another exception). *)
+(** The index buffer of a chunk: [Map_chunk.triangle_count * 3] indices,
+    little-endian [u16] when the chunk has at most {!Map_chunk.max_u16_points} points,
+    else [u32]. Every index is checked to be within its feature's points.
+    @raise Container.Format_error on any malformed stream (never another exception). *)
 
 val decode : Map_chunk.t -> Map_chunk.indices
 (** The same as a Bigarray ([U16] or [U32]), as {!Map_chunk.indices}, written
     directly (in the browser, a typed array). *)
-
-val with_indices : Map_chunk.t -> Map_chunk.t
-(** The chunk with its [indices] decoded from its coded triangles (when it has no
-    indices section yet). *)

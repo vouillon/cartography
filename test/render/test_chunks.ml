@@ -13,6 +13,7 @@ open Map_format
 module Build = Osm_render.Build
 module Tiers = Osm_render.Tiers
 module Chunk_build = Osm_render.Chunk_build
+module Line_merge = Osm_render.Line_merge
 module Style = Osm_render.Style
 module Geom = Spatial_geom.Geom
 module Measure = Spatial_geom.Measure
@@ -27,6 +28,13 @@ let check name ok detail =
     Printf.printf "FAIL %s: %s\n%!" name detail
   end
 
+module Astring_contains = struct
+  let has s sub =
+    let n = String.length s and k = String.length sub in
+    let rec go i = i + k <= n && (String.sub s i k = sub || go (i + 1)) in
+    go 0
+end
+
 let raises f =
   match f () with
   | _ -> false
@@ -35,7 +43,6 @@ let raises f =
 let f32 a = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout a
 let f64 a = Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout a
 let i32 a = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout (Array.map Int32.of_int a)
-let u16 a = Bigarray.Array1.of_array Bigarray.int16_unsigned Bigarray.c_layout a
 let src_of b = Container.source_of_string (Bytes.to_string b)
 let br = Map_pack.break
 
@@ -45,6 +52,8 @@ let synthetic_chunk () : Map_chunk.t =
   (* Group (2, 0): a filled triangle (fill only: no closing point, no break); group
      (5, 1): one polyline. *)
   let info c b = Map_chunk.info ~cls:c ~bucket:b ~osm_type:Way ~piece:false in
+  let w = Tri_codec.writer () in
+  assert (Tri_codec.add_feature w [| 0; 1; 2 |] = None);
   {
     tier = 3;
     origin_x = 100.;
@@ -53,15 +62,12 @@ let synthetic_chunk () : Map_chunk.t =
     points = f32 [| 0.; 0.; 1.; 0.; 0.; 1.; 1.; 1.; 3.; 2.; br; br |];
     groups =
       [|
-        { cls = 2; bucket = 0; point_first = 0; point_count = 3; index_first = 0; index_count = 3; ring_first = 0;
-          ring_count = 1; feature_first = 0; feature_count = 1 };
-        { cls = 5; bucket = 1; point_first = 3; point_count = 3; index_first = 3; index_count = 0; ring_first = 1;
-          ring_count = 0; feature_first = 1; feature_count = 1 };
+        { cls = 2; bucket = 0; point_first = 0; point_count = 3; index_first = 0; index_count = 3; feature_first = 0;
+          feature_count = 1 };
+        { cls = 5; bucket = 1; point_first = 3; point_count = 3; index_first = 3; index_count = 0; feature_first = 1;
+          feature_count = 1 };
       |];
-    indices = U16 (u16 [| 0; 1; 2 |]);
-    coded = None;
-    ring_first = i32 [| 0 |];
-    ring_count = i32 [| 3 |];
+    coded = { topology = Tri_codec.topology w; bits = Tri_codec.bits w };
     feat_point = i32 [| 0; 3 |];
     feat_info = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout [| info 2 0; info 5 1 |];
     feat_id = f64 [| 42.; 1e10 |];
@@ -71,13 +77,7 @@ let arr a = Array.init (Bigarray.Array1.dim a) (Bigarray.Array1.get a)
 
 let same_chunk (a : Map_chunk.t) (b : Map_chunk.t) =
   a.tier = b.tier && a.origin_x = b.origin_x && a.origin_y = b.origin_y && a.box = b.box
-  && arr a.points = arr b.points && a.groups = b.groups
-  && (match (a.indices, b.indices) with
-     | U16 x, U16 y -> arr x = arr y
-     | U32 x, U32 y -> arr x = arr y
-     | No_indices, No_indices -> true
-     | _ -> false)
-  && arr a.ring_first = arr b.ring_first && arr a.ring_count = arr b.ring_count
+  && arr a.points = arr b.points && a.groups = b.groups && a.coded = b.coded
   && arr a.feat_point = arr b.feat_point && arr a.feat_info = arr b.feat_info && arr a.feat_id = arr b.feat_id
 
 let test_chunk_format () =
@@ -86,26 +86,37 @@ let test_chunk_format () =
   let r = Map_chunk.read (src_of b) in
   check "chunk round trip" (same_chunk c r) "differs";
   check "chunk rewrite identical" (Bytes.equal b (Map_chunk.to_bytes r)) "bytes differ";
-  (* 32-bit indices (chunks of more than 65,535 points: none in the extracts). *)
-  let c32 = { c with indices = U32 (i32 [| 0; 1; 2 |]) } in
-  let r32 = Map_chunk.read (src_of (Map_chunk.to_bytes c32)) in
-  check "chunk round trip, u32 indices" (same_chunk c32 r32 && Map_chunk.index_get r32 2 = 2) "differs";
-  check "chunk round trip, no indices nor rings"
-    (let c0 = { c with indices = No_indices; ring_first = i32 [||]; ring_count = i32 [||];
-                groups = Array.map (fun (g : Map_chunk.group) -> { g with index_count = 0; index_first = 0; ring_first = 0; ring_count = 0 }) c.groups } in
-     same_chunk c0 (Map_chunk.read (src_of (Map_chunk.to_bytes c0))))
+  check "chunk decodes its triangle"
+    (match Tri_codec.decode r with U16 a -> arr a = [| 0; 1; 2 |] | U32 _ -> false)
+    "differs";
+  check "chunk round trip, no triangles"
+    (let c0 = { c with coded = { topology = ""; bits = "" };
+                groups = Array.map (fun (g : Map_chunk.group) -> { g with index_count = 0; index_first = 0 }) c.groups } in
+     same_chunk c0 (Map_chunk.read (src_of (Map_chunk.to_bytes c0))) && Map_chunk.triangle_count c0 = 0)
     "differs";
   check "chunk feature info"
     (Map_chunk.info_cls r.feat_info.{1} = 5 && Map_chunk.info_bucket r.feat_info.{1} = 1
     && Map_chunk.info_osm_type r.feat_info.{1} = Way && not (Map_chunk.info_piece r.feat_info.{1}))
     "";
   let bad name c' = check ("chunk rejected: " ^ name) (raises (fun () -> Map_chunk.read (src_of (Map_chunk.to_bytes c')))) "accepted" in
-  bad "index out of range" { c with indices = U16 (u16 [| 0; 1; 9 |]) };
   bad "group ranges not contiguous" { c with groups = [| c.groups.(0); { (c.groups.(1)) with point_first = 4 } |] };
   bad "groups not sorted" { c with groups = [| c.groups.(1); c.groups.(0) |] };
-  bad "ring touching a break" { c with ring_first = i32 [| 3 |] };
-  bad "ring of 2 points" { c with ring_count = i32 [| 2 |] };
-  bad "feature class differs from its group"
+  bad "index range not a multiple of 3"
+    { c with groups = [| { (c.groups.(0)) with index_count = 2 }; { (c.groups.(1)) with index_first = 2 } |] };
+  check "coded triangles beyond their feature rejected"
+    (raises (fun () ->
+         let w = Tri_codec.writer () in
+         ignore (Tri_codec.add_feature w [| 0; 1; 5 |] : Tri_codec.failure option);
+         Tri_codec.decode { c with coded = { topology = Tri_codec.topology w; bits = Tri_codec.bits w } }))
+    "accepted";
+  (* Version 1 (explicit indices, rings: M6b, M6c) is refused, saying to rebuild. *)
+  let v1 = Bytes.copy b in
+  Bytes.set_int32_le v1 8 1l;
+  check "chunk of format version 1 rejected, with a hint"
+    (match Map_chunk.read (src_of v1) with
+     | _ -> false
+     | exception Container.Format_error m -> Astring_contains.has m "rebuild")
+    "accepted or no hint";  bad "feature class differs from its group"
     { c with feat_info = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout [| c.feat_info.{1}; c.feat_info.{1} |] };
   check "chunk truncated rejected" (raises (fun () -> Map_chunk.read (src_of (Bytes.sub b 0 (Bytes.length b - 1))))) "accepted";
   let corrupt = Bytes.copy b in
@@ -155,9 +166,6 @@ let synthetic_manifest ~fanout ~counts =
       |];
     buckets = 2;
     layer_step = 50;
-    triangles = true;
-    coded = false;
-    rings = false;
     fanout;
     tiers = Array.of_list (List.rev !tiers);
     chunks = Array.of_list (List.rev !chunks);
@@ -181,7 +189,7 @@ let test_manifest () =
   check "manifest round trip"
     (r.frame = m.frame && r.classes = m.classes && r.layers = Array.map paints_32 m.layers && r.tiers = m.tiers
     && r.chunks = m.chunks && r.nodes = m.nodes && r.data = m.data && r.data_length = m.data_length
-    && r.buckets = m.buckets && r.triangles && not r.rings)
+    && r.buckets = m.buckets && r.layer_step = m.layer_step)
     "differs";
   check "manifest rewrite identical" (Bytes.equal b (Map_manifest.to_bytes r)) "";
   Map_manifest.check_tree r;
@@ -193,6 +201,13 @@ let test_manifest () =
   bad "bad bucket" { m with layers = [| { (m.layers.(0)) with bucket = 2 } |] };
   bad "tree of the wrong size" { m with nodes = [| [||]; [||]; [||]; [||] |] };
   check "manifest truncated rejected" (raises (fun () -> Map_manifest.read (src_of (Bytes.sub b 0 (Bytes.length b - 8))))) "";
+  let v1 = Bytes.copy b in
+  Bytes.set_int32_le v1 8 1l;
+  check "manifest of format version 1 rejected, with a hint"
+    (match Map_manifest.read (src_of v1) with
+     | _ -> false
+     | exception Container.Format_error m -> Astring_contains.has m "rebuild")
+    "accepted or no hint";
   (* Tree search against brute force, on random queries of all sizes. *)
   let rnd = Random.State.make [| 11 |] in
   let ok = ref true and hits = ref 0 in
@@ -376,8 +391,7 @@ let ring_area (p : Map_chunk.float32s) a n =
 let check_map name db ~dir =
   let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
   let c0 = Sys.time () in
-  let options = { Chunk_build.default_options with fill = All } in
-  let m, stats = Chunk_build.build ~options db (Build.tables_of_db db) ~manifest ~data in
+  let m, stats = Chunk_build.build db (Build.tables_of_db db) ~manifest ~data in
   Printf.printf "     built in %.1f s CPU: %d chunks, %.2f MB\n" (Sys.time () -. c0) (Array.length m.chunks) (m.data_length /. 1048576.);
   let file = read_file data in
   let src = Container.source_of_string file in
@@ -403,45 +417,120 @@ let check_map name db ~dir =
       done)
     chunks;
   check (name ^ ": chunk boxes contain their points") (!outside = 0) (string_of_int !outside);
-  (* Coded triangles (M6c): per group, the same triangles as the stored indices, each
-     wound the same way. *)
-  let differ = ref 0 and decode_errors = ref 0 and coded_chunks = ref 0 in
-  let triples (c : Map_chunk.t) (g : Map_chunk.group) =
-    List.init (g.index_count / 3) (fun t ->
-        let v j = Map_chunk.index_get c (g.index_first + (3 * t) + j) in
-        let a = v 0 and b = v 1 and d = v 2 in
-        if a <= b && a <= d then (a, b, d) else if b <= d then (b, d, a) else (d, a, b))
-    |> List.sort compare
+  (* The triangles (M6c: coded, decoded here by Tri_codec): per group, the same
+     triangles, each wound the same way, as a triangulation computed again from the
+     tier table's rows (Build.triangles, independently of the chunk builder), mapped to
+     the chunk's points by the layout of Chunk_build.point_layout; and per class of the
+     last tier, triangle area equal to ring area on the stored float32 points. *)
+  let differ = ref 0 and decode_errors = ref 0 and with_triangles = ref 0 and total_triangles = ref 0 in
+  let n = Style.count in
+  let tri = Array.make n 0. and tri_abs = Array.make n 0. and rings = Array.make n 0. in
+  let last = Array.length m.tiers - 1 in
+  let canonical a b d = if a <= b && a <= d then (a, b, d) else if b <= d then (b, d, a) else (d, a, b) in
+  let check_chunk (c : Map_chunk.t) rows =
+    (* The chunk's features: its rows, stably sorted by draw group, as Chunk_build.encode. *)
+    let rows = List.stable_sort (fun (c1, b1, _, _, _, _, _, _) (c2, b2, _, _, _, _, _, _) -> compare (c1, b1) (c2, b2)) rows in
+    let expected = Hashtbl.create 16 in
+    let cursor = ref 0 in
+    List.iter
+      (fun (cls, bucket, closed, lons, lats, parts, polygons, _) ->
+        let stroke = Style.has_stroke cls in
+        let nv = List.length lons in
+        let at = Array.make nv 0 in
+        let parts_a = Array.of_list parts in
+        for k = 0 to Array.length parts_a - 2 do
+          for v = parts_a.(k) to parts_a.(k + 1) - 1 do
+            at.(v) <- !cursor;
+            incr cursor
+          done;
+          if closed && c.tier = last && Style.has_fill cls then
+            rings.(cls) <- rings.(cls) +. ring_area c.points at.(parts_a.(k)) (parts_a.(k + 1) - parts_a.(k));
+          if closed then (if stroke then cursor := !cursor + 2) else incr cursor
+        done;
+        if closed && Style.has_fill cls then begin
+          let t = Array.of_list (Build.triangles lons lats parts polygons) in
+          let l = Option.value ~default:[] (Hashtbl.find_opt expected (cls, bucket)) in
+          let l = ref l in
+          for j = 0 to (Array.length t / 3) - 1 do
+            l := canonical at.(t.(3 * j)) at.(t.((3 * j) + 1)) at.(t.((3 * j) + 2)) :: !l
+          done;
+          Hashtbl.replace expected (cls, bucket) !l
+        end)
+      rows;
+    if !cursor <> Map_chunk.points c then incr differ;
+    match Tri_codec.decode c with
+    | ind ->
+        if Map_chunk.triangle_count c > 0 then incr with_triangles;
+        Array.iter
+          (fun (g : Map_chunk.group) ->
+            let got =
+              List.init (g.index_count / 3) (fun t ->
+                  let v j = Map_chunk.index_get ind (g.index_first + (3 * t) + j) in
+                  total_triangles := !total_triangles + 1;
+                  if c.tier = last then begin
+                    let a = tri_area c.points (v 0) (v 1) (v 2) in
+                    tri.(g.cls) <- tri.(g.cls) +. a;
+                    tri_abs.(g.cls) <- tri_abs.(g.cls) +. Float.abs a
+                  end;
+                  canonical (v 0) (v 1) (v 2))
+            in
+            let want = Option.value ~default:[] (Hashtbl.find_opt expected (g.cls, g.bucket)) in
+            if List.sort compare got <> List.sort compare want then incr differ)
+          c.groups
+    | exception Container.Format_error e ->
+        incr decode_errors;
+        Printf.printf "     decode: %s\n" e
   in
-  Array.iter
-    (fun (c : Map_chunk.t) ->
-      if Map_chunk.has_coded c then begin
-        incr coded_chunks;
-        match Tri_codec.decode c with
-        | indices ->
-            let d = { c with indices } in
-            Array.iter (fun g -> if triples c g <> triples d g then incr differ) c.groups
-        | exception Container.Format_error e ->
-            incr decode_errors;
-            Printf.printf "     decode: %s\n" e
-      end)
-    chunks;
-  check (Printf.sprintf "%s: coded triangles = stored indices, per group (%d chunks)" name !coded_chunks)
-    (!differ = 0 && !decode_errors = 0 && !coded_chunks > 0)
-    (Printf.sprintf "%d groups differ, %d chunks not decoded" !differ !decode_errors);
+  Array.iteri
+    (fun k (tr : Map_manifest.tier) ->
+      let table = Db.table db (Printf.sprintf "render/tier%d" k) ~def:Tiers.Feature.def in
+      let next = ref tr.chunk_first and pending = ref [] and n_pending = ref 0 in
+      Q.scan table
+      |> Q.iter_rows (fun r ->
+          let open Tiers.Feature in
+          pending :=
+            ( Row.get r cls, Row.get r bucket, Row.get r closed, Row.get r lons, Row.get r lats, Row.get r parts,
+              Row.get r polygons, () )
+            :: !pending;
+          incr n_pending;
+          if !n_pending = m.chunks.(!next).features then begin
+            check_chunk chunks.(!next) (List.rev !pending);
+            pending := [];
+            n_pending := 0;
+            incr next
+          end);
+      if !n_pending <> 0 || !next <> tr.chunk_first + tr.chunk_count then incr differ)
+    m.tiers;
+  check
+    (Printf.sprintf "%s: decoded triangles = triangulation of the tier rows, per group (%d chunks with triangles, %d triangles)" name
+       !with_triangles !total_triangles)
+    (!differ = 0 && !decode_errors = 0 && !with_triangles > 0)
+    (Printf.sprintf "%d groups or chunks differ, %d chunks not decoded" !differ !decode_errors);
+  let total_r = Array.fold_left ( +. ) 0. rings and total_t = Array.fold_left ( +. ) 0. tri in
+  let total_abs = Array.fold_left ( +. ) 0. tri_abs in
+  for c = 0 to n - 1 do
+    if rings.(c) > 0. then
+      Printf.printf "     %-16s rings %14.1f  triangles %+.1e  |triangles| %+.1e (relative, Mercator m2)\n" (Style.name c) rings.(c)
+        ((tri.(c) -. rings.(c)) /. rings.(c)) ((tri_abs.(c) -. rings.(c)) /. rings.(c))
+  done;
+  (* Polygons the triangulation covers only partly (degenerate input, see test_render)
+     lose a little area; overlapping triangles would add some. *)
+  check (name ^ ": last tier: triangle area = ring area (rel. 1e-3)")
+    (Float.abs (total_t -. total_r) <= 1e-3 *. total_r && total_abs -. total_r <= 1e-3 *. total_r)
+    (Printf.sprintf "rings %.1f triangles %.1f |triangles| %.1f" total_r total_t total_abs);
   Array.iteri
     (fun k (s : Chunk_build.tier_stats) ->
       let explicit = List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features in
-      Printf.printf "     tier %d: %d features with triangles, %d explicit%s; indices %d bytes, coded %d bytes\n" k
+      Printf.printf "     tier %d: %d features with triangles, %d explicit%s; coded %d bytes\n" k
         (s.coded_features + explicit) explicit
         (String.concat ""
            (List.filter_map
               (fun (f, n) -> if n > 0 then Some (Printf.sprintf ", %s %d" (Tri_codec.failure_name f) n) else None)
               s.explicit_features))
-        s.index_bytes s.coded_bytes;
+        s.coded_bytes;
       check (Printf.sprintf "%s: tier %d: no round-trip failure of the codec" name k)
         (List.assoc Tri_codec.Round_trip s.explicit_features = 0) "")
-    stats;
+    stats.tiers;
   (* Every row of each tier table is in exactly one chunk of that tier: same multiset of
      (type, id, piece flag, points). *)
   Array.iteri
@@ -476,38 +565,6 @@ let check_map name db ~dir =
       check (Printf.sprintf "%s: tier %d: each of its %d rows in exactly one chunk" name k (Table.length table)) (same && !wrong_tier = 0)
         (Printf.sprintf "%d distinct expected, %d found" (Hashtbl.length expected) (Hashtbl.length found)))
     m.tiers;
-  (* Triangles against rings, per class, on the stored float32 coordinates. *)
-  let n = Style.count in
-  let tri = Array.make n 0. and tri_abs = Array.make n 0. and rings = Array.make n 0. in
-  let last = Array.length m.tiers - 1 in
-  Array.iter
-    (fun (c : Map_chunk.t) ->
-      if c.tier = last then
-        Array.iter
-          (fun (g : Map_chunk.group) ->
-            for t = 0 to (g.index_count / 3) - 1 do
-              let v j = Map_chunk.index_get c (g.index_first + (3 * t) + j) in
-              let a = tri_area c.points (v 0) (v 1) (v 2) in
-              tri.(g.cls) <- tri.(g.cls) +. a;
-              tri_abs.(g.cls) <- tri_abs.(g.cls) +. Float.abs a
-            done;
-            for r = g.ring_first to g.ring_first + g.ring_count - 1 do
-              rings.(g.cls) <- rings.(g.cls) +. ring_area c.points (Int32.to_int c.ring_first.{r}) (Int32.to_int c.ring_count.{r})
-            done)
-          c.groups)
-    chunks;
-  let total_r = Array.fold_left ( +. ) 0. rings and total_t = Array.fold_left ( +. ) 0. tri in
-  let total_abs = Array.fold_left ( +. ) 0. tri_abs in
-  for c = 0 to n - 1 do
-    if rings.(c) > 0. then
-      Printf.printf "     %-16s rings %14.1f  triangles %+.1e  |triangles| %+.1e (relative, Mercator m2)\n" (Style.name c) rings.(c)
-        ((tri.(c) -. rings.(c)) /. rings.(c)) ((tri_abs.(c) -. rings.(c)) /. rings.(c))
-  done;
-  (* Polygons the triangulation covers only partly (degenerate input, see test_render)
-     lose a little area; overlapping triangles would add some. *)
-  check (name ^ ": last tier: triangle area = ring area (rel. 1e-3)")
-    (Float.abs (total_t -. total_r) <= 1e-3 *. total_r && total_abs -. total_r <= 1e-3 *. total_r)
-    (Printf.sprintf "rings %.1f triangles %.1f |triangles| %.1f" total_r total_t total_abs);
   (* Tree search on the real manifest. *)
   let rnd = Random.State.make [| 5 |] in
   let f = m.frame in
@@ -526,24 +583,134 @@ let check_map name db ~dir =
   check (Printf.sprintf "%s: tree search = brute force (1000 boxes, %d hits)" name !hits) !ok "";
   (m, stats, file, read_file manifest)
 
+(* The lines joined end to end (render/lines, render/line_chains, written by
+   Chunk_build.build), against the classified lines they come from:
+   - every line is in exactly one row, and a row's vertices are its members' (reversed
+     as said), the shared vertices once: so the multiset of segments (per class and
+     bucket, undirected) is unchanged;
+   - every junction of a chain (and the closing one of a cycle) is a node that ends both
+     lines joined there: the exit end of one and the entry end of the next (other lines
+     of the key may end there too, at a fork: they are paired otherwise or left alone);
+     both complete, not closed, of the same class, bucket, layer, bridge and tunnel
+     state; and each end is in at most one junction (each way in one row);
+   - at every node, the ends of one key are paired as far as possible: floor(n / 2)
+     junctions for n ends (pairing is greedy, without threshold). *)
+let check_lines name db tables =
+  let module L = Line_merge.Line in
+  let module J = Line_merge.Joined in
+  let module P = Line_merge.Place in
+  let src = Hashtbl.create 4096 in
+  Line_merge.classified tables
+  |> Q.iter_rows (fun r ->
+      Hashtbl.replace src (Row.get r L.osm_id)
+        ( (Row.get r L.cls, Row.get r L.bucket, Row.get r L.state),
+          Array.of_list (Row.get r L.lons),
+          Array.of_list (Row.get r L.lats),
+          Row.get r L.first_node,
+          Row.get r L.last_node,
+          Row.get r L.complete ));
+  let places = Hashtbl.create 4096 in
+  Q.scan (Db.table db "render/line_chains" ~def:P.def)
+  |> Q.iter_rows (fun r -> Hashtbl.replace places (Row.get r P.way) (Row.get r P.seq, Row.get r P.reversed, Row.get r P.cycle));
+  let segments = Hashtbl.create 4096 in
+  let count k d = Hashtbl.replace segments k (d + Option.value ~default:0 (Hashtbl.find_opt segments k)) in
+  let add_segments (c, b) xs ys d =
+    for i = 0 to Array.length xs - 2 do
+      let p = (xs.(i), ys.(i)) and q = (xs.(i + 1), ys.(i + 1)) in
+      count (c, b, min p q, max p q) d
+    done
+  in
+  Hashtbl.iter (fun _ ((c, b, _), xs, ys, _, _, _) -> add_segments (c, b) xs ys 1) src;
+  let seen = Hashtbl.create 4096 and bad_rows = ref 0 and bad_junctions = ref 0 and junctions = ref 0 in
+  let per_node = Hashtbl.create 4096 in
+  Q.scan (Db.table db "render/lines" ~def:J.def)
+  |> Q.iter_rows (fun r ->
+      let ways = Row.get r J.ways in
+      let xs = Array.of_list (Row.get r J.lons) and ys = Array.of_list (Row.get r J.lats) in
+      add_segments (Row.get r J.cls, Row.get r J.bucket) xs ys (-1);
+      List.iter (fun w -> Hashtbl.replace seen w (1 + Option.value ~default:0 (Hashtbl.find_opt seen w))) ways;
+      let member w =
+        let key, xs, ys, first, last, complete = Hashtbl.find src w in
+        let seq, rev, cycle = Option.value ~default:(0, false, false) (Hashtbl.find_opt places w) in
+        (key, xs, ys, first, last, complete, seq, rev, cycle)
+      in
+      let ms = List.map member ways in
+      (* Vertices: the members' concatenated. *)
+      let cx, cy = Line_merge.concat (List.map (fun (_, xs, ys, _, _, _, _, rev, _) -> (xs, ys, rev)) ms) in
+      let k0, _, _, _, _, _, _, _, cycle = List.hd ms in
+      if cx <> xs || cy <> ys || Row.get r J.osm_id <> List.fold_left min max_int ways
+         || List.mapi (fun i (_, _, _, _, _, _, seq, _, _) -> seq = i) ms |> List.mem false
+         || (let c, b, _ = k0 in (c, b) <> (Row.get r J.cls, Row.get r J.bucket))
+      then incr bad_rows;
+      (* Junctions: consecutive members, and the last with the first in a cycle. *)
+      let a = Array.of_list ms in
+      let n = Array.length a in
+      let junction (k1, _, _, f1, l1, c1, _, r1, _) (k2, _, _, f2, l2, c2, _, r2, _) =
+        incr junctions;
+        let exit = if r1 then f1 else l1 and entry = if r2 then l2 else f2 in
+        if exit <> entry || k1 <> k2 || (not c1) || (not c2) || f1 = l1 || f2 = l2 then incr bad_junctions;
+        let key = (k1, exit) in
+        Hashtbl.replace per_node key (1 + Option.value ~default:0 (Hashtbl.find_opt per_node key))
+      in
+      for i = 0 to n - 2 do
+        junction a.(i) a.(i + 1)
+      done;
+      if n > 1 && cycle then junction a.(n - 1) a.(0));
+  let lost = Hashtbl.fold (fun _ d acc -> if d <> 0 then acc + 1 else acc) segments 0 in
+  let not_once = Hashtbl.fold (fun w _ acc -> if Hashtbl.find_opt seen w <> Some 1 then acc + 1 else acc) src 0 in
+  check (Printf.sprintf "%s: lines joined: every line in exactly one row, rows = members concatenated (%d lines, %d rows)" name
+           (Hashtbl.length src) (Hashtbl.length seen |> fun _ -> Table.length (Db.table db "render/lines" ~def:J.def)))
+    (not_once = 0 && !bad_rows = 0 && Hashtbl.length seen = Hashtbl.length src)
+    (Printf.sprintf "%d lines not exactly once, %d rows wrong" not_once !bad_rows);
+  check (name ^ ": lines joined: segments unchanged (multiset per class and bucket)") (lost = 0)
+    (Printf.sprintf "%d segments with a different count" lost);
+  (* Ends per key and node, of the lines that may join. *)
+  let ends = Hashtbl.create 4096 in
+  Hashtbl.iter
+    (fun _ (key, _, _, first, last, complete) ->
+      if complete && first <> last then
+        List.iter (fun nd -> Hashtbl.replace ends (key, nd) (1 + Option.value ~default:0 (Hashtbl.find_opt ends (key, nd)))) [ first; last ])
+    src;
+  let not_max = Hashtbl.fold (fun k e acc -> if Option.value ~default:0 (Hashtbl.find_opt per_node k) <> e / 2 then acc + 1 else acc) ends 0 in
+  let degree = Hashtbl.create 8 in
+  Hashtbl.iter (fun _ e -> Hashtbl.replace degree (min e 5) (1 + Option.value ~default:0 (Hashtbl.find_opt degree (min e 5)))) ends;
+  check (Printf.sprintf "%s: lines joined: %d junctions, each at a node ending both lines joined (exit, entry), same key" name !junctions)
+    (!bad_junctions = 0) (Printf.sprintf "%d bad junctions" !bad_junctions);
+  check (name ^ ": lines joined: n ends of a key at a node give floor(n / 2) junctions") (not_max = 0)
+    (Printf.sprintf "%d nodes" not_max);
+  Printf.printf "     ends of one key per node: %s\n"
+    (String.concat ", " (List.map (fun k -> Printf.sprintf "%s: %d" (if k = 5 then "5+" else string_of_int k) (Option.value ~default:0 (Hashtbl.find_opt degree k))) [ 1; 2; 3; 4; 5 ]))
+
+let lines_digest db =
+  let module J = Line_merge.Joined in
+  let b = Buffer.create 1024 in
+  Q.scan (Db.table db "render/lines" ~def:J.def)
+  |> Q.iter_rows (fun r -> List.iter (fun v -> Buffer.add_string b (Value.to_string v); Buffer.add_char b ' ') (Row.values r));
+  Digest.BLAKE128.string (Buffer.contents b)
+
 let test_db name db ~work =
   check_transform name (Build.tables_of_db db);
   let dir = Filename.concat work "out" in
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
   let _, _, data, manifest = check_map name db ~dir in
+  check_lines name db (Build.tables_of_db db);
   if Sys.getenv_opt "OSM_NG_TEST_REBUILD" <> Some "0" then begin
-    (* Hash stability: a second build, with two domains and a small memory budget. *)
+    (* Hash stability: a second build, with two domains (small parallel chunks) and a small
+       memory budget. *)
+    let lines = lines_digest db in
     let dir2 = Filename.concat work "again" in
     if not (Sys.file_exists dir2) then Sys.mkdir dir2 0o755;
     Config.set_domains 2;
+    Config.set_parallel_chunk_rows 1024;
     Config.set_memory_budget (Some (16 * 1024 * 1024));
-    let options = { Chunk_build.default_options with fill = All } in
-    let _ = Chunk_build.build ~options db (Build.tables_of_db db) ~manifest:(Filename.concat dir2 (name ^ ".map")) ~data:(Filename.concat dir2 (name ^ ".chunks")) in
+    let _ = Chunk_build.build db (Build.tables_of_db db) ~manifest:(Filename.concat dir2 (name ^ ".map")) ~data:(Filename.concat dir2 (name ^ ".chunks")) in
     Config.set_domains 1;
+    Config.set_parallel_chunk_rows 65536;
     Config.set_memory_budget None;
     check (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
       (read_file (Filename.concat dir2 (name ^ ".chunks")) = data && read_file (Filename.concat dir2 (name ^ ".map")) = manifest)
-      "files differ"
+      "files differ";
+    check (name ^ ": render/lines identical on 2 domains, 16 MB budget") (lines_digest db = lines) ""
   end
 
 let test_extract pbf =

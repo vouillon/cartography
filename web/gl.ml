@@ -10,12 +10,12 @@ let report msg =
 
 let errors () = List.rev !recorded
 
-let create ?(msaa = true) ?(stencil = false) canvas =
+let create ?(msaa = true) canvas =
   let attrs = WebGL.defaultContextAttributes in
   attrs##.antialias := Js.bool msaa;
   attrs##.alpha := Js._false;
   attrs##.depth := Js._false;
-  attrs##.stencil := Js.bool stencil;
+  attrs##.stencil := Js._false;
   attrs##.premultipliedAlpha := Js._true;
   match Js.Opt.to_option (WebGL2.getContextWithAttributes canvas attrs) with
   | Some gl -> gl

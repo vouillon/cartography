@@ -19,7 +19,7 @@
     the extension (per-pass queries are meaningless on tilers such as Mali); draw calls
     and triangles per frame; per chunk received: read, decode and upload times on the
     main thread; bytes fetched; GPU bytes cached; time to settled; the canvas size in
-    device pixels, the device pixel ratio, the GPU, the fill path, the build (wasm or
+    device pixels, the device pixel ratio, the GPU, the triangle decoder, the build (wasm or
     js, release or dev), and [document.visibilityState] before and after.
 
     The result is a JSON object, left in [window.__map.benchResult] and shown on the
@@ -56,7 +56,7 @@ type env = {
   resize : unit -> unit;  (** Follows the canvas size (as drawing a frame does). *)
   hold : bool -> unit;
       (** [true]: the page's own redraws (chunks arriving, input) are suspended. *)
-  fill : string;
+  decoder : string;  (** The decoder of coded triangles: [wasm], [ocaml] or [bytes]; [pack] for an M6a pack. *)
   map : string;  (** The URL of the map. *)
 }
 

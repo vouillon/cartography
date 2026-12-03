@@ -7,3 +7,4 @@ target/
 .merlin
 scratch/
 _build-*/
+__pycache__/

@@ -5,9 +5,9 @@ open Js_of_ocaml
 
 type ctx = WebGL2.renderingContext Js.t
 
-val create : ?msaa:bool -> ?stencil:bool -> Dom_html.canvasElement Js.t -> ctx
+val create : ?msaa:bool -> Dom_html.canvasElement Js.t -> ctx
 (** A WebGL2 context with MSAA ([antialias], unless [~msaa:false]), no alpha channel, no
-    depth buffer, a stencil buffer only with [~stencil:true] (multisampled with the colour).
+    depth nor stencil buffer.
     @raise Failure if WebGL2 is not available. *)
 
 val program : ctx -> name:string -> vertex:string -> fragment:string -> WebGL.program Js.t

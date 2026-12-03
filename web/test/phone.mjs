@@ -1,11 +1,12 @@
-// The fill-path benchmark matrix of M6c (PLAN.md) on a browser we attach to: Chrome on a
-// phone through `adb forward` (web/test/phone.sh sets it up), or a desktop Chrome
-// started with --remote-debugging-port (DESKTOP=1 web/test/phone.sh). Every run is a
-// fresh tab on `?map=...&fill=...&bench=PATH&benchmode=...&dpr=...` (the page's
-// benchmark mode, web/bench.mli), whose result (window.__map.benchResult) is collected.
+// The benchmark matrix of M6c (PLAN.md) on a browser we attach to: Chrome on a phone
+// through `adb forward` (web/test/phone.sh sets it up), or a desktop Chrome started with
+// --remote-debugging-port (DESKTOP=1 web/test/phone.sh). Every run is a fresh tab on
+// `?map=...&bench=PATH&benchmode=...&dpr=...` (the page's benchmark mode, web/bench.mli),
+// whose result (window.__map.benchResult) is collected. (M6c compared fill paths with
+// it; only coded triangles are left, so variants are now maps and decoders.)
 //
 //   node web/test/phone.mjs [--cdp 9222] [--base http://127.0.0.1:8790/] [--out DIR]
-//     [--variants triangles,triangles-coded,stencil,stencil-multi]
+//     [--variants coded,ocaml,NAME...]
 //     [--paths lux-pan,lux-zoom,lux-mid,lux-country,lux-region,lux-city,lux-street,
 //              paris-pan,paris-zoom,paris-mid,paris-city,paris-street]
 //     [--dpr native,1] [--modes warm] [--reps 3] [--frames N] [--target wasm|js]
@@ -15,9 +16,9 @@
 // Runs: for each mode, path and pixel ratio, `reps` rounds of every variant, the order
 // rotating from round to round (A B C D, B C D A, ...), so that a drift (heat, other
 // load) spreads over the variants. A variant whose map is missing on the server is
-// skipped (said once). The map of a variant: <base> (triangles), <base>-coded
-// (triangles-coded), <base>-stencil (stencil, stencil-multi), <base> from --maps by the
-// path's prefix.
+// skipped (said once). A variant: `coded` is the map <base> (from --maps by the path's
+// prefix) with the Rust decoder, `ocaml` the same map with `decoder=ocaml`, any other
+// NAME the map <base>-NAME (e.g. `unjoined`: a map built with --no-join-lines).
 //
 // With --adb (a phone; ADB=program, default adb): before each run, the screen must be
 // awake (else a wake key event), Chrome in the foreground (else the run is refused), and
@@ -50,7 +51,7 @@ const list = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
 const cfg = {
   cdp: opt('cdp', '9222'),
   base: opt('base', 'http://127.0.0.1:8790/').replace(/\/?$/, '/'),
-  variants: list(opt('variants', 'triangles,triangles-coded,stencil,stencil-multi')),
+  variants: list(opt('variants', 'coded')),
   paths: list(opt('paths', 'lux-pan,lux-zoom,lux-mid,lux-country,lux-region,lux-city,lux-street,paris-pan,paris-zoom,paris-city,paris-street')),
   dprs: list(opt('dpr', 'native,1')),
   modes: list(opt('modes', 'warm')),
@@ -123,10 +124,9 @@ async function readyPhone() {
 
 // ---- Runs ----
 
-const suffix = { triangles: '', 'triangles-coded': '-coded', stencil: '-stencil', 'stencil-multi': '-stencil' };
 const mapOf = (path, variant) => {
   const base = cfg.maps[path.split('-')[0]];
-  return base && suffix[variant] !== undefined ? `data/${base}${suffix[variant]}.map` : null;
+  return base ? `data/${base}${variant === 'coded' || variant === 'ocaml' ? '' : '-' + variant}.map` : null;
 };
 const exists = new Map();
 async function mapExists(m) {
@@ -150,7 +150,7 @@ for (const sig of ['SIGINT', 'SIGTERM'])
 async function run({ mode, path, dpr, variant, round }) {
   const map = mapOf(path, variant);
   const query = [
-    `map=${map}`, 'routing=0', `fill=${variant}`, `bench=${path}`, `benchmode=${mode}`, 'hud=0',
+    `map=${map}`, 'routing=0', ...(variant === 'ocaml' ? ['decoder=ocaml'] : []), `bench=${path}`, `benchmode=${mode}`, 'hud=0',
     ...(dpr === 'native' ? [] : [`dpr=${dpr}`]), ...(cfg.frames ? [`frames=${cfg.frames}`] : []),
     ...(cfg.target === 'js' ? ['target=js'] : []),
   ].join('&');
@@ -203,7 +203,7 @@ const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : 'NA');
 const f2 = (x) => (Number.isFinite(x) ? x.toFixed(2) : 'NA');
 const columns = [
   ['round', (r) => r.round], ['mode', (r) => r.mode], ['path', (r) => r.path], ['dpr', (r) => r.dpr], ['variant', (r) => r.variant],
-  ['fill', (r) => r.result?.fill ?? ''], ['valid', (r) => (r.result ? (r.result.valid ? 1 : 0) : '')],
+  ['decoder', (r) => r.result?.decoder ?? ''], ['valid', (r) => (r.result ? (r.result.valid ? 1 : 0) : '')],
   ['error', (r) => (r.error ? String(r.error).replace(/\s+/g, ' ').slice(0, 120) : '')],
   ['frames', (r) => g(r.result, 'frames')], ['refresh_ms', (r) => f2(g(r.result, 'refreshMs'))],
   ...['p50', 'p90', 'p95', 'p99', 'max'].map((p) => [`frame_${p}`, (r) => f2(g(r.result?.frameMs, p))]),
@@ -250,7 +250,7 @@ function table(rows, header) {
     const notes = [
       ...new Set(rs.flatMap((r) => [
         r.error ? `error: ${String(r.error).slice(0, 40)}` : null, r.result && !r.result.valid ? 'invalid (loaded while warm)' : null,
-        r.before?.note || null, r.result && r.result.fill !== variant ? `drew ${r.result.fill}` : null,
+        r.before?.note || null, r.result && r.result.decoder !== (variant === 'ocaml' ? 'ocaml' : 'wasm') ? `decoder ${r.result.decoder}` : null,
         r.result && r.result.gpu && !r.result.gpu.startsWith('EXT') ? r.result.gpu : null, r.errors?.length ? 'console errors' : null,
       ].filter(Boolean))),
     ].join('; ');
@@ -270,7 +270,7 @@ cdp = new Cdp(browser.ws);
 await cdp.open();
 const version = await cdp.send('Browser.getVersion');
 const header = [
-  `# Fill paths: ${new Date().toISOString()}`, '',
+  `# Benchmark matrix: ${new Date().toISOString()}`, '',
   `- browser: ${version.product} (${version.userAgent})`,
   cfg.adb ? `- device: ${getprop('ro.product.manufacturer')} ${getprop('ro.product.model')}, Android ${getprop('ro.build.version.release')} (SDK ${getprop('ro.build.version.sdk')})` : `- desktop, attached at ${cfg.cdp}; load average at start ${loadavg().map((l) => l.toFixed(1)).join(' ')}`,
   `- server: ${cfg.base}; build target ${cfg.target}; ${cfg.emulate ? `emulated viewport ${cfg.emulate}` : 'device viewport'}`,

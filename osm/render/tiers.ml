@@ -128,7 +128,7 @@ let areas table ~cls ~osm_type ~osm_id ~lons ~lats ~rings ~polygons ~box ~hilber
        ~hilbert
 
 (* A table of lines with the columns of Feature_tables.LINES, classified by its tags. *)
-let lines (module M : F.LINES) table =
+let raw_lines (module M : F.LINES) table =
   let bucket =
     E.func "bucket" Type.int
       [ (Type.int, cls_col); (Type.(list string), M.tag_keys); (Type.(list string), M.tag_values) ]
@@ -143,19 +143,32 @@ let lines (module M : F.LINES) table =
        ~lats:M.lats ~parts:one_part ~polygons:no_polygon ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
        ~hilbert:M.hilbert
 
-let sources (t : Build.tables) =
+(* The lines joined end to end (render/lines, {!Line_merge}): classified already. *)
+let joined table =
+  let module J = Line_merge.Joined in
+  let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) J.lons in
+  let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) J.lons in
+  Q.scan table
+  |> common ~cls:J.cls ~bucket:J.bucket ~osm_type:(E.string "way") ~osm_id:J.osm_id ~closed:(E.bool false) ~lons:J.lons
+       ~lats:J.lats ~parts:one_part ~polygons:no_polygon ~box:(J.min_lon, J.min_lat, J.max_lon, J.max_lat)
+       ~hilbert:J.hilbert
+
+let sources ?lines (t : Build.tables) =
   [
     areas t.polygons ~cls:(Build.style_class Area P.tag_keys P.tag_values) ~osm_type:P.osm_type ~osm_id:P.osm_id
       ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
       ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat) ~hilbert:P.hilbert;
-    lines (module F.Lines) t.lines;
-    lines (module F.Coastlines) t.coastlines;
+  ]
+  @ (match lines with
+    | Some table -> [ joined table ]
+    | None -> [ raw_lines (module F.Lines) t.lines; raw_lines (module F.Coastlines) t.coastlines ])
+  @ [
     areas t.sea ~cls:(Build.style_class Area F.Sea.tag_keys F.Sea.tag_values) ~osm_type:F.Sea.osm_type
       ~osm_id:F.Sea.osm_id ~lons:F.Sea.lons ~lats:F.Sea.lats ~rings:F.Sea.rings ~polygons:F.Sea.polygons
       ~box:(F.Sea.min_lon, F.Sea.min_lat, F.Sea.max_lon, F.Sea.max_lat) ~hilbert:F.Sea.hilbert;
   ]
 
-let classified t = Q.union (sources t)
+let classified ?lines t = Q.union (sources ?lines t)
 
 (* ---- The row function: simplify, drop, shatter ---- *)
 
@@ -375,87 +388,131 @@ type stats = {
 }
 
 let ints = Type.(list int)
+let in_col name = col ~ty:ints name
 
-let build db tables ~index tier =
+(* The output of the row function: one row per piece, and one row (not [kept]) for a
+   dropped feature, so that the statistics are queries over its output instead of side
+   effects of the function, which runs on several domains. *)
+module Piece = struct
+  let def = Table.define "tier_piece"
+  let kept = Table.bool def "kept"
+  let cut = Table.bool def "cut"  (* Shattered: pieces numbered from 1. *)
+  let closed = Table.bool def "closed"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let parts = Table.list def Type.int "parts"
+  let polygons = Table.list def Type.int "polygons"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
+  let vertices_in = Table.int def "vertices_in"  (* On the first row of a feature. *)
+end
+
+let k_col = col ~ty:Type.int "k"
+let bucket_col = col ~ty:Type.int "bucket"
+let osm_type_col = col ~ty:Type.string "osm_type"
+let osm_id_col = col ~ty:Type.int "osm_id"
+let closed_col = col ~ty:Type.bool "closed"
+
+let transformed tier q =
+  q
+  |> Q.select
+       [
+         cls_col; bucket_col; osm_type_col; osm_id_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts";
+         in_col "polygons";
+       ]
+  |> Q.flat_map ~ordinal:"k" "transform" Piece.def
+       [ cls_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts"; in_col "polygons" ]
+       (fun r out ->
+         let arr name = Array.of_list (Row.get r (in_col name)) in
+         let xs = arr "lons" in
+         let shape = (Row.get r closed_col, xs, arr "lats", arr "parts", arr "polygons") in
+         let pieces, cut = transform tier ~cls:(Row.get r cls_col) shape in
+         if pieces = [] then
+           Rows.add out (fun o ->
+               Record.set o Piece.kept false;
+               Record.set o Piece.vertices_in (Array.length xs))
+         else
+           List.iteri
+             (fun k ((closed, xs', ys, parts, polygons) : shape) ->
+               let x0, y0, x1, y1 = bounds xs' ys in
+               Rows.add out (fun o ->
+                   Record.set o Piece.kept true;
+                   Record.set o Piece.cut cut;
+                   Record.set o Piece.closed closed;
+                   Record.set o Piece.lons (Array.to_list xs');
+                   Record.set o Piece.lats (Array.to_list ys);
+                   Record.set o Piece.parts (Array.to_list parts);
+                   Record.set o Piece.polygons (Array.to_list polygons);
+                   Record.set o Piece.min_lon x0;
+                   Record.set o Piece.min_lat y0;
+                   Record.set o Piece.max_lon x1;
+                   Record.set o Piece.max_lat y1;
+                   Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
+                   if k = 0 then Record.set o Piece.vertices_in (Array.length xs)))
+             pieces)
+  (* The input geometry columns are named like the outputs: keep the outputs. *)
+  |> Q.select
+       [
+         cls_col; bucket_col; osm_type_col; osm_id_col; k_col; Piece.kept; Piece.cut; Piece.closed; Piece.lons;
+         Piece.lats; Piece.parts; Piece.polygons; Piece.min_lon; Piece.min_lat; Piece.max_lon; Piece.max_lat;
+         Piece.hilbert; Piece.vertices_in;
+       ]
+
+let build ?lines db tables ~index tier =
   let raw = Printf.sprintf "render/tier%d-pieces" index and path = Printf.sprintf "render/tier%d" index in
-  let w = Db.Writer.create db raw Feature.def in
-  let pending = ref [] and n_pending = ref 0 in
-  let flush () =
-    if !pending <> [] then begin
-      let rows = List.rev !pending in
-      let column f d = Table.values d (List.map f rows) in
-      Db.Writer.add w
-        [
-          column (fun (c, _, _, _, _, _, _, _, _, _, _) -> c) Feature.cls;
-          column (fun (_, b, _, _, _, _, _, _, _, _, _) -> b) Feature.bucket;
-          column (fun (_, _, t, _, _, _, _, _, _, _, _) -> t) Feature.osm_type;
-          column (fun (_, _, _, i, _, _, _, _, _, _, _) -> i) Feature.osm_id;
-          column (fun (_, _, _, _, p, _, _, _, _, _, _) -> p) Feature.piece;
-          column (fun (_, _, _, _, _, c, _, _, _, _, _) -> c) Feature.closed;
-          column (fun (_, _, _, _, _, _, x, _, _, _, _) -> Array.to_list x) Feature.lons;
-          column (fun (_, _, _, _, _, _, _, y, _, _, _) -> Array.to_list y) Feature.lats;
-          column (fun (_, _, _, _, _, _, _, _, p, _, _) -> Array.to_list p) Feature.parts;
-          column (fun (_, _, _, _, _, _, _, _, _, p, _) -> Array.to_list p) Feature.polygons;
-          column (fun (_, _, _, _, _, _, _, _, _, _, (x0, _, _, _, _)) -> x0) Feature.min_lon;
-          column (fun (_, _, _, _, _, _, _, _, _, _, (_, y0, _, _, _)) -> y0) Feature.min_lat;
-          column (fun (_, _, _, _, _, _, _, _, _, _, (_, _, x1, _, _)) -> x1) Feature.max_lon;
-          column (fun (_, _, _, _, _, _, _, _, _, _, (_, _, _, y1, _)) -> y1) Feature.max_lat;
-          column (fun (_, _, _, _, _, _, _, _, _, _, (_, _, _, _, h)) -> h) Feature.hilbert;
-        ];
-      pending := [];
-      n_pending := 0
-    end
-  in
-  let class_vertices = Array.make Style.count 0 in
-  let input = ref 0 and dropped = ref 0 and shattered = ref 0 and rows = ref 0 and v_in = ref 0 and v_out = ref 0 in
-  let get r name ty = Row.get r (col ~ty name) in
-  classified tables
-  |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
+  Db.materialize db raw
+    (classified ?lines tables
+    |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
+    |> transformed tier);
+  let pieces = Q.scan (Db.table db raw) in
+  (* The stored pieces, by name. *)
+  let b_col name = col ~ty:Type.bool name and l_col name = col ~ty:ints name and i_col name = col ~ty:Type.int name in
+  let int name r = Option.value ~default:0 (Row.get_opt r (col ~ty:Type.int name)) in
+  let totals = ref None in
+  pieces
+  |> Q.group_by []
+       [
+         Agg.sum E.(to_int (k_col = int 0)) |> as_ "input";
+         Agg.sum E.(to_int (not (b_col "kept"))) |> as_ "dropped";
+         Agg.sum E.(to_int ((b_col "cut") && k_col = int 0)) |> as_ "shattered";
+         Agg.sum (E.to_int (b_col "kept")) |> as_ "rows";
+         Agg.sum (i_col "vertices_in") |> as_ "vertices_in";
+         Agg.sum (E.list_length (l_col "lons")) |> as_ "vertices_out";
+       ]
   |> Q.iter_rows (fun r ->
-      let cls = get r "cls" Type.int and closed = get r "closed" Type.bool in
-      let xs = Array.of_list (get r "lons" ints) and ys = Array.of_list (get r "lats" ints) in
-      let parts = Array.of_list (get r "parts" ints) and polygons = Array.of_list (get r "polygons" ints) in
-      incr input;
-      v_in := !v_in + Array.length xs;
-      let pieces, cut = transform tier ~cls (closed, xs, ys, parts, polygons) in
-      if pieces = [] then incr dropped;
-      let whole = not cut in
-      if cut then incr shattered;
-      List.iteri
-        (fun k ((closed, xs, ys, parts, polygons) : shape) ->
-          let x0, y0, x1, y1 = bounds xs ys in
-          let h = Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2) in
-          pending :=
-            ( cls,
-              get r "bucket" Type.int,
-              get r "osm_type" Type.string,
-              get r "osm_id" Type.int,
-              (if whole then 0 else k + 1),
-              closed,
-              xs,
-              ys,
-              parts,
-              polygons,
-              (x0, y0, x1, y1, h) )
-            :: !pending;
-          incr n_pending;
-          incr rows;
-          v_out := !v_out + Array.length xs;
-          class_vertices.(cls) <- class_vertices.(cls) + Array.length xs;
-          if !n_pending >= 4096 then flush ())
-        pieces);
-  flush ();
-  Db.Writer.commit w;
-  let pieces = Db.table db raw ~def:Feature.def in
-  Db.materialize db path (Q.scan pieces |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
+      totals :=
+        Some (int "input" r, int "dropped" r, int "shattered" r, int "rows" r, int "vertices_in" r, int "vertices_out" r));
+  let input, dropped, shattered, rows, vertices_in, vertices_out = Option.get !totals in
+  let class_vertices = Array.make Style.count 0 in
+  pieces
+  |> Q.filter (b_col "kept")
+  |> Q.group_by [ cls_col ] [ Agg.sum (E.list_length (l_col "lons")) |> as_ "v" ]
+  |> Q.iter_rows (fun r -> class_vertices.(Row.get r cls_col) <- int "v" r);
+  Db.materialize db path
+    (pieces
+    |> Q.filter (b_col "kept")
+    |> Q.select
+         [
+           cls_col;
+           bucket_col;
+           osm_type_col;
+           osm_id_col;
+           E.(if_ (b_col "cut") ~then_:(k_col + int 1) ~else_:(int 0)) |> as_ "piece";
+           (b_col "closed");
+           (l_col "lons");
+           (l_col "lats");
+           (l_col "parts");
+           (l_col "polygons");
+           (i_col "min_lon");
+           (i_col "min_lat");
+           (i_col "max_lon");
+           (i_col "max_lat");
+           (i_col "hilbert");
+         ]
+    |> Q.bind Feature.def
+    |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
   Db.drop db raw;
-  ( Db.table db path ~def:Feature.def,
-    {
-      input = !input;
-      dropped = !dropped;
-      shattered = !shattered;
-      rows = !rows;
-      vertices_in = !v_in;
-      vertices_out = !v_out;
-      class_vertices;
-    } )
+  (Db.table db path ~def:Feature.def, { input; dropped; shattered; rows; vertices_in; vertices_out; class_vertices })

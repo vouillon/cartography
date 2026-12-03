@@ -7,19 +7,16 @@
 #   is drawn, the cache under its limit, no error; then a fast pan that must abort
 #   requests;
 # - Luxembourg: four views on fresh pages: bytes and requests, time to the settled
-#   frame, GPU time per frame (timer queries), CPU time; both fill paths when
-#   web/data/luxembourg-stencil.map exists (stencil fans by element buffer and by
-#   WEBGL_multi_draw; also at 1600x1200 unless QUICK=1), and the pixel comparison of the
-#   two paths (differences only on edges);
+#   frame, GPU time per frame (timer queries), CPU time (also at 1600x1200 unless
+#   QUICK=1);
 # - Luxembourg: tiers 1 and 2 against the full data near their most detailed zoom
 #   (simplification artefacts, measured only);
-# - coded triangles (M6c): on maps built with --fill all (Monaco, Liechtenstein), the
-#   triangles drawn from the stored indices and from the coded ones, pixel for pixel
-#   (identical: same points, same triangles); Luxembourg's coded map against its
-#   triangles map (built apart, so chunked apart: AA tolerance) and its views measured.
+# - the coded triangles (M6c) decoded by the Rust wasm decoder and by the OCaml one
+#   (decoder=ocaml), on Monaco and Liechtenstein: pixel for pixel identical (the same
+#   indices).
 # GL: OSM_NG_GL if set, else the GPU when the browser starts with it, else SwiftShader.
 #
-#   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/)
+#   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
@@ -64,47 +61,26 @@ if has('luxembourg.map'):
     views = [['country', 6.13, 49.78, 9.3], ['region', 5.98, 49.50, 11.8], ['city', 6.1300, 49.6116, 13.0],
              ['street', 6.1310, 49.6110, 16.5]]
     size = os.path.getsize(f'{site}/data/luxembourg.chunks')
-    suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'fill': 'triangles', 'views': views, 'frames': 30,
-                   'shots': bool(shots), 'shot_prefix': 'luxembourg-', 'data_length': size, 'name': 'triangles'})
+    suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'views': views, 'frames': 30,
+                   'shots': bool(shots), 'shot_prefix': 'luxembourg-', 'data_length': size, 'name': 'luxembourg'})
+    if not os.environ.get('QUICK'):
+        suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'views': views, 'frames': 30,
+                       'size': [1600, 1200], 'data_length': size, 'name': 'luxembourg-1600'})
     if shots:
         # Bridges over a motorway interchange (layering, square bridge ends).
         suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'views': [['interchange', 6.1213, 49.5823, 16.8]],
                        'frames': 5, 'shots': True, 'shot_prefix': 'luxembourg-', 'name': 'interchange'})
     suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
-    if has('luxembourg-stencil.map'):
-        ssize = os.path.getsize(f'{site}/data/luxembourg-stencil.chunks')
-        # Stencil fans from an element buffer, then through WEBGL_multi_draw.
-        for fill in ['stencil', 'stencil-multi']:
-            suites.append({'kind': 'views', 'map': 'data/luxembourg-stencil.map', 'fill': fill, 'views': views, 'frames': 30,
-                           'data_length': ssize, 'name': fill})
-        # Both paths on four times the pixels: what scales with the fill area.
-        if not os.environ.get('QUICK'):
-            suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'fill': 'triangles', 'views': views, 'frames': 30,
-                           'size': [1600, 1200], 'data_length': size, 'name': 'triangles-1600'})
-            suites.append({'kind': 'views', 'map': 'data/luxembourg-stencil.map', 'fill': 'stencil', 'views': views,
-                           'frames': 30, 'size': [1600, 1200], 'data_length': ssize, 'name': 'stencil-1600'})
-        suites.append({'kind': 'compare_fill', 'maps': {'triangles': 'data/luxembourg.map', 'stencil': 'data/luxembourg-stencil.map'},
-                       'views': views, 'max_far': 0.001})
-        if shots:
-            suites.append({'kind': 'compare_fill', 'shots': True, 'shot_prefix': 'luxembourg-fill-',
-                           'maps': {'triangles': 'data/luxembourg.map', 'stencil': 'data/luxembourg-stencil.map'},
-                           'views': [['city', 6.1300, 49.6116, 13.0]]})
-# Coded triangles against stored indices.
+# The Rust decoder against the OCaml one: the same indices, so the same pixels.
 li_views = [['country', 9.53, 47.17, 11.0], ['city', 9.5209, 47.1410, 14.5], ['street', 9.5215, 47.1395, 17.0]]
 mc_views = [['whole', 7.4200, 43.7380, 14.3], ['harbour', 7.4245, 43.7350, 16.2], ['street', 7.4275, 43.7395, 18.2]]
 for name, views in [('monaco', mc_views), ('liechtenstein', li_views)]:
-    if has(f'{name}-all.map'):
-        suites.append({'kind': 'compare', 'a': [f'data/{name}-all.map', 'triangles'], 'b': [f'data/{name}-all.map', 'triangles-coded'],
+    if has(f'{name}.map'):
+        suites.append({'kind': 'compare', 'a': [f'data/{name}.map', ''], 'b': [f'data/{name}.map', 'decoder=ocaml'],
                        'views': views, 'exact': True})
-if has('luxembourg-coded.map') and has('luxembourg.map'):
-    views = [['country', 6.13, 49.78, 9.3], ['region', 5.98, 49.50, 11.8], ['city', 6.1300, 49.6116, 13.0], ['street', 6.1310, 49.6110, 16.5]]
-    suites.append({'kind': 'compare', 'a': ['data/luxembourg.map', 'triangles'], 'b': ['data/luxembourg-coded.map', 'triangles-coded'],
-                   'views': views, 'max_far': 0.001})
-    suites.append({'kind': 'views', 'map': 'data/luxembourg-coded.map', 'fill': 'triangles-coded', 'views': views, 'frames': 30,
-                   'data_length': os.path.getsize(f'{site}/data/luxembourg-coded.chunks'), 'name': 'triangles-coded'})
 plan = {'base': f'http://127.0.0.1:{port}/', 'slow_base': f'http://127.0.0.1:{slow}/', 'tmp': work,
-        'out': 'web/screenshots' if shots else None, 'gl': [gl] if gl else ['gpu', 'swiftshader'], 'suites': suites,
+        'out': os.environ.get('SHOTS_DIR', 'web/screenshots') if shots else None, 'gl': [gl] if gl else ['gpu', 'swiftshader'], 'suites': suites,
         'results': f'{work}/results.json'}
 json.dump(plan, open(f'{work}/plan.json', 'w'))
 if not suites:

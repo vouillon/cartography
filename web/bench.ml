@@ -47,7 +47,7 @@ type env = {
   render : unit -> Renderer.stats;
   resize : unit -> unit;
   hold : bool -> unit;
-  fill : string;
+  decoder : string;
   map : string;
 }
 
@@ -341,7 +341,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
           obj
             [
               ("name", str path.name); ("doc", str path.doc); ("mode", str mode_name); ("frames", num (float frames));
-              ("map", str env.map); ("fill", str env.fill); ("build", str build); ("profile", str Build_info.profile);
+              ("map", str env.map); ("decoder", str env.decoder); ("build", str build); ("profile", str Build_info.profile);
               ("userAgent", str ua); ("renderer", str renderer); ("canvas", obj [ ("width", num (float w)); ("height", num (float h)) ]);
               ("cssWidth", num env.cam.width); ("cssHeight", num env.cam.height); ("dpr", num env.cam.dpr);
               ("refreshMs", num (round3 period)); ("frameMs", frame_s); ("dropped", num (float dropped)); ("cpuMs", cpu_s);
@@ -360,7 +360,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
         let lines =
           [
             Printf.sprintf "bench %s (%s, %d frames): %s" path.name mode_name frames path.doc;
-            Printf.sprintf "%s fill · %s %s · %dx%d px at dpr %g" env.fill build Build_info.profile w h env.cam.dpr;
+            Printf.sprintf "%s decoder · %s %s · %dx%d px at dpr %g" env.decoder build Build_info.profile w h env.cam.dpr;
             renderer;
             Printf.sprintf "refresh %.2f ms · frame p50 %s p90 %s p95 %s p99 %s max %s ms · %d dropped" period
               (fmt (frame_q 0.5)) (fmt (frame_q 0.9)) (fmt (frame_q 0.95)) (fmt (frame_q 0.99)) (fmt (frame_q 1.)) dropped;

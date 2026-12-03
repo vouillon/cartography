@@ -28,6 +28,12 @@
    %{project_root}/data/monaco-latest.osm.pbf
    %{project_root}/data/liechtenstein-latest.osm.pbf)))
 
+; Lines joined end to end (Line_merge): pure core and synthetic extract.
+(test
+ (name test_line_merge)
+ (modules test_line_merge)
+ (libraries engine spatial osm_geometry osm_render))
+
 ; M6c: the two-bit triangle codec on fixed and random polygons, and malformed streams.
 (test
  (name test_codec)

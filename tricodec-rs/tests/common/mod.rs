@@ -63,8 +63,8 @@ pub fn i32s(v: &[i32]) -> Vec<u8> {
 }
 
 /// A group: `cls, bucket, point_first, point_count, index_first,
-/// index_count, ring_first, ring_count, feature_first, feature_count`.
-pub type Group = [i32; 10];
+/// index_count, feature_first, feature_count`.
+pub type Group = [i32; 8];
 
 /// A chunk with `points` points (all zero), its groups and features, and
 /// the two coded streams.
@@ -75,7 +75,7 @@ pub fn chunk(points: usize, groups: &[Group], feat_point: &[i32], topo: &[u8], b
     let info = vec![0i32; nf];
     container(
         b"OSMCHUNK",
-        1,
+        2,
         &[
             ("chunk", 7, 8, vec![0u8; 64]),
             ("points", 6, 2 * points, vec![0u8; 8 * points]),
@@ -105,7 +105,7 @@ pub fn groups(layout: &[Vec<(usize, usize)>]) -> (Vec<Group>, Vec<i32>, usize) {
             i += idx;
             f += 1;
         }
-        gs.push([k as i32, 0, p0 as i32, (p - p0) as i32, i0 as i32, (i - i0) as i32, 0, 0, f0 as i32, (f - f0) as i32]);
+        gs.push([k as i32, 0, p0 as i32, (p - p0) as i32, i0 as i32, (i - i0) as i32, f0 as i32, (f - f0) as i32]);
     }
     (gs, fp, p)
 }
@@ -308,7 +308,7 @@ pub fn random_chunk(rng: &mut Rng, wide: bool) -> (Vec<u8>, Vec<u32>) {
             }
             expected.extend(gind);
         }
-        groups.push([k as i32, 0, p0 as i32, (p - p0) as i32, i0 as i32, (expected.len() - i0) as i32, 0, 0, f0 as i32, (f - f0) as i32]);
+        groups.push([k as i32, 0, p0 as i32, (p - p0) as i32, i0 as i32, (expected.len() - i0) as i32, f0 as i32, (f - f0) as i32]);
     }
     (chunk(p, &groups, &fp, &topo, &bits.bytes), expected)
 }

@@ -3,18 +3,18 @@
 //! (written by `test/render/dump_decoded.exe web/data/<name>.map OUT`),
 //! decodes every listed chunk of `<name>.chunks` (in `$TRICODEC_DATA_DIR`,
 //! default `../web/data`) and compares the indices exactly, and checks that
-//! the manifest's other chunks have no coded triangles. Skipped (not
-//! failed) when no dump is found.
+//! the manifest's other chunks decode to no index. Skipped (not failed) when
+//! no dump is found.
 
 mod common;
 
 use common::*;
 use tricodec::container::{Container, DType};
-use tricodec::{Chunk, Error};
+use tricodec::Chunk;
 
 /// `(offset, length)` of every chunk of a manifest.
 fn manifest_chunks(map: &[u8]) -> Vec<(usize, usize)> {
-    let c = Container::parse(map, b"OSMMAP\0\0", 1).expect("manifest");
+    let c = Container::parse(map, b"OSMMAP\0\0", 2).expect("manifest");
     let s = c.section(b"chunks", DType::F64).expect("chunks section");
     let f = |i: usize| f64::from_le_bytes(s.bytes[8 * i..8 * i + 8].try_into().unwrap());
     (0..s.count / 8).map(|k| (f(8 * k) as usize, f(8 * k + 1) as usize)).collect()
@@ -55,19 +55,19 @@ fn against_ocaml() {
             indices += n;
         }
         assert!(chunks > 0, "{name}: no chunk in the dump");
-        // The manifest's other chunks: no coded triangles.
+        // The manifest's other chunks: no triangles.
         let mut others = 0;
         if let Ok(map) = std::fs::read(data_dir().join(format!("{name}.map"))) {
             for (k, (off, len)) in manifest_chunks(&map).into_iter().enumerate() {
                 if !listed.contains(&k) {
-                    assert_eq!(decode_u32s(&data[off..off + len]).err(), Some(Error::NoCoded), "{name}: chunk {k}");
+                    assert_eq!(decode_u32s(&data[off..off + len]).map(|v| v.len()), Ok(0), "{name}: chunk {k}");
                     others += 1;
                 }
             }
         }
         println!(
             "{name}: {chunks} chunks ({wide} with u32 indices), {indices} indices ({} triangles): \
-             all equal to the OCaml decoder's; {others} other chunks without coded triangles",
+             all equal to the OCaml decoder's; {others} other chunks without triangles",
             indices / 3
         );
     }

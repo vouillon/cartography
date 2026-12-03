@@ -1,40 +1,37 @@
 //! The sections of a map chunk (`osm/render/format/map_chunk.mli`) the
 //! decoder reads, and the checks it relies on.
 //!
-//! A chunk is a [`Container`] with magic `"OSMCHUNK"`, version 1. Sections
+//! A chunk is a [`Container`] with magic `"OSMCHUNK"`, version 2 (version 1,
+//! which also had explicit indices and stencil rings, is refused). Sections
 //! used here:
 //!
 //! ```text
 //! name          type  elements
 //! points        f32   2 per point (only their number is used)
-//! groups        i32   10 per group: cls, bucket, point_first, point_count,
-//!                     index_first, index_count, ring_first, ring_count,
-//!                     feature_first, feature_count
+//! groups        i32   8 per group: cls, bucket, point_first, point_count,
+//!                     index_first, index_count, feature_first, feature_count
 //! feat_point    i32   1 per feature: its first point
 //! tri_topology  u8    the walks of the features (varints)
 //! tri_bits      u8    two bits per triangle
-//! indices       u16/u32 (optional): only its length is checked
-//! ring_first    i32   (optional, with ring_count): only their lengths
 //! ```
 //!
 //! [`Chunk::parse`] makes the checks of `Map_chunk.check` about these
 //! sections, so that a chunk the OCaml reader rejects is rejected here too:
 //! groups sorted by `(cls, bucket)` and unique, non-negative classes, buckets
-//! and counts, point, index, ring and feature ranges contiguous in group
-//! order and covering their sections exactly, `index_count` a multiple of 3,
-//! every feature's points within its group's. It does not look at the
-//! points' values (rings touching break points), nor at `feat_info`,
-//! `feat_id`, or the values of `indices` (the decoded indices are checked
-//! against the number of points as they are written: they are within their
-//! feature's points by construction). The decoder ([`crate::decode`]) also
+//! and counts, point, index and feature ranges contiguous in group order and
+//! covering their sections exactly (indices: the decoded buffer),
+//! `index_count` a multiple of 3, every feature's points within its group's.
+//! It does not look at the points' values, nor at `feat_info` or `feat_id`
+//! (the decoded indices are checked against the number of points as they
+//! are written: they are within their feature's points by construction). The decoder ([`crate::decode`]) also
 //! makes every check `Tri_codec.decode_ints` makes.
 
-use crate::container::{Container, DType, Section};
+use crate::container::{Container, DType};
 use crate::decode::{self, Index};
 use crate::{CHUNK_MAGIC, CHUNK_VERSION, Error, MAX_U16_POINTS};
 
 /// Values per group in the `groups` section.
-pub const GROUP_INTS: usize = 10;
+pub const GROUP_INTS: usize = 8;
 
 /// At most this many indices (`2^30 - 1`): the decoder's stack packs an
 /// index position and two bits in a `u32`.
@@ -56,10 +53,6 @@ pub struct Group {
     pub index_first: i64,
     /// Indices (3 per triangle).
     pub index_count: i64,
-    /// First ring.
-    pub ring_first: i64,
-    /// Rings.
-    pub ring_count: i64,
     /// First feature.
     pub feature_first: i64,
     /// Features.
@@ -83,14 +76,6 @@ fn i32_at(b: &[u8], i: usize) -> i64 {
     i32::from_le_bytes(a) as i64
 }
 
-fn optional<'a>(c: &Container<'a>, name: &[u8], dtype: DType) -> Result<Option<Section<'a>>, Error> {
-    match c.find(name) {
-        None => Ok(None),
-        Some(s) if s.dtype == dtype => Ok(Some(s)),
-        Some(_) => Err(Error::Container),
-    }
-}
-
 impl<'a> Chunk<'a> {
     /// Checks a chunk (the whole container) and finds its coded triangles.
     /// [`Error::NoCoded`] if it has none.
@@ -107,17 +92,6 @@ impl<'a> Chunk<'a> {
         if points.count % 2 != 0 || groups.count % GROUP_INTS != 0 {
             return Err(Error::Container);
         }
-        let indices = match c.find(b"indices") {
-            None => None,
-            Some(s) if s.dtype == DType::U16 || s.dtype == DType::U32 => Some(s),
-            Some(_) => return Err(Error::Container),
-        };
-        let ring_first = optional(&c, b"ring_first", DType::I32)?;
-        let ring_count = optional(&c, b"ring_count", DType::I32)?;
-        let nr = ring_first.map_or(0, |s| s.count);
-        if ring_count.map_or(0, |s| s.count) != nr {
-            return Err(Error::Container);
-        }
         let mut chunk = Chunk {
             points: points.count / 2,
             groups: groups.bytes,
@@ -126,25 +100,19 @@ impl<'a> Chunk<'a> {
             bits,
             index_count: 0,
         };
-        chunk.check(indices, nr as i64)?;
+        chunk.check()?;
         Ok(chunk)
     }
 
     /// Checks the groups and the features (`Map_chunk.check`'s rules, see the
     /// module doc); sets `index_count`.
-    fn check(&mut self, indices: Option<Section<'a>>, nr: i64) -> Result<(), Error> {
+    fn check(&mut self) -> Result<(), Error> {
         let np = self.points as i64;
         let nf = self.feature_count() as i64;
         let total: i64 = (0..self.group_count()).map(|k| self.group(k).index_count.max(0)).sum();
-        if let Some(s) = indices {
-            if s.count % 3 != 0 || (s.dtype == DType::U16 && self.points > MAX_U16_POINTS) {
-                return Err(Error::Container);
-            }
-        }
-        // The groups' index ranges are into the indices section when there is
-        // one, else into the decoded buffer.
-        let ni = indices.map_or(total, |s| s.count as i64);
-        let (mut p, mut i, mut r, mut f) = (0i64, 0i64, 0i64, 0i64);
+        // The groups' index ranges are into the decoded buffer.
+        let ni = total;
+        let (mut p, mut i, mut f) = (0i64, 0i64, 0i64);
         for k in 0..self.group_count() {
             let g = self.group(k);
             if k > 0 {
@@ -156,17 +124,16 @@ impl<'a> Chunk<'a> {
             if g.cls < 0 || g.bucket < 0 {
                 return Err(Error::Groups);
             }
-            if g.point_first != p || g.index_first != i || g.ring_first != r || g.feature_first != f {
+            if g.point_first != p || g.index_first != i || g.feature_first != f {
                 return Err(Error::Groups);
             }
-            if g.point_count < 0 || g.index_count < 0 || g.ring_count < 0 || g.feature_count < 0 {
+            if g.point_count < 0 || g.index_count < 0 || g.feature_count < 0 {
                 return Err(Error::Groups);
             }
             p += g.point_count;
             i += g.index_count;
-            r += g.ring_count;
             f += g.feature_count;
-            if p > np || i > ni || r > nr || f > nf || g.index_count % 3 != 0 {
+            if p > np || i > ni || f > nf || g.index_count % 3 != 0 {
                 return Err(Error::Groups);
             }
             let gend = g.point_first + g.point_count;
@@ -178,7 +145,7 @@ impl<'a> Chunk<'a> {
                 }
             }
         }
-        if p != np || i != ni || r != nr || f != nf {
+        if p != np || i != ni || f != nf {
             return Err(Error::Groups);
         }
         if total > MAX_INDICES as i64 {
@@ -209,10 +176,8 @@ impl<'a> Chunk<'a> {
             point_count: v(3),
             index_first: v(4),
             index_count: v(5),
-            ring_first: v(6),
-            ring_count: v(7),
-            feature_first: v(8),
-            feature_count: v(9),
+            feature_first: v(6),
+            feature_count: v(7),
         }
     }
 
