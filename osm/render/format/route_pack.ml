@@ -7,7 +7,8 @@ type t = {
   frame : Map_pack.frame;
   profiles : string array;
   graph : string;
-  cch : string;
+  groups : int array;
+  cchs : string array;
   arc_edge : int32s;
   shape_first : int32s;
   shape_xy : float32s;
@@ -15,26 +16,34 @@ type t = {
 }
 
 let magic = "OSMROUTE"
-let version = 1
+let version = 3
+
+let older =
+  "an older routing pack (format 1: one topology for every profile; 2: its cells); rebuild it with osmq \
+   routing-pack (format 3: one topology per profile group)"
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
 let to_bytes t =
   let names = String.concat "" (Array.to_list (Array.map (fun s -> s ^ "\n") t.profiles)) in
   Container.to_bytes ~magic ~version
-    [
-      ("frame", F64 (Array1.of_array float64 c_layout (Map_pack.frame_floats t.frame)));
+    ([
+      ("frame", Container.F64 (Array1.of_array float64 c_layout (Map_pack.frame_floats t.frame)));
       ("profiles", Bytes names);
       ("graph", Bytes t.graph);
-      ("cch", Bytes t.cch);
-      ("arc_edge", U32 t.arc_edge);
+      ("groups", U32 (Array1.of_array int32 c_layout (Array.map Int32.of_int t.groups)));
+    ]
+    @ List.mapi (fun g c -> (Printf.sprintf "cch:%d" g, Container.Bytes c)) (Array.to_list t.cchs)
+    @ [
+      ("arc_edge", Container.U32 t.arc_edge);
       ("shape_first", U32 t.shape_first);
       ("shape_xy", F32 t.shape_xy);
       ("snap_seg", U32 t.snap_seg);
-    ]
+    ])
 
 type header = {
   h_frame : Map_pack.frame;
   h_profiles : string array;
+  h_groups : int array;
   h_bytes : int;
   h_arcs : int;
   h_edges : int;
@@ -48,21 +57,41 @@ let count c name dtype =
   | Some e when e.dtype <> dtype -> fail "section %s: element type %s" name (Container.dtype_name e.dtype)
   | Some e -> e.count
 
+let profiles_of c =
+  match String.split_on_char '\n' (Container.bytes c "profiles") with
+  | [] -> [||]
+  | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
+
+let groups_of c profiles =
+  let n = Array.length profiles in
+  let a = Container.u32s c "groups" in
+  if Array1.dim a <> n + 1 then fail "groups: %d values for %d metrics" (Array1.dim a) (n + 1);
+  let g = Array.init (n + 1) (fun i -> Container.to_u32 a.{i}) in
+  let ng = Array.fold_left max (-1) (Array.sub g 0 n) + 1 in
+  for i = 0 to ng - 1 do
+    if not (Array.exists (( = ) i) (Array.sub g 0 n)) then fail "groups: group %d has no profile" i
+  done;
+  if g.(n) >= max ng 1 then fail "groups: the length metric in no group";
+  g
+
+let group_count groups = Array.fold_left max (-1) (Array.sub groups 0 (Array.length groups - 1)) + 1
+
 let read_header (src : Container.source) =
-  let c = Container.read ~magic ~version src in
+  let c = Container.read ~older ~magic ~version src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
-  let profiles =
-    match String.split_on_char '\n' (Container.bytes c "profiles") with
-    | [] -> [||]
-    | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
-  in
-  List.iter (fun (n, d) -> ignore (count c n d)) [ ("graph", Container.U8); ("cch", U8) ];
+  let profiles = profiles_of c in
+  let groups = groups_of c profiles in
+  ignore (count c "graph" Container.U8);
+  for g = 0 to group_count groups - 1 do
+    ignore (count c (Printf.sprintf "cch:%d" g) Container.U8)
+  done;
   let edges = count c "shape_first" U32 - 1 and points = count c "shape_xy" F32 in
   if edges < 0 then fail "shape_first: empty";
   if points mod 2 <> 0 then fail "shape_xy: odd length";
   {
     h_frame = frame;
     h_profiles = profiles;
+    h_groups = groups;
     h_bytes = src.length;
     h_arcs = count c "arc_edge" U32;
     h_edges = edges;
@@ -72,13 +101,14 @@ let read_header (src : Container.source) =
 
 let read (src : Container.source) =
   let h = read_header src in
-  let c = Container.read ~magic ~version src in
+  let c = Container.read ~older ~magic ~version src in
   let t =
     {
       frame = h.h_frame;
       profiles = h.h_profiles;
       graph = Container.bytes c "graph";
-      cch = Container.bytes c "cch";
+      groups = h.h_groups;
+      cchs = Array.init (group_count h.h_groups) (fun g -> Container.bytes c (Printf.sprintf "cch:%d" g));
       arc_edge = Container.u32s c "arc_edge";
       shape_first = Container.u32s c "shape_first";
       shape_xy = Container.f32s c "shape_xy";
@@ -96,22 +126,54 @@ let read (src : Container.source) =
   done;
   t
 
-(* ---- Version 2: cells ---- *)
+let parse_groups spec profiles =
+  let n = Array.length profiles in
+  let groups = Array.make (n + 1) (-1) in
+  let parts = List.filter (( <> ) "") (String.split_on_char ';' spec) in
+  List.iteri
+    (fun g names ->
+      List.iter
+        (fun name ->
+          let k =
+            if name = "length" then n
+            else
+              match Array.find_index (( = ) name) profiles with
+              | Some k -> k
+              | None -> failwith (Printf.sprintf "--groups: no profile %s" name)
+          in
+          if groups.(k) >= 0 then failwith (Printf.sprintf "--groups: %s twice" name);
+          groups.(k) <- g)
+        (String.split_on_char ',' names))
+    parts;
+  if groups.(n) < 0 then groups.(n) <- max 0 (List.length parts - 1);
+  Array.iteri (fun k g -> if k < n && g < 0 then failwith (Printf.sprintf "--groups: profile %s in no group" profiles.(k))) groups;
+  List.iteri
+    (fun g _ -> if not (Array.exists (( = ) g) (Array.sub groups 0 n)) then failwith "--groups: a group without a profile")
+    parts;
+  groups
+
+(* ---- The pack in cells ---- *)
 
 let cells_magic = "OSMRCMAN"
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
-  c_ranks : int;
+  c_metric_group : int array;
+  c_groups : int;
+  c_group_t_part : int array;
+  c_group_first_cell : int array;
+  c_group_cells : int array;
   c_cells : int;
-  c_t_nodes : int;
-  c_t_arcs : int;
   c_edges : int;
   c_points : int;
   c_max_edge_points : int;
   c_hybrid : bool;
   c_offsets : float array;
+  c_part_chunk : int array;
+  c_part_geom : int array array;
+  c_geom_chunk : int array;
+  c_defaults_chunk : int array;
   c_bbox : float array;
   c_mask : int array;
   c_cell_nodes : int array;
@@ -120,41 +182,64 @@ type cells_manifest = {
 }
 
 let read_cells_manifest (src : Container.source) =
-  let c = Container.read ~magic:cells_magic ~version:2 src in
+  let c = Container.read ~older ~magic:cells_magic ~version:3 src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
-  let profiles =
-    match String.split_on_char '\n' (Container.bytes c "profiles") with
-    | [] -> [||]
-    | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
-  in
-  let sizes = Container.u32s c "sizes" in
-  if Bigarray.Array1.dim sizes < 16 then fail "sizes: too short";
-  let size i = Container.to_u32 sizes.{i} in
-  let m = size 1 in
+  let profiles = profiles_of c in
   let get_u32 name n =
     let a = Container.u32s c name in
-    if Bigarray.Array1.dim a <> n then fail "section %s: %d elements, expected %d" name (Bigarray.Array1.dim a) n;
-    Array.init n (fun i -> Container.to_u32 a.{i})
+    if n >= 0 && Array1.dim a <> n then fail "section %s: %d elements, expected %d" name (Array1.dim a) n;
+    Array.init (Array1.dim a) (fun i -> Container.to_u32 a.{i})
   in
+  let sizes = get_u32 "sizes" 16 in
+  let ng = sizes.(6) and m = sizes.(7) and nq = sizes.(8) and nc = sizes.(9) in
+  let metrics = Array.length profiles + 1 in
+  if sizes.(3) <> metrics then fail "sizes: metric count";
+  let metric_group = get_u32 "metric_group" metrics in
+  let group = get_u32 "group" (6 * ng) in
+  let np = ng + m in
+  let part_chunk = get_u32 "part_chunk" np in
+  let pg_first = get_u32 "part_geom_first" (np + 1) and pg = get_u32 "part_geom" (-1) in
+  if pg_first.(np) <> Array.length pg then fail "part_geom_first: does not span part_geom";
+  let part_geom =
+    Array.init np (fun p ->
+        if pg_first.(p) > pg_first.(p + 1) then fail "part_geom_first: decreasing";
+        Array.sub pg pg_first.(p) (pg_first.(p + 1) - pg_first.(p)))
+  in
+  let geom_chunk = get_u32 "geom_chunk" nq in
   let offsets = Container.f64s c "chunk_offset" in
-  let chunks = m + 1 + if size 8 = 1 then Array.length profiles + 1 else 0 in
-  if Bigarray.Array1.dim offsets <> chunks + 1 then fail "chunk_offset: wrong length";
+  if Array1.dim offsets <> nc + 1 then fail "chunk_offset: wrong length";
+  let check_chunk name x = if x < 0 || x >= nc then fail "%s: no chunk %d" name x in
+  Array.iter (check_chunk "part_chunk") part_chunk;
+  Array.iter (check_chunk "geom_chunk") geom_chunk;
+  Array.iter (Array.iter (fun q -> if q >= nq then fail "part_geom: no geometry chunk %d" q)) part_geom;
+  let defaults =
+    (* 0xFFFFFFFF: none (read as an int32, which fits on every platform). *)
+    let a = Container.u32s c "defaults_chunk" in
+    if Array1.dim a <> metrics then fail "section defaults_chunk: %d elements, expected %d" (Array1.dim a) metrics;
+    Array.init metrics (fun i -> if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
+  in
+  Array.iter (fun x -> if x >= 0 then check_chunk "defaults_chunk" x) defaults;
   let bbox = Container.f32s c "cell_bbox" in
-  if Bigarray.Array1.dim bbox <> 4 * m then fail "cell_bbox: wrong length";
+  if Array1.dim bbox <> 4 * m then fail "cell_bbox: wrong length";
   let stats = get_u32 "cell_stats" (4 * m) in
-  if size 7 <> Array.length profiles + 1 then fail "sizes: metric count";
   {
     c_frame = frame;
     c_profiles = profiles;
-    c_ranks = size 0;
+    c_metric_group = metric_group;
+    c_groups = ng;
+    c_group_t_part = Array.init ng (fun g -> group.((6 * g) + 5));
+    c_group_first_cell = Array.init ng (fun g -> group.((6 * g) + 3));
+    c_group_cells = Array.init ng (fun g -> group.((6 * g) + 4));
     c_cells = m;
-    c_t_nodes = size 2;
-    c_t_arcs = size 3;
-    c_edges = size 4;
-    c_points = size 5;
-    c_max_edge_points = size 9;
-    c_hybrid = size 8 = 1;
-    c_offsets = Array.init (chunks + 1) (fun i -> offsets.{i});
+    c_edges = sizes.(0);
+    c_points = sizes.(1);
+    c_max_edge_points = sizes.(5);
+    c_hybrid = sizes.(4) = 1;
+    c_offsets = Array.init (nc + 1) (fun i -> offsets.{i});
+    c_part_chunk = part_chunk;
+    c_part_geom = part_geom;
+    c_geom_chunk = geom_chunk;
+    c_defaults_chunk = defaults;
     c_bbox = Array.init (4 * m) (fun i -> bbox.{i});
     c_mask = get_u32 "cell_mask" m;
     c_cell_nodes = Array.init m (fun i -> stats.(4 * i));
@@ -162,17 +247,35 @@ let read_cells_manifest (src : Container.source) =
     c_bytes = src.length;
   }
 
-let chunk_range m part =
-  let b = m.c_offsets.(part) and e = m.c_offsets.(part + 1) in
+let chunk_count m = Array.length m.c_offsets - 1
+
+let chunk_range m chunk =
+  let b = m.c_offsets.(chunk) and e = m.c_offsets.(chunk + 1) in
   (int_of_float b, int_of_float (e -. b))
 
-let defaults_part m k =
-  let p = m.c_cells + 1 + k in
-  if m.c_hybrid && p < Array.length m.c_offsets - 1 then Some p else None
+let t_part m g = m.c_group_t_part.(g)
 
-let cells_in_box m x0 y0 x1 y1 =
+let cell_group m c =
+  let g = ref 0 in
+  for i = 0 to m.c_groups - 1 do
+    if m.c_group_first_cell.(i) <= c then g := i
+  done;
+  !g
+
+let cell_part m c =
+  let g = cell_group m c in
+  m.c_group_t_part.(g) + 1 + c - m.c_group_first_cell.(g)
+
+let part_chunks m p =
+  Array.to_list (Array.map (fun q -> m.c_geom_chunk.(q)) m.c_part_geom.(p)) @ [ m.c_part_chunk.(p) ]
+
+let defaults_chunk m k =
+  let c = m.c_defaults_chunk.(k) in
+  if m.c_hybrid && c >= 0 then Some c else None
+
+let cells_in_box m g x0 y0 x1 y1 =
   List.filter
     (fun c ->
       let b i = m.c_bbox.((4 * c) + i) in
       b 0 <= b 2 && b 0 <= x1 && b 2 >= x0 && b 1 <= y1 && b 3 >= y0)
-    (List.init m.c_cells Fun.id)
+    (List.init m.c_group_cells.(g) (fun i -> m.c_group_first_cell.(g) + i))

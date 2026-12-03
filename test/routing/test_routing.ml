@@ -334,7 +334,11 @@ let check_routing_pack ~name ~vertices ~edges =
       { origin_x = Float.round x0; origin_y = Float.round y0; min_x = 0.; min_y = 0.; max_x = float (mx !lons - mn !lons);
         max_y = 1.; units_per_metre = 1. }
   in
-  let pack, stats = Routing_pack.build ~frame ~cch:(fun g -> "cch of " ^ string_of_int (String.length g)) ~vertices ~edges in
+  let pack, stats =
+    Routing_pack.build ~frame ~groups:"car;bicycle,foot,length"
+      ~cch:(fun g ~open_ -> Printf.sprintf "cch of %d for %s" (String.length g) (String.concat "," open_))
+      ~vertices ~edges
+  in
   let back = Route_pack.read (Map_format.Container.source_of_string (Bytes.to_string (Route_pack.to_bytes pack))) in
   let fail fmt = Printf.ksprintf (fun s -> Error (name ^ ": routing pack: " ^ s)) fmt in
   let g = Graph_file.build ~vertices ~edges in
@@ -349,7 +353,8 @@ let check_routing_pack ~name ~vertices ~edges =
   let rows = Dynarray.to_array rows in
   try
     if back.frame <> frame || back.profiles <> [| "car"; "bicycle"; "foot" |] || back.graph <> pack.graph
-       || back.cch <> pack.cch
+       || back.cchs <> pack.cchs || back.groups <> [| 0; 1; 1; 1 |]
+       || pack.cchs.(1) <> Printf.sprintf "cch of %d for bicycle,foot" (String.length pack.graph)
     then raise (Failure "header or nested files differ after the round trip");
     if ne <> Array.length g.edge_rows || ne <> stats.edges then raise (Failure "edge count");
     (* Arcs: their edge's row has the same ends, in the arc's direction. *)
@@ -580,12 +585,47 @@ let unit name f =
       f ();
       true)
 
+module Astring_like = struct
+  let contains s sub =
+    let n = String.length sub in
+    let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
+    go 0
+end
+
+(* Profile group specs, and packs of an older format refused with a clear message. *)
+let group_tests () =
+  let profiles = [| "car"; "bicycle"; "foot" |] in
+  let ok spec expected =
+    let g = Route_pack.parse_groups spec profiles in
+    if g <> expected then failwith (Printf.sprintf "groups %s: unexpected result" spec)
+  in
+  ok "car;bicycle,foot,length" [| 0; 1; 1; 1 |];
+  ok "car;bicycle;foot,length" [| 0; 1; 2; 2 |];
+  ok "car;bicycle,foot" [| 0; 1; 1; 1 |];
+  ok "car,bicycle,foot,length" [| 0; 0; 0; 0 |];
+  ok "length,car;bicycle,foot" [| 0; 1; 1; 0 |];
+  List.iter
+    (fun spec ->
+      match Route_pack.parse_groups spec profiles with
+      | _ -> failwith (Printf.sprintf "groups %s: accepted" spec)
+      | exception Failure _ -> ())
+    [ "car;bicycle"; "car;car,bicycle,foot"; "car;length;bicycle,foot"; "car;bike,foot" ];
+  let old version magic read =
+    let b = Bytes.to_string (Map_format.Container.to_bytes ~magic ~version []) in
+    match read (Map_format.Container.source_of_string b) with
+    | _ -> failwith "an older pack accepted"
+    | exception Map_format.Container.Format_error msg ->
+        if not (Astring_like.contains msg "rebuild") then failwith ("older pack: unclear message: " ^ msg)
+  in
+  old 1 Route_pack.magic (fun s -> ignore (Route_pack.read_header s));
+  old 2 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s))
+
 let () =
   let files = List.tl (Array.to_list Sys.argv) in
   let code =
     QCheck_base_runner.run_tests ~verbose:false
       (maxspeed_test :: profile_test :: unit "hand-checked details" detail_tests
-       :: random_test :: List.map case_test cases)
+       :: unit "profile groups and older packs" group_tests :: random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;
   List.iter check_file files

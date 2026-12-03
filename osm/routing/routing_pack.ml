@@ -18,9 +18,16 @@ let hilbert_order xs ys =
 
 let u32s a = Array1.of_array int32 c_layout (Array.map Int32.of_int a)
 
-let build ~frame ~cch ~vertices ~edges =
+let build ~frame ~groups ~cch ~vertices ~edges =
   let g = Graph_file.build ~vertices ~edges in
   let graph = Bytes.unsafe_to_string (Graph_file.to_bytes g) in
+  let profiles = Array.of_list (List.map fst g.metrics) in
+  let groups = Route_pack.parse_groups groups profiles in
+  let ng = Array.fold_left max (-1) (Array.sub groups 0 (Array.length profiles)) + 1 in
+  let cchs =
+    Array.init ng (fun gi ->
+        cch graph ~open_:(List.filteri (fun k _ -> groups.(k) = gi) (Array.to_list profiles)))
+  in
   (* The shapes of the kept rows, projected. *)
   let kept = Hashtbl.create (Array.length g.edge_rows) in
   Array.iter (fun r -> Hashtbl.replace kept r ()) g.edge_rows;
@@ -61,9 +68,10 @@ let build ~frame ~cch ~vertices ~edges =
   let pack : Route_pack.t =
     {
       frame;
-      profiles = Array.of_list (List.map fst g.metrics);
+      profiles;
       graph;
-      cch = cch graph;
+      groups;
+      cchs;
       arc_edge = u32s g.arc_edge;
       shape_first = u32s first;
       shape_xy;

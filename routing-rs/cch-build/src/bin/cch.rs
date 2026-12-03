@@ -1,14 +1,21 @@
 //! `cch`: build a CCH from a graph file, and check it against Dijkstra.
 //!
 //! ```text
-//! cch build GRAPH OUT.cch [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K]
+//! cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K]
 //!           [--reduce 0|1] [--balance B] [--init F] [--threads T] [--fraction F]
 //!     order (FlowCutter on the reduced graph by default; --legacy 1: the M7
-//!     inertial flow) + contract, write the topology, print stats
+//!     inertial flow) + contract, write the topology, print stats; with
+//!     --open, the topology of the arcs open to one of those profiles (a
+//!     profile group), on the vertices of those arcs only
 //! cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]
 //!     customisation timings (T > 1: parallel over separator subtrees)
-//! cch filter GRAPH PROFILE OUT.graph
-//!     the subgraph of the edges open to a profile (per-profile topologies)
+//! cch filter GRAPH P1,P2 OUT.graph
+//!     the subgraph of the arcs open to some of these profiles, on their vertices
+//! cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T] ...
+//!     a routing pack (format 1 or 3) rewritten in format 3 with one topology
+//!     per profile group: SPEC is `;`-separated groups of `,`-separated
+//!     profiles, `length` naming the group of the length metric (default
+//!     `car;bicycle,foot,length`)
 //! cch cells PACK.routing OUT [--max N] [--hybrid 0|1]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices
 //! cch cell-curve PACK.routing --max N1,N2,...
@@ -30,11 +37,11 @@
 //!     metric, snap, route (queries, unpacking, polyline)
 //! ```
 
-use cch_build::cch::{Cch, Graph, INF, Metric, Query};
+use cch_build::cch::{Cch, Graph, INF, INVALID, Metric, Query};
 use cch_build::dijkstra::Dijkstra;
 use cch_build::rng::Rng;
 use cch_build::stats::cch_stats;
-use cch_build::{Cutter, OrderConfig, build};
+use cch_build::{Cutter, OrderConfig};
 use std::borrow::Cow;
 use std::process::exit;
 use std::time::{Duration, Instant};
@@ -45,7 +52,7 @@ fn die(msg: &str) -> ! {
 }
 
 fn usage() -> ! {
-    die("usage: cch build GRAPH OUT.cch [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH PROFILE OUT.graph\n       cch cells PACK OUT [--max N] [--hybrid 0|1]\n       cch cell-curve PACK --max N1,N2\n       cch bench-cells OUT [--runs R] [--queries N]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
+    die("usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--hybrid 0|1]\n       cch cell-curve PACK --max N1,N2\n       cch bench-cells OUT [--runs R] [--queries N]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -109,7 +116,12 @@ fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
     let g = load_graph(&bytes, graph_path);
     println!("graph {graph_path}: {} nodes, {} edges", g.node_count(), g.edge_count());
     println!("config: {cfg:?}");
-    let (cch, t) = build(&g, &cfg);
+    let open: Vec<&str> = o.iter().rev().find(|(k, _)| k == "open").map_or_else(Vec::new, |(_, v)| v.split(',').collect());
+    let (cch, t) = cch_build::group::build_group(&g, &open, &cfg).unwrap_or_else(|e| die(&e));
+    if !open.is_empty() {
+        let arcs = cch.edge_dir.iter().filter(|&&d| d != cch_build::cch::topology::DIR_NONE).count();
+        println!("group {}: {} of {} vertices, {arcs} of {} arcs (self-loops not counted)", open.join(","), cch.node_count(), g.node_count(), g.edge_count());
+    }
     println!("time symmetrise       {}", ms(t.symmetrize));
     println!("time order            {}", ms(t.order));
     println!("time contract         {}", ms(t.contract));
@@ -152,37 +164,20 @@ fn cmd_custom(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
     println!("load average after: {}", loadavg());
 }
 
-/// The subgraph of the edges open to one profile (same nodes, all
-/// attributes): the input of a per-profile topology.
-fn cmd_filter(graph_path: &str, profile: &str, out: &str) {
+/// The subgraph of the arcs open to some profile of a group (comma
+/// separated), on the vertices of those arcs, all attributes kept.
+fn cmd_filter(graph_path: &str, profiles: &str, out: &str) {
     let bytes = read(graph_path);
     let g = load_graph(&bytes, graph_path);
-    let w = g.attr(profile).unwrap_or_else(|| die(&format!("no edge attribute {profile}")));
-    let tails = g.tails();
-    let keep: Vec<usize> = (0..g.edge_count()).filter(|&e| w[e] != INF).collect();
-    let edges: Vec<(u32, u32)> = keep.iter().map(|&e| (tails[e], g.head[e])).collect();
-    let (mut f, ids) = Graph::from_edges(g.node_count(), &edges, g.lon.to_vec(), g.lat.to_vec()).unwrap();
-    for (name, a) in &g.attrs {
-        let mut v = vec![0u32; keep.len()];
-        for (i, &e) in keep.iter().enumerate() {
-            v[ids[i] as usize] = a[e];
-        }
-        f.set_attr(name, v).unwrap();
-    }
+    let names: Vec<&str> = profiles.split(',').collect();
+    let keep = cch_build::group::open_arcs(&g, &names).unwrap_or_else(|e| die(&e));
+    let (f, vertex, arc) = cch_build::group::subgraph(&g, &keep);
     let b = f.to_bytes();
     std::fs::write(out, &b).unwrap_or_else(|e| die(&format!("{out}: {e}")));
-    let used = {
-        let mut u = vec![false; g.node_count()];
-        for &(a, b) in &edges {
-            u[a as usize] = true;
-            u[b as usize] = true;
-        }
-        u.iter().filter(|&&x| x).count()
-    };
-    println!("wrote {out}: {} of {} edges open to {profile}, {used} nodes with an edge", keep.len(), g.edge_count());
+    println!("wrote {out}: {} of {} arcs open to {profiles}, {} of {} vertices", arc.len(), g.edge_count(), vertex.len(), g.node_count());
 }
 
-/// Cuts a version-1 routing pack into cells: writes OUT.rcells (manifest)
+/// Cuts a routing pack into cells (format 3): writes OUT.rcells (manifest)
 /// and OUT.rchunks; `--max N` (cell size, vertices), `--hybrid 0|1`.
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     let max: u32 = num(o, "max", 20_000);
@@ -196,7 +191,76 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     std::fs::write(&m, &cp.manifest).unwrap_or_else(|e| die(&format!("{m}: {e}")));
     std::fs::write(&c, &cp.chunks).unwrap_or_else(|e| die(&format!("{c}: {e}")));
     println!("cut in {}; wrote {m} ({} bytes) and {c} ({} bytes)", ms(dt), cp.manifest.len(), cp.chunks.len());
-    print_cell_stats(&cp.stats, pack.cch.node_count());
+    print_cell_stats(&cp.stats);
+}
+
+/// Parses a profile group spec: groups separated by `;`, profiles by `,`;
+/// `length` names the group of the length metric (default: the last one).
+/// Returns the group of each metric (profiles in pack order, then length).
+fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
+    let mut groups = vec![u32::MAX; profiles.len() + 1];
+    let parts: Vec<&str> = spec.split(';').filter(|g| !g.is_empty()).collect();
+    for (g, names) in parts.iter().enumerate() {
+        for name in names.split(',') {
+            let k = if name == "length" { profiles.len() } else { profiles.iter().position(|p| *p == name).unwrap_or_else(|| die(&format!("--groups: no profile {name}"))) };
+            if groups[k] != u32::MAX {
+                die(&format!("--groups: {name} twice"));
+            }
+            groups[k] = g as u32;
+        }
+    }
+    if groups[profiles.len()] == u32::MAX {
+        groups[profiles.len()] = parts.len().saturating_sub(1) as u32;
+    }
+    if let Some(k) = groups[..profiles.len()].iter().position(|&g| g == u32::MAX) {
+        die(&format!("--groups: profile {} in no group", profiles[k]));
+    }
+    if (0..parts.len() as u32).any(|g| !groups[..profiles.len()].contains(&g)) {
+        die("--groups: a group without a profile");
+    }
+    groups
+}
+
+/// Rewrites a routing pack of format 1 or 3 into format 3 with the profile
+/// groups `--groups SPEC` (default `car;bicycle,foot,length`), one topology
+/// built per group (`--threads T` and the other build options).
+fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
+    use cch_build::cch::flat::Container;
+    use cch_build::cch::pack::{MAGIC, Parts};
+    let bytes = read(old);
+    let c = Container::parse(&bytes, MAGIC, 1)
+        .or_else(|_| Container::parse(&bytes, MAGIC, 3))
+        .unwrap_or_else(|e| die(&format!("{old}: {e}")));
+    let frame = c.f64s("frame", Some(8)).unwrap_or_else(|e| die(&format!("{old}: {e}")));
+    let names = std::str::from_utf8(c.u8s("profiles", None).unwrap()).unwrap().to_string();
+    let profiles: Vec<&str> = names.strip_suffix('\n').map_or_else(Vec::new, |b| b.split('\n').collect());
+    let graph_bytes = c.u8s("graph", None).unwrap_or_else(|e| die(&format!("{old}: {e}")));
+    let g = load_graph(graph_bytes, old);
+    let spec = o.iter().rev().find(|(k, _)| k == "groups").map_or("car;bicycle,foot,length", |(_, v)| v.as_str());
+    let groups = parse_groups(spec, &profiles);
+    let cfg = order_config(o);
+    let ng = groups[..profiles.len()].iter().max().map_or(0, |&g| g as usize + 1);
+    let mut cchs = Vec::new();
+    for gi in 0..ng {
+        let names: Vec<&str> = (0..profiles.len()).filter(|&k| groups[k] == gi as u32).map(|k| profiles[k]).collect();
+        let t = Instant::now();
+        let (cch, _) = cch_build::group::build_group(&g, if ng == 1 { &[] } else { &names }, &cfg).unwrap_or_else(|e| die(&e));
+        let b = cch.to_bytes();
+        println!("group {gi} ({}): {} vertices, {} arcs, topology {} bytes, built in {}", names.join(","), cch.node_count(), cch.arc_count(), b.len(), ms(t.elapsed()));
+        cchs.push(b);
+    }
+    let cch_refs: Vec<&[u8]> = cchs.iter().map(|b| b.as_slice()).collect();
+    let mut fr = [0.0; 8];
+    fr.copy_from_slice(&frame);
+    let arc_edge = c.u32s("arc_edge", None).unwrap();
+    let shape_first = c.u32s("shape_first", None).unwrap();
+    let shape_xy = c.f32s("shape_xy", None).unwrap();
+    let snap_seg = c.u32s("snap_seg", None).unwrap();
+    let parts = Parts { frame: fr, profiles: &profiles, graph: graph_bytes, groups: &groups, cchs: &cch_refs, arc_edge: &arc_edge, shape_first: &shape_first, shape_xy: &shape_xy, snap_seg: &snap_seg };
+    let b = parts.to_bytes();
+    cch_build::cch::pack::Pack::from_bytes(&b).unwrap_or_else(|e| die(&format!("the new pack does not load: {e}")));
+    std::fs::write(out, &b).unwrap_or_else(|e| die(&format!("{out}: {e}")));
+    println!("wrote {out}: {} bytes, groups {spec}", b.len());
 }
 
 fn gzip_len(b: &[u8]) -> usize {
@@ -215,24 +279,33 @@ fn gzip_len(b: &[u8]) -> usize {
     out.stdout.len()
 }
 
-fn print_cell_stats(s: &cch_build::cells::CellStats, n: usize) {
-    let mut v: Vec<[usize; 5]> = s.per_cell.clone();
-    let med = |v: &mut Vec<[usize; 5]>, i: usize| -> (usize, usize, usize) {
-        v.sort_by_key(|x| x[i]);
-        if v.is_empty() { (0, 0, 0) } else { (v[0][i], v[v.len() / 2][i], v[v.len() - 1][i]) }
-    };
-    let (n0, n1, n2) = med(&mut v, 0);
-    let (b0, b1, b2) = med(&mut v, 1);
-    let (y0, y1, y2) = med(&mut v, 3);
-    let (p0, p1, p2) = med(&mut v, 4);
-    let total: usize = v.iter().map(|x| x[3]).sum();
-    println!("cells {}; T {} vertices ({:.2}% of {n}), {} arcs, {} bytes; hybrid defaults {} bytes (all metrics)", s.cells, s.t_nodes, 100.0 * s.t_nodes as f64 / n.max(1) as f64, s.t_arcs, s.t_bytes, s.ext_bytes);
-    println!("cell vertices min/median/max {n0}/{n1}/{n2}; boundary {b0}/{b1}/{b2} (total {}); boundary pairs {p0}/{p1}/{p2}", v.iter().map(|x| x[1]).sum::<usize>());
-    println!("cell bytes min/median/max {y0}/{y1}/{y2}, total {total}; manifest {} bytes", s.manifest_bytes);
+fn print_cell_stats(s: &cch_build::cells::CellStats) {
+    for (g, gs) in s.groups.iter().enumerate() {
+        let mut v: Vec<[usize; 6]> = gs.per_cell.clone();
+        let med = |v: &mut Vec<[usize; 6]>, i: usize| -> (usize, usize, usize) {
+            v.sort_by_key(|x| x[i]);
+            if v.is_empty() { (0, 0, 0) } else { (v[0][i], v[v.len() / 2][i], v[v.len() - 1][i]) }
+        };
+        let (n0, n1, n2) = med(&mut v, 0);
+        let (b0, b1, b2) = med(&mut v, 1);
+        let (y0, y1, y2) = med(&mut v, 3);
+        let (p0, p1, p2) = med(&mut v, 4);
+        let (q0, q1, q2) = med(&mut v, 5);
+        let total: usize = v.iter().map(|x| x[3]).sum();
+        let n = gs.nodes;
+        println!(
+            "group {g} ({}): {n} vertices, {} cells; T {} vertices ({:.2}%), {} arcs, {} bytes (+ geometry {} bytes); hybrid defaults {} bytes",
+            gs.metrics.join(","), gs.cells, gs.t_nodes, 100.0 * gs.t_nodes as f64 / n.max(1) as f64, gs.t_arcs, gs.t_bytes, gs.t_geom_bytes, gs.ext_bytes
+        );
+        println!("  cell vertices min/median/max {n0}/{n1}/{n2}; boundary {b0}/{b1}/{b2} (total {}); boundary pairs {p0}/{p1}/{p2}", v.iter().map(|x| x[1]).sum::<usize>());
+        println!("  cell bytes min/median/max {y0}/{y1}/{y2}, total {total}; with its geometry chunks {q0}/{q1}/{q2}");
+    }
+    println!("geometry: {} chunks, {} bytes; manifest {} bytes", s.geoms, s.geom_bytes, s.manifest_bytes);
 }
 
 /// The cut-size curve: for each `--max` (comma-separated), the figures of
-/// the cut and gzip sizes (T, median and largest cell, all).
+/// the cut and gzip sizes (per group: T, median and largest cell, with
+/// their geometry; all).
 fn cmd_cell_curve(pack_path: &str, o: &[(String, String)]) {
     let maxes: Vec<u32> = o.iter().filter(|(k, _)| k == "max").flat_map(|(_, v)| v.split(',').map(|x| x.parse().unwrap_or_else(|_| die("bad --max"))).collect::<Vec<u32>>()).collect();
     let bytes = read(pack_path);
@@ -241,19 +314,35 @@ fn cmd_cell_curve(pack_path: &str, o: &[(String, String)]) {
     for max in maxes {
         let cp = cch_build::cells::split(&pack, max, true);
         let mf = cch_build::cch::cells::Manifest::from_bytes(&cp.manifest).unwrap();
-        let chunk = |p: usize| {
-            let (b, e) = mf.range(p);
-            &cp.chunks[b as usize..e as usize]
+        // A part's bytes: its routing chunk and its geometry chunks.
+        let part_bytes = |p: usize| -> Vec<u8> {
+            let mut v = Vec::new();
+            for &q in mf.geoms_of(p) {
+                let (b, e) = mf.range(mf.geom_chunk[q as usize] as usize);
+                v.extend_from_slice(&cp.chunks[b as usize..e as usize]);
+            }
+            let (b, e) = mf.range(mf.part_chunk[p] as usize);
+            v.extend_from_slice(&cp.chunks[b as usize..e as usize]);
+            v
         };
-        let mut sizes: Vec<(usize, usize)> = (1..=mf.cells()).map(|p| (chunk(p).len(), p)).collect();
-        sizes.sort();
-        let (med, big) = (sizes[sizes.len() / 2].1, sizes[sizes.len() - 1].1);
         println!("\n--max {max}");
-        print_cell_stats(&cp.stats, pack.cch.node_count());
-        println!(
-            "gzip: T {} -> {}, median cell {} -> {}, largest cell {} -> {}, all chunks {} -> {}",
-            chunk(0).len(), gzip_len(chunk(0)), chunk(med).len(), gzip_len(chunk(med)), chunk(big).len(), gzip_len(chunk(big)), cp.chunks.len(), gzip_len(&cp.chunks)
-        );
+        print_cell_stats(&cp.stats);
+        for g in 0..mf.groups() {
+            let t = mf.t_part(g);
+            let mut sizes: Vec<(usize, usize)> = (t + 1..t + 1 + mf.group_info(g, cch_build::cch::cells::GROUP_CELLS) as usize).map(|p| (part_bytes(p).len(), p)).collect();
+            sizes.sort();
+            let tb = part_bytes(t);
+            if sizes.is_empty() {
+                println!("gzip group {g}: T + geometry {} -> {}", tb.len(), gzip_len(&tb));
+                continue;
+            }
+            let (med, big) = (part_bytes(sizes[sizes.len() / 2].1), part_bytes(sizes[sizes.len() - 1].1));
+            println!(
+                "gzip group {g} (with geometry): T {} -> {}, median cell {} -> {}, largest cell {} -> {}",
+                tb.len(), gzip_len(&tb), med.len(), gzip_len(&med), big.len(), gzip_len(&big)
+            );
+        }
+        println!("gzip all chunks {} -> {}", cp.chunks.len(), gzip_len(&cp.chunks));
     }
 }
 
@@ -287,72 +376,126 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
         let (b, l) = boxed(&manifest);
         CellRouter::new(b, l).unwrap_or_else(|e| die(&format!("manifest: {e}")))
     };
+    // Loads part `p` and what it needs.
     let load = |r: &mut CellRouter, p: usize| {
-        let (b, e) = r.manifest().range(p);
-        let (buf, l) = boxed(&chunks[b as usize..e as usize]);
-        r.load(p, buf, l).unwrap_or_else(|e| die(&format!("chunk {p}: {e}")));
+        for ch in r.missing(p) {
+            let (b, e) = r.manifest().range(ch as usize);
+            let (buf, l) = boxed(&chunks[b as usize..e as usize]);
+            r.load(ch as usize, buf, l).unwrap_or_else(|e| die(&format!("chunk {ch}: {e}")));
+        }
+    };
+    let cells_of = |r: &CellRouter, g: usize| -> Vec<usize> {
+        let t = r.manifest().t_part(g);
+        (t + 1..t + 1 + r.manifest().group_info(g, cch_build::cch::cells::GROUP_CELLS) as usize).collect()
+    };
+    // By decreasing arcs.
+    let largest = |r: &CellRouter, g: usize| -> Vec<usize> {
+        let mut by = cells_of(r, g);
+        by.sort_by_key(|&p| std::cmp::Reverse(r.manifest().cell_stats[4 * r.manifest().part_cell(p).unwrap() + 2]));
+        by
     };
     if num(o, "three", 0u32) == 1 {
-        // Only the skeleton and the three largest cells (peak RSS of this case).
+        // Only the skeleton of metric 0 and its three largest cells (peak RSS
+        // of this case).
         let mut r = open();
-        load(&mut r, 0);
-        let m = r.manifest().cells();
-        let mut by: Vec<usize> = (0..m).collect();
-        by.sort_by_key(|&c| std::cmp::Reverse(r.manifest().cell_stats[4 * c + 2]));
-        for &c in by.iter().take(3) {
-            load(&mut r, c + 1);
+        let g = r.group_of(0);
+        let tp0 = r.manifest().t_part(g);
+        load(&mut r, tp0);
+        for &p in largest(&r, g).iter().take(3) {
+            load(&mut r, p);
         }
         r.customize(0).unwrap();
         println!("T + 3 largest cells, metric 0 customised: runtime {:.1} MB; peak RSS {} KB (chunks file {} MB held by the tool)", r.bytes() as f64 / 1e6, vm_hwm_kb(), chunks.len() / 1_000_000);
         return;
     }
     let mut r = open();
-    let m = r.manifest().cells();
     let metrics = r.metric_count();
     let names: Vec<String> = r.manifest().profiles.iter().map(|s| s.to_string()).chain(std::iter::once("length_dm".into())).collect();
-    let t0 = Instant::now();
-    load(&mut r, 0);
-    let t_load = t0.elapsed();
-    let t0 = Instant::now();
-    for c in 0..m {
-        load(&mut r, c + 1);
-    }
-    let all_load = t0.elapsed();
-    println!("{m} cells; load T {}, all cells {} (copy, hash, checks, derived arrays, snapping trees)", ms(t_load), ms(all_load));
-    // The largest cell, for the one-cell timing.
-    let big = (0..m).max_by_key(|&c| r.manifest().cell_stats[4 * c + 2]).unwrap_or(0);
-    let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for c in 0..m {
-        let b = &r.manifest().cell_bbox[4 * c..4 * c + 4];
-        if b[0] <= b[2] {
-            ext = [ext[0].min(b[0] as f64), ext[1].min(b[1] as f64), ext[2].max(b[2] as f64), ext[3].max(b[3] as f64)];
+    for g in 0..r.manifest().groups() {
+        let t0 = Instant::now();
+        let tp0 = r.manifest().t_part(g);
+        load(&mut r, tp0);
+        let t_load = t0.elapsed();
+        let t0 = Instant::now();
+        let cs = cells_of(&r, g);
+        for &p in &cs {
+            load(&mut r, p);
         }
+        let all_load = t0.elapsed();
+        println!("group {g}: {} cells; load T {}, all cells {} (with geometry not loaded yet: copy, hash, checks, derived arrays, snapping trees)", cs.len(), ms(t_load), ms(all_load));
     }
     let min = |v: &mut Vec<Duration>| {
         v.sort();
         v[0]
     };
     for k in 0..metrics {
+        let g = r.group_of(k);
+        let tp = r.manifest().t_part(g);
+        let cs = cells_of(&r, g);
+        let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &p in &cs {
+            let c = r.manifest().part_cell(p).unwrap();
+            let b = &r.manifest().cell_bbox[4 * c..4 * c + 4];
+            if b[0] <= b[2] {
+                ext = [ext[0].min(b[0] as f64), ext[1].min(b[1] as f64), ext[2].max(b[2] as f64), ext[3].max(b[3] as f64)];
+            }
+        }
+        let by = largest(&r, g);
+        let big = by.first().copied().unwrap_or(tp);
         let first = Instant::now();
         r.customize(k).unwrap();
         let first = first.elapsed();
         let (mut full, mut one, mut tonly) = (Vec::new(), Vec::new(), Vec::new());
+        r.incremental = false;
         for _ in 0..runs {
-            for p in 0..=m {
+            for &p in &cs {
                 r.forget(p, k);
             }
+            r.forget(tp, k);
             let t = Instant::now();
             r.customize(k).unwrap();
             full.push(t.elapsed());
-            r.forget(big + 1, k);
+            r.forget(big, k);
             let t = Instant::now();
             r.customize(k).unwrap();
             one.push(t.elapsed());
-            r.forget(0, k);
+            r.forget(tp, k);
             let t = Instant::now();
             r.customize(k).unwrap();
             tonly.push(t.elapsed());
         }
+        // One more cell: each cell (up to 40, the largest first) unloaded,
+        // T customised, then loaded again: the T step, full and incremental.
+        let nt = r.manifest().group_info(g, cch_build::cch::cells::GROUP_T_NODES);
+        let (mut inc_t, mut full_t, mut verts) = (Vec::new(), Vec::new(), Vec::new());
+        for &p in by.iter().take(40) {
+            for incremental in [false, true] {
+                r.incremental = incremental;
+                r.unload(r.manifest().part_chunk[p] as usize).unwrap();
+                r.customize(k).unwrap();
+                load(&mut r, p);
+                r.customize_cells(k).unwrap();
+                let t = Instant::now();
+                r.customize_skeleton(k).unwrap();
+                let dt = t.elapsed();
+                if incremental {
+                    inc_t.push(dt);
+                    verts.push(r.last_t_vertices);
+                } else {
+                    full_t.push(dt);
+                }
+            }
+        }
+        r.incremental = true;
+        inc_t.sort();
+        full_t.sort();
+        verts.sort();
+        let q = |v: &[Duration], f: f64| v.get(((v.len() as f64 - 1.0) * f) as usize).copied().unwrap_or_default();
+        println!(
+            "metric {:<9} T after loading one cell ({} cells, all others loaded): full {} (median); incremental min {} median {} max {}; T vertices recomputed median {} of {nt} (max {})",
+            names[k], inc_t.len(), ms(q(&full_t, 0.5)), ms(q(&inc_t, 0.0)), ms(q(&inc_t, 0.5)), ms(q(&inc_t, 1.0)),
+            verts.get(verts.len() / 2).copied().unwrap_or(0), verts.last().copied().unwrap_or(0)
+        );
         // Routes: random points in the cells' extent.
         let mut rng = Rng::new(7);
         let pts: Vec<(f64, f64)> = (0..2 * queries).map(|_| (ext[0] + rng.unit() * (ext[2] - ext[0]), ext[1] + rng.unit() * (ext[3] - ext[1]))).collect();
@@ -372,23 +515,26 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
             }
             best = best.min(t.elapsed());
         }
+        let big_arcs = r.manifest().part_cell(big).map_or(0, |c| r.manifest().cell_stats[4 * c + 2]);
         println!(
-            "metric {:<9} customise: first {} (allocates), all cells + T {}, largest cell ({} arcs) + T {}, T only {}; snap+snap+route {:.1} µs ({found} routes of {queries})",
-            names[k], ms(first), ms(min(&mut full)), r.manifest().cell_stats[4 * big + 2], ms(min(&mut one)), ms(min(&mut tonly)), best.as_secs_f64() * 1e6 / queries as f64
+            "metric {:<9} customise: first {} (allocates), all cells + T {}, largest cell ({} arcs) + T {}, T only {} (T in full); snap+snap+route {:.1} µs ({found} routes of {queries})",
+            names[k], ms(first), ms(min(&mut full)), big_arcs, ms(min(&mut one)), ms(min(&mut tonly)), best.as_secs_f64() * 1e6 / queries as f64
         );
     }
     println!("runtime bytes with all cells and every metric customised: {:.1} MB; peak RSS {} KB", r.bytes() as f64 / 1e6, vm_hwm_kb());
     drop(r);
-    // Three cells (the three largest), one metric.
-    let mut r = open();
-    load(&mut r, 0);
-    let mut by: Vec<usize> = (0..m).collect();
-    by.sort_by_key(|&c| std::cmp::Reverse(r.manifest().cell_stats[4 * c + 2]));
-    for &c in by.iter().take(3) {
-        load(&mut r, c + 1);
+    // Per group: T and the three largest cells, its first metric.
+    for g in 0..cch_build::cch::cells::Manifest::from_bytes(&manifest).unwrap().groups() {
+        let mut r = open();
+        let tp0 = r.manifest().t_part(g);
+        load(&mut r, tp0);
+        for &p in largest(&r, g).iter().take(3) {
+            load(&mut r, p);
+        }
+        let k = (0..metrics).find(|&k| r.group_of(k) == g).unwrap();
+        r.customize(k).unwrap();
+        println!("runtime bytes with T + 3 largest cells of group {g}, metric {} customised: {:.1} MB", names[k], r.bytes() as f64 / 1e6);
     }
-    r.customize(0).unwrap();
-    println!("runtime bytes with T + 3 largest cells, metric 0 customised: {:.1} MB", r.bytes() as f64 / 1e6);
     println!("load average after: {}", loadavg());
 }
 
@@ -396,6 +542,270 @@ fn cmd_stats(path: &str) {
     let bytes = read(path);
     let cch = load_cch(&bytes, path);
     println!("{}", cch_stats(&cch));
+}
+
+/// Perfect customisation (Dibbelt, Strasser, Wagner: every arc set to the
+/// distance between its ends), top-down over the intermediate and upper
+/// triangles, from the basic weights `w`.
+fn perfect_pass(cch: &Cch, w: &mut [[u32; 2]]) {
+    let n = cch.node_count();
+    for x in (0..n as u32).rev() {
+        let arcs = cch.up_arcs(x);
+        let (b, e) = (arcs.start, arcs.end);
+        for i in b..e {
+            let yi = cch.up_head[i];
+            let r = cch.up_arcs(yi);
+            let start = r.start;
+            let hs = &cch.up_head[r];
+            for j in i + 1..e {
+                let yj = cch.up_head[j];
+                // The arc between yi < yj, final already (both above x).
+                let a = start + hs.binary_search(&yj).expect("chordal");
+                let [up_ij, down_ij] = w[a];
+                let ([xi_up, xi_down], [xj_up, xj_down]) = (w[i], w[j]);
+                // x -> yi via yj, x -> yj via yi; and back.
+                let ni_up = xi_up.min(xj_up.saturating_add(down_ij));
+                let nj_up = xj_up.min(xi_up.saturating_add(up_ij));
+                let ni_down = xi_down.min(up_ij.saturating_add(xj_down));
+                let nj_down = xj_down.min(down_ij.saturating_add(xi_down));
+                w[i] = [ni_up, ni_down];
+                w[j] = [nj_up, nj_down];
+            }
+        }
+    }
+}
+
+/// Bidirectional upward Dijkstra on the arc directions `keep` (`d` 0: up
+/// weights from the source, 1: down weights from the target); returns the
+/// distance, vertices settled and arcs relaxed.
+struct UpDijkstra {
+    dist: [Vec<u32>; 2],
+    touched: Vec<u32>,
+    heap: [std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>; 2],
+}
+
+impl UpDijkstra {
+    fn new(n: usize) -> Self {
+        UpDijkstra { dist: [vec![INF; n], vec![INF; n]], touched: Vec::new(), heap: Default::default() }
+    }
+    fn run(&mut self, cch: &Cch, w: &[[u32; 2]], keep: &[[bool; 2]], s: u32, t: u32) -> (u32, usize, usize) {
+        use std::cmp::Reverse;
+        for &v in &self.touched {
+            self.dist[0][v as usize] = INF;
+            self.dist[1][v as usize] = INF;
+        }
+        self.touched.clear();
+        self.heap[0].clear();
+        self.heap[1].clear();
+        let (rs, rt) = (cch.rank[s as usize], cch.rank[t as usize]);
+        self.dist[0][rs as usize] = 0;
+        self.dist[1][rt as usize] = 0;
+        self.touched.extend([rs, rt]);
+        self.heap[0].push(Reverse((0, rs)));
+        self.heap[1].push(Reverse((0, rt)));
+        let (mut best, mut settled, mut relaxed) = (INF, 0usize, 0usize);
+        loop {
+            let tops = [self.heap[0].peek().map_or(INF, |r| r.0.0), self.heap[1].peek().map_or(INF, |r| r.0.0)];
+            let d = if tops[0] <= tops[1] { 0 } else { 1 };
+            if tops[d] >= best {
+                break;
+            }
+            let Reverse((dx, x)) = self.heap[d].pop().unwrap();
+            if dx > self.dist[d][x as usize] {
+                continue;
+            }
+            settled += 1;
+            let other = self.dist[1 - d][x as usize];
+            if other != INF {
+                best = best.min(dx.saturating_add(other));
+            }
+            for a in cch.up_arcs(x) {
+                if !keep[a][d] {
+                    continue;
+                }
+                relaxed += 1;
+                let y = cch.up_head[a] as usize;
+                let nd = dx.saturating_add(w[a][d]);
+                if nd < self.dist[d][y] {
+                    if self.dist[0][y] == INF && self.dist[1][y] == INF {
+                        self.touched.push(y as u32);
+                    }
+                    self.dist[d][y] = nd;
+                    self.heap[d].push(Reverse((nd, y as u32)));
+                }
+            }
+        }
+        (best, settled, relaxed)
+    }
+}
+
+/// Metric-dependent pruning (perfect customisation): per metric, arc
+/// directions kept, the perfect pass's time against the basic one's, query
+/// search spaces and times with and without pruning (elimination-tree query
+/// over the kept arcs; bidirectional upward Dijkstra over the kept arcs),
+/// every distance checked against Dijkstra. `--metric NAME`..., `--pairs N`,
+/// `--runs R`.
+fn cmd_perfect(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
+    let pairs: usize = num(o, "pairs", 1000);
+    let runs: usize = num(o, "runs", 3).max(1);
+    let gbytes = read(graph_path);
+    let cbytes = read(cch_path);
+    let g = load_graph(&gbytes, graph_path);
+    let cch = load_cch(&cbytes, cch_path);
+    if g.node_count() != cch.graph_node_count() || g.edge_count() != cch.edge_count() {
+        die("graph and cch sizes differ");
+    }
+    println!("load average before: {}", loadavg());
+    let members: Vec<u32> = (0..g.node_count() as u32).filter(|&u| cch.rank_of(u).is_some()).collect();
+    let names: Vec<String> = o.iter().filter(|(k, _)| k == "metric").map(|(_, v)| v.clone()).collect();
+    let n = cch.node_count();
+    let m = cch.arc_count();
+    println!("topology {cch_path}: {n} vertices, {m} arcs");
+    let mut metric = Metric::new(&cch);
+    let mut query = Query::new(&cch);
+    let mut dij = Dijkstra::new(g.node_count());
+    let mut up = UpDijkstra::new(n);
+    let mut failures = 0usize;
+    for name in &names {
+        let full = g.attr(name).unwrap_or_else(|| die(&format!("no edge attribute {name}")));
+        let w: Vec<u32> = full.iter().zip(cch.edge_arc.iter()).map(|(&x, &a)| if a == INF { INF } else { x }).collect();
+        let mut tb = Vec::new();
+        for _ in 0..runs {
+            let t = Instant::now();
+            metric.customize(&cch, &w).unwrap();
+            tb.push(t.elapsed());
+        }
+        let basic = metric.w.clone();
+        let mut tp = Vec::new();
+        let mut perf = basic.clone();
+        for _ in 0..runs {
+            perf.copy_from_slice(&basic);
+            let t = Instant::now();
+            perfect_pass(&cch, &mut perf);
+            tp.push(t.elapsed());
+        }
+        tb.sort();
+        tp.sort();
+        let keep: Vec<[bool; 2]> = (0..m).map(|a| [0, 1].map(|d| basic[a][d] != INF && perf[a][d] == basic[a][d])).collect();
+        let finite: [usize; 2] = [0, 1].map(|d| basic.iter().filter(|x| x[d] != INF).count());
+        let kept: [usize; 2] = [0, 1].map(|d| keep.iter().filter(|k| k[d]).count());
+        let none = keep.iter().filter(|k| !k[0] && !k[1]).count();
+        println!("\nmetric {name}");
+        println!(
+            "  arcs kept: up {} of {m} ({:.1}%; {} finite), down {} of {m} ({:.1}%; {} finite); arcs with no direction kept {} ({:.1}%)",
+            kept[0], 100.0 * kept[0] as f64 / m as f64, finite[0], kept[1], 100.0 * kept[1] as f64 / m as f64, finite[1], none, 100.0 * none as f64 / m as f64
+        );
+        println!("  customise: basic {} (min of {runs}), perfect pass {} ({:.2}x the basic one)", ms(tb[0]), ms(tp[0]), tp[0].as_secs_f64() / tb[0].as_secs_f64());
+        let mut rng = Rng::new(1);
+        let k = members.len() as u32;
+        let st: Vec<(u32, u32)> = (0..pairs).map(|_| (members[rng.below_u32(k) as usize], members[rng.below_u32(k) as usize])).collect();
+        // Reference distances.
+        let refd: Vec<u32> = st.iter().map(|&(s, t)| dij.run(&g, &w, s, Some(t))).collect();
+        // Elimination-tree search space arcs (all, kept).
+        let (mut et_all, mut et_kept) = (0usize, 0usize);
+        for &(s, t) in &st {
+            for (v, d) in [(s, 0), (t, 1)] {
+                let mut x = cch.rank[v as usize];
+                loop {
+                    for a in cch.up_arcs(x) {
+                        et_all += 1;
+                        et_kept += keep[a][d] as usize;
+                    }
+                    let p = cch.parent[x as usize];
+                    if p == INVALID {
+                        break;
+                    }
+                    x = p;
+                }
+            }
+        }
+        let time = |f: &mut dyn FnMut() -> (u64, usize, usize)| {
+            let mut best = Duration::MAX;
+            let mut out = (0, 0, 0);
+            for _ in 0..runs {
+                let t = Instant::now();
+                out = f();
+                best = best.min(t.elapsed());
+            }
+            (best.as_secs_f64() * 1e6 / pairs as f64, out)
+        };
+        let mut pruned = metric.w.clone();
+        for a in 0..m {
+            for d in 0..2 {
+                if !keep[a][d] {
+                    pruned[a][d] = INF;
+                }
+            }
+        }
+        // ET query, basic and pruned weights.
+        let mut bad = 0usize;
+        let (et_us, _) = time(&mut || {
+            let mut sum = 0u64;
+            for &(s, t) in &st {
+                sum = sum.wrapping_add(query.distance(&cch, &metric, s, t) as u64);
+            }
+            (sum, 0, 0)
+        });
+        metric.w.copy_from_slice(&pruned);
+        let (etp_us, _) = time(&mut || {
+            let mut sum = 0u64;
+            for &(s, t) in &st {
+                sum = sum.wrapping_add(query.distance(&cch, &metric, s, t) as u64);
+            }
+            (sum, 0, 0)
+        });
+        for (i, &(s, t)) in st.iter().enumerate() {
+            if query.distance(&cch, &metric, s, t) != refd[i] {
+                bad += 1;
+            }
+        }
+        metric.w.copy_from_slice(&basic);
+        let all = vec![[true, true]; m];
+        let finite_keep: Vec<[bool; 2]> = (0..m).map(|a| [basic[a][0] != INF, basic[a][1] != INF]).collect();
+        let _ = &all;
+        let (ud_us, (_, ud_settled, ud_relaxed)) = time(&mut || {
+            let (mut se, mut re) = (0, 0);
+            for &(s, t) in &st {
+                let (_, a, b) = up.run(&cch, &basic, &finite_keep, s, t);
+                se += a;
+                re += b;
+            }
+            (0, se, re)
+        });
+        let (udp_us, (_, udp_settled, udp_relaxed)) = time(&mut || {
+            let (mut se, mut re) = (0, 0);
+            for &(s, t) in &st {
+                let (_, a, b) = up.run(&cch, &perf, &keep, s, t);
+                se += a;
+                re += b;
+            }
+            (0, se, re)
+        });
+        let mut bad_ud = 0usize;
+        for (i, &(s, t)) in st.iter().enumerate() {
+            if up.run(&cch, &perf, &keep, s, t).0 != refd[i] {
+                bad_ud += 1;
+            }
+            if up.run(&cch, &basic, &finite_keep, s, t).0 != refd[i] {
+                bad_ud += 1;
+            }
+        }
+        let p = pairs as f64;
+        println!(
+            "  ET query: {:.1} µs basic, {:.1} µs pruned (INF in dropped directions); search space arcs {:.0} all, {:.0} kept ({:.1}%)",
+            et_us, etp_us, et_all as f64 / p, et_kept as f64 / p, 100.0 * et_kept as f64 / et_all.max(1) as f64
+        );
+        println!(
+            "  upward bidirectional Dijkstra: unpruned {:.1} µs, {:.0} settled, {:.0} arcs relaxed; pruned {:.1} µs, {:.0} settled, {:.0} arcs relaxed",
+            ud_us, ud_settled as f64 / p, ud_relaxed as f64 / p, udp_us, udp_settled as f64 / p, udp_relaxed as f64 / p
+        );
+        println!("  check: {pairs} pairs against Dijkstra: ET pruned {bad} mismatches, upward Dijkstra (both) {bad_ud} mismatches");
+        failures += bad + bad_ud;
+    }
+    println!("load average after: {}", loadavg());
+    if failures > 0 {
+        die(&format!("{failures} failures"));
+    }
 }
 
 fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
@@ -416,9 +826,12 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
         ms(t2 - t1),
         if zero_copy { "yes" } else { "no" }
     );
-    if g.node_count() != cch.node_count() || g.edge_count() != cch.edge_count() {
+    if g.node_count() != cch.graph_node_count() || g.edge_count() != cch.edge_count() {
         die("graph and cch sizes differ");
     }
+    // The topology of a group covers only some arcs and vertices: queries
+    // between its vertices, Dijkstra on its arcs.
+    let members: Vec<u32> = (0..g.node_count() as u32).filter(|&u| cch.rank_of(u).is_some()).collect();
     let names: Vec<String> = {
         let given: Vec<String> = o.iter().filter(|(k, _)| k == "metric").map(|(_, v)| v.clone()).collect();
         if given.is_empty() { g.attrs.iter().map(|(n, _)| n.clone()).collect() } else { given }
@@ -426,17 +839,19 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
     if names.is_empty() {
         die("the graph has no edge attribute to use as a metric");
     }
-    let n = g.node_count() as u32;
+    let n = members.len() as u32;
     if n == 0 {
         die("empty graph");
     }
     let tails = g.tails();
     let mut metric = Metric::new(&cch);
     let mut query = Query::new(&cch);
-    let mut dij = Dijkstra::new(n as usize);
+    let mut dij = Dijkstra::new(g.node_count());
     let mut failures = 0usize;
     for name in &names {
-        let w = g.attr(name).unwrap_or_else(|| die(&format!("no edge attribute {name}")));
+        let full = g.attr(name).unwrap_or_else(|| die(&format!("no edge attribute {name}")));
+        let masked: Vec<u32> = full.iter().zip(cch.edge_arc.iter()).map(|(&w, &a)| if a == INF { INF } else { w }).collect();
+        let w: &[u32] = &masked;
         println!("\nmetric {name}");
         let mut times = Vec::new();
         for _ in 0..runs {
@@ -448,7 +863,7 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
         println!("  customise            min {} median {} ({} runs)", ms(times[0]), ms(times[runs / 2]), runs);
 
         let mut rng = Rng::new(seed);
-        let st: Vec<(u32, u32)> = (0..pairs).map(|_| (rng.below_u32(n), rng.below_u32(n))).collect();
+        let st: Vec<(u32, u32)> = (0..pairs).map(|_| (members[rng.below_u32(n) as usize], members[rng.below_u32(n) as usize])).collect();
 
         // Distances only.
         let t = Instant::now();
@@ -545,11 +960,24 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
 /// (statuses as in `cch::ffi`; route fields 0 unless both snaps were found;
 /// the snapped points last, shortest round-trip `f64`), then with
 /// `--polyline 1` a line `P x y x y ...` (the polyline's `f32` values).
+/// The runtime over a monolithic pack, or a message saying why not (the
+/// pack reader's, e.g. an older format version).
+fn open_runtime(bytes: &[u8], pack_path: &str) -> cch_build::runtime::Runtime {
+    cch_build::runtime::Runtime::open(bytes).unwrap_or_else(|code| match cch_build::cch::pack::Pack::from_bytes(bytes) {
+        Err(cch_build::cch::Error::BadVersion(v)) => die(&format!(
+            "{pack_path}: routing pack format {v}, this tool reads format {}: rebuild it (osmq routing-pack, or cch regroup OLD NEW)",
+            cch_build::cch::pack::VERSION
+        )),
+        Err(e) => die(&format!("{pack_path}: {e}")),
+        Ok(_) => die(&format!("{pack_path}: rt_open error {code}")),
+    })
+}
+
 fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::cch::ffi::*;
     let polyline = num(o, "polyline", 0u32) == 1;
     let bytes = read(pack_path);
-    let mut rt = cch_build::runtime::Runtime::open(&bytes).unwrap_or_else(|e| die(&format!("{pack_path}: rt_open error {e}")));
+    let mut rt = open_runtime(&bytes, pack_path);
     let metrics = rt.out()[OUT_PROFILES] as u32 + 1;
     for k in 0..metrics {
         if rt.customize(k) != OK {
@@ -609,7 +1037,7 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
     let mut opens = Vec::new();
     for _ in 0..runs {
         let t = Instant::now();
-        let rt = cch_build::runtime::Runtime::open(&bytes).unwrap_or_else(|e| die(&format!("rt_open error {e}")));
+        let rt = open_runtime(&bytes, pack_path);
         opens.push(t.elapsed());
         drop(rt);
     }
@@ -702,6 +1130,8 @@ fn main() {
         Some("stats") if args.len() == 2 => cmd_stats(&args[1]),
         Some("filter") if args.len() == 4 => cmd_filter(&args[1], &args[2], &args[3]),
         Some("cells") if args.len() >= 3 => cmd_cells(&args[1], &args[2], &opts(&args[3..])),
+        Some("regroup") if args.len() >= 3 => cmd_regroup(&args[1], &args[2], &opts(&args[3..])),
+        Some("perfect") if args.len() >= 3 => cmd_perfect(&args[1], &args[2], &opts(&args[3..])),
         Some("cell-curve") if args.len() >= 2 => cmd_cell_curve(&args[1], &opts(&args[2..])),
         Some("bench-cells") if args.len() >= 2 => cmd_bench_cells(&args[1], &opts(&args[2..])),
         Some("custom") if args.len() >= 3 => cmd_custom(&args[1], &args[2], &opts(&args[3..])),

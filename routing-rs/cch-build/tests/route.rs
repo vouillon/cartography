@@ -259,8 +259,11 @@ fn synthetic_packs() {
 }
 
 fn real(name: &str, queries: usize) {
+    // web/data, else $OSM_NG_ROUTING_DATA (a heavy pack kept out of web/data).
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/data").join(format!("{name}.routing"));
-    let Ok(bytes) = std::fs::read(&path) else {
+    let bytes = std::fs::read(&path)
+        .or_else(|e| std::env::var_os("OSM_NG_ROUTING_DATA").map_or(Err(e), |d| std::fs::read(PathBuf::from(d).join(format!("{name}.routing")))));
+    let Ok(bytes) = bytes else {
         let _ = writeln!(
             std::io::stderr(),
             "SKIPPED {name}: {} not found; build it with osmq routing-pack DB --map web/data/{name}.pack --out web/data/{name}.routing",
@@ -293,6 +296,21 @@ fn liechtenstein() {
     real("liechtenstein", 1000);
 }
 
+/// A Luxembourg-scale run (when a luxembourg.routing is found): run it under
+/// the memory cap, single-threaded.
+#[test]
+fn luxembourg() {
+    real("luxembourg", 1000);
+}
+
+/// Île-de-France (an idf.routing in $OSM_NG_ROUTING_DATA): heavy, run on
+/// demand (`--ignored`), under a 4 GB cap.
+#[test]
+#[ignore]
+fn idf() {
+    real("idf", 1000);
+}
+
 #[test]
 fn errors_are_codes() {
     let mut rng = Rng::new(5);
@@ -304,7 +322,7 @@ fn errors_are_codes() {
     let pack = Pack::from_bytes(&s.bytes).unwrap();
     let corrupt = |section: &str, value: u32| {
         let mut b = s.bytes.clone();
-        let c = cch_build::cch::flat::Container::parse(&s.bytes, cch_build::cch::pack::MAGIC, 1).unwrap();
+        let c = cch_build::cch::flat::Container::parse(&s.bytes, cch_build::cch::pack::MAGIC, cch_build::cch::pack::VERSION).unwrap();
         let sec = c.get(section).unwrap();
         let off = sec.bytes.as_ptr() as usize - s.bytes.as_ptr() as usize;
         b[off..off + 4].copy_from_slice(&value.to_le_bytes());
@@ -437,9 +455,10 @@ fn cell_pack_snap_and_route_do_not_allocate() {
         let cp = cch_build::cells::split(&pack, 100, true);
         let mf = cch_build::cch::cells::Manifest::from_bytes(&cp.manifest).unwrap();
         let mut rt = Runtime::open_cells(&cp.manifest).unwrap();
-        for p in 0..=mf.cells() {
-            let (b, e) = mf.range(p);
-            assert_eq!(rt.load(p as u32, &cp.chunks[b as usize..e as usize]), OK);
+        // In file order: each chunk after what it needs.
+        for ch in 0..mf.chunks() {
+            let (b, e) = mf.range(ch);
+            assert_eq!(rt.load(ch as u32, &cp.chunks[b as usize..e as usize]), OK);
         }
         let metrics = pack.metric_count() as u32;
         for k in 0..metrics {

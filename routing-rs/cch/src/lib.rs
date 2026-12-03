@@ -17,15 +17,17 @@
 //! - [`customize`]: metric-dependent basic customisation (triangle
 //!   relaxation), re-runnable for any metric over the same topology.
 //! - [`query`]: elimination-tree query and path unpacking.
-//! - [`pack`]: the routing pack (graph, CCH, edge shapes, snappable
-//!   segments) that the client loads.
+//! - [`pack`]: the routing pack (graph, one CCH topology per profile group,
+//!   edge shapes, snappable segments) that the client loads.
 //! - [`snap`]: nearest open road segment (a packed R-tree built at load).
 //! - [`route`]: routing between snapped positions (mid-edge endpoints),
 //!   distance, time and polyline, with no allocation after load.
-//! - [`cells`]: the routing pack in cells (version 2, M8): manifest, skeleton
-//!   T, cell chunks, each loadable from a byte range.
-//! - [`cellrt`]: routing on any set of loaded cells: decomposed customisation,
-//!   strict and hybrid modes, queries and unpacking that name a missing cell.
+//! - [`cells`]: the routing pack in cells (version 3, M8): manifest, and per
+//!   profile group a skeleton T and cells; geometry chunks shared between
+//!   groups; each chunk loadable from a byte range.
+//! - [`cellrt`]: routing on any set of loaded chunks: decomposed customisation
+//!   (incremental on the skeleton), strict and hybrid modes, queries and
+//!   unpacking that name a missing cell.
 //! - [`ffi`]: the C-style export table of the wasm module (and of the native
 //!   tests and tools), with its memory protocol.
 //!

@@ -4,12 +4,22 @@
 //! (graph, CCH, arc → edge map, shapes, segments).
 
 use crate::rng::Rng;
-use crate::{OrderConfig, build};
+use crate::OrderConfig;
 use cch::pack::{LENGTH, Parts};
 use cch::{Graph, INF};
 
 /// Profiles of the synthetic packs.
 pub const PROFILES: [&str; 3] = ["car", "bicycle", "foot"];
+
+/// The default groups of the metrics (car, bicycle, foot, length): car
+/// alone, the others together.
+pub const GROUPS: [u32; 4] = [0, 1, 1, 1];
+
+/// The groups of the tests: by seed, one topology, the default two, or one
+/// per profile (the length metric with foot).
+pub fn groups_of_seed(seed: u64) -> [u32; 4] {
+    [[0, 1, 1, 1], [0, 0, 0, 0], [0, 1, 2, 2]][seed as usize % 3]
+}
 
 /// A generated pack and what it was made of.
 pub struct Synth {
@@ -36,6 +46,11 @@ fn len_dm(xs: &[(f32, f32)]) -> u32 {
 /// segments in random order instead of edge order (results must not depend
 /// on it).
 pub fn pack(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool) -> Synth {
+    pack_grouped(rng, n, size, shuffle_segments, &GROUPS)
+}
+
+/// [`pack`] with the groups of the metrics.
+pub fn pack_grouped(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool, groups: &[u32; 4]) -> Synth {
     let pts: Vec<(f32, f32)> =
         (0..n).map(|_| ((rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32, (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32)).collect();
     // Undirected edges: to a few near vertices (in a random sample), a few
@@ -139,7 +154,14 @@ pub fn pack(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool) -> Synth {
         g.set_attr(name, permute(&weights[p])).unwrap();
     }
     let arc_edge = permute(&arc_edge);
-    let (cch, _) = build(&g, &OrderConfig::default());
+    let ng = groups[..3].iter().max().map_or(0, |&x| x + 1) as usize;
+    let cchs: Vec<Vec<u8>> = (0..ng as u32)
+        .map(|gr| {
+            let names: Vec<&str> = (0..3).filter(|&k| groups[k] == gr).map(|k| PROFILES[k]).collect();
+            crate::group::build_group(&g, &names, &OrderConfig::default()).expect("group").0.to_bytes()
+        })
+        .collect();
+    let cch_refs: Vec<&[u8]> = cchs.iter().map(|c| &c[..]).collect();
     let mut segs: Vec<u32> = Vec::new();
     for e in 0..shape_first.len() - 1 {
         segs.extend(shape_first[e]..shape_first[e + 1] - 1);
@@ -154,7 +176,8 @@ pub fn pack(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool) -> Synth {
         frame: [0.0, 0.0, 0.0, 0.0, size, size, 1.0, 0.0],
         profiles: &PROFILES,
         graph: &g.to_bytes(),
-        cch: &cch.to_bytes(),
+        groups: groups,
+        cchs: &cch_refs,
         arc_edge: &arc_edge,
         shape_first: &shape_first,
         shape_xy: &xy,

@@ -2,23 +2,31 @@
 //!
 //! Written by `osmq routing-pack` (OCaml, `osm/render/format/route_pack.mli`
 //! documents the format) or by [`Parts::to_bytes`] (tests). A [`crate::flat`]
-//! container with magic `OSMROUTE`, version 1:
+//! container with magic `OSMROUTE`, version 3 (the routing pack format 3,
+//! PLAN.md M8: one topology per profile group):
 //!
 //! | name          | type | count       | content                                   |
 //! | :------------ | :--- | :---------- | :---------------------------------------- |
 //! | `frame`       | f64  | 8           | origin x, y, extent, units per metre, 0: the map pack's frame |
 //! | `profiles`    | u8   | bytes       | profile names, each followed by `\n`      |
 //! | `graph`       | u8   | bytes       | an `OSMGRAPH` file ([`crate::graph`]) with `edge:length_dm` and `edge:<profile>` |
-//! | `cch`         | u8   | bytes       | an `OSMCCH` file ([`crate::topology`]) of that graph |
+//! | `groups`      | u32  | metrics     | the group of each metric (profiles, then the length metric): groups are `0..G`, each with a profile |
+//! | `cch:<g>`     | u8   | bytes       | for each group `g`, an `OSMCCH` file ([`crate::topology`]): the topology of the arcs open to some profile of the group, on their vertices, in the graph's ids |
 //! | `arc_edge`    | u32  | m           | `2 e + r`: edge of each arc, `r = 1` when the arc runs against the shape |
 //! | `shape_first` | u32  | E + 1       | offsets of each edge's points in `shape_xy` |
 //! | `shape_xy`    | f32  | 2 P         | edge shapes, frame coordinates (Mercator metres from the origin) |
 //! | `snap_seg`    | u32  | S           | snappable segments (index of their first point), in Hilbert order |
 //!
+//! Metric `k` routes on the topology of its group. The length metric is the
+//! arcs' length on the arcs of its group (open to some profile of the
+//! group); the profiles' arcs are their open arcs, all in their group.
+//! Vertex, arc and edge ids are those of the graph for every group, so
+//! snapping, the edge ids it reports and the shapes are shared.
+//!
 //! Loading ([`Pack::from_bytes`]) checks everything the runtime later
 //! indexes with, so that no query can index out of bounds: the nested files
-//! are validated by their own readers, the arc → edge map, the shape
-//! offsets and the segments here.
+//! are validated by their own readers, each topology against its group's
+//! arcs, the arc → edge map, the shape offsets and the segments here.
 
 use crate::flat::{Container, Writer};
 use crate::graph::Graph;
@@ -31,7 +39,7 @@ use alloc::vec::Vec;
 /// File magic.
 pub const MAGIC: &[u8; 8] = b"OSMROUTE";
 /// File format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 /// Name of the length attribute of the graph (decimetres).
 pub const LENGTH: &str = "length_dm";
 /// At most this many profiles (metric masks are `u32` bit sets, one bit is
@@ -48,8 +56,13 @@ pub struct Pack<'a> {
     pub profiles: Vec<&'a str>,
     /// The road graph (arcs).
     pub graph: Graph<'a>,
-    /// Its CCH topology.
-    pub cch: Cch<'a>,
+    /// Group of each metric.
+    pub metric_group: Vec<usize>,
+    /// The CCH topology of each group.
+    pub cchs: Vec<Cch<'a>>,
+    /// The length metric's weights: the arcs' length on the arcs of its
+    /// group, [`INF`] elsewhere. Derived.
+    pub length_weights: Vec<u32>,
     /// Arc → `2 e + r`.
     pub arc_edge: Cow<'a, [u32]>,
     /// Edge → first point; length E + 1.
@@ -92,7 +105,22 @@ impl<'a> Pack<'a> {
 
     /// Weights of metric `k` (one per arc).
     pub fn weights(&self, k: usize) -> &[u32] {
-        &self.graph.attrs[self.metric_attr[k]].1
+        if k == self.profiles.len() { &self.length_weights } else { &self.graph.attrs[self.metric_attr[k]].1 }
+    }
+
+    /// The topology metric `k` routes on.
+    pub fn cch(&self, k: usize) -> &Cch<'a> {
+        &self.cchs[self.metric_group[k]]
+    }
+
+    /// Number of groups.
+    pub fn group_count(&self) -> usize {
+        self.cchs.len()
+    }
+
+    /// The metrics of group `g`, in order.
+    pub fn group_metrics(&self, g: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..self.metric_count()).filter(move |&k| self.metric_group[k] == g)
     }
 
     /// Point `i` of `shape_xy`, in `f64`.
@@ -116,8 +144,15 @@ impl<'a> Pack<'a> {
         fn b<T: Clone>(c: &Cow<'_, [T]>) -> bool {
             matches!(c, Cow::Borrowed(_))
         }
-        let (g, c, t) = (&self.graph, &self.cch, &self.cch.tree);
-        b(&self.frame)
+        let g = &self.graph;
+        let topo = |c: &Cch| {
+            let t = &c.tree;
+            [&c.order, &c.rank, &c.up_first_out, &c.up_head, &c.parent, &c.down_first_out, &c.down_tail, &c.down_arc, &c.edge_arc].iter().all(|a| b(a))
+                && b(&c.edge_dir)
+                && [&t.parent, &t.begin, &t.own_begin, &t.end].iter().all(|a| b(a))
+        };
+        self.cchs.iter().all(topo)
+            && b(&self.frame)
             && b(&self.arc_edge)
             && b(&self.shape_first)
             && b(&self.shape_xy)
@@ -127,11 +162,6 @@ impl<'a> Pack<'a> {
             && b(&g.lon)
             && b(&g.lat)
             && g.attrs.iter().all(|(_, a)| b(a))
-            && [&c.order, &c.rank, &c.up_first_out, &c.up_head, &c.parent, &c.down_first_out, &c.down_tail, &c.down_arc, &c.edge_arc]
-                .iter()
-                .all(|a| b(a))
-            && b(&c.edge_dir)
-            && [&t.parent, &t.begin, &t.own_begin, &t.end].iter().all(|a| b(a))
     }
 
     /// Reads and validates a pack.
@@ -151,15 +181,62 @@ impl<'a> Pack<'a> {
             return Err(Error::BadSection("profiles"));
         }
         let graph = Graph::from_bytes(c.u8s("graph", None)?)?;
-        let cch = Cch::from_bytes(c.u8s("cch", None)?)?;
-        if graph.node_count() != cch.node_count() || graph.edge_count() != cch.edge_count() {
-            return Err(Error::Invalid("graph and cch sizes differ"));
-        }
         let m = graph.edge_count();
         let mut metric_attr = Vec::with_capacity(profiles.len() + 1);
         for name in profiles.iter().copied().chain(core::iter::once(LENGTH)) {
             let k = graph.attrs.iter().position(|(n, _)| n == name).ok_or(Error::MissingSection("edge:<profile>"))?;
             metric_attr.push(k);
+        }
+        // Groups and their topologies.
+        let metric_group: Vec<usize> = c.u32s("groups", Some(profiles.len() + 1))?.iter().map(|&g| g as usize).collect();
+        let ng = metric_group[..profiles.len()].iter().max().map_or(0, |&g| g + 1);
+        if (0..ng).any(|g| !metric_group[..profiles.len()].contains(&g)) || metric_group[profiles.len()] >= ng.max(1) {
+            return Err(Error::Invalid("groups: each group needs a profile"));
+        }
+        let tails = graph.tails();
+        let mut cchs = Vec::with_capacity(ng);
+        let mut name = alloc::string::String::new();
+        let mut length_weights = Vec::new();
+        for g in 0..ng {
+            name.clear();
+            name.push_str("cch:");
+            name.push_str(itoa(g, &mut [0u8; 20]));
+            let sec = c.get(&name).ok_or(Error::MissingSection("cch:<group>"))?;
+            if sec.dtype != crate::flat::DType::U8 {
+                return Err(Error::BadSection("cch:<group>"));
+            }
+            let cch = Cch::from_bytes(sec.bytes)?;
+            if graph.node_count() != cch.graph_node_count() || m != cch.edge_count() {
+                return Err(Error::Invalid("graph and cch sizes differ"));
+            }
+            // The arcs of the group: open to one of its profiles.
+            let ws: Vec<&[u32]> = (0..profiles.len()).filter(|&k| metric_group[k] == g).map(|k| &*graph.attrs[metric_attr[k]].1).collect();
+            let open = |a: usize| ws.iter().any(|w| w[a] != INF);
+            for a in 0..m {
+                let (u, v) = (tails[a], graph.head[a]);
+                let ok = if !open(a) {
+                    cch.edge_dir[a] == crate::topology::DIR_NONE
+                } else if u == v {
+                    cch.rank_of(u).is_some()
+                } else {
+                    match (cch.rank_of(u), cch.rank_of(v), cch.edge_dir[a]) {
+                        (Some(ru), Some(rv), d) if d != crate::topology::DIR_NONE => {
+                            let (lo, hi) = (ru.min(rv), ru.max(rv));
+                            let arc = cch.edge_arc[a];
+                            d == if ru < rv { crate::topology::DIR_UP } else { crate::topology::DIR_DOWN } && cch.arc_tail(arc) == lo && cch.up_head[arc as usize] == hi
+                        }
+                        _ => false,
+                    }
+                };
+                if !ok {
+                    return Err(Error::Invalid("a topology does not match its group's arcs"));
+                }
+            }
+            if metric_group[profiles.len()] == g {
+                let len = &graph.attrs[metric_attr[profiles.len()]].1;
+                length_weights = (0..m).map(|a| if open(a) { len[a] } else { INF }).collect();
+            }
+            cchs.push(cch);
         }
         let arc_edge = c.u32s("arc_edge", Some(m))?;
         let shape_first = c.u32s("shape_first", None)?;
@@ -185,7 +262,7 @@ impl<'a> Pack<'a> {
         let mut edge_arcs = vec![[INVALID; 2]; ne];
         let mut edge_ends = vec![[INVALID; 2]; ne];
         let mut edge_length = vec![0u32; ne];
-        let length = &graph.attrs[metric_attr[profiles.len()]].1;
+        let length = &*graph.attrs[metric_attr[profiles.len()]].1;
         for (a, &ae) in arc_edge.iter().enumerate() {
             let (e, r) = ((ae / 2) as usize, (ae % 2) as usize);
             if e >= ne {
@@ -208,8 +285,8 @@ impl<'a> Pack<'a> {
             return Err(Error::Invalid("edge without arc"));
         }
         let mut edge_mask = vec![0u32; ne];
-        for (k, &attr) in metric_attr.iter().enumerate() {
-            let w = &graph.attrs[attr].1;
+        for k in 0..metric_attr.len() {
+            let w: &[u32] = if k == profiles.len() { &length_weights } else { &graph.attrs[metric_attr[k]].1 };
             let main = largest_scc(&graph.first_out, &graph.head, |a| w[a] != INF);
             for (e, arcs) in edge_arcs.iter().enumerate() {
                 let [u, v] = edge_ends[e];
@@ -232,7 +309,9 @@ impl<'a> Pack<'a> {
             frame,
             profiles,
             graph,
-            cch,
+            metric_group,
+            cchs,
+            length_weights,
             arc_edge,
             shape_first,
             shape_xy,
@@ -245,6 +324,20 @@ impl<'a> Pack<'a> {
             seg_edge,
         })
     }
+}
+
+/// Decimal digits of `x` (section names without `format!`).
+fn itoa(mut x: usize, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (x % 10) as u8;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[i..]).expect("digits")
 }
 
 /// Membership of the largest strongly connected component (ties: the one
@@ -334,8 +427,10 @@ pub struct Parts<'p> {
     pub profiles: &'p [&'p str],
     /// The OSMGRAPH file.
     pub graph: &'p [u8],
-    /// The OSMCCH file.
-    pub cch: &'p [u8],
+    /// Group of each metric.
+    pub groups: &'p [u32],
+    /// The OSMCCH file of each group.
+    pub cchs: &'p [&'p [u8]],
     /// See [`Pack::arc_edge`].
     pub arc_edge: &'p [u32],
     /// See [`Pack::shape_first`].
@@ -358,8 +453,11 @@ impl Parts<'_> {
         w.f64s("frame", &self.frame)
             .u8s("profiles", &names)
             .u8s("graph", self.graph)
-            .u8s("cch", self.cch)
-            .u32s("arc_edge", self.arc_edge)
+            .u32s("groups", self.groups);
+        for (g, c) in self.cchs.iter().enumerate() {
+            w.u8s(&alloc::format!("cch:{g}"), c);
+        }
+        w.u32s("arc_edge", self.arc_edge)
             .u32s("shape_first", self.shape_first)
             .f32s("shape_xy", self.shape_xy)
             .u32s("snap_seg", self.snap_seg);

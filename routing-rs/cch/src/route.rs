@@ -2,8 +2,9 @@
 //!
 //! A [`Router`] owns everything a query needs, allocated once in
 //! [`Router::new`]: one customised [`Metric`] per metric of the pack (the
-//! profiles, then the length metric), the query scratch, the snapping tree,
-//! the path and polyline buffers. [`Router::customize`], [`Router::snap`]
+//! profiles, then the length metric) over the topology of its group, the
+//! query scratch of each group, the snapping tree, the path and polyline
+//! buffers. [`Router::customize`], [`Router::snap`]
 //! and [`Router::route`] allocate nothing.
 //!
 //! # Mid-edge endpoints
@@ -110,12 +111,14 @@ pub struct Router<'a> {
     /// The pack.
     pub pack: Pack<'a>,
     tree: SnapTree,
+    /// Per metric, over the topology of its group.
     metrics: Vec<Metric>,
     /// The weights each metric was customised with (the partial costs of
     /// mid-edge endpoints use them).
     weights: Vec<Vec<u32>>,
     customized: Vec<bool>,
-    query: Query,
+    /// Per group.
+    query: Vec<Query>,
     path: Vec<u32>,
     polyline: Vec<f32>,
     /// The two snap slots: origin and destination.
@@ -126,8 +129,8 @@ impl<'a> Router<'a> {
     /// Allocates everything for `pack`. Metrics start uncustomised.
     pub fn new(pack: Pack<'a>) -> Self {
         let tree = SnapTree::new(&pack);
-        let metrics = (0..pack.metric_count()).map(|_| Metric::new(&pack.cch)).collect();
-        let query = Query::new(&pack.cch);
+        let metrics = (0..pack.metric_count()).map(|k| Metric::new(pack.cch(k))).collect();
+        let query = pack.cchs.iter().map(Query::new).collect();
         let max_points = pack.shape_first.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
         let poly_cap = pack.shape_xy.len() / 2 + 2 * max_points + 4;
         Router {
@@ -156,8 +159,8 @@ impl<'a> Router<'a> {
 
     /// Bytes allocated by the router beyond the pack's own arrays (estimate).
     pub fn bytes(&self) -> usize {
-        self.metrics.len() * (16 * self.pack.cch.arc_count() + 4 * self.pack.graph.edge_count())
-            + 16 * self.pack.cch.node_count()
+        (0..self.metrics.len()).map(|k| 16 * self.pack.cch(k).arc_count() + 4 * self.pack.graph.edge_count()).sum::<usize>()
+            + self.pack.cchs.iter().map(|c| 16 * c.node_count() + 24 * (c.node_count() + 2)).sum::<usize>()
             + self.tree.bytes()
             + 4 * (self.path.len() + self.polyline.len())
     }
@@ -172,23 +175,28 @@ impl<'a> Router<'a> {
         if k >= self.metrics.len() {
             return Err(Error::Invalid("metric index"));
         }
-        let w = &self.pack.graph.attrs[self.pack.metric_attr[k]].1;
+        let w = self.pack.weights(k);
         self.customized[k] = false;
-        self.metrics[k].customize(&self.pack.cch, w)?;
+        self.metrics[k].customize(self.pack.cch(k), w)?;
         self.weights[k].copy_from_slice(w);
         self.customized[k] = true;
         Ok(())
     }
 
     /// Customises metric slot `k` with caller weights (one per arc). The
-    /// snapping masks stay those of the pack's metric `k`.
+    /// snapping masks stay those of the pack's metric `k`, and so does the
+    /// topology: arcs outside its group are not used (their weight is taken
+    /// as [`INF`]).
     pub fn customize_with(&mut self, k: usize, weights: &[u32]) -> Result<(), Error> {
         if k >= self.metrics.len() {
             return Err(Error::Invalid("metric index"));
         }
         self.customized[k] = false;
-        self.metrics[k].customize(&self.pack.cch, weights)?;
-        self.weights[k].copy_from_slice(weights);
+        self.metrics[k].customize(self.pack.cch(k), weights)?;
+        let cch = self.pack.cch(k);
+        for (a, (d, &w)) in self.weights[k].iter_mut().zip(weights).enumerate() {
+            *d = if cch.edge_arc[a] == INVALID && cch.edge_dir[a] == crate::topology::DIR_NONE && !self_loop_in(cch, &self.pack, a) { INF } else { w };
+        }
         self.customized[k] = true;
         Ok(())
     }
@@ -270,7 +278,8 @@ impl<'a> Router<'a> {
         }
         let exits = [(sv, part(weight(sf), 1.0 - s.frac)), (su, part(weight(sb), s.frac))];
         let entries = [(tu, part(weight(tf), t.frac)), (tv, part(weight(tb), 1.0 - t.frac))];
-        let (cch, metric) = (&pack.cch, &self.metrics[k]);
+        let (cch, metric) = (pack.cch(k), &self.metrics[k]);
+        let query = &mut self.query[pack.metric_group[k]];
         let mut last = (INVALID, INVALID);
         for (i, &(x, cx)) in exits.iter().enumerate() {
             if cx == INF {
@@ -280,9 +289,9 @@ impl<'a> Router<'a> {
                 if cy == INF {
                     continue;
                 }
-                let d = self.query.distance(cch, metric, x, y);
+                let d = query.distance(cch, metric, x, y);
                 route.queries += 1;
-                route.visited += self.query.visited;
+                route.visited += query.visited;
                 last = (x, y);
                 if d == INF {
                     continue;
@@ -326,11 +335,11 @@ impl<'a> Router<'a> {
                 let (x, _) = exits[best.1];
                 let (y, _) = entries[best.2];
                 if last != (x, y) {
-                    self.query.distance(cch, metric, x, y);
+                    query.distance(cch, metric, x, y);
                     route.queries += 1;
-                    route.visited += self.query.visited;
+                    route.visited += query.visited;
                 }
-                let arcs = match self.query.path_into(cch, metric, &mut self.path) {
+                let arcs = match query.path_into(cch, metric, &mut self.path) {
                     Ok(n) => n,
                     Err(crate::query::UnpackError::Overflow) => return Err(RouteError::Overflow),
                     Err(_) => return Err(RouteError::Inconsistent),
@@ -393,6 +402,13 @@ impl<'a> Router<'a> {
         route.length_dm = length.min(u64::from(INF - 1)) as u32;
         Ok(route)
     }
+}
+
+/// Whether arc `a` is a self-loop at a vertex of the topology (in it, but
+/// mapped to no arc).
+fn self_loop_in(cch: &crate::topology::Cch, pack: &Pack, a: usize) -> bool {
+    let v = pack.graph.head[a];
+    pack.graph.first_out[v as usize] as usize <= a && a < pack.graph.first_out[v as usize + 1] as usize && cch.rank_of(v).is_some()
 }
 
 /// The polyline being written, bounded by its buffer.

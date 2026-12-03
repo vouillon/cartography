@@ -36,19 +36,22 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
 (** {1 Cell packs (M8)}
 
     A cell pack ({!Map_format.Route_pack.read_cells_manifest}) is opened from its
-    manifest; the skeleton T and the cells are then fetched by HTTP range from the
-    chunks file and loaded one by one ([rt_cells_load]: each load may grow the memory
-    and moves the polyline arena, so the views are made again after it). A snap or a
-    route answers [2] when it needs an unloaded cell ({!need_cell}): fetch it
-    ({!fetch_part}), customise and retry. *)
+    manifest; per profile group, the skeleton T and the cells are then fetched by HTTP
+    range from the chunks file with their geometry chunks (adjacent chunks in one
+    request) and loaded ([rt_cells_load]: each load may grow the memory and moves the
+    polyline arena, so the views are made again after it). A metric needs only its
+    group's chunks: switching to a profile of another group fetches that group's T (and
+    then its cells as they are asked for), never the other group's. A snap or a route
+    answers [2] when it needs an unloaded cell ({!need_cell}): fetch it ({!fetch_cells}),
+    customise and retry. *)
 
 type cells = {
   manifest : Map_format.Route_pack.cells_manifest;
   chunks_url : string;
-  loaded : bool array;  (** Per chunk: 0 T, [c + 1] cell [c], then the defaults. *)
+  loaded : bool array;  (** Per chunk. *)
   pending : (int, unit Promise.t) Hashtbl.t;
   mutable fetched : float;  (** Bytes fetched, manifest included. *)
-  mutable fetches : int;
+  mutable fetches : int;  (** HTTP requests, manifest excluded. *)
   mutable cell_ms : float;  (** Last customisation: the cells' step, ms. *)
   mutable t_ms : float;  (** ... and T's. *)
   mutable custom_cells : int;  (** Cells customised by the last customisation. *)
@@ -57,21 +60,37 @@ type cells = {
 
 val open_any : exports -> Typed_array.arrayBuffer Js.t -> url:string -> hybrid:bool -> t Promise.t
 (** A monolithic pack ({!open_}), or a cell pack's manifest ([url] ends in [.rcells]; the
-    chunks are [NAME.rchunks]): opened, the skeleton fetched and loaded, in the hybrid
-    mode if asked. *)
+    chunks are [NAME.rchunks]): opened, in the hybrid mode if asked; nothing fetched yet
+    ({!fetch_group}). *)
 
 val open_cells : exports -> Typed_array.arrayBuffer Js.t -> chunks_url:string -> t
 (** Opens a cell pack's manifest; nothing is loaded. *)
 
 val cells : t -> cells option
+
 val is_loaded : t -> int -> bool
+(** A chunk. *)
+
+val part_loaded : t -> int -> bool
+
+val group_of_metric : t -> int -> int
+(** 0 for a monolithic pack. *)
+
+val fetch_chunks : t -> int list -> unit Promise.t
+(** Fetches (once) and loads chunks; each needs what it depends on to be loaded or among
+    them. Forgets the customisations. *)
+
+val fetch_group : t -> int -> unit Promise.t
+(** A group's skeleton T and its geometry. *)
 
 val fetch_part : t -> int -> unit Promise.t
-(** Fetches (once) and loads part [p] (0: T, [c + 1]: cell [c]); forgets the
-    customisations. *)
+(** A part, its geometry, and for a cell its group's T. *)
 
 val fetch_cells : t -> int list -> unit Promise.t
-(** Cells (ids). *)
+(** Cells (indices over all groups), as {!fetch_part}. *)
+
+val fetch_defaults : t -> int -> unit Promise.t
+(** The hybrid defaults of metric [k] (and its group's T), if the pack has them. *)
 
 val need_cell : t -> int
 (** The cell asked for by the last snap or route that answered 2. *)

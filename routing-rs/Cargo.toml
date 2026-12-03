@@ -15,7 +15,10 @@ members = ["cch", "cch-build"]
 opt-level = 3
 codegen-units = 1
 lto = true
-panic = "abort"
+# No `panic = "abort"`: with it, `cargo test --release` builds the cch library
+# twice (abort, and unwind for the test harness) to the same file names (its
+# cdylib crate type drops the hash from them). wasm32-unknown-unknown aborts
+# on panic anyway: the module is the same.
 
 # Tests run real graphs; keep checks on but optimise.
 [profile.dev]

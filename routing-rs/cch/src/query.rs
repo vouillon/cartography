@@ -105,15 +105,15 @@ impl Query {
 
     /// Shortest-path distance from original node `s` to original node `t`
     /// under `metric`, or [`INF`] if `t` is unreachable (or an id is out of
-    /// range). The path can then be unpacked with [`Query::path`].
+    /// range, or not in the topology). The path can then be unpacked with [`Query::path`].
     pub fn distance(&mut self, cch: &Cch, metric: &Metric, s: u32, t: u32) -> u32 {
         self.reset(cch);
         self.visited = 0;
         let n = cch.node_count();
-        if s as usize >= n || t as usize >= n || self.fwd.len() != n || metric.w.len() != cch.arc_count() {
+        let (Some(rs), Some(rt)) = (cch.rank_of(s), cch.rank_of(t)) else { return INF };
+        if self.fwd.len() != n || metric.w.len() != cch.arc_count() {
             return INF;
         }
-        let (rs, rt) = (cch.rank[s as usize], cch.rank[t as usize]);
         self.last_s = rs;
         self.last_t = rt;
         self.fwd[rs as usize] = 0;

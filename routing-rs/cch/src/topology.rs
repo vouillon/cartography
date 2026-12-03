@@ -19,6 +19,12 @@
 //!   rank) or down along it. Self-loops map to no arc. Parallel edges map
 //!   to the same arc; which one wins is metric-dependent and decided at
 //!   customisation.
+//! - **Topology of a subgraph.** A topology may cover only part of the
+//!   graph (the arcs open to a group of profiles, PLAN.md M8): its ranks
+//!   are then given to the vertices of those arcs only (`order` is shorter
+//!   than `rank`, absent vertices have rank [`INVALID`]), and the arcs left
+//!   out map to no arc, like self-loops. Vertex and edge ids stay those of
+//!   the whole graph.
 //! - **Separator tree.** The nested dissection that produced the order
 //!   ([`SeparatorTree`]), kept so that the CCH can later be cut into
 //!   downloadable cells (PLAN.md M8).
@@ -26,20 +32,21 @@
 //! # File format
 //!
 //! A [`crate::flat`] container with magic `OSMCCH\0\0`, version 1. With
-//! `n` nodes, `a` arcs, `m` original edges and `k` separator tree nodes:
+//! `n` ranks, `N` graph vertices (`N = n` unless a subgraph), `a` arcs, `m`
+//! original edges and `k` separator tree nodes:
 //!
 //! | name             | type | count | content                                        |
 //! | :--------------- | :--- | :---- | :--------------------------------------------- |
 //! | `order`          | u32  | n     | rank → original node id                        |
-//! | `rank`           | u32  | n     | original node id → rank                        |
+//! | `rank`           | u32  | N     | original node id → rank, `0xFFFFFFFF` for a vertex outside the topology |
 //! | `up_first_out`   | u32  | n + 1 | CSR offsets of the upward graph                |
 //! | `up_head`        | u32  | a     | upper endpoint (rank) of each arc              |
 //! | `parent`         | u32  | n     | elimination-tree parent, `0xFFFFFFFF` for roots |
 //! | `down_first_out` | u32  | n + 1 | CSR offsets of the downward index              |
 //! | `down_tail`      | u32  | a     | lower endpoint (rank) of the arc               |
 //! | `down_arc`       | u32  | a     | arc id                                         |
-//! | `edge_arc`       | u32  | m     | arc of each original edge, `0xFFFFFFFF` for self-loops |
-//! | `edge_dir`       | u8   | m     | 0 = up, 1 = down, 2 = self-loop                |
+//! | `edge_arc`       | u32  | m     | arc of each original edge, `0xFFFFFFFF` for self-loops and edges outside the topology |
+//! | `edge_dir`       | u8   | m     | 0 = up, 1 = down, 2 = none (self-loop, or outside) |
 //! | `sep_parent`     | u32  | k     | separator tree parent, `0xFFFFFFFF` for the root |
 //! | `sep_begin`      | u32  | k     | first rank of the subtree                      |
 //! | `sep_own_begin`  | u32  | k     | first rank owned by the tree node itself       |
@@ -63,7 +70,7 @@ pub const VERSION: u32 = 1;
 pub const DIR_UP: u8 = 0;
 /// The original edge runs from the higher to the lower rank.
 pub const DIR_DOWN: u8 = 1;
-/// Self-loop: not represented in the CCH.
+/// Self-loop, or an edge outside the topology: not represented in the CCH.
 pub const DIR_NONE: u8 = 2;
 
 /// The nested-dissection tree, in rank space.
@@ -157,7 +164,8 @@ impl SeparatorTree<'_> {
         d
     }
 
-    fn into_owned(self) -> SeparatorTree<'static> {
+    /// An owned copy.
+    pub fn into_owned(self) -> SeparatorTree<'static> {
         SeparatorTree {
             parent: Cow::Owned(self.parent.into_owned()),
             begin: Cow::Owned(self.begin.into_owned()),
@@ -173,7 +181,7 @@ impl SeparatorTree<'_> {
 pub struct Cch<'a> {
     /// Rank → original node id.
     pub order: Cow<'a, [u32]>,
-    /// Original node id → rank.
+    /// Original node id → rank ([`INVALID`] outside a subgraph's topology).
     pub rank: Cow<'a, [u32]>,
     /// Upward CSR offsets, length n + 1.
     pub up_first_out: Cow<'a, [u32]>,
@@ -196,9 +204,21 @@ pub struct Cch<'a> {
 }
 
 impl<'a> Cch<'a> {
-    /// Number of nodes.
+    /// Number of nodes (ranks).
     pub fn node_count(&self) -> usize {
         self.order.len()
+    }
+
+    /// Number of vertices of the graph (`rank`'s length; more than the
+    /// ranks for the topology of a subgraph).
+    pub fn graph_node_count(&self) -> usize {
+        self.rank.len()
+    }
+
+    /// Rank of graph vertex `u`, if it is in the topology.
+    #[inline]
+    pub fn rank_of(&self, u: u32) -> Option<u32> {
+        self.rank.get(u as usize).copied().filter(|&r| r != INVALID)
     }
 
     /// Number of upward arcs.
@@ -260,13 +280,16 @@ impl<'a> Cch<'a> {
         if n >= (1 << 31) || a >= INVALID as usize || m >= (1 << 31) {
             return Err(Error::Invalid("too large for u32 ids"));
         }
-        if self.rank.len() != n || self.parent.len() != n {
+        if self.rank.len() < n || self.rank.len() >= INVALID as usize || self.parent.len() != n {
             return Err(Error::BadSection("rank/parent"));
         }
         for (x, &u) in self.order.iter().enumerate() {
-            if u as usize >= n || self.rank[u as usize] as usize != x {
+            if u as usize >= self.rank.len() || self.rank[u as usize] as usize != x {
                 return Err(Error::Invalid("order and rank are not inverse permutations"));
             }
+        }
+        if self.rank.iter().filter(|&&r| r != INVALID).count() != n {
+            return Err(Error::Invalid("order and rank are not inverse permutations"));
         }
         check_first_out(&self.up_first_out, n, a, "up_first_out")?;
         for x in 0..n as u32 {
@@ -325,7 +348,7 @@ impl<'a> Cch<'a> {
         let edge_arc = c.u32s("edge_arc", None)?;
         let m = edge_arc.len();
         let cch = Cch {
-            rank: c.u32s("rank", Some(n))?,
+            rank: c.u32s("rank", None)?,
             up_first_out: c.u32s("up_first_out", Some(n + 1))?,
             parent: c.u32s("parent", Some(n))?,
             down_first_out: c.u32s("down_first_out", Some(n + 1))?,

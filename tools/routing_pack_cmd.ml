@@ -32,14 +32,16 @@ let cch_binary given =
 
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
-let run_cch binary graph =
+(* Temporary files (the graph, one topology at a time) go to Filename.get_temp_dir_name:
+   $TMPDIR, else /tmp. *)
+let run_cch binary graph ~open_ =
   let tmp ext = Filename.temp_file "osmq-routing-pack" ext in
   let g = tmp ".graph" and c = tmp ".cch" in
   Fun.protect
     ~finally:(fun () -> List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) [ g; c ])
     (fun () ->
       Out_channel.with_open_bin g (fun oc -> Out_channel.output_string oc graph);
-      let cmd = Filename.quote_command binary [ "build"; g; c ] in
+      let cmd = Filename.quote_command binary [ "build"; g; c; "--open"; String.concat "," open_ ] in
       Printf.printf "running %s\n%!" cmd;
       (match Unix.system cmd with
       | Unix.WEXITED 0 -> ()
@@ -64,7 +66,7 @@ let frame_of db map =
       | Some (min_lon, min_lat, max_lon, max_lat) -> Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
-(* The cell pack (version 2) of a version-1 pack, by the Rust tool. *)
+(* The cell pack (format 3) of the pack, by the Rust tool. *)
 let run_cells binary pack ~max =
   let prefix = Filename.remove_extension pack in
   let cmd = Filename.quote_command binary [ "cells"; pack; prefix; "--max"; string_of_int max ] in
@@ -73,7 +75,7 @@ let run_cells binary pack ~max =
   | Unix.WEXITED 0 -> ()
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
-let routing_pack dir out map cch cells =
+let routing_pack dir out map cch cells groups =
   guard (fun () ->
       let open Osm_routing in
       let db = Db.open_ dir in
@@ -81,14 +83,22 @@ let routing_pack dir out map cch cells =
       (* Materialised tables are reused when their plans and inputs did not change. *)
       let r = Extract.run (Extract.in_db db) (Extract.base_of_db db) in
       let frame = frame_of db map in
-      let pack, s = Routing_pack.build ~frame ~cch:(run_cch (cch_binary cch)) ~vertices:r.vertices ~edges:r.edges in
+      let pack, s =
+        Routing_pack.build ~frame ~groups ~cch:(run_cch (cch_binary cch)) ~vertices:r.vertices ~edges:r.edges
+      in
       let bytes = Route_pack.to_bytes pack in
       Out_channel.with_open_bin out (fun oc -> Out_channel.output_bytes oc bytes);
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out (Bytes.length bytes)
         (Sys.time () -. c0)
         (Unix.gettimeofday () -. t0);
-      Printf.printf "  graph: %d nodes, %d arcs (%d bytes); cch %d bytes\n" s.graph.nodes s.graph.arcs
-        (String.length pack.graph) (String.length pack.cch);
+      Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes s.graph.arcs (String.length pack.graph);
+      Array.iteri
+        (fun g c ->
+          let names =
+            List.filteri (fun k _ -> pack.groups.(k) = g) (Array.to_list pack.profiles @ [ "length" ])
+          in
+          Printf.printf "  group %d (%s): topology %d bytes\n" g (String.concat "," names) (String.length c))
+        pack.cchs;
       List.iter (fun (p, k) -> Printf.printf "  %-8s %d arcs open\n" p k) s.graph.open_arcs;
       Printf.printf "  %d edges, %d shape points, %d segments to snap to\n" s.edges s.shape_points s.segments;
       Printf.printf "  frame origin %.0f %.0f (%s)\n" frame.origin_x frame.origin_y
@@ -126,15 +136,28 @@ let routing_pack_cmd =
       & opt (some int) None
       & info [ "cells" ] ~docv:"N"
           ~doc:
-            "Also write the pack in cells of at most $(docv) vertices (version 2, M8): FILE.rcells \
-             (manifest) and FILE.rchunks, next to FILE.routing.")
+            "Also write the pack in cells of at most $(docv) vertices per group (format 3, M8): \
+             FILE.rcells (manifest) and FILE.rchunks, next to FILE.routing.")
+  in
+  let groups =
+    Arg.(
+      value
+      & opt string "car;bicycle,foot,length"
+      & info [ "groups" ] ~docv:"SPEC"
+          ~doc:
+            "Profile groups, one CCH topology each: groups separated by ';', profiles by ','; \
+             $(b,length) names the group of the length metric (default: the last group). \
+             $(b,car;bicycle;foot,length) gives one topology per profile, \
+             $(b,car,bicycle,foot,length) a single one.")
   in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
-         "Build the routing pack of the browser client (M7): graph, CCH topology, edge shapes in \
-          the map's frame, snapping segments, in one file. Extracts the routing graph first if \
-          needed.")
-    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch $ cells)
+         "Build the routing pack of the browser client (format 3, M7/M8): graph, one CCH \
+          topology per profile group, edge shapes in the map's frame, snapping segments, in one \
+          file. Extracts the routing graph first if needed. The graph and each topology pass \
+          through temporary files in the directory named by $(b,TMPDIR) (default /tmp): set it to a disk directory for a \
+          large extract (the graph of Ile-de-France is about 100 MB).")
+    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch $ cells $ groups)
 
 let cmds = [ routing_pack_cmd ]

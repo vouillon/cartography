@@ -4,7 +4,7 @@ module Route_pack = Map_format.Route_pack
 type exports = Js.Unsafe.any
 
 (* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs. *)
-let abi_version = 1
+let abi_version = 2
 let out_len = 64
 let out_version = 0
 let out_poly_capacity = 2
@@ -25,10 +25,10 @@ type float64s = (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1
 type cells = {
   manifest : Route_pack.cells_manifest;
   chunks_url : string;
-  loaded : bool array;  (** Per part: 0 T, c + 1 cell c. *)
+  loaded : bool array;  (** Per chunk. *)
   pending : (int, unit Promise.t) Hashtbl.t;
   mutable fetched : float;  (** Bytes fetched (manifest included). *)
-  mutable fetches : int;
+  mutable fetches : int;  (** HTTP requests. *)
   mutable cell_ms : float;  (** Last customisation: the cells' step. *)
   mutable t_ms : float;  (** ... and T's. *)
   mutable custom_cells : int;
@@ -125,6 +125,7 @@ let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
     {
       h_frame = m.c_frame;
       h_profiles = m.c_profiles;
+      h_groups = m.c_metric_group;
       h_bytes = m.c_bytes;
       h_arcs = 0;
       h_edges = m.c_edges;
@@ -145,7 +146,7 @@ let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
           {
             manifest = m;
             chunks_url;
-            loaded = Array.make (Array.length m.c_offsets - 1) false;
+            loaded = Array.make (Route_pack.chunk_count m) false;
             pending = Hashtbl.create 16;
             fetched = float len;
             fetches = 0;
@@ -164,22 +165,29 @@ let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
     }
   in
   make_views t;
+  if int_of_float t.out.{out_version} <> abi_version then
+    failwith (Printf.sprintf "routing: runtime interface version %.0f, expected %d" t.out.{out_version} abi_version);
   t
 
 let cells t = t.cells
 let cells_exn t = match t.cells with Some c -> c | None -> invalid_arg "Routing: not a cell pack"
 
 (* A load moves the polyline arena (and may grow the memory): views again. *)
-let load_part t part (buf : Typed_array.arrayBuffer Js.t) =
+let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) =
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in
-  let s = int_of_float (call t.exports "rt_cells_load" [| num t.handle; int part; num ptr; int len |]) in
+  let s = int_of_float (call t.exports "rt_cells_load" [| num t.handle; int chunk; num ptr; int len |]) in
   make_views t;
-  if s <> 0 then failwith (Printf.sprintf "routing: chunk %d rejected (%d)" part s);
-  c.loaded.(part) <- true;
+  if s <> 0 then failwith (Printf.sprintf "routing: chunk %d rejected (%d)" chunk s);
+  c.loaded.(chunk) <- true;
   Array.fill t.customized 0 (Array.length t.customized) false
 
-let is_loaded t part = match t.cells with Some c -> c.loaded.(part) | None -> true
+let is_loaded t chunk = match t.cells with Some c -> c.loaded.(chunk) | None -> true
+
+let part_loaded t p =
+  match t.cells with Some c -> c.loaded.(c.manifest.c_part_chunk.(p)) | None -> true
+
+let group_of_metric t k = match t.cells with Some c -> c.manifest.c_metric_group.(k) | None -> 0
 
 let fetch_range url (offset, len) =
   let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
@@ -192,26 +200,74 @@ let fetch_range url (offset, len) =
       else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
   |> Promise.map (fun ((b : Typed_array.arrayBuffer Js.t), whole) -> if whole then b##slice offset (offset + len) else b)
 
-let fetch_part t part =
-  let c = cells_exn t in
-  if c.loaded.(part) then Promise.resolve ()
-  else
-    match Hashtbl.find_opt c.pending part with
-    | Some p -> p
-    | None ->
-        let range = Route_pack.chunk_range c.manifest part in
-        let p =
-          fetch_range c.chunks_url range
-          |> Promise.map (fun buf ->
-              Hashtbl.remove c.pending part;
-              c.fetched <- c.fetched +. float buf##.byteLength;
-              c.fetches <- c.fetches + 1;
-              if not c.loaded.(part) then load_part t part buf)
-        in
-        Hashtbl.replace c.pending part p;
-        p
+(* Runs of consecutive chunk ids (adjacent in the file): one request each. *)
+let runs ids =
+  List.fold_left
+    (fun acc ch -> match acc with (a, b) :: rest when ch = b + 1 -> (a, ch) :: rest | _ -> (ch, ch) :: acc)
+    [] ids
+  |> List.rev
 
-let fetch_cells t cells = Promise.all (List.map (fun c -> fetch_part t (c + 1)) cells) |> Promise.map ignore
+let fetch_chunks t chunks =
+  let c = cells_exn t in
+  let chunks = List.sort_uniq compare chunks in
+  let todo = List.filter (fun ch -> not (c.loaded.(ch) || Hashtbl.mem c.pending ch)) chunks in
+  let waits = List.filter_map (fun ch -> Hashtbl.find_opt c.pending ch) chunks in
+  if todo = [] then Promise.all waits |> Promise.map ignore
+  else begin
+    let offset ch = fst (Route_pack.chunk_range c.manifest ch) in
+    let fetch (a, b) =
+      let o = offset a in
+      let e = offset b + snd (Route_pack.chunk_range c.manifest b) in
+      fetch_range c.chunks_url (o, e - o)
+      |> Promise.map (fun (buf : Typed_array.arrayBuffer Js.t) ->
+          c.fetched <- c.fetched +. float buf##.byteLength;
+          c.fetches <- c.fetches + 1;
+          List.init (b - a + 1) (fun i ->
+              let ch = a + i in
+              let off, len = Route_pack.chunk_range c.manifest ch in
+              (ch, buf##slice (off - o) (off - o + len))))
+    in
+    (* Loaded in increasing id order, after the pending chunks they may need: a chunk
+       never needs a later one (geometry before its parts, T before its cells). *)
+    let p =
+      Promise.all (List.map fetch (runs todo))
+      |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> List.concat l))
+      |> Promise.map (fun bufs ->
+          List.iter
+            (fun (ch, buf) ->
+              Hashtbl.remove c.pending ch;
+              if not c.loaded.(ch) then load_chunk t ch buf)
+            (List.sort (fun (a, _) (b, _) -> compare a b) bufs))
+    in
+    List.iter (fun ch -> Hashtbl.replace c.pending ch p) todo;
+    p
+  end
+
+(* The chunks part [p] needs: its group's T (for a cell) and their geometry. *)
+let part_needs m p =
+  let g =
+    let rec find g = if g + 1 < m.Route_pack.c_groups && m.c_group_t_part.(g + 1) <= p then find (g + 1) else g in
+    find 0
+  in
+  let t = Route_pack.t_part m g in
+  (if t <> p then Route_pack.part_chunks m t else []) @ Route_pack.part_chunks m p
+
+let fetch_part t p =
+  let c = cells_exn t in
+  fetch_chunks t (part_needs c.manifest p)
+
+let fetch_group t g = fetch_part t (Route_pack.t_part (cells_exn t).manifest g)
+
+let fetch_cells t cells =
+  let c = cells_exn t in
+  fetch_chunks t (List.concat_map (fun cell -> part_needs c.manifest (Route_pack.cell_part c.manifest cell)) cells)
+
+let fetch_defaults t k =
+  let c = cells_exn t in
+  match Route_pack.defaults_chunk c.manifest k with
+  | None -> Promise.resolve ()
+  | Some d -> fetch_chunks t (part_needs c.manifest (Route_pack.t_part c.manifest c.manifest.c_metric_group.(k)) @ [ d ])
+
 let need_cell t = int_of_float t.out.{out_need_cell}
 
 let set_hybrid t on =
@@ -295,5 +351,5 @@ let open_any exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
   else begin
     let t = open_cells exports buf ~chunks_url:(Filename.remove_extension url ^ ".rchunks") in
     if hybrid && not (set_hybrid t true) then failwith "routing: this cell pack has no hybrid defaults";
-    fetch_part t 0 |> Promise.map (fun () -> t)
+    Promise.resolve t
   end

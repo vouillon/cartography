@@ -1,5 +1,6 @@
 open Js_of_ocaml
 open Map_format
+module Route_pack = Map_format.Route_pack
 
 let now () = Js.to_float (Performance.performance##now)
 
@@ -39,8 +40,15 @@ let routing t = t.routing
 let profile t = t.profile
 let profile_names t = (Routing.header t.routing).h_profiles
 
+(* On a cell pack, the skeleton T of the group of metric [k] is loaded. *)
+let group_ready t k =
+  match Routing.cells t.routing with
+  | None -> true
+  | Some c -> Routing.part_loaded t.routing (Route_pack.t_part c.manifest c.manifest.c_metric_group.(k))
+
+(* A no-op until the metric's group is loaded (cell packs). *)
 let customize t k =
-  if not (Routing.is_customized t.routing k) then begin
+  if group_ready t k && not (Routing.is_customized t.routing k) then begin
     let t0 = now () in
     Routing.customize t.routing k;
     t.customize_ms.(k) <- now () -. t0
@@ -72,8 +80,19 @@ let create overlays routing ~profile =
       pending = 0;
     }
   in
-  customize t profile;
-  (* Test hooks of cell packs: load every cell (a promise), the hybrid mode. *)
+  (* A cell pack starts with nothing loaded: the skeleton of the profile's group, then
+     its customisation. *)
+  (match Routing.cells routing with
+  | Some c when not (group_ready t profile) ->
+      t.pending <- t.pending + 1;
+      ignore
+        (Routing.fetch_group routing c.manifest.c_metric_group.(profile)
+        |> Promise.map (fun () ->
+            t.pending <- t.pending - 1;
+            customize t t.profile))
+  | _ -> customize t profile);
+  (* Test hooks of cell packs: load every cell of every group (a promise), the hybrid
+     mode. *)
   (match Routing.cells routing with
   | None -> ()
   | Some c ->
@@ -151,15 +170,16 @@ let log_entry t =
 
 (* ---- Snapping and routing, fetching cells as needed (cell packs) ---- *)
 
-(* Runs [step] until it is done; [`Need c] fetches cell [c], customises the profile
-   and tries again (unless a newer request came meanwhile). *)
+(* Runs [step] until it is done; [`Fetch f] fetches what [f] says (a cell, or the
+   skeleton of the profile's group), customises the profile and tries again (unless a
+   newer request came meanwhile). *)
 let rec drive t gen step k =
   match step () with
   | `Done -> k ()
-  | `Need c ->
+  | `Fetch f ->
       t.pending <- t.pending + 1;
       ignore
-        (Routing.fetch_part t.routing (c + 1)
+        (f ()
         |> Promise.map (fun () ->
             t.pending <- t.pending - 1;
             if gen = t.gen then begin
@@ -169,17 +189,21 @@ let rec drive t gen step k =
         |> Promise.catch (fun e ->
             t.pending <- t.pending - 1;
             let text : Js.js_string Js.t = Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] in
-            Gl.report ("routing: fetching a cell: " ^ Js.to_string text);
+            Gl.report ("routing: fetching routing data: " ^ Js.to_string text);
             Promise.resolve ()))
+
+let need_cell t () = Routing.fetch_cells t.routing [ Routing.need_cell t.routing ]
 
 let snap_step t slot () =
   match t.points.(slot) with
   | None -> `Done
+  | Some _ when not (group_ready t t.profile) ->
+      `Fetch (fun () -> Routing.fetch_group t.routing (Routing.group_of_metric t.routing t.profile))
   | Some p ->
       let t0 = now () in
       let s = Routing.snap t.routing ~slot ~metric:t.profile ~x:p.qx ~y:p.qy ~max_dist:Float.infinity in
       t.snap_ms <- now () -. t0;
-      if s = 2 then `Need (Routing.need_cell t.routing)
+      if s = 2 then `Fetch (need_cell t)
       else begin
         if s < 0 then Gl.report (Printf.sprintf "routing: rt_snap error %d" s);
         `Done
@@ -193,7 +217,7 @@ let route_step t () =
       let t0 = now () in
       t.status <- Routing.route r ~metric:t.profile;
       t.route_ms <- now () -. t0;
-      if t.status = 2 then `Need (Routing.need_cell r)
+      if t.status = 2 then `Fetch (need_cell t)
       else begin
         if t.status < 0 then Gl.report (Printf.sprintf "routing: rt_route error %d" t.status);
         log_entry t;
@@ -211,8 +235,8 @@ let around_endpoints t =
       let a = Routing.snapped t.routing 0 and b = Routing.snapped t.routing 1 in
       let m = 500. +. (0.25 *. Float.hypot (a.x -. b.x) (a.y -. b.y)) in
       List.filter
-        (fun cell -> not (Routing.is_loaded t.routing (cell + 1)))
-        (Map_format.Route_pack.cells_in_box c.manifest
+        (fun cell -> not (Routing.part_loaded t.routing (Route_pack.cell_part c.manifest cell)))
+        (Route_pack.cells_in_box c.manifest c.manifest.c_metric_group.(t.profile)
            (Float.min a.x b.x -. m) (Float.min a.y b.y -. m) (Float.max a.x b.x +. m) (Float.max a.y b.y +. m))
   | _ -> []
 
@@ -224,18 +248,18 @@ let finish t =
 let defaults_needed t =
   match Routing.cells t.routing with
   | Some c when c.hybrid -> (
-      match Map_format.Route_pack.defaults_part c.manifest t.profile with
-      | Some p when not c.loaded.(p) -> Some p
+      match Route_pack.defaults_chunk c.manifest t.profile with
+      | Some ch when not c.loaded.(ch) -> Some t.profile
       | _ -> None)
   | _ -> None
 
 let reroute_gen t gen =
   let go () = drive t gen (route_step t) (fun () -> finish t) in
   match (defaults_needed t, around_endpoints t) with
-  | Some p, _ ->
+  | Some k, _ ->
       t.pending <- t.pending + 1;
       ignore
-        (Routing.fetch_part t.routing p
+        (Routing.fetch_defaults t.routing k
         |> Promise.map (fun () ->
             t.pending <- t.pending - 1;
             if gen = t.gen then go ()))
@@ -298,6 +322,20 @@ let marker_at t cam (px, py) =
 
 (* ---- HUD ---- *)
 
+(* Loaded cells of group [g] (all groups: -1). *)
+let loaded_cells t g =
+  match Routing.cells t.routing with
+  | None -> 0
+  | Some c ->
+      let n = ref 0 in
+      for cell = 0 to c.manifest.c_cells - 1 do
+        let p = Route_pack.cell_part c.manifest cell in
+        if (g < 0 || Route_pack.t_part c.manifest g < p && p <= Route_pack.t_part c.manifest g + c.manifest.c_group_cells.(g))
+           && Routing.part_loaded t.routing p
+        then incr n
+      done;
+      !n
+
 let duration ds =
   let s = Float.round (ds /. 10.) in
   if s < 60. then Printf.sprintf "%.0f s" s
@@ -339,15 +377,11 @@ let hud_lines t =
   match Routing.cells r with
   | None -> []
   | Some c ->
-      let loaded = ref 0 in
-      for i = 1 to c.manifest.c_cells do
-        if c.loaded.(i) then incr loaded
-      done;
-      let loaded = !loaded in
-      let total = c.manifest.c_offsets.(Array.length c.manifest.c_offsets - 1) in
+      let g = c.manifest.c_metric_group.(t.profile) in
+      let loaded = loaded_cells t g and total = c.manifest.c_offsets.(Array.length c.manifest.c_offsets - 1) in
       [
-        Printf.sprintf "cells %d/%d (%s) · fetched %.2f of %.1f MB (%d requests%s) · customise: %d cells %s, T %s"
-          loaded c.manifest.c_cells (if c.hybrid then "hybrid" else "strict") (c.fetched /. 1e6) (total /. 1e6)
+        Printf.sprintf "cells of group %d: %d/%d (%s) · fetched %.2f of %.1f MB (%d requests%s) · customise: %d cells %s, T %s"
+          g loaded c.manifest.c_group_cells.(g) (if c.hybrid then "hybrid" else "strict") (c.fetched /. 1e6) (total /. 1e6)
           c.fetches
           (if t.pending > 0 then Printf.sprintf ", %d in flight" t.pending else "")
           c.custom_cells (ms c.cell_ms) (ms c.t_ms);
@@ -410,7 +444,20 @@ let state t =
                  (Js.Unsafe.obj
                     [|
                       ("count", jfloat (float c.manifest.c_cells));
-                      ("loaded", jfloat (float (List.length (List.filter (fun i -> c.loaded.(i)) (List.init c.manifest.c_cells (fun i -> i + 1))))));
+                      ("loaded", jfloat (float (loaded_cells t (-1))));
+                      ("group", jfloat (float c.manifest.c_metric_group.(t.profile)));
+                      ( "groups",
+                        inj
+                          (Js.array
+                             (Array.init c.manifest.c_groups (fun g ->
+                                  inj
+                                    (Js.Unsafe.obj
+                                       [|
+                                         ("cells", jfloat (float c.manifest.c_group_cells.(g)));
+                                         ("loaded", jfloat (float (loaded_cells t g)));
+                                         ( "skeleton",
+                                           inj (Js.bool (Routing.part_loaded t.routing (Route_pack.t_part c.manifest g))) );
+                                       |])))) );
                       ("fetched", jfloat c.fetched);
                       ("fetches", jfloat (float c.fetches));
                       ("total", jfloat c.manifest.c_offsets.(Array.length c.manifest.c_offsets - 1));
@@ -494,8 +541,10 @@ let timings t (queries : Js.Unsafe.any) ~runs =
         Array.init 6 (fun j -> Js.float_of_number (Js.Optdef.get (Js.array_get q j) (fun () -> Js.number_of_float nan))))
   in
   Array.iter (fun a -> customize t (int_of_float a.(0))) q;
-  (* Each block snaps both points of every query, then does the step measured; the
-     minimum of [runs] blocks. *)
+  (* Each block snaps both points of every query, then does the step measured [reps]
+     times on that snap (so that a step's time is not lost in the noise of the snaps'
+     when the blocks are subtracted); the minimum of [runs] blocks. *)
+  let reps = 8 in
   let block step =
     let best = ref infinity in
     for _ = 1 to runs do
@@ -506,13 +555,18 @@ let timings t (queries : Js.Unsafe.any) ~runs =
           if
             Routing.snap r ~slot:0 ~metric:k ~x:a.(1) ~y:a.(2) ~max_dist:a.(5) = 0
             && Routing.snap r ~slot:1 ~metric:k ~x:a.(3) ~y:a.(4) ~max_dist:a.(5) = 0
-          then step k)
+          then
+            for _ = 1 to reps do
+              step k
+            done)
         q;
       best := Float.min !best (now () -. t0)
     done;
     !best
   in
   let snaps = block (fun _ -> ()) in
+  (* Per step: the block minus the snaps' block, over [reps]. *)
+  let per x = (x -. snaps) /. float reps in
   let costs = block (fun k -> ignore (Routing.route ~cost_only:true r ~metric:k)) in
   let routes = block (fun k -> ignore (Routing.route r ~metric:k)) in
   let customize_ms =
@@ -534,8 +588,8 @@ let timings t (queries : Js.Unsafe.any) ~runs =
        [|
          ("count", jfloat (float n));
          ("snapUs", jfloat (1000. *. snaps /. float (max 1 (2 * n))));
-         ("queryUs", us (costs -. snaps));
-         ("unpackUs", us (routes -. costs));
-         ("routeUs", us (routes -. snaps));
+         ("queryUs", us (per costs));
+         ("unpackUs", us (per routes -. per costs));
+         ("routeUs", us (per routes));
          ("customizeMs", inj (Js.array (Array.map Js.number_of_float customize_ms)));
        |])

@@ -20,21 +20,24 @@
 //! | `rt_snap(handle, slot, metric, x, y, max_dist) -> status` | no | snaps a point (frame coordinates) into slot 0 (origin) or 1 (destination) |
 //! | `rt_route(handle, metric, flags) -> status` | no | routes from slot 0 to slot 1, writes the record and the polyline; flag `ROUTE_COST_ONLY` skips the unpacking (cost, kind and query counts only) |
 //! | `rt_cells_open(ptr, len) -> handle` | yes | a router over a cell pack ([`crate::cells`]): the manifest in an `rt_alloc` buffer, which it now owns; nothing loaded yet |
-//! | `rt_cells_load(handle, part, ptr, len) -> status` | yes | loads chunk `part` (0: the skeleton, `c + 1`: cell `c`) from an `rt_alloc` buffer, which it now owns (freed at once if invalid: `ERR_FORMAT`); the polyline arena may move |
-//! | `rt_cells_unload(handle, part) -> status` | no | unloads a part (0: everything) |
+//! | `rt_cells_load(handle, chunk, ptr, len) -> status` | yes | loads a chunk (numbered as in the manifest: a geometry chunk, a group's skeleton T or cell, or a metric's defaults) from an `rt_alloc` buffer, which it now owns (freed at once if invalid: `ERR_FORMAT`; `ERR_ARG` when what it needs is not loaded: its geometry chunks, its group's T); the polyline arena may move |
+//! | `rt_cells_unload(handle, chunk) -> status` | no | unloads a chunk (a T: its group's cells and defaults too; a geometry chunk: the parts using it) |
 //! | `rt_cells_customize(handle, metric, step) -> status` | yes | `rt_customize` in two steps, to time them: 1 the loaded cells that need it, 2 T |
 //! | `rt_cells_hybrid(handle, on) -> status` | no | hybrid mode (default contributions of unloaded cells, if the pack has them) or strict |
+//! | `rt_cells_incremental(handle, on) -> status` | no | customise T incrementally (1, default) or in full every time (0: the reference, for timing) |
 //!
 //! On a cell handle, `rt_customize` customises the loaded cells that need it
 //! and T, and may allocate the first time a metric is customised on a part
-//! (16 bytes per arc); `rt_snap` returns `NEEDS_CELL` with the cell in
-//! `out[OUT_NEED_CELL]` when an unloaded cell may hold a nearer road;
+//! (16 bytes per arc); `rt_snap` returns `NEEDS_CELL` with the cell (index
+//! over all groups) in `out[OUT_NEED_CELL]` when an unloaded cell of the
+//! metric's group may hold a nearer road;
 //! `rt_route` returns `NEEDS_CELL` when unpacking crosses an unloaded cell
 //! (hybrid mode only: in strict mode a route never leaves the loaded
 //! parts). `rt_customize_weights` is not available (`ERR_ARG`).
 //!
 //! Metrics are numbered as the pack's profiles, then the length metric
-//! (decimetres over every arc, ignoring profile restrictions: for tests).
+//! (decimetres over the arcs of its profile group, ignoring the other
+//! restrictions: for tests).
 //!
 //! # Memory protocol
 //!
@@ -85,7 +88,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 /// Version of this interface, in `out[OUT_VERSION]`.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Status: success.
 pub const OK: i32 = 0;
@@ -190,8 +193,13 @@ pub const OUT_LOADED: usize = 51;
 pub const OUT_CUSTOM_CELLS: usize = 52;
 /// Cell packs: 1 in hybrid mode.
 pub const OUT_HYBRID: usize = 53;
-/// Cell packs: 1 when the skeleton is loaded.
+/// Cell packs: the groups whose skeleton is loaded (bit set).
 pub const OUT_SKELETON: usize = 54;
+/// Cell packs: T vertices recomputed by the last customisation of T.
+pub const OUT_T_VERTICES: usize = 55;
+/// Cell packs: how the last customisation of T ran: 0 in full, 1 decreases
+/// propagated, 2 vertices recomputed.
+pub const OUT_T_MODE: usize = 56;
 
 enum Engine {
     Mono(Owned<Router<'static>>),
@@ -268,14 +276,14 @@ fn put_sizes(h: &mut Handle) {
             let m = r.manifest();
             o[OUT_PROFILES] = m.profiles.len() as f64;
             o[OUT_POLY_CAPACITY] = r.polyline_capacity() as f64;
-            o[OUT_NODES] = m.sizes[crate::cells::SIZE_RANKS] as f64;
+            o[OUT_NODES] = (0..m.groups()).map(|g| m.group_info(g, crate::cells::GROUP_RANKS)).max().unwrap_or(0) as f64;
             o[OUT_EDGES] = m.sizes[crate::cells::SIZE_EDGES] as f64;
             o[OUT_SEGMENTS] = m.sizes[crate::cells::SIZE_SEGMENTS] as f64;
             o[OUT_BYTES] = r.bytes() as f64;
             o[OUT_CELLS] = m.cells() as f64;
             o[OUT_LOADED] = r.loaded_cells() as f64;
             o[OUT_HYBRID] = if r.hybrid() { 1.0 } else { 0.0 };
-            o[OUT_SKELETON] = if r.is_loaded(0) { 1.0 } else { 0.0 };
+            o[OUT_SKELETON] = (0..m.groups()).filter(|&g| r.skeleton_loaded(g)).fold(0u32, |a, g| a | 1 << g) as f64;
             o[OUT_ZERO_COPY] = 0.0;
         }
     }
@@ -344,13 +352,13 @@ fn cells(h: &mut Handle) -> Option<&mut CellRouter> {
     }
 }
 
-/// Loads part `part` of a cell pack (0: the skeleton, `c + 1`: cell `c`)
-/// from an [`rt_alloc`] buffer, taking ownership of it in every case.
+/// Loads chunk `chunk` of a cell pack from an [`rt_alloc`] buffer, taking
+/// ownership of it in every case.
 ///
 /// # Safety
 /// `h` is null or an open handle; `ptr` and `len` as for [`rt_open`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, part: u32, ptr: *mut u8, len: usize) -> i32 {
+pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, chunk: u32, ptr: *mut u8, len: usize) -> i32 {
     if ptr.is_null() || len == 0 {
         // SAFETY: by contract.
         return match unsafe { handle(h) } {
@@ -364,9 +372,9 @@ pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, part: u32, ptr: *mut u8, 
     let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
     let s = match cells(h) {
         None => ERR_ARG,
-        Some(r) => match r.load(part as usize, buf, len) {
+        Some(r) => match r.load(chunk as usize, buf, len) {
             Ok(()) => OK,
-            Err(Error::Invalid("no such part")) | Err(Error::Invalid("load the skeleton first")) => ERR_ARG,
+            Err(Error::Invalid("no such chunk" | "load the skeleton first" | "load the part's geometry first")) => ERR_ARG,
             Err(_) => ERR_FORMAT,
         },
     };
@@ -374,17 +382,18 @@ pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, part: u32, ptr: *mut u8, 
     status(h, s)
 }
 
-/// Unloads part `part` (0: everything).
+/// Unloads chunk `chunk` (a T: its whole group; a geometry chunk: the parts
+/// using it).
 ///
 /// # Safety
 /// `h` is null or an open handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_cells_unload(h: *mut Handle, part: u32) -> i32 {
+pub unsafe extern "C" fn rt_cells_unload(h: *mut Handle, chunk: u32) -> i32 {
     // SAFETY: by contract.
     let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
     let s = match cells(h) {
         Some(r) => {
-            if r.unload(part as usize).is_ok() {
+            if r.unload(chunk as usize).is_ok() {
                 OK
             } else {
                 ERR_ARG
@@ -411,8 +420,10 @@ pub unsafe extern "C" fn rt_cells_customize(h: *mut Handle, metric: u32, step: u
                 2 => r.customize_skeleton(metric as usize),
                 _ => Err(CellError::Route(RouteError::BadMetric)),
             };
-            let n = r.last_customized_cells;
+            let (n, tv, tm) = (r.last_customized_cells, r.last_t_vertices, r.last_t_mode);
             h.out[OUT_CUSTOM_CELLS] = n as f64;
+            h.out[OUT_T_VERTICES] = tv as f64;
+            h.out[OUT_T_MODE] = tm as f64;
             match res {
                 Ok(()) => OK,
                 Err(e) => cell_error(e),
@@ -443,6 +454,24 @@ pub unsafe extern "C" fn rt_cells_hybrid(h: *mut Handle, on: u32) -> i32 {
         None => ERR_ARG,
     };
     put_sizes(h);
+    status(h, s)
+}
+
+/// Incremental (`on` = 1, the default) or full customisation of T.
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_cells_incremental(h: *mut Handle, on: u32) -> i32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let s = match cells(h) {
+        Some(r) => {
+            r.incremental = on == 1;
+            OK
+        }
+        None => ERR_ARG,
+    };
     status(h, s)
 }
 
@@ -529,6 +558,8 @@ pub unsafe extern "C" fn rt_customize(h: *mut Handle, metric: u32) -> i32 {
     };
     if let Engine::Cells(r) = &h.engine {
         h.out[OUT_CUSTOM_CELLS] = r.last_customized_cells as f64;
+        h.out[OUT_T_VERTICES] = r.last_t_vertices as f64;
+        h.out[OUT_T_MODE] = r.last_t_mode as f64;
     }
     put_sizes(h);
     status(h, s)

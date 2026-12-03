@@ -1,13 +1,23 @@
-//! Routing on a cell pack ([`crate::cells`]): the skeleton T and any set of
-//! loaded cells, with decomposed customisation, queries that touch only
-//! loaded parts, and path unpacking that reports the cell it needs.
+//! Routing on a cell pack ([`crate::cells`]): per profile group, its
+//! skeleton T and any set of its loaded cells, with decomposed customisation,
+//! queries that touch only loaded parts, and path unpacking that reports the
+//! cell it needs; the geometry in chunks shared by the groups.
 //!
-//! # Parts and handles
+//! # Chunks, parts and handles
 //!
-//! Part 0 is T, part `c + 1` is cell `c`. A vertex is named by a handle
-//! `(part, local)`: a T-local id, or a cell vertex `0..k`. A cell's arcs
-//! that go up to its boundary vertex `i` have the local head `k + i`; the
-//! query follows them into T (`boundary[i]`).
+//! The router loads and unloads *chunks* (numbered as in the manifest):
+//! geometry chunks, parts (a group's T or one of its cells) and defaults. A
+//! part needs its geometry chunks loaded first, a cell its group's T, the
+//! defaults of a metric its group's T. Unloading a T unloads its group's
+//! cells and defaults; unloading a geometry chunk unloads the parts using it.
+//! A metric uses only the parts of its group: a client routing with one
+//! group never loads another's.
+//!
+//! A vertex is named by a handle `(part, local)`: a T-local id, or a cell
+//! vertex `0..k`. A cell's arcs that go up to its boundary vertex `i` have
+//! the local head `k + i`; the query follows them into T (`boundary[i]`). A
+//! part's edges are the edges of its geometry chunks, in order; their global
+//! ids and lengths are copied at load.
 //!
 //! # Customisation, decomposed
 //!
@@ -18,29 +28,29 @@
 //!    at load). The cell's arcs are final: their lower triangles all lie in
 //!    the cell.
 //! 2. T: its arcs from its own edges, then (hybrid mode) the default
-//!    contributions of all cells (`ext:<metric>`), then the contributions of
-//!    the loaded cells, then its own lower triangles in rank order.
+//!    contributions of all cells (`ext`), then the contributions of the
+//!    loaded cells, then its own lower triangles in rank order; after the
+//!    first time, only the vertices whose arcs may change
+//!    ([`CellRouter::incremental`]).
 //!
 //! Ties are broken as in the monolithic customisation (original edge with
 //! the lowest id, then the middle vertex of lowest rank), so with every cell
-//! loaded the weights, and the unpacked paths, are those of the monolithic
-//! CCH. In strict mode (no defaults) an unloaded cell contributes nothing:
-//! the result is the customisation of the graph without the edges incident
-//! to the vertices of unloaded cells, exactly (those edges are the only
-//! source of the cell's arcs and contributions).
-//!
-//! Customising metric `k` after loading a cell recomputes only that cell
-//! (the others keep their arcs, which depend on nothing outside them) and T.
+//! of a group loaded the weights, and the unpacked paths, are those of the
+//! monolithic pack's topology of that group. In strict mode (no defaults) an
+//! unloaded cell contributes nothing: the result is the customisation of the
+//! group's graph without the edges incident to the vertices of unloaded
+//! cells, exactly (those edges are the only source of the cell's arcs and
+//! contributions).
 //!
 //! # Memory
 //!
-//! Loading a part allocates its derived arrays (down index, contribution
+//! Loading a chunk allocates its derived arrays (down index, contribution
 //! arcs, query scratch, snapping tree) and grows the path, polyline and
-//! unpacking buffers to cover every loaded part; the first customisation of
+//! unpacking buffers to cover every loaded chunk; the first customisation of
 //! a metric on a part allocates its weights (16 bytes per arc). Snapping and
 //! routing allocate nothing.
 
-use crate::cells::{Cell, E_SOURCE_LOW, Edges, Manifest, Skeleton, defaults_from_bytes, hash64};
+use crate::cells::{Cell, Chunk, E_SOURCE_LOW, Edges, Geom, Manifest, Skeleton, defaults_from_bytes, hash64};
 use crate::customize::{EDGE, How, NO_HOW, Pair, Up, is_mid, relax};
 use crate::route::{Kind, Route, RouteError, part};
 use crate::snap::{Segments, Snap, SnapTree};
@@ -114,6 +124,16 @@ struct Topo {
 struct Part {
     t: Option<Owned<Skeleton<'static>>>,
     c: Option<Owned<Cell<'static>>>,
+    /// The T part of its group (itself for a T).
+    tpart: u32,
+    /// Its cell index in its group (cells only).
+    cell: u32,
+    /// Its geometry chunks, and the offsets of their edges.
+    geom: Vec<u32>,
+    geom_first: Vec<u32>,
+    /// Global id and length of each edge.
+    edge_id: Vec<u32>,
+    edge_len: Vec<u32>,
     topo: Topo,
     /// Per metric: weights and ways, allocated at the first customisation.
     w: Vec<Vec<Pair>>,
@@ -124,9 +144,41 @@ struct Part {
     bwd: Vec<u32>,
     fwd_pred: Vec<u32>,
     bwd_pred: Vec<u32>,
+    bytes: usize,
+    /// T only: the state of the incremental customisation.
+    inc: Option<Box<TInc>>,
+}
+
+/// A loaded geometry chunk and its snapping tree.
+struct GeomPart {
+    g: Owned<Geom<'static>>,
     tree: SnapTree,
     seg_edge: Vec<u32>,
     bytes: usize,
+}
+
+/// The incremental customisation of T ([`CellRouter::customize`]): per
+/// metric, the arcs' values before their lower triangles (*base*: T's
+/// edges, the defaults, the loaded cells' contributions) as of the last
+/// customisation; scratch for the new base and the dirty vertices.
+#[derive(Default)]
+struct TInc {
+    base_w: Vec<Vec<Pair>>,
+    base_how: Vec<Vec<[How; 2]>>,
+    new_w: Vec<Pair>,
+    new_how: Vec<[How; 2]>,
+    dirty: Vec<bool>,
+    old: Vec<(Pair, [How; 2])>,
+    /// Per arc: its weight decreased (the decrease-only path).
+    lowered: Vec<bool>,
+}
+
+/// The order of the values of an arc direction: by weight, then an original
+/// edge (or none) before a middle vertex, then the lowest middle vertex. A
+/// customised value is the least of its base and its triangles' candidates.
+#[inline]
+fn key(w: u32, h: How) -> (u32, bool, How) {
+    (w, is_mid(h), h)
 }
 
 impl Part {
@@ -144,6 +196,9 @@ impl Part {
             _ => unreachable!("a part is T or a cell"),
         }
     }
+    fn is_t(&self) -> bool {
+        self.t.is_some()
+    }
     #[inline]
     fn arcs(&self, x: u32) -> core::ops::Range<usize> {
         self.topo.first[x as usize] as usize..self.topo.first[x as usize + 1] as usize
@@ -158,33 +213,38 @@ impl Part {
         let start = r.start;
         self.up_head()[r].binary_search(&hi).ok().map(|i| (start + i) as u32)
     }
+    /// The geometry chunk of edge `e` (index in `geom`) and its local edge.
+    fn geom_of(&self, e: u32) -> (usize, u32) {
+        let i = self.geom_first.partition_point(|&f| f <= e) - 1;
+        (i, e - self.geom_first[i])
+    }
 }
 
-/// The part's segments as the snapping tree sees them.
-struct PartSegs<'p> {
-    e: &'p Edges<'static>,
+/// A geometry chunk's segments as the snapping tree sees them.
+struct GeomSegs<'p> {
+    g: &'p Geom<'static>,
     seg_edge: &'p [u32],
 }
 
-impl Segments for PartSegs<'_> {
+impl Segments for GeomSegs<'_> {
     fn count(&self) -> usize {
-        self.e.snap_seg.len()
+        self.g.snap_seg.len()
     }
     fn first_point(&self, i: usize) -> u32 {
-        self.e.snap_seg[i]
+        self.g.snap_seg[i]
     }
     fn xy(&self, p: u32) -> (f64, f64) {
-        self.e.point_xy(p)
+        self.g.point_xy(p)
     }
     fn edge(&self, i: usize) -> u32 {
         self.seg_edge[i]
     }
     fn mask(&self, i: usize) -> u32 {
-        self.e.mask[self.seg_edge[i] as usize]
+        self.g.mask[self.seg_edge[i] as usize]
     }
     fn tie(&self, i: usize) -> u32 {
         let e = self.seg_edge[i] as usize;
-        self.e.point[e] + (self.e.snap_seg[i] - self.e.shape_first[e])
+        self.g.point[e] + (self.g.snap_seg[i] - self.g.shape_first[e])
     }
 }
 
@@ -195,7 +255,7 @@ fn build_topo(first_out: &[u32], head: &[u32], nb: usize, boundary: &[u32], t: O
     let own_arcs = head.len();
     // Contribution arcs: pairs of boundary heads of each own vertex.
     let mut pairs: Vec<(u32, u32)> = Vec::new();
-    if let Some(t) = t {
+    if t.is_some() {
         for x in 0..k {
             let hs = &head[first_out[x] as usize..first_out[x + 1] as usize];
             let from = hs.partition_point(|&h| (h as usize) < k);
@@ -208,7 +268,6 @@ fn build_topo(first_out: &[u32], head: &[u32], nb: usize, boundary: &[u32], t: O
         }
         pairs.sort_unstable();
         pairs.dedup();
-        let _ = t;
     }
     let mut first = Vec::with_capacity(k + nb + 1);
     first.extend_from_slice(first_out);
@@ -302,9 +361,14 @@ pub struct CEndpoint {
     pub qy: f64,
     /// Metric.
     pub metric: u32,
-    /// Part of the edge.
+    /// Part of the edge (in the metric's group).
     pub part: u32,
-    /// Snap (edge and segment local to the part; `tie` is the global segment id).
+    /// The edge, local to the part.
+    pub edge: u32,
+    /// Geometry chunk of the edge.
+    pub geom: u32,
+    /// Snap (edge and segment local to the geometry chunk; `tie` is the
+    /// global segment id).
     pub snap: Snap,
     /// Fraction of the edge from its source.
     pub frac: f64,
@@ -317,7 +381,8 @@ pub enum SnapResult {
     Found,
     /// No open road within the distance in the whole pack.
     None,
-    /// The nearest road may be in this unloaded cell.
+    /// The nearest road may be in this unloaded cell (index over all
+    /// groups).
     NeedCell(u32),
 }
 
@@ -326,7 +391,7 @@ pub enum SnapResult {
 pub enum CellError {
     /// As for the monolithic router.
     Route(RouteError),
-    /// The skeleton is not loaded.
+    /// The skeleton of the metric's group is not loaded.
     NoSkeleton,
     /// Unpacking needs this unloaded cell (hybrid mode).
     NeedCell(u32),
@@ -336,12 +401,25 @@ pub enum CellError {
 pub struct CellRouter {
     mf: Owned<Manifest<'static>>,
     parts: Vec<Option<Part>>,
+    geoms: Vec<Option<GeomPart>>,
     /// Per metric: its defaults (hybrid mode), if loaded.
     defaults: Vec<Option<Owned<alloc::borrow::Cow<'static, [u32]>>>>,
     metrics: usize,
+    /// Per metric: its group, and its slot in its group's edge weights.
+    group: Vec<usize>,
+    slot: Vec<usize>,
     hybrid: bool,
     /// Cells customised by the last [`CellRouter::customize`].
     pub last_customized_cells: u32,
+    /// T vertices whose arcs the last customisation of T recomputed (all of
+    /// them for a full one).
+    pub last_t_vertices: u32,
+    /// How the last customisation of T went: 0 in full, 1 decrease only
+    /// (cells or defaults added), 2 recomputing the vertices that may change.
+    pub last_t_mode: u8,
+    /// Customise T incrementally (default; off: always in full, the oracle
+    /// of the tests and the "before" of the benchmarks).
+    pub incremental: bool,
     /// Endpoints.
     pub endpoints: [Option<CEndpoint>; 2],
     last: (Handle, Handle),
@@ -363,14 +441,21 @@ impl CellRouter {
     /// Opens a manifest (in an 8-aligned buffer of `len` bytes).
     pub fn new(buf: Box<[u64]>, len: usize) -> Result<Self, Error> {
         let mf = Owned::new(buf, len, Manifest::from_bytes)?;
-        let m = mf.cells();
-        let metrics = mf.profiles.len() + 1;
+        let metrics = mf.metrics();
+        let group: Vec<usize> = mf.metric_group.iter().map(|&g| g as usize).collect();
+        let slot = (0..metrics).map(|k| if k + 1 == metrics { mf.group_profiles(group[k]).count() } else { mf.group_profiles(group[k]).position(|j| j == k).unwrap_or(0) }).collect();
         let mut r = CellRouter {
-            parts: (0..m + 1).map(|_| None).collect(),
+            parts: (0..mf.parts()).map(|_| None).collect(),
+            geoms: (0..mf.geom_chunk.len()).map(|_| None).collect(),
             defaults: (0..metrics).map(|_| None).collect(),
             metrics,
+            group,
+            slot,
             hybrid: false,
             last_customized_cells: 0,
+            last_t_vertices: 0,
+            last_t_mode: 0,
+            incremental: true,
             endpoints: [None, None],
             last: (NO_HANDLE, NO_HANDLE),
             meet: NO_HANDLE,
@@ -397,37 +482,77 @@ impl CellRouter {
         self.metrics
     }
 
-    /// Whether part `p` is loaded (parts after the cells: the defaults of
-    /// each metric).
-    pub fn is_loaded(&self, p: usize) -> bool {
-        match self.parts.get(p) {
-            Some(x) => x.is_some(),
-            None => self.defaults.get(p - self.parts.len()).is_some_and(|d| d.is_some()),
+    /// The group of metric `k`.
+    pub fn group_of(&self, k: usize) -> usize {
+        self.group[k]
+    }
+
+    /// Whether chunk `c` is loaded.
+    pub fn is_loaded(&self, c: usize) -> bool {
+        match self.mf.chunk_kind.get(c) {
+            Some(Chunk::Part(p)) => self.parts[*p as usize].is_some(),
+            Some(Chunk::Geom(q)) => self.geoms[*q as usize].is_some(),
+            Some(Chunk::Defaults(k)) => self.defaults[*k as usize].is_some(),
+            None => false,
         }
     }
 
-    /// Number of loaded cells.
-    pub fn loaded_cells(&self) -> usize {
-        self.parts[1..].iter().filter(|p| p.is_some()).count()
+    /// Whether part `p` is loaded.
+    pub fn part_loaded(&self, p: usize) -> bool {
+        self.parts.get(p).is_some_and(|x| x.is_some())
     }
 
-    /// Bytes held by loaded parts (buffers and derived arrays, estimate).
+    /// Whether the skeleton of group `g` is loaded.
+    pub fn skeleton_loaded(&self, g: usize) -> bool {
+        self.part_loaded(self.mf.t_part(g))
+    }
+
+    /// The chunks part `p` needs that are not loaded, in loading order (its
+    /// group's T and its geometry when a cell; its geometry; itself).
+    pub fn missing(&self, p: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let t = self.mf.t_part(self.mf.part_group[p] as usize);
+        for q in if t != p && !self.part_loaded(t) { [t, p] } else { [p, p] } {
+            for &g in self.mf.geoms_of(q) {
+                let c = self.mf.geom_chunk[g as usize];
+                if self.geoms[g as usize].is_none() && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            let c = self.mf.part_chunk[q];
+            if !self.part_loaded(q) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Number of loaded cells (all groups).
+    pub fn loaded_cells(&self) -> usize {
+        self.parts.iter().flatten().filter(|p| !p.is_t()).count()
+    }
+
+    /// Bytes held by loaded chunks (buffers and derived arrays, estimate).
     pub fn bytes(&self) -> usize {
-        let parts: usize = self.parts.iter().flatten().map(|p| p.bytes + p.w.iter().map(|w| 16 * w.len()).sum::<usize>()).sum::<usize>()
+        let inc = |p: &Part| p.inc.as_ref().map_or(0, |i| 16 * (i.base_w.iter().map(Vec::len).sum::<usize>() + i.new_w.len()) + i.dirty.len() + 24 * i.old.len() + i.lowered.len());
+        let parts: usize = self.parts.iter().flatten().map(|p| p.bytes + inc(p) + p.w.iter().map(|w| 16 * w.len()).sum::<usize>()).sum::<usize>()
+            + self.geoms.iter().flatten().map(|g| g.bytes).sum::<usize>()
             + self.defaults.iter().flatten().map(|d| 4 * d.len()).sum::<usize>();
-        parts + 16 * (self.stack.capacity() + self.top.capacity()) + 12 * self.path.capacity() + 4 * self.polyline.capacity()
+        parts + 20 * (self.stack.capacity() + self.top.capacity()) + 12 * self.path.capacity() + 4 * self.polyline.capacity()
     }
 
     /// Selects the hybrid mode (default contributions of unloaded cells),
-    /// when the skeleton has them; the strict mode otherwise.
+    /// when the pack has them; the strict mode otherwise.
     pub fn set_hybrid(&mut self, on: bool) -> Result<(), Error> {
         if on && self.mf.sizes[crate::cells::SIZE_HYBRID] != 1 {
-            return Err(Error::MissingSection("ext:<metric>"));
+            return Err(Error::MissingSection("ext"));
         }
         if self.hybrid != on {
             self.hybrid = on;
             self.reset();
-            self.invalidate_t();
+            for g in 0..self.mf.groups() {
+                self.invalidate_t(g);
+            }
         }
         Ok(())
     }
@@ -437,41 +562,64 @@ impl CellRouter {
         self.hybrid
     }
 
-    /// Forgets T's customisation and the endpoints. The query scratch must
-    /// have been cleared ([`CellRouter::reset`]) while the parts it touched
-    /// were still loaded.
-    fn invalidate_t(&mut self) {
-        if let Some(t) = &mut self.parts[0] {
+    /// Forgets the customisation of T of group `g` and the last query. The
+    /// query scratch must have been cleared ([`CellRouter::reset`]) while
+    /// the parts it touched were still loaded.
+    fn invalidate_t(&mut self, g: usize) {
+        if let Some(t) = &mut self.parts[self.mf.t_part(g)] {
             t.customized.iter_mut().for_each(|c| *c = false);
         }
         self.last = (NO_HANDLE, NO_HANDLE);
         self.meet = NO_HANDLE;
     }
 
-    /// Forgets the endpoints on part `p` (all of them for T): its data
-    /// changes. Endpoints elsewhere stay valid (their part is unchanged, and
-    /// a snap succeeds only when no unloaded cell may hold a nearer road).
+    /// Forgets the endpoints on part `p` (on every part of its group for a
+    /// T): its data changes. Endpoints elsewhere stay valid (their part is
+    /// unchanged, and a snap succeeds only when no unloaded cell may hold a
+    /// nearer road).
     fn drop_endpoints(&mut self, p: usize) {
+        let g = self.mf.part_group[p];
+        let is_t = self.mf.t_part(g as usize) == p;
         for e in self.endpoints.iter_mut() {
-            if e.is_some_and(|e| p == 0 || e.part as usize == p) {
+            if e.is_some_and(|e| e.part as usize == p || (is_t && self.mf.part_group[e.part as usize] == g)) {
                 *e = None;
             }
         }
     }
 
-    fn t(&self) -> &Skeleton<'static> {
-        self.parts[0].as_ref().and_then(|p| p.t.as_deref()).expect("skeleton loaded")
+    fn skel(&self, tp: u32) -> &Skeleton<'static> {
+        self.parts[tp as usize].as_ref().and_then(|p| p.t.as_deref()).expect("skeleton loaded")
     }
 
-    /// Loads part `p` (0: the skeleton, `c + 1`: cell `c`) from `len` bytes of
-    /// `buf`, checking its hash and structure. Replaces a loaded one.
-    /// Cells need the skeleton.
-    pub fn load(&mut self, p: usize, buf: Box<[u64]>, len: usize) -> Result<(), Error> {
-        let m = self.mf.cells();
-        if p >= self.mf.chunks() {
-            return Err(Error::Invalid("no such part"));
+    /// Unloads part `p` (a T: its whole group). The query scratch is clear.
+    fn unload_part(&mut self, p: usize) {
+        let g = self.mf.part_group[p] as usize;
+        let t = self.mf.t_part(g);
+        self.drop_endpoints(p);
+        if p == t {
+            for q in t..=t + self.mf.group_info(g, crate::cells::GROUP_CELLS) as usize {
+                self.parts[q] = None;
+            }
+            for k in 0..self.metrics {
+                if self.group[k] == g {
+                    self.defaults[k] = None;
+                }
+            }
+        } else {
+            self.parts[p] = None;
         }
-        let (b, e) = self.mf.range(p);
+        self.invalidate_t(g);
+    }
+
+    /// Loads chunk `ch` from `len` bytes of `buf`, checking its hash and
+    /// structure. Replaces a loaded part (a T: its whole group); a loaded
+    /// geometry chunk is kept. A part needs its geometry chunks, a cell or
+    /// defaults their group's T.
+    pub fn load(&mut self, ch: usize, buf: Box<[u64]>, len: usize) -> Result<(), Error> {
+        let Some(&kind) = self.mf.chunk_kind.get(ch) else {
+            return Err(Error::Invalid("no such chunk"));
+        };
+        let (b, e) = self.mf.range(ch);
         if e - b != len as u64 {
             return Err(Error::Invalid("chunk length differs from the manifest"));
         }
@@ -480,32 +628,71 @@ impl CellRouter {
         }
         // SAFETY: `len <= 8 * buf.len()` bytes of a live allocation.
         let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
-        if hash64(bytes) != self.mf.hash(p) {
+        if hash64(bytes) != self.mf.hash(ch) {
             return Err(Error::Invalid("chunk hash differs from the manifest"));
         }
         let metrics = self.metrics;
-        self.reset();
-        if p > m {
-            if self.parts[0].is_none() {
-                return Err(Error::Invalid("load the skeleton first"));
+        match kind {
+            Chunk::Geom(q) => {
+                let q = q as usize;
+                if self.geoms[q].is_some() {
+                    return Ok(());
+                }
+                let mf: &Manifest = &self.mf;
+                let g = Owned::new(buf, len, |b| Geom::from_bytes(b, q, mf))?;
+                let seg_edge = g.segment_edges()?;
+                let tree = SnapTree::new(&GeomSegs { g: &g, seg_edge: &seg_edge });
+                let bytes = len + tree.bytes() + 4 * seg_edge.len();
+                self.geoms[q] = Some(GeomPart { g, tree, seg_edge, bytes });
+                self.resize_buffers();
+                return Ok(());
             }
-            let mf: &Manifest = &self.mf;
-            let d = Owned::new(buf, len, |b| defaults_from_bytes(b, mf))?;
-            self.defaults[p - m - 1] = Some(d);
-            self.invalidate_t();
-            return Ok(());
+            Chunk::Defaults(k) => {
+                let k = k as usize;
+                let g = self.group[k];
+                if !self.skeleton_loaded(g) {
+                    return Err(Error::Invalid("load the skeleton first"));
+                }
+                self.reset();
+                let mf: &Manifest = &self.mf;
+                let d = Owned::new(buf, len, |b| defaults_from_bytes(b, k, mf))?;
+                self.defaults[k] = Some(d);
+                self.invalidate_t(g);
+                return Ok(());
+            }
+            Chunk::Part(_) => {}
         }
-        let part = if p == 0 {
-            self.defaults.iter_mut().for_each(|d| *d = None);
-            self.parts.iter_mut().for_each(|x| *x = None);
-            let mf: &Manifest = &self.mf;
-            let t = Owned::new(buf, len, |b| Skeleton::from_bytes(b, mf))?;
+        let Chunk::Part(p) = kind else { unreachable!() };
+        let p = p as usize;
+        let g = self.mf.part_group[p] as usize;
+        let tp = self.mf.t_part(g);
+        let geom: Vec<u32> = self.mf.geoms_of(p).to_vec();
+        if geom.iter().any(|&q| self.geoms[q as usize].is_none()) {
+            return Err(Error::Invalid("load the part's geometry first"));
+        }
+        if p != tp && !self.part_loaded(tp) {
+            return Err(Error::Invalid("load the skeleton first"));
+        }
+        self.reset();
+        if self.part_loaded(p) {
+            self.unload_part(p);
+        }
+        let mut geom_first = vec![0u32];
+        let (mut edge_id, mut edge_len) = (Vec::new(), Vec::new());
+        for &q in &geom {
+            let gp = &self.geoms[q as usize].as_ref().expect("geometry").g;
+            edge_id.extend_from_slice(&gp.edge_id);
+            edge_len.extend_from_slice(&gp.len);
+            geom_first.push(edge_id.len() as u32);
+        }
+        let mf: &Manifest = &self.mf;
+        let part = if p == tp {
+            let t = Owned::new(buf, len, |b| Skeleton::from_bytes(b, g, mf))?;
             check_edge_arcs(&t.edges, &t.up_first_out, &t.up_head)?;
             let topo = build_topo(&t.up_first_out, &t.up_head, 0, &[], None)?;
             let n = t.node_count();
-            let seg_edge = t.edges.segment_edges()?;
-            let tree = SnapTree::new(&PartSegs { e: &t.edges, seg_edge: &seg_edge });
             Part {
+                bytes: len + 24 * n + 12 * t.up_head.len() + 8 * edge_id.len(),
                 topo,
                 w: vec![Vec::new(); metrics],
                 how: vec![Vec::new(); metrics],
@@ -515,26 +702,28 @@ impl CellRouter {
                 bwd: vec![INF; n],
                 fwd_pred: vec![INVALID; n],
                 bwd_pred: vec![INVALID; n],
-                bytes: len + 24 * n + 12 * t.up_head.len() + tree.bytes() + 4 * seg_edge.len(),
-                tree,
-                seg_edge,
                 t: Some(t),
                 c: None,
+                tpart: tp as u32,
+                cell: INVALID,
+                geom,
+                geom_first,
+                edge_id,
+                edge_len,
+                inc: Some(Box::new(TInc { base_w: vec![Vec::new(); metrics], base_how: vec![Vec::new(); metrics], ..Default::default() })),
             }
         } else {
-            if self.parts[0].is_none() {
-                return Err(Error::Invalid("load the skeleton first"));
-            }
-            let mf: &Manifest = &self.mf;
-            let t = self.parts[0].as_ref().and_then(|x| x.t.as_deref()).expect("skeleton");
-            let c = Owned::new(buf, len, |b| Cell::from_bytes(b, p - 1, mf, t))?;
+            let t = self.parts[tp].as_ref().and_then(|x| x.t.as_deref()).expect("skeleton");
+            let cell = mf.part_cell(p).expect("a cell part");
+            let local = cell - mf.group_info(g, crate::cells::GROUP_FIRST_CELL) as usize;
+            let c = Owned::new(buf, len, |b| Cell::from_bytes(b, cell, mf, t))?;
             check_edge_arcs(&c.edges, &c.up_first_out, &c.up_head)?;
-            let boundary = t.boundary_of(p - 1);
+            let boundary = t.boundary_of(local);
             let topo = build_topo(&c.up_first_out, &c.up_head, c.b as usize, boundary, Some(t))?;
             let (k, nb) = (c.k as usize, c.b as usize);
-            let seg_edge = c.edges.segment_edges()?;
-            let tree = SnapTree::new(&PartSegs { e: &c.edges, seg_edge: &seg_edge });
             Part {
+                bytes: len + 24 * k + 4 * nb + 12 * c.up_head.len() + 8 * topo.contrib_head.len() + 8 * edge_id.len(),
+                topo,
                 w: vec![Vec::new(); metrics],
                 how: vec![Vec::new(); metrics],
                 customized: vec![false; metrics],
@@ -543,51 +732,65 @@ impl CellRouter {
                 bwd: vec![INF; k],
                 fwd_pred: vec![INVALID; k],
                 bwd_pred: vec![INVALID; k],
-                bytes: len + 24 * k + 4 * nb + 12 * c.up_head.len() + 8 * topo.contrib_head.len() + tree.bytes() + 4 * seg_edge.len(),
-                topo,
-                tree,
-                seg_edge,
                 t: None,
                 c: Some(c),
+                tpart: tp as u32,
+                cell: local as u32,
+                geom,
+                geom_first,
+                edge_id,
+                edge_len,
+                inc: None,
             }
         };
         self.parts[p] = Some(part);
         self.drop_endpoints(p);
-        self.invalidate_t();
+        self.invalidate_t(g);
         self.resize_buffers();
         Ok(())
     }
 
-    /// Unloads part `p` (the skeleton unloads everything).
-    pub fn unload(&mut self, p: usize) -> Result<(), Error> {
-        if p >= self.mf.chunks() {
-            return Err(Error::Invalid("no such part"));
-        }
+    /// Unloads chunk `ch`: a T unloads its group, a geometry chunk the parts
+    /// using it.
+    pub fn unload(&mut self, ch: usize) -> Result<(), Error> {
+        let Some(&kind) = self.mf.chunk_kind.get(ch) else {
+            return Err(Error::Invalid("no such chunk"));
+        };
         self.reset();
-        if p >= self.parts.len() {
-            self.defaults[p - self.parts.len()] = None;
-            self.invalidate_t();
-            return Ok(());
+        match kind {
+            Chunk::Part(p) => {
+                if self.part_loaded(p as usize) {
+                    self.unload_part(p as usize);
+                }
+            }
+            Chunk::Geom(q) => {
+                for g in 0..self.mf.groups() {
+                    if let Some(p) = self.mf.geom_part_of(q as usize, g)
+                        && self.part_loaded(p)
+                    {
+                        self.unload_part(p);
+                    }
+                }
+                self.geoms[q as usize] = None;
+            }
+            Chunk::Defaults(k) => {
+                self.defaults[k as usize] = None;
+                self.invalidate_t(self.group[k as usize]);
+            }
         }
-        if p == 0 {
-            self.parts.iter_mut().for_each(|x| *x = None);
-            self.defaults.iter_mut().for_each(|d| *d = None);
-        } else {
-            self.parts[p] = None;
-        }
-        self.drop_endpoints(p);
-        self.invalidate_t();
         Ok(())
     }
 
     /// Grows the path, polyline and unpacking buffers to cover the loaded
-    /// parts (never shrinks them).
+    /// chunks (never shrinks them).
     fn resize_buffers(&mut self) {
         let (mut nodes, mut edges, mut points) = (0usize, 0usize, 0usize);
         for p in self.parts.iter().flatten() {
             nodes += p.fwd.len();
             edges += p.edges().count();
-            points += p.edges().shape_xy.len() / 2;
+        }
+        for g in self.geoms.iter().flatten() {
+            points += g.g.shape_xy.len() / 2;
         }
         let max_points = self.mf.sizes[crate::cells::SIZE_MAX_EDGE_POINTS] as usize;
         let grow = |v: &mut Vec<Step>, cap: usize| {
@@ -606,7 +809,7 @@ impl CellRouter {
         }
     }
 
-    /// The polyline buffer (`x, y`). Its address changes only when a part
+    /// The polyline buffer (`x, y`). Its address changes only when a chunk
     /// is loaded.
     pub fn polyline(&self) -> &[f32] {
         &self.polyline
@@ -619,7 +822,14 @@ impl CellRouter {
 
     // ---- Customisation ----
 
-    /// Customises metric `k` on every loaded cell that needs it, then T.
+    /// The parts of group `g`: its T, then its cells.
+    fn group_parts(&self, g: usize) -> core::ops::Range<usize> {
+        let t = self.mf.t_part(g);
+        t..t + 1 + self.mf.group_info(g, crate::cells::GROUP_CELLS) as usize
+    }
+
+    /// Customises metric `k` on every loaded cell of its group that needs
+    /// it, then T.
     pub fn customize(&mut self, k: usize) -> Result<(), CellError> {
         self.customize_cells(k)?;
         self.customize_skeleton(k)
@@ -631,21 +841,24 @@ impl CellRouter {
         if k >= self.metrics {
             return Err(CellError::Route(RouteError::BadMetric));
         }
-        if self.parts[0].is_none() {
+        let g = self.group[k];
+        if !self.skeleton_loaded(g) {
             return Err(CellError::NoSkeleton);
         }
+        let slot = self.slot[k];
+        let r = self.group_parts(g);
         let mut count = 0;
-        for p in 1..self.parts.len() {
+        for p in r.start + 1..r.end {
             if let Some(part) = &mut self.parts[p]
                 && !part.customized[k]
             {
-                customize_cell(part, k).map_err(|_| CellError::Route(RouteError::Inconsistent))?;
+                customize_cell(part, k, slot).map_err(|_| CellError::Route(RouteError::Inconsistent))?;
                 count += 1;
             }
         }
         self.last_customized_cells = count;
         if count > 0
-            && let Some(t) = &mut self.parts[0]
+            && let Some(t) = &mut self.parts[r.start]
         {
             t.customized[k] = false;
         }
@@ -657,10 +870,11 @@ impl CellRouter {
         if k >= self.metrics {
             return Err(CellError::Route(RouteError::BadMetric));
         }
-        if self.parts[0].is_none() {
+        let tp = self.mf.t_part(self.group[k]);
+        if !self.part_loaded(tp) {
             return Err(CellError::NoSkeleton);
         }
-        if !self.parts[0].as_ref().is_some_and(|t| t.customized[k]) {
+        if !self.parts[tp].as_ref().is_some_and(|t| t.customized[k]) {
             self.customize_t(k).map_err(|_| CellError::Route(RouteError::Inconsistent))?;
         }
         // Routes and unpacking state refer to the old weights.
@@ -669,38 +883,63 @@ impl CellRouter {
     }
 
     /// Forgets the customisation of metric `k` on part `p` (benchmarks:
-    /// the next [`CellRouter::customize`] redoes it, and T).
+    /// the next [`CellRouter::customize`] redoes it, and its group's T).
     pub fn forget(&mut self, p: usize, k: usize) {
         if let Some(Some(part)) = self.parts.get_mut(p)
             && k < part.customized.len()
         {
             part.customized[k] = false;
-        }
-        if let Some(t) = &mut self.parts[0]
-            && k < t.customized.len()
-        {
-            t.customized[k] = false;
+            let tp = part.tpart as usize;
+            if let Some(t) = &mut self.parts[tp] {
+                t.customized[k] = false;
+            }
         }
     }
 
-    /// Whether metric `k` is customised for the loaded parts.
+    /// Whether metric `k` is customised for the loaded parts of its group.
     pub fn is_customized(&self, k: usize) -> bool {
-        k < self.metrics && self.parts.iter().flatten().all(|p| p.customized[k])
+        k < self.metrics && self.parts[self.group_parts(self.group[k])].iter().flatten().all(|p| p.customized[k])
     }
 
+    /// Customises T for metric `k`: its new base (edges, defaults, the
+    /// loaded cells' contributions), then its lower triangles. In full the
+    /// first time (or with `incremental` off); otherwise only the vertices
+    /// whose arcs may change: those with an arc whose base changed, and,
+    /// in ascending rank, those with an arc in a lower triangle of a
+    /// recomputed vertex whose arc changed (an arc `(x, y)` changing marks
+    /// the arc joining `y` to each other upward neighbour of `x`). When
+    /// every base value only decreased (cells or defaults added), only the
+    /// arcs that decreased are propagated. The result is the full
+    /// customisation's, bit for bit: an arc's value is the least of its
+    /// base and its triangles' candidates (ties: an original edge, then the
+    /// lowest middle vertex), whatever their order.
     fn customize_t(&mut self, k: usize) -> Result<(), Error> {
-        let (tpart, cells) = self.parts.split_first_mut().expect("parts");
+        let incremental = self.incremental;
+        let slot = self.slot[k];
+        let r = self.group_parts(self.group[k]);
+        let (tpart, cells) = self.parts[r].split_first_mut().expect("parts");
         let tp = tpart.as_mut().expect("skeleton");
         let a = tp.topo.own_arcs;
         if tp.w[k].len() != a {
             tp.w[k] = vec![[INF; 2]; a];
             tp.how[k] = vec![[NO_HOW; 2]; a];
         }
-        let (w, how) = (&mut tp.w[k], &mut tp.how[k]);
-        w.fill([INF; 2]);
-        how.fill([NO_HOW; 2]);
         let t: &Skeleton = tp.t.as_deref().expect("skeleton");
-        init_from_edges(&t.edges, k, w, how);
+        let n = t.node_count();
+        let inc = tp.inc.as_mut().expect("T state");
+        if inc.new_w.len() != a {
+            inc.new_w = vec![[INF; 2]; a];
+            inc.new_how = vec![[NO_HOW; 2]; a];
+            inc.dirty = vec![false; n];
+            inc.lowered = vec![false; a];
+            let max_deg = (0..n).map(|x| (tp.topo.first[x + 1] - tp.topo.first[x]) as usize).max().unwrap_or(0);
+            inc.old = vec![([INF; 2], [NO_HOW; 2]); max_deg];
+        }
+        // The new base.
+        let (nw, nh) = (&mut inc.new_w, &mut inc.new_how);
+        nw.fill([INF; 2]);
+        nh.fill([NO_HOW; 2]);
+        init_from_edges(&t.edges, slot, &tp.edge_id, &tp.edge_len, nw, nh);
         let offer = |w: &mut u32, h: &mut How, cand: u32, m: How| {
             if cand < *w || (cand == *w && cand != INF && is_mid(*h) && *h > m) {
                 *w = cand;
@@ -713,10 +952,10 @@ impl CellRouter {
             for i in 0..a {
                 let e = &ext[4 * i..4 * i + 4];
                 if e[2] != INVALID {
-                    offer(&mut w[i][0], &mut how[i][0], e[0], e[2]);
+                    offer(&mut nw[i][0], &mut nh[i][0], e[0], e[2]);
                 }
                 if e[3] != INVALID {
-                    offer(&mut w[i][1], &mut how[i][1], e[1], e[3]);
+                    offer(&mut nw[i][1], &mut nh[i][1], e[1], e[3]);
                 }
             }
         }
@@ -728,12 +967,11 @@ impl CellRouter {
                 let (pw, ph) = (cw[base + i], ch[base + i]);
                 for d in 0..2 {
                     if ph[d] != NO_HOW {
-                        offer(&mut w[ta as usize][d], &mut how[ta as usize][d], pw[d], c.rank_begin + ph[d]);
+                        offer(&mut nw[ta as usize][d], &mut nh[ta as usize][d], pw[d], c.rank_begin + ph[d]);
                     }
                 }
             }
         }
-        let n = t.node_count() as u32;
         let rank = &t.rank;
         let up = Up {
             first_out: &tp.topo.first,
@@ -744,9 +982,137 @@ impl CellRouter {
             down_tail: &tp.topo.down_tail,
             down_arc: &tp.topo.down_arc,
         };
-        relax::<true>(&up, 0..n, 0, &mut tp.w[k], &mut tp.how[k], &mut tp.node_arc, |z| rank[z as usize])?;
+        let (w, how) = (&mut tp.w[k], &mut tp.how[k]);
+        if !incremental || inc.base_w[k].len() != a {
+            inc.base_w[k].clone_from(&inc.new_w);
+            inc.base_how[k].clone_from(&inc.new_how);
+            w.copy_from_slice(&inc.new_w);
+            how.copy_from_slice(&inc.new_how);
+            relax::<true>(&up, 0..n as u32, 0, w, how, &mut tp.node_arc, |z| rank[z as usize])?;
+            self.last_t_vertices = n as u32;
+            self.last_t_mode = 0;
+            tp.customized[k] = true;
+            return Ok(());
+        }
+        let (bw, bh) = (&mut inc.base_w[k], &mut inc.base_how[k]);
+        let dirty = &mut inc.dirty;
+        dirty.fill(false);
+        // Decrease only (cells loaded in strict mode): the new values are
+        // the least of the old ones and of the candidates that decreased,
+        // propagated from the arcs whose weight decreased, in ascending
+        // rank of their tail.
+        let decrease_only = (0..a).all(|i| (0..2).all(|d| key(inc.new_w[i][d], inc.new_how[i][d]) <= key(bw[i][d], bh[i][d])));
+        if decrease_only {
+            let lowered = &mut inc.lowered;
+            lowered.fill(false);
+            let offer = |w: &mut u32, h: &mut How, cand: u32, m: How| -> bool {
+                if key(cand, m) < key(*w, *h) {
+                    let lower = cand < *w;
+                    *w = cand;
+                    *h = m;
+                    lower
+                } else {
+                    false
+                }
+            };
+            for x in 0..n {
+                for i in tp.topo.first[x] as usize..tp.topo.first[x + 1] as usize {
+                    for d in 0..2 {
+                        let (nw, nh) = (inc.new_w[i][d], inc.new_how[i][d]);
+                        if (nw, nh) != (bw[i][d], bh[i][d]) {
+                            bw[i][d] = nw;
+                            bh[i][d] = nh;
+                            if offer(&mut w[i][d], &mut how[i][d], nw, nh) {
+                                lowered[i] = true;
+                                dirty[x] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut count = 0;
+            let head = &t.up_head;
+            let first = &tp.topo.first;
+            for z in 0..n {
+                if !dirty[z] {
+                    continue;
+                }
+                count += 1;
+                let (b, e) = (first[z] as usize, first[z + 1] as usize);
+                let m = rank[z];
+                for i in b..e {
+                    for j in i + 1..e {
+                        if !(lowered[i] || lowered[j]) {
+                            continue;
+                        }
+                        let (x, y) = (head[i] as usize, head[j]);
+                        let r = first[x] as usize..first[x + 1] as usize;
+                        let start = r.start;
+                        let xy = start + head[r].binary_search(&y).map_err(|_| Error::Invalid("upper triangle not closed: not a chordal completion"))?;
+                        let ([up_zx, down_zx], [up_zy, down_zy]) = (w[i], w[j]);
+                        let (cu, cd) = (down_zx.saturating_add(up_zy), down_zy.saturating_add(up_zx));
+                        let lu = offer(&mut w[xy][0], &mut how[xy][0], cu, m);
+                        let ld = offer(&mut w[xy][1], &mut how[xy][1], cd, m);
+                        if lu || ld {
+                            lowered[xy] = true;
+                            dirty[x] = true;
+                        }
+                    }
+                }
+                lowered[b..e].fill(false);
+            }
+            self.last_t_vertices = count;
+            self.last_t_mode = 1;
+            tp.customized[k] = true;
+            return Ok(());
+        }
+        for x in 0..n {
+            for i in tp.topo.first[x] as usize..tp.topo.first[x + 1] as usize {
+                if bw[i] != inc.new_w[i] || bh[i] != inc.new_how[i] {
+                    bw[i] = inc.new_w[i];
+                    bh[i] = inc.new_how[i];
+                    dirty[x] = true;
+                }
+            }
+        }
+        let mut count = 0;
+        for x in 0..n {
+            if !dirty[x] {
+                continue;
+            }
+            count += 1;
+            let (b, e) = (tp.topo.first[x] as usize, tp.topo.first[x + 1] as usize);
+            for i in b..e {
+                inc.old[i - b] = (w[i], how[i]);
+                w[i] = bw[i];
+                how[i] = bh[i];
+            }
+            relax::<true>(&up, x as u32..x as u32 + 1, 0, w, how, &mut tp.node_arc, |z| rank[z as usize])?;
+            for i in b..e {
+                if (w[i], how[i]) != inc.old[i - b] {
+                    // Triangles {x; y, y'} over the other upward neighbours
+                    // y' of x: the arc (min, max) of the pair.
+                    let y = t.up_head[i] as usize;
+                    for &y2 in &t.up_head[b..i] {
+                        dirty[y2 as usize] = true;
+                    }
+                    if i + 1 < e {
+                        dirty[y] = true;
+                    }
+                }
+            }
+        }
+        self.last_t_vertices = count;
+        self.last_t_mode = 2;
         tp.customized[k] = true;
         Ok(())
+    }
+
+    /// The weights and ways of T's arcs for metric `k`, if its group's T is
+    /// loaded and customised (tests: incremental against full).
+    pub fn skeleton_metric(&self, k: usize) -> Option<(&[Pair], &[[How; 2]])> {
+        let tp = self.parts.get(self.mf.t_part(*self.group.get(k)?))?.as_ref()?;
+        (tp.customized.get(k) == Some(&true)).then(|| (&tp.w[k][..], &tp.how[k][..]))
     }
 
     // ---- Queries ----
@@ -756,16 +1122,21 @@ impl CellRouter {
     }
 
     fn rank_of(&self, h: Handle) -> u32 {
-        if h.0 == 0 { self.t().rank[h.1 as usize] } else { self.part(h.0).c.as_ref().expect("cell").rank_begin + h.1 }
+        let p = self.part(h.0);
+        match (&p.t, &p.c) {
+            (Some(t), _) => t.rank[h.1 as usize],
+            (_, Some(c)) => c.rank_begin + h.1,
+            _ => unreachable!("a part is T or a cell"),
+        }
     }
 
     /// The vertex of local handle `x` of part `p` (boundary handles go to T).
     fn resolve(&self, p: u32, x: u32) -> Handle {
-        if p == 0 {
-            return (0, x);
+        let part = self.part(p);
+        if part.is_t() || x < part.topo.k {
+            return (p, x);
         }
-        let k = self.part(p).topo.k;
-        if x < k { (p, x) } else { (0, self.t().boundary_of(p as usize - 1)[(x - k) as usize]) }
+        (part.tpart, self.skel(part.tpart).boundary_of(part.cell as usize)[(x - part.topo.k) as usize])
     }
 
     fn parent(&self, h: Handle) -> Handle {
@@ -809,13 +1180,12 @@ impl CellRouter {
             return;
         }
         let walk = self.walk_cell[d];
-        let parts = &mut self.parts;
-        let (tpart, cells) = parts.split_first_mut().expect("parts");
+        let tpi = self.part(x.0).tpart as usize;
         // Every slice is taken once, before the loop: the stores into the
         // distance arrays would otherwise make the compiler reload the
         // vectors' pointers at each arc.
-        if x.0 == 0 {
-            let tp = tpart.as_mut().expect("skeleton");
+        if tpi == x.0 as usize {
+            let tp = self.parts[tpi].as_mut().expect("skeleton");
             let head: &[u32] = &tp.t.as_deref().expect("skeleton").up_head;
             let w: &[Pair] = &tp.w[k];
             let arcs = tp.topo.first[x.1 as usize] as usize..tp.topo.first[x.1 as usize + 1] as usize;
@@ -829,11 +1199,12 @@ impl CellRouter {
                 }
             }
         } else {
-            let tp = tpart.as_mut().expect("skeleton");
-            let cp = cells[x.0 as usize - 1].as_mut().expect("cell");
+            let [Some(tp), Some(cp)] = self.parts.get_disjoint_mut([tpi, x.0 as usize]).expect("two parts") else {
+                unreachable!("loaded parts")
+            };
             let head: &[u32] = &cp.c.as_deref().expect("cell").up_head;
             let w: &[Pair] = &cp.w[k];
-            let boundary = tp.t.as_deref().expect("skeleton").boundary_of(x.0 as usize - 1);
+            let boundary = tp.t.as_deref().expect("skeleton").boundary_of(cp.cell as usize);
             let kk = cp.topo.k;
             let tag = if walk == x.0 { TAG } else { INVALID };
             let arcs = cp.topo.first[x.1 as usize] as usize..cp.topo.first[x.1 as usize + 1] as usize;
@@ -865,14 +1236,15 @@ impl CellRouter {
         if d == 0 { p.fwd[h.1 as usize] } else { p.bwd[h.1 as usize] }
     }
 
-    /// Shortest-path distance between two vertices of loaded parts under
-    /// metric `k` (customised), [`INF`] if none in the loaded parts (strict)
-    /// or in the whole graph (hybrid).
+    /// Shortest-path distance between two vertices of loaded parts of the
+    /// group of metric `k` (customised), [`INF`] if none in the loaded parts
+    /// (strict) or in the group's graph (hybrid).
     pub fn distance(&mut self, k: usize, s: Handle, t: Handle) -> u32 {
         self.reset();
         self.visited = 0;
         self.last = (s, t);
-        self.walk_cell = [if s.0 == 0 { INVALID } else { s.0 }, if t.0 == 0 { INVALID } else { t.0 }];
+        let walk = |r: &Self, h: Handle| if r.part(h.0).is_t() { INVALID } else { h.0 };
+        self.walk_cell = [walk(self, s), walk(self, t)];
         *self.scratch(s).0 = 0;
         *self.scratch(t).1 = 0;
         let (mut x, mut y) = (s, t);
@@ -919,6 +1291,9 @@ impl CellRouter {
             v.push(s);
             Ok(())
         }
+        let g = self.group[k];
+        let tpart = self.mf.t_part(g) as u32;
+        let first_cell = self.mf.group_info(g, crate::cells::GROUP_FIRST_CELL) as usize;
         let mut top = core::mem::take(&mut self.top);
         top.clear();
         for d in 0..2 {
@@ -978,26 +1353,26 @@ impl CellRouter {
                     continue;
                 }
                 // The middle vertex, its part, and the two arcs from it.
-                let (zp, z, lo, hi) = if st.part != 0 {
+                let (zp, z, lo, hi) = if st.part != tpart {
                     (st.part, h, st.lo, st.hi)
                 } else {
-                    match self.mf.cell_of_rank(h) {
+                    match self.mf.cell_of_rank(g, h) {
                         Some(c) => {
-                            let cp = c as u32 + 1;
-                            if !self.is_loaded(cp as usize) {
+                            let cp = self.mf.cell_part(c) as u32;
+                            if !self.part_loaded(cp as usize) {
                                 result = Err(CellError::NeedCell(c as u32));
                                 break 'top;
                             }
                             let ccell = self.part(cp).c.as_deref().expect("cell");
-                            let b = self.t().boundary_of(c);
+                            let b = self.skel(tpart).boundary_of(c - first_cell);
                             let (Ok(bl), Ok(bh)) = (b.binary_search(&st.lo), b.binary_search(&st.hi)) else {
                                 result = Err(inconsistent);
                                 break 'top;
                             };
                             (cp, h - ccell.rank_begin, ccell.k + bl as u32, ccell.k + bh as u32)
                         }
-                        None => match self.t().local_of_rank(h) {
-                            Some(z) => (0, z, st.lo, st.hi),
+                        None => match self.skel(tpart).local_of_rank(h) {
+                            Some(z) => (tpart, z, st.lo, st.hi),
                             None => {
                                 result = Err(inconsistent);
                                 break 'top;
@@ -1034,12 +1409,23 @@ impl CellRouter {
 
     // ---- Snapping and routing ----
 
-    fn fraction(e: &Edges, edge: u32, seg: u32, t: f64) -> f64 {
+    fn geom(&self, q: u32) -> &Geom<'static> {
+        &self.geoms[q as usize].as_ref().expect("loaded geometry").g
+    }
+
+    /// The geometry of edge `e` of part `p`: its chunk and local edge.
+    fn edge_geom(&self, p: u32, e: u32) -> (&Geom<'static>, u32) {
+        let part = self.part(p);
+        let (i, local) = part.geom_of(e);
+        (self.geom(part.geom[i]), local)
+    }
+
+    fn fraction(g: &Geom, edge: u32, seg: u32, t: f64) -> f64 {
         let (mut before, mut at, mut total) = (0.0, 0.0, 0.0);
-        let r = e.points(edge);
+        let r = g.points(edge);
         for k in r.start..r.end - 1 {
-            let (ax, ay) = e.point_xy(k);
-            let (bx, by) = e.point_xy(k + 1);
+            let (ax, ay) = g.point_xy(k);
+            let (bx, by) = g.point_xy(k + 1);
             let l = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt();
             if k < seg {
                 before += l;
@@ -1051,9 +1437,10 @@ impl CellRouter {
         if total > 0.0 { (at / total).clamp(0.0, 1.0) } else { 0.0 }
     }
 
-    /// Snaps `(x, y)` for metric `k` into `slot`. When an unloaded cell may
-    /// hold a nearer road, returns [`SnapResult::NeedCell`] (the nearest such
-    /// cell) and leaves the slot empty.
+    /// Snaps `(x, y)` for metric `k` into `slot`, on the loaded parts of its
+    /// group. When an unloaded cell of the group may hold a nearer road,
+    /// returns [`SnapResult::NeedCell`] (the nearest such cell) and leaves
+    /// the slot empty.
     pub fn snap(&mut self, slot: usize, k: usize, x: f64, y: f64, max_dist: f64) -> Result<SnapResult, CellError> {
         if slot > 1 {
             return Err(CellError::Route(RouteError::NoSnap));
@@ -1061,7 +1448,8 @@ impl CellRouter {
         if k >= self.metrics {
             return Err(CellError::Route(RouteError::BadMetric));
         }
-        if self.parts[0].is_none() {
+        let g = self.group[k];
+        if !self.skeleton_loaded(g) {
             return Err(CellError::NoSkeleton);
         }
         self.endpoints[slot] = None;
@@ -1070,28 +1458,26 @@ impl CellRouter {
         }
         let max_d2 = if max_dist.is_finite() { max_dist * max_dist } else { f64::INFINITY };
         let mut best: Option<Snap> = None;
-        let mut best_part = INVALID;
-        for p in 0..self.parts.len() {
-            let Some(part) = &mut self.parts[p] else { continue };
-            let segs = PartSegs {
-                e: match (&part.t, &part.c) {
-                    (Some(t), _) => &t.edges,
-                    (_, Some(c)) => &c.edges,
-                    _ => unreachable!(),
-                },
-                seg_edge: &part.seg_edge,
-            };
+        let mut best_geom = INVALID;
+        for q in 0..self.geoms.len() {
+            let Some(p) = self.mf.geom_part_of(q, g) else { continue };
+            if self.parts[p].is_none() {
+                continue;
+            }
+            let Some(gp) = &mut self.geoms[q] else { continue };
+            let segs = GeomSegs { g: &gp.g, seg_edge: &gp.seg_edge };
             let before = best.map(|s| (s.d2.to_bits(), s.tie));
-            best = part.tree.nearest_from(&segs, k, x, y, max_d2, best);
+            best = gp.tree.nearest_from(&segs, k, x, y, max_d2, best);
             if best.map(|s| (s.d2.to_bits(), s.tie)) != before {
-                best_part = p as u32;
+                best_geom = q as u32;
             }
         }
         // An unloaded cell whose box is as near may hold a nearer segment.
         let bound = best.map_or(max_d2, |b| b.d2.min(max_d2));
         let mut need: Option<(f64, u32)> = None;
-        for c in 0..self.mf.cells() {
-            if self.is_loaded(c + 1) || self.mf.cell_mask[c] & (1 << k) == 0 {
+        let first = self.mf.group_info(g, crate::cells::GROUP_FIRST_CELL) as usize;
+        for c in first..first + self.mf.group_info(g, crate::cells::GROUP_CELLS) as usize {
+            if self.part_loaded(self.mf.cell_part(c)) || self.mf.cell_mask[c] & (1 << k) == 0 {
                 continue;
             }
             let b = &self.mf.cell_bbox[4 * c..4 * c + 4];
@@ -1109,18 +1495,22 @@ impl CellRouter {
             return Ok(SnapResult::NeedCell(c));
         }
         let Some(snap) = best else { return Ok(SnapResult::None) };
-        let e = self.part(best_part).edges();
-        let frac = Self::fraction(e, snap.edge, snap.seg, snap.t);
-        self.endpoints[slot] = Some(CEndpoint { qx: x, qy: y, metric: k as u32, part: best_part, snap, frac });
+        let p = self.mf.geom_part_of(best_geom as usize, g).expect("geometry of the group");
+        let part = self.part(p as u32);
+        let i = part.geom.binary_search(&best_geom).expect("geometry of the part");
+        let edge = part.geom_first[i] + snap.edge;
+        let frac = Self::fraction(self.geom(best_geom), snap.edge, snap.seg, snap.t);
+        self.endpoints[slot] = Some(CEndpoint { qx: x, qy: y, metric: k as u32, part: p as u32, edge, geom: best_geom, snap, frac });
         Ok(SnapResult::Found)
     }
 
     /// The global edge id, segment id and end ranks of a snapped endpoint.
     pub fn endpoint_ids(&self, e: &CEndpoint) -> (u32, u32, u32, u32) {
-        let edges = self.part(e.part).edges();
-        let i = e.snap.edge as usize;
+        let part = self.part(e.part);
+        let edges = part.edges();
+        let i = e.edge as usize;
         let (s, t) = (self.resolve(e.part, edges.end[2 * i]), self.resolve(e.part, edges.end[2 * i + 1]));
-        (edges.id[i], e.snap.tie, self.rank_of(s), self.rank_of(t))
+        (part.edge_id[i], e.snap.tie, self.rank_of(s), self.rank_of(t))
     }
 
     /// Routes from slot 0 to slot 1 with metric `k` (as
@@ -1129,20 +1519,26 @@ impl CellRouter {
         if k >= self.metrics {
             return Err(CellError::Route(RouteError::BadMetric));
         }
-        if !self.is_customized(k) || self.parts[0].is_none() {
+        if !self.skeleton_loaded(self.group[k]) || !self.is_customized(k) {
             return Err(CellError::Route(RouteError::NotCustomized));
         }
         let (Some(s), Some(t)) = (self.endpoints[0], self.endpoints[1]) else {
             return Err(CellError::Route(RouteError::NoSnap));
         };
-        // Endpoints refer to loaded parts (snapped since the last load).
-        if !self.is_loaded(s.part as usize) || !self.is_loaded(t.part as usize) {
-            return Err(CellError::Route(RouteError::NoSnap));
+        // Endpoints refer to loaded parts of the metric's group (snapped
+        // since the last load).
+        let g = self.group[k] as u32;
+        for e in [&s, &t] {
+            if !self.part_loaded(e.part as usize) || self.mf.part_group[e.part as usize] != g {
+                return Err(CellError::Route(RouteError::NoSnap));
+            }
         }
-        let (es, et) = (s.snap.edge as usize, t.snap.edge as usize);
-        let (ps, pt) = (self.part(s.part).edges(), self.part(t.part).edges());
-        let (sf, sb) = (ps.weight(k, es, true), ps.weight(k, es, false));
-        let (tf, tb) = (pt.weight(k, et, true), pt.weight(k, et, false));
+        let sl = self.slot[k];
+        let (es, et) = (s.edge as usize, t.edge as usize);
+        let (pps, ppt) = (self.part(s.part), self.part(t.part));
+        let (ps, pt) = (pps.edges(), ppt.edges());
+        let (sf, sb) = (ps.weight(sl, es, true, pps.edge_len[es]), ps.weight(sl, es, false, pps.edge_len[es]));
+        let (tf, tb) = (pt.weight(sl, et, true, ppt.edge_len[et]), pt.weight(sl, et, false, ppt.edge_len[et]));
         let (su, sv) = (self.resolve(s.part, ps.end[2 * es]), self.resolve(s.part, ps.end[2 * es + 1]));
         let (tu, tv) = (self.resolve(t.part, pt.end[2 * et]), self.resolve(t.part, pt.end[2 * et + 1]));
         let same = s.part == t.part && es == et;
@@ -1215,70 +1611,69 @@ impl CellRouter {
     /// Writes the polyline of a route and returns its length (dm).
     #[allow(clippy::too_many_arguments)]
     fn write_polyline(&self, out: &mut Poly, s: &CEndpoint, t: &CEndpoint, kind: Kind, exit: usize, entry: usize, arcs: usize) -> Result<u64, CellError> {
-        let ps = self.part(s.part).edges();
-        let pt = self.part(t.part).edges();
-        let (es, et) = (s.snap.edge as usize, t.snap.edge as usize);
-        let len = |e: &Edges, i: usize, x: f64| u64::from(part(e.len[i], x));
+        let (gs, gt) = (self.geom(s.geom), self.geom(t.geom));
+        let (es, et) = (s.snap.edge, t.snap.edge);
+        let len = |g: &Geom, i: u32, x: f64| u64::from(part(g.len[i as usize], x));
         let mut length;
         out.push(s.snap.x, s.snap.y)?;
         if kind == Kind::Direct {
-            length = len(ps, es, (t.frac - s.frac).abs());
+            length = len(gs, es, (t.frac - s.frac).abs());
             if exit == 0 {
                 for p in s.snap.seg + 1..=t.snap.seg {
-                    out.point(ps, p)?;
+                    out.point(gs, p)?;
                 }
             } else {
                 let mut p = s.snap.seg;
                 while p > t.snap.seg {
-                    out.point(ps, p)?;
+                    out.point(gs, p)?;
                     p -= 1;
                 }
             }
             out.push(t.snap.x, t.snap.y)?;
             return Ok(length);
         }
-        let rs = ps.points(es as u32);
+        let rs = gs.points(es);
         if exit == 0 {
-            length = len(ps, es, 1.0 - s.frac);
+            length = len(gs, es, 1.0 - s.frac);
             for p in s.snap.seg + 1..rs.end {
-                out.point(ps, p)?;
+                out.point(gs, p)?;
             }
         } else {
-            length = len(ps, es, s.frac);
+            length = len(gs, es, s.frac);
             let mut p = s.snap.seg + 1;
             while p > rs.start {
                 p -= 1;
-                out.point(ps, p)?;
+                out.point(gs, p)?;
             }
         }
         for pe in &self.path[..arcs] {
-            let e = self.part(pe.part).edges();
-            length += u64::from(e.len[pe.edge as usize]);
-            let r = e.points(pe.edge);
+            let (g, e) = self.edge_geom(pe.part, pe.edge);
+            length += u64::from(g.len[e as usize]);
+            let r = g.points(e);
             if pe.along {
                 for p in r.start + 1..r.end {
-                    out.point(e, p)?;
+                    out.point(g, p)?;
                 }
             } else {
                 let mut p = r.end - 1;
                 while p > r.start {
                     p -= 1;
-                    out.point(e, p)?;
+                    out.point(g, p)?;
                 }
             }
         }
-        let rt = pt.points(et as u32);
+        let rt = gt.points(et);
         if entry == 0 {
-            length += len(pt, et, t.frac);
+            length += len(gt, et, t.frac);
             for p in rt.start + 1..=t.snap.seg {
-                out.point(pt, p)?;
+                out.point(gt, p)?;
             }
         } else {
-            length += len(pt, et, 1.0 - t.frac);
+            length += len(gt, et, 1.0 - t.frac);
             let mut p = rt.end - 1;
             while p > t.snap.seg + 1 {
                 p -= 1;
-                out.point(pt, p)?;
+                out.point(gt, p)?;
             }
         }
         out.push(t.snap.x, t.snap.y)?;
@@ -1287,37 +1682,43 @@ impl CellRouter {
 
     /// The edges of the last unpacked path: (global edge id, along its shape).
     pub fn path_edges(&self, n: usize) -> impl Iterator<Item = (u32, bool)> + '_ {
-        self.path[..n].iter().map(|pe| (self.part(pe.part).edges().id[pe.edge as usize], pe.along))
+        self.path[..n].iter().map(|pe| (self.part(pe.part).edge_id[pe.edge as usize], pe.along))
     }
 
-    /// The global rank of every vertex of part `p` (tests).
+    /// The rank of every own vertex of part `p` in its group (tests).
     pub fn ranks_of_part(&self, p: usize) -> Vec<u32> {
         let part = self.part(p as u32);
         (0..part.topo.k).map(|x| self.rank_of((p as u32, x))).collect()
     }
 
-    /// The vertex handle of a global rank, if its part is loaded (tests).
-    pub fn handle_of_rank(&self, r: u32) -> Option<Handle> {
-        match self.mf.cell_of_rank(r) {
-            Some(c) => self.is_loaded(c + 1).then(|| (c as u32 + 1, r - self.mf.cell_rank[2 * c])),
-            None => self.parts[0].as_ref().and_then(|_| self.t().local_of_rank(r)).map(|l| (0, l)),
+    /// The vertex handle of rank `r` of group `g`, if its part is loaded
+    /// (tests).
+    pub fn handle_of_rank(&self, g: usize, r: u32) -> Option<Handle> {
+        let tp = self.mf.t_part(g);
+        match self.mf.cell_of_rank(g, r) {
+            Some(c) => {
+                let p = self.mf.cell_part(c);
+                self.part_loaded(p).then(|| (p as u32, r - self.mf.cell_rank[2 * c]))
+            }
+            None => self.parts[tp].as_ref().and_then(|_| self.skel(tp as u32).local_of_rank(r)).map(|l| (tp as u32, l)),
         }
     }
 
-    /// The weights `[up, down]` of the arc between ranks `x < y` for metric
-    /// `k`, if its part is loaded and customised (tests).
+    /// The weights `[up, down]` of the arc between ranks `x < y` of the
+    /// group of metric `k`, if its part is loaded and customised (tests).
     pub fn arc_weight_by_rank(&self, k: usize, x: u32, y: u32) -> Option<Pair> {
-        let (p, lx) = self.handle_of_rank(x)?;
+        let g = self.group[k];
+        let (p, lx) = self.handle_of_rank(g, x)?;
         let part = self.part(p);
-        let ly = if p == 0 {
-            self.t().local_of_rank(y)?
+        let ly = if part.is_t() {
+            self.skel(p).local_of_rank(y)?
         } else {
             let c = part.c.as_deref()?;
             if y < c.rank_begin + c.k {
                 y - c.rank_begin
             } else {
-                let ty = self.t().local_of_rank(y)?;
-                c.k + self.t().boundary_of(p as usize - 1).binary_search(&ty).ok()? as u32
+                let ty = self.skel(part.tpart).local_of_rank(y)?;
+                c.k + self.skel(part.tpart).boundary_of(part.cell as usize).binary_search(&ty).ok()? as u32
             }
         };
         let a = part.find_arc(lx, ly)?;
@@ -1356,14 +1757,16 @@ impl Poly<'_> {
     }
 
     #[inline]
-    fn point(&mut self, e: &Edges, p: u32) -> Result<(), CellError> {
-        let (x, y) = e.point_xy(p);
+    fn point(&mut self, g: &Geom, p: u32) -> Result<(), CellError> {
+        let (x, y) = g.point_xy(p);
         self.push(x, y)
     }
 }
 
-/// Sets the arcs of a part from its edges for metric `k`.
-fn init_from_edges(e: &Edges, k: usize, w: &mut [Pair], how: &mut [[How; 2]]) {
+/// Sets the arcs of a part from its edges for metric slot `s` (the best
+/// edge per arc and direction, lowest global id on ties, as the monolithic
+/// customisation).
+fn init_from_edges(e: &Edges, s: usize, id: &[u32], len: &[u32], w: &mut [Pair], how: &mut [[How; 2]]) {
     for i in 0..e.count() {
         let a = e.arc[i];
         if a == INVALID {
@@ -1371,10 +1774,11 @@ fn init_from_edges(e: &Edges, k: usize, w: &mut [Pair], how: &mut [[How; 2]]) {
         }
         let low = e.flags[i] & E_SOURCE_LOW != 0;
         for fwd in [true, false] {
-            let wt = e.weight(k, i, fwd);
+            let wt = e.weight(s, i, fwd, len[i]);
             // Forward along the edge runs up the arc when the source is low.
             let d = if fwd == low { 0 } else { 1 };
-            if wt < w[a as usize][d] {
+            let cur = w[a as usize][d];
+            if wt < cur || (wt == cur && wt != INF && id[i] < id[(how[a as usize][d] & !EDGE) as usize]) {
                 w[a as usize][d] = wt;
                 how[a as usize][d] = EDGE | i as u32;
             }
@@ -1382,8 +1786,9 @@ fn init_from_edges(e: &Edges, k: usize, w: &mut [Pair], how: &mut [[How; 2]]) {
     }
 }
 
-/// Customises a cell alone for metric `k` (its arcs and contributions).
-fn customize_cell(p: &mut Part, k: usize) -> Result<(), Error> {
+/// Customises a cell alone for metric `k` (slot `s` of its group): its arcs
+/// and contributions.
+fn customize_cell(p: &mut Part, k: usize, s: usize) -> Result<(), Error> {
     let n_arcs = p.topo.own_arcs + p.topo.contrib_head.len();
     if p.w[k].len() != n_arcs {
         p.w[k] = vec![[INF; 2]; n_arcs];
@@ -1393,7 +1798,7 @@ fn customize_cell(p: &mut Part, k: usize) -> Result<(), Error> {
     let (mut w, mut how) = (core::mem::take(&mut p.w[k]), core::mem::take(&mut p.how[k]));
     w.fill([INF; 2]);
     how.fill([NO_HOW; 2]);
-    init_from_edges(&c.edges, k, &mut w, &mut how);
+    init_from_edges(&c.edges, s, &p.edge_id, &p.edge_len, &mut w, &mut how);
     let nodes = p.topo.first.len() as u32 - 1;
     let up = Up {
         first_out: &p.topo.first,

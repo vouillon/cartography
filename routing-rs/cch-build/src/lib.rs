@@ -12,6 +12,7 @@ pub mod cutter;
 pub mod dijkstra;
 pub mod flow;
 pub mod generate;
+pub mod group;
 pub mod oracle;
 pub mod reduce;
 pub mod order;

@@ -1,9 +1,9 @@
-(** The routing pack of M7: everything the browser needs to route on an extract, offline,
-    in one file. Built by [osmq routing-pack], read by the Rust runtime
-    ([routing-rs/cch/src/pack.rs], which validates it) and, for its header, by the OCaml
-    client.
+(** The routing pack (M7; format 3, M8: one topology per profile group): everything the
+    browser needs to route on an extract, offline, in one file. Built by
+    [osmq routing-pack], read by the Rust runtime ([routing-rs/cch/src/pack.rs], which
+    validates it) and, for its header, by the OCaml client.
 
-    A {!Container} with magic ["OSMROUTE"], version 1, and these sections:
+    A {!Container} with magic ["OSMROUTE"], version 3, and these sections:
 
     {v
     name         type  elements    contents
@@ -14,8 +14,15 @@
     graph        u8    bytes       an OSMGRAPH file (routing-rs/cch/src/graph.rs): CSR
                                    arcs, vertex lon/lat, edge:length_dm, one travel
                                    time metric (deciseconds) per profile
-    cch          u8    bytes       an OSMCCH file (routing-rs/cch/src/topology.rs): the
-                                   CCH topology of that graph, built by `cch build`
+    groups       u32   metrics     the profile group of each metric (the profiles, then
+                                   the length metric): groups are 0 .. G-1, each with
+                                   at least one profile
+    cch:<g>      u8    bytes       per group g, an OSMCCH file
+                                   (routing-rs/cch/src/topology.rs): the CCH topology of
+                                   the arcs open to some profile of the group, on the
+                                   vertices of those arcs, in the graph's vertex and arc
+                                   ids (vertices outside it have no rank), built by
+                                   `cch build --open P1,P2`
     arc_edge     u32   per arc     2 e + r: arc of the graph -> its edge e (below); r = 0
                                    when the arc runs along e's shape, 1 against it
     shape_first  u32   edges + 1   offsets of each edge's points in shape_xy
@@ -31,11 +38,20 @@
     {b Edges} are the rows of [routing/edges] that give at least one arc (open to some
     profile in some direction), in table order; an edge gives at most two arcs (one per
     direction). The segments of every such edge are in [snap_seg]; which profiles may
-    snap to an edge follows from the metrics of its arcs (the runtime derives it), and
-    so does the snapping tree, built at load time over [snap_seg] in that order.
+    snap to an edge follows from the metrics of its arcs (the runtime derives it: open in
+    some direction, in the largest strongly connected component of the profile's graph),
+    and so does the snapping tree, built at load time over [snap_seg] in that order.
 
-    Nested files ([graph], [cch]) are whole files of their own formats: payloads are
-    64-byte aligned, so their own sections stay aligned and are used in place. *)
+    Metric k routes on the topology of its group. The length metric (decimetres) is
+    defined on the arcs of its group (open to one of its profiles): with the default
+    groups [car;bicycle,foot,length] it measures the walking and cycling network, the one
+    a "shortest" route is wanted on, and costs no topology of its own. Vertex, arc and
+    edge ids are the graph's for every group, so snapping, edge ids and shapes are
+    shared.
+
+    Nested files ([graph], [cch:<g>]) are whole files of their own formats: payloads are
+    64-byte aligned, so their own sections stay aligned and are used in place. Packs of
+    an older format are refused with a message saying to rebuild them. *)
 
 type float32s = Container.float32s
 type int32s = Container.int32s
@@ -44,7 +60,8 @@ type t = {
   frame : Map_pack.frame;
   profiles : string array;
   graph : string;  (** The OSMGRAPH file. *)
-  cch : string;  (** The OSMCCH file. *)
+  groups : int array;  (** Group of each metric (profiles, then length). *)
+  cchs : string array;  (** The OSMCCH file of each group. *)
   arc_edge : int32s;
   shape_first : int32s;
   shape_xy : float32s;
@@ -59,6 +76,7 @@ val to_bytes : t -> bytes
 type header = {
   h_frame : Map_pack.frame;
   h_profiles : string array;
+  h_groups : int array;  (** Group of each metric. *)
   h_bytes : int;  (** File length. *)
   h_arcs : int;
   h_edges : int;
@@ -76,14 +94,24 @@ val read : Container.source -> t
 (** The whole pack (tests). Checks section sizes and offsets, not the nested files.
     @raise Container.Format_error *)
 
-(** {1 Version 2: the routing pack in cells (M8)}
+val parse_groups : string -> string array -> int array
+(** [parse_groups spec profiles]: the group of each metric from a spec such as
+    ["car;bicycle,foot,length"]: groups separated by [;], profiles by [,]; [length]
+    names the group of the length metric (default: the last group). Every profile in
+    exactly one group, every group with a profile.
+    @raise Failure otherwise. *)
 
-    The CCH is cut along its separator tree into cells (contiguous rank ranges of whole
-    subtrees) and the skeleton T above them (routing-rs/cch/src/cells.rs documents
-    every section). Two files: the manifest [NAME.rcells], read here, and the chunks
-    [NAME.rchunks]: chunk 0 is T, chunk [c + 1] is cell [c], each a byte range given by
-    the manifest, loaded by the runtime ([rt_cells_load]) after a hash check. Written by
-    [cch cells PACK.routing NAME] (or [osmq routing-pack --cells N]) from a version-1
+(** {1 The routing pack in cells (format 3, M8)}
+
+    Per profile group, its topology cut along its separator tree into cells (contiguous
+    rank ranges of whole subtrees) and the skeleton T above them; the edge geometry in
+    chunks of its own, one per set of parts that need it (an edge's part in each group it
+    belongs to), so a group never fetches another's structure and shared geometry is
+    fetched once (routing-rs/cch/src/cells.rs documents every section). Two files: the
+    manifest [NAME.rcells], read here, and the chunks [NAME.rchunks], each a byte range
+    given by the manifest, loaded by the runtime ([rt_cells_load]) after a hash check: a
+    part after its geometry chunks, a cell after its group's T. Written by
+    [cch cells PACK.routing NAME] (or [osmq routing-pack --cells N]) from a monolithic
     pack, which stays the reference. *)
 
 val cells_magic : string
@@ -91,34 +119,50 @@ val cells_magic : string
 type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
-  c_ranks : int;  (** Graph vertices. *)
-  c_cells : int;
-  c_t_nodes : int;
-  c_t_arcs : int;
+  c_metric_group : int array;  (** Group of each metric. *)
+  c_groups : int;
+  c_group_t_part : int array;  (** The T part of each group (its cells follow). *)
+  c_group_first_cell : int array;
+  c_group_cells : int array;
+  c_cells : int;  (** All groups. *)
   c_edges : int;
   c_points : int;  (** Shape points of the whole pack. *)
   c_max_edge_points : int;
-  c_hybrid : bool;  (** T carries the default contributions of the cells. *)
-  c_offsets : float array;
-      (** Chunk byte offsets: T, cells, then (hybrid packs) the defaults of each metric,
-          end. *)
+  c_hybrid : bool;  (** The pack has the default contributions of the cells. *)
+  c_offsets : float array;  (** Chunk byte offsets, chunks + 1. *)
+  c_part_chunk : int array;  (** Routing chunk of each part. *)
+  c_part_geom : int array array;  (** Geometry chunks (ids) of each part. *)
+  c_geom_chunk : int array;  (** Chunk of each geometry chunk. *)
+  c_defaults_chunk : int array;  (** Chunk of each metric's defaults, -1: none. *)
   c_bbox : float array;  (** Per cell: min x, min y, max x, max y of its snappable segments. *)
-  c_mask : int array;  (** Per cell: the metrics that may snap in it (bit set). *)
+  c_mask : int array;  (** Per cell: the metrics of its group that may snap in it (bit set). *)
   c_cell_nodes : int array;
   c_cell_boundary : int array;
   c_bytes : int;  (** Manifest length. *)
 }
 
 val read_cells_manifest : Container.source -> cells_manifest
-(** @raise Container.Format_error *)
+(** @raise Container.Format_error (with a message saying to rebuild an older pack) *)
+
+val chunk_count : cells_manifest -> int
 
 val chunk_range : cells_manifest -> int -> int * int
-(** [chunk_range m part]: byte offset and length of chunk [part] (0: T, [c + 1]: cell
-    [c], then the defaults) in the chunks file. *)
+(** [chunk_range m chunk]: byte offset and length of a chunk in the chunks file. *)
 
-val defaults_part : cells_manifest -> int -> int option
-(** The chunk of the hybrid defaults of metric [k] (fetched only in the hybrid mode,
-    for the metric in use), if the pack has them. *)
+val t_part : cells_manifest -> int -> int
+(** The T part of a group. *)
 
-val cells_in_box : cells_manifest -> float -> float -> float -> float -> int list
-(** Cells whose segment box meets the box [x0 y0 x1 y1] (frame coordinates). *)
+val cell_part : cells_manifest -> int -> int
+(** The part of a cell (index over all groups). *)
+
+val part_chunks : cells_manifest -> int -> int list
+(** The chunks a part needs, in loading order: its geometry chunks, then its routing
+    chunk (not its group's T). *)
+
+val defaults_chunk : cells_manifest -> int -> int option
+(** The chunk of the hybrid defaults of metric [k] (fetched only in the hybrid mode, for
+    the metric in use), if the pack has them. *)
+
+val cells_in_box : cells_manifest -> int -> float -> float -> float -> float -> int list
+(** [cells_in_box m g x0 y0 x1 y1]: the cells of group [g] whose segment box meets the
+    box (frame coordinates). *)
