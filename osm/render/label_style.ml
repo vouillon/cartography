@@ -1,0 +1,129 @@
+open Map_format
+
+type kind = Place | Area | Road | Waterway
+
+type t = { style : Map_labels.style; kind : kind; min_zoom : float; max_zoom : float; base : int }
+
+let hex ?(a = 1.) c =
+  let f k = float ((c lsr k) land 0xff) /. 255. in
+  { Map_pack.r = f 16; g = f 8; b = f 0; a }
+
+let white = hex ~a:0.9 0xffffff
+
+let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5) ?(repeat_px = 0.) ?(max_angle = 45.)
+    ?(padding_px = 2.) ?(max_zoom = infinity) ~kind ~size ~min_zoom ~base name colour =
+  let placement : Map_labels.placement = match kind with Road | Waterway -> Line | Place | Area -> Point in
+  {
+    style =
+      { name; placement; size_px = size; bold; italic; colour; halo; halo_px; repeat_px; max_angle; padding_px };
+    kind;
+    min_zoom;
+    max_zoom;
+    base;
+  }
+
+(* Colours: places dark grey (countries and states purple, as the boundaries), water
+   blue, parks green, roads dark grey, after OSM Carto. Repeat distances: places of the
+   same name (a node and a duplicate) 200 px apart; roads every 300 px along a road, rivers
+   every 500. *)
+let place = label ~kind:Place ~repeat_px:200.
+let road ?(size = 11.) = label ~kind:Road ~size ~repeat_px:300. ~halo_px:2.
+let dark = hex 0x222222
+
+let classes =
+  [|
+    place "country" (hex 0x6d3e6d) ~size:15. ~bold:true ~min_zoom:3. ~max_zoom:9. ~base:950_000;
+    place "state" (hex 0x6d3e6d) ~size:13. ~min_zoom:5. ~max_zoom:10. ~base:900_000;
+    place "city" dark ~size:15. ~bold:true ~min_zoom:6. ~max_zoom:15. ~base:800_000;
+    place "town" dark ~size:13. ~bold:true ~min_zoom:9. ~max_zoom:16. ~base:700_000;
+    place "village" (hex 0x333333) ~size:12. ~min_zoom:12. ~max_zoom:18. ~base:500_000;
+    place "suburb" (hex 0x555555) ~size:12. ~min_zoom:12. ~max_zoom:17. ~base:450_000;
+    place "island" (hex 0x333333) ~size:12. ~italic:true ~min_zoom:10. ~base:400_000;
+    place "hamlet" (hex 0x444444) ~size:11. ~min_zoom:14. ~base:300_000;
+    place "neighbourhood" (hex 0x666666) ~size:11. ~min_zoom:15. ~base:250_000;
+    place "locality" (hex 0x666666) ~size:11. ~italic:true ~min_zoom:15. ~base:200_000;
+    road "road_major" (hex 0x333333) ~min_zoom:10. ~base:600_000;
+    road "road_primary" (hex 0x333333) ~min_zoom:12. ~base:590_000;
+    road "road_secondary" (hex 0x333333) ~min_zoom:13. ~base:580_000;
+    road "road_tertiary" (hex 0x333333) ~min_zoom:14. ~base:570_000;
+    road "road_minor" (hex 0x333333) ~size:10.5 ~min_zoom:15. ~base:560_000;
+    road "road_path" (hex 0x444444) ~size:10. ~min_zoom:16. ~base:550_000;
+    label "river" (hex 0x1f5f8b) ~kind:Waterway ~size:12. ~italic:true ~repeat_px:500. ~min_zoom:9. ~base:520_000;
+    label "stream" (hex 0x1f5f8b) ~kind:Waterway ~size:10. ~italic:true ~repeat_px:400. ~min_zoom:15. ~base:510_000;
+    label "water" (hex 0x1f5f8b) ~kind:Area ~size:12. ~italic:true ~repeat_px:200. ~min_zoom:8. ~base:350_000;
+    label "park" (hex 0x2f6b2f) ~kind:Area ~size:11. ~italic:true ~repeat_px:200. ~min_zoom:10. ~base:320_000;
+  |]
+
+let count = Array.length classes
+
+let index name =
+  let rec go i = if i = count then raise Not_found else if classes.(i).style.name = name then i else go (i + 1) in
+  go 0
+
+let styles () = Array.map (fun c -> c.style) classes
+
+let place_class tags =
+  match List.assoc_opt "place" tags with
+  | Some ("country" | "state" | "city" | "town" | "village" | "suburb" | "island" | "hamlet" | "neighbourhood" | "locality" as p)
+    ->
+      Some (index p)
+  | Some ("quarter" | "borough") -> Some (index "suburb")
+  | Some ("province" | "region") -> Some (index "state")
+  | Some "isolated_dwelling" -> Some (index "hamlet")
+  | Some "islet" -> Some (index "island")
+  | _ -> None
+
+let area_class cls =
+  match Style.name cls with "water" -> Some (index "water") | "park" | "wood" -> Some (index "park") | _ -> None
+
+let line_class cls =
+  match Style.name cls with
+  | "motorway" | "trunk" -> Some (index "road_major")
+  | "primary" -> Some (index "road_primary")
+  | "secondary" -> Some (index "road_secondary")
+  | "tertiary" -> Some (index "road_tertiary")
+  | "minor" -> Some (index "road_minor")
+  | "pedestrian" -> Some (index "road_path")
+  | "river" -> Some (index "river")
+  | "stream" -> Some (index "stream")
+  | _ -> None
+
+let clean s =
+  let s = String.trim s in
+  if s = "" || not (String.is_valid_utf_8 s) then None else Some s
+
+let first_ref s = match String.split_on_char ';' s with r :: _ -> r | [] -> s
+
+let text ~cls tags =
+  let get k = Option.bind (List.assoc_opt k tags) clean in
+  let ref_ () = Option.bind (Option.map first_ref (get "ref")) clean in
+  if cls = index "road_major" then
+    if List.assoc_opt "highway" tags = Some "motorway" || List.assoc_opt "highway" tags = Some "motorway_link" then
+      match ref_ () with Some r -> Some r | None -> get "name"
+    else match get "name" with Some n -> Some n | None -> ref_ ()
+  else get "name"
+
+let is_capital tags = match List.assoc_opt "capital" tags with Some ("yes" | "2") -> true | _ -> false
+
+let place_priority ~cls tags =
+  let pop =
+    match Option.bind (List.assoc_opt "population" tags) (fun s -> int_of_string_opt (String.trim s)) with
+    | Some p when p > 0 -> p
+    | _ -> 0
+  in
+  let term = int_of_float (Float.log10 (float pop +. 1.) *. 5000.) in
+  let capital = if is_capital tags then 50_000 else 0 in
+  classes.(cls).base + min 99_999 (term + capital)
+
+let place_min_zoom ~cls tags =
+  let c = classes.(cls) in
+  if cls = index "city" && is_capital tags then 4. else c.min_zoom
+
+(* Mercator metres per pixel at zoom 0. *)
+let pixel0 = 2. *. Float.pi *. Mercator.radius /. 256.
+
+let area_min_zoom ~cls ~area_m2 =
+  let z = 0.5 *. Float.log2 (6400. *. pixel0 *. pixel0 /. Float.max area_m2 1e-9) in
+  Float.max classes.(cls).min_zoom (Float.round (z *. 10.) /. 10.)
+
+let size_priority ~cls size = classes.(cls).base + max 0 (min 99_999 (int_of_float (Float.log2 (Float.max 1. size) *. 2000.)))

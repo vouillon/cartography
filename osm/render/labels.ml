@@ -1,0 +1,440 @@
+open Engine
+open Map_format
+module F = Osm_geometry.Feature_tables
+module P = F.Polygons
+module Rules = Osm_geometry.Rules
+module Geom = Spatial_geom.Geom
+
+(* ---- Projected integer coordinates (as Tiers): x the longitude in 1e-7 degree, y the
+   Mercator y in the same units, so that distances are the same in every direction. ---- *)
+
+let unit_m = Line_merge.unit_m
+let deg v = float v *. 1e-7
+let proj_y lat = int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
+let unproj_y y = int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
+let pixel_m z = 2. *. Float.pi *. Mercator.radius /. 256. /. (2. ** z)
+
+let bounds xs ys =
+  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+  Array.iteri
+    (fun i x ->
+      x0 := min !x0 x;
+      x1 := max !x1 x;
+      y0 := min !y0 ys.(i);
+      y1 := max !y1 ys.(i))
+    xs;
+  (!x0, !y0, !x1, !y1)
+
+let hilbert_of xs ys =
+  let x0, y0, x1, y1 = bounds xs ys in
+  Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)
+
+(* Length of a polyline in projected units. *)
+let length px py =
+  let l = ref 0. in
+  for i = 1 to Array.length px - 1 do
+    l := !l +. Float.hypot (float (px.(i) - px.(i - 1))) (float (py.(i) - py.(i - 1)))
+  done;
+  !l
+
+(* ---- The labels of the map, at full detail: render/labels ---- *)
+
+module Label = struct
+  let def = Table.define "render_label"
+  let cls = Table.int def "cls"
+  let priority = Table.int def "priority"
+  let min_zoom = Table.float def "min_zoom"
+  let max_zoom = Table.float def "max_zoom"
+  let text = Table.string def "text"
+  let osm_type = Table.int def "osm_type"
+  let osm_id = Table.int def "osm_id"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let hilbert = Table.int def "hilbert"
+end
+
+
+let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons ~lats =
+  Rows.add out (fun o ->
+      Record.set o Label.cls cls;
+      Record.set o Label.priority priority;
+      Record.set o Label.min_zoom min_zoom;
+      Record.set o Label.max_zoom max_zoom;
+      Record.set o Label.text text;
+      Record.set o Label.osm_type osm_type;
+      Record.set o Label.osm_id osm_id;
+      Record.set o Label.lons (Array.to_list lons);
+      Record.set o Label.lats (Array.to_list lats);
+      Record.set o Label.hilbert (hilbert_of lons lats))
+
+let finish q =
+  q
+  |> Q.select
+       [
+         Label.cls; Label.priority; Label.min_zoom; Label.max_zoom; Label.text; Label.osm_type; Label.osm_id; Label.lons;
+         Label.lats; Label.hilbert;
+       ]
+  |> Q.bind Label.def
+
+(* Place nodes with a name. *)
+let places (t : Build.tables) =
+  let module Pt = F.Points in
+  Q.scan t.points
+  |> Q.flat_map "place_label" Label.def [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun r out ->
+      let tags = Rules.zip (Row.get r Pt.tag_keys) (Row.get r Pt.tag_values) in
+      match Label_style.place_class tags with
+      | None -> ()
+      | Some cls -> (
+          match Label_style.text ~cls tags with
+          | None -> ()
+          | Some text ->
+              let c = Label_style.classes.(cls) in
+              emit out ~cls ~priority:(Label_style.place_priority ~cls tags)
+                ~min_zoom:(Label_style.place_min_zoom ~cls tags) ~max_zoom:c.max_zoom ~text ~osm_type:0
+                ~osm_id:(Row.get r Pt.osm_id) ~lons:[| Row.get r Pt.lon |] ~lats:[| Row.get r Pt.lat |]))
+  |> finish
+
+(* The anchor of an area: the pole of inaccessibility of its largest polygon (by the area
+   of the outer ring), on projected coordinates; and the area of the whole, square
+   Mercator metres. *)
+let area_anchor lons lats rings polygons =
+  let px = Array.of_list lons and py = Array.of_list (List.map proj_y lats) in
+  let rings = Array.of_list rings and polygons = Array.of_list polygons in
+  let ring_area k =
+    let a = rings.(k) and n = rings.(k + 1) - rings.(k) in
+    let s = ref 0. in
+    for i = 0 to n - 1 do
+      let j = if i = n - 1 then 0 else i + 1 in
+      s := !s +. ((float px.(a + i) *. float py.(a + j)) -. (float px.(a + j) *. float py.(a + i)))
+    done;
+    Float.abs !s /. 2.
+  in
+  let total = ref 0. and best = ref (-1) and best_area = ref (-1.) in
+  for p = 0 to Array.length polygons - 2 do
+    let r0 = polygons.(p) and r1 = polygons.(p + 1) in
+    if r1 > r0 then begin
+      let outer = ring_area r0 in
+      let holes = ref 0. in
+      for k = r0 + 1 to r1 - 1 do
+        holes := !holes +. ring_area k
+      done;
+      total := !total +. outer -. !holes;
+      if outer > !best_area then begin
+        best_area := outer;
+        best := p
+      end
+    end
+  done;
+  if !best < 0 then None
+  else begin
+    let r0 = polygons.(!best) and r1 = polygons.(!best + 1) in
+    let v0 = rings.(r0) and v1 = rings.(r1) in
+    let coords = Geom.Coords.of_arrays (Array.sub px v0 (v1 - v0)) (Array.sub py v0 (v1 - v0)) in
+    let poly = { Geom.Polygon.coords; rings = Array.init (r1 - r0 + 1) (fun k -> rings.(r0 + k) - v0) } in
+    let x0, y0, x1, y1 = bounds (Array.sub px v0 (v1 - v0)) (Array.sub py v0 (v1 - v0)) in
+    (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
+       any zoom it is drawn at, and big rings cost less. *)
+    let precision = Float.max 1. (float (max (x1 - x0) (y1 - y0)) /. 200.) in
+    let l = Spatial_geom.Polylabel.polygon ~precision poly in
+    Some (l.x, unproj_y l.y, !total *. unit_m *. unit_m)
+  end
+
+(* Named areas of the classes with an area label (water, parks, woods). *)
+let areas (t : Build.tables) =
+  let cls_col = col ~ty:Type.int "style_class" in
+  Q.scan t.polygons
+  |> Q.with_column "style_class" (Build.style_class Area P.tag_keys P.tag_values)
+  |> Q.filter (E.func1 "has_area_label" Type.int Type.bool (fun c -> c >= 0 && Label_style.area_class c <> None) cls_col)
+  |> Q.flat_map "area_label" Label.def
+       [ cls_col; P.osm_type; P.osm_id; P.lons; P.lats; P.rings; P.polygons; P.tag_keys; P.tag_values ] (fun r out ->
+         let tags = Rules.zip (Row.get r P.tag_keys) (Row.get r P.tag_values) in
+         match Label_style.area_class (Row.get r cls_col) with
+         | None -> ()
+         | Some cls -> (
+             match Label_style.text ~cls tags with
+             | None -> ()
+             | Some text -> (
+                 match area_anchor (Row.get r P.lons) (Row.get r P.lats) (Row.get r P.rings) (Row.get r P.polygons) with
+                 | None -> ()
+                 | Some (x, y, area_m2) ->
+                     let osm_type = match Row.get r P.osm_type with "relation" -> 2 | _ -> 1 in
+                     emit out ~cls ~priority:(Label_style.size_priority ~cls area_m2)
+                       ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2) ~max_zoom:infinity ~text ~osm_type
+                       ~osm_id:(Row.get r P.osm_id) ~lons:[| x |] ~lats:[| y |])))
+  |> finish
+
+(* ---- Named lines joined end to end: render/label_ways, render/label_chains ---- *)
+
+(* The ways with a line label: their label class and text, and the columns of
+   {!Line_merge.Line}, with the key of the joining: the label class, bucket 0, and the
+   text (as a hash in [state]), so that ways of the same name join across bridges,
+   tunnels and layers, and never across a change of name. *)
+module Way = struct
+  let def = Table.define "label_way"
+  let osm_id = Table.int def "osm_id"
+  let cls = Table.int def "cls"
+  let bucket = Table.int def "bucket"
+  let state = Table.int def "state"
+  let text = Table.string def "text"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let first_node = Table.int def "first_node"
+  let last_node = Table.int def "last_node"
+  let complete = Table.bool def "complete"
+end
+
+(* 60 bits of the MD5 of the text: equal texts, equal keys; different texts collide with
+   probability 2^-60. *)
+let text_key s =
+  let d = Digest.string s in
+  let b i = Char.code d.[i] in
+  let k = ref 0 in
+  for i = 0 to 6 do
+    k := (!k lsl 8) lor b i
+  done;
+  !k land ((1 lsl 60) - 1)
+
+let label_ways (t : Build.tables) =
+  let source (module M : F.LINES) table =
+    let cls_col = col ~ty:Type.int "style_class" in
+    Q.scan table
+    |> Q.with_column "style_class" (Build.style_class Line M.tag_keys M.tag_values)
+    |> Q.filter (E.func1 "has_line_label" Type.int Type.bool (fun c -> c >= 0 && Label_style.line_class c <> None) cls_col)
+    |> Q.flat_map "label_way" Way.def
+         [ M.osm_id; cls_col; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
+         (fun r out ->
+           match Label_style.line_class (Row.get r cls_col) with
+           | None -> ()
+           | Some cls -> (
+               match Label_style.text ~cls (Rules.zip (Row.get r M.tag_keys) (Row.get r M.tag_values)) with
+               | None -> ()
+               | Some text ->
+                   Rows.add out (fun o ->
+                       Record.set o Way.osm_id (Row.get r M.osm_id);
+                       Record.set o Way.cls cls;
+                       Record.set o Way.bucket 0;
+                       Record.set o Way.state (text_key text);
+                       Record.set o Way.text text;
+                       Record.set o Way.lons (Row.get r M.lons);
+                       Record.set o Way.lats (Row.get r M.lats);
+                       Record.set o Way.first_node (Row.get r M.first_node);
+                       Record.set o Way.last_node (Row.get r M.last_node);
+                       Record.set o Way.complete (Row.get r M.complete))))
+    |> Q.select
+         [
+           Way.osm_id; Way.cls; Way.bucket; Way.state; Way.text; Way.lons; Way.lats; Way.first_node; Way.last_node;
+           Way.complete;
+         ]
+  in
+  Q.union [ source (module F.Lines) t.lines ] |> Q.bind Way.def
+
+module Concat = struct
+  let def = Table.define "label_concat"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+end
+
+(* One label per chain of named ways: its whole path, named by its smallest way. *)
+let chains ways places =
+  let module L = Line_merge.Place in
+  let chain = col ~ty:Type.int "chain_id" and seq = col ~ty:Type.int "member_seq" in
+  let rev = col ~ty:Type.bool "member_reversed" in
+  let concat_udf =
+    Agg.udf_record "label_concat" Concat.def [ seq; rev; Way.lons; Way.lats ] (fun g o ->
+        let seqs = Group.column g seq and revs = Group.column g rev in
+        let lons = Group.column g Way.lons and lats = Group.column g Way.lats in
+        let order = Array.init (Group.length g) Fun.id in
+        Array.sort (fun i j -> compare (Slice.get seqs i) (Slice.get seqs j)) order;
+        let members =
+          Array.to_list order
+          |> List.map (fun i -> (Array.of_list (Slice.get lons i), Array.of_list (Slice.get lats i), Slice.get revs i))
+        in
+        let xs, ys = Line_merge.concat members in
+        Record.set o Concat.lons (Array.to_list xs);
+        Record.set o Concat.lats (Array.to_list ys))
+  in
+  let cls = col ~ty:Type.int "label_cls" and text = col ~ty:Type.string "label_text" in
+  Q.scan ways
+  |> Q.left_join ~on:[ (Way.osm_id, L.way) ] (Q.scan places)
+  |> Q.with_column "chain_id" (E.coalesce L.chain Way.osm_id)
+  |> Q.with_column "member_seq" (E.coalesce L.seq (E.int 0))
+  |> Q.with_column "member_reversed" (E.coalesce L.reversed (E.bool false))
+  |> Q.group_by [ chain ] [ concat_udf; Agg.first Way.cls |> as_ "label_cls"; Agg.first Way.text |> as_ "label_text" ]
+  |> Q.flat_map "chain_label" Label.def [ chain; cls; text; Concat.lons; Concat.lats ] (fun r out ->
+      let lons = Array.of_list (Row.get r Concat.lons) and lats = Array.of_list (Row.get r Concat.lats) in
+      let cls = Row.get r cls in
+      let c = Label_style.classes.(cls) in
+      let len_m = length lons (Array.map proj_y lats) *. unit_m in
+      emit out ~cls ~priority:(Label_style.size_priority ~cls len_m) ~min_zoom:c.min_zoom ~max_zoom:c.max_zoom
+        ~text:(Row.get r text) ~osm_type:1 ~osm_id:(Row.get r chain) ~lons ~lats)
+  |> finish
+
+(* ---- All of them ---- *)
+
+let ways_path = "render/label_ways"
+let chains_path = "render/label_chains"
+let labels_path = "render/labels"
+
+type stats = { places : int; areas : int; ways : int; chains : int; lines : int; rows : int }
+
+let materialize db (t : Build.tables) =
+  Db.materialize db ways_path (label_ways t |> Q.order_by [ Way.osm_id ]);
+  let ways = Db.table db ways_path ~def:Way.def in
+  let lines =
+    Q.scan ways
+    |> Q.select
+         [ Way.osm_id; Way.cls; Way.bucket; Way.state; Way.lons; Way.lats; Way.first_node; Way.last_node; Way.complete ]
+    |> Q.bind Line_merge.Line.def
+  in
+  Db.materialize db chains_path (Line_merge.places lines |> Q.order_by [ Line_merge.Place.way ]);
+  let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
+  let p = places t and a = areas t and c = chains ways places_t in
+  Db.materialize db labels_path
+    (Q.union [ p; a; c ] |> Q.bind Label.def |> Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ]);
+  let table = Db.table db labels_path ~def:Label.def in
+  let np = ref 0 and na = ref 0 and nl = ref 0 in
+  Q.scan table
+  |> Q.select [ Label.cls ]
+  |> Q.iter_rows (fun r ->
+      match Label_style.classes.(Row.get r Label.cls).kind with
+      | Place -> incr np
+      | Area -> incr na
+      | Road | Waterway -> incr nl);
+  let chain_count = ref 0 in
+  Q.scan places_t |> Q.filter E.(Line_merge.Place.seq = int 0) |> Q.iter_rows (fun _ -> incr chain_count);
+  ( table,
+    {
+      places = !np;
+      areas = !na;
+      ways = Table.length ways;
+      chains = !chain_count;
+      lines = !nl;
+      rows = Table.length table;
+    } )
+
+(* ---- Per tier: render/labels<k> ---- *)
+
+(* The stored tier table. *)
+module Tier = struct
+  let def = Table.define "render_labels_tier"
+  let cls = Table.int def "cls"
+  let priority = Table.int def "priority"
+  let min_zoom = Table.float def "min_zoom"
+  let max_zoom = Table.float def "max_zoom"
+  let text = Table.string def "text"
+  let osm_type = Table.int def "osm_type"
+  let osm_id = Table.int def "osm_id"
+  let piece = Table.int def "piece"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let hilbert = Table.int def "hilbert"
+end
+
+module Tier_label = struct
+  let def = Table.define "render_tier_label"
+  let lons = Table.list def Type.int "lons"
+  let lats = Table.list def Type.int "lats"
+  let hilbert = Table.int def "hilbert"
+end
+
+(* The zooms a tier is drawn at, with the loader's hysteresis (0.3 levels) and a margin. *)
+let margin = 0.5
+let in_tier (tr : Tiers.tier) ~min_zoom ~max_zoom = min_zoom < tr.max_zoom +. margin && max_zoom > tr.min_zoom -. margin
+
+let utf8_length s =
+  let n = ref 0 in
+  String.iter (fun c -> if Char.code c land 0xc0 <> 0x80 then incr n) s;
+  !n
+
+(* A path cut into [n] pieces of equal length, at interpolated points (shared by the
+   pieces they separate). *)
+let cut px py n =
+  if n <= 1 then [ (px, py) ]
+  else begin
+    let m = Array.length px in
+    let cum = Array.make m 0. in
+    for i = 1 to m - 1 do
+      cum.(i) <- cum.(i - 1) +. Float.hypot (float (px.(i) - px.(i - 1))) (float (py.(i) - py.(i - 1)))
+    done;
+    let total = cum.(m - 1) in
+    let point d =
+      (* The point at arc length d, and the index of the vertex after it. *)
+      let rec go i = if i < m - 1 && cum.(i) < d then go (i + 1) else i in
+      let i = max 1 (go 1) in
+      let seg = cum.(i) -. cum.(i - 1) in
+      let t = if seg > 0. then (d -. cum.(i - 1)) /. seg else 0. in
+      let lerp a b = a + int_of_float (Float.round (t *. float (b - a))) in
+      ((lerp px.(i - 1) px.(i), lerp py.(i - 1) py.(i)), i)
+    in
+    let pieces = ref [] in
+    let start = ref (px.(0), py.(0)) and from = ref 1 in
+    for k = 1 to n do
+      let (ex, ey), next = if k = n then ((px.(m - 1), py.(m - 1)), m) else point (total *. float k /. float n) in
+      let xs = ref [ fst !start ] and ys = ref [ snd !start ] in
+      for v = !from to next - 1 do
+        if v < m && (px.(v), py.(v)) <> (List.hd !xs, List.hd !ys) && v < next then begin
+          xs := px.(v) :: !xs;
+          ys := py.(v) :: !ys
+        end
+      done;
+      if (ex, ey) <> (List.hd !xs, List.hd !ys) then begin
+        xs := ex :: !xs;
+        ys := ey :: !ys
+      end;
+      pieces := (Array.of_list (List.rev !xs), Array.of_list (List.rev !ys)) :: !pieces;
+      start := (ex, ey);
+      from := next
+    done;
+    List.rev !pieces |> List.filter (fun (xs, _) -> Array.length xs >= 2)
+  end
+
+(* The pieces of one label in a tier: a point label as it is; a line label simplified (1
+   pixel at the tier's detail zoom), dropped when shorter than a guess of its text at
+   the most detailed zoom the tier is drawn at, and cut into pieces of at most 1024
+   pixels at the detail zoom. *)
+let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
+  let c = Label_style.classes.(cls) in
+  match c.style.placement with
+  | Point -> [ (lons, lats) ]
+  | Line ->
+      let px = lons and py = Array.map proj_y lats in
+      let tolerance = pixel_m tr.detail_zoom /. unit_m in
+      let kept = Spatial_geom.Simplify.line ~tolerance (Geom.Coords.of_arrays px py) in
+      let px = Array.map (fun i -> px.(i)) kept and py = Array.map (fun i -> py.(i)) kept in
+      let len_m = length px py *. unit_m in
+      let zmax = Float.min 19. (tr.max_zoom +. margin) in
+      let text_px = (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8. in
+      if Array.length px < 2 || len_m /. pixel_m zmax < text_px then []
+      else
+        let piece_m = 1024. *. pixel_m tr.detail_zoom in
+        let n = max 1 (int_of_float (Float.ceil (len_m /. piece_m))) in
+        cut px py n |> List.map (fun (xs, ys) -> (xs, Array.map unproj_y ys))
+
+let tier_path index = Printf.sprintf "render/labels%d" index
+
+let build db labels ~index (tr : Tiers.tier) =
+  let path = tier_path index in
+  Db.materialize db path
+    (Q.scan labels
+    |> Q.filter
+         (E.func2 "label_in_tier" Type.float Type.float Type.bool
+            (fun min_zoom max_zoom -> in_tier tr ~min_zoom ~max_zoom)
+            Label.min_zoom Label.max_zoom)
+    |> Q.flat_map ~ordinal:"piece" "label_pieces" Tier_label.def [ Label.cls; Label.text; Label.lons; Label.lats ]
+         (fun r out ->
+           List.iter
+             (fun (xs, ys) ->
+               Rows.add out (fun o ->
+                   Record.set o Tier_label.lons (Array.to_list xs);
+                   Record.set o Tier_label.lats (Array.to_list ys);
+                   Record.set o Tier_label.hilbert (hilbert_of xs ys)))
+             (tier_pieces tr ~cls:(Row.get r Label.cls) ~text:(Row.get r Label.text) (Array.of_list (Row.get r Label.lons))
+                (Array.of_list (Row.get r Label.lats))))
+    |> Q.select
+         [
+           Label.cls; Label.priority; Label.min_zoom; Label.max_zoom; Label.text; Label.osm_type; Label.osm_id;
+           col ~ty:Type.int "piece"; Tier_label.lons; Tier_label.lats; Tier_label.hilbert;
+         ]
+    |> Q.bind Tier.def
+    |> Q.order_by [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece ]);
+  Db.table db path ~def:Tier.def

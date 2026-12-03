@@ -23,6 +23,7 @@ let () =
       Array.iteri
         (fun i (e : Map_manifest.chunk) ->
           let pos = int_of_float e.offset in
+          if not (Map_manifest.is_label_chunk m i) then
           let c = Map_chunk.read (Container.sub_source src ~pos ~len:e.length) in
           if Map_chunk.triangle_count c > 0 then begin
             incr n;

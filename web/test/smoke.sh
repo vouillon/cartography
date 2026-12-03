@@ -9,8 +9,11 @@
 # js_of_ocaml build (?target=js), and Monaco with routing on (drag and zoom unchanged, no
 # point placed by a drag). The chunked maps' triangles are decoded by the Rust wasm
 # decoder (data/tricodec.wasm), and with decoder=ocaml by the OCaml one (Monaco); the
-# benchmark mode runs on Monaco (warm and cold), in both builds. Prints SKIP and exits 0
-# when no headless browser starts.
+# benchmark mode runs on Monaco (warm and cold), in both builds. Labels (M9), in both
+# builds: expected texts drawn at fixed views of Luxembourg (the capital at country zoom,
+# a street at street zoom), Monaco and the synthetic map of many scripts
+# (web/test/scripts_map.py), none dropped. Prints SKIP and exits 0 when no headless
+# browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
 set -e
@@ -53,6 +56,15 @@ if os.path.exists(f'{site}/data/monaco.pack'):
     shots.append({'name': 'monaco-dpr2', 'query': 'pack=data/monaco.pack', 'width': 800, 'height': 600, 'dpr': 2,
                   'resize': [640, 480]})
     shots.append({'name': 'monaco-js', 'query': 'pack=data/monaco.pack&target=js', 'width': 800, 'height': 600, 'bench': 5})
+# Labels (M9), both builds: texts drawn in the view (__map.labels()), and none dropped.
+drawn = "__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0])"
+label_views = [('luxembourg', 'country', '6.13,49.78,8.6'), ('luxembourg', 'street', '6.1300,49.6110,17'),
+               ('monaco', 'whole', '7.4200,43.7380,14.3'), ('scripts', 'overview', '10.024,44.982,13.6')]
+for name, view, v in label_views:
+    if os.path.exists(f'{site}/data/{name}.map'):
+        for target in ['', '&target=js']:
+            shots.append({'name': f'{name}-labels-{view}{"-js" if target else ""}', 'width': 800, 'height': 600,
+                          'query': f'map=data/{name}.map&routing=0&view={v}{target}', 'evals': [drawn, '__map.labelStats()']})
 if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/data/routing.wasm'):
     # Pan and zoom unchanged with routing on (a drag is not a click).
     shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
@@ -71,6 +83,7 @@ if [ $code -eq 2 ]; then echo "SKIP: no headless browser"; cat "$WORK/out.json";
 python3 - "$WORK/out.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
+drawn = "__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0])"
 print('browser:', d['browser'])
 failed = 0
 for r in d['results']:
@@ -103,6 +116,22 @@ for r in d['results']:
         for k, v in e.items():
             if k.startswith('__map.bench') and "'cold'" in k and v != ['cold', True, True]: problems.append(f'cold bench: {v}')
             elif k.startswith('__map.bench') and "'cold'" not in k and v != [True, 30, 29, want]: problems.append(f'bench: {v}')
+    if '-labels-' in r['name']:
+        # Expected texts drawn in the view: the capital at country zoom, a street at
+        # street zoom, a town and its streets, names in several scripts.
+        expected = {
+            'luxembourg-labels-country': ['Luxembourg'],
+            'luxembourg-labels-street': ['Boulevard Royal'],
+            'monaco-labels-whole': ['Monaco', 'Monte-Carlo'],
+            'scripts-labels-overview': ['Санкт-Петербург', 'القاهرة', 'תל אביב-יפו', '東京', 'मुंबई', 'Hà Nội'],
+        }[r['name'].removesuffix('-js')]
+        got = e.get(drawn) or []
+        missing = [x for x in expected if x not in got]
+        if missing: problems.append(f'labels not drawn: {missing} (drawn: {got[:20]})')
+        ls = e.get('__map.labelStats()') or {}
+        if ls.get('dropped', 1) != 0: problems.append(f"labels dropped: {ls}")
+        print(f"     labels: {len(got)} drawn in view, {ls.get('placed')} placed of {ls.get('candidates')}, "
+              f"placement {ls.get('placeMs', 0):.1f} ms, atlas {ls.get('atlasEntries')} texts")
     if r['name'] == 'monaco-routing':
         e = r.get('evals') or {}
         if e.get('__map.routing') is not True: problems.append('routing not enabled')

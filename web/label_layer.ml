@@ -1,0 +1,584 @@
+open Js_of_ocaml
+open Map_format
+module P = Label_place
+
+let vertex =
+  {|#version 300 es
+uniform vec2 u_centre;     // view centre - reference point, frame metres
+uniform float u_ppu;       // device pixels per metre
+uniform vec2 u_half;       // half the drawing buffer, device pixels
+uniform float u_now;       // ms
+uniform vec2 u_atlas;      // atlas size, pixels
+in vec2 a_anchor;          // frame metres - reference point
+in vec2 a_offset;          // device pixels, y down
+in vec2 a_uv;              // atlas pixels
+in vec4 a_misc;            // class, fade start (ms), fade direction, snap
+out vec2 v_uv;
+flat out int v_cls;
+out float v_alpha;
+void main() {
+  vec2 p = (a_anchor - u_centre) * u_ppu;
+  p.y = -p.y;
+  if (a_misc.w > 0.5) p = floor(p + u_half + 0.5) - u_half;
+  p += a_offset;
+  gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
+  v_uv = a_uv / u_atlas;
+  v_cls = int(a_misc.x + 0.5);
+  float t = clamp((u_now - a_misc.y) / (a_misc.z > 0.0 ? 200.0 : 150.0), 0.0, 1.0);
+  v_alpha = a_misc.z > 0.0 ? t : 1.0 - t;
+}
+|}
+
+let fragment =
+  {|#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec4 u_fill[32];   // premultiplied
+uniform vec4 u_halo[32];
+in vec2 v_uv;
+flat in int v_cls;
+in float v_alpha;
+out vec4 o_colour;
+void main() {
+  vec4 t = texture(u_tex, v_uv);
+  vec4 f = u_fill[v_cls] * t.r;
+  vec4 h = u_halo[v_cls] * t.g;
+  o_colour = (f + h * (1.0 - f.a)) * v_alpha;
+}
+|}
+
+type cand = {
+  mutable c : P.candidate;  (** Its size measured at the first placement that shows it. *)
+  mutable measured : bool;
+  total_m : float;  (** Path length. *)
+  min_zoom : float;
+  max_zoom : float;
+}
+
+type item = {
+  cand : cand;
+  p : P.placed;
+  key : int * float * int * int * int;
+  mutable t0 : float;  (** Start of the fade (ms since [base]). *)
+  dir : float;  (** 1 fading in or shown, -1 fading out. *)
+}
+
+type stats = {
+  candidates : int;
+  placed : int;
+  drawn : int;
+  dropped : int;
+  placements : int;
+  place_ms : float;
+  place_max_ms : float;
+  place_total_ms : float;
+  layout_ms : float;
+  layouts : int;
+  vertices : int;
+  update_ms : float;
+  draw_ms : float;
+  atlas : Text_atlas.stats;
+}
+
+type t = {
+  gl : Gl.ctx;
+  styles : Map_labels.style array;
+  atlas : Text_atlas.t;
+  program : WebGL.program Js.t;
+  u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_ppu : Js.number_t WebGL.uniformLocation Js.t;
+  u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_now : Js.number_t WebGL.uniformLocation Js.t;
+  u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_tex : int WebGL.uniformLocation Js.t;
+  fills : Typed_array.float32Array Js.t;
+  halos : Typed_array.float32Array Js.t;
+  u_fill : Js.Unsafe.any;
+  u_halo : Js.Unsafe.any;
+  vao : WebGL2.vertexArrayObject Js.t;
+  vbuf : WebGL.buffer Js.t;
+  base : float;
+  mutable enabled : bool;
+  mutable set_key : int list;
+  mutable have_set : bool;
+  mutable cands : cand array;
+  mutable items : item list;
+  mutable drawn : item list;  (** Of the last layout. *)
+  mutable raster_box : float * float * float * float;
+      (** Every item in it (by its centre) is in the atlas, unless the atlas is full. *)
+  mutable dropped : int;
+  mutable raster_pending : bool;
+  mutable reset_in_box : bool;  (** Texts near the view left for the next frames. *)
+  mutable place_zoom : float;
+  mutable placed_at : float;
+  mutable layout_zoom : float;
+  mutable dirty : bool;
+  mutable pending : bool;  (** A placement held back by the throttle. *)
+  mutable ref_x : float;
+  mutable ref_y : float;
+  mutable n_indices : int;
+  mutable n_vertices : int;
+  mutable n_candidates : int;
+  mutable placements : int;
+  mutable place_ms : float;
+  mutable place_max_ms : float;
+  mutable place_total_ms : float;
+  mutable layout_ms : float;
+  mutable layouts : int;
+  mutable update_ms : float;
+  mutable draw_ms : float;
+  mutable verts : (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
+  mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
+}
+
+let now () = Js.to_float (Performance.performance##now)
+let throttle_ms = 120.
+let fade_out_ms = 150.
+let fade_in_ms = 200.
+let floats = 10
+
+let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
+  let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
+  let styles = m.label_classes in
+  let fills = new%js Typed_array.float32Array (4 * 32) and halos = new%js Typed_array.float32Array (4 * 32) in
+  Array.iteri
+    (fun i (s : Map_labels.style) ->
+      if i < 32 then begin
+        let put a (c : Map_pack.colour) =
+          let r, g, b, al = Line_program.premultiplied c in
+          List.iteri (fun j v -> Typed_array.set a ((4 * i) + j) (Js.float v)) [ r; g; b; al ]
+        in
+        put fills s.colour;
+        put halos s.halo
+      end)
+    styles;
+  let vao = gl##createVertexArray in
+  gl##bindVertexArray vao;
+  let vbuf = gl##createBuffer and ibuf = gl##createBuffer in
+  gl##bindBuffer gl##._ARRAY_BUFFER_ vbuf;
+  List.iter
+    (fun (name, size, off) ->
+      let a = Gl.attrib gl p name in
+      gl##enableVertexAttribArray a;
+      gl##vertexAttribPointer a size gl##._FLOAT Js._false (4 * floats) (4 * off))
+    [ ("a_anchor", 2, 0); ("a_offset", 2, 2); ("a_uv", 2, 4); ("a_misc", 4, 6) ];
+  gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ ibuf;
+  gl##bindVertexArray_ Js.null;
+  let uni name = Js.Unsafe.inject (gl##getUniformLocation p (Js.string name)) in
+  {
+    gl;
+    styles;
+    atlas = Text_atlas.create ?rows:atlas_rows gl styles;
+    program = p;
+    u_centre = Gl.uniform gl p "u_centre";
+    u_ppu = Gl.uniform gl p "u_ppu";
+    u_half = Gl.uniform gl p "u_half";
+    u_now = Gl.uniform gl p "u_now";
+    u_atlas = Gl.uniform gl p "u_atlas";
+    u_tex = Gl.uniform gl p "u_tex";
+    fills;
+    halos;
+    u_fill = uni "u_fill";
+    u_halo = uni "u_halo";
+    vao;
+    vbuf;
+    base = now ();
+    enabled = true;
+    set_key = [];
+    have_set = false;
+    cands = [||];
+    items = [];
+    drawn = [];
+    raster_box = (0., 0., 0., 0.);
+    dropped = 0;
+    raster_pending = false;
+    reset_in_box = false;
+    place_zoom = nan;
+    placed_at = neg_infinity;
+    layout_zoom = nan;
+    dirty = false;
+    pending = false;
+    ref_x = 0.;
+    ref_y = 0.;
+    n_indices = 0;
+    n_vertices = 0;
+    n_candidates = 0;
+    placements = 0;
+    place_ms = 0.;
+    place_max_ms = 0.;
+    place_total_ms = 0.;
+    layout_ms = 0.;
+    layouts = 0;
+    update_ms = 0.;
+    draw_ms = 0.;
+    verts = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
+    idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
+  }
+
+let set_enabled t b =
+  t.enabled <- b;
+  t.dirty <- true
+
+(* ---- Candidates ---- *)
+
+let path_length xs ys =
+  let l = ref 0. in
+  for i = 1 to Array.length xs - 1 do
+    l := !l +. Float.hypot (xs.(i) -. xs.(i - 1)) (ys.(i) -. ys.(i - 1))
+  done;
+  !l
+
+let candidates t (set : (int * Map_labels.t) list) =
+  let out = ref [] in
+  List.iter
+    (fun (_, (ch : Map_labels.t)) ->
+      Array.iter
+        (fun (l : Map_labels.label) ->
+          if l.cls >= 0 && l.cls < Array.length t.styles then begin
+            let s = t.styles.(l.cls) in
+            let line = s.placement = Line && l.point_count >= 2 in
+            let n = if line then l.point_count else 1 in
+            let xs = Array.init n (fun k -> ch.origin_x +. ch.points.{2 * (l.point_first + k)}) in
+            let ys = Array.init n (fun k -> ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1}) in
+            let c =
+              {
+                P.priority = l.priority;
+                osm_type = l.osm_type;
+                id = l.id;
+                piece = l.piece;
+                cls = l.cls;
+                text = l.text;
+                line;
+                width = 0.;
+                height = 0.;
+                padding = s.padding_px;
+                repeat = s.repeat_px;
+                max_angle = s.max_angle;
+                xs;
+                ys;
+              }
+            in
+            out := { c; measured = false; total_m = (if line then path_length xs ys else 0.); min_zoom = l.min_zoom; max_zoom = l.max_zoom } :: !out
+          end)
+        ch.labels)
+    set;
+  Array.of_list (List.rev !out)
+
+(* ---- Placement ---- *)
+
+let key_of (c : cand) (p : P.placed) =
+  let q = if c.c.line && c.total_m > 0. then int_of_float (Float.round (p.s /. c.total_m *. 32.)) else 0 in
+  (c.c.osm_type, c.c.id, c.c.piece, c.c.cls, q)
+
+(* The view box widened by [margin] of its size on each side, frame coordinates. *)
+let view_box (cam : Camera.t) margin =
+  let s = Camera.pixels_per_unit cam in
+  let hw = cam.width /. 2. /. s *. (1. +. (2. *. margin)) and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
+  (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
+
+let within (x0, y0, x1, y1) it = it.p.x >= x0 && it.p.x <= x1 && it.p.y >= y0 && it.p.y <= y1
+
+(* The images of the items near the view (a quarter of the view around it), when the view
+   leaves the box last rasterised for (or [force]): a placement rasterises only what may
+   be seen, and a full atlas is emptied and filled again with that only. *)
+(* At most [raster_budget_ms] of rasterising per frame (measured: a zoom on Paris at a
+   pixel ratio of 2.625 drew 300 ms of new texts, up to 100 ms in one placement); the
+   rest at the next frames, by priority (the order of [items]), each label fading in once
+   its image is there. *)
+let raster_budget_ms = 4.
+
+let rasterise t (cam : Camera.t) ~force =
+  let x0, y0, x1, y1 = view_box cam 0. and a0, b0, a1, b1 = t.raster_box in
+  let moved = force || x0 < a0 || y0 < b0 || x1 > a1 || y1 > b1 in
+  if moved || t.raster_pending then begin
+    if moved then begin
+      t.raster_box <- view_box cam 0.25;
+      t.reset_in_box <- false
+    end;
+    let box = t.raster_box in
+    let start = now () in
+    let time = start -. t.base in
+    let fill () =
+      let missing = ref 0 and pending = ref false and added = ref false in
+      List.iter
+        (fun it ->
+          let c = it.cand.c in
+          if it.dir > 0. && within box it && Option.is_none (Text_atlas.find t.atlas ~cls:c.cls c.text) then
+            if now () -. start > raster_budget_ms then pending := true
+            else if Option.is_none (Text_atlas.get t.atlas ~cls:c.cls c.text) then incr missing
+            else begin
+              added := true;
+              if it.dir > 0. && not force then it.t0 <- time
+            end)
+        t.items;
+      (!missing, !pending, !added)
+    in
+    let missing, pending, added = fill () in
+    (* A full atlas is emptied at most once per box: what then does not fit is dropped
+       (no reset loop). *)
+    let missing, pending, added =
+      if missing = 0 || t.reset_in_box then (missing, pending, added)
+      else begin
+        Text_atlas.reset t.atlas;
+        t.reset_in_box <- true;
+        fill ()
+      end
+    in
+    t.dropped <- (if moved then missing else t.dropped + missing);
+    t.raster_pending <- pending;
+    Text_atlas.flush t.atlas;
+    if moved || added then t.dirty <- true
+  end
+
+let place t (cam : Camera.t) =
+  let t0 = now () in
+  let zoom = cam.zoom in
+  let ppu = Camera.pixels_per_unit cam in
+  let shown = List.filter (fun (c : cand) -> c.min_zoom <= zoom && zoom < c.max_zoom) (Array.to_list t.cands) |> Array.of_list in
+  (* Measured once (the canvas's measure, cached by text); a text larger than the atlas
+     keeps a width of 0: never placed. *)
+  Array.iter
+    (fun (c : cand) ->
+      if not c.measured then begin
+        c.measured <- true;
+        if Text_atlas.fits t.atlas ~cls:c.c.cls c.c.text then begin
+          let width, height = Text_atlas.size t.atlas ~cls:c.c.cls c.c.text in
+          c.c <- { c.c with width; height }
+        end
+      end)
+    shown;
+  let placed = P.place ~ppu (Array.map (fun (c : cand) -> c.c) shown) in
+  let time = now () -. t.base in
+  let old = Hashtbl.create 256 in
+  List.iter (fun it -> if it.dir > 0. then Hashtbl.replace old it.key it) t.items;
+  let fresh =
+    Array.to_list placed
+    |> List.map (fun (p : P.placed) ->
+        let cand = shown.(p.cand) in
+        let key = key_of cand p in
+        match Hashtbl.find_opt old key with
+        | Some it ->
+            Hashtbl.remove old key;
+            { it with cand; p }
+        | None -> { cand; p; key; t0 = time; dir = 1. })
+  in
+  let dying =
+    List.filter_map
+      (fun it ->
+        if it.dir > 0. then if Hashtbl.mem old it.key then Some { it with t0 = time; dir = -1. } else None
+        else if time -. it.t0 < fade_out_ms then Some it
+        else None)
+      t.items
+  in
+  t.items <- fresh @ dying;
+  rasterise t cam ~force:true;
+  t.n_candidates <- Array.length shown;
+  t.place_zoom <- zoom;
+  t.placed_at <- now ();
+  t.dirty <- true;
+  let dt = now () -. t0 in
+  t.placements <- t.placements + 1;
+  t.place_ms <- dt;
+  t.place_max_ms <- Float.max t.place_max_ms dt;
+  t.place_total_ms <- t.place_total_ms +. dt
+
+let update t (cam : Camera.t) set =
+  let t_start = now () in
+  if Text_atlas.set_dpr t.atlas cam.dpr then begin
+    t.set_key <- [];
+    t.have_set <- false;
+    t.items <- []
+  end;
+  (match set with
+  | Some s ->
+      let key = List.map fst s in
+      if (not t.have_set) || key <> t.set_key then begin
+        t.set_key <- key;
+        t.have_set <- true;
+        t.cands <- candidates t s;
+        place t cam
+      end
+  | None -> ());
+  if t.have_set && cam.zoom <> t.place_zoom && now () -. t.placed_at >= throttle_ms then place t cam;
+  t.pending <- t.have_set && cam.zoom <> t.place_zoom;
+  rasterise t cam ~force:false;
+  (* Drop finished fade-outs. *)
+  let time = now () -. t.base in
+  if List.exists (fun it -> it.dir < 0. && time -. it.t0 >= fade_out_ms) t.items then begin
+    t.items <- List.filter (fun it -> it.dir > 0. || time -. it.t0 < fade_out_ms) t.items;
+    t.dirty <- true
+  end;
+  t.update_ms <- now () -. t_start
+
+(* ---- Layout ---- *)
+
+let grow t ~vertices ~indices =
+  if Bigarray.Array1.dim t.verts < floats * vertices then
+    t.verts <- Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * max vertices (2 * Bigarray.Array1.dim t.verts / floats));
+  if Bigarray.Array1.dim t.idx < indices then
+    t.idx <- Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout (max indices (2 * Bigarray.Array1.dim t.idx))
+
+let layout t (cam : Camera.t) =
+  let t0 = now () in
+  let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
+  t.ref_x <- cam.cx;
+  t.ref_y <- cam.cy;
+  let nv = ref 0 and ni = ref 0 in
+  let entries =
+    List.filter_map
+      (fun it ->
+        match Text_atlas.find t.atlas ~cls:it.cand.c.cls it.cand.c.text with
+        | None -> None
+        | Some e ->
+            let strips =
+              if it.cand.c.line then P.ribbon ~ppu it.cand.c it.p ~step:(Float.max 3. (it.cand.c.height /. 2.5)) else [||]
+            in
+            Some (it, e, strips))
+      t.items
+  in
+  t.drawn <- List.filter_map (fun (it, _, _) -> if it.dir > 0. then Some it else None) entries;
+  let vertices =
+    List.fold_left (fun n (_, _, s) -> n + if Array.length s = 0 then 4 else 2 * Array.length s) 0 entries
+  in
+  let indices = List.fold_left (fun n (_, _, s) -> n + if Array.length s = 0 then 6 else 6 * (Array.length s - 1)) 0 entries in
+  grow t ~vertices ~indices;
+  let v = t.verts and ix = t.idx in
+  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap =
+    let o = floats * !nv in
+    v.{o} <- ax -. t.ref_x;
+    v.{o + 1} <- ay -. t.ref_y;
+    v.{o + 2} <- ox;
+    v.{o + 3} <- oy;
+    v.{o + 4} <- u;
+    v.{o + 5} <- w;
+    v.{o + 6} <- float cls;
+    v.{o + 7} <- t0;
+    v.{o + 8} <- dir;
+    v.{o + 9} <- snap;
+    incr nv
+  in
+  let quad a b c d =
+    List.iter
+      (fun k ->
+        ix.{!ni} <- Int32.of_int k;
+        incr ni)
+      [ a; b; c; a; c; d ]
+  in
+  List.iter
+    (fun (it, (e : Text_atlas.entry), strips) ->
+      let cls = it.cand.c.cls and t0 = it.t0 and dir = it.dir in
+      let x0 = float e.x and y0 = float e.y and x1 = float (e.x + e.w) and y1 = float (e.y + e.h) in
+      if Array.length strips = 0 then begin
+        let ox = float (-(e.w / 2)) and oy = float (-(e.h / 2)) in
+        let ax = it.p.x and ay = it.p.y in
+        let b = !nv in
+        vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap:1.;
+        vert ~ax ~ay ~ox:(ox +. float e.w) ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap:1.;
+        vert ~ax ~ay ~ox:(ox +. float e.w) ~oy:(oy +. float e.h) ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap:1.;
+        vert ~ax ~ay ~ox ~oy:(oy +. float e.h) ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap:1.;
+        quad b (b + 1) (b + 2) (b + 3)
+      end
+      else begin
+        let hh = float e.h /. 2. in
+        ignore dpr;
+        Array.iteri
+          (fun k (s : P.strip) ->
+            let u = x0 +. (s.u *. float e.w) in
+            vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u ~w:y0 ~cls ~t0 ~dir ~snap:0.;
+            vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1 ~cls ~t0 ~dir ~snap:0.;
+            if k > 0 then
+              let b = !nv - 4 in
+              quad b (b + 2) (b + 3) (b + 1))
+          strips
+      end)
+    entries;
+  let gl = t.gl in
+  gl##bindVertexArray t.vao;
+  gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbuf;
+  let fv = Gl.typed_array Typed_array.Float32 (Bigarray.Array1.sub v 0 (floats * !nv)) in
+  gl##bufferData gl##._ARRAY_BUFFER_ fv gl##._DYNAMIC_DRAW_;
+  let iv = Gl.typed_array Typed_array.Int32_signed (Bigarray.Array1.sub ix 0 !ni) in
+  gl##bufferData gl##._ELEMENT_ARRAY_BUFFER_ iv gl##._DYNAMIC_DRAW_;
+  gl##bindVertexArray_ Js.null;
+  t.n_indices <- !ni;
+  t.n_vertices <- !nv;
+  t.layout_zoom <- cam.zoom;
+  t.dirty <- false;
+  t.layouts <- t.layouts + 1;
+  t.layout_ms <- now () -. t0
+
+let draw t (cam : Camera.t) =
+  let t_start = now () in
+  t.draw_ms <- 0.;
+  if not t.enabled then 0
+  else begin
+    if t.dirty || cam.zoom <> t.layout_zoom then layout t cam;
+    if t.n_indices = 0 then 0
+    else begin
+      let gl = t.gl in
+      let w = Float.round (cam.width *. cam.dpr) and h = Float.round (cam.height *. cam.dpr) in
+      gl##useProgram t.program;
+      gl##bindVertexArray t.vao;
+      Text_atlas.flush t.atlas;
+      gl##activeTexture gl##._TEXTURE0;
+      gl##bindTexture gl##._TEXTURE_2D_ (Text_atlas.texture t.atlas);
+      gl##uniform1i t.u_tex 0;
+      gl##uniform2f t.u_centre (Js.float (cam.cx -. t.ref_x)) (Js.float (cam.cy -. t.ref_y));
+      gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
+      gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
+      gl##uniform1f t.u_now (Js.float (now () -. t.base));
+      gl##uniform2f t.u_atlas (Js.float (float (Text_atlas.width t.atlas))) (Js.float (float (Text_atlas.height t.atlas)));
+      ignore (Js.Unsafe.meth_call gl "uniform4fv" [| t.u_fill; Js.Unsafe.inject t.fills |] : Js.Unsafe.any);
+      ignore (Js.Unsafe.meth_call gl "uniform4fv" [| t.u_halo; Js.Unsafe.inject t.halos |] : Js.Unsafe.any);
+      gl##drawElements gl##._TRIANGLES t.n_indices gl##._UNSIGNED_INT_ 0;
+      gl##bindVertexArray_ Js.null;
+      t.draw_ms <- now () -. t_start;
+      1
+    end
+  end
+
+let animating t =
+  let time = now () -. t.base in
+  t.pending || t.raster_pending
+  || List.exists
+       (fun it -> if it.dir > 0. then time -. it.t0 < fade_in_ms else time -. it.t0 < fade_out_ms)
+       t.items
+
+let settled t (cam : Camera.t) = t.have_set && t.place_zoom = cam.zoom && not (animating t)
+
+let stats t =
+  {
+    candidates = t.n_candidates;
+    placed = List.length (List.filter (fun it -> it.dir > 0.) t.items);
+    drawn = List.length t.drawn;
+    dropped = t.dropped;
+    placements = t.placements;
+    place_ms = t.place_ms;
+    place_max_ms = t.place_max_ms;
+    place_total_ms = t.place_total_ms;
+    layout_ms = t.layout_ms;
+    layouts = t.layouts;
+    vertices = t.n_vertices;
+    update_ms = t.update_ms;
+    draw_ms = t.draw_ms;
+    atlas = Text_atlas.stats t.atlas;
+  }
+
+let placed t (cam : Camera.t) =
+  let items = t.drawn in
+  Js.Unsafe.inject
+    (Js.array
+       (Array.of_list
+          (List.map
+             (fun it ->
+               let x, y = Camera.to_screen cam (it.p.x, it.p.y) in
+               Js.Unsafe.inject
+                 (Js.array
+                    [|
+                      Js.Unsafe.inject (Js.string it.cand.c.text);
+                      Js.Unsafe.inject (Js.string t.styles.(it.cand.c.cls).name);
+                      Js.Unsafe.inject (Js.number_of_float x);
+                      Js.Unsafe.inject (Js.number_of_float y);
+                      Js.Unsafe.inject (Js.bool it.cand.c.line);
+                    |]))
+             items)))

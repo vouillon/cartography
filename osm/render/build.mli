@@ -15,10 +15,10 @@
 open Engine
 open Map_format
 
-type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t; sea : Table.t }
+type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t; sea : Table.t; points : Table.t }
 (** Bound to the declarations of {!Osm_geometry.Feature_tables}. [sea] (geometry/sea) is
     drawn with the filled polygons; {!tables_of_db} gives an empty one for a database
-    assembled without it. *)
+    assembled without it. [points] (geometry/points) gives the place labels ({!Labels}). *)
 
 val tables_of_db : Db.t -> tables
 

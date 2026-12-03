@@ -53,3 +53,9 @@
  (name shared_edges)
  (modules shared_edges)
  (libraries engine osm_render))
+
+; M9 labels: placement (the client's code), the label chunk format, label classes.
+(test
+ (name test_labels)
+ (modules test_labels)
+ (libraries osm_render map_format))

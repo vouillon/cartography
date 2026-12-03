@@ -19,6 +19,13 @@
     the manifest. Each chunk is written at the next
     multiple of 64 bytes of the data file; its hash is BLAKE2b-128 of its bytes.
 
+    Then the labels ({!Labels}, unless [labels] is off): their sources once
+    ([render/labels]), then per tier the table [render/labels<k>], read in its order
+    (Hilbert key of the label, OSM type, id, piece) and cut into label chunks
+    ({!Map_format.Map_labels}) of about [label_bytes], written after every geometry chunk;
+    the manifest gives each tier its label chunks and their tree, and the label classes
+    ({!Label_style}).
+
     The output depends only on the database's tables and the options: the same input
     gives byte-identical files. *)
 
@@ -31,6 +38,8 @@ type options = {
   join_lines : bool;
       (** Join the lines that meet end to end ({!Line_merge}) before the tiers (default
           [true]): the table [render/lines]. *)
+  labels : bool;  (** Labels (default [true]); without, every tier has no label chunk. *)
+  label_bytes : int;  (** Label chunk size to aim for (default 32 kB). *)
 }
 
 val default_options : options
@@ -56,6 +65,14 @@ type tier_stats = {
           them. *)
 }
 
+type label_stats = {
+  labels : int;  (** Labels (pieces) of the tier. *)
+  label_points : int;
+  label_chunks : int;
+  label_chunk_bytes : int;
+  text_bytes : int;
+}
+
 type stats = {
   lines : Line_merge.stats option;  (** With [join_lines]. *)
   line_seconds : float;  (** CPU of joining the lines. *)
@@ -64,12 +81,16 @@ type stats = {
           {!Engine.Memory.track}); the peak is reset after it, so that a peak taken after
           [build] is that of the tiers and chunks. *)
   tiers : tier_stats array;
+  label_sources : Labels.stats option;  (** With [labels]. *)
+  label_seconds : float;  (** CPU of the labels: sources, tier tables and chunks. *)
+  label_tiers : label_stats array;
 }
 
 val build : ?options:options -> Db.t -> Build.tables -> manifest:string -> data:string -> Map_format.Map_manifest.t * stats
 (** Writes the data file and the manifest (whose [data] is the data file's base name, so
     both go to the same directory), and the tier tables [render/tier<k>] (and with
-    [join_lines], [render/lines] and [render/line_chains]) to the database. *)
+    [join_lines], [render/lines] and [render/line_chains]; with [labels], the tables of
+    {!Labels}) to the database. *)
 
 val point_layout : cls:int -> closed:bool -> int array -> int
 (** [point_layout ~cls ~closed parts]: the number of points a feature takes in a chunk:

@@ -52,6 +52,7 @@ type env = {
   cam : Camera.t;
   frame : Map_format.Map_pack.frame;
   loader : Chunk_loader.t option;  (** [None] for a map pack (M6a): nothing loads. *)
+  labels : (unit -> Label_layer.stats) option;  (** Chunked maps with labels (M9). *)
   render : unit -> Renderer.stats;  (** Draws one frame now, as the page does. *)
   resize : unit -> unit;  (** Follows the canvas size (as drawing a frame does). *)
   hold : bool -> unit;

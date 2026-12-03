@@ -2,9 +2,17 @@ open Engine
 open Map_format
 module T = Tiers.Feature
 
-type options = { target_bytes : int; fanout : int; tiers : Tiers.tier array; join_lines : bool }
+type options = {
+  target_bytes : int;
+  fanout : int;
+  tiers : Tiers.tier array;
+  join_lines : bool;
+  labels : bool;
+  label_bytes : int;
+}
 
-let default_options = { target_bytes = 128 * 1024; fanout = 16; tiers = Tiers.defaults; join_lines = true }
+let default_options =
+  { target_bytes = 128 * 1024; fanout = 16; tiers = Tiers.defaults; join_lines = true; labels = true; label_bytes = 32 * 1024 }
 
 type tier_stats = {
   tier : Tiers.stats;
@@ -24,11 +32,16 @@ type tier_stats = {
   triangulation_seconds : float;
 }
 
+type label_stats = { labels : int; label_points : int; label_chunks : int; label_chunk_bytes : int; text_bytes : int }
+
 type stats = {
   lines : Line_merge.stats option;
   line_seconds : float;
   line_memory : Memory.usage;
   tiers : tier_stats array;
+  label_sources : Labels.stats option;
+  label_seconds : float;
+  label_tiers : label_stats array;
 }
 
 let point_layout ~cls ~closed parts =
@@ -198,6 +211,43 @@ let encode ~tier ~coded_stats features : Map_chunk.t =
     feat_id = Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout (Grow.to_array fid);
   }
 
+(* ---- Label chunks ---- *)
+
+type pending_label = { label : Map_labels.label; lxs : float array; lys : float array }
+
+(* The bytes a label adds to a label chunk. *)
+let label_bytes l = 48 + String.length l.label.text + (8 * Array.length l.lxs)
+
+let encode_labels ~tier labels : Map_labels.t =
+  let b = ref Map_chunk.empty_box in
+  List.iter
+    (fun l -> Array.iteri (fun i x -> b := Map_chunk.union !b { min_x = x; min_y = l.lys.(i); max_x = x; max_y = l.lys.(i) }) l.lxs)
+    labels;
+  let ox = Float.round ((!b.min_x +. !b.max_x) /. 2.) and oy = Float.round ((!b.min_y +. !b.max_y) /. 2.) in
+  let pts = Grow.create 0. and box = ref Map_chunk.empty_box in
+  let labels =
+    List.map
+      (fun l ->
+        let first = Grow.length pts / 2 in
+        Array.iteri
+          (fun i x ->
+            let x = round32 (x -. ox) and y = round32 (l.lys.(i) -. oy) in
+            Grow.add pts x;
+            Grow.add pts y;
+            box := Map_chunk.union !box { min_x = x +. ox; min_y = y +. oy; max_x = x +. ox; max_y = y +. oy })
+          l.lxs;
+        { l.label with point_first = first; point_count = Array.length l.lxs })
+      labels
+  in
+  {
+    Map_labels.tier;
+    origin_x = ox;
+    origin_y = oy;
+    box = !box;
+    labels = Array.of_list labels;
+    points = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout (Grow.to_array pts);
+  }
+
 (* ---- The map ---- *)
 
 (* The row function runs on several domains at once (engine.mli, "User functions must
@@ -250,7 +300,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let entries = Grow.create None in
   let tiers = ref [] and nodes = ref [] and stats = ref [] in
   Fun.protect
-    ~finally:(fun () -> close_out_noerr oc)
+    ~finally:(fun () -> ())
     (fun () ->
       Array.iteri
         (fun index (tr : Tiers.tier) ->
@@ -364,6 +414,96 @@ let build ?(options = default_options) db tables ~manifest ~data =
             }
             :: !stats)
         options.tiers);
+  (* The labels: their sources once, then per tier its label chunks, after every
+     geometry chunk. *)
+  let c0 = Sys.time () in
+  let label_sources, label_tables =
+    if options.labels then
+      let table, s = Labels.materialize db tables in
+      (Some s, Array.mapi (fun index tr -> Some (Labels.build db table ~index tr)) options.tiers)
+    else (None, Array.map (fun _ -> None) options.tiers)
+  in
+  let label_tiers = ref [] and label_nodes = ref [] and label_stats = ref [] in
+  Fun.protect
+    ~finally:(fun () -> close_out_noerr oc)
+    (fun () ->
+      Array.iteri
+        (fun index table ->
+          let first = Grow.length entries in
+          let pending = ref [] and pending_bytes = ref 0 in
+          let n_labels = ref 0 and n_points = ref 0 and n_bytes = ref 0 and n_text = ref 0 in
+          let emit () =
+            if !pending <> [] then begin
+              let chunk = encode_labels ~tier:index (List.rev !pending) in
+              Map_labels.check ~classes:Label_style.count chunk;
+              let bytes = Map_labels.to_bytes chunk in
+              let len = Bytes.length bytes in
+              let pad = ((!offset + 63) / 64 * 64) - !offset in
+              output_string oc (String.make pad '\000');
+              offset := !offset + pad;
+              output_bytes oc bytes;
+              let np = Bigarray.Array1.dim chunk.points / 2 in
+              Grow.add entries
+                (Some
+                   {
+                     Map_manifest.offset = float !offset;
+                     length = len;
+                     box = chunk.box;
+                     features = Array.length chunk.labels;
+                     points = np;
+                     hash = Digest.BLAKE128.bytes bytes;
+                   });
+              offset := !offset + len;
+              n_labels := !n_labels + Array.length chunk.labels;
+              n_points := !n_points + np;
+              n_bytes := !n_bytes + len;
+              Array.iter (fun (l : Map_labels.label) -> n_text := !n_text + String.length l.text) chunk.labels;
+              pending := [];
+              pending_bytes := 0
+            end
+          in
+          let module L = Labels.Tier in
+          let module T = Labels.Tier in
+          Option.iter
+            (fun t ->
+              Q.scan t
+              |> Q.iter_rows (fun r ->
+                 let lons = Row.get r T.lons and lats = Row.get r T.lats in
+                 let l =
+                   {
+                     label =
+                       {
+                         Map_labels.cls = Row.get r L.cls;
+                         priority = Row.get r L.priority;
+                         min_zoom = Row.get r L.min_zoom;
+                         max_zoom = Row.get r L.max_zoom;
+                         text = Row.get r L.text;
+                         osm_type = Row.get r L.osm_type;
+                         id = float (Row.get r L.osm_id);
+                         piece = Row.get r L.piece;
+                         point_first = 0;
+                         point_count = 0;
+                       };
+                     lxs = Array.of_list (List.map (Map_pack.x_of_lon frame) lons);
+                     lys = Array.of_list (List.map (Map_pack.y_of_lat frame) lats);
+                   }
+                 in
+                 let lb = label_bytes l in
+                 if !pending <> [] && !pending_bytes + lb > options.label_bytes then emit ();
+                 pending := l :: !pending;
+                 pending_bytes := !pending_bytes + lb))
+            table;
+          emit ();
+          let count = Grow.length entries - first in
+          let all = Grow.to_array entries in
+          let boxes = Array.init count (fun i -> (Option.get all.(first + i)).Map_manifest.box) in
+          label_nodes := Map_manifest.levels ~fanout:options.fanout boxes :: !label_nodes;
+          label_tiers := { Map_manifest.label_first = first; label_count = count } :: !label_tiers;
+          label_stats :=
+            { labels = !n_labels; label_points = !n_points; label_chunks = count; label_chunk_bytes = !n_bytes; text_bytes = !n_text }
+            :: !label_stats)
+        label_tables);
+  let label_seconds = Sys.time () -. c0 in
   let m =
     {
       Map_manifest.frame;
@@ -376,10 +516,22 @@ let build ?(options = default_options) db tables ~manifest ~data =
       tiers = Array.of_list (List.rev !tiers);
       chunks = Array.map Option.get (Grow.to_array entries);
       nodes = Array.of_list (List.rev !nodes);
+      label_classes = Label_style.styles ();
+      label_tiers = Array.of_list (List.rev !label_tiers);
+      label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
       data_length = float !offset;
     }
   in
   Map_manifest.check m;
   Out_channel.with_open_bin manifest (fun oc -> Out_channel.output_bytes oc (Map_manifest.to_bytes m));
-  (m, { lines = line_stats; line_seconds; line_memory; tiers = Array.of_list (List.rev !stats) })
+  ( m,
+    {
+      lines = line_stats;
+      line_seconds;
+      line_memory;
+      tiers = Array.of_list (List.rev !stats);
+      label_sources;
+      label_seconds;
+      label_tiers = Array.of_list (List.rev !label_stats);
+    } )

@@ -1,0 +1,221 @@
+type candidate = {
+  priority : int;
+  osm_type : int;
+  id : float;
+  piece : int;
+  cls : int;
+  text : string;
+  line : bool;
+  width : float;
+  height : float;
+  padding : float;
+  repeat : float;
+  max_angle : float;
+  xs : float array;
+  ys : float array;
+}
+
+type placed = {
+  cand : int;
+  x : float;
+  y : float;
+  s : float;
+  reversed : bool;
+  boxes : (float * float * float * float) list;
+}
+
+type strip = { px : float; py : float; nx : float; ny : float; u : float }
+
+let compare_candidates a b =
+  match compare b.priority a.priority with
+  | 0 -> (
+      match compare (a.osm_type, a.id, a.piece) (b.osm_type, b.id, b.piece) with
+      | 0 -> compare (a.cls, a.text) (b.cls, b.text)
+      | c -> c)
+  | c -> c
+
+(* ---- Paths ---- *)
+
+(* Cumulative arc lengths of a path. *)
+let cumulative xs ys =
+  let n = Array.length xs in
+  let c = Array.make n 0. in
+  for i = 1 to n - 1 do
+    c.(i) <- c.(i - 1) +. Float.hypot (xs.(i) -. xs.(i - 1)) (ys.(i) -. ys.(i - 1))
+  done;
+  c
+
+(* The segment holding arc length [d] (clamped to the first and last), and the point
+   there: beyond the ends, the end segments extended. *)
+let segment cum d =
+  let n = Array.length cum in
+  (* Largest i in [1, n - 1] with cum.(i - 1) <= d, by bisection. *)
+  let lo = ref 1 and hi = ref (n - 1) in
+  while !lo < !hi do
+    let mid = (!lo + !hi + 1) / 2 in
+    if cum.(mid - 1) <= d then lo := mid else hi := mid - 1
+  done;
+  !lo
+
+let point_at xs ys cum d =
+  let i = segment cum d in
+  let l = cum.(i) -. cum.(i - 1) in
+  let t = if l > 0. then (d -. cum.(i - 1)) /. l else 0. in
+  (xs.(i - 1) +. (t *. (xs.(i) -. xs.(i - 1))), ys.(i - 1) +. (t *. (ys.(i) -. ys.(i - 1))))
+
+let path_turns xs ys =
+  let n = Array.length xs in
+  let cum = cumulative xs ys in
+  let out = ref [] in
+  for i = 1 to n - 2 do
+    let ax = xs.(i) -. xs.(i - 1) and ay = ys.(i) -. ys.(i - 1) in
+    let bx = xs.(i + 1) -. xs.(i) and by = ys.(i + 1) -. ys.(i) in
+    if Float.hypot ax ay > 0. && Float.hypot bx by > 0. then
+      let a = Float.atan2 ((ax *. by) -. (ay *. bx)) ((ax *. bx) +. (ay *. by)) in
+      out := (cum.(i), Float.abs a *. 180. /. Float.pi) :: !out
+  done;
+  List.rev !out
+
+(* ---- The collision grid ---- *)
+
+let cell = 64.
+
+module Grid = struct
+  type t = (int * int, (float * float * float * float) list) Hashtbl.t
+
+  let create () : t = Hashtbl.create 1024
+
+  let cells (x0, y0, x1, y1) f =
+    for i = int_of_float (Float.floor (x0 /. cell)) to int_of_float (Float.floor (x1 /. cell)) do
+      for j = int_of_float (Float.floor (y0 /. cell)) to int_of_float (Float.floor (y1 /. cell)) do
+        f (i, j)
+      done
+    done
+
+  let hits (g : t) ((x0, y0, x1, y1) as b) =
+    let hit = ref false in
+    cells b (fun k ->
+        if not !hit then
+          match Hashtbl.find_opt g k with
+          | None -> ()
+          | Some l -> if List.exists (fun (a0, b0, a1, b1) -> a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1) l then hit := true);
+    !hit
+
+  let add (g : t) b = cells b (fun k -> Hashtbl.replace g k (b :: Option.value (Hashtbl.find_opt g k) ~default:[]))
+end
+
+(* ---- Placement ---- *)
+
+let place ~ppu cands =
+  let order = Array.init (Array.length cands) Fun.id in
+  Array.stable_sort (fun i j -> compare_candidates cands.(i) cands.(j)) order;
+  let grid = Grid.create () in
+  let same : (int * string, (float * float) list) Hashtbl.t = Hashtbl.create 256 in
+  let too_close c x y =
+    c.repeat > 0.
+    &&
+    match Hashtbl.find_opt same (c.cls, c.text) with
+    | None -> false
+    | Some l -> List.exists (fun (a, b) -> Float.hypot (a -. x) (b -. y) < c.repeat) l
+  in
+  let remember c x y =
+    Hashtbl.replace same (c.cls, c.text) ((x, y) :: Option.value (Hashtbl.find_opt same (c.cls, c.text)) ~default:[])
+  in
+  let out = ref [] in
+  let take i c ~x ~y ~s ~reversed boxes =
+    List.iter (Grid.add grid) boxes;
+    remember c (x *. ppu) (-.y *. ppu);
+    out := { cand = i; x; y; s; reversed; boxes } :: !out
+  in
+  Array.iter
+    (fun i ->
+      let c = cands.(i) in
+      let n = Array.length c.xs in
+      if n = 0 || Array.length c.ys <> n || not (c.width > 0. && c.height > 0.) then ()
+      else if not c.line || n < 2 then begin
+        let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
+        let hw = (c.width /. 2.) +. c.padding and hh = (c.height /. 2.) +. c.padding in
+        let b = (x -. hw, y -. hh, x +. hw, y +. hh) in
+        if (not (Grid.hits grid b)) && not (too_close c x y) then take i c ~x:c.xs.(0) ~y:c.ys.(0) ~s:0. ~reversed:false [ b ]
+      end
+      else begin
+        (* The path in world pixels. *)
+        let wx = Array.map (fun x -> x *. ppu) c.xs and wy = Array.map (fun y -> -.y *. ppu) c.ys in
+        let cum = cumulative wx wy in
+        let total = cum.(n - 1) in
+        let w = c.width +. (2. *. c.padding) in
+        if total >= w then begin
+          let turns = path_turns wx wy in
+          let mid = total /. 2. in
+          let anchors =
+            if c.repeat <= 0. || total < 2. *. c.repeat then [ mid ]
+            else begin
+              let k = int_of_float (Float.floor ((mid -. (w /. 2.)) /. c.repeat)) in
+              List.concat (List.init (k + 1) (fun j -> if j = 0 then [ mid ] else [ mid -. (float j *. c.repeat); mid +. (float j *. c.repeat) ]))
+            end
+          in
+          List.iter
+            (fun s ->
+              let a = s -. (w /. 2.) and b = s +. (w /. 2.) in
+              if a >= 0. && b <= total then begin
+                let inside = List.filter (fun (d, _) -> d > a && d < b) turns in
+                let total_turn = List.fold_left (fun t (_, x) -> t +. x) 0. inside in
+                let window_ok =
+                  List.for_all
+                    (fun (d, _) ->
+                      List.fold_left (fun t (e, x) -> if e >= d && e <= d +. c.height then t +. x else t) 0. inside
+                      <= c.max_angle)
+                    inside
+                in
+                if window_ok && total_turn <= 2. *. c.max_angle then begin
+                  (* Boxes: squares of the text's height, every half height along it. *)
+                  let h = c.height +. (2. *. c.padding) in
+                  let m = max 1 (int_of_float (Float.ceil ((b -. a) /. (h /. 2.)))) in
+                  let boxes =
+                    List.init (m + 1) (fun k ->
+                        let d = a +. ((b -. a) *. float k /. float m) in
+                        let x, y = point_at wx wy cum d in
+                        (x -. (h /. 2.), y -. (h /. 2.), x +. (h /. 2.), y +. (h /. 2.)))
+                  in
+                  let cx, cy = point_at wx wy cum s in
+                  if (not (List.exists (Grid.hits grid) boxes)) && not (too_close c cx cy) then begin
+                    let x0, _ = point_at wx wy cum a and x1, _ = point_at wx wy cum b in
+                    let _, y0 = point_at wx wy cum a and _, y1 = point_at wx wy cum b in
+                    let reversed = x1 < x0 || (x1 = x0 && y1 < y0) in
+                    take i c ~x:(cx /. ppu) ~y:(-.cy /. ppu) ~s:(s /. ppu) ~reversed boxes
+                  end
+                end
+              end)
+            anchors
+        end
+      end)
+    order;
+  Array.of_list (List.rev !out)
+
+(* ---- Layout ---- *)
+
+let ribbon ~ppu c p ~step =
+  let n = Array.length c.xs in
+  let wx = Array.map (fun x -> x *. ppu) c.xs and wy = Array.map (fun y -> -.y *. ppu) c.ys in
+  let cum = cumulative wx wy in
+  let s = p.s *. ppu and w = c.width and h = c.height in
+  let tangent d =
+    let x0, y0 = point_at wx wy cum (d -. (h /. 2.)) and x1, y1 = point_at wx wy cum (d +. (h /. 2.)) in
+    let dx = x1 -. x0 and dy = y1 -. y0 in
+    let l = Float.hypot dx dy in
+    if l > 0. then (dx /. l, dy /. l)
+    else
+      let i = segment cum d in
+      let dx = wx.(i) -. wx.(i - 1) and dy = wy.(i) -. wy.(i - 1) in
+      let l = Float.max 1e-9 (Float.hypot dx dy) in
+      (dx /. l, dy /. l)
+  in
+  ignore n;
+  let k = max 1 (int_of_float (Float.ceil (w /. step))) in
+  Array.init (k + 1) (fun j ->
+      let t = w *. float j /. float k in
+      let d = if p.reversed then s +. (w /. 2.) -. t else s -. (w /. 2.) +. t in
+      let x, y = point_at wx wy cum d in
+      let tx, ty = tangent d in
+      let tx, ty = if p.reversed then (-.tx, -.ty) else (tx, ty) in
+      { px = x /. ppu; py = -.y /. ppu; nx = -.ty; ny = tx; u = t /. w })

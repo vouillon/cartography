@@ -220,7 +220,7 @@ let test_queries () =
      List.for_all (fun x -> x >= 0) l && List.length (List.sort_uniq compare l) = 4)
     "";
   let lines = lines_table F.Lines.def (module F.Lines) scene and coastlines = lines_table F.Coastlines.def (module F.Coastlines) coast in
-  let tables = { Osm_render.Build.polygons = lines; lines; coastlines; sea = lines } in
+  let tables = { Osm_render.Build.polygons = lines; lines; coastlines; sea = lines; points = lines } in
   let dir = Filename.temp_dir "osm-ng-line-merge-" "" in
   Fun.protect ~finally:(fun () -> ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote dir))))
   @@ fun () ->

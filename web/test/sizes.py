@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Download sizes of chunked maps (format version 2): per tier, the bytes of the chunks
+"""Download sizes of chunked maps (format version 3): per tier, the bytes of the chunks
 (raw) and of each chunk gzipped on its own (as a server compressing each range response
 would send them, level 6), the bytes of the points, coded triangles and feature
 sections inside them; and the strokes of the stroke-only classes (lines, coastlines,
 boundaries: classes with segment layers and no fill): features, points (break points
 included), segments, and their bytes (points, plus 16 bytes of feature sections per
-feature), raw and gzipped chunk by chunk. Prints markdown tables.
+feature), raw and gzipped chunk by chunk; the label chunks (M9) per tier: chunks, labels, raw
+and gzipped bytes, text and point bytes. Prints markdown tables.
 
     python3 web/test/sizes.py web/data/luxembourg.map web/data/luxembourg-unjoined.map ...
 """
@@ -63,12 +64,13 @@ def mb(x):
 
 def main(paths):
     rows = []
+    label_rows = []
     for path in paths:
         man = open(path, 'rb').read()
         s = sections(man)
         version, = struct.unpack_from('<I', man, 8)
-        if version != 2:
-            sys.exit(f'{path}: format version {version}, not 2: rebuild it with osmq render-chunks')
+        if version != 3:
+            sys.exit(f'{path}: format version {version}, not 3: rebuild it with osmq render-chunks')
         data_name = man[s['data_file'][1]:s['data_file'][1] + s['data_file'][2]].decode()
         data = open(os.path.join(os.path.dirname(path), data_name), 'rb').read()
         tiers = f64s(man, s['tiers'])
@@ -108,6 +110,20 @@ def main(paths):
                 if line_bytes:
                     r['l_gz'] += len(gzip.compress(bytes(line_bytes), 6))
             rows.append(r)
+        lt = f64s(man, s['label_tiers'])
+        for t in range(len(lt) // 4):
+            first, count = int(lt[4 * t]), int(lt[4 * t + 1])
+            r = dict(map=os.path.basename(path), tier=t, chunks=count, labels=0, raw=0, gz=0, text=0, points=0)
+            for c in range(first, first + count):
+                off, length = int(chunks[8 * c]), int(chunks[8 * c + 1])
+                b = data[off:off + length]
+                cs = sections(b)
+                r['raw'] += length
+                r['gz'] += len(gzip.compress(b, 6))
+                r['labels'] += cs['labels'][2] // 8
+                r['text'] += cs['text'][2]
+                r['points'] += 4 * cs['points'][2]
+            label_rows.append(r)
     print('| map | tier | chunks | raw MB | gzip MB | points MB | coded MB | features |')
     print('| :-- | --: | --: | --: | --: | --: | --: | --: |')
     for r in rows:
@@ -121,6 +137,14 @@ def main(paths):
     for r in rows:
         print(f"| {r['map']} | {r['tier']} | {r['l_feats']} | {r['l_points']} | {r['l_segments']} | {mb(r['l_raw'])} | "
               f"{mb(r['l_gz'])} |")
+    print()
+    print('Label chunks:')
+    print()
+    print('| map | tier | chunks | labels | raw MB | gzip MB | text MB | points MB |')
+    print('| :-- | --: | --: | --: | --: | --: | --: | --: |')
+    for r in label_rows:
+        print(f"| {r['map']} | {r['tier']} | {r['chunks']} | {r['labels']} | {mb(r['raw'])} | {mb(r['gz'])} | "
+              f"{mb(r['text'])} | {mb(r['points'])} |")
 
 
 if __name__ == '__main__':

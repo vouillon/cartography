@@ -9,7 +9,8 @@
 
     {b Fetching.} Missing chunks are requested by HTTP range on the data file, adjacent
     ones coalesced into one request ({!Map_format.Chunk_policy.coalesce}, gaps up to
-    [max_gap] bytes, requests up to 1 MB), tier 0 first then nearest to the view centre,
+    [max_gap] bytes, requests up to 1 MB), tier 0 first, then label chunks, then the
+    rest, nearest to the view centre first,
     at most [max_in_flight] at a time. A request none of whose chunks is still wanted
     is aborted ([AbortController]). An answer of 200 (a server ignoring ranges) is
     handled too (the chunks are then found at their offset in the whole file).
@@ -25,7 +26,13 @@
 
     {b Drawing} ({!passes}): the chunks of the current tier when all its visible ones are
     loaded; otherwise first the tier nearest to it whose visible chunks are all loaded
-    (tier 0 at worst, once loaded), then the loaded chunks of the current tier on top. *)
+    (tier 0 at worst, once loaded), then the loaded chunks of the current tier on top.
+
+    {b Labels} (M9): the label chunks of the current tier meeting the view (with the
+    margin) are wanted too, read and checked on arrival ({!Map_format.Map_labels.read})
+    and kept, decoded, in the same cache (counted at twice their size); {!labels} gives
+    them only as a complete set, so that the placement does not depend on the order
+    they arrive in. *)
 
 open Js_of_ocaml
 
@@ -60,6 +67,8 @@ type stats = {
   fallback : int;  (** The tier drawn underneath, or -1. *)
   drawn_chunks : int;
   zero_copy : bool;  (** The last chunk read was a view of its response's buffer. *)
+  label_chunks : int;  (** Label chunks of the tier in the view (with the margin). *)
+  labels_complete : bool;
 }
 
 val create :
@@ -83,9 +92,17 @@ val update : t -> Camera.t -> unit
 val passes : t -> Chunk_renderer.chunk list list
 (** What to draw, for the view of the last {!update}. *)
 
+val labels : t -> (int * Map_format.Map_labels.t) list option
+(** The label chunks of the current tier meeting the view (with the margin), once they
+    are all loaded, with their indices; until then the last such set, if of the same
+    tier; [None] if there is none (or labels are off). *)
+
+val set_labels : t -> bool -> unit
+(** Whether to fetch label chunks (default [true]). *)
+
 val stats : t -> stats
 val settled : t -> bool
-(** Nothing in flight and the current tier complete. *)
+(** Nothing in flight and the current tier complete, its label chunks included. *)
 
 val timings : t -> timing list
 (** Every chunk received since the start or {!clear_timings}, in order. *)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Geometry check of the viewer against an independent rasterisation (reference.py) at
 # three fixed views of Monaco, with thresholds, for the M6a pack and for the chunked map
-# (M6b, tier 3). Needs the database they were built from (osmq load + assemble) and
+# (M6b, tier 3; labels off: they cover buildings). Needs the database they were built from (osmq load + assemble) and
 # web/data/monaco.pack, web/data/monaco.map.
 #
 #   web/test/reference.sh /tmp/monaco.db
@@ -23,7 +23,7 @@ python3 - "$WORK" "$PORT" $VIEWS <<'PY'
 import json, sys
 work, port, views = sys.argv[1], sys.argv[2], [v.split(':') for v in sys.argv[3:]]
 shots = []
-for kind, source in [('pack', 'pack=data/monaco.pack'), ('map', 'map=data/monaco.map&layering=0')]:
+for kind, source in [('pack', 'pack=data/monaco.pack'), ('map', 'map=data/monaco.map&layering=0&labels=0')]:
   for name, lon, lat, zoom in views:
     lon, lat = float(lon), float(lat)
     pts = [[lon + dx, lat + dy] for dx in (-0.003, 0, 0.003) for dy in (-0.002, 0, 0.002)]

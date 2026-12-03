@@ -15,7 +15,11 @@
     contiguous byte range of the data file). The manifest stores the levels above the
     chunks; {!search} walks them.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 2, and these sections:
+    {b Labels} (M9, {!Map_labels}): each tier also has label chunks, stored after all the
+    geometry chunks (the [chunks] of every tier, then the label chunks of every tier),
+    with their own tree; the label classes (names and styles) are in the manifest.
+
+    A {!Container} with magic ["OSMMAP\000\000"], version 3, and these sections:
 
     {v
     name         type  elements       contents
@@ -31,14 +35,19 @@
     chunks       f64   8 per chunk    offset, length, min_x, min_y, max_x, max_y,
                                       features, points
     chunk_hash   u8    16 per chunk   BLAKE2b-128 of the chunk's bytes
+    label_names  u8    bytes          label class names, each followed by '\n'
+    label_styles f32   16 per class   Map_labels.style_floats
+    label_tiers  f64   4 per tier     chunk_first, chunk_count (label chunks, in
+                                      chunks), level_first, level_count
     levels       i32   2 per level    node_first, node_count (levels 1 and up of every
-                                      tier, bottom-up)
+                                      tier, bottom-up, then those of every label tier)
     nodes        f64   4 per node     min_x, min_y, max_x, max_y
     v}
 
     Version 1 (M6b, M6c) said which fill sections its chunks had (explicit indices,
     coded triangles, rings); version 2 chunks always have coded triangles
-    ({!Map_chunk}). {!read} rejects version 1 with a message saying to rebuild the map.
+    ({!Map_chunk}); version 3 adds the labels (the geometry chunks are those of version
+    2). {!read} rejects versions 1 and 2 with a message saying to rebuild the map.
 
     Boxes are frame coordinates (Mercator metres from the frame's origin). Offsets and
     lengths are bytes, stored as [f64] (exact up to 2{^ 53}; an OCaml [int] in the
@@ -69,10 +78,13 @@ type chunk = {
   offset : float;  (** In the data file, a multiple of 64. *)
   length : int;
   box : box;
-  features : int;
+  features : int;  (** Labels, for a label chunk. *)
   points : int;
   hash : string;  (** 16 bytes. *)
 }
+
+type label_tier = { label_first : int; label_count : int }
+(** The label chunks of a tier: a range of [chunks], after every geometry chunk. *)
 
 type t = {
   frame : Map_pack.frame;
@@ -83,11 +95,14 @@ type t = {
   layer_step : int;  (** A layer of bucket [b] is drawn at its style [z] plus [b * layer_step]. *)
   fanout : int;
   tiers : tier array;
-  chunks : chunk array;  (** Tier by tier. *)
+  chunks : chunk array;  (** Tier by tier, then the label chunks tier by tier. *)
   nodes : box array array array;
       (** [nodes.(tier).(l - 1)]: the boxes of level [l >= 1] of the tier's tree; the last
           level has at most [fanout] boxes (none when the tier has at most [fanout]
           chunks). *)
+  label_classes : Map_labels.style array;
+  label_tiers : label_tier array;  (** One per tier. *)
+  label_nodes : box array array array;  (** The trees of the label chunks, as [nodes]. *)
   data : string;
   data_length : float;
 }
@@ -124,4 +139,13 @@ val search : t -> tier:int -> box -> int list
 val brute_force : t -> tier:int -> box -> int list
 (** Same, by scanning the tier's chunks (the oracle of {!search}). *)
 
+val search_labels : t -> tier:int -> box -> int list
+(** The label chunks of a tier whose box intersects the query box (indices into
+    [chunks]), increasing. *)
+
+val brute_force_labels : t -> tier:int -> box -> int list
+
+val is_label_chunk : t -> int -> bool
+
 val tier_of_chunk : t -> int -> int
+(** The tier of a geometry or label chunk. *)

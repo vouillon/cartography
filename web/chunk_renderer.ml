@@ -55,6 +55,7 @@ type t = {
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
   mutable last_decode_ms : float;
+  mutable draws : int;
   flat_layers : Map_manifest.layer array;  (** Sorted by style z: layering off. *)
 }
 
@@ -91,6 +92,7 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
     kinds = [ Triangles; Segments ];
     layering = true;
     last_decode_ms = 0.;
+    draws = 0;
     flat_layers;
   }
 
@@ -157,7 +159,7 @@ let free t c =
 
 (* ---- Drawing ---- *)
 
-let draw t (cam : Camera.t) passes =
+let draw ?labels t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
   let w = Float.round (cam.width *. cam.dpr) and h = Float.round (cam.height *. cam.dpr) in
   gl##viewport 0 0 (int_of_float w) (int_of_float h);
@@ -236,7 +238,12 @@ let draw t (cam : Camera.t) passes =
           end)
         layers)
     passes;
+  let lc = match labels with Some f -> f () | None -> 0 in
   let oc, os = Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr in
   gl##bindVertexArray_ Js.null;
-  Gl.check gl "drawing";
-  { Renderer.draw_calls = !calls + oc; triangles = !triangles; segments = !segments + os }
+  (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
+     (measured on the zoom benchmark, more while label images are uploaded). Checked
+     every 64 frames, and when the errors are read (__map.errors). *)
+  t.draws <- t.draws + 1;
+  if t.draws land 63 = 1 then Gl.check gl "drawing";
+  { Renderer.draw_calls = !calls + lc + oc; triangles = !triangles; segments = !segments + os }

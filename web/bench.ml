@@ -44,6 +44,7 @@ type env = {
   cam : Camera.t;
   frame : Map_pack.frame;
   loader : Chunk_loader.t option;
+  labels : (unit -> Label_layer.stats) option;
   render : unit -> Renderer.stats;
   resize : unit -> unit;
   hold : bool -> unit;
@@ -257,6 +258,9 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
       let fetched0 = fetched () and uploads0 = uploads () in
       let ts = Array.make frames 0. and cpu = Array.make frames 0. in
       let calls = Array.make frames 0 and tris = Array.make frames 0 and incomplete = ref 0 in
+      (* Labels: the time of each placement and of each layout during the walk. *)
+      let label0 = Option.map (fun f -> f ()) env.labels in
+      let places = ref [] and layouts = ref [] and last_label = ref label0 and label_cpu = ref [] in
       let t_start = ref 0. in
       let rec frame i stamp =
         if i = 0 then t_start := now ();
@@ -269,6 +273,14 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
         timer.end_ ();
         calls.(i) <- s.draw_calls;
         tris.(i) <- s.triangles;
+        (match (env.labels, !last_label) with
+        | Some f, Some (b : Label_layer.stats) ->
+            let a = f () in
+            if a.placements > b.placements then places := a.place_ms :: !places;
+            if a.layouts > b.layouts then layouts := a.layout_ms :: !layouts;
+            label_cpu := (a.update_ms +. a.draw_ms) :: !label_cpu;
+            last_label := Some a
+        | _ -> ());
         (match env.loader with Some l when not (Chunk_loader.stats l).complete -> incr incomplete | _ -> ());
         if i + 1 < frames then raf (frame (i + 1))
         else begin
@@ -322,6 +334,33 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
               else (l, "EXT_disjoint_timer_query_webgl2, one query per frame")
         in
         let gpu_s, gpu_q = summary gpu_ms in
+        let place_s, place_q = summary !places and layout_s, layout_q = summary !layouts in
+        let lcpu_s, lcpu_q = summary !label_cpu in
+        let label_end = Option.map (fun f -> f ()) env.labels in
+        let label_fields, label_lines =
+          match label_end with
+          | None -> ([], [])
+          | Some (s : Label_layer.stats) ->
+              ( [
+                  ("labelsDrawn", num (float s.drawn)); ("labelsPlaced", num (float s.placed));
+                  ("labelCandidates", num (float s.candidates)); ("labelsDropped", num (float s.dropped));
+                  ("placements", num (float (List.length !places))); ("placeMs", place_s);
+                  ("labelLayouts", num (float (List.length !layouts))); ("labelLayoutMs", layout_s);
+                  ("labelCpuMs", lcpu_s);
+                  ("atlasBytes", num (float s.atlas.bytes)); ("atlasEntries", num (float s.atlas.entries));
+                  ("atlasUsed", num s.atlas.used); ("atlasResets", num (float s.atlas.resets));
+                  ("glyphRasterMs", num (round3 s.atlas.raster_ms)); ("textsMeasured", num (float s.atlas.measured));
+                ],
+                [
+                  Printf.sprintf "labels: CPU per frame (update and draw) p50 %s p95 %s max %s ms" (fmt (lcpu_q 0.5))
+                    (fmt (lcpu_q 0.95)) (fmt (lcpu_q 1.));
+                  Printf.sprintf
+                    "labels: %d drawn, %d placed of %d (%d dropped) · %d placements p50 %s max %s ms · %d layouts p50 %s p95 %s max %s ms · atlas %d texts, %.1f MB, %.0f%% used, %d resets"
+                    s.drawn s.placed s.candidates s.dropped (List.length !places) (fmt (place_q 0.5)) (fmt (place_q 1.))
+                    (List.length !layouts) (fmt (layout_q 0.5)) (fmt (layout_q 0.95)) (fmt (layout_q 1.)) s.atlas.entries
+                    (float s.atlas.bytes /. 1048576.) (100. *. s.atlas.used) s.atlas.resets;
+                ] )
+        in
         let timings = match env.loader with Some l -> Chunk_loader.timings l | None -> [] in
         let field f = List.map f timings in
         let read_s, read_q = summary (field (fun (t : Chunk_loader.timing) -> t.read_ms)) in
@@ -339,7 +378,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
         let mode_name = match mode with Warm -> "warm" | Cold -> "cold" in
         let result =
           obj
-            [
+            ([
               ("name", str path.name); ("doc", str path.doc); ("mode", str mode_name); ("frames", num (float frames));
               ("map", str env.map); ("decoder", str env.decoder); ("build", str build); ("profile", str Build_info.profile);
               ("userAgent", str ua); ("renderer", str renderer); ("canvas", obj [ ("width", num (float w)); ("height", num (float h)) ]);
@@ -353,6 +392,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
               ("valid", Js.Unsafe.inject (Js.bool valid)); ("visibilityBefore", str visibility_before);
               ("visibilityAfter", str (visibility ())); ("totalMs", num (round3 (now () -. started)));
             ]
+             @ label_fields)
         in
         let json : Js.js_string Js.t =
           Js.Unsafe.fun_call (Js.Unsafe.js_expr "(function (o) { return JSON.stringify(o); })") [| result |]
@@ -374,6 +414,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
             Printf.sprintf "fetched %.2f MB during the run · GPU cache %.1f MB · %s" (fetched_run /. 1048576.) (cached /. 1048576.)
               (if valid then "valid" else "INVALID: chunks loaded during a warm run");
           ]
+          @ label_lines
         in
         show lines (Js.to_string json);
         Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "benchResult") result;

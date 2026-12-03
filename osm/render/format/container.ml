@@ -116,7 +116,8 @@ type source = {
 
 let source_of_string s =
   let check pos len size =
-    if pos < 0 || len < 0 || pos + (len * size) > String.length s then
+    (* Divided, not multiplied: a corrupted length must not overflow. *)
+    if pos < 0 || len < 0 || pos > String.length s || len > (String.length s - pos) / size then
       fail "range %d+%d*%d out of the file (%d bytes)" pos len size (String.length s)
   in
   {
@@ -189,7 +190,7 @@ let read ?(older = "") ~magic ~version src =
         let offset = Int64.to_int (String.get_int64_le table (e + 32)) in
         let count = Int64.to_int (String.get_int64_le table (e + 40)) in
         if offset mod 64 <> 0 then fail "section %s: payload not aligned on 64 bytes" name;
-        if count < 0 || offset < 0 || offset + (count * dtype_size dtype) > file_len then
+        if count < 0 || offset < 0 || offset > file_len || count > (file_len - offset) / dtype_size dtype then
           fail "section %s: payload out of the file" name;
         { name; dtype; offset; count })
   in
@@ -233,7 +234,7 @@ let sub_source src ~pos ~len =
   if pos < 0 || len < 0 || pos + len > src.length || pos mod 64 <> 0 then
     fail "sub-source %d+%d out of the source (%d bytes) or not aligned on 64" pos len src.length;
   let inside p l size =
-    if p < 0 || l < 0 || p + (l * size) > len then fail "range %d+%d*%d out of the sub-source (%d bytes)" p l size len
+    if p < 0 || l < 0 || p > len || l > (len - p) / size then fail "range %d+%d*%d out of the sub-source (%d bytes)" p l size len
   in
   {
     length = len;

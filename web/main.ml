@@ -36,6 +36,7 @@ type app = {
   mutable held : bool;  (** A benchmark draws: no redraw of our own. *)
   dpr_override : float option;  (** [dpr=]: the device pixel ratio to draw at. *)
   mutable route : Route_ui.t option;
+  labels : Label_layer.t option;  (** Chunked maps (M9). *)
 }
 
 (* ---- Drawing ---- *)
@@ -67,24 +68,46 @@ let chunk_lines app =
           (if s.uploads = 0 then 0. else s.upload_ms /. float s.uploads)
           s.upload_max_ms;
       ]
+      @
+      match app.labels with
+      | None -> []
+      | Some ll ->
+          let ls = Label_layer.stats ll in
+          [
+            Printf.sprintf "labels %d placed of %d%s (%d chunks%s) · place %.1f ms (max %.1f) · layout %.1f ms · atlas %d texts, %.0f%% used, %d resets"
+              ls.placed ls.candidates
+              (if ls.dropped > 0 then Printf.sprintf ", %d dropped (atlas full)" ls.dropped else "")
+              s.label_chunks
+              (if s.labels_complete then "" else ", loading")
+              ls.place_ms ls.place_max_ms ls.layout_ms ls.atlas.entries (100. *. ls.atlas.used) ls.atlas.resets;
+          ]
 
 let draw_scene app =
   match app.scene with
   | Pack (r, _) -> Renderer.draw r app.cam
   | Chunked (r, l) ->
       Chunk_loader.update l app.cam;
-      Chunk_renderer.draw r app.cam (Chunk_loader.passes l)
+      let labels =
+        Option.map
+          (fun ll ->
+            Label_layer.update ll app.cam (Chunk_loader.labels l);
+            fun () -> Label_layer.draw ll app.cam)
+          app.labels
+      in
+      Chunk_renderer.draw ?labels r app.cam (Chunk_loader.passes l)
 
-let render app =
+let rec render app =
   resize app;
   let t0 = now () in
   app.stats <- draw_scene app;
   Hud.record_frame app.hud (now () -. t0);
   let lines = chunk_lines app @ match app.route with Some r -> Route_ui.hud_lines r | None -> [] in
-  Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info
+  Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info;
+  (* Label fades, or a placement held back during a zoom: another frame. *)
+  match app.labels with Some ll when Label_layer.animating ll -> request app | _ -> ()
 
 (* Redraws at the next animation frame, once, only when something changed. *)
-let request app =
+and request app =
   if not (app.scheduled || app.held) then begin
     app.scheduled <- true;
     ignore
@@ -314,6 +337,7 @@ let bench_env app =
     cam = app.cam;
     frame = app.frame;
     loader = (match app.scene with Chunked (_, l) -> Some l | Pack _ -> None);
+    labels = Option.map (fun ll () -> Label_layer.stats ll) app.labels;
     render =
       (fun () ->
         render app;
@@ -426,7 +450,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
           [|
             f (Js.wrap_callback (fun () ->
                  Chunk_loader.update l app.cam;
-                 Js.bool (Chunk_loader.settled l)));
+                 Option.iter (fun ll -> Label_layer.update ll app.cam (Chunk_loader.labels l)) app.labels;
+                 Js.bool
+                   (Chunk_loader.settled l
+                   && match app.labels with Some ll -> Label_layer.settled ll app.cam | None -> true)));
           |]
       in
       set "settled" settled;
@@ -445,6 +472,34 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 Chunk_renderer.set_layering r (Js.to_bool b);
                 render app)));
       set "requestLog" (f (Js.wrap_callback (fun () -> Chunk_loader.log l)));
+      Option.iter
+        (fun ll ->
+          set "labels" (f (Js.wrap_callback (fun () -> Label_layer.placed ll app.cam)));
+          set "labelStats"
+            (f (Js.wrap_callback (fun () ->
+                    let s = Label_layer.stats ll in
+                    Js.Unsafe.obj
+                      (Array.map
+                         (fun (k, v) -> (k, f (Js.float v)))
+                         [|
+                           ("candidates", float s.candidates); ("placed", float s.placed);
+                           ("drawn", float s.drawn); ("dropped", float s.dropped);
+                           ("placements", float s.placements); ("placeMs", s.place_ms);
+                           ("placeMaxMs", s.place_max_ms); ("placeTotalMs", s.place_total_ms);
+                           ("layoutMs", s.layout_ms); ("layouts", float s.layouts);
+                           ("vertices", float s.vertices); ("atlasEntries", float s.atlas.entries);
+                           ("atlasBytes", float s.atlas.bytes); ("atlasUsed", s.atlas.used);
+                           ("atlasResets", float s.atlas.resets); ("atlasUploads", float s.atlas.uploads); ("rasterised", float s.atlas.rasterised);
+                           ("rasterMs", s.atlas.raster_ms); ("measured", float s.atlas.measured);
+                           ("measureMs", s.atlas.measure_ms);
+                         |]))));
+          set "setLabels"
+            (f (Js.wrap_callback (fun b ->
+                    let b = Js.to_bool b in
+                    Chunk_loader.set_labels l b;
+                    Label_layer.set_enabled ll b;
+                    render app))))
+        app.labels;
       set "chunkTimings"
         (f (Js.wrap_callback (fun () ->
                 Js.array
@@ -474,7 +529,11 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                   res({ ms: ms });
                 })(); }); }; })|})
        [| f app.gl; f (Js.wrap_callback (fun () -> render app)) |]);
-  set "errors" (f (Js.wrap_callback (fun () -> js_list (Gl.errors ()))));
+  set "errors"
+    (f (Js.wrap_callback (fun () ->
+         (* The chunked renderer checks every 64 frames only: check now. *)
+         Gl.check app.gl "drawing";
+         js_list (Gl.errors ()))));
   set "frameToScreen"
     (f (Js.wrap_callback (fun x y ->
             let sx, sy = Camera.to_screen app.cam (Js.to_float x, Js.to_float y) in
@@ -540,7 +599,7 @@ let fail hud msg =
   Hud.show_errors hud;
   Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "failed") (Js.Unsafe.inject (Js.string msg))
 
-let start hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
+let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
   let app =
     {
       canvas;
@@ -557,6 +616,7 @@ let start hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_c
       held = false;
       dpr_override = Option.bind (param "dpr") float_of_string_opt |> Option.map (Float.max 0.25);
       route = None;
+      labels;
     }
   in
   (match routing with
@@ -670,6 +730,12 @@ let start_map hud url buf ~fetch_ms ~routing =
   let loader = Chunk_loader.create ?limit renderer m ~data_url ~on_change in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   if param "layering" = Some "0" then Chunk_renderer.set_layering renderer false;
+  (* labels=0: none (M9). *)
+  let labels =
+    if param "labels" = Some "0" then None
+    else Some (Label_layer.create ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt) gl m)
+  in
+  if Option.is_none labels then Chunk_loader.set_labels loader false;
   let info =
     Printf.sprintf "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n%s" url
       (float buf##.byteLength /. 1e3) (Array.length m.chunks) (m.data_length /. 1048576.) fetch_ms read_ms
@@ -679,7 +745,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     Js.Unsafe.inject (Js.wrap_callback (fun () -> Js.bool (Chunk_loader.stats loader).zero_copy))
   in
   let a =
-    start hud ~url ~scene:(Chunked (renderer, loader)) ~gl ~canvas ~frame:m.frame ~background:m.background ~info
+    start ?labels hud ~url ~scene:(Chunked (renderer, loader)) ~gl ~canvas ~frame:m.frame ~background:m.background ~info
       ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
   in
   app := Some a

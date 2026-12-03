@@ -58,6 +58,6 @@ val set_layering : t -> bool -> unit
 (** [false]: the layering buckets are ignored, every layer drawn at its style [z]
     (the M6a order); default [true]. *)
 
-val draw : t -> Camera.t -> chunk list list -> Renderer.stats
-(** Clears, then draws each list of chunks in turn (all its layers), then the
-    overlays. *)
+val draw : ?labels:(unit -> int) -> t -> Camera.t -> chunk list list -> Renderer.stats
+(** Clears, then draws each list of chunks in turn (all its layers), then [labels] (which
+    gives its draw calls), then the overlays. *)

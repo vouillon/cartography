@@ -5,7 +5,7 @@ let array1 ta = Bigarray.array1_of_genarray (Typed_array.to_genarray ta)
 let of_array_buffer (buf : Typed_array.arrayBuffer Js.t) : Map_format.Container.source =
   let length = buf##.byteLength in
   let check pos len size =
-    if pos < 0 || len < 0 || pos + (len * size) > length || pos mod size <> 0 then
+    if pos < 0 || len < 0 || pos > length || len > (length - pos) / size || pos mod size <> 0 then
       raise
         (Map_format.Container.Format_error
            (Printf.sprintf "view %d+%d*%d out of the buffer (%d bytes) or misaligned" pos len size length))

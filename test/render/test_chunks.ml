@@ -154,6 +154,27 @@ let synthetic_manifest ~fanout ~counts =
         :: !tiers;
       first := !first + n)
     counts;
+  (* Label chunks after every geometry chunk, with trees of their own. *)
+  let label_tiers = ref [] and label_nodes = ref [] in
+  List.iteri
+    (fun k _ ->
+      let n = [| 2; 3; 0; 40 |].(k mod 4) in
+      let boxes = random_boxes rnd n ~spread:1000. ~size:200. in
+      Array.iter
+        (fun box ->
+          let length = 64 + Random.State.int rnd 300 in
+          chunks := { Map_manifest.offset = !offset; length; box; features = 3; points = 9; hash = String.make 16 'l' } :: !chunks;
+          offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
+        boxes;
+      label_nodes := Map_manifest.levels ~fanout boxes :: !label_nodes;
+      label_tiers := { Map_manifest.label_first = !first; label_count = n } :: !label_tiers;
+      first := !first + n)
+    counts;
+  let style : Map_labels.style =
+    { name = "city"; placement = Point; size_px = 14.; bold = true; italic = false;
+      colour = { r = 0.25; g = 0.25; b = 0.25; a = 1. }; halo = { r = 1.; g = 1.; b = 1.; a = 0.75 }; halo_px = 1.5;
+      repeat_px = 200.; max_angle = 40.; padding_px = 2. }
+  in
   let paint = { Map_pack.colour = { r = 1.; g = 0.5; b = 0.25; a = 1. }; width = { metres = 2.; min_px = 1.; max_px = 4. }; extra_px = 0.; min_zoom = 3. } in
   {
     Map_manifest.frame =
@@ -171,6 +192,9 @@ let synthetic_manifest ~fanout ~counts =
     tiers = Array.of_list (List.rev !tiers);
     chunks = Array.of_list (List.rev !chunks);
     nodes = Array.of_list (List.rev !nodes);
+    label_classes = [| style; { style with name = "road"; placement = Line; bold = false; italic = true } |];
+    label_tiers = Array.of_list (List.rev !label_tiers);
+    label_nodes = Array.of_list (List.rev !label_nodes);
     data = "x.chunks";
     data_length = !offset;
   }
@@ -190,7 +214,8 @@ let test_manifest () =
   check "manifest round trip"
     (r.frame = m.frame && r.classes = m.classes && r.layers = Array.map paints_32 m.layers && r.tiers = m.tiers
     && r.chunks = m.chunks && r.nodes = m.nodes && r.data = m.data && r.data_length = m.data_length
-    && r.buckets = m.buckets && r.layer_step = m.layer_step)
+    && r.buckets = m.buckets && r.layer_step = m.layer_step && r.label_tiers = m.label_tiers
+    && r.label_nodes = m.label_nodes && r.label_classes = m.label_classes)
     "differs";
   check "manifest rewrite identical" (Bytes.equal b (Map_manifest.to_bytes r)) "";
   Map_manifest.check_tree r;
@@ -201,14 +226,22 @@ let test_manifest () =
   bad "layers not sorted" { m with layers = [| m.layers.(1); m.layers.(0) |] };
   bad "bad bucket" { m with layers = [| { (m.layers.(0)) with bucket = 2 } |] };
   bad "tree of the wrong size" { m with nodes = [| [||]; [||]; [||]; [||] |] };
+  bad "label tree of the wrong size" { m with label_nodes = [| [||]; [||]; [||]; [||] |] };
+  bad "label tiers not after the geometry"
+    { m with label_tiers = Array.map (fun (lt : Map_manifest.label_tier) -> { lt with label_first = lt.label_first - 1 }) m.label_tiers };
+  bad "label tiers missing" { m with label_tiers = [||]; label_nodes = [||] };
+  bad "label style of size 0" { m with label_classes = [| { (m.label_classes.(0)) with size_px = 0. } |] };
   check "manifest truncated rejected" (raises (fun () -> Map_manifest.read (src_of (Bytes.sub b 0 (Bytes.length b - 8))))) "";
-  let v1 = Bytes.copy b in
-  Bytes.set_int32_le v1 8 1l;
-  check "manifest of format version 1 rejected, with a hint"
-    (match Map_manifest.read (src_of v1) with
-     | _ -> false
-     | exception Container.Format_error m -> Astring_contains.has m "rebuild")
-    "accepted or no hint";
+  List.iter
+    (fun v ->
+      let old = Bytes.copy b in
+      Bytes.set_int32_le old 8 (Int32.of_int v);
+      check (Printf.sprintf "manifest of format version %d rejected, with a hint" v)
+        (match Map_manifest.read (src_of old) with
+         | _ -> false
+         | exception Container.Format_error m -> Astring_contains.has m "rebuild")
+        "accepted or no hint")
+    [ 1; 2 ];
   (* Tree search against brute force, on random queries of all sizes. *)
   let rnd = Random.State.make [| 11 |] in
   let ok = ref true and hits = ref 0 in
@@ -217,7 +250,10 @@ let test_manifest () =
     for tier = 0 to 3 do
       let a = Map_manifest.search r ~tier q and b = Map_manifest.brute_force r ~tier q in
       hits := !hits + List.length a;
-      if a <> b then ok := false
+      if a <> b then ok := false;
+      let a = Map_manifest.search_labels r ~tier q and b = Map_manifest.brute_force_labels r ~tier q in
+      hits := !hits + List.length a;
+      if a <> b || List.exists (fun i -> not (Map_manifest.is_label_chunk r i) || Map_manifest.tier_of_chunk r i <> tier) a then ok := false
     done
   done;
   check (Printf.sprintf "tree search = brute force (2000 random boxes, %d hits)" !hits) !ok "differs"
@@ -389,6 +425,123 @@ let ring_area (p : Map_chunk.float32s) a n =
   done;
   !s /. 2.
 
+(* The label chunks of a built map (M9): each reads and checks, with classes of the
+   manifest, the tier it is filed under and its box; ids unique per tier; zooms meeting the
+   tier's; no line of a (class, text) twice in a tier (chains joined, not duplicated); and
+   expected place names in the expected tiers. *)
+let check_labels name (m : Map_manifest.t) src =
+  let ok = ref true and detail = ref "" in
+  let fail fmt = Printf.ksprintf (fun s -> if !ok then detail := s; ok := false) fmt in
+  let per_tier =
+    Array.mapi
+      (fun k (lt : Map_manifest.label_tier) ->
+        List.init lt.label_count (fun j ->
+            let i = lt.label_first + j in
+            let c = m.chunks.(i) in
+            match Map_labels.read (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length) with
+            | l ->
+                (try Map_labels.check ~classes:(Array.length m.label_classes) l with Container.Format_error e -> fail "chunk %d: %s" i e);
+                if l.tier <> k then fail "chunk %d: tier %d filed under %d" i l.tier k;
+                if l.box <> c.box then fail "chunk %d: box differs from the manifest's" i;
+                if Array.length l.labels <> c.features then fail "chunk %d: %d labels, manifest says %d" i (Array.length l.labels) c.features;
+                for q = 0 to (Bigarray.Array1.dim l.points / 2) - 1 do
+                  let x = l.origin_x +. l.points.{2 * q} and y = l.origin_y +. l.points.{(2 * q) + 1} in
+                  let b = l.box in
+                  if x < b.min_x -. 1e-3 || x > b.max_x +. 1e-3 || y < b.min_y -. 1e-3 || y > b.max_y +. 1e-3 then
+                    fail "chunk %d: point outside its box" i
+                done;
+                l
+            | exception Container.Format_error e ->
+                fail "chunk %d: %s" i e;
+                { Map_labels.tier = k; origin_x = 0.; origin_y = 0.; box = Map_chunk.empty_box; labels = [||]; points = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0 }))
+      m.label_tiers
+  in
+  check (name ^ ": label chunks read and check, in their tier and box") !ok !detail;
+  ok := true;
+  detail := "";
+  let dup_ids = ref 0 and zooms = ref 0 and dup_segments = ref 0 and segments = ref 0 in
+  Array.iteri
+    (fun k chunks ->
+      let tier = m.tiers.(k) in
+      let ids = Hashtbl.create 1024 and segs = Hashtbl.create 4096 in
+      List.iter
+        (fun (l : Map_labels.t) ->
+          Array.iter
+            (fun (b : Map_labels.label) ->
+              let key = (b.osm_type, b.id, b.piece) in
+              if Hashtbl.mem ids key then incr dup_ids;
+              Hashtbl.replace ids key ();
+              if not (b.min_zoom < tier.max_zoom +. 0.5 && b.max_zoom > tier.min_zoom -. 0.5) then incr zooms;
+              if m.label_classes.(b.cls).placement = Line then
+                for q = b.point_first to b.point_first + b.point_count - 2 do
+                  let p q = (Float.round ((l.origin_x +. l.points.{2 * q}) *. 10.), Float.round ((l.origin_y +. l.points.{(2 * q) + 1}) *. 10.)) in
+                  let a = p q and c = p (q + 1) in
+                  if a <> c then begin
+                    let sk = (b.cls, b.text, min a c, max a c) in
+                    incr segments;
+                    if Hashtbl.mem segs sk then incr dup_segments;
+                    Hashtbl.replace segs sk ()
+                  end
+                done)
+            l.labels)
+        chunks)
+    per_tier;
+  check (name ^ ": label ids unique per tier") (!dup_ids = 0) (string_of_int !dup_ids);
+  check (name ^ ": label zooms meet their tier's") (!zooms = 0) (string_of_int !zooms);
+  check (Printf.sprintf "%s: no line segment twice for one class and text (%d segments, %d repeated)" name !segments !dup_segments) (!dup_segments = 0)
+    (Printf.sprintf "%d repeated" !dup_segments);
+  let counts = Array.map (List.fold_left (fun n (l : Map_labels.t) -> n + Array.length l.labels) 0) per_tier in
+  Printf.printf "     labels per tier: %s\n" (String.concat ", " (Array.to_list (Array.map string_of_int counts)));
+  let has k text cls =
+    List.exists (fun (l : Map_labels.t) -> Array.exists (fun (b : Map_labels.label) -> b.text = text && m.label_classes.(b.cls).name = cls) l.labels) per_tier.(k)
+  in
+  let expected =
+    match name with
+    | "monaco" -> [ ("Monaco", "town", [ 1; 2; 3 ]); ("Monte-Carlo", "suburb", [ 2; 3 ]); ("Boulevard du Larvotto", "road_primary", [ 2; 3 ]) ]
+    | "liechtenstein" -> [ ("Vaduz", "town", [ 1; 2; 3 ]); ("Schaan", "town", [ 1; 2; 3 ]); ("Rhein", "river", [ 1; 2; 3 ]) ]
+    | _ -> []
+  in
+  List.iter
+    (fun (text, cls, tiers) ->
+      check (Printf.sprintf "%s: %s (%s) in tiers %s" name text cls (String.concat ", " (List.map string_of_int tiers)))
+        (List.for_all (fun k -> has k text cls) tiers) "")
+    expected;
+  (* Placement on the real labels of the last tier: deterministic under shuffling. *)
+  let k = Array.length per_tier - 1 in
+  let cands =
+    List.concat_map
+      (fun (l : Map_labels.t) ->
+        Array.to_list l.labels
+        |> List.map (fun (b : Map_labels.label) ->
+            let st = m.label_classes.(b.cls) in
+            let line = st.placement = Line && b.point_count >= 2 in
+            let n = if line then b.point_count else 1 in
+            {
+              Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
+              width = 7. *. float (String.length b.text); height = st.size_px *. 1.5; padding = st.padding_px; repeat = st.repeat_px;
+              max_angle = st.max_angle;
+              xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
+              ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
+            }))
+      per_tier.(k)
+    |> Array.of_list
+  in
+  let ppu = 256. *. (2. ** 17.) /. (2. *. Float.pi *. 6378137.) in
+  let sign c (p : Label_place.placed array) =
+    Array.to_list p |> List.map (fun (q : Label_place.placed) -> (c.(q.cand).Label_place.id, c.(q.cand).piece, q.x, q.y)) |> List.sort compare
+  in
+  let p = Label_place.place ~ppu cands in
+  let rnd = Random.State.make [| 11 |] in
+  let shuffled = Array.copy cands in
+  for i = Array.length shuffled - 1 downto 1 do
+    let j = Random.State.int rnd (i + 1) in
+    let t = shuffled.(i) in
+    shuffled.(i) <- shuffled.(j);
+    shuffled.(j) <- t
+  done;
+  check (Printf.sprintf "%s: placement of tier %d at zoom 17 (%d of %d labels) independent of order" name k (Array.length p) (Array.length cands))
+    (sign cands p = sign shuffled (Label_place.place ~ppu shuffled)) ""
+
 let check_map name db ~dir =
   let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
   let c0 = Sys.time () in
@@ -400,9 +553,15 @@ let check_map name db ~dir =
   check (name ^ ": manifest read back") (m'.chunks = m.chunks && m'.nodes = m.nodes) "";
   (try Map_manifest.check_tree m'; check (name ^ ": tree nodes bound their children") true ""
    with Container.Format_error e -> check (name ^ ": tree nodes bound their children") false e);
-  let chunks = Array.map (fun (c : Map_manifest.chunk) -> Map_chunk.read (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)) m.chunks in
-  check (name ^ ": hashes are BLAKE2b-128 of the chunks")
-    (Array.for_all2 (fun (c : Map_manifest.chunk) _ -> Digest.BLAKE128.substring file (int_of_float c.offset) c.length = c.hash) m.chunks chunks)
+  (* The geometry chunks (the label chunks follow them: check_labels). *)
+  let n_geo = m.label_tiers.(0).label_first in
+  let chunks =
+    Array.map
+      (fun (c : Map_manifest.chunk) -> Map_chunk.read (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length))
+      (Array.sub m.chunks 0 n_geo)
+  in
+  check (name ^ ": hashes are BLAKE2b-128 of the chunks (geometry and labels)")
+    (Array.for_all (fun (c : Map_manifest.chunk) -> Digest.BLAKE128.substring file (int_of_float c.offset) c.length = c.hash) m.chunks)
     "";
   (* Boxes contain the geometry. *)
   let outside = ref 0 in
@@ -582,6 +741,7 @@ let check_map name db ~dir =
       m.tiers
   done;
   check (Printf.sprintf "%s: tree search = brute force (1000 boxes, %d hits)" name !hits) !ok "";
+  check_labels name m src;
   (m, stats, file, read_file manifest)
 
 (* The lines joined end to end (render/lines, render/line_chains, written by

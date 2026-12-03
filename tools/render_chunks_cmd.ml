@@ -24,7 +24,8 @@ let memory (m : Memory.usage) =
   Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB" (gb m.anon) (gb m.heap)
     (gb (m.file + m.shmem)) (gb m.reserved)
 
-let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines work memory_budget domains =
+let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb work memory_budget
+    domains =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -61,7 +62,9 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
             | _ -> t)
           tiers
       in
-      let options = { Chunk_build.target_bytes = chunk_kb * 1024; fanout; tiers; join_lines } in
+      let options =
+        { Chunk_build.target_bytes = chunk_kb * 1024; fanout; tiers; join_lines; labels; label_bytes = label_kb * 1024 }
+      in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       (* The tier tables go to the database, or to --work (a read-only source). *)
       let work_db = match work with Some w -> Db.create w | None -> db in
@@ -108,7 +111,19 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           Printf.printf "      vertices by class: %s\n"
             (String.concat ", "
                (List.map (fun (v, c) -> Printf.sprintf "%s %d" (Osm_render.Style.name c) v) top)))
-        stats.tiers)
+        stats.tiers;
+      Option.iter
+        (fun (s : Osm_render.Labels.stats) ->
+          Printf.printf
+            "labels: %d places, %d areas, %d line labels (%d named ways, %d chains of two or more); %.2f s CPU\n"
+            s.places s.areas s.lines s.ways s.chains stats.label_seconds)
+        stats.label_sources;
+      Array.iteri
+        (fun k (s : Chunk_build.label_stats) ->
+          if stats.label_sources <> None then
+            Printf.printf "label tier %d: %d labels, %d points, %d chunks, %s (text %s)\n" k s.labels s.label_points
+              s.label_chunks (mb s.label_chunk_bytes) (kb s.text_bytes))
+        stats.label_tiers)
 
 let render_chunks_cmd =
   let out =
@@ -156,6 +171,10 @@ let render_chunks_cmd =
               ~doc:"Keep every line as its own feature (by default, lines of the same class, layer, bridge and \
                     tunnel state that meet end to end are joined into one polyline before the tiers)."))
   in
+  let labels =
+    Term.(const not $ Arg.(value & flag & info [ "no-labels" ] ~doc:"No labels (the label chunks of every tier are empty)."))
+  in
+  let label_kb = Arg.(value & opt int 32 & info [ "label-kb" ] ~docv:"KB" ~doc:"Target size of a label chunk.") in
   let work =
     Arg.(
       value
@@ -172,10 +191,13 @@ let render_chunks_cmd =
           oversized features shattered), cut into chunks fetched by HTTP range, and a manifest. Writes the tier tables \
           render/tier<k> to the database, and the lines joined end to end, render/lines and render/line_chains \
           (which way is in which line). Filled areas are triangulated at build time and their triangles coded \
-          with two bits each (decoded to indices by the client).")
+          with two bits each (decoded to indices by the client). Labels (place names, named roads joined by name, \
+          rivers, named water and parks) are stored per tier in label chunks after the geometry, with the tables \
+          render/labels, render/labels<k>, render/label_ways and render/label_chains.")
     Term.(
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
-      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ work $ memory $ domains)
+      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ labels $ label_kb $ work $ memory
+      $ domains)
 
 let cmds = [ render_chunks_cmd ]

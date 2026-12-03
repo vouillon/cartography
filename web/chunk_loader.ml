@@ -4,7 +4,7 @@ module Lru = Chunk_policy.Lru
 
 let now () = Js.to_float (Performance.performance##now)
 
-type state = Absent | Loading | Loaded of Chunk_renderer.chunk
+type state = Absent | Loading | Loaded of Chunk_renderer.chunk | Labels of Map_labels.t
 
 type request = {
   range : int Chunk_policy.range;
@@ -33,6 +33,8 @@ type stats = {
   fallback : int;
   drawn_chunks : int;
   zero_copy : bool;
+  label_chunks : int;
+  labels_complete : bool;
 }
 
 type t = {
@@ -48,10 +50,13 @@ type t = {
   margin : float;
   hysteresis : float;
   mutable forced : int option;
+  mutable labels_on : bool;
   mutable tier : int option;
   mutable view : Map_chunk.box;
   mutable wanted : bool array;
   mutable visible : int list;  (** Of the current tier, in the view (no margin). *)
+  mutable label_view : int list;  (** Label chunks of the current tier, in the view (margin). *)
+  mutable label_set : (int * Map_labels.t) list option;
   mutable drawn : Chunk_renderer.chunk list list;
   mutable fallback : int;
   mutable live : request list;  (** In flight. *)
@@ -83,10 +88,13 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     margin;
     hysteresis;
     forced = None;
+    labels_on = true;
     tier = None;
     view = Map_chunk.empty_box;
     wanted = Array.make n false;
     visible = [];
+    label_view = [];
+    label_set = None;
     drawn = [];
     fallback = -1;
     live = [];
@@ -104,8 +112,9 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
 
 let manifest t = t.m
 let set_tier t k = t.forced <- k
+let set_labels t b = t.labels_on <- b
 let set_limit t l = t.limit <- l
-let loaded t i = match t.states.(i) with Loaded _ -> true | _ -> false
+let loaded t i = match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
 let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
 let current_tier t = Option.value t.tier ~default:0
 
@@ -130,8 +139,13 @@ let evict t =
           Chunk_renderer.free t.renderer c;
           t.states.(i) <- Absent;
           Lru.remove t.lru i
+      | Labels _ ->
+          t.states.(i) <- Absent;
+          Lru.remove t.lru i
       | _ -> Lru.remove t.lru i)
-    (Lru.victims t.lru ~limit:t.limit ~keep:(fun i -> t.wanted.(i) || Hashtbl.mem drawn i))
+    (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
+         t.wanted.(i) || Hashtbl.mem drawn i
+         || match t.label_set with Some l -> List.mem_assoc i l | None -> false))
 
 (* ---- Fetching ---- *)
 
@@ -147,8 +161,24 @@ let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
       let e = t.m.chunks.(i) in
       let t0 = now () in
       let read_ms = ref 0. and decode_ms = ref 0. and triangles = ref 0 in
-      (match
-         Map_chunk.read (Container.sub_source src ~pos:(int_of_float (e.offset -. base)) ~len:e.length)
+      let sub () = Container.sub_source src ~pos:(int_of_float (e.offset -. base)) ~len:e.length in
+      (if Map_manifest.is_label_chunk t.m i then
+         match
+           let l = Map_labels.read (sub ()) in
+           Map_labels.check ~classes:(Array.length t.m.label_classes) l;
+           l
+         with
+         | l ->
+             read_ms := now () -. t0;
+             t.states.(i) <- Labels l;
+             (* The decoded labels and their strings: about twice the chunk. *)
+             Lru.add t.lru i ~bytes:(2 * e.length)
+         | exception Container.Format_error msg ->
+             t.states.(i) <- Absent;
+             Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
+       else
+      match
+         Map_chunk.read (sub ())
        with
       | c -> (
           read_ms := now () -. t0;
@@ -224,12 +254,14 @@ and refill t =
     let priority i =
       let b = t.m.chunks.(i).box in
       let d = Float.hypot (((b.min_x +. b.max_x) /. 2.) -. cx) (((b.min_y +. b.max_y) /. 2.) -. cy) in
-      (Map_manifest.tier_of_chunk t.m i <> 0, d)
+      (* Tier 0 (the fallback), then label chunks (small; labels wait for all of the
+         view's), then the rest; nearest first. *)
+      ((if Map_manifest.is_label_chunk t.m i then 1 else if Map_manifest.tier_of_chunk t.m i = 0 then 0 else 2), d)
     in
     let ranges =
       Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:t.max_gap
         (List.map (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).length, i)) !missing)
-      |> List.map (fun (r : int Chunk_policy.range) -> (List.fold_left (fun p i -> min p (priority i)) (true, infinity) r.items, r))
+      |> List.map (fun (r : int Chunk_policy.range) -> (List.fold_left (fun p i -> min p (priority i)) (3, infinity) r.items, r))
       |> List.sort (fun (a, _) (b, _) -> compare a b)
     in
     List.iter (fun (_, r) -> if List.length t.live < t.max_in_flight then start t r) ranges
@@ -253,8 +285,18 @@ let update t (cam : Camera.t) =
   let wanted = Array.make (Array.length t.m.chunks) false in
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t k wide);
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t 0 view);
+  let label_view = if t.labels_on then Map_manifest.search_labels t.m ~tier:k wide else [] in
+  List.iter (fun i -> wanted.(i) <- true) label_view;
   t.wanted <- wanted;
   t.visible <- tier_chunks t k view;
+  t.label_view <- label_view;
+  (* The labels: a complete set, else the last one (kept as long as its tier is). *)
+  (if List.for_all (loaded t) label_view then
+     t.label_set <- Some (List.filter_map (fun i -> match t.states.(i) with Labels l -> Some (i, l) | _ -> None) label_view)
+   else
+     match t.label_set with
+     | Some ((i, _) :: _) when Map_manifest.tier_of_chunk t.m i <> k -> t.label_set <- None
+     | _ -> ());
   (* Cancel what is no longer wanted. *)
   List.iter
     (fun r ->
@@ -287,10 +329,12 @@ let update t (cam : Camera.t) =
          t.drawn <- [ loaded_of t.visible ]
    end);
   List.iter (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c))) t.drawn;
+  Option.iter (List.iter (fun (i, _) -> Lru.touch t.lru i)) t.label_set;
   evict t;
   refill t
 
 let passes t = t.drawn
+let labels t = t.label_set
 
 let in_flight t = List.fold_left (fun n r -> n + List.length r.range.items) 0 t.live
 
@@ -314,9 +358,11 @@ let stats t =
     fallback = t.fallback;
     drawn_chunks = List.fold_left (fun n l -> n + List.length l) 0 t.drawn;
     zero_copy = t.zero_copy;
+    label_chunks = List.length t.label_view;
+    labels_complete = List.for_all (loaded t) t.label_view;
   }
 
-let settled t = t.live = [] && List.for_all (loaded t) t.visible
+let settled t = t.live = [] && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
 let timings t = List.rev t.timings
 let clear_timings t = t.timings <- []
 let forget_tier t = t.tier <- None
@@ -334,10 +380,14 @@ let reset t =
           Chunk_renderer.free t.renderer c;
           t.states.(i) <- Absent;
           Lru.remove t.lru i
+      | Labels _ ->
+          t.states.(i) <- Absent;
+          Lru.remove t.lru i
       | Loading -> t.states.(i) <- Absent
       | Absent -> ())
     t.states;
   t.drawn <- [];
+  t.label_set <- None;
   t.tier <- None
 
 let log t =

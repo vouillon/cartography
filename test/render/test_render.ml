@@ -156,7 +156,7 @@ let test_extract pbf =
   let db = Db.create (Filename.concat work "db") in
   ignore (Osm_base.load db pbf : Osm_base.stats);
   let r = Osm_geometry.Assemble.(run in_memory (base_of_db db)) in
-  let tables = { Build.polygons = r.polygons; lines = r.lines; coastlines = r.coastlines; sea = r.sea } in
+  let tables = { Build.polygons = r.polygons; lines = r.lines; coastlines = r.coastlines; sea = r.sea; points = r.points } in
   let pack, stats = Build.pack tables in
   let bytes = Map_pack.to_bytes pack in
   let p = read_bytes bytes in

@@ -107,7 +107,7 @@ async function equivalence(cdp, su) {
     const a = await canvas(cdp, p1.sessionId);
     const e1 = await errorsOf(cdp, p1);
     await p1.detach();
-    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&${view}`);
+    const p2 = await open(cdp, plan.base, `map=${su.map}&routing=0&layering=0&labels=0&${view}`);
     const settled = await evaluate(cdp, p2.sessionId, '__map.settled(60000)');
     await evaluate(cdp, p2.sessionId, '__map.pixelStats() && 0');
     const st = await evaluate(cdp, p2.sessionId, '__map.stats()');
@@ -236,7 +236,7 @@ async function compareAny(cdp, su) {
   for (const [name, lon, lat, zoom] of su.views) {
     const imgs = [];
     for (const [k, [map, params]] of [su.a, su.b].entries()) {
-      const page = await open(cdp, plan.base, `map=${map}&routing=0${params ? '&' + params : ''}&hud=0&view=${lon},${lat},${zoom}`);
+      const page = await open(cdp, plan.base, `map=${map}&routing=0&labels=0${params ? '&' + params : ''}&hud=0&view=${lon},${lat},${zoom}`);
       await evaluate(cdp, page.sessionId, '__map.settled(120000)');
       imgs.push(await canvas(cdp, page.sessionId));
       if (su.shots && plan.out) await shot(cdp, page.sessionId, `${su.shot_prefix || ''}${name}-${k === 0 ? 'a' : 'b'}`);
@@ -262,7 +262,7 @@ async function tiers(cdp, su) {
   for (const [name, lon, lat, zoom, tier] of su.views) {
     const imgs = [];
     for (const k of [tier, su.full]) {
-      const page = await open(cdp, plan.base, `map=${su.map}&routing=0&hud=0&tier=${k}&view=${lon},${lat},${zoom}`);
+      const page = await open(cdp, plan.base, `map=${su.map}&routing=0&labels=0&hud=0&tier=${k}&view=${lon},${lat},${zoom}`);
       await evaluate(cdp, page.sessionId, '__map.settled(120000)');
       imgs.push(await canvas(cdp, page.sessionId));
       if (su.shots && plan.out) await shot(cdp, page.sessionId, `${su.shot_prefix || ''}${name}-tier${k}`);

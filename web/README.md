@@ -41,7 +41,8 @@ this device pixel ratio instead of the device's, e.g. `dpr=1` on a phone). Chunk
 also take `decoder=ocaml` (the coded triangles decoded by `Map_format.Tri_codec`
 instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes), `tier=K`
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
-(ignore the bridge layers: the M6a drawing order), and `bench=PATH` with
+(ignore the bridge layers: the M6a drawing order), `labels=0` (no labels: none fetched
+nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full), and `bench=PATH` with
 `benchmode=warm|cold` and `frames=N` (the benchmark mode, below).
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
@@ -50,12 +51,12 @@ time to issue a frame (last 60 frames), and the load timings.
 
 ## Chunked maps (M6b)
 
-`osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256]`
+`osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256] [--no-labels] [--label-kb 32]`
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
-tables `render/tier<k>` to the database. Format version 2 (coded triangles only): maps
-built before (version 1: explicit indices, stencil rings or coded triangles) are refused
-with a message saying to rebuild them.
+tables `render/tier<k>` to the database. Format version 3 (coded triangles only, and the
+labels of M9): maps built before (version 2: no labels; version 1: explicit indices,
+stencil rings or coded triangles) are refused with a message saying to rebuild them.
 
 **Lines joined end to end** (`osm/render/line_merge.mli`), before the tiers: lines,
 paths, railways, waterways and coastlines split into several ways become one polyline
@@ -133,6 +134,65 @@ The HUD adds the tier (and the fallback tier drawn under it), chunks visible, lo
 in flight and drawn, the cache, the bytes fetched and requests (aborted), the
 main-thread time to read and upload a chunk, and the GPU (`WEBGL_debug_renderer_info`,
 which tells a real GPU from SwiftShader).
+
+## Labels (M9)
+
+Place names, road names along the roads, water and park names, stored at build time in
+the chunked map and placed by the client; points of interest are not labelled (no
+icons this round). Each class's look (size, weight, colours, halo, spacing) is in the
+manifest, from `osm/render/label_style.ml`, so the client has no style of its own.
+
+**Build** (`osm/render/labels.mli`, with the engine; part of `osmq render-chunks`,
+`--no-labels` to skip, `--label-kb 32` the size of a label chunk): places (nodes with
+`place` and `name`; priority by class, population and capital), named water, park and
+wood areas (at the pole of inaccessibility of their largest polygon, from the zoom where
+they are about 80 by 80 pixels) and named roads, rivers and streams (motorways by `ref`),
+whose ways of one class and text are joined end to end (`Line_merge`, keyed by the text,
+across bridges) so that a street is one label path. Per tier, the labels whose zooms
+meet the tier's, line paths simplified at a pixel of the tier's detail zoom, dropped when
+shorter than their text, and cut into pieces of 1024 pixels; sorted by Hilbert key and
+stored as label chunks (`osm/render/format/map_labels.mli`) after the geometry chunks
+of the data file, with their own tree per tier in the manifest. Only `name` is shipped:
+`name:xx` would need a choice of language at build time (one map per language) or
+several texts per label (larger chunks, and the client choosing); neither is done.
+
+**Text** (`web/text_atlas.mli`): each label's whole text is drawn by the browser's 2D
+canvas (shaping, bidi, font fallback: Arabic, Hebrew, Devanagari, Thai, CJK and the
+rest come out right with no font shipped) into an atlas texture, the halo in one channel
+and the glyphs in another, at the device pixel ratio, and drawn 1:1 (point labels
+snapped to the pixel grid; line labels warped along their path, `Label_place.ribbon`).
+Chosen over a glyph atlas with SDF after a spike: per-glyph atlases lose Arabic joining
+and right-to-left order, and an SDF is softer than the canvas's own antialiasing at a
+constant pixel size. The atlas is 2048 x 1024 pixels (2048 x 2048 above a pixel ratio
+of 1.5): 8 or 16 MB on the GPU and as much in the canvas; texts are drawn there for the
+labels near the view only, and the atlas emptied when full.
+
+**Placement** (`osm/render/format/label_place.mli`, pure, run by the client and by the
+native tests): in world pixels at the current zoom, greedily by priority then OSM id, on
+a 64-pixel collision grid; line labels centred along their path, repeated every few
+hundred pixels on long roads, skipped where the path bends too much under the text or
+is too short, upright; the same text kept apart. It runs on the main thread when the set
+of label chunks of the view changes (only once they are all loaded: never mixing
+tiers, independent of arrival order) and when the zoom changes (every 120 ms at most
+during a zoom), never while panning: a pan only changes uniforms, so labels do not move
+nor flicker. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
+
+**Measured** (release build, headless Chrome on the laptop's Intel GPU, the benchmark
+mode, warm; `labelCpuMs`, `placeMs` and the others in its result): label chunks are 3.2%
+of Luxembourg's data file (2.87 MB raw, 1.87 MB gzipped chunk by chunk; 16.6 MB, 9.2
+MB gzipped, of Ile-de-France's 476 MB); a street view fetches 4 to 6 label chunks (about 30 kB each).
+Panning: labels cost 0.2 ms of main-thread time per frame on average (p95 0.2 to 1.1
+ms; a placement when a label chunk comes into the view, 5 to 8 ms). Zooming: 0.4 to 1
+ms per frame at the median (every line label laid out again each frame), placements
+every 120 ms of 3 to 5 ms at the median and up to 25 to 37 ms at their worst (Paris at
+a pixel ratio of 2.625: 2 frames dropped in 480; texts are rasterised 4 ms per frame at
+most). First placement of a page (texts measured, placement, the first 4 ms of
+rasterising): 40 to 60 ms at street level in the wasm build (8 to 25 ms for small
+views), 73 to 107 ms in the js build. Panning a third of a view and back: the labels in
+view are the same, at the same places, and none of those in both views appears or
+disappears (Luxembourg and Paris, street and city zooms). Draw calls: one more. The getError of every frame
+(1 to 5 ms of waiting for the GPU process while label images were uploaded) is now
+done every 64 frames.
 
 ## Coded triangles (M6c)
 
@@ -350,7 +410,7 @@ entries, then the best one again to unpack it); no alternative routes or guidanc
 
 ```sh
 dune test --build-dir _build-web ./test/render   # pack format, style table, areas; chunked maps
-web/test/smoke.sh                                # headless browser: both builds, packs and maps
+web/test/smoke.sh                                # headless browser: both builds, packs and maps, labels
 web/test/chunks.sh                               # chunked maps: equivalence, paths, measurements
 web/test/reference.sh /tmp/monaco.db             # screenshots against the tables (pack and map)
 web/test/screenshots.sh                          # regenerates web/screenshots/
@@ -468,6 +528,18 @@ limit, no error) and a fast pan that must abort requests; four views on fresh pa
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
 tiers 1 and 2 against the full data (measured only).
 
+Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
+candidates, no overlap, priorities, upright and repeated line labels, bent and short
+paths skipped; the label chunk format round trip, rejected chunks, every truncation and
+2,000 corrupted chunks failing cleanly; texts and classes) and, in `test_chunks`, the
+label chunks of Monaco and Liechtenstein (read and checked, in their tier and box, ids
+unique per tier, no road segment twice for a name, expected places and roads in the
+expected tiers, placement of real labels independent of order, byte-identical rebuild).
+`web/test/smoke.sh` checks expected texts drawn (`__map.labels()`) in both builds:
+Luxembourg's capital at country zoom and a street at street zoom, Monaco, and the
+synthetic map of many scripts built from `web/test/scripts_map.py` (its docstring gives
+the commands; `web/data/scripts.map`).
+
 `web/test/smoke.sh` loads each pack and chunked map of `web/data/` in headless Chrome (SwiftShader
 software GL), and fails on a console or WebGL error, a blank canvas, copied sections,
 a drag or wheel zoom (real input events) that does not keep the point under the cursor
@@ -509,7 +581,10 @@ error otherwise):
 | `renderer` | the GPU (`WEBGL_debug_renderer_info`) |
 | `readCanvas()` | draws, returns `{ width, height, rgba }` (base64, bottom row first) |
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
-| `settled(timeout)` | chunked map: a promise, true once the view's chunks are loaded and nothing is in flight |
+| `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels are placed for the current zoom and no label is fading |
+| `labels()` | chunked map: the labels drawn, `[text, class, x, y, line]` (CSS pixel of the text's centre, possibly outside the view) |
+| `labelStats()` | chunked map: candidates, placed, drawn, dropped (atlas full), placements and their time, layouts, atlas entries, bytes, use and resets, texts rasterised and measured, and their time |
+| `setLabels(b)` | chunked map: labels on or off |
 | `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status]`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
 | `classes` | style class names |
 | `frameToScreen(x, y)`, `screenToFrame(x, y)` | between frame coordinates (Mercator metres from the pack's origin) and CSS pixels |
