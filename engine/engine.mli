@@ -75,7 +75,7 @@ module Config : sig
       [custom_major_ratio] to 200 (unless [OCAMLRUNPARAM] sets [M]): their memory then
       makes the major GC run far less often (measured: 14% fewer instructions, 30% fewer
       cycles, 14% more peak RSS on the routing extraction of Luxembourg). With a budget
-      set by then, memory comes first: the ratio stays at 44, and buffers of 16 kB or
+      set by then, memory comes first: the ratio is 100 only, and buffers of 16 kB or
       more are allocated as mappings of their own (glibc's [M_MMAP_THRESHOLD], unless
       [MALLOC_MMAP_THRESHOLD_] is set), returned to the system when freed: with the
       default threshold, freed buffers fragment malloc's arenas, which kept 3.4 GB of
@@ -84,9 +84,10 @@ module Config : sig
       and 197-215 s of CPU, against 2.2 GB and 157 s with the default threshold and 2.7 GB
       and 139 s with neither setting; four domains, 2.2 GB against 2.55 GB): setting
       [MALLOC_MMAP_THRESHOLD_=33554432] trades the memory back for the time. The ratio
-      matters too, mostly with several domains: on four, [OCAMLRUNPARAM=M=100] took the
-      routing extraction from 78 s to 67 s of CPU (anonymous memory 1.64 to 1.74 GB) and
-      left the assembly at 232 s (2.2 to 2.3 GB). *)
+      matters too, mostly with several domains: on four, 100 rather than the GC's
+      default of 44 took the routing extraction from 78 s to 67 s of CPU (anonymous
+      memory 1.64 to 1.74 GB) and left the assembly at 232 s (2.2 to 2.3 GB); the
+      figures above were measured at 44. *)
 
   val scratch_peak : unit -> int
   (** The largest peak of scratch files (bytes) of the queries run so far. *)

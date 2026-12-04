@@ -381,13 +381,14 @@ let set_by_user c =
   | None -> false
 
 (* With a memory budget, memory matters more than GC time: dead buffers are collected
-   sooner (default ratio, 44), and buffers of 16 kB and more are mappings of their own,
-   returned to the system when freed (unless MALLOC_MMAP_THRESHOLD_ is set). *)
+   sooner (ratio 100: the default, 44, cost 16% more CPU on the routing extraction on
+   four domains for 6% less memory), and buffers of 16 kB and more are mappings of
+   their own, returned to the system when freed (unless MALLOC_MMAP_THRESHOLD_ is set). *)
 let tune_gc () =
   if not (Atomic.exchange gc_tuned true) then begin
     let budget = Settings.memory () <> None in
     if not (set_by_user 'M') then
-      Gc.set { (Gc.get ()) with custom_major_ratio = (if budget then 44 else 200) };
+      Gc.set { (Gc.get ()) with custom_major_ratio = (if budget then 100 else 200) };
     if budget && Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None then
       ignore (set_mmap_threshold 16384 : bool)
   end
