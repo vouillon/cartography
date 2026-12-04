@@ -177,6 +177,9 @@ async function run({ mode, path, dpr, variant, round }) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: d, mobile: true }, sessionId);
     }
     try { await cdp.send('Target.activateTarget', { targetId }); } catch {}
+    // On Android, activateTarget alone left Chrome drawing another tab (the new page
+    // reported itself visible but got no animation frame): bring the page to the front too.
+    try { await cdp.send('Page.bringToFront', {}, sessionId); } catch {}
     await cdp.send('Page.navigate', { url: `${cfg.base}?${query}` }, sessionId);
     const t0 = Date.now();
     while (Date.now() - t0 < cfg.timeout) {
