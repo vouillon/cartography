@@ -3,8 +3,8 @@ open Bigarray
 type colour = { r : float; g : float; b : float; a : float }
 type width = { metres : float; min_px : float; max_px : float }
 type kind = Triangles | Segments
-type pass = Fill | Outline | Casing | Inline
-type paint = { colour : colour; width : width; extra_px : float; min_zoom : float }
+type pass = Fill | Outline | Casing | Inline | Arrows
+type paint = { colour : colour; width : width; extra_px : float; min_zoom : float; fade_zoom : float }
 type batch = { cls : int; kind : kind; pass : pass; z : int; first : int; count : int; paint : paint }
 
 type frame = {
@@ -36,8 +36,14 @@ let break = 1e30
 let is_break x = Float.abs x > 1e29
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let kind_code = function Triangles -> 0 | Segments -> 1
-let pass_code = function Fill -> 0 | Outline -> 1 | Casing -> 2 | Inline -> 3
-let pass_name = function Fill -> "fill" | Outline -> "outline" | Casing -> "casing" | Inline -> "inline"
+let pass_code = function Fill -> 0 | Outline -> 1 | Casing -> 2 | Inline -> 3 | Arrows -> 4
+
+let pass_name = function
+  | Fill -> "fill"
+  | Outline -> "outline"
+  | Casing -> "casing"
+  | Inline -> "inline"
+  | Arrows -> "arrows"
 
 let kind_of_code = function
   | 0 -> Triangles
@@ -49,6 +55,7 @@ let pass_of_code = function
   | 1 -> Outline
   | 2 -> Casing
   | 3 -> Inline
+  | 4 -> Arrows
   | p -> fail "unknown batch pass %d" p
 
 let x_of_lon (f : frame) lon = Mercator.x_of_lon (float lon *. 1e-7) -. f.origin_x
@@ -75,6 +82,9 @@ let width_px f p ~zoom =
   let px = w.metres *. f.units_per_metre *. Mercator.pixels_per_unit ~zoom in
   Float.min w.max_px (Float.max w.min_px px) +. p.extra_px
 
+let opacity p ~zoom =
+  if p.fade_zoom <= p.min_zoom then 1. else Float.min 1. (Float.max 0. ((zoom -. p.min_zoom) /. (p.fade_zoom -. p.min_zoom)))
+
 (* ---- Writing ---- *)
 
 let batch_ints = 8
@@ -98,7 +108,7 @@ let to_bytes t =
         (fun j v -> floats.{(i * paint_floats) + j} <- v)
         [
           p.colour.r; p.colour.g; p.colour.b; p.colour.a; p.width.metres; p.width.min_px;
-          p.width.max_px; p.extra_px; p.min_zoom;
+          p.width.max_px; p.extra_px; p.min_zoom; p.fade_zoom;
         ])
     t.batches;
   let names = String.concat "" (Array.to_list (Array.map (fun s -> s ^ "\n") t.classes)) in
@@ -138,7 +148,7 @@ let check ?(indices = true) t =
       if b.first < 0 || b.count < 0 || b.first + b.count > limit || b.count mod unit <> 0 then
         fail "batch %d: range %d+%d out of %d" i b.first b.count limit;
       (match (b.kind, b.pass) with
-      | Triangles, Fill | Segments, (Outline | Casing | Inline) -> ()
+      | Triangles, Fill | Segments, (Outline | Casing | Inline | Arrows) -> ()
       | _ -> fail "batch %d: pass %s does not match its kind" i (pass_name b.pass));
       match b.pass with
       | Inline -> Hashtbl.replace seen_inline b.cls ()
@@ -181,6 +191,7 @@ let read ?indices src =
               width = { metres = float 4; min_px = float 5; max_px = float 6 };
               extra_px = float 7;
               min_zoom = float 8;
+              fade_zoom = float 9;
             };
         })
   in

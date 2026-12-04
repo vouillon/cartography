@@ -79,6 +79,11 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           Printf.printf
             "lines joined: %d lines, %d of them in %d chains (%d cycles): %d rows; %.2f s CPU, %s\n" l.lines l.joined
             l.chains l.cycles l.rows stats.line_seconds (memory stats.line_memory));
+      Option.iter
+        (fun (l : Osm_render.Line_merge.stats) ->
+          Printf.printf "lines joined without one-way keys (tiers without arrows): %d lines, %d of them in %d chains (%d cycles): %d rows\n"
+            l.lines l.joined l.chains l.cycles l.rows)
+        stats.coarse_lines;
       Printf.printf "tiers and chunks: %s, scratch %.2f GB\n" (memory (Memory.peak ())) (gb (Config.scratch_peak ()));
       Printf.printf
         "tier  zooms        tol m   grid km  features   kept  shattered  rows     vertices in/out   chunks  bytes      \

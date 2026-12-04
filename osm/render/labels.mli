@@ -2,7 +2,9 @@
     and per tier, for {!Chunk_build} to write as label chunks ({!Map_format.Map_labels}).
 
     {b Sources} (classes, texts, zooms and priorities: {!Label_style}):
-    - {e places}: nodes of [geometry/points] with a [place] and a [name], at the node;
+    - {e places}: nodes of [geometry/points] with a [place] and a [name], at the node,
+      from the zoom at which they stand apart from the places of higher priority
+      ({!isolate});
     - {e areas}: named polygons of the {!Style} classes water, park and wood, at the pole
       of inaccessibility of their largest polygon ({!Spatial_geom.Polylabel}), from the
       zoom at which the area is about 80 by 80 pixels;
@@ -83,3 +85,36 @@ val tier_pieces : Tiers.tier -> cls:int -> text:string -> int array -> int array
 (** The pieces of a label in a tier (lons, lats in 1e-7 degrees), as above. *)
 
 val text_key : string -> int
+
+(** {1 Density of places} *)
+
+val isolation_px : float
+(** 110: a place label of a class with a floor ({!Label_style}) appears once every
+    place label of higher priority shown at that zoom is at least this many pixels
+    away. *)
+
+type place_input = {
+  id : int;
+  priority : int;
+  floor : float;  (** The earliest zoom. *)
+  latest : float;  (** The latest zoom (the class's [min_zoom]). *)
+  until : float;  (** Its [max_zoom]. *)
+  x : float;
+  y : float;  (** Mercator metres. *)
+}
+
+val isolate : place_input array -> float array
+(** The zoom each place label appears from, in the order given: by decreasing
+    priority (then increasing id), a place's zoom is the least zoom [z >= floor] such
+    that no place done before it is within [isolation_px] pixels at a zoom in
+    [\[z_h, min (z_sep, until_h))] (shown and still too close), capped at [latest] and
+    rounded up to 0.05. Independent of the order of the array. *)
+
+(** {1 Label chunks} *)
+
+val reach : Tiers.tier -> cls:int -> min_zoom:float -> text:string -> float * float
+(** How far (Mercator metres, on each axis) a label's text may reach beyond its points
+    at the most zoomed-out zoom the tier draws it at: a label chunk's box in the manifest
+    is its points' box grown by its labels' reaches, so that the client's selection of
+    label chunks by view (with its small margin) finds the labels whose text reaches
+    into the view, even when their anchor is outside it. *)

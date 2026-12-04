@@ -45,7 +45,14 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
     then its cells as they are asked for), never the other group's. A snap or a route
     answers [2] when it needs an unloaded cell ({!need_cell}; a route, in the hybrid
     mode, names every cell its path needs: {!need_cells}): fetch them ({!fetch_cells}),
-    customise and retry. *)
+    customise and retry.
+
+    {b Offline store} (M8, with [?store]): chunks are read from the store when it has
+    them (keys: the manifest's hash64 of each chunk); the others are fetched through the
+    store's worker, which checks them against their hash before keeping them. A stored
+    chunk the runtime refuses at load is removed and fetched again. The runtime owns a
+    copy of every loaded chunk (copied into its memory), so the store may evict a
+    loaded chunk at any time: only a later page load then fetches it again. *)
 
 type cells = {
   manifest : Map_format.Route_pack.cells_manifest;
@@ -59,14 +66,18 @@ type cells = {
   mutable t_ms : float;  (** ... and T's. *)
   mutable custom_cells : int;  (** Cells customised by the last customisation. *)
   mutable hybrid : bool;
+  store : Store.t option;
+  keys : string array;  (** Store keys of the chunks ({!Store.routing_key}), with a store. *)
+  mutable store_hits : int;  (** Chunks loaded from the offline store. *)
+  mutable store_bytes : float;
 }
 
-val open_any : exports -> Typed_array.arrayBuffer Js.t -> url:string -> hybrid:bool -> t Promise.t
+val open_any : ?store:Store.t -> exports -> Typed_array.arrayBuffer Js.t -> url:string -> hybrid:bool -> t Promise.t
 (** A monolithic pack ({!open_}), or a cell pack's manifest ([url] ends in [.rcells]; the
     chunks are [NAME.rchunks]): opened, in the hybrid mode if asked; nothing fetched yet
     ({!fetch_group}). *)
 
-val open_cells : exports -> Typed_array.arrayBuffer Js.t -> chunks_url:string -> t
+val open_cells : ?store:Store.t -> exports -> Typed_array.arrayBuffer Js.t -> chunks_url:string -> t
 (** Opens a cell pack's manifest; nothing is loaded. *)
 
 val cells : t -> cells option
@@ -81,7 +92,12 @@ val group_of_metric : t -> int -> int
 
 val fetch_chunks : t -> int list -> unit Promise.t
 (** Fetches (once) and loads chunks; each needs what it depends on to be loaded or among
-    them. Forgets the customisations. *)
+    them. Forgets the customisations. Rejected when a chunk cannot be fetched (offline)
+    or is refused; the chunks are then no longer pending (a later call asks again). *)
+
+val chunk_keys : Map_format.Container.source -> int -> string array
+(** [chunk_keys manifest n]: the store keys of the [n] chunks of a cell pack's
+    manifest. *)
 
 val fetch_group : t -> int -> unit Promise.t
 (** A group's skeleton T and its geometry. *)

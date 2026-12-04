@@ -261,6 +261,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
       (* Labels: the time of each placement and of each layout during the walk. *)
       let label0 = Option.map (fun f -> f ()) env.labels in
       let places = ref [] and layouts = ref [] and last_label = ref label0 and label_cpu = ref [] in
+      (* Sets of label chunks placed during the walk: latency and work until shown. *)
+      let jobs = ref [] and job_work = ref [] and job_frames = ref [] in
       let t_start = ref 0. in
       let rec frame i stamp =
         if i = 0 then t_start := now ();
@@ -278,6 +280,11 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
             let a = f () in
             if a.placements > b.placements then places := a.place_ms :: !places;
             if a.layouts > b.layouts then layouts := a.layout_ms :: !layouts;
+            if a.jobs > b.jobs then begin
+              jobs := a.job_ms :: !jobs;
+              job_work := a.job_work_ms :: !job_work;
+              job_frames := float a.job_frames :: !job_frames
+            end;
             label_cpu := (a.update_ms +. a.draw_ms) :: !label_cpu;
             last_label := Some a
         | _ -> ());
@@ -336,6 +343,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
         let gpu_s, gpu_q = summary gpu_ms in
         let place_s, place_q = summary !places and layout_s, layout_q = summary !layouts in
         let lcpu_s, lcpu_q = summary !label_cpu in
+        let job_s, job_q = summary !jobs and jobw_s, _ = summary !job_work and jobf_s, _ = summary !job_frames in
         let label_end = Option.map (fun f -> f ()) env.labels in
         let label_fields, label_lines =
           match label_end with
@@ -347,6 +355,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
                   ("placements", num (float (List.length !places))); ("placeMs", place_s);
                   ("labelLayouts", num (float (List.length !layouts))); ("labelLayoutMs", layout_s);
                   ("labelCpuMs", lcpu_s);
+                  ("labelJobs", num (float (List.length !jobs))); ("labelJobMs", job_s); ("labelJobWorkMs", jobw_s);
+                  ("labelJobFrames", jobf_s); ("atlasEvictions", num (float s.atlas.evictions));
                   ("atlasBytes", num (float s.atlas.bytes)); ("atlasEntries", num (float s.atlas.entries));
                   ("atlasUsed", num s.atlas.used); ("atlasResets", num (float s.atlas.resets));
                   ("glyphRasterMs", num (round3 s.atlas.raster_ms)); ("textsMeasured", num (float s.atlas.measured));
@@ -354,11 +364,13 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
                 [
                   Printf.sprintf "labels: CPU per frame (update and draw) p50 %s p95 %s max %s ms" (fmt (lcpu_q 0.5))
                     (fmt (lcpu_q 0.95)) (fmt (lcpu_q 1.));
+                  Printf.sprintf "labels: %d sets placed, from loaded to shown p50 %s max %s ms" (List.length !jobs)
+                    (fmt (job_q 0.5)) (fmt (job_q 1.));
                   Printf.sprintf
-                    "labels: %d drawn, %d placed of %d (%d dropped) · %d placements p50 %s max %s ms · %d layouts p50 %s p95 %s max %s ms · atlas %d texts, %.1f MB, %.0f%% used, %d resets"
+                    "labels: %d drawn, %d placed of %d (%d dropped) · %d placements p50 %s max %s ms · %d layouts p50 %s p95 %s max %s ms · atlas %d texts, %.1f MB, %.0f%% used, %d resets, %d shelves evicted"
                     s.drawn s.placed s.candidates s.dropped (List.length !places) (fmt (place_q 0.5)) (fmt (place_q 1.))
                     (List.length !layouts) (fmt (layout_q 0.5)) (fmt (layout_q 0.95)) (fmt (layout_q 1.)) s.atlas.entries
-                    (float s.atlas.bytes /. 1048576.) (100. *. s.atlas.used) s.atlas.resets;
+                    (float s.atlas.bytes /. 1048576.) (100. *. s.atlas.used) s.atlas.resets s.atlas.evictions;
                 ] )
         in
         let timings = match env.loader with Some l -> Chunk_loader.timings l | None -> [] in

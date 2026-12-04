@@ -5,10 +5,25 @@
     mixes tiers nor depends on the order chunks arrived in. Until a complete set is
     there, the previous placement stays (its labels are anchored in the world).
 
-    {b Placement} ({!Map_format.Label_place.place}, in world pixels) runs when the set
-    of candidates changes, and when the zoom changes, at most every 120 ms during a zoom
-    (then once more at the final zoom): never while panning. Labels that appear fade in
+    {b Placement} ({!Map_format.Label_place.chain}, in world pixels): not at the
+    camera's zoom but at steps of a quarter zoom from the tier's least zoom less 0.5
+    (the loader keeps a tier until 0.3 zoom below it), each step from the one below
+    (hysteresis: zooming in only adds point labels, zooming out only removes them).
+    Never while panning. The work (measuring the texts, then the steps) is cut in
+    slices of at most 4 ms per frame (a few candidates more; 12 ms while no label is
+    shown yet); what is shown stays until the view's step is ready. Steps computed are
+    kept for the set, so a zoom back shows them at once. Labels that appear fade in
     (200 ms), those that disappear fade out (150 ms) and no longer block others.
+
+    {b Invariant.} Once settled ({!settled}), the labels shown are step
+    [floor ((zoom - base) / 0.25)] (base: the tier's least zoom less 0.5) of the chain
+    of the set of candidates: a function of the label chunks of the view (those of its
+    tier) and of the zoom only. Not of the order chunks arrived in, the zooms or views
+    visited before, nor of the frame rate (tested in [test/render/test_labels.ml] for
+    the chain, and by [web/test/smoke.sh] in the browser: a view reached directly and
+    by a detour shows the same labels). One caveat: within 0.3 zoom below a tier's
+    least zoom, the loader's tier itself depends on whether the view came from above
+    or below (its hysteresis), and so do the label chunks.
 
     {b Drawing}: one draw call, from one vertex buffer of quads (a point label) and
     ribbons (a line label: its image warped along the road), anchored in frame
@@ -18,11 +33,12 @@
     Point labels are snapped to the device pixel grid. Fades are computed by the
     shader from the time.
 
-    {b Images} ({!Text_atlas}): texts are measured when first shown (a zoom filter
-    first), and rasterised only for the labels placed within a quarter of the view
-    around it, again when the view leaves that box; at most 4 ms of rasterising per
-    frame, the rest at the next frames (by priority), each label fading in once its
-    image is there. *)
+    {b Images} ({!Text_atlas}): texts are measured when their set is first placed,
+    and rasterised only for the labels placed within a quarter of the view around it
+    (a label's centre within its half width of that box), again when the view leaves
+    that box; at most 4 ms of rasterising per frame, the rest at the next frames (by
+    priority), each label fading in once its image is there. A full atlas evicts its
+    least recently used shelves; it is emptied only when that is not enough. *)
 
 type t
 
@@ -37,21 +53,23 @@ val draw : t -> Camera.t -> int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or 1). *)
 
 val animating : t -> bool
-(** Fades in progress or a placement pending: draw another frame. *)
+(** Fades in progress, a placement pending, or a change not yet laid out (by {!draw}):
+    draw another frame. *)
 
 val settled : t -> Camera.t -> bool
-(** The last placement is of a complete set at the current zoom, and no fade is in
-    progress. *)
+(** The last placement is of a complete set at the current zoom, no fade is in
+    progress, and it has been laid out: what is drawn, and {!placed}, are that
+    placement. *)
 
 val set_enabled : t -> bool -> unit
 
 type stats = {
-  candidates : int;  (** Labels of the set, at the zoom of the last placement. *)
+  candidates : int;  (** Labels of the set eligible at the step shown. *)
   placed : int;
   drawn : int;  (** Placed and in the vertex buffer (an image in the atlas). *)
   dropped : int;  (** Placed near the view but left out: the atlas was full. *)
-  placements : int;
-  place_ms : float;  (** Of the last placement (measures and rasterising included). *)
+  placements : int;  (** Frames that measured or placed (slices of placement work). *)
+  place_ms : float;  (** Of the last such slice. *)
   place_max_ms : float;
   place_total_ms : float;
   layout_ms : float;  (** Of the last layout (vertex buffer). *)
@@ -60,6 +78,14 @@ type stats = {
   update_ms : float;  (** Main-thread time of the last {!update} (placements included). *)
   draw_ms : float;  (** Of the last {!draw} (a layout included). *)
   atlas : Text_atlas.stats;
+  jobs : int;  (** Sets of label chunks placed (shown at least once). *)
+  job_ms : float;
+      (** The last set: from its chunks all loaded to its first labels shown (the
+          latency a new set adds; the previous labels stay meanwhile). *)
+  job_max_ms : float;
+  job_frames : int;  (** The last set: frames that worked on it until shown. *)
+  job_work_ms : float;  (** The last set: main-thread time measuring and placing until shown. *)
+  job_max_work_ms : float;
 }
 
 val stats : t -> stats

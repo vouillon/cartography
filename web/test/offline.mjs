@@ -1,0 +1,720 @@
+// Headless test of the offline application (M8): the offline store (OPFS, web/store.mli),
+// the service worker (web/sw.js), manifests and identities, eviction, region download.
+// Driven by web/test/offline.sh, which builds the site and the data and writes the plan.
+//
+//   node offline.mjs PLAN.json
+//
+// The driver runs the HTTP server itself (web/serve.py with --log, so that every range
+// request is counted), stops it to go offline, and launches Chrome on a profile
+// directory of its own (OPFS and the service worker live there) which it keeps across
+// browser restarts within a check and deletes at the end. Checks (plan.checks):
+//
+//   a  warm reload: a view and a route loaded twice; the second load makes no range
+//      request for map chunks nor routing chunks (server log), and gives the same route.
+//      Measured: cold and warm load times, requests, bytes, store read times.
+//   b  offline: then the server is stopped; the same page, reloaded (and again after a
+//      browser restart on the same profile), gives the same pixels and the same route.
+//      Control: on a fresh profile with sw=0, the reload with the server stopped fails
+//      (so b's success is the service worker's, not the HTTP cache's).
+//   c  regenerated data: a map and a cell pack in two versions under one name; after the
+//      switch, the new identity is seen, the old version's files are removed from the
+//      store, the drawing equals the new version's without the store, the route equals
+//      native; with a page still holding the old manifest when the server switches, the
+//      map chunks it then receives are refused (never drawn nor stored), and so are the
+//      routing chunks a route then needs.
+//   d  a small cap: files are evicted (counted) and the store stays under the cap; the
+//      first route set again on the same page gives the same route without any routing
+//      request (its chunks evicted from the store, the runtime keeping its copies); the
+//      first view and route on a new page come back equal (refetched).
+//   f  region download through the panel (size shown before, progress during), then
+//      offline: views and pans inside the region load completely; random routes inside
+//      it equal the native full-graph routes (hybrid mode) and, in strict mode, the same
+//      pairs routed online in strict mode (strict routes stay in the cells loaded around
+//      the endpoints, so they need not be the full graph's).
+//   bench  a cold benchmark path (plan.bench), chunks from the network (store=0) then
+//      from the store, alternating; the store rounds must make no range request.
+//
+// Prints a report; exit code 1 on failure, 2 when no browser starts.
+
+import { spawn, execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync, existsSync, rmSync, mkdirSync, symlinkSync, renameSync, unlinkSync, statSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import { Cdp, evaluate, sleep, candidates } from './cdp.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+vm.runInThisContext(readFileSync(join(here, '..', 'store_hash.js'), 'utf8'));
+const failures = [];
+const report = [];
+const fail = (m) => { failures.push(m); report.push(`  FAIL ${m}`); };
+const note = (m) => report.push(`  ${m}`);
+const kB = (b) => `${(b / 1e3).toFixed(0)} kB`;
+const MB = (b) => `${(b / 1048576).toFixed(2)} MB`;
+
+// ---- The server ----
+
+let server = null;
+async function startServer() {
+  server = spawn('python3', [plan.serve, plan.site, '--port', String(plan.port), '--log', plan.log], { stdio: ['ignore', 'ignore', 'pipe'] });
+  for (let i = 0; i < 100; i++) {
+    try { await fetch(`http://127.0.0.1:${plan.port}/index.html`, { method: 'HEAD' }); return; } catch {}
+    await sleep(50);
+  }
+  throw new Error('server did not start');
+}
+async function stopServer() {
+  if (!server) return;
+  server.kill('SIGKILL');
+  await new Promise((r) => server.once('exit', r));
+  server = null;
+  // Gone for good: a connection must be refused now.
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`http://127.0.0.1:${plan.port}/index.html`, { method: 'HEAD' }); } catch { return; }
+    await sleep(50);
+  }
+  throw new Error('server still answers');
+}
+// Requests logged since mark: [{ path, range, status, bytes }].
+const logLines = () => (existsSync(plan.log) ? readFileSync(plan.log, 'utf8').split('\n').filter(Boolean) : []);
+function requestsSince(mark) {
+  return logLines().slice(mark).map((l) => {
+    const [, path, range, status, bytes] = l.split(' ');
+    return { path, range: range === '-' ? null : range, status: +status, bytes: +bytes };
+  });
+}
+const rangeRequests = (rs, ext) => rs.filter((r) => r.range && r.path.split('?')[0].endsWith(ext));
+
+// ---- The browser, on a profile of our own ----
+
+const glFlags = (gl) =>
+  gl === 'swiftshader' ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--enable-gpu', '--ignore-gpu-blocklist', `--use-angle=${gl === 'gpu' ? 'gl-egl' : gl}`];
+
+async function launch(profile) {
+  const bin = candidates(plan)[0];
+  if (!bin) return null;
+  mkdirSync(profile, { recursive: true });
+  const proc = spawn(bin, ['--headless=new', '--no-sandbox', '--no-first-run', '--disable-gpu-sandbox', ...glFlags(plan.gl), '--hide-scrollbars',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  proc.stderr.on('data', (d) => (stderr += d));
+  for (let i = 0; i < 300; i++) {
+    const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    if (m) {
+      const cdp = new Cdp(m[1]);
+      await cdp.open();
+      return { proc, cdp, profile };
+    }
+    if (proc.exitCode !== null) break;
+    await sleep(100);
+  }
+  proc.kill('SIGKILL');
+  return null;
+}
+async function close(b) {
+  // A clean exit, so that the profile (OPFS, service worker) is written out.
+  try { await b.cdp.send('Browser.close'); } catch {}
+  for (let i = 0; i < 50 && b.proc.exitCode === null; i++) await sleep(100);
+  if (b.proc.exitCode === null) b.proc.kill('SIGKILL');
+  await sleep(200);
+}
+
+// Network errors are expected offline (a fetch tried first, a sibling probed): kept
+// apart from the other errors.
+const offlineNoise = (e) => /ERR_CONNECTION_REFUSED|Failed to fetch|NetworkError|net::ERR_FAILED|fetching chunks|fetching routing data|Failed to load resource|from the store/.test(e);
+
+async function open(b, query, { width = 800, height = 600, timeout = 120000 } = {}) {
+  const cdp = b.cdp;
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const errors = [];
+  const listener = (msg) => {
+    if (msg.sessionId !== sessionId) return;
+    if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'assert'))
+      errors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
+    if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+    if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') errors.push(`${msg.params.entry.text} ${msg.params.entry.url || ''}`);
+  };
+  cdp.listeners.push(listener);
+  for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+  const t0 = Date.now();
+  await cdp.send('Page.navigate', { url: `${plan.base}?${query}` }, sessionId);
+  let state = null;
+  while (Date.now() - t0 < timeout) {
+    state = await evaluate(cdp, sessionId, 'window.__map ? (window.__map.ready ? "ready" : (window.__map.failed || null)) : null').catch(() => null);
+    if (state) break;
+    await sleep(50);
+  }
+  const p = {
+    s: sessionId, state, errors, readyMs: Date.now() - t0, t0,
+    ev: (e) => evaluate(cdp, sessionId, e),
+    detach: async () => { cdp.listeners = cdp.listeners.filter((l) => l !== listener); await cdp.send('Target.closeTarget', { targetId }); },
+  };
+  return p;
+}
+
+async function routeDone(p, logged = 1, timeout = 120000) {
+  const t0 = Date.now();
+  for (;;) {
+    const st = await p.ev('__map.routeState()');
+    if (st.pending === 0 && st.logged >= logged) return st;
+    if (Date.now() - t0 > timeout) return st;
+    await sleep(25);
+  }
+}
+const LOG_FIELDS = 21;
+async function routeLog(p) {
+  const flat = await p.ev('Array.from(__map.routeLog())');
+  const out = [];
+  for (let i = 0; i < flat.length; i += LOG_FIELDS) out.push(flat.slice(i, i + LOG_FIELDS));
+  return out;
+}
+// Loads a page and waits for the map (and the route, if any): timings.
+async function load(b, query, opts = {}) {
+  const p = await open(b, query, opts);
+  if (p.state !== 'ready') return p;
+  p.settled = await p.ev('__map.settled(120000)');
+  p.settleMs = Date.now() - p.t0;
+  if (opts.route) {
+    p.routeState = await routeDone(p);
+    p.routeMs = Date.now() - p.t0;
+    p.route = (await routeLog(p)).slice(-1)[0];
+  }
+  p.stats = await p.ev('__map.stats()');
+  return p;
+}
+const realErrors = async (p, offline) => {
+  const all = p.errors.concat(p.state === 'ready' ? await p.ev('__map.errors()') : []);
+  return offline ? all.filter((e) => !offlineNoise(e)) : all;
+};
+async function canvas(p) {
+  await p.ev('__map.settled(60000)');
+  return p.ev('__map.readCanvas()');
+}
+function pixelDiff(a, b) {
+  if (!a || !b || a.width !== b.width || a.height !== b.height) return { differ: Infinity };
+  const x = Buffer.from(a.rgba, 'base64'), y = Buffer.from(b.rgba, 'base64');
+  let differ = 0;
+  for (let i = 0; i < x.length; i += 4) if (x[i] !== y[i] || x[i + 1] !== y[i + 1] || x[i + 2] !== y[i + 2]) differ++;
+  return { differ, share: differ / (x.length / 4) };
+}
+
+// ---- The native reference ----
+
+const FIELDS = ['snap0', 'snap1', 'route', 'cost', 'length_dm', 'points', 'arcs', 'kind', 'edge0', 'seg0', 'edge1', 'seg1', 'x0', 'y0', 'x1', 'y1'];
+function native(pack, entries) {
+  const file = join(plan.work, 'queries.txt');
+  writeFileSync(file, entries.map((e) => [e[0], e[1], e[2], e[3], e[4], 'inf'].join(' ')).join('\n') + '\n');
+  const out = execFileSync(plan.cch, ['route', pack, file, '--polyline', '0'], { maxBuffer: 1 << 28 }).toString().trimEnd().split('\n');
+  return out.map((l) => l.split(' ').map(Number));
+}
+const differences = (e, ref) => FIELDS.filter((_, i) => e[5 + i] !== ref[i]).map((n) => `${n} ${e[5 + FIELDS.indexOf(n)]} != ${ref[FIELDS.indexOf(n)]}`);
+const sameRoute = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+const routeText = (e) => (e ? `${(e[9] / 1e4).toFixed(3)} km, ${e[10]} points, ${e[11]} arcs, status ${e[7]}` : 'none');
+
+// ---- Manifest keys (as web/store.ml computes them) ----
+
+function sections(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const n = dv.getUint32(12, true);
+  const out = {};
+  for (let i = 0; i < n; i++) {
+    const e = 32 + 48 * i;
+    const name = new TextDecoder().decode(buf.subarray(e, e + 24)).replace(/\0+$/, '');
+    out[name] = { offset: Number(dv.getBigUint64(e + 32, true)), count: Number(dv.getBigUint64(e + 40, true)) };
+  }
+  return { dv, out };
+}
+function manifestKeys(file) {
+  const buf = new Uint8Array(readFileSync(file));
+  const { dv, out } = sections(buf);
+  const keys = [];
+  if (file.endsWith('.map')) {
+    const h = out.chunk_hash;
+    for (let i = 0; i < h.count / 16; i++) keys.push('m' + Array.from(buf.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (b) => b.toString(16).padStart(2, '0')).join(''));
+  } else {
+    const h = out.chunk_hash;
+    for (let i = 0; i < h.count / 2; i++) keys.push('r' + dv.getUint32(h.offset + 8 * i + 4, true).toString(16).padStart(8, '0') + dv.getUint32(h.offset + 8 * i, true).toString(16).padStart(8, '0'));
+  }
+  return { keys, identity: globalThis.StoreHash.blake2b128(buf) };
+}
+
+// ---- Checks ----
+
+const query = (r, extra = '') => `map=${r.map}&routing=${r.routing}&view=${r.view.join(',')}` +
+  (r.route ? `&route=${r.route.map((p) => p.join(',')).join(';')}` : '') + (r.profile ? `&profile=${r.profile}` : '') + extra;
+
+// a and b, for one region.
+async function warmAndOffline(r) {
+  const profile = join(plan.work, `profile-${r.name}`);
+  rmSync(profile, { recursive: true, force: true });
+  await startServer();
+  let b = await launch(profile);
+  if (!b) return 'nobrowser';
+  report.push(`${r.name}: ${query(r)}`);
+  const q = query(r);
+  // Cold: an empty store.
+  let mark = logLines().length;
+  const cold = await load(b, q, { route: true });
+  const coldReq = requestsSince(mark);
+  if (cold.state !== 'ready') { fail(`${r.name} a: cold page not ready: ${cold.state}`); await cold.detach(); await close(b); return; }
+  if (!cold.settled) fail(`${r.name} a: cold page not settled`);
+  await cold.ev('__map.storeIdle()');
+  const shell = await cold.ev('__map.shellCached');
+  const coldStore = await cold.ev('__map.store()');
+  const coldErr = await realErrors(cold, false);
+  if (coldErr.length) fail(`${r.name} a: cold page errors ${JSON.stringify(coldErr).slice(0, 400)}`);
+  note(`cold: ready ${cold.readyMs} ms, map settled ${cold.settleMs} ms, route ${cold.routeMs} ms; ${rangeRequests(coldReq, '.chunks').length} map range requests ` +
+    `(${MB(rangeRequests(coldReq, '.chunks').reduce((a, x) => a + x.bytes, 0))}), ${rangeRequests(coldReq, '.rchunks').length} routing range requests ` +
+    `(${MB(rangeRequests(coldReq, '.rchunks').reduce((a, x) => a + x.bytes, 0))}), ${coldReq.length} requests in all; route ${routeText(cold.route)}`);
+  note(`  store after the cold load: ${coldStore.entries} files, ${MB(coldStore.bytes)}; writes ${coldStore.puts} in ${coldStore.writeMs.toFixed(0)} ms ` +
+    `(${(coldStore.writeMs / Math.max(1, coldStore.puts)).toFixed(2)} ms each, worker); hashing ${(coldStore.hashMs / Math.max(1, coldStore.fetches)).toFixed(2)} ms per request ` +
+    `(${(coldStore.fetchedBytes / 1048576 / (coldStore.hashMs / 1000)).toFixed(0)} MB/s); persisted ${coldStore.persisted}; shell cached ${shell}`);
+  await cold.detach();
+  // Warm: the same page again.
+  mark = logLines().length;
+  const warm = await load(b, q, { route: true });
+  const warmReq = requestsSince(mark);
+  const ws = await warm.ev('__map.store()');
+  const mr = rangeRequests(warmReq, '.chunks'), rr = rangeRequests(warmReq, '.rchunks');
+  if (mr.length || rr.length) fail(`${r.name} a: warm reload made ${mr.length} map and ${rr.length} routing range requests: ${JSON.stringify(mr.concat(rr).slice(0, 5))}`);
+  if (!warm.settled) fail(`${r.name} a: warm page not settled`);
+  if (!sameRoute(warm.route, cold.route)) fail(`${r.name} a: warm route ${routeText(warm.route)} != cold ${routeText(cold.route)}`);
+  const warmErr = await realErrors(warm, false);
+  if (warmErr.length) fail(`${r.name} a: warm page errors ${JSON.stringify(warmErr).slice(0, 400)}`);
+  note(`warm: ready ${warm.readyMs} ms, map settled ${warm.settleMs} ms, route ${warm.routeMs} ms; ${mr.length} map and ${rr.length} routing range requests ` +
+    `(${warmReq.length} requests in all: ${[...new Set(warmReq.map((x) => x.path.split('?')[0]))].join(' ')}); ` +
+    `${warm.stats.uploads} chunks read from the store, worker read ${(ws.readMs / Math.max(1, ws.hits)).toFixed(2)} ms per file ` +
+    `(${ws.hits} reads, ${MB(ws.readBytes)}); routing chunks from the store: ${warm.routeState.cells ? warm.routeState.cells.storeHits : '-'}; same route: ${sameRoute(warm.route, cold.route)}`);
+  if (r.native) {
+    const ref = native(r.native, [warm.route]);
+    const d = differences(warm.route, ref[0]);
+    if (d.length) fail(`${r.name} a: route differs from native: ${d.join(', ')}`);
+    else note(`  route = native (${r.native.split('/').pop()}): yes`);
+  }
+  const warmPixels = await canvas(warm);
+  const rb = await warm.ev('__map.storeReadBench(200)');
+  note(`  store read latency (page round trip, ${rb.reads} sequential reads of ${kB(rb.meanBytes)} on average): mean ${rb.meanMs.toFixed(2)} ms, ` +
+    `p50 ${rb.p50.toFixed(2)}, p90 ${rb.p90.toFixed(2)}, max ${rb.max.toFixed(2)} ms`);
+  await warm.detach();
+  if (!plan.checks.includes('b')) { await close(b); await stopServer(); return; }
+  // b: the server stopped.
+  await stopServer();
+  for (const round of ['reload', 'browser restart']) {
+    if (round === 'browser restart') {
+      await close(b);
+      b = await launch(profile);
+    }
+    const off = await load(b, q, { route: true });
+    if (off.state !== 'ready') { fail(`${r.name} b (${round}): offline page not ready: ${off.state}`); await off.detach(); continue; }
+    if (!off.settled) fail(`${r.name} b (${round}): offline page not settled`);
+    const px = pixelDiff(await canvas(off), warmPixels);
+    if (px.differ) fail(`${r.name} b (${round}): offline pixels differ from online: ${px.differ}`);
+    if (!sameRoute(off.route, warm.route)) fail(`${r.name} b (${round}): offline route ${routeText(off.route)} != online ${routeText(warm.route)}`);
+    const man = await off.ev('__map.manifests');
+    const origins = Object.values(man).map((m) => m.origin);
+    const err = await realErrors(off, true);
+    if (err.length) fail(`${r.name} b (${round}): errors ${JSON.stringify(err).slice(0, 400)}`);
+    note(`offline (${round}): ready ${off.readyMs} ms, settled ${off.settleMs} ms, route ${off.routeMs} ms; manifests from ${origins.join(', ')}; ` +
+      `pixels equal to online: ${px.differ === 0} (${px.differ} differ); same route: ${sameRoute(off.route, warm.route)} (${routeText(off.route)}); shell cached ${await off.ev('__map.shellCached')}`);
+    await off.detach();
+  }
+  await close(b);
+  rmSync(profile, { recursive: true, force: true });
+}
+
+// b's control: without the service worker (sw=0), the same visit then a reload with the
+// server stopped must fail, so that b passing is the service worker's doing, not the
+// browser's HTTP cache.
+async function swControl(r) {
+  const profile = join(plan.work, 'profile-nosw');
+  rmSync(profile, { recursive: true, force: true });
+  await startServer();
+  const b = await launch(profile);
+  const q = query(r, '&sw=0');
+  const p = await load(b, q, { route: true });
+  const online = p.state;
+  await p.detach();
+  await stopServer();
+  const off = await open(b, q, { timeout: 15000 });
+  if (off.state === 'ready') fail('b control: with sw=0 the page still loads with the server stopped (HTTP cache?)');
+  note(`control, no service worker (sw=0): online ${online}; reload with the server stopped: ${off.state === 'ready' ? 'loads (!)' : 'fails, as expected'}`);
+  await off.detach();
+  await close(b);
+  rmSync(profile, { recursive: true, force: true });
+}
+
+// c: regenerated data.
+async function regenerated() {
+  const g = plan.regen;
+  const profile = join(plan.work, 'profile-regen');
+  rmSync(profile, { recursive: true, force: true });
+  const use = (v) => {
+    for (const f of ['regen.map', 'regen.chunks', 'regen.rcells', 'regen.rchunks']) {
+      const link = join(plan.site, 'data', f);
+      const tmp = link + '.new';
+      try { unlinkSync(tmp); } catch {}
+      symlinkSync(join(g.dir, v, f), tmp);
+      renameSync(tmp, link); // atomic switch, as a server deployment would
+    }
+  };
+  const v1 = { map: manifestKeys(join(g.dir, 'v1', 'regen.map')), cells: manifestKeys(join(g.dir, 'v1', 'regen.rcells')) };
+  const v2 = { map: manifestKeys(join(g.dir, 'v2', 'regen.map')), cells: manifestKeys(join(g.dir, 'v2', 'regen.rcells')) };
+  const only1 = new Set(v1.map.keys.concat(v1.cells.keys).filter((k) => !v2.map.keys.includes(k) && !v2.cells.keys.includes(k)));
+  const all1 = new Set(v1.map.keys.concat(v1.cells.keys)), all2 = new Set(v2.map.keys.concat(v2.cells.keys));
+  report.push(`regenerated data (Monaco, map and cell pack in two versions): v1 ${v1.map.keys.length} + ${v1.cells.keys.length} chunks, ` +
+    `v2 ${v2.map.keys.length} + ${v2.cells.keys.length}, ${only1.size} keys of v1 not in v2`);
+  use('v1');
+  await startServer();
+  const b = await launch(profile);
+  const r = { map: 'data/regen.map', routing: 'data/regen.rcells', view: g.view, route: g.route, profile: 'foot' };
+  const p1 = await load(b, query(r), { route: true });
+  if (p1.state !== 'ready') { fail(`c: v1 page: ${p1.state}`); await close(b); await stopServer(); return; }
+  await p1.ev('__map.storeIdle()');
+  const s1 = await p1.ev('__map.store(true)');
+  const m1 = await p1.ev('__map.manifests');
+  note(`v1: identities ${Object.values(m1).map((m) => m.identity.slice(0, 8)).join(', ')} (expected ${v1.map.identity.slice(0, 8)}, ${v1.cells.identity.slice(0, 8)}); ` +
+    `${s1.entries} files stored, all of v1: ${s1.keys.every((k) => all1.has(k))}; route ${routeText(p1.route)}`);
+  if (!s1.keys.every((k) => all1.has(k))) fail('c: v1 page stored keys outside v1');
+  await p1.detach();
+  // The switch, then a reload.
+  use('v2');
+  const p2 = await load(b, query(r), { route: true });
+  await p2.ev('__map.storeIdle()');
+  await sleep(1500); // the dataset registration and its removals
+  await p2.ev('__map.storeIdle()');
+  const s2 = await p2.ev('__map.store(true)');
+  const m2 = await p2.ev('__map.manifests');
+  const ids = Object.values(m2).map((m) => m.identity);
+  if (!ids.includes(v2.map.identity) || !ids.includes(v2.cells.identity)) fail(`c: after the switch, identities ${ids} are not v2's`);
+  const prev = Object.values(m2).map((m) => m.previous);
+  const stale = s2.keys.filter((k) => only1.has(k));
+  if (stale.length) fail(`c: ${stale.length} files of v1 only still stored after the switch`);
+  if (!s2.keys.every((k) => all2.has(k))) fail('c: files outside v2 stored after the switch');
+  if (s2.stale) fail(`c: ${s2.stale} chunks refused after a consistent switch`);
+  const px2 = await canvas(p2);
+  const ref = await load(b, query(r, '&store=0'), { route: true });
+  const d = pixelDiff(px2, await canvas(ref));
+  if (d.differ) fail(`c: v2 with the store differs from v2 without it: ${d.differ} pixels`);
+  if (!sameRoute(p2.route, ref.route)) fail(`c: v2 route ${routeText(p2.route)} != without the store ${routeText(ref.route)}`);
+  if (g.native) {
+    const dd = differences(p2.route, native(g.native, [p2.route])[0]);
+    if (dd.length) fail(`c: v2 route differs from native: ${dd.join(', ')}`);
+  }
+  note(`after the switch: identities v2 (previous: ${prev.map((x) => (x || '-').slice(0, 8)).join(', ')}); ${s2.entries} files, none of v1 only: ${stale.length === 0}, ` +
+    `all of v2: ${s2.keys.every((k) => all2.has(k))}; pixels = v2 without the store: ${d.differ === 0}; route = without the store: ${sameRoute(p2.route, ref.route)}, ` +
+    `= native: ${g.native ? 'checked' : 'not checked'}; chunks refused: ${s2.stale}`);
+  await ref.detach();
+  await p2.detach();
+  // Mid-session: a page holding v1's manifest when the server switches to v2.
+  use('v1');
+  const p3 = await load(b, query({ ...r, view: g.midView, route: null }), {});
+  await p3.ev('__map.storeIdle()');
+  use('v2');
+  for (const v of g.panTo) {
+    await p3.ev(`__map.setView(${v.join(',')})`);
+    await p3.ev('__map.settled(5000)');
+  }
+  await sleep(500);
+  await p3.ev('__map.storeIdle()');
+  const staleMap = (await p3.ev('__map.store()')).stale;
+  // A route on that page (strict mode) needs cells not fetched yet: their bytes are v2's,
+  // the page's manifest v1's, so they are refused too (never loaded in the runtime).
+  const f3 = await p3.ev(`(() => { const a = __map.project(${g.midRoute[0].join(',')}), b = __map.project(${g.midRoute[1].join(',')}); return [__map.screenToFrame(a[0], a[1]), __map.screenToFrame(b[0], b[1])]; })()`);
+  await p3.ev(`__map.clearRouteLog(); __map.setRoute(${f3[0].join(',')}, ${f3[1].join(',')}) || 0`);
+  await routeDone(p3, 1, 20000);
+  await sleep(500);
+  const r3 = (await routeLog(p3)).slice(-1)[0];
+  await p3.ev('__map.storeIdle()');
+  const s3 = await p3.ev('__map.store(true)');
+  const st3 = s3; // the worker counts the refusals (every fetch goes through it)
+  const staleCells = s3.stale - staleMap;
+  if (!(staleCells > 0)) fail(`c: mid-session route: no routing chunk refused (the test did not exercise it)`);
+  // Whatever route comes out (none, or one within the cells loaded before the switch),
+  // it is the native graph's or none: compare with native when there is one.
+  let r3text = 'none';
+  if (r3 && r3[7] === 0 && g.native) {
+    const d = differences(r3, native(g.native, [r3])[0]);
+    r3text = `${routeText(r3)}, = native: ${d.length === 0}`;
+  } else if (r3) r3text = routeText(r3);
+  const bad = s3.keys.filter((k) => !all1.has(k) && !all2.has(k));
+  if (!(st3.stale > 0)) fail(`c: mid-session switch: no chunk refused (stale ${st3.stale}); the test did not exercise it`);
+  if (bad.length) fail(`c: ${bad.length} stored files are in neither version`);
+  const err3 = (await realErrors(p3, false)).filter((e) => !/differ from the manifest|differs from the manifest|was rebuilt|routing: fetching routing data/.test(e));
+  if (err3.length) fail(`c: mid-session errors ${JSON.stringify(err3).slice(0, 300)}`);
+  note(`mid-session switch (page on v1, server on v2, then panning): ${st3.stale} chunks refused (bytes not those of the page's manifest), never drawn nor stored; ` +
+    `stored files all of v1 or v2: ${bad.length === 0}; then a route needing new cells: ${staleCells} routing chunks refused, route ${r3text}`);
+  await p3.detach();
+  // Everything stored still hashes to its key.
+  use('v2');
+  const p4 = await load(b, query(r, '&storeverify=1'), { route: true });
+  const s4 = await p4.ev('__map.store()');
+  if (s4.corrupt) fail(`c: ${s4.corrupt} stored files do not hash to their key`);
+  note(`reload on v2, every read hashed (storeverify=1): ${s4.hits} reads, ${s4.corrupt} damaged; route ${routeText(p4.route)}`);
+  await p4.detach();
+  await close(b);
+  await stopServer();
+  rmSync(profile, { recursive: true, force: true });
+}
+
+// d: a small cap.
+async function smallCap() {
+  const r = plan.cap;
+  const profile = join(plan.work, 'profile-cap');
+  rmSync(profile, { recursive: true, force: true });
+  await startServer();
+  const b = await launch(profile);
+  report.push(`small cap (${r.capMb} MB, ${r.name}):`);
+  const extra = `&storecap=${r.capMb}`;
+  const ref = await load(b, query(r, '&store=0'), { route: true });
+  const refPixels = await canvas(ref);
+  await ref.detach();
+  const p = await load(b, query(r, extra), { route: true });
+  // The first route, set again as the test will set it after eviction (clear, then both
+  // points): its strict-mode cells (around the snapped endpoints) all loaded now; the
+  // route given in the URL may have loaded fewer (cells fetched as the route needs them).
+  const setRoute1 = async () => {
+    const f = await p.ev(`(() => { const a = __map.project(${r.route[0].join(',')}), b = __map.project(${r.route[1].join(',')}); return [__map.screenToFrame(a[0], a[1]), __map.screenToFrame(b[0], b[1])]; })()`);
+    await p.ev(`__map.clearRoute(); __map.clearRouteLog(); __map.setRoute(${f[0].join(',')}, ${f[1].join(',')}) || 0`);
+    await routeDone(p, 1);
+    return (await routeLog(p)).slice(-1)[0];
+  };
+  await setRoute1();
+  for (const v of r.path) {
+    await p.ev(`__map.setView(${v.join(',')})`);
+    await p.ev('__map.settled(60000)');
+  }
+  // A second route elsewhere (more routing chunks).
+  if (r.route2) {
+    const xy = await p.ev(`[__map.project(${r.route2[0].join(',')}), __map.project(${r.route2[1].join(',')})]`);
+    const f = await p.ev(`[__map.screenToFrame(${xy[0].join(',')}), __map.screenToFrame(${xy[1].join(',')})]`);
+    await p.ev(`__map.clearRouteLog(); __map.setRoute(${f[0].join(',')}, ${f[1].join(',')}) || 0`);
+    await routeDone(p, 1);
+  }
+  await p.ev('__map.storeIdle()');
+  const s = await p.ev('__map.store()');
+  if (!(s.evictions > 0)) fail(`d: no eviction under a ${r.capMb} MB cap (${MB(s.bytes)} stored)`);
+  if (s.bytes > r.capMb * 1048576) fail(`d: ${MB(s.bytes)} stored, over the cap`);
+  note(`after ${r.path.length} views and a route: ${s.evictions} files evicted (${MB(s.evictedBytes)}), ${s.entries} files, ${MB(s.bytes)} stored (cap ${r.capMb} MB)`);
+  // The first route again on the same page: its routing chunks were evicted from the
+  // store, but the runtime holds its own copies (why eviction needs no rt_cells_unload):
+  // the same route, no routing request.
+  {
+    const before = (await p.ev('__map.routeState()')).cells;
+    const m0 = logLines().length;
+    // Cleared first: setRoute moves one point then the other, and the route between the
+    // new origin and the old destination would fetch cells of its own.
+    const e = await setRoute1();
+    const rr = rangeRequests(requestsSince(m0), '.rchunks').length;
+    // The query points went through the screen: compare the route, not the query.
+    const same = e && ['route', 'cost', 'length_dm', 'points', 'arcs'].every((n) => e[5 + FIELDS.indexOf(n)] === ref.route[5 + FIELDS.indexOf(n)]);
+    if (!same) fail(`d: the first route again on the same page: ${routeText(e)} != ${routeText(ref.route)}`);
+    if (rr) {
+      const after = (await p.ev('__map.routeState()')).cells;
+      fail(`d: the first route again on the same page made ${rr} routing requests: ${JSON.stringify(rangeRequests(requestsSince(m0), '.rchunks').map((x) => x.range))}; ` +
+        `cells before ${JSON.stringify(before)}, after ${JSON.stringify(after)}`);
+    }
+    note(`the first route again on the same page, its cells evicted from the store: same route ${same}, ${rr} routing range requests (the runtime keeps its copies)`);
+  }
+  // Back to the first view and route, on a new page.
+  await p.ev(`__map.setView(${r.view.join(',')})`);
+  await p.ev('__map.settled(60000)');
+  await p.detach();
+  const mark = logLines().length;
+  const again = await load(b, query(r, extra), { route: true });
+  const req = requestsSince(mark);
+  const d = pixelDiff(await canvas(again), refPixels);
+  if (!again.settled) fail('d: first view not settled after eviction');
+  if (d.differ) fail(`d: first view after eviction differs from the reference: ${d.differ} pixels`);
+  if (!sameRoute(again.route, ref.route)) fail(`d: route after eviction ${routeText(again.route)} != ${routeText(ref.route)}`);
+  const err = await realErrors(again, false);
+  if (err.length) fail(`d: errors ${JSON.stringify(err).slice(0, 300)}`);
+  const s2 = await again.ev('__map.store()');
+  note(`reload of the first view and route: pixels = reference: ${d.differ === 0}; route = reference: ${sameRoute(again.route, ref.route)} (${routeText(again.route)}); ` +
+    `${rangeRequests(req, '.chunks').length} map and ${rangeRequests(req, '.rchunks').length} routing range requests (refetched what was evicted); ` +
+    `store ${MB(s2.bytes)}, ${s2.evictions} evictions in this page`);
+  await again.detach();
+  await close(b);
+  await stopServer();
+  rmSync(profile, { recursive: true, force: true });
+}
+
+// Routes between pairs of [lon, lat] on a new page, cycling through the profiles: the
+// route log entries, the routes not computed, the errors (offline noise apart).
+async function routesOn(b, query, pairs) {
+  const pr = await load(b, query, {});
+  await routeDone(pr, 0);
+  const nprof = await pr.ev("document.getElementById('profile').options.length");
+  const entries = [];
+  let missing = 0;
+  for (let i = 0; i < pairs.length; i++) {
+    const [a, c] = pairs[i];
+    const fa = await pr.ev(`(() => { const p = __map.project(${a[0]}, ${a[1]}), q = __map.project(${c[0]}, ${c[1]}); return [__map.screenToFrame(p[0], p[1]), __map.screenToFrame(q[0], q[1])]; })()`);
+    await pr.ev(`(() => { const sel = document.getElementById('profile'); if (sel.value !== '${i % nprof}') { sel.value = '${i % nprof}'; sel.dispatchEvent(new Event('change')); } __map.clearRouteLog(); __map.setRoute(${fa[0].join(',')}, ${fa[1].join(',')}); return 0; })()`);
+    await routeDone(pr, 1, 30000);
+    const lg = await routeLog(pr);
+    if (!lg.length) { missing++; entries.push(null); continue; }
+    entries.push(lg[lg.length - 1]);
+  }
+  const errors = await realErrors(pr, true);
+  await pr.detach();
+  return { entries: entries.filter((e) => e), missing, errors };
+}
+
+// f: region download, then offline.
+async function region() {
+  const r = plan.region;
+  const profile = join(plan.work, 'profile-region');
+  rmSync(profile, { recursive: true, force: true });
+  await startServer();
+  let b = await launch(profile);
+  report.push(`region download (${r.name}, view ${r.view.join(',')}):`);
+  const q = `map=${r.map}&routing=${r.routing}&view=${r.view.join(',')}`;
+  const p = await load(b, q, {});
+  await routeDone(p, 0);
+  const plan0 = await p.ev('__map.regionPlan()');
+  const mark = logLines().length;
+  const t0 = Date.now();
+  // Through the panel, as a user: the size first, then the download and its progress.
+  const panel = "document.getElementById('offline')";
+  await p.ev(`${panel}.querySelectorAll('button')[0].click()`);
+  const sizeText = await p.ev(`${panel}.querySelector('span').textContent`);
+  await p.ev(`${panel}.querySelectorAll('button')[1].click()`);
+  const progress = [];
+  let last = '';
+  while (Date.now() - t0 < 300000) {
+    last = await p.ev(`${panel}.querySelector('span').textContent`);
+    if (/^downloading/.test(last) && progress[progress.length - 1] !== last) progress.push(last);
+    if (/^kept for offline use|^download failed/.test(last)) break;
+    await sleep(20);
+  }
+  const req = requestsSince(mark);
+  if (!/^kept for offline use/.test(last)) fail(`f: download failed: ${last}`);
+  if (!/MB to download/.test(sizeText)) fail(`f: no size shown before the download: ${sizeText}`);
+  if (!progress.length) fail('f: no progress shown during the download');
+  note(`panel: before "${sizeText}"; during ${progress.length} distinct progress texts (${progress.slice(0, 2).concat(progress.slice(-1)).map((x) => `"${x}"`).join(', ')}...); after "${last}"`);
+  await p.ev('__map.storeIdle()');
+  const regions = await p.ev('__map.regions()');
+  note(`plan: ${plan0.mapChunks} map + ${plan0.routingChunks} routing chunks, ${MB(plan0.bytes)} (${MB(plan0.missingBytes)} not stored); ` +
+    `downloaded in ${Date.now() - t0} ms, ${req.length} requests, ${MB(req.reduce((a, x) => a + Math.max(0, x.bytes), 0))}; regions: ${JSON.stringify(regions.map((x) => [x.name, x.keys, MB(x.bytes)]))}`);
+  await p.detach();
+  const box = plan0.box;
+  let seed = 12345;
+  const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+  const pt = () => [box[0] + (0.1 + 0.8 * rnd()) * (box[2] - box[0]), box[1] + (0.1 + 0.8 * rnd()) * (box[3] - box[1])];
+  const pairs = Array.from({ length: r.pairs }, () => [pt(), pt()]);
+  const onlineStrict = await routesOn(b, `map=${r.map}&routing=${r.routing}&view=${r.view.join(',')}&store=0`, pairs);
+  await close(b);
+  await stopServer();
+  b = await launch(profile);
+  // Views inside the region, offline.
+  for (const v of r.views) {
+    const pv = await load(b, `map=${r.map}&routing=${r.routing}&view=${v.join(',')}`, {});
+    const st = pv.stats;
+    const err = await realErrors(pv, true);
+    if (pv.state !== 'ready' || !pv.settled || !st.complete) fail(`f: offline view ${v}: ${pv.state}, settled ${pv.settled}, complete ${st.complete}`);
+    if (err.length) fail(`f: offline view ${v}: errors ${JSON.stringify(err).slice(0, 300)}`);
+    // Pan around inside the region.
+    let panned = 0;
+    const [nw, se] = await pv.ev('[__map.unproject(0, 0), __map.unproject(800, 600)]');
+    const hw = (se[0] - nw[0]) / 2, hh = Math.abs(nw[1] - se[1]) / 2;
+    for (const [dx, dy] of [[-0.3, 0], [0.3, 0.2], [0, -0.3]]) {
+      const c = await pv.ev(`__map.unproject(${400 + dx * 800}, ${300 + dy * 600})`);
+      // Only views wholly inside the region.
+      if (c[0] - hw < box[0] || c[0] + hw > box[2] || c[1] - hh < box[1] || c[1] + hh > box[3]) continue;
+      await pv.ev(`__map.setView(${c[0]}, ${c[1]}, ${v[2]})`);
+      const ok = await pv.ev('__map.settled(20000)');
+      const s2 = await pv.ev('__map.stats()');
+      if (!ok || !s2.complete) fail(`f: offline pan to ${c} (z ${v[2]}) not complete`);
+      panned++;
+    }
+    note(`offline view ${v.join(',')}: settled ${pv.settled}, tier ${st.tier} complete ${st.complete}, ${st.drawnChunks} chunks drawn; ${panned} pans inside the region settled`);
+    await pv.detach();
+  }
+  // Routes inside the region, offline (pairs drawn before going offline): hybrid mode
+  // against the native full graph; strict mode (routes kept in the cells loaded around
+  // the endpoints, so not always the full graph's, by design) against the same pairs in
+  // strict mode online.
+  for (const mode of ['hybrid', 'strict']) {
+    const o = await routesOn(b, `map=${r.map}&routing=${r.routing}&view=${r.view.join(',')}` + (mode === 'hybrid' ? '&routemode=hybrid' : ''), pairs);
+    const ref = native(r.native, o.entries);
+    let equal = 0, unequal = 0;
+    o.entries.forEach((e, i) => {
+      const d = differences(e, ref[i]);
+      if (!d.length) equal++;
+      else { unequal++; if (mode === 'hybrid' && unequal <= 3) fail(`f: offline ${mode} route ${i} differs from native: ${d.join(', ')}`); }
+    });
+    if (o.errors.length) fail(`f: ${mode} routes: errors ${JSON.stringify(o.errors).slice(0, 300)}`);
+    let vsOnline = '';
+    if (mode === 'strict') {
+      const same = o.entries.filter((e, i) => sameRoute(e, onlineStrict.entries[i])).length;
+      if (same !== o.entries.length || o.entries.length !== onlineStrict.entries.length)
+        fail(`f: offline strict routes differ from online strict: ${same} of ${o.entries.length} equal`);
+      vsOnline = `; = the same pairs in strict mode online: ${same} of ${o.entries.length}`;
+    }
+    if (o.missing) fail(`f: ${mode}: ${o.missing} routes not computed`);
+    note(`offline routes (${mode}), ${pairs.length} random pairs inside the region: ${equal} = native full graph, ${unequal} differ, ${o.missing} not computed${vsOnline}`);
+  }
+  await close(b);
+  rmSync(profile, { recursive: true, force: true });
+}
+
+// The frame-time effect of the store: the same cold benchmark path with the chunks from
+// the network (store=0) and from a warm store.
+async function benchStore() {
+  for (const r of plan.bench) {
+    const profile = join(plan.work, 'profile-bench');
+    rmSync(profile, { recursive: true, force: true });
+    await startServer();
+    const b = await launch(profile);
+    report.push(`benchmark ${r.path} (cold mode: the GPU cache emptied, chunks loaded during the run), ${plan.gl}:`);
+    const run = async (extra, what, fromStore) => {
+      const mark = logLines().length;
+      const p = await load(b, `map=${r.map}&routing=0${extra}`, {});
+      const res = await p.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`);
+      const st = await p.ev('__map.stats()');
+      const ranges = rangeRequests(requestsSince(mark), '.chunks').length;
+      // The warm rounds must read everything from the store, or they compare nothing.
+      if (fromStore && ranges) fail(`bench ${r.path}: ${ranges} range requests in a warm-store round`);
+      if (!fromStore && !ranges) fail(`bench ${r.path}: no range request in a network round`);
+      note(`${what}: frame p50 ${res.frameMs.p50.toFixed(1)} p95 ${res.frameMs.p95.toFixed(1)} max ${res.frameMs.max.toFixed(1)} ms, dropped ${res.dropped}, ` +
+        `CPU/frame p95 ${res.cpuMs.p95.toFixed(2)} ms, settled ${res.settleMs.toFixed(0)} ms after the path, ${MB(res.fetchedBytes)} loaded, ` +
+        `${st.uploads} chunks, read+upload ${(st.uploadMs / Math.max(1, st.uploads)).toFixed(2)} ms/chunk; ${ranges} range requests`);
+      await p.detach();
+      return res;
+    };
+    // Fill the store, then measure: network, store, network, store...
+    const warm = await load(b, `map=${r.map}&routing=0`, {});
+    await warm.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`);
+    await warm.ev('__map.storeIdle()');
+    await warm.detach();
+    for (let i = 0; i < r.rounds; i++) {
+      await run('&store=0', `network (store=0), round ${i + 1}`, false);
+      await run('', `warm store, round ${i + 1}`, true);
+    }
+    await close(b);
+    await stopServer();
+    rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+// ---- Main ----
+
+if (!candidates(plan).length) { console.log('SKIP: no browser'); process.exit(2); }
+try {
+  for (const r of plan.regions) if (plan.checks.includes('a')) if ((await warmAndOffline(r)) === 'nobrowser') { console.log('SKIP: no browser'); process.exit(2); }
+  if (plan.checks.includes('b') && plan.regions.length) await swControl(plan.regions[0]);
+  if (plan.checks.includes('c') && plan.regen) await regenerated();
+  if (plan.checks.includes('d') && plan.cap) await smallCap();
+  if (plan.checks.includes('f') && plan.region) await region();
+  if (plan.checks.includes('bench') && plan.bench) await benchStore();
+} catch (e) {
+  fail(`exception: ${e.stack || e}`);
+} finally {
+  if (server) server.kill('SIGKILL');
+}
+console.log(report.join('\n'));
+console.log(failures.length ? `FAILED: ${failures.length} problems` : 'ok');
+process.exit(failures.length ? 1 : 0);

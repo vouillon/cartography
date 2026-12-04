@@ -42,7 +42,9 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 3
+let version = 4
+let level b = b land 3
+let oneway b = b land 4 <> 0
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let hash_len = 16
 
@@ -83,7 +85,7 @@ let to_bytes t =
               let q = l.paint in
               [|
                 q.colour.r; q.colour.g; q.colour.b; q.colour.a; q.width.metres; q.width.min_px; q.width.max_px;
-                q.extra_px; q.min_zoom; 0.; 0.; 0.;
+                q.extra_px; q.min_zoom; q.fade_zoom; 0.; 0.;
               |])
             (Array.to_list p)))
   in
@@ -159,7 +161,7 @@ let check t =
       if l.bucket < 0 || l.bucket >= t.buckets then fail "layer %d: bucket %d" i l.bucket;
       if i > 0 && t.layers.(i - 1).z > l.z then fail "layer %d: z %d after %d (not sorted)" i l.z t.layers.(i - 1).z;
       match (l.kind, l.pass) with
-      | Triangles, Fill | Segments, (Outline | Casing | Inline) -> ()
+      | Triangles, Fill | Segments, (Outline | Casing | Inline | Arrows) -> ()
       | _ -> fail "layer %d: pass %s does not match its kind" i (Map_pack.pass_name l.pass))
     t.layers;
   let next = ref 0 in
@@ -207,7 +209,9 @@ let check_tree t =
 
 (* ---- Reading ---- *)
 
-let older = "a map built by an older osmq (no labels, or explicit, stencil or coded fills): rebuild it with osmq render-chunks"
+let older =
+  "a map built by an older osmq (no one-way arrows nor fades; or no labels, or explicit, stencil or coded fills): \
+   rebuild it with osmq render-chunks"
 
 let read src =
   let c = Container.read ~older ~magic ~version src in
@@ -223,7 +227,7 @@ let read src =
   let n = Array1.dim li / 8 in
   if Array1.dim li <> n * 8 || Array1.dim lf <> n * 12 then fail "layers and paints: sizes do not match";
   let kind = function 0 -> Map_pack.Triangles | 1 -> Segments | k -> fail "layer kind %d" k in
-  let pass = function 0 -> Map_pack.Fill | 1 -> Outline | 2 -> Casing | 3 -> Inline | p -> fail "layer pass %d" p in
+  let pass = function 0 -> Map_pack.Fill | 1 -> Outline | 2 -> Casing | 3 -> Inline | 4 -> Arrows | p -> fail "layer pass %d" p in
   let layers =
     Array.init n (fun i ->
         let int j = Int32.to_int li.{(i * 8) + j} and fl j = lf.{(i * 12) + j} in
@@ -239,6 +243,7 @@ let read src =
               width = { metres = fl 4; min_px = fl 5; max_px = fl 6 };
               extra_px = fl 7;
               min_zoom = fl 8;
+              fade_zoom = fl 9;
             };
         })
   in

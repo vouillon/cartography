@@ -59,3 +59,10 @@
  (name test_labels)
  (modules test_labels)
  (libraries osm_render map_format))
+
+; M9: the bytes name:xx would add to the labels of a map:
+;   name_sizes DB
+(executable
+ (name name_sizes)
+ (modules name_sizes)
+ (libraries engine osm_geometry osm_render))

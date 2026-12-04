@@ -76,23 +76,141 @@ let finish q =
        ]
   |> Q.bind Label.def
 
-(* Place nodes with a name. *)
+(* ---- Density of places: isolation zooms ---- *)
+
+let isolation_px = 110.
+
+(* Mercator metres per pixel at zoom 0. *)
+let pixel0 = 2. *. Float.pi *. Mercator.radius /. 256.
+
+type place_input = {
+  id : int;
+  priority : int;
+  floor : float;
+  latest : float;
+  until : float;  (** max_zoom *)
+  x : float;
+  y : float;  (** Mercator metres. *)
+}
+
+let isolate (ps : place_input array) =
+  let n = Array.length ps in
+  let order = Array.init n Fun.id in
+  Array.sort (fun i j -> compare (ps.(j).priority, ps.(i).id) (ps.(i).priority, ps.(j).id)) order;
+  let zoom = Array.make n nan in
+  (* A grid of the places done (higher priority), cells of [isolation_px] pixels at zoom
+     9 (31 km at the equator); a place searches the cells within its radius. *)
+  let cell = isolation_px *. pixel0 /. (2. ** 9.) in
+  let grid : (int * int, int list) Hashtbl.t = Hashtbl.create (max 16 n) in
+  let key x y = (int_of_float (Float.floor (x /. cell)), int_of_float (Float.floor (y /. cell))) in
+  Array.iter
+    (fun i ->
+      let p = ps.(i) in
+      let z =
+        if p.floor >= p.latest then p.latest
+        else begin
+          let radius = isolation_px *. pixel0 /. (2. ** p.floor) in
+          let k = int_of_float (Float.ceil (radius /. cell)) in
+          let cx, cy = key p.x p.y in
+          let z = ref p.floor in
+          for a = cx - k to cx + k do
+            for b = cy - k to cy + k do
+              match Hashtbl.find_opt grid (a, b) with
+              | None -> ()
+              | Some l ->
+                  List.iter
+                    (fun j ->
+                      let h = ps.(j) in
+                      let d = Float.hypot (h.x -. p.x) (h.y -. p.y) in
+                      (* [h] is within [isolation_px] of [p] at zooms below [sep]; the two
+                         conflict while [h] is shown there. *)
+                      let sep = if d > 0. then Float.log2 (isolation_px *. pixel0 /. d) else infinity in
+                      let until = Float.min sep h.until in
+                      if zoom.(j) < until && until > !z then z := until)
+                    l
+            done
+          done;
+          Float.min p.latest (Float.ceil (!z *. 20.) /. 20.)
+        end
+      in
+      zoom.(i) <- z;
+      let k = key p.x p.y in
+      Hashtbl.replace grid k (i :: Option.value (Hashtbl.find_opt grid k) ~default:[]))
+    order;
+  zoom
+
+module Isolation = struct
+  let def = Table.define "render_place_isolation"
+  let ids = Table.list def Type.int "iso_ids"
+  let zooms = Table.list def Type.float "iso_zooms"
+end
+
+(* Place nodes with a name, each from its isolation zoom: the label rows (a row
+   function), the floor of their zoom (from the tags, still in the rows), then one
+   aggregate over every place ({!isolate}: it needs the neighbours of each, and the
+   places are few next to the other features: 1,500 in Luxembourg; not bounded for a
+   planet run, like the coastline's), joined back by id. *)
 let places (t : Build.tables) =
   let module Pt = F.Points in
-  Q.scan t.points
-  |> Q.flat_map "place_label" Label.def [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun r out ->
-      let tags = Rules.zip (Row.get r Pt.tag_keys) (Row.get r Pt.tag_values) in
-      match Label_style.place_class tags with
-      | None -> ()
-      | Some cls -> (
-          match Label_style.text ~cls tags with
-          | None -> ()
-          | Some text ->
-              let c = Label_style.classes.(cls) in
-              emit out ~cls ~priority:(Label_style.place_priority ~cls tags)
-                ~min_zoom:(Label_style.place_min_zoom ~cls tags) ~max_zoom:c.max_zoom ~text ~osm_type:0
-                ~osm_id:(Row.get r Pt.osm_id) ~lons:[| Row.get r Pt.lon |] ~lats:[| Row.get r Pt.lat |]))
-  |> finish
+  let floor = col ~ty:Type.float "floor_zoom" in
+  let rows =
+    Q.scan t.points
+    |> Q.flat_map "place_label" Label.def [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun r out ->
+        let tags = Rules.zip (Row.get r Pt.tag_keys) (Row.get r Pt.tag_values) in
+        match Label_style.place_class tags with
+        | None -> ()
+        | Some cls -> (
+            match Label_style.text ~cls tags with
+            | None -> ()
+            | Some text ->
+                let c = Label_style.classes.(cls) in
+                emit out ~cls ~priority:(Label_style.place_priority ~cls tags)
+                  ~min_zoom:(Label_style.place_min_zoom ~cls tags) ~max_zoom:c.max_zoom ~text ~osm_type:0
+                  ~osm_id:(Row.get r Pt.osm_id) ~lons:[| Row.get r Pt.lon |] ~lats:[| Row.get r Pt.lat |]))
+    |> Q.with_column "floor_zoom"
+         (E.func2 "place_floor" Type.(list string) Type.(list string) Type.float
+            (fun k v ->
+              let tags = Rules.zip k v in
+              match Label_style.place_class tags with Some cls -> Label_style.place_floor_zoom ~cls tags | None -> 0.)
+            Pt.tag_keys Pt.tag_values)
+  in
+  let udf =
+    Agg.udf_record "place_isolation" Isolation.def
+      [ Label.osm_id; Label.priority; floor; Label.min_zoom; Label.max_zoom; Label.lons; Label.lats ] (fun g o ->
+        let c x = Group.column g x in
+        let ids = c Label.osm_id and pr = c Label.priority and fl = c floor and mz = c Label.min_zoom in
+        let xz = c Label.max_zoom and lons = c Label.lons and lats = c Label.lats in
+        let ps =
+          Array.init (Group.length g) (fun i ->
+              {
+                id = Slice.get ids i;
+                priority = Slice.get pr i;
+                floor = Slice.get fl i;
+                latest = Slice.get mz i;
+                until = Slice.get xz i;
+                x = float (List.hd (Slice.get lons i)) *. unit_m;
+                y = Mercator.y_of_lat (deg (List.hd (Slice.get lats i)));
+              })
+        in
+        let z = isolate ps in
+        Record.set o Isolation.ids (Array.to_list (Array.map (fun p -> p.id) ps));
+        Record.set o Isolation.zooms (Array.to_list z))
+  in
+  let iso_id = col ~ty:Type.int "iso_id" and iso_zoom = col ~ty:Type.float "iso_zoom" in
+  let zooms =
+    rows
+    |> Q.group_by [] [ udf ]
+    |> Q.unnest [ Isolation.ids; Isolation.zooms ]
+    |> Q.select [ col ~ty:Type.int "iso_ids" |> as_ "iso_id"; col ~ty:Type.float "iso_zooms" |> as_ "iso_zoom" ]
+  in
+  rows
+  |> Q.left_join ~on:[ (Label.osm_id, iso_id) ] zooms
+  |> Q.select
+       [
+         Label.cls; Label.priority; E.coalesce iso_zoom Label.min_zoom |> as_ "min_zoom"; Label.max_zoom; Label.text;
+         Label.osm_type; Label.osm_id; Label.lons; Label.lats; Label.hilbert;
+       ]
+  |> Q.bind Label.def
 
 (* The anchor of an area: the pole of inaccessibility of its largest polygon (by the area
    of the outer ring), on projected coordinates; and the area of the whole, square
@@ -409,6 +527,21 @@ let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
         let piece_m = 1024. *. pixel_m tr.detail_zoom in
         let n = max 1 (int_of_float (Float.ceil (len_m /. piece_m))) in
         cut px py n |> List.map (fun (xs, ys) -> (xs, Array.map unproj_y ys))
+
+(* The reach of a label beyond its points, Mercator metres on each axis: half its text
+   (a guess from its length, wider than the canvas's measure for Latin text) and its
+   halo and padding, at the most zoomed-out zoom the tier draws it at. A label chunk's
+   box in the manifest is grown by the reach of its labels, so that a client fetching
+   the label chunks that meet its view gets the labels whose text reaches into it. *)
+let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
+  let c = Label_style.classes.(cls) in
+  let s = c.style in
+  let z = Float.max min_zoom (tr.min_zoom -. margin) in
+  let p = pixel_m (Float.max 0. z) in
+  let h = (s.size_px *. 0.75) +. s.halo_px +. s.padding_px +. 1. in
+  match s.placement with
+  | Point -> ((((0.62 *. s.size_px *. float (utf8_length text)) /. 2.) +. s.halo_px +. s.padding_px +. 2.) *. p, h *. p)
+  | Line -> (h *. p, h *. p)
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 

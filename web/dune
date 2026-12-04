@@ -22,6 +22,10 @@
  (alias site)
  (deps
   index.html
+  ; M8: the service worker of the app shell, the offline store's worker
+  sw.js
+  store_worker.js
+  store_hash.js
   main.bc.js
   main.bc.wasm.js
   (glob_files_rec main.bc.wasm.assets/**)

@@ -12,7 +12,12 @@
     - Fills: vertex pulling: [drawElements] with no attribute, so [gl_VertexID] is the
       index, and the vertex shader reads the point from the texture. (M6c measured
       stencil-then-cover against these triangles on a phone and removed it.)
-    - Road strokes of bridges (bucket above 0) end square ({!Line_program.draw}).
+    - Road strokes of bridges (a bucket of level above 0) end square
+      ({!Line_program.draw}).
+    - One-way arrows (pass [Arrows], one-way buckets): {!Line_program.draw}
+      [~arrows], over the road's inline, about one per 90 CSS pixels of segment.
+    - A layer with a fade ({!Map_format.Map_pack.opacity}: buildings from zoom 14) is
+      drawn with its colour's alpha scaled: a uniform, no cost per feature.
     Each chunk's points are relative to its origin: the view centre is passed as
     [camera - origin], computed in float64. *)
 
@@ -54,10 +59,16 @@ val tier : chunk -> int
 val set_kinds : t -> Map_format.Map_pack.kind list -> unit
 (** Draws only the layers of these kinds (debugging; default: both). *)
 
+val set_casing : t -> bool -> unit
+(** [false]: road casings are not drawn (to measure their cost); default [true]. *)
+
 val set_layering : t -> bool -> unit
-(** [false]: the layering buckets are ignored, every layer drawn at its style [z]
-    (the M6a order); default [true]. *)
+(** [false]: the layering buckets are ignored, every layer drawn at its style [z],
+    and no one-way arrows (M6a's drawing, which the equivalence test of
+    [web/test/chunks.sh] compares with a pack); default [true]. *)
 
 val draw : ?labels:(unit -> int) -> t -> Camera.t -> chunk list list -> Renderer.stats
 (** Clears, then draws each list of chunks in turn (all its layers), then [labels] (which
-    gives its draw calls), then the overlays. *)
+    gives its draw calls), then the overlays. Consecutive line layers of a class and pass
+    with the same paint (a road's one-way and two-way buckets) are drawn chunk by chunk,
+    in one call where the chunk's groups are adjacent. *)

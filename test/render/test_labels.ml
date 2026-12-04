@@ -322,10 +322,192 @@ let test_style () =
      && List.length (List.sort_uniq compare (Array.to_list (Array.map (fun (s : Map_labels.style) -> s.name) s))) = Array.length s)
     ""
 
+(* Density: isolation zooms of places. *)
+let test_isolation () =
+  let open Osm_render in
+  let p ?(priority = 100) ?(floor = 9.) ?(latest = 12.) ?(until = infinity) id x y =
+    { Labels.id; priority; floor; latest; until; x; y }
+  in
+  (* Metres per pixel at zoom 0 and the distance of [isolation_px] at a zoom. *)
+  let px0 = 2. *. Float.pi *. Mercator.radius /. 256. in
+  let at z = Labels.isolation_px *. px0 /. (2. ** z) in
+  let towns = [ p ~priority:500 ~floor:7. ~latest:9. 1 0. 0. ] in
+  (* A village alone (100 km away): its floor. A village next to the town, at the distance
+     of isolation_px at zoom 10.5: from 10.5. A village on the town: its latest zoom. A
+     second village near the first (lower priority): after it. *)
+  let ps =
+    Array.of_list
+      (towns
+      @ [
+          p ~priority:200 2 100_000. 0.; p ~priority:200 3 (at 10.5) 0.; p ~priority:200 4 0. 1.;
+          p ~priority:150 5 (at 10.5 +. (at 11.2 *. 0.99)) 0.;
+        ])
+  in
+  let z = Labels.isolate ps in
+  let ok = z.(0) = 7. && z.(1) = 9. && z.(2) = 10.5 && z.(3) = 12. && z.(4) > 11.2 && z.(4) <= 11.25 in
+  check "isolation: floor when alone, from the zoom of separation near a place shown, latest at most" ok
+    (String.concat " " (Array.to_list (Array.map string_of_float z)));
+  (* A neighbour of higher priority shown only from zoom 11 does not hold back a place
+     separated from it by zoom 10. *)
+  let late = Labels.isolate [| p ~priority:500 ~floor:11. ~latest:11. 1 0. 0.; p 2 (at 10.) 0. |] in
+  check "isolation: a neighbour shown later does not count" (late.(1) = 9.) (string_of_float late.(1));
+  (* A neighbour gone (max_zoom 10) holds a place back until then only. *)
+  let gone = Labels.isolate [| p ~priority:500 ~floor:7. ~latest:7. ~until:10. 1 0. 0.; p 2 (at 11.) 0. |] in
+  check "isolation: a neighbour hidden from its max_zoom holds back until then" (gone.(1) = 10.) (string_of_float gone.(1));
+  (* Independent of the order of the input. *)
+  let rnd = Random.State.make [| 3 |] in
+  let many =
+    Array.init 300 (fun i ->
+        p ~priority:(Random.State.int rnd 5) ~floor:9. ~latest:12. i (Random.State.float rnd 50_000.) (Random.State.float rnd 50_000.))
+  in
+  let base = Labels.isolate many in
+  let ok = ref true in
+  for _ = 1 to 10 do
+    let perm = Array.init 300 Fun.id in
+    Array.sort (fun _ _ -> Random.State.int rnd 3 - 1) perm;
+    let shuffled = Array.map (fun i -> many.(i)) perm in
+    let z = Labels.isolate shuffled in
+    Array.iteri (fun k i -> if z.(k) <> base.(i) then ok := false) perm
+  done;
+  check "isolation: independent of the order of the places" !ok ""
+
+
+(* ---- The placement chain (hysteresis) ---- *)
+
+let test_chain () =
+  let rnd = Random.State.make [| 11 |] in
+  let n = 600 in
+  (* Candidates over 2 km (frame metres), zoom ranges from 13 to 17. *)
+  let cands = random_cands rnd n in
+  let zooms =
+    Array.init n (fun _ ->
+        let lo = 13. +. (0.05 *. float (Random.State.int rnd 60)) in
+        (lo, if Random.State.int rnd 10 = 0 then lo +. 1.5 else infinity))
+  in
+  let base = 13. and top = 16 in
+  let all c = Option.get (P.advance c top ~continue:(fun () -> true)) in
+  let reference = P.chain ~base cands zooms in
+  ignore (all reference : P.placed array);
+  let steps c = List.init (top + 1) (fun k -> signature cands (Option.get (P.advance c k ~continue:(fun () -> false)))) in
+  let ref_steps = steps reference in
+  (* The work cut anywhere: [continue] false every [m] calls. *)
+  let cut m =
+    let c = P.chain ~base cands zooms and calls = ref 0 and stops = ref 0 in
+    let rec loop () =
+      match
+        P.advance c top ~continue:(fun () ->
+            incr calls;
+            if !calls mod m = 0 then (incr stops; false) else true)
+      with
+      | Some _ -> ()
+      | None -> loop ()
+    in
+    loop ();
+    (steps c, !stops)
+  in
+  List.iter
+    (fun m ->
+      let s, stops = cut m in
+      check (Printf.sprintf "chain: cut every %d checks (%d cuts), same steps" m stops) (s = ref_steps) "")
+    [ 1; 2; 7; 50 ];
+  (* Past its deadline, a call finishes at most one step (the slices stay short). *)
+  let c = P.chain ~base cands zooms and calls = ref 0 and bounded = ref true in
+  let rec loop () =
+    let before = P.computed c in
+    incr calls;
+    match P.advance c top ~continue:(fun () -> false) with
+    | Some _ -> ()
+    | None ->
+        if P.computed c > before + 1 then bounded := false;
+        loop ()
+  in
+  loop ();
+  check
+    (Printf.sprintf "chain: past the deadline, at most one step per call (%d calls for %d steps)" !calls (top + 1))
+    (!bounded && !calls > top) "";
+  (* Order of the candidates: a shuffled array gives the same labels at every step. *)
+  let ok = ref true in
+  for _ = 1 to 5 do
+    let perm = shuffle rnd (Array.init n Fun.id) in
+    let c = P.chain ~base (Array.map (fun i -> cands.(i)) perm) (Array.map (fun i -> zooms.(i)) perm) in
+    ignore (all c : P.placed array);
+    for k = 0 to top do
+      let s =
+        Array.to_list (Option.get (P.advance c k ~continue:(fun () -> false)))
+        |> List.map (fun (p : P.placed) -> { p with cand = perm.(p.cand) })
+        |> Array.of_list |> signature cands
+      in
+      if s <> List.nth ref_steps k then ok := false
+    done
+  done;
+  check "chain: independent of the order of the candidates (5 shuffles, 17 steps)" !ok "";
+  (* The zooms visited: asking step 9 first, then 3, then 16, gives the same steps. *)
+  let c = P.chain ~base cands zooms in
+  let visit k = signature cands (Option.get (P.advance c k ~continue:(fun () -> true))) in
+  check "chain: independent of the zooms visited before" (visit 9 = List.nth ref_steps 9 && visit 3 = List.nth ref_steps 3 && visit 16 = List.nth ref_steps 16) "";
+  (* Hysteresis: a point label placed at step k and eligible at k + 1 stays. *)
+  let kept = ref true and grew = ref 0 in
+  for k = 0 to top - 1 do
+    let ids p = Array.to_list p |> List.map (fun (q : P.placed) -> q.cand) in
+    let a = ids (Option.get (P.advance reference k ~continue:(fun () -> false)))
+    and b = ids (Option.get (P.advance reference (k + 1) ~continue:(fun () -> false))) in
+    if List.length b > List.length a then incr grew;
+    List.iter
+      (fun i ->
+        let _, hi = zooms.(i) in
+        if (not cands.(i).P.line) && hi > P.step_zoom ~base (k + 1) && not (List.mem i b) then kept := false)
+      a
+  done;
+  check (Printf.sprintf "chain: point labels never removed by zooming in (%d of %d steps add labels)" !grew top) !kept "";
+  (* Line labels: once per candidate when it does not repeat, and most of those kept
+     from a step to the next stay where they were (same arc length). *)
+  let once = ref true and kept_lines = ref 0 and moved_lines = ref 0 in
+  for k = 0 to top do
+    let p = Option.get (P.advance reference k ~continue:(fun () -> false)) in
+    let seen = Hashtbl.create 64 in
+    Array.iter
+      (fun (q : P.placed) ->
+        let c = cands.(q.cand) in
+        if c.P.line && c.repeat <= 0. && Hashtbl.mem seen q.cand then once := false;
+        Hashtbl.replace seen q.cand ())
+      p;
+    if k > 0 then begin
+      let prev = Option.get (P.advance reference (k - 1) ~continue:(fun () -> false)) in
+      Array.iter
+        (fun (q : P.placed) ->
+          if cands.(q.cand).P.line then
+            if Array.exists (fun (o : P.placed) -> o.cand = q.cand && Float.abs (o.s -. q.s) < 1e-6) p then incr kept_lines
+            else if Array.exists (fun (o : P.placed) -> o.cand = q.cand) p then incr moved_lines)
+        prev
+    end
+  done;
+  check
+    (Printf.sprintf "chain: line labels kept in place from step to step (%d kept, %d moved)" !kept_lines !moved_lines)
+    (!kept_lines > 10 * !moved_lines) "";
+  let lone = cand ~id:9000 ~line:true ~width:40. ~text:"lone" [ 0.; 400.; 800. ] [ 0.; 0.; 0. ] in
+  let lc = P.chain ~base:13. [| lone |] [| (13., infinity) |] in
+  let all_once = ref true in
+  for k = 0 to 12 do
+    if Array.length (Option.get (P.advance lc k ~continue:(fun () -> true))) > 1 then all_once := false
+  done;
+  check "chain: a line label without repeat placed once at every step" (!once && !all_once) "";
+  (* Step 0 is the plain placement of what is eligible at the base zoom. *)
+  let elig = List.filter (fun i -> fst zooms.(i) < base +. P.step && snd zooms.(i) > base) (List.init n Fun.id) in
+  let sub = Array.of_list (List.map (fun i -> cands.(i)) elig) in
+  let p0 = P.place ~ppu:(Mercator.pixels_per_unit ~zoom:base) sub in
+  let s0 =
+    Array.to_list p0 |> List.map (fun (p : P.placed) -> { p with cand = List.nth elig p.cand; boxes = [] }) |> Array.of_list
+    |> signature cands
+  in
+  check "chain: step 0 is the placement at the base zoom" (s0 = List.hd ref_steps) "";
+  check "chain: level" (P.level ~base 13. = 0 && P.level ~base 12.5 = 0 && P.level ~base 13.74 = 2 && P.level ~base 13.75 = 3) ""
+
 let () =
   test_placement ();
+  test_chain ();
   test_format ();
   test_style ();
+  test_isolation ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;
     exit 1

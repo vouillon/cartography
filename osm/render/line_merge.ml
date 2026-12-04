@@ -15,14 +15,16 @@ let score a b =
   let na = Float.hypot a.dx a.dy and nb = Float.hypot b.dx b.dy in
   if na = 0. || nb = 0. then 2. else ((a.dx *. b.dx) +. (a.dy *. b.dy)) /. (na *. nb)
 
-let pair ends =
+let pair ?(directed = false) ends =
   let ends = Array.copy ends in
   Array.sort compare_end ends;
   let n = Array.length ends in
   let candidates = ref [] in
   for i = 0 to n - 1 do
     for j = i + 1 to n - 1 do
-      if ends.(i).way <> ends.(j).way then
+      (* Directed (one-way) lines join head to tail only: the last node of one, the first
+         of the other. *)
+      if ends.(i).way <> ends.(j).way && ((not directed) || ends.(i).last <> ends.(j).last) then
         let s = if n = 2 then 0. else score ends.(i) ends.(j) in
         let s = if Float.is_nan s then 2. else s in
         candidates := (s, i, j) :: !candidates
@@ -50,7 +52,7 @@ let code way last = (2 * way) + Bool.to_int last
 let way_of e = e asr 1
 let is_last e = e land 1 = 1
 
-let chains_with_cycles links =
+let chains_with_cycles ?(directed = false) links =
   let partner = Hashtbl.create (2 * Array.length links + 1) in
   let link e f =
     match Hashtbl.find_opt partner e with
@@ -85,21 +87,23 @@ let chains_with_cycles links =
     let chain = List.fold_left (fun m (w, _) -> min m w) max_int members in
     List.iteri (fun seq (member, reversed) -> out := ({ member; chain; seq; reversed }, cycle) :: !out) members
   in
-  (* Open chains, from their terminal of smaller id; then cycles, from their smallest
-     way (unvisited ways are visited in increasing order). *)
+  (* Open chains, from their terminal of smaller id (directed: from the terminal whose
+     first node is free, the chain's start, so that no member is reversed); then
+     cycles, from their smallest way (unvisited ways are visited in increasing order). *)
   Array.iter
     (fun w ->
       if not (Hashtbl.mem visited w) then
         let first_free = not (Hashtbl.mem partner (code w false)) in
         let last_free = not (Hashtbl.mem partner (code w true)) in
-        if first_free then walk ~cycle:false w false else if last_free then walk ~cycle:false w true)
+        if first_free then walk ~cycle:false w false
+        else if last_free && not directed then walk ~cycle:false w true)
     ways;
   Array.iter (fun w -> if not (Hashtbl.mem visited w) then walk ~cycle:true w false) ways;
   let a = Array.of_list !out in
   Array.sort (fun (p, _) (q, _) -> compare p.member q.member) a;
   a
 
-let chains links = Array.map fst (chains_with_cycles links)
+let chains ?directed links = Array.map fst (chains_with_cycles ?directed links)
 
 let concat members =
   let xs = ref [] and ys = ref [] in
@@ -164,6 +168,17 @@ let state tags =
   let flag k = match List.assoc_opt k tags with Some v -> v <> "no" | None -> false in
   ((layer + 100) * 4) + (2 * Bool.to_int (flag "bridge")) + Bool.to_int (flag "tunnel")
 
+(* ---- Direction ---- *)
+
+let reverse_if_backward ~cls tags l = if Layering.oneway cls tags < 0 then List.rev l else l
+
+let oriented name cls (keys : string list E.t) values (l : int list E.t) =
+  E.func name Type.(list int)
+    [ (Type.int, cls); (Type.(list string), keys); (Type.(list string), values); (Type.(list int), l) ]
+    (fun c k v l -> reverse_if_backward ~cls:c (Rules.zip k v) l)
+
+let directed_bucket b = b land Layering.oneway_bit <> 0
+
 (* ---- The queries ---- *)
 
 module Line = struct
@@ -182,13 +197,21 @@ end
 let tags_func name f (keys : string list E.t) values =
   E.func2 name Type.(list string) Type.(list string) Type.int (fun k v -> f (Rules.zip k v)) keys values
 
-let classified (t : Build.tables) =
+(* The first (or last) node of a way in its direction of travel. *)
+let end_node name ~last cls (keys : string list E.t) values first_node last_node =
+  E.func (name ^ "_node") Type.int
+    [ (Type.int, cls); (Type.(list string), keys); (Type.(list string), values); (Type.int, first_node); (Type.int, last_node) ]
+    (fun c k v f l -> if (Layering.oneway c (Rules.zip k v) < 0) <> last then l else f)
+
+let classified ?(directed = true) (t : Build.tables) =
   let source (module M : F.LINES) table =
     let cls = col ~ty:Type.int "cls" in
     let bucket =
       E.func "bucket" Type.int
         [ (Type.int, cls); (Type.(list string), M.tag_keys); (Type.(list string), M.tag_values) ]
-        (fun c keys values -> Layering.bucket c (Rules.zip keys values))
+        (fun c keys values ->
+          let tags = Rules.zip keys values in
+          if directed then Layering.bucket c tags else Layering.level c tags)
     in
     Q.scan table
     |> Q.with_column "cls" (Build.style_class Line M.tag_keys M.tag_values)
@@ -199,10 +222,10 @@ let classified (t : Build.tables) =
            cls |> as_ "cls";
            bucket |> as_ "bucket";
            tags_func "state" state M.tag_keys M.tag_values |> as_ "state";
-           M.lons |> as_ "lons";
-           M.lats |> as_ "lats";
-           M.first_node |> as_ "first_node";
-           M.last_node |> as_ "last_node";
+           oriented "oriented_lons" cls M.tag_keys M.tag_values M.lons |> as_ "lons";
+           oriented "oriented_lats" cls M.tag_keys M.tag_values M.lats |> as_ "lats";
+           end_node "first" ~last:false cls M.tag_keys M.tag_values M.first_node M.last_node |> as_ "first_node";
+           end_node "last" ~last:true cls M.tag_keys M.tag_values M.first_node M.last_node |> as_ "last_node";
            M.complete |> as_ "complete";
          ]
   in
@@ -274,14 +297,15 @@ let ends lines =
 
 let links lines =
   let pair_udf =
-    Agg.udf_record "pair" Link.def [ End.code; End.dx; End.dy ] (fun g o ->
+    Agg.udf_record "pair" Link.def [ End.code; End.dx; End.dy; Line.bucket ] (fun g o ->
         let codes = Group.column g End.code and dx = Group.column g End.dx and dy = Group.column g End.dy in
+        let directed = Group.length g > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
         let ends =
           Array.init (Group.length g) (fun i ->
               let e = Slice.get codes i in
               { way = way_of e; last = is_last e; dx = Slice.get dx i; dy = Slice.get dy i })
         in
-        let pairs = if Array.length ends < 2 then [] else pair ends in
+        let pairs = if Array.length ends < 2 then [] else pair ~directed ends in
         Record.set o Link.a (List.map (fun (e, _) -> code e.way e.last) pairs);
         Record.set o Link.b (List.map (fun (_, f) -> code f.way f.last) pairs))
   in
@@ -292,14 +316,15 @@ let links lines =
 let places lines =
   let a = col ~ty:Type.int "a" and b = col ~ty:Type.int "b" in
   let chains_udf =
-    Agg.udf_record "chains" Chain.def [ a; b ] (fun g o ->
+    Agg.udf_record "chains" Chain.def [ a; b; Line.bucket ] (fun g o ->
+        let directed = Group.length g > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
         let a = Group.column g a and b = Group.column g b in
         let links =
           Array.init (Group.length g) (fun i ->
               let e = Slice.get a i and f = Slice.get b i in
               (way_of e, is_last e, way_of f, is_last f))
         in
-        let places = chains_with_cycles links |> Array.to_list in
+        let places = chains_with_cycles ~directed links |> Array.to_list in
         let set c f = Record.set o c (List.map f places) in
         set Chain.member (fun (p, _) -> p.member);
         set Chain.chain (fun (p, _) -> p.chain);
@@ -405,8 +430,10 @@ type stats = { lines : int; joined : int; chains : int; cycles : int; rows : int
 let chains_path = "render/line_chains"
 let lines_path = "render/lines"
 
-let materialize db tables =
-  let lines = classified tables in
+let materialize ?(directed = true) db tables =
+  let suffix = if directed then "" else "_undirected" in
+  let chains_path = chains_path ^ suffix and lines_path = lines_path ^ suffix in
+  let lines = classified ~directed tables in
   Db.materialize db chains_path (places lines |> Q.order_by [ Place.way ]);
   let places = Db.table db chains_path ~def:Place.def in
   Db.materialize db lines_path (joined lines places);

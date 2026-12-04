@@ -17,12 +17,16 @@
     colours, text over halo).
 
     {b Packing.} Shelves (rows of images of similar height), filled left to right. When
-    the atlas is full, {!get} gives [None]: the caller {!reset}s it and rasterises what
-    it draws again. The atlas is 2048 by 1024 device pixels (by 2048 above a device
-    pixel ratio of 1.5): 8 or 16 MB of GPU memory, and as much CPU memory for its copy
-    in a canvas (texts are drawn in place there, and the rows drawn are uploaded at
-    once by {!flush}: one upload per placement, not one per text). A change of device
-    pixel ratio resets it. *)
+    the atlas is full, the least recently used shelf of the image's height is emptied
+    and refilled (images of a shelf not used since the last {!begin_pass} only): the
+    caller marks what it needs by a pass. When no shelf can be emptied, {!get} gives
+    [None]: the caller {!reset}s the atlas and rasterises what it draws again (before
+    the eviction, M9's second round, every full atlas was reset). The atlas is 2048 by
+    1024 device pixels (by 2048 above a device pixel ratio of 1.5): 8 or 16 MB of GPU
+    memory, and as much CPU memory for its copy in a canvas (texts are drawn in place
+    there, and {!flush} uploads, per shelf, the columns drawn since the last flush: a
+    few uploads per placement, not one per text, nor whole rows of the atlas). A change
+    of device pixel ratio resets it. *)
 
 type t
 
@@ -57,7 +61,12 @@ val get : t -> cls:int -> string -> entry option
     the atlas is full (or the image larger than the atlas). *)
 
 val flush : t -> unit
-(** Uploads the rows drawn since the last flush. *)
+(** Uploads the columns drawn since the last flush, per shelf. The canvas draws when it
+    is read, here: the time of the {!get}s is mostly spent in the next flush. *)
+
+val begin_pass : t -> unit
+(** A new pass: the images {!find} or {!get} give from now on are kept until the next
+    pass (eviction takes shelves of no image of the current pass). *)
 
 val reset : t -> unit
 val texture : t -> Js_of_ocaml.WebGL.texture Js_of_ocaml.Js.t
@@ -71,6 +80,7 @@ type stats = {
   measured : int;
   measure_ms : float;
   resets : int;
+  evictions : int;  (** Shelves emptied for others. *)
   uploads : int;
   upload_bytes : int;
   bytes : int;  (** GPU bytes of the atlas (and CPU bytes of its canvas). *)

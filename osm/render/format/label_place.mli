@@ -25,7 +25,17 @@
     within [repeat] pixels. The text reads left to right: when the path runs leftwards
     under it, it is laid along the path backwards.
 
-    {b Collisions} are tested on a grid of 64-pixel cells. *)
+    {b Collisions} are tested on a grid of 64-pixel cells.
+
+    {b Hysteresis} ({!chain}): the client does not place at the camera's zoom but at
+    steps of a quarter zoom from its tier's least zoom, each step from the one below:
+    the point labels placed at step [k] are tried first at step [k + 1] (they always
+    fit again: their anchors move apart as the zoom grows, their boxes keep their
+    size), then all the others by priority, a line label placed at step [k] trying
+    first the places it had there (the same arc lengths, in metres). Zooming in only
+    adds point labels and zooming out only removes them (but for those whose zoom
+    range ends); a line label stays where it was unless a label of higher priority
+    now needs the room or the path under it bends too much at the new scale. *)
 
 type candidate = {
   priority : int;
@@ -58,6 +68,44 @@ val place : ppu:float -> candidate array -> placed array
 (** In placement order. *)
 
 val compare_candidates : candidate -> candidate -> int
+
+(** {1 The placement chain}
+
+    {b Invariant.} For a candidate array [C] (with each candidate's zoom range) and a
+    zoom [z], the labels shown are [P(level z)], where [P(0)] is {!place} at the base
+    zoom of the candidates eligible there, and [P(k + 1)] is the placement at zoom
+    [base + (k + 1) / 4] of the candidates eligible there, the point labels placed in
+    [P(k)] tried first (by priority), then all the others by priority (the line labels
+    of [P(k)] at their places there first): a function of the set [C] and of [z]
+    only, not of the order of [C] (as {!place}), the zooms visited before, nor of how
+    the work was cut ({!advance}). A
+    candidate of range [\[lo, hi)] is eligible at step [k] of zoom [z_k] when
+    [lo < z_k + step] and [hi > z_k]: it shows from the step whose quarter holds [lo]. *)
+
+val step : float
+(** 0.25. *)
+
+type chain
+
+val chain : base:float -> candidate array -> (float * float) array -> chain
+(** [chain ~base cands zooms]: [zooms.(i)] is the [\[min_zoom, max_zoom)] of
+    [cands.(i)]. No work yet. *)
+
+val level : base:float -> float -> int
+(** The step of a zoom: [floor ((zoom - base) / step)], at least 0. *)
+
+val step_zoom : base:float -> int -> float
+(** [base + k * step]: the zoom step [k] places at. *)
+
+val advance : chain -> int -> continue:(unit -> bool) -> placed array option
+(** [advance c k ~continue]: [P(k)], computing the steps up to [k] as long as
+    [continue ()] holds (asked after every candidate tried, so that every call does
+    some work, and before each step begun after one this call finished: a call past
+    its deadline finishes at most one step); [None] when it stopped before. Steps computed are kept (a zoom back costs nothing) and the work resumes
+    where it stopped. The placed labels have no [boxes]. *)
+
+val computed : chain -> int
+(** Steps computed. *)
 
 (** {1 Laying a line label out} *)
 

@@ -1,0 +1,71 @@
+(** The offline application (M8), the page's side beyond {!Store}: the URL parameters
+    of the store, the manifests' registration, the service worker of the app shell, the
+    region download and its panel, and the test hook. [main.ml] calls these at a few
+    points.
+
+    {b URL parameters.} [store=0]: no offline store (everything from the network, as
+    before M8); [storecap=MB]: a cap on the store's bytes, beyond which the least
+    recently used files are evicted (downloaded regions excepted; default: none);
+    [storeclear=1]: empty the store at start; [storeverify=1]: hash every chunk read from
+    the store too (by default its length is checked); [sw=0]: no service worker.
+
+    {b Service worker} ([web/sw.js]): registered at start; once it is active, the page
+    sends it the list of what it loaded (the page, its scripts and wasm modules, the
+    routing and triangle decoders, the store worker), which it caches; from then on it
+    answers those requests from the network when it can and from its cache otherwise
+    (network first), so that a reload works with the server down. It never touches the
+    data (manifests, chunks, packs: the store's) nor range requests.
+
+    {b Region download}: a panel (bottom left) to keep the current view for offline
+    use: every chunk of every tier of the map (geometry and labels) meeting the view, and,
+    with a cell pack, in every profile group, the skeleton T, the cells meeting the view
+    grown by a margin (500 m plus a quarter of its diagonal: what strict-mode routing
+    fetches around two endpoints in it) with their geometry, and the hybrid defaults of
+    every metric when the pack has them. The size to download is shown before (bytes not
+    stored yet, and the region's total), the progress during; every chunk is checked
+    against its hash by the store's worker; the region is recorded in one atomic write of
+    the store's index once all are stored, and its files are then never evicted. *)
+
+open Js_of_ocaml
+
+val store : Store.t option ref
+(** The page's store, once {!start} has opened it. *)
+
+val start : (string -> string option) -> unit Promise.t
+(** Opens the store as the URL parameters say ([param name] reads one) into {!store}
+    (once: later calls give the same promise; [None] when [store=0] or it cannot
+    open). *)
+
+val fetch_manifest : string -> Typed_array.arrayBuffer Js.t Promise.t
+(** A manifest ([NAME.map], [NAME.rcells]) through {!Store.fetch_manifest}: the
+    network, else the stored copy; its identity and origin are kept for {!register_map}
+    and the hook. Other URLs (a monolithic [.routing] pack): the network only. *)
+
+val register_map : url:string -> Map_format.Map_manifest.t -> unit
+(** Tells the store which chunks the map's manifest names (see {!Store.dataset}). *)
+
+val register_routing : url:string -> Routing.t -> unit
+
+val hud_line : Chunk_loader.stats -> string list
+(** One line: the store's state and what the map read from it. *)
+
+val install_hook : unit -> unit
+(** [__map.store(keys)] (a promise of the store's statistics, with every key stored if
+    [keys]; or null without a store), [storeIdle()],
+    [storeClear()], [storeCap(mb)], [manifests] (per manifest URL: its identity and
+    whether it came from the network or the store), [shellCached] (set once the
+    service worker has the app shell), [storeReadBench(n)] (a promise of the read
+    latency seen by the page over [n] stored files read one after the other:
+    [{ reads, meanBytes, meanMs, p50, p90, max }]). *)
+
+val register_shell : (string -> string option) -> unit
+(** Registers the service worker ([sw=0]: none) and, once it is active, has it cache the
+    resources this page loaded. *)
+
+val install_regions :
+  cam:Camera.t -> map_url:string -> data_url:string -> Map_format.Map_manifest.t -> routing:(unit -> Routing.t option) -> unit
+(** The region panel and the hooks [__map.regionPlan()] (what a download of the view
+    would fetch: [{ keys, bytes, missingBytes, mapChunks, routingChunks }]),
+    [__map.downloadRegion(name)] (a promise of [{ ok, error, bytes, fetched, ms }]) and
+    [__map.regions()] (a promise of the stored regions). Nothing without a store.
+    [routing ()]: the router, if any (a cell pack registered by {!register_routing}). *)

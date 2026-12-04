@@ -141,20 +141,32 @@ let areas table ~cls ~osm_type ~osm_id ~lons ~lats ~rings ~polygons ~box ~hilber
   |> common ~cls:cls_col ~bucket:(E.int 0) ~osm_type ~osm_id ~closed:(E.bool true) ~lons ~lats ~parts:rings ~polygons ~box
        ~hilbert
 
-(* A table of lines with the columns of Feature_tables.LINES, classified by its tags. *)
-let raw_lines (module M : F.LINES) table =
+(* The tier's bucket of a feature ({!Layering.tier_bucket}): no one-way bit in a tier
+   without arrows, no level in a tier without casings. *)
+let max_zoom_of = function Some (t : tier) -> t.max_zoom | None -> infinity
+let directed (t : tier) = t.max_zoom > Layering.arrow_zoom
+
+let tier_bucket tier b =
+  let max_zoom = max_zoom_of tier in
+  E.func1 "tier_bucket" Type.int Type.int (Layering.tier_bucket ~max_zoom) b
+
+(* A table of lines with the columns of Feature_tables.LINES, classified by its tags;
+   one-way roads mapped against their direction ([oneway=-1]) reversed (Line_merge). *)
+let raw_lines ?tier (module M : F.LINES) table =
+  let max_zoom = max_zoom_of tier in
   let bucket =
     E.func "bucket" Type.int
       [ (Type.int, cls_col); (Type.(list string), M.tag_keys); (Type.(list string), M.tag_values) ]
-      (fun c keys values -> Layering.bucket c (Rules.zip keys values))
+      (fun c keys values -> Layering.tier_bucket ~max_zoom (Layering.bucket c (Rules.zip keys values)))
   in
   let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) M.lons in
   let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) M.lons in
   Q.scan table
   |> Q.with_column "cls" (Build.style_class Line M.tag_keys M.tag_values)
   |> Q.filter E.(cls_col >= int 0)
-  |> common ~cls:cls_col ~bucket ~osm_type:(E.string "way") ~osm_id:M.osm_id ~closed:(E.bool false) ~lons:M.lons
-       ~lats:M.lats ~parts:one_part ~polygons:no_polygon ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
+  |> common ~cls:cls_col ~bucket ~osm_type:(E.string "way") ~osm_id:M.osm_id ~closed:(E.bool false)
+       ~lons:(Line_merge.oriented "oriented_lons" cls_col M.tag_keys M.tag_values M.lons)
+       ~lats:(Line_merge.oriented "oriented_lats" cls_col M.tag_keys M.tag_values M.lats) ~parts:one_part ~polygons:no_polygon ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
        ~hilbert:M.hilbert
 
 (* The runs of the joined lines (Line_merge.runs), one row each. *)
@@ -171,7 +183,7 @@ module Run = struct
 end
 
 (* The lines joined end to end (render/lines, {!Line_merge}): classified already. With
-   a finite [chain_px], cut into runs at their members' junctions (bridges, bucket > 0,
+   a finite [chain_px], cut into runs at their members' junctions (bridges, level > 0,
    are left whole: their square ends would show at the cut). *)
 let joined ?tier table =
   let module J = Line_merge.Joined in
@@ -179,7 +191,7 @@ let joined ?tier table =
   let lines ~osm_id ~lons ~lats ~box ~hilbert q =
     let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) lons in
     let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) lons in
-    common ~cls:J.cls ~bucket:J.bucket ~osm_type:(E.string "way") ~osm_id ~closed:(E.bool false) ~lons ~lats
+    common ~cls:J.cls ~bucket:(tier_bucket tier J.bucket) ~osm_type:(E.string "way") ~osm_id ~closed:(E.bool false) ~lons ~lats
       ~parts:one_part ~polygons:no_polygon ~box ~hilbert q
   in
   if max_extent < infinity then
@@ -204,7 +216,7 @@ let joined ?tier table =
                (Row.get r J.hilbert)
            in
            let starts = Array.of_list (Row.get r J.starts) in
-           if Row.get r J.bucket > 0 || Array.length starts = 1 then whole ()
+           if Row.get r J.bucket land 3 > 0 || Array.length starts = 1 then whole ()
            else
              let lons = Array.of_list (Row.get r J.lons) and lats = Array.of_list (Row.get r J.lats) in
              match Line_merge.runs ~max_extent lons lats starts with
@@ -235,7 +247,7 @@ let sources ?lines ?tier (t : Build.tables) =
   ]
   @ (match lines with
     | Some table -> [ joined ?tier table ]
-    | None -> [ raw_lines (module F.Lines) t.lines; raw_lines (module F.Coastlines) t.coastlines ])
+    | None -> [ raw_lines ?tier (module F.Lines) t.lines; raw_lines ?tier (module F.Coastlines) t.coastlines ])
   @ [
     areas t.sea ~cls:(Build.style_class Area F.Sea.tag_keys F.Sea.tag_values) ~osm_type:F.Sea.osm_type
       ~osm_id:F.Sea.osm_id ~lons:F.Sea.lons ~lats:F.Sea.lats ~rings:F.Sea.rings ~polygons:F.Sea.polygons

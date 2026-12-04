@@ -2,7 +2,8 @@
     ({!Map_format.Map_manifest}, {!Map_format.Map_chunk}).
 
     First, the lines that meet end to end are joined ({!Line_merge}, unless
-    [join_lines] is off).
+    [join_lines] is off): with one-way keys for the tiers that draw arrows (the last),
+    without for the others ({!Tiers.directed}).
 
     For each tier ({!Tiers}): the tier table is built, then read in its order (Hilbert
     key, then OSM type, id and piece), with the triangles of the filled areas computed by
@@ -23,8 +24,9 @@
     ([render/labels]), then per tier the table [render/labels<k>], read in its order
     (Hilbert key of the label, OSM type, id, piece) and cut into label chunks
     ({!Map_format.Map_labels}) of about [label_bytes], written after every geometry chunk;
-    the manifest gives each tier its label chunks and their tree, and the label classes
-    ({!Label_style}).
+    the manifest gives each tier its label chunks and their tree (a label chunk's box
+    there is its points' box grown by the reach of its texts, {!Labels.reach}), and the
+    label classes ({!Label_style}).
 
     The output depends only on the database's tables and the options: the same input
     gives byte-identical files. *)
@@ -74,7 +76,8 @@ type label_stats = {
 }
 
 type stats = {
-  lines : Line_merge.stats option;  (** With [join_lines]. *)
+  lines : Line_merge.stats option;  (** With [join_lines]: the tiers with arrows' lines ({!Tiers.directed}). *)
+  coarse_lines : Line_merge.stats option;  (** The other tiers': joined without one-way keys. *)
   line_seconds : float;  (** CPU of joining the lines. *)
   line_memory : Memory.usage;
       (** {!Engine.Memory.peak} of joining the lines (meaningful when the caller called
@@ -89,7 +92,8 @@ type stats = {
 val build : ?options:options -> Db.t -> Build.tables -> manifest:string -> data:string -> Map_format.Map_manifest.t * stats
 (** Writes the data file and the manifest (whose [data] is the data file's base name, so
     both go to the same directory), and the tier tables [render/tier<k>] (and with
-    [join_lines], [render/lines] and [render/line_chains]; with [labels], the tables of
+    [join_lines], [render/lines] and [render/line_chains], and their [_undirected]
+    versions; with [labels], the tables of
     {!Labels}) to the database. *)
 
 val point_layout : cls:int -> closed:bool -> int array -> int

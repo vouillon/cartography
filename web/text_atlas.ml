@@ -2,7 +2,15 @@ open Js_of_ocaml
 open Map_format
 
 type entry = { x : int; y : int; w : int; h : int }
-type shelf = { sy : int; sh : int; mutable sx : int }
+type shelf = {
+  sy : int;
+  sh : int;
+  mutable sx : int;
+  mutable stamp : int;  (** The last pass that used one of its images. *)
+  mutable keys : (int * string) list;  (** Its images. *)
+  mutable dx0 : int;
+  mutable dx1 : int;  (** Columns drawn and not uploaded yet (none when [dx1 <= dx0]). *)
+}
 
 type stats = {
   entries : int;
@@ -11,6 +19,7 @@ type stats = {
   measured : int;
   measure_ms : float;
   resets : int;
+  evictions : int;
   uploads : int;
   upload_bytes : int;
   bytes : int;
@@ -27,18 +36,18 @@ type t = {
   rows : int option;
   mutable ah : int;
   mutable dpr : float;
-  entries : (int * string, entry) Hashtbl.t;
+  entries : (int * string, entry * shelf) Hashtbl.t;
   widths : (int * string, float) Hashtbl.t;  (** Text width, device pixels. *)
   mutable shelves : shelf list;
   mutable bottom : int;
   mutable font : string;  (** Of the canvas context, to set it only when it changes. *)
-  mutable dirty_y0 : int;
-  mutable dirty_y1 : int;  (** Rows drawn and not uploaded yet. *)
   mutable rasterised : int;
   mutable raster_ms : float;
   mutable measured : int;
   mutable measure_ms : float;
   mutable resets : int;
+  mutable evictions : int;
+  mutable pass : int;
   mutable uploads : int;
   mutable upload_bytes : int;
 }
@@ -92,8 +101,6 @@ let create ?rows gl styles =
     ah = h0;
     rows;
     font = "";
-    dirty_y0 = max_int;
-    dirty_y1 = 0;
     dpr = 1.;
     entries = Hashtbl.create 1024;
     widths = Hashtbl.create 4096;
@@ -104,14 +111,14 @@ let create ?rows gl styles =
     measured = 0;
     measure_ms = 0.;
     resets = 0;
+    evictions = 0;
+    pass = 0;
     uploads = 0;
     upload_bytes = 0;
   }
 
 let reset t =
   Hashtbl.reset t.entries;
-  t.dirty_y0 <- max_int;
-  t.dirty_y1 <- 0;
   t.shelves <- [];
   t.bottom <- 0;
   t.resets <- t.resets + 1
@@ -166,25 +173,48 @@ let size t ~cls text =
   let w, h = pixel_size t ~cls (text_width t ~cls text) in
   (float w /. t.dpr, float h /. t.dpr)
 
+let begin_pass t = t.pass <- t.pass + 1
+
+let fitting h s = s.sh >= h && s.sh * 4 <= h * 5
+
 (* A place for [w] by [h] in the shelves: a shelf of a height between [h] and 1.25 [h]
-   with room, else a new shelf of [h] rounded up to 4 pixels. *)
+   with room, else a new shelf of [h] rounded up to 4 pixels, else (the atlas full) the
+   least recently used shelf of a fitting height not used by this pass, emptied. *)
 let alloc t w h =
+  let put s =
+    let x = s.sx in
+    s.sx <- s.sx + w + 1;
+    Some (s, x, s.sy)
+  in
   if w > t.aw || h > t.ah then None
   else
-    match List.find_opt (fun s -> s.sh >= h && s.sh * 4 <= h * 5 && s.sx + w <= t.aw) t.shelves with
-    | Some s ->
-        let x = s.sx in
-        s.sx <- s.sx + w + 1;
-        Some (x, s.sy)
-    | None ->
+    match List.find_opt (fun s -> fitting h s && s.sx + w <= t.aw) t.shelves with
+    | Some s -> put s
+    | None -> (
         let sh = (h + 3) / 4 * 4 in
-        if t.bottom + sh > t.ah then None
-        else begin
-          let s = { sy = t.bottom; sh; sx = w + 1 } in
+        if t.bottom + sh <= t.ah then begin
+          let s = { sy = t.bottom; sh; sx = 0; stamp = t.pass; keys = []; dx0 = max_int; dx1 = 0 } in
           t.bottom <- t.bottom + sh + 1;
           t.shelves <- s :: t.shelves;
-          Some (0, s.sy)
+          put s
         end
+        else
+          let lru =
+            List.fold_left
+              (fun best s ->
+                if fitting h s && s.stamp < t.pass then
+                  match best with Some b when b.stamp <= s.stamp -> best | _ -> Some s
+                else best)
+              None t.shelves
+          in
+          match lru with
+          | None -> None
+          | Some s ->
+              List.iter (Hashtbl.remove t.entries) s.keys;
+              s.keys <- [];
+              s.sx <- 0;
+              t.evictions <- t.evictions + 1;
+              put s)
 
 (* Into the canvas at [(x0, y0)], clipped to the entry's rectangle. *)
 let rasterise t ~cls text ~x0 ~y0 (w, h) =
@@ -225,47 +255,65 @@ let fits t ~cls text =
   let w, h = pixel_size t ~cls (text_width t ~cls text) in
   w <= t.aw && h <= t.ah / 4
 
-let find t ~cls text = Hashtbl.find_opt t.entries (cls, text)
+let find t ~cls text =
+  match Hashtbl.find_opt t.entries (cls, text) with
+  | Some (e, s) ->
+      s.stamp <- t.pass;
+      Some e
+  | None -> None
 
 let get t ~cls text =
-  match Hashtbl.find_opt t.entries (cls, text) with
+  match find t ~cls text with
   | Some e -> Some e
   | None -> (
       let w, h = pixel_size t ~cls (text_width t ~cls text) in
       match alloc t w h with
       | None -> None
-      | Some (x, y) ->
+      | Some (s, x, y) ->
           let t0 = now () in
           rasterise t ~cls text ~x0:x ~y0:y (w, h);
-          t.dirty_y0 <- min t.dirty_y0 y;
-          t.dirty_y1 <- max t.dirty_y1 (y + h);
+          s.dx0 <- min s.dx0 x;
+          s.dx1 <- max s.dx1 (x + w);
           let e = { x; y; w; h } in
-          Hashtbl.replace t.entries (cls, text) e;
+          Hashtbl.replace t.entries (cls, text) (e, s);
+          s.keys <- (cls, text) :: s.keys;
+          s.stamp <- t.pass;
           t.rasterised <- t.rasterised + 1;
           t.raster_ms <- t.raster_ms +. (now () -. t0);
           Some e)
 
+(* Per shelf, the columns drawn since the last flush: the uploads are as large as the
+   new images (their shelves' height), not whole rows of the atlas. Reading the canvas
+   is also when it draws the texts asked since the last read: a caller bounding its
+   time flushes every few texts (see [Label_layer]). *)
 let flush t =
-  if t.dirty_y1 > t.dirty_y0 then begin
-    let t0 = now () in
-    let y0 = t.dirty_y0 and h = t.dirty_y1 - t.dirty_y0 in
-    let img = Js.Unsafe.meth_call t.ctx "getImageData" [| num 0.; num (float y0); num (float t.aw); num (float h) |] in
-    let data = Js.Unsafe.get img (Js.string "data") in
-    let gl = t.gl in
-    gl##bindTexture gl##._TEXTURE_2D_ t.texture;
-    ignore
-      (Js.Unsafe.meth_call gl "texSubImage2D"
-         [|
-           Js.Unsafe.inject gl##._TEXTURE_2D_; num 0.; num 0.; num (float y0); num (float t.aw); num (float h);
-           Js.Unsafe.inject gl##._RGBA; Js.Unsafe.inject gl##._UNSIGNED_BYTE_; data;
-         |]
-        : Js.Unsafe.any);
-    t.dirty_y0 <- max_int;
-    t.dirty_y1 <- 0;
-    t.uploads <- t.uploads + 1;
-    t.upload_bytes <- t.upload_bytes + (4 * t.aw * h);
-    t.raster_ms <- t.raster_ms +. (now () -. t0)
-  end
+  let gl = t.gl in
+  let bound = ref false in
+  List.iter
+    (fun s ->
+      if s.dx1 > s.dx0 then begin
+        let t0 = now () in
+        let x0 = s.dx0 and w = s.dx1 - s.dx0 and h = min s.sh (t.ah - s.sy) in
+        let img = Js.Unsafe.meth_call t.ctx "getImageData" [| num (float x0); num (float s.sy); num (float w); num (float h) |] in
+        let data = Js.Unsafe.get img (Js.string "data") in
+        if not !bound then begin
+          gl##bindTexture gl##._TEXTURE_2D_ t.texture;
+          bound := true
+        end;
+        ignore
+          (Js.Unsafe.meth_call gl "texSubImage2D"
+             [|
+               Js.Unsafe.inject gl##._TEXTURE_2D_; num 0.; num (float x0); num (float s.sy); num (float w); num (float h);
+               Js.Unsafe.inject gl##._RGBA; Js.Unsafe.inject gl##._UNSIGNED_BYTE_; data;
+             |]
+            : Js.Unsafe.any);
+        s.dx0 <- max_int;
+        s.dx1 <- 0;
+        t.uploads <- t.uploads + 1;
+        t.upload_bytes <- t.upload_bytes + (4 * w * h);
+        t.raster_ms <- t.raster_ms +. (now () -. t0)
+      end)
+    t.shelves
 
 let texture t = t.texture
 let width t = t.aw
@@ -279,6 +327,7 @@ let stats t =
     measured = t.measured;
     measure_ms = t.measure_ms;
     resets = t.resets;
+    evictions = t.evictions;
     uploads = t.uploads;
     upload_bytes = t.upload_bytes;
     bytes = 4 * t.aw * t.ah;

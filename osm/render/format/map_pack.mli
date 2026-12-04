@@ -11,7 +11,7 @@
     batches      i32   8 per      class, kind, pass, z, first, count, 0, 0
                        batch
     paints       f32   12 per     r, g, b, a, width_m, min_px, max_px, extra_px,
-                       batch      min_zoom, 0, 0, 0
+                       batch      min_zoom, fade_zoom, 0, 0
     fill_xy      f32   2 per      fill vertices (x, y)
                        vertex
     fill_idx     u32   3 per      triangles: indices into fill_xy
@@ -40,7 +40,10 @@
     - [pass]: 0 fill, 1 outline (a stroke along the rings of an area class), 2 casing, 3
       inline (road casing: the same lines drawn twice, wider and darker first; the
       style puts every road casing below every road inline, so junctions merge).
-    - [min_zoom]: the batch is not drawn below this zoom.
+    - [pass] 4 (arrows, chunked maps only, {!Map_manifest}): one-way arrows along the
+      lines of a layer; never in a pack.
+    - [min_zoom]: the batch is not drawn below this zoom; with [fade_zoom] above it, it
+      fades in between ({!opacity}). [fade_zoom] was 0 in packs built before it (no fade).
 
     All batches of a class share its geometry: its triangles and its lines are contiguous
     ranges, and features are in Hilbert order within a class. *)
@@ -55,13 +58,16 @@ type width = {
 }
 
 type kind = Triangles | Segments
-type pass = Fill | Outline | Casing | Inline
+type pass = Fill | Outline | Casing | Inline | Arrows
 
 type paint = {
   colour : colour;
   width : width;  (** Unused by fills. *)
   extra_px : float;  (** Added to the clamped width: a casing's two borders. *)
   min_zoom : float;
+  fade_zoom : float;
+      (** The zoom at which the layer is fully opaque: its opacity ramps from 0 at
+          [min_zoom] (buildings fade in instead of popping); at or below [min_zoom], none. *)
 }
 
 type batch = { cls : int; kind : kind; pass : pass; z : int; first : int; count : int; paint : paint }
@@ -118,6 +124,9 @@ val frame_of_floats : (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.
 val width_px : frame -> paint -> zoom:float -> float
 (** The width of a stroke in CSS pixels: [metres] converted to pixels at the zoom (or 0
     when [metres = 0]), clamped to [\[min_px, max_px\]], plus [extra_px]. *)
+
+val opacity : paint -> zoom:float -> float
+(** The fade factor at a zoom (at or above [min_zoom]): 1 without a fade. *)
 
 val to_bytes : t -> bytes
 

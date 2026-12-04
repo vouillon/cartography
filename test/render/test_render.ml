@@ -35,6 +35,7 @@ let synthetic () : Map_pack.t =
       width = { metres = 3.; min_px = 1.; max_px = 9. };
       extra_px = 2.;
       min_zoom = 12.;
+      fade_zoom = 12.5;
     }
   in
   {
@@ -68,6 +69,7 @@ let batch32 (b : Map_pack.batch) =
         width = { metres = round32 p.width.metres; min_px = round32 p.width.min_px; max_px = round32 p.width.max_px };
         extra_px = round32 p.extra_px;
         min_zoom = round32 p.min_zoom;
+        fade_zoom = round32 p.fade_zoom;
       };
   }
 
@@ -173,10 +175,11 @@ let test_extract pbf =
     Array.to_list Style.classes
     |> List.mapi (fun c (cls : Style.style_class) -> List.map (fun (l : Style.layer) -> (c, l)) cls.layers)
     |> List.concat
+    |> List.filter (fun (_, (l : Style.layer)) -> l.pass <> Arrows)
   in
   let r32 (q : Map_pack.paint) =
     let c = q.colour and w = q.width in
-    ( List.map round32 [ c.r; c.g; c.b; c.a; w.metres; w.min_px; w.max_px; q.extra_px; q.min_zoom ] )
+    ( List.map round32 [ c.r; c.g; c.b; c.a; w.metres; w.min_px; w.max_px; q.extra_px; q.min_zoom; q.fade_zoom ] )
   in
   let found =
     List.for_all

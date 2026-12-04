@@ -12,8 +12,14 @@
 # benchmark mode runs on Monaco (warm and cold), in both builds. Labels (M9), in both
 # builds: expected texts drawn at fixed views of Luxembourg (the capital at country zoom,
 # a street at street zoom), Monaco and the synthetic map of many scripts
-# (web/test/scripts_map.py), none dropped. Prints SKIP and exits 0 when no headless
-# browser starts.
+# (web/test/scripts_map.py), none dropped. M9, second round, on Luxembourg: the labels
+# of a street view are the same reached directly and after three detours (other zooms and
+# places: the settled placement depends on the view only); labels centred just outside
+# the view are drawn (their visible part; a regression check: the build grows label
+# chunk boxes by their labels' reach for the rarer case of a chunk beyond the margin); one-way arrows drawn at z17.3, none at z15.5;
+# buildings fade in (none of their full colour at z14.02, plenty at 14.6); a small label
+# atlas evicts shelves rather than being emptied.
+# Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
 set -e
@@ -65,6 +71,46 @@ for name, view, v in label_views:
         for target in ['', '&target=js']:
             shots.append({'name': f'{name}-labels-{view}{"-js" if target else ""}', 'width': 800, 'height': 600,
                           'query': f'map=data/{name}.map&routing=0&view={v}{target}', 'evals': [drawn, '__map.labelStats()']})
+# M9, second round (Luxembourg): placement invariance, edge labels, arrows, fades.
+key = "(() => __map.labels().filter(l => l[2] > -100 && l[3] > -30 && l[2] < innerWidth + 100 && l[3] < innerHeight + 30).map(l => l[0] + '|' + l[1] + '|' + Math.round(l[2]) + '|' + Math.round(l[3])).sort())"
+# Three detours (a smoke run once saw the labels of the step before reported as settled:
+# __map.settled now waits until a frame has laid out what the placement shows).
+def detour(views):
+    steps = "".join(f"__map.setView({v}); await __map.settled(60000); " for v in views)
+    return (f"(async () => {{ const k = {key}; await __map.settled(60000); const a = k(); {steps}"
+            "__map.setView(6.1290, 49.6105, 16.6); await __map.settled(60000); "
+            "const b = k(); return [a.length, b.length, a.filter(x => !b.includes(x)).slice(0, 5), b.filter(x => !a.includes(x)).slice(0, 5)]; })()")
+detours = [['6.20, 49.65, 12.3', '6.1290, 49.6105, 15.1', '6.1350, 49.6105, 16.9'],
+           ['6.1290, 49.6105, 16.85', '6.1250, 49.6080, 16.6'],
+           ['6.1290, 49.6105, 14.2', '6.1300, 49.6120, 17.4', '6.1290, 49.6105, 16.4']]
+edge = ("__map.labels().filter(l => (l[2] < 0 || l[2] > innerWidth || l[3] < 0 || l[3] > innerHeight) && "
+        "l[2] > -80 && l[2] < innerWidth + 80 && l[3] > -12 && l[3] < innerHeight + 12).map(l => l[0])")
+def colour_count(h, tol):
+    return (f"(() => {{ const c = __map.readCanvas(), s = atob(c.rgba); let n = 0; "
+            f"for (let i = 0; i < s.length; i += 4) if (Math.abs(s.charCodeAt(i) - {h >> 16}) <= {tol} && "
+            f"Math.abs(s.charCodeAt(i + 1) - {(h >> 8) & 255}) <= {tol} && Math.abs(s.charCodeAt(i + 2) - {h & 255}) <= {tol}) n++; "
+            f"return n; }})()")
+if os.path.exists(f'{site}/data/luxembourg.map'):
+    lux = 'map=data/luxembourg.map&routing=0'
+    for i, d in enumerate(detours):
+        shots.append({'name': f'luxembourg-m9-detour{i + 1}', 'query': f'{lux}&view=6.1290,49.6105,16.6', 'width': 800,
+                      'height': 600, 'evals': [detour(d)]})
+    shots.append({'name': 'luxembourg-m9-edge', 'query': f'{lux}&view=6.1300,49.6116,13', 'width': 800, 'height': 600,
+                  'evals': [edge]})
+    for z in ['17.3', '15.5']:
+        shots.append({'name': f'luxembourg-m9-arrows-{z}', 'query': f'{lux}&view=6.1290,49.6105,{z}', 'width': 800,
+                      'height': 600, 'evals': [colour_count(0x6c70d5, 10)]})
+    # A label atlas of 112 rows: four street views in turn fill it, so shelves are
+    # evicted, never the whole atlas emptied, nothing dropped, the last view complete.
+    evict = ("(async () => { await __map.settled(60000); for (const [lon, lat] of [[6.1100, 49.6000], [6.1500, 49.6200], "
+             "[6.0900, 49.6250], [6.1290, 49.6105]]) { __map.setView(lon, lat, 16.6); await __map.settled(60000); } "
+             "const s = __map.labelStats(); const k = __map.labels().filter(l => l[2] > 0 && l[3] > 0 && l[2] < innerWidth && "
+             "l[3] < innerHeight).map(l => l[0]); return [s.atlasEvictions, s.atlasResets, s.dropped, k.includes('Boulevard Royal')]; })()")
+    shots.append({'name': 'luxembourg-m9-evict', 'query': f'{lux}&view=6.1290,49.6105,16.6&labelatlas=112', 'width': 800,
+                  'height': 600, 'evals': [evict]})
+    for z in ['14.02', '14.6']:
+        shots.append({'name': f'luxembourg-m9-buildings-{z}', 'query': f'{lux}&view=6.1300,49.6116,{z}', 'width': 800,
+                      'height': 600, 'evals': [colour_count(0xd9d0c9, 1)]})
 if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/data/routing.wasm'):
     # Pan and zoom unchanged with routing on (a drag is not a click).
     shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
@@ -132,6 +178,26 @@ for r in d['results']:
         if ls.get('dropped', 1) != 0: problems.append(f"labels dropped: {ls}")
         print(f"     labels: {len(got)} drawn in view, {ls.get('placed')} placed of {ls.get('candidates')}, "
               f"placement {ls.get('placeMs', 0):.1f} ms, atlas {ls.get('atlasEntries')} texts")
+    if '-m9-' in r['name']:
+        v = list(e.values())[0] if e else None
+        n = r['name']
+        if '-detour' in n:
+            if not (isinstance(v, list) and v[0] > 0 and v[0] == v[1] and not v[2] and not v[3]):
+                problems.append(f'labels differ after a detour: {v}')
+            print(f'     {v[0] if v else 0} labels, the same after a detour')
+        elif n.endswith('-evict'):
+            if not (isinstance(v, list) and v[0] > 0 and v[1] == 0 and v[2] == 0 and v[3]):
+                problems.append(f'atlas eviction: [evictions, resets, dropped, expected label drawn] = {v}')
+            print(f'     atlas of 112 rows: [evictions, resets, dropped, expected label drawn] = {v}')
+        elif n.endswith('-edge'):
+            if not v: problems.append('no label centred just outside the view')
+            print(f'     labels centred just outside the view: {v}')
+        else:
+            if n.endswith('arrows-17.3') and not (v or 0) > 300: problems.append(f'arrows: {v} pixels of their colour')
+            if n.endswith('arrows-15.5') and (v or 0) > 30: problems.append(f'arrows at z15.5: {v} pixels of their colour')
+            if n.endswith('buildings-14.02') and (v or 0) > 50: problems.append(f'buildings at z14.02: {v} pixels')
+            if n.endswith('buildings-14.6') and not (v or 0) > 5000: problems.append(f'buildings at z14.6: {v} pixels')
+            print(f'     {v} pixels of the colour')
     if r['name'] == 'monaco-routing':
         e = r.get('evals') or {}
         if e.get('__map.routing') is not True: problems.append('routing not enabled')

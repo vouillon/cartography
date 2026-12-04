@@ -19,7 +19,7 @@
     geometry chunks (the [chunks] of every tier, then the label chunks of every tier),
     with their own tree; the label classes (names and styles) are in the manifest.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 3, and these sections:
+    A {!Container} with magic ["OSMMAP\000\000"], version 4, and these sections:
 
     {v
     name         type  elements       contents
@@ -27,7 +27,7 @@
     background   f32   4              as Map_pack
     class_names  u8    bytes          as Map_pack
     layers       i32   8 per layer    cls, kind, pass, z, bucket, 0, 0, 0 (drawing order)
-    paints       f32   12 per layer   as Map_pack
+    paints       f32   12 per layer   as Map_pack (with fade_zoom)
     meta         f64   8              fanout, 0, 0, data length, buckets, layer_step, 0, 0
     data_file    u8    bytes          name of the data file, relative to the manifest
     tiers        f64   8 per tier     min_zoom, max_zoom, tolerance_m, grid_m,
@@ -47,7 +47,15 @@
     Version 1 (M6b, M6c) said which fill sections its chunks had (explicit indices,
     coded triangles, rings); version 2 chunks always have coded triangles
     ({!Map_chunk}); version 3 adds the labels (the geometry chunks are those of version
-    2). {!read} rejects versions 1 and 2 with a message saying to rebuild the map.
+    2); version 4 (M9, second round) adds the fade of a layer ([fade_zoom] in [paints]),
+    one-way arrows (pass 4) and the one-way bit of the layering buckets (below), with
+    the same chunk format. {!read} rejects versions 1 to 3 with a message saying to
+    rebuild the map.
+
+    {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in bits 0
+    and 1 (0: ground, 1 and up: bridges and higher layers, drawn [level * layer_step]
+    above) and a one-way bit (4: the lines run in their direction of travel, and the
+    road may have an arrows layer); see [Osm_render.Layering].
 
     Boxes are frame coordinates (Mercator metres from the frame's origin). Offsets and
     lengths are bytes, stored as [f64] (exact up to 2{^ 53}; an OCaml [int] in the
@@ -58,7 +66,8 @@ type box = Map_chunk.box
 type layer = {
   cls : int;
   bucket : int;
-      (** The layering bucket (0: ground level, 1 and up: bridges and higher layers). *)
+      (** The layering bucket: {!level} (0: ground level, 1 and up: bridges and higher
+          layers) and the one-way bit ({!oneway}). *)
   kind : Map_pack.kind;
   pass : Map_pack.pass;
   z : int;  (** The drawing order: layers are sorted by [z]. *)
@@ -109,6 +118,12 @@ type t = {
 
 val magic : string
 val version : int
+
+val level : int -> int
+(** The layering level of a bucket ([bucket land 3]). *)
+
+val oneway : int -> bool
+(** The one-way bit of a bucket ([bucket land 4]). *)
 
 val levels : fanout:int -> box array -> box array array
 (** The levels above some leaf boxes: level 1 bounds groups of [fanout] leaves, and so

@@ -175,7 +175,7 @@ let synthetic_manifest ~fanout ~counts =
       colour = { r = 0.25; g = 0.25; b = 0.25; a = 1. }; halo = { r = 1.; g = 1.; b = 1.; a = 0.75 }; halo_px = 1.5;
       repeat_px = 200.; max_angle = 40.; padding_px = 2. }
   in
-  let paint = { Map_pack.colour = { r = 1.; g = 0.5; b = 0.25; a = 1. }; width = { metres = 2.; min_px = 1.; max_px = 4. }; extra_px = 0.; min_zoom = 3. } in
+  let paint = { Map_pack.colour = { r = 1.; g = 0.5; b = 0.25; a = 1. }; width = { metres = 2.; min_px = 1.; max_px = 4. }; extra_px = 0.; min_zoom = 3.; fade_zoom = 3.25 } in
   {
     Map_manifest.frame =
       { origin_x = 1e6; origin_y = 5e6; min_x = -1.; min_y = -2.; max_x = 3.; max_y = 4.; units_per_metre = 1.5 };
@@ -209,7 +209,7 @@ let test_manifest () =
     let p = l.paint in
     { l with paint = { p with colour = { r = round32 p.colour.r; g = round32 p.colour.g; b = round32 p.colour.b; a = round32 p.colour.a };
                               width = { metres = round32 p.width.metres; min_px = round32 p.width.min_px; max_px = round32 p.width.max_px };
-                              min_zoom = round32 p.min_zoom } }
+                              min_zoom = round32 p.min_zoom; fade_zoom = round32 p.fade_zoom } }
   in
   check "manifest round trip"
     (r.frame = m.frame && r.classes = m.classes && r.layers = Array.map paints_32 m.layers && r.tiers = m.tiers
@@ -301,14 +301,29 @@ let test_layering () =
        ]
     = [ 0; 1; 2; 2; 0; 0; 1; 0; 0 ])
     "";
+  (* One-way roads: the one-way bit (4), implied on motorways and roundabouts, not on
+     paths. *)
+  let motorway = cls "motorway" in
+  check "layering: one-way buckets"
+    (List.map
+       (fun (c, tags) -> (Layering.bucket c tags, Layering.oneway c tags))
+       [
+         (primary, [ ("oneway", "yes") ]); (primary, [ ("oneway", "-1"); ("bridge", "yes") ]);
+         (primary, [ ("junction", "roundabout") ]); (primary, [ ("junction", "roundabout"); ("oneway", "no") ]);
+         (motorway, [ ("highway", "motorway") ]); (motorway, [ ("highway", "motorway_link"); ("oneway", "no") ]);
+         (primary, [ ("oneway", "reversible") ]); (footway, [ ("oneway", "yes") ]);
+       ]
+    = [ (4, 1); (5, -1); (4, 1); (0, 0); (4, 1); (0, 0); (0, 0); (0, 0) ])
+    "";
   (* Every layer of a bucket-b road, path or railway comes after every layer of the
      lower buckets of those classes, and the casing of a class before its inline. *)
   let layers = Layering.layers () in
   let pos f = List.filter_map Fun.id (Array.to_list (Array.mapi (fun i l -> if f l then Some i else None) layers)) in
   let ok = ref true in
-  for b = 1 to Layering.buckets - 1 do
-    let lower = pos (fun (l : Map_manifest.layer) -> Layering.layered l.cls && l.bucket < b) in
-    let upper = pos (fun (l : Map_manifest.layer) -> Layering.layered l.cls && l.bucket = b) in
+  for b = 1 to Layering.levels - 1 do
+    let level (l : Map_manifest.layer) = Map_manifest.level l.bucket in
+    let lower = pos (fun (l : Map_manifest.layer) -> Layering.layered l.cls && level l < b) in
+    let upper = pos (fun (l : Map_manifest.layer) -> Layering.layered l.cls && level l = b) in
     if List.fold_left max min_int lower > List.fold_left min max_int upper then ok := false
   done;
   Array.iteri
@@ -318,7 +333,29 @@ let test_layering () =
           (fun j (k : Map_manifest.layer) -> if k.pass = Casing && k.cls = l.cls && k.bucket = l.bucket && j > i then ok := false)
           layers)
     layers;
-  check "layering: higher buckets drawn above, casings before inlines" !ok ""
+  (* Arrows only for one-way buckets, after the inline of their class and bucket. *)
+  Array.iteri
+    (fun i (l : Map_manifest.layer) ->
+      if l.pass = Arrows then begin
+        if not (Map_manifest.oneway l.bucket) then ok := false;
+        Array.iteri
+          (fun j (k : Map_manifest.layer) -> if k.pass = Inline && k.cls = l.cls && k.bucket = l.bucket && j > i then ok := false)
+          layers
+      end)
+    layers;
+  check "layering: one-way arrows only on one-way buckets" (Array.exists (fun (l : Map_manifest.layer) -> l.pass = Arrows) layers) "";
+  check "layering: higher levels drawn above, casings before inlines, arrows after" !ok "";
+  (* Tiers: the one-way bit only where arrows are drawn, levels only where casings are. *)
+  let tb max_zoom = List.map (Layering.tier_bucket ~max_zoom) [ 0; 1; 2; 4; 5; 6 ] in
+  check
+    (Printf.sprintf "layering: tier buckets (arrows from %g, casings from %g)" Layering.arrow_zoom Layering.casing_zoom)
+    (Layering.arrow_zoom = 16. && Layering.casing_zoom = 12.
+    && tb infinity = [ 0; 1; 2; 4; 5; 6 ]
+    && tb 14. = [ 0; 1; 1; 0; 1; 1 ]
+    && tb 11. = [ 0; 0; 0; 0; 0; 0 ]
+    && Tiers.directed Tiers.defaults.(3)
+    && not (Array.exists Tiers.directed (Array.sub Tiers.defaults 0 3)))
+    (String.concat " " (List.map string_of_int (tb 14.)))
 
 (* ---- On an extract ---- *)
 
@@ -442,7 +479,8 @@ let check_labels name (m : Map_manifest.t) src =
             | l ->
                 (try Map_labels.check ~classes:(Array.length m.label_classes) l with Container.Format_error e -> fail "chunk %d: %s" i e);
                 if l.tier <> k then fail "chunk %d: tier %d filed under %d" i l.tier k;
-                if l.box <> c.box then fail "chunk %d: box differs from the manifest's" i;
+                (* The manifest's box holds the chunk's and the reach of its texts. *)
+                if not (Map_chunk.contains c.box l.box) then fail "chunk %d: box not within the manifest's" i;
                 if Array.length l.labels <> c.features then fail "chunk %d: %d labels, manifest says %d" i (Array.length l.labels) c.features;
                 for q = 0 to (Bigarray.Array1.dim l.points / 2) - 1 do
                   let x = l.origin_x +. l.points.{2 * q} and y = l.origin_y +. l.points.{(2 * q) + 1} in
@@ -540,7 +578,57 @@ let check_labels name (m : Map_manifest.t) src =
     shuffled.(j) <- t
   done;
   check (Printf.sprintf "%s: placement of tier %d at zoom 17 (%d of %d labels) independent of order" name k (Array.length p) (Array.length cands))
-    (sign cands p = sign shuffled (Label_place.place ~ppu shuffled)) ""
+    (sign cands p = sign shuffled (Label_place.place ~ppu shuffled)) "";
+  (* The chain (hysteresis) against a plain placement at each step's zoom, tier by tier:
+     point labels the plain placement shows and the chain does not (hidden by labels
+     kept from the steps below: the price of the hysteresis), at most 5% (or 3). *)
+  Array.iteri
+    (fun k chunks ->
+      let labels = List.concat_map (fun (l : Map_labels.t) -> List.map (fun b -> (l, b)) (Array.to_list l.labels)) chunks in
+      let cands =
+        List.map
+          (fun ((l : Map_labels.t), (b : Map_labels.label)) ->
+            let st = m.label_classes.(b.cls) in
+            let line = st.placement = Line && b.point_count >= 2 in
+            let n = if line then b.point_count else 1 in
+            {
+              Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
+              width = 7. *. float (String.length b.text); height = st.size_px *. 1.5; padding = st.padding_px; repeat = st.repeat_px;
+              max_angle = st.max_angle;
+              xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
+              ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
+            })
+          labels
+        |> Array.of_list
+      in
+      let zooms = Array.of_list (List.map (fun (_, (b : Map_labels.label)) -> (b.min_zoom, b.max_zoom)) labels) in
+      let tier = m.tiers.(k) in
+      let base = tier.min_zoom -. 0.5 and top = Float.min (tier.max_zoom +. 0.3) 19. in
+      if Array.length cands > 0 then begin
+        let c = Label_place.chain ~base cands zooms in
+        let shown = ref 0 and missed = ref 0 in
+        for step = 0 to Label_place.level ~base top do
+          let z = Label_place.step_zoom ~base step in
+          let chained = Option.get (Label_place.advance c step ~continue:(fun () -> true)) in
+          let elig = List.filter (fun i -> fst zooms.(i) < z +. Label_place.step && snd zooms.(i) > z) (List.init (Array.length cands) Fun.id) in
+          let sub = Array.of_list (List.map (fun i -> cands.(i)) elig) in
+          let plain = Label_place.place ~ppu:(Mercator.pixels_per_unit ~zoom:z) sub in
+          let mem i = Array.exists (fun (q : Label_place.placed) -> q.cand = i) chained in
+          Array.iter
+            (fun (q : Label_place.placed) ->
+              let i = List.nth elig q.cand in
+              if not cands.(i).line then begin
+                incr shown;
+                if not (mem i) then incr missed
+              end)
+            plain
+        done;
+        check
+          (Printf.sprintf "%s: tier %d, chain from zoom %.2f: %d of %d point labels of the plain placements hidden by kept ones" name k
+             base !missed !shown)
+          (!missed * 100 <= 5 * max 1 !shown || !missed <= 3) ""
+      end)
+    per_tier
 
 let check_map name db ~dir =
   let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
@@ -830,18 +918,43 @@ let check_lines name db tables =
   check (name ^ ": lines joined: segments unchanged (multiset per class and bucket)") (lost = 0)
     (Printf.sprintf "%d segments with a different count" lost);
   (* Ends per key and node, of the lines that may join. *)
+  (* Per key and node: the first ends and the last ends. A one-way key pairs a last
+     end with a first end only: min (firsts, lasts) junctions; others floor (n / 2). *)
   let ends = Hashtbl.create 4096 in
   Hashtbl.iter
     (fun _ (key, _, _, first, last, complete) ->
       if complete && first <> last then
-        List.iter (fun nd -> Hashtbl.replace ends (key, nd) (1 + Option.value ~default:0 (Hashtbl.find_opt ends (key, nd)))) [ first; last ])
+        List.iter
+          (fun (nd, is_last) ->
+            let f, l = Option.value ~default:(0, 0) (Hashtbl.find_opt ends (key, nd)) in
+            Hashtbl.replace ends (key, nd) (if is_last then (f, l + 1) else (f + 1, l)))
+          [ (first, false); (last, true) ])
     src;
-  let not_max = Hashtbl.fold (fun k e acc -> if Option.value ~default:0 (Hashtbl.find_opt per_node k) <> e / 2 then acc + 1 else acc) ends 0 in
+  let possible ((_, b, _), _) (f, l) = if Map_manifest.oneway b then min f l else (f + l) / 2 in
+  let not_max =
+    Hashtbl.fold
+      (fun k fl acc -> if Option.value ~default:0 (Hashtbl.find_opt per_node k) <> possible k fl then acc + 1 else acc)
+      ends 0
+  in
+  (* One-way chains: no member reversed, so the line runs in the direction of travel. *)
+  let reversed_oneway = ref 0 in
+  Hashtbl.iter
+    (fun w (_, rev, _) ->
+      match Hashtbl.find_opt src w with
+      | Some ((_, b, _), _, _, _, _, _) when Map_manifest.oneway b && rev -> incr reversed_oneway
+      | _ -> ())
+    places;
+  check (name ^ ": lines joined: no one-way member reversed") (!reversed_oneway = 0)
+    (Printf.sprintf "%d reversed" !reversed_oneway);
   let degree = Hashtbl.create 8 in
-  Hashtbl.iter (fun _ e -> Hashtbl.replace degree (min e 5) (1 + Option.value ~default:0 (Hashtbl.find_opt degree (min e 5)))) ends;
+  Hashtbl.iter
+    (fun _ (f, l) ->
+      let e = min (f + l) 5 in
+      Hashtbl.replace degree e (1 + Option.value ~default:0 (Hashtbl.find_opt degree e)))
+    ends;
   check (Printf.sprintf "%s: lines joined: %d junctions, each at a node ending both lines joined (exit, entry), same key" name !junctions)
     (!bad_junctions = 0) (Printf.sprintf "%d bad junctions" !bad_junctions);
-  check (name ^ ": lines joined: n ends of a key at a node give floor(n / 2) junctions") (not_max = 0)
+  check (name ^ ": lines joined: n ends of a key at a node give floor(n / 2) junctions (one-way: min (heads, tails))") (not_max = 0)
     (Printf.sprintf "%d nodes" not_max);
   Printf.printf "     ends of one key per node: %s\n"
     (String.concat ", " (List.map (fun k -> Printf.sprintf "%s: %d" (if k = 5 then "5+" else string_of_int k) (Option.value ~default:0 (Hashtbl.find_opt degree k))) [ 1; 2; 3; 4; 5 ]))
@@ -891,7 +1004,7 @@ let check_runs name db tables ~work =
   |> Q.iter_rows (fun r ->
       let ways = Array.of_list (Row.get r J.ways) and starts = Array.of_list (Row.get r J.starts) in
       let runs =
-        if Row.get r J.bucket > 0 then [ (0, Array.length ways - 1) ]
+        if Map_manifest.level (Row.get r J.bucket) > 0 then [ (0, Array.length ways - 1) ]
         else Line_merge.runs ~max_extent (Array.of_list (Row.get r J.lons)) (Array.of_list (Row.get r J.lats)) starts
       in
       if List.length runs > 1 then incr cut;
@@ -902,7 +1015,7 @@ let check_runs name db tables ~work =
           let id = Array.fold_left min max_int members in
           if Hashtbl.mem expected id then incr bad;
           Hashtbl.replace expected id ();
-          if b > a && Row.get r J.bucket = 0 then Hashtbl.replace several id ())
+          if b > a && Map_manifest.level (Row.get r J.bucket) = 0 then Hashtbl.replace several id ())
         runs);
   let not_once = Hashtbl.fold (fun _ n acc -> if n <> 1 then acc + 1 else acc) seen 0 in
   let line_classes = Hashtbl.create 64 in

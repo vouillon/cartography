@@ -51,6 +51,13 @@ void main() {
 }
 |}
 
+(* Mode 0: the capsule. Mode 1: one-way arrows inside the segment's quad (the road's
+   half width), pointing from its first point to its second: a shaft and a head,
+   antialiased by their distance, 8 to 12 CSS pixels long whatever the road's width
+   (wide roads with big arrows looked clumsy). [u_arrow] is (spacing, device pixels per
+   CSS pixel). A segment gets one arrow per spacing, evenly spaced, and none when
+   shorter than 0.4 spacing: a segment knows nothing of its neighbours, so a curve of
+   short segments with an arrow each would bristle with them. *)
 let fragment =
   {|#version 300 es
 precision highp float;
@@ -59,8 +66,28 @@ flat in float v_len;
 flat in vec2 v_butt;
 uniform vec4 u_colour;  // premultiplied
 uniform float u_half_width;
+uniform int u_mode;
+uniform vec2 u_arrow;
 out vec4 o_colour;
 void main() {
+  if (u_mode == 1) {
+    float hw = u_half_width;
+    float k = u_arrow.y;
+    float L = clamp(1.6 * hw, 8.0 * k, 12.0 * k);
+    if (v_len < max(L + 4.0 * k, 0.4 * u_arrow.x) || v_pos.x < 0.0 || v_pos.x > v_len) discard;
+    float n = max(1.0, floor(v_len / u_arrow.x));
+    float step = v_len / n;
+    float u = v_pos.x - (floor(v_pos.x / step) + 0.5) * step;
+    float v = abs(v_pos.y);
+    float hl = 0.45 * L, hh = min(0.8 * hw, 0.38 * L), sh = max(0.6 * k, 0.13 * hw);
+    float tip = 0.5 * L, u0 = tip - hl;
+    float d_tri = max(u0 - u, (v * hl - (tip - u) * hh) / length(vec2(hh, hl)));
+    float d_shaft = max(v - sh, max(-tip - u, u - u0 - 0.5));
+    float alpha = clamp(0.5 - min(d_tri, d_shaft), 0.0, 1.0);
+    if (alpha <= 0.0) discard;
+    o_colour = u_colour * alpha;
+    return;
+  }
   if ((v_butt.x > 0.5 && v_pos.x < 0.0) || (v_butt.y > 0.5 && v_pos.x > v_len)) discard;
   float d = length(vec2(v_pos.x - clamp(v_pos.x, 0.0, v_len), v_pos.y));
   float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0);
@@ -80,6 +107,8 @@ type t = {
   half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
   half_width : Js.number_t WebGL.uniformLocation Js.t;
   butt : int WebGL.uniformLocation Js.t;
+  mode : int WebGL.uniformLocation Js.t;
+  arrow : [ `vec2 ] WebGL.uniformLocation Js.t;
   colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   vao : WebGL2.vertexArrayObject Js.t;
 }
@@ -97,6 +126,8 @@ let create (gl : Gl.ctx) =
     half_viewport = Gl.uniform gl p "u_half_viewport";
     half_width = Gl.uniform gl p "u_half_width";
     butt = Gl.uniform gl p "u_butt";
+    mode = Gl.uniform gl p "u_mode";
+    arrow = Gl.uniform gl p "u_arrow";
     colour = Gl.uniform gl p "u_colour";
     vao = gl##createVertexArray;
   }
@@ -123,10 +154,15 @@ let bind_points t ~texture ~width =
 
 let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
 
-let draw ?(butt = false) t ~first ~count ~colour ~half_width =
+let draw ?(butt = false) ?arrows t ~first ~count ~colour ~half_width =
   let gl = t.gl in
   set_colour gl t.colour colour;
   gl##uniform1i t.butt (if butt then 1 else 0);
+  (match arrows with
+  | Some (spacing, dpr) ->
+      gl##uniform1i t.mode 1;
+      gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr)
+  | None -> gl##uniform1i t.mode 0);
   gl##uniform1f t.half_width (Js.float half_width);
   gl##uniform1i t.first first;
   gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))

@@ -7,7 +7,7 @@
    routing runtime, default data/routing.wasm), [profile] (car, bicycle, foot),
    [route=lon,lat;lon,lat]; chunked maps: [decoder=ocaml|bytes] (the coded triangles
    decoded by OCaml instead of the Rust wasm module), [tier=K] (force a tier),
-   [cache=MB], [layering=0]. [window.__map] is a debug and test hook (see
+   [cache=MB], [layering=0], [casing=0] (no road casings: to measure their cost). [window.__map] is a debug and test hook (see
    web/README.md). *)
 
 open Js_of_ocaml
@@ -68,6 +68,7 @@ let chunk_lines app =
           (if s.uploads = 0 then 0. else s.upload_ms /. float s.uploads)
           s.upload_max_ms;
       ]
+      @ Offline.hud_line s (* M8: the offline store *)
       @
       match app.labels with
       | None -> []
@@ -451,6 +452,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             f (Js.wrap_callback (fun () ->
                  Chunk_loader.update l app.cam;
                  Option.iter (fun ll -> Label_layer.update ll app.cam (Chunk_loader.labels l)) app.labels;
+                 (* M9: what this update changed is drawn (and laid out) by a frame. *)
+                 (match app.labels with Some ll when Label_layer.animating ll -> request app | _ -> ());
                  Js.bool
                    (Chunk_loader.settled l
                    && match app.labels with Some ll -> Label_layer.settled ll app.cam | None -> true)));
@@ -492,6 +495,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                            ("atlasResets", float s.atlas.resets); ("atlasUploads", float s.atlas.uploads); ("rasterised", float s.atlas.rasterised);
                            ("rasterMs", s.atlas.raster_ms); ("measured", float s.atlas.measured);
                            ("measureMs", s.atlas.measure_ms);
+                           (* M9, second round. *)
+                           ("atlasEvictions", float s.atlas.evictions); ("jobs", float s.jobs);
+                           ("jobMs", s.job_ms); ("jobMaxMs", s.job_max_ms); ("jobFrames", float s.job_frames);
+                           ("jobWorkMs", s.job_work_ms); ("jobMaxWorkMs", s.job_max_work_ms);
                          |]))));
           set "setLabels"
             (f (Js.wrap_callback (fun b ->
@@ -665,6 +672,9 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
   | _ -> ());
   render app;
   install_hook app ~zero_copy;
+  (* M8: the offline store's hooks, the service worker of the app shell. *)
+  Offline.install_hook ();
+  Offline.register_shell param;
   (* bench=NAME (benchmode=warm|cold, frames=N): the benchmark mode, once loaded. *)
   (match param "bench" with
   | Some name -> (
@@ -723,11 +733,13 @@ let start_map hud url buf ~fetch_ms ~routing =
     | _, Some w -> Wasm w
   in
   let renderer = Chunk_renderer.create ~decoder gl m in
+  (* M9: [casing=0] leaves road casings out (to measure their cost). *)
+  if param "casing" = Some "0" then Chunk_renderer.set_casing renderer false;
   let data_url = Filename.concat (Filename.dirname url) m.data in
   let app = ref None in
   let on_change () = Option.iter request !app in
   let limit = Option.bind (param "cache") float_of_string_opt |> Option.map (fun mb -> int_of_float (mb *. 1048576.)) in
-  let loader = Chunk_loader.create ?limit renderer m ~data_url ~on_change in
+  let loader = Chunk_loader.create ?store:!Offline.store ?limit renderer m ~data_url ~on_change in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   if param "layering" = Some "0" then Chunk_renderer.set_layering renderer false;
   (* labels=0: none (M9). *)
@@ -748,7 +760,10 @@ let start_map hud url buf ~fetch_ms ~routing =
     start ?labels hud ~url ~scene:(Chunked (renderer, loader)) ~gl ~canvas ~frame:m.frame ~background:m.background ~info
       ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
   in
-  app := Some a
+  app := Some a;
+  (* M8: the manifest's chunks for the offline store, the region download panel. *)
+  Offline.register_map ~url m;
+  Offline.install_regions ~cam:a.cam ~map_url:url ~data_url m ~routing:(fun () -> Option.map Route_ui.routing a.route)
 
 let fetch_buffer url =
   Fetch.fetch (Js.string url)
@@ -780,15 +795,16 @@ let rec load_routing ~pack =
 and load_routing_from url =
       let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
       let t0 = now () in
-      Promise.all [ fetch_buffer wasm; fetch_buffer url ]
+      Promise.all [ fetch_buffer wasm; Offline.fetch_manifest url (* M8: or the stored copy *) ]
       |> Promise.then_ (function
         | [ w; p ] ->
             let fetch_ms = now () -. t0 in
             Routing.instantiate w
             |> Promise.then_ (fun exports ->
                 let t1 = now () in
-                Routing.open_any exports p ~url ~hybrid:(param "routemode" = Some "hybrid")
+                Routing.open_any ?store:!Offline.store exports p ~url ~hybrid:(param "routemode" = Some "hybrid")
                 |> Promise.map (fun r ->
+                Offline.register_routing ~url r;
                 let open_ms = now () -. t1 in
                 Some
                   ( r,
@@ -812,11 +828,12 @@ let () =
     | Failure m -> fail hud m
     | e -> fail hud (Printf.sprintf "%s" (Printexc.to_string e))
   in
-  let map = fetch_buffer url |> Promise.map (fun buf -> (buf, now () -. t0)) in
+  (* M8: the offline store opens first; the manifests come from it when offline. *)
+  let map = Offline.start param |> Promise.then_ (fun () -> Offline.fetch_manifest url) |> Promise.map (fun buf -> (buf, now () -. t0)) in
   ignore
     (Promise.all
        [
-         Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (load_routing ~pack:url);
+         Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (Offline.start param |> Promise.then_ (fun () -> load_routing ~pack:url));
          Promise.map (fun () -> `Tricodec) (load_tricodec ~chunked);
        ]
     |> Promise.map

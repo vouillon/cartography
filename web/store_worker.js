@@ -1,0 +1,495 @@
+// The offline store (M8): a dedicated worker owning the app's data in the origin private
+// file system (OPFS). The page talks to it through web/store.ml (which documents the
+// protocol from the page's side); this file is the other side.
+//
+// Why a worker (measured in headless Chrome, 128 KiB chunks, see web/README.md
+// "Offline"): reading a chunk with OPFS's asynchronous API on the main thread costs the
+// main thread 0.18 to 0.26 ms per chunk (as much as uploading it); read here with
+// getFile() it costs the main thread 0.03 to 0.13 ms (the message and the transferred
+// buffer). The worker also hashes what it receives (85 MB/s alone, 35 to 40 MB/s
+// measured in the app under load) and writes with FileSystemSyncAccessHandle, both off
+// the main thread.
+//
+// Layout, under the OPFS directory "osm-ng-store":
+//   c/KEY        one file per content unit, named by its content hash: "m" + the
+//                BLAKE2b-128 of a map or label chunk (the hash in its map manifest),
+//                "r" + the hash64 of a routing chunk (in its .rcells manifest). The same
+//                key always names the same bytes, so a regenerated map can never be
+//                mixed with old chunks: its manifest names other keys.
+//   d/ID         the last manifest seen for a URL (ID: BLAKE2b-128 of the URL).
+//   t/           files being written; emptied at start.
+//   index.json   sizes and last-use times of the files, the datasets (URL -> manifest
+//                identity and the keys it names), the downloaded regions.
+//
+// Crash safety: a file is written under t/, flushed, then moved into c/ or d/ (an
+// atomic rename), so c/KEY is either absent or complete; index.json is written the same
+// way. A file is only stored after its hash was checked against its key (bytes fetched
+// from a server that regenerated its data since the manifest was read are refused, never
+// stored). At start, c/ is listed and reconciled with the index (a file the index does
+// not know is kept with its size; an index entry without its file is dropped).
+//
+// Eviction: least recently used first, among the files no downloaded region holds, when
+// their bytes exceed the cap. A routing chunk loaded in the page's routing runtime may be
+// evicted: the runtime holds its own copy (copied into its memory at load), so the store
+// copy only serves later page loads.
+//
+// Several tabs: each has its own worker and index in memory; files are only ever added
+// whole or removed, so a tab finding a file gone treats it as a miss (refetch), and the
+// index written last wins (it is reconciled with c/ at the next start).
+'use strict';
+importScripts('store_hash.js');
+const { blake2b128, hash64 } = self.StoreHash;
+
+const ROOT = 'osm-ng-store';
+let root, cdir, ddir, tdir;
+let cap = Infinity;
+const entries = new Map(); // key -> { size, atime }
+let datasets = {}; // url -> { identity, keys: [key] }
+let regions = {}; // name -> { name, box, map, routing, keys, bytes, created }
+const pins = new Map(); // key -> count (regions, downloads in progress)
+const pending = new Map(); // download tag -> keys pinned
+let totalBytes = 0;
+const counters = {
+  hits: 0, misses: 0, readBytes: 0, readMs: 0, puts: 0, putBytes: 0, writeMs: 0, evictions: 0,
+  evictedBytes: 0, stale: 0, fetches: 0, fetchedBytes: 0, hashMs: 0, failedWrites: 0, corrupt: 0,
+};
+const aborts = new Map(); // fetch id -> AbortController
+let queue = Promise.resolve(); // writes and removals, one at a time
+let writesPending = 0;
+let persistTimer = null;
+let ready = null;
+
+const now = () => Date.now();
+const post = (msg, transfer) => postMessage(msg, transfer || []);
+
+function verify(key, bytes) {
+  const t0 = performance.now();
+  const ok = key[0] === 'm' ? blake2b128(bytes) === key.slice(1) : key[0] === 'r' ? hash64(bytes) === key.slice(1) : false;
+  counters.hashMs += performance.now() - t0;
+  return ok;
+}
+
+const pinned = (key) => (pins.get(key) || 0) > 0;
+function pinnedBytes() {
+  let b = 0;
+  for (const [k, n] of pins) if (n > 0 && entries.has(k)) b += entries.get(k).size;
+  return b;
+}
+function pin(keys, d) {
+  for (const k of keys) {
+    const n = (pins.get(k) || 0) + d;
+    if (n > 0) pins.set(k, n);
+    else pins.delete(k);
+  }
+}
+
+// ---- The serial queue of writes and removals ----
+
+function enqueue(f) {
+  writesPending++;
+  const p = queue.then(f).catch((e) => {
+    counters.failedWrites++;
+    console.warn('store: ' + e);
+  }).finally(() => writesPending--);
+  queue = p;
+  return p;
+}
+
+let tmpSeq = 0;
+// Writes bytes to dir/name atomically: a temporary file, flushed, then moved.
+async function writeAtomic(dir, name, bytes) {
+  const tmp = `${name}.${now()}.${tmpSeq++}`;
+  const fh = await tdir.getFileHandle(tmp, { create: true });
+  const h = await fh.createSyncAccessHandle();
+  try {
+    h.truncate(0);
+    let at = 0;
+    while (at < bytes.length) at += h.write(bytes.subarray(at), { at });
+    h.flush();
+  } finally {
+    h.close();
+  }
+  await fh.move(dir, name);
+}
+
+function store(key, bytes) {
+  if (entries.has(key)) {
+    entries.get(key).atime = now();
+    return Promise.resolve();
+  }
+  return enqueue(async () => {
+    if (entries.has(key)) return;
+    const t0 = performance.now();
+    await writeAtomic(cdir, key, bytes);
+    counters.writeMs += performance.now() - t0;
+    entries.set(key, { size: bytes.length, atime: now() });
+    totalBytes += bytes.length;
+    counters.puts++;
+    counters.putBytes += bytes.length;
+    post({ ev: 'stored', key });
+    evict();
+    schedulePersist();
+  });
+}
+
+function remove(keys) {
+  const gone = [];
+  for (const k of keys) {
+    const e = entries.get(k);
+    if (!e) continue;
+    entries.delete(k);
+    totalBytes -= e.size;
+    gone.push(k);
+  }
+  if (gone.length) {
+    post({ ev: 'removed', keys: gone });
+    enqueue(async () => {
+      for (const k of gone) await cdir.removeEntry(k).catch(() => {});
+    });
+    schedulePersist();
+  }
+  return gone;
+}
+
+// Least recently used first, among the files no region or download holds.
+function evict() {
+  let over = totalBytes - pinnedBytes() - cap;
+  if (over <= 0) return;
+  const victims = [...entries].filter(([k]) => !pinned(k)).sort((a, b) => a[1].atime - b[1].atime);
+  const keys = [];
+  for (const [k, e] of victims) {
+    if (over <= 0) break;
+    keys.push(k);
+    over -= e.size;
+    counters.evictions++;
+    counters.evictedBytes += e.size;
+  }
+  remove(keys);
+}
+
+// ---- The index ----
+
+function schedulePersist() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    enqueue(persist);
+  }, 1000);
+}
+
+async function persist() {
+  const index = {
+    version: 1,
+    entries: [...entries].map(([k, e]) => [k, e.size, e.atime]),
+    datasets,
+    regions,
+  };
+  await writeAtomic(root, 'index.json', new TextEncoder().encode(JSON.stringify(index)));
+}
+
+async function persistNow() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  await enqueue(persist);
+}
+
+async function readIndex() {
+  try {
+    const f = await (await root.getFileHandle('index.json')).getFile();
+    const index = JSON.parse(await f.text());
+    if (index.version !== 1) return null;
+    return index;
+  } catch {
+    return null;
+  }
+}
+
+async function open(clear) {
+  const opfs = await navigator.storage.getDirectory();
+  if (clear) await opfs.removeEntry(ROOT, { recursive: true }).catch(() => {});
+  root = await opfs.getDirectoryHandle(ROOT, { create: true });
+  cdir = await root.getDirectoryHandle('c', { create: true });
+  ddir = await root.getDirectoryHandle('d', { create: true });
+  // Leftovers of interrupted writes.
+  await root.removeEntry('t', { recursive: true }).catch(() => {});
+  tdir = await root.getDirectoryHandle('t', { create: true });
+  const index = (await readIndex()) || { entries: [], datasets: {}, regions: {} };
+  const known = new Map(index.entries.map(([k, size, atime]) => [k, { size, atime }]));
+  entries.clear();
+  totalBytes = 0;
+  for await (const [name, handle] of cdir.entries()) {
+    let e = known.get(name);
+    if (!e) {
+      // Written after the last index: keep it (it is whole: see writeAtomic).
+      try {
+        e = { size: (await handle.getFile()).size, atime: 0 };
+      } catch {
+        continue;
+      }
+    }
+    entries.set(name, e);
+    totalBytes += e.size;
+  }
+  datasets = index.datasets || {};
+  regions = index.regions || {};
+  pins.clear();
+  for (const r of Object.values(regions)) pin(r.keys, 1);
+}
+
+// ---- Fetching through the worker: hashed before it reaches the page or the disk ----
+
+async function fetchRange(m) {
+  const controller = new AbortController();
+  aborts.set(m.id, controller);
+  try {
+    const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, signal: controller.signal, cache: 'no-store' });
+    if (resp.status !== 206 && resp.status !== 200) throw new Error(`${m.url}: HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    counters.fetches++;
+    counters.fetchedBytes += buf.byteLength;
+    const base = resp.status === 200 ? 0 : m.first;
+    const chunks = [];
+    const transfer = [];
+    for (const [key, offset, length] of m.items) {
+      const pos = offset - base;
+      if (pos < 0 || pos + length > buf.byteLength) throw new Error(`${m.url}: answer of ${buf.byteLength} bytes misses ${offset}+${length}`);
+      const bytes = new Uint8Array(buf, pos, length);
+      if (!verify(key, bytes)) {
+        counters.stale++;
+        chunks.push([key, null]);
+        continue;
+      }
+      const copy = bytes.slice();
+      chunks.push([key, copy.buffer]);
+      transfer.push(copy.buffer);
+      if (m.store) store(key, bytes);
+    }
+    post({ id: m.id, status: resp.status, bytes: buf.byteLength, chunks }, transfer);
+  } catch (e) {
+    post({ id: m.id, error: String(e && e.message ? e.message : e), aborted: e && e.name === 'AbortError' });
+  } finally {
+    aborts.delete(m.id);
+  }
+}
+
+async function get(m) {
+  const e = entries.get(m.key);
+  if (!e || (m.length >= 0 && e.size !== m.length)) {
+    counters.misses++;
+    post({ id: m.id, miss: true });
+    return;
+  }
+  const t0 = performance.now();
+  try {
+    const f = await (await cdir.getFileHandle(m.key)).getFile();
+    if (m.length >= 0 && f.size !== m.length) throw new Error('size');
+    const buf = await f.arrayBuffer();
+    if (m.verify && !verify(m.key, new Uint8Array(buf))) throw new Error('hash');
+    e.atime = now();
+    counters.hits++;
+    counters.readBytes += buf.byteLength;
+    counters.readMs += performance.now() - t0;
+    schedulePersist();
+    post({ id: m.id, buf }, [buf]);
+  } catch (err) {
+    // Gone (another tab evicted it) or damaged: a miss; the page fetches it again.
+    if (String(err && err.message) !== 'size' && String(err && err.message) !== 'hash') {
+      if (entries.has(m.key)) {
+        totalBytes -= entries.get(m.key).size;
+        entries.delete(m.key);
+        post({ ev: 'removed', keys: [m.key] });
+      }
+    } else {
+      counters.corrupt++;
+      remove([m.key]);
+    }
+    counters.misses++;
+    post({ id: m.id, miss: true });
+  }
+}
+
+// ---- Manifests ----
+
+const datasetFile = (url) => 'd' + blake2b128(new TextEncoder().encode(url));
+
+async function manifest(m) {
+  const old = datasets[m.url];
+  if (m.bytes) {
+    // Online: this is the current manifest. A new identity replaces the stored copy
+    // (atomically), then the index.
+    const bytes = new Uint8Array(m.bytes);
+    const identity = blake2b128(bytes);
+    const changed = !old || old.identity !== identity;
+    if (changed) {
+      await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
+      datasets[m.url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
+      await persistNow();
+    }
+    post({ id: m.id, identity, previous: old ? old.identity : null, changed });
+    return;
+  }
+  // Offline: the stored copy, if any.
+  try {
+    const f = await (await ddir.getFileHandle(datasetFile(m.url))).getFile();
+    const buf = await f.arrayBuffer();
+    const identity = blake2b128(new Uint8Array(buf));
+    post({ id: m.id, buf, identity, previous: old ? old.identity : null }, [buf]);
+  } catch {
+    post({ id: m.id, miss: true });
+  }
+}
+
+// The keys of a dataset's current manifest. When its identity changed, the keys of the
+// previous version that nothing else names (another dataset, a region) are removed:
+// the old map is dropped once the new one is in use.
+function dataset(m) {
+  const d = datasets[m.url] || (datasets[m.url] = { identity: m.identity, keys: [] });
+  const before = d.keys;
+  d.keys = m.keys;
+  d.identity = m.identity;
+  let dropped = 0;
+  if (before.length && d.previous && d.previous !== m.identity) {
+    const live = new Set(m.keys);
+    for (const [u, o] of Object.entries(datasets)) if (u !== m.url) for (const k of o.keys) live.add(k);
+    for (const r of Object.values(regions)) for (const k of r.keys) live.add(k);
+    dropped = remove(before.filter((k) => !live.has(k))).length;
+  }
+  delete d.previous;
+  schedulePersist();
+  post({ id: m.id, dropped });
+}
+
+// ---- Regions ----
+
+async function regionCommit(m) {
+  const missing = m.keys.filter((k) => !entries.has(k));
+  if (missing.length) {
+    post({ id: m.id, error: `${missing.length} chunks missing`, missing: missing.slice(0, 20) });
+    return;
+  }
+  const keys = pending.get(m.tag) || [];
+  pending.delete(m.tag);
+  const old = regions[m.name];
+  regions[m.name] = { name: m.name, box: m.box, map: m.map, routing: m.routing, keys: m.keys, bytes: m.bytes, created: now() };
+  pin(m.keys, 1);
+  pin(keys, -1);
+  if (old) pin(old.keys, -1);
+  await persistNow(); // the commit: the region exists once index.json says so
+  post({ id: m.id, ok: true });
+}
+
+function regionDelete(m) {
+  const r = regions[m.name];
+  if (r) {
+    delete regions[m.name];
+    pin(r.keys, -1);
+    evict();
+    schedulePersist();
+  }
+  post({ id: m.id, ok: !!r });
+}
+
+async function stats(m) {
+  let estimate = null;
+  try {
+    estimate = await navigator.storage.estimate();
+  } catch {}
+  post({
+    id: m.id,
+    entries: entries.size,
+    bytes: totalBytes,
+    pinnedBytes: pinnedBytes(),
+    cap: cap === Infinity ? -1 : cap,
+    writesPending,
+    ...counters,
+    usage: estimate ? estimate.usage : -1,
+    quota: estimate ? estimate.quota : -1,
+    regions: Object.values(regions).map((r) => ({ name: r.name, box: r.box, map: r.map, routing: r.routing, keys: r.keys.length, bytes: r.bytes, created: r.created })),
+    datasets: Object.entries(datasets).map(([url, d]) => ({ url, identity: d.identity, keys: d.keys.length })),
+    // The keys themselves, when asked (tests).
+    keys: m.keys ? [...entries.keys()] : undefined,
+    sizes: m.keys ? [...entries.values()].map((e) => e.size) : undefined,
+  });
+}
+
+// ---- Messages ----
+
+onmessage = (ev) => {
+  const m = ev.data;
+  if (m.op === 'init') {
+    cap = m.cap >= 0 ? m.cap : Infinity;
+    // Writes need sync access handles (workers only, hence tested here, not on the page).
+    if (typeof FileSystemSyncAccessHandle === 'undefined' || !navigator.storage || !navigator.storage.getDirectory) {
+      post({ id: m.id, error: 'no OPFS sync access handles in workers' });
+      return;
+    }
+    ready = open(!!m.clear).then(
+      () => {
+        evict();
+        post({ id: m.id, keys: [...entries.keys()], bytes: totalBytes, datasets: Object.fromEntries(Object.entries(datasets).map(([u, d]) => [u, d.identity])) });
+      },
+      (e) => post({ id: m.id, error: String(e && e.message ? e.message : e) }),
+    );
+    return;
+  }
+  ready.then(() => {
+    switch (m.op) {
+      case 'get': return get(m);
+      case 'fetch': return fetchRange(m);
+      case 'abort': {
+        const c = aborts.get(m.fetch);
+        if (c) c.abort();
+        return;
+      }
+      case 'put': {
+        const bytes = new Uint8Array(m.buf);
+        if (!verify(m.key, bytes)) {
+          counters.stale++;
+          return post({ id: m.id, ok: false });
+        }
+        return store(m.key, bytes).then(() => post({ id: m.id, ok: true }));
+      }
+      case 'remove': remove(m.keys); return post({ id: m.id });
+      case 'manifest': return manifest(m);
+      case 'dataset': return dataset(m);
+      case 'pin': {
+        pending.set(m.tag, (pending.get(m.tag) || []).concat(m.keys));
+        pin(m.keys, 1);
+        return post({ id: m.id });
+      }
+      case 'unpin': {
+        pin(pending.get(m.tag) || [], -1);
+        pending.delete(m.tag);
+        evict();
+        return post({ id: m.id });
+      }
+      case 'region': return regionCommit(m);
+      case 'regionDelete': return regionDelete(m);
+      case 'cap': cap = m.cap >= 0 ? m.cap : Infinity; evict(); return post({ id: m.id });
+      case 'stats': return stats(m);
+      case 'idle': return (async () => {
+        await queue;
+        await persistNow();
+        await queue;
+        post({ id: m.id });
+      })();
+      case 'clear': return (async () => {
+        for (const c of aborts.values()) c.abort();
+        await queue;
+        const keys = [...entries.keys()];
+        await open(true);
+        regions = {};
+        datasets = {};
+        pins.clear();
+        pending.clear();
+        post({ ev: 'removed', keys });
+        await persistNow();
+        post({ id: m.id });
+      })();
+      default:
+        post({ id: m.id, error: 'unknown op ' + m.op });
+    }
+  });
+};

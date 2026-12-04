@@ -54,6 +54,7 @@ type t = {
   decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
+  mutable casing : bool;
   mutable last_decode_ms : float;
   mutable draws : int;
   flat_layers : Map_manifest.layer array;  (** Sorted by style z: layering off. *)
@@ -75,10 +76,13 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
       f_colour = Gl.uniform gl p "u_colour";
     }
   in
+  (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
   let flat_layers =
     Array.to_list m.layers
+    |> List.filter (fun (l : Map_manifest.layer) -> l.pass <> Arrows)
     |> List.stable_sort (fun (a : Map_manifest.layer) b ->
-        compare (a.z - (a.bucket * m.layer_step), a.cls, a.bucket) (b.z - (b.bucket * m.layer_step), b.cls, b.bucket))
+        let flat (l : Map_manifest.layer) = l.z - (Map_manifest.level l.bucket * m.layer_step) in
+        compare (flat a, a.cls, a.bucket) (flat b, b.cls, b.bucket))
     |> Array.of_list
   in
   {
@@ -91,6 +95,7 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
     decoder;
     kinds = [ Triangles; Segments ];
     layering = true;
+    casing = true;
     last_decode_ms = 0.;
     draws = 0;
     flat_layers;
@@ -101,6 +106,7 @@ let decoder_name t = match t.decoder with Direct -> "ocaml" | Via_bytes -> "byte
 let overlays t = t.overlays
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
+let set_casing t b = t.casing <- b
 let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
@@ -189,13 +195,37 @@ let draw ?labels t (cam : Camera.t) passes =
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
   let layers = if t.layering then m.layers else t.flat_layers in
-  let butt (l : Map_manifest.layer) = t.layering && (l.pass = Casing || l.pass = Inline) && l.bucket > 0 in
+  let butt (l : Map_manifest.layer) = t.layering && (l.pass = Casing || l.pass = Inline) && Map_manifest.level l.bucket > 0 in
+  (* Arrows about every 90 CSS pixels along a segment. *)
+  let arrows (l : Map_manifest.layer) = if l.pass = Arrows then Some (90. *. cam.dpr, cam.dpr) else None in
+  (* Consecutive line layers of one class and pass with the same paint (a road's one-way
+     and two-way buckets of a level): drawn as one, chunk by chunk, and as one call
+     where the chunk's groups are adjacent (the groups are sorted by bucket, so they are
+     when no bridge group of the class lies between). Their order does not matter:
+     blending a colour over itself commutes, up to the rounding of the 8-bit target
+     (measured against drawing them apart: 0 to 313 pixels of a 1280 x 813 view differ,
+     by 1 or 2 of 255, where two antialiased edges overlap). *)
+  let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
+    t.layering && a.kind = Segments && b.kind = Segments && a.cls = b.cls && a.pass = b.pass && a.pass <> Arrows
+    && a.paint = b.paint && butt a = butt b
+  in
+  let n_layers = Array.length layers in
+  let rec run_end i = if i + 1 < n_layers && same layers.(i) layers.(i + 1) then run_end (i + 1) else i in
   List.iter
     (fun chunks ->
-      Array.iter
-        (fun (l : Map_manifest.layer) ->
-          if cam.zoom >= l.paint.min_zoom && List.mem l.kind t.kinds then begin
+      let i = ref 0 in
+      while !i < n_layers do
+        let l = layers.(!i) in
+        let last = run_end !i in
+        let first_layer = !i in
+        i := last + 1;
+          if cam.zoom >= l.paint.min_zoom && List.mem l.kind t.kinds && (t.casing || l.pass <> Casing) then begin
             let key = (l.cls * m.buckets) + l.bucket in
+            (* A fade from min_zoom (buildings): the colour's alpha. *)
+            let colour =
+              let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
+              if o >= 1. then l.paint.colour else { l.paint.colour with a = l.paint.colour.a *. o }
+            in
             match l.kind with
             | Triangles ->
                 let first = ref true in
@@ -205,7 +235,7 @@ let draw ?labels t (cam : Camera.t) passes =
                     | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
                         use `Fill;
                         if !first then begin
-                          Line_program.set_colour gl t.fp.f_colour l.paint.colour;
+                          Line_program.set_colour gl t.fp.f_colour colour;
                           first := false
                         end;
                         gl##bindTexture gl##._TEXTURE_2D_ c.texture;
@@ -221,22 +251,36 @@ let draw ?labels t (cam : Camera.t) passes =
                 let half = Map_pack.width_px m.frame l.paint ~zoom:cam.zoom *. cam.dpr /. 2. in
                 List.iter
                   (fun c ->
-                    match c.groups.(key) with
-                    | Some gr when gr.point_count > 1 ->
-                        use `Line;
-                        Line_program.bind_points t.line ~texture:c.texture ~width:c.width;
-                        let cx, cy = centre c in
-                        Line_program.set_centre t.line cx cy;
-                        (* Bridges end square, so that their casing does not cut
-                           across the road they continue. *)
-                        Line_program.draw t.line ~butt:(butt l) ~first:gr.point_first ~count:gr.point_count
-                          ~colour:l.paint.colour ~half_width:half;
-                        incr calls;
-                        segments := !segments + gr.point_count - 1
-                    | _ -> ())
+                    (* The ranges of points to draw: the run's groups present, adjacent
+                       ones coalesced. *)
+                    let ranges = ref [] in
+                    for j = first_layer to last do
+                      let lj = layers.(j) in
+                      match c.groups.((lj.cls * m.buckets) + lj.bucket) with
+                      | Some gr when gr.point_count > 1 -> (
+                          match !ranges with
+                          | (f, n) :: rest when f + n = gr.point_first -> ranges := (f, n + gr.point_count) :: rest
+                          | rs -> ranges := (gr.point_first, gr.point_count) :: rs)
+                      | _ -> ()
+                    done;
+                    if !ranges <> [] then begin
+                      use `Line;
+                      Line_program.bind_points t.line ~texture:c.texture ~width:c.width;
+                      let cx, cy = centre c in
+                      Line_program.set_centre t.line cx cy;
+                      List.iter
+                        (fun (first, count) ->
+                          (* Bridges end square, so that their casing does not cut
+                             across the road they continue. *)
+                          Line_program.draw t.line ~butt:(butt l) ?arrows:(arrows l) ~first ~count ~colour
+                            ~half_width:half;
+                          incr calls;
+                          segments := !segments + count - 1)
+                        (List.rev !ranges)
+                    end)
                   chunks
-          end)
-        layers)
+          end
+      done)
     passes;
   let lc = match labels with Some f -> f () | None -> 0 in
   let oc, os = Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr in

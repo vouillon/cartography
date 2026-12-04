@@ -13,7 +13,18 @@
     rest, nearest to the view centre first,
     at most [max_in_flight] at a time. A request none of whose chunks is still wanted
     is aborted ([AbortController]). An answer of 200 (a server ignoring ranges) is
-    handled too (the chunks are then found at their offset in the whole file).
+    handled too (the chunks are then found at their offset in the whole file). A
+    request that fails (offline, an HTTP error) leaves its chunks waiting 1 s, then 2,
+    4... up to 30 s before they are asked again.
+
+    {b Offline store} (M8, with [?store]): a missing chunk whose key
+    ({!Store.map_key} of its hash) is in the store is read from it (up to 16 at a time,
+    not an HTTP request); the others are fetched by range as above, but through the
+    store's worker ({!Store.fetch}), which checks each chunk against the manifest's hash
+    before the page sees it or the disk keeps it. A chunk whose bytes do not match (the
+    server rebuilt the map since the manifest was read) is never drawn nor asked for
+    again ([stale] in {!stats}, an error reported). The GPU cache below is unchanged: the
+    store is the level under it.
 
     {b Upload.} Each chunk of an answer is read in place ({!Map_format.Map_chunk.read} on
     a sub-source of the response's [ArrayBuffer], no copy) and uploaded
@@ -55,8 +66,8 @@ type stats = {
   in_flight : int;  (** Chunks being fetched. *)
   cached_bytes : int;
   limit_bytes : int;
-  fetched_bytes : float;
-  requests : int;
+  fetched_bytes : float;  (** Bytes received: from the network (gaps included) and the store. *)
+  requests : int;  (** HTTP requests (store reads are not counted). *)
   aborted : int;  (** Requests cancelled. *)
   uploads : int;
   upload_ms : float;  (** Main-thread time to read and upload the chunks, in all. *)
@@ -69,6 +80,9 @@ type stats = {
   zero_copy : bool;  (** The last chunk read was a view of its response's buffer. *)
   label_chunks : int;  (** Label chunks of the tier in the view (with the margin). *)
   labels_complete : bool;
+  store_hits : int;  (** Chunks read from the offline store. *)
+  store_bytes : float;  (** Their bytes (counted in [fetched_bytes] too). *)
+  stale : int;  (** Chunks refused: their bytes on the server differ from the manifest. *)
 }
 
 val create :
@@ -77,6 +91,7 @@ val create :
   ?max_gap:int ->
   ?margin:float ->
   ?hysteresis:float ->
+  ?store:Store.t ->
   Chunk_renderer.t ->
   Map_format.Map_manifest.t ->
   data_url:string ->
@@ -113,7 +128,8 @@ val forget_tier : t -> unit
 (** The next {!update} chooses the tier from the zoom alone (no hysteresis). *)
 
 val reset : t -> unit
-(** Aborts every request and frees every chunk: a cold cache (benchmarks). *)
+(** Aborts every request and frees every chunk: a cold cache (benchmarks). The offline
+    store is left as it is. *)
 
 val set_tier : t -> int option -> unit
 (** Forces a tier ([None]: by zoom). *)
@@ -121,5 +137,5 @@ val set_tier : t -> int option -> unit
 val set_limit : t -> int -> unit
 val manifest : t -> Map_format.Map_manifest.t
 val log : t -> Js.Unsafe.any
-(** Requests made: [[first, last, chunks, status]] (status: 0 in flight, 1 done, 2
+(** HTTP requests made: [[first, last, chunks, status]] (status: 0 in flight, 1 done, 2
     aborted, 3 failed). *)

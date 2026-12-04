@@ -111,6 +111,11 @@ module Feature : sig
   val hilbert : int E.t
 end
 
+val directed : tier -> bool
+(** The tier draws one-way arrows ([max_zoom] above {!Layering.arrow_zoom}): its lines
+    are those joined with one-way keys ({!Line_merge.materialize}), the others' those
+    joined without. *)
+
 val sources : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t list
 (** The classified features of every source table, in the schema of the tier tables
     without [piece] (one query per table: polygons, lines, coastlines, sea). A new source
@@ -118,7 +123,8 @@ val sources : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t list
     {!Line_merge.Joined}), the lines and coastlines are taken from it, joined end to end
     (one row per chain, named by its smallest way; with [~tier] of finite [chain_px], one
     row per run of the chain, named by its smallest way); else from the feature tables,
-    one row per way. *)
+    one row per way. With [~tier], buckets are {!Layering.tier_bucket} of the tier's
+    [max_zoom]. *)
 
 val classified : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t
 (** The union of {!sources}. *)

@@ -48,11 +48,24 @@ void main() {
 |}
 
 type cand = {
-  mutable c : P.candidate;  (** Its size measured at the first placement that shows it. *)
-  mutable measured : bool;
+  mutable c : P.candidate;  (** Its size measured by the job. *)
   total_m : float;  (** Path length. *)
   min_zoom : float;
   max_zoom : float;
+}
+
+(* The candidates of one set of label chunks, measured a few at a time, then placed
+   by the chain of steps ({!Label_place.chain}), a few candidates at a time. *)
+type job = {
+  key : int list;  (** The set's label chunks. *)
+  cands : cand array;
+  base : float;  (** The least zoom of the set's tier, less 0.5. *)
+  mutable measured : int;  (** [cands.(0 .. measured - 1)] are measured. *)
+  mutable chain : P.chain option;  (** Once all are measured. *)
+  created : float;  (** [now ()] at its creation. *)
+  mutable frames : int;  (** Frames that worked on it. *)
+  mutable work_ms : float;
+  mutable applied : bool;  (** One of its steps was shown. *)
 }
 
 type item = {
@@ -78,10 +91,17 @@ type stats = {
   update_ms : float;
   draw_ms : float;
   atlas : Text_atlas.stats;
+  jobs : int;
+  job_ms : float;
+  job_max_ms : float;
+  job_frames : int;
+  job_work_ms : float;
+  job_max_work_ms : float;
 }
 
 type t = {
   gl : Gl.ctx;
+  manifest : Map_manifest.t;
   styles : Map_labels.style array;
   atlas : Text_atlas.t;
   program : WebGL.program Js.t;
@@ -99,9 +119,8 @@ type t = {
   vbuf : WebGL.buffer Js.t;
   base : float;
   mutable enabled : bool;
-  mutable set_key : int list;
-  mutable have_set : bool;
-  mutable cands : cand array;
+  mutable job : job option;
+  mutable shown : (int list * int) option;  (** The job and step of [items]. *)
   mutable items : item list;
   mutable drawn : item list;  (** Of the last layout. *)
   mutable raster_box : float * float * float * float;
@@ -109,11 +128,9 @@ type t = {
   mutable dropped : int;
   mutable raster_pending : bool;
   mutable reset_in_box : bool;  (** Texts near the view left for the next frames. *)
-  mutable place_zoom : float;
-  mutable placed_at : float;
   mutable layout_zoom : float;
   mutable dirty : bool;
-  mutable pending : bool;  (** A placement held back by the throttle. *)
+  mutable pending : bool;  (** The view's step is not shown yet. *)
   mutable ref_x : float;
   mutable ref_y : float;
   mutable n_indices : int;
@@ -127,12 +144,17 @@ type t = {
   mutable layouts : int;
   mutable update_ms : float;
   mutable draw_ms : float;
+  mutable jobs : int;
+  mutable job_ms : float;
+  mutable job_max_ms : float;
+  mutable job_frames : int;
+  mutable job_work_ms : float;
+  mutable job_max_work_ms : float;
   mutable verts : (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
 }
 
 let now () = Js.to_float (Performance.performance##now)
-let throttle_ms = 120.
 let fade_out_ms = 150.
 let fade_in_ms = 200.
 let floats = 10
@@ -167,6 +189,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
   let uni name = Js.Unsafe.inject (gl##getUniformLocation p (Js.string name)) in
   {
     gl;
+    manifest = m;
     styles;
     atlas = Text_atlas.create ?rows:atlas_rows gl styles;
     program = p;
@@ -184,17 +207,14 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     vbuf;
     base = now ();
     enabled = true;
-    set_key = [];
-    have_set = false;
-    cands = [||];
+    job = None;
+    shown = None;
     items = [];
     drawn = [];
     raster_box = (0., 0., 0., 0.);
     dropped = 0;
     raster_pending = false;
     reset_in_box = false;
-    place_zoom = nan;
-    placed_at = neg_infinity;
     layout_zoom = nan;
     dirty = false;
     pending = false;
@@ -211,6 +231,12 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     layouts = 0;
     update_ms = 0.;
     draw_ms = 0.;
+    jobs = 0;
+    job_ms = 0.;
+    job_max_ms = 0.;
+    job_frames = 0;
+    job_work_ms = 0.;
+    job_max_work_ms = 0.;
     verts = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
     idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
   }
@@ -258,7 +284,7 @@ let candidates t (set : (int * Map_labels.t) list) =
                 ys;
               }
             in
-            out := { c; measured = false; total_m = (if line then path_length xs ys else 0.); min_zoom = l.min_zoom; max_zoom = l.max_zoom } :: !out
+            out := { c; total_m = (if line then path_length xs ys else 0.); min_zoom = l.min_zoom; max_zoom = l.max_zoom } :: !out
           end)
         ch.labels)
     set;
@@ -276,7 +302,11 @@ let view_box (cam : Camera.t) margin =
   let hw = cam.width /. 2. /. s *. (1. +. (2. *. margin)) and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
-let within (x0, y0, x1, y1) it = it.p.x >= x0 && it.p.x <= x1 && it.p.y >= y0 && it.p.y <= y1
+(* The item's centre is in the box grown by half its text's width: a label centred
+   outside the view but reaching into it is rasterised too. *)
+let within ~ppu (x0, y0, x1, y1) it =
+  let r = it.cand.c.width /. 2. /. ppu in
+  it.p.x >= x0 -. r && it.p.x <= x1 +. r && it.p.y >= y0 -. r && it.p.y <= y1 +. r
 
 (* The images of the items near the view (a quarter of the view around it), when the view
    leaves the box last rasterised for (or [force]): a placement rasterises only what may
@@ -284,7 +314,9 @@ let within (x0, y0, x1, y1) it = it.p.x >= x0 && it.p.x <= x1 && it.p.y >= y0 &&
 (* At most [raster_budget_ms] of rasterising per frame (measured: a zoom on Paris at a
    pixel ratio of 2.625 drew 300 ms of new texts, up to 100 ms in one placement); the
    rest at the next frames, by priority (the order of [items]), each label fading in once
-   its image is there. *)
+   its image is there. The canvas defers its drawing until it is read: the images are
+   uploaded (read) every four texts, else the clock saw only the calls and the drawing
+   came all at once in the final upload (35 to 45 ms after a pan's placement). *)
 let raster_budget_ms = 4.
 
 let rasterise t (cam : Camera.t) ~force =
@@ -298,24 +330,41 @@ let rasterise t (cam : Camera.t) ~force =
     let box = t.raster_box in
     let start = now () in
     let time = start -. t.base in
+    let ppu = Camera.pixels_per_unit cam in
     let fill () =
-      let missing = ref 0 and pending = ref false and added = ref false in
+      (* A pass: first every image the box needs that is there is marked (so that the
+         atlas evicts none of them), then the missing ones are drawn. *)
+      Text_atlas.begin_pass t.atlas;
+      let missing = ref 0 and pending = ref false and added = ref false and batch = ref 0 in
+      let wanted =
+        List.filter
+          (fun it ->
+            let c = it.cand.c in
+            it.dir > 0. && within ~ppu box it && Option.is_none (Text_atlas.find t.atlas ~cls:c.cls c.text))
+          t.items
+      in
       List.iter
         (fun it ->
           let c = it.cand.c in
-          if it.dir > 0. && within box it && Option.is_none (Text_atlas.find t.atlas ~cls:c.cls c.text) then
+          (* Two labels of one text: the second finds the first's image. *)
+          if Option.is_none (Text_atlas.find t.atlas ~cls:c.cls c.text) then
             if now () -. start > raster_budget_ms then pending := true
             else if Option.is_none (Text_atlas.get t.atlas ~cls:c.cls c.text) then incr missing
             else begin
+              (* The canvas draws when read: uploading every few texts makes the
+                 clock above count the drawing too. *)
+              incr batch;
+              if !batch land 3 = 0 then Text_atlas.flush t.atlas;
               added := true;
               if it.dir > 0. && not force then it.t0 <- time
             end)
-        t.items;
+        wanted;
       (!missing, !pending, !added)
     in
     let missing, pending, added = fill () in
-    (* A full atlas is emptied at most once per box: what then does not fit is dropped
-       (no reset loop). *)
+    (* The atlas evicts its least recently used shelves; when that is not enough (what
+       the view needs fills it), it is emptied, at most once per box: what then does
+       not fit is dropped (no reset loop). *)
     let missing, pending, added =
       if missing = 0 || t.reset_in_box then (missing, pending, added)
       else begin
@@ -330,31 +379,16 @@ let rasterise t (cam : Camera.t) ~force =
     if moved || added then t.dirty <- true
   end
 
-let place t (cam : Camera.t) =
-  let t0 = now () in
-  let zoom = cam.zoom in
-  let ppu = Camera.pixels_per_unit cam in
-  let shown = List.filter (fun (c : cand) -> c.min_zoom <= zoom && zoom < c.max_zoom) (Array.to_list t.cands) |> Array.of_list in
-  (* Measured once (the canvas's measure, cached by text); a text larger than the atlas
-     keeps a width of 0: never placed. *)
-  Array.iter
-    (fun (c : cand) ->
-      if not c.measured then begin
-        c.measured <- true;
-        if Text_atlas.fits t.atlas ~cls:c.c.cls c.c.text then begin
-          let width, height = Text_atlas.size t.atlas ~cls:c.c.cls c.c.text in
-          c.c <- { c.c with width; height }
-        end
-      end)
-    shown;
-  let placed = P.place ~ppu (Array.map (fun (c : cand) -> c.c) shown) in
+(* The labels of step [k] of the job replace those shown: kept ones keep their fade,
+   new ones fade in, the others fade out. *)
+let apply t (cam : Camera.t) j k (placed : P.placed array) =
   let time = now () -. t.base in
   let old = Hashtbl.create 256 in
   List.iter (fun it -> if it.dir > 0. then Hashtbl.replace old it.key it) t.items;
   let fresh =
     Array.to_list placed
     |> List.map (fun (p : P.placed) ->
-        let cand = shown.(p.cand) in
+        let cand = j.cands.(p.cand) in
         let key = key_of cand p in
         match Hashtbl.find_opt old key with
         | Some it ->
@@ -371,36 +405,97 @@ let place t (cam : Camera.t) =
       t.items
   in
   t.items <- fresh @ dying;
+  t.shown <- Some (j.key, k);
+  let z = P.step_zoom ~base:j.base k in
+  t.n_candidates <- Array.fold_left (fun n (c : cand) -> if c.min_zoom < z +. P.step && c.max_zoom > z then n + 1 else n) 0 j.cands;
   rasterise t cam ~force:true;
-  t.n_candidates <- Array.length shown;
-  t.place_zoom <- zoom;
-  t.placed_at <- now ();
-  t.dirty <- true;
+  t.dirty <- true
+
+(* At most [budget_ms] of measuring and placing per frame (measured before: a single
+   placement took up to 37 ms at the desktop, 75 ms on a phone), the rest at the next
+   frames; what is shown meanwhile stays. While no label is shown at all (the page
+   loading), [first_budget_ms]: the first labels come sooner. *)
+let budget_ms = 4.
+let first_budget_ms = 12.
+
+let work t (cam : Camera.t) j =
+  let t0 = now () in
+  let deadline = t0 +. if t.items = [] then first_budget_ms else budget_ms in
+  let continue () = now () < deadline in
+  let n = Array.length j.cands in
+  (* Measures (the canvas's, cached by text); a text larger than the atlas keeps a width
+     of 0: never placed. The clock is read after each (a new text's measure can take a
+     millisecond: font fallback), at least one per call. *)
+  let first = j.measured in
+  while j.measured < n && (j.measured = first || continue ()) do
+    let c = j.cands.(j.measured) in
+    if Text_atlas.fits t.atlas ~cls:c.c.cls c.c.text then begin
+      let width, height = Text_atlas.size t.atlas ~cls:c.c.cls c.c.text in
+      c.c <- { c.c with width; height }
+    end;
+    j.measured <- j.measured + 1
+  done;
+  let k = P.level ~base:j.base cam.zoom in
+  if j.measured = n && t.shown <> Some (j.key, k) then begin
+    let chain =
+      match j.chain with
+      | Some c -> c
+      | None ->
+          let c =
+            P.chain ~base:j.base (Array.map (fun (c : cand) -> c.c) j.cands)
+              (Array.map (fun (c : cand) -> (c.min_zoom, c.max_zoom)) j.cands)
+          in
+          j.chain <- Some c;
+          c
+    in
+    match P.advance chain k ~continue with Some placed -> apply t cam j k placed | None -> ()
+  end;
   let dt = now () -. t0 in
-  t.placements <- t.placements + 1;
-  t.place_ms <- dt;
-  t.place_max_ms <- Float.max t.place_max_ms dt;
-  t.place_total_ms <- t.place_total_ms +. dt
+  j.frames <- j.frames + 1;
+  j.work_ms <- j.work_ms +. dt;
+  (match t.shown with
+  | Some (key, _) when key == j.key && not j.applied ->
+      j.applied <- true;
+      t.jobs <- t.jobs + 1;
+      t.job_ms <- now () -. j.created;
+      t.job_max_ms <- Float.max t.job_max_ms t.job_ms;
+      t.job_frames <- j.frames;
+      t.job_work_ms <- j.work_ms;
+      t.job_max_work_ms <- Float.max t.job_max_work_ms j.work_ms
+  | _ -> ());
+  if dt > 0.05 then begin
+    t.placements <- t.placements + 1;
+    t.place_ms <- dt;
+    t.place_max_ms <- Float.max t.place_max_ms dt;
+    t.place_total_ms <- t.place_total_ms +. dt
+  end
+
+let new_job t (s : (int * Map_labels.t) list) =
+  let base =
+    match s with
+    | (i, _) :: _ ->
+        (* The loader keeps a tier until 0.3 zoom below it (hysteresis): the chain starts
+           below that, so that labels are never placed at a zoom above the view's. *)
+        t.manifest.tiers.(Map_manifest.tier_of_chunk t.manifest i).min_zoom -. 0.5
+    | [] -> 0.
+  in
+  { key = List.map fst s; cands = candidates t s; base; measured = 0; chain = None; created = now (); frames = 0; work_ms = 0.; applied = false }
 
 let update t (cam : Camera.t) set =
   let t_start = now () in
   if Text_atlas.set_dpr t.atlas cam.dpr then begin
-    t.set_key <- [];
-    t.have_set <- false;
+    t.job <- None;
+    t.shown <- None;
     t.items <- []
   end;
   (match set with
   | Some s ->
       let key = List.map fst s in
-      if (not t.have_set) || key <> t.set_key then begin
-        t.set_key <- key;
-        t.have_set <- true;
-        t.cands <- candidates t s;
-        place t cam
-      end
+      if match t.job with Some j -> j.key <> key | None -> true then t.job <- Some (new_job t s)
   | None -> ());
-  if t.have_set && cam.zoom <> t.place_zoom && now () -. t.placed_at >= throttle_ms then place t cam;
-  t.pending <- t.have_set && cam.zoom <> t.place_zoom;
+  (match t.job with Some j -> work t cam j | None -> ());
+  t.pending <-
+    (match t.job with Some j -> t.shown <> Some (j.key, P.level ~base:j.base cam.zoom) | None -> false);
   rasterise t cam ~force:false;
   (* Drop finished fade-outs. *)
   let time = now () -. t.base in
@@ -537,14 +632,21 @@ let draw t (cam : Camera.t) =
     end
   end
 
+(* [dirty]: a change not laid out yet. The placement may be advanced outside a frame
+   (the [__map.settled] hook updates the layer itself); until a frame lays it out, what
+   is drawn, and {!placed}, are of the state before (a smoke test saw a settled view
+   report the labels of the previous step). *)
 let animating t =
   let time = now () -. t.base in
-  t.pending || t.raster_pending
+  t.pending || t.raster_pending || (t.enabled && t.dirty)
   || List.exists
        (fun it -> if it.dir > 0. then time -. it.t0 < fade_in_ms else time -. it.t0 < fade_out_ms)
        t.items
 
-let settled t (cam : Camera.t) = t.have_set && t.place_zoom = cam.zoom && not (animating t)
+let settled t (cam : Camera.t) =
+  match t.job with
+  | Some j -> t.shown = Some (j.key, P.level ~base:j.base cam.zoom) && not (animating t)
+  | None -> false
 
 let stats t =
   {
@@ -562,6 +664,12 @@ let stats t =
     update_ms = t.update_ms;
     draw_ms = t.draw_ms;
     atlas = Text_atlas.stats t.atlas;
+    jobs = t.jobs;
+    job_ms = t.job_ms;
+    job_max_ms = t.job_max_ms;
+    job_frames = t.job_frames;
+    job_work_ms = t.job_work_ms;
+    job_max_work_ms = t.job_max_work_ms;
   }
 
 let placed t (cam : Camera.t) =

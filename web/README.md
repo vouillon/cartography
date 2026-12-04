@@ -41,7 +41,8 @@ this device pixel ratio instead of the device's, e.g. `dpr=1` on a phone). Chunk
 also take `decoder=ocaml` (the coded triangles decoded by `Map_format.Tri_codec`
 instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes), `tier=K`
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
-(ignore the bridge layers: the M6a drawing order), `labels=0` (no labels: none fetched
+(ignore the bridge layers: the M6a drawing order), `casing=0` (no road casings: to
+measure their cost), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full), and `bench=PATH` with
 `benchmode=warm|cold` and `frames=N` (the benchmark mode, below).
 
@@ -54,9 +55,11 @@ time to issue a frame (last 60 frames), and the load timings.
 `osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256] [--no-labels] [--label-kb 32]`
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
-tables `render/tier<k>` to the database. Format version 3 (coded triangles only, and the
-labels of M9): maps built before (version 2: no labels; version 1: explicit indices,
-stencil rings or coded triangles) are refused with a message saying to rebuild them.
+tables `render/tier<k>` to the database. Format version 4 (coded triangles only, the
+labels of M9, and from its second round one-way buckets, an arrows pass and fade
+zooms): maps built before (version 3: no arrows nor fades; version 2: no labels;
+version 1: explicit indices, stencil rings or coded triangles) are refused with a
+message saying to rebuild them.
 
 **Lines joined end to end** (`osm/render/line_merge.mli`), before the tiers: lines,
 paths, railways, waterways and coastlines split into several ways become one polyline
@@ -66,7 +69,16 @@ more such ends meet, they are paired by straightest continuation (ties by way id
 through road continues and a branch ends. Never across a change of class, layer,
 bridge or tunnel, nor at a node in the middle of a way. The joined line is named by its
 smallest way; `render/line_chains` maps every way to its line, position and direction
-(`render/lines` lists them too). `--no-join-lines` keeps one feature per way.
+(`render/lines` lists them too). `--no-join-lines` keeps one feature per way. One-way
+roads (M9, second round) are in buckets of their own and joined head to tail only, in
+their direction of travel (`oneway=-1` ways reversed first), so that their arrows point
+the right way: Luxembourg 74,388 lines in 22,898 chains, 106,213 rows (before: 74,939 in
+22,445, 105,209 rows); Ile-de-France 548,763 lines in 158,472 chains, 633,702 rows
+(before: 617,820 rows). That is for the full tier only, which draws the arrows: the
+coarse tiers take lines joined a second time without one-way keys (`render/lines_undirected`,
+as before: 105,209 and 617,821 rows), and their buckets drop the one-way bit, and the
+bridge levels where no casing is drawn (below zoom 11) or clamp them to 1 (below zoom
+14), `Layering.tier_bucket`: a bucket is a draw call per chunk that has it.
 Measured (Luxembourg; Ile-de-France): 157,703 lines become 105,209 (1,023,993 become
 617,820); in tiers 1 and 2, the stroke-only classes lose 67% and 37% of their features (56%, 36%)
 and 3% (tier 2) to 17% (tier 1) of their segments, as junctions are no longer kept by
@@ -135,6 +147,38 @@ in flight and drawn, the cache, the bytes fetched and requests (aborted), the
 main-thread time to read and upload a chunk, and the GPU (`WEBGL_debug_renderer_info`,
 which tells a real GPU from SwiftShader).
 
+## Roads and fades (M9, second round)
+
+**Casing** (`osm/render/style.ml`): roads are drawn twice, a wider darker casing then
+the inline, every casing of a level below every inline of that level (so junctions
+merge: no casing line across a crossing). Bridges (`osm/render/layering.mli`): levels
+1 and 2 are drawn above level 0, with a darker casing (0.55 of the colour) and square
+ends, so a bridge reads as a deck over what it crosses. Tunnels of vehicle roads have
+classes of their own (`tunnel_major`, `tunnel_minor`, and `tunnel_rail`): pale casing
+and inline under the buildings, i.e. faded rather than dashed (dashes need the distance
+along the line, which a segment's quad does not have). Casings are 2.5 pixels wider than
+the inline. Why two passes: a single pass drawing each road once with its border in the
+fragment shader halves the segments, but the border of one road then covers the inline
+of the road it meets, unless a depth or stencil test orders them; the cost of the second
+pass is measured below (`casing=0`).
+
+**One-way arrows**: roads of the classes motorway to service that are one-way
+(`oneway=yes`, `-1`, implied by `junction=roundabout` and by motorways) get a bucket of
+their own, the line runs in the direction of travel, and the class's `Arrows` layer is
+drawn on those buckets from zoom 16 (not on motorways, as on the standard map): the
+line shader in arrow mode draws, inside each segment's quad, arrows 8 to 12 CSS pixels
+long about every 90 pixels (none on segments shorter than 36 pixels: a segment knows
+nothing of its neighbours, so a curve of short segments, a roundabout in particular,
+gets few or none). No geometry is added; the price is one more draw group per road class
+in the full tier's chunks that have both kinds, and slightly fewer joins there (above).
+The renderer draws a class's one-way and two-way groups of a level (same paint) chunk by
+chunk, as one call when they are adjacent (no bridge group between).
+
+**Fades** (`Map_pack.paint.fade_zoom`, `Map_pack.opacity`): a style layer may fade in
+from its `min_zoom` to its `fade_zoom`, the client scaling the colour's alpha from the
+camera's zoom (no geometry, no work per feature). Buildings: fill from 14 to 14.5,
+outline from 16 to 16.5.
+
 ## Labels (M9)
 
 Place names, road names along the roads, water and park names, stored at build time in
@@ -155,6 +199,11 @@ stored as label chunks (`osm/render/format/map_labels.mli`) after the geometry c
 of the data file, with their own tree per tier in the manifest. Only `name` is shipped:
 `name:xx` would need a choice of language at build time (one map per language) or
 several texts per label (larger chunks, and the client choosing); neither is done.
+Measured (`test/render/name_sizes.exe DB`, per labelled way: an upper bound): every
+`name:xx` of a language is 87 kB in Luxembourg (`lb` 49 kB, `fr` 18 kB, `de` 11 kB; `name`
+is 526 kB), 3% of its label chunks (2.92 MB), and 237 kB in Ile-de-France (`zh` 78 kB, `br`
+25 kB, `ru` 22 kB; `name` 4.83 MB), 1.4% of its label chunks (16.8 MB); `name:etymology:*`
+keys, about 40% of the raw `name:*` bytes, are not languages.
 
 **Text** (`web/text_atlas.mli`): each label's whole text is drawn by the browser's 2D
 canvas (shaping, bidi, font fallback: Arabic, Hebrew, Devanagari, Thai, CJK and the
@@ -165,17 +214,39 @@ Chosen over a glyph atlas with SDF after a spike: per-glyph atlases lose Arabic 
 and right-to-left order, and an SDF is softer than the canvas's own antialiasing at a
 constant pixel size. The atlas is 2048 x 1024 pixels (2048 x 2048 above a pixel ratio
 of 1.5): 8 or 16 MB on the GPU and as much in the canvas; texts are drawn there for the
-labels near the view only, and the atlas emptied when full.
+labels near the view only. When full, it empties its least recently used shelf of the
+right height (one not used by the current pass); only when none can be emptied is the
+whole atlas emptied.
 
 **Placement** (`osm/render/format/label_place.mli`, pure, run by the client and by the
-native tests): in world pixels at the current zoom, greedily by priority then OSM id, on
-a 64-pixel collision grid; line labels centred along their path, repeated every few
-hundred pixels on long roads, skipped where the path bends too much under the text or
-is too short, upright; the same text kept apart. It runs on the main thread when the set
-of label chunks of the view changes (only once they are all loaded: never mixing
-tiers, independent of arrival order) and when the zoom changes (every 120 ms at most
-during a zoom), never while panning: a pan only changes uniforms, so labels do not move
-nor flicker. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
+native tests): in world pixels, greedily by priority then OSM id, on a 64-pixel
+collision grid; line labels centred along their path, repeated every few hundred pixels
+on long roads, skipped where the path bends too much under the text or is too short,
+upright; the same text kept apart. Not at the camera's zoom but by a chain of steps of a
+quarter zoom from the tier's least zoom (less 0.5), each step trying first the point
+labels of the step below, then its line labels, then the rest: zooming in only adds
+point labels and zooming out only removes them (hysteresis), and labels change only when
+a quarter step is crossed. The invariant: once settled, the labels shown are the chain's
+step of the zoom for the set of label chunks of the view, a function of these two only
+(not of the order chunks arrived in, the views and zooms visited before, nor of how the
+work was cut across frames; but within 0.3 zoom below a tier, the tier drawn, hence the
+label chunks, depends on whether the view came from above, the loader's hysteresis); `test_labels` checks the chain, `smoke.sh` a view reached
+directly and after a detour. The work (texts measured, then steps) runs on the main
+thread in slices of 4 ms per frame (12 ms while no label is shown), only once all the
+label chunks of the view are loaded, never while panning: a pan only changes uniforms,
+so labels do not move nor flicker. Steps computed are kept, so zooming back costs
+nothing. Labels fade in (200 ms) and out (150 ms). Everything is one draw call.
+
+**Density** (`osm/render/label_style.mli`, `labels.mli`): each place has a floor zoom
+by class (city 4, capitals 3, town 7, village 9, suburb 10, hamlet 12, ...) and is shown
+from the least zoom at or above it where no place of higher priority shown then is
+within 110 pixels, at the latest from its class's last zoom (village 12, town 9): so
+villages appear progressively from zoom 9, the largest and most isolated first.
+
+**At the view's edge**: the manifest's box of a label chunk is grown by each label's
+reach (half its text, at the least zoom the tier draws it), so a label whose anchor is
+outside the view but whose text reaches into it is loaded and placed; its image is
+rasterised when its text meets the box around the view.
 
 **Measured** (release build, headless Chrome on the laptop's Intel GPU, the benchmark
 mode, warm; `labelCpuMs`, `placeMs` and the others in its result): label chunks are 3.2%
@@ -193,6 +264,44 @@ view are the same, at the same places, and none of those in both views appears o
 disappears (Luxembourg and Paris, street and city zooms). Draw calls: one more. The getError of every frame
 (1 to 5 ms of waiting for the GPU process while label images were uploaded) is now
 done every 64 frames.
+
+**Measured, second round** (`_build-carto-rel`, the same benchmarks against round one's
+release build and maps, run within half an hour of each other, the laptop loaded by
+other jobs, load average 5 to 9: medians hold, maxima are noisy). The worst slice of label work (`placeMs` max) is 4 to
+14 ms in all twelve runs (Luxembourg and Paris; pan, zoom, mid; 1280 x 813 and 412 x
+915 at 2.625), against up to 74 ms before (Paris zoom at 2.625: 54 to 13 ms); labels'
+worst main-thread time in a frame 8 to 21 ms (8 to 82). Two overruns found on the way:
+the 2D canvas draws its texts only when read, so the rasteriser's 4 ms counted the calls
+and the drawing came at once in the upload (35 to 45 ms after a pan); it now uploads
+every four texts. And the chain read its clock every 16 candidates (slices of 8 to 14
+ms); now after each. Atlas: no reset at a pixel ratio of 1, one at 2.625 (the ratio set
+at start), the LRU evicting 0 to 40 shelves per run instead. A new set of label chunks
+(the job, loaded to shown): 20 to 150 ms at the median, 280 ms at worst, 7 to 75 ms of
+work over at most 17 frames.
+
+Draw calls (measured after the review, quiet laptop, load average 1.3 to 2.2, `_build-carto-rel`,
+round one's build and maps alternating with this one; median per frame). The second
+round first drew 3,701 calls on Paris at zoom 12 (1280 x 813) against 2,795, GPU-bound
+under load (96 frames dropped in one run), mostly for the one-way buckets in every tier.
+Now the coarse tiers have none, nor a second bridge level (there since M6b; dropped
+too, for margin: `Layering.tier_bucket`, above), and the renderer draws a class's
+one-way and two-way groups together. Paris mid zoom: 2,763
+calls (round one 2,795), 1,497 at 2.625 (1,530); Luxembourg mid 1,574 (1,554) and 880
+(894); zoom paths 580 to 909 (524 to 902). Street level (the full tier) still draws more:
+pan 487 and 557 (369 and 441) at 1280 x 813, 385 and 361 (278 and 299) at 2.625: the
+arrows pass and the one-way groups split by a bridge group of their class. No frame
+dropped in any of the twelve runs (round one: one, Paris zoom at 2.625). GPU per frame at
+the median: Paris mid 8.70 ms (8.36), street pan 8.08 (7.05); Luxembourg within 0.35
+ms of round one. `casing=0` (no casing pass): Paris mid 2,058 calls, GPU 8.12 ms; Paris pan
+440 calls, 7.25 ms; Luxembourg pan 377, 5.18 ms (casing on: 487, 5.75 ms): the casing
+pass costs -0.4 to +0.9 ms of GPU (at that scale, noise) and 0 to 0.6 ms of CPU per
+frame at the median.
+Pixels: the full tier's are unchanged by the new maps (0 pixels differ at four street
+views); the renderer's merging changes 0 to 313 pixels of a view by 1 or 2 of 255
+(blending rounding); the coarse tiers differ where their lines are now joined without
+one-way keys (Paris zoom 12: 1.7% of the pixels by more than 8 of 255, 0.01% by more
+than 96) and at crossings of bridges (levels dropped below zoom 11, clamped to 1 below
+14).
 
 ## Coded triangles (M6c)
 
@@ -406,6 +515,137 @@ limit: a click in the sea snaps to the nearest open road or pier); the first cli
 double-click places a point; a route runs up to five CCH queries (two exits by two
 entries, then the best one again to unpack it); no alternative routes or guidance.
 
+## Offline (M8)
+
+The page keeps what it loads (map and label chunks, routing chunks, the two manifests)
+in an offline store, so that a second visit reads it locally and a visit with the server
+down still works; a service worker keeps the app shell; a region can be downloaded
+ahead. Modules: `store.mli` (the page's client), `store_worker.js` (the worker owning the
+store: layout on disk, crash safety, eviction), `store_hash.js` (BLAKE2b-128 and the
+routing runtime's hash64 in JavaScript), `offline.mli` (URL parameters, manifests,
+service worker registration, region panel, hooks), `sw.js` (the service worker).
+
+URL parameters: `store=0` (no store: everything from the network, as before),
+`storecap=MB` (a byte cap, least recently used files evicted beyond it; downloaded
+regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
+read too, not only its length), `sw=0` (no service worker).
+
+**Keys: content, not byte ranges.** A map or label chunk is stored under `m` + the
+BLAKE2b-128 of its bytes, which the map manifest already carries (`chunk_hash`); a
+routing chunk under `r` + its hash64, which the `.rcells` manifest carries (and which
+`rt_cells_load` checks). A key names exactly one content: a chunk unchanged by a
+regeneration is still valid, a changed one has another key, so a regenerated map can
+never be drawn with old chunks. Every byte fetched is hashed by the worker against the
+key its manifest gives before it reaches the page or the disk: if the server regenerated
+its files after the page read the manifest, the chunk is refused (state `Stale`, a
+message asks to reload), never drawn, routed on or stored.
+
+**Manifests and identities.** `NAME.map` and `NAME.rcells` are always asked to the
+network first (`cache: no-store`); their identity is the BLAKE2b-128 of their bytes. A new
+identity replaces the stored copy (one atomic write) and the previous version's files
+no longer named by any manifest or region are removed. With the network down (or an HTTP
+error) the stored copy is used. A manifest and its chunks always come from the same
+version: the page uses the manifest it holds for the whole session.
+
+**Architecture: a dedicated worker, one OPFS file per chunk.** Measured in headless
+Chrome (200 files of 128 KiB, main-thread time from CDP `Performance.getMetrics`):
+
+| Read path | wall per chunk | main thread per chunk |
+| :-- | :-- | :-- |
+| OPFS async API on the main thread | 0.65–0.7 ms (0.33 ms at 6 in parallel) | 0.18–0.26 ms |
+| worker, `getFile().arrayBuffer()`, buffer transferred | 0.32–0.48 ms | 0.03–0.13 ms |
+| worker, a sync access handle per file | 0.39–0.44 ms | 0.016–0.02 ms |
+| worker, one pack file kept open (sync handle) | 0.05–0.07 ms | 0.01 ms |
+
+Writes: 1.4 ms wall and 0.22 ms of main thread per file with `createWritable` on the
+main thread; 2.5 ms wall and 0.015 ms of main thread from the worker (sync handle). The
+main thread's share is what competes with frames: the worker removes nearly all of it
+(and hashing runs there too: 85 MB/s alone, 1.5 ms per 128 KiB; 35 to 40 MB/s measured in the app, under load). One file per chunk rather than one
+pack file: the pack is faster per read but needs its own allocation, journal and
+compaction for crash safety and eviction, and its sync handle is an exclusive lock (a
+second tab could not read); per-file reads use `getFile` (no lock), writes go to a temp
+file then `move` (atomic), so a file is either absent or complete, whatever crashes.
+In the app (`web/test/offline.sh`, Luxembourg and Paris, 24 to 26 kB files): a read
+costs 0.6 to 0.9 ms as the page sees it in three GPU runs (message, read, transfer back;
+200 sequential reads, p90 0.7 to 1.2 ms), 0.8 to 1.1 ms under swiftshader (p90 1.0 to
+1.4).
+Frame time while panning from the store: the `lux-pan` and `paris-pan` benchmark paths
+in cold mode (GPU cache emptied, their 56 and 94 chunks, 2.4 and 3.7 MB, loaded during
+the run), on the GPU (Iris Xe), three rounds each, alternating chunks from the network
+(`store=0`, local server, 23 and 33 range requests) and from the store (0 range
+requests, checked); two such runs. Frame p50 16.7 ms and p95 16.7 to 16.8 ms in every
+round of both, no frame dropped, except one store round of Paris in the first run (max
+33.4 ms, 13 dropped, CPU p95 13 ms; not reproduced in the second); CPU per frame p95 4.8
+to 5.2 ms both ways. The main thread's work per chunk received (read and upload) is 0.1
+to 0.4 ms higher from the store (lux-pan 0.84 to 1.13 ms against 0.69 to 1.02; paris-pan
+0.90 to 1.67 against 0.64 to 0.82; not investigated, probably the per-message overhead:
+each stored chunk comes alone, a network range brings several). Small next to a frame.
+
+**Eviction.** `storecap=MB` caps the bytes of the files no downloaded region holds;
+beyond it the least recently used files go (reads and writes update the use time). A
+routing chunk loaded in the routing runtime may be evicted without `rt_cells_unload`:
+the runtime copies each chunk into its own memory at load (`copy_in`), so the store's
+copy only serves later loads; evicting it changes nothing for the running page, and a
+later page refetches it. Calling `rt_cells_unload` would instead make routing depend
+on the store's cap (a route near the loaded cells would refetch them).
+
+**Service worker** (`sw.js`): registered at start; the page then sends it the URLs it
+loaded (page, wasm or js build and its modules, decoders, store worker), which it
+caches. Network first for same-origin GETs, cache when the network fails (a navigation
+matches the cached page whatever its query); never the data files nor range requests.
+
+**Region download** (panel bottom left): `offline: this view…` shows what a download
+of the view would fetch and how much is not stored yet; `download` fetches every
+tier's geometry and label chunks meeting the view and, per profile group, the skeleton
+T, the cells meeting the view grown by 500 m plus a quarter of its diagonal (what strict
+mode fetches around endpoints in it) with their geometry, and the hybrid defaults of
+every metric, with progress; then records the region in one atomic write of the index
+(its files are then never evicted). A crash before leaves no region, the files as
+ordinary cache entries.
+
+Numbers (`web/test/offline.sh`, GPU, local server: the network costs almost nothing
+here, so cold and warm differ little; time to the settled map and route from navigation;
+one run shown, the three GPU runs spread by about 0.3 s):
+
+| | cold | warm (store) | offline (server killed) reload / browser restart |
+| :-- | :-- | :-- | :-- |
+| Luxembourg, view z15 + a 2 km car route | 0.78 s; 10 map + 5 routing range requests (2.7 + 1.25 MB), 89 requests in all | 0.77 s; 0 range requests (37 requests, all app shell) | 0.56 s / 0.61 s; same pixels, same route |
+| Paris, view z15 + a 2 km car route | 1.06 s; 17 + 7 range requests (5.9 + 4.9 MB), 98 requests | 0.81 s; 0 range requests (37) | 0.70 s / 0.91 s; same pixels, same route |
+
+Under swiftshader (CPU rendering dominates): Luxembourg 3.3 s cold, 2.2 s warm; Paris
+6.9 s cold, 8.3 s warm (one run each; not investigated: CPU rendering, uploads and
+label placement dominate there, and on the GPU warm is faster). Writes cost 2.6
+to 5 ms per file in the worker (7.7 ms under swiftshader's load), hashing 33 to 66
+MB/s.
+
+Storage: 164 files, 3.96 MB after the Luxembourg visit; 406 files, 10.8 MB after Paris
+(`navigator.storage.estimate()` usage a few hundred kB above, the index and manifests).
+A Luxembourg region at z14 around the centre: 55 map and 324 routing chunks, 15.5 MB,
+downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Chrome
+answers false (no site engagement), so the store is "best effort" there.
+
+Tests: `web/test/offline.sh` (driver `offline.mjs`) runs its own server and browser
+profile under `../osm-ng-scratch/offline/run` (OPFS lives in the profile; never `/tmp`),
+and checks: (a) a second load of a view and a route makes no range request (server
+log); (b) server killed: reload and browser restart give the same pixels and route;
+(c) a map and a cell pack regenerated under the same name: the new identities, old
+files removed, the drawing and route equal the new version without the store, and a page
+holding the old manifest when the server switches refuses the new bytes; (d) a 4 MB
+cap: evictions, the store under the cap, the first view and route unchanged after;
+(f) region download, then offline: views and pans inside the region complete, random
+routes equal the native full-graph routes (hybrid) and the online strict routes
+(strict); (bench) a cold benchmark path with chunks from the network and from the
+store. `OSM_NG_STORE=0` makes the other suites (`smoke.sh`, `chunks.sh`, `route.sh`) run
+without the store (they run with it by default, on a fresh profile). Their browser
+profiles (which now hold the store and the service worker's cache) go to
+`OSM_NG_CHROME_DIR`, by default `_build-chrome/` at the root (ignored by git), never
+`/tmp` (`web/test/cdp.mjs`); `offline.sh` keeps its own under its `WORK`.
+
+The data of `offline.sh` (not in `web/data`): `OFFLINE_DATA/maps/{luxembourg,idf/paris}`
+(`osmq render-chunks DB --out DIR --name NAME`), `OFFLINE_DATA/regen/v{1,2}/regen.*`
+(Monaco rendered twice, `--chunk-kb 128` and `48`, and `cch cells monaco.routing
+OUT --max-bytes 65536 --cells 0` and `32768`), `PACKS/NAME.{rcells,rchunks,routing}`.
+
 ## Tests
 
 ```sh
@@ -581,9 +821,9 @@ error otherwise):
 | `renderer` | the GPU (`WEBGL_debug_renderer_info`) |
 | `readCanvas()` | draws, returns `{ width, height, rgba }` (base64, bottom row first) |
 | `gpuBench(n)` | a promise of `{ ms: [...] }`: GPU time of `n` frames (`EXT_disjoint_timer_query_webgl2`), or `null` |
-| `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels are placed for the current zoom and no label is fading |
+| `settled(timeout)` | chunked map: a promise, true once the view's chunks (label chunks included) are loaded, nothing is in flight, the labels of the current zoom's step are shown (laid out by a drawn frame: the hook advances the placement itself, and asks for a frame) and no label is fading |
 | `labels()` | chunked map: the labels drawn, `[text, class, x, y, line]` (CSS pixel of the text's centre, possibly outside the view) |
-| `labelStats()` | chunked map: candidates, placed, drawn, dropped (atlas full), placements and their time, layouts, atlas entries, bytes, use and resets, texts rasterised and measured, and their time |
+| `labelStats()` | chunked map: candidates, placed, drawn, dropped (atlas full), placements (slices of placement work) and their time, layouts, atlas entries, bytes, use, resets and shelves evicted, texts rasterised and measured, and their time; sets of label chunks placed (`jobs`) and, for the last, the time from loaded to shown, its frames and work |
 | `setLabels(b)` | chunked map: labels on or off |
 | `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status]`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
 | `classes` | style class names |
@@ -595,6 +835,7 @@ error otherwise):
 | `setProfile(name)`, `setRoute(x0, y0, x1, y1)`, `clearRoute()` | as the controls (frame coordinates) |
 | `routeMany(queries)` | runs `[[metric, x0, y0, x1, y1, max_dist], ...]` through the routing module, returns results and checksums |
 | `routeTimings(queries, runs)` | mean snap, query and unpack times over the queries (each step timed as one block), customisation times (min of `runs`) |
+| `store(keys)`, `storeIdle()`, `storeClear()`, `storeCap(mb)`, `storeReadBench(n)`, `manifests`, `shellCached`, `regionPlan()`, `downloadRegion(name)`, `regions()` | the offline store (M8, see `offline.mli`): statistics (every key with `keys`), wait for its writes, empty it, cap it, its read latency; the manifests' identities and origins; whether the service worker has the shell; region download |
 
 ## How it is put together
 

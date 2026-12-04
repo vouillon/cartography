@@ -24,10 +24,16 @@ val set_centre : t -> float -> float -> unit
 (** The view centre in the coordinates of the bound points (float32 on the GPU: pass
     small differences). *)
 
-val draw : ?butt:bool -> t -> first:int -> count:int -> colour:Map_format.Map_pack.colour -> half_width:float -> unit
+val draw :
+  ?butt:bool -> ?arrows:float * float -> t -> first:int -> count:int -> colour:Map_format.Map_pack.colour -> half_width:float -> unit
 (** [half_width] in device pixels; [count >= 2]. With [~butt:true], the ends of the
     polylines (next to a break point) are cut square at the end point instead of
-    rounded (joins stay round); every polyline must then be followed by a break point. *)
+    rounded (joins stay round); every polyline must then be followed by a break point.
+    With [~arrows:(spacing, dpr)] (spacing in device pixels), one-way arrows instead of
+    the stroke: within a road of [half_width], in the direction of the points, 8 to 12
+    CSS pixels long, about one per [spacing] pixels of each segment at least 0.4
+    [spacing] long (none on shorter segments: arrows are placed per segment, in the
+    fragment shader, so the cost is that of a stroke). *)
 
 val premultiplied : Map_format.Map_pack.colour -> float * float * float * float
 

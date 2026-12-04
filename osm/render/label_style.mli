@@ -10,6 +10,14 @@
     class; motorways and trunks by [ref] when they have one, else [name]), rivers,
     canals and streams, along the road.
 
+    {b Density} (M9, second round): a place label of a class with a [floor_zoom]
+    below its [min_zoom] appears from the zoom at which no place label of higher
+    priority shown at that zoom is closer than a fixed distance in pixels
+    ({!Labels.isolation_px}), but never before [floor_zoom] nor after [min_zoom]: an
+    isolated village shows from zoom 9, villages in a dense region from 12 as before.
+    So density is decided per label at build time, by rank among its neighbours, and a
+    label never comes and goes as the zoom moves (it is shown from one zoom up).
+
     Priorities (higher placed first): places above roads above rivers above areas, by
     class, then within a class by population (places), length (lines) or area (areas). *)
 
@@ -18,7 +26,10 @@ type kind = Place | Area | Road | Waterway
 type t = {
   style : Map_format.Map_labels.style;
   kind : kind;
-  min_zoom : float;  (** Default; areas compute theirs from their size. *)
+  min_zoom : float;
+      (** Default, and the latest zoom a place of the class appears at; areas compute
+          theirs from their size. *)
+  floor_zoom : float;  (** Places: the earliest zoom (see Density); others: [min_zoom]. *)
   max_zoom : float;  (** [infinity]: none. *)
   base : int;  (** Priority of the class; labels add at most 99,999. *)
 }
@@ -52,6 +63,9 @@ val place_priority : cls:int -> Style.tags -> int
 
 val place_min_zoom : cls:int -> Style.tags -> float
 (** Capitals of cities show from zoom 4 instead of the class's 6. *)
+
+val place_floor_zoom : cls:int -> Style.tags -> float
+(** The class's [floor_zoom] (3 for capitals of cities). *)
 
 val area_min_zoom : cls:int -> area_m2:float -> float
 (** The zoom from which an area of [area_m2] square Mercator metres is at least 80 by 80

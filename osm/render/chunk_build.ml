@@ -36,6 +36,7 @@ type label_stats = { labels : int; label_points : int; label_chunks : int; label
 
 type stats = {
   lines : Line_merge.stats option;
+  coarse_lines : Line_merge.stats option;
   line_seconds : float;
   line_memory : Memory.usage;
   tiers : tier_stats array;
@@ -286,11 +287,18 @@ let build ?(options = default_options) db tables ~manifest ~data =
   in
   let c0 = Sys.time () in
   Memory.reset_peak ();
-  let lines, line_stats =
+  (* Lines joined twice when some tiers draw arrows and others not: with one-way keys
+     for the former, without for the others (more joins, no one-way buckets). *)
+  let directed = Array.exists Tiers.directed options.tiers
+  and undirected = Array.exists (fun t -> not (Tiers.directed t)) options.tiers in
+  let lines, line_stats, coarse_lines, coarse_line_stats =
     if options.join_lines then
-      let table, s = Line_merge.materialize db tables in
-      (Some table, Some s)
-    else (None, None)
+      let table, s = if directed then (let t, s = Line_merge.materialize db tables in (Some t, Some s)) else (None, None) in
+      let ctable, cs =
+        if undirected then (let t, s = Line_merge.materialize ~directed:false db tables in (Some t, Some s)) else (None, None)
+      in
+      (table, s, ctable, cs)
+    else (None, None, None, None)
   in
   let line_seconds = Sys.time () -. c0 in
   let line_memory = Memory.peak () in
@@ -305,6 +313,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       Array.iteri
         (fun index (tr : Tiers.tier) ->
           let c0 = Sys.time () in
+          let lines = if Tiers.directed tr then lines else coarse_lines in
           let table, tstats = Tiers.build ?lines db tables ~index tr in
           let c1 = Sys.time () in
           let time_ns = Atomic.make 0 in
@@ -443,12 +452,23 @@ let build ?(options = default_options) db tables ~manifest ~data =
               offset := !offset + pad;
               output_bytes oc bytes;
               let np = Bigarray.Array1.dim chunk.points / 2 in
+              (* The manifest's box: grown by the reach of the labels' texts. *)
+              let tr = options.tiers.(index) in
+              let box =
+                List.fold_left
+                  (fun b (l : pending_label) ->
+                    let rx, ry = Labels.reach tr ~cls:l.label.cls ~min_zoom:l.label.min_zoom ~text:l.label.text in
+                    let x0 = Array.fold_left Float.min infinity l.lxs and x1 = Array.fold_left Float.max neg_infinity l.lxs in
+                    let y0 = Array.fold_left Float.min infinity l.lys and y1 = Array.fold_left Float.max neg_infinity l.lys in
+                    Map_chunk.union b { min_x = x0 -. rx; min_y = y0 -. ry; max_x = x1 +. rx; max_y = y1 +. ry })
+                  chunk.box !pending
+              in
               Grow.add entries
                 (Some
                    {
                      Map_manifest.offset = float !offset;
                      length = len;
-                     box = chunk.box;
+                     box;
                      features = Array.length chunk.labels;
                      points = np;
                      hash = Digest.BLAKE128.bytes bytes;
@@ -528,6 +548,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
   ( m,
     {
       lines = line_stats;
+      coarse_lines = coarse_line_stats;
       line_seconds;
       line_memory;
       tiers = Array.of_list (List.rev !stats);

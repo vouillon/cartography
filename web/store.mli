@@ -1,0 +1,129 @@
+(** The offline store (M8), seen from the page: a dedicated worker
+    ([web/store_worker.js], which documents the layout on disk and the crash safety)
+    keeping map chunks, label chunks, routing chunks and manifests in the origin private
+    file system (OPFS), keyed by content hash.
+
+    {b Keys.} A map or label chunk is ["m"] followed by the BLAKE2b-128 of its bytes, in
+    hex, as its manifest gives it ({!map_key}); a routing chunk is ["r"] followed by the
+    hash64 of its bytes ({!routing_key}). A key names exactly one content: a cached
+    chunk is valid for every manifest naming its key, and a regenerated map, whose
+    manifest names other keys, can never be drawn with old chunks.
+
+    {b Verification.} Bytes are stored only after the worker checked their hash against
+    their key ({!fetch}, {!put}). {!fetch} goes through the worker for that reason: the
+    page receives only chunks whose bytes match the manifest it holds (the server may
+    have regenerated the file since), each in its own buffer.
+
+    {b Reads} ({!get}) check the length only by default (files are written whole, see
+    the worker); [verify] in {!create} hashes them too.
+
+    {b The page's mirror.} The set of keys present is known on the page ({!has},
+    synchronous), from the worker's index at start and its later events (stored,
+    removed); a key may still be gone by the time it is read (evicted meanwhile, or by
+    another tab): {!get} then answers [None] and the caller fetches it.
+
+    Everything here is asynchronous except {!has} and the counters; the main thread
+    only posts messages and receives transferred buffers (0.03 to 0.13 ms of main
+    thread per chunk read, against 0.18 to 0.26 ms reading OPFS from the main thread;
+    measured: see web/README.md "Offline"). *)
+
+open Js_of_ocaml
+
+type t
+
+val create : ?cap:float -> ?clear:bool -> ?verify:bool -> ?script:string -> unit -> t option Promise.t
+(** Starts the worker ([script], default ["store_worker.js"]) and opens the store:
+    [cap] bytes for the files no downloaded region holds (default: no cap; least
+    recently used first beyond it), [clear] empties it first. Asks the browser to keep
+    the origin's storage ([navigator.storage.persist()], see {!persisted}). [None] when
+    the browser has no OPFS or workers, or the worker fails to start (the page then
+    runs from the network only). *)
+
+val map_key : string -> string
+(** The key of a map or label chunk from its 16-byte hash (the manifest's). *)
+
+val routing_key : lo:int32 -> hi:int32 -> string
+(** The key of a routing chunk from its hash64 (the two words of the [.rcells]
+    manifest's [chunk_hash] section, low first). *)
+
+val has : t -> string -> bool
+
+val get : t -> string -> length:int -> Typed_array.arrayBuffer Js.t option Promise.t
+(** The bytes stored under a key (a buffer of their own), [None] if absent or of
+    another length. *)
+
+type fetched = {
+  status : int;  (** HTTP status: 206, or 200 (the whole file). *)
+  bytes : int;  (** Bytes received. *)
+  chunks : (string * Typed_array.arrayBuffer Js.t option) list;
+      (** Per item, in order: its bytes (a buffer of their own), or [None] when they do
+          not hash to the key (the file changed on the server). *)
+}
+
+val fetch :
+  t -> url:string -> first:float -> last:float -> ?store:bool -> (string * float * int) list -> fetched Promise.t * (unit -> unit)
+(** [fetch t ~url ~first ~last items] fetches bytes [first..last] of [url] (an HTTP
+    range request made by the worker), cuts out each item [(key, offset, length)]
+    (offsets in the file), checks it against its key, stores it ([store], default
+    [true]) and returns it. The second component aborts the request (the promise is
+    then rejected). Rejected on a network error or an HTTP status other than 206 and
+    200. *)
+
+val put : t -> string -> Typed_array.arrayBuffer Js.t -> unit
+(** Stores bytes under a key (checked by the worker first; refused if they do not hash
+    to it). The buffer is transferred: it is unusable afterwards. *)
+
+val remove : t -> string list -> unit
+
+(** {1 Manifests} *)
+
+type origin = Network | Stored
+
+type manifest = {
+  buf : Typed_array.arrayBuffer Js.t;
+  origin : origin;
+  identity : string;  (** BLAKE2b-128 of the manifest's bytes, hex ("": no store). *)
+  previous : string option;  (** The identity stored before, if different. *)
+}
+
+val fetch_manifest : t option -> string -> manifest Promise.t
+(** The manifest at a URL: fetched from the network when it answers (its copy in the
+    store replaced, atomically, when its identity changed); otherwise (network error or
+    an HTTP error) the copy stored at the last online visit. Rejected when neither is
+    available. Without a store: the network only. *)
+
+val dataset : t -> url:string -> identity:string -> string list -> int Promise.t
+(** The keys the manifest at [url] (of this identity) names. When that identity differs
+    from the previous one, the previous version's keys that no other dataset nor region
+    names are removed: the number removed. *)
+
+(** {1 Regions} *)
+
+val pin : t -> tag:string -> string list -> unit Promise.t
+(** Protects keys from eviction while a region downloads (under [tag]). *)
+
+val unpin : t -> tag:string -> unit Promise.t
+
+val commit_region :
+  t -> tag:string -> name:string -> box:float array -> map:string -> routing:string -> bytes:float -> string list -> (unit, string) result Promise.t
+(** Records a downloaded region (its keys must all be stored): from then on, its keys
+    are never evicted. One write of the index, atomic: a crash before it leaves no
+    region and the downloaded files as ordinary cache entries. *)
+
+val delete_region : t -> string -> unit Promise.t
+
+(** {1 Control, statistics} *)
+
+val idle : t -> unit Promise.t
+(** Resolved once every write is on disk and the index written. *)
+
+val clear : t -> unit Promise.t
+val set_cap : t -> float -> unit
+val stats : ?keys:bool -> t -> Js.Unsafe.any Promise.t
+(** The worker's counters and sizes (see the worker's [stats]), with the page's:
+    [mirror] keys, [persisted]; with [keys], every key stored. *)
+
+val persisted : t -> bool option
+(** The answer of [navigator.storage.persist()], once known. *)
+
+val key_count : t -> int

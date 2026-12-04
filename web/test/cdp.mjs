@@ -5,9 +5,9 @@
 // through `adb forward`), which is then never killed: stop() only closes the socket.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -24,8 +24,17 @@ const glFlags = (gl) =>
     ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']
     : ['--enable-gpu', '--ignore-gpu-blocklist', `--use-angle=${gl === 'gpu' ? 'gl-egl' : gl}`];
 
+// M8: the browser profile holds the offline store (OPFS) and the service worker's cache,
+// tens of MB per run: never under /tmp (a small tmpfs here). OSM_NG_CHROME_DIR if set,
+// else _build-chrome/ at the repository's root (ignored by git like the other _build-*).
+const profileRoot = () => {
+  const dir = process.env.OSM_NG_CHROME_DIR || join(dirname(fileURLToPath(import.meta.url)), '..', '..', '_build-chrome');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+};
+
 export async function launch(bin, plan, gl = defaultGl) {
-  const profile = mkdtempSync(join(plan.tmp || tmpdir(), 'osm-ng-chrome-'));
+  const profile = mkdtempSync(join(profileRoot(), 'osm-ng-chrome-'));
   const proc = spawn(
     bin,
     [
@@ -157,6 +166,9 @@ export async function openPage(cdp, url, { width, height, dpr = 1, timeout_ms = 
   for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);
   if (emulate) await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
   const t0 = Date.now();
+  // M8: OSM_NG_STORE=0 runs every page without the offline store (store=0), so that the
+  // suites run both with and without it.
+  if (process.env.OSM_NG_STORE && !/[?&]store=/.test(url)) url += `${url.includes('?') ? '&' : '?'}store=${process.env.OSM_NG_STORE}`;
   await cdp.send('Page.navigate', { url }, sessionId);
   let state = null;
   while (Date.now() - t0 < timeout_ms) {

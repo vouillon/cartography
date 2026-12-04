@@ -35,13 +35,18 @@ let hex ?(a = 1.) c =
   let f k = float ((c lsr k) land 0xff) /. 255. in
   { r = f 16; g = f 8; b = f 0; a }
 
+(* One-way arrows: OSM Carto's blue. *)
+let arrow_colour = hex 0x6c70d5
+
 let no_width = { metres = 0.; min_px = 0.; max_px = 0. }
 
-let fill ?(min_zoom = 0.) ~z colour =
-  { pass = Fill; z; paint = { colour; width = no_width; extra_px = 0.; min_zoom } }
+(* [fade]: the zoom at which the layer is fully opaque, fading in from [min_zoom]
+   (0: none). *)
+let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
+  { pass = Fill; z; paint = { colour; width = no_width; extra_px = 0.; min_zoom; fade_zoom = fade } }
 
-let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(extra_px = 0.) ~z colour width =
-  { pass; z; paint = { colour; width; extra_px; min_zoom } }
+let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ~z colour width =
+  { pass; z; paint = { colour; width; extra_px; min_zoom; fade_zoom = fade } }
 
 let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
 let pixels px = { metres = 0.; min_px = px; max_px = px }
@@ -49,24 +54,28 @@ let pixels px = { metres = 0.; min_px = px; max_px = px }
 let area name select layers = { name; geometry = Area; select; layers }
 let line name select layers = { name; geometry = Line; select; layers }
 
-(* A road: a casing (darker, 2 px wider) under an inline. Every casing (z 60..67) is
+(* A road: a casing (darker, 2.5 px wider) under an inline. Every casing (z 60..67) is
    drawn before every inline (z 70..77), so that crossing roads merge; within each, the
-   more important roads come later. *)
-let road name ~rank ~values ~m ~min_px ?(casing_zoom = 12.) ?(min_zoom = 0.) ~colour ~casing () =
+   more important roads come later. One-way roads (a layering bucket of their own,
+   {!Layering}) also get arrows along them from zoom 16, over their inline (same [z],
+   after it), except motorways (one-way by definition: arrows would only clutter). The
+   arrows' width is the road's: the client sizes them from it. *)
+let road name ~rank ~values ~m ~min_px ?(casing_zoom = 12.) ?(min_zoom = 0.) ?(arrows = true) ~colour ~casing () =
   let width = metres m ~min_px in
   line name
     (all [ is "highway" values; not_ in_tunnel ])
-    [
-      stroke ~pass:Casing ~min_zoom:(Float.max min_zoom casing_zoom) ~extra_px:2. ~z:(60 + rank)
-        casing width;
-      stroke ~min_zoom ~z:(70 + rank) colour width;
-    ]
+    ([
+       stroke ~pass:Casing ~min_zoom:(Float.max min_zoom casing_zoom) ~extra_px:2.5 ~z:(60 + rank) casing width;
+       stroke ~min_zoom ~z:(70 + rank) colour width;
+     ]
+    @ if arrows then [ stroke ~pass:Arrows ~min_zoom:16. ~z:(70 + rank) arrow_colour width ] else [])
 
 let links l = l @ List.map (fun v -> v ^ "_link") l
 let vehicle_roads =
   links [ "motorway"; "trunk"; "primary"; "secondary"; "tertiary" ]
   @ [ "residential"; "unclassified"; "living_street"; "road"; "service" ]
 
+let major_roads = links [ "motorway"; "trunk"; "primary"; "secondary" ]
 let rails = [ "rail"; "light_rail"; "narrow_gauge"; "tram"; "subway"; "funicular"; "monorail" ]
 
 (* ---- The table ----
@@ -77,15 +86,20 @@ let rails = [ "rail"; "light_rail"; "narrow_gauge"; "tram"; "subway"; "funicular
    rivers, boundaries and the coastline at every zoom.
 
    Colours mostly follow OSM Carto, some from the old Cairo renderer (osm_display.ml).
-   z: landuse 10..18, water 20..25, tunnels 28, pedestrian areas 30, buildings 40,
-   paths 50, road casings 60, road inlines 70, rail 80, boundaries 90, coastline 95. *)
+   z: landuse 10..18, water 20..25, tunnels 26..29, pedestrian areas 30, buildings 40,
+   paths 50, road casings 60, road inlines and arrows 70, rail 80, boundaries 90,
+   coastline 95. Buildings fade in over half a zoom level (fill from 14, outline from
+   16) instead of popping. *)
 
 let classes =
   [|
     (* Areas, most specific first. *)
     area "building"
       (all [ has "building" ])
-      [ fill ~min_zoom:14. ~z:40 (hex 0xd9d0c9); stroke ~pass:Outline ~min_zoom:16. ~z:41 (hex 0xb9a99c) (pixels 1.) ];
+      [
+        fill ~min_zoom:14. ~fade:14.5 ~z:40 (hex 0xd9d0c9);
+        stroke ~pass:Outline ~min_zoom:16. ~fade:16.5 ~z:41 (hex 0xb9a99c) (pixels 1.);
+      ];
     area "water"
       (any
          [
@@ -142,12 +156,25 @@ let classes =
     area "admin_local"
       (all [ is "boundary" [ "administrative" ]; int_tag "admin_level" ~low:5 ~high:8 ])
       [ stroke ~pass:Outline ~min_zoom:12. ~z:90 (hex 0xc3a6c4) (pixels 1.) ];
-    (* Lines. Vehicle roads and railways in tunnels are drawn muted, under buildings;
-       other tunnels (footways) are not drawn. *)
-    line "tunnel"
-      (all [ in_tunnel; any [ is "highway" vehicle_roads; is "railway" rails ] ])
-      [ stroke ~min_zoom:13. ~z:28 (hex 0xd2cfcc) (metres 5. ~min_px:0.8 ~max_px:16.) ];
-    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6 ~colour:(hex 0xe892a2)
+    (* Lines. Vehicle roads in tunnels are drawn faded (a light casing and a pale
+       inline), major and minor roads apart, under buildings (z 26 to 29); railways in
+       tunnels muted; other tunnels (footways) are not drawn. *)
+    line "tunnel_major"
+      (all [ in_tunnel; is "highway" major_roads ])
+      [
+        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26 (hex 0xc9b8ad) (metres 16. ~min_px:1.2);
+        stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1) (metres 16. ~min_px:1.2);
+      ];
+    line "tunnel_minor"
+      (all [ in_tunnel; is "highway" vehicle_roads ])
+      [
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26 (hex 0xc6c3c0) (metres 8. ~min_px:0.8);
+        stroke ~min_zoom:14. ~z:27 (hex 0xf6f5f3) (metres 8. ~min_px:0.8);
+      ];
+    line "tunnel_rail"
+      (all [ in_tunnel; is "railway" rails ])
+      [ stroke ~min_zoom:13. ~z:29 (hex 0xd2cfcc) (metres 2.5 ~min_px:0.8 ~max_px:5.) ];
+    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6 ~arrows:false ~colour:(hex 0xe892a2)
       ~casing:(hex 0xdc2a67) ();
     road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:18. ~min_px:1.5 ~colour:(hex 0xf9b29c)
       ~casing:(hex 0xc84e2f) ();
@@ -158,7 +185,7 @@ let classes =
     road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:12. ~min_px:1.0 ~min_zoom:10. ~colour:(hex 0xffffff)
       ~casing:(hex 0x8f8f8f) ();
     road "minor" ~rank:2 ~values:[ "residential"; "unclassified"; "living_street"; "road" ] ~m:9.
-      ~min_px:0.8 ~casing_zoom:13. ~min_zoom:11. ~colour:(hex 0xffffff) ~casing:(hex 0xb5b5b5) ();
+      ~min_px:0.8 ~casing_zoom:13. ~min_zoom:11. ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ();
     road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8 ~casing_zoom:14.
       ~min_zoom:13. ~colour:(hex 0xdddde8) ~casing:(hex 0xa5a5a5) ();
     road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6 ~casing_zoom:14. ~min_zoom:13.

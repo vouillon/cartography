@@ -35,6 +35,10 @@ type cells = {
   mutable t_ms : float;  (** ... and T's. *)
   mutable custom_cells : int;
   mutable hybrid : bool;
+  store : Store.t option;
+  keys : string array;  (** Store keys of the chunks ({!Store.routing_key}). *)
+  mutable store_hits : int;
+  mutable store_bytes : float;
 }
 
 type t = {
@@ -127,8 +131,17 @@ let chunk_kinds (m : Route_pack.cells_manifest) =
   Array.iter (fun ch -> if ch >= 0 then k.(ch) <- 3) m.c_defaults_chunk;
   k
 
-let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
-  let m = Route_pack.read_cells_manifest (Pack_source.of_array_buffer manifest) in
+(* The hash64 of every chunk (section chunk_hash, low word first), as store keys. *)
+let chunk_keys (src : Map_format.Container.source) n =
+  let c = Map_format.Container.read ~magic:Route_pack.cells_magic ~version:Route_pack.cells_version src in
+  let h = Map_format.Container.u32s c "chunk_hash" in
+  if Bigarray.Array1.dim h <> 2 * n then raise (Map_format.Container.Format_error "chunk_hash: wrong size");
+  Array.init n (fun i -> Store.routing_key ~lo:h.{2 * i} ~hi:h.{(2 * i) + 1})
+
+let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
+  let src = Pack_source.of_array_buffer manifest in
+  let m = Route_pack.read_cells_manifest src in
+  let keys = match store with Some _ -> chunk_keys src (Route_pack.chunk_count m) | None -> [||] in
   let header : Route_pack.header =
     {
       h_frame = m.c_frame;
@@ -163,6 +176,10 @@ let open_cells exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_url =
             t_ms = nan;
             custom_cells = 0;
             hybrid = false;
+            store;
+            keys;
+            store_hits = 0;
+            store_bytes = 0.;
           };
       handle;
       buffer = memory exports;
@@ -227,7 +244,11 @@ let runs m chunks =
     (List.sort (fun a b -> compare (fst (range a)) (fst (range b))) chunks)
   |> List.rev_map (fun (a, b, l) -> (a, b, List.rev l))
 
-let fetch_chunks t chunks =
+(* Fetches and loads chunks, from the offline store when it has them (a chunk the
+   runtime then refuses is removed from the store and fetched from the network), else by
+   range: through the store's worker, which checks each chunk's hash before keeping it,
+   or directly without a store. *)
+let rec fetch_chunks t chunks =
   let c = cells_exn t in
   let chunks = List.sort_uniq compare chunks in
   let todo = List.filter (fun ch -> not (c.loaded.(ch) || Hashtbl.mem c.pending ch)) chunks in
@@ -238,29 +259,75 @@ let fetch_chunks t chunks =
     let fetch (a, b, l) =
       let o = fst (range a) in
       let e = fst (range b) + snd (range b) in
-      fetch_range c.chunks_url (o, e - o)
-      |> Promise.map (fun (buf : Typed_array.arrayBuffer Js.t) ->
-          c.fetched <- c.fetched +. float buf##.byteLength;
-          c.fetches <- c.fetches + 1;
-          List.map
-            (fun ch ->
-              let off, len = range ch in
-              (ch, buf##slice (off - o) (off - o + len)))
-            l)
+      match c.store with
+      | None ->
+          fetch_range c.chunks_url (o, e - o)
+          |> Promise.map (fun (buf : Typed_array.arrayBuffer Js.t) ->
+              c.fetched <- c.fetched +. float buf##.byteLength;
+              c.fetches <- c.fetches + 1;
+              List.map
+                (fun ch ->
+                  let off, len = range ch in
+                  (ch, buf##slice (off - o) (off - o + len), false))
+                l)
+      | Some s ->
+          let items = List.map (fun ch -> (c.keys.(ch), float (fst (range ch)), snd (range ch))) l in
+          fst (Store.fetch s ~url:c.chunks_url ~first:(float o) ~last:(float (e - 1)) items)
+          |> Promise.map (fun (r : Store.fetched) ->
+              c.fetched <- c.fetched +. float r.bytes;
+              c.fetches <- c.fetches + 1;
+              List.map2
+                (fun ch (_, b) ->
+                  match b with
+                  | Some buf -> (ch, buf, false)
+                  | None -> failwith (Printf.sprintf "routing: chunk %d differs from the manifest on the server (the pack was rebuilt: reload the page)" ch))
+                l r.chunks)
     in
+    (* From the store first (a miss, evicted meanwhile, goes to the network). *)
+    let stored, net =
+      match c.store with Some s -> List.partition (fun ch -> Store.has s c.keys.(ch)) todo | None -> ([], todo)
+    in
+    let from_store =
+      match c.store with
+      | None -> Promise.resolve []
+      | Some s ->
+          Promise.all
+            (List.map
+               (fun ch -> Store.get s c.keys.(ch) ~length:(snd (range ch)) |> Promise.map (fun b -> (ch, b)))
+               stored)
+    in
+    let retry = ref [] in
     (* Loaded after the pending chunks they may need, geometry first, then T, the
        cells, the defaults (a part after its geometry, a cell after its T). *)
     let p =
-      Promise.all (List.map fetch (runs c.manifest todo))
-      |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> List.concat l))
+      from_store
+      |> Promise.then_ (fun hits ->
+          let found = List.filter_map (fun (ch, b) -> Option.map (fun b -> (ch, b, true)) b) hits in
+          let missed = List.filter_map (fun (ch, b) -> if b = None then Some ch else None) hits in
+          Promise.all (List.map fetch (runs c.manifest (List.sort compare (net @ missed))))
+          |> Promise.map (fun l -> found @ List.concat l))
+      |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
       |> Promise.map (fun bufs ->
           List.iter
-            (fun (ch, buf) ->
+            (fun (ch, buf, from_store) ->
               Hashtbl.remove c.pending ch;
-              if not c.loaded.(ch) then load_chunk t ch buf)
-            (List.sort (fun (a, _) (b, _) -> compare (c.kind.(a), a) (c.kind.(b), b)) bufs))
+              if not c.loaded.(ch) then
+                if not from_store then load_chunk t ch buf
+                else
+                  match load_chunk t ch buf with
+                  | () ->
+                      c.store_hits <- c.store_hits + 1;
+                      c.store_bytes <- c.store_bytes +. float buf##.byteLength
+                  | exception Failure msg ->
+                      Console.console##warn (Js.string (Printf.sprintf "routing: stored %s, fetching it again" msg));
+                      Option.iter (fun s -> Store.remove s [ c.keys.(ch) ]) c.store;
+                      retry := ch :: !retry)
+            (List.sort (fun (a, _, _) (b, _, _) -> compare (c.kind.(a), a) (c.kind.(b), b)) bufs))
+      |> Promise.then_ (fun () -> if !retry = [] then Promise.resolve () else fetch_chunks t !retry)
     in
     List.iter (fun ch -> Hashtbl.replace c.pending ch p) todo;
+    (* A failure (offline, a refused chunk) must not leave the chunks pending forever. *)
+    ignore (Promise.catch (fun _ -> List.iter (fun ch -> if Hashtbl.find_opt c.pending ch == Some p then Hashtbl.remove c.pending ch) todo; Promise.resolve ()) p);
     p
   end
 
@@ -376,11 +443,11 @@ let close t =
   ignore (call t.exports "rt_close" [| num t.handle |]);
   t.out <- Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0
 
-let open_any exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
+let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
   let magic = Js.to_string (Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "(b => String.fromCharCode(...new Uint8Array(b, 0, Math.min(8, b.byteLength))))") [| Js.Unsafe.inject buf |]) in
   if magic <> Route_pack.cells_magic then Promise.resolve (open_ exports buf)
   else begin
-    let t = open_cells exports buf ~chunks_url:(Filename.remove_extension url ^ ".rchunks") in
+    let t = open_cells ?store exports buf ~chunks_url:(Filename.remove_extension url ^ ".rchunks") in
     if hybrid && not (set_hybrid t true) then failwith "routing: this cell pack has no hybrid defaults";
     Promise.resolve t
   end

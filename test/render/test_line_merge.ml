@@ -58,7 +58,21 @@ let test_pair () =
   let z = LM.pair [| end_ 1 true 0. 0.; end_ 2 false 1. 0.; end_ 3 true (-1.) 0. |] in
   check "pair: a zero-length direction pairs after the others" (ids z = [ ((2, false), (3, true)) ]) (show_pairs z);
   (* Two ends: always paired, whatever the angle. *)
-  check "pair: two ends always pair (a U-turn too)" (ids (LM.pair [| end_ 1 true 1. 0.; end_ 2 false 1. 0. |]) = [ ((1, true), (2, false)) ]) ""
+  check "pair: two ends always pair (a U-turn too)" (ids (LM.pair [| end_ 1 true 1. 0.; end_ 2 false 1. 0. |]) = [ ((1, true), (2, false)) ]) "";
+  (* Directed (one-way): head to tail only. Two heads meeting (two one-way streets
+     ending at the same node) do not join; at a T of an incoming 1, an incoming 3 and an
+     outgoing 2, 2 continues the straighter of 1 and 3. *)
+  check "pair directed: two last ends never pair" (LM.pair ~directed:true [| end_ 1 true (-1.) 0.; end_ 2 true 1. 0. |] = []) "";
+  check "pair directed: two first ends never pair" (LM.pair ~directed:true [| end_ 1 false (-1.) 0.; end_ 2 false 1. 0. |] = []) "";
+  let d = [ end_ 1 true (-1.) 0.; end_ 2 false 1. 0.; end_ 3 true 0. 1. ] in
+  check "pair directed: T, the straight incoming end joins the outgoing one"
+    (List.for_all (fun p -> ids (LM.pair ~directed:true (Array.of_list p)) = [ ((1, true), (2, false)) ]) (permutations d))
+    (show_pairs (LM.pair ~directed:true (Array.of_list d)));
+  (* Undirected, the straightest pair of the same three ends may join two heads. *)
+  let u = [ end_ 1 true (-1.) 0.; end_ 2 true 1. 0.; end_ 3 false 0. 1. ] in
+  check "pair: undirected, two last ends may pair" (ids (LM.pair (Array.of_list u)) = [ ((1, true), (2, true)) ]) "";
+  check "pair directed: the same ends, head to tail" (List.length (LM.pair ~directed:true (Array.of_list u)) = 1
+    && List.for_all (fun ((a : LM.end_), (b : LM.end_)) -> a.last <> b.last) (LM.pair ~directed:true (Array.of_list u))) ""
 
 let show_places a =
   String.concat " " (Array.to_list (Array.map (fun (p : LM.place) -> Printf.sprintf "%d:%d/%d%s" p.member p.chain p.seq (if p.reversed then "r" else "")) a))
@@ -73,6 +87,22 @@ let test_chains () =
   let both = LM.chains [| (18, true, 19, true); (19, true, 18, true); (19, false, 20, false) |] in
   check "chains: an open chain from its terminal of smaller id, ways reversed as needed" (ok && both = want)
     (show_places (LM.chains (Array.of_list links)));
+  (* Directed: 5 -> 2 -> 8 (links last to first): starts at 5, its head (first end
+     free); no member reversed; named by its smallest way, 2. *)
+  let dl = [ (5, true, 2, false); (2, true, 8, false) ] in
+  let dwant = [| place 2 2 1 false; place 5 2 0 false; place 8 2 2 false |] in
+  check "chains directed: from the head, no member reversed, named by the smallest way"
+    (List.for_all (fun l -> LM.chains ~directed:true (Array.of_list l) = dwant) (permutations dl))
+    (show_places (LM.chains ~directed:true (Array.of_list dl)));
+  (* Undirected, the same links start at the terminal of smaller id (5 < 8). A chain
+     whose smaller terminal is its tail: 9 -> 4 -> 1, undirected from 1 (reversed),
+     directed from 9. *)
+  let tl = [| (9, true, 4, false); (4, true, 1, false) |] in
+  let dp = LM.chains ~directed:true tl and up = LM.chains tl in
+  check "chains directed: a chain whose smaller terminal is its tail"
+    (dp = [| place 1 1 2 false; place 4 1 1 false; place 9 1 0 false |]
+    && up = [| place 1 1 0 true; place 4 1 1 true; place 9 1 2 true |])
+    (show_places dp ^ " / " ^ show_places up);
   (* Chain id is the smallest member, not the start: 7 -> 3 -> 9 starts at 7. *)
   let p = LM.chains [| (7, true, 3, false); (3, true, 9, false) |] in
   check "chains: the chain is named by its smallest way" (p = [| place 3 3 1 false; place 7 3 0 false; place 9 3 2 false |]) (show_places p);

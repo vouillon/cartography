@@ -2,7 +2,7 @@ open Map_format
 
 type kind = Place | Area | Road | Waterway
 
-type t = { style : Map_labels.style; kind : kind; min_zoom : float; max_zoom : float; base : int }
+type t = { style : Map_labels.style; kind : kind; min_zoom : float; floor_zoom : float; max_zoom : float; base : int }
 
 let hex ?(a = 1.) c =
   let f k = float ((c lsr k) land 0xff) /. 255. in
@@ -11,13 +11,14 @@ let hex ?(a = 1.) c =
 let white = hex ~a:0.9 0xffffff
 
 let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5) ?(repeat_px = 0.) ?(max_angle = 45.)
-    ?(padding_px = 2.) ?(max_zoom = infinity) ~kind ~size ~min_zoom ~base name colour =
+    ?(padding_px = 2.) ?(max_zoom = infinity) ?floor ~kind ~size ~min_zoom ~base name colour =
   let placement : Map_labels.placement = match kind with Road | Waterway -> Line | Place | Area -> Point in
   {
     style =
       { name; placement; size_px = size; bold; italic; colour; halo; halo_px; repeat_px; max_angle; padding_px };
     kind;
     min_zoom;
+    floor_zoom = Option.value floor ~default:min_zoom;
     max_zoom;
     base;
   }
@@ -34,14 +35,14 @@ let classes =
   [|
     place "country" (hex 0x6d3e6d) ~size:15. ~bold:true ~min_zoom:3. ~max_zoom:9. ~base:950_000;
     place "state" (hex 0x6d3e6d) ~size:13. ~min_zoom:5. ~max_zoom:10. ~base:900_000;
-    place "city" dark ~size:15. ~bold:true ~min_zoom:6. ~max_zoom:15. ~base:800_000;
-    place "town" dark ~size:13. ~bold:true ~min_zoom:9. ~max_zoom:16. ~base:700_000;
-    place "village" (hex 0x333333) ~size:12. ~min_zoom:12. ~max_zoom:18. ~base:500_000;
-    place "suburb" (hex 0x555555) ~size:12. ~min_zoom:12. ~max_zoom:17. ~base:450_000;
-    place "island" (hex 0x333333) ~size:12. ~italic:true ~min_zoom:10. ~base:400_000;
-    place "hamlet" (hex 0x444444) ~size:11. ~min_zoom:14. ~base:300_000;
-    place "neighbourhood" (hex 0x666666) ~size:11. ~min_zoom:15. ~base:250_000;
-    place "locality" (hex 0x666666) ~size:11. ~italic:true ~min_zoom:15. ~base:200_000;
+    place "city" dark ~size:15. ~bold:true ~floor:4. ~min_zoom:6. ~max_zoom:15. ~base:800_000;
+    place "town" dark ~size:13. ~bold:true ~floor:7. ~min_zoom:9. ~max_zoom:16. ~base:700_000;
+    place "village" (hex 0x333333) ~size:12. ~floor:9. ~min_zoom:12. ~max_zoom:18. ~base:500_000;
+    place "suburb" (hex 0x555555) ~size:12. ~floor:10. ~min_zoom:12. ~max_zoom:17. ~base:450_000;
+    place "island" (hex 0x333333) ~size:12. ~italic:true ~floor:9. ~min_zoom:10. ~base:400_000;
+    place "hamlet" (hex 0x444444) ~size:11. ~floor:12. ~min_zoom:14. ~base:300_000;
+    place "neighbourhood" (hex 0x666666) ~size:11. ~floor:13. ~min_zoom:15. ~base:250_000;
+    place "locality" (hex 0x666666) ~size:11. ~italic:true ~floor:13. ~min_zoom:15. ~base:200_000;
     road "road_major" (hex 0x333333) ~min_zoom:10. ~base:600_000;
     road "road_primary" (hex 0x333333) ~min_zoom:12. ~base:590_000;
     road "road_secondary" (hex 0x333333) ~min_zoom:13. ~base:580_000;
@@ -118,6 +119,10 @@ let place_priority ~cls tags =
 let place_min_zoom ~cls tags =
   let c = classes.(cls) in
   if cls = index "city" && is_capital tags then 4. else c.min_zoom
+
+let place_floor_zoom ~cls tags =
+  let c = classes.(cls) in
+  if cls = index "city" && is_capital tags then 3. else c.floor_zoom
 
 (* Mercator metres per pixel at zoom 0. *)
 let pixel0 = 2. *. Float.pi *. Mercator.radius /. 256.

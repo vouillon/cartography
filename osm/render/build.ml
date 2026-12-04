@@ -297,14 +297,14 @@ let pack t =
   let batches =
     Style.classes |> Array.to_list
     |> List.mapi (fun c (cls : Style.style_class) ->
-        List.map
+        (* No arrows in a pack: it does not know which lines are one-way. *)
+        List.filter_map
           (fun (l : Style.layer) ->
-            let kind, (first, count) =
-              match l.pass with
-              | Fill -> (Map_pack.Triangles, fill_ranges.(c))
-              | Outline | Casing | Inline -> (Segments, line_ranges.(c))
-            in
-            { Map_pack.cls = c; kind; pass = l.pass; z = l.z; first; count; paint = l.paint })
+            let batch kind (first, count) = Some { Map_pack.cls = c; kind; pass = l.pass; z = l.z; first; count; paint = l.paint } in
+            match l.pass with
+            | Fill -> batch Map_pack.Triangles fill_ranges.(c)
+            | Outline | Casing | Inline -> batch Segments line_ranges.(c)
+            | Arrows -> None)
           cls.layers)
     |> List.concat
     |> List.stable_sort (fun (a : Map_pack.batch) b -> compare a.z b.z)

@@ -121,17 +121,20 @@ let draw t (cam : Camera.t) =
   Array.iter
     (fun (bt : Map_pack.batch) ->
       if cam.zoom >= bt.paint.min_zoom && List.mem bt.kind t.kinds then
+        let o = Map_pack.opacity bt.paint ~zoom:cam.zoom in
+        let c = bt.paint.colour in
+        let c = if o >= 1. then c else { c with a = c.a *. o } in
         match bt.kind with
         | Triangles when bt.count > 0 ->
             use `Fill;
-            colour t.fill.f_colour bt.paint.colour;
+            colour t.fill.f_colour c;
             gl##drawElements gl##._TRIANGLES bt.count gl##._UNSIGNED_INT_ (4 * bt.first);
             incr calls;
             triangles := !triangles + (bt.count / 3)
         | Segments when bt.count > 1 ->
             use `Line;
             let px = Map_pack.width_px t.pack.frame bt.paint ~zoom:cam.zoom *. cam.dpr in
-            Line_program.draw t.line ~first:bt.first ~count:bt.count ~colour:bt.paint.colour ~half_width:(px /. 2.);
+            Line_program.draw t.line ~first:bt.first ~count:bt.count ~colour:c ~half_width:(px /. 2.);
             incr calls;
             segments := !segments + bt.count - 1
         | _ -> ())

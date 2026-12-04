@@ -13,7 +13,8 @@
     - they have the same {e key}: the style class ({!Style.classify}), the layering
       bucket ({!Layering.bucket}) and the layer, bridge and tunnel state of their tags
       ({!state}): so lines are never joined across a change of class, layer, bridge or
-      tunnel, even when the renderer would draw both alike.
+      tunnel, even when the renderer would draw both alike. The bucket holds the
+      one-way bit ({!Layering}): one-way roads join one-way roads only.
 
     {b Junctions.} At a node where exactly two ends of a key meet, they join. Where
     three or more meet (a fork, a crossing of four ways ending there, duplicated ways),
@@ -33,9 +34,13 @@
     An open chain starts at the terminal way of smaller id, from its free end; a cycle
     (a ring of ways, e.g. a roundabout split in several ways) starts at its smallest
     way, in that way's direction, and comes back to its first vertex. Ways are reversed
-    as needed: nothing drawn depends on the direction of a line (the style has no
-    one-way arrows; when it gets some, [oneway] must join the key and only ways of
-    compatible directions may join).
+    as needed, except one-way ones (M9, second round: the style draws arrows along
+    them): a way mapped against its direction of travel ([oneway=-1]) is reversed when
+    classified ({!classified}: its vertices, first and last node), so every one-way
+    line runs in its direction of travel; at a node, a one-way key pairs only the last
+    end of one way with the first end of another ({!pair} [~directed]); and a one-way
+    open chain starts at its terminal whose first end is free (named, as any chain, by
+    its smallest way), so that no member is ever reversed.
 
     {b Attributes.} A joined line keeps the class and bucket (equal for its ways) and
     gets the chain's id as its [osm_id]: the tier tables and chunks name a joined line
@@ -88,19 +93,22 @@ type end_ = {
           latitude difference); [(0, 0)] when the way has no such vertex. *)
 }
 
-val pair : end_ array -> (end_ * end_) list
+val pair : ?directed:bool -> end_ array -> (end_ * end_) list
 (** The ends of one key meeting at one node, paired (see above). Two ends of the same
-    way are never paired. Independent of the order of the array. *)
+    way are never paired; with [~directed:true] (a one-way key), only a last end with
+    a first end. Independent of the order of the array. *)
 
 type place = { member : int; chain : int; seq : int; reversed : bool }
 (** Way [member] is the [seq]-th of chain [chain], traversed backwards when
     [reversed]. *)
 
-val chains : (int * bool * int * bool) array -> place array
+val chains : ?directed:bool -> (int * bool * int * bool) array -> place array
 (** [chains links]: [(way, last, other, other_last)] joins the given end of [way] to
     the given end of [other]; each link may be given once or from both sides. The
     places of every way that has a link, sorted by way. Ways without link are alone
-    (not listed). Independent of the order of the array. *)
+    (not listed). Independent of the order of the array. With [~directed:true] (links
+    of {!pair} [~directed:true]: each joins a last end to a first end), an open chain
+    starts at its terminal whose first end is free and no member is reversed. *)
 
 val concat : (int array * int array * bool) list -> int array * int array
 (** The vertices of a chain: its members' [(lons, lats, reversed)] in order, each
@@ -142,8 +150,14 @@ module Line : sig
   val complete : bool E.t
 end
 
-val classified : Build.tables -> Q.t
-(** Bound to {!Line}. *)
+val classified : ?directed:bool -> Build.tables -> Q.t
+(** Bound to {!Line}. One-way roads mapped against their direction of travel are
+    reversed. *)
+
+val oriented : string -> int E.t -> string list E.t -> string list E.t -> int list E.t -> int list E.t
+(** [oriented name cls keys values l]: the list [l] (a way's longitudes or latitudes)
+    reversed when the way of class [cls] and tags [keys], [values] is one-way against
+    its direction ({!Layering.oneway} [= -1]). *)
 
 (** [render/line_chains]: the place of every way of a chain of two or more. *)
 module Place : sig
@@ -188,6 +202,10 @@ type stats = {
   rows : int;  (** Rows of [render/lines]: [lines - joined + chains]. *)
 }
 
-val materialize : Db.t -> Build.tables -> Table.t * stats
+val materialize : ?directed:bool -> Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/line_chains] ({!places}, sorted by [way]) and [render/lines] (bound to
-    {!Joined}, sorted by [hilbert], [osm_id]), and returns the latter. *)
+    {!Joined}, sorted by [hilbert], [osm_id]), and returns the latter. With
+    [~directed:false] (default [true]), the key has no one-way bit (the bucket is the
+    level: one-way and two-way ways join, in any direction) and the tables are
+    [render/line_chains_undirected] and [render/lines_undirected]: the coarse tiers',
+    which draw no arrows. *)

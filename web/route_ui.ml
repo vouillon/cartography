@@ -54,6 +54,10 @@ let customize t k =
     t.customize_ms.(k) <- now () -. t0
   end
 
+let report_fetch_error e =
+  let text : Js.js_string Js.t = Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] in
+  Gl.report ("routing: fetching routing data: " ^ Js.to_string text)
+
 let create overlays routing ~profile =
   let markers = new%js Typed_array.float32Array 12 in
   let t =
@@ -89,7 +93,11 @@ let create overlays routing ~profile =
         (Routing.fetch_group routing c.manifest.c_metric_group.(profile)
         |> Promise.map (fun () ->
             t.pending <- t.pending - 1;
-            customize t t.profile))
+            customize t t.profile)
+        |> Promise.catch (fun e ->
+            t.pending <- t.pending - 1;
+            report_fetch_error e;
+            Promise.resolve ()))
   | _ -> customize t profile);
   (* Test hooks of cell packs: load every cell of every group (a promise), the hybrid
      mode. *)
@@ -188,8 +196,7 @@ let rec drive t gen step k =
             end)
         |> Promise.catch (fun e ->
             t.pending <- t.pending - 1;
-            let text : Js.js_string Js.t = Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] in
-            Gl.report ("routing: fetching routing data: " ^ Js.to_string text);
+            report_fetch_error e;
             Promise.resolve ()))
 
 let need_cell t () = Routing.fetch_cells t.routing [ Routing.need_cell t.routing ]
@@ -235,7 +242,14 @@ let route_step t () =
    with a segment box (a k-d split of the cell's snappable segments) meeting it. *)
 let around_endpoints t =
   match Routing.cells t.routing with
-  | Some c when (not c.hybrid) && (Routing.snapped t.routing 0).found && (Routing.snapped t.routing 1).found ->
+  (* Both points set: the runtime keeps the last snap of a slot cleared since (a stale
+     endpoint would fetch the cells towards it). *)
+  | Some c
+    when (not c.hybrid)
+         && t.points.(0) <> None
+         && t.points.(1) <> None
+         && (Routing.snapped t.routing 0).found
+         && (Routing.snapped t.routing 1).found ->
       let a = Routing.snapped t.routing 0 and b = Routing.snapped t.routing 1 in
       let m = 500. +. (0.25 *. Float.hypot (a.x -. b.x) (a.y -. b.y)) in
       List.filter
@@ -257,24 +271,28 @@ let defaults_needed t =
       | _ -> None)
   | _ -> None
 
+(* A fetch before routing that fails (offline, outside what is stored) does not stop
+   the route: it runs on what is loaded (strict mode: a route within the loaded cells;
+   hybrid: a route that needs a missing cell then fails to unpack, reported). *)
 let reroute_gen t gen =
   let go () = drive t gen (route_step t) (fun () -> finish t) in
+  let after p =
+    t.pending <- t.pending + 1;
+    ignore
+      (p
+      |> Promise.map (fun () ->
+          t.pending <- t.pending - 1;
+          if gen = t.gen then go ())
+      |> Promise.catch (fun e ->
+          t.pending <- t.pending - 1;
+          report_fetch_error e;
+          if gen = t.gen then go ();
+          Promise.resolve ()))
+  in
   match (defaults_needed t, around_endpoints t) with
-  | Some k, _ ->
-      t.pending <- t.pending + 1;
-      ignore
-        (Routing.fetch_defaults t.routing k
-        |> Promise.map (fun () ->
-            t.pending <- t.pending - 1;
-            if gen = t.gen then go ()))
+  | Some k, _ -> after (Routing.fetch_defaults t.routing k)
   | None, [] -> go ()
-  | None, cells ->
-      t.pending <- t.pending + 1;
-      ignore
-        (Routing.fetch_cells t.routing cells
-        |> Promise.map (fun () ->
-            t.pending <- t.pending - 1;
-            if gen = t.gen then go ()))
+  | None, cells -> after (Routing.fetch_cells t.routing cells)
 
 let reroute t =
   t.gen <- t.gen + 1;
@@ -384,9 +402,10 @@ let hud_lines t =
       let g = c.manifest.c_metric_group.(t.profile) in
       let loaded = loaded_cells t g and total = c.manifest.c_offsets.(Array.length c.manifest.c_offsets - 1) in
       [
-        Printf.sprintf "cells of group %d: %d/%d (%s) · fetched %.2f of %.1f MB (%d requests%s) · customise: %d cells %s, T %s"
+        Printf.sprintf "cells of group %d: %d/%d (%s) · fetched %.2f of %.1f MB (%d requests%s%s) · customise: %d cells %s, T %s"
           g loaded c.manifest.c_group_cells.(g) (if c.hybrid then "hybrid" else "strict") (c.fetched /. 1e6) (total /. 1e6)
           c.fetches
+          (if c.store_hits > 0 then Printf.sprintf ", %d chunks, %.2f MB from the store" c.store_hits (c.store_bytes /. 1e6) else "")
           (if t.pending > 0 then Printf.sprintf ", %d in flight" t.pending else "")
           c.custom_cells (ms c.cell_ms) (ms c.t_ms);
       ]
@@ -464,6 +483,8 @@ let state t =
                                        |])))) );
                       ("fetched", jfloat c.fetched);
                       ("fetches", jfloat (float c.fetches));
+                      ("storeHits", jfloat (float c.store_hits));
+                      ("storeBytes", jfloat c.store_bytes);
                       ("total", jfloat c.manifest.c_offsets.(Array.length c.manifest.c_offsets - 1));
                       ("cellMs", jfloat c.cell_ms);
                       ("tMs", jfloat c.t_ms);
