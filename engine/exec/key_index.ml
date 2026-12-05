@@ -48,7 +48,7 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
   let c_sorted = Array.make nchunks true in
   let fill_chunk c =
     let col = chunks.(c) in
-    let x = match Column.data col with Column.Ints x -> x in
+    let x = Column.to_int64s col in
     let n = Column.length col in
     let base = row_starts.(c) in
     let dst = ref out_starts.(c) in

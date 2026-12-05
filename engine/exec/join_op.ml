@@ -527,7 +527,7 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
   in
   let push (b : Batch.t) =
     let key = Column.cast Type.Int b.columns.(left_key) in
-    let x = match Column.data key with Column.Ints x -> x in
+    let x = Column.to_int64s key in
     let val_opt = Column.validity key in
     match b.selection with
     | None ->
@@ -814,22 +814,34 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
       end
       else begin
         let key = int_column cols left_key in
-        let x = match Column.data key with Column.Ints x -> x in
         let val_opt = Column.validity key in
         for p = 0 to parts - 1 do
           (Array.unsafe_get part_rows p).n <- 0
         done;
-        (match val_opt with
-        | None ->
+        (match (Column.data key, val_opt) with
+        | Column.Ints x, None ->
             for i = 0 to n - 1 do
               let p = partition_of (Int64.to_int (A.unsafe_get x i)) in
               Ivec.push (Array.unsafe_get part_rows p) i
             done
-        | Some v ->
+        | Column.Ints x, Some v ->
             for i = 0 to n - 1 do
               let p =
                 if A.unsafe_get v i = 0 then 0
                 else partition_of (Int64.to_int (A.unsafe_get x i))
+              in
+              Ivec.push (Array.unsafe_get part_rows p) i
+            done
+        | Column.Ints32 x, None ->
+            for i = 0 to n - 1 do
+              let p = partition_of (Int32.to_int (A.unsafe_get x i)) in
+              Ivec.push (Array.unsafe_get part_rows p) i
+            done
+        | Column.Ints32 x, Some v ->
+            for i = 0 to n - 1 do
+              let p =
+                if A.unsafe_get v i = 0 then 0
+                else partition_of (Int32.to_int (A.unsafe_get x i))
               in
               Ivec.push (Array.unsafe_get part_rows p) i
             done);

@@ -178,6 +178,10 @@ let page_test =
       | Engine_core.Column.Ints y ->
           for i = 0 to A.dim x - 1 do
             if A.get y i <> A.get x i then same := false
+          done
+      | Engine_core.Column.Ints32 y ->
+          for i = 0 to A.dim x - 1 do
+            if Int64.of_int32 (A.get y i) <> A.get x i then same := false
           done);
       (!same || QCheck.Test.fail_report "values differ")
       && (A.get words 2 = encoding

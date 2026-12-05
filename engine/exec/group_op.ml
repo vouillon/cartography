@@ -165,6 +165,20 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
                 seen := true;
                 acc := f !acc (Int64.to_int (A.unsafe_get x i))
               end
+            done
+        | Column.Ints32 x, None ->
+            if hi > lo then seen := true;
+            let s = ref !acc in
+            for i = lo to hi - 1 do
+              s := f !s (Int32.to_int (A.unsafe_get x i))
+            done;
+            acc := !s
+        | Column.Ints32 x, Some v ->
+            for i = lo to hi - 1 do
+              if A.unsafe_get v i <> 0 then begin
+                seen := true;
+                acc := f !acc (Int32.to_int (A.unsafe_get x i))
+              end
             done)
       (fun () ->
         result (if !seen then Some !acc else None);
@@ -778,7 +792,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                   done
               | HSum _ -> (
                   let c = Option.get (Array.unsafe_get eval_cols j) in
-                  let (Column.Ints xs) = Column.data c in
+                  let xs = Column.to_int64s c in
                   let has = st.has in
                   match Column.validity c with
                   | None ->
@@ -805,7 +819,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       done)
               | HXor _ -> (
                   let c = Option.get (Array.unsafe_get eval_cols j) in
-                  let (Column.Ints xs) = Column.data c in
+                  let xs = Column.to_int64s c in
                   let has = st.has in
                   match Column.validity c with
                   | None ->
@@ -832,7 +846,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       done)
               | HMin _ -> (
                   let c = Option.get (Array.unsafe_get eval_cols j) in
-                  let (Column.Ints xs) = Column.data c in
+                  let xs = Column.to_int64s c in
                   let has = st.has in
                   match Column.validity c with
                   | None ->
@@ -857,7 +871,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       done)
               | HMax _ -> (
                   let c = Option.get (Array.unsafe_get eval_cols j) in
-                  let (Column.Ints xs) = Column.data c in
+                  let xs = Column.to_int64s c in
                   let has = st.has in
                   match Column.validity c with
                   | None ->
@@ -923,7 +937,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
           end
           else begin
             let kc = Column.cast Type.Int b.columns.(key_col) in
-            let (Column.Ints xs) = Column.data kc in
+            let xs = Column.to_int64s kc in
             let kval = Column.validity kc in
             let seg_start = ref 0 in
             while !pos < n do

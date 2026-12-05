@@ -283,6 +283,110 @@ pub unsafe extern "C" fn osmk_unpack_i64(
     }
 }
 
+/// Unpacks `len` unsigned `width`-bit offsets from 64-bit `words`, adding `base`,
+/// directly into `i32` output elements (caller guarantees values fit in `i32`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_unpack_i32(
+    words: *const u64,
+    width: usize,
+    base: i64,
+    out: *mut i32,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    if width == 0 {
+        out.fill(base as i32);
+        return;
+    }
+    let nwords = (len * width).div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts(words, nwords) };
+    if width == 64 {
+        for k in 0..len {
+            out[k] = base.wrapping_add(words[k] as i64) as i32;
+        }
+        return;
+    }
+    let w = width as u32;
+    let mask = (1u64 << w) - 1;
+    let mut in_i: usize = 0;
+    let mut acc: u64 = words[0];
+    let mut avail: u32 = 64;
+    for dst in out.iter_mut() {
+        let v = if avail >= w {
+            let v = acc & mask;
+            avail -= w;
+            acc >>= w;
+            v
+        } else {
+            in_i += 1;
+            let next = words[in_i];
+            let v = (acc | (next << avail)) & mask;
+            let used = w - avail;
+            avail = 64 - used;
+            acc = next >> used;
+            v
+        };
+        *dst = base.wrapping_add(v as i64) as i32;
+    }
+}
+
+/// In-place inclusive prefix sum on `i32` (wrapping modulo 2^32).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_delta_decode_i32(buf: *mut i32, len: usize) {
+    if len <= 1 {
+        return;
+    }
+    let s = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let mut acc = s[0];
+    for x in &mut s[1..] {
+        acc = acc.wrapping_add(*x);
+        *x = acc;
+    }
+}
+
+/// Attempts to narrow `len` `i64` elements into `i32`.
+/// Returns 1 if every element fits in `[i32::MIN, i32::MAX]`, else 0 (early exit).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_try_narrow_i64_to_i32(
+    src: *const i64,
+    dst: *mut i32,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 1;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    let min32 = i32::MIN as i64;
+    let max32 = i32::MAX as i64;
+    let mut i = 0;
+    // Process in chunks of 64 so LLVM auto-vectorizes the narrow + range check.
+    while i + 64 <= len {
+        let mut ok = true;
+        for k in 0..64 {
+            let v = src[i + k];
+            ok &= (v >= min32) & (v <= max32);
+            dst[i + k] = v as i32;
+        }
+        if !ok {
+            return 0;
+        }
+        i += 64;
+    }
+    while i < len {
+        let v = src[i];
+        if v < min32 || v > max32 {
+            return 0;
+        }
+        dst[i] = v as i32;
+        i += 1;
+    }
+    1
+}
+
 /// Packs `len` bytes (non-zero -> 1, zero -> 0) into 64-bit words, LSB-first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_pack_bits(bytes: *const u8, len: usize, words: *mut u64) {

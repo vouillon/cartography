@@ -90,10 +90,39 @@ let normalize_strings n (codes : B.int32s) dict (validity : B.uint8s option) =
   done;
   { values = out; width = bit_width (Int64.of_int (!count - 1 + nulls)) }
 
+let normalize_ints32 n (x : B.int32s) (validity : B.uint8s option) =
+  let valid i = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+  let mn = ref max_int and mx = ref min_int and any = ref false in
+  for i = 0 to n - 1 do
+    if valid i then begin
+      let v = Int32.to_int (A.unsafe_get x i) in
+      any := true;
+      if v < !mn then mn := v;
+      if v > !mx then mx := v
+    end
+  done;
+  let nulls = if validity = None then 0L else 1L in
+  let out = B.create B.int64 n in
+  if not !any then begin
+    A.fill out 0L;
+    { values = out; width = 0 }
+  end
+  else begin
+    let base = Int64.of_int !mn in
+    for i = 0 to n - 1 do
+      A.unsafe_set out i
+        (if valid i then Int64.add (Int64.sub (Int64.of_int32 (A.unsafe_get x i)) base) nulls
+         else 0L)
+    done;
+    let top = Int64.add (Int64.sub (Int64.of_int !mx) base) nulls in
+    { values = out; width = bit_width top }
+  end
+
 let normalize (type a) (c : a Column.t) : normalized option =
   let n = Column.length c and validity = Column.validity c in
   match Column.data c with
   | Column.Ints x -> Some (normalize_ints n x validity)
+  | Column.Ints32 x -> Some (normalize_ints32 n x validity)
   | Column.Bools x -> Some (normalize_bools n x validity)
   | Column.Strings { codes; dict } -> Some (normalize_strings n codes dict validity)
   | Column.Floats _ | Column.Lists _ -> None

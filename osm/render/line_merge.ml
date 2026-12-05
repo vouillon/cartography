@@ -443,8 +443,15 @@ let links lines =
               { way = way_of e; last = is_last e; dx = Slice.get dx i; dy = Slice.get dy i })
         in
         let pairs = if Array.length ends < 2 then [] else pair ~directed ends in
-        Record.set o Link.a (List.map (fun (e, _) -> code e.way e.last) pairs);
-        Record.set o Link.b (List.map (fun (_, f) -> code f.way f.last) pairs))
+        let np = List.length pairs in
+        let aa = Array.make np 0 and bb = Array.make np 0 in
+        List.iteri
+          (fun idx (e, f) ->
+            Array.unsafe_set aa idx (code e.way e.last);
+            Array.unsafe_set bb idx (code f.way f.last))
+          pairs;
+        Record.set_int_array o Link.a aa;
+        Record.set_int_array o Link.b bb)
   in
   ends lines
   |> Q.group_by [ Line.cls; Line.bucket; Line.state; End.node ] [ pair_udf ]
@@ -461,13 +468,26 @@ let places lines =
               let e = Slice.get a i and f = Slice.get b i in
               (way_of e, is_last e, way_of f, is_last f))
         in
-        let places = chains_with_cycles ~directed links |> Array.to_list in
-        let set c f = Record.set o c (List.map f places) in
-        set Chain.member (fun (p, _) -> p.member);
-        set Chain.chain (fun (p, _) -> p.chain);
-        set Chain.seq (fun (p, _) -> p.seq);
-        set Chain.reversed (fun (p, _) -> Bool.to_int p.reversed);
-        set Chain.cycle (fun (_, c) -> Bool.to_int c))
+        let places = chains_with_cycles ~directed links in
+        let np = Array.length places in
+        let mem = Array.make np 0
+        and ch = Array.make np 0
+        and sq = Array.make np 0
+        and rv = Array.make np 0
+        and cy = Array.make np 0 in
+        for i = 0 to np - 1 do
+          let p, c = Array.unsafe_get places i in
+          Array.unsafe_set mem i p.member;
+          Array.unsafe_set ch i p.chain;
+          Array.unsafe_set sq i p.seq;
+          Array.unsafe_set rv i (Bool.to_int p.reversed);
+          Array.unsafe_set cy i (Bool.to_int c)
+        done;
+        Record.set_int_array o Chain.member mem;
+        Record.set_int_array o Chain.chain ch;
+        Record.set_int_array o Chain.seq sq;
+        Record.set_int_array o Chain.reversed rv;
+        Record.set_int_array o Chain.cycle cy)
   in
   let icol name = col ~ty:Type.int name in
   links lines
@@ -517,24 +537,42 @@ let joined lines places =
   let rev = col ~ty:Type.bool "member_reversed" in
   let concat_udf =
     Agg.udf_record "concat" Concat.def [ seq; rev; Line.osm_id; Line.lons; Line.lats ] (fun g o ->
-        let seqs = Group.column g seq and revs = Group.column g rev and ids = Group.column g Line.osm_id in
+        let ng = Group.length g in
+        let revs = Group.column g rev and ids = Group.column g Line.osm_id in
         let lons = Group.column g Line.lons and lats = Group.column g Line.lats in
-        let order = Array.init (Group.length g) Fun.id in
-        Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
-        let members =
-          Array.to_list order
-          |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
-        in
-        let xs, ys = concat members in
-        (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
-        let starts =
-          List.fold_left (fun (acc, at) (l, _, _) -> (at :: acc, at + Array.length l - 1)) ([], 0) members
-          |> fst |> List.rev
+        let xs, ys, ways, starts =
+          if ng = 1 then begin
+            let xs = Slice.get_int_array lons 0 and ys = Slice.get_int_array lats 0 in
+            if Slice.get revs 0 then begin
+              rev_in_place xs;
+              rev_in_place ys
+            end;
+            (xs, ys, [| Slice.get ids 0 |], [| 0 |])
+          end
+          else begin
+            let seqs = Group.column g seq in
+            let order = Array.init ng Fun.id in
+            Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
+            let members =
+              Array.to_list order
+              |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
+            in
+            let xs, ys = concat members in
+            (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
+            let starts = Array.make ng 0 in
+            let at = ref 0 in
+            List.iteri
+              (fun k (l, _, _) ->
+                Array.unsafe_set starts k !at;
+                at := !at + Array.length l - 1)
+              members;
+            (xs, ys, Array.map (Slice.get ids) order, starts)
+          end
         in
         Record.set_int_array o Concat.lons xs;
         Record.set_int_array o Concat.lats ys;
-        Record.set_int_array o Concat.ways (Array.map (Slice.get ids) order);
-        Record.set o Concat.starts starts;
+        Record.set_int_array o Concat.ways ways;
+        Record.set_int_array o Concat.starts starts;
         let nv = Array.length xs in
         if nv > 0 then begin
           let x0 = ref (Array.unsafe_get xs 0) and x1 = ref (Array.unsafe_get xs 0) in

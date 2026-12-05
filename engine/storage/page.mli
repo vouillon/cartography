@@ -26,6 +26,7 @@ val encode : ?fast:bool -> Words.t -> 'a Column.t -> unit
     zero-copy mmap read do minimal CPU work. *)
 
 val decode :
+  ?zone:int64 * int64 ->
   'a Type.t ->
   dict:Dict.t ->
   Engine_buffer.int64s ->

@@ -58,6 +58,10 @@ let run_starts (cols : Column.any array) positions n =
             for i = 1 to n - 1 do
               if not (Int64.equal (A.unsafe_get x (i - 1)) (A.unsafe_get x i)) then add i
             done
+        | Column.Ints32 x, None ->
+            for i = 1 to n - 1 do
+              if not (Int32.equal (A.unsafe_get x (i - 1)) (A.unsafe_get x i)) then add i
+            done
         | _ ->
             let eq = Column.equality c c in
             for i = 1 to n - 1 do

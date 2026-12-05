@@ -13,6 +13,7 @@
 
 type _ data =
   | Ints : Engine_buffer.int64s -> int data
+  | Ints32 : Engine_buffer.int32s -> int data
   | Floats : Engine_buffer.float64s -> float data
   | Bools : Engine_buffer.uint8s -> bool data
   | Strings : { codes : Engine_buffer.int32s; dict : Dict.t } -> string data
@@ -100,6 +101,11 @@ val of_options : 'a Type.t -> 'a option list -> 'a t
     @raise Invalid_argument if lengths, string codes or list offsets are inconsistent. *)
 
 val of_ints : ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> int t
+val of_ints32 : ?validity:Engine_buffer.uint8s -> Engine_buffer.int32s -> int t
+
+val to_int64s : int t -> Engine_buffer.int64s
+(** Returns the underlying [int64] buffer directly, or widens an [Ints32] column. *)
+
 val of_floats : ?validity:Engine_buffer.uint8s -> Engine_buffer.float64s -> float t
 
 val of_bools : ?validity:Engine_buffer.uint8s -> Engine_buffer.uint8s -> bool t

@@ -265,3 +265,52 @@ let key_index_probe ~(keys : Engine_buffer.int64s) ~(rows : Engine_buffer.int32s
       in
       A.unsafe_set out (dst + i) res
     done
+
+let unpack_int32 (words : Engine_buffer.int64s) ~pos ~width ~base
+    (out : Engine_buffer.int32s) ~dst ~len =
+  if width < 0 || width > 64 then invalid_arg "unpack_int32: width";
+  let n = packed_words ~len ~width in
+  Engine_buffer.check_range words ~pos ~len:n;
+  Engine_buffer.check_range out ~pos:dst ~len;
+  if width = 0 then begin
+    let b32 = Int64.to_int32 base in
+    for k = 0 to len - 1 do
+      A.unsafe_set out (dst + k) b32
+    done
+  end
+  else begin
+    let m = mask width in
+    for k = 0 to len - 1 do
+      let bit = k * width in
+      let w = pos + (bit lsr 6) and shift = bit land 63 in
+      let lo = Int64.shift_right_logical (A.unsafe_get words w) shift in
+      let raw =
+        if shift + width <= 64 then lo
+        else Int64.logor lo (Int64.shift_left (A.unsafe_get words (w + 1)) (64 - shift))
+      in
+      A.unsafe_set out (dst + k) (Int64.to_int32 (Int64.add base (Int64.logand raw m)))
+    done
+  end
+
+let delta_decode_int32 (b : Engine_buffer.int32s) ~pos ~len =
+  Engine_buffer.check_range b ~pos ~len;
+  for i = pos + 1 to pos + len - 1 do
+    A.unsafe_set b i (Int32.add (A.unsafe_get b (i - 1)) (A.unsafe_get b i))
+  done
+
+let try_narrow_i64_to_i32 (src : Engine_buffer.int64s) ~pos (dst : Engine_buffer.int32s)
+    ~dst:dpos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  let mn = Int64.of_int32 Int32.min_int and mx = Int64.of_int32 Int32.max_int in
+  let rec go i =
+    if i = len then true
+    else
+      let v = A.unsafe_get src (pos + i) in
+      if Int64.compare v mn < 0 || Int64.compare v mx > 0 then false
+      else begin
+        A.unsafe_set dst (dpos + i) (Int64.to_int32 v);
+        go (i + 1)
+      end
+  in
+  go 0

@@ -211,5 +211,5 @@ let read t ty ~dict i =
   let e = entry t i in
   if t.verify && Codec.checksum t.words ~pos:e.offset ~len:e.words <> e.checksum then
     fail "%s: row group %d: checksum mismatch (corrupted data)" t.path i;
-  try Page.decode ty ~dict t.words ~pos:e.offset ~len:e.words ~rows:e.rows
+  try Page.decode ?zone:e.zone ty ~dict t.words ~pos:e.offset ~len:e.words ~rows:e.rows
   with Storage_error.Error msg -> fail "%s: row group %d: %s" t.path i msg

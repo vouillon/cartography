@@ -46,6 +46,21 @@ let unpack_int64 words ~pos ~width ~base out ~dst ~len =
   | Ocaml -> Reference.unpack_int64 words ~pos ~width ~base out ~dst ~len
   | Rust -> Rust.unpack_int64 words ~pos ~width ~base out ~dst ~len
 
+let unpack_int32 words ~pos ~width ~base out ~dst ~len =
+  match !impl with
+  | Ocaml -> Reference.unpack_int32 words ~pos ~width ~base out ~dst ~len
+  | Rust -> Rust.unpack_int32 words ~pos ~width ~base out ~dst ~len
+
+let delta_decode_int32 b ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.delta_decode_int32 b ~pos ~len
+  | Rust -> Rust.delta_decode_int32 b ~pos ~len
+
+let try_narrow_i64_to_i32 src ~pos dst ~dst:dpos ~len =
+  match !impl with
+  | Ocaml -> Reference.try_narrow_i64_to_i32 src ~pos dst ~dst:dpos ~len
+  | Rust -> Rust.try_narrow_i64_to_i32 src ~pos dst ~dst:dpos ~len
+
 let pack_bits bytes ~pos ~len words ~dst =
   match !impl with
   | Ocaml -> Reference.pack_bits bytes ~pos ~len words ~dst

@@ -10,6 +10,7 @@ let plain = 0L
 and frame = 1L
 and delta = 2L
 and runs = 3L
+and plain32 = 4L
 
 (* Values are bit-packed in miniblocks, each with its own base and width, so
    that an outlier only widens its own miniblock. *)
@@ -155,6 +156,23 @@ let encode_bits w bytes ~len =
   let dst = Words.reserve w n in
   C.pack_bits bytes ~pos:0 ~len (Words.buffer w) ~dst
 
+let encode_plain32 w (x : B.int32s) ~pos ~len =
+  Words.push w plain32;
+  let nw = (len + 1) lsr 1 in
+  let dst = Words.reserve w nw in
+  let buf = Words.buffer w in
+  let pairs = len lsr 1 in
+  for k = 0 to pairs - 1 do
+    let i = pos + (k lsl 1) in
+    let lo = Int64.logand (Int64.of_int32 (A.unsafe_get x i)) 0xffff_ffffL in
+    let hi = Int64.shift_left (Int64.of_int32 (A.unsafe_get x (i + 1))) 32 in
+    A.unsafe_set buf (dst + k) (Int64.logor lo hi)
+  done;
+  if len land 1 <> 0 then begin
+    let lo = Int64.logand (Int64.of_int32 (A.unsafe_get x (pos + len - 1))) 0xffff_ffffL in
+    A.unsafe_set buf (dst + pairs) lo
+  end
+
 let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
  fun ~fast w c ->
   let rows = Column.length c in
@@ -167,6 +185,11 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
       if nulls > 0 then encode_bits w v ~len:rows);
   match Column.data c with
   | Column.Ints x -> encode_ints ~fast w x ~pos:0 ~len:rows
+  | Column.Ints32 x ->
+      if fast then encode_plain32 w x ~pos:0 ~len:rows
+      else
+        let x64 = B.init B.int64 rows (fun i -> Int64.of_int32 (A.unsafe_get x i)) in
+        encode_ints ~fast:false w x64 ~pos:0 ~len:rows
   | Column.Floats x ->
       let dst = Words.reserve w rows in
       let buf = Words.buffer w in
@@ -206,6 +229,7 @@ let zone (type a) (c : a Column.t) =
   in
   match Column.data c with
   | Column.Ints x -> fold (A.get x) Int64.compare
+  | Column.Ints32 x -> fold (fun i -> Int64.of_int32 (A.get x i)) Int64.compare
   | Column.Bools x -> fold (fun i -> if A.get x i <> 0 then 1L else 0L) Int64.compare
   | Column.Floats x ->
       fold
@@ -296,8 +320,108 @@ let decode_bits cur n what =
    allocations on corrupted lengths. *)
 let max_elements = Int64.shift_left 1L 40
 
-let rec decode_page : type a. a Type.t -> Dict.t -> cursor -> int -> a Column.t =
- fun ty dict cur rows ->
+let i32_min64 = Int64.of_int32 Int32.min_int
+let i32_max64 = Int64.of_int32 Int32.max_int
+
+let zone_fits_i32 = function
+  | Some (mn, mx) -> Int64.compare mn i32_min64 >= 0 && Int64.compare mx i32_max64 <= 0
+  | None -> false
+
+let decode_plain32 cur n =
+  let nw = (n + 1) lsr 1 in
+  let p = take cur nw "plain int32s" in
+  let out = B.create B.int32 n in
+  let words = cur.words in
+  let pairs = n lsr 1 in
+  for k = 0 to pairs - 1 do
+    let w = A.unsafe_get words (p + k) in
+    let i = k lsl 1 in
+    A.unsafe_set out i (Int64.to_int32 w);
+    A.unsafe_set out (i + 1) (Int64.to_int32 (Int64.shift_right_logical w 32))
+  done;
+  if n land 1 <> 0 then
+    A.unsafe_set out (n - 1) (Int64.to_int32 (A.unsafe_get words (p + pairs)));
+  out
+
+let try_narrow_col ?validity (x : B.int64s) n =
+  if n = 0 then Column.of_ints32 ?validity (B.create B.int32 0)
+  else
+    let out32 = B.create B.int32 n in
+    if Engine_kernels.Active.try_narrow_i64_to_i32 x ~pos:0 out32 ~dst:0 ~len:n then
+      Column.of_ints32 ?validity out32
+    else Column.of_ints ?validity x
+
+let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
+  let blocks count f =
+    let rec go p =
+      if p < count then begin
+        let m = min miniblock (count - p) in
+        let base = word cur "base" in
+        let width = width cur in
+        let src = take cur (C.packed_words ~len:m ~width) "packed integers" in
+        f p m src base width;
+        go (p + m)
+      end
+    in
+    go 0
+  in
+  match word cur "integer encoding" with
+  | 0L -> Column.of_ints ?validity (B.sub cur.words ~pos:(take cur n "plain integers") ~len:n)
+  | 4L -> Column.of_ints32 ?validity (decode_plain32 cur n)
+  | 1L ->
+      if want_i32 then begin
+        let out = B.create B.int32 n in
+        blocks n (fun p m src base width ->
+            Engine_kernels.Active.unpack_int32 cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
+        Column.of_ints32 ?validity out
+      end
+      else begin
+        let out = B.create B.int64 n in
+        blocks n (fun p m src base width ->
+            C.unpack cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
+        if try_narrow then try_narrow_col ?validity out n else Column.of_ints ?validity out
+      end
+  | 2L ->
+      if n = 0 then fail "delta encoding of no values";
+      if want_i32 then begin
+        let out = B.create B.int32 n in
+        A.set out 0 (Int64.to_int32 (word cur "first value"));
+        blocks (n - 1) (fun k m src base width ->
+            Engine_kernels.Active.unpack_int32 cur.words ~pos:src ~width ~base out ~dst:(k + 1)
+              ~len:m);
+        Engine_kernels.Active.delta_decode_int32 out ~pos:0 ~len:n;
+        Column.of_ints32 ?validity out
+      end
+      else begin
+        let out = B.create B.int64 n in
+        A.set out 0 (word cur "first value");
+        blocks (n - 1) (fun k m src base width ->
+            C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
+        C.prefix_sum out ~pos:0 ~len:n;
+        if try_narrow then try_narrow_col ?validity out n else Column.of_ints ?validity out
+      end
+  | 3L ->
+      let r = small_word cur "run count" ~max:n in
+      let values = decode_ints ~runs_allowed:false cur r in
+      let lengths = decode_ints ~runs_allowed:false cur r in
+      let out = B.create B.int64 n in
+      let p = ref 0 in
+      for k = 0 to r - 1 do
+        let l = A.get lengths k in
+        if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (n - !p)) > 0 then
+          fail "invalid run length %Ld" l;
+        let v = A.get values k in
+        for i = !p to !p + Int64.to_int l - 1 do
+          A.unsafe_set out i v
+        done;
+        p := !p + Int64.to_int l
+      done;
+      if !p <> n then fail "runs cover %d values, expected %d" !p n;
+      if try_narrow then try_narrow_col ?validity out n else Column.of_ints ?validity out
+  | e -> fail "unknown integer encoding %Ld" e
+
+let rec decode_page : type a. ?zone:int64 * int64 -> a Type.t -> Dict.t -> cursor -> int -> a Column.t =
+ fun ?zone ty dict cur rows ->
   let n = small_word cur "row count" ~max:max_int in
   if n <> rows then fail "page has %d rows, expected %d" n rows;
   let nulls = small_word cur "null count" ~max:rows in
@@ -310,7 +434,9 @@ let rec decode_page : type a. a Type.t -> Dict.t -> cursor -> int -> a Column.t 
       Some v
   in
   match ty with
-  | Type.Int -> Column.of_ints ?validity (decode_ints cur rows)
+  | Type.Int ->
+      let want_i32 = zone_fits_i32 zone in
+      decode_ints_col ~want_i32 ~try_narrow:(zone = None) ?validity cur rows
   | Type.Float ->
       let p = take cur rows "floats" in
       let out =
@@ -358,11 +484,11 @@ let rec decode_page : type a. a Type.t -> Dict.t -> cursor -> int -> a Column.t 
       if Column.validity values <> None then fail "null list elements";
       Column.of_offsets_unchecked ?validity offsets values
 
-let decode ty ~dict words ~pos ~len ~rows =
+let decode ?zone ty ~dict words ~pos ~len ~rows =
   (try B.check_range words ~pos ~len
    with Invalid_argument _ -> fail "page [%d, +%d) out of the file" pos len);
   let cur = { words; pos; stop = pos + len } in
-  let c = decode_page ty dict cur rows in
+  let c = decode_page ?zone ty dict cur rows in
   if cur.pos <> cur.stop then
     fail "%d unused words at the end of the page" (cur.stop - cur.pos);
   c

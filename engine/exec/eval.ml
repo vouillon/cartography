@@ -92,7 +92,7 @@ let generic2 (b : Batch.t) tx (x : 'a v) ty (y : 'b v)
   let b' = { b with columns = [| Column.Any cx; Column.Any cy |] } in
   Col (Eval_ref.eval (f (Input (tx, 0)) (Input (ty, 1))) b')
 
-let ints (c : int Column.t) = match Column.data c with Column.Ints x -> x
+let ints (c : int Column.t) = Column.to_int64s c
 let floats (c : float Column.t) = match Column.data c with Column.Floats x -> x
 let bools (c : bool Column.t) = match Column.data c with Column.Bools x -> x
 
@@ -251,6 +251,64 @@ let cmp_int_const (op : Expr.cmp) n (x : B.int64s) k validity =
       done);
   Column.of_bools ?validity out
 
+let cmp_int32_const (op : Expr.cmp) n (x : B.int32s) k validity =
+  let out = B.create B.uint8 n in
+  (match op with
+  | Eq ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) = k then 1 else 0)
+      done
+  | Ne ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) <> k then 1 else 0)
+      done
+  | Lt ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) < k then 1 else 0)
+      done
+  | Le ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) <= k then 1 else 0)
+      done
+  | Gt ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) > k then 1 else 0)
+      done
+  | Ge ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) >= k then 1 else 0)
+      done);
+  Column.of_bools ?validity out
+
+let cmp_ints32 (op : Expr.cmp) n (x : B.int32s) (y : B.int32s) validity =
+  let out = B.create B.uint8 n in
+  (match op with
+  | Eq ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.equal (A.unsafe_get x i) (A.unsafe_get y i) then 1 else 0)
+      done
+  | Ne ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if not (Int32.equal (A.unsafe_get x i) (A.unsafe_get y i)) then 1 else 0)
+      done
+  | Lt ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) < Int32.to_int (A.unsafe_get y i) then 1 else 0)
+      done
+  | Le ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) <= Int32.to_int (A.unsafe_get y i) then 1 else 0)
+      done
+  | Gt ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) > Int32.to_int (A.unsafe_get y i) then 1 else 0)
+      done
+  | Ge ->
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) >= Int32.to_int (A.unsafe_get y i) then 1 else 0)
+      done);
+  Column.of_bools ?validity out
+
 let cmp_floats op n (x : B.float64s) (y : B.float64s) validity =
   let t = outcome op and out = B.create B.uint8 n in
   for i = 0 to n - 1 do
@@ -377,6 +435,76 @@ let coalesce_typed (type a) n (cx : a Column.t) (vy : a v) : a Column.t option =
   | None -> Some cx
   | Some vx -> (
       match (Column.data cx, vy) with
+      | Column.Ints32 x, Scalar (Some k) when k >= -0x8000_0000 && k <= 0x7fff_ffff ->
+          let out = B.create B.int32 n and k32 = Int32.of_int k in
+          for i = 0 to n - 1 do
+            A.unsafe_set out i (if A.unsafe_get vx i <> 0 then A.unsafe_get x i else k32)
+          done;
+          Some (Column.of_ints32 out)
+      | Column.Ints32 x, Scalar (Some k) ->
+          let out = B.create B.int64 n and k64 = Int64.of_int k in
+          for i = 0 to n - 1 do
+            A.unsafe_set out i
+              (if A.unsafe_get vx i <> 0 then Int64.of_int32 (A.unsafe_get x i) else k64)
+          done;
+          Some (Column.of_ints out)
+      | Column.Ints32 x, Col cy -> (
+          match Column.data cy with
+          | Column.Ints32 y -> (
+              let out = B.create B.int32 n in
+              match Column.validity cy with
+              | None ->
+                  for i = 0 to n - 1 do
+                    A.unsafe_set out i
+                      (if A.unsafe_get vx i <> 0 then A.unsafe_get x i else A.unsafe_get y i)
+                  done;
+                  Some (Column.of_ints32 out)
+              | Some v_y ->
+                  let v = B.create B.uint8 n and has_null = ref false in
+                  for i = 0 to n - 1 do
+                    if A.unsafe_get vx i <> 0 then begin
+                      A.unsafe_set out i (A.unsafe_get x i);
+                      A.unsafe_set v i 1
+                    end
+                    else if A.unsafe_get v_y i <> 0 then begin
+                      A.unsafe_set out i (A.unsafe_get y i);
+                      A.unsafe_set v i 1
+                    end
+                    else begin
+                      A.unsafe_set out i 0l;
+                      A.unsafe_set v i 0;
+                      has_null := true
+                    end
+                  done;
+                  Some (Column.of_ints32 ?validity:(if !has_null then Some v else None) out))
+          | Column.Ints y -> (
+              let out = B.create B.int64 n in
+              match Column.validity cy with
+              | None ->
+                  for i = 0 to n - 1 do
+                    A.unsafe_set out i
+                      (if A.unsafe_get vx i <> 0 then Int64.of_int32 (A.unsafe_get x i)
+                       else A.unsafe_get y i)
+                  done;
+                  Some (Column.of_ints out)
+              | Some v_y ->
+                  let v = B.create B.uint8 n and has_null = ref false in
+                  for i = 0 to n - 1 do
+                    if A.unsafe_get vx i <> 0 then begin
+                      A.unsafe_set out i (Int64.of_int32 (A.unsafe_get x i));
+                      A.unsafe_set v i 1
+                    end
+                    else if A.unsafe_get v_y i <> 0 then begin
+                      A.unsafe_set out i (A.unsafe_get y i);
+                      A.unsafe_set v i 1
+                    end
+                    else begin
+                      A.unsafe_set out i 0L;
+                      A.unsafe_set v i 0;
+                      has_null := true
+                    end
+                  done;
+                  Some (Column.of_ints ?validity:(if !has_null then Some v else None) out)))
       | Column.Ints x, Scalar (Some k) ->
           let out = B.create B.int64 n and k64 = Int64.of_int k in
           for i = 0 to n - 1 do
@@ -535,9 +663,20 @@ let if_typed (type a) n (cc : bool Column.t) (x : a Column.t) (y : a Column.t) :
         done;
         if !has_null then Some v else None
   in
+  let if_ints64 (xs : B.int64s) (ys : B.int64s) =
+    let out = B.create B.int64 n in
+    for i = 0 to n - 1 do
+      let t =
+        A.unsafe_get cond i <> 0
+        && match cvalid with None -> true | Some cv -> A.unsafe_get cv i <> 0
+      in
+      A.unsafe_set out i (if t then A.unsafe_get xs i else A.unsafe_get ys i)
+    done;
+    Some (Column.of_ints ?validity:(make_validity ()) out)
+  in
   match (Column.data x, Column.data y) with
-  | Column.Ints xs, Column.Ints ys ->
-      let out = B.create B.int64 n in
+  | Column.Ints32 xs, Column.Ints32 ys ->
+      let out = B.create B.int32 n in
       for i = 0 to n - 1 do
         let t =
           A.unsafe_get cond i <> 0
@@ -545,7 +684,10 @@ let if_typed (type a) n (cc : bool Column.t) (x : a Column.t) (y : a Column.t) :
         in
         A.unsafe_set out i (if t then A.unsafe_get xs i else A.unsafe_get ys i)
       done;
-      Some (Column.of_ints ?validity:(make_validity ()) out)
+      Some (Column.of_ints32 ?validity:(make_validity ()) out)
+  | Column.Ints xs, Column.Ints ys -> if_ints64 xs ys
+  | Column.Ints xs, Column.Ints32 _ -> if_ints64 xs (ints y)
+  | Column.Ints32 _, Column.Ints ys -> if_ints64 (ints x) ys
   | Column.Floats xs, Column.Floats ys ->
       let out = B.create B.float64 n in
       for i = 0 to n - 1 do
@@ -582,8 +724,74 @@ let if_typed (type a) n (cc : bool Column.t) (x : a Column.t) (y : a Column.t) :
 (* Vectorized [list_append] for int lists (the hot path in routing edge assembly). *)
 let list_append_typed (type a) n (cl : a list Column.t) (cx : a Column.t) : a list Column.t option =
   match (Column.data cl, Column.data cx) with
+  | Column.Lists { offsets; values }, Column.Ints32 xs -> (
+      match Column.data values with
+      | Column.Ints32 elts ->
+          let validity = and_validity n (Column.validity cl) (Column.validity cx) in
+          let out_off = B.create B.int64 (n + 1) in
+          A.unsafe_set out_off 0 0L;
+          let total = ref 0 in
+          for i = 0 to n - 1 do
+            let ok = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+            if ok then begin
+              let lo = Int64.to_int (A.unsafe_get offsets i)
+              and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+              total := !total + (hi - lo) + 1
+            end;
+            A.unsafe_set out_off (i + 1) (Int64.of_int !total)
+          done;
+          let out_elts = B.create B.int32 !total in
+          let p = ref 0 in
+          for i = 0 to n - 1 do
+            let ok = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+            if ok then begin
+              let lo = Int64.to_int (A.unsafe_get offsets i)
+              and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+              let len = hi - lo in
+              if len < 32 then
+                for k = 0 to len - 1 do
+                  A.unsafe_set out_elts (!p + k) (A.unsafe_get elts (lo + k))
+                done
+              else A.blit (A.sub elts lo len) (A.sub out_elts !p len);
+              A.unsafe_set out_elts (!p + len) (A.unsafe_get xs i);
+              p := !p + len + 1
+            end
+          done;
+          Some (Column.of_offsets ?validity out_off (Column.of_ints32 out_elts))
+      | Column.Ints elts ->
+          let validity = and_validity n (Column.validity cl) (Column.validity cx) in
+          let out_off = B.create B.int64 (n + 1) in
+          A.unsafe_set out_off 0 0L;
+          let total = ref 0 in
+          for i = 0 to n - 1 do
+            let ok = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+            if ok then begin
+              let lo = Int64.to_int (A.unsafe_get offsets i)
+              and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+              total := !total + (hi - lo) + 1
+            end;
+            A.unsafe_set out_off (i + 1) (Int64.of_int !total)
+          done;
+          let out_elts = B.create B.int64 !total in
+          let p = ref 0 in
+          for i = 0 to n - 1 do
+            let ok = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+            if ok then begin
+              let lo = Int64.to_int (A.unsafe_get offsets i)
+              and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+              let len = hi - lo in
+              if len < 32 then
+                for k = 0 to len - 1 do
+                  A.unsafe_set out_elts (!p + k) (A.unsafe_get elts (lo + k))
+                done
+              else A.blit (A.sub elts lo len) (A.sub out_elts !p len);
+              A.unsafe_set out_elts (!p + len) (Int64.of_int32 (A.unsafe_get xs i));
+              p := !p + len + 1
+            end
+          done;
+          Some (Column.of_offsets ?validity out_off (Column.of_ints out_elts)))
   | Column.Lists { offsets; values }, Column.Ints xs ->
-      let (Column.Ints elts) = Column.data values in
+      let elts = Column.to_int64s values in
       let validity = and_validity n (Column.validity cl) (Column.validity cx) in
       let out_off = B.create B.int64 (n + 1) in
       A.unsafe_set out_off 0 0L;
@@ -770,6 +978,7 @@ and compare : type a. Batch.t -> Expr.cmp -> a Type.t -> a v -> a v -> bool v =
       let validity = Column.validity cx in
       match (Column.data cx, op) with
       | Column.Ints x, _ -> Col (cmp_int_const op n x k validity)
+      | Column.Ints32 x, _ -> Col (cmp_int32_const op n x k validity)
       | Column.Strings { codes; dict }, (Eq | Ne) ->
           let k = dict_find_cached dict k in
           Col (codes_equal ~equal:(op = Eq) n codes k validity)
@@ -778,6 +987,9 @@ and compare : type a. Batch.t -> Expr.cmp -> a Type.t -> a v -> a v -> bool v =
       let validity = and_validity n (Column.validity cx) (Column.validity cy) in
       match (Column.data cx, Column.data cy, op) with
       | Column.Ints p, Column.Ints q, _ -> Col (cmp_ints op n p q validity)
+      | Column.Ints32 p, Column.Ints32 q, _ -> Col (cmp_ints32 op n p q validity)
+      | Column.Ints p, Column.Ints32 _, _ -> Col (cmp_ints op n p (ints cy) validity)
+      | Column.Ints32 _, Column.Ints q, _ -> Col (cmp_ints op n (ints cx) q validity)
       | Column.Floats p, Column.Floats q, _ -> Col (cmp_floats op n p q validity)
       | Column.Bools p, Column.Bools q, _ -> Col (cmp_bools op n p q validity)
       | Column.Strings p, Column.Strings q, (Eq | Ne) when p.dict == q.dict ->
@@ -847,6 +1059,29 @@ and list_extremum : type a. Batch.t -> min:bool -> a list Rexpr.t -> a v =
       match Column.data c with
       | Column.Lists { offsets; values } -> (
           match Column.data values with
+          | Column.Ints32 elts ->
+              let out = B.create B.int32 n and valid = B.create B.uint8 n in
+              let has_null = ref false in
+              for i = 0 to n - 1 do
+                let lo = Int64.to_int (A.unsafe_get offsets i)
+                and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+                let ok = hi > lo && not (Column.is_null c i) in
+                if not ok then begin
+                  has_null := true;
+                  A.unsafe_set out i 0l;
+                  A.unsafe_set valid i 0
+                end
+                else begin
+                  let m = ref (Int32.to_int (A.unsafe_get elts lo)) in
+                  for k = lo + 1 to hi - 1 do
+                    let e = Int32.to_int (A.unsafe_get elts k) in
+                    if (min && e < !m) || ((not min) && e > !m) then m := e
+                  done;
+                  A.unsafe_set out i (Int32.of_int !m);
+                  A.unsafe_set valid i 1
+                end
+              done;
+              Col (Column.of_ints32 ?validity:(if !has_null then Some valid else None) out)
           | Column.Ints elts ->
               let out = B.create B.int64 n and valid = B.create B.uint8 n in
               let has_null = ref false in

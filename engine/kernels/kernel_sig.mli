@@ -60,6 +60,26 @@ module type S = sig
     len:int ->
     unit
 
+  val unpack_int32 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    width:int ->
+    base:int64 ->
+    Engine_buffer.int32s ->
+    dst:int ->
+    len:int ->
+    unit
+
+  val delta_decode_int32 : Engine_buffer.int32s -> pos:int -> len:int -> unit
+
+  val try_narrow_i64_to_i32 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    Engine_buffer.int32s ->
+    dst:int ->
+    len:int ->
+    bool
+
   val pack_bits :
     Engine_buffer.uint8s -> pos:int -> len:int -> Engine_buffer.int64s -> dst:int -> unit
 

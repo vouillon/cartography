@@ -3,6 +3,7 @@ module A = Bigarray.Array1
 
 type _ data =
   | Ints : B.int64s -> int data
+  | Ints32 : B.int32s -> int data
   | Floats : B.float64s -> float data
   | Bools : B.uint8s -> bool data
   | Strings : { codes : B.int32s; dict : Dict.t } -> string data
@@ -22,6 +23,7 @@ let rec get : type a. a t -> int -> a =
  fun c i ->
   match c.data with
   | Ints b -> Int64.to_int (A.get b i)
+  | Ints32 b -> Int32.to_int (A.get b i)
   | Floats b -> A.get b i
   | Bools b -> A.get b i <> 0
   | Strings { codes; dict } -> Dict.get dict (Int32.to_int (A.get codes i))
@@ -32,18 +34,22 @@ let rec get : type a. a t -> int -> a =
 
 let get_int_array (c : int list t) i =
   let (Lists { offsets; values }) = c.data in
-  let (Ints b) = values.data in
   let lo = Int64.to_int (A.get offsets i)
   and hi = Int64.to_int (A.get offsets (i + 1)) in
   let len = hi - lo in
   if len = 0 then [||]
-  else begin
+  else
     let out = Array.make len 0 in
-    for k = 0 to len - 1 do
-      Array.unsafe_set out k (Int64.to_int (A.unsafe_get b (lo + k)))
-    done;
+    (match values.data with
+    | Ints b ->
+        for k = 0 to len - 1 do
+          Array.unsafe_set out k (Int64.to_int (A.unsafe_get b (lo + k)))
+        done
+    | Ints32 b ->
+        for k = 0 to len - 1 do
+          Array.unsafe_set out k (Int32.to_int (A.unsafe_get b (lo + k)))
+        done);
     out
-  end
 
 let list_length (c : 'a list t) i =
   let (Lists { offsets; _ }) = c.data in
@@ -53,20 +59,29 @@ let int_list_min_max_opt (c : int list t) i =
   if is_null c i then None
   else
     let (Lists { offsets; values }) = c.data in
-    let (Ints b) = values.data in
     let lo = Int64.to_int (A.get offsets i)
     and hi = Int64.to_int (A.get offsets (i + 1)) in
     if lo >= hi then None
-    else begin
-      let v0 = Int64.to_int (A.unsafe_get b lo) in
-      let mn = ref v0 and mx = ref v0 in
-      for k = lo + 1 to hi - 1 do
-        let v = Int64.to_int (A.unsafe_get b k) in
-        if v < !mn then mn := v;
-        if v > !mx then mx := v
-      done;
-      Some (!mn, !mx)
-    end
+    else
+      match values.data with
+      | Ints b ->
+          let v0 = Int64.to_int (A.unsafe_get b lo) in
+          let mn = ref v0 and mx = ref v0 in
+          for k = lo + 1 to hi - 1 do
+            let v = Int64.to_int (A.unsafe_get b k) in
+            if v < !mn then mn := v;
+            if v > !mx then mx := v
+          done;
+          Some (!mn, !mx)
+      | Ints32 b ->
+          let v0 = Int32.to_int (A.unsafe_get b lo) in
+          let mn = ref v0 and mx = ref v0 in
+          for k = lo + 1 to hi - 1 do
+            let v = Int32.to_int (A.unsafe_get b k) in
+            if v < !mn then mn := v;
+            if v > !mx then mx := v
+          done;
+          Some (!mn, !mx)
 
 let get_opt c i = if is_null c i then None else Some (get c i)
 let value c i = if is_null c i then Value.Null else Value.of_typed c.ty (get c i)
@@ -76,6 +91,7 @@ let sub (type a) (c : a t) ~pos ~len : a t =
   let data : a data =
     match c.data with
     | Ints b -> Ints (B.sub b ~pos ~len)
+    | Ints32 b -> Ints32 (B.sub b ~pos ~len)
     | Floats b -> Floats (B.sub b ~pos ~len)
     | Bools b -> Bools (B.sub b ~pos ~len)
     | Strings { codes; dict } -> Strings { codes = B.sub codes ~pos ~len; dict }
@@ -91,6 +107,7 @@ let rec bytes : type a. a t -> int =
   +
   match c.data with
   | Ints _ | Floats _ -> 8 * c.length
+  | Ints32 _ -> 4 * c.length
   | Bools _ -> c.length
   | Strings _ -> 4 * c.length
   | Lists { offsets; values } ->
@@ -139,6 +156,17 @@ let check_validity name n = function
 let of_ints ?validity b =
   check_validity "of_ints" (B.length b) validity;
   { ty = Type.Int; length = B.length b; data = Ints b; validity }
+
+let of_ints32 ?validity b =
+  check_validity "of_ints32" (B.length b) validity;
+  { ty = Type.Int; length = B.length b; data = Ints32 b; validity }
+
+let to_int64s (c : int t) =
+  match c.data with
+  | Ints b -> b
+  | Ints32 b ->
+      let n = c.length in
+      B.init B.int64 n (fun i -> Int64.of_int32 (A.unsafe_get b i))
 
 let of_floats ?validity b =
   check_validity "of_floats" (B.length b) validity;
@@ -201,8 +229,50 @@ module Builder = struct
       buf'
     end
 
+  let empty_i32 = B.create B.int32 0
+  let empty_i64 = B.create B.int64 0
+  let fits_i32 v = v >= -0x8000_0000 && v <= 0x7fff_ffff
+
+  type int_store = {
+    mutable is32 : bool;
+    init_cap : int;
+    mutable buf32 : B.int32s;
+    mutable buf64 : B.int64s;
+  }
+
+  let ensure_i32 (s : int_store) needed =
+    let cap = B.length s.buf32 in
+    if needed > cap then begin
+      let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
+      let b' = B.create B.int32 cap' in
+      if cap > 0 then A.blit s.buf32 (B.sub b' ~pos:0 ~len:cap);
+      s.buf32 <- b'
+    end
+
+  let ensure_i64 (s : int_store) needed =
+    let cap = B.length s.buf64 in
+    if needed > cap then begin
+      let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
+      let b' = B.create B.int64 cap' in
+      if cap > 0 then A.blit s.buf64 (B.sub b' ~pos:0 ~len:cap);
+      s.buf64 <- b'
+    end
+
+  let promote_i64 (s : int_store) ~len ~needed =
+    let cap = max needed (max s.init_cap (max 16 (2 * len))) in
+    let b64 = B.create B.int64 cap in
+    if len > 0 then begin
+      let b32 = s.buf32 in
+      for i = 0 to len - 1 do
+        A.unsafe_set b64 i (Int64.of_int32 (A.unsafe_get b32 i))
+      done
+    end;
+    s.is32 <- false;
+    s.buf64 <- b64;
+    s.buf32 <- empty_i32
+
   type _ store =
-    | Ints : { mutable buf : B.int64s } -> int store
+    | Ints : int_store -> int store
     | Floats : { mutable buf : B.float64s } -> float store
     | Bools : { mutable buf : B.uint8s } -> bool store
     | Strings : { mutable codes : B.int32s; dict : Dict.t } -> string store
@@ -227,7 +297,7 @@ module Builder = struct
     let capacity = max 1 capacity in
     let store : a store =
       match ty with
-      | Type.Int -> Ints { buf = B.create B.int64 capacity }
+      | Type.Int -> Ints { is32 = true; init_cap = capacity; buf32 = empty_i32; buf64 = empty_i64 }
       | Type.Float -> Floats { buf = B.create B.float64 capacity }
       | Type.Bool -> Bools { buf = B.create B.uint8 capacity }
       | Type.String ->
@@ -262,8 +332,19 @@ module Builder = struct
     let n = b.length in
     (match b.store with
     | Ints s ->
-        s.buf <- grow B.int64 s.buf (n + 1);
-        A.set s.buf n (Int64.of_int v)
+        if s.is32 then
+          if fits_i32 v then begin
+            ensure_i32 s (n + 1);
+            A.unsafe_set s.buf32 n (Int32.of_int v)
+          end
+          else begin
+            promote_i64 s ~len:n ~needed:(n + 1);
+            A.unsafe_set s.buf64 n (Int64.of_int v)
+          end
+        else begin
+          ensure_i64 s (n + 1);
+          A.unsafe_set s.buf64 n (Int64.of_int v)
+        end
     | Floats s ->
         s.buf <- grow B.float64 s.buf (n + 1);
         A.set s.buf n v
@@ -287,11 +368,32 @@ module Builder = struct
     let m = Array.length arr in
     let base = s.values.length in
     if m > 0 then begin
-      vs.buf <- grow B.int64 vs.buf (base + m);
-      let buf = vs.buf in
-      for k = 0 to m - 1 do
-        A.unsafe_set buf (base + k) (Int64.of_int (Array.unsafe_get arr k))
-      done;
+      if vs.is32 then begin
+        ensure_i32 vs (base + m);
+        let buf = vs.buf32 in
+        let k = ref 0 in
+        while !k < m && vs.is32 do
+          let v = Array.unsafe_get arr !k in
+          if fits_i32 v then begin
+            A.unsafe_set buf (base + !k) (Int32.of_int v);
+            incr k
+          end
+          else begin
+            promote_i64 vs ~len:(base + !k) ~needed:(base + m);
+            let buf64 = vs.buf64 in
+            for j = !k to m - 1 do
+              A.unsafe_set buf64 (base + j) (Int64.of_int (Array.unsafe_get arr j))
+            done
+          end
+        done
+      end
+      else begin
+        ensure_i64 vs (base + m);
+        let buf = vs.buf64 in
+        for k = 0 to m - 1 do
+          A.unsafe_set buf (base + k) (Int64.of_int (Array.unsafe_get arr k))
+        done
+      end;
       s.values.length <- base + m
     end;
     s.offsets <- grow B.int64 s.offsets (n + 2);
@@ -303,8 +405,14 @@ module Builder = struct
     let n = b.length in
     (match b.store with
     | Ints s ->
-        s.buf <- grow B.int64 s.buf (n + 1);
-        A.set s.buf n 0L
+        if s.is32 then begin
+          ensure_i32 s (n + 1);
+          A.unsafe_set s.buf32 n 0l
+        end
+        else begin
+          ensure_i64 s (n + 1);
+          A.unsafe_set s.buf64 n 0L
+        end
     | Floats s ->
         s.buf <- grow B.float64 s.buf (n + 1);
         A.set s.buf n 0.
@@ -373,8 +481,21 @@ module Builder = struct
     else if c.validity <> None then invalid_arg "Builder.append: nulls in non-nullable column";
     (match (b.store, c.data) with
     | Ints s, Ints src ->
-        s.buf <- grow B.int64 s.buf (n + len);
-        copy_i64 src pos s.buf n len
+        if s.is32 then promote_i64 s ~len:n ~needed:(n + len)
+        else ensure_i64 s (n + len);
+        copy_i64 src pos s.buf64 n len
+    | Ints s, Ints32 src ->
+        if s.is32 then begin
+          ensure_i32 s (n + len);
+          copy_i32 src pos s.buf32 n len
+        end
+        else begin
+          ensure_i64 s (n + len);
+          let dst = s.buf64 in
+          for k = 0 to len - 1 do
+            A.unsafe_set dst (n + k) (Int64.of_int32 (A.unsafe_get src (pos + k)))
+          done
+        end
     | Floats s, Floats src ->
         s.buf <- grow B.float64 s.buf (n + len);
         copy_f64 src pos s.buf n len
@@ -423,8 +544,18 @@ module Builder = struct
         let n = b.length in
         (match (b.store, c.data) with
         | Ints s, Ints src ->
-            s.buf <- grow B.int64 s.buf (n + 1);
-            A.unsafe_set s.buf n (A.unsafe_get src i)
+            if s.is32 then promote_i64 s ~len:n ~needed:(n + 1)
+            else ensure_i64 s (n + 1);
+            A.unsafe_set s.buf64 n (A.unsafe_get src i)
+        | Ints s, Ints32 src ->
+            if s.is32 then begin
+              ensure_i32 s (n + 1);
+              A.unsafe_set s.buf32 n (A.unsafe_get src i)
+            end
+            else begin
+              ensure_i64 s (n + 1);
+              A.unsafe_set s.buf64 n (Int64.of_int32 (A.unsafe_get src i))
+            end
         | Floats s, Floats src ->
             s.buf <- grow B.float64 s.buf (n + 1);
             A.unsafe_set s.buf n (A.unsafe_get src i)
@@ -442,7 +573,9 @@ module Builder = struct
     let len = b.length in
     let data : a data =
       match b.store with
-      | Ints s -> Ints (B.sub s.buf ~pos:0 ~len)
+      | Ints s ->
+          if s.is32 then Ints32 (B.sub s.buf32 ~pos:0 ~len)
+          else Ints (B.sub s.buf64 ~pos:0 ~len)
       | Floats s -> Floats (B.sub s.buf ~pos:0 ~len)
       | Bools s -> Bools (B.sub s.buf ~pos:0 ~len)
       | Strings s -> Strings { codes = B.sub s.codes ~pos:0 ~len; dict = s.dict }
@@ -522,6 +655,7 @@ let rec gather : type a. a t -> int array -> a t =
   let data : a data =
     match c.data with
     | Ints src -> Ints (gather_i64 src rows)
+    | Ints32 src -> Ints32 (gather_i32 src rows)
     | Floats src -> Floats (gather_f64 src rows)
     | Bools src ->
         let g = gather_u8 src rows in
@@ -694,9 +828,22 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
           Array.for_all (fun (c : string t) -> match c.data with Strings s -> s.dict == dict) chunks
       | _ -> false
     in
-    match chunks.(0).data with
-    | Ints _ ->
-        let src = Array.map (fun (c : int t) -> match c.data with Ints x -> x) chunks in
+    let gather_int_chunks (chunks : int t array) =
+      let all32 =
+        Array.for_all (fun (c : int t) -> match c.data with Ints32 _ -> true | Ints _ -> false) chunks
+      in
+      if all32 then
+        let src = Array.map (fun (c : int t) -> match c.data with Ints32 x -> x | Ints _ -> assert false) chunks in
+        fun ids offsets ->
+          let nulls = check ids offsets and n = Array.length ids in
+          {
+            (chunks.(0)) with
+            length = n;
+            data = Ints32 (gather_chunks_i32 src n nulls ids offsets);
+            validity = validity n nulls ids offsets;
+          }
+      else
+        let src = Array.map to_int64s chunks in
         fun ids offsets ->
           let nulls = check ids offsets and n = Array.length ids in
           {
@@ -705,6 +852,10 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
             data = Ints (gather_chunks_i64 src n nulls ids offsets);
             validity = validity n nulls ids offsets;
           }
+    in
+    match chunks.(0).data with
+    | Ints _ -> gather_int_chunks chunks
+    | Ints32 _ -> gather_int_chunks chunks
     | Floats _ ->
         let src = Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks in
         fun ids offsets ->
@@ -769,6 +920,15 @@ let comparator (type a) (a : a t) (b : a t) : int -> int -> int =
   | Ints x, Ints y ->
       null_aware a b (fun i j ->
           Int.compare (Int64.to_int (A.get x i)) (Int64.to_int (A.get y j)))
+  | Ints32 x, Ints32 y ->
+      null_aware a b (fun i j ->
+          Int.compare (Int32.to_int (A.get x i)) (Int32.to_int (A.get y j)))
+  | Ints x, Ints32 y ->
+      null_aware a b (fun i j ->
+          Int.compare (Int64.to_int (A.get x i)) (Int32.to_int (A.get y j)))
+  | Ints32 x, Ints y ->
+      null_aware a b (fun i j ->
+          Int.compare (Int32.to_int (A.get x i)) (Int64.to_int (A.get y j)))
   | Floats x, Floats y -> null_aware a b (fun i j -> Float.compare (A.get x i) (A.get y j))
   | Bools x, Bools y ->
       null_aware a b (fun i j -> Bool.compare (A.get x i <> 0) (A.get y j <> 0))
@@ -787,6 +947,27 @@ let equality (type a) (a : a t) (b : a t) : int -> int -> bool =
           fun i j ->
             let ni = is_null a i and nj = is_null b j in
             if ni || nj then ni && nj else Int64.equal (A.get x i) (A.get y j))
+  | Ints32 x, Ints32 y -> (
+      match (a.validity, b.validity) with
+      | None, None -> fun i j -> Int32.equal (A.get x i) (A.get y j)
+      | _ ->
+          fun i j ->
+            let ni = is_null a i and nj = is_null b j in
+            if ni || nj then ni && nj else Int32.equal (A.get x i) (A.get y j))
+  | Ints x, Ints32 y -> (
+      match (a.validity, b.validity) with
+      | None, None -> fun i j -> Int64.equal (A.get x i) (Int64.of_int32 (A.get y j))
+      | _ ->
+          fun i j ->
+            let ni = is_null a i and nj = is_null b j in
+            if ni || nj then ni && nj else Int64.equal (A.get x i) (Int64.of_int32 (A.get y j)))
+  | Ints32 x, Ints y -> (
+      match (a.validity, b.validity) with
+      | None, None -> fun i j -> Int64.equal (Int64.of_int32 (A.get x i)) (A.get y j)
+      | _ ->
+          fun i j ->
+            let ni = is_null a i and nj = is_null b j in
+            if ni || nj then ni && nj else Int64.equal (Int64.of_int32 (A.get x i)) (A.get y j))
   | Strings x, Strings y when x.dict == y.dict -> (
       match (a.validity, b.validity) with
       | None, None -> fun i j -> Int32.equal (A.get x.codes i) (A.get y.codes j)

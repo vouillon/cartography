@@ -114,7 +114,10 @@ let int_rest (cols : Column.any array) rest =
       (fun k ->
         match cols.(k) with
         | Column.Any c -> (
-            match Column.data c with Column.Ints x -> Some (x, Column.validity c) | _ -> None))
+            match Column.data c with
+            | Column.Ints x -> Some (`I64 x, Column.validity c)
+            | Column.Ints32 x -> Some (`I32 x, Column.validity c)
+            | _ -> None))
       rest
   in
   if List.for_all Option.is_some columns then
@@ -129,14 +132,20 @@ let int_rest (cols : Column.any array) rest =
         else
           Some
             (Array.map
-               (fun ((x : Engine_buffer.int64s), _) -> Int64.to_int (Bigarray.Array1.get x i))
+               (fun (b, _) ->
+                 match b with
+                 | `I64 x -> Int64.to_int (Bigarray.Array1.get x i)
+                 | `I32 x -> Int32.to_int (Bigarray.Array1.get x i))
                xs))
   else None
+
+type int_col = I64 of Engine_buffer.int64s | I32 of Engine_buffer.int32s
 
 let non_null_ints (cols : Column.any array) k =
   let (Column.Any c) = cols.(k) in
   match (Column.data c, Column.validity c) with
-  | Column.Ints x, None -> Some x
+  | Column.Ints x, None -> Some (I64 x)
+  | Column.Ints32 x, None -> Some (I32 x)
   | _ -> None
 
 let add t (cols : Column.any array) =
@@ -147,61 +156,75 @@ let add t (cols : Column.any array) =
       Column.length c
   in
   if n > 0 then begin
+    let check_boundary is_unique =
+      match t.previous with
+      | None -> ()
+      | Some (pc, pi) ->
+          let c = comparator t.sorted_by pc cols pi 0 in
+          if c > 0 then
+            fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+              t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
+              (show t pc t.sorted_by pi);
+          if is_unique && c = 0 then duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row
+    in
+    let fail_order i =
+      fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+        t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
+        (t.row + i - 1) (show t cols t.sorted_by (i - 1))
+    in
     let fast_handled =
       match (t.sorted_by, t.keys) with
       | [ k0 ], ([] | [ { key = [ _ ]; rest = []; _ } ])
         when t.keys = [] || (List.hd t.keys).key = [ k0 ] -> (
           match non_null_ints cols k0 with
           | None -> false
-          | Some x ->
+          | Some col0 ->
               let is_unique = t.keys <> [] in
-              (match t.previous with
-              | None -> ()
-              | Some (pc, pi) ->
-                  let c = comparator t.sorted_by pc cols pi 0 in
-                  if c > 0 then
-                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-                      t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
-                      (show t pc t.sorted_by pi);
-                  if is_unique && c = 0 then duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row);
-              let prev = ref (Bigarray.Array1.unsafe_get x 0) in
-              if is_unique then begin
-                let kc = List.hd t.keys in
-                for i = 1 to n - 1 do
-                  let cur = Bigarray.Array1.unsafe_get x i in
-                  let c = Int64.compare !prev cur in
-                  if c > 0 then
-                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
-                      (t.row + i - 1) (show t cols t.sorted_by (i - 1))
-                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
-                  prev := cur
-                done
-              end
-              else
-                for i = 1 to n - 1 do
-                  let cur = Bigarray.Array1.unsafe_get x i in
-                  if Int64.compare !prev cur > 0 then
-                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
-                      (t.row + i - 1) (show t cols t.sorted_by (i - 1));
-                  prev := cur
-                done;
+              check_boundary is_unique;
+              (match col0 with
+              | I64 x ->
+                  let prev = ref (Bigarray.Array1.unsafe_get x 0) in
+                  if is_unique then begin
+                    let kc = List.hd t.keys in
+                    for i = 1 to n - 1 do
+                      let cur = Bigarray.Array1.unsafe_get x i in
+                      let c = Int64.compare !prev cur in
+                      if c > 0 then fail_order i
+                      else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
+                      prev := cur
+                    done
+                  end
+                  else
+                    for i = 1 to n - 1 do
+                      let cur = Bigarray.Array1.unsafe_get x i in
+                      if Int64.compare !prev cur > 0 then fail_order i;
+                      prev := cur
+                    done
+              | I32 x ->
+                  let prev = ref (Bigarray.Array1.unsafe_get x 0) in
+                  if is_unique then begin
+                    let kc = List.hd t.keys in
+                    for i = 1 to n - 1 do
+                      let cur = Bigarray.Array1.unsafe_get x i in
+                      let c = Int32.compare !prev cur in
+                      if c > 0 then fail_order i
+                      else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
+                      prev := cur
+                    done
+                  end
+                  else
+                    for i = 1 to n - 1 do
+                      let cur = Bigarray.Array1.unsafe_get x i in
+                      if Int32.compare !prev cur > 0 then fail_order i;
+                      prev := cur
+                    done);
               true)
       | [ k0; k1 ], ([] | [ { key = [ _; _ ]; rest = []; _ } ])
         when t.keys = [] || (List.hd t.keys).key = [ k0; k1 ] -> (
           match (non_null_ints cols k0, non_null_ints cols k1) with
-          | Some x0, Some x1 ->
+          | Some (I64 x0), Some (I64 x1) ->
               let is_unique = t.keys <> [] in
-              (match t.previous with
-              | None -> ()
-              | Some (pc, pi) ->
-                  let c = comparator t.sorted_by pc cols pi 0 in
-                  if c > 0 then
-                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-                      t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
-                      (show t pc t.sorted_by pi);
-                  if is_unique && c = 0 then duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row);
+              check_boundary is_unique;
               let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
               and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
               if is_unique then begin
@@ -211,10 +234,7 @@ let add t (cols : Column.any array) =
                   and c1 = Bigarray.Array1.unsafe_get x1 i in
                   let cmp0 = Int64.compare !p0 c0 in
                   let c = if cmp0 <> 0 then cmp0 else Int64.compare !p1 c1 in
-                  if c > 0 then
-                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
-                      (t.row + i - 1) (show t cols t.sorted_by (i - 1))
+                  if c > 0 then fail_order i
                   else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
                   p0 := c0;
                   p1 := c1
@@ -225,10 +245,63 @@ let add t (cols : Column.any array) =
                   let c0 = Bigarray.Array1.unsafe_get x0 i
                   and c1 = Bigarray.Array1.unsafe_get x1 i in
                   let cmp0 = Int64.compare !p0 c0 in
-                  if cmp0 > 0 || (cmp0 = 0 && Int64.compare !p1 c1 > 0) then
-                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
-                      (t.row + i - 1) (show t cols t.sorted_by (i - 1));
+                  if cmp0 > 0 || (cmp0 = 0 && Int64.compare !p1 c1 > 0) then fail_order i;
+                  p0 := c0;
+                  p1 := c1
+                done;
+              true
+          | Some (I64 x0), Some (I32 x1) ->
+              let is_unique = t.keys <> [] in
+              check_boundary is_unique;
+              let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
+              and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
+              if is_unique then begin
+                let kc = List.hd t.keys in
+                for i = 1 to n - 1 do
+                  let c0 = Bigarray.Array1.unsafe_get x0 i
+                  and c1 = Bigarray.Array1.unsafe_get x1 i in
+                  let cmp0 = Int64.compare !p0 c0 in
+                  let c = if cmp0 <> 0 then cmp0 else Int32.compare !p1 c1 in
+                  if c > 0 then fail_order i
+                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
+                  p0 := c0;
+                  p1 := c1
+                done
+              end
+              else
+                for i = 1 to n - 1 do
+                  let c0 = Bigarray.Array1.unsafe_get x0 i
+                  and c1 = Bigarray.Array1.unsafe_get x1 i in
+                  let cmp0 = Int64.compare !p0 c0 in
+                  if cmp0 > 0 || (cmp0 = 0 && Int32.compare !p1 c1 > 0) then fail_order i;
+                  p0 := c0;
+                  p1 := c1
+                done;
+              true
+          | Some (I32 x0), Some (I32 x1) ->
+              let is_unique = t.keys <> [] in
+              check_boundary is_unique;
+              let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
+              and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
+              if is_unique then begin
+                let kc = List.hd t.keys in
+                for i = 1 to n - 1 do
+                  let c0 = Bigarray.Array1.unsafe_get x0 i
+                  and c1 = Bigarray.Array1.unsafe_get x1 i in
+                  let cmp0 = Int32.compare !p0 c0 in
+                  let c = if cmp0 <> 0 then cmp0 else Int32.compare !p1 c1 in
+                  if c > 0 then fail_order i
+                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
+                  p0 := c0;
+                  p1 := c1
+                done
+              end
+              else
+                for i = 1 to n - 1 do
+                  let c0 = Bigarray.Array1.unsafe_get x0 i
+                  and c1 = Bigarray.Array1.unsafe_get x1 i in
+                  let cmp0 = Int32.compare !p0 c0 in
+                  if cmp0 > 0 || (cmp0 = 0 && Int32.compare !p1 c1 > 0) then fail_order i;
                   p0 := c0;
                   p1 := c1
                 done;

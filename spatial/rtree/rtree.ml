@@ -167,7 +167,7 @@ let iter_ranges r ranges f =
 
 let ints (c : Col.any) =
   let c = Col.cast Ty.Int c in
-  match Col.data c with Col.Ints b -> (b, c)
+  (Col.to_int64s c, c)
 
 (* The boxes of a chunk. *)
 type chunk_boxes = {
@@ -609,10 +609,10 @@ let list_row (c : Col.any) i =
   if Col.is_null c i then None
   else
     match Col.data c with
-    | Col.Lists { offsets; values } -> (
+    | Col.Lists { offsets; values } ->
         let first = Int64.to_int (A.get offsets i) in
         let len = Int64.to_int (A.get offsets (i + 1)) - first in
-        match Col.data values with Col.Ints b -> Some (b, first, len))
+        Some (Col.to_int64s values, first, len)
 
 let int32s ((b : Engine_buffer.int64s), first, len) =
   Engine_buffer.init Engine_buffer.int32 len (fun k -> Int64.to_int32 (A.get b (first + k)))

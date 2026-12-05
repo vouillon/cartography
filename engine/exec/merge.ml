@@ -7,6 +7,8 @@ let compare_column (Column.Any a) i b j =
   match (Column.data a, Column.data b, Column.validity a, Column.validity b) with
   | Column.Ints x, Column.Ints y, None, None ->
       Int.compare (Int64.to_int (A.unsafe_get x i)) (Int64.to_int (A.unsafe_get y j))
+  | Column.Ints32 x, Column.Ints32 y, None, None ->
+      Int.compare (Int32.to_int (A.unsafe_get x i)) (Int32.to_int (A.unsafe_get y j))
   | _ -> Column.compare_at a i b j
 
 let compare_rows keys (a : Column.any array) i (b : Column.any array) j =

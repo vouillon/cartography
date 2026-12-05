@@ -27,6 +27,11 @@ extern void osmk_pack_deltas_i64(const int64_t *src, uintptr_t len, int64_t base
                                  uintptr_t width, uint64_t *dst);
 extern void osmk_unpack_i64(const uint64_t *words, uintptr_t width, int64_t base,
                             int64_t *out, uintptr_t len);
+extern void osmk_unpack_i32(const uint64_t *words, uintptr_t width, int64_t base,
+                            int32_t *out, uintptr_t len);
+extern void osmk_delta_decode_i32(int32_t *buf, uintptr_t len);
+extern uintptr_t osmk_try_narrow_i64_to_i32(const int64_t *src, int32_t *dst,
+                                            uintptr_t len);
 extern void osmk_pack_bits(const uint8_t *bytes, uintptr_t len, uint64_t *words);
 extern void osmk_unpack_bits(const uint64_t *words, uint8_t *bytes, uintptr_t len);
 extern uintptr_t osmk_count_zero_bytes(const uint8_t *bytes, uintptr_t len);
@@ -176,6 +181,52 @@ value caml_osmk_unpack_int64_byte(value *argv, int argn)
   return caml_osmk_unpack_int64(argv[0], Long_val(argv[1]), Long_val(argv[2]),
                                 Int64_val(argv[3]), argv[4], Long_val(argv[5]),
                                 Long_val(argv[6]));
+}
+
+value caml_osmk_unpack_int32(value words, intnat pos, intnat width, int64_t base,
+                             value out, intnat dst, intnat len)
+{
+  if (len > 0) {
+    const uint64_t *w = (width == 0) ? NULL : (const uint64_t *)Caml_ba_data_val(words) + pos;
+    osmk_unpack_i32(w, width, base, (int32_t *)Caml_ba_data_val(out) + dst, len);
+  }
+  return Val_unit;
+}
+
+value caml_osmk_unpack_int32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_unpack_int32(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                Int64_val(argv[3]), argv[4], Long_val(argv[5]),
+                                Long_val(argv[6]));
+}
+
+value caml_osmk_delta_decode_int32(value ba, intnat pos, intnat len)
+{
+  if (len > 0)
+    osmk_delta_decode_i32((int32_t *)Caml_ba_data_val(ba) + pos, len);
+  return Val_unit;
+}
+
+value caml_osmk_delta_decode_int32_byte(value ba, value pos, value len)
+{
+  return caml_osmk_delta_decode_int32(ba, Long_val(pos), Long_val(len));
+}
+
+intnat caml_osmk_try_narrow_i64_to_i32(value src, intnat pos, value dst, intnat dpos,
+                                       intnat len)
+{
+  if (len == 0) return 1;
+  return (intnat)osmk_try_narrow_i64_to_i32(
+      (const int64_t *)Caml_ba_data_val(src) + pos,
+      (int32_t *)Caml_ba_data_val(dst) + dpos, len);
+}
+
+value caml_osmk_try_narrow_i64_to_i32_byte(value src, value pos, value dst, value dpos,
+                                           value len)
+{
+  return Val_long(caml_osmk_try_narrow_i64_to_i32(src, Long_val(pos), dst, Long_val(dpos),
+                                                  Long_val(len)));
 }
 
 value caml_osmk_pack_bits(value bytes, intnat pos, intnat len, value words, intnat dst)

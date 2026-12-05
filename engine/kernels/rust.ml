@@ -81,6 +81,32 @@ external unpack_int64_unsafe :
   unit = "caml_osmk_unpack_int64_byte" "caml_osmk_unpack_int64"
 [@@noalloc]
 
+external unpack_int32_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int64[@unboxed]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_unpack_int32_byte" "caml_osmk_unpack_int32"
+[@@noalloc]
+
+external delta_decode_int32_unsafe :
+  Engine_buffer.int32s -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_osmk_delta_decode_int32_byte" "caml_osmk_delta_decode_int32"
+[@@noalloc]
+
+external try_narrow_i64_to_i32_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_try_narrow_i64_to_i32_byte" "caml_osmk_try_narrow_i64_to_i32"
+[@@noalloc]
+
 external pack_bits_unsafe :
   Engine_buffer.uint8s ->
   (int[@untagged]) ->
@@ -155,6 +181,21 @@ let unpack_int64 words ~pos ~width ~base out ~dst ~len =
   Engine_buffer.check_range words ~pos ~len:(packed_words ~len ~width);
   Engine_buffer.check_range out ~pos:dst ~len;
   unpack_int64_unsafe words pos width base out dst len
+
+let unpack_int32 words ~pos ~width ~base out ~dst ~len =
+  if width < 0 || width > 64 then invalid_arg "unpack_int32: width";
+  Engine_buffer.check_range words ~pos ~len:(packed_words ~len ~width);
+  Engine_buffer.check_range out ~pos:dst ~len;
+  unpack_int32_unsafe words pos width base out dst len
+
+let delta_decode_int32 b ~pos ~len =
+  Engine_buffer.check_range b ~pos ~len;
+  delta_decode_int32_unsafe b pos len
+
+let try_narrow_i64_to_i32 src ~pos dst ~dst:dpos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  try_narrow_i64_to_i32_unsafe src pos dst dpos len <> 0
 
 let pack_bits bytes ~pos ~len words ~dst =
   Engine_buffer.check_range bytes ~pos ~len;

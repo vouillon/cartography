@@ -457,3 +457,28 @@ Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, `--memory
 | **Total (all 4 stages @ 4G)** | 114.0 s / 337.7 s | **109.6 s / 316.9 s** *(load 15.1 s, routing 13.1 s on NVMe)* | **−3.9% wall / −6.2% CPU** | **2.34× wall (−57%) / 1.87× CPU** | — |
 
 In `render-chunks`, `Array.maxson`, `Tri_codec.trace`, `Tri_codec.next`, `Dict.get`, `Column.get`, `Column.add`, and `caml_apply2` all dropped below 0.9%, `caml_uniform_array_make` fell from 2.79% to 2.17%, and `pool_sweep` fell from 3.83% to 3.00%.
+
+### 12.5 Option B — Transparent 32-Bit Integer Columns (`Column.Ints32`) & `Line_merge` Optimizations
+
+1. **Rust & OCaml `int32` decode/narrowing kernels** (`kernels-rs/src/lib.rs`, `engine/kernels/*`):
+   - Added `osmk_unpack_i32`, `osmk_delta_decode_i32`, and `osmk_try_narrow_i64_to_i32` (plus OCaml reference fallbacks), verified across all bit widths and edge cases in `test/test_kernels.exe` (13/13).
+2. **Transparent `Column.Ints32` backing** (`engine/core/column.ml{,i}`, `engine/storage/{page,column_file,order_check}.ml`, `engine/exec/{permutation,keys,merge,key_index,join_op,group_op,eval}.ml`, `spatial/rtree/rtree.ml`):
+   - Added `Ints32 : B.int32s -> int data` under the same `int Column.t` type (zero public API change, 100% archival DB format compatibility).
+   - `Column.Builder` lazily allocates either `int32` or `int64` on first write (`init_cap` preserved on promotion) and promotes in-place to `int64` only when a value falls outside signed 32-bit.
+   - `Page.decode ?zone` unpacks `frame`/`delta` pages directly into `B.int32s` when the column's zone map fits in 32-bit (zero `int64` temp buffer), and narrows unzoned `List Int` elements (`lons`, `lats`, `rings`, `polygons`) via `try_narrow_i64_to_i32`.
+   - Scratch spills (`~fast:true`) encode `Ints32` with tag `4L` (`plain32`, packing two `int32`s per 64-bit word, halving scratch spill volume); archival writes (`~fast:false`) preserve the byte-identical on-disk format.
+   - Added native `Ints32` fast paths in `Column` (`get`, `get_int_array`, `int_list_min_max_opt`, `sub`, `append`, `add_from`, `add_int_array`, `gather`, `chunk_gatherer`, `comparator`, `equality`), `Order_check`, `Permutation`, `Keys`, `Merge`, `Join_op`, `Group_op`, and `Eval`.
+3. **`Line_merge` optimizations** (`osm/render/line_merge.ml`):
+   - Replaced `List.map` + `Record.set` in `links` and `places` with `Record.set_int_array`, and added a singleton (`Group.length g = 1`) zero-copy fast path in `concat_udf` (~475K lines skip sort/list/concat copy).
+
+Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe disk, **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, `idf.mapidx`, and byte-identical `geometry/` `.col` files across 4G vs. 160M):
+
+| Stage | Peak Anon RAM (Before → **After Option B**) | `perf stat` Inst / Cycles (Before → **After Option B**) | Wall / CPU (After Option B) |
+| :-- | --: | --: | --: |
+| **`load` (4G)** | — | 305 B / — → **293.6 B / 147.2 B** | 14.8 s / 40.5 s *(cool)* |
+| **`assemble` (4G)** | `polygons` 2.55 → **1.76 GB (−31%)**<br>`areas` 1.12 → **0.68 GB (−39%)**<br>`lines` 0.67 → **0.50 GB (−25%)** | 633.3 B / 337.4 B → **641.9 B / 311–328 B** | 31.7–37.5 s / 91.3–108.6 s |
+| **`render-chunks` (4G)** | `tiers/chunks` 2.70 → **1.73 GB (−36%)**<br>`lines joined` 0.63 → **0.38 GB (−40%)** | 908.4 B / 459.5 B → **893.6 B / 417.8 B (−9.1% cyc)** | 49.0–49.7 s / 151.8–153.9 s *(`lines joined`: 26.4 s CPU)* |
+| **`routing-graph` (4G)** | `vertices` 1.09 → **0.75 GB (−31%)**<br>`edges` 0.94 → **0.67 GB (−29%)**<br>`points` budget 1.42 → **1.08 GB** | 261.3 B / 122.8 B → **254.9 B / 111.9 B (−8.9% cyc)** | 14.5–15.0 s / 41.5–42.7 s |
+| **`assemble` (160M, spilling)** | `scratch` **1.39 GB** | 822.8 B / 412.1 B → **796.8 B / 389.9 B (−5.4% cyc)** | **51.1–56.4 s / 124.4–137.9 s** *(vs. 61.2 s / 156.7 s post-Phase-3; **1.5–1.6× wall** vs. baseline)* |
+
+Across the full pipeline, transparent `Column.Ints32` cut peak anonymous memory by **30–40%** in `assemble`, `render-chunks`, and `routing-graph` while cutting CPU cycles by **5–9%** across `render-chunks`, `routing-graph`, and spilling `assemble` (160M).
