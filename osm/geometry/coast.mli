@@ -19,15 +19,24 @@
 
     {1 Engine shape}
 
-    The stitching is global: one aggregate over the whole coastlines table (a [group_by]
-    with no key feeding {!Spatial_geom.Coastline.sea}), giving one row. The grid split
-    then makes one row per cell: a row function ({!Engine.Q.flat_map}) over that row,
-    numbered by its ordinal. A planet-scale version would need a stitching that does not
-    hold every coastline in one group: chains stitched by a recursive self-join on
-    endpoint nodes (or per-partition stitching then a merge of the open chains, which
-    are few), the walk done per grid cell from the cell's border crossings, and a
-    cell-to-cell flood fill for the cells without coastline (what osmcoastline does with
-    its land polygons over the planet). *)
+    The water is built cell by cell of a grid (the grid assembly of
+    {!Spatial_geom.Coastline}), so that no step holds the whole coastline:
+    + {!ends}: two passes over the coastlines table, keeping a summary of each way (its
+      end vertices, a few integers), then the extensions of the dangling ends (with the
+      coastline segments they would cross); held: a few integers per way and per end;
+    + {!cells} ([geometry/sea_cells]): every way (and extension) cut into its runs in
+      each grid cell ({!Engine.Q.flat_map}), sorted by cell (spilling beyond the memory
+      budget), and each cell's water computed by an aggregate holding that cell's
+      coastline only;
+    + {!assembly} ([geometry/sea_assembly], one row): the fill of the cells without
+      coastline, from the sides of the crossed cells (three booleans and two integers
+      per cell with coastline: a [group_by] without key, but over cells, not
+      coordinates), the totals and the diagnostics;
+    + {!pieces} ([geometry/sea]): the water of the cells with coastline and the whole
+      cells of the runs of the fill (one row per run, unnested).
+
+    The cells of a planet are about 26 million at the default step; the fill keeps
+    runs, not cells. *)
 
 open Engine
 open Spatial_geom
@@ -45,11 +54,21 @@ val extract_of_db : Db.t -> Clip.rect option
     {!Osm_base.header}); [None] if the database has no header table (loaded before it
     existed) or the file's header has no bounding box. *)
 
-val assembly : ?extract:Clip.rect -> coastlines:Table.t -> unit -> Q.t
-(** One row ({!Feature_tables.Sea_assembly}) from the coastlines table
-    ({!Feature_tables.Coastlines}). *)
+type ends
+(** The result of the global step. *)
 
-val pieces : ?cell:int -> assembly:Table.t -> unit -> Q.t
-(** The rows of {!Feature_tables.Sea}: the water of the assembly ({!Feature_tables.Sea_assembly}
-    table) split on the grid of step [cell] ({!Spatial_geom.Coastline.split}), [osm_id]
-    numbering the pieces from 1 in the order of the split. *)
+val ends : ?extract:Clip.rect -> ?cell:int -> coastlines:Table.t -> unit -> ends
+(** Runs the global step over the coastlines table ({!Feature_tables.Coastlines}) for
+    the grid of step [cell] (default {!default_cell}). Without a rectangle (or with an
+    empty one), nothing is built. *)
+
+val cells : ends -> coastlines:Table.t -> Q.t
+(** The rows of {!Feature_tables.Sea_cells}. *)
+
+val assembly : ends -> cells:Table.t -> Q.t
+(** One row ({!Feature_tables.Sea_assembly}) from the {!Feature_tables.Sea_cells} table. *)
+
+val pieces : ends -> cells:Table.t -> assembly:Table.t -> Q.t
+(** The rows of {!Feature_tables.Sea}: the water of each cell, [osm_id] a function of the
+    cell (see {!Feature_tables.Sea}). Reads the assembly row and the cells not crossed
+    first. *)

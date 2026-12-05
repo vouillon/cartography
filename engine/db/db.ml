@@ -183,8 +183,8 @@ module Writer = struct
     mutable state : [ `Open | `Committed | `Aborted ];
   }
 
-  let start ?def ?(row_group_size = Table_file.default_row_group_size) ~sorted_by ~unique
-      db name columns =
+  let start ?def ?(row_group_size = Table_file.default_row_group_size) ?(trusted_unique = []) ~sorted_by
+      ~unique db name columns =
     let target = table_dir db name in
     (* Tables do not nest: replacing one moves its whole directory. *)
     let segments = String.split_on_char '/' name in
@@ -209,8 +209,8 @@ module Writer = struct
     Unix.mkdir tmp 0o755;
     let file =
       try
-        Table_file.create ~dir:tmp ~name ~dict:(dict db) ~columns ~sorted_by ~unique
-          ~row_group_size
+        Table_file.create ~trusted_unique ~dir:tmp ~name ~dict:(dict db) ~columns ~sorted_by
+          ~unique ~row_group_size
       with e ->
         remove_tree tmp;
         raise e
@@ -299,10 +299,15 @@ let materialize ?row_group_size db name (q : Logical.t) =
           name n)
     columns;
   let p = Physical.plan q in
+  (* The planner's unique keys are verified when that is a comparison of neighbouring
+     rows; one outside the sort order is trusted (verifying it kept every key of the
+     table in the OCaml heap: France's 57 million polygons, or 17 million lines). *)
+  let sorted_by = Physical.sorted_by_positions p in
+  let checked, trusted_unique =
+    List.partition (Engine_storage.Order_check.checked_in_order ~sorted_by) (Physical.unique_positions p)
+  in
   let w =
-    Writer.create_columns ?row_group_size
-      ~sorted_by:(Physical.sorted_by_positions p)
-      ~unique:(Physical.unique_positions p) db name columns
+    Writer.create_columns ?row_group_size ~trusted_unique ~sorted_by ~unique:checked db name columns
   in
   let push (b : Batch.t) =
     let cols =

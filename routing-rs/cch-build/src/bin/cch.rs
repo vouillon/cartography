@@ -110,14 +110,21 @@ fn order_config(o: &[(String, String)]) -> OrderConfig {
     }
 }
 
+/// A large input file, mapped rather than read.
+fn map(path: &str) -> cch_build::Mapped {
+    cch_build::Mapped::open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")))
+}
+
 fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
     let cfg = order_config(o);
-    let bytes = read(graph_path);
+    let bytes = map(graph_path);
     let g = load_graph(&bytes, graph_path);
+    cch_build::memtrace("loaded");
     println!("graph {graph_path}: {} nodes, {} edges", g.node_count(), g.edge_count());
     println!("config: {cfg:?}");
     let open: Vec<&str> = o.iter().rev().find(|(k, _)| k == "open").map_or_else(Vec::new, |(_, v)| v.split(',').collect());
     let (cch, t) = cch_build::group::build_group(&g, &open, &cfg).unwrap_or_else(|e| die(&e));
+    cch_build::memtrace("grouped");
     if !open.is_empty() {
         let arcs = cch.edge_dir.iter().filter(|&&d| d != cch_build::cch::topology::DIR_NONE).count();
         println!("group {}: {} of {} vertices, {arcs} of {} arcs (self-loops not counted)", open.join(","), cch.node_count(), g.node_count(), g.edge_count());
@@ -126,9 +133,17 @@ fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
     println!("time order            {}", ms(t.order));
     println!("time contract         {}", ms(t.contract));
     println!("{}", cch_stats(&cch));
-    let out_bytes = cch.to_bytes();
-    std::fs::write(out, &out_bytes).unwrap_or_else(|e| die(&format!("{out}: {e}")));
-    println!("wrote {out}: {} bytes", out_bytes.len());
+    // Streamed: no copy of the topology in memory.
+    let len = std::fs::File::create(out)
+        .and_then(|f| {
+            let mut w = std::io::BufWriter::new(f);
+            let len = cch_build::flatio::write_cch(&mut w, &cch)?;
+            std::io::Write::flush(&mut w)?;
+            Ok(len)
+        })
+        .unwrap_or_else(|e| die(&format!("{out}: {e}")));
+    cch_build::memtrace("written");
+    println!("wrote {out}: {len} bytes");
 }
 
 /// Customisation timings only: `--metric NAME` (default: every attribute),
@@ -196,16 +211,26 @@ fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
 /// Cuts a routing pack into cells (format 4): writes OUT.rcells (manifest)
 /// and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
-    let bytes = read(pack_path);
+    let bytes = map(pack_path);
     let pack = cch_build::cch::pack::Pack::from_bytes(&bytes).unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
+    cch_build::memtrace("pack");
     let t = Instant::now();
-    let cp = cch_build::cells::split_with(&pack, &cut_options(o));
-    let dt = t.elapsed();
     let (m, c) = (format!("{out}.rcells"), format!("{out}.rchunks"));
-    std::fs::write(&m, &cp.manifest).unwrap_or_else(|e| die(&format!("{m}: {e}")));
-    std::fs::write(&c, &cp.chunks).unwrap_or_else(|e| die(&format!("{c}: {e}")));
-    println!("cut in {}; wrote {m} ({} bytes) and {c} ({} bytes)", ms(dt), cp.manifest.len(), cp.chunks.len());
-    print_cell_stats(&cp.stats);
+    // The chunks are written as they are made.
+    let (manifest, stats) = std::fs::File::create(&c)
+        .and_then(|f| {
+            let mut w = std::io::BufWriter::new(f);
+            let r = cch_build::cells::split_into(&pack, &cut_options(o), &mut w)?;
+            std::io::Write::flush(&mut w)?;
+            Ok(r)
+        })
+        .unwrap_or_else(|e| die(&format!("{c}: {e}")));
+    cch_build::memtrace("split");
+    let dt = t.elapsed();
+    std::fs::write(&m, &manifest).unwrap_or_else(|e| die(&format!("{m}: {e}")));
+    let chunks = std::fs::metadata(&c).map(|x| x.len()).unwrap_or(0);
+    println!("cut in {}; wrote {m} ({} bytes) and {c} ({chunks} bytes)", ms(dt), manifest.len());
+    print_cell_stats(&stats);
 }
 
 /// Parses a profile group spec: groups separated by `;`, profiles by `,`;
@@ -1018,28 +1043,38 @@ fn cmd_check(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
 /// The runtime over a monolithic pack, or a message saying why not (the
 /// pack reader's, e.g. an older format version).
 fn open_runtime(bytes: &[u8], pack_path: &str) -> cch_build::runtime::Runtime {
-    cch_build::runtime::Runtime::open(bytes).unwrap_or_else(|code| match cch_build::cch::pack::Pack::from_bytes(bytes) {
+    cch_build::runtime::Runtime::open(bytes).unwrap_or_else(|code| open_error(bytes, pack_path, code))
+}
+
+fn open_error(bytes: &[u8], pack_path: &str, code: i32) -> ! {
+    match cch_build::cch::pack::Pack::from_bytes(bytes) {
         Err(cch_build::cch::Error::BadVersion(v)) => die(&format!(
             "{pack_path}: routing pack format {v}, this tool reads format {}: rebuild it (osmq routing-pack, or cch regroup OLD NEW)",
             cch_build::cch::pack::VERSION
         )),
         Err(e) => die(&format!("{pack_path}: {e}")),
         Ok(_) => die(&format!("{pack_path}: rt_open error {code}")),
-    })
+    }
 }
 
 fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::cch::ffi::*;
     let polyline = num(o, "polyline", 0u32) == 1;
-    let bytes = read(pack_path);
-    let mut rt = open_runtime(&bytes, pack_path);
+    // The pack is read where it is mapped (kept until the end): the runtime's
+    // copy of France's pack (5 GB) did not fit with its router under 8 GB.
+    let mapped: &'static cch_build::Mapped = Box::leak(Box::new(map(pack_path)));
+    let bytes: &'static [u8] = mapped;
+    let mut rt = cch_build::runtime::Runtime::open_static(bytes).unwrap_or_else(|code| open_error(bytes, pack_path, code));
     let metrics = rt.out()[OUT_PROFILES] as u32 + 1;
-    for k in 0..metrics {
+    let text = std::fs::read_to_string(queries).unwrap_or_else(|e| die(&format!("{queries}: {e}")));
+    // Only the metrics of the queries are customised (a country's pack holds
+    // several, each as large as its topology).
+    let used: std::collections::BTreeSet<u32> = text.lines().filter_map(|l| l.split_whitespace().next()?.parse::<f64>().ok()).map(|k| k as u32).collect();
+    for k in (0..metrics).filter(|k| used.contains(k)) {
         if rt.customize(k) != OK {
             die("customisation failed");
         }
     }
-    let text = std::fs::read_to_string(queries).unwrap_or_else(|e| die(&format!("{queries}: {e}")));
     let mut out = String::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -1248,6 +1283,7 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
 }
 
 fn main() {
+    cch_build::single_arena();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("build") if args.len() >= 3 => cmd_build(&args[1], &args[2], &opts(&args[3..])),

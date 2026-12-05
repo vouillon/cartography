@@ -151,3 +151,11 @@ val transform : tier -> cls:int -> shape -> shape list * bool
 (** [transform tier ~cls shape]: the row function of {!build}, for tests: the shapes
     one feature becomes (none if dropped; one, unchanged, for the last tier when not
     shattered), and whether it was shattered. *)
+
+val clip_lines : cell:int -> Spatial_geom.Geom.Coords.t list -> Spatial_geom.Geom.Multi_line.t list
+(** [clip_lines ~cell lines]: the pieces of the polylines in each cell of the grid of
+    [cell] units within their bounding box, one multi-line per cell that has pieces, by
+    rows of cells from the bottom, each from the left: the same as
+    {!Spatial_geom.Clip.line} on every line, cell after cell, but in time proportional
+    to the cells that each segment's bounding box covers, not to cells × vertices (how
+    lines and outlines are shattered). *)

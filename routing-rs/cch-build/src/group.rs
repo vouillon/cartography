@@ -25,6 +25,16 @@ pub fn open_arcs(g: &Graph, names: &[&str]) -> Result<Vec<bool>, String> {
 /// graph's, every attribute kept), and for each of its vertices and arcs
 /// the id in the whole graph.
 pub fn subgraph(g: &Graph, keep: &[bool]) -> (Graph<'static>, Vec<u32>, Vec<u32>) {
+    let (mut sub, vertex, arc) = subgraph_topology(g, keep);
+    for (name, a) in &g.attrs {
+        sub.set_attr(name, arc.iter().map(|&x| a[x as usize]).collect()).expect("attribute");
+    }
+    (sub, vertex, arc)
+}
+
+/// [`subgraph`] without the attributes: all a topology needs (at the scale
+/// of a country the attributes are as large as the rest of the subgraph).
+pub fn subgraph_topology(g: &Graph, keep: &[bool]) -> (Graph<'static>, Vec<u32>, Vec<u32>) {
     let n = g.node_count();
     let tails = g.tails();
     let mut used = vec![false; n];
@@ -44,17 +54,16 @@ pub fn subgraph(g: &Graph, keep: &[bool]) -> (Graph<'static>, Vec<u32>, Vec<u32>
     let edges: Vec<(u32, u32)> = arc.iter().map(|&a| (local[tails[a as usize] as usize], local[g.head[a as usize] as usize])).collect();
     let lon = vertex.iter().map(|&u| g.lon[u as usize]).collect();
     let lat = vertex.iter().map(|&u| g.lat[u as usize]).collect();
-    let (mut sub, ids) = Graph::from_edges(vertex.len(), &edges, lon, lat).expect("subgraph");
+    drop((tails, used, local));
+    let (sub, ids) = Graph::from_edges(vertex.len(), &edges, lon, lat).expect("subgraph");
     debug_assert!(ids.iter().enumerate().all(|(i, &id)| id as usize == i));
-    for (name, a) in &g.attrs {
-        sub.set_attr(name, arc.iter().map(|&x| a[x as usize]).collect()).expect("attribute");
-    }
     (sub, vertex, arc)
 }
 
 /// A topology of the subgraph (`vertex`, `arc`: its ids in the whole graph)
-/// expressed in the whole graph's ids: `n` vertices, `m` arcs.
-pub fn expand(sub: &Cch, vertex: &[u32], arc: &[u32], n: usize, m: usize) -> Cch<'static> {
+/// expressed in the whole graph's ids: `n` vertices, `m` arcs. Consumes the
+/// subgraph's topology, whose arrays are moved, not copied.
+pub fn expand(sub: Cch<'static>, vertex: &[u32], arc: &[u32], n: usize, m: usize) -> Cch<'static> {
     let order: Vec<u32> = sub.order.iter().map(|&u| vertex[u as usize]).collect();
     let mut rank = vec![INVALID; n];
     for (x, &u) in order.iter().enumerate() {
@@ -66,19 +75,18 @@ pub fn expand(sub: &Cch, vertex: &[u32], arc: &[u32], n: usize, m: usize) -> Cch
         edge_arc[a as usize] = sub.edge_arc[i];
         edge_dir[a as usize] = sub.edge_dir[i];
     }
-    let o = |c: &Cow<[u32]>| Cow::Owned(c.to_vec());
     let cch = Cch {
         order: Cow::Owned(order),
         rank: Cow::Owned(rank),
-        up_first_out: o(&sub.up_first_out),
-        up_head: o(&sub.up_head),
-        parent: o(&sub.parent),
-        down_first_out: o(&sub.down_first_out),
-        down_tail: o(&sub.down_tail),
-        down_arc: o(&sub.down_arc),
+        up_first_out: sub.up_first_out,
+        up_head: sub.up_head,
+        parent: sub.parent,
+        down_first_out: sub.down_first_out,
+        down_tail: sub.down_tail,
+        down_arc: sub.down_arc,
         edge_arc: Cow::Owned(edge_arc),
         edge_dir: Cow::Owned(edge_dir),
-        tree: sub.tree.clone().into_owned(),
+        tree: sub.tree,
     };
     debug_assert_eq!(cch.validate(), Ok(()));
     cch
@@ -91,7 +99,9 @@ pub fn build_group(g: &Graph, names: &[&str], cfg: &OrderConfig) -> Result<(Cch<
     if keep.iter().all(|&k| k) {
         return Ok(build(g, cfg));
     }
-    let (sub, vertex, arc) = subgraph(g, &keep);
+    let (sub, vertex, arc) = subgraph_topology(g, &keep);
+    drop(keep);
     let (cch, t) = build(&sub, cfg);
-    Ok((expand(&cch, &vertex, &arc, g.node_count(), g.edge_count()), t))
+    drop(sub);
+    Ok((expand(cch, &vertex, &arc, g.node_count(), g.edge_count()), t))
 }

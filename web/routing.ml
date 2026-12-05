@@ -215,16 +215,20 @@ let part_loaded t p =
 
 let group_of_metric t k = match t.cells with Some c -> c.manifest.c_metric_group.(k) | None -> 0
 
+(* [offset] is a float: the chunks file may pass 2 GiB, and ints are 32 bits here (France's
+   offsets wrapped around, and the Range header became invalid: the whole 4.4 GB file was
+   requested). *)
 let fetch_range url (offset, len) =
   let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-  init##.headers := Fetch.headers_of_list [ ("Range", Printf.sprintf "bytes=%d-%d" offset (offset + len - 1)) ];
+  init##.headers := Fetch.headers_of_list [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" offset (offset +. float (len - 1))) ];
   Fetch.fetch_with_init (Js.string url) init
   |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
       let status = resp##.status in
       if status <> 206 && status <> 200 then
         Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url status)))
       else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
-  |> Promise.map (fun ((b : Typed_array.arrayBuffer Js.t), whole) -> if whole then b##slice offset (offset + len) else b)
+  |> Promise.map (fun ((b : Typed_array.arrayBuffer Js.t), whole) ->
+      if whole then b##slice (int_of_float offset) (int_of_float offset + len) else b)
 
 (* Chunks closer than this in the file share a request (the bytes between them are
    fetched and dropped). Measured on Luxembourg (cch cell-fetch --gap): from 0 to 64 KiB,
@@ -238,7 +242,7 @@ let runs m chunks =
     (fun acc ch ->
       let o, _ = range ch in
       match acc with
-      | (a, b, l) :: rest when o - (fst (range b) + snd (range b)) <= gap -> (a, ch, ch :: l) :: rest
+      | (a, b, l) :: rest when o -. (fst (range b) +. float (snd (range b))) <= float gap -> (a, ch, ch :: l) :: rest
       | _ -> (ch, ch, [ ch ]) :: acc)
     []
     (List.sort (fun a b -> compare (fst (range a)) (fst (range b))) chunks)
@@ -258,21 +262,22 @@ let rec fetch_chunks t chunks =
     let range = Route_pack.chunk_range c.manifest in
     let fetch (a, b, l) =
       let o = fst (range a) in
-      let e = fst (range b) + snd (range b) in
+      let e = fst (range b) +. float (snd (range b)) in
       match c.store with
       | None ->
-          fetch_range c.chunks_url (o, e - o)
+          fetch_range c.chunks_url (o, int_of_float (e -. o))
           |> Promise.map (fun (buf : Typed_array.arrayBuffer Js.t) ->
               c.fetched <- c.fetched +. float buf##.byteLength;
               c.fetches <- c.fetches + 1;
               List.map
                 (fun ch ->
                   let off, len = range ch in
-                  (ch, buf##slice (off - o) (off - o + len), false))
+                  let rel = int_of_float (off -. o) in
+                  (ch, buf##slice rel (rel + len), false))
                 l)
       | Some s ->
-          let items = List.map (fun ch -> (c.keys.(ch), float (fst (range ch)), snd (range ch))) l in
-          fst (Store.fetch s ~url:c.chunks_url ~first:(float o) ~last:(float (e - 1)) items)
+          let items = List.map (fun ch -> (c.keys.(ch), fst (range ch), snd (range ch))) l in
+          fst (Store.fetch s ~url:c.chunks_url ~first:o ~last:(e -. 1.) items)
           |> Promise.map (fun (r : Store.fetched) ->
               c.fetched <- c.fetched +. float r.bytes;
               c.fetches <- c.fetches + 1;

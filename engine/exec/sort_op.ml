@@ -127,14 +127,25 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
     Some (Array.of_list (List.rev !groups))
   end
 
+(* Bytes per row that sorting a buffer takes besides the buffer, counted with it: the
+   key columns concatenated and normalised (8 bytes each per key), the radix sort's keys,
+   indices and their temporary copies (24 bytes), and the permutation (8 bytes). Without
+   them a buffer the size of the budget took about twice the budget while sorted, and
+   with a run sorting on each domain the anonymous memory of a France-sized sort
+   (way nodes joined with nodes, --memory 4G) reached 8 GB. *)
+let sort_bytes_per_row keys = (16 * List.length keys) + 32
+
 let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
-  let chunks = ref [] and bytes = ref 0 in
+  (* [bytes]: reserved for the buffer and its sort; [data]: the buffer's own. *)
+  let chunks = ref [] and bytes = ref 0 and data = ref 0 in
+  let per_row = sort_bytes_per_row keys in
   (* Runs being written (in order), and runs written (in reverse order). *)
   let pending = Queue.create () and written = ref [] in
   let buffered () = Array.of_list (List.rev !chunks) in
   let release () =
     Scratch.release scratch !bytes;
     bytes := 0;
+    data := 0;
     chunks := []
   in
   let await_oldest () = written := Engine_pool.Pool.await (Queue.pop pending) :: !written in
@@ -144,6 +155,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   let write_run () =
     let cs = buffered () and reserved = !bytes in
     bytes := 0;
+    data := 0;
     chunks := [];
     let task =
       Engine_pool.Pool.async (fun () ->
@@ -165,16 +177,20 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   let push (b : Batch.t) =
     let cols = (Keys.compact b).columns in
     if Store.columns_length cols > 0 then begin
-      let n = Store.columns_bytes cols in
+      let d = Store.columns_bytes cols in
+      let n = d + (per_row * Store.columns_length cols) in
       if not (Scratch.try_reserve scratch n) then begin
         if !chunks <> [] then write_run ();
         Scratch.force scratch n
       end;
       chunks := cols :: !chunks;
-      bytes := !bytes + n
+      bytes := !bytes + n;
+      data := !data + d
     end
   in
-  let parallel_groups cs = parallel_groups_of ~scratch ~bytes:!bytes cs in
+  (* The sorted copies of the parallel path: the buffer's size (its sort temporaries are
+     already counted). *)
+  let parallel_groups cs = parallel_groups_of ~scratch ~bytes:!data cs in
   let finish () =
     let to_sink cols =
       sink.push { Batch.length = Store.columns_length cols; columns = cols; selection = None }
@@ -187,7 +203,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
             | Some groups ->
                 (* Runs sorted by pool tasks, kept in memory (their bytes reserved), merged
                    stably in input order. *)
-                let copy = !bytes in
+                let copy = !data in
                 Fun.protect
                   ~finally:(fun () -> Scratch.release scratch copy)
                   (fun () ->

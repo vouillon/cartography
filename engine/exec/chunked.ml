@@ -10,24 +10,29 @@ let slice (b : Batch.t) pos len =
   }
 
 (* The pending batches cut before the start of the last run: [Some (chunk, tail)], or
-   [None] when they are all one run. *)
-let cut keys (pending : Batch.t array) =
+   [None] when they are all one run. [one_run]: the first batches of [pending] known to
+   be one run (no run starts inside or between them): the search stops there. Without
+   it, a group of many batches (a render tier grouped by class: millions of rows) was
+   searched back to its first batch on every push, building lists of the batches at
+   each step: cubic in the group's batches. *)
+let cut ?(one_run = 0) keys (pending : Batch.t array) =
+  let n = Array.length pending in
+  let batches a len = Array.to_list (Array.sub pending a len) in
   let rec go i =
     if i < 0 then None
     else
       let b = pending.(i) in
       let starts = Keys.run_starts b.columns keys b.length in
       let s = starts.(Array.length starts - 1) in
-      let before = Array.to_list (Array.sub pending 0 i)
-      and after = Array.to_list (Array.sub pending (i + 1) (Array.length pending - i - 1)) in
-      if s > 0 then Some (before @ [ slice b 0 s ], (slice b s (b.length - s) :: after))
+      if s > 0 then Some (batches 0 i @ [ slice b 0 s ], slice b s (b.length - s) :: batches (i + 1) (n - i - 1))
       else if i = 0 then None
       else
         let p = pending.(i - 1) in
-        if Keys.equal_on p.columns b.columns keys (p.length - 1) 0 then go (i - 1)
-        else Some (before, b :: after)
+        if Keys.equal_on p.columns b.columns keys (p.length - 1) 0 then
+          if i - 1 < one_run then None else go (i - 1)
+        else Some (batches 0 i, batches i (n - i))
   in
-  go (Array.length pending - 1)
+  go (n - 1)
 
 let same_dicts columns (first : Batch.t) (b : Batch.t) =
   let ok = ref true in
@@ -52,6 +57,8 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   let chunk_rows = Settings.chunk_rows () in
   let first = ref None in
   let pending = ref [] and pending_rows = ref 0 in
+  (* The first batches of [pending] known to be one run (see [cut]). *)
+  let one_run = ref 0 in
   let in_flight = Queue.create () in
   (* Once dictionaries differ: one instance on the calling domain. *)
   let sequential = ref None in
@@ -116,11 +123,14 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
             go_sequential batches
           end
           else if !pending_rows >= chunk_rows then
-            match cut keys (Array.of_list (List.rev !pending)) with
-            | None -> ()
+            let batches = Array.of_list (List.rev !pending) in
+            match cut ~one_run:!one_run keys batches with
+            | None -> one_run := Array.length batches
             | Some (chunk, tail) ->
+                (* The tail starts the last run and is all of it. *)
                 pending := List.rev tail;
                 pending_rows := List.fold_left (fun n b -> n + length b) 0 tail;
+                one_run := List.length tail;
                 submit chunk
   in
   let finish () =

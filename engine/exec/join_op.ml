@@ -365,12 +365,12 @@ let sorted_by_key store key =
       done);
   !ok
 
-let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
+let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind left_key right_key
     (left_types : Type.any array) (right_types : Type.any array) (build : Store.t)
     (sink : Sink.t) =
-  (* The build side in key order. *)
+  (* The build side in key order (known, or checked). *)
   let build =
-    if sorted_by_key build right_key then build
+    if sorted || sorted_by_key build right_key then build
     else begin
       let sorted = Store.create scratch right_types in
       let s =
@@ -388,13 +388,15 @@ let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
      increases strictly, so that each key is in one partition. *)
   let chunks = Store.chunk_count build in
   let firsts = Array.make chunks 0 and lasts = Array.make chunks 0 and sizes = Array.make chunks 0 in
-  for c = 0 to chunks - 1 do
-    let cols = Store.read build c in
-    let a, b = key_range cols right_key in
-    firsts.(c) <- a;
-    lasts.(c) <- b;
-    sizes.(c) <- Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)
-  done;
+  (* Each chunk decoded once, on all domains (a stored table's chunks are decoded here);
+     the store is closed first, which its first read does (not thread-safe). *)
+  ignore (Store.chunk_lengths build : int array);
+  Engine_pool.Pool.iter ~n:chunks (fun c ->
+      let cols = Store.read build c in
+      let a, b = key_range cols right_key in
+      firsts.(c) <- a;
+      lasts.(c) <- b;
+      sizes.(c) <- Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols));
   let target = max 1 (budget / (2 * Engine_pool.Pool.domains ())) in
   let cuts = ref [ 0 ] and acc = ref 0 in
   for c = 0 to chunks - 1 do
@@ -474,14 +476,21 @@ let lookup_join_partitioned ~batch_size ~scratch ~budget kind left_key right_key
         Engine_pool.Pool.iter ~n:parts (fun p ->
           if Store.length probes.(p) > 0 then begin
             let stop = if p + 1 < parts then cuts.(p + 1) else chunks in
-            let right = concat_chunks right_types (List.init (stop - cuts.(p)) (fun k -> Store.read build (cuts.(p) + k))) in
-            let bytes = Store.columns_bytes right in
+            (* The partition's chunks as they are (lookup_join gathers from several): a
+               concatenated copy doubled the memory of each partition joined. Its rows
+               and their index are counted. *)
+            let right = Array.init (stop - cuts.(p)) (fun k -> Store.read build (cuts.(p) + k)) in
+            let bytes =
+              Array.fold_left
+                (fun n cols -> n + Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols))
+                0 right
+            in
             Scratch.force scratch bytes;
             Fun.protect
               ~finally:(fun () -> Scratch.release scratch bytes)
               (fun () ->
                 let join =
-                  lookup_join kind left_key right_key [| right |]
+                  lookup_join kind left_key right_key right
                     {
                       push =
                         (fun (o : Batch.t) ->

@@ -1,4 +1,5 @@
-(* Every pipeline (base tables, way assembly, routing extraction, geometry assembly) run
+(* Every pipeline (base tables, way assembly, routing extraction, geometry assembly with
+   the sea) run
    into a database with no memory budget on one domain, then with a budget of a few
    kilobytes (every sort spills runs, every join build side spills, lookup joins are
    partitioned) and on several domains: every file of the databases is byte-identical,
@@ -56,9 +57,11 @@ let build ?(chunk = 65_536) pbf dir ~memory ~domains =
       ignore
         (Osm_routing.Extract.run (Osm_routing.Extract.in_db db) (Osm_routing.Extract.base_of_db db)
           : Osm_routing.Extract.result);
+      (* With the sea (the header's rectangle), on a grid ten times finer than the
+         default: Monaco's coastline then meets about a hundred cells. *)
       ignore
-        (Osm_geometry.Assemble.run (Osm_geometry.Assemble.in_db db)
-           (Osm_geometry.Assemble.base_of_db db)
+        (Osm_geometry.Assemble.run ?extract:(Osm_geometry.Coast.extract_of_db db) ~sea_cell:50_000
+           (Osm_geometry.Assemble.in_db db) (Osm_geometry.Assemble.base_of_db db)
           : Osm_geometry.Assemble.result))
 
 let rec files dir rel =

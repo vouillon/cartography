@@ -256,8 +256,13 @@ and run_sequential ctx (p : Physical.t) sink =
         (Sort_op.sort ~batch_size ~scratch:ctx.scratch ~keys (types input.schema) sink)
   | Physical.Merge_join { kind; left_keys; right_keys }, [ left; right ] ->
       (* The right rows stay in the chunks of their store (in memory or spilled), read in
-         order: never concatenated. *)
-      let store = store ctx right in
+         order: never concatenated. A stored table is read where it is (France: copying
+         the way shapes, 4 GB, took a few minutes on one domain). *)
+      let store =
+        match right.op with
+        | Physical.Scan { table; columns } -> Store.of_table ctx.scratch (types right.schema) table columns
+        | _ -> store ctx right
+      in
       Fun.protect
         ~finally:(fun () -> Store.free store)
         (fun () ->
@@ -265,30 +270,41 @@ and run_sequential ctx (p : Physical.t) sink =
             (Join_op.merge_join ~batch_size kind left_keys right_keys (types right.schema)
                (Join_op.right_of_store store) sink))
   | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
-      (* The right rows and their index must fit in the budget together: otherwise the
-         join is partitioned by key range. *)
-      let store = store ctx right in
-      let index_bytes = Key_index.bytes_per_row * Store.length store in
-      let fits = (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
-      match Settings.memory () with
-      | Some budget when not fits ->
-          Store.spill store;
+      let sorted =
+        match right.props.sorted_by with id :: _ -> id = right.schema.(right_key).Schema.id | [] -> false
+      in
+      match (large_table ctx right, Settings.memory ()) with
+      | Some store, Some budget ->
+          (* A stored table too large for the budget: partitioned straight from its chunks,
+             without copying it to scratch files first. *)
           run_ctx ctx left
-            (Join_op.lookup_join_partitioned ~batch_size ~scratch:ctx.scratch ~budget kind
+            (Join_op.lookup_join_partitioned ~sorted ~batch_size ~scratch:ctx.scratch ~budget kind
                left_key right_key (types left.schema) (types right.schema) store sink)
-      | _ ->
-          if not fits then Scratch.force ctx.scratch index_bytes;
-          Fun.protect
-            ~finally:(fun () ->
-              Scratch.release ctx.scratch index_bytes;
-              Store.free store)
-            (fun () ->
-              let chunks =
-                match Store.chunk_count store with
-                | 0 -> [| Store.to_columns store |]
-                | n -> Array.init n (Store.read store)
-              in
-              run_ctx ctx left (Join_op.lookup_join kind left_key right_key chunks sink)))
+      | _ -> (
+          (* The right rows and their index must fit in the budget together: otherwise the
+             join is partitioned by key range. *)
+          let store = store ctx right in
+          let index_bytes = Key_index.bytes_per_row * Store.length store in
+          let fits = (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
+          match Settings.memory () with
+          | Some budget when not fits ->
+              Store.spill store;
+              run_ctx ctx left
+                (Join_op.lookup_join_partitioned ~sorted ~batch_size ~scratch:ctx.scratch ~budget
+                   kind left_key right_key (types left.schema) (types right.schema) store sink)
+          | _ ->
+              if not fits then Scratch.force ctx.scratch index_bytes;
+              Fun.protect
+                ~finally:(fun () ->
+                  Scratch.release ctx.scratch index_bytes;
+                  Store.free store)
+                (fun () ->
+                  let chunks =
+                    match Store.chunk_count store with
+                    | 0 -> [| Store.to_columns store |]
+                    | n -> Array.init n (Store.read store)
+                  in
+                  run_ctx ctx left (Join_op.lookup_join kind left_key right_key chunks sink))))
   | Physical.Group_by { keys; aggs }, [ input ] ->
       let make ~prime sink =
         Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size input.schema keys aggs sink
@@ -349,6 +365,20 @@ and run_sequential ctx (p : Physical.t) sink =
       List.iter (fun input -> run_ctx ctx input { sink with finish = ignore }) inputs;
       sink.finish ()
   | _ -> invalid_arg "Exec.run: malformed plan"
+
+(* A plain scan of a stored table (several chunks) whose rows and index would take more
+   than the budget, estimated from its first chunk: as a store read in place. (A smaller
+   one is copied into a store, which joins in memory if it fits.) *)
+and large_table ctx (p : Physical.t) =
+  match (p.op, Settings.memory ()) with
+  | Physical.Scan { table; columns }, Some budget when Table.chunk_count table > 1 ->
+      let first = Table.read_chunk ~columns table 0 in
+      let rows = Store.columns_length first in
+      let per_row = if rows = 0 then 0. else float (Store.columns_bytes first) /. float rows in
+      let estimate = (per_row +. float Key_index.bytes_per_row) *. float (Table.length table) in
+      if estimate > float budget then Some (Store.of_table ctx.scratch (types p.schema) table columns)
+      else None
+  | _ -> None
 
 (* The rows of a plan in a store, within the memory budget. *)
 and store ctx (p : Physical.t) =

@@ -15,7 +15,7 @@ type stats = { nodes : int; arcs : int; length_dm : int; open_arcs : (string * i
 (** [length_dm]: total over the undirected edges. [open_arcs]: per profile. *)
 
 val write : string -> vertices:Table.t -> edges:Table.t -> stats
-(** [write file ~vertices ~edges] (tables of {!Route_tables}): {!build}, then {!to_bytes}. *)
+(** [write file ~vertices ~edges] (tables of {!Route_tables}): {!build}, then {!output}. *)
 
 (** {1 In memory} *)
 
@@ -39,5 +39,7 @@ val build : vertices:Table.t -> edges:Table.t -> t
 (** Arcs are grouped by tail; within a tail, in table order of their edges, the forward
     arc first. *)
 
-val to_bytes : t -> bytes
+val output : out_channel -> t -> unit
+(** Writes the OSMGRAPH file (streamed: no copy of the arrays). *)
+
 val stats : t -> stats

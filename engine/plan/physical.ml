@@ -301,6 +301,59 @@ let flat_props props present ord =
         monotone = (if distinct then [] else r.monotone);
       }
 
+(* The rows of each input in turn: in general no order and no unique key. Except when a
+   column is a constant in each input, the constants increasing strictly from one input
+   to the next (a tag such as ["relation"] then ["way"]): the output is then sorted by
+   that column, then by the columns every input is sorted by (the longest common prefix,
+   by position), and unique on it with any key unique in every input. A union of sorted
+   tables, each tagged, so needs no sort to be joined or grouped on the tag and key. *)
+type constant = Constant : 'a Type.t * 'a -> constant
+
+let union_props schema (inputs : t list) =
+  let none = { sorted_by = []; unique = []; monotone = [] } in
+  let const k (p : t) =
+    match p.op with
+    | Project exprs when k < Array.length exprs -> (
+        match exprs.(k) with Rexpr.Any (Rexpr.Const (ty, v)) -> Some (Constant (ty, v)) | _ -> None)
+    | _ -> None
+  in
+  let increasing k =
+    let rec go = function
+      | Some (Constant (ta, a)) :: (Some (Constant (tb, b)) :: _ as rest) -> (
+          match Type.equal ta tb with
+          | Some Equal -> Type.compare ta a b < 0 && go rest
+          | None -> false)
+      | [ Some _ ] -> true
+      | _ -> false
+    in
+    go (List.map (const k) inputs)
+  in
+  match List.find_opt increasing (List.init (Array.length schema) Fun.id) with
+  | None -> none
+  | Some k ->
+      let positions (p : t) l = List.filter (fun i -> i <> k) (positions_of p.schema l) in
+      let rec common a b = match (a, b) with x :: a, y :: b when x = y -> x :: common a b | _ -> [] in
+      let sorted =
+        match List.map (fun p -> positions p p.props.sorted_by) inputs with
+        | [] -> []
+        | s :: rest -> List.fold_left common s rest
+      in
+      (* Keys (as positions) unique in input 0 within which every input has a unique key. *)
+      let unique =
+        match inputs with
+        | [] -> []
+        | p0 :: _ ->
+            List.filter
+              (fun u ->
+                List.for_all (fun p -> List.exists (fun v -> subset v u) (List.map (positions p) p.props.unique)) inputs)
+              (List.map (positions p0) p0.props.unique)
+      in
+      {
+        sorted_by = ids_of schema (k :: sorted);
+        unique = List.map (fun u -> ids_of schema (k :: u)) unique;
+        monotone = [];
+      }
+
 let rec plan_node (q : Logical.t) =
   let p =
     match q.node with
@@ -322,13 +375,8 @@ let rec plan_node (q : Logical.t) =
         let input = plan_node input in
         { op = Limit n; schema = q.schema; props = input.props; inputs = [ input ] }
     | Logical.Union inputs ->
-        (* Rows of each input in turn: no order, no unique key known. *)
-        {
-          op = Union;
-          schema = q.schema;
-          props = { sorted_by = []; unique = []; monotone = [] };
-          inputs = List.map plan_node inputs;
-        }
+        let inputs = List.map plan_node inputs in
+        { op = Union; schema = q.schema; props = union_props q.schema inputs; inputs }
     | Logical.Flat_map { name; inputs; outputs; origin; ordinal; f; input } ->
         let input = plan_node input in
         let w = Array.length input.schema in

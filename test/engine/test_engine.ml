@@ -1128,16 +1128,31 @@ let partitioned_lookup_test =
         List.map (fun (k, x) -> [ (match k with Some k -> Value.Int k | None -> Value.Null); Value.Int x ]) left
       and rrows = List.map (fun k -> [ Value.Int k; Value.String (string_of_int (k mod 97)) ]) right in
       let expected = R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:2 lrows rrows in
-      Config.set_memory_budget (Some budget);
-      let actual =
-        Fun.protect
-          ~finally:(fun () -> Config.set_memory_budget None)
-          (fun () -> Q.to_rows ~batch_size q)
+      let limited q =
+        Config.set_memory_budget (Some budget);
+        Fun.protect ~finally:(fun () -> Config.set_memory_budget None) (fun () -> Q.to_rows ~batch_size q)
+      in
+      let actual = limited q in
+      (* The right side as a stored table of several chunks (read in place when too large
+         for the budget), unsorted, then sorted and declared so. *)
+      let sorted_rt =
+        let right = List.sort compare right in
+        Table.build Rk.def ~sorted_by:[ Rk.k ]
+          ~unique:(match kind with R.Inner | R.Left -> [ Rk.k ] | _ -> [])
+          [
+            Table.values Rk.k right; Table.values Rk.y (List.map (fun k -> string_of_int (k mod 97)) right);
+          ]
+      in
+      let from_tables =
+        List.map
+          (fun t -> limited (Q.scan lt |> join ~on:[ (Lk.k, Rk.k) ] (Q.scan (chunked 37 Rk.def t))))
+          [ rt; sorted_rt ]
       in
       Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 1
       && Engine_exec.Budget.reserved () = 0
       && scratch_entries () = []
-      && check_rows ~name:"partitioned lookup" expected actual)
+      && check_rows ~name:"partitioned lookup" expected actual
+      && List.for_all (check_rows ~name:"partitioned lookup, chunked right table" expected) from_tables)
 
 (* A failure in the middle of a query (a user function raising on some row), under a
    tiny budget (sorts spilling runs, written by tasks on several domains, join build sides
@@ -1275,7 +1290,32 @@ let elision_tests () =
   expect "join keeps left uniqueness when the right side is unique on the key"
     (Plan.unique p = [ [ "way_nodes.way"; "way_nodes.seq" ] ]);
   expect "join output sorted like its left input"
-    (Plan.sorted_by p = [ "way_nodes.way"; "way_nodes.seq" ])
+    (Plan.sorted_by p = [ "way_nodes.way"; "way_nodes.seq" ]);
+  (* A union of sorted inputs tagged by increasing constants is sorted by tag then key. *)
+  let tagged tag q =
+    q |> Q.select [ E.string tag |> as_ "kind"; Wn.way |> as_ "id"; Wn.seq |> as_ "k" ]
+  in
+  let nodes tag = nd |> Q.select [ E.string tag |> as_ "kind"; Nd.id |> as_ "id"; Nd.x |> as_ "k" ] in
+  let u = Q.union [ tagged "a" wn; nodes "b" ] in
+  expect "union tagged by increasing constants: sorted by tag, then the common key"
+    (Plan.sorted_by (Q.plan u) = [ "kind"; "id" ]
+    && sorts (u |> Q.order_by [ col "kind"; col "id" ]) = 0
+    && sorts (u |> Q.group_by [ col ~ty:Type.string "kind"; col ~ty:Type.int "id" ] [ Agg.count ]) = 0);
+  expect "union tagged by increasing constants: rows in that order"
+    (let rows = Q.to_rows u in
+     rows = R.sort_by [ 0; 1 ] rows);
+  expect "union tagged: unique on tag and a key unique in every input"
+    (Plan.unique (Q.plan u) = [ [ "kind"; "id"; "k" ] ]
+    && Plan.unique
+         (Q.plan
+            (Q.union
+               [ tagged "a" wn; wn |> Q.select [ E.string "b" |> as_ "kind"; Wn.way |> as_ "id"; Wn.node |> as_ "k" ] ]))
+       = []);
+  expect "union with decreasing or repeated tags: no order"
+    (Plan.sorted_by (Q.plan (Q.union [ nodes "b"; tagged "a" wn ])) = []
+    && Plan.sorted_by (Q.plan (Q.union [ tagged "a" wn; nodes "a" ])) = []);
+  expect "union without a constant column: no order"
+    (Plan.sorted_by (Q.plan (Q.union [ wn |> Q.select [ Wn.way ]; wn |> Q.select [ Wn.way ] ])) = [])
 
 (* ---- The second sketch's join, resolved by the naming rule ---- *)
 

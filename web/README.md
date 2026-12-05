@@ -450,6 +450,10 @@ the same way. `osmq routing-pack` runs `cch build` (option `--cch BINARY`, defau
 takes the frame (the Mercator origin) from the map pack, so that routes overlay the map
 exactly; without it the frame is computed from the geometry tables as `render-pack`
 does (same result). The client refuses a routing pack whose origin differs from the map's.
+The pack is streamed to the file as it is built (the graph and the topologies pass
+through `FILE.routing.tmp.*` next to it), so that a country's pack (gigabytes) does not
+sit in memory; `--reuse` takes `routing/vertices` and `routing/edges` as `osmq
+routing-graph` left them instead of extracting the graph again.
 
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),

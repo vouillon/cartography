@@ -36,6 +36,13 @@ impl Runtime {
         if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
     }
 
+    /// Opens bytes that live for the rest of the program (a mapped file never
+    /// unmapped) in place: [`Runtime::open`] without its copy (`rt_open_static`).
+    pub fn open_static(bytes: &'static [u8]) -> Result<Self, i32> {
+        let h = ffi::rt_open_static(bytes);
+        if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+    }
+
     /// Opens a cell pack's manifest (`rt_cells_open`).
     pub fn open_cells(manifest: &[u8]) -> Result<Self, i32> {
         let p = copy_in(manifest);

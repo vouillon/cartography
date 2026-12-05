@@ -12,6 +12,7 @@ val default_row_group_size : int
 type writer
 
 val create :
+  trusted_unique:int list list ->
   dir:string ->
   name:string ->
   dict:Dict.t ->
@@ -21,7 +22,9 @@ val create :
   row_group_size:int ->
   writer
 (** Starts writing a table into [dir] (an existing, empty directory). [name] is for error
-    messages. Strings are recoded into [dict] as they are added. *)
+    messages. Strings are recoded into [dict] as they are added. The order and the
+    [unique] keys are verified as rows are added; [trusted_unique] keys (known from the
+    query that produces the rows) are recorded without verification. *)
 
 val add : writer -> Column.any array -> unit
 (** Appends rows: one column per declared column, of the declared types and of the same

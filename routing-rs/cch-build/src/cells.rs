@@ -13,6 +13,7 @@ use cch::flat::Writer;
 use cch::pack::Pack;
 use cch::{Cch, INF, INVALID, Metric, SeparatorTree};
 use std::collections::BTreeMap;
+use std::io::Write;
 
 /// Cells: rank ranges made of whole consecutive sibling subtrees of at most
 /// `max` ranks in total (a single subtree may be larger only if it is a
@@ -348,6 +349,41 @@ fn kd_boxes(segs: &mut [[f32; 4]], depth: u32, out: &mut Vec<[f32; 4]>) {
 
 /// Splits a monolithic pack into cells (see [`CutOptions`]).
 pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
+    let mut chunks = Vec::new();
+    let (manifest, stats) = split_into(pack, opt, &mut chunks).expect("writing to memory");
+    CellPack { manifest, chunks, stats }
+}
+
+/// The chunks file being written: each chunk's offset and hash, for the
+/// manifest.
+struct ChunkSink<'w, W: Write> {
+    w: &'w mut W,
+    offsets: Vec<f64>,
+    hashes: Vec<u32>,
+    len: u64,
+}
+
+impl<W: Write> ChunkSink<'_, W> {
+    /// Appends a chunk; its index.
+    fn push(&mut self, ch: &[u8]) -> std::io::Result<u32> {
+        let k = self.offsets.len() as u32;
+        self.offsets.push(self.len as f64);
+        let h = hash64(ch);
+        self.hashes.extend_from_slice(&[h as u32, (h >> 32) as u32]);
+        self.w.write_all(ch)?;
+        self.len += ch.len() as u64;
+        Ok(k)
+    }
+
+    fn count(&self) -> u32 {
+        self.offsets.len() as u32
+    }
+}
+
+/// [`split_with`], the chunks file written to `out` as the chunks are made
+/// (at the scale of a country it is several gigabytes); returns the manifest
+/// and the figures.
+pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::io::Result<(Vec<u8>, CellStats)> {
     let hybrid = opt.hybrid;
     let ng = pack.group_count();
     let nk = pack.metric_count();
@@ -390,6 +426,7 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
             cut(cch, cells)
         })
         .collect();
+    crate::memtrace("cuts");
     // Parts: per group, T then its cells.
     let mut first_part = Vec::with_capacity(ng);
     let mut np = 0u32;
@@ -397,12 +434,13 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
         first_part.push(np);
         np += 1 + c.cells.len() as u32;
     }
-    // Each edge's key: its part in each group, or INVALID.
-    let mut keys: Vec<Vec<u32>> = Vec::with_capacity(ne);
+    // Each edge's key: its part in each group, or INVALID (`ng` values per
+    // edge, in one array: a vector per edge would be several times larger).
+    let mut keys_flat: Vec<u32> = vec![INVALID; ne * ng];
     for e in 0..ne {
         let [u, v] = pack.edge_ends[e];
         let [fa, ba] = pack.edge_arcs[e];
-        let mut key = vec![INVALID; ng];
+        let key = &mut keys_flat[e * ng..(e + 1) * ng];
         for g in 0..ng {
             if open_in(g, fa) || open_in(g, ba) {
                 let cch = &pack.cchs[g];
@@ -412,16 +450,16 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
             }
         }
         assert!(key.iter().any(|&p| p != INVALID), "an edge in no group");
-        keys.push(key);
     }
+    let keys: Vec<&[u32]> = if ng == 0 { vec![&[][..]; ne] } else { keys_flat.chunks_exact(ng).collect() };
+    crate::memtrace("keys");
     // Geometry chunks: one per key, ordered by the first part needing them.
     let mut by_key: BTreeMap<(u32, &[u32]), Vec<u32>> = BTreeMap::new();
     for (e, key) in keys.iter().enumerate() {
         let first = key.iter().copied().filter(|&p| p != INVALID).min().unwrap();
         by_key.entry((first, key)).or_default().push(e as u32);
     }
-    let geom_edges: Vec<Vec<u32>> = by_key.values().cloned().collect();
-    let geom_keys: Vec<&[u32]> = by_key.keys().map(|k| k.1).collect();
+    let (geom_keys, geom_edges): (Vec<&[u32]>, Vec<Vec<u32>>) = by_key.into_iter().map(|(k, es)| (k.1, es)).unzip();
     let nq = geom_edges.len();
     let mut edge_geom = vec![(0u32, 0u32); ne];
     for (q, es) in geom_edges.iter().enumerate() {
@@ -429,6 +467,7 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
             edge_geom[e as usize] = (q as u32, i as u32);
         }
     }
+    crate::memtrace("geom_edges");
     // Geometry of each part, and the local index of each edge in it.
     let mut part_geom: Vec<Vec<u32>> = vec![Vec::new(); np as usize];
     for (q, key) in geom_keys.iter().enumerate() {
@@ -455,10 +494,14 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
             gd.shape_first.push((gd.shape_xy.len() / 2) as u32);
         }
     }
+    crate::memtrace("gdata");
     // Segments, in the pack's (Hilbert) order; boxes and masks of cells.
     let total_cells: usize = cuts.iter().map(|c| c.cells.len()).sum();
     let mut bbox = vec![[f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]; total_cells];
-    let mut cell_segs: Vec<Vec<[f32; 4]>> = vec![Vec::new(); total_cells];
+    // The segments of each cell, as (cell, segment) pairs in segment order:
+    // the boxes of a cell are computed from its segments' boxes, one cell at
+    // a time (a vector of boxes per cell would hold them all at once).
+    let mut seg_cells: Vec<(u32, u32)> = Vec::new();
     let mut cmask = vec![0u32; total_cells];
     let mut first_cell = Vec::with_capacity(ng);
     let mut acc = 0usize;
@@ -482,25 +525,41 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
             let c = first_cell[g] + (p - first_part[g] - 1) as usize;
             let b = &mut bbox[c];
             *b = [b[0].min(sb[0]), b[1].min(sb[1]), b[2].max(sb[2]), b[3].max(sb[3])];
-            cell_segs[c].push(sb);
+            seg_cells.push((c as u32, i as u32));
             cmask[c] |= pack.edge_mask[e] & group_mask[g];
         }
     }
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
-    for segs in cell_segs.iter_mut() {
-        kd_boxes(segs, depth, &mut boxes);
+    // Stable: within a cell, the segments stay in the pack's order (the
+    // order kd_boxes' stable sorts start from).
+    seg_cells.sort_by_key(|&(c, _)| c);
+    let seg_box = |i: u32| {
+        let s = pack.snap_seg[i as usize];
+        let (x0, y0) = pack.point(s);
+        let (x1, y1) = pack.point(s + 1);
+        [(x0 as f32).min(x1 as f32), (y0 as f32).min(y1 as f32), (x0 as f32).max(x1 as f32), (y0 as f32).max(y1 as f32)]
+    };
+    let mut segs: Vec<[f32; 4]> = Vec::new();
+    let mut next = 0;
+    for c in 0..total_cells as u32 {
+        segs.clear();
+        while next < seg_cells.len() && seg_cells[next].0 == c {
+            segs.push(seg_box(seg_cells[next].1));
+            next += 1;
+        }
+        kd_boxes(&mut segs, depth, &mut boxes);
         box_first.push(boxes.len() as u32);
     }
-    drop(cell_segs);
-    // Routing data of each part's edges, in the part's edge order.
-    let mut edata: Vec<EdgeData> = (0..np as usize).map(|p| {
+    drop(seg_cells);
+    drop(segs);
+    crate::memtrace("boxes");
+    // Routing data of a part's edges, in the part's edge order (made when
+    // its chunk is written).
+    let edata_of = |p: usize| -> EdgeData {
         let g = first_part.iter().rposition(|&f| f as usize <= p).unwrap();
-        EdgeData { w: vec![Vec::new(); group_profiles[g].len()], ..Default::default() }
-    }).collect();
-    for p in 0..np as usize {
-        let g = first_part.iter().rposition(|&f| f as usize <= p).unwrap();
+        let mut ed = EdgeData { w: vec![Vec::new(); group_profiles[g].len()], ..Default::default() };
         let cutg = &cuts[g];
         let cch = &pack.cchs[g];
         let lp = p as u32 - first_part[g];
@@ -521,7 +580,6 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
                 if open_in(g, ba) {
                     flags |= E_BWD;
                 }
-                let ed = &mut edata[p];
                 ed.end.extend_from_slice(&[lu, lv]);
                 ed.arc.push(arc);
                 ed.flags.push(flags);
@@ -532,10 +590,13 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
                 }
             }
         }
-    }
+        ed
+    };
+    crate::memtrace("edata");
     // The geometry chunks' bytes (each copy is the same bytes).
+    // Each geometry's data is freed once serialised.
     let gbytes: Vec<Vec<u8>> = gdata
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(q, gd)| {
             let mut w = Writer::new(GEOM_MAGIC, VERSION);
@@ -550,10 +611,11 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
             w.finish()
         })
         .collect();
-    drop(gdata);
+    crate::trim();
+    crate::memtrace("gbytes");
     // Chunks: per group, per part (T, then cells), the copies of its
     // geometry chunks, then its routing chunk; after T, the group's defaults.
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut chunks = ChunkSink { w: out, offsets: Vec::new(), hashes: Vec::new(), len: 0 };
     let mut part_chunk = vec![0u32; np as usize];
     let mut geom_chunk = vec![INVALID; nq * ng];
     let mut stats = CellStats { geoms: nq, geom_bytes: gbytes.iter().map(Vec::len).sum(), ..Default::default() };
@@ -575,12 +637,11 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
         for lp in 0..=cutg.cells.len() {
             let p = first_part[g] as usize + lp;
             for &q in &part_geom[p] {
-                geom_chunk[q as usize * ng + g] = chunks.len() as u32;
+                geom_chunk[q as usize * ng + g] = chunks.push(&gbytes[q as usize])?;
                 stats.geom_copy_bytes += gbytes[q as usize].len();
-                chunks.push(gbytes[q as usize].clone());
             }
             let geom_all: usize = part_geom[p].iter().map(|&q| gbytes[q as usize].len()).sum();
-            let ed = &edata[p];
+            let ed = &edata_of(p);
             let ne_p = ed.arc.len() as u32;
             let bytes = if lp == 0 {
                 let mut w = Writer::new(SKELETON_MAGIC, VERSION);
@@ -626,8 +687,7 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
                 cell_stats.extend_from_slice(&[k, cutg.boundary[c].len() as u32, head.len() as u32, ne_p]);
                 bytes
             };
-            part_chunk[p] = chunks.len() as u32;
-            chunks.push(bytes);
+            part_chunk[p] = chunks.push(&bytes)?;
             if lp == 0 && hybrid {
                 for k in (0..nk).filter(|&k| pack.metric_group[k] == g) {
                     let x = cutg.defaults(pack.weights(k));
@@ -650,26 +710,19 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
                     w.u32s("set", &set).u32s("w", &dw).u32s("mid", &dm);
                     let b = w.finish();
                     gs.ext_bytes += b.len();
-                    defaults_chunk[k] = chunks.len() as u32;
-                    chunks.push(b);
+                    defaults_chunk[k] = chunks.push(&b)?;
                 }
             }
         }
         stats.groups.push(gs);
     }
+    crate::memtrace("chunks");
     drop(gbytes);
     // Chunks file: the chunks one after the other (each is copied into an
-    // aligned buffer when loaded).
-    let mut file = Vec::new();
-    let mut offsets = Vec::with_capacity(chunks.len() + 1);
-    let mut hashes = Vec::with_capacity(2 * chunks.len());
-    for ch in &chunks {
-        offsets.push(file.len() as f64);
-        let h = hash64(ch);
-        hashes.extend_from_slice(&[h as u32, (h >> 32) as u32]);
-        file.extend_from_slice(ch);
-    }
-    offsets.push(file.len() as f64);
+    // aligned buffer when loaded), written as they were made.
+    let nchunks = chunks.count();
+    let ChunkSink { mut offsets, hashes, len, .. } = chunks;
+    offsets.push(len as f64);
     // Manifest.
     let mut sizes = vec![0u32; SIZES];
     sizes[SIZE_EDGES] = ne as u32;
@@ -681,7 +734,7 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
     sizes[SIZE_GROUPS] = ng as u32;
     sizes[SIZE_CELLS] = total_cells as u32;
     sizes[SIZE_GEOMS] = nq as u32;
-    sizes[SIZE_CHUNKS] = chunks.len() as u32;
+    sizes[SIZE_CHUNKS] = nchunks;
     let mut names = Vec::new();
     for p in &profiles {
         names.extend_from_slice(p.as_bytes());
@@ -723,5 +776,5 @@ pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
         .u32s("chunk_hash", &hashes);
     let manifest = w.finish();
     stats.manifest_bytes = manifest.len();
-    CellPack { manifest, chunks: file, stats }
+    Ok((manifest, stats))
 }

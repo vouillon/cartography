@@ -23,7 +23,7 @@ let base_of_db db =
 
 type store = path:string -> Table.def -> Q.t -> Table.t
 
-let intermediate_paths = Feature_tables.[ Way_shapes.path; Ways.path; Areas.path ]
+let intermediate_paths = Feature_tables.[ Way_shapes.path; Ways.path; Areas.path; Sea_cells.path ]
 
 let feature_paths =
   Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path; Sea.path ]
@@ -163,53 +163,44 @@ let relations base ~ways =
 
 (* ---- Areas ---- *)
 
-module Area_members = struct
-  let def = Table.define "area_members"
-  let osm_type = Table.string def "osm_type"
-  let osm_id = Table.int def "osm_id"
-  let seq = Table.int def "seq"
-  let way = Table.int def "way"
-  let role = Table.string def "role"
-end
-
-(* Every area with the ways it is made of, in order: the way members of a relation, or a
-   closed area way alone. *)
-let area_members base ~ways =
-  Q.union
-    [
-      way_members base
-      |> Q.select
-           [
-             E.string "relation" |> as_ "osm_type";
-             Rel_members.rel |> as_ "osm_id";
-             Rel_members.seq;
-             Rel_members.member |> as_ "way";
-             Rel_members.role;
-           ];
-      Q.scan ways
-      |> Q.filter E.(Ways.kind = string "area")
-      |> Q.select
-           [
-             E.string "way" |> as_ "osm_type";
-             Ways.way |> as_ "osm_id";
-             E.int 0 |> as_ "seq";
-             Ways.way;
-             E.string "outer" |> as_ "role";
-           ];
-    ]
-  |> Q.bind Area_members.def
-
+(* The areas of relations, then those of closed ways, each in id order: the union is then
+   sorted by type and id (the planner knows it from the constant types), with no sort.
+   Relation members (sorted by relation and position) get their shapes from a lookup
+   join, which keeps their order. A way area is its own single member, whose shape is
+   already in [ways]: no join. (Joining every member, way areas included, and sorting
+   them took France 930 s and 7.8 GB of memory under a 2 GB budget: 57 million areas,
+   55 million of them ways, through a partitioned join and an external sort.) *)
 let areas base ~shapes ~ways =
-  area_members base ~ways
-  |> Q.left_join ~on:[ (Area_members.way, Way_shapes.way) ] (Q.scan shapes)
-  |> Q.order_by [ Area_members.osm_type; Area_members.osm_id; Area_members.seq ]
-  |> Q.group_by
-       [ Area_members.osm_type; Area_members.osm_id ]
-       [
-         Shapes.assemble ~way:Area_members.way ~role:Area_members.role
-           ~first_node:Way_shapes.first_node ~last_node:Way_shapes.last_node
-           ~lons:Way_shapes.lons ~lats:Way_shapes.lats ~complete:Way_shapes.complete;
-       ]
+  let relation_areas =
+    way_members base
+    |> Q.left_join ~on:[ (Rel_members.member, Way_shapes.way) ] (Q.scan shapes)
+    |> Q.group_by [ Rel_members.rel ]
+         [
+           Shapes.assemble ~way:Rel_members.member ~role:Rel_members.role
+             ~first_node:Way_shapes.first_node ~last_node:Way_shapes.last_node ~lons:Way_shapes.lons
+             ~lats:Way_shapes.lats ~complete:Way_shapes.complete;
+         ]
+    |> Q.select
+         [
+           E.string "relation" |> as_ "osm_type"; Rel_members.rel |> as_ "osm_id"; col "lons";
+           col "lats"; col "rings"; col "polygons"; col "complete"; col "diagnostics";
+         ]
+  in
+  let way_areas =
+    Q.scan ways
+    |> Q.filter E.(Ways.kind = string "area")
+    |> Q.group_by [ Ways.way ]
+         [
+           Shapes.assemble ~way:Ways.way ~role:(E.string "outer") ~first_node:Ways.first_node
+             ~last_node:Ways.last_node ~lons:Ways.lons ~lats:Ways.lats ~complete:Ways.complete;
+         ]
+    |> Q.select
+         [
+           E.string "way" |> as_ "osm_type"; Ways.way |> as_ "osm_id"; col "lons"; col "lats";
+           col "rings"; col "polygons"; col "complete"; col "diagnostics";
+         ]
+  in
+  Q.union [ relation_areas; way_areas ]
 
 (* Member ways (other than inner) of an emitted relation (a polygon and a significant
    tag) whose significant tags are all tags of the relation. *)
@@ -236,9 +227,20 @@ let absorbed base ~ways ~relations ~areas =
 (* ---- Features ---- *)
 
 let polygons ~areas ~ways ~relations ~absorbed =
+  (* Relations first: the union is then sorted by type and id, as [areas] is, and the
+     two are merge joined without sorting the tags of every area way. *)
   let tags =
     Q.union
       [
+        Q.scan relations
+        |> Q.filter (Rules.any_significant Relations.tag_keys)
+        |> Q.select
+             [
+               E.string "relation" |> as_ "osm_type";
+               Relations.rel |> as_ "osm_id";
+               Relations.tag_keys;
+               Relations.tag_values;
+             ];
         Q.scan ways
         |> Q.filter E.(Ways.kind = string "area")
         |> Q.anti_join ~on:[ (Ways.way, Absorbed.way) ] (Q.scan absorbed)
@@ -248,15 +250,6 @@ let polygons ~areas ~ways ~relations ~absorbed =
                Ways.way |> as_ "osm_id";
                Ways.tag_keys;
                Ways.tag_values;
-             ];
-        Q.scan relations
-        |> Q.filter (Rules.any_significant Relations.tag_keys)
-        |> Q.select
-             [
-               E.string "relation" |> as_ "osm_type";
-               Relations.rel |> as_ "osm_id";
-               Relations.tag_keys;
-               Relations.tag_values;
              ];
       ]
   in
@@ -318,13 +311,11 @@ type result = {
   polygons : Table.t;
   lines : Table.t;
   coastlines : Table.t;
+  sea_cells : Table.t;
   sea_assembly : Table.t;
   sea : Table.t;
   points : Table.t;
 }
-
-let sea_assembly = Coast.assembly
-let sea = Coast.pieces
 
 let run ?(stage = fun _ f -> f ()) ?extract ?sea_cell (store : store) base =
   let step name path def q = stage name (fun () -> store ~path def (q ())) in
@@ -341,16 +332,21 @@ let run ?(stage = fun _ f -> f ()) ?extract ?sea_cell (store : store) base =
   in
   let lines = step "lines" Lines.path Lines.def (fun () -> lines ~ways ~absorbed) in
   let coastlines = step "coastlines" Coastlines.path Coastlines.def (fun () -> coastlines ~ways) in
+  (* The global step of the sea runs inside the sea_cells stage (timed with it). *)
+  let ends = lazy (Coast.ends ?extract ?cell:sea_cell ~coastlines ()) in
+  let sea_cells =
+    step "sea_cells" Sea_cells.path Sea_cells.def (fun () -> Coast.cells (Lazy.force ends) ~coastlines)
+  in
   let sea_assembly =
     step "sea_assembly" Sea_assembly.path Sea_assembly.def (fun () ->
-        Coast.assembly ?extract ~coastlines ())
+        Coast.assembly (Lazy.force ends) ~cells:sea_cells)
   in
   let sea =
     step "sea" Sea.path Sea.def (fun () ->
-        Coast.pieces ?cell:sea_cell ~assembly:sea_assembly ())
+        Coast.pieces (Lazy.force ends) ~cells:sea_cells ~assembly:sea_assembly)
   in
   let points = step "points" Points.path Points.def (fun () -> points base) in
   {
-    way_shapes = shapes; ways; relations; areas; absorbed; polygons; lines; coastlines; sea_assembly;
+    way_shapes = shapes; ways; relations; areas; absorbed; polygons; lines; coastlines; sea_cells; sea_assembly;
     sea; points;
   }

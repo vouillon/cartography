@@ -143,11 +143,33 @@ fn check_snap(rt: &mut Runtime, pack: &Pack, slot: u32, k: u32, (x, y): (f64, f6
     }
 }
 
+/// How the runtime receives the pack.
+#[derive(Clone, Copy)]
+enum Open {
+    /// Copied into an `rt_alloc` buffer (`rt_open`, the browser's way).
+    Copy,
+    /// Used in place (`rt_open_static`, as `cch route` does over a mapped
+    /// file): here a leaked 8-aligned copy, standing for the mapping.
+    InPlace,
+}
+
+/// `bytes` in a leaked buffer aligned to 8 bytes, as a mapped file is.
+fn leak_aligned(bytes: &[u8]) -> &'static [u8] {
+    let words: &'static mut [u64] = Box::leak(vec![0u64; bytes.len().div_ceil(8)].into_boxed_slice());
+    // SAFETY: the words are initialised and hold at least `bytes.len()` bytes.
+    let b = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, bytes.len()) };
+    b.copy_from_slice(bytes);
+    b
+}
+
 /// Random queries for every metric: snaps, routes and polylines against the
 /// oracles. `same_edge`: share of destinations put on the origin's edge.
-fn check_pack(name: &str, bytes: &[u8], extent: [f64; 4], ground: Ground, queries: usize, seed: u64) -> Tally {
+fn check_pack(name: &str, bytes: &[u8], extent: [f64; 4], ground: Ground, queries: usize, seed: u64, open: Open) -> Tally {
     let pack = Pack::from_bytes(bytes).expect("pack");
-    let mut rt = Runtime::open(bytes).expect("rt_open");
+    let mut rt = match open {
+        Open::Copy => Runtime::open(bytes).expect("rt_open"),
+        Open::InPlace => Runtime::open_static(leak_aligned(bytes)).expect("rt_open_static"),
+    };
     let mut ro = RouteOracle::new(&pack);
     let mut rng = Rng::new(seed);
     let mut t = Tally::default();
@@ -244,7 +266,9 @@ fn synthetic_packs() {
         let mut rng = Rng::new(seed);
         let n = [2, 3, 10, 40, 200, 800][seed as usize % 6];
         let s = synth::pack(&mut rng, n, 1000.0, seed % 2 == 1);
-        let t = check_pack(&format!("synthetic {seed}"), &s.bytes, s.extent, Ground::Plane, 150, seed + 100);
+        // One pack in three opened in place: the same answers as copied.
+        let open = if seed % 3 == 0 { Open::InPlace } else { Open::Copy };
+        let t = check_pack(&format!("synthetic {seed}"), &s.bytes, s.extent, Ground::Plane, 150, seed + 100, open);
         total.queries += t.queries;
         total.routes += t.routes;
         total.direct += t.direct;
@@ -280,7 +304,7 @@ fn real(name: &str, queries: usize) {
     let origin_y = pack.frame[1];
     drop(pack);
     let queries = std::env::var("OSM_NG_ROUTE_QUERIES").ok().and_then(|q| q.parse().ok()).unwrap_or(queries);
-    let t = check_pack(name, &bytes, extent, Ground::Mercator { origin_y }, queries, 7);
+    let t = check_pack(name, &bytes, extent, Ground::Mercator { origin_y }, queries, 7, Open::Copy);
     let _ = writeln!(std::io::stderr(), "{name}: {t:?}");
     assert!(t.routes > queries);
     assert_eq!(t.no_route, 0, "{name}: a route between two snapped points is missing");

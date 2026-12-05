@@ -382,6 +382,70 @@ let area ((_, xs, ys, parts, polygons) : shape) =
 
 let floor_div a b = if a >= 0 then a / b else -(((-a) + b - 1) / b)
 
+(* Clipping each line to every cell of its bounding box costs cells × vertices: hours
+   for France, whose outline-only boundaries (the country, its regions) have hundreds
+   of thousands of vertices across tens of thousands of cells. [Clip.line] clips each
+   segment on its own, and a piece only goes on across segments that meet the
+   rectangle; a segment whose bounding box misses the (closed) rectangle meets nothing
+   and ends the current piece. So each cell clips only the runs of consecutive
+   segments whose bounding box touches it, found by putting every segment in the cells
+   of its bounding box: the same pieces, in the same order, in time proportional to
+   the segments' cells. *)
+let clip_lines ~cell (lines : Geom.Coords.t list) =
+  let lines = Array.of_list lines in
+  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+  Array.iter
+    (fun c ->
+      for v = 0 to Geom.Coords.length c - 1 do
+        let x = Geom.Coords.x c v and y = Geom.Coords.y c v in
+        x0 := min !x0 x;
+        x1 := max !x1 x;
+        y0 := min !y0 y;
+        y1 := max !y1 y
+      done)
+    lines;
+  let i0 = floor_div !x0 cell and i1 = floor_div !x1 cell and j0 = floor_div !y0 cell in
+  let width = i1 - i0 + 1 in
+  (* Cell [i] (closed) touches the coordinates [a, b] for i in [floor ((a - 1) / cell),
+     floor (b / cell)]. *)
+  let range a b lo hi = (max lo (floor_div (a - 1) cell), min hi (floor_div b cell)) in
+  let j1 = floor_div !y1 cell in
+  let cells = Hashtbl.create 64 in
+  Array.iteri
+    (fun k c ->
+      for s = 0 to Geom.Coords.length c - 2 do
+        let xa = Geom.Coords.x c s and ya = Geom.Coords.y c s in
+        let xb = Geom.Coords.x c (s + 1) and yb = Geom.Coords.y c (s + 1) in
+        let ia, ib = range (min xa xb) (max xa xb) i0 i1 and ja, jb = range (min ya yb) (max ya yb) j0 j1 in
+        for j = ja to jb do
+          for i = ia to ib do
+            let key = ((j - j0) * width) + (i - i0) in
+            match Hashtbl.find_opt cells key with
+            | Some l -> l := (k, s) :: !l
+            | None -> Hashtbl.add cells key (ref [ (k, s) ])
+          done
+        done
+      done)
+    lines;
+  let keys = List.sort compare (Hashtbl.fold (fun key _ acc -> key :: acc) cells []) in
+  List.filter_map
+    (fun key ->
+      let i = i0 + (key mod width) and j = j0 + (key / width) in
+      let r = { Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
+      let b = Geom.Builder.create () in
+      (* Segments in order (line, then segment): clip each run of consecutive ones. *)
+      let run k first last = Clip.line r (Geom.Coords.sub lines.(k) ~pos:first ~len:(last - first + 2)) b in
+      let rec go k first last = function
+        | (k', s) :: rest when k' = k && s = last + 1 -> go k first s rest
+        | (k', s) :: rest ->
+            run k first last;
+            go k' s s rest
+        | [] -> run k first last
+      in
+      (match List.rev !(Hashtbl.find cells key) with (k, s) :: rest -> go k s s rest | [] -> ());
+      if Geom.Builder.num_parts b > 0 then Some (Geom.Builder.multi_line b) else None)
+    keys
+
 (* The pieces of a shape on the grid of [cell] units, or [None] when it lies in one cell. *)
 let shatter ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape) : shape list option =
   let x0, y0, x1, y1 = bounds xs ys in
@@ -398,28 +462,26 @@ let shatter ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape) : sh
             Geom.Coords.of_arrays (Array.init (n + 1) (fun i -> xs.(a + (i mod n)))) (Array.init (n + 1) (fun i -> ys.(a + (i mod n)))))
       else []
     in
-    let pieces = ref [] in
-    for j = j0 to j1 do
-      for i = i0 to i1 do
-        let r = { Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
-        let b = Geom.Builder.create () in
-        if closed && not outline_only then begin
+    if closed && not outline_only then begin
+      let pieces = ref [] in
+      for j = j0 to j1 do
+        for i = i0 to i1 do
+          let r = { Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
+          let b = Geom.Builder.create () in
           for p = 0 to Geom.Multi_polygon.num_polygons mp - 1 do
             ignore (Clip.polygon r (Geom.Multi_polygon.polygon mp p) b : bool)
           done;
           if Geom.Builder.num_polygons b > 0 then pieces := of_multi_polygon (Geom.Builder.multi_polygon b) :: !pieces
-        end
-        else begin
-          if closed then List.iter (fun ring -> Clip.line r ring b) closed_rings
-          else
-            for k = 0 to Array.length parts - 2 do
-              Clip.line r (Geom.Coords.sub c ~pos:parts.(k) ~len:(parts.(k + 1) - parts.(k))) b
-            done;
-          if Geom.Builder.num_parts b > 0 then pieces := of_multi_line (Geom.Builder.multi_line b) :: !pieces
-        end
-      done
-    done;
-    Some (List.rev !pieces)
+        done
+      done;
+      Some (List.rev !pieces)
+    end
+    else
+      let lines =
+        if closed then closed_rings
+        else List.init (Array.length parts - 1) (fun k -> Geom.Coords.sub c ~pos:parts.(k) ~len:(parts.(k + 1) - parts.(k)))
+      in
+      Some (List.map of_multi_line (clip_lines ~cell lines))
   end
 
 let transform tier ~cls ((closed, _, _, _, _) as shape : shape) =
@@ -538,16 +600,26 @@ let transformed tier q =
 
 let build ?lines db tables ~index tier =
   let raw = Printf.sprintf "render/tier%d-pieces" index and path = Printf.sprintf "render/tier%d" index in
+  (* The row function goes into each source of the union, not after it: a chain of
+     filters and row functions over a scan runs on all domains, but one over a union
+     ran on a single one (France: the tier pieces took most of the render time on one
+     core). Same rows, in the same order. *)
   Db.materialize db raw
-    (classified ?lines ~tier tables
-    |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
-    |> transformed tier);
+    (Q.union
+       (List.map
+          (fun source ->
+            source
+            |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
+            |> transformed tier)
+          (sources ?lines ~tier tables)));
   let pieces = Q.scan (Db.table db raw) in
   (* The stored pieces, by name. *)
   let b_col name = col ~ty:Type.bool name and l_col name = col ~ty:ints name and i_col name = col ~ty:Type.int name in
   let int name r = Option.value ~default:0 (Row.get_opt r (col ~ty:Type.int name)) in
   let totals = ref None in
+  (* Lengths taken in the scan (on all domains), not by the aggregate. *)
   pieces
+  |> Q.select [ k_col; b_col "kept"; b_col "cut"; i_col "vertices_in"; E.list_length (l_col "lons") |> as_ "n" ]
   |> Q.group_by []
        [
          Agg.sum E.(to_int (k_col = int 0)) |> as_ "input";
@@ -555,16 +627,20 @@ let build ?lines db tables ~index tier =
          Agg.sum E.(to_int ((b_col "cut") && k_col = int 0)) |> as_ "shattered";
          Agg.sum (E.to_int (b_col "kept")) |> as_ "rows";
          Agg.sum (i_col "vertices_in") |> as_ "vertices_in";
-         Agg.sum (E.list_length (l_col "lons")) |> as_ "vertices_out";
+         Agg.sum (i_col "n") |> as_ "vertices_out";
        ]
   |> Q.iter_rows (fun r ->
       totals :=
         Some (int "input" r, int "dropped" r, int "shattered" r, int "rows" r, int "vertices_in" r, int "vertices_out" r));
   let input, dropped, shattered, rows, vertices_in, vertices_out = Option.get !totals in
   let class_vertices = Array.make Style.count 0 in
+  (* The lengths are taken before grouping: the group by sorts its input by class, and
+     sorting the whole geometry with it took France's last tier a quarter of an hour on
+     one domain. *)
   pieces
   |> Q.filter (b_col "kept")
-  |> Q.group_by [ cls_col ] [ Agg.sum (E.list_length (l_col "lons")) |> as_ "v" ]
+  |> Q.select [ cls_col; E.list_length (l_col "lons") |> as_ "n" ]
+  |> Q.group_by [ cls_col ] [ Agg.sum (i_col "n") |> as_ "v" ]
   |> Q.iter_rows (fun r -> class_vertices.(Row.get r cls_col) <- int "v" r);
   Db.materialize db path
     (pieces

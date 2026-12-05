@@ -235,6 +235,14 @@ let drop_opt =
     & info [ "drop-intermediate" ]
         ~doc:"Drop the intermediate tables afterwards (they only feed later stages).")
 
+let resume_opt =
+  Arg.(
+    value & flag
+    & info [ "resume" ]
+        ~doc:
+          "Keep the tables of the stages already in the database (from a run that stopped) \
+           instead of computing them again.")
+
 (* ---- routing-graph ---- *)
 
 let routing_graph dir out explain drop =
@@ -295,7 +303,7 @@ let routing_graph_cmd =
 
 (* ---- assemble ---- *)
 
-let assemble dir explain row_group_size pbf drop =
+let assemble dir explain row_group_size pbf drop resume =
   guard (fun () ->
       let open Osm_geometry in
       let db = Db.open_ dir in
@@ -332,7 +340,16 @@ let assemble dir explain row_group_size pbf drop =
         t
       in
       Printf.printf "assembling the geometry of %s\n" dir;
-      let r = Assemble.run ~stage ?extract (Assemble.in_db ?row_group_size db) base in
+      (* --resume: the stages whose table is in the database (materialised whole: a
+         table appears only once written) are not run again. *)
+      let store ~path def q =
+        if resume && Db.mem db path then begin
+          Printf.printf "  %-11s kept (--resume)\n%!" path;
+          Db.table db path ~def
+        end
+        else Assemble.in_db ?row_group_size db ~path def q
+      in
+      let r = Assemble.run ~stage ?extract store base in
       Printf.printf "  total       %6.2f s CPU\n" !total;
       let count q = List.length (Q.to_rows q) in
       let count_true t c = count (Q.scan t |> Q.filter c) in
@@ -354,14 +371,14 @@ let assemble dir explain row_group_size pbf drop =
           let module S = Feature_tables.Sea_assembly in
           let get e = Row.get row e in
           Printf.printf
-            "sea: %d pieces (grid), %d polygons before the split; %d chains (%d closed, %d rings \
-             inside, %d outside), %d border crossings, %d dangling ends, %d walk rings, %d \
-             islands, %d lakes, background %s; diagnostics [%s]\n"
-            (Table.length r.sea)
-            (List.length (get S.polygons) - 1)
-            (get S.chains) (get S.closed_chains) (get S.inner_rings) (get S.outside_chains)
-            (get S.crossings) (get S.dangling) (get S.walk_rings) (get S.islands) (get S.lakes)
-            (get S.background) (get S.diagnostics);
+            "sea: %d pieces (grid step %d); %d coastline ways, %d chains (%d closed, %d outside), %d \
+             dangling ends; %d cells with coastline (%d crossed), %d water cells filled; %d pieces in \
+             cells, %d crossings, %d walk rings, %d rings inside cells (%d islands, %d lakes), \
+             background %s; diagnostics [%s]\n"
+            (Table.length r.sea) (get S.cell) (get S.ways) (get S.chains) (get S.closed_chains)
+            (get S.outside_chains) (get S.dangling) (get S.cells) (get S.crossed_cells) (get S.filled)
+            (get S.pieces) (get S.crossings) (get S.walk_rings) (get S.inner_rings) (get S.islands)
+            (get S.lakes) (get S.background) (get S.diagnostics);
           List.iter (Printf.printf "  %s\n") (get S.messages));
       if explain then
         List.iter
@@ -411,7 +428,7 @@ let assemble_cmd =
           geometry/).")
     Term.(
       const (fun () -> assemble)
-      $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf $ drop_opt)
+      $ engine_options $ db_arg ~pos:0 $ explain $ row_group_size $ pbf $ drop_opt $ resume_opt)
 
 (* ---- render-pack ---- *)
 

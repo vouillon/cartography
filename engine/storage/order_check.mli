@@ -12,6 +12,10 @@ type t
 val create :
   table:string -> names:string array -> sorted_by:int list -> unique:int list list -> t
 
+val checked_in_order : sorted_by:int list -> int list -> bool
+(** The key is made of columns of a prefix of the sort order: it is checked between
+    neighbouring rows, without keeping keys in memory. *)
+
 val add : t -> Column.any array -> unit
 (** The next rows.
     @raise Storage_error.Error naming the table, the columns and the offending rows. *)

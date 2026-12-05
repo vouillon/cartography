@@ -234,7 +234,7 @@ let plan store (cam : Camera.t) (m : Map_manifest.t) (routing : Routing.t option
             |> List.sort_uniq compare
             |> List.map (fun ch ->
                 let off, len = Route_pack.chunk_range cm ch in
-                { key = c.keys.(ch); offset = float off; length = len }))
+                { key = c.keys.(ch); offset = off; length = len }))
     | None -> []
   in
   let all = map_items @ routing_items in

@@ -15,7 +15,7 @@
 
     Feature tables: {!Points}, {!Lines}, {!Polygons}, {!Coastlines}, {!Sea}. Intermediate
     stages, kept for inspection and validation: {!Way_shapes}, {!Ways}, {!Relations},
-    {!Absorbed}, {!Areas}, {!Sea_assembly}. *)
+    {!Absorbed}, {!Areas}, {!Sea_cells}, {!Sea_assembly}. *)
 
 open Engine
 
@@ -216,16 +216,74 @@ module Sea : POLYGONS
 (** The water inside the extract's rectangle, built from {!Coastlines} (see {!Sea_assembly}
     and {!Spatial_geom.Coastline}), cut on a grid: one row per grid cell holding water,
     with the layout of {!Polygons} so that it is drawn and indexed like any polygon
-    table. [osm_type] is ["sea"], [osm_id] a synthetic id (1, 2, ... in the order of
-    the cells: by row from the south, then from the west), the tags are
+    table. [osm_type] is ["sea"], [osm_id] a synthetic id, a function of the cell
+    ([1 + (j - j0) * columns + (i - i0)] on the grid [i0..], [j0..] of
+    {!Spatial_geom.Coastline.grid}: increasing by row from the south, then from the
+    west; the id of a cell does not depend on the other cells), the tags are
     [natural=sea], [diagnostics] are the kinds reported by the assembly (the same on
     every row), [complete] is false when a coastline way has a missing node. Sorted by
     [hilbert], [osm_type], [osm_id]. Empty without coastline in the rectangle (or
     without rectangle). *)
 
+module Sea_cells : sig
+  (** The water of each grid cell that some coastline meets (sorted by [j], [i], unique),
+      before the cells without coastline are decided ({!Sea_assembly}): see the grid
+      assembly of {!Spatial_geom.Coastline}. *)
+
+  val path : string
+  val def : Table.def
+
+  val j : int E.t
+  val i : int E.t
+  (** The cell: [[i cell, (i + 1) cell] x [j cell, (j + 1) cell]], clipped to the
+      rectangle. *)
+
+  val crossed : bool E.t
+  (** A piece of coastline crosses the cell. Otherwise (its coastline only touches it,
+      or rings inside it) it is water or land around its rings like a cell without
+      coastline, decided by the fill. *)
+
+  val lons : int list E.t
+  val lats : int list E.t
+  val rings : int list E.t
+  val polygons : int list E.t
+  (** The water (as in {!Areas}); of a cell not crossed, with water around. *)
+
+  val land_lons : int list E.t
+  val land_lats : int list E.t
+  val land_rings : int list E.t
+  val land_polygons : int list E.t
+  (** Of a cell not crossed, the water with land around (lakes); empty otherwise. *)
+
+  val west : bool E.t
+  val east : bool E.t
+  val south : bool E.t
+  val north : bool E.t
+  (** Water along each side. *)
+
+  val pieces : int E.t
+  val crossings : int E.t
+  val walk_rings : int E.t
+  val inner_rings : int E.t
+  val islands : int E.t
+  val lakes : int E.t
+  (** {!Spatial_geom.Coastline.stats} of the cell. *)
+
+  val kinds : string list E.t
+  val messages : string list E.t
+  (** The cell's diagnostics (kind and line), of the variant with water around for a
+      cell not crossed. *)
+
+  val land_kinds : string list E.t
+  val land_messages : string list E.t
+  (** Of the variant with land around. *)
+
+  val table : Db.t -> Table.t
+end
+
 module Sea_assembly : sig
-  (** One row: the water of the extract's rectangle before the grid split, with what
-      the assembly found ({!Spatial_geom.Coastline.stats}). *)
+  (** One row: what the sea assembly found, and the runs of water cells without
+      coastline ({!Spatial_geom.Coastline.fill}). *)
 
   val path : string
   val def : Table.def
@@ -236,11 +294,8 @@ module Sea_assembly : sig
   val max_lat : int E.t
   (** The rectangle; null when none was given. *)
 
-  val lons : int list E.t
-  val lats : int list E.t
-  val rings : int list E.t
-  val polygons : int list E.t
-  (** As in {!Areas}: outer rings counter-clockwise, holes clockwise. *)
+  val cell : int E.t
+  (** The grid step. *)
 
   val complete : bool E.t
   (** Every coastline way has all its nodes. *)
@@ -249,19 +304,31 @@ module Sea_assembly : sig
   val chains : int E.t
   val closed_chains : int E.t
 
-  val inner_rings : int E.t
-  (** Closed chains inside the rectangle (islands and lakes). *)
-
   val outside_chains : int E.t
+  (** Chains with no vertex in the rectangle. *)
+
+  val dangling : int E.t
+  (** Chain ends strictly inside the rectangle, extended to its border. *)
+
+  val cells : int E.t
+  (** Cells some coastline meets ({!Sea_cells}). *)
+
+  val crossed_cells : int E.t
+
+  val filled : int E.t
+  (** Water cells decided by the fill: without coastline, or not crossed. *)
+
+  val inner_rings : int E.t
   val pieces : int E.t
   val crossings : int E.t
-  val dangling : int E.t
   val walk_rings : int E.t
   val islands : int E.t
   val lakes : int E.t
+  (** Sums over the cells with coastline (of the variant kept for cells not crossed). *)
 
   val background : string E.t
-  (** ["walk"] (coastlines cross the rectangle), ["sea"] or ["land"] (they do not). *)
+  (** ["walk"] (coastlines cross the rectangle's border), ["sea"] or ["land"] (they do
+      not: the status of the rectangle's lower left corner). *)
 
   val diagnostics : string E.t
   (** The kinds of {!Spatial_geom.Coastline.diagnostic} reported, sorted, separated by
@@ -269,7 +336,13 @@ module Sea_assembly : sig
       rectangle was given. *)
 
   val messages : string list E.t
-  (** One line per diagnostic (at most 1000). *)
+  (** One line per diagnostic (at most 1000): of the chain ends, then of the cells. *)
+
+  val run_j : int list E.t
+  val run_first : int list E.t
+  val run_last : int list E.t
+  (** The runs of water cells decided by the fill: row [j], cells [i] from [first] to
+      [last]. *)
 
   val table : Db.t -> Table.t
 end

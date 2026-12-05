@@ -789,7 +789,11 @@ module Q : sig
       duplicate is removed). The inputs must have the same column names and types in the
       same order (use {!select} to align them). The output columns are new: refer to them
       by name ([col "name"]), or by the descriptors of a declaration when every input was
-      bound to it ({!bind}). The planner knows no order or unique key of the result. *)
+      bound to it ({!bind}). The planner knows no order or unique key of the result,
+      except when a column is a constant in each input ([E.string "relation"]), the
+      constants increasing strictly from input to input: the result is then sorted by
+      that column, then by what every input is sorted by, and unique on it with a key
+      unique in every input. *)
 
   val bind : Table.def -> t -> t
   (** [bind def q]: the same rows, with the columns of the declaration [def] in its order;

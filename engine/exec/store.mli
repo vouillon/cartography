@@ -2,14 +2,22 @@
 
     Batches are kept in memory (compacted, as chunks) while the budget allows; when a
     reservation fails, the chunks held so far are written to a run in the query's
-    scratch space and their memory released. Reading gives back the same chunks in the
-    same order, wherever they are; strings keep their dictionaries (they are written as
-    codes, the dictionaries stay in memory). *)
+    scratch space and their memory released. Reading gives back the same rows in the
+    same order, wherever they are, in the chunks added, except that a chunk written to
+    disk is cut into pieces of about 1 MB at most (so that a reader holding one chunk of
+    each of many stores holds little); strings keep their dictionaries (they are written
+    as codes, the dictionaries stay in memory). *)
 
 type t
 
 val create : Scratch.t -> Type.any array -> t
 (** A store for rows of these column types. *)
+
+val of_table : Scratch.t -> Type.any array -> Table.t -> int list -> t
+(** [of_table scratch types table columns]: the chunks of a stored table (these columns,
+    of these types), read where they are, without a copy: for a join's right side that
+    is a plain scan. Nothing can be added; it counts as {!spilled} (its rows are not in
+    memory) and freeing it leaves the table alone. *)
 
 val add : t -> Batch.t -> unit
 val add_columns : t -> Column.any array -> unit

@@ -66,12 +66,15 @@ let create overlays routing ~profile =
       routing;
       profile;
       points = [| None; None |];
+      (* The texture grows with the routes (Overlay.set_points): the bound on a route's
+         points, all of the pack's shape points, is too large a texture for a country. *)
       route_layer =
         Overlay.layer overlays
           ~capacity:
-            (match Routing.cells routing with
-            | None -> Routing.polyline_capacity routing
-            | Some c -> c.manifest.c_points + (2 * c.manifest.c_max_edge_points) + 4);
+            (min 65_536
+               (match Routing.cells routing with
+               | None -> Routing.polyline_capacity routing
+               | Some c -> c.manifest.c_points + (2 * c.manifest.c_max_edge_points) + 4));
       marker_layer = Overlay.layer overlays ~capacity:6;
       markers;
       snap_ms = nan;

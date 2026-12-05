@@ -152,8 +152,10 @@ val read_cells_manifest : Container.source -> cells_manifest
 
 val chunk_count : cells_manifest -> int
 
-val chunk_range : cells_manifest -> int -> int * int
-(** [chunk_range m chunk]: byte offset and length of a chunk in the chunks file. *)
+val chunk_range : cells_manifest -> int -> float * int
+(** [chunk_range m chunk]: byte offset and length of a chunk in the chunks file. The
+    offset is a float: a country's chunks file passes 2 GiB (France: 4.4 GB), beyond the
+    32-bit ints of the browser build. *)
 
 val t_part : cells_manifest -> int -> int
 (** The T part of a group. *)

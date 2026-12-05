@@ -129,6 +129,57 @@ let test_chunk_format () =
   check "chunk through a sub-source" (same_chunk c (Map_chunk.read sub)) "differs";
   check "misaligned sub-source rejected" (raises (fun () -> Container.sub_source (src_of file) ~pos:100 ~len:10)) "accepted"
 
+(* Tiers.clip_lines against Clip.line on every line, cell after cell over the lines'
+   bounding box: random walks with long and short steps, axis-parallel steps, repeated
+   vertices and vertices on the grid lines. *)
+let test_clip_lines () =
+  let rnd = Random.State.make [| 17 |] in
+  let reference ~cell lines =
+    let fd a = if a >= 0 then a / cell else -((-a + cell - 1) / cell) in
+    let all = List.concat_map Geom.Coords.to_list lines in
+    let xs = List.map fst all and ys = List.map snd all in
+    let mn = List.fold_left min max_int and mx = List.fold_left max min_int in
+    let out = ref [] in
+    for j = fd (mn ys) to fd (mx ys) do
+      for i = fd (mn xs) to fd (mx xs) do
+        let r = { Spatial_geom.Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
+        let b = Geom.Builder.create () in
+        List.iter (fun c -> Spatial_geom.Clip.line r c b) lines;
+        if Geom.Builder.num_parts b > 0 then out := Geom.Builder.multi_line b :: !out
+      done
+    done;
+    List.rev !out
+  in
+  let pieces l = List.map Geom.Multi_line.to_lists l in
+  let bad = ref 0 and total = ref 0 in
+  for t = 1 to 3000 do
+    let cell = [| 7; 10; 100; 1000 |].(t mod 4) in
+    let line () =
+      let n = 1 + Random.State.int rnd 30 in
+      let x = ref (Random.State.int rnd (20 * cell) - (10 * cell)) and y = ref (Random.State.int rnd (20 * cell) - (10 * cell)) in
+      Geom.Coords.of_list
+        (List.init n (fun _ ->
+             (* Steps of up to a few cells (the bounding box stays small for the reference). *)
+             let step = [| 0; 3; cell / 2; cell; 4 * cell |].(Random.State.int rnd 5) in
+             (match Random.State.int rnd 6 with
+             | 0 -> x := !x + Random.State.int rnd (2 * step + 1) - step
+             | 1 -> y := !y + Random.State.int rnd (2 * step + 1) - step
+             | 2 -> x := (!x / cell) * cell (* on a grid line *)
+             | _ ->
+                 x := !x + Random.State.int rnd (2 * step + 1) - step;
+                 y := !y + Random.State.int rnd (2 * step + 1) - step);
+             (!x, !y)))
+    in
+    let lines = List.init (1 + Random.State.int rnd 4) (fun _ -> line ()) in
+    let got = pieces (Tiers.clip_lines ~cell lines) and want = pieces (reference ~cell lines) in
+    total := !total + List.length want;
+    if got <> want then incr bad
+  done;
+  check
+    (Printf.sprintf "clip_lines = Clip.line cell by cell (3000 random cases, %d cells with pieces)" !total)
+    (!bad = 0)
+    (Printf.sprintf "%d cases differ" !bad)
+
 let random_boxes rnd n ~spread ~size =
   Array.init n (fun _ ->
       let x = Random.State.float rnd spread and y = Random.State.float rnd spread in
@@ -1117,6 +1168,7 @@ let () =
   test_manifest ();
   test_policy ();
   test_layering ();
+  test_clip_lines ();
   Array.iteri
     (fun i pbf -> if i > 0 then if Sys.file_exists pbf then test_extract pbf else Printf.printf "SKIP %s: missing\n" pbf)
     Sys.argv;

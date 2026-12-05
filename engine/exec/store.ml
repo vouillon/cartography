@@ -31,13 +31,26 @@ type t = {
   mutable disk : disk option;
   mutable rows : int;
   mutable closed : bool;
+  source : (Table.t * int list) option;  (** A stored table's chunks, for {!of_table}. *)
 }
 
 let create scratch types =
-  { scratch; types; mem = []; mem_bytes = 0; disk = None; rows = 0; closed = false }
+  { scratch; types; mem = []; mem_bytes = 0; disk = None; rows = 0; closed = false; source = None }
+
+let of_table scratch types table columns =
+  {
+    scratch;
+    types;
+    mem = [];
+    mem_bytes = 0;
+    disk = None;
+    rows = Table.length table;
+    closed = true;
+    source = Some (table, columns);
+  }
 
 let length t = t.rows
-let spilled t = t.disk <> None
+let spilled t = t.disk <> None || t.source <> None
 
 let disk t =
   match t.disk with
@@ -63,13 +76,35 @@ let disk t =
       t.disk <- Some d;
       d
 
-let write_chunk t (cols : Column.any array) =
-  let d = disk t in
+(* Chunks written to disk hold about this many bytes at most. A reader holding one
+   chunk per store, such as the merge of a sort's runs or of a partitioned join's
+   outputs, holds that many bytes per run: with batches of 4,096 rows of long lists (the
+   member ways of France's multipolygons, 25 MB a batch) and 75 runs, the merge held
+   1.9 GB outside the budget. *)
+let disk_chunk_bytes = 1 lsl 20
+
+let write_piece d (cols : Column.any array) =
   let ws = Option.get d.writers in
   Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
   d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
   d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
+
+let write_chunk t (cols : Column.any array) =
+  let d = disk t in
+  let n = columns_length cols and bytes = columns_bytes cols in
+  if bytes <= disk_chunk_bytes || n <= 1 then write_piece d cols
+  else begin
+    (* Cut into pieces of equal rows, of about [disk_chunk_bytes] on average. *)
+    let pieces = min n ((bytes + disk_chunk_bytes - 1) / disk_chunk_bytes) in
+    let per = (n + pieces - 1) / pieces in
+    let pos = ref 0 in
+    while !pos < n do
+      let len = min per (n - !pos) in
+      write_piece d (Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len)) cols);
+      pos := !pos + len
+    done
+  end
 
 (* Moves the chunks held in memory to disk, freeing their reservation. *)
 let spill t =
@@ -120,11 +155,20 @@ let close t =
 
 let chunk_lengths t =
   close t;
-  let disk = match t.disk with None -> [] | Some d -> List.rev d.lengths in
-  Array.of_list (disk @ List.rev_map columns_length t.mem)
+  match t.source with
+  | Some (table, _) ->
+      let n = Table.chunk_count table in
+      Array.init n (fun i ->
+          (if i + 1 < n then Table.chunk_start table (i + 1) else Table.length table) - Table.chunk_start table i)
+  | None ->
+      let disk = match t.disk with None -> [] | Some d -> List.rev d.lengths in
+      Array.of_list (disk @ List.rev_map columns_length t.mem)
 
 let disk_chunks t = match t.disk with None -> 0 | Some d -> d.count
-let chunk_count t = disk_chunks t + List.length t.mem
+let chunk_count t =
+  match t.source with
+  | Some (table, _) -> Table.chunk_count table
+  | None -> disk_chunks t + List.length t.mem
 
 let no_dict = Dict.create ()
 
@@ -145,8 +189,11 @@ let chunks t =
   (disk, mem)
 
 let read t i =
-  let disk, mem = chunks t in
-  if i < disk then read_disk t (Option.get t.disk) i else mem.(i - disk)
+  match t.source with
+  | Some (table, columns) -> Table.read_chunk ~columns table i
+  | None ->
+      let disk, mem = chunks t in
+      if i < disk then read_disk t (Option.get t.disk) i else mem.(i - disk)
 
 let iter t f =
   let n = chunk_count t in

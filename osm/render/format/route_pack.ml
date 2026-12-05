@@ -293,7 +293,7 @@ let chunk_count m = Array.length m.c_offsets - 1
 
 let chunk_range m chunk =
   let b = m.c_offsets.(chunk) and e = m.c_offsets.(chunk + 1) in
-  (int_of_float b, int_of_float (e -. b))
+  (b, int_of_float (e -. b))
 
 let t_part m g = m.c_group_t_part.(g)
 

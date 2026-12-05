@@ -65,10 +65,17 @@ use alloc::vec::Vec;
 /// the lifetime of `&self`).
 pub(crate) struct Owned<T> {
     value: T,
-    _buf: Box<[u64]>,
+    /// None for bytes that live for the whole program ([`Owned::borrowed`]).
+    _buf: Option<Box<[u64]>>,
 }
 
 impl<T> Owned<T> {
+    /// Parses bytes that outlive the program (a file mapped and never unmapped,
+    /// in the native tools): no copy.
+    pub(crate) fn borrowed(bytes: &'static [u8], parse: impl FnOnce(&'static [u8]) -> Result<T, Error>) -> Result<Self, Error> {
+        Ok(Owned { value: parse(bytes)?, _buf: None })
+    }
+
     /// Parses `len` bytes of `buf` with `parse`.
     pub(crate) fn new(buf: Box<[u64]>, len: usize, parse: impl FnOnce(&'static [u8]) -> Result<T, Error>) -> Result<Self, Error> {
         if len > buf.len() * 8 {
@@ -81,7 +88,7 @@ impl<T> Owned<T> {
         // `'static` lifetime never escapes: `value` is only reachable
         // through `&self`/`&mut self` borrows of this struct.
         let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
-        Ok(Owned { value: parse(bytes)?, _buf: buf })
+        Ok(Owned { value: parse(bytes)?, _buf: Some(buf) })
     }
 }
 

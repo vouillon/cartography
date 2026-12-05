@@ -32,24 +32,16 @@ let cch_binary given =
 
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
-(* Temporary files (the graph, one topology at a time) go to Filename.get_temp_dir_name:
-   $TMPDIR, else /tmp. *)
-let run_cch binary graph ~open_ =
-  let tmp ext = Filename.temp_file "osmq-routing-pack" ext in
-  let g = tmp ".graph" and c = tmp ".cch" in
-  Fun.protect
-    ~finally:(fun () -> List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) [ g; c ])
-    (fun () ->
-      Out_channel.with_open_bin g (fun oc -> Out_channel.output_string oc graph);
-      let cmd = Filename.quote_command binary [ "build"; g; c; "--open"; String.concat "," open_ ] in
-      Printf.printf "running %s\n%!" cmd;
-      (match Unix.system cmd with
-      | Unix.WEXITED 0 -> ()
-      | _ ->
-          failwith
-            (Printf.sprintf
-               "%s failed (build it with: cd routing-rs && cargo build --offline --release; or pass --cch)" cmd));
-      read_file c)
+(* [cch build GRAPH OUT --open P,..]: one topology. *)
+let run_cch binary ~graph ~open_ out =
+  let cmd = Filename.quote_command binary [ "build"; graph; out; "--open"; String.concat "," open_ ] in
+  Printf.printf "running %s\n%!" cmd;
+  match Unix.system cmd with
+  | Unix.WEXITED 0 -> ()
+  | _ ->
+      failwith
+        (Printf.sprintf "%s failed (build it with: cd routing-rs && cargo build --offline --release; or pass --cch)"
+           cmd)
 
 let frame_of db map =
   match map with
@@ -77,34 +69,37 @@ let run_cells binary pack ~kib =
   | Unix.WEXITED 0 -> ()
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
-let routing_pack dir out map cch cells groups =
+let routing_pack dir out map cch cells groups reuse =
   guard (fun () ->
       let open Osm_routing in
       let db = Db.open_ dir in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
-      (* Materialised tables are reused when their plans and inputs did not change. *)
-      let r = Extract.run (Extract.in_db db) (Extract.base_of_db db) in
-      let frame = frame_of db map in
-      let pack, s =
-        Routing_pack.build ~frame ~groups ~cch:(run_cch (cch_binary cch)) ~vertices:r.vertices ~edges:r.edges
+      let vertices, edges =
+        if reuse then (Route_tables.Vertices.table db, Route_tables.Edges.table db)
+        else
+          let r = Extract.run (Extract.in_db db) (Extract.base_of_db db) in
+          (r.vertices, r.edges)
       in
-      let bytes = Route_pack.to_bytes pack in
-      Out_channel.with_open_bin out (fun oc -> Out_channel.output_bytes oc bytes);
-      Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out (Bytes.length bytes)
+      let frame = frame_of db map in
+      let s, sizes =
+        Routing_pack.write ~frame ~groups ~cch:(run_cch (cch_binary cch)) ~vertices ~edges ~tmp:(out ^ ".tmp") out
+      in
+      Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out sizes.file_bytes
         (Sys.time () -. c0)
         (Unix.gettimeofday () -. t0);
-      Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes s.graph.arcs (String.length pack.graph);
-      Array.iteri
+      Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes s.graph.arcs sizes.graph_bytes;
+      let profiles = List.map (fun (p : Profile.t) -> p.name) Profile.all in
+      let groups = Route_pack.parse_groups groups (Array.of_list profiles) in
+      List.iteri
         (fun g c ->
-          let names =
-            List.filteri (fun k _ -> pack.groups.(k) = g) (Array.to_list pack.profiles @ [ "length" ])
-          in
-          Printf.printf "  group %d (%s): topology %d bytes\n" g (String.concat "," names) (String.length c))
-        pack.cchs;
+          let names = List.filteri (fun k _ -> groups.(k) = g) (profiles @ [ "length" ]) in
+          Printf.printf "  group %d (%s): topology %d bytes\n" g (String.concat "," names) c)
+        sizes.cch_bytes;
       List.iter (fun (p, k) -> Printf.printf "  %-8s %d arcs open\n" p k) s.graph.open_arcs;
       Printf.printf "  %d edges, %d shape points, %d segments to snap to\n" s.edges s.shape_points s.segments;
       Printf.printf "  frame origin %.0f %.0f (%s)\n" frame.origin_x frame.origin_y
         (match map with Some f -> "from " ^ f | None -> "computed from the geometry tables");
+      Gc.full_major ();
       Option.iter (fun kib -> run_cells (cch_binary cch) out ~kib) cells)
 
 let routing_pack_cmd =
@@ -154,14 +149,22 @@ let routing_pack_cmd =
              $(b,car;bicycle;foot,length) gives one topology per profile, \
              $(b,car,bicycle,foot,length) a single one.")
   in
+  let reuse =
+    Arg.(
+      value & flag
+      & info [ "reuse" ]
+          ~doc:
+            "Take routing/vertices and routing/edges as they are in the database (from \
+             $(b,routing-graph)) instead of extracting the graph again.")
+  in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
          "Build the routing pack of the browser client (format 3, M7/M8): graph, one CCH \
           topology per profile group, edge shapes in the map's frame, snapping segments, in one \
-          file. Extracts the routing graph first if needed. The graph and each topology pass \
-          through temporary files in the directory named by $(b,TMPDIR) (default /tmp): set it to a disk directory for a \
-          large extract (the graph of Ile-de-France is about 100 MB).")
-    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch $ cells $ groups)
+          file. Extracts the routing graph first (unless $(b,--reuse)). The graph and each \
+          topology pass through temporary files next to the output (FILE.routing.tmp.*); \
+          the pack is written as it is built (streamed).")
+    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch $ cells $ groups $ reuse)
 
 let cmds = [ routing_pack_cmd ]

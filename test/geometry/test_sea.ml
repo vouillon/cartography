@@ -116,14 +116,12 @@ let print_assembly name (r : Assemble.result) =
   let row = assembly_row r.sea_assembly in
   let g e = Row.get row e in
   Printf.printf
-    "%s: %d coastline ways, %d chains (%d closed, %d rings inside, %d outside), %d pieces, %d \
-     border crossings, %d dangling ends, %d walk rings, %d islands, %d lakes, background %s, %d \
-     sea polygons before the split, %d pieces after; diagnostics [%s]\n"
-    name (g SA.ways) (g SA.chains) (g SA.closed_chains) (g SA.inner_rings) (g SA.outside_chains)
-    (g SA.pieces) (g SA.crossings) (g SA.dangling) (g SA.walk_rings) (g SA.islands) (g SA.lakes)
-    (g SA.background)
-    (List.length (g SA.polygons) - 1)
-    (Table.length r.sea) (g SA.diagnostics);
+    "%s: %d coastline ways, %d chains (%d closed, %d outside), %d dangling ends, %d cells with \
+     coastline (%d crossed), %d filled; %d pieces in cells, %d crossings, %d walk rings, %d rings \
+     (%d islands, %d lakes), background %s, %d sea pieces; diagnostics [%s]\n"
+    name (g SA.ways) (g SA.chains) (g SA.closed_chains) (g SA.outside_chains) (g SA.dangling) (g SA.cells)
+    (g SA.crossed_cells) (g SA.filled) (g SA.pieces) (g SA.crossings) (g SA.walk_rings) (g SA.inner_rings)
+    (g SA.islands) (g SA.lakes) (g SA.background) (Table.length r.sea) (g SA.diagnostics);
   List.iter (Printf.printf "  %s\n") (g SA.messages);
   row
 
@@ -154,28 +152,52 @@ let with_coastline name pbf oracle =
     (deg rect.xmin) (deg rect.ymin) (deg rect.xmax) (deg rect.ymax);
   let row = print_assembly name r in
   let g e = Row.get row e in
-  (* Areas. *)
-  let sea = Shapes.multi_polygon (g SA.lons) (g SA.lats) (g SA.rings) (g SA.polygons) in
+  (* The engine's pieces are those of the in-memory grid assembly, exactly; grid sea +
+     grid land (the same on the reversed ways) = rectangle exactly; the global assembly
+     ({!Coastline.sea}) has the same area up to the rounding of cut points. *)
   let ways = coastline_ways r.coastlines in
   let t0 = Sys.time () in
-  let land_r = CL.sea rect (Array.map reverse ways) in
-  Printf.printf "  land (reversed ways): %.3f s CPU, diagnostics [%s]\n" (Sys.time () -. t0)
-    (String.concat "," (List.sort_uniq compare (List.map CL.kind land_r.diagnostics)));
+  let grid = CL.sea_grid rect ~cell:Coast.default_cell ways in
+  let land_g = CL.sea_grid rect ~cell:Coast.default_cell (Array.map reverse ways) in
+  let global = CL.sea rect ways in
+  Printf.printf "  in memory: grid sea and land, global sea: %.3f s CPU; land diagnostics [%s]\n" (Sys.time () -. t0)
+    (String.concat "," (List.sort_uniq compare (List.map CL.kind land_g.gdiagnostics)));
+  let gr = CL.grid rect ~cell:Coast.default_cell in
+  let columns = gr.i1 - gr.i0 + 1 in
+  let engine = ref [] in
+  Q.scan r.sea
+  |> Q.iter_rows (fun row ->
+      let id = Row.get row Sea.osm_id - 1 in
+      let key = (gr.i0 + (id mod columns), gr.j0 + (id / columns)) in
+      let mp = Shapes.multi_polygon (Row.get row Sea.lons) (Row.get row Sea.lats) (Row.get row Sea.rings) (Row.get row Sea.polygons) in
+      engine := (key, mp) :: !engine);
+  let engine = List.sort (fun ((i, j), _) ((i', j'), _) -> compare (j, i) (j', i')) !engine in
+  let same ((k : int * int), (a : Geom.Multi_polygon.t)) (k', (b : Geom.Multi_polygon.t)) =
+    k = k' && Geom.Coords.to_arrays a.coords = Geom.Coords.to_arrays b.coords && a.rings = b.rings && a.polygons = b.polygons
+  in
+  check (name ^ ": pieces = in-memory grid assembly (exact)")
+    (List.length engine = List.length grid.cells_water && List.for_all2 same engine grid.cells_water)
+    (Printf.sprintf "%d pieces against %d" (List.length engine) (List.length grid.cells_water));
+  check (name ^ ": diagnostics = in-memory grid assembly")
+    (g SA.diagnostics = String.concat "," (List.sort_uniq compare (List.map CL.kind grid.gdiagnostics)))
+    (g SA.diagnostics);
+  let area_of l = List.fold_left (fun s (_, mp) -> s + CL.area2 mp) 0 l in
   let rect2 = 2 * (rect.xmax - rect.xmin) * (rect.ymax - rect.ymin) in
-  let s2 = CL.area2 sea and l2 = CL.area2 land_r.sea in
-  check (name ^ ": sea + land = rectangle (doubled areas)") (s2 + l2 = rect2)
+  let s2 = area_of grid.cells_water and l2 = area_of land_g.cells_water in
+  check (name ^ ": grid sea + grid land = rectangle (doubled areas)") (s2 + l2 = rect2)
     (Printf.sprintf "%d + %d <> %d" s2 l2 rect2);
   let ps = pieces r.sea in
   let p2 = List.fold_left (fun s p -> s + CL.area2 p.mp) 0 ps in
   let vertices = List.fold_left (fun s p -> s + Geom.Coords.length p.mp.coords) 0 ps in
-  Printf.printf "  areas: rectangle %.3f km2, sea %.3f km2, land %.3f km2; pieces: %d, %d vertices, area2 %d vs %d (difference %d)\n"
+  let global2 = CL.area2 global.sea in
+  Printf.printf "  areas: rectangle %.3f km2, sea %.3f km2, land %.3f km2; pieces: %d, %d vertices, area2 %d vs global %d (difference %d)\n"
     (Measure.polygon_area_m2
        (Geom.Polygon.of_lists [ [ (rect.xmin, rect.ymin); (rect.xmax, rect.ymin); (rect.xmax, rect.ymax); (rect.xmin, rect.ymax) ] ])
     /. 1e6)
-    (Measure.multi_polygon_area_m2 sea /. 1e6)
-    (Measure.multi_polygon_area_m2 land_r.sea /. 1e6)
-    (List.length ps) vertices p2 s2 (p2 - s2);
-  check (name ^ ": pieces keep the area") (abs (p2 - s2) <= 2 * Coast.default_cell * vertices) "too far";
+    (List.fold_left (fun s p -> s +. Measure.multi_polygon_area_m2 p.mp) 0. ps /. 1e6)
+    (List.fold_left (fun s (_, mp) -> s +. Measure.multi_polygon_area_m2 mp) 0. land_g.cells_water /. 1e6)
+    (List.length ps) vertices p2 global2 (p2 - global2);
+  check (name ^ ": pieces keep the global area") (abs (p2 - global2) <= 2 * Coast.default_cell * vertices) "too far";
   (* The pieces triangulate (as the render build does): triangle area = piece area. *)
   let bad =
     List.filter

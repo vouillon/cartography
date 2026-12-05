@@ -156,10 +156,18 @@ let ring_self_intersects ?budget c =
   if n < 3 then Some false
   else begin
     let budget = match budget with Some b -> b | None -> (64 * n) + 1024 in
-    let vx i = C.x c (Geom.Ints.get idx (i mod n)) and vy i = C.y c (Geom.Ints.get idx (i mod n)) in
+    (* The distinct vertices, twice over (so that [vx (e + 2)] needs no modulo), and each
+       edge's x extent: computed once (read through the coordinates' accessors, with a
+       polymorphic [min], in the sort and the sweep, they were at the top of the profile
+       of the areas' assembly). *)
+    let xs = Array.init (2 * n) (fun i -> C.x c (Geom.Ints.get idx (i mod n)))
+    and ys = Array.init (2 * n) (fun i -> C.y c (Geom.Ints.get idx (i mod n))) in
+    let vx i = Array.unsafe_get xs i and vy i = Array.unsafe_get ys i in
     (* Edge e goes from vertex e to vertex e+1. *)
     let order = Array.init n Fun.id in
-    let exmin e = min (vx e) (vx (e + 1)) and exmax e = max (vx e) (vx (e + 1)) in
+    let exmins = Array.init n (fun e -> Int.min (vx e) (vx (e + 1)))
+    and exmaxs = Array.init n (fun e -> Int.max (vx e) (vx (e + 1))) in
+    let exmin e = Array.unsafe_get exmins e and exmax e = Array.unsafe_get exmaxs e in
     Array.sort (fun a b -> Int.compare (exmin a) (exmin b)) order;
     let work = ref 0 and found = ref false and gave_up = ref false in
     (* Adjacent edges e and e+1 overlap iff they are collinear and turn back. *)

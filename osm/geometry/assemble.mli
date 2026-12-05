@@ -15,8 +15,8 @@
       are emitted (a polygon and a significant tag): not emitted on their own;
     + [polygons], [lines], [coastlines], [points]: the feature tables, with bounding box
       and Hilbert key, sorted by it;
-    + [sea_assembly], [sea]: the water inside the extract's rectangle, from the
-      coastlines ({!Coast}), cut on a grid.
+    + [sea_cells], [sea_assembly], [sea]: the water inside the extract's rectangle,
+      from the coastlines, cell by cell of a grid ({!Coast}).
 
     Rules: see {!Rules}. Members of relations that are relations (super-relations) or
     nodes are ignored. *)
@@ -56,12 +56,6 @@ val polygons : areas:Table.t -> ways:Table.t -> relations:Table.t -> absorbed:Ta
 val lines : ways:Table.t -> absorbed:Table.t -> Q.t
 val coastlines : ways:Table.t -> Q.t
 
-val sea_assembly : ?extract:Spatial_geom.Clip.rect -> coastlines:Table.t -> unit -> Q.t
-(** {!Coast.assembly}. *)
-
-val sea : ?cell:int -> assembly:Table.t -> unit -> Q.t
-(** {!Coast.pieces}: reads the assembly table when called. *)
-
 val points : base -> Q.t
 
 val area_relations : base -> Q.t
@@ -82,6 +76,7 @@ type result = {
   polygons : Table.t;
   lines : Table.t;
   coastlines : Table.t;
+  sea_cells : Table.t;
   sea_assembly : Table.t;
   sea : Table.t;
   points : Table.t;
@@ -100,7 +95,7 @@ val run :
     step of the sea pieces (default {!Coast.default_cell}). *)
 
 val intermediate_paths : string list
-(** The tables of {!run} that only feed later stages, the largest ones: [way_shapes],
-    [ways] and [areas] (what [osmq assemble --drop-intermediate] drops afterwards). The
-    feature tables (points, lines, polygons, coastlines, sea), [relations], [absorbed] and
+(** The tables of {!run} that only feed later stages: [way_shapes], [ways], [areas] and
+    [sea_cells] (what [osmq assemble --drop-intermediate] drops afterwards). The feature
+    tables (points, lines, polygons, coastlines, sea), [relations], [absorbed] and
     [sea_assembly] (its diagnostics) are kept. *)

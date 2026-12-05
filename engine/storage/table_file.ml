@@ -22,7 +22,7 @@ let new_builders ?capacity dict columns =
     (fun (_, Type.Any ty) -> Column.Builder.Any (Column.Builder.create ?capacity ~dict ty))
     columns
 
-let create ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_group_size =
+let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_group_size =
   if row_group_size < 1 then invalid_arg "Table_file.create: row_group_size";
   let columns = Array.of_list columns in
   let opened = ref [] in
@@ -44,7 +44,7 @@ let create ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_group_size =
     dict;
     columns;
     sorted_by;
-    unique;
+    unique = unique @ trusted_unique;
     row_group_size;
     files;
     builders = new_builders dict columns;

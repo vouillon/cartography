@@ -157,7 +157,9 @@ type result = {
   diagnostics : diagnostic list;  (** In order of discovery. *)
 }
 
-val sea : Clip.rect -> way array -> result
+val sea : ?background:bool -> Clip.rect -> way array -> result
+(** [~background]: when no piece crosses the rectangle, water ([true]) or land around
+    the rings, instead of deciding it from the coastline (see "No crossing"). *)
 
 val split : cell:int -> Geom.Multi_polygon.t -> ((int * int) * Geom.Multi_polygon.t) list
 (** [split ~cell mp]: the pieces of [mp] in the cells of the grid of step [cell] units
@@ -167,3 +169,198 @@ val split : cell:int -> Geom.Multi_polygon.t -> ((int * int) * Geom.Multi_polygo
 
 val area2 : Geom.Multi_polygon.t -> int
 (** Twice the area ({!Predicates.polygon_area2} summed). *)
+
+(** {1 Grid assembly}
+
+    {!sea} holds every coastline of the rectangle at once (and {!split} the whole
+    result): its memory grows with the coastline. The grid assembly computes the same
+    water cell by cell of the grid of {!split}, so that only the coastline of one cell
+    is held at a time (osmcoastline works the same way over the planet):
+
+    + {b Chain ends} ({!summary}, {!ends}): the ways are stitched by their end nodes
+      only (as in {!sea}, from one {!summary} per way: its end vertices, not its
+      geometry), which gives the chain ends strictly inside the rectangle: the dangling
+      ends.
+    + {b Extensions} ({!blocked}, {!extend}): each dangling end is extended to the
+      rectangle's border exactly as {!sea} does (same sides, same order, same tests
+      against the coastline segments and the earlier extensions). The test against the
+      coastline runs way by way ({!blocked}); the choice ({!extend}) on the few ends.
+      The extensions become two-vertex ways ({!extension_way}).
+    + {b Fragments} ({!fragments}): each way (extensions included) is cut into the
+      runs of its consecutive segments meeting a cell (closed rectangles: a segment on
+      a grid line belongs to both cells). A run keeps the way's node id at a way end
+      and gets a node id of its own at a cut (outside the cell, so never dangling, and
+      never stitched). Fragments are named after their way and first vertex, so they
+      sort like their ways.
+    + {b Cells} ({!cell_sea}): {!sea} on the cell's rectangle (the grid cell clipped
+      to the extract's rectangle) with the cell's fragments. Pieces enter and leave
+      at the cell's border; cut points are those of {!Clip}, the same in the two cells
+      sharing a side. The water status along each side is kept. A cell that no piece
+      crosses (its coastline only touches it, or rings inside it) is decided like a
+      cell without coastline, from its neighbours (its own coastline, cut out of
+      context, cannot tell): both variants are kept, water and land around its
+      rings.
+    + {b Cells without coastline} ({!fill}): a cell meeting no fragment is all water
+      or all land, like the sides it shares with its neighbours (no coastline meets
+      them). Within a row, a run of such cells takes the status of the east side of the
+      cell with coastline before it (of the west side of the first one for the run at
+      the start of the row); a row without crossed cell the status of the nearest row
+      with coastline below it (above it otherwise), at the line between them. Without
+      any cell with coastline, the side of the coastline segment nearest to the
+      rectangle's lower left corner ([fallback]; land without coastline).
+
+    Differences with {!sea} then {!split}: cut points are rounded at each cell
+    border rather than once on the global result (adjacent cells still share them);
+    a ring inside a cell is decided by that cell's coastline only; data errors
+    (branching nodes, crossings, wrong directions) are dealt with cell by cell, so
+    their effect stays in the cells where they are. On consistent data the water is
+    the same up to the rounding of cut points. Memory: the global steps hold a few
+    integers per way and per dangling end; the cells, one cell's coastline at a
+    time; {!fill}, three booleans per cell with coastline. *)
+
+type grid = { rect : Clip.rect; cell : int; i0 : int; j0 : int; i1 : int; j1 : int }
+(** The cells of step [cell] (as in {!split}) meeting the rectangle with a positive
+    area: [i0..i1] x [j0..j1], inclusive. *)
+
+val grid : Clip.rect -> cell:int -> grid
+(** @raise Invalid_argument if [cell <= 0]. *)
+
+val cell_rect : grid -> int -> int -> Clip.rect
+(** The cell [(i, j)] clipped to the rectangle. *)
+
+val fragments : grid -> way -> ((int * int) * way) list
+(** The runs of the way in the cells [(i, j)] its segments meet, in [(j, i)] order then
+    by position along the way. A way with fewer than 2 vertices gives none.
+    @raise Invalid_argument for a way of more than [2{^20}] vertices. *)
+
+val way_of_fragment : int -> int
+(** The way id of a fragment id. *)
+
+type summary = {
+  sid : int;
+  sfirst : int;
+  slast : int;
+  vertices : int;
+  fx : int;  (** First vertex (0 without vertex). *)
+  fy : int;
+  lx : int;  (** Last vertex. *)
+  ly : int;
+  any_inside : bool;  (** A vertex in the closed rectangle. *)
+  any_outside : bool;
+  near_d : float;
+      (** Squared distance from the rectangle's lower left corner to the way's nearest
+          segment ([infinity] without segment). *)
+  near_side : int;  (** The corner is on that segment's water side: 1, land side: 0; -1 undecided. *)
+  near_end : int;
+      (** 1 (2): the nearest point is the way's first (last) vertex, so that the side
+          depends on the adjacent way of the chain; 0 otherwise. *)
+  sx : int;  (** Second vertex. *)
+  sy : int;
+  px : int;  (** Penultimate vertex. *)
+  py : int;
+}
+(** What the global step needs of a way. *)
+
+val summary : Clip.rect -> way -> summary
+
+type dangling = { node : int; at_start : bool; x : int; y : int; feet : (int * side * int * int) list }
+(** A chain end strictly inside the rectangle, with the feet of its perpendiculars on
+    the four sides (distance, side, point), nearest first. *)
+
+type ends = {
+  erect : Clip.rect;
+  e_ways : int;  (** Ways used (after duplicates and short ways). *)
+  e_chains : int;
+  e_closed : int;
+  e_outside : int;  (** Chains with no vertex in the rectangle. *)
+  crosses : bool;  (** A chain has vertices inside and outside the rectangle, or a dangling end. *)
+  dangling : dangling array;  (** In the order {!sea} meets them. *)
+  fallback : bool;  (** Water at the lower left corner, by the nearest segment. *)
+  ediagnostics : diagnostic list;  (** Of the stitching: duplicate and short ways, branching nodes. *)
+}
+
+val ends : Clip.rect -> summary array -> ends
+
+val blocked : ends -> way -> (int * int) list
+(** The pairs (dangling end, foot) whose segment meets a segment of the way not
+    incident to the end. *)
+
+type extension = {
+  dnode : int;
+  dat_start : bool;
+  dx : int;
+  dy : int;
+  side : side;
+  distance : int;
+  bx : int;  (** The foot on the border. *)
+  by : int;
+  crossing : bool;  (** No free side: the nearest, meeting a coastline. *)
+}
+
+val extend : ends -> (int * int) list -> extension list * diagnostic list
+(** The extension of each dangling end given every blocked pair: the nearest side not
+    blocked and meeting no earlier extension. Diagnostics {!Dangling_end} and
+    {!Crossing_extension}, in order. *)
+
+val extension_way : int -> extension -> way
+(** The [k]-th extension as a way (id [-(k + 1)]) from the border to the chain's start,
+    or from the chain's end to the border. *)
+
+type cell_result = {
+  crossed : bool;  (** A piece crosses the cell. *)
+  water : Geom.Multi_polygon.t;
+      (** As {!result.sea}, in the cell's rectangle; for a cell no piece crosses (its
+          coastline only touches it, or rings inside), with water around. *)
+  water_on_land : Geom.Multi_polygon.t;  (** A cell no piece crosses, with land around. *)
+  sides : bool array;
+      (** Water along the west, east, south and north sides (at least two of the
+          points at a quarter, half and three quarters; meaningful for a side that no
+          coastline meets). *)
+  cstats : stats;
+  cdiagnostics : diagnostic list;
+      (** Without those of the stitching (reported once by {!ends}); of the variant with
+          water around for a cell no piece crosses. *)
+  land_diagnostics : diagnostic list;  (** Of the variant with land around. *)
+}
+
+val cell_sea : grid -> int -> int -> way array -> cell_result
+(** [cell_sea g i j fragments]. *)
+
+val fill :
+  grid -> cells:(int * int * bool array) array -> background:bool -> (int * int * int) list * bool
+(** [fill g ~cells ~background], [cells] the cells with coastline [(i, j, sides)] sorted
+    by [(j, i)], [background] the status without any: the runs [(j, i_first, i_last)]
+    of water cells without coastline, in [(j, i)] order, and the water status of the
+    rectangle's lower left corner. *)
+
+val cell_ring : grid -> int -> int -> Geom.Multi_polygon.t
+(** The whole cell (clipped to the rectangle), counter-clockwise. *)
+
+type grid_stats = {
+  gways : int;
+  gchains : int;
+  gclosed : int;
+  goutside : int;
+  gdangling : int;
+  cells : int;  (** Cells with coastline. *)
+  filled : int;  (** Water cells without coastline. *)
+  gpieces : int;  (** Sums over the cells with coastline of {!stats}. *)
+  gcrossings : int;
+  gwalk_rings : int;
+  grings : int;
+  gislands : int;
+  glakes : int;
+  gbackground : background;
+      (** [Walk] if a chain crosses the rectangle's border, else the status of the
+          lower left corner. *)
+}
+
+type grid_result = {
+  cells_water : ((int * int) * Geom.Multi_polygon.t) list;  (** Non-empty, sorted by [(j, i)]. *)
+  gstats : grid_stats;
+  gdiagnostics : diagnostic list;  (** Of {!ends}, {!extend}, then of the cells in [(j, i)] order. *)
+}
+
+val sea_grid : Clip.rect -> cell:int -> way array -> grid_result
+(** The grid assembly in memory, in one call: the reference of the engine's version
+    ({!Osm_geometry.Coast}). *)

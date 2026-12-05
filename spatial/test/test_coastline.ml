@@ -64,7 +64,65 @@ let check_partition ?(r = rect) name ways =
   done;
   sea
 
+(* ---- Grid assembly ---- *)
+
+let grid_area (g : CL.grid_result) = List.fold_left (fun s (_, mp) -> s + CL.area2 mp) 0 g.cells_water
+let grid_vertices (g : CL.grid_result) =
+  List.fold_left (fun s (_, mp) -> s + C.length mp.Geom.Multi_polygon.coords) 0 g.cells_water
+
+(* The grid assembly against the global one: grid sea + grid land (reversed ways) =
+   rectangle exactly (both cut at the same points), each cell's water inside its cell,
+   cells in (j, i) order, and the area within the rounding of the cut points of the
+   global sea's. With [~kinds_], also the same kinds of diagnostics. *)
+let check_grid ?(r = rect) ?(cells = [ 137; 300; 1000; 5000 ]) ?kinds_ name ways =
+  let global = CL.area2 (CL.sea r ways).sea in
+  List.iter
+    (fun cell ->
+      let g = CL.sea_grid r ~cell ways and l = CL.sea_grid r ~cell (Array.map reverse ways) in
+      let a = grid_area g and b = grid_area l in
+      if a + b <> rect_area2 r then begin
+        let gr = CL.grid r ~cell in
+        let tbl = Hashtbl.create 64 in
+        let add (gg : CL.grid_result) = List.iter (fun (k, mp) -> Hashtbl.replace tbl k (CL.area2 mp + Option.value ~default:0 (Hashtbl.find_opt tbl k))) gg.cells_water in
+        add g; add l;
+        let shown = ref 0 in
+        for j = gr.j0 to gr.j1 do for i = gr.i0 to gr.i1 do
+          let c = CL.cell_rect gr i j in
+          let want = 2 * (c.xmax - c.xmin) * (c.ymax - c.ymin) in
+          let got = Option.value ~default:0 (Hashtbl.find_opt tbl (i, j)) in
+          if got <> want && !shown < 10 then begin incr shown;
+            let ins (gg : CL.grid_result) = match List.assoc_opt (i, j) gg.cells_water with Some mp -> CL.area2 mp | None -> -1 in
+            Printf.printf "cell (%d,%d): want %d got %d (sea %d land %d)\n" i j want got (ins g) (ins l) end
+        done done;
+        failwith (Printf.sprintf "%s (cell %d): grid sea %d + grid land %d <> rectangle %d" name cell a b (rect_area2 r)) end;
+      let keys = List.map fst g.cells_water in
+      if List.sort (fun (i, j) (i', j') -> compare (j, i) (j', i')) keys <> keys then
+        failwith (Printf.sprintf "%s (cell %d): cells not in (j, i) order" name cell);
+      let gr = CL.grid r ~cell in
+      List.iter
+        (fun ((i, j), (mp : Geom.Multi_polygon.t)) ->
+          let c = CL.cell_rect gr i j in
+          let xs, ys = C.to_arrays mp.coords in
+          Array.iteri
+            (fun k x ->
+              if x < c.xmin || x > c.xmax || ys.(k) < c.ymin || ys.(k) > c.ymax then
+                failwith (Printf.sprintf "%s (cell %d): vertex outside cell (%d, %d)" name cell i j))
+            xs)
+        g.cells_water;
+      if abs (a - global) > 2 * cell * (grid_vertices g + 1) then
+        failwith (Printf.sprintf "%s (cell %d): grid area2 %d, global %d" name cell a global);
+      match kinds_ with
+      | Some k ->
+          let got = List.sort_uniq compare (List.map CL.kind g.gdiagnostics) in
+          if got <> List.sort compare k then
+            failwith
+              (Printf.sprintf "%s (cell %d): grid diagnostics [%s], expected [%s]" name cell (String.concat "," got)
+                 (String.concat "," k))
+      | None -> ())
+    cells
+
 let expect name ?(kinds_ = []) ways area2 =
+  check_grid ~kinds_ name ways;
   let r = check_partition name ways in
   let a = CL.area2 r.sea in
   if a <> area2 then failwith (Printf.sprintf "%s: sea area2 %d, expected %d" name a area2);
@@ -325,6 +383,7 @@ let random_land =
       (* The split keeps the area within the rounding of the cut points. *)
       let cell = 7_000 + (abs got mod 33_000) in
       let cells = CL.split ~cell res.sea in
+      check_grid ~r ~cells:[ 3_001; 7_000; 30_000 ] ~kinds_:[] "random land" ways;
       let total = List.fold_left (fun s (_, mp) -> s + CL.area2 mp) 0 cells in
       let vertices = List.fold_left (fun s (_, mp) -> s + C.length mp.Geom.Multi_polygon.coords) 0 cells in
       (* A cut point moves by about a unit at most: a doubled area of at most twice the
@@ -395,6 +454,7 @@ let random_lands =
       let got = CL.area2 res.sea in
       if res.diagnostics <> [] then QCheck.Test.fail_reportf "diagnostics: %s" (pp_kinds res);
       if got <> expected then QCheck.Test.fail_reportf "sea area2 %d, expected %d" got expected;
+      check_grid ~r ~cells:[ 3_001; 9_000; 40_000 ] ~kinds_:[] "random lands" ways;
       let land_r = CL.sea r (Array.map reverse ways) in
       if got + CL.area2 land_r.sea <> rect_area2 r then
         QCheck.Test.fail_reportf "sea %d + land %d <> %d" got (CL.area2 land_r.sea) (rect_area2 r);

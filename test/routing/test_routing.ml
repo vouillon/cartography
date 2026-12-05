@@ -340,6 +340,21 @@ let check_routing_pack ~name ~vertices ~edges =
       ~vertices ~edges
   in
   let back = Route_pack.read (Map_format.Container.source_of_string (Bytes.to_string (Route_pack.to_bytes pack))) in
+  (* The streamed file (Routing_pack.write, which build reads back) has the bytes of the
+     in-memory writer. *)
+  let streamed =
+    let out = Filename.temp_file "test_routing" ".routing" in
+    Fun.protect
+      ~finally:(fun () -> Sys.remove out)
+      (fun () ->
+        let cch ~graph ~open_ file =
+          let g = In_channel.with_open_bin graph In_channel.input_all in
+          Out_channel.with_open_bin file (fun oc ->
+              Out_channel.output_string oc (Printf.sprintf "cch of %d for %s" (String.length g) (String.concat "," open_)))
+        in
+        ignore (Routing_pack.write ~frame ~groups:"car;bicycle,foot,length" ~cch ~vertices ~edges ~tmp:out out);
+        In_channel.with_open_bin out In_channel.input_all)
+  in
   let fail fmt = Printf.ksprintf (fun s -> Error (name ^ ": routing pack: " ^ s)) fmt in
   let g = Graph_file.build ~vertices ~edges in
   let u32 a i = Int32.to_int a.{i} land 0xFFFF_FFFF in
@@ -356,6 +371,8 @@ let check_routing_pack ~name ~vertices ~edges =
        || back.cchs <> pack.cchs || back.groups <> [| 0; 1; 1; 1 |]
        || pack.cchs.(1) <> Printf.sprintf "cch of %d for bicycle,foot" (String.length pack.graph)
     then raise (Failure "header or nested files differ after the round trip");
+    if streamed <> Bytes.to_string (Route_pack.to_bytes pack) then
+      raise (Failure "the streamed file differs from Route_pack.to_bytes");
     if ne <> Array.length g.edge_rows || ne <> stats.edges then raise (Failure "edge count");
     (* Arcs: their edge's row has the same ends, in the arc's direction. *)
     let tails = Array.make (Array.length g.head) 0 in
@@ -621,12 +638,43 @@ let group_tests () =
   old 2 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s));
   old 3 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s))
 
+(* Chunk offsets past 2 GiB and 4 GiB (France's chunks file: 4.4 GB) come out exact. The
+   browser build has 32-bit ints, so the offset must stay a float: an int offset
+   overflowed there and the client requested the whole file. *)
+let chunk_range_tests () =
+  let frame : Map_pack.frame =
+    { origin_x = 0.; origin_y = 0.; min_x = 0.; min_y = 0.; max_x = 1.; max_y = 1.; units_per_metre = 1. }
+  in
+  let offsets = [| 0.; 2147483000.; 2147484000.; 4294967000.; 4412270000.; 4412270972. |] in
+  let m : Route_pack.cells_manifest =
+    {
+      c_frame = frame; c_profiles = [||]; c_metric_group = [||]; c_groups = 0; c_group_t_part = [||];
+      c_group_first_cell = [||]; c_group_cells = [||]; c_cells = 0; c_edges = 0; c_points = 0;
+      c_max_edge_points = 0; c_hybrid = false; c_offsets = offsets; c_part_chunk = [||];
+      c_part_geom = [||]; c_geom_chunk = [||]; c_defaults_chunk = [||]; c_bbox = [||];
+      c_box_first = [||]; c_boxes = [||]; c_mask = [||]; c_cell_nodes = [||];
+      c_cell_boundary = [||]; c_bytes = 0;
+    }
+  in
+  if Route_pack.chunk_count m <> 5 then failwith "chunk_count";
+  let expect chunk off len =
+    let o, l = Route_pack.chunk_range m chunk in
+    if o <> off || l <> len then
+      failwith (Printf.sprintf "chunk %d: %.0f+%d, expected %.0f+%d" chunk o l off len)
+  in
+  expect 0 0. 2147483000;
+  expect 1 2147483000. 1000;
+  expect 2 2147484000. 2147483000;
+  expect 3 4294967000. 117303000;
+  expect 4 4412270000. 972
+
 let () =
   let files = List.tl (Array.to_list Sys.argv) in
   let code =
     QCheck_base_runner.run_tests ~verbose:false
       (maxspeed_test :: profile_test :: unit "hand-checked details" detail_tests
-       :: unit "profile groups and older packs" group_tests :: random_test :: List.map case_test cases)
+       :: unit "profile groups and older packs" group_tests
+       :: unit "chunk ranges past 2 GiB" chunk_range_tests :: random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;
   List.iter check_file files

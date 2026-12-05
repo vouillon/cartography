@@ -78,6 +78,23 @@ fn cch_round_trip_zero_copy_and_unaligned() {
 }
 
 #[test]
+fn cch_streamed_write_is_to_bytes() {
+    // `cch build` streams the topology (flatio::write_cch): the same bytes.
+    let (_, cch) = sample();
+    let mut out = Vec::new();
+    let len = cch_build::flatio::write_cch(&mut out, &cch).unwrap();
+    assert_eq!(len, out.len());
+    assert_eq!(out, cch.to_bytes());
+    // A group topology too (made by expanding a subgraph's).
+    let g = sample().0;
+    let names: Vec<&str> = g.attrs.iter().map(|(n, _)| n.as_str()).take(1).collect();
+    let (sub, _) = cch_build::group::build_group(&g, &names, &OrderConfig::default()).unwrap();
+    let mut out = Vec::new();
+    cch_build::flatio::write_cch(&mut out, &sub).unwrap();
+    assert_eq!(out, sub.to_bytes());
+}
+
+#[test]
 fn empty_files_round_trip() {
     let g = EdgeList::default().into_graph();
     let b = g.to_bytes();

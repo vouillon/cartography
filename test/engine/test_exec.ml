@@ -314,6 +314,149 @@ let pool_test =
           (* Nested use runs inline. *)
           && Pool.map_ordered ~n:3 (fun i -> i) (fun _ _ -> ()) = ()))
 
+(* A chunk spilled to disk comes back in pieces of about 1 MB at most (so that a merge
+   holding one chunk per run holds little), the same rows in the same order; a chunk of
+   at most 1 MB stays whole. Rows of equal size, so that a piece is at most 1 MB and a
+   row. *)
+let store_pieces_test =
+  QCheck.Test.make ~name:"Store: spilled chunks cut into pieces of about 1 MB, same rows" ~count:30
+    (QCheck.make
+       ~print:(fun (n, len) -> Printf.sprintf "%d rows of %d ints" n len)
+       G.(pair (int_range 1 6000) (oneof_list [ 0; 1; 10; 100; 400 ])))
+    (fun (n, len) ->
+      let ty = T.List T.Int in
+      let rows = List.init n (fun i -> List.init len (fun k -> i + k)) in
+      let col = [| C.Any (C.of_list ty rows) |] in
+      let mb = 1 lsl 20 in
+      X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun s ->
+          let st = X.Store.create s [| T.Any ty |] in
+          X.Store.add_columns st col;
+          X.Store.spill st;
+          let pieces = List.init (X.Store.chunk_count st) (X.Store.read st) in
+          X.Store.free st;
+          let back =
+            List.concat_map
+              (fun cols ->
+                let c = C.cast ty cols.(0) in
+                List.init (C.length c) (C.get c))
+              pieces
+          in
+          let bytes = X.Store.columns_bytes col in
+          back = rows
+          && List.for_all (fun p -> X.Store.columns_bytes p <= mb + (bytes / n)) pieces
+          && (List.length pieces = 1) = (bytes <= mb)))
+
+(* Chunked.sink (parallel group_by and window): every row comes out once, in order,
+   and no run of equal keys is split between two instances of the operator. Batches of
+   one to a few rows with runs from one row to thousands of batches (a long run used to
+   be searched back to its start on every push, copying the batch list at each step:
+   cubic in the run's batches). *)
+let chunked_test =
+  QCheck.Test.make ~name:"Chunked.sink: rows in order, runs never split, long runs" ~count:40
+    (QCheck.make
+       ~print:(fun (d, runs, bs) ->
+         Printf.sprintf "domains=%d batch=%d runs=%s" d bs (String.concat "," (List.map string_of_int runs)))
+       G.(triple (int_range 1 4) (list_size (int_range 1 12) (oneof_list [ 1; 2; 5; 40; 4000 ])) (int_range 1 3)))
+    (fun (domains, runs, batch_size) ->
+      let keys = List.concat (List.mapi (fun k n -> List.init n (fun _ -> k)) runs) in
+      let batches =
+        let rec go acc = function
+          | [] -> List.rev acc
+          | l ->
+              let n = min batch_size (List.length l) in
+              go (List.filteri (fun i _ -> i < n) l :: acc) (List.filteri (fun i _ -> i >= n) l)
+        in
+        List.map
+          (fun ks -> { Engine_core.Batch.length = List.length ks; columns = [| C.Any (C.of_list T.Int ks) |]; selection = None })
+          (go [] keys)
+      in
+      Pool.set_domains domains;
+      X.Settings.set_chunk_rows 3;
+      Fun.protect
+        ~finally:(fun () ->
+          Pool.set_domains 1;
+          X.Settings.set_chunk_rows 65_536)
+        (fun () ->
+          X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+              (* Each instance outputs its rows' keys as one batch. *)
+              let make ~prime:_ (down : X.Sink.t) =
+                let seen = ref [] in
+                {
+                  X.Sink.push =
+                    (fun (b : Engine_core.Batch.t) ->
+                      let c = C.cast T.Int b.columns.(0) in
+                      seen := !seen @ List.init b.length (C.get c));
+                  finish =
+                    (fun () ->
+                      if !seen <> [] then
+                        down.push
+                          { Engine_core.Batch.length = List.length !seen; columns = [| C.Any (C.of_list T.Int !seen) |]; selection = None });
+                }
+              in
+              let out = ref [] in
+              let sink =
+                X.Chunked.sink ~scratch ~keys:[ 0 ] ~columns:[ 0 ] ~make
+                  { X.Sink.push = (fun b -> out := b :: !out); finish = ignore }
+              in
+              List.iter sink.push batches;
+              sink.finish ();
+              let chunks = List.rev_map (fun (b : Engine_core.Batch.t) -> List.init b.length (C.get (C.cast T.Int b.columns.(0)))) !out in
+              let last l = List.nth l (List.length l - 1) in
+              List.concat chunks = keys
+              && List.for_all2 (fun a b -> last a <> List.hd b)
+                   (List.filteri (fun i _ -> i < List.length chunks - 1) chunks)
+                   (List.tl chunks))))
+
+(* Dictionaries: a base read in place, strings added after it (enough to grow the index
+   several times), against an association list. *)
+module D = Engine_core.Dict
+
+let dict_test =
+  let gen_string = G.(oneof_weighted [ (4, string_size ~gen:(char_range 'a' 'e') (int_range 0 4)); (1, string_size (int_range 0 40)) ]) in
+  QCheck.Test.make ~name:"Dict: find and add (index off the heap) = association list" ~count:300
+    (QCheck.make
+       ~print:(fun (b, a) -> Printf.sprintf "base %s, added %s" (String.concat "," (List.map String.escaped b)) (String.concat "," (List.map String.escaped a)))
+       G.(pair (list_size (int_range 0 60) gen_string) (list_size (int_range 0 300) gen_string)))
+    (fun (base, added) ->
+      let base = List.sort_uniq compare base in
+      let data = Bigarray.Array1.create Bigarray.char Bigarray.c_layout (List.fold_left (fun n s -> n + String.length s) 0 base) in
+      let ends = B.create B.int64 (List.length base) in
+      let pos = ref 0 in
+      List.iteri
+        (fun i s ->
+          String.iteri (fun k c -> Bigarray.Array1.set data (!pos + k) c) s;
+          pos := !pos + String.length s;
+          Bigarray.Array1.set ends i (Int64.of_int !pos))
+        base;
+      let d = D.of_buffers ~data ~ends in
+      let known = ref (List.mapi (fun i s -> (s, i)) base) in
+      List.for_all (fun (s, i) -> D.find d s = Some i) !known
+      && List.for_all
+           (fun s ->
+             let expected = List.assoc_opt s !known in
+             D.find d s = expected
+             &&
+             let code = D.add d s in
+             (match expected with Some c -> code = c | None -> code = List.length !known)
+             && (if expected = None then known := (s, code) :: !known;
+                 D.get d code = s))
+           added
+      && List.for_all (fun (s, i) -> D.find d s = Some i && D.get d i = s) !known
+      && D.size d = List.length !known
+      && D.find d "not\000there" = None)
+
+let dict_duplicate_test =
+  QCheck.Test.make ~name:"Dict: a duplicated base string is refused when indexed" ~count:1 QCheck.unit (fun () ->
+      let data = Bigarray.Array1.create Bigarray.char Bigarray.c_layout 4 in
+      String.iteri (fun k c -> Bigarray.Array1.set data k c) "abab";
+      let ends = B.create B.int64 2 in
+      Bigarray.Array1.set ends 0 2L;
+      Bigarray.Array1.set ends 1 4L;
+      match D.find (D.of_buffers ~data ~ends) "ab" with _ -> false | exception Invalid_argument _ -> true)
+
 let () =
   QCheck_base_runner.run_tests_main
-    [ eval_test; filter_test; permutation_test; key_index_test; pool_test ]
+    [
+      eval_test; filter_test; permutation_test; key_index_test; pool_test; store_pieces_test; chunked_test; dict_test;
+      dict_duplicate_test;
+    ]

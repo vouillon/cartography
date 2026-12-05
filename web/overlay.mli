@@ -16,11 +16,12 @@ type batch = { first : int; count : int; colour : Map_format.Map_pack.colour; wi
 val create : Gl.ctx -> t
 
 val layer : t -> capacity:int -> layer
-(** A new layer, drawn after those created before. Allocates the texture once. *)
+(** A new layer, drawn after those created before, with a texture for [capacity]
+    points. *)
 
 val set_points : t -> layer -> Typed_array.float32Array Js.t -> points:int -> unit
-(** Uploads the first [points] points (x, y interleaved) of the array.
-    @raise Invalid_argument above the capacity. *)
+(** Uploads the first [points] points (x, y interleaved) of the array. Above the
+    capacity, the texture is replaced by one twice as large (or of [points] points). *)
 
 val set_batches : layer -> batch list -> unit
 

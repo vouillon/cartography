@@ -1,9 +1,9 @@
 open Js_of_ocaml
 
 type layer = {
-  texture : WebGL.texture Js.t;
+  mutable texture : WebGL.texture Js.t;
   width : int;
-  capacity : int;
+  mutable capacity : int;
   mutable batches : batch list;
 }
 
@@ -21,9 +21,18 @@ let layer t ~capacity =
   t.layers <- t.layers @ [ l ];
   l
 
+(* A layer's texture grows when more points come (doubling): sized for the largest
+   possible route from the start, France's (126 million shape points) asked for a texture
+   larger than WebGL allows, and no route was drawn. *)
 let set_points t l view ~points =
-  if points > l.capacity then invalid_arg "Overlay.set_points: over capacity";
   let gl = t.gl in
+  if points > l.capacity then begin
+    let capacity = max points (2 * l.capacity) in
+    gl##deleteTexture l.texture;
+    l.texture <- Line_program.storage gl ~width:l.width ~capacity;
+    l.capacity <- capacity;
+    Gl.check gl "growing an overlay"
+  end;
   gl##bindTexture gl##._TEXTURE_2D_ l.texture;
   Line_program.upload gl ~width:l.width view points;
   Gl.check gl "uploading overlay points"

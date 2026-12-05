@@ -66,12 +66,15 @@ module Writer : sig
 
   val create_columns :
     ?row_group_size:int ->
+    ?trusted_unique:int list list ->
     sorted_by:int list ->
     unique:int list list ->
     db ->
     string ->
     (string * Type.any) list ->
     t
+  (** The same, by column positions. [~trusted_unique]: keys recorded without
+      verification (known from the query producing the rows). *)
 
   val add : t -> Table.values list -> unit
   (** One value list per declared column, all of the same length. *)

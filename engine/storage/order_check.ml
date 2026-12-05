@@ -26,15 +26,20 @@ type t = {
   mutable row : int;  (** Rows seen before the current chunk. *)
 }
 
+(* The longest prefix of the sort order made of key columns. *)
+let key_prefix sorted_by key =
+  let rec prefix = function s :: ss when List.mem s key -> s :: prefix ss | _ -> [] in
+  prefix sorted_by
+
+let checked_in_order ~sorted_by key =
+  let prefix = key_prefix sorted_by key in
+  List.for_all (fun k -> List.mem k prefix) key
+
 let create ~table ~names ~sorted_by ~unique =
   let keys =
     List.map
       (fun key ->
-        let rec prefix = function
-          | s :: ss when List.mem s key -> s :: prefix ss
-          | _ -> []
-        in
-        let prefix = prefix sorted_by in
+        let prefix = key_prefix sorted_by key in
         {
           key;
           prefix;

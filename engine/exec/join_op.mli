@@ -35,6 +35,7 @@ val lookup_join : Logical.join_kind -> int -> int -> Column.any array array -> S
     left columns as they are). *)
 
 val lookup_join_partitioned :
+  ?sorted:bool ->
   batch_size:int ->
   scratch:Scratch.t ->
   budget:int ->
@@ -51,4 +52,5 @@ val lookup_join_partitioned :
     cut into key ranges whose rows and index take at most [budget / (2 * domains)] (as
     many partitions are joined at once as there are domains); the left rows, numbered, are spilled to the partition of their key; the
     partitions are joined (in parallel, on the domain pool) and their outputs merged on
-    the row numbers, which restores the left order. *)
+    the row numbers, which restores the left order. [~sorted] (default [false]): the
+    right input is known to be sorted by its key (not checked). *)

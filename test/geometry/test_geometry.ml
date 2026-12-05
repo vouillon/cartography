@@ -289,14 +289,18 @@ let () =
       (column rs.sea Sea.polygons)
   in
   check "sea: the lake ring, one piece per grid cell"
-    (List.sort compare pieces = [ 1; 2; 3 ] && area2 = 10_000 * 10_000);
+    (List.length (List.sort_uniq compare pieces) = 3 && area2 = 10_000 * 10_000);
   check "sea: tags, type, order"
     (List.for_all (( = ) [ "natural" ]) (column rs.sea Sea.tag_keys)
     && List.for_all (( = ) [ "sea" ]) (column rs.sea Sea.tag_values)
     && List.for_all (( = ) "sea") (column rs.sea Sea.osm_type)
     && List.sort compare (column rs.sea Sea.hilbert) = column rs.sea Sea.hilbert);
+  (* The ring is cut by the cells it crosses (others it only touches); no cell is
+     filled with water: the cells without coastline are land, so is the corner. *)
   check "sea: assembly"
-    (column rs.sea_assembly Sea_assembly.lakes = [ 1 ]
+    (column rs.sea_assembly Sea_assembly.closed_chains = [ 1 ]
+    && List.hd (column rs.sea_assembly Sea_assembly.crossed_cells) >= 3
+    && column rs.sea_assembly Sea_assembly.filled = [ 0 ]
     && column rs.sea_assembly Sea_assembly.background = [ "land" ]
     && column rs.sea_assembly Sea_assembly.diagnostics = [ "" ]);
   (* nodes *)

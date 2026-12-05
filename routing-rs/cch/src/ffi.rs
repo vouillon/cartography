@@ -319,6 +319,20 @@ pub unsafe extern "C" fn rt_open(ptr: *mut u8, len: usize) -> *mut Handle {
     }
 }
 
+/// Opens a routing pack in place, without copying it: for the native tools,
+/// whose pack is a file mapped for the whole run (a country's pack is several
+/// gigabytes: France's copy alone left no room under 8 GB). The same router
+/// as [`rt_open`] otherwise. Null on error ([`rt_error`]).
+pub fn rt_open_static(bytes: &'static [u8]) -> *mut Handle {
+    match Owned::borrowed(bytes, |b| Pack::from_bytes(b).map(Router::new)) {
+        Ok(router) => open_handle(Engine::Mono(router)),
+        Err(_) => {
+            LAST_ERROR.store(ERR_FORMAT, Ordering::Relaxed);
+            core::ptr::null_mut()
+        }
+    }
+}
+
 fn open_handle(engine: Engine) -> *mut Handle {
     let mut out = Box::new([0.0; OUT_LEN]);
     out[OUT_NEED_CELL] = -1.0;
