@@ -45,7 +45,46 @@ let is_ref e =
   match strip e with Expr.Any (Expr.Column _ | Expr.Name _) -> true | _ -> false
 
 let resolve ~context s e =
-  let candidates p = List.filter (fun i -> p s.(i)) (List.init (Array.length s) Fun.id) in
+  let n = Array.length s in
+  let fast_find pred =
+    let found = ref (-1) in
+    let i = ref 0 in
+    while !i < n do
+      if pred (Array.unsafe_get s !i) then
+        if !found < 0 then found := !i
+        else begin
+          found := -2;
+          i := n
+        end;
+      incr i
+    done;
+    !found
+  in
+  let fast_idx =
+    match strip e with
+    | Expr.Any (Expr.Column c) ->
+        let tid = c.table.id and cname = c.name in
+        fast_find (fun en ->
+            en.name = cname
+            && match en.origin with Some o -> o.id = tid | None -> false)
+    | Expr.Any (Expr.Name (name, _)) -> (
+        match String.index_opt name '.' with
+        | None -> fast_find (fun en -> en.name = name)
+        | Some i ->
+            let q = String.sub name 0 i
+            and c = String.sub name (i + 1) (String.length name - i - 1) in
+            fast_find (fun en ->
+                en.name = c
+                &&
+                match (en.alias, en.origin) with
+                | Some a, _ -> a = q
+                | None, Some o -> o.table = q
+                | None, None -> false))
+    | Expr.Any _ -> -3
+  in
+  if fast_idx >= 0 then fast_idx
+  else
+  let candidates p = List.filter (fun i -> p s.(i)) (List.init n Fun.id) in
   let what, matches =
     match strip e with
     | Expr.Any (Expr.Column c) ->

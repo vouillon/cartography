@@ -291,18 +291,20 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
          copies its own output. *)
       let shared = Option.get (Hashtbl.find_opt records record.uid) in
       let owner = shared.owner = None in
-      if owner then shared.owner <- Some index;
+      if owner then begin
+        shared.owner <- Some index;
+        shared.out <- Some (Expr.record_out record.udf)
+      end;
+      let out = Option.get shared.out in
       make
         (if owner then shared.rows.g_prepare else ignore)
         (if owner then shared.rows.g_add else fun _ _ -> ())
         (fun () ->
           if owner then begin
-            let out = Expr.record_out record.udf in
-            record.udf.r_f (shared.rows.g_group ()) out;
-            shared.out <- Some out
+            Expr.reset_record_out out;
+            record.udf.r_f (shared.rows.g_group ()) out
           end;
-          let out = Option.get shared.out in
-          match out.slots.(index) with
+          match Array.unsafe_get out.slots index with
           | Expr.Unset -> Builder.add_null (builder ())
           | Expr.Set (ty', v) -> (
               match Type.equal ty' ty with

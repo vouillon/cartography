@@ -133,6 +133,9 @@ val cmp_name : cmp -> string
 val record_out : record_udf -> record_out
 (** A fresh output row, every field unset (null). *)
 
+val reset_record_out : record_out -> unit
+(** Resets every field of an output row to unset (null), for reuse across rows/groups. *)
+
 val record_set : record_out -> 'a t -> 'a option -> unit
 (** Sets a field, given by a descriptor of the output declaration or by [col ~ty "name"];
     [None] makes it null.

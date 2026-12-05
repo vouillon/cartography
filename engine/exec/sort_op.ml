@@ -39,49 +39,68 @@ let permutation (chunks : Column.any array array) keys =
 (* Emits the rows of [chunks] in [order], in batches of [batch_size]. *)
 let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Column.any array -> unit)
     =
+  let nchunks = Array.length chunks in
   let starts =
-    let s = Array.make (Array.length chunks + 1) 0 in
+    let s = Array.make (nchunks + 1) 0 in
     Array.iteri (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols) chunks;
     s
   in
+  let uniform =
+    if nchunks <= 1 then 0
+    else
+      let l0 = starts.(1) in
+      let ok = ref (l0 > 0 && starts.(nchunks) - starts.(nchunks - 1) <= l0) in
+      for c = 1 to nchunks - 2 do
+        if starts.(c + 1) - starts.(c) <> l0 then ok := false
+      done;
+      if !ok then l0 else 0
+  in
   let chunk_of r =
-    let lo = ref 0 and hi = ref (Array.length chunks - 1) in
-    while !lo < !hi do
-      let mid = (!lo + !hi + 1) / 2 in
-      if starts.(mid) <= r then lo := mid else hi := mid - 1
-    done;
-    !lo
+    if uniform > 0 then r / uniform
+    else begin
+      let lo = ref 0 and hi = ref (nchunks - 1) in
+      while !lo < !hi do
+        let mid = (!lo + !hi + 1) / 2 in
+        if Array.unsafe_get starts mid <= r then lo := mid else hi := mid - 1
+      done;
+      !lo
+    end
   in
   let n = Array.length order in
-  let width = if Array.length chunks = 0 then 0 else Array.length chunks.(0) in
-  (* The chunks of an output batch, renumbered: [local.(c)] for chunk [c]. *)
-  let local = Array.make (Array.length chunks) (-1) in
+  let width = if nchunks = 0 then 0 else Array.length chunks.(0) in
+  let gatherers =
+    Array.init width (fun j ->
+        let (Column.Any c0) = chunks.(0).(j) in
+        let ty = Column.ty c0 in
+        let g =
+          Column.chunk_gatherer
+            (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(j)) chunks)
+        in
+        fun ids offsets -> Column.Any (g ids offsets))
+  in
   let pos = ref 0 in
   while !pos < n do
     let len = min batch_size (n - !pos) in
     let ids = Array.make len 0 and offsets = Array.make len 0 in
-    let used = ref [] and count = ref 0 in
-    for k = 0 to len - 1 do
-      let r = order.(!pos + k) in
-      let c = if Array.length chunks = 1 then 0 else chunk_of r in
-      if local.(c) < 0 then begin
-        local.(c) <- !count;
-        incr count;
-        used := c :: !used
-      end;
-      ids.(k) <- local.(c);
-      offsets.(k) <- r - starts.(c)
-    done;
-    let used = Array.of_list (List.rev !used) in
-    Array.iter (fun c -> local.(c) <- -1) used;
-    emit
-      (Array.init width (fun j ->
-           let (Column.Any c0) = chunks.(0).(j) in
-           let ty = Column.ty c0 in
-           Column.Any
-             (Column.gather_chunks
-                (Array.map (fun c -> Column.cast ty chunks.(c).(j)) used)
-                ids offsets)));
+    if nchunks = 1 then
+      for k = 0 to len - 1 do
+        Array.unsafe_set offsets k (Array.unsafe_get order (!pos + k))
+      done
+    else if uniform > 0 then
+      for k = 0 to len - 1 do
+        let r = Array.unsafe_get order (!pos + k) in
+        let c = r / uniform in
+        Array.unsafe_set ids k c;
+        Array.unsafe_set offsets k (r - (c * uniform))
+      done
+    else
+      for k = 0 to len - 1 do
+        let r = Array.unsafe_get order (!pos + k) in
+        let c = chunk_of r in
+        Array.unsafe_set ids k c;
+        Array.unsafe_set offsets k (r - Array.unsafe_get starts c)
+      done;
+    emit (Array.map (fun g -> g ids offsets) gatherers);
     pos := !pos + len
   done
 

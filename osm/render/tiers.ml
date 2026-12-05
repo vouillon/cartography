@@ -552,12 +552,82 @@ type stats = {
 let ints = Type.(list int)
 let in_col name = col ~ty:ints name
 
-(* The output of the row function: one row per piece, and one row (not [kept]) for a
-   dropped feature, so that the statistics are queries over its output instead of side
-   effects of the function, which runs on several domains. *)
+(* Per-domain accumulator for tier statistics: avoids materializing an intermediate
+   tier-pieces table and running 3 extra scans + a sort by class just to count stats. *)
+type local_stats = {
+  mutable l_input : int;
+  mutable l_dropped : int;
+  mutable l_shattered : int;
+  mutable l_rows : int;
+  mutable l_vertices_in : int;
+  mutable l_vertices_out : int;
+  l_class_vertices : int array;
+}
+
+let new_local_stats () =
+  {
+    l_input = 0;
+    l_dropped = 0;
+    l_shattered = 0;
+    l_rows = 0;
+    l_vertices_in = 0;
+    l_vertices_out = 0;
+    l_class_vertices = Array.make Style.count 0;
+  }
+
+let build_counter = Atomic.make 0
+
+let local_stats_dls : (int * local_stats) ref Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> ref (-1, new_local_stats ()))
+
+type stats_collector = {
+  id : int;
+  lock : Mutex.t;
+  mutable locals : local_stats list;
+}
+
+let new_collector () =
+  { id = Atomic.fetch_and_add build_counter 1; lock = Mutex.create (); locals = [] }
+
+let local_of (c : stats_collector) =
+  let cell = Domain.DLS.get local_stats_dls in
+  let cid, st = !cell in
+  if cid = c.id then st
+  else begin
+    let st = new_local_stats () in
+    cell := (c.id, st);
+    Mutex.protect c.lock (fun () -> c.locals <- st :: c.locals);
+    st
+  end
+
+let finalize_stats (c : stats_collector) : stats =
+  let input = ref 0 and dropped = ref 0 and shattered = ref 0 and rows = ref 0 in
+  let vertices_in = ref 0 and vertices_out = ref 0 in
+  let class_vertices = Array.make Style.count 0 in
+  List.iter
+    (fun s ->
+      input := !input + s.l_input;
+      dropped := !dropped + s.l_dropped;
+      shattered := !shattered + s.l_shattered;
+      rows := !rows + s.l_rows;
+      vertices_in := !vertices_in + s.l_vertices_in;
+      vertices_out := !vertices_out + s.l_vertices_out;
+      for i = 0 to Style.count - 1 do
+        class_vertices.(i) <- class_vertices.(i) + s.l_class_vertices.(i)
+      done)
+    c.locals;
+  {
+    input = !input;
+    dropped = !dropped;
+    shattered = !shattered;
+    rows = !rows;
+    vertices_in = !vertices_in;
+    vertices_out = !vertices_out;
+    class_vertices;
+  }
+
 module Piece = struct
   let def = Table.define "tier_piece"
-  let kept = Table.bool def "kept"
   let cut = Table.bool def "cut"  (* Shattered: pieces numbered from 1. *)
   let closed = Table.bool def "closed"
   let lons = Table.list def Type.int "lons"
@@ -569,7 +639,6 @@ module Piece = struct
   let max_lon = Table.int def "max_lon"
   let max_lat = Table.int def "max_lat"
   let hilbert = Table.int def "hilbert"
-  let vertices_in = Table.int def "vertices_in"  (* On the first row of a feature. *)
 end
 
 let k_col = col ~ty:Type.int "k"
@@ -578,7 +647,7 @@ let osm_type_col = col ~ty:Type.string "osm_type"
 let osm_id_col = col ~ty:Type.int "osm_id"
 let closed_col = col ~ty:Type.bool "closed"
 
-let transformed tier q =
+let transformed stats tier q =
   q
   |> Q.select
        [
@@ -590,18 +659,23 @@ let transformed tier q =
        (fun r out ->
          let arr name = Array.of_list (Row.get r (in_col name)) in
          let xs = arr "lons" in
+         let cls = Row.get r cls_col in
          let shape = (Row.get r closed_col, xs, arr "lats", arr "parts", arr "polygons") in
-         let pieces, cut = transform tier ~cls:(Row.get r cls_col) shape in
-         if pieces = [] then
-           Rows.add out (fun o ->
-               Record.set o Piece.kept false;
-               Record.set o Piece.vertices_in (Array.length xs))
-         else
-           List.iteri
-             (fun k ((closed, xs', ys, parts, polygons) : shape) ->
+         let pieces, cut = transform tier ~cls shape in
+         let st = local_of stats in
+         st.l_input <- st.l_input + 1;
+         st.l_vertices_in <- st.l_vertices_in + Array.length xs;
+         if pieces = [] then st.l_dropped <- st.l_dropped + 1
+         else begin
+           if cut then st.l_shattered <- st.l_shattered + 1;
+           List.iter
+             (fun ((closed, xs', ys, parts, polygons) : shape) ->
+               let nv = Array.length xs' in
+               st.l_rows <- st.l_rows + 1;
+               st.l_vertices_out <- st.l_vertices_out + nv;
+               st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
                let x0, y0, x1, y1 = bounds xs' ys in
                Rows.add out (fun o ->
-                   Record.set o Piece.kept true;
                    Record.set o Piece.cut cut;
                    Record.set o Piece.closed closed;
                    Record.set o Piece.lons (Array.to_list xs');
@@ -612,83 +686,42 @@ let transformed tier q =
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;
                    Record.set o Piece.max_lat y1;
-                   Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
-                   if k = 0 then Record.set o Piece.vertices_in (Array.length xs)))
-             pieces)
+                   Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))))
+             pieces
+         end)
   (* The input geometry columns are named like the outputs: keep the outputs. *)
   |> Q.select
        [
-         cls_col; bucket_col; osm_type_col; osm_id_col; k_col; Piece.kept; Piece.cut; Piece.closed; Piece.lons;
-         Piece.lats; Piece.parts; Piece.polygons; Piece.min_lon; Piece.min_lat; Piece.max_lon; Piece.max_lat;
-         Piece.hilbert; Piece.vertices_in;
+         cls_col;
+         bucket_col;
+         osm_type_col;
+         osm_id_col;
+         E.(if_ Piece.cut ~then_:(k_col + int 1) ~else_:(int 0)) |> as_ "piece";
+         Piece.closed;
+         Piece.lons;
+         Piece.lats;
+         Piece.parts;
+         Piece.polygons;
+         Piece.min_lon;
+         Piece.min_lat;
+         Piece.max_lon;
+         Piece.max_lat;
+         Piece.hilbert;
        ]
 
 let build ?lines db tables ~index tier =
-  let raw = Printf.sprintf "render/tier%d-pieces" index and path = Printf.sprintf "render/tier%d" index in
-  (* The row function goes into each source of the union, not after it: a chain of
-     filters and row functions over a scan runs on all domains, but one over a union
-     ran on a single one (France: the tier pieces took most of the render time on one
-     core). Same rows, in the same order. *)
-  Db.materialize db raw
+  let path = Printf.sprintf "render/tier%d" index in
+  let stats = new_collector () in
+  (* Each source runs its filter, row function and projection in parallel on all domains,
+     feeding the union and final Hilbert sort directly with no intermediate pieces table. *)
+  Db.materialize db path
     (Q.union
        (List.map
           (fun source ->
             source
             |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
-            |> transformed tier)
-          (sources ?lines ~tier tables)));
-  let pieces = Q.scan (Db.table db raw) in
-  (* The stored pieces, by name. *)
-  let b_col name = col ~ty:Type.bool name and l_col name = col ~ty:ints name and i_col name = col ~ty:Type.int name in
-  let int name r = Option.value ~default:0 (Row.get_opt r (col ~ty:Type.int name)) in
-  let totals = ref None in
-  (* Lengths taken in the scan (on all domains), not by the aggregate. *)
-  pieces
-  |> Q.select [ k_col; b_col "kept"; b_col "cut"; i_col "vertices_in"; E.list_length (l_col "lons") |> as_ "n" ]
-  |> Q.group_by []
-       [
-         Agg.sum E.(to_int (k_col = int 0)) |> as_ "input";
-         Agg.sum E.(to_int (not (b_col "kept"))) |> as_ "dropped";
-         Agg.sum E.(to_int ((b_col "cut") && k_col = int 0)) |> as_ "shattered";
-         Agg.sum (E.to_int (b_col "kept")) |> as_ "rows";
-         Agg.sum (i_col "vertices_in") |> as_ "vertices_in";
-         Agg.sum (i_col "n") |> as_ "vertices_out";
-       ]
-  |> Q.iter_rows (fun r ->
-      totals :=
-        Some (int "input" r, int "dropped" r, int "shattered" r, int "rows" r, int "vertices_in" r, int "vertices_out" r));
-  let input, dropped, shattered, rows, vertices_in, vertices_out = Option.get !totals in
-  let class_vertices = Array.make Style.count 0 in
-  (* The lengths are taken before grouping: the group by sorts its input by class, and
-     sorting the whole geometry with it took France's last tier a quarter of an hour on
-     one domain. *)
-  pieces
-  |> Q.filter (b_col "kept")
-  |> Q.select [ cls_col; E.list_length (l_col "lons") |> as_ "n" ]
-  |> Q.group_by [ cls_col ] [ Agg.sum (i_col "n") |> as_ "v" ]
-  |> Q.iter_rows (fun r -> class_vertices.(Row.get r cls_col) <- int "v" r);
-  Db.materialize db path
-    (pieces
-    |> Q.filter (b_col "kept")
-    |> Q.select
-         [
-           cls_col;
-           bucket_col;
-           osm_type_col;
-           osm_id_col;
-           E.(if_ (b_col "cut") ~then_:(k_col + int 1) ~else_:(int 0)) |> as_ "piece";
-           (b_col "closed");
-           (l_col "lons");
-           (l_col "lats");
-           (l_col "parts");
-           (l_col "polygons");
-           (i_col "min_lon");
-           (i_col "min_lat");
-           (i_col "max_lon");
-           (i_col "max_lat");
-           (i_col "hilbert");
-         ]
+            |> transformed stats tier)
+          (sources ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
-  Db.drop db raw;
-  (Db.table db path ~def:Feature.def, { input; dropped; shattered; rows; vertices_in; vertices_out; class_vertices })
+  (Db.table db path ~def:Feature.def, finalize_stats stats)

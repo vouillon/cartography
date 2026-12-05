@@ -248,39 +248,42 @@ module Line = struct
   let complete = Table.bool def "complete"
 end
 
-let tags_func name f (keys : string list E.t) values =
-  E.func2 name Type.(list string) Type.(list string) Type.int (fun k v -> f (Rules.zip k v)) keys values
-
-(* The first (or last) node of a way in its direction of travel. *)
-let end_node name ~last cls (keys : string list E.t) values first_node last_node =
-  E.func (name ^ "_node") Type.int
-    [ (Type.int, cls); (Type.(list string), keys); (Type.(list string), values); (Type.int, first_node); (Type.int, last_node) ]
-    (fun c k v f l -> if (Layering.oneway c (Rules.zip k v) < 0) <> last then l else f)
-
 let classified ?(directed = true) (t : Build.tables) =
   let source (module M : F.LINES) table =
-    let cls = col ~ty:Type.int "cls" in
-    let bucket =
-      E.func "bucket" Type.int
-        [ (Type.int, cls); (Type.(list string), M.tag_keys); (Type.(list string), M.tag_values) ]
-        (fun c keys values ->
-          let tags = Rules.zip keys values in
-          if directed then Layering.bucket c tags else Layering.level c tags)
-    in
     Q.scan table
-    |> Q.with_column "cls" (Build.style_class Line M.tag_keys M.tag_values)
-    |> Q.filter E.(cls >= int 0)
+    |> Q.flat_map "classify_line" Line.def
+         [ M.osm_id; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
+         (fun r out ->
+           let tags = Rules.zip (Row.get r M.tag_keys) (Row.get r M.tag_values) in
+           let c = Style.classify Line tags in
+           if c >= 0 then begin
+             let b = if directed then Layering.bucket c tags else Layering.level c tags in
+             let st = state tags in
+             let back = Layering.oneway c tags < 0 in
+             let lons = Row.get r M.lons and lats = Row.get r M.lats in
+             let f = Row.get r M.first_node and l = Row.get r M.last_node in
+             Rows.add out (fun o ->
+                 Record.set o Line.osm_id (Row.get r M.osm_id);
+                 Record.set o Line.cls c;
+                 Record.set o Line.bucket b;
+                 Record.set o Line.state st;
+                 Record.set o Line.lons (if back then List.rev lons else lons);
+                 Record.set o Line.lats (if back then List.rev lats else lats);
+                 Record.set o Line.first_node (if back then l else f);
+                 Record.set o Line.last_node (if back then f else l);
+                 Record.set o Line.complete (Row.get r M.complete))
+           end)
     |> Q.select
          [
-           M.osm_id |> as_ "osm_id";
-           cls |> as_ "cls";
-           bucket |> as_ "bucket";
-           tags_func "state" state M.tag_keys M.tag_values |> as_ "state";
-           oriented "oriented_lons" cls M.tag_keys M.tag_values M.lons |> as_ "lons";
-           oriented "oriented_lats" cls M.tag_keys M.tag_values M.lats |> as_ "lats";
-           end_node "first" ~last:false cls M.tag_keys M.tag_values M.first_node M.last_node |> as_ "first_node";
-           end_node "last" ~last:true cls M.tag_keys M.tag_values M.first_node M.last_node |> as_ "last_node";
-           M.complete |> as_ "complete";
+           Line.osm_id;
+           Line.cls;
+           Line.bucket;
+           Line.state;
+           Line.lons;
+           Line.lats;
+           Line.first_node;
+           Line.last_node;
+           Line.complete;
          ]
   in
   Q.union [ source (module F.Lines) t.lines; source (module F.Coastlines) t.coastlines ] |> Q.bind Line.def

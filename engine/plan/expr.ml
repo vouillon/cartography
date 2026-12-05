@@ -249,35 +249,45 @@ let record_out (r : record_udf) =
     slots = Array.make (Array.length fields) Unset;
   }
 
+let reset_record_out (out : record_out) =
+  Array.fill out.slots 0 (Array.length out.slots) Unset
+
 let record_set : type a. record_out -> a t -> a option -> unit =
  fun out e v ->
-  let fail fmt = Error.fail ("Record.set (%s): " ^^ fmt) out.out_name in
   let name =
-    match strip e with
-    | Any (Column c) when c.table.id = out.out_origin.id -> c.name
-    | Any (Column c) ->
-        fail "%s.%s is not an output; the outputs are the columns of %s" c.table.table
-          c.name out.out_origin.table
-    | Any (Name (n, _)) -> n
-    | _ -> fail "%s is not an output column" (describe e)
+    match e with
+    | Column c when c.table.id = out.out_origin.id -> c.name
+    | Name (n, _) -> n
+    | _ -> (
+        match strip e with
+        | Any (Column c) when c.table.id = out.out_origin.id -> c.name
+        | Any (Column c) ->
+            Error.fail "Record.set (%s): %s.%s is not an output; the outputs are the columns of %s"
+              out.out_name c.table.table c.name out.out_origin.table
+        | Any (Name (n, _)) -> n
+        | _ -> Error.fail "Record.set (%s): %s is not an output column" out.out_name (describe e))
   in
+  let fields = out.fields in
+  let n = Array.length fields in
   let rec find k =
-    if k >= Array.length out.fields then
-      fail "no output %s; the outputs are %s" name
-        (String.concat ", " (Array.to_list (Array.map fst out.fields)))
-    else if fst out.fields.(k) = name then k
+    if k >= n then
+      Error.fail "Record.set (%s): no output %s; the outputs are %s" out.out_name name
+        (String.concat ", " (Array.to_list (Array.map fst fields)))
+    else if fst (Array.unsafe_get fields k) = name then k
     else find (k + 1)
   in
   let k = find 0 in
-  let (Type.Any declared) = snd out.fields.(k) in
+  let (Type.Any declared) = snd (Array.unsafe_get fields k) in
   match static_type e with
-  | None -> fail "the type of %s is not known here; write col ~ty" (describe e)
+  | None ->
+      Error.fail "Record.set (%s): the type of %s is not known here; write col ~ty" out.out_name
+        (describe e)
   | Some ty -> (
       match Type.equal ty declared with
       | None ->
-          fail "%s has type %s, used as %s" name (Type.to_string declared)
-            (Type.to_string ty)
+          Error.fail "Record.set (%s): %s has type %s, used as %s" out.out_name name
+            (Type.to_string declared) (Type.to_string ty)
       | Some Equal -> (
           match v with
-          | Some v -> out.slots.(k) <- Set (ty, v)
-          | None -> out.slots.(k) <- Unset))
+          | Some v -> Array.unsafe_set out.slots k (Set (ty, v))
+          | None -> Array.unsafe_set out.slots k Unset))

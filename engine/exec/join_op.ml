@@ -452,13 +452,24 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
   in
   (* Right rows by global number, [-1] giving nulls: gathered from the chunks, without
      concatenating them. *)
-  let starts = Array.make (Array.length chunks + 1) 0 in
+  let nchunks = Array.length chunks in
+  let starts = Array.make (nchunks + 1) 0 in
   Array.iteri (fun c cols -> starts.(c + 1) <- starts.(c) + length cols) chunks;
+  let uniform =
+    if nchunks <= 1 then 0
+    else
+      let l0 = starts.(1) in
+      let ok = ref (l0 > 0 && starts.(nchunks) - starts.(nchunks - 1) <= l0) in
+      for c = 1 to nchunks - 2 do
+        if starts.(c + 1) - starts.(c) <> l0 then ok := false
+      done;
+      if !ok then l0 else 0
+  in
   let chunk_of j =
-    let lo = ref 0 and hi = ref (Array.length chunks - 1) in
+    let lo = ref 0 and hi = ref (nchunks - 1) in
     while !lo < !hi do
       let mid = (!lo + !hi + 1) / 2 in
-      if starts.(mid) <= j then lo := mid else hi := mid - 1
+      if Array.unsafe_get starts mid <= j then lo := mid else hi := mid - 1
     done;
     !lo
   in
@@ -474,11 +485,32 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
       chunks.(0)
   in
   let gather_right rows =
-    if Array.length chunks = 1 then gather_all chunks.(0) rows
-    else
-      let ids = Array.map (fun j -> if j < 0 then -1 else chunk_of j) rows in
-      let offsets = Array.mapi (fun k j -> if j < 0 then 0 else j - starts.(ids.(k))) rows in
+    if nchunks = 1 then gather_all chunks.(0) rows
+    else begin
+      let n = Array.length rows in
+      let ids = Array.make n 0 and offsets = Array.make n 0 in
+      if uniform > 0 then
+        for k = 0 to n - 1 do
+          let j = Array.unsafe_get rows k in
+          if j < 0 then Array.unsafe_set ids k (-1)
+          else begin
+            let c = j / uniform in
+            Array.unsafe_set ids k c;
+            Array.unsafe_set offsets k (j - (c * uniform))
+          end
+        done
+      else
+        for k = 0 to n - 1 do
+          let j = Array.unsafe_get rows k in
+          if j < 0 then Array.unsafe_set ids k (-1)
+          else begin
+            let c = chunk_of j in
+            Array.unsafe_set ids k c;
+            Array.unsafe_set offsets k (j - Array.unsafe_get starts c)
+          end
+        done;
       Array.map (fun g -> g ids offsets) gatherers
+    end
   in
   { index; gather_right }
 

@@ -92,20 +92,25 @@ let get d code =
 let empty_slot = -1l
 
 (* FNV-1a over the bytes (on 63-bit ints, so the offset basis loses its top bit), made non-negative. *)
-let hash_bytes get n =
+let hash_string s =
   let h = ref 0x4bf29ce484222325 in
-  for k = 0 to n - 1 do
-    h := (!h lxor Char.code (get k)) * 0x100000001b3
+  for k = 0 to String.length s - 1 do
+    h := (!h lxor Char.code (String.unsafe_get s k)) * 0x100000001b3
   done;
   !h land max_int
 
-let hash_string s = hash_bytes (String.unsafe_get s) (String.length s)
+let hash_base (data : chars) o n =
+  let h = ref 0x4bf29ce484222325 in
+  for k = 0 to n - 1 do
+    h := (!h lxor Char.code (A.unsafe_get data (o + k))) * 0x100000001b3
+  done;
+  !h land max_int
 
 let hash_code d code =
   if code >= d.base then hash_string d.tail.(code - d.base)
   else
     let o = start d code in
-    hash_bytes (fun k -> A.unsafe_get d.data (o + k)) (stop d code - o)
+    hash_base d.data o (stop d code - o)
 
 (* String [code] of [d] equals [s]. *)
 let equal_code d code s =
@@ -215,29 +220,39 @@ let add d s =
       ix.count <- ix.count + 1;
       code
 
-(* Byte [k] of a string: base strings are read in place. *)
+(* Byte [k] of a string: base strings are read in place without allocating closures. *)
+let compare_base_str (data : chars) o n1 s =
+  let n2 = String.length s in
+  let n = min n1 n2 in
+  let rec go k =
+    if k = n then Int.compare n1 n2
+    else
+      let a = A.unsafe_get data (o + k) and b = String.unsafe_get s k in
+      if a = b then go (k + 1) else Char.compare a b
+  in
+  go 0
+
 let compare d1 c1 d2 c2 =
   if c1 < 0 || c1 >= size d1 || c2 < 0 || c2 >= size d2 then invalid_arg "Dict.compare";
   match (c1 >= d1.base, c2 >= d2.base) with
   | true, true -> String.compare d1.tail.(c1 - d1.base) d2.tail.(c2 - d2.base)
-  | _ ->
-      let char_of d c =
-        if c >= d.base then
-          let s = d.tail.(c - d.base) in
-          ((fun k -> String.unsafe_get s k), String.length s)
-        else
-          let o = start d c in
-          ((fun k -> A.unsafe_get d.data (o + k)), stop d c - o)
-      in
-      let g1, n1 = char_of d1 c1 and g2, n2 = char_of d2 c2 in
+  | false, false ->
+      let o1 = start d1 c1 and o2 = start d2 c2 in
+      let n1 = stop d1 c1 - o1 and n2 = stop d2 c2 - o2 in
       let n = min n1 n2 in
       let rec go k =
         if k = n then Int.compare n1 n2
         else
-          let a = g1 k and b = g2 k in
+          let a = A.unsafe_get d1.data (o1 + k) and b = A.unsafe_get d2.data (o2 + k) in
           if a = b then go (k + 1) else Char.compare a b
       in
       go 0
+  | false, true ->
+      let o1 = start d1 c1 in
+      compare_base_str d1.data o1 (stop d1 c1 - o1) d2.tail.(c2 - d2.base)
+  | true, false ->
+      let o2 = start d2 c2 in
+      -(compare_base_str d2.data o2 (stop d2 c2 - o2) d1.tail.(c1 - d1.base))
 
 let set_persistent d = d.persistent <- true
 let persistent d = d.persistent

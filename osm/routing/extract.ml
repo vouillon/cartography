@@ -28,16 +28,28 @@ let tags g key value =
 
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
 
-(* The speed of a way for a profile and direction, from the way's tags. *)
-let way_speed (p : Profile.t) d =
-  Agg.udf
-    (p.name ^ "_" ^ dir_name d ^ "_kmh")
-    Type.int [ Way_tags.key; Way_tags.value ]
-    (fun g out ->
-      let s = p.way (tags g Way_tags.key Way_tags.value) in
-      match if d = Forward then s.forward else s.backward with
-      | Some kmh -> Builder.add out kmh
-      | None -> Builder.add_null out)
+module Way_speeds = struct
+  let def = Table.define "way_speeds"
+
+  let cols =
+    List.map
+      (fun (p : Profile.t) ->
+        ( p,
+          Table.int def (p.name ^ "_" ^ dir_name Profile.Forward ^ "_kmh"),
+          Table.int def (p.name ^ "_" ^ dir_name Profile.Backward ^ "_kmh") ))
+      Profile.all
+end
+
+(* All profile speeds (both directions) computed together once per way. *)
+let way_speeds =
+  Agg.udf_record "way_speeds" Way_speeds.def [ Way_tags.key; Way_tags.value ] (fun g out ->
+      let ts = tags g Way_tags.key Way_tags.value in
+      List.iter
+        (fun ((p : Profile.t), fwd_col, bwd_col) ->
+          let s = p.way ts in
+          Record.set_opt out fwd_col s.forward;
+          Record.set_opt out bwd_col s.backward)
+        Way_speeds.cols)
 
 (* Whether a node blocks a profile, from the node's tags. *)
 let node_blocks (p : Profile.t) =
@@ -57,7 +69,6 @@ let ways base =
            Way_tags.key = string "highway"
            || (Way_tags.key = string "route" && Way_tags.value = string "ferry"))
   in
-  let speeds = each_profile (fun p -> both_directions (fun d -> E.Any (way_speed p d))) in
   let open_somewhere =
     List.concat_map (fun p -> both_directions (fun d -> E.(not (is_null (Ways.speed p d))))) Profile.all
     |> function
@@ -66,7 +77,7 @@ let ways base =
   in
   Q.scan base.way_tags
   |> Q.semi_join ~on:[ (Way_tags.way, Way_tags.way) ] (candidates |> Q.alias "candidate")
-  |> Q.group_by [ Way_tags.way ] speeds
+  |> Q.group_by [ Way_tags.way ] [ way_speeds ]
   |> Q.bind Ways.def
   |> Q.filter open_somewhere
 

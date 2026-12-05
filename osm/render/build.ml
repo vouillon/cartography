@@ -51,25 +51,92 @@ let centres t =
      not declared unique on (osm_type, osm_id). *)
   |> Q.group_by [ P.osm_type; P.osm_id ] [ Agg.first (col "lon") |> as_ "lon"; Agg.first (col "lat") |> as_ "lat" ]
 
+(* In-place 3-way quickselect on an int32 bigarray: returns the k-th smallest value. *)
+let select_i32 (a : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) n k =
+  let module A = Bigarray.Array1 in
+  let swap i j =
+    let t = A.unsafe_get a i in
+    A.unsafe_set a i (A.unsafe_get a j);
+    A.unsafe_set a j t
+  in
+  let lo = ref 0 and hi = ref (n - 1) in
+  let done_ = ref false in
+  while (not !done_) && !lo < !hi do
+    let l = !lo and r = !hi in
+    let m = l + ((r - l) lsr 1) in
+    if A.unsafe_get a m < A.unsafe_get a l then swap l m;
+    if A.unsafe_get a r < A.unsafe_get a l then swap l r;
+    if A.unsafe_get a r < A.unsafe_get a m then swap m r;
+    let pivot = A.unsafe_get a m in
+    let lt = ref l and i = ref l and gt = ref r in
+    while !i <= !gt do
+      let v = A.unsafe_get a !i in
+      if v < pivot then begin
+        swap !lt !i;
+        incr lt;
+        incr i
+      end
+      else if v > pivot then begin
+        swap !i !gt;
+        decr gt
+      end
+      else incr i
+    done;
+    if k < !lt then hi := !lt - 1
+    else if k > !gt then lo := !gt + 1
+    else done_ := true
+  done;
+  Int32.to_int (A.unsafe_get a k)
+
 (* The extent of the bulk of the data: from the 0.1th to the 99.9th percentile of the
    centres of the filled areas, on each axis. Lines, boundaries and the few areas that
    reach far beyond the extract are left out: the Rhine and its banks run from
    Liechtenstein to Lake Constance, the maritime boundary of Monaco would make its
    extent twenty times too large. *)
 let extent t =
-  let n = Table.length (Q.to_table (centres t)) in
-  let range axis =
-    let ranks = [ n / 1000; n - 1 - (n / 1000) ] in
-    let values = ref [] in
-    centres t
-    |> Q.window ~within:[] ~order_by:[ col axis; P.osm_type; P.osm_id ] [ Win.index |> as_ "rank" ]
-    |> Q.filter (E.func1 "is_percentile" Type.int Type.bool (fun r -> List.mem r ranks) (col "rank"))
-    |> Q.iter_rows (fun r -> values := Row.get r (col ~ty:Type.int axis) :: !values);
-    match !values with [ hi; lo ] -> Some (lo, hi) | [ v ] -> Some (v, v) | _ -> None
+  let module A = Bigarray.Array1 in
+  let cap = ref 1024 in
+  let lons = ref (A.create Bigarray.int32 Bigarray.c_layout !cap) in
+  let lats = ref (A.create Bigarray.int32 Bigarray.c_layout !cap) in
+  let n = ref 0 in
+  let ensure needed =
+    if needed > !cap then begin
+      let c = ref !cap in
+      while !c < needed do
+        c := 2 * !c
+      done;
+      let nl = A.create Bigarray.int32 Bigarray.c_layout !c in
+      let nt = A.create Bigarray.int32 Bigarray.c_layout !c in
+      A.blit (A.sub !lons 0 !n) (A.sub nl 0 !n);
+      A.blit (A.sub !lats 0 !n) (A.sub nt 0 !n);
+      lons := nl;
+      lats := nt;
+      cap := !c
+    end
   in
-  match (range "lon", range "lat") with
-  | Some (min_lon, max_lon), Some (min_lat, max_lat) -> Some (min_lon, min_lat, max_lon, max_lat)
-  | _ -> None
+  let lon_col = col ~ty:Type.int "lon" and lat_col = col ~ty:Type.int "lat" in
+  centres t
+  |> Q.iter_batches (fun b ->
+         let len = Batch.length b in
+         if len > 0 then begin
+           ensure (!n + len);
+           let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
+           let xs = !lons and ys = !lats and base = !n in
+           for i = 0 to len - 1 do
+             A.unsafe_set xs (base + i) (Int32.of_int (Slice.get lc i));
+             A.unsafe_set ys (base + i) (Int32.of_int (Slice.get tc i))
+           done;
+           n := base + len
+         end);
+  let n = !n in
+  if n = 0 then None
+  else
+    let lo_rank = n / 1000 and hi_rank = n - 1 - (n / 1000) in
+    let min_lon = select_i32 !lons n lo_rank in
+    let max_lon = if hi_rank = lo_rank then min_lon else select_i32 !lons n hi_rank in
+    let min_lat = select_i32 !lats n lo_rank in
+    let max_lat = if hi_rank = lo_rank then min_lat else select_i32 !lats n hi_rank in
+    Some (min_lon, min_lat, max_lon, max_lat)
 
 let deg x = float x *. 1e-7
 

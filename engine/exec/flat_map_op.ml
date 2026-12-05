@@ -6,6 +6,9 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
   let udf =
     { Expr.r_name = name; origin; outputs = Array.to_list outputs; r_inputs = []; r_f = (fun _ _ -> ()) }
   in
+  let r = Expr.record_out udf in
+  let sources = Array.make batch_size 0 in
+  let ordinals = if ordinal then Array.make batch_size 0 else [||] in
   let push (b : Batch.t) =
     let b = Keys.compact b in
     let n = b.length in
@@ -22,45 +25,46 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
           kept
       in
       let builders = ref (new_builders ()) in
-      let sources = ref [] and ordinals = ref [] and count = ref 0 in
+      let count = ref 0 in
       let flush () =
-        if !count > 0 then begin
-          let rows = Array.of_list (List.rev !sources) in
-          let pass = Array.map (fun j -> let (Column.Any c) = b.columns.(j) in Column.Any (Column.gather c rows)) passthrough in
+        let c = !count in
+        if c > 0 then begin
+          let rows = Array.sub sources 0 c in
+          let pass = Array.map (fun j -> let (Column.Any col) = b.columns.(j) in Column.Any (Column.gather col rows)) passthrough in
           let outs = Array.map (fun (Builder.Any bld) -> Column.Any (Builder.finish bld)) !builders in
           let ord =
             if ordinal then
-              [| Column.Any (Column.of_ints (Engine_buffer.init Engine_buffer.int64 !count
-                   (let a = Array.of_list (List.rev !ordinals) in fun i -> Int64.of_int a.(i)))) |]
+              [| Column.Any (Column.of_ints (Engine_buffer.init Engine_buffer.int64 c
+                   (fun i -> Int64.of_int (Array.unsafe_get ordinals i)))) |]
             else [||]
           in
-          sink.push { length = !count; columns = Array.concat [ pass; outs; ord ]; selection = None };
+          sink.push { length = c; columns = Array.concat [ pass; outs; ord ]; selection = None };
           builders := new_builders ();
-          sources := [];
-          ordinals := [];
           count := 0
         end
       in
       for i = 0 to n - 1 do
         let rank = ref 0 in
         call i (fun set ->
-            let r = Expr.record_out udf in
+            Expr.reset_record_out r;
             set r;
-            Array.iteri
-              (fun j k ->
-                let (Builder.Any bld) = !builders.(j) in
-                match r.slots.(k) with
-                | Expr.Unset -> Builder.add_null bld
-                | Expr.Set (ty, v) -> (
-                    match Type.equal ty (Builder.ty bld) with
-                    | Some Equal -> Builder.add bld v
-                    | None -> assert false (* checked by Record.set *)))
-              kept;
-            sources := i :: !sources;
-            ordinals := !rank :: !ordinals;
+            let bs = !builders in
+            for j = 0 to Array.length kept - 1 do
+              let k = Array.unsafe_get kept j in
+              let (Builder.Any bld) = Array.unsafe_get bs j in
+              match Array.unsafe_get r.slots k with
+              | Expr.Unset -> Builder.add_null bld
+              | Expr.Set (ty, v) -> (
+                  match Type.equal ty (Builder.ty bld) with
+                  | Some Equal -> Builder.add bld v
+                  | None -> assert false (* checked by Record.set *))
+            done;
+            let c = !count in
+            Array.unsafe_set sources c i;
+            if ordinal then Array.unsafe_set ordinals c !rank;
             incr rank;
-            incr count;
-            if !count >= batch_size then flush ())
+            count := c + 1;
+            if c + 1 >= batch_size then flush ())
       done;
       flush ()
     end

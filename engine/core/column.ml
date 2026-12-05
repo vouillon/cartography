@@ -165,14 +165,16 @@ module Builder = struct
     mutable length : int;
     mutable validity : B.uint8s;
     mutable has_null : bool;
+    nullable : bool;
   }
 
   type any = Any : 'a t -> any
 
   let initial = 16
+  let empty_validity = B.create B.uint8 0
 
-  let rec create : type a. ?capacity:int -> ?dict:Dict.t -> a Type.t -> a t =
-   fun ?(capacity = initial) ?dict ty ->
+  let rec create_gen : type a. nullable:bool -> ?capacity:int -> ?dict:Dict.t -> a Type.t -> a t =
+   fun ~nullable ?(capacity = initial) ?dict ty ->
     let capacity = max 1 capacity in
     let store : a store =
       match ty with
@@ -185,19 +187,25 @@ module Builder = struct
       | Type.List elt ->
           let offsets = B.create B.int64 (capacity + 1) in
           A.set offsets 0 0L;
-          Lists { offsets; values = create ?dict elt }
+          Lists { offsets; values = create_gen ~nullable:false ?dict elt }
     in
-    { ty; store; length = 0; validity = B.create B.uint8 capacity; has_null = false }
+    let validity = if nullable then B.create B.uint8 capacity else empty_validity in
+    { ty; store; length = 0; validity; has_null = false; nullable }
+
+  let create ?capacity ?dict ty = create_gen ~nullable:true ?capacity ?dict ty
 
   let ty b = b.ty
   let length b = b.length
 
   (* Makes room for one more row and records its validity. *)
   let reserve b ~valid =
-    let n = b.length in
-    b.validity <- grow B.uint8 b.validity (n + 1);
-    A.set b.validity n (if valid then 1 else 0);
-    if not valid then b.has_null <- true
+    if b.nullable then begin
+      let n = b.length in
+      b.validity <- grow B.uint8 b.validity (n + 1);
+      A.unsafe_set b.validity n (if valid then 1 else 0);
+      if not valid then b.has_null <- true
+    end
+    else if not valid then invalid_arg "Builder: null element in non-nullable column"
 
   let rec add : type a. a t -> a -> unit =
    fun b v ->
@@ -279,19 +287,22 @@ module Builder = struct
    fun b c ~pos ~len ->
     if pos < 0 || len < 0 || pos + len > c.length then invalid_arg "Builder.append";
     let n = b.length in
-    b.validity <- grow B.uint8 b.validity (n + len);
-    (match c.validity with
-    | None ->
-        if len < 32 then
+    if b.nullable then begin
+      b.validity <- grow B.uint8 b.validity (n + len);
+      match c.validity with
+      | None ->
+          if len < 32 then
+            for k = 0 to len - 1 do
+              A.unsafe_set b.validity (n + k) 1
+            done
+          else A.fill (A.sub b.validity n len) 1
+      | Some v ->
+          copy_u8 v pos b.validity n len;
           for k = 0 to len - 1 do
-            A.unsafe_set b.validity (n + k) 1
+            if A.unsafe_get v (pos + k) = 0 then b.has_null <- true
           done
-        else A.fill (A.sub b.validity n len) 1
-    | Some v ->
-        copy_u8 v pos b.validity n len;
-        for k = 0 to len - 1 do
-          if A.unsafe_get v (pos + k) = 0 then b.has_null <- true
-        done);
+    end
+    else if c.validity <> None then invalid_arg "Builder.append: nulls in non-nullable column";
     (match (b.store, c.data) with
     | Ints s, Ints src ->
         s.buf <- grow B.int64 s.buf (n + len);
@@ -479,73 +490,173 @@ let rec gather : type a. a t -> int array -> a t =
   in
   { c with length = n; data; validity }
 
+(* Typed multi-chunk gatherers: monomorphic in the Bigarray element kind so ocamlopt
+   inlines element loads/stores instead of calling caml_ba_get_1 / caml_ba_set_1. *)
+let gather_chunks_i64 (src : B.int64s array) n nulls (ids : int array) (offsets : int array) =
+  let dst = B.create B.int64 n in
+  if not nulls then
+    for k = 0 to n - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
+    done
+  else
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k
+          (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
+      else A.unsafe_set dst k 0L
+    done;
+  dst
+
+let gather_chunks_f64 (src : B.float64s array) n nulls (ids : int array) (offsets : int array) =
+  let dst = B.create B.float64 n in
+  if not nulls then
+    for k = 0 to n - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
+    done
+  else
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k
+          (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
+      else A.unsafe_set dst k 0.
+    done;
+  dst
+
+let gather_chunks_i32 (src : B.int32s array) n nulls (ids : int array) (offsets : int array) =
+  let dst = B.create B.int32 n in
+  if not nulls then
+    for k = 0 to n - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
+    done
+  else
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k
+          (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
+      else A.unsafe_set dst k 0l
+    done;
+  dst
+
+let gather_chunks_bool (src : B.uint8s array) n nulls (ids : int array) (offsets : int array) =
+  let dst = B.create B.uint8 n in
+  if not nulls then
+    for k = 0 to n - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k
+        (if A.unsafe_get s (Array.unsafe_get offsets k) <> 0 then 1 else 0)
+    done
+  else
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k
+          (if A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k) <> 0 then 1
+           else 0)
+      else A.unsafe_set dst k 0
+    done;
+  dst
+
 (* Rows [offsets.(k)] of [chunks.(ids.(k))]: typed loops when every chunk has the same
    representation (and dictionary), a builder otherwise. *)
 (* What depends only on the chunks is computed once: the returned function is called per
    batch (a lookup join over thousands of chunks). *)
 let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t =
   let nchunks = Array.length chunks in
-  let no_validity = Array.for_all (fun c -> c.validity = None) chunks in
+  let lengths = Array.map (fun c -> c.length) chunks in
+  let validities = Array.map (fun c -> c.validity) chunks in
+  let no_validity = Array.for_all Option.is_none validities in
   let check ids offsets =
     let n = Array.length ids in
     if Array.length offsets <> n then invalid_arg "Column.gather_chunks";
     let nulls = ref false in
     for k = 0 to n - 1 do
-      let c = ids.(k) in
+      let c = Array.unsafe_get ids k in
       if c = -1 then nulls := true
-      else if c < 0 || c >= nchunks || offsets.(k) < 0 || offsets.(k) >= chunks.(c).length then
-        invalid_arg "Column.gather_chunks: index out of bounds"
+      else
+        let o = Array.unsafe_get offsets k in
+        if c < 0 || c >= nchunks || o < 0 || o >= Array.unsafe_get lengths c then
+          invalid_arg "Column.gather_chunks: index out of bounds"
     done;
     !nulls
   in
   let validity n nulls ids offsets =
     if (not nulls) && no_validity then None
     else
-      Some
-        (B.init B.uint8 n (fun k ->
-             if ids.(k) < 0 then 0
-             else
-               match chunks.(ids.(k)).validity with
-               | None -> 1
-               | Some v -> A.unsafe_get v offsets.(k)))
-  in
-  (* A null row reads row 0 of chunk 0 (any valid position), then is masked. *)
-  let id nulls ids k = if nulls then max 0 (Array.unsafe_get ids k) else Array.unsafe_get ids k in
-  let off nulls ids offsets k =
-    if nulls && Array.unsafe_get ids k < 0 then 0 else Array.unsafe_get offsets k
+      let v = B.create B.uint8 n in
+      let has_null = ref false in
+      if no_validity then
+        for k = 0 to n - 1 do
+          if Array.unsafe_get ids k < 0 then begin
+            has_null := true;
+            A.unsafe_set v k 0
+          end
+          else A.unsafe_set v k 1
+        done
+      else
+        for k = 0 to n - 1 do
+          let c = Array.unsafe_get ids k in
+          let ok =
+            if c < 0 then 0
+            else
+              match Array.unsafe_get validities c with
+              | None -> 1
+              | Some cv -> A.unsafe_get cv (Array.unsafe_get offsets k)
+          in
+          if ok = 0 then has_null := true;
+          A.unsafe_set v k ok
+        done;
+      if !has_null then Some v else None
   in
   if nchunks = 1 then fun ids offsets ->
     let nulls = check ids offsets in
     gather chunks.(0) (if nulls then Array.mapi (fun k o -> if ids.(k) < 0 then -1 else o) offsets else offsets)
+  else if nchunks = 0 then fun ids offsets ->
+    ignore (check ids offsets : bool);
+    invalid_arg "Column.gather_chunks: no chunk"
   else
     let same_dict =
-      nchunks > 0
-      &&
       match chunks.(0).data with
       | Strings { dict; _ } ->
           Array.for_all (fun (c : string t) -> match c.data with Strings s -> s.dict == dict) chunks
       | _ -> false
     in
-    let typed (type e f) (src : (e, f) B.t array) (kind : (e, f) Bigarray.kind) n nulls ids offsets =
-      let dst = B.create kind n in
-      for k = 0 to n - 1 do
-        A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src (id nulls ids k)) (off nulls ids offsets k))
-      done;
-      dst
-    in
-    if nchunks = 0 then fun ids offsets -> ignore (check ids offsets); invalid_arg "Column.gather_chunks: no chunk"
-    else
     match chunks.(0).data with
     | Ints _ ->
         let src = Array.map (fun (c : int t) -> match c.data with Ints x -> x) chunks in
         fun ids offsets ->
           let nulls = check ids offsets and n = Array.length ids in
-          { (chunks.(0)) with length = n; data = Ints (typed src B.int64 n nulls ids offsets); validity = validity n nulls ids offsets }
+          {
+            (chunks.(0)) with
+            length = n;
+            data = Ints (gather_chunks_i64 src n nulls ids offsets);
+            validity = validity n nulls ids offsets;
+          }
     | Floats _ ->
         let src = Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks in
         fun ids offsets ->
           let nulls = check ids offsets and n = Array.length ids in
-          { (chunks.(0)) with length = n; data = Floats (typed src B.float64 n nulls ids offsets); validity = validity n nulls ids offsets }
+          {
+            (chunks.(0)) with
+            length = n;
+            data = Floats (gather_chunks_f64 src n nulls ids offsets);
+            validity = validity n nulls ids offsets;
+          }
+    | Bools _ ->
+        let src = Array.map (fun (c : bool t) -> match c.data with Bools x -> x) chunks in
+        fun ids offsets ->
+          let nulls = check ids offsets and n = Array.length ids in
+          {
+            (chunks.(0)) with
+            length = n;
+            data = Bools (gather_chunks_bool src n nulls ids offsets);
+            validity = validity n nulls ids offsets;
+          }
     | Strings { dict; _ } when same_dict ->
         let src = Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks in
         fun ids offsets ->
@@ -553,7 +664,7 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
           {
             (chunks.(0)) with
             length = n;
-            data = Strings { codes = typed src B.int32 n nulls ids offsets; dict };
+            data = Strings { codes = gather_chunks_i32 src n nulls ids offsets; dict };
             validity = validity n nulls ids offsets;
           }
     | _ ->

@@ -1,0 +1,379 @@
+# Columnar Query Engine Performance Review
+
+## Executive Summary
+
+The columnar query engine (`engine/` + `kernels-rs/`) is a compact (~7,500 lines of OCaml, 105 lines of Rust), well-structured system with strong foundations: off-heap `Bigarray` columns, global dictionary encoding with an off-heap hash index, property-driven sort elimination (`sorted_by`, `unique`, `monotone`), top-down column pruning, zone-map skipping, budgeted out-of-core spilling, and deterministic OCaml 5 domain-pool parallelism.
+
+Cross-referencing the implementation against the France end-to-end profiles in `bench/m10-france.md` (where **storage codec accounts for 23% of CPU, GC 20%, OCaml runtime/stdlib 15%, columns/eval 12%, and kernel/page faults 12%**, with **~26–34% of wall time still serial**) reveals concrete, high-leverage bottlenecks in three areas:
+
+1. **Engine hot-path bugs and boundary overhead**: a polymorphic `Bigarray` loop in `Column.chunk_gatherer` causing a C call and heap boxing per element on every multi-chunk lookup join; per-row/per-group schema resolution, string formatting, and `record_out` allocation in `Row.get`, `Record.set`, and `Group.column`; and an expensive `Bigarray → list → array → list → Builder` round-trip whenever list columns cross into UDFs.
+2. **Storage codec & out-of-core execution**: scratch spills pay the full archival `Column_file` codec (multi-pass RLE trials, unused zone maps, checksums, and word-by-word `Bytes` serialization); `kernels-rs` is barely wired in (even the existing `delta_decode_int64` kernel is unused by `Codec.prefix_sum`); and `lookup_join_partitioned` decodes the entire build table twice, partitions probes on 1 domain, and emits ~60,000 single-batch spills that prevent parallel final merges.
+3. **Consumer query patterns**: `Build.extent` classifies and sorts 57M polygons three times; `Tiers.build` materializes `tierK-pieces` (759M vertices) to disk and scans it three times (including sorting all rows by `cls` just to sum 30 class counts); `Line_merge` re-zips tags 7× per row and executes its classification scan 4×; `Extract.ways` runs 6 separate tag UDFs instead of 1 `udf_record`; and `Chunk_build` uses `Q.iter_rows` with 10 `Row.get` calls per feature plus per-polygon `gettimeofday()` and shared atomic increments.
+
+---
+
+## 1. Baseline Profile Context (France, `--memory 2G`, 4 domains)
+
+From `bench/m10-france.md` (assembly: 1,558–1,825 s wall / 3,873 s CPU; render: 2,712–3,022 s wall / 5,385 s CPU):
+
+| Category / Stage | France Share / Cost | Primary Causes Identified in Code |
+| :-- | --: | :-- |
+| Storage codec (`Engine_storage`) | **23% of assembly CPU** (48% `points`, 30% `polygons`, 27% `way_shapes`) | Archival multi-pass codec + checksum + unused zone maps used for scratch spills; scalar OCaml bitpacking; double validation on decode |
+| GC + OCaml runtime/stdlib | **20% GC + 15% stdlib** (42% combined in `areas`) | `Bigarray ↔ list` boxing on list columns; per-row `Row.get` (`Schema.resolve`), `Record.set`, `Group.column`, `Expr.record_out`; polymorphic `Bigarray` gather |
+| Columns & expression eval | **12% of assembly CPU** (19–26% in `polygons`, `absorbed`, `lines`) | Per-batch `Dict.find` mutex contention; per-row string tag UDFs; `Eval_ref` fallbacks (`Coalesce`, `List_append`); row-by-row `If` |
+| `way_shapes` (`way_nodes ⋈ nodes`) | **563–611 s wall, 1,157–1,241 s CPU** (37–48× IdF) | Partitioned lookup join decodes `nodes` twice, partitions probes on 1 domain, spills 60k single-batch chunks (disabling parallel merge), polymorphic `chunk_gatherer` |
+| Serial tails (≤ 1.5 cores busy) | **26–34% of assembly wall, 44% of render wall** | Single-domain probe partitioning, single-domain merge fallback, unpipelined `Table_file` writer, single-domain `Order_check`, `Build.extent`, `Line_merge` single-class groups |
+
+---
+
+## 2. Engine Hot-Path Bugs & Low-Hanging Wins
+
+### 2.1 Polymorphic `Bigarray` Access in `Column.chunk_gatherer`
+
+**Location**: `engine/core/column.ml` (lines 529–535)
+
+```ocaml
+let typed (type e f) (src : (e, f) B.t array) (kind : (e, f) Bigarray.kind) n nulls ids offsets =
+  let dst = B.create kind n in
+  for k = 0 to n - 1 do
+    A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src (id nulls ids k)) (off nulls ids offsets k))
+  done;
+  dst
+```
+
+- **Problem**: As documented elsewhere in the codebase (`engine/core/column.ml` lines 246–249, `engine/kernels/reference.ml` lines 3–5), a loop polymorphic in the `Bigarray.kind` cannot be specialized by `ocamlopt`. Every element read/write compiles to `caml_ba_get_1` / `caml_ba_set_1` C calls and heap-allocates a boxed `int64`/`float`/`int32`. In addition, `id` and `off` are called inside the loop and re-check `nulls` on every row, after `check` and `validity` have already scanned `ids` and `offsets`.
+- **Where it hurts**: Every multi-chunk lookup join (`way_shapes`, `points`, `edges`, `areas`) and `Sort_op.emit_sorted`.
+- **Fix**:
+  - Replace `typed` with monomorphic `gather_chunks_i64`, `gather_chunks_f64`, and `gather_chunks_i32`, each splitting `not nulls` (branchless tight loop) vs. `nulls` outside the loop.
+  - In `engine/exec/sort_op.ml` (lines 78–84), `emit_sorted` currently calls `Column.gather_chunks` *inside* the per-4,096-row batch loop (re-mapping chunk IDs into `used` and rebuilding `src` arrays and closures every batch). Hoist `Column.chunk_gatherer` once per column over `chunks` before the `while !pos < n` loop and pass chunk indices directly as `ids`.
+
+### 2.2 Per-Row / Per-Group Name Resolution, String Formatting, and `record_out` Allocation
+
+**Locations**:
+- `engine/engine.ml` lines 339–343 (`Row.get_opt`), lines 149–162 (`Group.column`)
+- `engine/plan/schema.ml` lines 47–101 (`Schema.resolve`)
+- `engine/plan/expr.ml` lines 243–283 (`record_out`, `record_set`)
+- `engine/exec/flat_map_op.ml` line 47, `engine/exec/group_op.ml` lines 93 and 300
+
+- **Problems**:
+  1. `Row.get` invokes `Schema.resolve` on **every single cell access**. Even on the success path, `Schema.resolve` formats `what` with `Expr.describe` / `Printf.sprintf`, allocates `List.init (Array.length s) Fun.id`, filters it, and compares names. On France tier 3, `chunk_build.ml` calls `Row.get` 10× per feature (> 700M calls); `tiers.ml` calls it 6× per feature.
+  2. `Flat_map_op.flat_map` and `Group_op` call `Expr.record_out` on **every emitted row** and **every group** (57M groups in `areas`), allocating `Array.of_list r.outputs` and `Array.make ... Unset` each time.
+  3. `Record.set` runs on **every output field of every emitted row**, stripping the expression, linearly scanning `out.fields` by string name, running `static_type` + `Type.equal`, and allocating a `Set (ty, v)` GADT box.
+  4. `Group_op.group_rows` allocates `Array.to_list (Array.mapi ...)` per group, and `Group.column` linearly searches it with `List.find_opt` + `Expr.same_ref` + `Type.equal` 5–7× per group.
+- **Fix**:
+  - **Zero-API-change fixes**:
+    - Pre-store `fields` as an array on `Expr.record_udf`, allocate one reusable `record_out` per operator instance (resetting `slots` via `Array.fill`), and keep `group.inputs` as an array indexed directly instead of converting to an association list per group.
+    - Delay `what` string formatting (`Expr.describe` / `Printf.sprintf`) in `Schema.resolve` so it only runs on error paths.
+  - **Bound accessor API** (high leverage for `flat_map`, `udf_record`, `iter_batches`):
+    - Allow resolving column handles and record-slot handles once per query/batch (e.g., `Row.bind` / `Record.field` / `Group.bind`), turning every hot per-row read/write into an O(1) array index without type equality checks or string comparisons.
+
+### 2.3 The `List` Column Boxing Round-Trip (`Bigarray → list → array → list → Builder`)
+
+**Locations**:
+- `engine/core/column.ml` lines 28–31 (`Column.get`), lines 185–190 and 219–222 (`Builder.add`), line 131 (`of_offsets`)
+- `engine/engine.ml` lines 418–434 (`Q.unnest`)
+- `engine/exec/eval.ml` lines 352–354 (`List_append`)
+
+- **Problem**:
+  - Internally, `Type.List` columns are flat Arrow-style `(offsets : int64s, values : Column.t)`.
+  - At every UDF boundary (`E.func`, `Agg.udf_record`, `Q.flat_map`, `Q.iter_rows`), `Column.get` allocates an OCaml linked list via `List.init` (24 bytes/element). Nearly every consumer (`shapes.ml`, `tiers.ml`, `line_merge.ml`, `labels.ml`, `chunk_build.ml`, `build.ml`) immediately calls `Array.of_list`.
+  - Returning geometry to the engine reverses the round-trip: `Array.to_list` allocates another linked list, which `Column.Builder.add` walks via `List.iter (add s.values)` calling `reserve` + `grow` per element — **and allocating/writing a validity byte per list element**, even though `Column.of_offsets` explicitly forbids nulls in list `values`!
+  - On France (57M polygons in `areas`, 759M vertices in tier 3, 116M routing edge points), billions of integer coordinates pass through this boxing pipeline.
+  - `Q.unnest` converts every list into `P.Expr.Set` arrays and pushes them row-by-row through `Flat_map_op` instead of operating directly on `(offsets, values)`.
+  - `Eval.List_append` falls back to `Eval_ref`, executing `l @ [ x ]` (O(N) list copy) on all 22.4M routing edges in `extract.ml`.
+- **Fix**:
+  - Add zero-copy list accessors on `Slice` / `Row` (e.g., `Slice.list_sub` returning `(values_slice, pos, len)` or `Slice.get_int_array` copying directly from `B.int64s` without intermediate cons cells) and bulk writers (`Builder.add_int_array`, `Record.set_int_array`) that grow once and blit/copy directly.
+  - Skip allocating/updating `validity` in `Builder` for non-nullable list element builders.
+  - Implement `Q.unnest` directly on `(offsets, values)`: gather passthrough rows using an index map built from `offsets` and slice/gather `values` directly without per-element boxing.
+  - Implement a typed vectorized `Eval.List_append` directly on `(offsets, values)` buffers.
+
+---
+
+## 3. Storage Codec & Scratch I/O (23% of France CPU)
+
+**Locations**: `engine/storage/page.ml`, `engine/storage/codec.ml`, `engine/storage/column_file.ml`, `engine/storage/words.ml`, `engine/exec/store.ml`, `kernels-rs/src/lib.rs`
+
+### 3.1 Ephemeral Scratch Files Pay the Full Archival Codec Cost
+
+`Store` (`engine/exec/store.ml`) spills temporary sort runs and partitioned-join buffers through `Column_file.add` / `Column_file.read` — the exact same path as permanent database tables. Every spilled page currently incurs:
+
+1. **Redundant multi-pass trial encoding** (`page.ml` lines 95–124): evaluates `frame_cost` (`min_max`), `delta_cost` (`delta_min_max`), and `runs_of` (**2 full passes + allocating 2 `int64s` bigarrays** even when run count is high), then *re-scans* `min_max`/`delta_min_max` inside `encode_frame`/`encode_delta`.
+2. **Unused zone maps** (`column_file.ml` line 54): `Page.zone` scans every spilled column even though `Store` never queries zone maps.
+3. **Unnecessary checksums** (`column_file.ml` lines 55, 160): `Codec.checksum` hashes every word on write and re-hashes every word on read for temporary local scratch files.
+4. **Byte-by-byte output copy** (`words.ml` lines 25–36): `Words.output` loops `Bytes.set_int64_le` into a 64 KB `Bytes` buffer instead of writing the `Bigarray` directly via a C `write()` stub.
+5. **Double validation on decode**: `Page.decode` (`page.ml` lines 294–321) validates every string code and list offset while constructing the column, then calls `Column.of_codes` / `Column.of_offsets` (`column.ml` lines 118–137), which scans and validates every element a second time. `Page.encode` for `Strings` also allocates a temporary `int64s` copy of all `int32` codes before encoding.
+
+**Fix**:
+- Add a fast **scratch codec mode** for `Store` (plain/raw `Bigarray` dump or fast single-pass bitpack/LZ4, no RLE trial, no zone map, no checksum, unchecked internal constructors `of_codes_unchecked` / `of_offsets_unchecked`, direct C `write` from `Bigarray`). Since spills are written once and read once from NVMe/page cache, trading modest scratch disk size for ~5–8× less codec CPU directly attacks the 27% codec share in `way_shapes` and 30–31% in `polygons`/`lines`.
+
+### 3.2 Wire and Expand `kernels-rs` for Page Codecs
+
+`kernels-rs/src/lib.rs` is already linked into the engine, yet only `radix_sort` is exposed in `Engine_kernels.Active`:
+- `osmk_delta_decode_i64` is already implemented and tested in Rust, but `Codec.prefix_sum` (`engine/storage/codec.ml` lines 115–119) still runs an OCaml loop instead of calling it!
+- `Codec.pack`, `Codec.unpack`, `Codec.pack_deltas`, `Codec.min_max`, `Codec.delta_min_max`, `Page.runs_of`, and `Codec.checksum` operate over 128-element miniblocks (`page.ml` line 16) — the classic **BP128 SIMD bitpacking** layout. Moving these into `kernels-rs` (with a single fused stats pass for min/max, delta min/max, and run count, plus AVX2/NEON bitpacking and `caml_release_runtime_system` for large pages) should yield a 5–10× speedup on persistent table encoding/decoding as well (e.g., `points` spends **48% of CPU** in the codec).
+
+---
+
+## 4. Execution Engine & Planner Improvements
+
+### 4.1 Partitioned Lookup Join (`way_shapes`: 563–611 s wall on France)
+
+**Location**: `engine/exec/join_op.ml` lines 447–769
+
+Four concrete bottlenecks dominate `way_shapes` (`way_nodes [693M] ⋈ nodes [531M]` at `--memory 2G`):
+
+1. **Full decode of the build table just to compute partition cuts** (`join_op.ml` lines 611–616): `lookup_join_partitioned` calls `Store.read build c` on every chunk — decoding all 531M `lon` and `lat` coordinates — purely to read `key_range` and `columns_bytes`. When `build` is a `Store.of_table` (sorted on `right_key`), `Table.zone` and `Table.chunk_start` already provide exact per-chunk `(min, max)` and row counts from the manifest/column directory with **zero page decoding**.
+2. **Single-domain, allocation-heavy probe partitioning** (`join_op.ml` lines 650–672): Runs on 1 domain (~2 minutes serial on France), prepends row indices to ~80 `int list`s per 4,096-row batch, converts each to an array, and gathers tiny ~50-row chunks into `pending.(p)` before calling `concat_chunks`. Partitioning probe chunks in parallel on pool workers (or scattering directly into per-partition column builders) removes this serial bottleneck.
+3. **~60,000 single-batch output spills preventing parallel final merge** (`join_op.ml` lines 733–745): Once `Budget.available () < 0`, every 4,096-row output batch triggers `Store.spill`, producing tens of thousands of tiny chunks. In `Sort_op.range_rows` (`sort_op.ml` line 152), `by_chunks = 2 * runs * (rows / chunks)` then grows or fragments such that the final merge falls back to **1 domain** (360–540 s at 1.65 cores in `m10-france.md`). Buffering each partition's output up to ~1 MB before flushing via `Store.add_to_disk` eliminates the tiny spills and enables parallel range merging.
+4. **O(1) `chunk_of` and batch `Key_index` probing** (`join_op.ml` lines 457–464, `key_index.ml` lines 100–127):
+   - `lookup_prepare` binary-searches `starts` on *every matched row* even when all chunks except the last have uniform length `row_group_size = 65_536` (where `chunk = j lsr 16`, `offset = j land 0xffff` is O(1)).
+   - `Key_index.find` + `chunk_of` are the top hotspots on IdF `way_shapes`. A Rust batch-probe kernel (`keys[0..n] → rows[0..n]`) with software prefetching on `dir` and `keys` hides DRAM latency during random probes.
+
+### 4.2 Expression Evaluator (`Eval`) & Dictionary (`Dict`)
+
+**Locations**: `engine/exec/eval.ml`, `engine/core/dict.ml`
+
+- **Cache `Dict.find` in string equality** (`eval.ml` lines 382–384): Every `col = "const"` filter calls `Dict.find dict k` on **every 4,096-row batch**, acquiring `d.lock` (`dict.ml` line 189) from all 4 domains concurrently. Caching `(dict_phys_id, code)` per operator/expression eliminates mutex contention and repeated hashing.
+- **Dictionary-lifted 1-arg string UDFs**: `Rules.kept_key` and `Rules.significant_key` (`osm/geometry/rules.ml` lines 135–136) run over hundreds of millions of `way_tags` / `node_tags` rows via `Eval.func`, materializing strings with `Dict.get` and checking 20 prefixes per row. Lifting `Type.String -> 'r` UDFs to evaluate once per distinct dictionary code (memoized per `(dict, code)` or via a per-batch/per-chunk code cache) reduces hundreds of millions of string checks to a few thousand table lookups.
+- **Typed `Coalesce` and `If`** (`eval.ml` lines 288–319): `Coalesce` falls back to row-by-row `Eval_ref` whenever the first column has any null (heavily hit in `extract.ml`, `line_merge.ml`, `labels.ml`); `If` evaluates both branches eagerly and copies row-by-row through `Column.Builder.add_from`. Specialized typed loops over `Ints`/`Floats`/`Bools`/`Strings` avoid both `Eval_ref` and `Builder.add_from`.
+- **Specialize `cmp_ints` / `cmp_int_const`** (`eval.ml` lines 192–206): Replace `Int.compare` + `outcome` lookup-table indirection with direct `<`/`<=`/`=`/`<>`/`>`/`>=` loops per operator.
+- **`Dict.compare` and `Dict.get` contention** (`dict.ml` lines 71–80, 219–240):
+  - `Dict.compare` allocates two closures and two pairs per comparison (hot inside `Array.sort` during `Permutation.normalize_strings` and `Merge`). Inline the 4 `(base/tail) × (base/tail)` cases directly without closures.
+  - `Dict.get` initializes `d.cache` lazily without synchronization (`dict.ml` line 71) and mutates the shared 65,536-entry cache array across domains on misses (causing false sharing) while copying strings char-by-char via `String.init`. A domain-local small cache (or direct C blit from `chars` bigarray to OCaml `string`) avoids both contention and byte-by-byte copies.
+
+### 4.3 Planner & Storage Pipeline Improvements
+
+1. **Hash aggregation / partial pre-aggregation for `Group_by`** (`engine/plan/physical.ml` lines 200–219):
+   - Currently `Group_by` *always* inserts a full `Sort` when input is not sorted by `keys`.
+   - For low-cardinality groupings (e.g., grouping 70M rows by ~30 style classes in `tiers.ml`) or decomposable aggregates (`Count`, `Sum`, `Min`, `Max`, `First` in `extract.ml`'s `uses` and `vertices`), an in-memory hash aggregate (falling back to sort-based if distinct keys exceed a budget threshold) or a per-batch combiner avoids sorting and spilling tens of millions of rows.
+2. **Filter / Project / Flat_map pushdown (especially through `Union`)** (`engine/plan/physical.ml`):
+   - Zone maps (`exec.ml` lines 90–95) only apply when `Filter` sits directly on `Scan`. Pushing filters past `Project` and pushing `Filter`/`Project`/`Flat_map` into `Union` branches unlocks zone maps and `parallel_scan` automatically (avoiding manual workarounds like `tiers.ml` lines 628–639, and fixing `build.ml` lines 130–135).
+3. **Streaming `Union` right sides in `Merge_join`** (`engine/exec/exec.ml` lines 423–426):
+   - `Store.of_table` is only used when `right.op` is a bare `Scan`. For `polygons` (`assemble.ml` lines 232–260), `tags` is a tagged `Union` over `relations` and `ways`, so `store ctx right` copies all 57M rows (4.2 GB) into a scratch store on 1 domain before the merge join starts. Allowing a composite/virtual `Store` over a `Union` of tables (or streaming filtered scans) removes that 4.2 GB copy.
+4. **Cost/budget-aware join choice** (`engine/plan/physical.ml` lines 158–169):
+   - `Lookup_join` is chosen purely on schema uniqueness (`rows_distinct_on`), ignoring whether the right side fits in the memory budget. When `right` far exceeds the budget (e.g., `nodes` at 531M rows under `--memory 2G`) and `right` is already sorted on the join key, a `Merge_join` (sort left by `node`, stream `nodes` in place with zero copy and zero index, sort back if needed) avoids partitioning and indexing `nodes`.
+5. **Pipelined `Table_file` writer & faster `Order_check`** (`engine/storage/table_file.ml` lines 68–78, `engine/storage/order_check.ml` lines 80–190):
+   - `Table_file.flush` calls `wait w` before encoding the next row group, allowing at most 1 row group in flight. Using a bounded queue (e.g. 2–3 row groups encoded on pool tasks, written sequentially to `Out_channel`) keeps domains busy and overlaps encoding with upstream production.
+   - `Order_check.add` runs synchronously on the main domain for every written row using list-recursive closures and bounds-checked `A.get`. Specialize the common 1-key / 2-key non-null `Int` case with `unsafe_get` (or check intra-chunk order inside the pool task and only check chunk boundaries on the main domain).
+6. **Compact 32-bit integer columns (`Type.Int32` or internal representation)**:
+   - Coordinates (`lon`/`lat` in `1e-7` deg fit in signed `int32`), `rings`, `polygons`, `cls`, `bucket`, `piece`, and `seq` currently occupy 8 bytes/element in memory and scratch buffers. Supporting 32-bit integer columns would halve memory footprint, cache traffic, and scratch I/O for geometry and render tables.
+
+---
+
+## 5. Consumer / Query-Usage Improvements
+
+These bottlenecks live in how the OSM pipelines construct queries and consume results; most can be fixed locally with immediate wins:
+
+| Location | Current Behavior | Impact | Recommended Fix |
+| :-- | :-- | :-- | :-- |
+| `osm/render/build.ml` lines 40–72 (`extent`) | Calls `centres t` (classifies 57M polygons + redundant `group_by [osm_type; osm_id]` sort) **3 times**: `Q.to_table` (materializes 57M rows in RAM just for `Table.length`), plus 2 full `Q.window` sorts on `lon` and `lat`. Called at the start of every `render-chunks` (`chunk_build.ml` line 297). | Huge startup cost & RAM spike on France (3 full scans + 5 sorts of 57M rows). | Drop the redundant `group_by` (`polygons` is already unique on `(osm_type, osm_id)`); compute 0.1%/99.9% quantiles in one parallel pass (histogram or quickselect over flat `int32` arrays). |
+| `osm/render/tiers.ml` lines 626–694 (`build`) | Materializes `render/tierK-pieces` (759M vertices in tier 3) to disk, scans it 3× (totals, `group_by [cls]` sorting all 70M rows just to sum 30 classes, final `order_by [hilbert]`), then drops it. | Multi-GB redundant disk write/read, codec CPU, and a 70M-row sort for 30 counters. | Accumulate the 6 scalar totals and 30-element `class_vertices` array on the fly in a single streaming pass (or via `Q.iter_batches`) feeding the final sort/writer directly, with no `tierK-pieces` table. |
+| `osm/render/line_merge.ml` lines 270–286, 490–493 | `classified` runs **7 separate `E.func`s** per line, each converting `tag_keys`/`tag_values` to lists, zipping them, and calling `Layering.oneway` 4×. `materialize` passes the lazy `lines` query to both `places` and `joined`, running `classified` twice per variant (**4× total**). `ends` allocates full vertex lists/arrays just for endpoints. | Major contributor to the 856–987 s France `line_merge` CPU. | Fuse `classified` into a single `Q.flat_map` (1 tag zip, 1 `oneway` check); share/materialize `classified` once per variant; compute bbox + hilbert inside `concat_udf` (removing 5 chained `with_column`s); read only first/last 2 vertices in `ends`. |
+| `osm/routing/extract.ml` lines 32–69, 85–98, 198–199 | `ways` runs **6 separate `way_speed` `Agg.udf`s** (3 profiles × 2 directions), rebuilding `(k, v)` tag lists 6× per way and calling `p.way` twice per profile. `points` evaluates the lazy `route_rows` (`way_nodes ⋈ ways`, 693M rows) **twice** (no CTE sharing). `edges` calls `list_append` (`Eval_ref` `l @ [x]`) on 22.4M edges. | Extra 693M-row scan + semi-join, 6× tag parsing overhead, O(N) list copies on 116M points. | Combine `way_speed` into one `Agg.udf_record`; materialize or share `route_rows` (or add engine CTE/DAG support); use vectorized `Eval.List_append` (or append inside a `group_by` UDF). |
+| `osm/render/chunk_build.ml` lines 259–272, 381–409 | `Q.iter_rows` calls `Row.get` 10× per feature (~700M `Schema.resolve` calls on France tier 3). `triangulate` calls `Unix.gettimeofday ()` twice and `Atomic.fetch_and_add` on a single shared atomic for *every filled polygon* across 4 domains. | High per-row overhead + cache-line bouncing on tier 3 chunk building. | Switch to `Q.iter_batches` resolving columns once per batch; accumulate triangulation time per batch/domain (or remove per-polygon syscalls). |
+| `osm/geometry/assemble.ml` lines 189–202, `shapes.ml` lines 94–103 | `way_areas` runs `Q.group_by [Ways.way]` on 57M singleton groups (paying `Group_op` + `Group.column` + `record_out` per way). `Shapes.with_bbox` chains 5 `Q.with_column` (`Project`) nodes and scans `lons` and `lats` twice each. | Extra GC/stdlib overhead in `areas` (335–383 s wall) and `polygons`/`lines`. | Use a row-level transform (`Q.flat_map` or direct ring check) for singleton `way_areas`; fuse `min_lon`/`max_lon`/`min_lat`/`max_lat`/`hilbert` into one operator/expression. |
+
+---
+
+## 6. Recommended Roadmap (Prioritized by Effort vs. Expected Impact)
+
+### Phase 1 — Quick, Localized Fixes (Highest ROI)
+1. **Monomorphize `Column.chunk_gatherer`** (`engine/core/column.ml`) and hoist it out of the batch loop in `Sort_op.emit_sorted` (`engine/exec/sort_op.ml`).
+2. **Eliminate per-row/per-group metadata overhead**: reuse `record_out` in `Flat_map_op` and `Group_op`, keep `group.inputs` as an array, make `Schema.resolve` error strings lazy, and switch `chunk_build.ml` to `Q.iter_batches` (also fixing per-polygon `gettimeofday` + shared atomic contention).
+3. **Cache `Dict.find` in `Eval.Compare`** and add **dictionary-lifted 1-arg string UDFs** (for `kept_key`, `significant_key`).
+4. **Fix the top consumer redundancies**: `Build.extent` (single pass, no 57M-row sorts), `Tiers.build` (drop `tierK-pieces` materialization + `cls` sort), `Extract.ways` (single `udf_record`), and `Line_merge.classified` (single fused pass).
+
+### Phase 2 — Major France CPU & Wall-Time Reductions
+1. **Fast scratch page format + Rust SIMD codecs**:
+   - Strip RLE trials, zone maps, checksums, and double decode validation from `Store` scratch files; write `Bigarray`s directly without 64 KB `Bytes` copying.
+   - Wire `osmk_delta_decode_i64` into `Codec.prefix_sum` and move 128-element miniblock bitpacking/unpacking, fused stats, and checksum into `kernels-rs`.
+2. **Fix `lookup_join_partitioned` (`way_shapes` & `routing/points`)**:
+   - Use `Table.zone` / `Table.chunk_start` instead of decoding `nodes` twice.
+   - Parallelize probe partitioning across domains.
+   - Buffer partition outputs to ~1 MB before flushing to disk so `Sort_op.merge_runs` runs in parallel.
+   - Use O(1) division/shift `chunk_of` for uniform row groups and add a Rust batch-probe kernel for `Key_index.find`.
+3. **Zero-copy list slice/array boundary for UDFs** + vectorized `Q.unnest`, `Eval.List_append`, `Eval.Coalesce`, and `Eval.If` (attacks the 20% GC + 15% stdlib share).
+
+### Phase 3 — Larger Architectural Upgrades
+1. **Hash aggregation** (with sort fallback) for `Group_by` and **CTE / DAG sharing** (or explicit materialization helpers) for reused subplans like `route_rows` and `Line_merge.classified`.
+2. **Planner rewrites**: filter/project pushdown (especially through `Union`), streaming `Union` right sides in `Merge_join`, and budget-aware join strategy selection (`Lookup_join` vs. `Merge_join`).
+3. **Pipelined `Table_file` writer** (multiple row groups encoding concurrently) with specialized/parallel `Order_check`.
+4. **Compact 32-bit integer columns** (`Type.Int32` or internal representation) to halve memory and scratch I/O for coordinates and index columns.
+
+---
+
+## 7. Expected Speed-Ups (France & Île-de-France)
+
+Estimates below are grounded in the France profiles in `bench/m10-france.md` (4 cores / 4 domains, `--memory 2G`), accounting for overlapping gains, all-core turbo drop on the laptop, and Amdahl's law (non-engine work such as geometric ring validity, triangulation, PBF zlib decoding, and Rust CCH builds).
+
+### 7.1 Per-Stage Impact (France, 4 domains, `--memory 2G`)
+
+| Stage | Current Baseline (wall / CPU) | After All 3 Phases (est. wall / CPU) | Expected Wall Speed-Up | What Caps Further Gains |
+| :-- | --: | --: | --: | :-- |
+| **`assemble`** | ~1,560 s / ~3,870 s (26 min) | **~550–720 s** / ~1,900–2,300 s (9–12 min) | **~2.2×–2.8×** | Ring assembly & geometric validity (~300 s CPU), kernel page faults & NVMe I/O |
+| **`routing-graph`** | ~718 s / ~1,292 s (12 min) | **~200–280 s** / ~600–800 s (3.5–4.5 min) | **~2.5×–3.5×** | Graph edge length/time math, final sort of 22.4M edges |
+| **`render-chunks`** *(incl. parallel chunk build)* | ~2,200–2,300 s / ~5,385 s (37 min) | **~1,100–1,400 s** / ~3,200–3,800 s (18–23 min) | **~1.6×–2.1×** | Simplification/shattering, triangulation, chunk encoding, serial `Line_merge` large class groups |
+| **`load`** *(PBF → base)* | ~638 s / ~1,211 s (10.5 min) | **~510–550 s** (8.5–9 min) | **~1.15×–1.25×** | Dominated by PBF protobuf/zlib decoding (only table writing speeds up) |
+| **`routing-pack` + `cch cells`** | ~820 s (13.5 min) | **~750–780 s** | **~1.05×** | Dominated by Rust `cch build` / `cch cells` (only the 165 s `osmq` export improves) |
+
+- On `assemble`, the **2.2×–2.8×** wall-time reduction combines **~1.7×–2.0× less CPU** (~530–670 s saved in storage codec, ~700–1,100 s saved across GC/stdlib/eval/join, ~160–250 s saved removing redundant scans/copies) with higher concurrency (`avg_busy` rising from **~2.5 → ~3.2–3.5** cores, notably dropping `way_shapes` from 563 s to ~130–200 s and `polygons` from 293 s to ~90–130 s).
+- On **in-memory extracts like Île-de-France** (`--memory 4G`, no spilling), expect roughly **1.7×–2.2×** on `assemble` (~48 s → ~22–28 s) and **1.5×–2.0×** on `routing-graph` and `render-chunks`.
+
+### 7.2 Cumulative Speed-Up by Phase (France, 4 domains, `--memory 2G`)
+
+| Phase | `assemble` (wall) | `routing-graph` (wall) | `render-chunks` (wall) |
+| :-- | --: | --: | --: |
+| **Phase 1** *(quick fixes)* | **~1.3×–1.5×** | **~1.4×–1.7×** | **~1.3×–1.5×** |
+| **+ Phase 2** *(codec, partitioned join, zero-copy lists)* | **~2.0×–2.5×** | **~2.3×–3.0×** | **~1.5×–1.9×** |
+| **+ Phase 3** *(hash agg, union stream, pipelined writer, `Int32`)* | **~2.2×–2.8×** | **~2.5×–3.5×** | **~1.6×–2.1×** |
+
+---
+
+## 8. Hardware Scaling: Hyper-Threading & Larger Machines
+
+### 8.1 Hyper-Threading (SMT)
+
+- **On a 4-core / 8-thread laptop with a tight memory budget (`--memory 2G`)**: setting `--domains 8` is expected to give **0% to +10% at best, and can regress performance** because:
+  - Budgeted operators divide budgets by `domains`: `lookup_join_partitioned` targets `budget / (2 * domains)` (`join_op.ml` line 617, doubling partitions from ~80 to ~160), `parallel_chunks` keeps `2 * domains` row groups in flight (`pool.ml` line 134, starving sort buffers), and `Sort_op.range_rows` halves its merge cap (`sort_op.ml` line 149).
+  - OCaml 5 minor GCs require an all-domain stop-the-world (STW) barrier; at 20% GC CPU with 2 domains per physical core, STW stall overhead increases.
+  - Shared L1/L2 caches, laptop TDP clock throttling, and current shared locks (`Dict.find` mutex, `Dict.get` cache false sharing, `chunk_build.ml` atomic counter) eat SMT gains.
+- **On desktop/server hardware with ample RAM (no spilling) after Phase 1–2 fixes**: SMT (`1.5×–2×` physical cores) can add **+15% to +25%** on memory-latency-bound and OCaml-heavy stages (`Key_index.find`, `Column.chunk_gatherer`, `Dict` lookups, page faults), with smaller gains on SIMD Rust codec loops that saturate vector ports on one thread per core.
+
+### 8.2 Larger Machines (16–32+ Physical Cores, 64–128 GB RAM)
+
+Moving to a larger server produces a **super-linear speed-up** on France from two separate multipliers:
+
+1. **Eliminating spilling (`--memory 32G–64G`)**:
+   - `way_shapes` (531M `nodes` + `Key_index` ≈ 21 GB) switches from `lookup_join_partitioned` to an in-memory `Lookup_join`, dropping its CPU by **~3×** (~1,157 s → ~350–400 s) before adding any cores or code fixes.
+   - All external sorts run via the in-memory `parallel_groups` path (zero scratch codec CPU / NVMe I/O), and `france.db` stays resident in Linux page cache.
+2. **Core scaling & structural bottlenecks past ~8–12 cores**:
+
+| Scaling Bottleneck | Why It Caps 16–32+ Core Scaling | Fix for High Core Counts |
+| :-- | :-- | :-- |
+| **In-memory sort final merge** (`sort_op.ml` lines 271–273) | Sorts `d` groups in parallel, then merges them with a **single-domain loser tree** (parallel merge was disabled to save 0.5 GB at 4 cores). | Re-enable `Merge.parallel_merge` for in-memory sorts when budget allows and `domains >= 4–8`. |
+| **`Table_file` writer & `Order_check`** (`table_file.ml` lines 68–124) | `Order_check.add` and `Builder.append` run on the main domain; `flush` spawns only 1 task per column (a 3-column table caps at **3 cores**). | Pipeline multiple row groups in flight; run intra-chunk `Order_check` inside pool tasks (check only chunk boundaries on main domain). |
+| **`Key_index.build_chunks`** (`key_index.ml` lines 24–98) | Builds the index for 531M `nodes` entirely on **1 domain** (~15–20 s serial). | Parallelize counting, key copy, bucket directory build (and parallel radix sort when unsorted). |
+| **Main-domain sink funnel** (`exec.ml`, `chunk_build.ml` lines 381–410) | Completed batches funnel sequentially through the calling domain; in `chunk_build.ml`, the main domain decodes and projects every feature via `Q.iter_rows` before handing chunks to workers. | Hand raw batches to chunk worker tasks so decoding/projection runs in parallel. |
+| **`Line_merge` single-class groups** (`line_merge.ml` line 391) | All residential roads of France form 1 group on **1 core**, regardless of machine size. | Partition by connected component or coarse spatial grid before chaining. |
+| **OCaml 5 GC STW & pool mutex** (`pool.ml` lines 5–86) | High allocation rates trigger frequent STW minor-GC syncs across all domains, slowing scaling past ~16–24 domains. | Phase 1–2 allocation reductions (zero-copy lists, `record_out` reuse) directly improve multi-domain scaling. |
+| **NUMA (multi-socket / multi-CCD)** | Large shared structures (`Key_index`, `_strings`) allocated on one NUMA node bottleneck remote cores. | Run with `numactl --interleave=all`. |
+
+### 8.3 Estimated France Wall Times on Larger Hardware
+
+| Setup (France) | `assemble` | `routing-graph` | `render-chunks` |
+| :-- | --: | --: | --: |
+| **Current laptop: 4c / `--memory 2G` (current code)** | **26 min** (1,560 s) | **12 min** (718 s) | **~37 min** (2,250 s) |
+| **Current code on 16c / 64 GB (`--memory 48G`)** | **~5–7 min** | **~2.5–3.5 min** | **~13–17 min** |
+| **With review fixes on 16c / 64 GB** | **~1.5–2.5 min** | **~45–75 s** | **~5–8 min** *(~3–4 min if `Line_merge` split)* |
+| **With fixes + multi-core fixes on 32c / 128 GB** | **~1–1.5 min** | **~30–50 s** | **~3–5 min** |
+
+---
+
+## 9. Scaling to the Whole World (`planet.osm.pbf`)
+
+OSM Planet is roughly **15–18× France**:
+
+| Metric | France | Planet (est.) |
+| :-- | --: | --: |
+| PBF input | 5.1 GB | ~75–85 GB |
+| `nodes` / `way_nodes` | 531 M / 693 M | ~9.5–10 B / ~10–12 B |
+| `polygons` / `lines` | 57 M / 16.5 M | ~750–850 M / ~250–300 M |
+| Distinct strings (`_strings`) | 8.9 M | ~150–200 M |
+| `db` (final / peak w/ scratch) | 16 GB / ~42 GB | ~250–300 GB / ~600–800 GB |
+| Map `.chunks` (today / w/ delta+deflate) | 9.7 GB / ~3.0 GB | ~140–160 GB / ~45–50 GB |
+| Routing vertices / edges | 17.5 M / 22.4 M | ~250–300 M / ~350–400 M |
+
+The engine's out-of-core design, paginated `.mapidx`, and grid-based sea assembly make a full Planet build realistic on a single server, **after fixing six Planet-scale blockers**:
+
+### 9.1 Planet Blockers & Hard Limits in Current Code
+
+1. **Silent `int32` row-index overflows at 2.15B rows**:
+   - `Key_index` (`engine/exec/key_index.ml` lines 6, 10, 51) stores `rows : B.int32s` and `dir : B.int32s`. Indexing > 2.147B rows (e.g., 10B `nodes` in memory on a 512 GB machine, or a partition exceeding 2.1B rows) silently wraps `Int32.of_int` negative.
+   - `Permutation.radix` (`engine/exec/permutation.ml` lines 154–166) stores `idx : B.int32s` and reads it via signed `Int32.to_int` (same 2.147B ceiling per sort buffer).
+   - **Fix**: Cap partition/buffer row counts below `2^31` or promote `rows`/`dir`/`idx` to `int64` (or unsigned `uint32` up to 4.29B) when `size >= 2^31`.
+2. **Global `_strings` dictionary during `load` and process startup**:
+   - `osm/base/load.ml` line 290 only commits (calling `Dict_file.persist`) at the very end of `load`. On Planet, all ~150–200M new strings live in `Dict.t.tail` (`string array` in the **OCaml heap** ≈ 15–20 GB live heap marked on every major GC), and `Dict_file.persist` (`dict_file.ml` lines 65–71) copies them all into one 5–8 GB OCaml `Buffer` before flushing.
+   - On every subsequent stage, `Dict.index` (`dict.ml` lines 161–182) hashes all ~200M strings **single-threaded on 1 domain** into a ~2 GB hash table (~30–60 s serial startup per process).
+   - **Fix**: Store appended tail strings in an off-heap byte buffer + offset array with incremental flushing, and either persist/parallelize `Dict.index` or separate tag keys (~100k) from tag values (~200M).
+3. **`Line_merge` single-class group OOM**:
+   - `osm/render/line_merge.ml` line 391 puts all ~50–80M residential roads on Earth into **one group on 1 domain**, requiring ~20–30 GB of OCaml heap in `chains_udf`. Must be partitioned by spatial cell / connected component before chaining.
+4. **`Build.extent` OOM & Mercator pole / antimeridian edge cases**:
+   - `osm/render/build.ml` line 60 materializes all 800M polygons via `Q.to_table (centres t)` (~25 GB RAM) just to count rows, then sorts 800M rows 5 times. Planet should use fixed Web Mercator world bounds (`[-180°, 180°] × [-85.0511°, 85.0511°]`).
+   - `osm/render/format/mercator.ml` line 4 does not clamp latitude: Antarctica (`lat = -90°`) produces `-infinity`, overflowing `int_of_float` in `tiers.ml` line 282 and `labels.ml` line 13. Clamp latitude to `±85.051129°` and split polygons/coastlines crossing `±180°`.
+5. **`Labels.places` unbounded global group**:
+   - `osm/render/labels.ml` lines 148–202 collects all places worldwide (~3–5M) into one `group_by []` (~1–2 GB RAM, single domain). Manageable on a server, but benefits from spatial partitioning.
+6. **Global routing (`cch build` / `cch cells`)**:
+   - A single global graph (~250–300M vertices, ~350–400M edges) requires ~80–120 GB RAM for `cch build`, yields a ~75–90 GB `.routing` pack, and explodes the flat cell skeleton `T`. Requires the path-wise separator-tree skeleton (`bench/m10-france.md` lines 944–963) and/or splitting routing packs by landmass/continent.
+
+### 9.2 Hardware & Build-Time Estimates for Planet
+
+Assuming the engine/consumer fixes (Sections 2–6) and Planet blockers (Section 9.1) are in place:
+
+| Hardware | `load` | `assemble` | `routing-graph` | `render-chunks` | **Total Map Build** *(load + assemble + render)* | Notes |
+| :-- | --: | --: | --: | --: | --: | :-- |
+| **16c / 64 GB / 2 TB NVMe** (`--memory 40G`) | ~2.5–3.5 h | ~1.5–2.5 h | ~45–75 min | ~3–5 h | **~7–11 hours** | `way_shapes` (~350–400 GB w/ index) runs in ~10–15 partitions; large sorts spill cleanly |
+| **32c / 256 GB / 2 TB NVMe** (`--memory 180G`) | ~1.5–2 h | ~30–50 min | ~15–25 min | ~1.5–2.5 h | **~3.5–5.5 hours** | `way_shapes` runs in 2–3 partitions; most other stages fit in RAM; requires Section 8.2 multi-core fixes |
+| **64c / 512 GB / 2 TB NVMe** (`--memory 400G`) | ~1–1.5 h | ~20–35 min | ~10–15 min | ~1–1.5 h | **~2.5–3.5 hours** | Even 10B `nodes` fit in RAM (with 64-bit `Key_index`); diminishing returns past ~32–48 OCaml domains |
+
+*(Routing `cch build` + `cch cells` adds ~2–5 hours on 32–64 cores depending on FlowCutter threading and continental splitting.)*
+
+---
+
+## 10. Comparison with Tilemaker & Architectural Lessons
+
+Tilemaker's [`perf/planet-3min` effort](https://github.com/systemed/tilemaker/discussions/977) builds the **entire OSM planet** (OpenMapTiles `.pmtiles`) in **3 min 08 s** on **96 threads / 178 GB RAM** (in-memory), **24 min 57 s** on **16 cores / 64 GB RAM** (`--store`), and **1 h 36 min** on **8 cores / 32 GB RAM**.
+
+The ~15–25× wall-time gap vs. `osm-ng`'s columnar pipeline on comparable hardware is **primarily architectural rather than C++ vs. OCaml** (language/codegen alone accounts for ~1.5–2×):
+
+### 10.1 Why Tilemaker Is Faster
+
+| Dimension | Tilemaker (`perf/planet-3min`) | `osm-ng` Columnar Pipeline |
+| :-- | :-- | :-- |
+| **Data flow & persistence** | Single-pass streaming compiler (`PBF → compact stores → tiles`); drops unused tags/nodes while reading PBF. Coordinates touched **~2×**. | General-purpose columnar DB; writes, compresses, checksums, reads, decodes, joins, and sorts **~15–20 intermediate tables**. Coordinates touched **12–15+×**. |
+| **Node coordinate lookup** | `SortedNodeStore` compresses sorted node chunks in place with delta + StreamVByte/varint (**~3.5–5 B/node**, ~35–50 GB for Planet; `CompactNodeStore` ~6–8 B/node). Resolves way coords directly while reading PBF; never stores `way_nodes` (10B rows). | Generic relational `way_nodes ⋈ nodes` join decoding `nodes` to flat `int64` coords + `Key_index` (**~40 B/node**), partitioning/spilling and sorting back by `(way, seq)`. |
+| **Spatial organization** | Immediate bucketing into z14 tiles (with shared z8 clip pieces, PR #1001). Clipping, simplification, line merging, and encoding run **independently per tile across 96 threads** with **zero global sorts**. | Multiple **global Hilbert/key sorts** over all 57M polygons, 16.5M lines, and 70M tier-3 pieces, plus a **global** single-group `Line_merge` per road class. |
+| **Memory & runtime scaling** | Flat `int32` C++ vectors + `jemalloc` + THP + memoized Lua classification (PR #993); zero GC / STW barriers, scaling cleanly to **96 threads**. | ~35% CPU in GC + stdlib (driven by `Bigarray ↔ OCaml list ↔ array` boxing and per-row name resolution); OCaml 5 STW minor-GC barriers limit scaling past ~16–32 domains unless allocation rate drops. |
+| **Scope of output** | Raw MVT polygon rings (client triangulates), external pre-built `water_polygons.shp` for sea, tile-local line merging, single fixed style, no retained DB or routing. | Server-side triangulation + `Tri_codec` topology compression, OSM coastline-to-sea assembly, global line merging, queryable columnar DB, and routing graph/CCH extraction. |
+
+### 10.2 Why Node Lookup Still Scales on 64 GB RAM (and Where It Cliffs)
+
+Uniformly random lookups into an 80 GB mmap on a 64 GB machine would indeed thrash the SSD (billions of 4 KB page faults). Three factors prevent that in practice:
+
+1. **In-place chunk compression**: Tilemaker's `SortedNodeStore` is **~35–50 GB** for Planet (delta + varint), not 80 GB, so it fits largely inside 64 GB of page cache. The thrashing cliff appears at **32 GB RAM** (16c/64 GB = 25 min vs. 8c/32 GB = 1 h 36 min: 4× slower for only 2× fewer cores).
+2. **Temporal & changeset locality in OSM IDs**: Ways in `.osm.pbf` are ordered by `way_id` (roughly creation time), and a way's nodes usually come from the same changeset/import. Consecutive nodes of a way share the same 4 KB page / compressed chunk, and the hot working set sweeps forward as a sliding window much smaller than the full store.
+3. **Partitioned joins beat `mmap` when RAM is truly smaller**: When the node store genuinely exceeds RAM, `osm-ng`'s `lookup_join_partitioned` turns random SSD page faults into **pure sequential NVMe I/O** (e.g., splitting an 80 GB table into 2–3 partitions on 64 GB RAM takes < 1 min of sequential NVMe bandwidth, then 100% in-RAM probes). Notably, `osm-ng`'s `Column_file` **already stores `nodes` delta+bitpacked on disk at ~4–5 B/node** — it only inflates to ~40 B/node when fully decoded into `int64` bigarrays + `Key_index` in RAM.
+
+### 10.3 High-Leverage Lessons Applicable to `osm-ng`
+
+Even while preserving `osm-ng`'s clean general-purpose columnar DB model, four of Tilemaker's core wins translate directly:
+
+1. **Compact `int32` coordinates and/or compressed-miniblock node lookup**: Storing `lon`/`lat` as `int32` (~8–12 B/node) shrinks France `nodes` from ~21 GB to ~4.5 GB (fitting in RAM) and cuts Planet `way_shapes` on 64 GB to 2–3 sequential partitions. Alternatively, probing sorted `nodes` chunks directly through their already-compressed 128-element miniblocks (~4–5 B/node) with a small decoded-miniblock cache exploits OSM ID locality just like Tilemaker's `SortedNodeStore` (~2 GB for France, ~40–50 GB for Planet).
+2. **Coarse spatial bucketing (e.g., z8 / top Hilbert prefix) early in `render`**: Partitioning features into coarse spatial cells once allows `Line_merge`, shattering (including shared coarse clip pieces, akin to Tilemaker PR #1001), triangulation, and chunk encoding to run per-cell across all domains with small in-memory Hilbert sorts instead of global external sorts.
+3. **Eliminate throwaway materialized tables & use fast scratch I/O**: Stop materializing `tierK-pieces` (and fuse stages whose intermediate tables are not queried independently), and strip archival codec/checksum overhead from ephemeral scratch spills.
+4. **Flat zero-copy geometry + memoized tag predicates**: Eliminating `Bigarray ↔ list` boxing at UDF boundaries and lifting tag predicates over dictionary codes (mirroring Tilemaker PR #993's Lua memoization) attacks the 35% GC/stdlib tax and unlocks scaling to higher domain counts.
+
+---
+
+## 11. Unimplemented Ideas Still Relevant from the Original Architecture Doc
+
+Comparing the current implementation against the starting architecture (`Columnar OSM Database & Offline Web Mapping Architecture.md`) shows that most of the vision was realized (SoA list columns, fixed-point `1e-7` coords, Hilbert sorting, `first_node`/`last_node` endpoint retention, Strategy B partitioned lookup join + loser tree, `sorted_by`/`unique`/`monotone` property tracking, LOD-tiered Hilbert R-tree chunks, build-time triangulation, label anchors, nested-dissection CCH cells + skeleton `T`, content-addressed OPFS sync). However, several high-leverage design elements from the original doc were skipped or simplified and remain directly relevant:
+
+### 11.1 Engine & Storage Elements
+
+| Original Doc Design | Reference | Current Gap & Value |
+| :-- | :-- | :-- |
+| **`int32` coords, `uint32` offsets, compact ID widths** | §2 (L58–69), §3 (L144), §6 (L417) | All integers are stored as `int64` in RAM and scratch buffers. Switching coordinates and indices (`lon`, `lat`, `rings`, `polygons`, `seq`, `cls`, `bucket`) to 32-bit halves memory/scratch traffic. |
+| **SIMD BP128 / StreamVByte codecs + monomorphized kernels + `_mm_prefetch`** | §3 (L195), §4 (L269), §6 (L415) | `page.ml` adopted the 128-element miniblock layout (BP128) but runs it in scalar OCaml (23% of France CPU); `Key_index.find` lacks batch prefetching; `Column.chunk_gatherer` was left polymorphic. |
+| **Zero-copy Arrow `List<i32>` UDF boundary** | §4 (L258, L271) | Internal buffers are Arrow-style `(offsets, values)`, but UDFs still box every list through `Bigarray → OCaml list → array → list → Builder` (35% GC + stdlib CPU). |
+| **Separate `key_id` (`u16`) / `val_id` (`u32`) dicts + promoted columns / compiled style classes + row-group tag bundles** | §2 (L71–97), §6 (L408), §9.3 (L656) | Currently all keys (~100k) and values (~9M France / ~200M Planet) share one `_strings` dict and tags are re-zipped/re-classified across `ways`, `build`, `tiers`, `line_merge`, and `labels`. Splitting key vs. value dicts eliminates the Planet `_strings` startup cliff; compiling style classes / tag bundles once eliminates repeated tag parsing. |
+| **Early semi-join pruning of `way_nodes` before `way_nodes ⋈ nodes`** | §3 (L146–177) | Implemented in `routing/extract.ml`, but `assemble.ml` (`way_shapes`) still joins all `way_nodes` before filtering to significant ways + active relation members (modest win on building-dense France; major win on selective/filtered builds). |
+| **`partitioned_by` & `has_nulls` planner properties** | §4 (L268) | Tracking `partitioned_by` avoids merging partitioned joins/sorts back into a single global stream before another operator; static `has_nulls` avoids runtime validity checks. |
+| **Omit redundant ring-closing vertices (`IS_CLOSED` flag)** | §6 (L407) | Independently confirmed in `bench/m10-france.md` (closing vertices are 5.7% of all map points and 13.5% of building points). |
+| **Two-tier page granularity (65k row groups → 256–1k sub-pages) & relative `u16` L0 bboxes** | §5 (L330–355), §6 (L418) | Relevant if the columnar DB is queried interactively (point-in-polygon, K-NN, tight viewport reads) rather than only batch-scanned at 65,536-row granularity. |
+| **Skew detection for giant groups/keys** | §3 (L239) | Directly applies to `Line_merge`'s single-group residential road class and huge boundary relations. |
+
+### 11.2 Application & Delivery Elements (Next Milestones)
+
+- **Offline Search & Geocoding** (§9.1, L629–636): build-time admin-hierarchy spatial join via the R-tree, compact FST prefix index + postings in Wasm, and street-grouped house-number compression.
+- **Routing Realism** (§9.2, L638–649): selective junction expansion for turn restrictions (< 10% of intersections), DEM elevation with bridge/tunnel interpolation + hysteresis deadband, and named cycle/hiking route relations (`route=bicycle`/`hiking`).
+- **Pinning CCH Cell Partitions for Incremental Updates** (§9.4, L663–664): pinning top-level geographic cell assignments across monthly OSM snapshots so small road edits don't shift nested-dissection separators and invalidate cached `.rchunks` on clients.
