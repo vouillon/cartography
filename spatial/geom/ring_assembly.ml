@@ -55,19 +55,28 @@ let step m forward = (2 * m) + if forward then 0 else 1
 let step_member s = s lsr 1
 let step_forward s = s land 1 = 0
 
+module Int_tbl = Hashtbl.Make (Int)
+
 type stitched = { closed : int list list (* rings as step lists *); chains : (int list * int * int) list }
 
 let stitch (members : member array) usable =
   let k = Array.length members in
-  let incident : (int, Geom.Ints.t) Hashtbl.t = Hashtbl.create 64 in
+  if k = 1 then
+    if usable.(0) then
+      let w = members.(0) in
+      if w.first_node = w.last_node then { closed = [ [ step 0 true ] ]; chains = [] }
+      else { closed = []; chains = [ ([ step 0 true ], w.first_node, w.last_node) ] }
+    else { closed = []; chains = [] }
+  else begin
+  let incident : Geom.Ints.t Int_tbl.t = Int_tbl.create (max 8 (2 * k)) in
   let node_order = Geom.Ints.create () in
   let add_incidence node m =
-    match Hashtbl.find_opt incident node with
+    match Int_tbl.find_opt incident node with
     | Some l -> Geom.Ints.add l m
     | None ->
         let l = Geom.Ints.create ~capacity:2 () in
         Geom.Ints.add l m;
-        Hashtbl.add incident node l;
+        Int_tbl.add incident node l;
         Geom.Ints.add node_order node
   in
   let closed = ref [] in
@@ -87,9 +96,9 @@ let stitch (members : member array) usable =
      (steps.(i) leads from nodes.(i) to nodes.(i+1)); [on_path] maps a node
      to its position in [nodes]. *)
   let nodes = Geom.Ints.create () and steps = Geom.Ints.create () in
-  let on_path : (int, int) Hashtbl.t = Hashtbl.create 16 in
+  let on_path : int Int_tbl.t = Int_tbl.create 16 in
   let choose node prefer =
-    let l = Hashtbl.find incident node in
+    let l = Int_tbl.find incident node in
     let best = ref (-1) in
     (* Scan from the largest member index down: the last candidate kept is
        the smallest index, among those with the preferred role if any. *)
@@ -105,9 +114,9 @@ let stitch (members : member array) usable =
   let walk start =
     Geom.Ints.clear nodes;
     Geom.Ints.clear steps;
-    Hashtbl.reset on_path;
+    Int_tbl.reset on_path;
     Geom.Ints.add nodes start;
-    Hashtbl.replace on_path start 0;
+    Int_tbl.replace on_path start 0;
     let cur = ref start and stuck = ref false in
     while not !stuck do
       let prefer =
@@ -122,19 +131,19 @@ let stitch (members : member array) usable =
         let forward = w.first_node = !cur in
         let next = if forward then w.last_node else w.first_node in
         Geom.Ints.add steps (step m forward);
-        match Hashtbl.find_opt on_path next with
+        match Int_tbl.find_opt on_path next with
         | Some p ->
             (* Cut the loop nodes.(p) -> ... -> next = nodes.(p) off as a ring. *)
             let ring = List.init (Geom.Ints.length steps - p) (fun i -> Geom.Ints.get steps (p + i)) in
             closed := ring :: !closed;
             for i = p + 1 to Geom.Ints.length nodes - 1 do
-              Hashtbl.remove on_path (Geom.Ints.get nodes i)
+              Int_tbl.remove on_path (Geom.Ints.get nodes i)
             done;
             Geom.Ints.truncate nodes (p + 1);
             Geom.Ints.truncate steps p;
             cur := next
         | None ->
-            Hashtbl.replace on_path next (Geom.Ints.length nodes);
+            Int_tbl.replace on_path next (Geom.Ints.length nodes);
             Geom.Ints.add nodes next;
             cur := next
       end
@@ -147,14 +156,14 @@ let stitch (members : member array) usable =
         :: !chains
   in
   let has_unused node =
-    let l = Hashtbl.find incident node in
+    let l = Int_tbl.find incident node in
     let r = ref false in
     for i = 0 to Geom.Ints.length l - 1 do
       if not used.(Geom.Ints.get l i) then r := true
     done;
     !r
   in
-  let odd node = Geom.Ints.length (Hashtbl.find incident node) land 1 = 1 in
+  let odd node = Geom.Ints.length (Int_tbl.find incident node) land 1 = 1 in
   for pass = 0 to 1 do
     for i = 0 to Geom.Ints.length node_order - 1 do
       let node = Geom.Ints.get node_order i in
@@ -165,6 +174,7 @@ let stitch (members : member array) usable =
     done
   done;
   { closed = List.rev !closed; chains = List.rev !chains }
+  end
 
 (* Ring coordinates from steps: shared vertices once, closing vertex dropped,
    consecutive duplicates removed (cyclically). *)
@@ -248,20 +258,28 @@ let assemble (members : member array) =
   let diag d = diags := d :: !diags in
   let k = Array.length members in
   let usable = Array.make k true in
-  let seen = Hashtbl.create 16 in
-  Array.iteri
-    (fun m (w : member) ->
-      if C.length w.coords < 2 then begin
-        usable.(m) <- false;
-        diag (Empty_member { member = m })
-      end
-      else
-        match Hashtbl.find_opt seen w.way_id with
-        | Some first ->
-            usable.(m) <- false;
-            diag (Duplicate_member { member = m; duplicate_of = first })
-        | None -> Hashtbl.add seen w.way_id m)
-    members;
+  if k = 1 then begin
+    if C.length members.(0).coords < 2 then begin
+      usable.(0) <- false;
+      diag (Empty_member { member = 0 })
+    end
+  end
+  else if k > 1 then begin
+    let seen = Int_tbl.create (max 16 k) in
+    Array.iteri
+      (fun m (w : member) ->
+        if C.length w.coords < 2 then begin
+          usable.(m) <- false;
+          diag (Empty_member { member = m })
+        end
+        else
+          match Int_tbl.find_opt seen w.way_id with
+          | Some first ->
+              usable.(m) <- false;
+              diag (Duplicate_member { member = m; duplicate_of = first })
+          | None -> Int_tbl.add seen w.way_id m)
+      members
+  end;
   let { closed; chains } = stitch members usable in
   List.iter
     (fun (steps, start_node, end_node) ->
@@ -283,7 +301,8 @@ let assemble (members : member array) =
             ; bbox = P.bbox coords
             ; area = Float.abs (P.signed_area2_float coords)
             ; sign
-            ; self_intersects = P.ring_self_intersects coords = Some true
+            ; self_intersects =
+                (match P.ring_self_intersects coords with Some true -> true | _ -> false)
             ; parent = -1
             ; depth = 0
             })

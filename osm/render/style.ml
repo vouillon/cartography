@@ -14,16 +14,24 @@ type style_class = {
 
 (* ---- Tag predicates ---- *)
 
-let is key values tags =
-  match List.assoc_opt key tags with Some v -> List.mem v values | None -> false
+let rec assoc_str (key : string) = function
+  | [] -> None
+  | (k, v) :: rest -> if String.equal k key then Some v else assoc_str key rest
 
-let has key tags = match List.assoc_opt key tags with Some v -> v <> "no" | None -> false
+let rec mem_str (v : string) = function
+  | [] -> false
+  | x :: rest -> String.equal x v || mem_str v rest
+
+let is key values tags =
+  match assoc_str key tags with Some v -> mem_str v values | None -> false
+
+let has key tags = match assoc_str key tags with Some v -> not (String.equal v "no") | None -> false
 let any ps tags = List.exists (fun p -> p tags) ps
 let all ps tags = List.for_all (fun p -> p tags) ps
 let not_ p tags = not (p tags)
 
 let int_tag key ~low ~high tags =
-  match Option.bind (List.assoc_opt key tags) int_of_string_opt with
+  match Option.bind (assoc_str key tags) int_of_string_opt with
   | Some n -> low <= n && n <= high
   | None -> false
 

@@ -19,10 +19,12 @@ let discarded_prefixes =
 
 let insignificant_keys = [ "ele"; "layer"; "area"; "type" ]
 
+module String_tbl = Hashtbl.Make (String)
+
 let set l =
-  let h = Hashtbl.create 32 in
-  List.iter (fun k -> Hashtbl.replace h k ()) l;
-  Hashtbl.mem h
+  let h = String_tbl.create 32 in
+  List.iter (fun k -> String_tbl.replace h k ()) l;
+  String_tbl.mem h
 
 let is_discarded_key = set discarded_keys
 let is_insignificant_key = set insignificant_keys
@@ -78,23 +80,35 @@ let area_keys =
     ("public_transport", Only [ "platform"; "station" ]);
   ]
 
+let rec mem_str (v : string) = function
+  | [] -> false
+  | x :: rest -> String.equal x v || mem_str v rest
+
+let rec assoc_str (key : string) = function
+  | [] -> None
+  | (k, v) :: rest -> if String.equal k key then Some v else assoc_str key rest
+
+let rec mem_tag ((k, v) : string * string) = function
+  | [] -> false
+  | (k', v') :: rest -> (String.equal k k' && String.equal v v') || mem_tag (k, v) rest
+
 let area_rule =
-  let h = Hashtbl.create 64 in
-  List.iter (fun (k, r) -> Hashtbl.replace h k r) area_keys;
-  Hashtbl.find_opt h
+  let h = String_tbl.create 64 in
+  List.iter (fun (k, r) -> String_tbl.replace h k r) area_keys;
+  String_tbl.find_opt h
 
 let makes_area (k, v) =
-  v <> "no"
+  (not (String.equal v "no"))
   &&
   match area_rule k with
   | None -> false
-  | Some (Any_but l) -> not (List.mem v l)
-  | Some (Only l) -> List.mem v l
+  | Some (Any_but l) -> not (mem_str v l)
+  | Some (Only l) -> mem_str v l
 
-let is_coastline tags = List.mem ("natural", "coastline") tags
+let is_coastline tags = mem_tag ("natural", "coastline") tags
 
 let is_area tags =
-  match List.assoc_opt "area" tags with
+  match assoc_str "area" tags with
   | Some ("yes" | "1" | "true") -> true
   | Some ("no" | "0" | "false") -> false
   | _ -> List.exists makes_area tags
@@ -110,7 +124,11 @@ let way_kind_name = function Line -> "line" | Area -> "area" | Coastline -> "coa
 
 let is_area_relation_type = function "multipolygon" | "boundary" -> true | _ -> false
 
-let sort_tags tags = List.sort_uniq compare tags
+let compare_tag (k1, v1) (k2, v2) =
+  let c = String.compare k1 k2 in
+  if c <> 0 then c else String.compare v1 v2
+
+let sort_tags tags = List.sort_uniq compare_tag tags
 
 let lift ~own ~outer =
   if is_feature own then (sort_tags own, false)
@@ -119,15 +137,15 @@ let lift ~own ~outer =
     | [] -> (sort_tags own, false)
     | first :: rest ->
         let common =
-          List.filter (fun t -> significant (fst t) && List.for_all (List.mem t) rest) first
+          List.filter (fun t -> significant (fst t) && List.for_all (mem_tag t) rest) first
         in
         if common = [] then (sort_tags own, false)
         else
-          let type_ = List.filter (fun (k, _) -> k = "type") own in
+          let type_ = List.filter (fun (k, _) -> String.equal k "type") own in
           (sort_tags (type_ @ common), true)
 
 let has_independent_tags ~way ~relation =
-  List.exists (fun ((k, _) as t) -> significant k && not (List.mem t relation)) way
+  List.exists (fun ((k, _) as t) -> significant k && not (mem_tag t relation)) way
 
 (* ---- As expressions ---- *)
 
@@ -151,11 +169,11 @@ let has_independent_tags_expr way_keys way_values rel_keys rel_values =
     (fun wk wv rk rv -> has_independent_tags ~way:(zip wk wv) ~relation:(zip rk rv))
 
 let tag key keys values =
-  let has = E.func1 ("has_" ^ key) strings Type.bool (List.mem key) keys in
+  let has = E.func1 ("has_" ^ key) strings Type.bool (mem_str key) keys in
   let value =
     E.func2 key strings strings Type.string
       (* Evaluated on every row, also where the key is absent. *)
-      (fun keys values -> Option.value ~default:"" (List.assoc_opt key (zip keys values)))
+      (fun keys values -> Option.value ~default:"" (assoc_str key (zip keys values)))
       keys values
   in
   E.(if_ has ~then_:value ~else_:(null Type.string))

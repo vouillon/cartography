@@ -28,7 +28,7 @@ let crossing_y ax ay bx by y =
   if ay < by || (ay = by && ax <= bx) then interpolate ax (bx - ax) (y - ay) (by - ay)
   else interpolate bx (ax - bx) (y - by) (ay - by)
 
-let clamp lo hi v = if v < lo then lo else if v > hi then hi else v
+let clamp (lo : int) (hi : int) (v : int) = if v < lo then lo else if v > hi then hi else v
 
 (* ---------- Lines ---------- *)
 

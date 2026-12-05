@@ -26,6 +26,8 @@ let failure_name = function
 
 exception Fail of failure
 
+module Int_tbl = Hashtbl.Make (Int)
+
 let fail f = raise (Fail f)
 
 (* Half-edge [h = 3t + i] goes from corner [i] of triangle [t] to the next corner; it
@@ -35,16 +37,37 @@ let prev h = if h mod 3 = 0 then h + 2 else h - 1
 
 let twins tris =
   let n = Array.length tris in
-  let nv = 1 + Array.fold_left max 0 tris in
-  let tbl = Hashtbl.create (2 * n) in
-  for h = 0 to n - 1 do
-    let u = tris.(h) and v = tris.(next h) in
-    if u = v then fail Repeated_vertex;
-    let k = (u * nv) + v in
-    if Hashtbl.mem tbl k then fail Shared_edge;
-    Hashtbl.replace tbl k h
-  done;
-  Array.init n (fun h -> match Hashtbl.find_opt tbl ((tris.(next h) * nv) + tris.(h)) with Some h' -> h' | None -> -1)
+  if n <= 24 then begin
+    let out = Array.make n (-1) in
+    for h = 0 to n - 1 do
+      let u = Array.unsafe_get tris h and v = Array.unsafe_get tris (next h) in
+      if u = v then fail Repeated_vertex;
+      for h2 = 0 to h - 1 do
+        let u2 = Array.unsafe_get tris h2 and v2 = Array.unsafe_get tris (next h2) in
+        if u2 = u && v2 = v then fail Shared_edge;
+        if u2 = v && v2 = u then begin
+          Array.unsafe_set out h h2;
+          Array.unsafe_set out h2 h
+        end
+      done
+    done;
+    out
+  end
+  else begin
+    let nv = 1 + Array.fold_left max 0 tris in
+    let tbl = Int_tbl.create (2 * n) in
+    for h = 0 to n - 1 do
+      let u = Array.unsafe_get tris h and v = Array.unsafe_get tris (next h) in
+      if u = v then fail Repeated_vertex;
+      let k = (u * nv) + v in
+      if Int_tbl.mem tbl k then fail Shared_edge;
+      Int_tbl.replace tbl k h
+    done;
+    Array.init n (fun h ->
+        match Int_tbl.find_opt tbl ((Array.unsafe_get tris (next h) * nv) + Array.unsafe_get tris h) with
+        | Some h' -> h'
+        | None -> -1)
+  end
 
 (* The boundary loops: arrays of the half-edges without a twin ([twin h < 0]), each
    followed by the boundary half-edge leaving its end, found by turning round that
@@ -169,45 +192,92 @@ let encode_feature tris =
     Array.iter
       (fun loop ->
         let c = comp.(loop.(0) / 3) in
-        if by_comp.(c) <> [||] then fail Not_a_disc;
+        if Array.length by_comp.(c) <> 0 then fail Not_a_disc;
         let pts = Array.map (fun h -> tris.(h)) loop in
         let r = rotation pts and m = Array.length loop in
         by_comp.(c) <- Array.init m (fun i -> loop.((i + r) mod m)))
       walks;
     let walk_of, wpos = fans n twin_cut by_comp in
     (* The apex of the triangle on each walk edge (i, j), i < j. *)
-    let apex = Array.map (fun w -> Hashtbl.create (Array.length w)) by_comp in
-    let count = Array.make !ncomp 0 in
-    for t = 0 to nt - 1 do
-      let c = walk_of.(3 * t) in
-      if c <> comp.(t) || walk_of.((3 * t) + 1) <> c || walk_of.((3 * t) + 2) <> c then fail Not_a_disc;
-      let a = wpos.(3 * t) and b = wpos.((3 * t) + 1) and d = wpos.((3 * t) + 2) in
-      let i, k, j = if a < b && a < d then (a, b, d) else if b < d then (b, d, a) else (d, a, b) in
-      if not (i < k && k < j) then fail Against_walk;
-      let m = Array.length by_comp.(c) in
-      if Hashtbl.mem apex.(c) ((i * m) + j) then fail Against_walk;
-      Hashtbl.replace apex.(c) ((i * m) + j) k;
-      count.(c) <- count.(c) + 1
-    done;
     let masks = ref [] in
-    Array.iteri
-      (fun c w ->
-        let m = Array.length w in
-        if count.(c) <> m - 2 then fail Not_a_disc;
-        let stack = Stack.create () in
-        Stack.push (0, m - 1) stack;
-        let visited = ref 0 in
-        while not (Stack.is_empty stack) do
-          let i, j = Stack.pop stack in
-          let k = match Hashtbl.find_opt apex.(c) ((i * m) + j) with Some k -> k | None -> fail Not_a_disc in
-          incr visited;
-          let left = k > i + 1 and right = j > k + 1 in
-          masks := ((if left then 1 else 0) lor if right then 2 else 0) :: !masks;
-          if right then Stack.push (k, j) stack;
-          if left then Stack.push (i, k) stack
+    if !ncomp = 1 && nt <= 16 then begin
+      let m = Array.length by_comp.(0) in
+      if nt <> m - 2 then fail Not_a_disc;
+      let a_key = Array.make nt 0 and a_val = Array.make nt 0 in
+      for t = 0 to nt - 1 do
+        if walk_of.(3 * t) <> 0 || walk_of.((3 * t) + 1) <> 0 || walk_of.((3 * t) + 2) <> 0 then fail Not_a_disc;
+        let a = wpos.(3 * t) and b = wpos.((3 * t) + 1) and d = wpos.((3 * t) + 2) in
+        let i, k, j = if a < b && a < d then (a, b, d) else if b < d then (b, d, a) else (d, a, b) in
+        if not (i < k && k < j) then fail Against_walk;
+        let key = (i * m) + j in
+        for prev = 0 to t - 1 do
+          if Array.unsafe_get a_key prev = key then fail Against_walk
         done;
-        if !visited <> m - 2 then fail Not_a_disc)
-      by_comp;
+        Array.unsafe_set a_key t key;
+        Array.unsafe_set a_val t k
+      done;
+      let stack = Array.make (nt + 1) 0 in
+      let sp = ref 1 in
+      stack.(0) <- m - 1;
+      let visited = ref 0 in
+      while !sp > 0 do
+        decr sp;
+        let packed = Array.unsafe_get stack !sp in
+        let i = packed lsr 16 and j = packed land 0xffff in
+        let key = (i * m) + j in
+        let k = ref (-1) in
+        for idx = 0 to nt - 1 do
+          if Array.unsafe_get a_key idx = key then k := Array.unsafe_get a_val idx
+        done;
+        let k = !k in
+        if k < 0 then fail Not_a_disc;
+        incr visited;
+        let left = k > i + 1 and right = j > k + 1 in
+        masks := ((if left then 1 else 0) lor if right then 2 else 0) :: !masks;
+        if right then begin
+          Array.unsafe_set stack !sp ((k lsl 16) lor j);
+          incr sp
+        end;
+        if left then begin
+          Array.unsafe_set stack !sp ((i lsl 16) lor k);
+          incr sp
+        end
+      done;
+      if !visited <> m - 2 then fail Not_a_disc
+    end
+    else begin
+      let apex = Array.map (fun w -> Int_tbl.create (Array.length w)) by_comp in
+      let count = Array.make !ncomp 0 in
+      for t = 0 to nt - 1 do
+        let c = walk_of.(3 * t) in
+        if c <> comp.(t) || walk_of.((3 * t) + 1) <> c || walk_of.((3 * t) + 2) <> c then fail Not_a_disc;
+        let a = wpos.(3 * t) and b = wpos.((3 * t) + 1) and d = wpos.((3 * t) + 2) in
+        let i, k, j = if a < b && a < d then (a, b, d) else if b < d then (b, d, a) else (d, a, b) in
+        if not (i < k && k < j) then fail Against_walk;
+        let m = Array.length by_comp.(c) in
+        if Int_tbl.mem apex.(c) ((i * m) + j) then fail Against_walk;
+        Int_tbl.replace apex.(c) ((i * m) + j) k;
+        count.(c) <- count.(c) + 1
+      done;
+      Array.iteri
+        (fun c w ->
+          let m = Array.length w in
+          if count.(c) <> m - 2 then fail Not_a_disc;
+          let stack = Stack.create () in
+          Stack.push (0, m - 1) stack;
+          let visited = ref 0 in
+          while not (Stack.is_empty stack) do
+            let i, j = Stack.pop stack in
+            let k = match Int_tbl.find_opt apex.(c) ((i * m) + j) with Some k -> k | None -> fail Not_a_disc in
+            incr visited;
+            let left = k > i + 1 and right = j > k + 1 in
+            masks := ((if left then 1 else 0) lor if right then 2 else 0) :: !masks;
+            if right then Stack.push (k, j) stack;
+            if left then Stack.push (i, k) stack
+          done;
+          if !visited <> m - 2 then fail Not_a_disc)
+        by_comp
+    end;
     Ok (Array.to_list (Array.map (Array.map (fun h -> tris.(h))) by_comp), List.rev !masks)
   with Fail f -> Error f
 
@@ -254,9 +324,14 @@ let runs w =
   done;
   List.rev !acc
 
+let is_identity_walk (w : int array) =
+  let m = Array.length w in
+  let rec go i = i = m || (Array.unsafe_get w i = i && go (i + 1)) in
+  go 0
+
 let write_coded topo bits (walks, masks) =
   (match walks with
-  | [ w ] when runs w = [ (0, Array.length w) ] -> put_varint topo (4 * Array.length w)
+  | [ w ] when is_identity_walk w -> put_varint topo (4 * Array.length w)
   | _ ->
       put_varint topo ((4 * List.length walks) + 2);
       let cursor = ref 0 in
@@ -513,34 +588,123 @@ let decode c : Map_chunk.indices =
 
 (* ---- The writer, with a round trip per feature ---- *)
 
-type writer = { topology_buf : Buffer.t; bits_buf : bits }
+type writer = {
+  topology_buf : Buffer.t;
+  bits_buf : bits;
+  rt_topo : Buffer.t;
+  rt_bits : bits;
+  mutable rt_walk : int array;
+  mutable rt_stack : int array;
+}
 
-let writer () = { topology_buf = Buffer.create 4096; bits_buf = new_bits () }
+let writer () =
+  {
+    topology_buf = Buffer.create 4096;
+    bits_buf = new_bits ();
+    rt_topo = Buffer.create 64;
+    rt_bits = { buf = Buffer.create 64; byte = 0; count = 0 };
+    rt_walk = Array.make 64 0;
+    rt_stack = Array.make 64 0;
+  }
+
 let topology w = Buffer.contents w.topology_buf
 let bits w = bits_contents w.bits_buf
 
-(* Triangles as a sorted list of triples, each starting from its smallest point. *)
-let normalise tris =
-  List.init
-    (Array.length tris / 3)
-    (fun t ->
-      let a = tris.(3 * t) and b = tris.((3 * t) + 1) and c = tris.((3 * t) + 2) in
-      if a <= b && a <= c then (a, b, c) else if b <= c then (b, c, a) else (c, a, b))
-  |> List.sort compare
+(* Triangles as a sorted array of packed 60-bit ints (20 bits per index) when indices fit
+   in 20 bits (always true for u16 chunks), avoiding tuple allocations and polymorphic
+   compare_val. *)
+let normalise_packed (tris : int array) =
+  let nt = Array.length tris / 3 in
+  let out = Array.make nt 0 in
+  for t = 0 to nt - 1 do
+    let a = Array.unsafe_get tris (3 * t)
+    and b = Array.unsafe_get tris ((3 * t) + 1)
+    and c = Array.unsafe_get tris ((3 * t) + 2) in
+    let p =
+      if a <= b && a <= c then (a lsl 40) lor (b lsl 20) lor c
+      else if b <= c then (b lsl 40) lor (c lsl 20) lor a
+      else (c lsl 40) lor (a lsl 20) lor b
+    in
+    Array.unsafe_set out t p
+  done;
+  Array.sort Int.compare out;
+  out
 
-let round_trip tris coding =
-  let topo = Buffer.create 64 and bits = new_bits () in
-  write_coded topo bits coding;
+let equal_int_arrays (a : int array) (b : int array) =
+  let n = Array.length a in
+  if n <> Array.length b then false
+  else
+    let rec go i =
+      if i = n then true
+      else if Array.unsafe_get a i = Array.unsafe_get b i then go (i + 1)
+      else false
+    in
+    go 0
+
+let normalise_tuples (tris : int array) =
+  let nt = Array.length tris / 3 in
+  let a =
+    Array.init nt (fun t ->
+        let x = tris.(3 * t) and y = tris.((3 * t) + 1) and z = tris.((3 * t) + 2) in
+        if x <= y && x <= z then (x, y, z) else if y <= z then (y, z, x) else (z, x, y))
+  in
+  Array.sort
+    (fun (a1, b1, c1) (a2, b2, c2) ->
+      let c = Int.compare a1 a2 in
+      if c <> 0 then c
+      else
+        let c = Int.compare b1 b2 in
+        if c <> 0 then c else Int.compare c1 c2)
+    a;
+  a
+
+let equal_tuple_arrays (a : (int * int * int) array) (b : (int * int * int) array) =
+  let n = Array.length a in
+  if n <> Array.length b then false
+  else
+    let rec go i =
+      if i = n then true
+      else
+        let a1, b1, c1 = Array.unsafe_get a i and a2, b2, c2 = Array.unsafe_get b i in
+        if a1 = a2 && b1 = b2 && c1 = c2 then go (i + 1) else false
+    in
+    go 0
+
+let round_trip w tris coding =
+  Buffer.clear w.rt_topo;
+  Buffer.clear w.rt_bits.buf;
+  w.rt_bits.byte <- 0;
+  w.rt_bits.count <- 0;
+  write_coded w.rt_topo w.rt_bits coding;
   let n = Array.length tris in
-  let st = new_state ~topo:(Buffer.contents topo) ~bits:(bits_contents bits) ~total:n in
-  match
-    decode_feature st ~base:0 ~npts:(1 + Array.fold_left max 0 tris) ~limit:n;
-    finish st;
-    st.ni
-  with
-  | ni when ni = n -> if normalise st.out = normalise tris then Some (topo, bits) else None
-  | _ -> None
-  | exception Container.Format_error _ -> None
+  let npts = 1 + Array.fold_left max 0 tris in
+  let st =
+    {
+      topo = Buffer.contents w.rt_topo;
+      tp = 0;
+      bits = bits_contents w.rt_bits;
+      mp = 0;
+      out = Array.make n 0;
+      ni = 0;
+      walk = w.rt_walk;
+      stack = w.rt_stack;
+    }
+  in
+  let res =
+    match
+      decode_feature st ~base:0 ~npts ~limit:n;
+      finish st;
+      st.ni
+    with
+    | ni when ni = n ->
+        if npts < 1 lsl 20 then equal_int_arrays (normalise_packed st.out) (normalise_packed tris)
+        else equal_tuple_arrays (normalise_tuples st.out) (normalise_tuples tris)
+    | _ -> false
+    | exception Container.Format_error _ -> false
+  in
+  w.rt_walk <- st.walk;
+  w.rt_stack <- st.stack;
+  res
 
 let add_feature w tris =
   if Array.length tris = 0 then begin
@@ -554,9 +718,9 @@ let add_feature w tris =
     in
     match encode_feature tris with
     | Error f -> explicit f
-    | Ok coding -> (
-        match round_trip tris coding with
-        | None -> explicit Round_trip
-        | Some _ ->
-            write_coded w.topology_buf w.bits_buf coding;
-            None)
+    | Ok coding ->
+        if round_trip w tris coding then begin
+          write_coded w.topology_buf w.bits_buf coding;
+          None
+        end
+        else explicit Round_trip

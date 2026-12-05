@@ -7,8 +7,8 @@
 type table_id = { id : int; table : string }
 (** Identity of a table declaration. *)
 
-type 'a column_ref = { table : table_id; name : string; ty : 'a Type.t }
-(** A column descriptor, bound to its table. *)
+type 'a column_ref = { table : table_id; name : string; ty : 'a Type.t; index : int }
+(** A column descriptor, bound to its table (with its 0-based declaration index). *)
 
 type int_op = Add | Sub | Mul | Div | Mod
 type float_op = Fadd | Fsub | Fmul | Fdiv

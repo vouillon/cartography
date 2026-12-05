@@ -6,7 +6,9 @@ module Rules = Osm_geometry.Rules
 
 type end_ = { way : int; last : bool; dx : float; dy : float }
 
-let compare_end a b = compare (a.way, a.last) (b.way, b.last)
+let compare_end a b =
+  let c = Int.compare a.way b.way in
+  if c <> 0 then c else Bool.compare a.last b.last
 
 (* The cosine of the angle between two directions out of the node: -1 for a straight
    continuation, 1 for a U-turn. A direction of length 0 (a way whose vertices all lie on
@@ -31,7 +33,16 @@ let pair ?(directed = false) ends =
     done
   done;
   (* Ties: by the ends' order (way, then first before last), as the pairs are generated. *)
-  let candidates = List.sort compare !candidates in
+  let candidates =
+    List.sort
+      (fun (s1, i1, j1) (s2, i2, j2) ->
+        let c = Float.compare s1 s2 in
+        if c <> 0 then c
+        else
+          let c = Int.compare i1 i2 in
+          if c <> 0 then c else Int.compare j1 j2)
+      !candidates
+  in
   let used = Array.make n false in
   List.filter_map
     (fun (_, i, j) ->
@@ -217,9 +228,13 @@ let runs ~max_extent lons lats starts =
 
 (* ---- Tags ---- *)
 
+let rec assoc_str (key : string) = function
+  | [] -> None
+  | (k, v) :: rest -> if String.equal k key then Some v else assoc_str key rest
+
 let state tags =
-  let layer = match Option.bind (List.assoc_opt "layer" tags) int_of_string_opt with Some l -> max (-100) (min 100 l) | None -> 0 in
-  let flag k = match List.assoc_opt k tags with Some v -> v <> "no" | None -> false in
+  let layer = match Option.bind (assoc_str "layer" tags) int_of_string_opt with Some l -> max (-100) (min 100 l) | None -> 0 in
+  let flag k = match assoc_str k tags with Some v -> not (String.equal v "no") | None -> false in
   ((layer + 100) * 4) + (2 * Bool.to_int (flag "bridge")) + Bool.to_int (flag "tunnel")
 
 (* ---- Direction ---- *)
@@ -260,32 +275,41 @@ let rev_in_place a =
 let classified ?(directed = true) (t : Build.tables) =
   let source (module M : F.LINES) table =
     Q.scan table
-    |> Q.flat_map ~at_most_one:true "classify_line" Line.def
+    |> Q.flat_map_batch ~at_most_one:true "classify_line" Line.def
          [ M.osm_id; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
-         (fun r out ->
-           let tags = Rules.zip (Row.get r M.tag_keys) (Row.get r M.tag_values) in
-           let c = Style.classify Line tags in
-           if c >= 0 then begin
-             let b = if directed then Layering.bucket c tags else Layering.level c tags in
-             let st = state tags in
-             let back = Layering.oneway c tags < 0 in
-             let lons = Row.get_int_array r M.lons and lats = Row.get_int_array r M.lats in
-             if back then begin
-               rev_in_place lons;
-               rev_in_place lats
-             end;
-             let f = Row.get r M.first_node and l = Row.get r M.last_node in
-             Rows.add out (fun o ->
-                 Record.set o Line.osm_id (Row.get r M.osm_id);
-                 Record.set o Line.cls c;
-                 Record.set o Line.bucket b;
-                 Record.set o Line.state st;
-                 Record.set_int_array o Line.lons lons;
-                 Record.set_int_array o Line.lats lats;
-                 Record.set o Line.first_node (if back then l else f);
-                 Record.set o Line.last_node (if back then f else l);
-                 Record.set o Line.complete (Row.get r M.complete))
-           end)
+         (fun b ->
+           let osm_id_c = Batch.column b M.osm_id in
+           let keys_c = Batch.column b M.tag_keys in
+           let vals_c = Batch.column b M.tag_values in
+           let lons_c = Batch.column b M.lons in
+           let lats_c = Batch.column b M.lats in
+           let first_c = Batch.column b M.first_node in
+           let last_c = Batch.column b M.last_node in
+           let complete_c = Batch.column b M.complete in
+           fun row out ->
+             let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
+             let c = Style.classify Line tags in
+             if c >= 0 then begin
+               let b = if directed then Layering.bucket c tags else Layering.level c tags in
+               let st = state tags in
+               let back = Layering.oneway c tags < 0 in
+               let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+               if back then begin
+                 rev_in_place lons;
+                 rev_in_place lats
+               end;
+               let f = Slice.get first_c row and l = Slice.get last_c row in
+               Rows.add out (fun o ->
+                   Record.set o Line.osm_id (Slice.get osm_id_c row);
+                   Record.set o Line.cls c;
+                   Record.set o Line.bucket b;
+                   Record.set o Line.state st;
+                   Record.set_int_array o Line.lons lons;
+                   Record.set_int_array o Line.lats lats;
+                   Record.set o Line.first_node (if back then l else f);
+                   Record.set o Line.last_node (if back then f else l);
+                   Record.set o Line.complete (Slice.get complete_c row))
+             end)
     |> Q.select
          [
            Line.osm_id;
@@ -348,22 +372,29 @@ let direction xs ys i step =
 let ends lines =
   lines
   |> Q.filter E.(Line.complete && Line.first_node <> Line.last_node)
-  |> Q.flat_map "line_ends" End.def [ Line.osm_id; Line.lons; Line.lats; Line.first_node; Line.last_node ] (fun r out ->
-      let way = Row.get r Line.osm_id in
-      let xs = Row.get_int_array r Line.lons and ys = Row.get_int_array r Line.lats in
-      let n = Array.length xs in
-      let emit last node i step =
-        let dx, dy = direction xs ys i step in
-        Rows.add out (fun o ->
-            Record.set o End.node node;
-            Record.set o End.code (code way last);
-            Record.set o End.dx dx;
-            Record.set o End.dy dy)
-      in
-      if n >= 2 then begin
-        emit false (Row.get r Line.first_node) 0 1;
-        emit true (Row.get r Line.last_node) (n - 1) (-1)
-      end)
+  |> Q.flat_map_batch "line_ends" End.def [ Line.osm_id; Line.lons; Line.lats; Line.first_node; Line.last_node ]
+       (fun b ->
+         let osm_id_c = Batch.column b Line.osm_id in
+         let lons_c = Batch.column b Line.lons in
+         let lats_c = Batch.column b Line.lats in
+         let first_c = Batch.column b Line.first_node in
+         let last_c = Batch.column b Line.last_node in
+         fun row out ->
+           let way = Slice.get osm_id_c row in
+           let xs = Slice.get_int_array lons_c row and ys = Slice.get_int_array lats_c row in
+           let n = Array.length xs in
+           let emit last node i step =
+             let dx, dy = direction xs ys i step in
+             Rows.add out (fun o ->
+                 Record.set o End.node node;
+                 Record.set o End.code (code way last);
+                 Record.set o End.dx dx;
+                 Record.set o End.dy dy)
+           in
+           if n >= 2 then begin
+             emit false (Slice.get first_c row) 0 1;
+             emit true (Slice.get last_c row) (n - 1) (-1)
+           end)
 
 let links lines =
   let pair_udf =
@@ -453,7 +484,7 @@ let joined lines places =
         let seqs = Group.column g seq and revs = Group.column g rev and ids = Group.column g Line.osm_id in
         let lons = Group.column g Line.lons and lats = Group.column g Line.lats in
         let order = Array.init (Group.length g) Fun.id in
-        Array.sort (fun i j -> compare (Slice.get seqs i) (Slice.get seqs j)) order;
+        Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
         let members =
           Array.to_list order
           |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))

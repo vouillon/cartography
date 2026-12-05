@@ -41,7 +41,7 @@ let column def ty name =
   check_name ~what:("table " ^ def.def_id.table) name;
   if List.exists (fun (Decl c) -> c.name = name) def.decls then
     Error.fail "table %s: column %s declared twice" def.def_id.table name;
-  let c = { Expr.table = def.def_id; name; ty } in
+  let c = { Expr.table = def.def_id; name; ty; index = List.length def.decls } in
   def.decls <- Decl c :: def.decls;
   Expr.Column c
 

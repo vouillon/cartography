@@ -39,9 +39,14 @@ let label_ints = 8
 let no_zoom = 10000
 
 let compare_label a b =
-  match compare b.priority a.priority with
-  | 0 -> compare (a.osm_type, a.id, a.piece) (b.osm_type, b.id, b.piece)
-  | c -> c
+  let c = Int.compare b.priority a.priority in
+  if c <> 0 then c
+  else
+    let c = Int.compare a.osm_type b.osm_type in
+    if c <> 0 then c
+    else
+      let c = Float.compare a.id b.id in
+      if c <> 0 then c else Int.compare a.piece b.piece
 
 (* ---- Writing ---- *)
 

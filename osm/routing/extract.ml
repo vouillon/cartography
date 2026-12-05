@@ -213,9 +213,11 @@ let edges ~ways ~points ~vertices =
   |> Q.join ~on:[ (col "target_node", Vertices.node) ] (Q.scan vertices |> Q.alias "target")
   |> Q.with_column "shape_lons" E.(list_append (col "lons") (col "end_lon"))
   |> Q.with_column "shape_lats" E.(list_append (col "lats") (col "end_lat"))
-  |> Q.flat_map ~at_most_one:true "edge_len" Edge_len.def [ shape_lons; shape_lats ] (fun r out ->
-         let lons = Row.get_int_array r shape_lons and lats = Row.get_int_array r shape_lats in
-         Rows.add out (fun o -> Record.set o Edge_len.length_dm (Geo.length_dm_arrays lons lats)))
+  |> Q.flat_map_batch ~at_most_one:true "edge_len" Edge_len.def [ shape_lons; shape_lats ] (fun b ->
+         let lons_c = Batch.column b shape_lons and lats_c = Batch.column b shape_lats in
+         fun row out ->
+           let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+           Rows.add out (fun o -> Record.set o Edge_len.length_dm (Geo.length_dm_arrays lons lats)))
   |> Q.select
        (Exprs.of_list
           ([

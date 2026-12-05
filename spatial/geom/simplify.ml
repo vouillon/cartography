@@ -146,7 +146,7 @@ let ring ?(small = Keep_minimum) ~tolerance c =
           done;
           (* The triangle (0, k, best), in ring order. *)
           let t = [| 0; k; !best |] in
-          Array.sort compare t;
+          Array.sort Int.compare t;
           t
   end
 

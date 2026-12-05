@@ -15,10 +15,14 @@ let directed_table = Array.init Style.count (fun c -> List.mem (Style.name c) di
 let layered c = c >= 0 && c < Style.count && layered_table.(c)
 let directed c = c >= 0 && c < Style.count && directed_table.(c)
 
+let rec assoc_str (key : string) = function
+  | [] -> None
+  | (k, v) :: rest -> if String.equal k key then Some v else assoc_str key rest
+
 let oneway c tags =
   if not (directed c) then 0
   else
-    let get k = List.assoc_opt k tags in
+    let get k = assoc_str k tags in
     match get "oneway" with
     | Some ("yes" | "true" | "1") -> 1
     | Some ("-1" | "reverse") -> -1
@@ -32,8 +36,8 @@ let oneway c tags =
 let level c tags =
   if not (layered c) then 0
   else
-    let layer = Option.bind (List.assoc_opt "layer" tags) int_of_string_opt in
-    let bridge = match List.assoc_opt "bridge" tags with Some v -> v <> "no" | None -> false in
+    let layer = Option.bind (assoc_str "layer" tags) int_of_string_opt in
+    let bridge = match assoc_str "bridge" tags with Some v -> not (String.equal v "no") | None -> false in
     let l = match layer with Some l -> l | None -> if bridge then 1 else 0 in
     max 0 (min (levels - 1) l)
 

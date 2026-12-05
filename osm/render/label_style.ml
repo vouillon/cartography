@@ -63,8 +63,12 @@ let index name =
 
 let styles () = Array.map (fun c -> c.style) classes
 
+let rec assoc_str (key : string) = function
+  | [] -> None
+  | (k, v) :: rest -> if String.equal k key then Some v else assoc_str key rest
+
 let place_class tags =
-  match List.assoc_opt "place" tags with
+  match assoc_str "place" tags with
   | Some ("country" | "state" | "city" | "town" | "village" | "suburb" | "island" | "hamlet" | "neighbourhood" | "locality" as p)
     ->
       Some (index p)
@@ -96,19 +100,22 @@ let clean s =
 let first_ref s = match String.split_on_char ';' s with r :: _ -> r | [] -> s
 
 let text ~cls tags =
-  let get k = Option.bind (List.assoc_opt k tags) clean in
+  let get k = Option.bind (assoc_str k tags) clean in
   let ref_ () = Option.bind (Option.map first_ref (get "ref")) clean in
   if cls = index "road_major" then
-    if List.assoc_opt "highway" tags = Some "motorway" || List.assoc_opt "highway" tags = Some "motorway_link" then
+    let is_mw =
+      match assoc_str "highway" tags with Some ("motorway" | "motorway_link") -> true | _ -> false
+    in
+    if is_mw then
       match ref_ () with Some r -> Some r | None -> get "name"
     else match get "name" with Some n -> Some n | None -> ref_ ()
   else get "name"
 
-let is_capital tags = match List.assoc_opt "capital" tags with Some ("yes" | "2") -> true | _ -> false
+let is_capital tags = match assoc_str "capital" tags with Some ("yes" | "2") -> true | _ -> false
 
 let place_priority ~cls tags =
   let pop =
-    match Option.bind (List.assoc_opt "population" tags) (fun s -> int_of_string_opt (String.trim s)) with
+    match Option.bind (assoc_str "population" tags) (fun s -> int_of_string_opt (String.trim s)) with
     | Some p when p > 0 -> p
     | _ -> 0
   in

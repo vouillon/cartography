@@ -72,7 +72,7 @@ let bbox_intersects a b =
 
 type location = Outside | Boundary | Inside
 
-let between a b c = if a <= b then a <= c && c <= b else b <= c && c <= a
+let between (a : int) (b : int) (c : int) = if a <= b then a <= c && c <= b else b <= c && c <= a
 
 let on_segment px py ax ay bx by =
   between ax bx px && between ay by py && orient ax ay bx by px py = 0

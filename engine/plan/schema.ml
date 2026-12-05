@@ -65,11 +65,11 @@ let resolve ~context s e =
     | Expr.Any (Expr.Column c) ->
         let tid = c.table.id and cname = c.name in
         fast_find (fun en ->
-            en.name = cname
-            && match en.origin with Some o -> o.id = tid | None -> false)
+            (match en.origin with Some o -> o.id = tid | None -> false)
+            && (en.name == cname || String.equal en.name cname))
     | Expr.Any (Expr.Name (name, _)) -> (
         match String.index_opt name '.' with
-        | None -> fast_find (fun en -> en.name = name)
+        | None -> fast_find (fun en -> en.name == name || String.equal en.name name)
         | Some i ->
             let q = String.sub name 0 i
             and c = String.sub name (i + 1) (String.length name - i - 1) in

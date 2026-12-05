@@ -416,3 +416,25 @@ Per-stage `assemble` (Île-de-France, `--memory 4G`, 4 domains):
   1. **`render-chunks` — polymorphic `compare_val` (5.16% #1 symbol!)**: unspecialized `compare` calls inside rendering/geometry sorting and maps.
   2. **`render-chunks` — `caml_string_equal` (1.57%) + `Schema.resolve` (1.34%)**: per-row `Row.get` column lookup inside `Q.flat_map` callbacks (would vanish with a batch-scoped column handle or `Q.flat_map_batch`).
   3. **Memory bandwidth & allocation in `assemble`**: `do_some_marking` (7.66%), `pool_sweep` (3.66%), `osmk_key_index_probe` (2.44%), `Column.append` (2.37%), `caml_uniform_array_make` (2.22%), `Column.gather_chunks_i64` (1.74%), `Column.gather` (1.64%) — directly addressable by compact 32-bit integer columns (`lon`/`lat`/`rings`/`polygons`) and software prefetching in `osmk_key_index_probe`.
+
+### 12.3 Perf-Surfaced Wins Pass (Post-Phase-3)
+
+Addressing the three hotspots surfaced in §12.2:
+1. **Eliminated polymorphic `compare_val` and `Hashtbl` churn**:
+   - Replaced polymorphic `List.assoc_opt` / `List.mem` on tag lists in `osm/render/{style,layering,label_style,line_merge}.ml` and `osm/geometry/rules.ml` with monomorphic `String.equal` lookups and `String_tbl`.
+   - Eliminated polymorphic `compare`/`=`/`<>` and per-feature `Int_tbl.create` / `Array.make 256 0` allocations in `osm/render/format/tri_codec.ml` (packed 60-bit triangle normalization, zero-alloc `is_identity_walk`, inline small-polygon `twins`/`apex` fast paths for `n <= 24` / `nt <= 16`, reusable round-trip scratch buffers on `writer`), plus typed comparators / `Int_tbl` in `spatial/geom/{ring_assembly,simplify,clip,predicates}.ml`, `osm/render/{chunk_build,tiers,labels,line_merge}.ml`, `osm/render/format/{label_place,map_labels,map_chunk}.ml`, and `engine/storage/order_check.ml`.
+   - Added a `k = 1` zero-`Hashtbl` fast path in `Ring_assembly.stitch` and `Ring_assembly.assemble` (covering ~97% of OSM polygons).
+2. **Eliminated per-row `Schema.resolve` and `caml_string_equal`**:
+   - Added 0-based `index : int` to `Expr.column_ref` (`Table.column`), enabling an O(1) direct-slot fast path in `Expr.record_set` / `Expr.record_set_int_array` and integer-keyed `Expr.same_ref`.
+   - Added `Q.flat_map_batch` so callbacks resolve `Batch.column` once per 4,096-row batch instead of per row, and wired it into `tiers.ml` (`runs`, `transform`), `labels.ml` (`areas`, `label_ways`, `chains`, `build`), `line_merge.ml` (`classified`, `ends`), `shapes.ml` (`assemble_way`, `with_bbox`), and `extract.ml` (`edge_len`), plus `Q.iter_batches` in `chunk_build.ml`.
+3. **3-stage pipelined software prefetching in `osmk_key_index_probe`** (`kernels-rs/src/lib.rs`): `_mm_prefetch` (`_MM_HINT_T0`) 16 probes ahead for `dir[b]` and 8 probes ahead for `keys`/`rows` via a stack ring buffer.
+
+Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, `--memory 4G`, NVMe disk, **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, `idf.mapidx`):
+
+| Stage | Post-Phase-3 (wall / CPU) | **After Perf Pass (wall / CPU)** | **Delta vs. Phase 3** | **Total Speed-Up vs. Baseline** | Instructions / Cycles (`perf stat`) |
+| :-- | --: | --: | --: | --: | --: |
+| **`assemble` (4G)** | 39.3 s / 119.7 s | **32.1 s / 93.1 s** *(areas: 8.87 s / 29.4 s; polygons: 7.52 s / 19.2 s)* | **−18% wall / −22% CPU** | **2.14× wall / 1.86× CPU** | 638.0 B / 314.2 B |
+| **`render-chunks` (4G)** | 79.8 s / 246.4 s | **53.8 s / 167.3 s** *(tier 3: 29.6 s CPU; chunks: 18.9 s wall; lines: 29.2 s CPU)* | **−33% wall / −32% CPU** | **2.10× wall / 1.58× CPU** | 1,016.5 B / 460.0 B *(−186 B inst / −122 B cyc)* |
+| **Total (all 4 stages @ 4G)** | 144.4 s / 437.4 s | **114.0 s / 337.7 s** *(load 15.0 s, routing 13.1 s on NVMe)* | **−21% wall / −23% CPU** | **2.25× wall (−56%) / 1.76× CPU** | — |
+
+In the updated `render-chunks` `perf` profile, `caml_string_equal`, `Schema.resolve`, and `caml_hash` all dropped below 0.8%, and `compare_val` dropped from 5.16% of 581.7 B cycles to 2.05% of 460.0 B cycles (**−68% absolute cycles**).

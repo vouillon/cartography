@@ -421,6 +421,12 @@ module Q = struct
         fun row emit -> f { Row.batch; row } emit)
       q
 
+  let flat_map_batch ?ordinal ?at_most_one name def inputs f q =
+    P.Logical.flat_map ~name ?ordinal ?at_most_one ~origin:(P.Table.def_id def)
+      ~outputs:(P.Table.declared def) inputs
+      (fun schema b -> f { Batch.schema; batch = b })
+      q
+
   (* One output per list, of its element type, named like it; then the input's other
      columns and the outputs in the input's column order. *)
   let unnest ?ordinal lists (q : t) =

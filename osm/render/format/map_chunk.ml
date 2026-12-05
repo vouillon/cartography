@@ -115,7 +115,8 @@ let check t =
     (fun k g ->
       if k > 0 then begin
         let h = t.groups.(k - 1) in
-        if compare (h.cls, h.bucket) (g.cls, g.bucket) >= 0 then fail "group %d: not sorted or not unique" k
+        if h.cls > g.cls || (h.cls = g.cls && h.bucket >= g.bucket) then
+          fail "group %d: not sorted or not unique" k
       end;
       if g.cls < 0 || g.bucket < 0 then fail "group %d: class %d bucket %d" k g.cls g.bucket;
       if g.point_first <> !p || g.index_first <> !i || g.feature_first <> !f then fail "group %d: ranges not contiguous" k;

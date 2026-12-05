@@ -3,7 +3,16 @@
 module Ints_tbl = Hashtbl.Make (struct
   type t = int array
 
-  let equal (a : t) b = a = b
+  let equal (a : t) (b : t) =
+    let n = Array.length a in
+    n = Array.length b
+    &&
+    let rec go i =
+      if i = n then true
+      else if Array.unsafe_get a i = Array.unsafe_get b i then go (i + 1)
+      else false
+    in
+    go 0
   let hash (a : t) = Array.fold_left (fun h x -> (h * 1_000_003) lxor x) 17 a land max_int
 end)
 

@@ -371,6 +371,55 @@ pub unsafe extern "C" fn osmk_checksum_i64(words: *const u64, len: usize) -> i64
     (h & MASK62) as i64
 }
 
+#[inline(always)]
+unsafe fn prefetch_t0<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(p as *const i8, core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+#[inline(always)]
+fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> i32 {
+    if lo >= hi || hi > keys.len() {
+        return -1;
+    }
+    if hi - lo <= 8 {
+        let mut p = lo;
+        while p < hi {
+            // SAFETY: lo <= p < hi <= keys.len() == rows.len()
+            let k = unsafe { *keys.get_unchecked(p) };
+            if k == key {
+                return unsafe { *rows.get_unchecked(p) };
+            } else if k > key {
+                return -1;
+            }
+            p += 1;
+        }
+        -1
+    } else {
+        let mut lo = lo;
+        let mut hi = hi;
+        while hi - lo > 1 {
+            let mid = (lo + hi) >> 1;
+            // SAFETY: lo < mid < hi <= keys.len()
+            if unsafe { *keys.get_unchecked(mid) } <= key {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        // SAFETY: lo < hi <= keys.len() == rows.len()
+        if unsafe { *keys.get_unchecked(lo) } == key {
+            unsafe { *rows.get_unchecked(lo) }
+        } else {
+            -1
+        }
+    }
+}
+
 /// Batch lookup of `len` int64 probe keys into a sorted Key_index directory.
 /// Writes the matched row index (or -1 if not found) into `out[0..len]`.
 #[unsafe(no_mangle)]
@@ -399,42 +448,101 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     let rows = unsafe { std::slice::from_raw_parts(rows, size) };
     let buckets = (((max.wrapping_sub(min) as u64) >> shift) as usize) + 1;
     let dir = unsafe { std::slice::from_raw_parts(dir, buckets + 1) };
-    for i in 0..len {
-        let key = probes[i];
-        if key < min || key > max {
-            out[i] = -1;
-            continue;
+
+    const PF_KEY: usize = 8;
+    const PF_DIR: usize = 16;
+
+    if len < PF_KEY {
+        for i in 0..len {
+            let key = probes[i];
+            if key < min || key > max {
+                out[i] = -1;
+            } else {
+                let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+                let lo = dir[b] as usize;
+                let hi = dir[b + 1] as usize;
+                out[i] = search_bucket(keys, rows, lo, hi, key);
+            }
         }
-        let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
-        let lo = dir[b] as usize;
-        let hi = dir[b + 1] as usize;
-        let res = if hi - lo <= 8 {
-            let mut r = -1i32;
-            let mut p = lo;
-            while p < hi {
-                let k = keys[p];
-                if k == key {
-                    r = rows[p];
-                    break;
-                } else if k > key {
-                    break;
-                }
-                p += 1;
-            }
-            r
+        return;
+    }
+
+    let mut buf_lo = [0usize; PF_KEY];
+    let mut buf_hi = [0usize; PF_KEY];
+
+    // Stage 0 prologue: prefetch directory buckets for probes[0..min(len, PF_DIR)].
+    for j in 0..len.min(PF_DIR) {
+        let key = unsafe { *probes.get_unchecked(j) };
+        if key >= min && key <= max {
+            let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+            unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+        }
+    }
+
+    // Stage 1 prologue: read directory bounds and prefetch keys/rows for probes[0..PF_KEY].
+    for j in 0..PF_KEY {
+        let key = unsafe { *probes.get_unchecked(j) };
+        if key < min || key > max {
+            buf_lo[j] = usize::MAX;
+            buf_hi[j] = 0;
         } else {
-            let mut lo = lo;
-            let mut hi = hi;
-            while hi - lo > 1 {
-                let mid = (lo + hi) >> 1;
-                if keys[mid] <= key {
-                    lo = mid;
-                } else {
-                    hi = mid;
+            let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+            let lo = unsafe { *dir.get_unchecked(b) } as usize;
+            let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+            buf_lo[j] = lo;
+            buf_hi[j] = hi;
+            if lo < hi && hi <= size {
+                let idx = if hi - lo <= 8 { lo } else { (lo + hi) >> 1 };
+                unsafe {
+                    prefetch_t0(keys.as_ptr().add(idx));
+                    prefetch_t0(rows.as_ptr().add(idx));
                 }
             }
-            if keys[lo] == key { rows[lo] } else { -1 }
-        };
-        out[i] = res;
+        }
+    }
+
+    // Steady-state 3-stage pipeline:
+    //   Stage 0: prefetch dir[b] for i + PF_DIR
+    //   Stage 2: resolve probe i using pre-fetched keys/rows
+    //   Stage 1: read dir[b] for i + PF_KEY and prefetch keys/rows
+    for i in 0..len {
+        let j_dir = i + PF_DIR;
+        if j_dir < len {
+            let key = unsafe { *probes.get_unchecked(j_dir) };
+            if key >= min && key <= max {
+                let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+                unsafe { prefetch_t0(dir.as_ptr().add(b)) };
+            }
+        }
+
+        let slot = i & (PF_KEY - 1);
+        let lo = buf_lo[slot];
+        let hi = buf_hi[slot];
+        let key = unsafe { *probes.get_unchecked(i) };
+        unsafe {
+            *out.get_unchecked_mut(i) = search_bucket(keys, rows, lo, hi, key);
+        }
+
+        let j_key = i + PF_KEY;
+        if j_key < len {
+            let key = unsafe { *probes.get_unchecked(j_key) };
+            if key < min || key > max {
+                buf_lo[slot] = usize::MAX;
+                buf_hi[slot] = 0;
+            } else {
+                let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+                let lo = unsafe { *dir.get_unchecked(b) } as usize;
+                let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+                buf_lo[slot] = lo;
+                buf_hi[slot] = hi;
+                if lo < hi && hi <= size {
+                    let idx = if hi - lo <= 8 { lo } else { (lo + hi) >> 1 };
+                    unsafe {
+                        prefetch_t0(keys.as_ptr().add(idx));
+                        prefetch_t0(rows.as_ptr().add(idx));
+                    }
+                }
+            }
+        }
     }
 }

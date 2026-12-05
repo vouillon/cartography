@@ -1,5 +1,5 @@
 type table_id = { id : int; table : string }
-type 'a column_ref = { table : table_id; name : string; ty : 'a Type.t }
+type 'a column_ref = { table : table_id; name : string; ty : 'a Type.t; index : int }
 type int_op = Add | Sub | Mul | Div | Mod
 type float_op = Fadd | Fsub | Fmul | Fdiv
 type cmp = Eq | Ne | Lt | Le | Gt | Ge
@@ -132,7 +132,7 @@ let same_ref a b =
   Obj.repr a == Obj.repr b
   ||
   match (strip a, strip b) with
-  | Any (Column c), Any (Column d) -> c.table.id = d.table.id && c.name = d.name
+  | Any (Column c), Any (Column d) -> c.table.id = d.table.id && c.index = d.index
   | Any (Name (n, _)), Any (Name (m, _)) -> n = m
   | _ -> false
 
@@ -254,6 +254,12 @@ let reset_record_out (out : record_out) =
 
 let record_set : type a. record_out -> a t -> a option -> unit =
  fun out e v ->
+  match e with
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.slots -> (
+      match v with
+      | Some v -> Array.unsafe_set out.slots c.index (Set (c.ty, v))
+      | None -> Array.unsafe_set out.slots c.index Unset)
+  | _ ->
   let name =
     match e with
     | Column c when c.table.id = out.out_origin.id -> c.name
@@ -293,6 +299,10 @@ let record_set : type a. record_out -> a t -> a option -> unit =
           | None -> Array.unsafe_set out.slots k Unset))
 
 let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
+  match e with
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.slots ->
+      Array.unsafe_set out.slots c.index (Set_int_array arr)
+  | _ ->
   let name =
     match e with
     | Column c when c.table.id = out.out_origin.id -> c.name

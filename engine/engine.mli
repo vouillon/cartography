@@ -801,6 +801,18 @@ module Q : sig
         if an input is not a reference nor named, or two outputs (or the ordinal) have
         the same name, or the ordinal's name is taken by a column of [q]. *)
 
+  val flat_map_batch :
+    ?ordinal:string ->
+    ?at_most_one:bool ->
+    string ->
+    Table.def ->
+    Exprs.t ->
+    (Batch.t -> int -> Rows.t -> unit) ->
+    t ->
+    t
+  (** Like {!flat_map}, but receives each input {!Batch.t} once so columns can be resolved
+      via {!Batch.column} per batch instead of per row. *)
+
   val unnest : ?ordinal:string -> Exprs.t -> t -> t
   (** [unnest [ l1; l2; ... ] q]: one row per element of the list columns [l1], [l2], ...
       of each row of [q], taken in parallel: the [k]-th output row of an input row holds

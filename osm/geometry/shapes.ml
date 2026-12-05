@@ -76,39 +76,46 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
 
 let assemble_way ~way ~first_node ~last_node ~lons ~lats ~complete q =
   q
-  |> Q.flat_map ~at_most_one:true "assemble_way" Assembled.def
+  |> Q.flat_map_batch ~at_most_one:true "assemble_way" Assembled.def
        [ way; first_node; last_node; lons; lats; complete ]
-       (fun r out ->
-         Rows.add out (fun o ->
-             match (Row.get_opt r complete, Row.get_int_array_opt r lons) with
-             | Some true, Some xs when Array.length xs > 0 ->
-                 let m =
-                   {
-                     RA.way_id = Row.get r way;
-                     first_node = Row.get r first_node;
-                     last_node = Row.get r last_node;
-                     coords = Geom.Coords.of_arrays xs (Row.get_int_array r lats);
-                     role = RA.Outer;
-                   }
-                 in
-                 let result = RA.assemble [| m |] in
-                 let polygons = result.polygons in
-                 let pxs, pys = Geom.Coords.to_arrays polygons.coords in
-                 Record.set_int_array o Assembled.lons pxs;
-                 Record.set_int_array o Assembled.lats pys;
-                 Record.set_int_array o Assembled.rings polygons.rings;
-                 Record.set_int_array o Assembled.polygons polygons.polygons;
-                 Record.set o Assembled.complete true;
-                 Record.set o Assembled.diagnostics (diagnostic_kinds result.diagnostics)
-             | _ ->
-                 let polygons = Geom.Multi_polygon.empty in
-                 let pxs, pys = Geom.Coords.to_arrays polygons.coords in
-                 Record.set_int_array o Assembled.lons pxs;
-                 Record.set_int_array o Assembled.lats pys;
-                 Record.set_int_array o Assembled.rings polygons.rings;
-                 Record.set_int_array o Assembled.polygons polygons.polygons;
-                 Record.set o Assembled.complete false;
-                 Record.set o Assembled.diagnostics ""))
+       (fun b ->
+         let way_c = Batch.column b way in
+         let first_c = Batch.column b first_node in
+         let last_c = Batch.column b last_node in
+         let lons_c = Batch.column b lons in
+         let lats_c = Batch.column b lats in
+         let complete_c = Batch.column b complete in
+         fun row out ->
+           Rows.add out (fun o ->
+               match (Slice.get_opt complete_c row, Slice.get_int_array_opt lons_c row) with
+               | Some true, Some xs when Array.length xs > 0 ->
+                   let m =
+                     {
+                       RA.way_id = Slice.get way_c row;
+                       first_node = Slice.get first_c row;
+                       last_node = Slice.get last_c row;
+                       coords = Geom.Coords.of_arrays xs (Slice.get_int_array lats_c row);
+                       role = RA.Outer;
+                     }
+                   in
+                   let result = RA.assemble [| m |] in
+                   let polygons = result.polygons in
+                   let pxs, pys = Geom.Coords.to_arrays polygons.coords in
+                   Record.set_int_array o Assembled.lons pxs;
+                   Record.set_int_array o Assembled.lats pys;
+                   Record.set_int_array o Assembled.rings polygons.rings;
+                   Record.set_int_array o Assembled.polygons polygons.polygons;
+                   Record.set o Assembled.complete true;
+                   Record.set o Assembled.diagnostics (diagnostic_kinds result.diagnostics)
+               | _ ->
+                   let polygons = Geom.Multi_polygon.empty in
+                   let pxs, pys = Geom.Coords.to_arrays polygons.coords in
+                   Record.set_int_array o Assembled.lons pxs;
+                   Record.set_int_array o Assembled.lats pys;
+                   Record.set_int_array o Assembled.rings polygons.rings;
+                   Record.set_int_array o Assembled.polygons polygons.polygons;
+                   Record.set o Assembled.complete false;
+                   Record.set o Assembled.diagnostics ""))
 
 (* ---- Measures ---- *)
 
@@ -138,20 +145,22 @@ end
 
 let with_bbox ~lons ~lats q =
   q
-  |> Q.flat_map ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun r out ->
-         Rows.add out (fun o ->
-             match (Row.int_list_min_max_opt r lons, Row.int_list_min_max_opt r lats) with
-             | Some (x0, x1), Some (y0, y1) ->
-                 Record.set o Bbox.min_lon x0;
-                 Record.set o Bbox.min_lat y0;
-                 Record.set o Bbox.max_lon x1;
-                 Record.set o Bbox.max_lat y1;
-                 Record.set o Bbox.hilbert
-                   (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
-             | Some (x0, x1), None ->
-                 Record.set o Bbox.min_lon x0;
-                 Record.set o Bbox.max_lon x1
-             | None, Some (y0, y1) ->
-                 Record.set o Bbox.min_lat y0;
-                 Record.set o Bbox.max_lat y1
-             | None, None -> ()))
+  |> Q.flat_map_batch ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun b ->
+         let lons_c = Batch.column b lons and lats_c = Batch.column b lats in
+         fun row out ->
+           Rows.add out (fun o ->
+               match (Slice.int_list_min_max_opt lons_c row, Slice.int_list_min_max_opt lats_c row) with
+               | Some (x0, x1), Some (y0, y1) ->
+                   Record.set o Bbox.min_lon x0;
+                   Record.set o Bbox.min_lat y0;
+                   Record.set o Bbox.max_lon x1;
+                   Record.set o Bbox.max_lat y1;
+                   Record.set o Bbox.hilbert
+                     (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
+               | Some (x0, x1), None ->
+                   Record.set o Bbox.min_lon x0;
+                   Record.set o Bbox.max_lon x1
+               | None, Some (y0, y1) ->
+                   Record.set o Bbox.min_lat y0;
+                   Record.set o Bbox.max_lat y1
+               | None, None -> ()))

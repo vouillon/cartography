@@ -96,7 +96,11 @@ type place_input = {
 let isolate (ps : place_input array) =
   let n = Array.length ps in
   let order = Array.init n Fun.id in
-  Array.sort (fun i j -> compare (ps.(j).priority, ps.(i).id) (ps.(i).priority, ps.(j).id)) order;
+  Array.sort
+    (fun i j ->
+      let c = Int.compare ps.(j).priority ps.(i).priority in
+      if c <> 0 then c else Int.compare ps.(i).id ps.(j).id)
+    order;
   let zoom = Array.make n nan in
   (* A grid of the places done (higher priority), cells of [isolation_px] pixels at zoom
      9 (31 km at the equator); a place searches the cells within its radius. *)
@@ -263,22 +267,35 @@ let areas (t : Build.tables) =
   Q.scan t.polygons
   |> Q.with_column "style_class" (Build.style_class Area P.tag_keys P.tag_values)
   |> Q.filter (E.func1 "has_area_label" Type.int Type.bool (fun c -> c >= 0 && Label_style.area_class c <> None) cls_col)
-  |> Q.flat_map "area_label" Label.def
-       [ cls_col; P.osm_type; P.osm_id; P.lons; P.lats; P.rings; P.polygons; P.tag_keys; P.tag_values ] (fun r out ->
-         let tags = Rules.zip (Row.get r P.tag_keys) (Row.get r P.tag_values) in
-         match Label_style.area_class (Row.get r cls_col) with
-         | None -> ()
-         | Some cls -> (
-             match Label_style.text ~cls tags with
-             | None -> ()
-             | Some text -> (
-                 match area_anchor (Row.get r P.lons) (Row.get r P.lats) (Row.get r P.rings) (Row.get r P.polygons) with
-                 | None -> ()
-                 | Some (x, y, area_m2) ->
-                     let osm_type = match Row.get r P.osm_type with "relation" -> 2 | _ -> 1 in
-                     emit out ~cls ~priority:(Label_style.size_priority ~cls area_m2)
-                       ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2) ~max_zoom:infinity ~text ~osm_type
-                       ~osm_id:(Row.get r P.osm_id) ~lons:[| x |] ~lats:[| y |])))
+  |> Q.flat_map_batch "area_label" Label.def
+       [ cls_col; P.osm_type; P.osm_id; P.lons; P.lats; P.rings; P.polygons; P.tag_keys; P.tag_values ] (fun b ->
+         let cls_c = Batch.column b cls_col in
+         let osm_type_c = Batch.column b P.osm_type in
+         let osm_id_c = Batch.column b P.osm_id in
+         let lons_c = Batch.column b P.lons in
+         let lats_c = Batch.column b P.lats in
+         let rings_c = Batch.column b P.rings in
+         let polygons_c = Batch.column b P.polygons in
+         let keys_c = Batch.column b P.tag_keys in
+         let vals_c = Batch.column b P.tag_values in
+         fun row out ->
+           let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
+           match Label_style.area_class (Slice.get cls_c row) with
+           | None -> ()
+           | Some cls -> (
+               match Label_style.text ~cls tags with
+               | None -> ()
+               | Some text -> (
+                   match
+                     area_anchor (Slice.get lons_c row) (Slice.get lats_c row) (Slice.get rings_c row)
+                       (Slice.get polygons_c row)
+                   with
+                   | None -> ()
+                   | Some (x, y, area_m2) ->
+                       let osm_type = match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1 in
+                       emit out ~cls ~priority:(Label_style.size_priority ~cls area_m2)
+                         ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2) ~max_zoom:infinity ~text ~osm_type
+                         ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |] ~lats:[| y |])))
   |> finish
 
 (* ---- Named lines joined end to end: render/label_ways, render/label_chains ---- *)
@@ -318,26 +335,36 @@ let label_ways (t : Build.tables) =
     Q.scan table
     |> Q.with_column "style_class" (Build.style_class Line M.tag_keys M.tag_values)
     |> Q.filter (E.func1 "has_line_label" Type.int Type.bool (fun c -> c >= 0 && Label_style.line_class c <> None) cls_col)
-    |> Q.flat_map "label_way" Way.def
+    |> Q.flat_map_batch "label_way" Way.def
          [ M.osm_id; cls_col; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
-         (fun r out ->
-           match Label_style.line_class (Row.get r cls_col) with
-           | None -> ()
-           | Some cls -> (
-               match Label_style.text ~cls (Rules.zip (Row.get r M.tag_keys) (Row.get r M.tag_values)) with
-               | None -> ()
-               | Some text ->
-                   Rows.add out (fun o ->
-                       Record.set o Way.osm_id (Row.get r M.osm_id);
-                       Record.set o Way.cls cls;
-                       Record.set o Way.bucket 0;
-                       Record.set o Way.state (text_key text);
-                       Record.set o Way.text text;
-                       Record.set o Way.lons (Row.get r M.lons);
-                       Record.set o Way.lats (Row.get r M.lats);
-                       Record.set o Way.first_node (Row.get r M.first_node);
-                       Record.set o Way.last_node (Row.get r M.last_node);
-                       Record.set o Way.complete (Row.get r M.complete))))
+         (fun b ->
+           let osm_id_c = Batch.column b M.osm_id in
+           let cls_c = Batch.column b cls_col in
+           let keys_c = Batch.column b M.tag_keys in
+           let vals_c = Batch.column b M.tag_values in
+           let lons_c = Batch.column b M.lons in
+           let lats_c = Batch.column b M.lats in
+           let first_c = Batch.column b M.first_node in
+           let last_c = Batch.column b M.last_node in
+           let complete_c = Batch.column b M.complete in
+           fun row out ->
+             match Label_style.line_class (Slice.get cls_c row) with
+             | None -> ()
+             | Some cls -> (
+                 match Label_style.text ~cls (Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)) with
+                 | None -> ()
+                 | Some text ->
+                     Rows.add out (fun o ->
+                         Record.set o Way.osm_id (Slice.get osm_id_c row);
+                         Record.set o Way.cls cls;
+                         Record.set o Way.bucket 0;
+                         Record.set o Way.state (text_key text);
+                         Record.set o Way.text text;
+                         Record.set_int_array o Way.lons (Slice.get_int_array lons_c row);
+                         Record.set_int_array o Way.lats (Slice.get_int_array lats_c row);
+                         Record.set o Way.first_node (Slice.get first_c row);
+                         Record.set o Way.last_node (Slice.get last_c row);
+                         Record.set o Way.complete (Slice.get complete_c row))))
     |> Q.select
          [
            Way.osm_id; Way.cls; Way.bucket; Way.state; Way.text; Way.lons; Way.lats; Way.first_node; Way.last_node;
@@ -362,7 +389,7 @@ let chains ways places =
         let seqs = Group.column g seq and revs = Group.column g rev in
         let lons = Group.column g Way.lons and lats = Group.column g Way.lats in
         let order = Array.init (Group.length g) Fun.id in
-        Array.sort (fun i j -> compare (Slice.get seqs i) (Slice.get seqs j)) order;
+        Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
         let members =
           Array.to_list order
           |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
@@ -378,13 +405,19 @@ let chains ways places =
   |> Q.with_column "member_seq" (E.coalesce L.seq (E.int 0))
   |> Q.with_column "member_reversed" (E.coalesce L.reversed (E.bool false))
   |> Q.group_by [ chain ] [ concat_udf; Agg.first Way.cls |> as_ "label_cls"; Agg.first Way.text |> as_ "label_text" ]
-  |> Q.flat_map "chain_label" Label.def [ chain; cls; text; Concat.lons; Concat.lats ] (fun r out ->
-      let lons = Row.get_int_array r Concat.lons and lats = Row.get_int_array r Concat.lats in
-      let cls = Row.get r cls in
-      let c = Label_style.classes.(cls) in
-      let len_m = length lons (Array.map proj_y lats) *. unit_m in
-      emit out ~cls ~priority:(Label_style.size_priority ~cls len_m) ~min_zoom:c.min_zoom ~max_zoom:c.max_zoom
-        ~text:(Row.get r text) ~osm_type:1 ~osm_id:(Row.get r chain) ~lons ~lats)
+  |> Q.flat_map_batch "chain_label" Label.def [ chain; cls; text; Concat.lons; Concat.lats ] (fun b ->
+      let chain_c = Batch.column b chain in
+      let cls_c = Batch.column b cls in
+      let text_c = Batch.column b text in
+      let lons_c = Batch.column b Concat.lons in
+      let lats_c = Batch.column b Concat.lats in
+      fun row out ->
+        let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+        let cls = Slice.get cls_c row in
+        let c = Label_style.classes.(cls) in
+        let len_m = length lons (Array.map proj_y lats) *. unit_m in
+        emit out ~cls ~priority:(Label_style.size_priority ~cls len_m) ~min_zoom:c.min_zoom ~max_zoom:c.max_zoom
+          ~text:(Slice.get text_c row) ~osm_type:1 ~osm_id:(Slice.get chain_c row) ~lons ~lats)
   |> finish
 
 (* ---- All of them ---- *)
@@ -553,16 +586,21 @@ let build db labels ~index (tr : Tiers.tier) =
          (E.func2 "label_in_tier" Type.float Type.float Type.bool
             (fun min_zoom max_zoom -> in_tier tr ~min_zoom ~max_zoom)
             Label.min_zoom Label.max_zoom)
-    |> Q.flat_map ~ordinal:"piece" "label_pieces" Tier_label.def [ Label.cls; Label.text; Label.lons; Label.lats ]
-         (fun r out ->
-           List.iter
-             (fun (xs, ys) ->
-               Rows.add out (fun o ->
-                   Record.set_int_array o Tier_label.lons xs;
-                   Record.set_int_array o Tier_label.lats ys;
-                   Record.set o Tier_label.hilbert (hilbert_of xs ys)))
-             (tier_pieces tr ~cls:(Row.get r Label.cls) ~text:(Row.get r Label.text) (Row.get_int_array r Label.lons)
-                (Row.get_int_array r Label.lats)))
+    |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def [ Label.cls; Label.text; Label.lons; Label.lats ]
+         (fun b ->
+           let cls_c = Batch.column b Label.cls in
+           let text_c = Batch.column b Label.text in
+           let lons_c = Batch.column b Label.lons in
+           let lats_c = Batch.column b Label.lats in
+           fun row out ->
+             List.iter
+               (fun (xs, ys) ->
+                 Rows.add out (fun o ->
+                     Record.set_int_array o Tier_label.lons xs;
+                     Record.set_int_array o Tier_label.lats ys;
+                     Record.set o Tier_label.hilbert (hilbert_of xs ys)))
+               (tier_pieces tr ~cls:(Slice.get cls_c row) ~text:(Slice.get text_c row)
+                  (Slice.get_int_array lons_c row) (Slice.get_int_array lats_c row)))
     |> Q.select
          [
            Label.cls; Label.priority; Label.min_zoom; Label.max_zoom; Label.text; Label.osm_type; Label.osm_id;

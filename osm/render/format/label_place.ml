@@ -27,12 +27,20 @@ type placed = {
 type strip = { px : float; py : float; nx : float; ny : float; u : float }
 
 let compare_candidates a b =
-  match compare b.priority a.priority with
-  | 0 -> (
-      match compare (a.osm_type, a.id, a.piece) (b.osm_type, b.id, b.piece) with
-      | 0 -> compare (a.cls, a.text) (b.cls, b.text)
-      | c -> c)
-  | c -> c
+  let c = Int.compare b.priority a.priority in
+  if c <> 0 then c
+  else
+    let c = Int.compare a.osm_type b.osm_type in
+    if c <> 0 then c
+    else
+      let c = Float.compare a.id b.id in
+      if c <> 0 then c
+      else
+        let c = Int.compare a.piece b.piece in
+        if c <> 0 then c
+        else
+          let c = Int.compare a.cls b.cls in
+          if c <> 0 then c else String.compare a.text b.text
 
 (* ---- Paths ---- *)
 
@@ -90,12 +98,14 @@ let geom c =
 
 let cell = 64.
 
+module Int_tbl = Hashtbl.Make (Int)
+
 module Grid = struct
   (* Cells keyed by one integer (two would allocate a tuple per probe); keys of distinct
      cells may collide, which only costs a few more box tests. *)
-  type t = (int, (float * float * float * float) list) Hashtbl.t
+  type t = (float * float * float * float) list Int_tbl.t
 
-  let create () : t = Hashtbl.create 1024
+  let create () : t = Int_tbl.create 1024
   let key i j = (i lsl 24) lxor (j land 0xffffff)
 
   let hits (g : t) (x0, y0, x1, y1) =
@@ -105,7 +115,7 @@ module Grid = struct
       if i > i1 then false
       else if j > j1 then cells (i + 1) j0
       else
-        match Hashtbl.find_opt g (key i j) with
+        match Int_tbl.find_opt g (key i j) with
         | Some l when List.exists (fun (a0, b0, a1, b1) -> a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1) l -> true
         | _ -> cells i (j + 1)
     in
@@ -115,7 +125,7 @@ module Grid = struct
     for i = int_of_float (Float.floor (x0 /. cell)) to int_of_float (Float.floor (x1 /. cell)) do
       for j = int_of_float (Float.floor (y0 /. cell)) to int_of_float (Float.floor (y1 /. cell)) do
         let k = key i j in
-        Hashtbl.replace g k (b :: Option.value (Hashtbl.find_opt g k) ~default:[])
+        Int_tbl.replace g k (b :: Option.value (Int_tbl.find_opt g k) ~default:[])
       done
     done
 end

@@ -196,43 +196,55 @@ let joined ?tier table =
   in
   if max_extent < infinity then
     Q.scan table
-    |> Q.flat_map "runs" Run.def
+    |> Q.flat_map_batch "runs" Run.def
          [ J.osm_id; J.bucket; J.lons; J.lats; J.ways; J.starts; J.min_lon; J.min_lat; J.max_lon; J.max_lat; J.hilbert ]
-         (fun r out ->
-           let emit ~osm_id ~lons ~lats (x0, y0, x1, y1) hilbert =
-             Rows.add out (fun o ->
-                 Record.set o Run.osm_id osm_id;
-                 Record.set_int_array o Run.lons lons;
-                 Record.set_int_array o Run.lats lats;
-                 Record.set o Run.min_lon x0;
-                 Record.set o Run.min_lat y0;
-                 Record.set o Run.max_lon x1;
-                 Record.set o Run.max_lat y1;
-                 Record.set o Run.hilbert hilbert)
-           in
-           let whole ~lons ~lats () =
-             emit ~osm_id:(Row.get r J.osm_id) ~lons ~lats
-               (Row.get r J.min_lon, Row.get r J.min_lat, Row.get r J.max_lon, Row.get r J.max_lat)
-               (Row.get r J.hilbert)
-           in
-           if Row.get r J.bucket land 3 > 0 || Row.list_length r J.starts = 1 then
-             whole ~lons:(Row.get_int_array r J.lons) ~lats:(Row.get_int_array r J.lats) ()
-           else
-             let starts = Row.get_int_array r J.starts in
-             let lons = Row.get_int_array r J.lons and lats = Row.get_int_array r J.lats in
-             match Line_merge.runs ~max_extent lons lats starts with
-             | [ _ ] -> whole ~lons ~lats ()
-             | runs ->
-                 let ways = Row.get_int_array r J.ways and n = Array.length lons in
-                 List.iter
-                   (fun (a, b) ->
-                     let v0 = starts.(a) and v1 = if b + 1 < Array.length starts then starts.(b + 1) else n - 1 in
-                     let xs = Array.sub lons v0 (v1 - v0 + 1) and ys = Array.sub lats v0 (v1 - v0 + 1) in
-                     let osm_id = Array.fold_left min max_int (Array.sub ways a (b - a + 1)) in
-                     let ((x0, y0, x1, y1) as box) = bounds xs ys in
-                     emit ~osm_id ~lons:xs ~lats:ys box
-                       (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)))
-                   runs)
+         (fun b ->
+           let osm_id_c = Batch.column b J.osm_id in
+           let bucket_c = Batch.column b J.bucket in
+           let lons_c = Batch.column b J.lons in
+           let lats_c = Batch.column b J.lats in
+           let ways_c = Batch.column b J.ways in
+           let starts_c = Batch.column b J.starts in
+           let min_lon_c = Batch.column b J.min_lon in
+           let min_lat_c = Batch.column b J.min_lat in
+           let max_lon_c = Batch.column b J.max_lon in
+           let max_lat_c = Batch.column b J.max_lat in
+           let hilbert_c = Batch.column b J.hilbert in
+           fun row out ->
+             let emit ~osm_id ~lons ~lats (x0, y0, x1, y1) hilbert =
+               Rows.add out (fun o ->
+                   Record.set o Run.osm_id osm_id;
+                   Record.set_int_array o Run.lons lons;
+                   Record.set_int_array o Run.lats lats;
+                   Record.set o Run.min_lon x0;
+                   Record.set o Run.min_lat y0;
+                   Record.set o Run.max_lon x1;
+                   Record.set o Run.max_lat y1;
+                   Record.set o Run.hilbert hilbert)
+             in
+             let whole ~lons ~lats () =
+               emit ~osm_id:(Slice.get osm_id_c row) ~lons ~lats
+                 (Slice.get min_lon_c row, Slice.get min_lat_c row, Slice.get max_lon_c row, Slice.get max_lat_c row)
+                 (Slice.get hilbert_c row)
+             in
+             if Slice.get bucket_c row land 3 > 0 || Slice.list_length starts_c row = 1 then
+               whole ~lons:(Slice.get_int_array lons_c row) ~lats:(Slice.get_int_array lats_c row) ()
+             else
+               let starts = Slice.get_int_array starts_c row in
+               let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+               match Line_merge.runs ~max_extent lons lats starts with
+               | [ _ ] -> whole ~lons ~lats ()
+               | runs ->
+                   let ways = Slice.get_int_array ways_c row and n = Array.length lons in
+                   List.iter
+                     (fun (a, b) ->
+                       let v0 = starts.(a) and v1 = if b + 1 < Array.length starts then starts.(b + 1) else n - 1 in
+                       let xs = Array.sub lons v0 (v1 - v0 + 1) and ys = Array.sub lats v0 (v1 - v0 + 1) in
+                       let osm_id = Array.fold_left min max_int (Array.sub ways a (b - a + 1)) in
+                       let ((x0, y0, x1, y1) as box) = bounds xs ys in
+                       emit ~osm_id ~lons:xs ~lats:ys box
+                         (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)))
+                     runs)
     |> lines ~osm_id:Run.osm_id ~lons:Run.lons ~lats:Run.lats ~box:(Run.min_lon, Run.min_lat, Run.max_lon, Run.max_lat)
          ~hilbert:Run.hilbert
   else
@@ -411,7 +423,8 @@ let clip_lines ~cell (lines : Geom.Coords.t list) =
      floor (b / cell)]. *)
   let range a b lo hi = (max lo (floor_div (a - 1) cell), min hi (floor_div b cell)) in
   let j1 = floor_div !y1 cell in
-  let cells = Hashtbl.create 64 in
+  let module Int_tbl = Hashtbl.Make (Int) in
+  let cells = Int_tbl.create 64 in
   Array.iteri
     (fun k c ->
       for s = 0 to Geom.Coords.length c - 2 do
@@ -421,14 +434,14 @@ let clip_lines ~cell (lines : Geom.Coords.t list) =
         for j = ja to jb do
           for i = ia to ib do
             let key = ((j - j0) * width) + (i - i0) in
-            match Hashtbl.find_opt cells key with
+            match Int_tbl.find_opt cells key with
             | Some l -> l := (k, s) :: !l
-            | None -> Hashtbl.add cells key (ref [ (k, s) ])
+            | None -> Int_tbl.add cells key (ref [ (k, s) ])
           done
         done
       done)
     lines;
-  let keys = List.sort compare (Hashtbl.fold (fun key _ acc -> key :: acc) cells []) in
+  let keys = List.sort Int.compare (Int_tbl.fold (fun key _ acc -> key :: acc) cells []) in
   List.filter_map
     (fun key ->
       let i = i0 + (key mod width) and j = j0 + (key / width) in
@@ -443,7 +456,7 @@ let clip_lines ~cell (lines : Geom.Coords.t list) =
             go k' s s rest
         | [] -> run k first last
       in
-      (match List.rev !(Hashtbl.find cells key) with (k, s) :: rest -> go k s s rest | [] -> ());
+      (match List.rev !(Int_tbl.find cells key) with (k, s) :: rest -> go k s s rest | [] -> ());
       if Geom.Builder.num_parts b > 0 then Some (Geom.Builder.multi_line b) else None)
     keys
 
@@ -655,41 +668,53 @@ let transformed stats tier q =
          cls_col; bucket_col; osm_type_col; osm_id_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts";
          in_col "polygons";
        ]
-  |> Q.flat_map ~ordinal:"k" "transform" Piece.def
+  |> Q.flat_map_batch ~ordinal:"k" "transform" Piece.def
        [ cls_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts"; in_col "polygons" ]
-       (fun r out ->
-         let arr name = Row.get_int_array r (in_col name) in
-         let xs = arr "lons" in
-         let cls = Row.get r cls_col in
-         let shape = (Row.get r closed_col, xs, arr "lats", arr "parts", arr "polygons") in
-         let pieces, cut = transform tier ~cls shape in
+       (fun b ->
+         let cls_c = Batch.column b cls_col in
+         let closed_c = Batch.column b closed_col in
+         let lons_c = Batch.column b (in_col "lons") in
+         let lats_c = Batch.column b (in_col "lats") in
+         let parts_c = Batch.column b (in_col "parts") in
+         let polygons_c = Batch.column b (in_col "polygons") in
          let st = local_of stats in
-         st.l_input <- st.l_input + 1;
-         st.l_vertices_in <- st.l_vertices_in + Array.length xs;
-         if pieces = [] then st.l_dropped <- st.l_dropped + 1
-         else begin
-           if cut then st.l_shattered <- st.l_shattered + 1;
-           List.iter
-             (fun ((closed, xs', ys, parts, polygons) : shape) ->
-               let nv = Array.length xs' in
-               st.l_rows <- st.l_rows + 1;
-               st.l_vertices_out <- st.l_vertices_out + nv;
-               st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
-               let x0, y0, x1, y1 = bounds xs' ys in
-               Rows.add out (fun o ->
-                   Record.set o Piece.cut cut;
-                   Record.set o Piece.closed closed;
-                   Record.set_int_array o Piece.lons xs';
-                   Record.set_int_array o Piece.lats ys;
-                   Record.set_int_array o Piece.parts parts;
-                   Record.set_int_array o Piece.polygons polygons;
-                   Record.set o Piece.min_lon x0;
-                   Record.set o Piece.min_lat y0;
-                   Record.set o Piece.max_lon x1;
-                   Record.set o Piece.max_lat y1;
-                   Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))))
-             pieces
-         end)
+         fun row out ->
+           let xs = Slice.get_int_array lons_c row in
+           let cls = Slice.get cls_c row in
+           let shape =
+             ( Slice.get closed_c row,
+               xs,
+               Slice.get_int_array lats_c row,
+               Slice.get_int_array parts_c row,
+               Slice.get_int_array polygons_c row )
+           in
+           let pieces, cut = transform tier ~cls shape in
+           st.l_input <- st.l_input + 1;
+           st.l_vertices_in <- st.l_vertices_in + Array.length xs;
+           if pieces = [] then st.l_dropped <- st.l_dropped + 1
+           else begin
+             if cut then st.l_shattered <- st.l_shattered + 1;
+             List.iter
+               (fun ((closed, xs', ys, parts, polygons) : shape) ->
+                 let nv = Array.length xs' in
+                 st.l_rows <- st.l_rows + 1;
+                 st.l_vertices_out <- st.l_vertices_out + nv;
+                 st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
+                 let x0, y0, x1, y1 = bounds xs' ys in
+                 Rows.add out (fun o ->
+                     Record.set o Piece.cut cut;
+                     Record.set o Piece.closed closed;
+                     Record.set_int_array o Piece.lons xs';
+                     Record.set_int_array o Piece.lats ys;
+                     Record.set_int_array o Piece.parts parts;
+                     Record.set_int_array o Piece.polygons polygons;
+                     Record.set o Piece.min_lon x0;
+                     Record.set o Piece.min_lat y0;
+                     Record.set o Piece.max_lon x1;
+                     Record.set o Piece.max_lat y1;
+                     Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))))
+               pieces
+           end)
   (* The input geometry columns are named like the outputs: keep the outputs. *)
   |> Q.select
        [
