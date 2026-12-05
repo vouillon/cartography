@@ -377,3 +377,42 @@ Comparing the current implementation against the starting architecture (`Columna
 - **Offline Search & Geocoding** (§9.1, L629–636): build-time admin-hierarchy spatial join via the R-tree, compact FST prefix index + postings in Wasm, and street-grouped house-number compression.
 - **Routing Realism** (§9.2, L638–649): selective junction expansion for turn restrictions (< 10% of intersections), DEM elevation with bridge/tunnel interpolation + hysteresis deadband, and named cycle/hiking route relations (`route=bicycle`/`hiking`).
 - **Pinning CCH Cell Partitions for Incremental Updates** (§9.4, L663–664): pinning top-level geographic cell assignments across monthly OSM snapshots so small road edits don't shift nested-dissection separators and invalidate cached `.rchunks` on clients.
+
+---
+
+## 12. Measured Results After Phases 1–3 (Commits `7233ae4`, `df08bdb`, `35c0ce8`)
+
+All three phases were implemented and verified for **100% byte-identical outputs** across all unit/property/oracle/out-of-core tests (258/258 byte-identical DB files across budgets and domains), Luxembourg (`lux.chunks`, `lux.map`, `lux.mapidx`), and Île-de-France (`geometry/` diff across `--memory 4G` vs. `--memory 160M`).
+
+### 12.1 Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, `--profile release`)
+
+Compared against the baseline figures recorded in `bench/m10-france.md`:
+
+| Stage | Baseline (`bench/m10-france.md`, wall / CPU) | **After Phases 1–3 (wall / CPU)** | **Speed-Up (wall / CPU)** | Instructions / Cycles (`perf stat`) |
+| :-- | --: | --: | --: | --: |
+| **`load` (4G)** | 31.9 s / 81.8 s | **13.2 s / 36.0 s** | **2.42× / 2.27×** | 276.9 B / 140.7 B |
+| **`routing-graph` (4G)** | 42.5 s / 73.9 s | **12.1 s / 35.3 s** | **3.50× / 2.09×** | 261.3 B / 122.8 B |
+| **`assemble` (4G)** | 68.6 s / 173.5 s *(47–50 s / 158–168 s post-m10)* | **39.3 s / 119.7 s** *(peak anon 2.55 GB)* | **1.75× / 1.45×** *(1.25× vs. post-m10)* | 674.1 B / 323.2 B |
+| **`assemble` (160M, spilling)** | 83.7 s / 225.2 s *(peak anon 1.07 GB)* | **61.2 s / 156.7 s** *(peak anon **0.56 GB**)* | **1.37× / 1.44×** *(−48% anon RAM)* | 822.8 B / 412.1 B |
+| **`render-chunks` (4G)** | 110–116 s / 255–275 s | **79.8 s / 246.4 s** *(tier 3: 49.6 s; chunks: 26.7 s wall)* | **1.42× wall** | 1,202.9 B / 581.7 B |
+| **Total (all 4 stages @ 4G)** | **253–259 s / 584–604 s** | **144.4 s / 437.4 s** | **1.77× wall (−43%) / 1.36× CPU** | — |
+
+Per-stage `assemble` (Île-de-France, `--memory 4G`, 4 domains):
+
+| Stage | Baseline (`m10-france.md`, wall / CPU) | **After Phases 1–3 (wall / CPU)** | Speed-Up |
+| :-- | --: | --: | --: |
+| `way_shapes` | 16.5 s / 26.1 s *(7.4 / 27.1 s post-m10)* | **4.58 s / 16.22 s** | **3.6× wall / 1.6× CPU** |
+| `ways` | 9.3 s / 27.3 s | **4.60 s / 13.59 s** | **2.0× wall / 2.0× CPU** |
+| `areas` | 17.2 s / 57.8 s | **12.88 s / 41.70 s** | **1.34× wall / 1.39× CPU** |
+| `polygons` | 12.3 s / 26.2 s | **8.99 s / 24.12 s** | **1.37× wall** |
+| `lines` | 4.2 s / 9.7 s | **2.63 s / 6.90 s** | **1.60× wall / 1.41× CPU** |
+| `points` | 5.3 s / 14.9 s | **2.73 s / 8.05 s** | **1.94× wall / 1.85× CPU** |
+
+### 12.2 Post-Phase-3 `perf` Profile Highlights (Île-de-France, `--memory 4G`, 4 domains)
+
+- **Storage codec collapsed from 17–23% down to ~3.2% in `assemble` and ~1.2% in `render-chunks`** (`osmk_unpack_i64` 2.14%, `osmk_checksum_i64` 1.10%; `min_max`, `pack`, `runs_of`, `pack_bits`, `unpack_bits` all fell below 1%).
+- **GC share dropped from ~20% down to ~12.4% in `assemble` and ~9.2% in `render-chunks`**.
+- **Top remaining hotspots surfaced by the new profiles**:
+  1. **`render-chunks` — polymorphic `compare_val` (5.16% #1 symbol!)**: unspecialized `compare` calls inside rendering/geometry sorting and maps.
+  2. **`render-chunks` — `caml_string_equal` (1.57%) + `Schema.resolve` (1.34%)**: per-row `Row.get` column lookup inside `Q.flat_map` callbacks (would vanish with a batch-scoped column handle or `Q.flat_map_batch`).
+  3. **Memory bandwidth & allocation in `assemble`**: `do_some_marking` (7.66%), `pool_sweep` (3.66%), `osmk_key_index_probe` (2.44%), `Column.append` (2.37%), `caml_uniform_array_make` (2.22%), `Column.gather_chunks_i64` (1.74%), `Column.gather` (1.64%) — directly addressable by compact 32-bit integer columns (`lon`/`lat`/`rings`/`polygons`) and software prefetching in `osmk_key_index_probe`.
