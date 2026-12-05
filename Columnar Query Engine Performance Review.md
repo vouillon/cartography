@@ -482,3 +482,63 @@ Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe disk
 | **`assemble` (160M, spilling)** | `scratch` **1.39 GB** | 822.8 B / 412.1 B → **796.8 B / 389.9 B (−5.4% cyc)** | **51.1–56.4 s / 124.4–137.9 s** *(vs. 61.2 s / 156.7 s post-Phase-3; **1.5–1.6× wall** vs. baseline)* |
 
 Across the full pipeline, transparent `Column.Ints32` cut peak anonymous memory by **30–40%** in `assemble`, `render-chunks`, and `routing-graph` while cutting CPU cycles by **5–9%** across `render-chunks`, `routing-graph`, and spilling `assemble` (160M).
+
+### 12.6 Comparison Against Section 7 Expectations
+
+Comparing cumulative verified Île-de-France results through commit `881c14b` (`--domains 4`, NVMe) against the Section 7 projections:
+
+| Stage | §7 Expected (IdF 4G / France 2G) | **Measured on IdF** (Baseline → `881c14b`) | Assessment |
+| :-- | --: | --: | :-- |
+| **`load` (4G)** | 1.15×–1.25× | 31.9 s → **13.2–14.8 s** (**2.2×–2.4× wall**, 2.1×–2.3× CPU) | **Far above target** — Rust codecs, pipelined `Table_file`, fast `Words.output`, and zero-alloc `Order_check` removed almost all storage-write CPU (PBF zlib was ~50%, not ~80%). |
+| **`routing-graph` (4G)** | 1.5×–2.0× *(2.5×–3.5× spilling)* | 42.5 s → **12.1–14.5 s** (**2.9×–3.5× wall**, 1.8×–2.1× CPU, −30% RAM) | **Far above target** — reached the upper bound of the spilling France estimate even in-memory (fused `way_speed`, `route_rows` sharing, Rust `Key_index` prefetch, `Ints32`). |
+| **`render-chunks` (4G)** | 1.5×–2.0× *(1.6×–2.1× France)* | 110–116 s → **47.7–49.7 s** (**2.28×–2.37× wall**, 1.75×–1.82× CPU, −36% RAM) | **Above target** — Option A (`Tri_codec` canonical fast paths + dictionary-code tag matchers) and Option B (`Ints32` + `Line_merge`) pushed past §7's upper bound. |
+| **`assemble` (4G)** | 1.7×–2.2× *(~48 s post-m10 → 22–28 s)* | 68.6 s *(47–50 s post-m10)* → **31.7–33.8 s** (**2.16× vs. baseline**, **1.5× vs. post-m10**, −31% RAM) | **On target vs. baseline; ~20% shy of aggressive post-m10 target** — OCaml geometric work (`areas` ring assembly/validity) and Linux `sys` time (19–20 s of page faults/`munmap`) now dominate. |
+| **`assemble` (160M, spilling)** | 2.2×–2.8× *(France 2G est.)* | 83.7 s → **51.1–56.4 s** (**1.5×–1.64× wall**, **1.63×–1.81× CPU**) | **Below France 2G projection** — `way_shapes` spilling is a smaller fraction on IdF than on France (36% of France wall time), plus 27 s of kernel `sys` time and `polygons` 160M sort-buffer over-budget churn (`883x`). |
+| **Total (all 4 stages @ 4G)** | ~1.6×–2.0× | **253–259 s → ~106–113 s** (**~2.3×–2.4× wall**, **−57% total time**, **−30–40% peak RAM**) | **Exceeded overall §7 expectations.** |
+
+---
+
+## 13. Roadmap for Further Optimizations
+
+With Phases 1–3, the perf-surfaced wins pass, Option A, and Option B complete, engine overhead (storage codecs, dictionary lookups, expression evaluation, boxing, and `int64` bloat) is no longer the primary bottleneck on in-memory extracts. Further gains split into four prioritized tracks:
+
+### Track 1 — Full-France Validation & Quick Runtime Checks (`france-latest.osm.pbf`, `--memory 2G`)
+1. Run an end-to-end France benchmark (`load`, `assemble`, `routing-graph`, `render-chunks` at `--memory 2G`, 4 domains) with `perf` profiles to measure the true spilling multiplier (especially `way_shapes` and `render-chunks`).
+2. Diagnose and fix the `assemble` 160M `polygons` budget overshoot (`sort buffer +0.10 GB (883x)`, `parallel scan output +0.11 GB`) introduced when smaller 4-byte `Ints32` chunks increased batch/sort fan-out.
+3. **Zero-code runtime & compiler baselines**: benchmark larger OCaml 5 minor heaps (`OCAMLRUNPARAM="s=2M"` / `"s=4M"` to reduce all-domain STW minor-GC frequency) and an OCaml **Flambda / Flambda2** switch (cross-module inlining and unboxing across `Column`, `Slice`, `Batch`, `Record`, `Tri_codec`, and `spatial/geom`).
+
+### Track 2 — Next Single-Machine Speed-Ups (Targeting Another ~1.5×–2×)
+1. **Eliminate Bigarray `mmap`/`munmap` kernel `sys` time (15–27 s per stage) & zero-copy scratch reads**:
+   - `assemble` (4G) spends ~19 s in `sys`, `render-chunks` ~15 s, and `assemble` (160M) ~27 s, largely in Linux zero-page faults and TLB shootdowns from allocating and GC-freeing multi-MB `Bigarray`s.
+   - Introduce a small recycled `Bigarray` buffer pool for transient sort/scratch/chunk buffers (a good fit for a per-domain `DLS` front cache overflowing to a lock-free `Saturn.Stack` per size class) and/or test `jemalloc` + `MADV_HUGEPAGE`.
+   - **Zero-copy `mmap` scratch reads**: align `~fast:true` `plain` / `plain32` scratch page payloads to 8 bytes so `Page.decode` can return a zero-copy `Bigarray.Array1.sub` slice directly over the `mmap`'d scratch file (zero allocation, zero `memcpy`, zero zero-page faults, OS-managed eviction).
+2. **Spatial partitioning, single-pass tiers & fast Mercator in `render-chunks`**:
+   - Partition `osm/render/line_merge.ml` by coarse spatial grid cells (with boundary stitching) so giant road classes (`residential`, `service`, `footway`) run across all cores instead of 1 domain — both a France wall-time win and a Planet OOM fix. Also share classified/non-oneway work across `Line_merge`'s two variants (with and without one-way keys) to avoid chaining identical two-way roads twice.
+   - Bucket features into coarse spatial cells early in `render-chunks` to replace global Hilbert sorts over 57M–70M tier-3 features with per-cell in-memory sorts, shared coarse clip pieces, and parallel chunk decoding (removing the main-domain sink funnel in `osm/render/chunk_build.ml`).
+   - **Single-pass multi-tier dispatch**: read and classify `geometry/polygons` and `geometry/lines` once (instead of 5× across tiers 0–3 + `labels`) and route features to qualifying tiers.
+   - **Fast Mercator projection**: project `int32` coordinates once across tiers or use a lookup-table / polynomial approximation (accurate to `< 1` unit in `int32` Web Mercator) instead of calling `Float.log (Float.tan ...)` on 35M–759M vertices per tier.
+3. **Rust/SIMD hot geometry kernels (`spatial/geom/` → `kernels-rs/`)**:
+   - Port the heaviest remaining CPU sinks to flat `int32` Rust kernels: polygon triangulation (~17 s CPU on IdF tier 3), Douglas-Peucker simplification + polygon clipping (`tier 3`: 29 s CPU), and `Ring_assembly`/validity checks (`areas`: 37–45 s CPU).
+4. **Parallelize `load` block prep, PBF decompression & optional tag pruning** (`osm/base/load.ml`, `osm/pbf/{reader,file}.ml`):
+   - `Osm_pbf.Reader.iter` already decodes blobs in parallel, but `add_block` still runs serially on the main domain (`owners` expansion, per-element tag sorting, `int32` permutations, `Column.ints_of_int32s`, and per-row `Dict.add` across 47M+ tag strings on IdF / 800M+ on France), and `Reader.iter` spawns a second private domain pool (`2 * domains` total workers fighting `Engine_pool.Pool`).
+   - Move pure per-block prep into workers unified with `Engine_pool.Pool`, intern each block's deduplicated string table into the DB `Dict` once per block (remapping codes via an `int32 array` instead of per-row hashing), and swap `camlzip` in `osm/pbf/file.ml` for `libdeflate` (via `kernels-rs`, ~2–3× faster single-shot whole-blob inflate).
+   - **Optional `--profile map+routing` tag allowlist during `load`**: keep full tags by default for ad-hoc querying, while allowing map+routing builds to drop unused tags (`source`, `created_by`, `tiger:*`, `ref:FR:FANTOIR`, `import`, `check_date`, etc. — 50–70% of tag rows and >80% of distinct strings).
+5. **Remaining engine, planner & cross-stage refinements**:
+   - Propagate `partitioned_by` across operators to avoid redundant re-merges between partitioned joins/sorts.
+   - Stream `Union` right sides in `Merge_join`.
+   - Re-enable `Merge.parallel_merge` for in-memory sorts when `domains >= 4` and RAM allows.
+   - Push early semi-join pruning of `way_nodes` into `assemble` (`way_shapes`), and consider reusing resolved way coordinates (or the Track 3.3 compressed-miniblock `nodes` cache) so `routing-graph` (`routing/points`, ~45% of its CPU) does not repeat the full `way_nodes ⋈ nodes` join from scratch.
+
+### Track 3 — Planet-Scale Readiness (Option C / §9.1)
+1. **64-bit row indices**: promote `Key_index` (`rows`/`dir`) and `Permutation.radix` (`idx`) to `int64` (or cap partitions `< 2^31`) to remove silent 2.15B-row overflows.
+2. **Dictionary scaling & Parquet-style raw UTF-8 fallback**:
+   - Move `Dict` tail off-heap with incremental flushing during `load`, split tag keys (~100K) from tag values (~200M), and persist or parallelize `Dict.index` to eliminate 15–20 GB OCaml heap and 30–60 s serial startup.
+   - Better yet, add a **raw UTF-8 (`offsets + bytes`) string column encoding** (or Parquet-style per-column dictionary falling back to raw UTF-8 above e.g. 64K distinct values): ~99% of `_strings` are high-cardinality values (`addr:housenumber`, `name`, `ref:*`, `wikidata`, `source`), so keeping dictionary encoding only for low-cardinality columns (`key`, `cls`, `role`, `member_type`, common tag values) shrinks `_strings` by ~100–1,000× (Planet: 200M → ~200K strings) and makes `Dict.index` startup instant (< 5 ms).
+3. **Compressed-miniblock `nodes` lookup**: probe `nodes`'s existing 128-element delta+bitpacked pages directly through a small decoded-miniblock cache (~4–5 B/node → ~2 GB for France, ~40–50 GB for Planet), matching Tilemaker's `SortedNodeStore` inside the columnar DB.
+4. **Planet geometry & routing**: fixed Web Mercator bounds in `Build.extent` (avoiding 800M-row `Q.to_table`), latitude clamping (`±85.051129°`) in `mercator.ml`, antimeridian (`±180°`) splitting, spatially partitioned `Labels.places`, and path-wise separator-tree skeleton for global CCH routing.
+
+### Track 4 — High-Core-Count Scaling (16–32+ Cores / §8.2)
+1. Move intra-chunk `Order_check` into pool tasks (checking only chunk boundaries on the main domain).
+2. Remove main-domain batch sink funnels (`exec.ml`, `chunk_build.ml`) so projection/decoding run in parallel across workers.
+3. Enable `Merge.parallel_merge` for in-memory sorts and validate NUMA interleaving (`numactl --interleave=all`) on multi-socket/multi-CCD servers.
+4. **Work-stealing scheduler (`Saturn.Work_stealing_deque` / `Moonpool`)**: keep `engine/pool/pool.ml` dependency-light at 4–8 cores (`DLS` + `Atomic` + coarse `Mutex` suffices for millisecond chunks, and `Dict` must stay off-heap rather than moving to `Saturn.Htbl`), but when scaling to 16–32+ domains with finer-grained nested tasks (e.g., per-cell `render-chunks` + nested chunk encoding/triangulation), replace the central mutex queue and `not in_task` restriction with a work-stealing scheduler (`Moonpool`, which pairs Saturn's Chase-Lev work-stealing deques with proper worker parking).
