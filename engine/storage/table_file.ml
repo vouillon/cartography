@@ -14,7 +14,9 @@ type writer = {
   mutable rows : int;
   mutable groups : int;
   check : Order_check.t;
-  mutable pending : unit Engine_pool.Pool.promise list;
+  pending : (Column_file.encoded_page Engine_pool.Pool.promise array * Words.t array) Queue.t;
+  free_bufs : Words.t array Queue.t;
+  max_in_flight : int;
 }
 
 let new_builders ?capacity dict columns =
@@ -52,30 +54,55 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
     groups = 0;
     check =
       Order_check.create ~table:name ~names:(Array.map fst columns) ~sorted_by ~unique;
-    pending = [];
+    pending = Queue.create ();
+    free_bufs = Queue.create ();
+    max_in_flight =
+      (let d = Engine_pool.Pool.domains () in
+       let ncols = max 1 (Array.length columns) in
+       if d <= 1 || ncols >= d then 1
+       else min 4 ((d + ncols - 1) / ncols));
   }
 
 let rows w = w.rows
 
-(* Pages are encoded and written by tasks of the domain pool, one per column, while rows
-   keep coming; a column file's pages are still written in order, as each flush first
-   waits for the previous one. *)
+(* Pages are encoded concurrently across multiple row groups in the domain pool;
+   completed row groups are written to the column files in strict FIFO order so the
+   on-disk layout is byte-identical. Each in-flight slot reuses its [Words.t] buffers. *)
+let drain_one w =
+  let rg, bufs = Queue.pop w.pending in
+  Fun.protect
+    ~finally:(fun () -> Queue.push bufs w.free_bufs)
+    (fun () ->
+      Array.iteri
+        (fun i p ->
+          let page = Engine_pool.Pool.await p in
+          Column_file.write_encoded w.files.(i) page)
+        rg)
+
 let wait w =
-  let pending = w.pending in
-  w.pending <- [];
-  List.iter Engine_pool.Pool.await pending
+  while not (Queue.is_empty w.pending) do
+    drain_one w
+  done
 
 let flush w =
-  wait w;
-  w.pending <-
-    Array.to_list
-      (Array.mapi
-         (fun i (Column.Builder.Any b) ->
-           let c = Column.Builder.finish b in
-           Engine_pool.Pool.async (fun () -> Column_file.add w.files.(i) c))
-         w.builders);
+  let bufs =
+    if Queue.is_empty w.free_bufs then Array.map (fun _ -> Words.create ()) w.columns
+    else Queue.pop w.free_bufs
+  in
+  let rg =
+    Array.mapi
+      (fun i (Column.Builder.Any b) ->
+        let c = Column.Builder.finish b in
+        let buf = bufs.(i) in
+        Engine_pool.Pool.async (fun () -> Column_file.encode_page ~buf c))
+      w.builders
+  in
+  Queue.push (rg, bufs) w.pending;
   w.builders <- new_builders ~capacity:(min w.row_group_size 65_536) w.dict w.columns;
-  w.groups <- w.groups + 1
+  w.groups <- w.groups + 1;
+  while Queue.length w.pending >= w.max_in_flight do
+    drain_one w
+  done
 
 let buffered w =
   let (Column.Builder.Any b) = w.builders.(0) in
@@ -142,7 +169,10 @@ let finish w =
   m
 
 let abort w =
-  (try wait w with _ -> ());
+  while not (Queue.is_empty w.pending) do
+    let rg, _ = Queue.pop w.pending in
+    Array.iter (fun p -> try ignore (Engine_pool.Pool.await p : Column_file.encoded_page) with _ -> ()) rg
+  done;
   Array.iter Column_file.abort w.files
 
 (* ---- Reading ---- *)

@@ -248,10 +248,19 @@ module Line = struct
   let complete = Table.bool def "complete"
 end
 
+let rev_in_place a =
+  let n = Array.length a in
+  for i = 0 to (n / 2) - 1 do
+    let j = n - 1 - i in
+    let tmp = Array.unsafe_get a i in
+    Array.unsafe_set a i (Array.unsafe_get a j);
+    Array.unsafe_set a j tmp
+  done
+
 let classified ?(directed = true) (t : Build.tables) =
   let source (module M : F.LINES) table =
     Q.scan table
-    |> Q.flat_map "classify_line" Line.def
+    |> Q.flat_map ~at_most_one:true "classify_line" Line.def
          [ M.osm_id; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
          (fun r out ->
            let tags = Rules.zip (Row.get r M.tag_keys) (Row.get r M.tag_values) in
@@ -260,15 +269,19 @@ let classified ?(directed = true) (t : Build.tables) =
              let b = if directed then Layering.bucket c tags else Layering.level c tags in
              let st = state tags in
              let back = Layering.oneway c tags < 0 in
-             let lons = Row.get r M.lons and lats = Row.get r M.lats in
+             let lons = Row.get_int_array r M.lons and lats = Row.get_int_array r M.lats in
+             if back then begin
+               rev_in_place lons;
+               rev_in_place lats
+             end;
              let f = Row.get r M.first_node and l = Row.get r M.last_node in
              Rows.add out (fun o ->
                  Record.set o Line.osm_id (Row.get r M.osm_id);
                  Record.set o Line.cls c;
                  Record.set o Line.bucket b;
                  Record.set o Line.state st;
-                 Record.set o Line.lons (if back then List.rev lons else lons);
-                 Record.set o Line.lats (if back then List.rev lats else lats);
+                 Record.set_int_array o Line.lons lons;
+                 Record.set_int_array o Line.lats lats;
                  Record.set o Line.first_node (if back then l else f);
                  Record.set o Line.last_node (if back then f else l);
                  Record.set o Line.complete (Row.get r M.complete))
@@ -425,6 +438,11 @@ module Concat = struct
   let lats = Table.list def Type.int "lats"
   let ways = Table.list def Type.int "ways"
   let starts = Table.list def Type.int "starts"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
 end
 
 let joined lines places =
@@ -449,21 +467,32 @@ let joined lines places =
         Record.set_int_array o Concat.lons xs;
         Record.set_int_array o Concat.lats ys;
         Record.set_int_array o Concat.ways (Array.map (Slice.get ids) order);
-        Record.set o Concat.starts starts)
+        Record.set o Concat.starts starts;
+        let nv = Array.length xs in
+        if nv > 0 then begin
+          let x0 = ref (Array.unsafe_get xs 0) and x1 = ref (Array.unsafe_get xs 0) in
+          let y0 = ref (Array.unsafe_get ys 0) and y1 = ref (Array.unsafe_get ys 0) in
+          for k = 1 to nv - 1 do
+            let x = Array.unsafe_get xs k and y = Array.unsafe_get ys k in
+            if x < !x0 then x0 := x;
+            if x > !x1 then x1 := x;
+            if y < !y0 then y0 := y;
+            if y > !y1 then y1 := y
+          done;
+          Record.set o Concat.min_lon !x0;
+          Record.set o Concat.min_lat !y0;
+          Record.set o Concat.max_lon !x1;
+          Record.set o Concat.max_lat !y1;
+          Record.set o Concat.hilbert
+            (Spatial.Hilbert.of_lon_lat ((!x0 + !x1) / 2) ((!y0 + !y1) / 2))
+        end)
   in
-  let min_lon = col ~ty:Type.int "min_lon" and max_lon = col ~ty:Type.int "max_lon" in
-  let min_lat = col ~ty:Type.int "min_lat" and max_lat = col ~ty:Type.int "max_lat" in
   lines
   |> Q.left_join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
   |> Q.with_column "chain_id" (E.coalesce Place.chain Line.osm_id)
   |> Q.with_column "member_seq" (E.coalesce Place.seq (E.int 0))
   |> Q.with_column "member_reversed" (E.coalesce Place.reversed (E.bool false))
   |> Q.group_by [ chain ] [ concat_udf; Agg.first Line.cls |> as_ "cls"; Agg.first Line.bucket |> as_ "bucket" ]
-  |> Q.with_column "min_lon" (E.list_min Concat.lons)
-  |> Q.with_column "min_lat" (E.list_min Concat.lats)
-  |> Q.with_column "max_lon" (E.list_max Concat.lons)
-  |> Q.with_column "max_lat" (E.list_max Concat.lats)
-  |> Q.with_column "hilbert" (Spatial.Hilbert.expr E.((min_lon + max_lon) / int 2) E.((min_lat + max_lat) / int 2))
   |> Q.select
        [
          chain |> as_ "osm_id";
@@ -473,11 +502,11 @@ let joined lines places =
          Concat.lats;
          Concat.ways;
          Concat.starts;
-         min_lon;
-         min_lat;
-         max_lon;
-         max_lat;
-         col ~ty:Type.int "hilbert";
+         Concat.min_lon;
+         Concat.min_lat;
+         Concat.max_lon;
+         Concat.max_lat;
+         Concat.hilbert;
        ]
   |> Q.bind Joined.def
   |> Q.order_by [ Joined.hilbert; Joined.osm_id ]
@@ -490,17 +519,32 @@ let lines_path = "render/lines"
 let materialize ?(directed = true) db tables =
   let suffix = if directed then "" else "_undirected" in
   let chains_path = chains_path ^ suffix and lines_path = lines_path ^ suffix in
-  let lines = classified ~directed tables in
-  Db.materialize db chains_path (places lines |> Q.order_by [ Place.way ]);
-  let places = Db.table db chains_path ~def:Place.def in
-  Db.materialize db lines_path (joined lines places);
-  let table = Db.table db lines_path ~def:Joined.def in
-  let n_lines = ref 0 in
-  Q.scan table |> Q.select [ E.list_length Joined.ways |> as_ "n" ] |> Q.iter_rows (fun r -> n_lines := !n_lines + Row.get r (col ~ty:Type.int "n"));
-  let chains = ref 0 and cycles = ref 0 in
-  Q.scan places
-  |> Q.filter E.(Place.seq = int 0)
-  |> Q.iter_rows (fun r ->
-      incr chains;
-      if Row.get r Place.cycle then incr cycles);
-  (table, { lines = !n_lines; joined = Table.length places; chains = !chains; cycles = !cycles; rows = Table.length table })
+  let tmp_path = "render/line_classified_tmp" ^ suffix in
+  Db.materialize db tmp_path (classified ~directed tables);
+  Fun.protect
+    ~finally:(fun () -> Db.drop db tmp_path)
+    (fun () ->
+      let lines = Q.scan (Db.table db tmp_path ~def:Line.def) in
+      Db.materialize db chains_path (places lines |> Q.order_by [ Place.way ]);
+      let places = Db.table db chains_path ~def:Place.def in
+      Db.materialize db lines_path (joined lines places);
+      let table = Db.table db lines_path ~def:Joined.def in
+      let n_lines = ref 0 in
+      Q.scan table
+      |> Q.select [ Joined.ways ]
+      |> Q.iter_batches (fun b ->
+             let w = Batch.column b Joined.ways in
+             for i = 0 to Batch.length b - 1 do
+               n_lines := !n_lines + Slice.list_length w i
+             done);
+      let chains = ref 0 and cycles = ref 0 in
+      Q.scan places
+      |> Q.filter E.(Place.seq = int 0)
+      |> Q.iter_batches (fun b ->
+             let cy = Batch.column b Place.cycle in
+             let n = Batch.length b in
+             chains := !chains + n;
+             for i = 0 to n - 1 do
+               if Slice.get cy i then incr cycles
+             done);
+      (table, { lines = !n_lines; joined = Table.length places; chains = !chains; cycles = !cycles; rows = Table.length table }))

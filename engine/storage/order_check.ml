@@ -124,6 +124,12 @@ let int_rest (cols : Column.any array) rest =
                xs))
   else None
 
+let non_null_ints (cols : Column.any array) k =
+  let (Column.Any c) = cols.(k) in
+  match (Column.data c, Column.validity c) with
+  | Column.Ints x, None -> Some x
+  | _ -> None
+
 let add t (cols : Column.any array) =
   let n =
     if Array.length cols = 0 then 0
@@ -132,59 +138,172 @@ let add t (cols : Column.any array) =
       Column.length c
   in
   if n > 0 then begin
-    (* Comparisons with the previous row: within the chunk, or the last of the previous
-       chunk for the first row. *)
-    let within_sorted = comparator t.sorted_by cols cols in
-    let across_sorted =
-      match t.previous with Some (pc, _) -> comparator t.sorted_by pc cols | None -> fun _ _ -> 0
+    let fast_handled =
+      match (t.sorted_by, t.keys) with
+      | [ k0 ], ([] | [ { key = [ _ ]; rest = []; _ } ])
+        when t.keys = [] || (List.hd t.keys).key = [ k0 ] -> (
+          match non_null_ints cols k0 with
+          | None -> false
+          | Some x ->
+              let is_unique = t.keys <> [] in
+              (match t.previous with
+              | None -> ()
+              | Some (pc, pi) ->
+                  let c = comparator t.sorted_by pc cols pi 0 in
+                  if c > 0 then
+                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+                      t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
+                      (show t pc t.sorted_by pi);
+                  if is_unique && c = 0 then duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row);
+              let prev = ref (Bigarray.Array1.unsafe_get x 0) in
+              if is_unique then begin
+                let kc = List.hd t.keys in
+                for i = 1 to n - 1 do
+                  let cur = Bigarray.Array1.unsafe_get x i in
+                  let c = Int64.compare !prev cur in
+                  if c > 0 then
+                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
+                      (t.row + i - 1) (show t cols t.sorted_by (i - 1))
+                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
+                  prev := cur
+                done
+              end
+              else
+                for i = 1 to n - 1 do
+                  let cur = Bigarray.Array1.unsafe_get x i in
+                  if Int64.compare !prev cur > 0 then
+                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
+                      (t.row + i - 1) (show t cols t.sorted_by (i - 1));
+                  prev := cur
+                done;
+              true)
+      | [ k0; k1 ], ([] | [ { key = [ _; _ ]; rest = []; _ } ])
+        when t.keys = [] || (List.hd t.keys).key = [ k0; k1 ] -> (
+          match (non_null_ints cols k0, non_null_ints cols k1) with
+          | Some x0, Some x1 ->
+              let is_unique = t.keys <> [] in
+              (match t.previous with
+              | None -> ()
+              | Some (pc, pi) ->
+                  let c = comparator t.sorted_by pc cols pi 0 in
+                  if c > 0 then
+                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+                      t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
+                      (show t pc t.sorted_by pi);
+                  if is_unique && c = 0 then duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row);
+              let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
+              and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
+              if is_unique then begin
+                let kc = List.hd t.keys in
+                for i = 1 to n - 1 do
+                  let c0 = Bigarray.Array1.unsafe_get x0 i
+                  and c1 = Bigarray.Array1.unsafe_get x1 i in
+                  let cmp0 = Int64.compare !p0 c0 in
+                  let c = if cmp0 <> 0 then cmp0 else Int64.compare !p1 c1 in
+                  if c > 0 then
+                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
+                      (t.row + i - 1) (show t cols t.sorted_by (i - 1))
+                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
+                  p0 := c0;
+                  p1 := c1
+                done
+              end
+              else
+                for i = 1 to n - 1 do
+                  let c0 = Bigarray.Array1.unsafe_get x0 i
+                  and c1 = Bigarray.Array1.unsafe_get x1 i in
+                  let cmp0 = Int64.compare !p0 c0 in
+                  if cmp0 > 0 || (cmp0 = 0 && Int64.compare !p1 c1 > 0) then
+                    fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+                      t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
+                      (t.row + i - 1) (show t cols t.sorted_by (i - 1));
+                  p0 := c0;
+                  p1 := c1
+                done;
+              true
+          | _ -> false)
+      | [], [] -> true
+      | _ -> false
     in
-    let prefixes =
-      List.map
-        (fun kc ->
-          ( comparator kc.prefix cols cols,
-            (match t.previous with
-            | Some (pc, _) -> comparator kc.prefix pc cols
-            | None -> fun _ _ -> 0),
-            if kc.rest = [] then None else int_rest cols kc.rest ))
-        t.keys
-    in
-    for i = 0 to n - 1 do
-      let row = t.row + i in
-      let previous = if i > 0 then Some (cols, i - 1) else t.previous in
-      (match previous with
+    if not fast_handled then begin
+      (* Comparisons with the previous row: within the chunk, or the last of the previous
+         chunk for the first row. *)
+      let within_sorted = comparator t.sorted_by cols cols in
+      let across_sorted =
+        match t.previous with Some (pc, _) -> comparator t.sorted_by pc cols | None -> fun _ _ -> 0
+      in
+      let prefixes =
+        List.map
+          (fun kc ->
+            ( comparator kc.prefix cols cols,
+              (match t.previous with
+              | Some (pc, _) -> comparator kc.prefix pc cols
+              | None -> fun _ _ -> 0),
+              if kc.rest = [] then None else int_rest cols kc.rest ))
+          t.keys
+      in
+      let check_rest i row =
+        List.iter2
+          (fun kc (_, _, ints) ->
+            if kc.rest <> [] then
+              match Option.bind ints (fun key -> key i) with
+              | Some v -> (
+                  match Ints.find_opt kc.ints v with
+                  | Some other -> duplicate t kc cols i other row
+                  | None -> Ints.add kc.ints v row)
+              | None -> (
+                  let v = values cols kc.rest i in
+                  match Hashtbl.find_opt kc.seen v with
+                  | Some other -> duplicate t kc cols i other row
+                  | None -> Hashtbl.add kc.seen v row))
+          t.keys prefixes
+      in
+      (* Row 0 vs previous chunk *)
+      (match t.previous with
       | None -> ()
       | Some (pc, pi) ->
-          let c = if i > 0 then within_sorted (i - 1) i else across_sorted pi i in
+          let c = across_sorted pi 0 in
           if t.sorted_by <> [] && c > 0 then
             fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-              t.table (names t t.sorted_by) row (show t cols t.sorted_by i) (row - 1)
+              t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
               (show t pc t.sorted_by pi);
           List.iter2
-            (fun kc (within, across, _) ->
-              let same = (if i > 0 then within (i - 1) i else across pi i) = 0 in
+            (fun kc (_, across, _) ->
+              let same = across pi 0 = 0 in
               if not same then begin
                 if kc.rest <> [] then begin
                   Hashtbl.reset kc.seen;
                   Ints.reset kc.ints
                 end
               end
-              else if kc.rest = [] then duplicate t kc cols i (row - 1) row)
+              else if kc.rest = [] then duplicate t kc cols 0 (t.row - 1) t.row)
             t.keys prefixes);
-      List.iter2
-        (fun kc (_, _, ints) ->
-          if kc.rest <> [] then
-            match Option.bind ints (fun key -> key i) with
-            | Some v -> (
-                match Ints.find_opt kc.ints v with
-                | Some other -> duplicate t kc cols i other row
-                | None -> Ints.add kc.ints v row)
-            | None -> (
-                let v = values cols kc.rest i in
-                match Hashtbl.find_opt kc.seen v with
-                | Some other -> duplicate t kc cols i other row
-                | None -> Hashtbl.add kc.seen v row))
-        t.keys prefixes
-    done;
+      check_rest 0 t.row;
+      (* Rows 1 .. n - 1 within the chunk *)
+      for i = 1 to n - 1 do
+        let row = t.row + i in
+        let c = within_sorted (i - 1) i in
+        if t.sorted_by <> [] && c > 0 then
+          fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
+            t.table (names t t.sorted_by) row (show t cols t.sorted_by i) (row - 1)
+            (show t cols t.sorted_by (i - 1));
+        List.iter2
+          (fun kc (within, _, _) ->
+            let same = within (i - 1) i = 0 in
+            if not same then begin
+              if kc.rest <> [] then begin
+                Hashtbl.reset kc.seen;
+                Ints.reset kc.ints
+              end
+            end
+            else if kc.rest = [] then duplicate t kc cols i (row - 1) row)
+          t.keys prefixes;
+        check_rest i row
+      done
+    end;
     t.previous <- Some (cols, n - 1);
     t.row <- t.row + n
   end

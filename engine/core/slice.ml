@@ -37,4 +37,7 @@ let list_length (s : 'a list t) k =
   if Column.is_null s.column i then invalid_arg "Slice.list_length: null value"
   else Column.list_length s.column i
 
+let int_list_min_max_opt (s : int list t) k =
+  Column.int_list_min_max_opt s.column (physical s k)
+
 let to_list s = List.init (length s) (get s)

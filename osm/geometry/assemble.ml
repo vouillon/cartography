@@ -189,15 +189,18 @@ let areas base ~shapes ~ways =
   let way_areas =
     Q.scan ways
     |> Q.filter E.(Ways.kind = string "area")
-    |> Q.group_by [ Ways.way ]
-         [
-           Shapes.assemble ~way:Ways.way ~role:(E.string "outer") ~first_node:Ways.first_node
-             ~last_node:Ways.last_node ~lons:Ways.lons ~lats:Ways.lats ~complete:Ways.complete;
-         ]
+    |> Shapes.assemble_way ~way:Ways.way ~first_node:Ways.first_node
+         ~last_node:Ways.last_node ~lons:Ways.lons ~lats:Ways.lats ~complete:Ways.complete
     |> Q.select
          [
-           E.string "way" |> as_ "osm_type"; Ways.way |> as_ "osm_id"; col "lons"; col "lats";
-           col "rings"; col "polygons"; col "complete"; col "diagnostics";
+           E.string "way" |> as_ "osm_type";
+           Ways.way |> as_ "osm_id";
+           Shapes.Assembled.lons;
+           Shapes.Assembled.lats;
+           Shapes.Assembled.rings;
+           Shapes.Assembled.polygons;
+           Shapes.Assembled.complete;
+           Shapes.Assembled.diagnostics;
          ]
   in
   Q.union [ relation_areas; way_areas ]

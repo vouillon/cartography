@@ -117,6 +117,7 @@ module Slice = struct
   let get_int_array = D.Slice.get_int_array
   let get_int_array_opt = D.Slice.get_int_array_opt
   let list_length = D.Slice.list_length
+  let int_list_min_max_opt = D.Slice.int_list_min_max_opt
   let to_list = D.Slice.to_list
 end
 
@@ -371,6 +372,12 @@ module Row = struct
     if D.Column.is_null c r.row then invalid_arg ("Row.list_length: null value for " ^ P.Expr.describe e)
     else D.Column.list_length c r.row
 
+  let int_list_min_max_opt r (e : int list E.t) =
+    let context = "Row.int_list_min_max_opt" in
+    let i = P.Schema.resolve ~context r.batch.schema e in
+    let c = cast_column ~context D.Type.(List Int) r.batch.batch.columns.(i) in
+    D.Column.int_list_min_max_opt c r.row
+
   let values r =
     Array.to_list
       (Array.map (fun (D.Column.Any c) -> D.Column.value c r.row) r.batch.batch.columns)
@@ -406,8 +413,8 @@ module Q = struct
 
   let limit = P.Logical.limit
 
-  let flat_map ?ordinal name def inputs f q =
-    P.Logical.flat_map ~name ?ordinal ~origin:(P.Table.def_id def)
+  let flat_map ?ordinal ?at_most_one name def inputs f q =
+    P.Logical.flat_map ~name ?ordinal ?at_most_one ~origin:(P.Table.def_id def)
       ~outputs:(P.Table.declared def) inputs
       (fun schema b ->
         let batch = { Batch.schema; batch = b } in

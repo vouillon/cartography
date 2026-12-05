@@ -32,5 +32,8 @@ val list_length : 'a list t -> int -> int
 (** O(1) element count of a list row.
     @raise Invalid_argument if the value is null or out of bounds. *)
 
+val int_list_min_max_opt : int list t -> int -> (int * int) option
+(** Scans an [int list] row directly for [(min, max)]; [None] if null or empty. *)
+
 val to_list : 'a t -> 'a list
 (** @raise Invalid_argument if a value is null. *)

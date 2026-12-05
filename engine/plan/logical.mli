@@ -34,6 +34,7 @@ and node =
       outputs : (string * Type.any) array;  (** Bound to [origin]. *)
       origin : Expr.table_id;
       ordinal : bool;
+      at_most_one : bool;
       f : row_fn;
       input : t;
     }
@@ -57,6 +58,7 @@ val limit : int -> t -> t
 val flat_map :
   name:string ->
   ?ordinal:string ->
+  ?at_most_one:bool ->
   origin:Expr.table_id ->
   outputs:(string * Type.any) list ->
   Exprs.t ->

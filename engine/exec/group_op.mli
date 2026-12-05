@@ -13,9 +13,19 @@ val group_by :
   Rexpr.any_agg array ->
   Sink.t ->
   Sink.t
-(** [group_by ~batch_size schema keys aggs sink]: the sink receiving the input (of schema
-    [schema]); one row per group pushed to [sink], keys then aggregates. With
-    [~scratch], the input batches a user-defined aggregate holds for a group spanning
-    several of them are counted in the memory budget while held. With [~prime], output
-    columns take the dictionaries of that batch, as if it had come first (see
-    {!Chunked}). *)
+val can_hash_agg : Schema.t -> int list -> int list -> Rexpr.any_agg array -> bool
+(** Whether a [Group_by] immediately above a [Sort] on the same key can run through
+    {!hash_group_by} (single [int] or [string] key, associative scalar aggregates). *)
+
+val hash_group_by :
+  scratch:Scratch.t ->
+  batch_size:int ->
+  Schema.t ->
+  int list ->
+  Rexpr.any_agg array ->
+  Sink.t ->
+  Sink.t
+(** Hash aggregation with automatic spill-to-sort fallback: accumulates groups in an
+    open-addressed table up to a bounded cap, emitting in exact sorted key order without
+    sorting the input rows when cardinality fits, and flushing partial aggregates into
+    {!Sort_op.sort} + {!group_by} otherwise. *)

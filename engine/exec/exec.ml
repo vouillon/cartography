@@ -527,6 +527,11 @@ and run_sequential ctx (p : Physical.t) sink =
                     | n -> Array.init n (Store.read store)
                   in
                   run_ctx ctx left (Join_op.lookup_join kind left_key right_key chunks sink))))
+  | ( Physical.Group_by { keys; aggs },
+      [ { op = Physical.Sort sort_keys; inputs = [ raw ]; schema = sort_schema; _ } ] )
+    when Group_op.can_hash_agg sort_schema keys sort_keys aggs ->
+      run_ctx ctx raw
+        (Group_op.hash_group_by ~scratch:ctx.scratch ~batch_size sort_schema keys aggs sink)
   | Physical.Group_by { keys; aggs }, [ input ] ->
       let make ~prime sink =
         Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size input.schema keys aggs sink

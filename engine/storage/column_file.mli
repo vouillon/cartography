@@ -24,6 +24,16 @@ val create : ?scratch:bool -> string -> writer
 val add : writer -> 'a Column.t -> unit
 (** Appends the page of a row group. *)
 
+type encoded_page
+
+val encode_page : ?scratch:bool -> ?buf:Words.t -> 'a Column.t -> encoded_page
+(** Pure page encoding, safe to run concurrently across row groups in the domain pool.
+    When [~buf] is given, that {!Words.t} is cleared and reused (caller must not reuse it
+    until {!write_encoded} has finished). *)
+
+val write_encoded : writer -> encoded_page -> unit
+(** Appends a page encoded by {!encode_page} to the file. *)
+
 val close : writer -> unit
 (** Writes the directory and closes the file. *)
 

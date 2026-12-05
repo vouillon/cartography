@@ -49,6 +49,25 @@ let list_length (c : 'a list t) i =
   let (Lists { offsets; _ }) = c.data in
   Int64.to_int (Int64.sub (A.get offsets (i + 1)) (A.get offsets i))
 
+let int_list_min_max_opt (c : int list t) i =
+  if is_null c i then None
+  else
+    let (Lists { offsets; values }) = c.data in
+    let (Ints b) = values.data in
+    let lo = Int64.to_int (A.get offsets i)
+    and hi = Int64.to_int (A.get offsets (i + 1)) in
+    if lo >= hi then None
+    else begin
+      let v0 = Int64.to_int (A.unsafe_get b lo) in
+      let mn = ref v0 and mx = ref v0 in
+      for k = lo + 1 to hi - 1 do
+        let v = Int64.to_int (A.unsafe_get b k) in
+        if v < !mn then mn := v;
+        if v > !mx then mx := v
+      done;
+      Some (!mn, !mx)
+    end
+
 let get_opt c i = if is_null c i then None else Some (get c i)
 let value c i = if is_null c i then Value.Null else Value.of_typed c.ty (get c i)
 

@@ -26,11 +26,30 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
       in
       let builders = ref (new_builders ()) in
       let count = ref 0 in
+      let contig = ref true in
+      let first_src = ref 0 in
       let flush () =
         let c = !count in
         if c > 0 then begin
-          let rows = Array.sub sources 0 c in
-          let pass = Array.map (fun j -> let (Column.Any col) = b.columns.(j) in Column.Any (Column.gather col rows)) passthrough in
+          let pass =
+            if !contig then
+              if !first_src = 0 && c = n then
+                Array.map (fun j -> b.columns.(j)) passthrough
+              else
+                let pos = !first_src in
+                Array.map
+                  (fun j ->
+                    let (Column.Any col) = b.columns.(j) in
+                    Column.Any (Column.sub col ~pos ~len:c))
+                  passthrough
+            else
+              let rows = Array.sub sources 0 c in
+              Array.map
+                (fun j ->
+                  let (Column.Any col) = b.columns.(j) in
+                  Column.Any (Column.gather col rows))
+                passthrough
+          in
           let outs = Array.map (fun (Builder.Any bld) -> Column.Any (Builder.finish bld)) !builders in
           let ord =
             if ordinal then
@@ -40,7 +59,8 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
           in
           sink.push { length = c; columns = Array.concat [ pass; outs; ord ]; selection = None };
           builders := new_builders ();
-          count := 0
+          count := 0;
+          contig := true
         end
       in
       for i = 0 to n - 1 do
@@ -64,6 +84,8 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
                   | None -> assert false)
             done;
             let c = !count in
+            if c = 0 then first_src := i
+            else if i <> !first_src + c then contig := false;
             Array.unsafe_set sources c i;
             if ordinal then Array.unsafe_set ordinals c !rank;
             incr rank;

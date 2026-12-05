@@ -6,3 +6,6 @@ val distance_m : int -> int -> int -> int -> float
 val length_dm : int list -> int list -> int
 (** [length_dm lons lats]: length of the polyline, the sum of {!distance_m} over its
     segments in order, in decimetres, rounded to nearest. *)
+
+val length_dm_arrays : int array -> int array -> int
+(** Same as {!length_dm}, directly over arrays. *)

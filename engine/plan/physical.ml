@@ -289,15 +289,15 @@ let window ~within ~order_by funcs schema input =
    ordinal: the input's order and keys still hold on the passthrough columns (keys only
    with the ordinal appended); with the ordinal, the order extends with it when no two
    input rows agree on that order. *)
-let flat_props props present ord =
+let flat_props props present ~at_most_one ord =
   let r = restrict props present in
   match ord with
-  | None -> { r with unique = [] }
+  | None -> if at_most_one then r else { r with unique = [] }
   | Some o ->
       let distinct = rows_distinct_on props r.sorted_by in
       {
         sorted_by = (if distinct then r.sorted_by @ [ o ] else r.sorted_by);
-        unique = List.map (fun u -> u @ [ o ]) r.unique;
+        unique = (if at_most_one then r.unique else List.map (fun u -> u @ [ o ]) r.unique);
         monotone = (if distinct then [] else r.monotone);
       }
 
@@ -311,10 +311,11 @@ type constant = Constant : 'a Type.t * 'a -> constant
 
 let union_props schema (inputs : t list) =
   let none = { sorted_by = []; unique = []; monotone = [] } in
-  let const k (p : t) =
-    match p.op with
-    | Project exprs when k < Array.length exprs -> (
+  let rec const k (p : t) =
+    match (p.op, p.inputs) with
+    | Project exprs, _ when k < Array.length exprs -> (
         match exprs.(k) with Rexpr.Any (Rexpr.Const (ty, v)) -> Some (Constant (ty, v)) | _ -> None)
+    | Filter _, [ input ] -> const k input
     | _ -> None
   in
   let increasing k =
@@ -354,13 +355,37 @@ let union_props schema (inputs : t list) =
         monotone = [];
       }
 
+let rec push_filter pred (p : t) =
+  match (p.op, p.inputs) with
+  | Union, inputs ->
+      let pushed = List.map (push_filter pred) inputs in
+      { p with op = Union; inputs = pushed; props = union_props p.schema pushed }
+  | Project exprs, [ input ] ->
+      let refs = Rexpr.inputs pred in
+      let all_passthrough =
+        List.for_all
+          (fun j -> match exprs.(j) with Rexpr.Any (Rexpr.Input _) -> true | _ -> false)
+          refs
+      in
+      if all_passthrough then
+        let pred' =
+          Rexpr.map_inputs
+            (fun j ->
+              match exprs.(j) with
+              | Rexpr.Any (Rexpr.Input (_, src)) -> src
+              | _ -> assert false)
+            pred
+        in
+        let input' = push_filter pred' input in
+        { p with inputs = [ input' ] }
+      else { op = Filter pred; schema = p.schema; props = p.props; inputs = [ p ] }
+  | _ -> { op = Filter pred; schema = p.schema; props = p.props; inputs = [ p ] }
+
 let rec plan_node (q : Logical.t) =
   let p =
     match q.node with
     | Logical.Scan table -> scan table q.schema
-    | Logical.Filter (pred, input) ->
-        let input = plan_node input in
-        { op = Filter pred; schema = q.schema; props = input.props; inputs = [ input ] }
+    | Logical.Filter (pred, input) -> push_filter pred (plan_node input)
     | Logical.Project (exprs, input) -> project exprs q.schema (plan_node input)
     | Logical.Join { kind; keys; left; right } ->
         merge_join kind keys q.schema (plan_node left) (plan_node right)
@@ -377,7 +402,7 @@ let rec plan_node (q : Logical.t) =
     | Logical.Union inputs ->
         let inputs = List.map plan_node inputs in
         { op = Union; schema = q.schema; props = union_props q.schema inputs; inputs }
-    | Logical.Flat_map { name; inputs; outputs; origin; ordinal; f; input } ->
+    | Logical.Flat_map { name; inputs; outputs; origin; ordinal; at_most_one; f; input } ->
         let input = plan_node input in
         let w = Array.length input.schema in
         let ord = if ordinal then Some q.schema.(Array.length q.schema - 1).Schema.id else None in
@@ -395,7 +420,7 @@ let rec plan_node (q : Logical.t) =
                 f;
               };
           schema = q.schema;
-          props = flat_props input.props (Schema.ids input.schema) ord;
+          props = flat_props input.props (Schema.ids input.schema) ~at_most_one ord;
           inputs = [ input ];
         }
   in

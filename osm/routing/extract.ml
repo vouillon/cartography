@@ -177,7 +177,10 @@ let vertices ~points =
 
 (* ---- Edges: runs of hops between vertices ---- *)
 
-let length_dm = E.func2 "length_dm" Type.(list int) Type.(list int) Type.int Geo.length_dm
+module Edge_len = struct
+  let def = Table.define "edge_len"
+  let length_dm = Table.int def "length_dm"
+end
 
 let travel_time (p : Profile.t) d =
   let blocked =
@@ -186,12 +189,14 @@ let travel_time (p : Profile.t) d =
   let time =
     E.func2 "time_ds" Type.int Type.int Type.int
       (fun length speed -> Profile.time_ds ~length_dm:length ~speed_kmh:speed)
-      (col "length_dm") (Ways.speed p d)
+      Edge_len.length_dm (Ways.speed p d)
   in
   E.(if_ blocked ~then_:(null Type.int) ~else_:time)
   |> as_ (p.name ^ "_" ^ dir_name d ^ "_ds")
 
 let edges ~ways ~points ~vertices =
+  let shape_lons = col ~ty:Type.(list int) "shape_lons"
+  and shape_lats = col ~ty:Type.(list int) "shape_lats" in
   Q.scan points
   |> Q.filter Points.hop_out
   |> Q.group_by [ Points.way; Points.piece ]
@@ -208,7 +213,9 @@ let edges ~ways ~points ~vertices =
   |> Q.join ~on:[ (col "target_node", Vertices.node) ] (Q.scan vertices |> Q.alias "target")
   |> Q.with_column "shape_lons" E.(list_append (col "lons") (col "end_lon"))
   |> Q.with_column "shape_lats" E.(list_append (col "lats") (col "end_lat"))
-  |> Q.with_column "length_dm" (length_dm (col "shape_lons") (col "shape_lats"))
+  |> Q.flat_map ~at_most_one:true "edge_len" Edge_len.def [ shape_lons; shape_lats ] (fun r out ->
+         let lons = Row.get_int_array r shape_lons and lats = Row.get_int_array r shape_lats in
+         Rows.add out (fun o -> Record.set o Edge_len.length_dm (Geo.length_dm_arrays lons lats)))
   |> Q.select
        (Exprs.of_list
           ([
@@ -218,12 +225,12 @@ let edges ~ways ~points ~vertices =
              E.Any Points.piece;
              E.Any (col "source_node");
              E.Any (col "target_node");
-             E.Any (col "length_dm");
+             E.Any Edge_len.length_dm;
            ]
           @ List.concat_map
               (fun p -> both_directions (fun d -> E.Any (travel_time p d)))
               Profile.all
-          @ [ E.Any (col "shape_lons" |> as_ "lons"); E.Any (col "shape_lats" |> as_ "lats") ]))
+          @ [ E.Any (shape_lons |> as_ "lons"); E.Any (shape_lats |> as_ "lats") ]))
   |> Q.order_by [ col "source"; Points.way; Points.piece ]
 
 (* ---- All of it ---- *)

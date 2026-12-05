@@ -74,6 +74,42 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
       Record.set out Assembled.complete (not !incomplete);
       if members = [] then Record.set out Assembled.diagnostics "")
 
+let assemble_way ~way ~first_node ~last_node ~lons ~lats ~complete q =
+  q
+  |> Q.flat_map ~at_most_one:true "assemble_way" Assembled.def
+       [ way; first_node; last_node; lons; lats; complete ]
+       (fun r out ->
+         Rows.add out (fun o ->
+             match (Row.get_opt r complete, Row.get_int_array_opt r lons) with
+             | Some true, Some xs when Array.length xs > 0 ->
+                 let m =
+                   {
+                     RA.way_id = Row.get r way;
+                     first_node = Row.get r first_node;
+                     last_node = Row.get r last_node;
+                     coords = Geom.Coords.of_arrays xs (Row.get_int_array r lats);
+                     role = RA.Outer;
+                   }
+                 in
+                 let result = RA.assemble [| m |] in
+                 let polygons = result.polygons in
+                 let pxs, pys = Geom.Coords.to_arrays polygons.coords in
+                 Record.set_int_array o Assembled.lons pxs;
+                 Record.set_int_array o Assembled.lats pys;
+                 Record.set_int_array o Assembled.rings polygons.rings;
+                 Record.set_int_array o Assembled.polygons polygons.polygons;
+                 Record.set o Assembled.complete true;
+                 Record.set o Assembled.diagnostics (diagnostic_kinds result.diagnostics)
+             | _ ->
+                 let polygons = Geom.Multi_polygon.empty in
+                 let pxs, pys = Geom.Coords.to_arrays polygons.coords in
+                 Record.set_int_array o Assembled.lons pxs;
+                 Record.set_int_array o Assembled.lats pys;
+                 Record.set_int_array o Assembled.rings polygons.rings;
+                 Record.set_int_array o Assembled.polygons polygons.polygons;
+                 Record.set o Assembled.complete false;
+                 Record.set o Assembled.diagnostics ""))
+
 (* ---- Measures ---- *)
 
 let ints = Type.(list int)
@@ -91,13 +127,31 @@ let area_m2 lons lats rings polygons =
 
 (* ---- Bounding box and Hilbert key ---- *)
 
+module Bbox = struct
+  let def = Table.define "bbox"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
+end
+
 let with_bbox ~lons ~lats q =
   q
-  |> Q.with_column "min_lon" (E.list_min lons)
-  |> Q.with_column "min_lat" (E.list_min lats)
-  |> Q.with_column "max_lon" (E.list_max lons)
-  |> Q.with_column "max_lat" (E.list_max lats)
-  |> Q.with_column "hilbert"
-       (Spatial.Hilbert.expr
-          E.((col "min_lon" + col "max_lon") / int 2)
-          E.((col "min_lat" + col "max_lat") / int 2))
+  |> Q.flat_map ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun r out ->
+         Rows.add out (fun o ->
+             match (Row.int_list_min_max_opt r lons, Row.int_list_min_max_opt r lats) with
+             | Some (x0, x1), Some (y0, y1) ->
+                 Record.set o Bbox.min_lon x0;
+                 Record.set o Bbox.min_lat y0;
+                 Record.set o Bbox.max_lon x1;
+                 Record.set o Bbox.max_lat y1;
+                 Record.set o Bbox.hilbert
+                   (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
+             | Some (x0, x1), None ->
+                 Record.set o Bbox.min_lon x0;
+                 Record.set o Bbox.max_lon x1
+             | None, Some (y0, y1) ->
+                 Record.set o Bbox.min_lat y0;
+                 Record.set o Bbox.max_lat y1
+             | None, None -> ()))

@@ -37,6 +37,55 @@ let create ?(scratch = false) path =
   w.written <- header_words;
   w
 
+type encoded_page = {
+  words : Words.t;
+  rows : int;
+  nulls : int;
+  zone : (int64 * int64) option;
+  checksum : int;
+}
+
+let encode_page ?(scratch = false) ?buf c =
+  let words =
+    match buf with
+    | Some w ->
+        Words.clear w;
+        w
+    | None -> Words.create ()
+  in
+  Page.encode ~fast:scratch words c;
+  let n = Words.length words in
+  let nulls =
+    if scratch then 0
+    else
+      match Column.validity c with
+      | None -> 0
+      | Some v -> Codec.count_zero_bytes v ~pos:0 ~len:(Column.length c)
+  in
+  {
+    words;
+    rows = Column.length c;
+    nulls;
+    zone = (if scratch then None else Page.zone c);
+    checksum = (if scratch then 0 else Codec.checksum (Words.buffer words) ~pos:0 ~len:n);
+  }
+
+let write_encoded w p =
+  let n = Words.length p.words in
+  let entry =
+    {
+      offset = w.written;
+      words = n;
+      rows = p.rows;
+      nulls = p.nulls;
+      zone = p.zone;
+      checksum = p.checksum;
+    }
+  in
+  Words.output w.oc p.words;
+  w.written <- w.written + n;
+  w.entries <- entry :: w.entries
+
 let add w c =
   Words.clear w.scratch;
   Page.encode ~fast:w.fast w.scratch c;

@@ -26,6 +26,7 @@ and node =
       outputs : (string * Type.any) array;
       origin : Expr.table_id;
       ordinal : bool;
+      at_most_one : bool;
       f : row_fn;
       input : t;
     }
@@ -238,7 +239,7 @@ let group_by keys aggs q =
 
 let distinct q = { node = Distinct q; schema = q.schema }
 
-let flat_map ~name ?ordinal ~origin ~outputs inputs make q =
+let flat_map ~name ?ordinal ?(at_most_one = false) ~origin ~outputs inputs make q =
   let context = "Q.flat_map " ^ name in
   let items = List.map (output_entry ~context q.schema) (Exprs.to_list inputs) in
   let input_schema = Array.of_list (List.map snd items) in
@@ -278,6 +279,7 @@ let flat_map ~name ?ordinal ~origin ~outputs inputs make q =
           outputs;
           origin;
           ordinal = ordinal <> None;
+          at_most_one;
           f = make input_schema;
           input = q;
         };

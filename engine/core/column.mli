@@ -42,6 +42,10 @@ val get_int_array : int list t -> int -> int array
 val list_length : 'a list t -> int -> int
 (** O(1) element count of a list row. Meaningless if the row is null. *)
 
+val int_list_min_max_opt : int list t -> int -> (int * int) option
+(** Scans an [int list] row directly over its off-heap buffer for [(min, max)], returning
+    [None] if the row is null or empty. Zero heap allocation. *)
+
 val get_opt : 'a t -> int -> 'a option
 val value : 'a t -> int -> Value.t
 

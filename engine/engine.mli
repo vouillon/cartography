@@ -329,6 +329,7 @@ module Slice : sig
 
   val get_int_array_opt : int list t -> int -> int array option
   val list_length : 'a list t -> int -> int
+  val int_list_min_max_opt : int list t -> int -> (int * int) option
   val to_list : 'a t -> 'a list
 end
 
@@ -655,6 +656,7 @@ module Row : sig
 
   val get_int_array_opt : t -> int list E.t -> int array option
   val list_length : t -> 'a list E.t -> int
+  val int_list_min_max_opt : t -> int list E.t -> (int * int) option
   val values : t -> Value.t list
 end
 
@@ -754,7 +756,14 @@ module Q : sig
       are produced. *)
 
   val flat_map :
-    ?ordinal:string -> string -> Table.def -> Exprs.t -> (Row.t -> Rows.t -> unit) -> t -> t
+    ?ordinal:string ->
+    ?at_most_one:bool ->
+    string ->
+    Table.def ->
+    Exprs.t ->
+    (Row.t -> Rows.t -> unit) ->
+    t ->
+    t
   (** [flat_map name outputs inputs f q]: a row function, giving zero or more rows per row
       of [q]. For each row, [f row out] reads the inputs with {!Row.get} (an input is a
       column reference, or an expression named with [as_]; only they can be read) and

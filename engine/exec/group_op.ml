@@ -424,3 +424,586 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
     sink.finish ()
   in
   { Sink.push; finish }
+
+(* ---- Hash aggregation fast path with bounded-memory spill-to-sort fallback ---- *)
+
+type hash_agg_kind =
+  | HCount
+  | HSum of int Rexpr.t
+  | HXor of int Rexpr.t
+  | HMin of int Rexpr.t
+  | HMax of int Rexpr.t
+
+let classify_agg (Rexpr.Any_agg a) =
+  match a with
+  | Rexpr.Count -> Some HCount
+  | Rexpr.Sum e -> Some (HSum e)
+  | Rexpr.Xor e -> Some (HXor e)
+  | Rexpr.Min e -> (
+      match Type.equal (Rexpr.ty e) Type.Int with
+      | Some Equal -> Some (HMin e)
+      | None -> None)
+  | Rexpr.Max e -> (
+      match Type.equal (Rexpr.ty e) Type.Int with
+      | Some Equal -> Some (HMax e)
+      | None -> None)
+  | _ -> None
+
+let can_hash_agg (schema : Schema.t) keys sort_keys aggs =
+  match (keys, sort_keys) with
+  | [ k ], [ sk ] when k = sk -> (
+      match schema.(k).Schema.ty with
+      | Type.Any Type.Int | Type.Any Type.String ->
+          Array.for_all (fun a -> Option.is_some (classify_agg a)) aggs
+      | _ -> false)
+  | _ -> false
+
+type hash_agg_state = {
+  kind : hash_agg_kind;
+  mutable vals : int array;
+  mutable has : bytes;
+}
+
+let grow_int_array a cap =
+  let a' = Array.make cap 0 in
+  Array.blit a 0 a' 0 (Array.length a);
+  a'
+
+let grow_bytes b cap =
+  let b' = Bytes.make cap '\000' in
+  Bytes.blit b 0 b' 0 (Bytes.length b);
+  b'
+
+let hash_int x =
+  let h = ((x lxor (x lsr 30)) * 0xbf58476d1ce4e5b) land max_int in
+  h lxor (h lsr 27)
+
+let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
+  let key_col = List.hd keys in
+  let key_ty = schema.(key_col).Schema.ty in
+  let is_string_key = match key_ty with Type.Any Type.String -> true | _ -> false in
+  let kinds = Array.map (fun a -> Option.get (classify_agg a)) aggs in
+  let naggs = Array.length kinds in
+  let max_groups =
+    if Budget.available () < 4 * 1024 * 1024 then 4096 else 65_536
+  in
+  let init_cap = 256 in
+  let cap = ref init_cap in
+  let g_keys = ref (Array.make init_cap 0) in
+  let states =
+    Array.map
+      (fun kind ->
+        {
+          kind;
+          vals = Array.make init_cap 0;
+          has = (match kind with HCount -> Bytes.empty | _ -> Bytes.make init_cap '\000');
+        })
+      kinds
+  in
+  let ngroups = ref 0 in
+  let null_gid = ref (-1) in
+  let ht_size = ref 512 in
+  let ht_keys = ref (Array.make 512 0) in
+  let ht_gids = ref (Array.make 512 (-1)) in
+  let base_dict : Dict.t option ref = ref None in
+  let rows_seen = ref 0 in
+  let bypass = ref false in
+  let fallback : Sink.t option ref = ref None in
+  let ensure_group_cap needed =
+    if needed > !cap then begin
+      let cap' = max needed (!cap * 2) in
+      g_keys := grow_int_array !g_keys cap';
+      for j = 0 to naggs - 1 do
+        let st = Array.unsafe_get states j in
+        st.vals <- grow_int_array st.vals cap';
+        match st.kind with
+        | HCount -> ()
+        | _ -> st.has <- grow_bytes st.has cap'
+      done;
+      cap := cap'
+    end
+  in
+  let rehash () =
+    let old_k = !ht_keys and old_g = !ht_gids in
+    let new_sz = !ht_size * 2 in
+    let new_k = Array.make new_sz 0 and new_g = Array.make new_sz (-1) in
+    let mask = new_sz - 1 in
+    for i = 0 to Array.length old_g - 1 do
+      let g = Array.unsafe_get old_g i in
+      if g >= 0 then begin
+        let k = Array.unsafe_get old_k i in
+        let slot = ref (hash_int k land mask) in
+        while Array.unsafe_get new_g !slot >= 0 do
+          slot := (!slot + 1) land mask
+        done;
+        Array.unsafe_set new_k !slot k;
+        Array.unsafe_set new_g !slot g
+      end
+    done;
+    ht_size := new_sz;
+    ht_keys := new_k;
+    ht_gids := new_g
+  in
+  let alloc_gid key =
+    let g = !ngroups in
+    ensure_group_cap (g + 1);
+    Array.unsafe_set !g_keys g key;
+    for j = 0 to naggs - 1 do
+      let st = Array.unsafe_get states j in
+      Array.unsafe_set st.vals g 0;
+      match st.kind with HCount -> () | _ -> Bytes.unsafe_set st.has g '\000'
+    done;
+    ngroups := g + 1;
+    g
+  in
+  let find_or_add key =
+    if (!ngroups + 1) * 2 >= !ht_size then rehash ();
+    let mask = !ht_size - 1 in
+    let hk = !ht_keys and hg = !ht_gids in
+    let slot = ref (hash_int key land mask) in
+    let rec probe () =
+      let g = Array.unsafe_get hg !slot in
+      if g < 0 then begin
+        let g = alloc_gid key in
+        Array.unsafe_set hk !slot key;
+        Array.unsafe_set hg !slot g;
+        g
+      end
+      else if Array.unsafe_get hk !slot = key then g
+      else begin
+        slot := (!slot + 1) land mask;
+        probe ()
+      end
+    in
+    probe ()
+  in
+  let get_null_gid () =
+    if !null_gid >= 0 then !null_gid
+    else begin
+      let g = alloc_gid 0 in
+      null_gid := g;
+      g
+    end
+  in
+  let ensure_fallback () =
+    match !fallback with
+    | Some s -> s
+    | None ->
+        let partial_schema =
+          Array.init (1 + naggs) (fun i ->
+              if i = 0 then schema.(key_col)
+              else
+                {
+                  Schema.id = Schema.fresh_id ();
+                  name = Printf.sprintf "_p%d" i;
+                  ty = Type.Any Type.Int;
+                  origin = None;
+                  alias = None;
+                })
+        in
+        let partial_types = Array.map (fun (e : Schema.entry) -> e.ty) partial_schema in
+        let final_aggs =
+          Array.mapi
+            (fun j k ->
+              let inp = Rexpr.Input (Type.Int, 1 + j) in
+              match k with
+              | HCount | HSum _ -> Rexpr.Any_agg (Rexpr.Sum inp)
+              | HXor _ -> Rexpr.Any_agg (Rexpr.Xor inp)
+              | HMin _ -> Rexpr.Any_agg (Rexpr.Min inp)
+              | HMax _ -> Rexpr.Any_agg (Rexpr.Max inp))
+            kinds
+        in
+        let final_gb = group_by ~scratch ~batch_size partial_schema [ 0 ] final_aggs sink in
+        let s = Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types final_gb in
+        fallback := Some s;
+        s
+  in
+  let emit_gids (order : int array) (target : Sink.t) =
+    let total = Array.length order in
+    let ng = !null_gid in
+    let pos = ref 0 in
+    while !pos < total do
+      let n = min batch_size (total - !pos) in
+      let has_null =
+        ng >= 0 && !pos = 0 && Array.unsafe_get order 0 = ng
+      in
+      let key_col_out =
+        let validity =
+          if not has_null then None
+          else
+            let v = B.create B.uint8 n in
+            A.unsafe_set v 0 0;
+            for k = 1 to n - 1 do
+              A.unsafe_set v k 1
+            done;
+            Some v
+        in
+        if is_string_key then
+          let dict = Option.get !base_dict in
+          let codes = B.create B.int32 n in
+          for k = 0 to n - 1 do
+            let g = Array.unsafe_get order (!pos + k) in
+            A.unsafe_set codes k (if g = ng then 0l else Int32.of_int (Array.unsafe_get !g_keys g))
+          done;
+          Column.Any (Column.of_codes_unchecked ?validity dict codes)
+        else
+          let buf = B.create B.int64 n in
+          for k = 0 to n - 1 do
+            let g = Array.unsafe_get order (!pos + k) in
+            A.unsafe_set buf k (if g = ng then 0L else Int64.of_int (Array.unsafe_get !g_keys g))
+          done;
+          Column.Any (Column.of_ints ?validity buf)
+      in
+      let cols = Array.make (1 + naggs) key_col_out in
+      for j = 0 to naggs - 1 do
+        let st = Array.unsafe_get states j in
+        let buf = B.create B.int64 n in
+        match st.kind with
+        | HCount ->
+            for k = 0 to n - 1 do
+              let g = Array.unsafe_get order (!pos + k) in
+              A.unsafe_set buf k (Int64.of_int (Array.unsafe_get st.vals g))
+            done;
+            cols.(1 + j) <- Column.Any (Column.of_ints buf)
+        | _ ->
+            let any_null = ref false in
+            for k = 0 to n - 1 do
+              let g = Array.unsafe_get order (!pos + k) in
+              if Bytes.unsafe_get st.has g = '\000' then any_null := true
+              else A.unsafe_set buf k (Int64.of_int (Array.unsafe_get st.vals g))
+            done;
+            let validity =
+              if not !any_null then None
+              else
+                let v = B.create B.uint8 n in
+                for k = 0 to n - 1 do
+                  let g = Array.unsafe_get order (!pos + k) in
+                  A.unsafe_set v k (if Bytes.unsafe_get st.has g = '\000' then 0 else 1)
+                done;
+                Some v
+            in
+            cols.(1 + j) <- Column.Any (Column.of_ints ?validity buf)
+      done;
+      target.push { Batch.length = n; columns = cols; selection = None };
+      pos := !pos + n
+    done
+  in
+  let flush_to_fallback () =
+    let total = !ngroups in
+    if total > 0 then begin
+      let sort_sink = ensure_fallback () in
+      let ng = !null_gid in
+      let order =
+        if ng < 0 then Array.init total Fun.id
+        else begin
+          let a = Array.make total 0 in
+          a.(0) <- ng;
+          let idx = ref 1 in
+          for g = 0 to total - 1 do
+            if g <> ng then begin
+              Array.unsafe_set a !idx g;
+              incr idx
+            end
+          done;
+          a
+        end
+      in
+      emit_gids order sort_sink;
+      ngroups := 0;
+      null_gid := -1;
+      Array.fill !ht_gids 0 !ht_size (-1)
+    end
+  in
+  let forward_batch (b : Batch.t) =
+    let sort_sink = ensure_fallback () in
+    let n = b.length in
+    let cols = Array.make (1 + naggs) b.columns.(key_col) in
+    for j = 0 to naggs - 1 do
+      cols.(1 + j) <-
+        (match Array.unsafe_get kinds j with
+        | HCount ->
+            let ones = B.create B.int64 n in
+            for i = 0 to n - 1 do
+              A.unsafe_set ones i 1L
+            done;
+            Column.Any (Column.of_ints ones)
+        | HSum e | HXor e | HMin e | HMax e -> Column.Any (Eval.eval e b))
+    done;
+    sort_sink.push { Batch.length = n; columns = cols; selection = None }
+  in
+  let gids_buf = ref (Array.make 4096 0) in
+  let push (b : Batch.t) =
+    let b = Keys.compact b in
+    let n = b.length in
+    if n > 0 then begin
+      if !bypass then forward_batch b
+      else begin
+        let dict_ok =
+          if not is_string_key then true
+          else
+            let kc = Column.cast Type.String b.columns.(key_col) in
+            let (Column.Strings { dict; _ }) = Column.data kc in
+            match !base_dict with
+            | None ->
+                base_dict := Some dict;
+                true
+            | Some d -> d == dict
+        in
+        if not dict_ok then begin
+          flush_to_fallback ();
+          bypass := true;
+          forward_batch b
+        end
+        else begin
+          rows_seen := !rows_seen + n;
+          if Array.length !gids_buf < n then gids_buf := Array.make n 0;
+          let gids = !gids_buf in
+          let eval_cols =
+            Array.map
+              (fun k ->
+                match k with
+                | HCount -> None
+                | HSum e | HXor e | HMin e | HMax e -> Some (Eval.eval e b))
+              kinds
+          in
+          let apply_range lo hi =
+            for j = 0 to naggs - 1 do
+              let st = Array.unsafe_get states j in
+              let vals = st.vals in
+              match st.kind with
+              | HCount ->
+                  for i = lo to hi - 1 do
+                    let g = Array.unsafe_get gids i in
+                    Array.unsafe_set vals g (Array.unsafe_get vals g + 1)
+                  done
+              | HSum _ -> (
+                  let c = Option.get (Array.unsafe_get eval_cols j) in
+                  let (Column.Ints xs) = Column.data c in
+                  let has = st.has in
+                  match Column.validity c with
+                  | None ->
+                      for i = lo to hi - 1 do
+                        let g = Array.unsafe_get gids i in
+                        let v = Int64.to_int (A.unsafe_get xs i) in
+                        if Bytes.unsafe_get has g = '\000' then begin
+                          Array.unsafe_set vals g v;
+                          Bytes.unsafe_set has g '\001'
+                        end
+                        else Array.unsafe_set vals g (Array.unsafe_get vals g + v)
+                      done
+                  | Some vbuf ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get vbuf i <> 0 then begin
+                          let g = Array.unsafe_get gids i in
+                          let v = Int64.to_int (A.unsafe_get xs i) in
+                          if Bytes.unsafe_get has g = '\000' then begin
+                            Array.unsafe_set vals g v;
+                            Bytes.unsafe_set has g '\001'
+                          end
+                          else Array.unsafe_set vals g (Array.unsafe_get vals g + v)
+                        end
+                      done)
+              | HXor _ -> (
+                  let c = Option.get (Array.unsafe_get eval_cols j) in
+                  let (Column.Ints xs) = Column.data c in
+                  let has = st.has in
+                  match Column.validity c with
+                  | None ->
+                      for i = lo to hi - 1 do
+                        let g = Array.unsafe_get gids i in
+                        let v = Int64.to_int (A.unsafe_get xs i) in
+                        if Bytes.unsafe_get has g = '\000' then begin
+                          Array.unsafe_set vals g v;
+                          Bytes.unsafe_set has g '\001'
+                        end
+                        else Array.unsafe_set vals g (Array.unsafe_get vals g lxor v)
+                      done
+                  | Some vbuf ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get vbuf i <> 0 then begin
+                          let g = Array.unsafe_get gids i in
+                          let v = Int64.to_int (A.unsafe_get xs i) in
+                          if Bytes.unsafe_get has g = '\000' then begin
+                            Array.unsafe_set vals g v;
+                            Bytes.unsafe_set has g '\001'
+                          end
+                          else Array.unsafe_set vals g (Array.unsafe_get vals g lxor v)
+                        end
+                      done)
+              | HMin _ -> (
+                  let c = Option.get (Array.unsafe_get eval_cols j) in
+                  let (Column.Ints xs) = Column.data c in
+                  let has = st.has in
+                  match Column.validity c with
+                  | None ->
+                      for i = lo to hi - 1 do
+                        let g = Array.unsafe_get gids i in
+                        let v = Int64.to_int (A.unsafe_get xs i) in
+                        if Bytes.unsafe_get has g = '\000' || v < Array.unsafe_get vals g then begin
+                          Array.unsafe_set vals g v;
+                          Bytes.unsafe_set has g '\001'
+                        end
+                      done
+                  | Some vbuf ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get vbuf i <> 0 then begin
+                          let g = Array.unsafe_get gids i in
+                          let v = Int64.to_int (A.unsafe_get xs i) in
+                          if Bytes.unsafe_get has g = '\000' || v < Array.unsafe_get vals g then begin
+                            Array.unsafe_set vals g v;
+                            Bytes.unsafe_set has g '\001'
+                          end
+                        end
+                      done)
+              | HMax _ -> (
+                  let c = Option.get (Array.unsafe_get eval_cols j) in
+                  let (Column.Ints xs) = Column.data c in
+                  let has = st.has in
+                  match Column.validity c with
+                  | None ->
+                      for i = lo to hi - 1 do
+                        let g = Array.unsafe_get gids i in
+                        let v = Int64.to_int (A.unsafe_get xs i) in
+                        if Bytes.unsafe_get has g = '\000' || v > Array.unsafe_get vals g then begin
+                          Array.unsafe_set vals g v;
+                          Bytes.unsafe_set has g '\001'
+                        end
+                      done
+                  | Some vbuf ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get vbuf i <> 0 then begin
+                          let g = Array.unsafe_get gids i in
+                          let v = Int64.to_int (A.unsafe_get xs i) in
+                          if Bytes.unsafe_get has g = '\000' || v > Array.unsafe_get vals g then begin
+                            Array.unsafe_set vals g v;
+                            Bytes.unsafe_set has g '\001'
+                          end
+                        end
+                      done)
+            done
+          in
+          let pos = ref 0 in
+          if is_string_key then begin
+            let kc = Column.cast Type.String b.columns.(key_col) in
+            let (Column.Strings { codes; _ }) = Column.data kc in
+            let kval = Column.validity kc in
+            let seg_start = ref 0 in
+            while !pos < n do
+              let i = !pos in
+              let g =
+                match kval with
+                | Some v when A.unsafe_get v i = 0 -> get_null_gid ()
+                | _ -> find_or_add (Int32.to_int (A.unsafe_get codes i))
+              in
+              Array.unsafe_set gids i g;
+              incr pos;
+              if !ngroups >= max_groups
+                 || (!ngroups = 8192 && !rows_seen < 12_288)
+              then begin
+                apply_range !seg_start !pos;
+                let low_reduction = !rows_seen < !ngroups * 2 in
+                flush_to_fallback ();
+                seg_start := !pos;
+                if low_reduction then begin
+                  bypass := true;
+                  if !pos < n then begin
+                    let rem = n - !pos in
+                    let sub_cols =
+                      Array.map
+                        (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len:rem))
+                        b.columns
+                    in
+                    forward_batch { Batch.length = rem; columns = sub_cols; selection = None };
+                    pos := n
+                  end
+                end
+              end
+            done;
+            if !seg_start < !pos then apply_range !seg_start !pos
+          end
+          else begin
+            let kc = Column.cast Type.Int b.columns.(key_col) in
+            let (Column.Ints xs) = Column.data kc in
+            let kval = Column.validity kc in
+            let seg_start = ref 0 in
+            while !pos < n do
+              let i = !pos in
+              let g =
+                match kval with
+                | Some v when A.unsafe_get v i = 0 -> get_null_gid ()
+                | _ -> find_or_add (Int64.to_int (A.unsafe_get xs i))
+              in
+              Array.unsafe_set gids i g;
+              incr pos;
+              if !ngroups >= max_groups
+                 || (!ngroups = 8192 && !rows_seen < 12_288)
+              then begin
+                apply_range !seg_start !pos;
+                let low_reduction = !rows_seen < !ngroups * 2 in
+                flush_to_fallback ();
+                seg_start := !pos;
+                if low_reduction then begin
+                  bypass := true;
+                  if !pos < n then begin
+                    let rem = n - !pos in
+                    let sub_cols =
+                      Array.map
+                        (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len:rem))
+                        b.columns
+                    in
+                    forward_batch { Batch.length = rem; columns = sub_cols; selection = None };
+                    pos := n
+                  end
+                end
+              end
+            done;
+            if !seg_start < !pos then apply_range !seg_start !pos
+          end
+        end
+      end
+    end
+  in
+  let finish () =
+    match !fallback with
+    | Some sort_sink ->
+        flush_to_fallback ();
+        sort_sink.finish ()
+    | None ->
+        let total = !ngroups in
+        if total > 0 then begin
+          let ng = !null_gid in
+          let non_null_n = if ng >= 0 then total - 1 else total in
+          let non_null = Array.make non_null_n 0 in
+          let idx = ref 0 in
+          for g = 0 to total - 1 do
+            if g <> ng then begin
+              Array.unsafe_set non_null !idx g;
+              incr idx
+            end
+          done;
+          let keys_arr = !g_keys in
+          if is_string_key then begin
+            let dict = Option.get !base_dict in
+            Array.sort
+              (fun a b ->
+                Dict.compare dict (Array.unsafe_get keys_arr a) dict (Array.unsafe_get keys_arr b))
+              non_null
+          end
+          else
+            Array.sort
+              (fun a b -> Int.compare (Array.unsafe_get keys_arr a) (Array.unsafe_get keys_arr b))
+              non_null;
+          let order =
+            if ng < 0 then non_null
+            else begin
+              let a = Array.make total 0 in
+              a.(0) <- ng;
+              Array.blit non_null 0 a 1 non_null_n;
+              a
+            end
+          in
+          emit_gids order sink
+        end;
+        sink.finish ()
+  in
+  { Sink.push; finish }

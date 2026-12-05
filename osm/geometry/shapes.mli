@@ -35,6 +35,19 @@ val assemble :
     area is then incomplete (as GDAL and osmium do: a ring with a missing node is not
     guessed). *)
 
+val assemble_way :
+  way:int E.t ->
+  first_node:int E.t ->
+  last_node:int E.t ->
+  lons:int list E.t ->
+  lats:int list E.t ->
+  complete:bool E.t ->
+  Q.t ->
+  Q.t
+(** Row-level equivalent of {!assemble} for a single outer member way (preserving sort and
+    uniqueness properties without a singleton [group_by]). Outputs the columns of
+    {!Assembled}. *)
+
 val diagnostic_kinds : Ring_assembly.diagnostic list -> string
 (** As in {!Feature_tables.Areas.diagnostics}. *)
 
