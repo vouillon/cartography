@@ -58,6 +58,10 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
                   match Type.equal ty (Builder.ty bld) with
                   | Some Equal -> Builder.add bld v
                   | None -> assert false (* checked by Record.set *))
+              | Expr.Set_int_array arr -> (
+                  match Type.equal (Type.List Type.Int) (Builder.ty bld) with
+                  | Some Equal -> Builder.add_int_array bld arr
+                  | None -> assert false)
             done;
             let c = !count in
             Array.unsafe_set sources c i;

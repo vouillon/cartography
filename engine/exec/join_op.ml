@@ -515,43 +515,117 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
   { index; gather_right }
 
 let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
+  let matches_buf = ref (Engine_buffer.create Engine_buffer.int32 4096) in
+  let probes_buf = ref (Engine_buffer.create Engine_buffer.int64 4096) in
+  let ensure_matches n =
+    if A.dim !matches_buf < n then matches_buf := Engine_buffer.create Engine_buffer.int32 n;
+    !matches_buf
+  in
+  let ensure_probes n =
+    if A.dim !probes_buf < n then probes_buf := Engine_buffer.create Engine_buffer.int64 n;
+    !probes_buf
+  in
   let push (b : Batch.t) =
     let key = Column.cast Type.Int b.columns.(left_key) in
     let x = match Column.data key with Column.Ints x -> x in
-    let null = Column.validity key <> None in
-    let find i =
-      if null && Column.is_null key i then -1
-      else Key_index.find index (Int64.to_int (A.unsafe_get x i))
-    in
-    match kind with
-    | Logical.Semi | Logical.Anti ->
-        let keep = Ivec.create () in
-        let semi = kind = Logical.Semi in
-        Batch.iter_rows b (fun i -> if find i >= 0 = semi then Ivec.push keep i);
-        push_selection sink b keep
-    | Logical.Left when b.selection = None ->
-        (* Every left row, in place: only the right side is gathered. *)
-        let r = Array.init b.length find in
-        sink.push { b with columns = Array.append b.columns (gather_right r) }
-    | Logical.Inner | Logical.Left ->
-        let lrows = Ivec.create () and rrows = Ivec.create () in
-        let left = kind = Logical.Left in
-        Batch.iter_rows b (fun i ->
-            let r = find i in
-            if r >= 0 || left then begin
-              Ivec.push lrows i;
-              Ivec.push rrows r
-            end);
-        if lrows.n > 0 then
-          sink.push
-            {
-              length = lrows.n;
-              columns =
-                Array.append
-                  (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
-                  (gather_right (Ivec.sub rrows 0 rrows.n));
-              selection = None;
-            }
+    let val_opt = Column.validity key in
+    match b.selection with
+    | None ->
+        let n = b.length in
+        if n > 0 then begin
+          let m = ensure_matches n in
+          Key_index.find_batch index x ~pos:0 ~len:n ~out:m ~dst:0;
+          (match val_opt with
+          | None -> ()
+          | Some v ->
+              for i = 0 to n - 1 do
+                if A.unsafe_get v i = 0 then A.unsafe_set m i (-1l)
+              done);
+          match kind with
+          | Logical.Semi | Logical.Anti ->
+              let keep = Ivec.create () in
+              let semi = kind = Logical.Semi in
+              for i = 0 to n - 1 do
+                if (Int32.to_int (A.unsafe_get m i) >= 0) = semi then Ivec.push keep i
+              done;
+              push_selection sink b keep
+          | Logical.Left ->
+              let r = Array.init n (fun i -> Int32.to_int (A.unsafe_get m i)) in
+              sink.push { b with columns = Array.append b.columns (gather_right r) }
+          | Logical.Inner ->
+              let lrows = Ivec.create () and rrows = Ivec.create () in
+              for i = 0 to n - 1 do
+                let r = Int32.to_int (A.unsafe_get m i) in
+                if r >= 0 then begin
+                  Ivec.push lrows i;
+                  Ivec.push rrows r
+                end
+              done;
+              if lrows.n = n then
+                sink.push
+                  {
+                    b with
+                    columns =
+                      Array.append b.columns (gather_right (Ivec.sub rrows 0 n));
+                  }
+              else if lrows.n > 0 then
+                sink.push
+                  {
+                    length = lrows.n;
+                    columns =
+                      Array.append
+                        (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
+                        (gather_right (Ivec.sub rrows 0 rrows.n));
+                    selection = None;
+                  }
+        end
+    | Some sel ->
+        let n = A.dim sel in
+        if n > 0 then begin
+          let pb = ensure_probes n in
+          let m = ensure_matches n in
+          for k = 0 to n - 1 do
+            let i = Int32.to_int (A.unsafe_get sel k) in
+            A.unsafe_set pb k (A.unsafe_get x i)
+          done;
+          Key_index.find_batch index pb ~pos:0 ~len:n ~out:m ~dst:0;
+          (match val_opt with
+          | None -> ()
+          | Some v ->
+              for k = 0 to n - 1 do
+                let i = Int32.to_int (A.unsafe_get sel k) in
+                if A.unsafe_get v i = 0 then A.unsafe_set m k (-1l)
+              done);
+          match kind with
+          | Logical.Semi | Logical.Anti ->
+              let keep = Ivec.create () in
+              let semi = kind = Logical.Semi in
+              for k = 0 to n - 1 do
+                if (Int32.to_int (A.unsafe_get m k) >= 0) = semi then
+                  Ivec.push keep (Int32.to_int (A.unsafe_get sel k))
+              done;
+              push_selection sink b keep
+          | Logical.Inner | Logical.Left ->
+              let lrows = Ivec.create () and rrows = Ivec.create () in
+              let left = kind = Logical.Left in
+              for k = 0 to n - 1 do
+                let r = Int32.to_int (A.unsafe_get m k) in
+                if r >= 0 || left then begin
+                  Ivec.push lrows (Int32.to_int (A.unsafe_get sel k));
+                  Ivec.push rrows r
+                end
+              done;
+              if lrows.n > 0 then
+                sink.push
+                  {
+                    length = lrows.n;
+                    columns =
+                      Array.append
+                        (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
+                        (gather_right (Ivec.sub rrows 0 rrows.n));
+                    selection = None;
+                  }
+        end
   in
   { sink with push }
 
@@ -637,15 +711,61 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
      increases strictly, so that each key is in one partition. *)
   let chunks = Store.chunk_count build in
   let firsts = Array.make chunks 0 and lasts = Array.make chunks 0 and sizes = Array.make chunks 0 in
-  (* Each chunk decoded once, on all domains (a stored table's chunks are decoded here);
-     the store is closed first, which its first read does (not thread-safe). *)
-  ignore (Store.chunk_lengths build : int array);
-  Engine_pool.Pool.iter ~n:chunks (fun c ->
-      let cols = Store.read build c in
-      let a, b = key_range cols right_key in
-      firsts.(c) <- a;
-      lasts.(c) <- b;
-      sizes.(c) <- Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols));
+  let chunk_lens = Store.chunk_lengths build in
+  let fixed_bytes =
+    let ok = ref true and sum = ref 0 in
+    Array.iter
+      (fun (Type.Any ty) ->
+        match ty with
+        | Type.Int | Type.Float -> sum := !sum + 8
+        | Type.Bool -> sum := !sum + 1
+        | Type.String -> sum := !sum + 4
+        | Type.List _ -> ok := false)
+      right_types;
+    if !ok then Some (!sum + Array.length right_types) else None
+  in
+  (match (Store.table_key_zone build right_key, fixed_bytes) with
+  | Some zone_of, Some row_bytes ->
+      (* Stored table with fixed-width columns: read partition boundaries from column-file
+         zone maps without decoding any page from disk. *)
+      let prev_all_null = ref true in
+      for c = 0 to chunks - 1 do
+        sizes.(c) <- chunk_lens.(c) * (row_bytes + Key_index.bytes_per_row);
+        match zone_of c with
+        | Table.No_value ->
+            firsts.(c) <- min_int;
+            lasts.(c) <- min_int
+        | Table.Range (mn, mx) ->
+            if c = 0 then begin
+              firsts.(c) <- min_int;
+              lasts.(c) <- Int64.to_int mx
+            end
+            else if not !prev_all_null then begin
+              firsts.(c) <- Int64.to_int mn;
+              lasts.(c) <- Int64.to_int mx
+            end
+            else begin
+              let cols = Store.read_columns build c [ right_key ] in
+              let a, b = key_range cols 0 in
+              firsts.(c) <- a;
+              lasts.(c) <- b
+            end;
+            prev_all_null := false
+        | Table.Unknown ->
+            let cols = Store.read_columns build c [ right_key ] in
+            let a, b = key_range cols 0 in
+            firsts.(c) <- a;
+            lasts.(c) <- b;
+            if b > min_int then prev_all_null := false
+      done
+  | _ ->
+      Engine_pool.Pool.iter ~n:chunks (fun c ->
+          let cols = Store.read build c in
+          let a, b = key_range cols right_key in
+          firsts.(c) <- a;
+          lasts.(c) <- b;
+          sizes.(c) <-
+            Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)));
   let target = max 1 (budget / (2 * Engine_pool.Pool.domains ())) in
   let cuts = ref [ 0 ] and acc = ref 0 in
   for c = 0 to chunks - 1 do
@@ -663,7 +783,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
     let lo = ref 0 and hi = ref (parts - 1) in
     while !lo < !hi do
       let mid = (!lo + !hi + 1) / 2 in
-      if lower.(mid) <= k then lo := mid else hi := mid - 1
+      if Array.unsafe_get lower mid <= k then lo := mid else hi := mid - 1
     done;
     !lo
   in
@@ -671,6 +791,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   let probe_types = Array.append left_types [| Type.Any Type.Int |] in
   let probes = Array.init parts (fun _ -> Store.create scratch probe_types) in
   let pending = Array.make parts [] and pending_rows = Array.make parts 0 in
+  let part_rows = Array.init parts (fun _ -> Ivec.create ()) in
   let flush p =
     if pending.(p) <> [] then begin
       Store.add_columns probes.(p) (concat_chunks probe_types (List.rev pending.(p)));
@@ -686,21 +807,42 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
       let numbers = Engine_buffer.init Engine_buffer.int64 n (fun i -> Int64.of_int (!seq + i)) in
       seq := !seq + n;
       let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
-      let key = int_column cols left_key in
-      let rows = Array.make parts [] in
-      for i = n - 1 downto 0 do
-        let p = if Column.is_null key i then 0 else partition_of (Column.get key i) in
-        rows.(p) <- i :: rows.(p)
-      done;
-      Array.iteri
-        (fun p l ->
-          if l <> [] then begin
-            let r = Array.of_list l in
+      if parts = 1 then begin
+        pending.(0) <- cols :: pending.(0);
+        pending_rows.(0) <- pending_rows.(0) + n;
+        if pending_rows.(0) >= batch_size then flush 0
+      end
+      else begin
+        let key = int_column cols left_key in
+        let x = match Column.data key with Column.Ints x -> x in
+        let val_opt = Column.validity key in
+        for p = 0 to parts - 1 do
+          (Array.unsafe_get part_rows p).n <- 0
+        done;
+        (match val_opt with
+        | None ->
+            for i = 0 to n - 1 do
+              let p = partition_of (Int64.to_int (A.unsafe_get x i)) in
+              Ivec.push (Array.unsafe_get part_rows p) i
+            done
+        | Some v ->
+            for i = 0 to n - 1 do
+              let p =
+                if A.unsafe_get v i = 0 then 0
+                else partition_of (Int64.to_int (A.unsafe_get x i))
+              in
+              Ivec.push (Array.unsafe_get part_rows p) i
+            done);
+        for p = 0 to parts - 1 do
+          let iv = Array.unsafe_get part_rows p in
+          if iv.n > 0 then begin
+            let r = Ivec.sub iv 0 iv.n in
             pending.(p) <- gather_all cols r :: pending.(p);
-            pending_rows.(p) <- pending_rows.(p) + Array.length r;
+            pending_rows.(p) <- pending_rows.(p) + iv.n;
             if pending_rows.(p) >= batch_size then flush p
-          end)
-        rows
+          end
+        done
+      end
     end
   in
   let finish () =
@@ -742,6 +884,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                 0 right
             in
             Scratch.force ~site:"lookup partition" scratch bytes;
+            let out_buf = ref [] and out_bytes = ref 0 in
+            let flush_out () =
+              if !out_buf <> [] then begin
+                let chunk = concat_chunks out_types (List.rev !out_buf) in
+                out_buf := [];
+                out_bytes := 0;
+                if Budget.available () < 0 then Store.add_to_disk outputs.(p) chunk
+                else Store.add_columns outputs.(p) chunk
+              end
+            in
             Fun.protect
               ~finally:(fun () -> Scratch.release scratch bytes)
               (fun () ->
@@ -762,17 +914,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                                     else if j = n - 1 then o.columns.(width)
                                     else o.columns.(j + 1))
                           in
-                          Store.add_columns outputs.(p) cols);
+                          out_buf := cols :: !out_buf;
+                          out_bytes := !out_bytes + Store.columns_bytes cols;
+                          if !out_bytes >= Store.disk_chunk_bytes then flush_out ());
                       finish = ignore;
                     }
                 in
                 Store.iter probes.(p) (fun cols ->
                     join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
+                flush_out ();
                 Store.free probes.(p));
-            (* Beyond the budget, the output goes to disk: kept in memory, the outputs of
-               the partitions joined first held the budget, each later partition was
-               forced beyond it and its output spilled at every batch (France
-               [way_shapes] at 2 GB: 1.04 GB over the budget, 78,000 spills). *)
             if Budget.available () < 0 then Store.spill outputs.(p);
             ignore (Store.chunk_count outputs.(p) : int)
           end);

@@ -1,12 +1,76 @@
 type impl = Ocaml | Rust
 
 let impl =
-  ref (match Sys.getenv_opt "OSMNG_KERNELS" with Some "rust" -> Rust | _ -> Ocaml)
+  ref (match Sys.getenv_opt "OSMNG_KERNELS" with Some "ocaml" -> Ocaml | _ -> Rust)
 
 let set i = impl := i
 let current () = !impl
+
+let sum_int32 b ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.sum_int32 b ~pos ~len
+  | Rust -> Rust.sum_int32 b ~pos ~len
+
+let delta_decode_int64 b ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.delta_decode_int64 b ~pos ~len
+  | Rust -> Rust.delta_decode_int64 b ~pos ~len
 
 let radix_sort keys idx tmp_keys tmp_idx ~len ~bits =
   match !impl with
   | Ocaml -> Reference.radix_sort keys idx tmp_keys tmp_idx ~len ~bits
   | Rust -> Rust.radix_sort keys idx tmp_keys tmp_idx ~len ~bits
+
+let min_max_int64 x ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.min_max_int64 x ~pos ~len
+  | Rust -> Rust.min_max_int64 x ~pos ~len
+
+let delta_min_max_int64 x ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.delta_min_max_int64 x ~pos ~len
+  | Rust -> Rust.delta_min_max_int64 x ~pos ~len
+
+let pack_int64 x ~pos ~len ~base ~width words ~dst =
+  match !impl with
+  | Ocaml -> Reference.pack_int64 x ~pos ~len ~base ~width words ~dst
+  | Rust -> Rust.pack_int64 x ~pos ~len ~base ~width words ~dst
+
+let pack_deltas_int64 x ~pos ~len ~base ~width words ~dst =
+  match !impl with
+  | Ocaml -> Reference.pack_deltas_int64 x ~pos ~len ~base ~width words ~dst
+  | Rust -> Rust.pack_deltas_int64 x ~pos ~len ~base ~width words ~dst
+
+let unpack_int64 words ~pos ~width ~base out ~dst ~len =
+  match !impl with
+  | Ocaml -> Reference.unpack_int64 words ~pos ~width ~base out ~dst ~len
+  | Rust -> Rust.unpack_int64 words ~pos ~width ~base out ~dst ~len
+
+let pack_bits bytes ~pos ~len words ~dst =
+  match !impl with
+  | Ocaml -> Reference.pack_bits bytes ~pos ~len words ~dst
+  | Rust -> Rust.pack_bits bytes ~pos ~len words ~dst
+
+let unpack_bits words ~pos bytes ~dst ~len =
+  match !impl with
+  | Ocaml -> Reference.unpack_bits words ~pos bytes ~dst ~len
+  | Rust -> Rust.unpack_bits words ~pos bytes ~dst ~len
+
+let count_zero_bytes bytes ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.count_zero_bytes bytes ~pos ~len
+  | Rust -> Rust.count_zero_bytes bytes ~pos ~len
+
+let checksum_int64 words ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.checksum_int64 words ~pos ~len
+  | Rust -> Rust.checksum_int64 words ~pos ~len
+
+let key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~out ~dst =
+  match !impl with
+  | Ocaml ->
+      Reference.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len
+        ~out ~dst
+  | Rust ->
+      Rust.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~out
+        ~dst

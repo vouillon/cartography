@@ -22,5 +22,15 @@ val get : 'a t -> int -> 'a
 
 val get_opt : 'a t -> int -> 'a option
 
+val get_int_array : int list t -> int -> int array
+(** Reads an [int list] row directly into an [int array] without an intermediate list.
+    @raise Invalid_argument if the value is null or out of bounds. *)
+
+val get_int_array_opt : int list t -> int -> int array option
+
+val list_length : 'a list t -> int -> int
+(** O(1) element count of a list row.
+    @raise Invalid_argument if the value is null or out of bounds. *)
+
 val to_list : 'a t -> 'a list
 (** @raise Invalid_argument if a value is null. *)

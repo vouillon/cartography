@@ -103,3 +103,338 @@ fn radix_sort(keys: &mut [u64], idx: &mut [u32], tmp_keys: &mut [u64], tmp_idx: 
         idx.copy_from_slice(tmp_idx);
     }
 }
+
+/// Signed minimum and maximum of `len` (>= 1) int64 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_min_max_i64(
+    ptr: *const i64,
+    len: usize,
+    out_min: *mut i64,
+    out_max: *mut i64,
+) {
+    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut mn = src[0];
+    let mut mx = src[0];
+    for &v in &src[1..] {
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    unsafe {
+        *out_min = mn;
+        *out_max = mx;
+    }
+}
+
+/// Signed minimum and maximum of the `len - 1` wrapping differences `x[i+1] - x[i]` (`len >= 2`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_delta_min_max_i64(
+    ptr: *const i64,
+    len: usize,
+    out_min: *mut i64,
+    out_max: *mut i64,
+) {
+    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let d0 = src[1].wrapping_sub(src[0]);
+    let mut mn = d0;
+    let mut mx = d0;
+    for i in 1..(len - 1) {
+        let d = src[i + 1].wrapping_sub(src[i]);
+        mn = mn.min(d);
+        mx = mx.max(d);
+    }
+    unsafe {
+        *out_min = mn;
+        *out_max = mx;
+    }
+}
+
+/// Bit-packs `len` values `(src[k] - base)` of `width` bits (0..=64) into `dst` (LSB-first).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_i64(
+    src: *const i64,
+    len: usize,
+    base: i64,
+    width: usize,
+    dst: *mut u64,
+) {
+    if len == 0 || width == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let nwords = (len * width).div_ceil(64);
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
+    if width == 64 {
+        for i in 0..len {
+            dst[i] = src[i].wrapping_sub(base) as u64;
+        }
+        return;
+    }
+    let w = width as u32;
+    let mask = (1u64 << w) - 1;
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out_i: usize = 0;
+    for &x in src {
+        let v = (x.wrapping_sub(base) as u64) & mask;
+        acc |= v << bits;
+        bits += w;
+        if bits >= 64 {
+            dst[out_i] = acc;
+            out_i += 1;
+            bits -= 64;
+            acc = v >> (w - bits);
+        }
+    }
+    if bits > 0 {
+        dst[out_i] = acc;
+    }
+}
+
+/// Bit-packs `len - 1` deltas `(src[k+1] - src[k] - base)` of `width` bits (0..=64) into `dst`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_deltas_i64(
+    src: *const i64,
+    len: usize,
+    base: i64,
+    width: usize,
+    dst: *mut u64,
+) {
+    let count = len.saturating_sub(1);
+    if count == 0 || width == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let nwords = (count * width).div_ceil(64);
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
+    if width == 64 {
+        for k in 0..count {
+            dst[k] = src[k + 1].wrapping_sub(src[k]).wrapping_sub(base) as u64;
+        }
+        return;
+    }
+    let w = width as u32;
+    let mask = (1u64 << w) - 1;
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out_i: usize = 0;
+    for k in 0..count {
+        let d = src[k + 1].wrapping_sub(src[k]);
+        let v = (d.wrapping_sub(base) as u64) & mask;
+        acc |= v << bits;
+        bits += w;
+        if bits >= 64 {
+            dst[out_i] = acc;
+            out_i += 1;
+            bits -= 64;
+            acc = v >> (w - bits);
+        }
+    }
+    if bits > 0 {
+        dst[out_i] = acc;
+    }
+}
+
+/// Unpacks `len` values of `width` bits (0..=64) from `words` and adds `base` into `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_unpack_i64(
+    words: *const u64,
+    width: usize,
+    base: i64,
+    out: *mut i64,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    if width == 0 {
+        out.fill(base);
+        return;
+    }
+    let nwords = (len * width).div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts(words, nwords) };
+    if width == 64 {
+        for k in 0..len {
+            out[k] = base.wrapping_add(words[k] as i64);
+        }
+        return;
+    }
+    let w = width as u32;
+    let mask = (1u64 << w) - 1;
+    let mut in_i: usize = 0;
+    let mut acc: u64 = words[0];
+    let mut avail: u32 = 64;
+    for dst in out.iter_mut() {
+        let v = if avail >= w {
+            let v = acc & mask;
+            avail -= w;
+            acc >>= w;
+            v
+        } else {
+            in_i += 1;
+            let next = words[in_i];
+            let v = (acc | (next << avail)) & mask;
+            let used = w - avail;
+            avail = 64 - used;
+            acc = next >> used;
+            v
+        };
+        *dst = base.wrapping_add(v as i64);
+    }
+}
+
+/// Packs `len` bytes (non-zero -> 1, zero -> 0) into 64-bit words, LSB-first.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_bits(bytes: *const u8, len: usize, words: *mut u64) {
+    if len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let nwords = len.div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts_mut(words, nwords) };
+    let full = len / 64;
+    for w_idx in 0..full {
+        let chunk = &bytes[w_idx * 64..(w_idx + 1) * 64];
+        let mut word = 0u64;
+        for (bit, &b) in chunk.iter().enumerate() {
+            word |= ((b != 0) as u64) << bit;
+        }
+        words[w_idx] = word;
+    }
+    let rem = len % 64;
+    if rem > 0 {
+        let chunk = &bytes[full * 64..len];
+        let mut word = 0u64;
+        for (bit, &b) in chunk.iter().enumerate() {
+            word |= ((b != 0) as u64) << bit;
+        }
+        words[full] = word;
+    }
+}
+
+/// Unpacks `len` bits from 64-bit words into bytes (0 or 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_unpack_bits(words: *const u64, bytes: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let nwords = len.div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts(words, nwords) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(bytes, len) };
+    let full = len / 64;
+    for w_idx in 0..full {
+        let mut w = words[w_idx];
+        let out = &mut bytes[w_idx * 64..(w_idx + 1) * 64];
+        for b in out.iter_mut() {
+            *b = (w & 1) as u8;
+            w >>= 1;
+        }
+    }
+    let rem = len % 64;
+    if rem > 0 {
+        let mut w = words[full];
+        let out = &mut bytes[full * 64..len];
+        for b in out.iter_mut() {
+            *b = (w & 1) as u8;
+            w >>= 1;
+        }
+    }
+}
+
+/// Counts zero bytes in `bytes[0..len]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_count_zero_bytes(bytes: *const u8, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let mut n = 0usize;
+    for &b in bytes {
+        n += (b == 0) as usize;
+    }
+    n
+}
+
+/// FNV-style mixing of both 32-bit halves of each word, matching OCaml's 63-bit Codec.checksum.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_checksum_i64(words: *const u64, len: usize) -> i64 {
+    const PRIME: u64 = 0x100000001b3;
+    const MASK62: u64 = 0x3fff_ffff_ffff_ffff;
+    let mut h: u64 = 0x4bf29ce484222325;
+    if len > 0 {
+        let words = unsafe { std::slice::from_raw_parts(words, len) };
+        for &w in words {
+            h = (h ^ (w & 0xffff_ffff)).wrapping_mul(PRIME);
+            h = (h ^ (w >> 32)).wrapping_mul(PRIME);
+        }
+    }
+    (h & MASK62) as i64
+}
+
+/// Batch lookup of `len` int64 probe keys into a sorted Key_index directory.
+/// Writes the matched row index (or -1 if not found) into `out[0..len]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_key_index_probe(
+    keys: *const i64,
+    rows: *const i32,
+    dir: *const i32,
+    min: i64,
+    max: i64,
+    shift: usize,
+    size: usize,
+    probes: *const i64,
+    len: usize,
+    out: *mut i32,
+) {
+    if len == 0 {
+        return;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    if size == 0 {
+        out.fill(-1);
+        return;
+    }
+    let probes = unsafe { std::slice::from_raw_parts(probes, len) };
+    let keys = unsafe { std::slice::from_raw_parts(keys, size) };
+    let rows = unsafe { std::slice::from_raw_parts(rows, size) };
+    let buckets = (((max.wrapping_sub(min) as u64) >> shift) as usize) + 1;
+    let dir = unsafe { std::slice::from_raw_parts(dir, buckets + 1) };
+    for i in 0..len {
+        let key = probes[i];
+        if key < min || key > max {
+            out[i] = -1;
+            continue;
+        }
+        let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+        let lo = dir[b] as usize;
+        let hi = dir[b + 1] as usize;
+        let res = if hi - lo <= 8 {
+            let mut r = -1i32;
+            let mut p = lo;
+            while p < hi {
+                let k = keys[p];
+                if k == key {
+                    r = rows[p];
+                    break;
+                } else if k > key {
+                    break;
+                }
+                p += 1;
+            }
+            r
+        } else {
+            let mut lo = lo;
+            let mut hi = hi;
+            while hi - lo > 1 {
+                let mid = (lo + hi) >> 1;
+                if keys[mid] <= key {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            if keys[lo] == key { rows[lo] } else { -1 }
+        };
+        out[i] = res;
+    }
+}

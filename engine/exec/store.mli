@@ -62,3 +62,10 @@ val columns_length : Column.any array -> int
 
 val spill : t -> unit
 (** Moves the chunks held in memory to the scratch files, releasing their reservation. *)
+
+val disk_chunk_bytes : int
+(** Target byte size of a chunk written to disk. *)
+
+val table_key_zone : t -> int -> (int -> Table.zone) option
+(** When the store wraps a stored table ({!of_table}), returns a function giving
+    {!Table.zone} of column [pos] in chunk [c] without decoding any page. *)

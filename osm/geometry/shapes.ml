@@ -43,14 +43,14 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
       let members =
         List.filter_map
           (fun i ->
-            match (Slice.get_opt complete i, Slice.get_opt lons i) with
-            | Some true, Some (_ :: _ as xs) ->
+            match (Slice.get_opt complete i, Slice.get_int_array_opt lons i) with
+            | Some true, Some xs when Array.length xs > 0 ->
                 Some
                   {
                     RA.way_id = Slice.get way i;
                     first_node = Slice.get first_node i;
                     last_node = Slice.get last_node i;
-                    coords = coords xs (Slice.get lats i);
+                    coords = Geom.Coords.of_arrays xs (Slice.get_int_array lats i);
                     role = RA.role_of_string (Option.value ~default:"" (Slice.get_opt role i));
                   }
             | _ ->
@@ -67,10 +67,10 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
             result.polygons
       in
       let xs, ys = Geom.Coords.to_arrays polygons.coords in
-      Record.set out Assembled.lons (Array.to_list xs);
-      Record.set out Assembled.lats (Array.to_list ys);
-      Record.set out Assembled.rings (Array.to_list polygons.rings);
-      Record.set out Assembled.polygons (Array.to_list polygons.polygons);
+      Record.set_int_array out Assembled.lons xs;
+      Record.set_int_array out Assembled.lats ys;
+      Record.set_int_array out Assembled.rings polygons.rings;
+      Record.set_int_array out Assembled.polygons polygons.polygons;
       Record.set out Assembled.complete (not !incomplete);
       if members = [] then Record.set out Assembled.diagnostics "")
 

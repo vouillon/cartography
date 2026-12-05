@@ -3,4 +3,7 @@
  (modules_without_implementation codec_sig)
  (flags
   (:standard -open Engine_core))
- (libraries engine_buffer engine_core engine_pool unix))
+ (foreign_stubs
+  (language c)
+  (names words_stubs))
+ (libraries engine_buffer engine_core engine_kernels engine_pool unix))

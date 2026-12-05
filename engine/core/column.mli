@@ -35,6 +35,13 @@ val bytes : _ t -> int
 val get : 'a t -> int -> 'a
 (** The value at a row. Meaningless if the row is null. *)
 
+val get_int_array : int list t -> int -> int array
+(** Reads an [int list] row directly into an [int array] without an intermediate list.
+    Meaningless if the row is null. *)
+
+val list_length : 'a list t -> int -> int
+(** O(1) element count of a list row. Meaningless if the row is null. *)
+
 val get_opt : 'a t -> int -> 'a option
 val value : 'a t -> int -> Value.t
 
@@ -98,10 +105,18 @@ val of_codes :
   ?validity:Engine_buffer.uint8s -> Dict.t -> Engine_buffer.int32s -> string t
 (** Codes under nulls are not checked. *)
 
+val of_codes_unchecked :
+  ?validity:Engine_buffer.uint8s -> Dict.t -> Engine_buffer.int32s -> string t
+(** Like {!of_codes}, skipping code range validation (caller must have validated). *)
+
 val of_offsets :
   ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> 'a t -> 'a list t
 (** [of_offsets offsets values]: row [i] holds elements [offsets.{i}] to
     [offsets.{i+1} - 1] of [values], which must have no nulls. *)
+
+val of_offsets_unchecked :
+  ?validity:Engine_buffer.uint8s -> Engine_buffer.int64s -> 'a t -> 'a list t
+(** Like {!of_offsets}, skipping offset monotonicity/bounds validation. *)
 
 (** Growable columns. *)
 module Builder : sig
@@ -118,6 +133,7 @@ module Builder : sig
   val ty : 'a t -> 'a Type.t
   val length : _ t -> int
   val add : 'a t -> 'a -> unit
+  val add_int_array : int list t -> int array -> unit
   val add_null : _ t -> unit
 
   val add_from : 'a t -> 'a column -> int -> unit

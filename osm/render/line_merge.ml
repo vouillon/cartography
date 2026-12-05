@@ -337,7 +337,7 @@ let ends lines =
   |> Q.filter E.(Line.complete && Line.first_node <> Line.last_node)
   |> Q.flat_map "line_ends" End.def [ Line.osm_id; Line.lons; Line.lats; Line.first_node; Line.last_node ] (fun r out ->
       let way = Row.get r Line.osm_id in
-      let xs = Array.of_list (Row.get r Line.lons) and ys = Array.of_list (Row.get r Line.lats) in
+      let xs = Row.get_int_array r Line.lons and ys = Row.get_int_array r Line.lats in
       let n = Array.length xs in
       let emit last node i step =
         let dx, dy = direction xs ys i step in
@@ -438,7 +438,7 @@ let joined lines places =
         Array.sort (fun i j -> compare (Slice.get seqs i) (Slice.get seqs j)) order;
         let members =
           Array.to_list order
-          |> List.map (fun i -> (Array.of_list (Slice.get lons i), Array.of_list (Slice.get lats i), Slice.get revs i))
+          |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
         in
         let xs, ys = concat members in
         (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
@@ -446,9 +446,9 @@ let joined lines places =
           List.fold_left (fun (acc, at) (l, _, _) -> (at :: acc, at + Array.length l - 1)) ([], 0) members
           |> fst |> List.rev
         in
-        Record.set o Concat.lons (Array.to_list xs);
-        Record.set o Concat.lats (Array.to_list ys);
-        Record.set o Concat.ways (Array.to_list (Array.map (Slice.get ids) order));
+        Record.set_int_array o Concat.lons xs;
+        Record.set_int_array o Concat.lats ys;
+        Record.set_int_array o Concat.ways (Array.map (Slice.get ids) order);
         Record.set o Concat.starts starts)
   in
   let min_lon = col ~ty:Type.int "min_lon" and max_lon = col ~ty:Type.int "max_lon" in

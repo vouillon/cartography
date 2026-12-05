@@ -163,7 +163,178 @@ let edge_cases () =
     (radix_with Rust.radix_sort (10, keys) = radix_with Ref.radix_sort (10, keys));
   print_endline "edge cases: ok"
 
+(* ---- Codec & Key_index kernels ---- *)
+
+let packed_words ~len ~width = ((len * width) + 63) / 64
+
+let min_max_int64_test =
+  let gen =
+    let open QCheck.Gen in
+    let* a = array_size (oneof_weighted [ (1, return 1); (4, int_range 2 150); (2, int_range 151 2000) ]) int64 in
+    let n = Array.length a in
+    let* pos = int_range 0 (n - 1) in
+    let+ len = int_range 1 (n - pos) in
+    (a, pos, len)
+  in
+  QCheck.Test.make ~name:"min_max_int64: rust = reference" ~count:500 (QCheck.make gen)
+    (fun (a, pos, len) ->
+      let b = of_array B.int64 a in
+      Rust.min_max_int64 b ~pos ~len = Ref.min_max_int64 b ~pos ~len)
+
+let delta_min_max_int64_test =
+  let gen =
+    let open QCheck.Gen in
+    let* a = array_size (oneof_weighted [ (1, return 2); (4, int_range 3 150); (2, int_range 151 2000) ]) int64 in
+    let n = Array.length a in
+    let* pos = int_range 0 (n - 2) in
+    let+ len = int_range 2 (n - pos) in
+    (a, pos, len)
+  in
+  QCheck.Test.make ~name:"delta_min_max_int64: rust = reference" ~count:500 (QCheck.make gen)
+    (fun (a, pos, len) ->
+      let b = of_array B.int64 a in
+      Rust.delta_min_max_int64 b ~pos ~len = Ref.delta_min_max_int64 b ~pos ~len)
+
+let pack_unpack_test =
+  let gen =
+    let open QCheck.Gen in
+    let* (a, pos, len) = buffer_and_range int64 in
+    let* width = oneof_weighted [ (1, return 0); (1, return 1); (4, int_range 2 63); (1, return 64) ] in
+    let* base = int64 in
+    let+ dst = int_range 0 5 in
+    (a, pos, len, base, width, dst)
+  in
+  QCheck.Test.make ~name:"pack_int64 & unpack_int64: rust = reference" ~count:800 (QCheck.make gen)
+    (fun (a, pos, len, base, width, dst) ->
+      let x = of_array B.int64 a in
+      let nw = packed_words ~len ~width in
+      let w_rust = B.init B.int64 (dst + nw + 3) (fun _ -> 0xdeadbeefL) in
+      let w_ref = B.init B.int64 (dst + nw + 3) (fun _ -> 0xdeadbeefL) in
+      Rust.pack_int64 x ~pos ~len ~base ~width w_rust ~dst;
+      Ref.pack_int64 x ~pos ~len ~base ~width w_ref ~dst;
+      let o_rust = B.init B.int64 (dst + len + 2) (fun _ -> -99L) in
+      let o_ref = B.init B.int64 (dst + len + 2) (fun _ -> -99L) in
+      Rust.unpack_int64 w_rust ~pos:dst ~width ~base o_rust ~dst ~len;
+      Ref.unpack_int64 w_ref ~pos:dst ~width ~base o_ref ~dst ~len;
+      to_array w_rust = to_array w_ref && to_array o_rust = to_array o_ref)
+
+let pack_deltas_test =
+  let gen =
+    let open QCheck.Gen in
+    let* (a, pos, len) = buffer_and_range int64 in
+    let* width = oneof_weighted [ (1, return 0); (1, return 1); (4, int_range 2 63); (1, return 64) ] in
+    let* base = int64 in
+    let+ dst = int_range 0 5 in
+    (a, pos, len, base, width, dst)
+  in
+  QCheck.Test.make ~name:"pack_deltas_int64: rust = reference" ~count:600 (QCheck.make gen)
+    (fun (a, pos, len, base, width, dst) ->
+      let x = of_array B.int64 a in
+      let count = max 0 (len - 1) in
+      let nw = packed_words ~len:count ~width in
+      let w_rust = B.init B.int64 (dst + nw + 3) (fun _ -> 0x12345678L) in
+      let w_ref = B.init B.int64 (dst + nw + 3) (fun _ -> 0x12345678L) in
+      Rust.pack_deltas_int64 x ~pos ~len ~base ~width w_rust ~dst;
+      Ref.pack_deltas_int64 x ~pos ~len ~base ~width w_ref ~dst;
+      to_array w_rust = to_array w_ref)
+
+let bits_and_zeros_test =
+  let gen =
+    let open QCheck.Gen in
+    let byte = oneof_weighted [ (2, return 0); (2, return 1); (1, int_range 2 255) ] in
+    let* (a, pos, len) = buffer_and_range byte in
+    let+ dst = int_range 0 4 in
+    (a, pos, len, dst)
+  in
+  QCheck.Test.make ~name:"pack_bits, unpack_bits, count_zero_bytes: rust = reference" ~count:600
+    (QCheck.make gen)
+    (fun (a, pos, len, dst) ->
+      let bytes = of_array B.uint8 a in
+      let nw = packed_words ~len ~width:1 in
+      let w_rust = B.init B.int64 (dst + nw + 2) (fun _ -> -1L) in
+      let w_ref = B.init B.int64 (dst + nw + 2) (fun _ -> -1L) in
+      Rust.pack_bits bytes ~pos ~len w_rust ~dst;
+      Ref.pack_bits bytes ~pos ~len w_ref ~dst;
+      let u_rust = B.init B.uint8 (dst + len + 2) (fun _ -> 77) in
+      let u_ref = B.init B.uint8 (dst + len + 2) (fun _ -> 77) in
+      Rust.unpack_bits w_rust ~pos:dst u_rust ~dst ~len;
+      Ref.unpack_bits w_ref ~pos:dst u_ref ~dst ~len;
+      to_array w_rust = to_array w_ref
+      && to_array u_rust = to_array u_ref
+      && Rust.count_zero_bytes bytes ~pos ~len = Ref.count_zero_bytes bytes ~pos ~len)
+
+let checksum_test =
+  QCheck.Test.make ~name:"checksum_int64: rust = reference" ~count:800
+    (arb_range QCheck.Gen.int64 Int64.to_string)
+    (fun (a, pos, len) ->
+      let b = of_array B.int64 a in
+      Rust.checksum_int64 b ~pos ~len = Ref.checksum_int64 b ~pos ~len)
+
+let key_index_probe_test =
+  let gen =
+    let open QCheck.Gen in
+    let* size = oneof_weighted [ (1, return 0); (1, return 1); (4, int_range 2 80); (1, int_range 81 1000) ] in
+    let* raw_keys = array_size (return size) (int_range (-1_000_000) 1_000_000) in
+    let* nprobes = int_range 0 200 in
+    let+ probes = array_size (return nprobes) (int_range (-1_100_000) 1_100_000) in
+    (raw_keys, probes)
+  in
+  QCheck.Test.make ~name:"key_index_probe: rust = reference" ~count:500 (QCheck.make gen)
+    (fun (raw_keys, probe_arr) ->
+      let sorted = Array.copy raw_keys in
+      Array.sort Int.compare sorted;
+      (* Deduplicate *)
+      let uniq =
+        let acc = ref [] in
+        Array.iter
+          (fun k -> match !acc with h :: _ when h = k -> () | _ -> acc := k :: !acc)
+          sorted;
+        Array.of_list (List.rev !acc)
+      in
+      let size = Array.length uniq in
+      let keys = B.init B.int64 size (fun i -> Int64.of_int uniq.(i)) in
+      let rows = B.init B.int32 size (fun i -> Int32.of_int (i * 3 + 1)) in
+      let mn = if size = 0 then max_int else uniq.(0) in
+      let mx = if size = 0 then min_int else uniq.(size - 1) in
+      let bit_width x =
+        let rec go x n = if x = 0 then n else go (x lsr 1) (n + 1) in
+        go x 0
+      in
+      let range = if size = 0 then 0 else mx - mn in
+      let log_buckets = bit_width (max 1 size) in
+      let shift = max 0 (bit_width range - log_buckets) in
+      let buckets = if size = 0 then 0 else (range lsr shift) + 1 in
+      let dir = B.create B.int32 (buckets + 1) in
+      let p = ref 0 in
+      for b = 0 to buckets do
+        while !p < size && (uniq.(!p) - mn) lsr shift < b do
+          incr p
+        done;
+        Bigarray.Array1.set dir b (Int32.of_int !p)
+      done;
+      let probes = B.init B.int64 (Array.length probe_arr) (fun i -> Int64.of_int probe_arr.(i)) in
+      let len = Array.length probe_arr in
+      let o_rust = B.create B.int32 len and o_ref = B.create B.int32 len in
+      Rust.key_index_probe ~keys ~rows ~dir ~min:mn ~max:mx ~shift ~size ~probes ~pos:0 ~len
+        ~out:o_rust ~dst:0;
+      Ref.key_index_probe ~keys ~rows ~dir ~min:mn ~max:mx ~shift ~size ~probes ~pos:0 ~len
+        ~out:o_ref ~dst:0;
+      to_array o_rust = to_array o_ref)
+
 let () =
   edge_cases ();
   QCheck_base_runner.run_tests_main
-    [ sum_int32; delta_decode_int64; reference_sum; reference_delta; radix_sort; reference_radix ]
+    [ sum_int32
+    ; delta_decode_int64
+    ; reference_sum
+    ; reference_delta
+    ; radix_sort
+    ; reference_radix
+    ; min_max_int64_test
+    ; delta_min_max_int64_test
+    ; pack_unpack_test
+    ; pack_deltas_test
+    ; bits_and_zeros_test
+    ; checksum_test
+    ; key_index_probe_test
+    ]

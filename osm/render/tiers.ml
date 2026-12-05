@@ -202,34 +202,35 @@ let joined ?tier table =
            let emit ~osm_id ~lons ~lats (x0, y0, x1, y1) hilbert =
              Rows.add out (fun o ->
                  Record.set o Run.osm_id osm_id;
-                 Record.set o Run.lons lons;
-                 Record.set o Run.lats lats;
+                 Record.set_int_array o Run.lons lons;
+                 Record.set_int_array o Run.lats lats;
                  Record.set o Run.min_lon x0;
                  Record.set o Run.min_lat y0;
                  Record.set o Run.max_lon x1;
                  Record.set o Run.max_lat y1;
                  Record.set o Run.hilbert hilbert)
            in
-           let whole () =
-             emit ~osm_id:(Row.get r J.osm_id) ~lons:(Row.get r J.lons) ~lats:(Row.get r J.lats)
+           let whole ~lons ~lats () =
+             emit ~osm_id:(Row.get r J.osm_id) ~lons ~lats
                (Row.get r J.min_lon, Row.get r J.min_lat, Row.get r J.max_lon, Row.get r J.max_lat)
                (Row.get r J.hilbert)
            in
-           let starts = Array.of_list (Row.get r J.starts) in
-           if Row.get r J.bucket land 3 > 0 || Array.length starts = 1 then whole ()
+           if Row.get r J.bucket land 3 > 0 || Row.list_length r J.starts = 1 then
+             whole ~lons:(Row.get_int_array r J.lons) ~lats:(Row.get_int_array r J.lats) ()
            else
-             let lons = Array.of_list (Row.get r J.lons) and lats = Array.of_list (Row.get r J.lats) in
+             let starts = Row.get_int_array r J.starts in
+             let lons = Row.get_int_array r J.lons and lats = Row.get_int_array r J.lats in
              match Line_merge.runs ~max_extent lons lats starts with
-             | [ _ ] -> whole ()
+             | [ _ ] -> whole ~lons ~lats ()
              | runs ->
-                 let ways = Array.of_list (Row.get r J.ways) and n = Array.length lons in
+                 let ways = Row.get_int_array r J.ways and n = Array.length lons in
                  List.iter
                    (fun (a, b) ->
                      let v0 = starts.(a) and v1 = if b + 1 < Array.length starts then starts.(b + 1) else n - 1 in
                      let xs = Array.sub lons v0 (v1 - v0 + 1) and ys = Array.sub lats v0 (v1 - v0 + 1) in
                      let osm_id = Array.fold_left min max_int (Array.sub ways a (b - a + 1)) in
                      let ((x0, y0, x1, y1) as box) = bounds xs ys in
-                     emit ~osm_id ~lons:(Array.to_list xs) ~lats:(Array.to_list ys) box
+                     emit ~osm_id ~lons:xs ~lats:ys box
                        (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)))
                    runs)
     |> lines ~osm_id:Run.osm_id ~lons:Run.lons ~lats:Run.lats ~box:(Run.min_lon, Run.min_lat, Run.max_lon, Run.max_lat)
@@ -657,7 +658,7 @@ let transformed stats tier q =
   |> Q.flat_map ~ordinal:"k" "transform" Piece.def
        [ cls_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts"; in_col "polygons" ]
        (fun r out ->
-         let arr name = Array.of_list (Row.get r (in_col name)) in
+         let arr name = Row.get_int_array r (in_col name) in
          let xs = arr "lons" in
          let cls = Row.get r cls_col in
          let shape = (Row.get r closed_col, xs, arr "lats", arr "parts", arr "polygons") in
@@ -678,10 +679,10 @@ let transformed stats tier q =
                Rows.add out (fun o ->
                    Record.set o Piece.cut cut;
                    Record.set o Piece.closed closed;
-                   Record.set o Piece.lons (Array.to_list xs');
-                   Record.set o Piece.lats (Array.to_list ys);
-                   Record.set o Piece.parts (Array.to_list parts);
-                   Record.set o Piece.polygons (Array.to_list polygons);
+                   Record.set_int_array o Piece.lons xs';
+                   Record.set_int_array o Piece.lats ys;
+                   Record.set_int_array o Piece.parts parts;
+                   Record.set_int_array o Piece.polygons polygons;
                    Record.set o Piece.min_lon x0;
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;

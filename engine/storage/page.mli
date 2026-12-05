@@ -20,8 +20,10 @@
     column with repeated values (the owner column of a tag table) a few bits per run.
     Arithmetic wraps modulo 2{^ 64}, so every value round-trips. *)
 
-val encode : Words.t -> 'a Column.t -> unit
-(** Appends the page of the whole column. *)
+val encode : ?fast:bool -> Words.t -> 'a Column.t -> unit
+(** Appends the page of the whole column. When [~fast:true] (for ephemeral scratch
+    spills), integers are written plain without compression trials so both write and
+    zero-copy mmap read do minimal CPU work. *)
 
 val decode :
   'a Type.t ->

@@ -55,6 +55,13 @@ let length t = t.rows
 let types t = t.types
 let spilled t = t.disk <> None || t.source <> None
 
+let table_key_zone t col_pos =
+  match t.source with
+  | None -> None
+  | Some (table, columns) ->
+      let table_col = List.nth columns col_pos in
+      Some (fun c -> Table.zone table ~chunk:c ~column:table_col)
+
 let disk t =
   match t.disk with
   | Some d -> d
@@ -62,7 +69,9 @@ let disk t =
       let dir = Scratch.path t.scratch "run" in
       Unix.mkdir dir 0o755;
       let writers =
-        Array.mapi (fun j _ -> CF.create (Filename.concat dir (string_of_int j))) t.types
+        Array.mapi
+          (fun j _ -> CF.create ~scratch:true (Filename.concat dir (string_of_int j)))
+          t.types
       in
       let d =
         {
@@ -155,7 +164,7 @@ let close t =
         let names = Array.mapi (fun j _ -> Filename.concat d.dir (string_of_int j)) t.types in
         d.bytes <- Array.fold_left (fun n f -> n + (Unix.stat f).st_size) 0 names;
         Scratch.account t.scratch d.bytes;
-        d.files <- Some (Array.map CF.open_ names);
+        d.files <- Some (Array.map (CF.open_ ~scratch:true) names);
         d.dicts_arr <- Array.of_list (List.rev d.dicts)
   end
 

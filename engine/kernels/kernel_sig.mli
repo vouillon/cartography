@@ -26,4 +26,61 @@ module type S = sig
       only the low [bits] bits (0 to 64) may be non-zero. The sort is stable: pairs with
       equal keys keep their order. The result is in [keys] and [idx]; [tmp_keys] and
       [tmp_idx], of at least [len] elements, are scratch space. *)
+
+  val min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
+  val delta_min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
+
+  val pack_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    base:int64 ->
+    width:int ->
+    Engine_buffer.int64s ->
+    dst:int ->
+    unit
+
+  val pack_deltas_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    base:int64 ->
+    width:int ->
+    Engine_buffer.int64s ->
+    dst:int ->
+    unit
+
+  val unpack_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    width:int ->
+    base:int64 ->
+    Engine_buffer.int64s ->
+    dst:int ->
+    len:int ->
+    unit
+
+  val pack_bits :
+    Engine_buffer.uint8s -> pos:int -> len:int -> Engine_buffer.int64s -> dst:int -> unit
+
+  val unpack_bits :
+    Engine_buffer.int64s -> pos:int -> Engine_buffer.uint8s -> dst:int -> len:int -> unit
+
+  val count_zero_bytes : Engine_buffer.uint8s -> pos:int -> len:int -> int
+  val checksum_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int
+
+  val key_index_probe :
+    keys:Engine_buffer.int64s ->
+    rows:Engine_buffer.int32s ->
+    dir:Engine_buffer.int32s ->
+    min:int ->
+    max:int ->
+    shift:int ->
+    size:int ->
+    probes:Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    out:Engine_buffer.int32s ->
+    dst:int ->
+    unit
 end

@@ -224,10 +224,12 @@ let permutation_test =
     (QCheck.make gen_sort_case ~print:(fun (bt, keys) ->
          Printf.sprintf "keys=%s\n%s" (String.concat "," (List.map string_of_int keys)) (show_batch bt)))
     (fun (bt, keys) ->
+      let prev = Engine_kernels.Active.current () in
+      Engine_kernels.Active.set Engine_kernels.Active.Ocaml;
       let ocaml = X.Permutation.sort bt.columns keys in
       Engine_kernels.Active.set Engine_kernels.Active.Rust;
       let rust = X.Permutation.sort bt.columns keys in
-      Engine_kernels.Active.set Engine_kernels.Active.Ocaml;
+      Engine_kernels.Active.set prev;
       let expected = X.Permutation.sort_by_comparison bt.columns keys in
       ocaml = expected && rust = expected)
 

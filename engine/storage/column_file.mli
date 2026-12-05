@@ -17,7 +17,9 @@ val version : int
 
 type writer
 
-val create : string -> writer
+val create : ?scratch:bool -> string -> writer
+(** When [~scratch:true] (for ephemeral spills), skips compression trials, zone maps, and
+    checksums. *)
 
 val add : writer -> 'a Column.t -> unit
 (** Appends the page of a row group. *)
@@ -32,7 +34,7 @@ val abort : writer -> unit
 
 type t
 
-val open_ : string -> t
+val open_ : ?scratch:bool -> string -> t
 (** @raise Storage_error.Error if the file is missing, truncated or malformed. *)
 
 val row_groups : t -> int

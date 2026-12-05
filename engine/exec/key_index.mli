@@ -17,6 +17,17 @@ val build : ?unique:bool -> int Column.t -> t
 val find : t -> int -> int
 (** The row holding the key, or [-1]. *)
 
+val find_batch :
+  t ->
+  Engine_buffer.int64s ->
+  pos:int ->
+  len:int ->
+  out:Engine_buffer.int32s ->
+  dst:int ->
+  unit
+(** Batch lookup of [probes.{pos .. pos + len - 1}], writing the matched row index (or
+    [-1l]) into [out.{dst .. dst + len - 1}]. *)
+
 val length : t -> int
 val bytes : t -> int
 

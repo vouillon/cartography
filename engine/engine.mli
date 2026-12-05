@@ -323,6 +323,12 @@ module Slice : sig
   (** @raise Invalid_argument on a null. *)
 
   val get_opt : 'a t -> int -> 'a option
+
+  val get_int_array : int list t -> int -> int array
+  (** Reads an [int list] row directly into an [int array] without an intermediate list. *)
+
+  val get_int_array_opt : int list t -> int -> int array option
+  val list_length : 'a list t -> int -> int
   val to_list : 'a t -> 'a list
 end
 
@@ -331,6 +337,7 @@ module Builder : sig
   type 'a t = 'a Engine_core.Column.Builder.t
 
   val add : 'a t -> 'a -> unit
+  val add_int_array : int list t -> int array -> unit
   val add_null : 'a t -> unit
 end
 
@@ -358,6 +365,9 @@ module Record : sig
 
   val set_opt : t -> 'a E.t -> 'a option -> unit
   (** [None] is null. *)
+
+  val set_int_array : t -> int list E.t -> int array -> unit
+  (** Sets an [int list] output directly from an [int array], avoiding intermediate lists. *)
 end
 
 (** Aggregates, for the aggregate list of {!Q.group_by}.
@@ -639,6 +649,12 @@ module Row : sig
       @raise Invalid_argument if it is null. *)
 
   val get_opt : t -> 'a E.t -> 'a option
+
+  val get_int_array : t -> int list E.t -> int array
+  (** Reads an [int list] column directly into an [int array] without an intermediate list. *)
+
+  val get_int_array_opt : t -> int list E.t -> int array option
+  val list_length : t -> 'a list E.t -> int
   val values : t -> Value.t list
 end
 

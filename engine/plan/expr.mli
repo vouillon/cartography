@@ -87,7 +87,7 @@ and record_out = {
   slots : slot array;
 }
 
-and slot = Unset | Set : 'a Type.t * 'a -> slot
+and slot = Unset | Set : 'a Type.t * 'a -> slot | Set_int_array of int array
 
 (** Window functions: computed for each row from the rows of its partition, in the
     window's order (see [Q.window]). *)
@@ -140,3 +140,6 @@ val record_set : record_out -> 'a t -> 'a option -> unit
 (** Sets a field, given by a descriptor of the output declaration or by [col ~ty "name"];
     [None] makes it null.
     @raise Error.Error if it is not an output or its type differs. *)
+
+val record_set_int_array : record_out -> int list t -> int array -> unit
+(** Sets an [int list] field directly from an [int array], avoiding intermediate lists. *)

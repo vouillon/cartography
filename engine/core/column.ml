@@ -30,6 +30,25 @@ let rec get : type a. a t -> int -> a =
       and hi = Int64.to_int (A.get offsets (i + 1)) in
       List.init (hi - lo) (fun k -> get values (lo + k))
 
+let get_int_array (c : int list t) i =
+  let (Lists { offsets; values }) = c.data in
+  let (Ints b) = values.data in
+  let lo = Int64.to_int (A.get offsets i)
+  and hi = Int64.to_int (A.get offsets (i + 1)) in
+  let len = hi - lo in
+  if len = 0 then [||]
+  else begin
+    let out = Array.make len 0 in
+    for k = 0 to len - 1 do
+      Array.unsafe_set out k (Int64.to_int (A.unsafe_get b (lo + k)))
+    done;
+    out
+  end
+
+let list_length (c : 'a list t) i =
+  let (Lists { offsets; _ }) = c.data in
+  Int64.to_int (Int64.sub (A.get offsets (i + 1)) (A.get offsets i))
+
 let get_opt c i = if is_null c i then None else Some (get c i)
 let value c i = if is_null c i then Value.Null else Value.of_typed c.ty (get c i)
 
@@ -124,6 +143,11 @@ let of_codes ?validity dict codes =
   done;
   { ty = Type.String; length = n; data = Strings { codes; dict }; validity }
 
+let of_codes_unchecked ?validity dict codes =
+  let n = B.length codes in
+  check_validity "of_codes" n validity;
+  { ty = Type.String; length = n; data = Strings { codes; dict }; validity }
+
 let of_offsets ?validity offsets values =
   let n = B.length offsets - 1 in
   if n < 0 then invalid_arg "Column.of_offsets: no offsets";
@@ -135,6 +159,12 @@ let of_offsets ?validity offsets values =
   done;
   if A.get offsets 0 < 0L || Int64.to_int (A.get offsets n) > values.length then
     invalid_arg "Column.of_offsets: offsets out of the elements";
+  { ty = Type.List values.ty; length = n; data = Lists { offsets; values }; validity }
+
+let of_offsets_unchecked ?validity offsets values =
+  let n = B.length offsets - 1 in
+  if n < 0 then invalid_arg "Column.of_offsets: no offsets";
+  check_validity "of_offsets" n validity;
   { ty = Type.List values.ty; length = n; data = Lists { offsets; values }; validity }
 
 (* ---- Builders ---- *)
@@ -228,6 +258,25 @@ module Builder = struct
         List.iter (add s.values) v;
         s.offsets <- grow B.int64 s.offsets (n + 2);
         A.set s.offsets (n + 1) (Int64.of_int s.values.length));
+    b.length <- n + 1
+
+  let add_int_array (b : int list t) (arr : int array) =
+    reserve b ~valid:true;
+    let n = b.length in
+    let (Lists s) = b.store in
+    let (Ints vs) = s.values.store in
+    let m = Array.length arr in
+    let base = s.values.length in
+    if m > 0 then begin
+      vs.buf <- grow B.int64 vs.buf (base + m);
+      let buf = vs.buf in
+      for k = 0 to m - 1 do
+        A.unsafe_set buf (base + k) (Int64.of_int (Array.unsafe_get arr k))
+      done;
+      s.values.length <- base + m
+    end;
+    s.offsets <- grow B.int64 s.offsets (n + 2);
+    A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + m));
     b.length <- n + 1
 
   let add_null (type a) (b : a t) =

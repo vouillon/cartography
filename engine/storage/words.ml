@@ -22,15 +22,25 @@ let push w v =
   let pos = reserve w 1 in
   A.unsafe_set w.buf pos v
 
+external write_fd : Unix.file_descr -> B.int64s -> int -> int = "caml_words_write_fd"
+
 let output oc w =
-  let chunk = 8192 in
-  let bytes = Bytes.create (8 * chunk) in
-  let pos = ref 0 in
-  while !pos < w.len do
-    let n = min chunk (w.len - !pos) in
-    for k = 0 to n - 1 do
-      Bytes.set_int64_le bytes (8 * k) (A.unsafe_get w.buf (!pos + k))
-    done;
-    Out_channel.output oc bytes 0 (8 * n);
-    pos := !pos + n
-  done
+  if w.len = 0 then ()
+  else if w.len > 256 && not Sys.big_endian then begin
+    Out_channel.flush oc;
+    let rc = write_fd (Unix.descr_of_out_channel oc) w.buf w.len in
+    if rc < 0 then failwith (Printf.sprintf "Words.output: write error (%d)" (-rc))
+  end
+  else begin
+    let chunk = 8192 in
+    let bytes = Bytes.create (8 * min chunk w.len) in
+    let pos = ref 0 in
+    while !pos < w.len do
+      let n = min chunk (w.len - !pos) in
+      for k = 0 to n - 1 do
+        Bytes.set_int64_le bytes (8 * k) (A.unsafe_get w.buf (!pos + k))
+      done;
+      Out_channel.output oc bytes 0 (8 * n);
+      pos := !pos + n
+    done
+  end

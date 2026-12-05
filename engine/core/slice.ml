@@ -23,4 +23,18 @@ let get_opt s k = Column.get_opt s.column (physical s k)
 let get s k =
   match get_opt s k with Some v -> v | None -> invalid_arg "Slice.get: null value"
 
+let get_int_array_opt (s : int list t) k =
+  let i = physical s k in
+  if Column.is_null s.column i then None else Some (Column.get_int_array s.column i)
+
+let get_int_array (s : int list t) k =
+  let i = physical s k in
+  if Column.is_null s.column i then invalid_arg "Slice.get_int_array: null value"
+  else Column.get_int_array s.column i
+
+let list_length (s : 'a list t) k =
+  let i = physical s k in
+  if Column.is_null s.column i then invalid_arg "Slice.list_length: null value"
+  else Column.list_length s.column i
+
 let to_list s = List.init (length s) (get s)

@@ -63,8 +63,8 @@ let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons ~l
       Record.set o Label.text text;
       Record.set o Label.osm_type osm_type;
       Record.set o Label.osm_id osm_id;
-      Record.set o Label.lons (Array.to_list lons);
-      Record.set o Label.lats (Array.to_list lats);
+      Record.set_int_array o Label.lons lons;
+      Record.set_int_array o Label.lats lats;
       Record.set o Label.hilbert (hilbert_of lons lats))
 
 let finish q =
@@ -365,11 +365,11 @@ let chains ways places =
         Array.sort (fun i j -> compare (Slice.get seqs i) (Slice.get seqs j)) order;
         let members =
           Array.to_list order
-          |> List.map (fun i -> (Array.of_list (Slice.get lons i), Array.of_list (Slice.get lats i), Slice.get revs i))
+          |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
         in
         let xs, ys = Line_merge.concat members in
-        Record.set o Concat.lons (Array.to_list xs);
-        Record.set o Concat.lats (Array.to_list ys))
+        Record.set_int_array o Concat.lons xs;
+        Record.set_int_array o Concat.lats ys)
   in
   let cls = col ~ty:Type.int "label_cls" and text = col ~ty:Type.string "label_text" in
   Q.scan ways
@@ -379,7 +379,7 @@ let chains ways places =
   |> Q.with_column "member_reversed" (E.coalesce L.reversed (E.bool false))
   |> Q.group_by [ chain ] [ concat_udf; Agg.first Way.cls |> as_ "label_cls"; Agg.first Way.text |> as_ "label_text" ]
   |> Q.flat_map "chain_label" Label.def [ chain; cls; text; Concat.lons; Concat.lats ] (fun r out ->
-      let lons = Array.of_list (Row.get r Concat.lons) and lats = Array.of_list (Row.get r Concat.lats) in
+      let lons = Row.get_int_array r Concat.lons and lats = Row.get_int_array r Concat.lats in
       let cls = Row.get r cls in
       let c = Label_style.classes.(cls) in
       let len_m = length lons (Array.map proj_y lats) *. unit_m in
@@ -558,11 +558,11 @@ let build db labels ~index (tr : Tiers.tier) =
            List.iter
              (fun (xs, ys) ->
                Rows.add out (fun o ->
-                   Record.set o Tier_label.lons (Array.to_list xs);
-                   Record.set o Tier_label.lats (Array.to_list ys);
+                   Record.set_int_array o Tier_label.lons xs;
+                   Record.set_int_array o Tier_label.lats ys;
                    Record.set o Tier_label.hilbert (hilbert_of xs ys)))
-             (tier_pieces tr ~cls:(Row.get r Label.cls) ~text:(Row.get r Label.text) (Array.of_list (Row.get r Label.lons))
-                (Array.of_list (Row.get r Label.lats))))
+             (tier_pieces tr ~cls:(Row.get r Label.cls) ~text:(Row.get r Label.text) (Row.get_int_array r Label.lons)
+                (Row.get_int_array r Label.lats)))
     |> Q.select
          [
            Label.cls; Label.priority; Label.min_zoom; Label.max_zoom; Label.text; Label.osm_type; Label.osm_id;

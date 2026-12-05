@@ -114,6 +114,9 @@ module Slice = struct
   let is_null = D.Slice.is_null
   let get = D.Slice.get
   let get_opt = D.Slice.get_opt
+  let get_int_array = D.Slice.get_int_array
+  let get_int_array_opt = D.Slice.get_int_array_opt
+  let list_length = D.Slice.list_length
   let to_list = D.Slice.to_list
 end
 
@@ -121,6 +124,7 @@ module Builder = struct
   type 'a t = 'a D.Column.Builder.t
 
   let add = D.Column.Builder.add
+  let add_int_array = D.Column.Builder.add_int_array
   let add_null = D.Column.Builder.add_null
 end
 
@@ -167,6 +171,7 @@ module Record = struct
 
   let set r e v = P.Expr.record_set r e (Some v)
   let set_opt r e v = P.Expr.record_set r e v
+  let set_int_array r e arr = P.Expr.record_set_int_array r e arr
 end
 
 module Agg = struct
@@ -347,6 +352,25 @@ module Row = struct
     | Some v -> v
     | None -> invalid_arg ("Row.get: null value for " ^ P.Expr.describe e)
 
+  let get_int_array_opt r (e : int list E.t) =
+    let context = "Row.get_int_array" in
+    let i = P.Schema.resolve ~context r.batch.schema e in
+    let c = cast_column ~context D.Type.(List Int) r.batch.batch.columns.(i) in
+    if D.Column.is_null c r.row then None else Some (D.Column.get_int_array c r.row)
+
+  let get_int_array r e =
+    match get_int_array_opt r e with
+    | Some v -> v
+    | None -> invalid_arg ("Row.get_int_array: null value for " ^ P.Expr.describe e)
+
+  let list_length (type a) r (e : a list E.t) =
+    let context = "Row.list_length" in
+    let ty = static_type ~context e in
+    let i = P.Schema.resolve ~context r.batch.schema e in
+    let c = cast_column ~context ty r.batch.batch.columns.(i) in
+    if D.Column.is_null c r.row then invalid_arg ("Row.list_length: null value for " ^ P.Expr.describe e)
+    else D.Column.list_length c r.row
+
   let values r =
     Array.to_list
       (Array.map (fun (D.Column.Any c) -> D.Column.value c r.row) r.batch.batch.columns)
@@ -414,23 +438,52 @@ module Q = struct
       P.Logical.flat_map ~name:"unnest" ?ordinal ~origin:(P.Table.def_id def)
         ~outputs:(P.Table.declared def) (P.Exprs.of_list lists)
         (fun _ (b : D.Batch.t) ->
-          (* Per input row: each list as an array of slots. *)
-          let slots_of (D.Column.Any c) i : P.Expr.slot array =
-            match D.Column.ty c with
-            | D.Type.List elt -> (
-                match D.Column.get_opt c i with
-                | None -> [||]
-                | Some l -> Array.of_list (List.map (fun v -> P.Expr.Set (elt, v)) l))
-            | _ -> assert false
+          let ncols = Array.length b.columns in
+          let cols =
+            Array.map
+              (fun (D.Column.Any c) ->
+                match D.Column.data c with
+                | D.Column.Lists { offsets; values } ->
+                    let val_opt = D.Column.validity c in
+                    let elt = D.Column.ty values in
+                    let set_elt (r : P.Expr.record_out) j idx =
+                      Array.unsafe_set r.slots j
+                        (P.Expr.Set (elt, D.Column.get values idx))
+                    in
+                    (offsets, val_opt, set_elt)
+                | _ -> assert false)
+              b.columns
           in
+          let los = Array.make ncols 0 and lens = Array.make ncols 0 in
           fun row emit ->
-            let values = Array.map (fun c -> slots_of c row) b.columns in
-            let n = Array.fold_left (fun n a -> max n (Array.length a)) 0 values in
-            for k = 0 to n - 1 do
+            let n = ref 0 in
+            for j = 0 to ncols - 1 do
+              let offsets, val_opt, _ = Array.unsafe_get cols j in
+              let is_null =
+                match val_opt with
+                | None -> false
+                | Some v -> Bigarray.Array1.unsafe_get v row = 0
+              in
+              if is_null then begin
+                Array.unsafe_set los j 0;
+                Array.unsafe_set lens j 0
+              end
+              else begin
+                let lo = Int64.to_int (Bigarray.Array1.unsafe_get offsets row) in
+                let hi = Int64.to_int (Bigarray.Array1.unsafe_get offsets (row + 1)) in
+                let len = hi - lo in
+                Array.unsafe_set los j lo;
+                Array.unsafe_set lens j len;
+                if len > !n then n := len
+              end
+            done;
+            for k = 0 to !n - 1 do
               emit (fun (r : P.Expr.record_out) ->
-                  Array.iteri
-                    (fun j a -> if k < Array.length a then r.slots.(j) <- a.(k))
-                    values)
+                  for j = 0 to ncols - 1 do
+                    if k < Array.unsafe_get lens j then
+                      let _, _, set_elt = Array.unsafe_get cols j in
+                      set_elt r j (Array.unsafe_get los j + k)
+                  done)
             done)
         q
     in

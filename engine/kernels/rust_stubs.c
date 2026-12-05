@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <caml/mlvalues.h>
+#include <caml/alloc.h>
 #include <caml/bigarray.h>
 #include <caml/memory.h>
 #include <caml/threads.h>
@@ -16,6 +17,24 @@ extern int64_t osmk_sum_i32(const int32_t *src, uintptr_t len);
 extern void osmk_delta_decode_i64(int64_t *buf, uintptr_t len);
 extern void osmk_radix_sort(uint64_t *keys, uint32_t *idx, uint64_t *tmp_keys,
                             uint32_t *tmp_idx, uintptr_t len, uintptr_t bits);
+extern void osmk_min_max_i64(const int64_t *ptr, uintptr_t len, int64_t *out_min,
+                             int64_t *out_max);
+extern void osmk_delta_min_max_i64(const int64_t *ptr, uintptr_t len, int64_t *out_min,
+                                   int64_t *out_max);
+extern void osmk_pack_i64(const int64_t *src, uintptr_t len, int64_t base,
+                          uintptr_t width, uint64_t *dst);
+extern void osmk_pack_deltas_i64(const int64_t *src, uintptr_t len, int64_t base,
+                                 uintptr_t width, uint64_t *dst);
+extern void osmk_unpack_i64(const uint64_t *words, uintptr_t width, int64_t base,
+                            int64_t *out, uintptr_t len);
+extern void osmk_pack_bits(const uint8_t *bytes, uintptr_t len, uint64_t *words);
+extern void osmk_unpack_bits(const uint64_t *words, uint8_t *bytes, uintptr_t len);
+extern uintptr_t osmk_count_zero_bytes(const uint8_t *bytes, uintptr_t len);
+extern int64_t osmk_checksum_i64(const uint64_t *words, uintptr_t len);
+extern void osmk_key_index_probe(const int64_t *keys, const int32_t *rows,
+                                 const int32_t *dir, int64_t min, int64_t max,
+                                 uintptr_t shift, uintptr_t size,
+                                 const int64_t *probes, uintptr_t len, int32_t *out);
 
 /* An empty Bigarray may have a NULL data pointer, and NULL + pos is undefined
    in C, so the empty range never computes an address. */
@@ -75,4 +94,158 @@ value caml_osmk_radix_sort_byte(value *argv, int argn)
 {
   (void)argn;
   return caml_osmk_radix_sort(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+}
+
+value caml_osmk_min_max_int64(value ba, value pos, value len)
+{
+  CAMLparam1(ba);
+  CAMLlocal3(res, vmin, vmax);
+  int64_t mn = 0, mx = 0;
+  osmk_min_max_i64((const int64_t *)Caml_ba_data_val(ba) + Long_val(pos), Long_val(len),
+                   &mn, &mx);
+  vmin = caml_copy_int64(mn);
+  vmax = caml_copy_int64(mx);
+  res = caml_alloc_tuple(2);
+  Store_field(res, 0, vmin);
+  Store_field(res, 1, vmax);
+  CAMLreturn(res);
+}
+
+value caml_osmk_delta_min_max_int64(value ba, value pos, value len)
+{
+  CAMLparam1(ba);
+  CAMLlocal3(res, vmin, vmax);
+  int64_t mn = 0, mx = 0;
+  osmk_delta_min_max_i64((const int64_t *)Caml_ba_data_val(ba) + Long_val(pos),
+                         Long_val(len), &mn, &mx);
+  vmin = caml_copy_int64(mn);
+  vmax = caml_copy_int64(mx);
+  res = caml_alloc_tuple(2);
+  Store_field(res, 0, vmin);
+  Store_field(res, 1, vmax);
+  CAMLreturn(res);
+}
+
+value caml_osmk_pack_int64(value src, intnat pos, intnat len, int64_t base,
+                           intnat width, value words, intnat dst)
+{
+  if (len > 0 && width > 0)
+    osmk_pack_i64((const int64_t *)Caml_ba_data_val(src) + pos, len, base, width,
+                  (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_int64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_int64(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                              Int64_val(argv[3]), Long_val(argv[4]), argv[5],
+                              Long_val(argv[6]));
+}
+
+value caml_osmk_pack_deltas_int64(value src, intnat pos, intnat len, int64_t base,
+                                  intnat width, value words, intnat dst)
+{
+  if (len > 1 && width > 0)
+    osmk_pack_deltas_i64((const int64_t *)Caml_ba_data_val(src) + pos, len, base, width,
+                         (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_deltas_int64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_deltas_int64(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                     Int64_val(argv[3]), Long_val(argv[4]), argv[5],
+                                     Long_val(argv[6]));
+}
+
+value caml_osmk_unpack_int64(value words, intnat pos, intnat width, int64_t base,
+                             value out, intnat dst, intnat len)
+{
+  if (len > 0) {
+    const uint64_t *w = (width == 0) ? NULL : (const uint64_t *)Caml_ba_data_val(words) + pos;
+    osmk_unpack_i64(w, width, base, (int64_t *)Caml_ba_data_val(out) + dst, len);
+  }
+  return Val_unit;
+}
+
+value caml_osmk_unpack_int64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_unpack_int64(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                Int64_val(argv[3]), argv[4], Long_val(argv[5]),
+                                Long_val(argv[6]));
+}
+
+value caml_osmk_pack_bits(value bytes, intnat pos, intnat len, value words, intnat dst)
+{
+  if (len > 0)
+    osmk_pack_bits((const uint8_t *)Caml_ba_data_val(bytes) + pos, len,
+                   (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_bits_byte(value bytes, value pos, value len, value words, value dst)
+{
+  return caml_osmk_pack_bits(bytes, Long_val(pos), Long_val(len), words, Long_val(dst));
+}
+
+value caml_osmk_unpack_bits(value words, intnat pos, value bytes, intnat dst, intnat len)
+{
+  if (len > 0)
+    osmk_unpack_bits((const uint64_t *)Caml_ba_data_val(words) + pos,
+                     (uint8_t *)Caml_ba_data_val(bytes) + dst, len);
+  return Val_unit;
+}
+
+value caml_osmk_unpack_bits_byte(value words, value pos, value bytes, value dst, value len)
+{
+  return caml_osmk_unpack_bits(words, Long_val(pos), bytes, Long_val(dst), Long_val(len));
+}
+
+intnat caml_osmk_count_zero_bytes(value bytes, intnat pos, intnat len)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_count_zero_bytes((const uint8_t *)Caml_ba_data_val(bytes) + pos, len);
+}
+
+value caml_osmk_count_zero_bytes_byte(value bytes, value pos, value len)
+{
+  return Val_long(caml_osmk_count_zero_bytes(bytes, Long_val(pos), Long_val(len)));
+}
+
+intnat caml_osmk_checksum_int64(value words, intnat pos, intnat len)
+{
+  if (len == 0) return (intnat)osmk_checksum_i64(NULL, 0);
+  return (intnat)osmk_checksum_i64((const uint64_t *)Caml_ba_data_val(words) + pos, len);
+}
+
+value caml_osmk_checksum_int64_byte(value words, value pos, value len)
+{
+  return Val_long(caml_osmk_checksum_int64(words, Long_val(pos), Long_val(len)));
+}
+
+value caml_osmk_key_index_probe(value keys, value rows, value dir, intnat min_k,
+                                intnat max_k, intnat shift, intnat size, value probes,
+                                intnat pos, intnat len, value out, intnat dst)
+{
+  if (len > 0) {
+    const int64_t *k = (size == 0) ? NULL : (const int64_t *)Caml_ba_data_val(keys);
+    const int32_t *r = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(rows);
+    const int32_t *d = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(dir);
+    osmk_key_index_probe(k, r, d, min_k, max_k, shift, size,
+                         (const int64_t *)Caml_ba_data_val(probes) + pos, len,
+                         (int32_t *)Caml_ba_data_val(out) + dst);
+  }
+  return Val_unit;
+}
+
+value caml_osmk_key_index_probe_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_key_index_probe(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                   Long_val(argv[4]), Long_val(argv[5]),
+                                   Long_val(argv[6]), argv[7], Long_val(argv[8]),
+                                   Long_val(argv[9]), argv[10], Long_val(argv[11]));
 }

@@ -126,4 +126,8 @@ let find t key =
       else -1
     end
 
+let find_batch t probes ~pos ~len ~out ~dst =
+  Engine_kernels.Active.key_index_probe ~keys:t.keys ~rows:t.rows ~dir:t.dir ~min:t.min
+    ~max:t.max ~shift:t.shift ~size:t.size ~probes ~pos ~len ~out ~dst
+
 let build ?unique c = build_chunks ?unique [| c |]

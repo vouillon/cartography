@@ -23,13 +23,14 @@ type entry = {
 type writer = {
   oc : Out_channel.t;
   scratch : Words.t;
+  fast : bool;
   mutable written : int;  (** Words. *)
   mutable entries : entry list;  (** In reverse. *)
 }
 
-let create path =
+let create ?(scratch = false) path =
   let oc = Out_channel.open_bin path in
-  let w = { oc; scratch = Words.create (); written = 0; entries = [] } in
+  let w = { oc; scratch = Words.create (); fast = scratch; written = 0; entries = [] } in
   Words.push w.scratch magic;
   Words.push w.scratch (Int64.of_int version);
   Words.output oc w.scratch;
@@ -38,12 +39,14 @@ let create path =
 
 let add w c =
   Words.clear w.scratch;
-  Page.encode w.scratch c;
+  Page.encode ~fast:w.fast w.scratch c;
   let n = Words.length w.scratch in
   let nulls =
-    match Column.validity c with
-    | None -> 0
-    | Some v -> Codec.count_zero_bytes v ~pos:0 ~len:(Column.length c)
+    if w.fast then 0
+    else
+      match Column.validity c with
+      | None -> 0
+      | Some v -> Codec.count_zero_bytes v ~pos:0 ~len:(Column.length c)
   in
   let entry =
     {
@@ -51,8 +54,8 @@ let add w c =
       words = n;
       rows = Column.length c;
       nulls;
-      zone = Page.zone c;
-      checksum = Codec.checksum (Words.buffer w.scratch) ~pos:0 ~len:n;
+      zone = (if w.fast then None else Page.zone c);
+      checksum = (if w.fast then 0 else Codec.checksum (Words.buffer w.scratch) ~pos:0 ~len:n);
     }
   in
   Words.output w.oc w.scratch;
@@ -87,7 +90,7 @@ let abort w = Out_channel.close_noerr w.oc
 
 (* ---- Reading ---- *)
 
-type t = { path : string; words : B.int64s; entries : entry array }
+type t = { path : string; words : B.int64s; entries : entry array; verify : bool }
 
 let map path =
   if Sys.big_endian then fail "%s: column files are little-endian" path;
@@ -105,7 +108,7 @@ let map path =
       Bigarray.array1_of_genarray
         (Unix.map_file fd Bigarray.int64 Bigarray.c_layout false [| size / 8 |]))
 
-let open_ path =
+let open_ ?(scratch = false) path =
   let words = map path in
   let n = A.dim words in
   let get i = A.get words i in
@@ -141,7 +144,7 @@ let open_ path =
         let zone = if e 4 = 0L then None else Some (e 5, e 6) in
         { offset; words; rows; nulls; zone; checksum = Int64.to_int (e 7) })
   in
-  { path; words; entries }
+  { path; words; entries; verify = not scratch }
 
 let row_groups t = Array.length t.entries
 
@@ -157,7 +160,7 @@ let zone t i = (entry t i).zone
 
 let read t ty ~dict i =
   let e = entry t i in
-  if Codec.checksum t.words ~pos:e.offset ~len:e.words <> e.checksum then
+  if t.verify && Codec.checksum t.words ~pos:e.offset ~len:e.words <> e.checksum then
     fail "%s: row group %d: checksum mismatch (corrupted data)" t.path i;
   try Page.decode ty ~dict t.words ~pos:e.offset ~len:e.words ~rows:e.rows
   with Storage_error.Error msg -> fail "%s: row group %d: %s" t.path i msg
