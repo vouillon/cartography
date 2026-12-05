@@ -34,6 +34,14 @@ val name : int -> string
 val classify : geometry -> tags -> int
 (** The class id of a feature, or [-1] when it has none. *)
 
+val compile_classifier :
+  geometry ->
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int
+(** Zero-allocation {!classify} over dictionary-coded tag slices. *)
+
 val has_fill : int -> bool
 (** The class has a [Fill] layer (its polygons are triangulated). *)
 

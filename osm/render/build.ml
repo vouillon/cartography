@@ -24,10 +24,23 @@ let style_class geometry keys values =
     (fun keys values -> Style.classify geometry (Rules.zip keys values))
     keys values
 
+module Style_out = struct
+  let def = Table.define "style_out"
+  let style_class = Table.int def "style_class"
+end
+
+let classify_query geometry ~keys ~values q =
+  q
+  |> Q.flat_map_batch ~at_most_one:true "classify" Style_out.def [ keys; values ] (fun b ->
+         let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
+         let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
+         let classify = Style.compile_classifier geometry ~keys:kc ~values:vc in
+         fun row out ->
+           let c = classify row in
+           if c >= 0 then Rows.add out (fun o -> Record.set o Style_out.style_class c))
+
 let classified table geometry ~keys ~values =
-  Q.scan table
-  |> Q.with_column "style_class" (style_class geometry keys values)
-  |> Q.filter E.(col "style_class" >= int 0)
+  Q.scan table |> classify_query geometry ~keys ~values
 
 let classified_polygons t = classified t.polygons Area ~keys:P.tag_keys ~values:P.tag_values
 let classified_lines t = classified t.lines Line ~keys:L.tag_keys ~values:L.tag_values
@@ -196,8 +209,7 @@ let fills t ~frame =
   (* The sea pieces (geometry/sea) have the columns of the polygons. *)
   Q.union [ Q.scan t.polygons; Q.scan t.sea |> Q.bind P.def ]
   |> Q.bind P.def
-  |> Q.with_column "style_class" (style_class Area P.tag_keys P.tag_values)
-  |> Q.filter E.(col "style_class" >= int 0)
+  |> classify_query Area ~keys:P.tag_keys ~values:P.tag_values
   |> Q.filter (class_has Style.has_fill)
   |> Q.order_by [ col "style_class"; P.hilbert; P.osm_type; P.osm_id ]
   |> Q.select
@@ -214,7 +226,7 @@ let fills t ~frame =
 (* ---- Strokes ---- *)
 
 let strokes t ~frame =
-  let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) in
+  let one_part lons = E.func1 "one_part" Type.int Type.(list int) (fun n -> [ 0; n ]) (E.list_length lons) in
   let lines q ~lons ~lats ~hilbert =
     q
     |> Q.select

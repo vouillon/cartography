@@ -58,6 +58,14 @@ val text : cls:int -> Style.tags -> string option
     empty or not valid UTF-8. Leading and trailing blanks removed; [;]-separated refs
     keep their first value. *)
 
+val compile_text :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  cls:int ->
+  int ->
+  string option
+(** Zero-allocation {!text} over dictionary-coded tag slices. *)
+
 val place_priority : cls:int -> Style.tags -> int
 (** The base of the class plus a population term (and a capital bonus). *)
 

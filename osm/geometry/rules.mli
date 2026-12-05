@@ -121,6 +121,14 @@ val any_significant : string list E.t -> bool E.t
 val way_kind_expr : string list E.t -> string list E.t -> bool E.t -> string E.t
 (** [way_kind_expr keys values closed]: {!way_kind_name}. *)
 
+val compile_way_kind :
+  keys:Slice.String_list_codes.codes ->
+  values:Slice.String_list_codes.codes ->
+  int ->
+  closed:bool ->
+  string
+(** Zero-allocation {!way_kind_name} over dictionary-coded tag slices. *)
+
 val has_independent_tags_expr :
   string list E.t -> string list E.t -> string list E.t -> string list E.t -> bool E.t
 (** [has_independent_tags_expr way_keys way_values relation_keys relation_values]. *)

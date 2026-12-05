@@ -272,6 +272,40 @@ let rev_in_place a =
     Array.unsafe_set a j tmp
   done
 
+let compile_state ~keys:kc ~values:vc =
+  let module C = Slice.String_list_codes in
+  let k_layer = C.find_code kc "layer" in
+  let k_bridge = C.find_code kc "bridge" in
+  let k_tunnel = C.find_code kc "tunnel" in
+  let v_no = C.find_code vc "no" in
+  let assoc_code k0 v0 len kcode =
+    if kcode < 0 then -1
+    else
+      let rec go j =
+        if j = len then -1
+        else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
+        else go (j + 1)
+      in
+      go 0
+  in
+  fun row ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let len = k1 - k0 in
+    let lv = assoc_code k0 v0 len k_layer in
+    let layer =
+      if lv < 0 then 0
+      else
+        match int_of_string_opt (C.get_string vc lv) with
+        | Some l -> max (-100) (min 100 l)
+        | None -> 0
+    in
+    let bv = assoc_code k0 v0 len k_bridge in
+    let bridge = bv >= 0 && bv <> v_no in
+    let tv = assoc_code k0 v0 len k_tunnel in
+    let tunnel = tv >= 0 && tv <> v_no in
+    ((layer + 100) * 4) + (2 * Bool.to_int bridge) + Bool.to_int tunnel
+
 let classified ?(directed = true) (t : Build.tables) =
   let source (module M : F.LINES) table =
     Q.scan table
@@ -279,20 +313,22 @@ let classified ?(directed = true) (t : Build.tables) =
          [ M.osm_id; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
          (fun b ->
            let osm_id_c = Batch.column b M.osm_id in
-           let keys_c = Batch.column b M.tag_keys in
-           let vals_c = Batch.column b M.tag_values in
+           let kc = Slice.String_list_codes.of_slice (Batch.column b M.tag_keys) in
+           let vc = Slice.String_list_codes.of_slice (Batch.column b M.tag_values) in
            let lons_c = Batch.column b M.lons in
            let lats_c = Batch.column b M.lats in
            let first_c = Batch.column b M.first_node in
            let last_c = Batch.column b M.last_node in
            let complete_c = Batch.column b M.complete in
+           let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+           let lay = Layering.compile ~keys:kc ~values:vc in
+           let state_row = compile_state ~keys:kc ~values:vc in
            fun row out ->
-             let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
-             let c = Style.classify Line tags in
+             let c = classify row in
              if c >= 0 then begin
-               let b = if directed then Layering.bucket c tags else Layering.level c tags in
-               let st = state tags in
-               let back = Layering.oneway c tags < 0 in
+               let b = if directed then lay.bucket_row c row else lay.level_row c row in
+               let st = state_row row in
+               let back = lay.oneway_row c row < 0 in
                let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
                if back then begin
                  rev_in_place lons;

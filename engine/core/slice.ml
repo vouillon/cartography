@@ -41,3 +41,44 @@ let int_list_min_max_opt (s : int list t) k =
   Column.int_list_min_max_opt s.column (physical s k)
 
 let to_list s = List.init (length s) (get s)
+
+module String_list_codes = struct
+  type codes = {
+    offsets : Engine_buffer.int64s;
+    codes : Engine_buffer.int32s;
+    dict : Dict.t;
+    validity : Engine_buffer.uint8s option;
+    sel : Engine_buffer.int32s option;
+    pos : int;
+  }
+
+  let of_slice (s : string list t) =
+    let (Column.Lists { offsets; values }) = Column.data s.column in
+    let (Column.Strings { codes; dict }) = Column.data values in
+    let sel = match s.batch with None -> None | Some b -> b.selection in
+    { offsets; codes; dict; validity = Column.validity s.column; sel; pos = s.pos }
+
+  let same_dict a b = a.dict == b.dict
+  let dict_size a = Dict.size a.dict
+  let find_code a s = match Dict.find a.dict s with Some c -> c | None -> -1
+  let get_string a c = Dict.get a.dict c
+
+  let physical a k =
+    match a.sel with
+    | None -> a.pos + k
+    | Some s -> Int32.to_int (Bigarray.Array1.unsafe_get s k)
+
+  let row_start a k =
+    let i = physical a k in
+    match a.validity with
+    | Some v when Bigarray.Array1.unsafe_get v i = 0 -> 0
+    | _ -> Int64.to_int (Bigarray.Array1.unsafe_get a.offsets i)
+
+  let row_end a k =
+    let i = physical a k in
+    match a.validity with
+    | Some v when Bigarray.Array1.unsafe_get v i = 0 -> 0
+    | _ -> Int64.to_int (Bigarray.Array1.unsafe_get a.offsets (i + 1))
+
+  let code a idx = Int32.to_int (Bigarray.Array1.unsafe_get a.codes idx)
+end

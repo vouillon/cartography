@@ -52,6 +52,18 @@ val level : int -> Style.tags -> int
 val bucket : int -> Style.tags -> int
 (** [bucket cls tags]: [level], plus {!oneway_bit} when {!oneway} is not 0. *)
 
+type compiled = {
+  oneway_row : int -> int -> int;
+  level_row : int -> int -> int;
+  bucket_row : int -> int -> int;
+}
+
+val compile :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  compiled
+(** Zero-allocation {!oneway}, {!level}, and {!bucket} over dictionary-coded tag slices. *)
+
 val arrow_zoom : float
 (** The least zoom of the arrows (16). *)
 

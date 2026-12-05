@@ -99,10 +99,12 @@ let clean s =
 
 let first_ref s = match String.split_on_char ';' s with r :: _ -> r | [] -> s
 
+let road_major_idx = index "road_major"
+
 let text ~cls tags =
   let get k = Option.bind (assoc_str k tags) clean in
   let ref_ () = Option.bind (Option.map first_ref (get "ref")) clean in
-  if cls = index "road_major" then
+  if cls = road_major_idx then
     let is_mw =
       match assoc_str "highway" tags with Some ("motorway" | "motorway_link") -> true | _ -> false
     in
@@ -110,6 +112,75 @@ let text ~cls tags =
       match ref_ () with Some r -> Some r | None -> get "name"
     else match get "name" with Some n -> Some n | None -> ref_ ()
   else get "name"
+
+module C = Engine.Slice.String_list_codes
+
+type text_codes = {
+  kc_ref : C.codes;
+  k_size : int;
+  vc_ref : C.codes;
+  v_size : int;
+  k_name : int;
+  k_ref : int;
+  k_highway : int;
+  v_motorway : int;
+  v_motorway_link : int;
+}
+
+let text_cache : text_codes option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
+let assoc_code kc vc k0 v0 len kcode =
+  if kcode < 0 then -1
+  else
+    let rec go j =
+      if j = len then -1
+      else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
+      else go (j + 1)
+    in
+    go 0
+
+let compile_text ~keys:kc ~values:vc =
+  let d =
+    match Domain.DLS.get text_cache with
+    | Some d
+      when C.same_dict d.kc_ref kc && d.k_size = C.dict_size kc
+           && C.same_dict d.vc_ref vc && d.v_size = C.dict_size vc ->
+        d
+    | _ ->
+        let d =
+          {
+            kc_ref = kc;
+            k_size = C.dict_size kc;
+            vc_ref = vc;
+            v_size = C.dict_size vc;
+            k_name = C.find_code kc "name";
+            k_ref = C.find_code kc "ref";
+            k_highway = C.find_code kc "highway";
+            v_motorway = C.find_code vc "motorway";
+            v_motorway_link = C.find_code vc "motorway_link";
+          }
+        in
+        Domain.DLS.set text_cache (Some d);
+        d
+  in
+  fun ~cls row ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let len = k1 - k0 in
+    let get kcode =
+      let v = assoc_code kc vc k0 v0 len kcode in
+      if v < 0 then None else clean (C.get_string vc v)
+    in
+    let ref_ () =
+      match get d.k_ref with None -> None | Some s -> clean (first_ref s)
+    in
+    if cls = road_major_idx then
+      let hv = assoc_code kc vc k0 v0 len d.k_highway in
+      let is_mw = hv >= 0 && (hv = d.v_motorway || hv = d.v_motorway_link) in
+      if is_mw then
+        match ref_ () with Some r -> Some r | None -> get d.k_name
+      else match get d.k_name with Some n -> Some n | None -> ref_ ()
+    else get d.k_name
 
 let is_capital tags = match assoc_str "capital" tags with Some ("yes" | "2") -> true | _ -> false
 

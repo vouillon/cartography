@@ -163,6 +163,121 @@ let way_kind_expr keys values closed =
     [ (strings, keys); (strings, values); (Type.bool, closed) ]
     (fun keys values closed -> way_kind_name (way_kind (zip keys values) ~closed))
 
+module Int_tbl = Hashtbl.Make (Int)
+
+type compiled_area_rule = C_any_but of int array | C_only of int array
+
+type compiled_way_kind_rules = {
+  kc_ref : Slice.String_list_codes.codes;
+  k_size : int;
+  vc_ref : Slice.String_list_codes.codes;
+  v_size : int;
+  k_natural : int;
+  v_coastline : int;
+  k_area : int;
+  v_yes : int;
+  v_1 : int;
+  v_true : int;
+  v_no : int;
+  v_0 : int;
+  v_false : int;
+  rules : compiled_area_rule Int_tbl.t;
+}
+
+let way_kind_cache : compiled_way_kind_rules option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let mem_int (x : int) (a : int array) =
+  let n = Array.length a in
+  let rec go i =
+    if i = n then false
+    else if Array.unsafe_get a i = x then true
+    else go (i + 1)
+  in
+  go 0
+
+let compile_way_kind_rules kc vc =
+  let module C = Slice.String_list_codes in
+  let codes_of l =
+    List.filter_map (fun s -> let c = C.find_code vc s in if c >= 0 then Some c else None) l
+    |> Array.of_list
+  in
+  let rules = Int_tbl.create 64 in
+  List.iter
+    (fun (k, r) ->
+      let kcode = C.find_code kc k in
+      if kcode >= 0 then
+        let cr = match r with Any_but l -> C_any_but (codes_of l) | Only l -> C_only (codes_of l) in
+        Int_tbl.replace rules kcode cr)
+    area_keys;
+  {
+    kc_ref = kc;
+    k_size = C.dict_size kc;
+    vc_ref = vc;
+    v_size = C.dict_size vc;
+    k_natural = C.find_code kc "natural";
+    v_coastline = C.find_code vc "coastline";
+    k_area = C.find_code kc "area";
+    v_yes = C.find_code vc "yes";
+    v_1 = C.find_code vc "1";
+    v_true = C.find_code vc "true";
+    v_no = C.find_code vc "no";
+    v_0 = C.find_code vc "0";
+    v_false = C.find_code vc "false";
+    rules;
+  }
+
+let compile_way_kind ~keys:kc ~values:vc =
+  let module C = Slice.String_list_codes in
+  let r =
+    match Domain.DLS.get way_kind_cache with
+    | Some c
+      when C.same_dict c.kc_ref kc && c.k_size = C.dict_size kc
+           && C.same_dict c.vc_ref vc && c.v_size = C.dict_size vc ->
+        c
+    | _ ->
+        let c = compile_way_kind_rules kc vc in
+        Domain.DLS.set way_kind_cache (Some c);
+        c
+  in
+  fun row ~closed ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let len = k1 - k0 in
+    let rec has_coastline j =
+      if j = len then false
+      else if C.code kc (k0 + j) = r.k_natural && C.code vc (v0 + j) = r.v_coastline then true
+      else has_coastline (j + 1)
+    in
+    if r.k_natural >= 0 && r.v_coastline >= 0 && has_coastline 0 then "coastline"
+    else if not closed then "line"
+    else
+      let rec area_tag j =
+        if j = len then 0
+        else if C.code kc (k0 + j) = r.k_area then
+          let v = C.code vc (v0 + j) in
+          if v = r.v_yes || v = r.v_1 || v = r.v_true then 1
+          else if v = r.v_no || v = r.v_0 || v = r.v_false then -1
+          else 0
+        else area_tag (j + 1)
+      in
+      let explicit = if r.k_area >= 0 then area_tag 0 else 0 in
+      if explicit > 0 then "area"
+      else if explicit < 0 then "line"
+      else
+        let rec any_area j =
+          if j = len then false
+          else
+            let v = C.code vc (v0 + j) in
+            if v <> r.v_no then
+              match Int_tbl.find_opt r.rules (C.code kc (k0 + j)) with
+              | None -> any_area (j + 1)
+              | Some (C_any_but arr) -> if not (mem_int v arr) then true else any_area (j + 1)
+              | Some (C_only arr) -> if mem_int v arr then true else any_area (j + 1)
+            else any_area (j + 1)
+        in
+        if any_area 0 then "area" else "line"
+
 let has_independent_tags_expr way_keys way_values rel_keys rel_values =
   E.func "has_independent_tags" Type.bool
     [ (strings, way_keys); (strings, way_values); (strings, rel_keys); (strings, rel_values) ]

@@ -43,6 +43,134 @@ let level c tags =
 
 let bucket c tags = level c tags + if oneway c tags <> 0 then oneway_bit else 0
 
+module C = Engine.Slice.String_list_codes
+
+type compiled = {
+  oneway_row : int -> int -> int;
+  level_row : int -> int -> int;
+  bucket_row : int -> int -> int;
+}
+
+type cached_codes = {
+  kc_ref : C.codes;
+  k_size : int;
+  vc_ref : C.codes;
+  v_size : int;
+  k_oneway : int;
+  k_junction : int;
+  k_highway : int;
+  k_layer : int;
+  k_bridge : int;
+  v_yes : int;
+  v_true : int;
+  v_1 : int;
+  v_m1 : int;
+  v_reverse : int;
+  v_no : int;
+  v_false : int;
+  v_0 : int;
+  v_reversible : int;
+  v_alternating : int;
+  v_roundabout : int;
+  v_circular : int;
+  v_motorway : int;
+  v_motorway_link : int;
+}
+
+let layering_cache : cached_codes option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
+let assoc_code kc vc k0 v0 len kcode =
+  if kcode < 0 then -1
+  else
+    let rec go j =
+      if j = len then -1
+      else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
+      else go (j + 1)
+    in
+    go 0
+
+let compile ~keys:kc ~values:vc =
+  let d =
+    match Domain.DLS.get layering_cache with
+    | Some d
+      when C.same_dict d.kc_ref kc && d.k_size = C.dict_size kc
+           && C.same_dict d.vc_ref vc && d.v_size = C.dict_size vc ->
+        d
+    | _ ->
+        let d =
+          {
+            kc_ref = kc;
+            k_size = C.dict_size kc;
+            vc_ref = vc;
+            v_size = C.dict_size vc;
+            k_oneway = C.find_code kc "oneway";
+            k_junction = C.find_code kc "junction";
+            k_highway = C.find_code kc "highway";
+            k_layer = C.find_code kc "layer";
+            k_bridge = C.find_code kc "bridge";
+            v_yes = C.find_code vc "yes";
+            v_true = C.find_code vc "true";
+            v_1 = C.find_code vc "1";
+            v_m1 = C.find_code vc "-1";
+            v_reverse = C.find_code vc "reverse";
+            v_no = C.find_code vc "no";
+            v_false = C.find_code vc "false";
+            v_0 = C.find_code vc "0";
+            v_reversible = C.find_code vc "reversible";
+            v_alternating = C.find_code vc "alternating";
+            v_roundabout = C.find_code vc "roundabout";
+            v_circular = C.find_code vc "circular";
+            v_motorway = C.find_code vc "motorway";
+            v_motorway_link = C.find_code vc "motorway_link";
+          }
+        in
+        Domain.DLS.set layering_cache (Some d);
+        d
+  in
+  let oneway_row c row =
+    if not (directed c) then 0
+    else
+      let k0 = C.row_start kc row and k1 = C.row_end kc row in
+      let v0 = C.row_start vc row in
+      let len = k1 - k0 in
+      let ow = assoc_code kc vc k0 v0 len d.k_oneway in
+      if ow >= 0 then
+        if ow = d.v_yes || ow = d.v_true || ow = d.v_1 then 1
+        else if ow = d.v_m1 || ow = d.v_reverse then -1
+        else if ow = d.v_no || ow = d.v_false || ow = d.v_0 || ow = d.v_reversible || ow = d.v_alternating then 0
+        else
+          let jv = assoc_code kc vc k0 v0 len d.k_junction in
+          if jv >= 0 && (jv = d.v_roundabout || jv = d.v_circular) then 1
+          else
+            let hv = assoc_code kc vc k0 v0 len d.k_highway in
+            if hv >= 0 && (hv = d.v_motorway || hv = d.v_motorway_link) then 1 else 0
+      else
+        let jv = assoc_code kc vc k0 v0 len d.k_junction in
+        if jv >= 0 && (jv = d.v_roundabout || jv = d.v_circular) then 1
+        else
+          let hv = assoc_code kc vc k0 v0 len d.k_highway in
+          if hv >= 0 && (hv = d.v_motorway || hv = d.v_motorway_link) then 1 else 0
+  in
+  let level_row c row =
+    if not (layered c) then 0
+    else
+      let k0 = C.row_start kc row and k1 = C.row_end kc row in
+      let v0 = C.row_start vc row in
+      let len = k1 - k0 in
+      let lv = assoc_code kc vc k0 v0 len d.k_layer in
+      let layer = if lv >= 0 then int_of_string_opt (C.get_string vc lv) else None in
+      let l =
+        match layer with
+        | Some l -> l
+        | None ->
+            let bv = assoc_code kc vc k0 v0 len d.k_bridge in
+            if bv >= 0 && bv <> d.v_no then 1 else 0
+      in
+      max 0 (min (levels - 1) l)
+  in
+  let bucket_row c row = level_row c row + if oneway_row c row <> 0 then oneway_bit else 0 in
+  { oneway_row; level_row; bucket_row }
+
 (* The least zooms of the arrows and of the casings of layered classes: below them, a
    tier needs neither the one-way bit nor the levels (see the mli). *)
 let least_zoom f =

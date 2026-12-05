@@ -438,3 +438,22 @@ Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, `--memory
 | **Total (all 4 stages @ 4G)** | 144.4 s / 437.4 s | **114.0 s / 337.7 s** *(load 15.0 s, routing 13.1 s on NVMe)* | **−21% wall / −23% CPU** | **2.25× wall (−56%) / 1.76× CPU** | — |
 
 In the updated `render-chunks` `perf` profile, `caml_string_equal`, `Schema.resolve`, and `caml_hash` all dropped below 0.8%, and `compare_val` dropped from 5.16% of 581.7 B cycles to 2.05% of 460.0 B cycles (**−68% absolute cycles**).
+
+### 12.4 Option A — `Tri_codec` Fast Paths & Zero-Boxing Dictionary-Code Tag Classification
+
+1. **`Tri_codec` scratch reuse & canonical fast paths** (`osm/render/format/tri_codec.ml`):
+   - Added zero-allocation canonical fast paths in `add_feature` for single triangles (`n = 3`) and 2-triangle 4-vertex quads (`n = 6`, covering the majority of OSM buildings).
+   - Skipped redundant second `trace`/`fans` on single-loop polygons (`nl = 1 && !ncomp = 1`), reused encoder/round-trip scratch arrays on `writer`, used insertion sort for `nt <= 16` in `normalise_packed_into`, and copied `w.rt_topo` via `Buffer.add_buffer` instead of encoding twice.
+2. **Zero-boxing dictionary-code tag classification**:
+   - Added `Slice.String_list_codes` (`engine/core/slice.ml{,i}`, `engine/engine.ml{,i}`) exposing direct read-only access to `int32` dictionary codes of `string list` columns.
+   - Added per-domain dictionary-cached compiled matchers: `Rules.compile_way_kind` (`Assemble.ways`), `Style.compile_classifier` (`Build`, `Tiers`, `Line_merge`, `Labels`), `Layering.compile` + `Line_merge.compile_state`, and `Label_style.compile_text`, plus pushing `in_tier` into `Tiers.areas` and replacing list-decoding `one_part`/`no_polygon` with `E.list_length`.
+
+Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, `--memory 4G`, NVMe disk, **100% byte-identical MD5s**):
+
+| Stage | Commit `525df9c` (wall / CPU) | **After Option A (wall / CPU)** | **Delta vs. `525df9c`** | **Total Speed-Up vs. Baseline** | `perf stat` (inst / cycles) |
+| :-- | --: | --: | --: | --: | --: |
+| **`render-chunks` (4G)** | 53.8 s / 167.3 s | **47.7 s / 145.8 s** *(tier 3 chunks: 14.5 s wall / 50.5 s CPU; labels: 11.3 s CPU)* | **−11.4% wall / −12.8% CPU** | **2.37× wall / 1.82× CPU** | 908.4 B / 459.5 B *(−108 B inst)* |
+| **`assemble` (4G)** | 32.1 s / 93.1 s | **33.8 s / 98.6 s** *(instructions −4.8 B; `pool_sweep` 4.05% → 3.08%)* | −0.7% inst | **2.03× wall / 1.76× CPU** | 633.3 B / 337.4 B |
+| **Total (all 4 stages @ 4G)** | 114.0 s / 337.7 s | **109.6 s / 316.9 s** *(load 15.1 s, routing 13.1 s on NVMe)* | **−3.9% wall / −6.2% CPU** | **2.34× wall (−57%) / 1.87× CPU** | — |
+
+In `render-chunks`, `Array.maxson`, `Tri_codec.trace`, `Tri_codec.next`, `Dict.get`, `Column.get`, `Column.add`, and `caml_apply2` all dropped below 0.9%, `caml_uniform_array_make` fell from 2.79% to 2.17%, and `pool_sweep` fell from 3.83% to 3.00%.

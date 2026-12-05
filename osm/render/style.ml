@@ -14,6 +14,14 @@ type style_class = {
 
 (* ---- Tag predicates ---- *)
 
+type pred =
+  | Is of string * string list
+  | Has of string
+  | Any of pred list
+  | All of pred list
+  | Not of pred
+  | Int_tag of string * int * int
+
 let rec assoc_str (key : string) = function
   | [] -> None
   | (k, v) :: rest -> if String.equal k key then Some v else assoc_str key rest
@@ -22,18 +30,24 @@ let rec mem_str (v : string) = function
   | [] -> false
   | x :: rest -> String.equal x v || mem_str v rest
 
-let is key values tags =
-  match assoc_str key tags with Some v -> mem_str v values | None -> false
+let rec eval_pred p tags =
+  match p with
+  | Is (key, values) -> (match assoc_str key tags with Some v -> mem_str v values | None -> false)
+  | Has key -> (match assoc_str key tags with Some v -> not (String.equal v "no") | None -> false)
+  | Any ps -> List.exists (fun p -> eval_pred p tags) ps
+  | All ps -> List.for_all (fun p -> eval_pred p tags) ps
+  | Not p -> not (eval_pred p tags)
+  | Int_tag (key, low, high) -> (
+      match Option.bind (assoc_str key tags) int_of_string_opt with
+      | Some n -> low <= n && n <= high
+      | None -> false)
 
-let has key tags = match assoc_str key tags with Some v -> not (String.equal v "no") | None -> false
-let any ps tags = List.exists (fun p -> p tags) ps
-let all ps tags = List.for_all (fun p -> p tags) ps
-let not_ p tags = not (p tags)
-
-let int_tag key ~low ~high tags =
-  match Option.bind (assoc_str key tags) int_of_string_opt with
-  | Some n -> low <= n && n <= high
-  | None -> false
+let is key values = Is (key, values)
+let has key = Has key
+let any ps = Any ps
+let all ps = All ps
+let not_ p = Not p
+let int_tag key ~low ~high = Int_tag (key, low, high)
 
 let in_tunnel = is "tunnel" [ "yes"; "culvert" ]
 
@@ -59,8 +73,8 @@ let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ~z co
 let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
 let pixels px = { metres = 0.; min_px = px; max_px = px }
 
-let area name select layers = { name; geometry = Area; select; layers }
-let line name select layers = { name; geometry = Line; select; layers }
+let area name pred layers = (pred, { name; geometry = Area; select = eval_pred pred; layers })
+let line name pred layers = (pred, { name; geometry = Line; select = eval_pred pred; layers })
 
 (* A road: a casing (darker, 2.5 px wider) under an inline. Every casing (z 60..67) is
    drawn before every inline (z 70..77), so that crossing roads merge; within each, the
@@ -99,7 +113,7 @@ let rails = [ "rail"; "light_rail"; "narrow_gauge"; "tram"; "subway"; "funicular
    coastline 95. Buildings fade in over half a zoom level (fill from 14, outline from
    16) instead of popping. *)
 
-let classes =
+let class_defs =
   [|
     (* Areas, most specific first. *)
     area "building"
@@ -224,6 +238,8 @@ let classes =
     area "sea" (is "natural" [ "sea" ]) [ fill ~z:5 (hex 0xaad3df) ];
   |]
 
+let classes = Array.map snd class_defs
+let preds = Array.map fst class_defs
 let count = Array.length classes
 let name i = classes.(i).name
 
@@ -235,6 +251,179 @@ let classify geometry tags =
       if c.geometry = geometry && c.select tags then i else go (i + 1)
   in
   go 0
+
+module C = Engine.Slice.String_list_codes
+
+let assoc_code kc vc k0 v0 len kcode =
+  let rec go j =
+    if j = len then -1
+    else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
+    else go (j + 1)
+  in
+  go 0
+
+let mem_int (x : int) (a : int array) =
+  let n = Array.length a in
+  let rec go i =
+    if i = n then false
+    else if Array.unsafe_get a i = x then true
+    else go (i + 1)
+  in
+  go 0
+
+type compiled_pred =
+  | C_false
+  | C_true
+  | C_fn of (C.codes -> C.codes -> int -> int -> int -> bool)
+
+let rec compile_pred kc vc v_no = function
+  | Is (key, values) ->
+      let kcode = C.find_code kc key in
+      if kcode < 0 then C_false
+      else
+        let vcodes =
+          List.filter_map (fun s -> let c = C.find_code vc s in if c >= 0 then Some c else None) values
+          |> Array.of_list
+        in
+        let nv = Array.length vcodes in
+        if nv = 0 then C_false
+        else if nv = 1 then
+          let want = vcodes.(0) in
+          C_fn (fun kc vc k0 v0 len -> assoc_code kc vc k0 v0 len kcode = want)
+        else
+          C_fn
+            (fun kc vc k0 v0 len ->
+              let v = assoc_code kc vc k0 v0 len kcode in
+              v >= 0 && mem_int v vcodes)
+  | Has key ->
+      let kcode = C.find_code kc key in
+      if kcode < 0 then C_false
+      else
+        C_fn
+          (fun kc vc k0 v0 len ->
+            let v = assoc_code kc vc k0 v0 len kcode in
+            v >= 0 && v <> v_no)
+  | Int_tag (key, low, high) ->
+      let kcode = C.find_code kc key in
+      if kcode < 0 then C_false
+      else
+        C_fn
+          (fun kc vc k0 v0 len ->
+            let v = assoc_code kc vc k0 v0 len kcode in
+            if v < 0 then false
+            else
+              match int_of_string_opt (C.get_string vc v) with
+              | Some n -> low <= n && n <= high
+              | None -> false)
+  | Not p -> (
+      match compile_pred kc vc v_no p with
+      | C_false -> C_true
+      | C_true -> C_false
+      | C_fn f -> C_fn (fun kc vc k0 v0 len -> not (f kc vc k0 v0 len)))
+  | Any ps ->
+      let rec go acc = function
+        | [] -> (
+            match List.rev acc with
+            | [] -> C_false
+            | [ f ] -> C_fn f
+            | fs ->
+                let arr = Array.of_list fs in
+                let n = Array.length arr in
+                C_fn
+                  (fun kc vc k0 v0 len ->
+                    let rec check i =
+                      if i = n then false
+                      else if (Array.unsafe_get arr i) kc vc k0 v0 len then true
+                      else check (i + 1)
+                    in
+                    check 0))
+        | p :: rest -> (
+            match compile_pred kc vc v_no p with
+            | C_true -> C_true
+            | C_false -> go acc rest
+            | C_fn f -> go (f :: acc) rest)
+      in
+      go [] ps
+  | All ps ->
+      let rec go acc = function
+        | [] -> (
+            match List.rev acc with
+            | [] -> C_true
+            | [ f ] -> C_fn f
+            | fs ->
+                let arr = Array.of_list fs in
+                let n = Array.length arr in
+                C_fn
+                  (fun kc vc k0 v0 len ->
+                    let rec check i =
+                      if i = n then true
+                      else if (Array.unsafe_get arr i) kc vc k0 v0 len then check (i + 1)
+                      else false
+                    in
+                    check 0))
+        | p :: rest -> (
+            match compile_pred kc vc v_no p with
+            | C_false -> C_false
+            | C_true -> go acc rest
+            | C_fn f -> go (f :: acc) rest)
+      in
+      go [] ps
+
+type compiled_table = {
+  kc_ref : C.codes;
+  k_size : int;
+  vc_ref : C.codes;
+  v_size : int;
+  rules : (int * (C.codes -> C.codes -> int -> int -> int -> bool)) array;
+}
+
+let area_cache : compiled_table option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+let line_cache : compiled_table option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
+let build_compiled geometry kc vc =
+  let v_no = C.find_code vc "no" in
+  let acc = ref [] in
+  for i = 0 to count - 1 do
+    if classes.(i).geometry = geometry then
+      match compile_pred kc vc v_no preds.(i) with
+      | C_false -> ()
+      | C_true -> acc := (i, fun _ _ _ _ _ -> true) :: !acc
+      | C_fn f -> acc := (i, f) :: !acc
+  done;
+  {
+    kc_ref = kc;
+    k_size = C.dict_size kc;
+    vc_ref = vc;
+    v_size = C.dict_size vc;
+    rules = Array.of_list (List.rev !acc);
+  }
+
+let compile_classifier geometry ~keys:kc ~values:vc =
+  let cache = match geometry with Area -> area_cache | Line -> line_cache in
+  let tbl =
+    match Domain.DLS.get cache with
+    | Some t
+      when C.same_dict t.kc_ref kc && t.k_size = C.dict_size kc
+           && C.same_dict t.vc_ref vc && t.v_size = C.dict_size vc ->
+        t
+    | _ ->
+        let t = build_compiled geometry kc vc in
+        Domain.DLS.set cache (Some t);
+        t
+  in
+  let rules = tbl.rules in
+  let n = Array.length rules in
+  fun row ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let v0 = C.row_start vc row in
+    let len = k1 - k0 in
+    let rec go i =
+      if i = n then -1
+      else
+        let cls, f = Array.unsafe_get rules i in
+        if f kc vc k0 v0 len then cls else go (i + 1)
+    in
+    go 0
 
 let has_fill i = List.exists (fun l -> l.pass = Fill) classes.(i).layers
 let has_stroke i = List.exists (fun l -> l.pass <> Fill) classes.(i).layers

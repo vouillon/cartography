@@ -37,3 +37,20 @@ val int_list_min_max_opt : int list t -> int -> (int * int) option
 
 val to_list : 'a t -> 'a list
 (** @raise Invalid_argument if a value is null. *)
+
+(** Direct read-only view over the dictionary codes of a [string list] slice, for
+    zero-allocation scanning and dictionary-code matching. *)
+module String_list_codes : sig
+  type codes
+
+  val of_slice : string list t -> codes
+  val same_dict : codes -> codes -> bool
+  val dict_size : codes -> int
+  val find_code : codes -> string -> int
+  (** Dictionary code of the string, or [-1] if absent. *)
+
+  val get_string : codes -> int -> string
+  val row_start : codes -> int -> int
+  val row_end : codes -> int -> int
+  val code : codes -> int -> int
+end

@@ -119,6 +119,8 @@ module Slice = struct
   let list_length = D.Slice.list_length
   let int_list_min_max_opt = D.Slice.int_list_min_max_opt
   let to_list = D.Slice.to_list
+
+  module String_list_codes = D.Slice.String_list_codes
 end
 
 module Builder = struct

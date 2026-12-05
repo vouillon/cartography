@@ -331,6 +331,19 @@ module Slice : sig
   val list_length : 'a list t -> int -> int
   val int_list_min_max_opt : int list t -> int -> (int * int) option
   val to_list : 'a t -> 'a list
+
+  module String_list_codes : sig
+    type codes = Engine_core.Slice.String_list_codes.codes
+
+    val of_slice : string list t -> codes
+    val same_dict : codes -> codes -> bool
+    val dict_size : codes -> int
+    val find_code : codes -> string -> int
+    val get_string : codes -> int -> string
+    val row_start : codes -> int -> int
+    val row_end : codes -> int -> int
+    val code : codes -> int -> int
+  end
 end
 
 (** Output of a user-defined aggregate. *)

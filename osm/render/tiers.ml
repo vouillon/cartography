@@ -133,12 +133,23 @@ let common ~cls ~bucket ~osm_type ~osm_id ~closed ~lons ~lats ~parts ~polygons ~
 
 let cls_col = col ~ty:Type.int "cls"
 
-(* A table of areas (multipolygons): [cls] is the class of a row, -1 to leave it out. *)
-let areas table ~cls ~osm_type ~osm_id ~lons ~lats ~rings ~polygons ~box ~hilbert =
+module Cls_out = struct
+  let def = Table.define "tier_cls"
+  let cls = Table.int def "cls"
+end
+
+(* A table of areas (multipolygons), classified by dictionary-coded tags. *)
+let areas ?keep table ~keys ~values ~osm_type ~osm_id ~lons ~lats ~rings ~polygons ~box ~hilbert =
+  let keep = match keep with Some f -> f | None -> fun c -> c >= 0 in
   Q.scan table
-  |> Q.with_column "cls" cls
-  |> Q.filter E.(cls_col >= int 0)
-  |> common ~cls:cls_col ~bucket:(E.int 0) ~osm_type ~osm_id ~closed:(E.bool true) ~lons ~lats ~parts:rings ~polygons ~box
+  |> Q.flat_map_batch ~at_most_one:true "classify_area" Cls_out.def [ keys; values ] (fun b ->
+         let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
+         let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
+         let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
+         fun row out ->
+           let c = classify row in
+           if keep c then Rows.add out (fun o -> Record.set o Cls_out.cls c))
+  |> common ~cls:Cls_out.cls ~bucket:(E.int 0) ~osm_type ~osm_id ~closed:(E.bool true) ~lons ~lats ~parts:rings ~polygons ~box
        ~hilbert
 
 (* The tier's bucket of a feature ({!Layering.tier_bucket}): no one-way bit in a tier
@@ -150,6 +161,11 @@ let tier_bucket tier b =
   let max_zoom = max_zoom_of tier in
   E.func1 "tier_bucket" Type.int Type.int (Layering.tier_bucket ~max_zoom) b
 
+let one_part_of lons =
+  E.func1 "one_part" Type.int Type.(list int) (fun n -> [ 0; n ]) (E.list_length lons)
+
+let no_polygon_const = E.func1 "no_polygon" Type.int Type.(list int) (fun _ -> [ 0 ]) (E.int 0)
+
 (* A table of lines with the columns of Feature_tables.LINES, classified by its tags;
    one-way roads mapped against their direction ([oneway=-1]) reversed (Line_merge). *)
 let raw_lines ?tier (module M : F.LINES) table =
@@ -159,14 +175,18 @@ let raw_lines ?tier (module M : F.LINES) table =
       [ (Type.int, cls_col); (Type.(list string), M.tag_keys); (Type.(list string), M.tag_values) ]
       (fun c keys values -> Layering.tier_bucket ~max_zoom (Layering.bucket c (Rules.zip keys values)))
   in
-  let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) M.lons in
-  let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) M.lons in
+  let one_part = one_part_of M.lons in
   Q.scan table
-  |> Q.with_column "cls" (Build.style_class Line M.tag_keys M.tag_values)
-  |> Q.filter E.(cls_col >= int 0)
-  |> common ~cls:cls_col ~bucket ~osm_type:(E.string "way") ~osm_id:M.osm_id ~closed:(E.bool false)
-       ~lons:(Line_merge.oriented "oriented_lons" cls_col M.tag_keys M.tag_values M.lons)
-       ~lats:(Line_merge.oriented "oriented_lats" cls_col M.tag_keys M.tag_values M.lats) ~parts:one_part ~polygons:no_polygon ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
+  |> Q.flat_map_batch ~at_most_one:true "classify_line" Cls_out.def [ M.tag_keys; M.tag_values ] (fun b ->
+         let kc = Slice.String_list_codes.of_slice (Batch.column b M.tag_keys) in
+         let vc = Slice.String_list_codes.of_slice (Batch.column b M.tag_values) in
+         let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+         fun row out ->
+           let c = classify row in
+           if c >= 0 then Rows.add out (fun o -> Record.set o Cls_out.cls c))
+  |> common ~cls:Cls_out.cls ~bucket ~osm_type:(E.string "way") ~osm_id:M.osm_id ~closed:(E.bool false)
+       ~lons:(Line_merge.oriented "oriented_lons" Cls_out.cls M.tag_keys M.tag_values M.lons)
+       ~lats:(Line_merge.oriented "oriented_lats" Cls_out.cls M.tag_keys M.tag_values M.lats) ~parts:one_part ~polygons:no_polygon_const ~box:(M.min_lon, M.min_lat, M.max_lon, M.max_lat)
        ~hilbert:M.hilbert
 
 (* The runs of the joined lines (Line_merge.runs), one row each. *)
@@ -189,10 +209,8 @@ let joined ?tier table =
   let module J = Line_merge.Joined in
   let max_extent = match tier with Some t -> chain_m t | None -> infinity in
   let lines ~osm_id ~lons ~lats ~box ~hilbert q =
-    let one_part = E.func1 "one_part" Type.(list int) Type.(list int) (fun l -> [ 0; List.length l ]) lons in
-    let no_polygon = E.func1 "no_polygon" Type.(list int) Type.(list int) (fun _ -> [ 0 ]) lons in
     common ~cls:J.cls ~bucket:(tier_bucket tier J.bucket) ~osm_type:(E.string "way") ~osm_id ~closed:(E.bool false) ~lons ~lats
-      ~parts:one_part ~polygons:no_polygon ~box ~hilbert q
+      ~parts:(one_part_of lons) ~polygons:no_polygon_const ~box ~hilbert q
   in
   if max_extent < infinity then
     Q.scan table
@@ -252,9 +270,14 @@ let joined ?tier table =
     |> lines ~osm_id:J.osm_id ~lons:J.lons ~lats:J.lats ~box:(J.min_lon, J.min_lat, J.max_lon, J.max_lat)
          ~hilbert:J.hilbert
 
-let sources ?lines ?tier (t : Build.tables) =
+let sources_with ~filter_tier ?lines ?tier (t : Build.tables) =
+  let keep =
+    match (filter_tier, tier) with
+    | true, Some tr -> Some (fun c -> c >= 0 && in_tier tr c)
+    | _ -> None
+  in
   [
-    areas t.polygons ~cls:(Build.style_class Area P.tag_keys P.tag_values) ~osm_type:P.osm_type ~osm_id:P.osm_id
+    areas ?keep t.polygons ~keys:P.tag_keys ~values:P.tag_values ~osm_type:P.osm_type ~osm_id:P.osm_id
       ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
       ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat) ~hilbert:P.hilbert;
   ]
@@ -262,10 +285,12 @@ let sources ?lines ?tier (t : Build.tables) =
     | Some table -> [ joined ?tier table ]
     | None -> [ raw_lines ?tier (module F.Lines) t.lines; raw_lines ?tier (module F.Coastlines) t.coastlines ])
   @ [
-    areas t.sea ~cls:(Build.style_class Area F.Sea.tag_keys F.Sea.tag_values) ~osm_type:F.Sea.osm_type
+    areas ?keep t.sea ~keys:F.Sea.tag_keys ~values:F.Sea.tag_values ~osm_type:F.Sea.osm_type
       ~osm_id:F.Sea.osm_id ~lons:F.Sea.lons ~lats:F.Sea.lats ~rings:F.Sea.rings ~polygons:F.Sea.polygons
       ~box:(F.Sea.min_lon, F.Sea.min_lat, F.Sea.max_lon, F.Sea.max_lat) ~hilbert:F.Sea.hilbert;
   ]
+
+let sources ?lines ?tier t = sources_with ~filter_tier:false ?lines ?tier t
 
 let classified ?lines ?tier t = Q.union (sources ?lines ?tier t)
 
@@ -747,7 +772,7 @@ let build ?lines db tables ~index tier =
             source
             |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
             |> transformed stats tier)
-          (sources ?lines ~tier tables))
+          (sources_with ~filter_tier:true ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
   (Db.table db path ~def:Feature.def, finalize_stats stats)

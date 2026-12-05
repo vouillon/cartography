@@ -74,16 +74,33 @@ let way_shapes base =
          col "complete";
        ]
 
+module Way_kind_out = struct
+  let def = Table.define "way_kind"
+  let kind = Table.string def "kind"
+end
+
 let ways base ~shapes =
+  let tag_keys = col ~ty:Type.(list string) "tag_keys"
+  and tag_values = col ~ty:Type.(list string) "tag_values" in
   tag_lists base.way_tags ~owner:Way_tags.way ~key:Way_tags.key ~value:Way_tags.value
   |> Q.filter (col "significant")
   |> Q.join ~on:[ (Way_tags.way, Way_shapes.way) ] (Q.scan shapes)
+  |> Q.flat_map_batch ~at_most_one:true "way_kind" Way_kind_out.def
+       [ tag_keys; tag_values; Way_shapes.closed ]
+       (fun b ->
+         let kc = Slice.String_list_codes.of_slice (Batch.column b tag_keys) in
+         let vc = Slice.String_list_codes.of_slice (Batch.column b tag_values) in
+         let closed_c = Batch.column b Way_shapes.closed in
+         let kind_of = Rules.compile_way_kind ~keys:kc ~values:vc in
+         fun row out ->
+           let k = kind_of row ~closed:(Slice.get closed_c row) in
+           Rows.add out (fun o -> Record.set o Way_kind_out.kind k))
   |> Q.select
        [
          Way_tags.way;
-         col "tag_keys";
-         col "tag_values";
-         Rules.way_kind_expr (col "tag_keys") (col "tag_values") Way_shapes.closed |> as_ "kind";
+         tag_keys;
+         tag_values;
+         Way_kind_out.kind;
          Way_shapes.lons;
          Way_shapes.lats;
          Way_shapes.first_node;
