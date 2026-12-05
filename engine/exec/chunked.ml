@@ -82,7 +82,7 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   let submit chunk =
     if chunk <> [] then begin
       let n = bytes chunk in
-      Scratch.force scratch n;
+      Scratch.force ~site:"parallel group input" scratch n;
       let task =
         Pool.async (fun () ->
             let out = ref [] in

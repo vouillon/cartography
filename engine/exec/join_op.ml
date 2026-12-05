@@ -62,11 +62,14 @@ type right = {
   starts : int array;  (** [chunks + 1] first rows. *)
   get : int -> Column.any array;  (** Chunk [c]. *)
   drop_before : int -> unit;  (** Chunks before [c] are no longer needed. *)
+  seek : (Column.any array -> int list -> int -> int) option;
+      (** [seek columns keys i]: a right row at or before the first one whose key is not
+          below the key of row [i] of [columns] (on [keys]), not null. *)
 }
 
 let right_of_columns cols =
   let n = length cols in
-  { rows = n; starts = [| 0; n |]; get = (fun _ -> cols); drop_before = ignore }
+  { rows = n; starts = [| 0; n |]; get = (fun _ -> cols); drop_before = ignore; seek = None }
 
 let right_of_store store =
   let lengths = Store.chunk_lengths store in
@@ -87,6 +90,7 @@ let right_of_store store =
     drop_before =
       (fun c ->
         Hashtbl.filter_map_inplace (fun c' cols -> if c' < c then None else Some cols) cache);
+    seek = None;
   }
 
 let chunk_of (r : right) j =
@@ -145,6 +149,9 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
   (* Left rows come in key order, so the start of the matching run of right rows only
      moves forward. The last run is cached for duplicate left keys. *)
   let lo = ref 0 and run_start = ref (-1) and run_stop = ref (-1) in
+  (* A right side shared by tasks is sought for the first left key (the left rows of a
+     task start anywhere in the key order). *)
+  let sought = ref (right.seek = None) in
   let push (b : Batch.t) =
     (* One comparator per right chunk met in this batch; the right rows compared are
        mostly in the chunk of the previous comparison. *)
@@ -173,6 +180,10 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     let matches i =
       if null i then (0, 0)
       else begin
+        if not !sought then begin
+          sought := true;
+          lo := max !lo (Option.get right.seek b.columns left_keys i)
+        end;
         while !lo < m && cmp i !lo > 0 do
           incr lo
         done;
@@ -228,12 +239,212 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
   in
   { sink with push }
 
+(* ---- A right side shared by tasks ----
+
+   The left input of a merge join is cut into pieces joined by tasks of the domain pool
+   (see {!Exec}); each task reads the right store through its own view, starting where
+   its first left key is: the first key of each right chunk is kept to find that chunk,
+   then a binary search within it. Chunks decoded from disk (or a table) are shared by
+   the views: neighbouring pieces meet in a chunk, which is decoded once. A chunk stays
+   while a view holds it, then among the last few released ones (in case the next piece
+   starts there); it is counted in the budget meanwhile. *)
+
+type slot_state = Empty | Loading | Ready of Column.any array * int
+
+type slot = { mutable state : slot_state; mutable refs : int; mutable stamp : int }
+
+type shared = {
+  store : Store.t;
+  scratch : Scratch.t;
+  s_starts : int array;
+  firsts : Column.any array array;  (** Per chunk, its first row's key columns. *)
+  s_keys : int list;  (** The key positions of the right side. *)
+  slots : slot array;
+  lock : Mutex.t;
+  loaded : Condition.t;
+  idle : (int * int) Queue.t;  (** Released chunks [(chunk, stamp)], oldest first. *)
+  mutable idle_count : int;
+  mutable clock : int;
+}
+
+let share ~scratch store right_keys =
+  (* Closed first (its first read would do it, not thread-safe). *)
+  let lengths = Store.chunk_lengths store in
+  let n = Array.length lengths in
+  let starts = Array.make (n + 1) 0 in
+  Array.iteri (fun i l -> starts.(i + 1) <- starts.(i) + l) lengths;
+  let firsts = Array.make n [||] in
+  Engine_pool.Pool.iter ~n (fun c ->
+      if lengths.(c) > 0 then
+        firsts.(c) <-
+          Array.map
+            (fun (Column.Any col) -> Column.Any (Column.gather col [| 0 |]))
+            (Store.read_columns store c right_keys));
+  {
+    store;
+    scratch;
+    s_starts = starts;
+    firsts;
+    s_keys = right_keys;
+    slots = Array.init n (fun _ -> { state = Empty; refs = 0; stamp = 0 });
+    lock = Mutex.create ();
+    loaded = Condition.create ();
+    idle = Queue.create ();
+    idle_count = 0;
+    clock = 0;
+  }
+
+(* Released chunks kept decoded, besides those held. *)
+let idle_kept () = 2 * Engine_pool.Pool.domains ()
+
+let acquire sh c =
+  if Store.resident sh.store c then Store.read sh.store c
+  else begin
+    let slot = sh.slots.(c) in
+    Mutex.lock sh.lock;
+    let rec go () =
+      match slot.state with
+      | Ready (cols, _) ->
+          if slot.refs = 0 then sh.idle_count <- sh.idle_count - 1;
+          slot.refs <- slot.refs + 1;
+          Mutex.unlock sh.lock;
+          cols
+      | Loading ->
+          Condition.wait sh.loaded sh.lock;
+          go ()
+      | Empty -> (
+          slot.state <- Loading;
+          Mutex.unlock sh.lock;
+          match Store.read sh.store c with
+          | cols ->
+              let bytes = Store.columns_bytes cols in
+              Scratch.force ~site:"merge join right chunk" sh.scratch bytes;
+              Mutex.protect sh.lock (fun () ->
+                  slot.state <- Ready (cols, bytes);
+                  slot.refs <- 1;
+                  Condition.broadcast sh.loaded);
+              cols
+          | exception e ->
+              Mutex.protect sh.lock (fun () ->
+                  slot.state <- Empty;
+                  Condition.broadcast sh.loaded);
+              raise e)
+    in
+    go ()
+  end
+
+let release_chunk sh c =
+  if not (Store.resident sh.store c) then
+    Mutex.protect sh.lock (fun () ->
+        let slot = sh.slots.(c) in
+        slot.refs <- slot.refs - 1;
+        if slot.refs = 0 then begin
+          sh.clock <- sh.clock + 1;
+          slot.stamp <- sh.clock;
+          Queue.push (c, sh.clock) sh.idle;
+          sh.idle_count <- sh.idle_count + 1;
+          (* The oldest released chunks beyond the few kept are dropped (entries of
+             chunks taken again since are stale). *)
+          while sh.idle_count > idle_kept () do
+            let c', stamp = Queue.pop sh.idle in
+            let s = sh.slots.(c') in
+            if s.refs = 0 && s.stamp = stamp then
+              match s.state with
+              | Ready (_, bytes) ->
+                  s.state <- Empty;
+                  sh.idle_count <- sh.idle_count - 1;
+                  Scratch.release sh.scratch bytes
+              | Empty | Loading -> ()
+          done
+        end)
+
+(* Every chunk still decoded is dropped (no view is left). *)
+let unshare sh =
+  Mutex.protect sh.lock (fun () ->
+      Array.iter
+        (fun s ->
+          match s.state with
+          | Ready (_, bytes) ->
+              s.state <- Empty;
+              Scratch.release sh.scratch bytes
+          | Empty | Loading -> ())
+        sh.slots;
+      Queue.clear sh.idle;
+      sh.idle_count <- 0)
+
+let shared_view sh =
+  (* The chunks this view holds. *)
+  let held = Hashtbl.create 4 in
+  let get c =
+    match Hashtbl.find_opt held c with
+    | Some cols -> cols
+    | None ->
+        let cols = acquire sh c in
+        Hashtbl.replace held c cols;
+        cols
+  in
+  let drop_before c =
+    Hashtbl.filter_map_inplace
+      (fun c' cols ->
+        if c' < c then begin
+          release_chunk sh c';
+          None
+        end
+        else Some cols)
+      held
+  in
+  let release () =
+    Hashtbl.iter (fun c _ -> release_chunk sh c) held;
+    Hashtbl.reset held
+  in
+  let n = Array.length sh.firsts in
+  let key_positions = List.init (List.length sh.s_keys) Fun.id in
+  let seek cols left_keys i =
+    (* The last chunk whose first key is below the left key (chunk 0 if none), then the
+       first row of that chunk not below it. *)
+    let below c =
+      Array.length sh.firsts.(c) > 0
+      && Keys.compare_pairs cols left_keys sh.firsts.(c) key_positions i 0 > 0
+    in
+    let lo = ref (-1) and hi = ref (n - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi + 1) / 2 in
+      if below mid then lo := mid else hi := mid - 1
+    done;
+    if !lo < 0 then 0
+    else begin
+      let c = !lo in
+      let chunk = get c in
+      let cmp = Keys.compare_pairs cols left_keys chunk sh.s_keys in
+      let a = ref 0 and b = ref (length chunk) in
+      while !a < !b do
+        let mid = (!a + !b) / 2 in
+        if cmp i mid > 0 then a := mid + 1 else b := mid
+      done;
+      sh.s_starts.(c) + !a
+    end
+  in
+  ( {
+      rows = sh.s_starts.(n);
+      starts = sh.s_starts;
+      get;
+      drop_before;
+      seek = Some seek;
+    },
+    release )
+
 (* ---- Lookup join ----
 
    The right side is unique on one int key: each left row has at most one match, found
    in a {!Key_index}. The output follows the left rows, in their order. *)
 
-let lookup_join kind left_key right_key (chunks : Column.any array array) (sink : Sink.t) =
+type lookup = {
+  index : Key_index.t;
+  gather_right : int array -> Column.any array;  (** Right rows, [-1] giving nulls. *)
+}
+
+(* The index and the gatherers are only read once built: tasks share them. *)
+let lookup_prepare kind right_key (chunks : Column.any array array) =
   let unique = match kind with Logical.Inner | Logical.Left -> true | _ -> false in
   let index =
     Key_index.build_chunks ~unique
@@ -269,6 +480,9 @@ let lookup_join kind left_key right_key (chunks : Column.any array array) (sink 
       let offsets = Array.mapi (fun k j -> if j < 0 then 0 else j - starts.(ids.(k))) rows in
       Array.map (fun g -> g ids offsets) gatherers
   in
+  { index; gather_right }
+
+let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
   let push (b : Batch.t) =
     let key = Column.cast Type.Int b.columns.(left_key) in
     let x = match Column.data key with Column.Ints x -> x in
@@ -308,6 +522,9 @@ let lookup_join kind left_key right_key (chunks : Column.any array array) (sink 
             }
   in
   { sink with push }
+
+let lookup_join kind left_key right_key chunks sink =
+  lookup_sink (lookup_prepare kind right_key chunks) kind left_key sink
 
 (* ---- Partitioned lookup join ----
 
@@ -469,9 +686,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         Store.free build)
       (fun () ->
         for p = 0 to parts - 1 do
-          flush p;
-          ignore (Store.chunk_count probes.(p) : int)
+          flush p
         done;
+        (* The probe rows held in memory took the budget while the left input came: they
+           go to disk when the partitions joined at once ([domains] of them, each forced
+           in the budget) would not fit beside them. Kept, every partition joined was
+           forced beyond the budget (France [way_shapes] at 2 GB: half the budget
+           over). *)
+        if Budget.available () < min parts (Engine_pool.Pool.domains ()) * target then
+          Array.iter Store.spill probes;
+        Array.iter (fun st -> ignore (Store.chunk_count st : int)) probes;
         (* Partitions are independent: joined by tasks of the domain pool. *)
         Engine_pool.Pool.iter ~n:parts (fun p ->
           if Store.length probes.(p) > 0 then begin
@@ -485,7 +709,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                 (fun n cols -> n + Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols))
                 0 right
             in
-            Scratch.force scratch bytes;
+            Scratch.force ~site:"lookup partition" scratch bytes;
             Fun.protect
               ~finally:(fun () -> Scratch.release scratch bytes)
               (fun () ->
@@ -513,10 +737,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                 Store.iter probes.(p) (fun cols ->
                     join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
                 Store.free probes.(p));
+            (* Beyond the budget, the output goes to disk: kept in memory, the outputs of
+               the partitions joined first held the budget, each later partition was
+               forced beyond it and its output spilled at every batch (France
+               [way_shapes] at 2 GB: 1.04 GB over the budget, 78,000 spills). *)
+            if Budget.available () < 0 then Store.spill outputs.(p);
             ignore (Store.chunk_count outputs.(p) : int)
           end);
         (* The outputs, merged back into the order of the left input. *)
-        let sources =
+        let sources () =
           Array.map
             (fun st ->
               let i = ref 0 in
@@ -529,8 +758,13 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             outputs
         in
         let last = Array.length out_types - 1 in
-        Merge.merge ~batch_size ~keys:[ last ] out_types sources (fun (o : Batch.t) ->
-            sink.push { o with columns = Array.sub o.columns 0 last }));
+        let rows = Array.fold_left (fun n st -> n + Store.length st) 0 outputs in
+        (* Bytes per row: estimated from the probe rows and the right rows' width. *)
+        let bytes = rows * 8 * Array.length out_types in
+        Sort_op.merge_runs ~batch_size ~scratch ~keys:[ last ] ~rows ~bytes out_types
+          (Array.map (Merge.run_of_store ~keys:[ last ]) outputs)
+          sources
+          (fun (o : Batch.t) -> sink.push { o with columns = Array.sub o.columns 0 last }));
     sink.finish ()
   in
   { Sink.push; finish }

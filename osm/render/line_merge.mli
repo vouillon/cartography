@@ -110,6 +110,9 @@ val chains : ?directed:bool -> (int * bool * int * bool) array -> place array
     of {!pair} [~directed:true]: each joins a last end to a first end), an open chain
     starts at its terminal whose first end is free and no member is reversed. *)
 
+val chains_with_cycles : ?directed:bool -> (int * bool * int * bool) array -> (place * bool) array
+(** {!chains}, each place with whether its chain is a cycle. *)
+
 val concat : (int array * int array * bool) list -> int array * int array
 (** The vertices of a chain: its members' [(lons, lats, reversed)] in order, each
     reversed when said, the vertex shared with the previous member kept once.

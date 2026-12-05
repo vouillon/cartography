@@ -463,18 +463,43 @@ let shatter ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape) : sh
       else []
     in
     if closed && not outline_only then begin
-      let pieces = ref [] in
-      for j = j0 to j1 do
-        for i = i0 to i1 do
-          let r = { Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
-          let b = Geom.Builder.create () in
-          for p = 0 to Geom.Multi_polygon.num_polygons mp - 1 do
-            ignore (Clip.polygon r (Geom.Multi_polygon.polygon mp p) b : bool)
-          done;
-          if Geom.Builder.num_polygons b > 0 then pieces := of_multi_polygon (Geom.Builder.multi_polygon b) :: !pieces
-        done
+      (* Column by column (the left and right passes of the clipping done once per
+         column, {!Clip.polygon_in_column}), only the polygons whose box meets the
+         column; the pieces in row-major order, as cell by cell. *)
+      let np = Geom.Multi_polygon.num_polygons mp in
+      let boxes =
+        Array.init np (fun p ->
+            let ring = Geom.Polygon.ring (Geom.Multi_polygon.polygon mp p) 0 in
+            let x0 = ref max_int and x1 = ref min_int in
+            for v = 0 to Geom.Coords.length ring - 1 do
+              let x = Geom.Coords.x ring v in
+              x0 := min !x0 x;
+              x1 := max !x1 x
+            done;
+            (!x0, !x1))
+      in
+      let pieces = Array.make_matrix (j1 - j0 + 1) (i1 - i0 + 1) None in
+      for i = i0 to i1 do
+        let xmin = i * cell and xmax = (i + 1) * cell in
+        (* A polygon whose outer ring misses the column adds nothing to its cells. *)
+        let columns =
+          List.filter_map
+            (fun p ->
+              let x0, x1 = boxes.(p) in
+              if x1 < xmin || x0 > xmax then None
+              else Some (Clip.column ~xmin ~xmax (Geom.Multi_polygon.polygon mp p)))
+            (List.init np Fun.id)
+        in
+        if columns <> [] then
+          for j = j0 to j1 do
+            let r = { Clip.xmin; xmax; ymin = j * cell; ymax = (j + 1) * cell } in
+            let b = Geom.Builder.create () in
+            List.iter (fun col -> ignore (Clip.polygon_in_column r col b : bool)) columns;
+            if Geom.Builder.num_polygons b > 0 then
+              pieces.(j - j0).(i - i0) <- Some (of_multi_polygon (Geom.Builder.multi_polygon b))
+          done
       done;
-      Some (List.rev !pieces)
+      Some (List.concat_map (fun row -> List.filter_map Fun.id (Array.to_list row)) (Array.to_list pieces))
     end
     else
       let lines =

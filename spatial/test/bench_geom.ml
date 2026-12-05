@@ -19,6 +19,31 @@ let () =
       ignore (time (Printf.sprintf "triangulate wobbly circle (coastline-like), n = %d" n) (fun () ->
           Triangulate.indices w)))
     [ 25_000; 50_000; 100_000; 200_000; 400_000 ];
+  (* Shattering: a large ring cut into the cells of a grid, each cell clipped on its own
+     (four passes per cell) or a column at a time (two passes per column, two per cell). *)
+  List.iter
+    (fun (n, g) ->
+      let w = Geom.Polygon.of_lists [ Gen.wobbly st ~cx:0 ~cy:0 ~r:100_000_000 ~n ] in
+      let side = 200_000_000 / g in
+      let cell i j =
+        { Clip.xmin = -100_000_000 + (i * side); xmax = -100_000_000 + ((i + 1) * side);
+          ymin = -100_000_000 + (j * side); ymax = -100_000_000 + ((j + 1) * side) }
+      in
+      ignore (time (Printf.sprintf "clip ring per cell, n = %d, %dx%d cells" n g g) (fun () ->
+          for i = 0 to g - 1 do
+            for j = 0 to g - 1 do
+              ignore (Clip.polygon (cell i j) w (Geom.Builder.create ()) : bool)
+            done
+          done));
+      ignore (time (Printf.sprintf "clip ring by column, n = %d, %dx%d cells" n g g) (fun () ->
+          for i = 0 to g - 1 do
+            let r = cell i 0 in
+            let col = Clip.column ~xmin:r.xmin ~xmax:r.xmax w in
+            for j = 0 to g - 1 do
+              ignore (Clip.polygon_in_column (cell i j) col (Geom.Builder.create ()) : bool)
+            done
+          done)))
+    [ (20_000, 8); (20_000, 32); (100_000, 16); (100_000, 64) ];
   List.iter
     (fun n ->
       let star = Geom.Polygon.of_lists [ Gen.star st ~cx:0 ~cy:0 ~rmin:50_000_000 ~rmax:100_000_000 ~n ] in

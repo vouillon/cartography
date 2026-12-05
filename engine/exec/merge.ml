@@ -54,8 +54,13 @@ let alive s = s.pos < s.len
    rows, the lower source index wins, which makes the merge stable when sources are
    runs in input order. *)
 
-let merge ~batch_size ~keys (types : Type.any array) (sources : source array) (emit : Batch.t -> unit)
-    =
+exception Persistent_dict
+
+(* [strict]: raises [Persistent_dict] instead of adding strings to a database's
+   dictionary (see {!Dict.set_persistent}): merges running at once on several domains
+   would add them in an order depending on scheduling. *)
+let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : source array)
+    (emit : Batch.t -> unit) =
   let k = Array.length sources in
   Array.iter (fun s -> ignore (refill s : bool)) sources;
   (* [beats a b]: source [a]'s current row comes before source [b]'s. *)
@@ -100,14 +105,20 @@ let merge ~batch_size ~keys (types : Type.any array) (sources : source array) (e
   (* Output: runs of consecutive rows of one chunk are appended at once. *)
   let builders = ref None in
   let rows = ref 0 in
+  (* The builders' dictionaries that are a database's. *)
+  let persistent = ref [] in
   let builder_set (cols : Column.any array) =
     match !builders with
     | Some bs -> bs
     | None ->
+        persistent := [];
         let bs =
           Array.mapi
             (fun j (Type.Any ty) ->
               let dict = match cols.(j) with Column.Any c -> Column.dict c in
+              (match dict with
+              | Some d when strict && Dict.persistent d -> persistent := (j, d) :: !persistent
+              | _ -> ());
               Column.Builder.Any (Column.Builder.create ~capacity:batch_size ?dict ty))
             types
         in
@@ -129,6 +140,12 @@ let merge ~batch_size ~keys (types : Type.any array) (sources : source array) (e
   in
   let append (s : source) pos len =
     let bs = builder_set s.cols in
+    List.iter
+      (fun (j, d) ->
+        match s.cols.(j) with
+        | Column.Any c -> (
+            match Column.dict c with Some d' when d' == d -> () | _ -> raise Persistent_dict))
+      !persistent;
     Array.iteri
       (fun j (Column.Builder.Any b) ->
         Column.Builder.append b (Column.cast (Column.Builder.ty b) s.cols.(j)) ~pos ~len)
@@ -162,3 +179,179 @@ let merge ~batch_size ~keys (types : Type.any array) (sources : source array) (e
       end
     done;
   flush ()
+
+let merge ~batch_size ~keys types sources emit = merge_gen ~strict:false ~batch_size ~keys types sources emit
+
+(* ---- Parallel merge ----
+
+   The rows are cut into ranges of keys: splitter keys are taken among the first rows of
+   the runs' chunks, spaced by rows; in every run, a range starts at the first row whose
+   key is not below its splitter. Rows with equal keys are thus in the same range, and
+   within a range the runs keep their numbers: each range merged on its own (a pool
+   task) gives the rows of the whole merge in that range, in the same order. *)
+
+type run = {
+  lengths : int array;  (** Rows of each chunk, none empty. *)
+  read : int -> Column.any array;  (** Chunk [c] (several domains may read at once). *)
+  read_keys : int -> Column.any array;
+      (** Chunk [c] with at least its key columns (the others may be anything). *)
+}
+
+(* The non-empty chunks of [lengths], numbered anew. *)
+let non_empty lengths read read_keys =
+  let ids = Array.of_list (List.filter (fun c -> lengths.(c) > 0) (List.init (Array.length lengths) Fun.id)) in
+  { lengths = Array.map (fun c -> lengths.(c)) ids; read = (fun c -> read ids.(c)); read_keys = (fun c -> read_keys ids.(c)) }
+
+let run_chunks r = Array.length r.lengths
+
+let run_of_chunks (cs : Column.any array array) =
+  non_empty (Array.map Store.columns_length cs) (fun c -> cs.(c)) (fun c -> cs.(c))
+
+let run_of_store ~keys st =
+  let width = Array.length (Store.types st) in
+  non_empty (Store.chunk_lengths st) (Store.read st) (fun c ->
+      let cols = Store.read_columns st c keys in
+      (* Only the key positions are compared. *)
+      let a = Array.make width cols.(0) in
+      List.iteri (fun k p -> a.(p) <- cols.(k)) keys;
+      a)
+
+(* The first row's key columns of [cols], as 1-row copies (the chunk can go); the other
+   positions hold one of them (never compared). *)
+let first_row keys (cols : Column.any array) =
+  let copy p = match cols.(p) with Column.Any c -> Column.Any (Column.gather c [| 0 |]) in
+  let a = Array.make (Array.length cols) (copy (List.hd keys)) in
+  List.iter (fun p -> a.(p) <- copy p) keys;
+  a
+
+let parallel_merge ?scratch ~batch_size ~keys ~range_rows (types : Type.any array) (runs : run array)
+    (emit : Batch.t -> unit) =
+  let nr = Array.length runs in
+  let starts =
+    Array.map
+      (fun r ->
+        let s = Array.make (Array.length r.lengths + 1) 0 in
+        Array.iteri (fun c l -> s.(c + 1) <- s.(c) + l) r.lengths;
+        s)
+      runs
+  in
+  (* The first row of every chunk, decoded on the domain pool. *)
+  let index =
+    Array.of_list (List.concat (List.init nr (fun r -> List.init (Array.length runs.(r).lengths) (fun c -> (r, c)))))
+  in
+  let firsts = Array.map (fun r -> Array.make (Array.length r.lengths) [||]) runs in
+  Engine_pool.Pool.iter ~n:(Array.length index) (fun k ->
+      let r, c = index.(k) in
+      firsts.(r).(c) <- first_row keys (runs.(r).read_keys c));
+  let samples = Array.copy index in
+  Array.stable_sort (fun (r, c) (r', c') -> compare_rows keys firsts.(r).(c) 0 firsts.(r').(c') 0) samples;
+  (* Splitters: a new range at the first sample after [range_rows] rows (distinct keys). *)
+  let splitters = ref [] and acc = ref 0 in
+  Array.iter
+    (fun (r, c) ->
+      let f = firsts.(r).(c) in
+      if !acc >= range_rows then begin
+        match !splitters with
+        | s :: _ when compare_rows keys s 0 f 0 = 0 -> ()
+        | _ ->
+            splitters := f :: !splitters;
+            acc := 0
+      end;
+      acc := !acc + runs.(r).lengths.(c))
+    samples;
+  let splitters = Array.of_list (List.rev !splitters) in
+  let ranges = Array.length splitters + 1 in
+  (* [bounds.(p).(r)]: the first row of run [r] in range [p]. *)
+  let bounds = Array.make_matrix (ranges + 1) nr 0 in
+  for r = 0 to nr - 1 do
+    bounds.(ranges).(r) <- starts.(r).(Array.length runs.(r).lengths)
+  done;
+  Engine_pool.Pool.iter ~n:(Array.length splitters) (fun p ->
+      let s = splitters.(p) in
+      for r = 0 to nr - 1 do
+        (* The last chunk whose first row is below [s], then its first row not below. *)
+        let lo = ref (-1) and hi = ref (Array.length runs.(r).lengths - 1) in
+        while !lo < !hi do
+          let mid = (!lo + !hi + 1) / 2 in
+          if compare_rows keys firsts.(r).(mid) 0 s 0 < 0 then lo := mid else hi := mid - 1
+        done;
+        let c = !lo in
+        bounds.(p + 1).(r) <-
+          (if c < 0 then 0
+           else begin
+             let cols = runs.(r).read_keys c in
+             let a = ref 0 and b = ref runs.(r).lengths.(c) in
+             while !a < !b do
+               let mid = (!a + !b) / 2 in
+               if compare_rows keys cols mid s 0 < 0 then a := mid + 1 else b := mid
+             done;
+             starts.(r).(c) + !a
+           end)
+      done);
+  (* Rows [a, b) of run [r], chunk by chunk. *)
+  let source r a b =
+    let st = starts.(r) in
+    let pos = ref a in
+    {
+      next =
+        (fun () ->
+          if !pos >= b then None
+          else begin
+            let lo = ref 0 and hi = ref (Array.length st - 2) in
+            while !lo < !hi do
+              let mid = (!lo + !hi + 1) / 2 in
+              if st.(mid) <= !pos then lo := mid else hi := mid - 1
+            done;
+            let c = !lo in
+            let cols = runs.(r).read c in
+            let off = !pos - st.(c) in
+            let len = min (b - !pos) (st.(c + 1) - !pos) in
+            pos := !pos + len;
+            if off = 0 && len = runs.(r).lengths.(c) then Some cols
+            else Some (Array.map (fun (Column.Any col) -> Column.Any (Column.sub col ~pos:off ~len)) cols)
+          end);
+      cols = [||];
+      pos = 0;
+      len = 0;
+    }
+  in
+  (* A range's output waits in memory until pushed (counted in the budget: [forced.(p)]
+     until then). *)
+  let force n = Option.iter (fun s -> Scratch.force ~site:"merge range output" s n) scratch in
+  let release n = Option.iter (fun s -> Scratch.release s n) scratch in
+  let forced = Array.make ranges 0 and emitted = ref 0 in
+  let release_unemitted () =
+    for p = !emitted to ranges - 1 do
+      release forced.(p);
+      forced.(p) <- 0
+    done
+  in
+  match
+    Engine_pool.Pool.map_ordered ~n:ranges
+      (fun p ->
+        let out = ref [] and bytes = ref 0 in
+        merge_gen ~strict:true ~batch_size ~keys types
+          (Array.init nr (fun r -> source r bounds.(p).(r) bounds.(p + 1).(r)))
+          (fun b ->
+            bytes := !bytes + Store.columns_bytes b.columns;
+            out := b :: !out);
+        force !bytes;
+        forced.(p) <- !bytes;
+        List.rev !out)
+      (fun p batches ->
+        let bytes = forced.(p) in
+        forced.(p) <- 0;
+        emitted := p + 1;
+        Fun.protect ~finally:(fun () -> release bytes) (fun () -> List.iter emit batches))
+  with
+  | () -> ()
+  | exception Persistent_dict ->
+      (* A database's dictionary would have strings added: the rest merged on this
+         domain, as {!merge} does (the same rows, the strings added in the same order). *)
+      release_unemitted ();
+      let p = !emitted in
+      merge ~batch_size ~keys types (Array.init nr (fun r -> source r bounds.(p).(r) bounds.(ranges).(r))) emit
+  | exception e ->
+      let bt = Printexc.get_raw_backtrace () in
+      release_unemitted ();
+      Printexc.raise_with_backtrace e bt

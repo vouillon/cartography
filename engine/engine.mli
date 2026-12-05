@@ -130,6 +130,10 @@ module Memory : sig
 
   val reset_peak : unit -> unit
   val to_string : usage -> string
+
+  val over_budget : unit -> string
+  (** The operators whose forced reservations went beyond the budget since
+      {!reset_peak}, the largest excess first, or [""]. *)
 end
 
 (** Logical types. *)

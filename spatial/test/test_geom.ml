@@ -744,6 +744,41 @@ let clip_polygon_grid =
       if !total = expected then incr clip_exact;
       !inside && Float.abs (float_of_int (!total - expected)) <= bound)
 
+(* A column of cells clipped with the left and right passes shared
+   (Clip.polygon_in_column) gives, cell by cell, what Clip.polygon gives:
+   random simple polygons with holes, and self-intersecting random walks,
+   over a regular grid reaching past them. *)
+let clip_column_same =
+  prop ~count:200 "clip polygon by column = clip polygon cell by cell"
+    (fun st ->
+      let rings =
+        if Random.State.bool st then Gen.simple_polygon st ~size:(Gen.int_in st 100 20_000) ~max_holes:4
+        else
+          List.init (Gen.int_in st 1 3) (fun _ ->
+              Gen.walk st ~n:(Gen.int_in st 1 40) ~step:(Gen.int_in st 1 2000) ~x0:0 ~y0:0)
+      in
+      (rings, Gen.int_in st 1 3000, Gen.int_in st (-3000) 3000))
+    (fun (rings, cell, _) -> Printf.sprintf "cell %d\n%s" cell (pp_rings rings))
+    (fun (rings, cell, off) ->
+      let p = poly rings in
+      let pts = List.concat rings in
+      let xs = List.map fst pts and ys = List.map snd pts in
+      let lo l = List.fold_left min max_int l and hi l = List.fold_left max min_int l in
+      let fl a = if a >= 0 then a / cell else -((-a + cell - 1) / cell) in
+      let ok = ref true in
+      for i = fl (lo xs + off) - 1 to fl (hi xs + off) + 1 do
+        let xmin = (i * cell) - off and xmax = ((i + 1) * cell) - off in
+        let col = Clip.column ~xmin ~xmax p in
+        for j = fl (lo ys) - 1 to fl (hi ys) + 1 do
+          let r = { Clip.xmin; xmax; ymin = j * cell; ymax = (j + 1) * cell } in
+          let b1 = Geom.Builder.create () and b2 = Geom.Builder.create () in
+          let r1 = Clip.polygon r p b1 and r2 = Clip.polygon_in_column r col b2 in
+          let out b = Geom.Multi_polygon.to_lists (Geom.Builder.multi_polygon b) in
+          if r1 <> r2 || out b1 <> out b2 then ok := false
+        done
+      done;
+      !ok)
+
 (* Rectilinear polygons on a lattice of 10, grid lines on a lattice of 5:
    every cut point is an integer, edges and vertices lie on grid lines, so
    area additivity must be exact. *)
@@ -899,7 +934,7 @@ let () =
       assembly_roundtrip `Missing "ring assembly: random scenes, missing roles";
       assembly_roundtrip `Random "ring assembly: random scenes, wrong roles";
       triangulation_fixed; triangulation_random; triangulation_collinear; adversarial;
-      simplify_fixed; simplify_line; simplify_ring; clip_fixed; clip_line_grid; clip_polygon_grid; clip_rectilinear; clip_then_triangulate;
+      simplify_fixed; simplify_line; simplify_ring; clip_fixed; clip_line_grid; clip_polygon_grid; clip_column_same; clip_rectilinear; clip_then_triangulate;
       polylabel_fixed; polylabel_random ]
   in
   (* GEOM_SEED=n fixes the random seed (to loop over seeds). *)

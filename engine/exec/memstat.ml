@@ -78,3 +78,9 @@ let gb n = float_of_int n /. 1e9
 let to_string u =
   Printf.sprintf "anon %.2f GB (heap %.2f), file %.2f GB, shmem %.2f GB, budget %.2f GB" (gb u.anon)
     (gb u.heap) (gb u.file) (gb u.shmem) (gb u.reserved)
+
+let over_budget () =
+  String.concat ", "
+    (List.map
+       (fun (site, over, count) -> Printf.sprintf "%s +%.2f GB (%dx)" site (float_of_int over /. 1e9) count)
+       (Budget.over_budget ()))

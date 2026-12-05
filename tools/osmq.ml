@@ -214,9 +214,10 @@ let show_cmd =
 let memory_peak () =
   let m = Memory.peak () in
   let gb n = float_of_int n /. 1e9 in
-  Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB, scratch %.2f GB"
+  Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB, scratch %.2f GB%s"
     (gb m.anon) (gb m.heap) (gb (m.file + m.shmem)) (gb m.reserved)
     (gb (Config.scratch_peak ()))
+    (match Memory.over_budget () with "" -> "" | s -> "; over budget: " ^ s)
 
 (* Drops tables that only fed later stages, reporting the size of the database. *)
 let drop_tables db paths =

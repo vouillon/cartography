@@ -33,7 +33,7 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
     | Some s when not !counted ->
         counted := true;
         let n = Store.columns_bytes !cols in
-        Scratch.force s n;
+        Scratch.force ~site:"group state" s n;
         held := !held + n
     | _ -> ()
   in

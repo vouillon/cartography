@@ -165,9 +165,11 @@ let chain ~batch_size ops (sink : Sink.t) =
       | _ -> invalid_arg "Exec.chain")
     ops sink
 
-let parallel_scan ~batch_size ~scratch table columns ops sink =
-  let rec leading = function Physical.Filter p :: rest -> p :: leading rest | _ -> [] in
-  let keep = Option.value (zone_filter table columns (leading ops)) ~default:(fun _ -> true) in
+(* The row groups of [table] kept by the leading filters' zone maps, each read and run
+   through the chain made by [make] (the chain's sink, and what to release when the
+   task ends) in a pool task. *)
+let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
+  let keep = Option.value (zone_filter table columns preds) ~default:(fun _ -> true) in
   let chunks =
     Array.of_list (List.filter keep (List.init (Table.chunk_count table) Fun.id))
   in
@@ -176,23 +178,112 @@ let parallel_scan ~batch_size ~scratch table columns ops sink =
       let cols = Table.read_chunk ~columns table chunks.(k) in
       let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
       let out = ref [] and pos = ref 0 in
-      let local = chain ~batch_size ops { push = (fun b -> out := b :: !out); finish = ignore } in
-      while !pos < n do
-        let len = min batch_size (n - !pos) in
-        let sub (Column.Any c) = Column.Any (Column.sub c ~pos:!pos ~len) in
-        local.push { length = len; columns = Array.map sub cols; selection = None };
-        pos := !pos + len
-      done;
+      let local, release = make { push = (fun b -> out := b :: !out); finish = ignore } in
+      Fun.protect ~finally:release (fun () ->
+          while !pos < n do
+            let len = min batch_size (n - !pos) in
+            let sub (Column.Any c) = Column.Any (Column.sub c ~pos:!pos ~len) in
+            local.push { length = len; columns = Array.map sub cols; selection = None };
+            pos := !pos + len
+          done);
       (* Results waiting to be pushed are counted in the budget (at most [2 * domains]
          row groups are in flight). *)
       let bytes = List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 !out in
-      Scratch.force scratch bytes;
+      Scratch.force ~site:"parallel scan output" scratch bytes;
       (List.rev !out, bytes))
     (fun _ (batches, bytes) ->
       Fun.protect
         ~finally:(fun () -> Scratch.release scratch bytes)
         (fun () -> List.iter sink.push batches));
   sink.finish ()
+
+let rec leading = function Physical.Filter p :: rest -> p :: leading rest | _ -> []
+
+let parallel_scan ~batch_size ~scratch table columns ops sink =
+  parallel_chunks ~batch_size ~scratch ~preds:(leading ops) table columns
+    (fun s -> (chain ~batch_size ops s, ignore))
+    sink
+
+(* ---- Ordered tasks ----
+
+   A sink that cuts its input into pieces of about [Settings.chunk_rows ()] rows (whole
+   batches), runs the chain made by [make] over each piece in a pool task, and pushes
+   the outputs downstream in input order: for streaming operators above a source that
+   is not a scan (a group by, a sort, another join). At most [domains] pieces are in
+   flight; a piece's input and output are counted in the budget until pushed. [abort]
+   waits for the pieces in flight (before the stores they read are freed, when the
+   query stops early or fails). *)
+let ordered_tasks ~scratch make (sink : Sink.t) =
+  let chunk_rows = Settings.chunk_rows () in
+  (* With a budget, pieces of long rows are cut smaller, so that the pieces in flight
+     take a small part of it. *)
+  let max_bytes =
+    match Settings.memory () with
+    | Some m -> max (1 lsl 20) (m / (4 * Engine_pool.Pool.domains ()))
+    | None -> max_int
+  in
+  let pending = ref [] and rows = ref 0 and bytes = ref 0 in
+  let in_flight = Queue.create () in
+  let drain_one () =
+    let task, n = Queue.pop in_flight in
+    let outputs, out_bytes =
+      Fun.protect ~finally:(fun () -> Scratch.release scratch n) (fun () -> Engine_pool.Pool.await task)
+    in
+    Fun.protect
+      ~finally:(fun () -> Scratch.release scratch out_bytes)
+      (fun () -> List.iter sink.push outputs)
+  in
+  let submit () =
+    if !pending <> [] then begin
+      let batches = List.rev !pending and n = !bytes in
+      pending := [];
+      rows := 0;
+      bytes := 0;
+      Scratch.force ~site:"task piece input" scratch n;
+      let task =
+        Engine_pool.Pool.async (fun () ->
+            let out = ref [] in
+            let local, release = make { push = (fun b -> out := b :: !out); finish = ignore } in
+            Fun.protect ~finally:release (fun () -> List.iter local.push batches);
+            let out_bytes =
+              List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 !out
+            in
+            Scratch.force ~site:"task piece output" scratch out_bytes;
+            (List.rev !out, out_bytes))
+      in
+      Queue.push (task, n) in_flight;
+      while Queue.length in_flight > Engine_pool.Pool.domains () do
+        drain_one ()
+      done
+    end
+  in
+  let push (b : Batch.t) =
+    if Batch.rows b > 0 then begin
+      pending := b :: !pending;
+      rows := !rows + Batch.rows b;
+      bytes := !bytes + Store.columns_bytes b.columns;
+      if !rows >= chunk_rows || !bytes >= max_bytes then submit ()
+    end
+  in
+  let finish () =
+    submit ();
+    while not (Queue.is_empty in_flight) do
+      drain_one ()
+    done;
+    sink.finish ()
+  in
+  let abort () =
+    Queue.iter
+      (fun (task, n) ->
+        (try
+           let _, out_bytes = Engine_pool.Pool.await task in
+           Scratch.release scratch out_bytes
+         with _ -> ());
+        Scratch.release scratch n)
+      in_flight;
+    Queue.clear in_flight
+  in
+  ({ Sink.push; finish }, abort)
 
 (* ---- Collecting ---- *)
 
@@ -210,7 +301,7 @@ let collector ?scratch (schema : Schema.t) =
     let b = Keys.compact b in
     let bs = get b in
     (* The result is counted in the budget until the query ends. *)
-    Option.iter (fun s -> Scratch.force s (Store.columns_bytes b.columns)) scratch;
+    Option.iter (fun s -> Scratch.force ~site:"collected result" s (Store.columns_bytes b.columns)) scratch;
     Array.iteri
       (fun k (Builder.Any bld) ->
         Builder.append bld (Column.cast (Builder.ty bld) b.columns.(k)) ~pos:0 ~len:b.length)
@@ -227,6 +318,58 @@ let collector ?scratch (schema : Schema.t) =
 
 type ctx = { batch_size : int; scratch : Scratch.t }
 
+(* ---- Pipelines through joins ----
+
+   The streaming operators above a source, joins included: filters, projections, row
+   functions, merge joins and lookup joins whose right side is in memory. Their right
+   sides are collected first (as a sequential run does, top-down); then the left rows
+   are cut into pieces (the row groups of a scan, or pieces of the source's output, see
+   {!ordered_tasks}) and each piece runs through the whole chain in a pool task, outputs
+   pushed downstream in order. Each left row gives the same output rows as in a
+   sequential run (a merge join seeks its first key in the shared right side), and
+   pieces are whole batches: the output is the same, batch for batch. *)
+
+type stage =
+  | Row of Physical.op  (** A filter, projection or row function. *)
+  | Merge of {
+      kind : Logical.join_kind;
+      left_keys : int list;
+      right_keys : int list;
+      right_types : Type.any array;
+      shared : Join_op.shared;
+    }
+  | Lookup of { kind : Logical.join_kind; left_key : int; prepared : Join_op.lookup }
+
+(* The source under the stages. *)
+type base = Plan of Physical.t | Partitioned of Physical.t * Store.t
+
+(* For one task: the stages as sinks into [sink], bottom-up, and what to release when the
+   task ends (the chunks its merge joins decoded). *)
+let stage_chain ~batch_size stages sink =
+  let releases = ref [] in
+  let s =
+    List.fold_right
+      (fun stage sink ->
+        match stage with
+        | Row op -> chain ~batch_size [ op ] sink
+        | Merge { kind; left_keys; right_keys; right_types; shared } ->
+            let right, release = Join_op.shared_view shared in
+            releases := release :: !releases;
+            Join_op.merge_join ~batch_size kind left_keys right_keys right_types right sink
+        | Lookup { kind; left_key; prepared } -> Join_op.lookup_sink prepared kind left_key sink)
+      stages sink
+  in
+  (s, fun () -> List.iter (fun f -> f ()) !releases)
+
+let rec leading_stages = function Row (Physical.Filter p) :: rest -> p :: leading_stages rest | _ -> []
+
+(* A join among the streaming operators above the source of [p]. *)
+let rec has_join (p : Physical.t) =
+  match (p.op, p.inputs) with
+  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ] -> has_join input
+  | (Physical.Merge_join _ | Physical.Lookup_join _), [ _; _ ] -> true
+  | _ -> false
+
 let types (schema : Schema.t) = Array.map (fun (e : Schema.entry) -> e.ty) schema
 
 let rec run_ctx ctx (p : Physical.t) sink =
@@ -238,7 +381,93 @@ let rec run_ctx ctx (p : Physical.t) sink =
       if Table.chunk_count table > 1 then
         parallel_scan ~batch_size ~scratch:ctx.scratch table columns ops sink
       else run_sequential ctx p sink
+  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _ | Physical.Merge_join _ | Physical.Lookup_join _), _
+    when Engine_pool.Pool.parallel () && has_join p ->
+      run_pipeline ctx p sink
   | _ -> run_sequential ctx p sink
+
+and run_pipeline ctx p sink =
+  let cleanups = ref [] in
+  Fun.protect
+    ~finally:(fun () -> List.iter (fun f -> f ()) !cleanups)
+    (fun () ->
+      let base, stages = gather ctx cleanups p [] in
+      let make = stage_chain ~batch_size:ctx.batch_size stages in
+      match base with
+      | Plan { op = Physical.Scan { table; columns }; inputs = []; _ } when Table.chunk_count table > 1 ->
+          parallel_chunks ~batch_size:ctx.batch_size ~scratch:ctx.scratch ~preds:(leading_stages stages)
+            table columns make sink
+      | Plan source ->
+          let s, abort = ordered_tasks ~scratch:ctx.scratch make sink in
+          (try run_ctx ctx source s
+           with e ->
+             let bt = Printexc.get_raw_backtrace () in
+             abort ();
+             Printexc.raise_with_backtrace e bt)
+      | Partitioned (join, store) when stages = [] -> lookup_partitioned ctx join store sink
+      | Partitioned (join, store) ->
+          let s, abort = ordered_tasks ~scratch:ctx.scratch make sink in
+          (try lookup_partitioned ctx join store s
+           with e ->
+             let bt = Printexc.get_raw_backtrace () in
+             abort ();
+             Printexc.raise_with_backtrace e bt))
+
+(* The stages above the source of [p], bottom-up, their right sides collected (what to
+   free at the end added to [cleanups]); [stages]: those above [p]. *)
+and gather ctx cleanups (p : Physical.t) stages =
+  match (p.op, p.inputs) with
+  | (Physical.Filter _ | Physical.Project _ | Physical.Flat_map _), [ input ] ->
+      gather ctx cleanups input (Row p.op :: stages)
+  | Physical.Merge_join { kind; left_keys; right_keys }, [ left; right ] ->
+      let store =
+        match right.op with
+        | Physical.Scan { table; columns } -> Store.of_table ctx.scratch (types right.schema) table columns
+        | _ -> store ctx right
+      in
+      cleanups := (fun () -> Store.free store) :: !cleanups;
+      let shared = Join_op.share ~scratch:ctx.scratch store right_keys in
+      cleanups := (fun () -> Join_op.unshare shared) :: !cleanups;
+      gather ctx cleanups left
+        (Merge { kind; left_keys; right_keys; right_types = types right.schema; shared } :: stages)
+  | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
+      match (large_table ctx right, Settings.memory ()) with
+      | Some store, Some _ -> (Partitioned (p, store), stages)
+      | _ -> (
+          let store = store ctx right in
+          let index_bytes = Key_index.bytes_per_row * Store.length store in
+          let fits = (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
+          match Settings.memory () with
+          | Some _ when not fits ->
+              Store.spill store;
+              (Partitioned (p, store), stages)
+          | _ ->
+              if not fits then Scratch.force ~site:"lookup index" ctx.scratch index_bytes;
+              cleanups :=
+                (fun () ->
+                  Scratch.release ctx.scratch index_bytes;
+                  Store.free store)
+                :: !cleanups;
+              let chunks =
+                match Store.chunk_count store with
+                | 0 -> [| Store.to_columns store |]
+                | n -> Array.init n (Store.read store)
+              in
+              let prepared = Join_op.lookup_prepare kind right_key chunks in
+              gather ctx cleanups left (Lookup { kind; left_key; prepared } :: stages)))
+  | _ -> (Plan p, stages)
+
+(* A lookup join whose right side, in [store] (which it frees), is partitioned. *)
+and lookup_partitioned ctx (p : Physical.t) store sink =
+  match (p.op, p.inputs, Settings.memory ()) with
+  | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ], Some budget ->
+      let sorted =
+        match right.props.sorted_by with id :: _ -> id = right.schema.(right_key).Schema.id | [] -> false
+      in
+      run_ctx ctx left
+        (Join_op.lookup_join_partitioned ~sorted ~batch_size:ctx.batch_size ~scratch:ctx.scratch ~budget
+           kind left_key right_key (types left.schema) (types right.schema) store sink)
+  | _ -> invalid_arg "Exec.lookup_partitioned"
 
 and run_sequential ctx (p : Physical.t) sink =
   let batch_size = ctx.batch_size in
@@ -270,16 +499,11 @@ and run_sequential ctx (p : Physical.t) sink =
             (Join_op.merge_join ~batch_size kind left_keys right_keys (types right.schema)
                (Join_op.right_of_store store) sink))
   | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
-      let sorted =
-        match right.props.sorted_by with id :: _ -> id = right.schema.(right_key).Schema.id | [] -> false
-      in
       match (large_table ctx right, Settings.memory ()) with
-      | Some store, Some budget ->
+      | Some store, Some _ ->
           (* A stored table too large for the budget: partitioned straight from its chunks,
              without copying it to scratch files first. *)
-          run_ctx ctx left
-            (Join_op.lookup_join_partitioned ~sorted ~batch_size ~scratch:ctx.scratch ~budget kind
-               left_key right_key (types left.schema) (types right.schema) store sink)
+          lookup_partitioned ctx p store sink
       | _ -> (
           (* The right rows and their index must fit in the budget together: otherwise the
              join is partitioned by key range. *)
@@ -287,13 +511,11 @@ and run_sequential ctx (p : Physical.t) sink =
           let index_bytes = Key_index.bytes_per_row * Store.length store in
           let fits = (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
           match Settings.memory () with
-          | Some budget when not fits ->
+          | Some _ when not fits ->
               Store.spill store;
-              run_ctx ctx left
-                (Join_op.lookup_join_partitioned ~sorted ~batch_size ~scratch:ctx.scratch ~budget
-                   kind left_key right_key (types left.schema) (types right.schema) store sink)
+              lookup_partitioned ctx p store sink
           | _ ->
-              if not fits then Scratch.force ctx.scratch index_bytes;
+              if not fits then Scratch.force ~site:"lookup index" ctx.scratch index_bytes;
               Fun.protect
                 ~finally:(fun () ->
                   Scratch.release ctx.scratch index_bytes;

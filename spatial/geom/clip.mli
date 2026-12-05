@@ -68,3 +68,17 @@ val polygon : rect -> Geom.Polygon.t -> Geom.Builder.t -> bool
 (** Appends the clipped polygon (outer ring, then the surviving holes) as one
     polygon of the builder; [false], adding nothing, if the outer ring
     vanishes. *)
+
+(** {1 A polygon over the cells of a grid column}
+
+    The left and right passes depend only on the rectangle's [xmin] and [xmax]: they are
+    done once per ring for a column of cells (and only for rings that reach a cell),
+    then each cell of the column does the bottom and top passes. *)
+
+type column
+
+val column : xmin:int -> xmax:int -> Geom.Polygon.t -> column
+
+val polygon_in_column : rect -> column -> Geom.Builder.t -> bool
+(** [polygon_in_column r (column ~xmin:r.xmin ~xmax:r.xmax p) b] is [polygon r p b]
+    (same output, same result). Not thread-safe (the column caches its passes). *)

@@ -12,7 +12,7 @@ val with_scratch : string -> (t -> 'a) -> 'a
     directory is removed. *)
 
 val try_reserve : t -> int -> bool
-val force : t -> int -> unit
+val force : ?site:string -> t -> int -> unit
 val release : t -> int -> unit
 (** {!Budget.try_reserve}, {!Budget.force}, {!Budget.release}, recorded for the query. *)
 

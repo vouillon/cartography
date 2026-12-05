@@ -25,7 +25,36 @@ val merge_join :
     inputs sorted on the keys (pairwise). For each left row, in order, the matching right
     rows in their order. *)
 
+(** {2 A right side shared by tasks} *)
+
+type shared
+(** A right store read by several tasks at once, each joining a piece of the left input
+    that may start anywhere in the key order. *)
+
+val share : scratch:Scratch.t -> Store.t -> int list -> shared
+(** [share ~scratch store right_keys] closes the store and keeps the key of the first row
+    of each of its chunks (decoding only the key columns, on the domain pool). The store
+    stays owned by the caller, who frees it once every view is released. *)
+
+val unshare : shared -> unit
+(** Drops the chunks still decoded, once every view is released. *)
+
+val shared_view : shared -> right * (unit -> unit)
+(** A view for one task, and the function that releases the chunks it holds. Chunks
+    decoded from disk or a table are shared by the views (decoded once while held, kept
+    among the last few released, counted in the budget meanwhile). A merge join over it seeks its first left key: the output is the same
+    as over {!right_of_store}. *)
+
 (** {1 Lookup join} *)
+
+type lookup
+(** A built index of the right rows, with their gatherers: read only, shared by tasks. *)
+
+val lookup_prepare : Logical.join_kind -> int -> Column.any array array -> lookup
+(** [lookup_prepare kind right_key chunks]. *)
+
+val lookup_sink : lookup -> Logical.join_kind -> int -> Sink.t -> Sink.t
+(** [lookup_sink prepared kind left_key sink]: as {!lookup_join}. *)
 
 val lookup_join : Logical.join_kind -> int -> int -> Column.any array array -> Sink.t -> Sink.t
 (** [lookup_join kind left_key right_key chunks sink]: one [int] key; the right rows, in

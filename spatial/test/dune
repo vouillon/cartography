@@ -21,3 +21,9 @@
  (name test_coastline)
  (modules test_coastline)
  (libraries spatial_geom geom_gen qcheck-core qcheck-core.runner))
+
+; Hilbert keys by table against the level-by-level reference.
+(test
+ (name test_hilbert)
+ (modules test_hilbert)
+ (libraries spatial unix qcheck-core qcheck-core.runner))

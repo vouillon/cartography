@@ -132,6 +132,103 @@ let test_chunk_format () =
 (* Tiers.clip_lines against Clip.line on every line, cell after cell over the lines'
    bounding box: random walks with long and short steps, axis-parallel steps, repeated
    vertices and vertices on the grid lines. *)
+(* Line_merge.chains_with_cycles (on int arrays) against the implementation it replaced
+   (hash tables and lists): random pairings of the ends of sparse way ids, directed or
+   not, with repeated links, and faulty inputs (an end with two partners, a way linked
+   to itself) raising the same error. *)
+let test_chains () =
+  let reference ?(directed = false) links =
+    let open Line_merge in
+    let code way last = (2 * way) + Bool.to_int last and way_of e = e asr 1 and is_last e = e land 1 = 1 in
+    let partner = Hashtbl.create 16 in
+    let link e f =
+      match Hashtbl.find_opt partner e with
+      | Some g when g <> f -> invalid_arg "Line_merge.chains: an end with two partners"
+      | _ -> Hashtbl.replace partner e f
+    in
+    Array.iter
+      (fun (w, l, v, m) ->
+        if w = v then invalid_arg "Line_merge.chains: a way linked to itself";
+        let e = code w l and f = code v m in
+        link e f;
+        link f e)
+      links;
+    let ways = Hashtbl.fold (fun e _ acc -> way_of e :: acc) partner [] |> List.sort_uniq compare |> Array.of_list in
+    let visited = Hashtbl.create 16 in
+    let out = ref [] in
+    let walk ~cycle w rev =
+      let members = ref [] in
+      let rec go w rev =
+        Hashtbl.replace visited w ();
+        members := (w, rev) :: !members;
+        match Hashtbl.find_opt partner (code w (not rev)) with
+        | None -> ()
+        | Some e -> if not (Hashtbl.mem visited (way_of e)) then go (way_of e) (is_last e)
+      in
+      go w rev;
+      let members = List.rev !members in
+      let chain = List.fold_left (fun m (w, _) -> min m w) max_int members in
+      List.iteri (fun seq (member, reversed) -> out := ({ member; chain; seq; reversed }, cycle) :: !out) members
+    in
+    Array.iter
+      (fun w ->
+        if not (Hashtbl.mem visited w) then
+          let first_free = not (Hashtbl.mem partner (code w false)) in
+          let last_free = not (Hashtbl.mem partner (code w true)) in
+          if first_free then walk ~cycle:false w false
+          else if last_free && not directed then walk ~cycle:false w true)
+      ways;
+    Array.iter (fun w -> if not (Hashtbl.mem visited w) then walk ~cycle:true w false) ways;
+    let a = Array.of_list !out in
+    Array.sort (fun ((p : place), _) ((q : place), _) -> compare p.member q.member) a;
+    a
+  in
+  let outcome f = match f () with r -> Ok r | exception Invalid_argument m -> Error m in
+  let rnd = Random.State.make [| 23 |] in
+  let bad = ref 0 and faulty = ref 0 in
+  for t = 1 to 3000 do
+    let n = 1 + Random.State.int rnd 40 in
+    let ids = Array.init n (fun _ -> Random.State.int rnd (if t mod 2 = 0 then 60 else 1_000_000_000)) in
+    let ends = Array.init (2 * n) (fun e -> (ids.(e / 2), e land 1 = 1)) in
+    (* A random matching of the ends. *)
+    for i = Array.length ends - 1 downto 1 do
+      let j = Random.State.int rnd (i + 1) in
+      let x = ends.(i) in
+      ends.(i) <- ends.(j);
+      ends.(j) <- x
+    done;
+    let links = ref [] in
+    for p = 0 to n - 1 do
+      let w, l = ends.(2 * p) and v, m = ends.((2 * p) + 1) in
+      if w <> v && Random.State.int rnd 5 > 0 then begin
+        links := (w, l, v, m) :: !links;
+        if Random.State.int rnd 20 = 0 then links := (v, m, w, l) :: !links
+      end
+    done;
+    if t mod 10 = 0 && !links <> [] then begin
+      incr faulty;
+      let w, l, _, _ = List.hd !links in
+      links := (if Random.State.bool rnd then (w, l, w, not l) else (w, l, w + 1, false)) :: !links
+    end;
+    let links = Array.of_list (List.rev !links) and directed = Random.State.bool rnd in
+    if outcome (fun () -> Line_merge.chains_with_cycles ~directed links) <> outcome (fun () -> reference ~directed links)
+    then incr bad
+  done;
+  (* One long path and many short ones (France's largest group: a few million links). *)
+  let n = 1_000_000 in
+  let links = Array.init (n - 1) (fun i -> if i mod 1000 = 999 then (3 * i, true, (3 * i) + 1, true) else ((3 * (i + 1)), false, 3 * i, true)) in
+  let t0 = Unix.gettimeofday () in
+  let got = Line_merge.chains_with_cycles links in
+  let t1 = Unix.gettimeofday () in
+  let want = reference links in
+  let t2 = Unix.gettimeofday () in
+  check
+    (Printf.sprintf
+       "chains_with_cycles = the previous implementation (3000 random cases, %d faulty; %d links: %.2f s, before %.2f s)"
+       !faulty (n - 1) (t1 -. t0) (t2 -. t1))
+    (!bad = 0 && got = want)
+    (Printf.sprintf "%d cases differ" !bad)
+
 let test_clip_lines () =
   let rnd = Random.State.make [| 17 |] in
   let reference ~cell lines =
@@ -1169,6 +1266,7 @@ let () =
   test_policy ();
   test_layering ();
   test_clip_lines ();
+  test_chains ();
   Array.iteri
     (fun i pbf -> if i > 0 then if Sys.file_exists pbf then test_extract pbf else Printf.printf "SKIP %s: missing\n" pbf)
     Sys.argv;

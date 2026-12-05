@@ -27,6 +27,7 @@ type t = {
   scratch : Scratch.t;
   types : Type.any array;
   mutable mem : Column.any array list;  (** In reverse. *)
+  mutable mem_arr : Column.any array array;  (** [mem] in order, once closed. *)
   mutable mem_bytes : int;
   mutable disk : disk option;
   mutable rows : int;
@@ -35,13 +36,14 @@ type t = {
 }
 
 let create scratch types =
-  { scratch; types; mem = []; mem_bytes = 0; disk = None; rows = 0; closed = false; source = None }
+  { scratch; types; mem = []; mem_arr = [||]; mem_bytes = 0; disk = None; rows = 0; closed = false; source = None }
 
 let of_table scratch types table columns =
   {
     scratch;
     types;
     mem = [];
+    mem_arr = [||];
     mem_bytes = 0;
     disk = None;
     rows = Table.length table;
@@ -50,6 +52,7 @@ let of_table scratch types table columns =
   }
 
 let length t = t.rows
+let types t = t.types
 let spilled t = t.disk <> None || t.source <> None
 
 let disk t =
@@ -120,7 +123,7 @@ let add_columns t (cols : Column.any array) =
     let bytes = columns_bytes cols in
     if not (Scratch.try_reserve t.scratch bytes) then begin
       spill t;
-      Scratch.force t.scratch bytes
+      Scratch.force ~site:"store chunk" t.scratch bytes
     end;
     t.mem <- cols :: t.mem;
     t.mem_bytes <- t.mem_bytes + bytes;
@@ -138,9 +141,12 @@ let add_to_disk t (cols : Column.any array) =
     t.rows <- t.rows + n
   end
 
+(* Once closed, a store is only read: several domains may read it at once (the chunks
+   in memory are an array, the files mapped). *)
 let close t =
   if not t.closed then begin
     t.closed <- true;
+    t.mem_arr <- Array.of_list (List.rev t.mem);
     match t.disk with
     | None -> ()
     | Some d ->
@@ -168,7 +174,9 @@ let disk_chunks t = match t.disk with None -> 0 | Some d -> d.count
 let chunk_count t =
   match t.source with
   | Some (table, _) -> Table.chunk_count table
-  | None -> disk_chunks t + List.length t.mem
+  | None ->
+      close t;
+      disk_chunks t + Array.length t.mem_arr
 
 let no_dict = Dict.create ()
 
@@ -182,18 +190,45 @@ let read_disk t d i =
       Column.Any (CF.read files.(j) ty ~dict i))
     t.types
 
-let chunks t =
-  close t;
-  let disk = match t.disk with None -> 0 | Some d -> d.count in
-  let mem = Array.of_list (List.rev t.mem) in
-  (disk, mem)
-
 let read t i =
   match t.source with
   | Some (table, columns) -> Table.read_chunk ~columns table i
   | None ->
-      let disk, mem = chunks t in
-      if i < disk then read_disk t (Option.get t.disk) i else mem.(i - disk)
+      close t;
+      let disk = disk_chunks t in
+      if i < disk then read_disk t (Option.get t.disk) i else t.mem_arr.(i - disk)
+
+(* Chunk [i] is held in memory by the store (reading it decodes nothing). *)
+let resident t i =
+  match t.source with
+  | Some _ -> false
+  | None ->
+      close t;
+      i >= disk_chunks t
+
+(* Some columns of chunk [i], by position. *)
+let read_columns t i positions =
+  let positions = Array.of_list positions in
+  match t.source with
+  | Some (table, columns) ->
+      let columns = Array.of_list columns in
+      Table.read_chunk ~columns:(Array.to_list (Array.map (fun p -> columns.(p)) positions)) table i
+  | None ->
+      close t;
+      let disk = disk_chunks t in
+      if i < disk then begin
+        let d = Option.get t.disk in
+        let files = Option.get d.files in
+        Array.map
+          (fun j ->
+            let (Type.Any ty) = t.types.(j) in
+            let dict = match d.dicts_arr.(i).(j) with Some dict -> dict | None -> no_dict in
+            Column.Any (CF.read files.(j) ty ~dict i))
+          positions
+      end
+      else
+        let cols = t.mem_arr.(i - disk) in
+        Array.map (fun j -> cols.(j)) positions
 
 let iter t f =
   let n = chunk_count t in
@@ -234,6 +269,7 @@ let free t =
   Scratch.release t.scratch t.mem_bytes;
   t.mem_bytes <- 0;
   t.mem <- [];
+  t.mem_arr <- [||];
   t.closed <- true;
   match t.disk with
   | None -> ()

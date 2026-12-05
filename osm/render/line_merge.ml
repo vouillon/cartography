@@ -52,56 +52,110 @@ let code way last = (2 * way) + Bool.to_int last
 let way_of e = e asr 1
 let is_last e = e land 1 = 1
 
+(* On int arrays: France's largest group (every residential road of the country, a
+   few million links) went through hash tables, boxed lists and polymorphic sorts. The
+   ways linked are numbered densely in increasing order (end [2 * i + last] of way [i]),
+   so that the output, one place per way, comes out in member order. *)
 let chains_with_cycles ?(directed = false) links =
-  let partner = Hashtbl.create (2 * Array.length links + 1) in
-  let link e f =
-    match Hashtbl.find_opt partner e with
-    | Some g when g <> f -> invalid_arg "Line_merge.chains: an end with two partners"
-    | _ -> Hashtbl.replace partner e f
+  let nl = Array.length links in
+  let ways =
+    let a = Array.make (2 * nl) 0 in
+    Array.iteri
+      (fun i (w, _, v, _) ->
+        a.(2 * i) <- w;
+        a.((2 * i) + 1) <- v)
+      links;
+    Array.sort Int.compare a;
+    (* Distinct. *)
+    let k = ref 0 in
+    Array.iteri
+      (fun i w ->
+        if i = 0 || w <> a.(!k - 1) then begin
+          a.(!k) <- w;
+          incr k
+        end)
+      a;
+    Array.sub a 0 !k
   in
+  let k = Array.length ways in
+  let index w =
+    let lo = ref 0 and hi = ref (k - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi) / 2 in
+      if ways.(mid) < w then lo := mid + 1 else hi := mid
+    done;
+    !lo
+  in
+  let partner = Array.make (2 * k) (-1) in
+  let link e f =
+    let g = partner.(e) in
+    if g >= 0 && g <> f then invalid_arg "Line_merge.chains: an end with two partners"
+    else partner.(e) <- f
+  in
+  (* In the links' order, so that the first faulty link raises. *)
   Array.iter
     (fun (w, l, v, m) ->
       if w = v then invalid_arg "Line_merge.chains: a way linked to itself";
-      let e = code w l and f = code v m in
+      let e = (2 * index w) + Bool.to_int l and f = (2 * index v) + Bool.to_int m in
       link e f;
       link f e)
     links;
-  let ways = Hashtbl.fold (fun e _ acc -> way_of e :: acc) partner [] |> List.sort_uniq compare |> Array.of_list in
-  let visited = Hashtbl.create (Array.length ways) in
-  let out = ref [] in
-  (* Walks from way [w], traversed backwards if [rev], until a free end or [w] again. *)
-  let walk ~cycle w rev =
-    let members = ref [] in
-    let rec go w rev =
-      Hashtbl.replace visited w ();
-      members := (w, rev) :: !members;
-      let exit = code w (not rev) in
-      match Hashtbl.find_opt partner exit with
-      | None -> ()
-      | Some e ->
-          let v = way_of e in
-          if not (Hashtbl.mem visited v) then go v (is_last e)
-    in
-    go w rev;
-    let members = List.rev !members in
-    let chain = List.fold_left (fun m (w, _) -> min m w) max_int members in
-    List.iteri (fun seq (member, reversed) -> out := ({ member; chain; seq; reversed }, cycle) :: !out) members
+  let visited = Array.make k false in
+  let out = Array.make k ({ member = 0; chain = 0; seq = 0; reversed = false }, false) in
+  let members = ref [||] and count = ref 0 in
+  let add i rev =
+    if !count = Array.length !members then begin
+      let a = Array.make (max 16 (2 * !count)) (0, false) in
+      Array.blit !members 0 a 0 !count;
+      members := a
+    end;
+    !members.(!count) <- (i, rev);
+    incr count
+  in
+  (* Walks from way [i], traversed backwards if [rev], until a free end or [i] again. *)
+  let walk ~cycle i rev =
+    count := 0;
+    let i = ref i and rev = ref rev and go = ref true in
+    while !go do
+      visited.(!i) <- true;
+      add !i !rev;
+      let exit = (2 * !i) + Bool.to_int (not !rev) in
+      let e = partner.(exit) in
+      if e < 0 then go := false
+      else begin
+        let v = e lsr 1 in
+        if visited.(v) then go := false
+        else begin
+          i := v;
+          rev := e land 1 = 1
+        end
+      end
+    done;
+    (* The chain's id: its smallest way (ways are numbered in increasing order). *)
+    let first = ref max_int in
+    for s = 0 to !count - 1 do
+      first := min !first (fst !members.(s))
+    done;
+    let chain = ways.(!first) in
+    for seq = 0 to !count - 1 do
+      let j, reversed = !members.(seq) in
+      out.(j) <- ({ member = ways.(j); chain; seq; reversed }, cycle)
+    done
   in
   (* Open chains, from their terminal of smaller id (directed: from the terminal whose
      first node is free, the chain's start, so that no member is reversed); then
      cycles, from their smallest way (unvisited ways are visited in increasing order). *)
-  Array.iter
-    (fun w ->
-      if not (Hashtbl.mem visited w) then
-        let first_free = not (Hashtbl.mem partner (code w false)) in
-        let last_free = not (Hashtbl.mem partner (code w true)) in
-        if first_free then walk ~cycle:false w false
-        else if last_free && not directed then walk ~cycle:false w true)
-    ways;
-  Array.iter (fun w -> if not (Hashtbl.mem visited w) then walk ~cycle:true w false) ways;
-  let a = Array.of_list !out in
-  Array.sort (fun (p, _) (q, _) -> compare p.member q.member) a;
-  a
+  for i = 0 to k - 1 do
+    if not visited.(i) then begin
+      let first_free = partner.(2 * i) < 0 and last_free = partner.((2 * i) + 1) < 0 in
+      if first_free then walk ~cycle:false i false
+      else if last_free && not directed then walk ~cycle:false i true
+    end
+  done;
+  for i = 0 to k - 1 do
+    if not visited.(i) then walk ~cycle:true i false
+  done;
+  out
 
 let chains ?directed links = Array.map fst (chains_with_cycles ?directed links)
 

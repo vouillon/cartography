@@ -25,6 +25,7 @@ val add_columns : t -> Column.any array -> unit
 val add_to_disk : t -> Column.any array -> unit
 (** Appends a chunk directly to disk (for runs that are written once and read later). *)
 
+val types : t -> Type.any array
 val length : t -> int
 (** Rows. *)
 
@@ -39,6 +40,14 @@ val chunk_lengths : t -> int array
 
 val read : t -> int -> Column.any array
 (** Chunk [i], in the order added (decoded from disk, or the one in memory). *)
+
+val read_columns : t -> int -> int list -> Column.any array
+(** [read_columns t i positions]: the columns at these positions of chunk [i] (only those
+    are decoded). Once closed (by {!chunk_count}, {!chunk_lengths} or a first read), a
+    store may be read from several domains at once. *)
+
+val resident : t -> int -> bool
+(** Chunk [i] is one the store holds in memory (not read from disk or a table). *)
 
 val iter : t -> (Column.any array -> unit) -> unit
 

@@ -24,3 +24,8 @@ val reset_peak : unit -> unit
 
 val to_string : usage -> string
 (** ["anon 1.23 GB, file 0.45 GB, ..."]. *)
+
+val over_budget : unit -> string
+(** The operators whose forced reservations took the budget's reservations beyond it
+    since {!reset_peak}, the largest excess first (["store chunk +0.12 GB (3x), ..."]),
+    or [""]. *)

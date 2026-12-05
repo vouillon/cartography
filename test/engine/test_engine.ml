@@ -1154,6 +1154,219 @@ let partitioned_lookup_test =
       && check_rows ~name:"partitioned lookup" expected actual
       && List.for_all (check_rows ~name:"partitioned lookup, chunked right table" expected) from_tables)
 
+(* The same on several domains, with a right side of wide rows (a list column) too large
+   for the budget and a left side large enough that the partitions' outputs are merged
+   back by ranges of left positions on the pool. Same rows in the same order as on one
+   domain without budget. *)
+module Rw = struct
+  let def = Table.define "rw"
+  let k = Table.int def "k"
+  let ys = Table.list def Type.int "ys"
+end
+
+let parallel_partitioned_lookup_test =
+  QCheck.Test.make ~name:"lookup join: partitioned on several domains, outputs merged by ranges" ~count:30
+    (arb
+       G.(quad (int_range 6000 16000) (int_range 2000 5000) (int_range 2 4)
+            (pair (oneof_list [ 16; 64; 512 ]) (oneof_list [ 150_000; 300_000; 600_000 ])))
+       (fun (n, m, d, (bs, budget)) -> Printf.sprintf "left=%d right=%d domains=%d batch=%d budget=%d" n m d bs budget))
+    (fun (n, m, domains, (batch_size, budget)) ->
+      let st = Random.State.make [| n; m; domains |] in
+      let lt =
+        Table.build Lk.def
+          [
+            Table.values_opt Lk.k (List.init n (fun _ -> if Random.State.int st 30 = 0 then None else Some (Random.State.int st (2 * m))));
+            Table.values Lk.x (List.init n Fun.id);
+          ]
+      in
+      let keys = Array.init m (fun i -> 2 * i) in
+      for i = m - 1 downto 1 do
+        let j = Random.State.int st (i + 1) in
+        let t = keys.(i) in
+        keys.(i) <- keys.(j);
+        keys.(j) <- t
+      done;
+      let rt =
+        Table.build Rw.def ~unique:[ Rw.k ]
+          [ Table.values Rw.k (Array.to_list keys); Table.values Rw.ys (List.map (fun k -> List.init 30 (fun i -> k + i)) (Array.to_list keys)) ]
+      in
+      let q = Q.scan lt |> Q.left_join ~on:[ (Lk.k, Rw.k) ] (Q.scan rt) in
+      let sequential = Q.to_rows ~batch_size q in
+      Config.set_domains domains;
+      Config.set_memory_budget (Some budget);
+      let parallel =
+        Fun.protect
+          ~finally:(fun () ->
+            Config.set_domains 1;
+            Config.set_memory_budget None)
+          (fun () -> Q.to_rows ~batch_size q)
+      in
+      Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 1
+      && check_rows ~name:"partitioned, parallel" sequential parallel
+      && (Engine_exec.Budget.reserved () = 0
+         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+      && (scratch_entries () = []
+         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+
+(* Joins in parallel pipelines: the left rows cut into pieces (the row groups of a
+   chunked scan, or pieces of a sort's output of [chunk_rows] rows), each piece joined in
+   a pool task, the merge join seeking its first key in the shared right side; then a
+   projection and a filter above the join, in the same tasks. Keys repeat on both sides
+   (runs straddle pieces and right chunks), with nulls, on an int key or a string and an
+   int; the right side a chunked stored table (read in place) or a filtered one (copied
+   to a store, spilled under a budget). Same rows in the same order as on one domain,
+   and the reference's rows. *)
+let parallel_join_test =
+  let gen =
+    G.(
+      let key = option ~ratio:0.9 (int_range 0 30) in
+      let k2 = option ~ratio:0.95 (oneof_list [ "a"; "b"; "c" ]) in
+      let row = triple key k2 (int_range (-5) 50) in
+      let* n = int_range 0 500 in
+      let* m = int_range 0 400 in
+      let* left = list_size (return n) row in
+      let* right = list_size (return m) row in
+      let* kind = oneof_list [ R.Inner; R.Left; R.Semi; R.Anti ] in
+      let* keys = oneof_list [ K1; K12 ] in
+      let* left_sorted = bool in
+      let* right_filtered = bool in
+      let+ params =
+        quad (oneof_list [ 1; 2; 7; 64 ]) (pair (int_range 1 40) (int_range 1 40)) (oneof_list [ 2; 3; 4 ])
+          (pair (oneof_list [ None; Some 500; Some 20_000 ]) (oneof_list [ 1; 3; 50; 65_536 ]))
+      in
+      (left, right, kind, keys, left_sorted, right_filtered, params))
+  in
+  QCheck.Test.make ~name:"parallel joins: pieces joined by tasks = one domain = reference" ~count:300
+    (arb gen (fun (l, r, kind, keys, ls, rf, (bs, (lc, rc), d, (budget, cr))) ->
+         Printf.sprintf "%s %s left=%d (sorted %b, chunk %d) right=%d (filtered %b, chunk %d) batch=%d domains=%d budget=%s chunk_rows=%d"
+           (kind_name kind) (match keys with K1 -> "k1" | _ -> "k1,k2") (List.length l) ls lc (List.length r) rf rc bs d
+           (match budget with None -> "none" | Some b -> string_of_int b) cr))
+    (fun (left, right, kind, keys, left_sorted, right_filtered, (batch_size, (lc, rc), domains, (budget, chunk_rows))) ->
+      let to_row (k, s, v) =
+        [ (match k with Some k -> Value.Int k | None -> Value.Null);
+          (match s with Some s -> Value.String s | None -> Value.Null); Value.Int v ]
+      in
+      let a = List.map (fun r -> to_row r @ [ Value.Float 0.5 ]) left in
+      let b = List.map (fun r -> to_row r @ [ Value.List [ Value.Int 1 ] ]) right in
+      let pos = key_positions keys in
+      let a, ta =
+        if left_sorted then sorted_table (fun ~sorted_by rows -> build_a ~sorted_by rows) a_columns pos a
+        else (a, build_a a)
+      in
+      let b, tb = sorted_table (fun ~sorted_by rows -> build_b ~sorted_by rows) b_columns pos b in
+      let ta = chunked lc A.def ta and tb = chunked rc B.def tb in
+      let right_q, b =
+        if right_filtered then
+          (Q.scan tb |> Q.filter E.(B.w > int 3), List.filter (fun r -> match R.get r 2 with Value.Int w -> w > 3 | _ -> false) b)
+        else (Q.scan tb, b)
+      in
+      let join =
+        match kind with R.Inner -> Q.join | R.Left -> Q.left_join | R.Semi -> Q.semi_join | R.Anti -> Q.anti_join
+      in
+      let q =
+        Q.scan ta |> join ~on:(on_of keys) right_q
+        |> Q.with_column "c" E.(A.v * int 2)
+        |> Q.filter E.(col "c" <> int 8)
+      in
+      let width = match kind with R.Inner | R.Left -> 8 | _ -> 4 in
+      let expected =
+        R.join kind ~lkeys:pos ~rkeys:pos ~right_width:4 a b
+        |> List.map (fun r ->
+               r @ [ (match R.get r 2 with Value.Int v -> Value.Int (2 * v) | _ -> Value.Null) ])
+        |> List.filter (fun r -> R.get r width <> Value.Int 8)
+      in
+      let sequential = Q.to_rows ~batch_size q in
+      Config.set_domains domains;
+      Config.set_memory_budget budget;
+      Config.set_parallel_chunk_rows chunk_rows;
+      let parallel =
+        Fun.protect
+          ~finally:(fun () ->
+            Config.set_domains 1;
+            Config.set_memory_budget None;
+            Config.set_parallel_chunk_rows 65_536)
+          (fun () -> Q.to_rows ~batch_size q)
+      in
+      check_bags ~name:"reference" expected sequential
+      && check_rows ~name:"parallel" sequential parallel
+      && (Engine_exec.Budget.reserved () = 0
+         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+      && (scratch_entries () = []
+         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+
+(* A limit over a parallel join stops the query early: the pieces in flight are waited
+   for before the right side's store is freed; nothing stays reserved. *)
+let parallel_join_limit_test =
+  QCheck.Test.make ~name:"parallel joins: a limit stops early, releasing everything" ~count:60
+    (arb G.(triple (int_range 0 3000) (int_range 0 50) (oneof_list [ 2; 4 ])) (fun (n, k, d) ->
+         Printf.sprintf "n=%d limit=%d domains=%d" n k d))
+    (fun (n, k, domains) ->
+      let lt =
+        chunked 50 Lk.def
+          (Table.build Lk.def ~sorted_by:[ Lk.k ]
+             [ Table.values_opt Lk.k (List.init n (fun i -> Some (i / 3))); Table.values Lk.x (List.init n Fun.id) ])
+      in
+      let rt =
+        chunked 20 Rk.def
+          (Table.build Rk.def ~sorted_by:[ Rk.k ]
+             [ Table.values Rk.k (List.init 2000 (fun i -> i / 2)); Table.values Rk.y (List.init 2000 string_of_int) ])
+      in
+      let q = Q.scan lt |> Q.join ~on:[ (Lk.k, Rk.k) ] (Q.scan rt |> Q.filter E.(Rk.k >= int 0)) |> Q.limit k in
+      let sequential = Q.to_rows q in
+      Config.set_memory_budget (Some 3000);
+      Config.set_domains domains;
+      Config.set_parallel_chunk_rows 7;
+      let parallel =
+        Fun.protect
+          ~finally:(fun () ->
+            Config.set_memory_budget None;
+            Config.set_domains 1;
+            Config.set_parallel_chunk_rows 65_536)
+          (fun () -> Q.to_rows q)
+      in
+      check_rows ~name:"limit" sequential parallel
+      && (Engine_exec.Budget.reserved () = 0
+         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+      && (scratch_entries () = []
+         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+
+(* Sorts spilling runs whose final merge runs by ranges of keys on several domains: narrow
+   rows (the data a quarter of what buffering them reserves), a budget between the two,
+   so that runs are written and the ranges in flight fit. Keys repeat (ties keep the
+   input order), with nulls. Same rows in the same order as on one domain without budget,
+   and the reference's stable sort. *)
+let parallel_sort_merge_test =
+  QCheck.Test.make ~name:"sorts: spilled runs merged by ranges on the pool = one domain" ~count:60
+    (arb
+       G.(quad (int_range 2000 12000) (oneof_list [ 5; 300; 100_000 ]) (int_range 2 4)
+            (pair (oneof_list [ 16; 64; 256 ]) (int_range 18 40)))
+       (fun (n, keys, d, (bs, per)) -> Printf.sprintf "n=%d keys=%d domains=%d batch=%d budget=%d*n" n keys d bs per))
+    (fun (n, nkeys, domains, (batch_size, per_row)) ->
+      let st = Random.State.make [| n; nkeys; domains |] in
+      let ks = List.init n (fun _ -> if Random.State.int st 20 = 0 then None else Some (Random.State.int st nkeys)) in
+      let lt = Table.build Lk.def [ Table.values_opt Lk.k ks; Table.values Lk.x (List.init n Fun.id) ] in
+      let q = Q.scan lt |> Q.order_by [ Lk.k ] in
+      let expected =
+        List.stable_sort compare (List.mapi (fun i k -> (k, i)) ks)
+        |> List.map (fun (k, i) -> [ (match k with Some k -> Value.Int k | None -> Value.Null); Value.Int i ])
+      in
+      let sequential = Q.to_rows ~batch_size q in
+      Config.set_domains domains;
+      Config.set_memory_budget (Some (per_row * n));
+      let parallel =
+        Fun.protect
+          ~finally:(fun () ->
+            Config.set_domains 1;
+            Config.set_memory_budget None)
+          (fun () -> Q.to_rows ~batch_size q)
+      in
+      check_rows ~name:"reference" expected sequential
+      && check_rows ~name:"parallel" sequential parallel
+      && (Engine_exec.Budget.reserved () = 0
+         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+      && (scratch_entries () = []
+         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+
 (* A failure in the middle of a query (a user function raising on some row), under a
    tiny budget (sorts spilling runs, written by tasks on several domains, join build sides
    spilled): the exception comes out unchanged, nothing stays reserved, no scratch file
@@ -1951,6 +2164,10 @@ let () =
       budget_test;
       partitioned_lookup_test;
       domains_test;
+      parallel_join_test;
+      parallel_sort_merge_test;
+      parallel_partitioned_lookup_test;
+      parallel_join_limit_test;
       failure_test;
       unit "planner: sort elision" elision_tests;
       unit "naming: sketch 2 join, typed rows" naming_tests;

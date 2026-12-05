@@ -13,3 +13,33 @@ val merge :
     gives the order of the stable sort. Output batches have at most [batch_size] rows. *)
 
 val compare_rows : int list -> Column.any array -> int -> Column.any array -> int -> int
+
+(** {1 Parallel merge} *)
+
+type run
+(** A sorted run whose chunks can be read in any order, from several domains. *)
+
+val run_of_chunks : Column.any array array -> run
+val run_of_store : keys:int list -> Store.t -> run
+(** [keys]: the key positions (only those columns are decoded to find the ranges). *)
+
+val run_chunks : run -> int
+(** Its non-empty chunks. *)
+
+val parallel_merge :
+  ?scratch:Scratch.t ->
+  batch_size:int ->
+  keys:int list ->
+  range_rows:int ->
+  Type.any array ->
+  run array ->
+  (Batch.t -> unit) ->
+  unit
+(** The rows of {!merge} over the runs, in the same order: cut into ranges of keys of
+    about [range_rows] rows (splitters among the first rows of the runs' chunks; equal
+    keys always in one range), each range merged by a pool task, the outputs emitted in
+    order (each counted in the budget of [scratch] until emitted). A range never adds
+    strings to a database's dictionary ({!Dict.persistent}: the order would depend on
+    scheduling); a range that would is merged on the calling domain with all the rows
+    after it, as {!merge} does, so that the rows and the strings added come in the same
+    order. *)

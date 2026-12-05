@@ -42,8 +42,8 @@ let try_reserve t n =
        true
      end
 
-let force t n =
-  Budget.force n;
+let force ?site t n =
+  Budget.force ?site n;
   ignore (Atomic.fetch_and_add t.reserved n : int)
 
 let release t n =

@@ -545,3 +545,321 @@ end: 32 GiB (`du`): `france.db` 15 GiB (base 7.7, geometry 5.6, routing tables
 web logs), logs, screenshots, binaries. Removed: `france.routing` (rebuilt identically in 11 minutes
 by `routing-pack --reuse`), the render tables of `france.db` (rebuilt by
 `render-chunks`), the debug binaries and the old routing-rs traces.
+
+## Build speed, round one
+
+Goal: geometry assembly and render faster through better algorithms and more
+concurrency, with outputs byte-identical to the M10 step 1 binary (commit 0a91344,
+saved as `osmq-base`) for every domain count and budget.
+
+How identity was checked:
+- **IdF and Luxembourg assembly:** every column file of `geometry/`, `render/` and
+  `_strings` compared with `osmq-base`'s (`diff -rq`), at `--memory 4G` and, for IdF,
+  also at `--memory 160M`, where every sort and join spills.
+- **IdF render:** the render tables and `idf.chunks`, at `--memory 4G` (twice) and
+  `160M`.
+- **Not compared:** `idf.map`, which differs from byte 9. The other agent's uncommitted
+  map manifest change (`osm/render/format/`) is in the tree.
+- **Determinism across domains and budgets:** the m4 gate (`test/m4/test_out_of_core.ml`)
+  and the new engine tests below.
+
+How it was measured:
+- Every run under `capped 6G` with 4 domains.
+- Base and new alternated, on a shared laptop. Load from the user's work makes wall
+  times vary by 2–4×.
+- "Busy": CPU / wall, from the cgroup's CPU counter sampled every second.
+- "Serial": the share of seconds with under 1.5 cores busy.
+
+### The changes
+
+1. **Parallel merge joins and the operators above them** (`engine/exec/exec.ml`,
+   `join_op.ml`, `store.ml`).
+   - **Where it applies:** a pipeline of filters, projections, flat maps, merge joins and
+     lookup joins now runs in pool tasks, results pushed in input order.
+   - **The left input:** cut either into the row groups of its scan (zone maps prune
+     them), or into pieces of about `chunk_rows` rows when it is not a scan (a sort, a
+     group by, another join).
+   - **The right side of a merge join:** a shared, closed store, never copied when it is
+     a stored table.
+     - Each task seeks its first left key by binary search over the first keys of the
+       right chunks, then within the chunk.
+     - Decoded right chunks are reference-counted and shared between tasks, with the
+       last `2 × domains` idle ones kept. Without this, the chunks at piece boundaries
+       were decoded twice.
+   - **Lookup joins:** they build their index once and probe it from every task. A
+     partitioned one, whose right side does not fit, feeds the pieces above it.
+   - **Budget:** pieces in flight are counted (inputs and outputs), and at most
+     `domains` of them are in flight.
+   - **Tests** (`test/engine/test_engine.ml`):
+     - `parallel joins: pieces joined by tasks = one domain = reference`: 300 cases,
+       4 join kinds, 1 or 2 keys, nulls, repeated keys straddling pieces and chunks,
+       2–4 domains, budgets from none to 500 bytes, chunk_rows from 1.
+     - `parallel joins: a limit stops early`.
+     - Breaking the seek by one row makes these tests and the domains test fail.
+2. **Parallel final merge of the external sort** (`engine/exec/merge.ml`,
+   `sort_op.ml`).
+   - **The algorithm:** splitter keys are taken among the first rows of the runs'
+     chunks, and each run is cut at the first row not below each splitter by binary
+     search, so equal keys stay in one range. The ranges are merged by pool tasks and
+     emitted in order: the same rows in the same order as the loser tree.
+   - **Where it is used:** a spilled sort's runs and the partitioned lookup join's
+     output merge.
+   - **Where it is not:** the in-memory parallel sort keeps the loser tree. Merged by
+     ranges, its runs took 0.5 GB more on IdF at `4G` (`polygons` 2.55 → 3.09 GB of
+     budget, anon 2.54 → 3.06 GB) for no gain in wall: 44.9 s without against
+     49–54 s with.
+   - **Range size:** a range must cover at least two chunks of every run, because a
+     range decodes every chunk it overlaps. With smaller ranges, IdF's `polygons` sort
+     at `--memory 160M` (902 runs) took 76 s of CPU instead of 38.
+   - **Budget:** the ranges in flight must fit half the budget, and their outputs are
+     reserved up front with `try_reserve`. Otherwise the merge stays on one domain.
+     - So at IdF scale and `160M`, only the `points` and `relations` sorts merge in
+       parallel.
+     - At France scale and `2G`, the large sorts meet the rule. The France run below
+       is the check.
+   - **Database dictionary:** a range never adds strings to it (`Dict.persistent`),
+     since the order would depend on scheduling. A range that would merges the rest
+     on the calling domain, so the rows and the dictionary come out as with the serial
+     merge.
+   - **Tests:**
+     - `Merge.parallel_merge = Merge.merge` (test_exec, 400 cases): empty chunks, spilled
+       and in-memory runs, ranges of one row, 1–4 domains, runs on the database's
+       dictionary and runs on private ones. The outputs are written to the dictionary
+       as a table writer does, and the dictionary must come out the same.
+     - `sorts: spilled runs merged by ranges on the pool = one domain`.
+     - `lookup join: partitioned on several domains, outputs merged by ranges`.
+     - Mutations caught: dropping a range fails four tests; breaking ties fails three;
+       disabling the dictionary guard fails the merge test.
+3. **Line merge chains on int arrays** (`osm/render/line_merge.ml`).
+   - **The algorithm:** ways sorted and numbered densely, partners in an int array,
+     chains walked iteratively. The same chains, ids and errors as before.
+   - **Speed:** 1 M links in 0.71 s instead of 3.03 s. The test in
+     `test/render/test_chunks.ml` checks it against a copy of the previous code on 3,000
+     random inputs (291 of them faulty).
+   - **On IdF:** no measurable change in render's line merge (48.5 / 59.5 s CPU before,
+     61.3 / 60.3 s after, within the noise). The chain function is not where IdF's line
+     merge spends its time.
+4. **Polygon shattering by column** (`spatial/geom/clip.ml`, `osm/render/tiers.ml`).
+   - **The algorithm:** a polygon is clipped to each column of cells once (the two x
+     passes of Sutherland–Hodgman), and then only the y passes run per cell of the
+     column. Before, all four passes ran per cell.
+   - **Speed, in isolation** (`spatial/test/bench_geom.exe`, a ring cut into a grid's
+     cells): n = 20,000, 32 × 32 cells: 1.19 → 0.06 s; n = 100,000, 64 × 64 cells:
+     24.2 → 0.56 s.
+   - **In the build, not isolated:** France's tiers 1–3 took 230 / 480 / 1,310 s
+     against 204 / 551 / 1,149 s in the reference, and IdF's tiers at `160M` were also a
+     little slower. Those times include chunk building and other loads; this round did
+     not measure what share of a tier shattering takes.
+   - **Test:** `clip_column_same` checks the result against `Clip.polygon` for every
+     cell.
+5. **Hilbert key by table** (`spatial/hilbert.ml`).
+   - **Why it works:** the level-by-level rotations only swap and complement the
+     coordinates, so a 4-state machine and a table of 4 states × 16 × 16 give 8 bits
+     of key per lookup, without allocation.
+   - **Speed:** at order 31, 45 ns per key instead of 289 ns.
+   - **On IdF** (`--memory 160M`, `perf`): 1.03% → 0.14% of cycles. On France it was
+     0.7% of assembly's samples, so about 25 s of CPU.
+   - **Test:** `spatial/test/test_hilbert.ml` compares the keys bit for bit with the
+     previous code, kept as `Hilbert.key_reference`: random points at every order,
+     corners and bit patterns, the extreme OSM coordinates.
+6. **Over-budget report** (`engine/exec/budget.ml`, the stage line in
+   `tools/osmq.ml`).
+   - Forced reservations are labelled by operator. A stage line now ends with the
+     operators that took the reservations beyond the budget, e.g.
+     `over budget: parallel scan output +0.21 GB (57x), sort buffer +0.20 GB (900x)`
+     (IdF `polygons` at `160M`).
+
+### IdF before and after
+
+The final code (every change above), base and new alternated, twice each.
+
+Assembly (`--memory 4G`):
+
+| run | wall | CPU (user+sys) | busy | serial | anon peak |
+| :-- | --: | --: | --: | --: | --: |
+| base 1 | 63.2 s | 154.2 s | 2.44 | 10% | 2.54 GB |
+| new 1 | 50.1 s | 167.8 s | 3.33 | 0% | 2.55 GB |
+| base 2 | 62.1 s | 154.0 s | 2.47 | 8% | 2.55 GB |
+| new 2 | 47.0 s | 158.5 s | 3.33 | 0% | 2.55 GB |
+
+Stages, base run 2 against new run 2 (CPU / wall):
+
+| stage | base | new |
+| :-- | :-- | :-- |
+| `way_shapes` | 25.9 / 16.3 s | 27.1 / 7.4 s |
+| `polygons` | 24.5 / 11.7 s | 24.2 / 8.1 s |
+| `lines` | 8.4 / 3.7 s | 8.2 / 2.8 s |
+| `points` | 12.9 / 4.6 s | 19.8 / 5.8 s |
+
+What the numbers say:
+
+- **Wall:** −20 to −25% (busy 2.45 → 3.33, nothing serial left at this budget).
+- **CPU:** +3 to +9%. With 3.3 of 4 cores busy (8 threads), each core runs slower,
+  so the same work costs more CPU seconds.
+- **Anon peak:** unchanged.
+
+Assembly (`--memory 160M`), where everything spills:
+
+| run | wall | CPU | busy | serial | anon peak |
+| :-- | --: | --: | --: | --: | --: |
+| base | 83.6 s | 209.4 s | 2.49 | 15% | 1.17 GB |
+| new | 83.7 s | 225.2 s | 2.71 | 12% | 1.07 GB |
+
+What the numbers say:
+
+- **No gain at this budget.** The final merges stay on one domain (their ranges would
+  not fit), and the parallel pipelines' outputs in flight shrink the sorts' buffers,
+  which then write more runs (see "What remains").
+
+Render (`--memory 4G`, from the same assembled database):
+
+| run | wall | CPU | busy | serial | anon peak | tier 3 | line merge CPU |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| base 1 | 110.0 s | 261.6 s | 2.39 | 21% | 2.66 GB | | |
+| new 1 | 110.1 s | 264.8 s | 2.42 | 18% | 2.65 GB | | |
+| base 2 | 109.9 s | 254.8 s | 2.33 | 25% | 2.67 GB | 60.1 s | 49.9 s |
+| new 2 | 136.6 s | 304.5 s | 2.25 | 30% | 2.66 GB | 69.0 s | 67.9 s |
+| base, `160M` | 175.1 s | 331.9 s | 1.92 | 38% | 0.48 GB | 75.0 s | 71.7 s |
+| new, `160M` | 168.0 s | 334.0 s | 2.01 | 38% | 0.45 GB | 71.7 s | 87.3 s |
+
+What the numbers say:
+
+- **No render gain shown on IdF.** The runs differ by up to 25% under the same binary
+  (new 1 against new 2).
+- An earlier pair of the same comparison (under more load, before the last changes)
+  gave 121 / 132 s against 113 / 112 s.
+- **The longest serial part is chunk building** (`osm/render/chunk_build.ml`, not
+  changed here): from about 51 s to 91 s of a 112 s run, at 1.4–1.6 cores.
+
+### The partitioned lookup join over its budget
+
+This is the 3.21 GB reserved at a 2 GB budget in France's `way_shapes`.
+
+**What the over-budget report shows.** In France run 1:
+
+- `lookup partition +1.04 GB (49x)` and `store chunk +1.04 GB (78,372x)`.
+- On IdF at `160M`: +0.08 GB, half the budget there too.
+
+**The cause.** The probe rows (the left input numbered and split by partition) fill
+the budget while the left input comes in. When the partitions are joined, `domains` at
+a time, each forces its right side (up to `budget / (2 × domains)`) on top of them.
+
+From then on, every output store is over budget and spills at every batch.
+
+**The fix** (`engine/exec/join_op.ml`):
+
+- Before the joins, the probes go to disk if the partitions joined at once would not
+  fit beside them.
+- A partition finished while over budget spills its output.
+
+**The effect, same outputs:**
+
+| | budget peak | excess | anon | wall |
+| :-- | --: | --: | --: | --: |
+| France `way_shapes`, before | 3.19 GB | +1.04 GB | 3.77 GB | 608 s |
+| France `way_shapes`, after | 2.42 GB | +0.27 GB | 2.99 GB | 563 s |
+| IdF at `160M`, before | 0.25 GB | +0.08 GB | 0.33 GB | |
+| IdF at `160M`, after | 0.18 GB | +0.02 GB | 0.25 GB | |
+
+**What remains.** About 60,000 single-batch spills: the outputs of the partitions in
+flight still spill at every batch once the budget is full.
+
+### France
+
+France ran on a copy of `france.db` in this round's scratch directory, at `--memory 2G`
+with 4 domains under `capped 6G`. Single runs, compared with the M10 step 1 runs in
+`osm-ng-scratch/france/logs` (other loads, the reference assembly under `perf -F 99`),
+so the walls are indicative only.
+
+**Identity.**
+
+- Assembly: `geometry/` byte-identical in both runs.
+- Render: `france.chunks` byte-identical.
+- Not compared:
+  - The render tables, since the original database no longer has them.
+  - `france.map`, because of the format change in the tree.
+
+**Every stage fits in 6G.**
+
+- Anon peaks: 4.44 and 4.58 GB in assembly, 3.39 GB in render.
+- The cgroup's peak reaches the cap: that is page cache, reclaimed, and no job was killed.
+
+| run | wall | CPU | busy | serial | anon peak |
+| :-- | --: | --: | --: | --: | --: |
+| assembly, M10 step 1 (`perf -F 99`) | 1,825 s | 3,883 s | | | 4.31 GB |
+| assembly, new, run 1 | 1,587 s | 3,830 s | 2.43 | 28% | 4.44 GB |
+| assembly, new, run 2 (with the partition fix) | 1,558 s | 3,873 s | 2.51 | 26% | 4.58 GB |
+| render, M10 step 1 | 3,022 s (suspension excluded) | 5,520 s | | | 3.78 GB |
+| render, new | 2,712 s | 5,385 s | 2.00 | 44% | 3.39 GB |
+
+Assembly stages (CPU / wall):
+
+| stage | M10 step 1 | new, run 1 | new, run 2 |
+| :-- | :-- | :-- | :-- |
+| `way_shapes` | 1,241 / 611 s | 1,222 / 608 s | 1,157 / 563 s |
+| `ways` | 405 / 170 s | 449 / 141 s | 384 / 120 s |
+| `areas` | 1,156 / 383 s | 953 / 303 s | 1,051 / 335 s |
+| `polygons` | 517 / 360 s | 588 / 277 s | 629 / 293 s |
+| `lines` | 169 / 109 s | 233 / 122 s | 199 / 88 s |
+| `points` | 149 / 86 s | 177 / 68 s | 220 / 85 s |
+
+What the numbers say:
+
+- **Assembly: about −15% wall.**
+  - It comes from `polygons`, `ways`, `lines` and `points` running their joins on all
+    domains, and from `way_shapes` in run 2.
+- **CPU is not lower in the stages changed.**
+  - It rose: `polygons` 517 → 588 / 629 s, `lines` 169 → 233 / 199 s, `points`
+    149 → 177 / 220 s.
+  - The total stays near 3,850 s only because `areas`, which did not change, took less
+    (1,156 → 953 / 1,051 s).
+  - The cause of the rise is not known. Candidates:
+    - slower cores when all of them are busy (seen on IdF too);
+    - the shared right chunks decoded by several tasks;
+    - load.
+- **Render: −10% wall, outside the tiers.**
+  - The line merge took 987 → 856 s CPU and the labels 650 s.
+  - Tiers 0–3 took 76 / 230 / 480 / 1,310 s, against 86 / 204 / 551 / 1,149 s.
+  - Render still runs 44% of its wall on at most 1.5 cores. After the first 20 minutes
+    it is mostly under 2 cores: tier 3's chunks (1,164 s CPU, `chunk_build.ml`) and the
+    labels.
+- **Which binary.**
+  - France render and assembly run 1 used the binary without the partition fix, the
+    Hilbert table and the in-memory merge change.
+  - Assembly run 2 had the partition fix, but not the Hilbert table or the in-memory
+    merge change.
+
+### What remains, ranked
+
+By expected gain on France:
+
+1. **Chunk building in render** (`osm/render/chunk_build.ml`; another agent's file,
+   not changed here).
+   - On France, 1,164 s of CPU in tier 3, at about 1.5 cores.
+   - On IdF, the longest serial window of render (51–91 s of 112 s, at 1.5 cores).
+   - Encoding the chunks of a tier on all domains would take about 15 minutes off
+     France's render.
+2. **The start and the middle of `way_shapes`.**
+   - Its first two minutes run at 1.1–1.2 cores: the probe side is split by partition
+     on one domain.
+   - 360–540 s run at 1.65 cores: the merge of the partitions' outputs back into
+     the left order.
+   - That merge stays on one domain because its run chunks are small, from the spills
+     at every batch above. Writing partition outputs in chunks of about 1 MB would let
+     it run by ranges.
+   - The ordered approach of the earlier list (sort the node references, merge with
+     `nodes`) is still open.
+3. **Render's line merge and labels** (856 + 650 s CPU on France).
+   - The chain function is no longer a cost (0.7 s per million links).
+   - What remains are the sorts and group-bys around it, and the one group per class.
+     Splitting by connected component needs a component pass first: not done.
+4. **Small budgets and the parallel pipelines.**
+   - Up to `2 × domains` row-group outputs of a parallel scan wait to be pushed,
+     counted in the budget.
+   - At small budgets they starve the sort above: IdF `polygons` at `160M` wrote
+     902 runs of about 1 MB (`parallel scan output +0.21 GB` in the over-budget report).
+   - Sizing the window of `parallel_chunks` by the budget would bound it.
+5. **Not done:**
+   - Item 2 of the earlier list (the union right side without a copy).
+   - A pipelined writer.
+   - Items 5–8 (GC, codec).

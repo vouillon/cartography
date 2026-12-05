@@ -10,6 +10,7 @@ module T = Engine_core.Type
 module V = Engine_core.Value
 module R = Engine_plan.Rexpr
 module X = Engine_exec
+module D = Engine_core.Dict
 
 (* ---- Columns ---- *)
 
@@ -407,9 +408,152 @@ let chunked_test =
                    (List.filteri (fun i _ -> i < List.length chunks - 1) chunks)
                    (List.tl chunks))))
 
+(* Merge.parallel_merge against Merge.merge: sorted runs (keys repeating within and across
+   runs, with nulls) cut into chunks of random lengths, empty ones included, held in
+   memory or in spilled stores; cut into ranges as small as one row, on 1 to 4 domains.
+   The same rows in the same order (the third column numbers the rows of each run, so
+   that a tie broken the wrong way shows). *)
+let parallel_merge_test =
+  let gen =
+    G.(
+      let row = pair (option ~ratio:0.85 (int_range 0 12)) (option ~ratio:0.9 (oneof_list [ "a"; "b"; "zz" ])) in
+      let run = pair (list_size (int_range 0 200) row) (list_size (int_range 1 8) (oneof_list [ 0; 1; 3; 17; 60 ])) in
+      let* runs = list_size (int_range 1 6) (triple run bool bool) in
+      let+ params = quad (oneof_list [ [ 0 ]; [ 0; 1 ]; [ 1 ] ]) (oneof_list [ 1; 2; 5; 40; 1000 ]) (int_range 1 4) (oneof_list [ 1; 3; 64 ]) in
+      (runs, params))
+  in
+  QCheck.Test.make ~name:"Merge.parallel_merge = Merge.merge (ranges of keys on the pool)" ~count:400
+    (QCheck.make
+       ~print:(fun (runs, (keys, range_rows, d, bs)) ->
+         Printf.sprintf "runs=%s keys=%s range_rows=%d domains=%d batch=%d"
+           (String.concat ";"
+              (List.map
+                 (fun ((rows, cuts), stored, persistent) ->
+                   Printf.sprintf "%d rows%s%s cut %s" (List.length rows) (if stored then " stored" else "")
+                     (if persistent then " persistent" else "")
+                     (String.concat "," (List.map string_of_int cuts)))
+                 runs))
+           (String.concat "," (List.map string_of_int keys)) range_rows d bs)
+       gen)
+    (fun (runs, (keys, range_rows, domains, batch_size)) ->
+      let types = [| T.Any T.Int; T.Any T.String; T.Any T.Int |] in
+      (* The strings of a run: on the database's dictionary [db] (shared by such runs), or
+         on its own with strings of its own, which a merge adds to [db] when its builder
+         is on [db]. *)
+      let sorted_run db r ((rows, _), _, persistent) =
+        let strings =
+          let b = C.Builder.create ?dict:(if persistent then Some db else None) T.String in
+          List.iter
+            (fun (_, s) ->
+              match s with
+              | None -> C.Builder.add_null b
+              | Some s -> C.Builder.add b (if persistent then s else s ^ string_of_int r))
+            rows;
+          C.Builder.finish b
+        in
+        let cols =
+          [|
+            C.Any (C.of_options T.Int (List.map fst rows));
+            C.Any strings;
+            C.Any (C.of_list T.Int (List.mapi (fun i _ -> (r * 1000) + i) rows));
+          |]
+        in
+        let perm = X.Permutation.sort_by_comparison cols keys in
+        Array.map (fun (C.Any c) -> C.Any (C.gather c perm)) cols
+      in
+      (* Chunks of the lengths [cuts] in turn (then the rest), empty ones included. A
+         non-empty length always among them: with only zeros, the cutting never ended
+         (an endless list of empty chunks took 9 GB before the kernel killed it). *)
+      let cut cols cuts =
+        let n = X.Store.columns_length cols in
+        let cuts = Array.of_list (if List.for_all (( = ) 0) cuts then cuts @ [ 5 ] else cuts) in
+        let rec go pos k acc =
+          if pos >= n then List.rev acc
+          else
+            let len = min (n - pos) cuts.(k mod Array.length cuts) in
+            go (pos + len) (k + 1) (Array.map (fun (C.Any c) -> C.Any (C.sub c ~pos ~len)) cols :: acc)
+        in
+        Array.of_list (go 0 0 [])
+      in
+      let rows_of batches =
+        List.concat_map
+          (fun (b : Engine_core.Batch.t) ->
+            List.init b.length (fun i -> Array.to_list (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
+          batches
+      in
+      let new_db () =
+        let d = D.create () in
+        List.iter (fun s -> ignore (D.add d s : int)) [ "b"; "a" ];
+        D.set_persistent d;
+        d
+      in
+      let db_strings d = List.init (D.size d) (D.get d) in
+      X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+          (* Two copies of the runs, each with its database dictionary: one merged by
+             [merge], the other by [parallel_merge]. *)
+          let chunked db = List.mapi (fun r ((_, cuts), _, _ as run) -> cut (sorted_run db r run) cuts) runs in
+          let db1 = new_db () and db2 = new_db () in
+          let serial_chunks = chunked db1 and parallel_chunks = chunked db2 in
+          let stores = ref [] in
+          let as_runs =
+            Array.of_list
+              (List.map2
+                 (fun cs (_, stored, _) ->
+                   if stored then begin
+                     let st = X.Store.create scratch types in
+                     stores := st :: !stores;
+                     Array.iter (X.Store.add_columns st) cs;
+                     X.Store.spill st;
+                     X.Merge.run_of_store ~keys st
+                   end
+                   else X.Merge.run_of_chunks cs)
+                 parallel_chunks runs)
+          in
+          let sources =
+            Array.of_list
+              (List.map
+                 (fun cs ->
+                   let i = ref 0 in
+                   X.Merge.source (fun () ->
+                       if !i < Array.length cs then begin
+                         incr i;
+                         Some cs.(!i - 1)
+                       end
+                       else None))
+                 serial_chunks)
+          in
+          (* The outputs written to the database as they come, as a table writer does:
+             appended to builders on its dictionary (a string missing from it is added
+             where it first appears). *)
+          let writer db =
+            let b = C.Builder.create ~dict:db T.String in
+            fun (bt : Engine_core.Batch.t) ->
+              let c = C.cast T.String bt.columns.(1) in
+              C.Builder.append b c ~pos:0 ~len:(C.length c)
+          in
+          let serial = ref [] and write1 = writer db1 and write2 = writer db2 in
+          X.Merge.merge ~batch_size ~keys types sources (fun b ->
+              write1 b;
+              serial := b :: !serial);
+          Pool.set_domains domains;
+          let parallel = ref [] in
+          Fun.protect
+            ~finally:(fun () ->
+              Pool.set_domains 1;
+              List.iter X.Store.free !stores)
+            (fun () ->
+              X.Merge.parallel_merge ~scratch ~batch_size ~keys ~range_rows types as_runs (fun b ->
+                  write2 b;
+                  parallel := b :: !parallel));
+          let expected = rows_of (List.rev !serial) and actual = rows_of (List.rev !parallel) in
+          (List.compare (List.compare V.compare) expected actual = 0
+          || QCheck.Test.fail_reportf "serial %d rows, parallel %d rows" (List.length expected) (List.length actual))
+          && (db_strings db1 = db_strings db2
+             || QCheck.Test.fail_reportf "database dictionary: serial %s, parallel %s"
+                  (String.concat "," (db_strings db1)) (String.concat "," (db_strings db2)))))
+
 (* Dictionaries: a base read in place, strings added after it (enough to grow the index
    several times), against an association list. *)
-module D = Engine_core.Dict
 
 let dict_test =
   let gen_string = G.(oneof_weighted [ (4, string_size ~gen:(char_range 'a' 'e') (int_range 0 4)); (1, string_size (int_range 0 40)) ]) in
@@ -457,6 +601,6 @@ let dict_duplicate_test =
 let () =
   QCheck_base_runner.run_tests_main
     [
-      eval_test; filter_test; permutation_test; key_index_test; pool_test; store_pieces_test; chunked_test; dict_test;
+      eval_test; filter_test; permutation_test; key_index_test; pool_test; store_pieces_test; chunked_test; parallel_merge_test; dict_test;
       dict_duplicate_test;
     ]

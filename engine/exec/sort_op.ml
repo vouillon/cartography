@@ -135,12 +135,51 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
    (way nodes joined with nodes, --memory 4G) reached 8 GB. *)
 let sort_bytes_per_row keys = (16 * List.length keys) + 32
 
+(* Rows of a range of a parallel final merge, or [None] to merge on one domain. A few
+   ranges per domain; at least two chunks of every run per range, as a range decodes
+   every chunk it overlaps (with smaller ranges, a chunk was decoded by several of them:
+   IdF's [polygons] at [--memory 160M] took 76 s of CPU instead of 38); and the ranges
+   in flight ([2 * domains] outputs, see
+   {!Engine_pool.Pool.map_ordered}) within half the budget. *)
+let range_rows ~rows ~bytes ~runs ~chunks =
+  let d = Engine_pool.Pool.domains () in
+  let target = (rows + (4 * d) - 1) / (4 * d) in
+  let cap =
+    match Settings.memory () with
+    | Some m when rows > 0 && bytes > 0 -> m / (4 * d * max 1 (bytes / rows))
+    | _ -> max_int
+  in
+  let by_chunks = if chunks = 0 then 0 else 2 * runs * ((rows + chunks - 1) / chunks) in
+  (* Not ranges of a few rows: each costs a search in every run. *)
+  let r = max (max by_chunks (min 1024 target)) (min target cap) in
+  if r <= cap && rows >= 2 * r then Some r else None
+
+(* The runs merged in order: by ranges of keys on the domain pool when there are several
+   ranges' worth of rows, by one loser tree otherwise. Same rows, same order. *)
+let merge_runs ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merge.run array) sources emit =
+  let chunks = Array.fold_left (fun n r -> n + Merge.run_chunks r) 0 runs in
+  let serial () = Merge.merge ~batch_size ~keys types (sources ()) emit in
+  match range_rows ~rows ~bytes ~runs:(Array.length runs) ~chunks with
+  | Some range_rows when Engine_pool.Pool.parallel () && Array.length runs > 1 ->
+      (* The outputs of the ranges in flight, reserved beforehand (on one domain if they
+         do not fit), rather than forced beyond the budget. *)
+      let d = Engine_pool.Pool.domains () in
+      let held = min bytes (2 * d * range_rows * max 1 (bytes / max 1 rows)) in
+      if Scratch.try_reserve scratch held then
+        Fun.protect
+          ~finally:(fun () -> Scratch.release scratch held)
+          (fun () -> Merge.parallel_merge ~batch_size ~keys ~range_rows types runs emit)
+      else serial ()
+  | _ -> serial ()
+
 let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   (* [bytes]: reserved for the buffer and its sort; [data]: the buffer's own. *)
   let chunks = ref [] and bytes = ref 0 and data = ref 0 in
   let per_row = sort_bytes_per_row keys in
   (* Runs being written (in order), and runs written (in reverse order). *)
   let pending = Queue.create () and written = ref [] in
+  (* Rows and bytes of the runs written. *)
+  let run_rows = ref 0 and run_bytes = ref 0 in
   let buffered () = Array.of_list (List.rev !chunks) in
   let release () =
     Scratch.release scratch !bytes;
@@ -154,6 +193,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
      flight, so that the memory held stays within a few runs. *)
   let write_run () =
     let cs = buffered () and reserved = !bytes in
+    run_bytes := !run_bytes + !data;
+    run_rows := !run_rows + Array.fold_left (fun n c -> n + Store.columns_length c) 0 cs;
     bytes := 0;
     data := 0;
     chunks := [];
@@ -181,7 +222,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       let n = d + (per_row * Store.columns_length cols) in
       if not (Scratch.try_reserve scratch n) then begin
         if !chunks <> [] then write_run ();
-        Scratch.force scratch n
+        Scratch.force ~site:"sort buffer" scratch n
       end;
       chunks := cols :: !chunks;
       bytes := !bytes + n;
@@ -215,7 +256,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
                         emit_sorted ~batch_size groups.(g) (permutation groups.(g) keys)
                           (fun cols -> out := cols :: !out);
                         runs.(g) <- Array.of_list (List.rev !out));
-                    let sources =
+                    let sources () =
                       Array.map
                         (fun run ->
                           let i = ref 0 in
@@ -227,7 +268,9 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
                               else None))
                         runs
                     in
-                    Merge.merge ~batch_size ~keys types sources sink.push)
+                    (* On one domain: merged by ranges, the runs in memory took 0.5 GB more
+                       (IdF [polygons] at 4 GB) for no gain in wall time. *)
+                    Merge.merge ~batch_size ~keys types (sources ()) sink.push)
             | None -> emit_sorted ~batch_size cs (permutation cs keys) to_sink)
       end
     end
@@ -242,7 +285,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
         (fun () ->
           if in_sequence keys runs then Array.iter (fun r -> Store.iter r to_sink) runs
           else
-            let sources =
+            let sources () =
               Array.map
                 (fun r ->
                   let i = ref 0 in
@@ -254,7 +297,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
                       else None))
                 runs
             in
-            Merge.merge ~batch_size ~keys types sources sink.push)
+            merge_runs ~batch_size ~scratch ~keys ~rows:!run_rows ~bytes:!run_bytes types
+              (Array.map (Merge.run_of_store ~keys) runs) sources sink.push)
     end;
     sink.finish ()
   in
