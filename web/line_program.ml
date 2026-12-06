@@ -21,7 +21,7 @@ uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
 flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
-flat out vec4 v_arrow;         // (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
+flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
 void main() {
@@ -71,25 +71,61 @@ void main() {
     gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
     return;
   }
-  bool butt_a = u_butt == 1 && (seg == u_first || abs(point(seg - 1).x) > 1e29);
-  bool butt_b = u_butt == 1 && (seg + 1 == u_last || abs(point(seg + 2).x) > 1e29);
+  bool has_prev = u_butt == 1 && seg > u_first;
+  vec2 prev_pt = has_prev ? point(seg - 1) : vec2(1e30);
+  bool butt_a = u_butt == 1 && abs(prev_pt.x) > 1e29;
+  bool has_next = u_butt == 1 && seg + 1 < u_last;
+  vec2 next_pt = has_next ? point(seg + 2) : vec2(1e30);
+  bool butt_b = u_butt == 1 && abs(next_pt.x) > 1e29;
+  // At interior joins of butt-ended polylines (bridges), clip each segment's round
+  // join cap at the miter bisector so an interior join near a bridge end cannot
+  // protrude past the square butt cut.
+  vec2 clip_a = vec2(0.0);
+  if (u_butt == 1 && !butt_a && len > 1e-6) {
+    vec2 dp = (a - prev_pt) * u_ppu;
+    float lp = length(dp);
+    if (lp > 1e-6) {
+      vec2 bi = dp / lp + t;
+      float lb = length(bi);
+      if (lb > 1e-3) {
+        bi /= lb;
+        clip_a = vec2(dot(bi, t), dot(bi, n));
+      }
+    }
+  }
+  vec2 clip_b = vec2(0.0);
+  if (u_butt == 1 && !butt_b && len > 1e-6) {
+    vec2 dn = (next_pt - b) * u_ppu;
+    float ln = length(dn);
+    if (ln > 1e-6) {
+      vec2 bi = t + dn / ln;
+      float lb = length(bi);
+      if (lb > 1e-3) {
+        bi /= lb;
+        clip_b = vec2(dot(bi, t), dot(bi, n));
+      }
+    }
+  }
   float r = u_half_width + 1.0;
-  float ea = butt_a ? 1.0 : r, eb = butt_b ? 1.0 : r;
+  float ea = butt_a ? 0.0 : r, eb = butt_b ? 0.0 : r;
   vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * r);
   v_pos = vec2(at_b ? len + eb : -ea, side * r);
   v_len = len;
   v_butt = vec2(butt_a ? 1.0 : 0.0, butt_b ? 1.0 : 0.0);
-  v_arrow = vec4(0.0);
+  v_arrow = vec4(clip_a, clip_b);
   gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
 }
 |}
 
-(* Mode 0: the capsule, with 1-pixel box-filter antialiasing (also for subpixel strokes
-   and butt caps). Mode 1: one-way arrows inside the segment's quad (the road's half
-   width), pointing from its first point to its second: a shaft and a head, antialiased by
-   their distance, 8 to 12 CSS pixels long whatever the road's width (wide roads with big
-   arrows looked clumsy). Short segments are culled and arrow dimensions precomputed in
-   the vertex shader. [u_arrow] is (spacing, device pixels per CSS pixel). *)
+(* Mode 0: the capsule, with 1-pixel box-filter antialiasing (also for subpixel strokes).
+   Butt ends are cut by the quad's geometry (ea/eb = 0) with no fragment alpha ramp or
+   discard: MSAA antialiases the cut, and a bridge inline's 1.0 alpha overwrites its
+   casing cleanly without a half-alpha casing seam across the road. Mode 1: one-way
+   arrows inside the segment's quad (the road's half width), pointing from its first point
+   to its second: a shaft and a head, antialiased by their distance, 8 to 12 CSS pixels
+   long whatever the road's width (wide roads with big arrows looked clumsy). Short
+   segments are culled and arrow dimensions precomputed in the vertex shader. [u_arrow] is
+   (spacing, device pixels per CSS pixel). *)
 let fragment =
   {|#version 300 es
 precision highp float;
@@ -115,15 +151,14 @@ void main() {
     o_colour = u_colour * alpha;
     return;
   }
-  float ax = v_pos.x - clamp(v_pos.x, v_butt.x > 0.5 ? -1.0 : 0.0, v_butt.y > 0.5 ? v_len + 1.0 : v_len);
+  if (v_pos.x < 0.0 && dot(v_pos, v_arrow.xy) < -1e-3) discard;
+  if (v_pos.x > v_len && dot(vec2(v_pos.x - v_len, v_pos.y), v_arrow.zw) > 1e-3) discard;
+  float ax = 0.0;
+  if (v_butt.x < 0.5 && v_pos.x < 0.0) ax = v_pos.x;
+  else if (v_butt.y < 0.5 && v_pos.x > v_len) ax = v_pos.x - v_len;
   float d = length(vec2(ax, v_pos.y));
   float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0)
               - clamp(0.5 - u_half_width - d, 0.0, 1.0);
-  if (v_butt.x > 0.5 || v_butt.y > 0.5) {
-    float ca = v_butt.x > 0.5 ? clamp(v_pos.x + 0.5, 0.0, 1.0) : 1.0;
-    float cb = v_butt.y > 0.5 ? clamp(v_len - v_pos.x + 0.5, 0.0, 1.0) : 1.0;
-    alpha *= max(ca + cb - 1.0, 0.0);
-  }
   if (alpha <= 0.0) discard;
   o_colour = u_colour * alpha;
 }
