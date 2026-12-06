@@ -649,9 +649,10 @@ let set_by_user c =
   | None -> false
 
 (* With a memory budget, dead buffers are collected sooner (ratio 100), and glibc's
-   mmap threshold is scaled to the budget (512 kB .. 8 MB) so hot batch bigarrays
-   recycle inside glibc arenas without per-batch mmap/munmap page faults, while
-   [malloc_trim ()] returns unused arena pages to the OS at query boundaries. *)
+   mmap threshold is scaled to the budget (256 kB .. 2 MB) so hot batch bigarrays
+   recycle inside glibc arenas without per-batch mmap/munmap page faults, while huge
+   sort/index arrays still mmap/munmap directly and [malloc_trim ()] returns unused
+   arena pages to the OS at query boundaries and periodically during spills. *)
 let tune_gc () =
   if not (Atomic.exchange gc_tuned true) then begin
     let mem = Settings.memory () in
@@ -660,7 +661,7 @@ let tune_gc () =
       Gc.set { (Gc.get ()) with custom_major_ratio = (if budget then 100 else 200) };
     match mem with
     | Some m when Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None ->
-        let thresh = min (8 lsl 20) (max (512 lsl 10) (m / 64)) in
+        let thresh = min (2 lsl 20) (max (256 lsl 10) (m / 512)) in
         ignore (set_mmap_threshold thresh : bool)
     | _ -> ()
   end

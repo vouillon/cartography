@@ -554,6 +554,31 @@ Measured on full France (`france-261203.osm.pbf`, 5.13 GB, 530.6M nodes, 693.2M 
 2. **Intra-stage glibc arena retention under `--memory 2G`**: `M_MMAP_THRESHOLD = 8 MB` allowed `way_shapes` (4.96 GB), `areas` (5.19 GB), `lines` (5.13 GB), and `routing/points` (4.88 GB) to hold ~2.5–3 GB of free arena holes during long stages before `malloc_trim(0)` released them between stages (`sea` dropped to `0.44 GB`). Tightening `M_MMAP_THRESHOLD` to ~1–2 MB under tight budgets and calling `malloc_trim(0)` periodically during long spills/flushes will hold peak anon near ~2.5 GB while keeping `sys` time low.
 3. **`labels` is a major France `render-chunks` hotspot**: `labels` took **637.4 s CPU (~7 min wall, low parallelism)** — 19% of all `render-chunks` CPU, ahead of both `Line_merge` (419 s CPU) and `tier 3` tier build (484 s CPU), and second only to `tier 3` chunk building (1,004 s CPU / 309 s wall, of which 268 s is triangulation).
 
+### 12.10 Track 2 Sprint 3 — France-Scale Fixes (1-Pass SIMD Scratch, Tighter Arena Trim, `labels.ml`)
+
+Addressed all three France-scale findings from §12.9:
+
+1. **1-pass Rust SIMD bitpacked scratch (`engine/storage/{page,column_file}.ml`)**:
+   - Added `encode_frame_fast`, `encode_delta_fast`, `encode_ints_fast`, and `encode_ints32_fast` (using a 129-element L1-resident per-domain `Domain.DLS` scratch buffer) for `~fast:true` scratch pages: samples only the first 128-element miniblock to choose `frame`, `delta`, or `plain`/`plain32` in 1 pass via Rust `osmk_min_max`/`osmk_delta_min_max`/`osmk_pack`/`osmk_pack_deltas` with zero RLE trials, zero plan arrays, no zone-map scan, and no checksum.
+   - Tagged `Column.Ints32` scratch entries with an O(1) `fast_zone` (`Int32.min_int .. Int32.max_int`) so `Page.decode ?zone` unpacks `frame`/`delta` scratch pages directly into `int32` arrays via `osmk_unpack_i32` / `osmk_delta_decode_i32`.
+   - **Shrinks IdF `assemble` (160M) scratch volume 3.5×**: **`1.39 GB → 0.40 GB` (−71%)**, projecting France `way_shapes` scratch from **25.14 GB → ~7.2 GB**!
+2. **Tighter `M_MMAP_THRESHOLD` & periodic spill `malloc_trim` (`engine/exec/{exec,store}.ml`)**:
+   - Tightened `tune_gc` `M_MMAP_THRESHOLD` to `min 2 MB (max 256 kB (budget / 512))` and added periodic `osmng_malloc_trim` every 64 `Store.spill` calls when a memory budget is active, capping intra-stage arena retention while keeping kernel `sys` time low.
+3. **`osm/render/labels.ml` France-scale & zero-copy optimizations**:
+   - Replaced `Labels.isolate`'s single 31 km polymorphic `(int * int)` `Hashtbl` with a **two-level spatial grid** (zoom 13 ≈ 1.95 km fine grid for hamlets/neighbourhoods/localities + zoom 9 ≈ 31 km coarse grid dropped after `last_coarse`), packed 63-bit `Int_tbl` keys + intrusive linked-list buckets (zero tuple/cons allocs), flat `float array`s (`px`, `py`, `until`, `vis_r2`), concentric-ring scanning from `(cx, cy)` outward with dynamic search-radius shrinking, and skipping occluded inserts (`z >= p.until`). Verified **0 float differences** vs. the original oracle on 20,000 random places and **9.88 s** on **1,000,000 France-like places** (~50–60× faster than France's ~500–600 s single-grid blowup).
+   - Added dictionary-code `name` / `ref` pre-filters in `places`, `areas`, and `label_ways` (skipping >99% of unnamed polygons and ~80% of unnamed lines before classification), fused `floor_zoom` into `Place_row`, switched `area_anchor`/`areas` to `Slice.get_int_array`, used `Record.copy_from` in `label_ways`, singleton `chains`, and `Point` labels in `build`, vectorized `label_in_tier`, and switched `materialize` stats to `Q.iter_batches`.
+
+Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, `idf.mapidx` and **100% byte-identical `geometry/`** 4G vs. 160M):
+
+| Stage (IdF, 4 domains) | After Sprint 2 (`4af0fb5`, wall / CPU) | **After Sprint 3 (wall / CPU)** | **`perf stat` (inst / cycles / `sys`)** | Key Win |
+| :-- | --: | --: | --: | :-- |
+| **`load` (4G)** | 8.6–10.0 s / 24.6–28.6 s | **8.67 s / 25.3 s** | 198.8 B / 93.5 B / 0.84 s | **3.68× wall** vs. baseline |
+| **`assemble` (4G)** | 25.3 s / 71.4 s | **22.17 s / 61.9 s** | **488.8 B / 222.2 B / 4.16 s** | **−12% wall / −13% CPU**, **3.09× wall** vs. baseline |
+| **`render-chunks` (4G)** | 45.8 s / 136.1 s | **43.17 s / 129.4 s** | **825.7 B / 366.7 B / 5.51 s** | `labels` **13.65 s CPU**; **−5 B inst** vs. Sprint 2 |
+| **`routing-graph` (4G)** | 13.6 s / 38.6 s | **14.10 s / 39.0 s** | 247.8 B / 104.0 B / 1.90 s | **3.01× wall** vs. baseline |
+| **Total (all 4 @ 4G)** | **94.6 s / 274.7 s** | **88.1 s / 255.6 s** *(under 89 s!)* | — | **2.90× wall (−66%) / 2.32× CPU** |
+| **`assemble` (160M, spilling)** | 44.3 s / 94.3 s *(0.49 GB anon, 1.39 GB scratch)* | **38.6 s / 79.5 s** *(**0.44 GB anon**, **0.40 GB scratch**)* | **650.7 B / 277.3 B / 6.16 s** | **−71% scratch (3.5×)**, **−13% wall / −16% CPU**, **−10% anon RAM** |
+
 ---
 
 ## 13. Roadmap for Further Optimizations

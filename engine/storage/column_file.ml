@@ -86,6 +86,11 @@ let write_encoded w p =
   w.written <- w.written + n;
   w.entries <- entry :: w.entries
 
+let i32_zone = Some (Int64.of_int32 Int32.min_int, Int64.of_int32 Int32.max_int)
+
+let fast_zone (type a) (c : a Column.t) =
+  match Column.data c with Column.Ints32 _ -> i32_zone | _ -> None
+
 let add w c =
   Words.clear w.scratch;
   Page.encode ~fast:w.fast w.scratch c;
@@ -103,7 +108,7 @@ let add w c =
       words = n;
       rows = Column.length c;
       nulls;
-      zone = (if w.fast then None else Page.zone c);
+      zone = (if w.fast then fast_zone c else Page.zone c);
       checksum = (if w.fast then 0 else Codec.checksum (Words.buffer w.scratch) ~pos:0 ~len:n);
     }
   in

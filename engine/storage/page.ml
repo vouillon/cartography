@@ -147,8 +147,54 @@ let rec best ~runs_allowed x ~pos ~len =
   end;
   (!best_cost, !best_emit)
 
+(* 1-pass fast bitpacking for ephemeral scratch spills: samples only the first miniblock
+   to pick plain vs. frame vs. delta, then encodes directly in one pass without RLE
+   trials or plan arrays. Cuts France scratch I/O ~3x while staying at Rust SIMD speed. *)
+let encode_frame_fast w x ~pos ~len =
+  Words.push w frame;
+  let stop = pos + len in
+  let p = ref pos in
+  while !p < stop do
+    let m = min miniblock (stop - !p) in
+    let mn, mx = C.min_max x ~pos:!p ~len:m in
+    let width = width_of (mn, mx) in
+    Words.push w mn;
+    Words.push w (Int64.of_int width);
+    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
+    C.pack x ~pos:!p ~len:m ~base:mn ~width (Words.buffer w) ~dst;
+    p := !p + m
+  done
+
+let encode_delta_fast w x ~pos ~len =
+  Words.push w delta;
+  Words.push w (A.unsafe_get x pos);
+  let n = len - 1 in
+  let k = ref 0 in
+  while !k < n do
+    let m = min miniblock (n - !k) in
+    let dmn, dmx = C.delta_min_max x ~pos:(pos + !k) ~len:(m + 1) in
+    let width = width_of (dmn, dmx) in
+    Words.push w dmn;
+    Words.push w (Int64.of_int width);
+    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
+    C.pack_deltas x ~pos:(pos + !k) ~len:(m + 1) ~base:dmn ~width (Words.buffer w) ~dst;
+    k := !k + m
+  done
+
+let encode_ints_fast w x ~pos ~len =
+  if len < 32 then encode_plain w x ~pos ~len
+  else
+    let m0 = min miniblock len in
+    let mn0, mx0 = C.min_max x ~pos ~len:m0 in
+    let wf = width_of (mn0, mx0) in
+    let dmn0, dmx0 = C.delta_min_max x ~pos ~len:m0 in
+    let wd = width_of (dmn0, dmx0) in
+    if min wf wd >= 56 then encode_plain w x ~pos ~len
+    else if wd < wf then encode_delta_fast w x ~pos ~len
+    else encode_frame_fast w x ~pos ~len
+
 let encode_ints ~fast w x ~pos ~len =
-  if fast then encode_plain w x ~pos ~len
+  if fast then encode_ints_fast w x ~pos ~len
   else (snd (best ~runs_allowed:true x ~pos ~len)) w
 
 let encode_bits w bytes ~len =
@@ -165,6 +211,59 @@ let encode_plain32 w (x : B.int32s) ~pos ~len =
   let dst = Words.reserve w nw in
   pack_i32 x pos len (Words.buffer w) dst
 
+(* L1-resident 129-element int64 scratch per domain for 1-pass Ints32 bitpacking. *)
+let tmp64_dls : B.int64s Domain.DLS.key = Domain.DLS.new_key (fun () -> B.create B.int64 (miniblock + 1))
+
+let widen_chunk (src : B.int32s) ~pos ~len (dst : B.int64s) =
+  for i = 0 to len - 1 do
+    A.unsafe_set dst i (Int64.of_int32 (A.unsafe_get src (pos + i)))
+  done
+
+let encode_ints32_fast w (x : B.int32s) ~pos ~len =
+  if len < 64 then encode_plain32 w x ~pos ~len
+  else
+    let tmp = Domain.DLS.get tmp64_dls in
+    let m0 = min miniblock len in
+    widen_chunk x ~pos ~len:m0 tmp;
+    let mn0, mx0 = C.min_max tmp ~pos:0 ~len:m0 in
+    let wf = width_of (mn0, mx0) in
+    let dmn0, dmx0 = C.delta_min_max tmp ~pos:0 ~len:m0 in
+    let wd = width_of (dmn0, dmx0) in
+    if min wf wd >= 26 then encode_plain32 w x ~pos ~len
+    else if wd < wf then begin
+      Words.push w delta;
+      Words.push w (Int64.of_int32 (A.unsafe_get x pos));
+      let n = len - 1 in
+      let k = ref 0 in
+      while !k < n do
+        let m = min miniblock (n - !k) in
+        widen_chunk x ~pos:(pos + !k) ~len:(m + 1) tmp;
+        let dmn, dmx = C.delta_min_max tmp ~pos:0 ~len:(m + 1) in
+        let width = width_of (dmn, dmx) in
+        Words.push w dmn;
+        Words.push w (Int64.of_int width);
+        let dst = Words.reserve w (C.packed_words ~len:m ~width) in
+        C.pack_deltas tmp ~pos:0 ~len:(m + 1) ~base:dmn ~width (Words.buffer w) ~dst;
+        k := !k + m
+      done
+    end
+    else begin
+      Words.push w frame;
+      let stop = pos + len in
+      let p = ref pos in
+      while !p < stop do
+        let m = min miniblock (stop - !p) in
+        widen_chunk x ~pos:!p ~len:m tmp;
+        let mn, mx = C.min_max tmp ~pos:0 ~len:m in
+        let width = width_of (mn, mx) in
+        Words.push w mn;
+        Words.push w (Int64.of_int width);
+        let dst = Words.reserve w (C.packed_words ~len:m ~width) in
+        C.pack tmp ~pos:0 ~len:m ~base:mn ~width (Words.buffer w) ~dst;
+        p := !p + m
+      done
+    end
+
 let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
  fun ~fast w c ->
   let rows = Column.length c in
@@ -178,7 +277,7 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
   match Column.data c with
   | Column.Ints x -> encode_ints ~fast w x ~pos:0 ~len:rows
   | Column.Ints32 x ->
-      if fast then encode_plain32 w x ~pos:0 ~len:rows
+      if fast then encode_ints32_fast w x ~pos:0 ~len:rows
       else
         let x64 = B.init B.int64 rows (fun i -> Int64.of_int32 (A.unsafe_get x i)) in
         encode_ints ~fast:false w x64 ~pos:0 ~len:rows

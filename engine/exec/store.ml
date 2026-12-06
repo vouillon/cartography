@@ -118,12 +118,18 @@ let write_chunk t (cols : Column.any array) =
     done
   end
 
+external malloc_trim : unit -> bool = "osmng_malloc_trim"
+
+let spill_trim_counter = Atomic.make 0
+
 (* Moves the chunks held in memory to disk, freeing their reservation. *)
 let spill t =
   List.iter (write_chunk t) (List.rev t.mem);
   t.mem <- [];
   Scratch.release t.scratch t.mem_bytes;
-  t.mem_bytes <- 0
+  t.mem_bytes <- 0;
+  if Settings.memory () <> None && Atomic.fetch_and_add spill_trim_counter 1 land 63 = 63 then
+    ignore (malloc_trim () : bool)
 
 let add_columns t (cols : Column.any array) =
   if t.closed then invalid_arg "Store.add: closed";
