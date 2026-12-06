@@ -535,6 +535,25 @@ Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, zer
 | **Total (all 4 @ 4G)** | **253–259 s / 584–604 s** | — | **94.6 s / 274.7 s** *(under 95 s!)* | — | **2.70× wall (−63%) / 2.16× CPU** |
 | **`assemble` (160M, spilling)** | 83.7 s / 225.2 s *(1.07 GB anon)* | 822.8 B / 412.1 B | **44.3 s / 94.3 s** *(peak anon **0.49 GB**)* | **601.1 B / 266.9 B / 6.7 s** *(−35% cyc vs. P3)* | **1.89× wall / 2.39× CPU** *(−54% anon RAM)* |
 
+### 12.9 Full France End-to-End Validation (`france-261203.osm.pbf`, Commit `4af0fb5`)
+
+Measured on full France (`france-261203.osm.pbf`, 5.13 GB, 530.6M nodes, 693.2M `way_nodes`, 57.0M polygons, 16.5M lines, 4 domains, `--memory 4G` for `load` and `--memory 2G` for `assemble`/`routing-graph`/`render-chunks` — matching `bench/m10-france.md`):
+
+- **100% bit-for-bit identical `france.chunks`** across all **9,726,984,728 bytes** (86,656 chunks, 758.9M points, 358.3M triangles, MD5 `1ba84cde2fac6a1f36c14ffe140d54b7`) against the pre-optimization reference `france.chunks`.
+
+| Stage (France, 4 domains) | Baseline (`m10-france.md`, wall / CPU) | §7 Target (wall / CPU) | **Measured (`4af0fb5`, wall / CPU)** | **Speed-Up (wall / CPU)** | `perf stat` (inst / cycles / `sys`) |
+| :-- | --: | --: | --: | --: | --: |
+| **`load` (4G)** | 638 s / 1,211 s | 510–550 s | **164.5 s / 437.8 s** *(2.7 min)* | **3.88× / 2.77×** | 2.85 T / 1.34 T / 12.3 s |
+| **`assemble` (2G)** | 1,560 s / 3,870 s | 550–720 s / 1,900–2,300 s | **1,364.6 s / 1,508.5 s** *(non-`way_shapes`: 593 s wall)* | **1.14× wall / 2.57× CPU** | 11.29 T / 4.76 T / 90.4 s |
+| **`routing-graph` (2G)** | 718 s / 1,292 s | 200–280 s / 600–800 s | **444.5 s / 745.3 s** *(7.4 min)* | **1.62× / 1.73×** | 4.85 T / 2.11 T / 45.5 s |
+| **`render-chunks` (2G)** | ~2,250 s / 5,385 s | 1,100–1,400 s / 3,200–3,800 s | **1,393.9 s / 3,373.5 s** *(23.2 min; `Line_merge`: 419 s CPU; `tier 3` chunks: 309 s wall; `labels`: 637 s CPU)* | **1.61× / 1.60×** | 18.21 T / 8.87 T / 78.7 s |
+| **Total (all 4 stages)** | **5,166 s (86 min) / 11,758 s** | ~2,400–2,900 s | **3,367.5 s (56 min) / 6,065.1 s** | **1.53× wall / 1.94× CPU** | — |
+
+**Three France-scale findings surfaced by this run** (invisible on in-memory Île-de-France):
+1. **Uncompressed `~fast:true` scratch I/O bottleneck in `way_shapes` & `routing/points`**: `assemble` CPU (`1,508.5 s`) already **beat §7's CPU target (`1,900–2,300 s`) by 25%**, and `routing-graph` CPU (`745.3 s`) landed inside §7's CPU target (`600–800 s`). However, `way_shapes` burned only `428.2 s` CPU across **`772.0 s` wall (0.55 cores busy)** and `polygons` `241.1 s` CPU across `218.6 s` wall because `~fast:true` uncompressed `plain`/`plain32` scratch wrote **25.14 GB** to NVMe (overflowing Linux page cache and saturating NVMe I/O). Switching `~fast:true` scratch to **1-pass Rust SIMD bitpacking** (`frame`/`delta` with no RLE trials, no zone map, no checksum) should shrink France scratch ~3× (**25 GB → ~8–9 GB**) at ~5 GB/s, saving ~400–550 s wall on `assemble` and ~120–150 s wall on `routing-graph`.
+2. **Intra-stage glibc arena retention under `--memory 2G`**: `M_MMAP_THRESHOLD = 8 MB` allowed `way_shapes` (4.96 GB), `areas` (5.19 GB), `lines` (5.13 GB), and `routing/points` (4.88 GB) to hold ~2.5–3 GB of free arena holes during long stages before `malloc_trim(0)` released them between stages (`sea` dropped to `0.44 GB`). Tightening `M_MMAP_THRESHOLD` to ~1–2 MB under tight budgets and calling `malloc_trim(0)` periodically during long spills/flushes will hold peak anon near ~2.5 GB while keeping `sys` time low.
+3. **`labels` is a major France `render-chunks` hotspot**: `labels` took **637.4 s CPU (~7 min wall, low parallelism)** — 19% of all `render-chunks` CPU, ahead of both `Line_merge` (419 s CPU) and `tier 3` tier build (484 s CPU), and second only to `tier 3` chunk building (1,004 s CPU / 309 s wall, of which 268 s is triangulation).
+
 ---
 
 ## 13. Roadmap for Further Optimizations
