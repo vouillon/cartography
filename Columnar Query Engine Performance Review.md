@@ -515,6 +515,26 @@ Comparing cumulative verified Île-de-France results through commit `881c14b` (`
    - Wired `Record.copy_from` + precomputed bbox/Hilbert reuse into `Tiers.transformed` (tier-3 ~98% single-cell fast path, cutting tier 3 `tier s` **29.1 s → 23.7 s CPU (−18.5%)**), exact unsnapped bbox pre-drop for tiers 0–2, `Tiers.joined` (`runs`), and `Line_merge` (`classified` non-reversed lines, `ends` via `Slice.Int_list`, singleton `concat_udf`, cutting `lines joined` **26.4 s → 23.9 s CPU**).
    - Cut `render-chunks` (4G) instructions to **879.9 B** (down from 894.4 B) with **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, and `idf.mapidx`.
 
+### 12.8 Track 2 Sprint 2 — Hot Geometry Kernels & Allocator `mallopt`/`malloc_trim` Fix
+
+1. **Zero-alloc geometry fast paths & reusable DLS scratch buffers**:
+   - `spatial/geom/predicates.ml{,i}`: added exact zero-allocation `n = 3` and `n = 4` (strictly convex + concave) fast paths and per-domain (`Domain.DLS`) reusable sweep-line scratch buffers (with insertion sort for `n <= 24`) to `ring_self_intersects`, plus direct `int array` entry points (`ring_sign_arrays`, `ring_self_intersects_arrays`).
+   - `spatial/geom/ring_assembly.ml` & `osm/geometry/shapes.ml`: added a zero-`Bigarray` single-closed-way fast path in `Shapes.assemble_way` (eliminating ~25M C-heap `Bigarray` allocations + custom-block GC finalizers across 3.7M `areas`), plus a `k = 1` fast path in `Ring_assembly.assemble` and fast-path `diagnostic_kinds [] = ""`.
+   - `spatial/geom/triangulate.ml`: added exact zero-allocation `n = 3` and strictly-convex `n = 4` earcut fast paths and a per-domain (`Domain.DLS`) reusable `Triangulate.t` with lazy `z`/`prevz`/`nextz` (only allocated/touched for `n > 80`), eliminating ~33M per-polygon array allocations in tier 3.
+2. **Eliminated the 16–25 s Linux kernel `sys` time (`engine/exec/{exec.ml,memory_stubs.c}`)**:
+   - Replaced the hardcoded `mallopt(M_MMAP_THRESHOLD, 16384)` (which forced every 4K–65K batch `Bigarray` through `mmap`/`munmap` + zero-page faults + cross-domain TLB shootdowns: ~7.8M page faults / 21 s `sys` on IdF `assemble`) with a budget-scaled threshold (`min 8 MB (max 512 kB (budget / 64))`) plus `malloc_trim(0)` at query boundaries (`with_ctx`), releasing free arena pages via `MADV_DONTNEED` between stages (peak anon drops to `0.09–0.10 GB` on idle stages).
+
+Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, zero env vars, **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, `idf.mapidx`):
+
+| Stage | Baseline (`m10-france.md`, wall / CPU) | Post-Phase-3 (`perf` inst / cyc) | **After Track 2 Sprint 2 (wall / CPU)** | **`perf stat` (inst / cycles / sys)** | **Total Speed-Up vs. Baseline** |
+| :-- | --: | --: | --: | --: | --: |
+| **`load` (4G)** | 31.9 s / 81.8 s | 276.9 B / 140.7 B | **8.6–10.0 s / 24.6–28.6 s** | **200.3 B / 95.2 B / 0.9 s** | **3.2×–3.7× wall / 2.9×–3.3× CPU** |
+| **`assemble` (4G)** | 68.6 s / 173.5 s *(48 s post-m10)* | 674.1 B / 323.2 B | **25.3 s / 71.4 s** *(`areas`: 5.2 s / 15.4 s; `polygons`: 5.4 s / 15.9 s)* | **486.5 B / 234.5 B / 4.1 s** *(−79% faults)* | **2.71× wall / 2.43× CPU** *(1.90× vs. post-m10)* |
+| **`render-chunks` (4G)** | 110–116 s / 255–275 s | 1,202.9 B / 581.7 B | **45.8 s / 136.1 s** *(tier 3 `tier s`: 18.9 s CPU)* | **830.6 B / 372.1 B / 4.9 s** *(−36% cyc vs. P3)* | **2.47× wall / 1.95× CPU** |
+| **`routing-graph` (4G)** | 42.5 s / 73.9 s | 261.3 B / 122.8 B | **13.6 s / 38.6 s** | **247.1 B / 99.6 B / 1.9 s** | **3.14× wall / 1.91× CPU** |
+| **Total (all 4 @ 4G)** | **253–259 s / 584–604 s** | — | **94.6 s / 274.7 s** *(under 95 s!)* | — | **2.70× wall (−63%) / 2.16× CPU** |
+| **`assemble` (160M, spilling)** | 83.7 s / 225.2 s *(1.07 GB anon)* | 822.8 B / 412.1 B | **44.3 s / 94.3 s** *(peak anon **0.49 GB**)* | **601.1 B / 266.9 B / 6.7 s** *(−35% cyc vs. P3)* | **1.89× wall / 2.39× CPU** *(−54% anon RAM)* |
+
 ---
 
 ## 13. Roadmap for Further Optimizations

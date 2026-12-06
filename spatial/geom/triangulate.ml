@@ -14,8 +14,8 @@ type t =
   ; mutable prevz : int array
   ; mutable nextz : int array
   ; mutable count : int
-  ; out : Geom.Ints.t
-  ; offset : int
+  ; mutable out : Geom.Ints.t
+  ; mutable offset : int
   ; mutable hashed : bool
   ; mutable minx : int
   ; mutable miny : int
@@ -25,6 +25,14 @@ type t =
 
 let grow a n = Array.append a (Array.make (max n 16) (-1))
 
+let ensure_z t cap =
+  if Array.length t.z < cap then begin
+    let sz = max cap (2 * max 16 (Array.length t.z)) in
+    t.z <- Array.make sz 0;
+    t.prevz <- Array.make sz (-1);
+    t.nextz <- Array.make sz (-1)
+  end
+
 let new_node t i x y =
   if t.count = Array.length t.vi then begin
     let n = Array.length t.vi in
@@ -33,49 +41,63 @@ let new_node t i x y =
     t.y <- grow t.y n;
     t.prev <- grow t.prev n;
     t.next <- grow t.next n;
-    t.z <- grow t.z n;
-    t.prevz <- grow t.prevz n;
-    t.nextz <- grow t.nextz n
+    if t.hashed then begin
+      t.z <- grow t.z n;
+      t.prevz <- grow t.prevz n;
+      t.nextz <- grow t.nextz n
+    end
   end;
   let p = t.count in
   t.count <- p + 1;
-  t.vi.(p) <- i;
-  t.x.(p) <- x;
-  t.y.(p) <- y;
-  t.prev.(p) <- -1;
-  t.next.(p) <- -1;
-  t.z.(p) <- 0;
-  t.prevz.(p) <- -1;
-  t.nextz.(p) <- -1;
+  Array.unsafe_set t.vi p i;
+  Array.unsafe_set t.x p x;
+  Array.unsafe_set t.y p y;
+  Array.unsafe_set t.prev p (-1);
+  Array.unsafe_set t.next p (-1);
+  if t.hashed then begin
+    Array.unsafe_set t.z p 0;
+    Array.unsafe_set t.prevz p (-1);
+    Array.unsafe_set t.nextz p (-1)
+  end;
   p
 
 let insert_node t i x y last =
   let p = new_node t i x y in
   if last < 0 then begin
-    t.prev.(p) <- p;
-    t.next.(p) <- p
+    Array.unsafe_set t.prev p p;
+    Array.unsafe_set t.next p p
   end
   else begin
-    t.next.(p) <- t.next.(last);
-    t.prev.(p) <- last;
-    t.prev.(t.next.(last)) <- p;
-    t.next.(last) <- p
+    let nl = Array.unsafe_get t.next last in
+    Array.unsafe_set t.next p nl;
+    Array.unsafe_set t.prev p last;
+    Array.unsafe_set t.prev nl p;
+    Array.unsafe_set t.next last p
   end;
   p
 
 let remove_node t p =
-  t.prev.(t.next.(p)) <- t.prev.(p);
-  t.next.(t.prev.(p)) <- t.next.(p);
-  if t.prevz.(p) >= 0 then t.nextz.(t.prevz.(p)) <- t.nextz.(p);
-  if t.nextz.(p) >= 0 then t.prevz.(t.nextz.(p)) <- t.prevz.(p)
+  let np = Array.unsafe_get t.next p and pp = Array.unsafe_get t.prev p in
+  Array.unsafe_set t.prev np pp;
+  Array.unsafe_set t.next pp np;
+  if t.hashed then begin
+    let pz = Array.unsafe_get t.prevz p and nz = Array.unsafe_get t.nextz p in
+    if pz >= 0 then Array.unsafe_set t.nextz pz nz;
+    if nz >= 0 then Array.unsafe_set t.prevz nz pz
+  end
 
-let equals t a b = t.x.(a) = t.x.(b) && t.y.(a) = t.y.(b)
-let turn t a b c = P.orient t.x.(a) t.y.(a) t.x.(b) t.y.(b) t.x.(c) t.y.(c)
+let equals t a b =
+  Array.unsafe_get t.x a = Array.unsafe_get t.x b
+  && Array.unsafe_get t.y a = Array.unsafe_get t.y b
+
+let turn t a b c =
+  P.orient (Array.unsafe_get t.x a) (Array.unsafe_get t.y a) (Array.unsafe_get t.x b)
+    (Array.unsafe_get t.y b) (Array.unsafe_get t.x c) (Array.unsafe_get t.y c)
 
 let emit t a b c =
-  Geom.Ints.add t.out (t.vi.(a) + t.offset);
-  Geom.Ints.add t.out (t.vi.(b) + t.offset);
-  Geom.Ints.add t.out (t.vi.(c) + t.offset)
+  Geom.Ints.add t.out (Array.unsafe_get t.vi a + t.offset);
+  Geom.Ints.add t.out (Array.unsafe_get t.vi b + t.offset);
+  Geom.Ints.add t.out (Array.unsafe_get t.vi c + t.offset)
 
 (* Circular list of ring [k] of [poly], CCW if [ccw], CW otherwise. *)
 let linked_list t (poly : Geom.Polygon.t) k ccw =
@@ -132,6 +154,7 @@ let z_order t x y =
   spread sx lor (spread sy lsl 1)
 
 let index_curve t start =
+  ensure_z t (Array.length t.vi);
   let nodes = Geom.Ints.create () in
   let p = ref start in
   let continue = ref true in
@@ -456,54 +479,148 @@ let compare_holes t a b =
       in
       Float.compare (slope a) (slope b)
 
-let polygon ?(offset = 0) (poly : Geom.Polygon.t) out =
-  let nr = Geom.Polygon.num_rings poly in
-  let n = Geom.Polygon.num_vertices poly in
-  if nr > 0 && poly.rings.(1) - poly.rings.(0) >= 3 then begin
-    let cap = n + (2 * nr) + 16 in
-    let t =
+let empty_out = Geom.Ints.create ~capacity:0 ()
+
+let scratch_dls : t Domain.DLS.key =
+  Domain.DLS.new_key (fun () ->
+      let cap = 64 in
       { vi = Array.make cap (-1)
       ; x = Array.make cap 0
       ; y = Array.make cap 0
       ; prev = Array.make cap (-1)
       ; next = Array.make cap (-1)
-      ; z = Array.make cap 0
-      ; prevz = Array.make cap (-1)
-      ; nextz = Array.make cap (-1)
+      ; z = [||]
+      ; prevz = [||]
+      ; nextz = [||]
       ; count = 0
-      ; out
-      ; offset
+      ; out = empty_out
+      ; offset = 0
       ; hashed = false
       ; minx = 0
       ; miny = 0
       ; size = 0
-      ; budget = (200 * n) + 100_000
-      }
-    in
-    let outer = linked_list t poly 0 true in
-    if outer >= 0 && t.next.(outer) <> t.prev.(outer) then begin
-      let outer =
-        if nr = 1 then outer
-        else begin
-          let holes = ref [] in
-          for k = 1 to nr - 1 do
-            if poly.rings.(k + 1) - poly.rings.(k) >= 3 then begin
-              let l = linked_list t poly k false in
-              if l >= 0 then holes := leftmost t l :: !holes
-            end
-          done;
-          let holes = List.stable_sort (compare_holes t) (List.rev !holes) in
-          List.fold_left (fun outer h -> eliminate_hole t h outer) outer holes
+      ; budget = 0
+      })
+
+let polygon ?(offset = 0) (poly : Geom.Polygon.t) out =
+  let nr = Geom.Polygon.num_rings poly in
+  let n = Geom.Polygon.num_vertices poly in
+  if nr > 0 then begin
+    let base = poly.rings.(0) in
+    let r0_len = poly.rings.(1) - base in
+    if r0_len >= 3 then begin
+      (* Fast zero-allocation exact paths for triangles and strictly convex quads (most OSM buildings). *)
+      if nr = 1 && r0_len = 3 then begin
+        let c = poly.coords in
+        let x0 = C.x c base and y0 = C.y c base in
+        let x1 = C.x c (base + 1) and y1 = C.y c (base + 1) in
+        let x2 = C.x c (base + 2) and y2 = C.y c (base + 2) in
+        let o = P.orient x0 y0 x1 y1 x2 y2 in
+        if o > 0 then begin
+          Geom.Ints.add out (base + 1 + offset);
+          Geom.Ints.add out (base + 2 + offset);
+          Geom.Ints.add out (base + offset)
         end
-      in
-      if n > 80 then begin
-        let b = P.bbox poly.coords in
-        t.minx <- b.xmin;
-        t.miny <- b.ymin;
-        t.size <- max (b.xmax - b.xmin) (b.ymax - b.ymin);
-        t.hashed <- t.size > 0
-      end;
-      earcut_linked t outer 0
+        else if o < 0 then begin
+          Geom.Ints.add out (base + 1 + offset);
+          Geom.Ints.add out (base + offset);
+          Geom.Ints.add out (base + 2 + offset)
+        end
+      end
+      else if nr = 1 && r0_len = 4 then begin
+        let c = poly.coords in
+        let x0 = C.x c base and y0 = C.y c base in
+        let x1 = C.x c (base + 1) and y1 = C.y c (base + 1) in
+        let x2 = C.x c (base + 2) and y2 = C.y c (base + 2) in
+        let x3 = C.x c (base + 3) and y3 = C.y c (base + 3) in
+        let o0 = P.orient x0 y0 x1 y1 x2 y2 in
+        let o1 = P.orient x1 y1 x2 y2 x3 y3 in
+        let o2 = P.orient x2 y2 x3 y3 x0 y0 in
+        let o3 = P.orient x3 y3 x0 y0 x1 y1 in
+        if o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0 then begin
+          Geom.Ints.add out (base + 2 + offset);
+          Geom.Ints.add out (base + 3 + offset);
+          Geom.Ints.add out (base + offset);
+          Geom.Ints.add out (base + offset);
+          Geom.Ints.add out (base + 1 + offset);
+          Geom.Ints.add out (base + 2 + offset)
+        end
+        else if o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0 then begin
+          Geom.Ints.add out (base + 1 + offset);
+          Geom.Ints.add out (base + offset);
+          Geom.Ints.add out (base + 3 + offset);
+          Geom.Ints.add out (base + 3 + offset);
+          Geom.Ints.add out (base + 2 + offset);
+          Geom.Ints.add out (base + 1 + offset)
+        end
+        else begin
+          let t = Domain.DLS.get scratch_dls in
+          t.count <- 0;
+          t.out <- out;
+          t.offset <- offset;
+          t.hashed <- false;
+          t.minx <- 0;
+          t.miny <- 0;
+          t.size <- 0;
+          t.budget <- (200 * n) + 100_000;
+          let outer = linked_list t poly 0 true in
+          if outer >= 0 && t.next.(outer) <> t.prev.(outer) then earcut_linked t outer 0;
+          t.out <- empty_out
+        end
+      end
+      else begin
+        let cap = n + (2 * nr) + 16 in
+        let t = Domain.DLS.get scratch_dls in
+        if Array.length t.vi < cap then begin
+          let sz = max cap (2 * Array.length t.vi) in
+          t.vi <- Array.make sz (-1);
+          t.x <- Array.make sz 0;
+          t.y <- Array.make sz 0;
+          t.prev <- Array.make sz (-1);
+          t.next <- Array.make sz (-1)
+        end;
+        t.count <- 0;
+        t.out <- out;
+        t.offset <- offset;
+        t.hashed <- false;
+        t.minx <- 0;
+        t.miny <- 0;
+        t.size <- 0;
+        t.budget <- (200 * n) + 100_000;
+        let outer = linked_list t poly 0 true in
+        if outer >= 0 && t.next.(outer) <> t.prev.(outer) then begin
+          let outer =
+            if nr = 1 then outer
+            else begin
+              let holes = ref [] in
+              for k = 1 to nr - 1 do
+                if poly.rings.(k + 1) - poly.rings.(k) >= 3 then begin
+                  let l = linked_list t poly k false in
+                  if l >= 0 then holes := leftmost t l :: !holes
+                end
+              done;
+              let holes = List.stable_sort (compare_holes t) (List.rev !holes) in
+              List.fold_left (fun outer h -> eliminate_hole t h outer) outer holes
+            end
+          in
+          if n > 80 then begin
+            let b = P.bbox poly.coords in
+            t.minx <- b.xmin;
+            t.miny <- b.ymin;
+            t.size <- max (b.xmax - b.xmin) (b.ymax - b.ymin);
+            if t.size > 0 then begin
+              ensure_z t (Array.length t.vi);
+              for i = 0 to t.count - 1 do
+                Array.unsafe_set t.prevz i (-1);
+                Array.unsafe_set t.nextz i (-1)
+              done;
+              t.hashed <- true
+            end
+          end;
+          earcut_linked t outer 0
+        end;
+        t.out <- empty_out
+      end
     end
   end
 

@@ -641,29 +641,37 @@ let default_scratch () = Filename.concat (Filename.get_temp_dir_name ()) "osm-ng
 let gc_tuned = Atomic.make false
 
 external set_mmap_threshold : int -> bool = "osmng_set_mmap_threshold"
+external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
 let set_by_user c =
   match Sys.getenv_opt "OCAMLRUNPARAM" with
   | Some p -> List.exists (fun o -> String.length o > 0 && o.[0] = c) (String.split_on_char ',' p)
   | None -> false
 
-(* With a memory budget, memory matters more than GC time: dead buffers are collected
-   sooner (ratio 100: the default, 44, cost 16% more CPU on the routing extraction on
-   four domains for 6% less memory), and buffers of 16 kB and more are mappings of
-   their own, returned to the system when freed (unless MALLOC_MMAP_THRESHOLD_ is set). *)
+(* With a memory budget, dead buffers are collected sooner (ratio 100), and glibc's
+   mmap threshold is scaled to the budget (512 kB .. 8 MB) so hot batch bigarrays
+   recycle inside glibc arenas without per-batch mmap/munmap page faults, while
+   [malloc_trim ()] returns unused arena pages to the OS at query boundaries. *)
 let tune_gc () =
   if not (Atomic.exchange gc_tuned true) then begin
-    let budget = Settings.memory () <> None in
+    let mem = Settings.memory () in
+    let budget = mem <> None in
     if not (set_by_user 'M') then
       Gc.set { (Gc.get ()) with custom_major_ratio = (if budget then 100 else 200) };
-    if budget && Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None then
-      ignore (set_mmap_threshold 16384 : bool)
+    match mem with
+    | Some m when Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None ->
+        let thresh = min (8 lsl 20) (max (512 lsl 10) (m / 64)) in
+        ignore (set_mmap_threshold thresh : bool)
+    | _ -> ()
   end
 
 let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   tune_gc ();
   let root = match scratch_root p with Some r -> r | None -> default_scratch () in
-  Scratch.with_scratch root (fun scratch -> f { batch_size; scratch })
+  Fun.protect
+    ~finally:(fun () ->
+      if Settings.memory () <> None then ignore (malloc_trim () : bool))
+    (fun () -> Scratch.with_scratch root (fun scratch -> f { batch_size; scratch }))
 
 let run ?batch_size (p : Physical.t) sink = with_ctx ?batch_size p (fun ctx -> run_ctx ctx p sink)
 

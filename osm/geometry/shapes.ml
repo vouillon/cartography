@@ -18,18 +18,20 @@ let multi_polygon lons lats rings polygons =
   { Geom.Multi_polygon.coords = coords lons lats; rings = Array.of_list rings;
     polygons = Array.of_list polygons }
 
-let diagnostic_kinds diagnostics =
-  List.map
-    (function
-      | RA.Empty_member _ -> "empty-member"
-      | Duplicate_member _ -> "duplicate-member"
-      | Unclosed_chain _ -> "unclosed"
-      | Degenerate_ring _ -> "degenerate"
-      | Self_intersecting_ring _ -> "self-intersection"
-      | Coincident_rings _ -> "coincident"
-      | Role_mismatch _ -> "role-mismatch")
-    diagnostics
-  |> List.sort_uniq compare |> String.concat ","
+let diagnostic_kinds = function
+  | [] -> ""
+  | diagnostics ->
+      List.map
+        (function
+          | RA.Empty_member _ -> "empty-member"
+          | Duplicate_member _ -> "duplicate-member"
+          | Unclosed_chain _ -> "unclosed"
+          | Degenerate_ring _ -> "degenerate"
+          | Self_intersecting_ring _ -> "self-intersection"
+          | Coincident_rings _ -> "coincident"
+          | Role_mismatch _ -> "role-mismatch")
+        diagnostics
+      |> List.sort_uniq String.compare |> String.concat ","
 
 let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
   Agg.udf_record "assemble" Assembled.def
@@ -74,48 +76,97 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
       Record.set out Assembled.complete (not !incomplete);
       if members = [] then Record.set out Assembled.diagnostics "")
 
-let assemble_way ~way ~first_node ~last_node ~lons ~lats ~complete q =
+let empty_ints = [||]
+let empty_zero = [| 0 |]
+let one_poly = [| 0; 1 |]
+
+let rev_in_place a n =
+  let i = ref 0 and j = ref (n - 1) in
+  while !i < !j do
+    let tmp = Array.unsafe_get a !i in
+    Array.unsafe_set a !i (Array.unsafe_get a !j);
+    Array.unsafe_set a !j tmp;
+    incr i;
+    decr j
+  done
+
+let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
   q
   |> Q.flat_map_batch ~at_most_one:true "assemble_way" Assembled.def
-       [ way; first_node; last_node; lons; lats; complete ]
+       [ first_node; last_node; lons; lats; complete ]
        (fun b ->
-         let way_c = Batch.column b way in
          let first_c = Batch.column b first_node in
          let last_c = Batch.column b last_node in
+         let lons_v = Slice.Int_list.of_slice (Batch.column b lons) in
+         let lats_v = Slice.Int_list.of_slice (Batch.column b lats) in
          let lons_c = Batch.column b lons in
-         let lats_c = Batch.column b lats in
          let complete_c = Batch.column b complete in
+         let emit_empty o ~complete ~diag =
+           Record.set_int_array o Assembled.lons empty_ints;
+           Record.set_int_array o Assembled.lats empty_ints;
+           Record.set_int_array o Assembled.rings empty_zero;
+           Record.set_int_array o Assembled.polygons empty_zero;
+           Record.set o Assembled.complete complete;
+           Record.set o Assembled.diagnostics diag
+         in
          fun row out ->
            Rows.add out (fun o ->
-               match (Slice.get_opt complete_c row, Slice.get_int_array_opt lons_c row) with
-               | Some true, Some xs when Array.length xs > 0 ->
-                   let m =
-                     {
-                       RA.way_id = Slice.get way_c row;
-                       first_node = Slice.get first_c row;
-                       last_node = Slice.get last_c row;
-                       coords = Geom.Coords.of_arrays xs (Slice.get_int_array lats_c row);
-                       role = RA.Outer;
-                     }
-                   in
-                   let result = RA.assemble [| m |] in
-                   let polygons = result.polygons in
-                   let pxs, pys = Geom.Coords.to_arrays polygons.coords in
-                   Record.set_int_array o Assembled.lons pxs;
-                   Record.set_int_array o Assembled.lats pys;
-                   Record.set_int_array o Assembled.rings polygons.rings;
-                   Record.set_int_array o Assembled.polygons polygons.polygons;
-                   Record.set o Assembled.complete true;
-                   Record.set o Assembled.diagnostics (diagnostic_kinds result.diagnostics)
-               | _ ->
-                   let polygons = Geom.Multi_polygon.empty in
-                   let pxs, pys = Geom.Coords.to_arrays polygons.coords in
-                   Record.set_int_array o Assembled.lons pxs;
-                   Record.set_int_array o Assembled.lats pys;
-                   Record.set_int_array o Assembled.rings polygons.rings;
-                   Record.set_int_array o Assembled.polygons polygons.polygons;
-                   Record.set o Assembled.complete false;
-                   Record.set o Assembled.diagnostics ""))
+               if Slice.is_null complete_c row || not (Slice.get complete_c row) || Slice.is_null lons_c row then
+                 emit_empty o ~complete:false ~diag:""
+               else
+                 let lo = Slice.Int_list.row_start lons_v row and hi = Slice.Int_list.row_end lons_v row in
+                 let len = hi - lo in
+                 if len = 0 then emit_empty o ~complete:false ~diag:""
+                 else if len < 2 then emit_empty o ~complete:true ~diag:"empty-member"
+                 else if Slice.get first_c row <> Slice.get last_c row then
+                   emit_empty o ~complete:true ~diag:"unclosed"
+                 else begin
+                   (* Single closed way: deduplicate directly from Bigarray into int arrays
+                      with zero intermediate Geom.Coords/Bigarray allocations. *)
+                   let x0 = Slice.Int_list.elem lons_v lo and y0 = Slice.Int_list.elem lats_v lo in
+                   let stop = ref (hi - 1) in
+                   while
+                     !stop > lo
+                     && Slice.Int_list.elem lons_v !stop = x0
+                     && Slice.Int_list.elem lats_v !stop = y0
+                   do
+                     decr stop
+                   done;
+                   let cap = !stop - lo + 1 in
+                   let xs = Array.make cap 0 and ys = Array.make cap 0 in
+                   Array.unsafe_set xs 0 x0;
+                   Array.unsafe_set ys 0 y0;
+                   let m = ref 1 in
+                   for k = lo + 1 to !stop do
+                     let x = Slice.Int_list.elem lons_v k and y = Slice.Int_list.elem lats_v k in
+                     let prev = !m - 1 in
+                     if x <> Array.unsafe_get xs prev || y <> Array.unsafe_get ys prev then begin
+                       Array.unsafe_set xs !m x;
+                       Array.unsafe_set ys !m y;
+                       incr m
+                     end
+                   done;
+                   let m = !m in
+                   let sign = if m < 3 then 0 else Predicates.ring_sign_arrays xs ys m in
+                   if sign = 0 then emit_empty o ~complete:true ~diag:"degenerate"
+                   else begin
+                     let self_int =
+                       match Predicates.ring_self_intersects_arrays xs ys m with Some true -> true | _ -> false
+                     in
+                     if sign < 0 then begin
+                       rev_in_place xs m;
+                       rev_in_place ys m
+                     end;
+                     let xs = if m = cap then xs else Array.sub xs 0 m in
+                     let ys = if m = cap then ys else Array.sub ys 0 m in
+                     Record.set_int_array o Assembled.lons xs;
+                     Record.set_int_array o Assembled.lats ys;
+                     Record.set_int_array o Assembled.rings [| 0; m |];
+                     Record.set_int_array o Assembled.polygons one_poly;
+                     Record.set o Assembled.complete true;
+                     Record.set o Assembled.diagnostics (if self_int then "self-intersection" else "")
+                   end
+                 end))
 
 (* ---- Measures ---- *)
 

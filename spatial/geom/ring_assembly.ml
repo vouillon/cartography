@@ -253,18 +253,65 @@ let reverse_coords c =
   let n = C.length c in
   C.of_arrays (Array.init n (fun i -> C.x c (n - 1 - i))) (Array.init n (fun i -> C.y c (n - 1 - i)))
 
-let assemble (members : member array) =
-  let diags = ref [] in
-  let diag d = diags := d :: !diags in
-  let k = Array.length members in
-  let usable = Array.make k true in
-  if k = 1 then begin
-    if C.length members.(0).coords < 2 then begin
-      usable.(0) <- false;
-      diag (Empty_member { member = 0 })
+let assemble_single (w : member) =
+  let c0 = w.coords in
+  let n0 = C.length c0 in
+  if n0 < 2 then
+    { polygons = Geom.Multi_polygon.empty; rings = [||]; diagnostics = [ Empty_member { member = 0 } ] }
+  else if w.first_node <> w.last_node then
+    {
+      polygons = Geom.Multi_polygon.empty;
+      rings = [||];
+      diagnostics = [ Unclosed_chain { members = [ 0 ]; start_node = w.first_node; end_node = w.last_node } ];
+    }
+  else begin
+    (* Fast dedup check: single closed ways almost never have internal duplicate vertices,
+       just a closing vertex equal to the first. *)
+    let n_trim = ref n0 in
+    while
+      !n_trim > 1
+      && C.x c0 0 = C.x c0 (!n_trim - 1)
+      && C.y c0 0 = C.y c0 (!n_trim - 1)
+    do
+      decr n_trim
+    done;
+    let has_dup = ref false in
+    for i = 1 to !n_trim - 1 do
+      if C.x c0 i = C.x c0 (i - 1) && C.y c0 i = C.y c0 (i - 1) then has_dup := true
+    done;
+    let coords =
+      if not !has_dup then C.sub c0 ~pos:0 ~len:!n_trim
+      else ring_coords [| w |] [ step 0 true ]
+    in
+    let sign = if C.length coords < 3 then 0 else P.ring_sign coords in
+    if sign = 0 then
+      { polygons = Geom.Multi_polygon.empty; rings = [||]; diagnostics = [ Degenerate_ring { members = [ 0 ] } ] }
+    else begin
+      let self_intersects =
+        match P.ring_self_intersects coords with Some true -> true | _ -> false
+      in
+      let oriented = if sign = 1 then coords else reverse_coords coords in
+      let diags = ref [] in
+      if self_intersects then diags := Self_intersecting_ring { ring = 0 } :: !diags;
+      if w.role <> Unknown && w.role <> Outer then
+        diags := Role_mismatch { ring = 0; members = [ 0 ]; expected = Outer } :: !diags;
+      {
+        polygons =
+          { Geom.Multi_polygon.coords = oriented; rings = [| 0; C.length oriented |]; polygons = [| 0; 1 |] };
+        rings = [| { members = [| 0 |]; outer = true } |];
+        diagnostics = List.rev !diags;
+      }
     end
   end
-  else if k > 1 then begin
+
+let assemble (members : member array) =
+  let k = Array.length members in
+  if k = 1 then assemble_single members.(0)
+  else begin
+  let diags = ref [] in
+  let diag d = diags := d :: !diags in
+  let usable = Array.make k true in
+  if k > 1 then begin
     let seen = Int_tbl.create (max 16 k) in
     Array.iteri
       (fun m (w : member) ->
@@ -385,3 +432,4 @@ let assemble (members : member array) =
       if bad <> [] then diag (Role_mismatch { ring = o; members = bad; expected }))
     infos;
   { polygons = Geom.Builder.multi_polygon b; rings = infos; diagnostics = List.rev !diags }
+  end

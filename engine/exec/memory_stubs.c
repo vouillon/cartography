@@ -1,10 +1,11 @@
 /* Allocator settings for column buffers (bigarrays, allocated with malloc).
 
-   With glibc's default, buffers below a threshold that grows up to 32 MB come from
-   malloc's arenas; freed, they leave holes that are not given back to the system, and
-   the process keeps gigabytes of free memory (measured on Ile-de-France: 3.4 GB of
-   anonymous memory left after a full major GC, 0.7 GB with a 16 kB threshold). A fixed,
-   small threshold makes such buffers separate mappings, unmapped when freed. */
+   Setting M_MMAP_THRESHOLD to 16 kB avoided glibc arena retention, but forced every
+   4K-65K batch bigarray through mmap/munmap + zero-page faults + cross-domain TLB
+   shootdowns (~7.8M page faults and ~20 s sys time on IdF). Instead, we set a
+   budget-scaled threshold (up to 8 MB, so hot batch bigarrays recycle inside glibc
+   arenas while huge arrays still mmap/munmap directly) and call malloc_trim(0) at
+   query boundaries to release free arena pages back to the OS via MADV_DONTNEED. */
 
 #include <caml/mlvalues.h>
 #ifdef __GLIBC__
@@ -17,6 +18,16 @@ value osmng_set_mmap_threshold(value bytes)
   return Val_bool(mallopt(M_MMAP_THRESHOLD, Int_val(bytes)) == 1);
 #else
   (void)bytes;
+  return Val_false;
+#endif
+}
+
+value osmng_malloc_trim(value unit)
+{
+  (void)unit;
+#ifdef __GLIBC__
+  return Val_bool(malloc_trim(0) == 1);
+#else
   return Val_false;
 #endif
 }

@@ -51,6 +51,9 @@ val ring_sign : Geom.Coords.t -> int
 (** Sign of {!signed_area2}, exact for any ring of fewer than [2{^24}]
     vertices: [1] for CCW, [-1] for CW, [0] for zero area. *)
 
+val ring_sign_arrays : int array -> int array -> int -> int
+(** Same as {!ring_sign}, directly on prefix [0 .. n - 1] of parallel [int array]s. *)
+
 val polygon_area2 : Geom.Polygon.t -> int
 (** Twice the area of a polygon: [|outer| - sum |holes|], whatever the
     orientation of the rings. Exact under the bounds of {!signed_area2}. *)
@@ -103,3 +106,7 @@ val ring_self_intersects : ?budget:int -> Geom.Coords.t -> bool option
     (pairs examined, default [64 * n + 1024]) ran out before a decision.
     Consecutive duplicate vertices are ignored (they are not an
     intersection). *)
+
+val ring_self_intersects_arrays : ?budget:int -> int array -> int array -> int -> bool option
+(** Same as {!ring_self_intersects}, directly on prefix [0 .. n - 1] of parallel
+    [int array]s (which must already have consecutive duplicates removed). *)
