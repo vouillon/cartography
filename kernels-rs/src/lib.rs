@@ -5,6 +5,8 @@
 //! pointer), and `slice::from_raw_parts` forbids null even for empty slices,
 //! hence the early returns.
 
+mod geom;
+
 /// Sum of `len` int32 values, accumulated in i64 with wrapping.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_sum_i32(ptr: *const i32, len: usize) -> i64 {

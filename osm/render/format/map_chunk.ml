@@ -180,12 +180,19 @@ let read src =
   t
 
 let group_bounds t g =
-  let b = ref empty_box in
+  let ox = t.origin_x and oy = t.origin_y in
+  let pts = t.points in
+  let min_x = ref infinity and min_y = ref infinity in
+  let max_x = ref neg_infinity and max_y = ref neg_infinity in
   for q = g.point_first to g.point_first + g.point_count - 1 do
-    let x = t.points.{2 * q} and y = t.points.{(2 * q) + 1} in
-    if not (is_break x) then
-      b :=
-        union !b
-          { min_x = x +. t.origin_x; min_y = y +. t.origin_y; max_x = x +. t.origin_x; max_y = y +. t.origin_y }
+    let x = Array1.unsafe_get pts (2 * q) in
+    if not (is_break x) then begin
+      let y = Array1.unsafe_get pts ((2 * q) + 1) in
+      let gx = x +. ox and gy = y +. oy in
+      if gx < !min_x then min_x := gx;
+      if gx > !max_x then max_x := gx;
+      if gy < !min_y then min_y := gy;
+      if gy > !max_y then max_y := gy
+    end
   done;
-  !b
+  { min_x = !min_x; min_y = !min_y; max_x = !max_x; max_y = !max_y }

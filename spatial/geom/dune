@@ -1,5 +1,8 @@
 ; Pure geometry algorithms over struct-of-arrays coordinate views.
-; Depends only on the stable buffer aliases, not on the engine.
+; Depends only on the stable buffer aliases and Rust kernels, not on the engine.
 (library
  (name spatial_geom)
- (libraries engine_buffer))
+ (libraries engine_buffer engine_kernels)
+ (foreign_stubs
+  (language c)
+  (names geom_stubs)))

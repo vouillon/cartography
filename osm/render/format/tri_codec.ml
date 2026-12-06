@@ -32,8 +32,17 @@ let fail f = raise (Fail f)
 
 (* Half-edge [h = 3t + i] goes from corner [i] of triangle [t] to the next corner; it
    also names the corner it leaves from. *)
-let next h = if h mod 3 = 2 then h - 2 else h + 1
-let prev h = if h mod 3 = 0 then h + 2 else h - 1
+let fast_div3 = Sys.int_size >= 63
+
+let div3 h = if fast_div3 && h < 1_000_000_000 then (h * 0x5555_5556) lsr 32 else h / 3
+
+let next h =
+  let r = h - (3 * div3 h) in
+  if r = 2 then h - 2 else h + 1
+
+let prev h =
+  let r = h - (3 * div3 h) in
+  if r = 0 then h + 2 else h - 1
 
 type enc_scratch = {
   mutable twin : int array;
@@ -43,9 +52,15 @@ type enc_scratch = {
   mutable loop_of : int array;
   mutable par : int array;
   mutable comp : int array;
+  mutable loop_tmp : int array;
+  mutable ht_key : int array;
+  mutable ht_val : int array;
+  mutable ht_gen : int array;
+  mutable gen : int;
   a_key : int array;
   a_val : int array;
-  enc_stack : int array;
+  mutable enc_stack : int array;
+  mutable masks_buf : int array;
 }
 
 let new_enc_scratch () =
@@ -57,10 +72,73 @@ let new_enc_scratch () =
     loop_of = Array.make 64 (-1);
     par = Array.make 32 0;
     comp = Array.make 32 (-1);
+    loop_tmp = Array.make 64 0;
+    ht_key = Array.make 128 0;
+    ht_val = Array.make 128 0;
+    ht_gen = Array.make 128 0;
+    gen = 0;
     a_key = Array.make 16 0;
     a_val = Array.make 16 0;
-    enc_stack = Array.make 17 0;
+    enc_stack = Array.make 64 0;
+    masks_buf = Array.make 64 0;
   }
+
+let ht_hash k =
+  let x = k lxor (k lsr 29) in
+  let x = x * 0x2545_f491_4f6c_dd1d in
+  x lxor (x lsr 27)
+
+let ht_reset sc min_cap =
+  let cap = ref 64 in
+  while !cap < min_cap do
+    cap := !cap lsl 1
+  done;
+  if Array.length sc.ht_gen < !cap then begin
+    sc.ht_key <- Array.make !cap 0;
+    sc.ht_val <- Array.make !cap 0;
+    sc.ht_gen <- Array.make !cap 0;
+    sc.gen <- 1
+  end
+  else begin
+    let g = sc.gen + 1 in
+    if g < 0 then begin
+      Array.fill sc.ht_gen 0 (Array.length sc.ht_gen) 0;
+      sc.gen <- 1
+    end
+    else sc.gen <- g
+  end;
+  Array.length sc.ht_gen - 1
+
+let ht_insert_unique sc mask k v fail_exn =
+  let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
+  let slot = ref (ht_hash k land mask) in
+  let found_empty = ref false in
+  while not !found_empty do
+    let s = !slot in
+    if Array.unsafe_get hg s <> g then begin
+      Array.unsafe_set hg s g;
+      Array.unsafe_set hk s k;
+      Array.unsafe_set hv s v;
+      found_empty := true
+    end
+    else if Array.unsafe_get hk s = k then fail fail_exn
+    else slot := (s + 1) land mask
+  done
+
+let ht_find sc mask k =
+  let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
+  let slot = ref (ht_hash k land mask) in
+  let res = ref (-1) and done_ = ref false in
+  while not !done_ do
+    let s = !slot in
+    if Array.unsafe_get hg s <> g then done_ := true
+    else if Array.unsafe_get hk s = k then begin
+      res := Array.unsafe_get hv s;
+      done_ := true
+    end
+    else slot := (s + 1) land mask
+  done;
+  !res
 
 let ensure_int a n v =
   let a = if Array.length a >= n then a else Array.make (max n (2 * Array.length a)) v in
@@ -77,34 +155,70 @@ let twins_into sc tris =
   let out = ensure_int sc.twin n (-1) in
   sc.twin <- out;
   if n <= 24 then begin
-    for h = 0 to n - 1 do
-      let u = Array.unsafe_get tris h and v = Array.unsafe_get tris (next h) in
-      if u = v then fail Repeated_vertex;
-      for h2 = 0 to h - 1 do
-        let u2 = Array.unsafe_get tris h2 and v2 = Array.unsafe_get tris (next h2) in
-        if u2 = u && v2 = v then fail Shared_edge;
-        if u2 = v && v2 = u then begin
-          Array.unsafe_set out h h2;
-          Array.unsafe_set out h2 h
-        end
+    let nt = n / 3 in
+    for t = 0 to nt - 1 do
+      let h0 = 3 * t in
+      let v0 = Array.unsafe_get tris h0
+      and v1 = Array.unsafe_get tris (h0 + 1)
+      and v2 = Array.unsafe_get tris (h0 + 2) in
+      if v0 = v1 || v1 = v2 || v2 = v0 then fail Repeated_vertex;
+      for t2 = 0 to t - 1 do
+        let g0 = 3 * t2 in
+        let w0 = Array.unsafe_get tris g0
+        and w1 = Array.unsafe_get tris (g0 + 1)
+        and w2 = Array.unsafe_get tris (g0 + 2) in
+        let check h u v g a b =
+          if a = u && b = v then fail Shared_edge;
+          if a = v && b = u then begin
+            Array.unsafe_set out h g;
+            Array.unsafe_set out g h
+          end
+        in
+        check h0 v0 v1 g0 w0 w1;
+        check h0 v0 v1 (g0 + 1) w1 w2;
+        check h0 v0 v1 (g0 + 2) w2 w0;
+        check (h0 + 1) v1 v2 g0 w0 w1;
+        check (h0 + 1) v1 v2 (g0 + 1) w1 w2;
+        check (h0 + 1) v1 v2 (g0 + 2) w2 w0;
+        check (h0 + 2) v2 v0 g0 w0 w1;
+        check (h0 + 2) v2 v0 (g0 + 1) w1 w2;
+        check (h0 + 2) v2 v0 (g0 + 2) w2 w0
       done
     done;
     out
   end
   else begin
-    let nv = 1 + Array.fold_left max 0 tris in
-    let tbl = Int_tbl.create (2 * n) in
-    for h = 0 to n - 1 do
-      let u = Array.unsafe_get tris h and v = Array.unsafe_get tris (next h) in
-      if u = v then fail Repeated_vertex;
-      let k = (u * nv) + v in
-      if Int_tbl.mem tbl k then fail Shared_edge;
-      Int_tbl.replace tbl k h
+    let nv =
+      let m = ref 0 in
+      for i = 0 to n - 1 do
+        let v = Array.unsafe_get tris i in
+        if v > !m then m := v
+      done;
+      !m + 1
+    in
+    let mask = ht_reset sc (2 * n) in
+    let nt = n / 3 in
+    for t = 0 to nt - 1 do
+      let h0 = 3 * t in
+      let v0 = Array.unsafe_get tris h0
+      and v1 = Array.unsafe_get tris (h0 + 1)
+      and v2 = Array.unsafe_get tris (h0 + 2) in
+      if v0 = v1 || v1 = v2 || v2 = v0 then fail Repeated_vertex;
+      ht_insert_unique sc mask ((v0 * nv) + v1) h0 Shared_edge;
+      ht_insert_unique sc mask ((v1 * nv) + v2) (h0 + 1) Shared_edge;
+      ht_insert_unique sc mask ((v2 * nv) + v0) (h0 + 2) Shared_edge
     done;
-    for h = 0 to n - 1 do
-      match Int_tbl.find_opt tbl ((Array.unsafe_get tris (next h) * nv) + Array.unsafe_get tris h) with
-      | Some h' -> Array.unsafe_set out h h'
-      | None -> ()
+    for t = 0 to nt - 1 do
+      let h0 = 3 * t in
+      let v0 = Array.unsafe_get tris h0
+      and v1 = Array.unsafe_get tris (h0 + 1)
+      and v2 = Array.unsafe_get tris (h0 + 2) in
+      let r0 = ht_find sc mask ((v1 * nv) + v0) in
+      if r0 >= 0 then Array.unsafe_set out h0 r0;
+      let r1 = ht_find sc mask ((v2 * nv) + v1) in
+      if r1 >= 0 then Array.unsafe_set out (h0 + 1) r1;
+      let r2 = ht_find sc mask ((v0 * nv) + v2) in
+      if r2 >= 0 then Array.unsafe_set out (h0 + 2) r2
     done;
     out
   end
@@ -128,20 +242,25 @@ let trace_into sc n twin =
   done;
   let seen = ensure_bool sc.seen n false in
   sc.seen <- seen;
+  if Array.length sc.loop_tmp < n then sc.loop_tmp <- Array.make (max n (2 * Array.length sc.loop_tmp)) 0;
+  let tmp = sc.loop_tmp in
   let loops = ref [] in
   for h = 0 to n - 1 do
     if Array.unsafe_get nxt h >= 0 && not (Array.unsafe_get seen h) then begin
-      let loop = ref [] and x = ref h in
+      let len = ref 0 and x = ref h in
       while not (Array.unsafe_get seen !x) do
         Array.unsafe_set seen !x true;
-        loop := !x :: !loop;
+        Array.unsafe_set tmp !len !x;
+        incr len;
         x := Array.unsafe_get nxt !x
       done;
       if !x <> h then fail Open_boundary;
-      loops := Array.of_list (List.rev !loop) :: !loops
+      loops := Array.sub tmp 0 !len :: !loops
     end
   done;
-  Array.of_list (List.rev !loops)
+  match !loops with
+  | [ single ] -> [| single |]
+  | ls -> Array.of_list (List.rev ls)
 
 (* The loop and the position in it of every corner (each corner of a fan has the
    position of the boundary half-edge that starts the fan); -1 for a corner on no
@@ -215,7 +334,7 @@ let encode_feature_with sc tris =
     in
     for h = 0 to n - 1 do
       let h' = Array.unsafe_get twin h in
-      if h' >= 0 then Array.unsafe_set par (find par (h / 3)) (find par (h' / 3))
+      if h' >= 0 then Array.unsafe_set par (find par (div3 h)) (find par (div3 h'))
     done;
     let comp = ensure_int sc.comp nt (-1) in
     sc.comp <- comp;
@@ -281,57 +400,111 @@ let encode_feature_with sc tris =
       end
     in
     (* The apex of the triangle on each walk edge (i, j), i < j. *)
-    let masks = ref [] in
-    if !ncomp = 1 && nt <= 16 then begin
-      let m = Array.length by_comp.(0) in
+    if !ncomp = 1 then begin
+      let loop = by_comp.(0) in
+      let m = Array.length loop in
       if nt <> m - 2 then fail Not_a_disc;
-      let a_key = sc.a_key and a_val = sc.a_val in
-      for t = 0 to nt - 1 do
-        let h0 = 3 * t in
-        if Array.unsafe_get walk_of h0 <> 0 || Array.unsafe_get walk_of (h0 + 1) <> 0 || Array.unsafe_get walk_of (h0 + 2) <> 0 then
-          fail Not_a_disc;
-        let a = Array.unsafe_get wpos h0
-        and b = Array.unsafe_get wpos (h0 + 1)
-        and d = Array.unsafe_get wpos (h0 + 2) in
-        let i, k, j = if a < b && a < d then (a, b, d) else if b < d then (b, d, a) else (d, a, b) in
-        if not (i < k && k < j) then fail Against_walk;
-        let key = (i * m) + j in
-        for prev = 0 to t - 1 do
-          if Array.unsafe_get a_key prev = key then fail Against_walk
+      if Array.length sc.enc_stack < m then sc.enc_stack <- Array.make (max m (2 * Array.length sc.enc_stack)) 0;
+      if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+      let stack = sc.enc_stack and mbuf = sc.masks_buf in
+      let shift = if m <= 0x10000 then 16 else 30 in
+      let lo_mask = (1 lsl shift) - 1 in
+      if nt <= 16 then begin
+        let a_key = sc.a_key and a_val = sc.a_val in
+        for t = 0 to nt - 1 do
+          let h0 = 3 * t in
+          if Array.unsafe_get walk_of h0 <> 0 || Array.unsafe_get walk_of (h0 + 1) <> 0 || Array.unsafe_get walk_of (h0 + 2) <> 0 then
+            fail Not_a_disc;
+          let a = Array.unsafe_get wpos h0
+          and b = Array.unsafe_get wpos (h0 + 1)
+          and d = Array.unsafe_get wpos (h0 + 2) in
+          let i, k, j = if a < b && a < d then (a, b, d) else if b < d then (b, d, a) else (d, a, b) in
+          if not (i < k && k < j) then fail Against_walk;
+          let key = (i * m) + j in
+          for prev = 0 to t - 1 do
+            if Array.unsafe_get a_key prev = key then fail Against_walk
+          done;
+          Array.unsafe_set a_key t key;
+          Array.unsafe_set a_val t k
         done;
-        Array.unsafe_set a_key t key;
-        Array.unsafe_set a_val t k
-      done;
-      let stack = sc.enc_stack in
-      let sp = ref 1 in
-      Array.unsafe_set stack 0 (m - 1);
-      let visited = ref 0 in
-      while !sp > 0 do
-        decr sp;
-        let packed = Array.unsafe_get stack !sp in
-        let i = packed lsr 16 and j = packed land 0xffff in
-        let key = (i * m) + j in
-        let k = ref (-1) in
-        for idx = 0 to nt - 1 do
-          if Array.unsafe_get a_key idx = key then k := Array.unsafe_get a_val idx
+        let sp = ref 1 in
+        Array.unsafe_set stack 0 (m - 1);
+        let visited = ref 0 in
+        while !sp > 0 do
+          decr sp;
+          let packed = Array.unsafe_get stack !sp in
+          let i = packed lsr shift and j = packed land lo_mask in
+          let key = (i * m) + j in
+          let k = ref (-1) in
+          for idx = 0 to nt - 1 do
+            if Array.unsafe_get a_key idx = key then k := Array.unsafe_get a_val idx
+          done;
+          let k = !k in
+          if k < 0 then fail Not_a_disc;
+          let v = !visited in
+          visited := v + 1;
+          let left = k > i + 1 and right = j > k + 1 in
+          Array.unsafe_set mbuf v ((if left then 1 else 0) lor if right then 2 else 0);
+          if right then begin
+            Array.unsafe_set stack !sp ((k lsl shift) lor j);
+            incr sp
+          end;
+          if left then begin
+            Array.unsafe_set stack !sp ((i lsl shift) lor k);
+            incr sp
+          end
         done;
-        let k = !k in
-        if k < 0 then fail Not_a_disc;
-        incr visited;
-        let left = k > i + 1 and right = j > k + 1 in
-        masks := ((if left then 1 else 0) lor if right then 2 else 0) :: !masks;
-        if right then begin
-          Array.unsafe_set stack !sp ((k lsl 16) lor j);
-          incr sp
-        end;
-        if left then begin
-          Array.unsafe_set stack !sp ((i lsl 16) lor k);
-          incr sp
-        end
-      done;
-      if !visited <> m - 2 then fail Not_a_disc
+        if !visited <> nt then fail Not_a_disc
+      end
+      else begin
+        let mask = ht_reset sc (2 * nt) in
+        for t = 0 to nt - 1 do
+          let h0 = 3 * t in
+          if Array.unsafe_get walk_of h0 <> 0 || Array.unsafe_get walk_of (h0 + 1) <> 0 || Array.unsafe_get walk_of (h0 + 2) <> 0 then
+            fail Not_a_disc;
+          let a = Array.unsafe_get wpos h0
+          and b = Array.unsafe_get wpos (h0 + 1)
+          and d = Array.unsafe_get wpos (h0 + 2) in
+          let i, k, j = if a < b && a < d then (a, b, d) else if b < d then (b, d, a) else (d, a, b) in
+          if not (i < k && k < j) then fail Against_walk;
+          ht_insert_unique sc mask ((i * m) + j) k Against_walk
+        done;
+        let sp = ref 1 in
+        Array.unsafe_set stack 0 (m - 1);
+        let visited = ref 0 in
+        while !sp > 0 do
+          decr sp;
+          let packed = Array.unsafe_get stack !sp in
+          let i = packed lsr shift and j = packed land lo_mask in
+          let k = ht_find sc mask ((i * m) + j) in
+          if k < 0 then fail Not_a_disc;
+          let v = !visited in
+          visited := v + 1;
+          let left = k > i + 1 and right = j > k + 1 in
+          Array.unsafe_set mbuf v ((if left then 1 else 0) lor if right then 2 else 0);
+          if right then begin
+            Array.unsafe_set stack !sp ((k lsl shift) lor j);
+            incr sp
+          end;
+          if left then begin
+            Array.unsafe_set stack !sp ((i lsl shift) lor k);
+            incr sp
+          end
+        done;
+        if !visited <> nt then fail Not_a_disc
+      end;
+      let walk = Array.init m (fun idx -> Array.unsafe_get tris (Array.unsafe_get loop idx)) in
+      let masks =
+        let acc = ref [] in
+        for i = nt - 1 downto 0 do
+          acc := Array.unsafe_get mbuf i :: !acc
+        done;
+        !acc
+      in
+      Ok ([ walk ], masks)
     end
     else begin
+      let masks = ref [] in
       let apex = Array.map (fun w -> Int_tbl.create (Array.length w)) by_comp in
       let count = Array.make !ncomp 0 in
       for t = 0 to nt - 1 do
@@ -366,9 +539,9 @@ let encode_feature_with sc tris =
             if left then Stack.push (i, k) stack
           done;
           if !visited <> m - 2 then fail Not_a_disc)
-        by_comp
-    end;
-    Ok (Array.to_list (Array.map (Array.map (fun h -> Array.unsafe_get tris h)) by_comp), List.rev !masks)
+        by_comp;
+      Ok (Array.to_list (Array.map (Array.map (fun h -> Array.unsafe_get tris h)) by_comp), List.rev !masks)
+    end
   with Fail f -> Error f
 
 let encode_feature tris = encode_feature_with (new_enc_scratch ()) tris
@@ -450,8 +623,10 @@ let write_explicit topo tris =
    where a typed array store is a call), then converted once to bytes or a Bigarray. *)
 type state = {
   topo : string;
+  topo_len : int;
   mutable tp : int;
   bits : string;
+  bits_len : int;
   mutable mp : int;  (** Masks read. *)
   out : int array;
   mutable ni : int;  (** Indices written. *)
@@ -461,7 +636,7 @@ type state = {
 
 let varint st =
   let s = st.topo in
-  let len = String.length s in
+  let len = st.topo_len in
   let v = ref 0 and shift = ref 0 and continue = ref true in
   while !continue do
     if st.tp >= len then format_error "tri_topology: truncated at byte %d" st.tp;
@@ -496,7 +671,7 @@ let tree st ~m ~limit =
   if m < 3 then format_error "a walk of %d points" m;
   let nt = m - 2 in
   if 3 * nt > limit - st.ni then format_error "a walk of %d points past its group" m;
-  if st.mp + nt > 4 * String.length st.bits then format_error "tri_bits: truncated (%d masks)" (st.mp + nt);
+  if st.mp + nt > 4 * st.bits_len then format_error "tri_bits: truncated (%d masks)" (st.mp + nt);
   st.stack <- grow st.stack m;
   let w = st.walk and stack = st.stack and out = st.out and bits = st.bits in
   (* m - 2 triangles exactly: the masks of a well-formed tree end it there. *)
@@ -605,12 +780,23 @@ let decode_feature st ~base ~npts ~limit =
   end
 
 let new_state ~topo ~bits ~total =
-  { topo; tp = 0; bits; mp = 0; out = Array.make total 0; ni = 0; walk = Array.make 256 0; stack = Array.make 256 0 }
+  {
+    topo;
+    topo_len = String.length topo;
+    tp = 0;
+    bits;
+    bits_len = String.length bits;
+    mp = 0;
+    out = Array.make total 0;
+    ni = 0;
+    walk = Array.make 256 0;
+    stack = Array.make 256 0;
+  }
 
 let finish st =
-  if st.tp <> String.length st.topo then format_error "tri_topology: %d bytes left" (String.length st.topo - st.tp);
-  if (st.mp + 3) / 4 <> String.length st.bits then
-    format_error "tri_bits: %d bytes for %d masks" (String.length st.bits) st.mp
+  if st.tp <> st.topo_len then format_error "tri_topology: %d bytes left" (st.topo_len - st.tp);
+  if (st.mp + 3) / 4 <> st.bits_len then
+    format_error "tri_bits: %d bytes for %d masks" st.bits_len st.mp
 
 let total_indices (c : Map_chunk.t) = Array.fold_left (fun n (g : Map_chunk.group) -> n + max 0 g.index_count) 0 c.groups
 let wide c = Map_chunk.points c > Map_chunk.max_u16_points
@@ -686,6 +872,8 @@ type writer = {
   enc : enc_scratch;
   rt_topo : Buffer.t;
   rt_bits : bits;
+  mutable rt_topo_bytes : bytes;
+  mutable rt_bits_bytes : bytes;
   mutable rt_walk : int array;
   mutable rt_stack : int array;
   mutable rt_out : int array;
@@ -700,6 +888,8 @@ let writer () =
     enc = new_enc_scratch ();
     rt_topo = Buffer.create 64;
     rt_bits = { buf = Buffer.create 64; byte = 0; count = 0 };
+    rt_topo_bytes = Bytes.create 64;
+    rt_bits_bytes = Bytes.create 64;
     rt_walk = Array.make 64 0;
     rt_stack = Array.make 64 0;
     rt_out = Array.make 64 0;
@@ -726,6 +916,38 @@ let insertion_sort_prefix (a : int array) n =
     Array.unsafe_set a (!j + 1) x
   done
 
+let heapsort_prefix (a : int array) n =
+  let sift_down start limit =
+    let root = ref start in
+    let cont = ref true in
+    while !cont do
+      let child = (2 * !root) + 1 in
+      if child >= limit then cont := false
+      else begin
+        let c =
+          if child + 1 < limit && Array.unsafe_get a (child + 1) > Array.unsafe_get a child then child + 1
+          else child
+        in
+        if Array.unsafe_get a !root < Array.unsafe_get a c then begin
+          let tmp = Array.unsafe_get a !root in
+          Array.unsafe_set a !root (Array.unsafe_get a c);
+          Array.unsafe_set a c tmp;
+          root := c
+        end
+        else cont := false
+      end
+    done
+  in
+  for start = (n - 2) / 2 downto 0 do
+    sift_down start n
+  done;
+  for last = n - 1 downto 1 do
+    let tmp = Array.unsafe_get a 0 in
+    Array.unsafe_set a 0 (Array.unsafe_get a last);
+    Array.unsafe_set a last tmp;
+    sift_down 0 last
+  done
+
 (* Triangles as a sorted array of packed 60-bit ints (20 bits per index) when indices fit
    in 20 bits (always true for u16 chunks), avoiding tuple allocations and polymorphic
    compare_val. *)
@@ -737,12 +959,7 @@ let normalise_packed_into (tris : int array) (out : int array) nt =
     and c = Array.unsafe_get tris (h + 2) in
     Array.unsafe_set out t (pack_tri a b c)
   done;
-  if nt <= 16 then insertion_sort_prefix out nt
-  else begin
-    let tmp = Array.sub out 0 nt in
-    Array.sort Int.compare tmp;
-    Array.blit tmp 0 out 0 nt
-  end
+  if nt <= 16 then insertion_sort_prefix out nt else heapsort_prefix out nt
 
 let equal_int_prefix (a : int array) (b : int array) n =
   let rec go i =
@@ -797,11 +1014,24 @@ let round_trip w tris coding =
     !m + 1
   in
   if Array.length w.rt_out < n then w.rt_out <- Array.make (max n (2 * Array.length w.rt_out)) 0;
+  let topo_len = Buffer.length w.rt_topo in
+  if Bytes.length w.rt_topo_bytes < topo_len then
+    w.rt_topo_bytes <- Bytes.create (max topo_len (2 * Bytes.length w.rt_topo_bytes));
+  Buffer.blit w.rt_topo 0 w.rt_topo_bytes 0 topo_len;
+  let bfull = Buffer.length w.rt_bits.buf in
+  let has_rem = w.rt_bits.count land 3 <> 0 in
+  let bits_len = bfull + if has_rem then 1 else 0 in
+  if Bytes.length w.rt_bits_bytes < bits_len then
+    w.rt_bits_bytes <- Bytes.create (max bits_len (2 * Bytes.length w.rt_bits_bytes));
+  Buffer.blit w.rt_bits.buf 0 w.rt_bits_bytes 0 bfull;
+  if has_rem then Bytes.unsafe_set w.rt_bits_bytes bfull (Char.chr w.rt_bits.byte);
   let st =
     {
-      topo = Buffer.contents w.rt_topo;
+      topo = Bytes.unsafe_to_string w.rt_topo_bytes;
+      topo_len;
       tp = 0;
-      bits = bits_contents w.rt_bits;
+      bits = Bytes.unsafe_to_string w.rt_bits_bytes;
+      bits_len;
       mp = 0;
       out = w.rt_out;
       ni = 0;

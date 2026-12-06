@@ -146,125 +146,20 @@ let segments_cross ax ay bx by cx cy dx dy =
   orient ax ay bx by cx cy * orient ax ay bx by dx dy < 0
   && orient cx cy dx dy ax ay * orient cx cy dx dy bx by < 0
 
-type sweep_scratch = {
-  mutable s_xs : int array;
-  mutable s_ys : int array;
-  mutable s_order : int array;
-  mutable s_exmins : int array;
-  mutable s_exmaxs : int array;
-}
+external rust_ring_self_intersects_tagged :
+  int array -> int array -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_ring_self_intersects_tagged_byte" "caml_osmg_ring_self_intersects_tagged"
+[@@noalloc]
 
-let sweep_dls : sweep_scratch Domain.DLS.key =
-  Domain.DLS.new_key (fun () ->
-      {
-        s_xs = Array.make 64 0;
-        s_ys = Array.make 64 0;
-        s_order = Array.make 32 0;
-        s_exmins = Array.make 32 0;
-        s_exmaxs = Array.make 32 0;
-      })
-
-let ensure_sweep n =
-  let s = Domain.DLS.get sweep_dls in
-  if Array.length s.s_exmins < n then begin
-    let cap = max n (2 * Array.length s.s_exmins) in
-    s.s_xs <- Array.make (2 * cap) 0;
-    s.s_ys <- Array.make (2 * cap) 0;
-    s.s_order <- Array.make cap 0;
-    s.s_exmins <- Array.make cap 0;
-    s.s_exmaxs <- Array.make cap 0
-  end;
-  s
+external rust_ring_self_intersects_i32 :
+  Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_ring_self_intersects_i32_byte" "caml_osmg_ring_self_intersects_i32"
+[@@noalloc]
 
 let adj_spike ax ay bx by cx cy o =
   o = 0 && det_sign (bx - ax) (cx - bx) (-(by - ay)) (cy - by) < 0
 
-let ring_self_intersects_sweep ?budget s n =
-  let xs = s.s_xs and ys = s.s_ys in
-  let vx i = Array.unsafe_get xs i and vy i = Array.unsafe_get ys i in
-  if budget = None && n = 3 then
-    let o = orient (vx 0) (vy 0) (vx 1) (vy 1) (vx 2) (vy 2) in
-    Some (o = 0)
-  else if budget = None && n = 4 then begin
-    let x0 = vx 0 and y0 = vy 0 and x1 = vx 1 and y1 = vy 1 in
-    let x2 = vx 2 and y2 = vy 2 and x3 = vx 3 and y3 = vy 3 in
-    let o0 = orient x0 y0 x1 y1 x2 y2 in
-    let o1 = orient x1 y1 x2 y2 x3 y3 in
-    let o2 = orient x2 y2 x3 y3 x0 y0 in
-    let o3 = orient x3 y3 x0 y0 x1 y1 in
-    if (o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0) || (o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0) then
-      Some false
-    else
-      Some
-        (adj_spike x0 y0 x1 y1 x2 y2 o0
-        || adj_spike x1 y1 x2 y2 x3 y3 o1
-        || adj_spike x2 y2 x3 y3 x0 y0 o2
-        || adj_spike x3 y3 x0 y0 x1 y1 o3
-        || segments_intersect x0 y0 x1 y1 x2 y2 x3 y3
-        || segments_intersect x1 y1 x2 y2 x3 y3 x0 y0)
-  end
-  else begin
-    let budget = match budget with Some b -> b | None -> (64 * n) + 1024 in
-    let exmins = s.s_exmins and exmaxs = s.s_exmaxs in
-    let exmin e = Array.unsafe_get exmins e and exmax e = Array.unsafe_get exmaxs e in
-    for e = 0 to n - 1 do
-      let a = vx e and b = vx (e + 1) in
-      Array.unsafe_set exmins e (if a <= b then a else b);
-      Array.unsafe_set exmaxs e (if a >= b then a else b)
-    done;
-    let order =
-      if n <= 24 then begin
-        let ord = s.s_order in
-        for i = 0 to n - 1 do
-          Array.unsafe_set ord i i
-        done;
-        for i = 1 to n - 1 do
-          let key = Array.unsafe_get ord i in
-          let kmin = exmin key in
-          let j = ref (i - 1) in
-          while !j >= 0 && exmin (Array.unsafe_get ord !j) > kmin do
-            Array.unsafe_set ord (!j + 1) (Array.unsafe_get ord !j);
-            decr j
-          done;
-          Array.unsafe_set ord (!j + 1) key
-        done;
-        ord
-      end
-      else begin
-        let ord = Array.init n Fun.id in
-        Array.sort (fun a b -> Int.compare (exmin a) (exmin b)) ord;
-        ord
-      end
-    in
-    let work = ref 0 and found = ref false and gave_up = ref false in
-    for e = 0 to n - 1 do
-      let ax = vx e and ay = vy e and bx = vx (e + 1) and by = vy (e + 1) in
-      let cx = vx (e + 2) and cy = vy (e + 2) in
-      let o = orient ax ay bx by cx cy in
-      if adj_spike ax ay bx by cx cy o then found := true
-    done;
-    let i = ref 0 in
-    while (not !found) && (not !gave_up) && !i < n do
-      let e = Array.unsafe_get order !i in
-      let xmax = exmax e in
-      let j = ref (!i + 1) in
-      while (not !found) && (not !gave_up) && !j < n && exmin (Array.unsafe_get order !j) <= xmax do
-        let f = Array.unsafe_get order !j in
-        incr work;
-        if !work > budget then gave_up := true
-        else begin
-          let adjacent = (e + 1 = f) || (f + 1 = e) || (e = 0 && f = n - 1) || (f = 0 && e = n - 1) in
-          if (not adjacent)
-             && segments_intersect (vx e) (vy e) (vx (e + 1)) (vy (e + 1)) (vx f) (vy f) (vx (f + 1))
-                  (vy (f + 1))
-          then found := true
-        end;
-        incr j
-      done;
-      incr i
-    done;
-    if !found then Some true else if !gave_up then None else Some false
-  end
+let decode_sweep_res = function 0 -> Some false | 1 -> Some true | _ -> None
 
 let ring_self_intersects_arrays ?budget xs ys n =
   if n < 3 then Some false
@@ -294,50 +189,13 @@ let ring_self_intersects_arrays ?budget xs ys n =
         || segments_intersect x0 y0 x1 y1 x2 y2 x3 y3
         || segments_intersect x1 y1 x2 y2 x3 y3 x0 y0)
   end
-  else begin
-    let s = ensure_sweep n in
-    let sxs = s.s_xs and sys = s.s_ys in
-    for i = 0 to n - 1 do
-      let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
-      Array.unsafe_set sxs i x;
-      Array.unsafe_set sys i y;
-      Array.unsafe_set sxs (n + i) x;
-      Array.unsafe_set sys (n + i) y
-    done;
-    ring_self_intersects_sweep ?budget s n
-  end
+  else
+    let b = match budget with Some b -> max 0 b | None -> -1 in
+    decode_sweep_res (rust_ring_self_intersects_tagged xs ys n b)
 
-let ring_self_intersects ?budget c =
+let ring_self_intersects ?budget (c : C.t) =
   let n0 = C.length c in
   if n0 < 3 then Some false
-  else begin
-    (* Fast check: most rings already have no consecutive duplicates. *)
-    let s = ensure_sweep n0 in
-    let sxs = s.s_xs and sys = s.s_ys in
-    let n = ref 0 in
-    for i = 0 to n0 - 1 do
-      let x = C.x c i and y = C.y c i in
-      let l = !n in
-      if l = 0 || Array.unsafe_get sxs (l - 1) <> x || Array.unsafe_get sys (l - 1) <> y then begin
-        Array.unsafe_set sxs l x;
-        Array.unsafe_set sys l y;
-        n := l + 1
-      end
-    done;
-    while
-      !n > 1
-      && Array.unsafe_get sxs 0 = Array.unsafe_get sxs (!n - 1)
-      && Array.unsafe_get sys 0 = Array.unsafe_get sys (!n - 1)
-    do
-      decr n
-    done;
-    let n = !n in
-    if n < 3 then Some false
-    else begin
-      for i = 0 to n - 1 do
-        Array.unsafe_set sxs (n + i) (Array.unsafe_get sxs i);
-        Array.unsafe_set sys (n + i) (Array.unsafe_get sys i)
-      done;
-      ring_self_intersects_sweep ?budget s n
-    end
-  end
+  else
+    let b = match budget with Some b -> max 0 b | None -> -1 in
+    decode_sweep_res (rust_ring_self_intersects_i32 c.xs c.ys b)

@@ -105,126 +105,90 @@ let line r c b =
 
 (* ---------- Polygons ---------- *)
 
-(* A working ring: vertices and, for each vertex, the source of the edge
-   arriving at it: an original edge index, or -1 for an edge lying on a
-   side of the rectangle. *)
-type work = { xs : Geom.Ints.t; ys : Geom.Ints.t; src : Geom.Ints.t }
+external rust_clip_ring_x :
+  Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_clip_ring_x_byte" "caml_osmg_clip_ring_x"
+[@@noalloc]
 
-let work () = { xs = Geom.Ints.create (); ys = Geom.Ints.create (); src = Geom.Ints.create () }
+external rust_clip_ring_x_drain : int array -> int array -> int array -> (int[@untagged]) -> unit
+  = "caml_osmg_clip_ring_x_drain_byte" "caml_osmg_clip_ring_x_drain"
+[@@noalloc]
 
-let push w x y s =
-  Geom.Ints.add w.xs x;
-  Geom.Ints.add w.ys y;
-  Geom.Ints.add w.src s
+external rust_clip_ring_y_finish :
+  Geom.int32s -> Geom.int32s -> int array -> int array -> int array -> rect -> int array -> int array ->
+  (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_clip_ring_y_finish_byte" "caml_osmg_clip_ring_y_finish"
+[@@noalloc]
 
-let clear w =
-  Geom.Ints.clear w.xs;
-  Geom.Ints.clear w.ys;
-  Geom.Ints.clear w.src
+external rust_clip_ring_full :
+  Geom.int32s -> Geom.int32s -> rect -> int array -> int array -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_clip_ring_full_byte" "caml_osmg_clip_ring_full"
+[@@noalloc]
 
-(* The four passes, split: the left and right ones depend only on the rectangle's
-   [xmin] and [xmax] (cut points come from the original edges, and only the bottom and
-   top passes clamp, to [xmin, xmax]), so the cells of a grid column share them. *)
+external rust_clip_out_drain : int array -> int array -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_clip_out_drain_byte" "caml_osmg_clip_out_drain"
+[@@noalloc]
+
+(* An x-clipped working ring stored compactly in flat OCaml int arrays. *)
+type work = { wxs : int array; wys : int array; wsrc : int array }
 
 let bbox_misses (bb : P.bbox) r =
   bb.xmax < r.xmin || bb.xmin > r.xmax || bb.ymax < r.ymin || bb.ymin > r.ymax
 
-(* One Sutherland–Hodgman pass of the working ring [w] into [o] against [side]. *)
-let pass r c side (w : work) (o : work) =
-  let n = C.length c in
-  let inside x y =
-    match side with
-    | 0 -> x >= r.xmin
-    | 1 -> x <= r.xmax
-    | 2 -> y >= r.ymin
-    | _ -> y <= r.ymax
-  in
-  (* Cut point of the edge s -> e (arriving at e with source [source]). *)
-  let cut sx sy ex ey source =
-    let ax, ay, bx, by =
-      if source >= 0 then
-        let j = if source + 1 = n then 0 else source + 1 in
-        (C.x c source, C.y c source, C.x c j, C.y c j)
-      else (sx, sy, ex, ey)
-    in
-    match side with
-    | 0 -> (r.xmin, crossing_x ax ay bx by r.xmin)
-    | 1 -> (r.xmax, crossing_x ax ay bx by r.xmax)
-    | 2 -> (clamp r.xmin r.xmax (crossing_y ax ay bx by r.ymin), r.ymin)
-    | _ -> (clamp r.xmin r.xmax (crossing_y ax ay bx by r.ymax), r.ymax)
-  in
-  clear o;
-  let m = Geom.Ints.length w.xs in
-  for k = 0 to m - 1 do
-    let s = if k = 0 then m - 1 else k - 1 in
-    let sx = Geom.Ints.get w.xs s and sy = Geom.Ints.get w.ys s in
-    let ex = Geom.Ints.get w.xs k and ey = Geom.Ints.get w.ys k in
-    let source = Geom.Ints.get w.src k in
-    let si = inside sx sy and ei = inside ex ey in
-    if ei then begin
-      if not si then begin
-        let x, y = cut sx sy ex ey source in
-        push o x y (-1)
-      end;
-      push o ex ey source
-    end
-    else if si then begin
-      let x, y = cut sx sy ex ey source in
-      push o x y source
-    end
-  done
-
-(* The ring after the left and right passes ([r]'s [ymin] and [ymax] unused). *)
-let x_clipped r c =
-  let n = C.length c in
-  let cur = work () and nxt = work () in
-  for i = 0 to n - 1 do
-    push cur (C.x c i) (C.y c i) (if i = 0 then n - 1 else i - 1)
-  done;
-  pass r c 0 cur nxt;
-  pass r c 1 nxt cur;
-  cur
-
-(* The bottom and top passes of an [x_clipped] ring, then the output. *)
-let finish_ring r c (w : work) b =
-  let o1 = work () and o2 = work () in
-  pass r c 2 w o1;
-  pass r c 3 o1 o2;
-  let w = o2 in
-  (* Remove consecutive duplicates, cyclically. *)
-  let m = Geom.Ints.length w.xs in
-  let xs = Geom.Ints.create () and ys = Geom.Ints.create () in
-  for k = 0 to m - 1 do
-    let x = Geom.Ints.get w.xs k and y = Geom.Ints.get w.ys k in
-    let l = Geom.Ints.length xs in
-    if l = 0 || Geom.Ints.get xs (l - 1) <> x || Geom.Ints.get ys (l - 1) <> y then begin
-      Geom.Ints.add xs x;
-      Geom.Ints.add ys y
-    end
-  done;
-  while
-    Geom.Ints.length xs > 1
-    && Geom.Ints.get xs 0 = Geom.Ints.get xs (Geom.Ints.length xs - 1)
-    && Geom.Ints.get ys 0 = Geom.Ints.get ys (Geom.Ints.length ys - 1)
-  do
-    Geom.Ints.truncate xs (Geom.Ints.length xs - 1);
-    Geom.Ints.truncate ys (Geom.Ints.length ys - 1)
-  done;
-  let out = C.of_arrays (Geom.Ints.to_array xs) (Geom.Ints.to_array ys) in
-  if C.length out < 3 || P.ring_sign out = 0 then false
+let x_clipped r (c : C.t) =
+  let m = rust_clip_ring_x c.xs c.ys r.xmin r.xmax in
+  if m = 0 then { wxs = [||]; wys = [||]; wsrc = [||] }
   else begin
-    for k = 0 to C.length out - 1 do
-      B.add b (C.x out k) (C.y out k)
-    done;
+    let wxs = Array.make m 0 and wys = Array.make m 0 and wsrc = Array.make m 0 in
+    rust_clip_ring_x_drain wxs wys wsrc m;
+    { wxs; wys; wsrc }
+  end
+
+let commit_clip b pos r =
+  let bxs = B.unsafe_xs b and bys = B.unsafe_ys b in
+  if r = 0 then false
+  else if r > 0 then begin
+    Geom.Ints.unsafe_set_len bxs (pos + r);
+    Geom.Ints.unsafe_set_len bys (pos + r);
+    B.end_part b;
+    true
+  end
+  else begin
+    let need = -r in
+    let ox = Geom.Ints.unsafe_ensure bxs need in
+    let oy = Geom.Ints.unsafe_ensure bys need in
+    let written = rust_clip_out_drain ox oy pos in
+    Geom.Ints.unsafe_set_len bxs (pos + written);
+    Geom.Ints.unsafe_set_len bys (pos + written);
     B.end_part b;
     true
   end
 
-let ring r c b =
+let finish_ring r (c : C.t) (w : work) b =
+  let wn = Array.length w.wxs in
+  if wn = 0 then false
+  else begin
+    let bxs = B.unsafe_xs b and bys = B.unsafe_ys b in
+    let pos = Geom.Ints.length bxs in
+    let est = wn + 8 in
+    let ox = Geom.Ints.unsafe_ensure bxs est in
+    let oy = Geom.Ints.unsafe_ensure bys est in
+    let res = rust_clip_ring_y_finish c.xs c.ys w.wxs w.wys w.wsrc r ox oy pos in
+    commit_clip b pos res
+  end
+
+let ring r (c : C.t) b =
   let n = C.length c in
   if n < 3 then false
-  else if bbox_misses (P.bbox c) r then false
-  else finish_ring r c (x_clipped r c) b
+  else begin
+    let bxs = B.unsafe_xs b and bys = B.unsafe_ys b in
+    let pos = Geom.Ints.length bxs in
+    let est = n + 8 in
+    let ox = Geom.Ints.unsafe_ensure bxs est in
+    let oy = Geom.Ints.unsafe_ensure bys est in
+    let res = rust_clip_ring_full c.xs c.ys r ox oy pos in
+    commit_clip b pos res
+  end
 
 (* ---------- A polygon over the cells of a grid column ---------- *)
 

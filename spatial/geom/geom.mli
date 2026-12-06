@@ -118,6 +118,12 @@ module Ints : sig
   val to_int32s : t -> int32s
   (** For direct upload (e.g. a WebGL index buffer).
       @raise Invalid_argument if a value does not fit in 32 bits. *)
+
+  val unsafe_ensure : t -> int -> int array
+  (** Ensure room for [n] more elements and return the backing array. *)
+
+  val unsafe_set_len : t -> int -> unit
+  (** Set the length directly after writing into the backing array. *)
 end
 
 (** Append-only builder for vertices grouped into parts (rings or line
@@ -158,4 +164,7 @@ module Builder : sig
 
   val multi_line : t -> Multi_line.t
   (** Copies the finished parts out, ignoring polygon grouping. *)
+
+  val unsafe_xs : t -> Ints.t
+  val unsafe_ys : t -> Ints.t
 end

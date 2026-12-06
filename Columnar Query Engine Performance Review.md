@@ -579,6 +579,29 @@ Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, **1
 | **Total (all 4 @ 4G)** | **94.6 s / 274.7 s** | **88.1 s / 255.6 s** *(under 89 s!)* | — | **2.90× wall (−66%) / 2.32× CPU** |
 | **`assemble` (160M, spilling)** | 44.3 s / 94.3 s *(0.49 GB anon, 1.39 GB scratch)* | **38.6 s / 79.5 s** *(**0.44 GB anon**, **0.40 GB scratch**)* | **650.7 B / 277.3 B / 6.16 s** | **−71% scratch (3.5×)**, **−13% wall / −16% CPU**, **−10% anon RAM** |
 
+### 12.11 Track 2.3 — Rust Hot Geometry Kernels & `Map_chunk`/`Tri_codec` Optimizations
+
+Wired `spatial_geom` to `kernels-rs` via zero-overhead `[@@noalloc]` C stubs (`spatial/geom/geom_stubs.c` + `kernels-rs/src/geom.rs`, sharing `libkernels_rs.a` through `engine_kernels` with zero extra crate dependencies) and eliminated the top `perf`-surfaced OCaml allocation bottlenecks in `render-chunks`:
+
+1. **Fast C `int array → int32 Bigarray` conversion & zero-copy `Builder` (`spatial/geom/geom.ml{,i}`, `geom_stubs.c`)**:
+   - Replaced `Geom.buffer_of_array`'s polymorphic `Engine_buffer.init` closure loop (2.68% of `assemble`, 1.05% of `render-chunks`) with `caml_osmg_int_array_to_i32_ba`, removed intermediate `Array.sub`/`Ints.to_array` copies in `Builder.coords`/`with_zero`, and exposed `Ints.unsafe_ensure`/`unsafe_set_len` and `Builder.unsafe_xs`/`unsafe_ys` so Rust kernels write directly into OCaml backing arrays.
+2. **Rust `osmk_triangulate_polygon` (`kernels-rs/src/geom.rs`, `spatial/geom/triangulate.ml`)**:
+   - Complete bit-exact Rust port of Earcut (native `i128` `orient`/`det_sign`, hole bridging, Morton Z-order indexing for `n > 80`, `cure_local_intersections`, `split_earcut`, and `thread_local!` reusable scratch buffers), keeping zero-FFI OCaml fast paths for `n = 3` and strictly convex `n = 4` polygons.
+   - Cut IdF triangulation CPU by **−34% to −46%** across tiers (tier 1: `0.31 s → 0.20 s`, tier 2: `1.38 s → 0.75 s`, tier 3: `14.27 s → 9.43 s`, even under thermally throttled ~2.48 GHz clocks; 100K-vertex smooth ring in `0.05 s`).
+3. **Rust `osmk_ring_self_intersects`, `osmk_simplify_{line,ring}`, and `osmk_clip_ring_{x,y_finish,full}` (`kernels-rs/src/geom.rs`, `spatial/geom/{predicates,simplify,clip}.ml`)**:
+   - Ported sweep-line ring self-intersection (both `int32` Bigarray and zero-copy OCaml tagged `int array`), Douglas-Peucker line & ring simplification, and Sutherland-Hodgman 4-pass + column-cached polygon clipping to flat Rust with native `i128` exact predicates and `thread_local!` scratch (cutting QCheck `clip polygon by column` from `23.1 s` to `< 3 s`).
+4. **`Map_chunk.group_bounds` & `Tri_codec` zero-alloc cleanups (`osm/render/format/{map_chunk,tri_codec}.ml`)**:
+   - Replaced per-point boxed `box` allocations in `Map_chunk.group_bounds` (eliminating ~86M allocations on IdF / **~1.5 billion on France**) with 4 local unboxed `float ref`s.
+   - Replaced `h mod 3` divisions with 63-bit magic-multiply `div3`, replaced per-polygon `Int_tbl.create` and `Stack.create` in `Tri_codec` with reusable generation-stamped open-addressed hash tables and growable flat stacks, added in-place heapsort in `normalise_packed_into`, and eliminated `Buffer.contents`/`bits_contents` string allocations in `round_trip`.
+
+Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, `idf.mapidx` and **100% byte-identical `geometry/`** 4G vs. 160M):
+
+| Stage (IdF, 4 domains) | Sprint 3 (`9f4559a`, inst / cycles) | **Track 2.3 (`perf stat` inst / cycles)** | **Delta vs. Sprint 3** | **Total vs. Post-Phase-3** |
+| :-- | --: | --: | --: | --: |
+| **`assemble` (4G)** | 488.8 B / 222.2 B | **482.1 B / 220.6 B** | **−6.7 B inst / −1.6 B cyc** | **−28.5% inst / −31.7% cyc** |
+| **`assemble` (160M)** | 650.7 B / 277.3 B *(0.40 GB scratch)* | **643.1 B / 280.3 B** *(0.40 GB scratch)* | **−7.6 B inst** | **−21.8% inst / −32.0% cyc** |
+| **`render-chunks` (4G)** | 825.7 B / 366.7 B *(tier 3 triang. 14.3 s)* | **747.0 B / 342.0 B** *(tier 3 triang. **9.4 s**, chunk wall **14.3 s**)* | **−78.7 B inst (−9.5%) / −24.8 B cyc (−6.8%)** | **−37.9% inst / −41.2% cyc** |
+
 ---
 
 ## 13. Roadmap for Further Optimizations

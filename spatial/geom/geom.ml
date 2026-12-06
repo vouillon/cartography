@@ -2,12 +2,15 @@ type int32s = Engine_buffer.int32s
 
 module A = Bigarray.Array1
 
-let to_int32 what v =
-  if v < -0x8000_0000 || v > 0x7fff_ffff then invalid_arg (what ^ ": value out of int32 range");
-  Int32.of_int v
+external int_array_to_i32_ba : int array -> int32s -> (int[@untagged])
+  = "caml_osmg_int_array_to_i32_ba_byte" "caml_osmg_int_array_to_i32_ba"
+[@@noalloc]
 
 let buffer_of_array what a =
-  Engine_buffer.init Engine_buffer.int32 (Array.length a) (fun i -> to_int32 what a.(i))
+  let n = Array.length a in
+  let ba = Engine_buffer.create Engine_buffer.int32 n in
+  if int_array_to_i32_ba a ba = 0 then invalid_arg (what ^ ": value out of int32 range");
+  ba
 
 module Coords = struct
   type t = { xs : int32s; ys : int32s }
@@ -114,7 +117,25 @@ module Ints = struct
   let to_array v = Array.sub v.data 0 v.len
 
   let to_int32s v =
-    Engine_buffer.init Engine_buffer.int32 v.len (fun i -> to_int32 "Ints.to_int32s" v.data.(i))
+    let ba = Engine_buffer.create Engine_buffer.int32 v.len in
+    for i = 0 to v.len - 1 do
+      let x = Array.unsafe_get v.data i in
+      if x < -0x8000_0000 || x > 0x7fff_ffff then invalid_arg "Ints.to_int32s: value out of int32 range";
+      A.unsafe_set ba i (Int32.of_int x)
+    done;
+    ba
+
+  let unsafe_ensure v extra =
+    let need = v.len + extra in
+    if need > Array.length v.data then begin
+      let cap = max need (2 * max 1 (Array.length v.data)) in
+      let d = Array.make cap 0 in
+      Array.blit v.data 0 d 0 v.len;
+      v.data <- d
+    end;
+    v.data
+
+  let unsafe_set_len v n = v.len <- n
 end
 
 module Builder = struct
@@ -161,10 +182,24 @@ module Builder = struct
 
   let num_parts b = Ints.length b.parts
   let num_polygons b = Ints.length b.polygons
-  let with_zero ints = Array.append [| 0 |] (Ints.to_array ints)
+  let with_zero ints =
+    let n = ints.Ints.len in
+    let a = Array.make (n + 1) 0 in
+    Array.blit ints.Ints.data 0 a 1 n;
+    a
 
   let coords b n =
-    Coords.of_arrays (Array.sub (Ints.to_array b.xs) 0 n) (Array.sub (Ints.to_array b.ys) 0 n)
+    let xs = Engine_buffer.create Engine_buffer.int32 n in
+    let ys = Engine_buffer.create Engine_buffer.int32 n in
+    let bx = b.xs.Ints.data and by = b.ys.Ints.data in
+    for i = 0 to n - 1 do
+      let x = Array.unsafe_get bx i and y = Array.unsafe_get by i in
+      if x < -0x8000_0000 || x > 0x7fff_ffff || y < -0x8000_0000 || y > 0x7fff_ffff then
+        invalid_arg "Coords.of_arrays: value out of int32 range";
+      A.unsafe_set xs i (Int32.of_int x);
+      A.unsafe_set ys i (Int32.of_int y)
+    done;
+    Coords.make xs ys
 
   let multi_polygon b =
     let polygons = with_zero b.polygons in
@@ -175,4 +210,7 @@ module Builder = struct
   let multi_line b =
     let parts = with_zero b.parts in
     { Multi_line.coords = coords b parts.(Array.length parts - 1); parts }
+
+  let unsafe_xs b = b.xs
+  let unsafe_ys b = b.ys
 end
