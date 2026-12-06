@@ -68,7 +68,11 @@ and record_out = {
   slots : slot array;
 }
 
-and slot = Unset | Set : 'a Type.t * 'a -> slot | Set_int_array of int array
+and slot =
+  | Unset
+  | Set : 'a Type.t * 'a -> slot
+  | Set_int_array of int array
+  | Set_from_slice : 'a Type.t * 'a Column.t * int -> slot
 
 and _ win =
   | Index : int win
@@ -332,3 +336,40 @@ let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
       Error.fail "Record.set_int_array (%s): %s has type %s, used as int list" out.out_name name
         (Type.to_string declared)
   | Some Equal -> Array.unsafe_set out.slots k (Set_int_array arr)
+
+let record_set_from_slice (type a) (out : record_out) (e : a t) (slice : a Slice.t) (row : int) =
+  let col, phys = Slice.column_and_row slice row in
+  match e with
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.slots ->
+      Array.unsafe_set out.slots c.index (Set_from_slice (Column.ty col, col, phys))
+  | _ ->
+      let name =
+        match e with
+        | Column c when c.table.id = out.out_origin.id -> c.name
+        | Name (n, _) -> n
+        | _ -> (
+            match strip e with
+            | Any (Column c) when c.table.id = out.out_origin.id -> c.name
+            | Any (Column c) ->
+                Error.fail
+                  "Record.copy_from (%s): %s.%s is not an output; the outputs are the columns of %s"
+                  out.out_name c.table.table c.name out.out_origin.table
+            | Any (Name (n, _)) -> n
+            | _ -> Error.fail "Record.copy_from (%s): %s is not an output column" out.out_name (describe e))
+      in
+      let fields = out.fields in
+      let n = Array.length fields in
+      let rec find k =
+        if k >= n then
+          Error.fail "Record.copy_from (%s): no output %s; the outputs are %s" out.out_name name
+            (String.concat ", " (Array.to_list (Array.map fst fields)))
+        else if fst (Array.unsafe_get fields k) = name then k
+        else find (k + 1)
+      in
+      let k = find 0 in
+      let (Type.Any declared) = snd (Array.unsafe_get fields k) in
+      match Type.equal (Column.ty col) declared with
+      | None ->
+          Error.fail "Record.copy_from (%s): %s has type %s, used as %s" out.out_name name
+            (Type.to_string declared) (Type.to_string (Column.ty col))
+      | Some Equal -> Array.unsafe_set out.slots k (Set_from_slice (Column.ty col, col, phys))

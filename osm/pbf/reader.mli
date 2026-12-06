@@ -47,3 +47,16 @@ val iter : ?domains:int -> ?window:int -> t -> (Block.t -> unit) -> unit
 
 val decode_blob : File.blob -> Block.t
 (** Inflates and decodes one [OSMData] blob (what the workers run). *)
+
+val map_with :
+  window:int ->
+  async:((unit -> ('a, exn * Printexc.raw_backtrace) result) -> 'p) ->
+  await:('p -> ('a, exn * Printexc.raw_backtrace) result) ->
+  t ->
+  (Block.t -> 'a) ->
+  ('a -> unit) ->
+  unit
+(** [map_with ~window ~async ~await r prepare consume] reads [OSMData] blobs in file
+    order, runs [fun () -> prepare (decode_blob blob)] via [async] up to [window] blobs
+    ahead, and passes each result to [consume] in strict file order. Can be called once
+    per [t]. All started tasks are awaited before returning or re-raising. *)

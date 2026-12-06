@@ -120,6 +120,8 @@ module Slice = struct
   let int_list_min_max_opt = D.Slice.int_list_min_max_opt
   let to_list = D.Slice.to_list
 
+  module Int_list = D.Slice.Int_list
+
   module String_list_codes = D.Slice.String_list_codes
 end
 
@@ -175,6 +177,7 @@ module Record = struct
   let set r e v = P.Expr.record_set r e (Some v)
   let set_opt r e v = P.Expr.record_set r e v
   let set_int_array r e arr = P.Expr.record_set_int_array r e arr
+  let copy_from r e s row = P.Expr.record_set_from_slice r e s row
 end
 
 module Agg = struct
@@ -230,9 +233,9 @@ module Column = struct
   let ints ?validity b = C.of_ints ?validity b
 
   let ints_of_int32s ?validity (b : B.int32s) =
-    C.of_ints ?validity
-      (B.init B.int64 (B.length b) (fun i ->
-           Int64.of_int32 (Bigarray.Array1.unsafe_get b i)))
+    let dst = B.create B.int32 (B.length b) in
+    Bigarray.Array1.blit b dst;
+    C.of_ints32 ?validity dst
 
   let floats ?validity b = C.of_floats ?validity b
   let bools ?validity b = C.of_bools ?validity b
@@ -261,7 +264,7 @@ module Column = struct
         B.init B.int32 len (fun i ->
             Int32.of_int codes.(Int32.to_int (Bigarray.Array1.unsafe_get indices i)))
     in
-    C.of_codes ?validity dict indices
+    C.of_codes_unchecked ?validity dict indices
 
   let lists ?validity offsets values = C.of_offsets ?validity offsets values
   let of_list = C.of_list

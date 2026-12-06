@@ -327,6 +327,10 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
           | Expr.Set_int_array arr -> (
               match Type.equal (Type.List Type.Int) ty with
               | Some Equal -> Builder.add_int_array (builder ()) arr
+              | None -> assert false)
+          | Expr.Set_from_slice (ty', col, phys) -> (
+              match Type.equal ty' ty with
+              | Some Equal -> Builder.add_from (builder ()) col phys
               | None -> assert false))
 
 (* ---- The operator ---- *)

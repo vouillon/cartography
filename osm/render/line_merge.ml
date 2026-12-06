@@ -329,22 +329,33 @@ let classified ?(directed = true) (t : Build.tables) =
                let b = if directed then lay.bucket_row c row else lay.level_row c row in
                let st = state_row row in
                let back = lay.oneway_row c row < 0 in
-               let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
-               if back then begin
-                 rev_in_place lons;
-                 rev_in_place lats
-               end;
                let f = Slice.get first_c row and l = Slice.get last_c row in
-               Rows.add out (fun o ->
-                   Record.set o Line.osm_id (Slice.get osm_id_c row);
-                   Record.set o Line.cls c;
-                   Record.set o Line.bucket b;
-                   Record.set o Line.state st;
-                   Record.set_int_array o Line.lons lons;
-                   Record.set_int_array o Line.lats lats;
-                   Record.set o Line.first_node (if back then l else f);
-                   Record.set o Line.last_node (if back then f else l);
-                   Record.set o Line.complete (Slice.get complete_c row))
+               if back then begin
+                 let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+                 rev_in_place lons;
+                 rev_in_place lats;
+                 Rows.add out (fun o ->
+                     Record.set o Line.osm_id (Slice.get osm_id_c row);
+                     Record.set o Line.cls c;
+                     Record.set o Line.bucket b;
+                     Record.set o Line.state st;
+                     Record.set_int_array o Line.lons lons;
+                     Record.set_int_array o Line.lats lats;
+                     Record.set o Line.first_node l;
+                     Record.set o Line.last_node f;
+                     Record.set o Line.complete (Slice.get complete_c row))
+               end
+               else
+                 Rows.add out (fun o ->
+                     Record.set o Line.osm_id (Slice.get osm_id_c row);
+                     Record.set o Line.cls c;
+                     Record.set o Line.bucket b;
+                     Record.set o Line.state st;
+                     Record.copy_from o Line.lons lons_c row;
+                     Record.copy_from o Line.lats lats_c row;
+                     Record.set o Line.first_node f;
+                     Record.set o Line.last_node l;
+                     Record.set o Line.complete (Slice.get complete_c row))
              end)
     |> Q.select
          [
@@ -393,15 +404,16 @@ module Place = struct
   let cycle = Table.bool def "cycle"
 end
 
-(* The direction out of the end vertex [i] of a line, towards [i + step], ... *)
-let direction xs ys i step =
-  let n = Array.length xs in
+let direction_view xs ys lo hi i step =
+  let xi = Slice.Int_list.elem xs i and yi = Slice.Int_list.elem ys i in
   let rec go j =
-    if j < 0 || j >= n then (0., 0.)
-    else if xs.(j) = xs.(i) && ys.(j) = ys.(i) then go (j + step)
+    if j < lo || j >= hi then (0., 0.)
     else
-      let c = cos (float ys.(i) *. 1e-7 *. Float.pi /. 180.) in
-      (float (xs.(j) - xs.(i)) *. c, float (ys.(j) - ys.(i)))
+      let xj = Slice.Int_list.elem xs j and yj = Slice.Int_list.elem ys j in
+      if xj = xi && yj = yi then go (j + step)
+      else
+        let c = cos (float yi *. 1e-7 *. Float.pi /. 180.) in
+        (float (xj - xi) *. c, float (yj - yi))
   in
   go (i + step)
 
@@ -411,25 +423,26 @@ let ends lines =
   |> Q.flat_map_batch "line_ends" End.def [ Line.osm_id; Line.lons; Line.lats; Line.first_node; Line.last_node ]
        (fun b ->
          let osm_id_c = Batch.column b Line.osm_id in
-         let lons_c = Batch.column b Line.lons in
-         let lats_c = Batch.column b Line.lats in
+         let xs = Slice.Int_list.of_slice (Batch.column b Line.lons) in
+         let ys = Slice.Int_list.of_slice (Batch.column b Line.lats) in
          let first_c = Batch.column b Line.first_node in
          let last_c = Batch.column b Line.last_node in
          fun row out ->
-           let way = Slice.get osm_id_c row in
-           let xs = Slice.get_int_array lons_c row and ys = Slice.get_int_array lats_c row in
-           let n = Array.length xs in
-           let emit last node i step =
-             let dx, dy = direction xs ys i step in
+           let lo = Slice.Int_list.row_start xs row and hi = Slice.Int_list.row_end xs row in
+           if hi - lo >= 2 then begin
+             let way = Slice.get osm_id_c row in
+             let dx0, dy0 = direction_view xs ys lo hi lo 1 in
              Rows.add out (fun o ->
-                 Record.set o End.node node;
-                 Record.set o End.code (code way last);
-                 Record.set o End.dx dx;
-                 Record.set o End.dy dy)
-           in
-           if n >= 2 then begin
-             emit false (Slice.get first_c row) 0 1;
-             emit true (Slice.get last_c row) (n - 1) (-1)
+                 Record.set o End.node (Slice.get first_c row);
+                 Record.set o End.code (code way false);
+                 Record.set o End.dx dx0;
+                 Record.set o End.dy dy0);
+             let dx1, dy1 = direction_view xs ys lo hi (hi - 1) (-1) in
+             Rows.add out (fun o ->
+                 Record.set o End.node (Slice.get last_c row);
+                 Record.set o End.code (code way true);
+                 Record.set o End.dx dx1;
+                 Record.set o End.dy dy1)
            end)
 
 let links lines =
@@ -540,56 +553,71 @@ let joined lines places =
         let ng = Group.length g in
         let revs = Group.column g rev and ids = Group.column g Line.osm_id in
         let lons = Group.column g Line.lons and lats = Group.column g Line.lats in
-        let xs, ys, ways, starts =
-          if ng = 1 then begin
-            let xs = Slice.get_int_array lons 0 and ys = Slice.get_int_array lats 0 in
-            if Slice.get revs 0 then begin
+        if ng = 1 && not (Slice.get revs 0) then begin
+          Record.copy_from o Concat.lons lons 0;
+          Record.copy_from o Concat.lats lats 0;
+          Record.set_int_array o Concat.ways [| Slice.get ids 0 |];
+          Record.set_int_array o Concat.starts [| 0 |];
+          match (Slice.int_list_min_max_opt lons 0, Slice.int_list_min_max_opt lats 0) with
+          | Some (x0, x1), Some (y0, y1) ->
+              Record.set o Concat.min_lon x0;
+              Record.set o Concat.min_lat y0;
+              Record.set o Concat.max_lon x1;
+              Record.set o Concat.max_lat y1;
+              Record.set o Concat.hilbert
+                (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
+          | _ -> ()
+        end
+        else begin
+          let xs, ys, ways, starts =
+            if ng = 1 then begin
+              let xs = Slice.get_int_array lons 0 and ys = Slice.get_int_array lats 0 in
               rev_in_place xs;
-              rev_in_place ys
-            end;
-            (xs, ys, [| Slice.get ids 0 |], [| 0 |])
+              rev_in_place ys;
+              (xs, ys, [| Slice.get ids 0 |], [| 0 |])
+            end
+            else begin
+              let seqs = Group.column g seq in
+              let order = Array.init ng Fun.id in
+              Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
+              let members =
+                Array.to_list order
+                |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
+              in
+              let xs, ys = concat members in
+              (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
+              let starts = Array.make ng 0 in
+              let at = ref 0 in
+              List.iteri
+                (fun k (l, _, _) ->
+                  Array.unsafe_set starts k !at;
+                  at := !at + Array.length l - 1)
+                members;
+              (xs, ys, Array.map (Slice.get ids) order, starts)
+            end
+          in
+          Record.set_int_array o Concat.lons xs;
+          Record.set_int_array o Concat.lats ys;
+          Record.set_int_array o Concat.ways ways;
+          Record.set_int_array o Concat.starts starts;
+          let nv = Array.length xs in
+          if nv > 0 then begin
+            let x0 = ref (Array.unsafe_get xs 0) and x1 = ref (Array.unsafe_get xs 0) in
+            let y0 = ref (Array.unsafe_get ys 0) and y1 = ref (Array.unsafe_get ys 0) in
+            for k = 1 to nv - 1 do
+              let x = Array.unsafe_get xs k and y = Array.unsafe_get ys k in
+              if x < !x0 then x0 := x;
+              if x > !x1 then x1 := x;
+              if y < !y0 then y0 := y;
+              if y > !y1 then y1 := y
+            done;
+            Record.set o Concat.min_lon !x0;
+            Record.set o Concat.min_lat !y0;
+            Record.set o Concat.max_lon !x1;
+            Record.set o Concat.max_lat !y1;
+            Record.set o Concat.hilbert
+              (Spatial.Hilbert.of_lon_lat ((!x0 + !x1) / 2) ((!y0 + !y1) / 2))
           end
-          else begin
-            let seqs = Group.column g seq in
-            let order = Array.init ng Fun.id in
-            Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
-            let members =
-              Array.to_list order
-              |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
-            in
-            let xs, ys = concat members in
-            (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
-            let starts = Array.make ng 0 in
-            let at = ref 0 in
-            List.iteri
-              (fun k (l, _, _) ->
-                Array.unsafe_set starts k !at;
-                at := !at + Array.length l - 1)
-              members;
-            (xs, ys, Array.map (Slice.get ids) order, starts)
-          end
-        in
-        Record.set_int_array o Concat.lons xs;
-        Record.set_int_array o Concat.lats ys;
-        Record.set_int_array o Concat.ways ways;
-        Record.set_int_array o Concat.starts starts;
-        let nv = Array.length xs in
-        if nv > 0 then begin
-          let x0 = ref (Array.unsafe_get xs 0) and x1 = ref (Array.unsafe_get xs 0) in
-          let y0 = ref (Array.unsafe_get ys 0) and y1 = ref (Array.unsafe_get ys 0) in
-          for k = 1 to nv - 1 do
-            let x = Array.unsafe_get xs k and y = Array.unsafe_get ys k in
-            if x < !x0 then x0 := x;
-            if x > !x1 then x1 := x;
-            if y < !y0 then y0 := y;
-            if y > !y1 then y1 := y
-          done;
-          Record.set o Concat.min_lon !x0;
-          Record.set o Concat.min_lat !y0;
-          Record.set o Concat.max_lon !x1;
-          Record.set o Concat.max_lat !y1;
-          Record.set o Concat.hilbert
-            (Spatial.Hilbert.of_lon_lat ((!x0 + !x1) / 2) ((!y0 + !y1) / 2))
         end)
   in
   lines

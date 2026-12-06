@@ -38,6 +38,20 @@ val int_list_min_max_opt : int list t -> int -> (int * int) option
 val to_list : 'a t -> 'a list
 (** @raise Invalid_argument if a value is null. *)
 
+val column_and_row : 'a t -> int -> 'a Column.t * int
+(** Underlying column and physical row index for row [k].
+    @raise Invalid_argument if [k] is out of bounds. *)
+
+(** Direct read-only view over an [int list] slice, for zero-allocation element access. *)
+module Int_list : sig
+  type view
+
+  val of_slice : int list t -> view
+  val row_start : view -> int -> int
+  val row_end : view -> int -> int
+  val elem : view -> int -> int
+end
+
 (** Direct read-only view over the dictionary codes of a [string list] slice, for
     zero-allocation scanning and dictionary-code matching. *)
 module String_list_codes : sig

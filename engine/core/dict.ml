@@ -193,9 +193,7 @@ let find_code d ix s =
 
 let find d s = Mutex.protect d.lock (fun () -> find_code d (index d) s)
 
-let add d s =
-  Mutex.protect d.lock @@ fun () ->
-  let ix = index d in
+let add_unlocked d ix s =
   match find_code d ix s with
   | Some code -> code
   | None ->
@@ -219,6 +217,65 @@ let add d s =
       insert_new ix.slots (hash_string s) code;
       ix.count <- ix.count + 1;
       code
+
+let add d s =
+  Mutex.protect d.lock @@ fun () ->
+  add_unlocked d (index d) s
+
+let remap_codes ~dst ~src ~src_codes ~pos ~dst_codes ~dpos ~len ?validity () =
+  if len > 0 then
+    Mutex.protect dst.lock @@ fun () ->
+    let ix = index dst in
+    let src_sz = size src in
+    if src_sz <= max 4096 (len * 2) then begin
+      let remap = Array.make src_sz (-1l) in
+      match validity with
+      | None ->
+          for k = 0 to len - 1 do
+            let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+            let dc = Array.unsafe_get remap sc in
+            let dc =
+              if dc <> -1l then dc
+              else begin
+                let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+                Array.unsafe_set remap sc c;
+                c
+              end
+            in
+            A.unsafe_set dst_codes (dpos + k) dc
+          done
+      | Some v ->
+          for k = 0 to len - 1 do
+            if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+            else begin
+              let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+              let dc = Array.unsafe_get remap sc in
+              let dc =
+                if dc <> -1l then dc
+                else begin
+                  let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+                  Array.unsafe_set remap sc c;
+                  c
+                end
+              in
+              A.unsafe_set dst_codes (dpos + k) dc
+            end
+          done
+    end
+    else
+      match validity with
+      | None ->
+          for k = 0 to len - 1 do
+            let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get src sc)))
+          done
+      | Some v ->
+          for k = 0 to len - 1 do
+            if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+            else
+              let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+              A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get src sc)))
+          done
 
 (* Byte [k] of a string: base strings are read in place without allocating closures. *)
 let compare_base_str (data : chars) o n1 s =

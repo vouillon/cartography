@@ -87,7 +87,11 @@ and record_out = {
   slots : slot array;
 }
 
-and slot = Unset | Set : 'a Type.t * 'a -> slot | Set_int_array of int array
+and slot =
+  | Unset
+  | Set : 'a Type.t * 'a -> slot
+  | Set_int_array of int array
+  | Set_from_slice : 'a Type.t * 'a Column.t * int -> slot
 
 (** Window functions: computed for each row from the rows of its partition, in the
     window's order (see [Q.window]). *)
@@ -143,3 +147,7 @@ val record_set : record_out -> 'a t -> 'a option -> unit
 
 val record_set_int_array : record_out -> int list t -> int array -> unit
 (** Sets an [int list] field directly from an [int array], avoiding intermediate lists. *)
+
+val record_set_from_slice : record_out -> 'a t -> 'a Slice.t -> int -> unit
+(** Copies row [k] of a slice directly into an output column without intermediate OCaml
+    allocations. *)

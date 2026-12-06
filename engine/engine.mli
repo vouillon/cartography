@@ -332,6 +332,15 @@ module Slice : sig
   val int_list_min_max_opt : int list t -> int -> (int * int) option
   val to_list : 'a t -> 'a list
 
+  module Int_list : sig
+    type view
+
+    val of_slice : int list t -> view
+    val row_start : view -> int -> int
+    val row_end : view -> int -> int
+    val elem : view -> int -> int
+  end
+
   module String_list_codes : sig
     type codes = Engine_core.Slice.String_list_codes.codes
 
@@ -382,6 +391,10 @@ module Record : sig
 
   val set_int_array : t -> int list E.t -> int array -> unit
   (** Sets an [int list] output directly from an [int array], avoiding intermediate lists. *)
+
+  val copy_from : t -> 'a E.t -> 'a Slice.t -> int -> unit
+  (** Copies row [k] of a slice directly into an output column without intermediate OCaml
+      allocations. *)
 end
 
 (** Aggregates, for the aggregate list of {!Q.group_by}.

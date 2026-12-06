@@ -508,15 +508,8 @@ module Builder = struct
         s.codes <- grow B.int32 s.codes (n + len);
         if s.dict == src.dict then copy_i32 src.codes pos s.codes n len
         else
-          for k = 0 to len - 1 do
-            let code =
-              if is_null c (pos + k) then 0
-              else
-                Dict.add s.dict
-                  (Dict.get src.dict (Int32.to_int (A.unsafe_get src.codes (pos + k))))
-            in
-            A.unsafe_set s.codes (n + k) (Int32.of_int code)
-          done
+          Dict.remap_codes ~dst:s.dict ~src:src.dict ~src_codes:src.codes ~pos
+            ~dst_codes:s.codes ~dpos:n ~len ?validity:c.validity ()
     | Lists s, Lists src ->
         s.offsets <- grow B.int64 s.offsets (n + len + 1);
         let first = Int64.to_int (A.get src.offsets pos) in

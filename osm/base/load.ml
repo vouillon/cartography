@@ -94,109 +94,153 @@ let int32 (b : B.int32s) i = Int32.to_int (A.unsafe_get b i)
 let owners (ids : B.int64s) (offsets : B.int32s) =
   let n = A.dim offsets - 1 in
   let total = if n < 0 then 0 else int32 offsets n in
-  let owner = B.create B.int64 total and seq = B.create B.int64 total in
+  let owner = B.create B.int64 total and seq = B.create B.int32 total in
   for i = 0 to n - 1 do
-    let id = A.get ids i in
-    for k = int32 offsets i to int32 offsets (i + 1) - 1 do
+    let id = A.unsafe_get ids i in
+    let lo = int32 offsets i and hi = int32 offsets (i + 1) in
+    for k = lo to hi - 1 do
       A.unsafe_set owner k id;
-      A.unsafe_set seq k (Int64.of_int (k - int32 offsets i))
+      A.unsafe_set seq k (Int32.of_int (k - lo))
     done
   done;
   (owner, seq)
 
+let owner_only (ids : B.int64s) (offsets : B.int32s) =
+  let n = A.dim offsets - 1 in
+  let total = if n < 0 then 0 else int32 offsets n in
+  let owner = B.create B.int64 total in
+  for i = 0 to n - 1 do
+    let id = A.unsafe_get ids i in
+    let lo = int32 offsets i and hi = int32 offsets (i + 1) in
+    for k = lo to hi - 1 do
+      A.unsafe_set owner k id
+    done
+  done;
+  owner
+
 (* Tags, sorted by key within each element (tag order carries no meaning in
    OSM; sorting gives the tables the order (owner, key)). *)
 let tags dict (strings : string array) ids (t : Block.tags) =
-  let owner, _ = owners ids t.offsets in
+  let owner = owner_only ids t.offsets in
   let total = A.dim owner in
   let order = Array.init total Fun.id in
   let n = A.dim t.offsets - 1 in
-  let key k = strings.(int32 t.keys k) in
+  let key k = Array.unsafe_get strings (int32 t.keys k) in
   for i = 0 to n - 1 do
     let lo = int32 t.offsets i and hi = int32 t.offsets (i + 1) in
     (* Insertion sort: elements have few tags. *)
     for a = lo + 1 to hi - 1 do
-      let x = order.(a) in
+      let x = Array.unsafe_get order a in
+      let kx = key x in
       let j = ref (a - 1) in
-      while !j >= lo && String.compare (key order.(!j)) (key x) > 0 do
-        order.(!j + 1) <- order.(!j);
+      while !j >= lo && String.compare (key (Array.unsafe_get order !j)) kx > 0 do
+        Array.unsafe_set order (!j + 1) (Array.unsafe_get order !j);
         decr j
       done;
-      order.(!j + 1) <- x
+      Array.unsafe_set order (!j + 1) x
     done
   done;
-  let permute (b : B.int32s) = B.init B.int32 total (fun k -> A.get b order.(k)) in
+  let permute (b : B.int32s) =
+    B.init B.int32 total (fun k -> A.unsafe_get b (Array.unsafe_get order k))
+  in
   ( Column.ints owner,
     Column.strings dict (permute t.keys),
     Column.strings dict (permute t.values) )
 
 let member_types = Column.dictionary [| "node"; "way"; "relation" |]
 
-let add_block w (b : Block.t) =
+type prepared = {
+  block : Block.t;
+  p_nodes : (Table.values list * Table.values list) option;
+  p_ways : (Table.values list * Table.values list * Table.values list) option;
+  p_relations : (Table.values list * Table.values list * Table.values list) option;
+}
+
+let prepare_block (b : Block.t) =
   let strings = Array.init (Block.string_count b) (Block.string b) in
   let dict = Column.dictionary strings in
-  (* Nodes *)
-  let n = b.nodes in
-  if Block.node_count b > 0 then begin
-    Db.Writer.add w.nodes
-      [
-        Table.of_column Nodes.id (Column.ints n.ids);
-        Table.of_column Nodes.lon (Column.ints_of_int32s n.lons);
-        Table.of_column Nodes.lat (Column.ints_of_int32s n.lats);
-      ];
-    let owner, keys, values = tags dict strings n.ids n.tags in
-    Db.Writer.add w.node_tags
-      [
-        Table.of_column Node_tags.node owner;
-        Table.of_column Node_tags.key keys;
-        Table.of_column Node_tags.value values;
-      ]
-  end;
-  (* Ways *)
-  let wy = b.ways in
-  if Block.way_count b > 0 then begin
-    Db.Writer.add w.ways [ Table.of_column Ways.id (Column.ints wy.ids) ];
-    let way, seq = owners wy.ids wy.ref_offsets in
-    let refs = B.sub wy.refs ~pos:0 ~len:(A.dim way) in
-    Db.Writer.add w.way_nodes
-      [
-        Table.of_column Way_nodes.way (Column.ints way);
-        Table.of_column Way_nodes.seq (Column.ints seq);
-        Table.of_column Way_nodes.node (Column.ints refs);
-      ];
-    let owner, keys, values = tags dict strings wy.ids wy.tags in
-    Db.Writer.add w.way_tags
-      [
-        Table.of_column Way_tags.way owner;
-        Table.of_column Way_tags.key keys;
-        Table.of_column Way_tags.value values;
-      ]
-  end;
-  (* Relations *)
-  let r = b.relations in
-  if Block.relation_count b > 0 then begin
-    Db.Writer.add w.relations [ Table.of_column Relations.id (Column.ints r.ids) ];
-    let rel, seq = owners r.ids r.member_offsets in
-    let m = A.dim rel in
-    let types = B.init B.int32 m (fun k -> Int32.of_int (A.get r.member_types k)) in
-    Db.Writer.add w.rel_members
-      [
-        Table.of_column Rel_members.rel (Column.ints rel);
-        Table.of_column Rel_members.seq (Column.ints seq);
-        Table.of_column Rel_members.member_type (Column.strings member_types types);
-        Table.of_column Rel_members.member
-          (Column.ints (B.sub r.member_ids ~pos:0 ~len:m));
-        Table.of_column Rel_members.role
-          (Column.strings dict (B.sub r.member_roles ~pos:0 ~len:m));
-      ];
-    let owner, keys, values = tags dict strings r.ids r.tags in
-    Db.Writer.add w.rel_tags
-      [
-        Table.of_column Rel_tags.rel owner;
-        Table.of_column Rel_tags.key keys;
-        Table.of_column Rel_tags.value values;
-      ]
-  end
+  let p_nodes =
+    let n = b.nodes in
+    if Block.node_count b > 0 then
+      let owner, keys, values = tags dict strings n.ids n.tags in
+      Some
+        ( [
+            Table.of_column Nodes.id (Column.ints n.ids);
+            Table.of_column Nodes.lon (Column.ints_of_int32s n.lons);
+            Table.of_column Nodes.lat (Column.ints_of_int32s n.lats);
+          ],
+          [
+            Table.of_column Node_tags.node owner;
+            Table.of_column Node_tags.key keys;
+            Table.of_column Node_tags.value values;
+          ] )
+    else None
+  in
+  let p_ways =
+    let wy = b.ways in
+    if Block.way_count b > 0 then
+      let way, seq = owners wy.ids wy.ref_offsets in
+      let refs = B.sub wy.refs ~pos:0 ~len:(A.dim way) in
+      let owner, keys, values = tags dict strings wy.ids wy.tags in
+      Some
+        ( [ Table.of_column Ways.id (Column.ints wy.ids) ],
+          [
+            Table.of_column Way_nodes.way (Column.ints way);
+            Table.of_column Way_nodes.seq (Column.ints_of_int32s seq);
+            Table.of_column Way_nodes.node (Column.ints refs);
+          ],
+          [
+            Table.of_column Way_tags.way owner;
+            Table.of_column Way_tags.key keys;
+            Table.of_column Way_tags.value values;
+          ] )
+    else None
+  in
+  let p_relations =
+    let r = b.relations in
+    if Block.relation_count b > 0 then
+      let rel, seq = owners r.ids r.member_offsets in
+      let m = A.dim rel in
+      let types = B.init B.int32 m (fun k -> Int32.of_int (A.unsafe_get r.member_types k)) in
+      let owner, keys, values = tags dict strings r.ids r.tags in
+      Some
+        ( [ Table.of_column Relations.id (Column.ints r.ids) ],
+          [
+            Table.of_column Rel_members.rel (Column.ints rel);
+            Table.of_column Rel_members.seq (Column.ints_of_int32s seq);
+            Table.of_column Rel_members.member_type (Column.strings member_types types);
+            Table.of_column Rel_members.member
+              (Column.ints (B.sub r.member_ids ~pos:0 ~len:m));
+            Table.of_column Rel_members.role
+              (Column.strings dict (B.sub r.member_roles ~pos:0 ~len:m));
+          ],
+          [
+            Table.of_column Rel_tags.rel owner;
+            Table.of_column Rel_tags.key keys;
+            Table.of_column Rel_tags.value values;
+          ] )
+    else None
+  in
+  { block = b; p_nodes; p_ways; p_relations }
+
+let write_prepared (w : writers) (p : prepared) =
+  (match p.p_nodes with
+  | None -> ()
+  | Some (ns, nts) ->
+      Db.Writer.add w.nodes ns;
+      Db.Writer.add w.node_tags nts);
+  (match p.p_ways with
+  | None -> ()
+  | Some (ws, wns, wts) ->
+      Db.Writer.add w.ways ws;
+      Db.Writer.add w.way_nodes wns;
+      Db.Writer.add w.way_tags wts);
+  match p.p_relations with
+  | None -> ()
+  | Some (rs, rms, rts) ->
+      Db.Writer.add w.relations rs;
+      Db.Writer.add w.rel_members rms;
+      Db.Writer.add w.rel_tags rts
 
 exception Unsorted of string
 
@@ -277,16 +321,30 @@ let read_blocks ?domains ~check file w =
   Osm_pbf.Reader.with_file file (fun reader ->
       let header = Osm_pbf.Reader.header reader in
       let order = Osm_pbf.Order.create () and blocks = ref 0 in
+      let consume (p : prepared) =
+        if check then begin
+          Osm_pbf.Order.add order p.block;
+          match Osm_pbf.Order.violation order with
+          | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
+          | None -> ()
+        end;
+        incr blocks;
+        write_prepared w p
+      in
+      let d =
+        match domains with
+        | Some n -> max 1 n
+        | None -> max 1 (Engine_pool.Pool.domains ())
+      in
       (try
-         Osm_pbf.Reader.iter ?domains reader (fun b ->
-             if check then begin
-               Osm_pbf.Order.add order b;
-               match Osm_pbf.Order.violation order with
-               | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
-               | None -> ()
-             end;
-             incr blocks;
-             add_block w b);
+         if d > 1 && Engine_pool.Pool.parallel () then
+           Osm_pbf.Reader.map_with ~window:((2 * d) + 2)
+             ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await reader
+             prepare_block consume
+         else if d > 1 then
+           Osm_pbf.Reader.iter ~domains:d reader (fun b -> consume (prepare_block b))
+         else
+           Osm_pbf.Reader.iter ~domains:1 reader (fun b -> consume (prepare_block b));
          List.iter Db.Writer.commit (all w)
        with e ->
          List.iter Db.Writer.abort (all w);

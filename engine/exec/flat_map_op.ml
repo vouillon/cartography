@@ -82,6 +82,10 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
                   match Type.equal (Type.List Type.Int) (Builder.ty bld) with
                   | Some Equal -> Builder.add_int_array bld arr
                   | None -> assert false)
+              | Expr.Set_from_slice (ty, col, phys) -> (
+                  match Type.equal ty (Builder.ty bld) with
+                  | Some Equal -> Builder.add_from bld col phys
+                  | None -> assert false)
             done;
             let c = !count in
             if c = 0 then first_src := i

@@ -45,7 +45,7 @@ let rec next_data_blob ic =
 
 type outcome = (Block.t, exn * Printexc.raw_backtrace) result
 
-let catch f : outcome =
+let catch f =
   match f () with
   | b -> Ok b
   | exception e -> Error (e, Printexc.get_raw_backtrace ())
@@ -189,3 +189,64 @@ let iter ?domains ?window r f =
   in
   if domains <= 1 then iter_sequential r f
   else iter_parallel ~domains ~window r f
+
+let map_with ~window ~async ~await r prepare consume =
+  if r.consumed then invalid_arg "Reader.map_with: blocks already read";
+  r.consumed <- true;
+  let window = max 1 window in
+  if window = 1 then begin
+    let index = ref 0 in
+    let rec loop () =
+      match next_data_blob r.ic with
+      | None -> ()
+      | Some blob ->
+          let i = !index in
+          let v = with_context i blob (fun () -> prepare (decode_blob blob)) in
+          incr index;
+          consume v;
+          loop ()
+    in
+    loop ()
+  end
+  else begin
+    let pending = Queue.create () in
+    let index = ref 0 and eof = ref false in
+    let fill () =
+      while (not !eof) && Queue.length pending < window do
+        let i = !index in
+        match next_data_blob r.ic with
+        | None -> eof := true
+        | Some blob ->
+            incr index;
+            let p =
+              async (fun () ->
+                  catch (fun () ->
+                      with_context i blob (fun () -> prepare (decode_blob blob))))
+            in
+            Queue.push (`Task p) pending
+        | exception e ->
+            let bt = Printexc.get_raw_backtrace () in
+            Queue.push (`Err (e, bt)) pending;
+            eof := true
+      done
+    in
+    let drain () =
+      while not (Queue.is_empty pending) do
+        match Queue.pop pending with
+        | `Task p -> ignore (await p)
+        | `Err _ -> ()
+      done
+    in
+    Fun.protect ~finally:drain (fun () ->
+        fill ();
+        while not (Queue.is_empty pending) do
+          let item = Queue.pop pending in
+          fill ();
+          match item with
+          | `Err (e, bt) -> Printexc.raise_with_backtrace e bt
+          | `Task p -> (
+              match await p with
+              | Ok v -> consume v
+              | Error (e, bt) -> Printexc.raise_with_backtrace e bt)
+        done)
+  end

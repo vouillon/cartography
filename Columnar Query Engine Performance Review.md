@@ -496,6 +496,25 @@ Comparing cumulative verified Île-de-France results through commit `881c14b` (`
 | **`assemble` (160M, spilling)** | 2.2×–2.8× *(France 2G est.)* | 83.7 s → **51.1–56.4 s** (**1.5×–1.64× wall**, **1.63×–1.81× CPU**) | **Below France 2G projection** — `way_shapes` spilling is a smaller fraction on IdF than on France (36% of France wall time), plus 27 s of kernel `sys` time and `polygons` 160M sort-buffer over-budget churn (`883x`). |
 | **Total (all 4 stages @ 4G)** | ~1.6×–2.0× | **253–259 s → ~106–113 s** (**~2.3×–2.4× wall**, **−57% total time**, **−30–40% peak RAM**) | **Exceeded overall §7 expectations.** |
 
+### 12.7 Track 1 Fixes & Track 2 Sprint 1 (Commit `bbae543` + Working Tree)
+
+1. **Track 1 — 160M `polygons` overshoot fix (`bbae543`) & `OCAMLRUNPARAM` check**:
+   - Added adaptive `?window_fn` to `Pool.map_ordered` and capped `Exec.parallel_chunks` to ~1/3 of the memory budget based on observed chunk size (preventing 8 in-flight scan chunks from starving `Sort_op` under tight budgets, while staying at `2 * domains` at 2G/4G).
+   - Made `Sort_op.push` await in-flight `pending` spill runs before forcing over budget and capped spill runs to ~1/3 budget once spilling starts for pipelined overlap.
+   - Cut IdF `assemble` (160M) `polygons` peak anon RAM from **0.97 GB → 0.36 GB (−63%)**, `polygons` CPU **24.3 s → 16.9 s (−30%)**, and total `assemble` 160M to **47.9 s wall / 104.0 s CPU** (100% byte-identical `.col` files vs. 4G).
+   - Measured `OCAMLRUNPARAM="s=2M"`: cuts `assemble` (4G) by **−7.9% cycles** (**29.3 s wall / 85.7 s CPU**, 304.8 B cycles), while slightly increasing `render-chunks` cycles (+1.5%, −13 B inst) because 4 × 16 MB minor heaps exceed L3.
+2. **Track 2.4 — Parallel `load` block prep, per-block `Dict.remap_codes`, and unified `Engine_pool.Pool`**:
+   - Added `Dict.remap_codes` (single lock + lazy per-source-dict remap array, preserving exact first-seen string order) in `Column.Builder.append` when `s.dict != src.dict`, eliminating ~47M per-row `Dict.add` lock/hash lookups on IdF (~800M on France).
+   - Added `Osm_pbf.Reader.map_with` and split `Load.add_block` into pure `prepare_block` (running `owners`, `owner_only` without throwaway `seq` arrays for tags, tag sorting, `int32` permutations, and `Column.ints_of_int32s` via `of_ints32` inside `Engine_pool.Pool` workers) + ordered `write_prepared`, removing the second private domain pool.
+   - Cut IdF `load` (4G) from **13.8–14.8 s → 8.59–8.98 s wall** (**−38% cycles**, **−32.5% instructions**: 293.6 B → **198.2 B**, **3.6×–3.7× wall** vs. baseline), verified 100% byte-identical 1-domain vs. 4-domain on Luxembourg.
+3. **Track 2.1a — Fast C `memcpy` `plain32` pack/unpack & `Strings` `plain32` scratch spills**:
+   - Added `caml_words_pack_i32` / `caml_words_unpack_i32` (`memcpy`) in `engine/storage/words_stubs.c` and encoded `Column.Strings` codes with `plain32` (`4L`) on `~fast:true` scratch spills (halving string scratch spill volume without duplicate `mmap` PTE faults).
+   - Cut IdF `assemble` (160M) instructions to a new low of **769.6 B** (down from 782.3 B / 796.8 B Option B / 822.8 B post-Phase-3).
+4. **Track 2.2 — `Slice.Int_list`, `Record.copy_from`, `Tiers` tier-3 zero-copy passthrough & bbox pre-drop, and `Line_merge`**:
+   - Added `Slice.Int_list` (zero-alloc read-only `int list` view) and `Record.copy_from` (direct `Slice → Column.Builder` copy via `Builder.add_from`).
+   - Wired `Record.copy_from` + precomputed bbox/Hilbert reuse into `Tiers.transformed` (tier-3 ~98% single-cell fast path, cutting tier 3 `tier s` **29.1 s → 23.7 s CPU (−18.5%)**), exact unsnapped bbox pre-drop for tiers 0–2, `Tiers.joined` (`runs`), and `Line_merge` (`classified` non-reversed lines, `ends` via `Slice.Int_list`, singleton `concat_udf`, cutting `lines joined` **26.4 s → 23.9 s CPU**).
+   - Cut `render-chunks` (4G) instructions to **879.9 B** (down from 894.4 B) with **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, and `idf.mapidx`.
+
 ---
 
 ## 13. Roadmap for Further Optimizations

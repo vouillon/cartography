@@ -156,22 +156,14 @@ let encode_bits w bytes ~len =
   let dst = Words.reserve w n in
   C.pack_bits bytes ~pos:0 ~len (Words.buffer w) ~dst
 
+external pack_i32 : B.int32s -> int -> int -> B.int64s -> int -> unit = "caml_words_pack_i32" [@@noalloc]
+external unpack_i32 : B.int64s -> int -> B.int32s -> int -> int -> unit = "caml_words_unpack_i32" [@@noalloc]
+
 let encode_plain32 w (x : B.int32s) ~pos ~len =
   Words.push w plain32;
   let nw = (len + 1) lsr 1 in
   let dst = Words.reserve w nw in
-  let buf = Words.buffer w in
-  let pairs = len lsr 1 in
-  for k = 0 to pairs - 1 do
-    let i = pos + (k lsl 1) in
-    let lo = Int64.logand (Int64.of_int32 (A.unsafe_get x i)) 0xffff_ffffL in
-    let hi = Int64.shift_left (Int64.of_int32 (A.unsafe_get x (i + 1))) 32 in
-    A.unsafe_set buf (dst + k) (Int64.logor lo hi)
-  done;
-  if len land 1 <> 0 then begin
-    let lo = Int64.logand (Int64.of_int32 (A.unsafe_get x (pos + len - 1))) 0xffff_ffffL in
-    A.unsafe_set buf (dst + pairs) lo
-  end
+  pack_i32 x pos len (Words.buffer w) dst
 
 let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
  fun ~fast w c ->
@@ -198,8 +190,10 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
       done
   | Column.Bools x -> encode_bits w x ~len:rows
   | Column.Strings { codes; _ } ->
-      let x = B.init B.int64 rows (fun i -> Int64.of_int32 (A.unsafe_get codes i)) in
-      encode_ints ~fast w x ~pos:0 ~len:rows
+      if fast then encode_plain32 w codes ~pos:0 ~len:rows
+      else
+        let x = B.init B.int64 rows (fun i -> Int64.of_int32 (A.unsafe_get codes i)) in
+        encode_ints ~fast:false w x ~pos:0 ~len:rows
   | Column.Lists { offsets; values } ->
       let lengths =
         B.init B.int64 rows (fun i -> Int64.sub (A.unsafe_get offsets (i + 1)) (A.unsafe_get offsets i))
@@ -331,16 +325,7 @@ let decode_plain32 cur n =
   let nw = (n + 1) lsr 1 in
   let p = take cur nw "plain int32s" in
   let out = B.create B.int32 n in
-  let words = cur.words in
-  let pairs = n lsr 1 in
-  for k = 0 to pairs - 1 do
-    let w = A.unsafe_get words (p + k) in
-    let i = k lsl 1 in
-    A.unsafe_set out i (Int64.to_int32 w);
-    A.unsafe_set out (i + 1) (Int64.to_int32 (Int64.shift_right_logical w 32))
-  done;
-  if n land 1 <> 0 then
-    A.unsafe_set out (n - 1) (Int64.to_int32 (A.unsafe_get words (p + pairs)));
+  unpack_i32 cur.words p out 0 n;
   out
 
 let try_narrow_col ?validity (x : B.int64s) n =
@@ -446,25 +431,47 @@ let rec decode_page : type a. ?zone:int64 * int64 -> a Type.t -> Dict.t -> curso
       Column.of_floats ?validity out
   | Type.Bool -> Column.of_bools ?validity (decode_bits cur rows "booleans")
   | Type.String ->
-      let x = decode_ints cur rows in
       let size = Dict.size dict in
-      let size64 = Int64.of_int size in
       let codes =
-        match validity with
-        | None ->
-            B.init B.int32 rows (fun i ->
-                let c = A.unsafe_get x i in
-                if Int64.compare c 0L < 0 || Int64.compare c size64 >= 0 then
-                  fail "string code %Ld out of the dictionary (%d strings)" c size
-                else Int64.to_int32 c)
-        | Some v ->
-            B.init B.int32 rows (fun i ->
-                if A.unsafe_get v i = 0 then 0l
-                else
+        if cur.pos < cur.stop && A.unsafe_get cur.words cur.pos = plain32 then begin
+          ignore (take cur 1 "plain32 tag" : int);
+          let codes = decode_plain32 cur rows in
+          (match validity with
+          | None ->
+              for i = 0 to rows - 1 do
+                let c = Int32.to_int (A.unsafe_get codes i) in
+                if c < 0 || c >= size then
+                  fail "string code %d out of the dictionary (%d strings)" c size
+              done
+          | Some v ->
+              for i = 0 to rows - 1 do
+                if A.unsafe_get v i <> 0 then begin
+                  let c = Int32.to_int (A.unsafe_get codes i) in
+                  if c < 0 || c >= size then
+                    fail "string code %d out of the dictionary (%d strings)" c size
+                end
+              done);
+          codes
+        end
+        else begin
+          let x = decode_ints cur rows in
+          let size64 = Int64.of_int size in
+          match validity with
+          | None ->
+              B.init B.int32 rows (fun i ->
                   let c = A.unsafe_get x i in
                   if Int64.compare c 0L < 0 || Int64.compare c size64 >= 0 then
                     fail "string code %Ld out of the dictionary (%d strings)" c size
                   else Int64.to_int32 c)
+          | Some v ->
+              B.init B.int32 rows (fun i ->
+                  if A.unsafe_get v i = 0 then 0l
+                  else
+                    let c = A.unsafe_get x i in
+                    if Int64.compare c 0L < 0 || Int64.compare c size64 >= 0 then
+                      fail "string code %Ld out of the dictionary (%d strings)" c size
+                    else Int64.to_int32 c)
+        end
       in
       Column.of_codes_unchecked ?validity dict codes
   | Type.List elt ->

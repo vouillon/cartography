@@ -26,6 +26,21 @@ val of_buffers : data:chars -> ends:Engine_buffer.int64s -> t
 val add : t -> string -> int
 (** The code of the string, adding it if needed. *)
 
+val remap_codes :
+  dst:t ->
+  src:t ->
+  src_codes:Engine_buffer.int32s ->
+  pos:int ->
+  dst_codes:Engine_buffer.int32s ->
+  dpos:int ->
+  len:int ->
+  ?validity:Engine_buffer.uint8s ->
+  unit ->
+  unit
+(** Translates [len] codes from [src] (starting at [pos]) into [dst] (written at [dpos]),
+    interning each distinct string into [dst] in exact first-seen order under a single
+    lock. Null rows (where [validity] is 0) write [0l] without interning. *)
+
 val find : t -> string -> int option
 
 val get : t -> int -> string
