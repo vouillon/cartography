@@ -17,6 +17,7 @@ val attrib : ctx -> WebGL.program Js.t -> string -> int
 (** @raise Failure if the program has no such active attribute. *)
 
 val uniform : ctx -> WebGL.program Js.t -> string -> 'a WebGL.uniformLocation Js.t
+(** @raise Failure if the program has no such active uniform. *)
 
 val typed_array :
   ('t, 'b, 'e) Typed_array.kind ->

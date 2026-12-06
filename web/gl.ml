@@ -32,29 +32,54 @@ let check (gl : ctx) where =
   let e = gl##getError in
   if e <> gl##._NO_ERROR_ then report (Printf.sprintf "WebGL %s after %s" (error_name gl e) where)
 
-let shader (gl : ctx) ~name kind source =
+let compile (gl : ctx) kind source =
   let s = gl##createShader kind in
   gl##shaderSource s (Js.string source);
   gl##compileShader s;
-  if not (Js.to_bool (gl##getShaderParameter s gl##._COMPILE_STATUS_)) then
-    failwith (Printf.sprintf "shader %s: %s" name (Js.to_string (gl##getShaderInfoLog s)));
   s
 
 let program (gl : ctx) ~name ~vertex ~fragment =
+  let vs = compile gl gl##._VERTEX_SHADER_ vertex in
+  let fs = compile gl gl##._FRAGMENT_SHADER_ fragment in
   let p = gl##createProgram in
-  gl##attachShader p (shader gl ~name:(name ^ " (vertex)") gl##._VERTEX_SHADER_ vertex);
-  gl##attachShader p (shader gl ~name:(name ^ " (fragment)") gl##._FRAGMENT_SHADER_ fragment);
+  gl##attachShader p vs;
+  gl##attachShader p fs;
   gl##linkProgram p;
-  if not (Js.to_bool (gl##getProgramParameter p gl##._LINK_STATUS_)) then
-    failwith (Printf.sprintf "program %s: %s" name (Js.to_string (gl##getProgramInfoLog p)));
-  p
+  let linked = Js.to_bool (gl##getProgramParameter p gl##._LINK_STATUS_) in
+  let err =
+    if linked then None
+    else
+      let shader_err tag s =
+        if Js.to_bool (gl##getShaderParameter s gl##._COMPILE_STATUS_) then None
+        else Some (Printf.sprintf "shader %s (%s): %s" name tag (Js.to_string (gl##getShaderInfoLog s)))
+      in
+      match shader_err "vertex" vs with
+      | Some e -> Some e
+      | None -> (
+          match shader_err "fragment" fs with
+          | Some e -> Some e
+          | None -> Some (Printf.sprintf "program %s: %s" name (Js.to_string (gl##getProgramInfoLog p))))
+  in
+  gl##detachShader p vs;
+  gl##detachShader p fs;
+  gl##deleteShader vs;
+  gl##deleteShader fs;
+  match err with
+  | None -> p
+  | Some msg ->
+      gl##deleteProgram p;
+      failwith msg
 
 let attrib (gl : ctx) p name =
   let a = gl##getAttribLocation p (Js.string name) in
   if a < 0 then failwith ("no attribute " ^ name);
   a
 
-let uniform (gl : ctx) p name = gl##getUniformLocation p (Js.string name)
+let uniform (gl : ctx) p name =
+  let u : 'a WebGL.uniformLocation Js.t Js.opt =
+    Js.Unsafe.meth_call gl "getUniformLocation" [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string name) |]
+  in
+  Js.Opt.get u (fun () -> failwith ("no uniform " ^ name))
 let typed_array kind ba = Typed_array.from_genarray kind (Bigarray.genarray_of_array1 ba)
 
 let static_buffer (gl : ctx) target data =

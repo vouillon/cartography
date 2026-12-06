@@ -117,10 +117,22 @@ let create ?rows gl styles =
     upload_bytes = 0;
   }
 
+let clear_canvas t =
+  let c = t.ctx in
+  let call name args = ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any) in
+  call "save" [||];
+  set c "globalCompositeOperation" (str "source-over");
+  set c "fillStyle" (str "#000");
+  call "fillRect" [| num 0.; num 0.; num (float t.aw); num (float t.ah) |];
+  call "restore" [||]
+
 let reset t =
   Hashtbl.reset t.entries;
   t.shelves <- [];
   t.bottom <- 0;
+  clear_canvas t;
+  t.gl##deleteTexture t.texture;
+  t.texture <- make_texture t.gl t.aw t.ah;
   t.resets <- t.resets + 1
 
 let set_dpr t dpr =
@@ -128,15 +140,13 @@ let set_dpr t dpr =
   else begin
     t.dpr <- dpr;
     Hashtbl.reset t.widths;
-    reset t;
     let h = atlas_height ?rows:t.rows dpr in
     if h <> t.ah then begin
-      t.gl##deleteTexture t.texture;
-      t.texture <- make_texture t.gl t.aw h;
       t.canvas##.height := h;
       t.font <- "";
       t.ah <- h
     end;
+    reset t;
     true
   end
 
@@ -216,20 +226,23 @@ let alloc t w h =
               t.evictions <- t.evictions + 1;
               put s)
 
-(* Into the canvas at [(x0, y0)], clipped to the entry's rectangle. *)
-let rasterise t ~cls text ~x0 ~y0 (w, h) =
+(* Into the canvas at [(x0, y0)], clipped to the entry's rectangle. Also clears the 1 px
+   right gutter and any shelf height below [h] so bilinear sampling on evicted shelves
+   never bleeds stale pixels. *)
+let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   let s = t.styles.(cls) in
   let c = t.ctx in
   let call name args = ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any) in
   let halo = s.halo_px *. t.dpr in
+  let clear_w = min (w + 1) (t.aw - x0) and clear_h = min sh (t.ah - y0) in
   let rect = [| num (float x0); num (float y0); num (float w); num (float h) |] in
   call "save" [||];
+  set c "globalCompositeOperation" (str "source-over");
+  set c "fillStyle" (str "#000");
+  call "fillRect" [| num (float x0); num (float y0); num (float clear_w); num (float clear_h) |];
   call "beginPath" [||];
   call "rect" rect;
   call "clip" [||];
-  set c "globalCompositeOperation" (str "source-over");
-  set c "fillStyle" (str "#000");
-  call "fillRect" rect;
   t.font <- "";
   set_font t cls;
   set c "textBaseline" (str "middle");
@@ -271,9 +284,9 @@ let get t ~cls text =
       | None -> None
       | Some (s, x, y) ->
           let t0 = now () in
-          rasterise t ~cls text ~x0:x ~y0:y (w, h);
+          rasterise t ~cls text ~x0:x ~y0:y ~sh:s.sh (w, h);
           s.dx0 <- min s.dx0 x;
-          s.dx1 <- max s.dx1 (x + w);
+          s.dx1 <- max s.dx1 (min t.aw (x + w + 1));
           let e = { x; y; w; h } in
           Hashtbl.replace t.entries (cls, text) (e, s);
           s.keys <- (cls, text) :: s.keys;

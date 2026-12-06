@@ -1,17 +1,21 @@
 open Js_of_ocaml
 open Map_format
 
+let width_shift = 10
+let width = 1 lsl width_shift
+
 let fill_vertex =
-  {|#version 300 es
+  Printf.sprintf
+    {|#version 300 es
 uniform highp sampler2D u_points;
-uniform int u_width;
 uniform vec2 u_centre;  // view centre, Mercator metres from the chunk's origin
 uniform vec2 u_scale;   // clip units per Mercator metre
 void main() {
-  vec2 p = texelFetch(u_points, ivec2(gl_VertexID % u_width, gl_VertexID / u_width), 0).xy;
+  vec2 p = texelFetch(u_points, ivec2(gl_VertexID & %d, gl_VertexID >> %d), 0).xy;
   gl_Position = vec4((p - u_centre) * u_scale, 0.0, 1.0);
 }
 |}
+    (width - 1) width_shift
 
 let fill_fragment =
   {|#version 300 es
@@ -25,8 +29,6 @@ type decoder = Direct | Via_bytes | Wasm of Tri_wasm.t
 
 type fill_program = {
   fp : WebGL.program Js.t;
-  f_points : int WebGL.uniformLocation Js.t;
-  f_width : int WebGL.uniformLocation Js.t;
   f_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_scale : [ `vec2 ] WebGL.uniformLocation Js.t;
   f_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -60,17 +62,15 @@ type t = {
   flat_layers : Map_manifest.layer array;  (** Sorted by style z: layering off. *)
 }
 
-let width = 1024
-
 let now () = Js.to_float (Performance.performance##now)
 
 let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
   let p = Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment in
+  gl##useProgram p;
+  gl##uniform1i (Gl.uniform gl p "u_points") 0;
   let fp =
     {
       fp = p;
-      f_points = Gl.uniform gl p "u_points";
-      f_width = Gl.uniform gl p "u_width";
       f_centre = Gl.uniform gl p "u_centre";
       f_scale = Gl.uniform gl p "u_scale";
       f_colour = Gl.uniform gl p "u_colour";
@@ -177,7 +177,7 @@ let draw ?labels t (cam : Camera.t) passes =
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
-  let current = ref `None in
+  let current = ref `None and fill_scale_set = ref false in
   let use p =
     if !current <> p then begin
       current := p;
@@ -186,9 +186,10 @@ let draw ?labels t (cam : Camera.t) passes =
           gl##useProgram t.fp.fp;
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
-          gl##uniform1i t.fp.f_points 0;
-          gl##uniform1i t.fp.f_width width;
-          gl##uniform2f t.fp.f_scale (Js.float sx) (Js.float sy)
+          if not !fill_scale_set then begin
+            gl##uniform2f t.fp.f_scale (Js.float sx) (Js.float sy);
+            fill_scale_set := true
+          end
       | `Line -> Line_program.use t.line ~ppu ~w ~h
       | `None -> ()
     end

@@ -9,23 +9,37 @@ uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
+uniform vec4 u_fill[32];   // premultiplied
+uniform vec4 u_halo[32];
 in vec2 a_anchor;          // frame metres - reference point
 in vec2 a_offset;          // device pixels, y down
 in vec2 a_uv;              // atlas pixels
 in vec4 a_misc;            // class, fade start (ms), fade direction, snap
 out vec2 v_uv;
-flat out int v_cls;
-out float v_alpha;
+flat out vec4 v_fill;
+flat out vec4 v_halo;
+flat out float v_alpha;
 void main() {
+  float t = clamp((u_now - a_misc.y) / (a_misc.z > 0.0 ? 200.0 : 150.0), 0.0, 1.0);
+  float alpha = a_misc.z > 0.0 ? t : 1.0 - t;
+  if (alpha <= 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_uv = vec2(0.0);
+    v_fill = vec4(0.0);
+    v_halo = vec4(0.0);
+    v_alpha = 0.0;
+    return;
+  }
   vec2 p = (a_anchor - u_centre) * u_ppu;
   p.y = -p.y;
   if (a_misc.w > 0.5) p = floor(p + u_half + 0.5) - u_half;
   p += a_offset;
   gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
   v_uv = a_uv / u_atlas;
-  v_cls = int(a_misc.x + 0.5);
-  float t = clamp((u_now - a_misc.y) / (a_misc.z > 0.0 ? 200.0 : 150.0), 0.0, 1.0);
-  v_alpha = a_misc.z > 0.0 ? t : 1.0 - t;
+  int cls = clamp(int(a_misc.x + 0.5), 0, 31);
+  v_fill = u_fill[cls];
+  v_halo = u_halo[cls];
+  v_alpha = alpha;
 }
 |}
 
@@ -33,16 +47,15 @@ let fragment =
   {|#version 300 es
 precision mediump float;
 uniform sampler2D u_tex;
-uniform vec4 u_fill[32];   // premultiplied
-uniform vec4 u_halo[32];
-in vec2 v_uv;
-flat in int v_cls;
-in float v_alpha;
+in highp vec2 v_uv;
+flat in vec4 v_fill;
+flat in vec4 v_halo;
+flat in float v_alpha;
 out vec4 o_colour;
 void main() {
   vec4 t = texture(u_tex, v_uv);
-  vec4 f = u_fill[v_cls] * t.r;
-  vec4 h = u_halo[v_cls] * t.g;
+  vec4 f = v_fill * t.r;
+  vec4 h = v_halo * t.g;
   o_colour = (f + h * (1.0 - f.a)) * v_alpha;
 }
 |}
@@ -110,14 +123,9 @@ type t = {
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_now : Js.number_t WebGL.uniformLocation Js.t;
   u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_tex : int WebGL.uniformLocation Js.t;
-  fills : Typed_array.float32Array Js.t;
-  halos : Typed_array.float32Array Js.t;
-  u_fill : Js.Unsafe.any;
-  u_halo : Js.Unsafe.any;
   vao : WebGL2.vertexArrayObject Js.t;
   vbuf : WebGL.buffer Js.t;
-  base : float;
+  mutable base : float;
   mutable enabled : bool;
   mutable job : job option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
@@ -160,20 +168,26 @@ let fade_in_ms = 200.
 let floats = 10
 
 let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
-  let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
   let styles = m.label_classes in
+  if Array.length styles > 32 then
+    invalid_arg (Printf.sprintf "Label_layer.create: %d label classes exceed shader limit of 32" (Array.length styles));
+  let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
   let fills = new%js Typed_array.float32Array (4 * 32) and halos = new%js Typed_array.float32Array (4 * 32) in
   Array.iteri
     (fun i (s : Map_labels.style) ->
-      if i < 32 then begin
-        let put a (c : Map_pack.colour) =
-          let r, g, b, al = Line_program.premultiplied c in
-          List.iteri (fun j v -> Typed_array.set a ((4 * i) + j) (Js.float v)) [ r; g; b; al ]
-        in
-        put fills s.colour;
-        put halos s.halo
-      end)
+      let put a (c : Map_pack.colour) =
+        let r, g, b, al = Line_program.premultiplied c in
+        List.iteri (fun j v -> Typed_array.set a ((4 * i) + j) (Js.float v)) [ r; g; b; al ]
+      in
+      put fills s.colour;
+      put halos s.halo)
     styles;
+  gl##useProgram p;
+  gl##uniform1i (Gl.uniform gl p "u_tex") 0;
+  let u_fill = Js.Unsafe.inject (Gl.uniform gl p "u_fill") in
+  let u_halo = Js.Unsafe.inject (Gl.uniform gl p "u_halo") in
+  ignore (Js.Unsafe.meth_call gl "uniform4fv" [| u_fill; Js.Unsafe.inject fills |] : Js.Unsafe.any);
+  ignore (Js.Unsafe.meth_call gl "uniform4fv" [| u_halo; Js.Unsafe.inject halos |] : Js.Unsafe.any);
   let vao = gl##createVertexArray in
   gl##bindVertexArray vao;
   let vbuf = gl##createBuffer and ibuf = gl##createBuffer in
@@ -186,7 +200,6 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     [ ("a_anchor", 2, 0); ("a_offset", 2, 2); ("a_uv", 2, 4); ("a_misc", 4, 6) ];
   gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ ibuf;
   gl##bindVertexArray_ Js.null;
-  let uni name = Js.Unsafe.inject (gl##getUniformLocation p (Js.string name)) in
   {
     gl;
     manifest = m;
@@ -198,11 +211,6 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     u_half = Gl.uniform gl p "u_half";
     u_now = Gl.uniform gl p "u_now";
     u_atlas = Gl.uniform gl p "u_atlas";
-    u_tex = Gl.uniform gl p "u_tex";
-    fills;
-    halos;
-    u_fill = uni "u_fill";
-    u_halo = uni "u_halo";
     vao;
     vbuf;
     base = now ();
@@ -515,6 +523,16 @@ let grow t ~vertices ~indices =
 
 let layout t (cam : Camera.t) =
   let t0 = now () in
+  (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
+  let elapsed = t0 -. t.base in
+  if elapsed > 3_600_000. then begin
+    t.base <- t0;
+    List.iter
+      (fun it ->
+        let shifted = it.t0 -. elapsed in
+        it.t0 <- if it.dir > 0. && shifted < -.fade_in_ms then -.fade_in_ms else shifted)
+      t.items
+  end;
   let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
@@ -617,14 +635,11 @@ let draw t (cam : Camera.t) =
       Text_atlas.flush t.atlas;
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ (Text_atlas.texture t.atlas);
-      gl##uniform1i t.u_tex 0;
       gl##uniform2f t.u_centre (Js.float (cam.cx -. t.ref_x)) (Js.float (cam.cy -. t.ref_y));
       gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
       gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform1f t.u_now (Js.float (now () -. t.base));
       gl##uniform2f t.u_atlas (Js.float (float (Text_atlas.width t.atlas))) (Js.float (float (Text_atlas.height t.atlas)));
-      ignore (Js.Unsafe.meth_call gl "uniform4fv" [| t.u_fill; Js.Unsafe.inject t.fills |] : Js.Unsafe.any);
-      ignore (Js.Unsafe.meth_call gl "uniform4fv" [| t.u_halo; Js.Unsafe.inject t.halos |] : Js.Unsafe.any);
       gl##drawElements gl##._TRIANGLES t.n_indices gl##._UNSIGNED_INT_ 0;
       gl##bindVertexArray_ Js.null;
       t.draw_ms <- now () -. t_start;

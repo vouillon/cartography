@@ -2,23 +2,28 @@ open Js_of_ocaml
 
 (* Vertex pulling: no vertex attribute. Vertex k of a batch belongs to segment
    u_first + k / 6, whose endpoints are points read from a texture (u_points, RG32F,
-   u_width texels per row); k % 6 is one of the 6 corners of the two triangles of its
-   quad. *)
+   power-of-two texels per row: mask + shift); k % 6 is one of the 6 corners of the two
+   triangles of its quad. *)
 let vertex =
   {|#version 300 es
 uniform highp sampler2D u_points;
-uniform int u_width;
+uniform int u_width_mask;
+uniform int u_width_shift;
 uniform int u_first;
+uniform int u_last;
 uniform vec2 u_centre;         // view centre, in the coordinates of the points
 uniform float u_ppu;           // device pixels per Mercator metre
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
 uniform float u_half_width;    // device pixels
 uniform int u_butt;            // 1: butt caps at the ends of polylines (not at joins)
+uniform highp int u_mode;      // 0: capsule, 1: one-way arrows
+uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel)
 out vec2 v_pos;                // position in the segment frame: along, across (pixels)
-flat out float v_len;
-flat out vec2 v_butt;          // the segment's start, end, is a butt end
+flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
+flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
+flat out vec4 v_arrow;         // (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
-vec2 point(int i) { return texelFetch(u_points, ivec2(i % u_width, i / u_width), 0).xy; }
+vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
 void main() {
   int seg = u_first + gl_VertexID / 6;
   int corner = corners[gl_VertexID % 6];  // bit 0: end (a or b), bit 1: side
@@ -29,68 +34,96 @@ void main() {
     v_pos = vec2(0.0);
     v_len = 0.0;
     v_butt = vec2(0.0);
+    v_arrow = vec4(0.0);
     return;
   }
-  bool butt_a = u_butt == 1 && (seg == 0 || abs(point(seg - 1).x) > 1e29);
-  bool butt_b = u_butt == 1 && abs(point(seg + 2).x) > 1e29;
   vec2 pa = (a - u_centre) * u_ppu;
   vec2 pb = (b - u_centre) * u_ppu;
   vec2 d = pb - pa;
   float len = length(d);
   vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
   vec2 n = vec2(-t.y, t.x);
-  float r = u_half_width + 1.0;
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
-  float ea = butt_a ? 0.0 : r, eb = butt_b ? 0.0 : r;
+  if (u_mode == 1) {
+    float hw = u_half_width;
+    float k = u_arrow.y;
+    float L = clamp(1.6 * hw, 8.0 * k, 12.0 * k);
+    if (len < max(L + 4.0 * k, 0.4 * u_arrow.x)) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_pos = vec2(0.0);
+      v_len = 0.0;
+      v_butt = vec2(0.0);
+      v_arrow = vec4(0.0);
+      return;
+    }
+    float hh = min(0.8 * hw, 0.38 * L);
+    float hl = 0.45 * L;
+    float sh = min(0.5 * hh, max(0.6 * k, 0.13 * hw));
+    float n_arrows = max(1.0, floor(len / u_arrow.x));
+    float period = len / n_arrows;
+    float ry = hh + 1.5;
+    vec2 p = (at_b ? pb : pa) + n * (side * ry);
+    v_pos = vec2(at_b ? len : 0.0, side * ry);
+    v_len = period;
+    v_butt = vec2(0.5 * L, sh);
+    v_arrow = vec4(0.5 * L - hl, hh, hl, 1.0 / length(vec2(hh, hl)));
+    gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
+    return;
+  }
+  bool butt_a = u_butt == 1 && (seg == u_first || abs(point(seg - 1).x) > 1e29);
+  bool butt_b = u_butt == 1 && (seg + 1 == u_last || abs(point(seg + 2).x) > 1e29);
+  float r = u_half_width + 1.0;
+  float ea = butt_a ? 1.0 : r, eb = butt_b ? 1.0 : r;
   vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * r);
   v_pos = vec2(at_b ? len + eb : -ea, side * r);
   v_len = len;
   v_butt = vec2(butt_a ? 1.0 : 0.0, butt_b ? 1.0 : 0.0);
+  v_arrow = vec4(0.0);
   gl_Position = vec4(p / u_half_viewport, 0.0, 1.0);
 }
 |}
 
-(* Mode 0: the capsule. Mode 1: one-way arrows inside the segment's quad (the road's
-   half width), pointing from its first point to its second: a shaft and a head,
-   antialiased by their distance, 8 to 12 CSS pixels long whatever the road's width
-   (wide roads with big arrows looked clumsy). [u_arrow] is (spacing, device pixels per
-   CSS pixel). A segment gets one arrow per spacing, evenly spaced, and none when
-   shorter than 0.4 spacing: a segment knows nothing of its neighbours, so a curve of
-   short segments with an arrow each would bristle with them. *)
+(* Mode 0: the capsule, with 1-pixel box-filter antialiasing (also for subpixel strokes
+   and butt caps). Mode 1: one-way arrows inside the segment's quad (the road's half
+   width), pointing from its first point to its second: a shaft and a head, antialiased by
+   their distance, 8 to 12 CSS pixels long whatever the road's width (wide roads with big
+   arrows looked clumsy). Short segments are culled and arrow dimensions precomputed in
+   the vertex shader. [u_arrow] is (spacing, device pixels per CSS pixel). *)
 let fragment =
   {|#version 300 es
 precision highp float;
 in vec2 v_pos;
 flat in float v_len;
 flat in vec2 v_butt;
+flat in vec4 v_arrow;
 uniform vec4 u_colour;  // premultiplied
 uniform float u_half_width;
-uniform int u_mode;
-uniform vec2 u_arrow;
+uniform highp int u_mode;
 out vec4 o_colour;
 void main() {
   if (u_mode == 1) {
-    float hw = u_half_width;
-    float k = u_arrow.y;
-    float L = clamp(1.6 * hw, 8.0 * k, 12.0 * k);
-    if (v_len < max(L + 4.0 * k, 0.4 * u_arrow.x) || v_pos.x < 0.0 || v_pos.x > v_len) discard;
-    float n = max(1.0, floor(v_len / u_arrow.x));
-    float step = v_len / n;
-    float u = v_pos.x - (floor(v_pos.x / step) + 0.5) * step;
+    float period = v_len;
+    float u = v_pos.x - (floor(v_pos.x / period) + 0.5) * period;
     float v = abs(v_pos.y);
-    float hl = 0.45 * L, hh = min(0.8 * hw, 0.38 * L), sh = max(0.6 * k, 0.13 * hw);
-    float tip = 0.5 * L, u0 = tip - hl;
-    float d_tri = max(u0 - u, (v * hl - (tip - u) * hh) / length(vec2(hh, hl)));
+    float tip = v_butt.x, sh = v_butt.y;
+    float u0 = v_arrow.x, hh = v_arrow.y, hl = v_arrow.z, inv_hyp = v_arrow.w;
+    float d_tri = max(u0 - u, (v * hl - (tip - u) * hh) * inv_hyp);
     float d_shaft = max(v - sh, max(-tip - u, u - u0 - 0.5));
     float alpha = clamp(0.5 - min(d_tri, d_shaft), 0.0, 1.0);
     if (alpha <= 0.0) discard;
     o_colour = u_colour * alpha;
     return;
   }
-  if ((v_butt.x > 0.5 && v_pos.x < 0.0) || (v_butt.y > 0.5 && v_pos.x > v_len)) discard;
-  float d = length(vec2(v_pos.x - clamp(v_pos.x, 0.0, v_len), v_pos.y));
-  float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0);
+  float ax = v_pos.x - clamp(v_pos.x, v_butt.x > 0.5 ? -1.0 : 0.0, v_butt.y > 0.5 ? v_len + 1.0 : v_len);
+  float d = length(vec2(ax, v_pos.y));
+  float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0)
+              - clamp(0.5 - u_half_width - d, 0.0, 1.0);
+  if (v_butt.x > 0.5 || v_butt.y > 0.5) {
+    float ca = v_butt.x > 0.5 ? clamp(v_pos.x + 0.5, 0.0, 1.0) : 1.0;
+    float cb = v_butt.y > 0.5 ? clamp(v_len - v_pos.x + 0.5, 0.0, 1.0) : 1.0;
+    alpha *= max(ca + cb - 1.0, 0.0);
+  }
   if (alpha <= 0.0) discard;
   o_colour = u_colour * alpha;
 }
@@ -99,9 +132,10 @@ void main() {
 type t = {
   gl : Gl.ctx;
   program : WebGL.program Js.t;
-  points : int WebGL.uniformLocation Js.t;
-  width : int WebGL.uniformLocation Js.t;
+  width_mask : int WebGL.uniformLocation Js.t;
+  width_shift : int WebGL.uniformLocation Js.t;
   first : int WebGL.uniformLocation Js.t;
+  last : int WebGL.uniformLocation Js.t;
   centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   ppu : Js.number_t WebGL.uniformLocation Js.t;
   half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -111,16 +145,24 @@ type t = {
   arrow : [ `vec2 ] WebGL.uniformLocation Js.t;
   colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   vao : WebGL2.vertexArrayObject Js.t;
+  mutable last_width : int;
+  mutable last_ppu : float;
+  mutable last_w : float;
+  mutable last_h : float;
 }
 
 let create (gl : Gl.ctx) =
   let p = Gl.program gl ~name:"line" ~vertex ~fragment in
+  let points = Gl.uniform gl p "u_points" in
+  gl##useProgram p;
+  gl##uniform1i points 0;
   {
     gl;
     program = p;
-    points = Gl.uniform gl p "u_points";
-    width = Gl.uniform gl p "u_width";
+    width_mask = Gl.uniform gl p "u_width_mask";
+    width_shift = Gl.uniform gl p "u_width_shift";
     first = Gl.uniform gl p "u_first";
+    last = Gl.uniform gl p "u_last";
     centre = Gl.uniform gl p "u_centre";
     ppu = Gl.uniform gl p "u_ppu";
     half_viewport = Gl.uniform gl p "u_half_viewport";
@@ -130,6 +172,10 @@ let create (gl : Gl.ctx) =
     arrow = Gl.uniform gl p "u_arrow";
     colour = Gl.uniform gl p "u_colour";
     vao = gl##createVertexArray;
+    last_width = 0;
+    last_ppu = nan;
+    last_w = nan;
+    last_h = nan;
   }
 
 let premultiplied (c : Map_format.Map_pack.colour) = (c.r *. c.a, c.g *. c.a, c.b *. c.a, c.a)
@@ -138,19 +184,35 @@ let set_colour (gl : Gl.ctx) loc c =
   let r, g, b, a = premultiplied c in
   gl##uniform4f loc (Js.float r) (Js.float g) (Js.float b) (Js.float a)
 
+let width_shift width =
+  if width <= 0 || width land (width - 1) <> 0 then
+    invalid_arg (Printf.sprintf "Line_program: texture width %d must be a power of 2" width);
+  let rec go s w = if w = 1 then s else go (s + 1) (w lsr 1) in
+  go 0 width
+
 let use t ~ppu ~w ~h =
   let gl = t.gl in
   gl##useProgram t.program;
   gl##bindVertexArray t.vao;
   gl##activeTexture gl##._TEXTURE0;
-  gl##uniform1i t.points 0;
-  gl##uniform1f t.ppu (Js.float ppu);
-  gl##uniform2f t.half_viewport (Js.float (w /. 2.)) (Js.float (h /. 2.))
+  if ppu <> t.last_ppu then begin
+    gl##uniform1f t.ppu (Js.float ppu);
+    t.last_ppu <- ppu
+  end;
+  if w <> t.last_w || h <> t.last_h then begin
+    gl##uniform2f t.half_viewport (Js.float (w /. 2.)) (Js.float (h /. 2.));
+    t.last_w <- w;
+    t.last_h <- h
+  end
 
 let bind_points t ~texture ~width =
   let gl = t.gl in
   gl##bindTexture gl##._TEXTURE_2D_ texture;
-  gl##uniform1i t.width width
+  if width <> t.last_width then begin
+    gl##uniform1i t.width_mask (width - 1);
+    gl##uniform1i t.width_shift (width_shift width);
+    t.last_width <- width
+  end
 
 let set_centre t x y = t.gl##uniform2f t.centre (Js.float x) (Js.float y)
 
@@ -165,11 +227,15 @@ let draw ?(butt = false) ?arrows t ~first ~count ~colour ~half_width =
   | None -> gl##uniform1i t.mode 0);
   gl##uniform1f t.half_width (Js.float half_width);
   gl##uniform1i t.first first;
+  gl##uniform1i t.last (first + count - 1);
   gl##drawArrays gl##._TRIANGLES 0 (6 * (count - 1))
 
 (* ---- Points textures ---- *)
 
-let max_width (gl : Gl.ctx) = min 4096 (gl##getParameter gl##._MAX_TEXTURE_SIZE_)
+let max_width (gl : Gl.ctx) =
+  let limit = min 4096 (gl##getParameter gl##._MAX_TEXTURE_SIZE_) in
+  let rec pow2 p = if p * 2 <= limit then pow2 (p * 2) else p in
+  pow2 1
 
 let storage (gl : Gl.ctx) ~width ~capacity =
   let rows = max 1 ((capacity + width - 1) / width) in

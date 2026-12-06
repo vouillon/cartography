@@ -101,7 +101,7 @@ let draw t (cam : Camera.t) =
     gl##uniform4f loc (Js.float r) (Js.float g) (Js.float b) (Js.float a)
   in
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
-  let current = ref `None in
+  let current = ref `None and fill_set = ref false and line_set = ref false in
   let use p =
     if !current <> p then begin
       current := p;
@@ -109,12 +109,18 @@ let draw t (cam : Camera.t) =
       | `Fill ->
           gl##useProgram t.fill.fp;
           gl##bindVertexArray t.fill_vao;
-          gl##uniform2f t.fill.f_centre cx cy;
-          gl##uniform2f t.fill.f_scale (Js.float (2. *. ppu /. w)) (Js.float (2. *. ppu /. h))
+          if not !fill_set then begin
+            gl##uniform2f t.fill.f_centre cx cy;
+            gl##uniform2f t.fill.f_scale (Js.float (2. *. ppu /. w)) (Js.float (2. *. ppu /. h));
+            fill_set := true
+          end
       | `Line ->
           Line_program.use t.line ~ppu ~w ~h;
           Line_program.bind_points t.line ~texture:t.points ~width:t.points_width;
-          Line_program.set_centre t.line cam.cx cam.cy
+          if not !line_set then begin
+            Line_program.set_centre t.line cam.cx cam.cy;
+            line_set := true
+          end
       | `None -> ()
     end
   in

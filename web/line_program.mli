@@ -43,7 +43,7 @@ val set_colour : Gl.ctx -> [ `vec4 ] WebGL.uniformLocation Js.t -> Map_format.Ma
 (** {1 Points textures} *)
 
 val max_width : Gl.ctx -> int
-(** [min 4096 MAX_TEXTURE_SIZE]. *)
+(** Largest power of two at most [min 4096 MAX_TEXTURE_SIZE]. *)
 
 val storage : Gl.ctx -> width:int -> capacity:int -> WebGL.texture Js.t
 (** An RG32F texture for [capacity] points, left bound. *)
