@@ -314,3 +314,38 @@ let try_narrow_i64_to_i32 (src : Engine_buffer.int64s) ~pos (dst : Engine_buffer
       end
   in
   go 0
+
+let dict_build_index ~data ~ends ~n ~slots =
+  let slen = A.dim slots in
+  if n < 0 || slen <= 0 || slen land (slen - 1) <> 0 || slen <= n then
+    invalid_arg "dict_build_index: invalid args";
+  A.fill slots (-1l);
+  let mask = slen - 1 in
+  let start i = if i = 0 then 0 else Int64.to_int (A.unsafe_get ends (i - 1)) in
+  let stop i = Int64.to_int (A.unsafe_get ends i) in
+  let rec eq_bytes oa ob len k =
+    k = len || (A.unsafe_get data (oa + k) = A.unsafe_get data (ob + k) && eq_bytes oa ob len (k + 1))
+  in
+  let dup = ref (-1) in
+  let code = ref 0 in
+  while !dup < 0 && !code < n do
+    let c = !code in
+    let o = start c in
+    let len = stop c - o in
+    let h = ref 0x4bf29ce484222325 in
+    for k = 0 to len - 1 do
+      h := (!h lxor Char.code (A.unsafe_get data (o + k))) * 0x100000001b3
+    done;
+    let rec go i =
+      let s = A.unsafe_get slots i in
+      if s = -1l then A.unsafe_set slots i (Int32.of_int c)
+      else
+        let sc = Int32.to_int s in
+        let so = start sc in
+        if stop sc - so = len && eq_bytes so o len 0 then dup := c
+        else go ((i + 1) land mask)
+    in
+    go (!h land max_int land mask);
+    incr code
+  done;
+  !dup

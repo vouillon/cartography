@@ -37,3 +37,6 @@ val build_chunks : ?unique:bool -> int Column.t array -> t
 val bytes_per_row : int
 (** {!bytes} per indexed row, about (for the memory budget); building it takes 12 more
     per row, briefly, when the keys are not sorted. *)
+
+val max_rows : int
+(** Maximum row count a single index can address ([2^31 - 1], bounded by 32-bit row ids). *)

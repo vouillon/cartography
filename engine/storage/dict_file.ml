@@ -61,25 +61,48 @@ let persist t =
         Unix.close data_fd;
         Unix.close ends_fd)
       (fun () ->
-        let offset = ref (Unix.fstat data_fd).st_size in
-        let data = Buffer.create 4096 and ends = Buffer.create 4096 in
-        for code = t.persisted to n - 1 do
-          let s = Dict.get t.dict code in
-          Buffer.add_string data s;
-          offset := !offset + String.length s;
-          Buffer.add_int64_le ends (Int64.of_int !offset)
-        done;
-        let write fd b =
-          let s = Buffer.to_bytes b in
-          let len = Bytes.length s in
-          let rec go pos = if pos < len then go (pos + Unix.write fd s pos (len - pos)) in
-          go 0;
-          Unix.fsync fd
+        let write_all fd buf len =
+          let rec go pos = if pos < len then go (pos + Unix.write fd buf pos (len - pos)) in
+          go 0
         in
-        write data_fd data;
-        (* Drop a partial word left by an interrupted append. *)
+        (* Drop a partial word left by an interrupted append before streaming new ends. *)
         ignore (Unix.lseek ends_fd (8 * t.persisted) Unix.SEEK_SET : int);
         Unix.ftruncate ends_fd (8 * t.persisted);
-        write ends_fd ends);
+        let chunk_bytes = 4 * 1024 * 1024 in
+        let data_buf = ref (Bytes.create chunk_bytes) in
+        let data_len = ref 0 in
+        let ends_buf = Bytes.create chunk_bytes in
+        let ends_len = ref 0 in
+        let flush_data () =
+          if !data_len > 0 then begin
+            write_all data_fd !data_buf !data_len;
+            data_len := 0
+          end
+        in
+        let flush_ends () =
+          if !ends_len > 0 then begin
+            flush_data ();
+            write_all ends_fd ends_buf !ends_len;
+            ends_len := 0
+          end
+        in
+        let offset = ref (Unix.fstat data_fd).st_size in
+        for code = t.persisted to n - 1 do
+          let slen = Dict.byte_length t.dict code in
+          if !data_len + slen > Bytes.length !data_buf then begin
+            flush_data ();
+            if slen > Bytes.length !data_buf then data_buf := Bytes.create slen
+          end;
+          Dict.blit_bytes t.dict code !data_buf !data_len;
+          data_len := !data_len + slen;
+          offset := !offset + slen;
+          if !ends_len + 8 > chunk_bytes then flush_ends ();
+          Bytes.set_int64_le ends_buf !ends_len (Int64.of_int !offset);
+          ends_len := !ends_len + 8
+        done;
+        flush_data ();
+        Unix.fsync data_fd;
+        flush_ends ();
+        Unix.fsync ends_fd);
     t.persisted <- n
   end

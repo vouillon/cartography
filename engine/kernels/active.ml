@@ -89,3 +89,8 @@ let key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~o
   | Rust ->
       Rust.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~out
         ~dst
+
+let dict_build_index ~data ~ends ~n ~slots =
+  match !impl with
+  | Ocaml -> Reference.dict_build_index ~data ~ends ~n ~slots
+  | Rust -> Rust.dict_build_index ~data ~ends ~n ~slots

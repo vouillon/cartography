@@ -5,16 +5,31 @@ type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t
 (* See [index] below. *)
 type index = { mutable slots : Engine_buffer.int32s; mutable count : int }
 
+(* Off-heap storage for strings added after the base: immutable-on-swap pair so concurrent
+   lock-free readers ([get], [compare], [byte_length], [blit_bytes]) always observe a
+   consistent [(tdata, tends)] pair for any code already handed out. *)
+type tail_buf = { tdata : chars; tends : Engine_buffer.int64s }
+
+(* Small transient dictionaries (e.g. per-block/per-batch dicts with <= 4096 strings) keep
+   their tail in a tiny OCaml string array to avoid per-batch Bigarray and 512 KB cache
+   allocations. Persistent dictionaries and any dictionary growing past [small_limit]
+   promote their tail to off-heap Bigarrays so Planet-scale dictionaries (~200M strings)
+   hold zero strings in the OCaml heap. *)
+let small_limit = 4096
+
 type t = {
   data : chars;  (** Base strings, concatenated. *)
   ends : Engine_buffer.int64s;  (** End offset of each base string. *)
   base : int;
-  mutable tail : string array;  (** Strings added after the base. *)
-  mutable tail_size : int;
+  mutable small_tail : string array;  (** Non-empty while in small-transient mode. *)
+  mutable tail_buf : tail_buf;  (** Off-heap strings added after the base. *)
+  mutable tail_bytes : int;  (** Bytes used in [tail_buf.tdata]. *)
+  mutable tail_size : int;  (** Number of strings in tail (either small or off-heap). *)
+  mutable offheap_tail : bool;
   mutable index : index option;
   lock : Mutex.t;  (** For [index], [find] and [add]: queries run on several domains. *)
   mutable cache : (int * string) array;
-      (** Base strings read recently, direct-mapped by code (allocated on first use):
+      (** Off-heap strings read recently, direct-mapped by code (allocated on first use):
           reading the same string again does not copy it again. Each slot holds an
           immutable pair, so that domains racing on a slot see a consistent one. *)
   mutable persistent : bool;
@@ -25,13 +40,19 @@ let no_entry = (-1, "")
 
 let empty_chars = A.create Bigarray.char Bigarray.c_layout 0
 
+let empty_tail_buf () =
+  { tdata = empty_chars; tends = Engine_buffer.create Engine_buffer.int64 0 }
+
 let create () =
   {
     data = empty_chars;
     ends = Engine_buffer.create Engine_buffer.int64 0;
     base = 0;
-    tail = Array.make 16 "";
+    small_tail = Array.make 16 "";
+    tail_buf = empty_tail_buf ();
+    tail_bytes = 0;
     tail_size = 0;
+    offheap_tail = false;
     index = None;
     lock = Mutex.create ();
     cache = [||];
@@ -51,8 +72,11 @@ let of_buffers ~data ~ends =
     data;
     ends;
     base = n;
-    tail = Array.make 16 "";
+    small_tail = [||];
+    tail_buf = empty_tail_buf ();
+    tail_bytes = 0;
     tail_size = 0;
+    offheap_tail = true;
     index = None;
     lock = Mutex.create ();
     cache = [||];
@@ -61,33 +85,67 @@ let of_buffers ~data ~ends =
 
 let size d = d.base + d.tail_size
 let base_size d = d.base
-let start d i = if i = 0 then 0 else Int64.to_int (A.unsafe_get d.ends (i - 1))
-let stop d i = Int64.to_int (A.unsafe_get d.ends i)
+
+let start_in ends i = if i = 0 then 0 else Int64.to_int (A.unsafe_get ends (i - 1))
+let stop_in ends i = Int64.to_int (A.unsafe_get ends i)
+
+let byte_length d code =
+  if code < 0 || code >= size d then invalid_arg "Dict.byte_length";
+  if code < d.base then stop_in d.ends code - start_in d.ends code
+  else
+    let j = code - d.base in
+    if d.offheap_tail then
+      let tb = d.tail_buf in
+      stop_in tb.tends j - start_in tb.tends j
+    else String.length (Array.unsafe_get d.small_tail j)
+
+let blit_bytes d code dst dst_pos =
+  if code < 0 || code >= size d then invalid_arg "Dict.blit_bytes";
+  if code < d.base then begin
+    let o = start_in d.ends code in
+    let n = stop_in d.ends code - o in
+    for k = 0 to n - 1 do
+      Bytes.unsafe_set dst (dst_pos + k) (A.unsafe_get d.data (o + k))
+    done
+  end
+  else
+    let j = code - d.base in
+    if d.offheap_tail then begin
+      let tb = d.tail_buf in
+      let o = start_in tb.tends j in
+      let n = stop_in tb.tends j - o in
+      for k = 0 to n - 1 do
+        Bytes.unsafe_set dst (dst_pos + k) (A.unsafe_get tb.tdata (o + k))
+      done
+    end
+    else
+      let s = Array.unsafe_get d.small_tail j in
+      Bytes.blit_string s 0 dst dst_pos (String.length s)
+
+let get_offheap d code buf s len =
+  if Array.length d.cache = 0 then d.cache <- Array.make cache_size no_entry;
+  let slot = code land (cache_size - 1) in
+  match Array.unsafe_get d.cache slot with
+  | c, str when c = code -> str
+  | _ ->
+      let str = String.init len (fun k -> A.unsafe_get buf (s + k)) in
+      Array.unsafe_set d.cache slot (code, str);
+      str
 
 let get d code =
   if code < 0 || code >= size d then invalid_arg "Dict.get";
-  if code >= d.base then d.tail.(code - d.base)
-  else begin
-    if Array.length d.cache = 0 then d.cache <- Array.make cache_size no_entry;
-    let slot = code land (cache_size - 1) in
-    match Array.unsafe_get d.cache slot with
-    | c, str when c = code -> str
-    | _ ->
-        let s = start d code in
-        let str = String.init (stop d code - s) (fun k -> A.unsafe_get d.data (s + k)) in
-        Array.unsafe_set d.cache slot (code, str);
-        str
-  end
+  if code < d.base then
+    let s = start_in d.ends code in
+    get_offheap d code d.data s (stop_in d.ends code - s)
+  else
+    let j = code - d.base in
+    if d.offheap_tail then
+      let tb = d.tail_buf in
+      let s = start_in tb.tends j in
+      get_offheap d code tb.tdata s (stop_in tb.tends j - s)
+    else Array.unsafe_get d.small_tail j
 
-(* ---- The index: string to code, for [find] and [add] ----
-
-   Open addressing with linear probing, in an off-heap array of codes (-1: empty slot),
-   hashing the bytes of a string where they are (base strings in [data], read in place).
-   A [Hashtbl] of OCaml strings took about 80 bytes per string in the OCaml heap, all of
-   it live for as long as the dictionary: a database's (France: 8.9 million strings) is
-   built by any stage writing a string column, and the major GC then marked about 1 GB
-   more on every cycle (2.5 GB of heap, a quarter of the CPU time in marking). Here it is
-   4 to 8 bytes per string, which the GC does not scan. *)
+(* ---- The index: string to code, for [find] and [add] ---- *)
 
 let empty_slot = -1l
 
@@ -99,7 +157,7 @@ let hash_string s =
   done;
   !h land max_int
 
-let hash_base (data : chars) o n =
+let hash_chars (data : chars) o n =
   let h = ref 0x4bf29ce484222325 in
   for k = 0 to n - 1 do
     h := (!h lxor Char.code (A.unsafe_get data (o + k))) * 0x100000001b3
@@ -107,32 +165,64 @@ let hash_base (data : chars) o n =
   !h land max_int
 
 let hash_code d code =
-  if code >= d.base then hash_string d.tail.(code - d.base)
+  if code < d.base then
+    let o = start_in d.ends code in
+    hash_chars d.data o (stop_in d.ends code - o)
   else
-    let o = start d code in
-    hash_base d.data o (stop d code - o)
+    let j = code - d.base in
+    if d.offheap_tail then
+      let tb = d.tail_buf in
+      let o = start_in tb.tends j in
+      hash_chars tb.tdata o (stop_in tb.tends j - o)
+    else hash_string (Array.unsafe_get d.small_tail j)
 
 (* String [code] of [d] equals [s]. *)
 let equal_code d code s =
-  if code >= d.base then String.equal d.tail.(code - d.base) s
+  if code >= d.base && not d.offheap_tail then String.equal (Array.unsafe_get d.small_tail (code - d.base)) s
   else
-    let o = start d code in
-    let n = String.length s in
-    stop d code - o = n
+    let buf, o, len =
+      if code < d.base then
+        let o = start_in d.ends code in
+        (d.data, o, stop_in d.ends code - o)
+      else
+        let tb = d.tail_buf in
+        let j = code - d.base in
+        let o = start_in tb.tends j in
+        (tb.tdata, o, stop_in tb.tends j - o)
+    in
+    len = String.length s
     &&
-    let rec go k = k = n || (A.unsafe_get d.data (o + k) = String.unsafe_get s k && go (k + 1)) in
+    let rec go k = k = len || (A.unsafe_get buf (o + k) = String.unsafe_get s k && go (k + 1)) in
     go 0
 
-(* Strings [a] and [b] of [d] (base strings: no copy) are equal. *)
+(* Strings [a] and [b] of [d] (read in place: no copy) are equal. *)
 let equal_codes d a b =
-  if b >= d.base then equal_code d a d.tail.(b - d.base)
-  else if a >= d.base then equal_code d b d.tail.(a - d.base)
+  if b >= d.base && not d.offheap_tail then equal_code d a (Array.unsafe_get d.small_tail (b - d.base))
+  else if a >= d.base && not d.offheap_tail then equal_code d b (Array.unsafe_get d.small_tail (a - d.base))
   else
-    let oa = start d a and ob = start d b in
-    let n = stop d a - oa in
-    stop d b - ob = n
+    let ba, oa, na =
+      if a < d.base then
+        let o = start_in d.ends a in
+        (d.data, o, stop_in d.ends a - o)
+      else
+        let tb = d.tail_buf in
+        let j = a - d.base in
+        let o = start_in tb.tends j in
+        (tb.tdata, o, stop_in tb.tends j - o)
+    in
+    let bb, ob, nb =
+      if b < d.base then
+        let o = start_in d.ends b in
+        (d.data, o, stop_in d.ends b - o)
+      else
+        let tb = d.tail_buf in
+        let j = b - d.base in
+        let o = start_in tb.tends j in
+        (tb.tdata, o, stop_in tb.tends j - o)
+    in
+    na = nb
     &&
-    let rec go k = k = n || (A.unsafe_get d.data (oa + k) = A.unsafe_get d.data (ob + k) && go (k + 1)) in
+    let rec go k = k = na || (A.unsafe_get ba (oa + k) = A.unsafe_get bb (ob + k) && go (k + 1)) in
     go 0
 
 (* The index has at least twice as many slots as codes. *)
@@ -142,11 +232,6 @@ let capacity_for n =
     c := 2 * !c
   done;
   !c
-
-let new_slots n =
-  let slots = Engine_buffer.create Engine_buffer.int32 (capacity_for n) in
-  A.fill slots empty_slot;
-  slots
 
 (* The slot of [s] (hash [h]): where its code is, or the empty slot where it goes. *)
 let probe d slots h s =
@@ -160,7 +245,10 @@ let probe d slots h s =
 (* Puts [code] in a free slot (it is not in the index). *)
 let insert_new slots h code =
   let mask = A.dim slots - 1 in
-  let rec go i = if A.unsafe_get slots i = empty_slot then A.unsafe_set slots i (Int32.of_int code) else go ((i + 1) land mask) in
+  let rec go i =
+    if A.unsafe_get slots i = empty_slot then A.unsafe_set slots i (Int32.of_int code)
+    else go ((i + 1) land mask)
+  in
   go (h land mask)
 
 let index d =
@@ -168,11 +256,15 @@ let index d =
   | Some ix -> ix
   | None ->
       let n = size d in
-      let slots = new_slots n in
-      for code = 0 to n - 1 do
+      let slots = Engine_buffer.create Engine_buffer.int32 (capacity_for n) in
+      let dup =
+        Engine_kernels.Active.dict_build_index ~data:d.data ~ends:d.ends ~n:d.base ~slots
+      in
+      if dup >= 0 then
+        invalid_arg (Printf.sprintf "Dict: string %S appears twice in the dictionary" (get d dup));
+      let mask = A.dim slots - 1 in
+      for code = d.base to n - 1 do
         let h = hash_code d code in
-        let mask = A.dim slots - 1 in
-        (* As [insert_new], checking that the string is not there yet. *)
         let rec go i =
           let c = A.unsafe_get slots i in
           if c = empty_slot then A.unsafe_set slots i (Int32.of_int code)
@@ -193,25 +285,113 @@ let find_code d ix s =
 
 let find d s = Mutex.protect d.lock (fun () -> find_code d (index d) s)
 
+let promote_to_offheap d =
+  if not d.offheap_tail then begin
+    let n = d.tail_size in
+    let total = ref 0 in
+    for i = 0 to n - 1 do
+      total := !total + String.length (Array.unsafe_get d.small_tail i)
+    done;
+    let ecap = max 16 (2 * n) in
+    let dcap = max 256 (2 * !total) in
+    let tends = Engine_buffer.create Engine_buffer.int64 ecap in
+    let tdata = A.create Bigarray.char Bigarray.c_layout dcap in
+    let pos = ref 0 in
+    for i = 0 to n - 1 do
+      let s = Array.unsafe_get d.small_tail i in
+      let slen = String.length s in
+      let o = !pos in
+      for k = 0 to slen - 1 do
+        A.unsafe_set tdata (o + k) (String.unsafe_get s k)
+      done;
+      pos := o + slen;
+      A.unsafe_set tends i (Int64.of_int !pos)
+    done;
+    d.tail_buf <- { tdata; tends };
+    d.tail_bytes <- !pos;
+    d.offheap_tail <- true;
+    d.small_tail <- [||]
+  end
+
+let append_offheap d s =
+  let slen = String.length s in
+  let tb = d.tail_buf in
+  let cur_ends = A.dim tb.tends and cur_data = A.dim tb.tdata in
+  let need_ends = d.tail_size + 1 and need_data = d.tail_bytes + slen in
+  let tb =
+    if need_ends > cur_ends || need_data > cur_data then begin
+      let tends =
+        if need_ends > cur_ends then begin
+          let cap = max need_ends (max 16 (2 * cur_ends)) in
+          let e = Engine_buffer.create Engine_buffer.int64 cap in
+          if d.tail_size > 0 then A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
+          e
+        end
+        else tb.tends
+      in
+      let tdata =
+        if need_data > cur_data then begin
+          let cap = max need_data (max 256 (2 * cur_data)) in
+          let b = A.create Bigarray.char Bigarray.c_layout cap in
+          if d.tail_bytes > 0 then A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
+          b
+        end
+        else tb.tdata
+      in
+      let tb' = { tdata; tends } in
+      d.tail_buf <- tb';
+      tb'
+    end
+    else tb
+  in
+  let o = d.tail_bytes in
+  for k = 0 to slen - 1 do
+    A.unsafe_set tb.tdata (o + k) (String.unsafe_get s k)
+  done;
+  let new_bytes = o + slen in
+  A.unsafe_set tb.tends d.tail_size (Int64.of_int new_bytes);
+  d.tail_bytes <- new_bytes;
+  d.tail_size <- d.tail_size + 1
+
+let append_tail d s =
+  if (not d.offheap_tail) && (d.persistent || d.tail_size >= small_limit) then promote_to_offheap d;
+  if d.offheap_tail then append_offheap d s
+  else begin
+    if d.tail_size = Array.length d.small_tail then begin
+      let tail = Array.make (2 * d.tail_size) "" in
+      Array.blit d.small_tail 0 tail 0 d.tail_size;
+      d.small_tail <- tail
+    end;
+    Array.unsafe_set d.small_tail d.tail_size s;
+    d.tail_size <- d.tail_size + 1
+  end
+
 let add_unlocked d ix s =
   match find_code d ix s with
   | Some code -> code
   | None ->
-      if d.tail_size = Array.length d.tail then begin
-        let tail = Array.make (2 * d.tail_size) "" in
-        Array.blit d.tail 0 tail 0 d.tail_size;
-        d.tail <- tail
-      end;
       let code = size d in
       if code > Int32.to_int Int32.max_int then failwith "Dict.add: too many strings";
-      d.tail.(d.tail_size) <- s;
-      d.tail_size <- d.tail_size + 1;
+      append_tail d s;
       if 2 * (ix.count + 1) > A.dim ix.slots then begin
         (* Rehashed into twice the slots. *)
-        let slots = new_slots (2 * (ix.count + 1)) in
-        for c = 0 to code - 1 do
-          insert_new slots (hash_code d c) c
-        done;
+        let slots = Engine_buffer.create Engine_buffer.int32 (capacity_for (2 * (ix.count + 1))) in
+        if d.base = 0 && d.offheap_tail then begin
+          let tb = d.tail_buf in
+          ignore (Engine_kernels.Active.dict_build_index ~data:tb.tdata ~ends:tb.tends ~n:code ~slots : int)
+        end
+        else if d.base > 0 then begin
+          ignore (Engine_kernels.Active.dict_build_index ~data:d.data ~ends:d.ends ~n:d.base ~slots : int);
+          for c = d.base to code - 1 do
+            insert_new slots (hash_code d c) c
+          done
+        end
+        else begin
+          A.fill slots empty_slot;
+          for c = 0 to code - 1 do
+            insert_new slots (hash_code d c) c
+          done
+        end;
         ix.slots <- slots
       end;
       insert_new ix.slots (hash_string s) code;
@@ -277,8 +457,7 @@ let remap_codes ~dst ~src ~src_codes ~pos ~dst_codes ~dpos ~len ?validity () =
               A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get src sc)))
           done
 
-(* Byte [k] of a string: base strings are read in place without allocating closures. *)
-let compare_base_str (data : chars) o n1 s =
+let compare_chars_str (data : chars) o n1 s =
   let n2 = String.length s in
   let n = min n1 n2 in
   let rec go k =
@@ -291,25 +470,69 @@ let compare_base_str (data : chars) o n1 s =
 
 let compare d1 c1 d2 c2 =
   if c1 < 0 || c1 >= size d1 || c2 < 0 || c2 >= size d2 then invalid_arg "Dict.compare";
-  match (c1 >= d1.base, c2 >= d2.base) with
-  | true, true -> String.compare d1.tail.(c1 - d1.base) d2.tail.(c2 - d2.base)
+  let s1 = c1 >= d1.base && not d1.offheap_tail in
+  let s2 = c2 >= d2.base && not d2.offheap_tail in
+  match (s1, s2) with
+  | true, true ->
+      String.compare (Array.unsafe_get d1.small_tail (c1 - d1.base))
+        (Array.unsafe_get d2.small_tail (c2 - d2.base))
+  | false, true ->
+      let b1, o1, n1 =
+        if c1 < d1.base then
+          let o = start_in d1.ends c1 in
+          (d1.data, o, stop_in d1.ends c1 - o)
+        else
+          let tb = d1.tail_buf in
+          let j = c1 - d1.base in
+          let o = start_in tb.tends j in
+          (tb.tdata, o, stop_in tb.tends j - o)
+      in
+      compare_chars_str b1 o1 n1 (Array.unsafe_get d2.small_tail (c2 - d2.base))
+  | true, false ->
+      let b2, o2, n2 =
+        if c2 < d2.base then
+          let o = start_in d2.ends c2 in
+          (d2.data, o, stop_in d2.ends c2 - o)
+        else
+          let tb = d2.tail_buf in
+          let j = c2 - d2.base in
+          let o = start_in tb.tends j in
+          (tb.tdata, o, stop_in tb.tends j - o)
+      in
+      -(compare_chars_str b2 o2 n2 (Array.unsafe_get d1.small_tail (c1 - d1.base)))
   | false, false ->
-      let o1 = start d1 c1 and o2 = start d2 c2 in
-      let n1 = stop d1 c1 - o1 and n2 = stop d2 c2 - o2 in
+      let b1, o1, n1 =
+        if c1 < d1.base then
+          let o = start_in d1.ends c1 in
+          (d1.data, o, stop_in d1.ends c1 - o)
+        else
+          let tb = d1.tail_buf in
+          let j = c1 - d1.base in
+          let o = start_in tb.tends j in
+          (tb.tdata, o, stop_in tb.tends j - o)
+      in
+      let b2, o2, n2 =
+        if c2 < d2.base then
+          let o = start_in d2.ends c2 in
+          (d2.data, o, stop_in d2.ends c2 - o)
+        else
+          let tb = d2.tail_buf in
+          let j = c2 - d2.base in
+          let o = start_in tb.tends j in
+          (tb.tdata, o, stop_in tb.tends j - o)
+      in
       let n = min n1 n2 in
       let rec go k =
         if k = n then Int.compare n1 n2
         else
-          let a = A.unsafe_get d1.data (o1 + k) and b = A.unsafe_get d2.data (o2 + k) in
+          let a = A.unsafe_get b1 (o1 + k) and b = A.unsafe_get b2 (o2 + k) in
           if a = b then go (k + 1) else Char.compare a b
       in
       go 0
-  | false, true ->
-      let o1 = start d1 c1 in
-      compare_base_str d1.data o1 (stop d1 c1 - o1) d2.tail.(c2 - d2.base)
-  | true, false ->
-      let o2 = start d2 c2 in
-      -(compare_base_str d2.data o2 (stop d2 c2 - o2) d1.tail.(c1 - d1.base))
 
-let set_persistent d = d.persistent <- true
+let set_persistent d =
+  Mutex.protect d.lock (fun () ->
+      d.persistent <- true;
+      promote_to_offheap d)
+
 let persistent d = d.persistent

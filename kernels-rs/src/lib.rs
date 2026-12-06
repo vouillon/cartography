@@ -652,3 +652,59 @@ pub unsafe extern "C" fn osmk_key_index_probe(
         }
     }
 }
+
+/// Build an open-addressed hash table of dictionary base strings (`data`, `ends[0..n]`)
+/// into `slots[0..slots_len]` (power-of-two length, initialized to `-1` by this kernel).
+/// Uses the exact 62-bit FNV-1a hash of `engine/core/dict.ml`.
+/// Returns `-1` on success, or the duplicate `code` (`>= 0`) if a string appears twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_dict_build_index(
+    data: *const u8,
+    ends: *const i64,
+    n: usize,
+    slots: *mut i32,
+    slots_len: usize,
+) -> i64 {
+    if slots_len == 0 {
+        return -1;
+    }
+    let slots = unsafe { std::slice::from_raw_parts_mut(slots, slots_len) };
+    slots.fill(-1);
+    if n == 0 {
+        return -1;
+    }
+    let ends = unsafe { std::slice::from_raw_parts(ends, n) };
+    let total_bytes = ends[n - 1] as usize;
+    let data = if total_bytes == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, total_bytes) }
+    };
+    let mask = slots_len - 1;
+    let mut prev_end = 0usize;
+    for code in 0..n {
+        let end = ends[code] as usize;
+        let s = &data[prev_end..end];
+        prev_end = end;
+        let mut h: u64 = 0x4bf2_9ce4_8422_2325;
+        for &b in s {
+            h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut i = ((h & 0x3fff_ffff_ffff_ffff) as usize) & mask;
+        loop {
+            let c = unsafe { *slots.get_unchecked(i) };
+            if c < 0 {
+                unsafe { *slots.get_unchecked_mut(i) = code as i32 };
+                break;
+            }
+            let cu = c as usize;
+            let co = if cu == 0 { 0 } else { ends[cu - 1] as usize };
+            let ce = ends[cu] as usize;
+            if &data[co..ce] == s {
+                return code as i64;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    -1
+}

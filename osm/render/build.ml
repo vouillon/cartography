@@ -106,25 +106,49 @@ let select_i32 (a : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Arra
    reach far beyond the extract are left out: the Rhine and its banks run from
    Liechtenstein to Lake Constance, the maritime boundary of Monaco would make its
    extent twenty times too large. *)
+(* Exact order-statistic selection in bounded memory: buffers up to [in_mem_limit]
+   rows in memory (1 pass on regional extracts like IdF), and transparently switches to
+   an exact 2-pass 16-bit radix histogram (~1 MB RAM) for France/Planet-scale datasets. *)
 let extent t =
   let module A = Bigarray.Array1 in
+  let in_mem_limit = 4_000_000 in
+  let bucket_of v = (v + 0x8000_0000) lsr 16 in
   let cap = ref 1024 in
   let lons = ref (A.create Bigarray.int32 Bigarray.c_layout !cap) in
   let lats = ref (A.create Bigarray.int32 Bigarray.c_layout !cap) in
   let n = ref 0 in
+  let hist_mode = ref false in
+  let lon_hist = ref [||] and lat_hist = ref [||] in
+  let switch_to_hist () =
+    let lh = Array.make 65536 0 and th = Array.make 65536 0 in
+    let xs = !lons and ys = !lats in
+    for i = 0 to !n - 1 do
+      let bx = bucket_of (Int32.to_int (A.unsafe_get xs i)) in
+      let by = bucket_of (Int32.to_int (A.unsafe_get ys i)) in
+      Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
+      Array.unsafe_set th by (Array.unsafe_get th by + 1)
+    done;
+    lon_hist := lh;
+    lat_hist := th;
+    lons := A.create Bigarray.int32 Bigarray.c_layout 0;
+    lats := A.create Bigarray.int32 Bigarray.c_layout 0;
+    cap := 0;
+    hist_mode := true
+  in
   let ensure needed =
     if needed > !cap then begin
-      let c = ref !cap in
+      let c = ref (max 1024 !cap) in
       while !c < needed do
         c := 2 * !c
       done;
-      let nl = A.create Bigarray.int32 Bigarray.c_layout !c in
-      let nt = A.create Bigarray.int32 Bigarray.c_layout !c in
+      let c = min !c in_mem_limit in
+      let nl = A.create Bigarray.int32 Bigarray.c_layout c in
+      let nt = A.create Bigarray.int32 Bigarray.c_layout c in
       A.blit (A.sub !lons 0 !n) (A.sub nl 0 !n);
       A.blit (A.sub !lats 0 !n) (A.sub nt 0 !n);
       lons := nl;
       lats := nt;
-      cap := !c
+      cap := c
     end
   in
   let lon_col = col ~ty:Type.int "lon" and lat_col = col ~ty:Type.int "lat" in
@@ -132,24 +156,96 @@ let extent t =
   |> Q.iter_batches (fun b ->
          let len = Batch.length b in
          if len > 0 then begin
-           ensure (!n + len);
            let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
-           let xs = !lons and ys = !lats and base = !n in
-           for i = 0 to len - 1 do
-             A.unsafe_set xs (base + i) (Int32.of_int (Slice.get lc i));
-             A.unsafe_set ys (base + i) (Int32.of_int (Slice.get tc i))
-           done;
-           n := base + len
+           if (not !hist_mode) && !n + len > in_mem_limit then switch_to_hist ();
+           if !hist_mode then begin
+             let lh = !lon_hist and th = !lat_hist in
+             for i = 0 to len - 1 do
+               let bx = bucket_of (Slice.get lc i) and by = bucket_of (Slice.get tc i) in
+               Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
+               Array.unsafe_set th by (Array.unsafe_get th by + 1)
+             done;
+             n := !n + len
+           end
+           else begin
+             ensure (!n + len);
+             let xs = !lons and ys = !lats and base = !n in
+             for i = 0 to len - 1 do
+               A.unsafe_set xs (base + i) (Int32.of_int (Slice.get lc i));
+               A.unsafe_set ys (base + i) (Int32.of_int (Slice.get tc i))
+             done;
+             n := base + len
+           end
          end);
   let n = !n in
   if n = 0 then None
   else
     let lo_rank = n / 1000 and hi_rank = n - 1 - (n / 1000) in
-    let min_lon = select_i32 !lons n lo_rank in
-    let max_lon = if hi_rank = lo_rank then min_lon else select_i32 !lons n hi_rank in
-    let min_lat = select_i32 !lats n lo_rank in
-    let max_lat = if hi_rank = lo_rank then min_lat else select_i32 !lats n hi_rank in
-    Some (min_lon, min_lat, max_lon, max_lat)
+    if not !hist_mode then
+      let min_lon = select_i32 !lons n lo_rank in
+      let max_lon = if hi_rank = lo_rank then min_lon else select_i32 !lons n hi_rank in
+      let min_lat = select_i32 !lats n lo_rank in
+      let max_lat = if hi_rank = lo_rank then min_lat else select_i32 !lats n hi_rank in
+      Some (min_lon, min_lat, max_lon, max_lat)
+    else begin
+      let find_bucket hist rank =
+        let rec go b acc =
+          let c = Array.unsafe_get hist b in
+          if acc + c > rank then (b, rank - acc, c) else go (b + 1) (acc + c)
+        in
+        go 0 0
+      in
+      let b_x0, r_x0, c_x0 = find_bucket !lon_hist lo_rank in
+      let b_x1, r_x1, c_x1 = find_bucket !lon_hist hi_rank in
+      let b_y0, r_y0, c_y0 = find_bucket !lat_hist lo_rank in
+      let b_y1, r_y1, c_y1 = find_bucket !lat_hist hi_rank in
+      let x0_buf = A.create Bigarray.int32 Bigarray.c_layout c_x0 in
+      let x1_buf = if b_x1 = b_x0 then x0_buf else A.create Bigarray.int32 Bigarray.c_layout c_x1 in
+      let y0_buf = A.create Bigarray.int32 Bigarray.c_layout c_y0 in
+      let y1_buf = if b_y1 = b_y0 then y0_buf else A.create Bigarray.int32 Bigarray.c_layout c_y1 in
+      let ix0 = ref 0 and ix1 = ref 0 and iy0 = ref 0 and iy1 = ref 0 in
+      centres t
+      |> Q.iter_batches (fun b ->
+             let len = Batch.length b in
+             if len > 0 then begin
+               let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
+               for i = 0 to len - 1 do
+                 let x = Slice.get lc i in
+                 let bx = bucket_of x in
+                 if bx = b_x0 then begin
+                   A.unsafe_set x0_buf !ix0 (Int32.of_int x);
+                   incr ix0
+                 end
+                 else if bx = b_x1 then begin
+                   A.unsafe_set x1_buf !ix1 (Int32.of_int x);
+                   incr ix1
+                 end;
+                 let y = Slice.get tc i in
+                 let by = bucket_of y in
+                 if by = b_y0 then begin
+                   A.unsafe_set y0_buf !iy0 (Int32.of_int y);
+                   incr iy0
+                 end
+                 else if by = b_y1 then begin
+                   A.unsafe_set y1_buf !iy1 (Int32.of_int y);
+                   incr iy1
+                 end
+               done
+             end);
+      let min_lon = select_i32 x0_buf !ix0 r_x0 in
+      let max_lon =
+        if hi_rank = lo_rank then min_lon
+        else if b_x1 = b_x0 then select_i32 x0_buf !ix0 r_x1
+        else select_i32 x1_buf !ix1 r_x1
+      in
+      let min_lat = select_i32 y0_buf !iy0 r_y0 in
+      let max_lat =
+        if hi_rank = lo_rank then min_lat
+        else if b_y1 = b_y0 then select_i32 y0_buf !iy0 r_y1
+        else select_i32 y1_buf !iy1 r_y1
+      in
+      Some (min_lon, min_lat, max_lon, max_lat)
+    end
 
 let deg x = float x *. 1e-7
 

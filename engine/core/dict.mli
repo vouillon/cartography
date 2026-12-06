@@ -46,6 +46,13 @@ val find : t -> string -> int option
 val get : t -> int -> string
 (** @raise Invalid_argument if the code is not in the dictionary. *)
 
+val byte_length : t -> int -> int
+(** Byte length of string [code], without allocating a string. *)
+
+val blit_bytes : t -> int -> bytes -> int -> unit
+(** Copy the bytes of string [code] into [dst] starting at [dst_pos], without allocating
+    an intermediate OCaml string. *)
+
 val compare : t -> int -> t -> int -> int
 (** [compare d1 c1 d2 c2] compares string [c1] of [d1] with string [c2] of [d2], in byte
     order (as [String.compare]), without copying the strings. *)

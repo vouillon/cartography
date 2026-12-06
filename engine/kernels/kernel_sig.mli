@@ -103,4 +103,11 @@ module type S = sig
     out:Engine_buffer.int32s ->
     dst:int ->
     unit
+
+  val dict_build_index :
+    data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    ends:Engine_buffer.int64s ->
+    n:int ->
+    slots:Engine_buffer.int32s ->
+    int
 end

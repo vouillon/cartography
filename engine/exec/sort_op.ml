@@ -192,8 +192,10 @@ let merge_runs ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merge.run a
   | _ -> serial ()
 
 let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
-  (* [bytes]: reserved for the buffer and its sort; [data]: the buffer's own. *)
-  let chunks = ref [] and bytes = ref 0 and data = ref 0 in
+  (* [bytes]: reserved for the buffer and its sort; [data]: the buffer's own;
+     [buf_rows]: rows buffered in the current run (capped below 2^31 for 32-bit radix idx). *)
+  let chunks = ref [] and bytes = ref 0 and data = ref 0 and buf_rows = ref 0 in
+  let max_run_rows = 1_000_000_000 in
   let per_row = sort_bytes_per_row keys in
   (* Runs being written (in order), and runs written (in reverse order). *)
   let pending = Queue.create () and written = ref [] in
@@ -204,6 +206,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     Scratch.release scratch !bytes;
     bytes := 0;
     data := 0;
+    buf_rows := 0;
     chunks := []
   in
   let await_oldest () = written := Engine_pool.Pool.await (Queue.pop pending) :: !written in
@@ -213,9 +216,10 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   let write_run () =
     let cs = buffered () and reserved = !bytes in
     run_bytes := !run_bytes + !data;
-    run_rows := !run_rows + Array.fold_left (fun n c -> n + Store.columns_length c) 0 cs;
+    run_rows := !run_rows + !buf_rows;
     bytes := 0;
     data := 0;
+    buf_rows := 0;
     chunks := [];
     let task =
       Engine_pool.Pool.async (fun () ->
@@ -236,9 +240,11 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   in
   let push (b : Batch.t) =
     let cols = (Keys.compact b).columns in
-    if Store.columns_length cols > 0 then begin
+    let nrows = Store.columns_length cols in
+    if nrows > 0 then begin
       let d = Store.columns_bytes cols in
-      let n = d + (per_row * Store.columns_length cols) in
+      let n = d + (per_row * nrows) in
+      if !chunks <> [] && !buf_rows + nrows > max_run_rows then write_run ();
       (* Once spilling has begun, cap individual runs to ~1/3 of the memory budget so
          one run can sort and write in the pool while the next run fills concurrently. *)
       (match Settings.memory () with
@@ -260,7 +266,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       reserve ();
       chunks := cols :: !chunks;
       bytes := !bytes + n;
-      data := !data + d
+      data := !data + d;
+      buf_rows := !buf_rows + nrows
     end
   in
   (* The sorted copies of the parallel path: the buffer's size (its sort temporaries are

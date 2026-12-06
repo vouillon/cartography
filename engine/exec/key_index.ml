@@ -20,6 +20,7 @@ let length t = t.size
 let bytes t = (8 * A.dim t.keys) + (4 * A.dim t.rows) + (4 * A.dim t.dir)
 
 let bytes_per_row = 16
+let max_rows = Int32.to_int Int32.max_int
 
 let build_chunks ?(unique = true) (chunks : int Column.t array) =
   let nchunks = Array.length chunks in
@@ -39,6 +40,10 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
     c_counts.(c) <- cnt;
     out_starts.(c + 1) <- out_starts.(c) + cnt
   done;
+  if row_starts.(nchunks) > max_rows then
+    invalid_arg
+      (Printf.sprintf "Key_index.build_chunks: %d rows exceed 32-bit index limit (%d)"
+         row_starts.(nchunks) max_rows);
   let size = out_starts.(nchunks) in
   let keys = B.create B.int64 size and rows = B.create B.int32 size in
   let c_min = Array.make nchunks max_int in

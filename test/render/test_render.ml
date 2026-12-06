@@ -129,6 +129,9 @@ let test_format () =
   check "Mercator bounds"
     (Float.abs (Mercator.x_of_lon 180. -. edge) < 1e-6
     && Float.abs (Mercator.y_of_lat 85.0511287798 -. edge) < 1e-2
+    && Float.abs (Mercator.y_of_lat 90. -. edge) < 1e-6
+    && Float.abs (Mercator.y_of_lat (-90.) +. edge) < 1e-6
+    && Float.is_finite (Mercator.units_per_metre (-90.))
     && Mercator.x_of_lon 0. = 0. && Float.abs (Mercator.y_of_lat 0.) < 1e-9)
     (Printf.sprintf "%.6f %.6f" (Mercator.x_of_lon 180.) (Mercator.y_of_lat 85.0511287798));
   check "zoom scale" (Float.abs (Mercator.pixels_per_unit ~zoom:0. *. 2. *. Float.pi *. Mercator.radius -. 256.) < 1e-9) ""

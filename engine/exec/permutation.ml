@@ -213,6 +213,8 @@ let length (columns : Column.any array) =
     let (Column.Any c) = columns.(0) in
     Column.length c
 
+let max_radix_rows = Int32.to_int Int32.max_int
+
 let sort (columns : Column.any array) keys =
   let n = length columns in
   let fields =
@@ -223,7 +225,7 @@ let sort (columns : Column.any array) keys =
       keys
   in
   if n <= 1 then identity n
-  else if List.exists Option.is_none fields then comparison columns keys n
+  else if n > max_radix_rows || List.exists Option.is_none fields then comparison columns keys n
   else
     let words = pack n (List.map Option.get fields) in
     if words_sorted n words then identity n else radix n words

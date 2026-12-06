@@ -602,6 +602,34 @@ Measured on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, **1
 | **`assemble` (160M)** | 650.7 B / 277.3 B *(0.40 GB scratch)* | **643.1 B / 280.3 B** *(0.40 GB scratch)* | **−7.6 B inst** | **−21.8% inst / −32.0% cyc** |
 | **`render-chunks` (4G)** | 825.7 B / 366.7 B *(tier 3 triang. 14.3 s)* | **747.0 B / 342.0 B** *(tier 3 triang. **9.4 s**, chunk wall **14.3 s**)* | **−78.7 B inst (−9.5%) / −24.8 B cyc (−6.8%)** | **−37.9% inst / −41.2% cyc** |
 
+### 12.12 Track 3 — Planet-Scale Readiness
+
+Removed the core engine and rendering Planet-scale blockers from §9.1 while keeping **100% bit-for-bit identical** outputs across all extracts:
+
+1. **Eliminated silent 32-bit row-index overflows at 2.15B rows** (`engine/exec/{key_index.ml{,i},permutation.ml,join_op.ml,sort_op.ml,exec.ml}`):
+   - Added explicit `Key_index.max_rows` (`2^31 - 1`) guard in `Key_index.build_chunks`.
+   - Capped `Join_op.lookup_join_partitioned` partitions to `1_000_000_000` rows per partition and routed any lookup build side `> Key_index.max_rows` through `lookup_partitioned` in `Exec` (even with unlimited `--memory` on 512 GB servers).
+   - Added a `max_radix_rows` fallback in `Permutation.sort` and capped `Sort_op` in-memory runs to `1_000_000_000` rows so multi-billion-row sorts spill into fast 32-bit radix runs and merge via loser tree.
+2. **Off-heap `Dict` tail, 4 MB streaming `Dict_file.persist`, and Rust `osmk_dict_build_index`** (`engine/core/{dict.ml{,i},dune}`, `engine/storage/dict_file.ml`, `kernels-rs/src/lib.rs`, `engine/kernels/*`):
+   - Kept small non-persistent dicts (`<= 4,096` strings) in a lightweight `small_tail` array while promoting persistent DB dicts (`_strings`) and large dicts to lock-free atomic-swap off-heap Bigarrays (`tdata`/`tends`), removing the 15–20 GB OCaml GC heap cliff on Planet (`load` page faults dropped **−43%** on IdF: `107.8K → 62.0K`).
+   - Added `Dict.byte_length`/`Dict.blit_bytes` and rewrote `Dict_file.persist` to stream `data` and `ends` in bounded **4 MB chunks** (with crash-safe `data`-before-`ends` ordering), dropping persist peak RAM from ~11 GB on Planet to **8 MB**.
+   - Added `osmk_dict_build_index` in `kernels-rs` (with `caml_release_runtime_system` above 65K strings) to build the exact 62-bit FNV-1a open-addressed dictionary index in native Rust during DB startup and large rehashes.
+3. **Pole-safe `Mercator` clamping & O(1)-RAM exact `Build.extent`** (`osm/render/format/mercator.ml`, `osm/render/build.ml`, `test/render/test_render.ml`):
+   - Clamped `Mercator.y_of_lat` and `units_per_metre` to the exact Web Mercator square limit `±85.05112877980659°` (100% bit-identical for all non-polar latitudes; prevents `-infinity` overflow on Antarctica).
+   - Upgraded `Build.extent` to buffer up to 4M rows in memory (1 pass on IdF) and transparently switch to an exact 2-pass 16-bit radix histogram (**~1 MB RAM** instead of 6.4 GB on Planet) while returning the 100% exact 0.1th/99.9th percentiles.
+4. **Exact 2-stage spatially partitioned `Line_merge`** (`osm/render/line_merge.ml`):
+   - Partitioned `Line_merge.places` over a 0.5° (~55 km) spatial grid in Pass 1: >99% of chains stay inside one cell and finalize in parallel across all domains with zero-copy Pass-2 passthrough (`pass2_key = cell >= 0`), while only components touching a cell-crossing bridge way defer their raw links (`pass2_key = -1`) for exact global stitching — removing both the Planet 30 GB single-group OOM and France's 1-core `Line_merge` bottleneck with **100% mathematically identical** chains.
+
+Verified on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, **100% byte-identical MD5s** on `idf.chunks`, `idf.map`, `idf.mapidx` and **100% byte-identical `geometry/`** 4G vs. 160M):
+
+| Stage (IdF, 4 domains) | Baseline (`m10-france.md`, wall / CPU) | **After Track 3 (wall / CPU)** | **`perf stat` (inst / cycles / `sys`)** | **Total Speed-Up vs. Baseline** |
+| :-- | --: | --: | --: | --: |
+| **`load` (4G)** | 31.9 s / 81.8 s | **8.95 s / 25.8 s** | **199.5 B / 96.5 B / 0.80 s** *(−43% faults)* | **3.56× wall / 3.17× CPU** |
+| **`assemble` (4G)** | 68.6 s / 173.5 s | **22.30 s / 61.6 s** *(`areas`: 4.13 s / 11.0 s)* | **488.3 B / 223.0 B / 4.15 s** | **3.08× wall / 2.82× CPU** |
+| **`render-chunks` (4G)** | 110–116 s / 255–275 s | **37.19 s / 108.1 s** *(tier 3 chunks: **10.9 s wall**, triang. **6.9 s**; `labels`: **11.3 s**)* | **774.2 B / 349.6 B / 5.38 s** | **3.04× wall / 2.45× CPU** |
+| **`routing-graph` (4G)** | 42.5 s / 73.9 s | **13.84 s / 39.1 s** | **245.6 B / 100.6 B / 1.97 s** | **3.07× wall / 1.89× CPU** |
+| **Total (all 4 @ 4G)** | **253–259 s / 584–604 s** | **82.3 s / 234.5 s** *(under 83 s!)* | — | **3.11× wall (−68%) / 2.53× CPU** |
+
 ---
 
 ## 13. Roadmap for Further Optimizations

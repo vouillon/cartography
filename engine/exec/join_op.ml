@@ -767,13 +767,22 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           sizes.(c) <-
             Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)));
   let target = max 1 (budget / (2 * Engine_pool.Pool.domains ())) in
-  let cuts = ref [ 0 ] and acc = ref 0 in
+  (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
+     high-RAM Planet servers. *)
+  let max_part_rows = 1_000_000_000 in
+  let cuts = ref [ 0 ] and acc = ref 0 and acc_rows = ref 0 in
   for c = 0 to chunks - 1 do
-    if c > 0 && !acc + sizes.(c) > target && firsts.(c) > lasts.(c - 1) then begin
+    if
+      c > 0
+      && (!acc + sizes.(c) > target || !acc_rows + chunk_lens.(c) > max_part_rows)
+      && firsts.(c) > lasts.(c - 1)
+    then begin
       cuts := c :: !cuts;
-      acc := 0
+      acc := 0;
+      acc_rows := 0
     end;
-    acc := !acc + sizes.(c)
+    acc := !acc + sizes.(c);
+    acc_rows := !acc_rows + chunk_lens.(c)
   done;
   let cuts = Array.of_list (List.rev !cuts) in
   let parts = Array.length cuts in

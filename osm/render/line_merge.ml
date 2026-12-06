@@ -372,18 +372,47 @@ let classified ?(directed = true) (t : Build.tables) =
   in
   Q.union [ source (module F.Lines) t.lines; source (module F.Coastlines) t.coastlines ] |> Q.bind Line.def
 
+module Int_tbl = Hashtbl.Make (Int)
+
 module End = struct
   let def = Table.define "line_end"
   let node = Table.int def "node"
   let code = Table.int def "end"
   let dx = Table.float def "dx"
   let dy = Table.float def "dy"
+  let cell = Table.int def "cell"
+  let bridge = Table.bool def "bridge"
 end
 
 module Link = struct
   let def = Table.define "line_link"
   let a = Table.list def Type.int "a"
   let b = Table.list def Type.int "b"
+  let bridge = Table.list def Type.int "bridge"
+  let cell = Table.int def "link_cell"
+end
+
+module Pass1 = struct
+  let def = Table.define "line_pass1"
+  let f_member = Table.list def Type.int "f_member"
+  let f_chain = Table.list def Type.int "f_chain"
+  let f_seq = Table.list def Type.int "f_seq"
+  let f_reversed = Table.list def Type.int "f_reversed"
+  let f_cycle = Table.list def Type.int "f_cycle"
+  let d_a = Table.list def Type.int "d_a"
+  let d_b = Table.list def Type.int "d_b"
+end
+
+module Pass2_in = struct
+  let def = Table.define "line_pass2_in"
+  let key = Table.int def "pass2_key"
+  let f_member = Table.list def Type.int "p2_member"
+  let f_chain = Table.list def Type.int "p2_chain"
+  let f_seq = Table.list def Type.int "p2_seq"
+  let f_reversed = Table.list def Type.int "p2_reversed"
+  let f_cycle = Table.list def Type.int "p2_cycle"
+  let d_a = Table.list def Type.int "p2_a"
+  let d_b = Table.list def Type.int "p2_b"
 end
 
 module Chain = struct
@@ -403,6 +432,16 @@ module Place = struct
   let reversed = Table.bool def "reversed"
   let cycle = Table.bool def "cycle"
 end
+
+(* 0.5-degree spatial grid (~55 km) for 2-stage exact line chaining: >99% of chains stay
+   within one cell and finalize in parallel across domains; only components touching a
+   cell-crossing bridge way defer their raw links to Pass 2 for global stitching. *)
+let cell_step = 5_000_000
+
+let cell_of x y =
+  let cx = max 0 ((x + 2_000_000_000) / cell_step) in
+  let cy = max 0 ((y + 2_000_000_000) / cell_step) in
+  ((cx lsl 16) lor (cy land 0xffff)) land 0x3fff_ffff
 
 let direction_view xs ys lo hi i step =
   let xi = Slice.Int_list.elem xs i and yi = Slice.Int_list.elem ys i in
@@ -431,80 +470,267 @@ let ends lines =
            let lo = Slice.Int_list.row_start xs row and hi = Slice.Int_list.row_end xs row in
            if hi - lo >= 2 then begin
              let way = Slice.get osm_id_c row in
+             let c0 = cell_of (Slice.Int_list.elem xs lo) (Slice.Int_list.elem ys lo) in
+             let c1 = cell_of (Slice.Int_list.elem xs (hi - 1)) (Slice.Int_list.elem ys (hi - 1)) in
+             let bridge = c0 <> c1 in
              let dx0, dy0 = direction_view xs ys lo hi lo 1 in
              Rows.add out (fun o ->
                  Record.set o End.node (Slice.get first_c row);
                  Record.set o End.code (code way false);
                  Record.set o End.dx dx0;
-                 Record.set o End.dy dy0);
+                 Record.set o End.dy dy0;
+                 Record.set o End.cell c0;
+                 Record.set o End.bridge bridge);
              let dx1, dy1 = direction_view xs ys lo hi (hi - 1) (-1) in
              Rows.add out (fun o ->
                  Record.set o End.node (Slice.get last_c row);
                  Record.set o End.code (code way true);
                  Record.set o End.dx dx1;
-                 Record.set o End.dy dy1)
+                 Record.set o End.dy dy1;
+                 Record.set o End.cell c1;
+                 Record.set o End.bridge bridge)
            end)
 
 let links lines =
   let pair_udf =
-    Agg.udf_record "pair" Link.def [ End.code; End.dx; End.dy; Line.bucket ] (fun g o ->
-        let codes = Group.column g End.code and dx = Group.column g End.dx and dy = Group.column g End.dy in
-        let directed = Group.length g > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+    Agg.udf_record "pair" Link.def [ End.code; End.dx; End.dy; End.cell; End.bridge; Line.bucket ] (fun g o ->
+        let ng = Group.length g in
+        let codes = Group.column g End.code
+        and dx = Group.column g End.dx
+        and dy = Group.column g End.dy
+        and cells = Group.column g End.cell
+        and bridges = Group.column g End.bridge in
+        let directed = ng > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+        let cell0 = if ng > 0 then Slice.get cells 0 else 0 in
+        let cell_mismatch = ref false in
         let ends =
-          Array.init (Group.length g) (fun i ->
+          Array.init ng (fun i ->
+              if Slice.get cells i <> cell0 then cell_mismatch := true;
               let e = Slice.get codes i in
               { way = way_of e; last = is_last e; dx = Slice.get dx i; dy = Slice.get dy i })
         in
-        let pairs = if Array.length ends < 2 then [] else pair ~directed ends in
+        let pairs = if ng < 2 then [] else pair ~directed ends in
         let np = List.length pairs in
-        let aa = Array.make np 0 and bb = Array.make np 0 in
+        let aa = Array.make np 0 and bb = Array.make np 0 and br = Array.make np 0 in
+        let end_is_bridge c =
+          let rec go i =
+            if i = ng then false
+            else if Slice.get codes i = c then Slice.get bridges i
+            else go (i + 1)
+          in
+          go 0
+        in
+        let mismatch = !cell_mismatch in
         List.iteri
           (fun idx (e, f) ->
-            Array.unsafe_set aa idx (code e.way e.last);
-            Array.unsafe_set bb idx (code f.way f.last))
+            let ce = code e.way e.last and cf = code f.way f.last in
+            Array.unsafe_set aa idx ce;
+            Array.unsafe_set bb idx cf;
+            let flags =
+              if mismatch then 3
+              else (if end_is_bridge ce then 1 else 0) lor (if end_is_bridge cf then 2 else 0)
+            in
+            Array.unsafe_set br idx flags)
           pairs;
         Record.set_int_array o Link.a aa;
-        Record.set_int_array o Link.b bb)
+        Record.set_int_array o Link.b bb;
+        Record.set_int_array o Link.bridge br;
+        Record.set o Link.cell cell0)
   in
   ends lines
   |> Q.group_by [ Line.cls; Line.bucket; Line.state; End.node ] [ pair_udf ]
-  |> Q.unnest [ Link.a; Link.b ]
+  |> Q.unnest [ Link.a; Link.b; Link.bridge ]
+
+let write_places_to o ~mem_c ~ch_c ~sq_c ~rv_c ~cy_c places =
+  let np = Array.length places in
+  let mem = Array.make np 0
+  and ch = Array.make np 0
+  and sq = Array.make np 0
+  and rv = Array.make np 0
+  and cy = Array.make np 0 in
+  for i = 0 to np - 1 do
+    let p, c = Array.unsafe_get places i in
+    Array.unsafe_set mem i p.member;
+    Array.unsafe_set ch i p.chain;
+    Array.unsafe_set sq i p.seq;
+    Array.unsafe_set rv i (Bool.to_int p.reversed);
+    Array.unsafe_set cy i (Bool.to_int c)
+  done;
+  Record.set_int_array o mem_c mem;
+  Record.set_int_array o ch_c ch;
+  Record.set_int_array o sq_c sq;
+  Record.set_int_array o rv_c rv;
+  Record.set_int_array o cy_c cy
 
 let places lines =
-  let a = col ~ty:Type.int "a" and b = col ~ty:Type.int "b" in
-  let chains_udf =
-    Agg.udf_record "chains" Chain.def [ a; b; Line.bucket ] (fun g o ->
-        let directed = Group.length g > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
-        let a = Group.column g a and b = Group.column g b in
+  let a = col ~ty:Type.int "a" and b = col ~ty:Type.int "b" and br = col ~ty:Type.int "bridge" in
+  let cell_chains_udf =
+    Agg.udf_record "cell_chains" Pass1.def [ a; b; br; Line.bucket ] (fun g o ->
+        let ng = Group.length g in
+        let directed = ng > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+        let a_c = Group.column g a and b_c = Group.column g b and br_c = Group.column g br in
+        let bridge_ways = Int_tbl.create 16 in
+        let raw_a = Array.make ng 0 and raw_b = Array.make ng 0 in
         let links =
-          Array.init (Group.length g) (fun i ->
-              let e = Slice.get a i and f = Slice.get b i in
-              (way_of e, is_last e, way_of f, is_last f))
+          Array.init ng (fun i ->
+              let e = Slice.get a_c i and f = Slice.get b_c i and fl = Slice.get br_c i in
+              Array.unsafe_set raw_a i e;
+              Array.unsafe_set raw_b i f;
+              let wa = way_of e and wb = way_of f in
+              if fl land 1 <> 0 then Int_tbl.replace bridge_ways wa ();
+              if fl land 2 <> 0 then Int_tbl.replace bridge_ways wb ();
+              (wa, is_last e, wb, is_last f))
         in
-        let places = chains_with_cycles ~directed links in
-        let np = Array.length places in
-        let mem = Array.make np 0
-        and ch = Array.make np 0
-        and sq = Array.make np 0
-        and rv = Array.make np 0
-        and cy = Array.make np 0 in
-        for i = 0 to np - 1 do
-          let p, c = Array.unsafe_get places i in
-          Array.unsafe_set mem i p.member;
-          Array.unsafe_set ch i p.chain;
-          Array.unsafe_set sq i p.seq;
-          Array.unsafe_set rv i (Bool.to_int p.reversed);
-          Array.unsafe_set cy i (Bool.to_int c)
-        done;
-        Record.set_int_array o Chain.member mem;
-        Record.set_int_array o Chain.chain ch;
-        Record.set_int_array o Chain.seq sq;
-        Record.set_int_array o Chain.reversed rv;
-        Record.set_int_array o Chain.cycle cy)
+        let all_places = chains_with_cycles ~directed links in
+        if Int_tbl.length bridge_ways = 0 then begin
+          write_places_to o ~mem_c:Pass1.f_member ~ch_c:Pass1.f_chain ~sq_c:Pass1.f_seq
+            ~rv_c:Pass1.f_reversed ~cy_c:Pass1.f_cycle all_places;
+          Record.set_int_array o Pass1.d_a [||];
+          Record.set_int_array o Pass1.d_b [||]
+        end
+        else begin
+          let bridge_chains = Int_tbl.create (Int_tbl.length bridge_ways) in
+          Array.iter
+            (fun (p, _) -> if Int_tbl.mem bridge_ways p.member then Int_tbl.replace bridge_chains p.chain ())
+            all_places;
+          let bridge_members = Int_tbl.create (Int_tbl.length bridge_ways * 4) in
+          let nf = ref 0 in
+          Array.iter
+            (fun (p, _) ->
+              if Int_tbl.mem bridge_chains p.chain then Int_tbl.replace bridge_members p.member ()
+              else incr nf)
+            all_places;
+          let nf = !nf in
+          let mem = Array.make nf 0
+          and ch = Array.make nf 0
+          and sq = Array.make nf 0
+          and rv = Array.make nf 0
+          and cy = Array.make nf 0 in
+          let wf = ref 0 in
+          Array.iter
+            (fun (p, c) ->
+              if not (Int_tbl.mem bridge_chains p.chain) then begin
+                let k = !wf in
+                Array.unsafe_set mem k p.member;
+                Array.unsafe_set ch k p.chain;
+                Array.unsafe_set sq k p.seq;
+                Array.unsafe_set rv k (Bool.to_int p.reversed);
+                Array.unsafe_set cy k (Bool.to_int c);
+                wf := k + 1
+              end)
+            all_places;
+          Record.set_int_array o Pass1.f_member mem;
+          Record.set_int_array o Pass1.f_chain ch;
+          Record.set_int_array o Pass1.f_seq sq;
+          Record.set_int_array o Pass1.f_reversed rv;
+          Record.set_int_array o Pass1.f_cycle cy;
+          let nd = ref 0 in
+          for i = 0 to ng - 1 do
+            if Int_tbl.mem bridge_members (way_of (Array.unsafe_get raw_a i)) then incr nd
+          done;
+          let nd = !nd in
+          let da = Array.make nd 0 and db = Array.make nd 0 in
+          let wd = ref 0 in
+          for i = 0 to ng - 1 do
+            let ea = Array.unsafe_get raw_a i in
+            if Int_tbl.mem bridge_members (way_of ea) then begin
+              let k = !wd in
+              Array.unsafe_set da k ea;
+              Array.unsafe_set db k (Array.unsafe_get raw_b i);
+              wd := k + 1
+            end
+          done;
+          Record.set_int_array o Pass1.d_a da;
+          Record.set_int_array o Pass1.d_b db
+        end)
+  in
+  let finish_udf =
+    Agg.udf_record "chains_finish" Chain.def
+      [
+        Pass2_in.key; Pass2_in.f_member; Pass2_in.f_chain; Pass2_in.f_seq; Pass2_in.f_reversed;
+        Pass2_in.f_cycle; Pass2_in.d_a; Pass2_in.d_b; Line.bucket;
+      ]
+      (fun g o ->
+        let ng = Group.length g in
+        if ng = 0 then begin
+          Record.set_int_array o Chain.member [||];
+          Record.set_int_array o Chain.chain [||];
+          Record.set_int_array o Chain.seq [||];
+          Record.set_int_array o Chain.reversed [||];
+          Record.set_int_array o Chain.cycle [||]
+        end
+        else if Slice.get (Group.column g Pass2_in.key) 0 >= 0 then begin
+          (* Finalized single-cell component(s): zero-copy passthrough. *)
+          Record.copy_from o Chain.member (Group.column g Pass2_in.f_member) 0;
+          Record.copy_from o Chain.chain (Group.column g Pass2_in.f_chain) 0;
+          Record.copy_from o Chain.seq (Group.column g Pass2_in.f_seq) 0;
+          Record.copy_from o Chain.reversed (Group.column g Pass2_in.f_reversed) 0;
+          Record.copy_from o Chain.cycle (Group.column g Pass2_in.f_cycle) 0
+        end
+        else begin
+          (* Deferred boundary-crossing links across cells: global stitch. *)
+          let directed = directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+          let da_v = Slice.Int_list.of_slice (Group.column g Pass2_in.d_a) in
+          let db_v = Slice.Int_list.of_slice (Group.column g Pass2_in.d_b) in
+          let total = ref 0 in
+          for r = 0 to ng - 1 do
+            total := !total + (Slice.Int_list.row_end da_v r - Slice.Int_list.row_start da_v r)
+          done;
+          let links = Array.make !total (0, false, 0, false) in
+          let pos = ref 0 in
+          for r = 0 to ng - 1 do
+            let a0 = Slice.Int_list.row_start da_v r and a1 = Slice.Int_list.row_end da_v r in
+            let b0 = Slice.Int_list.row_start db_v r in
+            for j = 0 to a1 - a0 - 1 do
+              let e = Slice.Int_list.elem da_v (a0 + j) and f = Slice.Int_list.elem db_v (b0 + j) in
+              Array.unsafe_set links !pos (way_of e, is_last e, way_of f, is_last f);
+              incr pos
+            done
+          done;
+          let places = chains_with_cycles ~directed links in
+          write_places_to o ~mem_c:Chain.member ~ch_c:Chain.chain ~sq_c:Chain.seq
+            ~rv_c:Chain.reversed ~cy_c:Chain.cycle places
+        end)
   in
   let icol name = col ~ty:Type.int name in
   links lines
-  |> Q.group_by [ Line.cls; Line.bucket; Line.state ] [ chains_udf ]
+  |> Q.group_by [ Line.cls; Line.bucket; Line.state; Link.cell ] [ cell_chains_udf ]
+  |> Q.flat_map_batch "line_split_pass2" Pass2_in.def
+       [
+         Link.cell; Pass1.f_member; Pass1.f_chain; Pass1.f_seq; Pass1.f_reversed; Pass1.f_cycle;
+         Pass1.d_a; Pass1.d_b;
+       ]
+       (fun b ->
+         let cell_c = Batch.column b Link.cell in
+         let fm_c = Batch.column b Pass1.f_member
+         and fc_c = Batch.column b Pass1.f_chain
+         and fs_c = Batch.column b Pass1.f_seq
+         and fr_c = Batch.column b Pass1.f_reversed
+         and fy_c = Batch.column b Pass1.f_cycle
+         and da_c = Batch.column b Pass1.d_a
+         and db_c = Batch.column b Pass1.d_b in
+         fun row out ->
+           if Slice.list_length fm_c row > 0 then
+             Rows.add out (fun o ->
+                 Record.set o Pass2_in.key (Slice.get cell_c row);
+                 Record.copy_from o Pass2_in.f_member fm_c row;
+                 Record.copy_from o Pass2_in.f_chain fc_c row;
+                 Record.copy_from o Pass2_in.f_seq fs_c row;
+                 Record.copy_from o Pass2_in.f_reversed fr_c row;
+                 Record.copy_from o Pass2_in.f_cycle fy_c row;
+                 Record.set_int_array o Pass2_in.d_a [||];
+                 Record.set_int_array o Pass2_in.d_b [||]);
+           if Slice.list_length da_c row > 0 then
+             Rows.add out (fun o ->
+                 Record.set o Pass2_in.key (-1);
+                 Record.set_int_array o Pass2_in.f_member [||];
+                 Record.set_int_array o Pass2_in.f_chain [||];
+                 Record.set_int_array o Pass2_in.f_seq [||];
+                 Record.set_int_array o Pass2_in.f_reversed [||];
+                 Record.set_int_array o Pass2_in.f_cycle [||];
+                 Record.copy_from o Pass2_in.d_a da_c row;
+                 Record.copy_from o Pass2_in.d_b db_c row))
+  |> Q.group_by [ Line.cls; Line.bucket; Line.state; Pass2_in.key ] [ finish_udf ]
   |> Q.unnest [ Chain.member; Chain.chain; Chain.seq; Chain.reversed; Chain.cycle ]
   |> Q.group_by [ icol "member" ]
        [

@@ -151,6 +151,13 @@ external key_index_probe_unsafe :
   unit = "caml_osmk_key_index_probe_byte" "caml_osmk_key_index_probe"
 [@@noalloc]
 
+external dict_build_index_unsafe :
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  int ->
+  Engine_buffer.int32s ->
+  int = "caml_osmk_dict_build_index"
+
 let min_max_int64 x ~pos ~len =
   Engine_buffer.check_range x ~pos ~len;
   if len = 0 then invalid_arg "min_max_int64: empty range";
@@ -227,3 +234,14 @@ let key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~o
   Engine_buffer.check_range probes ~pos ~len;
   Engine_buffer.check_range out ~pos:dst ~len;
   key_index_probe_unsafe keys rows dir min max shift size probes pos len out dst
+
+let dict_build_index ~data ~ends ~n ~slots =
+  let slen = Bigarray.Array1.dim slots in
+  if n < 0 || slen <= 0 || slen land (slen - 1) <> 0 || slen <= n then
+    invalid_arg "dict_build_index: invalid args";
+  Engine_buffer.check_range ends ~pos:0 ~len:n;
+  if n > 0 then begin
+    let total = Int64.to_int (Bigarray.Array1.get ends (n - 1)) in
+    if total < 0 || total > Bigarray.Array1.dim data then invalid_arg "dict_build_index: ends past data"
+  end;
+  dict_build_index_unsafe data ends n slots

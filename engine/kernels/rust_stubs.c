@@ -40,6 +40,8 @@ extern void osmk_key_index_probe(const int64_t *keys, const int32_t *rows,
                                  const int32_t *dir, int64_t min, int64_t max,
                                  uintptr_t shift, uintptr_t size,
                                  const int64_t *probes, uintptr_t len, int32_t *out);
+extern int64_t osmk_dict_build_index(const uint8_t *data, const int64_t *ends,
+                                     uintptr_t n, int32_t *slots, uintptr_t slots_len);
 
 /* An empty Bigarray may have a NULL data pointer, and NULL + pos is undefined
    in C, so the empty range never computes an address. */
@@ -299,4 +301,25 @@ value caml_osmk_key_index_probe_byte(value *argv, int argn)
                                    Long_val(argv[4]), Long_val(argv[5]),
                                    Long_val(argv[6]), argv[7], Long_val(argv[8]),
                                    Long_val(argv[9]), argv[10], Long_val(argv[11]));
+}
+
+value caml_osmk_dict_build_index(value data, value ends, value n_val, value slots)
+{
+  CAMLparam3(data, ends, slots);
+  intnat n = Long_val(n_val);
+  intnat slots_len = Caml_ba_array_val(slots)->dim[0];
+  const uint8_t *d = (n == 0 || Caml_ba_array_val(data)->dim[0] == 0)
+                         ? NULL
+                         : (const uint8_t *)Caml_ba_data_val(data);
+  const int64_t *e = (n == 0) ? NULL : (const int64_t *)Caml_ba_data_val(ends);
+  int32_t *s = (slots_len == 0) ? NULL : (int32_t *)Caml_ba_data_val(slots);
+  int64_t res;
+  if (n >= OSMK_RELEASE_THRESHOLD) {
+    caml_release_runtime_system();
+    res = osmk_dict_build_index(d, e, (uintptr_t)n, s, (uintptr_t)slots_len);
+    caml_acquire_runtime_system();
+  } else {
+    res = osmk_dict_build_index(d, e, (uintptr_t)n, s, (uintptr_t)slots_len);
+  }
+  CAMLreturn(Val_long((intnat)res));
 }
