@@ -59,7 +59,7 @@ void main() {
     }
     float hh = min(0.8 * hw, 0.38 * L);
     float hl = 0.45 * L;
-    float sh = min(0.5 * hh, max(0.6 * k, 0.13 * hw));
+    float sh = min(0.45 * hh, max(0.6 * k, 0.082 * L));
     float n_arrows = max(1.0, floor(len / u_arrow.x));
     float period = len / n_arrows;
     float ry = hh + 1.5;
