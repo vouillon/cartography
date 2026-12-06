@@ -17,12 +17,14 @@ val domains : unit -> int
 val parallel : unit -> bool
 (** More than one domain, and not inside a task. *)
 
-val map_ordered : n:int -> ?window:int -> (int -> 'a) -> (int -> 'a -> unit) -> unit
+val map_ordered :
+  n:int -> ?window:int -> ?window_fn:(unit -> int) -> (int -> 'a) -> (int -> 'a -> unit) -> unit
 (** [map_ordered ~n f consume] computes [f 0], ..., [f (n - 1)] as tasks, at most
-    [window] (default [2 * domains]) ahead of the consumer, and calls [consume i (f i)] in
-    the calling domain, in order of [i]. If tasks raise, the exception of the lowest
-    index is re-raised once every started task is finished; [consume] is not called on
-    the tasks after it. *)
+    [window] (default [2 * domains], or [window_fn ()] when provided, re-evaluated before
+    each dispatch) ahead of the consumer, and calls [consume i (f i)] in the calling
+    domain, in order of [i]. If tasks raise, the exception of the lowest index is
+    re-raised once every started task is finished; [consume] is not called on the tasks
+    after it. *)
 
 val iter : n:int -> (int -> unit) -> unit
 (** [iter ~n f] runs [f 0], ..., [f (n - 1)] as tasks and returns when all are done

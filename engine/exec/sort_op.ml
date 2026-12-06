@@ -239,10 +239,25 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     if Store.columns_length cols > 0 then begin
       let d = Store.columns_bytes cols in
       let n = d + (per_row * Store.columns_length cols) in
-      if not (Scratch.try_reserve scratch n) then begin
-        if !chunks <> [] then write_run ();
-        Scratch.force ~site:"sort buffer" scratch n
-      end;
+      (* Once spilling has begun, cap individual runs to ~1/3 of the memory budget so
+         one run can sort and write in the pool while the next run fills concurrently. *)
+      (match Settings.memory () with
+      | Some m when (!written <> [] || not (Queue.is_empty pending)) && !chunks <> [] && !bytes + n > m / 3 ->
+          write_run ()
+      | _ -> ());
+      let rec reserve () =
+        if Scratch.try_reserve scratch n then ()
+        else if !chunks <> [] then begin
+          write_run ();
+          reserve ()
+        end
+        else if not (Queue.is_empty pending) then begin
+          await_oldest ();
+          reserve ()
+        end
+        else Scratch.force ~site:"sort buffer" scratch n
+      in
+      reserve ();
       chunks := cols :: !chunks;
       bytes := !bytes + n;
       data := !data + d

@@ -173,7 +173,16 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
   let chunks =
     Array.of_list (List.filter keep (List.init (Table.chunk_count table) Fun.id))
   in
-  Engine_pool.Pool.map_ordered ~n:(Array.length chunks)
+  let max_window = 2 * Engine_pool.Pool.domains () in
+  let peak_chunk = ref 0 in
+  let window_fn () =
+    match Settings.memory () with
+    | None -> max_window
+    | Some m ->
+        if !peak_chunk = 0 then 1
+        else max 1 (min max_window (m / (3 * !peak_chunk)))
+  in
+  Engine_pool.Pool.map_ordered ~n:(Array.length chunks) ~window_fn
     (fun k ->
       let cols = Table.read_chunk ~columns table chunks.(k) in
       let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
@@ -186,12 +195,13 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
             local.push { length = len; columns = Array.map sub cols; selection = None };
             pos := !pos + len
           done);
-      (* Results waiting to be pushed are counted in the budget (at most [2 * domains]
-         row groups are in flight). *)
+      (* Results waiting to be pushed are counted in the budget; [window_fn] caps
+         the number of in-flight row groups to stay within ~1/3 of the budget. *)
       let bytes = List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 !out in
       Scratch.force ~site:"parallel scan output" scratch bytes;
       (List.rev !out, bytes))
     (fun _ (batches, bytes) ->
+      peak_chunk := max !peak_chunk (max 1 bytes);
       Fun.protect
         ~finally:(fun () -> Scratch.release scratch bytes)
         (fun () -> List.iter sink.push batches));

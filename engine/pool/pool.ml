@@ -125,13 +125,17 @@ let await p =
 
 (* ---- Ordered maps ---- *)
 
-let map_ordered ~n ?window f consume =
+let map_ordered ~n ?window ?window_fn f consume =
   if not (parallel ()) then
     for i = 0 to n - 1 do
       consume i (f i)
     done
   else begin
-    let window = max 1 (Option.value window ~default:(2 * domains ())) in
+    let cur_window () =
+      match window_fn with
+      | Some wf -> max 1 (wf ())
+      | None -> max 1 (Option.value window ~default:(2 * domains ()))
+    in
     let promises = Array.make n None in
     let started = ref 0 in
     let start_until k =
@@ -141,7 +145,7 @@ let map_ordered ~n ?window f consume =
         incr started
       done
     in
-    start_until window;
+    start_until (cur_window ());
     let finish_all () =
       for i = 0 to !started - 1 do
         match promises.(i) with Some p -> (match p.result with Pending -> wait p | _ -> ()) | None -> ()
@@ -153,7 +157,7 @@ let map_ordered ~n ?window f consume =
          let v = await p in
          promises.(i) <- None;
          consume i v;
-         start_until (i + 1 + window)
+         start_until (i + 1 + cur_window ())
        done
      with e ->
        let bt = Printexc.get_raw_backtrace () in
