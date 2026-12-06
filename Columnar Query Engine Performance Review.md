@@ -630,6 +630,25 @@ Verified on Île-de-France (`ile-de-france-latest.osm.pbf`, 4 domains, NVMe, **1
 | **`routing-graph` (4G)** | 42.5 s / 73.9 s | **13.84 s / 39.1 s** | **245.6 B / 100.6 B / 1.97 s** | **3.07× wall / 1.89× CPU** |
 | **Total (all 4 @ 4G)** | **253–259 s / 584–604 s** | **82.3 s / 234.5 s** *(under 83 s!)* | — | **3.11× wall (−68%) / 2.53× CPU** |
 
+### 12.13 Full France End-to-End Validation After Track 2 Sprint 3 + Track 2.3 + Track 3 (`france-261203.osm.pbf`, Commit `94455ab`)
+
+Re-validated on full France (`france-261203.osm.pbf`, 5.13 GB, 530.6M nodes, 693.2M `way_nodes`, 57.0M polygons, 16.5M lines, 4 domains, `--memory 4G` for `load` and `--memory 2G` for `assemble`/`routing-graph`/`render-chunks`):
+
+- **100% bit-for-bit identical `france.chunks`** across all **9,726,984,728 bytes** (86,656 chunks, 758.9M points, 358.3M triangles, MD5 `1ba84cde2fac6a1f36c14ffe140d54b7`) against the pre-optimization reference `france.chunks`.
+- **Total wall time dropped to `2,200.1 s` (36.7 minutes)** — **beating even §7's most optimistic full-France target (`2,400–2,900 s`) by over 3 minutes**, cutting **49.4 minutes (−57%)** off the 86.1-minute baseline and **19.5 minutes (−35%)** off `4af0fb5` (§12.9)!
+
+| Stage (France, 4 domains) | Baseline (`m10-france.md`, wall / CPU) | Sprint 2 (`4af0fb5`, wall / CPU) | **Measured (`94455ab`, wall / CPU)** | **Speed-Up vs. Baseline** | `perf stat` (inst / cycles / `sys`) |
+| :-- | --: | --: | --: | --: | --: |
+| **`load` (4G)** | 638 s / 1,211 s | 164.5 s / 437.8 s | **149.7 s / 426.2 s** *(2.5 min)* | **4.26× wall / 2.84× CPU** | 3.15 T / 1.43 T / 12.6 s |
+| **`assemble` (2G)** | 1,560 s / 3,870 s | 1,364.6 s / 1,508.5 s *(25.14 GB scratch)* | **781.8 s / 1,549.9 s** *(13.0 min; `way_shapes`: **273 s wall**; **7.61 GB scratch**)* | **2.00× wall / 2.50× CPU** | 11.29 T / 4.70 T / 97.0 s |
+| **`routing-graph` (2G)** | 718 s / 1,292 s | 444.5 s / 745.3 s | **325.7 s / 693.6 s** *(5.4 min; **2.32 GB scratch**)* | **2.20× wall / 1.86× CPU** | 4.92 T / 2.10 T / 39.5 s |
+| **`render-chunks` (2G)** | ~2,250 s / 5,385 s | 1,393.9 s / 3,373.5 s | **942.9 s / 2,736.0 s** *(15.7 min; tier 3 triang.: **156 s**; `labels`: **301 s**; **4.58 GB scratch**)* | **2.39× wall / 1.97× CPU** | **15.51 T / 7.18 T** / 104.9 s |
+| **Total (all 4 stages)** | **5,166 s (86.1 min) / 11,758 s** | **3,367.5 s (56.1 min) / 6,065.1 s** | **2,200.1 s (36.7 min) / 5,405.7 s** | **2.35× wall / 2.18× CPU** | — |
+
+**Key France-scale gains verified vs. `4af0fb5` (§12.9)**:
+1. **1-pass SIMD bitpacked scratch**: shrunk `assemble` scratch **3.3× (`25.14 GB → 7.61 GB`, −70%)**, cutting `way_shapes` wall time **2.83× (`772.0 s → 273.0 s`, −499 s)**, total `assemble` wall **−583 s (−9.7 min)**, and `routing-graph` wall **−119 s (−2.0 min)**.
+2. **Rust geometry kernels + `labels.ml` + `Tri_codec` + `Map_chunk` + spatial `Line_merge`**: cut `render-chunks` wall **−451 s (−7.5 min)**, CPU **−638 s (−19%)**, instructions **−2.70 trillion (`18.21 T → 15.51 T`)**, cycles **−1.69 trillion (`8.87 T → 7.18 T`)**, `labels` CPU **2.12× (`637.4 s → 300.5 s`)**, and tier-3 triangulation CPU **−42% (`268 s → 156.1 s`)**.
+
 ---
 
 ## 13. Roadmap for Further Optimizations
