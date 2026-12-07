@@ -113,21 +113,28 @@ let ht_reset sc min_cap =
   end;
   Array.length sc.ht_gen - 1
 
-let ht_insert_unique sc mask k v fail_exn =
+let ht_insert_unique_ok sc mask k v =
   let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
   let slot = ref (ht_hash k land mask) in
-  let found_empty = ref false in
-  while not !found_empty do
+  let res = ref true and done_ = ref false in
+  while not !done_ do
     let s = !slot in
     if Array.unsafe_get hg s <> g then begin
       Array.unsafe_set hg s g;
       Array.unsafe_set hk s k;
       Array.unsafe_set hv s v;
-      found_empty := true
+      done_ := true
     end
-    else if Array.unsafe_get hk s = k then fail fail_exn
+    else if Array.unsafe_get hk s = k then begin
+      res := false;
+      done_ := true
+    end
     else slot := (s + 1) land mask
-  done
+  done;
+  !res
+
+let ht_insert_unique sc mask k v fail_exn =
+  if not (ht_insert_unique_ok sc mask k v) then fail fail_exn
 
 let ht_find sc mask k =
   let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
@@ -316,7 +323,7 @@ let rotation_loop tris loop =
   in
   go 0
 
-let encode_feature_with sc tris =
+let encode_feature_into sc tris =
   try
     let n = Array.length tris in
     if n = 0 || n mod 3 <> 0 then invalid_arg "Tri_codec.encode_feature";
@@ -404,17 +411,18 @@ let encode_feature_with sc tris =
         (by_comp, walk_of, wpos)
       end
     in
+    if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+    let mbuf = sc.masks_buf in
     (* The apex of the triangle on each walk edge (i, j), i < j. *)
     if !ncomp = 1 then begin
       let loop = by_comp.(0) in
       let m = Array.length loop in
       if nt <> m - 2 then fail Not_a_disc;
       if Array.length sc.enc_stack < m then sc.enc_stack <- Array.make (max m (2 * Array.length sc.enc_stack)) 0;
-      if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
-      let stack = sc.enc_stack and mbuf = sc.masks_buf in
+      let stack = sc.enc_stack in
       let shift = if m <= 0x10000 then 16 else 30 in
       let lo_mask = (1 lsl shift) - 1 in
-      if nt <= 16 then begin
+      if nt <= 8 then begin
         let a_key = sc.a_key and a_val = sc.a_val in
         for t = 0 to nt - 1 do
           let h0 = 3 * t in
@@ -440,9 +448,10 @@ let encode_feature_with sc tris =
           let packed = Array.unsafe_get stack !sp in
           let i = packed lsr shift and j = packed land lo_mask in
           let key = (i * m) + j in
-          let k = ref (-1) in
-          for idx = 0 to nt - 1 do
-            if Array.unsafe_get a_key idx = key then k := Array.unsafe_get a_val idx
+          let k = ref (-1) and idx = ref 0 in
+          while !idx < nt && !k < 0 do
+            if Array.unsafe_get a_key !idx = key then k := Array.unsafe_get a_val !idx;
+            incr idx
           done;
           let k = !k in
           if k < 0 then fail Not_a_disc;
@@ -499,17 +508,9 @@ let encode_feature_with sc tris =
         if !visited <> nt then fail Not_a_disc
       end;
       let walk = Array.init m (fun idx -> Array.unsafe_get tris (Array.unsafe_get loop idx)) in
-      let masks =
-        let acc = ref [] in
-        for i = nt - 1 downto 0 do
-          acc := Array.unsafe_get mbuf i :: !acc
-        done;
-        !acc
-      in
-      Ok ([ walk ], masks)
+      Ok ([ walk ], nt)
     end
     else begin
-      let masks = ref [] in
       let apex = Array.map (fun w -> Int_tbl.create (Array.length w)) by_comp in
       let count = Array.make !ncomp 0 in
       for t = 0 to nt - 1 do
@@ -527,6 +528,7 @@ let encode_feature_with sc tris =
         Int_tbl.replace apex.(c) ((i * m) + j) k;
         count.(c) <- count.(c) + 1
       done;
+      let out_pos = ref 0 in
       Array.iteri
         (fun c w ->
           let m = Array.length w in
@@ -539,17 +541,28 @@ let encode_feature_with sc tris =
             let k = match Int_tbl.find_opt apex.(c) ((i * m) + j) with Some k -> k | None -> fail Not_a_disc in
             incr visited;
             let left = k > i + 1 and right = j > k + 1 in
-            masks := ((if left then 1 else 0) lor if right then 2 else 0) :: !masks;
+            Array.unsafe_set mbuf !out_pos ((if left then 1 else 0) lor if right then 2 else 0);
+            incr out_pos;
             if right then Stack.push (k, j) stack;
             if left then Stack.push (i, k) stack
           done;
           if !visited <> m - 2 then fail Not_a_disc)
         by_comp;
-      Ok (Array.to_list (Array.map (Array.map (fun h -> Array.unsafe_get tris h)) by_comp), List.rev !masks)
+      Ok (Array.to_list (Array.map (Array.map (fun h -> Array.unsafe_get tris h)) by_comp), nt)
     end
   with Fail f -> Error f
 
-let encode_feature tris = encode_feature_with (new_enc_scratch ()) tris
+let encode_feature tris =
+  let sc = new_enc_scratch () in
+  match encode_feature_into sc tris with
+  | Error f -> Error f
+  | Ok (walks, nt) ->
+      let mbuf = sc.masks_buf in
+      let acc = ref [] in
+      for i = nt - 1 downto 0 do
+        acc := Array.unsafe_get mbuf i :: !acc
+      done;
+      Ok (walks, !acc)
 
 (* ---- Streams ---- *)
 
@@ -599,24 +612,26 @@ let is_identity_walk (w : int array) =
   let rec go i = i = m || (Array.unsafe_get w i = i && go (i + 1)) in
   go 0
 
-let write_coded topo bits (walks, masks) =
+let write_coded_buf topo bits walks mbuf nt =
   (match walks with
   | [ w ] when is_identity_walk w -> put_varint topo (4 * Array.length w)
   | _ ->
       put_varint topo ((4 * List.length walks) + 2);
       let cursor = ref 0 in
-  List.iter
-    (fun w ->
-      let rs = runs w in
-      put_varint topo (List.length rs);
       List.iter
-        (fun (s, l) ->
-          put_varint topo (zigzag (s - !cursor));
-          put_varint topo (zigzag l);
-          cursor := s + l)
-        rs)
-    walks);
-  List.iter (put_mask bits) masks
+        (fun w ->
+          let rs = runs w in
+          put_varint topo (List.length rs);
+          List.iter
+            (fun (s, l) ->
+              put_varint topo (zigzag (s - !cursor));
+              put_varint topo (zigzag l);
+              cursor := s + l)
+            rs)
+        walks);
+  for i = 0 to nt - 1 do
+    put_mask bits (Array.unsafe_get mbuf i)
+  done
 
 let write_explicit topo tris =
   put_varint topo ((2 * (Array.length tris / 3)) + 1);
@@ -921,41 +936,8 @@ let insertion_sort_prefix (a : int array) n =
     Array.unsafe_set a (!j + 1) x
   done
 
-let heapsort_prefix (a : int array) n =
-  let sift_down start limit =
-    let root = ref start in
-    let cont = ref true in
-    while !cont do
-      let child = (2 * !root) + 1 in
-      if child >= limit then cont := false
-      else begin
-        let c =
-          if child + 1 < limit && Array.unsafe_get a (child + 1) > Array.unsafe_get a child then child + 1
-          else child
-        in
-        if Array.unsafe_get a !root < Array.unsafe_get a c then begin
-          let tmp = Array.unsafe_get a !root in
-          Array.unsafe_set a !root (Array.unsafe_get a c);
-          Array.unsafe_set a c tmp;
-          root := c
-        end
-        else cont := false
-      end
-    done
-  in
-  for start = (n - 2) / 2 downto 0 do
-    sift_down start n
-  done;
-  for last = n - 1 downto 1 do
-    let tmp = Array.unsafe_get a 0 in
-    Array.unsafe_set a 0 (Array.unsafe_get a last);
-    Array.unsafe_set a last tmp;
-    sift_down 0 last
-  done
-
-(* Triangles as a sorted array of packed 60-bit ints (20 bits per index) when indices fit
-   in 20 bits (always true for u16 chunks), avoiding tuple allocations and polymorphic
-   compare_val. *)
+(* Triangles as a sorted array of packed 60-bit ints (20 bits per index) for small nt,
+   avoiding tuple allocations and polymorphic compare_val. *)
 let normalise_packed_into (tris : int array) (out : int array) nt =
   for t = 0 to nt - 1 do
     let h = 3 * t in
@@ -964,7 +946,7 @@ let normalise_packed_into (tris : int array) (out : int array) nt =
     and c = Array.unsafe_get tris (h + 2) in
     Array.unsafe_set out t (pack_tri a b c)
   done;
-  if nt <= 16 then insertion_sort_prefix out nt else heapsort_prefix out nt
+  insertion_sort_prefix out nt
 
 let equal_int_prefix (a : int array) (b : int array) n =
   let rec go i =
@@ -1002,14 +984,60 @@ let equal_tuple_arrays (a : (int * int * int) array) (b : (int * int * int) arra
     in
     go 0
 
-let round_trip w tris coding =
+let multiset_equal_packed sc (a : int array) (b : int array) nt =
+  let mask = ht_reset sc (2 * nt) in
+  let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
+  for t = 0 to nt - 1 do
+    let h = 3 * t in
+    let k = pack_tri (Array.unsafe_get b h) (Array.unsafe_get b (h + 1)) (Array.unsafe_get b (h + 2)) in
+    let slot = ref (ht_hash k land mask) in
+    let done_ = ref false in
+    while not !done_ do
+      let s = !slot in
+      if Array.unsafe_get hg s <> g then begin
+        Array.unsafe_set hg s g;
+        Array.unsafe_set hk s k;
+        Array.unsafe_set hv s 1;
+        done_ := true
+      end
+      else if Array.unsafe_get hk s = k then begin
+        Array.unsafe_set hv s (Array.unsafe_get hv s + 1);
+        done_ := true
+      end
+      else slot := (s + 1) land mask
+    done
+  done;
+  let ok = ref true and t = ref 0 in
+  while !ok && !t < nt do
+    let h = 3 * !t in
+    let k = pack_tri (Array.unsafe_get a h) (Array.unsafe_get a (h + 1)) (Array.unsafe_get a (h + 2)) in
+    let slot = ref (ht_hash k land mask) in
+    let found = ref false and done_ = ref false in
+    while not !done_ do
+      let s = !slot in
+      if Array.unsafe_get hg s <> g then done_ := true
+      else if Array.unsafe_get hk s = k then begin
+        let c = Array.unsafe_get hv s in
+        if c > 0 then begin
+          Array.unsafe_set hv s (c - 1);
+          found := true
+        end;
+        done_ := true
+      end
+      else slot := (s + 1) land mask
+    done;
+    if not !found then ok := false;
+    incr t
+  done;
+  !ok
+
+let round_trip_buf w tris walks mbuf nt =
   Buffer.clear w.rt_topo;
   Buffer.clear w.rt_bits.buf;
   w.rt_bits.byte <- 0;
   w.rt_bits.count <- 0;
-  write_coded w.rt_topo w.rt_bits coding;
+  write_coded_buf w.rt_topo w.rt_bits walks mbuf nt;
   let n = Array.length tris in
-  let nt = n / 3 in
   let npts =
     let m = ref 0 in
     for i = 0 to n - 1 do
@@ -1052,14 +1080,17 @@ let round_trip w tris coding =
     with
     | ni when ni = n ->
         if npts < 1 lsl 20 then begin
-          if Array.length w.rt_norm1 < nt then begin
-            let cap = max nt (2 * Array.length w.rt_norm1) in
-            w.rt_norm1 <- Array.make cap 0;
-            w.rt_norm2 <- Array.make cap 0
-          end;
-          normalise_packed_into st.out w.rt_norm1 nt;
-          normalise_packed_into tris w.rt_norm2 nt;
-          equal_int_prefix w.rt_norm1 w.rt_norm2 nt
+          if nt <= 16 then begin
+            if Array.length w.rt_norm1 < nt then begin
+              let cap = max nt (2 * Array.length w.rt_norm1) in
+              w.rt_norm1 <- Array.make cap 0;
+              w.rt_norm2 <- Array.make cap 0
+            end;
+            normalise_packed_into st.out w.rt_norm1 nt;
+            normalise_packed_into tris w.rt_norm2 nt;
+            equal_int_prefix w.rt_norm1 w.rt_norm2 nt
+          end
+          else multiset_equal_packed w.enc st.out tris nt
         end
         else equal_tuple_arrays (normalise_tuples st.out nt) (normalise_tuples tris nt)
     | _ -> false
@@ -1070,9 +1101,185 @@ let round_trip w tris coding =
   res
 
 let tri_012 = (0 lsl 40) lor (1 lsl 20) lor 2
+let tri_021 = (0 lsl 40) lor (2 lsl 20) lor 1
 let tri_023 = (0 lsl 40) lor (2 lsl 20) lor 3
 let tri_013 = (0 lsl 40) lor (1 lsl 20) lor 3
 let tri_123 = (1 lsl 40) lor (2 lsl 20) lor 3
+
+(* Direct fast path for single-loop simple polygons whose boundary walk is either the
+   identity [0, 1, ..., m - 1] or reversed [m - 1, ..., 0] (with [m = nt + 2]).
+   If every triangle maps to (i, k, j) with 0 <= i < k < j < m with distinct (i, j)
+   keys and the preorder DFS from (0, m - 1) visits all [nt] triangles, then by
+   induction on interval length the triangles tile the disc with unique boundary cycle
+   0 -> 1 -> ... -> m - 1 -> 0 (or its reverse), exact rotation start 0 (or m - 1),
+   and mathematically guaranteed exact round-trip — bypassing half-edge/twin/loop/fan/
+   union-find construction and round-trip decode/sort completely. *)
+let try_fast_walk w (tris : int array) nt =
+  let m = nt + 2 in
+  if m > 1 lsl 30 then false
+  else
+    let a0 = Array.unsafe_get tris 0
+    and b0 = Array.unsafe_get tris 1
+    and c0 = Array.unsafe_get tris 2 in
+    let p0, q0, r0 =
+      if a0 <= b0 && a0 <= c0 then (a0, b0, c0)
+      else if b0 <= c0 then (b0, c0, a0)
+      else (c0, a0, b0)
+    in
+    let dir =
+      if p0 >= 0 && p0 < q0 && q0 < r0 && r0 < m then 1
+      else if p0 >= 0 && p0 < r0 && r0 < q0 && q0 < m then -1
+      else 0
+    in
+    if dir = 0 then false
+    else begin
+      let sc = w.enc in
+      if Array.length sc.enc_stack < m then sc.enc_stack <- Array.make (max m (2 * Array.length sc.enc_stack)) 0;
+      if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+      let stack = sc.enc_stack and mbuf = sc.masks_buf in
+      let shift = if m <= 0x10000 then 16 else 30 in
+      let lo_mask = (1 lsl shift) - 1 in
+      let m1 = m - 1 in
+      let rev = dir < 0 in
+      let ok = ref true in
+      if nt <= 8 then begin
+        let a_key = sc.a_key and a_val = sc.a_val in
+        let t = ref 0 in
+        while !ok && !t < nt do
+          let h0 = 3 * !t in
+          let a = Array.unsafe_get tris h0
+          and b = Array.unsafe_get tris (h0 + 1)
+          and c = Array.unsafe_get tris (h0 + 2) in
+          let a, b, c = if rev then (m1 - a, m1 - b, m1 - c) else (a, b, c) in
+          let i, k, j = if a < b && a < c then (a, b, c) else if b < c then (b, c, a) else (c, a, b) in
+          if not (i >= 0 && i < k && k < j && j < m) then ok := false
+          else begin
+            let key = (i * m) + j in
+            let dup = ref false and p = ref 0 in
+            while !p < !t && not !dup do
+              if Array.unsafe_get a_key !p = key then dup := true;
+              incr p
+            done;
+            if !dup then ok := false
+            else begin
+              Array.unsafe_set a_key !t key;
+              Array.unsafe_set a_val !t k
+            end
+          end;
+          incr t
+        done;
+        if !ok then begin
+          let sp = ref 1 in
+          Array.unsafe_set stack 0 m1;
+          let visited = ref 0 in
+          while !ok && !sp > 0 do
+            decr sp;
+            let packed = Array.unsafe_get stack !sp in
+            let i = packed lsr shift and j = packed land lo_mask in
+            let key = (i * m) + j in
+            let k = ref (-1) and idx = ref 0 in
+            while !idx < nt && !k < 0 do
+              if Array.unsafe_get a_key !idx = key then k := Array.unsafe_get a_val !idx;
+              incr idx
+            done;
+            let k = !k in
+            if k < 0 then ok := false
+            else begin
+              let v = !visited in
+              visited := v + 1;
+              let left = k > i + 1 and right = j > k + 1 in
+              Array.unsafe_set mbuf v ((if left then 1 else 0) lor if right then 2 else 0);
+              if right then begin
+                Array.unsafe_set stack !sp ((k lsl shift) lor j);
+                incr sp
+              end;
+              if left then begin
+                Array.unsafe_set stack !sp ((i lsl shift) lor k);
+                incr sp
+              end
+            end
+          done;
+          if !visited <> nt then ok := false
+        end
+      end
+      else begin
+        let mask = ht_reset sc (2 * nt) in
+        let t = ref 0 in
+        while !ok && !t < nt do
+          let h0 = 3 * !t in
+          let a = Array.unsafe_get tris h0
+          and b = Array.unsafe_get tris (h0 + 1)
+          and c = Array.unsafe_get tris (h0 + 2) in
+          let a, b, c = if rev then (m1 - a, m1 - b, m1 - c) else (a, b, c) in
+          let i, k, j = if a < b && a < c then (a, b, c) else if b < c then (b, c, a) else (c, a, b) in
+          if not (i >= 0 && i < k && k < j && j < m) then ok := false
+          else if not (ht_insert_unique_ok sc mask ((i * m) + j) k) then ok := false;
+          incr t
+        done;
+        if !ok then begin
+          let sp = ref 1 in
+          Array.unsafe_set stack 0 m1;
+          let visited = ref 0 in
+          while !ok && !sp > 0 do
+            decr sp;
+            let packed = Array.unsafe_get stack !sp in
+            let i = packed lsr shift and j = packed land lo_mask in
+            let k = ht_find sc mask ((i * m) + j) in
+            if k < 0 then ok := false
+            else begin
+              let v = !visited in
+              visited := v + 1;
+              let left = k > i + 1 and right = j > k + 1 in
+              Array.unsafe_set mbuf v ((if left then 1 else 0) lor if right then 2 else 0);
+              if right then begin
+                Array.unsafe_set stack !sp ((k lsl shift) lor j);
+                incr sp
+              end;
+              if left then begin
+                Array.unsafe_set stack !sp ((i lsl shift) lor k);
+                incr sp
+              end
+            end
+          done;
+          if !visited <> nt then ok := false
+        end
+      end;
+      if !ok then begin
+        if rev then begin
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 1;
+          put_varint w.topology_buf (zigzag m1);
+          put_varint w.topology_buf (zigzag (-m))
+        end
+        else put_varint w.topology_buf (4 * m);
+        let bits_buf = w.bits_buf in
+        for i = 0 to nt - 1 do
+          put_mask bits_buf (Array.unsafe_get mbuf i)
+        done;
+        true
+      end
+      else false
+    end
+
+let add_feature_general w tris =
+  match encode_feature_into w.enc tris with
+  | Error f ->
+      write_explicit w.topology_buf tris;
+      Some f
+  | Ok (walks, nt) ->
+      let mbuf = w.enc.masks_buf in
+      if round_trip_buf w tris walks mbuf nt then begin
+        Buffer.add_buffer w.topology_buf w.rt_topo;
+        let bits_buf = w.bits_buf in
+        for i = 0 to nt - 1 do
+          put_mask bits_buf (Array.unsafe_get mbuf i)
+        done;
+        None
+      end
+      else begin
+        write_explicit w.topology_buf tris;
+        Some Round_trip
+      end
 
 let add_feature w tris =
   let n = Array.length tris in
@@ -1082,73 +1289,65 @@ let add_feature w tris =
   end
   else if n = 3 then begin
     let a = Array.unsafe_get tris 0 and b = Array.unsafe_get tris 1 and c = Array.unsafe_get tris 2 in
-    if a >= 0 && b >= 0 && c >= 0 && a < 3 && b < 3 && c < 3 && pack_tri a b c = tri_012 then begin
-      put_varint w.topology_buf 12;
-      put_mask w.bits_buf 0;
-      None
-    end
-    else
-      match encode_feature_with w.enc tris with
-      | Error f ->
-          write_explicit w.topology_buf tris;
-          Some f
-      | Ok coding ->
-          if round_trip w tris coding then begin
-            Buffer.add_buffer w.topology_buf w.rt_topo;
-            List.iter (put_mask w.bits_buf) (snd coding);
-            None
-          end
-          else begin
-            write_explicit w.topology_buf tris;
-            Some Round_trip
-          end
+    if (a lor b lor c) >= 0 && a < 3 && b < 3 && c < 3 then
+      let p = pack_tri a b c in
+      if p = tri_012 then begin
+        put_varint w.topology_buf 12;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else if p = tri_021 then begin
+        put_varint w.topology_buf 6;
+        put_varint w.topology_buf 1;
+        put_varint w.topology_buf 4;
+        put_varint w.topology_buf 5;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else add_feature_general w tris
+    else add_feature_general w tris
   end
   else if n = 6 then begin
     let a0 = Array.unsafe_get tris 0 and b0 = Array.unsafe_get tris 1 and c0 = Array.unsafe_get tris 2
     and a1 = Array.unsafe_get tris 3 and b1 = Array.unsafe_get tris 4 and c1 = Array.unsafe_get tris 5 in
-    let fast_mask =
-      if (a0 lor b0 lor c0 lor a1 lor b1 lor c1) land lnot 3 = 0 then
-        let t0 = pack_tri a0 b0 c0 and t1 = pack_tri a1 b1 c1 in
-        let p0 = min t0 t1 and p1 = max t0 t1 in
-        if p0 = tri_012 && p1 = tri_023 then 1
-        else if p0 = tri_013 && p1 = tri_123 then 2
-        else 0
-      else 0
-    in
-    if fast_mask <> 0 then begin
-      put_varint w.topology_buf 16;
-      put_mask w.bits_buf fast_mask;
-      put_mask w.bits_buf 0;
-      None
-    end
-    else
-      match encode_feature_with w.enc tris with
-      | Error f ->
-          write_explicit w.topology_buf tris;
-          Some f
-      | Ok coding ->
-          if round_trip w tris coding then begin
-            Buffer.add_buffer w.topology_buf w.rt_topo;
-            List.iter (put_mask w.bits_buf) (snd coding);
-            None
-          end
-          else begin
-            write_explicit w.topology_buf tris;
-            Some Round_trip
-          end
-  end
-  else
-    match encode_feature_with w.enc tris with
-    | Error f ->
-        write_explicit w.topology_buf tris;
-        Some f
-    | Ok coding ->
-        if round_trip w tris coding then begin
-          Buffer.add_buffer w.topology_buf w.rt_topo;
-          List.iter (put_mask w.bits_buf) (snd coding);
+    if (a0 lor b0 lor c0 lor a1 lor b1 lor c1) land lnot 3 = 0 then
+      let t0 = pack_tri a0 b0 c0 and t1 = pack_tri a1 b1 c1 in
+      let p0 = min t0 t1 and p1 = max t0 t1 in
+      if p0 = tri_012 && p1 = tri_023 then begin
+        put_varint w.topology_buf 16;
+        put_mask w.bits_buf 1;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else if p0 = tri_013 && p1 = tri_123 then begin
+        put_varint w.topology_buf 16;
+        put_mask w.bits_buf 2;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else
+        let r0 = pack_tri (3 - a0) (3 - b0) (3 - c0) and r1 = pack_tri (3 - a1) (3 - b1) (3 - c1) in
+        let q0 = min r0 r1 and q1 = max r0 r1 in
+        if q0 = tri_012 && q1 = tri_023 then begin
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 1;
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 7;
+          put_mask w.bits_buf 1;
+          put_mask w.bits_buf 0;
           None
         end
-        else begin
-          write_explicit w.topology_buf tris;
-          Some Round_trip
+        else if q0 = tri_013 && q1 = tri_123 then begin
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 1;
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 7;
+          put_mask w.bits_buf 2;
+          put_mask w.bits_buf 0;
+          None
         end
+        else add_feature_general w tris
+    else add_feature_general w tris
+  end
+  else if n >= 9 && n mod 3 = 0 && try_fast_walk w tris (n / 3) then None
+  else add_feature_general w tris
