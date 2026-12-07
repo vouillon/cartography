@@ -40,6 +40,11 @@
  (modules test_codec)
  (libraries map_format spatial_geom geom_gen qcheck-core qcheck-core.runner))
 
+(test
+ (name test_map_chunk_v3)
+ (modules test_map_chunk_v3)
+ (libraries map_format))
+
 ; The reference indices of the Rust decoder's differential test (tricodec-rs):
 ;   dump_decoded MAP.map OUT.bin
 (executable
