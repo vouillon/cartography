@@ -134,3 +134,28 @@ let dict_build_index ~data ~ends ~n ~slots =
   match !impl with
   | Ocaml -> Reference.dict_build_index ~data ~ends ~n ~slots
   | Rust -> Rust.dict_build_index ~data ~ends ~n ~slots
+
+let check_sorted_int64 x ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_int64 x ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_int64 x ~pos ~len ~strict
+
+let check_sorted_int32 x ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_int32 x ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_int32 x ~pos ~len ~strict
+
+let check_sorted_int64_int64 x0 x1 ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_int64_int64 x0 x1 ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_int64_int64 x0 x1 ~pos ~len ~strict
+
+let check_sorted_int64_int32 x0 x1 ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_int64_int32 x0 x1 ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_int64_int32 x0 x1 ~pos ~len ~strict
+
+let check_sorted_int32_int32 x0 x1 ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_int32_int32 x0 x1 ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_int32_int32 x0 x1 ~pos ~len ~strict

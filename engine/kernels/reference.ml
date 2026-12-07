@@ -506,3 +506,81 @@ let dict_build_index ~data ~ends ~n ~slots =
     incr code
   done;
   !dup
+
+let check_sorted_int64 (x : Engine_buffer.int64s) ~pos ~len ~strict =
+  Engine_buffer.check_range x ~pos ~len;
+  let rec go i =
+    if i >= len then 0
+    else
+      let c = Int64.compare (A.unsafe_get x (pos + i - 1)) (A.unsafe_get x (pos + i)) in
+      if c > 0 then i
+      else if strict && c = 0 then -i
+      else go (i + 1)
+  in
+  if len <= 1 then 0 else go 1
+
+let check_sorted_int32 (x : Engine_buffer.int32s) ~pos ~len ~strict =
+  Engine_buffer.check_range x ~pos ~len;
+  let rec go i =
+    if i >= len then 0
+    else
+      let c = Int32.compare (A.unsafe_get x (pos + i - 1)) (A.unsafe_get x (pos + i)) in
+      if c > 0 then i
+      else if strict && c = 0 then -i
+      else go (i + 1)
+  in
+  if len <= 1 then 0 else go 1
+
+let check_sorted_int64_int64 (x0 : Engine_buffer.int64s) (x1 : Engine_buffer.int64s) ~pos ~len
+    ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range x1 ~pos ~len;
+  let rec go i =
+    if i >= len then 0
+    else
+      let c0 = Int64.compare (A.unsafe_get x0 (pos + i - 1)) (A.unsafe_get x0 (pos + i)) in
+      if c0 > 0 then i
+      else if c0 = 0 then
+        let c1 = Int64.compare (A.unsafe_get x1 (pos + i - 1)) (A.unsafe_get x1 (pos + i)) in
+        if c1 > 0 then i
+        else if strict && c1 = 0 then -i
+        else go (i + 1)
+      else go (i + 1)
+  in
+  if len <= 1 then 0 else go 1
+
+let check_sorted_int64_int32 (x0 : Engine_buffer.int64s) (x1 : Engine_buffer.int32s) ~pos ~len
+    ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range x1 ~pos ~len;
+  let rec go i =
+    if i >= len then 0
+    else
+      let c0 = Int64.compare (A.unsafe_get x0 (pos + i - 1)) (A.unsafe_get x0 (pos + i)) in
+      if c0 > 0 then i
+      else if c0 = 0 then
+        let c1 = Int32.compare (A.unsafe_get x1 (pos + i - 1)) (A.unsafe_get x1 (pos + i)) in
+        if c1 > 0 then i
+        else if strict && c1 = 0 then -i
+        else go (i + 1)
+      else go (i + 1)
+  in
+  if len <= 1 then 0 else go 1
+
+let check_sorted_int32_int32 (x0 : Engine_buffer.int32s) (x1 : Engine_buffer.int32s) ~pos ~len
+    ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range x1 ~pos ~len;
+  let rec go i =
+    if i >= len then 0
+    else
+      let c0 = Int32.compare (A.unsafe_get x0 (pos + i - 1)) (A.unsafe_get x0 (pos + i)) in
+      if c0 > 0 then i
+      else if c0 = 0 then
+        let c1 = Int32.compare (A.unsafe_get x1 (pos + i - 1)) (A.unsafe_get x1 (pos + i)) in
+        if c1 > 0 then i
+        else if strict && c1 = 0 then -i
+        else go (i + 1)
+      else go (i + 1)
+  in
+  if len <= 1 then 0 else go 1

@@ -172,6 +172,12 @@ let add t (cols : Column.any array) =
         t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
         (t.row + i - 1) (show t cols t.sorted_by (i - 1))
     in
+    let handle_res r =
+      if r > 0 then fail_order r
+      else if r < 0 then
+        let i = -r in
+        duplicate t (List.hd t.keys) cols i (t.row + i - 1) (t.row + i)
+    in
     let fast_handled =
       match (t.sorted_by, t.keys) with
       | [ k0 ], ([] | [ { key = [ _ ]; rest = []; _ } ])
@@ -181,43 +187,12 @@ let add t (cols : Column.any array) =
           | Some col0 ->
               let is_unique = t.keys <> [] in
               check_boundary is_unique;
-              (match col0 with
-              | I64 x ->
-                  let prev = ref (Bigarray.Array1.unsafe_get x 0) in
-                  if is_unique then begin
-                    let kc = List.hd t.keys in
-                    for i = 1 to n - 1 do
-                      let cur = Bigarray.Array1.unsafe_get x i in
-                      let c = Int64.compare !prev cur in
-                      if c > 0 then fail_order i
-                      else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
-                      prev := cur
-                    done
-                  end
-                  else
-                    for i = 1 to n - 1 do
-                      let cur = Bigarray.Array1.unsafe_get x i in
-                      if Int64.compare !prev cur > 0 then fail_order i;
-                      prev := cur
-                    done
-              | I32 x ->
-                  let prev = ref (Bigarray.Array1.unsafe_get x 0) in
-                  if is_unique then begin
-                    let kc = List.hd t.keys in
-                    for i = 1 to n - 1 do
-                      let cur = Bigarray.Array1.unsafe_get x i in
-                      let c = Int32.compare !prev cur in
-                      if c > 0 then fail_order i
-                      else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
-                      prev := cur
-                    done
-                  end
-                  else
-                    for i = 1 to n - 1 do
-                      let cur = Bigarray.Array1.unsafe_get x i in
-                      if Int32.compare !prev cur > 0 then fail_order i;
-                      prev := cur
-                    done);
+              let r =
+                match col0 with
+                | I64 x -> Engine_kernels.Active.check_sorted_int64 x ~pos:0 ~len:n ~strict:is_unique
+                | I32 x -> Engine_kernels.Active.check_sorted_int32 x ~pos:0 ~len:n ~strict:is_unique
+              in
+              handle_res r;
               true)
       | [ k0; k1 ], ([] | [ { key = [ _; _ ]; rest = []; _ } ])
         when t.keys = [] || (List.hd t.keys).key = [ k0; k1 ] -> (
@@ -225,86 +200,23 @@ let add t (cols : Column.any array) =
           | Some (I64 x0), Some (I64 x1) ->
               let is_unique = t.keys <> [] in
               check_boundary is_unique;
-              let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
-              and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
-              if is_unique then begin
-                let kc = List.hd t.keys in
-                for i = 1 to n - 1 do
-                  let c0 = Bigarray.Array1.unsafe_get x0 i
-                  and c1 = Bigarray.Array1.unsafe_get x1 i in
-                  let cmp0 = Int64.compare !p0 c0 in
-                  let c = if cmp0 <> 0 then cmp0 else Int64.compare !p1 c1 in
-                  if c > 0 then fail_order i
-                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
-                  p0 := c0;
-                  p1 := c1
-                done
-              end
-              else
-                for i = 1 to n - 1 do
-                  let c0 = Bigarray.Array1.unsafe_get x0 i
-                  and c1 = Bigarray.Array1.unsafe_get x1 i in
-                  let cmp0 = Int64.compare !p0 c0 in
-                  if cmp0 > 0 || (cmp0 = 0 && Int64.compare !p1 c1 > 0) then fail_order i;
-                  p0 := c0;
-                  p1 := c1
-                done;
+              handle_res
+                (Engine_kernels.Active.check_sorted_int64_int64 x0 x1 ~pos:0 ~len:n
+                   ~strict:is_unique);
               true
           | Some (I64 x0), Some (I32 x1) ->
               let is_unique = t.keys <> [] in
               check_boundary is_unique;
-              let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
-              and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
-              if is_unique then begin
-                let kc = List.hd t.keys in
-                for i = 1 to n - 1 do
-                  let c0 = Bigarray.Array1.unsafe_get x0 i
-                  and c1 = Bigarray.Array1.unsafe_get x1 i in
-                  let cmp0 = Int64.compare !p0 c0 in
-                  let c = if cmp0 <> 0 then cmp0 else Int32.compare !p1 c1 in
-                  if c > 0 then fail_order i
-                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
-                  p0 := c0;
-                  p1 := c1
-                done
-              end
-              else
-                for i = 1 to n - 1 do
-                  let c0 = Bigarray.Array1.unsafe_get x0 i
-                  and c1 = Bigarray.Array1.unsafe_get x1 i in
-                  let cmp0 = Int64.compare !p0 c0 in
-                  if cmp0 > 0 || (cmp0 = 0 && Int32.compare !p1 c1 > 0) then fail_order i;
-                  p0 := c0;
-                  p1 := c1
-                done;
+              handle_res
+                (Engine_kernels.Active.check_sorted_int64_int32 x0 x1 ~pos:0 ~len:n
+                   ~strict:is_unique);
               true
           | Some (I32 x0), Some (I32 x1) ->
               let is_unique = t.keys <> [] in
               check_boundary is_unique;
-              let p0 = ref (Bigarray.Array1.unsafe_get x0 0)
-              and p1 = ref (Bigarray.Array1.unsafe_get x1 0) in
-              if is_unique then begin
-                let kc = List.hd t.keys in
-                for i = 1 to n - 1 do
-                  let c0 = Bigarray.Array1.unsafe_get x0 i
-                  and c1 = Bigarray.Array1.unsafe_get x1 i in
-                  let cmp0 = Int32.compare !p0 c0 in
-                  let c = if cmp0 <> 0 then cmp0 else Int32.compare !p1 c1 in
-                  if c > 0 then fail_order i
-                  else if c = 0 then duplicate t kc cols i (t.row + i - 1) (t.row + i);
-                  p0 := c0;
-                  p1 := c1
-                done
-              end
-              else
-                for i = 1 to n - 1 do
-                  let c0 = Bigarray.Array1.unsafe_get x0 i
-                  and c1 = Bigarray.Array1.unsafe_get x1 i in
-                  let cmp0 = Int32.compare !p0 c0 in
-                  if cmp0 > 0 || (cmp0 = 0 && Int32.compare !p1 c1 > 0) then fail_order i;
-                  p0 := c0;
-                  p1 := c1
-                done;
+              handle_res
+                (Engine_kernels.Active.check_sorted_int32_int32 x0 x1 ~pos:0 ~len:n
+                   ~strict:is_unique);
               true
           | _ -> false)
       | [], [] -> true

@@ -154,4 +154,16 @@ module type S = sig
     n:int ->
     slots:Engine_buffer.int32s ->
     int
+
+  val check_sorted_int64 : Engine_buffer.int64s -> pos:int -> len:int -> strict:bool -> int
+  val check_sorted_int32 : Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
+
+  val check_sorted_int64_int64 :
+    Engine_buffer.int64s -> Engine_buffer.int64s -> pos:int -> len:int -> strict:bool -> int
+
+  val check_sorted_int64_int32 :
+    Engine_buffer.int64s -> Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
+
+  val check_sorted_int32_int32 :
+    Engine_buffer.int32s -> Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
 end

@@ -217,6 +217,43 @@ external dict_build_index_unsafe :
   Engine_buffer.int32s ->
   int = "caml_osmk_dict_build_index"
 
+external check_sorted_int64_unsafe :
+  Engine_buffer.int64s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_check_sorted_int64_byte" "caml_osmk_check_sorted_int64"
+[@@noalloc]
+
+external check_sorted_int32_unsafe :
+  Engine_buffer.int32s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_check_sorted_int32_byte" "caml_osmk_check_sorted_int32"
+[@@noalloc]
+
+external check_sorted_int64_int64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_check_sorted_int64_int64_byte" "caml_osmk_check_sorted_int64_int64"
+[@@noalloc]
+
+external check_sorted_int64_int32_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_check_sorted_int64_int32_byte" "caml_osmk_check_sorted_int64_int32"
+[@@noalloc]
+
+external check_sorted_int32_int32_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_check_sorted_int32_int32_byte" "caml_osmk_check_sorted_int32_int32"
+[@@noalloc]
+
 let min_max_int64 x ~pos ~len =
   Engine_buffer.check_range x ~pos ~len;
   if len = 0 then invalid_arg "min_max_int64: empty range";
@@ -350,3 +387,26 @@ let dict_build_index ~data ~ends ~n ~slots =
     if total < 0 || total > Bigarray.Array1.dim data then invalid_arg "dict_build_index: ends past data"
   end;
   dict_build_index_unsafe data ends n slots
+
+let check_sorted_int64 x ~pos ~len ~strict =
+  Engine_buffer.check_range x ~pos ~len;
+  check_sorted_int64_unsafe x pos len (if strict then 1 else 0)
+
+let check_sorted_int32 x ~pos ~len ~strict =
+  Engine_buffer.check_range x ~pos ~len;
+  check_sorted_int32_unsafe x pos len (if strict then 1 else 0)
+
+let check_sorted_int64_int64 x0 x1 ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range x1 ~pos ~len;
+  check_sorted_int64_int64_unsafe x0 x1 pos len (if strict then 1 else 0)
+
+let check_sorted_int64_int32 x0 x1 ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range x1 ~pos ~len;
+  check_sorted_int64_int32_unsafe x0 x1 pos len (if strict then 1 else 0)
+
+let check_sorted_int32_int32 x0 x1 ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range x1 ~pos ~len;
+  check_sorted_int32_int32_unsafe x0 x1 pos len (if strict then 1 else 0)

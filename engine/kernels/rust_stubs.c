@@ -59,6 +59,14 @@ extern uintptr_t osmk_unpack_delta_i32_checked(const uint64_t *words, uintptr_t 
                                                uintptr_t len);
 extern int64_t osmk_lengths_to_offsets_i64(const int64_t *src, int64_t *offsets,
                                            uintptr_t len, int64_t max_elements);
+extern int64_t osmk_check_sorted_i64(const int64_t *ptr, uintptr_t len, uintptr_t strict);
+extern int64_t osmk_check_sorted_i32(const int32_t *ptr, uintptr_t len, uintptr_t strict);
+extern int64_t osmk_check_sorted_i64_i64(const int64_t *p0, const int64_t *p1,
+                                         uintptr_t len, uintptr_t strict);
+extern int64_t osmk_check_sorted_i64_i32(const int64_t *p0, const int32_t *p1,
+                                         uintptr_t len, uintptr_t strict);
+extern int64_t osmk_check_sorted_i32_i32(const int32_t *p0, const int32_t *p1,
+                                         uintptr_t len, uintptr_t strict);
 
 /* An empty Bigarray may have a NULL data pointer, and NULL + pos is undefined
    in C, so the empty range never computes an address. */
@@ -462,4 +470,78 @@ value caml_osmk_lengths_to_offsets_int64_byte(value src, value pos, value offset
 {
   return Val_long(caml_osmk_lengths_to_offsets_int64(
       src, Long_val(pos), offsets, Long_val(len), Int64_val(max_elements)));
+}
+
+intnat caml_osmk_check_sorted_int64(value ba, intnat pos, intnat len, intnat strict)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i64((const int64_t *)Caml_ba_data_val(ba) + pos,
+                                       (uintptr_t)len, (uintptr_t)strict);
+}
+
+value caml_osmk_check_sorted_int64_byte(value ba, value pos, value len, value strict)
+{
+  return Val_long(caml_osmk_check_sorted_int64(ba, Long_val(pos), Long_val(len),
+                                               Long_val(strict)));
+}
+
+intnat caml_osmk_check_sorted_int32(value ba, intnat pos, intnat len, intnat strict)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i32((const int32_t *)Caml_ba_data_val(ba) + pos,
+                                       (uintptr_t)len, (uintptr_t)strict);
+}
+
+value caml_osmk_check_sorted_int32_byte(value ba, value pos, value len, value strict)
+{
+  return Val_long(caml_osmk_check_sorted_int32(ba, Long_val(pos), Long_val(len),
+                                               Long_val(strict)));
+}
+
+intnat caml_osmk_check_sorted_int64_int64(value b0, value b1, intnat pos, intnat len,
+                                          intnat strict)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i64_i64((const int64_t *)Caml_ba_data_val(b0) + pos,
+                                           (const int64_t *)Caml_ba_data_val(b1) + pos,
+                                           (uintptr_t)len, (uintptr_t)strict);
+}
+
+value caml_osmk_check_sorted_int64_int64_byte(value b0, value b1, value pos, value len,
+                                              value strict)
+{
+  return Val_long(caml_osmk_check_sorted_int64_int64(b0, b1, Long_val(pos), Long_val(len),
+                                                     Long_val(strict)));
+}
+
+intnat caml_osmk_check_sorted_int64_int32(value b0, value b1, intnat pos, intnat len,
+                                          intnat strict)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i64_i32((const int64_t *)Caml_ba_data_val(b0) + pos,
+                                           (const int32_t *)Caml_ba_data_val(b1) + pos,
+                                           (uintptr_t)len, (uintptr_t)strict);
+}
+
+value caml_osmk_check_sorted_int64_int32_byte(value b0, value b1, value pos, value len,
+                                              value strict)
+{
+  return Val_long(caml_osmk_check_sorted_int64_int32(b0, b1, Long_val(pos), Long_val(len),
+                                                     Long_val(strict)));
+}
+
+intnat caml_osmk_check_sorted_int32_int32(value b0, value b1, intnat pos, intnat len,
+                                          intnat strict)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i32_i32((const int32_t *)Caml_ba_data_val(b0) + pos,
+                                           (const int32_t *)Caml_ba_data_val(b1) + pos,
+                                           (uintptr_t)len, (uintptr_t)strict);
+}
+
+value caml_osmk_check_sorted_int32_int32_byte(value b0, value b1, value pos, value len,
+                                              value strict)
+{
+  return Val_long(caml_osmk_check_sorted_int32_int32(b0, b1, Long_val(pos), Long_val(len),
+                                                     Long_val(strict)));
 }

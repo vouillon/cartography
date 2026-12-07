@@ -1066,3 +1066,198 @@ pub unsafe extern "C" fn osmk_lengths_to_offsets_i64(
     }
     -1
 }
+
+/// Checks whether `src[0..len]` is sorted ascending (strictly if `strict != 0`).
+/// Returns 0 if valid, `i` (> 0) if `src[i] < src[i-1]`, or `-i` (< 0) if `strict != 0`
+/// and `src[i] == src[i-1]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i64(ptr: *const i64, len: usize, strict: usize) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let s = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut prev = s[0];
+    if strict != 0 {
+        for i in 1..len {
+            let cur = s[i];
+            if cur <= prev {
+                return if cur < prev { i as i64 } else { -(i as i64) };
+            }
+            prev = cur;
+        }
+    } else {
+        for i in 1..len {
+            let cur = s[i];
+            if cur < prev {
+                return i as i64;
+            }
+            prev = cur;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i32(ptr: *const i32, len: usize, strict: usize) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let s = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut prev = s[0];
+    if strict != 0 {
+        for i in 1..len {
+            let cur = s[i];
+            if cur <= prev {
+                return if cur < prev { i as i64 } else { -(i as i64) };
+            }
+            prev = cur;
+        }
+    } else {
+        for i in 1..len {
+            let cur = s[i];
+            if cur < prev {
+                return i as i64;
+            }
+            prev = cur;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i64_i64(
+    p0_ptr: *const i64,
+    p1_ptr: *const i64,
+    len: usize,
+    strict: usize,
+) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let s0 = unsafe { std::slice::from_raw_parts(p0_ptr, len) };
+    let s1 = unsafe { std::slice::from_raw_parts(p1_ptr, len) };
+    let mut p0 = s0[0];
+    let mut p1 = s1[0];
+    if strict != 0 {
+        for i in 1..len {
+            let c0 = s0[i];
+            let c1 = s1[i];
+            if c0 < p0 {
+                return i as i64;
+            }
+            if c0 == p0 {
+                if c1 < p1 {
+                    return i as i64;
+                }
+                if c1 == p1 {
+                    return -(i as i64);
+                }
+            }
+            p0 = c0;
+            p1 = c1;
+        }
+    } else {
+        for i in 1..len {
+            let c0 = s0[i];
+            let c1 = s1[i];
+            if c0 < p0 || (c0 == p0 && c1 < p1) {
+                return i as i64;
+            }
+            p0 = c0;
+            p1 = c1;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i64_i32(
+    p0_ptr: *const i64,
+    p1_ptr: *const i32,
+    len: usize,
+    strict: usize,
+) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let s0 = unsafe { std::slice::from_raw_parts(p0_ptr, len) };
+    let s1 = unsafe { std::slice::from_raw_parts(p1_ptr, len) };
+    let mut p0 = s0[0];
+    let mut p1 = s1[0];
+    if strict != 0 {
+        for i in 1..len {
+            let c0 = s0[i];
+            let c1 = s1[i];
+            if c0 < p0 {
+                return i as i64;
+            }
+            if c0 == p0 {
+                if c1 < p1 {
+                    return i as i64;
+                }
+                if c1 == p1 {
+                    return -(i as i64);
+                }
+            }
+            p0 = c0;
+            p1 = c1;
+        }
+    } else {
+        for i in 1..len {
+            let c0 = s0[i];
+            let c1 = s1[i];
+            if c0 < p0 || (c0 == p0 && c1 < p1) {
+                return i as i64;
+            }
+            p0 = c0;
+            p1 = c1;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i32_i32(
+    p0_ptr: *const i32,
+    p1_ptr: *const i32,
+    len: usize,
+    strict: usize,
+) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let s0 = unsafe { std::slice::from_raw_parts(p0_ptr, len) };
+    let s1 = unsafe { std::slice::from_raw_parts(p1_ptr, len) };
+    let mut p0 = s0[0];
+    let mut p1 = s1[0];
+    if strict != 0 {
+        for i in 1..len {
+            let c0 = s0[i];
+            let c1 = s1[i];
+            if c0 < p0 {
+                return i as i64;
+            }
+            if c0 == p0 {
+                if c1 < p1 {
+                    return i as i64;
+                }
+                if c1 == p1 {
+                    return -(i as i64);
+                }
+            }
+            p0 = c0;
+            p1 = c1;
+        }
+    } else {
+        for i in 1..len {
+            let c0 = s0[i];
+            let c1 = s1[i];
+            if c0 < p0 || (c0 == p0 && c1 < p1) {
+                return i as i64;
+            }
+            p0 = c0;
+            p1 = c1;
+        }
+    }
+    0
+}
