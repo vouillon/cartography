@@ -11,15 +11,18 @@ module Ivec = struct
 
   let create () = { a = Array.make 256 0; n = 0 }
 
-  let push v x =
-    if v.n = Array.length v.a then begin
-      let a = Array.make (2 * v.n) 0 in
-      Array.blit v.a 0 a 0 v.n;
-      v.a <- a
-    end;
-    Array.unsafe_set v.a v.n x;
-    v.n <- v.n + 1
+  let[@inline never] grow v =
+    let a = Array.make (2 * Array.length v.a) 0 in
+    Array.blit v.a 0 a 0 v.n;
+    v.a <- a
 
+  let[@inline always] push v x =
+    let n = v.n in
+    if n = Array.length v.a then grow v;
+    Array.unsafe_set v.a n x;
+    v.n <- n + 1
+
+  let[@inline always] clear v = v.n <- 0
   let sub v pos len = Array.sub v.a pos len
 end
 
@@ -108,60 +111,87 @@ let chunk_of (r : right) j =
 (* Right rows, [-1] giving nulls, as columns: gathered from the chunks they are in. *)
 let gather_right (r : right) (types : Type.any array) (rows : int array) =
   if Array.length r.starts = 2 then gather_all (r.get 0) rows
-  else if Array.for_all (fun j -> j < 0) rows then
-    Array.map
-      (fun (Type.Any ty) ->
-        let b = Column.Builder.create ~capacity:(Array.length rows) ty in
-        Array.iter (fun _ -> Column.Builder.add_null b) rows;
-        Column.Any (Column.Builder.finish b))
-      types
-  else begin
-    (* The chunks used, numbered locally. *)
-    let local = Int_tbl.create 4 and used = ref [] and count = ref 0 in
-    let last_c = ref (-1) and last_k = ref (-1) in
+  else
     let n = Array.length rows in
-    let ids = Array.make n (-1) in
+    let min_j = ref max_int and max_j = ref (-1) in
     for idx = 0 to n - 1 do
       let j = Array.unsafe_get rows idx in
       if j >= 0 then begin
-        let c = chunk_of r j in
-        let k =
-          if c = !last_c then !last_k
-          else
-            let k =
-              match Int_tbl.find_opt local c with
-              | Some k -> k
-              | None ->
-                  let k = !count in
-                  Int_tbl.add local c k;
-                  used := c :: !used;
-                  incr count;
-                  k
-            in
-            last_c := c;
-            last_k := k;
-            k
-        in
-        Array.unsafe_set ids idx k
+        if j < !min_j then min_j := j;
+        if j > !max_j then max_j := j
       end
     done;
-    let used = Array.of_list (List.rev !used) in
-    let offsets = Array.make n 0 in
-    for idx = 0 to n - 1 do
-      let j = Array.unsafe_get rows idx in
-      if j >= 0 then
-        Array.unsafe_set offsets idx
-          (j - Array.unsafe_get r.starts (Array.unsafe_get used (Array.unsafe_get ids idx)))
-    done;
-    let chunks = Array.map r.get used in
-    Array.mapi
-      (fun col (Type.Any ty) ->
-        Column.Any
-          (Column.gather_chunks
-             (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
-             ids offsets))
-      types
-  end
+    if !max_j < 0 then
+      Array.map
+        (fun (Type.Any ty) ->
+          let b = Column.Builder.create ~capacity:n ty in
+          for _ = 0 to n - 1 do
+            Column.Builder.add_null b
+          done;
+          Column.Any (Column.Builder.finish b))
+        types
+    else
+      let c0 = chunk_of r !min_j in
+      if !max_j < Array.unsafe_get r.starts (c0 + 1) then begin
+        let base = Array.unsafe_get r.starts c0 in
+        let local_rows =
+          if base = 0 then rows
+          else
+            let a = Array.make n (-1) in
+            for idx = 0 to n - 1 do
+              let j = Array.unsafe_get rows idx in
+              if j >= 0 then Array.unsafe_set a idx (j - base)
+            done;
+            a
+        in
+        gather_all (r.get c0) local_rows
+      end
+      else begin
+        (* The chunks used, numbered locally. *)
+        let local = Int_tbl.create 4 and used = ref [] and count = ref 0 in
+        let last_c = ref (-1) and last_k = ref (-1) in
+        let ids = Array.make n (-1) in
+        for idx = 0 to n - 1 do
+          let j = Array.unsafe_get rows idx in
+          if j >= 0 then begin
+            let c = chunk_of r j in
+            let k =
+              if c = !last_c then !last_k
+              else
+                let k =
+                  match Int_tbl.find_opt local c with
+                  | Some k -> k
+                  | None ->
+                      let k = !count in
+                      Int_tbl.add local c k;
+                      used := c :: !used;
+                      incr count;
+                      k
+                in
+                last_c := c;
+                last_k := k;
+                k
+            in
+            Array.unsafe_set ids idx k
+          end
+        done;
+        let used = Array.of_list (List.rev !used) in
+        let offsets = Array.make n 0 in
+        for idx = 0 to n - 1 do
+          let j = Array.unsafe_get rows idx in
+          if j >= 0 then
+            Array.unsafe_set offsets idx
+              (j - Array.unsafe_get r.starts (Array.unsafe_get used (Array.unsafe_get ids idx)))
+        done;
+        let chunks = Array.map r.get used in
+        Array.mapi
+          (fun col (Type.Any ty) ->
+            Column.Any
+              (Column.gather_chunks
+                 (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
+                 ids offsets))
+          types
+      end
 
 type merge_rkey =
   | R_none
@@ -180,8 +210,11 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
      task start anywhere in the key order). *)
   let sought = ref (right.seek = None) in
   let single = Array.length right.starts = 2 in
-  let push_fast_int (b : Batch.t) rk (get_left : int -> int) =
-    let c_start = ref 0 and c_stop = ref 0 and rk_cur = ref R_none in
+  (* Reusable output index buffers across batches. *)
+  let keep_buf = Ivec.create () in
+  let lrows_buf = Ivec.create () and rrows_buf = Ivec.create () in
+  let c_start = ref 0 and c_stop = ref 0 and rk_cur = ref R_none in
+  let push_fast_int (b : Batch.t) rk (lx64 : B.int64s option) (lx32 : B.int32s option) =
     let ensure_chunk j =
       let c = if single then 0 else chunk_of right j in
       c_start := Array.unsafe_get right.starts c;
@@ -194,26 +227,57 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         | Column.Ints32 rx, None -> R_i32 rx
         | _ -> R_cmp (Keys.compare_pairs b.columns left_keys rcols right_keys)
     in
+    (match !rk_cur with R_cmp _ -> rk_cur := R_none | _ -> ());
     let right_eq i j lv =
-      if j < !c_start || j >= !c_stop then ensure_chunk j;
+      if j < !c_start || j >= !c_stop || !rk_cur = R_none then ensure_chunk j;
       match !rk_cur with
       | R_i64 rx -> Int64.to_int (A.unsafe_get rx (j - !c_start)) = lv
       | R_i32 rx -> Int32.to_int (A.unsafe_get rx (j - !c_start)) = lv
       | R_cmp cmp -> cmp i (j - !c_start) = 0
       | R_none -> assert false
     in
-    let match_row i =
-      let lv = get_left i in
+    let finish_eq_scan i lv start_hi =
+      let hi = ref start_hi and stop_eq = ref false in
+      while (not !stop_eq) && !hi < m do
+        let j = !hi in
+        if j < !c_start || j >= !c_stop || !rk_cur = R_none then ensure_chunk j;
+        let base = !c_start and lim = int_min m !c_stop in
+        match !rk_cur with
+        | R_i64 rx ->
+            let p = ref j in
+            while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) = lv do
+              incr p
+            done;
+            hi := !p;
+            if !p < lim then stop_eq := true
+        | R_i32 rx ->
+            let p = ref j in
+            while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) = lv do
+              incr p
+            done;
+            hi := !p;
+            if !p < lim then stop_eq := true
+        | R_cmp cmp ->
+            let p = ref j in
+            while !p < lim && cmp i (!p - base) = 0 do
+              incr p
+            done;
+            hi := !p;
+            if !p < lim then stop_eq := true
+        | R_none -> assert false
+      done;
+      run_start := !lo;
+      run_stop := !hi;
+      has_prev_lv := true;
+      prev_lv := lv
+    in
+    let match_row i lv =
       if !has_prev_lv && !prev_lv = lv then ()
       else begin
-        if not !sought then begin
-          sought := true;
-          lo := int_max !lo (Option.get right.seek b.columns left_keys i)
-        end;
         let stop = ref false in
         while (not !stop) && !lo < m do
           let j = !lo in
-          if j < !c_start || j >= !c_stop then ensure_chunk j;
+          if j < !c_start || j >= !c_stop || !rk_cur = R_none then ensure_chunk j;
           let base = !c_start and lim = int_min m !c_stop in
           match !rk_cur with
           | R_i64 rx ->
@@ -265,71 +329,259 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
               if !p < lim then stop := true
           | R_none -> assert false
         done;
-        if not (!run_start = !lo && !run_stop > !run_start && right_eq i !run_start lv) then begin
-          let hi = ref !lo and stop_eq = ref false in
-          while (not !stop_eq) && !hi < m do
-            let j = !hi in
-            if j < !c_start || j >= !c_stop then ensure_chunk j;
-            let base = !c_start and lim = int_min m !c_stop in
-            match !rk_cur with
-            | R_i64 rx ->
-                let p = ref j in
-                while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) = lv do
-                  incr p
-                done;
-                hi := !p;
-                if !p < lim then stop_eq := true
-            | R_i32 rx ->
-                let p = ref j in
-                while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) = lv do
-                  incr p
-                done;
-                hi := !p;
-                if !p < lim then stop_eq := true
-            | R_cmp cmp ->
-                let p = ref j in
-                while !p < lim && cmp i (!p - base) = 0 do
-                  incr p
-                done;
-                hi := !p;
-                if !p < lim then stop_eq := true
-            | R_none -> assert false
-          done;
-          run_start := !lo;
-          run_stop := !hi
-        end;
-        has_prev_lv := true;
-        prev_lv := lv
+        if not (!run_start = !lo && !run_stop > !run_start && right_eq i !run_start lv) then
+          finish_eq_scan i lv !lo
+        else begin
+          has_prev_lv := true;
+          prev_lv := lv
+        end
       end
+    in
+    let nrows = match b.selection with None -> b.length | Some sel -> A.dim sel in
+    if nrows > 0 && not !sought then begin
+      sought := true;
+      let i0 = match b.selection with None -> 0 | Some sel -> Int32.to_int (A.unsafe_get sel 0) in
+      lo := int_max !lo (Option.get right.seek b.columns left_keys i0)
+    end;
+    let[@inline always] gallop_i64 (rx : B.int64s) base lim p0 lv =
+      let p = ref p0 in
+      if !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) < lv then begin
+        let step = ref 1 in
+        while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) < lv do
+          let nxt = !p + !step in
+          if nxt < lim && Int64.to_int (A.unsafe_get rx (nxt - base)) < lv then begin
+            p := nxt;
+            step := !step lsl 1
+          end
+          else begin
+            let a = ref (!p + 1) and hi_b = ref (int_min lim nxt) in
+            while !a < !hi_b do
+              let mid = (!a + !hi_b) lsr 1 in
+              if Int64.to_int (A.unsafe_get rx (mid - base)) < lv then a := mid + 1
+              else hi_b := mid
+            done;
+            p := !a
+          end
+        done
+      end;
+      !p
     in
     (match kind with
     | Logical.Semi | Logical.Anti ->
-        let keep = Ivec.create () in
+        Ivec.clear keep_buf;
         let semi = kind = Logical.Semi in
-        Batch.iter_rows b (fun i ->
-            match_row i;
-            if !run_stop > !run_start = semi then Ivec.push keep i);
-        push_selection sink b keep
+        (match (b.selection, lx64) with
+        | None, Some lx ->
+            let k = ref 0 in
+            while !k < nrows do
+              if !lo >= m then begin
+                if not semi then
+                  for i = !k to nrows - 1 do
+                    Ivec.push keep_buf i
+                  done;
+                k := nrows
+              end
+              else begin
+                if !lo < !c_start || !lo >= !c_stop || !rk_cur = R_none then ensure_chunk !lo;
+                let base = !c_start and lim = int_min m !c_stop in
+                match !rk_cur with
+                | R_i64 rx ->
+                    let i = ref !k in
+                    let cur_lo = ref !lo in
+                    let hp = ref !has_prev_lv and pv = ref !prev_lv in
+                    let pm = ref (!run_stop > !run_start) in
+                    let cont = ref true in
+                    while !cont && !i < nrows do
+                      let row = !i in
+                      let lv = Int64.to_int (A.unsafe_get lx row) in
+                      if !hp && !pv = lv then begin
+                        if !pm = semi then Ivec.push keep_buf row;
+                        incr i
+                      end
+                      else begin
+                        let p = gallop_i64 rx base lim !cur_lo lv in
+                        cur_lo := p;
+                        if p < lim then begin
+                          let matched = Int64.to_int (A.unsafe_get rx (p - base)) = lv in
+                          hp := true;
+                          pv := lv;
+                          pm := matched;
+                          if matched = semi then Ivec.push keep_buf row;
+                          incr i
+                        end
+                        else cont := false
+                      end
+                    done;
+                    k := !i;
+                    lo := !cur_lo;
+                    has_prev_lv := !hp;
+                    prev_lv := !pv;
+                    if !hp then begin
+                      run_start := !cur_lo;
+                      run_stop := if !pm then !cur_lo + 1 else !cur_lo
+                    end
+                | _ ->
+                    let row = !k in
+                    match_row row (Int64.to_int (A.unsafe_get lx row));
+                    if !run_stop > !run_start = semi then Ivec.push keep_buf row;
+                    incr k
+              end
+            done
+        | _ ->
+            for k = 0 to nrows - 1 do
+              let i = match b.selection with None -> k | Some sel -> Int32.to_int (A.unsafe_get sel k) in
+              let lv =
+                match lx64 with
+                | Some lx -> Int64.to_int (A.unsafe_get lx i)
+                | None -> (
+                    match lx32 with Some lx -> Int32.to_int (A.unsafe_get lx i) | None -> assert false)
+              in
+              match_row i lv;
+              if !run_stop > !run_start = semi then Ivec.push keep_buf i
+            done);
+        push_selection sink b keep_buf
     | Logical.Inner | Logical.Left ->
-        let lrows = Ivec.create () and rrows = Ivec.create () in
+        Ivec.clear lrows_buf;
+        Ivec.clear rrows_buf;
         let left = kind = Logical.Left in
-        Batch.iter_rows b (fun i ->
-            match_row i;
-            let rs = !run_start and re = !run_stop in
-            if re > rs then
-              for j = rs to re - 1 do
-                Ivec.push lrows i;
-                Ivec.push rrows j
-              done
-            else if left then begin
-              Ivec.push lrows i;
-              Ivec.push rrows (-1)
-            end);
-        let n = lrows.n in
+        (match (b.selection, lx64) with
+        | None, Some lx ->
+            let k = ref 0 in
+            while !k < nrows do
+              if !lo >= m then begin
+                if left then
+                  for i = !k to nrows - 1 do
+                    Ivec.push lrows_buf i;
+                    Ivec.push rrows_buf (-1)
+                  done;
+                k := nrows
+              end
+              else begin
+                if !lo < !c_start || !lo >= !c_stop || !rk_cur = R_none then ensure_chunk !lo;
+                let base = !c_start and lim = int_min m !c_stop in
+                match !rk_cur with
+                | R_i64 rx ->
+                    let i = ref !k in
+                    let cur_lo = ref !lo in
+                    let cur_rs = ref !run_start and cur_re = ref !run_stop in
+                    let hp = ref !has_prev_lv and pv = ref !prev_lv in
+                    let cont = ref true in
+                    while !cont && !i < nrows do
+                      let row = !i in
+                      let lv = Int64.to_int (A.unsafe_get lx row) in
+                      if !hp && !pv = lv then begin
+                        let rs = !cur_rs and re = !cur_re in
+                        if re > rs then
+                          for j = rs to re - 1 do
+                            Ivec.push lrows_buf row;
+                            Ivec.push rrows_buf j
+                          done
+                        else if left then begin
+                          Ivec.push lrows_buf row;
+                          Ivec.push rrows_buf (-1)
+                        end;
+                        incr i
+                      end
+                      else begin
+                        let p = gallop_i64 rx base lim !cur_lo lv in
+                        cur_lo := p;
+                        if p < lim then begin
+                          if Int64.to_int (A.unsafe_get rx (p - base)) = lv then begin
+                            let q = ref (p + 1) in
+                            while !q < lim && Int64.to_int (A.unsafe_get rx (!q - base)) = lv do
+                              incr q
+                            done;
+                            if !q < lim then begin
+                              let re = !q in
+                              cur_rs := p;
+                              cur_re := re;
+                              hp := true;
+                              pv := lv;
+                              for j = p to re - 1 do
+                                Ivec.push lrows_buf row;
+                                Ivec.push rrows_buf j
+                              done;
+                              incr i
+                            end
+                            else begin
+                              lo := p;
+                              finish_eq_scan row lv !q;
+                              let rs = !run_start and re = !run_stop in
+                              cur_rs := rs;
+                              cur_re := re;
+                              hp := true;
+                              pv := lv;
+                              for j = rs to re - 1 do
+                                Ivec.push lrows_buf row;
+                                Ivec.push rrows_buf j
+                              done;
+                              incr i;
+                              cont := false
+                            end
+                          end
+                          else begin
+                            cur_rs := p;
+                            cur_re := p;
+                            hp := true;
+                            pv := lv;
+                            if left then begin
+                              Ivec.push lrows_buf row;
+                              Ivec.push rrows_buf (-1)
+                            end;
+                            incr i
+                          end
+                        end
+                        else cont := false
+                      end
+                    done;
+                    k := !i;
+                    lo := !cur_lo;
+                    run_start := !cur_rs;
+                    run_stop := !cur_re;
+                    has_prev_lv := !hp;
+                    prev_lv := !pv
+                | _ ->
+                    let row = !k in
+                    match_row row (Int64.to_int (A.unsafe_get lx row));
+                    let rs = !run_start and re = !run_stop in
+                    if re > rs then
+                      for j = rs to re - 1 do
+                        Ivec.push lrows_buf row;
+                        Ivec.push rrows_buf j
+                      done
+                    else if left then begin
+                      Ivec.push lrows_buf row;
+                      Ivec.push rrows_buf (-1)
+                    end;
+                    incr k
+              end
+            done
+        | _ ->
+            for k = 0 to nrows - 1 do
+              let i = match b.selection with None -> k | Some sel -> Int32.to_int (A.unsafe_get sel k) in
+              let lv =
+                match lx64 with
+                | Some lx -> Int64.to_int (A.unsafe_get lx i)
+                | None -> (
+                    match lx32 with Some lx -> Int32.to_int (A.unsafe_get lx i) | None -> assert false)
+              in
+              match_row i lv;
+              let rs = !run_start and re = !run_stop in
+              if re > rs then
+                for j = rs to re - 1 do
+                  Ivec.push lrows_buf i;
+                  Ivec.push rrows_buf j
+                done
+              else if left then begin
+                Ivec.push lrows_buf i;
+                Ivec.push rrows_buf (-1)
+              end
+            done);
+        let n = lrows_buf.n in
         let pos = ref 0 in
         while !pos < n do
           let len = int_min batch_size (n - !pos) in
-          let l = Ivec.sub lrows !pos len and r = Ivec.sub rrows !pos len in
+          let l = Ivec.sub lrows_buf !pos len and r = Ivec.sub rrows_buf !pos len in
           sink.push
             {
               length = len;
@@ -429,8 +681,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     | [ lk ], [ rk ] -> (
         let (Column.Any lc) = Array.unsafe_get b.columns lk in
         match (Column.data lc, Column.validity lc) with
-        | Column.Ints lx, None -> push_fast_int b rk (fun i -> Int64.to_int (A.unsafe_get lx i))
-        | Column.Ints32 lx, None -> push_fast_int b rk (fun i -> Int32.to_int (A.unsafe_get lx i))
+        | Column.Ints lx, None -> push_fast_int b rk (Some lx) None
+        | Column.Ints32 lx, None -> push_fast_int b rk None (Some lx)
         | _ ->
             has_prev_lv := false;
             push_general b)

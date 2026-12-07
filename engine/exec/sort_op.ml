@@ -58,12 +58,20 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
       done;
       if !ok then l0 else 0
   in
+  let uniform_shift =
+    if uniform > 0 && uniform land (uniform - 1) = 0 then
+      let rec ctz x s = if x <= 1 then s else ctz (x lsr 1) (s + 1) in
+      ctz uniform 0
+    else -1
+  in
+  let uniform_mask = uniform - 1 in
   let chunk_of r =
-    if uniform > 0 then r / uniform
+    if uniform_shift >= 0 then r lsr uniform_shift
+    else if uniform > 0 then r / uniform
     else begin
       let lo = ref 0 and hi = ref (nchunks - 1) in
       while !lo < !hi do
-        let mid = (!lo + !hi + 1) / 2 in
+        let mid = (!lo + !hi + 1) lsr 1 in
         if Array.unsafe_get starts mid <= r then lo := mid else hi := mid - 1
       done;
       !lo
@@ -82,19 +90,38 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
         in
         fun ids offsets -> Column.Any (g ~nulls:false ids offsets))
   in
+  (* Reuse [ids]/[offsets] across full [batch_size] batches; allocate a shorter pair only
+     for a trailing partial batch. When [nchunks = 1], [ids] is unused by
+     [chunk_gatherer_unchecked ~nulls:false]. *)
+  let full_len = min batch_size n in
+  let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
+  let full_offs = Array.make full_len 0 in
   let pos = ref 0 in
   while !pos < n do
-    let len = min batch_size (n - !pos) in
-    let ids = Array.make len 0 and offsets = Array.make len 0 in
+    let base = !pos in
+    let len = min batch_size (n - base) in
+    let ids =
+      if nchunks <= 1 then full_ids
+      else if len = full_len then full_ids
+      else Array.make len 0
+    in
+    let offsets = if len = full_len then full_offs else Array.make len 0 in
     if nchunks = 1 then
       for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (!pos + k) in
+        let r = Array.unsafe_get order (base + k) in
         if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         Array.unsafe_set offsets k r
       done
+    else if uniform_shift >= 0 then
+      for k = 0 to len - 1 do
+        let r = Array.unsafe_get order (base + k) in
+        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
+        Array.unsafe_set ids k (r lsr uniform_shift);
+        Array.unsafe_set offsets k (r land uniform_mask)
+      done
     else if uniform > 0 then
       for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (!pos + k) in
+        let r = Array.unsafe_get order (base + k) in
         if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         let c = r / uniform in
         Array.unsafe_set ids k c;
@@ -102,14 +129,14 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
       done
     else
       for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (!pos + k) in
+        let r = Array.unsafe_get order (base + k) in
         if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         let c = chunk_of r in
         Array.unsafe_set ids k c;
         Array.unsafe_set offsets k (r - Array.unsafe_get starts c)
       done;
     emit (Array.map (fun g -> g ids offsets) gatherers);
-    pos := !pos + len
+    pos := base + len
   done
 
 (* Runs whose last row is not after the next run's first row: their concatenation is
