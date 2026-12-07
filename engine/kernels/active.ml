@@ -549,3 +549,23 @@ let copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len =
   match !impl with
   | Ocaml -> Reference.copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len
   | Rust -> Rust.copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len
+
+let hilbert_key ~order x y =
+  match !impl with
+  | Ocaml -> Reference.hilbert_key ~order x y
+  | Rust -> Rust.hilbert_key ~order x y
+
+let hilbert_of_lon_lat lon lat =
+  match !impl with
+  | Ocaml -> Reference.hilbert_of_lon_lat lon lat
+  | Rust -> Rust.hilbert_of_lon_lat lon lat
+
+let hilbert_of_lon_lat_i32_batch ~lons ~lats ~dst ~len =
+  match !impl with
+  | Ocaml -> Reference.hilbert_of_lon_lat_i32_batch ~lons ~lats ~dst ~len
+  | Rust -> Rust.hilbert_of_lon_lat_i32_batch ~lons ~lats ~dst ~len
+
+let hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len =
+  match !impl with
+  | Ocaml -> Reference.hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len
+  | Rust -> Rust.hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len

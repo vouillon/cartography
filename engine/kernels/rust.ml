@@ -1581,8 +1581,55 @@ let try_copy_int_array_to_i32 arr ~pos ~dst ~dpos ~len =
   Engine_buffer.check_range dst ~pos:dpos ~len;
   try_copy_int_array_to_i32_unsafe arr pos dst dpos len
 
+external hilbert_key_unsafe :
+  (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_hilbert_key_byte" "caml_osmk_hilbert_key"
+[@@noalloc]
+
+external hilbert_of_lon_lat_i32_batch_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_hilbert_of_lon_lat_i32_batch_byte" "caml_osmk_hilbert_of_lon_lat_i32_batch"
+[@@noalloc]
+
+external hilbert_of_lon_lat_i64_batch_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_hilbert_of_lon_lat_i64_batch_byte" "caml_osmk_hilbert_of_lon_lat_i64_batch"
+[@@noalloc]
+
 let copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len =
   if pos < 0 || len < 0 || pos + len > Array.length arr then
     invalid_arg "copy_int_array_to_i64: arr range";
   Engine_buffer.check_range dst ~pos:dpos ~len;
   copy_int_array_to_i64_unsafe arr pos dst dpos len
+
+let hilbert_key ~order x y =
+  if order < 1 || order > 31 then invalid_arg "Hilbert.key: order";
+  let n = 1 lsl order in
+  if x < 0 || x >= n || y < 0 || y >= n then invalid_arg "Hilbert.key: coordinates";
+  hilbert_key_unsafe order x y
+
+let hilbert_of_lon_lat lon lat =
+  let x = (lon + 1_800_000_000) / 2 and y = lat + 900_000_000 in
+  if x < 0 || x >= 0x8000_0000 || y < 0 || y >= 0x8000_0000 then
+    invalid_arg "Hilbert.key: coordinates";
+  hilbert_key_unsafe 31 x y
+
+let hilbert_of_lon_lat_i32_batch ~lons ~lats ~dst ~len =
+  Engine_buffer.check_range lons ~pos:0 ~len;
+  Engine_buffer.check_range lats ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  hilbert_of_lon_lat_i32_batch_unsafe lons lats dst len <> 0
+
+let hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len =
+  Engine_buffer.check_range lons ~pos:0 ~len;
+  Engine_buffer.check_range lats ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  hilbert_of_lon_lat_i64_batch_unsafe lons lats dst len <> 0

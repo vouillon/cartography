@@ -1984,3 +1984,101 @@ let copy_int_array_to_i64 (arr : int array) ~pos ~(dst : Engine_buffer.int64s) ~
   for k = 0 to len - 1 do
     A.unsafe_set dst (dpos + k) (Int64.of_int (Array.unsafe_get arr (pos + k)))
   done
+
+let[@inline always] spread31 v =
+  let x = (v lor (v lsl 16)) land 0x0000_FFFF_0000_FFFF in
+  let x = (x lor (x lsl 8)) land 0x00FF_00FF_00FF_00FF in
+  let x = (x lor (x lsl 4)) land 0x0F0F_0F0F_0F0F_0F0F in
+  let x = (x lor (x lsl 2)) land 0x3333_3333_3333_3333 in
+  (x lor (x lsl 1)) land 0x5555_5555_5555_5555
+
+let hilbert_key ~order x y =
+  if order < 1 || order > 31 then invalid_arg "Hilbert.key: order";
+  let n = 1 lsl order in
+  if x < 0 || x >= n || y < 0 || y >= n then invalid_arg "Hilbert.key: coordinates";
+  let m = n - 1 in
+  let a = x lxor y in
+  let b = m lxor a in
+  let c = m lxor (x lor y) in
+  let d = x land (m lxor y) in
+  let aa = a lor (b lsr 1) in
+  let bb = (a lsr 1) lxor a in
+  let cc = ((c lsr 1) lxor (b land (d lsr 1))) lxor c in
+  let dd = ((a land (c lsr 1)) lxor (d lsr 1)) lxor d in
+  let aa, bb, cc, dd =
+    if order <= 2 then (aa, bb, cc, dd)
+    else
+      let ab = aa lxor bb in
+      ( (aa land (aa lsr 2)) lxor (bb land (bb lsr 2)),
+        (aa land (bb lsr 2)) lxor (bb land (ab lsr 2)),
+        cc lxor (aa land (cc lsr 2)) lxor (bb land (dd lsr 2)),
+        dd lxor (bb land (cc lsr 2)) lxor (ab land (dd lsr 2)) )
+  in
+  let aa, bb, cc, dd =
+    if order <= 4 then (aa, bb, cc, dd)
+    else
+      let ab = aa lxor bb in
+      ( (aa land (aa lsr 4)) lxor (bb land (bb lsr 4)),
+        (aa land (bb lsr 4)) lxor (bb land (ab lsr 4)),
+        cc lxor (aa land (cc lsr 4)) lxor (bb land (dd lsr 4)),
+        dd lxor (bb land (cc lsr 4)) lxor (ab land (dd lsr 4)) )
+  in
+  let aa, bb, cc, dd =
+    if order <= 8 then (aa, bb, cc, dd)
+    else
+      let ab = aa lxor bb in
+      ( (aa land (aa lsr 8)) lxor (bb land (bb lsr 8)),
+        (aa land (bb lsr 8)) lxor (bb land (ab lsr 8)),
+        cc lxor (aa land (cc lsr 8)) lxor (bb land (dd lsr 8)),
+        dd lxor (bb land (cc lsr 8)) lxor (ab land (dd lsr 8)) )
+  in
+  let cc, dd =
+    if order <= 16 then (cc, dd)
+    else
+      let ab = aa lxor bb in
+      ( cc lxor (aa land (cc lsr 16)) lxor (bb land (dd lsr 16)),
+        dd lxor (bb land (cc lsr 16)) lxor (ab land (dd lsr 16)) )
+  in
+  let fa = cc lxor (cc lsr 1) in
+  let fb = dd lxor (dd lsr 1) in
+  let i0 = x lxor y in
+  let i1 = fb lor (m lxor (i0 lor fa)) in
+  (spread31 i1 lsl 1) lor spread31 i0
+
+let hilbert_of_lon_lat lon lat = hilbert_key ~order:31 ((lon + 1_800_000_000) / 2) (lat + 900_000_000)
+
+let hilbert_of_lon_lat_i32_batch ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s)
+    ~(dst : Engine_buffer.int64s) ~len =
+  Engine_buffer.check_range lons ~pos:0 ~len;
+  Engine_buffer.check_range lats ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let rec go i =
+    if i >= len then true
+    else
+      let lon = Int32.to_int (A.unsafe_get lons i) and lat = Int32.to_int (A.unsafe_get lats i) in
+      let x = (lon + 1_800_000_000) / 2 and y = lat + 900_000_000 in
+      if lon < -1_800_000_000 || x >= 0x8000_0000 || y < 0 || y >= 0x8000_0000 then false
+      else begin
+        A.unsafe_set dst i (Int64.of_int (hilbert_key ~order:31 x y));
+        go (i + 1)
+      end
+  in
+  go 0
+
+let hilbert_of_lon_lat_i64_batch ~(lons : Engine_buffer.int64s) ~(lats : Engine_buffer.int64s)
+    ~(dst : Engine_buffer.int64s) ~len =
+  Engine_buffer.check_range lons ~pos:0 ~len;
+  Engine_buffer.check_range lats ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let rec go i =
+    if i >= len then true
+    else
+      let lon = Int64.to_int (A.unsafe_get lons i) and lat = Int64.to_int (A.unsafe_get lats i) in
+      let x = (lon + 1_800_000_000) / 2 and y = lat + 900_000_000 in
+      if lon < -1_800_000_000 || x >= 0x8000_0000 || y < 0 || y >= 0x8000_0000 then false
+      else begin
+        A.unsafe_set dst i (Int64.of_int (hilbert_key ~order:31 x y));
+        go (i + 1)
+      end
+  in
+  go 0

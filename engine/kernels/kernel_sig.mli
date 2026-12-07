@@ -735,4 +735,21 @@ module type S = sig
 
   val copy_int_array_to_i64 :
     int array -> pos:int -> dst:Engine_buffer.int64s -> dpos:int -> len:int -> unit
+
+  val hilbert_key : order:int -> int -> int -> int
+  val hilbert_of_lon_lat : int -> int -> int
+
+  val hilbert_of_lon_lat_i32_batch :
+    lons:Engine_buffer.int32s ->
+    lats:Engine_buffer.int32s ->
+    dst:Engine_buffer.int64s ->
+    len:int ->
+    bool
+
+  val hilbert_of_lon_lat_i64_batch :
+    lons:Engine_buffer.int64s ->
+    lats:Engine_buffer.int64s ->
+    dst:Engine_buffer.int64s ->
+    len:int ->
+    bool
 end

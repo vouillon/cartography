@@ -222,6 +222,11 @@ extern void osmk_copy_i32_to_tagged_ints(const int32_t *src, int64_t *dst, uintp
 extern void osmk_copy_i64_to_tagged_ints(const int64_t *src, int64_t *dst, uintptr_t len);
 extern uintptr_t osmk_try_copy_tagged_ints_to_i32(const int64_t *src, int32_t *dst, uintptr_t len);
 extern void osmk_copy_tagged_ints_to_i64(const int64_t *src, int64_t *dst, uintptr_t len);
+extern int64_t osmk_hilbert_key(uint32_t order, uint32_t x, uint32_t y);
+extern int32_t osmk_hilbert_of_lon_lat_i32_batch(const int32_t *lons, const int32_t *lats,
+                                                 int64_t *dst, uintptr_t len);
+extern int32_t osmk_hilbert_of_lon_lat_i64_batch(const int64_t *lons, const int64_t *lats,
+                                                 int64_t *dst, uintptr_t len);
 
 _Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
                "64-bit OCaml required");
@@ -1798,4 +1803,40 @@ value caml_osmk_copy_int_array_to_i64(value arr, intnat pos, value dst, intnat d
 value caml_osmk_copy_int_array_to_i64_byte(value arr, value pos, value dst, value dpos, value len)
 {
   return caml_osmk_copy_int_array_to_i64(arr, Long_val(pos), dst, Long_val(dpos), Long_val(len));
+}
+
+intnat caml_osmk_hilbert_key(intnat order, intnat x, intnat y)
+{
+  return (intnat)osmk_hilbert_key((uint32_t)order, (uint32_t)x, (uint32_t)y);
+}
+
+value caml_osmk_hilbert_key_byte(value order, value x, value y)
+{
+  return Val_long(caml_osmk_hilbert_key(Long_val(order), Long_val(x), Long_val(y)));
+}
+
+intnat caml_osmk_hilbert_of_lon_lat_i32_batch(value lons, value lats, value dst, intnat len)
+{
+  if (len == 0) return 1;
+  return (intnat)osmk_hilbert_of_lon_lat_i32_batch(
+      (const int32_t *)Caml_ba_data_val(lons), (const int32_t *)Caml_ba_data_val(lats),
+      (int64_t *)Caml_ba_data_val(dst), (uintptr_t)len);
+}
+
+value caml_osmk_hilbert_of_lon_lat_i32_batch_byte(value lons, value lats, value dst, value len)
+{
+  return Val_long(caml_osmk_hilbert_of_lon_lat_i32_batch(lons, lats, dst, Long_val(len)));
+}
+
+intnat caml_osmk_hilbert_of_lon_lat_i64_batch(value lons, value lats, value dst, intnat len)
+{
+  if (len == 0) return 1;
+  return (intnat)osmk_hilbert_of_lon_lat_i64_batch(
+      (const int64_t *)Caml_ba_data_val(lons), (const int64_t *)Caml_ba_data_val(lats),
+      (int64_t *)Caml_ba_data_val(dst), (uintptr_t)len);
+}
+
+value caml_osmk_hilbert_of_lon_lat_i64_batch_byte(value lons, value lats, value dst, value len)
+{
+  return Val_long(caml_osmk_hilbert_of_lon_lat_i64_batch(lons, lats, dst, Long_val(len)));
 }

@@ -15,6 +15,7 @@
 open Rexpr
 module A = Bigarray.Array1
 module B = Engine_buffer
+module K = Engine_kernels.Active
 
 type 'a v = Col of 'a Column.t | Scalar of 'a option
 
@@ -1148,6 +1149,95 @@ and func : type f r. Batch.t -> r Type.t -> (f, r) Rexpr.args -> f -> r Column.t
                     else all_valid := false
                   done;
                   Column.of_bools ?validity:(if !all_valid then None else Some valid) out))
+      | _ -> func_generic b ret args f)
+  | Type.Int, Rexpr.Arg (e0, Rexpr.Arg (e1, Rexpr.Nil)) -> (
+      match (Rexpr.ty e0, Rexpr.ty e1) with
+      | Type.Int, Type.Int -> (
+          let c0 = column Type.Int n (go b e0) and c1 = column Type.Int n (go b e1) in
+          let v0 = Column.validity c0 and v1 = Column.validity c1 in
+          match (b.selection, v0, v1) with
+          | None, None, None ->
+              if Stdlib.( == ) f K.hilbert_of_lon_lat then (
+                let out = B.create B.int64 n in
+                (match (Column.data c0, Column.data c1) with
+                | Column.Ints32 a0, Column.Ints32 a1 ->
+                    if not (K.hilbert_of_lon_lat_i32_batch ~lons:a0 ~lats:a1 ~dst:out ~len:n) then
+                      for i = 0 to n - 1 do
+                        A.unsafe_set out i
+                          (Int64.of_int
+                             (f (Int32.to_int (A.unsafe_get a0 i))
+                                (Int32.to_int (A.unsafe_get a1 i))))
+                      done
+                | Column.Ints a0, Column.Ints a1 ->
+                    if not (K.hilbert_of_lon_lat_i64_batch ~lons:a0 ~lats:a1 ~dst:out ~len:n) then
+                      for i = 0 to n - 1 do
+                        A.unsafe_set out i
+                          (Int64.of_int
+                             (f (Int64.to_int (A.unsafe_get a0 i))
+                                (Int64.to_int (A.unsafe_get a1 i))))
+                      done
+                | Column.Ints32 a0, Column.Ints a1 ->
+                    for i = 0 to n - 1 do
+                      A.unsafe_set out i
+                        (Int64.of_int
+                           (f (Int32.to_int (A.unsafe_get a0 i)) (Int64.to_int (A.unsafe_get a1 i))))
+                    done
+                | Column.Ints a0, Column.Ints32 a1 ->
+                    for i = 0 to n - 1 do
+                      A.unsafe_set out i
+                        (Int64.of_int
+                           (f (Int64.to_int (A.unsafe_get a0 i)) (Int32.to_int (A.unsafe_get a1 i))))
+                    done);
+                Column.of_ints out)
+              else begin
+                let out = Column.Builder.create ~capacity:n Type.Int in
+                (match (Column.data c0, Column.data c1) with
+                | Column.Ints32 a0, Column.Ints32 a1 ->
+                    for i = 0 to n - 1 do
+                      Column.Builder.add_int out
+                        (f (Int32.to_int (A.unsafe_get a0 i)) (Int32.to_int (A.unsafe_get a1 i)))
+                    done
+                | Column.Ints a0, Column.Ints a1 ->
+                    for i = 0 to n - 1 do
+                      Column.Builder.add_int out
+                        (f (Int64.to_int (A.unsafe_get a0 i)) (Int64.to_int (A.unsafe_get a1 i)))
+                    done
+                | Column.Ints32 a0, Column.Ints a1 ->
+                    for i = 0 to n - 1 do
+                      Column.Builder.add_int out
+                        (f (Int32.to_int (A.unsafe_get a0 i)) (Int64.to_int (A.unsafe_get a1 i)))
+                    done
+                | Column.Ints a0, Column.Ints32 a1 ->
+                    for i = 0 to n - 1 do
+                      Column.Builder.add_int out
+                        (f (Int64.to_int (A.unsafe_get a0 i)) (Int32.to_int (A.unsafe_get a1 i)))
+                    done);
+                Column.Builder.finish out
+              end
+          | None, _, _ ->
+              let g0 = Column.getter c0 and g1 = Column.getter c1 in
+              let[@inline always] ok (v : B.uint8s option) i =
+                match v with None -> true | Some buf -> A.unsafe_get buf i <> 0
+              in
+              let out = Column.Builder.create ~capacity:n Type.Int in
+              for i = 0 to n - 1 do
+                if ok v0 i && ok v1 i then Column.Builder.add_int out (f (g0 i) (g1 i))
+                else Column.Builder.add_null out
+              done;
+              Column.Builder.finish out
+          | Some _, _, _ ->
+              let g0 = Column.getter c0 and g1 = Column.getter c1 in
+              let[@inline always] ok (v : B.uint8s option) i =
+                match v with None -> true | Some buf -> A.unsafe_get buf i <> 0
+              in
+              let active = Batch.active b in
+              let out = Column.Builder.create ~capacity:n Type.Int in
+              for i = 0 to n - 1 do
+                if Array.unsafe_get active i && ok v0 i && ok v1 i then
+                  Column.Builder.add_int out (f (g0 i) (g1 i))
+                else Column.Builder.add_null out
+              done;
+              Column.Builder.finish out)
       | _ -> func_generic b ret args f)
   | _ -> func_generic b ret args f
 

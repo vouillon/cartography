@@ -44,6 +44,12 @@ extern intptr_t osmk_clip_ring_full(
 extern intptr_t osmk_clip_out_drain(
     intptr_t *out_xs, intptr_t *out_ys, uintptr_t out_cap);
 
+extern void osmk_polylabel_search(
+    const int32_t *xs, const int32_t *ys, uintptr_t n_verts,
+    const intptr_t *rings_tagged, uintptr_t n_rings_plus_1,
+    int64_t ox, int64_t oy, double w, double hgt, double gx, double gy,
+    double precision, double *out_xy);
+
 /* Helper to get a non-volatile pointer to OCaml int array elements inside
    a [@@noalloc] stub (where no GC or concurrent OCaml write to this array occurs). */
 static inline const intptr_t *int_array_cptr(value arr, mlsize_t pos)
@@ -315,4 +321,36 @@ intnat caml_osmg_clip_out_drain(value out_xs, value out_ys, intnat out_pos)
 value caml_osmg_clip_out_drain_byte(value out_xs, value out_ys, value out_pos)
 {
   return Val_long(caml_osmg_clip_out_drain(out_xs, out_ys, Long_val(out_pos)));
+}
+
+/* ---- Polylabel ---- */
+
+value caml_osmg_polylabel_search(
+    value xs, value ys, value rings, intnat ox, intnat oy,
+    double w, double hgt, double gx, double gy, double precision, value out_xy)
+{
+  intnat n_verts = Caml_ba_array_val(xs)->dim[0];
+  mlsize_t n_rings_p1 = Wosize_val(rings);
+  double res[2] = { gx, gy };
+  if (n_verts > 0 && n_rings_p1 >= 2) {
+    osmk_polylabel_search(
+        (const int32_t *)Caml_ba_data_val(xs),
+        (const int32_t *)Caml_ba_data_val(ys),
+        (uintptr_t)n_verts,
+        int_array_cptr(rings, 0),
+        (uintptr_t)n_rings_p1,
+        (int64_t)ox, (int64_t)oy, w, hgt, gx, gy, precision, res);
+  }
+  Store_double_field(out_xy, 0, res[0]);
+  Store_double_field(out_xy, 1, res[1]);
+  return Val_unit;
+}
+
+value caml_osmg_polylabel_search_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_polylabel_search(
+      argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      Double_val(argv[5]), Double_val(argv[6]), Double_val(argv[7]),
+      Double_val(argv[8]), Double_val(argv[9]), argv[10]);
 }

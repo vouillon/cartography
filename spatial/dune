@@ -2,4 +2,4 @@
  (name spatial)
  (flags
   (:standard -open Prelude -alert ++poly))
- (libraries prelude engine))
+ (libraries prelude engine engine_kernels))
