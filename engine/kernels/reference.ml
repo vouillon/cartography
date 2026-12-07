@@ -1533,3 +1533,87 @@ let decode_delta_blocks_int32_checked (words : Engine_buffer.int64s) ~pos ~stop 
         else -2
   in
   go 0 pos acc
+
+let dict_probe_string
+    ~(base_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    ~(base_ends : Engine_buffer.int64s) ~base
+    ~(tail_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    ~(tail_ends : Engine_buffer.int64s) ~(slots : Engine_buffer.int32s) s =
+  let s_len = String.length s in
+  let h = ref 0x4bf29ce484222325 in
+  for k = 0 to s_len - 1 do
+    h := (!h lxor Char.code (String.unsafe_get s k)) * 0x100000001b3
+  done;
+  let mask = A.dim slots - 1 in
+  let rec eq_bytes (buf : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t)
+      o k =
+    k = s_len || (Char.equal (A.unsafe_get buf (o + k)) (String.unsafe_get s k) && eq_bytes buf o (k + 1))
+  in
+  let rec go i =
+    let c = A.unsafe_get slots i in
+    if Int32.equal c (-1l) then -i - 1
+    else
+      let cu = Int32.to_int c in
+      let buf, o, len =
+        if cu < base then
+          let o = if cu = 0 then 0 else Int64.to_int (A.unsafe_get base_ends (cu - 1)) in
+          (base_data, o, Int64.to_int (A.unsafe_get base_ends cu) - o)
+        else
+          let j = cu - base in
+          let o = if j = 0 then 0 else Int64.to_int (A.unsafe_get tail_ends (j - 1)) in
+          (tail_data, o, Int64.to_int (A.unsafe_get tail_ends j) - o)
+      in
+      if len = s_len && eq_bytes buf o 0 then cu else go ((i + 1) land mask)
+  in
+  go ((!h land max_int) land mask)
+
+let blit_string_to_chars s
+    (dst : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t) ~dpos =
+  let len = String.length s in
+  if dpos < 0 || dpos > A.dim dst - len then invalid_arg "blit_string_to_chars: range";
+  for k = 0 to len - 1 do
+    A.unsafe_set dst (dpos + k) (String.unsafe_get s k)
+  done
+
+let compare_chars
+    (b1 : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t) o1 n1
+    (b2 : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t) o2 n2 =
+  let n = min n1 n2 in
+  let rec go k =
+    if k = n then Int.compare n1 n2
+    else
+      let a = A.unsafe_get b1 (o1 + k) and b = A.unsafe_get b2 (o2 + k) in
+      if Char.equal a b then go (k + 1) else Char.compare a b
+  in
+  go 0
+
+let expand_owners ~(ids : Engine_buffer.int64s) ~(offsets : Engine_buffer.int32s) ~n
+    ~(owner : Engine_buffer.int64s) =
+  if n > 0 then begin
+    Engine_buffer.check_range ids ~pos:0 ~len:n;
+    Engine_buffer.check_range offsets ~pos:0 ~len:(n + 1);
+    for i = 0 to n - 1 do
+      let id = A.unsafe_get ids i in
+      let lo = Int32.to_int (A.unsafe_get offsets i) in
+      let hi = Int32.to_int (A.unsafe_get offsets (i + 1)) in
+      for k = lo to hi - 1 do
+        A.unsafe_set owner k id
+      done
+    done
+  end
+
+let expand_owners_seq ~(ids : Engine_buffer.int64s) ~(offsets : Engine_buffer.int32s) ~n
+    ~(owner : Engine_buffer.int64s) ~(seq : Engine_buffer.int32s) =
+  if n > 0 then begin
+    Engine_buffer.check_range ids ~pos:0 ~len:n;
+    Engine_buffer.check_range offsets ~pos:0 ~len:(n + 1);
+    for i = 0 to n - 1 do
+      let id = A.unsafe_get ids i in
+      let lo = Int32.to_int (A.unsafe_get offsets i) in
+      let hi = Int32.to_int (A.unsafe_get offsets (i + 1)) in
+      for k = lo to hi - 1 do
+        A.unsafe_set owner k id;
+        A.unsafe_set seq k (Int32.of_int (k - lo))
+      done
+    done
+  end

@@ -7,6 +7,7 @@
    runtime detail. */
 
 #include <stdint.h>
+#include <string.h>
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
 #include <caml/bigarray.h>
@@ -170,6 +171,15 @@ extern int64_t osmk_decode_blocks_i32(const uint64_t *words, uintptr_t pos, uint
 extern int64_t osmk_decode_delta_blocks_i32_checked(const uint64_t *words, uintptr_t pos,
                                                     uintptr_t stop, int64_t acc, int32_t *out,
                                                     uintptr_t count);
+extern int64_t osmk_dict_probe_string(const uint8_t *base_data, const int64_t *base_ends,
+                                      uintptr_t base_n, const uint8_t *tail_data,
+                                      const int64_t *tail_ends, const int32_t *slots,
+                                      uintptr_t slots_len, const uint8_t *s_ptr,
+                                      uintptr_t s_len);
+extern void osmk_expand_owners(const int64_t *ids, const int32_t *offsets, uintptr_t n,
+                               int64_t *owner);
+extern void osmk_expand_owners_seq(const int64_t *ids, const int32_t *offsets, uintptr_t n,
+                                   int64_t *owner, int32_t *seq);
 
 _Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
                "64-bit OCaml required");
@@ -1340,4 +1350,92 @@ value caml_osmk_decode_delta_blocks_i32_checked_byte(value *argv, int argn)
   return Val_long(caml_osmk_decode_delta_blocks_i32_checked(
       argv[0], Long_val(argv[1]), Long_val(argv[2]), Long_val(argv[3]), argv[4],
       Long_val(argv[5]), Long_val(argv[6])));
+}
+
+intnat caml_osmk_dict_probe_string(value base_data, value base_ends, intnat base_n,
+                                   value tail_data, value tail_ends, value slots, value s)
+{
+  const uint8_t *bd = (base_n == 0 || Caml_ba_array_val(base_data)->dim[0] == 0)
+                          ? NULL
+                          : (const uint8_t *)Caml_ba_data_val(base_data);
+  const int64_t *be = (base_n == 0) ? NULL : (const int64_t *)Caml_ba_data_val(base_ends);
+  const uint8_t *td = (Caml_ba_array_val(tail_data)->dim[0] == 0)
+                          ? NULL
+                          : (const uint8_t *)Caml_ba_data_val(tail_data);
+  const int64_t *te = (Caml_ba_array_val(tail_ends)->dim[0] == 0)
+                          ? NULL
+                          : (const int64_t *)Caml_ba_data_val(tail_ends);
+  intnat slots_len = Caml_ba_array_val(slots)->dim[0];
+  intnat s_len = caml_string_length(s);
+  return (intnat)osmk_dict_probe_string(bd, be, (uintptr_t)base_n, td, te,
+                                        (const int32_t *)Caml_ba_data_val(slots),
+                                        (uintptr_t)slots_len, (const uint8_t *)String_val(s),
+                                        (uintptr_t)s_len);
+}
+
+value caml_osmk_dict_probe_string_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_dict_probe_string(argv[0], argv[1], Long_val(argv[2]), argv[3],
+                                               argv[4], argv[5], argv[6]));
+}
+
+value caml_osmk_blit_string_to_chars(value s, value dst, intnat dpos)
+{
+  intnat n = caml_string_length(s);
+  if (n > 0)
+    memcpy((uint8_t *)Caml_ba_data_val(dst) + dpos, String_val(s), (size_t)n);
+  return Val_unit;
+}
+
+value caml_osmk_blit_string_to_chars_byte(value s, value dst, value dpos)
+{
+  return caml_osmk_blit_string_to_chars(s, dst, Long_val(dpos));
+}
+
+intnat caml_osmk_compare_chars(value b1, intnat o1, intnat n1, value b2, intnat o2, intnat n2)
+{
+  intnat n = (n1 < n2) ? n1 : n2;
+  if (n > 0) {
+    int c = memcmp((const uint8_t *)Caml_ba_data_val(b1) + o1,
+                   (const uint8_t *)Caml_ba_data_val(b2) + o2, (size_t)n);
+    if (c != 0) return (c < 0) ? -1 : 1;
+  }
+  return (n1 < n2) ? -1 : ((n1 > n2) ? 1 : 0);
+}
+
+value caml_osmk_compare_chars_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_compare_chars(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                          argv[3], Long_val(argv[4]), Long_val(argv[5])));
+}
+
+value caml_osmk_expand_owners(value ids, value offsets, intnat n, value owner)
+{
+  if (n > 0)
+    osmk_expand_owners((const int64_t *)Caml_ba_data_val(ids),
+                       (const int32_t *)Caml_ba_data_val(offsets), (uintptr_t)n,
+                       (int64_t *)Caml_ba_data_val(owner));
+  return Val_unit;
+}
+
+value caml_osmk_expand_owners_byte(value ids, value offsets, value n, value owner)
+{
+  return caml_osmk_expand_owners(ids, offsets, Long_val(n), owner);
+}
+
+value caml_osmk_expand_owners_seq(value ids, value offsets, intnat n, value owner, value seq)
+{
+  if (n > 0)
+    osmk_expand_owners_seq((const int64_t *)Caml_ba_data_val(ids),
+                           (const int32_t *)Caml_ba_data_val(offsets), (uintptr_t)n,
+                           (int64_t *)Caml_ba_data_val(owner),
+                           (int32_t *)Caml_ba_data_val(seq));
+  return Val_unit;
+}
+
+value caml_osmk_expand_owners_seq_byte(value ids, value offsets, value n, value owner, value seq)
+{
+  return caml_osmk_expand_owners_seq(ids, offsets, Long_val(n), owner, seq);
 }

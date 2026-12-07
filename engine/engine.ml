@@ -249,11 +249,8 @@ module Column = struct
   type dictionary = { dict : D.Dict.t; codes : int array; identity : bool }
 
   let dictionary table =
-    let dict = D.Dict.create () in
-    let codes = Array.map (D.Dict.add dict) table in
-    let identity = ref true in
-    Array.iteri (fun i c -> if c <> i then identity := false) codes;
-    { dict; codes; identity = !identity }
+    let dict, codes, identity = D.Dict.of_array table in
+    { dict; codes; identity }
 
   let strings ?validity { dict; codes; identity } indices =
     let n = Array.length codes in

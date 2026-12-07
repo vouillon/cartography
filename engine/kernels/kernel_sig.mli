@@ -552,4 +552,44 @@ module type S = sig
     dst:int ->
     count:int ->
     int
+
+  val dict_probe_string :
+    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_ends:Engine_buffer.int64s ->
+    base:int ->
+    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_ends:Engine_buffer.int64s ->
+    slots:Engine_buffer.int32s ->
+    string ->
+    int
+
+  val blit_string_to_chars :
+    string ->
+    (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    dpos:int ->
+    unit
+
+  val compare_chars :
+    (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    int ->
+    int ->
+    (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    int ->
+    int ->
+    int
+
+  val expand_owners :
+    ids:Engine_buffer.int64s ->
+    offsets:Engine_buffer.int32s ->
+    n:int ->
+    owner:Engine_buffer.int64s ->
+    unit
+
+  val expand_owners_seq :
+    ids:Engine_buffer.int64s ->
+    offsets:Engine_buffer.int32s ->
+    n:int ->
+    owner:Engine_buffer.int64s ->
+    seq:Engine_buffer.int32s ->
+    unit
 end

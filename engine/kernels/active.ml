@@ -408,3 +408,29 @@ let decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count =
   match !impl with
   | Ocaml -> Reference.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count
   | Rust -> Rust.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count
+
+let dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
+  | Rust -> Rust.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
+
+let blit_string_to_chars s dst ~dpos =
+  match !impl with
+  | Ocaml -> Reference.blit_string_to_chars s dst ~dpos
+  | Rust -> Rust.blit_string_to_chars s dst ~dpos
+
+let compare_chars b1 o1 n1 b2 o2 n2 =
+  match !impl with
+  | Ocaml -> Reference.compare_chars b1 o1 n1 b2 o2 n2
+  | Rust -> Rust.compare_chars b1 o1 n1 b2 o2 n2
+
+let expand_owners ~ids ~offsets ~n ~owner =
+  match !impl with
+  | Ocaml -> Reference.expand_owners ~ids ~offsets ~n ~owner
+  | Rust -> Rust.expand_owners ~ids ~offsets ~n ~owner
+
+let expand_owners_seq ~ids ~offsets ~n ~owner ~seq =
+  match !impl with
+  | Ocaml -> Reference.expand_owners_seq ~ids ~offsets ~n ~owner ~seq
+  | Rust -> Rust.expand_owners_seq ~ids ~offsets ~n ~owner ~seq

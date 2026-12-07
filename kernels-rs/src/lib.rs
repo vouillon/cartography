@@ -2868,3 +2868,105 @@ pub unsafe extern "C" fn osmk_decode_delta_blocks_i32_checked(
     }
     pos as i64
 }
+
+/// Probes an off-heap dictionary hash table for `s[0..s_len]`.
+/// Returns `code >= 0` if present, or `-(empty_slot + 1)` if absent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_dict_probe_string(
+    base_data: *const u8,
+    base_ends: *const i64,
+    base_n: usize,
+    tail_data: *const u8,
+    tail_ends: *const i64,
+    slots: *const i32,
+    slots_len: usize,
+    s_ptr: *const u8,
+    s_len: usize,
+) -> i64 {
+    let s = if s_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(s_ptr, s_len) }
+    };
+    let mut h: u64 = 0x4bf2_9ce4_8422_2325;
+    for &b in s {
+        h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mask = slots_len - 1;
+    let mut i = ((h & 0x3fff_ffff_ffff_ffff) as usize) & mask;
+    loop {
+        let c = unsafe { *slots.add(i) };
+        if c < 0 {
+            return -(i as i64) - 1;
+        }
+        let cu = c as usize;
+        let (ptr, len) = if cu < base_n {
+            let o = if cu == 0 {
+                0
+            } else {
+                unsafe { *base_ends.add(cu - 1) as usize }
+            };
+            let e = unsafe { *base_ends.add(cu) as usize };
+            (base_data.wrapping_add(o), e - o)
+        } else {
+            let j = cu - base_n;
+            let o = if j == 0 {
+                0
+            } else {
+                unsafe { *tail_ends.add(j - 1) as usize }
+            };
+            let e = unsafe { *tail_ends.add(j) as usize };
+            (tail_data.wrapping_add(o), e - o)
+        };
+        if len == s_len && (len == 0 || unsafe { std::slice::from_raw_parts(ptr, len) } == s) {
+            return cu as i64;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+/// Expands CSR `offsets[0..=n]` and `ids[0..n]` into flat `owner[0..total]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_expand_owners(
+    ids: *const i64,
+    offsets: *const i32,
+    n: usize,
+    owner: *mut i64,
+) {
+    if n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let id = unsafe { *ids.add(i) };
+        let lo = unsafe { *offsets.add(i) } as usize;
+        let hi = unsafe { *offsets.add(i + 1) } as usize;
+        for k in lo..hi {
+            unsafe { *owner.add(k) = id };
+        }
+    }
+}
+
+/// Expands CSR `offsets[0..=n]` and `ids[0..n]` into flat `owner[0..total]` and `seq[0..total]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_expand_owners_seq(
+    ids: *const i64,
+    offsets: *const i32,
+    n: usize,
+    owner: *mut i64,
+    seq: *mut i32,
+) {
+    if n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let id = unsafe { *ids.add(i) };
+        let lo = unsafe { *offsets.add(i) } as usize;
+        let hi = unsafe { *offsets.add(i + 1) } as usize;
+        for k in lo..hi {
+            unsafe {
+                *owner.add(k) = id;
+                *seq.add(k) = (k - lo) as i32;
+            }
+        }
+    }
+}

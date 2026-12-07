@@ -95,61 +95,106 @@ let owners (ids : B.int64s) (offsets : B.int32s) =
   let n = A.dim offsets - 1 in
   let total = if n < 0 then 0 else int32 offsets n in
   let owner = B.create B.int64 total and seq = B.create B.int32 total in
-  for i = 0 to n - 1 do
-    let id = A.unsafe_get ids i in
-    let lo = int32 offsets i and hi = int32 offsets (i + 1) in
-    for k = lo to hi - 1 do
-      A.unsafe_set owner k id;
-      A.unsafe_set seq k (Int32.of_int (k - lo))
-    done
-  done;
+  if n > 0 && total > 0 then Engine_kernels.Active.expand_owners_seq ~ids ~offsets ~n ~owner ~seq;
   (owner, seq)
 
 let owner_only (ids : B.int64s) (offsets : B.int32s) =
   let n = A.dim offsets - 1 in
   let total = if n < 0 then 0 else int32 offsets n in
   let owner = B.create B.int64 total in
-  for i = 0 to n - 1 do
-    let id = A.unsafe_get ids i in
-    let lo = int32 offsets i and hi = int32 offsets (i + 1) in
-    for k = lo to hi - 1 do
-      A.unsafe_set owner k id
-    done
-  done;
+  if n > 0 && total > 0 then Engine_kernels.Active.expand_owners ~ids ~offsets ~n ~owner;
   owner
 
 (* Tags, sorted by key within each element (tag order carries no meaning in
-   OSM; sorting gives the tables the order (owner, key)). *)
+   OSM; sorting gives the tables the order (owner, key)). Computes dense sorted
+   ranks over only the distinct key IDs present in this block, then sorts
+   [t.keys] and [t.values] in place by integer rank. *)
 let tags dict (strings : string array) ids (t : Block.tags) =
   let owner = owner_only ids t.offsets in
   let total = A.dim owner in
-  let order = Array.init total Fun.id in
-  let n = A.dim t.offsets - 1 in
-  let key k = Array.unsafe_get strings (int32 t.keys k) in
-  for i = 0 to n - 1 do
-    let lo = int32 t.offsets i and hi = int32 t.offsets (i + 1) in
-    (* Insertion sort: elements have few tags. *)
-    for a = lo + 1 to hi - 1 do
-      let x = Array.unsafe_get order a in
-      let kx = key x in
-      let j = ref (a - 1) in
-      while !j >= lo && String.compare (key (Array.unsafe_get order !j)) kx > 0 do
-        Array.unsafe_set order (!j + 1) (Array.unsafe_get order !j);
-        decr j
-      done;
-      Array.unsafe_set order (!j + 1) x
-    done
-  done;
-  let permute (b : B.int32s) =
-    let out = B.create B.int32 total in
+  if total = 0 then
+    (Column.ints owner, Column.strings dict t.keys, Column.strings dict t.values)
+  else begin
+    let ns = Array.length strings in
+    let ranks = Array.make ns (-1) in
+    let uniq = ref (Array.make 64 0) in
+    let nk = ref 0 in
+    let keys = t.keys and vals = t.values in
     for k = 0 to total - 1 do
-      A.unsafe_set out k (A.unsafe_get b (Array.unsafe_get order k))
+      let kid = int32 keys k in
+      if Array.unsafe_get ranks kid < 0 then begin
+        Array.unsafe_set ranks kid 0;
+        let c = !nk in
+        let u = !uniq in
+        if c = Array.length u then begin
+          let u' = Array.make (2 * c) 0 in
+          Array.blit u 0 u' 0 c;
+          uniq := u'
+        end;
+        Array.unsafe_set !uniq c kid;
+        nk := c + 1
+      end
     done;
-    out
-  in
-  ( Column.ints owner,
-    Column.strings dict (permute t.keys),
-    Column.strings dict (permute t.values) )
+    let nk = !nk in
+    let sorted = Array.sub !uniq 0 nk in
+    Array.sort
+      (fun a b -> String.compare (Array.unsafe_get strings a) (Array.unsafe_get strings b))
+      sorted;
+    if nk > 0 then begin
+      let r = ref 0 in
+      let prev = ref (Array.unsafe_get strings (Array.unsafe_get sorted 0)) in
+      Array.unsafe_set ranks (Array.unsafe_get sorted 0) 0;
+      for i = 1 to nk - 1 do
+        let id = Array.unsafe_get sorted i in
+        let s = Array.unsafe_get strings id in
+        if not (String.equal s !prev) then begin
+          incr r;
+          prev := s
+        end;
+        Array.unsafe_set ranks id !r
+      done
+    end;
+    let n = A.dim t.offsets - 1 in
+    for i = 0 to n - 1 do
+      let lo = int32 t.offsets i and hi = int32 t.offsets (i + 1) in
+      let len = hi - lo in
+      if len = 2 then begin
+        let k0 = A.unsafe_get keys lo and k1 = A.unsafe_get keys (lo + 1) in
+        if
+          Array.unsafe_get ranks (Int32.to_int k0) > Array.unsafe_get ranks (Int32.to_int k1)
+        then begin
+          A.unsafe_set keys lo k1;
+          A.unsafe_set keys (lo + 1) k0;
+          let v0 = A.unsafe_get vals lo in
+          A.unsafe_set vals lo (A.unsafe_get vals (lo + 1));
+          A.unsafe_set vals (lo + 1) v0
+        end
+      end
+      else if len > 2 then
+        for a = lo + 1 to hi - 1 do
+          let ka = A.unsafe_get keys a in
+          let ra = Array.unsafe_get ranks (Int32.to_int ka) in
+          let kprev = A.unsafe_get keys (a - 1) in
+          if Array.unsafe_get ranks (Int32.to_int kprev) > ra then begin
+            let va = A.unsafe_get vals a in
+            A.unsafe_set keys a kprev;
+            A.unsafe_set vals a (A.unsafe_get vals (a - 1));
+            let j = ref (a - 2) in
+            while
+              !j >= lo
+              && Array.unsafe_get ranks (Int32.to_int (A.unsafe_get keys !j)) > ra
+            do
+              A.unsafe_set keys (!j + 1) (A.unsafe_get keys !j);
+              A.unsafe_set vals (!j + 1) (A.unsafe_get vals !j);
+              decr j
+            done;
+            A.unsafe_set keys (!j + 1) ka;
+            A.unsafe_set vals (!j + 1) va
+          end
+        done
+    done;
+    (Column.ints owner, Column.strings dict keys, Column.strings dict vals)
+  end
 
 let member_types = Column.dictionary [| "node"; "way"; "relation" |]
 

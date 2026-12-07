@@ -16,6 +16,11 @@ type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Arra
 
 val create : unit -> t
 
+val of_array : string array -> t * int array * bool
+(** Builds a dictionary from [table] in a single unlocked pass, returning
+    [(dict, codes, identity)] where [codes.(i)] is the code of [table.(i)] and
+    [identity] is [true] iff [codes.(i) = i] for all [i]. *)
+
 val of_buffers : data:chars -> ends:Engine_buffer.int64s -> t
 (** A dictionary whose first strings are
     [String.sub data ends.{i-1} (ends.{i} - ends.{i-1})] ([ends.{-1}] being 0), followed

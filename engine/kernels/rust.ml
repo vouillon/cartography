@@ -1191,3 +1191,73 @@ let decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count =
     invalid_arg "decode_delta_blocks_int32_checked: words range";
   Engine_buffer.check_range out ~pos:dst ~len:count;
   decode_delta_blocks_int32_checked_unsafe words pos stop acc out dst count
+
+external dict_probe_string_unsafe :
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  string ->
+  (int[@untagged]) = "caml_osmk_dict_probe_string_byte" "caml_osmk_dict_probe_string"
+[@@noalloc]
+
+external blit_string_to_chars_unsafe :
+  string ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_blit_string_to_chars_byte" "caml_osmk_blit_string_to_chars"
+[@@noalloc]
+
+external compare_chars_unsafe :
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_compare_chars_byte" "caml_osmk_compare_chars"
+[@@noalloc]
+
+external expand_owners_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_expand_owners_byte" "caml_osmk_expand_owners"
+[@@noalloc]
+
+external expand_owners_seq_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  unit = "caml_osmk_expand_owners_seq_byte" "caml_osmk_expand_owners_seq"
+[@@noalloc]
+
+let dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s =
+  dict_probe_string_unsafe base_data base_ends base tail_data tail_ends slots s
+
+let blit_string_to_chars s dst ~dpos =
+  let len = String.length s in
+  if dpos < 0 || dpos > Bigarray.Array1.dim dst - len then
+    invalid_arg "blit_string_to_chars: range";
+  blit_string_to_chars_unsafe s dst dpos
+
+let compare_chars b1 o1 n1 b2 o2 n2 = compare_chars_unsafe b1 o1 n1 b2 o2 n2
+
+let expand_owners ~ids ~offsets ~n ~owner =
+  if n > 0 then begin
+    Engine_buffer.check_range ids ~pos:0 ~len:n;
+    Engine_buffer.check_range offsets ~pos:0 ~len:(n + 1);
+    expand_owners_unsafe ids offsets n owner
+  end
+
+let expand_owners_seq ~ids ~offsets ~n ~owner ~seq =
+  if n > 0 then begin
+    Engine_buffer.check_range ids ~pos:0 ~len:n;
+    Engine_buffer.check_range offsets ~pos:0 ~len:(n + 1);
+    expand_owners_seq_unsafe ids offsets n owner seq
+  end

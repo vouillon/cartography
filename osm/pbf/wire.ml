@@ -6,7 +6,7 @@ exception Unsupported of string
 
 let unsupported fmt = Printf.ksprintf (fun s -> raise (Unsupported s)) fmt
 
-type cursor = { buf : string; mutable pos : int; limit : int }
+type cursor = { buf : string; mutable pos : int; mutable limit : int }
 
 let cursor ?(pos = 0) ?len buf =
   let len = match len with Some l -> l | None -> String.length buf - pos in
@@ -14,11 +14,15 @@ let cursor ?(pos = 0) ?len buf =
     invalid_arg "Wire.cursor: range out of string";
   { buf; pos; limit = pos + len }
 
-let at_end c = c.pos >= c.limit
+let[@inline] reset c ~pos ~len =
+  if pos < 0 || len < 0 || pos > String.length c.buf - len then
+    invalid_arg "Wire.reset: range out of string";
+  c.pos <- pos;
+  c.limit <- pos + len
 
-(* [i < c.limit <= String.length c.buf] is checked before every access, so
-   [unsafe_get] is safe here. *)
-let varint c =
+let[@inline] at_end c = c.pos >= c.limit
+
+let[@inline never] varint_slow c =
   let buf = c.buf and limit = c.limit in
   let rec loop i shift acc =
     if i >= limit then malformed "truncated varint";
@@ -32,15 +36,23 @@ let varint c =
     else if shift >= 63 then malformed "varint longer than 10 bytes"
     else loop (i + 1) (shift + 7) acc
   in
-  let i = c.pos in
-  if i < limit && Char.code (String.unsafe_get buf i) < 0x80 then begin
-    c.pos <- i + 1;
-    Char.code (String.unsafe_get buf i)
-  end
-  else loop i 0 0
+  loop c.pos 0 0
 
-let zigzag v = (v lsr 1) lxor -(v land 1)
-let sint c = zigzag (varint c)
+(* [i < c.limit <= String.length c.buf] is checked before every access, so
+   [unsafe_get] is safe here. *)
+let[@inline] varint c =
+  let i = c.pos in
+  if i < c.limit then
+    let b = Char.code (String.unsafe_get c.buf i) in
+    if b < 0x80 then begin
+      c.pos <- i + 1;
+      b
+    end
+    else varint_slow c
+  else varint_slow c
+
+let[@inline] zigzag v = (v lsr 1) lxor -(v land 1)
+let[@inline] sint c = zigzag (varint c)
 
 let fixed32 c =
   if c.limit - c.pos < 4 then malformed "truncated fixed32";
@@ -58,10 +70,10 @@ let wt_varint = 0
 let wt_fixed64 = 1
 let wt_length_delimited = 2
 let wt_fixed32 = 5
-let field_number k = k lsr 3
-let wire_type k = k land 7
+let[@inline] field_number k = k lsr 3
+let[@inline] wire_type k = k land 7
 
-let key c =
+let[@inline] key c =
   let k = varint c in
   (match k land 7 with
   | 0 | 1 | 2 | 5 -> ()
@@ -69,11 +81,11 @@ let key c =
   if k lsr 3 = 0 then malformed "field number 0";
   k
 
-let expect k w =
+let[@inline] expect k w =
   if k land 7 <> w then
     malformed "field %d: wire type %d, expected %d" (k lsr 3) (k land 7) w
 
-let length_delimited c =
+let[@inline] length_delimited c =
   let len = varint c in
   let start = c.pos in
   (* [len] may be huge or negative after wrapping: compare without

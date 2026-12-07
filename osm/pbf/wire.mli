@@ -28,7 +28,7 @@ val malformed : ('a, unit, string, 'b) format4 -> 'a
 
 (** {1 Cursors} *)
 
-type cursor = private { buf : string; mutable pos : int; limit : int }
+type cursor = private { buf : string; mutable pos : int; mutable limit : int }
 (** Reads [buf] from [pos] (inclusive) to [limit] (exclusive). The private
     type guarantees [0 <= pos <= limit <= String.length buf]. *)
 
@@ -36,6 +36,10 @@ val cursor : ?pos:int -> ?len:int -> string -> cursor
 (** Cursor over [len] bytes of the string from [pos] (default: the whole
     string). @raise Invalid_argument if the range is not within the
     string. *)
+
+val reset : cursor -> pos:int -> len:int -> unit
+(** Repositions [cursor] over [\[pos, pos + len)] of its underlying string without
+    allocating. @raise Invalid_argument if the range is not within the string. *)
 
 val at_end : cursor -> bool
 
