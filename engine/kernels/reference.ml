@@ -1617,3 +1617,260 @@ let expand_owners_seq ~(ids : Engine_buffer.int64s) ~(offsets : Engine_buffer.in
       done
     done
   end
+
+let bool_logic ~is_and ~(px : Engine_buffer.uint8s) ~(vx : Engine_buffer.uint8s option)
+    ~(py : Engine_buffer.uint8s) ~(vy : Engine_buffer.uint8s option) ~(out : Engine_buffer.uint8s)
+    ~(valid_out : Engine_buffer.uint8s option) ~len =
+  match (vx, vy) with
+  | None, None ->
+      if is_and then
+        for i = 0 to len - 1 do
+          A.unsafe_set out i (if A.unsafe_get px i <> 0 && A.unsafe_get py i <> 0 then 1 else 0)
+        done
+      else
+        for i = 0 to len - 1 do
+          A.unsafe_set out i (if A.unsafe_get px i <> 0 || A.unsafe_get py i <> 0 then 1 else 0)
+        done;
+      false
+  | _ ->
+      let vout = Option.get valid_out in
+      let ab = if is_and then 0 else 1 in
+      let non_ab = 1 - ab in
+      let has_null = ref false in
+      for i = 0 to len - 1 do
+        let okx = match vx with None -> true | Some v -> A.unsafe_get v i <> 0 in
+        let oky = match vy with None -> true | Some v -> A.unsafe_get v i <> 0 in
+        let bx = if A.unsafe_get px i <> 0 then 1 else 0 in
+        let by = if A.unsafe_get py i <> 0 then 1 else 0 in
+        if (okx && bx = ab) || (oky && by = ab) then begin
+          A.unsafe_set out i ab;
+          A.unsafe_set vout i 1
+        end
+        else if okx && oky then begin
+          A.unsafe_set out i non_ab;
+          A.unsafe_set vout i 1
+        end
+        else begin
+          has_null := true;
+          A.unsafe_set out i 0;
+          A.unsafe_set vout i 0
+        end
+      done;
+      !has_null
+
+let eq_i32_const (src : Engine_buffer.int32s) ~len ~k ~equal ~(out : Engine_buffer.uint8s) =
+  let yes = if equal then 1 else 0 and no = if equal then 0 else 1 in
+  for i = 0 to len - 1 do
+    A.unsafe_set out i (if Int32.to_int (A.unsafe_get src i) = k then yes else no)
+  done
+
+let filter_indices ~(cond : Engine_buffer.uint8s) ~(valid : Engine_buffer.uint8s option)
+    ~(sel : Engine_buffer.int32s option) ~len ~(out_sel : Engine_buffer.int32s) =
+  let k = ref 0 in
+  (match sel with
+  | None -> (
+      match valid with
+      | None ->
+          for i = 0 to len - 1 do
+            if A.unsafe_get cond i <> 0 then begin
+              A.unsafe_set out_sel !k (Int32.of_int i);
+              incr k
+            end
+          done
+      | Some v ->
+          for i = 0 to len - 1 do
+            if A.unsafe_get cond i <> 0 && A.unsafe_get v i <> 0 then begin
+              A.unsafe_set out_sel !k (Int32.of_int i);
+              incr k
+            end
+          done)
+  | Some s -> (
+      match valid with
+      | None ->
+          for j = 0 to len - 1 do
+            let i = Int32.to_int (A.unsafe_get s j) in
+            if A.unsafe_get cond i <> 0 then begin
+              A.unsafe_set out_sel !k (Int32.of_int i);
+              incr k
+            end
+          done
+      | Some v ->
+          for j = 0 to len - 1 do
+            let i = Int32.to_int (A.unsafe_get s j) in
+            if A.unsafe_get cond i <> 0 && A.unsafe_get v i <> 0 then begin
+              A.unsafe_set out_sel !k (Int32.of_int i);
+              incr k
+            end
+          done));
+  !k
+
+let partition_of_ref (lower : Engine_buffer.int64s) parts k =
+  let lo = ref 0 and hi = ref (parts - 1) in
+  while !lo < !hi do
+    let mid = (!lo + !hi + 1) lsr 1 in
+    if Int64.compare (A.unsafe_get lower mid) k <= 0 then lo := mid else hi := mid - 1
+  done;
+  !lo
+
+let partition_keys_i64 ~(keys : Engine_buffer.int64s) ~(valid : Engine_buffer.uint8s option) ~len
+    ~(lower : Engine_buffer.int64s) ~parts ~(part_ids : Engine_buffer.int32s)
+    ~(counts : Engine_buffer.int32s) =
+  if len > 0 && parts > 0 then
+    match valid with
+    | None ->
+        for i = 0 to len - 1 do
+          let p = partition_of_ref lower parts (A.unsafe_get keys i) in
+          A.unsafe_set part_ids i (Int32.of_int p);
+          A.unsafe_set counts p (Int32.add (A.unsafe_get counts p) 1l)
+        done
+    | Some v ->
+        for i = 0 to len - 1 do
+          let p =
+            if A.unsafe_get v i = 0 then 0 else partition_of_ref lower parts (A.unsafe_get keys i)
+          in
+          A.unsafe_set part_ids i (Int32.of_int p);
+          A.unsafe_set counts p (Int32.add (A.unsafe_get counts p) 1l)
+        done
+
+let partition_keys_i32 ~(keys : Engine_buffer.int32s) ~(valid : Engine_buffer.uint8s option) ~len
+    ~(lower : Engine_buffer.int64s) ~parts ~(part_ids : Engine_buffer.int32s)
+    ~(counts : Engine_buffer.int32s) =
+  if len > 0 && parts > 0 then
+    match valid with
+    | None ->
+        for i = 0 to len - 1 do
+          let p = partition_of_ref lower parts (Int64.of_int32 (A.unsafe_get keys i)) in
+          A.unsafe_set part_ids i (Int32.of_int p);
+          A.unsafe_set counts p (Int32.add (A.unsafe_get counts p) 1l)
+        done
+    | Some v ->
+        for i = 0 to len - 1 do
+          let p =
+            if A.unsafe_get v i = 0 then 0
+            else partition_of_ref lower parts (Int64.of_int32 (A.unsafe_get keys i))
+          in
+          A.unsafe_set part_ids i (Int32.of_int p);
+          A.unsafe_set counts p (Int32.add (A.unsafe_get counts p) 1l)
+        done
+
+let window_index ~(starts : Engine_buffer.uint8s) ~len ~init ~(out : Engine_buffer.int64s) =
+  let c = ref init in
+  for i = 0 to len - 1 do
+    c := if A.unsafe_get starts i <> 0 then 0 else !c + 1;
+    A.unsafe_set out i (Int64.of_int !c)
+  done;
+  !c
+
+let window_running_count ~(starts : Engine_buffer.uint8s) ~(cond : Engine_buffer.uint8s)
+    ~(valid : Engine_buffer.uint8s option) ~len ~init ~exclusive ~(out : Engine_buffer.int64s) =
+  let acc = ref init in
+  for i = 0 to len - 1 do
+    if A.unsafe_get starts i <> 0 then acc := 0;
+    let before = !acc in
+    let ok =
+      A.unsafe_get cond i <> 0
+      && match valid with None -> true | Some v -> A.unsafe_get v i <> 0
+    in
+    if ok then acc := before + 1;
+    A.unsafe_set out i (Int64.of_int (if exclusive then before else !acc))
+  done;
+  !acc
+
+let window_has_peers ~(starts : Engine_buffer.uint8s) ~len ~last_ends
+    ~(out : Engine_buffer.uint8s) =
+  if len > 0 then begin
+    for i = 0 to len - 2 do
+      A.unsafe_set out i
+        (if A.unsafe_get starts i <> 0 && A.unsafe_get starts (i + 1) <> 0 then 0 else 1)
+    done;
+    A.unsafe_set out (len - 1)
+      (if A.unsafe_get starts (len - 1) <> 0 && last_ends then 0 else 1)
+  end
+
+let window_lag_validity ~(starts : Engine_buffer.uint8s) ~(a_val : Engine_buffer.uint8s option)
+    ~len ~(out : Engine_buffer.uint8s) =
+  let has_null = ref false in
+  (match a_val with
+  | None ->
+      for i = 1 to len - 1 do
+        if A.unsafe_get starts i <> 0 then begin
+          A.unsafe_set out i 0;
+          has_null := true
+        end
+        else A.unsafe_set out i 1
+      done
+  | Some av ->
+      for i = 1 to len - 1 do
+        if A.unsafe_get starts i <> 0 then begin
+          A.unsafe_set out i 0;
+          has_null := true
+        end
+        else begin
+          let ok = A.unsafe_get av (i - 1) in
+          if ok = 0 then has_null := true;
+          A.unsafe_set out i ok
+        end
+      done);
+  !has_null
+
+let window_lead_validity ~(starts : Engine_buffer.uint8s) ~(a_val : Engine_buffer.uint8s option)
+    ~len ~(out : Engine_buffer.uint8s) =
+  let has_null = ref false in
+  (match a_val with
+  | None ->
+      for i = 0 to len - 2 do
+        if A.unsafe_get starts (i + 1) <> 0 then begin
+          A.unsafe_set out i 0;
+          has_null := true
+        end
+        else A.unsafe_set out i 1
+      done
+  | Some av ->
+      for i = 0 to len - 2 do
+        if A.unsafe_get starts (i + 1) <> 0 then begin
+          A.unsafe_set out i 0;
+          has_null := true
+        end
+        else begin
+          let ok = A.unsafe_get av (i + 1) in
+          if ok = 0 then has_null := true;
+          A.unsafe_set out i ok
+        end
+      done);
+  !has_null
+
+let window_lag_i64 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.int64s) ~len
+    ~(dst : Engine_buffer.int64s) =
+  for i = 1 to len - 1 do
+    A.unsafe_set dst i (if A.unsafe_get starts i <> 0 then 0L else A.unsafe_get src (i - 1))
+  done
+
+let window_lag_f64 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.float64s) ~len
+    ~(dst : Engine_buffer.float64s) =
+  for i = 1 to len - 1 do
+    A.unsafe_set dst i (if A.unsafe_get starts i <> 0 then 0. else A.unsafe_get src (i - 1))
+  done
+
+let window_lag_i32 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.int32s) ~len
+    ~(dst : Engine_buffer.int32s) =
+  for i = 1 to len - 1 do
+    A.unsafe_set dst i (if A.unsafe_get starts i <> 0 then 0l else A.unsafe_get src (i - 1))
+  done
+
+let window_lead_i64 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.int64s) ~len
+    ~(dst : Engine_buffer.int64s) =
+  for i = 0 to len - 2 do
+    A.unsafe_set dst i (if A.unsafe_get starts (i + 1) <> 0 then 0L else A.unsafe_get src (i + 1))
+  done
+
+let window_lead_f64 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.float64s) ~len
+    ~(dst : Engine_buffer.float64s) =
+  for i = 0 to len - 2 do
+    A.unsafe_set dst i (if A.unsafe_get starts (i + 1) <> 0 then 0. else A.unsafe_get src (i + 1))
+  done
+
+let window_lead_i32 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.int32s) ~len
+    ~(dst : Engine_buffer.int32s) =
+  for i = 0 to len - 2 do
+    A.unsafe_set dst i (if A.unsafe_get starts (i + 1) <> 0 then 0l else A.unsafe_get src (i + 1))
+  done

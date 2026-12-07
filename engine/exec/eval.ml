@@ -255,13 +255,13 @@ let cmp_int32_const (op : Expr.cmp) n (x : B.int32s) k validity =
   let out = B.create B.uint8 n in
   (match op with
   | Eq ->
-      for i = 0 to n - 1 do
-        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) = k then 1 else 0)
-      done
+      if k >= -0x8000_0000 && k <= 0x7fff_ffff then
+        Engine_kernels.Active.eq_i32_const x ~len:n ~k ~equal:true ~out
+      else B.unsafe_fill_u8 out 0 n 0
   | Ne ->
-      for i = 0 to n - 1 do
-        A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) <> k then 1 else 0)
-      done
+      if k >= -0x8000_0000 && k <= 0x7fff_ffff then
+        Engine_kernels.Active.eq_i32_const x ~len:n ~k ~equal:false ~out
+      else B.unsafe_fill_u8 out 0 n 1
   | Lt ->
       for i = 0 to n - 1 do
         A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) < k then 1 else 0)
@@ -330,10 +330,7 @@ let cmp_bools op n (x : B.uint8s) (y : B.uint8s) validity =
    is not in the column's dictionary (then nothing is equal). *)
 let codes_equal ~equal n (x : B.int32s) k validity =
   let out = B.create B.uint8 n in
-  let yes = if equal then 1 else 0 and no = if equal then 0 else 1 in
-  for i = 0 to n - 1 do
-    A.unsafe_set out i (if Int32.to_int (A.unsafe_get x i) = k then yes else no)
-  done;
+  Engine_kernels.Active.eq_i32_const x ~len:n ~k ~equal ~out;
   Column.of_bools ?validity out
 
 let codes_equal_cols ~equal n (x : B.int32s) (y : B.int32s) validity =
@@ -1006,86 +1003,23 @@ and logic : Batch.t -> is_and:bool -> bool v -> bool v -> bool v =
   | Scalar (Some v), other | other, Scalar (Some v) ->
       if Bool.equal v absorbing then Scalar (Some absorbing) else other
   | Scalar None, Scalar None -> Scalar None
-  | x, y ->
+  | x, y -> (
       let cx = column Type.Bool n x and cy = column Type.Bool n y in
       let px = bools cx and py = bools cy in
       let out = B.create B.uint8 n in
-      (match (Column.validity cx, Column.validity cy) with
+      match (Column.validity cx, Column.validity cy) with
       | None, None ->
-          if is_and then
-            for i = 0 to n - 1 do
-              A.unsafe_set out i
-                (if A.unsafe_get px i <> 0 && A.unsafe_get py i <> 0 then 1 else 0)
-            done
-          else
-            for i = 0 to n - 1 do
-              A.unsafe_set out i
-                (if A.unsafe_get px i <> 0 || A.unsafe_get py i <> 0 then 1 else 0)
-            done;
+          ignore
+            (Engine_kernels.Active.bool_logic ~is_and ~px ~vx:None ~py ~vy:None ~out
+               ~valid_out:None ~len:n);
           Col (Column.of_bools out)
       | vx, vy ->
           let valid = B.create B.uint8 n in
-          let ab = if absorbing then 1 else 0 in
-          let non_ab = 1 - ab in
-          let has_null = ref false in
-          (match (vx, vy) with
-          | Some vx, Some vy ->
-              for i = 0 to n - 1 do
-                let okx = A.unsafe_get vx i <> 0 and oky = A.unsafe_get vy i <> 0 in
-                let bx = if A.unsafe_get px i <> 0 then 1 else 0
-                and by = if A.unsafe_get py i <> 0 then 1 else 0 in
-                if (okx && bx = ab) || (oky && by = ab) then begin
-                  A.unsafe_set out i ab;
-                  A.unsafe_set valid i 1
-                end
-                else if okx && oky then begin
-                  A.unsafe_set out i non_ab;
-                  A.unsafe_set valid i 1
-                end
-                else begin
-                  has_null := true;
-                  A.unsafe_set out i 0;
-                  A.unsafe_set valid i 0
-                end
-              done
-          | Some vx, None ->
-              for i = 0 to n - 1 do
-                let by = if A.unsafe_get py i <> 0 then 1 else 0 in
-                if by = ab then begin
-                  A.unsafe_set out i ab;
-                  A.unsafe_set valid i 1
-                end
-                else if A.unsafe_get vx i <> 0 then begin
-                  let bx = if A.unsafe_get px i <> 0 then 1 else 0 in
-                  A.unsafe_set out i (if bx = ab then ab else non_ab);
-                  A.unsafe_set valid i 1
-                end
-                else begin
-                  has_null := true;
-                  A.unsafe_set out i 0;
-                  A.unsafe_set valid i 0
-                end
-              done
-          | None, Some vy ->
-              for i = 0 to n - 1 do
-                let bx = if A.unsafe_get px i <> 0 then 1 else 0 in
-                if bx = ab then begin
-                  A.unsafe_set out i ab;
-                  A.unsafe_set valid i 1
-                end
-                else if A.unsafe_get vy i <> 0 then begin
-                  let by = if A.unsafe_get py i <> 0 then 1 else 0 in
-                  A.unsafe_set out i (if by = ab then ab else non_ab);
-                  A.unsafe_set valid i 1
-                end
-                else begin
-                  has_null := true;
-                  A.unsafe_set out i 0;
-                  A.unsafe_set valid i 0
-                end
-              done
-          | None, None -> assert false);
-          Col (if !has_null then Column.of_bools ~validity:valid out else Column.of_bools out))
+          let has_null =
+            Engine_kernels.Active.bool_logic ~is_and ~px ~vx ~py ~vy ~out
+              ~valid_out:(Some valid) ~len:n
+          in
+          Col (if has_null then Column.of_bools ~validity:valid out else Column.of_bools out))
 
 (* Minimum or maximum of int lists, typed; other element types are generic. *)
 and list_extremum : type a. Batch.t -> min:bool -> a list Rexpr.t -> a v =
@@ -1383,36 +1317,16 @@ let eval e b =
   match go b e with Col c -> c | Scalar v -> constant (Rexpr.ty e) b.length v
 
 let filter pred (b : Batch.t) =
-  let keep_value (c : bool Column.t) =
-    let x = bools c in
-    match Column.validity c with
-    | None -> fun i -> A.unsafe_get x i <> 0
-    | Some v -> fun i -> A.unsafe_get x i <> 0 && A.unsafe_get v i <> 0
-  in
   match go b pred with
   | Scalar (Some true) -> if Batch.rows b > 0 then Some b else None
   | Scalar (Some false | None) -> None
   | Col c ->
-      let keep = keep_value c in
       let rows = Batch.rows b in
       let sel = B.create B.int32 rows in
-      let k = ref 0 in
-      (match b.selection with
-      | None ->
-          for i = 0 to b.length - 1 do
-            if keep i then begin
-              A.unsafe_set sel !k (Int32.of_int i);
-              incr k
-            end
-          done
-      | Some s ->
-          for j = 0 to rows - 1 do
-            let i = Int32.to_int (A.unsafe_get s j) in
-            if keep i then begin
-              A.unsafe_set sel !k (Int32.of_int i);
-              incr k
-            end
-          done);
-      if !k = 0 then None
-      else if !k = b.length then Some { b with selection = None }
-      else Some { b with selection = Some (B.sub sel ~pos:0 ~len:!k) }
+      let k =
+        Engine_kernels.Active.filter_indices ~cond:(bools c) ~valid:(Column.validity c)
+          ~sel:b.selection ~len:rows ~out_sel:sel
+      in
+      if k = 0 then None
+      else if k = b.length then Some { b with selection = None }
+      else Some { b with selection = Some (B.sub sel ~pos:0 ~len:k) }

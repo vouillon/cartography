@@ -1,10 +1,11 @@
 module A = Bigarray.Array1
 module B = Engine_buffer
+module K = Engine_kernels.Active
 module Builder = Column.Builder
 
 (* A batch received but not emitted yet: its rows (compacted), the evaluated arguments
-   of the functions, and where partitions start. *)
-type pending = { batch : Batch.t; args : Column.any option array; starts : bool array }
+   of the functions, and where partitions start (0/1 uint8 buffer). *)
+type pending = { batch : Batch.t; args : Column.any option array; starts : B.uint8s }
 
 let arg (Rexpr.Any_win w) b : Column.any option =
   let ev e = Some (Column.Any (Eval.eval e b)) in
@@ -14,84 +15,39 @@ let arg (Rexpr.Any_win w) b : Column.any option =
   | Rexpr.Lag e | Rexpr.Lead e -> ev e
   | Rexpr.Index | Rexpr.Is_first | Rexpr.Is_last | Rexpr.Has_peers -> None
 
-let bools_of f n =
-  let out = B.create B.uint8 n in
-  for i = 0 to n - 1 do
-    A.unsafe_set out i (if f i then 1 else 0)
-  done;
-  Column.Any (Column.of_bools out)
-
-let lag_validity ~n ~(starts : bool array) ~(a_val : B.uint8s option)
+let lag_validity ~n ~(starts : B.uint8s) ~(a_val : B.uint8s option)
     ~(prev_val : B.uint8s option) ~prev_last =
   let v = B.create B.uint8 n in
-  let has_null = ref false in
-  if Array.unsafe_get starts 0 then begin
-    A.unsafe_set v 0 0;
-    has_null := true
-  end
-  else begin
-    let ok = match prev_val with None -> 1 | Some pv -> A.unsafe_get pv prev_last in
-    if ok = 0 then has_null := true;
-    A.unsafe_set v 0 ok
-  end;
-  (match a_val with
-  | None ->
-      for i = 1 to n - 1 do
-        if Array.unsafe_get starts i then begin
-          A.unsafe_set v i 0;
-          has_null := true
-        end
-        else A.unsafe_set v i 1
-      done
-  | Some av ->
-      for i = 1 to n - 1 do
-        if Array.unsafe_get starts i then begin
-          A.unsafe_set v i 0;
-          has_null := true
-        end
-        else begin
-          let ok = A.unsafe_get av (i - 1) in
-          if ok = 0 then has_null := true;
-          A.unsafe_set v i ok
-        end
-      done);
-  if !has_null then Some v else None
+  let null0 =
+    if A.unsafe_get starts 0 <> 0 then begin
+      A.unsafe_set v 0 0;
+      true
+    end
+    else begin
+      let ok = match prev_val with None -> 1 | Some pv -> A.unsafe_get pv prev_last in
+      A.unsafe_set v 0 ok;
+      ok = 0
+    end
+  in
+  let null_rest = K.window_lag_validity ~starts ~a_val ~len:n ~out:v in
+  if null0 || null_rest then Some v else None
 
-let lead_validity ~n ~(starts : bool array) ~last_ends ~(a_val : B.uint8s option)
+let lead_validity ~n ~(starts : B.uint8s) ~last_ends ~(a_val : B.uint8s option)
     ~(next_val : B.uint8s option) =
   let v = B.create B.uint8 n in
-  let has_null = ref false in
-  (match a_val with
-  | None ->
-      for i = 0 to n - 2 do
-        if Array.unsafe_get starts (i + 1) then begin
-          A.unsafe_set v i 0;
-          has_null := true
-        end
-        else A.unsafe_set v i 1
-      done
-  | Some av ->
-      for i = 0 to n - 2 do
-        if Array.unsafe_get starts (i + 1) then begin
-          A.unsafe_set v i 0;
-          has_null := true
-        end
-        else begin
-          let ok = A.unsafe_get av (i + 1) in
-          if ok = 0 then has_null := true;
-          A.unsafe_set v i ok
-        end
-      done);
-  if last_ends then begin
-    A.unsafe_set v (n - 1) 0;
-    has_null := true
-  end
-  else begin
-    let ok = match next_val with None -> 1 | Some nv -> A.unsafe_get nv 0 in
-    if ok = 0 then has_null := true;
-    A.unsafe_set v (n - 1) ok
-  end;
-  if !has_null then Some v else None
+  let null_init = K.window_lead_validity ~starts ~a_val ~len:n ~out:v in
+  let null_last =
+    if last_ends then begin
+      A.unsafe_set v (n - 1) 0;
+      true
+    end
+    else begin
+      let ok = match next_val with None -> 1 | Some nv -> A.unsafe_get nv 0 in
+      A.unsafe_set v (n - 1) ok;
+      ok = 0
+    end
+  in
+  if null_init || null_last then Some v else None
 
 (* Input sorted by partition, then by the window's order. Each batch is held back until
    the first row of the next one is known, which tells whether its last row ends a
@@ -104,28 +60,31 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
   let emit p ~last_ends ~(next : pending option) =
     let n = p.batch.length in
     let starts = p.starts in
-    let ends i = if i < n - 1 then Array.unsafe_get starts (i + 1) else last_ends in
+    let ends i = if i < n - 1 then A.unsafe_get starts (i + 1) <> 0 else last_ends in
     let column k (Rexpr.Any_win w) =
       let ty = Rexpr.win_ty w in
       match w with
       | Rexpr.Index ->
           let out = B.create B.int64 n in
-          let c = ref (Array.unsafe_get counters k) in
-          for i = 0 to n - 1 do
-            c := if Array.unsafe_get starts i then 0 else !c + 1;
-            A.unsafe_set out i (Int64.of_int !c)
-          done;
-          Array.unsafe_set counters k !c;
+          let c = K.window_index ~starts ~len:n ~init:(Array.unsafe_get counters k) ~out in
+          Array.unsafe_set counters k c;
           Column.Any (Column.of_ints out)
-      | Rexpr.Is_first -> bools_of (fun i -> Array.unsafe_get starts i) n
-      | Rexpr.Is_last -> bools_of ends n
-      | Rexpr.Has_peers -> bools_of (fun i -> not (Array.unsafe_get starts i && ends i)) n
+      | Rexpr.Is_first -> Column.Any (Column.of_bools starts)
+      | Rexpr.Is_last ->
+          let out = B.create B.uint8 n in
+          if n > 1 then B.unsafe_blit_u8 starts 1 out 0 (n - 1);
+          A.unsafe_set out (n - 1) (if last_ends then 1 else 0);
+          Column.Any (Column.of_bools out)
+      | Rexpr.Has_peers ->
+          let out = B.create B.uint8 n in
+          K.window_has_peers ~starts ~len:n ~last_ends ~out;
+          Column.Any (Column.of_bools out)
       | Rexpr.Running_sum { exclusive; _ } ->
           let x = Column.cast Type.Int (Option.get p.args.(k)) in
           let out = B.create B.int64 n in
           let acc = ref (Array.unsafe_get counters k) in
           for i = 0 to n - 1 do
-            if Array.unsafe_get starts i then acc := 0;
+            if A.unsafe_get starts i <> 0 then acc := 0;
             let before = !acc in
             let v = if Column.is_null x i then 0 else Column.get x i in
             acc := before + v;
@@ -136,29 +95,17 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
       | Rexpr.Running_count { exclusive; _ } ->
           let c = Column.cast Type.Bool (Option.get p.args.(k)) in
           let out = B.create B.int64 n in
-          let acc = ref (Array.unsafe_get counters k) in
           let (Column.Bools cb) = Column.data c in
-          (match Column.validity c with
-          | None ->
-              for i = 0 to n - 1 do
-                if Array.unsafe_get starts i then acc := 0;
-                let before = !acc in
-                if A.unsafe_get cb i <> 0 then acc := before + 1;
-                A.unsafe_set out i (Int64.of_int (if exclusive then before else !acc))
-              done
-          | Some cv ->
-              for i = 0 to n - 1 do
-                if Array.unsafe_get starts i then acc := 0;
-                let before = !acc in
-                if A.unsafe_get cv i <> 0 && A.unsafe_get cb i <> 0 then acc := before + 1;
-                A.unsafe_set out i (Int64.of_int (if exclusive then before else !acc))
-              done);
-          Array.unsafe_set counters k !acc;
+          let acc =
+            K.window_running_count ~starts ~cond:cb ~valid:(Column.validity c) ~len:n
+              ~init:(Array.unsafe_get counters k) ~exclusive ~out
+          in
+          Array.unsafe_set counters k acc;
           Column.Any (Column.of_ints out)
       | Rexpr.Lag _ -> (
           let a = Column.cast ty (Option.get p.args.(k)) in
           let prev_col_opt =
-            if Array.unsafe_get starts 0 then None
+            if A.unsafe_get starts 0 <> 0 then None
             else
               let q = Option.get !previous in
               Some (Column.cast ty (Option.get q.args.(k)), q.batch.length - 1)
@@ -178,10 +125,7 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
                   | Column.Ints ps -> A.unsafe_set dst 0 (A.unsafe_get ps pl)
                   | Column.Ints32 ps -> A.unsafe_set dst 0 (Int64.of_int32 (A.unsafe_get ps pl)))
               | None -> A.unsafe_set dst 0 0L);
-              for i = 1 to n - 1 do
-                A.unsafe_set dst i
-                  (if Array.unsafe_get starts i then 0L else A.unsafe_get src (i - 1))
-              done;
+              K.window_lag_i64 ~starts ~src ~len:n ~dst;
               Column.Any (Column.of_ints ?validity:(validity ()) dst)
           | Column.Ints32 src -> (
               match prev_col_opt with
@@ -192,25 +136,19 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
                       A.unsafe_set dst 0 (A.unsafe_get ps pl);
                       for i = 1 to n - 1 do
                         A.unsafe_set dst i
-                          (if Array.unsafe_get starts i then 0L
+                          (if A.unsafe_get starts i <> 0 then 0L
                            else Int64.of_int32 (A.unsafe_get src (i - 1)))
                       done;
                       Column.Any (Column.of_ints ?validity:(validity ()) dst)
                   | Column.Ints32 ps ->
                       let dst = B.create B.int32 n in
                       A.unsafe_set dst 0 (A.unsafe_get ps pl);
-                      for i = 1 to n - 1 do
-                        A.unsafe_set dst i
-                          (if Array.unsafe_get starts i then 0l else A.unsafe_get src (i - 1))
-                      done;
+                      K.window_lag_i32 ~starts ~src ~len:n ~dst;
                       Column.Any (Column.of_ints32 ?validity:(validity ()) dst))
               | None ->
                   let dst = B.create B.int32 n in
                   A.unsafe_set dst 0 0l;
-                  for i = 1 to n - 1 do
-                    A.unsafe_set dst i
-                      (if Array.unsafe_get starts i then 0l else A.unsafe_get src (i - 1))
-                  done;
+                  K.window_lag_i32 ~starts ~src ~len:n ~dst;
                   Column.Any (Column.of_ints32 ?validity:(validity ()) dst))
           | Column.Floats src ->
               let dst = B.create B.float64 n in
@@ -219,10 +157,7 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
                   let (Column.Floats ps) = Column.data pc in
                   A.unsafe_set dst 0 (A.unsafe_get ps pl)
               | None -> A.unsafe_set dst 0 0.);
-              for i = 1 to n - 1 do
-                A.unsafe_set dst i
-                  (if Array.unsafe_get starts i then 0. else A.unsafe_get src (i - 1))
-              done;
+              K.window_lag_f64 ~starts ~src ~len:n ~dst;
               Column.Any (Column.of_floats ?validity:(validity ()) dst)
           | Column.Bools src ->
               let dst = B.create B.uint8 n in
@@ -233,7 +168,7 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
               | None -> A.unsafe_set dst 0 0);
               for i = 1 to n - 1 do
                 A.unsafe_set dst i
-                  (if Array.unsafe_get starts i then 0
+                  (if A.unsafe_get starts i <> 0 then 0
                    else if A.unsafe_get src (i - 1) <> 0 then 1
                    else 0)
               done;
@@ -241,7 +176,7 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
           | Column.Strings _ | Column.Lists _ ->
               let out = Builder.create ~capacity:n ?dict:(Column.dict a) ty in
               for i = 0 to n - 1 do
-                if Array.unsafe_get starts i then Builder.add_null out
+                if A.unsafe_get starts i <> 0 then Builder.add_null out
                 else if i > 0 then Builder.add_from out a (i - 1)
                 else
                   let pc, pl = Option.get prev_col_opt in
@@ -261,10 +196,7 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
           match Column.data a with
           | Column.Ints src ->
               let dst = B.create B.int64 n in
-              for i = 0 to n - 2 do
-                A.unsafe_set dst i
-                  (if Array.unsafe_get starts (i + 1) then 0L else A.unsafe_get src (i + 1))
-              done;
+              K.window_lead_i64 ~starts ~src ~len:n ~dst;
               (match next_col_opt with
               | Some nc -> (
                   match Column.data nc with
@@ -280,33 +212,24 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
                       let dst = B.create B.int64 n in
                       for i = 0 to n - 2 do
                         A.unsafe_set dst i
-                          (if Array.unsafe_get starts (i + 1) then 0L
+                          (if A.unsafe_get starts (i + 1) <> 0 then 0L
                            else Int64.of_int32 (A.unsafe_get src (i + 1)))
                       done;
                       A.unsafe_set dst (n - 1) (A.unsafe_get ns 0);
                       Column.Any (Column.of_ints ?validity:(validity ()) dst)
                   | Column.Ints32 ns ->
                       let dst = B.create B.int32 n in
-                      for i = 0 to n - 2 do
-                        A.unsafe_set dst i
-                          (if Array.unsafe_get starts (i + 1) then 0l else A.unsafe_get src (i + 1))
-                      done;
+                      K.window_lead_i32 ~starts ~src ~len:n ~dst;
                       A.unsafe_set dst (n - 1) (A.unsafe_get ns 0);
                       Column.Any (Column.of_ints32 ?validity:(validity ()) dst))
               | None ->
                   let dst = B.create B.int32 n in
-                  for i = 0 to n - 2 do
-                    A.unsafe_set dst i
-                      (if Array.unsafe_get starts (i + 1) then 0l else A.unsafe_get src (i + 1))
-                  done;
+                  K.window_lead_i32 ~starts ~src ~len:n ~dst;
                   A.unsafe_set dst (n - 1) 0l;
                   Column.Any (Column.of_ints32 ?validity:(validity ()) dst))
           | Column.Floats src ->
               let dst = B.create B.float64 n in
-              for i = 0 to n - 2 do
-                A.unsafe_set dst i
-                  (if Array.unsafe_get starts (i + 1) then 0. else A.unsafe_get src (i + 1))
-              done;
+              K.window_lead_f64 ~starts ~src ~len:n ~dst;
               (match next_col_opt with
               | Some nc ->
                   let (Column.Floats ns) = Column.data nc in
@@ -317,7 +240,7 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
               let dst = B.create B.uint8 n in
               for i = 0 to n - 2 do
                 A.unsafe_set dst i
-                  (if Array.unsafe_get starts (i + 1) then 0
+                  (if A.unsafe_get starts (i + 1) <> 0 then 0
                    else if A.unsafe_get src (i + 1) <> 0 then 1
                    else 0)
               done;
@@ -348,15 +271,21 @@ let window within (funcs : Rexpr.any_win array) (sink : Sink.t) =
     if Batch.rows b > 0 then begin
       let b = Keys.compact b in
       let n = b.length in
-      let starts = Array.make n false in
-      Array.iter (fun i -> starts.(i) <- true) (Keys.run_starts b.columns within n);
+      let starts = B.create B.uint8 n in
+      B.unsafe_fill_u8 starts 0 n 0;
+      let rs = Keys.run_starts b.columns within n in
+      for j = 0 to Array.length rs - 1 do
+        A.unsafe_set starts (Array.unsafe_get rs j) 1
+      done;
       (match !pending with
       | Some p ->
-          starts.(0) <-
-            not (Keys.equal_on p.batch.columns b.columns within (p.batch.length - 1) 0)
+          let s0 =
+            if Keys.equal_on p.batch.columns b.columns within (p.batch.length - 1) 0 then 0 else 1
+          in
+          A.unsafe_set starts 0 s0
       | None -> ());
       let e = { batch = b; args = Array.map (fun f -> arg f b) funcs; starts } in
-      Option.iter (fun p -> emit p ~last_ends:starts.(0) ~next:(Some e)) !pending;
+      Option.iter (fun p -> emit p ~last_ends:(A.unsafe_get starts 0 <> 0) ~next:(Some e)) !pending;
       pending := Some e
     end
   in

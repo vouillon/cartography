@@ -592,4 +592,118 @@ module type S = sig
     owner:Engine_buffer.int64s ->
     seq:Engine_buffer.int32s ->
     unit
+
+  val bool_logic :
+    is_and:bool ->
+    px:Engine_buffer.uint8s ->
+    vx:Engine_buffer.uint8s option ->
+    py:Engine_buffer.uint8s ->
+    vy:Engine_buffer.uint8s option ->
+    out:Engine_buffer.uint8s ->
+    valid_out:Engine_buffer.uint8s option ->
+    len:int ->
+    bool
+
+  val eq_i32_const :
+    Engine_buffer.int32s -> len:int -> k:int -> equal:bool -> out:Engine_buffer.uint8s -> unit
+
+  val filter_indices :
+    cond:Engine_buffer.uint8s ->
+    valid:Engine_buffer.uint8s option ->
+    sel:Engine_buffer.int32s option ->
+    len:int ->
+    out_sel:Engine_buffer.int32s ->
+    int
+
+  val partition_keys_i64 :
+    keys:Engine_buffer.int64s ->
+    valid:Engine_buffer.uint8s option ->
+    len:int ->
+    lower:Engine_buffer.int64s ->
+    parts:int ->
+    part_ids:Engine_buffer.int32s ->
+    counts:Engine_buffer.int32s ->
+    unit
+
+  val partition_keys_i32 :
+    keys:Engine_buffer.int32s ->
+    valid:Engine_buffer.uint8s option ->
+    len:int ->
+    lower:Engine_buffer.int64s ->
+    parts:int ->
+    part_ids:Engine_buffer.int32s ->
+    counts:Engine_buffer.int32s ->
+    unit
+
+  val window_index :
+    starts:Engine_buffer.uint8s -> len:int -> init:int -> out:Engine_buffer.int64s -> int
+
+  val window_running_count :
+    starts:Engine_buffer.uint8s ->
+    cond:Engine_buffer.uint8s ->
+    valid:Engine_buffer.uint8s option ->
+    len:int ->
+    init:int ->
+    exclusive:bool ->
+    out:Engine_buffer.int64s ->
+    int
+
+  val window_has_peers :
+    starts:Engine_buffer.uint8s -> len:int -> last_ends:bool -> out:Engine_buffer.uint8s -> unit
+
+  val window_lag_validity :
+    starts:Engine_buffer.uint8s ->
+    a_val:Engine_buffer.uint8s option ->
+    len:int ->
+    out:Engine_buffer.uint8s ->
+    bool
+
+  val window_lead_validity :
+    starts:Engine_buffer.uint8s ->
+    a_val:Engine_buffer.uint8s option ->
+    len:int ->
+    out:Engine_buffer.uint8s ->
+    bool
+
+  val window_lag_i64 :
+    starts:Engine_buffer.uint8s ->
+    src:Engine_buffer.int64s ->
+    len:int ->
+    dst:Engine_buffer.int64s ->
+    unit
+
+  val window_lag_f64 :
+    starts:Engine_buffer.uint8s ->
+    src:Engine_buffer.float64s ->
+    len:int ->
+    dst:Engine_buffer.float64s ->
+    unit
+
+  val window_lag_i32 :
+    starts:Engine_buffer.uint8s ->
+    src:Engine_buffer.int32s ->
+    len:int ->
+    dst:Engine_buffer.int32s ->
+    unit
+
+  val window_lead_i64 :
+    starts:Engine_buffer.uint8s ->
+    src:Engine_buffer.int64s ->
+    len:int ->
+    dst:Engine_buffer.int64s ->
+    unit
+
+  val window_lead_f64 :
+    starts:Engine_buffer.uint8s ->
+    src:Engine_buffer.float64s ->
+    len:int ->
+    dst:Engine_buffer.float64s ->
+    unit
+
+  val window_lead_i32 :
+    starts:Engine_buffer.uint8s ->
+    src:Engine_buffer.int32s ->
+    len:int ->
+    dst:Engine_buffer.int32s ->
+    unit
 end

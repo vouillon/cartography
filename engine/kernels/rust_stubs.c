@@ -180,6 +180,38 @@ extern void osmk_expand_owners(const int64_t *ids, const int32_t *offsets, uintp
                                int64_t *owner);
 extern void osmk_expand_owners_seq(const int64_t *ids, const int32_t *offsets, uintptr_t n,
                                    int64_t *owner, int32_t *seq);
+extern uintptr_t osmk_bool_logic(uintptr_t is_and, const uint8_t *px, const uint8_t *vx,
+                                 const uint8_t *py, const uint8_t *vy, uint8_t *out,
+                                 uint8_t *valid_out, uintptr_t len);
+extern void osmk_eq_i32_const(const int32_t *src, uintptr_t len, int32_t k, uintptr_t equal,
+                              uint8_t *out);
+extern uintptr_t osmk_filter_indices(const uint8_t *cond, const uint8_t *valid,
+                                     const int32_t *sel, uintptr_t len, int32_t *out_sel);
+extern void osmk_partition_keys_i64(const int64_t *keys, const uint8_t *valid, uintptr_t len,
+                                    const int64_t *lower, uintptr_t parts, int32_t *part_ids,
+                                    int32_t *counts);
+extern void osmk_partition_keys_i32(const int32_t *keys, const uint8_t *valid, uintptr_t len,
+                                    const int64_t *lower, uintptr_t parts, int32_t *part_ids,
+                                    int32_t *counts);
+extern int64_t osmk_window_index(const uint8_t *starts, uintptr_t len, int64_t init_counter,
+                                 int64_t *out);
+extern int64_t osmk_window_running_count(const uint8_t *starts, const uint8_t *cond,
+                                         const uint8_t *valid, uintptr_t len, int64_t init_acc,
+                                         uintptr_t exclusive, int64_t *out);
+extern void osmk_window_has_peers(const uint8_t *starts, uintptr_t len, uintptr_t last_ends,
+                                  uint8_t *out);
+extern uintptr_t osmk_window_lag_validity(const uint8_t *starts, const uint8_t *a_val,
+                                          uintptr_t len, uint8_t *out);
+extern uintptr_t osmk_window_lead_validity(const uint8_t *starts, const uint8_t *a_val,
+                                           uintptr_t len, uint8_t *out);
+extern void osmk_window_lag_u64(const uint8_t *starts, const uint64_t *src, uintptr_t len,
+                                uint64_t *dst);
+extern void osmk_window_lag_u32(const uint8_t *starts, const uint32_t *src, uintptr_t len,
+                                uint32_t *dst);
+extern void osmk_window_lead_u64(const uint8_t *starts, const uint64_t *src, uintptr_t len,
+                                 uint64_t *dst);
+extern void osmk_window_lead_u32(const uint8_t *starts, const uint32_t *src, uintptr_t len,
+                                 uint32_t *dst);
 
 _Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
                "64-bit OCaml required");
@@ -1438,4 +1470,224 @@ value caml_osmk_expand_owners_seq(value ids, value offsets, intnat n, value owne
 value caml_osmk_expand_owners_seq_byte(value ids, value offsets, value n, value owner, value seq)
 {
   return caml_osmk_expand_owners_seq(ids, offsets, Long_val(n), owner, seq);
+}
+
+static inline const void *opt_ba_data(value opt)
+{
+  return Is_long(opt) ? NULL : Caml_ba_data_val(Field(opt, 0));
+}
+
+intnat caml_osmk_bool_logic(intnat is_and, value px, value vx_opt, value py, value vy_opt,
+                            value out, value valid_out_opt, intnat len)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_bool_logic((uintptr_t)is_and, (const uint8_t *)Caml_ba_data_val(px),
+                                 (const uint8_t *)opt_ba_data(vx_opt),
+                                 (const uint8_t *)Caml_ba_data_val(py),
+                                 (const uint8_t *)opt_ba_data(vy_opt),
+                                 (uint8_t *)Caml_ba_data_val(out),
+                                 (uint8_t *)opt_ba_data(valid_out_opt), (uintptr_t)len);
+}
+
+value caml_osmk_bool_logic_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_bool_logic(Long_val(argv[0]), argv[1], argv[2], argv[3], argv[4],
+                                       argv[5], argv[6], Long_val(argv[7])));
+}
+
+value caml_osmk_eq_i32_const(value src, intnat len, intnat k, intnat equal, value out)
+{
+  if (len > 0)
+    osmk_eq_i32_const((const int32_t *)Caml_ba_data_val(src), (uintptr_t)len, (int32_t)k,
+                      (uintptr_t)equal, (uint8_t *)Caml_ba_data_val(out));
+  return Val_unit;
+}
+
+value caml_osmk_eq_i32_const_byte(value src, value len, value k, value equal, value out)
+{
+  return caml_osmk_eq_i32_const(src, Long_val(len), Long_val(k), Long_val(equal), out);
+}
+
+intnat caml_osmk_filter_indices(value cond, value valid_opt, value sel_opt, intnat len,
+                                value out_sel)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_filter_indices((const uint8_t *)Caml_ba_data_val(cond),
+                                     (const uint8_t *)opt_ba_data(valid_opt),
+                                     (const int32_t *)opt_ba_data(sel_opt), (uintptr_t)len,
+                                     (int32_t *)Caml_ba_data_val(out_sel));
+}
+
+value caml_osmk_filter_indices_byte(value cond, value valid_opt, value sel_opt, value len,
+                                    value out_sel)
+{
+  return Val_long(
+      caml_osmk_filter_indices(cond, valid_opt, sel_opt, Long_val(len), out_sel));
+}
+
+value caml_osmk_partition_keys_i64(value keys, value valid_opt, intnat len, value lower,
+                                   intnat parts, value part_ids, value counts)
+{
+  if (len > 0 && parts > 0)
+    osmk_partition_keys_i64((const int64_t *)Caml_ba_data_val(keys),
+                            (const uint8_t *)opt_ba_data(valid_opt), (uintptr_t)len,
+                            (const int64_t *)Caml_ba_data_val(lower), (uintptr_t)parts,
+                            (int32_t *)Caml_ba_data_val(part_ids),
+                            (int32_t *)Caml_ba_data_val(counts));
+  return Val_unit;
+}
+
+value caml_osmk_partition_keys_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_partition_keys_i64(argv[0], argv[1], Long_val(argv[2]), argv[3],
+                                      Long_val(argv[4]), argv[5], argv[6]);
+}
+
+value caml_osmk_partition_keys_i32(value keys, value valid_opt, intnat len, value lower,
+                                   intnat parts, value part_ids, value counts)
+{
+  if (len > 0 && parts > 0)
+    osmk_partition_keys_i32((const int32_t *)Caml_ba_data_val(keys),
+                            (const uint8_t *)opt_ba_data(valid_opt), (uintptr_t)len,
+                            (const int64_t *)Caml_ba_data_val(lower), (uintptr_t)parts,
+                            (int32_t *)Caml_ba_data_val(part_ids),
+                            (int32_t *)Caml_ba_data_val(counts));
+  return Val_unit;
+}
+
+value caml_osmk_partition_keys_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_partition_keys_i32(argv[0], argv[1], Long_val(argv[2]), argv[3],
+                                      Long_val(argv[4]), argv[5], argv[6]);
+}
+
+intnat caml_osmk_window_index(value starts, intnat len, intnat init_counter, value out)
+{
+  if (len == 0) return init_counter;
+  return (intnat)osmk_window_index((const uint8_t *)Caml_ba_data_val(starts), (uintptr_t)len,
+                                   (int64_t)init_counter, (int64_t *)Caml_ba_data_val(out));
+}
+
+value caml_osmk_window_index_byte(value starts, value len, value init_counter, value out)
+{
+  return Val_long(
+      caml_osmk_window_index(starts, Long_val(len), Long_val(init_counter), out));
+}
+
+intnat caml_osmk_window_running_count(value starts, value cond, value valid_opt, intnat len,
+                                      intnat init_acc, intnat exclusive, value out)
+{
+  if (len == 0) return init_acc;
+  return (intnat)osmk_window_running_count((const uint8_t *)Caml_ba_data_val(starts),
+                                           (const uint8_t *)Caml_ba_data_val(cond),
+                                           (const uint8_t *)opt_ba_data(valid_opt),
+                                           (uintptr_t)len, (int64_t)init_acc,
+                                           (uintptr_t)exclusive,
+                                           (int64_t *)Caml_ba_data_val(out));
+}
+
+value caml_osmk_window_running_count_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_window_running_count(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                                 Long_val(argv[4]), Long_val(argv[5]),
+                                                 argv[6]));
+}
+
+value caml_osmk_window_has_peers(value starts, intnat len, intnat last_ends, value out)
+{
+  if (len > 0)
+    osmk_window_has_peers((const uint8_t *)Caml_ba_data_val(starts), (uintptr_t)len,
+                          (uintptr_t)last_ends, (uint8_t *)Caml_ba_data_val(out));
+  return Val_unit;
+}
+
+value caml_osmk_window_has_peers_byte(value starts, value len, value last_ends, value out)
+{
+  return caml_osmk_window_has_peers(starts, Long_val(len), Long_val(last_ends), out);
+}
+
+intnat caml_osmk_window_lag_validity(value starts, value a_val_opt, intnat len, value out)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_window_lag_validity((const uint8_t *)Caml_ba_data_val(starts),
+                                          (const uint8_t *)opt_ba_data(a_val_opt),
+                                          (uintptr_t)len, (uint8_t *)Caml_ba_data_val(out));
+}
+
+value caml_osmk_window_lag_validity_byte(value starts, value a_val_opt, value len, value out)
+{
+  return Val_long(caml_osmk_window_lag_validity(starts, a_val_opt, Long_val(len), out));
+}
+
+intnat caml_osmk_window_lead_validity(value starts, value a_val_opt, intnat len, value out)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_window_lead_validity((const uint8_t *)Caml_ba_data_val(starts),
+                                           (const uint8_t *)opt_ba_data(a_val_opt),
+                                           (uintptr_t)len, (uint8_t *)Caml_ba_data_val(out));
+}
+
+value caml_osmk_window_lead_validity_byte(value starts, value a_val_opt, value len, value out)
+{
+  return Val_long(caml_osmk_window_lead_validity(starts, a_val_opt, Long_val(len), out));
+}
+
+value caml_osmk_window_lag_u64(value starts, value src, intnat len, value dst)
+{
+  if (len > 1)
+    osmk_window_lag_u64((const uint8_t *)Caml_ba_data_val(starts),
+                        (const uint64_t *)Caml_ba_data_val(src), (uintptr_t)len,
+                        (uint64_t *)Caml_ba_data_val(dst));
+  return Val_unit;
+}
+
+value caml_osmk_window_lag_u64_byte(value starts, value src, value len, value dst)
+{
+  return caml_osmk_window_lag_u64(starts, src, Long_val(len), dst);
+}
+
+value caml_osmk_window_lag_u32(value starts, value src, intnat len, value dst)
+{
+  if (len > 1)
+    osmk_window_lag_u32((const uint8_t *)Caml_ba_data_val(starts),
+                        (const uint32_t *)Caml_ba_data_val(src), (uintptr_t)len,
+                        (uint32_t *)Caml_ba_data_val(dst));
+  return Val_unit;
+}
+
+value caml_osmk_window_lag_u32_byte(value starts, value src, value len, value dst)
+{
+  return caml_osmk_window_lag_u32(starts, src, Long_val(len), dst);
+}
+
+value caml_osmk_window_lead_u64(value starts, value src, intnat len, value dst)
+{
+  if (len > 1)
+    osmk_window_lead_u64((const uint8_t *)Caml_ba_data_val(starts),
+                         (const uint64_t *)Caml_ba_data_val(src), (uintptr_t)len,
+                         (uint64_t *)Caml_ba_data_val(dst));
+  return Val_unit;
+}
+
+value caml_osmk_window_lead_u64_byte(value starts, value src, value len, value dst)
+{
+  return caml_osmk_window_lead_u64(starts, src, Long_val(len), dst);
+}
+
+value caml_osmk_window_lead_u32(value starts, value src, intnat len, value dst)
+{
+  if (len > 1)
+    osmk_window_lead_u32((const uint8_t *)Caml_ba_data_val(starts),
+                         (const uint32_t *)Caml_ba_data_val(src), (uintptr_t)len,
+                         (uint32_t *)Caml_ba_data_val(dst));
+  return Val_unit;
+}
+
+value caml_osmk_window_lead_u32_byte(value starts, value src, value len, value dst)
+{
+  return caml_osmk_window_lead_u32(starts, src, Long_val(len), dst);
 }

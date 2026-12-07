@@ -1261,3 +1261,245 @@ let expand_owners_seq ~ids ~offsets ~n ~owner ~seq =
     Engine_buffer.check_range offsets ~pos:0 ~len:(n + 1);
     expand_owners_seq_unsafe ids offsets n owner seq
   end
+
+external bool_logic_unsafe :
+  (int[@untagged]) ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_bool_logic_byte" "caml_osmk_bool_logic"
+[@@noalloc]
+
+external eq_i32_const_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.uint8s ->
+  unit = "caml_osmk_eq_i32_const_byte" "caml_osmk_eq_i32_const"
+[@@noalloc]
+
+external filter_indices_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  Engine_buffer.int32s option ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) = "caml_osmk_filter_indices_byte" "caml_osmk_filter_indices"
+[@@noalloc]
+
+external partition_keys_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  unit = "caml_osmk_partition_keys_i64_byte" "caml_osmk_partition_keys_i64"
+[@@noalloc]
+
+external partition_keys_i32_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  unit = "caml_osmk_partition_keys_i32_byte" "caml_osmk_partition_keys_i32"
+[@@noalloc]
+
+external window_index_unsafe :
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) = "caml_osmk_window_index_byte" "caml_osmk_window_index"
+[@@noalloc]
+
+external window_running_count_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) = "caml_osmk_window_running_count_byte" "caml_osmk_window_running_count"
+[@@noalloc]
+
+external window_has_peers_unsafe :
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.uint8s ->
+  unit = "caml_osmk_window_has_peers_byte" "caml_osmk_window_has_peers"
+[@@noalloc]
+
+external window_lag_validity_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) = "caml_osmk_window_lag_validity_byte" "caml_osmk_window_lag_validity"
+[@@noalloc]
+
+external window_lead_validity_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) = "caml_osmk_window_lead_validity_byte" "caml_osmk_window_lead_validity"
+[@@noalloc]
+
+external window_lag_i64_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_window_lag_u64_byte" "caml_osmk_window_lag_u64"
+[@@noalloc]
+
+external window_lag_f64_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.float64s ->
+  (int[@untagged]) ->
+  Engine_buffer.float64s ->
+  unit = "caml_osmk_window_lag_u64_byte" "caml_osmk_window_lag_u64"
+[@@noalloc]
+
+external window_lag_i32_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  unit = "caml_osmk_window_lag_u32_byte" "caml_osmk_window_lag_u32"
+[@@noalloc]
+
+external window_lead_i64_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_window_lead_u64_byte" "caml_osmk_window_lead_u64"
+[@@noalloc]
+
+external window_lead_f64_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.float64s ->
+  (int[@untagged]) ->
+  Engine_buffer.float64s ->
+  unit = "caml_osmk_window_lead_u64_byte" "caml_osmk_window_lead_u64"
+[@@noalloc]
+
+external window_lead_i32_unsafe :
+  Engine_buffer.uint8s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  unit = "caml_osmk_window_lead_u32_byte" "caml_osmk_window_lead_u32"
+[@@noalloc]
+
+let bool_logic ~is_and ~px ~vx ~py ~vy ~out ~valid_out ~len =
+  Engine_buffer.check_range px ~pos:0 ~len;
+  Engine_buffer.check_range py ~pos:0 ~len;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) vx;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) vy;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) valid_out;
+  bool_logic_unsafe (if is_and then 1 else 0) px vx py vy out valid_out len <> 0
+
+let eq_i32_const src ~len ~k ~equal ~out =
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  eq_i32_const_unsafe src len k (if equal then 1 else 0) out
+
+let filter_indices ~cond ~valid ~sel ~len ~out_sel =
+  Engine_buffer.check_range out_sel ~pos:0 ~len;
+  filter_indices_unsafe cond valid sel len out_sel
+
+let partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts =
+  Engine_buffer.check_range keys ~pos:0 ~len;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) valid;
+  Engine_buffer.check_range lower ~pos:0 ~len:parts;
+  Engine_buffer.check_range part_ids ~pos:0 ~len;
+  Engine_buffer.check_range counts ~pos:0 ~len:parts;
+  partition_keys_i64_unsafe keys valid len lower parts part_ids counts
+
+let partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts =
+  Engine_buffer.check_range keys ~pos:0 ~len;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) valid;
+  Engine_buffer.check_range lower ~pos:0 ~len:parts;
+  Engine_buffer.check_range part_ids ~pos:0 ~len;
+  Engine_buffer.check_range counts ~pos:0 ~len:parts;
+  partition_keys_i32_unsafe keys valid len lower parts part_ids counts
+
+let window_index ~starts ~len ~init ~out =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  window_index_unsafe starts len init out
+
+let window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range cond ~pos:0 ~len;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) valid;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  window_running_count_unsafe starts cond valid len init (if exclusive then 1 else 0) out
+
+let window_has_peers ~starts ~len ~last_ends ~out =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  window_has_peers_unsafe starts len (if last_ends then 1 else 0) out
+
+let window_lag_validity ~starts ~a_val ~len ~out =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) a_val;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  window_lag_validity_unsafe starts a_val len out <> 0
+
+let window_lead_validity ~starts ~a_val ~len ~out =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Option.iter (fun v -> Engine_buffer.check_range v ~pos:0 ~len) a_val;
+  Engine_buffer.check_range out ~pos:0 ~len;
+  window_lead_validity_unsafe starts a_val len out <> 0
+
+let window_lag_i64 ~starts ~src ~len ~dst =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  window_lag_i64_unsafe starts src len dst
+
+let window_lag_f64 ~starts ~src ~len ~dst =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  window_lag_f64_unsafe starts src len dst
+
+let window_lag_i32 ~starts ~src ~len ~dst =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  window_lag_i32_unsafe starts src len dst
+
+let window_lead_i64 ~starts ~src ~len ~dst =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  window_lead_i64_unsafe starts src len dst
+
+let window_lead_f64 ~starts ~src ~len ~dst =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  window_lead_f64_unsafe starts src len dst
+
+let window_lead_i32 ~starts ~src ~len ~dst =
+  Engine_buffer.check_range starts ~pos:0 ~len;
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  window_lead_i32_unsafe starts src len dst

@@ -434,3 +434,83 @@ let expand_owners_seq ~ids ~offsets ~n ~owner ~seq =
   match !impl with
   | Ocaml -> Reference.expand_owners_seq ~ids ~offsets ~n ~owner ~seq
   | Rust -> Rust.expand_owners_seq ~ids ~offsets ~n ~owner ~seq
+
+let bool_logic ~is_and ~px ~vx ~py ~vy ~out ~valid_out ~len =
+  match !impl with
+  | Ocaml -> Reference.bool_logic ~is_and ~px ~vx ~py ~vy ~out ~valid_out ~len
+  | Rust -> Rust.bool_logic ~is_and ~px ~vx ~py ~vy ~out ~valid_out ~len
+
+let eq_i32_const src ~len ~k ~equal ~out =
+  match !impl with
+  | Ocaml -> Reference.eq_i32_const src ~len ~k ~equal ~out
+  | Rust -> Rust.eq_i32_const src ~len ~k ~equal ~out
+
+let filter_indices ~cond ~valid ~sel ~len ~out_sel =
+  match !impl with
+  | Ocaml -> Reference.filter_indices ~cond ~valid ~sel ~len ~out_sel
+  | Rust -> Rust.filter_indices ~cond ~valid ~sel ~len ~out_sel
+
+let partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts =
+  match !impl with
+  | Ocaml -> Reference.partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
+  | Rust -> Rust.partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
+
+let partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts =
+  match !impl with
+  | Ocaml -> Reference.partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
+  | Rust -> Rust.partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
+
+let window_index ~starts ~len ~init ~out =
+  match !impl with
+  | Ocaml -> Reference.window_index ~starts ~len ~init ~out
+  | Rust -> Rust.window_index ~starts ~len ~init ~out
+
+let window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out =
+  match !impl with
+  | Ocaml -> Reference.window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out
+  | Rust -> Rust.window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out
+
+let window_has_peers ~starts ~len ~last_ends ~out =
+  match !impl with
+  | Ocaml -> Reference.window_has_peers ~starts ~len ~last_ends ~out
+  | Rust -> Rust.window_has_peers ~starts ~len ~last_ends ~out
+
+let window_lag_validity ~starts ~a_val ~len ~out =
+  match !impl with
+  | Ocaml -> Reference.window_lag_validity ~starts ~a_val ~len ~out
+  | Rust -> Rust.window_lag_validity ~starts ~a_val ~len ~out
+
+let window_lead_validity ~starts ~a_val ~len ~out =
+  match !impl with
+  | Ocaml -> Reference.window_lead_validity ~starts ~a_val ~len ~out
+  | Rust -> Rust.window_lead_validity ~starts ~a_val ~len ~out
+
+let window_lag_i64 ~starts ~src ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.window_lag_i64 ~starts ~src ~len ~dst
+  | Rust -> Rust.window_lag_i64 ~starts ~src ~len ~dst
+
+let window_lag_f64 ~starts ~src ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.window_lag_f64 ~starts ~src ~len ~dst
+  | Rust -> Rust.window_lag_f64 ~starts ~src ~len ~dst
+
+let window_lag_i32 ~starts ~src ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.window_lag_i32 ~starts ~src ~len ~dst
+  | Rust -> Rust.window_lag_i32 ~starts ~src ~len ~dst
+
+let window_lead_i64 ~starts ~src ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.window_lead_i64 ~starts ~src ~len ~dst
+  | Rust -> Rust.window_lead_i64 ~starts ~src ~len ~dst
+
+let window_lead_f64 ~starts ~src ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.window_lead_f64 ~starts ~src ~len ~dst
+  | Rust -> Rust.window_lead_f64 ~starts ~src ~len ~dst
+
+let window_lead_i32 ~starts ~src ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.window_lead_i32 ~starts ~src ~len ~dst
+  | Rust -> Rust.window_lead_i32 ~starts ~src ~len ~dst

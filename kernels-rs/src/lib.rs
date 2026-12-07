@@ -2970,3 +2970,544 @@ pub unsafe extern "C" fn osmk_expand_owners_seq(
         }
     }
 }
+
+/// Branchless Kleene 3-valued boolean logic (`is_and != 0` -> AND, `0` -> OR).
+/// When `vx` and `vy` are both null, `valid_out` is untouched and 0 is returned.
+/// Otherwise writes `valid_out[0..len]` and returns 1 if any output row is null, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_bool_logic(
+    is_and: usize,
+    px: *const u8,
+    vx: *const u8,
+    py: *const u8,
+    vy: *const u8,
+    out: *mut u8,
+    valid_out: *mut u8,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let px = unsafe { std::slice::from_raw_parts(px, len) };
+    let py = unsafe { std::slice::from_raw_parts(py, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    if vx.is_null() && vy.is_null() {
+        if is_and != 0 {
+            for i in 0..len {
+                out[i] = ((px[i] != 0) & (py[i] != 0)) as u8;
+            }
+        } else {
+            for i in 0..len {
+                out[i] = ((px[i] != 0) | (py[i] != 0)) as u8;
+            }
+        }
+        return 0;
+    }
+    let vout = unsafe { std::slice::from_raw_parts_mut(valid_out, len) };
+    let mut any_null = 0u8;
+    match (!vx.is_null(), !vy.is_null()) {
+        (true, true) => {
+            let vx = unsafe { std::slice::from_raw_parts(vx, len) };
+            let vy = unsafe { std::slice::from_raw_parts(vy, len) };
+            if is_and != 0 {
+                for i in 0..len {
+                    let okx = vx[i] != 0;
+                    let oky = vy[i] != 0;
+                    let tx = okx & (px[i] != 0);
+                    let ty = oky & (py[i] != 0);
+                    let fx = okx & (px[i] == 0);
+                    let fy = oky & (py[i] == 0);
+                    let both_t = tx & ty;
+                    let v = (fx | fy | both_t) as u8;
+                    out[i] = both_t as u8;
+                    vout[i] = v;
+                    any_null |= v ^ 1;
+                }
+            } else {
+                for i in 0..len {
+                    let okx = vx[i] != 0;
+                    let oky = vy[i] != 0;
+                    let tx = okx & (px[i] != 0);
+                    let ty = oky & (py[i] != 0);
+                    let fx = okx & (px[i] == 0);
+                    let fy = oky & (py[i] == 0);
+                    let any_t = tx | ty;
+                    let v = (any_t | (fx & fy)) as u8;
+                    out[i] = any_t as u8;
+                    vout[i] = v;
+                    any_null |= v ^ 1;
+                }
+            }
+        }
+        (true, false) => {
+            let vx = unsafe { std::slice::from_raw_parts(vx, len) };
+            if is_and != 0 {
+                for i in 0..len {
+                    let okx = vx[i] != 0;
+                    let tx = okx & (px[i] != 0);
+                    let fx = okx & (px[i] == 0);
+                    let ty = py[i] != 0;
+                    let fy = !ty;
+                    let both_t = tx & ty;
+                    let v = (fx | fy | both_t) as u8;
+                    out[i] = both_t as u8;
+                    vout[i] = v;
+                    any_null |= v ^ 1;
+                }
+            } else {
+                for i in 0..len {
+                    let okx = vx[i] != 0;
+                    let tx = okx & (px[i] != 0);
+                    let fx = okx & (px[i] == 0);
+                    let ty = py[i] != 0;
+                    let fy = !ty;
+                    let any_t = tx | ty;
+                    let v = (any_t | (fx & fy)) as u8;
+                    out[i] = any_t as u8;
+                    vout[i] = v;
+                    any_null |= v ^ 1;
+                }
+            }
+        }
+        (false, true) => {
+            let vy = unsafe { std::slice::from_raw_parts(vy, len) };
+            if is_and != 0 {
+                for i in 0..len {
+                    let tx = px[i] != 0;
+                    let fx = !tx;
+                    let oky = vy[i] != 0;
+                    let ty = oky & (py[i] != 0);
+                    let fy = oky & (py[i] == 0);
+                    let both_t = tx & ty;
+                    let v = (fx | fy | both_t) as u8;
+                    out[i] = both_t as u8;
+                    vout[i] = v;
+                    any_null |= v ^ 1;
+                }
+            } else {
+                for i in 0..len {
+                    let tx = px[i] != 0;
+                    let fx = !tx;
+                    let oky = vy[i] != 0;
+                    let ty = oky & (py[i] != 0);
+                    let fy = oky & (py[i] == 0);
+                    let any_t = tx | ty;
+                    let v = (any_t | (fx & fy)) as u8;
+                    out[i] = any_t as u8;
+                    vout[i] = v;
+                    any_null |= v ^ 1;
+                }
+            }
+        }
+        (false, false) => unreachable!(),
+    }
+    any_null as usize
+}
+
+/// Vectorized int32 equality/inequality against a constant: `out[i] = ((x[i] == k) == eq) as u8`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_eq_i32_const(
+    src: *const i32,
+    len: usize,
+    k: i32,
+    equal: usize,
+    out: *mut u8,
+) {
+    if len == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    if equal != 0 {
+        for i in 0..len {
+            out[i] = (src[i] == k) as u8;
+        }
+    } else {
+        for i in 0..len {
+            out[i] = (src[i] != k) as u8;
+        }
+    }
+}
+
+/// Builds a filtered int32 selection buffer from `cond` (and optional `valid` / `sel`).
+/// Returns the number of kept rows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_filter_indices(
+    cond: *const u8,
+    valid: *const u8,
+    sel: *const i32,
+    len: usize,
+    out_sel: *mut i32,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut k = 0usize;
+    if sel.is_null() {
+        let cond = unsafe { std::slice::from_raw_parts(cond, len) };
+        if valid.is_null() {
+            for (i, &c) in cond.iter().enumerate() {
+                if c != 0 {
+                    unsafe { *out_sel.add(k) = i as i32 };
+                    k += 1;
+                }
+            }
+        } else {
+            let valid = unsafe { std::slice::from_raw_parts(valid, len) };
+            for i in 0..len {
+                if (cond[i] != 0) & (valid[i] != 0) {
+                    unsafe { *out_sel.add(k) = i as i32 };
+                    k += 1;
+                }
+            }
+        }
+    } else {
+        let sel = unsafe { std::slice::from_raw_parts(sel, len) };
+        if valid.is_null() {
+            for &row in sel {
+                if unsafe { *cond.add(row as usize) } != 0 {
+                    unsafe { *out_sel.add(k) = row };
+                    k += 1;
+                }
+            }
+        } else {
+            for &row in sel {
+                let ru = row as usize;
+                if (unsafe { *cond.add(ru) } != 0) & (unsafe { *valid.add(ru) } != 0) {
+                    unsafe { *out_sel.add(k) = row };
+                    k += 1;
+                }
+            }
+        }
+    }
+    k
+}
+
+#[inline(always)]
+fn partition_of_branchless(lower: &[i64], k: i64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = lower.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) >> 1;
+        let le = unsafe { *lower.get_unchecked(mid) } <= k;
+        lo = if le { mid } else { lo };
+        hi = if le { hi } else { mid - 1 };
+    }
+    lo
+}
+
+/// Assigns each int64 key to its sorted range partition (`lower[0..parts]`), writing `part_ids[i]`
+/// and incrementing `counts[p]` (caller zeroes `counts[0..parts]`). Nulls go to partition 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_partition_keys_i64(
+    keys: *const i64,
+    valid: *const u8,
+    len: usize,
+    lower: *const i64,
+    parts: usize,
+    part_ids: *mut i32,
+    counts: *mut i32,
+) {
+    if len == 0 || parts == 0 {
+        return;
+    }
+    let keys = unsafe { std::slice::from_raw_parts(keys, len) };
+    let lower = unsafe { std::slice::from_raw_parts(lower, parts) };
+    let part_ids = unsafe { std::slice::from_raw_parts_mut(part_ids, len) };
+    let counts = unsafe { std::slice::from_raw_parts_mut(counts, parts) };
+    if valid.is_null() {
+        for i in 0..len {
+            let p = partition_of_branchless(lower, keys[i]);
+            part_ids[i] = p as i32;
+            counts[p] += 1;
+        }
+    } else {
+        let valid = unsafe { std::slice::from_raw_parts(valid, len) };
+        for i in 0..len {
+            let p = if valid[i] == 0 {
+                0
+            } else {
+                partition_of_branchless(lower, keys[i])
+            };
+            part_ids[i] = p as i32;
+            counts[p] += 1;
+        }
+    }
+}
+
+/// Same as `osmk_partition_keys_i64` for int32 keys.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_partition_keys_i32(
+    keys: *const i32,
+    valid: *const u8,
+    len: usize,
+    lower: *const i64,
+    parts: usize,
+    part_ids: *mut i32,
+    counts: *mut i32,
+) {
+    if len == 0 || parts == 0 {
+        return;
+    }
+    let keys = unsafe { std::slice::from_raw_parts(keys, len) };
+    let lower = unsafe { std::slice::from_raw_parts(lower, parts) };
+    let part_ids = unsafe { std::slice::from_raw_parts_mut(part_ids, len) };
+    let counts = unsafe { std::slice::from_raw_parts_mut(counts, parts) };
+    if valid.is_null() {
+        for i in 0..len {
+            let p = partition_of_branchless(lower, keys[i] as i64);
+            part_ids[i] = p as i32;
+            counts[p] += 1;
+        }
+    } else {
+        let valid = unsafe { std::slice::from_raw_parts(valid, len) };
+        for i in 0..len {
+            let p = if valid[i] == 0 {
+                0
+            } else {
+                partition_of_branchless(lower, keys[i] as i64)
+            };
+            part_ids[i] = p as i32;
+            counts[p] += 1;
+        }
+    }
+}
+
+/// Branchless window `index` over `starts[0..len]` (0/1 bytes), returning final counter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_index(
+    starts: *const u8,
+    len: usize,
+    init_counter: i64,
+    out: *mut i64,
+) -> i64 {
+    if len == 0 {
+        return init_counter;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    let mut c = init_counter;
+    for i in 0..len {
+        let mask = (starts[i] as i64) - 1; // 0 if start==1, -1 if start==0
+        c = (c + 1) & mask;
+        out[i] = c;
+    }
+    c
+}
+
+/// Branchless window `running_count` over `starts[0..len]`, `cond[0..len]`, optional `valid`,
+/// returning final counter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_running_count(
+    starts: *const u8,
+    cond: *const u8,
+    valid: *const u8,
+    len: usize,
+    init_acc: i64,
+    exclusive: usize,
+    out: *mut i64,
+) -> i64 {
+    if len == 0 {
+        return init_acc;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let cond = unsafe { std::slice::from_raw_parts(cond, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    let mut acc = init_acc;
+    if valid.is_null() {
+        if exclusive != 0 {
+            for i in 0..len {
+                let mask = (starts[i] as i64) - 1;
+                let before = acc & mask;
+                out[i] = before;
+                acc = before + (cond[i] != 0) as i64;
+            }
+        } else {
+            for i in 0..len {
+                let mask = (starts[i] as i64) - 1;
+                acc = (acc & mask) + (cond[i] != 0) as i64;
+                out[i] = acc;
+            }
+        }
+    } else {
+        let valid = unsafe { std::slice::from_raw_parts(valid, len) };
+        if exclusive != 0 {
+            for i in 0..len {
+                let mask = (starts[i] as i64) - 1;
+                let before = acc & mask;
+                out[i] = before;
+                acc = before + ((valid[i] != 0) & (cond[i] != 0)) as i64;
+            }
+        } else {
+            for i in 0..len {
+                let mask = (starts[i] as i64) - 1;
+                acc = (acc & mask) + ((valid[i] != 0) & (cond[i] != 0)) as i64;
+                out[i] = acc;
+            }
+        }
+    }
+    acc
+}
+
+/// Branchless window `has_peers`: `out[i] = !(starts[i] != 0 && ends[i] != 0)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_has_peers(
+    starts: *const u8,
+    len: usize,
+    last_ends: usize,
+    out: *mut u8,
+) {
+    if len == 0 {
+        return;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    for i in 0..(len - 1) {
+        out[i] = !((starts[i] != 0) & (starts[i + 1] != 0)) as u8;
+    }
+    out[len - 1] = !((starts[len - 1] != 0) & (last_ends != 0)) as u8;
+}
+
+/// Branchless window `lag` validity over `starts[1..len]` and optional `a_val`.
+/// Caller handles `out[0]`. Returns 1 if any written byte in `1..len` is 0, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_lag_validity(
+    starts: *const u8,
+    a_val: *const u8,
+    len: usize,
+    out: *mut u8,
+) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    let mut has_null = 0u8;
+    if a_val.is_null() {
+        for i in 1..len {
+            let ok = starts[i] ^ 1;
+            out[i] = ok;
+            has_null |= ok ^ 1;
+        }
+    } else {
+        let av = unsafe { std::slice::from_raw_parts(a_val, len) };
+        for i in 1..len {
+            let ok = if starts[i] != 0 { 0u8 } else { av[i - 1] };
+            out[i] = ok;
+            has_null |= (ok == 0) as u8;
+        }
+    }
+    has_null as usize
+}
+
+/// Branchless window `lead` validity over `starts[1..len]` and optional `a_val`.
+/// Caller handles `out[len - 1]`. Returns 1 if any written byte in `0..len - 1` is 0, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_lead_validity(
+    starts: *const u8,
+    a_val: *const u8,
+    len: usize,
+    out: *mut u8,
+) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    let mut has_null = 0u8;
+    if a_val.is_null() {
+        for i in 0..(len - 1) {
+            let ok = starts[i + 1] ^ 1;
+            out[i] = ok;
+            has_null |= ok ^ 1;
+        }
+    } else {
+        let av = unsafe { std::slice::from_raw_parts(a_val, len) };
+        for i in 0..(len - 1) {
+            let ok = if starts[i + 1] != 0 { 0u8 } else { av[i + 1] };
+            out[i] = ok;
+            has_null |= (ok == 0) as u8;
+        }
+    }
+    has_null as usize
+}
+
+/// Branchless window `lag` for 64-bit values (`i64`/`f64`) on `1..len` (caller sets `dst[0]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_lag_u64(
+    starts: *const u8,
+    src: *const u64,
+    len: usize,
+    dst: *mut u64,
+) {
+    if len <= 1 {
+        return;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    for i in 1..len {
+        let mask = ((starts[i] as i64) - 1) as u64;
+        dst[i] = src[i - 1] & mask;
+    }
+}
+
+/// Branchless window `lag` for 32-bit values on `1..len` (caller sets `dst[0]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_lag_u32(
+    starts: *const u8,
+    src: *const u32,
+    len: usize,
+    dst: *mut u32,
+) {
+    if len <= 1 {
+        return;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    for i in 1..len {
+        let mask = ((starts[i] as i32) - 1) as u32;
+        dst[i] = src[i - 1] & mask;
+    }
+}
+
+/// Branchless window `lead` for 64-bit values (`i64`/`f64`) on `0..len-1` (caller sets `dst[len-1]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_lead_u64(
+    starts: *const u8,
+    src: *const u64,
+    len: usize,
+    dst: *mut u64,
+) {
+    if len <= 1 {
+        return;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    for i in 0..(len - 1) {
+        let mask = ((starts[i + 1] as i64) - 1) as u64;
+        dst[i] = src[i + 1] & mask;
+    }
+}
+
+/// Branchless window `lead` for 32-bit values on `0..len-1` (caller sets `dst[len-1]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_window_lead_u32(
+    starts: *const u8,
+    src: *const u32,
+    len: usize,
+    dst: *mut u32,
+) {
+    if len <= 1 {
+        return;
+    }
+    let starts = unsafe { std::slice::from_raw_parts(starts, len) };
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    for i in 0..(len - 1) {
+        let mask = ((starts[i + 1] as i32) - 1) as u32;
+        dst[i] = src[i + 1] & mask;
+    }
+}
