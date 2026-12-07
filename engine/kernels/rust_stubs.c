@@ -147,6 +147,29 @@ extern void osmk_gather_list_chunks_bool(const uintptr_t *off_ptrs, const uintpt
                                          const uintptr_t *val_ptrs, uintptr_t no_validity,
                                          const int64_t *tagged_ids, const int64_t *tagged_offs,
                                          uint8_t *dst, uintptr_t len, uintptr_t nulls);
+extern void osmk_page_plan_i64(const int64_t *src, uintptr_t len, uintptr_t runs_allowed,
+                               int64_t *frame_bases, uint8_t *frame_widths,
+                               int64_t *delta_bases, uint8_t *delta_widths,
+                               int64_t *out_stats);
+extern void osmk_page_plan_i32(const int32_t *src, uintptr_t len, uintptr_t runs_allowed,
+                               int64_t *frame_bases, uint8_t *frame_widths,
+                               int64_t *delta_bases, uint8_t *delta_widths,
+                               int64_t *out_stats);
+extern void osmk_pack_frame_plan_i64(const int64_t *src, uintptr_t len, const int64_t *bases,
+                                     const uint8_t *widths, uint64_t *dst);
+extern void osmk_pack_delta_plan_i64(const int64_t *src, uintptr_t len, const int64_t *bases,
+                                     const uint8_t *widths, uint64_t *dst);
+extern void osmk_pack_frame_plan_i32(const int32_t *src, uintptr_t len, const int64_t *bases,
+                                     const uint8_t *widths, uint64_t *dst);
+extern void osmk_pack_delta_plan_i32(const int32_t *src, uintptr_t len, const int64_t *bases,
+                                     const uint8_t *widths, uint64_t *dst);
+extern int64_t osmk_decode_blocks_i64(const uint64_t *words, uintptr_t pos, uintptr_t stop,
+                                      int64_t *out, uintptr_t count);
+extern int64_t osmk_decode_blocks_i32(const uint64_t *words, uintptr_t pos, uintptr_t stop,
+                                      int32_t *out, uintptr_t count);
+extern int64_t osmk_decode_delta_blocks_i32_checked(const uint64_t *words, uintptr_t pos,
+                                                    uintptr_t stop, int64_t acc, int32_t *out,
+                                                    uintptr_t count);
 
 _Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
                "64-bit OCaml required");
@@ -1151,4 +1174,170 @@ value caml_osmk_gather_list_chunks_bool_byte(value *argv, int argn)
   return caml_osmk_gather_list_chunks_bool(argv[0], argv[1], argv[2], Long_val(argv[3]),
                                            argv[4], argv[5], argv[6], Long_val(argv[7]),
                                            Long_val(argv[8]));
+}
+
+value caml_osmk_page_plan_i64(value src, intnat pos, intnat len, intnat runs_allowed,
+                              value frame_bases, value frame_widths, value delta_bases,
+                              value delta_widths, value stats)
+{
+  const int64_t *sp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(src) + pos;
+  int64_t *fb = (len == 0) ? NULL : (int64_t *)Caml_ba_data_val(frame_bases);
+  uint8_t *fw = (len == 0) ? NULL : (uint8_t *)Caml_ba_data_val(frame_widths);
+  int64_t *db = (len <= 1) ? NULL : (int64_t *)Caml_ba_data_val(delta_bases);
+  uint8_t *dw = (len <= 1) ? NULL : (uint8_t *)Caml_ba_data_val(delta_widths);
+  osmk_page_plan_i64(sp, (uintptr_t)len, (uintptr_t)runs_allowed, fb, fw, db, dw,
+                     (int64_t *)Caml_ba_data_val(stats));
+  return Val_unit;
+}
+
+value caml_osmk_page_plan_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_page_plan_i64(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                 Long_val(argv[3]), argv[4], argv[5], argv[6], argv[7],
+                                 argv[8]);
+}
+
+value caml_osmk_page_plan_i32(value src, intnat pos, intnat len, intnat runs_allowed,
+                              value frame_bases, value frame_widths, value delta_bases,
+                              value delta_widths, value stats)
+{
+  const int32_t *sp = (len == 0) ? NULL : (const int32_t *)Caml_ba_data_val(src) + pos;
+  int64_t *fb = (len == 0) ? NULL : (int64_t *)Caml_ba_data_val(frame_bases);
+  uint8_t *fw = (len == 0) ? NULL : (uint8_t *)Caml_ba_data_val(frame_widths);
+  int64_t *db = (len <= 1) ? NULL : (int64_t *)Caml_ba_data_val(delta_bases);
+  uint8_t *dw = (len <= 1) ? NULL : (uint8_t *)Caml_ba_data_val(delta_widths);
+  osmk_page_plan_i32(sp, (uintptr_t)len, (uintptr_t)runs_allowed, fb, fw, db, dw,
+                     (int64_t *)Caml_ba_data_val(stats));
+  return Val_unit;
+}
+
+value caml_osmk_page_plan_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_page_plan_i32(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                 Long_val(argv[3]), argv[4], argv[5], argv[6], argv[7],
+                                 argv[8]);
+}
+
+value caml_osmk_pack_frame_plan_i64(value src, intnat pos, intnat len, value bases,
+                                    value widths, value words, intnat dst)
+{
+  const int64_t *sp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(src) + pos;
+  const int64_t *bp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len == 0) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  osmk_pack_frame_plan_i64(sp, (uintptr_t)len, bp, wp,
+                           (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_frame_plan_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_frame_plan_i64(argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3],
+                                       argv[4], argv[5], Long_val(argv[6]));
+}
+
+value caml_osmk_pack_delta_plan_i64(value src, intnat pos, intnat len, value bases,
+                                    value widths, value words, intnat dst)
+{
+  const int64_t *bp = (len <= 1) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len <= 1) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  osmk_pack_delta_plan_i64((const int64_t *)Caml_ba_data_val(src) + pos, (uintptr_t)len, bp,
+                           wp, (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_delta_plan_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_delta_plan_i64(argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3],
+                                       argv[4], argv[5], Long_val(argv[6]));
+}
+
+value caml_osmk_pack_frame_plan_i32(value src, intnat pos, intnat len, value bases,
+                                    value widths, value words, intnat dst)
+{
+  const int32_t *sp = (len == 0) ? NULL : (const int32_t *)Caml_ba_data_val(src) + pos;
+  const int64_t *bp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len == 0) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  osmk_pack_frame_plan_i32(sp, (uintptr_t)len, bp, wp,
+                           (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_frame_plan_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_frame_plan_i32(argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3],
+                                       argv[4], argv[5], Long_val(argv[6]));
+}
+
+value caml_osmk_pack_delta_plan_i32(value src, intnat pos, intnat len, value bases,
+                                    value widths, value words, intnat dst)
+{
+  const int64_t *bp = (len <= 1) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len <= 1) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  osmk_pack_delta_plan_i32((const int32_t *)Caml_ba_data_val(src) + pos, (uintptr_t)len, bp,
+                           wp, (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_delta_plan_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_delta_plan_i32(argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3],
+                                       argv[4], argv[5], Long_val(argv[6]));
+}
+
+intnat caml_osmk_decode_blocks_i64(value words, intnat pos, intnat stop, value out,
+                                   intnat dst, intnat count)
+{
+  if (count == 0) return pos;
+  return (intnat)osmk_decode_blocks_i64((const uint64_t *)Caml_ba_data_val(words),
+                                        (uintptr_t)pos, (uintptr_t)stop,
+                                        (int64_t *)Caml_ba_data_val(out) + dst,
+                                        (uintptr_t)count);
+}
+
+value caml_osmk_decode_blocks_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_decode_blocks_i64(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                              argv[3], Long_val(argv[4]), Long_val(argv[5])));
+}
+
+intnat caml_osmk_decode_blocks_i32(value words, intnat pos, intnat stop, value out,
+                                   intnat dst, intnat count)
+{
+  if (count == 0) return pos;
+  return (intnat)osmk_decode_blocks_i32((const uint64_t *)Caml_ba_data_val(words),
+                                        (uintptr_t)pos, (uintptr_t)stop,
+                                        (int32_t *)Caml_ba_data_val(out) + dst,
+                                        (uintptr_t)count);
+}
+
+value caml_osmk_decode_blocks_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_decode_blocks_i32(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                              argv[3], Long_val(argv[4]), Long_val(argv[5])));
+}
+
+intnat caml_osmk_decode_delta_blocks_i32_checked(value words, intnat pos, intnat stop,
+                                                 intnat acc, value out, intnat dst,
+                                                 intnat count)
+{
+  if (count == 0) return pos;
+  return (intnat)osmk_decode_delta_blocks_i32_checked(
+      (const uint64_t *)Caml_ba_data_val(words), (uintptr_t)pos, (uintptr_t)stop, (int64_t)acc,
+      (int32_t *)Caml_ba_data_val(out) + dst, (uintptr_t)count);
+}
+
+value caml_osmk_decode_delta_blocks_i32_checked_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_decode_delta_blocks_i32_checked(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), Long_val(argv[3]), argv[4],
+      Long_val(argv[5]), Long_val(argv[6])));
 }

@@ -3,11 +3,27 @@ module K = Engine_kernels.Active
 
 let packed_words ~len ~width = ((len * width) + 63) / 64
 
-let bit_width v =
-  let rec go v n =
-    if Int64.equal v 0L then n else go (Int64.shift_right_logical v 1) (n + 1)
-  in
-  go v 0
+let bit_width (v : int64) =
+  if Int64.equal v 0L then 0
+  else
+    let x = ref v and n = ref 1 in
+    if not (Int64.equal (Int64.shift_right_logical !x 32) 0L) then (
+      n := !n + 32;
+      x := Int64.shift_right_logical !x 32);
+    if not (Int64.equal (Int64.shift_right_logical !x 16) 0L) then (
+      n := !n + 16;
+      x := Int64.shift_right_logical !x 16);
+    if not (Int64.equal (Int64.shift_right_logical !x 8) 0L) then (
+      n := !n + 8;
+      x := Int64.shift_right_logical !x 8);
+    if not (Int64.equal (Int64.shift_right_logical !x 4) 0L) then (
+      n := !n + 4;
+      x := Int64.shift_right_logical !x 4);
+    if not (Int64.equal (Int64.shift_right_logical !x 2) 0L) then (
+      n := !n + 2;
+      x := Int64.shift_right_logical !x 2);
+    if not (Int64.equal (Int64.shift_right_logical !x 1) 0L) then n := !n + 1;
+    !n
 
 let min_max = K.min_max_int64
 let min_max_i32 = K.min_max_int32

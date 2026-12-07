@@ -2405,3 +2405,466 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_bool(
         }
     }
 }
+
+#[inline(always)]
+fn bit_width_u64(diff: u64) -> usize {
+    if diff == 0 {
+        0
+    } else {
+        (64 - diff.leading_zeros()) as usize
+    }
+}
+
+const PAGE_MINIBLOCK: usize = 128;
+
+/// Single-pass page planner for int64: computes frame miniblock `(base, width)` + word cost,
+/// delta miniblock `(base, width)` + word cost, bounded run count, and overall `(min, max)`.
+/// `out_stats` receives `[frame_cost, delta_cost, runs, overall_min, overall_max]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_page_plan_i64(
+    src_ptr: *const i64,
+    len: usize,
+    runs_allowed: usize,
+    frame_bases: *mut i64,
+    frame_widths: *mut u8,
+    delta_bases: *mut i64,
+    delta_widths: *mut u8,
+    out_stats: *mut i64,
+) {
+    if len == 0 {
+        unsafe {
+            *out_stats.add(0) = 1;
+            *out_stats.add(1) = 0;
+            *out_stats.add(2) = 0;
+            *out_stats.add(3) = 0;
+            *out_stats.add(4) = 0;
+        }
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
+    let nb_frame = len.div_ceil(PAGE_MINIBLOCK);
+    let n_deltas = len - 1;
+    let nb_delta = if n_deltas > 0 {
+        n_deltas.div_ceil(PAGE_MINIBLOCK)
+    } else {
+        0
+    };
+    let mut frame_cost = 1i64;
+    let mut delta_cost = if n_deltas > 0 { 2i64 } else { 0i64 };
+    let mut overall_min = src[0];
+    let mut overall_max = src[0];
+    let limit = len / 2;
+    let mut runs = if runs_allowed != 0 && len > 1 { 1usize } else { 0usize };
+    let mut prev_run = src[0];
+
+    for b in 0..nb_frame {
+        let p = b * PAGE_MINIBLOCK;
+        let m = PAGE_MINIBLOCK.min(len - p);
+        let blk = &src[p..p + m];
+        let mut mn = blk[0];
+        let mut mx = blk[0];
+        for &v in &blk[1..] {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+        overall_min = overall_min.min(mn);
+        overall_max = overall_max.max(mx);
+        let w = bit_width_u64(mx.wrapping_sub(mn) as u64);
+        unsafe {
+            *frame_bases.add(b) = mn;
+            *frame_widths.add(b) = w as u8;
+        }
+        frame_cost += 2 + ((m * w).div_ceil(64) as i64);
+
+        if b < nb_delta {
+            let md = PAGE_MINIBLOCK.min(n_deltas - p);
+            let d0 = src[p + 1].wrapping_sub(src[p]);
+            let mut dmn = d0;
+            let mut dmx = d0;
+            for i in 1..md {
+                let d = src[p + i + 1].wrapping_sub(src[p + i]);
+                dmn = dmn.min(d);
+                dmx = dmx.max(d);
+            }
+            let dw = bit_width_u64(dmx.wrapping_sub(dmn) as u64);
+            unsafe {
+                *delta_bases.add(b) = dmn;
+                *delta_widths.add(b) = dw as u8;
+            }
+            delta_cost += 2 + ((md * dw).div_ceil(64) as i64);
+        }
+
+        if runs_allowed != 0 && len > 1 && runs <= limit {
+            let start = if b == 0 { 1 } else { 0 };
+            for &v in &blk[start..] {
+                runs += (v != prev_run) as usize;
+                prev_run = v;
+            }
+            if runs > limit {
+                runs = limit + 1;
+            }
+        }
+    }
+
+    unsafe {
+        *out_stats.add(0) = frame_cost;
+        *out_stats.add(1) = delta_cost;
+        *out_stats.add(2) = runs as i64;
+        *out_stats.add(3) = overall_min;
+        *out_stats.add(4) = overall_max;
+    }
+}
+
+/// Single-pass page planner for int32: computes frame miniblock `(base, width)` + word cost,
+/// delta miniblock `(base, width)` + word cost, bounded run count, and overall `(min, max)`.
+/// `out_stats` receives `[frame_cost, delta_cost, runs, overall_min, overall_max]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_page_plan_i32(
+    src_ptr: *const i32,
+    len: usize,
+    runs_allowed: usize,
+    frame_bases: *mut i64,
+    frame_widths: *mut u8,
+    delta_bases: *mut i64,
+    delta_widths: *mut u8,
+    out_stats: *mut i64,
+) {
+    if len == 0 {
+        unsafe {
+            *out_stats.add(0) = 1;
+            *out_stats.add(1) = 0;
+            *out_stats.add(2) = 0;
+            *out_stats.add(3) = 0;
+            *out_stats.add(4) = 0;
+        }
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
+    let nb_frame = len.div_ceil(PAGE_MINIBLOCK);
+    let n_deltas = len - 1;
+    let nb_delta = if n_deltas > 0 {
+        n_deltas.div_ceil(PAGE_MINIBLOCK)
+    } else {
+        0
+    };
+    let mut frame_cost = 1i64;
+    let mut delta_cost = if n_deltas > 0 { 2i64 } else { 0i64 };
+    let mut overall_min = src[0];
+    let mut overall_max = src[0];
+    let limit = len / 2;
+    let mut runs = if runs_allowed != 0 && len > 1 { 1usize } else { 0usize };
+    let mut prev_run = src[0];
+
+    for b in 0..nb_frame {
+        let p = b * PAGE_MINIBLOCK;
+        let m = PAGE_MINIBLOCK.min(len - p);
+        let blk = &src[p..p + m];
+        let mut mn32 = blk[0];
+        let mut mx32 = blk[0];
+        for &v in &blk[1..] {
+            mn32 = mn32.min(v);
+            mx32 = mx32.max(v);
+        }
+        overall_min = overall_min.min(mn32);
+        overall_max = overall_max.max(mx32);
+        let mn = mn32 as i64;
+        let mx = mx32 as i64;
+        let w = bit_width_u64((mx - mn) as u64);
+        unsafe {
+            *frame_bases.add(b) = mn;
+            *frame_widths.add(b) = w as u8;
+        }
+        frame_cost += 2 + ((m * w).div_ceil(64) as i64);
+
+        if b < nb_delta {
+            let md = PAGE_MINIBLOCK.min(n_deltas - p);
+            let d0 = (src[p + 1] as i64) - (src[p] as i64);
+            let mut dmn = d0;
+            let mut dmx = d0;
+            for i in 1..md {
+                let d = (src[p + i + 1] as i64) - (src[p + i] as i64);
+                dmn = dmn.min(d);
+                dmx = dmx.max(d);
+            }
+            let dw = bit_width_u64(dmx.wrapping_sub(dmn) as u64);
+            unsafe {
+                *delta_bases.add(b) = dmn;
+                *delta_widths.add(b) = dw as u8;
+            }
+            delta_cost += 2 + ((md * dw).div_ceil(64) as i64);
+        }
+
+        if runs_allowed != 0 && len > 1 && runs <= limit {
+            let start = if b == 0 { 1 } else { 0 };
+            for &v in &blk[start..] {
+                runs += (v != prev_run) as usize;
+                prev_run = v;
+            }
+            if runs > limit {
+                runs = limit + 1;
+            }
+        }
+    }
+
+    unsafe {
+        *out_stats.add(0) = frame_cost;
+        *out_stats.add(1) = delta_cost;
+        *out_stats.add(2) = runs as i64;
+        *out_stats.add(3) = overall_min as i64;
+        *out_stats.add(4) = overall_max as i64;
+    }
+}
+
+/// Fused frame-of-reference encoder over a planned `(bases, widths)` table for int64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_frame_plan_i64(
+    src: *const i64,
+    len: usize,
+    bases: *const i64,
+    widths: *const u8,
+    dst: *mut u64,
+) {
+    let mut out = 0usize;
+    unsafe { *dst.add(out) = 1 };
+    out += 1;
+    let nb = len.div_ceil(PAGE_MINIBLOCK);
+    for b in 0..nb {
+        let p = b * PAGE_MINIBLOCK;
+        let m = PAGE_MINIBLOCK.min(len - p);
+        let base = unsafe { *bases.add(b) };
+        let width = unsafe { *widths.add(b) } as usize;
+        unsafe {
+            *dst.add(out) = base as u64;
+            *dst.add(out + 1) = width as u64;
+        }
+        out += 2;
+        if width > 0 {
+            let nw = (m * width).div_ceil(64);
+            unsafe { osmk_pack_i64(src.add(p), m, base, width, dst.add(out)) };
+            out += nw;
+        }
+    }
+}
+
+/// Fused delta encoder over a planned `(bases, widths)` table for int64 (`len >= 1`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_delta_plan_i64(
+    src: *const i64,
+    len: usize,
+    bases: *const i64,
+    widths: *const u8,
+    dst: *mut u64,
+) {
+    let mut out = 0usize;
+    unsafe {
+        *dst.add(out) = 2;
+        *dst.add(out + 1) = (*src) as u64;
+    }
+    out += 2;
+    let n = len - 1;
+    let nb = n.div_ceil(PAGE_MINIBLOCK);
+    for b in 0..nb {
+        let k = b * PAGE_MINIBLOCK;
+        let m = PAGE_MINIBLOCK.min(n - k);
+        let base = unsafe { *bases.add(b) };
+        let width = unsafe { *widths.add(b) } as usize;
+        unsafe {
+            *dst.add(out) = base as u64;
+            *dst.add(out + 1) = width as u64;
+        }
+        out += 2;
+        if width > 0 {
+            let nw = (m * width).div_ceil(64);
+            unsafe { osmk_pack_deltas_i64(src.add(k), m + 1, base, width, dst.add(out)) };
+            out += nw;
+        }
+    }
+}
+
+/// Fused frame-of-reference encoder over a planned `(bases, widths)` table for int32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_frame_plan_i32(
+    src: *const i32,
+    len: usize,
+    bases: *const i64,
+    widths: *const u8,
+    dst: *mut u64,
+) {
+    let mut out = 0usize;
+    unsafe { *dst.add(out) = 1 };
+    out += 1;
+    let nb = len.div_ceil(PAGE_MINIBLOCK);
+    for b in 0..nb {
+        let p = b * PAGE_MINIBLOCK;
+        let m = PAGE_MINIBLOCK.min(len - p);
+        let base = unsafe { *bases.add(b) };
+        let width = unsafe { *widths.add(b) } as usize;
+        unsafe {
+            *dst.add(out) = base as u64;
+            *dst.add(out + 1) = width as u64;
+        }
+        out += 2;
+        if width > 0 {
+            let nw = (m * width).div_ceil(64);
+            unsafe { osmk_pack_i32(src.add(p), m, base, width, dst.add(out)) };
+            out += nw;
+        }
+    }
+}
+
+/// Fused delta encoder over a planned `(bases, widths)` table for int32 (`len >= 1`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_delta_plan_i32(
+    src: *const i32,
+    len: usize,
+    bases: *const i64,
+    widths: *const u8,
+    dst: *mut u64,
+) {
+    let mut out = 0usize;
+    unsafe {
+        *dst.add(out) = 2;
+        *dst.add(out + 1) = (*src as i64) as u64;
+    }
+    out += 2;
+    let n = len - 1;
+    let nb = n.div_ceil(PAGE_MINIBLOCK);
+    for b in 0..nb {
+        let k = b * PAGE_MINIBLOCK;
+        let m = PAGE_MINIBLOCK.min(n - k);
+        let base = unsafe { *bases.add(b) };
+        let width = unsafe { *widths.add(b) } as usize;
+        unsafe {
+            *dst.add(out) = base as u64;
+            *dst.add(out + 1) = width as u64;
+        }
+        out += 2;
+        if width > 0 {
+            let nw = (m * width).div_ceil(64);
+            unsafe { osmk_pack_deltas_i32(src.add(k), m + 1, base, width, dst.add(out)) };
+            out += nw;
+        }
+    }
+}
+
+/// Decodes all miniblocks of `count` bit-packed values into `out[0..count]` as int64.
+/// Returns the new cursor offset `pos` (>= 0), or -1 if truncated or invalid width.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_decode_blocks_i64(
+    words: *const u64,
+    mut pos: usize,
+    stop: usize,
+    out: *mut i64,
+    count: usize,
+) -> i64 {
+    let mut p = 0usize;
+    while p < count {
+        if stop - pos < 2 {
+            return -1;
+        }
+        let m = PAGE_MINIBLOCK.min(count - p);
+        let base = unsafe { *words.add(pos) } as i64;
+        let w = unsafe { *words.add(pos + 1) };
+        if w > 64 {
+            return -1;
+        }
+        let width = w as usize;
+        pos += 2;
+        let nw = (m * width).div_ceil(64);
+        if stop - pos < nw {
+            return -1;
+        }
+        let wp = if width == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { words.add(pos) }
+        };
+        unsafe { osmk_unpack_i64(wp, width, base, out.add(p), m) };
+        pos += nw;
+        p += m;
+    }
+    pos as i64
+}
+
+/// Decodes all miniblocks of `count` bit-packed values into `out[0..count]` as int32.
+/// Returns the new cursor offset `pos` (>= 0), or -1 if truncated or invalid width.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_decode_blocks_i32(
+    words: *const u64,
+    mut pos: usize,
+    stop: usize,
+    out: *mut i32,
+    count: usize,
+) -> i64 {
+    let mut p = 0usize;
+    while p < count {
+        if stop - pos < 2 {
+            return -1;
+        }
+        let m = PAGE_MINIBLOCK.min(count - p);
+        let base = unsafe { *words.add(pos) } as i64;
+        let w = unsafe { *words.add(pos + 1) };
+        if w > 64 {
+            return -1;
+        }
+        let width = w as usize;
+        pos += 2;
+        let nw = (m * width).div_ceil(64);
+        if stop - pos < nw {
+            return -1;
+        }
+        let wp = if width == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { words.add(pos) }
+        };
+        unsafe { osmk_unpack_i32(wp, width, base, out.add(p), m) };
+        pos += nw;
+        p += m;
+    }
+    pos as i64
+}
+
+/// Decodes and prefix-sums all delta miniblocks (`count` deltas) into `out[0..count]` as int32,
+/// checking that every accumulated value fits in signed int32.
+/// Returns new cursor offset `pos` (>= 0), -1 if malformed/truncated, or -2 on int32 overflow.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_decode_delta_blocks_i32_checked(
+    words: *const u64,
+    mut pos: usize,
+    stop: usize,
+    mut acc: i64,
+    out: *mut i32,
+    count: usize,
+) -> i64 {
+    let mut p = 0usize;
+    while p < count {
+        if stop - pos < 2 {
+            return -1;
+        }
+        let m = PAGE_MINIBLOCK.min(count - p);
+        let base = unsafe { *words.add(pos) } as i64;
+        let w = unsafe { *words.add(pos + 1) };
+        if w > 64 {
+            return -1;
+        }
+        let width = w as usize;
+        pos += 2;
+        let nw = (m * width).div_ceil(64);
+        if stop - pos < nw {
+            return -1;
+        }
+        let wp = if width == 0 {
+            std::ptr::null()
+        } else {
+            unsafe { words.add(pos) }
+        };
+        if unsafe { osmk_unpack_delta_i32_checked(wp, width, base, acc, out.add(p), m) } == 0 {
+            return -2;
+        }
+        acc = unsafe { *out.add(p + m - 1) } as i64;
+        pos += nw;
+        p += m;
+    }
+    pos as i64
+}

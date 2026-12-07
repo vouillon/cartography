@@ -456,4 +456,100 @@ module type S = sig
     len:int ->
     nulls:bool ->
     unit
+
+  val page_plan_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    runs_allowed:bool ->
+    frame_bases:Engine_buffer.int64s ->
+    frame_widths:Engine_buffer.uint8s ->
+    delta_bases:Engine_buffer.int64s ->
+    delta_widths:Engine_buffer.uint8s ->
+    stats:Engine_buffer.int64s ->
+    unit
+
+  val page_plan_int32 :
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    runs_allowed:bool ->
+    frame_bases:Engine_buffer.int64s ->
+    frame_widths:Engine_buffer.uint8s ->
+    delta_bases:Engine_buffer.int64s ->
+    delta_widths:Engine_buffer.uint8s ->
+    stats:Engine_buffer.int64s ->
+    unit
+
+  val pack_frame_plan_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    bases:Engine_buffer.int64s ->
+    widths:Engine_buffer.uint8s ->
+    words:Engine_buffer.int64s ->
+    dst:int ->
+    cost:int ->
+    unit
+
+  val pack_delta_plan_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    bases:Engine_buffer.int64s ->
+    widths:Engine_buffer.uint8s ->
+    words:Engine_buffer.int64s ->
+    dst:int ->
+    cost:int ->
+    unit
+
+  val pack_frame_plan_int32 :
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    bases:Engine_buffer.int64s ->
+    widths:Engine_buffer.uint8s ->
+    words:Engine_buffer.int64s ->
+    dst:int ->
+    cost:int ->
+    unit
+
+  val pack_delta_plan_int32 :
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    bases:Engine_buffer.int64s ->
+    widths:Engine_buffer.uint8s ->
+    words:Engine_buffer.int64s ->
+    dst:int ->
+    cost:int ->
+    unit
+
+  val decode_blocks_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    stop:int ->
+    out:Engine_buffer.int64s ->
+    dst:int ->
+    count:int ->
+    int
+
+  val decode_blocks_int32 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    stop:int ->
+    out:Engine_buffer.int32s ->
+    dst:int ->
+    count:int ->
+    int
+
+  val decode_delta_blocks_int32_checked :
+    Engine_buffer.int64s ->
+    pos:int ->
+    stop:int ->
+    acc:int ->
+    out:Engine_buffer.int32s ->
+    dst:int ->
+    count:int ->
+    int
 end

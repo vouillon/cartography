@@ -1009,3 +1009,185 @@ let gather_list_chunks_bool ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
   ignore (Sys.opaque_identity chunk_offs);
   ignore (Sys.opaque_identity chunk_vals);
   ignore (Sys.opaque_identity validities)
+
+external page_plan_int64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_page_plan_i64_byte" "caml_osmk_page_plan_i64"
+[@@noalloc]
+
+external page_plan_int32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_page_plan_i32_byte" "caml_osmk_page_plan_i32"
+[@@noalloc]
+
+external pack_frame_plan_int64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pack_frame_plan_i64_byte" "caml_osmk_pack_frame_plan_i64"
+[@@noalloc]
+
+external pack_delta_plan_int64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pack_delta_plan_i64_byte" "caml_osmk_pack_delta_plan_i64"
+[@@noalloc]
+
+external pack_frame_plan_int32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pack_frame_plan_i32_byte" "caml_osmk_pack_frame_plan_i32"
+[@@noalloc]
+
+external pack_delta_plan_int32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pack_delta_plan_i32_byte" "caml_osmk_pack_delta_plan_i32"
+[@@noalloc]
+
+external decode_blocks_int64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_decode_blocks_i64_byte" "caml_osmk_decode_blocks_i64"
+[@@noalloc]
+
+external decode_blocks_int32_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_decode_blocks_i32_byte" "caml_osmk_decode_blocks_i32"
+[@@noalloc]
+
+external decode_delta_blocks_int32_checked_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_decode_delta_blocks_i32_checked_byte" "caml_osmk_decode_delta_blocks_i32_checked"
+[@@noalloc]
+
+let page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+    ~delta_widths ~stats =
+  Engine_buffer.check_range x ~pos ~len;
+  let nb_f = (len + 127) / 128 in
+  let nb_d = if len > 1 then (len - 1 + 127) / 128 else 0 in
+  Engine_buffer.check_range frame_bases ~pos:0 ~len:nb_f;
+  Engine_buffer.check_range frame_widths ~pos:0 ~len:nb_f;
+  Engine_buffer.check_range delta_bases ~pos:0 ~len:nb_d;
+  Engine_buffer.check_range delta_widths ~pos:0 ~len:nb_d;
+  Engine_buffer.check_range stats ~pos:0 ~len:5;
+  page_plan_int64_unsafe x pos len
+    (if runs_allowed then 1 else 0)
+    frame_bases frame_widths delta_bases delta_widths stats
+
+let page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+    ~delta_widths ~stats =
+  Engine_buffer.check_range x ~pos ~len;
+  let nb_f = (len + 127) / 128 in
+  let nb_d = if len > 1 then (len - 1 + 127) / 128 else 0 in
+  Engine_buffer.check_range frame_bases ~pos:0 ~len:nb_f;
+  Engine_buffer.check_range frame_widths ~pos:0 ~len:nb_f;
+  Engine_buffer.check_range delta_bases ~pos:0 ~len:nb_d;
+  Engine_buffer.check_range delta_widths ~pos:0 ~len:nb_d;
+  Engine_buffer.check_range stats ~pos:0 ~len:5;
+  page_plan_int32_unsafe x pos len
+    (if runs_allowed then 1 else 0)
+    frame_bases frame_widths delta_bases delta_widths stats
+
+let pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  Engine_buffer.check_range x ~pos ~len;
+  let nb = (len + 127) / 128 in
+  Engine_buffer.check_range bases ~pos:0 ~len:nb;
+  Engine_buffer.check_range widths ~pos:0 ~len:nb;
+  Engine_buffer.check_range words ~pos:dst ~len:cost;
+  pack_frame_plan_int64_unsafe x pos len bases widths words dst
+
+let pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  if len < 1 then invalid_arg "pack_delta_plan_int64: len";
+  Engine_buffer.check_range x ~pos ~len;
+  let nb = if len > 1 then (len - 1 + 127) / 128 else 0 in
+  Engine_buffer.check_range bases ~pos:0 ~len:nb;
+  Engine_buffer.check_range widths ~pos:0 ~len:nb;
+  Engine_buffer.check_range words ~pos:dst ~len:cost;
+  pack_delta_plan_int64_unsafe x pos len bases widths words dst
+
+let pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  Engine_buffer.check_range x ~pos ~len;
+  let nb = (len + 127) / 128 in
+  Engine_buffer.check_range bases ~pos:0 ~len:nb;
+  Engine_buffer.check_range widths ~pos:0 ~len:nb;
+  Engine_buffer.check_range words ~pos:dst ~len:cost;
+  pack_frame_plan_int32_unsafe x pos len bases widths words dst
+
+let pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  if len < 1 then invalid_arg "pack_delta_plan_int32: len";
+  Engine_buffer.check_range x ~pos ~len;
+  let nb = if len > 1 then (len - 1 + 127) / 128 else 0 in
+  Engine_buffer.check_range bases ~pos:0 ~len:nb;
+  Engine_buffer.check_range widths ~pos:0 ~len:nb;
+  Engine_buffer.check_range words ~pos:dst ~len:cost;
+  pack_delta_plan_int32_unsafe x pos len bases widths words dst
+
+let decode_blocks_int64 words ~pos ~stop ~out ~dst ~count =
+  if pos < 0 || stop < pos || stop > Engine_buffer.length words then
+    invalid_arg "decode_blocks_int64: words range";
+  Engine_buffer.check_range out ~pos:dst ~len:count;
+  decode_blocks_int64_unsafe words pos stop out dst count
+
+let decode_blocks_int32 words ~pos ~stop ~out ~dst ~count =
+  if pos < 0 || stop < pos || stop > Engine_buffer.length words then
+    invalid_arg "decode_blocks_int32: words range";
+  Engine_buffer.check_range out ~pos:dst ~len:count;
+  decode_blocks_int32_unsafe words pos stop out dst count
+
+let decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count =
+  if pos < 0 || stop < pos || stop > Engine_buffer.length words then
+    invalid_arg "decode_delta_blocks_int32_checked: words range";
+  Engine_buffer.check_range out ~pos:dst ~len:count;
+  decode_delta_blocks_int32_checked_unsafe words pos stop acc out dst count

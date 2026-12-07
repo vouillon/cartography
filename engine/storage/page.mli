@@ -25,6 +25,11 @@ val encode : ?fast:bool -> Words.t -> 'a Column.t -> unit
     spills), integers are written plain without compression trials so both write and
     zero-copy mmap read do minimal CPU work. *)
 
+val encode_with_stats :
+  ?fast:bool -> Words.t -> 'a Column.t -> int * (int64 * int64) option
+(** Like {!encode}, also returning [(null_count, zone)] computed during encoding without
+    re-scanning non-null integer columns. When [~fast:true], returns [(0, None)]. *)
+
 val decode :
   ?zone:int64 * int64 ->
   'a Type.t ->

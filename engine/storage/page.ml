@@ -18,75 +18,10 @@ and plain32 = 4L
 let miniblock = 128
 let width_of (mn, mx) = C.bit_width (Int64.sub mx mn)
 
-(* Plans miniblock bases/widths and total word cost in one pass, reused by emit. *)
-let frame_plan x ~pos ~len =
-  let nb = (len + miniblock - 1) / miniblock in
-  let bases = Array.make nb 0L and widths = Array.make nb 0 in
-  let cost = ref 1 in
-  for b = 0 to nb - 1 do
-    let p = pos + (b * miniblock) in
-    let m = min miniblock (pos + len - p) in
-    let mn, mx = C.min_max x ~pos:p ~len:m in
-    let w = width_of (mn, mx) in
-    Array.unsafe_set bases b mn;
-    Array.unsafe_set widths b w;
-    cost := !cost + 2 + C.packed_words ~len:m ~width:w
-  done;
-  (!cost, bases, widths)
-
-(* Deltas [k] are [x.{pos + k + 1} - x.{pos + k}], for [k < len - 1]. *)
-let delta_plan x ~pos ~len =
-  let n = len - 1 in
-  let nb = (n + miniblock - 1) / miniblock in
-  let bases = Array.make nb 0L and widths = Array.make nb 0 in
-  let cost = ref 2 in
-  for b = 0 to nb - 1 do
-    let k = b * miniblock in
-    let m = min miniblock (n - k) in
-    let dmn, dmx = C.delta_min_max x ~pos:(pos + k) ~len:(m + 1) in
-    let w = width_of (dmn, dmx) in
-    Array.unsafe_set bases b dmn;
-    Array.unsafe_set widths b w;
-    cost := !cost + 2 + C.packed_words ~len:m ~width:w
-  done;
-  (!cost, bases, widths)
-
-let encode_frame_plan w x ~pos ~len bases widths =
-  Words.push w frame;
-  let nb = Array.length bases in
-  for b = 0 to nb - 1 do
-    let p = pos + (b * miniblock) in
-    let m = min miniblock (pos + len - p) in
-    let base = Array.unsafe_get bases b and width = Array.unsafe_get widths b in
-    Words.push w base;
-    Words.push w (Int64.of_int width);
-    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-    C.pack x ~pos:p ~len:m ~base ~width (Words.buffer w) ~dst
-  done
-
-let encode_delta_plan w x ~pos ~len bases widths =
-  Words.push w delta;
-  Words.push w (A.get x pos);
-  let n = len - 1 in
-  let nb = Array.length bases in
-  for b = 0 to nb - 1 do
-    let k = b * miniblock in
-    let m = min miniblock (n - k) in
-    let base = Array.unsafe_get bases b and width = Array.unsafe_get widths b in
-    Words.push w base;
-    Words.push w (Int64.of_int width);
-    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-    C.pack_deltas x ~pos:(pos + k) ~len:(m + 1) ~base ~width (Words.buffer w) ~dst
-  done
-
 let encode_plain w x ~pos ~len =
   Words.push w plain;
   let dst = Words.reserve w len in
   if len > 0 then B.unsafe_blit_i64 x pos (Words.buffer w) dst len
-
-(* Counts runs, bailing out early once the count exceeds [limit]. *)
-let count_runs_bounded (x : B.int64s) ~pos ~len ~limit =
-  K.count_runs_bounded_int64 x ~pos ~len ~limit
 
 (* Runs of equal values: (values, lengths), given pre-counted run count [r]. *)
 let runs_of (x : B.int64s) ~pos ~len ~r =
@@ -94,44 +29,60 @@ let runs_of (x : B.int64s) ~pos ~len ~r =
   K.runs_of_int64 x ~pos ~len ~values ~lengths ~r;
   (values, lengths)
 
-(* The cheapest encoding of [x.{pos .. pos + len - 1}], as (cost, emit). *)
+(* The cheapest encoding of [x.{pos .. pos + len - 1}], as [(cost, emit, min_max_opt)]. *)
 let rec best ~runs_allowed x ~pos ~len =
-  let best_cost = ref (1 + len) in
-  let best_emit = ref (fun w -> encode_plain w x ~pos ~len) in
-  if len > 0 then begin
-    let c, bases, widths = frame_plan x ~pos ~len in
-    if c < !best_cost then begin
-      best_cost := c;
-      best_emit := fun w -> encode_frame_plan w x ~pos ~len bases widths
-    end
-  end;
-  if len > 1 then begin
-    let c, bases, widths = delta_plan x ~pos ~len in
-    if c < !best_cost then begin
-      best_cost := c;
-      best_emit := fun w -> encode_delta_plan w x ~pos ~len bases widths
-    end
-  end;
-  if runs_allowed && len > 1 then begin
-    let limit = len / 2 in
-    let r = count_runs_bounded x ~pos ~len ~limit in
-    if r <= limit then begin
-      let values, lengths = runs_of x ~pos ~len ~r in
-      let cv, ev = best ~runs_allowed:false values ~pos:0 ~len:r in
-      let cl, el = best ~runs_allowed:false lengths ~pos:0 ~len:r in
-      let c = 2 + cv + cl in
-      if c < !best_cost then begin
-        best_cost := c;
-        best_emit :=
-          fun w ->
-            Words.push w runs;
-            Words.push w (Int64.of_int r);
-            ev w;
-            el w
+  if len = 0 then (1, (fun w -> encode_plain w x ~pos ~len), None)
+  else
+    let nb_f = (len + miniblock - 1) / miniblock in
+    let nb_d = if len > 1 then (len - 1 + miniblock - 1) / miniblock else 0 in
+    let frame_bases = B.create B.int64 nb_f in
+    let frame_widths = B.create B.uint8 nb_f in
+    let delta_bases = B.create B.int64 nb_d in
+    let delta_widths = B.create B.uint8 nb_d in
+    let stats = B.create B.int64 5 in
+    K.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+      ~delta_widths ~stats;
+    let frame_cost = Int64.to_int (A.unsafe_get stats 0) in
+    let delta_cost = Int64.to_int (A.unsafe_get stats 1) in
+    let r = Int64.to_int (A.unsafe_get stats 2) in
+    let omin = A.unsafe_get stats 3 and omax = A.unsafe_get stats 4 in
+    let best_cost = ref (1 + len) in
+    let best_emit = ref (fun w -> encode_plain w x ~pos ~len) in
+    if frame_cost < !best_cost then begin
+      best_cost := frame_cost;
+      best_emit :=
+        fun w ->
+          let dst = Words.reserve w frame_cost in
+          K.pack_frame_plan_int64 x ~pos ~len ~bases:frame_bases ~widths:frame_widths
+            ~words:(Words.buffer w) ~dst ~cost:frame_cost
+    end;
+    if len > 1 && delta_cost < !best_cost then begin
+      best_cost := delta_cost;
+      best_emit :=
+        fun w ->
+          let dst = Words.reserve w delta_cost in
+          K.pack_delta_plan_int64 x ~pos ~len ~bases:delta_bases ~widths:delta_widths
+            ~words:(Words.buffer w) ~dst ~cost:delta_cost
+    end;
+    if runs_allowed && len > 1 then begin
+      let limit = len / 2 in
+      if r <= limit then begin
+        let values, lengths = runs_of x ~pos ~len ~r in
+        let cv, ev, _ = best ~runs_allowed:false values ~pos:0 ~len:r in
+        let cl, el, _ = best ~runs_allowed:false lengths ~pos:0 ~len:r in
+        let c = 2 + cv + cl in
+        if c < !best_cost then begin
+          best_cost := c;
+          best_emit :=
+            fun w ->
+              Words.push w runs;
+              Words.push w (Int64.of_int r);
+              ev w;
+              el w
+        end
       end
-    end
-  end;
-  (!best_cost, !best_emit)
+    end;
+    (!best_cost, !best_emit, Some (omin, omax))
 
 (* 1-pass fast bitpacking for ephemeral scratch spills: samples only the first miniblock
    to pick plain vs. frame vs. delta, then encodes directly in one pass without RLE
@@ -180,8 +131,14 @@ let encode_ints_fast w x ~pos ~len =
     else encode_frame_fast w x ~pos ~len
 
 let encode_ints ~fast w x ~pos ~len =
-  if fast then encode_ints_fast w x ~pos ~len
-  else (snd (best ~runs_allowed:true x ~pos ~len)) w
+  if fast then begin
+    encode_ints_fast w x ~pos ~len;
+    None
+  end
+  else
+    let _, emit, mm = best ~runs_allowed:true x ~pos ~len in
+    emit w;
+    mm
 
 let encode_bits w bytes ~len =
   let n = C.packed_words ~len ~width:1 in
@@ -197,66 +154,6 @@ let encode_plain32 w (x : B.int32s) ~pos ~len =
   let dst = Words.reserve w nw in
   pack_i32 x pos len (Words.buffer w) dst
 
-let frame_plan_i32 (x : B.int32s) ~pos ~len =
-  let nb = (len + miniblock - 1) / miniblock in
-  let bases = Array.make nb 0L and widths = Array.make nb 0 in
-  let cost = ref 1 in
-  for b = 0 to nb - 1 do
-    let p = pos + (b * miniblock) in
-    let m = min miniblock (pos + len - p) in
-    let mn32, mx32 = K.min_max_int32 x ~pos:p ~len:m in
-    let mn = Int64.of_int32 mn32 and mx = Int64.of_int32 mx32 in
-    let w = width_of (mn, mx) in
-    Array.unsafe_set bases b mn;
-    Array.unsafe_set widths b w;
-    cost := !cost + 2 + C.packed_words ~len:m ~width:w
-  done;
-  (!cost, bases, widths)
-
-let delta_plan_i32 (x : B.int32s) ~pos ~len =
-  let n = len - 1 in
-  let nb = (n + miniblock - 1) / miniblock in
-  let bases = Array.make nb 0L and widths = Array.make nb 0 in
-  let cost = ref 2 in
-  for b = 0 to nb - 1 do
-    let k = b * miniblock in
-    let m = min miniblock (n - k) in
-    let dmn, dmx = K.delta_min_max_int32 x ~pos:(pos + k) ~len:(m + 1) in
-    let w = width_of (dmn, dmx) in
-    Array.unsafe_set bases b dmn;
-    Array.unsafe_set widths b w;
-    cost := !cost + 2 + C.packed_words ~len:m ~width:w
-  done;
-  (!cost, bases, widths)
-
-let encode_frame_plan_i32 w (x : B.int32s) ~pos ~len bases widths =
-  Words.push w frame;
-  let nb = Array.length bases in
-  for b = 0 to nb - 1 do
-    let p = pos + (b * miniblock) in
-    let m = min miniblock (pos + len - p) in
-    let base = Array.unsafe_get bases b and width = Array.unsafe_get widths b in
-    Words.push w base;
-    Words.push w (Int64.of_int width);
-    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-    K.pack_int32 x ~pos:p ~len:m ~base ~width (Words.buffer w) ~dst
-  done
-
-let encode_delta_plan_i32 w (x : B.int32s) ~pos ~len bases widths =
-  Words.push w delta;
-  Words.push w (Int64.of_int32 (A.get x pos));
-  let n = len - 1 in
-  let nb = Array.length bases in
-  for b = 0 to nb - 1 do
-    let k = b * miniblock in
-    let m = min miniblock (n - k) in
-    let base = Array.unsafe_get bases b and width = Array.unsafe_get widths b in
-    Words.push w base;
-    Words.push w (Int64.of_int width);
-    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-    K.pack_deltas_int32 x ~pos:(pos + k) ~len:(m + 1) ~base ~width (Words.buffer w) ~dst
-  done
-
 let encode_plain_of_i32 w (x : B.int32s) ~pos ~len =
   Words.push w plain;
   let dst = Words.reserve w len in
@@ -271,42 +168,58 @@ let runs_of_i32 (x : B.int32s) ~pos ~len ~r =
   (values, lengths)
 
 let best_i32 (x : B.int32s) ~pos ~len =
-  let best_cost = ref (1 + len) in
-  let best_emit = ref (fun w -> encode_plain_of_i32 w x ~pos ~len) in
-  if len > 0 then begin
-    let c, bases, widths = frame_plan_i32 x ~pos ~len in
-    if c < !best_cost then begin
-      best_cost := c;
-      best_emit := fun w -> encode_frame_plan_i32 w x ~pos ~len bases widths
-    end
-  end;
-  if len > 1 then begin
-    let c, bases, widths = delta_plan_i32 x ~pos ~len in
-    if c < !best_cost then begin
-      best_cost := c;
-      best_emit := fun w -> encode_delta_plan_i32 w x ~pos ~len bases widths
-    end
-  end;
-  if len > 1 then begin
-    let limit = len / 2 in
-    let r = K.count_runs_bounded_int32 x ~pos ~len ~limit in
-    if r <= limit then begin
-      let values, lengths = runs_of_i32 x ~pos ~len ~r in
-      let cv, ev = best ~runs_allowed:false values ~pos:0 ~len:r in
-      let cl, el = best ~runs_allowed:false lengths ~pos:0 ~len:r in
-      let c = 2 + cv + cl in
-      if c < !best_cost then begin
-        best_cost := c;
-        best_emit :=
-          fun w ->
-            Words.push w runs;
-            Words.push w (Int64.of_int r);
-            ev w;
-            el w
+  if len = 0 then (1, (fun w -> encode_plain_of_i32 w x ~pos ~len), None)
+  else
+    let nb_f = (len + miniblock - 1) / miniblock in
+    let nb_d = if len > 1 then (len - 1 + miniblock - 1) / miniblock else 0 in
+    let frame_bases = B.create B.int64 nb_f in
+    let frame_widths = B.create B.uint8 nb_f in
+    let delta_bases = B.create B.int64 nb_d in
+    let delta_widths = B.create B.uint8 nb_d in
+    let stats = B.create B.int64 5 in
+    K.page_plan_int32 x ~pos ~len ~runs_allowed:true ~frame_bases ~frame_widths ~delta_bases
+      ~delta_widths ~stats;
+    let frame_cost = Int64.to_int (A.unsafe_get stats 0) in
+    let delta_cost = Int64.to_int (A.unsafe_get stats 1) in
+    let r = Int64.to_int (A.unsafe_get stats 2) in
+    let omin = A.unsafe_get stats 3 and omax = A.unsafe_get stats 4 in
+    let best_cost = ref (1 + len) in
+    let best_emit = ref (fun w -> encode_plain_of_i32 w x ~pos ~len) in
+    if frame_cost < !best_cost then begin
+      best_cost := frame_cost;
+      best_emit :=
+        fun w ->
+          let dst = Words.reserve w frame_cost in
+          K.pack_frame_plan_int32 x ~pos ~len ~bases:frame_bases ~widths:frame_widths
+            ~words:(Words.buffer w) ~dst ~cost:frame_cost
+    end;
+    if len > 1 && delta_cost < !best_cost then begin
+      best_cost := delta_cost;
+      best_emit :=
+        fun w ->
+          let dst = Words.reserve w delta_cost in
+          K.pack_delta_plan_int32 x ~pos ~len ~bases:delta_bases ~widths:delta_widths
+            ~words:(Words.buffer w) ~dst ~cost:delta_cost
+    end;
+    if len > 1 then begin
+      let limit = len / 2 in
+      if r <= limit then begin
+        let values, lengths = runs_of_i32 x ~pos ~len ~r in
+        let cv, ev, _ = best ~runs_allowed:false values ~pos:0 ~len:r in
+        let cl, el, _ = best ~runs_allowed:false lengths ~pos:0 ~len:r in
+        let c = 2 + cv + cl in
+        if c < !best_cost then begin
+          best_cost := c;
+          best_emit :=
+            fun w ->
+              Words.push w runs;
+              Words.push w (Int64.of_int r);
+              ev w;
+              el w
+        end
       end
-    end
-  end;
-  (!best_cost, !best_emit)
+    end;
+    (!best_cost, !best_emit, Some (omin, omax))
 
 let encode_ints32_fast w (x : B.int32s) ~pos ~len =
   if len < 64 then encode_plain32 w x ~pos ~len
@@ -351,42 +264,62 @@ let encode_ints32_fast w (x : B.int32s) ~pos ~len =
     end
 
 let encode_ints32 ~fast w (x : B.int32s) ~pos ~len =
-  if fast then encode_ints32_fast w x ~pos ~len else (snd (best_i32 x ~pos ~len)) w
+  if fast then begin
+    encode_ints32_fast w x ~pos ~len;
+    None
+  end
+  else
+    let _, emit, mm = best_i32 x ~pos ~len in
+    emit w;
+    mm
 
-let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
+let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> int * (int64 * int64) option =
  fun ~fast w c ->
   let rows = Column.length c in
   Words.push w (Int64.of_int rows);
-  (match Column.validity c with
-  | None -> Words.push w 0L
-  | Some v ->
-      let nulls = C.count_zero_bytes v ~pos:0 ~len:rows in
-      Words.push w (Int64.of_int nulls);
-      if nulls > 0 then encode_bits w v ~len:rows);
-  match Column.data c with
-  | Column.Ints x -> encode_ints ~fast w x ~pos:0 ~len:rows
-  | Column.Ints32 x -> encode_ints32 ~fast w x ~pos:0 ~len:rows
-  | Column.Floats x ->
-      let dst = Words.reserve w rows in
-      let buf = Words.buffer w in
-      for i = 0 to rows - 1 do
-        A.unsafe_set buf (dst + i) (Int64.bits_of_float (A.unsafe_get x i))
-      done
-  | Column.Bools x -> encode_bits w x ~len:rows
-  | Column.Strings { codes; _ } ->
-      if fast then encode_plain32 w codes ~pos:0 ~len:rows
-      else encode_ints32 ~fast:false w codes ~pos:0 ~len:rows
-  | Column.Lists { offsets; values } ->
-      let lengths = B.create B.int64 rows in
-      for i = 0 to rows - 1 do
-        A.unsafe_set lengths i (Int64.sub (A.unsafe_get offsets (i + 1)) (A.unsafe_get offsets i))
-      done;
-      encode_ints ~fast w lengths ~pos:0 ~len:rows;
-      let first = Int64.to_int (A.get offsets 0) in
-      let last = Int64.to_int (A.get offsets rows) in
-      encode_col ~fast w (Column.sub values ~pos:first ~len:(last - first))
+  let nulls =
+    match Column.validity c with
+    | None ->
+        Words.push w 0L;
+        0
+    | Some v ->
+        let nulls = C.count_zero_bytes v ~pos:0 ~len:rows in
+        Words.push w (Int64.of_int nulls);
+        if nulls > 0 then encode_bits w v ~len:rows;
+        nulls
+  in
+  let int_mm =
+    match Column.data c with
+    | Column.Ints x -> encode_ints ~fast w x ~pos:0 ~len:rows
+    | Column.Ints32 x -> encode_ints32 ~fast w x ~pos:0 ~len:rows
+    | Column.Floats x ->
+        let dst = Words.reserve w rows in
+        let buf = Words.buffer w in
+        for i = 0 to rows - 1 do
+          A.unsafe_set buf (dst + i) (Int64.bits_of_float (A.unsafe_get x i))
+        done;
+        None
+    | Column.Bools x ->
+        encode_bits w x ~len:rows;
+        None
+    | Column.Strings { codes; _ } ->
+        if fast then encode_plain32 w codes ~pos:0 ~len:rows
+        else ignore (encode_ints32 ~fast:false w codes ~pos:0 ~len:rows);
+        None
+    | Column.Lists { offsets; values } ->
+        let lengths = B.create B.int64 rows in
+        for i = 0 to rows - 1 do
+          A.unsafe_set lengths i (Int64.sub (A.unsafe_get offsets (i + 1)) (A.unsafe_get offsets i))
+        done;
+        ignore (encode_ints ~fast w lengths ~pos:0 ~len:rows);
+        let first = Int64.to_int (A.get offsets 0) in
+        let last = Int64.to_int (A.get offsets rows) in
+        ignore (encode_col ~fast w (Column.sub values ~pos:first ~len:(last - first)));
+        None
+  in
+  (nulls, int_mm)
 
-let encode ?(fast = false) w c = encode_col ~fast w c
+let encode ?(fast = false) w c = ignore (encode_col ~fast w c)
 
 (* ---- Zone maps ---- *)
 
@@ -480,6 +413,21 @@ let zone (type a) (c : a Column.t) =
         end
     | (Column.Strings _ | Column.Lists _), _ -> None
 
+let encode_with_stats : type a. ?fast:bool -> Words.t -> a Column.t -> int * (int64 * int64) option
+    =
+ fun ?(fast = false) w c ->
+  let nulls, int_mm = encode_col ~fast w c in
+  if fast then (0, None)
+  else
+    let z =
+      if nulls = 0 && Option.is_some int_mm then int_mm
+      else
+        match Column.data c with
+        | Column.Strings _ | Column.Lists _ -> None
+        | _ -> zone c
+    in
+    (nulls, z)
+
 (* ---- Decoding ---- *)
 
 type cursor = { words : B.int64s; mutable pos : int; stop : int }
@@ -521,16 +469,24 @@ let rec decode_ints ?(runs_allowed = true) cur n =
   | 0L -> B.sub cur.words ~pos:(take cur n "plain integers") ~len:n
   | 1L ->
       let out = B.create B.int64 n in
-      blocks n (fun p m src base width ->
-          C.unpack cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
+      let p' = K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:0 ~count:n in
+      if p' >= 0 then cur.pos <- p'
+      else
+        blocks n (fun p m src base width ->
+            C.unpack cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
       out
   | 2L ->
       if n = 0 then fail "delta encoding of no values";
       let out = B.create B.int64 n in
       A.set out 0 (word cur "first value");
       (* Delta [k] goes to [out.{k + 1}]; the prefix sum then gives the values. *)
-      blocks (n - 1) (fun k m src base width ->
-          C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
+      let p' =
+        K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:1 ~count:(n - 1)
+      in
+      if p' >= 0 then cur.pos <- p'
+      else
+        blocks (n - 1) (fun k m src base width ->
+            C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
       C.prefix_sum out ~pos:0 ~len:n;
       out
   | 3L when runs_allowed ->
@@ -629,14 +585,24 @@ let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
   | 1L ->
       if want_i32 || (try_narrow && frame_blocks_fit_i32 cur n) then begin
         let out = B.create B.int32 n in
-        blocks n (fun p m src base width ->
-            K.unpack_int32 cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
+        let p' =
+          K.decode_blocks_int32 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:0 ~count:n
+        in
+        if p' >= 0 then cur.pos <- p'
+        else
+          blocks n (fun p m src base width ->
+              K.unpack_int32 cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
         Column.of_ints32 ?validity out
       end
       else begin
         let out = B.create B.int64 n in
-        blocks n (fun p m src base width ->
-            C.unpack cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
+        let p' =
+          K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:0 ~count:n
+        in
+        if p' >= 0 then cur.pos <- p'
+        else
+          blocks n (fun p m src base width ->
+              C.unpack cur.words ~pos:src ~width ~base out ~dst:p ~len:m);
         if try_narrow then try_narrow_col ?validity out n else Column.of_ints ?validity out
       end
   | 2L ->
@@ -645,8 +611,13 @@ let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
       if want_i32 then begin
         let out = B.create B.int32 n in
         A.unsafe_set out 0 (Int64.to_int32 first);
-        blocks (n - 1) (fun k m src base width ->
-            K.unpack_int32 cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
+        let p' =
+          K.decode_blocks_int32 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:1 ~count:(n - 1)
+        in
+        if p' >= 0 then cur.pos <- p'
+        else
+          blocks (n - 1) (fun k m src base width ->
+              K.unpack_int32 cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
         K.delta_decode_int32 out ~pos:0 ~len:n;
         Column.of_ints32 ?validity out
       end
@@ -654,27 +625,31 @@ let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
         let saved = cur.pos in
         let out32 = B.create B.int32 n in
         A.unsafe_set out32 0 (Int64.to_int32 first);
-        let acc = ref (Int64.to_int first) in
-        let rec go k =
-          if k >= n - 1 then true
-          else
-            let m = min miniblock (n - 1 - k) in
-            let base = word cur "base" in
-            let w = width cur in
-            let src = take cur (C.packed_words ~len:m ~width:w) "packed integers" in
-            if K.unpack_delta_int32_checked cur.words ~pos:src ~width:w ~base ~acc:!acc out32 ~dst:(k + 1) ~len:m then begin
-              acc := Int32.to_int (A.unsafe_get out32 (k + m));
-              go (k + m)
-            end
-            else false
+        let p' =
+          K.decode_delta_blocks_int32_checked cur.words ~pos:cur.pos ~stop:cur.stop
+            ~acc:(Int64.to_int first) ~out:out32 ~dst:1 ~count:(n - 1)
         in
-        if go 0 then Column.of_ints32 ?validity out32
+        if p' >= 0 then begin
+          cur.pos <- p';
+          Column.of_ints32 ?validity out32
+        end
+        else if p' = -1 then begin
+          (* Malformed/truncated page: run [blocks] to raise the exact error. *)
+          blocks (n - 1) (fun _ _ _ _ _ -> ());
+          assert false
+        end
         else begin
           cur.pos <- saved;
           let out = B.create B.int64 n in
           A.unsafe_set out 0 first;
-          blocks (n - 1) (fun k m src base width ->
-              C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
+          let p64 =
+            K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:1
+              ~count:(n - 1)
+          in
+          if p64 >= 0 then cur.pos <- p64
+          else
+            blocks (n - 1) (fun k m src base width ->
+                C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
           C.prefix_sum out ~pos:0 ~len:n;
           Column.of_ints ?validity out
         end
@@ -682,8 +657,13 @@ let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
       else begin
         let out = B.create B.int64 n in
         A.unsafe_set out 0 first;
-        blocks (n - 1) (fun k m src base width ->
-            C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
+        let p' =
+          K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out ~dst:1 ~count:(n - 1)
+        in
+        if p' >= 0 then cur.pos <- p'
+        else
+          blocks (n - 1) (fun k m src base width ->
+              C.unpack cur.words ~pos:src ~width ~base out ~dst:(k + 1) ~len:m);
         C.prefix_sum out ~pos:0 ~len:n;
         Column.of_ints ?validity out
       end
@@ -754,14 +734,26 @@ let decode_list_offsets cur rows =
         let p = take cur rows "plain integers" in
         (K.lengths_to_offsets_int64 cur.words ~pos:p offsets ~len:rows ~max_elements, cur.words, p)
     | 1L ->
-        blocks rows (fun p m src base w ->
-            C.unpack cur.words ~pos:src ~width:w ~base offsets ~dst:(1 + p) ~len:m);
+        let p' =
+          K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out:offsets ~dst:1
+            ~count:rows
+        in
+        if p' >= 0 then cur.pos <- p'
+        else
+          blocks rows (fun p m src base w ->
+              C.unpack cur.words ~pos:src ~width:w ~base offsets ~dst:(1 + p) ~len:m);
         (K.lengths_to_offsets_int64 offsets ~pos:1 offsets ~len:rows ~max_elements, offsets, 1)
     | 2L ->
         if rows = 0 then fail "delta encoding of no values";
         A.unsafe_set offsets 1 (word cur "first value");
-        blocks (rows - 1) (fun k m src base w ->
-            C.unpack cur.words ~pos:src ~width:w ~base offsets ~dst:(2 + k) ~len:m);
+        let p' =
+          K.decode_blocks_int64 cur.words ~pos:cur.pos ~stop:cur.stop ~out:offsets ~dst:2
+            ~count:(rows - 1)
+        in
+        if p' >= 0 then cur.pos <- p'
+        else
+          blocks (rows - 1) (fun k m src base w ->
+              C.unpack cur.words ~pos:src ~width:w ~base offsets ~dst:(2 + k) ~len:m);
         C.prefix_sum offsets ~pos:1 ~len:rows;
         (K.lengths_to_offsets_int64 offsets ~pos:1 offsets ~len:rows ~max_elements, offsets, 1)
     | 3L ->

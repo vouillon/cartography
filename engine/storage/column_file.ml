@@ -53,20 +53,13 @@ let encode_page ?(scratch = false) ?buf c =
         w
     | None -> Words.create ()
   in
-  Page.encode ~fast:scratch words c;
+  let nulls, zone = Page.encode_with_stats ~fast:scratch words c in
   let n = Words.length words in
-  let nulls =
-    if scratch then 0
-    else
-      match Column.validity c with
-      | None -> 0
-      | Some v -> Codec.count_zero_bytes v ~pos:0 ~len:(Column.length c)
-  in
   {
     words;
     rows = Column.length c;
     nulls;
-    zone = (if scratch then None else Page.zone c);
+    zone;
     checksum = (if scratch then 0 else Codec.checksum (Words.buffer words) ~pos:0 ~len:n);
   }
 
@@ -93,22 +86,15 @@ let fast_zone (type a) (c : a Column.t) =
 
 let add w c =
   Words.clear w.scratch;
-  Page.encode ~fast:w.fast w.scratch c;
+  let nulls, zone = Page.encode_with_stats ~fast:w.fast w.scratch c in
   let n = Words.length w.scratch in
-  let nulls =
-    if w.fast then 0
-    else
-      match Column.validity c with
-      | None -> 0
-      | Some v -> Codec.count_zero_bytes v ~pos:0 ~len:(Column.length c)
-  in
   let entry =
     {
       offset = w.written;
       words = n;
       rows = Column.length c;
       nulls;
-      zone = (if w.fast then fast_zone c else Page.zone c);
+      zone = (if w.fast then fast_zone c else zone);
       checksum = (if w.fast then 0 else Codec.checksum (Words.buffer w.scratch) ~pos:0 ~len:n);
     }
   in

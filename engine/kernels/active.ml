@@ -353,3 +353,58 @@ let gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~id
   | Rust ->
       Rust.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
         ~dst ~len ~nulls
+
+let page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+    ~delta_widths ~stats =
+  match !impl with
+  | Ocaml ->
+      Reference.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
+        ~delta_bases ~delta_widths ~stats
+  | Rust ->
+      Rust.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+        ~delta_widths ~stats
+
+let page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+    ~delta_widths ~stats =
+  match !impl with
+  | Ocaml ->
+      Reference.page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
+        ~delta_bases ~delta_widths ~stats
+  | Rust ->
+      Rust.page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
+        ~delta_widths ~stats
+
+let pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  match !impl with
+  | Ocaml -> Reference.pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Rust -> Rust.pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+
+let pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  match !impl with
+  | Ocaml -> Reference.pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Rust -> Rust.pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+
+let pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  match !impl with
+  | Ocaml -> Reference.pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Rust -> Rust.pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+
+let pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
+  match !impl with
+  | Ocaml -> Reference.pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Rust -> Rust.pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+
+let decode_blocks_int64 words ~pos ~stop ~out ~dst ~count =
+  match !impl with
+  | Ocaml -> Reference.decode_blocks_int64 words ~pos ~stop ~out ~dst ~count
+  | Rust -> Rust.decode_blocks_int64 words ~pos ~stop ~out ~dst ~count
+
+let decode_blocks_int32 words ~pos ~stop ~out ~dst ~count =
+  match !impl with
+  | Ocaml -> Reference.decode_blocks_int32 words ~pos ~stop ~out ~dst ~count
+  | Rust -> Rust.decode_blocks_int32 words ~pos ~stop ~out ~dst ~count
+
+let decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count =
+  match !impl with
+  | Ocaml -> Reference.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count
+  | Rust -> Rust.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count
