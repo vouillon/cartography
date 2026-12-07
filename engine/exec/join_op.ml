@@ -958,17 +958,38 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
     done;
     !lo
   in
-  (* Probe rows, numbered, per partition. *)
+  (* Probe rows, numbered, per partition: scattered directly into per-partition builders
+     (eliminating per-batch intermediate gathered columns and [concat_chunks] copies). *)
   let probe_types = Array.append left_types [| Type.Any Type.Int |] in
   let probes = Array.init parts (fun _ -> Store.create scratch probe_types) in
-  let pending = Array.make parts [] and pending_rows = Array.make parts 0 in
+  let part_builders = Array.make parts None in
+  let pending_rows = Array.make parts 0 in
   let part_rows = Array.init parts (fun _ -> Ivec.create ()) in
+  let builder_cap = max 256 (min batch_size (max 256 (budget / max 1 (16 * parts * 8 * Array.length probe_types)))) in
+  let get_builders p (cols : Column.any array) =
+    match Array.unsafe_get part_builders p with
+    | Some bs -> bs
+    | None ->
+        let bs =
+          Array.mapi
+            (fun j (Type.Any ty) ->
+              let dict = match cols.(j) with Column.Any c -> Column.dict c in
+              Column.Builder.Any (Column.Builder.create ~capacity:builder_cap ?dict ty))
+            probe_types
+        in
+        Array.unsafe_set part_builders p (Some bs);
+        bs
+  in
   let flush p =
-    if pending.(p) <> [] then begin
-      Store.add_columns probes.(p) (concat_chunks probe_types (List.rev pending.(p)));
-      pending.(p) <- [];
-      pending_rows.(p) <- 0
-    end
+    match Array.unsafe_get part_builders p with
+    | Some bs when Array.unsafe_get pending_rows p > 0 ->
+        let chunk =
+          Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) bs
+        in
+        Array.unsafe_set part_builders p None;
+        Array.unsafe_set pending_rows p 0;
+        Store.add_columns probes.(p) chunk
+    | _ -> ()
   in
   let seq = ref 0 in
   let push (b : Batch.t) =
@@ -982,11 +1003,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
       done;
       seq := base + n;
       let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
-      if parts = 1 then begin
-        pending.(0) <- cols :: pending.(0);
-        pending_rows.(0) <- pending_rows.(0) + n;
-        if pending_rows.(0) >= batch_size then flush 0
-      end
+      if parts = 1 then Store.add_columns probes.(0) cols
       else begin
         let key = int_column cols left_key in
         let val_opt = Column.validity key in
@@ -1020,13 +1037,20 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
               in
               Ivec.push (Array.unsafe_get part_rows p) i
             done);
+        let ncols = Array.length cols in
         for p = 0 to parts - 1 do
           let iv = Array.unsafe_get part_rows p in
           if iv.n > 0 then begin
-            let r = Ivec.sub iv 0 iv.n in
-            pending.(p) <- gather_all cols r :: pending.(p);
-            pending_rows.(p) <- pending_rows.(p) + iv.n;
-            if pending_rows.(p) >= batch_size then flush p
+            let bs = get_builders p cols in
+            for j = 0 to ncols - 1 do
+              let (Column.Builder.Any bld) = Array.unsafe_get bs j in
+              Column.Builder.append_rows bld
+                (Column.cast (Column.Builder.ty bld) (Array.unsafe_get cols j))
+                iv.a iv.n
+            done;
+            let nr = Array.unsafe_get pending_rows p + iv.n in
+            Array.unsafe_set pending_rows p nr;
+            if nr >= batch_size then flush p
           end
         done
       end
@@ -1039,7 +1063,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
       | Logical.Semi | Logical.Anti -> probe_types
     in
     let outputs = Array.init parts (fun _ -> Store.create scratch out_types) in
+    let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
+    let d = Engine_pool.Pool.domains () in
+    (* Size per-partition output chunks so parallel final merge has <= 1 boundary chunk per
+       partition within the memory budget. *)
+    let out_chunk_bytes =
+      if parts <= 1 then Store.disk_chunk_bytes
+      else min Store.disk_chunk_bytes (max (128 lsl 10) (budget / (4 * (d + 1) * parts)))
+    in
     Fun.protect
       ~finally:(fun () ->
         Array.iter Store.free probes;
@@ -1051,12 +1083,10 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         done;
         (* The probe rows held in memory took the budget while the left input came: they
            go to disk when the partitions joined at once ([domains] of them, each forced
-           in the budget) would not fit beside them. Kept, every partition joined was
-           forced beyond the budget (France [way_shapes] at 2 GB: half the budget
-           over). *)
-        if Budget.available () < min parts (Engine_pool.Pool.domains ()) * target then
-          Array.iter Store.spill probes;
-        Array.iter (fun st -> ignore (Store.chunk_count st : int)) probes;
+           in the budget) would not fit beside them. *)
+        if Budget.available () < min parts d * target then
+          Engine_pool.Pool.iter ~n:parts (fun p -> Store.spill probes.(p));
+        Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count probes.(p) : int));
         (* Partitions are independent: joined by tasks of the domain pool. *)
         Engine_pool.Pool.iter ~n:parts (fun p ->
           if Store.length probes.(p) > 0 then begin
@@ -1075,6 +1105,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             let flush_out () =
               if !out_buf <> [] then begin
                 let chunk = concat_chunks out_types (List.rev !out_buf) in
+                let cb = Store.columns_bytes chunk in
+                ignore (Atomic.fetch_and_add total_out_bytes cb : int);
                 out_buf := [];
                 out_bytes := 0;
                 if Budget.available () < 0 then Store.add_to_disk outputs.(p) chunk
@@ -1103,7 +1135,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                           in
                           out_buf := cols :: !out_buf;
                           out_bytes := !out_bytes + Store.columns_bytes cols;
-                          if !out_bytes >= Store.disk_chunk_bytes then flush_out ());
+                          if !out_bytes >= out_chunk_bytes then flush_out ());
                       finish = ignore;
                     }
                 in
@@ -1129,8 +1161,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         in
         let last = Array.length out_types - 1 in
         let rows = Array.fold_left (fun n st -> n + Store.length st) 0 outputs in
-        (* Bytes per row: estimated from the probe rows and the right rows' width. *)
-        let bytes = rows * 8 * Array.length out_types in
+        let bytes = max 1 (Atomic.get total_out_bytes) in
         Sort_op.merge_runs ~batch_size ~scratch ~keys:[ last ] ~rows ~bytes out_types
           (Array.map (Merge.run_of_store ~keys:[ last ]) outputs)
           sources

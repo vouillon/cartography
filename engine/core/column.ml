@@ -526,6 +526,85 @@ module Builder = struct
         append s.values src.values ~pos:first ~len:(last - first));
     b.length <- n + len
 
+  let append_rows : type a. a t -> a column -> int array -> int -> unit =
+   fun b c rows len ->
+    if len > 0 then
+      match (b.store, c.data) with
+      | Lists _, _ ->
+          for k = 0 to len - 1 do
+            append b c ~pos:(Array.unsafe_get rows k) ~len:1
+          done
+      | Strings s, Strings src when s.dict != src.dict ->
+          for k = 0 to len - 1 do
+            append b c ~pos:(Array.unsafe_get rows k) ~len:1
+          done
+      | _ ->
+          let n = b.length in
+          if b.nullable then begin
+            b.validity <- grow B.uint8 b.validity (n + len);
+            let bv = b.validity in
+            match c.validity with
+            | None ->
+                if len < 32 then
+                  for k = 0 to len - 1 do
+                    A.unsafe_set bv (n + k) 1
+                  done
+                else A.fill (A.sub bv n len) 1
+            | Some v ->
+                for k = 0 to len - 1 do
+                  let ok = A.unsafe_get v (Array.unsafe_get rows k) in
+                  A.unsafe_set bv (n + k) ok;
+                  if ok = 0 then b.has_null <- true
+                done
+          end
+          else if c.validity <> None then
+            invalid_arg "Builder.append_rows: nulls in non-nullable column";
+          (match (b.store, c.data) with
+          | Ints s, Ints src ->
+              if s.is32 then promote_i64 s ~len:n ~needed:(n + len)
+              else ensure_i64 s (n + len);
+              let dst = s.buf64 in
+              for k = 0 to len - 1 do
+                A.unsafe_set dst (n + k) (A.unsafe_get src (Array.unsafe_get rows k))
+              done
+          | Ints s, Ints32 src ->
+              if s.is32 then begin
+                ensure_i32 s (n + len);
+                let dst = s.buf32 in
+                for k = 0 to len - 1 do
+                  A.unsafe_set dst (n + k) (A.unsafe_get src (Array.unsafe_get rows k))
+                done
+              end
+              else begin
+                ensure_i64 s (n + len);
+                let dst = s.buf64 in
+                for k = 0 to len - 1 do
+                  A.unsafe_set dst (n + k)
+                    (Int64.of_int32 (A.unsafe_get src (Array.unsafe_get rows k)))
+                done
+              end
+          | Floats s, Floats src ->
+              s.buf <- grow B.float64 s.buf (n + len);
+              let dst = s.buf in
+              for k = 0 to len - 1 do
+                A.unsafe_set dst (n + k) (A.unsafe_get src (Array.unsafe_get rows k))
+              done
+          | Bools s, Bools src ->
+              s.buf <- grow B.uint8 s.buf (n + len);
+              let dst = s.buf in
+              for k = 0 to len - 1 do
+                A.unsafe_set dst (n + k)
+                  (if A.unsafe_get src (Array.unsafe_get rows k) <> 0 then 1 else 0)
+              done
+          | Strings s, Strings src ->
+              s.codes <- grow B.int32 s.codes (n + len);
+              let dst = s.codes and sc = src.codes in
+              for k = 0 to len - 1 do
+                A.unsafe_set dst (n + k) (A.unsafe_get sc (Array.unsafe_get rows k))
+              done
+          | Lists _, _ -> assert false);
+          b.length <- n + len
+
   (* One row: the common case of gathers, without the range machinery of [append]. *)
   let add_from : type a. a t -> a column -> int -> unit =
    fun b c i ->

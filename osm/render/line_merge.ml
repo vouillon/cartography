@@ -306,7 +306,7 @@ let compile_state ~keys:kc ~values:vc =
     let tunnel = tv >= 0 && tv <> v_no in
     ((layer + 100) * 4) + (2 * Bool.to_int bridge) + Bool.to_int tunnel
 
-let classified ?(directed = true) (t : Build.tables) =
+let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let source (module M : F.LINES) table =
     Q.scan table
     |> Q.flat_map_batch ~at_most_one:true "classify_line" Line.def
@@ -325,7 +325,7 @@ let classified ?(directed = true) (t : Build.tables) =
            let state_row = compile_state ~keys:kc ~values:vc in
            fun row out ->
              let c = classify row in
-             if c >= 0 then begin
+             if c >= 0 && ((not only_directed_classes) || Layering.directed c) then begin
                let b = if directed then lay.bucket_row c row else lay.level_row c row in
                let st = state_row row in
                let back = lay.oneway_row c row < 0 in
@@ -370,7 +370,13 @@ let classified ?(directed = true) (t : Build.tables) =
            Line.complete;
          ]
   in
-  Q.union [ source (module F.Lines) t.lines; source (module F.Coastlines) t.coastlines ] |> Q.bind Line.def
+  let sources =
+    if only_directed_classes then [ source (module F.Lines) t.lines ]
+    else [ source (module F.Lines) t.lines; source (module F.Coastlines) t.coastlines ]
+  in
+  Q.union sources |> Q.bind Line.def
+
+let classified ?(directed = true) t = classified_gen ~directed ~only_directed_classes:false t
 
 module Int_tbl = Hashtbl.Make (Int)
 
@@ -771,7 +777,7 @@ module Concat = struct
   let hilbert = Table.int def "hilbert"
 end
 
-let joined lines places =
+let joined_unsorted lines places =
   let chain = col ~ty:Type.int "chain_id" and seq = col ~ty:Type.int "member_seq" in
   let rev = col ~ty:Type.bool "member_reversed" in
   let concat_udf =
@@ -868,42 +874,229 @@ let joined lines places =
          Concat.hilbert;
        ]
   |> Q.bind Joined.def
-  |> Q.order_by [ Joined.hilbert; Joined.osm_id ]
+
+let joined lines places = joined_unsorted lines places |> Q.order_by [ Joined.hilbert; Joined.osm_id ]
 
 type stats = { lines : int; joined : int; chains : int; cycles : int; rows : int }
 
 let chains_path = "render/line_chains"
 let lines_path = "render/lines"
 
-let materialize ?(directed = true) db tables =
-  let suffix = if directed then "" else "_undirected" in
-  let chains_path = chains_path ^ suffix and lines_path = lines_path ^ suffix in
-  let tmp_path = "render/line_classified_tmp" ^ suffix in
-  Db.materialize db tmp_path (classified ~directed tables);
-  Fun.protect
-    ~finally:(fun () -> Db.drop db tmp_path)
-    (fun () ->
-      let lines = Q.scan (Db.table db tmp_path ~def:Line.def) in
-      Db.materialize db chains_path (places lines |> Q.order_by [ Place.way ]);
-      let places = Db.table db chains_path ~def:Place.def in
-      Db.materialize db lines_path (joined lines places);
-      let table = Db.table db lines_path ~def:Joined.def in
-      let n_lines = ref 0 in
-      Q.scan table
-      |> Q.select [ Joined.ways ]
-      |> Q.iter_batches (fun b ->
-             let w = Batch.column b Joined.ways in
-             for i = 0 to Batch.length b - 1 do
-               n_lines := !n_lines + Slice.list_length w i
-             done);
-      let chains = ref 0 and cycles = ref 0 in
-      Q.scan places
-      |> Q.filter E.(Place.seq = int 0)
-      |> Q.iter_batches (fun b ->
-             let cy = Batch.column b Place.cycle in
-             let n = Batch.length b in
-             chains := !chains + n;
-             for i = 0 to n - 1 do
-               if Slice.get cy i then incr cycles
-             done);
-      (table, { lines = !n_lines; joined = Table.length places; chains = !chains; cycles = !cycles; rows = Table.length table }))
+(* Signature of the last directed [materialize] call so an immediately following
+   undirected [materialize ~directed:false] on the same database and tables can reuse
+   every chain that does not touch a one-way road (~85-90% of all lines). *)
+type directed_sig = { db_path : string; lines_tbl : Table.t; coast_tbl : Table.t }
+
+let last_directed : directed_sig option Atomic.t = Atomic.make None
+
+module Ow_node = struct
+  let def = Table.define "ow_node"
+  let gkey = Table.int def "ow_gkey"
+  let node = Table.int def "ow_node"
+end
+
+module Tw_end = struct
+  let def = Table.define "tw_end"
+  let way = Table.int def "tw_way"
+  let gkey = Table.int def "tw_gkey"
+  let node = Table.int def "tw_node"
+end
+
+module Dirty_id = struct
+  let def = Table.define "dirty_id"
+  let id = Table.int def "dirty_id"
+end
+
+let compute_stats table places =
+  let n_lines = ref 0 in
+  Q.scan table
+  |> Q.select [ Joined.ways ]
+  |> Q.iter_batches (fun b ->
+         let w = Batch.column b Joined.ways in
+         for i = 0 to Batch.length b - 1 do
+           n_lines := !n_lines + Slice.list_length w i
+         done);
+  let chains = ref 0 and cycles = ref 0 in
+  Q.scan places
+  |> Q.filter E.(Place.seq = int 0)
+  |> Q.iter_batches (fun b ->
+         let cy = Batch.column b Place.cycle in
+         let n = Batch.length b in
+         chains := !chains + n;
+         for i = 0 to n - 1 do
+           if Slice.get cy i then incr cycles
+         done);
+  (table, { lines = !n_lines; joined = Table.length places; chains = !chains; cycles = !cycles; rows = Table.length table })
+
+(* Undirected merge reusing the just-built directed [render/lines] and
+   [render/line_chains]: only one-way ways and two-way chains sharing a node with a
+   one-way way of the same [(cls, level, state)] can change; every other chain (all
+   non-directed classes and all clean two-way chains) is bit-for-bit identical. *)
+let materialize_undirected_from_directed db tables =
+  let out_chains_path = chains_path ^ "_undirected" in
+  let out_lines_path = lines_path ^ "_undirected" in
+  let dir_tmp_path = "render/line_dir_tmp" in
+  let dirty_chains_path = "render/line_dirty_chains_tmp" in
+  let dirty_lines_path = "render/line_dirty_lines_tmp" in
+  let dirty_places_path = "render/line_dirty_places_tmp" in
+  let drop_if p = if Db.mem db p then Db.drop db p in
+  let cleanup () =
+    drop_if dir_tmp_path;
+    drop_if dirty_chains_path;
+    drop_if dirty_lines_path;
+    drop_if dirty_places_path
+  in
+  Fun.protect ~finally:cleanup (fun () ->
+      let prev_chains = Db.table db chains_path ~def:Place.def in
+      let prev_lines = Db.table db lines_path ~def:Joined.def in
+      (* Classify only the 8 directed classes, preserving one-way bit in [Line.bucket]. *)
+      Db.materialize db dir_tmp_path (classified_gen ~directed:true ~only_directed_classes:true tables);
+      let dir_tbl = Db.table db dir_tmp_path ~def:Line.def in
+      let pack_gkey cls bucket state = (cls lsl 12) lor ((bucket land 3) lsl 10) lor state in
+      let ow_nodes =
+        Q.scan dir_tbl
+        |> Q.filter E.(Line.bucket >= int 4 && Line.complete && Line.first_node <> Line.last_node)
+        |> Q.flat_map_batch "ow_nodes" Ow_node.def
+             [ Line.cls; Line.bucket; Line.state; Line.first_node; Line.last_node ]
+             (fun b ->
+               let cls_c = Batch.column b Line.cls
+               and b_c = Batch.column b Line.bucket
+               and st_c = Batch.column b Line.state
+               and f_c = Batch.column b Line.first_node
+               and l_c = Batch.column b Line.last_node in
+               fun row out ->
+                 let gk = pack_gkey (Slice.get cls_c row) (Slice.get b_c row) (Slice.get st_c row) in
+                 Rows.add out (fun o ->
+                     Record.set o Ow_node.gkey gk;
+                     Record.set o Ow_node.node (Slice.get f_c row));
+                 Rows.add out (fun o ->
+                     Record.set o Ow_node.gkey gk;
+                     Record.set o Ow_node.node (Slice.get l_c row)))
+        |> Q.select [ Ow_node.gkey; Ow_node.node ]
+        |> Q.distinct
+      in
+      let tw_dirty =
+        Q.scan dir_tbl
+        |> Q.filter E.(Line.bucket < int 4 && Line.complete && Line.first_node <> Line.last_node)
+        |> Q.flat_map_batch "tw_ends" Tw_end.def
+             [ Line.osm_id; Line.cls; Line.bucket; Line.state; Line.first_node; Line.last_node ]
+             (fun b ->
+               let id_c = Batch.column b Line.osm_id
+               and cls_c = Batch.column b Line.cls
+               and b_c = Batch.column b Line.bucket
+               and st_c = Batch.column b Line.state
+               and f_c = Batch.column b Line.first_node
+               and l_c = Batch.column b Line.last_node in
+               fun row out ->
+                 let id = Slice.get id_c row in
+                 let gk = pack_gkey (Slice.get cls_c row) (Slice.get b_c row) (Slice.get st_c row) in
+                 Rows.add out (fun o ->
+                     Record.set o Tw_end.way id;
+                     Record.set o Tw_end.gkey gk;
+                     Record.set o Tw_end.node (Slice.get f_c row));
+                 Rows.add out (fun o ->
+                     Record.set o Tw_end.way id;
+                     Record.set o Tw_end.gkey gk;
+                     Record.set o Tw_end.node (Slice.get l_c row)))
+        |> Q.semi_join ~on:[ (Tw_end.gkey, Ow_node.gkey); (Tw_end.node, Ow_node.node) ] ow_nodes
+        |> Q.select [ Tw_end.way |> as_ "dirty_id" ]
+      in
+      let direct_dirty =
+        Q.union
+          [
+            Q.scan dir_tbl
+            |> Q.filter E.(Line.bucket >= int 4)
+            |> Q.select [ Line.osm_id |> as_ "dirty_id" ];
+            tw_dirty;
+          ]
+        |> Q.distinct
+        |> Q.bind Dirty_id.def
+      in
+      Db.materialize db dirty_chains_path
+        (direct_dirty
+        |> Q.left_join ~on:[ (Dirty_id.id, Place.way) ] (Q.scan prev_chains)
+        |> Q.select [ E.coalesce Place.chain Dirty_id.id |> as_ "dirty_id" ]
+        |> Q.distinct
+        |> Q.bind Dirty_id.def);
+      let dirty_chains_tbl = Db.table db dirty_chains_path ~def:Dirty_id.def in
+      let dirty_ways =
+        Q.union
+          [
+            Q.scan prev_chains
+            |> Q.semi_join ~on:[ (Place.chain, Dirty_id.id) ] (Q.scan dirty_chains_tbl)
+            |> Q.select [ Place.way |> as_ "dirty_id" ];
+            Q.scan dirty_chains_tbl |> Q.select [ Dirty_id.id ];
+          ]
+        |> Q.distinct
+        |> Q.bind Dirty_id.def
+      in
+      Db.materialize db dirty_lines_path
+        (Q.scan dir_tbl
+        |> Q.semi_join ~on:[ (Line.osm_id, Dirty_id.id) ] dirty_ways
+        |> Q.select
+             [
+               Line.osm_id;
+               Line.cls;
+               E.(Line.bucket mod int 4) |> as_ "bucket";
+               Line.state;
+               Line.lons;
+               Line.lats;
+               Line.first_node;
+               Line.last_node;
+               Line.complete;
+             ]
+        |> Q.bind Line.def);
+      let dirty_lines = Q.scan (Db.table db dirty_lines_path ~def:Line.def) in
+      Db.materialize db dirty_places_path (places dirty_lines |> Q.order_by [ Place.way ]);
+      let dirty_places_tbl = Db.table db dirty_places_path ~def:Place.def in
+      let clean_chains =
+        Q.scan prev_chains |> Q.anti_join ~on:[ (Place.chain, Dirty_id.id) ] (Q.scan dirty_chains_tbl)
+      in
+      Db.materialize db out_chains_path
+        (Q.union [ clean_chains; Q.scan dirty_places_tbl ]
+        |> Q.bind Place.def
+        |> Q.order_by [ Place.way ]);
+      let out_places = Db.table db out_chains_path ~def:Place.def in
+      let clean_lines =
+        Q.scan prev_lines |> Q.anti_join ~on:[ (Joined.osm_id, Dirty_id.id) ] (Q.scan dirty_chains_tbl)
+      in
+      let dirty_joined = joined_unsorted dirty_lines dirty_places_tbl in
+      Db.materialize db out_lines_path
+        (Q.union [ clean_lines; dirty_joined ]
+        |> Q.bind Joined.def
+        |> Q.order_by [ Joined.hilbert; Joined.osm_id ]);
+      let table = Db.table db out_lines_path ~def:Joined.def in
+      compute_stats table out_places)
+
+let materialize ?(directed = true) db (tables : Build.tables) =
+  let can_reuse =
+    (not directed)
+    &&
+    match Atomic.get last_directed with
+    | Some s ->
+        String.equal s.db_path (Db.path db)
+        && s.lines_tbl == tables.lines
+        && s.coast_tbl == tables.coastlines
+        && Db.mem db lines_path
+        && Db.mem db chains_path
+    | None -> false
+  in
+  if can_reuse then materialize_undirected_from_directed db tables
+  else begin
+    let suffix = if directed then "" else "_undirected" in
+    let chains_path = chains_path ^ suffix and lines_path = lines_path ^ suffix in
+    let tmp_path = "render/line_classified_tmp" ^ suffix in
+    Db.materialize db tmp_path (classified ~directed tables);
+    Fun.protect
+      ~finally:(fun () -> Db.drop db tmp_path)
+      (fun () ->
+        let lines = Q.scan (Db.table db tmp_path ~def:Line.def) in
+        Db.materialize db chains_path (places lines |> Q.order_by [ Place.way ]);
+        let places = Db.table db chains_path ~def:Place.def in
+        Db.materialize db lines_path (joined lines places);
+        let table = Db.table db lines_path ~def:Joined.def in
+        if directed then
+          Atomic.set last_directed
+            (Some { db_path = Db.path db; lines_tbl = tables.lines; coast_tbl = tables.coastlines });
+        compute_stats table places)
+  end

@@ -152,6 +152,10 @@ module Builder : sig
   val append : 'a t -> 'a column -> pos:int -> len:int -> unit
   (** Appends rows [\[pos, pos + len)] of the column, copying buffers in bulk. *)
 
+  val append_rows : 'a t -> 'a column -> int array -> int -> unit
+  (** [append_rows b c rows len]: appends rows [rows.(0) .. rows.(len - 1)] of [c]
+      directly into [b] without allocating an intermediate gathered column. *)
+
   val finish : 'a t -> 'a column
   (** The column of the values added so far. The builder must not be used afterwards. *)
 end

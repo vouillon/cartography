@@ -38,6 +38,14 @@ val extent : tables -> (int * int * int * int) option
     out. The frame's origin is its centre, and the client's initial view fits it. [None]
     when there is no filled area. *)
 
+val cached_polygon_classes : Table.t -> Engine_buffer.uint8s option
+(** Cached 1-byte-per-row classification of [polygons] populated by {!extent} (255 =
+    unclassified, otherwise [0 .. Style.count - 1]), avoiding redundant tag decoding and
+    classification across zoom tiers. *)
+
+val clear_polygon_classes : unit -> unit
+(** Releases the cached polygon classification buffer. *)
+
 val fills : tables -> frame:Map_pack.frame -> Q.t
 (** The polygons of classes with a fill: [style_class], [osm_type], [osm_id], projected
     [xs], [ys] (float lists, relative to the origin), [rings] and [triangles] (vertex

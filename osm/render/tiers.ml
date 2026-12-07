@@ -284,11 +284,25 @@ let sources_with ~filter_tier ?lines ?tier (t : Build.tables) =
     | true, Some tr -> Some (fun c -> c >= 0 && in_tier tr c)
     | _ -> None
   in
-  [
-    areas ?keep t.polygons ~keys:P.tag_keys ~values:P.tag_values ~osm_type:P.osm_type ~osm_id:P.osm_id
-      ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
-      ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat) ~hilbert:P.hilbert;
-  ]
+  let poly_source =
+    match Build.cached_polygon_classes t.polygons with
+    | Some cls_ba ->
+        let pred = match keep with Some f -> f | None -> fun c -> c >= 0 in
+        let poly_tbl, poly_cls =
+          Table.with_int8_column t.polygons ~name:"cls" cls_ba
+            ~decode:(fun b -> if b = 255 then -1 else b)
+            ~keep:pred ()
+        in
+        Q.scan poly_tbl
+        |> common ~cls:poly_cls ~bucket:(E.int 0) ~osm_type:P.osm_type ~osm_id:P.osm_id
+             ~closed:(E.bool true) ~lons:P.lons ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
+             ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat) ~hilbert:P.hilbert
+    | None ->
+        areas ?keep t.polygons ~keys:P.tag_keys ~values:P.tag_values ~osm_type:P.osm_type
+          ~osm_id:P.osm_id ~lons:P.lons ~lats:P.lats ~rings:P.rings ~polygons:P.polygons
+          ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat) ~hilbert:P.hilbert
+  in
+  [ poly_source ]
   @ (match lines with
     | Some table -> [ joined ?tier table ]
     | None -> [ raw_lines ?tier (module F.Lines) t.lines; raw_lines ?tier (module F.Coastlines) t.coastlines ])
@@ -901,4 +915,5 @@ let build ?lines db tables ~index tier =
           (sources_with ~filter_tier:true ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
+  if tier.max_zoom = infinity then Build.clear_polygon_classes ();
   (Db.table db path ~def:Feature.def, finalize_stats stats)

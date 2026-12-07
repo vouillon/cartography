@@ -372,6 +372,115 @@ let slice t ranges =
     length = new_starts.(n);
   }
 
+let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
+  if Bigarray.Array1.dim vals <> t.length then
+    invalid_arg
+      (Printf.sprintf "Table.with_int8_column %s: %d values for %d rows" t.id.table
+         (Bigarray.Array1.dim vals) t.length);
+  check_name ~what:("table " ^ t.id.table) name;
+  if Array.exists (fun (n, _) -> String.equal n name) t.schema then
+    Error.fail "table %s: column %s already exists" t.id.table name;
+  let new_idx = Array.length t.schema in
+  let col_expr = Expr.Column { Expr.table = t.id; name; ty = Type.Int; index = new_idx } in
+  let starts, base_read, base_zone = chunk_view t in
+  let nc = Array.length starts - 1 in
+  let groups_rev = ref [] in
+  (match keep with
+  | None ->
+      for c = 0 to nc - 1 do
+        let len = starts.(c + 1) - starts.(c) in
+        if len > 0 then groups_rev := (c, None, len) :: !groups_rev
+      done
+  | Some pred ->
+      for c = 0 to nc - 1 do
+        let c0 = starts.(c) and c1 = starts.(c + 1) in
+        let kept = ref 0 in
+        for r = c0 to c1 - 1 do
+          if pred (decode (Bigarray.Array1.unsafe_get vals r)) then incr kept
+        done;
+        let k = !kept in
+        if k > 0 then
+          if k = c1 - c0 then groups_rev := (c, None, k) :: !groups_rev
+          else groups_rev := (c, Some k, k) :: !groups_rev
+      done);
+  let groups = Array.of_list (List.rev !groups_rev) in
+  let n = Array.length groups in
+  let new_starts = Array.make (n + 1) 0 in
+  for k = 0 to n - 1 do
+    let _, _, len = groups.(k) in
+    new_starts.(k + 1) <- new_starts.(k) + len
+  done;
+  let read k columns =
+    let c, kept_opt, len = groups.(k) in
+    let c0 = starts.(c) and c1 = starts.(c + 1) in
+    let base_cols = List.filter (fun j -> j <> new_idx) columns in
+    let need_new = List.exists (fun j -> j = new_idx) columns in
+    let base_data = if base_cols = [] then [||] else base_read c base_cols in
+    let base_data, new_col =
+      match (kept_opt, keep) with
+      | None, _ ->
+          let nc_opt =
+            if not need_new then None
+            else begin
+              let buf = Engine_buffer.create Engine_buffer.int32 len in
+              for i = 0 to len - 1 do
+                Bigarray.Array1.unsafe_set buf i
+                  (Int32.of_int (decode (Bigarray.Array1.unsafe_get vals (c0 + i))))
+              done;
+              Some (Column.Any (Column.of_ints32 buf))
+            end
+          in
+          (base_data, nc_opt)
+      | Some kept, Some pred ->
+          let rows = Array.make kept 0 in
+          let new_buf =
+            if need_new then Some (Engine_buffer.create Engine_buffer.int32 kept) else None
+          in
+          let w = ref 0 in
+          for i = 0 to c1 - c0 - 1 do
+            let v = decode (Bigarray.Array1.unsafe_get vals (c0 + i)) in
+            if pred v then begin
+              let p = !w in
+              Array.unsafe_set rows p i;
+              (match new_buf with
+              | Some b -> Bigarray.Array1.unsafe_set b p (Int32.of_int v)
+              | None -> ());
+              w := p + 1
+            end
+          done;
+          let gathered =
+            Array.map (fun (Column.Any col) -> Column.Any (Column.gather col rows)) base_data
+          in
+          let nc_opt = Option.map (fun b -> Column.Any (Column.of_ints32 b)) new_buf in
+          (gathered, nc_opt)
+      | Some _, None -> assert false
+    in
+    let bi = ref 0 in
+    Array.of_list
+      (List.map
+         (fun j ->
+           if j = new_idx then Option.get new_col
+           else begin
+             let col = base_data.(!bi) in
+             incr bi;
+             col
+           end)
+         columns)
+  in
+  let zone k j =
+    if j = new_idx then Unknown
+    else
+      let c, _, _ = groups.(k) in
+      base_zone c j
+  in
+  ( {
+      t with
+      schema = Array.append t.schema [| (name, Type.Any Type.Int) |];
+      data = Chunks { starts = new_starts; read; zone };
+      length = new_starts.(n);
+    },
+    col_expr )
+
 exception Enough
 
 (* The first [max] rows (all if [None]), as values. *)

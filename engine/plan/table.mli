@@ -142,6 +142,18 @@ val slice : t -> (int * int) list -> t
       if the ranges are not increasing, disjoint and within the table (empty ranges are
       allowed). *)
 
+val with_int8_column :
+  t ->
+  name:string ->
+  Engine_buffer.uint8s ->
+  decode:(int -> int) ->
+  ?keep:(int -> bool) ->
+  unit ->
+  t * int Expr.t
+(** Appends a virtual integer column backed by [vals] (one byte per row of [t], mapped via
+    [decode]), optionally filtering rows with [keep] at chunk granularity so chunks
+    without matching rows are never read from storage. *)
+
 val sorted_by : t -> int list
 (** Positions of the declared sort columns. *)
 

@@ -68,11 +68,8 @@ let alive s = s.pos < s.len
    rows, the lower source index wins, which makes the merge stable when sources are
    runs in input order. *)
 
-exception Persistent_dict
-
-(* [strict]: raises [Persistent_dict] instead of adding strings to a database's
-   dictionary (see {!Dict.set_persistent}): merges running at once on several domains
-   would add them in an order depending on scheduling. *)
+(* [strict]: never mutates a database's persistent dictionary ({!Dict.set_persistent}),
+   since merges running concurrently across domains would add strings in scheduling order. *)
 let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : source array)
     (emit : Batch.t -> unit) =
   let k = Array.length sources in
@@ -232,20 +229,32 @@ let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : sour
   (* Output: runs of consecutive rows of one chunk are appended at once. *)
   let builders = ref None in
   let rows = ref 0 in
-  (* The builders' dictionaries that are a database's. *)
+  (* The builders' dictionaries that are a database's (must never be mutated concurrently
+     when [strict] is true). On a dict mismatch, flush the batch if reasonably full, or
+     switch the next batch to transient per-batch dicts so parallel merge never stalls. *)
   let persistent = ref [] in
+  let use_transient = ref false in
   let builder_set (cols : Column.any array) =
     match !builders with
     | Some bs -> bs
     | None ->
         persistent := [];
+        let transient = !use_transient in
+        use_transient := false;
         let bs =
           Array.mapi
             (fun j (Type.Any ty) ->
               let dict = match cols.(j) with Column.Any c -> Column.dict c in
-              (match dict with
-              | Some d when strict && Dict.persistent d -> persistent := (j, d) :: !persistent
-              | _ -> ());
+              let dict =
+                match dict with
+                | Some d when strict && Dict.persistent d ->
+                    if transient then None
+                    else begin
+                      persistent := (j, d) :: !persistent;
+                      Some d
+                    end
+                | _ -> dict
+              in
               Column.Builder.Any (Column.Builder.create ~capacity:batch_size ?dict ty))
             types
         in
@@ -266,13 +275,20 @@ let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : sour
     | _ -> ()
   in
   let append (s : source) pos len =
+    let mismatch =
+      !builders <> None
+      && List.exists
+           (fun (j, d) ->
+             match s.cols.(j) with
+             | Column.Any c -> (
+                 match Column.dict c with Some d' when d' == d -> false | _ -> true))
+           !persistent
+    in
+    if mismatch then begin
+      if !rows < 256 then use_transient := true;
+      flush ()
+    end;
     let bs = builder_set s.cols in
-    List.iter
-      (fun (j, d) ->
-        match s.cols.(j) with
-        | Column.Any c -> (
-            match Column.dict c with Some d' when d' == d -> () | _ -> raise Persistent_dict))
-      !persistent;
     Array.iteri
       (fun j (Column.Builder.Any b) ->
         Column.Builder.append b (Column.cast (Column.Builder.ty b) s.cols.(j)) ~pos ~len)
@@ -455,7 +471,7 @@ let parallel_merge ?scratch ~batch_size ~keys ~range_rows (types : Type.any arra
     done
   in
   match
-    Engine_pool.Pool.map_ordered ~n:ranges
+    Engine_pool.Pool.map_ordered ~n:ranges ~window:(Engine_pool.Pool.domains () + 1)
       (fun p ->
         let out = ref [] and bytes = ref 0 in
         merge_gen ~strict:true ~batch_size ~keys types
@@ -473,12 +489,6 @@ let parallel_merge ?scratch ~batch_size ~keys ~range_rows (types : Type.any arra
         Fun.protect ~finally:(fun () -> release bytes) (fun () -> List.iter emit batches))
   with
   | () -> ()
-  | exception Persistent_dict ->
-      (* A database's dictionary would have strings added: the rest merged on this
-         domain, as {!merge} does (the same rows, the strings added in the same order). *)
-      release_unemitted ();
-      let p = !emitted in
-      merge ~batch_size ~keys types (Array.init nr (fun r -> source r bounds.(p).(r) bounds.(ranges).(r))) emit
   | exception e ->
       let bt = Printexc.get_raw_backtrace () in
       release_unemitted ();

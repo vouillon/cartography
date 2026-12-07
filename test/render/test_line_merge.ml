@@ -289,7 +289,14 @@ let test_queries () =
   let table3, _ = LM.materialize db tables in
   Config.set_domains 1;
   Config.set_parallel_chunk_rows 65536;
-  check "queries: same result on 3 domains" (rows_of table3 = rows) ""
+  check "queries: same result on 3 domains" (rows_of table3 = rows) "";
+  (* Undirected reuse after directed matches standalone undirected on a fresh db. *)
+  let utable_reused, ustats_reused = LM.materialize ~directed:false db tables in
+  let urows_reused = rows_of utable_reused in
+  let db_fresh = Db.create (Filename.concat dir "db_fresh") in
+  let utable_fresh, ustats_fresh = LM.materialize ~directed:false db_fresh tables in
+  check "queries: undirected reuse matches standalone undirected"
+    (rows_of utable_fresh = urows_reused && ustats_fresh = ustats_reused) ""
 
 let () =
   test_pair ();

@@ -155,20 +155,18 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
 let sort_bytes_per_row keys = (16 * List.length keys) + 32
 
 (* Rows of a range of a parallel final merge, or [None] to merge on one domain. A few
-   ranges per domain; at least two chunks of every run per range, as a range decodes
-   every chunk it overlaps (with smaller ranges, a chunk was decoded by several of them:
-   IdF's [polygons] at [--memory 160M] took 76 s of CPU instead of 38); and the ranges
-   in flight ([2 * domains] outputs, see
-   {!Engine_pool.Pool.map_ordered}) within half the budget. *)
+   ranges per domain; at least one chunk of every run per range (so boundary overlap is
+   bounded), and the [domains + 1] ranges in flight within 2/3 of the budget. *)
 let range_rows ~rows ~bytes ~runs ~chunks =
   let d = Engine_pool.Pool.domains () in
+  let w = d + 1 in
   let target = (rows + (4 * d) - 1) / (4 * d) in
   let cap =
     match Settings.memory () with
-    | Some m when rows > 0 && bytes > 0 -> m / (4 * d * max 1 (bytes / rows))
+    | Some m when rows > 0 && bytes > 0 -> (m * 2) / (3 * w * max 1 (bytes / rows))
     | _ -> max_int
   in
-  let by_chunks = if chunks = 0 then 0 else 2 * runs * ((rows + chunks - 1) / chunks) in
+  let by_chunks = if chunks = 0 then 0 else runs * ((rows + chunks - 1) / chunks) in
   (* Not ranges of a few rows: each costs a search in every run. *)
   let r = max (max by_chunks (min 1024 target)) (min target cap) in
   if r <= cap && rows >= 2 * r then Some r else None
@@ -182,8 +180,8 @@ let merge_runs ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merge.run a
   | Some range_rows when Engine_pool.Pool.parallel () && Array.length runs > 1 ->
       (* The outputs of the ranges in flight, reserved beforehand (on one domain if they
          do not fit), rather than forced beyond the budget. *)
-      let d = Engine_pool.Pool.domains () in
-      let held = min bytes (2 * d * range_rows * max 1 (bytes / max 1 rows)) in
+      let w = Engine_pool.Pool.domains () + 1 in
+      let held = min bytes (w * range_rows * max 1 (bytes / max 1 rows)) in
       if Scratch.try_reserve scratch held then
         Fun.protect
           ~finally:(fun () -> Scratch.release scratch held)

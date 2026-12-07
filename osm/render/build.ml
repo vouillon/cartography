@@ -49,20 +49,76 @@ let class_has f = E.func1 "class_has" Type.int Type.bool f (col "style_class")
 
 (* ---- Extent and projection ---- *)
 
-(* The centres of the filled areas, one row each. *)
-let centres t =
-  classified_polygons t
-  |> Q.filter (class_has Style.has_fill)
+(* Single-pass polygon classification cache populated during [extent] and consumed across
+   zoom tiers (1 byte per row: 255 = unclassified, 0..Style.count-1 = class). Keyed by
+   physical identity of [tables.polygons] and capped at 200M rows (~200 MB). *)
+type poly_cls_cache = { tbl : Table.t; cls : Engine_buffer.uint8s }
+
+let poly_cls_limit = 200_000_000
+let last_poly_cls : poly_cls_cache option Atomic.t = Atomic.make None
+
+let cached_polygon_classes tbl =
+  match Atomic.get last_poly_cls with
+  | Some c when c.tbl == tbl -> Some c.cls
+  | _ -> None
+
+let clear_polygon_classes () = Atomic.set last_poly_cls None
+
+module Cls_centre = struct
+  let def = Table.define "cls_centre"
+  let cls = Table.int def "cls"
+  let lon = Table.int def "lon"
+  let lat = Table.int def "lat"
+end
+
+(* Classify every polygon once (reading only tags and bounding box, never coordinates). *)
+let polygon_classes_and_centres t =
+  Q.scan t.polygons
+  |> Q.flat_map_batch ~at_most_one:true "classify_extent" Cls_centre.def
+       [ P.tag_keys; P.tag_values; P.min_lon; P.max_lon; P.min_lat; P.max_lat ]
+       (fun b ->
+         let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys) in
+         let vc = Slice.String_list_codes.of_slice (Batch.column b P.tag_values) in
+         let x0_c = Batch.column b P.min_lon and x1_c = Batch.column b P.max_lon in
+         let y0_c = Batch.column b P.min_lat and y1_c = Batch.column b P.max_lat in
+         let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
+         fun row out ->
+           let c = classify row in
+           Rows.add out (fun o ->
+               Record.set o Cls_centre.cls c;
+               if c >= 0 && Style.has_fill c && not (Slice.is_null x0_c row) then begin
+                 Record.set o Cls_centre.lon ((Slice.get x0_c row + Slice.get x1_c row) / 2);
+                 Record.set o Cls_centre.lat ((Slice.get y0_c row + Slice.get y1_c row) / 2)
+               end))
+  |> Q.select [ Cls_centre.cls; Cls_centre.lon; Cls_centre.lat ]
+
+(* The centres of the filled areas (streaming; [geometry/polygons] has one row per
+   (osm_type, osm_id)). *)
+let centres_from_cache t cls_ba =
+  let tbl, _ =
+    Table.with_int8_column t.polygons ~name:"style_class" cls_ba
+      ~decode:(fun b -> if b = 255 then -1 else b)
+      ~keep:(fun c -> c >= 0 && Style.has_fill c)
+      ()
+  in
+  Q.scan tbl
   |> Q.select
        [
          E.((P.min_lon + P.max_lon) / int 2) |> as_ "lon";
          E.((P.min_lat + P.max_lat) / int 2) |> as_ "lat";
-         P.osm_type;
-         P.osm_id;
        ]
-  (* One row per element, as the planner must know for the window below: the table is
-     not declared unique on (osm_type, osm_id). *)
-  |> Q.group_by [ P.osm_type; P.osm_id ] [ Agg.first (col "lon") |> as_ "lon"; Agg.first (col "lat") |> as_ "lat" ]
+
+let centres t =
+  match cached_polygon_classes t.polygons with
+  | Some cls_ba -> centres_from_cache t cls_ba
+  | None ->
+      classified_polygons t
+      |> Q.filter (class_has Style.has_fill)
+      |> Q.select
+           [
+             E.((P.min_lon + P.max_lon) / int 2) |> as_ "lon";
+             E.((P.min_lat + P.max_lat) / int 2) |> as_ "lat";
+           ]
 
 (* In-place 3-way quickselect on an int32 bigarray: returns the k-th smallest value. *)
 let select_i32 (a : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) n k =
@@ -151,32 +207,71 @@ let extent t =
       cap := c
     end
   in
+  let poly_len = Table.length t.polygons in
+  let cls_ba =
+    if Style.count < 255 && poly_len > 0 && poly_len <= poly_cls_limit then
+      Some (Engine_buffer.create Engine_buffer.uint8 poly_len)
+    else None
+  in
+  let row_idx = ref 0 in
   let lon_col = col ~ty:Type.int "lon" and lat_col = col ~ty:Type.int "lat" in
-  centres t
+  polygon_classes_and_centres t
   |> Q.iter_batches (fun b ->
          let len = Batch.length b in
          if len > 0 then begin
-           let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
-           if (not !hist_mode) && !n + len > in_mem_limit then switch_to_hist ();
-           if !hist_mode then begin
-             let lh = !lon_hist and th = !lat_hist in
-             for i = 0 to len - 1 do
-               let bx = bucket_of (Slice.get lc i) and by = bucket_of (Slice.get tc i) in
-               Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
-               Array.unsafe_set th by (Array.unsafe_get th by + 1)
-             done;
-             n := !n + len
-           end
-           else begin
-             ensure (!n + len);
-             let xs = !lons and ys = !lats and base = !n in
-             for i = 0 to len - 1 do
-               A.unsafe_set xs (base + i) (Int32.of_int (Slice.get lc i));
-               A.unsafe_set ys (base + i) (Int32.of_int (Slice.get tc i))
-             done;
-             n := base + len
+           let cc = Batch.column b Cls_centre.cls in
+           let lc = Batch.column b Cls_centre.lon and tc = Batch.column b Cls_centre.lat in
+           (match cls_ba with
+           | Some ba ->
+               let base = !row_idx in
+               for i = 0 to len - 1 do
+                 let c = Slice.get cc i in
+                 A.unsafe_set ba (base + i) (if c < 0 then 255 else c)
+               done
+           | None -> ());
+           row_idx := !row_idx + len;
+           (* Count filled rows in this batch before buffering. *)
+           let kept = ref 0 in
+           for i = 0 to len - 1 do
+             let c = Slice.get cc i in
+             if c >= 0 && Style.has_fill c && not (Slice.is_null lc i) then incr kept
+           done;
+           let klen = !kept in
+           if klen > 0 then begin
+             if (not !hist_mode) && !n + klen > in_mem_limit then switch_to_hist ();
+             if !hist_mode then begin
+               let lh = !lon_hist and th = !lat_hist in
+               for i = 0 to len - 1 do
+                 let c = Slice.get cc i in
+                 if c >= 0 && Style.has_fill c && not (Slice.is_null lc i) then begin
+                   let bx = bucket_of (Slice.get lc i) and by = bucket_of (Slice.get tc i) in
+                   Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
+                   Array.unsafe_set th by (Array.unsafe_get th by + 1)
+                 end
+               done;
+               n := !n + klen
+             end
+             else begin
+               ensure (!n + klen);
+               let xs = !lons and ys = !lats in
+               let w = ref !n in
+               for i = 0 to len - 1 do
+                 let c = Slice.get cc i in
+                 if c >= 0 && Style.has_fill c && not (Slice.is_null lc i) then begin
+                   let pos = !w in
+                   A.unsafe_set xs pos (Int32.of_int (Slice.get lc i));
+                   A.unsafe_set ys pos (Int32.of_int (Slice.get tc i));
+                   w := pos + 1
+                 end
+               done;
+               n := !w
+             end
            end
          end);
+  (match cls_ba with
+  | Some ba when !row_idx = poly_len ->
+      Atomic.set last_poly_cls (Some { tbl = t.polygons; cls = ba })
+  | _ -> ());
   let n = !n in
   if n = 0 then None
   else

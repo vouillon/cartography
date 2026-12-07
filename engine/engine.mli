@@ -602,6 +602,18 @@ module Table : sig
       ]}
       @raise Invalid_argument
         if the ranges are not increasing, disjoint and within the table. *)
+
+  val with_int8_column :
+    t ->
+    name:string ->
+    Engine_buffer.uint8s ->
+    decode:(int -> int) ->
+    ?keep:(int -> bool) ->
+    unit ->
+    t * int E.t
+  (** Appends a virtual integer column backed by a 1-byte-per-row buffer (mapped via
+      [decode]), optionally filtering rows with [keep] at chunk granularity so chunks
+      without matching rows are skipped before reading from storage. *)
 end
 
 (** Physical plans, for inspection. *)
