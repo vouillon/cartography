@@ -649,6 +649,38 @@ Re-validated on full France (`france-261203.osm.pbf`, 5.13 GB, 530.6M nodes, 693
 1. **1-pass SIMD bitpacked scratch**: shrunk `assemble` scratch **3.3× (`25.14 GB → 7.61 GB`, −70%)**, cutting `way_shapes` wall time **2.83× (`772.0 s → 273.0 s`, −499 s)**, total `assemble` wall **−583 s (−9.7 min)**, and `routing-graph` wall **−119 s (−2.0 min)**.
 2. **Rust geometry kernels + `labels.ml` + `Tri_codec` + `Map_chunk` + spatial `Line_merge`**: cut `render-chunks` wall **−451 s (−7.5 min)**, CPU **−638 s (−19%)**, instructions **−2.70 trillion (`18.21 T → 15.51 T`)**, cycles **−1.69 trillion (`8.87 T → 7.18 T`)**, `labels` CPU **2.12× (`637.4 s → 300.5 s`)**, and tier-3 triangulation CPU **−42% (`268 s → 156.1 s`)**.
 
+### 12.14 Option A + Option B Full France Validation (`france-latest.osm.pbf`, Commits `e82d0db` + `7625777`)
+
+Following a full `perf` profiling pass across all 4 stages, we implemented two targeted sprints:
+
+- **Option A (`e82d0db` — Hot-path specialization & adaptive GC tuning)**:
+  - Fixed missing concrete Bigarray annotations in `engine/core/dict.ml` (eliminating all 37 polymorphic `caml_ba_get_1`/`caml_ba_set_1` C calls in `Dict`).
+  - Added Rust SIMD `osmk_min_max_i32` (`kernels-rs/src/lib.rs`) and replaced `Page.zone`'s per-row boxing scan with zero-alloc SIMD/unboxed loops; replaced hot `Engine_buffer.init` boxing closures across `page.ml`, `column.ml`, `batch.ml`, `engine.ml`, `flat_map_op.ml`, `join_op.ml`, `exec.ml`, `load.ml`, and `rtree.ml`.
+  - Eliminated polymorphic `compare_val` in `osm/routing/profile.ml`, `osm/render/labels.ml`, `engine/exec/exec.ml`, `join_op.ml`, and `permutation.ml`; cached primary/secondary integer keys in `Merge`'s loser tree and added a specialized single-int-key fast path in `Join_op.merge_join`.
+  - Added budget-scaled OCaml 5 custom-block GC tuning (`minor_heap_size`, `custom_major_ratio`, `custom_minor_ratio`, `custom_minor_max_size`) in `Exec.tune_gc` (also invoked from `Config.set_memory_budget` and `Osm_base.Load.load`).
+- **Option B (`7625777` — Shared `Line_merge`, single-pass polygon classification, parallel spilling merges)**:
+  - Reused clean two-way and non-directed chains across `Line_merge`'s directed/undirected passes (~85–90% of lines; standalone-vs-reused parity regression test in `test/render/test_line_merge.ml`).
+  - Removed the obsolete `Q.group_by [osm_type; osm_id]` from `Build.centres`, added `Table.with_int8_column` for chunk-level pre-filtering, and cached single-pass 1-byte-per-row polygon classifications from `Build.extent` across Pass 2 of `extent` and all 4 zoom tiers (`Tiers.build`), freeing the buffer after Tier 3.
+  - Added `Column.Builder.append_rows` for direct scatter in `Join_op.lookup_join_partitioned` (eliminating millions of temporary gathered Bigarrays and `concat_chunks` copies), parallelized `Store.spill probes`, sized per-partition output chunks for parallel final merge, widened `Sort_op.range_rows` with a `domains + 1` merge window, and removed `Merge.parallel_merge`'s `Persistent_dict` serial fallback (flushing / switching to per-batch transient dicts when persistent DB dictionaries mix).
+
+**Île-de-France (4 domains, 100% byte-identical MD5s on both spilling and 4G budgets)**:
+- Spilling budgets (`load` 4G, `assemble` 160M, `routing-graph` 160M, `render-chunks` 256M): **`107.55 s → 70.34 s` wall (−34.6%, `1.53×`)** / **`265.80 s → 174.54 s` CPU (−34.3%)**.
+- 4G in-memory budgets: **`82.3 s → 58.15 s` wall (−29.3%)** / **`234.5 s → 165.23 s` CPU (−29.5%)** (**4.4×** faster than the 256 s baseline).
+
+**Full France end-to-end validation (`france-latest.osm.pbf`, 5.13 GB, 4 domains, `--memory 4G` for `load` and `--memory 2G` for `assemble`/`routing-graph`/`render-chunks`)**:
+- **100% bit-for-bit identical `france.chunks`** across all **9,726,984,728 bytes** (MD5 `1ba84cde2fac6a1f36c14ffe140d54b7`).
+- **Total wall time dropped to `1,802.3 s` (30.0 minutes)** — cutting another **6.6 minutes (−18.1%)** off §12.13 (`36.7 min`) and **56.1 minutes (−65.1%)** off the 86.1-minute baseline (**2.87× wall / 2.36× CPU**)!
+
+| Stage (France, 4 domains) | Baseline (`m10-france.md`, wall / CPU) | Track 3 (`94455ab`, wall / CPU) | **Option A + B (`7625777`, wall / CPU)** | **Speed-Up vs. Baseline** | `perf stat` (inst / cycles / `sys`) |
+| :-- | --: | --: | --: | --: | --: |
+| **`load` (4G)** | 638 s / 1,211 s | 149.7 s / 426.2 s | **100.3 s / 309.5 s** *(1.67 min; RSS 0.93 GB)* | **6.36× wall / 3.91× CPU** | **1.86 T (−41%)** / **0.96 T (−33%)** / 12.3 s |
+| **`assemble` (2G)** | 1,560 s / 3,870 s | 781.8 s / 1,549.9 s | **551.8 s / 1,225.7 s** *(9.2 min; `way_shapes`: **152 s wall** −44%; `polygons`: **146 s**; 7.58 GB scratch)* | **2.83× wall / 3.16× CPU** | **8.43 T (−25%)** / **3.46 T (−26%)** / 83.9 s |
+| **`routing-graph` (2G)** | 718 s / 1,292 s | 325.7 s / 693.6 s | **269.7 s / 659.9 s** *(4.5 min; `points`: **163 s wall** −18%; 2.29 GB scratch)* | **2.66× wall / 1.96× CPU** | **3.99 T (−19%)** / **1.71 T (−19%)** / 43.7 s |
+| **`render-chunks` (2G)** | ~2,250 s / 5,385 s | 942.9 s / 2,736.0 s | **880.6 s / 2,777.5 s** *(14.7 min; `Line_merge`: **353 s** −19%; `labels`: **284 s**; 4.58 GB scratch)* | **2.56× wall / 1.94× CPU** | **13.55 T (−13%)** / **6.61 T (−8%)** / 111.2 s |
+| **Total (all 4 stages)** | **5,166 s (86.1 min) / 11,758 s** | **2,200.1 s (36.7 min) / 5,405.7 s** | **1,802.3 s (30.0 min) / 4,972.5 s** | **2.87× wall / 2.36× CPU** | — |
+
+> **Peak-memory note at `--memory 2G`**: Setting `custom_major_ratio = 500` for budgets `>= 512 MB` in `Exec.tune_gc` worked well on `load 4G` (0.93 GB RSS), but on France `--memory 2G` (where OCaml's major heap reaches `0.3–2.0 GB` in `assemble`/`render-chunks`) it deferred freeing dead off-heap Bigarrays up to `5×` the major heap, raising peak anon to `5.68 GB` in `assemble` and `8.31 GB` (`heap 2.03 GB`) in `render-chunks` (which also added memory pressure in Tier 3). Lowering `custom_major_ratio` to `150–200` (and `custom_minor_max_size` to `512 kB`) for budgeted runs `<= 2G` should reclaim tight 2G RSS while keeping the GC speedup.
+
 ---
 
 ## 13. Roadmap for Further Optimizations
