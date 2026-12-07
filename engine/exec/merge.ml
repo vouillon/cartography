@@ -22,6 +22,18 @@ let compare_rows keys (a : Column.any array) i (b : Column.any array) j =
 
 (* ---- Sources ---- *)
 
+type key_col =
+  | K_i64 of Engine_buffer.int64s
+  | K_i32 of Engine_buffer.int32s
+  | K_other
+
+let extract_key_col (cols : Column.any array) k =
+  let (Column.Any c) = Array.unsafe_get cols k in
+  match (Column.data c, Column.validity c) with
+  | Column.Ints x, None -> K_i64 x
+  | Column.Ints32 x, None -> K_i32 x
+  | _ -> K_other
+
 type source = {
   next : unit -> Column.any array option;  (** The next chunk, or [None] at the end. *)
   mutable cols : Column.any array;
@@ -64,16 +76,129 @@ exception Persistent_dict
 let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : source array)
     (emit : Batch.t -> unit) =
   let k = Array.length sources in
-  Array.iter (fun s -> ignore (refill s : bool)) sources;
+  let is_int_col idx = match types.(idx) with Type.Any Type.Int -> true | _ -> false in
+  let k0_idx, k1_idx, rest_keys =
+    match keys with
+    | k0 :: k1 :: rest when is_int_col k0 && is_int_col k1 -> (k0, k1, rest)
+    | k0 :: rest when is_int_col k0 -> (k0, -1, rest)
+    | _ -> (-1, -1, keys)
+  in
+  let k0_col = Array.make k K_other in
+  let k1_col = Array.make k K_other in
+  let k0_fast = Array.make k false in
+  let k1_fast = Array.make k false in
+  let cur_k0 = Array.make k 0 in
+  let cur_k1 = Array.make k 0 in
+  let refresh_pos i =
+    let s = Array.unsafe_get sources i in
+    let p = s.pos in
+    if p < s.len then begin
+      if Array.unsafe_get k0_fast i then begin
+        let v =
+          match Array.unsafe_get k0_col i with
+          | K_i64 x -> Int64.to_int (A.unsafe_get x p)
+          | K_i32 x -> Int32.to_int (A.unsafe_get x p)
+          | K_other -> 0
+        in
+        Array.unsafe_set cur_k0 i v
+      end;
+      if Array.unsafe_get k1_fast i then begin
+        let v =
+          match Array.unsafe_get k1_col i with
+          | K_i64 x -> Int64.to_int (A.unsafe_get x p)
+          | K_i32 x -> Int32.to_int (A.unsafe_get x p)
+          | K_other -> 0
+        in
+        Array.unsafe_set cur_k1 i v
+      end
+    end
+  in
+  let refill_i i =
+    let s = Array.unsafe_get sources i in
+    let ok = refill s in
+    if ok then begin
+      if k0_idx >= 0 then begin
+        let kc = extract_key_col s.cols k0_idx in
+        Array.unsafe_set k0_col i kc;
+        Array.unsafe_set k0_fast i (kc <> K_other)
+      end;
+      if k1_idx >= 0 then begin
+        let kc = extract_key_col s.cols k1_idx in
+        Array.unsafe_set k1_col i kc;
+        Array.unsafe_set k1_fast i (kc <> K_other)
+      end;
+      refresh_pos i
+    end
+    else begin
+      Array.unsafe_set k0_col i K_other;
+      Array.unsafe_set k1_col i K_other;
+      Array.unsafe_set k0_fast i false;
+      Array.unsafe_set k1_fast i false
+    end;
+    ok
+  in
+  for i = 0 to k - 1 do
+    ignore (refill_i i : bool)
+  done;
   (* [beats a b]: source [a]'s current row comes before source [b]'s. *)
-  let beats a b =
-    let sa = sources.(a) and sb = sources.(b) in
-    match (alive sa, alive sb) with
-    | false, _ -> false
-    | true, false -> true
-    | true, true ->
-        let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
-        c < 0 || (c = 0 && a < b)
+  let beats =
+    if k0_idx >= 0 && k1_idx < 0 && rest_keys = [] then
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else if Array.unsafe_get k0_fast a && Array.unsafe_get k0_fast b then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          ka < kb || (ka = kb && a < b)
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+    else if k0_idx >= 0 && k1_idx >= 0 && rest_keys = [] then
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else if Array.unsafe_get k0_fast a && Array.unsafe_get k0_fast b then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          if ka <> kb then ka < kb
+          else if Array.unsafe_get k1_fast a && Array.unsafe_get k1_fast b then
+            let k1a = Array.unsafe_get cur_k1 a and k1b = Array.unsafe_get cur_k1 b in
+            k1a < k1b || (k1a = k1b && a < b)
+          else
+            let c = compare_column sa.cols.(k1_idx) sa.pos sb.cols.(k1_idx) sb.pos in
+            c < 0 || (c = 0 && a < b)
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+    else if k0_idx >= 0 then
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else if Array.unsafe_get k0_fast a && Array.unsafe_get k0_fast b then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          if ka <> kb then ka < kb
+          else if k1_idx >= 0 && Array.unsafe_get k1_fast a && Array.unsafe_get k1_fast b then
+            let k1a = Array.unsafe_get cur_k1 a and k1b = Array.unsafe_get cur_k1 b in
+            if k1a <> k1b then k1a < k1b
+            else
+              let c = compare_rows rest_keys sa.cols sa.pos sb.cols sb.pos in
+              c < 0 || (c = 0 && a < b)
+          else
+            let tail = if k1_idx >= 0 then k1_idx :: rest_keys else rest_keys in
+            let c = compare_rows tail sa.cols sa.pos sb.cols sb.pos in
+            c < 0 || (c = 0 && a < b)
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+    else
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
   in
   let tree = Array.make (max 1 k) (-1) in
   (* Builds the tree: plays every match bottom-up; returns the winner of a subtree. *)
@@ -95,12 +220,12 @@ let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : sour
   let replay () =
     let w = ref !winner and node = ref ((!winner + k) / 2) in
     while !node >= 1 do
-      let other = tree.(!node) in
+      let other = Array.unsafe_get tree !node in
       if beats other !w then begin
-        tree.(!node) <- !w;
+        Array.unsafe_set tree !node !w;
         w := other
       end;
-      node := !node / 2
+      node := !node lsr 1
     done;
     winner := !w
   in
@@ -167,6 +292,7 @@ let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : sour
       if k > 1 then begin
         let continue = ref true in
         while !continue && s.pos < limit do
+          refresh_pos w;
           replay ();
           if !winner = w then s.pos <- s.pos + 1 else continue := false
         done
@@ -176,7 +302,7 @@ let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : sour
       (* If another source took over, the tree is up to date (and [s] still has a row in
          its chunk). Otherwise the winner moved past its last replay: refill, replay. *)
       if !winner = w then begin
-        if s.pos >= s.len then ignore (refill s : bool);
+        if s.pos >= s.len then ignore (refill_i w : bool) else refresh_pos w;
         if k > 1 then replay ()
       end
     done;

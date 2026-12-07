@@ -166,7 +166,11 @@ let to_int64s (c : int t) =
   | Ints b -> b
   | Ints32 b ->
       let n = c.length in
-      B.init B.int64 n (fun i -> Int64.of_int32 (A.unsafe_get b i))
+      let out = B.create B.int64 n in
+      for i = 0 to n - 1 do
+        A.unsafe_set out i (Int64.of_int32 (A.unsafe_get b i))
+      done;
+      out
 
 let of_floats ?validity b =
   check_validity "of_floats" (B.length b) validity;

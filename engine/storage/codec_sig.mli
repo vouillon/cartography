@@ -20,6 +20,9 @@ module type S = sig
   val min_max : int64s -> pos:int -> len:int -> int64 * int64
   (** Signed minimum and maximum of a non-empty range. *)
 
+  val min_max_i32 : int32s -> pos:int -> len:int -> int32 * int32
+  (** Signed minimum and maximum of a non-empty 32-bit range. *)
+
   val delta_min_max : int64s -> pos:int -> len:int -> int64 * int64
   (** Signed minimum and maximum of the [len - 1] differences [x.{i+1} - x.{i}] (wrapping)
       of a range of at least 2 elements. *)

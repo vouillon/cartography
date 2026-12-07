@@ -62,7 +62,7 @@ let int_bound (e : bool Rexpr.t) =
       | _ -> None)
   | _ -> None
 
-let may_hold (cmp : Expr.cmp) c (mn, mx) =
+let may_hold (cmp : Expr.cmp) (c : int) ((mn : int), (mx : int)) =
   match cmp with
   | Eq -> mn <= c && c <= mx
   | Ne -> not (mn = c && mx = c)
@@ -127,15 +127,14 @@ let distinct (sink : sink) =
           | _ -> starts
         in
         if b.length > 0 then previous := Some b;
-        if Array.length starts > 0 then
-          sink.push
-            {
-              b with
-              selection =
-                Some
-                  (Engine_buffer.init Engine_buffer.int32 (Array.length starts) (fun k ->
-                       Int32.of_int starts.(k)));
-            });
+        if Array.length starts > 0 then begin
+          let n = Array.length starts in
+          let sel = Engine_buffer.create Engine_buffer.int32 n in
+          for k = 0 to n - 1 do
+            Bigarray.Array1.unsafe_set sel k (Int32.of_int (Array.unsafe_get starts k))
+          done;
+          sink.push { b with selection = Some sel }
+        end);
   }
 
 (* ---- Parallel scans ----
@@ -647,11 +646,13 @@ let rec scratch_root (p : Physical.t) =
 
 let default_scratch () = Filename.concat (Filename.get_temp_dir_name ()) "osm-ng-scratch"
 
-(* Column buffers are bigarrays, mostly short-lived. The GC accounts for their memory
-   by speeding up the major collector (a full cycle per [custom_major_ratio]% of the
-   heap allocated in buffers): with the default (44) and a small heap, it marked the
-   heap hundreds of times per query. Raised once, unless OCAMLRUNPARAM sets it. *)
-let gc_tuned = Atomic.make false
+(* Column buffers are bigarrays, mostly short-lived. OCaml 5 accounts for their off-heap
+   bytes via [custom_major_ratio] (a full major cycle per ratio% of the tiny OCaml heap),
+   [custom_minor_ratio] and [custom_minor_max_size] (default 70 kB, below a single batch
+   column). Raising these parameters and the per-domain minor heap size — scaled to the
+   memory budget — eliminates excessive major GC cycles and STW barriers while keeping
+   peak memory tight on small budgets. User [OCAMLRUNPARAM] settings are always respected. *)
+let last_tuned_mem : int option option Atomic.t = Atomic.make None
 
 external set_mmap_threshold : int -> bool = "osmng_set_mmap_threshold"
 external malloc_trim : unit -> bool = "osmng_malloc_trim"
@@ -661,17 +662,32 @@ let set_by_user c =
   | Some p -> List.exists (fun o -> String.length o > 0 && o.[0] = c) (String.split_on_char ',' p)
   | None -> false
 
-(* With a memory budget, dead buffers are collected sooner (ratio 100), and glibc's
-   mmap threshold is scaled to the budget (256 kB .. 2 MB) so hot batch bigarrays
-   recycle inside glibc arenas without per-batch mmap/munmap page faults, while huge
-   sort/index arrays still mmap/munmap directly and [malloc_trim ()] returns unused
-   arena pages to the OS at query boundaries and periodically during spills. *)
 let tune_gc () =
-  if not (Atomic.exchange gc_tuned true) then begin
-    let mem = Settings.memory () in
-    let budget = mem <> None in
-    if not (set_by_user 'M') then
-      Gc.set { (Gc.get ()) with custom_major_ratio = (if budget then 100 else 200) };
+  let mem = Settings.memory () in
+  let already =
+    match Atomic.get last_tuned_mem with
+    | Some prev -> prev = mem
+    | None -> false
+  in
+  if not already then begin
+    Atomic.set last_tuned_mem (Some mem);
+    let minor, maj_r, min_r, min_max =
+      match mem with
+      | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000)
+      | Some m when m < 512 lsl 20 -> (1_048_576, 250, 200, 524_288)
+      | _ -> (1_048_576, 500, 400, 2_097_152)
+    in
+    let cur = Gc.get () in
+    let next =
+      {
+        cur with
+        minor_heap_size = (if set_by_user 's' then cur.minor_heap_size else minor);
+        custom_major_ratio = (if set_by_user 'M' then cur.custom_major_ratio else maj_r);
+        custom_minor_ratio = (if set_by_user 'm' then cur.custom_minor_ratio else min_r);
+        custom_minor_max_size = (if set_by_user 'n' then cur.custom_minor_max_size else min_max);
+      }
+    in
+    if next <> cur then Gc.set next;
     match mem with
     | Some m when Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None ->
         let thresh = min (2 lsl 20) (max (256 lsl 10) (m / 512)) in

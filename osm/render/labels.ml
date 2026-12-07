@@ -691,12 +691,12 @@ let cut px py n =
       let (ex, ey), next = if k = n then ((px.(m - 1), py.(m - 1)), m) else point (total *. float k /. float n) in
       let xs = ref [ fst !start ] and ys = ref [ snd !start ] in
       for v = !from to next - 1 do
-        if v < m && (px.(v), py.(v)) <> (List.hd !xs, List.hd !ys) && v < next then begin
+        if v < m && (px.(v) <> List.hd !xs || py.(v) <> List.hd !ys) && v < next then begin
           xs := px.(v) :: !xs;
           ys := py.(v) :: !ys
         end
       done;
-      if (ex, ey) <> (List.hd !xs, List.hd !ys) then begin
+      if ex <> List.hd !xs || ey <> List.hd !ys then begin
         xs := ex :: !xs;
         ys := ey :: !ys
       end;

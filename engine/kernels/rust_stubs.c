@@ -19,6 +19,8 @@ extern void osmk_radix_sort(uint64_t *keys, uint32_t *idx, uint64_t *tmp_keys,
                             uint32_t *tmp_idx, uintptr_t len, uintptr_t bits);
 extern void osmk_min_max_i64(const int64_t *ptr, uintptr_t len, int64_t *out_min,
                              int64_t *out_max);
+extern void osmk_min_max_i32(const int32_t *ptr, uintptr_t len, int32_t *out_min,
+                             int32_t *out_max);
 extern void osmk_delta_min_max_i64(const int64_t *ptr, uintptr_t len, int64_t *out_min,
                                    int64_t *out_max);
 extern void osmk_pack_i64(const int64_t *src, uintptr_t len, int64_t base,
@@ -112,6 +114,21 @@ value caml_osmk_min_max_int64(value ba, value pos, value len)
                    &mn, &mx);
   vmin = caml_copy_int64(mn);
   vmax = caml_copy_int64(mx);
+  res = caml_alloc_tuple(2);
+  Store_field(res, 0, vmin);
+  Store_field(res, 1, vmax);
+  CAMLreturn(res);
+}
+
+value caml_osmk_min_max_int32(value ba, value pos, value len)
+{
+  CAMLparam1(ba);
+  CAMLlocal3(res, vmin, vmax);
+  int32_t mn = 0, mx = 0;
+  osmk_min_max_i32((const int32_t *)Caml_ba_data_val(ba) + Long_val(pos), Long_val(len),
+                   &mn, &mx);
+  vmin = caml_copy_int32(mn);
+  vmax = caml_copy_int32(mx);
   res = caml_alloc_tuple(2);
   Store_field(res, 0, vmin);
   Store_field(res, 1, vmax);

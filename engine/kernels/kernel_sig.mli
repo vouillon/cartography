@@ -28,6 +28,7 @@ module type S = sig
       [tmp_idx], of at least [len] elements, are scratch space. *)
 
   val min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
+  val min_max_int32 : Engine_buffer.int32s -> pos:int -> len:int -> int32 * int32
   val delta_min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
 
   val pack_int64 :

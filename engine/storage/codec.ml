@@ -10,6 +10,7 @@ let bit_width v =
   go v 0
 
 let min_max = K.min_max_int64
+let min_max_i32 = K.min_max_int32
 let delta_min_max = K.delta_min_max_int64
 let pack = K.pack_int64
 let pack_deltas = K.pack_deltas_int64

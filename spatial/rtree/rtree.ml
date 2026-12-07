@@ -615,7 +615,11 @@ let list_row (c : Col.any) i =
         Some (Col.to_int64s values, first, len)
 
 let int32s ((b : Engine_buffer.int64s), first, len) =
-  Engine_buffer.init Engine_buffer.int32 len (fun k -> Int64.to_int32 (A.get b (first + k)))
+  let out = Engine_buffer.create Engine_buffer.int32 len in
+  for k = 0 to len - 1 do
+    A.unsafe_set out k (Int64.to_int32 (A.unsafe_get b (first + k)))
+  done;
+  out
 
 let int_array ((b : Engine_buffer.int64s), first, len) = Array.init len (fun k -> Int64.to_int (A.get b (first + k)))
 

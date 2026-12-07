@@ -91,6 +91,17 @@ let min_max_int64 (x : Engine_buffer.int64s) ~pos ~len =
   done;
   (!mn, !mx)
 
+let min_max_int32 (x : Engine_buffer.int32s) ~pos ~len =
+  Engine_buffer.check_range x ~pos ~len;
+  if len = 0 then invalid_arg "min_max_int32: empty range";
+  let mn = ref (A.unsafe_get x pos) and mx = ref (A.unsafe_get x pos) in
+  for i = pos + 1 to pos + len - 1 do
+    let v = A.unsafe_get x i in
+    if Int32.compare v !mn < 0 then mn := v;
+    if Int32.compare v !mx > 0 then mx := v
+  done;
+  (!mn, !mx)
+
 let delta_min_max_int64 (x : Engine_buffer.int64s) ~pos ~len =
   Engine_buffer.check_range x ~pos ~len;
   if len < 2 then invalid_arg "delta_min_max_int64: fewer than 2 elements";

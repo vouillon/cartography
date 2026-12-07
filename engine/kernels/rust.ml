@@ -45,6 +45,9 @@ let packed_words ~len ~width = ((len * width) + 63) / 64
 external min_max_int64_unsafe : Engine_buffer.int64s -> int -> int -> int64 * int64
   = "caml_osmk_min_max_int64"
 
+external min_max_int32_unsafe : Engine_buffer.int32s -> int -> int -> int32 * int32
+  = "caml_osmk_min_max_int32"
+
 external delta_min_max_int64_unsafe : Engine_buffer.int64s -> int -> int -> int64 * int64
   = "caml_osmk_delta_min_max_int64"
 
@@ -162,6 +165,11 @@ let min_max_int64 x ~pos ~len =
   Engine_buffer.check_range x ~pos ~len;
   if len = 0 then invalid_arg "min_max_int64: empty range";
   min_max_int64_unsafe x pos len
+
+let min_max_int32 x ~pos ~len =
+  Engine_buffer.check_range x ~pos ~len;
+  if len = 0 then invalid_arg "min_max_int32: empty range";
+  min_max_int32_unsafe x pos len
 
 let delta_min_max_int64 x ~pos ~len =
   Engine_buffer.check_range x ~pos ~len;

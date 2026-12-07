@@ -52,9 +52,13 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
           in
           let outs = Array.map (fun (Builder.Any bld) -> Column.Any (Builder.finish bld)) !builders in
           let ord =
-            if ordinal then
-              [| Column.Any (Column.of_ints (Engine_buffer.init Engine_buffer.int64 c
-                   (fun i -> Int64.of_int (Array.unsafe_get ordinals i)))) |]
+            if ordinal then begin
+              let b_ord = Engine_buffer.create Engine_buffer.int64 c in
+              for i = 0 to c - 1 do
+                Bigarray.Array1.unsafe_set b_ord i (Int64.of_int (Array.unsafe_get ordinals i))
+              done;
+              [| Column.Any (Column.of_ints b_ord) |]
+            end
             else [||]
           in
           sink.push { length = c; columns = Array.concat [ pass; outs; ord ]; selection = None };

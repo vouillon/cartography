@@ -279,7 +279,10 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
   | Column.Ints32 x ->
       if fast then encode_ints32_fast w x ~pos:0 ~len:rows
       else
-        let x64 = B.init B.int64 rows (fun i -> Int64.of_int32 (A.unsafe_get x i)) in
+        let x64 = B.create B.int64 rows in
+        for i = 0 to rows - 1 do
+          A.unsafe_set x64 i (Int64.of_int32 (A.unsafe_get x i))
+        done;
         encode_ints ~fast:false w x64 ~pos:0 ~len:rows
   | Column.Floats x ->
       let dst = Words.reserve w rows in
@@ -291,12 +294,16 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> unit =
   | Column.Strings { codes; _ } ->
       if fast then encode_plain32 w codes ~pos:0 ~len:rows
       else
-        let x = B.init B.int64 rows (fun i -> Int64.of_int32 (A.unsafe_get codes i)) in
+        let x = B.create B.int64 rows in
+        for i = 0 to rows - 1 do
+          A.unsafe_set x i (Int64.of_int32 (A.unsafe_get codes i))
+        done;
         encode_ints ~fast:false w x ~pos:0 ~len:rows
   | Column.Lists { offsets; values } ->
-      let lengths =
-        B.init B.int64 rows (fun i -> Int64.sub (A.unsafe_get offsets (i + 1)) (A.unsafe_get offsets i))
-      in
+      let lengths = B.create B.int64 rows in
+      for i = 0 to rows - 1 do
+        A.unsafe_set lengths i (Int64.sub (A.unsafe_get offsets (i + 1)) (A.unsafe_get offsets i))
+      done;
       encode_ints ~fast w lengths ~pos:0 ~len:rows;
       let first = Int64.to_int (A.get offsets 0) in
       let last = Int64.to_int (A.get offsets rows) in
@@ -308,27 +315,93 @@ let encode ?(fast = false) w c = encode_col ~fast w c
 
 let zone (type a) (c : a Column.t) =
   let n = Column.length c in
-  let fold (get : int -> int64) cmp =
-    let r = ref None in
-    for i = 0 to n - 1 do
-      if not (Column.is_null c i) then
-        let v = get i in
-        match !r with
-        | None -> r := Some (v, v)
-        | Some (mn, mx) ->
-            r := Some ((if cmp v mn < 0 then v else mn), if cmp v mx > 0 then v else mx)
-    done;
-    !r
-  in
-  match Column.data c with
-  | Column.Ints x -> fold (A.get x) Int64.compare
-  | Column.Ints32 x -> fold (fun i -> Int64.of_int32 (A.get x i)) Int64.compare
-  | Column.Bools x -> fold (fun i -> if A.get x i <> 0 then 1L else 0L) Int64.compare
-  | Column.Floats x ->
-      fold
-        (fun i -> Int64.bits_of_float (A.get x i))
-        (fun a b -> Float.compare (Int64.float_of_bits a) (Int64.float_of_bits b))
-  | Column.Strings _ | Column.Lists _ -> None
+  if n = 0 then None
+  else
+    match (Column.data c, Column.validity c) with
+    | Column.Ints x, None -> Some (C.min_max x ~pos:0 ~len:n)
+    | Column.Ints x, Some v ->
+        let i = ref 0 in
+        while !i < n && A.unsafe_get v !i = 0 do
+          incr i
+        done;
+        if !i = n then None
+        else begin
+          let first = A.unsafe_get x !i in
+          let mn = ref first and mx = ref first in
+          for j = !i + 1 to n - 1 do
+            if A.unsafe_get v j <> 0 then begin
+              let u = A.unsafe_get x j in
+              if Int64.compare u !mn < 0 then mn := u;
+              if Int64.compare u !mx > 0 then mx := u
+            end
+          done;
+          Some (!mn, !mx)
+        end
+    | Column.Ints32 x, None ->
+        let mn, mx = C.min_max_i32 x ~pos:0 ~len:n in
+        Some (Int64.of_int32 mn, Int64.of_int32 mx)
+    | Column.Ints32 x, Some v ->
+        let i = ref 0 in
+        while !i < n && A.unsafe_get v !i = 0 do
+          incr i
+        done;
+        if !i = n then None
+        else begin
+          let first = Int32.to_int (A.unsafe_get x !i) in
+          let mn = ref first and mx = ref first in
+          for j = !i + 1 to n - 1 do
+            if A.unsafe_get v j <> 0 then begin
+              let u = Int32.to_int (A.unsafe_get x j) in
+              if u < !mn then mn := u;
+              if u > !mx then mx := u
+            end
+          done;
+          Some (Int64.of_int !mn, Int64.of_int !mx)
+        end
+    | Column.Bools x, None ->
+        let has0 = ref false and has1 = ref false and i = ref 0 in
+        while !i < n && not (!has0 && !has1) do
+          if A.unsafe_get x !i = 0 then has0 := true else has1 := true;
+          incr i
+        done;
+        Some ((if !has0 then 0L else 1L), if !has1 then 1L else 0L)
+    | Column.Bools x, Some v ->
+        let has0 = ref false and has1 = ref false and i = ref 0 in
+        while !i < n && not (!has0 && !has1) do
+          if A.unsafe_get v !i <> 0 then
+            if A.unsafe_get x !i = 0 then has0 := true else has1 := true;
+          incr i
+        done;
+        if (not !has0) && not !has1 then None
+        else Some ((if !has0 then 0L else 1L), if !has1 then 1L else 0L)
+    | Column.Floats x, None ->
+        let first = A.unsafe_get x 0 in
+        let mn = ref first and mx = ref first in
+        for i = 1 to n - 1 do
+          let u = A.unsafe_get x i in
+          if Float.compare u !mn < 0 then mn := u;
+          if Float.compare u !mx > 0 then mx := u
+        done;
+        Some (Int64.bits_of_float !mn, Int64.bits_of_float !mx)
+    | Column.Floats x, Some v ->
+        let i = ref 0 in
+        while !i < n && A.unsafe_get v !i = 0 do
+          incr i
+        done;
+        if !i = n then None
+        else begin
+          let first = A.unsafe_get x !i in
+          let mn = ref first and mx = ref first in
+          for j = !i + 1 to n - 1 do
+            if A.unsafe_get v j <> 0 then begin
+              let u = A.unsafe_get x j in
+              if Float.compare u !mn < 0 then mn := u;
+              if Float.compare u !mx > 0 then mx := u
+            end
+          done;
+          Some (Int64.bits_of_float !mn, Int64.bits_of_float !mx)
+        end
+    | (Column.Strings _ | Column.Lists _), _ -> None
 
 (* ---- Decoding ---- *)
 
@@ -523,10 +596,11 @@ let rec decode_page : type a. ?zone:int64 * int64 -> a Type.t -> Dict.t -> curso
       decode_ints_col ~want_i32 ~try_narrow:(zone = None) ?validity cur rows
   | Type.Float ->
       let p = take cur rows "floats" in
-      let out =
-        B.init B.float64 rows (fun i ->
-            Int64.float_of_bits (A.unsafe_get cur.words (p + i)))
-      in
+      let out = B.create B.float64 rows in
+      let w = cur.words in
+      for i = 0 to rows - 1 do
+        A.unsafe_set out i (Int64.float_of_bits (A.unsafe_get w (p + i)))
+      done;
       Column.of_floats ?validity out
   | Type.Bool -> Column.of_bools ?validity (decode_bits cur rows "booleans")
   | Type.String ->
@@ -555,21 +629,26 @@ let rec decode_page : type a. ?zone:int64 * int64 -> a Type.t -> Dict.t -> curso
         else begin
           let x = decode_ints cur rows in
           let size64 = Int64.of_int size in
-          match validity with
+          let out = B.create B.int32 rows in
+          (match validity with
           | None ->
-              B.init B.int32 rows (fun i ->
+              for i = 0 to rows - 1 do
+                let c = A.unsafe_get x i in
+                if Int64.compare c 0L < 0 || Int64.compare c size64 >= 0 then
+                  fail "string code %Ld out of the dictionary (%d strings)" c size;
+                A.unsafe_set out i (Int64.to_int32 c)
+              done
+          | Some v ->
+              for i = 0 to rows - 1 do
+                if A.unsafe_get v i = 0 then A.unsafe_set out i 0l
+                else begin
                   let c = A.unsafe_get x i in
                   if Int64.compare c 0L < 0 || Int64.compare c size64 >= 0 then
-                    fail "string code %Ld out of the dictionary (%d strings)" c size
-                  else Int64.to_int32 c)
-          | Some v ->
-              B.init B.int32 rows (fun i ->
-                  if A.unsafe_get v i = 0 then 0l
-                  else
-                    let c = A.unsafe_get x i in
-                    if Int64.compare c 0L < 0 || Int64.compare c size64 >= 0 then
-                      fail "string code %Ld out of the dictionary (%d strings)" c size
-                    else Int64.to_int32 c)
+                    fail "string code %Ld out of the dictionary (%d strings)" c size;
+                  A.unsafe_set out i (Int64.to_int32 c)
+                end
+              done);
+          out
         end
       in
       Column.of_codes_unchecked ?validity dict codes

@@ -8,7 +8,9 @@ exception Storage_error = Engine_storage.Storage_error.Error
 module Config = struct
   module S = Engine_exec.Settings
 
-  let set_memory_budget = S.set_memory
+  let set_memory_budget m =
+    S.set_memory m;
+    Engine_exec.Exec.tune_gc ()
   let memory_budget = S.memory
   let set_domains = S.set_domains
   let domains = S.domains
@@ -260,9 +262,14 @@ module Column = struct
     done;
     let indices =
       if identity then indices
-      else
-        B.init B.int32 len (fun i ->
-            Int32.of_int codes.(Int32.to_int (Bigarray.Array1.unsafe_get indices i)))
+      else begin
+        let out = B.create B.int32 len in
+        for i = 0 to len - 1 do
+          Bigarray.Array1.unsafe_set out i
+            (Int32.of_int (Array.unsafe_get codes (Int32.to_int (Bigarray.Array1.unsafe_get indices i))))
+        done;
+        out
+      end
     in
     C.of_codes_unchecked ?validity dict indices
 

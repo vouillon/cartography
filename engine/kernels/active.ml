@@ -26,6 +26,11 @@ let min_max_int64 x ~pos ~len =
   | Ocaml -> Reference.min_max_int64 x ~pos ~len
   | Rust -> Rust.min_max_int64 x ~pos ~len
 
+let min_max_int32 x ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.min_max_int32 x ~pos ~len
+  | Rust -> Rust.min_max_int32 x ~pos ~len
+
 let delta_min_max_int64 x ~pos ~len =
   match !impl with
   | Ocaml -> Reference.delta_min_max_int64 x ~pos ~len

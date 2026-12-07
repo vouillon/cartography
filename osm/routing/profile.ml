@@ -3,37 +3,55 @@ type direction = Forward | Backward
 type speeds = { forward : int option; backward : int option }
 type t = { name : string; way : tags -> speeds; blocks : tags -> bool }
 
-let find tags k =
-  List.fold_left
-    (fun acc (k', v) ->
-      if k' <> k then acc
-      else match acc with Some v' when v' <= v -> acc | _ -> Some v)
-    None tags
+let find (tags : tags) (k : string) =
+  let rec go acc = function
+    | [] -> acc
+    | (k', v) :: rest ->
+        if not (String.equal k' k) then go acc rest
+        else
+          let acc =
+            match acc with
+            | Some v' when String.compare v' v <= 0 -> acc
+            | _ -> Some v
+          in
+          go acc rest
+  in
+  go None tags
 
 let closed = { forward = None; backward = None }
-let denied = [ "no"; "private"; "agricultural"; "forestry"; "emergency"; "psv"; "military"; "delivery" ]
-let allowed = [ "yes"; "permissive"; "designated"; "destination"; "customers"; "official"; "permit" ]
+
+let is_denied = function
+  | "no" | "private" | "agricultural" | "forestry" | "emergency" | "psv" | "military" | "delivery" ->
+      true
+  | _ -> false
+
+let is_allowed = function
+  | "yes" | "permissive" | "designated" | "destination" | "customers" | "official" | "permit" ->
+      true
+  | _ -> false
 
 (* [Some true] allowed, [Some false] denied, [None] undecided. *)
 let decision keys tags =
-  List.find_map
-    (fun k ->
-      match find tags k with
-      | Some v when List.mem v denied -> Some false
-      | Some v when List.mem v allowed -> Some true
-      | _ -> None)
-    keys
+  let rec go = function
+    | [] -> None
+    | k :: ks -> (
+        match find tags k with
+        | Some v when is_denied v -> Some false
+        | Some v when is_allowed v -> Some true
+        | _ -> go ks)
+  in
+  go keys
 
 (* ---- maxspeed ---- *)
 
-let digits s = s <> "" && String.for_all (function '0' .. '9' -> true | _ -> false) s
+let digits s = String.length s > 0 && String.for_all (function '0' .. '9' -> true | _ -> false) s
 
 let parse_maxspeed s =
   let in_range n = if n >= 1 && n <= 300 then Some n else None in
   let number s = if digits s && String.length s <= 9 then Some (int_of_string s) else None in
   let with_unit unit =
     let n = String.length s and u = String.length unit in
-    if n > u && String.sub s (n - u) u = unit then
+    if n > u && String.equal (String.sub s (n - u) u) unit then
       let s = String.sub s 0 (n - u) in
       let s =
         if String.length s > 0 && s.[String.length s - 1] = ' ' then
@@ -74,31 +92,48 @@ let vehicle_direction tags cls s =
   match oneway_rule (find tags "oneway") s with
   | Some d -> d
   | None ->
-      if
-        List.mem (find tags "junction") [ Some "roundabout"; Some "circular" ]
-        || List.mem cls [ "motorway"; "motorway_link" ]
-      then fwd s
+      let is_roundabout =
+        match find tags "junction" with
+        | Some ("roundabout" | "circular") -> true
+        | _ -> false
+      in
+      if is_roundabout || String.equal cls "motorway" || String.equal cls "motorway_link" then
+        fwd s
       else both s
+
+let mem_str (x : string) xs = List.exists (String.equal x) xs
+
+let assoc_str (x : string) xs =
+  let rec go = function
+    | [] -> None
+    | (k, v) :: rest -> if String.equal k x then Some v else go rest
+  in
+  go xs
 
 let profile ~name ~speeds ~access_keys ~speed ~direction ~blocked =
   let way tags =
     let cls =
-      if find tags "route" = Some "ferry" then Some "ferry" else find tags "highway"
+      match find tags "route" with
+      | Some "ferry" -> Some "ferry"
+      | _ -> find tags "highway"
     in
     match cls with
-    | _ when find tags "area" = Some "yes" -> closed
     | None -> closed
     | Some cls -> (
-        match List.assoc_opt cls speeds with
-        | None -> closed
-        | Some class_speed ->
-            if decision access_keys tags = Some false then closed
-            else
-              let maxspeed =
-                if cls = "ferry" then None
-                else Option.bind (find tags "maxspeed") parse_maxspeed
-              in
-              direction tags cls (speed class_speed maxspeed))
+        match find tags "area" with
+        | Some "yes" -> closed
+        | _ -> (
+            match assoc_str cls speeds with
+            | None -> closed
+            | Some class_speed -> (
+                match decision access_keys tags with
+                | Some false -> closed
+                | _ ->
+                    let maxspeed =
+                      if String.equal cls "ferry" then None
+                      else Option.bind (find tags "maxspeed") parse_maxspeed
+                    in
+                    direction tags cls (speed class_speed maxspeed))))
   in
   let blocks tags =
     match find tags "barrier" with
@@ -106,7 +141,7 @@ let profile ~name ~speeds ~access_keys ~speed ~direction ~blocked =
     | Some b -> (
         match decision access_keys tags with
         | Some ok -> not ok
-        | None -> List.mem b blocked)
+        | None -> mem_str b blocked)
   in
   { name; way; blocks }
 
@@ -130,7 +165,6 @@ let car =
       ]
 
 let bicycle =
-  let opposite = [ "opposite"; "opposite_lane"; "opposite_track" ] in
   profile ~name:"bicycle"
     ~speeds:
       [
@@ -149,7 +183,9 @@ let bicycle =
           if
             List.exists
               (fun k ->
-                match find tags k with Some v -> List.mem v opposite | None -> false)
+                match find tags k with
+                | Some ("opposite" | "opposite_lane" | "opposite_track") -> true
+                | _ -> false)
               [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
           then both s
           else vehicle_direction tags cls s)
@@ -182,7 +218,7 @@ let routable tags =
   List.exists
     (fun p ->
       let s = p.way tags in
-      s.forward <> None || s.backward <> None)
+      Option.is_some s.forward || Option.is_some s.backward)
     all
 
 let time_ds ~length_dm ~speed_kmh = ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)

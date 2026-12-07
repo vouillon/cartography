@@ -26,8 +26,9 @@ let select b = function
   | [] -> None
   | rows ->
       let a = Array.of_list rows in
-      let s =
-        Engine_buffer.init Engine_buffer.int32 (Array.length a) (fun k ->
-            Int32.of_int a.(k))
-      in
+      let n = Array.length a in
+      let s = Engine_buffer.create Engine_buffer.int32 n in
+      for k = 0 to n - 1 do
+        A.unsafe_set s k (Int32.of_int (Array.unsafe_get a k))
+      done;
       Some { b with selection = Some s }

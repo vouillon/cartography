@@ -86,8 +86,10 @@ let of_buffers ~data ~ends =
 let size d = d.base + d.tail_size
 let base_size d = d.base
 
-let start_in ends i = if i = 0 then 0 else Int64.to_int (A.unsafe_get ends (i - 1))
-let stop_in ends i = Int64.to_int (A.unsafe_get ends i)
+let start_in (ends : Engine_buffer.int64s) i =
+  if i = 0 then 0 else Int64.to_int (A.unsafe_get ends (i - 1))
+
+let stop_in (ends : Engine_buffer.int64s) i = Int64.to_int (A.unsafe_get ends i)
 
 let byte_length d code =
   if code < 0 || code >= size d then invalid_arg "Dict.byte_length";
@@ -122,7 +124,7 @@ let blit_bytes d code dst dst_pos =
       let s = Array.unsafe_get d.small_tail j in
       Bytes.blit_string s 0 dst dst_pos (String.length s)
 
-let get_offheap d code buf s len =
+let get_offheap d code (buf : chars) s len =
   if Array.length d.cache = 0 then d.cache <- Array.make cache_size no_entry;
   let slot = code land (cache_size - 1) in
   match Array.unsafe_get d.cache slot with
@@ -234,19 +236,19 @@ let capacity_for n =
   !c
 
 (* The slot of [s] (hash [h]): where its code is, or the empty slot where it goes. *)
-let probe d slots h s =
+let probe d (slots : Engine_buffer.int32s) h s =
   let mask = A.dim slots - 1 in
   let rec go i =
     let c = A.unsafe_get slots i in
-    if c = empty_slot || equal_code d (Int32.to_int c) s then i else go ((i + 1) land mask)
+    if Int32.equal c empty_slot || equal_code d (Int32.to_int c) s then i else go ((i + 1) land mask)
   in
   go (h land mask)
 
 (* Puts [code] in a free slot (it is not in the index). *)
-let insert_new slots h code =
+let insert_new (slots : Engine_buffer.int32s) h code =
   let mask = A.dim slots - 1 in
   let rec go i =
-    if A.unsafe_get slots i = empty_slot then A.unsafe_set slots i (Int32.of_int code)
+    if Int32.equal (A.unsafe_get slots i) empty_slot then A.unsafe_set slots i (Int32.of_int code)
     else go ((i + 1) land mask)
   in
   go (h land mask)
@@ -402,7 +404,8 @@ let add d s =
   Mutex.protect d.lock @@ fun () ->
   add_unlocked d (index d) s
 
-let remap_codes ~dst ~src ~src_codes ~pos ~dst_codes ~dpos ~len ?validity () =
+let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
+    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
   if len > 0 then
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in

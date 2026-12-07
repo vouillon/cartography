@@ -181,6 +181,20 @@ let min_max_int64_test =
       let b = of_array B.int64 a in
       Rust.min_max_int64 b ~pos ~len = Ref.min_max_int64 b ~pos ~len)
 
+let min_max_int32_test =
+  let gen =
+    let open QCheck.Gen in
+    let* a = array_size (oneof_weighted [ (1, return 1); (4, int_range 2 150); (2, int_range 151 2000) ]) int32 in
+    let n = Array.length a in
+    let* pos = int_range 0 (n - 1) in
+    let+ len = int_range 1 (n - pos) in
+    (a, pos, len)
+  in
+  QCheck.Test.make ~name:"min_max_int32: rust = reference" ~count:500 (QCheck.make gen)
+    (fun (a, pos, len) ->
+      let b = of_array B.int32 a in
+      Rust.min_max_int32 b ~pos ~len = Ref.min_max_int32 b ~pos ~len)
+
 let delta_min_max_int64_test =
   let gen =
     let open QCheck.Gen in
@@ -331,6 +345,7 @@ let () =
     ; radix_sort
     ; reference_radix
     ; min_max_int64_test
+    ; min_max_int32_test
     ; delta_min_max_int64_test
     ; pack_unpack_test
     ; pack_deltas_test

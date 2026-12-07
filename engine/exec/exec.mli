@@ -28,6 +28,10 @@ type sink = Sink.t = { push : Batch.t -> unit; finish : unit -> unit }
 val default_batch_size : int
 (** 4096. *)
 
+val tune_gc : unit -> unit
+(** Tunes OCaml's GC custom-block parameters and glibc's mmap threshold for the current
+    memory budget ({!Settings.memory}), respecting any user [OCAMLRUNPARAM] overrides. *)
+
 val run : ?batch_size:int -> Physical.t -> sink -> unit
 
 val collect : ?batch_size:int -> Physical.t -> Column.any array

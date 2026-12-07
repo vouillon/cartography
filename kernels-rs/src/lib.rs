@@ -127,6 +127,27 @@ pub unsafe extern "C" fn osmk_min_max_i64(
     }
 }
 
+/// Signed minimum and maximum of `len` (>= 1) int32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_min_max_i32(
+    ptr: *const i32,
+    len: usize,
+    out_min: *mut i32,
+    out_max: *mut i32,
+) {
+    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut mn = src[0];
+    let mut mx = src[0];
+    for &v in &src[1..] {
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    unsafe {
+        *out_min = mn;
+        *out_max = mx;
+    }
+}
+
 /// Signed minimum and maximum of the `len - 1` wrapping differences `x[i+1] - x[i]` (`len >= 2`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_delta_min_max_i64(

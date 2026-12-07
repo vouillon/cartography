@@ -141,7 +141,11 @@ let tags dict (strings : string array) ids (t : Block.tags) =
     done
   done;
   let permute (b : B.int32s) =
-    B.init B.int32 total (fun k -> A.unsafe_get b (Array.unsafe_get order k))
+    let out = B.create B.int32 total in
+    for k = 0 to total - 1 do
+      A.unsafe_set out k (A.unsafe_get b (Array.unsafe_get order k))
+    done;
+    out
   in
   ( Column.ints owner,
     Column.strings dict (permute t.keys),
@@ -201,7 +205,10 @@ let prepare_block (b : Block.t) =
     if Block.relation_count b > 0 then
       let rel, seq = owners r.ids r.member_offsets in
       let m = A.dim rel in
-      let types = B.init B.int32 m (fun k -> Int32.of_int (A.unsafe_get r.member_types k)) in
+      let types = B.create B.int32 m in
+      for k = 0 to m - 1 do
+        A.unsafe_set types k (Int32.of_int (A.unsafe_get r.member_types k))
+      done;
       let owner, keys, values = tags dict strings r.ids r.tags in
       Some
         ( [ Table.of_column Relations.id (Column.ints r.ids) ],
@@ -397,6 +404,7 @@ let load_unsorted ?domains db file =
       stats_of header blocks w)
 
 let load ?domains db file =
+  Config.set_memory_budget (Config.memory_budget ());
   let w = create_writers db in
   match read_blocks ?domains ~check:true file w with
   | header, blocks ->
