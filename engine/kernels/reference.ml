@@ -1874,3 +1874,113 @@ let window_lead_i32 ~(starts : Engine_buffer.uint8s) ~(src : Engine_buffer.int32
   for i = 0 to len - 2 do
     A.unsafe_set dst i (if A.unsafe_get starts (i + 1) <> 0 then 0l else A.unsafe_get src (i + 1))
   done
+
+let frame_blocks_fit_i32 (words : Engine_buffer.int64s) ~pos ~stop ~count =
+  if pos < 0 || stop < pos || stop > Engine_buffer.length words || count < 0 then
+    invalid_arg "frame_blocks_fit_i32: range";
+  let min32 = Int64.of_int32 Int32.min_int and max32 = Int64.of_int32 Int32.max_int in
+  let rec go p off =
+    if p >= count then 1
+    else if stop - off < 2 then -1
+    else
+      let m = min 128 (count - p) in
+      let base = A.unsafe_get words off and w64 = A.unsafe_get words (off + 1) in
+      if Int64.compare w64 0L < 0 || Int64.compare w64 64L > 0 then -1
+      else
+        let w = Int64.to_int w64 in
+        let off = off + 2 in
+        let nw = packed_words ~len:m ~width:w in
+        if stop - off < nw then -1
+        else if
+          w <= 32
+          && Int64.compare base min32 >= 0
+          && Int64.compare base max32 <= 0
+          && Int64.compare (Int64.sub max32 base)
+               (if w = 32 then 0xFFFF_FFFFL else Int64.pred (Int64.shift_left 1L w))
+             >= 0
+        then go (p + m) (off + nw)
+        else 0
+  in
+  go 0 pos
+
+let rle_expand_i64 ~(values : Engine_buffer.int64s) ~(lengths : Engine_buffer.int64s) ~r
+    ~(out : Engine_buffer.int64s) ~dst ~n =
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  Engine_buffer.check_range out ~pos:dst ~len:n;
+  let rec go k p =
+    if k >= r then if p = n then -1 else -(p + 2)
+    else
+      let l = A.unsafe_get lengths k in
+      if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (n - p)) > 0 then k
+      else
+        let li = Int64.to_int l and v = A.unsafe_get values k in
+        for i = 0 to li - 1 do
+          A.unsafe_set out (dst + p + i) v
+        done;
+        go (k + 1) (p + li)
+  in
+  go 0 0
+
+let rle_expand_i32 ~(values : Engine_buffer.int64s) ~(lengths : Engine_buffer.int64s) ~r
+    ~(out : Engine_buffer.int32s) ~dst ~n =
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  Engine_buffer.check_range out ~pos:dst ~len:n;
+  let rec go k p =
+    if k >= r then if p = n then -1 else -(p + 2)
+    else
+      let l = A.unsafe_get lengths k in
+      if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (n - p)) > 0 then k
+      else
+        let li = Int64.to_int l and v = Int64.to_int32 (A.unsafe_get values k) in
+        for i = 0 to li - 1 do
+          A.unsafe_set out (dst + p + i) v
+        done;
+        go (k + 1) (p + li)
+  in
+  go 0 0
+
+let slice_i32_to_int_array (src : Engine_buffer.int32s) ~pos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  if len = 0 then [||]
+  else
+    let out = Array.make len 0 in
+    for k = 0 to len - 1 do
+      Array.unsafe_set out k (Int32.to_int (A.unsafe_get src (pos + k)))
+    done;
+    out
+
+let slice_i64_to_int_array (src : Engine_buffer.int64s) ~pos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  if len = 0 then [||]
+  else
+    let out = Array.make len 0 in
+    for k = 0 to len - 1 do
+      Array.unsafe_set out k (Int64.to_int (A.unsafe_get src (pos + k)))
+    done;
+    out
+
+let try_copy_int_array_to_i32 (arr : int array) ~pos ~(dst : Engine_buffer.int32s) ~dpos ~len =
+  if pos < 0 || len < 0 || pos + len > Array.length arr then
+    invalid_arg "try_copy_int_array_to_i32: arr range";
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  let rec go k =
+    if k >= len then len
+    else
+      let v = Array.unsafe_get arr (pos + k) in
+      if v >= -0x8000_0000 && v <= 0x7fff_ffff then begin
+        A.unsafe_set dst (dpos + k) (Int32.of_int v);
+        go (k + 1)
+      end
+      else k
+  in
+  go 0
+
+let copy_int_array_to_i64 (arr : int array) ~pos ~(dst : Engine_buffer.int64s) ~dpos ~len =
+  if pos < 0 || len < 0 || pos + len > Array.length arr then
+    invalid_arg "copy_int_array_to_i64: arr range";
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  for k = 0 to len - 1 do
+    A.unsafe_set dst (dpos + k) (Int64.of_int (Array.unsafe_get arr (pos + k)))
+  done

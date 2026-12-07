@@ -133,17 +133,9 @@ let get_int_array (c : int list t) i =
   let len = hi - lo in
   if len = 0 then [||]
   else
-    let out = Array.make len 0 in
-    (match values.data with
-    | Ints b ->
-        for k = 0 to len - 1 do
-          Array.unsafe_set out k (Int64.to_int (A.unsafe_get b (lo + k)))
-        done
-    | Ints32 b ->
-        for k = 0 to len - 1 do
-          Array.unsafe_set out k (Int32.to_int (A.unsafe_get b (lo + k)))
-        done);
-    out
+    match values.data with
+    | Ints b -> K.slice_i64_to_int_array b ~pos:lo ~len
+    | Ints32 b -> K.slice_i32_to_int_array b ~pos:lo ~len
 
 let list_length (c : 'a list t) i =
   let (Lists { offsets; _ }) = c.data in
@@ -412,26 +404,40 @@ module Builder = struct
           A.set offsets 0 0L;
           Lists { offsets; values = create_gen ~nullable:false ?dict elt }
     in
-    let validity = if nullable then B.create B.uint8 capacity else empty_validity in
-    { ty; store; length = 0; validity; has_null = false; nullable }
+    { ty; store; length = 0; validity = empty_validity; has_null = false; nullable }
 
   let create ?capacity ?dict ty = create_gen ~nullable:true ?capacity ?dict ty
 
   let ty b = b.ty
   let length b = b.length
 
-  (* Makes room for one more row and records its validity. *)
-  let reserve b ~valid =
-    if b.nullable then begin
+  let materialize_validity b needed =
+    let n = b.length in
+    if B.length b.validity < needed then
+      b.validity <- B.create B.uint8 (max needed (max initial (2 * n)));
+    if n > 0 then B.unsafe_fill_u8 b.validity 0 n 1;
+    b.has_null <- true
+
+  let[@inline] reserve_valid b =
+    if b.has_null then begin
       let n = b.length in
       b.validity <- grow B.uint8 b.validity (n + 1);
-      A.unsafe_set b.validity n (if valid then 1 else 0);
-      if not valid then b.has_null <- true
+      A.unsafe_set b.validity n 1
     end
-    else if not valid then invalid_arg "Builder: null element in non-nullable column"
+
+  (* Makes room for one more row and records its validity. *)
+  let reserve b ~valid =
+    if valid then reserve_valid b
+    else if not b.nullable then invalid_arg "Builder: null element in non-nullable column"
+    else begin
+      let n = b.length in
+      if not b.has_null then materialize_validity b (n + 1)
+      else b.validity <- grow B.uint8 b.validity (n + 1);
+      A.unsafe_set b.validity n 0
+    end
 
   let add_int (b : int t) (v : int) =
-    reserve b ~valid:true;
+    reserve_valid b;
     let n = b.length in
     let (Ints s) = b.store in
     if s.is32 then
@@ -450,7 +456,7 @@ module Builder = struct
     b.length <- n + 1
 
   let add_float (b : float t) (v : float) =
-    reserve b ~valid:true;
+    reserve_valid b;
     let n = b.length in
     let (Floats s) = b.store in
     s.buf <- grow B.float64 s.buf (n + 1);
@@ -458,7 +464,7 @@ module Builder = struct
     b.length <- n + 1
 
   let add_bool (b : bool t) (v : bool) =
-    reserve b ~valid:true;
+    reserve_valid b;
     let n = b.length in
     let (Bools s) = b.store in
     s.buf <- grow B.uint8 s.buf (n + 1);
@@ -466,7 +472,7 @@ module Builder = struct
     b.length <- n + 1
 
   let add_string (b : string t) (v : string) =
-    reserve b ~valid:true;
+    reserve_valid b;
     let n = b.length in
     let (Strings s) = b.store in
     s.codes <- grow B.int32 s.codes (n + 1);
@@ -475,7 +481,7 @@ module Builder = struct
 
   let rec add : type a. a t -> a -> unit =
    fun b v ->
-    reserve b ~valid:true;
+    reserve_valid b;
     let n = b.length in
     (match b.store with
     | Ints s ->
@@ -579,7 +585,7 @@ module Builder = struct
     b.length <- n + 1
 
   let add_int_array (b : int list t) (arr : int array) =
-    reserve b ~valid:true;
+    reserve_valid b;
     let n = b.length in
     let (Lists s) = b.store in
     let (Ints vs) = s.values.store in
@@ -588,29 +594,16 @@ module Builder = struct
     if m > 0 then begin
       if vs.is32 then begin
         ensure_i32 vs (base + m);
-        let buf = vs.buf32 in
-        let k = ref 0 in
-        while !k < m && vs.is32 do
-          let v = Array.unsafe_get arr !k in
-          if fits_i32 v then begin
-            A.unsafe_set buf (base + !k) (Int32.of_int v);
-            incr k
-          end
-          else begin
-            promote_i64 vs ~len:(base + !k) ~needed:(base + m);
-            let buf64 = vs.buf64 in
-            for j = !k to m - 1 do
-              A.unsafe_set buf64 (base + j) (Int64.of_int (Array.unsafe_get arr j))
-            done
-          end
-        done
+        let copied = K.try_copy_int_array_to_i32 arr ~pos:0 ~dst:vs.buf32 ~dpos:base ~len:m in
+        if copied < m then begin
+          promote_i64 vs ~len:(base + copied) ~needed:(base + m);
+          K.copy_int_array_to_i64 arr ~pos:copied ~dst:vs.buf64 ~dpos:(base + copied)
+            ~len:(m - copied)
+        end
       end
       else begin
         ensure_i64 vs (base + m);
-        let buf = vs.buf64 in
-        for k = 0 to m - 1 do
-          A.unsafe_set buf (base + k) (Int64.of_int (Array.unsafe_get arr k))
-        done
+        K.copy_int_array_to_i64 arr ~pos:0 ~dst:vs.buf64 ~dpos:base ~len:m
       end;
       s.values.length <- base + m
     end;
@@ -675,25 +668,41 @@ module Builder = struct
       done
     else B.unsafe_blit_i32 src spos dst dpos len
 
+  let has_zero_u8 (v : B.uint8s) ~pos ~len =
+    if len <= 16 then
+      let rec go i stop =
+        if i >= stop then false
+        else if A.unsafe_get v i = 0 then true
+        else go (i + 1) stop
+      in
+      go pos (pos + len)
+    else K.count_zero_bytes v ~pos ~len > 0
+
   let rec append : type a. a t -> a column -> pos:int -> len:int -> unit =
    fun b c ~pos ~len ->
     if pos < 0 || len < 0 || pos + len > c.length then invalid_arg "Builder.append";
     let n = b.length in
     if b.nullable then begin
-      b.validity <- grow B.uint8 b.validity (n + len);
-      let bv = b.validity in
       match c.validity with
       | None ->
-          if len <= 16 then
-            for k = 0 to len - 1 do
-              A.unsafe_set bv (n + k) 1
-            done
-          else B.unsafe_fill_u8 bv n len 1
+          if b.has_null then begin
+            b.validity <- grow B.uint8 b.validity (n + len);
+            let bv = b.validity in
+            if len <= 16 then
+              for k = 0 to len - 1 do
+                A.unsafe_set bv (n + k) 1
+              done
+            else B.unsafe_fill_u8 bv n len 1
+          end
       | Some v ->
-          copy_u8 v pos bv n len;
-          for k = 0 to len - 1 do
-            if A.unsafe_get v (pos + k) = 0 then b.has_null <- true
-          done
+          if b.has_null then begin
+            b.validity <- grow B.uint8 b.validity (n + len);
+            copy_u8 v pos b.validity n len
+          end
+          else if has_zero_u8 v ~pos ~len then begin
+            materialize_validity b (n + len);
+            copy_u8 v pos b.validity n len
+          end
     end
     else if Option.is_some c.validity then invalid_arg "Builder.append: nulls in non-nullable column";
     (match (b.store, c.data) with
@@ -758,18 +767,32 @@ module Builder = struct
       else begin
         let n = b.length in
         if b.nullable then begin
-          b.validity <- grow B.uint8 b.validity (n + len);
-          let bv = b.validity in
           match c.validity with
           | None ->
-              if len <= 16 then
-                for k = 0 to len - 1 do
-                  A.unsafe_set bv (n + k) 1
-                done
-              else B.unsafe_fill_u8 bv n len 1
+              if b.has_null then begin
+                b.validity <- grow B.uint8 b.validity (n + len);
+                let bv = b.validity in
+                if len <= 16 then
+                  for k = 0 to len - 1 do
+                    A.unsafe_set bv (n + k) 1
+                  done
+                else B.unsafe_fill_u8 bv n len 1
+              end
           | Some v ->
-              if K.gather_validity ~src:v ~rows ~dst:bv ~dpos:n ~len ~missing:false then
-                b.has_null <- true
+              if b.has_null then begin
+                b.validity <- grow B.uint8 b.validity (n + len);
+                ignore
+                  (K.gather_validity ~src:v ~rows ~dst:b.validity ~dpos:n ~len ~missing:false : bool)
+              end
+              else begin
+                if B.length b.validity < n + len then
+                  b.validity <- B.create B.uint8 (max (n + len) (max initial (2 * n)));
+                if K.gather_validity ~src:v ~rows ~dst:b.validity ~dpos:n ~len ~missing:false then
+                  begin
+                    if n > 0 then B.unsafe_fill_u8 b.validity 0 n 1;
+                    b.has_null <- true
+                  end
+              end
         end
         else if Option.is_some c.validity then
           invalid_arg "Builder.append_rows: nulls in non-nullable column";

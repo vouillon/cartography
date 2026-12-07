@@ -212,6 +212,16 @@ extern void osmk_window_lead_u64(const uint8_t *starts, const uint64_t *src, uin
                                  uint64_t *dst);
 extern void osmk_window_lead_u32(const uint8_t *starts, const uint32_t *src, uintptr_t len,
                                  uint32_t *dst);
+extern int64_t osmk_frame_blocks_fit_i32(const uint64_t *words, uintptr_t pos, uintptr_t stop,
+                                         uintptr_t count);
+extern int64_t osmk_rle_expand_i64(const int64_t *values, const int64_t *lengths, uintptr_t r,
+                                   int64_t *out, uintptr_t n);
+extern int64_t osmk_rle_expand_i32(const int64_t *values, const int64_t *lengths, uintptr_t r,
+                                   int32_t *out, uintptr_t n);
+extern void osmk_copy_i32_to_tagged_ints(const int32_t *src, int64_t *dst, uintptr_t len);
+extern void osmk_copy_i64_to_tagged_ints(const int64_t *src, int64_t *dst, uintptr_t len);
+extern uintptr_t osmk_try_copy_tagged_ints_to_i32(const int64_t *src, int32_t *dst, uintptr_t len);
+extern void osmk_copy_tagged_ints_to_i64(const int64_t *src, int64_t *dst, uintptr_t len);
 
 _Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
                "64-bit OCaml required");
@@ -1690,4 +1700,102 @@ value caml_osmk_window_lead_u32(value starts, value src, intnat len, value dst)
 value caml_osmk_window_lead_u32_byte(value starts, value src, value len, value dst)
 {
   return caml_osmk_window_lead_u32(starts, src, Long_val(len), dst);
+}
+
+intnat caml_osmk_frame_blocks_fit_i32(value words, intnat pos, intnat stop, intnat count)
+{
+  if (count == 0) return 1;
+  return (intnat)osmk_frame_blocks_fit_i32((const uint64_t *)Caml_ba_data_val(words),
+                                           (uintptr_t)pos, (uintptr_t)stop, (uintptr_t)count);
+}
+
+value caml_osmk_frame_blocks_fit_i32_byte(value words, value pos, value stop, value count)
+{
+  return Val_long(
+      caml_osmk_frame_blocks_fit_i32(words, Long_val(pos), Long_val(stop), Long_val(count)));
+}
+
+intnat caml_osmk_rle_expand_i64(value values, value lengths, intnat r, value out, intnat dst,
+                                intnat n)
+{
+  const int64_t *vp = (r > 0) ? (const int64_t *)Caml_ba_data_val(values) : NULL;
+  const int64_t *lp = (r > 0) ? (const int64_t *)Caml_ba_data_val(lengths) : NULL;
+  int64_t *op = (n > 0) ? (int64_t *)Caml_ba_data_val(out) + dst : NULL;
+  return (intnat)osmk_rle_expand_i64(vp, lp, (uintptr_t)r, op, (uintptr_t)n);
+}
+
+value caml_osmk_rle_expand_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_rle_expand_i64(argv[0], argv[1], Long_val(argv[2]), argv[3],
+                                           Long_val(argv[4]), Long_val(argv[5])));
+}
+
+intnat caml_osmk_rle_expand_i32(value values, value lengths, intnat r, value out, intnat dst,
+                                intnat n)
+{
+  const int64_t *vp = (r > 0) ? (const int64_t *)Caml_ba_data_val(values) : NULL;
+  const int64_t *lp = (r > 0) ? (const int64_t *)Caml_ba_data_val(lengths) : NULL;
+  int32_t *op = (n > 0) ? (int32_t *)Caml_ba_data_val(out) + dst : NULL;
+  return (intnat)osmk_rle_expand_i32(vp, lp, (uintptr_t)r, op, (uintptr_t)n);
+}
+
+value caml_osmk_rle_expand_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_rle_expand_i32(argv[0], argv[1], Long_val(argv[2]), argv[3],
+                                           Long_val(argv[4]), Long_val(argv[5])));
+}
+
+value caml_osmk_slice_i32_to_int_array(value ba, value pos_v, value len_v)
+{
+  CAMLparam1(ba);
+  CAMLlocal1(res);
+  intnat pos = Long_val(pos_v);
+  intnat len = Long_val(len_v);
+  if (len == 0) CAMLreturn(Atom(0));
+  res = caml_alloc((mlsize_t)len, 0);
+  osmk_copy_i32_to_tagged_ints((const int32_t *)Caml_ba_data_val(ba) + pos,
+                               (int64_t *)Op_val(res), (uintptr_t)len);
+  CAMLreturn(res);
+}
+
+value caml_osmk_slice_i64_to_int_array(value ba, value pos_v, value len_v)
+{
+  CAMLparam1(ba);
+  CAMLlocal1(res);
+  intnat pos = Long_val(pos_v);
+  intnat len = Long_val(len_v);
+  if (len == 0) CAMLreturn(Atom(0));
+  res = caml_alloc((mlsize_t)len, 0);
+  osmk_copy_i64_to_tagged_ints((const int64_t *)Caml_ba_data_val(ba) + pos,
+                               (int64_t *)Op_val(res), (uintptr_t)len);
+  CAMLreturn(res);
+}
+
+intnat caml_osmk_try_copy_int_array_to_i32(value arr, intnat pos, value dst, intnat dpos, intnat len)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_try_copy_tagged_ints_to_i32(
+      (const int64_t *)Op_val(arr) + pos, (int32_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len);
+}
+
+value caml_osmk_try_copy_int_array_to_i32_byte(value arr, value pos, value dst, value dpos,
+                                               value len)
+{
+  return Val_long(caml_osmk_try_copy_int_array_to_i32(arr, Long_val(pos), dst, Long_val(dpos),
+                                                      Long_val(len)));
+}
+
+value caml_osmk_copy_int_array_to_i64(value arr, intnat pos, value dst, intnat dpos, intnat len)
+{
+  if (len > 0)
+    osmk_copy_tagged_ints_to_i64((const int64_t *)Op_val(arr) + pos,
+                                 (int64_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len);
+  return Val_unit;
+}
+
+value caml_osmk_copy_int_array_to_i64_byte(value arr, value pos, value dst, value dpos, value len)
+{
+  return caml_osmk_copy_int_array_to_i64(arr, Long_val(pos), dst, Long_val(dpos), Long_val(len));
 }

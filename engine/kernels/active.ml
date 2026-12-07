@@ -514,3 +514,38 @@ let window_lead_i32 ~starts ~src ~len ~dst =
   match !impl with
   | Ocaml -> Reference.window_lead_i32 ~starts ~src ~len ~dst
   | Rust -> Rust.window_lead_i32 ~starts ~src ~len ~dst
+
+let frame_blocks_fit_i32 words ~pos ~stop ~count =
+  match !impl with
+  | Ocaml -> Reference.frame_blocks_fit_i32 words ~pos ~stop ~count
+  | Rust -> Rust.frame_blocks_fit_i32 words ~pos ~stop ~count
+
+let rle_expand_i64 ~values ~lengths ~r ~out ~dst ~n =
+  match !impl with
+  | Ocaml -> Reference.rle_expand_i64 ~values ~lengths ~r ~out ~dst ~n
+  | Rust -> Rust.rle_expand_i64 ~values ~lengths ~r ~out ~dst ~n
+
+let rle_expand_i32 ~values ~lengths ~r ~out ~dst ~n =
+  match !impl with
+  | Ocaml -> Reference.rle_expand_i32 ~values ~lengths ~r ~out ~dst ~n
+  | Rust -> Rust.rle_expand_i32 ~values ~lengths ~r ~out ~dst ~n
+
+let slice_i32_to_int_array src ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.slice_i32_to_int_array src ~pos ~len
+  | Rust -> Rust.slice_i32_to_int_array src ~pos ~len
+
+let slice_i64_to_int_array src ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.slice_i64_to_int_array src ~pos ~len
+  | Rust -> Rust.slice_i64_to_int_array src ~pos ~len
+
+let try_copy_int_array_to_i32 arr ~pos ~dst ~dpos ~len =
+  match !impl with
+  | Ocaml -> Reference.try_copy_int_array_to_i32 arr ~pos ~dst ~dpos ~len
+  | Rust -> Rust.try_copy_int_array_to_i32 arr ~pos ~dst ~dpos ~len
+
+let copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len =
+  match !impl with
+  | Ocaml -> Reference.copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len
+  | Rust -> Rust.copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len

@@ -706,4 +706,33 @@ module type S = sig
     len:int ->
     dst:Engine_buffer.int32s ->
     unit
+
+  val frame_blocks_fit_i32 : Engine_buffer.int64s -> pos:int -> stop:int -> count:int -> int
+
+  val rle_expand_i64 :
+    values:Engine_buffer.int64s ->
+    lengths:Engine_buffer.int64s ->
+    r:int ->
+    out:Engine_buffer.int64s ->
+    dst:int ->
+    n:int ->
+    int
+
+  val rle_expand_i32 :
+    values:Engine_buffer.int64s ->
+    lengths:Engine_buffer.int64s ->
+    r:int ->
+    out:Engine_buffer.int32s ->
+    dst:int ->
+    n:int ->
+    int
+
+  val slice_i32_to_int_array : Engine_buffer.int32s -> pos:int -> len:int -> int array
+  val slice_i64_to_int_array : Engine_buffer.int64s -> pos:int -> len:int -> int array
+
+  val try_copy_int_array_to_i32 :
+    int array -> pos:int -> dst:Engine_buffer.int32s -> dpos:int -> len:int -> int
+
+  val copy_int_array_to_i64 :
+    int array -> pos:int -> dst:Engine_buffer.int64s -> dpos:int -> len:int -> unit
 end

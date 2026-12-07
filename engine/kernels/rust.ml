@@ -1503,3 +1503,86 @@ let window_lead_i32 ~starts ~src ~len ~dst =
   Engine_buffer.check_range src ~pos:0 ~len;
   Engine_buffer.check_range dst ~pos:0 ~len;
   window_lead_i32_unsafe starts src len dst
+
+external frame_blocks_fit_i32_unsafe :
+  Engine_buffer.int64s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_frame_blocks_fit_i32_byte" "caml_osmk_frame_blocks_fit_i32"
+[@@noalloc]
+
+external rle_expand_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_rle_expand_i64_byte" "caml_osmk_rle_expand_i64"
+[@@noalloc]
+
+external rle_expand_i32_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_rle_expand_i32_byte" "caml_osmk_rle_expand_i32"
+[@@noalloc]
+
+external slice_i32_to_int_array_unsafe : Engine_buffer.int32s -> int -> int -> int array
+  = "caml_osmk_slice_i32_to_int_array"
+
+external slice_i64_to_int_array_unsafe : Engine_buffer.int64s -> int -> int -> int array
+  = "caml_osmk_slice_i64_to_int_array"
+
+external try_copy_int_array_to_i32_unsafe :
+  int array ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_try_copy_int_array_to_i32_byte" "caml_osmk_try_copy_int_array_to_i32"
+[@@noalloc]
+
+external copy_int_array_to_i64_unsafe :
+  int array -> (int[@untagged]) -> Engine_buffer.int64s -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_osmk_copy_int_array_to_i64_byte" "caml_osmk_copy_int_array_to_i64"
+[@@noalloc]
+
+let frame_blocks_fit_i32 words ~pos ~stop ~count =
+  if pos < 0 || stop < pos || stop > Engine_buffer.length words || count < 0 then
+    invalid_arg "frame_blocks_fit_i32: range";
+  frame_blocks_fit_i32_unsafe words pos stop count
+
+let rle_expand_i64 ~values ~lengths ~r ~out ~dst ~n =
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  Engine_buffer.check_range out ~pos:dst ~len:n;
+  rle_expand_i64_unsafe values lengths r out dst n
+
+let rle_expand_i32 ~values ~lengths ~r ~out ~dst ~n =
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  Engine_buffer.check_range out ~pos:dst ~len:n;
+  rle_expand_i32_unsafe values lengths r out dst n
+
+let slice_i32_to_int_array src ~pos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  slice_i32_to_int_array_unsafe src pos len
+
+let slice_i64_to_int_array src ~pos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  slice_i64_to_int_array_unsafe src pos len
+
+let try_copy_int_array_to_i32 arr ~pos ~dst ~dpos ~len =
+  if pos < 0 || len < 0 || pos + len > Array.length arr then
+    invalid_arg "try_copy_int_array_to_i32: arr range";
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  try_copy_int_array_to_i32_unsafe arr pos dst dpos len
+
+let copy_int_array_to_i64 arr ~pos ~dst ~dpos ~len =
+  if pos < 0 || len < 0 || pos + len > Array.length arr then
+    invalid_arg "copy_int_array_to_i64: arr range";
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  copy_int_array_to_i64_unsafe arr pos dst dpos len

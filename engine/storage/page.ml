@@ -449,6 +449,10 @@ let small_word cur what ~max =
 
 let width cur = small_word cur "bit width" ~max:64
 
+let check_rle_rc (lengths : B.int64s) n rc =
+  if rc >= 0 then fail "invalid run length %Ld" (A.unsafe_get lengths rc)
+  else if rc < -1 then fail "runs cover %d values, expected %d" (-(rc + 2)) n
+
 (* [n] integers. Plain ones share the words. *)
 let rec decode_ints ?(runs_allowed = true) cur n =
   (* [f p m src base width] for each miniblock [p, p + m) of [count] values. *)
@@ -494,18 +498,7 @@ let rec decode_ints ?(runs_allowed = true) cur n =
       let values = decode_ints ~runs_allowed:false cur r in
       let lengths = decode_ints ~runs_allowed:false cur r in
       let out = B.create B.int64 n in
-      let p = ref 0 in
-      for k = 0 to r - 1 do
-        let l = A.get lengths k in
-        if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (n - !p)) > 0 then
-          fail "invalid run length %Ld" l;
-        let v = A.get values k in
-        for i = !p to !p + Int64.to_int l - 1 do
-          A.unsafe_set out i v
-        done;
-        p := !p + Int64.to_int l
-      done;
-      if !p <> n then fail "runs cover %d values, expected %d" !p n;
+      check_rle_rc lengths n (K.rle_expand_i64 ~values ~lengths ~r ~out ~dst:0 ~n);
       out
   | e -> fail "unknown integer encoding %Ld" e
 
@@ -545,25 +538,28 @@ let i64_fits_i32 v = Int64.compare v i32_min64 >= 0 && Int64.compare v i32_max64
 
 (* O(n / 128) header pre-scan proving all frame-packed miniblocks fit in int32. *)
 let frame_blocks_fit_i32 cur n =
-  let saved = cur.pos in
-  let rec go p =
-    if p >= n then true
-    else
-      let m = min miniblock (n - p) in
-      let base = word cur "base" in
-      let w = width cur in
-      ignore (take cur (C.packed_words ~len:m ~width:w) "packed integers" : int);
-      if
-        w <= 32 && i64_fits_i32 base
-        && Int64.compare (Int64.sub i32_max64 base)
-             (if w = 32 then 0xFFFF_FFFFL else Int64.pred (Int64.shift_left 1L w))
-           >= 0
-      then go (p + m)
-      else false
-  in
-  let ok = go 0 in
-  cur.pos <- saved;
-  ok
+  let rc = K.frame_blocks_fit_i32 cur.words ~pos:cur.pos ~stop:cur.stop ~count:n in
+  if rc >= 0 then rc <> 0
+  else
+    let saved = cur.pos in
+    let rec go p =
+      if p >= n then true
+      else
+        let m = min miniblock (n - p) in
+        let base = word cur "base" in
+        let w = width cur in
+        ignore (take cur (C.packed_words ~len:m ~width:w) "packed integers" : int);
+        if
+          w <= 32 && i64_fits_i32 base
+          && Int64.compare (Int64.sub i32_max64 base)
+               (if w = 32 then 0xFFFF_FFFFL else Int64.pred (Int64.shift_left 1L w))
+             >= 0
+        then go (p + m)
+        else false
+    in
+    let ok = go 0 in
+    cur.pos <- saved;
+    ok
 
 let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
   let blocks count f =
@@ -677,36 +673,12 @@ let decode_ints_col ~want_i32 ~try_narrow ?validity cur n =
       in
       if narrow_runs then begin
         let out = B.create B.int32 n in
-        let p = ref 0 in
-        for k = 0 to r - 1 do
-          let l = A.unsafe_get lengths k in
-          if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (n - !p)) > 0 then
-            fail "invalid run length %Ld" l;
-          let li = Int64.to_int l in
-          let v = Int64.to_int32 (A.unsafe_get values k) in
-          for i = !p to !p + li - 1 do
-            A.unsafe_set out i v
-          done;
-          p := !p + li
-        done;
-        if !p <> n then fail "runs cover %d values, expected %d" !p n;
+        check_rle_rc lengths n (K.rle_expand_i32 ~values ~lengths ~r ~out ~dst:0 ~n);
         Column.of_ints32 ?validity out
       end
       else begin
         let out = B.create B.int64 n in
-        let p = ref 0 in
-        for k = 0 to r - 1 do
-          let l = A.unsafe_get lengths k in
-          if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (n - !p)) > 0 then
-            fail "invalid run length %Ld" l;
-          let li = Int64.to_int l in
-          let v = A.unsafe_get values k in
-          for i = !p to !p + li - 1 do
-            A.unsafe_set out i v
-          done;
-          p := !p + li
-        done;
-        if !p <> n then fail "runs cover %d values, expected %d" !p n;
+        check_rle_rc lengths n (K.rle_expand_i64 ~values ~lengths ~r ~out ~dst:0 ~n);
         Column.of_ints ?validity out
       end
   | e -> fail "unknown integer encoding %Ld" e
@@ -760,19 +732,7 @@ let decode_list_offsets cur rows =
         let r = small_word cur "run count" ~max:rows in
         let values = decode_ints ~runs_allowed:false cur r in
         let lengths = decode_ints ~runs_allowed:false cur r in
-        let p = ref 0 in
-        for k = 0 to r - 1 do
-          let l = A.unsafe_get lengths k in
-          if Int64.compare l 1L < 0 || Int64.compare l (Int64.of_int (rows - !p)) > 0 then
-            fail "invalid run length %Ld" l;
-          let li = Int64.to_int l in
-          let v = A.unsafe_get values k in
-          for i = !p to !p + li - 1 do
-            A.unsafe_set offsets (1 + i) v
-          done;
-          p := !p + li
-        done;
-        if !p <> rows then fail "runs cover %d values, expected %d" !p rows;
+        check_rle_rc lengths rows (K.rle_expand_i64 ~values ~lengths ~r ~out:offsets ~dst:1 ~n:rows);
         (K.lengths_to_offsets_int64 offsets ~pos:1 offsets ~len:rows ~max_elements, offsets, 1)
     | e -> fail "unknown integer encoding %Ld" e
   in

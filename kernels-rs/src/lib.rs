@@ -5,6 +5,7 @@
 //! pointer), and `slice::from_raw_parts` forbids null even for empty slices,
 //! hence the early returns.
 
+mod codec_simd;
 mod geom;
 
 /// Sum of `len` int32 values, accumulated in i64 with wrapping.
@@ -183,6 +184,11 @@ pub unsafe extern "C" fn osmk_pack_i64(
     if len == 0 || width == 0 {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_i64_avx2(src, len, base, width, dst) };
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(src, len) };
     let nwords = (len * width).div_ceil(64);
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
@@ -226,6 +232,11 @@ pub unsafe extern "C" fn osmk_pack_deltas_i64(
     if count == 0 || width == 0 {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_deltas_i64_avx2(src, len, base, width, dst) };
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(src, len) };
     let nwords = (count * width).div_ceil(64);
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
@@ -267,6 +278,11 @@ pub unsafe extern "C" fn osmk_unpack_i64(
     len: usize,
 ) {
     if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::unpack_i64_avx2(words, width, base, out, len) };
         return;
     }
     let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
@@ -346,6 +362,11 @@ pub unsafe extern "C" fn osmk_unpack_i32(
     if len == 0 {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::unpack_i32_avx2(words, width, base, out, len) };
+        return;
+    }
     let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
     if width == 0 {
         out.fill(base as i32);
@@ -414,6 +435,11 @@ pub unsafe extern "C" fn osmk_unpack_i32(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_delta_decode_i32(buf: *mut i32, len: usize) {
     if len <= 1 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 && is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::delta_decode_i32_avx2(buf, len) };
         return;
     }
     let s = unsafe { std::slice::from_raw_parts_mut(buf, len) };
@@ -819,6 +845,11 @@ pub unsafe extern "C" fn osmk_pack_i32(
     if len == 0 || width == 0 {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_i32_avx2(src, len, base, width, dst) };
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(src, len) };
     let nwords = (len * width).div_ceil(64);
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
@@ -860,6 +891,11 @@ pub unsafe extern "C" fn osmk_pack_deltas_i32(
 ) {
     let count = len.saturating_sub(1);
     if count == 0 || width == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_deltas_i32_avx2(src, len, base, width, dst) };
         return;
     }
     let src = unsafe { std::slice::from_raw_parts(src, len) };
@@ -959,85 +995,17 @@ pub unsafe extern "C" fn osmk_unpack_delta_i32_checked(
     words: *const u64,
     width: usize,
     base: i64,
-    mut acc: i64,
+    acc: i64,
     out: *mut i32,
     len: usize,
 ) -> usize {
-    if len == 0 {
-        return 1;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        return unsafe {
+            codec_simd::unpack_delta_i32_checked_avx2(words, width, base, acc, out, len)
+        };
     }
-    let min32 = i32::MIN as i64;
-    let max32 = i32::MAX as i64;
-    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
-    if width == 0 {
-        if base == 0 {
-            if acc < min32 || acc > max32 {
-                return 0;
-            }
-            out.fill(acc as i32);
-            return 1;
-        }
-        for slot in out.iter_mut() {
-            acc = acc.wrapping_add(base);
-            if acc < min32 || acc > max32 {
-                return 0;
-            }
-            *slot = acc as i32;
-        }
-        return 1;
-    }
-    let nwords = (len * width).div_ceil(64);
-    let words = unsafe { std::slice::from_raw_parts(words, nwords) };
-    if width == 64 {
-        for k in 0..len {
-            let d = base.wrapping_add(words[k] as i64);
-            acc = acc.wrapping_add(d);
-            if acc < min32 || acc > max32 {
-                return 0;
-            }
-            out[k] = acc as i32;
-        }
-        return 1;
-    }
-    let mask = (1u64 << (width as u32)) - 1;
-    let mut start = 0usize;
-    if width <= 56 {
-        let end_bit = ((len - 1) * width + 1).min(nwords * 64 - 56);
-        let bytes = words.as_ptr() as *const u8;
-        let out_ptr = out.as_mut_ptr();
-        let mut k = 0usize;
-        let mut bit = 0usize;
-        while bit < end_bit {
-            let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
-            let d = base.wrapping_add(((r >> (bit & 7)) & mask) as i64);
-            acc = acc.wrapping_add(d);
-            if acc < min32 || acc > max32 {
-                return 0;
-            }
-            unsafe { *out_ptr.add(k) = acc as i32 };
-            k += 1;
-            bit += width;
-        }
-        start = k;
-    }
-    let w = width as u32;
-    let mut bit = start * width;
-    for k in start..len {
-        let wi = bit >> 6;
-        let sh = (bit & 63) as u32;
-        let mut v = words[wi] >> sh;
-        if sh + w > 64 {
-            v |= words[wi + 1] << (64 - sh);
-        }
-        let d = base.wrapping_add((v & mask) as i64);
-        acc = acc.wrapping_add(d);
-        if acc < min32 || acc > max32 {
-            return 0;
-        }
-        out[k] = acc as i32;
-        bit += width;
-    }
-    1
+    unsafe { codec_simd::unpack_delta_i32_checked_scalar(words, width, base, acc, out, len) }
 }
 
 /// Validates `len` list lengths in `src[0..len]` and writes prefix-sum offsets into
@@ -2441,6 +2409,22 @@ pub unsafe extern "C" fn osmk_page_plan_i64(
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe {
+            codec_simd::page_plan_i64_avx2(
+                src_ptr,
+                len,
+                runs_allowed,
+                frame_bases,
+                frame_widths,
+                delta_bases,
+                delta_widths,
+                out_stats,
+            )
+        };
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
     let nb_frame = len.div_ceil(PAGE_MINIBLOCK);
     let n_deltas = len - 1;
@@ -2539,6 +2523,22 @@ pub unsafe extern "C" fn osmk_page_plan_i32(
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe {
+            codec_simd::page_plan_i32_avx2(
+                src_ptr,
+                len,
+                runs_allowed,
+                frame_bases,
+                frame_widths,
+                delta_bases,
+                delta_widths,
+                out_stats,
+            )
+        };
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
     let nb_frame = len.div_ceil(PAGE_MINIBLOCK);
     let n_deltas = len - 1;
@@ -2624,6 +2624,11 @@ pub unsafe extern "C" fn osmk_pack_frame_plan_i64(
     widths: *const u8,
     dst: *mut u64,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_frame_plan_i64_avx2(src, len, bases, widths, dst) };
+        return;
+    }
     let mut out = 0usize;
     unsafe { *dst.add(out) = 1 };
     out += 1;
@@ -2655,6 +2660,11 @@ pub unsafe extern "C" fn osmk_pack_delta_plan_i64(
     widths: *const u8,
     dst: *mut u64,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_delta_plan_i64_avx2(src, len, bases, widths, dst) };
+        return;
+    }
     let mut out = 0usize;
     unsafe {
         *dst.add(out) = 2;
@@ -2690,6 +2700,11 @@ pub unsafe extern "C" fn osmk_pack_frame_plan_i32(
     widths: *const u8,
     dst: *mut u64,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_frame_plan_i32_avx2(src, len, bases, widths, dst) };
+        return;
+    }
     let mut out = 0usize;
     unsafe { *dst.add(out) = 1 };
     out += 1;
@@ -2721,6 +2736,11 @@ pub unsafe extern "C" fn osmk_pack_delta_plan_i32(
     widths: *const u8,
     dst: *mut u64,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe { codec_simd::pack_delta_plan_i32_avx2(src, len, bases, widths, dst) };
+        return;
+    }
     let mut out = 0usize;
     unsafe {
         *dst.add(out) = 2;
@@ -2757,6 +2777,10 @@ pub unsafe extern "C" fn osmk_decode_blocks_i64(
     out: *mut i64,
     count: usize,
 ) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        return unsafe { codec_simd::decode_blocks_i64_avx2(words, pos, stop, out, count) };
+    }
     let mut p = 0usize;
     while p < count {
         if stop - pos < 2 {
@@ -2796,6 +2820,10 @@ pub unsafe extern "C" fn osmk_decode_blocks_i32(
     out: *mut i32,
     count: usize,
 ) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        return unsafe { codec_simd::decode_blocks_i32_avx2(words, pos, stop, out, count) };
+    }
     let mut p = 0usize;
     while p < count {
         if stop - pos < 2 {
@@ -2837,6 +2865,12 @@ pub unsafe extern "C" fn osmk_decode_delta_blocks_i32_checked(
     out: *mut i32,
     count: usize,
 ) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        return unsafe {
+            codec_simd::decode_delta_blocks_i32_checked_avx2(words, pos, stop, acc, out, count)
+        };
+    }
     let mut p = 0usize;
     while p < count {
         if stop - pos < 2 {
