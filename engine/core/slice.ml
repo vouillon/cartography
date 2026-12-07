@@ -13,6 +13,8 @@ let of_batch b column = { column; batch = Some b; pos = 0; len = Batch.rows b }
 let ty s = Column.ty s.column
 let length s = s.len
 
+let column s = s.column
+
 let physical s k =
   if k < 0 || k >= s.len then invalid_arg "Slice: index out of bounds";
   match s.batch with None -> s.pos + k | Some b -> Batch.row b k
@@ -21,7 +23,9 @@ let is_null s k = Column.is_null s.column (physical s k)
 let get_opt s k = Column.get_opt s.column (physical s k)
 
 let get s k =
-  match get_opt s k with Some v -> v | None -> invalid_arg "Slice.get: null value"
+  let i = physical s k in
+  if Column.is_null s.column i then invalid_arg "Slice.get: null value"
+  else Column.get s.column i
 
 let get_int_array_opt (s : int list t) k =
   let i = physical s k in

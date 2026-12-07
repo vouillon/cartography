@@ -79,19 +79,26 @@ and record_udf = {
   r_f : group -> record_out -> unit;
 }
 
-(** The output row of a multi-output aggregate, for one group. *)
+(** The output row of a multi-output aggregate or flat_map, for one group/row.
+    Primitives are staged in unboxed/immediate arrays to avoid per-field allocations and
+    write barriers. *)
 and record_out = {
   out_name : string;
   out_origin : table_id;
   fields : (string * Type.any) array;
+  tags : int array;
+  int_vals : int array;
+  float_vals : float array;
+  str_vals : string array;
+  arr_vals : int array array;
+  slice_cols : Column.any array;
+  slice_rows : int array;
   slots : slot array;
 }
 
 and slot =
   | Unset
   | Set : 'a Type.t * 'a -> slot
-  | Set_int_array of int array
-  | Set_from_slice : 'a Type.t * 'a Column.t * int -> slot
 
 (** Window functions: computed for each row from the rows of its partition, in the
     window's order (see [Q.window]). *)
@@ -138,7 +145,13 @@ val record_out : record_udf -> record_out
 (** A fresh output row, every field unset (null). *)
 
 val reset_record_out : record_out -> unit
-(** Resets every field of an output row to unset (null), for reuse across rows/groups. *)
+(** Resets every field tag of an output row to unset (null), for reuse across rows/groups. *)
+
+val clear_record_out_refs : record_out -> unit
+(** Drops heap references held in staging arrays after a batch flushes. *)
+
+val record_set_some : record_out -> 'a t -> 'a -> unit
+(** Like {!record_set} with [Some v], avoiding an option allocation. *)
 
 val record_set : record_out -> 'a t -> 'a option -> unit
 (** Sets a field, given by a descriptor of the output declaration or by [col ~ty "name"];
@@ -151,3 +164,17 @@ val record_set_int_array : record_out -> int list t -> int array -> unit
 val record_set_from_slice : record_out -> 'a t -> 'a Slice.t -> int -> unit
 (** Copies row [k] of a slice directly into an output column without intermediate OCaml
     allocations. *)
+
+val set_slot_int : record_out -> int -> int -> unit
+val set_slot_float : record_out -> int -> float -> unit
+val set_slot_bool : record_out -> int -> bool -> unit
+val set_slot_string : record_out -> int -> string -> unit
+val set_slot_from_column : record_out -> int -> 'a Column.t -> int -> unit
+
+val make_slot_writer :
+  clear_tag:bool -> record_out -> int -> 'a Column.Builder.t -> unit -> unit
+(** Builds a specialized writer that appends field [k] of [record_out] into [builder]
+    without per-row type dispatch. If [clear_tag] is true, resets [tags.(k)] to 0. *)
+
+val copy_slot_to_builder : record_out -> int -> 'a Column.Builder.t -> unit
+(** Appends field [k] of [record_out] into [builder]. *)

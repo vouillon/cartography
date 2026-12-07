@@ -41,6 +41,66 @@ val remap_codes :
     interning each distinct string into [dst] in exact first-seen order under a single
     lock. Null rows (where [validity] is 0) write [0l] without interning. *)
 
+val remap_rows :
+  dst:t ->
+  src:t ->
+  src_codes:Engine_buffer.int32s ->
+  rows:int array ->
+  dst_codes:Engine_buffer.int32s ->
+  dpos:int ->
+  len:int ->
+  ?validity:Engine_buffer.uint8s ->
+  unit ->
+  unit
+(** Like {!remap_codes}, but gathers scattered rows [rows.(0 .. len - 1)] under a single
+    lock and shared remap table. *)
+
+val remap_list_rows :
+  dst:t ->
+  src:t ->
+  src_offsets:Engine_buffer.int64s ->
+  src_codes:Engine_buffer.int32s ->
+  rows:int array ->
+  dst_codes:Engine_buffer.int32s ->
+  dpos:int ->
+  len:int ->
+  total_elems:int ->
+  unit
+(** Translates the concatenated list slices of [rows.(0 .. len - 1)] from [src] into [dst]
+    under a single lock and shared remap table. *)
+
+val remap_chunks :
+  dst:t ->
+  uniq_dicts:t array ->
+  dict_idx:int array ->
+  chunk_codes:Engine_buffer.int32s array ->
+  validities:Engine_buffer.uint8s option array ->
+  no_validity:bool ->
+  nulls:bool ->
+  ids:int array ->
+  offsets:int array ->
+  dst_codes:Engine_buffer.int32s ->
+  unit
+(** Translates scattered multi-chunk string rows into [dst] in exact row order under a
+    single lock. Rows with [ids.(k) < 0] or null validity write [0l] without interning. *)
+
+val remap_list_chunks :
+  dst:t ->
+  uniq_dicts:t array ->
+  dict_idx:int array ->
+  chunk_offs:Engine_buffer.int64s array ->
+  chunk_codes:Engine_buffer.int32s array ->
+  validities:Engine_buffer.uint8s option array ->
+  no_validity:bool ->
+  nulls:bool ->
+  ids:int array ->
+  offsets:int array ->
+  dst_codes:Engine_buffer.int32s ->
+  total_elems:int ->
+  unit
+(** Translates scattered multi-chunk [string list] rows into [dst] in exact row/element
+    order under a single lock. *)
+
 val find : t -> string -> int option
 
 val get : t -> int -> string

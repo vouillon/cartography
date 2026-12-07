@@ -318,20 +318,7 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
             Expr.reset_record_out out;
             record.udf.r_f (shared.rows.g_group ()) out
           end;
-          match Array.unsafe_get out.slots index with
-          | Expr.Unset -> Builder.add_null (builder ())
-          | Expr.Set (ty', v) -> (
-              match Type.equal ty' ty with
-              | Some Equal -> Builder.add (builder ()) v
-              | None -> assert false (* checked by Record.set *))
-          | Expr.Set_int_array arr -> (
-              match Type.equal (Type.List Type.Int) ty with
-              | Some Equal -> Builder.add_int_array (builder ()) arr
-              | None -> assert false)
-          | Expr.Set_from_slice (ty', col, phys) -> (
-              match Type.equal ty' ty with
-              | Some Equal -> Builder.add_from (builder ()) col phys
-              | None -> assert false))
+          Expr.copy_slot_to_builder out index (builder ()))
 
 (* ---- The operator ---- *)
 

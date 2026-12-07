@@ -65,14 +65,19 @@ and record_out = {
   out_name : string;
   out_origin : table_id;
   fields : (string * Type.any) array;
+  tags : int array;
+  int_vals : int array;
+  float_vals : float array;
+  str_vals : string array;
+  arr_vals : int array array;
+  slice_cols : Column.any array;
+  slice_rows : int array;
   slots : slot array;
 }
 
 and slot =
   | Unset
   | Set : 'a Type.t * 'a -> slot
-  | Set_int_array of int array
-  | Set_from_slice : 'a Type.t * 'a Column.t * int -> slot
 
 and _ win =
   | Index : int win
@@ -244,132 +249,326 @@ let agg_prefixed_name : type a. a t -> string option = function
 
 (* ---- Outputs of a multi-output aggregate ---- *)
 
+let dummy_col = Column.Any (Column.of_bools (Engine_buffer.create Engine_buffer.uint8 0))
+
 let record_out (r : record_udf) =
   let fields = Array.of_list r.outputs in
+  let n = Array.length fields in
   {
     out_name = r.r_name;
     out_origin = r.origin;
     fields;
-    slots = Array.make (Array.length fields) Unset;
+    tags = Array.make n 0;
+    int_vals = Array.make n 0;
+    float_vals = Array.make n 0.;
+    str_vals = Array.make n "";
+    arr_vals = Array.make n [||];
+    slice_cols = Array.make n dummy_col;
+    slice_rows = Array.make n 0;
+    slots = Array.make n Unset;
   }
 
 let reset_record_out (out : record_out) =
-  Array.fill out.slots 0 (Array.length out.slots) Unset
+  Array.fill out.tags 0 (Array.length out.tags) 0
+
+let clear_record_out_refs (out : record_out) =
+  let n = Array.length out.tags in
+  Array.fill out.str_vals 0 n "";
+  Array.fill out.arr_vals 0 n [||];
+  Array.fill out.slice_cols 0 n dummy_col;
+  Array.fill out.slots 0 n Unset
+
+let write_val : type a. record_out -> int -> a Type.t -> a -> unit =
+ fun out k ty v ->
+  match ty with
+  | Type.Int ->
+      Array.unsafe_set out.int_vals k v;
+      Array.unsafe_set out.tags k 1
+  | Type.Float ->
+      Array.unsafe_set out.float_vals k v;
+      Array.unsafe_set out.tags k 2
+  | Type.Bool ->
+      Array.unsafe_set out.int_vals k (Bool.to_int v);
+      Array.unsafe_set out.tags k 3
+  | Type.String ->
+      Array.unsafe_set out.str_vals k v;
+      Array.unsafe_set out.tags k 4
+  | Type.List _ ->
+      Array.unsafe_set out.slots k (Set (ty, v));
+      Array.unsafe_set out.tags k 7
+
+let set_slot_int (out : record_out) k v =
+  Array.unsafe_set out.int_vals k v;
+  Array.unsafe_set out.tags k 1
+
+let set_slot_float (out : record_out) k v =
+  Array.unsafe_set out.float_vals k v;
+  Array.unsafe_set out.tags k 2
+
+let set_slot_bool (out : record_out) k v =
+  Array.unsafe_set out.int_vals k (Bool.to_int v);
+  Array.unsafe_set out.tags k 3
+
+let set_slot_string (out : record_out) k v =
+  Array.unsafe_set out.str_vals k v;
+  Array.unsafe_set out.tags k 4
+
+let set_slot_from_column (type a) (out : record_out) k (col : a Column.t) (phys : int) =
+  let (Column.Any prev) = Array.unsafe_get out.slice_cols k in
+  if Obj.repr prev != Obj.repr col then
+    Array.unsafe_set out.slice_cols k (Column.Any col);
+  Array.unsafe_set out.slice_rows k phys;
+  Array.unsafe_set out.tags k 6
+
+let find_field_index ~fn (out : record_out) (e : _ t) =
+  let name =
+    match e with
+    | Column c when c.table.id = out.out_origin.id -> c.name
+    | Name (n, _) -> n
+    | _ -> (
+        match strip e with
+        | Any (Column c) when c.table.id = out.out_origin.id -> c.name
+        | Any (Column c) ->
+            Error.fail "%s (%s): %s.%s is not an output; the outputs are the columns of %s" fn
+              out.out_name c.table.table c.name out.out_origin.table
+        | Any (Name (n, _)) -> n
+        | _ -> Error.fail "%s (%s): %s is not an output column" fn out.out_name (describe e))
+  in
+  let fields = out.fields in
+  let n = Array.length fields in
+  let rec find k =
+    if k >= n then
+      Error.fail "%s (%s): no output %s; the outputs are %s" fn out.out_name name
+        (String.concat ", " (Array.to_list (Array.map fst fields)))
+    else if String.equal (fst (Array.unsafe_get fields k)) name then k
+    else find (k + 1)
+  in
+  (name, find 0)
+
+let record_set_some : type a. record_out -> a t -> a -> unit =
+ fun out e v ->
+  match e with
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      write_val out c.index c.ty v
+  | _ -> (
+      let name, k = find_field_index ~fn:"Record.set" out e in
+      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+      match static_type e with
+      | None ->
+          Error.fail "Record.set (%s): the type of %s is not known here; write col ~ty" out.out_name
+            (describe e)
+      | Some ty -> (
+          match Type.equal ty declared with
+          | None ->
+              Error.fail "Record.set (%s): %s has type %s, used as %s" out.out_name name
+                (Type.to_string declared) (Type.to_string ty)
+          | Some Equal -> write_val out k ty v))
 
 let record_set : type a. record_out -> a t -> a option -> unit =
  fun out e v ->
   match e with
-  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.slots -> (
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.tags -> (
       match v with
-      | Some v -> Array.unsafe_set out.slots c.index (Set (c.ty, v))
-      | None -> Array.unsafe_set out.slots c.index Unset)
-  | _ ->
-  let name =
-    match e with
-    | Column c when c.table.id = out.out_origin.id -> c.name
-    | Name (n, _) -> n
-    | _ -> (
-        match strip e with
-        | Any (Column c) when c.table.id = out.out_origin.id -> c.name
-        | Any (Column c) ->
-            Error.fail "Record.set (%s): %s.%s is not an output; the outputs are the columns of %s"
-              out.out_name c.table.table c.name out.out_origin.table
-        | Any (Name (n, _)) -> n
-        | _ -> Error.fail "Record.set (%s): %s is not an output column" out.out_name (describe e))
-  in
-  let fields = out.fields in
-  let n = Array.length fields in
-  let rec find k =
-    if k >= n then
-      Error.fail "Record.set (%s): no output %s; the outputs are %s" out.out_name name
-        (String.concat ", " (Array.to_list (Array.map fst fields)))
-    else if fst (Array.unsafe_get fields k) = name then k
-    else find (k + 1)
-  in
-  let k = find 0 in
-  let (Type.Any declared) = snd (Array.unsafe_get fields k) in
-  match static_type e with
-  | None ->
-      Error.fail "Record.set (%s): the type of %s is not known here; write col ~ty" out.out_name
-        (describe e)
-  | Some ty -> (
-      match Type.equal ty declared with
+      | Some v -> write_val out c.index c.ty v
+      | None -> Array.unsafe_set out.tags c.index 0)
+  | _ -> (
+      let name, k = find_field_index ~fn:"Record.set" out e in
+      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+      match static_type e with
       | None ->
-          Error.fail "Record.set (%s): %s has type %s, used as %s" out.out_name name
-            (Type.to_string declared) (Type.to_string ty)
-      | Some Equal -> (
-          match v with
-          | Some v -> Array.unsafe_set out.slots k (Set (ty, v))
-          | None -> Array.unsafe_set out.slots k Unset))
+          Error.fail "Record.set (%s): the type of %s is not known here; write col ~ty" out.out_name
+            (describe e)
+      | Some ty -> (
+          match Type.equal ty declared with
+          | None ->
+              Error.fail "Record.set (%s): %s has type %s, used as %s" out.out_name name
+                (Type.to_string declared) (Type.to_string ty)
+          | Some Equal -> (
+              match v with
+              | Some v -> write_val out k ty v
+              | None -> Array.unsafe_set out.tags k 0)))
 
 let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
   match e with
-  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.slots ->
-      Array.unsafe_set out.slots c.index (Set_int_array arr)
-  | _ ->
-  let name =
-    match e with
-    | Column c when c.table.id = out.out_origin.id -> c.name
-    | Name (n, _) -> n
-    | _ -> (
-        match strip e with
-        | Any (Column c) when c.table.id = out.out_origin.id -> c.name
-        | Any (Column c) ->
-            Error.fail "Record.set_int_array (%s): %s.%s is not an output; the outputs are the columns of %s"
-              out.out_name c.table.table c.name out.out_origin.table
-        | Any (Name (n, _)) -> n
-        | _ -> Error.fail "Record.set_int_array (%s): %s is not an output column" out.out_name (describe e))
-  in
-  let fields = out.fields in
-  let n = Array.length fields in
-  let rec find k =
-    if k >= n then
-      Error.fail "Record.set_int_array (%s): no output %s; the outputs are %s" out.out_name name
-        (String.concat ", " (Array.to_list (Array.map fst fields)))
-    else if fst (Array.unsafe_get fields k) = name then k
-    else find (k + 1)
-  in
-  let k = find 0 in
-  let (Type.Any declared) = snd (Array.unsafe_get fields k) in
-  match Type.equal (Type.List Type.Int) declared with
-  | None ->
-      Error.fail "Record.set_int_array (%s): %s has type %s, used as int list" out.out_name name
-        (Type.to_string declared)
-  | Some Equal -> Array.unsafe_set out.slots k (Set_int_array arr)
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      Array.unsafe_set out.arr_vals c.index arr;
+      Array.unsafe_set out.tags c.index 5
+  | _ -> (
+      let name, k = find_field_index ~fn:"Record.set_int_array" out e in
+      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+      match Type.equal (Type.List Type.Int) declared with
+      | None ->
+          Error.fail "Record.set_int_array (%s): %s has type %s, used as int list" out.out_name name
+            (Type.to_string declared)
+      | Some Equal ->
+          Array.unsafe_set out.arr_vals k arr;
+          Array.unsafe_set out.tags k 5)
 
 let record_set_from_slice (type a) (out : record_out) (e : a t) (slice : a Slice.t) (row : int) =
-  let col, phys = Slice.column_and_row slice row in
+  let col = Slice.column slice and phys = Slice.physical slice row in
   match e with
-  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.slots ->
-      Array.unsafe_set out.slots c.index (Set_from_slice (Column.ty col, col, phys))
-  | _ ->
-      let name =
-        match e with
-        | Column c when c.table.id = out.out_origin.id -> c.name
-        | Name (n, _) -> n
-        | _ -> (
-            match strip e with
-            | Any (Column c) when c.table.id = out.out_origin.id -> c.name
-            | Any (Column c) ->
-                Error.fail
-                  "Record.copy_from (%s): %s.%s is not an output; the outputs are the columns of %s"
-                  out.out_name c.table.table c.name out.out_origin.table
-            | Any (Name (n, _)) -> n
-            | _ -> Error.fail "Record.copy_from (%s): %s is not an output column" out.out_name (describe e))
-      in
-      let fields = out.fields in
-      let n = Array.length fields in
-      let rec find k =
-        if k >= n then
-          Error.fail "Record.copy_from (%s): no output %s; the outputs are %s" out.out_name name
-            (String.concat ", " (Array.to_list (Array.map fst fields)))
-        else if fst (Array.unsafe_get fields k) = name then k
-        else find (k + 1)
-      in
-      let k = find 0 in
-      let (Type.Any declared) = snd (Array.unsafe_get fields k) in
+  | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      set_slot_from_column out c.index col phys
+  | _ -> (
+      let name, k = find_field_index ~fn:"Record.copy_from" out e in
+      let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
       match Type.equal (Column.ty col) declared with
       | None ->
           Error.fail "Record.copy_from (%s): %s has type %s, used as %s" out.out_name name
             (Type.to_string declared) (Type.to_string (Column.ty col))
-      | Some Equal -> Array.unsafe_set out.slots k (Set_from_slice (Column.ty col, col, phys))
+      | Some Equal -> set_slot_from_column out k col phys)
+
+let make_slot_writer (type a) ~clear_tag (out : record_out) (k : int) (bld : a Column.Builder.t) :
+    (unit -> unit) =
+  let tags = out.tags in
+  let slice_cols = out.slice_cols and slice_rows = out.slice_rows in
+  let ty = Column.Builder.ty bld in
+  let cached_any = ref dummy_col in
+  let cached_col : a Column.t option ref = ref None in
+  let add_from_slice () =
+    let any = Array.unsafe_get slice_cols k in
+    let col =
+      match !cached_col with
+      | Some c when any == !cached_any -> c
+      | _ -> (
+          let (Column.Any c) = any in
+          match Type.equal (Column.ty c) ty with
+          | Some Equal ->
+              cached_any := any;
+              cached_col := Some c;
+              c
+          | None -> assert false)
+    in
+    Column.Builder.add_from bld col (Array.unsafe_get slice_rows k)
+  in
+  match ty with
+  | Type.Int ->
+      let int_vals = out.int_vals in
+      fun () ->
+        let t = Array.unsafe_get tags k in
+        if clear_tag then Array.unsafe_set tags k 0;
+        if t = 1 then Column.Builder.add_int bld (Array.unsafe_get int_vals k)
+        else if t = 0 then Column.Builder.add_null bld
+        else if t = 6 then add_from_slice ()
+        else assert false
+  | Type.Float ->
+      let float_vals = out.float_vals in
+      fun () ->
+        let t = Array.unsafe_get tags k in
+        if clear_tag then Array.unsafe_set tags k 0;
+        if t = 2 then Column.Builder.add_float bld (Array.unsafe_get float_vals k)
+        else if t = 0 then Column.Builder.add_null bld
+        else if t = 6 then add_from_slice ()
+        else assert false
+  | Type.Bool ->
+      let int_vals = out.int_vals in
+      fun () ->
+        let t = Array.unsafe_get tags k in
+        if clear_tag then Array.unsafe_set tags k 0;
+        if t = 3 then Column.Builder.add_bool bld (Array.unsafe_get int_vals k <> 0)
+        else if t = 0 then Column.Builder.add_null bld
+        else if t = 6 then add_from_slice ()
+        else assert false
+  | Type.String ->
+      let str_vals = out.str_vals in
+      fun () ->
+        let t = Array.unsafe_get tags k in
+        if clear_tag then Array.unsafe_set tags k 0;
+        if t = 4 then Column.Builder.add_string bld (Array.unsafe_get str_vals k)
+        else if t = 0 then Column.Builder.add_null bld
+        else if t = 6 then add_from_slice ()
+        else assert false
+  | Type.List Type.Int ->
+      let arr_vals = out.arr_vals and slots = out.slots in
+      fun () ->
+        let t = Array.unsafe_get tags k in
+        if clear_tag then Array.unsafe_set tags k 0;
+        if t = 5 then Column.Builder.add_int_array bld (Array.unsafe_get arr_vals k)
+        else if t = 6 then add_from_slice ()
+        else if t = 0 then Column.Builder.add_null bld
+        else (
+          match Array.unsafe_get slots k with
+          | Set (ty', v) -> (
+              match Type.equal ty' (Type.List Type.Int) with
+              | Some Equal -> Column.Builder.add bld v
+              | None -> assert false)
+          | Unset -> Column.Builder.add_null bld)
+  | _ ->
+      let slots = out.slots in
+      fun () ->
+        let t = Array.unsafe_get tags k in
+        if clear_tag then Array.unsafe_set tags k 0;
+        if t = 0 then Column.Builder.add_null bld
+        else if t = 6 then add_from_slice ()
+        else
+          match Array.unsafe_get slots k with
+          | Set (ty', v) -> (
+              match Type.equal ty' ty with
+              | Some Equal -> Column.Builder.add bld v
+              | None -> assert false)
+          | Unset -> Column.Builder.add_null bld
+
+let copy_slot_to_builder (type a) (out : record_out) (k : int) (bld : a Column.Builder.t) =
+  let t = Array.unsafe_get out.tags k in
+  if t = 0 then Column.Builder.add_null bld
+  else
+    match Column.Builder.ty bld with
+    | Type.Int ->
+        if t = 1 then Column.Builder.add_int bld (Array.unsafe_get out.int_vals k)
+        else if t = 6 then
+          let (Column.Any col) = Array.unsafe_get out.slice_cols k in
+          match Type.equal (Column.ty col) Type.Int with
+          | Some Equal -> Column.Builder.add_from bld col (Array.unsafe_get out.slice_rows k)
+          | None -> assert false
+        else assert false
+    | Type.Float ->
+        if t = 2 then Column.Builder.add_float bld (Array.unsafe_get out.float_vals k)
+        else if t = 6 then
+          let (Column.Any col) = Array.unsafe_get out.slice_cols k in
+          match Type.equal (Column.ty col) Type.Float with
+          | Some Equal -> Column.Builder.add_from bld col (Array.unsafe_get out.slice_rows k)
+          | None -> assert false
+        else assert false
+    | Type.Bool ->
+        if t = 3 then Column.Builder.add_bool bld (Array.unsafe_get out.int_vals k <> 0)
+        else if t = 6 then
+          let (Column.Any col) = Array.unsafe_get out.slice_cols k in
+          match Type.equal (Column.ty col) Type.Bool with
+          | Some Equal -> Column.Builder.add_from bld col (Array.unsafe_get out.slice_rows k)
+          | None -> assert false
+        else assert false
+    | Type.String ->
+        if t = 4 then Column.Builder.add_string bld (Array.unsafe_get out.str_vals k)
+        else if t = 6 then
+          let (Column.Any col) = Array.unsafe_get out.slice_cols k in
+          match Type.equal (Column.ty col) Type.String with
+          | Some Equal -> Column.Builder.add_from bld col (Array.unsafe_get out.slice_rows k)
+          | None -> assert false
+        else assert false
+    | Type.List Type.Int ->
+        if t = 5 then Column.Builder.add_int_array bld (Array.unsafe_get out.arr_vals k)
+        else if t = 6 then
+          let (Column.Any col) = Array.unsafe_get out.slice_cols k in
+          match Type.equal (Column.ty col) (Type.List Type.Int) with
+          | Some Equal -> Column.Builder.add_from bld col (Array.unsafe_get out.slice_rows k)
+          | None -> assert false
+        else (
+          match Array.unsafe_get out.slots k with
+          | Set (ty', v) -> (
+              match Type.equal ty' (Type.List Type.Int) with
+              | Some Equal -> Column.Builder.add bld v
+              | None -> assert false)
+          | Unset -> Column.Builder.add_null bld)
+    | ty ->
+        if t = 6 then
+          let (Column.Any col) = Array.unsafe_get out.slice_cols k in
+          match Type.equal (Column.ty col) ty with
+          | Some Equal -> Column.Builder.add_from bld col (Array.unsafe_get out.slice_rows k)
+          | None -> assert false
+        else (
+          match Array.unsafe_get out.slots k with
+          | Set (ty', v) -> (
+              match Type.equal ty' ty with
+              | Some Equal -> Column.Builder.add bld v
+              | None -> assert false)
+          | Unset -> Column.Builder.add_null bld)

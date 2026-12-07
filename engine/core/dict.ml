@@ -413,7 +413,7 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in
     let src_sz = size src in
-    if src_sz <= max 4096 (len * 2) then begin
+    if len >= 16 && src_sz <= max 256 (len * 4) then begin
       let remap = Array.make src_sz (-1l) in
       match validity with
       | None ->
@@ -462,6 +462,245 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
               let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
               A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get src sc)))
           done
+
+let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
+    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
+  if len > 0 then
+    Mutex.protect dst.lock @@ fun () ->
+    let ix = index dst in
+    let src_sz = size src in
+    if len >= 16 && src_sz <= max 256 (len * 4) then begin
+      let remap = Array.make src_sz (-1l) in
+      match validity with
+      | None ->
+          for k = 0 to len - 1 do
+            let r = Array.unsafe_get rows k in
+            let sc = Int32.to_int (A.unsafe_get src_codes r) in
+            let dc = Array.unsafe_get remap sc in
+            let dc =
+              if dc <> -1l then dc
+              else begin
+                let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+                Array.unsafe_set remap sc c;
+                c
+              end
+            in
+            A.unsafe_set dst_codes (dpos + k) dc
+          done
+      | Some v ->
+          for k = 0 to len - 1 do
+            let r = Array.unsafe_get rows k in
+            if A.unsafe_get v r = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+            else begin
+              let sc = Int32.to_int (A.unsafe_get src_codes r) in
+              let dc = Array.unsafe_get remap sc in
+              let dc =
+                if dc <> -1l then dc
+                else begin
+                  let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+                  Array.unsafe_set remap sc c;
+                  c
+                end
+              in
+              A.unsafe_set dst_codes (dpos + k) dc
+            end
+          done
+    end
+    else
+      match validity with
+      | None ->
+          for k = 0 to len - 1 do
+            let sc = Int32.to_int (A.unsafe_get src_codes (Array.unsafe_get rows k)) in
+            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get src sc)))
+          done
+      | Some v ->
+          for k = 0 to len - 1 do
+            let r = Array.unsafe_get rows k in
+            if A.unsafe_get v r = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+            else
+              let sc = Int32.to_int (A.unsafe_get src_codes r) in
+              A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get src sc)))
+          done
+
+let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
+    ~(src_codes : Engine_buffer.int32s) ~(rows : int array) ~(dst_codes : Engine_buffer.int32s)
+    ~dpos ~len ~total_elems =
+  if total_elems > 0 then
+    Mutex.protect dst.lock @@ fun () ->
+    let ix = index dst in
+    let src_sz = size src in
+    let pos = ref dpos in
+    if total_elems >= 16 && src_sz <= max 256 (total_elems * 4) then begin
+      let remap = Array.make src_sz (-1l) in
+      for k = 0 to len - 1 do
+        let r = Array.unsafe_get rows k in
+        let lo = Int64.to_int (A.unsafe_get src_offsets r) in
+        let hi = Int64.to_int (A.unsafe_get src_offsets (r + 1)) in
+        for e = lo to hi - 1 do
+          let sc = Int32.to_int (A.unsafe_get src_codes e) in
+          let dc = Array.unsafe_get remap sc in
+          let dc =
+            if dc <> -1l then dc
+            else begin
+              let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+              Array.unsafe_set remap sc c;
+              c
+            end
+          in
+          A.unsafe_set dst_codes !pos dc;
+          incr pos
+        done
+      done
+    end
+    else
+      for k = 0 to len - 1 do
+        let r = Array.unsafe_get rows k in
+        let lo = Int64.to_int (A.unsafe_get src_offsets r) in
+        let hi = Int64.to_int (A.unsafe_get src_offsets (r + 1)) in
+        for e = lo to hi - 1 do
+          let sc = Int32.to_int (A.unsafe_get src_codes e) in
+          A.unsafe_set dst_codes !pos (Int32.of_int (add_unlocked dst ix (get src sc)));
+          incr pos
+        done
+      done
+
+let remap_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
+    ~(chunk_codes : Engine_buffer.int32s array) ~(validities : Engine_buffer.uint8s option array)
+    ~no_validity ~nulls ~(ids : int array) ~(offsets : int array)
+    ~(dst_codes : Engine_buffer.int32s) =
+  let n = Array.length ids in
+  if n > 0 then
+    Mutex.protect dst.lock @@ fun () ->
+    let ix = index dst in
+    let nd = Array.length uniq_dicts in
+    let remaps : int32 array array = Array.make nd [||] in
+    let hits = Array.make nd 0 in
+    let limit = max 1024 (n * 4) in
+    let translate u src sc =
+      let r = Array.unsafe_get remaps u in
+      if Array.length r > 0 then
+        let dc = Array.unsafe_get r sc in
+        if dc <> -1l then dc
+        else begin
+          let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+          Array.unsafe_set r sc c;
+          c
+        end
+      else begin
+        let h = Array.unsafe_get hits u + 1 in
+        Array.unsafe_set hits u h;
+        let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
+        if h = 8 then begin
+          let sz = size src in
+          if sz <= limit then begin
+            let r = Array.make sz (-1l) in
+            Array.unsafe_set r sc c;
+            Array.unsafe_set remaps u r
+          end
+        end;
+        c
+      end
+    in
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if nulls && c < 0 then A.unsafe_set dst_codes k 0l
+      else
+        let row = Array.unsafe_get offsets k in
+        let is_valid =
+          if no_validity then true
+          else
+            match Array.unsafe_get validities c with
+            | None -> true
+            | Some v -> A.unsafe_get v row <> 0
+        in
+        if not is_valid then A.unsafe_set dst_codes k 0l
+        else
+          let u = Array.unsafe_get dict_idx c in
+          let src = Array.unsafe_get uniq_dicts u in
+          let sc = Int32.to_int (A.unsafe_get (Array.unsafe_get chunk_codes c) row) in
+          A.unsafe_set dst_codes k (translate u src sc)
+    done
+
+let remap_list_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
+    ~(chunk_offs : Engine_buffer.int64s array) ~(chunk_codes : Engine_buffer.int32s array)
+    ~(validities : Engine_buffer.uint8s option array) ~no_validity ~nulls ~(ids : int array)
+    ~(offsets : int array) ~(dst_codes : Engine_buffer.int32s) ~total_elems =
+  let n = Array.length ids in
+  if total_elems > 0 && n > 0 then
+    Mutex.protect dst.lock @@ fun () ->
+    let ix = index dst in
+    let nd = Array.length uniq_dicts in
+    let remaps : int32 array array = Array.make nd [||] in
+    let hits = Array.make nd 0 in
+    let limit = max 1024 (total_elems * 4) in
+    let pos = ref 0 in
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if (not nulls) || c >= 0 then begin
+        let row = Array.unsafe_get offsets k in
+        let is_valid =
+          if no_validity then true
+          else
+            match Array.unsafe_get validities c with
+            | None -> true
+            | Some v -> A.unsafe_get v row <> 0
+        in
+        if is_valid then begin
+          let co = Array.unsafe_get chunk_offs c in
+          let lo = Int64.to_int (A.unsafe_get co row) in
+          let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
+          if hi > lo then begin
+            let u = Array.unsafe_get dict_idx c in
+            let src = Array.unsafe_get uniq_dicts u in
+            let scs = Array.unsafe_get chunk_codes c in
+            let r = Array.unsafe_get remaps u in
+            if Array.length r > 0 then
+              for e = lo to hi - 1 do
+                let sc = Int32.to_int (A.unsafe_get scs e) in
+                let dc = Array.unsafe_get r sc in
+                let dc =
+                  if dc <> -1l then dc
+                  else begin
+                    let dc = Int32.of_int (add_unlocked dst ix (get src sc)) in
+                    Array.unsafe_set r sc dc;
+                    dc
+                  end
+                in
+                A.unsafe_set dst_codes !pos dc;
+                incr pos
+              done
+            else begin
+              let h = Array.unsafe_get hits u + (hi - lo) in
+              Array.unsafe_set hits u h;
+              if h >= 8 && size src <= limit then begin
+                let r = Array.make (size src) (-1l) in
+                Array.unsafe_set remaps u r;
+                for e = lo to hi - 1 do
+                  let sc = Int32.to_int (A.unsafe_get scs e) in
+                  let dc = Array.unsafe_get r sc in
+                  let dc =
+                    if dc <> -1l then dc
+                    else begin
+                      let dc = Int32.of_int (add_unlocked dst ix (get src sc)) in
+                      Array.unsafe_set r sc dc;
+                      dc
+                    end
+                  in
+                  A.unsafe_set dst_codes !pos dc;
+                  incr pos
+                done
+              end
+              else
+                for e = lo to hi - 1 do
+                  let sc = Int32.to_int (A.unsafe_get scs e) in
+                  A.unsafe_set dst_codes !pos (Int32.of_int (add_unlocked dst ix (get src sc)));
+                  incr pos
+                done
+            end
+          end
+        end
+      end
+    done
 
 let compare_chars_str (data : chars) o n1 s =
   let n2 = String.length s in

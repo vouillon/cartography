@@ -149,6 +149,10 @@ module Builder : sig
   val ty : 'a t -> 'a Type.t
   val length : _ t -> int
   val add : 'a t -> 'a -> unit
+  val add_int : int t -> int -> unit
+  val add_float : float t -> float -> unit
+  val add_bool : bool t -> bool -> unit
+  val add_string : string t -> string -> unit
   val add_int_array : int list t -> int array -> unit
   val add_null : _ t -> unit
 

@@ -176,7 +176,7 @@ end
 module Record = struct
   type t = P.Expr.record_out
 
-  let set r e v = P.Expr.record_set r e (Some v)
+  let set r e v = P.Expr.record_set_some r e v
   let set_opt r e v = P.Expr.record_set r e v
   let set_int_array r e arr = P.Expr.record_set_int_array r e arr
   let copy_from r e s row = P.Expr.record_set_from_slice r e s row
@@ -470,10 +470,24 @@ module Q = struct
                 match D.Column.data c with
                 | D.Column.Lists { offsets; values } ->
                     let val_opt = D.Column.validity c in
-                    let elt = D.Column.ty values in
-                    let set_elt (r : P.Expr.record_out) j idx =
-                      Array.unsafe_set r.slots j
-                        (P.Expr.Set (elt, D.Column.get values idx))
+                    let set_elt : P.Expr.record_out -> int -> int -> unit =
+                      match D.Column.data values with
+                      | D.Column.Ints buf ->
+                          fun r j idx ->
+                            P.Expr.set_slot_int r j (Int64.to_int (Bigarray.Array1.unsafe_get buf idx))
+                      | D.Column.Ints32 buf ->
+                          fun r j idx ->
+                            P.Expr.set_slot_int r j (Int32.to_int (Bigarray.Array1.unsafe_get buf idx))
+                      | D.Column.Floats buf ->
+                          fun r j idx ->
+                            P.Expr.set_slot_float r j (Bigarray.Array1.unsafe_get buf idx)
+                      | D.Column.Bools buf ->
+                          fun r j idx ->
+                            P.Expr.set_slot_bool r j (Bigarray.Array1.unsafe_get buf idx <> 0)
+                      | D.Column.Strings _ ->
+                          fun r j idx -> P.Expr.set_slot_from_column r j values idx
+                      | D.Column.Lists _ ->
+                          fun r j idx -> P.Expr.set_slot_from_column r j values idx
                     in
                     (offsets, val_opt, set_elt)
                 | _ -> assert false)
