@@ -226,12 +226,18 @@ module Builder = struct
   type 'col column = 'col t
 
   (* Growable buffers: the capacity is the buffer's length. *)
-  let grow kind buf needed =
+  let grow (type a b) (kind : (a, b) Bigarray.kind) (buf : (a, b) B.t) needed : (a, b) B.t =
     let cap = B.length buf in
     if needed <= cap then buf
     else begin
       let buf' = B.create kind (max needed (2 * cap)) in
-      A.blit buf (B.sub buf' ~pos:0 ~len:cap);
+      if cap > 0 then (
+        match kind with
+        | Bigarray.Int32 -> B.unsafe_blit_i32 buf 0 buf' 0 cap
+        | Bigarray.Int64 -> B.unsafe_blit_i64 buf 0 buf' 0 cap
+        | Bigarray.Float64 -> B.unsafe_blit_f64 buf 0 buf' 0 cap
+        | Bigarray.Int8_unsigned -> B.unsafe_blit_u8 buf 0 buf' 0 cap
+        | _ -> A.blit buf (B.sub buf' ~pos:0 ~len:cap));
       buf'
     end
 
@@ -251,7 +257,7 @@ module Builder = struct
     if needed > cap then begin
       let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
       let b' = B.create B.int32 cap' in
-      if cap > 0 then A.blit s.buf32 (B.sub b' ~pos:0 ~len:cap);
+      if cap > 0 then B.unsafe_blit_i32 s.buf32 0 b' 0 cap;
       s.buf32 <- b'
     end
 
@@ -260,7 +266,7 @@ module Builder = struct
     if needed > cap then begin
       let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
       let b' = B.create B.int64 cap' in
-      if cap > 0 then A.blit s.buf64 (B.sub b' ~pos:0 ~len:cap);
+      if cap > 0 then B.unsafe_blit_i64 s.buf64 0 b' 0 cap;
       s.buf64 <- b'
     end
 
@@ -476,37 +482,35 @@ module Builder = struct
         A.set s.offsets (n + 1) (A.get s.offsets n));
     b.length <- n + 1
 
-  (* [dst.{dpos + k} <- src.{spos + k}]: a loop for short ranges, where
-     creating sub-arrays for a blit costs more than the copy. One function per
-     element kind: a loop polymorphic in the kind compiles to a C call and an
-     allocation per element. *)
+  (* [dst.{dpos + k} <- src.{spos + k}]: inline loop for tiny ranges (avoids C/memmove
+     call and size-dispatch overhead on 2..16-element lists); zero-alloc C memmove above. *)
   let copy_i64 (src : B.int64s) spos (dst : B.int64s) dpos len =
-    if len < 64 then
+    if len <= 8 then
       for k = 0 to len - 1 do
         A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
       done
-    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+    else B.unsafe_blit_i64 src spos dst dpos len
 
   let copy_f64 (src : B.float64s) spos (dst : B.float64s) dpos len =
-    if len < 64 then
+    if len <= 8 then
       for k = 0 to len - 1 do
         A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
       done
-    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+    else B.unsafe_blit_f64 src spos dst dpos len
 
   let copy_u8 (src : B.uint8s) spos (dst : B.uint8s) dpos len =
-    if len < 128 then
+    if len <= 16 then
       for k = 0 to len - 1 do
         A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
       done
-    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+    else B.unsafe_blit_u8 src spos dst dpos len
 
   let copy_i32 (src : B.int32s) spos (dst : B.int32s) dpos len =
-    if len < 128 then
+    if len <= 16 then
       for k = 0 to len - 1 do
         A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
       done
-    else A.blit (A.sub src spos len) (A.sub dst dpos len)
+    else B.unsafe_blit_i32 src spos dst dpos len
 
   let rec append : type a. a t -> a column -> pos:int -> len:int -> unit =
    fun b c ~pos ~len ->
@@ -517,11 +521,11 @@ module Builder = struct
       let bv = b.validity in
       match c.validity with
       | None ->
-          if len < 128 then
+          if len <= 16 then
             for k = 0 to len - 1 do
               A.unsafe_set bv (n + k) 1
             done
-          else A.fill (A.sub bv n len) 1
+          else B.unsafe_fill_u8 bv n len 1
       | Some v ->
           copy_u8 v pos bv n len;
           for k = 0 to len - 1 do
@@ -595,11 +599,11 @@ module Builder = struct
           let bv = b.validity in
           match c.validity with
           | None ->
-              if len < 128 then
+              if len <= 16 then
                 for k = 0 to len - 1 do
                   A.unsafe_set bv (n + k) 1
                 done
-              else A.fill (A.sub bv n len) 1
+              else B.unsafe_fill_u8 bv n len 1
           | Some v ->
               for k = 0 to len - 1 do
                 let ok = A.unsafe_get v (Array.unsafe_get rows k) in

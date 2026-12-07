@@ -83,8 +83,10 @@ let polygon_classes_and_centres t =
        (fun b ->
          let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys) in
          let vc = Slice.String_list_codes.of_slice (Batch.column b P.tag_values) in
-         let x0_c = Batch.column b P.min_lon and x1_c = Batch.column b P.max_lon in
-         let y0_c = Batch.column b P.min_lat and y1_c = Batch.column b P.max_lat in
+         let x0_v = Slice.Int.of_slice (Batch.column b P.min_lon)
+         and x1_v = Slice.Int.of_slice (Batch.column b P.max_lon) in
+         let y0_v = Slice.Int.of_slice (Batch.column b P.min_lat)
+         and y1_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
          let k_name = Slice.String_list_codes.find_code kc "name" in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
          fun row out ->
@@ -103,9 +105,9 @@ let polygon_classes_and_centres t =
            in
            Rows.add out (fun o ->
                Record.set o Cls_centre.cls flagged;
-               if c >= 0 && Style.has_fill c && not (Slice.is_null x0_c row) then begin
-                 Record.set o Cls_centre.lon ((Slice.get x0_c row + Slice.get x1_c row) / 2);
-                 Record.set o Cls_centre.lat ((Slice.get y0_c row + Slice.get y1_c row) / 2)
+               if c >= 0 && Style.has_fill c && not (Slice.Int.is_null x0_v row) then begin
+                 Record.set o Cls_centre.lon ((Slice.Int.get x0_v row + Slice.Int.get x1_v row) / 2);
+                 Record.set o Cls_centre.lat ((Slice.Int.get y0_v row + Slice.Int.get y1_v row) / 2)
                end))
   |> Q.select [ Cls_centre.cls; Cls_centre.lon; Cls_centre.lat ]
 
@@ -236,13 +238,14 @@ let extent t =
   |> Q.iter_batches (fun b ->
          let len = Batch.length b in
          if len > 0 then begin
-           let cc = Batch.column b Cls_centre.cls in
-           let lc = Batch.column b Cls_centre.lon and tc = Batch.column b Cls_centre.lat in
+           let cc = Slice.Int.of_slice (Batch.column b Cls_centre.cls) in
+           let lc = Slice.Int.of_slice (Batch.column b Cls_centre.lon)
+           and tc = Slice.Int.of_slice (Batch.column b Cls_centre.lat) in
            (match cls_ba with
            | Some ba ->
                let base = !row_idx in
                for i = 0 to len - 1 do
-                 let c = Slice.get cc i in
+                 let c = Slice.Int.get cc i in
                  A.unsafe_set ba (base + i) (if c < 0 then 255 else c)
                done
            | None -> ());
@@ -250,8 +253,8 @@ let extent t =
            (* Count filled rows in this batch before buffering. *)
            let kept = ref 0 in
            for i = 0 to len - 1 do
-             let c = Slice.get cc i in
-             if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.is_null lc i) then incr kept
+             let c = Slice.Int.get cc i in
+             if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.Int.is_null lc i) then incr kept
            done;
            let klen = !kept in
            if klen > 0 then begin
@@ -259,9 +262,9 @@ let extent t =
              if !hist_mode then begin
                let lh = !lon_hist and th = !lat_hist in
                for i = 0 to len - 1 do
-                 let c = Slice.get cc i in
-                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.is_null lc i) then begin
-                   let bx = bucket_of (Slice.get lc i) and by = bucket_of (Slice.get tc i) in
+                 let c = Slice.Int.get cc i in
+                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.Int.is_null lc i) then begin
+                   let bx = bucket_of (Slice.Int.get lc i) and by = bucket_of (Slice.Int.get tc i) in
                    Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
                    Array.unsafe_set th by (Array.unsafe_get th by + 1)
                  end
@@ -273,11 +276,11 @@ let extent t =
                let xs = !lons and ys = !lats in
                let w = ref !n in
                for i = 0 to len - 1 do
-                 let c = Slice.get cc i in
-                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.is_null lc i) then begin
+                 let c = Slice.Int.get cc i in
+                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.Int.is_null lc i) then begin
                    let pos = !w in
-                   A.unsafe_set xs pos (Int32.of_int (Slice.get lc i));
-                   A.unsafe_set ys pos (Int32.of_int (Slice.get tc i));
+                   A.unsafe_set xs pos (Int32.of_int (Slice.Int.get lc i));
+                   A.unsafe_set ys pos (Int32.of_int (Slice.Int.get tc i));
                    w := pos + 1
                  end
                done;

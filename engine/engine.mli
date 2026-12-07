@@ -332,6 +332,33 @@ module Slice : sig
   val int_list_min_max_opt : int list t -> int -> (int * int) option
   val to_list : 'a t -> 'a list
 
+  module Int : sig
+    type view = Engine_core.Slice.Int.view
+
+    val of_slice : int t -> view
+    val is_null : view -> int -> bool
+    val get : view -> int -> int
+  end
+
+  module Bool : sig
+    type view = Engine_core.Slice.Bool.view
+
+    val of_slice : bool t -> view
+    val is_null : view -> int -> bool
+    val get : view -> int -> bool
+  end
+
+  module String_codes : sig
+    type codes = Engine_core.Slice.String_codes.codes
+
+    val of_slice : string t -> codes
+    val same_dict : codes -> codes -> bool
+    val dict_size : codes -> int
+    val find_code : codes -> string -> int
+    val get_string : codes -> int -> string
+    val code : codes -> int -> int
+  end
+
   module Int_list : sig
     type view
 

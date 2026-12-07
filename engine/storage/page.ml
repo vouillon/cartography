@@ -84,7 +84,7 @@ let encode_delta_plan w x ~pos ~len bases widths =
 let encode_plain w x ~pos ~len =
   Words.push w plain;
   let dst = Words.reserve w len in
-  A.blit (A.sub x pos len) (A.sub (Words.buffer w) dst len)
+  if len > 0 then B.unsafe_blit_i64 x pos (Words.buffer w) dst len
 
 (* Counts runs, bailing out early once the count exceeds [limit]. *)
 let count_runs_bounded (x : B.int64s) ~pos ~len ~limit =

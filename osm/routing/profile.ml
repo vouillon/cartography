@@ -224,3 +224,150 @@ let routable tags =
     all
 
 let time_ds ~length_dm ~speed_kmh = ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)
+
+let way_keys =
+  [|
+    "route";          (* 0 *)
+    "highway";        (* 1 *)
+    "area";           (* 2 *)
+    "maxspeed";       (* 3 *)
+    "oneway";         (* 4 *)
+    "junction";       (* 5 *)
+    "motorcar";       (* 6 *)
+    "motor_vehicle";  (* 7 *)
+    "vehicle";        (* 8 *)
+    "access";         (* 9 *)
+    "bicycle";        (* 10 *)
+    "oneway:bicycle"; (* 11 *)
+    "cycleway";       (* 12 *)
+    "cycleway:left";  (* 13 *)
+    "cycleway:right"; (* 14 *)
+    "cycleway:both";  (* 15 *)
+    "foot";           (* 16 *)
+    "oneway:foot";    (* 17 *)
+  |]
+
+let car_class_speed = function
+  | "motorway" -> 110
+  | "motorway_link" | "secondary" -> 60
+  | "trunk" -> 90
+  | "trunk_link" | "tertiary" -> 50
+  | "primary" -> 70
+  | "primary_link" -> 45
+  | "secondary_link" | "unclassified" -> 40
+  | "tertiary_link" -> 35
+  | "residential" | "road" -> 30
+  | "service" -> 15
+  | "living_street" | "ferry" -> 10
+  | _ -> 0
+
+let bike_class_speed = function
+  | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary" | "secondary_link"
+  | "tertiary" | "tertiary_link" | "unclassified" | "residential" | "cycleway" -> 18
+  | "road" | "service" -> 15
+  | "track" | "path" -> 12
+  | "living_street" | "ferry" -> 10
+  | "footway" | "pedestrian" -> 6
+  | _ -> 0
+
+let foot_class_speed = function
+  | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary" | "secondary_link"
+  | "tertiary" | "tertiary_link" | "unclassified" | "residential" | "road" | "living_street"
+  | "service" | "track" | "path" | "cycleway" | "footway" | "pedestrian" | "bridleway" -> 5
+  | "steps" -> 3
+  | "ferry" -> 10
+  | _ -> 0
+
+let rec decision_slots (s : string option array) = function
+  | [] -> None
+  | i :: rest -> (
+      match Array.unsafe_get s i with
+      | Some v when is_denied v -> Some false
+      | Some v when is_allowed v -> Some true
+      | _ -> decision_slots s rest)
+
+let vehicle_dir_slots (s : string option array) cls sp =
+  match oneway_rule (Array.unsafe_get s 4) sp with
+  | Some d -> d
+  | None ->
+      let is_roundabout =
+        match Array.unsafe_get s 5 with
+        | Some ("roundabout" | "circular") -> true
+        | _ -> false
+      in
+      if is_roundabout || String.equal cls "motorway" || String.equal cls "motorway_link" then
+        fwd sp
+      else both sp
+
+let is_opposite_cycleway = function
+  | Some ("opposite" | "opposite_lane" | "opposite_track") -> true
+  | _ -> false
+
+let bike_dir_slots (s : string option array) cls sp =
+  match oneway_rule (Array.unsafe_get s 11) sp with
+  | Some d -> d
+  | None ->
+      if
+        is_opposite_cycleway (Array.unsafe_get s 12)
+        || is_opposite_cycleway (Array.unsafe_get s 13)
+        || is_opposite_cycleway (Array.unsafe_get s 14)
+        || is_opposite_cycleway (Array.unsafe_get s 15)
+      then both sp
+      else vehicle_dir_slots s cls sp
+
+let foot_dir_slots (s : string option array) sp =
+  match Array.unsafe_get s 17 with
+  | Some ("yes" | "true" | "1") -> fwd sp
+  | Some ("-1" | "reverse") -> bwd sp
+  | Some ("reversible" | "alternating") -> closed
+  | _ -> both sp
+
+let car_access_slots = [ 6; 7; 8; 9 ]
+let bike_access_slots = [ 10; 8; 9 ]
+let foot_access_slots = [ 16; 9 ]
+
+let way_from_slots (s : string option array) =
+  let cls =
+    match Array.unsafe_get s 0 with
+    | Some "ferry" -> Some "ferry"
+    | _ -> Array.unsafe_get s 1
+  in
+  match cls with
+  | None -> (closed, closed, closed)
+  | Some cls -> (
+      match Array.unsafe_get s 2 with
+      | Some "yes" -> (closed, closed, closed)
+      | _ ->
+          let is_ferry = String.equal cls "ferry" in
+          let ms_parsed = ref false in
+          let ms_val = ref None in
+          let get_ms () =
+            if not !ms_parsed then begin
+              ms_parsed := true;
+              if not is_ferry then
+                match Array.unsafe_get s 3 with
+                | Some v -> ms_val := parse_maxspeed v
+                | None -> ()
+            end;
+            !ms_val
+          in
+          let car_sp =
+            let base = car_class_speed cls in
+            if base = 0 || decision_slots s car_access_slots = Some false then closed
+            else
+              let sp = match get_ms () with Some m -> m | None -> base in
+              vehicle_dir_slots s cls sp
+          in
+          let bike_sp =
+            let base = bike_class_speed cls in
+            if base = 0 || decision_slots s bike_access_slots = Some false then closed
+            else
+              let sp = match get_ms () with Some m -> min base m | None -> base in
+              bike_dir_slots s cls sp
+          in
+          let foot_sp =
+            let base = foot_class_speed cls in
+            if base = 0 || decision_slots s foot_access_slots = Some false then closed
+            else foot_dir_slots s base
+          in
+          (car_sp, bike_sp, foot_sp))

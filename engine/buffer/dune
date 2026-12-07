@@ -1,2 +1,5 @@
 (library
- (name engine_buffer))
+ (name engine_buffer)
+ (foreign_stubs
+  (language c)
+  (names buffer_stubs)))

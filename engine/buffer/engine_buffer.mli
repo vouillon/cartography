@@ -35,3 +35,9 @@ val check_range : (_, _) t -> pos:int -> len:int -> unit
 (** Checks that [pos, pos + len) is a valid range of the buffer, before a
     kernel accesses it without bounds checks.
     @raise Invalid_argument otherwise. *)
+
+val unsafe_blit_i32 : int32s -> int -> int32s -> int -> int -> unit
+val unsafe_blit_i64 : int64s -> int -> int64s -> int -> int -> unit
+val unsafe_blit_f64 : float64s -> int -> float64s -> int -> int -> unit
+val unsafe_blit_u8 : uint8s -> int -> uint8s -> int -> int -> unit
+val unsafe_fill_u8 : uint8s -> int -> int -> int -> unit

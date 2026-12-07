@@ -49,3 +49,27 @@ let check_range b ~pos ~len =
 let sub b ~pos ~len =
   check_range b ~pos ~len;
   A.sub b pos len
+
+external blit_bytes :
+  ('a, 'b) t -> (int[@untagged]) -> ('a, 'b) t -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_blit_bytes_byte" "caml_ebuf_blit_bytes"
+[@@noalloc]
+
+external fill_u8_raw :
+  uint8s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_fill_u8_byte" "caml_ebuf_fill_u8"
+[@@noalloc]
+
+let unsafe_blit_i32 (src : int32s) spos (dst : int32s) dpos len =
+  blit_bytes src (spos lsl 2) dst (dpos lsl 2) (len lsl 2)
+
+let unsafe_blit_i64 (src : int64s) spos (dst : int64s) dpos len =
+  blit_bytes src (spos lsl 3) dst (dpos lsl 3) (len lsl 3)
+
+let unsafe_blit_f64 (src : float64s) spos (dst : float64s) dpos len =
+  blit_bytes src (spos lsl 3) dst (dpos lsl 3) (len lsl 3)
+
+let unsafe_blit_u8 (src : uint8s) spos (dst : uint8s) dpos len =
+  blit_bytes src spos dst dpos len
+
+let unsafe_fill_u8 (dst : uint8s) pos len v = fill_u8_raw dst pos len v

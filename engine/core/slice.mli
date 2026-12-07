@@ -49,6 +49,36 @@ val physical : 'a t -> int -> int
 (** Physical row index in {!column} for logical row [k].
     @raise Invalid_argument if [k] is out of bounds. *)
 
+(** Direct read-only view over an [int] slice, avoiding polymorphic dispatch. *)
+module Int : sig
+  type view
+
+  val of_slice : int t -> view
+  val is_null : view -> int -> bool
+  val get : view -> int -> int
+end
+
+(** Direct read-only view over a [bool] slice, avoiding polymorphic dispatch. *)
+module Bool : sig
+  type view
+
+  val of_slice : bool t -> view
+  val is_null : view -> int -> bool
+  val get : view -> int -> bool
+end
+
+(** Direct read-only view over the dictionary codes of a [string] slice. *)
+module String_codes : sig
+  type codes
+
+  val of_slice : string t -> codes
+  val same_dict : codes -> codes -> bool
+  val dict_size : codes -> int
+  val find_code : codes -> string -> int
+  val get_string : codes -> int -> string
+  val code : codes -> int -> int
+end
+
 (** Direct read-only view over an [int list] slice, for zero-allocation element access. *)
 module Int_list : sig
   type view

@@ -57,3 +57,10 @@ val time_ds : length_dm:int -> speed_kmh:int -> int
 
 val find : tags -> string -> string option
 (** The value of a key (the smallest one if repeated). *)
+
+val way_keys : string array
+(** The 18 tag keys consulted by [car], [bicycle] and [foot] way evaluation. *)
+
+val way_from_slots : string option array -> speeds * speeds * speeds
+(** Evaluates [(car, bicycle, foot)] speeds directly from an 18-slot array indexed by
+    {!way_keys}, where each slot holds the smallest value for that key if present. *)

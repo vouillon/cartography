@@ -47,6 +47,95 @@ let int_list_min_max_opt (s : int list t) k =
 let to_list s = List.init (length s) (get s)
 let column_and_row s k = (s.column, physical s k)
 
+module Int = struct
+  type data = I64 of Engine_buffer.int64s | I32 of Engine_buffer.int32s
+
+  type view = {
+    data : data;
+    validity : Engine_buffer.uint8s option;
+    sel : Engine_buffer.int32s option;
+    pos : int;
+  }
+
+  let of_slice (s : int t) =
+    let data =
+      match Column.data s.column with
+      | Column.Ints b -> I64 b
+      | Column.Ints32 b -> I32 b
+    in
+    let sel = match s.batch with None -> None | Some b -> b.selection in
+    { data; validity = Column.validity s.column; sel; pos = s.pos }
+
+  let physical v k =
+    match v.sel with
+    | None -> v.pos + k
+    | Some s -> Int32.to_int (Bigarray.Array1.unsafe_get s k)
+
+  let is_null v k =
+    match v.validity with
+    | None -> false
+    | Some b -> Bigarray.Array1.unsafe_get b (physical v k) = 0
+
+  let get v k =
+    let i = physical v k in
+    match v.data with
+    | I32 b -> Int32.to_int (Bigarray.Array1.unsafe_get b i)
+    | I64 b -> Int64.to_int (Bigarray.Array1.unsafe_get b i)
+end
+
+module Bool = struct
+  type view = {
+    data : Engine_buffer.uint8s;
+    validity : Engine_buffer.uint8s option;
+    sel : Engine_buffer.int32s option;
+    pos : int;
+  }
+
+  let of_slice (s : bool t) =
+    let (Column.Bools data) = Column.data s.column in
+    let sel = match s.batch with None -> None | Some b -> b.selection in
+    { data; validity = Column.validity s.column; sel; pos = s.pos }
+
+  let physical v k =
+    match v.sel with
+    | None -> v.pos + k
+    | Some s -> Int32.to_int (Bigarray.Array1.unsafe_get s k)
+
+  let is_null v k =
+    match v.validity with
+    | None -> false
+    | Some b -> Bigarray.Array1.unsafe_get b (physical v k) = 0
+
+  let get v k = Bigarray.Array1.unsafe_get v.data (physical v k) <> 0
+end
+
+module String_codes = struct
+  type codes = {
+    codes : Engine_buffer.int32s;
+    dict : Dict.t;
+    sel : Engine_buffer.int32s option;
+    pos : int;
+  }
+
+  let of_slice (s : string t) =
+    let (Column.Strings { codes; dict }) = Column.data s.column in
+    let sel = match s.batch with None -> None | Some b -> b.selection in
+    { codes; dict; sel; pos = s.pos }
+
+  let same_dict a b = a.dict == b.dict
+  let dict_size a = Dict.size a.dict
+  let find_code a s = match Dict.find a.dict s with Some c -> c | None -> -1
+  let get_string a c = Dict.get a.dict c
+
+  let code a k =
+    let i =
+      match a.sel with
+      | None -> a.pos + k
+      | Some s -> Int32.to_int (Bigarray.Array1.unsafe_get s k)
+    in
+    Int32.to_int (Bigarray.Array1.unsafe_get a.codes i)
+end
+
 module Int_list = struct
   type elems = I64 of Engine_buffer.int64s | I32 of Engine_buffer.int32s
 

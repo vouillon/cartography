@@ -736,28 +736,29 @@ let transformed stats tier q =
          min_lon_col; min_lat_col; max_lon_col; max_lat_col; hilbert_col;
        ]
        (fun b ->
-         let cls_c = Batch.column b cls_col in
-         let closed_c = Batch.column b closed_col in
+         let cls_v = Slice.Int.of_slice (Batch.column b cls_col) in
+         let closed_v = Slice.Bool.of_slice (Batch.column b closed_col) in
          let lons_c = Batch.column b (in_col "lons") in
+         let lons_v = Slice.Int_list.of_slice lons_c in
          let lats_c = Batch.column b (in_col "lats") in
          let parts_c = Batch.column b (in_col "parts") in
          let polygons_c = Batch.column b (in_col "polygons") in
-         let min_lon_c = Batch.column b min_lon_col in
-         let min_lat_c = Batch.column b min_lat_col in
-         let max_lon_c = Batch.column b max_lon_col in
-         let max_lat_c = Batch.column b max_lat_col in
-         let hilbert_c = Batch.column b hilbert_col in
+         let min_lon_v = Slice.Int.of_slice (Batch.column b min_lon_col) in
+         let min_lat_v = Slice.Int.of_slice (Batch.column b min_lat_col) in
+         let max_lon_v = Slice.Int.of_slice (Batch.column b max_lon_col) in
+         let max_lat_v = Slice.Int.of_slice (Batch.column b max_lat_col) in
+         let hilbert_v = Slice.Int.of_slice (Batch.column b hilbert_col) in
          let st = local_of stats in
          fun row out ->
-           let cls = Slice.get cls_c row in
-           let closed = Slice.get closed_c row in
-           let nv_in = Slice.list_length lons_c row in
-           let has_box = nv_in > 0 && not (Slice.is_null min_lon_c row) in
+           let cls = Slice.Int.get cls_v row in
+           let closed = Slice.Bool.get closed_v row in
+           let nv_in = Slice.Int_list.row_end lons_v row - Slice.Int_list.row_start lons_v row in
+           let has_box = nv_in > 0 && not (Slice.Int.is_null min_lon_v row) in
            (* Tier-3 zero-copy passthrough when no simplification/drop applies and the
               feature stays inside a single shatter cell (~98% of tier-3 features). *)
            if no_simplify && has_box then begin
-             let x0 = Slice.get min_lon_c row and y0 = Slice.get min_lat_c row in
-             let x1 = Slice.get max_lon_c row and y1 = Slice.get max_lat_c row in
+             let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
+             let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
              let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
              if (fill && stroke) || (floor_div x0 cell = floor_div x1 cell && floor_div y0 cell = floor_div y1 cell)
              then begin
@@ -777,7 +778,7 @@ let transformed stats tier q =
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;
                    Record.set o Piece.max_lat y1;
-                   Record.set o Piece.hilbert (Slice.get hilbert_c row))
+                   Record.set o Piece.hilbert (Slice.Int.get hilbert_v row))
              end
              else begin
                let xs = Slice.get_int_array lons_c row in
@@ -823,8 +824,8 @@ let transformed stats tier q =
              let pre_dropped =
                if can_pre_drop && has_box then
                  let fill = Style.has_fill cls in
-                 let x0 = Slice.get min_lon_c row and y0 = Slice.get min_lat_c row in
-                 let x1 = Slice.get max_lon_c row and y1 = Slice.get max_lat_c row in
+                 let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
+                 let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
                  if closed && fill then
                    tier.min_area_px > 0.
                    && (not (tiles cls))

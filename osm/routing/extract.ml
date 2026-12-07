@@ -31,25 +31,83 @@ let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
 module Way_speeds = struct
   let def = Table.define "way_speeds"
 
-  let cols =
-    List.map
-      (fun (p : Profile.t) ->
-        ( p,
-          Table.int def (p.name ^ "_" ^ dir_name Profile.Forward ^ "_kmh"),
-          Table.int def (p.name ^ "_" ^ dir_name Profile.Backward ^ "_kmh") ))
-      Profile.all
+  let mk_cols (p : Profile.t) =
+    ( Table.int def (p.name ^ "_" ^ dir_name Profile.Forward ^ "_kmh"),
+      Table.int def (p.name ^ "_" ^ dir_name Profile.Backward ^ "_kmh") )
+
+  let car_fwd, car_bwd = mk_cols Profile.car
+  let bike_fwd, bike_bwd = mk_cols Profile.bicycle
+  let foot_fwd, foot_bwd = mk_cols Profile.foot
 end
 
-(* All profile speeds (both directions) computed together once per way. *)
+type key_map_cache = {
+  mutable last_codes : Slice.String_codes.codes option;
+  mutable slot_tbl : bytes;
+  slots : string option array;
+  touched : int array;
+}
+
+let way_key_cache =
+  Domain.DLS.new_key (fun () ->
+      {
+        last_codes = None;
+        slot_tbl = Bytes.empty;
+        slots = Array.make (Array.length Profile.way_keys) None;
+        touched = Array.make (Array.length Profile.way_keys) 0;
+      })
+
+let get_way_slot_table cache (kc : Slice.String_codes.codes) =
+  match cache.last_codes with
+  | Some prev
+    when Slice.String_codes.same_dict prev kc
+         && Bytes.length cache.slot_tbl = Slice.String_codes.dict_size kc ->
+      cache.slot_tbl
+  | _ ->
+      let tbl = Bytes.make (Slice.String_codes.dict_size kc) '\000' in
+      Array.iteri
+        (fun idx k ->
+          let c = Slice.String_codes.find_code kc k in
+          if c >= 0 then Bytes.unsafe_set tbl c (Char.chr (idx + 1)))
+        Profile.way_keys;
+      cache.last_codes <- Some kc;
+      cache.slot_tbl <- tbl;
+      tbl
+
+(* All profile speeds (both directions) computed together once per way via dictionary-code
+   dispatch (skipping non-routing tags without string allocation or linear scans). *)
 let way_speeds =
   Agg.udf_record "way_speeds" Way_speeds.def [ Way_tags.key; Way_tags.value ] (fun g out ->
-      let ts = tags g Way_tags.key Way_tags.value in
-      List.iter
-        (fun ((p : Profile.t), fwd_col, bwd_col) ->
-          let s = p.way ts in
-          Record.set_opt out fwd_col s.forward;
-          Record.set_opt out bwd_col s.backward)
-        Way_speeds.cols)
+      let cache = Domain.DLS.get way_key_cache in
+      let kc = Slice.String_codes.of_slice (Group.column g Way_tags.key) in
+      let vc = Slice.String_codes.of_slice (Group.column g Way_tags.value) in
+      let tbl = get_way_slot_table cache kc in
+      let slots = cache.slots and touched = cache.touched in
+      let nt = ref 0 in
+      let n = Group.length g in
+      for i = 0 to n - 1 do
+        let slot = Char.code (Bytes.unsafe_get tbl (Slice.String_codes.code kc i)) in
+        if slot > 0 then begin
+          let idx = slot - 1 in
+          let v = Slice.String_codes.get_string vc (Slice.String_codes.code vc i) in
+          match Array.unsafe_get slots idx with
+          | None ->
+              Array.unsafe_set slots idx (Some v);
+              Array.unsafe_set touched !nt idx;
+              incr nt
+          | Some v' ->
+              if String.compare v v' < 0 then Array.unsafe_set slots idx (Some v)
+        end
+      done;
+      let car_sp, bike_sp, foot_sp = Profile.way_from_slots slots in
+      for i = 0 to !nt - 1 do
+        Array.unsafe_set slots (Array.unsafe_get touched i) None
+      done;
+      Record.set_opt out Way_speeds.car_fwd car_sp.forward;
+      Record.set_opt out Way_speeds.car_bwd car_sp.backward;
+      Record.set_opt out Way_speeds.bike_fwd bike_sp.forward;
+      Record.set_opt out Way_speeds.bike_bwd bike_sp.backward;
+      Record.set_opt out Way_speeds.foot_fwd foot_sp.forward;
+      Record.set_opt out Way_speeds.foot_bwd foot_sp.backward)
 
 module Node_blocks = struct
   let def = Table.define "node_blocks"

@@ -122,6 +122,9 @@ module Slice = struct
   let int_list_min_max_opt = D.Slice.int_list_min_max_opt
   let to_list = D.Slice.to_list
 
+  module Int = D.Slice.Int
+  module Bool = D.Slice.Bool
+  module String_codes = D.Slice.String_codes
   module Int_list = D.Slice.Int_list
 
   module String_list_codes = D.Slice.String_list_codes
