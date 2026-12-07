@@ -33,13 +33,13 @@ let def_id def = def.def_id
 let declared def = List.rev_map (fun (Decl c) -> (c.Expr.name, Type.Any c.ty)) def.decls
 
 let check_name ~what name =
-  if name = "" then Error.fail "%s: empty column name" what;
+  if String.equal name "" then Error.fail "%s: empty column name" what;
   if String.contains name '.' then
     Error.fail "%s: column name %S contains a dot (reserved for alias.name)" what name
 
 let column def ty name =
   check_name ~what:("table " ^ def.def_id.table) name;
-  if List.exists (fun (Decl c) -> c.name = name) def.decls then
+  if List.exists (fun (Decl c) -> String.equal c.name name) def.decls then
     Error.fail "table %s: column %s declared twice" def.def_id.table name;
   let c = { Expr.table = def.def_id; name; ty; index = List.length def.decls } in
   def.decls <- Decl c :: def.decls;
@@ -115,7 +115,7 @@ let verify_unique t key =
   for k = 1 to t.length - 1 do
     let i = rows.(k - 1) and j = rows.(k) in
     if compare_rows t key i j = 0 then
-      if key = [] then
+      if List.is_empty key then
         Error.fail "table %s has at most one row (unique on the empty key), but has %d"
           t.id.table t.length
       else
@@ -132,7 +132,7 @@ let key_positions ~what def (keys : Exprs.t) =
           def.def_id.table;
       let rec index i = function
         | [] -> assert false
-        | Decl d :: r -> if d.name = c.name then i else index (i + 1) r
+        | Decl d :: r -> if String.equal d.name c.name then i else index (i + 1) r
       in
       index 0 (List.rev def.decls))
     (Exprs.to_list keys)
@@ -146,7 +146,7 @@ let bind ~what def values =
         Error.fail "%s %s: values given for %s.%s" what table c.table.table c.name)
     values;
   let column (Decl d) =
-    match List.filter (fun (Values (c, _)) -> c.name = d.name) values with
+    match List.filter (fun (Values (c, _)) -> String.equal c.name d.name) values with
     | [ Values (_, col) ] -> (d.name, Column.Any col)
     | [] -> Error.fail "%s %s: no values for column %s" what table d.name
     | _ -> Error.fail "%s %s: values for column %s given twice" what table d.name
@@ -415,7 +415,7 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
     let c0 = starts.(c) and c1 = starts.(c + 1) in
     let base_cols = List.filter (fun j -> j <> new_idx) columns in
     let need_new = List.exists (fun j -> j = new_idx) columns in
-    let base_data = if base_cols = [] then [||] else base_read c base_cols in
+    let base_data = if List.is_empty base_cols then [||] else base_read c base_cols in
     let base_data, new_col =
       match (kept_opt, keep) with
       | None, _ ->
@@ -522,7 +522,7 @@ let format ~header ?(total = 0) rows =
     let l = String.concat " | " padded in
     (* No trailing blanks. *)
     let n = ref (String.length l) in
-    while !n > 0 && l.[!n - 1] = ' ' do
+    while !n > 0 && Char.equal l.[!n - 1] ' ' do
       decr n
     done;
     String.sub l 0 !n

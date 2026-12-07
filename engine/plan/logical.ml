@@ -43,24 +43,26 @@ let filter e q =
   let pred = Typecheck.check ~context:"Q.filter" q.schema Type.Bool e in
   { node = Filter (pred, q); schema = q.schema }
 
+module String_tbl = Hashtbl.Make (String)
+
 let check_new_name ~context name =
-  if name = "" then Error.fail "%s: empty column name" context;
+  if String.equal name "" then Error.fail "%s: empty column name" context;
   if String.contains name '.' then
     Error.fail "%s: column name %S contains a dot (reserved for alias.name)" context name
 
 (* Plain names, not qualified ones: the output of a select or a group_by
    must be usable with [col "name"] and storable as a table. *)
 let check_distinct_names ~context (schema : Schema.t) =
-  let seen = Hashtbl.create 16 in
+  let seen = String_tbl.create 16 in
   Array.iter
     (fun (e : Schema.entry) ->
-      (match Hashtbl.find_opt seen e.name with
+      (match String_tbl.find_opt seen e.name with
       | Some other ->
           Error.fail
             "%s: two output columns are named %s (%s and %s); rename one with as_" context
             e.name (Schema.display other) (Schema.display e)
       | None -> ());
-      Hashtbl.add seen e.name e)
+      String_tbl.add seen e.name e)
     schema
 
 (* The output column of a select item. A plain reference keeps everything
@@ -102,7 +104,7 @@ let select items q =
 let with_column name e q =
   let context = Printf.sprintf "Q.with_column %S" name in
   check_new_name ~context name;
-  if Array.exists (fun (en : Schema.entry) -> en.name = name) q.schema then
+  if Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema then
     Error.fail "%s: a column named %s already exists. Available columns: %s" context name
       (Schema.describe q.schema);
   let (Rexpr.Any r) = Typecheck.expr ~context q.schema e in
@@ -133,7 +135,7 @@ let with_column name e q =
 let join kind ~on right left =
   let context = "Q." ^ join_kind_name kind in
   let pairs = On.to_list on in
-  if pairs = [] then Error.fail "%s: ~on is empty" context;
+  if List.is_empty pairs then Error.fail "%s: ~on is empty" context;
   let keys =
     List.map
       (fun (On.Pair (l, r)) ->
@@ -186,8 +188,10 @@ let group_by keys aggs q =
   let defaults = List.map (fun (Expr.Any e) -> Expr.default_name e) aggs in
   let key_names = List.map (fun i -> q.schema.(i).Schema.name) keys in
   let taken name k =
-    List.mem name key_names
-    || List.exists (fun (j, d) -> j <> k && d = Some name) (List.mapi (fun j d -> (j, d)) defaults)
+    List.exists (String.equal name) key_names
+    || List.exists
+         (fun (j, d) -> j <> k && Option.equal String.equal d (Some name))
+         (List.mapi (fun j d -> (j, d)) defaults)
   in
   let agg_entries =
     List.concat
@@ -256,7 +260,7 @@ let flat_map ~name ?ordinal ?(at_most_one = false) ~origin ~outputs inputs make 
     | None -> [||]
     | Some name ->
         check_new_name ~context name;
-        if Array.exists (fun (en : Schema.entry) -> en.name = name) q.schema then
+        if Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema then
           Error.fail "%s: a column named %s already exists. Available columns: %s" context
             name (Schema.describe q.schema);
         [|
@@ -278,7 +282,7 @@ let flat_map ~name ?ordinal ?(at_most_one = false) ~origin ~outputs inputs make 
           inputs = Array.of_list (List.map fst items);
           outputs;
           origin;
-          ordinal = ordinal <> None;
+          ordinal = Option.is_some ordinal;
           at_most_one;
           f = make input_schema;
           input = q;
@@ -301,7 +305,7 @@ let window ~within ~order_by funcs q =
                 context (Expr.describe e)
         in
         check_new_name ~context name;
-        if Array.exists (fun (en : Schema.entry) -> en.name = name) q.schema then
+        if Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema then
           Error.fail "%s: a column named %s already exists. Available columns: %s" context
             name (Schema.describe q.schema);
         let (Rexpr.Any_win w) = Typecheck.win ~context q.schema e in
@@ -343,15 +347,23 @@ let union qs =
             (fun i (e : Schema.entry) ->
               let (Type.Any a) = e.ty in
               let (Type.Any b) = first.schema.(i).ty in
-              if e.name <> first.schema.(i).name || Type.equal a b = None then differ ())
+              if (not (String.equal e.name first.schema.(i).name)) || Option.is_none (Type.equal a b)
+              then differ ())
             q.schema)
         rest;
       let schema =
         Array.mapi
           (fun i (e : Schema.entry) ->
             let origin =
-              if List.for_all (fun q -> q.schema.(i).Schema.origin = e.origin) rest then
-                e.origin
+              if
+                List.for_all
+                  (fun q ->
+                    Option.equal
+                      (fun (a : Expr.table_id) (b : Expr.table_id) ->
+                        a.id = b.id && String.equal a.table b.table)
+                      q.schema.(i).Schema.origin e.origin)
+                  rest
+              then e.origin
               else None
             in
             { e with id = Schema.fresh_id (); origin; alias = None })
@@ -379,12 +391,12 @@ let bind def q =
   let position (name, Type.Any ty) =
     match
       List.filter
-        (fun i -> q.schema.(i).Schema.name = name)
+        (fun i -> String.equal q.schema.(i).Schema.name name)
         (List.init (Array.length q.schema) Fun.id)
     with
     | [ i ] ->
         let (Type.Any found) = q.schema.(i).ty in
-        if Type.equal found ty = None then
+        if Option.is_none (Type.equal found ty) then
           Error.fail "%s: column %s has type %s, declared %s" context name
             (Type.to_string found) (Type.to_string ty);
         i

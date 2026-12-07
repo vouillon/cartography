@@ -1,3 +1,5 @@
+module String_tbl = Hashtbl.Make (String)
+
 let fail = Storage_error.fail
 
 type t = {
@@ -29,9 +31,11 @@ let to_string m =
   List.iter
     (fun (name, Type.Any ty) -> line "column %S %s" name (Type.to_string ty))
     m.columns;
-  if m.sorted_by <> [] then line "sorted_by %s" (names m.sorted_by);
+  if not (List.is_empty m.sorted_by) then line "sorted_by %s" (names m.sorted_by);
   (* An empty key: at most one row. *)
-  List.iter (fun u -> if u = [] then line "unique" else line "unique %s" (names u)) m.unique;
+  List.iter
+    (fun u -> if List.is_empty u then line "unique" else line "unique %s" (names u))
+    m.unique;
   line "end";
   Buffer.contents b
 
@@ -40,8 +44,8 @@ let tokens line =
   let n = String.length line in
   let rec go i acc =
     if i >= n then List.rev acc
-    else if line.[i] = ' ' then go (i + 1) acc
-    else if line.[i] = '"' then
+    else if Char.equal line.[i] ' ' then go (i + 1) acc
+    else if Char.equal line.[i] '"' then
       let s, len =
         try Scanf.sscanf (String.sub line i (n - i)) "%S%n" (fun s len -> (s, len))
         with Scanf.Scan_failure _ | End_of_file | Failure _ -> fail "bad string literal"
@@ -67,11 +71,11 @@ let rec type_of = function
 
 let of_string text =
   let lines = String.split_on_char '\n' text in
-  let lines = List.filter (fun l -> l <> "") lines in
+  let lines = List.filter (fun l -> not (String.equal l "")) lines in
   let int_of s =
     match int_of_string_opt s with Some n when n >= 0 -> n | _ -> fail "bad number %S" s
   in
-  let fields = Hashtbl.create 8 in
+  let fields = String_tbl.create 8 in
   let columns = ref [] and sorted = ref None and unique = ref [] in
   let header = ref false and ended = ref false in
   List.iteri
@@ -88,11 +92,11 @@ let of_string text =
         | [
          `Word (("rows" | "row_group_size" | "row_groups" | "dictionary") as k); `Word v;
         ] ->
-            if Hashtbl.mem fields k then fail "%s given twice" k;
-            Hashtbl.replace fields k (int_of v)
+            if String_tbl.mem fields k then fail "%s given twice" k;
+            String_tbl.replace fields k (int_of v)
         | `Word "column" :: `Name name :: ty -> columns := (name, type_of ty) :: !columns
         | `Word "sorted_by" :: names ->
-            if !sorted <> None then fail "sorted_by given twice";
+            if Option.is_some !sorted then fail "sorted_by given twice";
             sorted := Some names
         | `Word "unique" :: names -> unique := names :: !unique
         | _ -> fail "unexpected line"
@@ -101,20 +105,20 @@ let of_string text =
   if not !header then fail "empty manifest";
   if not !ended then fail "truncated manifest (no end line)";
   let field k =
-    match Hashtbl.find_opt fields k with Some v -> v | None -> fail "manifest: no %s" k
+    match String_tbl.find_opt fields k with Some v -> v | None -> fail "manifest: no %s" k
   in
   let columns = List.rev !columns in
   let position = function
     | `Name n ->
         let rec go i = function
           | [] -> fail "manifest: unknown column %S in a key" n
-          | (c, _) :: r -> if c = n then i else go (i + 1) r
+          | (c, _) :: r -> if String.equal c n then i else go (i + 1) r
         in
         go 0 columns
     | `Word w -> fail "manifest: bad column name %s" w
   in
   let key names =
-    if names = [] then fail "manifest: empty key";
+    if List.is_empty names then fail "manifest: empty key";
     List.map position names
   in
   (* A unique key may be empty: the table has at most one row (a [group_by] without
@@ -122,7 +126,7 @@ let of_string text =
   let unique_key names = List.map position names in
   List.iteri
     (fun i (n, _) ->
-      if List.exists (fun (n', _) -> n' = n) (List.filteri (fun j _ -> j < i) columns)
+      if List.exists (fun (n', _) -> String.equal n' n) (List.filteri (fun j _ -> j < i) columns)
       then fail "manifest: column %S declared twice" n)
     columns;
   let m =
@@ -137,7 +141,7 @@ let of_string text =
     }
   in
   if m.row_group_size < 1 then fail "manifest: row_group_size must be positive";
-  if List.mem [] m.unique && m.rows > 1 then
+  if List.exists List.is_empty m.unique && m.rows > 1 then
     fail "manifest: %d rows, but declared unique on the empty key (at most one row)" m.rows;
   if m.row_groups <> (m.rows + m.row_group_size - 1) / m.row_group_size then
     fail "manifest: %d row groups for %d rows of %d" m.row_groups m.rows m.row_group_size;

@@ -115,7 +115,7 @@ let add w (cols : Column.any array) =
   Array.iteri
     (fun i (Column.Any c) ->
       let name, Type.Any ty = w.columns.(i) in
-      if Type.equal (Column.ty c) ty = None then
+      if Option.is_none (Type.equal (Column.ty c) ty) then
         fail "table %s: column %s has type %s, declared %s" w.name name
           (Type.to_string (Column.ty c))
           (Type.to_string ty))

@@ -295,11 +295,11 @@ let beats_general st a b =
     if k0_idx >= 0 && Array.unsafe_get st.k0_fast a && Array.unsafe_get st.k0_fast b then
       let ka = Array.unsafe_get st.cur_k0 a and kb = Array.unsafe_get st.cur_k0 b in
       if ka <> kb then ka < kb
-      else if k1_idx < 0 && st.rest_keys = [] then a < b
+      else if k1_idx < 0 && List.is_empty st.rest_keys then a < b
       else if k1_idx >= 0 && Array.unsafe_get st.k1_fast a && Array.unsafe_get st.k1_fast b then
         let k1a = Array.unsafe_get st.cur_k1 a and k1b = Array.unsafe_get st.cur_k1 b in
         if k1a <> k1b then k1a < k1b
-        else if st.rest_keys = [] then a < b
+        else if List.is_empty st.rest_keys then a < b
         else
           let sa = Array.unsafe_get st.sources a and sb = Array.unsafe_get st.sources b in
           let c =
@@ -478,8 +478,8 @@ let drain_until st ~stream_idx =
     let tree = st.tree and cur_k0 = st.cur_k0 and cur_k1 = st.cur_k1 and alive_b = st.alive_b in
     let k0_i64 = st.k0_i64 and k0_i32 = st.k0_i32 and k0_col = st.k0_col in
     let k1_i64 = st.k1_i64 and k1_i32 = st.k1_i32 and k1_col = st.k1_col in
-    let fast1 = st.k0_idx >= 0 && st.k1_idx < 0 && st.rest_keys = [] in
-    let fast2 = st.k0_idx >= 0 && st.k1_idx >= 0 && st.rest_keys = [] in
+    let fast1 = st.k0_idx >= 0 && st.k1_idx < 0 && List.is_empty st.rest_keys in
+    let fast2 = st.k0_idx >= 0 && st.k1_idx >= 0 && List.is_empty st.rest_keys in
     let rec loop1_i64 w bn bsrc =
       let p = Array.unsafe_get src_pos w in
       Array.unsafe_set buf_src bn w;

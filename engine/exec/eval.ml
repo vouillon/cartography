@@ -119,7 +119,7 @@ let int_op_cols op n (x : B.int64s) (y : B.int64s) validity =
           (Int64.of_int (Int64.to_int (A.unsafe_get x i) * Int64.to_int (A.unsafe_get y i)))
       done
   | Expr.Div | Expr.Mod ->
-      let div = op = Expr.Div in
+      let div = match op with Expr.Div -> true | _ -> false in
       for i = 0 to n - 1 do
         let b = Int64.to_int (A.unsafe_get y i) in
         if b = 0 then begin
@@ -363,7 +363,7 @@ let find_cache =
 
 let dict_find_cached dict s =
   let cache = Domain.DLS.get find_cache in
-  let slot = Hashtbl.hash s land (find_cache_size - 1) in
+  let slot = String.hash s land (find_cache_size - 1) in
   let e = Array.unsafe_get cache slot in
   match e.f_dict with
   | Some d when d == dict && String.equal e.f_str s ->
@@ -860,7 +860,7 @@ let rec go : type a. Batch.t -> a Rexpr.t -> a v =
           Col (Column.of_bools ?validity:(Column.validity c) out))
   | Is_null x -> (
       match go b x with
-      | Scalar v -> Scalar (Some (v = None))
+      | Scalar v -> Scalar (Some (Option.is_none v))
       | Col c -> (
           match Column.validity c with
           | None -> Scalar (Some false)
@@ -875,7 +875,7 @@ let rec go : type a. Batch.t -> a Rexpr.t -> a v =
       match go b x with
       | Scalar (Some _) as v -> v
       | Scalar None -> go b y
-      | Col c when Column.validity c = None -> Col c
+      | Col c when Option.is_none (Column.validity c) -> Col c
       | Col c as xv -> (
           let yv = go b y in
           match coalesce_typed n c yv with
@@ -959,7 +959,8 @@ and int_op : Batch.t -> Expr.int_op -> int v -> int v -> int v =
   match (x, y) with
   | Scalar None, _ | _, Scalar None -> Scalar None
   | Scalar (Some p), Scalar (Some q) -> Scalar (Eval_ref.int_op op p q)
-  | Col cx, Scalar (Some k) when (op <> Expr.Div && op <> Expr.Mod) || k <> 0 ->
+  | Col cx, Scalar (Some k)
+    when (match op with Expr.Div | Expr.Mod -> false | _ -> true) || k <> 0 ->
       Col (int_op_const op n (ints cx) k (Column.validity cx))
   | x, y ->
       let cx = column Type.Int n x and cy = column Type.Int n y in
@@ -981,7 +982,7 @@ and compare : type a. Batch.t -> Expr.cmp -> a Type.t -> a v -> a v -> bool v =
       | Column.Ints32 x, _ -> Col (cmp_int32_const op n x k validity)
       | Column.Strings { codes; dict }, (Eq | Ne) ->
           let k = dict_find_cached dict k in
-          Col (codes_equal ~equal:(op = Eq) n codes k validity)
+          Col (codes_equal ~equal:(match op with Eq -> true | _ -> false) n codes k validity)
       | _ -> generic2 b ty x ty y (fun x y -> Compare (op, x, y)))
   | Col cx, Col cy -> (
       let validity = and_validity n (Column.validity cx) (Column.validity cy) in
@@ -993,7 +994,7 @@ and compare : type a. Batch.t -> Expr.cmp -> a Type.t -> a v -> a v -> bool v =
       | Column.Floats p, Column.Floats q, _ -> Col (cmp_floats op n p q validity)
       | Column.Bools p, Column.Bools q, _ -> Col (cmp_bools op n p q validity)
       | Column.Strings p, Column.Strings q, (Eq | Ne) when p.dict == q.dict ->
-          Col (codes_equal_cols ~equal:(op = Eq) n p.codes q.codes validity)
+          Col (codes_equal_cols ~equal:(match op with Eq -> true | _ -> false) n p.codes q.codes validity)
       | _ -> generic2 b ty x ty y (fun x y -> Compare (op, x, y)))
 
 (* Three-valued [&&] and [||]: [false && null] is [false], [true || null] is [true]. *)
@@ -1003,7 +1004,7 @@ and logic : Batch.t -> is_and:bool -> bool v -> bool v -> bool v =
   let absorbing = not is_and (* false for &&, true for || *) in
   match (x, y) with
   | Scalar (Some v), other | other, Scalar (Some v) ->
-      if v = absorbing then Scalar (Some absorbing) else other
+      if Bool.equal v absorbing then Scalar (Some absorbing) else other
   | Scalar None, Scalar None -> Scalar None
   | x, y ->
       let cx = column Type.Bool n x and cy = column Type.Bool n y in
@@ -1255,7 +1256,9 @@ and func_generic : type f r. Batch.t -> r Type.t -> (f, r) Rexpr.args -> f -> r 
         done;
         Column.Builder.finish out
   in
-  let[@inline always] col_ok v i = match v with None -> true | Some buf -> A.unsafe_get buf i <> 0 in
+  let[@inline always] col_ok (v : B.uint8s option) i =
+    match v with None -> true | Some buf -> A.unsafe_get buf i <> 0
+  in
   match cols with
   | Cons (c0, Nil) -> (
       let g0 = Column.getter c0 and v0 = Column.validity c0 in

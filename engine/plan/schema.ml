@@ -74,11 +74,11 @@ let resolve ~context s e =
             let q = String.sub name 0 i
             and c = String.sub name (i + 1) (String.length name - i - 1) in
             fast_find (fun en ->
-                en.name = c
+                String.equal en.name c
                 &&
                 match (en.alias, en.origin) with
-                | Some a, _ -> a = q
-                | None, Some o -> o.table = q
+                | Some a, _ -> String.equal a q
+                | None, Some o -> String.equal o.table q
                 | None, None -> false))
     | Expr.Any _ -> -3
   in
@@ -90,21 +90,21 @@ let resolve ~context s e =
     | Expr.Any (Expr.Column c) ->
         ( Expr.describe (Expr.Column c),
           candidates (fun en ->
-              en.name = c.name
+              String.equal en.name c.name
               && match en.origin with Some o -> o.id = c.table.id | None -> false) )
     | Expr.Any (Expr.Name (n, _)) ->
         ( Printf.sprintf "col %S" n,
           match String.index_opt n '.' with
-          | None -> candidates (fun en -> en.name = n)
+          | None -> candidates (fun en -> String.equal en.name n)
           | Some i ->
               let q = String.sub n 0 i
               and c = String.sub n (i + 1) (String.length n - i - 1) in
               candidates (fun en ->
-                  en.name = c
+                  String.equal en.name c
                   &&
                   match (en.alias, en.origin) with
-                  | Some a, _ -> a = q
-                  | None, Some o -> o.table = q
+                  | Some a, _ -> String.equal a q
+                  | None, Some o -> String.equal o.table q
                   | None, None -> false) )
     | Expr.Any e ->
         Error.fail "%s: %s is not a column reference (a table column or col \"name\")"
@@ -114,7 +114,7 @@ let resolve ~context s e =
     match matches with
     | [] | [ _ ] -> matches
     | _ -> (
-        match List.filter (fun i -> s.(i).alias = None) matches with
+        match List.filter (fun i -> Option.is_none s.(i).alias) matches with
         | [] -> matches
         | unaliased -> unaliased)
   in
@@ -124,7 +124,7 @@ let resolve ~context s e =
       let hint =
         match strip e with
         | Expr.Any (Expr.Column c)
-          when Array.exists (fun en -> en.name = c.name && en.origin = None) s ->
+          when Array.exists (fun en -> String.equal en.name c.name && Option.is_none en.origin) s ->
             Printf.sprintf
               " (a computed or renamed column %s exists: refer to it as col %S)" c.name
               c.name

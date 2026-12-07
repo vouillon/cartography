@@ -1,8 +1,8 @@
 (library
  (name engine_exec)
  (flags
-  (:standard -open Engine_core -open Engine_plan))
- (libraries engine_buffer engine_core engine_plan engine_storage engine_kernels engine_pool unix threads.posix)
+  (:standard -open Prelude -open Engine_core -open Engine_plan -alert ++poly))
+ (libraries prelude engine_buffer engine_core engine_plan engine_storage engine_kernels engine_pool unix threads.posix)
  (foreign_stubs
   (language c)
   (names memory_stubs)))

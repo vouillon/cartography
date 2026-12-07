@@ -1,8 +1,6 @@
 module B = Engine_buffer
 module A = Bigarray.Array1
 
-let max (a : int) (b : int) = if a >= b then a else b
-
 type _ data =
   | Ints : B.int64s -> int data
   | Ints32 : B.int32s -> int data
@@ -297,12 +295,12 @@ let of_offsets ?validity offsets values =
   let n = B.length offsets - 1 in
   if n < 0 then invalid_arg "Column.of_offsets: no offsets";
   check_validity "of_offsets" n validity;
-  if values.validity <> None then invalid_arg "Column.of_offsets: elements with nulls";
+  if Option.is_some values.validity then invalid_arg "Column.of_offsets: elements with nulls";
   for i = 0 to n - 1 do
-    if A.get offsets i > A.get offsets (i + 1) then
+    if Int64.compare (A.get offsets i) (A.get offsets (i + 1)) > 0 then
       invalid_arg "Column.of_offsets: decreasing offsets"
   done;
-  if A.get offsets 0 < 0L || Int64.to_int (A.get offsets n) > values.length then
+  if Int64.compare (A.get offsets 0) 0L < 0 || Int64.to_int (A.get offsets n) > values.length then
     invalid_arg "Column.of_offsets: offsets out of the elements";
   { ty = Type.List values.ty; length = n; data = Lists { offsets; values }; validity }
 
@@ -695,7 +693,7 @@ module Builder = struct
             if A.unsafe_get v (pos + k) = 0 then b.has_null <- true
           done
     end
-    else if c.validity <> None then invalid_arg "Builder.append: nulls in non-nullable column";
+    else if Option.is_some c.validity then invalid_arg "Builder.append: nulls in non-nullable column";
     (match (b.store, c.data) with
     | Ints s, Ints src ->
         if s.is32 then promote_i64 s ~len:n ~needed:(n + len)
@@ -747,7 +745,7 @@ module Builder = struct
       let is_nested_list =
         match c.data with
         | Lists src -> (
-            src.values.validity <> None
+            Option.is_some src.values.validity
             || match src.values.data with Lists _ -> true | _ -> false)
         | _ -> false
       in
@@ -774,7 +772,7 @@ module Builder = struct
                 if ok = 0 then b.has_null <- true
               done
         end
-        else if c.validity <> None then
+        else if Option.is_some c.validity then
           invalid_arg "Builder.append_rows: nulls in non-nullable column";
         (match (b.store, c.data) with
         | Ints s, Ints src ->
@@ -1493,7 +1491,7 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
       let chunk_vals =
         Array.map (fun (c : e list t) -> match c.data with Lists l -> l.values) chunks
       in
-      let no_val_nulls = Array.for_all (fun v -> v.validity = None) chunk_vals in
+      let no_val_nulls = Array.for_all (fun v -> Option.is_none v.validity) chunk_vals in
       let fallback () =
         let d = dict chunks.(0) in
         let shared =

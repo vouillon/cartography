@@ -26,7 +26,7 @@ let normalize_ints n (x : B.int64s) (validity : B.uint8s option) =
       if v > !mx then mx := v
     end
   done;
-  let nulls = if validity = None then 0L else 1L in
+  let nulls = if Option.is_none validity then 0L else 1L in
   let out = B.create B.int64 n in
   if not !any then begin
     A.fill out 0L;
@@ -45,7 +45,7 @@ let normalize_ints n (x : B.int64s) (validity : B.uint8s option) =
 
 let normalize_bools n (x : B.uint8s) (validity : B.uint8s option) =
   let out = B.create B.int64 n in
-  let nulls = if validity = None then 0 else 1 in
+  let nulls = if Option.is_none validity then 0 else 1 in
   for i = 0 to n - 1 do
     let valid = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
     A.unsafe_set out i
@@ -78,7 +78,7 @@ let normalize_strings n (codes : B.int32s) dict (validity : B.uint8s option) =
   done;
   let sorted = Array.of_list !distinct in
   Array.sort (fun a b -> Dict.compare dict a dict b) sorted;
-  let nulls = if validity = None then 0 else 1 in
+  let nulls = if Option.is_none validity then 0 else 1 in
   Array.iteri
     (fun r c -> if direct then seen.(c) <- r + nulls else Int_tbl.replace table c (r + nulls))
     sorted;
@@ -103,7 +103,7 @@ let normalize_ints32 n (x : B.int32s) (validity : B.uint8s option) =
       if v > !mx then mx := v
     end
   done;
-  let nulls = if validity = None then 0L else 1L in
+  let nulls = if Option.is_none validity then 0L else 1L in
   let out = B.create B.int64 n in
   if not !any then begin
     A.fill out 0L;

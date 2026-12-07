@@ -69,7 +69,7 @@ let eval e (b : Batch.t) =
                 | Some k -> Int32.to_int (A.get codes i) = k
                 | None -> false
               in
-              Some (if op = Expr.Eq then eq else not eq))
+              Some (match op with Expr.Eq -> eq | _ -> not eq))
   in
   let extremum ty pick l =
     match l with

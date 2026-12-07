@@ -2,6 +2,11 @@ open Engine
 
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
 
+let dir_equal a b =
+  match (a, b) with
+  | Profile.Forward, Profile.Forward | Profile.Backward, Profile.Backward -> true
+  | _ -> false
+
 (* One descriptor per profile and direction, named [<profile>_<dir>_<suffix>]. *)
 let per_direction def suffix =
   let cols =
@@ -12,11 +17,17 @@ let per_direction def suffix =
           [ Profile.Forward; Profile.Backward ])
       Profile.all
   in
-  fun (p : Profile.t) d -> List.assoc (p.name, d) cols
+  fun (p : Profile.t) d ->
+    match List.find_opt (fun ((n, d'), _) -> String.equal n p.name && dir_equal d' d) cols with
+    | Some (_, c) -> c
+    | None -> raise Not_found
 
 let per_profile def suffix =
   let cols = List.map (fun (p : Profile.t) -> (p.name, Table.bool def (p.name ^ "_" ^ suffix))) Profile.all in
-  fun (p : Profile.t) -> List.assoc p.name cols
+  fun (p : Profile.t) ->
+    match List.find_opt (fun (n, _) -> String.equal n p.name) cols with
+    | Some (_, c) -> c
+    | None -> raise Not_found
 
 module Ways = struct
   let path = "routing/ways"

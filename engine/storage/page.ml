@@ -3,8 +3,6 @@ module B = Engine_buffer
 module C = Codec
 module K = Engine_kernels.Active
 
-let min (a : int) (b : int) = if a <= b then a else b
-
 let fail = Storage_error.fail
 
 (* ---- Encoding ---- *)
@@ -806,7 +804,7 @@ let rec decode_page : type a. ?zone:int64 * int64 -> a Type.t -> Dict.t -> curso
   match ty with
   | Type.Int ->
       let want_i32 = zone_fits_i32 zone in
-      decode_ints_col ~want_i32 ~try_narrow:(zone = None) ?validity cur rows
+      decode_ints_col ~want_i32 ~try_narrow:(Option.is_none zone) ?validity cur rows
   | Type.Float ->
       let p = take cur rows "floats" in
       let out = B.create B.float64 rows in
@@ -871,7 +869,7 @@ let rec decode_page : type a. ?zone:int64 * int64 -> a Type.t -> Dict.t -> curso
       let offsets = decode_list_offsets cur rows in
       let total = Int64.to_int (A.unsafe_get offsets rows) in
       let values = decode_page elt dict cur total in
-      if Column.validity values <> None then fail "null list elements";
+      if Option.is_some (Column.validity values) then fail "null list elements";
       Column.of_offsets_unchecked ?validity offsets values
 
 let decode ?zone ty ~dict words ~pos ~len ~rows =

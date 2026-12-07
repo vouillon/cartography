@@ -133,13 +133,13 @@ let sort_tags tags = List.sort_uniq compare_tag tags
 let lift ~own ~outer =
   if is_feature own then (sort_tags own, false)
   else
-    match List.filter (fun t -> t <> []) outer with
+    match List.filter (fun t -> not (List.is_empty t)) outer with
     | [] -> (sort_tags own, false)
     | first :: rest ->
         let common =
           List.filter (fun t -> significant (fst t) && List.for_all (mem_tag t) rest) first
         in
-        if common = [] then (sort_tags own, false)
+        if List.is_empty common then (sort_tags own, false)
         else
           let type_ = List.filter (fun (k, _) -> String.equal k "type") own in
           (sort_tags (type_ @ common), true)

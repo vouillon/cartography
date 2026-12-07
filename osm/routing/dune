@@ -1,3 +1,5 @@
 (library
  (name osm_routing)
- (libraries engine osm_base spatial map_format))
+ (flags
+  (:standard -open Prelude -alert ++poly))
+ (libraries prelude engine osm_base spatial map_format))

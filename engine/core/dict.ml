@@ -1,8 +1,5 @@
 module A = Bigarray.Array1
 
-let min (a : int) (b : int) = if a <= b then a else b
-let max (a : int) (b : int) = if a >= b then a else b
-
 type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t
 
 (* See [index] below. *)
@@ -197,7 +194,9 @@ let equal_code d code s =
     in
     len = String.length s
     &&
-    let rec go k = k = len || (A.unsafe_get buf (o + k) = String.unsafe_get s k && go (k + 1)) in
+    let rec go k =
+      k = len || (Char.equal (A.unsafe_get buf (o + k)) (String.unsafe_get s k) && go (k + 1))
+    in
     go 0
 
 (* Strings [a] and [b] of [d] (read in place: no copy) are equal. *)
@@ -227,7 +226,9 @@ let equal_codes d a b =
     in
     na = nb
     &&
-    let rec go k = k = na || (A.unsafe_get ba (oa + k) = A.unsafe_get bb (ob + k) && go (k + 1)) in
+    let rec go k =
+      k = na || (Char.equal (A.unsafe_get ba (oa + k)) (A.unsafe_get bb (ob + k)) && go (k + 1))
+    in
     go 0
 
 (* The index has at least twice as many slots as codes. *)
@@ -272,7 +273,7 @@ let index d =
         let h = hash_code d code in
         let rec go i =
           let c = A.unsafe_get slots i in
-          if c = empty_slot then A.unsafe_set slots i (Int32.of_int code)
+          if Int32.equal c empty_slot then A.unsafe_set slots i (Int32.of_int code)
           else if equal_codes d (Int32.to_int c) code then
             invalid_arg (Printf.sprintf "Dict: string %S appears twice in the dictionary" (get d code))
           else go ((i + 1) land mask)
@@ -286,7 +287,7 @@ let index d =
 let find_code d ix s =
   let i = probe d ix.slots (hash_string s) s in
   let c = A.unsafe_get ix.slots i in
-  if c = empty_slot then None else Some (Int32.to_int c)
+  if Int32.equal c empty_slot then None else Some (Int32.to_int c)
 
 let find d s = Mutex.protect d.lock (fun () -> find_code d (index d) s)
 
@@ -421,7 +422,7 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
             let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
             let dc = Array.unsafe_get remap sc in
             let dc =
-              if dc <> -1l then dc
+              if not (Int32.equal dc (-1l)) then dc
               else begin
                 let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
                 Array.unsafe_set remap sc c;
@@ -437,7 +438,7 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
               let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
               let dc = Array.unsafe_get remap sc in
               let dc =
-                if dc <> -1l then dc
+                if not (Int32.equal dc (-1l)) then dc
                 else begin
                   let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
                   Array.unsafe_set remap sc c;
@@ -478,7 +479,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
             let sc = Int32.to_int (A.unsafe_get src_codes r) in
             let dc = Array.unsafe_get remap sc in
             let dc =
-              if dc <> -1l then dc
+              if not (Int32.equal dc (-1l)) then dc
               else begin
                 let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
                 Array.unsafe_set remap sc c;
@@ -495,7 +496,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
               let sc = Int32.to_int (A.unsafe_get src_codes r) in
               let dc = Array.unsafe_get remap sc in
               let dc =
-                if dc <> -1l then dc
+                if not (Int32.equal dc (-1l)) then dc
                 else begin
                   let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
                   Array.unsafe_set remap sc c;
@@ -540,7 +541,7 @@ let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
           let sc = Int32.to_int (A.unsafe_get src_codes e) in
           let dc = Array.unsafe_get remap sc in
           let dc =
-            if dc <> -1l then dc
+            if not (Int32.equal dc (-1l)) then dc
             else begin
               let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
               Array.unsafe_set remap sc c;
@@ -580,7 +581,7 @@ let remap_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
       let r = Array.unsafe_get remaps u in
       if Array.length r > 0 then
         let dc = Array.unsafe_get r sc in
-        if dc <> -1l then dc
+        if not (Int32.equal dc (-1l)) then dc
         else begin
           let c = Int32.of_int (add_unlocked dst ix (get src sc)) in
           Array.unsafe_set r sc c;
@@ -659,7 +660,7 @@ let remap_list_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
                 let sc = Int32.to_int (A.unsafe_get scs e) in
                 let dc = Array.unsafe_get r sc in
                 let dc =
-                  if dc <> -1l then dc
+                  if not (Int32.equal dc (-1l)) then dc
                   else begin
                     let dc = Int32.of_int (add_unlocked dst ix (get src sc)) in
                     Array.unsafe_set r sc dc;
@@ -679,7 +680,7 @@ let remap_list_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
                   let sc = Int32.to_int (A.unsafe_get scs e) in
                   let dc = Array.unsafe_get r sc in
                   let dc =
-                    if dc <> -1l then dc
+                    if not (Int32.equal dc (-1l)) then dc
                     else begin
                       let dc = Int32.of_int (add_unlocked dst ix (get src sc)) in
                       Array.unsafe_set r sc dc;
@@ -709,7 +710,7 @@ let compare_chars_str (data : chars) o n1 s =
     if k = n then Int.compare n1 n2
     else
       let a = A.unsafe_get data (o + k) and b = String.unsafe_get s k in
-      if a = b then go (k + 1) else Char.compare a b
+      if Char.equal a b then go (k + 1) else Char.compare a b
   in
   go 0
 
@@ -771,7 +772,7 @@ let compare d1 c1 d2 c2 =
         if k = n then Int.compare n1 n2
         else
           let a = A.unsafe_get b1 (o1 + k) and b = A.unsafe_get b2 (o2 + k) in
-          if a = b then go (k + 1) else Char.compare a b
+          if Char.equal a b then go (k + 1) else Char.compare a b
       in
       go 0
 

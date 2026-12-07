@@ -166,16 +166,16 @@ let open_ ?(scratch = false) path =
   let words = map path in
   let n = A.dim words in
   let get i = A.get words i in
-  if get 0 <> magic then fail "%s: not a column file" path;
-  if get 1 <> Int64.of_int version then
+  if not (Int64.equal (get 0) magic) then fail "%s: not a column file" path;
+  if not (Int64.equal (get 1) (Int64.of_int version)) then
     fail "%s: format version %Ld, expected %d" path (get 1) version;
-  if get (n - 1) <> magic_end then fail "%s: truncated (no trailer)" path;
+  if not (Int64.equal (get (n - 1)) magic_end) then fail "%s: truncated (no trailer)" path;
   let count = get (n - 3) and dir = get (n - 2) in
   let max_count = (n - header_words - trailer_words) / entry_words in
-  if count < 0L || count > Int64.of_int max_count then
+  if Int64.compare count 0L < 0 || Int64.compare count (Int64.of_int max_count) > 0 then
     fail "%s: invalid row group count %Ld" path count;
   let count = Int64.to_int count in
-  if dir <> Int64.of_int (n - trailer_words - (count * entry_words)) then
+  if not (Int64.equal dir (Int64.of_int (n - trailer_words - (count * entry_words)))) then
     fail "%s: directory offset %Ld does not match the file size" path dir;
   let dir = Int64.to_int dir in
   let entries =
@@ -183,7 +183,7 @@ let open_ ?(scratch = false) path =
         let e k = get (dir + (i * entry_words) + k) in
         let int k what =
           let v = e k in
-          if v < 0L || v > Int64.of_int n then
+          if Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int n) > 0 then
             fail "%s: row group %d: invalid %s %Ld" path i what v;
           Int64.to_int v
         in
@@ -191,11 +191,11 @@ let open_ ?(scratch = false) path =
         if offset < header_words || offset + words > dir then
           fail "%s: row group %d: page out of the data section" path i;
         let rows = Int64.to_int (e 2) in
-        if e 2 < 0L then fail "%s: row group %d: invalid row count" path i;
+        if Int64.compare (e 2) 0L < 0 then fail "%s: row group %d: invalid row count" path i;
         let nulls = Int64.to_int (e 3) in
-        if e 3 < 0L || nulls > rows then
+        if Int64.compare (e 3) 0L < 0 || nulls > rows then
           fail "%s: row group %d: invalid null count" path i;
-        let zone = if e 4 = 0L then None else Some (e 5, e 6) in
+        let zone = if Int64.equal (e 4) 0L then None else Some (e 5, e 6) in
         { offset; words; rows; nulls; zone; checksum = Int64.to_int (e 7) })
   in
   { path; words; entries; verify = not scratch }

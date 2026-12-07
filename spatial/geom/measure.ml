@@ -73,13 +73,13 @@ let vincenty x1 y1 x2 y2 =
   let rec iterate lambda k =
     let sl = sin lambda and cl = cos lambda in
     let sin_sigma = sqrt (((cu2 *. sl) ** 2.) +. (((cu1 *. su2) -. (su1 *. cu2 *. cl)) ** 2.)) in
-    if sin_sigma = 0. then Some 0.
+    if sin_sigma =. 0. then Some 0.
     else begin
       let cos_sigma = (su1 *. su2) +. (cu1 *. cu2 *. cl) in
       let sigma = atan2 sin_sigma cos_sigma in
       let sin_alpha = cu1 *. cu2 *. sl /. sin_sigma in
       let cos2_alpha = 1. -. (sin_alpha *. sin_alpha) in
-      let cos_2sm = if cos2_alpha = 0. then 0. else cos_sigma -. (2. *. su1 *. su2 /. cos2_alpha) in
+      let cos_2sm = if cos2_alpha =. 0. then 0. else cos_sigma -. (2. *. su1 *. su2 /. cos2_alpha) in
       let cc = f /. 16. *. cos2_alpha *. (4. +. (f *. (4. -. (3. *. cos2_alpha)))) in
       let lambda' =
         l
@@ -88,7 +88,7 @@ let vincenty x1 y1 x2 y2 =
               +. cc *. sin_sigma
                  *. (cos_2sm +. (cc *. cos_sigma *. (-1. +. (2. *. cos_2sm *. cos_2sm)))))
       in
-      if Float.abs (lambda' -. lambda) > 1e-12 && k < 200 then iterate lambda' (k + 1)
+      if Float.abs (lambda' -. lambda) >. 1e-12 && k < 200 then iterate lambda' (k + 1)
       else if k >= 200 then None
       else begin
         let u_sq = cos2_alpha *. ((a *. a) -. (b *. b)) /. (b *. b) in
@@ -140,7 +140,7 @@ let centroid (p : Geom.Polygon.t) =
       (* Normalise: outer counts positive, holes negative. *)
       let sign_r = Float.of_int (Predicates.ring_sign r) in
       let want = if k = 0 then 1. else -1. in
-      let s = if sign_r = 0. then 0. else want *. sign_r in
+      let s = if sign_r =. 0. then 0. else want *. sign_r in
       for i = 0 to m - 1 do
         let j = if i + 1 = m then 0 else i + 1 in
         let ax = float_of_int (C.x r i - x0) and ay = float_of_int (C.y r i - y0) in
@@ -152,7 +152,7 @@ let centroid (p : Geom.Polygon.t) =
       done
     end
   done;
-  if !sa = 0. then begin
+  if !sa =. 0. then begin
     let mx = ref 0. and my = ref 0. in
     for i = 0 to n - 1 do
       mx := !mx +. float_of_int (C.x c i - x0);

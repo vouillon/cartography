@@ -4,7 +4,10 @@ type label = { x : int; y : int; distance : float }
 
 let seg_dist2 px py ax ay bx by =
   let dx = bx -. ax and dy = by -. ay in
-  let t = if dx = 0. && dy = 0. then 0. else (((px -. ax) *. dx) +. ((py -. ay) *. dy)) /. ((dx *. dx) +. (dy *. dy)) in
+  let t =
+    if dx =. 0. && dy =. 0. then 0.
+    else (((px -. ax) *. dx) +. ((py -. ay) *. dy)) /. ((dx *. dx) +. (dy *. dy))
+  in
   let t = Float.max 0. (Float.min 1. t) in
   let qx = ax +. (t *. dx) -. px and qy = ay +. (t *. dy) -. py in
   (qx *. qx) +. (qy *. qy)
@@ -20,11 +23,12 @@ let signed_distance (p : Geom.Polygon.t) ox oy x y =
       let a = r0 + i and b = r0 + if i + 1 = n then 0 else i + 1 in
       let ax = float_of_int (C.x c a - ox) and ay = float_of_int (C.y c a - oy) in
       let bx = float_of_int (C.x c b - ox) and by = float_of_int (C.y c b - oy) in
-      if ay > y <> (by > y) && x < ((bx -. ax) *. (y -. ay) /. (by -. ay)) +. ax then inside := not !inside;
+      if (not (Bool.equal (ay >. y) (by >. y))) && x <. ((bx -. ax) *. (y -. ay) /. (by -. ay)) +. ax
+      then inside := not !inside;
       best := Float.min !best (seg_dist2 x y ax ay bx by)
     done
   done;
-  if !best = 0. then 0. else if !inside then sqrt !best else -.sqrt !best
+  if !best =. 0. then 0. else if !inside then sqrt !best else -.sqrt !best
 
 let distance_to_boundary p x y = signed_distance p 0 0 x y
 
@@ -40,7 +44,7 @@ module Heap = struct
     if q.n = Array.length q.a then q.a <- Array.append q.a (Array.make (max 16 q.n) c);
     let i = ref q.n in
     q.n <- q.n + 1;
-    while !i > 0 && q.a.((!i - 1) / 2).max < c.max do
+    while !i > 0 && q.a.((!i - 1) / 2).max <. c.max do
       q.a.(!i) <- q.a.((!i - 1) / 2);
       i := (!i - 1) / 2
     done;
@@ -55,8 +59,8 @@ module Heap = struct
       let l = (2 * !i) + 1 in
       if l >= q.n then continue := false
       else begin
-        let c = if l + 1 < q.n && q.a.(l + 1).max > q.a.(l).max then l + 1 else l in
-        if q.a.(c).max > last.max then begin
+        let c = if l + 1 < q.n && q.a.(l + 1).max >. q.a.(l).max then l + 1 else l in
+        if q.a.(c).max >. last.max then begin
           q.a.(!i) <- q.a.(c);
           i := c
         end
@@ -77,7 +81,11 @@ let finish (p : Geom.Polygon.t) fx fy =
         (fun (dx, dy) -> [ (x0 +. fl dx, y0 +. fl dy) ])
         [ (1, 0); (-1, 0); (0, 1); (0, -1); (1, 1); (1, -1); (-1, 1); (-1, -1) ]
   in
-  let inside (x, y) = Predicates.point_in_polygon p (Float.to_int x) (Float.to_int y) = Predicates.Inside in
+  let inside (x, y) =
+    match Predicates.point_in_polygon p (Float.to_int x) (Float.to_int y) with
+    | Predicates.Inside -> true
+    | Predicates.Outside | Predicates.Boundary -> false
+  in
   let scored =
     List.filter_map
       (fun (x, y) ->
@@ -87,7 +95,11 @@ let finish (p : Geom.Polygon.t) fx fy =
   match scored with
   | [] -> None
   | first :: rest ->
-      let x, y, d = List.fold_left (fun ((_, _, d) as b) ((_, _, d') as c) -> if d' > d then c else b) first rest in
+      let x, y, d =
+        List.fold_left
+          (fun ((_, _, d) as b) ((_, _, d') as c) -> if d' >. d then c else b)
+          first rest
+      in
       Some { x = Float.to_int x; y = Float.to_int y; distance = d }
 
 (* Precomputed flat edge arrays relative to (ox, oy), avoiding repeated C.x/C.y,
@@ -142,15 +154,16 @@ let signed_distance_edges (ec : edge_cache) x y =
     let ax = Array.unsafe_get eax e and ay = Array.unsafe_get eay e in
     let by = Array.unsafe_get eby e in
     let dx = Array.unsafe_get edx e and dy = Array.unsafe_get edy e in
-    if (ay > y) <> (by > y) && x < (dx *. (y -. ay) /. dy) +. ax then inside := not !inside;
+    if (not (Bool.equal (ay >. y) (by >. y))) && x <. (dx *. (y -. ay) /. dy) +. ax then
+      inside := not !inside;
     let len2 = Array.unsafe_get elen2 e in
-    let t = if len2 = 0. then 0. else (((x -. ax) *. dx) +. ((y -. ay) *. dy)) /. len2 in
-    let t = if t < 0. then 0. else if t > 1. then 1. else t in
+    let t = if len2 =. 0. then 0. else (((x -. ax) *. dx) +. ((y -. ay) *. dy)) /. len2 in
+    let t = if t <. 0. then 0. else if t >. 1. then 1. else t in
     let qx = ax +. (t *. dx) -. x and qy = ay +. (t *. dy) -. y in
     let d2 = (qx *. qx) +. (qy *. qy) in
-    if d2 < !best then best := d2
+    if d2 <. !best then best := d2
   done;
-  if !best = 0. then 0. else if !inside then sqrt !best else -.sqrt !best
+  if !best =. 0. then 0. else if !inside then sqrt !best else -.sqrt !best
 
 let polygon ?precision (p : Geom.Polygon.t) =
   let n = Geom.Polygon.num_vertices p in
@@ -172,28 +185,28 @@ let polygon ?precision (p : Geom.Polygon.t) =
     | Some l -> l
     | None ->
         let rx = Float.to_int (Float.round gx) and ry = Float.to_int (Float.round gy) in
-        if Predicates.point_in_polygon p rx ry = Predicates.Outside then
-          { x = C.x p.coords 0; y = C.y p.coords 0; distance = 0. }
-        else { x = rx; y = ry; distance = 0. }
+        match Predicates.point_in_polygon p rx ry with
+        | Predicates.Outside -> { x = C.x p.coords 0; y = C.y p.coords 0; distance = 0. }
+        | Predicates.Inside | Predicates.Boundary -> { x = rx; y = ry; distance = 0. }
   in
   let cell_size = Float.min w hgt in
-  if cell_size <= 0. then fallback ()
+  if cell_size <=. 0. then fallback ()
   else begin
     let gx, gy = Measure.centroid p in
     let best = ref (make (gx -. float_of_int ox) (gy -. float_of_int oy) 0.) in
     let bbox_cell = make (w /. 2.) (hgt /. 2.) 0. in
-    if bbox_cell.d > !best.d then best := bbox_cell;
+    if bbox_cell.d >. !best.d then best := bbox_cell;
     let q = Heap.create () in
     let consider cx cy h =
       let c = make cx cy h in
-      if c.max > !best.d +. precision then Heap.push q c;
-      if c.d > !best.d then best := c
+      if c.max >. !best.d +. precision then Heap.push q c;
+      if c.d >. !best.d then best := c
     in
     let h = cell_size /. 2. in
     let x = ref 0. in
-    while !x < w do
+    while !x <. w do
       let y = ref 0. in
-      while !y < hgt do
+      while !y <. hgt do
         consider (!x +. h) (!y +. h) h;
         y := !y +. cell_size
       done;
@@ -202,7 +215,7 @@ let polygon ?precision (p : Geom.Polygon.t) =
     let continue = ref true in
     while !continue && q.n > 0 do
       let c = Heap.pop q in
-      if c.max -. !best.d <= precision then continue := false
+      if c.max -. !best.d <=. precision then continue := false
       else begin
         let h = c.h /. 2. in
         consider (c.cx -. h) (c.cy -. h) h;

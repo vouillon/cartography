@@ -1,7 +1,5 @@
 module CF = Engine_storage.Column_file
 
-let min (a : int) (b : int) = if a <= b then a else b
-
 let columns_bytes (cols : Column.any array) =
   Array.fold_left (fun n (Column.Any c) -> n + Column.bytes c) 0 cols
 
@@ -55,7 +53,7 @@ let of_table scratch types table columns =
 
 let length t = t.rows
 let types t = t.types
-let spilled t = t.disk <> None || t.source <> None
+let spilled t = Option.is_some t.disk || Option.is_some t.source
 
 let table_key_zone t col_pos =
   match t.source with
@@ -130,7 +128,7 @@ let spill t =
   t.mem <- [];
   Scratch.release t.scratch t.mem_bytes;
   t.mem_bytes <- 0;
-  if Settings.memory () <> None && Atomic.fetch_and_add spill_trim_counter 1 land 63 = 63 then
+  if Option.is_some (Settings.memory ()) && Atomic.fetch_and_add spill_trim_counter 1 land 63 = 63 then
     ignore (malloc_trim () : bool)
 
 let add_columns t (cols : Column.any array) =

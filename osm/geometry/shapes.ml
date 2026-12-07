@@ -74,7 +74,7 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
       Record.set_int_array out Assembled.rings polygons.rings;
       Record.set_int_array out Assembled.polygons polygons.polygons;
       Record.set out Assembled.complete (not !incomplete);
-      if members = [] then Record.set out Assembled.diagnostics "")
+      if List.is_empty members then Record.set out Assembled.diagnostics "")
 
 let empty_ints = [||]
 let empty_zero = [| 0 |]

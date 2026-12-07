@@ -17,8 +17,8 @@ let point_segment2 ~kx px py ax ay bx by =
   let wx = float_of_int (px - ax) *. kx and wy = float_of_int (py - ay) in
   let len2 = (dx *. dx) +. (dy *. dy) in
   let dot = (wx *. dx) +. (wy *. dy) in
-  if len2 = 0. || dot <= 0. then (wx *. wx) +. (wy *. wy)
-  else if dot >= len2 then
+  if len2 =. 0. || dot <=. 0. then (wx *. wx) +. (wy *. wy)
+  else if dot >=. len2 then
     let ex = wx -. dx and ey = wy -. dy in
     (ex *. ex) +. (ey *. ey)
   else
@@ -38,7 +38,7 @@ let edges2 ~kx ~closed px py (c : C.t) =
     for i = 0 to last do
       let j = if i = n - 1 then 0 else i + 1 in
       let d = point_segment2 ~kx px py (C.x c i) (C.y c i) (C.x c j) (C.y c j) in
-      if d < !best then best := d
+      if d <. !best then best := d
     done;
     !best
   end

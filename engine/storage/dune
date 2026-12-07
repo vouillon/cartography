@@ -2,8 +2,8 @@
  (name engine_storage)
  (modules_without_implementation codec_sig)
  (flags
-  (:standard -open Engine_core))
+  (:standard -open Prelude -open Engine_core -alert ++poly))
  (foreign_stubs
   (language c)
   (names words_stubs))
- (libraries engine_buffer engine_core engine_kernels engine_pool unix))
+ (libraries prelude engine_buffer engine_core engine_kernels engine_pool unix))

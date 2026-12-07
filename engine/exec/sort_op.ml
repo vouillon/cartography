@@ -7,9 +7,6 @@
    {!Permutation.sort} (radix for integer, boolean and string keys); the other columns
    are gathered from the buffered chunks, a batch at a time. *)
 
-let min (a : int) (b : int) = if a <= b then a else b
-let max (a : int) (b : int) = if a >= b then a else b
-
 let concat (chunks : Column.any array array) j =
   let (Column.Any c0) = chunks.(0).(j) in
   let total = Array.fold_left (fun n cols -> n + Store.columns_length cols) 0 chunks in
@@ -177,7 +174,7 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
           n := 0
         end)
       cs;
-    if !current <> [] then groups := Array.of_list (List.rev !current) :: !groups;
+    if not (List.is_empty !current) then groups := Array.of_list (List.rev !current) :: !groups;
     Some (Array.of_list (List.rev !groups))
   end
 
@@ -277,16 +274,19 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     if nrows > 0 then begin
       let d = Store.columns_bytes cols in
       let n = d + (per_row * nrows) in
-      if !chunks <> [] && !buf_rows + nrows > max_run_rows then write_run ();
+      if (not (List.is_empty !chunks)) && !buf_rows + nrows > max_run_rows then write_run ();
       (* Once spilling has begun, cap individual runs to ~1/3 of the memory budget so
          one run can sort and write in the pool while the next run fills concurrently. *)
       (match Settings.memory () with
-      | Some m when (!written <> [] || not (Queue.is_empty pending)) && !chunks <> [] && !bytes + n > m / 3 ->
+      | Some m
+        when ((not (List.is_empty !written)) || not (Queue.is_empty pending))
+             && (not (List.is_empty !chunks))
+             && !bytes + n > m / 3 ->
           write_run ()
       | _ -> ());
       let rec reserve () =
         if Scratch.try_reserve scratch n then ()
-        else if !chunks <> [] then begin
+        else if not (List.is_empty !chunks) then begin
           write_run ();
           reserve ()
         end
@@ -310,8 +310,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     let to_sink cols =
       sink.push { Batch.length = Store.columns_length cols; columns = cols; selection = None }
     in
-    if Queue.is_empty pending && !written = [] then begin
-      if !chunks <> [] then begin
+    if Queue.is_empty pending && List.is_empty !written then begin
+      if not (List.is_empty !chunks) then begin
         let cs = buffered () in
         Fun.protect ~finally:release (fun () ->
             match parallel_groups cs with
@@ -349,7 +349,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       end
     end
     else begin
-      if !chunks <> [] then write_run ();
+      if not (List.is_empty !chunks) then write_run ();
       while not (Queue.is_empty pending) do
         await_oldest ()
       done;

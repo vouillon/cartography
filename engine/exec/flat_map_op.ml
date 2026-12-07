@@ -1,8 +1,5 @@
 module Builder = Column.Builder
 
-let int_min (a : int) (b : int) = if a <= b then a else b
-let int_max (a : int) (b : int) = if a >= b then a else b
-
 let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~origin
     (f : Logical.row_fn) (sink : Sink.t) =
   let kept = Array.of_list kept and passthrough = Array.of_list passthrough in
@@ -25,7 +22,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
       let builders = ref [||] in
       let writers = ref [||] in
       let init_builders () =
-        let cap = int_max 16 (int_min batch_size (int_min n !est_cap)) in
+        let cap = max 16 (min batch_size (min n !est_cap)) in
         let bs =
           Array.map
             (fun k ->
@@ -48,7 +45,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
       let flush () =
         let c = !count in
         if c > 0 then begin
-          est_cap := int_max 16 (int_min batch_size c);
+          est_cap := max 16 (min batch_size c);
           let pass =
             if !contig then
               if !first_src = 0 && c = n then

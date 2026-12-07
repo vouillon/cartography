@@ -1,2 +1,5 @@
 (library
- (name engine_pool))
+ (name engine_pool)
+ (flags
+  (:standard -open Prelude -alert ++poly))
+ (libraries prelude))

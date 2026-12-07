@@ -7,10 +7,7 @@ module Geom = Spatial_geom.Geom
 module Ints = Spatial_geom.Geom.Ints
 module Pred = Spatial_geom.Predicates
 module Dist = Spatial_geom.Distance
-
-(* Integer [min] and [max]: the polymorphic ones call the generic comparison. *)
-let min = Int.min
-let max = Int.max
+module Int_tbl = Hashtbl.Make (Int)
 
 type box_columns =
   | Box of { min_x : string; min_y : string; max_x : string; max_y : string }
@@ -86,8 +83,8 @@ let position ~fail table name (expected : Ty.any list) =
         (Printf.sprintf "table %s has no column %s" (P.Table.name table) name)
     else
       let n, Ty.Any ty = schema.(i) in
-      if n <> name then find (i + 1)
-      else if List.exists (fun (Ty.Any e) -> Ty.equal ty e <> None) expected then i
+      if not (String.equal n name) then find (i + 1)
+      else if List.exists (fun (Ty.Any e) -> Option.is_some (Ty.equal ty e)) expected then i
       else
         fail
           (Printf.sprintf "column %s of table %s has type %s" name (P.Table.name table)
@@ -129,9 +126,9 @@ let cache_size = 8
 let reader table positions = { rtable = table; positions = Array.to_list positions; cache = []; decoded = 0 }
 
 let chunk_cols r c =
-  match List.assoc_opt c r.cache with
+  match List.assq_opt c r.cache with
   | Some cols ->
-      r.cache <- (c, cols) :: List.remove_assoc c r.cache;
+      r.cache <- (c, cols) :: List.remove_assq c r.cache;
       cols
   | None ->
       let cols = P.Table.read_chunk ~columns:r.positions r.rtable c in
@@ -183,14 +180,14 @@ let chunk_boxes (cols : Col.any array) idx =
   let col k = ints cols.(idx.(k)) in
   let get4 a b c d =
     let (x0, c0), (y0, c1), (x1, c2), (y1, c3) = (col a, col b, col c, col d) in
-    let cs = List.filter (fun c -> Col.validity c <> None) [ c0; c1; c2; c3 ] in
+    let cs = List.filter (fun c -> Option.is_some (Col.validity c)) [ c0; c1; c2; c3 ] in
     {
       x0;
       y0;
       x1;
       y1;
       nulls =
-        (if cs = [] then None else Some (fun i -> List.exists (fun c -> Col.is_null c i) cs));
+        (if List.is_empty cs then None else Some (fun i -> List.exists (fun c -> Col.is_null c i) cs));
     }
   in
   if Array.length idx = 4 then get4 0 1 2 3 else get4 0 1 0 1
@@ -219,7 +216,7 @@ let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
     fail "fanout (a power of 2 from 2 to 256)";
   (match oversize with
   | Tiers { factor; ratio; count } ->
-      if factor < 0. || ratio < 2 || count < 1 || count > 7 then fail "oversize"
+      if factor <. 0. || ratio < 2 || count < 1 || count > 7 then fail "oversize"
   | No_tiers -> ());
   let positions = box_positions ~fail table box in
   ignore (geometry_positions ~fail table geometry : int array);
@@ -276,7 +273,7 @@ let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
           |> Array.of_list
         in
         Array.sort Int.compare extents;
-        let median = if extents = [||] then 0 else extents.(Array.length extents / 2) in
+        let median = if Array.length extents = 0 then 0 else extents.(Array.length extents / 2) in
         let t = Float.to_int (Float.min 2e9 (factor *. float_of_int median)) in
         (min t (Index_file.no_threshold - 1), count, ratio)
   in
@@ -457,10 +454,10 @@ let page_counter stats =
   match stats with
   | None -> fun _ -> ()
   | Some s ->
-      let seen = Hashtbl.create 16 in
+      let seen = Int_tbl.create 16 in
       fun page ->
-        if not (Hashtbl.mem seen page) then begin
-          Hashtbl.add seen page ();
+        if not (Int_tbl.mem seen page) then begin
+          Int_tbl.add seen page ();
           s.index_pages <- s.index_pages + 1
         end
 
@@ -554,7 +551,7 @@ let search_with ?stats t r q =
   (* Rows of the leaf pages come in increasing order, those of each other tier too. *)
   let result =
     let a = Ints.to_array out in
-    if extra = [||] then a
+    if Array.length extra = 0 then a
     else begin
       (* Few rows are in the other tiers: sort them, then merge. *)
       let b = Array.copy extra in
@@ -689,7 +686,10 @@ let contains x y = function
            (List.init (max 0 (n - 1)) Fun.id)
   | Polygon_feature m ->
       List.exists
-        (fun p -> Pred.point_in_polygon (Geom.Multi_polygon.polygon m p) x y <> Pred.Outside)
+        (fun p ->
+          match Pred.point_in_polygon (Geom.Multi_polygon.polygon m p) x y with
+          | Pred.Outside -> false
+          | Pred.Inside | Pred.Boundary -> true)
         (List.init (Geom.Multi_polygon.num_polygons m) Fun.id)
 
 let at ?stats t (x, y) =
@@ -735,8 +735,8 @@ module Heap = struct
 
   let less h i j =
     let ki = h.key.(i) and kj = h.key.(j) in
-    ki < kj
-    || ki = kj
+    ki <. kj
+    || ki =. kj
        && (h.tag.(i) < h.tag.(j) || (h.tag.(i) = h.tag.(j) && h.c.(i) < h.c.(j)))
 
   let swap h i j =
@@ -830,7 +830,7 @@ let nearest ?stats ?(kx = 1.) ?distance t ~k (x, y) =
   let push_feature row f =
     (match stats with Some s -> s.features <- s.features + 1 | None -> ());
     let d = distance x y f in
-    if d < infinity then Heap.push heap d 2 0 0 row
+    if d <. infinity then Heap.push heap d 2 0 0 row
   in
   let bidx = box_idx t in
   Array.iteri

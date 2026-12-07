@@ -2,8 +2,25 @@ module C = Geom.Coords
 module B = Geom.Builder
 module P = Predicates
 
-let min (a : int) (b : int) = if a <= b then a else b
-let max (a : int) (b : int) = if a >= b then a else b
+module Int_tbl = Hashtbl.Make (Int)
+
+module Pair_tbl = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
+  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+end)
+
+let compare_pair (a1, b1) (a2, b2) =
+  let c = compare a1 a2 in
+  if c <> 0 then c else compare b1 b2
+
+let compare_triple (a1, b1, c1) (a2, b2, c2) =
+  let c = compare a1 a2 in
+  if c <> 0 then c
+  else
+    let c = compare b1 b2 in
+    if c <> 0 then c else compare c1 c2
 
 type way = { id : int; first_node : int; last_node : int; coords : C.t }
 type side = Left | Right | Bottom | Top
@@ -119,20 +136,20 @@ type chain = {
   members : int list;  (** Ids of the ways, in chain order. *)
 }
 
-let table_add t k v = Hashtbl.replace t k (v :: Option.value ~default:[] (Hashtbl.find_opt t k))
+let table_add t k v = Int_tbl.replace t k (v :: Option.value ~default:[] (Int_tbl.find_opt t k))
 
 let stitch (ways : way array) diag =
   (* Duplicates and short ways out; ways in id order (deterministic results). *)
-  let seen = Hashtbl.create 16 in
+  let seen = Int_tbl.create 16 in
   let ways =
     Array.to_list ways
     |> List.stable_sort (fun (a : way) b -> compare a.id b.id)
     |> List.filter (fun (w : way) ->
-        if Hashtbl.mem seen w.id then (
+        if Int_tbl.mem seen w.id then (
           diag (Duplicate_way { way = w.id });
           false)
         else begin
-          Hashtbl.add seen w.id ();
+          Int_tbl.add seen w.id ();
           if C.length w.coords < 2 then (
             diag (Short_way { way = w.id });
             false)
@@ -141,23 +158,23 @@ let stitch (ways : way array) diag =
     |> Array.of_list
   in
   let n = Array.length ways in
-  let outgoing = Hashtbl.create (2 * n + 1) and incoming = Hashtbl.create (2 * n + 1) in
+  let outgoing = Int_tbl.create (2 * n + 1) and incoming = Int_tbl.create (2 * n + 1) in
   for i = n - 1 downto 0 do
     table_add outgoing ways.(i).first_node i;
     table_add incoming ways.(i).last_node i
   done;
-  let degree t node = List.length (Option.value ~default:[] (Hashtbl.find_opt t node)) in
+  let degree t node = List.length (Option.value ~default:[] (Int_tbl.find_opt t node)) in
   (* Branching nodes, in order of first appearance. *)
-  let reported = Hashtbl.create 16 in
+  let reported = Int_tbl.create 16 in
   Array.iter
     (fun (w : way) ->
       List.iter
         (fun node ->
-          if (not (Hashtbl.mem reported node)) && (degree outgoing node > 1 || degree incoming node > 1)
+          if (not (Int_tbl.mem reported node)) && (degree outgoing node > 1 || degree incoming node > 1)
           then begin
-            Hashtbl.add reported node ();
+            Int_tbl.add reported node ();
             let ids t =
-              List.map (fun i -> ways.(i).id) (Option.value ~default:[] (Hashtbl.find_opt t node))
+              List.map (fun i -> ways.(i).id) (Option.value ~default:[] (Int_tbl.find_opt t node))
             in
             diag (Branching_node { node; incoming = ids incoming; outgoing = ids outgoing })
           end)
@@ -181,7 +198,7 @@ let stitch (ways : way array) diag =
       if node = start then (node, true)
       else
         match
-          List.find_opt (fun i -> not used.(i)) (Option.value ~default:[] (Hashtbl.find_opt outgoing node))
+          List.find_opt (fun i -> not used.(i)) (Option.value ~default:[] (Int_tbl.find_opt outgoing node))
         with
         | None -> (node, false)
         | Some i ->
@@ -310,13 +327,13 @@ let nearest_segment ~closed xs ys px py =
     let bx = float xs.(k') and by = float ys.(k') in
     let dx = bx -. ax and dy = by -. ay in
     let l2 = (dx *. dx) +. (dy *. dy) in
-    let t = if l2 = 0. then 0. else (((fx -. ax) *. dx) +. ((fy -. ay) *. dy)) /. l2 in
+    let t = if l2 =. 0. then 0. else (((fx -. ax) *. dx) +. ((fy -. ay) *. dy)) /. l2 in
     let where, qx, qy =
-      if t <= 0. then (1, ax, ay) else if t >= 1. then (2, bx, by) else (0, ax +. (t *. dx), ay +. (t *. dy))
+      if t <=. 0. then (1, ax, ay) else if t >=. 1. then (2, bx, by) else (0, ax +. (t *. dx), ay +. (t *. dy))
     in
     let d = ((fx -. qx) *. (fx -. qx)) +. ((fy -. qy) *. (fy -. qy)) in
     match !best with
-    | Some (d', _, _) when d' <= d -> ()
+    | Some (d', _, _) when d' <=. d -> ()
     | _ -> best := Some (d, k, where)
   done;
   !best
@@ -355,7 +372,7 @@ let water_at chains px py =
         | P.Inside ->
             let a = Float.abs (P.signed_area2_float c) in
             (match !innermost with
-             | Some (a', _) when a' <= a -> ()
+             | Some (a', _) when a' <=. a -> ()
              | _ -> innermost := Some (a, P.ring_sign c < 0))
         | Boundary -> on_line := true
         | Outside -> ()
@@ -371,7 +388,7 @@ let water_at chains px py =
           (fun ch ->
             match nearest_side ~closed:ch.closed ch.xs ch.ys px py with
             | Some (d, side) -> (
-                match !best with Some (d', _) when d' <= d -> () | _ -> best := Some (d, side))
+                match !best with Some (d', _) when d' <=. d -> () | _ -> best := Some (d, side))
             | None -> ())
           chains;
         Option.join (Option.map snd !best)
@@ -379,6 +396,9 @@ let water_at chains px py =
 (* ---- The algorithm ---- *)
 
 type kind = Entry | Exit
+
+let kind_equal a b = match (a, b) with Entry, Entry | Exit, Exit -> true | _ -> false
+let kind_rank = function Exit -> 0 | Entry -> 1
 
 type event = {
   pos : int;
@@ -399,7 +419,7 @@ let compare_events a b =
       let c = if a.rank = 1 then -P.det_sign a.rx b.ry a.ry b.rx else 0 in
       if c <> 0 then c
       else
-        let c = compare (a.ekind = Entry) (b.ekind = Entry) in
+        let c = compare (kind_rank a.ekind) (kind_rank b.ekind) in
         if c <> 0 then c else compare a.piece b.piece
 
 (* Cut points are rounded: two crossings less than a unit apart can land on the same
@@ -424,12 +444,12 @@ let alternate events =
       let alternates = ref true and k = ref prev in
       Array.iter
         (fun e ->
-          if e.ekind = !k then alternates := false;
+          if kind_equal e.ekind !k then alternates := false;
           k := e.ekind)
         group;
       if not !alternates then begin
-        let exits = List.filter (fun e -> e.ekind = Exit) (Array.to_list group) in
-        let entries = List.filter (fun e -> e.ekind = Entry) (Array.to_list group) in
+        let exits = List.filter (fun e -> kind_equal e.ekind Exit) (Array.to_list group) in
+        let entries = List.filter (fun e -> kind_equal e.ekind Entry) (Array.to_list group) in
         let rec weave want xs es =
           match (want, xs, es) with
           | _, [], l | _, l, [] -> l
@@ -438,7 +458,7 @@ let alternate events =
         in
         List.iteri
           (fun k e -> events.(!i + k) <- e)
-          (weave (if prev = Exit then Entry else Exit) exits entries)
+          (weave (if kind_equal prev Exit then Entry else Exit) exits entries)
       end
     end;
     i := !j
@@ -525,7 +545,7 @@ let sea ?background (r : Clip.rect) (ways : way array) =
                 let free = List.find_opt (fun (_, _, bx, by) -> not (meets x y bx by)) feet in
                 let distance, side, bx, by = match free with Some f -> f | None -> List.hd feet in
                 diag (Dangling_end { node; at_start; x; y; side; distance });
-                if free = None then diag (Crossing_extension { node });
+                if Option.is_none free then diag (Crossing_extension { node });
                 extensions := (x, y, bx, by) :: !extensions;
                 incr dangling;
                 (bx, by)
@@ -586,7 +606,7 @@ let sea ?background (r : Clip.rect) (ways : way array) =
     for _ = 0 to 1 do
       for k = ne - 1 downto 0 do
         next_entry.(k) <- !nxt;
-        if events.(k).ekind = Entry then nxt := k
+        if kind_equal events.(k).ekind Entry then nxt := k
       done
     done;
     let exit_index = Array.make np 0 and entry_index = Array.make np 0 in
@@ -600,7 +620,7 @@ let sea ?background (r : Clip.rect) (ways : way array) =
       succ.(p) <- events.(j).piece;
       (* Unmatched exit: the next event is another exit. *)
       let k = (i + 1) mod ne in
-      if events.(k).ekind = Exit && k <> i then begin
+      if kind_equal events.(k).ekind Exit && k <> i then begin
         let xs, ys = pieces.(p) in
         let m = Array.length xs in
         diag (Unmatched_exit { x = xs.(m - 1); y = ys.(m - 1) })
@@ -678,22 +698,35 @@ let sea ?background (r : Clip.rect) (ways : way array) =
     (* Background without pieces. *)
     let background =
       if np > 0 then Walk
-      else if background = Some true then Sea
-      else if background = Some false then Land
-      else if chains = [] then Land
       else
-        let candidates = [ (r.xmin, r.ymin); (r.xmax, r.ymin); (r.xmax, r.ymax); (r.xmin, r.ymax) ] in
-        let rec decide = function
-          | [] -> Land
-          | (x, y) :: rest -> (
-              match water_at chains x y with Some true -> Sea | Some false -> Land | None -> decide rest)
-        in
-        decide candidates
+        match background with
+        | Some true -> Sea
+        | Some false -> Land
+        | None ->
+            if List.is_empty chains then Land
+            else
+              let candidates =
+                [ (r.xmin, r.ymin); (r.xmax, r.ymin); (r.xmax, r.ymax); (r.xmin, r.ymax) ]
+              in
+              let rec decide = function
+                | [] -> Land
+                | (x, y) :: rest -> (
+                    match water_at chains x y with
+                    | Some true -> Sea
+                    | Some false -> Land
+                    | None -> decide rest)
+              in
+              decide candidates
     in
     let rect_rings =
-      if background = Sea then
-        [ make_ring Rect_ring 0 [| r.xmin; r.xmax; r.xmax; r.xmin |] [| r.ymin; r.ymin; r.ymax; r.ymax |] ]
-      else []
+      match background with
+      | Sea ->
+          [
+            make_ring Rect_ring 0
+              [| r.xmin; r.xmax; r.xmax; r.xmin |]
+              [| r.ymin; r.ymin; r.ymax; r.ymax |];
+          ]
+      | Walk | Land -> []
     in
     (* Nesting of the closed rings. *)
     let all = Array.of_list (walk_rings @ rect_rings @ rings) in
@@ -702,7 +735,7 @@ let sea ?background (r : Clip.rect) (ways : way array) =
       let best = ref (-1) in
       Array.iteri
         (fun c cand ->
-          if c <> k && cand.area > ring.area && (!best < 0 || cand.area < all.(!best).area)
+          if c <> k && cand.area >. ring.area && (!best < 0 || cand.area <. all.(!best).area)
              && contains cand ring
           then best := c)
         all;
@@ -733,7 +766,7 @@ let sea ?background (r : Clip.rect) (ways : way array) =
     let add_ring ~ccw ring =
       let c = ring.coords in
       let n = C.length c in
-      let reverse = (P.ring_sign c > 0) <> ccw in
+      let reverse = not (Bool.equal (P.ring_sign c > 0) ccw) in
       for k = 0 to n - 1 do
         let i = if reverse then n - 1 - k else k in
         B.add out (C.x c i) (C.y c i)
@@ -787,13 +820,13 @@ let append_polygon out (p : Geom.Polygon.t) =
 
 let split ~cell (mp : Geom.Multi_polygon.t) =
   if cell <= 0 then invalid_arg "Coastline.split: cell <= 0";
-  let cells = Hashtbl.create 64 in
+  let cells = Pair_tbl.create 64 in
   let builder key =
-    match Hashtbl.find_opt cells key with
+    match Pair_tbl.find_opt cells key with
     | Some b -> b
     | None ->
         let b = B.create () in
-        Hashtbl.add cells key b;
+        Pair_tbl.add cells key b;
         b
   in
   let tmp = B.create () in
@@ -824,8 +857,8 @@ let split ~cell (mp : Geom.Multi_polygon.t) =
   for k = 0 to Geom.Multi_polygon.num_polygons mp - 1 do
     go (Geom.Multi_polygon.polygon mp k)
   done;
-  Hashtbl.fold (fun key b acc -> (key, B.multi_polygon b) :: acc) cells []
-  |> List.sort (fun ((i, j), _) ((i', j'), _) -> compare (j, i) (j', i'))
+  Pair_tbl.fold (fun key b acc -> (key, B.multi_polygon b) :: acc) cells []
+  |> List.sort (fun ((i, j), _) ((i', j'), _) -> compare_pair (j, i) (j', i'))
 
 let area2 (mp : Geom.Multi_polygon.t) =
   let s = ref 0 in
@@ -892,7 +925,7 @@ let fragments g (w : way) =
       done
     done;
     let pairs = Array.of_list !pairs in
-    Array.stable_sort compare pairs;
+    Array.stable_sort compare_triple pairs;
     (* Maximal runs of consecutive segments in a cell. *)
     let out = ref [] in
     let emit i j a b =
@@ -996,12 +1029,12 @@ let ends (r : rect) (summaries : summary array) =
     { id = s.sid; first_node = s.sfirst; last_node = s.slast; coords }
   in
   let nways, chains = stitch (Array.map stub summaries) diag in
-  let by_id = Hashtbl.create (Array.length summaries) in
-  Array.iter (fun s -> if not (Hashtbl.mem by_id s.sid) then Hashtbl.add by_id s.sid s) summaries;
+  let by_id = Int_tbl.create (Array.length summaries) in
+  Array.iter (fun s -> if not (Int_tbl.mem by_id s.sid) then Int_tbl.add by_id s.sid s) summaries;
   let outside = ref 0 and crosses = ref false and dangling = ref [] in
   List.iter
     (fun (ch : chain) ->
-      let members = List.map (Hashtbl.find by_id) ch.members in
+      let members = List.map (Int_tbl.find by_id) ch.members in
       let any_in = List.exists (fun s -> s.any_inside) members in
       let any_out = List.exists (fun s -> s.any_outside) members in
       if not any_in then incr outside;
@@ -1023,7 +1056,7 @@ let ends (r : rect) (summaries : summary array) =
   (* The fallback: the side of the nearest segment to the rectangle's corner (ties: the
      smallest way id); at a way's end vertex, with the segment of the adjacent way of
      its chain. *)
-  let pred = Hashtbl.create 64 and succ = Hashtbl.create 64 in
+  let pred = Int_tbl.create 64 and succ = Int_tbl.create 64 in
   List.iter
     (fun (ch : chain) ->
       let m = Array.of_list ch.members in
@@ -1031,12 +1064,12 @@ let ends (r : rect) (summaries : summary array) =
       Array.iteri
         (fun i id ->
           if i + 1 < k then begin
-            Hashtbl.replace succ id m.(i + 1);
-            Hashtbl.replace pred m.(i + 1) id
+            Int_tbl.replace succ id m.(i + 1);
+            Int_tbl.replace pred m.(i + 1) id
           end
           else if ch.closed then begin
-            Hashtbl.replace succ id m.(0);
-            Hashtbl.replace pred m.(0) id
+            Int_tbl.replace succ id m.(0);
+            Int_tbl.replace pred m.(0) id
           end)
         m)
     chains;
@@ -1044,8 +1077,8 @@ let ends (r : rect) (summaries : summary array) =
     Array.fold_left
       (fun best s ->
         match best with
-        | Some b when b.near_d < s.near_d || (b.near_d = s.near_d && b.sid <= s.sid) -> best
-        | _ -> if s.near_d < infinity && s.vertices >= 2 then Some s else best)
+        | Some b when b.near_d <. s.near_d || (b.near_d =. s.near_d && b.sid <= s.sid) -> best
+        | _ -> if s.near_d <. infinity && s.vertices >= 2 then Some s else best)
       None summaries
   in
   let fallback =
@@ -1056,16 +1089,16 @@ let ends (r : rect) (summaries : summary array) =
         let side =
           match s.near_end with
           | 1 -> (
-              match Option.bind (Hashtbl.find_opt pred s.sid) (Hashtbl.find_opt by_id) with
+              match Option.bind (Int_tbl.find_opt pred s.sid) (Int_tbl.find_opt by_id) with
               | Some p -> vertex_side x y (p.px, p.py) (s.fx, s.fy) (s.sx, s.sy)
               | None -> segment_side x y (s.fx, s.fy) (s.sx, s.sy))
           | 2 -> (
-              match Option.bind (Hashtbl.find_opt succ s.sid) (Hashtbl.find_opt by_id) with
+              match Option.bind (Int_tbl.find_opt succ s.sid) (Int_tbl.find_opt by_id) with
               | Some q -> vertex_side x y (s.px, s.py) (s.lx, s.ly) (q.sx, q.sy)
               | None -> segment_side x y (s.px, s.py) (s.lx, s.ly))
           | _ -> (match s.near_side with 1 -> Some true | 0 -> Some false | _ -> None)
         in
-        side = Some true
+        match side with Some true -> true | Some false | None -> false
   in
   {
     erect = r;
@@ -1121,8 +1154,8 @@ type extension = {
 }
 
 let extend e blocked =
-  let is_blocked = Hashtbl.create 16 in
-  List.iter (fun k -> Hashtbl.replace is_blocked k ()) blocked;
+  let is_blocked = Pair_tbl.create 16 in
+  List.iter (fun k -> Pair_tbl.replace is_blocked k ()) blocked;
   let diagnostics = ref [] in
   let chosen = ref [] in
   let exts =
@@ -1132,7 +1165,7 @@ let extend e blocked =
            let free =
              List.find_opt
                (fun (fi, (_, _, bx, by)) ->
-                 (not (Hashtbl.mem is_blocked (di, fi)))
+                 (not (Pair_tbl.mem is_blocked (di, fi)))
                  && not
                       (List.exists
                          (fun (ex, ey, fx, fy) -> P.segments_intersect d.x d.y bx by ex ey fx fy)
@@ -1143,9 +1176,9 @@ let extend e blocked =
            diagnostics :=
              Dangling_end { node = d.node; at_start = d.at_start; x = d.x; y = d.y; side; distance }
              :: !diagnostics;
-           if free = None then diagnostics := Crossing_extension { node = d.node } :: !diagnostics;
+           if Option.is_none free then diagnostics := Crossing_extension { node = d.node } :: !diagnostics;
            chosen := (d.x, d.y, bx, by) :: !chosen;
-           { dnode = d.node; dat_start = d.at_start; dx = d.x; dy = d.y; side; distance; bx; by; crossing = free = None })
+           { dnode = d.node; dat_start = d.at_start; dx = d.x; dy = d.y; side; distance; bx; by; crossing = Option.is_none free })
          e.dangling)
   in
   (exts, List.rev !diagnostics)
@@ -1171,7 +1204,10 @@ type cell_result = {
 let in_multi_polygon (mp : Geom.Multi_polygon.t) x y =
   let rec go k =
     k < Geom.Multi_polygon.num_polygons mp
-    && (P.point_in_polygon (Geom.Multi_polygon.polygon mp k) x y <> P.Outside || go (k + 1))
+    && ((match P.point_in_polygon (Geom.Multi_polygon.polygon mp k) x y with
+        | P.Outside -> false
+        | P.Inside | P.Boundary -> true)
+       || go (k + 1))
   in
   go 0
 
@@ -1298,34 +1334,34 @@ let sea_grid (r : rect) ~cell (ways : way array) =
     let e = ends r (Array.map (summary r) ways) in
     let exts, xdiag = extend e (List.concat_map (blocked e) (Array.to_list ways)) in
     let all = Array.append ways (Array.of_list (List.mapi extension_way exts)) in
-    let by_cell = Hashtbl.create 64 in
+    let by_cell = Pair_tbl.create 64 in
     Array.iter
       (fun w ->
         List.iter
           (fun ((i, j), f) ->
-            Hashtbl.replace by_cell (j, i) (f :: Option.value ~default:[] (Hashtbl.find_opt by_cell (j, i))))
+            Pair_tbl.replace by_cell (j, i) (f :: Option.value ~default:[] (Pair_tbl.find_opt by_cell (j, i))))
           (fragments g w))
       all;
-    let keys = List.sort compare (Hashtbl.fold (fun k _ acc -> k :: acc) by_cell []) in
+    let keys = List.sort compare_pair (Pair_tbl.fold (fun k _ acc -> k :: acc) by_cell []) in
     let results =
       List.map
-        (fun (j, i) -> ((i, j), cell_sea g i j (Array.of_list (List.rev (Hashtbl.find by_cell (j, i))))))
+        (fun (j, i) -> ((i, j), cell_sea g i j (Array.of_list (List.rev (Pair_tbl.find by_cell (j, i))))))
         keys
     in
     let crossed = List.filter (fun (_, c) -> c.crossed) results in
     let runs, corner =
       fill g ~cells:(Array.of_list (List.map (fun ((i, j), c) -> (i, j, c.sides)) crossed)) ~background:e.fallback
     in
-    let in_runs = Hashtbl.create 64 in
-    List.iter (fun (j, a, b) -> for i = a to b do Hashtbl.replace in_runs (i, j) () done) runs;
-    let others = Hashtbl.create 64 in
-    List.iter (fun (k, c) -> if not c.crossed then Hashtbl.replace others k c) results;
+    let in_runs = Pair_tbl.create 64 in
+    List.iter (fun (j, a, b) -> for i = a to b do Pair_tbl.replace in_runs (i, j) () done) runs;
+    let others = Pair_tbl.create 64 in
+    List.iter (fun (k, c) -> if not c.crossed then Pair_tbl.replace others k c) results;
     let filled =
       List.concat_map
         (fun (j, a, b) ->
           List.init (b - a + 1) (fun k ->
               let i = a + k in
-              match Hashtbl.find_opt others (i, j) with
+              match Pair_tbl.find_opt others (i, j) with
               | Some c -> ((i, j), c.water)
               | None -> ((i, j), cell_ring g i j)))
         runs
@@ -1333,11 +1369,11 @@ let sea_grid (r : rect) ~cell (ways : way array) =
     let coast =
       List.filter_map
         (fun (k, c) ->
-          let w = if c.crossed then Some c.water else if Hashtbl.mem in_runs k then None else Some c.water_on_land in
+          let w = if c.crossed then Some c.water else if Pair_tbl.mem in_runs k then None else Some c.water_on_land in
           match w with Some w when Geom.Multi_polygon.num_polygons w > 0 -> Some (k, w) | _ -> None)
         results
     in
-    let cells_water = List.sort (fun ((i, j), _) ((i', j'), _) -> compare (j, i) (j', i')) (coast @ filled) in
+    let cells_water = List.sort (fun ((i, j), _) ((i', j'), _) -> compare_pair (j, i) (j', i')) (coast @ filled) in
     let sum f = List.fold_left (fun s (_, c) -> s + f c.cstats) 0 results in
     {
       cells_water;
@@ -1353,7 +1389,7 @@ let sea_grid (r : rect) ~cell (ways : way array) =
       gdiagnostics =
         e.ediagnostics @ xdiag
         @ List.concat_map
-            (fun (k, c) -> if c.crossed || Hashtbl.mem in_runs k then c.cdiagnostics else c.land_diagnostics)
+            (fun (k, c) -> if c.crossed || Pair_tbl.mem in_runs k then c.cdiagnostics else c.land_diagnostics)
             results;
     }
   end

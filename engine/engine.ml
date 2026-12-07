@@ -202,7 +202,7 @@ module Agg = struct
   let udf name ret inputs f = Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
 
   let udf_record name def inputs f =
-    if P.Table.declared def = [] then
+    if List.is_empty (P.Table.declared def) then
       P.Error.fail "Agg.udf_record %s: the declaration %s has no column" name
         (P.Table.def_name def);
     Agg
@@ -448,7 +448,7 @@ module Q = struct
   let unnest ?ordinal lists (q : t) =
     let context = "Q.unnest" in
     let lists = P.Exprs.to_list lists in
-    if lists = [] then P.Error.fail "%s: no list column" context;
+    if List.is_empty lists then P.Error.fail "%s: no list column" context;
     let positions =
       List.map (fun (P.Expr.Any e) -> P.Schema.resolve ~context q.schema e) lists
     in
@@ -564,7 +564,7 @@ module Q = struct
       (fun (e : P.Schema.entry) ->
         match
           List.filter
-            (fun (e' : P.Schema.entry) -> e'.name = e.name)
+            (fun (e' : P.Schema.entry) -> String.equal e'.name e.name)
             (Array.to_list q.schema)
         with
         | _ :: _ :: _ as l ->
@@ -617,7 +617,7 @@ module Db = struct
       let column (name, _) =
         match
           List.filter
-            (fun i -> b.schema.(i).P.Schema.name = name)
+            (fun i -> String.equal b.schema.(i).P.Schema.name name)
             (List.init (Array.length b.schema) Fun.id)
         with
         | [ i ] -> b.batch.columns.(i)

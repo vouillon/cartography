@@ -1,3 +1,5 @@
 (library
  (name osm_geometry)
- (libraries engine osm_base spatial spatial_geom))
+ (flags
+  (:standard -open Prelude -alert ++poly))
+ (libraries prelude engine osm_base spatial spatial_geom))

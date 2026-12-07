@@ -27,12 +27,12 @@ let open_ path =
   let text =
     In_channel.with_open_bin (Filename.concat path marker) In_channel.input_all
   in
-  if text <> marker_text then fail "%s: unsupported database format %S" path text;
+  if not (String.equal text marker_text) then fail "%s: unsupported database format %S" path text;
   { path; strings = Dict_file.open_ (Filename.concat path "_strings") }
 
 let create path =
   if not (is_db path) then begin
-    if Sys.file_exists path && Sys.readdir path <> [||] then
+    if Sys.file_exists path && Array.length (Sys.readdir path) <> 0 then
       fail "%s exists, is not empty and is not a database" path;
     mkdir_p path;
     Out_channel.with_open_bin (Filename.concat path marker) (fun oc ->
@@ -52,10 +52,11 @@ let check_name name =
   in
   let segments = String.split_on_char '/' name in
   if
-    name = ""
+    String.equal name ""
     || List.exists
          (fun s ->
-           s = "" || s.[0] = '.' || s.[0] = '_' || not (String.for_all valid_char s))
+           String.equal s "" || Char.equal s.[0] '.' || Char.equal s.[0] '_'
+           || not (String.for_all valid_char s))
          segments
   then
     invalid_arg
@@ -78,11 +79,11 @@ let tables db =
       Array.fold_left
         (fun acc f ->
           let path = Filename.concat dir f in
-          if f.[0] = '.' || f.[0] = '_' || not (Sys.is_directory path) then acc
-          else walk (if rel = "" then f else rel ^ "/" ^ f) path acc)
+          if Char.equal f.[0] '.' || Char.equal f.[0] '_' || not (Sys.is_directory path) then acc
+          else walk (if String.equal rel "" then f else rel ^ "/" ^ f) path acc)
         acc (Sys.readdir dir)
   in
-  List.sort compare (walk "" db.path [])
+  List.sort String.compare (walk "" db.path [])
 
 (* ---- Reading ---- *)
 
@@ -124,7 +125,7 @@ let table ?def db name =
                 if i = Array.length stored then mismatch ()
                 else
                   let n', Type.Any ty' = stored.(i) in
-                  if n = n' && Type.equal ty ty' <> None then i else find (i + 1)
+                  if String.equal n n' && Option.is_some (Type.equal ty ty') then i else find (i + 1)
               in
               find 0)
             declared
@@ -159,7 +160,7 @@ let attachment db name file =
   let dir = table_dir db name in
   if not (is_table dir) then fail "%s: no table %s" db.path name;
   let valid_char = function 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true | _ -> false in
-  if file = "" || not (String.for_all valid_char file) then
+  if String.equal file "" || not (String.for_all valid_char file) then
     invalid_arg
       (Printf.sprintf "Db.attachment: invalid name %S (letters a-z, digits, '_', '-')" file);
   Filename.concat dir ("attached-" ^ file)
@@ -191,7 +192,7 @@ module Writer = struct
     List.iteri
       (fun i _ ->
         let prefix = String.concat "/" (List.filteri (fun j _ -> j <= i) segments) in
-        if prefix <> name && is_table (Filename.concat db.path prefix) then
+        if (not (String.equal prefix name)) && is_table (Filename.concat db.path prefix) then
           fail "%s: cannot create table %s inside table %s" db.path name prefix)
       segments;
     if Sys.file_exists target && not (is_table target) then
@@ -202,7 +203,7 @@ module Writer = struct
     let tmp =
       Filename.concat tmp_root
         (Printf.sprintf "%s.%d.%d"
-           (String.map (fun c -> if c = '/' then '+' else c) name)
+           (String.map (fun c -> if Char.equal c '/' then '+' else c) name)
            (Unix.getpid ()) !tmp_counter)
     in
     remove_tree tmp;
@@ -230,14 +231,17 @@ module Writer = struct
     start ~def ?row_group_size ~sorted_by ~unique db name (Table.declared def)
 
   let check_open w =
-    if w.state <> `Open then invalid_arg ("Db.Writer: table " ^ w.name ^ " is closed")
+    match w.state with
+    | `Open -> ()
+    | `Committed | `Aborted -> invalid_arg ("Db.Writer: table " ^ w.name ^ " is closed")
 
   let abort w =
-    if w.state = `Open then begin
-      w.state <- `Aborted;
-      Table_file.abort w.file;
-      remove_tree w.tmp
-    end
+    match w.state with
+    | `Open ->
+        w.state <- `Aborted;
+        Table_file.abort w.file;
+        remove_tree w.tmp
+    | `Committed | `Aborted -> ()
 
   (* Aborts on error, so that a failed write leaves nothing behind. *)
   let guard w f =
@@ -291,7 +295,7 @@ let materialize ?row_group_size db name (q : Logical.t) =
   in
   List.iteri
     (fun i (n, _) ->
-      if List.exists (fun (n', _) -> n = n') (List.filteri (fun j _ -> j < i) columns)
+      if List.exists (fun (n', _) -> String.equal n n') (List.filteri (fun j _ -> j < i) columns)
       then
         Error.fail
           "Db.materialize %s: several output columns are named %s; rename with Q.select \

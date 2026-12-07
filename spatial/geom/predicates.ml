@@ -7,8 +7,8 @@ let det_sign a b c d =
   if abs a lor abs b lor abs c lor abs d < fast_bound then Int.compare (a * b) (c * d)
   else
     let f = (float_of_int a *. float_of_int b) -. (float_of_int c *. float_of_int d) in
-    if Float.abs f < float_bound then Int.compare ((a * b) - (c * d)) 0
-    else if f > 0. then 1
+    if Float.abs f <. float_bound then Int.compare ((a * b) - (c * d)) 0
+    else if f >. 0. then 1
     else -1
 
 let orient ax ay bx by cx cy = det_sign (bx - ax) (cy - ay) (by - ay) (cx - ax)
@@ -33,14 +33,14 @@ let area2_both c =
 
 let signed_area2 c =
   let w, f = area2_both c in
-  if Float.abs f >= float_bound then invalid_arg "Predicates.signed_area2: area too large to be exact";
+  if Float.abs f >=. float_bound then invalid_arg "Predicates.signed_area2: area too large to be exact";
   w
 
 let signed_area2_float c = snd (area2_both c)
 
 let ring_sign c =
   let w, f = area2_both c in
-  if Float.abs f < float_bound then Int.compare w 0 else if f > 0. then 1 else -1
+  if Float.abs f <. float_bound then Int.compare w 0 else if f >. 0. then 1 else -1
 
 let ring_sign_arrays xs ys n =
   if n < 3 then 0
@@ -53,7 +53,7 @@ let ring_sign_arrays xs ys n =
       w := !w + ((ax * by) - (ay * bx));
       f := !f +. ((float_of_int ax *. float_of_int by) -. (float_of_int ay *. float_of_int bx))
     done;
-    if Float.abs !f < float_bound then Int.compare !w 0 else if !f > 0. then 1 else -1
+    if Float.abs !f <. float_bound then Int.compare !w 0 else if !f >. 0. then 1 else -1
   end
 
 let polygon_area2 (p : Geom.Polygon.t) =
@@ -104,7 +104,7 @@ let locate_scaled s c px py =
       let ax = s * C.x c !i and ay = s * C.y c !i in
       let bx = s * C.x c j and by = s * C.y c j in
       if on_segment px py ax ay bx by then boundary := true
-      else if ay > py <> (by > py) then begin
+      else if not (Bool.equal (ay > py) (by > py)) then begin
         let o = orient ax ay bx by px py in
         if (ay < by && o > 0) || (ay > by && o < 0) then inside := not !inside
       end;
@@ -163,13 +163,13 @@ let decode_sweep_res = function 0 -> Some false | 1 -> Some true | _ -> None
 
 let ring_self_intersects_arrays ?budget xs ys n =
   if n < 3 then Some false
-  else if budget = None && n = 3 then
+  else if Option.is_none budget && n = 3 then
     let o =
       orient (Array.unsafe_get xs 0) (Array.unsafe_get ys 0) (Array.unsafe_get xs 1)
         (Array.unsafe_get ys 1) (Array.unsafe_get xs 2) (Array.unsafe_get ys 2)
     in
     Some (o = 0)
-  else if budget = None && n = 4 then begin
+  else if Option.is_none budget && n = 4 then begin
     let x0 = Array.unsafe_get xs 0 and y0 = Array.unsafe_get ys 0 in
     let x1 = Array.unsafe_get xs 1 and y1 = Array.unsafe_get ys 1 in
     let x2 = Array.unsafe_get xs 2 and y2 = Array.unsafe_get ys 2 in

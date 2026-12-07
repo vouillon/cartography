@@ -1,6 +1,8 @@
 (library
  (name engine_kernels)
- (libraries engine_buffer)
+ (flags
+  (:standard -open Prelude -alert ++poly))
+ (libraries prelude engine_buffer)
  (modules_without_implementation kernel_sig)
  (foreign_stubs
   (language c)

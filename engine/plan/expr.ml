@@ -144,7 +144,7 @@ let same_ref a b =
   ||
   match (strip a, strip b) with
   | Any (Column c), Any (Column d) -> c.table.id = d.table.id && c.index = d.index
-  | Any (Name (n, _)), Any (Name (m, _)) -> n = m
+  | Any (Name (n, _)), Any (Name (m, _)) -> String.equal n m
   | _ -> false
 
 let cmp_name = function

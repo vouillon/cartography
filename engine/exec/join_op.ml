@@ -47,7 +47,7 @@ let null_key (b : Batch.t) keys =
     List.filter_map
       (fun k ->
         let (Column.Any c) = b.columns.(k) in
-        if Column.validity c = None then None else Some (Column.Any c))
+        if Option.is_none (Column.validity c) then None else Some (Column.Any c))
       keys
   in
   match nullable with
@@ -208,11 +208,12 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
   let has_prev_lv = ref false and prev_lv = ref 0 in
   (* A right side shared by tasks is sought for the first left key (the left rows of a
      task start anywhere in the key order). *)
-  let sought = ref (right.seek = None) in
+  let sought = ref (Option.is_none right.seek) in
   let single = Array.length right.starts = 2 in
   (* Reusable output index buffers across batches. *)
   let keep_buf = Ivec.create () in
   let lrows_buf = Ivec.create () and rrows_buf = Ivec.create () in
+  let is_none_rk = function R_none -> true | _ -> false in
   let c_start = ref 0 and c_stop = ref 0 and rk_cur = ref R_none in
   let push_fast_int (b : Batch.t) rk (lx64 : B.int64s option) (lx32 : B.int32s option) =
     let ensure_chunk j =
@@ -229,7 +230,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     in
     (match !rk_cur with R_cmp _ -> rk_cur := R_none | _ -> ());
     let right_eq i j lv =
-      if j < !c_start || j >= !c_stop || !rk_cur = R_none then ensure_chunk j;
+      if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then ensure_chunk j;
       match !rk_cur with
       | R_i64 rx -> Int64.to_int (A.unsafe_get rx (j - !c_start)) = lv
       | R_i32 rx -> Int32.to_int (A.unsafe_get rx (j - !c_start)) = lv
@@ -240,7 +241,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
       let hi = ref start_hi and stop_eq = ref false in
       while (not !stop_eq) && !hi < m do
         let j = !hi in
-        if j < !c_start || j >= !c_stop || !rk_cur = R_none then ensure_chunk j;
+        if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then ensure_chunk j;
         let base = !c_start and lim = int_min m !c_stop in
         match !rk_cur with
         | R_i64 rx ->
@@ -277,7 +278,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         let stop = ref false in
         while (not !stop) && !lo < m do
           let j = !lo in
-          if j < !c_start || j >= !c_stop || !rk_cur = R_none then ensure_chunk j;
+          if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then ensure_chunk j;
           let base = !c_start and lim = int_min m !c_stop in
           match !rk_cur with
           | R_i64 rx ->
@@ -369,7 +370,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     (match kind with
     | Logical.Semi | Logical.Anti ->
         Ivec.clear keep_buf;
-        let semi = kind = Logical.Semi in
+        let semi = match kind with Logical.Semi -> true | _ -> false in
         (match (b.selection, lx64) with
         | None, Some lx ->
             let k = ref 0 in
@@ -382,7 +383,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 k := nrows
               end
               else begin
-                if !lo < !c_start || !lo >= !c_stop || !rk_cur = R_none then ensure_chunk !lo;
+                if !lo < !c_start || !lo >= !c_stop || is_none_rk !rk_cur then ensure_chunk !lo;
                 let base = !c_start and lim = int_min m !c_stop in
                 match !rk_cur with
                 | R_i64 rx ->
@@ -395,7 +396,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                       let row = !i in
                       let lv = Int64.to_int (A.unsafe_get lx row) in
                       if !hp && !pv = lv then begin
-                        if !pm = semi then Ivec.push keep_buf row;
+                        if Bool.equal !pm semi then Ivec.push keep_buf row;
                         incr i
                       end
                       else begin
@@ -406,7 +407,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                           hp := true;
                           pv := lv;
                           pm := matched;
-                          if matched = semi then Ivec.push keep_buf row;
+                          if Bool.equal matched semi then Ivec.push keep_buf row;
                           incr i
                         end
                         else cont := false
@@ -423,7 +424,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 | _ ->
                     let row = !k in
                     match_row row (Int64.to_int (A.unsafe_get lx row));
-                    if !run_stop > !run_start = semi then Ivec.push keep_buf row;
+                    if Bool.equal (!run_stop > !run_start) semi then Ivec.push keep_buf row;
                     incr k
               end
             done
@@ -437,13 +438,13 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                     match lx32 with Some lx -> Int32.to_int (A.unsafe_get lx i) | None -> assert false)
               in
               match_row i lv;
-              if !run_stop > !run_start = semi then Ivec.push keep_buf i
+              if Bool.equal (!run_stop > !run_start) semi then Ivec.push keep_buf i
             done);
         push_selection sink b keep_buf
     | Logical.Inner | Logical.Left ->
         Ivec.clear lrows_buf;
         Ivec.clear rrows_buf;
-        let left = kind = Logical.Left in
+        let left = match kind with Logical.Left -> true | _ -> false in
         (match (b.selection, lx64) with
         | None, Some lx ->
             let k = ref 0 in
@@ -457,7 +458,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 k := nrows
               end
               else begin
-                if !lo < !c_start || !lo >= !c_stop || !rk_cur = R_none then ensure_chunk !lo;
+                if !lo < !c_start || !lo >= !c_stop || is_none_rk !rk_cur then ensure_chunk !lo;
                 let base = !c_start and lim = int_min m !c_stop in
                 match !rk_cur with
                 | R_i64 rx ->
@@ -642,14 +643,14 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     (match kind with
     | Logical.Semi | Logical.Anti ->
         let keep = Ivec.create () in
-        let semi = kind = Logical.Semi in
+        let semi = match kind with Logical.Semi -> true | _ -> false in
         Batch.iter_rows b (fun i ->
             let lo, hi = matches i in
-            if hi > lo = semi then Ivec.push keep i);
+            if Bool.equal (hi > lo) semi then Ivec.push keep i);
         push_selection sink b keep
     | Logical.Inner | Logical.Left ->
         let lrows = Ivec.create () and rrows = Ivec.create () in
-        let left = kind = Logical.Left in
+        let left = match kind with Logical.Left -> true | _ -> false in
         Batch.iter_rows b (fun i ->
             let lo, hi = matches i in
             if hi > lo then
@@ -1008,9 +1009,9 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
           match kind with
           | Logical.Semi | Logical.Anti ->
               let keep = Ivec.create () in
-              let semi = kind = Logical.Semi in
+              let semi = match kind with Logical.Semi -> true | _ -> false in
               for i = 0 to n - 1 do
-                if (Int32.to_int (A.unsafe_get m i) >= 0) = semi then Ivec.push keep i
+                if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then Ivec.push keep i
               done;
               push_selection sink b keep
           | Logical.Left ->
@@ -1063,15 +1064,15 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
           match kind with
           | Logical.Semi | Logical.Anti ->
               let keep = Ivec.create () in
-              let semi = kind = Logical.Semi in
+              let semi = match kind with Logical.Semi -> true | _ -> false in
               for k = 0 to n - 1 do
-                if (Int32.to_int (A.unsafe_get m k) >= 0) = semi then
+                if Bool.equal (Int32.to_int (A.unsafe_get m k) >= 0) semi then
                   Ivec.push keep (Int32.to_int (A.unsafe_get sel k))
               done;
               push_selection sink b keep
           | Logical.Inner | Logical.Left ->
               let lrows = Ivec.create () and rrows = Ivec.create () in
-              let left = kind = Logical.Left in
+              let left = match kind with Logical.Left -> true | _ -> false in
               for k = 0 to n - 1 do
                 let r = Int32.to_int (A.unsafe_get m k) in
                 if r >= 0 || left then begin
@@ -1405,7 +1406,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             Scratch.force ~site:"lookup partition" scratch bytes;
             let out_buf = ref [] and out_bytes = ref 0 in
             let flush_out () =
-              if !out_buf <> [] then begin
+              if not (List.is_empty !out_buf) then begin
                 let chunk = concat_chunks out_types (List.rev !out_buf) in
                 let cb = Store.columns_bytes chunk in
                 ignore (Atomic.fetch_and_add total_out_bytes cb : int);

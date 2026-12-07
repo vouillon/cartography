@@ -18,7 +18,7 @@ let scratch_idx n =
   !r
 
 let tol2_of tolerance =
-  if tolerance < 0. || Float.is_nan tolerance then invalid_arg "Simplify: negative tolerance";
+  if tolerance <. 0. || Float.is_nan tolerance then invalid_arg "Simplify: negative tolerance";
   tolerance *. tolerance
 
 let line ~tolerance (c : C.t) =

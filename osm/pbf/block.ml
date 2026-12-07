@@ -274,9 +274,12 @@ let count_element s n sc =
         n.members <- n.members + m;
         1
   in
+  let kind_equal a b =
+    match (a, b) with Node, Node | Way, Way | Relation, Relation -> true | _ -> false
+  in
   let kind = kind_of_element sc.element in
   if elements > 0 then
-    if n.seg_count > 0 && n.seg_kind = kind then
+    if n.seg_count > 0 && kind_equal n.seg_kind kind then
       n.seg_count <- n.seg_count + elements
     else begin
       close_segment n;

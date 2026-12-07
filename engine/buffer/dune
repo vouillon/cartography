@@ -1,5 +1,8 @@
 (library
  (name engine_buffer)
+ (flags
+  (:standard -open Prelude -alert ++poly))
+ (libraries prelude)
  (foreign_stubs
   (language c)
   (names buffer_stubs)))

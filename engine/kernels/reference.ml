@@ -377,7 +377,7 @@ let count_runs_bounded_int64 (x : Engine_buffer.int64s) ~pos ~len ~limit =
     let i = ref (pos + 1) and stop = pos + len in
     while !i < stop && !r <= limit do
       let v = A.unsafe_get x !i in
-      if v <> !prev then begin
+      if not (Int64.equal v !prev) then begin
         incr r;
         prev := v
       end;
@@ -393,7 +393,7 @@ let count_runs_bounded_int32 (x : Engine_buffer.int32s) ~pos ~len ~limit =
     let i = ref (pos + 1) and stop = pos + len in
     while !i < stop && !r <= limit do
       let v = A.unsafe_get x !i in
-      if v <> !prev then begin
+      if not (Int32.equal v !prev) then begin
         incr r;
         prev := v
       end;
@@ -472,7 +472,8 @@ let try_narrow_i64_to_i32 (src : Engine_buffer.int64s) ~pos (dst : Engine_buffer
   in
   go 0
 
-let dict_build_index ~data ~ends ~n ~slots =
+let dict_build_index ~(data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    ~(ends : Engine_buffer.int64s) ~n ~(slots : Engine_buffer.int32s) =
   let slen = A.dim slots in
   if n < 0 || slen <= 0 || slen land (slen - 1) <> 0 || slen <= n then
     invalid_arg "dict_build_index: invalid args";
@@ -481,7 +482,9 @@ let dict_build_index ~data ~ends ~n ~slots =
   let start i = if i = 0 then 0 else Int64.to_int (A.unsafe_get ends (i - 1)) in
   let stop i = Int64.to_int (A.unsafe_get ends i) in
   let rec eq_bytes oa ob len k =
-    k = len || (A.unsafe_get data (oa + k) = A.unsafe_get data (ob + k) && eq_bytes oa ob len (k + 1))
+    k = len
+    || (Char.equal (A.unsafe_get data (oa + k)) (A.unsafe_get data (ob + k))
+       && eq_bytes oa ob len (k + 1))
   in
   let dup = ref (-1) in
   let code = ref 0 in
@@ -495,7 +498,7 @@ let dict_build_index ~data ~ends ~n ~slots =
     done;
     let rec go i =
       let s = A.unsafe_get slots i in
-      if s = -1l then A.unsafe_set slots i (Int32.of_int c)
+      if Int32.equal s (-1l) then A.unsafe_set slots i (Int32.of_int c)
       else
         let sc = Int32.to_int s in
         let so = start sc in

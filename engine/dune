@@ -1,6 +1,9 @@
 (library
  (name engine)
+ (flags
+  (:standard -open Prelude -alert ++poly))
  (libraries
+  prelude
   engine_buffer
   engine_core
   engine_plan

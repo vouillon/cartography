@@ -21,7 +21,7 @@ let write oc ~magic ~version sections =
         invalid_arg ("Flat_out.write: bad section name " ^ s.name))
     sections;
   let names = List.map (fun s -> s.name) sections in
-  if List.length (List.sort_uniq compare names) <> List.length names then
+  if List.length (List.sort_uniq String.compare names) <> List.length names then
     invalid_arg "Flat_out.write: duplicate section names";
   let table_end = header_len + (entry_len * List.length sections) in
   let placed, file_len =
@@ -78,9 +78,10 @@ let encoded n ~size set oc =
 let ints_u32 a oc =
   encoded (Array.length a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Int32.of_int (Array.unsafe_get a i))) oc
 
-let int32s a oc = encoded (Array1.dim a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i)) oc
+let int32s (a : (int32, int32_elt, c_layout) Array1.t) oc =
+  encoded (Array1.dim a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i)) oc
 
-let float32s a oc =
+let float32s (a : (float, float32_elt, c_layout) Array1.t) oc =
   encoded (Array1.dim a) ~size:4
     (fun b o i -> Bytes.set_int32_le b o (Int32.bits_of_float (Array1.unsafe_get a i)))
     oc

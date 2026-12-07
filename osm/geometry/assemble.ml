@@ -29,7 +29,9 @@ let feature_paths =
   Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path; Sea.path ]
 
 let in_db ?row_group_size db ~path def q =
-  let row_group_size = if List.mem path feature_paths then row_group_size else None in
+  let row_group_size =
+    if List.exists (String.equal path) feature_paths then row_group_size else None
+  in
   Db.materialize ?row_group_size db path (Q.bind def q);
   Db.table db path ~def
 
@@ -148,11 +150,12 @@ let lift ~own_keys ~own_values ~role ~way_keys ~way_values =
       let outer =
         List.filter_map
           (fun i ->
-            if Slice.get_opt role i = Some "inner" then None
-            else
-              match (Slice.get_opt way_keys i, Slice.get_opt way_values i) with
-              | Some ks, Some vs -> Some (Rules.zip ks vs)
-              | _ -> Some [] (* untagged, or missing *))
+            match Slice.get_opt role i with
+            | Some "inner" -> None
+            | _ -> (
+                match (Slice.get_opt way_keys i, Slice.get_opt way_values i) with
+                | Some ks, Some vs -> Some (Rules.zip ks vs)
+                | _ -> Some [] (* untagged, or missing *)))
           (List.init (Group.length g) Fun.id)
       in
       let tags, lifted =

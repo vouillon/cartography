@@ -3,6 +3,9 @@ module P = Predicates
 
 type role = Outer | Inner | Unknown
 
+let role_equal a b =
+  match (a, b) with Outer, Outer | Inner, Inner | Unknown, Unknown -> true | _ -> false
+
 let role_of_string = function "outer" -> Outer | "inner" -> Inner | _ -> Unknown
 
 type member =
@@ -105,8 +108,8 @@ let stitch (members : member array) usable =
     for i = Geom.Ints.length l - 1 downto 0 do
       let m = Geom.Ints.get l i in
       if (not used.(m))
-         && (!best < 0 || prefer = Unknown || members.(m).role = prefer
-            || members.(!best).role <> prefer)
+         && (!best < 0 || role_equal prefer Unknown || role_equal members.(m).role prefer
+            || not (role_equal members.(!best).role prefer))
       then best := m
     done;
     !best
@@ -293,7 +296,7 @@ let assemble_single (w : member) =
       let oriented = if sign = 1 then coords else reverse_coords coords in
       let diags = ref [] in
       if self_intersects then diags := Self_intersecting_ring { ring = 0 } :: !diags;
-      if w.role <> Unknown && w.role <> Outer then
+      if (not (role_equal w.role Unknown)) && not (role_equal w.role Outer) then
         diags := Role_mismatch { ring = 0; members = [ 0 ]; expected = Outer } :: !diags;
       {
         polygons =
@@ -427,9 +430,9 @@ let assemble (members : member array) =
         Array.to_list info.members
         |> List.filter (fun m ->
                let role = members.(m).role in
-               role <> Unknown && role <> expected)
+               (not (role_equal role Unknown)) && not (role_equal role expected))
       in
-      if bad <> [] then diag (Role_mismatch { ring = o; members = bad; expected }))
+      if not (List.is_empty bad) then diag (Role_mismatch { ring = o; members = bad; expected }))
     infos;
   { polygons = Geom.Builder.multi_polygon b; rings = infos; diagnostics = List.rev !diags }
   end

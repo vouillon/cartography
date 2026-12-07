@@ -201,7 +201,7 @@ let verify w path pages =
         let nlev = get w (b + 3) in
         if kind <> 0 && kind <> 1 then invalid "%s: tier %d: kind %d" path t kind;
         let explicit = kind = 1 in
-        if t = 0 = explicit then invalid "%s: tier %d: wrong kind" path t;
+        if Bool.equal (t = 0) explicit then invalid "%s: tier %d: wrong kind" path t;
         if nlev < 0 || nlev > max_levels then invalid "%s: tier %d: %d levels" path t nlev;
         let in_file what first n =
           if first < 1 || n < 0 || first + n > pages then
@@ -220,7 +220,7 @@ let verify w path pages =
         in
         if entries <> expected_entries || entries < 0 then
           invalid "%s: tier %d: %d entries, expected %d" path t entries expected_entries;
-        if (nlev = 0) <> (entries = 0) then invalid "%s: tier %d: levels" path t;
+        if not (Bool.equal (nlev = 0) (entries = 0)) then invalid "%s: tier %d: levels" path t;
         Array.iteri
           (fun l lv ->
             let expected =
@@ -230,7 +230,7 @@ let verify w path pages =
             if lv.count <> expected then
               invalid "%s: tier %d: level %d has %d boxes, expected %d" path t l lv.count
                 expected;
-            if (l = nlev - 1) <> (lv.count <= fanout) then
+            if not (Bool.equal (l = nlev - 1) (lv.count <= fanout)) then
               invalid "%s: tier %d: level %d: wrong number of levels" path t l)
           levels;
         if explicit then begin

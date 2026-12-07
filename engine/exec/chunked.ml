@@ -53,7 +53,7 @@ let same_dicts columns (first : Batch.t) (b : Batch.t) =
 let bytes batches = List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 batches
 
 let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
-  if keys = [] then invalid_arg "Chunked.sink: no key";
+  if List.is_empty keys then invalid_arg "Chunked.sink: no key";
   let chunk_rows = Settings.chunk_rows () in
   let first = ref None in
   let pending = ref [] and pending_rows = ref 0 in
@@ -80,7 +80,7 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
     done
   in
   let submit chunk =
-    if chunk <> [] then begin
+    if not (List.is_empty chunk) then begin
       let n = bytes chunk in
       Scratch.force ~site:"parallel group input" scratch n;
       let task =
@@ -114,7 +114,7 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       match !sequential with
       | Some op -> op.push b
       | None ->
-          if !first = None then first := Some b;
+          if Option.is_none !first then first := Some b;
           pending := b :: !pending;
           pending_rows := !pending_rows + length b;
           if not (same_dicts columns (Option.get !first) b) then begin

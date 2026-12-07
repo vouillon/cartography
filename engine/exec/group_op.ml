@@ -1,6 +1,7 @@
 module A = Bigarray.Array1
 module B = Engine_buffer
 module Builder = Column.Builder
+module Int_tbl = Hashtbl.Make (Int)
 
 (* The state of one aggregate over the current group. Batches are compacted (no
    selection); a group is given as runs of rows, possibly across batches. *)
@@ -139,7 +140,7 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
     let col = ref None in
     ( (fun b ->
         let c = Eval.eval e b in
-        if !dict = None then dict := Column.dict c;
+        if Option.is_none !dict then dict := Column.dict c;
         col := Some c),
       fun () -> Option.get !col )
   in
@@ -245,7 +246,7 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
           seen := false)
   | Rexpr.Min e -> extremum e (fun c -> c < 0)
   | Rexpr.Max e -> extremum e (fun c -> c > 0)
-  | Rexpr.First e -> chosen e (fun row c lo _ -> if row = None then Some (c, lo) else row)
+  | Rexpr.First e -> chosen e (fun row c lo _ -> if Option.is_none row then Some (c, lo) else row)
   | Rexpr.Last e -> chosen e (fun _ c _ hi -> Some (c, hi - 1))
   | Rexpr.List e ->
       (* Elements are appended to one builder per output batch; each group adds an
@@ -303,8 +304,8 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
   | Rexpr.Field { record; index; _ } ->
       (* The record is computed by the first of its fields (see [group_by]); every field
          copies its own output. *)
-      let shared = Option.get (Hashtbl.find_opt records record.uid) in
-      let owner = shared.owner = None in
+      let shared = Option.get (Int_tbl.find_opt records record.uid) in
+      let owner = Option.is_none shared.owner in
       if owner then begin
         shared.owner <- Some index;
         shared.out <- Some (Expr.record_out record.udf)
@@ -323,12 +324,12 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
 (* ---- The operator ---- *)
 
 let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
-  let records = Hashtbl.create 4 in
+  let records = Int_tbl.create 4 in
   Array.iter
     (fun (Rexpr.Any_agg a) ->
       match a with
-      | Rexpr.Field { record; _ } when not (Hashtbl.mem records record.uid) ->
-          Hashtbl.add records record.uid
+      | Rexpr.Field { record; _ } when not (Int_tbl.mem records record.uid) ->
+          Int_tbl.add records record.uid
             { rows = group_rows ?scratch record.inputs; owner = None; out = None }
       | _ -> ())
     aggs;
@@ -424,7 +425,7 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
   in
   let finish () =
     (* Without keys, there is exactly one group, even for an empty input. *)
-    if !current <> None || keys = [] then close_group ();
+    if Option.is_some !current || List.is_empty keys then close_group ();
     flush ();
     sink.finish ()
   in
@@ -674,7 +675,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
             let any_null = ref false in
             for k = 0 to n - 1 do
               let g = Array.unsafe_get order (!pos + k) in
-              if Bytes.unsafe_get st.has g = '\000' then any_null := true
+              if Char.equal (Bytes.unsafe_get st.has g) '\000' then any_null := true
               else A.unsafe_set buf k (Int64.of_int (Array.unsafe_get st.vals g))
             done;
             let validity =
@@ -683,7 +684,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                 let v = B.create B.uint8 n in
                 for k = 0 to n - 1 do
                   let g = Array.unsafe_get order (!pos + k) in
-                  A.unsafe_set v k (if Bytes.unsafe_get st.has g = '\000' then 0 else 1)
+                  A.unsafe_set v k (if Char.equal (Bytes.unsafe_get st.has g) '\000' then 0 else 1)
                 done;
                 Some v
             in
@@ -790,7 +791,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       for i = lo to hi - 1 do
                         let g = Array.unsafe_get gids i in
                         let v = Int64.to_int (A.unsafe_get xs i) in
-                        if Bytes.unsafe_get has g = '\000' then begin
+                        if Char.equal (Bytes.unsafe_get has g) '\000' then begin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
@@ -801,7 +802,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                         if A.unsafe_get vbuf i <> 0 then begin
                           let g = Array.unsafe_get gids i in
                           let v = Int64.to_int (A.unsafe_get xs i) in
-                          if Bytes.unsafe_get has g = '\000' then begin
+                          if Char.equal (Bytes.unsafe_get has g) '\000' then begin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
@@ -817,7 +818,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       for i = lo to hi - 1 do
                         let g = Array.unsafe_get gids i in
                         let v = Int64.to_int (A.unsafe_get xs i) in
-                        if Bytes.unsafe_get has g = '\000' then begin
+                        if Char.equal (Bytes.unsafe_get has g) '\000' then begin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
@@ -828,7 +829,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                         if A.unsafe_get vbuf i <> 0 then begin
                           let g = Array.unsafe_get gids i in
                           let v = Int64.to_int (A.unsafe_get xs i) in
-                          if Bytes.unsafe_get has g = '\000' then begin
+                          if Char.equal (Bytes.unsafe_get has g) '\000' then begin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
@@ -844,7 +845,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       for i = lo to hi - 1 do
                         let g = Array.unsafe_get gids i in
                         let v = Int64.to_int (A.unsafe_get xs i) in
-                        if Bytes.unsafe_get has g = '\000' || v < Array.unsafe_get vals g then begin
+                        if Char.equal (Bytes.unsafe_get has g) '\000' || v < Array.unsafe_get vals g then begin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
@@ -854,7 +855,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                         if A.unsafe_get vbuf i <> 0 then begin
                           let g = Array.unsafe_get gids i in
                           let v = Int64.to_int (A.unsafe_get xs i) in
-                          if Bytes.unsafe_get has g = '\000' || v < Array.unsafe_get vals g then begin
+                          if Char.equal (Bytes.unsafe_get has g) '\000' || v < Array.unsafe_get vals g then begin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
@@ -869,7 +870,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       for i = lo to hi - 1 do
                         let g = Array.unsafe_get gids i in
                         let v = Int64.to_int (A.unsafe_get xs i) in
-                        if Bytes.unsafe_get has g = '\000' || v > Array.unsafe_get vals g then begin
+                        if Char.equal (Bytes.unsafe_get has g) '\000' || v > Array.unsafe_get vals g then begin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
@@ -879,7 +880,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                         if A.unsafe_get vbuf i <> 0 then begin
                           let g = Array.unsafe_get gids i in
                           let v = Int64.to_int (A.unsafe_get xs i) in
-                          if Bytes.unsafe_get has g = '\000' || v > Array.unsafe_get vals g then begin
+                          if Char.equal (Bytes.unsafe_get has g) '\000' || v > Array.unsafe_get vals g then begin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end

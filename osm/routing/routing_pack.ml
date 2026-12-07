@@ -11,7 +11,7 @@ let hilbert_order xs ys =
   let range a = Array.fold_left (fun (lo, hi) x -> (Float.min lo x, Float.max hi x)) (infinity, neg_infinity) a in
   let x0, x1 = range xs and y0, y1 = range ys in
   let side = 65535. in
-  let q v lo hi = if hi > lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0 in
+  let q v lo hi = if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0 in
   let keys = Array.init n (fun i -> Spatial.Hilbert.key ~order:16 (q xs.(i) x0 x1) (q ys.(i) y0 y1)) in
   let order = Array.init n Fun.id in
   Array.stable_sort (fun i j -> compare keys.(i) keys.(j)) order;
@@ -55,9 +55,10 @@ let shapes ~frame ~edges ~edge_rows =
    midpoints computed on the float32 values: the same order as {!hilbert_order} on the
    segments in increasing order, but sorting one int per segment (key, then segment) in
    place of the four arrays (keys, coordinates, indices) of the general function. *)
-let snap_segments first xy =
+let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
+    (xy : (float, float32_elt, c_layout) Array1.t) =
   let ne = Array1.dim first - 1 in
-  let get a i = Int32.to_int a.{i} in
+  let get (a : (int32, int32_elt, c_layout) Array1.t) i = Int32.to_int a.{i} in
   let iter f =
     for e = 0 to ne - 1 do
       for k = get first e to get first (e + 1) - 2 do
@@ -74,7 +75,7 @@ let snap_segments first xy =
       y0 := Float.min !y0 (mid 1 k);
       y1 := Float.max !y1 (mid 1 k));
   let side = 65535. in
-  let q v lo hi = if hi > lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0 in
+  let q v lo hi = if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0 in
   let points = get first ne in
   let bits = ref 1 in
   while 1 lsl !bits <= points do
@@ -109,7 +110,7 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
          built next, by another process, in the same memory). *)
       let gstats, arc_edge, edge_rows =
         let g = Graph_file.build ~vertices ~edges in
-        assert (Array.of_list (List.map fst g.metrics) = profiles);
+        assert (Array.for_all2 String.equal (Array.of_list (List.map fst g.metrics)) profiles);
         Out_channel.with_open_bin graph_file (fun oc -> Graph_file.output oc g);
         (Graph_file.stats g, g.arc_edge, g.edge_rows)
       in

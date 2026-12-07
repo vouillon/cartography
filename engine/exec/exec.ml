@@ -243,7 +243,7 @@ let ordered_tasks ~scratch make (sink : Sink.t) =
       (fun () -> List.iter sink.push outputs)
   in
   let submit () =
-    if !pending <> [] then begin
+    if not (List.is_empty !pending) then begin
       let batches = List.rev !pending and n = !bytes in
       pending := [];
       rows := 0;
@@ -413,7 +413,7 @@ and run_pipeline ctx p sink =
              let bt = Printexc.get_raw_backtrace () in
              abort ();
              Printexc.raise_with_backtrace e bt)
-      | Partitioned (join, store) when stages = [] -> lookup_partitioned ctx join store sink
+      | Partitioned (join, store) when List.is_empty stages -> lookup_partitioned ctx join store sink
       | Partitioned (join, store) ->
           let s, abort = ordered_tasks ~scratch:ctx.scratch make sink in
           (try lookup_partitioned ctx join store s
@@ -553,7 +553,7 @@ and run_sequential ctx (p : Physical.t) sink =
         Group_op.group_by ~scratch:ctx.scratch ?prime ~batch_size input.schema keys aggs sink
       in
       run_ctx ctx input
-        (if keys <> [] && Engine_pool.Pool.parallel () then
+        (if (not (List.is_empty keys)) && Engine_pool.Pool.parallel () then
            let columns =
              keys
              @ List.concat_map
@@ -569,7 +569,7 @@ and run_sequential ctx (p : Physical.t) sink =
   | Physical.Distinct, [ input ] -> run_ctx ctx input (distinct sink)
   | Physical.Window { within; funcs; _ }, [ input ] ->
       run_ctx ctx input
-        (if within <> [] && Engine_pool.Pool.parallel () then
+        (if (not (List.is_empty within)) && Engine_pool.Pool.parallel () then
            Chunked.sink ~scratch:ctx.scratch ~keys:within
              ~columns:
                (within
@@ -672,7 +672,7 @@ and large_table ctx (p : Physical.t) =
             let rows = Store.columns_length first in
             let per_row = if rows = 0 then 0. else float (Store.columns_bytes first) /. float rows in
             let estimate = (per_row +. float Key_index.bytes_per_row) *. float (Table.length table) in
-            if estimate > float budget then Some (Store.of_table ctx.scratch (types p.schema) table columns)
+            if estimate >. float budget then Some (Store.of_table ctx.scratch (types p.schema) table columns)
             else None
         | None -> None)
   | _ -> None
@@ -709,7 +709,7 @@ external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
 let set_by_user c =
   match Sys.getenv_opt "OCAMLRUNPARAM" with
-  | Some p -> List.exists (fun o -> String.length o > 0 && o.[0] = c) (String.split_on_char ',' p)
+  | Some p -> List.exists (fun o -> String.length o > 0 && Char.equal o.[0] c) (String.split_on_char ',' p)
   | None -> false
 
 let gc_params_for mem =
@@ -729,7 +729,7 @@ let tune_gc () =
   let mem = Settings.memory () in
   let budget_changed =
     match Atomic.get last_tuned_mem with
-    | Some prev -> prev <> mem
+    | Some prev -> not (Option.equal Int.equal prev mem)
     | None -> true
   in
   let minor, maj_r, min_r, min_max = gc_params_for mem in
@@ -745,12 +745,17 @@ let tune_gc () =
         custom_minor_max_size = (if set_by_user 'n' then cur.custom_minor_max_size else min_max);
       }
     in
-    if next <> cur then Gc.set next
+    if
+      next.minor_heap_size <> cur.minor_heap_size
+      || next.custom_major_ratio <> cur.custom_major_ratio
+      || next.custom_minor_ratio <> cur.custom_minor_ratio
+      || next.custom_minor_max_size <> cur.custom_minor_max_size
+    then Gc.set next
   end;
   if budget_changed then begin
     Atomic.set last_tuned_mem (Some mem);
     match mem with
-    | Some m when Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None ->
+    | Some m when Option.is_none (Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_") ->
         let thresh = min (1 lsl 20) (max (256 lsl 10) (m / 1024)) in
         ignore (set_mmap_threshold thresh : bool)
     | _ -> ()
@@ -761,7 +766,7 @@ let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   let root = match scratch_root p with Some r -> r | None -> default_scratch () in
   Fun.protect
     ~finally:(fun () ->
-      if Settings.memory () <> None then ignore (malloc_trim () : bool))
+      if Option.is_some (Settings.memory ()) then ignore (malloc_trim () : bool))
     (fun () -> Scratch.with_scratch root (fun scratch -> f { batch_size; scratch }))
 
 let run ?batch_size (p : Physical.t) sink = with_ctx ?batch_size p (fun ctx -> run_ctx ctx p sink)

@@ -3,8 +3,6 @@ type direction = Forward | Backward
 type speeds = { forward : int option; backward : int option }
 type t = { name : string; way : tags -> speeds; blocks : tags -> bool }
 
-let min (a : int) (b : int) = if a <= b then a else b
-
 let find (tags : tags) (k : string) =
   let rec go acc = function
     | [] -> acc
@@ -56,7 +54,7 @@ let parse_maxspeed s =
     if n > u && String.equal (String.sub s (n - u) u) unit then
       let s = String.sub s 0 (n - u) in
       let s =
-        if String.length s > 0 && s.[String.length s - 1] = ' ' then
+        if String.length s > 0 && Char.equal s.[String.length s - 1] ' ' then
           String.sub s 0 (String.length s - 1)
         else s
       in
@@ -351,23 +349,26 @@ let way_from_slots (s : string option array) =
             end;
             !ms_val
           in
+          let is_denied_slots slots =
+            match decision_slots s slots with Some false -> true | _ -> false
+          in
           let car_sp =
             let base = car_class_speed cls in
-            if base = 0 || decision_slots s car_access_slots = Some false then closed
+            if base = 0 || is_denied_slots car_access_slots then closed
             else
               let sp = match get_ms () with Some m -> m | None -> base in
               vehicle_dir_slots s cls sp
           in
           let bike_sp =
             let base = bike_class_speed cls in
-            if base = 0 || decision_slots s bike_access_slots = Some false then closed
+            if base = 0 || is_denied_slots bike_access_slots then closed
             else
               let sp = match get_ms () with Some m -> min base m | None -> base in
               bike_dir_slots s cls sp
           in
           let foot_sp =
             let base = foot_class_speed cls in
-            if base = 0 || decision_slots s foot_access_slots = Some false then closed
+            if base = 0 || is_denied_slots foot_access_slots then closed
             else foot_dir_slots s base
           in
           (car_sp, bike_sp, foot_sp))

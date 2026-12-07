@@ -20,7 +20,7 @@ let create () =
 let rank : Block.kind -> int = function Node -> 0 | Way -> 1 | Relation -> 2
 
 let add t (b : Block.t) =
-  if t.violation = None then
+  if Option.is_none t.violation then
     Array.iter
       (fun (seg : Block.segment) ->
         let ids =
@@ -30,12 +30,10 @@ let add t (b : Block.t) =
           | Relation -> b.relations.ids
         in
         let i = ref seg.first and stop = seg.first + seg.count in
-        while !i < stop && t.violation = None do
+        while !i < stop && Option.is_none t.violation do
           let id = Int64.to_int ids.{!i} in
-          if
-            t.started
-            && (rank seg.kind < rank t.kind || (seg.kind = t.kind && id <= t.id))
-          then
+          let r_seg = rank seg.kind and r_cur = rank t.kind in
+          if t.started && (r_seg < r_cur || (r_seg = r_cur && id <= t.id)) then
             t.violation <-
               Some
                 {

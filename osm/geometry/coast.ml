@@ -6,6 +6,15 @@ module SC = F.Sea_cells
 module SA = F.Sea_assembly
 module CL = Coastline
 
+module Int_tbl = Hashtbl.Make (Int)
+
+module Pair_tbl = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
+  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+end)
+
 let default_cell = 500_000
 
 let extract_of_header ~left ~bottom ~right ~top =
@@ -52,7 +61,7 @@ let ends ?extract ?(cell = default_cell) ~coastlines () =
   Q.iter_rows
     (fun row ->
       incr rows;
-      if Row.get_opt row CT.complete <> Some true then complete := false;
+      (match Row.get_opt row CT.complete with Some true -> () | _ -> complete := false);
       Option.iter (fun r -> summaries := CL.summary r (coastline_way row) :: !summaries) extract)
     (scan ());
   let none =
@@ -201,7 +210,7 @@ let cells t ~coastlines =
   in
   let coastline_ways =
     Q.scan coastlines
-    |> (if t.grid = None then Q.filter (E.bool false) else Fun.id)
+    |> (if Option.is_none t.grid then Q.filter (E.bool false) else Fun.id)
     |> Q.select [ CT.osm_id; CT.first_node; CT.last_node; CT.lons; CT.lats ]
   in
   let module O = Cell_out in
@@ -246,9 +255,12 @@ let in_runs (runs : (int * int) array) i =
   go 0 (Array.length runs)
 
 let runs_by_row runs =
-  let t = Hashtbl.create 64 in
-  List.iter (fun (j, a, b) -> Hashtbl.replace t j ((a, b) :: Option.value ~default:[] (Hashtbl.find_opt t j))) runs;
-  fun i j -> match Hashtbl.find_opt t j with Some l -> in_runs (Array.of_list (List.rev l)) i | None -> false
+  let t = Int_tbl.create 64 in
+  List.iter
+    (fun (j, a, b) -> Int_tbl.replace t j ((a, b) :: Option.value ~default:[] (Int_tbl.find_opt t j)))
+    runs;
+  fun i j ->
+    match Int_tbl.find_opt t j with Some l -> in_runs (Array.of_list (List.rev l)) i | None -> false
 
 let assembly t ~cells =
   let g = grid_of t in
@@ -272,7 +284,8 @@ let assembly t ~cells =
         in
         let fallback = match t.chain_ends with Some e -> e.fallback | None -> false in
         let runs, corner =
-          if t.grid = None then ([], false) else CL.fill g ~cells:(Array.of_list crossed_cells) ~background:fallback
+          if Option.is_none t.grid then ([], false)
+          else CL.fill g ~cells:(Array.of_list crossed_cells) ~background:fallback
         in
         let water = runs_by_row runs in
         (* The variant kept for a cell not crossed: water around if the fill says so. *)
@@ -288,12 +301,12 @@ let assembly t ~cells =
         let global =
           (match t.chain_ends with Some e -> e.ediagnostics | None -> []) @ t.extension_diagnostics
         in
-        let no_rectangle = t.extract = None && t.coastline_ways > 0 in
+        let no_rectangle = Option.is_none t.extract && t.coastline_ways > 0 in
         let invalid =
           match t.extract with Some r -> not (r.xmin < r.xmax && r.ymin < r.ymax) | None -> false
         in
         let kinds =
-          List.sort_uniq compare
+          List.sort_uniq String.compare
             ((if no_rectangle then [ "no-rectangle" ] else [])
             @ (if invalid then [ "invalid-rectangle" ] else [])
             @ List.map CL.kind global @ cell_kinds)
@@ -371,11 +384,11 @@ let pieces t ~cells ~assembly =
     (Q.scan assembly);
   let water = runs_by_row !runs in
   (* Cells not crossed: emitted from their own row, whichever variant. *)
-  let not_crossed = Hashtbl.create 64 in
+  let not_crossed = Pair_tbl.create 64 in
   Q.scan cells
   |> Q.filter E.(not SC.crossed)
   |> Q.select [ SC.i; SC.j ]
-  |> Q.iter_rows (fun row -> Hashtbl.replace not_crossed (Row.get row SC.i, Row.get row SC.j) ());
+  |> Q.iter_rows (fun row -> Pair_tbl.replace not_crossed (Row.get row SC.i, Row.get row SC.j) ());
   let shape l = Shapes.multi_polygon (fst (fst l)) (snd (fst l)) (fst (snd l)) (snd (snd l)) in
   let from_cells =
     Q.scan cells
@@ -403,7 +416,7 @@ let pieces t ~cells ~assembly =
          (fun row out ->
            let j = Row.get row (col ~ty:Type.int "run_j") in
            for i = Row.get row (col ~ty:Type.int "run_first") to Row.get row (col ~ty:Type.int "run_last") do
-             if not (Hashtbl.mem not_crossed (i, j)) then emit_piece out i j (CL.cell_ring g i j)
+             if not (Pair_tbl.mem not_crossed (i, j)) then emit_piece out i j (CL.cell_ring g i j)
            done)
   in
   let columns = g.i1 - g.i0 + 1 in
