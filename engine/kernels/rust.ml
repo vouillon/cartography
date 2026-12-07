@@ -544,3 +544,468 @@ let runs_of_int32 x ~pos ~len ~values ~lengths ~r =
     if r <= 0 then invalid_arg "runs_of_int32: r";
     runs_of_int32_unsafe x pos len values lengths
   end
+
+external gather_i64_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_u64_byte" "caml_osmk_gather_u64"
+[@@noalloc]
+
+external gather_f64_unsafe :
+  Engine_buffer.float64s ->
+  int array ->
+  Engine_buffer.float64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_u64_byte" "caml_osmk_gather_u64"
+[@@noalloc]
+
+external gather_i32_unsafe :
+  Engine_buffer.int32s ->
+  int array ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_u32_byte" "caml_osmk_gather_u32"
+[@@noalloc]
+
+external gather_i32_to_i64_unsafe :
+  Engine_buffer.int32s ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_i32_to_i64_byte" "caml_osmk_gather_i32_to_i64"
+[@@noalloc]
+
+external gather_bool_unsafe :
+  Engine_buffer.uint8s ->
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_bool_byte" "caml_osmk_gather_bool"
+[@@noalloc]
+
+external gather_validity_unsafe :
+  Engine_buffer.uint8s ->
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_gather_validity_byte" "caml_osmk_gather_validity"
+[@@noalloc]
+
+external validity_from_rows_unsafe :
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_validity_from_rows_byte" "caml_osmk_validity_from_rows"
+[@@noalloc]
+
+external gather_list_offsets_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_gather_list_offsets_byte" "caml_osmk_gather_list_offsets"
+[@@noalloc]
+
+external gather_list_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_u64_byte" "caml_osmk_gather_list_u64"
+[@@noalloc]
+
+external gather_list_f64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.float64s ->
+  int array ->
+  Engine_buffer.float64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_u64_byte" "caml_osmk_gather_list_u64"
+[@@noalloc]
+
+external gather_list_i32_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  int array ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_u32_byte" "caml_osmk_gather_list_u32"
+[@@noalloc]
+
+external gather_list_i32_to_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_i32_to_i64_byte" "caml_osmk_gather_list_i32_to_i64"
+[@@noalloc]
+
+external gather_list_bool_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_bool_byte" "caml_osmk_gather_list_bool"
+[@@noalloc]
+
+external gather_chunks_i64_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_chunks_u64_byte" "caml_osmk_gather_chunks_u64"
+[@@noalloc]
+
+external gather_chunks_f64_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  int array ->
+  Engine_buffer.float64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_chunks_u64_byte" "caml_osmk_gather_chunks_u64"
+[@@noalloc]
+
+external gather_chunks_i32_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  int array ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_chunks_u32_byte" "caml_osmk_gather_chunks_u32"
+[@@noalloc]
+
+external gather_chunks_bool_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_chunks_bool_byte" "caml_osmk_gather_chunks_bool"
+[@@noalloc]
+
+external gather_chunks_int_mixed_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  int array ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_chunks_int_mixed_byte" "caml_osmk_gather_chunks_int_mixed"
+[@@noalloc]
+
+external gather_chunks_validity_unsafe :
+  Engine_buffer.int64s ->
+  int array ->
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_gather_chunks_validity_byte" "caml_osmk_gather_chunks_validity"
+[@@noalloc]
+
+external build_list_offsets_chunks_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_build_list_offsets_chunks_byte" "caml_osmk_build_list_offsets_chunks"
+[@@noalloc]
+
+external gather_list_chunks_i32_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_chunks_u32_byte" "caml_osmk_gather_list_chunks_u32"
+[@@noalloc]
+
+external gather_list_chunks_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_chunks_u64_byte" "caml_osmk_gather_list_chunks_u64"
+[@@noalloc]
+
+external gather_list_chunks_f64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  Engine_buffer.float64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_chunks_u64_byte" "caml_osmk_gather_list_chunks_u64"
+[@@noalloc]
+
+external gather_list_chunks_int_mixed_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_chunks_int_mixed_byte" "caml_osmk_gather_list_chunks_int_mixed"
+[@@noalloc]
+
+external gather_list_chunks_bool_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_gather_list_chunks_bool_byte" "caml_osmk_gather_list_chunks_bool"
+[@@noalloc]
+
+let check_len rows len =
+  if len < 0 || len > Array.length rows then invalid_arg "gather kernel: len"
+
+let gather_i64 ~src ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  gather_i64_unsafe src rows dst dpos len (if missing then 1 else 0)
+
+let gather_f64 ~src ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  gather_f64_unsafe src rows dst dpos len (if missing then 1 else 0)
+
+let gather_i32 ~src ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  gather_i32_unsafe src rows dst dpos len (if missing then 1 else 0)
+
+let gather_i32_to_i64 ~src ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  gather_i32_to_i64_unsafe src rows dst dpos len (if missing then 1 else 0)
+
+let gather_bool ~src ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  gather_bool_unsafe src rows dst dpos len (if missing then 1 else 0)
+
+let gather_validity ~src ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  gather_validity_unsafe src rows dst dpos len (if missing then 1 else 0) <> 0
+
+let validity_from_rows ~rows ~dst ~dpos ~len =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  validity_from_rows_unsafe rows dst dpos len <> 0
+
+let gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst_offs ~pos:dpos ~len:(len + 1);
+  gather_list_offsets_unsafe src_offs rows dst_offs dpos len (if missing then 1 else 0)
+
+let gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  if dpos < 0 || dpos > Engine_buffer.length dst then invalid_arg "gather_list_i64: dpos";
+  gather_list_i64_unsafe src_offs src_vals rows dst dpos len (if missing then 1 else 0)
+
+let gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  if dpos < 0 || dpos > Engine_buffer.length dst then invalid_arg "gather_list_f64: dpos";
+  gather_list_f64_unsafe src_offs src_vals rows dst dpos len (if missing then 1 else 0)
+
+let gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  if dpos < 0 || dpos > Engine_buffer.length dst then invalid_arg "gather_list_i32: dpos";
+  gather_list_i32_unsafe src_offs src_vals rows dst dpos len (if missing then 1 else 0)
+
+let gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  if dpos < 0 || dpos > Engine_buffer.length dst then invalid_arg "gather_list_i32_to_i64: dpos";
+  gather_list_i32_to_i64_unsafe src_offs src_vals rows dst dpos len (if missing then 1 else 0)
+
+let gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  check_len rows len;
+  if dpos < 0 || dpos > Engine_buffer.length dst then invalid_arg "gather_list_bool: dpos";
+  gather_list_bool_unsafe src_offs src_vals rows dst dpos len (if missing then 1 else 0)
+
+let check_chunk_lens ids offsets len =
+  if len < 0 || len > Array.length ids || len > Array.length offsets then
+    invalid_arg "gather_chunks kernel: len"
+
+let gather_chunks_i64 ~(chunks : Engine_buffer.int64s Chunk_ptrs.t) ~ids ~offsets ~dst ~len
+    ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  gather_chunks_i64_unsafe chunks.ptrs ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunks)
+
+let gather_chunks_f64 ~(chunks : Engine_buffer.float64s Chunk_ptrs.t) ~ids ~offsets ~dst ~len
+    ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  gather_chunks_f64_unsafe chunks.ptrs ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunks)
+
+let gather_chunks_i32 ~(chunks : Engine_buffer.int32s Chunk_ptrs.t) ~ids ~offsets ~dst ~len
+    ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  gather_chunks_i32_unsafe chunks.ptrs ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunks)
+
+let gather_chunks_bool ~(chunks : Engine_buffer.uint8s Chunk_ptrs.t) ~ids ~offsets ~dst ~len
+    ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  gather_chunks_bool_unsafe chunks.ptrs ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunks)
+
+let gather_chunks_int_mixed ~(chunks : Chunk_ptrs.mixed_int) ~ids ~offsets ~dst ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  gather_chunks_int_mixed_unsafe chunks.ptrs chunks.is64 ids offsets dst len
+    (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunks)
+
+let gather_chunks_validity ~(chunks : Engine_buffer.uint8s option Chunk_ptrs.t) ~ids ~offsets
+    ~dst ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let r =
+    gather_chunks_validity_unsafe chunks.ptrs ids offsets dst len (if nulls then 1 else 0) <> 0
+  in
+  ignore (Sys.opaque_identity chunks);
+  r
+
+let build_list_offsets_chunks ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~dst_offs ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst_offs ~pos:0 ~len:(len + 1);
+  let r =
+    build_list_offsets_chunks_unsafe chunk_offs.ptrs validities.ptrs
+      (if no_validity then 1 else 0)
+      ids offsets dst_offs len (if nulls then 1 else 0)
+  in
+  ignore (Sys.opaque_identity chunk_offs);
+  ignore (Sys.opaque_identity validities);
+  r
+
+let gather_list_chunks_i32 ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.int32s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  gather_list_chunks_i32_unsafe chunk_offs.ptrs chunk_vals.ptrs validities.ptrs
+    (if no_validity then 1 else 0)
+    ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunk_offs);
+  ignore (Sys.opaque_identity chunk_vals);
+  ignore (Sys.opaque_identity validities)
+
+let gather_list_chunks_i64 ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  gather_list_chunks_i64_unsafe chunk_offs.ptrs chunk_vals.ptrs validities.ptrs
+    (if no_validity then 1 else 0)
+    ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunk_offs);
+  ignore (Sys.opaque_identity chunk_vals);
+  ignore (Sys.opaque_identity validities)
+
+let gather_list_chunks_f64 ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.float64s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  gather_list_chunks_f64_unsafe chunk_offs.ptrs chunk_vals.ptrs validities.ptrs
+    (if no_validity then 1 else 0)
+    ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunk_offs);
+  ignore (Sys.opaque_identity chunk_vals);
+  ignore (Sys.opaque_identity validities)
+
+let gather_list_chunks_int_mixed ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Chunk_ptrs.mixed_int)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  gather_list_chunks_int_mixed_unsafe chunk_offs.ptrs chunk_vals.ptrs chunk_vals.is64
+    validities.ptrs
+    (if no_validity then 1 else 0)
+    ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunk_offs);
+  ignore (Sys.opaque_identity chunk_vals);
+  ignore (Sys.opaque_identity validities)
+
+let gather_list_chunks_bool ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.uint8s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  gather_list_chunks_bool_unsafe chunk_offs.ptrs chunk_vals.ptrs validities.ptrs
+    (if no_validity then 1 else 0)
+    ids offsets dst len (if nulls then 1 else 0);
+  ignore (Sys.opaque_identity chunk_offs);
+  ignore (Sys.opaque_identity chunk_vals);
+  ignore (Sys.opaque_identity validities)

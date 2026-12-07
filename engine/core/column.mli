@@ -73,6 +73,15 @@ val gather : 'a t -> int array -> 'a t
     [-1] gives a null. Strings keep the dictionary of [c].
     @raise Invalid_argument if an index is out of [\[-1, length c)]. *)
 
+val validate_gather_rows : length:int -> int array -> bool
+(** Validates that every index in [rows] is in [\[-1, length)], returning [true] iff at
+    least one index is [-1].
+    @raise Invalid_argument if any index is out of bounds. *)
+
+val gather_unchecked : missing:bool -> 'a t -> int array -> 'a t
+(** Like {!gather}, skipping bounds validation and [-1] scanning. Caller guarantees every
+    index in [rows] is in [0 .. length c - 1] (or [-1] only when [missing = true]). *)
+
 val chunk_gatherer : 'a t array -> int array -> int array -> 'a t
 (** [chunk_gatherer chunks] is [gather_chunks chunks], with what depends only on the
     chunks computed once (for many calls over the same chunks). *)

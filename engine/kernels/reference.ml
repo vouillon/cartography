@@ -653,3 +653,582 @@ let runs_of_int32 (x : Engine_buffer.int32s) ~pos ~len ~(values : Engine_buffer.
     A.unsafe_set values !k (Int64.of_int32 !cur);
     A.unsafe_set lengths !k (Int64.of_int !rlen)
   end
+
+let check_len rows len =
+  if len < 0 || len > Array.length rows then invalid_arg "gather kernel: len"
+
+let check_chunk_lens ids offsets len =
+  if len < 0 || len > Array.length ids || len > Array.length offsets then
+    invalid_arg "gather_chunks kernel: len"
+
+let gather_i64 ~(src : Engine_buffer.int64s) ~rows ~(dst : Engine_buffer.int64s) ~dpos ~len
+    ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  if not missing then
+    for k = 0 to len - 1 do
+      A.unsafe_set dst (dpos + k) (A.unsafe_get src (Array.unsafe_get rows k))
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      A.unsafe_set dst (dpos + k) (if i >= 0 then A.unsafe_get src i else 0L)
+    done
+
+let gather_f64 ~(src : Engine_buffer.float64s) ~rows ~(dst : Engine_buffer.float64s) ~dpos ~len
+    ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  if not missing then
+    for k = 0 to len - 1 do
+      A.unsafe_set dst (dpos + k) (A.unsafe_get src (Array.unsafe_get rows k))
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      A.unsafe_set dst (dpos + k) (if i >= 0 then A.unsafe_get src i else 0.)
+    done
+
+let gather_i32 ~(src : Engine_buffer.int32s) ~rows ~(dst : Engine_buffer.int32s) ~dpos ~len
+    ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  if not missing then
+    for k = 0 to len - 1 do
+      A.unsafe_set dst (dpos + k) (A.unsafe_get src (Array.unsafe_get rows k))
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      A.unsafe_set dst (dpos + k) (if i >= 0 then A.unsafe_get src i else 0l)
+    done
+
+let gather_i32_to_i64 ~(src : Engine_buffer.int32s) ~rows ~(dst : Engine_buffer.int64s) ~dpos
+    ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  if not missing then
+    for k = 0 to len - 1 do
+      A.unsafe_set dst (dpos + k) (Int64.of_int32 (A.unsafe_get src (Array.unsafe_get rows k)))
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      A.unsafe_set dst (dpos + k) (if i >= 0 then Int64.of_int32 (A.unsafe_get src i) else 0L)
+    done
+
+let gather_bool ~(src : Engine_buffer.uint8s) ~rows ~(dst : Engine_buffer.uint8s) ~dpos ~len
+    ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  if not missing then
+    for k = 0 to len - 1 do
+      A.unsafe_set dst (dpos + k)
+        (if A.unsafe_get src (Array.unsafe_get rows k) <> 0 then 1 else 0)
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      A.unsafe_set dst (dpos + k) (if i >= 0 && A.unsafe_get src i <> 0 then 1 else 0)
+    done
+
+let gather_validity ~(src : Engine_buffer.uint8s) ~rows ~(dst : Engine_buffer.uint8s) ~dpos
+    ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  let has_null = ref false in
+  if not missing then
+    for k = 0 to len - 1 do
+      let ok = A.unsafe_get src (Array.unsafe_get rows k) in
+      A.unsafe_set dst (dpos + k) ok;
+      if ok = 0 then has_null := true
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      let ok = if i >= 0 then A.unsafe_get src i else 0 in
+      A.unsafe_set dst (dpos + k) ok;
+      if ok = 0 then has_null := true
+    done;
+  !has_null
+
+let validity_from_rows ~rows ~(dst : Engine_buffer.uint8s) ~dpos ~len =
+  check_len rows len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  let has_null = ref false in
+  for k = 0 to len - 1 do
+    if Array.unsafe_get rows k < 0 then begin
+      has_null := true;
+      A.unsafe_set dst (dpos + k) 0
+    end
+    else A.unsafe_set dst (dpos + k) 1
+  done;
+  !has_null
+
+let gather_list_offsets ~(src_offs : Engine_buffer.int64s) ~rows
+    ~(dst_offs : Engine_buffer.int64s) ~dpos ~len ~missing =
+  check_len rows len;
+  Engine_buffer.check_range dst_offs ~pos:dpos ~len:(len + 1);
+  let total = ref (Int64.to_int (A.unsafe_get dst_offs dpos)) in
+  if not missing then
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      total :=
+        !total
+        + Int64.to_int (A.unsafe_get src_offs (i + 1))
+        - Int64.to_int (A.unsafe_get src_offs i);
+      A.unsafe_set dst_offs (dpos + 1 + k) (Int64.of_int !total)
+    done
+  else
+    for k = 0 to len - 1 do
+      let i = Array.unsafe_get rows k in
+      if i >= 0 then
+        total :=
+          !total
+          + Int64.to_int (A.unsafe_get src_offs (i + 1))
+          - Int64.to_int (A.unsafe_get src_offs i);
+      A.unsafe_set dst_offs (dpos + 1 + k) (Int64.of_int !total)
+    done;
+  !total
+
+let gather_list_i64 ~(src_offs : Engine_buffer.int64s) ~(src_vals : Engine_buffer.int64s) ~rows
+    ~(dst : Engine_buffer.int64s) ~dpos ~len ~missing =
+  check_len rows len;
+  let pos = ref dpos in
+  for k = 0 to len - 1 do
+    let i = Array.unsafe_get rows k in
+    if (not missing) || i >= 0 then begin
+      let lo = Int64.to_int (A.unsafe_get src_offs i) in
+      let hi = Int64.to_int (A.unsafe_get src_offs (i + 1)) in
+      let m = hi - lo in
+      if m > 0 then begin
+        let p = !pos in
+        for e = 0 to m - 1 do
+          A.unsafe_set dst (p + e) (A.unsafe_get src_vals (lo + e))
+        done;
+        pos := p + m
+      end
+    end
+  done
+
+let gather_list_f64 ~(src_offs : Engine_buffer.int64s) ~(src_vals : Engine_buffer.float64s)
+    ~rows ~(dst : Engine_buffer.float64s) ~dpos ~len ~missing =
+  check_len rows len;
+  let pos = ref dpos in
+  for k = 0 to len - 1 do
+    let i = Array.unsafe_get rows k in
+    if (not missing) || i >= 0 then begin
+      let lo = Int64.to_int (A.unsafe_get src_offs i) in
+      let hi = Int64.to_int (A.unsafe_get src_offs (i + 1)) in
+      let m = hi - lo in
+      if m > 0 then begin
+        let p = !pos in
+        for e = 0 to m - 1 do
+          A.unsafe_set dst (p + e) (A.unsafe_get src_vals (lo + e))
+        done;
+        pos := p + m
+      end
+    end
+  done
+
+let gather_list_i32 ~(src_offs : Engine_buffer.int64s) ~(src_vals : Engine_buffer.int32s) ~rows
+    ~(dst : Engine_buffer.int32s) ~dpos ~len ~missing =
+  check_len rows len;
+  let pos = ref dpos in
+  for k = 0 to len - 1 do
+    let i = Array.unsafe_get rows k in
+    if (not missing) || i >= 0 then begin
+      let lo = Int64.to_int (A.unsafe_get src_offs i) in
+      let hi = Int64.to_int (A.unsafe_get src_offs (i + 1)) in
+      let m = hi - lo in
+      if m > 0 then begin
+        let p = !pos in
+        for e = 0 to m - 1 do
+          A.unsafe_set dst (p + e) (A.unsafe_get src_vals (lo + e))
+        done;
+        pos := p + m
+      end
+    end
+  done
+
+let gather_list_i32_to_i64 ~(src_offs : Engine_buffer.int64s) ~(src_vals : Engine_buffer.int32s)
+    ~rows ~(dst : Engine_buffer.int64s) ~dpos ~len ~missing =
+  check_len rows len;
+  let pos = ref dpos in
+  for k = 0 to len - 1 do
+    let i = Array.unsafe_get rows k in
+    if (not missing) || i >= 0 then begin
+      let lo = Int64.to_int (A.unsafe_get src_offs i) in
+      let hi = Int64.to_int (A.unsafe_get src_offs (i + 1)) in
+      let m = hi - lo in
+      if m > 0 then begin
+        let p = !pos in
+        for e = 0 to m - 1 do
+          A.unsafe_set dst (p + e) (Int64.of_int32 (A.unsafe_get src_vals (lo + e)))
+        done;
+        pos := p + m
+      end
+    end
+  done
+
+let gather_list_bool ~(src_offs : Engine_buffer.int64s) ~(src_vals : Engine_buffer.uint8s) ~rows
+    ~(dst : Engine_buffer.uint8s) ~dpos ~len ~missing =
+  check_len rows len;
+  let pos = ref dpos in
+  for k = 0 to len - 1 do
+    let i = Array.unsafe_get rows k in
+    if (not missing) || i >= 0 then begin
+      let lo = Int64.to_int (A.unsafe_get src_offs i) in
+      let hi = Int64.to_int (A.unsafe_get src_offs (i + 1)) in
+      let m = hi - lo in
+      if m > 0 then begin
+        let p = !pos in
+        for e = 0 to m - 1 do
+          A.unsafe_set dst (p + e) (if A.unsafe_get src_vals (lo + e) <> 0 then 1 else 0)
+        done;
+        pos := p + m
+      end
+    end
+  done
+
+let gather_chunks_i64 ~(chunks : Engine_buffer.int64s Chunk_ptrs.t) ~ids ~offsets
+    ~(dst : Engine_buffer.int64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let src = chunks.bufs in
+  if not nulls then
+    for k = 0 to len - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
+    done
+  else
+    for k = 0 to len - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
+      else A.unsafe_set dst k 0L
+    done
+
+let gather_chunks_f64 ~(chunks : Engine_buffer.float64s Chunk_ptrs.t) ~ids ~offsets
+    ~(dst : Engine_buffer.float64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let src = chunks.bufs in
+  if not nulls then
+    for k = 0 to len - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
+    done
+  else
+    for k = 0 to len - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
+      else A.unsafe_set dst k 0.
+    done
+
+let gather_chunks_i32 ~(chunks : Engine_buffer.int32s Chunk_ptrs.t) ~ids ~offsets
+    ~(dst : Engine_buffer.int32s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let src = chunks.bufs in
+  if not nulls then
+    for k = 0 to len - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
+    done
+  else
+    for k = 0 to len - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
+      else A.unsafe_set dst k 0l
+    done
+
+let gather_chunks_bool ~(chunks : Engine_buffer.uint8s Chunk_ptrs.t) ~ids ~offsets
+    ~(dst : Engine_buffer.uint8s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let src = chunks.bufs in
+  if not nulls then
+    for k = 0 to len - 1 do
+      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
+      A.unsafe_set dst k (if A.unsafe_get s (Array.unsafe_get offsets k) <> 0 then 1 else 0)
+    done
+  else
+    for k = 0 to len - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then
+        A.unsafe_set dst k
+          (if A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k) <> 0 then 1
+           else 0)
+      else A.unsafe_set dst k 0
+    done
+
+let gather_chunks_int_mixed ~(chunks : Chunk_ptrs.mixed_int) ~ids ~offsets
+    ~(dst : Engine_buffer.int64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let src = chunks.bufs in
+  if not nulls then
+    for k = 0 to len - 1 do
+      let o = Array.unsafe_get offsets k in
+      let v =
+        match Array.unsafe_get src (Array.unsafe_get ids k) with
+        | B64 b -> A.unsafe_get b o
+        | B32 b -> Int64.of_int32 (A.unsafe_get b o)
+      in
+      A.unsafe_set dst k v
+    done
+  else
+    for k = 0 to len - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then begin
+        let o = Array.unsafe_get offsets k in
+        let v =
+          match Array.unsafe_get src c with
+          | B64 b -> A.unsafe_get b o
+          | B32 b -> Int64.of_int32 (A.unsafe_get b o)
+        in
+        A.unsafe_set dst k v
+      end
+      else A.unsafe_set dst k 0L
+    done
+
+let gather_chunks_validity ~(chunks : Engine_buffer.uint8s option Chunk_ptrs.t) ~ids ~offsets
+    ~(dst : Engine_buffer.uint8s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  let validities = chunks.bufs in
+  let has_null = ref false in
+  for k = 0 to len - 1 do
+    let c = Array.unsafe_get ids k in
+    let ok =
+      if nulls && c < 0 then 0
+      else
+        match Array.unsafe_get validities c with
+        | None -> 1
+        | Some cv -> A.unsafe_get cv (Array.unsafe_get offsets k)
+    in
+    if ok = 0 then has_null := true;
+    A.unsafe_set dst k ok
+  done;
+  !has_null
+
+let build_list_offsets_chunks ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~(dst_offs : Engine_buffer.int64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  Engine_buffer.check_range dst_offs ~pos:0 ~len:(len + 1);
+  let offs = chunk_offs.bufs and vals = validities.bufs in
+  A.unsafe_set dst_offs 0 0L;
+  let total = ref 0 in
+  if no_validity && not nulls then
+    for k = 0 to len - 1 do
+      let co = Array.unsafe_get offs (Array.unsafe_get ids k) in
+      let row = Array.unsafe_get offsets k in
+      total :=
+        !total
+        + Int64.to_int (A.unsafe_get co (row + 1))
+        - Int64.to_int (A.unsafe_get co row);
+      A.unsafe_set dst_offs (k + 1) (Int64.of_int !total)
+    done
+  else
+    for k = 0 to len - 1 do
+      let c = Array.unsafe_get ids k in
+      if (not nulls) || c >= 0 then begin
+        let row = Array.unsafe_get offsets k in
+        let is_valid =
+          if no_validity then true
+          else
+            match Array.unsafe_get vals c with
+            | None -> true
+            | Some v -> A.unsafe_get v row <> 0
+        in
+        if is_valid then begin
+          let co = Array.unsafe_get offs c in
+          total :=
+            !total
+            + Int64.to_int (A.unsafe_get co (row + 1))
+            - Int64.to_int (A.unsafe_get co row)
+        end
+      end;
+      A.unsafe_set dst_offs (k + 1) (Int64.of_int !total)
+    done;
+  !total
+
+let gather_list_chunks_i32 ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.int32s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~(dst : Engine_buffer.int32s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  let offs = chunk_offs.bufs and bufs = chunk_vals.bufs and vals = validities.bufs in
+  let pos = ref 0 in
+  for k = 0 to len - 1 do
+    let c = Array.unsafe_get ids k in
+    if (not nulls) || c >= 0 then begin
+      let row = Array.unsafe_get offsets k in
+      let is_valid =
+        if no_validity then true
+        else
+          match Array.unsafe_get vals c with
+          | None -> true
+          | Some v -> A.unsafe_get v row <> 0
+      in
+      if is_valid then begin
+        let co = Array.unsafe_get offs c in
+        let lo = Int64.to_int (A.unsafe_get co row) in
+        let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
+        let m = hi - lo in
+        if m > 0 then begin
+          let src = Array.unsafe_get bufs c and p = !pos in
+          for e = 0 to m - 1 do
+            A.unsafe_set dst (p + e) (A.unsafe_get src (lo + e))
+          done;
+          pos := p + m
+        end
+      end
+    end
+  done
+
+let gather_list_chunks_i64 ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~(dst : Engine_buffer.int64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  let offs = chunk_offs.bufs and bufs = chunk_vals.bufs and vals = validities.bufs in
+  let pos = ref 0 in
+  for k = 0 to len - 1 do
+    let c = Array.unsafe_get ids k in
+    if (not nulls) || c >= 0 then begin
+      let row = Array.unsafe_get offsets k in
+      let is_valid =
+        if no_validity then true
+        else
+          match Array.unsafe_get vals c with
+          | None -> true
+          | Some v -> A.unsafe_get v row <> 0
+      in
+      if is_valid then begin
+        let co = Array.unsafe_get offs c in
+        let lo = Int64.to_int (A.unsafe_get co row) in
+        let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
+        let m = hi - lo in
+        if m > 0 then begin
+          let src = Array.unsafe_get bufs c and p = !pos in
+          for e = 0 to m - 1 do
+            A.unsafe_set dst (p + e) (A.unsafe_get src (lo + e))
+          done;
+          pos := p + m
+        end
+      end
+    end
+  done
+
+let gather_list_chunks_f64 ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.float64s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~(dst : Engine_buffer.float64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  let offs = chunk_offs.bufs and bufs = chunk_vals.bufs and vals = validities.bufs in
+  let pos = ref 0 in
+  for k = 0 to len - 1 do
+    let c = Array.unsafe_get ids k in
+    if (not nulls) || c >= 0 then begin
+      let row = Array.unsafe_get offsets k in
+      let is_valid =
+        if no_validity then true
+        else
+          match Array.unsafe_get vals c with
+          | None -> true
+          | Some v -> A.unsafe_get v row <> 0
+      in
+      if is_valid then begin
+        let co = Array.unsafe_get offs c in
+        let lo = Int64.to_int (A.unsafe_get co row) in
+        let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
+        let m = hi - lo in
+        if m > 0 then begin
+          let src = Array.unsafe_get bufs c and p = !pos in
+          for e = 0 to m - 1 do
+            A.unsafe_set dst (p + e) (A.unsafe_get src (lo + e))
+          done;
+          pos := p + m
+        end
+      end
+    end
+  done
+
+let gather_list_chunks_int_mixed ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Chunk_ptrs.mixed_int)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~(dst : Engine_buffer.int64s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  let offs = chunk_offs.bufs and bufs = chunk_vals.bufs and vals = validities.bufs in
+  let pos = ref 0 in
+  for k = 0 to len - 1 do
+    let c = Array.unsafe_get ids k in
+    if (not nulls) || c >= 0 then begin
+      let row = Array.unsafe_get offsets k in
+      let is_valid =
+        if no_validity then true
+        else
+          match Array.unsafe_get vals c with
+          | None -> true
+          | Some v -> A.unsafe_get v row <> 0
+      in
+      if is_valid then begin
+        let co = Array.unsafe_get offs c in
+        let lo = Int64.to_int (A.unsafe_get co row) in
+        let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
+        let m = hi - lo in
+        if m > 0 then begin
+          let p = !pos in
+          (match Array.unsafe_get bufs c with
+          | B64 b ->
+              for e = 0 to m - 1 do
+                A.unsafe_set dst (p + e) (A.unsafe_get b (lo + e))
+              done
+          | B32 b ->
+              for e = 0 to m - 1 do
+                A.unsafe_set dst (p + e) (Int64.of_int32 (A.unsafe_get b (lo + e)))
+              done);
+          pos := p + m
+        end
+      end
+    end
+  done
+
+let gather_list_chunks_bool ~(chunk_offs : Engine_buffer.int64s Chunk_ptrs.t)
+    ~(chunk_vals : Engine_buffer.uint8s Chunk_ptrs.t)
+    ~(validities : Engine_buffer.uint8s option Chunk_ptrs.t) ~no_validity ~ids ~offsets
+    ~(dst : Engine_buffer.uint8s) ~len ~nulls =
+  check_chunk_lens ids offsets len;
+  let offs = chunk_offs.bufs and bufs = chunk_vals.bufs and vals = validities.bufs in
+  let pos = ref 0 in
+  for k = 0 to len - 1 do
+    let c = Array.unsafe_get ids k in
+    if (not nulls) || c >= 0 then begin
+      let row = Array.unsafe_get offsets k in
+      let is_valid =
+        if no_validity then true
+        else
+          match Array.unsafe_get vals c with
+          | None -> true
+          | Some v -> A.unsafe_get v row <> 0
+      in
+      if is_valid then begin
+        let co = Array.unsafe_get offs c in
+        let lo = Int64.to_int (A.unsafe_get co row) in
+        let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
+        let m = hi - lo in
+        if m > 0 then begin
+          let src = Array.unsafe_get bufs c and p = !pos in
+          for e = 0 to m - 1 do
+            A.unsafe_set dst (p + e) (if A.unsafe_get src (lo + e) <> 0 then 1 else 0)
+          done;
+          pos := p + m
+        end
+      end
+    end
+  done

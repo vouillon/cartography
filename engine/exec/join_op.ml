@@ -27,7 +27,11 @@ module Ivec = struct
 end
 
 let gather_all (cols : Column.any array) rows =
-  Array.map (fun (Column.Any c) -> Column.Any (Column.gather c rows)) cols
+  if Array.length cols = 0 then [||]
+  else
+    let (Column.Any c0) = cols.(0) in
+    let missing = Column.validate_gather_rows ~length:(Column.length c0) rows in
+    Array.map (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing c rows)) cols
 
 let selection_of (v : Ivec.t) =
   let s = B.create B.int32 v.n in

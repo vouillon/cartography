@@ -215,4 +215,245 @@ module type S = sig
     lengths:Engine_buffer.int64s ->
     r:int ->
     unit
+
+  val gather_i64 :
+    src:Engine_buffer.int64s ->
+    rows:int array ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_f64 :
+    src:Engine_buffer.float64s ->
+    rows:int array ->
+    dst:Engine_buffer.float64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_i32 :
+    src:Engine_buffer.int32s ->
+    rows:int array ->
+    dst:Engine_buffer.int32s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_i32_to_i64 :
+    src:Engine_buffer.int32s ->
+    rows:int array ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_bool :
+    src:Engine_buffer.uint8s ->
+    rows:int array ->
+    dst:Engine_buffer.uint8s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_validity :
+    src:Engine_buffer.uint8s ->
+    rows:int array ->
+    dst:Engine_buffer.uint8s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    bool
+
+  val validity_from_rows :
+    rows:int array -> dst:Engine_buffer.uint8s -> dpos:int -> len:int -> bool
+
+  val gather_list_offsets :
+    src_offs:Engine_buffer.int64s ->
+    rows:int array ->
+    dst_offs:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    int
+
+  val gather_list_i64 :
+    src_offs:Engine_buffer.int64s ->
+    src_vals:Engine_buffer.int64s ->
+    rows:int array ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_list_f64 :
+    src_offs:Engine_buffer.int64s ->
+    src_vals:Engine_buffer.float64s ->
+    rows:int array ->
+    dst:Engine_buffer.float64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_list_i32 :
+    src_offs:Engine_buffer.int64s ->
+    src_vals:Engine_buffer.int32s ->
+    rows:int array ->
+    dst:Engine_buffer.int32s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_list_i32_to_i64 :
+    src_offs:Engine_buffer.int64s ->
+    src_vals:Engine_buffer.int32s ->
+    rows:int array ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_list_bool :
+    src_offs:Engine_buffer.int64s ->
+    src_vals:Engine_buffer.uint8s ->
+    rows:int array ->
+    dst:Engine_buffer.uint8s ->
+    dpos:int ->
+    len:int ->
+    missing:bool ->
+    unit
+
+  val gather_chunks_i64 :
+    chunks:Engine_buffer.int64s Chunk_ptrs.t ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.int64s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_chunks_f64 :
+    chunks:Engine_buffer.float64s Chunk_ptrs.t ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.float64s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_chunks_i32 :
+    chunks:Engine_buffer.int32s Chunk_ptrs.t ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.int32s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_chunks_bool :
+    chunks:Engine_buffer.uint8s Chunk_ptrs.t ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.uint8s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_chunks_int_mixed :
+    chunks:Chunk_ptrs.mixed_int ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.int64s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_chunks_validity :
+    chunks:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.uint8s ->
+    len:int ->
+    nulls:bool ->
+    bool
+
+  val build_list_offsets_chunks :
+    chunk_offs:Engine_buffer.int64s Chunk_ptrs.t ->
+    validities:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    no_validity:bool ->
+    ids:int array ->
+    offsets:int array ->
+    dst_offs:Engine_buffer.int64s ->
+    len:int ->
+    nulls:bool ->
+    int
+
+  val gather_list_chunks_i32 :
+    chunk_offs:Engine_buffer.int64s Chunk_ptrs.t ->
+    chunk_vals:Engine_buffer.int32s Chunk_ptrs.t ->
+    validities:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    no_validity:bool ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.int32s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_list_chunks_i64 :
+    chunk_offs:Engine_buffer.int64s Chunk_ptrs.t ->
+    chunk_vals:Engine_buffer.int64s Chunk_ptrs.t ->
+    validities:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    no_validity:bool ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.int64s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_list_chunks_f64 :
+    chunk_offs:Engine_buffer.int64s Chunk_ptrs.t ->
+    chunk_vals:Engine_buffer.float64s Chunk_ptrs.t ->
+    validities:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    no_validity:bool ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.float64s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_list_chunks_int_mixed :
+    chunk_offs:Engine_buffer.int64s Chunk_ptrs.t ->
+    chunk_vals:Chunk_ptrs.mixed_int ->
+    validities:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    no_validity:bool ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.int64s ->
+    len:int ->
+    nulls:bool ->
+    unit
+
+  val gather_list_chunks_bool :
+    chunk_offs:Engine_buffer.int64s Chunk_ptrs.t ->
+    chunk_vals:Engine_buffer.uint8s Chunk_ptrs.t ->
+    validities:Engine_buffer.uint8s option Chunk_ptrs.t ->
+    no_validity:bool ->
+    ids:int array ->
+    offsets:int array ->
+    dst:Engine_buffer.uint8s ->
+    len:int ->
+    nulls:bool ->
+    unit
 end

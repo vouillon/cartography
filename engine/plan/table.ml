@@ -364,7 +364,9 @@ let slice t ranges =
         let rows =
           Array.concat (Array.to_list (Array.map (fun (pos, len) -> Array.init len (( + ) pos)) l))
         in
-        Array.map (fun (Column.Any col) -> Column.Any (Column.gather col rows)) full
+        Array.map
+          (fun (Column.Any col) -> Column.Any (Column.gather_unchecked ~missing:false col rows))
+          full
   in
   {
     t with
@@ -449,7 +451,9 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
             end
           done;
           let gathered =
-            Array.map (fun (Column.Any col) -> Column.Any (Column.gather col rows)) base_data
+            Array.map
+              (fun (Column.Any col) -> Column.Any (Column.gather_unchecked ~missing:false col rows))
+              base_data
           in
           let nc_opt = Option.map (fun b -> Column.Any (Column.of_ints32 b)) new_buf in
           (gathered, nc_opt)

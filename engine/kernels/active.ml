@@ -198,3 +198,158 @@ let runs_of_int32 x ~pos ~len ~values ~lengths ~r =
   match !impl with
   | Ocaml -> Reference.runs_of_int32 x ~pos ~len ~values ~lengths ~r
   | Rust -> Rust.runs_of_int32 x ~pos ~len ~values ~lengths ~r
+
+let gather_i64 ~src ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_i64 ~src ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_i64 ~src ~rows ~dst ~dpos ~len ~missing
+
+let gather_f64 ~src ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_f64 ~src ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_f64 ~src ~rows ~dst ~dpos ~len ~missing
+
+let gather_i32 ~src ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_i32 ~src ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_i32 ~src ~rows ~dst ~dpos ~len ~missing
+
+let gather_i32_to_i64 ~src ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_i32_to_i64 ~src ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_i32_to_i64 ~src ~rows ~dst ~dpos ~len ~missing
+
+let gather_bool ~src ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_bool ~src ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_bool ~src ~rows ~dst ~dpos ~len ~missing
+
+let gather_validity ~src ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_validity ~src ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_validity ~src ~rows ~dst ~dpos ~len ~missing
+
+let validity_from_rows ~rows ~dst ~dpos ~len =
+  match !impl with
+  | Ocaml -> Reference.validity_from_rows ~rows ~dst ~dpos ~len
+  | Rust -> Rust.validity_from_rows ~rows ~dst ~dpos ~len
+
+let gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing
+  | Rust -> Rust.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing
+
+let gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+
+let gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+
+let gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+
+let gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+
+let gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
+  match !impl with
+  | Ocaml -> Reference.gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Rust -> Rust.gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+
+let gather_chunks_i64 ~chunks ~ids ~offsets ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml -> Reference.gather_chunks_i64 ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Rust -> Rust.gather_chunks_i64 ~chunks ~ids ~offsets ~dst ~len ~nulls
+
+let gather_chunks_f64 ~chunks ~ids ~offsets ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml -> Reference.gather_chunks_f64 ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Rust -> Rust.gather_chunks_f64 ~chunks ~ids ~offsets ~dst ~len ~nulls
+
+let gather_chunks_i32 ~chunks ~ids ~offsets ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml -> Reference.gather_chunks_i32 ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Rust -> Rust.gather_chunks_i32 ~chunks ~ids ~offsets ~dst ~len ~nulls
+
+let gather_chunks_bool ~chunks ~ids ~offsets ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml -> Reference.gather_chunks_bool ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Rust -> Rust.gather_chunks_bool ~chunks ~ids ~offsets ~dst ~len ~nulls
+
+let gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml -> Reference.gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Rust -> Rust.gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls
+
+let gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml -> Reference.gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Rust -> Rust.gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls
+
+let build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets ~dst_offs ~len
+    ~nulls =
+  match !impl with
+  | Ocaml ->
+      Reference.build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets
+        ~dst_offs ~len ~nulls
+  | Rust ->
+      Rust.build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets
+        ~dst_offs ~len ~nulls
+
+let gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  match !impl with
+  | Ocaml ->
+      Reference.gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+        ~offsets ~dst ~len ~nulls
+  | Rust ->
+      Rust.gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
+        ~dst ~len ~nulls
+
+let gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  match !impl with
+  | Ocaml ->
+      Reference.gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+        ~offsets ~dst ~len ~nulls
+  | Rust ->
+      Rust.gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
+        ~dst ~len ~nulls
+
+let gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  match !impl with
+  | Ocaml ->
+      Reference.gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+        ~offsets ~dst ~len ~nulls
+  | Rust ->
+      Rust.gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
+        ~dst ~len ~nulls
+
+let gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
+    ~dst ~len ~nulls =
+  match !impl with
+  | Ocaml ->
+      Reference.gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+        ~offsets ~dst ~len ~nulls
+  | Rust ->
+      Rust.gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+        ~offsets ~dst ~len ~nulls
+
+let gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
+    ~len ~nulls =
+  match !impl with
+  | Ocaml ->
+      Reference.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+        ~offsets ~dst ~len ~nulls
+  | Rust ->
+      Rust.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
+        ~dst ~len ~nulls

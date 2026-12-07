@@ -1,5 +1,7 @@
 module B = Engine_buffer
 module A = Bigarray.Array1
+module K = Engine_kernels.Active
+module CP = Engine_kernels.Chunk_ptrs
 
 type _ data =
   | Ints : B.int64s -> int data
@@ -766,11 +768,8 @@ module Builder = struct
                 done
               else B.unsafe_fill_u8 bv n len 1
           | Some v ->
-              for k = 0 to len - 1 do
-                let ok = A.unsafe_get v (Array.unsafe_get rows k) in
-                A.unsafe_set bv (n + k) ok;
-                if ok = 0 then b.has_null <- true
-              done
+              if K.gather_validity ~src:v ~rows ~dst:bv ~dpos:n ~len ~missing:false then
+                b.has_null <- true
         end
         else if Option.is_some c.validity then
           invalid_arg "Builder.append_rows: nulls in non-nullable column";
@@ -778,47 +777,26 @@ module Builder = struct
         | Ints s, Ints src ->
             if s.is32 then promote_i64 s ~len:n ~needed:(n + len)
             else ensure_i64 s (n + len);
-            let dst = s.buf64 in
-            for k = 0 to len - 1 do
-              A.unsafe_set dst (n + k) (A.unsafe_get src (Array.unsafe_get rows k))
-            done
+            K.gather_i64 ~src ~rows ~dst:s.buf64 ~dpos:n ~len ~missing:false
         | Ints s, Ints32 src ->
             if s.is32 then begin
               ensure_i32 s (n + len);
-              let dst = s.buf32 in
-              for k = 0 to len - 1 do
-                A.unsafe_set dst (n + k) (A.unsafe_get src (Array.unsafe_get rows k))
-              done
+              K.gather_i32 ~src ~rows ~dst:s.buf32 ~dpos:n ~len ~missing:false
             end
             else begin
               ensure_i64 s (n + len);
-              let dst = s.buf64 in
-              for k = 0 to len - 1 do
-                A.unsafe_set dst (n + k)
-                  (Int64.of_int32 (A.unsafe_get src (Array.unsafe_get rows k)))
-              done
+              K.gather_i32_to_i64 ~src ~rows ~dst:s.buf64 ~dpos:n ~len ~missing:false
             end
         | Floats s, Floats src ->
             s.buf <- grow B.float64 s.buf (n + len);
-            let dst = s.buf in
-            for k = 0 to len - 1 do
-              A.unsafe_set dst (n + k) (A.unsafe_get src (Array.unsafe_get rows k))
-            done
+            K.gather_f64 ~src ~rows ~dst:s.buf ~dpos:n ~len ~missing:false
         | Bools s, Bools src ->
             s.buf <- grow B.uint8 s.buf (n + len);
-            let dst = s.buf in
-            for k = 0 to len - 1 do
-              A.unsafe_set dst (n + k)
-                (if A.unsafe_get src (Array.unsafe_get rows k) <> 0 then 1 else 0)
-            done
+            K.gather_bool ~src ~rows ~dst:s.buf ~dpos:n ~len ~missing:false
         | Strings s, Strings src ->
             s.codes <- grow B.int32 s.codes (n + len);
-            if s.dict == src.dict then begin
-              let dst = s.codes and sc = src.codes in
-              for k = 0 to len - 1 do
-                A.unsafe_set dst (n + k) (A.unsafe_get sc (Array.unsafe_get rows k))
-              done
-            end
+            if s.dict == src.dict then
+              K.gather_i32 ~src:src.codes ~rows ~dst:s.codes ~dpos:n ~len ~missing:false
             else
               Dict.remap_rows ~dst:s.dict ~src:src.dict ~src_codes:src.codes ~rows
                 ~dst_codes:s.codes ~dpos:n ~len ?validity:c.validity ()
@@ -826,101 +804,41 @@ module Builder = struct
             s.offsets <- grow B.int64 s.offsets (n + len + 1);
             let dst_offs = s.offsets and src_offs = src.offsets in
             let base = s.values.length in
-            let cur = ref base in
-            for k = 0 to len - 1 do
-              let r = Array.unsafe_get rows k in
-              let lo = Int64.to_int (A.unsafe_get src_offs r) in
-              let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-              cur := !cur + (hi - lo);
-              A.unsafe_set dst_offs (n + 1 + k) (Int64.of_int !cur)
-            done;
-            let total = !cur - base in
+            let last =
+              K.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos:n ~len ~missing:false
+            in
+            let total = last - base in
             if total > 0 then begin
               (match (s.values.store, src.values.data) with
               | Ints vs, Ints sv ->
                   if vs.is32 then promote_i64 vs ~len:base ~needed:(base + total)
                   else ensure_i64 vs (base + total);
-                  let dst = vs.buf64 and pos = ref base in
-                  for k = 0 to len - 1 do
-                    let r = Array.unsafe_get rows k in
-                    let lo = Int64.to_int (A.unsafe_get src_offs r) in
-                    let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-                    let m = hi - lo in
-                    if m > 0 then begin
-                      copy_i64 sv lo dst !pos m;
-                      pos := !pos + m
-                    end
-                  done
+                  K.gather_list_i64 ~src_offs ~src_vals:sv ~rows ~dst:vs.buf64 ~dpos:base ~len
+                    ~missing:false
               | Ints vs, Ints32 sv ->
                   if vs.is32 then begin
                     ensure_i32 vs (base + total);
-                    let dst = vs.buf32 and pos = ref base in
-                    for k = 0 to len - 1 do
-                      let r = Array.unsafe_get rows k in
-                      let lo = Int64.to_int (A.unsafe_get src_offs r) in
-                      let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-                      let m = hi - lo in
-                      if m > 0 then begin
-                        copy_i32 sv lo dst !pos m;
-                        pos := !pos + m
-                      end
-                    done
+                    K.gather_list_i32 ~src_offs ~src_vals:sv ~rows ~dst:vs.buf32 ~dpos:base ~len
+                      ~missing:false
                   end
                   else begin
                     ensure_i64 vs (base + total);
-                    let dst = vs.buf64 and pos = ref base in
-                    for k = 0 to len - 1 do
-                      let r = Array.unsafe_get rows k in
-                      let lo = Int64.to_int (A.unsafe_get src_offs r) in
-                      let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-                      let p = !pos in
-                      for e = 0 to hi - lo - 1 do
-                        A.unsafe_set dst (p + e) (Int64.of_int32 (A.unsafe_get sv (lo + e)))
-                      done;
-                      pos := p + (hi - lo)
-                    done
+                    K.gather_list_i32_to_i64 ~src_offs ~src_vals:sv ~rows ~dst:vs.buf64
+                      ~dpos:base ~len ~missing:false
                   end
               | Floats vs, Floats sv ->
                   vs.buf <- grow B.float64 vs.buf (base + total);
-                  let dst = vs.buf and pos = ref base in
-                  for k = 0 to len - 1 do
-                    let r = Array.unsafe_get rows k in
-                    let lo = Int64.to_int (A.unsafe_get src_offs r) in
-                    let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-                    let m = hi - lo in
-                    if m > 0 then begin
-                      copy_f64 sv lo dst !pos m;
-                      pos := !pos + m
-                    end
-                  done
+                  K.gather_list_f64 ~src_offs ~src_vals:sv ~rows ~dst:vs.buf ~dpos:base ~len
+                    ~missing:false
               | Bools vs, Bools sv ->
                   vs.buf <- grow B.uint8 vs.buf (base + total);
-                  let dst = vs.buf and pos = ref base in
-                  for k = 0 to len - 1 do
-                    let r = Array.unsafe_get rows k in
-                    let lo = Int64.to_int (A.unsafe_get src_offs r) in
-                    let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-                    let p = !pos in
-                    for e = 0 to hi - lo - 1 do
-                      A.unsafe_set dst (p + e) (if A.unsafe_get sv (lo + e) <> 0 then 1 else 0)
-                    done;
-                    pos := p + (hi - lo)
-                  done
+                  K.gather_list_bool ~src_offs ~src_vals:sv ~rows ~dst:vs.buf ~dpos:base ~len
+                    ~missing:false
               | Strings vs, Strings sv ->
                   vs.codes <- grow B.int32 vs.codes (base + total);
-                  if vs.dict == sv.dict then begin
-                    let dst = vs.codes and sc = sv.codes and pos = ref base in
-                    for k = 0 to len - 1 do
-                      let r = Array.unsafe_get rows k in
-                      let lo = Int64.to_int (A.unsafe_get src_offs r) in
-                      let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
-                      let m = hi - lo in
-                      if m > 0 then begin
-                        copy_i32 sc lo dst !pos m;
-                        pos := !pos + m
-                      end
-                    done
-                  end
+                  if vs.dict == sv.dict then
+                    K.gather_list_i32 ~src_offs ~src_vals:sv.codes ~rows ~dst:vs.codes
+                      ~dpos:base ~len ~missing:false
                   else
                     Dict.remap_list_rows ~dst:vs.dict ~src:sv.dict ~src_offsets:src_offs
                       ~src_codes:sv.codes ~rows ~dst_codes:vs.codes ~dpos:base ~len
@@ -1034,43 +952,6 @@ end
 
 (* ---- Gather ---- *)
 
-(* Typed loops (see [Builder.copy_i64]); [-1] gives 0. *)
-let gather_i64 (src : B.int64s) (rows : int array) =
-  let n = Array.length rows in
-  let dst = B.create B.int64 n in
-  for k = 0 to n - 1 do
-    let i = Array.unsafe_get rows k in
-    if i >= 0 then A.unsafe_set dst k (A.unsafe_get src i) else A.unsafe_set dst k 0L
-  done;
-  dst
-
-let gather_f64 (src : B.float64s) (rows : int array) =
-  let n = Array.length rows in
-  let dst = B.create B.float64 n in
-  for k = 0 to n - 1 do
-    let i = Array.unsafe_get rows k in
-    if i >= 0 then A.unsafe_set dst k (A.unsafe_get src i) else A.unsafe_set dst k 0.
-  done;
-  dst
-
-let gather_u8 (src : B.uint8s) (rows : int array) =
-  let n = Array.length rows in
-  let dst = B.create B.uint8 n in
-  for k = 0 to n - 1 do
-    let i = Array.unsafe_get rows k in
-    A.unsafe_set dst k (if i >= 0 then A.unsafe_get src i else 0)
-  done;
-  dst
-
-let gather_i32 (src : B.int32s) (rows : int array) =
-  let n = Array.length rows in
-  let dst = B.create B.int32 n in
-  for k = 0 to n - 1 do
-    let i = Array.unsafe_get rows k in
-    if i >= 0 then A.unsafe_set dst k (A.unsafe_get src i) else A.unsafe_set dst k 0l
-  done;
-  dst
-
 let rec gather_unchecked : type a. missing:bool -> a t -> int array -> a t =
  fun ~missing c rows ->
   let n = Array.length rows in
@@ -1079,123 +960,87 @@ let rec gather_unchecked : type a. missing:bool -> a t -> int array -> a t =
     | None when not missing -> None
     | None ->
         let v = B.create B.uint8 n in
-        for k = 0 to n - 1 do
-          A.unsafe_set v k (if Array.unsafe_get rows k < 0 then 0 else 1)
-        done;
-        Some v
+        if K.validity_from_rows ~rows ~dst:v ~dpos:0 ~len:n then Some v else None
     | Some v ->
-        let g = gather_u8 v rows in
-        let nulls = ref false in
-        for k = 0 to n - 1 do
-          if A.unsafe_get g k = 0 then nulls := true
-        done;
-        if !nulls then Some g else None
+        let g = B.create B.uint8 n in
+        if K.gather_validity ~src:v ~rows ~dst:g ~dpos:0 ~len:n ~missing then Some g else None
   in
   let data : a data =
     match c.data with
-    | Ints src -> Ints (gather_i64 src rows)
-    | Ints32 src -> Ints32 (gather_i32 src rows)
-    | Floats src -> Floats (gather_f64 src rows)
+    | Ints src ->
+        let dst = B.create B.int64 n in
+        K.gather_i64 ~src ~rows ~dst ~dpos:0 ~len:n ~missing;
+        Ints dst
+    | Ints32 src ->
+        let dst = B.create B.int32 n in
+        K.gather_i32 ~src ~rows ~dst ~dpos:0 ~len:n ~missing;
+        Ints32 dst
+    | Floats src ->
+        let dst = B.create B.float64 n in
+        K.gather_f64 ~src ~rows ~dst ~dpos:0 ~len:n ~missing;
+        Floats dst
     | Bools src ->
-        let g = gather_u8 src rows in
-        for k = 0 to n - 1 do
-          if A.unsafe_get g k <> 0 then A.unsafe_set g k 1
-        done;
-        Bools g
-    | Strings { codes; dict } -> Strings { codes = gather_i32 codes rows; dict }
+        let dst = B.create B.uint8 n in
+        K.gather_bool ~src ~rows ~dst ~dpos:0 ~len:n ~missing;
+        Bools dst
+    | Strings { codes; dict } ->
+        let dst = B.create B.int32 n in
+        K.gather_i32 ~src:codes ~rows ~dst ~dpos:0 ~len:n ~missing;
+        Strings { codes = dst; dict }
     | Lists { offsets; values } -> (
         let off = B.create B.int64 (n + 1) in
         A.unsafe_set off 0 0L;
-        let total = ref 0 in
-        for k = 0 to n - 1 do
-          let i = Array.unsafe_get rows k in
-          if i >= 0 then
-            total :=
-              !total
-              + Int64.to_int (A.unsafe_get offsets (i + 1))
-              - Int64.to_int (A.unsafe_get offsets i);
-          A.unsafe_set off (k + 1) (Int64.of_int !total)
-        done;
-        let tot = !total in
+        let tot =
+          K.gather_list_offsets ~src_offs:offsets ~rows ~dst_offs:off ~dpos:0 ~len:n ~missing
+        in
         match (values.validity, values.data) with
         | None, Ints src ->
-            let dst = B.create B.int64 tot and pos = ref 0 in
-            for k = 0 to n - 1 do
-              let i = Array.unsafe_get rows k in
-              if i >= 0 then begin
-                let lo = Int64.to_int (A.unsafe_get offsets i) in
-                let hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
-                let m = hi - lo in
-                if m > 0 then begin
-                  Builder.copy_i64 src lo dst !pos m;
-                  pos := !pos + m
-                end
-              end
-            done;
-            Lists { offsets = off; values = { values with length = tot; data = Ints dst; validity = None } }
+            let dst = B.create B.int64 tot in
+            if tot > 0 then
+              K.gather_list_i64 ~src_offs:offsets ~src_vals:src ~rows ~dst ~dpos:0 ~len:n
+                ~missing;
+            Lists
+              { offsets = off; values = { values with length = tot; data = Ints dst; validity = None } }
         | None, Ints32 src ->
-            let dst = B.create B.int32 tot and pos = ref 0 in
-            for k = 0 to n - 1 do
-              let i = Array.unsafe_get rows k in
-              if i >= 0 then begin
-                let lo = Int64.to_int (A.unsafe_get offsets i) in
-                let hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
-                let m = hi - lo in
-                if m > 0 then begin
-                  Builder.copy_i32 src lo dst !pos m;
-                  pos := !pos + m
-                end
-              end
-            done;
-            Lists { offsets = off; values = { values with length = tot; data = Ints32 dst; validity = None } }
-        | None, Floats src ->
-            let dst = B.create B.float64 tot and pos = ref 0 in
-            for k = 0 to n - 1 do
-              let i = Array.unsafe_get rows k in
-              if i >= 0 then begin
-                let lo = Int64.to_int (A.unsafe_get offsets i) in
-                let hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
-                let m = hi - lo in
-                if m > 0 then begin
-                  Builder.copy_f64 src lo dst !pos m;
-                  pos := !pos + m
-                end
-              end
-            done;
-            Lists { offsets = off; values = { values with length = tot; data = Floats dst; validity = None } }
-        | None, Bools src ->
-            let dst = B.create B.uint8 tot and pos = ref 0 in
-            for k = 0 to n - 1 do
-              let i = Array.unsafe_get rows k in
-              if i >= 0 then begin
-                let lo = Int64.to_int (A.unsafe_get offsets i) in
-                let hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
-                let p = !pos in
-                for e = 0 to hi - lo - 1 do
-                  A.unsafe_set dst (p + e) (if A.unsafe_get src (lo + e) <> 0 then 1 else 0)
-                done;
-                pos := p + (hi - lo)
-              end
-            done;
-            Lists { offsets = off; values = { values with length = tot; data = Bools dst; validity = None } }
-        | None, Strings { codes; dict } ->
-            let dst = B.create B.int32 tot and pos = ref 0 in
-            for k = 0 to n - 1 do
-              let i = Array.unsafe_get rows k in
-              if i >= 0 then begin
-                let lo = Int64.to_int (A.unsafe_get offsets i) in
-                let hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
-                let m = hi - lo in
-                if m > 0 then begin
-                  Builder.copy_i32 codes lo dst !pos m;
-                  pos := !pos + m
-                end
-              end
-            done;
+            let dst = B.create B.int32 tot in
+            if tot > 0 then
+              K.gather_list_i32 ~src_offs:offsets ~src_vals:src ~rows ~dst ~dpos:0 ~len:n
+                ~missing;
             Lists
               {
                 offsets = off;
-                values = { values with length = tot; data = Strings { codes = dst; dict }; validity = None };
+                values = { values with length = tot; data = Ints32 dst; validity = None };
+              }
+        | None, Floats src ->
+            let dst = B.create B.float64 tot in
+            if tot > 0 then
+              K.gather_list_f64 ~src_offs:offsets ~src_vals:src ~rows ~dst ~dpos:0 ~len:n
+                ~missing;
+            Lists
+              {
+                offsets = off;
+                values = { values with length = tot; data = Floats dst; validity = None };
+              }
+        | None, Bools src ->
+            let dst = B.create B.uint8 tot in
+            if tot > 0 then
+              K.gather_list_bool ~src_offs:offsets ~src_vals:src ~rows ~dst ~dpos:0 ~len:n
+                ~missing;
+            Lists
+              {
+                offsets = off;
+                values = { values with length = tot; data = Bools dst; validity = None };
+              }
+        | None, Strings { codes; dict } ->
+            let dst = B.create B.int32 tot in
+            if tot > 0 then
+              K.gather_list_i32 ~src_offs:offsets ~src_vals:codes ~rows ~dst ~dpos:0 ~len:n
+                ~missing;
+            Lists
+              {
+                offsets = off;
+                values =
+                  { values with length = tot; data = Strings { codes = dst; dict }; validity = None };
               }
         | _ ->
             let elements = Array.make tot 0 in
@@ -1203,8 +1048,10 @@ let rec gather_unchecked : type a. missing:bool -> a t -> int array -> a t =
             for k = 0 to n - 1 do
               let i = Array.unsafe_get rows k in
               if i >= 0 then
-                for e = Int64.to_int (A.unsafe_get offsets i)
-                    to Int64.to_int (A.unsafe_get offsets (i + 1)) - 1 do
+                for
+                  e = Int64.to_int (A.unsafe_get offsets i)
+                  to Int64.to_int (A.unsafe_get offsets (i + 1)) - 1
+                do
                   Array.unsafe_set elements !p e;
                   incr p
                 done
@@ -1213,17 +1060,19 @@ let rec gather_unchecked : type a. missing:bool -> a t -> int array -> a t =
   in
   { c with length = n; data; validity }
 
-let gather (type a) (c : a t) (rows : int array) : a t =
+let validate_gather_rows ~length (rows : int array) =
   let n = Array.length rows in
   let missing = ref false in
   for k = 0 to n - 1 do
     let i = Array.unsafe_get rows k in
-    if i < -1 || i >= c.length then invalid_arg "Column.gather: index out of bounds";
+    if i < -1 || i >= length then invalid_arg "Column.gather: index out of bounds";
     if i < 0 then missing := true
   done;
-  gather_unchecked ~missing:!missing c rows
+  !missing
 
-type int_buf = B32 of B.int32s | B64 of B.int64s
+let gather (type a) (c : a t) (rows : int array) : a t =
+  let missing = validate_gather_rows ~length:c.length rows in
+  gather_unchecked ~missing c rows
 
 let dedup_dicts (dicts : Dict.t array) =
   let n = Array.length dicts in
@@ -1253,147 +1102,9 @@ let dedup_dicts (dicts : Dict.t array) =
   done;
   (Array.of_list (List.rev !uniq), idx)
 
-(* Typed multi-chunk gatherers: monomorphic in the Bigarray element kind so ocamlopt
-   inlines element loads/stores instead of calling caml_ba_get_1 / caml_ba_set_1. *)
-let gather_chunks_i64 (src : B.int64s array) n nulls (ids : int array) (offsets : int array) =
-  let dst = B.create B.int64 n in
-  if not nulls then
-    for k = 0 to n - 1 do
-      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
-      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
-    done
-  else
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if c >= 0 then
-        A.unsafe_set dst k
-          (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
-      else A.unsafe_set dst k 0L
-    done;
-  dst
-
-let gather_chunks_int_mixed (src : int_buf array) n nulls (ids : int array) (offsets : int array) =
-  let dst = B.create B.int64 n in
-  if not nulls then
-    for k = 0 to n - 1 do
-      let o = Array.unsafe_get offsets k in
-      let v =
-        match Array.unsafe_get src (Array.unsafe_get ids k) with
-        | B64 b -> A.unsafe_get b o
-        | B32 b -> Int64.of_int32 (A.unsafe_get b o)
-      in
-      A.unsafe_set dst k v
-    done
-  else
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if c >= 0 then begin
-        let o = Array.unsafe_get offsets k in
-        let v =
-          match Array.unsafe_get src c with
-          | B64 b -> A.unsafe_get b o
-          | B32 b -> Int64.of_int32 (A.unsafe_get b o)
-        in
-        A.unsafe_set dst k v
-      end
-      else A.unsafe_set dst k 0L
-    done;
-  dst
-
-let gather_chunks_f64 (src : B.float64s array) n nulls (ids : int array) (offsets : int array) =
-  let dst = B.create B.float64 n in
-  if not nulls then
-    for k = 0 to n - 1 do
-      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
-      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
-    done
-  else
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if c >= 0 then
-        A.unsafe_set dst k
-          (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
-      else A.unsafe_set dst k 0.
-    done;
-  dst
-
-let gather_chunks_i32 (src : B.int32s array) n nulls (ids : int array) (offsets : int array) =
-  let dst = B.create B.int32 n in
-  if not nulls then
-    for k = 0 to n - 1 do
-      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
-      A.unsafe_set dst k (A.unsafe_get s (Array.unsafe_get offsets k))
-    done
-  else
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if c >= 0 then
-        A.unsafe_set dst k
-          (A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k))
-      else A.unsafe_set dst k 0l
-    done;
-  dst
-
-let gather_chunks_bool (src : B.uint8s array) n nulls (ids : int array) (offsets : int array) =
-  let dst = B.create B.uint8 n in
-  if not nulls then
-    for k = 0 to n - 1 do
-      let s = Array.unsafe_get src (Array.unsafe_get ids k) in
-      A.unsafe_set dst k
-        (if A.unsafe_get s (Array.unsafe_get offsets k) <> 0 then 1 else 0)
-    done
-  else
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if c >= 0 then
-        A.unsafe_set dst k
-          (if A.unsafe_get (Array.unsafe_get src c) (Array.unsafe_get offsets k) <> 0 then 1
-           else 0)
-      else A.unsafe_set dst k 0
-    done;
-  dst
-
-let build_list_offsets (chunk_offs : B.int64s array) (validities : B.uint8s option array)
-    no_validity n nulls (ids : int array) (offsets : int array) =
-  let off = B.create B.int64 (n + 1) in
-  A.unsafe_set off 0 0L;
-  let total = ref 0 in
-  if no_validity && not nulls then
-    for k = 0 to n - 1 do
-      let co = Array.unsafe_get chunk_offs (Array.unsafe_get ids k) in
-      let row = Array.unsafe_get offsets k in
-      total :=
-        !total
-        + Int64.to_int (A.unsafe_get co (row + 1))
-        - Int64.to_int (A.unsafe_get co row);
-      A.unsafe_set off (k + 1) (Int64.of_int !total)
-    done
-  else
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if (not nulls) || c >= 0 then begin
-        let row = Array.unsafe_get offsets k in
-        let is_valid =
-          if no_validity then true
-          else
-            match Array.unsafe_get validities c with
-            | None -> true
-            | Some v -> A.unsafe_get v row <> 0
-        in
-        if is_valid then begin
-          let co = Array.unsafe_get chunk_offs c in
-          total :=
-            !total
-            + Int64.to_int (A.unsafe_get co (row + 1))
-            - Int64.to_int (A.unsafe_get co row)
-        end
-      end;
-      A.unsafe_set off (k + 1) (Int64.of_int !total)
-    done;
-  (off, !total)
-
-(* Rows [offsets.(k)] of [chunks.(ids.(k))]: typed loops when every chunk has the same
-   representation (and dictionary), a builder otherwise. *)
+(* Rows [offsets.(k)] of [chunks.(ids.(k))]: pre-extracted chunk pointer tables + Rust
+   [@@noalloc] gather kernels when every chunk has a uniform representation (and dictionary),
+   a builder otherwise. *)
 (* What depends only on the chunks is computed once: the returned function is called per
    batch (a lookup join over thousands of chunks). *)
 let chunk_gatherer_unchecked (type a) (chunks : a t array) :
@@ -1401,33 +1112,16 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
   let nchunks = Array.length chunks in
   let validities = Array.map (fun c -> c.validity) chunks in
   let no_validity = Array.for_all Option.is_none validities in
+  let val_ptrs = CP.of_u8_opt validities in
   let validity n nulls ids offsets =
     if (not nulls) && no_validity then None
     else
       let v = B.create B.uint8 n in
-      let has_null = ref false in
-      if no_validity then
-        for k = 0 to n - 1 do
-          if Array.unsafe_get ids k < 0 then begin
-            has_null := true;
-            A.unsafe_set v k 0
-          end
-          else A.unsafe_set v k 1
-        done
-      else
-        for k = 0 to n - 1 do
-          let c = Array.unsafe_get ids k in
-          let ok =
-            if c < 0 then 0
-            else
-              match Array.unsafe_get validities c with
-              | None -> 1
-              | Some cv -> A.unsafe_get cv (Array.unsafe_get offsets k)
-          in
-          if ok = 0 then has_null := true;
-          A.unsafe_set v k ok
-        done;
-      if !has_null then Some v else None
+      let has_null =
+        if no_validity then K.validity_from_rows ~rows:ids ~dst:v ~dpos:0 ~len:n
+        else K.gather_chunks_validity ~chunks:val_ptrs ~ids ~offsets ~dst:v ~len:n ~nulls
+      in
+      if has_null then Some v else None
   in
   if nchunks = 1 then fun ~nulls ids offsets ->
     gather_unchecked ~missing:nulls chunks.(0)
@@ -1439,47 +1133,73 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
     let same_dict =
       match chunks.(0).data with
       | Strings { dict; _ } ->
-          Array.for_all (fun (c : string t) -> match c.data with Strings s -> s.dict == dict) chunks
+          Array.for_all
+            (fun (c : string t) -> match c.data with Strings s -> s.dict == dict)
+            chunks
       | _ -> false
     in
     let gather_int_chunks (chunks : int t array) =
       let all32 =
-        Array.for_all (fun (c : int t) -> match c.data with Ints32 _ -> true | Ints _ -> false) chunks
+        Array.for_all
+          (fun (c : int t) -> match c.data with Ints32 _ -> true | Ints _ -> false)
+          chunks
       in
       if all32 then
-        let src = Array.map (fun (c : int t) -> match c.data with Ints32 x -> x | Ints _ -> assert false) chunks in
+        let ptrs =
+          CP.of_i32
+            (Array.map
+               (fun (c : int t) -> match c.data with Ints32 x -> x | Ints _ -> assert false)
+               chunks)
+        in
         fun ~nulls ids offsets ->
           let n = Array.length ids in
+          let dst = B.create B.int32 n in
+          K.gather_chunks_i32 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
             (chunks.(0)) with
             length = n;
-            data = Ints32 (gather_chunks_i32 src n nulls ids offsets);
+            data = Ints32 dst;
             validity = validity n nulls ids offsets;
           }
       else
         let all64 =
-          Array.for_all (fun (c : int t) -> match c.data with Ints _ -> true | Ints32 _ -> false) chunks
+          Array.for_all
+            (fun (c : int t) -> match c.data with Ints _ -> true | Ints32 _ -> false)
+            chunks
         in
         if all64 then
-          let src = Array.map (fun (c : int t) -> match c.data with Ints x -> x | Ints32 _ -> assert false) chunks in
-          fun ~nulls ids offsets ->
-            let n = Array.length ids in
-            {
-              (chunks.(0)) with
-              length = n;
-              data = Ints (gather_chunks_i64 src n nulls ids offsets);
-              validity = validity n nulls ids offsets;
-            }
-        else
-          let src =
-            Array.map (fun (c : int t) -> match c.data with Ints x -> B64 x | Ints32 x -> B32 x) chunks
+          let ptrs =
+            CP.of_i64
+              (Array.map
+                 (fun (c : int t) -> match c.data with Ints x -> x | Ints32 _ -> assert false)
+                 chunks)
           in
           fun ~nulls ids offsets ->
             let n = Array.length ids in
+            let dst = B.create B.int64 n in
+            K.gather_chunks_i64 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
             {
               (chunks.(0)) with
               length = n;
-              data = Ints (gather_chunks_int_mixed src n nulls ids offsets);
+              data = Ints dst;
+              validity = validity n nulls ids offsets;
+            }
+        else
+          let ptrs =
+            CP.of_mixed_int
+              (Array.map
+                 (fun (c : int t) ->
+                   match c.data with Ints x -> CP.B64 x | Ints32 x -> CP.B32 x)
+                 chunks)
+          in
+          fun ~nulls ids offsets ->
+            let n = Array.length ids in
+            let dst = B.create B.int64 n in
+            K.gather_chunks_int_mixed ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
+            {
+              (chunks.(0)) with
+              length = n;
+              data = Ints dst;
               validity = validity n nulls ids offsets;
             }
     in
@@ -1488,10 +1208,19 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
       let chunk_offs =
         Array.map (fun (c : e list t) -> match c.data with Lists l -> l.offsets) chunks
       in
+      let off_ptrs = CP.of_i64 chunk_offs in
       let chunk_vals =
         Array.map (fun (c : e list t) -> match c.data with Lists l -> l.values) chunks
       in
       let no_val_nulls = Array.for_all (fun v -> Option.is_none v.validity) chunk_vals in
+      let build_offsets n nulls ids offsets =
+        let off = B.create B.int64 (n + 1) in
+        let tot =
+          K.build_list_offsets_chunks ~chunk_offs:off_ptrs ~validities:val_ptrs ~no_validity ~ids
+            ~offsets ~dst_offs:off ~len:n ~nulls
+        in
+        (off, tot)
+      in
       let fallback () =
         let d = dict chunks.(0) in
         let shared =
@@ -1531,52 +1260,18 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
           in
           if all32 then
             let val_bufs =
-              Array.map
-                (fun (v : int t) -> match v.data with Ints32 b -> b | Ints _ -> assert false)
-                chunk_vals
+              CP.of_i32
+                (Array.map
+                   (fun (v : int t) -> match v.data with Ints32 b -> b | Ints _ -> assert false)
+                   chunk_vals)
             in
             fun ~nulls ids offsets ->
               let n = Array.length ids in
-              let off, tot =
-                build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-              in
-              let dst = B.create B.int32 tot and pos = ref 0 in
-              if no_validity && not nulls then
-                for k = 0 to n - 1 do
-                  let c = Array.unsafe_get ids k and row = Array.unsafe_get offsets k in
-                  let co = Array.unsafe_get chunk_offs c in
-                  let lo = Int64.to_int (A.unsafe_get co row) in
-                  let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                  let m = hi - lo in
-                  if m > 0 then begin
-                    Builder.copy_i32 (Array.unsafe_get val_bufs c) lo dst !pos m;
-                    pos := !pos + m
-                  end
-                done
-              else
-                for k = 0 to n - 1 do
-                  let c = Array.unsafe_get ids k in
-                  if (not nulls) || c >= 0 then begin
-                    let row = Array.unsafe_get offsets k in
-                    let is_valid =
-                      if no_validity then true
-                      else
-                        match Array.unsafe_get validities c with
-                        | None -> true
-                        | Some v -> A.unsafe_get v row <> 0
-                    in
-                    if is_valid then begin
-                      let co = Array.unsafe_get chunk_offs c in
-                      let lo = Int64.to_int (A.unsafe_get co row) in
-                      let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                      let m = hi - lo in
-                      if m > 0 then begin
-                        Builder.copy_i32 (Array.unsafe_get val_bufs c) lo dst !pos m;
-                        pos := !pos + m
-                      end
-                    end
-                  end
-                done;
+              let off, tot = build_offsets n nulls ids offsets in
+              let dst = B.create B.int32 tot in
+              if tot > 0 then
+                K.gather_list_chunks_i32 ~chunk_offs:off_ptrs ~chunk_vals:val_bufs
+                  ~validities:val_ptrs ~no_validity ~ids ~offsets ~dst ~len:n ~nulls;
               {
                 (chunks.(0)) with
                 length = n;
@@ -1590,52 +1285,18 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               }
           else if all64 then
             let val_bufs =
-              Array.map
-                (fun (v : int t) -> match v.data with Ints b -> b | Ints32 _ -> assert false)
-                chunk_vals
+              CP.of_i64
+                (Array.map
+                   (fun (v : int t) -> match v.data with Ints b -> b | Ints32 _ -> assert false)
+                   chunk_vals)
             in
             fun ~nulls ids offsets ->
               let n = Array.length ids in
-              let off, tot =
-                build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-              in
-              let dst = B.create B.int64 tot and pos = ref 0 in
-              if no_validity && not nulls then
-                for k = 0 to n - 1 do
-                  let c = Array.unsafe_get ids k and row = Array.unsafe_get offsets k in
-                  let co = Array.unsafe_get chunk_offs c in
-                  let lo = Int64.to_int (A.unsafe_get co row) in
-                  let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                  let m = hi - lo in
-                  if m > 0 then begin
-                    Builder.copy_i64 (Array.unsafe_get val_bufs c) lo dst !pos m;
-                    pos := !pos + m
-                  end
-                done
-              else
-                for k = 0 to n - 1 do
-                  let c = Array.unsafe_get ids k in
-                  if (not nulls) || c >= 0 then begin
-                    let row = Array.unsafe_get offsets k in
-                    let is_valid =
-                      if no_validity then true
-                      else
-                        match Array.unsafe_get validities c with
-                        | None -> true
-                        | Some v -> A.unsafe_get v row <> 0
-                    in
-                    if is_valid then begin
-                      let co = Array.unsafe_get chunk_offs c in
-                      let lo = Int64.to_int (A.unsafe_get co row) in
-                      let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                      let m = hi - lo in
-                      if m > 0 then begin
-                        Builder.copy_i64 (Array.unsafe_get val_bufs c) lo dst !pos m;
-                        pos := !pos + m
-                      end
-                    end
-                  end
-                done;
+              let off, tot = build_offsets n nulls ids offsets in
+              let dst = B.create B.int64 tot in
+              if tot > 0 then
+                K.gather_list_chunks_i64 ~chunk_offs:off_ptrs ~chunk_vals:val_bufs
+                  ~validities:val_ptrs ~no_validity ~ids ~offsets ~dst ~len:n ~nulls;
               {
                 (chunks.(0)) with
                 length = n;
@@ -1649,45 +1310,19 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               }
           else
             let val_bufs =
-              Array.map
-                (fun (v : int t) -> match v.data with Ints32 b -> B32 b | Ints b -> B64 b)
-                chunk_vals
+              CP.of_mixed_int
+                (Array.map
+                   (fun (v : int t) ->
+                     match v.data with Ints32 b -> CP.B32 b | Ints b -> CP.B64 b)
+                   chunk_vals)
             in
             fun ~nulls ids offsets ->
               let n = Array.length ids in
-              let off, tot =
-                build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-              in
-              let dst = B.create B.int64 tot and pos = ref 0 in
-              for k = 0 to n - 1 do
-                let c = Array.unsafe_get ids k in
-                if (not nulls) || c >= 0 then begin
-                  let row = Array.unsafe_get offsets k in
-                  let is_valid =
-                    if no_validity then true
-                    else
-                      match Array.unsafe_get validities c with
-                      | None -> true
-                      | Some v -> A.unsafe_get v row <> 0
-                  in
-                  if is_valid then begin
-                    let co = Array.unsafe_get chunk_offs c in
-                    let lo = Int64.to_int (A.unsafe_get co row) in
-                    let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                    let m = hi - lo in
-                    if m > 0 then begin
-                      (match Array.unsafe_get val_bufs c with
-                      | B64 b -> Builder.copy_i64 b lo dst !pos m
-                      | B32 b ->
-                          let p = !pos in
-                          for e = 0 to m - 1 do
-                            A.unsafe_set dst (p + e) (Int64.of_int32 (A.unsafe_get b (lo + e)))
-                          done);
-                      pos := !pos + m
-                    end
-                  end
-                end
-              done;
+              let off, tot = build_offsets n nulls ids offsets in
+              let dst = B.create B.int64 tot in
+              if tot > 0 then
+                K.gather_list_chunks_int_mixed ~chunk_offs:off_ptrs ~chunk_vals:val_bufs
+                  ~validities:val_ptrs ~no_validity ~ids ~offsets ~dst ~len:n ~nulls;
               {
                 (chunks.(0)) with
                 length = n;
@@ -1705,37 +1340,16 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
         | Ints32 _ -> gather_list_ints chunks chunk_vals
         | Floats _ ->
             let val_bufs =
-              Array.map (fun (v : float t) -> match v.data with Floats b -> b) chunk_vals
+              CP.of_f64
+                (Array.map (fun (v : float t) -> match v.data with Floats b -> b) chunk_vals)
             in
             fun ~nulls ids offsets ->
               let n = Array.length ids in
-              let off, tot =
-                build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-              in
-              let dst = B.create B.float64 tot and pos = ref 0 in
-              for k = 0 to n - 1 do
-                let c = Array.unsafe_get ids k in
-                if (not nulls) || c >= 0 then begin
-                  let row = Array.unsafe_get offsets k in
-                  let is_valid =
-                    if no_validity then true
-                    else
-                      match Array.unsafe_get validities c with
-                      | None -> true
-                      | Some v -> A.unsafe_get v row <> 0
-                  in
-                  if is_valid then begin
-                    let co = Array.unsafe_get chunk_offs c in
-                    let lo = Int64.to_int (A.unsafe_get co row) in
-                    let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                    let m = hi - lo in
-                    if m > 0 then begin
-                      Builder.copy_f64 (Array.unsafe_get val_bufs c) lo dst !pos m;
-                      pos := !pos + m
-                    end
-                  end
-                end
-              done;
+              let off, tot = build_offsets n nulls ids offsets in
+              let dst = B.create B.float64 tot in
+              if tot > 0 then
+                K.gather_list_chunks_f64 ~chunk_offs:off_ptrs ~chunk_vals:val_bufs
+                  ~validities:val_ptrs ~no_validity ~ids ~offsets ~dst ~len:n ~nulls;
               {
                 (chunks.(0)) with
                 length = n;
@@ -1749,40 +1363,16 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               }
         | Bools _ ->
             let val_bufs =
-              Array.map (fun (v : bool t) -> match v.data with Bools b -> b) chunk_vals
+              CP.of_u8
+                (Array.map (fun (v : bool t) -> match v.data with Bools b -> b) chunk_vals)
             in
             fun ~nulls ids offsets ->
               let n = Array.length ids in
-              let off, tot =
-                build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-              in
-              let dst = B.create B.uint8 tot and pos = ref 0 in
-              for k = 0 to n - 1 do
-                let c = Array.unsafe_get ids k in
-                if (not nulls) || c >= 0 then begin
-                  let row = Array.unsafe_get offsets k in
-                  let is_valid =
-                    if no_validity then true
-                    else
-                      match Array.unsafe_get validities c with
-                      | None -> true
-                      | Some v -> A.unsafe_get v row <> 0
-                  in
-                  if is_valid then begin
-                    let co = Array.unsafe_get chunk_offs c in
-                    let lo = Int64.to_int (A.unsafe_get co row) in
-                    let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                    let m = hi - lo in
-                    if m > 0 then begin
-                      let b = Array.unsafe_get val_bufs c and p = !pos in
-                      for e = 0 to m - 1 do
-                        A.unsafe_set dst (p + e) (if A.unsafe_get b (lo + e) <> 0 then 1 else 0)
-                      done;
-                      pos := p + m
-                    end
-                  end
-                end
-              done;
+              let off, tot = build_offsets n nulls ids offsets in
+              let dst = B.create B.uint8 tot in
+              if tot > 0 then
+                K.gather_list_chunks_bool ~chunk_offs:off_ptrs ~chunk_vals:val_bufs
+                  ~validities:val_ptrs ~no_validity ~ids ~offsets ~dst ~len:n ~nulls;
               {
                 (chunks.(0)) with
                 length = n;
@@ -1804,48 +1394,14 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               Array.map (fun (v : string t) -> match v.data with Strings s -> s.codes) chunk_vals
             in
             if val_same_dict then
+              let code_ptrs = CP.of_i32 chunk_codes in
               fun ~nulls ids offsets ->
                 let n = Array.length ids in
-                let off, tot =
-                  build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-                in
-                let dst = B.create B.int32 tot and pos = ref 0 in
-                if no_validity && not nulls then
-                  for k = 0 to n - 1 do
-                    let c = Array.unsafe_get ids k and row = Array.unsafe_get offsets k in
-                    let co = Array.unsafe_get chunk_offs c in
-                    let lo = Int64.to_int (A.unsafe_get co row) in
-                    let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                    let m = hi - lo in
-                    if m > 0 then begin
-                      Builder.copy_i32 (Array.unsafe_get chunk_codes c) lo dst !pos m;
-                      pos := !pos + m
-                    end
-                  done
-                else
-                  for k = 0 to n - 1 do
-                    let c = Array.unsafe_get ids k in
-                    if (not nulls) || c >= 0 then begin
-                      let row = Array.unsafe_get offsets k in
-                      let is_valid =
-                        if no_validity then true
-                        else
-                          match Array.unsafe_get validities c with
-                          | None -> true
-                          | Some v -> A.unsafe_get v row <> 0
-                      in
-                      if is_valid then begin
-                        let co = Array.unsafe_get chunk_offs c in
-                        let lo = Int64.to_int (A.unsafe_get co row) in
-                        let hi = Int64.to_int (A.unsafe_get co (row + 1)) in
-                        let m = hi - lo in
-                        if m > 0 then begin
-                          Builder.copy_i32 (Array.unsafe_get chunk_codes c) lo dst !pos m;
-                          pos := !pos + m
-                        end
-                      end
-                    end
-                  done;
+                let off, tot = build_offsets n nulls ids offsets in
+                let dst = B.create B.int32 tot in
+                if tot > 0 then
+                  K.gather_list_chunks_i32 ~chunk_offs:off_ptrs ~chunk_vals:code_ptrs
+                    ~validities:val_ptrs ~no_validity ~ids ~offsets ~dst ~len:n ~nulls;
                 {
                   (chunks.(0)) with
                   length = n;
@@ -1853,7 +1409,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                     Lists
                       {
                         offsets = off;
-                        values = { v0 with length = tot; data = Strings { codes = dst; dict }; validity = None };
+                        values =
+                          { v0 with length = tot; data = Strings { codes = dst; dict }; validity = None };
                       };
                   validity = validity n nulls ids offsets;
                 }
@@ -1864,9 +1421,7 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               let uniq_dicts, dict_idx = dedup_dicts dicts in
               fun ~nulls ids offsets ->
                 let n = Array.length ids in
-                let off, tot =
-                  build_list_offsets chunk_offs validities no_validity n nulls ids offsets
-                in
+                let off, tot = build_offsets n nulls ids offsets in
                 let dst_dict = Dict.create () in
                 let dst = B.create B.int32 tot in
                 Dict.remap_list_chunks ~dst:dst_dict ~uniq_dicts ~dict_idx ~chunk_offs ~chunk_codes
@@ -1879,7 +1434,12 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                       {
                         offsets = off;
                         values =
-                          { v0 with length = tot; data = Strings { codes = dst; dict = dst_dict }; validity = None };
+                          {
+                            v0 with
+                            length = tot;
+                            data = Strings { codes = dst; dict = dst_dict };
+                            validity = None;
+                          };
                       };
                   validity = validity n nulls ids offsets;
                 }
@@ -1889,33 +1449,46 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
     | Ints _ -> gather_int_chunks chunks
     | Ints32 _ -> gather_int_chunks chunks
     | Floats _ ->
-        let src = Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks in
+        let ptrs =
+          CP.of_f64 (Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks)
+        in
         fun ~nulls ids offsets ->
           let n = Array.length ids in
+          let dst = B.create B.float64 n in
+          K.gather_chunks_f64 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
             (chunks.(0)) with
             length = n;
-            data = Floats (gather_chunks_f64 src n nulls ids offsets);
+            data = Floats dst;
             validity = validity n nulls ids offsets;
           }
     | Bools _ ->
-        let src = Array.map (fun (c : bool t) -> match c.data with Bools x -> x) chunks in
+        let ptrs =
+          CP.of_u8 (Array.map (fun (c : bool t) -> match c.data with Bools x -> x) chunks)
+        in
         fun ~nulls ids offsets ->
           let n = Array.length ids in
+          let dst = B.create B.uint8 n in
+          K.gather_chunks_bool ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
             (chunks.(0)) with
             length = n;
-            data = Bools (gather_chunks_bool src n nulls ids offsets);
+            data = Bools dst;
             validity = validity n nulls ids offsets;
           }
     | Strings { dict; _ } when same_dict ->
-        let src = Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks in
+        let ptrs =
+          CP.of_i32
+            (Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks)
+        in
         fun ~nulls ids offsets ->
           let n = Array.length ids in
+          let dst = B.create B.int32 n in
+          K.gather_chunks_i32 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
             (chunks.(0)) with
             length = n;
-            data = Strings { codes = gather_chunks_i32 src n nulls ids offsets; dict };
+            data = Strings { codes = dst; dict };
             validity = validity n nulls ids offsets;
           }
     | Strings _ ->

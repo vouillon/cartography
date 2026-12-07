@@ -62,7 +62,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
               Array.map
                 (fun j ->
                   let (Column.Any col) = b.columns.(j) in
-                  Column.Any (Column.gather col rows))
+                  Column.Any (Column.gather_unchecked ~missing:false col rows))
                 passthrough
           in
           let outs = Array.map (fun (Builder.Any bld) -> Column.Any (Builder.finish bld)) !builders in

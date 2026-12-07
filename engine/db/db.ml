@@ -319,7 +319,9 @@ let materialize ?row_group_size db name (q : Logical.t) =
       | None -> b.columns
       | Some _ ->
           let rows = Array.init (Batch.rows b) (Batch.row b) in
-          Array.map (fun (Column.Any c) -> Column.Any (Column.gather c rows)) b.columns
+          Array.map
+            (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing:false c rows))
+            b.columns
     in
     Writer.add_columns w cols
   in

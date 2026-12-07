@@ -82,6 +82,9 @@ let compact (b : Batch.t) =
       let rows = Array.init (Batch.rows b) (Batch.row b) in
       {
         Batch.length = Array.length rows;
-        columns = Array.map (fun (Column.Any c) -> Column.Any (Column.gather c rows)) b.columns;
+        columns =
+          Array.map
+            (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing:false c rows))
+            b.columns;
         selection = None;
       }

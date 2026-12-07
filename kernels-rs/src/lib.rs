@@ -1562,3 +1562,846 @@ pub unsafe extern "C" fn osmk_runs_of_i32(
         *lengths.add(k) = run_len;
     }
 }
+
+#[inline(always)]
+unsafe fn copy_small_u64(src: *const u64, dst: *mut u64, m: usize) {
+    if m <= 8 {
+        for i in 0..m {
+            unsafe { *dst.add(i) = *src.add(i) };
+        }
+    } else {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, m) };
+    }
+}
+
+#[inline(always)]
+unsafe fn copy_small_u32(src: *const u32, dst: *mut u32, m: usize) {
+    if m <= 16 {
+        for i in 0..m {
+            unsafe { *dst.add(i) = *src.add(i) };
+        }
+    } else {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, m) };
+    }
+}
+
+/// Single-chunk gather of 64-bit elements (int64 or float64) indexed by OCaml tagged `int array`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_u64(
+    src: *const u64,
+    tagged_rows: *const i64,
+    dst: *mut u64,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    if missing == 0 {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
+            unsafe { *dst.add(k) = *src.add(i) };
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) } else { 0 } };
+        }
+    }
+}
+
+/// Single-chunk gather of 32-bit elements (int32 or string codes) indexed by OCaml tagged `int array`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_u32(
+    src: *const u32,
+    tagged_rows: *const i64,
+    dst: *mut u32,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    if missing == 0 {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
+            unsafe { *dst.add(k) = *src.add(i) };
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) } else { 0 } };
+        }
+    }
+}
+
+/// Single-chunk gather of int32 widened to int64, indexed by OCaml tagged `int array`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_i32_to_i64(
+    src: *const i32,
+    tagged_rows: *const i64,
+    dst: *mut i64,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    if missing == 0 {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
+            unsafe { *dst.add(k) = *src.add(i) as i64 };
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) as i64 } else { 0 } };
+        }
+    }
+}
+
+/// Single-chunk gather of bool bytes (normalized to 0/1) indexed by OCaml tagged `int array`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_bool(
+    src: *const u8,
+    tagged_rows: *const i64,
+    dst: *mut u8,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    if missing == 0 {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
+            unsafe { *dst.add(k) = (*src.add(i) != 0) as u8 };
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            unsafe { *dst.add(k) = if i >= 0 { (*src.add(i as usize) != 0) as u8 } else { 0 } };
+        }
+    }
+}
+
+/// Single-chunk gather of validity bytes; returns 1 if any gathered byte is 0, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_validity(
+    src: *const u8,
+    tagged_rows: *const i64,
+    dst: *mut u8,
+    len: usize,
+    missing: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    let mut has_null = 0u8;
+    if missing == 0 {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
+            let ok = unsafe { *src.add(i) };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            let ok = if i >= 0 { unsafe { *src.add(i as usize) } } else { 0 };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+        }
+    }
+    has_null as usize
+}
+
+/// Writes `dst[k] = (rows[k] >= 0) as u8` and returns 1 if any entry is < 0, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_validity_from_rows(
+    tagged_rows: *const i64,
+    dst: *mut u8,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    let mut has_null = 0u8;
+    for (k, &tr) in rows.iter().enumerate() {
+        let ok = (tr >= 0) as u8;
+        unsafe { *dst.add(k) = ok };
+        has_null |= ok ^ 1;
+    }
+    has_null as usize
+}
+
+/// Builds gathered list offsets in `dst_offs[1..=len]` starting from `dst_offs[0]`, returning final total.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_offsets(
+    src_offs: *const i64,
+    tagged_rows: *const i64,
+    dst_offs: *mut i64,
+    len: usize,
+    missing: usize,
+) -> i64 {
+    let mut acc = unsafe { *dst_offs };
+    if len == 0 {
+        return acc;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    if missing == 0 {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
+            let lo = unsafe { *src_offs.add(i) };
+            let hi = unsafe { *src_offs.add(i + 1) };
+            acc += hi - lo;
+            unsafe { *dst_offs.add(k + 1) = acc };
+        }
+    } else {
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
+            if i >= 0 {
+                let iu = i as usize;
+                let lo = unsafe { *src_offs.add(iu) };
+                let hi = unsafe { *src_offs.add(iu + 1) };
+                acc += hi - lo;
+            }
+            unsafe { *dst_offs.add(k + 1) = acc };
+        }
+    }
+    acc
+}
+
+/// Single-chunk fused list-element gather (64-bit elements).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_u64(
+    src_offs: *const i64,
+    src_vals: *const u64,
+    tagged_rows: *const i64,
+    dst: *mut u64,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    let mut pos = 0usize;
+    if missing == 0 {
+        for &tr in rows {
+            let i = (tr >> 1) as usize;
+            let lo = unsafe { *src_offs.add(i) } as usize;
+            let hi = unsafe { *src_offs.add(i + 1) } as usize;
+            let m = hi - lo;
+            if m > 0 {
+                unsafe { copy_small_u64(src_vals.add(lo), dst.add(pos), m) };
+                pos += m;
+            }
+        }
+    } else {
+        for &tr in rows {
+            let i = tr >> 1;
+            if i >= 0 {
+                let iu = i as usize;
+                let lo = unsafe { *src_offs.add(iu) } as usize;
+                let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+                let m = hi - lo;
+                if m > 0 {
+                    unsafe { copy_small_u64(src_vals.add(lo), dst.add(pos), m) };
+                    pos += m;
+                }
+            }
+        }
+    }
+}
+
+/// Single-chunk fused list-element gather (32-bit elements).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_u32(
+    src_offs: *const i64,
+    src_vals: *const u32,
+    tagged_rows: *const i64,
+    dst: *mut u32,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    let mut pos = 0usize;
+    if missing == 0 {
+        for &tr in rows {
+            let i = (tr >> 1) as usize;
+            let lo = unsafe { *src_offs.add(i) } as usize;
+            let hi = unsafe { *src_offs.add(i + 1) } as usize;
+            let m = hi - lo;
+            if m > 0 {
+                unsafe { copy_small_u32(src_vals.add(lo), dst.add(pos), m) };
+                pos += m;
+            }
+        }
+    } else {
+        for &tr in rows {
+            let i = tr >> 1;
+            if i >= 0 {
+                let iu = i as usize;
+                let lo = unsafe { *src_offs.add(iu) } as usize;
+                let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+                let m = hi - lo;
+                if m > 0 {
+                    unsafe { copy_small_u32(src_vals.add(lo), dst.add(pos), m) };
+                    pos += m;
+                }
+            }
+        }
+    }
+}
+
+/// Single-chunk fused list-element gather (int32 widened to int64).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_i32_to_i64(
+    src_offs: *const i64,
+    src_vals: *const i32,
+    tagged_rows: *const i64,
+    dst: *mut i64,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    let mut pos = 0usize;
+    for &tr in rows {
+        let i = tr >> 1;
+        if missing == 0 || i >= 0 {
+            let iu = i as usize;
+            let lo = unsafe { *src_offs.add(iu) } as usize;
+            let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+            for e in lo..hi {
+                unsafe { *dst.add(pos) = *src_vals.add(e) as i64 };
+                pos += 1;
+            }
+        }
+    }
+}
+
+/// Single-chunk fused list-element gather (bool bytes normalized to 0/1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_bool(
+    src_offs: *const i64,
+    src_vals: *const u8,
+    tagged_rows: *const i64,
+    dst: *mut u8,
+    len: usize,
+    missing: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
+    let mut pos = 0usize;
+    for &tr in rows {
+        let i = tr >> 1;
+        if missing == 0 || i >= 0 {
+            let iu = i as usize;
+            let lo = unsafe { *src_offs.add(iu) } as usize;
+            let hi = unsafe { *src_offs.add(iu + 1) } as usize;
+            for e in lo..hi {
+                unsafe { *dst.add(pos) = (*src_vals.add(e) != 0) as u8 };
+                pos += 1;
+            }
+        }
+    }
+}
+
+/// Multi-chunk gather of 64-bit elements (int64 or float64).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_chunks_u64(
+    ptrs: *const usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u64,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    if nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let o = (offs[k] >> 1) as usize;
+            let p = unsafe { *ptrs.add(c) } as *const u64;
+            unsafe { *dst.add(k) = *p.add(o) };
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if c >= 0 {
+                let o = (offs[k] >> 1) as usize;
+                let p = unsafe { *ptrs.add(c as usize) } as *const u64;
+                unsafe { *dst.add(k) = *p.add(o) };
+            } else {
+                unsafe { *dst.add(k) = 0 };
+            }
+        }
+    }
+}
+
+/// Multi-chunk gather of 32-bit elements (int32 or string codes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_chunks_u32(
+    ptrs: *const usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u32,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    if nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let o = (offs[k] >> 1) as usize;
+            let p = unsafe { *ptrs.add(c) } as *const u32;
+            unsafe { *dst.add(k) = *p.add(o) };
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if c >= 0 {
+                let o = (offs[k] >> 1) as usize;
+                let p = unsafe { *ptrs.add(c as usize) } as *const u32;
+                unsafe { *dst.add(k) = *p.add(o) };
+            } else {
+                unsafe { *dst.add(k) = 0 };
+            }
+        }
+    }
+}
+
+/// Multi-chunk gather of bool bytes (normalized to 0/1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_chunks_bool(
+    ptrs: *const usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u8,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    if nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let o = (offs[k] >> 1) as usize;
+            let p = unsafe { *ptrs.add(c) } as *const u8;
+            unsafe { *dst.add(k) = (*p.add(o) != 0) as u8 };
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if c >= 0 {
+                let o = (offs[k] >> 1) as usize;
+                let p = unsafe { *ptrs.add(c as usize) } as *const u8;
+                unsafe { *dst.add(k) = (*p.add(o) != 0) as u8 };
+            } else {
+                unsafe { *dst.add(k) = 0 };
+            }
+        }
+    }
+}
+
+/// Multi-chunk gather of mixed int32/int64 chunks into int64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_chunks_int_mixed(
+    ptrs: *const usize,
+    is64: *const u8,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut i64,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    if nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let o = (offs[k] >> 1) as usize;
+            let ptr = unsafe { *ptrs.add(c) };
+            let v = if unsafe { *is64.add(c) } != 0 {
+                unsafe { *(ptr as *const i64).add(o) }
+            } else {
+                unsafe { *(ptr as *const i32).add(o) as i64 }
+            };
+            unsafe { *dst.add(k) = v };
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if c >= 0 {
+                let cu = c as usize;
+                let o = (offs[k] >> 1) as usize;
+                let ptr = unsafe { *ptrs.add(cu) };
+                let v = if unsafe { *is64.add(cu) } != 0 {
+                    unsafe { *(ptr as *const i64).add(o) }
+                } else {
+                    unsafe { *(ptr as *const i32).add(o) as i64 }
+                };
+                unsafe { *dst.add(k) = v };
+            } else {
+                unsafe { *dst.add(k) = 0 };
+            }
+        }
+    }
+}
+
+/// Multi-chunk validity gather (`val_ptrs[c] == 0` means chunk has no nulls).
+/// Returns 1 if any output byte is 0, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_chunks_validity(
+    val_ptrs: *const usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u8,
+    len: usize,
+    nulls: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    let mut has_null = 0u8;
+    if nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let vp = unsafe { *val_ptrs.add(c) } as *const u8;
+            let ok = if vp.is_null() {
+                1u8
+            } else {
+                let o = (offs[k] >> 1) as usize;
+                unsafe { *vp.add(o) }
+            };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            let ok = if c < 0 {
+                0u8
+            } else {
+                let vp = unsafe { *val_ptrs.add(c as usize) } as *const u8;
+                if vp.is_null() {
+                    1u8
+                } else {
+                    let o = (offs[k] >> 1) as usize;
+                    unsafe { *vp.add(o) }
+                }
+            };
+            unsafe { *dst.add(k) = ok };
+            has_null |= (ok == 0) as u8;
+        }
+    }
+    has_null as usize
+}
+
+/// Multi-chunk list offset builder. Writes `dst_offs[0] = 0` and `dst_offs[1..=len]`, returning total.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_build_list_offsets_chunks(
+    off_ptrs: *const usize,
+    val_ptrs: *const usize,
+    no_validity: usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst_offs: *mut i64,
+    len: usize,
+    nulls: usize,
+) -> i64 {
+    unsafe { *dst_offs = 0 };
+    if len == 0 {
+        return 0;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    let mut total = 0i64;
+    if no_validity != 0 && nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let row = (offs[k] >> 1) as usize;
+            let co = unsafe { *off_ptrs.add(c) } as *const i64;
+            let lo = unsafe { *co.add(row) };
+            let hi = unsafe { *co.add(row + 1) };
+            total += hi - lo;
+            unsafe { *dst_offs.add(k + 1) = total };
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (offs[k] >> 1) as usize;
+                let is_valid = if no_validity != 0 {
+                    true
+                } else {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    vp.is_null() || unsafe { *vp.add(row) } != 0
+                };
+                if is_valid {
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    let lo = unsafe { *co.add(row) };
+                    let hi = unsafe { *co.add(row + 1) };
+                    total += hi - lo;
+                }
+            }
+            unsafe { *dst_offs.add(k + 1) = total };
+        }
+    }
+    total
+}
+
+/// Multi-chunk fused list-element gather (32-bit elements).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
+    off_ptrs: *const usize,
+    data_ptrs: *const usize,
+    val_ptrs: *const usize,
+    no_validity: usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u32,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    let mut pos = 0usize;
+    if no_validity != 0 && nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let row = (offs[k] >> 1) as usize;
+            let co = unsafe { *off_ptrs.add(c) } as *const i64;
+            let lo = unsafe { *co.add(row) } as usize;
+            let hi = unsafe { *co.add(row + 1) } as usize;
+            let m = hi - lo;
+            if m > 0 {
+                let src = (unsafe { *data_ptrs.add(c) } as *const u32).wrapping_add(lo);
+                unsafe { copy_small_u32(src, dst.add(pos), m) };
+                pos += m;
+            }
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (offs[k] >> 1) as usize;
+                let is_valid = if no_validity != 0 {
+                    true
+                } else {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    vp.is_null() || unsafe { *vp.add(row) } != 0
+                };
+                if is_valid {
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    let lo = unsafe { *co.add(row) } as usize;
+                    let hi = unsafe { *co.add(row + 1) } as usize;
+                    let m = hi - lo;
+                    if m > 0 {
+                        let src = (unsafe { *data_ptrs.add(cu) } as *const u32).wrapping_add(lo);
+                        unsafe { copy_small_u32(src, dst.add(pos), m) };
+                        pos += m;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Multi-chunk fused list-element gather (64-bit elements: int64 or float64).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_chunks_u64(
+    off_ptrs: *const usize,
+    data_ptrs: *const usize,
+    val_ptrs: *const usize,
+    no_validity: usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u64,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    let mut pos = 0usize;
+    if no_validity != 0 && nulls == 0 {
+        for k in 0..len {
+            let c = (ids[k] >> 1) as usize;
+            let row = (offs[k] >> 1) as usize;
+            let co = unsafe { *off_ptrs.add(c) } as *const i64;
+            let lo = unsafe { *co.add(row) } as usize;
+            let hi = unsafe { *co.add(row + 1) } as usize;
+            let m = hi - lo;
+            if m > 0 {
+                let src = (unsafe { *data_ptrs.add(c) } as *const u64).wrapping_add(lo);
+                unsafe { copy_small_u64(src, dst.add(pos), m) };
+                pos += m;
+            }
+        }
+    } else {
+        for k in 0..len {
+            let c = ids[k] >> 1;
+            if nulls == 0 || c >= 0 {
+                let cu = c as usize;
+                let row = (offs[k] >> 1) as usize;
+                let is_valid = if no_validity != 0 {
+                    true
+                } else {
+                    let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                    vp.is_null() || unsafe { *vp.add(row) } != 0
+                };
+                if is_valid {
+                    let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                    let lo = unsafe { *co.add(row) } as usize;
+                    let hi = unsafe { *co.add(row + 1) } as usize;
+                    let m = hi - lo;
+                    if m > 0 {
+                        let src = (unsafe { *data_ptrs.add(cu) } as *const u64).wrapping_add(lo);
+                        unsafe { copy_small_u64(src, dst.add(pos), m) };
+                        pos += m;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Multi-chunk fused list-element gather (mixed int32/int64 widened to int64).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_chunks_int_mixed(
+    off_ptrs: *const usize,
+    data_ptrs: *const usize,
+    is64: *const u8,
+    val_ptrs: *const usize,
+    no_validity: usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut i64,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    let mut pos = 0usize;
+    for k in 0..len {
+        let c = ids[k] >> 1;
+        if nulls == 0 || c >= 0 {
+            let cu = c as usize;
+            let row = (offs[k] >> 1) as usize;
+            let is_valid = if no_validity != 0 {
+                true
+            } else {
+                let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                vp.is_null() || unsafe { *vp.add(row) } != 0
+            };
+            if is_valid {
+                let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                let lo = unsafe { *co.add(row) } as usize;
+                let hi = unsafe { *co.add(row + 1) } as usize;
+                let m = hi - lo;
+                if m > 0 {
+                    let dp = unsafe { *data_ptrs.add(cu) };
+                    if unsafe { *is64.add(cu) } != 0 {
+                        let src = (dp as *const u64).wrapping_add(lo);
+                        unsafe { copy_small_u64(src, dst.add(pos) as *mut u64, m) };
+                    } else {
+                        let src = (dp as *const i32).wrapping_add(lo);
+                        for e in 0..m {
+                            unsafe { *dst.add(pos + e) = *src.add(e) as i64 };
+                        }
+                    }
+                    pos += m;
+                }
+            }
+        }
+    }
+}
+
+/// Multi-chunk fused list-element gather (bool bytes normalized to 0/1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_gather_list_chunks_bool(
+    off_ptrs: *const usize,
+    data_ptrs: *const usize,
+    val_ptrs: *const usize,
+    no_validity: usize,
+    tagged_ids: *const i64,
+    tagged_offs: *const i64,
+    dst: *mut u8,
+    len: usize,
+    nulls: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
+    let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
+    let mut pos = 0usize;
+    for k in 0..len {
+        let c = ids[k] >> 1;
+        if nulls == 0 || c >= 0 {
+            let cu = c as usize;
+            let row = (offs[k] >> 1) as usize;
+            let is_valid = if no_validity != 0 {
+                true
+            } else {
+                let vp = unsafe { *val_ptrs.add(cu) } as *const u8;
+                vp.is_null() || unsafe { *vp.add(row) } != 0
+            };
+            if is_valid {
+                let co = unsafe { *off_ptrs.add(cu) } as *const i64;
+                let lo = unsafe { *co.add(row) } as usize;
+                let hi = unsafe { *co.add(row + 1) } as usize;
+                let m = hi - lo;
+                if m > 0 {
+                    let src = (unsafe { *data_ptrs.add(cu) } as *const u8).wrapping_add(lo);
+                    for e in 0..m {
+                        unsafe { *dst.add(pos + e) = (*src.add(e) != 0) as u8 };
+                    }
+                    pos += m;
+                }
+            }
+        }
+    }
+}

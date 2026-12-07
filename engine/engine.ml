@@ -633,7 +633,7 @@ module Db = struct
         | Some _ ->
             let rows = Array.init (D.Batch.rows b.batch) (D.Batch.row b.batch) in
             Array.map
-              (fun (D.Column.Any c) -> D.Column.Any (D.Column.gather c rows))
+              (fun (D.Column.Any c) -> D.Column.Any (D.Column.gather_unchecked ~missing:false c rows))
               columns
       in
       Db.Writer.add_columns w.w columns

@@ -82,6 +82,74 @@ extern void osmk_runs_of_i64(const int64_t *src, uintptr_t len, int64_t *values,
                              int64_t *lengths);
 extern void osmk_runs_of_i32(const int32_t *src, uintptr_t len, int64_t *values,
                              int64_t *lengths);
+extern void osmk_gather_u64(const uint64_t *src, const int64_t *tagged_rows, uint64_t *dst,
+                            uintptr_t len, uintptr_t missing);
+extern void osmk_gather_u32(const uint32_t *src, const int64_t *tagged_rows, uint32_t *dst,
+                            uintptr_t len, uintptr_t missing);
+extern void osmk_gather_i32_to_i64(const int32_t *src, const int64_t *tagged_rows, int64_t *dst,
+                                   uintptr_t len, uintptr_t missing);
+extern void osmk_gather_bool(const uint8_t *src, const int64_t *tagged_rows, uint8_t *dst,
+                             uintptr_t len, uintptr_t missing);
+extern uintptr_t osmk_gather_validity(const uint8_t *src, const int64_t *tagged_rows,
+                                      uint8_t *dst, uintptr_t len, uintptr_t missing);
+extern uintptr_t osmk_validity_from_rows(const int64_t *tagged_rows, uint8_t *dst,
+                                         uintptr_t len);
+extern int64_t osmk_gather_list_offsets(const int64_t *src_offs, const int64_t *tagged_rows,
+                                        int64_t *dst_offs, uintptr_t len, uintptr_t missing);
+extern void osmk_gather_list_u64(const int64_t *src_offs, const uint64_t *src_vals,
+                                 const int64_t *tagged_rows, uint64_t *dst, uintptr_t len,
+                                 uintptr_t missing);
+extern void osmk_gather_list_u32(const int64_t *src_offs, const uint32_t *src_vals,
+                                 const int64_t *tagged_rows, uint32_t *dst, uintptr_t len,
+                                 uintptr_t missing);
+extern void osmk_gather_list_i32_to_i64(const int64_t *src_offs, const int32_t *src_vals,
+                                        const int64_t *tagged_rows, int64_t *dst, uintptr_t len,
+                                        uintptr_t missing);
+extern void osmk_gather_list_bool(const int64_t *src_offs, const uint8_t *src_vals,
+                                  const int64_t *tagged_rows, uint8_t *dst, uintptr_t len,
+                                  uintptr_t missing);
+extern void osmk_gather_chunks_u64(const uintptr_t *ptrs, const int64_t *tagged_ids,
+                                   const int64_t *tagged_offs, uint64_t *dst, uintptr_t len,
+                                   uintptr_t nulls);
+extern void osmk_gather_chunks_u32(const uintptr_t *ptrs, const int64_t *tagged_ids,
+                                   const int64_t *tagged_offs, uint32_t *dst, uintptr_t len,
+                                   uintptr_t nulls);
+extern void osmk_gather_chunks_bool(const uintptr_t *ptrs, const int64_t *tagged_ids,
+                                    const int64_t *tagged_offs, uint8_t *dst, uintptr_t len,
+                                    uintptr_t nulls);
+extern void osmk_gather_chunks_int_mixed(const uintptr_t *ptrs, const uint8_t *is64,
+                                         const int64_t *tagged_ids, const int64_t *tagged_offs,
+                                         int64_t *dst, uintptr_t len, uintptr_t nulls);
+extern uintptr_t osmk_gather_chunks_validity(const uintptr_t *val_ptrs,
+                                             const int64_t *tagged_ids,
+                                             const int64_t *tagged_offs, uint8_t *dst,
+                                             uintptr_t len, uintptr_t nulls);
+extern int64_t osmk_build_list_offsets_chunks(const uintptr_t *off_ptrs,
+                                              const uintptr_t *val_ptrs, uintptr_t no_validity,
+                                              const int64_t *tagged_ids,
+                                              const int64_t *tagged_offs, int64_t *dst_offs,
+                                              uintptr_t len, uintptr_t nulls);
+extern void osmk_gather_list_chunks_u32(const uintptr_t *off_ptrs, const uintptr_t *data_ptrs,
+                                        const uintptr_t *val_ptrs, uintptr_t no_validity,
+                                        const int64_t *tagged_ids, const int64_t *tagged_offs,
+                                        uint32_t *dst, uintptr_t len, uintptr_t nulls);
+extern void osmk_gather_list_chunks_u64(const uintptr_t *off_ptrs, const uintptr_t *data_ptrs,
+                                        const uintptr_t *val_ptrs, uintptr_t no_validity,
+                                        const int64_t *tagged_ids, const int64_t *tagged_offs,
+                                        uint64_t *dst, uintptr_t len, uintptr_t nulls);
+extern void osmk_gather_list_chunks_int_mixed(const uintptr_t *off_ptrs,
+                                              const uintptr_t *data_ptrs, const uint8_t *is64,
+                                              const uintptr_t *val_ptrs, uintptr_t no_validity,
+                                              const int64_t *tagged_ids,
+                                              const int64_t *tagged_offs, int64_t *dst,
+                                              uintptr_t len, uintptr_t nulls);
+extern void osmk_gather_list_chunks_bool(const uintptr_t *off_ptrs, const uintptr_t *data_ptrs,
+                                         const uintptr_t *val_ptrs, uintptr_t no_validity,
+                                         const int64_t *tagged_ids, const int64_t *tagged_offs,
+                                         uint8_t *dst, uintptr_t len, uintptr_t nulls);
+
+_Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
+               "64-bit OCaml required");
 
 /* An empty Bigarray may have a NULL data pointer, and NULL + pos is undefined
    in C, so the empty range never computes an address. */
@@ -672,4 +740,415 @@ value caml_osmk_runs_of_int32(value src, intnat pos, intnat len, value values, v
 value caml_osmk_runs_of_int32_byte(value src, value pos, value len, value values, value lengths)
 {
   return caml_osmk_runs_of_int32(src, Long_val(pos), Long_val(len), values, lengths);
+}
+
+int64_t caml_osmk_ba_data_addr(value ba)
+{
+  return (int64_t)(uintptr_t)Caml_ba_data_val(ba);
+}
+
+value caml_osmk_ba_data_addr_byte(value ba)
+{
+  return caml_copy_int64(caml_osmk_ba_data_addr(ba));
+}
+
+value caml_osmk_gather_u64(value src, value rows, value dst, intnat dpos, intnat len,
+                           intnat missing)
+{
+  if (len > 0)
+    osmk_gather_u64((const uint64_t *)Caml_ba_data_val(src), (const int64_t *)Op_val(rows),
+                    (uint64_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                    (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_u64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_u64(argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+                              Long_val(argv[5]));
+}
+
+value caml_osmk_gather_u32(value src, value rows, value dst, intnat dpos, intnat len,
+                           intnat missing)
+{
+  if (len > 0)
+    osmk_gather_u32((const uint32_t *)Caml_ba_data_val(src), (const int64_t *)Op_val(rows),
+                    (uint32_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                    (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_u32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_u32(argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+                              Long_val(argv[5]));
+}
+
+value caml_osmk_gather_i32_to_i64(value src, value rows, value dst, intnat dpos, intnat len,
+                                  intnat missing)
+{
+  if (len > 0)
+    osmk_gather_i32_to_i64((const int32_t *)Caml_ba_data_val(src),
+                           (const int64_t *)Op_val(rows),
+                           (int64_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                           (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_i32_to_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_i32_to_i64(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                     Long_val(argv[4]), Long_val(argv[5]));
+}
+
+value caml_osmk_gather_bool(value src, value rows, value dst, intnat dpos, intnat len,
+                            intnat missing)
+{
+  if (len > 0)
+    osmk_gather_bool((const uint8_t *)Caml_ba_data_val(src), (const int64_t *)Op_val(rows),
+                     (uint8_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                     (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_bool_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_bool(argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+                               Long_val(argv[5]));
+}
+
+intnat caml_osmk_gather_validity(value src, value rows, value dst, intnat dpos, intnat len,
+                                 intnat missing)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_gather_validity((const uint8_t *)Caml_ba_data_val(src),
+                                      (const int64_t *)Op_val(rows),
+                                      (uint8_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                                      (uintptr_t)missing);
+}
+
+value caml_osmk_gather_validity_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_gather_validity(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                            Long_val(argv[4]), Long_val(argv[5])));
+}
+
+intnat caml_osmk_validity_from_rows(value rows, value dst, intnat dpos, intnat len)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_validity_from_rows((const int64_t *)Op_val(rows),
+                                         (uint8_t *)Caml_ba_data_val(dst) + dpos,
+                                         (uintptr_t)len);
+}
+
+value caml_osmk_validity_from_rows_byte(value rows, value dst, value dpos, value len)
+{
+  return Val_long(
+      caml_osmk_validity_from_rows(rows, dst, Long_val(dpos), Long_val(len)));
+}
+
+intnat caml_osmk_gather_list_offsets(value src_offs, value rows, value dst_offs, intnat dpos,
+                                     intnat len, intnat missing)
+{
+  int64_t *doff = (int64_t *)Caml_ba_data_val(dst_offs) + dpos;
+  if (len == 0) return (intnat)*doff;
+  return (intnat)osmk_gather_list_offsets((const int64_t *)Caml_ba_data_val(src_offs),
+                                          (const int64_t *)Op_val(rows), doff, (uintptr_t)len,
+                                          (uintptr_t)missing);
+}
+
+value caml_osmk_gather_list_offsets_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_gather_list_offsets(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                                Long_val(argv[4]), Long_val(argv[5])));
+}
+
+value caml_osmk_gather_list_u64(value src_offs, value src_vals, value rows, value dst,
+                                intnat dpos, intnat len, intnat missing)
+{
+  if (len > 0)
+    osmk_gather_list_u64((const int64_t *)Caml_ba_data_val(src_offs),
+                         (const uint64_t *)Caml_ba_data_val(src_vals),
+                         (const int64_t *)Op_val(rows),
+                         (uint64_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                         (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_u64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_u64(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                   Long_val(argv[5]), Long_val(argv[6]));
+}
+
+value caml_osmk_gather_list_u32(value src_offs, value src_vals, value rows, value dst,
+                                intnat dpos, intnat len, intnat missing)
+{
+  if (len > 0)
+    osmk_gather_list_u32((const int64_t *)Caml_ba_data_val(src_offs),
+                         (const uint32_t *)Caml_ba_data_val(src_vals),
+                         (const int64_t *)Op_val(rows),
+                         (uint32_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                         (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_u32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_u32(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                   Long_val(argv[5]), Long_val(argv[6]));
+}
+
+value caml_osmk_gather_list_i32_to_i64(value src_offs, value src_vals, value rows, value dst,
+                                       intnat dpos, intnat len, intnat missing)
+{
+  if (len > 0)
+    osmk_gather_list_i32_to_i64((const int64_t *)Caml_ba_data_val(src_offs),
+                                (const int32_t *)Caml_ba_data_val(src_vals),
+                                (const int64_t *)Op_val(rows),
+                                (int64_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                                (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_i32_to_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_i32_to_i64(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                          Long_val(argv[5]), Long_val(argv[6]));
+}
+
+value caml_osmk_gather_list_bool(value src_offs, value src_vals, value rows, value dst,
+                                 intnat dpos, intnat len, intnat missing)
+{
+  if (len > 0)
+    osmk_gather_list_bool((const int64_t *)Caml_ba_data_val(src_offs),
+                          (const uint8_t *)Caml_ba_data_val(src_vals),
+                          (const int64_t *)Op_val(rows),
+                          (uint8_t *)Caml_ba_data_val(dst) + dpos, (uintptr_t)len,
+                          (uintptr_t)missing);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_bool_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_bool(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                    Long_val(argv[5]), Long_val(argv[6]));
+}
+
+value caml_osmk_gather_chunks_u64(value ptrs, value ids, value offs, value dst, intnat len,
+                                  intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_chunks_u64((const uintptr_t *)Caml_ba_data_val(ptrs),
+                           (const int64_t *)Op_val(ids), (const int64_t *)Op_val(offs),
+                           (uint64_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                           (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_chunks_u64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_chunks_u64(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                     Long_val(argv[5]));
+}
+
+value caml_osmk_gather_chunks_u32(value ptrs, value ids, value offs, value dst, intnat len,
+                                  intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_chunks_u32((const uintptr_t *)Caml_ba_data_val(ptrs),
+                           (const int64_t *)Op_val(ids), (const int64_t *)Op_val(offs),
+                           (uint32_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                           (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_chunks_u32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_chunks_u32(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                     Long_val(argv[5]));
+}
+
+value caml_osmk_gather_chunks_bool(value ptrs, value ids, value offs, value dst, intnat len,
+                                   intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_chunks_bool((const uintptr_t *)Caml_ba_data_val(ptrs),
+                            (const int64_t *)Op_val(ids), (const int64_t *)Op_val(offs),
+                            (uint8_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                            (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_chunks_bool_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_chunks_bool(argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]),
+                                      Long_val(argv[5]));
+}
+
+value caml_osmk_gather_chunks_int_mixed(value ptrs, value is64, value ids, value offs,
+                                        value dst, intnat len, intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_chunks_int_mixed((const uintptr_t *)Caml_ba_data_val(ptrs),
+                                 (const uint8_t *)Caml_ba_data_val(is64),
+                                 (const int64_t *)Op_val(ids), (const int64_t *)Op_val(offs),
+                                 (int64_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                                 (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_chunks_int_mixed_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_chunks_int_mixed(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                           Long_val(argv[5]), Long_val(argv[6]));
+}
+
+intnat caml_osmk_gather_chunks_validity(value val_ptrs, value ids, value offs, value dst,
+                                        intnat len, intnat nulls)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_gather_chunks_validity((const uintptr_t *)Caml_ba_data_val(val_ptrs),
+                                             (const int64_t *)Op_val(ids),
+                                             (const int64_t *)Op_val(offs),
+                                             (uint8_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                                             (uintptr_t)nulls);
+}
+
+value caml_osmk_gather_chunks_validity_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_gather_chunks_validity(argv[0], argv[1], argv[2], argv[3],
+                                                   Long_val(argv[4]), Long_val(argv[5])));
+}
+
+intnat caml_osmk_build_list_offsets_chunks(value off_ptrs, value val_ptrs, intnat no_validity,
+                                           value ids, value offs, value dst_offs, intnat len,
+                                           intnat nulls)
+{
+  int64_t *doff = (int64_t *)Caml_ba_data_val(dst_offs);
+  if (len == 0) {
+    *doff = 0;
+    return 0;
+  }
+  return (intnat)osmk_build_list_offsets_chunks(
+      (const uintptr_t *)Caml_ba_data_val(off_ptrs),
+      (const uintptr_t *)Caml_ba_data_val(val_ptrs), (uintptr_t)no_validity,
+      (const int64_t *)Op_val(ids), (const int64_t *)Op_val(offs), doff, (uintptr_t)len,
+      (uintptr_t)nulls);
+}
+
+value caml_osmk_build_list_offsets_chunks_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_build_list_offsets_chunks(
+      argv[0], argv[1], Long_val(argv[2]), argv[3], argv[4], argv[5], Long_val(argv[6]),
+      Long_val(argv[7])));
+}
+
+value caml_osmk_gather_list_chunks_u32(value off_ptrs, value data_ptrs, value val_ptrs,
+                                       intnat no_validity, value ids, value offs, value dst,
+                                       intnat len, intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_list_chunks_u32((const uintptr_t *)Caml_ba_data_val(off_ptrs),
+                                (const uintptr_t *)Caml_ba_data_val(data_ptrs),
+                                (const uintptr_t *)Caml_ba_data_val(val_ptrs),
+                                (uintptr_t)no_validity, (const int64_t *)Op_val(ids),
+                                (const int64_t *)Op_val(offs),
+                                (uint32_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                                (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_chunks_u32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_chunks_u32(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                          argv[4], argv[5], argv[6], Long_val(argv[7]),
+                                          Long_val(argv[8]));
+}
+
+value caml_osmk_gather_list_chunks_u64(value off_ptrs, value data_ptrs, value val_ptrs,
+                                       intnat no_validity, value ids, value offs, value dst,
+                                       intnat len, intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_list_chunks_u64((const uintptr_t *)Caml_ba_data_val(off_ptrs),
+                                (const uintptr_t *)Caml_ba_data_val(data_ptrs),
+                                (const uintptr_t *)Caml_ba_data_val(val_ptrs),
+                                (uintptr_t)no_validity, (const int64_t *)Op_val(ids),
+                                (const int64_t *)Op_val(offs),
+                                (uint64_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                                (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_chunks_u64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_chunks_u64(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                          argv[4], argv[5], argv[6], Long_val(argv[7]),
+                                          Long_val(argv[8]));
+}
+
+value caml_osmk_gather_list_chunks_int_mixed(value off_ptrs, value data_ptrs, value is64,
+                                             value val_ptrs, intnat no_validity, value ids,
+                                             value offs, value dst, intnat len, intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_list_chunks_int_mixed((const uintptr_t *)Caml_ba_data_val(off_ptrs),
+                                      (const uintptr_t *)Caml_ba_data_val(data_ptrs),
+                                      (const uint8_t *)Caml_ba_data_val(is64),
+                                      (const uintptr_t *)Caml_ba_data_val(val_ptrs),
+                                      (uintptr_t)no_validity, (const int64_t *)Op_val(ids),
+                                      (const int64_t *)Op_val(offs),
+                                      (int64_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                                      (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_chunks_int_mixed_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_chunks_int_mixed(
+      argv[0], argv[1], argv[2], argv[3], Long_val(argv[4]), argv[5], argv[6], argv[7],
+      Long_val(argv[8]), Long_val(argv[9]));
+}
+
+value caml_osmk_gather_list_chunks_bool(value off_ptrs, value data_ptrs, value val_ptrs,
+                                        intnat no_validity, value ids, value offs, value dst,
+                                        intnat len, intnat nulls)
+{
+  if (len > 0)
+    osmk_gather_list_chunks_bool((const uintptr_t *)Caml_ba_data_val(off_ptrs),
+                                 (const uintptr_t *)Caml_ba_data_val(data_ptrs),
+                                 (const uintptr_t *)Caml_ba_data_val(val_ptrs),
+                                 (uintptr_t)no_validity, (const int64_t *)Op_val(ids),
+                                 (const int64_t *)Op_val(offs),
+                                 (uint8_t *)Caml_ba_data_val(dst), (uintptr_t)len,
+                                 (uintptr_t)nulls);
+  return Val_unit;
+}
+
+value caml_osmk_gather_list_chunks_bool_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_gather_list_chunks_bool(argv[0], argv[1], argv[2], Long_val(argv[3]),
+                                           argv[4], argv[5], argv[6], Long_val(argv[7]),
+                                           Long_val(argv[8]));
 }
