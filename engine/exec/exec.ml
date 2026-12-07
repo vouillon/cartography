@@ -646,12 +646,14 @@ let rec scratch_root (p : Physical.t) =
 
 let default_scratch () = Filename.concat (Filename.get_temp_dir_name ()) "osm-ng-scratch"
 
-(* Column buffers are bigarrays, mostly short-lived. OCaml 5 accounts for their off-heap
-   bytes via [custom_major_ratio] (a full major cycle per ratio% of the tiny OCaml heap),
-   [custom_minor_ratio] and [custom_minor_max_size] (default 70 kB, below a single batch
-   column). Raising these parameters and the per-domain minor heap size — scaled to the
-   memory budget — eliminates excessive major GC cycles and STW barriers while keeping
-   peak memory tight on small budgets. User [OCAMLRUNPARAM] settings are always respected. *)
+(* Column buffers are bigarrays, mostly short-lived. OCaml 5 paces major GC against
+   off-heap allocations using [custom_major_ratio] (a percentage of the current OCaml
+   major heap). Because the major heap ranges from ~20 MB (tiny extracts, [load]) to
+   ~0.5–1 GB (large France queries), a fixed high ratio either thrashes GC on small
+   heaps or lets gigabytes of dead bigarrays pile up on large heaps. We therefore
+   compute [custom_major_ratio] dynamically at query boundaries from a budget-scaled
+   dead-bigarray byte target divided by the current major heap size, while keeping
+   [custom_minor_max_size] modest on budgeted runs and respecting [OCAMLRUNPARAM]. *)
 let last_tuned_mem : int option option Atomic.t = Atomic.make None
 
 external set_mmap_threshold : int -> bool = "osmng_set_mmap_threshold"
@@ -662,35 +664,46 @@ let set_by_user c =
   | Some p -> List.exists (fun o -> String.length o > 0 && o.[0] = c) (String.split_on_char ',' p)
   | None -> false
 
+let gc_params_for mem =
+  let heap_bytes = max (16 lsl 20) ((Gc.quick_stat ()).heap_words * (Sys.word_size / 8)) in
+  match mem with
+  | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000)
+  | Some m when m < 4 lsl 30 ->
+      let dead_target = min (256 lsl 20) (max (48 lsl 20) (m / 8)) in
+      let maj_r = max 80 (min 250 (dead_target * 100 / heap_bytes)) in
+      (1_048_576, maj_r, 150, 262_144)
+  | _ ->
+      let dead_target = 512 lsl 20 in
+      let maj_r = max 100 (min 450 (dead_target * 100 / heap_bytes)) in
+      (1_048_576, maj_r, 300, 1_048_576)
+
 let tune_gc () =
   let mem = Settings.memory () in
-  let already =
+  let budget_changed =
     match Atomic.get last_tuned_mem with
-    | Some prev -> prev = mem
-    | None -> false
+    | Some prev -> prev <> mem
+    | None -> true
   in
-  if not already then begin
-    Atomic.set last_tuned_mem (Some mem);
-    let minor, maj_r, min_r, min_max =
-      match mem with
-      | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000)
-      | Some m when m < 512 lsl 20 -> (1_048_576, 250, 200, 524_288)
-      | _ -> (1_048_576, 500, 400, 2_097_152)
-    in
-    let cur = Gc.get () in
+  let minor, maj_r, min_r, min_max = gc_params_for mem in
+  let cur = Gc.get () in
+  let target_maj = if set_by_user 'M' then cur.custom_major_ratio else maj_r in
+  if budget_changed || abs (target_maj - cur.custom_major_ratio) >= 20 then begin
     let next =
       {
         cur with
         minor_heap_size = (if set_by_user 's' then cur.minor_heap_size else minor);
-        custom_major_ratio = (if set_by_user 'M' then cur.custom_major_ratio else maj_r);
+        custom_major_ratio = target_maj;
         custom_minor_ratio = (if set_by_user 'm' then cur.custom_minor_ratio else min_r);
         custom_minor_max_size = (if set_by_user 'n' then cur.custom_minor_max_size else min_max);
       }
     in
-    if next <> cur then Gc.set next;
+    if next <> cur then Gc.set next
+  end;
+  if budget_changed then begin
+    Atomic.set last_tuned_mem (Some mem);
     match mem with
     | Some m when Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_" = None ->
-        let thresh = min (2 lsl 20) (max (256 lsl 10) (m / 512)) in
+        let thresh = min (1 lsl 20) (max (256 lsl 10) (m / 1024)) in
         ignore (set_mmap_threshold thresh : bool)
     | _ -> ()
   end
