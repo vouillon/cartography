@@ -1111,6 +1111,34 @@ let gather_chunks_i64 (src : B.int64s array) n nulls (ids : int array) (offsets 
     done;
   dst
 
+let gather_chunks_int_mixed (src : int_buf array) n nulls (ids : int array) (offsets : int array) =
+  let dst = B.create B.int64 n in
+  if not nulls then
+    for k = 0 to n - 1 do
+      let o = Array.unsafe_get offsets k in
+      let v =
+        match Array.unsafe_get src (Array.unsafe_get ids k) with
+        | B64 b -> A.unsafe_get b o
+        | B32 b -> Int64.of_int32 (A.unsafe_get b o)
+      in
+      A.unsafe_set dst k v
+    done
+  else
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if c >= 0 then begin
+        let o = Array.unsafe_get offsets k in
+        let v =
+          match Array.unsafe_get src c with
+          | B64 b -> A.unsafe_get b o
+          | B32 b -> Int64.of_int32 (A.unsafe_get b o)
+        in
+        A.unsafe_set dst k v
+      end
+      else A.unsafe_set dst k 0L
+    done;
+  dst
+
 let gather_chunks_f64 (src : B.float64s array) n nulls (ids : int array) (offsets : int array) =
   let dst = B.create B.float64 n in
   if not nulls then
@@ -1268,15 +1296,31 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
             validity = validity n nulls ids offsets;
           }
       else
-        let src = Array.map to_int64s chunks in
-        fun ~nulls ids offsets ->
-          let n = Array.length ids in
-          {
-            (chunks.(0)) with
-            length = n;
-            data = Ints (gather_chunks_i64 src n nulls ids offsets);
-            validity = validity n nulls ids offsets;
-          }
+        let all64 =
+          Array.for_all (fun (c : int t) -> match c.data with Ints _ -> true | Ints32 _ -> false) chunks
+        in
+        if all64 then
+          let src = Array.map (fun (c : int t) -> match c.data with Ints x -> x | Ints32 _ -> assert false) chunks in
+          fun ~nulls ids offsets ->
+            let n = Array.length ids in
+            {
+              (chunks.(0)) with
+              length = n;
+              data = Ints (gather_chunks_i64 src n nulls ids offsets);
+              validity = validity n nulls ids offsets;
+            }
+        else
+          let src =
+            Array.map (fun (c : int t) -> match c.data with Ints x -> B64 x | Ints32 x -> B32 x) chunks
+          in
+          fun ~nulls ids offsets ->
+            let n = Array.length ids in
+            {
+              (chunks.(0)) with
+              length = n;
+              data = Ints (gather_chunks_int_mixed src n nulls ids offsets);
+              validity = validity n nulls ids offsets;
+            }
     in
     let gather_list_chunks (type e) (chunks : e list t array) :
         nulls:bool -> int array -> int array -> e list t =
