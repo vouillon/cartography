@@ -1,8 +1,14 @@
 open Js_of_ocaml
 
-type t = { exports : Js.Unsafe.any; mutable in_bytes : int; mutable max_indices : int }
+type t = {
+  exports : Js.Unsafe.any;
+  mutable in_bytes : int;
+  mutable max_points : int;
+  mutable max_indices : int;
+  mutable max_features : int;
+}
 
-let abi_version = 1
+let abi_version = 2
 let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
 
 let call (e : Js.Unsafe.any) name args : int =
@@ -17,17 +23,23 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
       let exports = Js.Unsafe.get (Js.Unsafe.get r "instance") "exports" in
       let v = call exports "td_version" [||] in
       if v <> abi_version then failwith (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v abi_version);
-      { exports; in_bytes = 0; max_indices = 0 })
+      { exports; in_bytes = 0; max_points = 0; max_indices = 0; max_features = 0 })
 
-let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~indices =
+let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~indices =
   let e = t.exports in
-  if len > t.in_bytes || indices > t.max_indices then begin
+  if len > t.in_bytes || points > t.max_points || indices > t.max_indices || features > t.max_features then begin
     (* Reserve with some room, so that growing is rare. *)
-    let in_bytes = max len t.in_bytes and max_indices = max indices t.max_indices in
-    if call e "td_reserve" [| num in_bytes; num max_indices |] <> 1 then
+    let in_bytes = max len t.in_bytes
+    and max_points = max points t.max_points
+    and max_indices = max indices t.max_indices
+    and max_features = max features t.max_features
+    in
+    if call e "td_reserve" [| num in_bytes; num max_points; num max_indices; num max_features |] <> 1 then
       raise (Map_format.Container.Format_error "tricodec.wasm: td_reserve failed");
     t.in_bytes <- in_bytes;
+    t.max_points <- max_points;
     t.max_indices <- max_indices
+    ; t.max_features <- max_features
   end;
   let mem = memory e in
   let input = call e "td_input" [||] in
@@ -35,6 +47,6 @@ let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~indices =
   dst##set_fromTypedArray (new%js Typed_array.uint8Array_inBuffer buf pos len) 0;
   let n = call e "td_decode" [| num len |] in
   if n < 0 then raise (Map_format.Container.Format_error (Printf.sprintf "tricodec.wasm: decoding error %d" n));
-  let out = call e "td_output" [||] in
+  let out = call e "td_indices" [||] in
   if call e "td_index_bytes" [||] = 4 then ((new%js Typed_array.uint32Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), true)
   else ((new%js Typed_array.uint16Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), false)

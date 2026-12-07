@@ -58,6 +58,7 @@ pub mod container;
 pub mod decode;
 pub mod ffi;
 pub mod bp32;
+pub mod chunk_v3;
 
 pub use chunk::Chunk;
 

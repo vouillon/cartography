@@ -7,6 +7,7 @@ pub fn decode(bytes: &[u8], count: usize, out: &mut [u32]) -> Result<usize, Erro
     if out.len() < count {
         return Err(Error::Output);
     }
+
     let mut at = 0usize;
     let mut dst = 0usize;
     while dst < count {
@@ -50,6 +51,30 @@ pub fn decode(bytes: &[u8], count: usize, out: &mut [u32]) -> Result<usize, Erro
         return Err(Error::Mismatch);
     }
     Ok(at)
+}
+
+/// Decodes a signed 32-bit zigzag value.
+#[inline]
+pub fn unzigzag32(value: u32) -> i32 {
+    ((value >> 1) as i32) ^ -((value & 1) as i32)
+}
+
+/// Reads an unsigned LEB128 value from `bytes` at `at`.
+pub fn uleb128(bytes: &[u8], at: &mut usize) -> Result<u64, Error> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes.get(*at).ok_or(Error::Varint)?;
+        *at += 1;
+        if shift >= 64 || (shift == 63 && byte > 1) {
+            return Err(Error::Varint);
+        }
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
 }
 
 #[cfg(test)]

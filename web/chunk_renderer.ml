@@ -133,7 +133,10 @@ let upload ?raw t ~index (c : Map_chunk.t) =
         | Via_bytes, _ ->
             let b = Tri_codec.decode_bytes c in
             ((Typed_array.Bytes.to_uint8Array b :> Typed_array.arrayBufferView Js.t), n > Map_chunk.max_u16_points)
-        | Wasm w, Some (buf, pos, len) -> Tri_wasm.decode w buf ~pos ~len ~indices:(3 * Map_chunk.triangle_count c)
+        | Wasm w, Some (buf, pos, len) ->
+            let features = Array.fold_left (fun n (g : Map_chunk.group) -> n + g.feature_count) 0 c.groups in
+            Tri_wasm.decode w buf ~pos ~len ~points:n ~features
+              ~indices:(3 * Map_chunk.triangle_count c)
       in
       t.last_decode_ms <- now () -. t0;
       gl##bindVertexArray t.vao;

@@ -77,6 +77,21 @@ fn i32_at(b: &[u8], i: usize) -> i64 {
 }
 
 impl<'a> Chunk<'a> {
+    pub(crate) fn from_parts(
+        points: usize,
+        groups: &'a [u8],
+        feat_point: &'a [u8],
+        topology: &'a [u8],
+        bits: &'a [u8],
+    ) -> Result<Chunk<'a>, Error> {
+        if groups.len() % (GROUP_INTS * 4) != 0 || feat_point.len() % 4 != 0 {
+            return Err(Error::Container);
+        }
+        let mut chunk = Chunk { points, groups, feat_point, topology, bits, index_count: 0 };
+        chunk.check()?;
+        Ok(chunk)
+    }
+
     /// Checks a chunk (the whole container) and finds its coded triangles.
     /// [`Error::NoCoded`] if it has none.
     pub fn parse(bytes: &'a [u8]) -> Result<Chunk<'a>, Error> {

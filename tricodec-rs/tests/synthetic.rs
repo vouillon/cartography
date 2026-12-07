@@ -265,23 +265,24 @@ fn errors() {
 #[test]
 fn export_table() {
     use tricodec::ffi::*;
-    assert_eq!(td_version(), 1);
+    assert_eq!(td_version(), 2);
     let mut rng = Rng::new(99);
     let (c, expected) = random_chunk(&mut rng, false);
     // Before any reservation.
     if td_input().is_null() {
         assert_eq!(td_decode(c.len() as u32), Error::Arg.code());
     }
-    assert_eq!(td_reserve(c.len() as u32, expected.len() as u32), 1);
+    let c_info = tricodec::Chunk::parse(&c).unwrap();
+    assert_eq!(td_reserve(c.len() as u32, c_info.points() as u32, expected.len() as u32, c_info.feature_count() as u32), 1);
     let input = td_input();
     let copy = |c: &[u8]| unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), td_input(), c.len()) };
     copy(&c);
     assert_eq!(td_decode(c.len() as u32), expected.len() as i32);
     assert_eq!(td_index_bytes(), 2);
-    let out = unsafe { std::slice::from_raw_parts(td_output() as *const u16, expected.len()) };
+    let out = unsafe { std::slice::from_raw_parts(td_indices() as *const u16, expected.len()) };
     assert!(out.iter().map(|&v| v as u32).eq(expected.iter().copied()));
     // A smaller reservation changes nothing.
-    assert_eq!(td_reserve(10, 10), 1);
+    assert_eq!(td_reserve(10, 10, 10, 10), 1);
     assert_eq!(td_input(), input);
     // Longer than the input arena.
     assert_eq!(td_decode(c.len() as u32 + 1), Error::Arg.code());
@@ -293,14 +294,15 @@ fn export_table() {
             break (c2, e2);
         }
     };
-    assert_eq!(td_reserve(c2.len() as u32, 0), 1);
+    let c2_info = tricodec::Chunk::parse(&c2).unwrap();
+    assert_eq!(td_reserve(c2.len() as u32, c2_info.points() as u32, 0, c2_info.feature_count() as u32), 1);
     copy(&c2);
     assert_eq!(td_decode(c2.len() as u32), Error::Output.code());
-    assert_eq!(td_reserve(0, e2.len() as u32), 1);
+    assert_eq!(td_reserve(0, c2_info.points() as u32, e2.len() as u32, c2_info.feature_count() as u32), 1);
     copy(&c2);
     assert_eq!(td_decode(c2.len() as u32), e2.len() as i32);
     assert_eq!(td_index_bytes(), 4);
-    let out = unsafe { std::slice::from_raw_parts(td_output() as *const u32, e2.len()) };
+    let out = unsafe { std::slice::from_raw_parts(td_indices() as *const u32, e2.len()) };
     assert_eq!(out, &e2[..]);
     // The first chunk again, through the grown arenas.
     copy(&c);

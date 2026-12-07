@@ -12,7 +12,9 @@ val instantiate : Typed_array.arrayBuffer Js.t -> t Promise.t
 (** @raise Failure (in the promise) if the module's interface version differs. *)
 
 val decode :
-  t -> Typed_array.arrayBuffer Js.t -> pos:int -> len:int -> indices:int -> Typed_array.arrayBufferView Js.t * bool
+  t -> Typed_array.arrayBuffer Js.t -> pos:int -> len:int ->
+  points:int -> features:int -> indices:int ->
+  Typed_array.arrayBufferView Js.t * bool
 (** [decode t buf ~pos ~len ~indices]: the index buffer of the chunk at bytes
     [pos .. pos + len - 1] of [buf] ([indices]: its number of indices, three per
     triangle of its groups), as a view of the module's memory (valid until the next
