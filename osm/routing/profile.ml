@@ -3,6 +3,8 @@ type direction = Forward | Backward
 type speeds = { forward : int option; backward : int option }
 type t = { name : string; way : tags -> speeds; blocks : tags -> bool }
 
+let min (a : int) (b : int) = if a <= b then a else b
+
 let find (tags : tags) (k : string) =
   let rec go acc = function
     | [] -> acc

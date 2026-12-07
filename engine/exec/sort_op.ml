@@ -7,6 +7,9 @@
    {!Permutation.sort} (radix for integer, boolean and string keys); the other columns
    are gathered from the buffered chunks, a batch at a time. *)
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 let concat (chunks : Column.any array array) j =
   let (Column.Any c0) = chunks.(0).(j) in
   let total = Array.fold_left (fun n cols -> n + Store.columns_length cols) 0 chunks in
@@ -66,6 +69,7 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
       !lo
     end
   in
+  let total = starts.(nchunks) in
   let n = Array.length order in
   let width = if nchunks = 0 then 0 else Array.length chunks.(0) in
   let gatherers =
@@ -73,10 +77,10 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
         let (Column.Any c0) = chunks.(0).(j) in
         let ty = Column.ty c0 in
         let g =
-          Column.chunk_gatherer
+          Column.chunk_gatherer_unchecked
             (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(j)) chunks)
         in
-        fun ids offsets -> Column.Any (g ids offsets))
+        fun ids offsets -> Column.Any (g ~nulls:false ids offsets))
   in
   let pos = ref 0 in
   while !pos < n do
@@ -84,11 +88,14 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
     let ids = Array.make len 0 and offsets = Array.make len 0 in
     if nchunks = 1 then
       for k = 0 to len - 1 do
-        Array.unsafe_set offsets k (Array.unsafe_get order (!pos + k))
+        let r = Array.unsafe_get order (!pos + k) in
+        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
+        Array.unsafe_set offsets k r
       done
     else if uniform > 0 then
       for k = 0 to len - 1 do
         let r = Array.unsafe_get order (!pos + k) in
+        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         let c = r / uniform in
         Array.unsafe_set ids k c;
         Array.unsafe_set offsets k (r - (c * uniform))
@@ -96,6 +103,7 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
     else
       for k = 0 to len - 1 do
         let r = Array.unsafe_get order (!pos + k) in
+        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         let c = chunk_of r in
         Array.unsafe_set ids k c;
         Array.unsafe_set offsets k (r - Array.unsafe_get starts c)

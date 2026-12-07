@@ -295,11 +295,11 @@ let read_chunk ?columns t i =
   read i (Option.value columns ~default:all)
 
 (* The chunk holding row [row] (a row of the table). *)
-let chunk_of_row starts row =
+let chunk_of_row (starts : int array) (row : int) =
   let lo = ref 0 and hi = ref (Array.length starts - 2) in
   while !lo < !hi do
     let mid = (!lo + !hi + 1) / 2 in
-    if starts.(mid) <= row then lo := mid else hi := mid - 1
+    if Array.unsafe_get starts mid <= row then lo := mid else hi := mid - 1
   done;
   !lo
 

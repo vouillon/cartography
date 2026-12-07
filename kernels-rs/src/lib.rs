@@ -282,27 +282,34 @@ pub unsafe extern "C" fn osmk_unpack_i64(
         }
         return;
     }
+    let mask = (1u64 << (width as u32)) - 1;
+    let mut start = 0usize;
+    if width <= 56 {
+        let end_bit = ((len - 1) * width + 1).min(nwords * 64 - 56);
+        let bytes = words.as_ptr() as *const u8;
+        let out_ptr = out.as_mut_ptr();
+        let mut k = 0usize;
+        let mut bit = 0usize;
+        while bit < end_bit {
+            // SAFETY: bit <= (len - 1) * width => k < len; bit <= nwords * 64 - 57 => (bit >> 3) + 8 <= nwords * 8.
+            let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
+            unsafe { *out_ptr.add(k) = base.wrapping_add(((r >> (bit & 7)) & mask) as i64) };
+            k += 1;
+            bit += width;
+        }
+        start = k;
+    }
     let w = width as u32;
-    let mask = (1u64 << w) - 1;
-    let mut in_i: usize = 0;
-    let mut acc: u64 = words[0];
-    let mut avail: u32 = 64;
-    for dst in out.iter_mut() {
-        let v = if avail >= w {
-            let v = acc & mask;
-            avail -= w;
-            acc >>= w;
-            v
-        } else {
-            in_i += 1;
-            let next = words[in_i];
-            let v = (acc | (next << avail)) & mask;
-            let used = w - avail;
-            avail = 64 - used;
-            acc = next >> used;
-            v
-        };
-        *dst = base.wrapping_add(v as i64);
+    let mut bit = start * width;
+    for k in start..len {
+        let wi = bit >> 6;
+        let sh = (bit & 63) as u32;
+        let mut v = words[wi] >> sh;
+        if sh + w > 64 {
+            v |= words[wi + 1] << (64 - sh);
+        }
+        out[k] = base.wrapping_add((v & mask) as i64);
+        bit += width;
     }
 }
 
@@ -332,27 +339,34 @@ pub unsafe extern "C" fn osmk_unpack_i32(
         }
         return;
     }
+    let mask = (1u64 << (width as u32)) - 1;
+    let mut start = 0usize;
+    if width <= 56 {
+        let end_bit = ((len - 1) * width + 1).min(nwords * 64 - 56);
+        let bytes = words.as_ptr() as *const u8;
+        let out_ptr = out.as_mut_ptr();
+        let mut k = 0usize;
+        let mut bit = 0usize;
+        while bit < end_bit {
+            // SAFETY: bit <= (len - 1) * width => k < len; bit <= nwords * 64 - 57 => (bit >> 3) + 8 <= nwords * 8.
+            let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
+            unsafe { *out_ptr.add(k) = base.wrapping_add(((r >> (bit & 7)) & mask) as i64) as i32 };
+            k += 1;
+            bit += width;
+        }
+        start = k;
+    }
     let w = width as u32;
-    let mask = (1u64 << w) - 1;
-    let mut in_i: usize = 0;
-    let mut acc: u64 = words[0];
-    let mut avail: u32 = 64;
-    for dst in out.iter_mut() {
-        let v = if avail >= w {
-            let v = acc & mask;
-            avail -= w;
-            acc >>= w;
-            v
-        } else {
-            in_i += 1;
-            let next = words[in_i];
-            let v = (acc | (next << avail)) & mask;
-            let used = w - avail;
-            avail = 64 - used;
-            acc = next >> used;
-            v
-        };
-        *dst = base.wrapping_add(v as i64) as i32;
+    let mut bit = start * width;
+    for k in start..len {
+        let wi = bit >> 6;
+        let sh = (bit & 63) as u32;
+        let mut v = words[wi] >> sh;
+        if sh + w > 64 {
+            v |= words[wi + 1] << (64 - sh);
+        }
+        out[k] = base.wrapping_add((v & mask) as i64) as i32;
+        bit += width;
     }
 }
 

@@ -7,6 +7,9 @@ module Geom = Spatial_geom.Geom
 module Simplify = Spatial_geom.Simplify
 module Clip = Spatial_geom.Clip
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 type tier = {
   min_zoom : float;
   max_zoom : float;

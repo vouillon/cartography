@@ -1,5 +1,8 @@
 module A = Bigarray.Array1
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t
 
 (* See [index] below. *)

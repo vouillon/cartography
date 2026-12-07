@@ -1,3 +1,6 @@
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 let levels = 3
 let oneway_bit = 4
 let buckets = 8

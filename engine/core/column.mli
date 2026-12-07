@@ -73,6 +73,12 @@ val chunk_gatherer : 'a t array -> int array -> int array -> 'a t
 (** [chunk_gatherer chunks] is [gather_chunks chunks], with what depends only on the
     chunks computed once (for many calls over the same chunks). *)
 
+val chunk_gatherer_unchecked : 'a t array -> nulls:bool -> int array -> int array -> 'a t
+(** Like {!chunk_gatherer}, skipping per-column bounds validation and null scanning.
+    Caller guarantees [Array.length ids = Array.length offsets], every [ids.(k)] is [-1]
+    (only when [nulls = true]) or in [0 .. Array.length chunks - 1], and for non-null
+    entries [offsets.(k)] is in [0 .. length chunks.(ids.(k)) - 1]. *)
+
 val gather_chunks : 'a t array -> int array -> int array -> 'a t
 (** [gather_chunks chunks ids offsets]: row [k] is row [offsets.(k)] of
     [chunks.(ids.(k))], or null when [ids.(k) = -1]. The chunks must not be empty.

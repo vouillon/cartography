@@ -2,6 +2,9 @@ module A = Bigarray.Array1
 module B = Engine_buffer
 module Int_tbl = Hashtbl.Make (Int)
 
+let[@inline] int_min (a : int) (b : int) = if a < b then a else b
+let[@inline] int_max (a : int) (b : int) = if a > b then a else b
+
 (* Growable int arrays, for the row pairs of a join. *)
 module Ivec = struct
   type t = { mutable a : int array; mutable n : int }
@@ -172,6 +175,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
   (* Left rows come in key order, so the start of the matching run of right rows only
      moves forward. The last run is cached for duplicate left keys. *)
   let lo = ref 0 and run_start = ref (-1) and run_stop = ref (-1) in
+  let has_prev_lv = ref false and prev_lv = ref 0 in
   (* A right side shared by tasks is sought for the first left key (the left rows of a
      task start anywhere in the key order). *)
   let sought = ref (right.seek = None) in
@@ -199,72 +203,103 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
       | R_none -> assert false
     in
     let match_row i =
-      if not !sought then begin
-        sought := true;
-        lo := max !lo (Option.get right.seek b.columns left_keys i)
-      end;
       let lv = get_left i in
-      let stop = ref false in
-      while (not !stop) && !lo < m do
-        let j = !lo in
-        if j < !c_start || j >= !c_stop then ensure_chunk j;
-        let base = !c_start and lim = min m !c_stop in
-        match !rk_cur with
-        | R_i64 rx ->
-            let p = ref j in
-            while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) < lv do
-              incr p
-            done;
-            lo := !p;
-            if !p < lim then stop := true
-        | R_i32 rx ->
-            let p = ref j in
-            while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) < lv do
-              incr p
-            done;
-            lo := !p;
-            if !p < lim then stop := true
-        | R_cmp cmp ->
-            let p = ref j in
-            while !p < lim && cmp i (!p - base) > 0 do
-              incr p
-            done;
-            lo := !p;
-            if !p < lim then stop := true
-        | R_none -> assert false
-      done;
-      if not (!run_start = !lo && !run_stop > !run_start && right_eq i !run_start lv) then begin
-        let hi = ref !lo and stop_eq = ref false in
-        while (not !stop_eq) && !hi < m do
-          let j = !hi in
+      if !has_prev_lv && !prev_lv = lv then ()
+      else begin
+        if not !sought then begin
+          sought := true;
+          lo := int_max !lo (Option.get right.seek b.columns left_keys i)
+        end;
+        let stop = ref false in
+        while (not !stop) && !lo < m do
+          let j = !lo in
           if j < !c_start || j >= !c_stop then ensure_chunk j;
-          let base = !c_start and lim = min m !c_stop in
+          let base = !c_start and lim = int_min m !c_stop in
           match !rk_cur with
           | R_i64 rx ->
-              let p = ref j in
-              while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) = lv do
-                incr p
+              let p = ref j and step = ref 1 in
+              while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) < lv do
+                let nxt = !p + !step in
+                if nxt < lim && Int64.to_int (A.unsafe_get rx (nxt - base)) < lv then begin
+                  p := nxt;
+                  step := !step lsl 1
+                end
+                else begin
+                  let a = ref (!p + 1) and b = ref (int_min lim nxt) in
+                  while !a < !b do
+                    let mid = (!a + !b) lsr 1 in
+                    if Int64.to_int (A.unsafe_get rx (mid - base)) < lv then a := mid + 1
+                    else b := mid
+                  done;
+                  p := !a
+                end
               done;
-              hi := !p;
-              if !p < lim then stop_eq := true
+              lo := !p;
+              if !p < lim then stop := true
           | R_i32 rx ->
-              let p = ref j in
-              while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) = lv do
-                incr p
+              let p = ref j and step = ref 1 in
+              while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) < lv do
+                let nxt = !p + !step in
+                if nxt < lim && Int32.to_int (A.unsafe_get rx (nxt - base)) < lv then begin
+                  p := nxt;
+                  step := !step lsl 1
+                end
+                else begin
+                  let a = ref (!p + 1) and b = ref (int_min lim nxt) in
+                  while !a < !b do
+                    let mid = (!a + !b) lsr 1 in
+                    if Int32.to_int (A.unsafe_get rx (mid - base)) < lv then a := mid + 1
+                    else b := mid
+                  done;
+                  p := !a
+                end
               done;
-              hi := !p;
-              if !p < lim then stop_eq := true
+              lo := !p;
+              if !p < lim then stop := true
           | R_cmp cmp ->
               let p = ref j in
-              while !p < lim && cmp i (!p - base) = 0 do
+              while !p < lim && cmp i (!p - base) > 0 do
                 incr p
               done;
-              hi := !p;
-              if !p < lim then stop_eq := true
+              lo := !p;
+              if !p < lim then stop := true
           | R_none -> assert false
         done;
-        run_start := !lo;
-        run_stop := !hi
+        if not (!run_start = !lo && !run_stop > !run_start && right_eq i !run_start lv) then begin
+          let hi = ref !lo and stop_eq = ref false in
+          while (not !stop_eq) && !hi < m do
+            let j = !hi in
+            if j < !c_start || j >= !c_stop then ensure_chunk j;
+            let base = !c_start and lim = int_min m !c_stop in
+            match !rk_cur with
+            | R_i64 rx ->
+                let p = ref j in
+                while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) = lv do
+                  incr p
+                done;
+                hi := !p;
+                if !p < lim then stop_eq := true
+            | R_i32 rx ->
+                let p = ref j in
+                while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) = lv do
+                  incr p
+                done;
+                hi := !p;
+                if !p < lim then stop_eq := true
+            | R_cmp cmp ->
+                let p = ref j in
+                while !p < lim && cmp i (!p - base) = 0 do
+                  incr p
+                done;
+                hi := !p;
+                if !p < lim then stop_eq := true
+            | R_none -> assert false
+          done;
+          run_start := !lo;
+          run_stop := !hi
+        end;
+        has_prev_lv := true;
+        prev_lv := lv
       end
     in
     (match kind with
@@ -293,7 +328,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         let n = lrows.n in
         let pos = ref 0 in
         while !pos < n do
-          let len = min batch_size (n - !pos) in
+          let len = int_min batch_size (n - !pos) in
           let l = Ivec.sub lrows !pos len and r = Ivec.sub rrows !pos len in
           sink.push
             {
@@ -303,7 +338,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
             };
           pos := !pos + len
         done);
-    if m > 0 then right.drop_before (chunk_of right (min !lo (m - 1)))
+    if m > 0 then right.drop_before (chunk_of right (int_min !lo (m - 1)))
   in
   let push_general (b : Batch.t) =
     (* One comparator per right chunk met in this batch; the right rows compared are
@@ -377,7 +412,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         let n = lrows.n in
         let pos = ref 0 in
         while !pos < n do
-          let len = min batch_size (n - !pos) in
+          let len = int_min batch_size (n - !pos) in
           let l = Ivec.sub lrows !pos len and r = Ivec.sub rrows !pos len in
           sink.push
             {
@@ -387,7 +422,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
             };
           pos := !pos + len
         done);
-    if m > 0 then right.drop_before (chunk_of right (min !lo (m - 1)))
+    if m > 0 then right.drop_before (chunk_of right (int_min !lo (m - 1)))
   in
   let push (b : Batch.t) =
     match (left_keys, right_keys) with
@@ -396,8 +431,12 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         match (Column.data lc, Column.validity lc) with
         | Column.Ints lx, None -> push_fast_int b rk (fun i -> Int64.to_int (A.unsafe_get lx i))
         | Column.Ints32 lx, None -> push_fast_int b rk (fun i -> Int32.to_int (A.unsafe_get lx i))
-        | _ -> push_general b)
-    | _ -> push_general b
+        | _ ->
+            has_prev_lv := false;
+            push_general b)
+    | _ ->
+        has_prev_lv := false;
+        push_general b
   in
   { sink with push }
 
@@ -635,15 +674,16 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
     done;
     !lo
   in
+  let total = starts.(nchunks) in
   let gatherers =
     Array.mapi
       (fun col (Column.Any c0) ->
         let ty = Column.ty c0 in
         let g =
-          Column.chunk_gatherer
+          Column.chunk_gatherer_unchecked
             (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
         in
-        fun ids offsets -> Column.Any (g ids offsets))
+        fun nulls ids offsets -> Column.Any (g ~nulls ids offsets))
       chunks.(0)
   in
   let gather_right rows =
@@ -651,11 +691,16 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
     else begin
       let n = Array.length rows in
       let ids = Array.make n 0 and offsets = Array.make n 0 in
+      let has_null = ref false in
       if uniform > 0 then
         for k = 0 to n - 1 do
           let j = Array.unsafe_get rows k in
-          if j < 0 then Array.unsafe_set ids k (-1)
+          if j < 0 then begin
+            has_null := true;
+            Array.unsafe_set ids k (-1)
+          end
           else begin
+            if j >= total then invalid_arg "Join_op.gather_right: index out of bounds";
             let c = j / uniform in
             Array.unsafe_set ids k c;
             Array.unsafe_set offsets k (j - (c * uniform))
@@ -664,14 +709,19 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
       else
         for k = 0 to n - 1 do
           let j = Array.unsafe_get rows k in
-          if j < 0 then Array.unsafe_set ids k (-1)
+          if j < 0 then begin
+            has_null := true;
+            Array.unsafe_set ids k (-1)
+          end
           else begin
+            if j >= total then invalid_arg "Join_op.gather_right: index out of bounds";
             let c = chunk_of j in
             Array.unsafe_set ids k c;
             Array.unsafe_set offsets k (j - Array.unsafe_get starts c)
           end
         done;
-      Array.map (fun g -> g ids offsets) gatherers
+      let nulls = !has_null in
+      Array.map (fun g -> g nulls ids offsets) gatherers
     end
   in
   { index; gather_right }

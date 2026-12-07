@@ -2,6 +2,8 @@ type int32s = Engine_buffer.int32s
 
 module A = Bigarray.Array1
 
+let max (a : int) (b : int) = if a >= b then a else b
+
 external int_array_to_i32_ba : int array -> int32s -> (int[@untagged])
   = "caml_osmg_int_array_to_i32_ba_byte" "caml_osmg_int_array_to_i32_ba"
 [@@noalloc]

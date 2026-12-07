@@ -1,6 +1,8 @@
 module B = Engine_buffer
 module A = Bigarray.Array1
 
+let max (a : int) (b : int) = if a >= b then a else b
+
 type _ data =
   | Ints : B.int64s -> int data
   | Ints32 : B.int32s -> int data
@@ -844,25 +846,11 @@ let gather_chunks_bool (src : B.uint8s array) n nulls (ids : int array) (offsets
    representation (and dictionary), a builder otherwise. *)
 (* What depends only on the chunks is computed once: the returned function is called per
    batch (a lookup join over thousands of chunks). *)
-let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t =
+let chunk_gatherer_unchecked (type a) (chunks : a t array) :
+    nulls:bool -> int array -> int array -> a t =
   let nchunks = Array.length chunks in
-  let lengths = Array.map (fun c -> c.length) chunks in
   let validities = Array.map (fun c -> c.validity) chunks in
   let no_validity = Array.for_all Option.is_none validities in
-  let check ids offsets =
-    let n = Array.length ids in
-    if Array.length offsets <> n then invalid_arg "Column.gather_chunks";
-    let nulls = ref false in
-    for k = 0 to n - 1 do
-      let c = Array.unsafe_get ids k in
-      if c = -1 then nulls := true
-      else
-        let o = Array.unsafe_get offsets k in
-        if c < 0 || c >= nchunks || o < 0 || o >= Array.unsafe_get lengths c then
-          invalid_arg "Column.gather_chunks: index out of bounds"
-    done;
-    !nulls
-  in
   let validity n nulls ids offsets =
     if (not nulls) && no_validity then None
     else
@@ -891,11 +879,11 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
         done;
       if !has_null then Some v else None
   in
-  if nchunks = 1 then fun ids offsets ->
-    let nulls = check ids offsets in
-    gather chunks.(0) (if nulls then Array.mapi (fun k o -> if ids.(k) < 0 then -1 else o) offsets else offsets)
-  else if nchunks = 0 then fun ids offsets ->
-    ignore (check ids offsets : bool);
+  if nchunks = 1 then fun ~nulls ids offsets ->
+    gather chunks.(0)
+      (if nulls then Array.mapi (fun k o -> if Array.unsafe_get ids k < 0 then -1 else o) offsets
+       else offsets)
+  else if nchunks = 0 then fun ~nulls:_ _ _ ->
     invalid_arg "Column.gather_chunks: no chunk"
   else
     let same_dict =
@@ -910,8 +898,8 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
       in
       if all32 then
         let src = Array.map (fun (c : int t) -> match c.data with Ints32 x -> x | Ints _ -> assert false) chunks in
-        fun ids offsets ->
-          let nulls = check ids offsets and n = Array.length ids in
+        fun ~nulls ids offsets ->
+          let n = Array.length ids in
           {
             (chunks.(0)) with
             length = n;
@@ -920,8 +908,8 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
           }
       else
         let src = Array.map to_int64s chunks in
-        fun ids offsets ->
-          let nulls = check ids offsets and n = Array.length ids in
+        fun ~nulls ids offsets ->
+          let n = Array.length ids in
           {
             (chunks.(0)) with
             length = n;
@@ -934,8 +922,8 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
     | Ints32 _ -> gather_int_chunks chunks
     | Floats _ ->
         let src = Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks in
-        fun ids offsets ->
-          let nulls = check ids offsets and n = Array.length ids in
+        fun ~nulls ids offsets ->
+          let n = Array.length ids in
           {
             (chunks.(0)) with
             length = n;
@@ -944,8 +932,8 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
           }
     | Bools _ ->
         let src = Array.map (fun (c : bool t) -> match c.data with Bools x -> x) chunks in
-        fun ids offsets ->
-          let nulls = check ids offsets and n = Array.length ids in
+        fun ~nulls ids offsets ->
+          let n = Array.length ids in
           {
             (chunks.(0)) with
             length = n;
@@ -954,8 +942,8 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
           }
     | Strings { dict; _ } when same_dict ->
         let src = Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks in
-        fun ids offsets ->
-          let nulls = check ids offsets and n = Array.length ids in
+        fun ~nulls ids offsets ->
+          let n = Array.length ids in
           {
             (chunks.(0)) with
             length = n;
@@ -967,14 +955,33 @@ let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t
            to a shared dictionary (this may run on several domains). *)
         let d = dict chunks.(0) in
         let shared = Array.for_all (fun c -> match (dict c, d) with Some a, Some b -> a == b | None, None -> true | _ -> false) chunks in
-        fun ids offsets ->
-          ignore (check ids offsets : bool);
+        fun ~nulls:_ ids offsets ->
           let n = Array.length ids in
           let b = Builder.create ~capacity:n ?dict:(if shared then d else None) chunks.(0).ty in
           for k = 0 to n - 1 do
-            if ids.(k) < 0 then Builder.add_null b else Builder.add_from b chunks.(ids.(k)) offsets.(k)
+            let c = Array.unsafe_get ids k in
+            if c < 0 then Builder.add_null b
+            else Builder.add_from b (Array.unsafe_get chunks c) (Array.unsafe_get offsets k)
           done;
           Builder.finish b
+
+let chunk_gatherer (type a) (chunks : a t array) : int array -> int array -> a t =
+  let nchunks = Array.length chunks in
+  let lengths = Array.map (fun c -> c.length) chunks in
+  let unchecked = chunk_gatherer_unchecked chunks in
+  fun ids offsets ->
+    let n = Array.length ids in
+    if Array.length offsets <> n then invalid_arg "Column.gather_chunks";
+    let nulls = ref false in
+    for k = 0 to n - 1 do
+      let c = Array.unsafe_get ids k in
+      if c = -1 then nulls := true
+      else
+        let o = Array.unsafe_get offsets k in
+        if c < 0 || c >= nchunks || o < 0 || o >= Array.unsafe_get lengths c then
+          invalid_arg "Column.gather_chunks: index out of bounds"
+    done;
+    unchecked ~nulls:!nulls ids offsets
 
 let gather_chunks chunks ids offsets = chunk_gatherer chunks ids offsets
 

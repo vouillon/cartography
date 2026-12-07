@@ -1025,25 +1025,66 @@ and logic : Batch.t -> is_and:bool -> bool v -> bool v -> bool v =
       | vx, vy ->
           let valid = B.create B.uint8 n in
           let ab = if absorbing then 1 else 0 in
-          for i = 0 to n - 1 do
-            let okx = match vx with None -> true | Some v -> A.unsafe_get v i <> 0 in
-            let oky = match vy with None -> true | Some v -> A.unsafe_get v i <> 0 in
-            let bx = if A.unsafe_get px i <> 0 then 1 else 0
-            and by = if A.unsafe_get py i <> 0 then 1 else 0 in
-            if (okx && bx = ab) || (oky && by = ab) then begin
-              A.unsafe_set out i ab;
-              A.unsafe_set valid i 1
-            end
-            else if okx && oky then begin
-              A.unsafe_set out i (1 - ab);
-              A.unsafe_set valid i 1
-            end
-            else begin
-              A.unsafe_set out i 0;
-              A.unsafe_set valid i 0
-            end
-          done;
-          Col (Column.of_bools ~validity:valid out))
+          let non_ab = 1 - ab in
+          let has_null = ref false in
+          (match (vx, vy) with
+          | Some vx, Some vy ->
+              for i = 0 to n - 1 do
+                let okx = A.unsafe_get vx i <> 0 and oky = A.unsafe_get vy i <> 0 in
+                let bx = if A.unsafe_get px i <> 0 then 1 else 0
+                and by = if A.unsafe_get py i <> 0 then 1 else 0 in
+                if (okx && bx = ab) || (oky && by = ab) then begin
+                  A.unsafe_set out i ab;
+                  A.unsafe_set valid i 1
+                end
+                else if okx && oky then begin
+                  A.unsafe_set out i non_ab;
+                  A.unsafe_set valid i 1
+                end
+                else begin
+                  has_null := true;
+                  A.unsafe_set out i 0;
+                  A.unsafe_set valid i 0
+                end
+              done
+          | Some vx, None ->
+              for i = 0 to n - 1 do
+                let by = if A.unsafe_get py i <> 0 then 1 else 0 in
+                if by = ab then begin
+                  A.unsafe_set out i ab;
+                  A.unsafe_set valid i 1
+                end
+                else if A.unsafe_get vx i <> 0 then begin
+                  let bx = if A.unsafe_get px i <> 0 then 1 else 0 in
+                  A.unsafe_set out i (if bx = ab then ab else non_ab);
+                  A.unsafe_set valid i 1
+                end
+                else begin
+                  has_null := true;
+                  A.unsafe_set out i 0;
+                  A.unsafe_set valid i 0
+                end
+              done
+          | None, Some vy ->
+              for i = 0 to n - 1 do
+                let bx = if A.unsafe_get px i <> 0 then 1 else 0 in
+                if bx = ab then begin
+                  A.unsafe_set out i ab;
+                  A.unsafe_set valid i 1
+                end
+                else if A.unsafe_get vy i <> 0 then begin
+                  let by = if A.unsafe_get py i <> 0 then 1 else 0 in
+                  A.unsafe_set out i (if by = ab then ab else non_ab);
+                  A.unsafe_set valid i 1
+                end
+                else begin
+                  has_null := true;
+                  A.unsafe_set out i 0;
+                  A.unsafe_set valid i 0
+                end
+              done
+          | None, None -> assert false);
+          Col (if !has_null then Column.of_bools ~validity:valid out else Column.of_bools out))
 
 (* Minimum or maximum of int lists, typed; other element types are generic. *)
 and list_extremum : type a. Batch.t -> min:bool -> a list Rexpr.t -> a v =

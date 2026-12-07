@@ -2,6 +2,9 @@ module C = Geom.Coords
 module B = Geom.Builder
 module P = Predicates
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 type way = { id : int; first_node : int; last_node : int; coords : C.t }
 type side = Left | Right | Bottom | Top
 

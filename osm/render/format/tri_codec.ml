@@ -9,6 +9,10 @@
 
 let format_error fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
+(* Integer [min] and [max]: the polymorphic ones call generic [compare_val]. *)
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 (* ---- Encoding ---- *)
 
 type failure = Repeated_vertex | Shared_edge | Interior_vertex | Open_boundary | Not_a_disc | Against_walk | Round_trip
@@ -140,14 +144,18 @@ let ht_find sc mask k =
   done;
   !res
 
-let ensure_int a n v =
+let ensure_int (a : int array) n (v : int) =
   let a = if Array.length a >= n then a else Array.make (max n (2 * Array.length a)) v in
-  Array.fill a 0 n v;
+  for i = 0 to n - 1 do
+    Array.unsafe_set a i v
+  done;
   a
 
-let ensure_bool a n v =
+let ensure_bool (a : bool array) n (v : bool) =
   let a = if Array.length a >= n then a else Array.make (max n (2 * Array.length a)) v in
-  Array.fill a 0 n v;
+  for i = 0 to n - 1 do
+    Array.unsafe_set a i v
+  done;
   a
 
 let twins_into sc tris =
@@ -167,7 +175,7 @@ let twins_into sc tris =
         let w0 = Array.unsafe_get tris g0
         and w1 = Array.unsafe_get tris (g0 + 1)
         and w2 = Array.unsafe_get tris (g0 + 2) in
-        let check h u v g a b =
+        let check h (u : int) (v : int) g (a : int) (b : int) =
           if a = u && b = v then fail Shared_edge;
           if a = v && b = u then begin
             Array.unsafe_set out h g;
@@ -223,17 +231,17 @@ let twins_into sc tris =
     out
   end
 
-(* The boundary loops: arrays of the half-edges without a twin ([twin h < 0]), each
+(* The boundary loops: arrays of the half-edges without a twin ([twin.(h) < 0]), each
    followed by the boundary half-edge leaving its end, found by turning round that
    point through its fan. *)
-let trace_into sc n twin =
+let trace_into sc n (twin : int array) =
   let nxt = ensure_int sc.nxt n (-1) in
   sc.nxt <- nxt;
   for h = 0 to n - 1 do
-    if twin h < 0 then begin
+    if Array.unsafe_get twin h < 0 then begin
       let h1 = ref (next h) and guard = ref 0 in
-      while twin !h1 >= 0 do
-        h1 := next (twin !h1);
+      while Array.unsafe_get twin !h1 >= 0 do
+        h1 := next (Array.unsafe_get twin !h1);
         incr guard;
         if !guard > n then fail Open_boundary
       done;
@@ -265,7 +273,7 @@ let trace_into sc n twin =
 (* The loop and the position in it of every corner (each corner of a fan has the
    position of the boundary half-edge that starts the fan); -1 for a corner on no
    loop, a point inside. *)
-let fans_into sc n twin loops =
+let fans_into sc n (twin : int array) loops =
   let pos = ensure_int sc.pos n (-1) and loop_of = ensure_int sc.loop_of n (-1) in
   sc.pos <- pos;
   sc.loop_of <- loop_of;
@@ -275,12 +283,12 @@ let fans_into sc n twin loops =
         (fun p h ->
           Array.unsafe_set pos h p;
           Array.unsafe_set loop_of h l;
-          let x = ref (twin (prev h)) in
+          let x = ref (Array.unsafe_get twin (prev h)) in
           while !x >= 0 do
             if Array.unsafe_get pos !x >= 0 then fail Not_a_disc;
             Array.unsafe_set pos !x p;
             Array.unsafe_set loop_of !x l;
-            x := twin (prev !x)
+            x := Array.unsafe_get twin (prev !x)
           done)
         loop)
     loops;
@@ -317,9 +325,8 @@ let encode_feature_with sc tris =
     done;
     let nt = n / 3 in
     let twin = twins_into sc tris in
-    let twin_of h = Array.unsafe_get twin h in
-    let loops = trace_into sc n twin_of in
-    let ring_of, ring_pos = fans_into sc n twin_of loops in
+    let loops = trace_into sc n twin in
+    let ring_of, ring_pos = fans_into sc n twin loops in
     for h = 0 to n - 1 do
       if Array.unsafe_get ring_of h < 0 then fail Interior_vertex
     done;
@@ -368,7 +375,6 @@ let encode_feature_with sc tris =
       else begin
         (* The cuts: interior edges joining two loops not yet joined. *)
         let lpar = Array.init nl Fun.id in
-        let cut = Array.make n false in
         let any_cut = ref false in
         for h = 0 to n - 1 do
           let h' = Array.unsafe_get twin h in
@@ -377,14 +383,13 @@ let encode_feature_with sc tris =
             and b = find lpar (Array.unsafe_get ring_of (next h)) in
             if a <> b then begin
               Array.unsafe_set lpar a b;
-              Array.unsafe_set cut h true;
-              Array.unsafe_set cut h' true;
+              Array.unsafe_set twin h (-1);
+              Array.unsafe_set twin h' (-1);
               any_cut := true
             end
           end
         done;
-        let twin_cut h = if Array.unsafe_get cut h then -1 else Array.unsafe_get twin h in
-        let walks = if !any_cut then trace_into sc n twin_cut else loops in
+        let walks = if !any_cut then trace_into sc n twin else loops in
         if Array.length walks <> !ncomp then fail Not_a_disc;
         (* Walk [c] is component [c]'s, rotated to start at a jump. *)
         let by_comp = Array.make !ncomp [||] in
@@ -395,7 +400,7 @@ let encode_feature_with sc tris =
             let r = rotation_loop tris loop and m = Array.length loop in
             by_comp.(c) <- if r = 0 then loop else Array.init m (fun i -> Array.unsafe_get loop ((i + r) mod m)))
           walks;
-        let walk_of, wpos = fans_into sc n twin_cut by_comp in
+        let walk_of, wpos = fans_into sc n twin by_comp in
         (by_comp, walk_of, wpos)
       end
     in

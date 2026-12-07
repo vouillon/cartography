@@ -2,6 +2,8 @@ module A = Bigarray.Array1
 module B = Engine_buffer
 module C = Codec
 
+let min (a : int) (b : int) = if a <= b then a else b
+
 let fail = Storage_error.fail
 
 (* ---- Encoding ---- *)

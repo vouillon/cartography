@@ -2,6 +2,9 @@ open Engine
 module F = Osm_geometry.Feature_tables
 module Rules = Osm_geometry.Rules
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 (* ---- Pairing the ends at a node ---- *)
 
 type end_ = { way : int; last : bool; dx : float; dy : float }

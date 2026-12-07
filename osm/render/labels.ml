@@ -5,6 +5,9 @@ module P = F.Polygons
 module Rules = Osm_geometry.Rules
 module Geom = Spatial_geom.Geom
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
 (* ---- Projected integer coordinates (as Tiers): x the longitude in 1e-7 degree, y the
    Mercator y in the same units, so that distances are the same in every direction. ---- *)
 

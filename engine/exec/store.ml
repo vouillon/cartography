@@ -1,5 +1,7 @@
 module CF = Engine_storage.Column_file
 
+let min (a : int) (b : int) = if a <= b then a else b
+
 let columns_bytes (cols : Column.any array) =
   Array.fold_left (fun n (Column.Any c) -> n + Column.bytes c) 0 cols
 
