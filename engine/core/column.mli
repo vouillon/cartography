@@ -36,6 +36,10 @@ val bytes : _ t -> int
 val get : 'a t -> int -> 'a
 (** The value at a row. Meaningless if the row is null. *)
 
+val getter : 'a t -> int -> 'a
+(** Specialised row reader for repeated calls over the same column. Meaningless if the
+    row is null; caller guarantees [0 <= i < length c]. *)
+
 val get_int_array : int list t -> int -> int array
 (** Reads an [int list] row directly into an [int array] without an intermediate list.
     Meaningless if the row is null. *)

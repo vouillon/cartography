@@ -29,10 +29,102 @@ let rec get : type a. a t -> int -> a =
   | Floats b -> A.get b i
   | Bools b -> A.get b i <> 0
   | Strings { codes; dict } -> Dict.get dict (Int32.to_int (A.get codes i))
-  | Lists { offsets; values } ->
+  | Lists { offsets; values } -> (
       let lo = Int64.to_int (A.get offsets i)
       and hi = Int64.to_int (A.get offsets (i + 1)) in
-      List.init (hi - lo) (fun k -> get values (lo + k))
+      match values.data with
+      | Ints b ->
+          let rec loop k acc =
+            if k < lo then acc else loop (k - 1) (Int64.to_int (A.unsafe_get b k) :: acc)
+          in
+          loop (hi - 1) []
+      | Ints32 b ->
+          let rec loop k acc =
+            if k < lo then acc else loop (k - 1) (Int32.to_int (A.unsafe_get b k) :: acc)
+          in
+          loop (hi - 1) []
+      | Floats b ->
+          let rec loop k acc =
+            if k < lo then acc else loop (k - 1) (A.unsafe_get b k :: acc)
+          in
+          loop (hi - 1) []
+      | Bools b ->
+          let rec loop k acc =
+            if k < lo then acc else loop (k - 1) ((A.unsafe_get b k <> 0) :: acc)
+          in
+          loop (hi - 1) []
+      | Strings { codes; dict } ->
+          let rec loop k acc =
+            if k < lo then acc
+            else loop (k - 1) (Dict.get dict (Int32.to_int (A.unsafe_get codes k)) :: acc)
+          in
+          loop (hi - 1) []
+      | Lists _ ->
+          let rec loop k acc =
+            if k < lo then acc else loop (k - 1) (get values k :: acc)
+          in
+          loop (hi - 1) [])
+
+let rec getter : type a. a t -> int -> a =
+ fun c ->
+  match c.data with
+  | Ints b -> fun i -> Int64.to_int (A.unsafe_get b i)
+  | Ints32 b -> fun i -> Int32.to_int (A.unsafe_get b i)
+  | Floats b -> fun i -> A.unsafe_get b i
+  | Bools b -> fun i -> A.unsafe_get b i <> 0
+  | Strings { codes; dict } -> fun i -> Dict.get dict (Int32.to_int (A.unsafe_get codes i))
+  | Lists { offsets; values } -> (
+      match values.data with
+      | Ints b ->
+          fun i ->
+            let lo = Int64.to_int (A.unsafe_get offsets i)
+            and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+            let rec loop k acc =
+              if k < lo then acc else loop (k - 1) (Int64.to_int (A.unsafe_get b k) :: acc)
+            in
+            loop (hi - 1) []
+      | Ints32 b ->
+          fun i ->
+            let lo = Int64.to_int (A.unsafe_get offsets i)
+            and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+            let rec loop k acc =
+              if k < lo then acc else loop (k - 1) (Int32.to_int (A.unsafe_get b k) :: acc)
+            in
+            loop (hi - 1) []
+      | Floats b ->
+          fun i ->
+            let lo = Int64.to_int (A.unsafe_get offsets i)
+            and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+            let rec loop k acc =
+              if k < lo then acc else loop (k - 1) (A.unsafe_get b k :: acc)
+            in
+            loop (hi - 1) []
+      | Bools b ->
+          fun i ->
+            let lo = Int64.to_int (A.unsafe_get offsets i)
+            and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+            let rec loop k acc =
+              if k < lo then acc else loop (k - 1) ((A.unsafe_get b k <> 0) :: acc)
+            in
+            loop (hi - 1) []
+      | Strings { codes; dict } ->
+          fun i ->
+            let lo = Int64.to_int (A.unsafe_get offsets i)
+            and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+            let rec loop k acc =
+              if k < lo then acc
+              else loop (k - 1) (Dict.get dict (Int32.to_int (A.unsafe_get codes k)) :: acc)
+            in
+            loop (hi - 1) []
+      | Lists _ ->
+          let gv = getter values in
+          fun i ->
+            let lo = Int64.to_int (A.unsafe_get offsets i)
+            and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+            let rec loop k acc =
+              if k < lo then acc else loop (k - 1) (gv k :: acc)
+            in
+            loop (hi - 1) [])
 
 let get_int_array (c : int list t) i =
   let (Lists { offsets; values }) = c.data in
@@ -410,7 +502,78 @@ module Builder = struct
         s.codes <- grow B.int32 s.codes (n + 1);
         A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v))
     | Lists s ->
-        List.iter (add s.values) v;
+        (match (s.values.nullable, s.values.store) with
+        | false, Ints vs ->
+            let m = List.length v in
+            if m > 0 then begin
+              let base = s.values.length in
+              if vs.is32 then begin
+                ensure_i32 vs (base + m);
+                let rec go idx = function
+                  | [] -> ()
+                  | x :: xs ->
+                      if fits_i32 x then begin
+                        A.unsafe_set vs.buf32 idx (Int32.of_int x);
+                        go (idx + 1) xs
+                      end
+                      else begin
+                        promote_i64 vs ~len:idx ~needed:(base + m);
+                        let buf64 = vs.buf64 in
+                        let rec go64 idx = function
+                          | [] -> ()
+                          | y :: ys ->
+                              A.unsafe_set buf64 idx (Int64.of_int y);
+                              go64 (idx + 1) ys
+                        in
+                        go64 idx (x :: xs)
+                      end
+                in
+                go base v
+              end
+              else begin
+                ensure_i64 vs (base + m);
+                let buf64 = vs.buf64 in
+                let rec go64 idx = function
+                  | [] -> ()
+                  | x :: xs ->
+                      A.unsafe_set buf64 idx (Int64.of_int x);
+                      go64 (idx + 1) xs
+                in
+                go64 base v
+              end;
+              s.values.length <- base + m
+            end
+        | false, Floats vs ->
+            let m = List.length v in
+            if m > 0 then begin
+              let base = s.values.length in
+              vs.buf <- grow B.float64 vs.buf (base + m);
+              let buf = vs.buf in
+              let rec go idx = function
+                | [] -> ()
+                | x :: xs ->
+                    A.unsafe_set buf idx x;
+                    go (idx + 1) xs
+              in
+              go base v;
+              s.values.length <- base + m
+            end
+        | false, Strings vs ->
+            let m = List.length v in
+            if m > 0 then begin
+              let base = s.values.length in
+              vs.codes <- grow B.int32 vs.codes (base + m);
+              let codes = vs.codes and dict = vs.dict in
+              let rec go idx = function
+                | [] -> ()
+                | x :: xs ->
+                    A.unsafe_set codes idx (Int32.of_int (Dict.add dict x));
+                    go (idx + 1) xs
+              in
+              go base v;
+              s.values.length <- base + m
+            end
+        | _ -> List.iter (add s.values) v);
         s.offsets <- grow B.int64 s.offsets (n + 2);
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length));
     b.length <- n + 1
