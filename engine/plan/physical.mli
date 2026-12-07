@@ -47,6 +47,8 @@ type op =
           output appends one column per function. *)
   | Limit of int
   | Union  (** The rows of each input in turn. *)
+  | Merge_union of int list
+      (** K-way stable merge of inputs each already sorted by the key positions. *)
   | Flat_map of {
       name : string;
       inputs : Rexpr.any array;  (** Arguments of the function, over the input. *)

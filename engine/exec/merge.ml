@@ -326,6 +326,303 @@ let merge_gen ~strict ~batch_size ~keys (types : Type.any array) (sources : sour
 
 let merge ~batch_size ~keys types sources emit = merge_gen ~strict:false ~batch_size ~keys types sources emit
 
+let merge_sink ~batch_size ~keys ~stream_idx (types : Type.any array) (sources : source array)
+    (sink : Sink.t) : Sink.t =
+  let k = Array.length sources in
+  let is_int_col idx = match types.(idx) with Type.Any Type.Int -> true | _ -> false in
+  let k0_idx, k1_idx, rest_keys =
+    match keys with
+    | k0 :: k1 :: rest when is_int_col k0 && is_int_col k1 -> (k0, k1, rest)
+    | k0 :: rest when is_int_col k0 -> (k0, -1, rest)
+    | _ -> (-1, -1, keys)
+  in
+  let k0_col = Array.make k K_other in
+  let k1_col = Array.make k K_other in
+  let k0_fast = Array.make k false in
+  let k1_fast = Array.make k false in
+  let cur_k0 = Array.make k 0 in
+  let cur_k1 = Array.make k 0 in
+  let refresh_pos i =
+    let s = Array.unsafe_get sources i in
+    let p = s.pos in
+    if p < s.len then begin
+      if Array.unsafe_get k0_fast i then begin
+        let v =
+          match Array.unsafe_get k0_col i with
+          | K_i64 x -> Int64.to_int (A.unsafe_get x p)
+          | K_i32 x -> Int32.to_int (A.unsafe_get x p)
+          | K_other -> 0
+        in
+        Array.unsafe_set cur_k0 i v
+      end;
+      if Array.unsafe_get k1_fast i then begin
+        let v =
+          match Array.unsafe_get k1_col i with
+          | K_i64 x -> Int64.to_int (A.unsafe_get x p)
+          | K_i32 x -> Int32.to_int (A.unsafe_get x p)
+          | K_other -> 0
+        in
+        Array.unsafe_set cur_k1 i v
+      end
+    end
+  in
+  let setup_cols i cols =
+    if k0_idx >= 0 then begin
+      let kc = extract_key_col cols k0_idx in
+      Array.unsafe_set k0_col i kc;
+      Array.unsafe_set k0_fast i (kc <> K_other)
+    end;
+    if k1_idx >= 0 then begin
+      let kc = extract_key_col cols k1_idx in
+      Array.unsafe_set k1_col i kc;
+      Array.unsafe_set k1_fast i (kc <> K_other)
+    end;
+    refresh_pos i
+  in
+  let refill_i i =
+    let s = Array.unsafe_get sources i in
+    let ok = refill s in
+    if ok then setup_cols i s.cols
+    else begin
+      Array.unsafe_set k0_col i K_other;
+      Array.unsafe_set k1_col i K_other;
+      Array.unsafe_set k0_fast i false;
+      Array.unsafe_set k1_fast i false
+    end;
+    ok
+  in
+  for i = 0 to k - 1 do
+    if i <> stream_idx then ignore (refill_i i : bool)
+  done;
+  let beats =
+    if k0_idx >= 0 && k1_idx < 0 && rest_keys = [] then
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else if Array.unsafe_get k0_fast a && Array.unsafe_get k0_fast b then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          ka < kb || (ka = kb && a < b)
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+    else if k0_idx >= 0 && k1_idx >= 0 && rest_keys = [] then
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else if Array.unsafe_get k0_fast a && Array.unsafe_get k0_fast b then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          if ka <> kb then ka < kb
+          else if Array.unsafe_get k1_fast a && Array.unsafe_get k1_fast b then
+            let k1a = Array.unsafe_get cur_k1 a and k1b = Array.unsafe_get cur_k1 b in
+            k1a < k1b || (k1a = k1b && a < b)
+          else
+            let c = compare_column sa.cols.(k1_idx) sa.pos sb.cols.(k1_idx) sb.pos in
+            c < 0 || (c = 0 && a < b)
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+    else if k0_idx >= 0 then
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else if Array.unsafe_get k0_fast a && Array.unsafe_get k0_fast b then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          if ka <> kb then ka < kb
+          else if k1_idx >= 0 && Array.unsafe_get k1_fast a && Array.unsafe_get k1_fast b then
+            let k1a = Array.unsafe_get cur_k1 a and k1b = Array.unsafe_get cur_k1 b in
+            if k1a <> k1b then k1a < k1b
+            else
+              let c = compare_rows rest_keys sa.cols sa.pos sb.cols sb.pos in
+              c < 0 || (c = 0 && a < b)
+          else
+            let tail = if k1_idx >= 0 then k1_idx :: rest_keys else rest_keys in
+            let c = compare_rows tail sa.cols sa.pos sb.cols sb.pos in
+            c < 0 || (c = 0 && a < b)
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+    else
+      fun a b ->
+        let sa = Array.unsafe_get sources a and sb = Array.unsafe_get sources b in
+        if sa.pos >= sa.len then false
+        else if sb.pos >= sb.len then true
+        else
+          let c = compare_rows keys sa.cols sa.pos sb.cols sb.pos in
+          c < 0 || (c = 0 && a < b)
+  in
+  let tree = Array.make (max 1 k) (-1) in
+  let rec build node =
+    if node >= k then node - k
+    else
+      let l = build (2 * node) and r = build ((2 * node) + 1) in
+      if beats l r then begin
+        tree.(node) <- r;
+        l
+      end
+      else begin
+        tree.(node) <- l;
+        r
+      end
+  in
+  let started = ref false in
+  let winner = ref (-1) in
+  let replay () =
+    let w = ref !winner and node = ref ((!winner + k) / 2) in
+    while !node >= 1 do
+      let other = Array.unsafe_get tree !node in
+      if beats other !w then begin
+        Array.unsafe_set tree !node !w;
+        w := other
+      end;
+      node := !node lsr 1
+    done;
+    winner := !w
+  in
+  let builders = ref None in
+  let rows = ref 0 in
+  let persistent = ref [] in
+  let use_transient = ref false in
+  let builder_set (cols : Column.any array) =
+    match !builders with
+    | Some bs -> bs
+    | None ->
+        persistent := [];
+        let transient = !use_transient in
+        use_transient := false;
+        let bs =
+          Array.mapi
+            (fun j (Type.Any ty) ->
+              let dict = match cols.(j) with Column.Any c -> Column.dict c in
+              let dict =
+                match dict with
+                | Some d when Dict.persistent d ->
+                    if transient then None
+                    else begin
+                      persistent := (j, d) :: !persistent;
+                      Some d
+                    end
+                | _ -> dict
+              in
+              Column.Builder.Any (Column.Builder.create ~capacity:batch_size ?dict ty))
+            types
+        in
+        builders := Some bs;
+        bs
+  in
+  let flush () =
+    match !builders with
+    | Some bs when !rows > 0 ->
+        sink.push
+          {
+            Batch.length = !rows;
+            columns = Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) bs;
+            selection = None;
+          };
+        builders := None;
+        rows := 0
+    | _ -> ()
+  in
+  let append (s : source) pos len =
+    let mismatch =
+      !builders <> None
+      && List.exists
+           (fun (j, d) ->
+             match s.cols.(j) with
+             | Column.Any c -> (
+                 match Column.dict c with Some d' when d' == d -> false | _ -> true))
+           !persistent
+    in
+    if mismatch then begin
+      if !rows < 256 then use_transient := true;
+      flush ()
+    end;
+    let bs = builder_set s.cols in
+    Array.iteri
+      (fun j (Column.Builder.Any b) ->
+        Column.Builder.append b (Column.cast (Column.Builder.ty b) s.cols.(j)) ~pos ~len)
+      bs;
+    rows := !rows + len;
+    if !rows >= batch_size then flush ()
+  in
+  let stream_src = Array.unsafe_get sources stream_idx in
+  let push (b : Batch.t) =
+    let b = Keys.compact b in
+    if b.length > 0 then begin
+      stream_src.cols <- b.columns;
+      stream_src.pos <- 0;
+      stream_src.len <- b.length;
+      setup_cols stream_idx b.columns;
+      if not !started then begin
+        started := true;
+        winner := if k = 1 then 0 else build 1
+      end
+      else if k > 1 then replay ();
+      while alive stream_src do
+        let w = !winner in
+        let sw = Array.unsafe_get sources w in
+        let start = sw.pos in
+        let limit = min sw.len (start + (batch_size - !rows)) in
+        sw.pos <- start + 1;
+        if k > 1 then begin
+          let continue = ref true in
+          while !continue && sw.pos < limit do
+            refresh_pos w;
+            replay ();
+            if !winner = w then sw.pos <- sw.pos + 1 else continue := false
+          done
+        end
+        else sw.pos <- limit;
+        append sw start (sw.pos - start);
+        if !winner = w then begin
+          if w = stream_idx then begin
+            if sw.pos < sw.len then begin
+              refresh_pos w;
+              if k > 1 then replay ()
+            end
+          end
+          else begin
+            if sw.pos >= sw.len then ignore (refill_i w : bool) else refresh_pos w;
+            if k > 1 then replay ()
+          end
+        end
+      done;
+      stream_src.cols <- [||]
+    end
+  in
+  let finish () =
+    if k > 0 then begin
+      if not !started then winner := if k = 1 then 0 else build 1
+      else if k > 1 then replay ();
+      while alive (Array.unsafe_get sources !winner) do
+        let w = !winner in
+        let sw = Array.unsafe_get sources w in
+        let start = sw.pos in
+        let limit = min sw.len (start + (batch_size - !rows)) in
+        sw.pos <- start + 1;
+        if k > 1 then begin
+          let continue = ref true in
+          while !continue && sw.pos < limit do
+            refresh_pos w;
+            replay ();
+            if !winner = w then sw.pos <- sw.pos + 1 else continue := false
+          done
+        end
+        else sw.pos <- limit;
+        append sw start (sw.pos - start);
+        if !winner = w then begin
+          if sw.pos >= sw.len then ignore (refill_i w : bool) else refresh_pos w;
+          if k > 1 then replay ()
+        end
+      done
+    end;
+    flush ();
+    sink.finish ()
+  in
+  { Sink.push; finish }
+
 (* ---- Parallel merge ----
 
    The rows are cut into ranges of keys: splitter keys are taken among the first rows of

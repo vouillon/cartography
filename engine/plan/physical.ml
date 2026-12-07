@@ -16,6 +16,7 @@ type op =
   | Window of { within : int list; order_by : string list; funcs : Rexpr.any_win array }
   | Limit of int
   | Union
+  | Merge_union of int list
   | Flat_map of {
       name : string;
       inputs : Rexpr.any array;
@@ -98,22 +99,58 @@ let scan table schema =
     inputs = [];
   }
 
-let sort keys input =
+let rec sort keys input =
   let key_ids = ids_of input.schema keys in
-  {
-    op = Sort keys;
-    schema = input.schema;
-    props =
-      {
-        input.props with
-        sorted_by = dedupe (key_ids @ input.props.sorted_by);
-        monotone = [];
-      };
-    inputs = [ input ];
-  }
+  let make_merge_union u_keys u_schema u_inputs =
+    let sorted_inputs =
+      List.map (fun b -> ensure_sorted b (ids_of b.schema u_keys)) u_inputs
+    in
+    {
+      op = Merge_union u_keys;
+      schema = u_schema;
+      props = { sorted_by = ids_of u_schema u_keys; unique = []; monotone = [] };
+      inputs = sorted_inputs;
+    }
+  in
+  let any_sorted u_keys u_inputs =
+    List.length u_inputs >= 2
+    && List.exists (fun b -> satisfies b.props (ids_of b.schema u_keys)) u_inputs
+  in
+  let default () =
+    {
+      op = Sort keys;
+      schema = input.schema;
+      props =
+        {
+          input.props with
+          sorted_by = dedupe (key_ids @ input.props.sorted_by);
+          monotone = [];
+        };
+      inputs = [ input ];
+    }
+  in
+  match (input.op, input.inputs) with
+  | Union, u_inputs when any_sorted keys u_inputs ->
+      make_merge_union keys input.schema u_inputs
+  | Project exprs, [ { op = Union; inputs = u_inputs; schema = u_schema; _ } ]
+    when Array.for_all (function Rexpr.Any (Rexpr.Input _) -> true | _ -> false) exprs ->
+      let src_of j =
+        match exprs.(j) with Rexpr.Any (Rexpr.Input (_, src)) -> src | _ -> assert false
+      in
+      let u_keys = List.map src_of keys in
+      if any_sorted u_keys u_inputs then
+        let u' = make_merge_union u_keys u_schema u_inputs in
+        {
+          op = Project exprs;
+          schema = input.schema;
+          props = restrict u'.props (Schema.ids input.schema);
+          inputs = [ u' ];
+        }
+      else default ()
+  | _ -> default ()
 
 (* [input] sorted by the column ids [ids], adding a sort if needed. *)
-let ensure_sorted input ids =
+and ensure_sorted input ids =
   if satisfies input.props ids then input else sort (positions_of input.schema ids) input
 
 let project exprs schema input =
@@ -365,6 +402,9 @@ let rec push_filter pred (p : t) =
   | Union, inputs ->
       let pushed = List.map (push_filter pred) inputs in
       { p with op = Union; inputs = pushed; props = union_props p.schema pushed }
+  | Merge_union keys, inputs ->
+      let pushed = List.map (push_filter pred) inputs in
+      { p with op = Merge_union keys; inputs = pushed }
   | Project exprs, [ input ] ->
       let refs = Rexpr.inputs pred in
       let all_passthrough =
@@ -603,6 +643,30 @@ let rec prune p needed =
           }
       in
       node Union (List.map exactly inputs) kept
+  | Merge_union keys, inputs ->
+      let kept = List.sort_uniq compare (keys @ needed) in
+      let exactly input =
+        let input, m = prune input kept in
+        if kept_of m = kept && Array.length input.schema = List.length kept then input
+        else
+          let exprs =
+            List.map
+              (fun i ->
+                let (Type.Any ty) = input.schema.(m.(i)).Schema.ty in
+                Rexpr.Any (Rexpr.Input (ty, m.(i))))
+              kept
+          in
+          let schema = Array.of_list (List.map (fun i -> input.schema.(m.(i))) kept) in
+          {
+            op = Project (Array.of_list exprs);
+            schema;
+            props = restrict input.props (Schema.ids schema);
+            inputs = [ input ];
+          }
+      in
+      let m = Array.make width (-1) in
+      List.iteri (fun j i -> m.(i) <- j) kept;
+      node (Merge_union (remap m keys)) (List.map exactly inputs) kept
   | Flat_map { name; inputs; passthrough; outputs; origin; kept; ordinal; f }, [ input ] ->
       let np = List.length passthrough and nk = List.length kept in
       let pass = Array.of_list passthrough and kept_a = Array.of_list kept in
@@ -726,6 +790,7 @@ let op_to_string p =
            (Array.to_list funcs))
   | Limit n -> Printf.sprintf "limit %d" n
   | Union -> "union"
+  | Merge_union ks -> "merge_union by " ^ keys p.schema ks
   | Flat_map { name; inputs; outputs; kept; ordinal; _ } ->
       Printf.sprintf "flat_map %s(%s) -> %s%s" name
         (String.concat ", "

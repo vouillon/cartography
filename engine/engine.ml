@@ -312,7 +312,7 @@ module Plan = struct
     | P.Physical.Distinct -> Distinct
     | P.Physical.Window _ -> Window
     | P.Physical.Limit _ -> Limit
-    | P.Physical.Union -> Union
+    | P.Physical.Union | P.Physical.Merge_union _ -> Union
     | P.Physical.Flat_map { name; _ } -> Flat_map name
 
   let scanned_columns (p : t) =

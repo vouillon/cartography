@@ -607,6 +607,54 @@ and run_sequential ctx (p : Physical.t) sink =
       (* Each input in turn, finished once at the end. *)
       List.iter (fun input -> run_ctx ctx input { sink with finish = ignore }) inputs;
       sink.finish ()
+  | Physical.Merge_union keys, inputs -> (
+      match inputs with
+      | [] -> sink.finish ()
+      | [ input ] -> run_ctx ctx input sink
+      | _ ->
+          let inp = Array.of_list inputs in
+          let k = Array.length inp in
+          let ts = types p.schema in
+          (* Stream one already-sorted non-Scan input live (avoiding copying it to a
+             store); materialize/open the remaining inputs as stores. *)
+          let is_scan (n : Physical.t) = match n.op with Physical.Scan _ -> true | _ -> false in
+          let is_sort (n : Physical.t) = match n.op with Physical.Sort _ -> true | _ -> false in
+          let stream_idx =
+            let rec find pred i =
+              if i >= k then None else if pred inp.(i) then Some i else find pred (i + 1)
+            in
+            match find (fun n -> (not (is_scan n)) && not (is_sort n)) 0 with
+            | Some i -> i
+            | None -> ( match find (fun n -> not (is_scan n)) 0 with Some i -> i | None -> 0)
+          in
+          let stores = Array.make k None in
+          let free_stores () =
+            Array.iter (Option.iter Store.free) stores
+          in
+          Fun.protect ~finally:free_stores (fun () ->
+              let sources =
+                Array.init k (fun j ->
+                    if j = stream_idx then Merge.source (fun () -> None)
+                    else
+                      let st =
+                        match inp.(j).op with
+                        | Physical.Scan { table; columns } ->
+                            Store.of_table ctx.scratch ts table columns
+                        | _ -> store ctx inp.(j)
+                      in
+                      stores.(j) <- Some st;
+                      let nchunks = Store.chunk_count st in
+                      let c = ref 0 in
+                      Merge.source (fun () ->
+                          if !c < nchunks then begin
+                            let cols = Store.read st !c in
+                            incr c;
+                            Some cols
+                          end
+                          else None))
+              in
+              run_ctx ctx inp.(stream_idx)
+                (Merge.merge_sink ~batch_size ~keys ~stream_idx ts sources sink)))
   | _ -> invalid_arg "Exec.run: malformed plan"
 
 (* A plain scan of a stored table (several chunks) whose rows and index would take more

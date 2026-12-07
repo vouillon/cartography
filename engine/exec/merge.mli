@@ -12,6 +12,18 @@ val merge :
     lower-numbered source come first: merging the runs of a stable sort in input order
     gives the order of the stable sort. Output batches have at most [batch_size] rows. *)
 
+val merge_sink :
+  batch_size:int ->
+  keys:int list ->
+  stream_idx:int ->
+  Type.any array ->
+  source array ->
+  Sink.t ->
+  Sink.t
+(** Push-driven k-way merge: returns a sink receiving sorted batches for source
+    [stream_idx] and merging them on the fly with the remaining pull [sources], preserving
+    exact source-index tie-breaking order. *)
+
 val compare_rows : int list -> Column.any array -> int -> Column.any array -> int -> int
 
 (** {1 Parallel merge} *)

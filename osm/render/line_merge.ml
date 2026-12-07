@@ -171,23 +171,161 @@ let chains_with_cycles ?(directed = false) links =
   done;
   out
 
+(* Flat-array variant of [chains_with_cycles] taking packed end codes [2 * way + last],
+   returning [(member, chain, seq, reversed_01, cycle_01)] directly with zero tuple or
+   record allocations per link or way. *)
+let chains_flat ?(directed = false) (raw_a : int array) (raw_b : int array) =
+  let nl = Array.length raw_a in
+  let ways =
+    let a = Array.make (2 * nl) 0 in
+    for i = 0 to nl - 1 do
+      Array.unsafe_set a (2 * i) (way_of (Array.unsafe_get raw_a i));
+      Array.unsafe_set a ((2 * i) + 1) (way_of (Array.unsafe_get raw_b i))
+    done;
+    Array.sort Int.compare a;
+    let k = ref 0 in
+    for i = 0 to (2 * nl) - 1 do
+      let w = Array.unsafe_get a i in
+      if i = 0 || w <> Array.unsafe_get a (!k - 1) then begin
+        Array.unsafe_set a !k w;
+        incr k
+      end
+    done;
+    Array.sub a 0 !k
+  in
+  let k = Array.length ways in
+  let index w =
+    let lo = ref 0 and hi = ref (k - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi) lsr 1 in
+      if Array.unsafe_get ways mid < w then lo := mid + 1 else hi := mid
+    done;
+    !lo
+  in
+  let partner = Array.make (2 * k) (-1) in
+  let link e f =
+    let g = Array.unsafe_get partner e in
+    if g >= 0 && g <> f then invalid_arg "Line_merge.chains: an end with two partners"
+    else Array.unsafe_set partner e f
+  in
+  for i = 0 to nl - 1 do
+    let ea = Array.unsafe_get raw_a i and eb = Array.unsafe_get raw_b i in
+    let w = way_of ea and v = way_of eb in
+    if w = v then invalid_arg "Line_merge.chains: a way linked to itself";
+    let e = (2 * index w) + (ea land 1) and f = (2 * index v) + (eb land 1) in
+    link e f;
+    link f e
+  done;
+  let visited = Array.make k false in
+  let out_ch = Array.make k 0
+  and out_sq = Array.make k 0
+  and out_rv = Array.make k 0
+  and out_cy = Array.make k 0 in
+  let mem_idx = ref (Array.make 16 0) and mem_rev = ref (Array.make 16 0) and count = ref 0 in
+  let add i rev =
+    let c = !count in
+    if c = Array.length !mem_idx then begin
+      let cap = max 16 (2 * c) in
+      let a = Array.make cap 0 and b = Array.make cap 0 in
+      Array.blit !mem_idx 0 a 0 c;
+      Array.blit !mem_rev 0 b 0 c;
+      mem_idx := a;
+      mem_rev := b
+    end;
+    Array.unsafe_set !mem_idx c i;
+    Array.unsafe_set !mem_rev c rev;
+    count := c + 1
+  in
+  let walk ~cycle i rev =
+    count := 0;
+    let i = ref i and rev = ref rev and go = ref true in
+    while !go do
+      Array.unsafe_set visited !i true;
+      add !i !rev;
+      let exit = (2 * !i) + (1 - !rev) in
+      let e = Array.unsafe_get partner exit in
+      if e < 0 then go := false
+      else begin
+        let v = e lsr 1 in
+        if Array.unsafe_get visited v then go := false
+        else begin
+          i := v;
+          rev := e land 1
+        end
+      end
+    done;
+    let mi = !mem_idx and mr = !mem_rev and n = !count in
+    let first = ref max_int in
+    for s = 0 to n - 1 do
+      let j = Array.unsafe_get mi s in
+      if j < !first then first := j
+    done;
+    let chain = Array.unsafe_get ways !first in
+    for seq = 0 to n - 1 do
+      let j = Array.unsafe_get mi seq in
+      Array.unsafe_set out_ch j chain;
+      Array.unsafe_set out_sq j seq;
+      Array.unsafe_set out_rv j (Array.unsafe_get mr seq);
+      Array.unsafe_set out_cy j cycle
+    done
+  in
+  for i = 0 to k - 1 do
+    if not (Array.unsafe_get visited i) then begin
+      let first_free = Array.unsafe_get partner (2 * i) < 0
+      and last_free = Array.unsafe_get partner ((2 * i) + 1) < 0 in
+      if first_free then walk ~cycle:0 i 0
+      else if last_free && not directed then walk ~cycle:0 i 1
+    end
+  done;
+  for i = 0 to k - 1 do
+    if not (Array.unsafe_get visited i) then walk ~cycle:1 i 0
+  done;
+  (ways, out_ch, out_sq, out_rv, out_cy)
+
 let chains ?directed links = Array.map fst (chains_with_cycles ?directed links)
 
 let concat members =
-  let xs = ref [] and ys = ref [] in
-  List.iteri
-    (fun k (lons, lats, reversed) ->
-      let n = Array.length lons in
-      if Array.length lats <> n || n = 0 then invalid_arg "Line_merge.concat";
-      let at i = if reversed then n - 1 - i else i in
-      if k > 0 && (lons.(at 0) <> List.hd !xs || lats.(at 0) <> List.hd !ys) then
-        invalid_arg "Line_merge.concat: members do not share their junction vertex";
-      for i = (if k = 0 then 0 else 1) to n - 1 do
-        xs := lons.(at i) :: !xs;
-        ys := lats.(at i) :: !ys
-      done)
-    members;
-  (Array.of_list (List.rev !xs), Array.of_list (List.rev !ys))
+  match members with
+  | [] -> ([||], [||])
+  | _ ->
+      let total = ref 0 and k = ref 0 in
+      List.iter
+        (fun (lons, lats, _) ->
+          let n = Array.length lons in
+          if Array.length lats <> n || n = 0 then invalid_arg "Line_merge.concat";
+          total := !total + (if !k = 0 then n else n - 1);
+          incr k)
+        members;
+      let xs = Array.make !total 0 and ys = Array.make !total 0 in
+      let pos = ref 0 in
+      List.iteri
+        (fun idx (lons, lats, reversed) ->
+          let n = Array.length lons in
+          let first_x = Array.unsafe_get lons (if reversed then n - 1 else 0)
+          and first_y = Array.unsafe_get lats (if reversed then n - 1 else 0) in
+          if idx > 0 then begin
+            let p = !pos - 1 in
+            if first_x <> Array.unsafe_get xs p || first_y <> Array.unsafe_get ys p then
+              invalid_arg "Line_merge.concat: members do not share their junction vertex"
+          end;
+          let start = if idx = 0 then 0 else 1 in
+          let p = ref !pos in
+          if reversed then
+            for i = start to n - 1 do
+              let j = n - 1 - i in
+              Array.unsafe_set xs !p (Array.unsafe_get lons j);
+              Array.unsafe_set ys !p (Array.unsafe_get lats j);
+              incr p
+            done
+          else
+            for i = start to n - 1 do
+              Array.unsafe_set xs !p (Array.unsafe_get lons i);
+              Array.unsafe_set ys !p (Array.unsafe_get lats i);
+              incr p
+            done;
+          pos := !p)
+        members;
+      (xs, ys)
 
 (* ---- Runs: a joined line cut at its members' junctions ---- *)
 
@@ -198,17 +336,23 @@ let runs ~max_extent lons lats starts =
   let n = Array.length lons and k = Array.length starts in
   if n <> Array.length lats || k = 0 || starts.(0) <> 0 then invalid_arg "Line_merge.runs";
   let last_vertex i = if i + 1 < k then starts.(i + 1) else n - 1 in
-  (* The box of member [i], in Mercator metres. *)
+  (* The box of member [i], in Mercator metres. Both [x] and [Mercator.y_of_lat] are
+     strictly monotonic, so taking integer min/max first avoids per-vertex [tan]/[log]. *)
   let box i =
-    let x0 = ref infinity and x1 = ref neg_infinity and y0 = ref infinity and y1 = ref neg_infinity in
-    for v = starts.(i) to last_vertex i do
-      let x = float lons.(v) *. unit_m and y = Map_format.Mercator.y_of_lat (float lats.(v) *. 1e-7) in
-      x0 := Float.min !x0 x;
-      x1 := Float.max !x1 x;
-      y0 := Float.min !y0 y;
-      y1 := Float.max !y1 y
+    let a = Array.unsafe_get starts i and b = last_vertex i in
+    let lx0 = ref (Array.unsafe_get lons a) and lx1 = ref (Array.unsafe_get lons a) in
+    let ly0 = ref (Array.unsafe_get lats a) and ly1 = ref (Array.unsafe_get lats a) in
+    for v = a + 1 to b do
+      let x = Array.unsafe_get lons v and y = Array.unsafe_get lats v in
+      if x < !lx0 then lx0 := x;
+      if x > !lx1 then lx1 := x;
+      if y < !ly0 then ly0 := y;
+      if y > !ly1 then ly1 := y
     done;
-    (!x0, !y0, !x1, !y1)
+    ( float !lx0 *. unit_m,
+      Map_format.Mercator.y_of_lat (float !ly0 *. 1e-7),
+      float !lx1 *. unit_m,
+      Map_format.Mercator.y_of_lat (float !ly1 *. 1e-7) )
   in
   let union (a0, b0, a1, b1) (c0, d0, c1, d1) = (Float.min a0 c0, Float.min b0 d0, Float.max a1 c1, Float.max b1 d1) in
   let fits (x0, y0, x1, y1) = x1 -. x0 <= max_extent && y1 -. y0 <= max_extent in
@@ -504,72 +648,83 @@ let links lines =
   let pair_udf =
     Agg.udf_record "pair" Link.def [ End.code; End.dx; End.dy; End.cell; End.bridge; Line.bucket ] (fun g o ->
         let ng = Group.length g in
-        let codes = Group.column g End.code
-        and dx = Group.column g End.dx
-        and dy = Group.column g End.dy
-        and cells = Group.column g End.cell
-        and bridges = Group.column g End.bridge in
-        let directed = ng > 0 && directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+        let cells = Group.column g End.cell in
         let cell0 = if ng > 0 then Slice.get cells 0 else 0 in
-        let cell_mismatch = ref false in
-        let ends =
-          Array.init ng (fun i ->
-              if Slice.get cells i <> cell0 then cell_mismatch := true;
-              let e = Slice.get codes i in
-              { way = way_of e; last = is_last e; dx = Slice.get dx i; dy = Slice.get dy i })
-        in
-        let pairs = if ng < 2 then [] else pair ~directed ends in
-        let np = List.length pairs in
-        let aa = Array.make np 0 and bb = Array.make np 0 and br = Array.make np 0 in
-        let end_is_bridge c =
-          let rec go i =
-            if i = ng then false
-            else if Slice.get codes i = c then Slice.get bridges i
-            else go (i + 1)
-          in
-          go 0
-        in
-        let mismatch = !cell_mismatch in
-        List.iteri
-          (fun idx (e, f) ->
-            let ce = code e.way e.last and cf = code f.way f.last in
-            Array.unsafe_set aa idx ce;
-            Array.unsafe_set bb idx cf;
+        if ng < 2 then begin
+          Record.set_int_array o Link.a [||];
+          Record.set_int_array o Link.b [||];
+          Record.set_int_array o Link.bridge [||];
+          Record.set o Link.cell cell0
+        end
+        else if ng = 2 then begin
+          let codes = Group.column g End.code and bridges = Group.column g End.bridge in
+          let directed = directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+          let e0 = Slice.get codes 0 and e1 = Slice.get codes 1 in
+          let w0 = way_of e0 and w1 = way_of e1 in
+          if w0 <> w1 && ((not directed) || (e0 land 1) <> (e1 land 1)) then begin
+            let b0 = Slice.get bridges 0 and b1 = Slice.get bridges 1 in
+            let ce, cf, be, bf = if e0 <= e1 then (e0, e1, b0, b1) else (e1, e0, b1, b0) in
             let flags =
-              if mismatch then 3
-              else (if end_is_bridge ce then 1 else 0) lor (if end_is_bridge cf then 2 else 0)
+              if cell0 <> Slice.get cells 1 then 3
+              else (if be then 1 else 0) lor (if bf then 2 else 0)
             in
-            Array.unsafe_set br idx flags)
-          pairs;
-        Record.set_int_array o Link.a aa;
-        Record.set_int_array o Link.b bb;
-        Record.set_int_array o Link.bridge br;
-        Record.set o Link.cell cell0)
+            Record.set_int_array o Link.a [| ce |];
+            Record.set_int_array o Link.b [| cf |];
+            Record.set_int_array o Link.bridge [| flags |];
+            Record.set o Link.cell cell0
+          end
+          else begin
+            Record.set_int_array o Link.a [||];
+            Record.set_int_array o Link.b [||];
+            Record.set_int_array o Link.bridge [||];
+            Record.set o Link.cell cell0
+          end
+        end
+        else begin
+          let codes = Group.column g End.code
+          and dx = Group.column g End.dx
+          and dy = Group.column g End.dy
+          and bridges = Group.column g End.bridge in
+          let directed = directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
+          let cell_mismatch = ref false in
+          let ends =
+            Array.init ng (fun i ->
+                if Slice.get cells i <> cell0 then cell_mismatch := true;
+                let e = Slice.get codes i in
+                { way = way_of e; last = is_last e; dx = Slice.get dx i; dy = Slice.get dy i })
+          in
+          let pairs = pair ~directed ends in
+          let np = List.length pairs in
+          let aa = Array.make np 0 and bb = Array.make np 0 and br = Array.make np 0 in
+          let end_is_bridge c =
+            let rec go i =
+              if i = ng then false
+              else if Slice.get codes i = c then Slice.get bridges i
+              else go (i + 1)
+            in
+            go 0
+          in
+          let mismatch = !cell_mismatch in
+          List.iteri
+            (fun idx (e, f) ->
+              let ce = code e.way e.last and cf = code f.way f.last in
+              Array.unsafe_set aa idx ce;
+              Array.unsafe_set bb idx cf;
+              let flags =
+                if mismatch then 3
+                else (if end_is_bridge ce then 1 else 0) lor (if end_is_bridge cf then 2 else 0)
+              in
+              Array.unsafe_set br idx flags)
+            pairs;
+          Record.set_int_array o Link.a aa;
+          Record.set_int_array o Link.b bb;
+          Record.set_int_array o Link.bridge br;
+          Record.set o Link.cell cell0
+        end)
   in
   ends lines
   |> Q.group_by [ Line.cls; Line.bucket; Line.state; End.node ] [ pair_udf ]
   |> Q.unnest [ Link.a; Link.b; Link.bridge ]
-
-let write_places_to o ~mem_c ~ch_c ~sq_c ~rv_c ~cy_c places =
-  let np = Array.length places in
-  let mem = Array.make np 0
-  and ch = Array.make np 0
-  and sq = Array.make np 0
-  and rv = Array.make np 0
-  and cy = Array.make np 0 in
-  for i = 0 to np - 1 do
-    let p, c = Array.unsafe_get places i in
-    Array.unsafe_set mem i p.member;
-    Array.unsafe_set ch i p.chain;
-    Array.unsafe_set sq i p.seq;
-    Array.unsafe_set rv i (Bool.to_int p.reversed);
-    Array.unsafe_set cy i (Bool.to_int c)
-  done;
-  Record.set_int_array o mem_c mem;
-  Record.set_int_array o ch_c ch;
-  Record.set_int_array o sq_c sq;
-  Record.set_int_array o rv_c rv;
-  Record.set_int_array o cy_c cy
 
 let places lines =
   let a = col ~ty:Type.int "a" and b = col ~ty:Type.int "b" and br = col ~ty:Type.int "bridge" in
@@ -580,35 +735,37 @@ let places lines =
         let a_c = Group.column g a and b_c = Group.column g b and br_c = Group.column g br in
         let bridge_ways = Int_tbl.create 16 in
         let raw_a = Array.make ng 0 and raw_b = Array.make ng 0 in
-        let links =
-          Array.init ng (fun i ->
-              let e = Slice.get a_c i and f = Slice.get b_c i and fl = Slice.get br_c i in
-              Array.unsafe_set raw_a i e;
-              Array.unsafe_set raw_b i f;
-              let wa = way_of e and wb = way_of f in
-              if fl land 1 <> 0 then Int_tbl.replace bridge_ways wa ();
-              if fl land 2 <> 0 then Int_tbl.replace bridge_ways wb ();
-              (wa, is_last e, wb, is_last f))
-        in
-        let all_places = chains_with_cycles ~directed links in
+        for i = 0 to ng - 1 do
+          let e = Slice.get a_c i and f = Slice.get b_c i and fl = Slice.get br_c i in
+          Array.unsafe_set raw_a i e;
+          Array.unsafe_set raw_b i f;
+          if fl land 1 <> 0 then Int_tbl.replace bridge_ways (way_of e) ();
+          if fl land 2 <> 0 then Int_tbl.replace bridge_ways (way_of f) ()
+        done;
+        let all_mem, all_ch, all_sq, all_rv, all_cy = chains_flat ~directed raw_a raw_b in
         if Int_tbl.length bridge_ways = 0 then begin
-          write_places_to o ~mem_c:Pass1.f_member ~ch_c:Pass1.f_chain ~sq_c:Pass1.f_seq
-            ~rv_c:Pass1.f_reversed ~cy_c:Pass1.f_cycle all_places;
+          Record.set_int_array o Pass1.f_member all_mem;
+          Record.set_int_array o Pass1.f_chain all_ch;
+          Record.set_int_array o Pass1.f_seq all_sq;
+          Record.set_int_array o Pass1.f_reversed all_rv;
+          Record.set_int_array o Pass1.f_cycle all_cy;
           Record.set_int_array o Pass1.d_a [||];
           Record.set_int_array o Pass1.d_b [||]
         end
         else begin
+          let nw = Array.length all_mem in
           let bridge_chains = Int_tbl.create (Int_tbl.length bridge_ways) in
-          Array.iter
-            (fun (p, _) -> if Int_tbl.mem bridge_ways p.member then Int_tbl.replace bridge_chains p.chain ())
-            all_places;
+          for i = 0 to nw - 1 do
+            if Int_tbl.mem bridge_ways (Array.unsafe_get all_mem i) then
+              Int_tbl.replace bridge_chains (Array.unsafe_get all_ch i) ()
+          done;
           let bridge_members = Int_tbl.create (Int_tbl.length bridge_ways * 4) in
           let nf = ref 0 in
-          Array.iter
-            (fun (p, _) ->
-              if Int_tbl.mem bridge_chains p.chain then Int_tbl.replace bridge_members p.member ()
-              else incr nf)
-            all_places;
+          for i = 0 to nw - 1 do
+            if Int_tbl.mem bridge_chains (Array.unsafe_get all_ch i) then
+              Int_tbl.replace bridge_members (Array.unsafe_get all_mem i) ()
+            else incr nf
+          done;
           let nf = !nf in
           let mem = Array.make nf 0
           and ch = Array.make nf 0
@@ -616,18 +773,18 @@ let places lines =
           and rv = Array.make nf 0
           and cy = Array.make nf 0 in
           let wf = ref 0 in
-          Array.iter
-            (fun (p, c) ->
-              if not (Int_tbl.mem bridge_chains p.chain) then begin
-                let k = !wf in
-                Array.unsafe_set mem k p.member;
-                Array.unsafe_set ch k p.chain;
-                Array.unsafe_set sq k p.seq;
-                Array.unsafe_set rv k (Bool.to_int p.reversed);
-                Array.unsafe_set cy k (Bool.to_int c);
-                wf := k + 1
-              end)
-            all_places;
+          for i = 0 to nw - 1 do
+            let c = Array.unsafe_get all_ch i in
+            if not (Int_tbl.mem bridge_chains c) then begin
+              let k = !wf in
+              Array.unsafe_set mem k (Array.unsafe_get all_mem i);
+              Array.unsafe_set ch k c;
+              Array.unsafe_set sq k (Array.unsafe_get all_sq i);
+              Array.unsafe_set rv k (Array.unsafe_get all_rv i);
+              Array.unsafe_set cy k (Array.unsafe_get all_cy i);
+              wf := k + 1
+            end
+          done;
           Record.set_int_array o Pass1.f_member mem;
           Record.set_int_array o Pass1.f_chain ch;
           Record.set_int_array o Pass1.f_seq sq;
@@ -685,20 +842,23 @@ let places lines =
           for r = 0 to ng - 1 do
             total := !total + (Slice.Int_list.row_end da_v r - Slice.Int_list.row_start da_v r)
           done;
-          let links = Array.make !total (0, false, 0, false) in
+          let raw_a = Array.make !total 0 and raw_b = Array.make !total 0 in
           let pos = ref 0 in
           for r = 0 to ng - 1 do
             let a0 = Slice.Int_list.row_start da_v r and a1 = Slice.Int_list.row_end da_v r in
             let b0 = Slice.Int_list.row_start db_v r in
             for j = 0 to a1 - a0 - 1 do
-              let e = Slice.Int_list.elem da_v (a0 + j) and f = Slice.Int_list.elem db_v (b0 + j) in
-              Array.unsafe_set links !pos (way_of e, is_last e, way_of f, is_last f);
+              Array.unsafe_set raw_a !pos (Slice.Int_list.elem da_v (a0 + j));
+              Array.unsafe_set raw_b !pos (Slice.Int_list.elem db_v (b0 + j));
               incr pos
             done
           done;
-          let places = chains_with_cycles ~directed links in
-          write_places_to o ~mem_c:Chain.member ~ch_c:Chain.chain ~sq_c:Chain.seq
-            ~rv_c:Chain.reversed ~cy_c:Chain.cycle places
+          let mem, ch, sq, rv, cy = chains_flat ~directed raw_a raw_b in
+          Record.set_int_array o Chain.member mem;
+          Record.set_int_array o Chain.chain ch;
+          Record.set_int_array o Chain.seq sq;
+          Record.set_int_array o Chain.reversed rv;
+          Record.set_int_array o Chain.cycle cy
         end)
   in
   let icol name = col ~ty:Type.int name in
@@ -815,20 +975,55 @@ let joined_unsorted lines places =
               let seqs = Group.column g seq in
               let order = Array.init ng Fun.id in
               Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
-              let members =
-                Array.to_list order
-                |> List.map (fun i -> (Slice.get_int_array lons i, Slice.get_int_array lats i, Slice.get revs i))
-              in
-              let xs, ys = concat members in
-              (* Member [k] starts at the last vertex of member [k - 1] (shared). *)
-              let starts = Array.make ng 0 in
-              let at = ref 0 in
-              List.iteri
-                (fun k (l, _, _) ->
-                  Array.unsafe_set starts k !at;
-                  at := !at + Array.length l - 1)
-                members;
-              (xs, ys, Array.map (Slice.get ids) order, starts)
+              let lons_v = Slice.Int_list.of_slice lons and lats_v = Slice.Int_list.of_slice lats in
+              let starts = Array.make ng 0 and ways = Array.make ng 0 in
+              let total = ref 0 in
+              for k = 0 to ng - 1 do
+                let idx = Array.unsafe_get order k in
+                Array.unsafe_set ways k (Slice.get ids idx);
+                let lo = Slice.Int_list.row_start lons_v idx
+                and hi = Slice.Int_list.row_end lons_v idx in
+                let len = hi - lo in
+                if len = 0 || Slice.Int_list.row_end lats_v idx - Slice.Int_list.row_start lats_v idx <> len then
+                  invalid_arg "Line_merge.concat";
+                Array.unsafe_set starts k !total;
+                total := !total + len - 1
+              done;
+              let nv = !total + 1 in
+              let xs = Array.make nv 0 and ys = Array.make nv 0 in
+              let pos = ref 0 in
+              for k = 0 to ng - 1 do
+                let idx = Array.unsafe_get order k in
+                let lo_x = Slice.Int_list.row_start lons_v idx
+                and hi_x = Slice.Int_list.row_end lons_v idx
+                and lo_y = Slice.Int_list.row_start lats_v idx in
+                let len = hi_x - lo_x in
+                let reversed = Slice.get revs idx in
+                let fx = Slice.Int_list.elem lons_v (if reversed then hi_x - 1 else lo_x)
+                and fy = Slice.Int_list.elem lats_v (if reversed then lo_y + len - 1 else lo_y) in
+                if k > 0 then begin
+                  let p = !pos - 1 in
+                  if fx <> Array.unsafe_get xs p || fy <> Array.unsafe_get ys p then
+                    invalid_arg "Line_merge.concat: members do not share their junction vertex"
+                end;
+                let s = if k = 0 then 0 else 1 in
+                let p = ref !pos in
+                if reversed then
+                  for i = s to len - 1 do
+                    let j = len - 1 - i in
+                    Array.unsafe_set xs !p (Slice.Int_list.elem lons_v (lo_x + j));
+                    Array.unsafe_set ys !p (Slice.Int_list.elem lats_v (lo_y + j));
+                    incr p
+                  done
+                else
+                  for i = s to len - 1 do
+                    Array.unsafe_set xs !p (Slice.Int_list.elem lons_v (lo_x + i));
+                    Array.unsafe_set ys !p (Slice.Int_list.elem lats_v (lo_y + i));
+                    incr p
+                  done;
+                pos := !p
+              done;
+              (xs, ys, ways, starts)
             end
           in
           Record.set_int_array o Concat.lons xs;
