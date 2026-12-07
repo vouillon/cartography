@@ -118,6 +118,11 @@ module Ints = struct
 
   let to_array v = Array.sub v.data 0 v.len
 
+  let to_list v =
+    let d = v.data in
+    let rec go i acc = if i < 0 then acc else go (i - 1) (Array.unsafe_get d i :: acc) in
+    go (v.len - 1) []
+
   let to_int32s v =
     let ba = Engine_buffer.create Engine_buffer.int32 v.len in
     for i = 0 to v.len - 1 do

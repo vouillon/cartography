@@ -114,6 +114,7 @@ module Ints : sig
   (** [truncate v n] keeps the first [n] elements. *)
 
   val to_array : t -> int array
+  val to_list : t -> int list
 
   val to_int32s : t -> int32s
   (** For direct upload (e.g. a WebGL index buffer).

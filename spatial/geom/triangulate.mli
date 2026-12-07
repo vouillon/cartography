@@ -45,5 +45,17 @@
 val polygon : ?offset:int -> Geom.Polygon.t -> Geom.Ints.t -> unit
 (** Appends the triangles of the polygon to the index builder. *)
 
+val polygon_sub :
+  ?offset:int ->
+  xs:Geom.int32s ->
+  ys:Geom.int32s ->
+  base:int ->
+  len:int ->
+  rings:int array ->
+  Geom.Ints.t ->
+  unit
+(** Same as {!polygon}, reading vertices [base .. base + len - 1] directly from
+    reusable coordinate buffers without allocating a [Bigarray.Array1.sub] view. *)
+
 val indices : Geom.Polygon.t -> int array
 (** Convenience: the triangles as a fresh array. *)

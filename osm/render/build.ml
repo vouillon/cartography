@@ -389,22 +389,104 @@ let ys (f : Map_pack.frame) lats =
 
 (* ---- Fills ---- *)
 
+(* Per-domain reusable scratch buffers for triangulation, avoiding per-polygon
+   Bigarray malloc/finalizer and intermediate int array allocations. Oversized
+   polygons (> 65536 vertices) use temporary buffers so DLS retention stays <= 512 KB. *)
+type tri_scratch = {
+  mutable xs : Geom.int32s;
+  mutable ys : Geom.int32s;
+  out : Geom.Ints.t;
+}
+
+let tri_scratch_max_retain = 65536
+
+let tri_dls =
+  Domain.DLS.new_key (fun () ->
+      {
+        xs = Engine_buffer.create Engine_buffer.int32 256;
+        ys = Engine_buffer.create Engine_buffer.int32 256;
+        out = Geom.Ints.create ~capacity:256 ();
+      })
+
+let fits_i32 x = x >= -0x8000_0000 && x <= 0x7fff_ffff
+
+let triangles_general lons lats rings polygons =
+  let module A = Bigarray.Array1 in
+  let n = List.length lons in
+  let sc = Domain.DLS.get tri_dls in
+  let xs, ys =
+    if n <= tri_scratch_max_retain then begin
+      if A.dim sc.xs < n then begin
+        let cap = ref (max 256 (A.dim sc.xs)) in
+        while !cap < n do
+          cap := 2 * !cap
+        done;
+        let cap = min !cap tri_scratch_max_retain in
+        sc.xs <- Engine_buffer.create Engine_buffer.int32 cap;
+        sc.ys <- Engine_buffer.create Engine_buffer.int32 cap
+      end;
+      (sc.xs, sc.ys)
+    end
+    else
+      (Engine_buffer.create Engine_buffer.int32 n, Engine_buffer.create Engine_buffer.int32 n)
+  in
+  let rec fill i lx ly =
+    match (lx, ly) with
+    | [], [] -> ()
+    | x :: tx, y :: ty ->
+        if not (fits_i32 x && fits_i32 y) then invalid_arg "Coords.of_arrays: value out of int32 range";
+        A.unsafe_set xs i (Int32.of_int x);
+        A.unsafe_set ys i (Int32.of_int y);
+        fill (i + 1) tx ty
+    | _ -> invalid_arg "Coords.of_arrays: lengths differ"
+  in
+  fill 0 lons lats;
+  let out = sc.out in
+  Geom.Ints.clear out;
+  (match polygons with
+  | [ 0; 1 ] -> (
+      match rings with
+      | [ 0; m ] ->
+          Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len:m ~rings:[| 0; m |] out
+      | _ ->
+          let r_arr = Array.of_list rings in
+          let nr = Array.length r_arr - 1 in
+          if nr > 0 then begin
+            let v0 = r_arr.(0) and v1 = r_arr.(nr) in
+            let sub_r = if v0 = 0 then r_arr else Array.init (nr + 1) (fun k -> r_arr.(k) - v0) in
+            Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+          end)
+  | _ ->
+      let r_arr = Array.of_list rings and p_arr = Array.of_list polygons in
+      for p = 0 to Array.length p_arr - 2 do
+        let r0 = p_arr.(p) and r1 = p_arr.(p + 1) in
+        let v0 = r_arr.(r0) and v1 = r_arr.(r1) in
+        let sub_r = Array.init (r1 - r0 + 1) (fun k -> r_arr.(r0 + k) - v0) in
+        Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+      done);
+  Geom.Ints.to_list out
+
 (* The triangles of a multipolygon, as indices into its vertices. Triangulation runs on
    the integer coordinates (exact predicates); Mercator is monotone in both axes and
    nearly affine over one polygon, so the triangles stay valid once projected. *)
 let triangles lons lats rings polygons =
-  let mp =
-    {
-      Geom.Multi_polygon.coords = Geom.Coords.of_arrays (Array.of_list lons) (Array.of_list lats);
-      rings = Array.of_list rings;
-      polygons = Array.of_list polygons;
-    }
-  in
-  let out = Geom.Ints.create () in
-  for p = 0 to Geom.Multi_polygon.num_polygons mp - 1 do
-    Triangulate.polygon ~offset:mp.rings.(mp.polygons.(p)) (Geom.Multi_polygon.polygon mp p) out
-  done;
-  Array.to_list (Geom.Ints.to_array out)
+  match (polygons, rings, lons, lats) with
+  | [ 0; 1 ], [ 0; 3 ], [ x0; x1; x2 ], [ y0; y1; y2 ]
+    when fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 ->
+      let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
+      if o > 0 then [ 1; 2; 0 ] else if o < 0 then [ 1; 0; 2 ] else []
+  | [ 0; 1 ], [ 0; 4 ], [ x0; x1; x2; x3 ], [ y0; y1; y2; y3 ]
+    when fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3
+         && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 && fits_i32 y3 ->
+      let module P = Spatial_geom.Predicates in
+      let o0 = P.orient x0 y0 x1 y1 x2 y2 in
+      let o1 = P.orient x1 y1 x2 y2 x3 y3 in
+      let o2 = P.orient x2 y2 x3 y3 x0 y0 in
+      let o3 = P.orient x3 y3 x0 y0 x1 y1 in
+      if o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0 then [ 2; 3; 0; 0; 1; 2 ]
+      else if o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0 then [ 1; 0; 3; 3; 2; 1 ]
+      else triangles_general lons lats rings polygons
+  | _ -> triangles_general lons lats rings polygons
 
 let triangulate =
   E.func "triangulate" Type.(list int)

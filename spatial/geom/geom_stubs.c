@@ -104,6 +104,34 @@ value caml_osmg_triangulate_polygon_byte(value *argv, int argn)
       argv[0], argv[1], argv[2], Long_val(argv[3]), argv[4], Long_val(argv[5])));
 }
 
+intnat caml_osmg_triangulate_polygon_sub(
+    value xs, value ys, intnat base, intnat n_verts, value rings, intnat offset, value out_arr, intnat out_pos)
+{
+  intnat xs_dim = Caml_ba_array_val(xs)->dim[0];
+  intnat ys_dim = Caml_ba_array_val(ys)->dim[0];
+  mlsize_t n_rings_p1 = Wosize_val(rings);
+  mlsize_t out_len = Wosize_val(out_arr);
+  if (base < 0 || n_verts < 3 || base + n_verts > xs_dim || base + n_verts > ys_dim
+      || n_rings_p1 < 2 || out_pos < 0 || (mlsize_t)out_pos > out_len)
+    return 0;
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(xs) + base;
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(ys) + base;
+  const intptr_t *pr = int_array_cptr(rings, 0);
+  uintptr_t cap = (uintptr_t)(out_len - (mlsize_t)out_pos);
+  intptr_t *po = cap > 0 ? int_array_mptr(out_arr, (mlsize_t)out_pos) : NULL;
+  return (intnat)osmk_triangulate_polygon(
+      px, py, (uintptr_t)n_verts, pr, (uintptr_t)n_rings_p1,
+      (intptr_t)offset, po, cap);
+}
+
+value caml_osmg_triangulate_polygon_sub_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_triangulate_polygon_sub(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], Long_val(argv[5]), argv[6], Long_val(argv[7])));
+}
+
 intnat caml_osmg_triangulate_drain(value out_arr, intnat out_pos)
 {
   mlsize_t out_len = Wosize_val(out_arr);
