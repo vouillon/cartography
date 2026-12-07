@@ -9,10 +9,19 @@ type options = {
   join_lines : bool;
   labels : bool;
   label_bytes : int;
+  format_v3 : bool;
 }
 
 let default_options =
-  { target_bytes = 128 * 1024; fanout = 16; tiers = Tiers.defaults; join_lines = true; labels = true; label_bytes = 32 * 1024 }
+  {
+    target_bytes = 128 * 1024;
+    fanout = 16;
+    tiers = Tiers.defaults;
+    join_lines = true;
+    labels = true;
+    label_bytes = 32 * 1024;
+    format_v3 = false;
+  }
 
 type tier_stats = {
   tier : Tiers.stats;
@@ -29,6 +38,7 @@ type tier_stats = {
   explicit_features : (Tri_codec.failure * int) list;
   tier_seconds : float;
   chunk_seconds : float;
+  chunk_wall_seconds : float;
   triangulation_seconds : float;
 }
 
@@ -100,6 +110,8 @@ end
 
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
 
+let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1
+
 (* Coded features, and those left explicit by reason. *)
 type coded_stats = { mutable coded : int; explicit : int array (* by Tri_codec.failures *) }
 
@@ -118,7 +130,11 @@ let encode ~tier ~coded_stats features : Map_chunk.t =
     features;
   let ox = Float.round ((!b.min_x +. !b.max_x) /. 2.) and oy = Float.round ((!b.min_y +. !b.max_y) /. 2.) in
   let features =
-    List.stable_sort (fun a b -> compare (a.cls, a.bucket) (b.cls, b.bucket)) features
+    List.stable_sort
+      (fun a b ->
+        let c = Int.compare a.cls b.cls in
+        if c <> 0 then c else Int.compare a.bucket b.bucket)
+      features
   in
   let total_points = List.fold_left (fun n f -> n + f.points) 0 features in
   let pts = Grow.create 0. in
@@ -251,11 +267,30 @@ let encode_labels ~tier labels : Map_labels.t =
 
 (* ---- The map ---- *)
 
-(* The row function runs on several domains at once (engine.mli, "User functions must
-   be domain-safe"): the time it spends is summed in an atomic counter, in nanoseconds of
-   wall-clock time per call (so, over several domains, more than the elapsed time).
-   [Sys.time] would not do: it is the CPU time of the whole process, all domains. *)
-let triangulate ~time_ns =
+(* Per-domain triangulation timer: avoids contending on a single shared Atomic across
+   domains on every filled polygon. *)
+let tri_timer_counter = Atomic.make 0
+let tri_timer_dls : (int * int ref) ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref (-1, ref 0))
+
+type tri_timer = { tid : int; tlock : Mutex.t; mutable tlocals : int ref list }
+
+let new_tri_timer () =
+  { tid = Atomic.fetch_and_add tri_timer_counter 1; tlock = Mutex.create (); tlocals = [] }
+
+let tri_local (tm : tri_timer) =
+  let cell = Domain.DLS.get tri_timer_dls in
+  let id, r = !cell in
+  if id = tm.tid then r
+  else begin
+    let r = ref 0 in
+    cell := (tm.tid, r);
+    Mutex.protect tm.tlock (fun () -> tm.tlocals <- r :: tm.tlocals);
+    r
+  end
+
+let tri_total_ns (tm : tri_timer) = List.fold_left (fun acc r -> acc + !r) 0 tm.tlocals
+
+let triangulate ~timer =
   E.func "triangulate" Type.(list int)
     [
       (Type.int, T.cls); (Type.bool, T.closed); (Type.(list int), T.lons); (Type.(list int), T.lats);
@@ -265,7 +300,8 @@ let triangulate ~time_ns =
       if closed && Style.has_fill cls then begin
         let t0 = Unix.gettimeofday () in
         let r = Build.triangles lons lats parts polygons in
-        ignore (Atomic.fetch_and_add time_ns (int_of_float ((Unix.gettimeofday () -. t0) *. 1e9)) : int);
+        let acc = tri_local timer in
+        acc := !acc + int_of_float ((Unix.gettimeofday () -. t0) *. 1e9);
         r
       end
       else [])
@@ -278,6 +314,18 @@ let osm_type = function
   | "node" -> Node
   | "sea" -> Sea
   | t -> failwith ("render-chunks: unknown OSM type " ^ t)
+
+let index_name manifest = Filename.remove_extension (Filename.basename manifest) ^ ".mapidx"
+
+let write_manifest m ~manifest =
+  let m, index = Map_manifest.paginate m ~index:(index_name manifest) in
+  Map_manifest.check m;
+  (* No index file without pages (and none left from an earlier build). *)
+  let path = Filename.concat (Filename.dirname manifest) (index_name manifest) in
+  if m.paging.index = "" then (if Sys.file_exists path then Sys.remove path)
+  else Out_channel.with_open_bin path (fun oc -> Out_channel.output_string oc index);
+  Out_channel.with_open_bin manifest (fun oc -> Out_channel.output_bytes oc (Map_manifest.to_bytes m));
+  m
 
 let build ?(options = default_options) db tables ~manifest ~data =
   let frame =
@@ -315,78 +363,104 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let c0 = Sys.time () in
           let lines = if Tiers.directed tr then lines else coarse_lines in
           let table, tstats = Tiers.build ?lines db tables ~index tr in
-          let c1 = Sys.time () in
-          let time_ns = Atomic.make 0 in
+          let c1 = Sys.time () and w1 = Unix.gettimeofday () in
+          let timer = new_tri_timer () in
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 and pending_points = ref 0 in
           let sizes = ref [] and n_features = ref 0 and n_points = ref 0 and n_tri = ref 0 in
           let b_points = ref 0 and b_feat = ref 0 and b_coded = ref 0 in
           let coded_stats = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
+          (* Encoding a chunk (and serialising, hashing it) runs as a task of the
+             engine's pool, at most [2 * domains] ahead; the chunks are written in
+             order by the calling domain, so the bytes do not depend on the number of
+             domains. Each task counts its coded features in its own record. *)
+          let in_flight = Queue.create () in
+          let write (chunk, bytes, hash, (cs : coded_stats)) =
+            coded_stats.coded <- coded_stats.coded + cs.coded;
+            Array.iteri (fun i n -> coded_stats.explicit.(i) <- coded_stats.explicit.(i) + n) cs.explicit;
+            let len = Bytes.length bytes in
+            let pad = ((!offset + 63) / 64 * 64) - !offset in
+            output_string oc (String.make pad '\000');
+            offset := !offset + pad;
+            output_bytes oc bytes;
+            let np = Map_chunk.points chunk and nf = Bigarray.Array1.dim chunk.Map_chunk.feat_point in
+            Grow.add entries
+              (Some { Map_manifest.offset = float !offset; length = len; box = chunk.box; features = nf; points = np; hash });
+            offset := !offset + len;
+            sizes := len :: !sizes;
+            n_features := !n_features + nf;
+            n_points := !n_points + np;
+            n_tri := !n_tri + Map_chunk.triangle_count chunk;
+            b_coded := !b_coded + String.length chunk.coded.topology + String.length chunk.coded.bits;
+            b_points := !b_points + (8 * np);
+            b_feat := !b_feat + (16 * nf)
+          in
+          let drain_to k = while Queue.length in_flight > k do write (Engine_pool.Pool.await (Queue.pop in_flight)) done in
           let emit () =
             if !pending <> [] then begin
-              let chunk = encode ~tier:index ~coded_stats (List.rev !pending) in
-              let bytes = Map_chunk.to_bytes chunk in
-              let len = Bytes.length bytes in
-              let pad = ((!offset + 63) / 64 * 64) - !offset in
-              output_string oc (String.make pad '\000');
-              offset := !offset + pad;
-              output_bytes oc bytes;
-              let np = Map_chunk.points chunk and nf = Bigarray.Array1.dim chunk.feat_point in
-              Grow.add entries
-                (Some
-                   {
-                     Map_manifest.offset = float !offset;
-                     length = len;
-                     box = chunk.box;
-                     features = nf;
-                     points = np;
-                     hash = Digest.BLAKE128.bytes bytes;
-                   });
-              offset := !offset + len;
-              sizes := len :: !sizes;
-              n_features := !n_features + nf;
-              n_points := !n_points + np;
-              n_tri := !n_tri + Map_chunk.triangle_count chunk;
-              b_coded := !b_coded + String.length chunk.coded.topology + String.length chunk.coded.bits;
-              b_points := !b_points + (8 * np);
-              b_feat := !b_feat + (16 * nf);
+              let features = List.rev !pending in
+              Queue.push
+                (Engine_pool.Pool.async (fun () ->
+                     let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
+                     let chunk = encode ~tier:index ~coded_stats:cs features in
+                     let bytes =
+                       if options.format_v3 then
+                         Map_chunk_v3.to_bytes
+                           (Map_chunk_v3.of_chunk ~quantum:(v3_quantum index) ~fill:Style.has_fill chunk)
+                       else Map_chunk.to_bytes chunk
+                     in
+                     (chunk, bytes, Digest.BLAKE128.bytes bytes, cs)))
+                in_flight;
+              drain_to (2 * Engine_pool.Pool.domains ());
               pending := [];
               pending_bytes := 0;
               pending_points := 0
             end
           in
-          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~time_ns) in
-          Q.iter_rows
-            (fun r ->
-              let cls = Row.get r T.cls and closed = Row.get r T.closed in
-              let lons = Row.get r T.lons and lats = Row.get r T.lats in
-              let parts = Array.of_list (Row.get r T.parts) in
-              let triangles = Array.of_list (Row.get r (col ~ty:ints "triangles")) in
-              let f =
-                {
-                  cls;
-                  bucket = Row.get r T.bucket;
-                  osm_type = osm_type (Row.get r T.osm_type);
-                  osm_id = Row.get r T.osm_id;
-                  piece = Row.get r T.piece > 0;
-                  closed;
-                  xs = Array.of_list (List.map (Map_pack.x_of_lon frame) lons);
-                  ys = Array.of_list (List.map (Map_pack.y_of_lat frame) lats);
-                  parts;
-                  triangles;
-                  points = point_layout ~cls ~closed parts;
-                }
-              in
-              let fb = feature_bytes f in
-              if
-                !pending <> []
-                && (!pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points)
-              then emit ();
-              pending := f :: !pending;
-              pending_bytes := !pending_bytes + fb;
-              pending_points := !pending_points + f.points)
+          let tri_col = col ~ty:ints "triangles" in
+          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~timer) in
+          Q.iter_batches
+            (fun b ->
+              let n = Batch.length b in
+              if n > 0 then begin
+                let c_cls = Batch.column b T.cls and c_closed = Batch.column b T.closed in
+                let c_lons = Batch.column b T.lons and c_lats = Batch.column b T.lats in
+                let c_parts = Batch.column b T.parts and c_tri = Batch.column b tri_col in
+                let c_bucket = Batch.column b T.bucket and c_type = Batch.column b T.osm_type in
+                let c_id = Batch.column b T.osm_id and c_piece = Batch.column b T.piece in
+                for i = 0 to n - 1 do
+                  let cls = Slice.get c_cls i and closed = Slice.get c_closed i in
+                  let lons = Slice.get_int_array c_lons i and lats = Slice.get_int_array c_lats i in
+                  let parts = Slice.get_int_array c_parts i in
+                  let triangles = Slice.get_int_array c_tri i in
+                  let f =
+                    {
+                      cls;
+                      bucket = Slice.get c_bucket i;
+                      osm_type = osm_type (Slice.get c_type i);
+                      osm_id = Slice.get c_id i;
+                      piece = Slice.get c_piece i > 0;
+                      closed;
+                      xs = Array.map (Map_pack.x_of_lon frame) lons;
+                      ys = Array.map (Map_pack.y_of_lat frame) lats;
+                      parts;
+                      triangles;
+                      points = point_layout ~cls ~closed parts;
+                    }
+                  in
+                  let fb = feature_bytes f in
+                  if
+                    !pending <> []
+                    && (!pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points)
+                  then emit ();
+                  pending := f :: !pending;
+                  pending_bytes := !pending_bytes + fb;
+                  pending_points := !pending_points + f.points
+                done
+              end)
             q;
           emit ();
+          drain_to 0;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in
           let boxes = Array.init count (fun i -> (Option.get all.(first + i)).Map_manifest.box) in
@@ -402,7 +476,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             }
             :: !tiers;
           let sizes = Array.of_list !sizes in
-          Array.sort compare sizes;
+          Array.sort Int.compare sizes;
           stats :=
             {
               tier = tstats;
@@ -419,7 +493,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
               explicit_features = List.mapi (fun i f -> (f, coded_stats.explicit.(i))) Tri_codec.failures;
               tier_seconds = c1 -. c0;
               chunk_seconds = Sys.time () -. c1;
-              triangulation_seconds = float (Atomic.get time_ns) *. 1e-9;
+              chunk_wall_seconds = Unix.gettimeofday () -. w1;
+              triangulation_seconds = float (tri_total_ns timer) *. 1e-9;
             }
             :: !stats)
         options.tiers);
@@ -487,31 +562,43 @@ let build ?(options = default_options) db tables ~manifest ~data =
           Option.iter
             (fun t ->
               Q.scan t
-              |> Q.iter_rows (fun r ->
-                 let lons = Row.get r T.lons and lats = Row.get r T.lats in
-                 let l =
-                   {
-                     label =
-                       {
-                         Map_labels.cls = Row.get r L.cls;
-                         priority = Row.get r L.priority;
-                         min_zoom = Row.get r L.min_zoom;
-                         max_zoom = Row.get r L.max_zoom;
-                         text = Row.get r L.text;
-                         osm_type = Row.get r L.osm_type;
-                         id = float (Row.get r L.osm_id);
-                         piece = Row.get r L.piece;
-                         point_first = 0;
-                         point_count = 0;
-                       };
-                     lxs = Array.of_list (List.map (Map_pack.x_of_lon frame) lons);
-                     lys = Array.of_list (List.map (Map_pack.y_of_lat frame) lats);
-                   }
-                 in
-                 let lb = label_bytes l in
-                 if !pending <> [] && !pending_bytes + lb > options.label_bytes then emit ();
-                 pending := l :: !pending;
-                 pending_bytes := !pending_bytes + lb))
+              |> Q.iter_batches (fun b ->
+                 let cls_c = Batch.column b L.cls in
+                 let priority_c = Batch.column b L.priority in
+                 let min_zoom_c = Batch.column b L.min_zoom in
+                 let max_zoom_c = Batch.column b L.max_zoom in
+                 let text_c = Batch.column b L.text in
+                 let osm_type_c = Batch.column b L.osm_type in
+                 let osm_id_c = Batch.column b L.osm_id in
+                 let piece_c = Batch.column b L.piece in
+                 let lons_c = Batch.column b T.lons in
+                 let lats_c = Batch.column b T.lats in
+                 for row = 0 to Batch.length b - 1 do
+                   let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+                   let l =
+                     {
+                       label =
+                         {
+                           Map_labels.cls = Slice.get cls_c row;
+                           priority = Slice.get priority_c row;
+                           min_zoom = Slice.get min_zoom_c row;
+                           max_zoom = Slice.get max_zoom_c row;
+                           text = Slice.get text_c row;
+                           osm_type = Slice.get osm_type_c row;
+                           id = float (Slice.get osm_id_c row);
+                           piece = Slice.get piece_c row;
+                           point_first = 0;
+                           point_count = 0;
+                         };
+                       lxs = Array.map (Map_pack.x_of_lon frame) lons;
+                       lys = Array.map (Map_pack.y_of_lat frame) lats;
+                     }
+                   in
+                   let lb = label_bytes l in
+                   if !pending <> [] && !pending_bytes + lb > options.label_bytes then emit ();
+                   pending := l :: !pending;
+                   pending_bytes := !pending_bytes + lb
+                 done))
             table;
           emit ();
           let count = Grow.length entries - first in
@@ -541,10 +628,11 @@ let build ?(options = default_options) db tables ~manifest ~data =
       label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
       data_length = float !offset;
+      paging = Map_manifest.unpaged;
     }
   in
   Map_manifest.check m;
-  Out_channel.with_open_bin manifest (fun oc -> Out_channel.output_bytes oc (Map_manifest.to_bytes m));
+  let m = write_manifest m ~manifest in
   ( m,
     {
       lines = line_stats;

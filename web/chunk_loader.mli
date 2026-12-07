@@ -7,6 +7,13 @@
     few small chunks) are always wanted too: they are the fallback that keeps frames from
     going blank.
 
+    {b Pages} (M10, manifest format 5): in a tier whose chunk records are in pages of
+    the index file, the view's pages (of tier [k] and its labels, with the margin, and
+    of tier 0) are asked for first ({!Map_pages}); the search finds the chunks of loaded
+    pages only, so a tier counts as complete in a view only once its pages there are
+    loaded (until then tier 0, whose few chunks are in the manifest, is drawn under
+    it). Pages stay loaded (they are part of the manifest; {!reset} keeps them).
+
     {b Fetching.} Missing chunks are requested by HTTP range on the data file, adjacent
     ones coalesced into one request ({!Map_format.Chunk_policy.coalesce}, gaps up to
     [max_gap] bytes, requests up to 1 MB), tier 0 first, then label chunks, then the
@@ -74,7 +81,7 @@ type stats = {
   upload_max_ms : float;
   decode_ms : float;  (** Of which decoding coded triangles, in all. *)
   decode_max_ms : float;
-  complete : bool;  (** All visible chunks of the tier are drawn (no fallback). *)
+  complete : bool;  (** All visible chunks of the tier are drawn (no fallback), its pages there loaded. *)
   fallback : int;  (** The tier drawn underneath, or -1. *)
   drawn_chunks : int;
   zero_copy : bool;  (** The last chunk read was a view of its response's buffer. *)
@@ -83,6 +90,10 @@ type stats = {
   store_hits : int;  (** Chunks read from the offline store. *)
   store_bytes : float;  (** Their bytes (counted in [fetched_bytes] too). *)
   stale : int;  (** Chunks refused: their bytes on the server differ from the manifest. *)
+  pages : int;  (** Pages of the index file (0: none, every chunk in the manifest). *)
+  pages_loaded : int;
+  page_requests : int;  (** HTTP requests for pages (not counted in [requests]). *)
+  page_bytes : float;  (** Bytes they received (not counted in [fetched_bytes]). *)
 }
 
 val create :
@@ -92,6 +103,7 @@ val create :
   ?margin:float ->
   ?hysteresis:float ->
   ?store:Store.t ->
+  pages:Map_pages.t ->
   Chunk_renderer.t ->
   Map_format.Map_manifest.t ->
   data_url:string ->

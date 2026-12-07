@@ -172,11 +172,13 @@ and validate t =
   if Array.length t.anchors <> 2 * nf then fail "anchor count differs from features";
   let expected_parts =
     let n = ref nf in
-    let previous = ref (-1) in
+    let previous = ref 0 and first = ref true in
     List.iter
       (fun (i, extra) ->
-        if i <= !previous || i < 0 || i >= nf || extra < 1 then fail "invalid multi_parts entry";
+        if i < 0 || i >= nf || (not !first && i <= !previous) || extra < 1 then
+          fail "invalid multi_parts entry";
         previous := i;
+        first := false;
         n := !n + extra)
       t.multi_parts;
     !n
@@ -226,3 +228,264 @@ and validate t =
   if Array.length t.deltas <> 2 * (stored - nf) then fail "delta count differs from part lengths"
 
 let check = validate
+
+let of_chunk ~quantum ~fill (c : Map_chunk.t) =
+  if not (Float.is_finite quantum && quantum > 0.) then invalid_arg "Map_chunk_v3.of_chunk: quantum";
+  let nf = Bigarray.Array1.dim c.feat_point in
+  let point i = (c.points.{2 * i}, c.points.{(2 * i) + 1}) in
+  let global i =
+    let x, y = point i in
+    (x +. c.origin_x, y +. c.origin_y)
+  in
+  let qcoord x = int_of_float (Float.round (x /. quantum)) in
+  let bounds = ref Map_chunk.empty_box in
+  for i = 0 to (Map_chunk.points c) - 1 do
+    let x, y = global i in
+    bounds := Map_chunk.union !bounds { min_x = x; min_y = y; max_x = x; max_y = y }
+  done;
+  let oxq = int_of_float (Float.round (((!bounds.min_x +. !bounds.max_x) /. 2.) /. quantum)) in
+  let oyq = int_of_float (Float.round (((!bounds.min_y +. !bounds.max_y) /. 2.) /. quantum)) in
+  let ox = float oxq *. quantum and oy = float oyq *. quantum in
+  let qpoint i =
+    let x, y = global i in
+    (qcoord x - oxq, qcoord y - oyq)
+  in
+  let segments first last =
+    let result = ref [] and current = ref [] in
+    let flush () =
+      if !current <> [] then begin
+        result := Array.of_list (List.rev !current) :: !result;
+        current := []
+      end
+    in
+    for i = first to last - 1 do
+      let x, _ = point i in
+      if Map_pack.is_break x then flush () else current := i :: !current
+    done;
+    flush ();
+    Array.of_list (List.rev !result)
+  in
+  let has_break first last =
+    let found = ref false in
+    for i = first to last - 1 do
+      if Map_pack.is_break c.points.{2 * i} then found := true
+    done;
+    !found
+  in
+  let feature_group f =
+    let i =
+      Option.get
+        (Array.find_index
+           (fun g -> f >= g.Map_chunk.feature_first && f < g.feature_first + g.feature_count)
+           c.groups)
+    in
+    c.groups.(i)
+  in
+  let feature_data f =
+    let g = feature_group f in
+    let first = Int32.to_int c.feat_point.{f} in
+    let last =
+      if f + 1 < g.feature_first + g.feature_count then Int32.to_int c.feat_point.{f + 1}
+      else g.point_first + g.point_count
+    in
+    let raw = segments first last in
+    let closed = Array.length raw > 0 && Array.length raw.(0) > 1
+                 && raw.(0).(0) = raw.(0).(Array.length raw.(0) - 1)
+                 && fill g.cls
+    in
+    let layout =
+      if closed then Closed
+      else if has_break first last then Open
+      else Raw
+    in
+    let stored =
+      Array.map
+        (fun s ->
+          if closed && Array.length s > 1 then Array.sub s 0 (Array.length s - 1) else s)
+        raw
+    in
+    (g, layout, stored)
+  in
+  let anchors = Array.make (2 * nf) 0 in
+  let deltas = ref [] and part_lens = ref [] and multi_parts = ref [] in
+  let point_count = Array.make (Array.length c.groups) 0 in
+  let group_layout = Array.make (Array.length c.groups) Raw in
+  Array.iteri
+    (fun gi (g : Map_chunk.group) ->
+      let previous_x = ref 0 and previous_y = ref 0 in
+      for f = g.feature_first to g.feature_first + g.feature_count - 1 do
+        let _, layout, stored = feature_data f in
+        if f = g.feature_first then group_layout.(gi) <- layout;
+        if layout <> group_layout.(gi) then invalid_arg "Map_chunk_v3.of_chunk: mixed group layouts";
+        if Array.length stored > 1 then multi_parts := (f, Array.length stored - 1) :: !multi_parts;
+        let ax, ay = qpoint stored.(0).(0) in
+        anchors.(2 * f) <- ax - !previous_x;
+        anchors.((2 * f) + 1) <- ay - !previous_y;
+        previous_x := ax;
+        previous_y := ay;
+        let px = ref ax and py = ref ay and first_vertex = ref true in
+        Array.iter
+          (fun part ->
+            part_lens := Array.length part :: !part_lens;
+            Array.iteri
+              (fun _ vertex ->
+                let x, y = qpoint vertex in
+                if !first_vertex then first_vertex := false
+                else begin
+                  deltas := (y - !py) :: (x - !px) :: !deltas;
+                end;
+                px := x;
+                py := y)
+              part;
+            point_count.(gi) <-
+              point_count.(gi) + Array.length part
+              + (match layout with Raw -> 0 | Open -> 1 | Closed -> 2))
+          stored;
+      done)
+    c.groups;
+  let groups =
+    Array.mapi
+      (fun i (g : Map_chunk.group) ->
+        {
+          cls = g.cls;
+          bucket = g.bucket;
+          layout = group_layout.(i);
+          point_first = g.point_first;
+          point_count = point_count.(i);
+          index_first = g.index_first;
+          index_count = g.index_count;
+          feature_first = g.feature_first;
+          feature_count = g.feature_count;
+        })
+      c.groups
+  in
+  let box = ref Map_chunk.empty_box in
+  for i = 0 to Map_chunk.points c - 1 do
+    if not (Map_pack.is_break c.points.{2 * i}) then begin
+      let x, y = qpoint i in
+      let x = ox +. float x *. quantum and y = oy +. float y *. quantum in
+      box := Map_chunk.union !box { min_x = x; min_y = y; max_x = x; max_y = y }
+    end
+  done;
+  let info i =
+    let v = c.feat_info.{i} in
+    let ty =
+      match Map_chunk.info_osm_type v with
+      | Map_chunk.Node -> 0
+      | Map_chunk.Way -> 1
+      | Map_chunk.Relation -> 2
+      | Map_chunk.Sea -> 3
+    in
+    (ty lsl 1) lor (if Map_chunk.info_piece v then 1 else 0)
+  in
+  {
+    tier = c.tier;
+    origin_x = ox;
+    origin_y = oy;
+    box = !box;
+    quantum;
+    groups;
+    part_lens = Array.of_list (List.rev !part_lens);
+    multi_parts = List.rev !multi_parts;
+    anchors;
+    deltas = Array.of_list (List.rev !deltas);
+    coded = { topology = c.coded.topology; bits = c.coded.bits };
+    feat_info = Array.init nf info;
+    feat_id = Array.init nf (fun i -> Int64.of_float c.feat_id.{i});
+  }
+
+let to_chunk (t : t) =
+  validate t;
+  let np = Array.fold_left (fun n g -> n + g.point_count) 0 t.groups in
+  let nf = Array.length t.feat_info in
+  let points = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * np) in
+  let feat_point = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout nf in
+  let feat_info = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout nf in
+  let feat_id = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout nf in
+  let point = ref 0 and anchor = ref 0 and delta = ref 0 and part = ref 0 in
+  let emit x y =
+    points.{2 * !point} <- float x *. t.quantum;
+    points.{(2 * !point) + 1} <- float y *. t.quantum;
+    incr point
+  in
+  let emit_break () =
+    points.{2 * !point} <- Map_pack.break;
+    points.{(2 * !point) + 1} <- Map_pack.break;
+    incr point
+  in
+  let info_value g v =
+    let ty =
+      match v lsr 1 with
+      | 0 -> Map_chunk.Node
+      | 1 -> Map_chunk.Way
+      | 2 -> Map_chunk.Relation
+      | _ -> Map_chunk.Sea
+    in
+    Map_chunk.info ~cls:g.cls ~bucket:g.bucket ~osm_type:ty ~piece:(v land 1 <> 0)
+  in
+  Array.iter
+    (fun g ->
+      let ax = ref 0 and ay = ref 0 in
+      for f = g.feature_first to g.feature_first + g.feature_count - 1 do
+        let zx = t.anchors.(!anchor) and zy = t.anchors.(!anchor + 1) in
+        anchor := !anchor + 2;
+        ax := !ax + zx;
+        ay := !ay + zy;
+        feat_point.{f} <- Int32.of_int !point;
+        feat_info.{f} <- info_value g t.feat_info.(f);
+        feat_id.{f} <- Int64.to_float t.feat_id.(f);
+        let extra = match List.assoc_opt f t.multi_parts with Some n -> n | None -> 0 in
+        let previous_x = ref !ax and previous_y = ref !ay in
+        for p = 0 to extra do
+          let length = t.part_lens.(!part) in
+          incr part;
+          let part_first_x = ref !previous_x and part_first_y = ref !previous_y in
+          for v = 0 to length - 1 do
+            let x, y =
+              if v = 0 && p = 0 then (!ax, !ay)
+              else begin
+                let x = !previous_x + t.deltas.(!delta) and y = !previous_y + t.deltas.(!delta + 1) in
+                delta := !delta + 2;
+                (x, y)
+              end
+            in
+            if v = 0 then begin part_first_x := x; part_first_y := y end;
+            emit x y;
+            previous_x := x;
+            previous_y := y
+          done;
+          (match g.layout with
+          | Raw -> ()
+          | Open ->
+              emit_break ()
+          | Closed ->
+              emit !part_first_x !part_first_y;
+              emit_break ())
+        done
+      done)
+    t.groups;
+  {
+    Map_chunk.tier = t.tier;
+    origin_x = t.origin_x;
+    origin_y = t.origin_y;
+    box = t.box;
+    points;
+    groups =
+      Array.map
+        (fun g ->
+          {
+            Map_chunk.cls = g.cls;
+            bucket = g.bucket;
+            point_first = g.point_first;
+            point_count = g.point_count;
+            index_first = g.index_first;
+            index_count = g.index_count;
+            feature_first = g.feature_first;
+            feature_count = g.feature_count;
+          })
+        t.groups;
+    coded = { Map_chunk.topology = t.coded.topology; bits = t.coded.bits };
+    feat_point;
+    feat_info;
+    feat_id;
+  }

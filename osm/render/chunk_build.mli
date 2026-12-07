@@ -42,6 +42,7 @@ type options = {
           [true]): the table [render/lines]. *)
   labels : bool;  (** Labels (default [true]); without, every tier has no label chunk. *)
   label_bytes : int;  (** Label chunk size to aim for (default 32 kB). *)
+  format_v3 : bool;  (** Emit geometry chunks in format v3 (default [false]). *)
 }
 
 val default_options : options
@@ -61,7 +62,9 @@ type tier_stats = {
   explicit_features : (Map_format.Tri_codec.failure * int) list;
       (** Features with triangles the codec left as explicit indices, by reason. *)
   tier_seconds : float;  (** CPU of the tier table (classification, simplification, sort). *)
-  chunk_seconds : float;  (** CPU of the chunks, triangulation included. *)
+  chunk_seconds : float;  (** CPU of the chunks, triangulation included, all domains. *)
+  chunk_wall_seconds : float;
+      (** Wall-clock time of the chunks: scan, triangulation, encoding and writing. *)
   triangulation_seconds : float;
       (** Wall-clock time of the triangulation calls, summed over the domains running
           them. *)
@@ -90,8 +93,8 @@ type stats = {
 }
 
 val build : ?options:options -> Db.t -> Build.tables -> manifest:string -> data:string -> Map_format.Map_manifest.t * stats
-(** Writes the data file and the manifest (whose [data] is the data file's base name, so
-    both go to the same directory), and the tier tables [render/tier<k>] (and with
+(** Writes the data file, the manifest (whose [data] is the data file's base name, so
+    both go to the same directory) and its index file ({!write_manifest}), and the tier tables [render/tier<k>] (and with
     [join_lines], [render/lines] and [render/line_chains], and their [_undirected]
     versions; with [labels], the tables of
     {!Labels}) to the database. *)
@@ -100,3 +103,9 @@ val point_layout : cls:int -> closed:bool -> int array -> int
 (** [point_layout ~cls ~closed parts]: the number of points a feature takes in a chunk:
     rings of a class with a stroke and polylines are followed by a break point, rings
     are closed again when the class has a stroke. *)
+
+val write_manifest : Map_format.Map_manifest.t -> manifest:string -> Map_format.Map_manifest.t
+(** Writes a map's manifest ([manifest]) and its index file of pages (the same name
+    with the extension [.mapidx], next to it; {!Map_format.Map_manifest.paginate}) from
+    a manifest holding every chunk: the manifest written, every page loaded. No index
+    file when no tier has pages (one left by an earlier build is removed). *)

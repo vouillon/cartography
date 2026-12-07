@@ -37,3 +37,12 @@ val version : int
 val to_bytes : t -> bytes
 val read : Container.source -> t
 val check : t -> unit
+
+val of_chunk : quantum:float -> fill:(int -> bool) -> Map_chunk.t -> t
+(** Converts an existing v2 chunk to v3 coordinates and metadata. The
+    conversion preserves point ordering and triangle streams; [fill] identifies
+    classes whose closed stroked rings use the [Closed] layout. *)
+
+val to_chunk : t -> Map_chunk.t
+(** Expands v3 geometry and metadata into the existing renderer-facing chunk
+    representation. *)

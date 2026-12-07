@@ -24,8 +24,8 @@ let memory (m : Memory.usage) =
   Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB" (gb m.anon) (gb m.heap)
     (gb (m.file + m.shmem)) (gb m.reserved)
 
-let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb work memory_budget
-    domains =
+let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb format_v3 work
+    memory_budget domains =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -63,7 +63,15 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           tiers
       in
       let options =
-        { Chunk_build.target_bytes = chunk_kb * 1024; fanout; tiers; join_lines; labels; label_bytes = label_kb * 1024 }
+        {
+          Chunk_build.target_bytes = chunk_kb * 1024;
+          fanout;
+          tiers;
+          join_lines;
+          labels;
+          label_bytes = label_kb * 1024;
+          format_v3;
+        }
       in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       (* The tier tables go to the database, or to --work (a read-only source). *)
@@ -87,17 +95,17 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
       Printf.printf "tiers and chunks: %s, scratch %.2f GB\n" (memory (Memory.peak ())) (gb (Config.scratch_peak ()));
       Printf.printf
         "tier  zooms        tol m   grid km  features   kept  shattered  rows     vertices in/out   chunks  bytes      \
-         min/median/max chunk     points  triangles  tier s  chunk s (triang.)\n";
+         min/median/max chunk     points  triangles  tier s  chunk s (triang.) chunk wall s\n";
       Array.iteri
         (fun k (s : Chunk_build.tier_stats) ->
           let tr = m.tiers.(k) in
           let sz = s.chunk_sizes and n = Array.length s.chunk_sizes in
           let pick i = if n = 0 then 0 else sz.(min (n - 1) i) in
-          Printf.printf "%-4d  %4.0f-%-6.0f %7.1f %8.1f  %8d %6d %9d %6d  %9d/%-9d %6d  %-10s %s/%s/%s %9d %9d  %6.2f %6.2f (%.2f)\n"
+          Printf.printf "%-4d  %4.0f-%-6.0f %7.1f %8.1f  %8d %6d %9d %6d  %9d/%-9d %6d  %-10s %s/%s/%s %9d %9d  %6.2f %6.2f (%.2f) %6.2f\n"
             k tr.min_zoom tr.max_zoom tr.tolerance_m (tr.grid_m /. 1000.) s.tier.input (s.tier.input - s.tier.dropped)
             s.tier.shattered s.tier.rows s.tier.vertices_in s.tier.vertices_out s.chunks (mb s.bytes) (kb (pick 0))
             (kb (pick (n / 2))) (kb (pick (n - 1))) s.points s.triangles s.tier_seconds s.chunk_seconds
-            s.triangulation_seconds;
+            s.triangulation_seconds s.chunk_wall_seconds;
           Printf.printf "      bytes: points %s, coded triangles %s, features %s\n" (mb s.point_bytes) (mb s.coded_bytes)
             (mb s.feature_bytes);
           begin
@@ -180,6 +188,9 @@ let render_chunks_cmd =
     Term.(const not $ Arg.(value & flag & info [ "no-labels" ] ~doc:"No labels (the label chunks of every tier are empty)."))
   in
   let label_kb = Arg.(value & opt int 32 & info [ "label-kb" ] ~docv:"KB" ~doc:"Target size of a label chunk.") in
+  let format_v3 =
+    Arg.(value & flag & info [ "format-v3" ] ~doc:"Emit geometry chunks in map chunk format v3 (experimental).")
+  in
   let work =
     Arg.(
       value
@@ -202,7 +213,7 @@ let render_chunks_cmd =
     Term.(
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
-      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ labels $ label_kb $ work $ memory
-      $ domains)
+      $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ labels $ label_kb $ format_v3
+      $ work $ memory $ domains)
 
-let cmds = [ render_chunks_cmd ]
+let cmds = [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd ]

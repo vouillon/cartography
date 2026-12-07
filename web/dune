@@ -31,6 +31,7 @@
   (glob_files_rec main.bc.wasm.assets/**)
   (glob_files data/*.pack)
   (glob_files data/*.map)
+  (glob_files data/*.mapidx)
   (glob_files data/*.chunks)
   (glob_files data/*.routing)
   (glob_files data/*.wasm))

@@ -42,6 +42,10 @@ type stats = {
   store_hits : int;
   store_bytes : float;
   stale : int;
+  pages : int;
+  pages_loaded : int;
+  page_requests : int;
+  page_bytes : float;
 }
 
 type t = {
@@ -78,7 +82,10 @@ type t = {
   mutable timings : timing list;
   mutable zero_copy : bool;
   store : Store.t option;
-  keys : string array;  (** Store keys of the chunks (empty without a store). *)
+  pages : Map_pages.t;
+  mutable pages_ok : bool;  (** The pages of the current tier's view are loaded. *)
+  mutable label_pages_ok : bool;  (** And those of its label chunks (with the margin). *)
+  mutable wide_pages_ok : bool;  (** Every page the view wants (the margin, tier 0, labels) is loaded. *)
   retry_at : float array;  (** A chunk whose fetch failed waits until then (ms, [now ()]). *)
   failures : int array;  (** Consecutive failed fetches of a chunk. *)
   mutable store_hits : int;
@@ -87,8 +94,9 @@ type t = {
 }
 
 let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 1024) ?(margin = 0.1) ?(hysteresis = 0.3)
-    ?store renderer (m : Map_manifest.t) ~data_url ~on_change =
+    ?store ~pages renderer (m : Map_manifest.t) ~data_url ~on_change =
   let n = Array.length m.chunks in
+  Map_pages.on_load pages (fun _ -> on_change ());
   {
     m;
     renderer;
@@ -123,7 +131,10 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     timings = [];
     zero_copy = false;
     store;
-    keys = (match store with Some _ -> Array.map (fun (c : Map_manifest.chunk) -> Store.map_key c.hash) m.chunks | None -> [||]);
+    pages;
+    pages_ok = false;
+    label_pages_ok = false;
+    wide_pages_ok = false;
     retry_at = Array.make n 0.;
     failures = Array.make n 0;
     store_hits = 0;
@@ -138,6 +149,7 @@ let set_limit t l = t.limit <- l
 let loaded t i = match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
 let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
 let current_tier t = Option.value t.tier ~default:0
+let key t i = Store.map_key t.m.chunks.(i).hash
 
 let view_box (cam : Camera.t) ~margin =
   let s = Camera.pixels_per_unit cam in
@@ -199,7 +211,10 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
          t.states.(i) <- Absent;
          Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
    else
-     match Map_chunk.read (sub ()) with
+     match
+       (try Map_chunk.read (sub ()) with
+       | Container.Format_error _ -> Map_chunk_v3.to_chunk (Map_chunk_v3.read (sub ())))
+     with
      | c -> (
          read_ms := now () -. t0;
          triangles := Map_chunk.triangle_count c;
@@ -236,7 +251,7 @@ let receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
   receive_chunk t i buf (Pack_source.of_array_buffer buf) ~pos:0
 
 let error_text e : string =
-  Js.to_string (Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] : Js.js_string Js.t)
+  Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
 (* A failed fetch: the chunk waits 1 s, then 2, 4... up to 30 s before it is asked again
    (offline, every update would otherwise ask again at once, and report again). *)
@@ -285,7 +300,7 @@ let rec start t (range : int Chunk_policy.range) =
 (* With the store: the worker fetches the range, checks every chunk against its hash in
    the manifest, stores it, and sends each one in a buffer of its own. *)
 and start_checked t store (range : int Chunk_policy.range) =
-  let items = List.map (fun i -> (t.keys.(i), t.m.chunks.(i).offset, t.m.chunks.(i).length)) range.items in
+  let items = List.map (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).length)) range.items in
   let p, abort = Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last items in
   let r = { range; abort; stored = false; status = 0 } in
   List.iter (fun i -> t.states.(i) <- Loading) range.items;
@@ -330,7 +345,7 @@ and start_stored t store i =
   t.states.(i) <- Loading;
   t.live <- r :: t.live;
   ignore
-    (Store.get store t.keys.(i) ~length:e.length
+    (Store.get store (key t i) ~length:e.length
     |> Promise.map (fun b ->
         if r.status = 0 then begin
           finish t r 1;
@@ -372,7 +387,7 @@ and refill t =
     in
     let from_store, from_net =
       match t.store with
-      | Some s -> List.partition (fun i -> Store.has s t.keys.(i)) !missing
+      | Some s -> List.partition (fun i -> Store.has s (key t i)) !missing
       | None -> ([], !missing)
     in
     (match t.store with
@@ -408,6 +423,21 @@ and refill t =
 
 let tier_chunks t k box = Map_manifest.search t.m ~tier:k box
 
+(* The pages the view needs (M10): those of tier [k] (with the margin), of tier 0, and
+   of the label chunks of tier [k]; asked for, and the view waits for them to look
+   for its chunks there. *)
+let request_pages t k ~view ~wide =
+  let missing labels k box = Map_manifest.missing_pages t.m ~labels ~tier:k box in
+  let geometry = missing false k wide and labels = if t.labels_on then missing true k wide else [] in
+  let all = geometry @ missing false 0 view @ labels in
+  t.wide_pages_ok <- all = [];
+  Map_pages.request t.pages all
+    ~on_error:(fun msg ->
+      Gl.report msg;
+      ignore (Dom_html.window##setTimeout (Js.wrap_callback (fun () -> t.on_change ())) (Js.float (Map_pages.retry_delay t.pages +. 10.))));
+  t.pages_ok <- missing false k view = [];
+  t.label_pages_ok <- labels = []
+
 let update t (cam : Camera.t) =
   let tiers = t.m.tiers in
   let k =
@@ -419,6 +449,7 @@ let update t (cam : Camera.t) =
   let view = view_box cam ~margin:0. in
   t.view <- view;
   let wide = view_box cam ~margin:t.margin in
+  request_pages t k ~view ~wide;
   let wanted = Array.make (Array.length t.m.chunks) false in
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t k wide);
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t 0 view);
@@ -428,7 +459,7 @@ let update t (cam : Camera.t) =
   t.visible <- tier_chunks t k view;
   t.label_view <- label_view;
   (* The labels: a complete set, else the last one (kept as long as its tier is). *)
-  (if List.for_all (loaded t) label_view then
+  (if t.label_pages_ok && List.for_all (loaded t) label_view then
      t.label_set <- Some (List.filter_map (fun i -> match t.states.(i) with Labels l -> Some (i, l) | _ -> None) label_view)
    else
      match t.label_set with
@@ -446,7 +477,11 @@ let update t (cam : Camera.t) =
     t.live;
   (* What to draw. *)
   let loaded_of l = List.filter_map (chunk t) l in
-  let complete k' = List.for_all (loaded t) (tier_chunks t k' view) in
+  (* A tier is complete in the view when the pages there are loaded too (else the
+     chunks found are only some of those there). *)
+  let complete k' =
+    Map_manifest.missing_pages t.m ~labels:false ~tier:k' view = [] && List.for_all (loaded t) (tier_chunks t k' view)
+  in
   (if complete k then begin
      t.drawn <- [ loaded_of t.visible ];
      t.fallback <- -1
@@ -491,18 +526,23 @@ let stats t =
     upload_max_ms = t.upload_max_ms;
     decode_ms = t.decode_ms;
     decode_max_ms = t.decode_max_ms;
-    complete = t.fallback < 0 && List.for_all (loaded t) t.visible;
+    complete = t.fallback < 0 && t.pages_ok && List.for_all (loaded t) t.visible;
     fallback = t.fallback;
     drawn_chunks = List.fold_left (fun n l -> n + List.length l) 0 t.drawn;
     zero_copy = t.zero_copy;
     label_chunks = List.length t.label_view;
-    labels_complete = List.for_all (loaded t) t.label_view;
+    labels_complete = t.label_pages_ok && List.for_all (loaded t) t.label_view;
     store_hits = t.store_hits;
     store_bytes = t.store_bytes;
     stale = t.stale;
+    pages = Array.length t.m.paging.pages;
+    pages_loaded = Map_pages.loaded_count t.pages;
+    page_requests = Map_pages.requests t.pages;
+    page_bytes = Map_pages.bytes t.pages;
   }
 
-let settled t = t.live = [] && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
+let settled t =
+  t.live = [] && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
 let timings t = List.rev t.timings
 let clear_timings t = t.timings <- []
 let forget_tier t = t.tier <- None
