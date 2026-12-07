@@ -51,6 +51,9 @@ external min_max_int32_unsafe : Engine_buffer.int32s -> int -> int -> int32 * in
 external delta_min_max_int64_unsafe : Engine_buffer.int64s -> int -> int -> int64 * int64
   = "caml_osmk_delta_min_max_int64"
 
+external delta_min_max_int32_unsafe : Engine_buffer.int32s -> int -> int -> int64 * int64
+  = "caml_osmk_delta_min_max_int32"
+
 external pack_int64_unsafe :
   Engine_buffer.int64s ->
   (int[@untagged]) ->
@@ -62,6 +65,17 @@ external pack_int64_unsafe :
   unit = "caml_osmk_pack_int64_byte" "caml_osmk_pack_int64"
 [@@noalloc]
 
+external pack_int32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int64[@unboxed]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pack_int32_byte" "caml_osmk_pack_int32"
+[@@noalloc]
+
 external pack_deltas_int64_unsafe :
   Engine_buffer.int64s ->
   (int[@untagged]) ->
@@ -71,6 +85,48 @@ external pack_deltas_int64_unsafe :
   Engine_buffer.int64s ->
   (int[@untagged]) ->
   unit = "caml_osmk_pack_deltas_int64_byte" "caml_osmk_pack_deltas_int64"
+[@@noalloc]
+
+external pack_deltas_int32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int64[@unboxed]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_pack_deltas_int32_byte" "caml_osmk_pack_deltas_int32"
+[@@noalloc]
+
+external count_runs_bounded_int64_unsafe :
+  Engine_buffer.int64s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_count_runs_bounded_int64_byte" "caml_osmk_count_runs_bounded_int64"
+[@@noalloc]
+
+external count_runs_bounded_int32_unsafe :
+  Engine_buffer.int32s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_count_runs_bounded_int32_byte" "caml_osmk_count_runs_bounded_int32"
+[@@noalloc]
+
+external unpack_delta_int32_checked_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int64[@unboxed]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_unpack_delta_int32_checked_byte" "caml_osmk_unpack_delta_int32_checked"
+[@@noalloc]
+
+external lengths_to_offsets_int64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int64[@unboxed]) ->
+  (int[@untagged]) = "caml_osmk_lengths_to_offsets_int64_byte" "caml_osmk_lengths_to_offsets_int64"
 [@@noalloc]
 
 external unpack_int64_unsafe :
@@ -176,12 +232,24 @@ let delta_min_max_int64 x ~pos ~len =
   if len < 2 then invalid_arg "delta_min_max_int64: fewer than 2 elements";
   delta_min_max_int64_unsafe x pos len
 
+let delta_min_max_int32 x ~pos ~len =
+  Engine_buffer.check_range x ~pos ~len;
+  if len < 2 then invalid_arg "delta_min_max_int32: fewer than 2 elements";
+  delta_min_max_int32_unsafe x pos len
+
 let pack_int64 x ~pos ~len ~base ~width words ~dst =
   if width < 0 || width > 64 then invalid_arg "pack_int64: width";
   Engine_buffer.check_range x ~pos ~len;
   let n = packed_words ~len ~width in
   Engine_buffer.check_range words ~pos:dst ~len:n;
   pack_int64_unsafe x pos len base width words dst
+
+let pack_int32 x ~pos ~len ~base ~width words ~dst =
+  if width < 0 || width > 64 then invalid_arg "pack_int32: width";
+  Engine_buffer.check_range x ~pos ~len;
+  let n = packed_words ~len ~width in
+  Engine_buffer.check_range words ~pos:dst ~len:n;
+  pack_int32_unsafe x pos len base width words dst
 
 let pack_deltas_int64 x ~pos ~len ~base ~width words ~dst =
   if width < 0 || width > 64 then invalid_arg "pack_deltas_int64: width";
@@ -190,6 +258,35 @@ let pack_deltas_int64 x ~pos ~len ~base ~width words ~dst =
   let n = packed_words ~len:count ~width in
   Engine_buffer.check_range words ~pos:dst ~len:n;
   pack_deltas_int64_unsafe x pos len base width words dst
+
+let pack_deltas_int32 x ~pos ~len ~base ~width words ~dst =
+  if width < 0 || width > 64 then invalid_arg "pack_deltas_int32: width";
+  Engine_buffer.check_range x ~pos ~len;
+  let count = max 0 (len - 1) in
+  let n = packed_words ~len:count ~width in
+  Engine_buffer.check_range words ~pos:dst ~len:n;
+  pack_deltas_int32_unsafe x pos len base width words dst
+
+let count_runs_bounded_int64 x ~pos ~len ~limit =
+  Engine_buffer.check_range x ~pos ~len;
+  if limit < 0 then invalid_arg "count_runs_bounded_int64: limit";
+  count_runs_bounded_int64_unsafe x pos len limit
+
+let count_runs_bounded_int32 x ~pos ~len ~limit =
+  Engine_buffer.check_range x ~pos ~len;
+  if limit < 0 then invalid_arg "count_runs_bounded_int32: limit";
+  count_runs_bounded_int32_unsafe x pos len limit
+
+let unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len =
+  if width < 0 || width > 64 then invalid_arg "unpack_delta_int32_checked: width";
+  Engine_buffer.check_range words ~pos ~len:(packed_words ~len ~width);
+  Engine_buffer.check_range out ~pos:dst ~len;
+  unpack_delta_int32_checked_unsafe words pos width base acc out dst len <> 0
+
+let lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range offsets ~pos:0 ~len:(len + 1);
+  lengths_to_offsets_int64_unsafe src pos offsets len max_elements
 
 let unpack_int64 words ~pos ~width ~base out ~dst ~len =
   if width < 0 || width > 64 then invalid_arg "unpack_int64: width";

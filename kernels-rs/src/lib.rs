@@ -286,10 +286,30 @@ pub unsafe extern "C" fn osmk_unpack_i64(
     let mut start = 0usize;
     if width <= 56 {
         let end_bit = ((len - 1) * width + 1).min(nwords * 64 - 56);
+        let end_bit4 = end_bit.saturating_sub(3 * width);
         let bytes = words.as_ptr() as *const u8;
         let out_ptr = out.as_mut_ptr();
         let mut k = 0usize;
         let mut bit = 0usize;
+        while bit < end_bit4 {
+            let b0 = bit;
+            let b1 = b0 + width;
+            let b2 = b1 + width;
+            let b3 = b2 + width;
+            // SAFETY: b0..b3 < end_bit => k..k+3 < len and (b_i >> 3) + 8 <= nwords * 8.
+            let r0 = unsafe { bytes.add(b0 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let r1 = unsafe { bytes.add(b1 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let r2 = unsafe { bytes.add(b2 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let r3 = unsafe { bytes.add(b3 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            unsafe {
+                *out_ptr.add(k) = base.wrapping_add(((r0 >> (b0 & 7)) & mask) as i64);
+                *out_ptr.add(k + 1) = base.wrapping_add(((r1 >> (b1 & 7)) & mask) as i64);
+                *out_ptr.add(k + 2) = base.wrapping_add(((r2 >> (b2 & 7)) & mask) as i64);
+                *out_ptr.add(k + 3) = base.wrapping_add(((r3 >> (b3 & 7)) & mask) as i64);
+            }
+            k += 4;
+            bit = b3 + width;
+        }
         while bit < end_bit {
             // SAFETY: bit <= (len - 1) * width => k < len; bit <= nwords * 64 - 57 => (bit >> 3) + 8 <= nwords * 8.
             let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
@@ -343,10 +363,30 @@ pub unsafe extern "C" fn osmk_unpack_i32(
     let mut start = 0usize;
     if width <= 56 {
         let end_bit = ((len - 1) * width + 1).min(nwords * 64 - 56);
+        let end_bit4 = end_bit.saturating_sub(3 * width);
         let bytes = words.as_ptr() as *const u8;
         let out_ptr = out.as_mut_ptr();
         let mut k = 0usize;
         let mut bit = 0usize;
+        while bit < end_bit4 {
+            let b0 = bit;
+            let b1 = b0 + width;
+            let b2 = b1 + width;
+            let b3 = b2 + width;
+            // SAFETY: b0..b3 < end_bit => k..k+3 < len and (b_i >> 3) + 8 <= nwords * 8.
+            let r0 = unsafe { bytes.add(b0 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let r1 = unsafe { bytes.add(b1 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let r2 = unsafe { bytes.add(b2 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let r3 = unsafe { bytes.add(b3 >> 3).cast::<u64>().read_unaligned() }.to_le();
+            unsafe {
+                *out_ptr.add(k) = base.wrapping_add(((r0 >> (b0 & 7)) & mask) as i64) as i32;
+                *out_ptr.add(k + 1) = base.wrapping_add(((r1 >> (b1 & 7)) & mask) as i64) as i32;
+                *out_ptr.add(k + 2) = base.wrapping_add(((r2 >> (b2 & 7)) & mask) as i64) as i32;
+                *out_ptr.add(k + 3) = base.wrapping_add(((r3 >> (b3 & 7)) & mask) as i64) as i32;
+            }
+            k += 4;
+            bit = b3 + width;
+        }
         while bit < end_bit {
             // SAFETY: bit <= (len - 1) * width => k < len; bit <= nwords * 64 - 57 => (bit >> 3) + 8 <= nwords * 8.
             let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
@@ -740,6 +780,289 @@ pub unsafe extern "C" fn osmk_dict_build_index(
             }
             i = (i + 1) & mask;
         }
+    }
+    -1
+}
+
+/// Signed minimum and maximum of the `len - 1` differences `(x[i+1] as i64) - (x[i] as i64)` (`len >= 2`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_delta_min_max_i32(
+    ptr: *const i32,
+    len: usize,
+    out_min: *mut i64,
+    out_max: *mut i64,
+) {
+    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let d0 = (src[1] as i64) - (src[0] as i64);
+    let mut mn = d0;
+    let mut mx = d0;
+    for i in 1..(len - 1) {
+        let d = (src[i + 1] as i64) - (src[i] as i64);
+        mn = mn.min(d);
+        mx = mx.max(d);
+    }
+    unsafe {
+        *out_min = mn;
+        *out_max = mx;
+    }
+}
+
+/// Bit-packs `len` i32 values `((src[k] as i64) - base)` of `width` bits (0..=64) into `dst`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_i32(
+    src: *const i32,
+    len: usize,
+    base: i64,
+    width: usize,
+    dst: *mut u64,
+) {
+    if len == 0 || width == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let nwords = (len * width).div_ceil(64);
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
+    if width == 64 {
+        for i in 0..len {
+            dst[i] = (src[i] as i64).wrapping_sub(base) as u64;
+        }
+        return;
+    }
+    let w = width as u32;
+    let mask = (1u64 << w) - 1;
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out_i: usize = 0;
+    for &x in src {
+        let v = ((x as i64).wrapping_sub(base) as u64) & mask;
+        acc |= v << bits;
+        bits += w;
+        if bits >= 64 {
+            dst[out_i] = acc;
+            out_i += 1;
+            bits -= 64;
+            acc = v >> (w - bits);
+        }
+    }
+    if bits > 0 {
+        dst[out_i] = acc;
+    }
+}
+
+/// Bit-packs `len - 1` i32 deltas `((src[k+1] as i64) - (src[k] as i64) - base)` of `width` bits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pack_deltas_i32(
+    src: *const i32,
+    len: usize,
+    base: i64,
+    width: usize,
+    dst: *mut u64,
+) {
+    let count = len.saturating_sub(1);
+    if count == 0 || width == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src, len) };
+    let nwords = (count * width).div_ceil(64);
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, nwords) };
+    if width == 64 {
+        for k in 0..count {
+            dst[k] = ((src[k + 1] as i64) - (src[k] as i64)).wrapping_sub(base) as u64;
+        }
+        return;
+    }
+    let w = width as u32;
+    let mask = (1u64 << w) - 1;
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out_i: usize = 0;
+    let mut prev = src[0] as i64;
+    for &x in &src[1..] {
+        let cur = x as i64;
+        let d = cur - prev;
+        prev = cur;
+        let v = (d.wrapping_sub(base) as u64) & mask;
+        acc |= v << bits;
+        bits += w;
+        if bits >= 64 {
+            dst[out_i] = acc;
+            out_i += 1;
+            bits -= 64;
+            acc = v >> (w - bits);
+        }
+    }
+    if bits > 0 {
+        dst[out_i] = acc;
+    }
+}
+
+/// Counts runs of equal i64 values, stopping once the count exceeds `limit`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_count_runs_bounded_i64(
+    ptr: *const i64,
+    len: usize,
+    limit: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut r = 1usize;
+    let mut prev = src[0];
+    if r > limit {
+        return r;
+    }
+    for &v in &src[1..] {
+        if v != prev {
+            r += 1;
+            prev = v;
+            if r > limit {
+                return r;
+            }
+        }
+    }
+    r
+}
+
+/// Counts runs of equal i32 values, stopping once the count exceeds `limit`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_count_runs_bounded_i32(
+    ptr: *const i32,
+    len: usize,
+    limit: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut r = 1usize;
+    let mut prev = src[0];
+    if r > limit {
+        return r;
+    }
+    for &v in &src[1..] {
+        if v != prev {
+            r += 1;
+            prev = v;
+            if r > limit {
+                return r;
+            }
+        }
+    }
+    r
+}
+
+/// Fused unpack + 64-bit wrapping prefix sum + i32 range check into `out[0..len]`.
+/// Returns 1 if every running sum fits in `[i32::MIN, i32::MAX]`, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_unpack_delta_i32_checked(
+    words: *const u64,
+    width: usize,
+    base: i64,
+    mut acc: i64,
+    out: *mut i32,
+    len: usize,
+) -> usize {
+    if len == 0 {
+        return 1;
+    }
+    let min32 = i32::MIN as i64;
+    let max32 = i32::MAX as i64;
+    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+    if width == 0 {
+        if base == 0 {
+            if acc < min32 || acc > max32 {
+                return 0;
+            }
+            out.fill(acc as i32);
+            return 1;
+        }
+        for slot in out.iter_mut() {
+            acc = acc.wrapping_add(base);
+            if acc < min32 || acc > max32 {
+                return 0;
+            }
+            *slot = acc as i32;
+        }
+        return 1;
+    }
+    let nwords = (len * width).div_ceil(64);
+    let words = unsafe { std::slice::from_raw_parts(words, nwords) };
+    if width == 64 {
+        for k in 0..len {
+            let d = base.wrapping_add(words[k] as i64);
+            acc = acc.wrapping_add(d);
+            if acc < min32 || acc > max32 {
+                return 0;
+            }
+            out[k] = acc as i32;
+        }
+        return 1;
+    }
+    let mask = (1u64 << (width as u32)) - 1;
+    let mut start = 0usize;
+    if width <= 56 {
+        let end_bit = ((len - 1) * width + 1).min(nwords * 64 - 56);
+        let bytes = words.as_ptr() as *const u8;
+        let out_ptr = out.as_mut_ptr();
+        let mut k = 0usize;
+        let mut bit = 0usize;
+        while bit < end_bit {
+            let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
+            let d = base.wrapping_add(((r >> (bit & 7)) & mask) as i64);
+            acc = acc.wrapping_add(d);
+            if acc < min32 || acc > max32 {
+                return 0;
+            }
+            unsafe { *out_ptr.add(k) = acc as i32 };
+            k += 1;
+            bit += width;
+        }
+        start = k;
+    }
+    let w = width as u32;
+    let mut bit = start * width;
+    for k in start..len {
+        let wi = bit >> 6;
+        let sh = (bit & 63) as u32;
+        let mut v = words[wi] >> sh;
+        if sh + w > 64 {
+            v |= words[wi + 1] << (64 - sh);
+        }
+        let d = base.wrapping_add((v & mask) as i64);
+        acc = acc.wrapping_add(d);
+        if acc < min32 || acc > max32 {
+            return 0;
+        }
+        out[k] = acc as i32;
+        bit += width;
+    }
+    1
+}
+
+/// Validates `len` list lengths in `src[0..len]` and writes prefix-sum offsets into
+/// `offsets[0..=len]` (supports in-place when `src == offsets.add(1)`).
+/// Returns -1 on success, `i` (>= 0) if `src[i]` is out of `[0, max_elements]`,
+/// or -2 if the cumulative offset exceeds `max_elements`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_lengths_to_offsets_i64(
+    src: *const i64,
+    offsets: *mut i64,
+    len: usize,
+    max_elements: i64,
+) -> i64 {
+    unsafe { *offsets = 0 };
+    let mut acc = 0i64;
+    for i in 0..len {
+        let l = unsafe { *src.add(i) };
+        if l < 0 || l > max_elements {
+            return i as i64;
+        }
+        acc += l;
+        if acc > max_elements {
+            return -2;
+        }
+        unsafe { *offsets.add(i + 1) = acc };
     }
     -1
 }

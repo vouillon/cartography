@@ -30,9 +30,20 @@ module type S = sig
   val min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
   val min_max_int32 : Engine_buffer.int32s -> pos:int -> len:int -> int32 * int32
   val delta_min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
+  val delta_min_max_int32 : Engine_buffer.int32s -> pos:int -> len:int -> int64 * int64
 
   val pack_int64 :
     Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    base:int64 ->
+    width:int ->
+    Engine_buffer.int64s ->
+    dst:int ->
+    unit
+
+  val pack_int32 :
+    Engine_buffer.int32s ->
     pos:int ->
     len:int ->
     base:int64 ->
@@ -50,6 +61,19 @@ module type S = sig
     Engine_buffer.int64s ->
     dst:int ->
     unit
+
+  val pack_deltas_int32 :
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    base:int64 ->
+    width:int ->
+    Engine_buffer.int64s ->
+    dst:int ->
+    unit
+
+  val count_runs_bounded_int64 : Engine_buffer.int64s -> pos:int -> len:int -> limit:int -> int
+  val count_runs_bounded_int32 : Engine_buffer.int32s -> pos:int -> len:int -> limit:int -> int
 
   val unpack_int64 :
     Engine_buffer.int64s ->
@@ -71,7 +95,26 @@ module type S = sig
     len:int ->
     unit
 
+  val unpack_delta_int32_checked :
+    Engine_buffer.int64s ->
+    pos:int ->
+    width:int ->
+    base:int64 ->
+    acc:int ->
+    Engine_buffer.int32s ->
+    dst:int ->
+    len:int ->
+    bool
+
   val delta_decode_int32 : Engine_buffer.int32s -> pos:int -> len:int -> unit
+
+  val lengths_to_offsets_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    Engine_buffer.int64s ->
+    len:int ->
+    max_elements:int64 ->
+    int
 
   val try_narrow_i64_to_i32 :
     Engine_buffer.int64s ->

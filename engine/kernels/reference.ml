@@ -309,6 +309,152 @@ let delta_decode_int32 (b : Engine_buffer.int32s) ~pos ~len =
     A.unsafe_set b i (Int32.add (A.unsafe_get b (i - 1)) (A.unsafe_get b i))
   done
 
+let delta_min_max_int32 (x : Engine_buffer.int32s) ~pos ~len =
+  Engine_buffer.check_range x ~pos ~len;
+  if len < 2 then invalid_arg "delta_min_max_int32: fewer than 2 elements";
+  let d0 = Int64.sub (Int64.of_int32 (A.unsafe_get x (pos + 1))) (Int64.of_int32 (A.unsafe_get x pos)) in
+  let mn = ref d0 and mx = ref d0 in
+  for i = pos + 1 to pos + len - 2 do
+    let d = Int64.sub (Int64.of_int32 (A.unsafe_get x (i + 1))) (Int64.of_int32 (A.unsafe_get x i)) in
+    if Int64.compare d !mn < 0 then mn := d;
+    if Int64.compare d !mx > 0 then mx := d
+  done;
+  (!mn, !mx)
+
+let pack_int32 (x : Engine_buffer.int32s) ~pos ~len ~base ~width (words : Engine_buffer.int64s) ~dst =
+  if width < 0 || width > 64 then invalid_arg "pack_int32: width";
+  Engine_buffer.check_range x ~pos ~len;
+  let n = packed_words ~len ~width in
+  Engine_buffer.check_range words ~pos:dst ~len:n;
+  for i = 0 to n - 1 do
+    A.unsafe_set words (dst + i) 0L
+  done;
+  if width > 0 then begin
+    let m = mask width in
+    for k = 0 to len - 1 do
+      let v = Int64.logand (Int64.sub (Int64.of_int32 (A.unsafe_get x (pos + k))) base) m in
+      let bit = k * width in
+      let w = dst + (bit lsr 6) and shift = bit land 63 in
+      A.unsafe_set words w (Int64.logor (A.unsafe_get words w) (Int64.shift_left v shift));
+      if shift + width > 64 then
+        A.unsafe_set words (w + 1)
+          (Int64.logor (A.unsafe_get words (w + 1)) (Int64.shift_right_logical v (64 - shift)))
+    done
+  end
+
+let pack_deltas_int32 (x : Engine_buffer.int32s) ~pos ~len ~base ~width (words : Engine_buffer.int64s) ~dst =
+  if width < 0 || width > 64 then invalid_arg "pack_deltas_int32: width";
+  Engine_buffer.check_range x ~pos ~len;
+  let count = max 0 (len - 1) in
+  let n = packed_words ~len:count ~width in
+  Engine_buffer.check_range words ~pos:dst ~len:n;
+  for i = 0 to n - 1 do
+    A.unsafe_set words (dst + i) 0L
+  done;
+  if width > 0 then begin
+    let m = mask width in
+    for k = 0 to count - 1 do
+      let d =
+        Int64.sub
+          (Int64.of_int32 (A.unsafe_get x (pos + k + 1)))
+          (Int64.of_int32 (A.unsafe_get x (pos + k)))
+      in
+      let v = Int64.logand (Int64.sub d base) m in
+      let bit = k * width in
+      let w = dst + (bit lsr 6) and shift = bit land 63 in
+      A.unsafe_set words w (Int64.logor (A.unsafe_get words w) (Int64.shift_left v shift));
+      if shift + width > 64 then
+        A.unsafe_set words (w + 1)
+          (Int64.logor (A.unsafe_get words (w + 1)) (Int64.shift_right_logical v (64 - shift)))
+    done
+  end
+
+let count_runs_bounded_int64 (x : Engine_buffer.int64s) ~pos ~len ~limit =
+  Engine_buffer.check_range x ~pos ~len;
+  if len = 0 then 0
+  else
+    let r = ref 1 and prev = ref (A.unsafe_get x pos) in
+    let i = ref (pos + 1) and stop = pos + len in
+    while !i < stop && !r <= limit do
+      let v = A.unsafe_get x !i in
+      if v <> !prev then begin
+        incr r;
+        prev := v
+      end;
+      incr i
+    done;
+    !r
+
+let count_runs_bounded_int32 (x : Engine_buffer.int32s) ~pos ~len ~limit =
+  Engine_buffer.check_range x ~pos ~len;
+  if len = 0 then 0
+  else
+    let r = ref 1 and prev = ref (A.unsafe_get x pos) in
+    let i = ref (pos + 1) and stop = pos + len in
+    while !i < stop && !r <= limit do
+      let v = A.unsafe_get x !i in
+      if v <> !prev then begin
+        incr r;
+        prev := v
+      end;
+      incr i
+    done;
+    !r
+
+let unpack_delta_int32_checked (words : Engine_buffer.int64s) ~pos ~width ~base ~acc
+    (out : Engine_buffer.int32s) ~dst ~len =
+  if width < 0 || width > 64 then invalid_arg "unpack_delta_int32_checked: width";
+  let n = packed_words ~len ~width in
+  Engine_buffer.check_range words ~pos ~len:n;
+  Engine_buffer.check_range out ~pos:dst ~len;
+  let mn = Int64.of_int32 Int32.min_int and mx = Int64.of_int32 Int32.max_int in
+  let acc = ref (Int64.of_int acc) in
+  let m = mask width in
+  let ok = ref true and k = ref 0 in
+  while !ok && !k < len do
+    let d =
+      if width = 0 then base
+      else
+        let bit = !k * width in
+        let w = pos + (bit lsr 6) and shift = bit land 63 in
+        let lo = Int64.shift_right_logical (A.unsafe_get words w) shift in
+        let raw =
+          if shift + width <= 64 then lo
+          else Int64.logor lo (Int64.shift_left (A.unsafe_get words (w + 1)) (64 - shift))
+        in
+        Int64.add base (Int64.logand raw m)
+    in
+    let next = Int64.add !acc d in
+    if Int64.compare next mn < 0 || Int64.compare next mx > 0 then ok := false
+    else begin
+      acc := next;
+      A.unsafe_set out (dst + !k) (Int64.to_int32 next);
+      incr k
+    end
+  done;
+  !ok
+
+let lengths_to_offsets_int64 (src : Engine_buffer.int64s) ~pos (offsets : Engine_buffer.int64s)
+    ~len ~max_elements =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range offsets ~pos:0 ~len:(len + 1);
+  A.unsafe_set offsets 0 0L;
+  let acc = ref 0L and res = ref (-1) and i = ref 0 in
+  while !res = -1 && !i < len do
+    let l = A.unsafe_get src (pos + !i) in
+    if Int64.compare l 0L < 0 || Int64.compare l max_elements > 0 then res := !i
+    else begin
+      let next = Int64.add !acc l in
+      if Int64.compare next max_elements > 0 then res := -2
+      else begin
+        acc := next;
+        A.unsafe_set offsets (!i + 1) next;
+        incr i
+      end
+    end
+  done;
+  !res
+
 let try_narrow_i64_to_i32 (src : Engine_buffer.int64s) ~pos (dst : Engine_buffer.int32s)
     ~dst:dpos ~len =
   Engine_buffer.check_range src ~pos ~len;

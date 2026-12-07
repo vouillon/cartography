@@ -36,15 +36,40 @@ let delta_min_max_int64 x ~pos ~len =
   | Ocaml -> Reference.delta_min_max_int64 x ~pos ~len
   | Rust -> Rust.delta_min_max_int64 x ~pos ~len
 
+let delta_min_max_int32 x ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.delta_min_max_int32 x ~pos ~len
+  | Rust -> Rust.delta_min_max_int32 x ~pos ~len
+
 let pack_int64 x ~pos ~len ~base ~width words ~dst =
   match !impl with
   | Ocaml -> Reference.pack_int64 x ~pos ~len ~base ~width words ~dst
   | Rust -> Rust.pack_int64 x ~pos ~len ~base ~width words ~dst
 
+let pack_int32 x ~pos ~len ~base ~width words ~dst =
+  match !impl with
+  | Ocaml -> Reference.pack_int32 x ~pos ~len ~base ~width words ~dst
+  | Rust -> Rust.pack_int32 x ~pos ~len ~base ~width words ~dst
+
 let pack_deltas_int64 x ~pos ~len ~base ~width words ~dst =
   match !impl with
   | Ocaml -> Reference.pack_deltas_int64 x ~pos ~len ~base ~width words ~dst
   | Rust -> Rust.pack_deltas_int64 x ~pos ~len ~base ~width words ~dst
+
+let pack_deltas_int32 x ~pos ~len ~base ~width words ~dst =
+  match !impl with
+  | Ocaml -> Reference.pack_deltas_int32 x ~pos ~len ~base ~width words ~dst
+  | Rust -> Rust.pack_deltas_int32 x ~pos ~len ~base ~width words ~dst
+
+let count_runs_bounded_int64 x ~pos ~len ~limit =
+  match !impl with
+  | Ocaml -> Reference.count_runs_bounded_int64 x ~pos ~len ~limit
+  | Rust -> Rust.count_runs_bounded_int64 x ~pos ~len ~limit
+
+let count_runs_bounded_int32 x ~pos ~len ~limit =
+  match !impl with
+  | Ocaml -> Reference.count_runs_bounded_int32 x ~pos ~len ~limit
+  | Rust -> Rust.count_runs_bounded_int32 x ~pos ~len ~limit
 
 let unpack_int64 words ~pos ~width ~base out ~dst ~len =
   match !impl with
@@ -56,10 +81,20 @@ let unpack_int32 words ~pos ~width ~base out ~dst ~len =
   | Ocaml -> Reference.unpack_int32 words ~pos ~width ~base out ~dst ~len
   | Rust -> Rust.unpack_int32 words ~pos ~width ~base out ~dst ~len
 
+let unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len =
+  match !impl with
+  | Ocaml -> Reference.unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len
+  | Rust -> Rust.unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len
+
 let delta_decode_int32 b ~pos ~len =
   match !impl with
   | Ocaml -> Reference.delta_decode_int32 b ~pos ~len
   | Rust -> Rust.delta_decode_int32 b ~pos ~len
+
+let lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements =
+  match !impl with
+  | Ocaml -> Reference.lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements
+  | Rust -> Rust.lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements
 
 let try_narrow_i64_to_i32 src ~pos dst ~dst:dpos ~len =
   match !impl with

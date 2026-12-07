@@ -44,6 +44,21 @@ extern void osmk_key_index_probe(const int64_t *keys, const int32_t *rows,
                                  const int64_t *probes, uintptr_t len, int32_t *out);
 extern int64_t osmk_dict_build_index(const uint8_t *data, const int64_t *ends,
                                      uintptr_t n, int32_t *slots, uintptr_t slots_len);
+extern void osmk_delta_min_max_i32(const int32_t *ptr, uintptr_t len, int64_t *out_min,
+                                   int64_t *out_max);
+extern void osmk_pack_i32(const int32_t *src, uintptr_t len, int64_t base,
+                          uintptr_t width, uint64_t *dst);
+extern void osmk_pack_deltas_i32(const int32_t *src, uintptr_t len, int64_t base,
+                                 uintptr_t width, uint64_t *dst);
+extern uintptr_t osmk_count_runs_bounded_i64(const int64_t *ptr, uintptr_t len,
+                                             uintptr_t limit);
+extern uintptr_t osmk_count_runs_bounded_i32(const int32_t *ptr, uintptr_t len,
+                                             uintptr_t limit);
+extern uintptr_t osmk_unpack_delta_i32_checked(const uint64_t *words, uintptr_t width,
+                                               int64_t base, int64_t acc, int32_t *out,
+                                               uintptr_t len);
+extern int64_t osmk_lengths_to_offsets_i64(const int64_t *src, int64_t *offsets,
+                                           uintptr_t len, int64_t max_elements);
 
 /* An empty Bigarray may have a NULL data pointer, and NULL + pos is undefined
    in C, so the empty range never computes an address. */
@@ -339,4 +354,112 @@ value caml_osmk_dict_build_index(value data, value ends, value n_val, value slot
     res = osmk_dict_build_index(d, e, (uintptr_t)n, s, (uintptr_t)slots_len);
   }
   CAMLreturn(Val_long((intnat)res));
+}
+
+value caml_osmk_delta_min_max_int32(value ba, value pos, value len)
+{
+  CAMLparam1(ba);
+  CAMLlocal3(res, vmin, vmax);
+  int64_t mn = 0, mx = 0;
+  osmk_delta_min_max_i32((const int32_t *)Caml_ba_data_val(ba) + Long_val(pos),
+                         Long_val(len), &mn, &mx);
+  vmin = caml_copy_int64(mn);
+  vmax = caml_copy_int64(mx);
+  res = caml_alloc_tuple(2);
+  Store_field(res, 0, vmin);
+  Store_field(res, 1, vmax);
+  CAMLreturn(res);
+}
+
+value caml_osmk_pack_int32(value src, intnat pos, intnat len, int64_t base,
+                           intnat width, value words, intnat dst)
+{
+  if (len > 0 && width > 0)
+    osmk_pack_i32((const int32_t *)Caml_ba_data_val(src) + pos, len, base, width,
+                  (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_int32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_int32(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                              Int64_val(argv[3]), Long_val(argv[4]), argv[5],
+                              Long_val(argv[6]));
+}
+
+value caml_osmk_pack_deltas_int32(value src, intnat pos, intnat len, int64_t base,
+                                  intnat width, value words, intnat dst)
+{
+  if (len > 1 && width > 0)
+    osmk_pack_deltas_i32((const int32_t *)Caml_ba_data_val(src) + pos, len, base, width,
+                         (uint64_t *)Caml_ba_data_val(words) + dst);
+  return Val_unit;
+}
+
+value caml_osmk_pack_deltas_int32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_deltas_int32(argv[0], Long_val(argv[1]), Long_val(argv[2]),
+                                     Int64_val(argv[3]), Long_val(argv[4]), argv[5],
+                                     Long_val(argv[6]));
+}
+
+intnat caml_osmk_count_runs_bounded_int64(value ba, intnat pos, intnat len, intnat limit)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_count_runs_bounded_i64(
+      (const int64_t *)Caml_ba_data_val(ba) + pos, len, limit);
+}
+
+value caml_osmk_count_runs_bounded_int64_byte(value ba, value pos, value len, value limit)
+{
+  return Val_long(caml_osmk_count_runs_bounded_int64(ba, Long_val(pos), Long_val(len),
+                                                     Long_val(limit)));
+}
+
+intnat caml_osmk_count_runs_bounded_int32(value ba, intnat pos, intnat len, intnat limit)
+{
+  if (len == 0) return 0;
+  return (intnat)osmk_count_runs_bounded_i32(
+      (const int32_t *)Caml_ba_data_val(ba) + pos, len, limit);
+}
+
+value caml_osmk_count_runs_bounded_int32_byte(value ba, value pos, value len, value limit)
+{
+  return Val_long(caml_osmk_count_runs_bounded_int32(ba, Long_val(pos), Long_val(len),
+                                                     Long_val(limit)));
+}
+
+intnat caml_osmk_unpack_delta_int32_checked(value words, intnat pos, intnat width,
+                                            int64_t base, intnat acc, value out,
+                                            intnat dst, intnat len)
+{
+  if (len == 0) return 1;
+  const uint64_t *w = (width == 0) ? NULL : (const uint64_t *)Caml_ba_data_val(words) + pos;
+  return (intnat)osmk_unpack_delta_i32_checked(
+      w, width, base, (int64_t)acc, (int32_t *)Caml_ba_data_val(out) + dst, len);
+}
+
+value caml_osmk_unpack_delta_int32_checked_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_unpack_delta_int32_checked(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), Int64_val(argv[3]),
+      Long_val(argv[4]), argv[5], Long_val(argv[6]), Long_val(argv[7])));
+}
+
+intnat caml_osmk_lengths_to_offsets_int64(value src, intnat pos, value offsets,
+                                          intnat len, int64_t max_elements)
+{
+  const int64_t *s = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(src) + pos;
+  int64_t *o = (int64_t *)Caml_ba_data_val(offsets);
+  return (intnat)osmk_lengths_to_offsets_i64(s, o, (uintptr_t)len, max_elements);
+}
+
+value caml_osmk_lengths_to_offsets_int64_byte(value src, value pos, value offsets,
+                                              value len, value max_elements)
+{
+  return Val_long(caml_osmk_lengths_to_offsets_int64(
+      src, Long_val(pos), offsets, Long_val(len), Int64_val(max_elements)));
 }
