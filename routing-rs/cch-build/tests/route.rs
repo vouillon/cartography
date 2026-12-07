@@ -149,7 +149,8 @@ enum Open {
     /// Copied into an `rt_alloc` buffer (`rt_open`, the browser's way).
     Copy,
     /// Used in place (`rt_open_static`, as `cch route` does over a mapped
-    /// file): here a leaked 8-aligned copy, standing for the mapping.
+    /// file): here a leaked 8-aligned copy, standing for the mapping. Each
+    /// metric's arrays are allocated at its first customisation.
     InPlace,
 }
 
@@ -182,7 +183,16 @@ fn check_pack(name: &str, bytes: &[u8], extent: [f64; 4], ground: Ground, querie
     assert_eq!(rt.out()[OUT_ZERO_COPY], 1.0, "{name}: rt_open copied a section");
     for k in 0..metrics {
         assert_eq!(rt.route(k), ERR_NOT_CUSTOMIZED);
-        assert_eq!(counted(&mut t.allocs, || rt.customize(k)), OK);
+        match open {
+            Open::Copy => assert_eq!(counted(&mut t.allocs, || rt.customize(k)), OK),
+            // rt_open_static allocates a metric's arrays at its first
+            // customisation (Router::new_lazy), and never after.
+            Open::InPlace => {
+                let mut first = 0;
+                assert_eq!(counted(&mut first, || rt.customize(k)), OK);
+                assert_eq!(counted(&mut t.allocs, || rt.customize(k)), OK);
+            }
+        }
     }
     let length_metric = metrics - 1;
     for q in 0..queries * metrics as usize {

@@ -322,9 +322,11 @@ pub unsafe extern "C" fn rt_open(ptr: *mut u8, len: usize) -> *mut Handle {
 /// Opens a routing pack in place, without copying it: for the native tools,
 /// whose pack is a file mapped for the whole run (a country's pack is several
 /// gigabytes: France's copy alone left no room under 8 GB). The same router
-/// as [`rt_open`] otherwise. Null on error ([`rt_error`]).
+/// as [`rt_open`] otherwise, except that each metric's arrays are allocated
+/// at its first customisation ([`Router::new_lazy`]): the tools customise only
+/// the metrics they use. Null on error ([`rt_error`]).
 pub fn rt_open_static(bytes: &'static [u8]) -> *mut Handle {
-    match Owned::borrowed(bytes, |b| Pack::from_bytes(b).map(Router::new)) {
+    match Owned::borrowed(bytes, |b| Pack::from_bytes(b).map(Router::new_lazy)) {
         Ok(router) => open_handle(Engine::Mono(router)),
         Err(_) => {
             LAST_ERROR.store(ERR_FORMAT, Ordering::Relaxed);

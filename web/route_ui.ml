@@ -55,10 +55,10 @@ let customize t k =
   end
 
 let report_fetch_error e =
-  let text : Js.js_string Js.t = Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] in
+  let text = Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |] in
   Gl.report ("routing: fetching routing data: " ^ Js.to_string text)
 
-let create overlays routing ~profile =
+let create ?(prefetch = false) overlays routing ~profile =
   let markers = new%js Typed_array.float32Array 12 in
   let t =
     {
@@ -88,8 +88,10 @@ let create overlays routing ~profile =
     }
   in
   (* A cell pack starts with nothing loaded: the skeleton of the profile's group, then
-     its customisation. *)
+     its customisation, now with [prefetch], else at the first point placed
+     ([snap_step]). *)
   (match Routing.cells routing with
+  | Some _ when not (group_ready t profile || prefetch) -> ()
   | Some c when not (group_ready t profile) ->
       t.pending <- t.pending + 1;
       ignore

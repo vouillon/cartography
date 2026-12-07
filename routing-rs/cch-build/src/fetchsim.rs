@@ -36,6 +36,14 @@ pub struct Sim<'a> {
     pub bytes: u64,
     /// Per cell (over all groups): why it was fetched, if it was.
     pub cause: Vec<Option<Cause>>,
+    /// The last route found: cost, length (dm), polyline points, path arcs.
+    pub last: Option<[u32; 4]>,
+    /// Time spent customising (the cells' step and T's), seconds, since
+    /// the start.
+    pub custom_s: f64,
+    /// Most bytes the runtime held ([`CellRouter::bytes`]), sampled after
+    /// each customisation.
+    pub peak_bytes: usize,
 }
 
 fn boxed(b: &[u8]) -> (Box<[u64]>, usize) {
@@ -64,7 +72,15 @@ impl<'a> Sim<'a> {
         let (b, l) = boxed(manifest);
         let r = CellRouter::new(b, l).expect("manifest");
         let cells = r.manifest().cells();
-        Sim { chunks, r, gap, requests: 0, bytes: manifest.len() as u64, cause: vec![None; cells] }
+        Sim { chunks, r, gap, requests: 0, bytes: manifest.len() as u64, cause: vec![None; cells], last: None, custom_s: 0.0, peak_bytes: 0 }
+    }
+
+    /// Customises metric `k`, timed.
+    pub fn customize(&mut self, k: usize) {
+        let t = std::time::Instant::now();
+        self.r.customize(k).unwrap();
+        self.custom_s += t.elapsed().as_secs_f64();
+        self.peak_bytes = self.peak_bytes.max(self.r.bytes());
     }
 
     /// Fetches and loads chunks not loaded yet: their byte ranges merged
@@ -125,7 +141,7 @@ impl<'a> Sim<'a> {
     pub fn start(&mut self, k: usize) {
         let t = self.r.manifest().t_part(self.r.group_of(k));
         self.fetch_parts(&[t]);
-        self.r.customize(k).unwrap();
+        self.customize(k);
     }
 
     /// Snaps, fetching the cells asked for.
@@ -134,7 +150,7 @@ impl<'a> Sim<'a> {
             match self.r.snap(slot, k, x, y, f64::INFINITY).unwrap() {
                 SnapResult::NeedCell(c) => {
                     self.fetch_cells(&[c], Cause::Snap);
-                    self.r.customize(k).unwrap();
+                    self.customize(k);
                 }
                 s => return s,
             }
@@ -182,7 +198,7 @@ impl<'a> Sim<'a> {
             self.fetch_cells(&cells, Cause::Box);
         }
         loop {
-            self.r.customize(k).unwrap();
+            self.customize(k);
             // The snaps survive loads elsewhere; a load into their part
             // drops them: snap again (the cells are loaded by now).
             if self.r.endpoints[0].is_none() {
@@ -193,6 +209,7 @@ impl<'a> Sim<'a> {
             }
             match self.r.route(k, true) {
                 Ok(route) => {
+                    self.last = Some([route.cost, route.length_dm, route.points, route.arcs]);
                     let mut parts: Vec<u32> = self.r.path_parts(route.arcs as usize).collect();
                     parts.extend(self.r.endpoints.iter().flatten().map(|e| e.part));
                     parts.sort_unstable();

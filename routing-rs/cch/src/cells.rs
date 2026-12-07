@@ -1,4 +1,4 @@
-//! The routing pack in cells (the cell pack format 4, PLAN.md M8): for
+//! The routing pack in cells (the cell pack format 5, PLAN.md M8, M10): for
 //! each profile group, its CCH cut along its separator tree into independent
 //! cell chunks and the separator skeleton T above them; the edge geometry
 //! in chunks of its own, shared by the groups. Each chunk is loadable on its
@@ -28,11 +28,17 @@
 //! the edges of one key) is needed by exactly one part of each group of its
 //! key, and a part needs exactly the geometry chunks whose key names it: a
 //! client routing with one group never fetches another group's structure,
-//! nor the geometry of edges outside its group. A geometry chunk has one
-//! identity (its id, its edges once in memory) and one *copy* in the file
-//! per group of its key, next to the part of that group needing it (see
-//! the layout below): a client fetches the copies of its group, and one
-//! that already has a geometry chunk from another group skips it.
+//! nor the geometry of edges outside its group. A geometry chunk is stored
+//! once (format 5), next to the first part needing it (see the layout
+//! below), and named by every group of its key: a client of a later group
+//! fetches it there (a separate range request when it is not next to that
+//! group's part), and one that already has it from another group skips it.
+//! The exceptions are the T of a later group, which has copies of its own of
+//! the geometry chunks it shares, so that it stays one byte range, and the
+//! chunks under 16 kB, copied next to each part needing them (a request
+//! each would cost more than their bytes).
+//! (Format 4 had a copy per group, next to each part needing it: 2.9 GB of
+//! copies for 1.9 GB of geometry in France.)
 //!
 //! The edges of a part are the edges of its geometry chunks, in the order of
 //! the manifest's list (`part_geom`), each chunk's edges in its order: the
@@ -46,11 +52,12 @@
 //!
 //! Two files: the manifest `NAME.rcells` (small, fetched whole) and the
 //! chunks `NAME.rchunks` (each chunk a byte range given by the manifest).
-//! Every file and chunk is a [`crate::flat`] container, version 4.
+//! Every file and chunk is a [`crate::flat`] container, version 5.
 //!
-//! **Layout of the chunks file**: per group, its T's geometry copies, its
-//! T, its metrics' defaults; then per cell (in order) its geometry copies
-//! and its cell chunk. What a client fetches together (a part and its
+//! **Layout of the chunks file**: per group, its T's geometry chunks not
+//! stored yet (all of them for a later group's T, and the small ones:
+//! copies), its T, its metrics' defaults; then per cell (in order) its
+//! geometry chunks not stored yet and its cell chunk. What a client fetches together (a part and its
 //! geometry; neighbouring cells, consecutive in the separator tree's order)
 //! is contiguous, and can be fetched in one range request.
 //!
@@ -73,7 +80,7 @@
 //! | `part_chunk`      | u32  | P     | the routing chunk of each part: per group, T then its cells |
 //! | `part_geom_first` | u32  | P + 1 | offsets in `part_geom` |
 //! | `part_geom`       | u32  | ...   | the geometry chunks of each part (geometry ids, increasing) |
-//! | `geom_chunk`      | u32  | Q G   | the chunk of the copy of geometry chunk `q` for group `g` (`q G + g`; `0xFFFFFFFF` where `g` does not need it) |
+//! | `geom_chunk`      | u32  | Q G   | the chunk of geometry chunk `q` for group `g` (`q G + g`; `0xFFFFFFFF` where `g` does not need it): the same chunk for every group needing it, but the copies (a later group's T, chunks under 16 kB) |
 //! | `geom_edges`      | u32  | Q     | its number of edges |
 //! | `defaults_chunk`  | u32  | K     | the chunk of each metric's defaults (hybrid packs; `0xFFFFFFFF`: none) |
 //! | `chunk_offset`    | f64  | C + 1 | byte offsets in the chunks file |
@@ -159,7 +166,7 @@ pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
 /// Format version of the five.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// `sizes[SIZE_EDGES]`: edges of the whole pack.
 pub const SIZE_EDGES: usize = 0;
@@ -268,7 +275,8 @@ pub struct Manifest<'a> {
     pub part_geom_first: Cow<'a, [u32]>,
     /// Geometry chunks of each part.
     pub part_geom: Cow<'a, [u32]>,
-    /// Chunk of the copy of each geometry chunk for each group (`q G + g`).
+    /// Chunk of each geometry chunk for each group (`q G + g`; the same
+    /// chunk for every group needing it).
     pub geom_chunk: Cow<'a, [u32]>,
     /// Edges of each geometry chunk.
     pub geom_edges: Cow<'a, [u32]>,
@@ -388,9 +396,15 @@ impl<'a> Manifest<'a> {
         for (p, &ch) in mf.part_chunk.iter().enumerate() {
             name(ch, Chunk::Part(p as u32))?;
         }
+        // Format 5: a geometry chunk is stored once, named by every group
+        // needing it (the same chunk; never another chunk's).
         for (i, &ch) in mf.geom_chunk.iter().enumerate() {
             if ch != INVALID {
-                name(ch, Chunk::Geom((i / ng) as u32))?;
+                let q = (i / ng) as u32;
+                if i % ng > 0 && mf.geom_chunk[i - i % ng..i].contains(&ch) {
+                    continue;
+                }
+                name(ch, Chunk::Geom(q))?;
             }
         }
         for (k, &ch) in mf.defaults_chunk.iter().enumerate() {
@@ -503,7 +517,7 @@ impl<'a> Manifest<'a> {
         &self.part_geom[self.part_geom_first[p] as usize..self.part_geom_first[p + 1] as usize]
     }
 
-    /// The chunk of the copy of geometry chunk `q` for group `g`, if `g`
+    /// The chunk of geometry chunk `q` for group `g`, if `g`
     /// needs it.
     pub fn geom_chunk_of(&self, q: usize, g: usize) -> Option<usize> {
         let c = self.geom_chunk[q * self.groups() + g];

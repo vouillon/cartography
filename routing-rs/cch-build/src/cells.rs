@@ -112,7 +112,11 @@ pub struct CellStats {
     pub geoms: usize,
     /// See `geoms`.
     pub geom_bytes: usize,
-    /// Bytes of the geometry copies (a copy per group needing a chunk).
+    /// Geometry bytes a part of a later group shares with an earlier one
+    /// (each chunk is stored once: format 5; format 4 had a copy per group).
+    pub geom_shared_bytes: usize,
+    /// Bytes of the copies made for the T of a later group, and of small
+    /// shared chunks (under `SHARE_MIN`).
     pub geom_copy_bytes: usize,
     /// Manifest bytes.
     pub manifest_bytes: usize,
@@ -157,6 +161,10 @@ struct GeomData {
     shape_xy: Vec<f32>,
     snap_seg: Vec<u32>,
 }
+
+/// Geometry chunks shared between groups are stored once from this size up
+/// (format 5); smaller ones get a copy next to each part needing them.
+pub const SHARE_MIN: usize = 16384;
 
 /// The cut of one group's topology.
 struct GroupCut<'c> {
@@ -451,11 +459,13 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         }
         assert!(key.iter().any(|&p| p != INVALID), "an edge in no group");
     }
-    let keys: Vec<&[u32]> = if ng == 0 { vec![&[][..]; ne] } else { keys_flat.chunks_exact(ng).collect() };
+    // (A slice per edge would cost 16 bytes an edge: computed when needed.)
+    let key_of = |e: usize| &keys_flat[e * ng..(e + 1) * ng];
     crate::memtrace("keys");
     // Geometry chunks: one per key, ordered by the first part needing them.
     let mut by_key: BTreeMap<(u32, &[u32]), Vec<u32>> = BTreeMap::new();
-    for (e, key) in keys.iter().enumerate() {
+    for e in 0..ne {
+        let key = key_of(e);
         let first = key.iter().copied().filter(|&p| p != INVALID).min().unwrap();
         by_key.entry((first, key)).or_default().push(e as u32);
     }
@@ -475,33 +485,64 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
             part_geom[p as usize].push(q as u32);
         }
     }
-    // Geometry data.
-    let mut gdata: Vec<GeomData> = (0..nq).map(|_| GeomData { shape_first: vec![0], ..Default::default() }).collect();
-    let mut max_points = 0u32;
-    for (q, es) in geom_edges.iter().enumerate() {
-        let gd = &mut gdata[q];
-        for &e in es {
+    // The snapping segments of each edge (CSR, in segment order): the
+    // geometry chunks and the cells' boxes are made from them one at a time,
+    // so that the geometry is never held whole (about 2 GB for France).
+    let nseg = pack.snap_seg.len();
+    let mut eseg_first = Vec::with_capacity(ne + 1);
+    eseg_first.push(0u32);
+    for e in 0..ne {
+        eseg_first.push(eseg_first[e] + segs_of[e]);
+    }
+    drop(segs_of);
+    let mut eseg = vec![0u32; nseg];
+    {
+        let mut fill: Vec<u32> = eseg_first[..ne].to_vec();
+        for (i, &e) in pack.seg_edge.iter().enumerate() {
+            eseg[fill[e as usize] as usize] = i as u32;
+            fill[e as usize] += 1;
+        }
+    }
+    let segs_of_edge = |e: u32| &eseg[eseg_first[e as usize] as usize..eseg_first[e as usize + 1] as usize];
+    let max_points = (0..ne as u32).map(|e| pack.points(e).len() as u32).max().unwrap_or(0);
+    // The bytes of geometry chunk `q`: its edges' geometry, its snapping
+    // segments in the pack's (Hilbert) order.
+    let geom_bytes = |q: usize| -> Vec<u8> {
+        let mut gd = GeomData { shape_first: vec![0], ..Default::default() };
+        let mut snap: Vec<(u32, u32)> = Vec::new();
+        for (le, &e) in geom_edges[q].iter().enumerate() {
             gd.len.push(pack.edge_length[e as usize]);
             gd.mask.push(pack.edge_mask[e as usize]);
             gd.id.push(e);
             let pr = pack.points(e);
             gd.point.push(pr.start);
-            max_points = max_points.max(pr.end - pr.start);
+            let base = gd.shape_first[le];
+            for &i in segs_of_edge(e) {
+                snap.push((i, base + (pack.snap_seg[i as usize] - pack.shape_first[e as usize])));
+            }
             for p in pr {
                 let (x, y) = pack.point(p);
                 gd.shape_xy.extend_from_slice(&[x as f32, y as f32]);
             }
             gd.shape_first.push((gd.shape_xy.len() / 2) as u32);
         }
-    }
-    crate::memtrace("gdata");
-    // Segments, in the pack's (Hilbert) order; boxes and masks of cells.
+        snap.sort_unstable();
+        gd.snap_seg = snap.into_iter().map(|(_, s)| s).collect();
+        let mut w = Writer::new(GEOM_MAGIC, VERSION);
+        w.u32s("head", &[q as u32, gd.len.len() as u32])
+            .u32s("e_len", &gd.len)
+            .u32s("e_mask", &gd.mask)
+            .u32s("e_id", &gd.id)
+            .u32s("e_point", &gd.point)
+            .u32s("shape_first", &gd.shape_first)
+            .f32s("shape_xy", &gd.shape_xy)
+            .u32s("snap_seg", &gd.snap_seg);
+        w.finish()
+    };
+    // Boxes and masks of cells, from their segments (those of the edges of
+    // their geometry chunks), in the pack's order.
     let total_cells: usize = cuts.iter().map(|c| c.cells.len()).sum();
     let mut bbox = vec![[f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]; total_cells];
-    // The segments of each cell, as (cell, segment) pairs in segment order:
-    // the boxes of a cell are computed from its segments' boxes, one cell at
-    // a time (a vector of boxes per cell would hold them all at once).
-    let mut seg_cells: Vec<(u32, u32)> = Vec::new();
     let mut cmask = vec![0u32; total_cells];
     let mut first_cell = Vec::with_capacity(ng);
     let mut acc = 0usize;
@@ -509,32 +550,9 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         first_cell.push(acc);
         acc += c.cells.len();
     }
-    for (i, &s) in pack.snap_seg.iter().enumerate() {
-        let e = pack.seg_edge[i] as usize;
-        let (q, le) = edge_geom[e];
-        let gd = &mut gdata[q as usize];
-        gd.snap_seg.push(gd.shape_first[le as usize] + (s - pack.shape_first[e]));
-        let (x0, y0) = pack.point(s);
-        let (x1, y1) = pack.point(s + 1);
-        let sb = [(x0 as f32).min(x1 as f32), (y0 as f32).min(y1 as f32), (x0 as f32).max(x1 as f32), (y0 as f32).max(y1 as f32)];
-        for g in 0..ng {
-            let p = keys[e][g];
-            if p == INVALID || p == first_part[g] {
-                continue;
-            }
-            let c = first_cell[g] + (p - first_part[g] - 1) as usize;
-            let b = &mut bbox[c];
-            *b = [b[0].min(sb[0]), b[1].min(sb[1]), b[2].max(sb[2]), b[3].max(sb[3])];
-            seg_cells.push((c as u32, i as u32));
-            cmask[c] |= pack.edge_mask[e] & group_mask[g];
-        }
-    }
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
-    // Stable: within a cell, the segments stay in the pack's order (the
-    // order kd_boxes' stable sorts start from).
-    seg_cells.sort_by_key(|&(c, _)| c);
     let seg_box = |i: u32| {
         let s = pack.snap_seg[i as usize];
         let (x0, y0) = pack.point(s);
@@ -542,18 +560,35 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         [(x0 as f32).min(x1 as f32), (y0 as f32).min(y1 as f32), (x0 as f32).max(x1 as f32), (y0 as f32).max(y1 as f32)]
     };
     let mut segs: Vec<[f32; 4]> = Vec::new();
-    let mut next = 0;
-    for c in 0..total_cells as u32 {
-        segs.clear();
-        while next < seg_cells.len() && seg_cells[next].0 == c {
-            segs.push(seg_box(seg_cells[next].1));
-            next += 1;
+    let mut ids: Vec<u32> = Vec::new();
+    for g in 0..ng {
+        for lc in 0..cuts[g].cells.len() {
+            let c = first_cell[g] + lc;
+            let p = first_part[g] as usize + 1 + lc;
+            ids.clear();
+            for &q in &part_geom[p] {
+                for &e in &geom_edges[q as usize] {
+                    let ss = segs_of_edge(e);
+                    if !ss.is_empty() {
+                        cmask[c] |= pack.edge_mask[e as usize] & group_mask[g];
+                    }
+                    ids.extend_from_slice(ss);
+                }
+            }
+            ids.sort_unstable();
+            segs.clear();
+            for &i in &ids {
+                let sb = seg_box(i);
+                let b = &mut bbox[c];
+                *b = [b[0].min(sb[0]), b[1].min(sb[1]), b[2].max(sb[2]), b[3].max(sb[3])];
+                segs.push(sb);
+            }
+            kd_boxes(&mut segs, depth, &mut boxes);
+            box_first.push(boxes.len() as u32);
         }
-        kd_boxes(&mut segs, depth, &mut boxes);
-        box_first.push(boxes.len() as u32);
     }
-    drop(seg_cells);
     drop(segs);
+    drop(ids);
     crate::memtrace("boxes");
     // Routing data of a part's edges, in the part's edge order (made when
     // its chunk is written).
@@ -593,32 +628,16 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         ed
     };
     crate::memtrace("edata");
-    // The geometry chunks' bytes (each copy is the same bytes).
-    // Each geometry's data is freed once serialised.
-    let gbytes: Vec<Vec<u8>> = gdata
-        .into_iter()
-        .enumerate()
-        .map(|(q, gd)| {
-            let mut w = Writer::new(GEOM_MAGIC, VERSION);
-            w.u32s("head", &[q as u32, gd.len.len() as u32])
-                .u32s("e_len", &gd.len)
-                .u32s("e_mask", &gd.mask)
-                .u32s("e_id", &gd.id)
-                .u32s("e_point", &gd.point)
-                .u32s("shape_first", &gd.shape_first)
-                .f32s("shape_xy", &gd.shape_xy)
-                .u32s("snap_seg", &gd.snap_seg);
-            w.finish()
-        })
-        .collect();
-    crate::trim();
-    crate::memtrace("gbytes");
-    // Chunks: per group, per part (T, then cells), the copies of its
-    // geometry chunks, then its routing chunk; after T, the group's defaults.
+    // Chunks: per group, per part (T, then cells), its geometry chunks not
+    // written yet (format 5: one copy, shared by the groups, next to the
+    // first part needing it), then its routing chunk; after T, the group's
+    // defaults.
     let mut chunks = ChunkSink { w: out, offsets: Vec::new(), hashes: Vec::new(), len: 0 };
     let mut part_chunk = vec![0u32; np as usize];
     let mut geom_chunk = vec![INVALID; nq * ng];
-    let mut stats = CellStats { geoms: nq, geom_bytes: gbytes.iter().map(Vec::len).sum(), ..Default::default() };
+    let mut geom_written = vec![INVALID; nq];
+    let mut geom_size = vec![0usize; nq];
+    let mut stats = CellStats { geoms: nq, ..Default::default() };
     let metric_names: Vec<String> = profiles.iter().map(|s| s.to_string()).chain(std::iter::once("length_dm".into())).collect();
     let mut defaults_chunk = vec![INVALID; nk];
     let mut cell_stats: Vec<u32> = Vec::with_capacity(4 * total_cells);
@@ -637,10 +656,31 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         for lp in 0..=cutg.cells.len() {
             let p = first_part[g] as usize + lp;
             for &q in &part_geom[p] {
-                geom_chunk[q as usize * ng + g] = chunks.push(&gbytes[q as usize])?;
-                stats.geom_copy_bytes += gbytes[q as usize].len();
+                let q = q as usize;
+                if geom_written[q] == INVALID {
+                    let b = geom_bytes(q);
+                    geom_size[q] = b.len();
+                    stats.geom_bytes += b.len();
+                    geom_written[q] = chunks.push(&b)?;
+                    geom_chunk[q * ng + g] = geom_written[q];
+                } else if lp == 0 || geom_size[q] < SHARE_MIN {
+                    // A later group's T: a copy of its own, so that T and its
+                    // geometry stay one range (the first fetch of any route;
+                    // shared with the cells of an earlier group, it would be
+                    // hundreds of requests: 984 for France's bicycle T). And
+                    // small chunks: a request each saves little (France, 1 MB
+                    // cells: half of the shared chunks are under 4 kB, 60%
+                    // under 16 kB, 33 MB in all).
+                    let b = geom_bytes(q);
+                    stats.geom_copy_bytes += b.len();
+                    geom_chunk[q * ng + g] = chunks.push(&b)?;
+                } else {
+                    // Shared with a part of an earlier group: stored once.
+                    stats.geom_shared_bytes += geom_size[q];
+                    geom_chunk[q * ng + g] = geom_written[q];
+                }
             }
-            let geom_all: usize = part_geom[p].iter().map(|&q| gbytes[q as usize].len()).sum();
+            let geom_all: usize = part_geom[p].iter().map(|&q| geom_size[q as usize]).sum();
             let ed = &edata_of(p);
             let ne_p = ed.arc.len() as u32;
             let bytes = if lp == 0 {
@@ -717,7 +757,6 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         stats.groups.push(gs);
     }
     crate::memtrace("chunks");
-    drop(gbytes);
     // Chunks file: the chunks one after the other (each is copied into an
     // aligned buffer when loaded), written as they were made.
     let nchunks = chunks.count();

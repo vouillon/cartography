@@ -539,7 +539,7 @@ impl CellRouter {
 
     /// The chunks part `p` needs that are not loaded, in loading order (its
     /// group's T and its geometry when a cell; its geometry; itself): the
-    /// copies of the geometry chunks in its group's part of the file.
+    /// geometry chunks (stored once, shared by the groups).
     pub fn missing(&self, p: usize) -> Vec<u32> {
         let mut out = Vec::new();
         let grp = self.mf.part_group[p] as usize;

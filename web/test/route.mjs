@@ -30,7 +30,7 @@
 // `out`. Tries the GL modes in order (a mode is skipped when the browser does not
 // start with it). Prints a report; exit code 1 on failure, 2 when no browser starts.
 
-import { execFileSync } from 'node:child_process';
+import { cchRoute } from './native.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { loadavg as osLoad } from 'node:os';
 import { join } from 'node:path';
@@ -54,7 +54,7 @@ const loadavg = () => osLoad().map((l) => l.toFixed(1)).join(' ');
 function native(pack, queries, polyline = true) {
   const file = join(plan.tmp, 'queries.txt');
   writeFileSync(file, queries.map((q) => q.map((v) => (v === Infinity ? 'inf' : String(v))).join(' ')).join('\n') + '\n');
-  const out = execFileSync(plan.cch, ['route', pack, file, '--polyline', polyline ? '1' : '0'], { maxBuffer: 1 << 30 }).toString().trimEnd().split('\n');
+  const out = cchRoute(plan.relay, [pack, file, '--polyline', polyline ? '1' : '0']).trimEnd().split('\n');
   const res = [];
   const step = polyline ? 2 : 1;
   for (let i = 0; i < out.length; i += step)
@@ -285,10 +285,10 @@ async function cellsRegion(cdp, r, target) {
       if (i !== g && (x.skeleton || x.loaded)) fail(`${r.name} cells ${what}: group ${i} fetched while routing with group ${g}: ${JSON.stringify(st.cells.groups)}`);
     });
   };
-  if (!st.cells || st.cells.loaded !== 0 || !st.cells.groups[st.cells.group].skeleton)
-    fail(`${r.name} cells: expected only the profile's T loaded, got ${JSON.stringify(st.cells)}`);
-  onlyGroup(st, st.cells.group, 'start');
-  note(`start (${st.profile}): T of group ${st.cells.group} only, ${kB(st.cells.fetched)} fetched (manifest + T + its geometry) of ${kB(st.cells.total)} of chunks; ` +
+  // The skeleton waits for the first point (no routeprefetch=1): nothing but the manifest yet.
+  if (!st.cells || st.cells.loaded !== 0 || st.cells.groups.some((x) => x.skeleton))
+    fail(`${r.name} cells: expected nothing loaded before the first point, got ${JSON.stringify(st.cells)}`);
+  note(`start (${st.profile}): manifest only, ${kB(st.cells.fetched)}; T fetched at the first point; ${kB(st.cells.total)} of chunks; ` +
     `${st.cells.count} cells (${st.cells.groups.map(g => g.cells).join(' + ')} per group)`);
   // Short route, strict mode, clicks.
   const sh = c.short;
@@ -301,6 +301,7 @@ async function cellsRegion(cdp, r, target) {
   await click(cdp, s, p1);
   st = await waitSettled(cdp, s, 1);
   onlyGroup(st, st.cells.group, 'short route');
+  if (!st.cells.groups[st.cells.group].skeleton) fail(`${r.name} cells short: the profile's T not loaded after the route`);
   const log = await routeLog(cdp, s);
   if (log.length !== 1) fail(`${r.name} cells short: ${log.length} routes logged`);
   else {
@@ -415,7 +416,8 @@ async function cellsBytes(cdp, r) {
   const c = r.cells;
   const pack = join(r.data || plan.data, `${r.name}.routing`);
   for (const profile of ['car', 'bicycle', 'foot']) {
-    const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${c.view.join(',')}&profile=${profile}`;
+    // routeprefetch=1: the start (manifest and T) is fetched before any point, so that it is measured apart.
+    const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${c.view.join(',')}&profile=${profile}&routeprefetch=1`;
     const phase = async (hybrid, ends, what) => {
       const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
       const s = page.sessionId;
@@ -424,7 +426,12 @@ async function cellsBytes(cdp, r) {
         await page.detach();
         return null;
       }
-      const st0 = await waitSettled(cdp, s, 0);
+      let st0 = await waitSettled(cdp, s, 0);
+      for (let i = 0; i < 2400 && !(st0.cells && st0.cells.groups[st0.cells.group].skeleton && st0.pending === 0); i++) {
+        await sleep(50);
+        st0 = await evaluate(cdp, s, '__map.routeState()');
+      }
+      if (!st0.cells.groups[st0.cells.group].skeleton) fail(`${r.name} bytes ${profile} ${what}: T not prefetched`);
       const g = st0.cells.group;
       if (hybrid) await evaluate(cdp, s, '__map.routeHybrid(true)');
       const q0 = await toFrame(cdp, s, await px(cdp, s, ends.from));

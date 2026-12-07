@@ -71,7 +71,7 @@ const loadChunk = (c) => {
 const ng = group.length / 6;
 const partGroup = (p) => { let g = 0; for (let i = 0; i < ng; i++) if (group[6 * i + 5] <= p) g = i; return g; };
 const loadPart = (p) => {
-  // The part's group's copy of each geometry chunk (format 4: geom_chunk is Q x G).
+  // The part's geometry chunks (geom_chunk is Q x G; format 5: the same chunk for every group).
   const g = partGroup(p);
   for (let i = partGeomFirst[p]; i < partGeomFirst[p + 1]; i++) loadChunk(geomChunk[partGeom[i] * ng + g]);
   loadChunk(partChunk[p]);

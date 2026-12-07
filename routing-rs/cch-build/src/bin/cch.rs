@@ -52,7 +52,7 @@ fn die(msg: &str) -> ! {
 }
 
 fn usage() -> ! {
-    die("usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
+    die("usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 1]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]")
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -340,7 +340,7 @@ fn print_cell_stats(s: &cch_build::cells::CellStats) {
         println!("  cell vertices min/median/max {n0}/{n1}/{n2}; boundary {b0}/{b1}/{b2} (total {}); boundary pairs {p0}/{p1}/{p2}", v.iter().map(|x| x[1]).sum::<usize>());
         println!("  cell bytes min/median/max {y0}/{y1}/{y2}, total {total}; with its geometry chunks {q0}/{q1}/{q2}");
     }
-    println!("geometry: {} chunks, {} bytes, copies {} bytes; manifest {} bytes", s.geoms, s.geom_bytes, s.geom_copy_bytes, s.manifest_bytes);
+    println!("geometry: {} chunks, {} bytes (stored once, but copies for later groups' T: {} bytes; shared by later groups' cells: {} bytes); manifest {} bytes", s.geoms, s.geom_bytes, s.geom_copy_bytes, s.geom_shared_bytes, s.manifest_bytes);
 }
 
 /// The cut-size curve: for each `--max` (comma-separated), the figures of
@@ -1213,15 +1213,19 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
 }
 
 /// The browser's fetching of a cell pack, simulated natively
-/// ([`cch_build::fetchsim`]): per profile, from a fresh start, a short route
-/// in strict mode and a long one in hybrid mode (`--short`, `--long`:
-/// LON0,LAT0,LON1,LAT1), with byte ranges at most `--gap` bytes apart
-/// merged; the requests, the bytes, the cells fetched by cause against the
-/// cells the path lies in.
+/// ([`cch_build::fetchsim`]): per profile (`--profiles P1,P2`, default
+/// all), from a fresh start, a short and a long route (`--short`, `--long`:
+/// LON0,LAT0,LON1,LAT1) in the modes `--modes strict,hybrid` (default: the
+/// short route strict, the long one hybrid; `all`: both routes in both
+/// modes), with byte ranges at most `--gap` bytes apart merged; the
+/// requests, the bytes, the cells fetched by cause against the cells the
+/// path lies in, the customisation time (native) and the runtime's bytes.
+/// One line `R ...` per case gives the route (cost, length, points, arcs)
+/// to compare with `cch route`.
 fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
     use cch_build::fetchsim::{Cause, Sim, project};
     let manifest = read(&format!("{prefix}.rcells"));
-    let chunks = read(&format!("{prefix}.rchunks"));
+    let chunks = map(&format!("{prefix}.rchunks"));
     let gap: u64 = num(o, "gap", 16384);
     let quad = |name: &str, default: [f64; 4]| -> [f64; 4] {
         o.iter().rev().find(|(k, _)| k == name).map_or(default, |(_, v)| {
@@ -1232,52 +1236,56 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
             [x[0], x[1], x[2], x[3]]
         })
     };
+    let opt_str = |name: &str| o.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     // Luxembourg's cases of web/test/route.sh.
     let short = quad("short", [6.1265, 49.6095, 6.1345, 49.6130]);
     let long = quad("long", [5.98, 49.495, 6.16, 50.11]);
+    let modes = opt_str("modes").unwrap_or_else(|| "short-strict,long-hybrid".into());
+    let modes = if modes == "all" { "short-strict,short-hybrid,long-strict,long-hybrid".to_string() } else { modes };
+    let cases: Vec<(bool, [f64; 4], &str)> = modes
+        .split(',')
+        .map(|m| match m {
+            "short-strict" => (false, short, "short strict"),
+            "short-hybrid" => (true, short, "short hybrid"),
+            "long-strict" => (false, long, "long strict"),
+            "long-hybrid" => (true, long, "long hybrid"),
+            _ => die("bad --modes (short-strict, short-hybrid, long-strict, long-hybrid, all)"),
+        })
+        .collect();
     let kb = |b: u64| format!("{:.0} kB", b as f64 / 1e3);
     if let Err(e) = cch_build::cch::cells::Manifest::from_bytes(&manifest) {
         die(&format!("{prefix}.rcells: {e} (an older cell pack: rebuild it with cch cells)"));
     }
-    println!("{prefix}: chunks {}, gap {gap} bytes", kb(chunks.len() as u64));
+    println!("{prefix}: chunks {}, manifest {}, gap {gap} bytes", kb(chunks.len() as u64), kb(manifest.len() as u64));
     let profiles: Vec<String> = Sim::new(&manifest, &chunks, gap).r.manifest().profiles.iter().map(|s| s.to_string()).collect();
+    let only: Option<Vec<String>> = opt_str("profiles").map(|v| v.split(',').map(str::to_string).collect());
     for (k, name) in profiles.iter().enumerate() {
-        for (hybrid, q, what) in [(false, short, "short strict"), (true, long, "long hybrid")] {
+        if only.as_ref().is_some_and(|l| !l.contains(name)) {
+            continue;
+        }
+        for &(hybrid, q, what) in &cases {
             let mut s = Sim::new(&manifest, &chunks, gap);
             s.r.set_hybrid(hybrid).unwrap();
             s.start(k);
-            let (b0, r0) = (s.bytes, s.requests);
+            let (b0, r0, c0, m0) = (s.bytes, s.requests, s.custom_s, s.r.bytes());
             let a = project(s.r.manifest(), q[0], q[1]);
             let b = project(s.r.manifest(), q[2], q[3]);
             let g = s.r.group_of(k);
             let first = s.r.manifest().group_info(g, cch_build::cch::cells::GROUP_FIRST_CELL) as usize;
             let ncells = s.r.manifest().group_info(g, cch_build::cch::cells::GROUP_CELLS) as usize;
-            // Cells whose box holds each endpoint.
-            let holding = |(x, y): (f64, f64)| {
-                (first..first + ncells).filter(|&c| {
-                    let bb = &s.r.manifest().cell_bbox[4 * c..4 * c + 4];
-                    bb[0] as f64 <= x && x <= bb[2] as f64 && bb[1] as f64 <= y && y <= bb[3] as f64
-                }).count()
-            };
-            let (ha, hb) = (holding(a), holding(b));
             let path = s.route(k, a, b);
-            let cells_of = |c: Cause| -> Vec<usize> { (first..first + ncells).filter(|&i| s.cause[i] == Some(c)).map(|i| i - first).collect() };
+            let cells_of = |c: Cause| -> usize { (first..first + ncells).filter(|&i| s.cause[i] == Some(c)).count() };
             let fetched: Vec<usize> = (first..first + ncells).filter(|&i| s.cause[i].is_some()).collect();
-            let fetched_bytes: u64 = fetched.iter().map(|&c| s.part_bytes(s.r.manifest().cell_part(c))).sum();
-            let (needed, needed_bytes) = match &path {
-                Some(parts) => {
-                    let cs: Vec<usize> = parts.iter().filter_map(|&p| s.r.manifest().part_cell(p as usize)).collect();
-                    let nb: u64 = cs.iter().map(|&c| s.part_bytes(s.r.manifest().cell_part(c))).sum();
-                    (cs.iter().map(|c| c - first).collect::<Vec<_>>(), nb)
-                }
-                None => (Vec::new(), 0),
-            };
+            let needed = path.as_ref().map_or(0, |parts| parts.iter().filter(|&&p| s.r.manifest().part_cell(p as usize).is_some()).count());
             println!(
-                "{name:<8} {what:<12}: start {} in {r0} requests; then +{} in {} requests; {} of {ncells} cells fetched ({} with geometry): snap {:?}, box {:?}, unpack {:?}; \
-                 path in {} cells {:?} ({}); endpoints in {ha} and {hb} cell boxes",
-                kb(b0), kb(s.bytes - b0), s.requests - r0, fetched.len(), kb(fetched_bytes), cells_of(Cause::Snap), cells_of(Cause::Box), cells_of(Cause::Unpack),
-                needed.len(), needed, kb(needed_bytes)
+                "{name:<8} {what:<13}: start {} in {r0} req, T customised in {:.1} ms, runtime {:.1} MB; route +{} in {} req; {} of {ncells} cells fetched (snap {}, box {}, unpack {}), path in {needed} cells; customisation {:.1} ms; runtime peak {:.1} MB",
+                kb(b0), 1e3 * c0, m0 as f64 / 1e6, kb(s.bytes - b0), s.requests - r0, fetched.len(), cells_of(Cause::Snap), cells_of(Cause::Box), cells_of(Cause::Unpack),
+                1e3 * (s.custom_s - c0), s.peak_bytes as f64 / 1e6
             );
+            match s.last {
+                Some([c, l, p, n]) if path.is_some() => println!("R {name} {what}: cost {c} length_dm {l} points {p} arcs {n}"),
+                _ => println!("R {name} {what}: no route"),
+            }
         }
     }
 }

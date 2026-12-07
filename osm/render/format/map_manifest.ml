@@ -20,8 +20,21 @@ type tier = {
   chunk_count : int;
 }
 
+type page = { labels : bool; tier : int; first : int; count : int; offset : float; length : int; hash : string }
+
 type chunk = { offset : float; length : int; box : box; features : int; points : int; hash : string }
 type label_tier = { label_first : int; label_count : int }
+
+type paging = {
+  level : int array;
+  label_level : int array;
+  pages : page array;
+  loaded : bool array;
+  index : string;
+  index_length : float;
+}
+
+let unpaged = { level = [||]; label_level = [||]; pages = [||]; loaded = [||]; index = ""; index_length = 0. }
 
 type t = {
   frame : Map_pack.frame;
@@ -39,10 +52,17 @@ type t = {
   label_nodes : box array array array;
   data : string;
   data_length : float;
+  paging : paging;
 }
 
 let magic = "OSMMAP\000\000"
-let version = 4
+let version = 5
+let page_magic = "OSMMPAGE"
+let page_version = 1
+let page_level t k = if k < Array.length t.paging.level then t.paging.level.(k) else 0
+let label_page_level t k = if k < Array.length t.paging.label_level then t.paging.label_level.(k) else 0
+
+let rec pow b e = if e = 0 then 1 else b * pow b (e - 1)
 let level b = b land 3
 let oneway b = b land 4 <> 0
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
@@ -68,6 +88,16 @@ let f64 a = Array1.of_array float64 c_layout a
 let f32 a = Array1.of_array float32 c_layout a
 let i32 l = Array1.of_array int32 c_layout (Array.of_list (List.map Int32.of_int l))
 let box_floats (b : box) = [ b.min_x; b.min_y; b.max_x; b.max_y ]
+let chunk_floats (c : chunk) = [ c.offset; float c.length ] @ box_floats c.box @ [ float c.features; float c.points ]
+
+(* The pages of the tiers: geometry tiers in order, then label tiers. *)
+let page_first t ~labels k =
+  let n = ref 0 in
+  Array.iter (fun (p : page) -> if (p.labels, p.tier) < (labels, k) then incr n) t.paging.pages;
+  !n
+
+let page_count t ~labels k =
+  Array.fold_left (fun n (p : page) -> if p.labels = labels && p.tier = k then n + 1 else n) 0 t.paging.pages
 
 let to_bytes t =
   let p = t.layers in
@@ -90,43 +120,60 @@ let to_bytes t =
             (Array.to_list p)))
   in
   let level_list = ref [] and node_list = ref [] and n_nodes = ref 0 and n_levels = ref 0 in
-  (* The levels of a tree, appended to the levels and nodes sections: its first level. *)
-  let add_levels levels =
+  (* The levels of a tree from [from] up (level 1 is [levels.(0)]), appended to the
+     levels and nodes sections: its first level and their number. *)
+  let add_levels ~from levels =
     let first = !n_levels in
-    Array.iter
-      (fun level ->
-        level_list := !level_list @ [ !n_nodes; Array.length level ];
-        Array.iter (fun b -> node_list := List.rev_append (box_floats b) !node_list) level;
-        n_nodes := !n_nodes + Array.length level;
-        incr n_levels)
+    Array.iteri
+      (fun l level ->
+        if l + 1 >= from then begin
+          level_list := List.rev_append [ !n_nodes; Array.length level ] !level_list;
+          Array.iter (fun b -> node_list := List.rev_append (box_floats b) !node_list) level;
+          n_nodes := !n_nodes + Array.length level;
+          incr n_levels
+        end)
       levels;
-    float first
+    (float first, float (!n_levels - first))
+  in
+  (* Inline chunks: those of the tiers without pages. *)
+  let inline = ref [] and n_inline = ref 0 in
+  let add_inline first count =
+    let at = !n_inline in
+    for i = first to first + count - 1 do
+      inline := t.chunks.(i) :: !inline
+    done;
+    n_inline := !n_inline + count;
+    float at
   in
   let tiers =
     Array.mapi
       (fun k tr ->
-        let first = add_levels t.nodes.(k) in
+        let pl = page_level t k in
+        let first, count = add_levels ~from:(max 1 pl) t.nodes.(k) in
+        let inl = if pl = 0 then add_inline tr.chunk_first tr.chunk_count else -1. in
         [|
-          tr.min_zoom; tr.max_zoom; tr.tolerance_m; tr.grid_m; float tr.chunk_first; float tr.chunk_count; first;
-          float (Array.length t.nodes.(k));
+          tr.min_zoom; tr.max_zoom; tr.tolerance_m; tr.grid_m; float tr.chunk_first; float tr.chunk_count; first; count;
+          float pl; float (page_first t ~labels:false k); float (page_count t ~labels:false k); inl;
         |])
       t.tiers
   in
   let label_tiers =
     Array.mapi
       (fun k lt ->
-        let first = add_levels t.label_nodes.(k) in
-        [| float lt.label_first; float lt.label_count; first; float (Array.length t.label_nodes.(k)) |])
+        let pl = label_page_level t k in
+        let first, count = add_levels ~from:(max 1 pl) t.label_nodes.(k) in
+        let inl = if pl = 0 then add_inline lt.label_first lt.label_count else -1. in
+        [|
+          float lt.label_first; float lt.label_count; first; count; float pl; float (page_first t ~labels:true k);
+          float (page_count t ~labels:true k); inl;
+        |])
       t.label_tiers
   in
-  let chunks =
-    Array.concat
-      (List.map
-         (fun c ->
-           Array.of_list ([ c.offset; float c.length ] @ box_floats c.box @ [ float c.features; float c.points ]))
-         (Array.to_list t.chunks))
-  in
-  Array.iter (fun c -> if String.length c.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: hash") t.chunks;
+  let inline = List.rev !inline in
+  let chunks = Array.of_list (List.concat_map chunk_floats inline) in
+  List.iter (fun c -> if String.length c.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: hash") inline;
+  let pages = t.paging.pages in
+  Array.iter (fun (pg : page) -> if String.length pg.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: page hash") pages;
   Container.to_bytes ~magic ~version
     [
       ("frame", Container.F64 (f64 (Map_pack.frame_floats t.frame)));
@@ -137,19 +184,30 @@ let to_bytes t =
       ( "meta",
         F64
           (f64
-             [| float t.fanout; 0.; 0.; t.data_length; float t.buckets; float t.layer_step; 0.; 0. |]) );
+             [| float t.fanout; t.paging.index_length; 0.; t.data_length; float t.buckets; float t.layer_step; 0.; 0. |]) );
       ("data_file", Bytes t.data);
+      ("index_file", Bytes t.paging.index);
       ("tiers", F64 (f64 (Array.concat (Array.to_list tiers))));
       ("chunks", F64 (f64 chunks));
-      ("chunk_hash", Bytes (String.concat "" (List.map (fun c -> c.hash) (Array.to_list t.chunks))));
+      ("chunk_hash", Bytes (String.concat "" (List.map (fun c -> c.hash) inline)));
+      ( "pages",
+        F64 (f64 (Array.concat (List.map (fun (pg : page) -> [| pg.offset; float pg.length; float pg.first; float pg.count |]) (Array.to_list pages)))) );
+      ("page_hash", Bytes (String.concat "" (List.map (fun (pg : page) -> pg.hash) (Array.to_list pages))));
       ("label_names", Bytes (String.concat "" (List.map (fun (s : Map_labels.style) -> s.name ^ "\n") (Array.to_list t.label_classes))));
       ("label_styles", F32 (f32 (Array.concat (List.map Map_labels.style_floats (Array.to_list t.label_classes)))));
       ("label_tiers", F64 (f64 (Array.concat (Array.to_list label_tiers))));
-      ("levels", I32 (i32 !level_list));
+      ("levels", I32 (i32 (List.rev !level_list)));
       ("nodes", F64 (f64 (Array.of_list (List.rev !node_list))));
     ]
 
 (* ---- Checking ---- *)
+
+let placeholder = { offset = nan; length = 0; box = Map_chunk.empty_box; features = 0; points = 0; hash = "" }
+
+let check_chunk t i c =
+  if Float.rem c.offset 64. <> 0. || c.offset < 0. || c.length <= 0 then fail "chunk %d: offset %.0f" i c.offset;
+  if c.offset +. float c.length > t.data_length then fail "chunk %d: beyond the data (%.0f bytes)" i t.data_length;
+  if String.length c.hash <> hash_len then fail "chunk %d: hash of %d bytes" i (String.length c.hash)
 
 let check t =
   let nc = Array.length t.classes in
@@ -165,6 +223,20 @@ let check t =
       | _ -> fail "layer %d: pass %s does not match its kind" i (Map_pack.pass_name l.pass))
     t.layers;
   let next = ref 0 in
+  let pages = t.paging.pages in
+  let check_pages ~labels k ~first ~count ~levels pl =
+    let pf = page_first t ~labels k and pc = page_count t ~labels k in
+    if pl < 0 || pl > Array.length levels then fail "tier %d: page level %d" k pl;
+    if pl = 0 then begin if pc <> 0 then fail "tier %d: pages without a page level" k end
+    else begin
+      let size = pow t.fanout pl in
+      if pc <> Array.length levels.(pl - 1) then fail "tier %d: %d pages for %d nodes" k pc (Array.length levels.(pl - 1));
+      for j = 0 to pc - 1 do
+        let pg = pages.(pf + j) in
+        if pg.first <> first + (j * size) || pg.count <> min size (count - (j * size)) then fail "tier %d: page %d covers %d+%d" k j pg.first pg.count
+      done
+    end
+  in
   Array.iteri
     (fun k tr ->
       if tr.chunk_first <> !next || tr.chunk_count < 0 then fail "tier %d: chunks %d+%d" k tr.chunk_first tr.chunk_count;
@@ -172,7 +244,8 @@ let check t =
       if k > 0 && t.tiers.(k - 1).max_zoom <> tr.min_zoom then fail "tier %d: zooms not contiguous" k;
       next := !next + tr.chunk_count;
       let expected = Array.map Array.length (levels ~fanout:t.fanout (Array.make tr.chunk_count Map_chunk.empty_box)) in
-      if Array.map Array.length t.nodes.(k) <> expected then fail "tier %d: tree levels of the wrong sizes" k)
+      if Array.map Array.length t.nodes.(k) <> expected then fail "tier %d: tree levels of the wrong sizes" k;
+      check_pages ~labels:false k ~first:tr.chunk_first ~count:tr.chunk_count ~levels:t.nodes.(k) (page_level t k))
     t.tiers;
   if Array.length t.nodes <> Array.length t.tiers then fail "levels for %d tiers" (Array.length t.nodes);
   if Array.length t.label_tiers <> Array.length t.tiers || Array.length t.label_nodes <> Array.length t.tiers then
@@ -182,47 +255,83 @@ let check t =
       if lt.label_first <> !next || lt.label_count < 0 then fail "label tier %d: chunks %d+%d" k lt.label_first lt.label_count;
       next := !next + lt.label_count;
       let expected = Array.map Array.length (levels ~fanout:t.fanout (Array.make lt.label_count Map_chunk.empty_box)) in
-      if Array.map Array.length t.label_nodes.(k) <> expected then fail "label tier %d: tree levels of the wrong sizes" k)
+      if Array.map Array.length t.label_nodes.(k) <> expected then fail "label tier %d: tree levels of the wrong sizes" k;
+      check_pages ~labels:true k ~first:lt.label_first ~count:lt.label_count ~levels:t.label_nodes.(k) (label_page_level t k))
     t.label_tiers;
   if !next <> Array.length t.chunks then fail "tiers cover %d of %d chunks" !next (Array.length t.chunks);
+  if Array.length t.paging.loaded <> Array.length pages then fail "pages: %d loaded flags" (Array.length t.paging.loaded);
+  let pend = ref 0. in
+  Array.iteri
+    (fun j (pg : page) ->
+      if Float.rem pg.offset 64. <> 0. || pg.offset < !pend || pg.length <= 0 then fail "page %d: offset %.0f" j pg.offset;
+      pend := pg.offset +. float pg.length;
+      if !pend > t.paging.index_length then fail "page %d: beyond the index (%.0f bytes)" j t.paging.index_length;
+      if String.length pg.hash <> hash_len then fail "page %d: hash of %d bytes" j (String.length pg.hash))
+    pages;
+  (* Chunks known (inline, or of a page loaded): in order, without overlap. *)
   let end_ = ref 0. in
   Array.iteri
     (fun i c ->
-      if Float.rem c.offset 64. <> 0. || c.offset < !end_ || c.length <= 0 then fail "chunk %d: offset %.0f" i c.offset;
-      end_ := c.offset +. float c.length;
-      if !end_ > t.data_length then fail "chunk %d: beyond the data (%.0f bytes)" i t.data_length;
-      if String.length c.hash <> hash_len then fail "chunk %d: hash of %d bytes" i (String.length c.hash))
+      if c.length > 0 then begin
+        check_chunk t i c;
+        if c.offset < !end_ then fail "chunk %d: offset %.0f" i c.offset;
+        end_ := c.offset +. float c.length
+      end
+      else if c.hash <> "" then fail "chunk %d: length %d" i c.length)
     t.chunks
 
 let check_tree t =
+  let full levels pl = pl = 0 || Array.for_all (fun x -> x) levels in
   Array.iteri
     (fun k tr ->
-      let leaves = Array.sub t.chunks tr.chunk_first tr.chunk_count |> Array.map (fun c -> c.box) in
-      if levels ~fanout:t.fanout leaves <> t.nodes.(k) then fail "tier %d: node boxes are not the unions of their children" k)
+      let pl = page_level t k in
+      let pf = page_first t ~labels:false k and pc = page_count t ~labels:false k in
+      if full (Array.sub t.paging.loaded pf pc) pl then begin
+        let leaves = Array.sub t.chunks tr.chunk_first tr.chunk_count |> Array.map (fun c -> c.box) in
+        if levels ~fanout:t.fanout leaves <> t.nodes.(k) then fail "tier %d: node boxes are not the unions of their children" k
+      end)
     t.tiers;
   Array.iteri
     (fun k lt ->
-      let leaves = Array.sub t.chunks lt.label_first lt.label_count |> Array.map (fun c -> c.box) in
-      if levels ~fanout:t.fanout leaves <> t.label_nodes.(k) then
-        fail "label tier %d: node boxes are not the unions of their children" k)
+      let pl = label_page_level t k in
+      let pf = page_first t ~labels:true k and pc = page_count t ~labels:true k in
+      if full (Array.sub t.paging.loaded pf pc) pl then begin
+        let leaves = Array.sub t.chunks lt.label_first lt.label_count |> Array.map (fun c -> c.box) in
+        if levels ~fanout:t.fanout leaves <> t.label_nodes.(k) then
+          fail "label tier %d: node boxes are not the unions of their children" k
+      end)
     t.label_tiers
 
 (* ---- Reading ---- *)
 
 let older =
-  "a map built by an older osmq (no one-way arrows nor fades; or no labels, or explicit, stencil or coded fills): \
-   rebuild it with osmq render-chunks"
+  "a map built by an older osmq (one manifest file, no index of pages; or no one-way arrows nor fades; or no \
+   labels, or explicit, stencil or coded fills): rebuild it with osmq render-chunks, or convert a version 4 \
+   manifest with osmq map-index"
+
+let int_of f = if Float.is_integer f && Float.abs f < 1e9 then int_of_float f else fail "not an integer: %g" f
+let box_at a i = { Map_chunk.min_x = a.{i}; min_y = a.{i + 1}; max_x = a.{i + 2}; max_y = a.{i + 3} }
+
+let chunk_at cf hashes i =
+  let v k = cf.{(i * 8) + k} in
+  {
+    offset = v 0;
+    length = int_of (v 1);
+    box = box_at cf ((i * 8) + 2);
+    features = int_of (v 6);
+    points = int_of (v 7);
+    hash = String.sub hashes (i * hash_len) hash_len;
+  }
+
+let names_of s =
+  match String.split_on_char '\n' s with [] -> [||] | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
 
 let read src =
   let c = Container.read ~older ~magic ~version src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let bg = Container.f32s c "background" in
   if Array1.dim bg <> 4 then fail "background: %d values" (Array1.dim bg);
-  let classes =
-    match String.split_on_char '\n' (Container.bytes c "class_names") with
-    | [] -> [||]
-    | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
-  in
+  let classes = names_of (Container.bytes c "class_names") in
   let li = Container.i32s c "layers" and lf = Container.f32s c "paints" in
   let n = Array1.dim li / 8 in
   if Array1.dim li <> n * 8 || Array1.dim lf <> n * 12 then fail "layers and paints: sizes do not match";
@@ -249,27 +358,17 @@ let read src =
   in
   let meta = Container.f64s c "meta" in
   if Array1.dim meta < 6 then fail "meta: %d values" (Array1.dim meta);
+  let fanout = int_of meta.{0} in
+  if fanout < 2 then fail "fanout %d" fanout;
   let tf = Container.f64s c "tiers" and cf = Container.f64s c "chunks" in
   let hashes = Container.bytes c "chunk_hash" in
+  let pf = Container.f64s c "pages" and phashes = Container.bytes c "page_hash" in
   let lv = Container.i32s c "levels" and nd = Container.f64s c "nodes" in
-  let nt = Array1.dim tf / 8 and nch = Array1.dim cf / 8 in
-  if Array1.dim tf <> nt * 8 || Array1.dim cf <> nch * 8 then fail "tiers or chunks: sizes";
-  if String.length hashes <> nch * hash_len then fail "chunk_hash: %d bytes for %d chunks" (String.length hashes) nch;
+  let nt = Array1.dim tf / 12 and ninl = Array1.dim cf / 8 and np = Array1.dim pf / 4 in
+  if Array1.dim tf <> nt * 12 || Array1.dim cf <> ninl * 8 || Array1.dim pf <> np * 4 then fail "tiers, chunks or pages: sizes";
+  if String.length hashes <> ninl * hash_len then fail "chunk_hash: %d bytes for %d chunks" (String.length hashes) ninl;
+  if String.length phashes <> np * hash_len then fail "page_hash: %d bytes for %d pages" (String.length phashes) np;
   if Array1.dim lv mod 2 <> 0 || Array1.dim nd mod 4 <> 0 then fail "levels or nodes: sizes";
-  let int_of f = if Float.is_integer f && Float.abs f < 1e9 then int_of_float f else fail "not an integer: %g" f in
-  let box_at a i = { Map_chunk.min_x = a.{i}; min_y = a.{i + 1}; max_x = a.{i + 2}; max_y = a.{i + 3} } in
-  let chunks =
-    Array.init nch (fun i ->
-        let v j = cf.{(i * 8) + j} in
-        {
-          offset = v 0;
-          length = int_of (v 1);
-          box = box_at cf ((i * 8) + 2);
-          features = int_of (v 6);
-          points = int_of (v 7);
-          hash = String.sub hashes (i * hash_len) hash_len;
-        })
-  in
   let nlev = Array1.dim lv / 2 and nnodes = Array1.dim nd / 4 in
   let level l =
     if l < 0 || l >= nlev then fail "level %d of %d" l nlev;
@@ -277,36 +376,77 @@ let read src =
     if first < 0 || count < 0 || first + count > nnodes then fail "level %d: nodes %d+%d" l first count;
     Array.init count (fun i -> box_at nd (4 * (first + i)))
   in
+  let lt = Container.f64s c "label_tiers" in
+  if Array1.dim lt mod 8 <> 0 then fail "label_tiers: %d values" (Array1.dim lt);
+  let nlt = Array1.dim lt / 8 in
+  let total =
+    if nlt > 0 then int_of lt.{((nlt - 1) * 8) + 0} + int_of lt.{((nlt - 1) * 8) + 1}
+    else if nt > 0 then int_of tf.{((nt - 1) * 12) + 4} + int_of tf.{((nt - 1) * 12) + 5}
+    else 0
+  in
+  if total < 0 || total > 1 lsl 26 then fail "%d chunks" total;
+  let chunks = Array.make total placeholder in
+  (* A tree: its levels of the sizes [count] leaves give, those from [pl] up stored
+     (the others empty until their page is loaded); inline chunks copied. *)
+  let tree ~first ~count ~level_first ~level_count ~pl ~inl =
+    let sizes = Array.map Array.length (levels ~fanout (Array.make count Map_chunk.empty_box)) in
+    let from = max 1 pl in
+    if level_count <> max 0 (Array.length sizes - from + 1) then fail "tree: %d levels stored for %d" level_count (Array.length sizes);
+    if pl > Array.length sizes then fail "page level %d above the tree (%d levels)" pl (Array.length sizes);
+    if pl = 0 then begin
+      if inl < 0 || inl + count > ninl then fail "inline chunks %d+%d of %d" inl count ninl;
+      for i = 0 to count - 1 do
+        chunks.(first + i) <- chunk_at cf hashes (inl + i)
+      done
+    end;
+    Array.mapi (fun l size -> if l + 1 >= from then level (level_first + l + 1 - from) else Array.make size Map_chunk.empty_box) sizes
+  in
+  let page_levels = Array.make nt 0 and label_page_levels = Array.make nlt 0 in
   let tiers, nodes =
     Array.split
       (Array.init nt (fun k ->
-           let v j = tf.{(k * 8) + j} in
-           let lf = int_of (v 6) and lc = int_of (v 7) in
-           ( {
-               min_zoom = v 0;
-               max_zoom = v 1;
-               tolerance_m = v 2;
-               grid_m = v 3;
-               chunk_first = int_of (v 4);
-               chunk_count = int_of (v 5);
-             },
-             Array.init lc (fun l -> level (lf + l)) )))
+           let v j = tf.{(k * 12) + j} in
+           let first = int_of (v 4) and count = int_of (v 5) in
+           if first < 0 || count < 0 || first + count > total then fail "tier %d: chunks %d+%d" k first count;
+           let pl = int_of (v 8) in
+           page_levels.(k) <- pl;
+           ( { min_zoom = v 0; max_zoom = v 1; tolerance_m = v 2; grid_m = v 3; chunk_first = first; chunk_count = count },
+             tree ~first ~count ~level_first:(int_of (v 6)) ~level_count:(int_of (v 7)) ~pl ~inl:(int_of (v 11)) )))
   in
-  let names =
-    match String.split_on_char '\n' (Container.bytes c "label_names") with
-    | [] -> [||]
-    | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
+  let label_classes =
+    let names = names_of (Container.bytes c "label_names") in
+    let ls = Container.f32s c "label_styles" in
+    if Array1.dim ls <> 16 * Array.length names then fail "label_styles: %d values for %d classes" (Array1.dim ls) (Array.length names);
+    Array.mapi (fun i name -> Map_labels.style_of_floats ~name (fun j -> ls.{(16 * i) + j})) names
   in
-  let ls = Container.f32s c "label_styles" in
-  if Array1.dim ls <> 16 * Array.length names then fail "label_styles: %d values for %d classes" (Array1.dim ls) (Array.length names);
-  let label_classes = Array.mapi (fun i name -> Map_labels.style_of_floats ~name (fun j -> ls.{(16 * i) + j})) names in
-  let lt = Container.f64s c "label_tiers" in
-  if Array1.dim lt mod 4 <> 0 then fail "label_tiers: %d values" (Array1.dim lt);
   let label_tiers, label_nodes =
     Array.split
-      (Array.init (Array1.dim lt / 4) (fun k ->
-           let v j = int_of lt.{(4 * k) + j} in
-           ({ label_first = v 0; label_count = v 1 }, Array.init (v 3) (fun l -> level (v 2 + l)))))
+      (Array.init nlt (fun k ->
+           let v j = int_of lt.{(8 * k) + j} in
+           let first = v 0 and count = v 1 in
+           if first < 0 || count < 0 || first + count > total then fail "label tier %d: chunks %d+%d" k first count;
+           label_page_levels.(k) <- v 4;
+           ( { label_first = first; label_count = count },
+             tree ~first ~count ~level_first:(v 2) ~level_count:(v 3) ~pl:(v 4) ~inl:(v 7) )))
+  in
+  (* Pages: per tier in order, geometry then labels; their chunk ranges are checked by
+     [check]. *)
+  let owner = Array.make np (false, -1) in
+  let assign ~labels k pfirst pcount =
+    if pfirst < 0 || pcount < 0 || pfirst + pcount > np then fail "tier %d: pages %d+%d" k pfirst pcount;
+    for j = pfirst to pfirst + pcount - 1 do
+      if snd owner.(j) >= 0 then fail "page %d in two tiers" j;
+      owner.(j) <- (labels, k)
+    done
+  in
+  Array.iteri (fun k _ -> assign ~labels:false k (int_of tf.{(k * 12) + 9}) (int_of tf.{(k * 12) + 10})) tiers;
+  Array.iteri (fun k _ -> assign ~labels:true k (int_of lt.{(8 * k) + 5}) (int_of lt.{(8 * k) + 6})) label_tiers;
+  let pages =
+    Array.init np (fun j ->
+        let labels, tier = owner.(j) in
+        if tier < 0 then fail "page %d in no tier" j;
+        let v k = pf.{(4 * j) + k} in
+        { labels; tier; offset = v 0; length = int_of (v 1); first = int_of (v 2); count = int_of (v 3); hash = String.sub phashes (j * hash_len) hash_len })
   in
   let t =
     {
@@ -314,7 +454,7 @@ let read src =
       background = { r = bg.{0}; g = bg.{1}; b = bg.{2}; a = bg.{3} };
       classes;
       layers;
-      fanout = int_of meta.{0};
+      fanout;
       data_length = meta.{3};
       buckets = int_of meta.{4};
       layer_step = int_of meta.{5};
@@ -325,10 +465,193 @@ let read src =
       label_classes;
       label_tiers;
       label_nodes;
+      paging =
+        {
+          level = page_levels;
+          label_level = label_page_levels;
+          pages;
+          loaded = Array.make np false;
+          index = Container.bytes c "index_file";
+          index_length = meta.{1};
+        };
     }
   in
   check t;
   t
+
+
+(* A version 4 manifest (one file, every chunk), for osmq map-index. *)
+let read_version4 src =
+  let c = Container.read ~magic ~version:4 src in
+  (* The parts that did not change: read through a version 5 view of the sections. *)
+  let tf = Container.f64s c "tiers" and cf = Container.f64s c "chunks" and lt4 = Container.f64s c "label_tiers" in
+  let nt = Array1.dim tf / 8 and nch = Array1.dim cf / 8 and nlt = Array1.dim lt4 / 4 in
+  if Array1.dim tf <> nt * 8 || Array1.dim cf <> nch * 8 || Array1.dim lt4 <> nlt * 4 then fail "tiers, chunks or label tiers: sizes";
+  let hashes = Container.bytes c "chunk_hash" in
+  if String.length hashes <> nch * hash_len then fail "chunk_hash: %d bytes for %d chunks" (String.length hashes) nch;
+  let tiers5 =
+    Array.init nt (fun k ->
+        let v j = tf.{(k * 8) + j} in
+        [| v 0; v 1; v 2; v 3; v 4; v 5; v 6; v 7; 0.; 0.; 0.; v 4 |])
+  in
+  let label5 =
+    Array.init nlt (fun k ->
+        let v j = lt4.{(k * 4) + j} in
+        [| v 0; v 1; v 2; v 3; 0.; 0.; 0.; v 0 |])
+  in
+  let sec name = match Container.find c name with Some _ -> name | None -> fail "%s: missing" name in
+  let pass_through =
+    List.map
+      (fun name ->
+        ignore (sec name);
+        match name with
+        | "frame" | "meta" | "chunks" | "nodes" -> (name, Container.F64 (Container.f64s c name))
+        | "background" | "paints" | "label_styles" -> (name, F32 (Container.f32s c name))
+        | "layers" | "levels" -> (name, I32 (Container.i32s c name))
+        | _ -> (name, Bytes (Container.bytes c name)))
+      [ "frame"; "background"; "class_names"; "layers"; "paints"; "meta"; "data_file"; "chunks"; "chunk_hash"; "label_names"; "label_styles"; "levels"; "nodes" ]
+  in
+  let b =
+    Container.to_bytes ~magic ~version
+      (pass_through
+      @ [
+          ("index_file", Bytes "");
+          ("tiers", F64 (f64 (Array.concat (Array.to_list tiers5))));
+          ("pages", F64 (f64 [||]));
+          ("page_hash", Bytes "");
+          ("label_tiers", F64 (f64 (Array.concat (Array.to_list label5))));
+        ])
+  in
+  read (Container.source_of_string (Bytes.unsafe_to_string b))
+
+(* ---- Pages ---- *)
+
+let page_bytes t j =
+  let pg = t.paging.pages.(j) in
+  let pl = if pg.labels then label_page_level t pg.tier else page_level t pg.tier in
+  let lv = if pg.labels then t.label_nodes.(pg.tier) else t.nodes.(pg.tier) in
+  let size = pow t.fanout pl in
+  let local = (pg.first - (if pg.labels then t.label_tiers.(pg.tier).label_first else t.tiers.(pg.tier).chunk_first)) / size in
+  let nodes = ref [] in
+  for l = 1 to pl - 1 do
+    let per = pow t.fanout l in
+    let n = (pg.count + per - 1) / per and off = local * (size / per) in
+    for i = 0 to n - 1 do
+      nodes := List.rev_append (box_floats lv.(l - 1).(off + i)) !nodes
+    done
+  done;
+  let cs = Array.sub t.chunks pg.first pg.count in
+  Container.to_bytes ~magic:page_magic ~version:page_version
+    [
+      ("head", Container.F64 (f64 [| (if pg.labels then 1. else 0.); float pg.tier; float pg.first; float pg.count; float pl; 0.; 0.; 0. |]));
+      ("chunks", F64 (f64 (Array.of_list (List.concat_map chunk_floats (Array.to_list cs)))));
+      ("chunk_hash", Bytes (String.concat "" (List.map (fun c -> c.hash) (Array.to_list cs))));
+      ("nodes", F64 (f64 (Array.of_list (List.rev !nodes))));
+    ]
+
+let load_page t j src =
+  if j < 0 || j >= Array.length t.paging.pages then invalid_arg "Map_manifest.load_page";
+  let pg = t.paging.pages.(j) in
+  let c = Container.read ~magic:page_magic ~version:page_version src in
+  let head = Container.f64s c "head" in
+  let pl = if pg.labels then label_page_level t pg.tier else page_level t pg.tier in
+  if Array1.dim head < 5 || head.{0} <> (if pg.labels then 1. else 0.) || head.{1} <> float pg.tier || head.{2} <> float pg.first
+     || head.{3} <> float pg.count || head.{4} <> float pl
+  then fail "page %d: its head does not match the manifest" j;
+  let cf = Container.f64s c "chunks" and hashes = Container.bytes c "chunk_hash" and nd = Container.f64s c "nodes" in
+  if Array1.dim cf <> 8 * pg.count || String.length hashes <> hash_len * pg.count then fail "page %d: chunks of the wrong size" j;
+  let cs = Array.init pg.count (fun i -> chunk_at cf hashes i) in
+  let prev = ref (if pg.first > 0 && t.chunks.(pg.first - 1).length > 0 then t.chunks.(pg.first - 1).offset +. float t.chunks.(pg.first - 1).length else 0.) in
+  Array.iteri
+    (fun i c ->
+      check_chunk t (pg.first + i) c;
+      if c.offset < !prev then fail "page %d: chunk %d overlaps" j (pg.first + i);
+      prev := c.offset +. float c.length)
+    cs;
+  (* Its subtree: the levels below the page, recomputed from the chunks' boxes, must be
+     those stored, and their top the page's box in the manifest. *)
+  let lv = if pg.labels then t.label_nodes.(pg.tier) else t.nodes.(pg.tier) in
+  let sub = levels ~fanout:t.fanout (Array.map (fun c -> c.box) cs) in
+  let size = pow t.fanout pl in
+  let local = (pg.first - (if pg.labels then t.label_tiers.(pg.tier).label_first else t.tiers.(pg.tier).chunk_first)) / size in
+  let stored = ref [] and k = ref 0 in
+  for l = 1 to pl - 1 do
+    let per = pow t.fanout l in
+    let n = (pg.count + per - 1) / per in
+    if 4 * (!k + n) > Array1.dim nd then fail "page %d: nodes of the wrong size" j;
+    stored := (l, Array.init n (fun i -> box_at nd (4 * (!k + i)))) :: !stored;
+    k := !k + n
+  done;
+  if 4 * !k <> Array1.dim nd then fail "page %d: nodes of the wrong size" j;
+  (* The union of the page's leaves at the page level. *)
+  let top = Array.fold_left (fun b c -> Map_chunk.union b c.box) Map_chunk.empty_box cs in
+  if top <> lv.(pl - 1).(local) then fail "page %d: its chunks' boxes do not make its box in the manifest" j;
+  List.iter
+    (fun (l, boxes) ->
+      let mine = if l - 1 < Array.length sub then sub.(l - 1) else [| top |] in
+      if mine <> boxes then fail "page %d: level %d boxes are not the unions of their children" j l)
+    !stored;
+  Array.blit cs 0 t.chunks pg.first pg.count;
+  List.iter
+    (fun (l, boxes) ->
+      let per = pow t.fanout l in
+      Array.blit boxes 0 lv.(l - 1) (local * (size / per)) (Array.length boxes))
+    !stored;
+  t.paging.loaded.(j) <- true
+
+let page_hash_ok (pg : page) bytes = Digest.BLAKE128.string bytes = pg.hash
+
+(* Pages of [size] chunks (a power of the fanout) for the tiers with more chunks than
+   that; the index file's bytes. *)
+let paginate ?(page_chunks = 256) t ~index =
+  let pl = ref 1 in
+  while pow t.fanout !pl < page_chunks do incr pl done;
+  let pl = !pl in
+  let level_of count = if count <= pow t.fanout pl then 0 else pl in
+  let level = Array.map (fun tr -> level_of tr.chunk_count) t.tiers in
+  let label_level = Array.map (fun lt -> level_of lt.label_count) t.label_tiers in
+  let ranges = ref [] in
+  let add ~labels k first count l =
+    if l > 0 then begin
+      let size = pow t.fanout l in
+      let j = ref 0 in
+      while !j * size < count do
+        ranges := (labels, k, first + (!j * size), min size (count - (!j * size))) :: !ranges;
+        incr j
+      done
+    end
+  in
+  Array.iteri (fun k tr -> add ~labels:false k tr.chunk_first tr.chunk_count level.(k)) t.tiers;
+  Array.iteri (fun k lt -> add ~labels:true k lt.label_first lt.label_count label_level.(k)) t.label_tiers;
+  let ranges = Array.of_list (List.rev !ranges) in
+  let index = if ranges = [||] then "" else index in
+  let draft = Array.map (fun (labels, tier, first, count) -> { labels; tier; first; count; offset = 0.; length = 0; hash = "" }) ranges in
+  let t' = { t with paging = { level; label_level; pages = draft; loaded = Array.make (Array.length draft) true; index; index_length = 0. } } in
+  let buf = Buffer.create 65536 in
+  let pages =
+    Array.mapi
+      (fun j (pg : page) ->
+        let b = Bytes.unsafe_to_string (page_bytes t' j) in
+        while Buffer.length buf mod 64 <> 0 do Buffer.add_char buf '\000' done;
+        let offset = float (Buffer.length buf) in
+        Buffer.add_string buf b;
+        { pg with offset; length = String.length b; hash = Digest.BLAKE128.string b })
+      draft
+  in
+  let t'' = { t' with paging = { t'.paging with pages; index_length = float (Buffer.length buf) } } in
+  (t'', Buffer.contents buf)
+
+let load_index t src =
+  Array.iteri
+    (fun j (pg : page) ->
+      if not t.paging.loaded.(j) then begin
+        let s = src.Container.sub_string ~pos:(int_of_float pg.offset) ~len:pg.length in
+        if not (page_hash_ok pg s) then fail "page %d: its bytes do not hash to the manifest's" j;
+        load_page t j (Container.source_of_string s)
+      end)
+    t.paging.pages
+
+let complete t = Array.for_all (fun x -> x) t.paging.loaded
 
 (* ---- Selection ---- *)
 
@@ -356,6 +679,42 @@ let search_in t ~first ~count lv q =
 let search t ~tier q =
   let tr = t.tiers.(tier) in
   search_in t ~first:tr.chunk_first ~count:tr.chunk_count t.nodes.(tier) q
+
+(* The nodes of level [stop >= 1] meeting [q], by a walk from the top. *)
+let search_level t ~count lv ~stop q =
+  let f = t.fanout in
+  let acc = ref [] in
+  let rec visit l i =
+    if Map_chunk.intersects lv.(l - 1).(i) q then
+      if l = stop then acc := i :: !acc
+      else
+        for c = i * f to min (Array.length lv.(l - 2)) ((i + 1) * f) - 1 do
+          visit (l - 1) c
+        done
+  in
+  let top = Array.length lv in
+  ignore count;
+  if top >= stop then
+    for i = 0 to Array.length lv.(top - 1) - 1 do
+      visit top i
+    done;
+  List.rev !acc
+
+let pages_in t ~labels ~tier q =
+  let pl = if labels then label_page_level t tier else page_level t tier in
+  if pl = 0 then []
+  else
+    let lv = if labels then t.label_nodes.(tier) else t.nodes.(tier) in
+    let count = if labels then t.label_tiers.(tier).label_count else t.tiers.(tier).chunk_count in
+    let first = page_first t ~labels tier in
+    List.map (fun j -> first + j) (search_level t ~count lv ~stop:pl q)
+
+let missing_pages t ~labels ~tier q = List.filter (fun j -> not t.paging.loaded.(j)) (pages_in t ~labels ~tier q)
+
+let page_of_chunk t i =
+  let r = ref (-1) in
+  Array.iteri (fun j (pg : page) -> if i >= pg.first && i < pg.first + pg.count then r := j) t.paging.pages;
+  if !r < 0 then None else Some !r
 
 let search_labels t ~tier q =
   let lt = t.label_tiers.(tier) in

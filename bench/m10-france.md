@@ -834,7 +834,7 @@ What the numbers say:
 By expected gain on France:
 
 1. **Chunk building in render** (`osm/render/chunk_build.ml`; another agent's file,
-   not changed here).
+   not changed here; since done, see "Chunk building in parallel" below).
    - On France, 1,164 s of CPU in tier 3, at about 1.5 cores.
    - On IdF, the longest serial window of render (51–91 s of 112 s, at 1.5 cores).
    - Encoding the chunks of a tier on all domains would take about 15 minutes off
@@ -863,3 +863,492 @@ By expected gain on France:
    - Item 2 of the earlier list (the union right side without a copy).
    - A pipelined writer.
    - Items 5–8 (GC, codec).
+
+## Country-scale web loading
+
+(M10, follow-up of "Still too slow or too big" items 1 and 2.)
+
+### Routing cells: the flat sweep
+
+`france.routing` rebuilt from the current code (`routing-pack --reuse`, 14.5 min wall,
+cgroup peak 6.1 GB), then cut by `cch cells` at several cell sizes (`--cells 0
+--max-bytes B`; the default `--cells 100` raised the byte budget to a hundredth of the
+total, which is why the M10 pack had only 162 car cells). Each cut was followed by `cch
+cell-fetch` (`routing-rs/cch-build/src/fetchsim.rs`), the simulation of the browser's
+fetching and customisation, natively. It matches the browser: for the base pack it
+gives 36.1 MB for the short route and 218.3 MB for Lille–Marseille, against 35.9 and
+218.1 MB in Chromium, and a runtime of 764 MB against 770 MB. Both routes equal the
+native `cch route` in every cut (cost 2,693 and 294,914, the same points and arcs).
+
+Car group. *Start* is what any route fetches first: the `.rcells` manifest, the
+skeleton T and T's geometry. *Short* is the 2.1 km Paris route
+(2.3380,48.8530 → 2.3560,48.8580). *Long* is Lille–Marseille, hybrid. Bytes are
+*all-in*, start included. *Runtime* is the native runtime's peak.
+
+| cut | car cells | cell vertices (median) | T vertices / arcs | T bytes (+ geometry) | defaults | manifest | start | short strict | short hybrid | long hybrid | runtime after T / peak (long) |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| M10 (`--cells 100`) | 162 | 74,835 | 5,427 / 0.74 M | 3.06 MB | 5.3 MB | 0.19 MB | 3.4 MB | 36.1 MB | 29.1 MB | 218 MB | 52 / 764 MB |
+| 2 MB | 1,097 | 10,878 | 18,562 / 1.51 M | 6.36 (+0.58) MB | 8.1 MB | 1.73 MB | 8.7 MB | 18.2 MB | 19.6 MB | 84.5 MB | 107 / 342 MB |
+| 1 MB | 2,175 | 5,362 | 28,651 / 1.86 M | 7.98 (+0.98) MB | 9.5 MB | 3.29 MB | 12.2 MB | 20.5 MB | 23.5 MB | 63.5 MB | 134 / 307 MB |
+| 512 kB | 4,340 | 2,712 | 43,851 / 2.27 M | 9.87 (+1.61) MB | 10.9 MB | 6.28 MB | 17.8 MB | 20.9 MB | 29.4 MB | 53.7 MB | 164 / 283 MB |
+| 256 kB | 8,669 | 1,349 | 67,097 / 2.73 M | 12.18 (+2.65) MB | 12.5 MB | 12.10 MB | 26.9 MB | 29.4 MB | 39.8 MB | 55.1 MB | 201 / 295 MB |
+| IdF (M8 pack) | 150 | 5,075 | 1,986 / 0.11 M | 0.52 MB | 0.53 MB | 0.16 MB | 0.68 MB | 5.25 MB | 2.43 MB | – | 8 / 27 MB |
+
+The bicycle/foot group scales the same way, about 2.5× larger: T is 22.0, 27.9, 34.9
+and 43.6 MB, and the defaults 97, 116, 137 and 164 MB, at 2 MB, 1 MB, 512 kB and
+256 kB.
+
+**Smaller cells cut the long route, but the short route stays stuck at 18–29 MB**,
+because three things every route fetches first grow with the number of cells:
+
+- the manifest (cell boxes, the geometry tables);
+- T and its geometry (more cells mean more boundary vertices in T);
+- the hybrid defaults (one weight per T arc).
+
+The runtime after loading T is about 73 bytes per T arc (52, 107, 134, 164 and
+201 MB for 0.74 to 2.73 M arcs). The short route's own cells are small: at 512 kB
+the two cells of the path cost 0.78 MB with their geometry, and strict's box cells
+bring that to 3.1 MB. No flat cut meets the 3 MB short-route target or the 300 MB
+memory target in wasm. 283 MB native is about 310–320 MB in wasm, at the observed
+wasm/native ratio of 1.09–1.14. **The flat sweep fails, so a second level is needed**
+(below).
+
+During this sweep (the earlier code, under the old 8 GiB cap) `cch cells` peaked at
+6.9–7.3 GB of anon memory: cgroup memory was 7.1 GB at 2 MB cells, 8.2 GB at 1 MB, and
+8.0 GiB at 256 kB (the cap, page cache included). It did not fit the new 6 GiB cap, so
+it was rewritten (below, "Format 5"): the France 1 MB cut now peaks at 4.43 GB anon.
+
+### A second level: sized, not built
+
+The obvious second level is regions of cells: a small top skeleton over K regions,
+then per region its own skeleton over its cells, with defaults at both levels. A route
+would fetch the top, its endpoints' regions, and their cells. To size the top,
+France's car group was cut into K regions (`cch cells --cells K`). The top is that
+cut's T and defaults; a region's share of the lower level is about the 512 kB cut's T
+and defaults, minus the top, divided by the number of regions.
+
+| regions (car) | top T | top defaults | one region's skeleton + defaults | top + one region, hybrid |
+| --: | --: | --: | --: | --: |
+| 15 (`--cells 8`) | 0.61 MB | 1.74 MB | 0.62 + 0.61 MB | 3.6 MB |
+| 28 (`--cells 16`) | 1.14 MB | 2.96 MB | 0.31 + 0.28 MB | 4.7 MB |
+| 54 (`--cells 32`) | 1.77 MB | 4.02 MB | 0.15 + 0.13 MB | 6.1 MB |
+| 109 (`--cells 64`) | 2.49 MB | 4.76 MB | 0.07 + 0.06 MB | 7.4 MB |
+| 162 (M10 pack) | 3.06 MB | 5.30 MB | – | – |
+
+The two cells of the short route add 0.78 MB, and a slice of the manifest comes on
+top. **No K gets a short route under 3 MB.** The top's T and defaults shrink only
+slowly with fewer regions, because T's arcs grow as roughly cells^0.3–0.4 (0.74 M
+arcs at 162 cells, 2.73 M at 8,669), while each region's share grows as 1/K. A third
+level would only move the same cost around.
+
+**What would meet the targets: the skeleton in pieces along the separator tree,
+fetched along the endpoints' paths to the root.** A CCH query only relaxes the
+upward arcs of the endpoints' elimination-tree ancestors. France's car topology has
+on average 556 such vertices with 72,711 arcs (743 and 113,105 at most; `cch build`
+log). A piece would be the T vertices of one separator-tree node, holding:
+
+- their upward arcs;
+- per metric, the arcs' final customised weights and middle vertices, precomputed
+  like today's defaults but for every T arc, not only those through cells.
+
+A route would fetch the pieces on its endpoints' root paths: about 1–1.5 MB each with
+weights, shared near the root, so 1.5–2 MB for a short route. With the path cells
+that is about 2.5–3 MB, and the client never customises T. Unpacking a path shortcut
+whose middle vertex lies in a piece not loaded fetches that piece, as a missing cell
+is fetched today. The `.rcells` manifest must be split by area as well; its cell boxes
+are 1.6 of its 3.0 MB at 1 MB cells. This means precomputed T weights per metric (for
+the custom metrics a client may set, the same limit as hybrid mode today), a new part
+kind, and a rewrite of how `cellrt.rs` customises and queries T. That is too large to
+do and verify within this round; the format 5 below is the flat cut plus the geometry
+change.
+
+### Format 5: geometry stored once, `cch cells` under 6 GiB
+
+**Shared geometry.** Format 4 stored, per profile group, a copy of every geometry chunk
+its parts needed. The car and bicycle/foot groups share most edges, so France's 1 MB cut
+held 1.0 GB twice. Format 5 (`routing-rs/cch/src/cells.rs`, `Route_pack.cells_version
+= 5`) stores a geometry chunk once, next to the first part that needs it. A later group
+fetches it from there, with two exceptions where the later group gets its own copy:
+
+- **chunks of a later group's T.** The skeleton must stay one range. Without the copy,
+  the bicycle start took 984 requests.
+- **chunks under 16 kB (`SHARE_MIN`).** Half of the shared chunks are under 4 kB and 60%
+  under 16 kB, 33 MB in all. Sharing them cost one request each for little gain.
+
+The reader accepts the same chunk for several groups. Format 3 and 4 packs are refused
+with a message saying to rebuild them.
+
+**Memory.** `cch cells` no longer holds every geometry chunk's bytes:
+
+- it builds each chunk when it is written, from an edge → segment CSR;
+- it drops the per-edge key slices;
+- it computes each cell's boxes from the edges of its geometry chunks, in the same
+  order, so the boxes are identical.
+
+The France 1 MB cut now peaks at 4.43 GB anon, against 7.3 GB before. The cgroup sits at
+the 6 GiB cap, filled by page cache of the 5.1 GB pack. The cut takes 2 min 27 s wall
+(`CCH_MEMTRACE=1` prints the phases).
+
+**France at 1 MB cells, format 5** (`cch cell-fetch`; all-in bytes, start included;
+native runtime):
+
+| | format 4 | format 5 |
+| :-- | --: | --: |
+| `.rchunks` | 4.52 GB | 3.52 GB (geometry 1.89 GB: 1.00 GB shared by later groups' cells, 33.8 MB of copies for T) |
+| `.rcells` manifest | 3.29 MB | 3.17 MB (16 boxes a cell; 2.37 MB with `--boxes 8`) |
+| car start (manifest, T, T's geometry) | 12.2 MB | 12.1 MB, 1 request; T customised in 330–390 ms |
+| car short, strict | 20.5 MB | 20.4 MB, 6 requests (8 cells: 2 snapped, 6 in the boxes) |
+| car short, hybrid | 23.5 MB | 23.4 MB, 4 requests |
+| car Lille–Marseille, hybrid | 63.5 MB | 63.4 MB, 42 requests (57 cells); runtime peak 307 MB |
+| bicycle start | – | 32.4 MB, 1 request (984 before the copies); T customised in 1.33–1.43 s; runtime 469 MB |
+| bicycle short, strict | – | 43.1 MB, 1 + 24 requests (24 after the start: 283 before the copies) |
+| bicycle short, hybrid | – | 72.0 MB, 1 + 8 requests |
+| bicycle Lille–Marseille, hybrid | – | 154.3 MB, 1 + 190 requests (314 before the copies); runtime peak 855 MB |
+
+Every route equals the native `cch route` on the monolithic pack:
+
+- car: cost 2,693 for the short route and 294,914 for Lille–Marseille;
+- bicycle: cost 4,356 (19,390 dm, 117 points, 81 arcs) and 1,894,528 (27,398 points,
+  9,876 arcs).
+
+The car numbers barely move, because a car route reads few shared chunks: the gain is
+the bicycle group's, on disk and in the cells it fetches. With 8 boxes a cell, the
+manifest shrinks by 0.8 MB, but the strict short route snaps one more cell (+1.4 MB):
+the totals are equal (21.0 against 20.4 MB). The shipped cut keeps 16.
+
+### The map manifest in pages (format 5)
+
+The version-4 manifest held all 86,656 chunk records (7.13 MB). The page fetched it
+whole before the first frame. Format 5 moves the records of every tier and label tier
+of more than 256 chunks into pages of `NAME.mapidx`, one per level-2 node of the
+tier's tree:
+
+- `france.map` is 54.7 kB: tier 0's records, the trees from the page level up, and
+  each page's byte range and BLAKE2b-128.
+- `france.mapidx` holds 341 pages of about 21 kB, 7.21 MB in all.
+- The data file is unchanged: `osmq map-index` converts a version-4 map in place of a
+  re-render. France took seconds.
+
+The client (`web/map_pages.ml`) fetches the pages the view needs by range,
+consecutive pages coalesced. It fetches them before the chunks they name. Until a
+tier's pages are in, the tier counts as incomplete and tier 0 is drawn under it. With
+the offline store, a page is a content unit, keyed by its hash. A map's dataset grows
+as pages load (same identity) and is replaced when the identity changes. A downloaded
+region includes its pages. `web/test/offline.sh` passes on converted maps, regenerated
+fixtures with pages of 16 chunks, and the cell packs of format 5:
+
+- warm reloads with no range request;
+- offline reload and browser restart with the same pixels and the same route;
+- a regenerated map and cell pack, with nothing stale drawn or routed on;
+- a region download, with 120 + 120 offline routes equal to native.
+
+### France in the browser, before and after
+
+Headless Chrome 158, SwiftShader, 1200×900, fresh profile per case, no store, local
+server (`bin/web.mjs` in the scratch directory). *Before* is the M10 data: manifest
+of version 4, cells of format 4 at `--cells 100`, skeleton fetched at load. *After* is
+format 5 pages, cells of format 5 at 1 MB, skeleton fetched at the first point. After
+runs: four for the cases marked ³ (the last on the final `routing.wasm`), two
+otherwise; ranges are over the runs. Bytes and
+requests were the same in every run.
+
+| case | before | after |
+| :-- | :-- | :-- |
+| country view (z 5.5) | ready 704 ms, settled 1.39 s; map manifest 7.13 MB + 4 chunks 2.42 MB; routing manifest 0.19 MB + T 3.18 MB; 21 requests, 14.09 MB | ³ ready 0.49–1.09 s, settled 0.89–2.29 s; map manifest 0.05 MB, 0 pages, 4 chunks 2.42 MB; routing manifest 3.17 MB, no T; 20 requests, 6.87 MB |
+| routing first load (`routeprefetch=1`) | (at load, above) 3.37 MB, T customised in 405 ms; runtime 52 MB | ³ 12.13 MB in 1 request (beyond the manifest: 8.96 MB), T customised in 0.62–1.04 s; runtime 134 MB, wasm 139 MB |
+| Lyon (z 12) | settled 8.5 s; 22 chunks 12.06 MB | settled 14.0 / 14.3 s: a possible regression from waiting for the pages (one more round trip before the chunks), not investigated; 3 pages 0.13 MB + 22 chunks 12.06 MB |
+| Paris streets (z 16) | settled 4.2 s; 9 chunks 3.83 MB | settled 2.5 / 3.3 s; 4 pages 0.09 MB + 9 chunks 3.83 MB |
+| 2.1 km route, strict | 36.11 MB of cells in 4 requests; wasm 183 MB | ³ 20.39 MB in 6 requests; wasm 172 MB; settled 10.5–21.4 s (map drawing under SwiftShader). T's first customisation (0.6–1.0 s, the row above) still happens, at the first point; the 50 ms the HUD reports here is the last customisation step |
+| 2.1 km route, hybrid | – | ³ 23.42 MB in 4 requests; T and defaults customised in 1.27–1.77 s; wasm 187 MB |
+| Lille–Marseille, hybrid | 218.31 MB in 16 requests; route at 4.2 s; wasm 882 MB, runtime 770 MB | ³ 63.39 MB in 42 requests; route at 3.6–4.8 s; wasm 313 MB, runtime 304 MB |
+| IdF, 2.1 km route, strict / hybrid | 5.25 MB / – | 5.25 MB / 2.42 MB (pages: 4, 0.13 MB) |
+
+Every route of the browser was compared with `cch route` on the monolithic pack, field
+by field: statuses, cost, length, points, arcs, kind, snapped edges, segments and
+points. The IdF routes are equal (2 of 2), and so are the France routes (3 of 3; see
+"Memory of the native tools" below). The country view's first draw needs 54.7 kB of map manifest
+against the 500 kB target, plus tier 0's 2.42 MB of chunks, as before. The routing
+manifest (3.17 MB) is still fetched at load, and it is now the largest item of the
+first load. The screenshots are in `shots/before` and `shots/after{,-2,-3}` in the
+scratch directory. Outside the HUD box, before and after differ by 0 pixels (country,
+Paris streets), 481 (Lyon), 45 (short route) and 1,255 (Lille–Marseille) of 1.08 M,
+counting a channel difference above 8. The causes of these few pixels were not looked
+into.
+
+### Memory of the native tools under the 6 GiB cap
+
+All runs below go through the cap's wrapper (`capped 6G`: a cgroup with
+MemoryMax=6G and no swap). The cgroup counts the page cache of the mapped 5.1 GB
+France pack. Clean file pages can be reclaimed, so what must fit is the anon memory.
+
+| tool (France) | before | now |
+| :-- | :-- | :-- |
+| `cch cells france.routing … --max-bytes 1048576` | anon 6.9–7.3 GB; killed under 6G | anon 4.43 GB (RSS 7.9 GB with the mapped pack; cgroup at the cap on file pages); 2 min 27 s |
+| `cch cell-fetch` (the browser simulation) | – | RSS 1.04 GB, 14 s |
+| `cch route france.routing` (the native reference) | car: killed under 6G after 25 s, anon at 5.46 GB and growing | car: anon 2.49 GB (RSS 6.4 GB with the mapped pack), 18.7 s; bicycle: anon 3.18 GB, 20.9 s |
+| `osmq routing-pack --reuse` (runs `cch build`) | anon 4.76 GB, cgroup peak 6.14 GB; 14.5 min | not run again under the new cap; its cgroup peak (5.72 GiB, page cache included) is under it |
+
+`cch route` opened the pack with every metric's arrays allocated: about 16 bytes per
+arc of each metric's topology plus 4 per edge, for car, bicycle, foot and length, and
+all filled. Now `rt_open_static`, used only by the native tools, gives each metric
+its arrays at its first customisation (`Router::new_lazy`, `routing-rs/cch/src/route.rs`),
+and `cch route` customises only the metrics of its queries. The browser's `rt_open`
+still allocates everything at open, so its memory protocol (only `rt_alloc` and
+`rt_open` grow the wasm memory) is unchanged. `tests/route.rs` checks the in-place
+runtime's allocations from the second customisation on.
+
+With that, the France routes of the browser were checked against native. Short strict,
+short hybrid and Lille–Marseille hybrid are equal in every field (cost 2,693, 2,693
+and 294,914; 122, 122 and 10,614 points). The bicycle routes of the simulation are
+equal to `cch route` too: cost 4,356 (19,390 dm, 117 points, 81 arcs) and 1,894,528
+(27,398 points, 9,876 arcs).
+
+### Against the targets
+
+| target | result | met |
+| :-- | :-- | :-- |
+| short route ≤ about 3 MB (France) | 20.4 MB strict, 23.4 MB hybrid, all-in (the start alone, manifest + T + T's geometry, is 12.1 MB) | **no** |
+| short route, IdF | 5.25 MB strict, 2.42 MB hybrid | hybrid only |
+| Lille–Marseille ≤ about 40 MB | 63.4 MB | **no** (218 MB before) |
+| Lille–Marseille wasm ≤ 300 MB | 313 MB wasm, 304 MB runtime | **no**, by 4% (882 MB before) |
+| first-load skeleton download + customisation ≤ about 1 s | 12.1 MB, then T customised in 0.62–1.04 s in wasm (car); bicycle 32.4 MB and 1.33–1.43 s native | **no** |
+| routes equal to native | France car: 3 of 3 browser routes, every field; France bicycle: the simulation's 2 routes against `cch route`; car sim, every cut; IdF 2 of 2; `route.sh` 10,000 random queries per region | yes |
+| shared geometry stored once | format 5: 1.00 GB less on France | yes |
+| country view's first draw well under 500 kB of manifest | 54.7 kB (and 0 pages), against 7.13 MB | yes |
+| offline store, `chunk_loader`, offline reload | `offline.sh` passes with pages | yes |
+| tools under 6 GiB | `cch cells` 4.43 GB anon; `cch route` 2.49 GB anon (car), 3.18 GB (bicycle); routing-pack not re-run: its earlier cgroup peak, 6.14 GB = 5.72 GiB page cache included, is under the cap (4.76 GB anon) | yes |
+
+The lazy skeleton does not meet the first-load target: it moves that cost from page
+load to the first point placed. With the flat cells, each routing target needs a
+smaller start, and the start grows with the number of cells (see the sweep). The
+path-wise skeleton above is the design that could meet them. It is not built: it needs
+precomputed T weights per metric, a new part kind and a rewrite of T's handling in
+`cellrt.rs`, and so a decision. The routing manifest (3.17 MB, of which cell boxes
+1.6 MB) is still fetched at page load; it should be split by area as well.
+
+### Monaco: the sea, rebuilt with the current code
+
+Monaco was rebuilt from `monaco-latest.osm.pbf` with the current code (`load`,
+`assemble`, `render-chunks`). Both the new map and the shipped one were opened in the
+same client, at five views (zoom 13 to 17: the whole country, the port, the east
+coast, Fontvieille, Larvotto) under SwiftShader, 1200×900. Sea pixels were compared by
+colour (170, 211, 223 ± 6; `bin/seacmp.py` in the scratch directory).
+
+- Sea covers 32–59% of each view, and every sea pixel is the same in both maps.
+- The only differing pixels (1,000–6,800 per view) are inside the HUD box, whose text
+  holds timings. At Fontvieille, 94 "sea" pixels differ there too, under the HUD text.
+  Pixels under the HUD box are not comparable; outside it the two maps are
+  pixel-identical.
+- The map files differ: 3,758 bytes of `monaco.chunks`, same length, in 5 of 12
+  chunks. In each of those chunks only the `points` section differs, and its set of
+  points is the same (checked per chunk, break points aside). The points come in
+  another order: some rings start at another vertex. The current code does not
+  reproduce the bytes shipped on Dec 4; the cause was not looked for.
+
+With equal pixels, `web/data/monaco.{map,chunks}` were replaced by the rebuilt files.
+The shipped map was already format 5: the earlier version-4 copy had been converted by
+`map-index`, chunks unchanged. Both maps show a straight sea edge in the
+south-west, identically.
+
+### Chunk building in parallel
+
+`osm/render/chunk_build.ml` now encodes, serialises and hashes each chunk as a task of
+the engine's pool. At most 2 × domains tasks are in flight. The calling domain writes
+the chunks in order, so the bytes do not depend on the number of domains. Each task
+counts its coded features in its own record. The scan feeding the chunks (rows in
+order, triangulation as a column) is unchanged. A new figure, `chunk wall s`, gives
+the wall-clock time of each tier's chunks (`chunk s` is the CPU of all domains).
+
+IdF, assembled from `ile-de-france-latest.osm.pbf` with the current code, then rendered
+twice per setting (`--memory 4G`):
+
+| domains | render wall | CPU | anon peak | tier 3 chunks: CPU / wall | tier 2 chunks: CPU / wall |
+| --: | --: | --: | --: | --: | --: |
+| 1 | 217 / 182 s | 217 / 183 s | 1.47 / 1.43 GB | 64.1 / 64.1 s, 49.0 / 48.9 s | 5.3 / 5.3 s, 5.9 / 5.9 s |
+| 4 | 135 / 111 s | 375 / 358 s | 2.64 GB | 83.1 / 22.3 s, 99.5 / 27.2 s | 12.9 / 5.2 s, 11.4 / 3.9 s |
+
+- **Bytes identical.** `idf.map`, `idf.mapidx` and `idf.chunks` at 1 and 4 domains are
+  equal, as are Luxembourg's at 1 and 8 domains, twice. The render test's rebuild on 2
+  domains still checks it.
+- **Tier 3's chunk building runs 2.2–2.6× faster** at 4 domains: 22–27 s of wall
+  against 49–64 s on one domain, where it was serial before.
+- **The whole render shows no gain against the build-speed round's 110 s** (4
+  domains, same budget). The machine was shared during these runs: another session's
+  build kept the load average at 5–8 on 4 cores. The same binary varied by 24 s
+  between the two runs, and line merge's CPU varied by 1.5×, from 66 to 101 s against
+  31 s on one domain.
+- The 2.2–2.6× compares the new code at 4 domains with the new code at 1 domain; the
+  old code at 4 domains was not run again (its chunk phase was serial).
+- Anon peak at 4 domains, 2.64 GB, matches the build-speed round's 2.65–2.67 GB.
+- France was not rendered again. At the measured 2.2–2.6×, tier 3's 1,164 s of chunk
+  CPU (about 780 s of wall at 1.5 cores) would take an estimated 7–8 minutes off
+  France's render on a machine not shared.
+
+## Map size
+
+(M10. Why `france.chunks` weighs 9.73 GB, and what would shrink it. Measured, nothing
+changed in the format.)
+
+`osmq map-sizes MAP [--every N]` (`tools/map_sizes_cmd.ml`, kept) decodes every N-th
+geometry chunk and splits its bytes by tier, class group and class, and by section. It
+also counts the points that a different coding would drop or share, and estimates the
+points' size as zigzag varint deltas at four quanta. For each feature it takes the
+smaller of the plain deltas and a rectangle prediction (`best`). Runs: France every 7th
+chunk (10,264 chunks, 1.32 GB, 2 min 14 s, 85 MB resident); IdF every 2nd (11 s);
+Luxembourg every chunk (7 s). `bin/compress_sample.py` in the scratch directory
+compresses sampled chunks one by one.
+
+### Where the bytes are
+
+`france.chunks` holds 9,724.5 MB:
+
+- geometry, 9,234 MB in 71,848 chunks: tier 0 2.4 MB, tier 1 258.7 MB, tier 2
+  1,522.1 MB, tier 3 7,450.8 MB;
+- labels, 490.5 MB in 14,808 chunks (tier 3: 410 MB).
+
+The manifest counts 945.6 M stored points, breaks included. Tier 3 alone has 759 M,
+more than the PBF's 531 M nodes and 693 M way-node references.
+
+By section (France sample, 1,319 MB):
+
+| section | MB | share | what it is |
+| :-- | --: | --: | :-- |
+| points | 1,080.9 | 81.9% | 2 × f32 per point, break points included: 10.57 B per point all-in |
+| feature arrays | 196.1 | 14.9% | feat_point, feat_info, feat_id: 16 B per feature (feat_id alone 8 B, 98 MB) |
+| triangles | 27.6 | 2.1% | Tri_codec bits and topology |
+| overheads | 14.6 | 1.1% | container header, section table, padding, group table |
+
+By class group (France sample):
+
+- buildings 606 MB (46%, at 11.51 B per point);
+- roads 280 MB (21%);
+- landuse/natural 279 MB (21%; wood 107, grass 80, farmland 60);
+- water 85 MB (6.5%);
+- boundaries 47 MB (3.6%);
+- rail and other 8 MB.
+
+The extracts differ. IdF (499.5 MB): buildings are 62% of its geometry, 11.06 B per
+point. Luxembourg (93.2 MB): buildings are only 20%, landuse/natural 49%, 10.15 B per
+point.
+
+Points that another coding would not store, as a share of all points:
+
+| | duplicated (equal to an earlier point of the chunk) | closing (ring's repeated first point) | break |
+| :-- | --: | --: | --: |
+| France | 19.2% | 5.7% | 8.2% |
+| France buildings | 14.6% | 13.5% | 13.5% |
+| IdF | 17.6% | 7.7% | 10.4% |
+| Luxembourg | 29.8% | 2.5% | 5.0% |
+
+Features cut at chunk borders: 1.13 M of the 12.25 M sampled features (9.2%) are
+pieces, and they hold 23% of the points.
+
+### Estimates of the four suspected costs
+
+All figures are scaled to the whole file (sample × 7.0).
+
+- **Unshared nodes.** 19.2% of the points repeat an earlier point of their chunk: about
+  1.45 GB at 8 B per point. A shared vertex costs a reference of 2–3 B, so sharing would
+  save about 1.0 GB on today's f32 points. With delta-coded points, a repeated point
+  costs about as much as a reference, so the saving falls to almost nothing.
+- **Coarse tiers.** Tiers 0–2 are 1.78 GB, 19.3% of the geometry (tier 2: 1.52 GB).
+  Labels of tiers 0–2 are 80 MB more. This is a style and simplification choice (what is
+  drawn at zooms 7–14), not a format one.
+- **Triangulation.** 0.19 GB (2.1%).
+- **Per-chunk restarts.**
+  - Headers, section tables, padding and group tables: 0.10 GB (1.1%).
+  - The pieces' feature records: 0.13 GB.
+  - Their cut points and the first absolute point of every delta-coded feature:
+    included in the `best` estimates below.
+  - Per-chunk compression loses a little against compressing the whole file. That does
+    not matter here: chunks must stay individually fetchable.
+
+### Coding the points
+
+Point bytes as zigzag varint deltas (France sample; the f32 points are 1,080.9 MB):
+
+| quantum | 0.01 m | 0.1 m | 1 m | 10 m |
+| :-- | --: | --: | --: | --: |
+| deltas | 484.0 MB | 384.2 MB | 271.1 MB | 238.6 MB |
+| best (deltas or rectangle prediction per feature) | 475.4 MB | 380.2 MB | 270.7 MB | 238.5 MB |
+
+One quantum per tier, of the order of the tier's pixel size at its deepest zoom (10 m,
+10 m, 1 m and 0.1 m for tiers 0–3), gives 348 MB, a third of the f32 points: about
+2.43 GB for the whole file instead of 7.57 GB. Tier 3 at 0.1 m is 282 MB against
+867 MB, and tier 2 at 1 m is 57 MB against 182 MB. The rectangle prediction gains
+little (buildings at 0.1 m: 122.6 against 125.7 MB). IdF and Luxembourg give the same
+proportions: 0.1 m deltas are 31% and 41% of their f32 points.
+
+### Per-chunk compression
+
+Every chunk compressed alone (France: 2,000 sampled chunks per tier for deflate and
+zstd 3/9, 150 per tier for zstd 19 and brotli). The ratio is compressed / raw.
+Decompression speed is single-threaded and in-process (CPython zlib, `compression.zstd`)
+on this machine; it varies by about 1.5× from run to run.
+
+| group | deflate 6 | zstd 3 | zstd 9 | zstd 19 | brotli 5 | brotli 11 |
+| :-- | --: | --: | --: | --: | --: | --: |
+| tier 0 | 0.424 | 0.478 | 0.444 | 0.390 | 0.390 | 0.353 |
+| tier 1 | 0.807 | 0.822 | 0.782 | 0.744 | 0.763 | 0.701 |
+| tier 2 | 0.712 | 0.730 | 0.708 | 0.680 | 0.694 | 0.637 |
+| tier 3 | 0.628 | 0.648 | 0.639 | 0.605 | 0.606 | 0.550 |
+| labels | 0.588 | 0.597 | 0.582 | 0.571 | 0.565 | 0.535 |
+| whole file (weighted) | 0.644 (6.26 GB) | | | 0.619 (6.02 GB) | | 0.567 (5.51 GB) |
+| decompression | 150–290 MB/s | 490–1,000 MB/s | 470–1,000 MB/s | 350–600 MB/s | – | – |
+
+IdF tier 3 gives the same ratio (deflate 6: 0.618), and so does Luxembourg (deflate 6 /
+zstd 19 / brotli 11: 0.645 / 0.604 / 0.560).
+
+What it would mean for the client:
+
+- **Range requests keep working.** The manifest would give each chunk's stored
+  (compressed) offset and length, plus its raw length for the allocation, so one range
+  still fetches one chunk and neighbours still coalesce. HTTP `Content-Encoding` is no
+  substitute: a range applies to the encoded representation, and static servers serve
+  ranges of the identity encoding only.
+- **Store hashes are unaffected in mechanism.** The BLAKE2b hash would cover the stored,
+  compressed bytes: it is checked before decompressing, and the store keeps the
+  compressed bytes, which also makes the offline store 36% smaller. Every key changes
+  with the bytes, as on any rebuild: the dataset's identity changes and the old keys are
+  dropped.
+- **Decoding.** `DecompressionStream('deflate')` exists in every current browser (gzip,
+  deflate and deflate-raw). Chrome 158 refuses `'brotli'` and `'zstd'`, so those would
+  need a decoder in wasm.
+  - Measured in headless Chrome 158 (`bin/dsbench.mjs` in the scratch directory): 400
+    tier-3 chunks (51.2 MB raw, 32.2 MB deflated), each through its own
+    `DecompressionStream`.
+  - Result: 110–138 MB/s one after another, 134–157 MB/s all at once, about 1 ms per
+    128 kB chunk, over three runs.
+  - So France's first draw (about 9 MB of chunks) would add about 70 ms of CPU,
+    spread over the chunks. That is small next to the network time.
+
+### Shrink options, ranked
+
+Savings are on the 9.73 GB; in the order given, each applies on top of the ones before.
+
+1. **Quantised delta points, one quantum per tier: −5.1 GB** (points 7.57 → 2.43 GB;
+   the file to about 4.6 GB).
+   - Cost: the client decodes varints to f32 before upload (about 12 k points per
+     chunk), so the bytes can no longer be used in place.
+   - Clipping and simplification must snap to the same grid, so that shared borders
+     stay watertight.
+2. **Per-chunk deflate: −3.5 GB on today's bytes** (×0.644; brotli 11 would give ×0.567
+   but cannot be decoded portably).
+   - On top of option 1 the ratio will be worse, because varint deltas are already
+     dense. It is not measured; perhaps ×0.8–0.9, so a further −0.5 to −0.9 GB.
+   - Needs compressed lengths in the manifest and a decompression step in the loader
+     (see above).
+3. **Feature arrays as varints: about −0.9 GB** (1.37 → about 0.45 GB). feat_id is 8 B
+   (0.69 GB in all) and would be 2–3 B as sorted deltas; feat_point would become counts
+   of 1–2 B.
+4. **Closing and break points as flags: −1.05 GB alone, about −0.35 GB after option
+   1.** That is 13.9% of the points, and 27% for buildings.
+5. **Coarse tiers: up to 1.78 GB.** These are style and simplification tolerances at
+   zooms 7–14 (tier 2 landuse/natural is 0.68 GB), not format; not sized further.
+6. **Shared vertices: about −1.0 GB alone, close to 0 after option 1.**
+7. **Not worth it:** triangles (0.19 GB) and container overheads (0.10 GB).
+
+Options 1, 3 and 4 together bring the geometry to about 2.8 GB. With the labels
+(0.49 GB, a smaller share if their points get the same coding), the file is about
+3.3 GB before compression, and about 2.7–3.0 GB with deflate: roughly a third of today's
+size.

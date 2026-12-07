@@ -345,6 +345,7 @@ let synthetic_manifest ~fanout ~counts =
     label_nodes = Array.of_list (List.rev !label_nodes);
     data = "x.chunks";
     data_length = !offset;
+    paging = Map_manifest.unpaged;
   }
 
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
@@ -389,7 +390,7 @@ let test_manifest () =
          | _ -> false
          | exception Container.Format_error m -> Astring_contains.has m "rebuild")
         "accepted or no hint")
-    [ 1; 2 ];
+    [ 1; 2; 4 ];
   (* Tree search against brute force, on random queries of all sizes. *)
   let rnd = Random.State.make [| 11 |] in
   let ok = ref true and hits = ref 0 in
@@ -405,6 +406,61 @@ let test_manifest () =
     done
   done;
   check (Printf.sprintf "tree search = brute force (2000 random boxes, %d hits)" !hits) !ok "differs"
+
+(* Pages (format 5): the large tiers' chunk records in an index file, loaded lazily. *)
+let test_pages () =
+  let full = synthetic_manifest ~fanout:4 ~counts:[ 1; 4; 5; 300 ] in
+  let paged, index = Map_manifest.paginate ~page_chunks:16 full ~index:"x.mapidx" in
+  check "pages: tiers above 16 chunks paged (level 2), the others inline"
+    (Array.to_list paged.paging.level = [ 0; 0; 0; 2 ] && Array.length paged.paging.pages > 0)
+    (Printf.sprintf "levels %s" (String.concat "," (List.map string_of_int (Array.to_list paged.paging.level))));
+  let b = Map_manifest.to_bytes paged in
+  let root () = Map_manifest.read (src_of b) in
+  let r = root () in
+  check "pages: manifest smaller than with every chunk" (Bytes.length b < Bytes.length (Map_manifest.to_bytes full)) "";
+  check "pages: none loaded after reading" (not (Array.exists Fun.id r.paging.loaded)) "";
+  check "pages: rewrite identical" (Bytes.equal b (Map_manifest.to_bytes r)) "";
+  let page_src j =
+    let pg = r.paging.pages.(j) in
+    let s = String.sub index (int_of_float pg.offset) pg.length in
+    if not (Map_manifest.page_hash_ok pg s) then check (Printf.sprintf "page %d hash" j) false "";
+    Container.source_of_string s
+  in
+  (* Loading only the pages a query names gives the chunks the full manifest gives. *)
+  let rnd = Random.State.make [| 17 |] in
+  let ok = ref true and loaded_some = ref 0 in
+  for _ = 1 to 300 do
+    let r = root () in
+    let q = (random_boxes rnd 1 ~spread:1100. ~size:(Random.State.float rnd 300.)).(0) in
+    for tier = 0 to 3 do
+      List.iter (fun j -> incr loaded_some; Map_manifest.load_page r j (page_src j)) (Map_manifest.missing_pages r ~labels:false ~tier q);
+      List.iter (fun j -> Map_manifest.load_page r j (page_src j)) (Map_manifest.missing_pages r ~labels:true ~tier q);
+      if Map_manifest.missing_pages r ~labels:false ~tier q <> [] then ok := false;
+      if Map_manifest.search r ~tier q <> Map_manifest.search full ~tier q then ok := false;
+      if Map_manifest.search_labels r ~tier q <> Map_manifest.search_labels full ~tier q then ok := false
+    done
+  done;
+  check (Printf.sprintf "pages: the pages a query names suffice for it (300 queries, %d page loads)" !loaded_some) !ok "differs";
+  let r = root () in
+  Map_manifest.load_index r (Container.source_of_string index);
+  check "pages: all loaded = every chunk" (Map_manifest.complete r && r.chunks = full.chunks && r.nodes = full.nodes && r.label_nodes = full.label_nodes) "";
+  Map_manifest.check_tree r;
+  (* Bad pages. *)
+  let r = root () in
+  let j = Array.length r.paging.pages - 1 in
+  let pg = r.paging.pages.(j) in
+  let s = String.sub index (int_of_float pg.offset) pg.length in
+  let rejected name s' = check ("page rejected: " ^ name) (raises (fun () -> Map_manifest.load_page r j (Container.source_of_string s'))) "accepted" in
+  rejected "another page's bytes" (String.sub index (int_of_float r.paging.pages.(0).offset) r.paging.pages.(0).length);
+  (* A chunk box moved (the first f64 of a box in the chunks section): its tree no longer matches. *)
+  let c = Container.read ~magic:Map_manifest.page_magic ~version:Map_manifest.page_version (Container.source_of_string s) in
+  let e = Option.get (Container.find c "chunks") in
+  let s' = Bytes.of_string s in
+  Bytes.set_int64_le s' (e.offset + 16) (Int64.bits_of_float (-1e7));
+  rejected "a chunk box changed" (Bytes.to_string s');
+  rejected "truncated" (String.sub s 0 (String.length s - 8));
+  check "page hash rejects other bytes" (not (Map_manifest.page_hash_ok pg (Bytes.to_string s'))) "";
+  check "the page itself loads" (match Map_manifest.load_page r j (Container.source_of_string s) with () -> true | exception _ -> false) ""
 
 let test_policy () =
   let tiers = (synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ]).tiers in
@@ -786,7 +842,8 @@ let check_map name db ~dir =
   let file = read_file data in
   let src = Container.source_of_string file in
   let m' = Map_manifest.read (Container.source_of_string (read_file manifest)) in
-  check (name ^ ": manifest read back") (m'.chunks = m.chunks && m'.nodes = m.nodes) "";
+  if m'.paging.index <> "" then Map_manifest.load_index m' (Container.source_of_string (read_file (Filename.concat dir m'.paging.index)));
+  check (name ^ ": manifest read back, with its pages") (m'.chunks = m.chunks && m'.nodes = m.nodes && Map_manifest.complete m') "";
   (try Map_manifest.check_tree m'; check (name ^ ": tree nodes bound their children") true ""
    with Container.Format_error e -> check (name ^ ": tree nodes bound their children") false e);
   (* The geometry chunks (the label chunks follow them: check_labels). *)
@@ -1236,7 +1293,9 @@ let test_db name db ~work =
     Config.set_parallel_chunk_rows 65536;
     Config.set_memory_budget None;
     check (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
-      (read_file (Filename.concat dir2 (name ^ ".chunks")) = data && read_file (Filename.concat dir2 (name ^ ".map")) = manifest)
+      (read_file (Filename.concat dir2 (name ^ ".chunks")) = data && read_file (Filename.concat dir2 (name ^ ".map")) = manifest
+      && (let idx d = let f = Filename.concat d (name ^ ".mapidx") in if Sys.file_exists f then Some (read_file f) else None in
+          idx dir2 = idx dir))
       "files differ";
     check (name ^ ": render/lines identical on 2 domains, 16 MB budget") (lines_digest db = lines) ""
   end
@@ -1263,6 +1322,7 @@ let test_extract pbf =
 let () =
   test_chunk_format ();
   test_manifest ();
+  test_pages ();
   test_policy ();
   test_layering ();
   test_clip_lines ();

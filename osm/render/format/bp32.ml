@@ -169,27 +169,30 @@ let decode_deltas64 s ~count =
   out
 
 let encode_multi_parts entries =
-  let out = Buffer.create (List.length entries * 2) and previous = ref (-1) in
+  let out = Buffer.create (List.length entries * 2) and previous = ref 0 and first = ref true in
   List.iter
     (fun (feature, extra) ->
-      if feature <= !previous || extra < 1 then invalid_arg "Bp32.encode_multi_parts: invalid entry";
+      if feature < 0 || (not !first && feature <= !previous) || extra < 1 then
+        invalid_arg "Bp32.encode_multi_parts: invalid entry";
       put_uleb128 out (Int64.of_int (feature - !previous));
       put_uleb128 out (Int64.of_int extra);
-      previous := feature)
+      previous := feature;
+      first := false)
     entries;
   Buffer.contents out
 
 let decode_multi_parts s =
-  let pos = ref 0 and previous = ref (-1) and out = ref [] in
+  let pos = ref 0 and previous = ref 0 and first = ref true and out = ref [] in
   while !pos < String.length s do
     let delta = get_uleb128 s ~pos and extra = get_uleb128 s ~pos in
-    if delta < 1L || extra < 1L then fail "invalid multi_parts entry";
+    if (not !first && delta < 1L) || extra < 1L then fail "invalid multi_parts entry";
     let feature =
       try Int64.to_int (Int64.add (Int64.of_int !previous) delta)
       with _ -> fail "multi_parts feature index overflow"
     in
-    if feature <= !previous then fail "multi_parts indices not increasing";
+    if (not !first && feature <= !previous) then fail "multi_parts indices not increasing";
     out := (feature, Int64.to_int extra) :: !out;
-    previous := feature
+    previous := feature;
+    first := false
   done;
   List.rev !out

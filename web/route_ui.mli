@@ -11,8 +11,11 @@ open Js_of_ocaml
 
 type t
 
-val create : Overlay.t -> Routing.t -> profile:int -> t
-(** Customises the profile's metric now; the others when first selected. *)
+val create : ?prefetch:bool -> Overlay.t -> Routing.t -> profile:int -> t
+(** Customises the profile's metric now; the others when first selected. On a cell pack,
+    the skeleton of the profile's group (and its customisation) waits for the first point
+    placed (M10: at country scale it is megabytes, not to be fetched with the map's first
+    view), unless [prefetch] (default [false]): fetched now. *)
 
 val routing : t -> Routing.t
 val profile : t -> int

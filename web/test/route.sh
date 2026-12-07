@@ -22,11 +22,13 @@ routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to dat
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
 dune build --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
+CCH=${CARGO_TARGET_DIR:-routing-rs/target}/release/cch; export CCH
 # Cell packs (M8) of the routing packs, written into the site (they are derived from
 # data/NAME.routing, the monolithic pack the native reference uses).
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-route-XXXXXX")
 COPIED=
-trap 'kill $SERVER 2>/dev/null; rm -rf "$WORK" $COPIED' EXIT INT TERM
+RELAY=
+trap 'kill $SERVER $RELAY 2>/dev/null; rm -rf "$WORK" $COPIED' EXIT INT TERM
 for r in monaco liechtenstein luxembourg; do
   # Small packs: small cells (several per group, so that they are fetched lazily);
   # Luxembourg: the tool's default (512 KiB cells).
@@ -38,12 +40,16 @@ for r in monaco liechtenstein luxembourg; do
     COPIED="$COPIED $SITE/data/$r.routing"
   fi
   if [ -f $pack ]; then
-    routing-rs/target/release/cch cells $pack "$SITE/data/$r" $size > /dev/null
+    $CCH cells $pack "$SITE/data/$r" $size > /dev/null
   fi
 done
 PORT=${PORT:-8768}
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
+# The native reference: cch route, run by this relay for route.mjs (node never starts it).
+mkdir -p "$WORK/relay"
+web/test/native_relay.sh "$WORK/relay" "$CCH" &
+RELAY=$!
 sleep 1
 python3 - "$WORK" "$PORT" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" "${CELLS:-1}" "${REGIONS:-monaco liechtenstein luxembourg}" "${ROUTING_DATA:-}" <<'PY'
 import json, os, sys
@@ -88,7 +94,7 @@ for r in regions:
         r['data'] = extra
     if cells == '1' and os.path.exists(f"{site}/data/{r['name']}.rcells"):
         r['cells'] = cell_cases[r['name']]
-plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'cch': 'routing-rs/target/release/cch', 'data': 'web/data',
+plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'relay': f'{work}/relay', 'data': 'web/data',
         'out': 'web/screenshots' if shots else None, 'targets': ['wasm', 'js'],
         'gl': [gl] if gl else ['gpu', 'swiftshader'], 'random': int(random), 'regions': regions, 'timeout_ms': 120000,
         'map': map_kind, 'bytesOnly': os.environ.get('BYTES_ONLY') == '1'}

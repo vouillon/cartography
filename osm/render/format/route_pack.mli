@@ -101,14 +101,14 @@ val parse_groups : string -> string array -> int array
     exactly one group, every group with a profile.
     @raise Failure otherwise. *)
 
-(** {1 The routing pack in cells (format 4, M8)}
+(** {1 The routing pack in cells (format 5, M8, M10)}
 
     Per profile group, its topology cut along its separator tree into cells (contiguous
     rank ranges of whole subtrees, sized by bytes) and the skeleton T above them; the edge
     geometry in chunks of its own, one per set of parts that need it (an edge's part in
-    each group it belongs to), copied once per group needing it and laid out next to the
-    first part of that group needing it, so what a group fetches together is contiguous
-    (routing-rs/cch/src/cells.rs documents every section). Two files: the manifest
+    each group it belongs to), stored once (format 5; format 4 had a copy per group) next
+    to the first part needing it: what the first group fetches together is contiguous, a
+    later group fetches the chunks it shares from there (routing-rs/cch/src/cells.rs documents every section). Two files: the manifest
     [NAME.rcells], read here, and the chunks [NAME.rchunks], each a byte range given by the
     manifest, loaded by the runtime ([rt_cells_load]) after a hash check: a part after its
     geometry chunks, a cell after its group's T. Written by [cch cells PACK.routing NAME]
@@ -135,8 +135,8 @@ type cells_manifest = {
   c_part_chunk : int array;  (** Routing chunk of each part. *)
   c_part_geom : int array array;  (** Geometry chunks (ids) of each part. *)
   c_geom_chunk : int array;
-      (** Chunk of the copy of geometry chunk [q] for group [g], at [q * c_groups + g]; -1:
-          none (the group does not need it). *)
+      (** Chunk of geometry chunk [q] for group [g], at [q * c_groups + g] (the same chunk
+          for every group needing it); -1: none (the group does not need it). *)
   c_defaults_chunk : int array;  (** Chunk of each metric's defaults, -1: none. *)
   c_bbox : float array;  (** Per cell: min x, min y, max x, max y of its snappable segments. *)
   c_box_first : int array;  (** Per cell, its first box in [c_boxes] (cells + 1). *)

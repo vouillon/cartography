@@ -4,8 +4,10 @@ data/*.pack
 # web/data/NAME.routing; routing-rs/build-wasm.sh
 data/*.routing
 data/*.wasm
-# Chunked maps: osmq render-chunks DB --out web/data (NAME.map, NAME.chunks)
+# Chunked maps: osmq render-chunks DB --out web/data (NAME.map, NAME.chunks, and the
+# index file of pages NAME.mapidx for maps with tiers of more than 256 chunks)
 data/*.map
+data/*.mapidx
 data/*.chunks
 # Larger chunked maps kept out of the site's data/ (not copied into the build): e.g.
 # web/data/idf/ (Ile-de-France), linked in by EXTRA_DATA=web/data/idf web/test/phone.sh

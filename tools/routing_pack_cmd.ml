@@ -50,7 +50,9 @@ let frame_of db map =
       let bytes = read_file file in
       let src = Map_format.Container.source_of_string bytes in
       if String.length bytes >= 8 && String.sub bytes 0 8 = Map_format.Map_manifest.magic then
-        (Map_format.Map_manifest.read src).frame
+        (if Int32.to_int (String.get_int32_le bytes 8) = 4 then Map_format.Map_manifest.read_version4 src
+         else Map_format.Map_manifest.read src)
+          .frame
       else (Map_pack.read ~indices:false src).frame
   | None -> (
       let open Osm_render in

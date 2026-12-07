@@ -343,11 +343,18 @@ async function manifest(m) {
 
 // The keys of a dataset's current manifest. When its identity changed, the keys of the
 // previous version that nothing else names (another dataset, a region) are removed:
-// the old map is dropped once the new one is in use.
+// the old map is dropped once the new one is in use. With the same identity, the keys
+// are added to those recorded: a map manifest with pages (format 5) names the keys of
+// its chunks as its pages load, over several visits.
 function dataset(m) {
   const d = datasets[m.url] || (datasets[m.url] = { identity: m.identity, keys: [] });
   const before = d.keys;
-  d.keys = m.keys;
+  const replace = d.identity !== m.identity || (d.previous && d.previous !== m.identity);
+  if (replace) d.keys = m.keys;
+  else {
+    const have = new Set(before);
+    d.keys = before.concat(m.keys.filter((k) => !have.has(k) && (have.add(k), true)));
+  }
   d.identity = m.identity;
   let dropped = 0;
   if (before.length && d.previous && d.previous !== m.identity) {

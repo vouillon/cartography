@@ -187,6 +187,17 @@ impl Metric {
         Metric { w: vec![[INF; 2]; a], how: vec![[NO_HOW; 2]; a], node_arc: vec![INVALID; cch.node_count()] }
     }
 
+    /// No arrays yet: [`Router::new_lazy`](crate::route::Router::new_lazy)
+    /// allocates a metric at its first customisation.
+    pub fn empty() -> Self {
+        Metric { w: Vec::new(), how: Vec::new(), node_arc: Vec::new() }
+    }
+
+    /// Whether the arrays are allocated (always, but for [`Metric::empty`]).
+    pub fn allocated(&self) -> bool {
+        !self.node_arc.is_empty() || !self.w.is_empty()
+    }
+
     /// Weight of arc `a` going up (`x → y`) or down.
     #[inline]
     pub fn weight(&self, a: usize, up: bool) -> u32 {

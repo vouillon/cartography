@@ -8,9 +8,10 @@
 # the chunks from the network and from the store).
 #
 # Data (not regenerated here, not in web/data): OFFLINE_DATA (default
-# ../osm-ng-scratch/offline/data) holds maps/NAME.{map,chunks} (luxembourg, idf/paris)
-# and regen/{v1,v2}/regen.{map,chunks,rcells,rchunks} (two versions of Monaco: map chunks
-# of 128 and 48 kB, cells of 64 and 32 kB; see web/README.md "Offline" for the commands);
+# ../osm-ng-scratch/offline/data) holds maps/NAME.{map,mapidx,chunks} (luxembourg, idf/paris)
+# and regen/{v1,v2}/regen.{map,mapidx,chunks,rcells,rchunks} (two versions of Monaco: map
+# chunks of 16 and 8 kB with manifests in pages of 16 chunks, cells of 64 and 32 kB; see
+# web/README.md "Offline" for the commands);
 # PACKS (default ../osm-ng-scratch/m8r/packs3) the cell packs NAME.{rcells,rchunks} and
 # the monolithic packs NAME.routing of the native reference. Scratch (WORK, default
 # ../osm-ng-scratch/offline/run): the server log, the browser profiles (OPFS lives
@@ -40,10 +41,10 @@ for f in "$ROOT/$BUILD/default/web/data"/*; do
 done
 link() { [ -f "$1" ] && ln -sfn "$1" "$WORK/site/data/$2"; return 0; }
 for r in luxembourg; do
-  link "$DATA/maps/$r.map" $r.map; link "$DATA/maps/$r.chunks" $r.chunks
+  link "$DATA/maps/$r.map" $r.map; link "$DATA/maps/$r.mapidx" $r.mapidx; link "$DATA/maps/$r.chunks" $r.chunks
   link "$PACKS/$r.rcells" $r.rcells; link "$PACKS/$r.rchunks" $r.rchunks
 done
-link "$DATA/maps/idf/paris.map" idf/paris.map; link "$DATA/maps/idf/paris.chunks" idf/paris.chunks
+link "$DATA/maps/idf/paris.map" idf/paris.map; link "$DATA/maps/idf/paris.mapidx" idf/paris.mapidx; link "$DATA/maps/idf/paris.chunks" idf/paris.chunks
 link "$PACKS/idf.rcells" idf/paris.rcells; link "$PACKS/idf.rchunks" idf/paris.rchunks
 PORT=${PORT:-8843}
 python3 - "$WORK" "$PORT" "$ROOT" "$DATA" "$PACKS" "${OSM_NG_GL:-swiftshader}" "${CHECKS:-a b c d f bench}" "${REGIONS:-luxembourg paris}" <<'PY'
@@ -51,7 +52,7 @@ import json, os, sys
 work, port, root, data, packs, gl, checks, regions = sys.argv[1:9]
 site = f'{work}/site'
 plan = {'base': f'http://127.0.0.1:{port}/', 'port': int(port), 'site': site, 'serve': f'{root}/web/serve.py',
-        'log': f'{work}/http.log', 'work': work, 'gl': gl, 'cch': f'{root}/routing-rs/target/release/cch',
+        'log': f'{work}/http.log', 'work': work, 'gl': gl, 'relay': f'{work}/relay',
         'checks': checks.split(), 'regions': []}
 lux_native = f'{packs}/luxembourg.routing'
 if 'luxembourg' in regions.split() and os.path.exists(f'{site}/data/luxembourg.rcells'):
@@ -79,4 +80,9 @@ if os.path.exists(f'{site}/data/idf/paris.map'):
     plan.setdefault('bench', []).append({'map': 'data/idf/paris.map', 'path': 'paris-pan', 'rounds': 3})
 json.dump(plan, open(f'{work}/plan.json', 'w'), indent=1)
 PY
+# The native reference: cch route, run by this relay for offline.mjs (node never starts it).
+mkdir -p "$WORK/relay"
+web/test/native_relay.sh "$WORK/relay" "${CARGO_TARGET_DIR:-$ROOT/routing-rs/target}/release/cch" &
+RELAY=$!
+trap 'kill $RELAY 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 node web/test/offline.mjs "$WORK/plan.json"

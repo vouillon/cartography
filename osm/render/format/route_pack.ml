@@ -155,12 +155,12 @@ let parse_groups spec profiles =
 (* ---- The pack in cells ---- *)
 
 let cells_magic = "OSMRCMAN"
-let cells_version = 4
+let cells_version = 5
 
 let cells_older =
   "an older routing pack in cells (format 2: one topology for every profile; 3: geometry \
-   shared between groups, no cell boxes); rebuild it with cch cells or osmq routing-pack --cells \
-   (format 4)"
+   shared between groups, no cell boxes; 4: a copy of each geometry chunk per group); rebuild \
+   it with cch cells or osmq routing-pack --cells (format 5)"
 
 type cells_manifest = {
   c_frame : Map_pack.frame;
@@ -213,7 +213,8 @@ let read_cells_manifest (src : Container.source) =
         if pg_first.(p) > pg_first.(p + 1) then fail "part_geom_first: decreasing";
         Array.sub pg pg_first.(p) (pg_first.(p + 1) - pg_first.(p)))
   in
-  (* Per geometry chunk and group, its copy for the group (-1: none). *)
+  (* Per geometry chunk and group, its chunk (-1: the group does not need it; format 5: the
+     same chunk for every group needing it). *)
   let geom_chunk =
     let a = Container.u32s c "geom_chunk" in
     if Array1.dim a <> nq * ng then fail "section geom_chunk: %d elements, expected %d" (Array1.dim a) (nq * ng);

@@ -41,8 +41,10 @@ val fetch_manifest : string -> Typed_array.arrayBuffer Js.t Promise.t
     network, else the stored copy; its identity and origin are kept for {!register_map}
     and the hook. Other URLs (a monolithic [.routing] pack): the network only. *)
 
-val register_map : url:string -> Map_format.Map_manifest.t -> unit
-(** Tells the store which chunks the map's manifest names (see {!Store.dataset}). *)
+val register_map : url:string -> Map_pages.t -> unit
+(** Tells the store which pages and chunks the map's manifest names (see
+    {!Store.dataset}): its pages and the chunks it has at once, then the chunks of each
+    page as it loads. *)
 
 val register_routing : url:string -> Routing.t -> unit
 
@@ -63,9 +65,11 @@ val register_shell : (string -> string option) -> unit
     resources this page loaded. *)
 
 val install_regions :
-  cam:Camera.t -> map_url:string -> data_url:string -> Map_format.Map_manifest.t -> routing:(unit -> Routing.t option) -> unit
-(** The region panel and the hooks [__map.regionPlan()] (what a download of the view
-    would fetch: [{ keys, bytes, missingBytes, mapChunks, routingChunks }]),
+  cam:Camera.t -> map_url:string -> data_url:string -> Map_pages.t -> routing:(unit -> Routing.t option) -> unit
+(** The region panel and the hooks [__map.regionPlan()] (a promise of what a download of
+    the view would fetch: [{ keys, bytes, missingBytes, pages, mapChunks, routingChunks }];
+    the view's index pages, of every tier, are loaded first, and are part of the
+    region),
     [__map.downloadRegion(name)] (a promise of [{ ok, error, bytes, fetched, ms }]) and
     [__map.regions()] (a promise of the stored regions). Nothing without a store.
     [routing ()]: the router, if any (a cell pack registered by {!register_routing}). *)

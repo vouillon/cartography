@@ -19,7 +19,19 @@
     geometry chunks (the [chunks] of every tier, then the label chunks of every tier),
     with their own tree; the label classes (names and styles) are in the manifest.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 4, and these sections:
+    {b Pages} (version 5, M10): a country has tens of thousands of chunks (France 86,656,
+    7.1 MB of chunk records), too many for one manifest fetched before the first frame.
+    A tier (or label tier) of more than 256 chunks keeps its chunk records in {e pages}
+    of an {e index file} ([NAME.mapidx], next to the manifest, fetched by range like the
+    data file): one page per node of level [L] of its tree (256 chunks at fanout 16,
+    [L = 2]), holding the records of those chunks and the boxes of the levels below [L]
+    under that node. The manifest keeps the tree from level [L] up (the pages' boxes),
+    each page's byte range and BLAKE2b-128, and the chunk records of the small tiers. A
+    client loads the pages its view meets ({!missing_pages}) before it can look for
+    chunks there; chunk numbers are global as before, so they are known without the
+    pages.
+
+    A {!Container} with magic ["OSMMAP\000\000"], version 5, and these sections:
 
     {v
     name         type  elements       contents
@@ -28,29 +40,46 @@
     class_names  u8    bytes          as Map_pack
     layers       i32   8 per layer    cls, kind, pass, z, bucket, 0, 0, 0 (drawing order)
     paints       f32   12 per layer   as Map_pack (with fade_zoom)
-    meta         f64   8              fanout, 0, 0, data length, buckets, layer_step, 0, 0
+    meta         f64   8              fanout, index length, 0, data length, buckets,
+                                      layer_step, 0, 0
     data_file    u8    bytes          name of the data file, relative to the manifest
-    tiers        f64   8 per tier     min_zoom, max_zoom, tolerance_m, grid_m,
+    index_file   u8    bytes          name of the index file ("" without pages)
+    tiers        f64   12 per tier    min_zoom, max_zoom, tolerance_m, grid_m,
                                       chunk_first, chunk_count, level_first, level_count
+                                      (levels stored), page_level (0: no pages),
+                                      page_first, page_count, inline_first (its first
+                                      record in chunks; -1 with pages)
     chunks       f64   8 per chunk    offset, length, min_x, min_y, max_x, max_y,
-                                      features, points
+                                      features, points (chunks of the tiers without
+                                      pages, in order)
     chunk_hash   u8    16 per chunk   BLAKE2b-128 of the chunk's bytes
+    pages        f64   4 per page     offset and length in the index file, first chunk,
+                                      chunk count
+    page_hash    u8    16 per page    BLAKE2b-128 of the page's bytes
     label_names  u8    bytes          label class names, each followed by '\n'
     label_styles f32   16 per class   Map_labels.style_floats
-    label_tiers  f64   4 per tier     chunk_first, chunk_count (label chunks, in
-                                      chunks), level_first, level_count
-    levels       i32   2 per level    node_first, node_count (levels 1 and up of every
-                                      tier, bottom-up, then those of every label tier)
+    label_tiers  f64   8 per tier     chunk_first, chunk_count (label chunks, in
+                                      chunks), level_first, level_count, page_level,
+                                      page_first, page_count, inline_first
+    levels       i32   2 per level    node_first, node_count (the stored levels of every
+                                      tier, bottom-up: from 1, or from the page level
+                                      with pages; then those of every label tier)
     nodes        f64   4 per node     min_x, min_y, max_x, max_y
     v}
+
+    A page: a {!Container} with magic ["OSMMPAGE"], version 1: [head] (f64 8: 1 for
+    labels else 0, tier, first chunk, chunk count, page level, 0, 0, 0), [chunks] and
+    [chunk_hash] (its chunks' records, as above), [nodes] (f64 4 per node: the levels 1
+    to [L - 1] of its subtree, bottom-up).
 
     Version 1 (M6b, M6c) said which fill sections its chunks had (explicit indices,
     coded triangles, rings); version 2 chunks always have coded triangles
     ({!Map_chunk}); version 3 adds the labels (the geometry chunks are those of version
     2); version 4 (M9, second round) adds the fade of a layer ([fade_zoom] in [paints]),
     one-way arrows (pass 4) and the one-way bit of the layering buckets (below), with
-    the same chunk format. {!read} rejects versions 1 to 3 with a message saying to
-    rebuild the map.
+    the same chunk format; version 5 (M10) the pages, with the same chunks (a version 4
+    manifest converts without touching the data file: [osmq map-index]). {!read}
+    rejects versions 1 to 4 with a message saying to rebuild (or convert) the map.
 
     {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in bits 0
     and 1 (0: ground, 1 and up: bridges and higher layers, drawn [level * layer_step]
@@ -83,6 +112,17 @@ type tier = {
   chunk_count : int;
 }
 
+type page = {
+  labels : bool;  (** A page of label chunks. *)
+  tier : int;
+  first : int;  (** Its chunks: [first .. first + count - 1] of [chunks]. *)
+  count : int;
+  offset : float;  (** In the index file, a multiple of 64. *)
+  length : int;
+  hash : string;  (** BLAKE2b-128 of its bytes (16 bytes). *)
+}
+(** A page of the index file (see "Pages" above). *)
+
 type chunk = {
   offset : float;  (** In the data file, a multiple of 64. *)
   length : int;
@@ -94,6 +134,18 @@ type chunk = {
 
 type label_tier = { label_first : int; label_count : int }
 (** The label chunks of a tier: a range of [chunks], after every geometry chunk. *)
+
+
+type paging = {
+  level : int array;
+      (** Per tier, the page level of its tree: 0, its chunks are in the manifest; [L >= 1], in
+          pages of [fanout{^ L}] chunks, one per node of level [L]. Empty: every tier inline. *)
+  label_level : int array;  (** The same for the label tiers. *)
+  pages : page array;  (** Geometry tiers in order, then label tiers. *)
+  loaded : bool array;  (** Per page: its chunks and nodes are in [chunks] and [nodes]. *)
+  index : string;  (** The index file, relative to the manifest ([""]: no page). *)
+  index_length : float;
+}
 
 type t = {
   frame : Map_pack.frame;
@@ -114,10 +166,23 @@ type t = {
   label_nodes : box array array array;  (** The trees of the label chunks, as [nodes]. *)
   data : string;
   data_length : float;
+  paging : paging;
+      (** The pages. Until a page is loaded ({!load_page}), its chunks are placeholders
+          (length 0, empty box, no hash) and its tree's nodes below the page level are
+          empty boxes, so {!search} skips them; {!missing_pages} names the pages a query
+          needs. *)
 }
 
 val magic : string
 val version : int
+val page_magic : string
+val page_version : int
+
+val unpaged : paging
+(** No page: every tier's chunks in the manifest (what {!paginate} starts from). *)
+
+val page_level : t -> int -> int
+val label_page_level : t -> int -> int
 
 val level : int -> int
 (** The layering level of a bucket ([bucket land 3]). *)
@@ -130,10 +195,42 @@ val levels : fanout:int -> box array -> box array array
     on until a level of at most [fanout] boxes. *)
 
 val to_bytes : t -> bytes
+(** The manifest file: the chunks of the tiers without pages, the pages' table and the
+    levels from the page level up. *)
+
+val paginate : ?page_chunks:int -> t -> index:string -> t * string
+(** [paginate t ~index] cuts every tier (and label tier) of more than [page_chunks]
+    chunks (default 256; rounded up to a power of the fanout) into pages: the manifest
+    to write ({!to_bytes}, every page marked loaded) and the bytes of the index file
+    (named [index], next to the manifest; no index file, [""], when no tier has pages).
+    [t] has every chunk. *)
+
+val page_bytes : t -> int -> bytes
+(** A page's bytes (its chunks must be known). *)
+
+val load_page : t -> int -> Container.source -> unit
+(** Reads a page (the bytes at its range of the index file) and fills its chunks and
+    nodes in [t]: checks its head against the manifest, its chunks (aligned, in order,
+    within the data file, not overlapping the chunks before) and its tree (its levels
+    recomputed from its chunks' boxes, their top equal to its box in the manifest). Does
+    not check its hash ({!page_hash_ok}).
+    @raise Container.Format_error *)
+
+val page_hash_ok : page -> string -> bool
+(** The bytes hash to the page's hash (BLAKE2b-128). *)
+
+val load_index : t -> Container.source -> unit
+(** Loads every page not loaded from the whole index file, hashes checked. *)
+
+val complete : t -> bool
+(** Every page is loaded. *)
 
 val read : Container.source -> t
-(** Reads and {!check}s a manifest. @raise Container.Format_error, also on a manifest
-    of format version 1 *)
+(** Reads and {!check}s a manifest (no page loaded). @raise Container.Format_error, also
+    on a manifest of an older format version *)
+
+val read_version4 : Container.source -> t
+(** Reads a manifest of version 4 (every chunk in it): the same map without pages. *)
 
 val check : t -> unit
 (** Section sizes, layers sorted by [z] with valid classes and buckets, tiers
@@ -159,6 +256,15 @@ val search_labels : t -> tier:int -> box -> int list
     [chunks]), increasing. *)
 
 val brute_force_labels : t -> tier:int -> box -> int list
+
+val pages_in : t -> labels:bool -> tier:int -> box -> int list
+(** The pages of a tier (geometry or labels) whose box meets the query box. [] for a
+    tier without pages. *)
+
+val missing_pages : t -> labels:bool -> tier:int -> box -> int list
+(** Those of {!pages_in} not loaded. *)
+
+val page_of_chunk : t -> int -> int option
 
 val is_label_chunk : t -> int -> bool
 

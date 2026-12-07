@@ -36,7 +36,8 @@
 //
 // Prints a report; exit code 1 on failure, 2 when no browser starts.
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { cchRoute } from './native.mjs';
 import { readFileSync, writeFileSync, existsSync, rmSync, mkdirSync, symlinkSync, renameSync, unlinkSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -207,7 +208,7 @@ const FIELDS = ['snap0', 'snap1', 'route', 'cost', 'length_dm', 'points', 'arcs'
 function native(pack, entries) {
   const file = join(plan.work, 'queries.txt');
   writeFileSync(file, entries.map((e) => [e[0], e[1], e[2], e[3], e[4], 'inf'].join(' ')).join('\n') + '\n');
-  const out = execFileSync(plan.cch, ['route', pack, file, '--polyline', '0'], { maxBuffer: 1 << 28 }).toString().trimEnd().split('\n');
+  const out = cchRoute(plan.relay, [pack, file, '--polyline', '0']).trimEnd().split('\n');
   return out.map((l) => l.split(' ').map(Number));
 }
 const differences = (e, ref) => FIELDS.filter((_, i) => e[5 + i] !== ref[i]).map((n) => `${n} ${e[5 + FIELDS.indexOf(n)]} != ${ref[FIELDS.indexOf(n)]}`);
@@ -232,8 +233,18 @@ function manifestKeys(file) {
   const { dv, out } = sections(buf);
   const keys = [];
   if (file.endsWith('.map')) {
-    const h = out.chunk_hash;
-    for (let i = 0; i < h.count / 16; i++) keys.push('m' + Array.from(buf.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (b) => b.toString(16).padStart(2, '0')).join(''));
+    const hexKeys = (b, h) => { for (let i = 0; i < h.count / 16; i++) keys.push('m' + Array.from(b.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (x) => x.toString(16).padStart(2, '0')).join('')); };
+    hexKeys(buf, out.chunk_hash);
+    // Format 5: the index file's pages and their chunks.
+    if (out.index_file && out.index_file.count > 0) {
+      hexKeys(buf, out.page_hash);
+      const index = new Uint8Array(readFileSync(join(dirname(file), new TextDecoder().decode(buf.subarray(out.index_file.offset, out.index_file.offset + out.index_file.count)))));
+      for (let j = 0; j < out.pages.count / 4; j++) {
+        const off = dv.getFloat64(out.pages.offset + 32 * j, true), len = dv.getFloat64(out.pages.offset + 32 * j + 8, true);
+        const page = index.subarray(off, off + len);
+        hexKeys(page, sections(page).out.chunk_hash);
+      }
+    }
   } else {
     const h = out.chunk_hash;
     for (let i = 0; i < h.count / 2; i++) keys.push('r' + dv.getUint32(h.offset + 8 * i + 4, true).toString(16).padStart(8, '0') + dv.getUint32(h.offset + 8 * i, true).toString(16).padStart(8, '0'));
@@ -266,7 +277,7 @@ async function warmAndOffline(r) {
   const coldStore = await cold.ev('__map.store()');
   const coldErr = await realErrors(cold, false);
   if (coldErr.length) fail(`${r.name} a: cold page errors ${JSON.stringify(coldErr).slice(0, 400)}`);
-  note(`cold: ready ${cold.readyMs} ms, map settled ${cold.settleMs} ms, route ${cold.routeMs} ms; ${rangeRequests(coldReq, '.chunks').length} map range requests ` +
+  note(`cold: ready ${cold.readyMs} ms, map settled ${cold.settleMs} ms, route ${cold.routeMs} ms; ${rangeRequests(coldReq, '.mapidx').length} index page and ${rangeRequests(coldReq, '.chunks').length} map range requests ` +
     `(${MB(rangeRequests(coldReq, '.chunks').reduce((a, x) => a + x.bytes, 0))}), ${rangeRequests(coldReq, '.rchunks').length} routing range requests ` +
     `(${MB(rangeRequests(coldReq, '.rchunks').reduce((a, x) => a + x.bytes, 0))}), ${coldReq.length} requests in all; route ${routeText(cold.route)}`);
   note(`  store after the cold load: ${coldStore.entries} files, ${MB(coldStore.bytes)}; writes ${coldStore.puts} in ${coldStore.writeMs.toFixed(0)} ms ` +
@@ -278,7 +289,8 @@ async function warmAndOffline(r) {
   const warm = await load(b, q, { route: true });
   const warmReq = requestsSince(mark);
   const ws = await warm.ev('__map.store()');
-  const mr = rangeRequests(warmReq, '.chunks'), rr = rangeRequests(warmReq, '.rchunks');
+  // Map chunks and index pages (format 5) alike: from the store.
+  const mr = rangeRequests(warmReq, '.chunks').concat(rangeRequests(warmReq, '.mapidx')), rr = rangeRequests(warmReq, '.rchunks');
   if (mr.length || rr.length) fail(`${r.name} a: warm reload made ${mr.length} map and ${rr.length} routing range requests: ${JSON.stringify(mr.concat(rr).slice(0, 5))}`);
   if (!warm.settled) fail(`${r.name} a: warm page not settled`);
   if (!sameRoute(warm.route, cold.route)) fail(`${r.name} a: warm route ${routeText(warm.route)} != cold ${routeText(cold.route)}`);
@@ -352,10 +364,11 @@ async function regenerated() {
   const profile = join(plan.work, 'profile-regen');
   rmSync(profile, { recursive: true, force: true });
   const use = (v) => {
-    for (const f of ['regen.map', 'regen.chunks', 'regen.rcells', 'regen.rchunks']) {
+    for (const f of ['regen.map', 'regen.mapidx', 'regen.chunks', 'regen.rcells', 'regen.rchunks']) {
       const link = join(plan.site, 'data', f);
       const tmp = link + '.new';
       try { unlinkSync(tmp); } catch {}
+      if (!existsSync(join(g.dir, v, f))) { try { unlinkSync(link); } catch {} continue; } // no index file: no pages
       symlinkSync(join(g.dir, v, f), tmp);
       renameSync(tmp, link); // atomic switch, as a server deployment would
     }
@@ -675,7 +688,7 @@ async function benchStore() {
       const p = await load(b, `map=${r.map}&routing=0${extra}`, {});
       const res = await p.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`);
       const st = await p.ev('__map.stats()');
-      const ranges = rangeRequests(requestsSince(mark), '.chunks').length;
+      const ranges = rangeRequests(requestsSince(mark), '.chunks').length + rangeRequests(requestsSince(mark), '.mapidx').length;
       // The warm rounds must read everything from the store, or they compare nothing.
       if (fromStore && ranges) fail(`bench ${r.path}: ${ranges} range requests in a warm-store round`);
       if (!fromStore && !ranges) fail(`bench ${r.path}: no range request in a network round`);

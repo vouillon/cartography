@@ -55,21 +55,39 @@ for (const file of process.argv.slice(2)) {
   const { dv, out } = sections(man);
   let n = 0, bytes = 0, ms = 0;
   if (file.endsWith('.map')) {
-    const data = join(dirname(file), new TextDecoder().decode(man.subarray(out.data_file.offset, out.data_file.offset + out.data_file.count)));
+    const name = (s) => new TextDecoder().decode(man.subarray(out[s].offset, out[s].offset + out[s].count));
+    const data = join(dirname(file), name('data_file'));
     const fd = openSync(data, 'r');
-    const chunks = out.chunks.count / 8;
-    for (let i = 0; i < chunks; i++) {
-      const off = dv.getFloat64(out.chunks.offset + 64 * i, true), len = dv.getFloat64(out.chunks.offset + 64 * i + 8, true);
-      const want = Array.from(man.subarray(out.chunk_hash.offset + 16 * i, out.chunk_hash.offset + 16 * i + 16), (b) => b.toString(16).padStart(2, '0')).join('');
-      const b = readRange(fd, off, len);
-      const t0 = performance.now();
-      const got = blake2b128(b);
-      ms += performance.now() - t0;
-      n++; bytes += len;
-      if (got !== want) fail(`${file} chunk ${i}: ${got} != ${want}`);
+    const hex = (buf, o) => Array.from(buf.subarray(o, o + 16), (b) => b.toString(16).padStart(2, '0')).join('');
+    const timed = (b) => { const t0 = performance.now(); const h = blake2b128(b); ms += performance.now() - t0; return h; };
+    // The chunks of a container (the manifest, or a page of its index file).
+    const check = (buf, dv, out, where) => {
+      for (let i = 0; i < out.chunks.count / 8; i++) {
+        const off = dv.getFloat64(out.chunks.offset + 64 * i, true), len = dv.getFloat64(out.chunks.offset + 64 * i + 8, true);
+        const want = hex(buf, out.chunk_hash.offset + 16 * i);
+        const got = timed(readRange(fd, off, len));
+        n++; bytes += len;
+        if (got !== want) fail(`${where} chunk ${i}: ${got} != ${want}`);
+      }
+    };
+    check(man, dv, out, file);
+    // Format 5: the pages of the index file, and their chunks.
+    let pages = 0;
+    if (out.index_file && out.index_file.count > 0) {
+      const ifd = openSync(join(dirname(file), name('index_file')), 'r');
+      for (let j = 0; j < out.pages.count / 4; j++) {
+        const off = dv.getFloat64(out.pages.offset + 32 * j, true), len = dv.getFloat64(out.pages.offset + 32 * j + 8, true);
+        const page = readRange(ifd, off, len);
+        const got = timed(page);
+        if (got !== hex(man, out.page_hash.offset + 16 * j)) fail(`${file} page ${j}: ${got} != the manifest's`);
+        const ps = sections(page);
+        check(page, ps.dv, ps.out, `${file} page ${j}`);
+        pages++;
+      }
+      closeSync(ifd);
     }
     closeSync(fd);
-    console.log(`${file}: ${n} chunks, BLAKE2b-128 equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
+    console.log(`${file}: ${n} chunks${pages ? ` and ${pages} index pages` : ''}, BLAKE2b-128 equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
   } else {
     const fd = openSync(file.replace(/\.rcells$/, '.rchunks'), 'r');
     const chunks = out.chunk_offset.count - 1;

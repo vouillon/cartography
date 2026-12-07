@@ -146,6 +146,42 @@ impl<'a> Router<'a> {
         }
     }
 
+    /// [`Router::new`] without the per-metric arrays (the customised weights
+    /// and the edge weights, about 16 bytes per arc of its topology and 4 per
+    /// edge, for every metric): each metric gets them at its first
+    /// customisation. For the native tools (`rt_open_static`), which customise
+    /// only the metrics they use: France's four metrics took gigabytes before
+    /// any was used. The browser's runtime keeps [`Router::new`], so that only
+    /// `rt_open` grows its memory.
+    pub fn new_lazy(pack: Pack<'a>) -> Self {
+        let tree = SnapTree::new(&pack);
+        let metrics = (0..pack.metric_count()).map(|_| Metric::empty()).collect();
+        let query = pack.cchs.iter().map(Query::new).collect();
+        let max_points = pack.shape_first.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
+        let poly_cap = pack.shape_xy.len() / 2 + 2 * max_points + 4;
+        Router {
+            customized: vec![false; pack.metric_count()],
+            weights: vec![Vec::new(); pack.metric_count()],
+            path: vec![0; pack.graph.edge_count() + 1],
+            polyline: vec![0.0; 2 * poly_cap],
+            tree,
+            metrics,
+            query,
+            pack,
+            endpoints: [None, None],
+        }
+    }
+
+    /// Allocates metric `k`'s arrays if [`Router::new_lazy`] left them out.
+    fn allocate(&mut self, k: usize) {
+        if !self.metrics[k].allocated() {
+            self.metrics[k] = Metric::new(self.pack.cch(k));
+        }
+        if self.weights[k].len() != self.pack.graph.edge_count() {
+            self.weights[k] = vec![INF; self.pack.graph.edge_count()];
+        }
+    }
+
     /// Capacity of the polyline buffer, in points.
     pub fn polyline_capacity(&self) -> usize {
         self.polyline.len() / 2
@@ -175,8 +211,9 @@ impl<'a> Router<'a> {
         if k >= self.metrics.len() {
             return Err(Error::Invalid("metric index"));
         }
-        let w = self.pack.weights(k);
         self.customized[k] = false;
+        self.allocate(k);
+        let w = self.pack.weights(k);
         self.metrics[k].customize(self.pack.cch(k), w)?;
         self.weights[k].copy_from_slice(w);
         self.customized[k] = true;
@@ -192,6 +229,7 @@ impl<'a> Router<'a> {
             return Err(Error::Invalid("metric index"));
         }
         self.customized[k] = false;
+        self.allocate(k);
         self.metrics[k].customize(self.pack.cch(k), weights)?;
         let cch = self.pack.cch(k);
         for (a, (d, &w)) in self.weights[k].iter_mut().zip(weights).enumerate() {

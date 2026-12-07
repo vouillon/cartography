@@ -55,11 +55,33 @@ time to issue a frame (last 60 frames), and the load timings.
 `osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256] [--no-labels] [--label-kb 32]`
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
-tables `render/tier<k>` to the database. Format version 4 (coded triangles only, the
-labels of M9, and from its second round one-way buckets, an arrows pass and fade
-zooms): maps built before (version 3: no arrows nor fades; version 2: no labels;
-version 1: explicit indices, stencil rings or coded triangles) are refused with a
-message saying to rebuild them.
+tables `render/tier<k>` to the database. Format version 5 (M10: version 4, with
+coded triangles only, the labels of M9, and from its second round one-way buckets, an
+arrows pass and fade zooms, plus the pages below): maps built before are refused with
+a message saying to rebuild them (version 4: or to convert them, `osmq map-index`;
+version 3: no arrows nor fades; version 2: no labels; version 1: explicit indices,
+stencil rings or coded triangles).
+
+**Pages** (format 5, M10): the chunk records of a tier (or label tier) of more than
+256 chunks are not in the manifest but in pages of an index file, `NAME.mapidx` next
+to it, one page per node of level 2 of the tier's tree (256 chunks at fanout 16): the
+page's chunk records and hashes and the tree levels below it. The manifest keeps the
+tree from the page level up, each page's byte range and BLAKE2b-128, and the records of
+the small tiers. France's manifest went from 7.13 MB (86,656 chunk records, fetched
+whole before the first frame) to 54.7 kB plus 341 pages of about 21 kB; Luxembourg's
+from 81 kB to 42 kB plus 2 pages; a map without a large tier has no index file. The
+client (`map_pages.mli`) fetches the pages the view needs by range (consecutive ones
+coalesced), before the chunks they name; until they are in, that tier counts as
+incomplete there and tier 0 (always in the manifest) is drawn under it. With the
+offline store, a page is a content unit like a chunk (key `m` + its hash, checked by
+the worker, kept for offline reloads, part of a downloaded region).
+
+`osmq map-index NAME.map --out DIR [--name NAME] [--page-chunks 256]` converts a
+version 4 manifest (or re-pages a version 5 one) without touching the data file, which
+must sit next to the written manifest. `osmq map-sizes NAME.map [--every K] [--limit
+N]` breaks a map's bytes down per tier, category and class (points, triangles, feature
+arrays, overheads, duplicated, closing and break points, and the bytes of the points as
+quantised deltas): see `bench/m10-france.md`, "Map size".
 
 **Lines joined end to end** (`osm/render/line_merge.mli`), before the tiers: lines,
 paths, railways, waterways and coastlines split into several ways become one polyline
@@ -460,6 +482,24 @@ with the extension `.routing`, when it exists; `routing=0` gives the plain viewe
 `wasm=` (default `data/routing.wasm`), `profile=car|bicycle|foot`,
 `route=lon,lat;lon,lat` (sets both points at load).
 
+**Cell packs** (`routing=data/NAME.rcells`; M8, format 5 since M10; `cch cells
+PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
+`osm/render/format/route_pack.mli`). The topology of each profile group is cut into
+cells, with the skeleton T above them. The page fetches by range what a route needs:
+
+- the group's T (with its geometry chunks) at the first point placed; with
+  `routeprefetch=1` at load instead, which is what the tests use to measure the start
+  apart;
+- the cells around the snapped points (strict mode), or the hybrid defaults of the
+  metric (`routemode=hybrid`);
+- the cells that unpacking reaches.
+
+A geometry chunk shared by two groups is stored once, next to the first part that needs
+it. A later group reads it from there, but gets its own copy of the chunks of its T (so
+that T stays one range) and of chunks under 16 kB. France at 1 MB cells: `.rchunks`
+3.52 GB, `.rcells` 3.17 MB. A short car route fetches about 20 MB, Lille–Marseille
+63 MB (`bench/m10-france.md`, "Country-scale web loading").
+
 Controls: a click sets the origin, the next the destination, later ones move the
 destination; drag a marker to move it, the route follows at every pointer move; the
 selector (top right) changes the profile (the points are snapped again for it), `clear`
@@ -549,7 +589,14 @@ network first (`cache: no-store`); their identity is the BLAKE2b-128 of their by
 identity replaces the stored copy (one atomic write) and the previous version's files
 no longer named by any manifest or region are removed. With the network down (or an HTTP
 error) the stored copy is used. A manifest and its chunks always come from the same
-version: the page uses the manifest it holds for the whole session.
+version: the page uses the manifest it holds for the whole session. A map manifest with
+pages (format 5) names its pages at once and its chunks as its pages load: the keys
+are added to its dataset as they become known, over visits (same identity); when the
+identity changes they are replaced, so the unchanged chunks of the new map that sit on
+pages not loaded yet are removed too and fetched again when needed. A page read once
+per visit can be older in the least-recently-used order than the chunks it names, so
+under a cap it may be evicted first (it is then fetched again; within a downloaded
+region it is pinned).
 
 **Architecture: a dedicated worker, one OPFS file per chunk.** Measured in headless
 Chrome (200 files of 128 KiB, main-thread time from CDP `Performance.getMetrics`):
@@ -600,7 +647,8 @@ matches the cached page whatever its query); never the data files nor range requ
 
 **Region download** (panel bottom left): `offline: this view…` shows what a download
 of the view would fetch and how much is not stored yet; `download` fetches every
-tier's geometry and label chunks meeting the view and, per profile group, the skeleton
+tier's index pages (format 5: loaded first, they name the chunks), geometry and label
+chunks meeting the view and, per profile group, the skeleton
 T, the cells meeting the view grown by 500 m plus a quarter of its diagonal (what strict
 mode fetches around endpoints in it) with their geometry, and the hybrid defaults of
 every metric, with progress; then records the region in one atomic write of the index
@@ -645,10 +693,22 @@ profiles (which now hold the store and the service worker's cache) go to
 `OSM_NG_CHROME_DIR`, by default `_build-chrome/` at the root (ignored by git), never
 `/tmp` (`web/test/cdp.mjs`); `offline.sh` keeps its own under its `WORK`.
 
-The data of `offline.sh` (not in `web/data`): `OFFLINE_DATA/maps/{luxembourg,idf/paris}`
-(`osmq render-chunks DB --out DIR --name NAME`), `OFFLINE_DATA/regen/v{1,2}/regen.*`
-(Monaco rendered twice, `--chunk-kb 128` and `48`, and `cch cells monaco.routing
-OUT --max-bytes 65536 --cells 0` and `32768`), `PACKS/NAME.{rcells,rchunks,routing}`.
+The data of `offline.sh` (not in `web/data`):
+- `OFFLINE_DATA/maps/{luxembourg,idf/paris}` (`osmq render-chunks DB --out DIR --name
+  NAME`; a map of format 4 is converted by `osmq map-index NAME.map --out DIR`, the
+  chunks file kept);
+- `OFFLINE_DATA/regen/v{1,2}/regen.*`: Monaco rendered twice, `--chunk-kb 16` and `8`,
+  each manifest cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that
+  the store's handling of pages is exercised, and `cch cells monaco.routing OUT
+  --max-bytes 65536 --cells 0` and `32768`;
+- `PACKS/NAME.{rcells,rchunks,routing}` (cell packs of format 5: `cch cells`).
+
+`route.sh` and `offline.sh` compare the browser's routes with `cch route` through
+`web/test/native_relay.sh`, a small shell loop that the script starts next to the
+browser. It answers the requests that `web/test/native.mjs` (`cchRoute`) writes as
+files, so the node driver never starts the native router itself: the browser stays
+node's only heavy child, and `cch` runs under the shell's limits. Both honour
+`CARGO_TARGET_DIR` to find `cch`.
 
 ## Tests
 

@@ -654,9 +654,10 @@ fn incremental_skeleton_equals_full() {
     }
 }
 
-/// The geometry copies: one per group needing a chunk, the same bytes, next
-/// to the part needing it; a part and its geometry are one byte range, and
-/// a format 3 manifest is refused.
+/// The geometry chunks: one per set of parts needing it, stored once (the
+/// same chunk for every group), next to the first part needing it; a part
+/// and the geometry it stores are one byte range; formats 3 and 4 are
+/// refused.
 #[test]
 fn layout_and_version() {
     use cch_build::cch::cells::{GROUP_CELLS, Manifest};
@@ -670,24 +671,47 @@ fn layout_and_version() {
             let (b, e) = mf.range(c);
             &cp.chunks[b as usize..e as usize]
         };
+        // Format 5: each geometry chunk stored once, the same chunk for every
+        // group needing it, but the copies (the same bytes) of a later
+        // group's T and of small chunks.
         for q in 0..mf.geom_edges.len() {
             let copies: Vec<usize> = (0..mf.groups()).filter_map(|g| mf.geom_chunk_of(q, g)).collect();
             assert!(!copies.is_empty());
             assert!(copies.iter().all(|&c| bytes(c) == bytes(copies[0])), "copies differ");
+            for g in 0..mf.groups() {
+                if let Some(c) = mf.geom_chunk_of(q, g) {
+                    let p = mf.geom_part[q * mf.groups() + g] as usize;
+                    let small = bytes(c).len() < cch_build::cells::SHARE_MIN;
+                    assert!(c == copies[0] || p == mf.t_part(g) || small, "geometry chunk {q} copied for a cell");
+                }
+            }
         }
+        let mut stored = vec![false; mf.geom_edges.len()];
         for g in 0..mf.groups() {
             let t = mf.t_part(g);
             for p in t..=t + mf.group_info(g, GROUP_CELLS) as usize {
-                // Its geometry copies, then itself: consecutive chunks.
-                let mut cs: Vec<usize> = mf.geoms_of(p).iter().map(|&q| mf.geom_chunk_of(q as usize, g).unwrap()).collect();
+                // Its geometry chunks not stored by an earlier part, then
+                // itself: consecutive chunks.
+                let mut cs: Vec<usize> = Vec::new();
+                for &q in mf.geoms_of(p) {
+                    let c = mf.geom_chunk_of(q as usize, g).unwrap();
+                    if !stored[q as usize] || p == t || bytes(c).len() < cch_build::cells::SHARE_MIN {
+                        stored[q as usize] = true;
+                        cs.push(mf.geom_chunk_of(q as usize, g).unwrap());
+                    } else {
+                        assert!(mf.geom_chunk_of(q as usize, g).unwrap() < mf.part_chunk[p] as usize, "part {p}: shared geometry after it");
+                    }
+                }
                 cs.push(mf.part_chunk[p] as usize);
                 assert!(cs.windows(2).all(|w| w[1] == w[0] + 1), "part {p}: not contiguous: {cs:?}");
             }
         }
-        // Version 3: refused.
-        let mut old = cp.manifest.clone();
-        old[8..12].copy_from_slice(&3u32.to_le_bytes());
-        assert!(matches!(Manifest::from_bytes(&old), Err(cch_build::cch::Error::BadVersion(3))));
+        // Versions 3 and 4: refused.
+        for v in [3u32, 4] {
+            let mut old = cp.manifest.clone();
+            old[8..12].copy_from_slice(&v.to_le_bytes());
+            assert!(matches!(Manifest::from_bytes(&old), Err(cch_build::cch::Error::BadVersion(x)) if x == v));
+        }
     }
 }
 

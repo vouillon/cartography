@@ -10,7 +10,7 @@ let set_hook name v = Js.Unsafe.set (hook ()) (Js.string name) v
 let mb x = x /. 1048576.
 
 let error_text e : string =
-  Js.to_string (Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] : Js.js_string Js.t)
+  Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
 (* ---- The store and the manifests ---- *)
 
@@ -48,11 +48,17 @@ let identity url = match Hashtbl.find_opt manifests url with Some m -> m.identit
 
 let warn_dropped what n = if n > 0 then Console.console##log (Js.string (Printf.sprintf "store: %s changed, %d old files removed" what n))
 
-let register_map ~url (m : Map_manifest.t) =
+(* The keys of a map: its pages and the chunks the manifest has (placeholders, of the
+   pages not loaded, have no hash); the chunks of each page as it loads, added (M10). *)
+let register_map ~url pages =
+  let m = Map_pages.manifest pages in
   match !store with
   | Some s when identity url <> "" ->
-      let keys = Array.to_list (Array.map (fun (c : Map_manifest.chunk) -> Store.map_key c.hash) m.chunks) in
-      ignore (Store.dataset s ~url ~identity:(identity url) keys |> Promise.map (warn_dropped url))
+      let id = identity url in
+      let chunks = List.filter_map (fun (c : Map_manifest.chunk) -> if c.hash = "" then None else Some (Store.map_key c.hash)) (Array.to_list m.chunks) in
+      let page_keys = List.init (Array.length m.paging.pages) (Map_pages.key m) in
+      ignore (Store.dataset s ~url ~identity:id (page_keys @ chunks) |> Promise.map (warn_dropped url));
+      Map_pages.on_load pages (fun ps -> ignore (Store.dataset s ~url ~identity:id (List.concat_map (Map_pages.chunk_keys m) ps)))
   | _ -> ()
 
 let register_routing ~url r =
@@ -147,7 +153,7 @@ let shell_urls () =
   let f =
     Js.Unsafe.pure_js_expr
       {|(function () {
-          var data = /\.(map|chunks|rcells|rchunks|routing|pack)(\?|$)/;
+          var data = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack)(\?|$)/;
           var urls = [location.href, new URL('index.html', location.href).href,
                       new URL('store_worker.js', location.href).href, new URL('store_hash.js', location.href).href];
           performance.getEntriesByType('resource').forEach(function (e) {
@@ -191,6 +197,7 @@ let register_shell param =
 type item = { key : string; offset : float; length : int }
 
 type plan = {
+  page_items : item list;  (** Pages of the index file (M10). *)
   map_items : item list;
   routing_items : item list;
   box : float array;  (** lon0, lat0, lon1, lat1 *)
@@ -203,9 +210,25 @@ let view_box (cam : Camera.t) =
   let hw = cam.width /. 2. /. s and hh = cam.height /. 2. /. s in
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
-let plan store (cam : Camera.t) (m : Map_manifest.t) (routing : Routing.t option) =
+(* The pages of the box, of every tier (geometry and labels). *)
+let pages_of (m : Map_manifest.t) box =
+  List.concat
+    (List.init (Array.length m.tiers) (fun k ->
+         Map_manifest.pages_in m ~labels:false ~tier:k box @ Map_manifest.pages_in m ~labels:true ~tier:k box))
+  |> List.sort_uniq compare
+
+(* The pages of the view first (they name its chunks), then the plan. *)
+let rec plan store (cam : Camera.t) pages (routing : Routing.t option) =
   let x0, y0, x1, y1 = view_box cam in
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
+  let m = Map_pages.manifest pages in
+  let ps = pages_of m box in
+  Map_pages.load pages ps |> Promise.map (fun () -> plan_loaded store m ps (x0, y0, x1, y1) box routing)
+
+and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
+  let page_items =
+    List.map (fun p -> let pg = m.paging.pages.(p) in { key = Map_pages.key m p; offset = pg.offset; length = pg.length }) ps
+  in
   let map_chunks =
     List.concat
       (List.init (Array.length m.tiers) (fun k -> Map_manifest.search m ~tier:k box @ Map_manifest.search_labels m ~tier:k box))
@@ -237,11 +260,12 @@ let plan store (cam : Camera.t) (m : Map_manifest.t) (routing : Routing.t option
                 { key = c.keys.(ch); offset = off; length = len }))
     | None -> []
   in
-  let all = map_items @ routing_items in
+  let all = page_items @ map_items @ routing_items in
   let sum l = List.fold_left (fun a it -> a +. float it.length) 0. l in
   let f = m.frame in
   let lon x = Mercator.lon_of_x (x +. f.origin_x) and lat y = Mercator.lat_of_y (y +. f.origin_y) in
   {
+    page_items;
     map_items;
     routing_items;
     box = [| lon x0; Float.min (lat y0) (lat y1); lon x1; Float.max (lat y0) (lat y1) |];
@@ -267,13 +291,15 @@ let requests store ~url ~gap items =
     (List.filter_map (fun it -> if Store.has store it.key then None else Some (it.offset, it.length, it)) items)
   |> List.map (fun (r : item Chunk_policy.range) -> (url, r))
 
-let download store p ~name ~map_url ~data_url ~routing ~progress =
+let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   let t0 = now () in
   let tag = Printf.sprintf "download-%s-%.0f" name t0 in
-  let keys = List.map (fun it -> it.key) (p.map_items @ p.routing_items) in
+  let keys = List.map (fun it -> it.key) (p.page_items @ p.map_items @ p.routing_items) in
   let done_bytes = ref 0. and fetched = ref 0. in
   let jobs =
-    requests store ~url:data_url ~gap:(32 * 1024) p.map_items
+    (* The pages were loaded for the plan, through the store: normally there already. *)
+    requests store ~url:index_url ~gap:4096 p.page_items
+    @ requests store ~url:data_url ~gap:(32 * 1024) p.map_items
     @ (match Option.bind routing Routing.cells with
       | Some c -> requests store ~url:c.chunks_url ~gap:16384 p.routing_items
       | None -> [])
@@ -300,10 +326,12 @@ let download store p ~name ~map_url ~data_url ~routing ~progress =
     | Error e -> Store.unpin store ~tag |> Promise.map (fun () -> Error e))
   |> Promise.catch (fun e -> Store.unpin store ~tag |> Promise.map (fun () -> Error (error_text e)))
 
-let install_regions ~cam ~map_url ~data_url m ~routing =
+let install_regions ~cam ~map_url ~data_url pages ~routing =
   match !store with
   | None -> ()
   | Some store ->
+      let m = Map_pages.manifest pages in
+      let index_url = Filename.concat (Filename.dirname map_url) m.paging.index in
       let document = Dom_html.document in
       let panel = Dom_html.createDiv document in
       panel##.id := Js.string "offline";
@@ -336,14 +364,21 @@ let install_regions ~cam ~map_url ~data_url m ~routing =
              Js._false)
       in
       on size (fun () ->
-          let p = plan store cam m (routing ()) in
-          current := Some p;
-          set_text
-            (Printf.sprintf "%d map + %d routing chunks: %.1f MB to download (%.1f MB in all)" (List.length p.map_items)
-               (List.length p.routing_items) (mb p.missing) (mb p.bytes));
           show size false;
-          show go true;
-          show cancel true);
+          set_text "looking up the view's chunks…";
+          ignore
+            (plan store cam pages (routing ())
+            |> Promise.map (fun p ->
+                current := Some p;
+                set_text
+                  (Printf.sprintf "%d map + %d routing chunks: %.1f MB to download (%.1f MB in all)" (List.length p.map_items)
+                     (List.length p.routing_items) (mb p.missing) (mb p.bytes));
+                show go true;
+                show cancel true)
+            |> Promise.catch (fun e ->
+                set_text ("cannot look up the view's chunks: " ^ error_text e);
+                reset ();
+                Promise.resolve ())));
       on cancel (fun () ->
           set_text "";
           reset ());
@@ -355,7 +390,7 @@ let install_regions ~cam ~map_url ~data_url m ~routing =
               show cancel false;
               let name = Printf.sprintf "%.4f,%.4f,%.4f,%.4f" p.box.(0) p.box.(1) p.box.(2) p.box.(3) in
               ignore
-                (download store p ~name ~map_url ~data_url ~routing:(routing ())
+                (download store p ~name ~map_url ~data_url ~index_url ~routing:(routing ())
                    ~progress:(fun d -> set_text (Printf.sprintf "downloading: %.1f / %.1f MB" (mb d) (mb p.missing)))
                 |> Promise.map (fun r ->
                     (match r with
@@ -371,22 +406,27 @@ let install_regions ~cam ~map_url ~data_url m ~routing =
       set_hook "regionPlan"
         (inj
            (Js.wrap_callback (fun () ->
-                let p = plan store cam m (routing ()) in
-                inj
-                  (Js.Unsafe.obj
-                     [|
-                       ("keys", inj (List.length p.map_items + List.length p.routing_items));
-                       ("mapChunks", inj (List.length p.map_items)); ("routingChunks", inj (List.length p.routing_items));
-                       ("bytes", num p.bytes); ("missingBytes", num p.missing);
-                       ("box", inj (Js.array (Array.map Js.number_of_float p.box)));
-                     |]))));
+                Promise.to_any
+                  (plan store cam pages (routing ())
+                  |> Promise.map (fun p ->
+                      inj
+                        (Js.Unsafe.obj
+                           [|
+                             ("keys", inj (List.length p.page_items + List.length p.map_items + List.length p.routing_items));
+                             ("pages", inj (List.length p.page_items));
+                             ("mapChunks", inj (List.length p.map_items)); ("routingChunks", inj (List.length p.routing_items));
+                             ("bytes", num p.bytes); ("missingBytes", num p.missing);
+                             ("box", inj (Js.array (Array.map Js.number_of_float p.box)));
+                           |]))))));
       set_hook "downloadRegion"
         (inj
            (Js.wrap_callback (fun name ->
-                let p = plan store cam m (routing ()) in
                 Promise.to_any
-                  (download store p ~name:(Js.to_string name) ~map_url ~data_url ~routing:(routing ()) ~progress:ignore
-                  |> Promise.map (fun r ->
+                  (plan store cam pages (routing ())
+                  |> Promise.then_ (fun p ->
+                      download store p ~name:(Js.to_string name) ~map_url ~data_url ~index_url ~routing:(routing ()) ~progress:ignore
+                      |> Promise.map (fun r -> (p, r)))
+                  |> Promise.map (fun (p, r) ->
                       inj
                         (Js.Unsafe.obj
                            (match r with

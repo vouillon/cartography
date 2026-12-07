@@ -93,9 +93,12 @@ val fetch_manifest : t option -> string -> manifest Promise.t
     available. Without a store: the network only. *)
 
 val dataset : t -> url:string -> identity:string -> string list -> int Promise.t
-(** The keys the manifest at [url] (of this identity) names. When that identity differs
-    from the previous one, the previous version's keys that no other dataset nor region
-    names are removed: the number removed. *)
+(** Keys the manifest at [url] (of this identity) names. With the identity already
+    recorded, they are added to its keys (a map manifest with pages names its chunks'
+    keys as its pages load, M10). When the identity differs from the previous one, they
+    replace them, and the previous version's keys that no other dataset nor region names
+    are removed: the number removed. (Chunks of a changed map that are unchanged but on
+    pages not loaded yet are then removed, and fetched again when needed.) *)
 
 (** {1 Regions} *)
 

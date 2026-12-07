@@ -68,6 +68,9 @@ let chunk_lines app =
           (if s.uploads = 0 then 0. else s.upload_ms /. float s.uploads)
           s.upload_max_ms;
       ]
+      @ (if s.pages = 0 then []
+         else
+           [ Printf.sprintf "index pages: %d of %d loaded · %.2f MB in %d requests" s.pages_loaded s.pages (mb s.page_bytes) s.page_requests ])
       @ Offline.hud_line s (* M8: the offline store *)
       @
       match app.labels with
@@ -416,6 +419,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                       ("complete", f (Js.bool c.complete));
                       ("fallback", f c.fallback);
                       ("drawnChunks", f c.drawn_chunks);
+                      ("pages", f c.pages);
+                      ("pagesLoaded", f c.pages_loaded);
+                      ("pageRequests", f c.page_requests);
+                      ("pageBytes", f (Js.float c.page_bytes));
                     ]);
               o)));
   set "pixelStats" (f (Js.wrap_callback (fun () -> pixel_stats app)));
@@ -640,7 +647,8 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
           | Some p -> Option.value (Array.find_index (( = ) p) h.h_profiles) ~default:0
           | None -> 0
         in
-        let ru = Route_ui.create overlays r ~profile in
+        (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
+        let ru = Route_ui.create ~prefetch:(param "routeprefetch" = Some "1") overlays r ~profile in
         app.route <- Some ru;
         install_panel app ru;
         Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "routingInfo")
@@ -739,7 +747,9 @@ let start_map hud url buf ~fetch_ms ~routing =
   let app = ref None in
   let on_change () = Option.iter request !app in
   let limit = Option.bind (param "cache") float_of_string_opt |> Option.map (fun mb -> int_of_float (mb *. 1048576.)) in
-  let loader = Chunk_loader.create ?store:!Offline.store ?limit renderer m ~data_url ~on_change in
+  (* M10: the index file's pages, next to the manifest. *)
+  let pages = Map_pages.create ?store:!Offline.store m ~url:(Filename.concat (Filename.dirname url) m.paging.index) in
+  let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit renderer m ~data_url ~on_change in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   if param "layering" = Some "0" then Chunk_renderer.set_layering renderer false;
   (* labels=0: none (M9). *)
@@ -762,8 +772,8 @@ let start_map hud url buf ~fetch_ms ~routing =
   in
   app := Some a;
   (* M8: the manifest's chunks for the offline store, the region download panel. *)
-  Offline.register_map ~url m;
-  Offline.install_regions ~cam:a.cam ~map_url:url ~data_url m ~routing:(fun () -> Option.map Route_ui.routing a.route)
+  Offline.register_map ~url pages;
+  Offline.install_regions ~cam:a.cam ~map_url:url ~data_url pages ~routing:(fun () -> Option.map Route_ui.routing a.route)
 
 let fetch_buffer url =
   Fetch.fetch (Js.string url)
@@ -842,6 +852,6 @@ let () =
                (if chunked then start_map else start_pack) hud url buf ~fetch_ms ~routing
            | _ -> assert false))
     |> Promise.catch (fun e ->
-        let text : Js.js_string Js.t = Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "String") [| Promise.error_to_any e |] in
+        let text = Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |] in
         fail hud (Printf.sprintf "loading %s: %s" url (Js.to_string text));
         Promise.resolve ()))
