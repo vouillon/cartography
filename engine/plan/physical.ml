@@ -231,16 +231,21 @@ let distinct input =
       inputs = [ input ];
     }
 
+let is_order_independent (Rexpr.Any_win w) =
+  match w with Rexpr.Has_peers -> true | _ -> false
+
 (* The input is sorted by the partition keys (in an order it may already
-   have), then the order keys. That order must be total, so that the result
+   have), then the order keys. That order must be total unless every window
+   function is order-independent (e.g. [Win.has_peers]), so that the result
    never depends on the order rows happened to arrive in. *)
 let window ~within ~order_by funcs schema input =
   let w_ids = dedupe (ids_of input.schema within) in
   let w_order = order_for input.props w_ids in
   let o_ids = List.filter (fun i -> not (List.mem i w_ids)) (dedupe (ids_of input.schema order_by)) in
+  let order_independent = o_ids = [] && Array.for_all is_order_independent funcs in
   let required = w_order @ o_ids in
   let input = ensure_sorted input required in
-  if not (rows_distinct_on input.props required) then
+  if (not order_independent) && not (rows_distinct_on input.props required) then
     Error.fail
       "Q.window: the order within partitions is not total: the rows are not known to be \
        unique on (%s). Add order keys that make it so (e.g. a unique id). Known unique \

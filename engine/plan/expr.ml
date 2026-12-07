@@ -83,6 +83,7 @@ and _ win =
   | Index : int win
   | Is_first : bool win
   | Is_last : bool win
+  | Has_peers : bool win
   | Running_sum : { exclusive : bool; x : int t } -> int win
   | Running_count : { exclusive : bool; cond : bool t } -> int win
   | Lag : 'a t -> 'a win
@@ -133,6 +134,7 @@ let rec static_type : type a. a t -> a Type.t option = function
       | Running_count _ -> Some Type.Int
       | Is_first -> Some Type.Bool
       | Is_last -> Some Type.Bool
+      | Has_peers -> Some Type.Bool
       | Lag e | Lead e -> static_type e)
 
 let rec strip : type a. a t -> any = function As (_, e) -> strip e | e -> Any e
@@ -185,6 +187,7 @@ and win_describe : type a. a win -> string = function
   | Index -> "Win.index"
   | Is_first -> "Win.is_first"
   | Is_last -> "Win.is_last"
+  | Has_peers -> "Win.has_peers"
   | Running_sum { x; _ } -> Printf.sprintf "Win.running_sum(%s)" (describe x)
   | Running_count { cond; _ } -> Printf.sprintf "Win.running_count(%s)" (describe cond)
   | Lag e -> Printf.sprintf "Win.lag(%s)" (describe e)
@@ -234,6 +237,7 @@ let default_name : type a. a t -> string option = function
   | Win Index -> Some "index"
   | Win Is_first -> Some "is_first"
   | Win Is_last -> Some "is_last"
+  | Win Has_peers -> Some "has_peers"
   | _ -> None
 
 let agg_prefixed_name : type a. a t -> string option = function

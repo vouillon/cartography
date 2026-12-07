@@ -51,12 +51,21 @@ let way_speeds =
           Record.set_opt out bwd_col s.backward)
         Way_speeds.cols)
 
-(* Whether a node blocks a profile, from the node's tags. *)
-let node_blocks (p : Profile.t) =
-  Agg.udf (p.name ^ "_blocked") Type.bool [ Node_tags.key; Node_tags.value ] (fun g out ->
-      Builder.add out (p.blocks (tags g Node_tags.key Node_tags.value)))
+module Node_blocks = struct
+  let def = Table.define "node_blocks"
 
-let each_profile f = Exprs.of_list (List.concat_map f Profile.all)
+  let cols =
+    List.map (fun (p : Profile.t) -> (p, Table.bool def (p.name ^ "_blocked"))) Profile.all
+end
+
+(* Whether a node blocks each profile, computed together once per barrier node. *)
+let node_blocks_all =
+  Agg.udf_record "node_blocks" Node_blocks.def [ Node_tags.key; Node_tags.value ] (fun g out ->
+      let ts = tags g Node_tags.key Node_tags.value in
+      List.iter
+        (fun ((p : Profile.t), col) -> Record.set out col (p.blocks ts))
+        Node_blocks.cols)
+
 let both_directions f = [ f Profile.Forward; f Profile.Backward ]
 
 (* ---- Routable ways ---- *)
@@ -90,25 +99,26 @@ let barriers base =
        (Q.scan base.node_tags
        |> Q.filter E.(Node_tags.key = string "barrier")
        |> Q.alias "barrier")
-  |> Q.group_by [ Node_tags.node ] (each_profile (fun p -> [ E.Any (node_blocks p) ]))
+  |> Q.group_by [ Node_tags.node ] [ node_blocks_all ]
 
 let points base ~ways =
-  let route_rows =
-    Q.scan base.way_nodes |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
-  in
-  let uses = route_rows |> Q.group_by [ Way_nodes.node ] [ Agg.count |> as_ "uses" ] in
   let blocked (p : Profile.t) =
     let name = p.name ^ "_blocked" in
     E.(coalesce (col name) (bool false)) |> as_ name
   in
-  route_rows
-  (* Everything known about each node: coordinates (null when the node is missing
-     from the extract), number of uses by routable ways, barrier. *)
+  Q.scan base.way_nodes
+  |> Q.semi_join ~on:[ (Way_nodes.way, Ways.way) ] (Q.scan ways)
+  (* Sort once by node: mark junctions (has_peers <=> uses >= 2), then stream merge-join
+     nodes in node order and sort only the 6 core columns back to (way, seq). *)
+  |> Q.window ~within:[ Way_nodes.node ] ~order_by:[] [ Win.has_peers ]
   |> Q.left_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
-  |> Q.left_join ~on:[ (Way_nodes.node, Way_nodes.node) ] (uses |> Q.alias "rc")
+  |> Q.select [ Way_nodes.way; Way_nodes.seq; Way_nodes.node; Nodes.lon; Nodes.lat; col "has_peers" ]
+  |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
+  (* Barriers is small (~0.1% of nodes): an in-memory lookup join here preserves (way, seq)
+     order while keeping barrier/profile flags out of the (way, seq) external sort. *)
   |> Q.left_join ~on:[ (Way_nodes.node, Node_tags.node) ] (barriers base)
-  |> Q.with_column "located" E.(not (is_null Nodes.id))
-  |> Q.with_column "barrier" E.(not (is_null Node_tags.node))
+  |> Q.with_column "located" E.(not (is_null Nodes.lon))
+  |> Q.with_column "cut_node" E.(col "has_peers" || not (is_null Node_tags.node))
   (* Neighbours along the way. *)
   |> Q.window ~within:[ Way_nodes.way ] ~order_by:[ Way_nodes.seq ]
        [
@@ -126,8 +136,7 @@ let points base ~ways =
   |> Q.with_column "is_vertex"
        E.(
          col "located"
-         && (col "uses" >= int 2
-            || col "barrier"
+         && (col "cut_node"
             || col "is_first"
             || col "is_last"
             || not (col "prev_located")

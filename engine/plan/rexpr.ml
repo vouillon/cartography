@@ -149,6 +149,7 @@ type _ win =
   | Index : int win
   | Is_first : bool win
   | Is_last : bool win
+  | Has_peers : bool win
   | Running_sum : { exclusive : bool; x : int t } -> int win
   | Running_count : { exclusive : bool; cond : bool t } -> int win
   | Lag : 'a t -> 'a win
@@ -162,6 +163,7 @@ let win_ty : type a. a win -> a Type.t = function
   | Running_count _ -> Type.Int
   | Is_first -> Type.Bool
   | Is_last -> Type.Bool
+  | Has_peers -> Type.Bool
   | Lag e | Lead e -> ty e
 
 let win_to_string (type a) name (w : a win) =
@@ -170,6 +172,7 @@ let win_to_string (type a) name (w : a win) =
   | Index -> "index"
   | Is_first -> "is_first"
   | Is_last -> "is_last"
+  | Has_peers -> "has_peers"
   | Running_sum { exclusive; x } ->
       Printf.sprintf "running_sum(%s%s)" (to_string name x) (excl exclusive)
   | Running_count { exclusive; cond } ->
@@ -263,7 +266,7 @@ let map_agg_inputs (type a) f (a : a agg) : a agg =
 
 let win_inputs (type a) (w : a win) =
   match w with
-  | Index | Is_first | Is_last -> []
+  | Index | Is_first | Is_last | Has_peers -> []
   | Running_sum { x; _ } -> inputs x
   | Running_count { cond; _ } -> inputs cond
   | Lag e | Lead e -> inputs e
@@ -273,6 +276,7 @@ let map_win_inputs (type a) f (w : a win) : a win =
   | Index -> Index
   | Is_first -> Is_first
   | Is_last -> Is_last
+  | Has_peers -> Has_peers
   | Running_sum r -> Running_sum { r with x = map_inputs f r.x }
   | Running_count r -> Running_count { r with cond = map_inputs f r.cond }
   | Lag e -> Lag (map_inputs f e)

@@ -219,6 +219,7 @@ module Win = struct
   let index = Win Index
   let is_first = Win Is_first
   let is_last = Win Is_last
+  let has_peers = Win Has_peers
   let running_sum ?(exclusive = false) x = Win (Running_sum { exclusive; x })
   let running_count ?(exclusive = false) cond = Win (Running_count { exclusive; cond })
   let lag x = Win (Lag x)

@@ -189,6 +189,7 @@ let rec win : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_win =
       | Expr.Index -> Any_win Index
       | Expr.Is_first -> Any_win Is_first
       | Expr.Is_last -> Any_win Is_last
+      | Expr.Has_peers -> Any_win Has_peers
       | Expr.Running_sum { exclusive; x } ->
           Any_win (Running_sum { exclusive; x = check ~context s Type.Int x })
       | Expr.Running_count { exclusive; cond } ->

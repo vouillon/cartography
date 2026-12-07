@@ -106,6 +106,7 @@ and _ win =
   | Index : int win
   | Is_first : bool win
   | Is_last : bool win
+  | Has_peers : bool win
   | Running_sum : { exclusive : bool; x : int t } -> int win
   | Running_count : { exclusive : bool; cond : bool t } -> int win
   | Lag : 'a t -> 'a win

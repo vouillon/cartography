@@ -488,6 +488,10 @@ module Win : sig
 
   val is_last : bool E.t
 
+  val has_peers : bool E.t
+  (** True when the row's partition has two or more rows. Order-independent: a window
+      using only {!has_peers} needs no [~order_by]. *)
+
   val running_sum : ?exclusive:bool -> int E.t -> int E.t
   (** Sum of the values from the start of the partition up to this row, included (or
       excluded with [~exclusive:true], so the first row gets 0). Nulls count as 0; the
