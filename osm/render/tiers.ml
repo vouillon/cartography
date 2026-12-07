@@ -293,7 +293,7 @@ let sources_with ~filter_tier ?lines ?tier (t : Build.tables) =
         let pred = match keep with Some f -> f | None -> fun c -> c >= 0 in
         let poly_tbl, poly_cls =
           Table.with_int8_column t.polygons ~name:"cls" cls_ba
-            ~decode:(fun b -> if b = 255 then -1 else b)
+            ~decode:(fun b -> if b = 255 then -1 else b land 0x7f)
             ~keep:pred ()
         in
         Q.scan poly_tbl
@@ -918,5 +918,4 @@ let build ?lines db tables ~index tier =
           (sources_with ~filter_tier:true ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
-  if tier.max_zoom = infinity then Build.clear_polygon_classes ();
   (Db.table db path ~def:Feature.def, finalize_stats stats)

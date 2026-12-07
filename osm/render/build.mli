@@ -40,8 +40,9 @@ val extent : tables -> (int * int * int * int) option
 
 val cached_polygon_classes : Table.t -> Engine_buffer.uint8s option
 (** Cached 1-byte-per-row classification of [polygons] populated by {!extent} (255 =
-    unclassified, otherwise [0 .. Style.count - 1]), avoiding redundant tag decoding and
-    classification across zoom tiers. *)
+    unclassified; otherwise bits 0..6 hold [0 .. Style.count - 1] and bit 7 [0x80]
+    marks named polygons with an area label), avoiding redundant tag decoding and
+    classification across zoom tiers and {!Labels.areas}. *)
 
 val clear_polygon_classes : unit -> unit
 (** Releases the cached polygon classification buffer. *)

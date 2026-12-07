@@ -71,7 +71,11 @@ module Cls_centre = struct
   let lat = Table.int def "lat"
 end
 
-(* Classify every polygon once (reading only tags and bounding box, never coordinates). *)
+(* Classify every polygon once (reading only tags and bounding box, never coordinates).
+   Bit 7 (0x80) of [cls] marks polygons whose style class has an area label and that carry
+   a [name] tag, allowing {!Labels.areas} to skip >99% of polygons before decoding geometry. *)
+let area_label_mask = Array.init Style.count (fun c -> Label_style.area_class c <> None)
+
 let polygon_classes_and_centres t =
   Q.scan t.polygons
   |> Q.flat_map_batch ~at_most_one:true "classify_extent" Cls_centre.def
@@ -81,11 +85,24 @@ let polygon_classes_and_centres t =
          let vc = Slice.String_list_codes.of_slice (Batch.column b P.tag_values) in
          let x0_c = Batch.column b P.min_lon and x1_c = Batch.column b P.max_lon in
          let y0_c = Batch.column b P.min_lat and y1_c = Batch.column b P.max_lat in
+         let k_name = Slice.String_list_codes.find_code kc "name" in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
          fun row out ->
            let c = classify row in
+           let flagged =
+             if c >= 0 && k_name >= 0 && Array.unsafe_get area_label_mask c then
+               let k0 = Slice.String_list_codes.row_start kc row
+               and k1 = Slice.String_list_codes.row_end kc row in
+               let rec has_name j =
+                 if j = k1 then false
+                 else if Slice.String_list_codes.code kc j = k_name then true
+                 else has_name (j + 1)
+               in
+               if has_name k0 then c lor 0x80 else c
+             else c
+           in
            Rows.add out (fun o ->
-               Record.set o Cls_centre.cls c;
+               Record.set o Cls_centre.cls flagged;
                if c >= 0 && Style.has_fill c && not (Slice.is_null x0_c row) then begin
                  Record.set o Cls_centre.lon ((Slice.get x0_c row + Slice.get x1_c row) / 2);
                  Record.set o Cls_centre.lat ((Slice.get y0_c row + Slice.get y1_c row) / 2)
@@ -97,7 +114,7 @@ let polygon_classes_and_centres t =
 let centres_from_cache t cls_ba =
   let tbl, _ =
     Table.with_int8_column t.polygons ~name:"style_class" cls_ba
-      ~decode:(fun b -> if b = 255 then -1 else b)
+      ~decode:(fun b -> if b = 255 then -1 else b land 0x7f)
       ~keep:(fun c -> c >= 0 && Style.has_fill c)
       ()
   in
@@ -209,7 +226,7 @@ let extent t =
   in
   let poly_len = Table.length t.polygons in
   let cls_ba =
-    if Style.count < 255 && poly_len > 0 && poly_len <= poly_cls_limit then
+    if Style.count < 127 && poly_len > 0 && poly_len <= poly_cls_limit then
       Some (Engine_buffer.create Engine_buffer.uint8 poly_len)
     else None
   in
@@ -234,7 +251,7 @@ let extent t =
            let kept = ref 0 in
            for i = 0 to len - 1 do
              let c = Slice.get cc i in
-             if c >= 0 && Style.has_fill c && not (Slice.is_null lc i) then incr kept
+             if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.is_null lc i) then incr kept
            done;
            let klen = !kept in
            if klen > 0 then begin
@@ -243,7 +260,7 @@ let extent t =
                let lh = !lon_hist and th = !lat_hist in
                for i = 0 to len - 1 do
                  let c = Slice.get cc i in
-                 if c >= 0 && Style.has_fill c && not (Slice.is_null lc i) then begin
+                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.is_null lc i) then begin
                    let bx = bucket_of (Slice.get lc i) and by = bucket_of (Slice.get tc i) in
                    Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
                    Array.unsafe_set th by (Array.unsafe_get th by + 1)
@@ -257,7 +274,7 @@ let extent t =
                let w = ref !n in
                for i = 0 to len - 1 do
                  let c = Slice.get cc i in
-                 if c >= 0 && Style.has_fill c && not (Slice.is_null lc i) then begin
+                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.is_null lc i) then begin
                    let pos = !w in
                    A.unsafe_set xs pos (Int32.of_int (Slice.get lc i));
                    A.unsafe_set ys pos (Int32.of_int (Slice.get tc i));
