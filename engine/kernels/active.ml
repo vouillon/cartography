@@ -159,3 +159,42 @@ let check_sorted_int32_int32 x0 x1 ~pos ~len ~strict =
   match !impl with
   | Ocaml -> Reference.check_sorted_int32_int32 x0 x1 ~pos ~len ~strict
   | Rust -> Rust.check_sorted_int32_int32 x0 x1 ~pos ~len ~strict
+
+let pbf_packed_count s ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.pbf_packed_count s ~pos ~len
+  | Rust -> Rust.pbf_packed_count s ~pos ~len
+
+let pbf_delta_zigzag s ~pos ~len dst ~dst_pos =
+  match !impl with
+  | Ocaml -> Reference.pbf_delta_zigzag s ~pos ~len dst ~dst_pos
+  | Rust -> Rust.pbf_delta_zigzag s ~pos ~len dst ~dst_pos
+
+let pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity =
+  match !impl with
+  | Ocaml -> Reference.pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity
+  | Rust -> Rust.pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity
+
+let pbf_string_ids s ~pos ~len dst ~dst_pos ~strings =
+  match !impl with
+  | Ocaml -> Reference.pbf_string_ids s ~pos ~len dst ~dst_pos ~strings
+  | Rust -> Rust.pbf_string_ids s ~pos ~len dst ~dst_pos ~strings
+
+let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos ~strings =
+  match !impl with
+  | Ocaml ->
+      Reference.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos
+        ~strings
+  | Rust ->
+      Rust.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos
+        ~strings
+
+let runs_of_int64 x ~pos ~len ~values ~lengths ~r =
+  match !impl with
+  | Ocaml -> Reference.runs_of_int64 x ~pos ~len ~values ~lengths ~r
+  | Rust -> Rust.runs_of_int64 x ~pos ~len ~values ~lengths ~r
+
+let runs_of_int32 x ~pos ~len ~values ~lengths ~r =
+  match !impl with
+  | Ocaml -> Reference.runs_of_int32 x ~pos ~len ~values ~lengths ~r
+  | Rust -> Rust.runs_of_int32 x ~pos ~len ~values ~lengths ~r

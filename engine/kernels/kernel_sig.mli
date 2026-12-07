@@ -166,4 +166,53 @@ module type S = sig
 
   val check_sorted_int32_int32 :
     Engine_buffer.int32s -> Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
+
+  val pbf_packed_count : string -> pos:int -> len:int -> int
+
+  val pbf_delta_zigzag :
+    string -> pos:int -> len:int -> Engine_buffer.int64s -> dst_pos:int -> int
+
+  val pbf_delta_coords :
+    string ->
+    pos:int ->
+    len:int ->
+    Engine_buffer.int32s ->
+    dst_pos:int ->
+    offset:int ->
+    granularity:int ->
+    int
+
+  val pbf_string_ids :
+    string -> pos:int -> len:int -> Engine_buffer.int32s -> dst_pos:int -> strings:int -> int
+
+  val pbf_dense_tags :
+    string ->
+    pos:int ->
+    len:int ->
+    nodes:int ->
+    offsets:Engine_buffer.int32s ->
+    offsets_pos:int ->
+    keys:Engine_buffer.int32s ->
+    values:Engine_buffer.int32s ->
+    tags_pos:int ->
+    strings:int ->
+    int
+
+  val runs_of_int64 :
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    values:Engine_buffer.int64s ->
+    lengths:Engine_buffer.int64s ->
+    r:int ->
+    unit
+
+  val runs_of_int32 :
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    values:Engine_buffer.int64s ->
+    lengths:Engine_buffer.int64s ->
+    r:int ->
+    unit
 end

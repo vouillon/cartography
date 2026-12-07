@@ -93,16 +93,7 @@ let count_runs_bounded (x : B.int64s) ~pos ~len ~limit =
 (* Runs of equal values: (values, lengths), given pre-counted run count [r]. *)
 let runs_of (x : B.int64s) ~pos ~len ~r =
   let values = B.create B.int64 r and lengths = B.create B.int64 r in
-  let k = ref (-1) in
-  for i = pos to pos + len - 1 do
-    let v = A.unsafe_get x i in
-    if i = pos || v <> A.unsafe_get x (i - 1) then begin
-      incr k;
-      A.unsafe_set values !k v;
-      A.unsafe_set lengths !k 1L
-    end
-    else A.unsafe_set lengths !k (Int64.succ (A.unsafe_get lengths !k))
-  done;
+  K.runs_of_int64 x ~pos ~len ~values ~lengths ~r;
   (values, lengths)
 
 (* The cheapest encoding of [x.{pos .. pos + len - 1}], as (cost, emit). *)
@@ -278,16 +269,7 @@ let encode_plain_of_i32 w (x : B.int32s) ~pos ~len =
 
 let runs_of_i32 (x : B.int32s) ~pos ~len ~r =
   let values = B.create B.int64 r and lengths = B.create B.int64 r in
-  let k = ref (-1) in
-  for i = pos to pos + len - 1 do
-    let v = A.unsafe_get x i in
-    if i = pos || v <> A.unsafe_get x (i - 1) then begin
-      incr k;
-      A.unsafe_set values !k (Int64.of_int32 v);
-      A.unsafe_set lengths !k 1L
-    end
-    else A.unsafe_set lengths !k (Int64.succ (A.unsafe_get lengths !k))
-  done;
+  K.runs_of_int32 x ~pos ~len ~values ~lengths ~r;
   (values, lengths)
 
 let best_i32 (x : B.int32s) ~pos ~len =

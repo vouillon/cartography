@@ -108,11 +108,7 @@ let packed_count s ~pos ~len =
   check_range s ~pos ~len;
   if len > 0 && Char.code (String.unsafe_get s (pos + len - 1)) >= 0x80 then
     malformed "packed field: truncated varint";
-  let n = ref 0 in
-  for i = pos to pos + len - 1 do
-    if Char.code (String.unsafe_get s i) < 0x80 then incr n
-  done;
-  !n
+  Engine_kernels.Active.pbf_packed_count s ~pos ~len
 
 let packed_iter f s ~pos ~len =
   let c = cursor ~pos ~len s in

@@ -584,3 +584,69 @@ let check_sorted_int32_int32 (x0 : Engine_buffer.int32s) (x1 : Engine_buffer.int
       else go (i + 1)
   in
   if len <= 1 then 0 else go 1
+
+
+let pbf_packed_count s ~pos ~len =
+  if pos < 0 || len < 0 || pos > String.length s - len then
+    invalid_arg "pbf_packed_count: range out of string";
+  let n = ref 0 in
+  for i = pos to pos + len - 1 do
+    if Char.code (String.unsafe_get s i) < 0x80 then incr n
+  done;
+  !n
+
+(* Reference PBF decode kernels return -1 so [Osm_pbf.Kernels] executes its pure-OCaml
+   implementation (which is itself the reference oracle). *)
+let pbf_delta_zigzag _s ~pos:_ ~len:_ _dst ~dst_pos:_ = -1
+let pbf_delta_coords _s ~pos:_ ~len:_ _dst ~dst_pos:_ ~offset:_ ~granularity:_ = -1
+let pbf_string_ids _s ~pos:_ ~len:_ _dst ~dst_pos:_ ~strings:_ = -1
+
+let pbf_dense_tags _s ~pos:_ ~len:_ ~nodes:_ ~offsets:_ ~offsets_pos:_ ~keys:_ ~values:_
+    ~tags_pos:_ ~strings:_ =
+  -1
+
+let runs_of_int64 (x : Engine_buffer.int64s) ~pos ~len ~(values : Engine_buffer.int64s)
+    ~(lengths : Engine_buffer.int64s) ~r =
+  Engine_buffer.check_range x ~pos ~len;
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  if len > 0 then begin
+    let k = ref 0 in
+    let cur = ref (A.unsafe_get x pos) and rlen = ref 1 in
+    for i = pos + 1 to pos + len - 1 do
+      let v = A.unsafe_get x i in
+      if Int64.equal v !cur then incr rlen
+      else begin
+        A.unsafe_set values !k !cur;
+        A.unsafe_set lengths !k (Int64.of_int !rlen);
+        incr k;
+        cur := v;
+        rlen := 1
+      end
+    done;
+    A.unsafe_set values !k !cur;
+    A.unsafe_set lengths !k (Int64.of_int !rlen)
+  end
+
+let runs_of_int32 (x : Engine_buffer.int32s) ~pos ~len ~(values : Engine_buffer.int64s)
+    ~(lengths : Engine_buffer.int64s) ~r =
+  Engine_buffer.check_range x ~pos ~len;
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  if len > 0 then begin
+    let k = ref 0 in
+    let cur = ref (A.unsafe_get x pos) and rlen = ref 1 in
+    for i = pos + 1 to pos + len - 1 do
+      let v = A.unsafe_get x i in
+      if Int32.equal v !cur then incr rlen
+      else begin
+        A.unsafe_set values !k (Int64.of_int32 !cur);
+        A.unsafe_set lengths !k (Int64.of_int !rlen);
+        incr k;
+        cur := v;
+        rlen := 1
+      end
+    done;
+    A.unsafe_set values !k (Int64.of_int32 !cur);
+    A.unsafe_set lengths !k (Int64.of_int !rlen)
+  end

@@ -1261,3 +1261,304 @@ pub unsafe extern "C" fn osmk_check_sorted_i32_i32(
     }
     0
 }
+
+
+/// Counts varints in `ptr[0..len]` (bytes with bit 7 clear), using 8-byte SWAR + POPCNT.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_packed_count(ptr: *const u8, len: usize) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        n += ((!w) & 0x8080_8080_8080_8080u64).count_ones() as usize;
+        i += 8;
+    }
+    while i < len {
+        if unsafe { *ptr.add(i) } < 0x80 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Reads one varint matching OCaml 63-bit semantics (last byte in buffer must have bit 7 clear).
+#[inline(always)]
+unsafe fn read_varint63(src: *const u8, i: &mut usize) -> Option<u64> {
+    let mut p = *i;
+    let b0 = unsafe { *src.add(p) };
+    if b0 < 0x80 {
+        *i = p + 1;
+        return Some(b0 as u64);
+    }
+    let mut acc = (b0 & 0x7f) as u64;
+    let b1 = unsafe { *src.add(p + 1) };
+    if b1 < 0x80 {
+        *i = p + 2;
+        return Some(acc | ((b1 as u64) << 7));
+    }
+    acc |= ((b1 & 0x7f) as u64) << 7;
+    let b2 = unsafe { *src.add(p + 2) };
+    if b2 < 0x80 {
+        *i = p + 3;
+        return Some(acc | ((b2 as u64) << 14));
+    }
+    acc |= ((b2 & 0x7f) as u64) << 14;
+    p += 3;
+    let mut shift = 21u32;
+    loop {
+        let b = unsafe { *src.add(p) };
+        p += 1;
+        if shift < 63 {
+            acc |= ((b & 0x7f) as u64) << shift;
+        }
+        if b < 0x80 {
+            *i = p;
+            return Some(acc & 0x7fff_ffff_ffff_ffff);
+        }
+        if shift >= 63 {
+            return None;
+        }
+        shift += 7;
+    }
+}
+
+#[inline(always)]
+fn zigzag63(v: u64) -> i64 {
+    let z = (v >> 1) ^ 0u64.wrapping_sub(v & 1);
+    ((z << 1) as i64) >> 1
+}
+
+#[inline(always)]
+fn wrap63(v: i64) -> i64 {
+    (v << 1) >> 1
+}
+
+/// Decodes delta-encoded zigzag varints into `dst[0..cap]`.
+/// Returns number of decoded values (>= 0), or -1 on malformed varint / capacity overflow.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_delta_zigzag(
+    src: *const u8,
+    len: usize,
+    dst: *mut i64,
+    cap: usize,
+) -> i64 {
+    let mut i = 0usize;
+    let mut k = 0usize;
+    let mut acc = 0i64;
+    while i < len {
+        if k >= cap {
+            return -1;
+        }
+        let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+            return -1;
+        };
+        acc = wrap63(acc.wrapping_add(zigzag63(v)));
+        unsafe { *dst.add(k) = acc };
+        k += 1;
+    }
+    k as i64
+}
+
+/// Decodes delta-encoded zigzag coordinates (with `granularity > 0`, `granularity % 100 == 0`,
+/// `offset % 100 == 0`) into 1e-7 degree int32s. Returns count (>= 0) or -1 on any error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_delta_coords(
+    src: *const u8,
+    len: usize,
+    dst: *mut i32,
+    cap: usize,
+    offset: i64,
+    granularity: i64,
+) -> i64 {
+    if granularity <= 0 || granularity % 100 != 0 || offset % 100 != 0 {
+        return -1;
+    }
+    let bound = (1i64 << 61) / granularity;
+    let g = granularity / 100;
+    let o = offset / 100;
+    let mut i = 0usize;
+    let mut k = 0usize;
+    let mut raw = 0i64;
+    while i < len {
+        if k >= cap {
+            return -1;
+        }
+        let Some(v) = (unsafe { read_varint63(src, &mut i) }) else {
+            return -1;
+        };
+        raw = wrap63(raw.wrapping_add(zigzag63(v)));
+        if raw > bound || raw < -bound {
+            return -1;
+        }
+        let coord = o + g * raw;
+        if coord > i32::MAX as i64 || coord < i32::MIN as i64 {
+            return -1;
+        }
+        unsafe { *dst.add(k) = coord as i32 };
+        k += 1;
+    }
+    k as i64
+}
+
+/// Decodes packed string-table indices into `dst[0..cap]`, validating `0 <= v < strings`.
+/// Returns count (>= 0) or -1 on any error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_string_ids(
+    src: *const u8,
+    len: usize,
+    dst: *mut i32,
+    cap: usize,
+    strings: i64,
+) -> i64 {
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < len {
+        if k >= cap {
+            return -1;
+        }
+        let Some(raw) = (unsafe { read_varint63(src, &mut i) }) else {
+            return -1;
+        };
+        let v = ((raw << 1) as i64) >> 1;
+        if v < 0 || v >= strings {
+            return -1;
+        }
+        unsafe { *dst.add(k) = v as i32 };
+        k += 1;
+    }
+    k as i64
+}
+
+/// Decodes DenseNodes `keys_vals` into `offsets[0..nodes]` and `keys`/`values` starting at
+/// `tags_pos` (with capacity `tags_cap` remaining from `tags_pos`).
+/// Returns number of tags decoded (>= 0), or -1 on any error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_pbf_dense_tags(
+    src: *const u8,
+    len: usize,
+    nodes: usize,
+    offsets: *mut i32,
+    offsets_cap: usize,
+    keys: *mut i32,
+    values: *mut i32,
+    tags_pos: usize,
+    tags_cap: usize,
+    strings: i64,
+) -> i64 {
+    if nodes > offsets_cap {
+        return -1;
+    }
+    let mut i = 0usize;
+    let mut t = 0usize;
+    for n in 0..nodes {
+        unsafe { *offsets.add(n) = (tags_pos + t) as i32 };
+        if i >= len {
+            return -1;
+        }
+        // Fast path for untagged nodes (~70% of OSM nodes): single 0x00 terminator byte.
+        if unsafe { *src.add(i) } == 0 {
+            i += 1;
+            continue;
+        }
+        loop {
+            if i >= len {
+                return -1;
+            }
+            let Some(rk) = (unsafe { read_varint63(src, &mut i) }) else {
+                return -1;
+            };
+            let k = ((rk << 1) as i64) >> 1;
+            if k == 0 {
+                break;
+            }
+            if i >= len {
+                return -1;
+            }
+            let Some(rv) = (unsafe { read_varint63(src, &mut i) }) else {
+                return -1;
+            };
+            let v = ((rv << 1) as i64) >> 1;
+            if k < 0 || k >= strings || v < 0 || v >= strings || t >= tags_cap {
+                return -1;
+            }
+            unsafe {
+                *keys.add(t) = k as i32;
+                *values.add(t) = v as i32;
+            }
+            t += 1;
+        }
+    }
+    if i != len {
+        return -1;
+    }
+    t as i64
+}
+
+/// Extracts RLE `(values, lengths)` for `src[0..len]` into pre-allocated `values[0..r]` and
+/// `lengths[0..r]` (caller guarantees `len > 0` and exact run count `r`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_runs_of_i64(
+    src: *const i64,
+    len: usize,
+    values: *mut i64,
+    lengths: *mut i64,
+) {
+    if len == 0 {
+        return;
+    }
+    let s = unsafe { std::slice::from_raw_parts(src, len) };
+    let mut cur = s[0];
+    let mut run_len = 1i64;
+    let mut k = 0usize;
+    for &v in &s[1..] {
+        if v == cur {
+            run_len += 1;
+        } else {
+            unsafe {
+                *values.add(k) = cur;
+                *lengths.add(k) = run_len;
+            }
+            k += 1;
+            cur = v;
+            run_len = 1;
+        }
+    }
+    unsafe {
+        *values.add(k) = cur;
+        *lengths.add(k) = run_len;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_runs_of_i32(
+    src: *const i32,
+    len: usize,
+    values: *mut i64,
+    lengths: *mut i64,
+) {
+    if len == 0 {
+        return;
+    }
+    let s = unsafe { std::slice::from_raw_parts(src, len) };
+    let mut cur = s[0];
+    let mut run_len = 1i64;
+    let mut k = 0usize;
+    for &v in &s[1..] {
+        if v == cur {
+            run_len += 1;
+        } else {
+            unsafe {
+                *values.add(k) = cur as i64;
+                *lengths.add(k) = run_len;
+            }
+            k += 1;
+            cur = v;
+            run_len = 1;
+        }
+    }
+    unsafe {
+        *values.add(k) = cur as i64;
+        *lengths.add(k) = run_len;
+    }
+}

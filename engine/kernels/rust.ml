@@ -254,6 +254,78 @@ external check_sorted_int32_int32_unsafe :
   (int[@untagged]) = "caml_osmk_check_sorted_int32_int32_byte" "caml_osmk_check_sorted_int32_int32"
 [@@noalloc]
 
+external pbf_packed_count_unsafe :
+  string -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_pbf_packed_count_byte" "caml_osmk_pbf_packed_count"
+[@@noalloc]
+
+external pbf_delta_zigzag_unsafe :
+  string ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_pbf_delta_zigzag_byte" "caml_osmk_pbf_delta_zigzag"
+[@@noalloc]
+
+external pbf_delta_coords_unsafe :
+  string ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_pbf_delta_coords_byte" "caml_osmk_pbf_delta_coords"
+[@@noalloc]
+
+external pbf_string_ids_unsafe :
+  string ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_pbf_string_ids_byte" "caml_osmk_pbf_string_ids"
+[@@noalloc]
+
+external pbf_dense_tags_unsafe :
+  string ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_pbf_dense_tags_byte" "caml_osmk_pbf_dense_tags"
+[@@noalloc]
+
+external runs_of_int64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_runs_of_int64_byte" "caml_osmk_runs_of_int64"
+[@@noalloc]
+
+external runs_of_int32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_runs_of_int32_byte" "caml_osmk_runs_of_int32"
+[@@noalloc]
+
 let min_max_int64 x ~pos ~len =
   Engine_buffer.check_range x ~pos ~len;
   if len = 0 then invalid_arg "min_max_int64: empty range";
@@ -410,3 +482,65 @@ let check_sorted_int32_int32 x0 x1 ~pos ~len ~strict =
   Engine_buffer.check_range x0 ~pos ~len;
   Engine_buffer.check_range x1 ~pos ~len;
   check_sorted_int32_int32_unsafe x0 x1 pos len (if strict then 1 else 0)
+
+let check_str s ~pos ~len =
+  if pos < 0 || len < 0 || pos > String.length s - len then
+    invalid_arg "pbf kernel: range out of string"
+
+let pbf_packed_count s ~pos ~len =
+  check_str s ~pos ~len;
+  pbf_packed_count_unsafe s pos len
+
+let pbf_delta_zigzag s ~pos ~len dst ~dst_pos =
+  check_str s ~pos ~len;
+  if len > 0 && Char.code (String.unsafe_get s (pos + len - 1)) >= 0x80 then -1
+  else
+    let dim = Bigarray.Array1.dim dst in
+    if dst_pos < 0 || dst_pos > dim then -1
+    else pbf_delta_zigzag_unsafe s pos len dst dst_pos (dim - dst_pos)
+
+let pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity =
+  check_str s ~pos ~len;
+  if len > 0 && Char.code (String.unsafe_get s (pos + len - 1)) >= 0x80 then -1
+  else
+    let dim = Bigarray.Array1.dim dst in
+    if dst_pos < 0 || dst_pos > dim then -1
+    else pbf_delta_coords_unsafe s pos len dst dst_pos (dim - dst_pos) offset granularity
+
+let pbf_string_ids s ~pos ~len dst ~dst_pos ~strings =
+  check_str s ~pos ~len;
+  if len > 0 && Char.code (String.unsafe_get s (pos + len - 1)) >= 0x80 then -1
+  else
+    let dim = Bigarray.Array1.dim dst in
+    if dst_pos < 0 || dst_pos > dim then -1
+    else pbf_string_ids_unsafe s pos len dst dst_pos (dim - dst_pos) strings
+
+let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos ~strings =
+  check_str s ~pos ~len;
+  if nodes < 0 || (len > 0 && Char.code (String.unsafe_get s (pos + len - 1)) >= 0x80) then -1
+  else
+    let odim = Bigarray.Array1.dim offsets in
+    let kdim = Bigarray.Array1.dim keys and vdim = Bigarray.Array1.dim values in
+    let tdim = min kdim vdim in
+    if offsets_pos < 0 || offsets_pos > odim || tags_pos < 0 || tags_pos > tdim then -1
+    else
+      pbf_dense_tags_unsafe s pos len nodes offsets offsets_pos (odim - offsets_pos) keys values
+        tags_pos (tdim - tags_pos) strings
+
+let runs_of_int64 x ~pos ~len ~values ~lengths ~r =
+  Engine_buffer.check_range x ~pos ~len;
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  if len > 0 then begin
+    if r <= 0 then invalid_arg "runs_of_int64: r";
+    runs_of_int64_unsafe x pos len values lengths
+  end
+
+let runs_of_int32 x ~pos ~len ~values ~lengths ~r =
+  Engine_buffer.check_range x ~pos ~len;
+  Engine_buffer.check_range values ~pos:0 ~len:r;
+  Engine_buffer.check_range lengths ~pos:0 ~len:r;
+  if len > 0 then begin
+    if r <= 0 then invalid_arg "runs_of_int32: r";
+    runs_of_int32_unsafe x pos len values lengths
+  end
