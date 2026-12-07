@@ -681,6 +681,36 @@ Following a full `perf` profiling pass across all 4 stages, we implemented two t
 
 > **Peak-memory note at `--memory 2G`**: Setting `custom_major_ratio = 500` for budgets `>= 512 MB` in `Exec.tune_gc` worked well on `load 4G` (0.93 GB RSS), but on France `--memory 2G` (where OCaml's major heap reaches `0.3–2.0 GB` in `assemble`/`render-chunks`) it deferred freeing dead off-heap Bigarrays up to `5×` the major heap, raising peak anon to `5.68 GB` in `assemble` and `8.31 GB` (`heap 2.03 GB`) in `render-chunks` (which also added memory pressure in Tier 3). Lowering `custom_major_ratio` to `150–200` (and `custom_minor_max_size` to `512 kB`) for budgeted runs `<= 2G` should reclaim tight 2G RSS while keeping the GC speedup.
 
+### 12.15 Adaptive GC, Engine/Codec Specialization & Render/Routing Hot-Path Sprint (`france-latest.osm.pbf`, Commits `8bff44a`–`c593442`)
+
+Building on §12.14 (`7625777`) and guided by LBR `perf` call-graph profiles, ten targeted commits addressed the remaining hot paths across GC pacing, engine execution, storage codecs, routing extraction, and chunk rendering:
+
+- **Dynamic GC pacing & core engine specialization (`8bff44a`, `0636a37`, `ed45148`, `c593442`)**:
+  - Dynamically adapted `custom_major_ratio` to live heap size under memory budgets (`8bff44a`), cutting `render-chunks` peak anon in half (`8.31 GB → 3.86 GB`, heap `2.03 GB → 0.66 GB`) and `assemble` peak anon from `5.68 GB → 5.01 GB`.
+  - Eliminated polymorphic `min`/`max`, specialized `Lists` gather/append and batch `Dict` remaps, unboxed `Flat_map_op` / `record_out` staging, hoisted gather validation, added `[@@noalloc]` C `memmove`/`memset` (`Engine_buffer.unsafe_blit_*` / `unsafe_fill_u8`, with inline OCaml loops for small ranges `<= 16` / `<= 8` to avoid C-call/branch overhead), and introduced monomorphic `Slice.{Int,Bool,String_codes}` views wired into `Tiers` and `Build`.
+- **Direct `int32` page codecs & Rust SIMD kernels (`c158566`)**:
+  - Added 4×-unrolled `osmk_unpack_i64`/`osmk_unpack_i32` and 7 new Rust + OCaml kernels (`delta_min_max_int32`, `pack_int32`, `pack_deltas_int32`, `count_runs_bounded_int64`, `count_runs_bounded_int32`, `unpack_delta_int32_checked`, `lengths_to_offsets_int64`).
+  - Wired direct `int32` encoding/decoding for `Ints32` and `Strings` (removing `widen_chunk` / `tmp64_dls` copies), header pre-scan (`frame_blocks_fit_i32`), single-pass checked `i32` delta unpack, and in-place `decode_list_offsets`.
+- **Single-pass `routing/points` & dict-code `Profile` (`f6b80c6`, `c593442`)**:
+  - Replaced `routing/points`'s two-pass scan with single-pass `Win.has_peers` + specialized `Window_op`, and added per-domain cached `dict -> slot` table lookup in `Extract.way_speeds` / `Profile.way_from_slots`.
+- **`Merge_union`, `Line_merge`, `Labels`/`Polylabel`, `Build.triangles`, and `Tri_codec` (`c6f04ed`, `ea0750f`, `4b358dd`, `5ae6cec`)**:
+  - Added push-driven `Merge_union` physical op and flat-array `Line_merge` chains.
+  - Added named-area bit-7 cache, single-pass `Labels.places`, zero-alloc singleton `Labels.chains`, flat `Labels.cut`, and precomputed flat edges in `Polylabel`.
+  - Added zero-alloc list fast paths in `Build.triangles` (triangles & strictly convex quads) plus `Triangulate.polygon_sub` with `Domain.DLS` scratch Bigarrays (eliminating `Bigarray.Array1.sub` proxy/finalizer churn), and added direct identity/reversed single-loop disc walk (`try_fast_walk`) + zero-alloc `encode_feature_into` + O(nt) generation-stamped multiset check in pure-OCaml `Tri_codec`.
+
+**Full France end-to-end validation (`france-latest.osm.pbf`, 5.13 GB, 4 domains, `--memory 4G` for `load` and `--memory 2G` for `assemble`/`routing-graph`/`render-chunks`)**:
+- **100% bit-for-bit identical `france.chunks`** across all **9,726,984,728 bytes** (86,656 chunks, 758.9M points, 358.3M triangles, MD5 `1ba84cde2fac6a1f36c14ffe140d54b7`).
+- **Total wall time dropped to `1,420.2 s` (23.7 minutes)** — cutting another **6.4 minutes (−21.2% wall / −28.7% CPU)** off §12.14 (`30.0 min`), **13.0 minutes (−35.4%)** off §12.13 (`36.7 min`), and **62.4 minutes (−72.5%)** off the 86.1-minute baseline (**3.64× wall / 3.32× CPU**)!
+- Across all 4 stages combined, retired instructions dropped **−7.67 trillion (`27.83 T → 20.16 T`, −27.6%)**, cycles dropped **−3.27 trillion (`12.74 T → 9.47 T`, −25.7%)**, and kernel `sys` time dropped **−47.7 s (`251.1 s → 203.4 s`, −19.0%)**.
+
+| Stage (France, 4 domains) | Baseline (`m10-france.md`, wall / CPU) | Option A + B (`7625777`, wall / CPU) | **Measured (`c593442`, wall / CPU)** | **vs. `7625777` / vs. Baseline** | `perf stat` (inst / cycles / `sys`) |
+| :-- | --: | --: | --: | --: | --: |
+| **`load` (4G)** | 638 s / 1,211 s | 100.3 s / 309.5 s | **88.7 s / 252.6 s** *(1.48 min; RSS 0.91 GB)* | **−11.6% wall** / **7.19× wall, 4.79× CPU** | **1.75 T (−6%)** / **0.89 T (−7%)** / 10.3 s |
+| **`assemble` (2G)** | 1,560 s / 3,870 s | 551.8 s / 1,225.7 s | **516.0 s / 998.4 s** *(8.60 min; `polygons`: **115.6 s** −21%; peak anon **5.01 GB**; 7.57 GB scratch)* | **−6.5% wall, −18.5% CPU** / **3.02× wall, 3.88× CPU** | **6.86 T (−19%)** / **2.93 T (−15%)** / 74.9 s |
+| **`routing-graph` (2G)** | 718 s / 1,292 s | 269.7 s / 659.9 s | **190.9 s / 481.3 s** *(3.18 min; `points`: **94.2 s** −42%; peak anon **3.45 GB**; 2.16 GB scratch)* | **−29.2% wall, −27.1% CPU** / **3.76× wall, 2.68× CPU** | **2.50 T (−37%)** / **1.22 T (−28%)** / 37.9 s |
+| **`render-chunks` (2G)** | ~2,250 s / 5,385 s | 880.6 s / 2,777.5 s | **624.6 s / 1,811.6 s** *(10.41 min; `Line_merge`: **309.7 s** −12%; `labels`: **149.0 s** −47%; T3 triang.: **88.5 s**; peak anon **3.86 GB** −54%)* | **−29.1% wall, −34.8% CPU** / **3.60× wall, 2.97× CPU** | **9.05 T (−33%)** / **4.43 T (−33%)** / 80.3 s |
+| **Total (all 4 stages)** | **5,166 s (86.1 min) / 11,758 s** | **1,802.3 s (30.0 min) / 4,972.5 s** | **1,420.2 s (23.7 min) / 3,543.8 s** | **−21.2% wall, −28.7% CPU** / **3.64× wall, 3.32× CPU** | **20.16 T (−28%)** / **9.47 T (−26%)** / **203.4 s** |
+
 ---
 
 ## 13. Roadmap for Further Optimizations
