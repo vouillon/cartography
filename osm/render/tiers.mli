@@ -122,6 +122,11 @@ module Feature : sig
   val max_lon : int E.t
   val max_lat : int E.t
   val hilbert : int E.t
+
+  val fallback : int list E.t
+  (** Format v3: the triangles of a row with a polygon that snapping made invalid
+      ({!snap_full}), as indices into its vertices; [[]] otherwise (and always in format
+      2): the chunk builder triangulates the row. *)
 end
 
 val directed : tier -> bool
@@ -170,9 +175,41 @@ type snap_stats = {
   vertices_removed : int array;  (** Repeated vertices and spike tips removed. *)
   self_intersecting : int array;
       (** Rings of fill left that cross or touch themselves on the grid and did not before
-          snapping (kept: the triangulation copes, see {!Chunk_build}). *)
+          snapping (the whole source ring tested). *)
   self_intersecting_before : int array;  (** The same, already so before snapping. *)
-  undecided : int array;  (** The self-intersection test ran out of its work budget. *)
+  undecided : int array;  (** A self-intersection or rings-meeting test ran out of its work budget. *)
+  rings_meet : int array;
+      (** Polygons of a fill whose rings (outer ring and holes, or holes) touch or cross
+          each other on the grid and did not before snapping. *)
+  rings_meet_before : int array;  (** The same, already so before snapping. *)
+  invalid_before : int array;
+      (** Polygons invalid on the grid (a ring crossing or touching itself, or two rings
+          meeting) whose source was invalid already: triangulated on the grid, as before. *)
+  invalid_before_made : int array;
+      (** Of those, the polygons with a ring that snapping made cross or touch itself (or
+          two rings that snapping made meet): not flagged either, as the polygon was
+          invalid before snapping (rings of another kind, say a hole crossing the outer
+          ring). *)
+  fallback : int array;
+      (** Polygons invalid on the grid whose source was valid: flagged for the fallback
+          (see {!snap_full}). *)
+  fallback_pieces : int array;  (** Pieces (rows) of shattered flagged polygons that use it. *)
+  fallback_inexact : int array;
+      (** Flagged polygons or pieces where the triangulation before snapping does not
+          cover it exactly: triangulated on the grid instead. *)
+  fallback_unmatched : int array;
+      (** Piece polygons with a vertex inside the cell matching no source vertex:
+          triangulated on the grid instead. *)
+  fallback_dropped : int array;  (** Fallback triangles of zero area on the grid, dropped. *)
+  fallback_flipped : int array;
+      (** Fallback triangles wound clockwise on the grid (kept: the coverage is then
+          not exact, by at most their area). *)
+  fallback_flipped_area2 : int array;  (** Twice their area, in grid units squared. *)
+  fallback_earcut_exact : int array;
+      (** Flagged polygons or pieces that earcut on the grid points covers exactly: its
+          triangles kept. *)
+  mutable diagnostic_ns : int;  (** Time in the self-intersection and rings-meeting tests. *)
+  mutable fallback_ns : int;  (** Time triangulating rows with the fallback. *)
 }
 
 val new_snap_stats : unit -> snap_stats
@@ -186,6 +223,44 @@ val clean_ring : int array -> int array -> int array
 val ring_area2 : int array -> int array -> int -> int -> int
 (** [ring_area2 xs ys a n]: twice the signed area of the ring of vertices [a .. a + n -
     1], exactly. *)
+
+type snapped = {
+  shape : shape;
+  src_x : int array;
+      (** The positions before snapping (1e-7 degree) of the shape's vertices, one to one;
+          [[||]] when no polygon is flagged. *)
+  src_y : int array;
+  flagged : bool array;  (** Per polygon of the shape: it gets the fallback. *)
+}
+
+val snap_full : grid -> snap_stats -> cls:int -> shape -> snapped option
+(** {!snap}, with the fallback's inputs. A polygon of a fill is flagged when it is
+    invalid on the grid (one of its rings crosses or touches itself, or two of its rings
+    meet) and was valid before snapping: each ring of its kept vertices, at their positions
+    before snapping, simple, and no two of them meeting. A polygon that was invalid
+    before keeps the triangulation on the grid (as format 2 triangulates it as it is).
+
+    {b The fallback}, for a flagged polygon that earcut on the grid points does not cover
+    exactly (a triangle clockwise, or the triangles' area other than the polygon's; when
+    it does, its triangles are kept): the polygon before snapping (the kept vertices at
+    their positions before snapping) is triangulated ({!Build.triangles}), and its
+    triangles are used on the grid points, those of zero area there dropped. The stored points stay the grid
+    points; only the triangles change. A triangulation of a polygon is a sum of triangles
+    whose interior edges cancel: on any positions of the vertices, the triangles' signed
+    winding numbers add up to the rings' — every point inside the snapped rings (winding
+    number not zero) is covered, and only triangles turned clockwise by snapping (each
+    vertex moving by half a quantum at most) cover a sliver twice or outside. When the
+    triangulation before snapping is not exact (counted), the grid's is kept.
+
+    {b Pieces}: the decision is taken on the whole polygon, before shattering, and the
+    fallback applied to each piece of a flagged polygon after it: a piece's vertices are
+    the polygon's grid points inside the cell, whose positions before snapping are known
+    (matched by grid point and order along the ring), and points on the cell's border
+    (cut points, corners): those are grid points ({!Spatial_geom.Clip} rounds the cut
+    points to integers, the cells' sides are on the grid), shared with the next cell, and
+    snapping leaves them where they are, so every vertex of the piece is again within
+    half a quantum of its position before snapping and the argument above holds piece by
+    piece. *)
 
 val snap : grid -> snap_stats -> cls:int -> shape -> shape option
 (** A shape on the grid ([grid_x], [grid_y]), cleaned: in each ring {!clean_ring}, in each
@@ -210,6 +285,9 @@ val build : ?lines:Table.t -> ?grid:grid -> Db.t -> Build.tables -> index:int ->
     [osm_id], [piece] (a total order: the table does not depend on the engine's memory
     budget or domains), and returns it. [~lines]: as for {!sources}. [~grid]: the
     vertices snapped to the grid (format v3, see above). *)
+
+val transform_full : ?grid:grid * snap_stats -> tier -> cls:int -> shape -> (shape * int array) list * bool
+(** {!transform}, each shape with its fallback triangles ([[||]]: none). *)
 
 val transform : ?grid:grid * snap_stats -> tier -> cls:int -> shape -> shape list * bool
 (** [transform tier ~cls shape]: the row function of {!build}, for tests: the shapes

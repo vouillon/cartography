@@ -937,6 +937,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
      the chunk's points by the layout of Chunk_build.point_layout; and per class of the
      last tier, triangle area equal to ring area on the stored float32 points. *)
   let differ = ref 0 and decode_errors = ref 0 and with_triangles = ref 0 and total_triangles = ref 0 in
+  let fallback_rows = ref 0 in
   let n = Style.count in
   let tri = Array.make n 0. and tri_abs = Array.make n 0. and rings = Array.make n 0. in
   let last = Array.length m.tiers - 1 in
@@ -947,7 +948,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
     let expected = Hashtbl.create 16 in
     let cursor = ref 0 in
     List.iter
-      (fun (cls, bucket, closed, lons, lats, parts, polygons, _) ->
+      (fun (cls, bucket, closed, lons, lats, parts, polygons, fallback) ->
         let stroke = Style.has_stroke cls in
         let nv = List.length lons in
         let at = Array.make nv 0 in
@@ -962,7 +963,13 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           if closed then (if stroke then cursor := !cursor + 2) else incr cursor
         done;
         if closed && Style.has_fill cls then begin
-          let t = Array.of_list (Build.triangles lons lats parts polygons) in
+          (* Format v3: the fallback's triangles of the tier table when there are (rows
+             with a polygon that snapping made invalid, zero-area ones dropped already). *)
+          if fallback <> [] then begin
+            incr fallback_rows;
+            if not v3 then incr differ
+          end;
+          let t = Array.of_list (if fallback <> [] then fallback else Build.triangles lons lats parts polygons) in
           (* Format v3 drops the triangles of zero area (on the grid integers). *)
           let t =
             if not v3 then t
@@ -1018,7 +1025,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           let open Tiers.Feature in
           pending :=
             ( Row.get r cls, Row.get r bucket, Row.get r closed, Row.get r lons, Row.get r lats, Row.get r parts,
-              Row.get r polygons, () )
+              Row.get r polygons, Row.get r fallback )
             :: !pending;
           incr n_pending;
           if !n_pending = m.chunks.(!next).features then begin
@@ -1030,8 +1037,10 @@ let check_map ?(v3 = false) name db ~tables ~dir =
       if !n_pending <> 0 || !next <> tr.chunk_first + tr.chunk_count then incr differ)
     m.tiers;
   check
-    (Printf.sprintf "%s: decoded triangles = triangulation of the tier rows, per group (%d chunks with triangles, %d triangles)" name
-       !with_triangles !total_triangles)
+    (Printf.sprintf
+       "%s: decoded triangles = triangulation of the tier rows (or their fallback triangles, %d rows), per group (%d chunks \
+        with triangles, %d triangles)"
+       name !fallback_rows !with_triangles !total_triangles)
     (!differ = 0 && !decode_errors = 0 && !with_triangles > 0)
     (Printf.sprintf "%d groups or chunks differ, %d chunks not decoded" !differ !decode_errors);
   let total_r = Array.fold_left ( +. ) 0. rings and total_t = Array.fold_left ( +. ) 0. tri in

@@ -99,6 +99,7 @@ module Feature = struct
   let max_lon = Table.int def "max_lon"
   let max_lat = Table.int def "max_lat"
   let hilbert = Table.int def "hilbert"
+  let fallback = Table.list def Type.int "fallback_triangles"
 end
 
 (* ---- Sources: each feature table mapped to one schema ---- *)
@@ -510,8 +511,11 @@ let clip_lines ~cell ?(cell_y = cell) (lines : Geom.Coords.t list) =
       if Geom.Builder.num_parts b > 0 then Some (Geom.Builder.multi_line b) else None)
     keys
 
-(* The pieces of a shape on the grid of [cell] units, or [None] when it lies in one cell. *)
-let shatter ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, polygons) : shape) : shape list option =
+(* The pieces of a shape on the grid of [cell] units, or [None] when it lies in one cell.
+   Pieces of polygons come with their cell and, per polygon of the piece, the polygon of
+   the shape it was cut from. *)
+let shatter_full ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, polygons) : shape) :
+    (shape * (Clip.rect * int array) option) list option =
   let x0, y0, x1, y1 = bounds xs ys in
   let i0 = floor_div x0 cell and i1 = floor_div x1 cell and j0 = floor_div y0 cell_y and j1 = floor_div y1 cell_y in
   if i0 = i1 && j0 = j1 then None
@@ -551,16 +555,18 @@ let shatter ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, polygo
             (fun p ->
               let x0, x1 = boxes.(p) in
               if x1 < xmin || x0 > xmax then None
-              else Some (Clip.column ~xmin ~xmax (Geom.Multi_polygon.polygon mp p)))
+              else Some (p, Clip.column ~xmin ~xmax (Geom.Multi_polygon.polygon mp p)))
             (List.init np Fun.id)
         in
         if columns <> [] then
           for j = j0 to j1 do
             let r = { Clip.xmin; xmax; ymin = j * cell_y; ymax = (j + 1) * cell_y } in
             let b = Geom.Builder.create () in
-            List.iter (fun col -> ignore (Clip.polygon_in_column r col b : bool)) columns;
+            let src = Grow_int.create () in
+            List.iter (fun (p, col) -> if Clip.polygon_in_column r col b then Grow_int.add src p) columns;
             if Geom.Builder.num_polygons b > 0 then
-              pieces.(j - j0).(i - i0) <- Some (of_multi_polygon (Geom.Builder.multi_polygon b))
+              pieces.(j - j0).(i - i0) <-
+                Some (of_multi_polygon (Geom.Builder.multi_polygon b), Some (r, Grow_int.to_array src))
           done
       done;
       Some (List.concat_map (fun row -> List.filter_map Fun.id (Array.to_list row)) (Array.to_list pieces))
@@ -570,7 +576,7 @@ let shatter ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, polygo
         if closed then closed_rings
         else List.init (Array.length parts - 1) (fun k -> Geom.Coords.sub c ~pos:parts.(k) ~len:(parts.(k + 1) - parts.(k)))
       in
-      Some (List.map of_multi_line (clip_lines ~cell ~cell_y lines))
+      Some (List.map (fun l -> (of_multi_line l, None)) (clip_lines ~cell ~cell_y lines))
   end
 
 (* ---- The grid of map chunk format v3 ---- *)
@@ -593,6 +599,20 @@ type snap_stats = {
   self_intersecting : int array;
   self_intersecting_before : int array;
   undecided : int array;
+  rings_meet : int array;
+  rings_meet_before : int array;
+  invalid_before : int array;
+  invalid_before_made : int array;
+  fallback : int array;
+  fallback_pieces : int array;
+  fallback_inexact : int array;
+  fallback_unmatched : int array;
+  fallback_dropped : int array;
+  fallback_flipped : int array;
+  fallback_flipped_area2 : int array;
+  fallback_earcut_exact : int array;
+  mutable diagnostic_ns : int;
+  mutable fallback_ns : int;
 }
 
 let new_snap_stats () =
@@ -608,6 +628,20 @@ let new_snap_stats () =
     self_intersecting = z ();
     self_intersecting_before = z ();
     undecided = z ();
+    rings_meet = z ();
+    rings_meet_before = z ();
+    invalid_before = z ();
+    invalid_before_made = z ();
+    fallback = z ();
+    fallback_pieces = z ();
+    fallback_inexact = z ();
+    fallback_unmatched = z ();
+    fallback_dropped = z ();
+    fallback_flipped = z ();
+    fallback_flipped_area2 = z ();
+    fallback_earcut_exact = z ();
+    diagnostic_ns = 0;
+    fallback_ns = 0;
   }
 
 let add_snap_stats ~into s =
@@ -621,7 +655,23 @@ let add_snap_stats ~into s =
   add into.vertices_removed s.vertices_removed;
   add into.self_intersecting s.self_intersecting;
   add into.self_intersecting_before s.self_intersecting_before;
-  add into.undecided s.undecided
+  add into.undecided s.undecided;
+  add into.rings_meet s.rings_meet;
+  add into.rings_meet_before s.rings_meet_before;
+  add into.invalid_before s.invalid_before;
+  add into.invalid_before_made s.invalid_before_made;
+  add into.fallback s.fallback;
+  add into.fallback_pieces s.fallback_pieces;
+  add into.fallback_inexact s.fallback_inexact;
+  add into.fallback_unmatched s.fallback_unmatched;
+  add into.fallback_dropped s.fallback_dropped;
+  add into.fallback_flipped s.fallback_flipped;
+  add into.fallback_flipped_area2 s.fallback_flipped_area2;
+  add into.fallback_earcut_exact s.fallback_earcut_exact;
+  into.diagnostic_ns <- into.diagnostic_ns + s.diagnostic_ns;
+  into.fallback_ns <- into.fallback_ns + s.fallback_ns
+
+let now_ns () = int_of_float (Unix.gettimeofday () *. 1e9)
 
 (* Twice the signed area of vertices [a, a + n) of a ring, exactly (coordinates relative
    to the first vertex, so that the products stay far from overflow). *)
@@ -688,64 +738,211 @@ let self_intersects xs ys =
   if n < 3 then Some false
   else Spatial_geom.Predicates.ring_self_intersects_arrays (Array.init n (fun i -> xs.(k.(i)))) (Array.init n (fun i -> ys.(k.(i)))) n
 
+(* Two different rings of a polygon meeting (touching or crossing), [None]: undecided
+   within the work budget (pairs of edges examined, [64 n + 1024]). A sweep over the edges
+   sorted by their smallest [x], each compared with the earlier ones whose [x] range
+   reaches it; edges of the same ring are not compared ({!self_intersects} does). *)
+let rings_meet (rings : (int array * int array) array) =
+  let n = Array.fold_left (fun n (xs, _) -> n + Array.length xs) 0 rings in
+  let er = Array.make n 0 and ea = Array.make n 0 and eb = Array.make n 0 in
+  let ex = Array.make (2 * n) 0 and ey = Array.make (2 * n) 0 in
+  let x0 = Array.make n 0 and x1 = Array.make n 0 and y0 = Array.make n 0 and y1 = Array.make n 0 in
+  let e = ref 0 in
+  Array.iteri
+    (fun r (xs, ys) ->
+      let m = Array.length xs in
+      for i = 0 to m - 1 do
+        let j = if i = m - 1 then 0 else i + 1 in
+        let k = !e in
+        er.(k) <- r;
+        ea.(k) <- 2 * k;
+        eb.(k) <- (2 * k) + 1;
+        ex.(2 * k) <- xs.(i);
+        ey.(2 * k) <- ys.(i);
+        ex.((2 * k) + 1) <- xs.(j);
+        ey.((2 * k) + 1) <- ys.(j);
+        x0.(k) <- min xs.(i) xs.(j);
+        x1.(k) <- max xs.(i) xs.(j);
+        y0.(k) <- min ys.(i) ys.(j);
+        y1.(k) <- max ys.(i) ys.(j);
+        incr e
+      done)
+    rings;
+  let order = Array.init n Fun.id in
+  Array.sort (fun a b -> Int.compare x0.(a) x0.(b)) order;
+  let active = Array.make n 0 and m = ref 0 and budget = ref ((64 * n) + 1024) in
+  let exception Found of bool option in
+  try
+    Array.iter
+      (fun k ->
+        let w = ref 0 in
+        for i = 0 to !m - 1 do
+          let f = active.(i) in
+          if x1.(f) >= x0.(k) then begin
+            active.(!w) <- f;
+            incr w;
+            if er.(f) <> er.(k) && y1.(f) >= y0.(k) && y0.(f) <= y1.(k) then begin
+              decr budget;
+              if !budget < 0 then raise (Found None);
+              if
+                Spatial_geom.Predicates.segments_intersect ex.(ea.(f)) ey.(ea.(f)) ex.(eb.(f)) ey.(eb.(f)) ex.(ea.(k))
+                  ey.(ea.(k)) ex.(eb.(k)) ey.(eb.(k))
+              then raise (Found (Some true))
+            end
+          end
+        done;
+        m := !w;
+        active.(!m) <- k;
+        incr m)
+      order;
+    Some false
+  with Found r -> r
+
+(* A shape on the grid, with what the fallback needs: [src_x], [src_y], the positions
+   before snapping (1e-7 degree) of the vertices kept, one to one with the shape's; and
+   per polygon of the shape, [flagged]: made invalid by snapping (a ring crossing or
+   touching itself, or two rings meeting, on the grid) while it was valid before (its
+   rings, at the positions before snapping of the vertices kept, simple and apart). *)
+type snapped = { shape : shape; src_x : int array; src_y : int array; flagged : bool array }
+
 (* A shape on the grid: its vertices projected to the frame and rounded to multiples of
    the quantum, then cleaned (clean_ring, clean_line); a ring left with fewer than 3
    vertices or no area is dropped (an outer ring with its holes), a line part with fewer
    than 2. [None] when nothing is left. Counted in [st] under the class. *)
-let snap g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shape) : shape option =
+let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shape) : snapped option =
   let fill = Style.has_fill cls in
   let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
-  let opolys = Grow_int.create () in
+  let srcs = ref [] and any_flag = ref false in
+  let opolys = Grow_int.create () and flags = Grow_int.create () in
   Grow_int.add oparts 0;
   Grow_int.add opolys 0;
   let removed = ref 0 in
   let gx = Array.map (grid_x g) xs and gy = Array.map (grid_y g) ys in
-  (* The part [k] snapped and cleaned, appended: [false] if it collapsed. *)
+  (* The part [k] snapped and cleaned: its grid points, its points before snapping, and
+     (rings of a fill) whether it crosses or touches itself on the grid; [None] if it
+     collapsed. *)
   let part k ~ring =
     let a = parts.(k) and e = parts.(k + 1) in
     let sx = Array.sub gx a (e - a) and sy = Array.sub gy a (e - a) in
     let kept = if ring then clean_ring sx sy else clean_line sx sy in
     let n = Array.length kept in
     removed := !removed + (e - a - n);
-    let kx, ky = if n = e - a then (sx, sy) else (Array.map (fun i -> sx.(i)) kept, Array.map (fun i -> sy.(i)) kept) in
+    let pick v = if n = e - a then v else Array.map (fun i -> v.(i)) kept in
+    let kx = pick sx and ky = pick sy in
     let ok = if ring then n >= 3 && ring_area2 kx ky 0 n <> 0 else n >= 2 in
-    if ok then begin
-      if ring && fill then begin
-        match self_intersects kx ky with
-        | Some false -> ()
-        | None -> st.undecided.(cls) <- st.undecided.(cls) + 1
-        | Some true ->
-            let before = self_intersects (Array.sub xs a (e - a)) (Array.sub ys a (e - a)) in
-            if before = Some true then st.self_intersecting_before.(cls) <- st.self_intersecting_before.(cls) + 1
-            else st.self_intersecting.(cls) <- st.self_intersecting.(cls) + 1
-      end;
-      Array.iteri
-        (fun i x ->
-          Grow_int.add ox x;
-          Grow_int.add oy ky.(i))
-        kx;
-      Grow_int.add oparts (Grow_int.length ox)
-    end;
-    ok
+    if not ok then None
+    else begin
+      let invalid =
+        if ring && fill then begin
+          let t0 = now_ns () in
+          let r =
+            match self_intersects kx ky with
+            | Some false -> 0
+            | None ->
+                st.undecided.(cls) <- st.undecided.(cls) + 1;
+                0
+            | Some true ->
+                let before = self_intersects (Array.sub xs a (e - a)) (Array.sub ys a (e - a)) in
+                if before = Some true then begin
+                  st.self_intersecting_before.(cls) <- st.self_intersecting_before.(cls) + 1;
+                  2
+                end
+                else begin
+                  st.self_intersecting.(cls) <- st.self_intersecting.(cls) + 1;
+                  1
+                end
+          in
+          st.diagnostic_ns <- st.diagnostic_ns + (now_ns () - t0);
+          r
+        end
+        else 0
+      in
+      (* The positions before snapping of the vertices kept: only for flagged polygons. *)
+      let src = lazy (let pick v = if n = e - a then Array.sub v a n else Array.map (fun i -> v.(a + i)) kept in (pick xs, pick ys)) in
+      Some (kx, ky, src, invalid)
+    end
+  in
+  let append (kx, ky, src, _) =
+    srcs := src :: !srcs;
+    Array.iteri
+      (fun i x ->
+        Grow_int.add ox x;
+        Grow_int.add oy ky.(i))
+      kx;
+    Grow_int.add oparts (Grow_int.length ox)
+  in
+  (* A polygon of a fill, its rings kept: made invalid by snapping, with a valid source. *)
+  let flag rs =
+    let t0 = now_ns () in
+    let rs = Array.of_list rs in
+    let ring_invalid = Array.exists (fun (_, _, _, i) -> i > 0) rs in
+    let ring_made = Array.exists (fun (_, _, _, i) -> i = 1) rs in
+    let several = Array.length rs > 1 in
+    let meet =
+      several
+      &&
+      match rings_meet (Array.map (fun (kx, ky, _, _) -> (kx, ky)) rs) with
+      | Some b -> b
+      | None ->
+          st.undecided.(cls) <- st.undecided.(cls) + 1;
+          false
+    in
+    let src_meet = lazy (several && rings_meet (Array.map (fun (_, _, src, _) -> Lazy.force src) rs) <> Some false) in
+    if meet then
+      if Lazy.force src_meet then st.rings_meet_before.(cls) <- st.rings_meet_before.(cls) + 1
+      else st.rings_meet.(cls) <- st.rings_meet.(cls) + 1;
+    let r =
+      if ring_invalid || meet then begin
+        let valid_before =
+          Array.for_all
+            (fun (_, _, src, _) ->
+              let sx, sy = Lazy.force src in
+              self_intersects sx sy = Some false)
+            rs
+          && not (Lazy.force src_meet)
+        in
+        if valid_before then st.fallback.(cls) <- st.fallback.(cls) + 1
+        else begin
+          st.invalid_before.(cls) <- st.invalid_before.(cls) + 1;
+          if ring_made || (meet && not (Lazy.force src_meet)) then
+            st.invalid_before_made.(cls) <- st.invalid_before_made.(cls) + 1
+        end;
+        valid_before
+      end
+      else false
+    in
+    st.diagnostic_ns <- st.diagnostic_ns + (now_ns () - t0);
+    r
   in
   if closed then
     for p = 0 to Array.length polygons - 2 do
       let r0 = polygons.(p) and r1 = polygons.(p + 1) in
       if r1 > r0 then begin
         st.rings.(cls) <- st.rings.(cls) + (r1 - r0);
-        if part r0 ~ring:true then begin
-          for k = r0 + 1 to r1 - 1 do
-            if not (part k ~ring:true) then st.holes_dropped.(cls) <- st.holes_dropped.(cls) + 1
-          done;
-          Grow_int.add opolys (Grow_int.length oparts - 1)
-        end
-        else st.rings_dropped.(cls) <- st.rings_dropped.(cls) + 1
+        match part r0 ~ring:true with
+        | None -> st.rings_dropped.(cls) <- st.rings_dropped.(cls) + 1
+        | Some outer ->
+            let holes =
+              List.filter_map
+                (fun k ->
+                  let h = part k ~ring:true in
+                  if h = None then st.holes_dropped.(cls) <- st.holes_dropped.(cls) + 1;
+                  h)
+                (List.init (r1 - r0 - 1) (fun i -> r0 + 1 + i))
+            in
+            List.iter append (outer :: holes);
+            Grow_int.add opolys (Grow_int.length oparts - 1);
+            let f = fill && flag (outer :: holes) in
+            if f then any_flag := true;
+            Grow_int.add flags (if f then 1 else 0)
       end
     done
   else
     for k = 0 to Array.length parts - 2 do
       st.line_parts.(cls) <- st.line_parts.(cls) + 1;
-      if not (part k ~ring:false) then st.line_parts_dropped.(cls) <- st.line_parts_dropped.(cls) + 1
+      match part k ~ring:false with
+      | None -> st.line_parts_dropped.(cls) <- st.line_parts_dropped.(cls) + 1
+      | Some l -> append l
     done;
   st.vertices_removed.(cls) <- st.vertices_removed.(cls) + !removed;
   if Grow_int.length oparts = 1 then begin
@@ -754,13 +951,186 @@ let snap g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shape) : 
   end
   else
     Some
-      ( closed,
-        Grow_int.to_array ox,
-        Grow_int.to_array oy,
-        Grow_int.to_array oparts,
-        if closed then Grow_int.to_array opolys else [| 0 |] )
+      {
+        shape =
+          ( closed,
+            Grow_int.to_array ox,
+            Grow_int.to_array oy,
+            Grow_int.to_array oparts,
+            if closed then Grow_int.to_array opolys else [| 0 |] );
+        src_x = (if !any_flag then Array.concat (List.rev_map (fun s -> fst (Lazy.force s)) !srcs) else [||]);
+        src_y = (if !any_flag then Array.concat (List.rev_map (fun s -> snd (Lazy.force s)) !srcs) else [||]);
+        flagged = Array.map (fun f -> f = 1) (Grow_int.to_array flags);
+      }
 
-let transform ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
+let snap g st ~cls shape = Option.map (fun s -> s.shape) (snap_full g st ~cls shape)
+
+(* ---- The fallback for polygons that snapping made invalid ---- *)
+
+let orient2 xs ys a b c = ((xs.(b) - xs.(a)) * (ys.(c) - ys.(a))) - ((xs.(c) - xs.(a)) * (ys.(b) - ys.(a)))
+
+(* Twice the area of a polygon (vertices [0, n), rings at [rings]): outer ring minus
+   holes. *)
+let polygon_area2 xs ys rings =
+  let t = ref 0 in
+  for k = 0 to Array.length rings - 2 do
+    let a = abs (ring_area2 xs ys rings.(k) (rings.(k + 1) - rings.(k))) in
+    t := !t + if k = 0 then a else -a
+  done;
+  !t
+
+let earcut xs ys rings =
+  Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list rings) [ 0; Array.length rings - 1 ])
+
+(* Triangles covering a polygon exactly: none clockwise, their area its area (zero-area
+   ones allowed: the bridges of a clipped piece). *)
+let exact xs ys rings tris =
+  let got = ref 0 and cw = ref false in
+  for t = 0 to (Array.length tris / 3) - 1 do
+    let o = orient2 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2) in
+    if o < 0 then cw := true;
+    got := !got + o
+  done;
+  (not !cw) && !got = polygon_area2 xs ys rings
+
+(* The triangles of one polygon that snapping made invalid: its vertices [gx], [gy] on the
+   grid and [sx], [sy] before snapping (1e-7 degree, one to one), rings at [rings].
+   When earcut on the grid points covers the polygon exactly, its triangles are kept
+   ([`Earcut]: the chunk builder computes the same). Else the polygon before snapping is
+   triangulated (Build.triangles, as format 2) and its triangles are those of the grid
+   points, zero-area ones dropped ([`Fallback]); [`Earcut] too when that triangulation
+   does not cover the polygon before snapping exactly. Counted in [st]. *)
+let fallback_polygon (st : snap_stats) ~cls ~gx ~gy ~sx ~sy rings =
+  if exact gx gy rings (earcut gx gy rings) then begin
+    st.fallback_earcut_exact.(cls) <- st.fallback_earcut_exact.(cls) + 1;
+    `Earcut
+  end
+  else
+    let tris = earcut sx sy rings in
+    if not (exact sx sy rings tris) then begin
+      st.fallback_inexact.(cls) <- st.fallback_inexact.(cls) + 1;
+      `Earcut
+    end
+    else begin
+      let kept = Grow_int.create () in
+      for t = 0 to (Array.length tris / 3) - 1 do
+        let a = tris.(3 * t) and b = tris.((3 * t) + 1) and c = tris.((3 * t) + 2) in
+        let o = orient2 gx gy a b c in
+        if o = 0 then st.fallback_dropped.(cls) <- st.fallback_dropped.(cls) + 1
+        else begin
+          if o < 0 then begin
+            st.fallback_flipped.(cls) <- st.fallback_flipped.(cls) + 1;
+            st.fallback_flipped_area2.(cls) <- st.fallback_flipped_area2.(cls) - o
+          end;
+          Grow_int.add kept a;
+          Grow_int.add kept b;
+          Grow_int.add kept c
+        end
+      done;
+      `Fallback (Grow_int.to_array kept)
+    end
+
+(* The triangles of a row whose polygon [p] has the positions before snapping [src p]
+   ([None]: earcut on the grid points, as the chunk builder does), or [[||]] when no
+   polygon uses the fallback (the chunk builder then triangulates the row). *)
+let row_triangles st ~cls ((_, xs, ys, parts, polygons) : shape) src =
+  let t0 = now_ns () in
+  let out = Grow_int.create () and used = ref false in
+  for p = 0 to Array.length polygons - 2 do
+    let r0 = polygons.(p) and r1 = polygons.(p + 1) in
+    let v0 = parts.(r0) and v1 = parts.(r1) in
+    let rings = Array.init (r1 - r0 + 1) (fun k -> parts.(r0 + k) - v0) in
+    let gx = Array.sub xs v0 (v1 - v0) and gy = Array.sub ys v0 (v1 - v0) in
+    let tris =
+      match src p with
+      | None -> earcut gx gy rings
+      | Some (sx, sy) -> (
+          match fallback_polygon st ~cls ~gx ~gy ~sx ~sy rings with
+          | `Fallback t ->
+              used := true;
+              t
+          | `Earcut -> earcut gx gy rings)
+    in
+    Array.iter (fun i -> Grow_int.add out (i + v0)) tris
+  done;
+  st.fallback_ns <- st.fallback_ns + (now_ns () - t0);
+  if !used then Grow_int.to_array out else [||]
+
+(* The positions before snapping of the vertices of polygon [p] of a piece of [whole]
+   (snapped, [src_x], [src_y]) cut on the cell [rect] from polygon [wp] of [whole]. A
+   vertex on the cell's border (a cut point, a corner, or a vertex lying there) is a grid
+   point: it stays where it is (in 1e-7 degree, {!lon_of_grid}). A vertex inside the cell
+   is a vertex of the source polygon at the same grid point; when several snapped to
+   it, the one that follows the previous vertex matched along its ring. [None] when a
+   vertex inside matches none. *)
+let piece_sources g (sn : snapped) ~wp ~(rect : Clip.rect) ((_, xs, ys, parts, polygons) : shape) p =
+  let _, wxs, wys, wparts, wpolys = sn.shape in
+  let ring_of = Hashtbl.create 64 in
+  let tbl = Hashtbl.create 256 in
+  for k = wpolys.(wp) to wpolys.(wp + 1) - 1 do
+    for v = wparts.(k) to wparts.(k + 1) - 1 do
+      Hashtbl.replace ring_of v k;
+      Hashtbl.add tbl (wxs.(v), wys.(v)) v
+    done
+  done;
+  (* Steps along its ring from [a] to [b] (forward), [max_int] on another ring. *)
+  let dist a b =
+    let k = Hashtbl.find ring_of a in
+    if Hashtbl.find ring_of b <> k then max_int
+    else
+      let n = wparts.(k + 1) - wparts.(k) in
+      (b - a + n) mod n
+  in
+  let r0 = polygons.(p) and r1 = polygons.(p + 1) in
+  let v0 = parts.(r0) and v1 = parts.(r1) in
+  let sx = Array.make (v1 - v0) 0 and sy = Array.make (v1 - v0) 0 in
+  let exception Unmatched in
+  try
+    for k = r0 to r1 - 1 do
+      let a = parts.(k) and n = parts.(k + 1) - parts.(k) in
+      let border v = xs.(v) = rect.xmin || xs.(v) = rect.xmax || ys.(v) = rect.ymin || ys.(v) = rect.ymax in
+      let cands v = Hashtbl.find_all tbl (xs.(v), ys.(v)) in
+      (* Start at a vertex inside the cell with one candidate. *)
+      let start = ref (-1) in
+      for i = n - 1 downto 0 do
+        let v = a + i in
+        if (not (border v)) && List.length (cands v) = 1 then start := i
+      done;
+      let prev = ref (-1) in
+      for j = 0 to n - 1 do
+        let v = a + ((max 0 !start + j) mod n) in
+        if border v then begin
+          sx.(v - v0) <- lon_of_grid g xs.(v);
+          sy.(v - v0) <- lat_of_grid g ys.(v)
+        end
+        else begin
+          let c =
+            match cands v with
+            | [] -> raise Unmatched
+            | [ c ] -> c
+            | c :: _ as l when !prev < 0 -> List.fold_left min c l
+            | l ->
+                List.fold_left
+                  (fun best c ->
+                    let d = dist !prev c and db = dist !prev best in
+                    if d > 0 && (db = 0 || d < db) then c else best)
+                  (List.hd l) l
+          in
+          prev := c;
+          sx.(v - v0) <- sn.src_x.(c);
+          sy.(v - v0) <- sn.src_y.(c)
+        end
+      done
+    done;
+    Some (sx, sy)
+  with Unmatched -> None
+
+(* The shapes a feature becomes, each with its fallback triangles ([[||]]: none, earcut
+   on the stored points), and whether it was shattered. With a grid, the fallback is
+   decided per polygon before shattering ({!snap_full}) and applied per row after it: to
+   the whole shape, or to each piece of a flagged polygon, whose vertices are matched to
+   the source's ({!piece_sources}). *)
+let transform_full ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
   let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
   let simplified =
     if tier.tolerance_px > 0. then simplify ~tolerance:(tolerance_m tier /. unit_m) ~snap:tier.snap shape
@@ -781,8 +1151,8 @@ let transform ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
      the coordinates of the source), then shattered on cells of the grid. *)
   let snapped =
     match grid with
-    | None -> fun shape -> Some shape
-    | Some (g, st) -> snap g st ~cls
+    | None -> fun shape -> Some { shape; src_x = [||]; src_y = [||]; flagged = [||] }
+    | Some (g, st) -> snap_full g st ~cls
   in
   let cell =
     match grid with
@@ -796,7 +1166,7 @@ let transform ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
      Mercator metres; as wide, grid_m), so that shattering makes as many pieces. *)
   let shatter ~cell ~outline_only shape =
     match grid with
-    | None -> shatter ~cell ~outline_only shape
+    | None -> shatter_full ~cell ~outline_only shape
     | Some (g, _) ->
         let ox = Float.to_int (Float.round (g.frame.origin_x /. g.quantum))
         and oy = Float.to_int (Float.round (g.frame.origin_y /. g.quantum)) in
@@ -808,7 +1178,15 @@ let transform ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
         let x0, y0, x1, y1 = bounds xs ys in
         if floor_div (x0 + ox) cell = floor_div (x1 + ox) cell && floor_div (y0 + oy) cell_y = floor_div (y1 + oy) cell_y
         then None
-        else Option.map (List.map (shift (-ox) (-oy))) (shatter ~cell ~cell_y ~outline_only (shift ox oy shape))
+        else
+          let back (piece, info) =
+            ( shift (-ox) (-oy) piece,
+              Option.map
+                (fun ((r : Clip.rect), src) ->
+                  ({ Clip.xmin = r.xmin - ox; xmax = r.xmax - ox; ymin = r.ymin - oy; ymax = r.ymax - oy }, src))
+                info )
+          in
+          Option.map (List.map back) (shatter_full ~cell ~cell_y ~outline_only (shift ox oy shape))
   in
   match simplified with
   | None -> ([], false)
@@ -816,12 +1194,49 @@ let transform ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
   | Some shape -> (
       match snapped shape with
       | None -> ([], false)
-      | Some shape -> (
-          if fill && stroke then ([ shape ], false)
+      | Some sn -> (
+          let shape = sn.shape in
+          let flagged = Array.exists Fun.id sn.flagged in
+          let whole () =
+            match grid with
+            | Some (_, st) when flagged ->
+                let _, _, _, parts, polygons = shape in
+                row_triangles st ~cls shape (fun p ->
+                    if sn.flagged.(p) then
+                      let v0 = parts.(polygons.(p)) and v1 = parts.(polygons.(p + 1)) in
+                      Some (Array.sub sn.src_x v0 (v1 - v0), Array.sub sn.src_y v0 (v1 - v0))
+                    else None)
+            | _ -> [||]
+          in
+          if fill && stroke then ([ (shape, whole ()) ], false)
           else
             match shatter ~cell ~outline_only:(not fill) shape with
-            | None -> ([ shape ], false)
-            | Some pieces -> (pieces, true)))
+            | None -> ([ (shape, whole ()) ], false)
+            | Some pieces ->
+                ( List.map
+                    (fun (piece, info) ->
+                      match (grid, info) with
+                      | Some (g, st), Some (rect, src) when flagged ->
+                          let t =
+                            row_triangles st ~cls piece (fun p ->
+                                if sn.flagged.(src.(p)) then begin
+                                  match piece_sources g sn ~wp:src.(p) ~rect piece p with
+                                  | Some s -> Some s
+                                  | None ->
+                                      st.fallback_unmatched.(cls) <- st.fallback_unmatched.(cls) + 1;
+                                      None
+                                end
+                                else None)
+                          in
+                          if t <> [||] then st.fallback_pieces.(cls) <- st.fallback_pieces.(cls) + 1;
+                          (piece, t)
+                      | _ -> (piece, [||]))
+                    pieces,
+                  true )))
+
+let transform ?grid tier ~cls shape =
+  let l, cut = transform_full ?grid tier ~cls shape in
+  (List.map fst l, cut)
 
 (* ---- Building a tier table ---- *)
 
@@ -931,6 +1346,7 @@ module Piece = struct
   let max_lon = Table.int def "max_lon"
   let max_lat = Table.int def "max_lat"
   let hilbert = Table.int def "hilbert"
+  let fallback = Table.list def Type.int "fallback_triangles"
 end
 
 let k_col = col ~ty:Type.int "k"
@@ -1021,13 +1437,13 @@ let transformed ?grid stats tier q =
                      Slice.get_int_array parts_c row,
                      Slice.get_int_array polygons_c row )
                  in
-                 let pieces, cut = transform ~grid:(g, st.l_snap) tier ~cls shape in
+                 let pieces, cut = transform_full ~grid:(g, st.l_snap) tier ~cls shape in
                  if pieces = [] then st.l_dropped <- st.l_dropped + 1
                  else begin
                    if cut then st.l_shattered <- st.l_shattered + 1;
                    let source = no_simplify && has_box && not cut in
                    List.iter
-                     (fun ((closed, xs', ys, parts, polygons) : shape) ->
+                     (fun (((closed, xs', ys, parts, polygons) : shape), fallback) ->
                        let nv = Array.length xs' in
                        st.l_rows <- st.l_rows + 1;
                        st.l_vertices_out <- st.l_vertices_out + nv;
@@ -1056,7 +1472,8 @@ let transformed ?grid stats tier q =
                            Record.set o Piece.min_lat y0;
                            Record.set o Piece.max_lon x1;
                            Record.set o Piece.max_lat y1;
-                           Record.set o Piece.hilbert hilbert))
+                           Record.set o Piece.hilbert hilbert;
+                           Record.set_int_array o Piece.fallback fallback))
                      pieces
                  end
                end
@@ -1085,7 +1502,8 @@ let transformed ?grid stats tier q =
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;
                    Record.set o Piece.max_lat y1;
-                   Record.set o Piece.hilbert (Slice.Int.get hilbert_v row))
+                   Record.set o Piece.hilbert (Slice.Int.get hilbert_v row);
+                   Record.set_int_array o Piece.fallback [||])
              end
              else begin
                let xs = Slice.get_int_array lons_c row in
@@ -1120,7 +1538,8 @@ let transformed ?grid stats tier q =
                          Record.set o Piece.min_lat y0;
                          Record.set o Piece.max_lon x1;
                          Record.set o Piece.max_lat y1;
-                         Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))))
+                         Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
+                         Record.set_int_array o Piece.fallback [||]))
                    pieces
                end
              end
@@ -1164,7 +1583,8 @@ let transformed ?grid stats tier q =
                          Record.set o Piece.min_lat y0;
                          Record.set o Piece.max_lon x1;
                          Record.set o Piece.max_lat y1;
-                         Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))))
+                         Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
+                         Record.set_int_array o Piece.fallback [||]))
                    pieces
                end
              end
@@ -1187,6 +1607,7 @@ let transformed ?grid stats tier q =
          Piece.max_lon;
          Piece.max_lat;
          Piece.hilbert;
+         Piece.fallback;
        ]
 
 let build ?lines ?grid db tables ~index tier =

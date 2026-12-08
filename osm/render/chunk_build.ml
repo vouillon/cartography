@@ -10,6 +10,7 @@ type options = {
   labels : bool;
   label_bytes : int;
   format_v3 : bool;
+  check_fills : bool;
 }
 
 let default_options =
@@ -21,6 +22,7 @@ let default_options =
     labels = true;
     label_bytes = 32 * 1024;
     format_v3 = false;
+    check_fills = false;
   }
 
 type fill_stats = {
@@ -29,11 +31,21 @@ type fill_stats = {
   uncovered : int array;
   area2 : int array;
   area2_error : int array;
+  fallback : int array;
+  fallback_uncovered : int array;
 }
 
 let new_fill_stats () =
   let z () = Array.make Style.count 0 in
-  { filled = z (); zero_area = z (); uncovered = z (); area2 = z (); area2_error = z () }
+  {
+    filled = z ();
+    zero_area = z ();
+    uncovered = z ();
+    area2 = z ();
+    area2_error = z ();
+    fallback = z ();
+    fallback_uncovered = z ();
+  }
 
 type tier_stats = {
   tier : Tiers.stats;
@@ -52,6 +64,7 @@ type tier_stats = {
   chunk_seconds : float;
   chunk_wall_seconds : float;
   triangulation_seconds : float;
+  oracle_seconds : float;
   fills : fill_stats;
 }
 
@@ -479,12 +492,12 @@ let encode_labels ~tier labels : Map_labels.t =
 
 (* Per-domain triangulation timer and fill counts: avoids contending on a single shared
    Atomic across domains on every filled polygon. *)
-type tri_local = { mutable ns : int; fills : fill_stats }
+type tri_local = { mutable ns : int; mutable oracle_ns : int; fills : fill_stats }
 
 let tri_timer_counter = Atomic.make 0
 
 let tri_timer_dls : (int * tri_local) ref Domain.DLS.key =
-  Domain.DLS.new_key (fun () -> ref (-1, { ns = 0; fills = new_fill_stats () }))
+  Domain.DLS.new_key (fun () -> ref (-1, { ns = 0; oracle_ns = 0; fills = new_fill_stats () }))
 
 type tri_timer = { tid : int; tlock : Mutex.t; mutable tlocals : tri_local list }
 
@@ -496,13 +509,14 @@ let tri_local (tm : tri_timer) =
   let id, r = !cell in
   if id = tm.tid then r
   else begin
-    let r = { ns = 0; fills = new_fill_stats () } in
+    let r = { ns = 0; oracle_ns = 0; fills = new_fill_stats () } in
     cell := (tm.tid, r);
     Mutex.protect tm.tlock (fun () -> tm.tlocals <- r :: tm.tlocals);
     r
   end
 
 let tri_total_ns (tm : tri_timer) = List.fold_left (fun acc r -> acc + r.ns) 0 tm.tlocals
+let oracle_total_ns (tm : tri_timer) = List.fold_left (fun acc r -> acc + r.oracle_ns) 0 tm.tlocals
 
 let tri_fills (tm : tri_timer) =
   let s = new_fill_stats () in
@@ -513,7 +527,9 @@ let tri_fills (tm : tri_timer) =
       add s.zero_area r.fills.zero_area;
       add s.uncovered r.fills.uncovered;
       add s.area2 r.fills.area2;
-      add s.area2_error r.fills.area2_error)
+      add s.area2_error r.fills.area2_error;
+      add s.fallback r.fills.fallback;
+      add s.fallback_uncovered r.fills.fallback_uncovered)
     tm.tlocals;
   s
 
@@ -523,7 +539,7 @@ let tri_fills (tm : tri_timer) =
    feature is [uncovered] when a triangle is wound clockwise or when the triangles' area
    differs from its polygons' (outer rings minus holes), which earcut gives exactly on a
    simple polygon whose holes lie inside it. *)
-let check_fill (st : fill_stats) ~on_grid ~cls lons lats parts polygons tris =
+let check_fill (st : fill_stats) ~on_grid ~fallback ~cls lons lats parts polygons tris =
   let xs = Array.of_list lons and ys = Array.of_list lats in
   let parts = Array.of_list parts and polygons = Array.of_list polygons in
   let want = ref 0 in
@@ -544,26 +560,53 @@ let check_fill (st : fill_stats) ~on_grid ~cls lons lats parts polygons tris =
     | _ -> ()
   in
   go tris;
-  st.filled.(cls) <- st.filled.(cls) + 1;
   st.zero_area.(cls) <- st.zero_area.(cls) + !zero;
   st.area2.(cls) <- st.area2.(cls) + !want;
   st.area2_error.(cls) <- st.area2_error.(cls) + abs (!got - !want);
-  if !clockwise || !got <> !want then st.uncovered.(cls) <- st.uncovered.(cls) + 1;
+  if !clockwise || !got <> !want then begin
+    st.uncovered.(cls) <- st.uncovered.(cls) + 1;
+    if fallback then st.fallback_uncovered.(cls) <- st.fallback_uncovered.(cls) + 1
+  end;
   if on_grid then List.rev !kept else tris
 
-let triangulate ~timer ~on_grid =
+(* Without the oracle: only the zero-area triangles dropped [~on_grid]. *)
+let drop_zero_area ~on_grid lons lats tris =
+  if not on_grid then tris
+  else begin
+    let xs = Array.of_list lons and ys = Array.of_list lats in
+    let rec go acc = function
+      | a :: b :: c :: rest ->
+          let o = ((xs.(b) - xs.(a)) * (ys.(c) - ys.(a))) - ((xs.(c) - xs.(a)) * (ys.(b) - ys.(a))) in
+          go (if o <> 0 then c :: b :: a :: acc else acc) rest
+      | _ -> List.rev acc
+    in
+    go [] tris
+  end
+
+(* The triangles of a fill: the fallback's of the tier table ({!Tiers.snap_full}) when
+   there are, else earcut on the row's points; then the oracle ([check]) or, without it,
+   the zero-area triangles dropped on the grid. *)
+let triangulate ~timer ~on_grid ~check =
   E.func "triangulate" Type.(list int)
     [
       (Type.int, T.cls); (Type.bool, T.closed); (Type.(list int), T.lons); (Type.(list int), T.lats);
-      (Type.(list int), T.parts); (Type.(list int), T.polygons);
+      (Type.(list int), T.parts); (Type.(list int), T.polygons); (Type.(list int), T.fallback);
     ]
-    (fun cls closed lons lats parts polygons ->
+    (fun cls closed lons lats parts polygons fallback ->
       if closed && Style.has_fill cls then begin
-        let t0 = Unix.gettimeofday () in
-        let r = Build.triangles lons lats parts polygons in
         let acc = tri_local timer in
-        acc.ns <- acc.ns + int_of_float ((Unix.gettimeofday () -. t0) *. 1e9);
-        check_fill acc.fills ~on_grid ~cls lons lats parts polygons r
+        let t0 = Unix.gettimeofday () in
+        let r = if fallback <> [] then fallback else Build.triangles lons lats parts polygons in
+        let t1 = Unix.gettimeofday () in
+        acc.ns <- acc.ns + int_of_float ((t1 -. t0) *. 1e9);
+        acc.fills.filled.(cls) <- acc.fills.filled.(cls) + 1;
+        if fallback <> [] then acc.fills.fallback.(cls) <- acc.fills.fallback.(cls) + 1;
+        let r =
+          if check then check_fill acc.fills ~on_grid ~fallback:(fallback <> []) ~cls lons lats parts polygons r
+          else drop_zero_area ~on_grid lons lats r
+        in
+        acc.oracle_ns <- acc.oracle_ns + int_of_float ((Unix.gettimeofday () -. t1) *. 1e9);
+        r
       end
       else [])
 
@@ -692,7 +735,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             end
           in
           let tri_col = col ~ty:ints "triangles" in
-          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~timer ~on_grid:options.format_v3) in
+          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~timer ~on_grid:options.format_v3 ~check:options.check_fills) in
           Q.iter_batches
             (fun b ->
               let n = Batch.length b in
@@ -770,6 +813,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               chunk_seconds = Sys.time () -. c1;
               chunk_wall_seconds = Unix.gettimeofday () -. w1;
               triangulation_seconds = float (tri_total_ns timer) *. 1e-9;
+              oracle_seconds = float (oracle_total_ns timer) *. 1e-9;
               fills = tri_fills timer;
             }
             :: !stats)

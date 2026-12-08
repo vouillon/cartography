@@ -54,6 +54,11 @@ type options = {
   labels : bool;  (** Labels (default [true]); without, every tier has no label chunk. *)
   label_bytes : int;  (** Label chunk size to aim for (default 32 kB). *)
   format_v3 : bool;  (** Emit geometry chunks in format v3 (default [false]). *)
+  check_fills : bool;
+      (** The coverage oracle on every fill's triangles ({!fill_stats}; default [false]:
+          it costs about 2% of a build, Luxembourg; [osmq render-chunks] turns it on with
+          [--format-v3]). Without it, [fills] counts only the features filled and the
+          fallback's rows, and format v3 still drops the zero-area triangles. *)
 }
 
 val default_options : options
@@ -69,6 +74,10 @@ type fill_stats = {
           holes); earcut covers a simple polygon with its holes inside exactly. *)
   area2 : int array;  (** Twice the polygons' area, in the units triangulated (format 2: 1e-7 degree; v3: grid units). *)
   area2_error : int array;  (** Twice the sum over features of |triangles' area - polygons' area|. *)
+  fallback : int array;
+      (** Format v3: rows triangulated with the fallback for polygons that snapping made
+          invalid ({!Tiers.snap_full}, the tier table's [fallback_triangles]). *)
+  fallback_uncovered : int array;  (** Of those, the rows not covered exactly. *)
 }
 
 type tier_stats = {
@@ -92,6 +101,9 @@ type tier_stats = {
   triangulation_seconds : float;
       (** Wall-clock time of the triangulation calls, summed over the domains running
           them. *)
+  oracle_seconds : float;
+      (** Time in the coverage oracle (or, without it, the zero-area drop), summed over
+          the domains. *)
   fills : fill_stats;
   (** With format v3, the tier table's snapping counts are in [tier.snap]. *)
 }

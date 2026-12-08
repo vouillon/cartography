@@ -24,7 +24,7 @@ let memory (m : Memory.usage) =
   Printf.sprintf "peak anon %.2f GB (heap %.2f), mapped %.2f GB, budget %.2f GB" (gb m.anon) (gb m.heap)
     (gb (m.file + m.shmem)) (gb m.reserved)
 
-let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb format_v3 work
+let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb format_v3 check_fills work
     memory_budget domains =
   guard (fun () ->
       Option.iter Config.set_domains domains;
@@ -71,6 +71,8 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           labels;
           label_bytes = label_kb * 1024;
           format_v3;
+          (* The oracle costs about 2% of a build: on by default with format v3 only. *)
+          check_fills = Option.value check_fills ~default:format_v3;
         }
       in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
@@ -142,13 +144,34 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
             Printf.printf "      grid: rings dropped %s; holes dropped %s; line parts dropped %s; features dropped %s\n"
               (by_class g.rings_dropped) (by_class g.holes_dropped) (by_class g.line_parts_dropped) (by_class g.features_dropped);
             Printf.printf "      grid: fill rings self-intersecting after snapping %s, already before %s, undecided %s\n"
-              (by_class g.self_intersecting) (by_class g.self_intersecting_before) (by_class g.undecided)
+              (by_class g.self_intersecting) (by_class g.self_intersecting_before) (by_class g.undecided);
+            Printf.printf "      grid: polygons whose rings meet after snapping %s, already before %s\n" (by_class g.rings_meet)
+              (by_class g.rings_meet_before);
+            Printf.printf
+              "      grid: polygons invalid after snapping, source valid (fallback) %s, source invalid (as before) %s, of which with rings snapping made invalid %s\n"
+              (by_class g.fallback) (by_class g.invalid_before) (by_class g.invalid_before_made);
+            Printf.printf
+              "      fallback: pieces %s; earcut on the grid exact (kept) %s; source triangulation inexact %s; piece vertices unmatched %s\n"
+              (by_class g.fallback_pieces) (by_class g.fallback_earcut_exact) (by_class g.fallback_inexact)
+              (by_class g.fallback_unmatched);
+            Printf.printf "      fallback: triangles dropped (zero area) %s; clockwise %s (twice their area %d grid units)\n"
+              (by_class g.fallback_dropped) (by_class g.fallback_flipped) (total g.fallback_flipped_area2);
+            Printf.printf "      grid: %.2f s in the self-intersection tests, %.2f s in the fallback (summed over domains)\n"
+              (float g.diagnostic_ns *. 1e-9) (float g.fallback_ns *. 1e-9)
           end;
           let f = s.fills in
           let a2 = Array.fold_left ( + ) 0 f.area2 and e2 = Array.fold_left ( + ) 0 f.area2_error in
-          Printf.printf "      fills: %d triangulated; zero-area triangles %s; not covered exactly %s (area error %.2e of %.2e)\n"
-            (Array.fold_left ( + ) 0 f.filled) (by_class f.zero_area) (by_class f.uncovered)
-            (float e2 /. float (max 1 a2)) (float a2))
+          if options.check_fills then
+            Printf.printf
+              "      fills: %d triangulated; zero-area triangles %s; not covered exactly %s (area error %.2e of %.2e); oracle %.2f s\n"
+              (Array.fold_left ( + ) 0 f.filled) (by_class f.zero_area) (by_class f.uncovered)
+              (float e2 /. float (max 1 a2)) (float a2) s.oracle_seconds
+          else
+            Printf.printf "      fills: %d triangulated (no oracle; %.2f s dropping zero-area triangles)\n"
+              (Array.fold_left ( + ) 0 f.filled) s.oracle_seconds;
+          if format_v3 then
+            Printf.printf "      fills: %s rows with the fallback's triangles%s\n" (by_class f.fallback)
+              (if options.check_fills then ", not covered exactly " ^ by_class f.fallback_uncovered else ""))
         stats.tiers;
       Option.iter
         (fun (s : Osm_render.Labels.stats) ->
@@ -216,6 +239,15 @@ let render_chunks_cmd =
   let format_v3 =
     Arg.(value & flag & info [ "format-v3" ] ~doc:"Emit geometry chunks in map chunk format v3 (experimental).")
   in
+  let check_fills =
+    Arg.(
+      value
+      & vflag None
+          [
+            (Some true, info [ "check-fills" ] ~doc:"Check every fill's triangles against its polygons (the coverage oracle; the default with --format-v3).");
+            (Some false, info [ "no-check-fills" ] ~doc:"Do not run the coverage oracle (the default without --format-v3).");
+          ])
+  in
   let work =
     Arg.(
       value
@@ -239,6 +271,6 @@ let render_chunks_cmd =
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
       $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ labels $ label_kb $ format_v3
-      $ work $ memory $ domains)
+      $ check_fills $ work $ memory $ domains)
 
 let cmds = [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd ]

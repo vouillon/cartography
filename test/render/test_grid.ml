@@ -13,6 +13,8 @@
    - shattered on small cells of the grid: pieces on the grid whose rings have 3 vertices
      or more, no repeated vertex and an area (spikes allowed: Clip's bridges along the
      cell's border), their area the polygon's up to the rounding of the cut points.
+   Then polygons that snapping makes invalid, given the fallback triangulation
+   (Tiers.transform_full; see test_fallback below).
    The extracts are checked in test_chunks (format-v3 maps). *)
 
 module Tiers = Osm_render.Tiers
@@ -237,9 +239,192 @@ let test_random () =
   check "grid: enough valid, invalid and shattered cases" (valid > 1000 && invalid > 20 && cut > 300)
     (Printf.sprintf "%d %d %d" valid invalid cut)
 
+(* ---- The fallback for polygons that snapping makes invalid ---- *)
+
+(* Small polygons, 3 to 12 quanta across, so that snapping often makes them cross or
+   touch themselves: stars with holes, and stars of 20 to 80 deep spikes; valid before
+   snapping (stars around their centre, holes inside). For each, whole (a tier whose cells are large) and shattered on cells of 2 to
+   9 quanta, the rows that carry fallback triangles (Tiers.transform_full) are checked:
+   - every index in range, no triangle of zero area on the grid;
+   - whole: the triangles are a triangulation's, moved: their signed areas add up to the
+     snapped rings' areas exactly (each ring counted with the orientation the
+     triangulation before snapping gives it); their total area, signed and absolute,
+     differs from the polygon's before snapping (projected, in grid units) by no more
+     than moving each vertex by half a quantum on each axis allows (the polygon's
+     perimeter, or each triangle's, times sqrt 2 / 2, and the squares);
+   - shattered: the pieces' signed areas add up to the polygon's before snapping within
+     that bound plus the cut points' rounding (the pieces' boundary length). *)
+
+type fcase = { fq : float; frings : (int * int) list list; fcells : int }
+
+let fgen st =
+  let fq = [| 0.1; 1.; 10. |].(Random.State.int st 3) in
+  let unit = fq /. 0.0111 in
+  let size = max 20 (int_of_float (unit *. float (int_in st 3 12))) in
+  (* Deep spikes, many vertices: snapping makes edges cross, not only touch. *)
+  let rings =
+    if Random.State.bool st then Gen.simple_polygon st ~size ~max_holes:2
+    else [ Gen.star st ~cx:0 ~cy:0 ~rmin:(size / 5) ~rmax:size ~n:(int_in st 20 80) ]
+  in
+  { fq; frings = List.map (List.map (fun (x, y) -> (lon0 + x, lat0 + y))) rings; fcells = int_in st 2 9 }
+
+let fprint c =
+  Printf.sprintf "q %g, cells %d, rings %s" c.fq c.fcells
+    (String.concat " | " (List.map (fun r -> String.concat " " (List.map (fun (x, y) -> Printf.sprintf "%d,%d" x y) r)) c.frings))
+
+let fstats = ref (0, 0, 0, 0)
+
+(* Projected position before snapping, in grid units (floats). *)
+let proj q (lon, lat) =
+  ( (Mercator.x_of_lon (float lon *. 1e-7) -. frame.origin_x) /. q,
+    (Mercator.y_of_lat (float lat *. 1e-7) -. frame.origin_y) /. q )
+
+let r_half = Float.sqrt 2. /. 2.
+
+let check_fallback c =
+  let g = grid c.fq in
+  let ok = ref true in
+  let fail fmt = Printf.ksprintf (fun s -> if !ok then Printf.printf "     %s\n" s; ok := false) fmt in
+  let poly = shape_of_rings c.frings in
+  let src_rings = List.map Array.of_list c.frings in
+  let a2 xs ys a n =
+    let s = ref 0. in
+    for i = 0 to n - 1 do
+      let j = if i = n - 1 then 0 else i + 1 in
+      s := !s +. ((xs.(a + i) *. ys.(a + j)) -. (xs.(a + j) *. ys.(a + i)))
+    done;
+    !s
+  in
+  (* The polygon before snapping, projected: area, perimeter, vertices. *)
+  let pr = List.map (Array.map (proj c.fq)) src_rings in
+  let area_u =
+    List.fold_left ( +. ) 0.
+      (List.mapi (fun k r -> let a = Float.abs (a2 (Array.map fst r) (Array.map snd r) 0 (Array.length r)) /. 2. in if k = 0 then a else -.a) pr)
+  in
+  let perim_u, nv_u =
+    List.fold_left
+      (fun (p, n) r ->
+        let m = Array.length r in
+        let l = ref 0. in
+        for i = 0 to m - 1 do
+          let (x0, y0), (x1, y1) = (r.(i), r.((i + 1) mod m)) in
+          l := !l +. Float.hypot (x1 -. x0) (y1 -. y0)
+        done;
+        (p +. !l, n + m))
+      (0., 0) pr
+  in
+  let vertex_bound = (r_half *. perim_u) +. (float nv_u *. r_half *. r_half /. 2.) +. (1e-6 *. area_u) +. 1e-6 in
+  let signed_area2 xs ys tris =
+    let s = ref 0 in
+    for t = 0 to (Array.length tris / 3) - 1 do
+      let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+      let o = ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) in
+      s := !s + o
+    done;
+    !s
+  in
+  let check_row ((_, xs, ys, _, _) : Tiers.shape) tris =
+    let n = Array.length xs in
+    if Array.length tris mod 3 <> 0 then fail "triangle indices not a multiple of 3";
+    Array.iter (fun i -> if i < 0 || i >= n then fail "index %d out of range (%d points)" i n) tris;
+    for t = 0 to (Array.length tris / 3) - 1 do
+      let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+      if a >= 0 && a < n && b >= 0 && b < n && d >= 0 && d < n then
+        if ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) = 0 then
+          fail "a triangle of zero area"
+    done
+  in
+  let st = Tiers.new_snap_stats () in
+  (match Tiers.snap_full g st ~cls:wood poly with
+  | None -> ()
+  | Some sn when not (Array.exists Fun.id sn.flagged) -> ()
+  | Some sn ->
+      (* Whole: a tier whose cells hold the polygon. *)
+      let tier = { Tiers.defaults.(3) with grid_px = 1e6 } in
+      let rows, cut = Tiers.transform_full ~grid:(g, Tiers.new_snap_stats ()) tier ~cls:wood poly in
+      if cut then fail "shattered on large cells";
+      let w, sh, p, f = !fstats in
+      fstats := (w + 1, sh, p, f);
+      List.iter
+        (fun (((_, xs, ys, parts, _) as row : Tiers.shape), tris) ->
+          if tris <> [||] then begin
+            let w, sh, p, f = !fstats in
+            fstats := (w, sh, p, f + 1);
+            check_row row tris;
+            (* Each ring with the orientation the triangulation before snapping gives it. *)
+            let want =
+              List.fold_left ( + ) 0
+                (List.init (Array.length parts - 1) (fun k ->
+                     let a = parts.(k) and m = parts.(k + 1) - parts.(k) in
+                     let src = Tiers.ring_area2 sn.src_x sn.src_y a m in
+                     let role = if k = 0 then 1 else -1 in
+                     role * compare src 0 * Tiers.ring_area2 xs ys a m))
+            in
+            let got = signed_area2 xs ys tris in
+            if got <> want then fail "triangles' signed area %d, rings' %d" got want;
+            if Float.abs ((float got /. 2.) -. area_u) > vertex_bound then
+              fail "signed area %.2f, before snapping %.2f (bound %.2f)" (float got /. 2.) area_u vertex_bound;
+            (* Absolute: each triangle, before snapping, moved. *)
+            let abs_area = ref 0. and tri_bound = ref 0. in
+            let ux = Array.map2 (fun x y -> fst (proj c.fq (x, y))) sn.src_x sn.src_y
+            and uy = Array.map2 (fun x y -> snd (proj c.fq (x, y))) sn.src_x sn.src_y in
+            for t = 0 to (Array.length tris / 3) - 1 do
+              let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+              let o = ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) in
+              abs_area := !abs_area +. (Float.abs (float o) /. 2.);
+              let l i j = Float.hypot (ux.(j) -. ux.(i)) (uy.(j) -. uy.(i)) in
+              tri_bound := !tri_bound +. (r_half *. (l a b +. l b d +. l d a)) +. (2. *. r_half *. r_half)
+            done;
+            if Float.abs (!abs_area -. area_u) > !tri_bound +. (1e-6 *. area_u) +. 1e-6 then
+              fail "absolute area %.2f, before snapping %.2f (bound %.2f)" !abs_area area_u !tri_bound
+          end)
+        rows;
+      (* Shattered on small cells. *)
+      let tier = { Tiers.defaults.(3) with grid_px = float c.fcells *. c.fq /. Tiers.pixel_m 16. } in
+      let rows, cut = Tiers.transform_full ~grid:(g, Tiers.new_snap_stats ()) tier ~cls:wood poly in
+      if cut then begin
+        let w, sh, p, f = !fstats in
+        fstats := (w, sh + 1, p, f);
+        let total = ref 0 and len = ref 0. in
+        List.iter
+          (fun (((_, xs, ys, parts, polygons) as row : Tiers.shape), tris) ->
+            for k = 0 to Array.length parts - 2 do
+              let m = parts.(k + 1) - parts.(k) in
+              for i = 0 to m - 1 do
+                let i' = parts.(k) + ((i + 1) mod m) and i = parts.(k) + i in
+                len := !len +. Float.hypot (float (xs.(i') - xs.(i))) (float (ys.(i') - ys.(i)))
+              done
+            done;
+            if tris <> [||] then begin
+              let w, sh, p, f = !fstats in
+              fstats := (w, sh, p + 1, f);
+              check_row row tris;
+              total := !total + signed_area2 xs ys tris
+            end
+            else begin
+              let t = Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list parts) (Array.to_list polygons)) in
+              total := !total + signed_area2 xs ys t
+            end)
+          rows;
+        if Float.abs ((float !total /. 2.) -. area_u) > vertex_bound +. !len then
+          fail "pieces' area %.2f, before snapping %.2f (bound %.2f + %.2f)" (float !total /. 2.) area_u vertex_bound !len
+      end);
+  !ok
+
+let test_fallback () =
+  let t = QCheck.Test.make ~name:"grid: fallback" ~count:3000 (QCheck.make ~print:fprint fgen) check_fallback in
+  let code = QCheck_base_runner.run_tests ~verbose:false ~rand:(Random.State.make [| 11 |]) [ t ] in
+  let flagged, shattered, pieces, whole = !fstats in
+  Printf.printf "     %d polygons made invalid by snapping, %d whole with fallback triangles; %d shattered, %d pieces with fallback triangles\n"
+    flagged whole shattered pieces;
+  check "grid: fallback triangles in range, none of zero area, a triangulation moved, area within the snapping's bound" (code = 0) "";
+  check "grid: enough fallback cases, whole and in pieces" (whole > 100 && pieces > 50)
+    (Printf.sprintf "%d whole, %d pieces" whole pieces)
+
 let () =
   test_clean_ring ();
   test_random ();
+  test_fallback ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;
     exit 1

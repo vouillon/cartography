@@ -2219,11 +2219,14 @@ decoders or the web app.)
   `grid:` lines).
 - **Self-intersections and pinches**: every snapped fill ring is tested
   (`Predicates.ring_self_intersects`, touching included); when it fails, the source
-  ring too, to tell those snapping made from those already there. Not repaired. The
-  fallback is earcut's own (it splits a ring that touches or crosses itself and cures
-  local self-intersections), then zero-area triangles are dropped. The oracle, in both
-  formats (`fills:` lines): a feature is "not covered exactly" when a triangle is
-  clockwise or the triangles' area differs from |outer| − Σ|holes|.
+  ring too, to tell those snapping made from those already there. As first built, not
+  repaired: earcut's own fallback (it splits a ring that touches or crosses itself and
+  cures local self-intersections), then zero-area triangles dropped; a polygon that
+  snapping made invalid now gets the triangles of its source instead ("Fallback for
+  rings made invalid by snapping", below). The oracle (`fills:` lines; with
+  `--format-v3`, and since the fallback off by default in v2, `--check-fills`): a
+  feature is "not covered exactly" when a triangle is clockwise or the triangles' area
+  differs from |outer| − Σ|holes|.
 - **Layout** (`Chunk_build.v3_layout`): every part a ring and the class stroked,
   `Closed`; every part a ring and not stroked, `Raw`, one part per polygon; otherwise
   `Open`, a ring there storing its closing vertex. Fill-only holes as parts of their
@@ -2290,8 +2293,8 @@ machine had other load; `osmq render-chunks`, total wall): v2 7.0, 7.7, 8.0 s be
 4.29 → 0.21, 1.27, 3.49. Tier 3's rows were passed through whole (no simplification,
 the source box kept); now every row is projected and snapped, and its fill rings tested
 for self-intersection (about 0.3 s of tier 3). The direct encoder saves the conversion.
-v2 is 0.1 to 0.4 s slower: the coverage oracle runs in both formats. Peak memory
-unchanged (about 370 MB).
+v2 is 0.1 to 0.4 s slower: the coverage oracle runs in both formats (no longer: it is
+off by default in v2 since the fallback, below). Peak memory unchanged (about 370 MB).
 
 ### In the browser
 
@@ -2331,10 +2334,10 @@ Monaco at tiers 1 and 2, Luxembourg at tier 0, or Monaco at tier 0 (z6.9, where 
 ring is the one tier-0 fill not covered exactly: 0 pixels beyond the AA tolerance
 between v2, phase 1 and phase 2); the largest cluster (10 pixels, Sûre view) is a wood at the border,
 across the Sûre, with a few one-pixel holes in phase 2 that neither v2 nor phase 1
-has: probably a wood ring that snapping to 10 m made self-intersecting, covered
-imperfectly by earcut (the feature was not identified). Phase 1 draws that wood without holes, with the same 10 m vertices but v2's
-triangulation: the holes come from triangulating the snapped ring, and phase 1 shows
-what a fallback to the source triangulation would draw. At z20.5 (0.11 m a pixel),
+has. (Corrected after the fallback, below: the "holes" lie outside the wood's polygon,
+in a notch of its simplified outer ring; v2 and phase 1 cover them only with bridge
+triangles of a polygon already invalid before snapping. Not a triangulation of the
+snapped ring missing its inside.) At z20.5 (0.11 m a pixel),
 phase 1 and phase 2 differ in 3,288 pixels, along a few long edges shifted by under a
 pixel; probably cut points rounded on the moved cells (not verified).
 
@@ -2355,14 +2358,158 @@ byte-identical. Rust (`tests/v3.rs`): the phase-2 chunks of the three maps decod
 for bit as by OCaml (701 chunks, 9.32 M points, 15.9 M indices on Luxembourg); the wasm
 build likewise. `web/test/smoke.sh` passes (it loads web/data/, format 2).
 
+### Fallback for rings made invalid by snapping
+
+(December 8, after phase 2. v2 output byte-identical; no change to the format, the
+decoders or the web app; the v3 chunks change only in the triangles of the rows below.)
+
+**The Sûre wood.** The one-pixel holes of the Sûre view are in wood relation 13116122,
+tier 1, not shattered. Its outer ring (299 vertices after simplification) is simple
+before snapping; at 10 m two of its vertices (105 and 110) snap to the same grid point
+and pinch a notch shut. But the polygon was invalid before snapping already: after
+simplification two of its 15 holes cross the outer ring. The 11 pixels of the holes
+are outside the polygon in both geometries (winding 0 for every ring, by a
+rasterisation of the rings at the pixels), inside the notch. v2 and phase 1 cover them
+only with triangles earcut made to bridge the invalid source polygon: by raster, those
+triangles put about 0.16 km² of this wood outside its rings. Phase 2 covers the
+snapped polygon all but exactly (7 of 443,603 samples outside, none of the inside
+missed). So these "holes" are a gap of the simplified geometry that v2 papered over,
+not a triangulation missing part of the wood. The rule below excludes this polygon
+(source invalid), and the pixels stay background. Getting rid of them would mean
+triangulating invalid sources as v2 does, its over-coverage included.
+
+**The rule** (`Tiers.snap_full`, `transform_full`; decided per polygon, before
+shattering):
+
+- A polygon of a fill is flagged when on the grid a ring crosses or touches itself
+  (`Predicates.ring_self_intersects`) or two of its rings meet (a sweep over the edges,
+  `rings_meet`), while before snapping (the kept vertices at their positions in 1e-7
+  degree, one to one with the grid points) its rings are simple and apart. A polygon
+  invalid before snapping keeps the triangulation of phase 2 (earcut on the grid).
+- A flagged polygon (or each of its pieces) keeps earcut on the grid when that covers
+  it exactly (no clockwise triangle, the area |outer| − Σ|holes|): there earcut has no
+  overdraw, and the source's triangles moved would add slivers (5,237 m² at tier 1 of
+  Luxembourg). Otherwise its source is triangulated (`Build.triangles`, as v2 does), and
+  when that covers the source exactly, its triangles are used on the grid points, those of
+  zero area dropped; otherwise earcut on the grid (never happened: 0 at every tier).
+  These two checks were added to the rule as first specified.
+- The triangles are stored in the tier table (`fallback_triangles`, empty for every
+  other row and in v2); `Chunk_build` uses them instead of earcut. The points are the
+  snapped ones; only the triangles change.
+- **Soundness.** A triangulation moved to other vertex positions keeps its chain
+  identity: the triangles' signed areas still add up to the rings' signed areas. Nothing
+  inside the snapped rings is missed (the raster: 0 m² missed everywhere); a triangle
+  that snapping turns clockwise overdraws by at most its area (fills are opaque but for
+  the buildings' fade at z14–14.5). Every vertex is within half a quantum of its
+  position before snapping (on each axis), which bounds the area error.
+- **Pieces.** The fallback applies per piece, after shattering. A piece's vertices are
+  the polygon's grid points and the cut points, which `Clip` rounds to integers on the
+  cell sides: grid points that snapping leaves in place, so their position before
+  snapping is themselves. Interior vertices are matched to the polygon's vertices by grid
+  point (ambiguities resolved by walking forward along the ring); a piece with a vertex
+  not matched would keep earcut (0 at every tier). The piece is then a polygon
+  whose vertices all lie within half a quantum of a valid polygon's, and the same
+  argument applies. The bridges `Clip` makes along cell borders have zero width.
+
+**Counts**, Luxembourg (phase 2 → with the fallback):
+
+| | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| polygons flagged (snapping made them invalid, source valid) | 327 | 225 | 33 |
+| polygons with two rings that snapping made meet (flagged or not) | 29 | 5 | 0 |
+| polygons invalid before snapping (as before) | 1,095 | 750 | 174 |
+| … of which with a ring (or two rings meeting) that snapping made invalid | 29 | 7 | 0 |
+| earcut on the grid exact, kept (polygons or pieces) | 186 | 139 | 33 |
+| rows with the fallback's triangles (pieces among them) | 146 (2) | 105 (4) | 9 (0) |
+| fallback triangles dropped, zero area | 17 | 2 | 0 |
+| fallback triangles clockwise (twice their area, grid units) | 192 (1,771) | 118 (3,624) | 9 (751) |
+| features not covered exactly (oracle) | 968 → 966 | 752 → 752 | 11 → 11 |
+| … of which rows with the fallback's triangles | 144 | 105 | 9 |
+| relative area error, all fills | 4.80e-3 → 4.40e-3 | 2.63e-4 → 2.38e-4 | 3.66e-7 → 2.78e-7 |
+| triangles | 284,724 → 284,867 | 1,586,195 → 1,586,299 | 3,433,065 → 3,433,074 |
+
+The oracle's count barely moves: nearly every row with the fallback's triangles has a
+triangle turned clockwise by snapping, which the oracle counts. The area error and the
+raster below are the measures of the change. "Kept" counts each polygon or piece where
+earcut is exact (tier 3: 33 flagged polygons, shattered into more pieces, 9 rows with
+fallback triangles). By class, tier 1 flagged: wood 170, grass 96, residential 36,
+farmland 15, industrial 5, park 3, water 2. Tier 0: nothing flagged. Explicit codec
+counts unchanged (11, 2, 0).
+Liechtenstein: flagged 29, 5, 2 (rows with the fallback 14, 4, 1); not covered exactly
+63, 16, 1 unchanged; area error 2.51e-3 → 2.18e-3, 1.53e-4 → 1.30e-4, 9.67e-9 → 0.
+Monaco: the sea at tier 0 is flagged; its 54 triangles become 55, one of them clockwise
+(still "not covered exactly"), area error 1.07e-3 → 0. Data files: Luxembourg
+31,014,152 → 31,012,232 bytes, Liechtenstein 2,047,142 → 2,047,014, Monaco 204,988
+(same size, other bytes).
+
+**Raster** of every flagged polygon (samples at a fraction of a quantum, inside = in
+the outer ring and outside every hole of the source polygon, projected), earcut on the
+grid against the fallback's triangles:
+
+| | missed, earcut | outside, earcut | missed, fallback | outside, fallback |
+| :-- | --: | --: | --: | --: |
+| Luxembourg tier 1 (10 m) | 12,978 m² (104 polygons) | 1,046,333 m² | 0 | 57,414 m² |
+| Luxembourg tier 2 (1 m) | 230 m² | 136,801 m² | 0 | 1,325 m² |
+| Luxembourg tier 3 (0.1 m) | 0 | 324 m² | 0 | 3 m² |
+| Liechtenstein tier 1 | 2,042 m² | 104,662 m² | 0 | 3,943 m² |
+| Monaco sea, tier 0 | 2,523 m² | 309,455 m² | 0 | 587 m² |
+
+("outside" of the fallback is the overdraw of the clockwise triangles; earcut's its
+own, a ring split at a crossing filling the wrong side.)
+
+**In the browser** (as above, a fourth build, "fb"): one-pixel gaps v2 / phase 1 /
+phase 2 / fb: Sûre 12,591 / 12,571 / 12,588 / 12,592; Luxembourg z10.9 12,680 / 12,667
+/ 12,670 / 12,676; Moselle 5,319 / 5,361 / 5,373 / 5,376; z10 7,624 / 7,641 / 7,650 /
+7,650; and three views centred on flagged polygons, a wood (6.511, 49.792) 5,577 /
+5,555 / 5,570 / 5,572, another (5.851, 49.953) 11,644 / 11,693 / 11,684 / 11,690, a
+grass (6.146, 49.671) 12,558 / 12,526 / 12,545 / 12,550. Phase 2 against fb, 21 views: 297
+pixels beyond the AA tolerance in all, 12 to 49 in each of Luxembourg's tier-1 views (z9.3
+to z10.9), 0 to 4 at its tiers 2 and 3, 0 at tier 0 and in Monaco; background only in phase 2, 0 to 3 a
+view, only in fb 0 to 11. Every one of the 297 pixels has phase 1's colour in fb (252 of them v2's
+too), never phase 2's: where the fallback changes anything, it draws what phase 1
+(v2's triangles) drew. Background only in fb: earcut's overdraw in phase 2 gone
+(the grass view: phase 2 drew a wood over grass that v2, phase 1 and fb draw).
+Looked at enlarged (the grass view, the Sûre): no hole, no sliver visible. The Sûre
+wood's 11 pixels are still background, as explained above.
+
+**Build time**, Luxembourg. Counters in the process (summed over domains): the
+coverage oracle costs v2 0.17 s of 7.3 s (2.3%), more than 1%: it is now behind an
+option, `Chunk_build.options.check_fills` (default off), which `osmq render-chunks`
+turns on with `--format-v3` (`--check-fills`, `--no-check-fills`). In v3 the oracle
+costs 0.24 s, but without it the zero-area triangles are dropped in a scan that costs
+the same (0.25 s), so it is left on. The diagnostic (each snapped ring's
+self-intersection test, the source ring's when it fails, the rings-meeting sweep and
+the source's validity) takes 0.64 to 0.75 s in v3 (0.05, 0.22, 0.44 s at tiers 1 to 3),
+6 to 7% of the build; the fallback itself, 0.01 to 0.02 s. Wall, three rounds
+alternating the code before (phase 2) and after: the first two under other load (load
+average 12, from 9 to 25 s, not usable); the third, v2 7.75 s before, 7.84 with the
+oracle, 7.60 without; v3 10.52 before, 10.92 with the oracle, 11.21 without: within the
+noise. v2 with the oracle off and v3 with it off give the same files as with it on.
+
+**Tests.** `test_grid.ml`: 3,000 random small polygons (stars with holes, and stars of
+20 to 80 deep spikes, 3 to 12 quanta across; quanta 0.1, 1, 10 m), whole and shattered on
+cells of 2 to 9 quanta: every index in range, no zero-area triangle; whole, the
+triangles' signed areas add up to the snapped rings' exactly, and their total area,
+signed and absolute, is within what moving each vertex by half a quantum allows of the
+polygon's before snapping; shattered, the pieces' total within that bound plus the cut
+points' rounding (871 polygons flagged, 176 whole and 109 pieces with fallback
+triangles). `test_chunks` uses a row's fallback triangles when it has some (a v2 row
+with some is an error): passes on Monaco (1 such row), Liechtenstein (19) and, with
+`OSM_NG_TEST_DB`, Luxembourg (260; v3 rebuild byte-identical). `dune build`, `dune test`
+(dev profile) pass (after the last change, directory by directory: whole, under a 4 GB
+cap, `test_map_chunk_v3`, untouched here, sometimes reaches 4 GB, depending on its
+random seed). Rust `tests/v3.rs`: the chunks of the three maps decoded bit for
+bit as by OCaml (Luxembourg 701 chunks, 9,322,955 points, 15,912,720 indices).
+
 ### Not verified, open
 
 - Île-de-France, France and Paris not built (by instruction); no phone.
-- Self-intersections made by snapping are counted, not repaired: 332 rings at tier 1 of
-  Luxembourg; one visible case found (the wood above, a few one-pixel holes); not
-  covered exactly at tier 3, 11 features against v2's 2, 3 of them buildings. A fallback
-  (triangulating the source ring and snapping the triangles, as phase 1 does, or
-  simplifying the ring again on the grid) is not done.
+- Polygons already invalid before snapping keep earcut on the grid: 1,095 at tier 1 of
+  Luxembourg, 29 of them with a ring that snapping made invalid too (the Sûre wood
+  among them). Not covered exactly at tier 3: 11 features against v2's 2, 3 of them
+  buildings; with the fallback, 9 of them carry its triangles, with a clockwise
+  triangle each (overdraw of at most their area; visible only while buildings fade).
+- The fallback in pieces is exercised on 6 Luxembourg pieces and in `test_grid`.
 - The cells keep v2's shape (not square, as §3.2 would have them in grid units).
-- The self-intersection diagnostic and the coverage oracle cost build time (and the
-  oracle runs in v2 too); they could be made optional.
+- Build times measured under other load; the in-process counters are the figures to
+  trust.
