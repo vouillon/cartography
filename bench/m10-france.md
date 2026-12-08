@@ -1708,10 +1708,185 @@ sections in a fixed order).
 | tier 3 | 121,269.1 | 1,719.3 | 891.5 | 2,937.7 | 214.9 | 5,763.4 (4.8%) | 2,399.4 (2.0%) | 781.8 (0.6%) |
 | all | 137,462.9 | 1,928.7 | 996.8 | 3,348.4 | 241.1 | 6,515.0 (4.7%) | 2,703.4 (2.0%) | 888.9 (0.6%) |
 
+**8. BP16.** The stored layout (`pt_anchors` and `pt_deltas`, x and y interleaved) in
+blocks of n values, each packed at its own width, the payload padded to a byte (a full
+block's payload is a whole number of bytes for n a multiple of 8, so only a stream's last
+block pads). `BPn`: a width byte before each block, as BP32 does (BP32 so computed is the
+baseline, equal to the stored sections). `w5`: the widths in 5 bits each, all of a
+stream's widths together before its payloads, padded to a byte once per stream (padding
+per pair of blocks would gain nothing: two 5-bit widths take 2 bytes). Five bits code
+widths 0 to 31: no block of width 32 occurs, of 16 values or of 32, on either map.
+
+| Luxembourg | base kB | BP8 | BP16 | BP16 w5 | BP32 w5 | BP64 | BP128 |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 677.4 | +0.8% | −1.0% | −3.4% | −1.2% | +2.1% | +4.9% |
+| tier 2 | 5,713.9 | −0.9% | −1.5% | −3.4% | −1.0% | +2.5% | +5.4% |
+| tier 3 | 17,118.8 | −1.1% | −1.5% | −3.1% | −0.8% | +2.4% | +5.3% |
+| tier 3 buildings | 3,247.4 | +1.1% | −0.6% | −2.4% | −0.9% | +2.0% | +5.0% |
+| tier 3 roads | 3,805.2 | −1.9% | −1.8% | −3.3% | −0.8% | +2.5% | +5.3% |
+| tier 3 landuse+water | 9,120.6 | −1.4% | −1.6% | −3.1% | −0.8% | +2.4% | +5.1% |
+| all tiers | 23,512.2 | −1.0% (23,284.2) | −1.5% (23,170.3) | −3.2% (22,764.9) | −0.9% (23,309.6) | +2.4% (24,077.9) | +5.3% (24,767.2) |
+
+| Île-de-France | base kB | BP8 | BP16 | BP16 w5 | BP32 w5 | BP64 | BP128 |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 1,332.7 | −1.5% | −2.1% | −4.4% | −1.1% | +3.4% | +7.4% |
+| tier 2 | 10,483.5 | −2.3% | −2.2% | −4.1% | −0.9% | +3.2% | +7.0% |
+| tier 3 | 91,501.2 | −1.2% | −1.6% | −3.4% | −0.9% | +2.5% | +5.5% |
+| tier 3 buildings | 55,717.6 | +0.1% | −1.0% | −2.9% | −1.0% | +1.9% | +4.3% |
+| tier 3 roads | 19,275.6 | −3.3% | −2.5% | −4.1% | −0.8% | +3.3% | +6.6% |
+| tier 3 landuse+water | 13,555.2 | −3.2% | −2.7% | −4.3% | −0.8% | +3.9% | +8.2% |
+| all tiers | 103,325.7 | −1.3% (101,955.5) | −1.7% (101,583.3) | −3.5% (99,701.0) | −0.9% (102,385.5) | +2.6% (106,036.3) | +5.7% (109,221.1) |
+
+Smaller blocks follow the widths more closely, and the width bytes eat most of it: at
+16 values a byte is half a bit per value. With 5-bit widths BP16 saves 3.2% / 3.5%,
+about twice what `pfor` saves (item 1), with no exceptions. Beyond 32 values every
+doubling of the block costs 2.4 to 3.1% more. Decode cost not measured: BP16 is BP32's
+loop with twice the blocks (a width and a dispatch per 16 values); `w5` adds the
+extraction of 5-bit widths (a payload's offset is still known only after the blocks
+before it, as today).
+
+**9. Split-stream Rice.** v = q·2^k + r in three bit streams: the remainders (k bits
+each, at fixed positions: unpacked like BP32, no per-value length); the quotients in
+unary (q zeros, then a one); escapes. Escape rule: the quotient is capped at 16, a
+value with q ≥ 16 is written as 16 zeros and a one, and the escape stream holds 6 bits
+of length n and the n bits of q − 16 (its remainder stays in the remainder stream). So
+every value has exactly one set bit in the unary stream: a decoder turns each set bit
+(or each byte, below) into values without looking at the escapes, and patches them
+afterwards. Against item 6's interleaved Rice (16 zeros, no one, then 6 bits of length
+and v − 16·2^k), an escape costs 1 bit more, and up to k more when q = 16 exactly;
+without escapes the two have the same bits. Each stream is padded to a byte once per
+section; a section also holds its parameters (a byte for k_x and k_y, as item 6 counts,
+or a byte per block) and the escape stream's byte length as a varint (the remainders'
+length follows from the counts and k; the quotients run to the section's end).
+
+- B1: k per chunk and axis, k in 0..15, each of `pt_anchors` and `pt_deltas` a section
+  (remainders as pairs: k_x bits then k_y bits). `Rice 1`: item 6's interleaved coding
+  on the same two sections (each coding with its own best k), for the check.
+- B2: k per chunk, role and axis, the roles and predictors of item 6's `Rice roles
+  extrap`, all roles in one section (`Rice roles extrap` is item 6's figure).
+- B3: k per block of 32 values of the single interleaved stream (a byte), k from 0 to
+  the block's width, the one of fewest bits (remainders padded to a byte per block):
+  the remainders are a BP32 stream whose width bytes are the k, plus a unary overflow.
+  Its floor is one bit per value over BP32's payload (k = the block's width: every
+  quotient 0).
+
+| Luxembourg | base kB | Rice 1 | B1 | B1 esc | Rice roles extrap | B2 | B2 esc | B3 | B3 esc |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 677.4 | −13.3% | −13.2% | 1,939 | −14.1% | −14.0% | 1,726 | −11.5% | 213 |
+| tier 2 | 5,713.9 | −12.1% | −12.1% | 11,985 | −12.6% | −12.6% | 11,400 | −11.0% | 2,854 |
+| tier 3 | 17,118.8 | −7.9% | −7.9% | 51,686 | −9.8% | −9.7% | 67,326 | −8.9% | 8,907 |
+| tier 3 buildings | 3,247.4 | −8.4% | −8.3% | 7,008 | −14.0% | −13.9% | 12,042 | −7.2% | 1,097 |
+| tier 3 roads | 3,805.2 | −10.1% | −10.0% | 7,359 | −12.0% | −11.9% | 9,527 | −9.5% | 1,772 |
+| tier 3 landuse+water | 9,120.6 | −9.5% | −9.4% | 14,994 | −9.9% | −9.9% | 15,564 | −9.2% | 4,853 |
+| all tiers | 23,512.2 | −9.1% (21,373.5) | −9.0% (21,385.6) | 65,611 | −10.6% (21,019.3) | −10.5% (21,032.4) | 80,453 | −9.5% (21,277.3) | 11,975 |
+
+| Île-de-France | base kB | Rice 1 | B1 | B1 esc | Rice roles extrap | B2 | B2 esc | B3 | B3 esc |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 1,332.7 | −13.6% | −13.5% | 5,940 | −14.2% | −14.1% | 6,827 | −12.9% | 1,655 |
+| tier 2 | 10,483.5 | −11.2% | −11.1% | 53,815 | −11.5% | −11.4% | 49,759 | −11.8% | 11,016 |
+| tier 3 | 91,501.2 | −6.4% | −6.3% | 831,032 | −9.6% | −9.5% | 805,826 | −9.9% | 66,473 |
+| tier 3 buildings | 55,717.6 | −10.7% | −10.6% | 133,726 | −13.7% | −13.6% | 153,592 | −9.5% | 17,813 |
+| tier 3 roads | 19,275.6 | −9.9% | −9.8% | 74,874 | −10.8% | −10.7% | 86,480 | −10.7% | 21,700 |
+| tier 3 landuse+water | 13,555.2 | −8.0% | −7.8% | 91,419 | −9.1% | −9.0% | 92,658 | −10.6% | 21,694 |
+| all tiers | 103,325.7 | −7.0% (96,120.5) | −6.8% (96,262.5) | 890,803 | −9.9% (93,134.8) | −9.7% (93,265.8) | 862,428 | −10.2% (92,823.0) | 79,146 |
+
+The check: B1 against `Rice 1` is +12.1 kB on Luxembourg (+0.05% of the base), +142 kB
+on Île-de-France (+0.14%, 890,803 escapes): the escapes' extra bits, two more paddings
+and the varint per section, nothing else (the cost functions are equal without
+escapes). Splitting the streams costs nothing measurable; B2 against item 6 likewise.
+One k per chunk and axis suits a chunk of one kind of feature, not a mixed one: on
+Île-de-France's tier 3, B1 saves 6.3% on the whole chunks but 7.8 to 10.6% on each
+category alone, and escapes 1.2% of the values; a k per block (B3) follows the mix and
+escapes 0.1%: −10.2% overall, the best of the three there, at a byte per 32 values.
+On Luxembourg the per-role k (B2) is best (−10.5%, buildings' parallelogram corners
+included), B3 −9.5%.
+
+**Decode time** (Luxembourg's deltas: the `pt_deltas` values of all 701 chunks, from
+`osmq map-sizes --variants --values`, 15,759,774 values; per chunk, coded and decoded on
+their own; scratch crate `osm-ng-scratch/v3/kept/splitbench`, which includes
+`tricodec-rs/src/bp32.rs` by path). Its encoders give exactly the bytes `map_variants.ml`
+counts for the deltas (BP32 20,885,385; Rice 1 18,907,305; B1 18,916,507; B3
+18,876,318), and every decoder below, checked form, gives back every chunk's values.
+Unary stream: B1 2.114 bits per value, 3.785 values per byte; B3 2.060 bits, 3.884
+values per byte; escapes 53,786 (B1) and 10,312 (B3).
+
+The decoders: (1) the unary stream to quotients, three ways: `ctz`, 64 bits at a time
+(popcount, then `trailing_zeros` and clear-lowest, 8 per step unconditionally) into the
+positions of the set bits, q being the gap between two positions; `LUT (a)`, a byte at
+a time through two 256-entry tables into one byte per quotient,
+`*(u64*)(q + pos) += vals[b]; pos += cnt[b]`, into a zeroed buffer (the zeroing
+included); `LUT (b)`, the same store-only, the pending zeros in a register:
+`q[pos..pos+8] = vals[b] + carry`, `carry = tail[b] + (cnt[b] == 0 ? carry : 0)`
+branch-free. (The tables are for q zeros then a one, the complement of "q ones then a
+zero": the same work. The cap is the escape rule above, 16, for every decoder: a
+quotient byte never exceeds 16.) (2) The remainders: B1 a 64-bit load per pair; B3 `bp32::unpack_full` per
+block (SIMD in wasm). (3) The combination, 32 values at a time, `out = q << k | r`,
+with a mask of the escaped values per block and the largest quotient; (4) the escapes
+patched from the block masks. `total` fuses (2) and (3) in one pass after (1);
+`combine` is (3) and (4) alone on the bytes of `LUT`. Checks against hostile input,
+all on in the `total` rows: `ctz` reads whole words only, needs exactly n set bits, and
+refuses a quotient over 16 in the combination; the LUT forms bound their reads by the
+stream's length and their writes by `pos < n` (a buffer of n + 8 bytes), need the
+stream to end exactly at the n-th quotient, refuse a run of 4 zero bytes (`a`: an OR of
+the run lengths under 4) or a carry of 32 or more (`b`: an OR of the carries), which
+keeps lane 0 under 256, and the combination refuses a quotient over 16. A truncated
+stream, one of zero bytes, and a stream with 32 zero bytes spliced in (refused by the
+run or carry check alone: the reads and the end are right) or 3 (refused by the
+quotient bound) are refused on every chunk. ns per value, best of 7
+passes, two runs (range); native: thread CPU time, x86-64 baseline target; wasm:
+wasm32-wasip1 under `node:wasi` (Node 26.13.1), wall time, the same source with and
+without `simd128`.
+
+| ns/value | native | wasm SIMD | wasm scalar |
+| :-- | --: | --: | --: |
+| BP32 (`bp32::decode`), 10.60 bits/value | 0.85–0.96 | 0.81 | 1.29–1.34 |
+| Rice interleaved (item 6's coding, k per chunk and axis), 9.60 bits/value | 3.73–4.08 | 4.43–4.50 | 4.24–4.74 |
+| B1 total, `ctz`, 9.60 bits/value | 1.47–1.77 | 2.56–2.58 | 3.31–3.36 |
+| B1 total, `LUT (a)` | 1.97–2.20 | 2.99–3.06 | 3.79–4.14 |
+| B1 total, `LUT (b)` | **1.06–1.19** | 2.16–2.18 | 3.02–3.24 |
+| B1 remainders alone | 0.47–0.54 | 0.81 | 0.77–0.83 |
+| B1 unary alone, `ctz` | 0.62–0.72 | 0.82–0.83 | 0.63–0.70 |
+| B1 unary alone, `LUT (a)` (unchecked) | 1.11–1.23 (1.12–1.21) | 1.29–1.30 (1.25–1.26) | 1.24–1.38 (1.21–1.37) |
+| B1 unary alone, `LUT (b)` (unchecked) | 0.22–0.25 (0.18–0.22) | 0.95 (0.81–0.84) | 0.91–1.03 (0.79–0.86) |
+| B1 combine alone | 0.39–0.48 | 0.97–0.99 | 2.07–2.24 |
+| B3 total, `ctz`, 9.58 bits/value | 1.78–2.09 | 1.99–2.29 | 3.93–4.30 |
+| B3 total, `LUT (a)` | 2.23–2.49 | 2.47–2.79 | 4.33–4.80 |
+| B3 total, `LUT (b)` | 1.27–1.46 | **1.58–1.68** | 3.51–3.74 |
+| B3 remainders alone | 0.72–0.85 | 0.70–0.75 | 1.04–1.11 |
+| B3 unary alone, `ctz` | 0.59–0.70 | 0.81–0.91 | 0.60–0.67 |
+| B3 unary alone, `LUT (a)` (unchecked) | 1.14–1.24 (1.12–1.23) | 1.35–1.46 (1.27–1.41) | 1.25–1.42 (1.22–1.37) |
+| B3 unary alone, `LUT (b)` (unchecked) | 0.20–0.23 (0.18–0.21) | 0.90–1.00 (0.80–0.83) | 0.90–0.97 (0.78–0.82) |
+| B3 combine alone | 0.31–0.35 | 0.50–0.51 | 2.15–2.30 |
+
+(The second native run was 10 to 15% slower on every row, the ratios unchanged.)
+
+- Natively, `LUT (b)` decodes the unary stream at 0.22 to 0.25 ns per value (under 1 ns
+  per byte), about three times faster than `ctz`, and B1 in total costs 1.06 to 1.19 ns
+  per value: 1.25 times BP32, against 4.3 to 4.4 times for the interleaved Rice.
+  `LUT (a)` is five times slower than `(b)` (1.1 to 1.2 ns per value, 4 to 5 ns per
+  byte): each load overlaps the 8-byte store just before it, a store-forwarding stall,
+  as suspected. Its checks cost nothing measurable (the stall hides them); `(b)`'s cost
+  0.04 ns per value natively, 0.1 to 0.15 in wasm.
+- In wasm (V8) `LUT (b)` loses its lead: 0.90 to 1.00 ns per value, a little slower
+  than `ctz` (0.81 to 0.91; not investigated). The best total there is B3 with
+  `LUT (b)`, 1.58 to 1.68 ns per value, twice BP32's 0.81 (its remainders take the SIMD
+  unpack, B1's per-pair loads do not), against 5.5 times for the interleaved Rice.
+  Without SIMD the combination is scalar (2.1 to 2.3 ns per value) and the split
+  decoders cost 3.0 to 4.8 ns per value, against 4.2 to 4.7 for the interleaved Rice.
+- Natively, B3's fused pass is slower than B1's (1.27 to 1.46 against 1.06 to 1.19)
+  although its remainders are a BP32 stream; probably its dispatch per block (B1 has
+  one pattern of shifts per chunk). Not investigated.
+
+Not measured: B2's decode (B1's loops with a k per role run: more parameters, the same
+work per value); Île-de-France's decode; the browser (Node only, and a WASI build rather
+than the page's module); a native build for a newer CPU than the x86-64 baseline (AVX2
+would vectorise the combination with per-lane shifts); the anchors.
+
 **Summary** (savings of the point bytes, Luxembourg / Île-de-France, unless stated):
 
 1. Rice per role with extrapolated lines: −10.6% / −9.9%, at 4.6 times the points'
-   decode time (about +0.07 ms per chunk natively) and no SIMD.
+   decode time (about +0.07 ms per chunk natively) and no SIMD, as interleaved codes;
+   split into streams, see 7.
 2. Runs shared between features: −15% / −5.1%, no per-value cost; needs a run
    reference in the stream and a copy in the decoder. A greedy estimate.
 3. Container: −2.4 / −2.7 points of the whole chunk bytes with unaligned sections and
@@ -1722,6 +1897,15 @@ sections in a fixed order).
    extrapolation: −0.5% / −0.3% overall (roads −1.4% / −0.7%). Both cheap to decode.
 5. PFOR: −1.6% / −1.9%; per-half widths −1.1% / −0.8%. Cheap or nearly, small.
 6. Second-order prediction per group: −0.6% / −0.4%; always: worse.
+7. Split-stream Rice (item 9), decode with the store-only byte-LUT unary decoder,
+   timed on Luxembourg's deltas (BP32 0.85–0.96 ns per value natively, 0.81 in wasm
+   with SIMD; interleaved Rice 3.7–4.1 and 4.4–4.5): B1, a k per chunk and axis, −9.0% /
+   −6.8%, 1.06–1.19 ns natively (1.25 times BP32), 2.2 in wasm; B3, a k per block of
+   32, −9.5% / −10.2%, 1.27–1.46 ns natively (1.5 times), 1.58–1.68 in wasm (twice
+   BP32); B2, a k per role, −10.5% / −9.7%, decode not timed.
+8. BP16 with its widths in 5 bits (item 8): −3.2% / −3.5%; with a width byte −1.5% /
+   −1.7%; BP32 with 5-bit widths −0.9% / −0.9%; blocks of 64 or 128: worse. Decode not
+   measured.
 
 ### What phase 2 needs
 

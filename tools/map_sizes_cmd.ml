@@ -539,7 +539,8 @@ let cmd =
       & info [ "variants" ]
           ~doc:
             "Also measure other codings of the points of format 3 (BP32 block variants, predictors, role streams, Rice \
-             codes, runs shared with earlier features) and the container's overhead: measurements, not formats.")
+             codes, runs shared with earlier features, other block sizes, split-stream Rice) and the container's \
+             overhead: measurements, not formats.")
   in
   let values =
     Arg.(

@@ -11,7 +11,11 @@
    MapLibre Tile's "predicted vertices": anchor (first vertex of a feature: pt_anchors);
    start (first vertex of a later part); in Raw and Closed groups (rings, stored
    without their closing vertex) ring, or corner (the 4th of a 4-vertex part); in Open
-   groups (lines) line2 (the 2nd vertex of a part) and line (3rd onward). *)
+   groups (lines) line2 (the 2nd vertex of a part) and line (3rd onward).
+
+   Numbered as in the write-up (bench/m10-france.md, "Format variants measured"): 1, 2
+   block variants and predictors; 3 the container; 4, 5 role streams; 6 Rice; 7 runs;
+   8 other block sizes (BPn); 9 split-stream Rice. *)
 
 module V3 = Map_format.Map_chunk_v3
 
@@ -41,19 +45,35 @@ let push v x =
 
 (* ---- Codings of unsigned values: bytes (or bits) ---- *)
 
-(* BP32 (§4.3). *)
-let bp32 v =
-  let bytes = ref 0 and i = ref 0 in
+(* Blocks of [block] values (the last one 1 to [block]): [f acc m w] for each, [m] its
+   values and [w] its bit width. *)
+let fold_blocks block v f init =
+  let acc = ref init and i = ref 0 in
   while !i < v.n do
-    let m = min 32 (v.n - !i) in
+    let m = min block (v.n - !i) in
     let o = ref 0 in
     for j = !i to !i + m - 1 do
       o := !o lor v.a.(j)
     done;
-    bytes := !bytes + 1 + (((m * bit_length !o) + 7) / 8);
+    acc := f !acc m (bit_length !o);
     i := !i + m
   done;
-  !bytes
+  !acc
+
+(* 8: BPn, blocks of n values each packed at its width, a block's payload padded to a
+   byte (a full block's is whole bytes for n a multiple of 8). The widths: a byte per
+   block before its payload; or packed in 5 bits each, all the stream's widths together
+   (padded to a byte once per stream). *)
+let bp_blocks block v = (v.n + block - 1) / block
+let bp_payload block v = fold_blocks block v (fun a m w -> a + (((m * w) + 7) / 8)) 0
+let bp_byte block v = bp_blocks block v + bp_payload block v
+let bp_w5 block v = (((5 * bp_blocks block v) + 7) / 8) + bp_payload block v
+
+(* Blocks of width 32, which 5 bits cannot code. *)
+let wide_blocks block v = fold_blocks block v (fun a _ w -> if w >= 32 then a + 1 else a) 0
+
+(* BP32 (§4.3). *)
+let bp32 v = bp_byte 32 v
 
 (* Patched BP32 (PFOR-like): per block, the width b minimising its bytes; the values
    wider than b are exceptions. Layout: a byte (b, and a flag: exceptions follow); with
@@ -133,6 +153,91 @@ let rice_bits v =
     done;
     Array.fold_left min max_int rice_costs
   end
+
+(* 9: Split-stream Rice. v = q 2^k + r; three bit streams: the remainders, k bits each,
+   bit-packed at fixed positions (no per-value length: unpacked like BP32); the
+   quotients in unary, q zeros then a one, q capped at 16; for q >= 16 (written as 16
+   zeros and the one) the escape stream holds 6 bits of length n, then the n bits of
+   q - 16. Every value has exactly one set bit in the quotient stream, so its decoder
+   turns each set bit into a value without looking at the escapes, which are patched in
+   a later pass. Against the interleaved Rice above (same k), an escape costs
+   1 + k + bit_length (q - 16) - bit_length (v - 16 lsl k) more bits: 1 when q > 16.
+   Each stream is padded to a byte once per section; the section also holds the
+   parameters (a byte for k_x and k_y, or a byte per block of 32) and the escape stream's
+   byte length as a varint (the remainders' length follows from the counts and k, the
+   quotients run to the section's end). *)
+type split = { mutable rem : int; mutable quot : int; mutable esc : int; mutable escapes : int; mutable params : int }
+
+let split () = { rem = 0; quot = 0; esc = 0; escapes = 0; params = 0 }
+let esc_bits q = 6 + bit_length (q - 16)
+
+let split_bytes s =
+  let e = (s.esc + 7) / 8 in
+  s.params + ((s.rem + 7) / 8) + ((s.quot + 7) / 8) + e + varint_len e
+
+(* The values [a.(first + i)], [i < m], at parameter [k] into [s] (remainders not
+   counted); their bits, remainders included. *)
+let split_values s a first m k =
+  let bits = ref (m * k) in
+  for i = first to first + m - 1 do
+    let q = a.(i) lsr k in
+    s.quot <- s.quot + min q 16 + 1;
+    bits := !bits + min q 16 + 1;
+    if q >= 16 then begin
+      s.esc <- s.esc + esc_bits q;
+      s.escapes <- s.escapes + 1;
+      bits := !bits + esc_bits q
+    end
+  done;
+  !bits
+
+let scratch = split ()
+
+(* A sub-stream with its own k in 0 .. 15 (the k of fewest bits). *)
+let split_stream s v =
+  if v.n > 0 then begin
+    let best = ref 0 and best_bits = ref max_int in
+    for k = 0 to 15 do
+      let b = split_values scratch v.a 0 v.n k in
+      if b < !best_bits then begin
+        best := k;
+        best_bits := b
+      end
+    done;
+    s.rem <- s.rem + (v.n * !best);
+    ignore (split_values s v.a 0 v.n !best)
+  end
+
+(* Sub-streams of x and y values with a k each (a parameter byte for the two). *)
+let split_xy s (xs, ys) =
+  if xs.n > 0 then s.params <- s.params + 1;
+  split_stream s xs;
+  split_stream s ys
+
+(* An interleaved stream in blocks of 32 values, a k per block (a byte; k from 0 to the
+   block's width, the one of fewest bits, its remainders padded to a byte as in BP32): BP32
+   of the remainders plus a unary overflow. *)
+let split_blocks s v =
+  let i = ref 0 in
+  while !i < v.n do
+    let m = min 32 (v.n - !i) in
+    let o = ref 0 in
+    for j = !i to !i + m - 1 do
+      o := !o lor v.a.(j)
+    done;
+    let best = ref 0 and best_bits = ref max_int in
+    for k = 0 to bit_length !o do
+      let b = split_values scratch v.a !i m k - (m * k) + (8 * (((m * k) + 7) / 8)) in
+      if b < !best_bits then begin
+        best := k;
+        best_bits := b
+      end
+    done;
+    s.params <- s.params + 1;
+    s.rem <- s.rem + (8 * (((m * !best) + 7) / 8));
+    ignore (split_values s v.a !i m !best);
+    i := !i + m
+  done
 
 (* ---- Vertices of a chunk ---- *)
 
@@ -332,7 +437,48 @@ let measure_scope acc ~tier ~scope (v : vertices) in_scope =
       ("rice", rline v.dx v.dy (fun _ -> false));
       ("rice extrap", rline v.ddx v.ddy (fun _ -> true));
       ("rice extrap6", rline v.ddx v.ddy long);
-    ]
+    ];
+  (* 8: BPn on the stored layout (pt_anchors, pt_deltas). *)
+  List.iter
+    (fun (name, f) -> add name (f anchors + f deltas))
+    [
+      ("bp8", bp_byte 8); ("bp16", bp_byte 16); ("bp16 w5", bp_w5 16); ("bp32 w5", bp_w5 32); ("bp64", bp_byte 64);
+      ("bp128", bp_byte 128);
+    ];
+  add "bp16 wide" (wide_blocks 16 anchors + wide_blocks 16 deltas);
+  add "bp32 wide" (wide_blocks 32 anchors + wide_blocks 32 deltas);
+  (* 9: split-stream Rice. B1 and the interleaved Rice it compares with: pt_anchors and
+     pt_deltas each a section, k per axis. *)
+  let axes sel a b = (stream v sel (fun s j -> push s (zz a.(j))), stream v sel (fun s j -> push s (zz b.(j)))) in
+  let sections = [ axes (is anchor) v.dx v.dy; axes not_anchor v.dx v.dy ] in
+  let rice1 (xs, ys) = (if xs.n > 0 then 1 else 0) + ((rice_bits xs + rice_bits ys + 7) / 8) in
+  let split1 xy =
+    let s = split () in
+    split_xy s xy;
+    s
+  in
+  let s1 = List.map split1 sections in
+  add "rice1" (List.fold_left (fun a xy -> a + rice1 xy) 0 sections);
+  add "split1" (List.fold_left (fun a s -> a + split_bytes s) 0 s1);
+  add "split1 escapes" (List.fold_left (fun a s -> a + s.escapes) 0 s1);
+  add "rice1 deltas" (rice1 (List.nth sections 1));
+  add "split1 deltas" (split_bytes (List.nth s1 1));
+  (* B2: the role streams of "rice extrap" in one section. *)
+  let s2 = split () in
+  List.iter (split_xy s2)
+    [
+      axes (is anchor) v.dx v.dy; axes (is start) v.dx v.dy; axes (is ring) v.dx v.dy; axes (is corner) v.px v.py;
+      axes (is line2) v.dx v.dy; axes (is line) v.ddx v.ddy;
+    ];
+  add "split2" (split_bytes s2);
+  add "split2 escapes" s2.escapes;
+  (* B3: k per block of 32 on the stored layout. *)
+  let s3a = split () and s3d = split () in
+  split_blocks s3a anchors;
+  split_blocks s3d deltas;
+  add "split3" (split_bytes s3a + split_bytes s3d);
+  add "split3 escapes" (s3a.escapes + s3d.escapes);
+  add "split3 deltas" (split_bytes s3d)
 
 (* 7: runs of 3 or more consecutive vertices equal to a run of an earlier feature of the
    chunk, forwards or backwards (greedy, longest of the first 16 candidates). Their
@@ -615,9 +761,39 @@ let print acc ~tiers ~categories =
   for k = 0 to tiers - 1 do
     crow (Printf.sprintf "tier %d" k) (fun m -> get acc (k, "all", m))
   done;
-  crow "all" (fun m ->
-      let s = ref 0 in
-      for k = 0 to tiers - 1 do
-        s := !s + get acc (k, "all", m)
-      done;
-      !s)
+  let all_tiers m =
+    let s = ref 0 in
+    for k = 0 to tiers - 1 do
+      s := !s + get acc (k, "all", m)
+    done;
+    !s
+  in
+  crow "all" all_tiers;
+  Printf.printf
+    "\n8. BPn on pt_anchors and pt_deltas (kB, against base = BP32 with a width byte): blocks of n values, a width byte \
+     per block; w5 = the widths in 5 bits, all of a stream's together, padded to a byte per stream.\n";
+  Printf.printf "blocks of width 32 (not codable in 5 bits), all tiers: %d of 16 values, %d of 32 values\n"
+    (all_tiers "bp16 wide") (all_tiers "bp32 wide");
+  Printf.printf "| %-24s | %9s | %16s | %16s | %16s | %16s | %16s | %16s |\n" "" "base kB" "BP8" "BP16" "BP16 w5" "BP32 w5"
+    "BP64" "BP128";
+  rows (fun name g ->
+      let b = g "base" in
+      let c m = Printf.sprintf "%8s %7s" (kb (g m)) (pct (g m) b) in
+      if g "values" > 0 then
+        Printf.printf "| %-24s | %9s | %s | %s | %s | %s | %s | %s |\n" name (kb b) (c "bp8") (c "bp16") (c "bp16 w5")
+          (c "bp32 w5") (c "bp64") (c "bp128"));
+  Printf.printf
+    "\n9. Split-stream Rice (kB, against base): remainders bit-packed (k bits each), quotients in unary (capped at 16), \
+     escapes apart. Rice 1 = the interleaved Rice of 6 on pt_anchors and pt_deltas, k per section and axis; B1 = the \
+     same split; Rice roles extrap = 6's; B2 = the same split; B3 = split, k per block of 32 (a byte), single stream. \
+     esc = values escaped (q >= 16).\n";
+  Printf.printf "deltas alone, all tiers (bytes, for the decoding benchmark): BP32 %d, Rice 1 %d, B1 %d, B3 %d\n"
+    (all_tiers "base deltas") (all_tiers "rice1 deltas") (all_tiers "split1 deltas") (all_tiers "split3 deltas");
+  Printf.printf "| %-24s | %9s | %16s | %16s | %8s | %16s | %16s | %8s | %16s | %8s |\n" "" "base kB" "Rice 1" "B1 split"
+    "esc" "Rice roles extr" "B2 split" "esc" "B3 split" "esc";
+  rows (fun name g ->
+      let b = g "base" in
+      let c m = Printf.sprintf "%8s %7s" (kb (g m)) (pct (g m) b) in
+      if g "values" > 0 then
+        Printf.printf "| %-24s | %9s | %s | %s | %8d | %s | %s | %8d | %s | %8d |\n" name (kb b) (c "rice1") (c "split1")
+          (g "split1 escapes") (c "rice extrap") (c "split2") (g "split2 escapes") (c "split3") (g "split3 escapes"))
