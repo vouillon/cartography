@@ -4,10 +4,9 @@
      bench_v3 MAP.map [PASSES]
 
    Chunk format 3: the streams of each chunk, part_lens (BP32, Bp32.decode_into) and
-   the points (pt_anchors_rice and pt_deltas_rice, Rice32.decode_into; or, in a map of
-   the first format-3 chunks, pt_anchors and pt_deltas in BP32, Bp32.decode_into); then
-   whole chunks (Map_chunk_v3.read, then to_chunk), for the current format only. Chunk
-   format 2: whole chunks (Map_chunk.read). *)
+   the points (pt_anchors_rice and pt_deltas_rice, Rice32.decode_into); then whole
+   chunks (Map_chunk_v3.read, then to_chunk). Chunk format 2: whole chunks
+   (Map_chunk.read). *)
 
 open Map_format
 
@@ -48,32 +47,20 @@ let () =
   let n = List.length chunks in
   let name = Filename.remove_extension (Filename.basename map) in
   if m.chunk_format = 3 then begin
-    let rice = ref true in
     (* Per chunk: part_lens and its count; the two point streams and their counts. *)
     let streams =
       List.map
         (fun s ->
-          let c = Container.read ~magic:Map_chunk_v3.magic ~version:Map_chunk_v3.version s in
-          let g = Container.i32s c "groups" in
-          let nf = ref 0 in
-          for k = 0 to (Bigarray.Array1.dim g / 9) - 1 do
-            nf := !nf + Int32.to_int g.{(9 * k) + 8}
-          done;
-          let nf = !nf in
-          let extra = Array.fold_left (fun a (_, e) -> a + e) 0 (Bp32.decode_multi_parts (Container.bytes c "multi_parts")) in
-          let pl = Container.bytes c "part_lens" in
+          let h = Map_chunk_v3.read_head s in
+          let secs = Map_chunk_v3.sections s in
+          let nf = Map_chunk_v3.features h in
+          let extra = Array.fold_left (fun a (_, e) -> a + e) 0 (Bp32.decode_multi_parts (List.assoc "multi_parts" secs)) in
+          let pl = List.assoc "part_lens" secs in
           let stored = Array.fold_left ( + ) 0 (Bp32.decode pl ~count:(nf + extra)) in
-          let a, d =
-            match Container.find c "pt_anchors_rice" with
-            | Some _ -> (Container.bytes c "pt_anchors_rice", Container.bytes c "pt_deltas_rice")
-            | None ->
-                rice := false;
-                (Container.bytes c "pt_anchors", Container.bytes c "pt_deltas")
-          in
-          ((pl, nf + extra), [ (a, 2 * nf); (d, 2 * (stored - nf)) ]))
+          ((pl, nf + extra), [ (List.assoc "pt_anchors_rice" secs, 2 * nf); (List.assoc "pt_deltas_rice" secs, 2 * (stored - nf)) ]))
         chunks
     in
-    let coding = if !rice then "Rice32" else "BP32" in
+    let coding = "Rice32" in
     let sum f = List.fold_left (fun (a, b) x -> let c, d = f x in (a + c, b + d)) (0, 0) streams in
     let pl_ints, pl_bytes = sum (fun ((s, k), _) -> (k, String.length s)) in
     let pt_ints, pt_bytes =
@@ -82,10 +69,7 @@ let () =
     Printf.printf "%s: %d geometry chunks; part_lens %d integers in %d bytes; points (%s) %d integers in %d bytes\n" name n
       pl_ints pl_bytes coding pt_ints pt_bytes;
     let out = Array.make (List.fold_left (fun a ((_, k), l) -> List.fold_left (fun a (_, k) -> max a k) (max a k) l) 0 streams) 0 in
-    let dec_pt s k =
-      if !rice then Rice32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0
-      else Bp32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0
-    in
+    let dec_pt s k = Rice32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0 in
     List.iter
       (fun (label, ints, bytes, f) ->
         let t = best passes (fun () -> List.iter f streams) in
@@ -100,7 +84,7 @@ let () =
         ( Printf.sprintf "points, %s.decode_into" coding, pt_ints, pt_bytes,
           fun (_, l) -> List.iter (fun (s, k) -> dec_pt s k) l );
       ];
-    if !rice then begin
+    begin
       let points = List.fold_left (fun a s -> a + Map_chunk_v3.points (Map_chunk_v3.read_head s)) 0 chunks in
       List.iter
         (fun (label, f) ->

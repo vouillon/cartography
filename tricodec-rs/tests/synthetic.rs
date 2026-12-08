@@ -265,7 +265,7 @@ fn errors() {
 #[test]
 fn export_table() {
     use tricodec::ffi::*;
-    assert_eq!(td_version(), 2);
+    assert_eq!(td_version(), 3);
     let mut rng = Rng::new(99);
     let (c, expected) = random_chunk(&mut rng, false);
     // Before any reservation.

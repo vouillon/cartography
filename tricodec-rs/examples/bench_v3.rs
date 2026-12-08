@@ -1,10 +1,9 @@
 //! Benchmark of the v3 decoding, natively (thread CPU time, the best of the passes):
 //! the streams of real chunks: `part_lens` (BP32), with the first, bit-at-a-time
 //! decoder (copied below) and with `bp32::decode`; the point streams (`pt_anchors_rice`,
-//! `pt_deltas_rice`) with `rice::decode`, or, in a map of the first format-3 chunks
-//! (`pt_anchors`, `pt_deltas`, BP32), with `bp32::decode`; then the points alone
-//! (`decode_points`) and whole chunks through the export table (`td_decode`: points and
-//! triangles of a v3 chunk, the triangles of a v2 one).
+//! `pt_deltas_rice`) with `rice::decode`; then the points alone (`decode_points`) and
+//! chunks through the export table (`td_decode`: points and triangles of a v3 chunk's
+//! geometry prefix, the triangles of a v2 chunk).
 //!
 //!   cargo run --release --example bench_v3 -- DIR NAME [PASSES]
 //!
@@ -84,22 +83,28 @@ fn main() {
     let passes: usize = args.get(3).map_or(7, |s| s.parse().unwrap());
     let map = std::fs::read(dir.join(format!("{name}.map"))).unwrap();
     let data = std::fs::read(dir.join(format!("{name}.chunks"))).unwrap();
-    let c = Container::parse(&map, b"OSMMAP\0\0", 6).or_else(|_| Container::parse(&map, b"OSMMAP\0\0", 5)).unwrap();
-    let rec = |v: Vec<f64>| v.chunks_exact(8).map(|r| (r[0] as usize, r[1] as usize, r[6] as usize, r[7] as usize)).collect::<Vec<_>>();
+    // Version 7 (format 3): records of 9 values, the geometry prefix last (what is
+    // decoded, as in the browser), pages of version 2.
+    let (c, w) = match Container::parse(&map, b"OSMMAP\0\0", 7) {
+        Ok(c) => (c, 9),
+        Err(_) => (Container::parse(&map, b"OSMMAP\0\0", 6).or_else(|_| Container::parse(&map, b"OSMMAP\0\0", 5)).unwrap(), 8),
+    };
+    let rec = |v: Vec<f64>| v.chunks_exact(w).map(|r| (r[0] as usize, r[if w == 9 { 8 } else { 1 }] as usize, r[6] as usize, r[7] as usize)).collect::<Vec<_>>();
     let mut records = rec(f64s(c.section(b"chunks", DType::F64).unwrap().bytes));
     let index = c.section(b"index_file", DType::U8).unwrap().bytes;
     if !index.is_empty() {
         let idx = std::fs::read(dir.join(std::str::from_utf8(index).unwrap())).unwrap();
         for p in f64s(c.section(b"pages", DType::F64).unwrap().bytes).chunks_exact(4) {
-            let page = Container::parse(&idx[p[0] as usize..(p[0] + p[1]) as usize], b"OSMMPAGE", 1).unwrap();
+            let page = Container::parse(&idx[p[0] as usize..(p[0] + p[1]) as usize], b"OSMMPAGE", if w == 9 { 2 } else { 1 }).unwrap();
             records.extend(rec(f64s(page.section(b"chunks", DType::F64).unwrap().bytes)));
         }
     }
     records.sort();
     records.retain(|&(o, _, _, _)| &data[o..o + 8] == b"OSMCHUNK");
-    let v3 = u32::from_le_bytes(data[records[0].0 + 8..records[0].0 + 12].try_into().unwrap()) == 3;
+    let v3 = u32::from_le_bytes(data[records[0].0 + 8..records[0].0 + 12].try_into().unwrap()) == tricodec::chunk_v3::VERSION;
+    let mut groups = vec![0u32; tricodec::chunk_v3::groups_len(records.iter().map(|r| r.1).max().unwrap())];
 
-    // ---- Streams: part_lens (BP32), points (Rice; BP32 in the first format-3 maps) ----
+    // ---- Streams: part_lens (BP32), points (Rice) ----
     let mut bp: Vec<(&[u8], usize)> = Vec::new();
     let mut lens_only: Vec<(&[u8], usize)> = Vec::new();
     let mut points: Vec<(&[u8], usize)> = Vec::new();
@@ -108,12 +113,9 @@ fn main() {
     if v3 {
         for &(o, l, _, _) in &records {
             let b = &data[o..o + l];
-            let c = Container::parse(b, b"OSMCHUNK", 3).unwrap();
-            let sec = |n: &[u8]| c.section(n, DType::U8).unwrap().bytes;
-            let groups = c.section(b"groups", DType::I32).unwrap();
-            let gi: Vec<i32> = groups.bytes.chunks_exact(4).map(|x| i32::from_le_bytes(x.try_into().unwrap())).collect();
-            let nf: usize = gi.chunks_exact(9).map(|g| g[8] as usize).sum();
-            let mp = sec(b"multi_parts");
+            let c = tricodec::chunk_v3::ChunkV3::parse(b, &mut groups).unwrap();
+            let [part_lens, mp, anchors, deltas, _, _] = c.streams();
+            let nf = c.feature_count();
             let (mut at, mut extra) = (0, 0);
             while at < mp.len() {
                 uleb(mp, &mut at);
@@ -121,16 +123,12 @@ fn main() {
             }
             let parts = nf + extra;
             let mut lens = vec![0u32; parts];
-            bp32::decode(sec(b"part_lens"), parts, &mut lens).unwrap();
+            bp32::decode(part_lens, parts, &mut lens).unwrap();
             let stored: usize = lens.iter().map(|&x| x as usize).sum();
-            bp.push((sec(b"part_lens"), parts));
-            lens_only.push((sec(b"part_lens"), parts));
-            rice = c.find(b"pt_anchors_rice").is_some();
-            let pts = if rice {
-                [(sec(b"pt_anchors_rice"), 2 * nf), (sec(b"pt_deltas_rice"), 2 * (stored - nf))]
-            } else {
-                [(sec(b"pt_anchors"), 2 * nf), (sec(b"pt_deltas"), 2 * (stored - nf))]
-            };
+            bp.push((part_lens, parts));
+            lens_only.push((part_lens, parts));
+            rice = true;
+            let pts = [(anchors, 2 * nf), (deltas, 2 * (stored - nf))];
             for (s, n) in pts {
                 points.push((s, n));
                 if !rice {
@@ -221,7 +219,7 @@ fn main() {
         for _ in 0..passes {
             let t0 = cpu();
             for &(o, l, _, _) in &records {
-                let c = tricodec::chunk_v3::ChunkV3::parse(&data[o..o + l]).unwrap();
+                let c = tricodec::chunk_v3::ChunkV3::parse(&data[o..o + l], &mut groups).unwrap();
                 c.decode_points(&mut out, &mut fp, &mut lens, &mut extra, &mut values, &mut q, &mut escm).unwrap();
             }
             best = best.min(cpu() - t0);
@@ -243,7 +241,18 @@ fn main() {
     let max_len = records.iter().map(|r| r.1).max().unwrap();
     let max_f = records.iter().map(|r| r.2).max().unwrap();
     let max_p = records.iter().map(|r| r.3).max().unwrap();
-    assert_eq!(td_reserve(max_len as u32, max_p as u32, 3 * 2 * max_p as u32, max_f as u32), 1);
+    let max_i = records
+        .iter()
+        .map(|&(o, l, _, _)| {
+            if v3 {
+                tricodec::chunk_v3::ChunkV3::parse(&data[o..o + l], &mut groups).unwrap().index_count()
+            } else {
+                tricodec::Chunk::parse(&data[o..o + l]).unwrap().index_count()
+            }
+        })
+        .max()
+        .unwrap();
+    assert_eq!(td_reserve(max_len as u32, max_p as u32, max_i as u32, max_f as u32), 1);
     let mut per = vec![Duration::MAX; records.len()];
     let mut best = Duration::MAX;
     for _ in 0..passes {

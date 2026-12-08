@@ -9,7 +9,17 @@
     maps, whose [pt_anchors] and [pt_deltas] were BP32, is refused). A group's
     [layout] says how the stored vertices unpack to the GPU points of v2: [Raw] as they
     are, [Open] each part followed by a break, [Closed] each part followed by its first
-    vertex and a break. *)
+    vertex and a break.
+
+    The chunk (§4.1, "Container change" of 2026-12-08): a {e geometry prefix} (magic
+    ["OSMCHUNK"], version 4 as a u32, the header of 8 f64, the groups as varints, the
+    byte lengths of its six sections, then [part_lens], [multi_parts],
+    [pt_anchors_rice], [pt_deltas_rice], [tri_topology] and [tri_bits], unpadded),
+    everything drawing needs, decodable alone; then a {e tail} (the length of
+    [feat_info_rle], [feat_info_rle], [feat_id_delta] to the chunk's end), fetched only
+    for the metadata. Version 2 (format 2) and version 3 (format 3 in the shared
+    {!Container}, either coding of the points) are refused with a message saying to
+    rebuild the map. *)
 
 type layout = Raw | Open | Closed
 
@@ -49,7 +59,12 @@ type t = {
 }
 
 val magic : string
+
 val version : int
+(** Of the chunk's header: 4. *)
+
+val format : int
+(** The manifest's chunk format of these chunks: 3. *)
 
 val features : head -> int
 val points : head -> int
@@ -58,20 +73,40 @@ val points : head -> int
 val index_count : head -> int
 
 val to_bytes : t -> bytes
-(** @raise Container.Format_error if {!check} fails. *)
+(** The whole chunk, prefix and tail. @raise Container.Format_error if {!check} fails. *)
 
 val read : Container.source -> t
-(** The whole chunk decoded, every check of §4.7 made. @raise Container.Format_error *)
+(** The whole chunk (prefix and tail, exactly) decoded, every check of §4.7 made.
+    @raise Container.Format_error *)
 
 val read_head : Container.source -> head
-(** The container, the sections present with their types, the [chunk] header and the
-    groups checked (§4.7 items 1 to 3), no stream decoded: the upload path when the
-    streams are decoded by the Rust decoder (which checks them). *)
+(** The geometry prefix at the start of the source (the prefix alone, or more: the bytes
+    after it are not read): the header, the groups and the section lengths checked, and
+    the counts against what the sections can hold (§4.7 items 1 to 3), no stream
+    decoded: the upload path when the streams are decoded by the Rust decoder (which
+    checks them). *)
+
+val geometry_length : Container.source -> int
+(** The length of the geometry prefix at the start of the source (checked as by
+    {!read_head}). *)
+
+val read_geometry : Container.source -> t
+(** The geometry prefix at the start of the source decoded and checked (as {!read}),
+    without the metadata: [feat_info] and [feat_id] empty. *)
 
 val read_metadata : Container.source -> head -> int array * int64 array
-(** The lazy metadata: [feat_info] codes and [feat_id] (§4.6), checked. *)
+(** The lazy metadata from the tail alone (the chunk's bytes after its geometry prefix):
+    [feat_info] codes and [feat_id] (§4.6), checked. *)
+
+val sections : Container.source -> (string * string) list
+(** The bytes of a whole chunk in order (their concatenation is the chunk): ["header"]
+    (magic, version, the chunk header), ["groups and lengths"], the six sections of
+    the prefix, ["tail length"], ["feat_info_rle"], ["feat_id_delta"]. *)
 
 val check : t -> unit
+
+val check_geometry : t -> unit
+(** {!check} but the metadata. *)
 
 val of_chunk : quantum:float -> Map_chunk.t -> t
 (** A v2 chunk's points quantised (to the global grid of [quantum], the origin the
@@ -85,7 +120,9 @@ val of_chunk : quantum:float -> Map_chunk.t -> t
 
 val to_chunk : t -> Map_chunk.t
 (** The v2 representation: points as [f32] of [(float x) *. quantum] ([x] the 32-bit
-    wrapped integer coordinate), breaks and closing vertices restored. *)
+    wrapped integer coordinate), breaks and closing vertices restored. Without the
+    metadata ({!read_geometry}), [feat_info] holds the group's class and bucket only
+    (OSM type code 0, not a piece) and [feat_id] is [nan]. *)
 
 val info_code : Map_chunk.osm_type -> piece:bool -> int
 (** A feature's 3-bit [feat_info] code. *)

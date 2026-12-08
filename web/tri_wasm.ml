@@ -8,7 +8,7 @@ type t = {
   mutable max_features : int;
 }
 
-let abi_version = 2
+let abi_version = 3
 let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
 
 let call (e : Js.Unsafe.any) name args : int =
@@ -25,9 +25,20 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
       if v <> abi_version then failwith (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v abi_version);
       { exports; in_bytes = 0; max_points = 0; max_indices = 0; max_features = 0 })
 
-(* Reserves, copies the chunk to the input arena and decodes it: the number of indices. *)
+(* [n > k * l] without overflow (31-bit ints under wasm_of_ocaml). *)
+let over n k l = l < max_int / k && n > k * l
+
+(* Reserves, copies the chunk to the input arena and decodes it: the number of indices.
+   The counts (from the chunk's head and the manifest) are first bounded by what [len]
+   bytes can hold, whatever the format (at most 8 points, 4 features and 12 indices per
+   byte: [tricodec-rs/src/ffi.rs]), so that a hostile head cannot make the module
+   reserve gigabytes; [td_reserve] checks the same. *)
 let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~indices =
   let e = t.exports in
+  if points < 0 || features < 0 || indices < 0 || over points 8 len || over features 4 len || over indices 12 len then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf "tricodec.wasm: %d points, %d features and %d indices for a chunk of %d bytes" points features indices len));
   if len > t.in_bytes || points > t.max_points || indices > t.max_indices || features > t.max_features then begin
     (* Reserve with some room, so that growing is rare. *)
     let in_bytes = max len t.in_bytes

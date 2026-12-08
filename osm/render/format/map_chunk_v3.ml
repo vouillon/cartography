@@ -35,7 +35,8 @@ type t = {
 }
 
 let magic = "OSMCHUNK"
-let version = 3
+let version = 4
+let format = 3
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
 let layout_code = function Raw -> 0 | Open -> 1 | Closed -> 2
@@ -49,6 +50,25 @@ let features h = Array.fold_left (fun n g -> n + g.feature_count) 0 h.groups
 let points h = Array.fold_left (fun n g -> n + g.point_count) 0 h.groups
 let index_count h = Array.fold_left (fun n g -> n + g.index_count) 0 h.groups
 
+(* ---- The layout (§4.1) ----
+
+   Geometry prefix: magic (8), version (u32), the chunk header (8 f64), the groups
+   (uleb128 count, then per group: cls uleb128, bucket lor (layout lsl 4) in a byte,
+   point_count, index_count, feature_count uleb128), the byte lengths of the six
+   sections (uleb128, in order), the six sections. Tail: the length of feat_info_rle
+   (uleb128), feat_info_rle, feat_id_delta (to the chunk's end). *)
+
+let header_len = 76
+let prefix_sections = [| "part_lens"; "multi_parts"; "pt_anchors_rice"; "pt_deltas_rice"; "tri_topology"; "tri_bits" |]
+
+(* Groups: at most 256 classes times 16 buckets, strictly increasing (§4.7.3); each at
+   least 5 bytes. *)
+let max_groups = 4096
+let min_group_bytes = 5
+
+(* Counts and lengths: below 2^31 (as the Rust decoder's i32 and u32). *)
+let max_count = if Sys.int_size > 31 then (1 lsl 31) - 1 else max_int
+
 (* ---- Checks ---- *)
 
 let check_header h =
@@ -57,11 +77,12 @@ let check_header h =
     fail "chunk: non-finite origin or quantum";
   let b = h.box in
   if not (finite b.min_x && finite b.min_y && finite b.max_x && finite b.max_y) then fail "chunk: non-finite box";
-  if h.tier < 0 then fail "chunk: tier %d" h.tier
+  if h.tier < 0 || h.tier > 255 then fail "chunk: tier %d" h.tier
 
 (* §4.7.3: sorted by (cls, bucket), non-negative, contiguous, index counts of whole
    triangles. *)
 let check_groups groups =
+  if Array.length groups > max_groups then fail "groups: %d" (Array.length groups);
   let np = ref 0 and ni = ref 0 and nf = ref 0 in
   Array.iteri
     (fun k g ->
@@ -76,9 +97,10 @@ let check_groups groups =
       if g.cls > 255 || g.bucket > 15 then fail "group %d: class %d, bucket %d" k g.cls g.bucket;
       if g.point_first <> !np || g.index_first <> !ni || g.feature_first <> !nf then fail "group %d: ranges are not contiguous" k;
       if g.index_count mod 3 <> 0 then fail "group %d: index count is not a multiple of 3" k;
-      np := !np + g.point_count;
-      ni := !ni + g.index_count;
-      nf := !nf + g.feature_count)
+      let add r n = if n > max_count - !r then fail "group %d: counts of 2^31 or more" k else r := !r + n in
+      add np g.point_count;
+      add ni g.index_count;
+      add nf g.feature_count)
     groups
 
 (* Per feature, its extra parts (§4.7.4). *)
@@ -116,157 +138,229 @@ let check_parts groups extra part_lens =
   if !part <> np then fail "part_lens: %d parts for %d" np !part;
   !stored
 
-let check t =
+(* The metadata is absent (read_geometry) or one value per feature. *)
+let has_metadata t = Array.length t.feat_info > 0 || Array.length t.feat_id > 0 || features t.head = 0
+
+let check_geometry t =
   let h = t.head in
   check_header h;
   check_groups h.groups;
   let nf = features h in
-  if Array.length t.feat_info <> nf || Array.length t.feat_id <> nf then fail "feature metadata: %d features" nf;
   if Array.length t.anchors <> 2 * nf then fail "anchors: %d values for %d features" (Array.length t.anchors) nf;
   let extra = extra_parts t.multi_parts nf in
   let parts = Array.fold_left ( + ) nf extra in
   if Array.length t.part_lens <> parts then fail "part_lens: %d values for %d parts" (Array.length t.part_lens) parts;
   let stored = check_parts h.groups extra t.part_lens in
-  if Array.length t.deltas <> 2 * (stored - nf) then fail "deltas: %d values for %d" (Array.length t.deltas) (2 * (stored - nf));
+  if Array.length t.deltas <> 2 * (stored - nf) then fail "deltas: %d values for %d" (Array.length t.deltas) (2 * (stored - nf))
+
+let check t =
+  check_geometry t;
+  let nf = features t.head in
+  if Array.length t.feat_info <> nf || Array.length t.feat_id <> nf then fail "feature metadata: %d features" nf;
   Array.iteri (fun i v -> if v < 0 || v > 7 then fail "feature info %d outside 3 bits" i) t.feat_info
 
 (* ---- Writing ---- *)
-
-let groups_payload groups =
-  let a = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout (9 * Array.length groups) in
-  Array.iteri
-    (fun k g ->
-      List.iteri
-        (fun i v -> a.{(9 * k) + i} <- Int32.of_int v)
-        [ g.cls; g.bucket; layout_code g.layout; g.point_first; g.point_count; g.index_first; g.index_count;
-          g.feature_first; g.feature_count ])
-    groups;
-  a
 
 let zigzag_values a = Array.map Bp32.zigzag32 a
 
 let to_bytes t =
   check t;
   let h = t.head in
-  let chunk =
-    Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout
-      [| float h.tier; h.origin_x; h.origin_y; h.box.min_x; h.box.min_y; h.box.max_x; h.box.max_y; h.quantum |]
-  in
-  Container.to_bytes ~magic ~version
+  let b = Buffer.create 4096 in
+  Buffer.add_string b magic;
+  Buffer.add_int32_le b (Int32.of_int version);
+  List.iter
+    (fun v -> Buffer.add_int64_le b (Int64.bits_of_float v))
+    [ float h.tier; h.origin_x; h.origin_y; h.box.min_x; h.box.min_y; h.box.max_x; h.box.max_y; h.quantum ];
+  Bp32.put_uleb_int b (Array.length h.groups);
+  Array.iter
+    (fun g ->
+      Bp32.put_uleb_int b g.cls;
+      Buffer.add_uint8 b (g.bucket lor (layout_code g.layout lsl 4));
+      Bp32.put_uleb_int b g.point_count;
+      Bp32.put_uleb_int b g.index_count;
+      Bp32.put_uleb_int b g.feature_count)
+    h.groups;
+  let sections =
     [
-      ("chunk", Container.F64 chunk);
-      ("groups", Container.I32 (groups_payload h.groups));
-      ("part_lens", Container.Bytes (Bp32.encode t.part_lens));
-      ("multi_parts", Container.Bytes (Bp32.encode_multi_parts t.multi_parts));
-      ("pt_anchors_rice", Container.Bytes (Rice32.encode (zigzag_values t.anchors)));
-      ("pt_deltas_rice", Container.Bytes (Rice32.encode (zigzag_values t.deltas)));
-      ("tri_topology", Container.Bytes t.coded.topology);
-      ("tri_bits", Container.Bytes t.coded.bits);
-      ("feat_info_rle", Container.Bytes (Bp32.encode_rle3 t.feat_info));
-      ("feat_id_delta", Container.Bytes (Bp32.encode_deltas64 t.feat_id));
+      Bp32.encode t.part_lens;
+      Bp32.encode_multi_parts t.multi_parts;
+      Rice32.encode (zigzag_values t.anchors);
+      Rice32.encode (zigzag_values t.deltas);
+      t.coded.topology;
+      t.coded.bits;
     ]
+  in
+  List.iter (fun s -> Bp32.put_uleb_int b (String.length s)) sections;
+  List.iter (Buffer.add_string b) sections;
+  let info = Bp32.encode_rle3 t.feat_info in
+  Bp32.put_uleb_int b (String.length info);
+  Buffer.add_string b info;
+  Buffer.add_string b (Bp32.encode_deltas64 t.feat_id);
+  Buffer.to_bytes b
 
 (* ---- Reading ---- *)
 
-let older = "a chunk of an older map: rebuild the map with osmq render-chunks"
-
-let sections =
-  [
-    ("chunk", (Container.F64 : Container.dtype)); ("groups", I32); ("part_lens", U8); ("multi_parts", U8);
-    ("pt_anchors_rice", U8); ("pt_deltas_rice", U8); ("tri_topology", U8); ("tri_bits", U8); ("feat_info_rle", U8);
-    ("feat_id_delta", U8);
-  ]
-
-(* The first maps of format 3 had their points in BP32 (sections pt_anchors and
-   pt_deltas): refused by name, before anything is decoded. *)
-let bp32_points = "a chunk of an older format-3 map (BP32 points): rebuild the map with osmq render-chunks --format-v3"
-
+let older = "a chunk of an older map: rebuild the map with osmq render-chunks --format-v3"
 let wrap f = try f () with Bp32.Format_error m -> fail "%s" m
 
-let head_of c =
-  if Container.find c "pt_anchors" <> None || Container.find c "pt_deltas" <> None then fail "%s" bp32_points;
-  List.iter
-    (fun (name, dtype) ->
-      match Container.find c name with
-      | Some e when e.dtype = dtype -> ()
-      | Some _ -> fail "%s: wrong element type" name
-      | None -> fail "%s: missing" name)
-    sections;
-  let h = Container.f64s c "chunk" in
-  if Bigarray.Array1.dim h <> 8 then fail "chunk: expected 8 values";
-  let g = Container.i32s c "groups" in
-  if Bigarray.Array1.dim g mod 9 <> 0 then fail "groups: values are not a multiple of 9";
+(* The geometry prefix at the start of [src]: its head, its sections' offsets and lengths
+   (in [src]), its length. Reads only the header and the tables; checks §4.7 items 1 to
+   3 and the counts' bounds. *)
+type prefix = { head : head; offsets : int array; lengths : int array; length : int }
+
+let get_count s ~pos what =
+  match Bp32.get_uleb_int s ~pos with
+  | v when v > max_count -> fail "%s: %d, 2^31 or more" what v
+  | v -> v
+  | exception Bp32.Format_error m -> fail "%s: %s" what m
+
+let parse_prefix (src : Container.source) =
+  if src.length < 12 then fail "truncated chunk header (%d bytes)" src.length;
+  let h = src.sub_string ~pos:0 ~len:12 in
+  if String.sub h 0 8 <> magic then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
+  let v = Int32.to_int (String.get_int32_le h 8) in
+  if v = 2 || v = 3 then fail "chunk version %d: %s" v older;
+  if v <> version then fail "unsupported chunk version %d (expected %d)" v version;
+  if src.length < header_len then fail "truncated chunk header (%d bytes)" src.length;
+  (* The tables: at most 10 bytes for the group count, then 41 per group and 60. *)
+  let window = src.sub_string ~pos:12 ~len:(min (src.length - 12) (header_len - 12 + 10)) in
+  let f i = Int64.float_of_bits (String.get_int64_le window (8 * i)) in
+  let pos = ref 64 in
+  let ng = get_count window ~pos "groups" in
+  if ng > max_groups || ng > (src.length - (12 + !pos)) / min_group_bytes then fail "groups: %d for %d bytes" ng src.length;
+  let start = 12 + !pos in
+  let s = src.sub_string ~pos:start ~len:(min (src.length - start) ((41 * ng) + 60)) in
+  let pos = ref 0 in
+  let np = ref 0 and ni = ref 0 and nf = ref 0 in
   let groups =
-    Array.init (Bigarray.Array1.dim g / 9) (fun k ->
-        let v i = Int32.to_int g.{(9 * k) + i} in
-        {
-          cls = v 0;
-          bucket = v 1;
-          layout = layout_of_code (v 2);
-          point_first = v 3;
-          point_count = v 4;
-          index_first = v 5;
-          index_count = v 6;
-          feature_first = v 7;
-          feature_count = v 8;
-        })
+    Array.init ng (fun k ->
+        let cls = get_count s ~pos "group class" in
+        if !pos >= String.length s then fail "group %d: truncated" k;
+        let lb = Char.code s.[!pos] in
+        incr pos;
+        if lb lsr 4 > 2 then fail "group %d: invalid layout %d" k (lb lsr 4);
+        let point_count = get_count s ~pos "group points" in
+        let index_count = get_count s ~pos "group indices" in
+        let feature_count = get_count s ~pos "group features" in
+        let g =
+          {
+            cls;
+            bucket = lb land 15;
+            layout = layout_of_code (lb lsr 4);
+            point_first = !np;
+            point_count;
+            index_first = !ni;
+            index_count;
+            feature_first = !nf;
+            feature_count;
+          }
+        in
+        let add r n = if n > max_count - !r then fail "group %d: counts of 2^31 or more" k else r := !r + n in
+        add np point_count;
+        add ni index_count;
+        add nf feature_count;
+        g)
   in
-  let tier = h.{0} in
+  let tier = f 0 in
   if not (Float.is_integer tier && tier >= 0. && tier < 256.) then fail "chunk: tier %g" tier;
   let head =
     {
       tier = int_of_float tier;
-      origin_x = h.{1};
-      origin_y = h.{2};
-      box = { Map_chunk.min_x = h.{3}; min_y = h.{4}; max_x = h.{5}; max_y = h.{6} };
-      quantum = h.{7};
+      origin_x = f 1;
+      origin_y = f 2;
+      box = { Map_chunk.min_x = f 3; min_y = f 4; max_x = f 5; max_y = f 6 };
+      quantum = f 7;
       groups;
     }
   in
   check_header head;
   check_groups groups;
-  head
+  let n = Array.length prefix_sections in
+  let lengths = Array.make n 0 and offsets = Array.make n 0 in
+  for i = 0 to n - 1 do
+    lengths.(i) <- get_count s ~pos prefix_sections.(i)
+  done;
+  let at = ref (start + !pos) in
+  for i = 0 to n - 1 do
+    if lengths.(i) > src.length - !at then fail "%s: %d bytes beyond the chunk (%d)" prefix_sections.(i) lengths.(i) src.length;
+    offsets.(i) <- !at;
+    at := !at + lengths.(i)
+  done;
+  (* What the sections can hold (§4.7.6, 4.7.7): 2 nf anchor values and 2 (stored - nf)
+     deltas of at least a unary bit each; at most 2 GPU points per stored vertex; a
+     triangle is 2 bits of tri_bits, or 3 varints of tri_topology. *)
+  let nf = !nf and len i = lengths.(i) in
+  (* [n > k * l] without overflow (31-bit ints). *)
+  let over n k l = l < max_int / k && n > k * l in
+  if over nf 4 (len 2) then fail "%d features for %d bytes of pt_anchors_rice" nf (len 2);
+  if over (!np - (2 * nf)) 8 (len 3) then fail "%d points for %d features and %d bytes of pt_deltas_rice" !np nf (len 3);
+  if over (!ni - len 4) 12 (len 5) then fail "%d indices for %d bytes of tri_bits and %d of tri_topology" !ni (len 5) (len 4);
+  { head; offsets; lengths; length = !at }
 
-let read_head src = head_of (Container.read ~older ~magic ~version src)
+let section src p i = src.Container.sub_string ~pos:p.offsets.(i) ~len:p.lengths.(i)
+let read_head src = (parse_prefix src).head
+let geometry_length src = (parse_prefix src).length
 
-let metadata c head =
+(* The tail (its own bytes): feat_info_rle and feat_id_delta. *)
+let tail_sections tail =
+  let pos = ref 0 in
+  let n = get_count tail ~pos "feat_info_rle length" in
+  if n > String.length tail - !pos then fail "feat_info_rle: %d bytes beyond the tail (%d)" n (String.length tail);
+  (String.sub tail !pos n, String.sub tail (!pos + n) (String.length tail - !pos - n), !pos)
+
+let metadata tail head =
   let nf = features head in
-  wrap (fun () ->
-      ( Bp32.decode_rle3 (Container.bytes c "feat_info_rle") ~count:nf,
-        Bp32.decode_deltas64 (Container.bytes c "feat_id_delta") ~count:nf ))
+  let info, ids, _ = tail_sections tail in
+  wrap (fun () -> (Bp32.decode_rle3 info ~count:nf, Bp32.decode_deltas64 ids ~count:nf))
 
-let read_metadata src head = metadata (Container.read ~older ~magic ~version src) head
+let read_metadata (src : Container.source) head = metadata (src.sub_string ~pos:0 ~len:src.length) head
 
-let read src =
-  let c = Container.read ~older ~magic ~version src in
-  let head = head_of c in
+let geometry src p =
+  let head = p.head in
   wrap (fun () ->
       let nf = features head in
-      (* The anchors first: the decoder checks that its section can hold 2 nf values
-         before allocating them, which bounds the per-feature arrays below by the
-         data (nf comes from the groups, up to 2^31 in a hostile chunk). *)
-      let anchors = Rice32.decode_zigzag (Container.bytes c "pt_anchors_rice") ~count:(2 * nf) in
-      let multi_parts = Bp32.decode_multi_parts (Container.bytes c "multi_parts") in
+      (* The anchors first (their count is bounded by the section, above). *)
+      let anchors = Rice32.decode_zigzag (section src p 2) ~count:(2 * nf) in
+      let multi_parts = Bp32.decode_multi_parts (section src p 1) in
       let extra = extra_parts multi_parts nf in
       let parts = Array.fold_left ( + ) nf extra in
-      let part_lens = Bp32.decode (Container.bytes c "part_lens") ~count:parts in
+      let part_lens = Bp32.decode (section src p 0) ~count:parts in
       let stored = check_parts head.groups extra part_lens in
-      let deltas = Rice32.decode_zigzag (Container.bytes c "pt_deltas_rice") ~count:(2 * (stored - nf)) in
-      let feat_info, feat_id = metadata c head in
-      let t =
-        {
-          head;
-          part_lens;
-          multi_parts;
-          anchors;
-          deltas;
-          coded = { topology = Container.bytes c "tri_topology"; bits = Container.bytes c "tri_bits" };
-          feat_info;
-          feat_id;
-        }
-      in
-      check t;
-      t)
+      let deltas = Rice32.decode_zigzag (section src p 3) ~count:(2 * (stored - nf)) in
+      {
+        head;
+        part_lens;
+        multi_parts;
+        anchors;
+        deltas;
+        coded = { topology = section src p 4; bits = section src p 5 };
+        feat_info = [||];
+        feat_id = [||];
+      })
+
+let read_geometry src =
+  let t = geometry src (parse_prefix src) in
+  check_geometry t;
+  t
+
+let read (src : Container.source) =
+  let p = parse_prefix src in
+  if p.length >= src.length then fail "no tail after the geometry prefix (%d bytes)" p.length;
+  let g = geometry src p in
+  let feat_info, feat_id = metadata (src.sub_string ~pos:p.length ~len:(src.length - p.length)) p.head in
+  let t = { g with feat_info; feat_id } in
+  check t;
+  t
+
+let sections (src : Container.source) =
+  let p = parse_prefix src in
+  let tail = src.sub_string ~pos:p.length ~len:(src.length - p.length) in
+  let info, ids, n = tail_sections tail in
+  [ ("header", src.sub_string ~pos:0 ~len:header_len);
+    ("groups and lengths", src.sub_string ~pos:header_len ~len:(p.offsets.(0) - header_len)) ]
+  @ Array.to_list (Array.mapi (fun i name -> (name, section src p i)) prefix_sections)
+  @ [ ("tail length", String.sub tail 0 n); ("feat_info_rle", info); ("feat_id_delta", ids) ]
 
 (* ---- From and to the v2 chunk ---- *)
 
@@ -466,7 +560,9 @@ let wrap32 =
   if Sys.int_size > 32 then fun x -> (x lsl (Sys.int_size - 32)) asr (Sys.int_size - 32) else fun x -> x
 
 let to_chunk (t : t) =
-  check t;
+  check_geometry t;
+  let meta = has_metadata t in
+  if meta then check t;
   let h = t.head in
   let np = points h and nf = features h in
   let q = h.quantum in
@@ -493,8 +589,9 @@ let to_chunk (t : t) =
         ax := wrap32 (!ax + t.anchors.(2 * f));
         ay := wrap32 (!ay + t.anchors.((2 * f) + 1));
         feat_point.{f} <- Int32.of_int !point;
-        feat_info.{f} <- info_value g t.feat_info.(f);
-        feat_id.{f} <- Int64.to_float t.feat_id.(f);
+        (* Without the metadata (read_geometry): the group's class and bucket, no id. *)
+        feat_info.{f} <- info_value g (if meta then t.feat_info.(f) else 0);
+        feat_id.{f} <- (if meta then Int64.to_float t.feat_id.(f) else Float.nan);
         let px = ref !ax and py = ref !ay in
         for p = 0 to extra.(f) do
           let length = t.part_lens.(!part) in

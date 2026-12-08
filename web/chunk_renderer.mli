@@ -59,10 +59,11 @@ val wasm : t -> Tri_wasm.t option
 val upload_v3 :
   t -> Tri_wasm.t -> index:int -> Map_format.Map_chunk_v3.head ->
   Js_of_ocaml.Typed_array.arrayBuffer Js_of_ocaml.Js.t -> pos:int -> len:int -> chunk
-(** A chunk of format 3 (its head read, {!Map_format.Map_chunk_v3.read_head}, at bytes
-    [pos .. pos + len - 1] of the buffer): points and triangles decoded by one call of
-    the wasm decoder, then uploaded from its memory (§5.3 of "Map Chunk Format v3");
-    the metadata sections are left coded. {!last_decode_ms}: that call.
+(** A chunk of format 3 (its head read, {!Map_format.Map_chunk_v3.read_head}; its
+    geometry prefix at bytes [pos .. pos + len - 1] of the buffer): points and triangles
+    decoded by one call of the wasm decoder, then uploaded from its memory (§5.3 of
+    "Map Chunk Format v3"); the metadata, in the tail, is not fetched.
+    {!last_decode_ms}: that call.
     @raise Map_format.Container.Format_error on a decoding error. *)
 
 val free : t -> chunk -> unit

@@ -296,7 +296,10 @@ let synthetic_manifest ~fanout ~counts =
       Array.iter
         (fun box ->
           let length = 64 + Random.State.int rnd 1000 in
-          chunks := { Map_manifest.offset = !offset; length; box; features = 1; points = 1; hash = String.make 16 'h' } :: !chunks;
+          chunks :=
+            { Map_manifest.offset = !offset; length; prefix = length; box; features = 1; points = 1; hash = String.make 16 'h';
+              tail_hash = Map_manifest.empty_hash }
+            :: !chunks;
           offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
         boxes;
       nodes := Map_manifest.levels ~fanout boxes :: !nodes;
@@ -315,7 +318,10 @@ let synthetic_manifest ~fanout ~counts =
       Array.iter
         (fun box ->
           let length = 64 + Random.State.int rnd 300 in
-          chunks := { Map_manifest.offset = !offset; length; box; features = 3; points = 9; hash = String.make 16 'l' } :: !chunks;
+          chunks :=
+            { Map_manifest.offset = !offset; length; prefix = length; box; features = 3; points = 9; hash = String.make 16 'l';
+              tail_hash = Map_manifest.empty_hash }
+            :: !chunks;
           offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
         boxes;
       label_nodes := Map_manifest.levels ~fanout boxes :: !label_nodes;
@@ -353,6 +359,20 @@ let synthetic_manifest ~fanout ~counts =
     paging = Map_manifest.unpaged;
   }
 
+(* The manifest as a map of format 3: its geometry chunks have a geometry prefix shorter
+   than the chunk and a tail hash. *)
+let as_format3 (m : Map_manifest.t) =
+  {
+    m with
+    chunk_format = 3;
+    chunks =
+      Array.mapi
+        (fun i (c : Map_manifest.chunk) ->
+          if Map_manifest.is_label_chunk m i then c
+          else { c with prefix = c.length - 1 - (i mod 7); tail_hash = String.make 16 (Char.chr (65 + (i mod 26))) })
+        m.chunks;
+  }
+
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
 
 let test_manifest () =
@@ -374,7 +394,8 @@ let test_manifest () =
   check "manifest rewrite identical" (Bytes.equal b (Map_manifest.to_bytes r)) "";
   Map_manifest.check_tree r;
   check "manifest tree levels" (Array.map Array.length r.nodes.(3) = [| 75; 19; 5; 2 |]) "";
-  let bad name m' = check ("manifest rejected: " ^ name) (raises (fun () -> Map_manifest.read (src_of (Map_manifest.to_bytes m')))) "accepted" in
+  let bad_bytes name b' = check ("manifest rejected: " ^ name) (raises (fun () -> Map_manifest.read (src_of b'))) "accepted" in
+  let bad name m' = bad_bytes name (Map_manifest.to_bytes m') in
   bad "overlapping chunks" { m with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.offset = 0. } else c) m.chunks };
   bad "chunk beyond the data" { m with data_length = 64. };
   bad "layers not sorted" { m with layers = [| m.layers.(1); m.layers.(0) |] };
@@ -396,11 +417,38 @@ let test_manifest () =
          | exception Container.Format_error m -> Astring_contains.has m "rebuild")
         "accepted or no hint")
     [ 1; 2; 4 ];
-  (* Format 6: the chunk format recorded; version 5 read as chunk format 2. *)
-  check "manifest records its chunk format"
-    ((Map_manifest.read (src_of (Map_manifest.to_bytes { m with chunk_format = 3 }))).chunk_format = 3)
-    "chunk format not kept";
+  (* Format 6: the chunk format recorded; version 5 read as chunk format 2. Format 3:
+     version 7, its geometry chunks' prefixes and tail hashes kept. *)
+  let m3 = as_format3 m in
+  let b3 = Map_manifest.to_bytes m3 in
+  let r3 = Map_manifest.read (src_of b3) in
+  check "manifest of format 3: version 7, records with prefix and tail hash"
+    (r3.chunk_format = 3 && Bytes.get_int32_le b3 8 = 7l && Bytes.get_int32_le b 8 = 6l && r3.chunks = m3.chunks
+    && Bytes.equal b3 (Map_manifest.to_bytes r3))
+    "differs";
   bad "chunk format 4" { m with chunk_format = 4 };
+  bad "format 3: a geometry prefix of the whole chunk" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = c.Map_manifest.length } else c) m3.chunks };
+  bad "format 3: a geometry prefix of 0 bytes" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = 0 } else c) m3.chunks };
+  check "manifest rejected: format 2: a prefix shorter than the chunk (check)"
+    (raises (fun () -> Map_manifest.check { m with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = 1 } else c) m.chunks }))
+    "accepted";
+  (let lab = m3.label_tiers.(0).label_first in
+   bad "format 3: a label chunk with a prefix" { m3 with chunks = Array.mapi (fun i c -> if i = lab then { c with Map_manifest.prefix = 1 } else c) m3.chunks });
+  (* A version 6 manifest of format 3 (chunks of the older layout): refused, saying to
+     rebuild; version 7 with format 2: refused. *)
+  (let with_format bytes version f =
+     let c = Container.read ~magic:Map_manifest.magic ~version (src_of bytes) in
+     let e = Option.get (Container.find c "meta") in
+     let b = Bytes.copy bytes in
+     Bytes.set_int64_le b (e.offset + 16) (Int64.bits_of_float f);
+     b
+   in
+   check "manifest version 6 of format 3 rejected, saying to rebuild"
+     (match Map_manifest.read (src_of (with_format b 6 3.)) with
+      | _ -> false
+      | exception Container.Format_error msg -> Astring_contains.has msg "rebuild")
+     "accepted or no hint";
+   bad_bytes "manifest version 7 of format 2" (with_format b3 7 2.));
   (let v5 = Bytes.copy b in
    Bytes.set_int32_le v5 8 5l;
    check "manifest of version 5 read with chunk format 2" ((Map_manifest.read (src_of v5)).chunk_format = 2) "not read");
@@ -466,7 +514,7 @@ let test_pages () =
   let rejected name s' = check ("page rejected: " ^ name) (raises (fun () -> Map_manifest.load_page r j (Container.source_of_string s'))) "accepted" in
   rejected "another page's bytes" (String.sub index (int_of_float r.paging.pages.(0).offset) r.paging.pages.(0).length);
   (* A chunk box moved (the first f64 of a box in the chunks section): its tree no longer matches. *)
-  let c = Container.read ~magic:Map_manifest.page_magic ~version:Map_manifest.page_version (Container.source_of_string s) in
+  let c = Container.read ~magic:Map_manifest.page_magic ~version:1 (* format 2 *) (Container.source_of_string s) in
   let e = Option.get (Container.find c "chunks") in
   let s' = Bytes.of_string s in
   Bytes.set_int64_le s' (e.offset + 16) (Int64.bits_of_float (-1e7));
@@ -474,6 +522,21 @@ let test_pages () =
   rejected "truncated" (String.sub s 0 (String.length s - 8));
   check "page hash rejects other bytes" (not (Map_manifest.page_hash_ok pg (Bytes.to_string s'))) "";
   check "the page itself loads" (match Map_manifest.load_page r j (Container.source_of_string s) with () -> true | exception _ -> false) ""
+  ;
+  (* Format 3: pages of version 2, with the prefixes and tail hashes; a page of version 1
+     refused. *)
+  let full3 = as_format3 full in
+  let paged3, index3 = Map_manifest.paginate ~page_chunks:16 full3 ~index:"x.mapidx" in
+  let r3 = Map_manifest.read (src_of (Map_manifest.to_bytes paged3)) in
+  Map_manifest.load_index r3 (Container.source_of_string index3);
+  check "pages of format 3: all loaded = every chunk, prefixes and tail hashes kept" (Map_manifest.complete r3 && r3.chunks = full3.chunks) "";
+  let r3 = Map_manifest.read (src_of (Map_manifest.to_bytes paged3)) in
+  let pg = r3.paging.pages.(0) in
+  let s3 = String.sub index3 (int_of_float pg.offset) pg.length in
+  check "page of format 3: version 2" (String.get_int32_le s3 8 = 2l) "";
+  let v1 = Bytes.of_string s3 in
+  Bytes.set_int32_le v1 8 1l;
+  check "page of format 3 and version 1 rejected" (raises (fun () -> Map_manifest.load_page r3 0 (src_of v1))) "accepted"
 
 let test_policy () =
   let tiers = (synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ]).tiers in
@@ -912,8 +975,19 @@ let check_map ?(v3 = false) name db ~tables ~dir =
       (Printf.sprintf "%d boxes, %d counts" !boxes !counts);
     check (name ^ ": no triangle of zero area") (!zero = 0) (string_of_int !zero)
   end;
-  check (name ^ ": hashes are BLAKE2b-128 of the chunks (geometry and labels)")
-    (Array.for_all (fun (c : Map_manifest.chunk) -> Digest.BLAKE128.substring file (int_of_float c.offset) c.length = c.hash) m.chunks)
+  (* Format 3: the hash of the geometry prefix, the tail's apart; the prefix is the one
+     the chunk's own tables give. *)
+  check (name ^ ": hashes are BLAKE2b-128 of the chunks' prefixes and tails (geometry and labels)")
+    (List.for_all
+       (fun i ->
+         let c = m.chunks.(i) in
+         let o = int_of_float c.offset in
+         Digest.BLAKE128.substring file o c.prefix = c.hash
+         && Digest.BLAKE128.substring file (o + c.prefix) (c.length - c.prefix) = c.tail_hash
+         && (c.prefix = c.length) = (m.chunk_format = 2 || Map_manifest.is_label_chunk m i)
+         && (m.chunk_format = 2 || Map_manifest.is_label_chunk m i
+            || Map_format.Map_chunk_v3.geometry_length (Container.source_of_string (String.sub file o c.length)) = c.prefix))
+       (List.init (Array.length m.chunks) Fun.id))
     "";
   (* Boxes contain the geometry. *)
   let outside = ref 0 in

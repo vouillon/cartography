@@ -173,9 +173,9 @@ fn real_streams() {
     for name in ["monaco", "liechtenstein", "luxembourg"] {
         let Some((_, chunks)) = geometry_chunks(&std::path::PathBuf::from(&dir), name) else { continue };
         for (_, b) in &chunks {
-            let c = tricodec::container::Container::parse(b, b"OSMCHUNK", 3).unwrap();
-            for sec in [&b"pt_anchors_rice"[..], b"pt_deltas_rice"] {
-                let s = c.find(sec).unwrap().bytes;
+            let mut g = vec![0u32; tricodec::chunk_v3::groups_len(b.len())];
+            let c = tricodec::chunk_v3::ChunkV3::parse(b, &mut g).unwrap();
+            for s in [c.streams()[2], c.streams()[3]] {
                 // The count: the one bits of the unary stream.
                 let (mut at, mut u, mut shift) = (0usize, 0usize, 0);
                 loop {
@@ -301,9 +301,9 @@ fn wasm_cases() {
         for name in ["monaco", "liechtenstein", "luxembourg"] {
             let Some((_, chunks)) = geometry_chunks(&std::path::PathBuf::from(&dir), name) else { continue };
             for (_, b) in chunks.iter().step_by(4) {
-                let c = tricodec::container::Container::parse(b, b"OSMCHUNK", 3).unwrap();
-                for sec in [&b"pt_anchors_rice"[..], b"pt_deltas_rice"] {
-                    let s = c.find(sec).unwrap().bytes;
+                let mut g = vec![0u32; tricodec::chunk_v3::groups_len(b.len())];
+                let c = tricodec::chunk_v3::ChunkV3::parse(b, &mut g).unwrap();
+                for s in [c.streams()[2], c.streams()[3]] {
                     let mut at = 0usize;
                     let u = tricodec::bp32::uleb128(s, &mut at).unwrap() as usize;
                     let n: usize = s[at..at + u].iter().map(|x| x.count_ones() as usize).sum();

@@ -8,6 +8,11 @@
 open Map_format
 
 let source b = Container.source_of_string (Bytes.unsafe_to_string b)
+
+let has s sub =
+  let n = String.length s and k = String.length sub in
+  let rec go i = i + k <= n && (String.sub s i k = sub || go (i + 1)) in
+  go 0
 let count = ref 0
 
 let check name ok =
@@ -484,10 +489,11 @@ let fixed_rice () =
   check "rice32: negative value refused" (match Rice32.encode [| -1 |] with _ -> false | exception Invalid_argument _ -> true);
   check "rice32: value of 33 bits refused"
     (match Rice32.encode [| 1 lsl 32 |] with _ -> false | exception Invalid_argument _ -> true);
-  (* A chunk of the first format-3 maps (BP32 points, sections pt_anchors and pt_deltas):
-     refused by name. *)
-  let old =
-    Container.to_bytes ~magic:"OSMCHUNK" ~version:3
+  (* Chunks of the earlier layouts, in the shared Container: version 3 (format 3, with
+     BP32 points or Rice32), version 2 (format 2). Refused by every reader, saying to
+     rebuild. *)
+  let container version =
+    Container.to_bytes ~magic:"OSMCHUNK" ~version
       [
         ("chunk", Container.F64 (Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout [| 3.; 0.; 0.; 0.; 0.; 1.; 1.; 0.1 |]));
         ("groups", Container.I32 (Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0));
@@ -499,10 +505,20 @@ let fixed_rice () =
   let refused f =
     match f () with
     | _ -> false
-    | exception Container.Format_error m -> String.length m > 10 && String.sub m 0 10 = "a chunk of"
+    | exception Container.Format_error m -> has m "rebuild"
   in
-  check "v3: a chunk with BP32 points refused (read)" (refused (fun () -> Map_chunk_v3.read (source old)));
-  check "v3: a chunk with BP32 points refused (read_head)" (refused (fun () -> Map_chunk_v3.read_head (source old)))
+  List.iter
+    (fun v ->
+      let old = source (container v) in
+      List.iter
+        (fun (name, f) -> check (Printf.sprintf "v3: a chunk of version %d refused, saying to rebuild (%s)" v name) (refused (fun () -> f old)))
+        [
+          ("read", fun s -> ignore (Map_chunk_v3.read s));
+          ("read_head", fun s -> ignore (Map_chunk_v3.read_head s));
+          ("read_geometry", fun s -> ignore (Map_chunk_v3.read_geometry s));
+          ("geometry_length", fun s -> ignore (Map_chunk_v3.geometry_length s));
+        ])
+    [ 2; 3 ]
 
 (* ---- Counts the data cannot hold ---- *)
 
@@ -510,6 +526,21 @@ let fixed_rice () =
    before anything is allocated from it: the mutation property test below used to
    allocate up to gigabytes when a mutated byte landed in the high bytes of a group's
    feature count. *)
+type item = V of int | B of int | S of string | F of float | U32 of int
+
+(* Bytes written item by item: varints, bytes, strings, f64 and u32 (little-endian). *)
+let raw items =
+  let b = Buffer.create 256 in
+  List.iter
+    (function
+      | V n -> Bp32.put_uleb128 b (Int64.of_int n)
+      | B c -> Buffer.add_uint8 b c
+      | S s -> Buffer.add_string b s
+      | F f -> Buffer.add_int64_le b (Int64.bits_of_float f)
+      | U32 n -> Buffer.add_int32_le b (Int32.of_int n))
+    items;
+  Buffer.to_bytes b
+
 let fixed_hostile_counts () =
   let refused_cheaply f =
     let a0 = Gc.allocated_bytes () in
@@ -555,19 +586,131 @@ let fixed_hostile_counts () =
   in
   let bytes = Map_chunk_v3.to_bytes t in
   check "hostile counts: the chunk reads back" (Map_chunk_v3.read (source bytes) = t);
-  let groups = Option.get (Container.find (Container.read ~magic:"OSMCHUNK" ~version:3 (source bytes)) "groups") in
+  (* The chunk rewritten field by field, unchecked. *)
+  let secs = Map_chunk_v3.sections (source bytes) in
+  let sec n = List.assoc n secs in
+  let six = List.map sec [ "part_lens"; "multi_parts"; "pt_anchors_rice"; "pt_deltas_rice"; "tri_topology"; "tri_bits" ] in
+  let tail = sec "tail length" ^ sec "feat_info_rle" ^ sec "feat_id_delta" in
+  let one = [ V 0; B 0; V 3; V 0; V 1 ] in
+  let chunk ?(version = 4) ?(groups = [ one ]) ?ng ?lengths ?(sections = six) ?(tail = tail) () =
+    raw
+      ([ S "OSMCHUNK"; U32 version ]
+      @ List.map (fun f -> F f) [ 0.; 0.; 0.; 0.; 0.; 1.; 1.; 1. ]
+      @ [ V (Option.value ng ~default:(List.length groups)) ]
+      @ List.concat groups
+      @ List.map (fun n -> V n) (Option.value lengths ~default:(List.map String.length sections))
+      @ List.map (fun s -> S s) sections
+      @ [ S tail ])
+  in
+  check "hostile counts: the chunk written field by field is the chunk" (Bytes.equal (chunk ()) bytes);
+  let refused name m =
+    check (name ^ ": read") (refused_cheaply (fun () -> Map_chunk_v3.read (source m)));
+    check (name ^ ": read_head") (refused_cheaply (fun () -> Map_chunk_v3.read_head (source m)));
+    check (name ^ ": read_geometry") (refused_cheaply (fun () -> Map_chunk_v3.read_geometry (source m)))
+  in
   List.iter
-    (fun (fields, v) ->
-      let m = Bytes.copy bytes in
-      List.iter (fun i -> Bytes.set_int32_le m (groups.offset + (4 * i)) v) fields;
-      let name = Printf.sprintf "v3: group fields %s set to %ld" (String.concat "," (List.map string_of_int fields)) v in
-      check (name ^ ": read") (refused_cheaply (fun () -> Map_chunk_v3.read (source m)));
-      if List.mem 8 fields then
-        check (name ^ ": read_metadata")
-          (refused_cheaply (fun () ->
-               let s = source m in
-               Map_chunk_v3.read_metadata s (Map_chunk_v3.read_head s))))
-    [ ([ 8 ], 1_000_000l); ([ 8 ], 0x7fff_fff0l); ([ 4; 8 ], 0x7fff_fff0l); ([ 4 ], 0x7fff_fff0l) ]
+    (fun (name, fields) -> refused ("v3: group " ^ name) (chunk ~groups:[ fields ] ()))
+    [
+      ("features 10^6", [ V 0; B 0; V 3; V 0; V 1_000_000 ]);
+      ("features 2^31 - 16", [ V 0; B 0; V 3; V 0; V 0x7fff_fff0 ]);
+      ("points and features 2^31 - 16", [ V 0; B 0; V 0x7fff_fff0; V 0; V 0x7fff_fff0 ]);
+      ("points 2^31 - 16", [ V 0; B 0; V 0x7fff_fff0; V 0; V 1 ]);
+      ("points 10^6", [ V 0; B 0; V 1_000_000; V 0; V 1 ]);
+      ("indices 2^31 - 2", [ V 0; B 0; V 3; V 0x7fff_fffe; V 1 ]);
+      ("indices 3 * 10^5", [ V 0; B 0; V 3; V 300_000; V 1 ]);
+      ("count 2^31", [ V 0; B 0; V 3; V 0; V (1 lsl 31) ]);
+      ("count 2^62", [ V 0; B 0; V 3; V 0; V (1 lsl 62) ]);
+      ("class 256", [ V 256; B 0; V 3; V 0; V 1 ]);
+      ("layout 3", [ V 0; B 0x30; V 3; V 0; V 1 ]);
+      ("layout 15", [ V 0; B 0xf0; V 3; V 0; V 1 ]);
+      ("count of 11 bytes", [ V 0; B 0; S "\x83\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00"; V 0; V 1 ]);
+      ("count of 10 bytes beyond 64 bits", [ V 0; B 0; S "\x83\x80\x80\x80\x80\x80\x80\x80\x80\x7f"; V 0; V 1 ]);
+    ];
+  (* Group counts: of 2^31 - 1; above 4096; more than the bytes can hold (5 a group);
+     two groups announced, one written; two groups of the same class and bucket. *)
+  refused "v3: 2^31 - 1 groups" (chunk ~ng:0x7fff_ffff ());
+  refused "v3: 2^40 groups" (chunk ~ng:(1 lsl 40) ());
+  refused "v3: 4097 groups (with the bytes for them)" (chunk ~ng:4097 ~tail:(tail ^ String.make 30_000 '\000') ());
+  refused "v3: 1000 groups in 60 bytes" (chunk ~ng:1000 ());
+  refused "v3: 2 groups, 1 written" (chunk ~ng:2 ());
+  refused "v3: groups not sorted" (chunk ~groups:[ one; [ V 0; B 0; V 0; V 0; V 0 ] ] ());
+  (* Section lengths: beyond the chunk; of 2^31 - 1; not adding up (the sections then
+     decode wrongly or the counts do not match). *)
+  refused "v3: part_lens beyond the chunk" (chunk ~lengths:[ 1000; 0; 1; 1; 0; 0 ] ());
+  refused "v3: tri_bits of 2^31 - 1 bytes"
+    (chunk ~lengths:(List.rev (0x7fff_ffff :: List.tl (List.rev (List.map String.length six)))) ());
+  refused "v3: a length of 11 bytes"
+    (raw [ S (Bytes.sub_string (chunk ()) 0 (76 + 6)); S "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00" ]);
+  refused "v3: pt_anchors_rice too short for its feature (counts bound)"
+    (chunk ~groups:[ [ V 0; B 0; V 3; V 0; V 1 ] ] ~sections:(List.mapi (fun i s -> if i = 2 then "" else s) six) ());
+  (* Bad magic, version 5, and every truncation of the geometry prefix. *)
+  refused "v3: bad magic" (let b = chunk () in Bytes.set b 0 'X'; b);
+  refused "v3: version 5" (chunk ~version:5 ());
+  let plen = Map_chunk_v3.geometry_length (source bytes) in
+  check "v3: geometry prefix of the chunk" (plen = Bytes.length bytes - String.length tail);
+  for k = 0 to plen - 1 do
+    let m = Bytes.sub bytes 0 k in
+    check (Printf.sprintf "v3: prefix truncated to %d bytes refused (read_head)" k)
+      (refused_cheaply (fun () -> Map_chunk_v3.read_head (source m)));
+    check (Printf.sprintf "v3: prefix truncated to %d bytes refused (read_geometry)" k)
+      (refused_cheaply (fun () -> Map_chunk_v3.read_geometry (source m)))
+  done;
+  (* The prefix alone: decoded as the whole chunk's geometry; read refuses it (no tail). *)
+  let prefix = Bytes.sub bytes 0 plen in
+  check "v3: the prefix alone: read_geometry = the whole chunk's"
+    (Map_chunk_v3.read_geometry (source prefix) = { t with feat_info = [||]; feat_id = [||] }
+    && Map_chunk_v3.read_geometry (source bytes) = Map_chunk_v3.read_geometry (source prefix));
+  check "v3: the prefix alone: read refused" (refused_cheaply (fun () -> Map_chunk_v3.read (source prefix)));
+  (* The tail: its metadata; truncated, overlong or with a hostile length: refused. *)
+  let tail_src s = Container.source_of_string s in
+  check "v3: metadata from the tail" (Map_chunk_v3.read_metadata (tail_src tail) t.head = (t.feat_info, t.feat_id));
+  List.iter
+    (fun (name, s) ->
+      check ("v3: tail " ^ name ^ " refused") (refused_cheaply (fun () -> Map_chunk_v3.read_metadata (tail_src s) t.head)))
+    [
+      ("empty", "");
+      ("without feat_id_delta", String.sub tail 0 (String.length tail - 1));
+      ("with feat_info_rle beyond it", "\x7f" ^ String.sub tail 1 (String.length tail - 1));
+      ("with a length of 2^31 - 1", "\xff\xff\xff\xff\x07");
+      ("with a length of 11 bytes", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00");
+      ("with a truncated length", "\x80");
+      ("with an extra byte", tail ^ "\000");
+    ];
+  (* Large heads against tiny tails (the feature count bounded by the prefix already,
+     the metadata by the tail's bytes). *)
+  let big_head = { t.head with groups = [| { (t.head.groups.(0)) with feature_count = 0x7fff_fff0 } |] } in
+  check "v3: metadata of 2^31 - 16 features from a tail of 3 bytes refused"
+    (refused_cheaply (fun () -> Map_chunk_v3.read_metadata (tail_src tail) big_head));
+  (* The densest valid chunks pass the bounds: every anchor and delta 0 (a bit each), parts
+     of the shortest lengths (Closed: 3 stored, 5 GPU points; Open: 2 stored, 3). *)
+  let dense layout len n =
+    let extra = match layout with Map_chunk_v3.Raw -> 0 | Open -> 1 | Closed -> 2 in
+    {
+      Map_chunk_v3.head =
+        {
+          t.head with
+          groups =
+            [|
+              {
+                cls = 0; bucket = 0; layout; point_first = 0; point_count = n * (len + extra); index_first = 0; index_count = 0;
+                feature_first = 0; feature_count = n;
+              };
+            |];
+        };
+      part_lens = Array.make n len;
+      multi_parts = [||];
+      anchors = Array.make (2 * n) 0;
+      deltas = Array.make (2 * n * (len - 1)) 0;
+      coded = { topology = ""; bits = "" };
+      feat_info = Array.make n 0;
+      feat_id = Array.make n 0L;
+    }
+  in
+  List.iter
+    (fun (name, d) ->
+      let b = Map_chunk_v3.to_bytes d in
+      check ("v3: densest valid chunk accepted: " ^ name) (Map_chunk_v3.read (source b) = d))
+    [ ("Closed parts of 3", dense Closed 3 5000); ("Open parts of 2", dense Open 2 5000); ("Raw parts of 3", dense Raw 3 5000) ]
 
 (* ---- Random v3 chunks ---- *)
 
@@ -658,7 +801,22 @@ let v3_tests =
           let r = Map_chunk_v3.read (source b) in
           r = t && Bytes.equal b (Map_chunk_v3.to_bytes r)
           && Map_chunk_v3.read_head (source b) = t.head
-          && Map_chunk_v3.read_metadata (source b) t.head = (t.feat_info, t.feat_id));
+          && String.concat "" (List.map snd (Map_chunk_v3.sections (source b))) = Bytes.to_string b);
+      Test.make ~name:"v3: the geometry prefix alone decodes as the whole chunk; the tail alone gives the metadata"
+        ~count:500 (make gen_v3) (fun t ->
+          let b = Map_chunk_v3.to_bytes t in
+          let n = Map_chunk_v3.geometry_length (source b) in
+          let prefix = Bytes.sub b 0 n and tail = Bytes.sub b n (Bytes.length b - n) in
+          let g = Map_chunk_v3.read_geometry (source prefix) in
+          let c = Map_chunk_v3.to_chunk t and cg = Map_chunk_v3.to_chunk g in
+          n < Bytes.length b
+          && g = { t with feat_info = [||]; feat_id = [||] }
+          && Map_chunk_v3.read_geometry (source b) = g
+          && Map_chunk_v3.read_head (source prefix) = t.head
+          && Map_chunk_v3.read_metadata (source tail) t.head = (t.feat_info, t.feat_id)
+          (* Without the metadata, to_chunk gives the same points, groups and triangles. *)
+          && cg.points = c.points && cg.groups = c.groups && cg.feat_point = c.feat_point && cg.coded = c.coded
+          && Bigarray.Array1.dim cg.feat_id = Bigarray.Array1.dim c.feat_id);
       Test.make ~name:"v3: to_chunk: GPU points, breaks and closing vertices per layout" ~count:300 (make gen_v3) (fun t ->
           let c = Map_chunk_v3.to_chunk t in
           Map_chunk.check c;
@@ -706,9 +864,9 @@ let v3_tests =
             match kind with
             | 0 -> Bytes.sub bytes 0 (k mod n)
             | 1 ->
-                (* A byte of a payload (past the section table). *)
+                (* A byte past the header (the tables, the sections, the tail). *)
                 let m = Bytes.copy bytes in
-                let lo = min (n - 1) (32 + (48 * 10)) in
+                let lo = min (n - 1) 76 in
                 Bytes.set m (lo + (k mod (n - lo))) (Char.chr b);
                 m
             | 2 ->
@@ -716,22 +874,23 @@ let v3_tests =
                 Bytes.set m (k mod n) (Char.chr b);
                 m
             | _ ->
-                (* A group field. *)
+                (* A byte of the groups or the section lengths. *)
                 let m = Bytes.copy bytes in
-                let c = Container.read ~magic:"OSMCHUNK" ~version:3 (source bytes) in
-                (match Container.find c "groups" with
-                | Some e when e.count > 0 ->
-                    let i = k mod e.count in
-                    Bytes.set_int32_le m (e.offset + (4 * i)) (Int32.of_int ((b - 128) * (1 + (k mod 300))))
-                | _ -> ());
+                let tables = String.length (List.assoc "groups and lengths" (Map_chunk_v3.sections (source bytes))) in
+                Bytes.set m (76 + (k mod tables)) (Char.chr b);
                 m
           in
-          match Map_chunk_v3.read (source m) with
+          (match Map_chunk_v3.read (source m) with
           | t' ->
               Map_chunk_v3.check t';
-              ignore (Map_chunk_v3.to_chunk t');
-              true
-          | exception Container.Format_error _ -> true);
+              ignore (Map_chunk_v3.to_chunk t')
+          | exception Container.Format_error _ -> ());
+          (match Map_chunk_v3.read_geometry (source m) with
+          | t' ->
+              Map_chunk_v3.check_geometry t';
+              ignore (Map_chunk_v3.to_chunk t')
+          | exception Container.Format_error _ -> ());
+          true);
     ]
 
 (* ---- v2 -> v3 -> v2 ---- *)
@@ -907,9 +1066,21 @@ let real_maps maps =
             if not (Map_manifest.is_label_chunk m i) then begin
               let src = Container.sub_source data ~pos:(int_of_float e.offset) ~len:e.length in
               let c, quantum =
-                if m.chunk_format = 3 then
+                if m.chunk_format = 3 then begin
                   let t = Map_chunk_v3.read src in
+                  (* The prefix the manifest records: alone, the whole chunk's geometry; the
+                     tail alone, its metadata. *)
+                  let pos = int_of_float e.offset in
+                  let prefix = Container.sub_source data ~pos ~len:e.prefix in
+                  check (Printf.sprintf "%s chunk %d: geometry prefix" map i)
+                    (Map_chunk_v3.geometry_length src = e.prefix
+                    && Map_chunk_v3.read_geometry prefix = { t with feat_info = [||]; feat_id = [||] }
+                    && Map_chunk_v3.read_metadata
+                         (Container.source_of_string (data.sub_string ~pos:(pos + e.prefix) ~len:(e.length - e.prefix)))
+                         t.head
+                       = (t.feat_info, t.feat_id));
                   (Map_chunk_v3.to_chunk t, t.head.quantum)
+                end
                 else (Map_chunk.read src, match Map_manifest.tier_of_chunk m i with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1)
               in
               let t = Map_chunk_v3.of_chunk ~quantum c in

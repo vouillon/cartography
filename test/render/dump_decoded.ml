@@ -11,13 +11,21 @@
    A map of chunk format 3 (Map_chunk_v3, the reference of tricodec-rs tests/v3.rs):
    per geometry chunk, little-endian u32: its index in the manifest, offset, length,
    the number of points p and of indices n, then the 2p point coordinates (f32 bits)
-   and the n indices, as Map_chunk_v3.read and to_chunk then Tri_codec give them. *)
+   and the n indices, as Map_chunk_v3.read and to_chunk then Tri_codec give them.
+
+     dump_decoded MAP.map OUT.bin META.bin
+
+   also writes, for a map of format 3, the lazy metadata of every geometry chunk
+   (Map_chunk_v3.read): little-endian u32 its index in the manifest and its features
+   nf, then nf bytes of feat_info codes and nf u64 feat_id (the reference of the
+   metadata across a change of the chunk's layout). *)
 
 open Map_format
 
 let () =
   match Sys.argv with
-  | [| _; map; out |] ->
+  | [| _; map; out |] | [| _; map; out; _ |] ->
+      let meta = if Array.length Sys.argv = 4 then Some (Buffer.create (1 lsl 20)) else None in
       let read f = In_channel.with_open_bin f In_channel.input_all in
       let m = Map_manifest.read (Container.source_of_string (read map)) in
       if m.paging.index <> "" then
@@ -32,7 +40,15 @@ let () =
           let pos = int_of_float e.offset in
           if m.chunk_format = 3 then begin
             if not (Map_manifest.is_label_chunk m i) then begin
-              let c = Map_chunk_v3.to_chunk (Map_chunk_v3.read (Container.sub_source src ~pos ~len:e.length)) in
+              let t = Map_chunk_v3.read (Container.sub_source src ~pos ~len:e.length) in
+              Option.iter
+                (fun mb ->
+                  Buffer.add_int32_le mb (Int32.of_int i);
+                  Buffer.add_int32_le mb (Int32.of_int (Array.length t.feat_info));
+                  Array.iter (fun v -> Buffer.add_uint8 mb v) t.feat_info;
+                  Array.iter (fun v -> Buffer.add_int64_le mb v) t.feat_id)
+                meta;
+              let c = Map_chunk_v3.to_chunk t in
               incr n;
               let np = Map_chunk.points c in
               let ind = if Map_chunk.triangle_count c > 0 then Some (Tri_codec.decode c) else None in
@@ -57,7 +73,8 @@ let () =
           end)
         m.chunks;
       Out_channel.with_open_bin out (fun oc -> Buffer.output_buffer oc b);
+      Option.iter (fun mb -> Out_channel.with_open_bin Sys.argv.(3) (fun oc -> Buffer.output_buffer oc mb)) meta;
       Printf.printf "%s: %d chunks%s, %d bytes\n" out !n (if m.chunk_format = 3 then " (format 3: points and indices)" else " with triangles") (Buffer.length b)
   | _ ->
-      prerr_endline "usage: dump_decoded MAP.map OUT.bin";
+      prerr_endline "usage: dump_decoded MAP.map OUT.bin [META.bin]";
       exit 2

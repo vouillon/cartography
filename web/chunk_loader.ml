@@ -189,13 +189,28 @@ let finish t r status =
   r.status <- status;
   t.live <- List.filter (fun x -> x != r) t.live
 
-(* Reads and uploads chunk [i], at byte [pos] of [buf] (of its source [src]). *)
+(* Reads and uploads chunk [i], at byte [pos] of [buf] (of its source [src]): its first
+   [prefix] bytes, all of it but the tail of a chunk of format 3 (its metadata, never
+   fetched for drawing). *)
 let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
   let e = t.m.chunks.(i) in
   t.failures.(i) <- 0;
   let t0 = now () in
   let read_ms = ref 0. and decode_ms = ref 0. and triangles = ref 0 in
-  let sub () = Container.sub_source src ~pos ~len:e.length in
+  let len = e.prefix in
+  let sub () = Container.sub_source src ~pos ~len in
+  (* The geometry prefix as the manifest describes it: its length, points and features
+     (bounds for the decoder's arenas, besides the prefix's own). *)
+  let head src =
+    let h = Map_chunk_v3.read_head src in
+    let n = Map_chunk_v3.geometry_length src in
+    if n <> len || Map_chunk_v3.points h <> e.points || Map_chunk_v3.features h <> e.features then
+      raise
+        (Container.Format_error
+           (Printf.sprintf "geometry prefix of %d bytes, %d points and %d features; the manifest says %d, %d and %d" n
+              (Map_chunk_v3.points h) (Map_chunk_v3.features h) len e.points e.features));
+    h
+  in
   (if Map_manifest.is_label_chunk t.m i then
      match
        let l = Map_labels.read (sub ()) in
@@ -206,19 +221,23 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
          read_ms := now () -. t0;
          t.states.(i) <- Labels l;
          (* The decoded labels and their strings: about twice the chunk. *)
-         Lru.add t.lru i ~bytes:(2 * e.length)
+         Lru.add t.lru i ~bytes:(2 * len)
      | exception Container.Format_error msg ->
          t.states.(i) <- Absent;
          Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
    else
-     (* The chunk format is the manifest's (version 6): format 3 with the wasm decoder,
-        its head only, then points and triangles in one call (upload_v3); with the OCaml
-        one (decoder=ocaml, the fallback and the oracle), converted to format 2. *)
+     (* The chunk format is the manifest's: format 3 with the wasm decoder, its head
+        only, then points and triangles in one call (upload_v3); with the OCaml one
+        (decoder=ocaml, the fallback and the oracle), converted to format 2 (without its
+        metadata, not fetched). *)
      let wasm_v3 = if t.m.chunk_format = 3 then Chunk_renderer.wasm t.renderer else None in
      match
        match wasm_v3 with
-       | Some w -> `Head (Map_chunk_v3.read_head (sub ()), w)
-       | None when t.m.chunk_format = 3 -> `Chunk (Map_chunk_v3.to_chunk (Map_chunk_v3.read (sub ())), false)
+       | Some w -> `Head (head (sub ()), w)
+       | None when t.m.chunk_format = 3 ->
+           let s = sub () in
+           ignore (head s);
+           `Chunk (Map_chunk_v3.to_chunk (Map_chunk_v3.read_geometry s), false)
        | None -> `Chunk (Map_chunk.read (sub ()), true)
      with
      | c -> (
@@ -229,12 +248,12 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
                triangles := Map_chunk_v3.index_count h / 3;
                (* Points straight from the decoder's memory to the GPU. *)
                t.zero_copy <- true;
-               Chunk_renderer.upload_v3 t.renderer w ~index:i h buf ~pos ~len:e.length
+               Chunk_renderer.upload_v3 t.renderer w ~index:i h buf ~pos ~len
            | `Chunk (c, raw) ->
                triangles := Map_chunk.triangle_count c;
                (* Format 2: the points section viewed in the fetched bytes. *)
                t.zero_copy <- Pack_source.shares_buffer buf c.points <> None;
-               Chunk_renderer.upload ?raw:(if raw then Some (buf, pos, e.length) else None) t.renderer ~index:i c
+               Chunk_renderer.upload ?raw:(if raw then Some (buf, pos, len) else None) t.renderer ~index:i c
          with
          | g ->
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
@@ -253,7 +272,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
   t.decode_ms <- t.decode_ms +. !decode_ms;
   t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
   t.timings <-
-    { chunk = i; length = e.length; triangles = !triangles; read_ms = !read_ms; decode_ms = !decode_ms; upload_ms = dt -. !read_ms -. !decode_ms }
+    { chunk = i; length = len; triangles = !triangles; read_ms = !read_ms; decode_ms = !decode_ms; upload_ms = dt -. !read_ms -. !decode_ms }
     :: t.timings
 
 (* A whole answer (no store): every chunk read in place from the response. *)
@@ -313,10 +332,11 @@ let rec start t (range : int Chunk_policy.range) =
         end)
     |> Promise.catch (fun e -> failed t r e))
 
-(* With the store: the worker fetches the range, checks every chunk against its hash in
-   the manifest, stores it, and sends each one in a buffer of its own. *)
+(* With the store: the worker fetches the range, checks every chunk (its geometry
+   prefix) against its hash in the manifest, stores it, and sends each one in a buffer
+   of its own. *)
 and start_checked t store (range : int Chunk_policy.range) =
-  let items = List.map (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).length)) range.items in
+  let items = List.map (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix)) range.items in
   let p, abort = Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last items in
   let r = { range; abort; stored = false; status = 0 } in
   List.iter (fun i -> t.states.(i) <- Loading) range.items;
@@ -357,19 +377,19 @@ and failed t r e =
 (* A chunk from the offline store; a miss (evicted meanwhile) goes back to the network. *)
 and start_stored t store i =
   let e = t.m.chunks.(i) in
-  let r = { range = { first = e.offset; last = e.offset +. float (e.length - 1); items = [ i ] }; abort = ignore; stored = true; status = 0 } in
+  let r = { range = { first = e.offset; last = e.offset +. float (e.prefix - 1); items = [ i ] }; abort = ignore; stored = true; status = 0 } in
   t.states.(i) <- Loading;
   t.live <- r :: t.live;
   ignore
-    (Store.get store (key t i) ~length:e.length
+    (Store.get store (key t i) ~length:e.prefix
     |> Promise.map (fun b ->
         if r.status = 0 then begin
           finish t r 1;
           (match b with
           | Some buf ->
               t.store_hits <- t.store_hits + 1;
-              t.store_bytes <- t.store_bytes +. float e.length;
-              t.fetched <- t.fetched +. float e.length;
+              t.store_bytes <- t.store_bytes +. float e.prefix;
+              t.fetched <- t.fetched +. float e.prefix;
               receive_own t i buf
           | None -> t.states.(i) <- Absent);
           evict t;
@@ -420,7 +440,7 @@ and refill t =
     if net < t.max_in_flight && from_net <> [] then begin
       let ranges =
         Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:t.max_gap
-          (List.map (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).length, i)) from_net)
+          (List.map (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).prefix, i)) from_net)
         |> List.map (fun (r : int Chunk_policy.range) -> (List.fold_left (fun p i -> min p (priority i)) (3, infinity) r.items, r))
         |> List.sort (fun (a, _) (b, _) -> compare a b)
       in

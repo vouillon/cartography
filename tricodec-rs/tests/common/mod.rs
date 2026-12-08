@@ -382,33 +382,43 @@ pub fn decode_u32s(chunk: &[u8]) -> Result<Vec<u32>, tricodec::Error> {
     }
 }
 
-/// Every chunk record `(offset, length)` of a map `NAME.map` in `dir` (manifest of
-/// version 5 or 6: the records in it and those of the pages of its index file) and its
-/// geometry chunk format (2, or meta slot 2 of a version 6 manifest). `None` if the
-/// manifest is absent.
-pub fn map_chunks(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize)>)> {
+/// Every chunk record `(offset, length, prefix)` of a map `NAME.map` in `dir`
+/// (manifest of version 5, 6 or 7: the records in it and those of the pages of its
+/// index file; `prefix`, the geometry prefix of version 7's records, else the length)
+/// and its geometry chunk format (2, or meta slot 2 of a version 6 or 7 manifest).
+/// `None` if the manifest is absent.
+pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, usize)>)> {
     use tricodec::container::{Container, DType};
     let map = std::fs::read(dir.join(format!("{name}.map"))).ok()?;
-    let (c, version) = match Container::parse(&map, b"OSMMAP\0\0", 6) {
-        Ok(c) => (c, 6),
-        Err(_) => (Container::parse(&map, b"OSMMAP\0\0", 5).expect("manifest of version 5 or 6"), 5),
-    };
+    let (c, version) = [7, 6, 5]
+        .into_iter()
+        .find_map(|v| Container::parse(&map, b"OSMMAP\0\0", v).ok().map(|c| (c, v)))
+        .expect("manifest of version 5, 6 or 7");
     let f64s = |b: &[u8]| -> Vec<f64> { b.chunks_exact(8).map(|x| f64::from_le_bytes(x.try_into().unwrap())).collect() };
     let meta = f64s(c.section(b"meta", DType::F64).expect("meta").bytes);
-    let format = if version == 6 { meta[2] as u32 } else { 2 };
-    let records = |v: Vec<f64>| -> Vec<(usize, usize)> { v.chunks_exact(8).map(|r| (r[0] as usize, r[1] as usize)).collect() };
+    let format = if version >= 6 { meta[2] as u32 } else { 2 };
+    let w = if version == 7 { 9 } else { 8 };
+    let records = |v: Vec<f64>| -> Vec<(usize, usize, usize)> {
+        v.chunks_exact(w).map(|r| (r[0] as usize, r[1] as usize, r[if w == 9 { 8 } else { 1 }] as usize)).collect()
+    };
     let mut all = records(f64s(c.section(b"chunks", DType::F64).expect("chunks").bytes));
     let index = c.section(b"index_file", DType::U8).expect("index_file").bytes;
     if !index.is_empty() {
         let idx = std::fs::read(dir.join(std::str::from_utf8(index).unwrap())).expect("index file");
         for p in f64s(c.section(b"pages", DType::F64).expect("pages").bytes).chunks_exact(4) {
             let (off, len) = (p[0] as usize, p[1] as usize);
-            let page = Container::parse(&idx[off..off + len], b"OSMMPAGE", 1).expect("page");
+            let page = Container::parse(&idx[off..off + len], b"OSMMPAGE", if version == 7 { 2 } else { 1 }).expect("page");
             all.extend(records(f64s(page.section(b"chunks", DType::F64).expect("page chunks").bytes)));
         }
     }
     all.sort();
     Some((format, all))
+}
+
+/// Every chunk record `(offset, length)` of a map (see [`map_records`]).
+pub fn map_chunks(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize)>)> {
+    let (format, records) = map_records(dir, name)?;
+    Some((format, records.into_iter().map(|(o, l, _)| (o, l)).collect()))
 }
 
 /// The geometry chunks of a map (magic `OSMCHUNK`, label chunks left out).
@@ -427,7 +437,8 @@ pub fn geometry_chunks(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, Vec<u
 
 /// A v3 chunk decoded through the library API: its points and indices (as `u32`).
 pub fn decode_v3(bytes: &[u8]) -> Result<(Vec<f32>, Vec<u32>), tricodec::Error> {
-    let c = tricodec::chunk_v3::ChunkV3::parse(bytes)?;
+    let mut groups = vec![0u32; tricodec::chunk_v3::groups_len(bytes.len())];
+    let c = tricodec::chunk_v3::ChunkV3::parse(bytes, &mut groups)?;
     let (np, nf, ni) = (c.points(), c.feature_count(), c.index_count());
     let mut points = vec![0f32; 2 * np];
     let mut feat = vec![0u32; nf];

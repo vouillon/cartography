@@ -31,7 +31,8 @@
     chunks there; chunk numbers are global as before, so they are known without the
     pages.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 6, and these sections:
+    A {!Container} with magic ["OSMMAP\000\000"], version 7 (a map of chunk format 3)
+    or 6 (format 2), and these sections:
 
     {v
     name         type  elements       contents
@@ -51,8 +52,14 @@
                                       record in chunks; -1 with pages)
     chunks       f64   8 per chunk    offset, length, min_x, min_y, max_x, max_y,
                                       features, points (chunks of the tiers without
-                                      pages, in order)
-    chunk_hash   u8    16 per chunk   BLAKE2b-128 of the chunk's bytes
+                                      pages, in order); version 7: 9 per chunk, then
+                                      prefix (the length of the geometry prefix of a
+                                      format-3 geometry chunk; the length otherwise)
+    chunk_hash   u8    16 per chunk   BLAKE2b-128 of the chunk's first [prefix] bytes
+                                      (the whole chunk but in version 7's geometry
+                                      chunks: their geometry prefix)
+    tail_hash    u8    16 per chunk   version 7 only: BLAKE2b-128 of the chunk's bytes
+                                      after its prefix (of [""] for a label chunk)
     pages        f64   4 per page     offset and length in the index file, first chunk,
                                       chunk count
     page_hash    u8    16 per page    BLAKE2b-128 of the page's bytes
@@ -67,10 +74,11 @@
     nodes        f64   4 per node     min_x, min_y, max_x, max_y
     v}
 
-    A page: a {!Container} with magic ["OSMMPAGE"], version 1: [head] (f64 8: 1 for
-    labels else 0, tier, first chunk, chunk count, page level, 0, 0, 0), [chunks] and
-    [chunk_hash] (its chunks' records, as above), [nodes] (f64 4 per node: the levels 1
-    to [L - 1] of its subtree, bottom-up).
+    A page: a {!Container} with magic ["OSMMPAGE"], version 1 (of a version 6 manifest)
+    or 2 (version 7): [head] (f64 8: 1 for labels else 0, tier, first chunk, chunk
+    count, page level, 0, 0, 0), [chunks] and [chunk_hash] (its chunks' records, as
+    above; version 2 also [tail_hash]), [nodes] (f64 4 per node: the levels 1 to
+    [L - 1] of its subtree, bottom-up).
 
     Version 1 (M6b, M6c) said which fill sections its chunks had (explicit indices,
     coded triangles, rings); version 2 chunks always have coded triangles
@@ -80,9 +88,13 @@
     the same chunk format; version 5 (M10) the pages, with the same chunks (a version 4
     manifest converts without touching the data file: [osmq map-index]); version 6 records
     the format of its geometry chunks ([meta] slot 2: 2, {!Map_chunk}, or 3,
-    {!Map_chunk_v3}). {!read} reads version 5 as version 6 with chunk format 2, and
-    rejects versions 1 to 4 with a message saying to rebuild (or convert) the map, and a
-    chunk format other than 2 and 3.
+    {!Map_chunk_v3}); version 7 (December 8, 2026, the chunks of format 3 in their
+    compact layout) the length of each chunk's geometry prefix and the hash of its tail:
+    a format-3 map is written as version 7, a format-2 map still as version 6. {!read}
+    reads version 5 as version 6 with chunk format 2, and rejects versions 1 to 4 with a
+    message saying to rebuild (or convert) the map, a version 6 map of format 3 (its
+    chunks have the older layout) with a message saying to rebuild it, and a chunk
+    format other than 2 and 3 (version 6) or 3 (version 7).
 
     {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in bits 0
     and 1 (0: ground, 1 and up: bridges and higher layers, drawn [level * layer_step]
@@ -129,10 +141,14 @@ type page = {
 type chunk = {
   offset : float;  (** In the data file, a multiple of 64. *)
   length : int;
+  prefix : int;
+      (** The bytes drawing needs, from [offset]: the geometry prefix of a chunk of
+          format 3 ({!Map_chunk_v3}), [length] for the other chunks. *)
   box : box;
   features : int;  (** Labels, for a label chunk. *)
   points : int;
-  hash : string;  (** 16 bytes. *)
+  hash : string;  (** 16 bytes: BLAKE2b-128 of the chunk's first [prefix] bytes. *)
+  tail_hash : string;  (** 16 bytes: BLAKE2b-128 of its bytes after [prefix] ([""] hashed when there are none). *)
 }
 
 type label_tier = { label_first : int; label_count : int }
@@ -178,12 +194,23 @@ type t = {
 }
 
 val magic : string
+
 val version : int
+(** The latest: 7. *)
+
+val version_of_format : int -> int
+(** The version a map of that chunk format is written as: 6 (format 2) or 7 (format 3). *)
+
+val empty_hash : string
+(** BLAKE2b-128 of [""]: the tail hash of a chunk without tail. *)
+
 val chunk_formats : int list
 (** The geometry chunk formats this code reads: 2 and 3. *)
 
 val page_magic : string
+
 val page_version : int
+(** The latest: 2 (version 1 in a version 6 manifest). *)
 
 val unpaged : paging
 (** No page: every tier's chunks in the manifest (what {!paginate} starts from). *)
@@ -242,7 +269,8 @@ val read_version4 : Container.source -> t
 val check : t -> unit
 (** Section sizes, layers sorted by [z] with valid classes and buckets, tiers
     contiguous and covering the chunks in order, chunks in increasing non-overlapping
-    64-aligned ranges within [data_length], hashes of 16 bytes, node levels of the
+    64-aligned ranges within [data_length], hashes of 16 bytes, a geometry prefix
+    shorter than the chunk (format 3's geometry chunks) or the chunk, node levels of the
     sizes {!levels} gives (their boxes are not recomputed: see {!check_tree}).
     @raise Container.Format_error otherwise. *)
 

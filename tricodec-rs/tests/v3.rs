@@ -2,24 +2,33 @@
 //! features; the differential test against the OCaml codec (every chunk of the
 //! reference dumps `<name>.ref3.bin` of `test/render/dump_decoded.exe` in
 //! `$TRICODEC_REFERENCE_DIR`, the maps in `$TRICODEC_V3_DIR`): points bit for bit and
-//! indices, through the library and through the export table; malformed chunks (real
-//! ones mutated when `$TRICODEC_V3_DIR` has `liechtenstein`, else synthetic): an error
-//! or a valid decode, never a panic, through both.
+//! indices, from the whole chunk and from its geometry prefix alone, through the library
+//! and through the export table; malformed chunks (real ones mutated when
+//! `$TRICODEC_V3_DIR` has `liechtenstein`, else synthetic, and hostile counts, lengths
+//! and varints): an error or a valid decode, never a panic, through both, and no
+//! reservation for counts the bytes cannot hold; chunks of the earlier layouts
+//! (`$TRICODEC_OLD_V3_DIR`) refused.
 
 mod common;
 
-use common::{Rng, decode_v3, geometry_chunks, rice_encode};
+use common::{Rng, bp32_encode, decode_v3, geometry_chunks, map_records, rice_encode};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tricodec::chunk_v3::ChunkV3;
+use tricodec::chunk_v3::{ChunkV3, groups_len};
 use tricodec::ffi::{td_decode, td_index_bytes, td_index_count, td_indices, td_input, td_point_count, td_points, td_reserve, td_version};
+use tricodec::Error;
 
 /// The export table has one set of arenas per process: one test at a time.
 static FFI: Mutex<()> = Mutex::new(());
 
+/// `td_reserve` refused the counts (no error code of `td_decode` is positive).
+const RESERVE_REFUSED: i32 = 1;
+
 /// Decodes through the export table: points and indices.
 fn ffi_decode(bytes: &[u8], points: usize, features: usize, indices: usize) -> Result<(Vec<f32>, Vec<u32>), i32> {
-    assert_eq!(td_reserve(bytes.len() as u32, points as u32, indices as u32, features as u32), 1);
+    if td_reserve(bytes.len() as u32, points as u32, indices as u32, features as u32) != 1 {
+        return Err(RESERVE_REFUSED);
+    }
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), td_input(), bytes.len()) };
     let n = td_decode(bytes.len() as u32);
     if n < 0 {
@@ -36,7 +45,16 @@ fn ffi_decode(bytes: &[u8], points: usize, features: usize, indices: usize) -> R
     Ok((pts, idx))
 }
 
+/// The head's counts: points, features, indices.
+fn counts(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
+    let mut g = vec![0u32; groups_len(bytes.len())];
+    let c = ChunkV3::parse(bytes, &mut g)?;
+    Ok((c.points(), c.feature_count(), c.index_count()))
+}
+
+/// BP32 of at most 32 values: one block.
 fn bp32(values: &[u32]) -> Vec<u8> {
+    assert!(values.len() <= 32);
     let width = values.iter().copied().max().map_or(0, |v| 32 - v.leading_zeros()) as usize;
     let mut out = vec![width as u8];
     let mut bits = 0usize;
@@ -64,18 +82,89 @@ fn uleb(mut value: u64, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-fn container(sections: Vec<(&str, u32, Vec<u8>, usize)>) -> Vec<u8> {
+/// A group as written: class, `bucket | layout << 4`, point, index and feature counts.
+type G = (u64, u8, u64, u64, u64);
+
+/// A chunk of the compact layout, field by field (unchecked): version, the header
+/// (tier 3, origin 0, box (0, 0)-(1, 1), quantum 0.1), the group count and groups,
+/// the six section lengths (`lengths`, else those of `sections`), the sections, then
+/// `tail` as it is.
+fn write(version: u32, ng: Option<u64>, groups: &[G], lengths: Option<[u64; 6]>, sections: &[Vec<u8>; 6], tail: &[u8]) -> Vec<u8> {
+    let mut out = b"OSMCHUNK".to_vec();
+    out.extend_from_slice(&version.to_le_bytes());
+    for value in [3f64, 0., 0., 0., 0., 1., 1., 0.1] {
+        out.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    uleb(ng.unwrap_or(groups.len() as u64), &mut out);
+    for &(cls, lb, np, ni, nf) in groups {
+        uleb(cls, &mut out);
+        out.push(lb);
+        uleb(np, &mut out);
+        uleb(ni, &mut out);
+        uleb(nf, &mut out);
+    }
+    for l in lengths.unwrap_or(sections.each_ref().map(|s| s.len() as u64)) {
+        uleb(l, &mut out);
+    }
+    for s in sections {
+        out.extend_from_slice(s);
+    }
+    out.extend_from_slice(tail);
+    out
+}
+
+/// The tail of `n` features: one run of `feat_info_rle` per 32, ids 84.
+fn tail(n: usize) -> Vec<u8> {
+    let mut info = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let m = left.min(32);
+        info.push((m - 1) as u8);
+        left -= m;
+    }
+    let mut out = Vec::new();
+    uleb(info.len() as u64, &mut out);
+    out.extend_from_slice(&info);
+    for _ in 0..n {
+        uleb(84, &mut out);
+    }
+    out
+}
+
+/// A chunk of one group (class 1) and one feature, its anchor (0, 0).
+fn chunk(layout: u8, lengths: &[u32], multi_parts: &[u8], deltas: &[u32]) -> Vec<u8> {
+    let stored: u64 = lengths.iter().map(|&n| n as u64).sum();
+    let point_count = stored + layout as u64 * lengths.len() as u64;
+    let sections = [bp32(lengths), multi_parts.to_vec(), rice_encode(&[0, 0]), rice_encode(deltas), vec![], vec![]];
+    write(4, None, &[(1, layout << 4, point_count, 0, 1)], None, &sections, &tail(1))
+}
+
+/// A chunk of an earlier layout, in the shared container (version 3: format 3 with
+/// Rice32 points, or `bp32_points` as the first format-3 maps had them; version 2).
+fn container_chunk(version: u32, bp32_points: bool) -> Vec<u8> {
+    let sections: Vec<(&str, u32, Vec<u8>, usize)> = vec![
+        ("chunk", 7, [3f64, 0., 0., 0., 0., 1., 1., 0.1].iter().flat_map(|v| v.to_bits().to_le_bytes()).collect(), 8),
+        ("groups", 5, [1i32, 0, 0, 0, 3, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect(), 4),
+        ("part_lens", 1, bp32(&[3]), 1),
+        ("multi_parts", 1, vec![], 1),
+        if bp32_points { ("pt_anchors", 1, bp32(&[0, 0]), 1) } else { ("pt_anchors_rice", 1, rice_encode(&[0, 0]), 1) },
+        if bp32_points { ("pt_deltas", 1, bp32(&[20, 0, 0, 20]), 1) } else { ("pt_deltas_rice", 1, rice_encode(&[20, 0, 0, 20]), 1) },
+        ("tri_topology", 1, vec![], 1),
+        ("tri_bits", 1, vec![], 1),
+        ("feat_info_rle", 1, vec![0], 1),
+        ("feat_id_delta", 1, vec![84], 1),
+    ];
     let table_end = 32 + 48 * sections.len();
     let mut offsets = Vec::new();
     let mut end = table_end;
-    for (_, _, bytes, size) in &sections {
-        end = (end + 63) / 64 * 64;
+    for (_, _, bytes, _) in &sections {
+        end = end.div_ceil(64) * 64;
         offsets.push(end);
-        end += bytes.len().max(*size);
+        end += bytes.len();
     }
     let mut out = vec![0u8; end];
     out[..8].copy_from_slice(b"OSMCHUNK");
-    out[8..12].copy_from_slice(&3u32.to_le_bytes());
+    out[8..12].copy_from_slice(&version.to_le_bytes());
     out[12..16].copy_from_slice(&(sections.len() as u32).to_le_bytes());
     out[16..24].copy_from_slice(&(end as u64).to_le_bytes());
     for (i, ((name, dtype, bytes, size), offset)) in sections.iter().zip(offsets).enumerate() {
@@ -83,54 +172,19 @@ fn container(sections: Vec<(&str, u32, Vec<u8>, usize)>) -> Vec<u8> {
         out[entry..entry + name.len()].copy_from_slice(name.as_bytes());
         out[entry + 24..entry + 28].copy_from_slice(&dtype.to_le_bytes());
         out[entry + 32..entry + 40].copy_from_slice(&(offset as u64).to_le_bytes());
-        out[entry + 40..entry + 48].copy_from_slice(&((bytes.len() / (*size).max(1)) as u64).to_le_bytes());
+        out[entry + 40..entry + 48].copy_from_slice(&((bytes.len() / size) as u64).to_le_bytes());
         out[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
     out
 }
 
-fn chunk(layout: i32, lengths: &[u32], multi_parts: &[u8], deltas: &[u32]) -> Vec<u8> {
-    chunk_named(layout, lengths, multi_parts, deltas, false)
-}
-
-/// A chunk of one group and one feature; `bp32_points`: its points as the first
-/// format-3 maps had them (sections `pt_anchors` and `pt_deltas`, BP32).
-fn chunk_named(layout: i32, lengths: &[u32], multi_parts: &[u8], deltas: &[u32], bp32_points: bool) -> Vec<u8> {
-    let stored: i32 = lengths.iter().map(|&n| n as i32).sum();
-    let point_count = match layout {
-        0 => stored,
-        1 => stored + lengths.len() as i32,
-        2 => stored + 2 * lengths.len() as i32,
-        _ => panic!("invalid test layout"),
-    };
-    let mut chunk = Vec::new();
-    for value in [3f64, 0., 0., 0., 0., 1., 1., 0.1] {
-        chunk.extend_from_slice(&value.to_bits().to_le_bytes());
-    }
-    let mut groups = Vec::new();
-    for value in [1i32, 0, layout, 0, point_count, 0, 0, 0, 1] {
-        groups.extend_from_slice(&value.to_le_bytes());
-    }
-    let mut ids = Vec::new();
-    uleb(84, &mut ids);
-    container(vec![
-        ("chunk", 7, chunk, 8),
-        ("groups", 5, groups, 4),
-        ("part_lens", 1, bp32(lengths), 1),
-        ("multi_parts", 1, multi_parts.to_vec(), 1),
-        if bp32_points { ("pt_anchors", 1, bp32(&[0, 0]), 1) } else { ("pt_anchors_rice", 1, rice_encode(&[0, 0]), 1) },
-        if bp32_points { ("pt_deltas", 1, bp32(deltas), 1) } else { ("pt_deltas_rice", 1, rice_encode(deltas), 1) },
-        ("tri_topology", 1, vec![], 1),
-        ("tri_bits", 1, vec![], 1),
-        ("feat_info_rle", 1, vec![0x20], 1),
-        ("feat_id_delta", 1, ids, 1),
-    ])
-}
-
 #[test]
 fn decodes_raw_points() {
     let bytes = chunk(0, &[3], &[], &[20, 0, 0, 20]);
-    let c = ChunkV3::parse(&bytes).unwrap();
+    let mut g = [0u32; 9];
+    let c = ChunkV3::parse(&bytes, &mut g).unwrap();
+    assert_eq!(c.prefix_len(), bytes.len() - tail(1).len());
+    c.check_metadata().unwrap();
     let mut points = [0f32; 6];
     let mut feat = [0u32; 1];
     let mut lens = [0u32; 1];
@@ -143,13 +197,14 @@ fn decodes_raw_points() {
 
 #[test]
 fn decodes_open_and_closed_layouts() {
-    let cases: &[(i32, &[u32], &[u32], &[f32])] = &[
+    let cases: &[(u8, &[u32], &[u32], &[f32])] = &[
         (1, &[2], &[20, 0], &[0., 0., 1., 0., f32::from_bits(0x7149_f2ca), f32::from_bits(0x7149_f2ca)]),
         (2, &[3], &[20, 0, 0, 20], &[0., 0., 1., 0., 1., 1., 0., 0., f32::from_bits(0x7149_f2ca), f32::from_bits(0x7149_f2ca)]),
     ];
     for &(layout, lengths, deltas, expected) in cases {
         let bytes = chunk(layout, lengths, &[], deltas);
-        let c = ChunkV3::parse(&bytes).unwrap();
+        let mut g = [0u32; 9];
+        let c = ChunkV3::parse(&bytes, &mut g).unwrap();
         let mut points = vec![0f32; expected.len()];
         let mut feat = [0u32; 1];
         let mut lens = [0u32; 1];
@@ -168,7 +223,8 @@ fn decodes_sparse_multipart_feature() {
         &[0, 1],
         &[20, 0, 0, 20, 20, 0, 0, 20, 20, 0],
     );
-    let c = ChunkV3::parse(&bytes).unwrap();
+    let mut g = [0u32; 9];
+    let c = ChunkV3::parse(&bytes, &mut g).unwrap();
     let mut points = [0f32; 12];
     let mut feat = [0u32; 1];
     let mut lens = [0u32; 2];
@@ -180,10 +236,10 @@ fn decodes_sparse_multipart_feature() {
 }
 
 #[test]
-fn decodes_v3_through_abi_v2() {
+fn decodes_v3_through_abi_v3() {
     let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = chunk(0, &[3], &[], &[20, 0, 0, 20]);
-    assert_eq!(td_version(), 2);
+    assert_eq!(td_version(), 3);
     let _ = (td_index_bytes, td_index_count);
     assert_eq!(td_reserve(bytes.len() as u32, 3, 0, 1), 1);
     unsafe {
@@ -212,6 +268,8 @@ fn against_ocaml() {
     for name in ["monaco", "liechtenstein", "luxembourg", "paris"] {
         let Ok(dump) = std::fs::read(refs.join(format!("{name}.ref3.bin"))) else { continue };
         let data = std::fs::read(maps.join(format!("{name}.chunks"))).expect("data file");
+        let (_, records) = map_records(&maps, name).expect("manifest");
+        let prefix_of = |off: usize| records.iter().find(|r| r.0 == off).expect("a record at the offset").2;
         let u32_at = |i: usize| u32::from_le_bytes(dump[4 * i..4 * i + 4].try_into().unwrap());
         let (mut i, mut chunks, mut points, mut indices) = (0usize, 0usize, 0usize, 0usize);
         while 4 * i < dump.len() {
@@ -223,15 +281,24 @@ fn against_ocaml() {
             let (p, x) = decode_v3(bytes).unwrap_or_else(|e| panic!("{name}: chunk {k}: {e:?}"));
             assert!(bits(&p) == ref_points, "{name}: chunk {k}: points differ from the OCaml codec's");
             assert!(x == ref_indices, "{name}: chunk {k}: indices differ from the OCaml codec's");
-            let c = ChunkV3::parse(bytes).unwrap();
+            let mut g = vec![0u32; groups_len(bytes.len())];
+            let c = ChunkV3::parse(bytes, &mut g).unwrap();
             c.check_metadata().unwrap();
+            // The geometry prefix the manifest records: what the chunk's tables give;
+            // alone, the same points and indices (the browser fetches it alone).
+            let prefix = &bytes[..prefix_of(off)];
+            assert_eq!(c.prefix_len(), prefix.len(), "{name}: chunk {k}: geometry prefix");
+            let (p1, x1) = decode_v3(prefix).unwrap_or_else(|e| panic!("{name}: chunk {k}: prefix: {e:?}"));
+            assert!(bits(&p1) == ref_points && x1 == ref_indices, "{name}: chunk {k}: the prefix alone differs");
             let (p2, x2) = ffi_decode(bytes, c.points(), c.feature_count(), c.index_count()).unwrap();
             assert!(bits(&p2) == ref_points && x2 == ref_indices, "{name}: chunk {k}: the export table differs");
+            let (p3, x3) = ffi_decode(prefix, c.points(), c.feature_count(), c.index_count()).unwrap();
+            assert!(bits(&p3) == ref_points && x3 == ref_indices, "{name}: chunk {k}: the export table differs on the prefix");
             chunks += 1;
             points += np;
             indices += ni;
         }
-        println!("{name}: {chunks} chunks, {points} points, {indices} indices: bit for bit the OCaml codec's, library and export table");
+        println!("{name}: {chunks} chunks, {points} points, {indices} indices: bit for bit the OCaml codec's, library and export table, whole chunks and geometry prefixes");
         names += 1;
     }
     if names == 0 {
@@ -259,21 +326,17 @@ fn mutated_chunks() {
     let mut rng = Rng::new(9);
     let (mut rejected, mut accepted) = (0usize, 0usize);
     for base in &chunks {
-        let c = tricodec::container::Container::parse(base, b"OSMCHUNK", 3).unwrap();
-        let section = |n: &[u8]| {
-            let s = c.find(n).unwrap();
-            let start = s.bytes.as_ptr() as usize - base.as_ptr() as usize;
-            (start, start + s.bytes.len())
+        // Byte ranges: the header, the groups and section lengths, each section, the tail.
+        let mut g = vec![0u32; groups_len(base.len())];
+        let c = ChunkV3::parse(base, &mut g).unwrap();
+        let range = |s: &[u8]| {
+            let start = s.as_ptr() as usize - base.as_ptr() as usize;
+            (start, start + s.len())
         };
-        let ranges: Vec<(usize, usize)> =
-            [&b"groups"[..], b"part_lens", b"multi_parts", b"pt_anchors_rice", b"pt_deltas_rice", b"tri_topology", b"tri_bits", b"chunk", b"feat_info_rle", b"feat_id_delta"]
-                .iter()
-                .map(|n| section(n))
-                .collect();
-        let (np, nf, ni) = {
-            let p = ChunkV3::parse(base).unwrap();
-            (p.points(), p.feature_count(), p.index_count())
-        };
+        let streams = c.streams();
+        let mut ranges: Vec<(usize, usize)> = vec![(0, 76), (76, range(streams[0]).0), range(c.tail())];
+        ranges.extend(streams.iter().map(|s| range(s)));
+        let (np, nf, ni) = (c.points(), c.feature_count(), c.index_count());
         for round in 0..600 {
             let mut b = base.clone();
             match round % 8 {
@@ -302,10 +365,11 @@ fn mutated_chunks() {
                     assert!(x.iter().all(|&v| v < n), "an index beyond the points");
                     accepted += 1;
                 }
-                (Ok((p, _)), Err(_)) => {
+                (Ok((p, _)), Err(e)) => {
                     // Only for want of room in the arenas.
-                    let c = ChunkV3::parse(&b).unwrap();
-                    assert!(c.points() > np || c.feature_count() > nf || c.index_count() > ni || p.len() / 2 > np);
+                    assert_ne!(*e, RESERVE_REFUSED, "a reservation of the original's counts refused for a chunk the library accepts");
+                    let (cp, cf, ci) = counts(&b).unwrap();
+                    assert!(cp > np || cf > nf || ci > ni || p.len() / 2 > np);
                     rejected += 1;
                 }
                 (Err(_), Ok(_)) => panic!("the export table accepts what the library rejects"),
@@ -316,25 +380,142 @@ fn mutated_chunks() {
     println!("fuzz v3 on {} {} chunks: {rejected} rejected, {accepted} accepted (indices within the points)", chunks.len(), if is_real { "real" } else { "synthetic" });
 }
 
-/// A chunk of the first format-3 maps (BP32 points) is refused, by the library and the
-/// export table; real ones too when `$TRICODEC_OLD_V3_DIR` holds such a map
-/// (`liechtenstein`, `monaco` or `luxembourg`).
+/// Chunks of the earlier layouts (the shared container: version 3, with BP32 or Rice32
+/// points; and a version 5) are refused by the library ([`Error::Container`]) and the
+/// export table (version 3 goes to the v2 decoder, which refuses it); real ones too
+/// when `$TRICODEC_OLD_V3_DIR` holds maps of format 3 built before the compact layout
+/// (`monaco`, `liechtenstein`, `luxembourg`; each of its subdirectories as well).
 #[test]
-fn bp32_points_refused() {
+fn older_layouts_refused() {
     let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
-    let mut chunks = vec![chunk_named(0, &[3], &[], &[20, 0, 0, 20], true)];
+    let mut chunks = vec![container_chunk(3, true), container_chunk(3, false)];
+    let mut version5 = chunk(0, &[3], &[], &[20, 0, 0, 20]);
+    version5[8] = 5;
+    chunks.push(version5);
     let mut real = 0;
     if let Some(d) = std::env::var_os("TRICODEC_OLD_V3_DIR") {
-        for name in ["monaco", "liechtenstein", "luxembourg"] {
-            if let Some((_, c)) = geometry_chunks(&PathBuf::from(&d), name) {
-                real += c.len();
-                chunks.extend(c.into_iter().map(|(_, b)| b));
+        let d = PathBuf::from(d);
+        let mut dirs = vec![d.clone()];
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            dirs.extend(entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        for dir in dirs {
+            for name in ["monaco", "liechtenstein", "luxembourg"] {
+                if let Some((3, c)) = geometry_chunks(&dir, name) {
+                    real += c.len();
+                    chunks.extend(c.into_iter().map(|(_, b)| b));
+                }
             }
         }
     }
     for b in &chunks {
-        assert_eq!(ChunkV3::parse(b).err(), Some(tricodec::Error::Container));
-        assert_eq!(ffi_decode(b, 1 << 16, 1 << 14, 1 << 18).err(), Some(tricodec::Error::Container.code()));
+        let mut g = vec![0u32; groups_len(b.len())];
+        assert_eq!(ChunkV3::parse(b, &mut g).err(), Some(Error::Container));
+        assert_eq!(ffi_decode(b, 1, 1, 0).err(), Some(Error::Container.code()));
     }
-    println!("chunks with BP32 points refused: 1 synthetic, {real} real");
+    println!("chunks of the earlier layouts refused: 3 synthetic, {real} real");
+}
+
+/// Malformed geometry prefixes: hostile counts, group counts, section lengths and
+/// varints, truncation at every byte. Refused by the library and the export table, and
+/// counts no chunk of that size can hold refused by `td_reserve` too.
+#[test]
+fn hostile_prefixes() {
+    let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
+    let base = chunk(0, &[3], &[], &[20, 0, 0, 20]);
+    let sections = [bp32(&[3]), vec![], rice_encode(&[0, 0]), rice_encode(&[20, 0, 0, 20]), vec![], vec![]];
+    let lens = sections.each_ref().map(|s| s.len() as u64);
+    let one: G = (1, 0, 3, 0, 1);
+    let t = tail(1);
+    assert_eq!(write(4, None, &[one], None, &sections, &t), base);
+    let big = (1u64 << 31) - 16;
+    let mut long_tail = t.clone();
+    long_tail.resize(30_000, 0);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("features 10^6", write(4, None, &[(1, 0, 3, 0, 1_000_000)], None, &sections, &t)),
+        ("features 2^31 - 16", write(4, None, &[(1, 0, 3, 0, big)], None, &sections, &t)),
+        ("points 2^31 - 16", write(4, None, &[(1, 0, big, 0, 1)], None, &sections, &t)),
+        ("points and features 2^31 - 16", write(4, None, &[(1, 0, big, 0, big)], None, &sections, &t)),
+        ("indices 2^31 - 2", write(4, None, &[(1, 0, 3, (1 << 31) - 2, 1)], None, &sections, &t)),
+        ("indices 3 * 10^5", write(4, None, &[(1, 0, 3, 300_000, 1)], None, &sections, &t)),
+        ("a count of 2^31", write(4, None, &[(1, 0, 3, 0, 1 << 31)], None, &sections, &t)),
+        ("a count of 2^62", write(4, None, &[(1, 0, 3, 0, 1 << 62)], None, &sections, &t)),
+        ("class 256", write(4, None, &[(256, 0, 3, 0, 1)], None, &sections, &t)),
+        ("layout 3", write(4, None, &[(1, 0x30, 3, 0, 1)], None, &sections, &t)),
+        ("groups not sorted", write(4, None, &[one, (1, 0, 0, 0, 0)], None, &sections, &t)),
+        ("2^31 - 1 groups", write(4, Some((1 << 31) - 1), &[one], None, &sections, &t)),
+        ("4097 groups (with the bytes for them)", write(4, Some(4097), &[one], None, &sections, &long_tail)),
+        ("1000 groups in 60 bytes", write(4, Some(1000), &[one], None, &sections, &t)),
+        ("2 groups, 1 written", write(4, Some(2), &[one], None, &sections, &t)),
+        ("part_lens beyond the chunk", write(4, None, &[one], Some([1000, 0, lens[2], lens[3], 0, 0]), &sections, &t)),
+        ("tri_bits of 2^31 - 1 bytes", write(4, None, &[one], Some([lens[0], 0, lens[2], lens[3], 0, (1 << 31) - 1]), &sections, &t)),
+        ("pt_anchors_rice empty (the counts' bound)", write(4, None, &[one], Some([lens[0], 0, 0, lens[3], 0, 0]), &[sections[0].clone(), vec![], vec![], sections[3].clone(), vec![], vec![]], &t)),
+        ("version 3", write(3, None, &[one], None, &sections, &t)),
+        ("version 2", write(2, None, &[one], None, &sections, &t)),
+    ];
+    let mut overlong = base[..76 + 6].to_vec();
+    overlong.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]);
+    let mut cases = cases;
+    cases.push(("a section length of 11 bytes", overlong));
+    let mut beyond64 = base[..76 + 3].to_vec();
+    beyond64.extend_from_slice(&[0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]);
+    cases.push(("a count of 10 bytes beyond 64 bits", beyond64));
+    let mut magic = base.clone();
+    magic[0] = b'X';
+    cases.push(("bad magic", magic));
+    let prefix = base.len() - t.len();
+    for k in 0..prefix {
+        cases.push(("truncated", base[..k].to_vec()));
+    }
+    for (name, b) in &cases {
+        assert!(decode_v3(b).is_err(), "{name}: accepted by the library");
+        assert!(ffi_decode(b, 3, 1, 0).is_err(), "{name}: accepted by the export table");
+    }
+    // The heads' counts: the reservation is refused when the bytes cannot hold them
+    // (the largest chunk reserved by the tests is far below 2^31 / 8 bytes).
+    for (np, nf, ni) in [(big as usize, 1, 0), (3, big as usize, 0), (3, 1, (1 << 31) - 2)] {
+        let len = base.len();
+        assert_eq!(ffi_decode(&base, np, nf, ni).err(), Some(RESERVE_REFUSED), "{np} points, {nf} features, {ni} indices for {len} bytes");
+    }
+    // A groups scratch too small.
+    let mut g = [0u32; 8];
+    assert_eq!(ChunkV3::parse(&base, &mut g).err(), Some(Error::Scratch));
+    // The tail: absent (the prefix alone), truncated, overlong: check_metadata refuses it.
+    for (name, b) in [("absent", &base[..prefix]), ("truncated", &base[..base.len() - 1])] {
+        let mut g = [0u32; 9];
+        let c = ChunkV3::parse(b, &mut g).unwrap();
+        assert!(c.check_metadata().is_err(), "a tail {name} accepted");
+    }
+    let mut extra = base.clone();
+    extra.push(0);
+    let mut g = [0u32; 9];
+    assert!(ChunkV3::parse(&extra, &mut g).unwrap().check_metadata().is_err(), "a tail with an extra byte accepted");
+    println!("hostile prefixes: {} refused by the library and the export table", cases.len());
+}
+
+/// The densest valid chunks (every anchor and delta 0: a bit each; parts of the
+/// shortest lengths: Closed 3 stored for 5 points, Open 2 for 3, Raw 3) pass the
+/// counts' bounds, in the library and in `td_reserve`; the prefix alone decodes as the
+/// whole chunk.
+#[test]
+fn densest_chunks_accepted() {
+    let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
+    for (layout, len) in [(2u8, 3u32), (1, 2), (0, 3)] {
+        let n = 5000usize;
+        let lengths = vec![len; n];
+        let deltas = vec![0u32; 2 * n * (len as usize - 1)];
+        let sections = [bp32_encode(&lengths), vec![], rice_encode(&vec![0; 2 * n]), rice_encode(&deltas), vec![], vec![]];
+        let points = n as u64 * (len as u64 + layout as u64);
+        let b = write(4, None, &[(0, layout << 4, points, 0, n as u64)], None, &sections, &tail(n));
+        let (p, x) = decode_v3(&b).unwrap_or_else(|e| panic!("layout {layout}: {e:?}"));
+        assert_eq!(p.len() as u64, 2 * points);
+        let (np, nf, ni) = counts(&b).unwrap();
+        let (p2, x2) = ffi_decode(&b, np, nf, ni).unwrap();
+        assert!(bits(&p) == bits(&p2) && x == x2);
+        let mut g = [0u32; 9];
+        let prefix = ChunkV3::parse(&b, &mut g).unwrap().prefix_len();
+        let (p3, x3) = ffi_decode(&b[..prefix], np, nf, ni).unwrap();
+        assert!(bits(&p) == bits(&p3) && x == x3);
+        println!("densest layout {layout}: {np} points from {} bytes ({} of pt_deltas_rice)", b.len(), sections[3].len());
+    }
 }

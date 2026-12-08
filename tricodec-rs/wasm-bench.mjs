@@ -1,5 +1,6 @@
 // The wasm decoder under Node (V8, as in Chrome) on the chunks of a map of format 3:
-// whole chunks through td_decode (copy of the bytes included), per chunk the best of
+// chunks through td_decode (the geometry prefixes of format 3, as the browser decodes
+// them; copy of the bytes included), per chunk the best of
 // the passes; and, with a module built with FEATURES=bench, the streams alone:
 // part_lens (BP32, td_bench_bp32) and the points (Rice, td_bench_rice; BP32 in a map
 // of the first format-3 chunks, whose whole chunks are then not timed). The chunks are those listed in a reference dump of
@@ -42,18 +43,32 @@ const sections = (c) => {
   }
   return out;
 };
+// Format 3 (map chunk v3 §4.1): the features (the groups' counts, varints after the 76
+// bytes of magic, version and header), the prefix's sections (offset and length in
+// bytes from the chunk's start) and its length.
+const sections3 = (c) => {
+  const b = data.subarray(c.off, c.off + c.len);
+  let at = 76;
+  const uleb = () => { let v = 0, m = 1, x; do { x = b[at++]; v += (x & 127) * m; m *= 128; } while (x & 128); return v; };
+  const ng = uleb();
+  let nf = 0;
+  for (let g = 0; g < ng; g++) { uleb(); at++; uleb(); uleb(); nf += uleb(); }
+  const names = ['part_lens', 'multi_parts', 'pt_anchors_rice', 'pt_deltas_rice', 'tri_topology', 'tri_bits'];
+  const lens = names.map(() => uleb());
+  const s = {};
+  names.forEach((n, i) => { s[n] = { offset: at, count: lens[i] }; at += lens[i]; });
+  return { nf, s, prefix: at };
+};
 let maxF = 1, maxP = 1;
 for (const c of chunks) {
-  const s = sections(c);
   if (v3) {
-    const dv = new DataView(data.buffer, data.byteOffset + c.off + s.groups.offset);
-    let nf = 0;
-    for (let g = 0; g < s.groups.count / 9; g++) nf += dv.getInt32(4 * (9 * g + 8), true);
+    const { nf, s, prefix } = sections3(c);
     c.nf = nf;
     c.s = s;
-  } else c.nf = s.feat_point.count;
+    c.len = prefix;
+  } else c.nf = sections(c).feat_point.count;
   maxF = Math.max(maxF, c.nf);
-  maxP = Math.max(maxP, v3 ? c.np : s.points.count / 2);
+  maxP = Math.max(maxP, v3 ? c.np : sections(c).points.count / 2);
 }
 const maxLen = Math.max(...chunks.map((c) => c.len));
 const maxN = Math.max(1, ...chunks.map((c) => c.ni));

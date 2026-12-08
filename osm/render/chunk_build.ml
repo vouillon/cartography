@@ -680,7 +680,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
              order by the calling domain, so the bytes do not depend on the number of
              domains. Each task counts its coded features in its own record. *)
           let in_flight = Queue.create () in
-          let write ((np, nf, ntri, coded), bytes, box, hash, (cs : coded_stats)) =
+          let write ((np, nf, ntri, coded), bytes, prefix, box, (hash, tail_hash), (cs : coded_stats)) =
             coded_stats.coded <- coded_stats.coded + cs.coded;
             Array.iteri (fun i n -> coded_stats.explicit.(i) <- coded_stats.explicit.(i) + n) cs.explicit;
             let len = Bytes.length bytes in
@@ -689,7 +689,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             offset := !offset + pad;
             output_bytes oc bytes;
             Grow.add entries
-              (Some { Map_manifest.offset = float !offset; length = len; box; features = nf; points = np; hash });
+              (Some { Map_manifest.offset = float !offset; length = len; prefix; box; features = nf; points = np; hash; tail_hash });
             offset := !offset + len;
             sizes := len :: !sizes;
             n_features := !n_features + nf;
@@ -726,7 +726,19 @@ let build ?(options = default_options) db tables ~manifest ~data =
                            Map_chunk.to_bytes chunk,
                            chunk.box )
                      in
-                     (counts, bytes, box, Digest.BLAKE128.bytes bytes, cs)))
+                     (* Format 3: the geometry prefix (what drawing fetches) and the
+                        tail (the metadata) hashed apart; format 2: the whole chunk. *)
+                     let prefix =
+                       if options.format_v3 then
+                         Map_chunk_v3.geometry_length (Map_format.Container.source_of_string (Bytes.unsafe_to_string bytes))
+                       else Bytes.length bytes
+                     in
+                     let hashes =
+                       ( Digest.BLAKE128.string (Bytes.sub_string bytes 0 prefix),
+                         if options.format_v3 then Digest.BLAKE128.string (Bytes.sub_string bytes prefix (Bytes.length bytes - prefix))
+                         else Map_manifest.empty_hash )
+                     in
+                     (counts, bytes, prefix, box, hashes, cs)))
                 in_flight;
               drain_to (2 * Engine_pool.Pool.domains ());
               pending := [];
@@ -863,10 +875,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
                    {
                      Map_manifest.offset = float !offset;
                      length = len;
+                     prefix = len;
                      box;
                      features = Array.length chunk.labels;
                      points = np;
                      hash = Digest.BLAKE128.bytes bytes;
+                     tail_hash = Map_manifest.empty_hash;
                    });
               offset := !offset + len;
               n_labels := !n_labels + Array.length chunk.labels;
@@ -948,7 +962,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
       data_length = float !offset;
-      chunk_format = (if options.format_v3 then Map_chunk_v3.version else Map_chunk.version);
+      chunk_format = (if options.format_v3 then Map_chunk_v3.format else Map_chunk.version);
       paging = Map_manifest.unpaged;
     }
   in

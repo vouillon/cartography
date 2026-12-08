@@ -235,7 +235,8 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
     |> List.sort_uniq compare
   in
   let map_items =
-    List.map (fun i -> let c = m.chunks.(i) in { key = Store.map_key c.hash; offset = c.offset; length = c.length }) map_chunks
+    (* The chunks' geometry prefixes (their hash; the metadata of format 3 is left out). *)
+    List.map (fun i -> let c = m.chunks.(i) in { key = Store.map_key c.hash; offset = c.offset; length = c.prefix }) map_chunks
   in
   let routing_items =
     match routing with

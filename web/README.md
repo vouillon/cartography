@@ -56,7 +56,8 @@ time to issue a frame (last 60 frames), and the load timings.
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
 tables `render/tier<k>` to the database. Manifest version 6 (version 5 plus the chunk
-format, below; version 5 is still read); version 5 (M10: version 4, with
+format, below; version 5 is still read), or 7 for a map of chunk format 3 (below);
+version 5 (M10: version 4, with
 coded triangles only, the labels of M9, and from its second round one-way buckets, an
 arrows pass and fade zooms, plus the pages below): maps built before are refused with
 a message saying to rebuild them (version 4: or to convert them, `osmq map-index`;
@@ -78,16 +79,20 @@ offline store, a page is a content unit like a chunk (key `m` + its hash, checke
 the worker, kept for offline reloads, part of a downloaded region).
 
 `osmq map-index NAME.map --out DIR [--name NAME] [--page-chunks 256]` converts a
-version 4 or 5 manifest to version 6 (or re-pages a version 6 one) without touching the data file, which
+version 4 or 5 manifest to version 6 (or re-pages a version 6 or 7 one, keeping its
+version) without touching the data file, which
 must sit next to the written manifest. `osmq map-sizes NAME.map [--every K] [--limit
 N]` breaks a map's bytes down per tier, category and class (points, triangles, feature
 arrays, overheads, duplicated, closing and break points, and the bytes of the points as
-quantised deltas): see `bench/m10-france.md`, "Map size". With `--variants` it also
-measures other codings of format 3's points and its container overhead (measurements, not
-formats: `bench/m10-france.md`, "Map chunk v3, phase 1").
+quantised deltas): see `bench/m10-france.md`, "Map size"; for format 3 (as stored, or a
+format-2 map converted in memory), the bytes of every part of its chunks and of their
+geometry prefixes. With `--variants` it also
+measures other codings of format 3's points and its container (the layout before the
+container change computed from the same sections; measurements, not formats:
+`bench/m10-france.md`, "Map chunk v3, phase 1" and "Container change").
 
 **Chunk format 3** (experimental, `osmq render-chunks ... --format-v3`; the user's
-document "Map Chunk Format v3", phases 1 and 2): the geometry chunks are `OSMCHUNK` version 3
+document "Map Chunk Format v3", phases 1 and 2): the geometry chunks are `OSMCHUNK` version 4
 (`osm/render/format/map_chunk_v3.mli`): points on a grid of the tier's quantum
 (10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers;
 since 2026-12-08 the builder snaps to it before shattering and triangulating, `tiers.mli`,
@@ -100,16 +105,43 @@ them); the part lengths BP32-packed (`bp32.mli`); the closing vertex and
 the breaks between parts are not stored (each group's layout says how to rebuild them:
 `Raw`, `Open`, `Closed`); triangles as in format 2; the feature metadata (OSM type,
 piece, id) RLE- and delta-coded, decoded only when asked
-(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 31.0 MB instead of 93.3 MB.
-The manifest is then version 6, which records the chunk format (meta slot 2: 2 or 3);
-version 5 is still read, as format 2, and a client refuses a chunk format it does not
-know. Label chunks are unchanged. The client dispatches on the manifest's chunk format:
-with the wasm decoder, a chunk's head (`Map_chunk_v3.read_head`: header, groups, no
-stream decoded), then one `td_decode` that writes its points and its indices into the
-module's memory, both uploaded from there (`Chunk_renderer.upload_v3`; `zeroCopy`
-then means that); with `decoder=ocaml` (the fallback and the oracle), the chunk is
-decoded and converted to format 2 (`Map_chunk_v3.to_chunk`) and uploaded as one. Both
-give the same points bit for bit and the same indices, hence the same pixels.
+(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 29.9 MB instead of 93.3 MB.
+
+*Chunk layout* (since the container change of 2026-12-08; the spec's §4.1): not the
+section container of the other files, but a 76-byte header (magic, version 4, the 8
+`f64` of the chunk header), the groups as varints (count; per group the class, bucket
+and layout in a byte, the point, index and feature counts: the firsts are running
+sums), a varint length per section, and the sections back to back, unpadded, in a fixed
+order: `part_lens`, `multi_parts`, `pt_anchors_rice`, `pt_deltas_rice`,
+`tri_topology`, `tri_bits` — the **geometry prefix**, which describes itself and
+decodes alone — then the **tail**: the length of `feat_info_rle`, `feat_info_rle`,
+`feat_id_delta`, the metadata, never fetched for drawing. Chunks of the earlier layout
+(version 3, in the section container) are refused by every decoder, and their maps with a
+message saying to rebuild them.
+
+*Manifest*: a map of format 3 is version 7 (one of format 2 is still version 6, byte for
+byte as before); its chunk records have a ninth value, `prefix`, the length of the
+geometry prefix (a label chunk's length), `chunk_hash` is the BLAKE2b-128 of the prefix
+and a `tail_hash` section holds that of the tail (of `""` for a label chunk), in the
+pages too. A version 6 manifest of format 3 is refused (rebuild); version 5 is still
+read, as format 2, and a client refuses a chunk format it does not know. Label chunks
+are unchanged.
+
+The client fetches a chunk's first `prefix` bytes only (ranges of several chunks are
+still coalesced across gaps of up to 32 kB, so a tail between two wanted chunks is
+usually fetched and ignored: on the test views 7% fewer bytes than before the change,
+where the prefixes alone are 17% fewer; `bench/m10-france.md`, "Container change"). It
+checks the prefix against its record (its own length, points and features) and
+dispatches on the manifest's chunk format: with the wasm decoder, the head
+(`Map_chunk_v3.read_head`: header, groups, section lengths, no stream decoded), then one
+`td_decode` that writes its points and its indices into the module's memory, both
+uploaded from there (`Chunk_renderer.upload_v3`; `zeroCopy` then means that); with
+`decoder=ocaml` (the fallback and the oracle), the prefix is decoded
+(`Map_chunk_v3.read_geometry`) and converted to format 2 (`Map_chunk_v3.to_chunk`,
+without the metadata) and uploaded as one. Both give the same points bit for bit and
+the same indices, hence the same pixels. The metadata would be a second range request,
+`[offset + prefix, offset + length)`, checked against `tail_hash` and decoded by
+`Map_chunk_v3.read_metadata` (nothing asks for it yet).
 
 **Lines joined end to end** (`osm/render/line_merge.mli`), before the tiers: lines,
 paths, railways, waterways and coastlines split into several ways become one polyline
@@ -371,12 +403,14 @@ reason. Each feature is decoded again right after it is coded and compared with 
 triangulation at build time.
 
 Decoding runs on the main thread when a chunk arrives. By default it is the Rust
-decoder `tricodec-rs` (`data/tricodec.wasm`, 21 kB, 8.8 kB gzipped, built by
+decoder `tricodec-rs` (`data/tricodec.wasm`, 30.2 kB, 12.2 kB gzipped, built by
 `tricodec-rs/build-wasm.sh` with SIMD128, `SIMD=0` without; `no_std`, no dependency, no
 allocation: the page copies the chunk's bytes into its input arena and reads the
-indices, and for format 3 the points, from its output arenas; interface version 2:
-`td_reserve(chunk_bytes, max_points, max_indices, max_features)`, `td_decode`,
-`td_points`, `td_point_count`, see `tricodec-rs/src/ffi.rs`), loaded with the page; `decoder=ocaml` uses
+indices, and for format 3 the points, from its output arenas; interface version 3:
+`td_reserve(chunk_bytes, max_points, max_indices, max_features)`, which refuses counts
+the bytes cannot hold (more than 8 points, 4 features or 12 indices per byte; the OCaml
+wrapper checks the same first), `td_decode`, `td_points`, `td_point_count`, see
+`tricodec-rs/src/ffi.rs`), loaded with the page; `decoder=ocaml` uses
 `Map_format.Tri_codec` instead (also the fallback when the module does not load).
 Measured (M6c) on Luxembourg's coded map at four views, release builds, headless Chrome on
 this laptop (load average 2 to 4), per chunk of about 7,800 triangles: Rust 0.15 ms
@@ -606,7 +640,9 @@ regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash eve
 read too, not only its length), `sw=0` (no service worker).
 
 **Keys: content, not byte ranges.** A map or label chunk is stored under `m` + the
-BLAKE2b-128 of its bytes, which the map manifest already carries (`chunk_hash`); a
+BLAKE2b-128 of its bytes, which the map manifest already carries (`chunk_hash`; for a
+chunk of format 3, of its geometry prefix: the store holds prefixes only, the bytes
+drawing needs, and downloaded regions too); a
 routing chunk under `r` + its hash64, which the `.rcells` manifest carries (and which
 `rt_cells_load` checks). A key names exactly one content: a chunk unchanged by a
 regeneration is still valid, a changed one has another key, so a regenerated map can

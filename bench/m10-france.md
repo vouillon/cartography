@@ -2557,7 +2557,7 @@ beyond the AA tolerance against the old cells, v2's colour in the old build for 
 and 7,075 of them, in the new one for 66 and 38. Also: explicit triangle codec at tier 2, 2 → 3
 features; fallback pieces 2 → 6 (tier 1), 4 → 7 (tier 2). The old cells avoid that wood
 by chance: any change of the cuts can meet such a polygon, and square cells would need
-the polygons invalid in OSM handled first. (Also: `test_chunks`' 1 mm bound for v3's f32
+such polygons handled first. (Correction, 2026-12-08: two holes sharing a stretch of edge, like rings touching at a point, are allowed by OSM's multipolygon rules; they are only not simple in the strict OGC sense. Where this section and the count by kind above say "invalid in OSM" or "invalid in the source" for them, read it so. The plan is to merge such holes into one at assembly: PLAN.md, "Simplification and topology".) (Also: `test_chunks`' 1 mm bound for v3's f32
 points fails there, a tier-3 chunk 117 km tall being off by 1.6 mm; half an f32 ulp of the
 chunk-local value would be needed.)
 
@@ -2574,3 +2574,155 @@ chunk-local value would be needed.)
   cells", above).
 - Build times measured under other load; the in-process counters are the figures to
   trust.
+
+### Container change
+
+(December 8, later.) This changes the layout of a format-3 chunk ("Map Chunk Format v3",
+§4.1, §4.7 and §4.8) and none of its codings. The chunk is now version 4:
+
+- The geometry prefix comes first: magic, version, the 8-`f64` header, the groups as
+  varints, the 6 section lengths, then `part_lens` to `tri_bits`, with no padding.
+- The tail comes after it: the length of `feat_info_rle`, then `feat_info_rle` and
+  `feat_id_delta`.
+- The manifest is version 7. Its records add the prefix length, and it has a
+  `tail_hash` section. `chunk_hash` is now the hash of the prefix, which is the key in
+  the store.
+
+The browser fetches prefixes only. Format 2 (manifest 6) is unchanged: the three v2
+builds are `cmp`-identical to those before the change (`.chunks`, `.map`, `.mapidx`).
+
+**Sizes.** These are the geometry chunks per tier, as `osmq map-sizes` prints them (MB =
+10^6 bytes). The old layout is the same maps built just before the change. Île-de-France
+is the v2 map of `osm-ng-scratch/webfr/idf-map` (December 4), converted by `map-sizes`
+with the code before and after; it was not built.
+
+| Map | tier 0 | tier 1 | tier 2 | tier 3 | geometry | change |
+| :-- | --: | --: | --: | --: | --: | --: |
+| Monaco, old layout | 0.001 | 0.003 | 0.019 | 0.143 | 0.166 | |
+| Monaco, new | 0.001 | 0.002 | 0.017 | 0.135 | 0.155 | −6.7% |
+| Monaco, prefixes | 0.000 | 0.002 | 0.014 | 0.118 | 0.134 | −19.5% |
+| Liechtenstein, old layout | 0.001 | 0.056 | 0.398 | 1.402 | 1.857 | |
+| Liechtenstein, new | 0.000 | 0.054 | 0.381 | 1.346 | 1.781 | −4.1% |
+| Liechtenstein, prefixes | 0.000 | 0.050 | 0.340 | 1.233 | 1.623 | −12.6% |
+| Luxembourg, old layout | 0.004 | 0.912 | 6.931 | 20.073 | 27.920 | |
+| Luxembourg, new | 0.003 | 0.881 | 6.656 | 19.303 | 26.843 | −3.9% |
+| Luxembourg, prefixes | 0.002 | 0.764 | 5.895 | 17.460 | 24.121 | −13.6% |
+| Île-de-France, old layout (converted) | 0.012 | 1.723 | 13.049 | 112.186 | 126.970 | |
+| Île-de-France, new (converted) | 0.011 | 1.663 | 12.464 | 107.185 | 121.323 | −4.4% |
+| Île-de-France, prefixes | 0.008 | 1.437 | 10.530 | 95.668 | 107.643 | −15.2% |
+
+The data files, labels included, shrink as follows:
+
+| Map | old layout, bytes | new, bytes | change |
+| :-- | --: | --: | --: |
+| Monaco | 204,988 | 193,532 | −5.6% |
+| Liechtenstein | 2,047,014 | 1,971,366 | −3.7% |
+| Luxembourg | 31,012,232 | 29,935,112 | −3.5% |
+
+The tail is 10.1% of the chunk bytes on Luxembourg: `feat_id_delta` 9.7%,
+`feat_info_rle` 0.4%. On Île-de-France it is 11.3%. The prediction was 3.5 to 4% from
+the container alone. The measurement is 3.9% of Luxembourg's geometry and 4.4% of
+Île-de-France's; on the small maps the fixed cost per chunk weighs more.
+
+`map-sizes --variants` rebuilds the old layout from the same sections and checks that
+the stored chunks equal the new layout computed from their sections; they do, in every
+tier of the three maps. The rebuilt old totals equal the measured old ones (Luxembourg
+27,919.6 kB against 27.920 MB). On Luxembourg the container cost 1,246.4 kB (4.5% of
+the chunks) and now costs 170.1 kB (0.6%):
+
+| Luxembourg, kB | before | after |
+| :-- | --: | --: |
+| container header and section table / magic, version and section lengths | 358.9 | 18.0 |
+| the 8 `f64` of the header (the `chunk` section before) | 44.9 | 44.9 |
+| padding | 187.1 | 0 |
+| groups | 655.6 | 107.2 |
+| total | 1,246.4 | 170.1 |
+
+**Bytes fetched.** Chrome with SwiftShader at 800×600 loaded each view on a fresh page
+with `store=0` and labels off. The sites were built before and after the change from
+the same maps. "Fetched" counts the bytes of the map chunks that the page fetched
+(`__map.stats`). "Σ" is the sum over the view's chunks of the whole chunks (before) or
+of the prefixes (after), which is what a fetch without coalescing would cost:
+
+| View | chunks | fetched before | fetched after | change | Σ whole | Σ prefixes | change | requests |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| Luxembourg country (z9.3) | 29 | 916,879 | 882,340 | −3.8% | 916,103 | 765,709 | −16.4% | 1 → 1 |
+| Luxembourg tier 1 (z10.9) | 23 | 767,278 | 693,098 | −9.7% | 734,638 | 613,632 | −16.5% | 3 → 4 |
+| Luxembourg region (z11.8) | 36 | 1,322,235 | 1,253,857 | −5.2% | 1,321,200 | 1,096,547 | −17.0% | 3 → 3 |
+| Luxembourg city (z13) | 20 | 714,334 | 659,860 | −7.6% | 713,964 | 588,182 | −17.6% | 6 → 6 |
+| Luxembourg tier 2 (z13.9) | 11 | 373,603 | 344,673 | −7.7% | 373,406 | 301,114 | −19.4% | 3 → 3 |
+| Luxembourg street (z16.5) | 9 | 298,331 | 264,100 | −11.5% | 298,185 | 244,711 | −17.9% | 5 → 5 |
+| Luxembourg close (z18.5) | 6 | 189,033 | 169,381 | −10.4% | 188,928 | 154,829 | −18.0% | 3 → 3 |
+| Luxembourg tier 0 (z6.9) | 1 | 3,631 | 2,153 | −40.7% | 3,631 | 2,153 | −40.7% | 1 → 1 |
+| Monaco (each of 3 views) | 5 | 166,785 | 151,683 | −9.1% | 144,195 | 118,228 | −18.0% | 1 → 1 |
+| Liechtenstein whole (z11) | 12 | 399,057 | 377,458 | −5.4% | 398,739 | 340,521 | −14.6% | 2 → 2 |
+| Liechtenstein Vaduz (z15) | 11 | 402,890 | 373,633 | −7.3% | 402,720 | 353,555 | −12.2% | 5 → 5 |
+| all 13 views | 173 | 5,887,626 | 5,475,602 | −7.0% | 5,784,099 | 4,815,637 | −16.7% | 35 → 36 |
+
+The prefixes alone are 16.7% smaller than the whole chunks, but the page fetched 7.0%
+fewer bytes, short of the predicted 10%. The reason is range coalescing, which is
+unchanged (`Chunk_policy.coalesce`, gaps up to 32 KB bridged, 1 MB at most). A tail is
+a few kB, and it lies between two chunks that a view wants, so it is usually bridged
+and fetched anyway. With gap 0 the views would fetch the 4,815,637 bytes of their
+prefixes (−18.2%), but in 173 requests instead of 36. Leaving coalescing alone was a
+choice: tuning it is a separate decision.
+
+The js_of_ocaml configurations, on the first view of each map only, fetched 4.8% fewer
+bytes. Fetching the metadata (a tail on demand) is specified, but the viewer does not
+implement it: it has no use for the metadata yet.
+
+**Browser.** 45 captures (13 views × wasm and OCaml decoders, the store on, and the
+js_of_ocaml build on the first views) are pixel-identical to the site before the
+change, with no error. After a page on the v3 Luxembourg site with the store on (4
+views), the store held 79 files: 77 map chunks, each the size of its chunk's prefix
+(none the size of a whole chunk), and 2 index pages.
+
+`web/test/offline.sh` passes ("ok") on the v3 Luxembourg map with checks a, b, d and f:
+
+- a: the warm reload made no map or routing range requests.
+- b: offline after a reload and after a browser restart, the pixels and the route were
+  the same as online; with `sw=0` the reload failed, as the control expects.
+- d: with a 4 MB cap, 40 files were evicted and a reload came back equal.
+- f: the region download covered 53 map chunks and 301 routing chunks, 9.5 MB. Offline
+  the views were complete, and 120 + 120 routes equalled native.
+
+It was run as
+`OFFLINE_DATA=… WORK=… PACKS=osm-ng-scratch/webfr/packs5 CHECKS="a b d f" REGIONS=luxembourg`.
+The default `PACKS` (`m8r/packs3`) holds cell packs of version 4, which the current code
+refuses. With them the page never becomes ready: that is a problem of the test's
+defaults, not of this change. `web/test/smoke.sh` passes (format 2, `web/data/`).
+
+**wasm.** `tricodec.wasm` grew from 29,898 to 30,241 bytes (11,890 to 12,193 gzipped).
+The decoder ABI is now version 3, with a groups arena of 9 `u32` per group, at most
+4,096. `td_reserve` refuses counts the input cannot hold (points ≤ 8, features ≤ 4,
+indices ≤ 12 per input byte); so does `Tri_wasm.run` before it reserves.
+
+**Tests.** `dune build` and `dune test` (dev profile) pass. `test_map_chunk_v3` has 343
+fixed cases and 19 QCheck properties, including:
+
+- round trips;
+- old chunks (versions 2 and 3) refused with "rebuild";
+- hostile group fields and counts, overlong varints, every truncation of the prefix;
+- prefix alone equal to the whole chunk; tails empty, truncated and hostile;
+- the densest valid chunks accepted.
+
+`test_chunks` checks the manifest:
+
+- v7 round trips;
+- v6 of format 3 refused with "rebuild", v7 of format 2 refused;
+- bad prefixes;
+- pages v2;
+- prefix and tail hashes.
+
+The decoded geometry and metadata of the new maps equal the dumps made before the
+change, for every chunk: Monaco 7 chunks (57,216 points), Liechtenstein 50 (652,673),
+Luxembourg 701 (9,322,955). Rust `cargo test --release` passes:
+
+- v3 bit for bit against OCaml, whole chunks and prefixes, library and FFI;
+- 121 hostile prefixes refused;
+- 3,733 real chunks of the old layout refused;
+- the fuzz: 6,168 rejected, 3,432 accepted.
+
+`wasm-smoke.mjs` passes on the three maps, v3 and v2.
+`osmq map-index` on the v3 Luxembourg manifest rewrites it, and its index file,
+byte-identical to the build's (prefixes and tail hashes kept), and is idempotent.

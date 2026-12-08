@@ -1,5 +1,7 @@
 // Checks web/store_hash.js (the hashes of the offline store) against the files the
-// build wrote: every chunk of a chunked map against the BLAKE2b-128 of its manifest, and
+// build wrote: every chunk of a chunked map against the BLAKE2b-128 of its manifest (a
+// manifest of version 7, chunk format 3: the hash of each chunk's geometry prefix, and
+// that of its tail), and
 // every chunk of a routing cell pack against the hash64 of its manifest; also BLAKE2b-128
 // of a few strings against Python's hashlib (values below). Prints the throughput.
 //
@@ -60,14 +62,18 @@ for (const file of process.argv.slice(2)) {
     const fd = openSync(data, 'r');
     const hex = (buf, o) => Array.from(buf.subarray(o, o + 16), (b) => b.toString(16).padStart(2, '0')).join('');
     const timed = (b) => { const t0 = performance.now(); const h = blake2b128(b); ms += performance.now() - t0; return h; };
+    // Version 7: records of 9 f64 (the prefix last) and a tail hash per chunk.
+    const v7 = dv.getUint32(8, true) === 7, w = v7 ? 9 : 8;
     // The chunks of a container (the manifest, or a page of its index file).
     const check = (buf, dv, out, where) => {
-      for (let i = 0; i < out.chunks.count / 8; i++) {
-        const off = dv.getFloat64(out.chunks.offset + 64 * i, true), len = dv.getFloat64(out.chunks.offset + 64 * i + 8, true);
+      for (let i = 0; i < out.chunks.count / w; i++) {
+        const at = out.chunks.offset + 8 * w * i;
+        const off = dv.getFloat64(at, true), len = dv.getFloat64(at + 8, true), prefix = v7 ? dv.getFloat64(at + 64, true) : len;
         const want = hex(buf, out.chunk_hash.offset + 16 * i);
-        const got = timed(readRange(fd, off, len));
-        n++; bytes += len;
+        const got = timed(readRange(fd, off, prefix));
+        n++; bytes += prefix;
         if (got !== want) fail(`${where} chunk ${i}: ${got} != ${want}`);
+        if (v7 && timed(readRange(fd, off + prefix, len - prefix)) !== hex(buf, out.tail_hash.offset + 16 * i)) fail(`${where} chunk ${i}: tail hash`);
       }
     };
     check(man, dv, out, file);

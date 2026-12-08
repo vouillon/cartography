@@ -64,7 +64,7 @@
  (libraries osm_render map_format spatial_geom geom_gen qcheck-core qcheck-core.runner))
 
 ; The reference indices of the Rust decoder's differential test (tricodec-rs):
-;   dump_decoded MAP.map OUT.bin
+;   dump_decoded MAP.map OUT.bin [META.bin]
 (executable
  (name dump_decoded)
  (modules dump_decoded)

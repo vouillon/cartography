@@ -39,6 +39,14 @@ val put_uleb128 : Buffer.t -> int64 -> unit
 (** The value as unsigned (up to 10 bytes). *)
 
 val get_uleb128 : string -> pos:int ref -> int64
+(** Up to 10 bytes (the value's bits beyond 64 must be zero), advancing [pos]. Truncated
+    or overlong: {!Format_error}. *)
+
+val put_uleb_int : Buffer.t -> int -> unit
+(** A non-negative [int]. @raise Invalid_argument on a negative value *)
+
+val get_uleb_int : string -> pos:int ref -> int
+(** {!get_uleb128}, a value above [max_int] refused ({!Format_error}). *)
 
 val encode_rle3 : int array -> string
 (** Encodes values in [0..7] as a three-bit value and a run length in

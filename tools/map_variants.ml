@@ -616,48 +616,61 @@ let runs acc ~tier (v : vertices) (t : V3.t) =
     add acc (tier, name, "run bytes") (int_of_float (run_bits.(c) /. 8.))
   done
 
-(* 3: the container's overhead: header (32 bytes), section table (48 per section),
-   padding (sections at multiples of 64), the groups table (36 bytes per group) and the
-   chunk section (64); against unaligned byte sections and a varint group table (cls,
-   bucket + 16 layout in a byte, then the point, index and feature counts: the firsts
-   are their running sums), and also a compact table (magic, version, a varint length
-   per section in a fixed order). *)
+(* 3: the container. The chunks as stored, in the compact layout of December 8, 2026
+   (map chunk v3 §4.1): magic and version (12 bytes), the header (64), the groups as
+   varints (count; per group cls, bucket + 16 layout in a byte, the point, index and
+   feature counts), a varint length per prefix section, the sections unpadded, then the
+   tail (the varint length of feat_info_rle, feat_info_rle, feat_id_delta). Against the
+   layout before it, in the shared Container, computed exactly from the same section
+   sizes: header (32 bytes), section table (48 per section, 10 sections), each section
+   at a multiple of 64, the header floats in a section of their own (64) and a groups
+   table of 36 bytes per group. *)
+let prefix_sections = [ "part_lens"; "multi_parts"; "pt_anchors_rice"; "pt_deltas_rice"; "tri_topology"; "tri_bits" ]
+
 let container acc ~tier (t : V3.t) s =
   let module C = Map_format.Container in
-  let c = C.read ~magic:V3.magic ~version:V3.version (C.source_of_string s) in
-  let entries = C.entries c in
-  let payload = List.fold_left (fun a (e : C.entry) -> a + (e.count * C.dtype_size e.dtype)) 0 entries in
-  let n = List.length entries in
-  let table = 32 + (48 * n) in
-  let groups = 36 * Array.length t.head.groups in
+  let src = C.source_of_string s in
+  let secs = V3.sections src in
+  let size n = String.length (List.assoc n secs) in
+  let data = prefix_sections @ [ "feat_info_rle"; "feat_id_delta" ] in
+  let payload = List.fold_left (fun a n -> a + size n) 0 data in
+  let ng = Array.length t.head.groups in
+  let align n = (n + 63) / 64 * 64 in
+  let table = 32 + (48 * 10) in
+  let old_file = List.fold_left (fun end_ n -> align end_ + n) table (64 :: (36 * ng) :: List.map size data) in
   let vgroups =
-    varint_len (Array.length t.head.groups)
+    varint_len ng
     + Array.fold_left
         (fun a (g : V3.group) ->
           a + varint_len g.cls + 1 + varint_len g.point_count + varint_len g.index_count + varint_len g.feature_count)
         0 t.head.groups
   in
+  let lengths = List.fold_left (fun a n -> a + varint_len (size n)) 0 (prefix_sections @ [ "feat_info_rle" ]) in
   let add k n = add acc (tier, "all", k) n in
   add "file" (String.length s);
-  add "header+table" table;
-  add "padding" (String.length s - table - payload);
-  add "groups table" groups;
-  add "chunk" 64;
+  add "model" (12 + 64 + vgroups + lengths + payload);
   add "varint groups" vgroups;
-  add "compact table"
-    (12 + List.fold_left (fun a (e : C.entry) -> a + varint_len (e.count * C.dtype_size e.dtype)) 0 entries)
+  add "lengths" lengths;
+  add "prefix" (V3.geometry_length src);
+  add "old file" old_file;
+  add "old header+table" table;
+  add "old padding" (old_file - table - 64 - (36 * ng) - payload);
+  add "old groups table" (36 * ng);
+  add "old chunk" 64;
+  add "payload" payload
 
 let chunk acc ~category ~tier (t : V3.t) s =
   let v = vertices ~category t in
   List.iter (fun (scope, sel) -> measure_scope acc ~tier ~scope v (fun j -> sel v.cat.(j))) scopes;
   (* The walk above against the stored streams: their exact sizes. *)
-  let c = Map_format.Container.read ~magic:V3.magic ~version:V3.version (Map_format.Container.source_of_string s) in
-  add acc (tier, "all", "stored anchors") (String.length (Map_format.Container.bytes c "pt_anchors_rice"));
-  add acc (tier, "all", "stored deltas") (String.length (Map_format.Container.bytes c "pt_deltas_rice"));
+  let secs = V3.sections (Map_format.Container.source_of_string s) in
+  let stored n = String.length (List.assoc n secs) in
+  add acc (tier, "all", "stored anchors") (stored "pt_anchors_rice");
+  add acc (tier, "all", "stored deltas") (stored "pt_deltas_rice");
   (* part_lens: stored in BP32; Rice32 measured. *)
   let pl = vec () in
   Array.iter (push pl) t.part_lens;
-  add acc (tier, "all", "part_lens stored") (String.length (Map_format.Container.bytes c "part_lens"));
+  add acc (tier, "all", "part_lens stored") (stored "part_lens");
   add acc (tier, "all", "part_lens bp32") (bp32 pl);
   add acc (tier, "all", "part_lens rice") (rice32 pl);
   add acc (tier, "all", "part_lens values") pl.n;
@@ -778,19 +791,25 @@ let print acc ~tiers ~categories =
       Array.iteri (fun c _ -> s := !s + sum_t c m) categories;
       !s);
   Printf.printf
-    "\n3. Container overhead (kB; share of the chunks' bytes): header and section table, padding, groups table, chunk \
-     section; alternatives: unaligned sections and varint groups; and a compact section table too.\n";
-  Printf.printf "| %-10s | %9s | %12s | %9s | %9s | %6s | %15s | %22s | %22s |\n" "" "file kB" "header+table" "padding"
-    "groups" "chunk" "overhead" "unaligned+varint grp" "+ compact table";
+    "\n3. Container (kB; overhead: share of the chunk bytes). Stored: the compact layout (12 bytes of magic and version, \
+     the 64-byte header, varint groups, varint section lengths, sections unpadded); before: the shared Container (header \
+     and section table, padding, groups table, the header's section), from the same sections. Prefix: the geometry \
+     prefix (what drawing fetches).\n";
+  for k = 0 to tiers - 1 do
+    let g m = get acc (k, "all", m) in
+    if g "file" <> g "model" then Printf.printf "MISMATCH tier %d: stored %d bytes, layout computed %d\n" k (g "file") (g "model")
+    else if g "file" > 0 then Printf.printf "tier %d: stored = the layout computed from its sections exactly (%d bytes)\n" k (g "file")
+  done;
+  Printf.printf "| %-10s | %9s | %12s | %9s | %9s | %6s | %16s | %9s | %9s | %9s | %16s | %16s | %16s |\n" "" "before kB"
+    "header+table" "padding" "groups" "chunk" "overhead" "stored kB" "groups" "lengths" "overhead" "stored/before" "prefix kB";
   let crow name g =
-    let file = g "file" in
-    let share x = Printf.sprintf "%s %4.1f%%" (kb x) (100. *. float x /. float (max 1 file)) in
-    let o = g "header+table" + g "padding" + g "groups table" + g "chunk" in
-    let u = g "header+table" + g "varint groups" + g "chunk" in
-    let c = g "compact table" + g "varint groups" + g "chunk" in
+    let file = g "file" and old = g "old file" in
+    let share x f = Printf.sprintf "%s %5.1f%%" (kb x) (100. *. float x /. float (max 1 f)) in
+    let o = old - g "payload" and n = file - g "payload" in
     if file > 0 then
-      Printf.printf "| %-10s | %9s | %12s | %9s | %9s | %6s | %15s | %22s | %22s |\n" name (kb file) (kb (g "header+table"))
-        (kb (g "padding")) (kb (g "groups table")) (kb (g "chunk")) (share o) (share u) (share c)
+      Printf.printf "| %-10s | %9s | %12s | %9s | %9s | %6s | %16s | %9s | %9s | %9s | %16s | %16s | %16s |\n" name (kb old)
+        (kb (g "old header+table")) (kb (g "old padding")) (kb (g "old groups table")) (kb (g "old chunk"))
+        (share o old) (kb file) (kb (g "varint groups")) (kb (g "lengths")) (share n file) (pct file old) (share (g "prefix") file)
   in
   for k = 0 to tiers - 1 do
     crow (Printf.sprintf "tier %d" k) (fun m -> get acc (k, "all", m))

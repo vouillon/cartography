@@ -22,7 +22,16 @@ type tier = {
 
 type page = { labels : bool; tier : int; first : int; count : int; offset : float; length : int; hash : string }
 
-type chunk = { offset : float; length : int; box : box; features : int; points : int; hash : string }
+type chunk = {
+  offset : float;
+  length : int;
+  prefix : int;
+  box : box;
+  features : int;
+  points : int;
+  hash : string;
+  tail_hash : string;
+}
 type label_tier = { label_first : int; label_count : int }
 
 type paging = {
@@ -57,10 +66,17 @@ type t = {
 }
 
 let magic = "OSMMAP\000\000"
-let version = 6
+let version = 7
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
-let page_version = 1
+let page_version = 2
+
+(* Format 2 is written as version 6 (its pages version 1), format 3 as version 7 (pages
+   version 2): their chunk records hold the geometry prefix and the tail's hash. *)
+let version_of_format f = if f = 3 then 7 else 6
+let page_version_of_format f = if f = 3 then 2 else 1
+let record_len f = if f = 3 then 9 else 8
+let empty_hash = Digest.BLAKE128.string ""
 let page_level t k = if k < Array.length t.paging.level then t.paging.level.(k) else 0
 let label_page_level t k = if k < Array.length t.paging.label_level then t.paging.label_level.(k) else 0
 
@@ -90,7 +106,9 @@ let f64 a = Array1.of_array float64 c_layout a
 let f32 a = Array1.of_array float32 c_layout a
 let i32 l = Array1.of_array int32 c_layout (Array.of_list (List.map Int32.of_int l))
 let box_floats (b : box) = [ b.min_x; b.min_y; b.max_x; b.max_y ]
-let chunk_floats (c : chunk) = [ c.offset; float c.length ] @ box_floats c.box @ [ float c.features; float c.points ]
+let chunk_floats format (c : chunk) =
+  [ c.offset; float c.length ] @ box_floats c.box @ [ float c.features; float c.points ]
+  @ if format = 3 then [ float c.prefix ] else []
 
 (* The pages of the tiers: geometry tiers in order, then label tiers. *)
 let page_first t ~labels k =
@@ -100,6 +118,14 @@ let page_first t ~labels k =
 
 let page_count t ~labels k =
   Array.fold_left (fun n (p : page) -> if p.labels = labels && p.tier = k then n + 1 else n) 0 t.paging.pages
+
+(* Format 3: the hashes of the chunks' tails (16 bytes each). *)
+let tail_hashes format cs =
+  if format = 3 then begin
+    List.iter (fun c -> if String.length c.tail_hash <> hash_len then invalid_arg "Map_manifest: tail hash") cs;
+    [ ("tail_hash", Container.Bytes (String.concat "" (List.map (fun c -> c.tail_hash) cs))) ]
+  end
+  else []
 
 let to_bytes t =
   let p = t.layers in
@@ -172,12 +198,12 @@ let to_bytes t =
       t.label_tiers
   in
   let inline = List.rev !inline in
-  let chunks = Array.of_list (List.concat_map chunk_floats inline) in
+  let chunks = Array.of_list (List.concat_map (chunk_floats t.chunk_format) inline) in
   List.iter (fun c -> if String.length c.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: hash") inline;
   let pages = t.paging.pages in
   Array.iter (fun (pg : page) -> if String.length pg.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: page hash") pages;
-  Container.to_bytes ~magic ~version
-    [
+  Container.to_bytes ~magic ~version:(version_of_format t.chunk_format)
+    ([
       ("frame", Container.F64 (f64 (Map_pack.frame_floats t.frame)));
       ("background", F32 (f32 [| t.background.r; t.background.g; t.background.b; t.background.a |]));
       ("class_names", Bytes (String.concat "" (List.map (fun s -> s ^ "\n") (Array.to_list t.classes))));
@@ -192,6 +218,9 @@ let to_bytes t =
       ("tiers", F64 (f64 (Array.concat (Array.to_list tiers))));
       ("chunks", F64 (f64 chunks));
       ("chunk_hash", Bytes (String.concat "" (List.map (fun c -> c.hash) inline)));
+    ]
+    @ tail_hashes t.chunk_format inline
+    @ [
       ( "pages",
         F64 (f64 (Array.concat (List.map (fun (pg : page) -> [| pg.offset; float pg.length; float pg.first; float pg.count |]) (Array.to_list pages)))) );
       ("page_hash", Bytes (String.concat "" (List.map (fun (pg : page) -> pg.hash) (Array.to_list pages))));
@@ -200,16 +229,25 @@ let to_bytes t =
       ("label_tiers", F64 (f64 (Array.concat (Array.to_list label_tiers))));
       ("levels", I32 (i32 (List.rev !level_list)));
       ("nodes", F64 (f64 (Array.of_list (List.rev !node_list))));
-    ]
+    ])
 
 (* ---- Checking ---- *)
 
-let placeholder = { offset = nan; length = 0; box = Map_chunk.empty_box; features = 0; points = 0; hash = "" }
+let placeholder =
+  { offset = nan; length = 0; prefix = 0; box = Map_chunk.empty_box; features = 0; points = 0; hash = ""; tail_hash = "" }
+
+let is_label_chunk t i = Array.length t.label_tiers > 0 && i >= t.label_tiers.(0).label_first
 
 let check_chunk t i c =
   if Float.rem c.offset 64. <> 0. || c.offset < 0. || c.length <= 0 then fail "chunk %d: offset %.0f" i c.offset;
   if c.offset +. float c.length > t.data_length then fail "chunk %d: beyond the data (%.0f bytes)" i t.data_length;
-  if String.length c.hash <> hash_len then fail "chunk %d: hash of %d bytes" i (String.length c.hash)
+  if String.length c.hash <> hash_len || String.length c.tail_hash <> hash_len then fail "chunk %d: hash of %d bytes" i (String.length c.hash);
+  (* The geometry prefix: a format-3 geometry chunk has a tail (at least its length);
+     the others are their prefix. *)
+  if t.chunk_format = 3 && not (is_label_chunk t i) then begin
+    if c.prefix <= 0 || c.prefix >= c.length then fail "chunk %d: geometry prefix of %d bytes for %d" i c.prefix c.length
+  end
+  else if c.prefix <> c.length then fail "chunk %d: prefix of %d bytes for %d" i c.prefix c.length
 
 let check t =
   let nc = Array.length t.classes in
@@ -281,7 +319,7 @@ let check t =
         if c.offset < !end_ then fail "chunk %d: offset %.0f" i c.offset;
         end_ := c.offset +. float c.length
       end
-      else if c.hash <> "" then fail "chunk %d: length %d" i c.length)
+      else if c.hash <> "" || c.prefix <> 0 then fail "chunk %d: length %d" i c.length)
     t.chunks
 
 let check_tree t =
@@ -316,24 +354,42 @@ let older =
 let int_of f = if Float.is_integer f && Float.abs f < 1e9 then int_of_float f else fail "not an integer: %g" f
 let box_at a i = { Map_chunk.min_x = a.{i}; min_y = a.{i + 1}; max_x = a.{i + 2}; max_y = a.{i + 3} }
 
-let chunk_at cf hashes i =
-  let v k = cf.{(i * 8) + k} in
+(* Record [i] of [chunks] (8 values, 9 in format 3: the prefix) and its hashes. *)
+let chunk_at format cf hashes tails i =
+  let n = record_len format in
+  let v k = cf.{(i * n) + k} in
+  let length = int_of (v 1) in
   {
     offset = v 0;
-    length = int_of (v 1);
-    box = box_at cf ((i * 8) + 2);
+    length;
+    prefix = (if format = 3 then int_of (v 8) else length);
+    box = box_at cf ((i * n) + 2);
     features = int_of (v 6);
     points = int_of (v 7);
     hash = String.sub hashes (i * hash_len) hash_len;
+    tail_hash = (if format = 3 then String.sub tails (i * hash_len) hash_len else empty_hash);
   }
 
 let names_of s =
   match String.split_on_char '\n' s with [] -> [||] | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
 
-(* Version 5 is version 6 with chunks of format 2 (meta slot 2 was 0). *)
+(* Version 5 is version 6 with chunks of format 2 (meta slot 2 was 0); version 7 has
+   chunks of format 3 (records of 9 values, tail hashes); a version 6 map of format 3
+   has chunks of an older layout. *)
+let older_v3 =
+  "a map of chunk format 3 built before the chunks' compact layout (manifest version 6): rebuild it with osmq \
+   render-chunks --format-v3"
+
 let read src =
   let file_version = if src.Container.length >= 12 then Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0) else 0 in
-  let c = Container.read ~older ~magic ~version:(if file_version = 5 then 5 else version) src in
+  let c = Container.read ~older ~magic ~version:(if file_version = 5 || file_version = 6 then file_version else version) src in
+  let meta = Container.f64s c "meta" in
+  if Array1.dim meta < 6 then fail "meta: %d values" (Array1.dim meta);
+  let chunk_format = if file_version = 5 then 2 else int_of meta.{2} in
+  if file_version = 6 && chunk_format = 3 then fail "%s" older_v3;
+  if file_version = 6 && chunk_format <> 2 then
+    fail "geometry chunks of format %d (this client reads formats 2 and 3): a newer osmq built the map" chunk_format;
+  if file_version = 7 && chunk_format <> 3 then fail "manifest version 7 with chunks of format %d" chunk_format;
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let bg = Container.f32s c "background" in
   if Array1.dim bg <> 4 then fail "background: %d values" (Array1.dim bg);
@@ -362,17 +418,18 @@ let read src =
             };
         })
   in
-  let meta = Container.f64s c "meta" in
-  if Array1.dim meta < 6 then fail "meta: %d values" (Array1.dim meta);
   let fanout = int_of meta.{0} in
   if fanout < 2 then fail "fanout %d" fanout;
   let tf = Container.f64s c "tiers" and cf = Container.f64s c "chunks" in
   let hashes = Container.bytes c "chunk_hash" in
+  let tails = if chunk_format = 3 then Container.bytes c "tail_hash" else "" in
   let pf = Container.f64s c "pages" and phashes = Container.bytes c "page_hash" in
   let lv = Container.i32s c "levels" and nd = Container.f64s c "nodes" in
-  let nt = Array1.dim tf / 12 and ninl = Array1.dim cf / 8 and np = Array1.dim pf / 4 in
-  if Array1.dim tf <> nt * 12 || Array1.dim cf <> ninl * 8 || Array1.dim pf <> np * 4 then fail "tiers, chunks or pages: sizes";
+  let rl = record_len chunk_format in
+  let nt = Array1.dim tf / 12 and ninl = Array1.dim cf / rl and np = Array1.dim pf / 4 in
+  if Array1.dim tf <> nt * 12 || Array1.dim cf <> ninl * rl || Array1.dim pf <> np * 4 then fail "tiers, chunks or pages: sizes";
   if String.length hashes <> ninl * hash_len then fail "chunk_hash: %d bytes for %d chunks" (String.length hashes) ninl;
+  if chunk_format = 3 && String.length tails <> ninl * hash_len then fail "tail_hash: %d bytes for %d chunks" (String.length tails) ninl;
   if String.length phashes <> np * hash_len then fail "page_hash: %d bytes for %d pages" (String.length phashes) np;
   if Array1.dim lv mod 2 <> 0 || Array1.dim nd mod 4 <> 0 then fail "levels or nodes: sizes";
   let nlev = Array1.dim lv / 2 and nnodes = Array1.dim nd / 4 in
@@ -402,7 +459,7 @@ let read src =
     if pl = 0 then begin
       if inl < 0 || inl + count > ninl then fail "inline chunks %d+%d of %d" inl count ninl;
       for i = 0 to count - 1 do
-        chunks.(first + i) <- chunk_at cf hashes (inl + i)
+        chunks.(first + i) <- chunk_at chunk_format cf hashes tails (inl + i)
       done
     end;
     Array.mapi (fun l size -> if l + 1 >= from then level (level_first + l + 1 - from) else Array.make size Map_chunk.empty_box) sizes
@@ -462,7 +519,7 @@ let read src =
       layers;
       fanout;
       data_length = meta.{3};
-      chunk_format = (if file_version = 5 then 2 else int_of meta.{2});
+      chunk_format;
       buckets = int_of meta.{4};
       layer_step = int_of meta.{5};
       data = Container.bytes c "data_file";
@@ -548,26 +605,30 @@ let page_bytes t j =
     done
   done;
   let cs = Array.sub t.chunks pg.first pg.count in
-  Container.to_bytes ~magic:page_magic ~version:page_version
-    [
-      ("head", Container.F64 (f64 [| (if pg.labels then 1. else 0.); float pg.tier; float pg.first; float pg.count; float pl; 0.; 0.; 0. |]));
-      ("chunks", F64 (f64 (Array.of_list (List.concat_map chunk_floats (Array.to_list cs)))));
-      ("chunk_hash", Bytes (String.concat "" (List.map (fun c -> c.hash) (Array.to_list cs))));
-      ("nodes", F64 (f64 (Array.of_list (List.rev !nodes))));
-    ]
+  Container.to_bytes ~magic:page_magic ~version:(page_version_of_format t.chunk_format)
+    ([
+       ("head", Container.F64 (f64 [| (if pg.labels then 1. else 0.); float pg.tier; float pg.first; float pg.count; float pl; 0.; 0.; 0. |]));
+       ("chunks", F64 (f64 (Array.of_list (List.concat_map (chunk_floats t.chunk_format) (Array.to_list cs)))));
+       ("chunk_hash", Bytes (String.concat "" (List.map (fun c -> c.hash) (Array.to_list cs))));
+     ]
+    @ tail_hashes t.chunk_format (Array.to_list cs)
+    @ [ ("nodes", F64 (f64 (Array.of_list (List.rev !nodes)))) ])
 
 let load_page t j src =
   if j < 0 || j >= Array.length t.paging.pages then invalid_arg "Map_manifest.load_page";
   let pg = t.paging.pages.(j) in
-  let c = Container.read ~magic:page_magic ~version:page_version src in
+  let c = Container.read ~magic:page_magic ~version:(page_version_of_format t.chunk_format) src in
   let head = Container.f64s c "head" in
   let pl = if pg.labels then label_page_level t pg.tier else page_level t pg.tier in
   if Array1.dim head < 5 || head.{0} <> (if pg.labels then 1. else 0.) || head.{1} <> float pg.tier || head.{2} <> float pg.first
      || head.{3} <> float pg.count || head.{4} <> float pl
   then fail "page %d: its head does not match the manifest" j;
   let cf = Container.f64s c "chunks" and hashes = Container.bytes c "chunk_hash" and nd = Container.f64s c "nodes" in
-  if Array1.dim cf <> 8 * pg.count || String.length hashes <> hash_len * pg.count then fail "page %d: chunks of the wrong size" j;
-  let cs = Array.init pg.count (fun i -> chunk_at cf hashes i) in
+  let tails = if t.chunk_format = 3 then Container.bytes c "tail_hash" else "" in
+  if Array1.dim cf <> record_len t.chunk_format * pg.count || String.length hashes <> hash_len * pg.count
+     || (t.chunk_format = 3 && String.length tails <> hash_len * pg.count)
+  then fail "page %d: chunks of the wrong size" j;
+  let cs = Array.init pg.count (fun i -> chunk_at t.chunk_format cf hashes tails i) in
   let prev = ref (if pg.first > 0 && t.chunks.(pg.first - 1).length > 0 then t.chunks.(pg.first - 1).offset +. float t.chunks.(pg.first - 1).length else 0.) in
   Array.iteri
     (fun i c ->
@@ -738,9 +799,6 @@ let brute_force_labels t ~tier q =
   List.filter
     (fun i -> Map_chunk.intersects t.chunks.(i).box q)
     (List.init lt.label_count (fun k -> lt.label_first + k))
-
-let is_label_chunk t i =
-  Array.length t.label_tiers > 0 && i >= t.label_tiers.(0).label_first
 
 let tier_of_chunk t i =
   let r = ref (-1) in

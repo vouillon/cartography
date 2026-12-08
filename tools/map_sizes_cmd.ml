@@ -113,8 +113,9 @@ let rec dump_varint buf v =
 
 module V3 = Map_format.Map_chunk_v3
 
-(* Format 3 per tier: bytes per section (and the container's overhead: header, section
-   table, padding), and per layout the groups, features, parts and stored vertices. *)
+(* Format 3 per tier: bytes per part of the chunk (V3.sections: the header, the groups
+   and section lengths, each section, the tail's length) and of its geometry prefix, and
+   per layout the groups, features, parts and stored vertices. *)
 type v3_stats = {
   sections : (int * string, int) Hashtbl.t;
   layouts : (int * V3.layout, int array) Hashtbl.t;  (** groups, features, parts, stored vertices, GPU points *)
@@ -125,15 +126,9 @@ let v3_stats () = { sections = Hashtbl.create 64; layouts = Hashtbl.create 16; e
 let bump h k n = Hashtbl.replace h k (n + Option.value ~default:0 (Hashtbl.find_opt h k))
 
 let account_v3 _m v3s ~tier (v3 : V3.t) bytes =
-  let c = C.read ~magic:V3.magic ~version:V3.version (C.source_of_string bytes) in
-  let payload = ref 0 in
-  List.iter
-    (fun (e : C.entry) ->
-      let b = e.count * C.dtype_size e.dtype in
-      payload := !payload + b;
-      bump v3s.sections (tier, e.name) b)
-    (C.entries c);
-  bump v3s.sections (tier, "(container)") (String.length bytes - !payload);
+  let src = C.source_of_string bytes in
+  List.iter (fun (name, b) -> bump v3s.sections (tier, name) (String.length b)) (V3.sections src);
+  bump v3s.sections (tier, "(prefix)") (V3.geometry_length src);
   bump v3s.sections (tier, "(total)") (String.length bytes);
   let extra = Array.make (V3.features v3.head) 0 in
   Array.iter (fun (f, e) -> extra.(f) <- e) v3.multi_parts;
@@ -178,9 +173,8 @@ let account (m : M.t) ~tier ~len ~(by_tier : acc array) ~(by_cat : acc array arr
     ~(v3s : v3_stats) ~variants (src : C.source) =
   (* A chunk of format 3 is analysed as its v2 expansion (the same GPU points); one of
      format 2 converted to format 3 (its exact size). *)
-  let format = Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0) in
   let ch, v3, v3_string, len =
-    if format = V3.version then begin
+    if m.chunk_format = V3.format then begin
       let v3 = V3.read src in
       let ch = V3.to_chunk v3 in
       (ch, v3, src.sub_string ~pos:0 ~len:src.length, Bytes.length (K.to_bytes ch))
@@ -317,10 +311,12 @@ let fmt_mb b = Printf.sprintf "%.2f" (float b /. 1e6)
 let print_v3 (m : M.t) v3s =
   let get h k = Option.value ~default:0 (Hashtbl.find_opt h k) in
   let names =
-    [ "pt_anchors_rice"; "pt_deltas_rice"; "part_lens"; "multi_parts"; "tri_topology"; "tri_bits"; "feat_info_rle"; "feat_id_delta";
-      "groups"; "chunk"; "(container)"; "(total)" ]
+    [ "header"; "groups and lengths"; "part_lens"; "multi_parts"; "pt_anchors_rice"; "pt_deltas_rice"; "tri_topology"; "tri_bits";
+      "tail length"; "feat_info_rle"; "feat_id_delta"; "(prefix)"; "(total)" ]
   in
-  Printf.printf "\nFormat 3 (%s; MB = 10^6 bytes), per section:\n| %-15s |"
+  Printf.printf
+    "\nFormat 3 (%s; MB = 10^6 bytes), per part of the chunk in order (header: magic, version and the 8 f64; (prefix): \
+     the geometry prefix, up to tri_bits, what drawing fetches):\n| %-18s |"
     (if m.chunk_format = 3 then "the chunks as stored" else "the chunks converted") "";
   Array.iteri (fun k _ -> Printf.printf " tier %d MB |" k) m.tiers;
   Printf.printf " all MB | share |\n";
@@ -328,7 +324,7 @@ let print_v3 (m : M.t) v3s =
   Array.iteri (fun k _ -> total := !total + get v3s.sections (k, "(total)")) m.tiers;
   List.iter
     (fun name ->
-      Printf.printf "| %-15s |" name;
+      Printf.printf "| %-18s |" name;
       let all = ref 0 in
       Array.iteri
         (fun k _ ->
@@ -414,13 +410,15 @@ let map_sizes manifest every dump limit variants values =
       (fmt_mb total) every !sampled;
     Array.iteri
       (fun k (t : M.tier) ->
-        let b = ref 0 and p = ref 0 and f = ref 0 in
+        let b = ref 0 and pre = ref 0 and p = ref 0 and f = ref 0 in
         for i = t.chunk_first to t.chunk_first + t.chunk_count - 1 do
           let c = m.chunks.(i) in
-          b := !b + c.length; p := !p + c.points; f := !f + c.features
+          b := !b + c.length; pre := !pre + c.prefix; p := !p + c.points; f := !f + c.features
         done;
-        Printf.printf "manifest: tier %d: %d chunks, %s MB, %d points (breaks included), %d features, %.2f B/point\n" k
-          t.chunk_count (fmt_mb !b) !p !f (float !b /. float (max 1 !p)))
+        Printf.printf "manifest: tier %d: %d chunks, %s MB%s, %d points (breaks included), %d features, %.2f B/point\n" k
+          t.chunk_count (fmt_mb !b)
+          (if !pre <> !b then Printf.sprintf " (geometry prefixes %s MB, %.1f%%)" (fmt_mb !pre) (100. *. float !pre /. float (max 1 !b)) else "")
+          !p !f (float !b /. float (max 1 !p)))
       m.tiers;
     let header () =
       Printf.printf
@@ -559,8 +557,9 @@ let cmd =
           a rectangle prediction) at several quanta.")
     Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values)
 
-(* osmq map-index: a manifest of version 4 or 5 rewritten as version 6 (the manifest and its
-   index file of pages), the data file untouched. *)
+(* osmq map-index: a manifest of version 4, 5, 6 or 7 rewritten as version 6 (chunk
+   format 2) or 7 (format 3) (the manifest and its index file of pages), the data file
+   untouched. *)
 let map_index manifest out_dir name page_chunks =
   try
     let m = read_map manifest in
@@ -590,13 +589,14 @@ let map_index manifest out_dir name page_chunks =
     1
 
 let index_cmd =
-  let manifest = Arg.(required & pos 0 (some file) None & info [] ~docv:"NAME.map" ~doc:"The map manifest (version 4, 5 or 6).") in
+  let manifest = Arg.(required & pos 0 (some file) None & info [] ~docv:"NAME.map" ~doc:"The map manifest (version 4 to 7).") in
   let out = Arg.(required & opt (some dir) None & info [ "out" ] ~docv:"DIR" ~doc:"Where to write the manifest and its index file.") in
   let name = Arg.(value & opt (some string) None & info [ "name" ] ~docv:"NAME" ~doc:"Base name of the files written (default: the manifest's).") in
   let page_chunks = Arg.(value & opt int 256 & info [ "page-chunks" ] ~docv:"N" ~doc:"Chunks per page (rounded up to a power of the fanout).") in
   Cmd.v
     (Cmd.info "map-index"
        ~doc:
-         "Rewrites a chunked map's manifest as format 6: a small manifest and an index file of pages \
-          (NAME.mapidx) holding the chunk records of the large tiers. The data file is not rewritten.")
+         "Rewrites a chunked map's manifest as version 6 (chunk format 2) or 7 (format 3): a small manifest and an \
+          index file of pages (NAME.mapidx) holding the chunk records of the large tiers. The data file is not \
+          rewritten.")
     Term.(const map_index $ manifest $ out $ name $ page_chunks)

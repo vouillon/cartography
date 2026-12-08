@@ -1,5 +1,5 @@
 (** The Rust chunk decoder ([tricodec-rs], compiled to [data/tricodec.wasm], interface
-    version 2): from the chunk's bytes as fetched, the same indices as
+    version 3): from the chunk's bytes as fetched (format 3: its geometry prefix), the same indices as
     {!Map_format.Tri_codec.decode} and, for a chunk of format 3, the same points as
     {!Map_format.Map_chunk_v3.to_chunk}. See [tricodec-rs/src/ffi.rs] for the export table and the
     memory protocol: only [td_reserve] grows the module's memory, so the views made
@@ -21,7 +21,8 @@ val decode :
     numbers of points and features; [indices]: of indices, three per triangle of its
     groups), as a view of the module's memory (valid until the next call) and whether
     its indices are [u32] (else [u16]).
-    @raise Map_format.Container.Format_error on a decoding error. *)
+    @raise Map_format.Container.Format_error on a decoding error, or counts more than
+    [len] bytes can hold (checked before the module reserves anything). *)
 
 type decoded = {
   points : Typed_array.float32Array Js.t;  (** [2 * point_count] floats: x, y. *)
@@ -36,7 +37,7 @@ val decode_v3 :
   t -> Typed_array.arrayBuffer Js.t -> pos:int -> len:int ->
   points:int -> features:int -> indices:int -> decoded
 (** A chunk of format 3 in one call (§5.3 of "Map Chunk Format v3"): its points and
-    indices ([points], [features], [indices]: their numbers, from its head,
-    {!Map_format.Map_chunk_v3.read_head}), its metadata sections skipped.
-    @raise Map_format.Container.Format_error on a decoding error, or if the counts
-    differ. *)
+    indices from its geometry prefix ([pos .. pos + len - 1]; [points], [features],
+    [indices]: their numbers, from its head, {!Map_format.Map_chunk_v3.read_head}).
+    @raise Map_format.Container.Format_error on a decoding error, if the counts differ,
+    or if they are more than [len] bytes can hold. *)
