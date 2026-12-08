@@ -35,7 +35,8 @@ val decode : string -> count:int -> int array
     than 16 zero bits before a one, or ending with a zero byte; a block truncated, of
     [k > 32], or with non-zero padding bits; a value of 2{^32} or more; an escape
     truncated or of length over 32; an escape stream not ending with its last escape
-    (trailing bytes, non-zero padding bits). *)
+    (trailing bytes, non-zero padding bits). A [count] the string cannot hold (a bit
+    per value) is refused before anything is allocated. *)
 
 val decode_into : string -> pos:int -> len:int -> count:int -> int array -> dst:int -> unit
 (** [decode] of the bytes [pos .. pos + len - 1] into [out.(dst .. dst + count - 1)]. *)

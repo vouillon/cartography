@@ -242,12 +242,15 @@ let read src =
   let head = head_of c in
   wrap (fun () ->
       let nf = features head in
+      (* The anchors first: the decoder checks that its section can hold 2 nf values
+         before allocating them, which bounds the per-feature arrays below by the
+         data (nf comes from the groups, up to 2^31 in a hostile chunk). *)
+      let anchors = Rice32.decode_zigzag (Container.bytes c "pt_anchors_rice") ~count:(2 * nf) in
       let multi_parts = Bp32.decode_multi_parts (Container.bytes c "multi_parts") in
       let extra = extra_parts multi_parts nf in
       let parts = Array.fold_left ( + ) nf extra in
       let part_lens = Bp32.decode (Container.bytes c "part_lens") ~count:parts in
       let stored = check_parts head.groups extra part_lens in
-      let anchors = Rice32.decode_zigzag (Container.bytes c "pt_anchors_rice") ~count:(2 * nf) in
       let deltas = Rice32.decode_zigzag (Container.bytes c "pt_deltas_rice") ~count:(2 * (stored - nf)) in
       let feat_info, feat_id = metadata c head in
       let t =

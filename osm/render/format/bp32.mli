@@ -14,7 +14,9 @@ val encode : int array -> string
 
 val decode : string -> count:int -> int array
 (** Decodes exactly [count] values from the whole string. Trailing bytes, non-zero
-    padding bits, truncated blocks, and invalid bit widths raise {!Format_error}. *)
+    padding bits, truncated blocks, and invalid bit widths raise {!Format_error}; a
+    [count] the string cannot hold (one header byte per 32 values) is refused before
+    anything is allocated. *)
 
 val decode_into : string -> pos:int -> len:int -> count:int -> int array -> dst:int -> unit
 (** [decode] of the bytes [pos .. pos + len - 1] into [out.(dst .. dst + count - 1)]. *)

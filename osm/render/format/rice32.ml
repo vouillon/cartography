@@ -248,6 +248,8 @@ let decode_into s ~pos ~len ~count out ~dst =
 
 let decode s ~count =
   if count < 0 then invalid_arg "Rice32.decode: negative count";
+  (* A one bit per value in the unary stream: checked before allocating. *)
+  if count / 8 > String.length s then fail "unary: %d values in %d bytes" count (String.length s);
   let out = Array.make count 0 in
   decode_into s ~pos:0 ~len:(String.length s) ~count out ~dst:0;
   out

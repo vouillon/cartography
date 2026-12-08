@@ -165,8 +165,11 @@ let decode_into s ~pos ~len ~count out ~dst =
   if !at <> stop then fail "trailing bytes";
   ()
 
+(* Before allocating from a count read in the data: a block of up to 32 values has at
+   least its header byte. *)
 let decode s ~count =
   if count < 0 then invalid_arg "Bp32.decode: negative count";
+  if count / 32 > String.length s then fail "%d values in %d bytes" count (String.length s);
   let out = Array.make count 0 in
   decode_into s ~pos:0 ~len:(String.length s) ~count out ~dst:0;
   out
@@ -240,6 +243,8 @@ let encode_rle3 values =
 
 let decode_rle3 s ~count =
   if count < 0 then invalid_arg "Bp32.decode_rle3: negative count";
+  (* At most 32 values per byte: checked before allocating. *)
+  if count / 32 > String.length s then fail "RLE exceeds feature count";
   let out = Array.make count 0 and dst = ref 0 in
   String.iter
     (fun c ->
@@ -267,6 +272,8 @@ let encode_deltas64 values =
 
 let decode_deltas64 s ~count =
   if count < 0 then invalid_arg "Bp32.decode_deltas64: negative count";
+  (* At least a byte per value: checked before allocating. *)
+  if count > String.length s then fail "truncated or overlong uleb128";
   let out = Array.make count 0L and pos = ref 0 and last = ref 0L in
   for i = 0 to count - 1 do
     let z = get_uleb128 s ~pos in

@@ -2207,7 +2207,9 @@ decoders or the web app.)
   9 features shattered instead of 33). Aligned on
   the frame origin instead, every tier was cut through the map's centre (tier 0: 15 of
   Luxembourg's features shattered, none in v2); square cells made 18% more pieces at
-  tier 3 and 0.7% more bytes. `Clip` rounds each cut point to an integer, so both cells
+  tier 3 and 0.7% more bytes. (Square cells of the same area: "Square cells", below,
+  not kept.)
+  `Clip` rounds each cut point to an integer, so both cells
   of a cut have it, on the grid. Chunks are Hilbert runs of rows and are never clipped:
   there is no clip point on a chunk border, and the chunk boxes (tree and manifest) are
   the bounds of the chunk's grid points.
@@ -2500,6 +2502,64 @@ with some is an error): passes on Monaco (1 such row), Liechtenstein (19) and, w
 cap, `test_map_chunk_v3`, untouched here, sometimes reaches 4 GB, depending on its
 random seed). Rust `tests/v3.rs`: the chunks of the three maps decoded bit for
 bit as by OCaml (Luxembourg 701 chunks, 9,322,955 points, 15,912,720 indices).
+(December 8, later: the 4 GB were `Map_chunk_v3.read` allocating per-feature arrays from
+a group's feature count, up to 2^31 when the mutation test changed a high byte of it,
+before any section could refute it; the BP32, Rice, RLE and LEB128 decoders allocated
+`count` values before checking that their section can hold them. Both are checked first
+now (the anchors, decoded first, bound the features), with a regression test; 30 runs:
+33 to 34 MB. The Rust decoder writes into arenas sized by the caller and checked; the web
+app sizes them from the chunk's header, unchecked: open.)
+
+### Square cells
+
+(December 8, later; tried, not kept: the code is as before.) v3 cells square in grid
+units, of the area of the cells before: side `round(grid_m · sqrt(units_per_metre) / q)`
+instead of `round(grid_m / q)` ×
+`round(grid_m · units_per_metre / q)` (Luxembourg, units_per_metre 1.5497: tier 1
+9,744² against 7,827 × 12,130, tier 3 30,450² against 24,460 × 37,906; areas within
+0.005%): neither v2's vertical cuts nor its horizontal ones. v2 output byte-identical.
+
+| Luxembourg | shattered | rows | GPU points | triangles | MB |
+| :-- | --: | --: | --: | --: | --: |
+| tier 1 | 362 → 557 | 30,559 → 30,763 | 362,449 → 363,522 | 284,867 → 285,250 | 0.912 → 0.916 |
+| tier 2 | 8,929 → 8,899 | 204,475 → 204,458 | 2,467,940 → 2,467,594 | 1,586,299 → 1,586,254 | 6.931 → 6.925 |
+| tier 3 | 36,924 → 35,520 | 542,965 → 541,507 | 6,491,670 → 6,484,445 | 3,433,074 → 3,430,349 | 20.073 → 20.044 |
+
+Tier 0 unchanged. Data files: Luxembourg 31,012,232 → 30,980,936 bytes (−0.10%; tier 1
+alone +0.4%, 4 kB), Liechtenstein 2,047,014 → 2,046,630 (−0.02%; shattered 9, 369, 1,796 →
+32, 347, 1,832), Monaco 204,988 → 205,116 (+0.06%; shattered 5, 19, 168 → 10, 23, 179).
+Build, Luxembourg v3, six rounds alternating: 9.51 to 10.35 s before (median 9.65),
+9.75 to 10.29 after (median 10.05); the unchanged line joining varies by as much
+(0.87 to 0.99 s): no difference measured.
+
+In the browser (as above, 26 views: the 21 above, tier 3 at z14.2, tier 2 at z12.5 north
+of the city, Liechtenstein at tiers 1 to 3), before against after: 0 to 772 pixels beyond
+the AA tolerance a view (4,696 in all; 0 at tier 0, z20.5 and Monaco's tier 2), on the
+old and new cut lines (single pixels where the pieces of a line or a fill meet) and on
+one-way arrows, placed per line piece (the largest clusters, up to 106 pixels at
+z18.5); one-pixel gaps −7 to +7 a view. Where the two differ, v2's colour is the old
+build's in 3,044 pixels and the new one's in 1,174 (both 287, neither 176): the old
+vertical cuts were v2's, within a quantum. Enlarged: no hole, no sliver; the largest
+tier-1 cluster (16 pixels, a wood's edge near a cut, view `fbwood2`) has v2's colour in
+the new build for 20 of its pixels and in the old for 11.
+
+**Not kept**: the coverage oracle's area error at tier 3 of Luxembourg went from 2.78e-7
+to 6.32e-4 (tier 1 4.40e-3 → 4.46e-3, tier 2 2.38e-4 → 2.12e-4; Liechtenstein and
+Monaco unchanged but tier 1 of Liechtenstein, 2.18e-3 → 2.24e-3). Nearly all of it is
+one piece of a wood in the Grünewald (box 6.1819 to 6.2093 E, 49.6647 to 49.6824 N, 2
+polygons, 15 rings, earcut on the grid, no fallback): its triangles cover twice its area
+by 8.3e8 grid units (about 4 km² Mercator). The wood is among the polygons invalid in
+OSM (probably: 165 of the 174 polygons of tier 3 invalid before snapping have two holes
+sharing a stretch of edge, and those keep earcut; not checked for this one), and cut at
+other places its piece is one earcut bridges wrongly: at z14.2 and z15 centred on
+6.1956 E, 49.6736 N, its clearings are painted over with wood: 2,614 and 7,153 pixels
+beyond the AA tolerance against the old cells, v2's colour in the old build for 2,516
+and 7,075 of them, in the new one for 66 and 38. Also: explicit triangle codec at tier 2, 2 → 3
+features; fallback pieces 2 → 6 (tier 1), 4 → 7 (tier 2). The old cells avoid that wood
+by chance: any change of the cuts can meet such a polygon, and square cells would need
+the polygons invalid in OSM handled first. (Also: `test_chunks`' 1 mm bound for v3's f32
+points fails there, a tier-3 chunk 117 km tall being off by 1.6 mm; half an f32 ulp of the
+chunk-local value would be needed.)
 
 ### Not verified, open
 
@@ -2510,6 +2570,7 @@ bit as by OCaml (Luxembourg 701 chunks, 9,322,955 points, 15,912,720 indices).
   buildings; with the fallback, 9 of them carry its triangles, with a clockwise
   triangle each (overdraw of at most their area; visible only while buildings fade).
 - The fallback in pieces is exercised on 6 Luxembourg pieces and in `test_grid`.
-- The cells keep v2's shape (not square, as §3.2 would have them in grid units).
+- The cells keep v2's shape (not square, as §3.2 would have them in grid units: "Square
+  cells", above).
 - Build times measured under other load; the in-process counters are the figures to
   trust.

@@ -504,6 +504,71 @@ let fixed_rice () =
   check "v3: a chunk with BP32 points refused (read)" (refused (fun () -> Map_chunk_v3.read (source old)));
   check "v3: a chunk with BP32 points refused (read_head)" (refused (fun () -> Map_chunk_v3.read_head (source old)))
 
+(* ---- Counts the data cannot hold ---- *)
+
+(* A count read in a hostile chunk (a group's feature count up to 2^31) is refused
+   before anything is allocated from it: the mutation property test below used to
+   allocate up to gigabytes when a mutated byte landed in the high bytes of a group's
+   feature count. *)
+let fixed_hostile_counts () =
+  let refused_cheaply f =
+    let a0 = Gc.allocated_bytes () in
+    let refused =
+      match f () with _ -> false | exception (Bp32.Format_error _ | Container.Format_error _) -> true
+    in
+    refused && Gc.allocated_bytes () -. a0 < 1e6
+  in
+  List.iter
+    (fun n ->
+      check (Printf.sprintf "bp32: count %d of 2 bytes" n) (refused_cheaply (fun () -> Bp32.decode "\000\000" ~count:n));
+      check (Printf.sprintf "rice32: count %d of 4 bytes" n) (refused_cheaply (fun () -> Rice32.decode "\001\001\000\000" ~count:n));
+      check (Printf.sprintf "rle3: count %d of 1 byte" n) (refused_cheaply (fun () -> Bp32.decode_rle3 "\031" ~count:n));
+      check (Printf.sprintf "deltas64: count %d of 2 bytes" n) (refused_cheaply (fun () -> Bp32.decode_deltas64 "\000\000" ~count:n)))
+    [ 1 lsl 22; 1 lsl 40 ];
+  (* One Raw feature of 3 vertices; then the group's feature count, point count or
+     both set to large values. *)
+  let t =
+    {
+      Map_chunk_v3.head =
+        {
+          tier = 0;
+          origin_x = 0.;
+          origin_y = 0.;
+          box = { Map_chunk.min_x = 0.; min_y = 0.; max_x = 1.; max_y = 1. };
+          quantum = 1.;
+          groups =
+            [|
+              {
+                cls = 0; bucket = 0; layout = Raw; point_first = 0; point_count = 3; index_first = 0; index_count = 0;
+                feature_first = 0; feature_count = 1;
+              };
+            |];
+        };
+      part_lens = [| 3 |];
+      multi_parts = [||];
+      anchors = [| 1; 2 |];
+      deltas = [| 1; 1; 1; 1 |];
+      coded = { topology = ""; bits = "" };
+      feat_info = [| 1 |];
+      feat_id = [| 5L |];
+    }
+  in
+  let bytes = Map_chunk_v3.to_bytes t in
+  check "hostile counts: the chunk reads back" (Map_chunk_v3.read (source bytes) = t);
+  let groups = Option.get (Container.find (Container.read ~magic:"OSMCHUNK" ~version:3 (source bytes)) "groups") in
+  List.iter
+    (fun (fields, v) ->
+      let m = Bytes.copy bytes in
+      List.iter (fun i -> Bytes.set_int32_le m (groups.offset + (4 * i)) v) fields;
+      let name = Printf.sprintf "v3: group fields %s set to %ld" (String.concat "," (List.map string_of_int fields)) v in
+      check (name ^ ": read") (refused_cheaply (fun () -> Map_chunk_v3.read (source m)));
+      if List.mem 8 fields then
+        check (name ^ ": read_metadata")
+          (refused_cheaply (fun () ->
+               let s = source m in
+               Map_chunk_v3.read_metadata s (Map_chunk_v3.read_head s))))
+    [ ([ 8 ], 1_000_000l); ([ 8 ], 0x7fff_fff0l); ([ 4; 8 ], 0x7fff_fff0l); ([ 4 ], 0x7fff_fff0l) ]
+
 (* ---- Random v3 chunks ---- *)
 
 let gen_delta =
@@ -870,7 +935,8 @@ let real_maps maps =
 let () =
   fixed_bp32 ();
   fixed_rice ();
-  Printf.printf "ok   %d fixed BP32 and Rice32 cases\n%!" !count;
+  fixed_hostile_counts ();
+  Printf.printf "ok   %d fixed BP32, Rice32 and hostile-count cases\n%!" !count;
   let r = QCheck_base_runner.run_tests ~verbose:false (bp32_tests @ rice_tests @ v3_tests @ conversion_tests) in
   if r <> 0 then exit r;
   real_maps (List.tl (Array.to_list Sys.argv))
