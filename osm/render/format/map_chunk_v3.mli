@@ -87,6 +87,9 @@ val to_chunk : t -> Map_chunk.t
 (** The v2 representation: points as [f32] of [(float x) *. quantum] ([x] the 32-bit
     wrapped integer coordinate), breaks and closing vertices restored. *)
 
+val info_code : Map_chunk.osm_type -> piece:bool -> int
+(** A feature's 3-bit [feat_info] code. *)
+
 val v2_groups : head -> Map_chunk.group array
 val info_value : group -> int -> int32
 (** The v2 [feat_info] of a feature of the group from its 3-bit code. *)

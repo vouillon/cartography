@@ -2177,3 +2177,192 @@ each map).
 - **Chunk boxes and the manifest**: the manifest entry already uses the box of the
   quantised points; with snapping at build time, the tree's boxes come from the same.
 - **Label chunks** stay v1 (phase 4), and the content hashes BLAKE2b (§7, not started).
+
+## Map chunk v3, phase 2
+
+(Phase 2 of the user's document "Map Chunk Format v3" (§3.2, §9), December 8: the v3
+build, `osmq render-chunks --format-v3`, snaps each tier's geometry to the tier's grid
+before shattering and triangulation, and writes the v3 chunks directly. The v2 build is
+unchanged: its `.chunks`, `.map` and `.mapidx` are byte-identical to those of the code
+before phase 2 on Monaco, Liechtenstein and Luxembourg. No change to the format, the
+decoders or the web app.)
+
+### What the builder does
+
+- **Order** (`osm/render/tiers.ml`, `transformed ~grid`): the tier's simplification and
+  size tests as before, in 1e-7 degrees; then `Tiers.snap`: each vertex projected to the
+  frame (`Map_pack.x_of_lon`) and rounded to a multiple of the quantum (10, 10, 1,
+  0.1 m), cleaned; then shattering on cells in grid units; the tier tables then hold grid
+  integers (their boxes and Hilbert keys stay in 1e-7 degrees, for the chunk order).
+  `chunk_build.ml` triangulates the grid integers (earcut sees the points it will draw),
+  drops zero-area triangles, and encodes v3 (`encode_v3`) without the f32 detour of
+  `Map_chunk_v3.of_chunk` (kept, for `map-sizes`). Snapping after simplification: the
+  tolerances of tiers 0 to 2 (611, 38, 4.8 m) are larger than the quanta, and the size
+  tests stay those of v2.
+- **Cells**: aligned on the grid point nearest the Mercator origin, `round(grid_m / q)`
+  wide and `round(grid_m · units_per_metre / q)` high: v2's cell size at the frame's
+  latitude, not v2's cells. v2 cuts in 1e-7 degrees, rows of a fixed height in latitude;
+  on the grid the rows are of a fixed height in Mercator metres, so the vertical cuts
+  fall within a quantum of v2's and the horizontal ones elsewhere (Liechtenstein tier 1:
+  9 features shattered instead of 33). Aligned on
+  the frame origin instead, every tier was cut through the map's centre (tier 0: 15 of
+  Luxembourg's features shattered, none in v2); square cells made 18% more pieces at
+  tier 3 and 0.7% more bytes. `Clip` rounds each cut point to an integer, so both cells
+  of a cut have it, on the grid. Chunks are Hilbert runs of rows and are never clipped:
+  there is no clip point on a chunk border, and the chunk boxes (tree and manifest) are
+  the bounds of the chunk's grid points.
+- **Cleanup** (`Tiers.clean_ring`, `clean_line`): repeated vertices and spike tips (a
+  vertex whose two neighbours are equal) removed, again until none is left, across the
+  ring's closing too; a ring of fewer than 3 vertices or of zero area dropped (an outer
+  ring with its holes), a line part of fewer than 2 vertices dropped, a feature with
+  nothing left dropped. All counted per tier and class (`osmq render-chunks` prints them,
+  `grid:` lines).
+- **Self-intersections and pinches**: every snapped fill ring is tested
+  (`Predicates.ring_self_intersects`, touching included); when it fails, the source
+  ring too, to tell those snapping made from those already there. Not repaired. The
+  fallback is earcut's own (it splits a ring that touches or crosses itself and cures
+  local self-intersections), then zero-area triangles are dropped. The oracle, in both
+  formats (`fills:` lines): a feature is "not covered exactly" when a triangle is
+  clockwise or the triangles' area differs from |outer| − Σ|holes|.
+- **Layout** (`Chunk_build.v3_layout`): every part a ring and the class stroked,
+  `Closed`; every part a ring and not stroked, `Raw`, one part per polygon; otherwise
+  `Open`, a ring there storing its closing vertex. Fill-only holes as parts of their
+  own (`raw_ring_parts`): Luxembourg 27.935 MB against 27.921 (part_lens +9 kB,
+  multi_parts +10 kB, the points a little less), Liechtenstein +2 kB. Not adopted.
+
+### Dropped, repaired, not covered
+
+Luxembourg, per tier (v2's figures from the same oracle in brackets):
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: | --: |
+| rings / line parts snapped | 1 / 153 | 28,891 / 4,096 | 131,219 / 68,332 | 382,129 / 121,992 |
+| vertices removed | 0 | 128 | 0 | 112 |
+| rings, holes, line parts, features dropped | 0 | 3 holes (wood, grass, residential) | 0 | 0 |
+| fill rings made self-intersecting by snapping | 0 | 332 | 229 | 33 |
+| … already so in the source | 0 | 1,024 | 582 | 3 |
+| zero-area triangles dropped | 0 | 4 [2] | 0 [0] | 0 [0] |
+| features not covered exactly | 0 | 968 [939] | 752 [722] | 11 [2] |
+| relative area error, all fills | 0 | 4.80e-3 [5.49e-3] | 2.63e-4 [2.70e-4] | 3.66e-7 [2.16e-7] |
+
+By class, tier 1: made self-intersecting wood 176, grass 95, residential 38, farmland 14,
+industrial 5, park 3, water 1; tier 2: wood 131, grass 85, the rest 14; tier 3:
+wood 14, grass 9, building 7, parking, farmland, residential 1 each. Tier 3's 11 not
+covered: building 3, wood 3, grass 4, farmland 1. Liechtenstein: tier 1, 32 made
+self-intersecting (52 already), 63 not covered [61]; tier 2, 3 (5), 16 [14]; tier 3,
+2 (a building, a wood), 1 [0]; 2 and 6 vertices removed at tiers 1 and 3, nothing
+dropped. Monaco: the sea's ring at tier 0 becomes self-intersecting at 10 m and is not
+covered exactly (relative error 1.1e-3) [covered]; nothing else.
+
+### Sizes and counts
+
+Geometry chunks as stored (`osmq map-sizes`, MB = 10^6 bytes), phase 1 (the v2 chunks
+converted) against phase 2:
+
+| Map | tier 0 | tier 1 | tier 2 | tier 3 | geometry | data file, bytes |
+| :-- | --: | --: | --: | --: | --: | --: |
+| Monaco, phase 1 | 0.001 | 0.003 | 0.019 | 0.143 | 0.167 | 204,988 |
+| Monaco, phase 2 | 0.001 | 0.003 | 0.019 | 0.143 | 0.166 | 204,988 |
+| Liechtenstein, phase 1 | 0.001 | 0.057 | 0.398 | 1.402 | 1.857 | 2,047,718 |
+| Liechtenstein, phase 2 | 0.001 | 0.056 | 0.398 | 1.402 | 1.857 | 2,047,142 |
+| Luxembourg, phase 1 | 0.004 | 0.909 | 6.934 | 20.070 | 27.917 | 31,008,392 |
+| Luxembourg, phase 2 | 0.004 | 0.913 | 6.932 | 20.073 | 27.921 | 31,014,152 |
+
+Features, GPU points (manifest) and triangles, phase 1 (= v2) → phase 2:
+
+| | features | points | triangles | shattered |
+| :-- | --: | --: | --: | --: |
+| Luxembourg tier 1 | 30,550 → 30,559 | 362,592 → 362,449 | 285,235 → 284,724 | 342 → 362 |
+| Luxembourg tier 2 | 204,169 → 204,475 | 2,466,698 → 2,467,940 | 1,586,394 → 1,586,195 | 8,650 → 8,929 |
+| Luxembourg tier 3 | 542,849 → 542,965 | 6,491,664 → 6,491,670 | 3,433,136 → 3,433,065 | 36,755 → 36,924 |
+| Liechtenstein tier 1 | 1,091 → 1,066 | 23,050 → 22,893 | 21,130 → 21,065 | 33 → 9 |
+| Liechtenstein tier 2 | 11,498 → 11,503 | 145,459 → 145,478 | 93,536 → 93,549 | 365 → 369 |
+| Liechtenstein tier 3 | 37,368 → 37,346 | 484,343 → 484,234 | 236,677 → 236,648 | 1,804 → 1,796 |
+| Monaco tier 3 | 5,031 → 5,026 | 49,832 → 49,796 | 18,582 → 18,551 | 162 → 168 |
+
+Tier 0 is unchanged but for one triangle of Monaco's sea (55 → 54). The pieces differ
+because the horizontal cuts moved (above).
+
+**Build time**, Luxembourg, three runs alternating the code before and after (the
+machine had other load; `osmq render-chunks`, total wall): v2 7.0, 7.7, 8.0 s before,
+7.4, 8.0, 8.1 after; v3 9.4, 9.7, 10.2 s (phase 1), 10.4, 10.6, 11.0 (phase 2). Per tier
+(third run), tier tables 0.33, 1.04, 0.97 s → 0.44, 1.59, 2.21; chunks 0.23, 1.64,
+4.29 → 0.21, 1.27, 3.49. Tier 3's rows were passed through whole (no simplification,
+the source box kept); now every row is projected and snapped, and its fill rings tested
+for self-intersection (about 0.3 s of tier 3). The direct encoder saves the conversion.
+v2 is 0.1 to 0.4 s slower: the coverage oracle runs in both formats. Peak memory
+unchanged (about 370 MB).
+
+### In the browser
+
+Chrome, SwiftShader, 800×600, wasm decoder, each view on a fresh page: v2, phase 1, phase
+2, and phase 2 with `decoder=ocaml` (0 differing pixels from the wasm decoder in every
+view). One-pixel gaps (a background pixel between two non-background ones, horizontally
+or vertically: the cracks, but also every real gap between neighbouring features):
+
+| View | v2 | phase 1 | phase 2 |
+| :-- | --: | --: | --: |
+| Luxembourg z6.9 (tier 0) | 78 | 77 | 77 |
+| Luxembourg z9.3 | 5,567 | 5,564 | 5,563 |
+| Luxembourg z10 (tier 1) | 7,624 | 7,641 | 7,650 |
+| Luxembourg z10.9 (tier 1) | 12,680 | 12,667 | 12,670 |
+| Moselle z10.9 | 5,319 | 5,361 | 5,373 |
+| Sûre z10.9 | 12,591 | 12,571 | 12,588 |
+| Luxembourg z11.8 | 698 | 696 | 699 |
+| Luxembourg z13 | 689 | 678 | 678 |
+| Luxembourg z13.9 | 739 | 734 | 734 |
+| Luxembourg z16.5 | 57 | 58 | 58 |
+| Luxembourg z18.5, z20.5 | 0 | 0 | 0 |
+| Monaco z10.9 | 23 | 22 | 22 |
+| Monaco z13.9 | 509 | 512 | 512 |
+| Monaco z14.3 | 605 | 599 | 599 |
+| Monaco z16.2 | 1,814 | 1,811 | 1,813 |
+| Monaco z18.2 | 0 | 0 | 0 |
+
+Within 2% of v2 everywhere but Monaco z10.9 (23 → 22); at tier 1, 7 to 9% of the gaps move (new in phase 2 and
+gone from v2 in about equal numbers): the 10 m grid. Pixels changing colour inside a
+region uniform in v2: 0 to 32 per view; at z18.5 and in Monaco's street view (5 and 10
+pixels) they are one-way arrows, which phase 1 draws as v2 does: probably the line
+pieces, cut on the moved cells, place them differently (not verified).
+At tier 1, phase 2 has a little more background than phase 1 (Sûre: 63 pixels
+background only in phase 2, 18 only in phase 1; Moselle 48 and 22; z10, 37 and 9).
+Looked at enlarged: no difference visible in the Moselle, the Sûre, the coastline of
+Monaco at tiers 1 and 2, Luxembourg at tier 0, or Monaco at tier 0 (z6.9, where the sea's
+ring is the one tier-0 fill not covered exactly: 0 pixels beyond the AA tolerance
+between v2, phase 1 and phase 2); the largest cluster (10 pixels, Sûre view) is a wood at the border,
+across the Sûre, with a few one-pixel holes in phase 2 that neither v2 nor phase 1
+has: probably a wood ring that snapping to 10 m made self-intersecting, covered
+imperfectly by earcut (the feature was not identified). Phase 1 draws that wood without holes, with the same 10 m vertices but v2's
+triangulation: the holes come from triangulating the snapped ring, and phase 1 shows
+what a fallback to the source triangulation would draw. At z20.5 (0.11 m a pixel),
+phase 1 and phase 2 differ in 3,288 pixels, along a few long edges shifted by under a
+pixel; probably cut points rounded on the moved cells (not verified).
+
+### Tests
+
+`dune build` and `dune test` (dev profile) pass. New `test/render/test_grid.ml`:
+`clean_ring` cases, and 3,000 random polygons and walks (QCheck, quanta 0.1, 1 and
+10 m) snapped as the tiers do: every part a subsequence of its source part's grid
+points, none degenerate; where the snapped polygon is valid, earcut's triangles
+counter-clockwise, none of zero area, of the polygon's area exactly; shattered on small
+cells, the pieces' rings without repeated points and their area the polygon's within
+the cuts' rounding. `test_chunks` with format 3 (Monaco, Liechtenstein; Luxembourg with
+`OSM_NG_TEST_DB`, 8.9 M points): every point and origin on the grid, boxes the grid
+bounds, no zero-area triangle, the triangles those of a triangulation recomputed, and
+the points shared by two features in v2 still shared in v3 (Liechtenstein tier 3:
+33,122 of 33,122; Luxembourg tier 1: 53,587 of 53,592, tiers 2 and 3 all), a second build
+byte-identical. Rust (`tests/v3.rs`): the phase-2 chunks of the three maps decoded bit
+for bit as by OCaml (701 chunks, 9.32 M points, 15.9 M indices on Luxembourg); the wasm
+build likewise. `web/test/smoke.sh` passes (it loads web/data/, format 2).
+
+### Not verified, open
+
+- Île-de-France, France and Paris not built (by instruction); no phone.
+- Self-intersections made by snapping are counted, not repaired: 332 rings at tier 1 of
+  Luxembourg; one visible case found (the wood above, a few one-pixel holes); not
+  covered exactly at tier 3, 11 features against v2's 2, 3 of them buildings. A fallback
+  (triangulating the source ring and snapping the triangles, as phase 1 does, or
+  simplifying the ring again on the grid) is not done.
+- The cells keep v2's shape (not square, as §3.2 would have them in grid units).
+- The self-intersection diagnostic and the coverage oracle cost build time (and the
+  oracle runs in v2 too); they could be made optional.

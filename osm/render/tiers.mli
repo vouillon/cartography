@@ -44,7 +44,20 @@
     way; bridges are left whole ({!Line_merge.runs}). The coarse tiers keep the whole
     chains. A run larger than [grid_px] is then shattered like any line.
 
-    {b Layering}: see {!Layering}; the bucket is a column. *)
+    {b Layering}: see {!Layering}; the bucket is a column.
+
+    {b The grid of format v3} (with [~grid], [osmq render-chunks --format-v3]): after
+    simplification and the size tests (unchanged, on the source coordinates), every
+    vertex is projected to the map's frame ({!Map_format.Map_pack.x_of_lon}) and rounded
+    to the nearest multiple of the tier's quantum ([round (x / q)], an integer: the same
+    grid in every chunk), then cleaned ({!snap}); the shapes are then shattered on cells
+    of [round (grid_m / q)] grid units wide and [round (grid_m / cos lat / q)] tall ([lat]
+    the frame's origin's: as tall as the cells in 1e-7 degree there), aligned on the grid
+    point nearest to the Mercator origin (their sides on the grid), whose cut points are grid points too ({!Spatial_geom.Clip} rounds them to
+    integers) shared by both cells, and the chunk builder triangulates the grid points
+    themselves: what is triangulated, stored and drawn are the same points. The tier
+    table's [lons] and [lats] then hold the grid coordinates (its box and Hilbert key stay
+    in 1e-7 degree). *)
 
 open Engine
 
@@ -129,6 +142,58 @@ val sources : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t list
 val classified : ?lines:Table.t -> ?tier:tier -> Build.tables -> Q.t
 (** The union of {!sources}. *)
 
+type shape = bool * int array * int array * int array * int array
+(** [closed], [lons], [lats], [parts], [polygons], as the columns of {!Feature}. *)
+
+(** {1 The grid of format v3} *)
+
+type grid = { frame : Map_format.Map_pack.frame; quantum : float  (** Metres. *) }
+
+val grid_x : grid -> int -> int
+(** [grid_x g lon]: the grid coordinate of a longitude (1e-7 degree):
+    [round (Map_pack.x_of_lon frame lon /. quantum)]. *)
+
+val grid_y : grid -> int -> int
+
+val lon_of_grid : grid -> int -> int
+(** Back to 1e-7 degree (rounded): for boxes and Hilbert keys. *)
+
+val lat_of_grid : grid -> int -> int
+
+type snap_stats = {
+  rings : int array;  (** Per class: rings snapped (of fills and of outlines). *)
+  rings_dropped : int array;  (** Outer rings (and outlines) collapsed: their polygon dropped with its holes. *)
+  holes_dropped : int array;  (** Holes collapsed (dropped alone). *)
+  line_parts : int array;
+  line_parts_dropped : int array;  (** Line parts left with fewer than 2 points. *)
+  features_dropped : int array;  (** Features (or pieces) with nothing left. *)
+  vertices_removed : int array;  (** Repeated vertices and spike tips removed. *)
+  self_intersecting : int array;
+      (** Rings of fill left that cross or touch themselves on the grid and did not before
+          snapping (kept: the triangulation copes, see {!Chunk_build}). *)
+  self_intersecting_before : int array;  (** The same, already so before snapping. *)
+  undecided : int array;  (** The self-intersection test ran out of its work budget. *)
+}
+
+val new_snap_stats : unit -> snap_stats
+
+val clean_ring : int array -> int array -> int array
+(** [clean_ring xs ys]: the vertices of a ring kept (indices, increasing): a vertex equal
+    to the previous one is dropped, and so is the tip of a spike (a vertex whose two
+    neighbours are equal), again until there is none, across the ring's closing too; of
+    a run of equal vertices, the first is kept. *)
+
+val ring_area2 : int array -> int array -> int -> int -> int
+(** [ring_area2 xs ys a n]: twice the signed area of the ring of vertices [a .. a + n -
+    1], exactly. *)
+
+val snap : grid -> snap_stats -> cls:int -> shape -> shape option
+(** A shape on the grid ([grid_x], [grid_y]), cleaned: in each ring {!clean_ring}, in each
+    line the repeated vertices removed; a ring left with fewer than 3 vertices or zero
+    area is dropped (an outer ring with its holes: polygons stay outer ring first), a line
+    part left with fewer than 2 vertices too; [None] if nothing is left. Counted in the
+    stats under the class. *)
+
 type stats = {
   input : int;  (** Features of the tier's classes. *)
   dropped : int;  (** Removed by simplification or as too small. *)
@@ -137,25 +202,25 @@ type stats = {
   vertices_in : int;
   vertices_out : int;
   class_vertices : int array;  (** Vertices kept, per class. *)
+  snap : snap_stats;  (** With a grid; zeros without. *)
 }
 
-val build : ?lines:Table.t -> Db.t -> Build.tables -> index:int -> tier -> Table.t * stats
+val build : ?lines:Table.t -> ?grid:grid -> Db.t -> Build.tables -> index:int -> tier -> Table.t * stats
 (** Builds the table [render/tier<index>] of a database, sorted by [hilbert], [osm_type],
     [osm_id], [piece] (a total order: the table does not depend on the engine's memory
-    budget or domains), and returns it. [~lines]: as for {!sources}. *)
+    budget or domains), and returns it. [~lines]: as for {!sources}. [~grid]: the
+    vertices snapped to the grid (format v3, see above). *)
 
-type shape = bool * int array * int array * int array * int array
-(** [closed], [lons], [lats], [parts], [polygons], as the columns of {!Feature}. *)
-
-val transform : tier -> cls:int -> shape -> shape list * bool
+val transform : ?grid:grid * snap_stats -> tier -> cls:int -> shape -> shape list * bool
 (** [transform tier ~cls shape]: the row function of {!build}, for tests: the shapes
     one feature becomes (none if dropped; one, unchanged, for the last tier when not
-    shattered), and whether it was shattered. *)
+    shattered), and whether it was shattered. With [~grid], snapped to it ({!snap}, the
+    shapes in grid coordinates) and shattered on the grid. *)
 
-val clip_lines : cell:int -> Spatial_geom.Geom.Coords.t list -> Spatial_geom.Geom.Multi_line.t list
+val clip_lines : cell:int -> ?cell_y:int -> Spatial_geom.Geom.Coords.t list -> Spatial_geom.Geom.Multi_line.t list
 (** [clip_lines ~cell lines]: the pieces of the polylines in each cell of the grid of
     [cell] units within their bounding box, one multi-line per cell that has pieces, by
     rows of cells from the bottom, each from the left: the same as
     {!Spatial_geom.Clip.line} on every line, cell after cell, but in time proportional
     to the cells that each segment's bounding box covers, not to cells × vertices (how
-    lines and outlines are shattered). *)
+    lines and outlines are shattered). [cell_y] (default [cell]): the cells' height. *)

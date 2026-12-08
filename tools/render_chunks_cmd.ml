@@ -123,7 +123,32 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           in
           Printf.printf "      vertices by class: %s\n"
             (String.concat ", "
-               (List.map (fun (v, c) -> Printf.sprintf "%s %d" (Osm_render.Style.name c) v) top)))
+               (List.map (fun (v, c) -> Printf.sprintf "%s %d" (Osm_render.Style.name c) v) top));
+          (* Counts per class: the total, then the classes where it is not zero. *)
+          let by_class a =
+            let total = Array.fold_left ( + ) 0 a in
+            let cs =
+              List.filter_map
+                (fun c -> if a.(c) > 0 then Some (Printf.sprintf "%s %d" (Osm_render.Style.name c) a.(c)) else None)
+                (List.init (Array.length a) Fun.id)
+            in
+            if cs = [] then string_of_int total else Printf.sprintf "%d (%s)" total (String.concat ", " cs)
+          in
+          if format_v3 then begin
+            let g = s.tier.snap in
+            let total a = Array.fold_left ( + ) 0 a in
+            Printf.printf "      grid: %d rings, %d line parts snapped; %d vertices removed (repeated, spikes)\n" (total g.rings)
+              (total g.line_parts) (total g.vertices_removed);
+            Printf.printf "      grid: rings dropped %s; holes dropped %s; line parts dropped %s; features dropped %s\n"
+              (by_class g.rings_dropped) (by_class g.holes_dropped) (by_class g.line_parts_dropped) (by_class g.features_dropped);
+            Printf.printf "      grid: fill rings self-intersecting after snapping %s, already before %s, undecided %s\n"
+              (by_class g.self_intersecting) (by_class g.self_intersecting_before) (by_class g.undecided)
+          end;
+          let f = s.fills in
+          let a2 = Array.fold_left ( + ) 0 f.area2 and e2 = Array.fold_left ( + ) 0 f.area2_error in
+          Printf.printf "      fills: %d triangulated; zero-area triangles %s; not covered exactly %s (area error %.2e of %.2e)\n"
+            (Array.fold_left ( + ) 0 f.filled) (by_class f.zero_area) (by_class f.uncovered)
+            (float e2 /. float (max 1 a2)) (float a2))
         stats.tiers;
       Option.iter
         (fun (s : Osm_render.Labels.stats) ->

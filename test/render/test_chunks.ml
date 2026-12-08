@@ -4,7 +4,11 @@
    conserves length and area), chunks (every feature of a tier in exactly one chunk,
    boxes containing the geometry, triangles conserving area), tree search equal to brute
    force on the real manifests, the lines joined end to end and the runs they are cut
-   into in the last tier, and byte-identical rebuilds (hash stability).
+   into in the last tier, and byte-identical rebuilds (hash stability). The same chunk
+   checks on a format-v3 map (built on the tiers' grids, phase 2: chunks decoded to
+   format 2 by Map_chunk_v3.to_chunk), with its own: origins and points on the grid,
+   no triangle of zero area, and the points shared by two features of a tier before
+   snapping shared after.
 
    OSM_NG_TEST_DB=DIR runs the extract checks on an existing assembled database too
    (e.g. Luxembourg), writing its tier tables there. *)
@@ -843,10 +847,12 @@ let check_labels name (m : Map_manifest.t) src =
       end)
     per_tier
 
-let check_map name db ~dir =
+let check_map ?(v3 = false) name db ~tables ~dir =
   let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
+  let name = if v3 then name ^ " (format v3)" else name in
   let c0 = Sys.time () in
-  let m, stats = Chunk_build.build db (Build.tables_of_db db) ~manifest ~data in
+  let options = { Chunk_build.default_options with format_v3 = v3 } in
+  let m, stats = Chunk_build.build ~options db tables ~manifest ~data in
   Printf.printf "     built in %.1f s CPU: %d chunks, %.2f MB\n" (Sys.time () -. c0) (Array.length m.chunks) (m.data_length /. 1048576.);
   let file = read_file data in
   let src = Container.source_of_string file in
@@ -857,11 +863,55 @@ let check_map name db ~dir =
    with Container.Format_error e -> check (name ^ ": tree nodes bound their children") false e);
   (* The geometry chunks (the label chunks follow them: check_labels). *)
   let n_geo = m.label_tiers.(0).label_first in
-  let chunks =
-    Array.map
-      (fun (c : Map_manifest.chunk) -> Map_chunk.read (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length))
-      (Array.sub m.chunks 0 n_geo)
+  let read (c : Map_manifest.chunk) =
+    let s = Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length in
+    if v3 then Map_chunk_v3.to_chunk (Map_chunk_v3.read s) else Map_chunk.read s
   in
+  let chunks = Array.map read (Array.sub m.chunks 0 n_geo) in
+  (* Format v3: points and origins on the grid of the tier's quantum, the box the
+     bounds of the points, the manifest's counts the chunk's, and no triangle of zero
+     area (on the grid integers). *)
+  if v3 then begin
+    let off_grid = ref 0 and boxes = ref 0 and counts = ref 0 and zero = ref 0 and n_points = ref 0 in
+    Array.iteri
+      (fun i (c : Map_chunk.t) ->
+        let q = Chunk_build.v3_quantum c.tier in
+        let on_grid v = Float.abs (v -. Float.round v) < 1e-6 in
+        if not (on_grid (c.origin_x /. q) && on_grid (c.origin_y /. q)) then incr off_grid;
+        let gx = Array.make (Map_chunk.points c) 0 and gy = Array.make (Map_chunk.points c) 0 in
+        let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+        for p = 0 to Map_chunk.points c - 1 do
+          let x = c.points.{2 * p} and y = c.points.{(2 * p) + 1} in
+          if not (Map_pack.is_break x) then begin
+            incr n_points;
+            (* The f32 point is (integer * q) rounded to f32 (2^-24 relative): within that of
+               a multiple of q (a point off the grid would be up to half a quantum off). *)
+            let near v = Float.abs ((v /. q) -. Float.round (v /. q)) <= (Float.abs v *. 1.2e-7 /. q) +. 1e-9 in
+            if not (near x && near y) then incr off_grid;
+            gx.(p) <- Float.to_int (Float.round ((c.origin_x +. x) /. q));
+            gy.(p) <- Float.to_int (Float.round ((c.origin_y +. y) /. q));
+            x0 := min !x0 gx.(p);
+            x1 := max !x1 gx.(p);
+            y0 := min !y0 gy.(p);
+            y1 := max !y1 gy.(p)
+          end
+        done;
+        let b = c.box in
+        if b.min_x <> float !x0 *. q || b.min_y <> float !y0 *. q || b.max_x <> float !x1 *. q || b.max_y <> float !y1 *. q then incr boxes;
+        let e = m.chunks.(i) in
+        if e.points <> Map_chunk.points c || e.features <> Bigarray.Array1.dim c.feat_point then incr counts;
+        let ind = Tri_codec.decode c in
+        for t = 0 to (Map_chunk.triangle_count c) - 1 do
+          let v j = Map_chunk.index_get ind ((3 * t) + j) in
+          let ax = gx.(v 0) and ay = gy.(v 0) in
+          if ((gx.(v 1) - ax) * (gy.(v 2) - ay)) - ((gx.(v 2) - ax) * (gy.(v 1) - ay)) = 0 then incr zero
+        done)
+      chunks;
+    check (Printf.sprintf "%s: origins and points on the grid (%d points)" name !n_points) (!off_grid = 0) (string_of_int !off_grid);
+    check (name ^ ": chunk boxes are the bounds of the grid points; manifest counts") (!boxes = 0 && !counts = 0)
+      (Printf.sprintf "%d boxes, %d counts" !boxes !counts);
+    check (name ^ ": no triangle of zero area") (!zero = 0) (string_of_int !zero)
+  end;
   check (name ^ ": hashes are BLAKE2b-128 of the chunks (geometry and labels)")
     (Array.for_all (fun (c : Map_manifest.chunk) -> Digest.BLAKE128.substring file (int_of_float c.offset) c.length = c.hash) m.chunks)
     "";
@@ -875,7 +925,9 @@ let check_map name db ~dir =
         let x = c.points.{2 * q} and y = c.points.{(2 * q) + 1} in
         if not (Map_pack.is_break x) then
           let x = x +. c.origin_x and y = y +. c.origin_y in
-          if x < b.min_x || x > b.max_x || y < b.min_y || y > b.max_y then incr outside
+          (* Format v3's box is exact on the grid, the f32 points of to_chunk are not. *)
+          let e = if v3 then 1e-3 else 0. in
+          if x < b.min_x -. e || x > b.max_x +. e || y < b.min_y -. e || y > b.max_y +. e then incr outside
       done)
     chunks;
   check (name ^ ": chunk boxes contain their points") (!outside = 0) (string_of_int !outside);
@@ -911,6 +963,20 @@ let check_map name db ~dir =
         done;
         if closed && Style.has_fill cls then begin
           let t = Array.of_list (Build.triangles lons lats parts polygons) in
+          (* Format v3 drops the triangles of zero area (on the grid integers). *)
+          let t =
+            if not v3 then t
+            else begin
+              let xs = Array.of_list lons and ys = Array.of_list lats in
+              let keep = ref [] in
+              for j = (Array.length t / 3) - 1 downto 0 do
+                let a = t.(3 * j) and b = t.((3 * j) + 1) and d = t.((3 * j) + 2) in
+                if ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) <> 0 then
+                  keep := a :: b :: d :: !keep
+              done;
+              Array.of_list !keep
+            end
+          in
           let l = Option.value ~default:[] (Hashtbl.find_opt expected (cls, bucket)) in
           let l = ref l in
           for j = 0 to (Array.length t / 3) - 1 do
@@ -1281,11 +1347,58 @@ let lines_digest db =
   |> Q.iter_rows (fun r -> List.iter (fun v -> Buffer.add_string b (Value.to_string v); Buffer.add_char b ' ') (Row.values r));
   Digest.BLAKE128.string (Buffer.contents b)
 
+(* Points shared by two features of a tier (whole, not shattered) in format 2's tier table
+   (lon, lat), and the same features in format v3's (on the grid): the shared point's grid
+   point is a vertex of both, unless the cleanup removed it from one (a spike tip, a
+   ring collapsed). *)
+let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
+  Array.iteri
+    (fun k _ ->
+      let g = { Tiers.frame = m.frame; quantum = Chunk_build.v3_quantum k } in
+      let path = Printf.sprintf "render/tier%d" k in
+      let owners = Hashtbl.create 65536 in
+      let open Tiers.Feature in
+      Q.scan (Db.table v2 path ~def) |> Q.filter E.(piece = int 0)
+      |> Q.iter_rows (fun r ->
+          let f = (Row.get r osm_type, Row.get r osm_id) in
+          List.iter2
+            (fun x y ->
+              match Hashtbl.find_opt owners (x, y) with
+              | None -> Hashtbl.replace owners (x, y) [ f ]
+              | Some l -> if not (List.mem f l) then Hashtbl.replace owners (x, y) (f :: l))
+            (Row.get r lons) (Row.get r lats));
+      let points = Hashtbl.create 65536 in
+      Q.scan (Db.table v3 path ~def) |> Q.filter E.(piece = int 0)
+      |> Q.iter_rows (fun r ->
+          let f = (Row.get r osm_type, Row.get r osm_id) in
+          List.iter2 (fun x y -> Hashtbl.replace points (f, x, y) ()) (Row.get r lons) (Row.get r lats);
+          Hashtbl.replace points (f, min_int, min_int) ());
+      let shared = ref 0 and kept = ref 0 in
+      Hashtbl.iter
+        (fun (x, y) fs ->
+          if List.length fs >= 2 && List.for_all (fun f -> Hashtbl.mem points (f, min_int, min_int)) fs then begin
+            incr shared;
+            let gx = Tiers.grid_x g x and gy = Tiers.grid_y g y in
+            if List.for_all (fun f -> Hashtbl.mem points (f, gx, gy)) fs then incr kept
+          end)
+        owners;
+      check
+        (Printf.sprintf "%s: tier %d: %d points shared by features before snapping, %d still shared after" name k !shared !kept)
+        (!shared - !kept <= max 2 (!shared / 1000)) "")
+    m.tiers
+
 let test_db name db ~work =
   check_transform name (Build.tables_of_db db);
   let dir = Filename.concat work "out" in
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
-  let _, _, data, manifest = check_map name db ~dir in
+  let dir3 = Filename.concat work "out-v3" in
+  if not (Sys.file_exists dir3) then Sys.mkdir dir3 0o755;
+  (* Format v3 writes its tier tables to a database of its own: the checks below read
+     format 2's. *)
+  let db3 = Db.create (Filename.concat work "v3db") in
+  let m3, _, data3, manifest3 = check_map ~v3:true name db3 ~tables:(Build.tables_of_db db) ~dir:dir3 in
+  let _, _, data, manifest = check_map name db ~tables:(Build.tables_of_db db) ~dir in
+  check_shared name ~v2:db ~v3:db3 m3;
   check_lines name db (Build.tables_of_db db);
   check_runs name db (Build.tables_of_db db) ~work;
   if Sys.getenv_opt "OSM_NG_TEST_REBUILD" <> Some "0" then begin
@@ -1298,6 +1411,12 @@ let test_db name db ~work =
     Config.set_parallel_chunk_rows 1024;
     Config.set_memory_budget (Some (16 * 1024 * 1024));
     let _ = Chunk_build.build db (Build.tables_of_db db) ~manifest:(Filename.concat dir2 (name ^ ".map")) ~data:(Filename.concat dir2 (name ^ ".chunks")) in
+    let dir3' = Filename.concat work "again-v3" in
+    if not (Sys.file_exists dir3') then Sys.mkdir dir3' 0o755;
+    let _ =
+      Chunk_build.build ~options:{ Chunk_build.default_options with format_v3 = true } (Db.create (Filename.concat work "v3db-again"))
+        (Build.tables_of_db db) ~manifest:(Filename.concat dir3' (name ^ ".map")) ~data:(Filename.concat dir3' (name ^ ".chunks"))
+    in
     Config.set_domains 1;
     Config.set_parallel_chunk_rows 65536;
     Config.set_memory_budget None;
@@ -1306,7 +1425,10 @@ let test_db name db ~work =
       && (let idx d = let f = Filename.concat d (name ^ ".mapidx") in if Sys.file_exists f then Some (read_file f) else None in
           idx dir2 = idx dir))
       "files differ";
-    check (name ^ ": render/lines identical on 2 domains, 16 MB budget") (lines_digest db = lines) ""
+    check (name ^ ": render/lines identical on 2 domains, 16 MB budget") (lines_digest db = lines) "";
+    check (name ^ ": format v3 rebuild byte-identical (2 domains, 16 MB budget)")
+      (read_file (Filename.concat dir3' (name ^ ".chunks")) = data3 && read_file (Filename.concat dir3' (name ^ ".map")) = manifest3)
+      "files differ"
   end
 
 let test_extract pbf =

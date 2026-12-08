@@ -87,9 +87,11 @@ measures other codings of format 3's points and its container overhead (measurem
 formats: `bench/m10-france.md`, "Map chunk v3, phase 1").
 
 **Chunk format 3** (experimental, `osmq render-chunks ... --format-v3`; the user's
-document "Map Chunk Format v3", phase 1): the geometry chunks are `OSMCHUNK` version 3
-(`osm/render/format/map_chunk_v3.mli`): points quantised on a grid of the tier's quantum
-(10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers), one
+document "Map Chunk Format v3", phases 1 and 2): the geometry chunks are `OSMCHUNK` version 3
+(`osm/render/format/map_chunk_v3.mli`): points on a grid of the tier's quantum
+(10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers;
+since 2026-12-08 the builder snaps to it before shattering and triangulating, `tiers.mli`,
+"The grid of format v3"), one
 anchor per feature and zigzag deltas, in split-stream Rice (`rice32.mli`: per block of
 32 values a parameter k, the k-bit remainders packed as BP32 packs a block, the
 quotients in unary in a stream of their own, the rare quotients of 16 or more in a

@@ -28,6 +28,17 @@
     there is its points' box grown by the reach of its texts, {!Labels.reach}), and the
     label classes ({!Label_style}).
 
+    {b Format v3} ([format_v3]): the tiers are built on the grid of each tier's quantum
+    (10, 10, 1 and 0.1 m; {!Tiers.build} [~grid]): the triangulation runs on the grid
+    points, triangles of zero area are dropped ({!fill_stats}), and each chunk is encoded
+    in format v3 directly ({!Map_format.Map_chunk_v3}) from the grid integers, its origin
+    the middle of their bounds and its box theirs. The layout of each group comes from
+    the classes and the features' [closed] flags: a class with a stroke whose features in
+    the chunk are all rings, [Closed]; a fill alone, [Raw] (one part per feature, its
+    rings one run); else [Open], an outline's ring then storing its closing vertex. The
+    GPU points unpacked are those of format 2's layout ({!point_layout}), so chunks are
+    cut at the same estimated sizes.
+
     The output depends only on the database's tables and the options: the same input
     gives byte-identical files. *)
 
@@ -46,6 +57,19 @@ type options = {
 }
 
 val default_options : options
+
+type fill_stats = {
+  filled : int array;  (** Per class: features with a fill, triangulated. *)
+  zero_area : int array;
+      (** Triangles of zero area (exactly, on the coordinates triangulated): dropped in
+          format v3, kept in format 2. *)
+  uncovered : int array;
+      (** Features whose triangles do not cover their polygons exactly: a triangle wound
+          clockwise, or the triangles' area other than the polygons' (outer rings minus
+          holes); earcut covers a simple polygon with its holes inside exactly. *)
+  area2 : int array;  (** Twice the polygons' area, in the units triangulated (format 2: 1e-7 degree; v3: grid units). *)
+  area2_error : int array;  (** Twice the sum over features of |triangles' area - polygons' area|. *)
+}
 
 type tier_stats = {
   tier : Tiers.stats;
@@ -68,6 +92,8 @@ type tier_stats = {
   triangulation_seconds : float;
       (** Wall-clock time of the triangulation calls, summed over the domains running
           them. *)
+  fills : fill_stats;
+  (** With format v3, the tier table's snapping counts are in [tier.snap]. *)
 }
 
 type label_stats = {
@@ -98,6 +124,9 @@ val build : ?options:options -> Db.t -> Build.tables -> manifest:string -> data:
     [join_lines], [render/lines] and [render/line_chains], and their [_undirected]
     versions; with [labels], the tables of
     {!Labels}) to the database. *)
+
+val v3_quantum : int -> float
+(** The quantum of a tier in format v3, Mercator metres: 10, 10, 1, then 0.1. *)
 
 val point_layout : cls:int -> closed:bool -> int array -> int
 (** [point_layout ~cls ~closed parts]: the number of points a feature takes in a chunk:

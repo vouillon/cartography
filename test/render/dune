@@ -56,6 +56,13 @@
    %{project_root}/web/data/monaco.map
    %{project_root}/web/data/liechtenstein.map)))
 
+; Map chunk format v3, phase 2: the tiers on the grid of their quantum (snapping, the
+; cleanup of degenerate parts, triangles of the snapped polygons, shattering on the grid).
+(test
+ (name test_grid)
+ (modules test_grid)
+ (libraries osm_render map_format spatial_geom geom_gen qcheck-core qcheck-core.runner))
+
 ; The reference indices of the Rust decoder's differential test (tricodec-rs):
 ;   dump_decoded MAP.map OUT.bin
 (executable

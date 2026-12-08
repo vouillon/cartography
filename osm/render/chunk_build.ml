@@ -23,6 +23,18 @@ let default_options =
     format_v3 = false;
   }
 
+type fill_stats = {
+  filled : int array;
+  zero_area : int array;
+  uncovered : int array;
+  area2 : int array;
+  area2_error : int array;
+}
+
+let new_fill_stats () =
+  let z () = Array.make Style.count 0 in
+  { filled = z (); zero_area = z (); uncovered = z (); area2 = z (); area2_error = z () }
+
 type tier_stats = {
   tier : Tiers.stats;
   chunks : int;
@@ -40,6 +52,7 @@ type tier_stats = {
   chunk_seconds : float;
   chunk_wall_seconds : float;
   triangulation_seconds : float;
+  fills : fill_stats;
 }
 
 type label_stats = { labels : int; label_points : int; label_chunks : int; label_chunk_bytes : int; text_bytes : int }
@@ -73,7 +86,7 @@ type feature = {
   osm_id : int;
   piece : bool;
   closed : bool;
-  xs : float array;  (** Frame coordinates, float64. *)
+  xs : float array;  (** Frame coordinates, float64; format v3: grid integers. *)
   ys : float array;
   parts : int array;
   triangles : int array;  (** Indices into the feature's vertices. *)
@@ -118,6 +131,203 @@ type coded_stats = { mutable coded : int; explicit : int array (* by Tri_codec.f
 let failure_index f =
   let rec go i = function [] -> assert false | g :: rest -> if g = f then i else go (i + 1) rest in
   go 0 Tri_codec.failures
+
+(* ---- One chunk of format v3, from features on the tier's grid ---- *)
+
+module Ints = struct
+  type t = { mutable a : int array; mutable n : int }
+
+  let create () = { a = Array.make 1024 0; n = 0 }
+
+  let add t x =
+    if t.n = Array.length t.a then begin
+      let b = Array.make (2 * t.n) 0 in
+      Array.blit t.a 0 b 0 t.n;
+      t.a <- b
+    end;
+    t.a.(t.n) <- x;
+    t.n <- t.n + 1
+
+  let contents t = Array.sub t.a 0 t.n
+end
+
+(* The layout of a group, from what the builder knows of its features: rings of a class
+   with a stroke are closed again, so Closed; rings of a fill alone are a run of
+   vertices, Raw; lines, Open, and so are outlines (rings of a class with a stroke and
+   no fill) in a group that also has lines (their pieces once shattered): those store
+   their closing vertex (§4.2). *)
+let v3_layout ~cls features =
+  let stroke = Style.has_stroke cls in
+  let all_closed = List.for_all (fun f -> f.closed) features in
+  if all_closed then if stroke then Map_chunk_v3.Closed else Raw
+  else if List.exists (fun f -> f.closed && not stroke) features then
+    invalid_arg (Printf.sprintf "render-chunks: class %s has unstroked rings and lines" (Style.name cls))
+  else Open
+
+(* Fill-only polygons with holes: one part per ring (Raw groups) instead of one part per
+   feature. Measured larger (see bench/m10-france.md, "Map chunk v3, phase 2"). *)
+let raw_ring_parts = false
+
+let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
+  (* The features' coordinates are grid integers (as floats). Origin: the middle of
+     their bounds, on the grid, as Map_chunk_v3.of_chunk. *)
+  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+  List.iter
+    (fun f ->
+      Array.iteri
+        (fun i x ->
+          let x = int_of_float x and y = int_of_float f.ys.(i) in
+          if x < !x0 then x0 := x;
+          if x > !x1 then x1 := x;
+          if y < !y0 then y0 := y;
+          if y > !y1 then y1 := y)
+        f.xs)
+    features;
+  let oxq = Float.to_int (Float.round (float (!x0 + !x1) /. 2.))
+  and oyq = Float.to_int (Float.round (float (!y0 + !y1) /. 2.)) in
+  let box =
+    {
+      Map_chunk.min_x = float !x0 *. quantum;
+      min_y = float !y0 *. quantum;
+      max_x = float !x1 *. quantum;
+      max_y = float !y1 *. quantum;
+    }
+  in
+  let features =
+    List.stable_sort
+      (fun a b ->
+        let c = Int.compare a.cls b.cls in
+        if c <> 0 then c else Int.compare a.bucket b.bucket)
+      features
+  in
+  let nf = List.length features in
+  let anchors = Array.make (2 * nf) 0 and feat_info = Array.make nf 0 and feat_id = Array.make nf 0L in
+  let part_lens = Ints.create () and deltas = Ints.create () and multi = Ints.create () in
+  let writer = Tri_codec.writer () in
+  let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
+  (* The runs of features of one group (the features are sorted by group). *)
+  let rec run c b acc = function
+    | f :: rest when f.cls = c && f.bucket = b -> run c b (f :: acc) rest
+    | l -> (List.rev acc, l)
+  in
+  let rec runs acc = function
+    | [] -> List.rev acc
+    | f :: _ as l ->
+        let same, rest = run f.cls f.bucket [] l in
+        runs ((f.cls, f.bucket, same) :: acc) rest
+  in
+  let groups =
+    List.map
+      (fun (cls, bucket, fs) ->
+        let layout = v3_layout ~cls fs in
+        let p0 = !n_points and i0 = !n_indices and f0 = !fidx in
+        let ax = ref 0 and ay = ref 0 in
+        let pending = ref [] in
+        List.iter
+          (fun f ->
+            let k = !fidx in
+            incr fidx;
+            feat_info.(k) <- Map_chunk_v3.info_code f.osm_type ~piece:f.piece;
+            feat_id.(k) <- Int64.of_int f.osm_id;
+            let first_point = !n_points in
+            let at = Array.make (Array.length f.xs) 0 in
+            let px = ref 0 and py = ref 0 and first = ref true and nparts = ref 0 in
+            let store v =
+              let x = int_of_float f.xs.(v) - oxq and y = int_of_float f.ys.(v) - oyq in
+              if !first then begin
+                anchors.(2 * k) <- x - !ax;
+                anchors.((2 * k) + 1) <- y - !ay;
+                ax := x;
+                ay := y;
+                first := false
+              end
+              else begin
+                Ints.add deltas (x - !px);
+                Ints.add deltas (y - !py)
+              end;
+              px := x;
+              py := y
+            in
+            let np = Array.length f.parts - 1 in
+            (match layout with
+            | Raw ->
+                let part a e =
+                  Ints.add part_lens (e - a);
+                  incr nparts;
+                  for v = a to e - 1 do
+                    at.(v) <- !n_points;
+                    incr n_points;
+                    store v
+                  done
+                in
+                if raw_ring_parts then
+                  for r = 0 to np - 1 do
+                    part f.parts.(r) f.parts.(r + 1)
+                  done
+                else part f.parts.(0) f.parts.(np)
+            | Closed | Open ->
+                for r = 0 to np - 1 do
+                  let a = f.parts.(r) and e = f.parts.(r + 1) in
+                  (* An outline in an Open group: its closing vertex stored. *)
+                  let closing = f.closed && layout = Open in
+                  Ints.add part_lens (e - a + if closing then 1 else 0);
+                  incr nparts;
+                  for v = a to e - 1 do
+                    at.(v) <- !n_points;
+                    incr n_points;
+                    store v
+                  done;
+                  if closing then store a;
+                  (* Closing vertex (stored or not) and break. *)
+                  n_points := !n_points + if f.closed then 2 else 1
+                done);
+            if !nparts > 1 then begin
+              Ints.add multi k;
+              Ints.add multi (!nparts - 1)
+            end;
+            n_indices := !n_indices + Array.length f.triangles;
+            pending := Array.map (fun v -> at.(v) - first_point) f.triangles :: !pending)
+          fs;
+        if !n_indices > i0 then
+          List.iter
+            (fun tris ->
+              match Tri_codec.add_feature writer tris with
+              | None -> if Array.length tris > 0 then coded_stats.coded <- coded_stats.coded + 1
+              | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1)
+            (List.rev !pending);
+        {
+          Map_chunk_v3.cls;
+          bucket;
+          layout;
+          point_first = p0;
+          point_count = !n_points - p0;
+          index_first = i0;
+          index_count = !n_indices - i0;
+          feature_first = f0;
+          feature_count = !fidx - f0;
+        })
+      (runs [] features)
+  in
+  assert (!n_points = List.fold_left (fun n f -> n + f.points) 0 features);
+  let multi = Ints.contents multi in
+  {
+    Map_chunk_v3.head =
+      {
+        tier;
+        origin_x = float oxq *. quantum;
+        origin_y = float oyq *. quantum;
+        box;
+        quantum;
+        groups = Array.of_list groups;
+      };
+    part_lens = Ints.contents part_lens;
+    multi_parts = Array.init (Array.length multi / 2) (fun k -> (multi.(2 * k), multi.((2 * k) + 1)));
+    anchors;
+    deltas = Ints.contents deltas;
+    coded = { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer };
+    feat_info;
+    feat_id;
+  }
 
 let encode ~tier ~coded_stats features : Map_chunk.t =
   (* Origin: the centre of the features' bounds, rounded to the metre. *)
@@ -267,12 +477,16 @@ let encode_labels ~tier labels : Map_labels.t =
 
 (* ---- The map ---- *)
 
-(* Per-domain triangulation timer: avoids contending on a single shared Atomic across
-   domains on every filled polygon. *)
-let tri_timer_counter = Atomic.make 0
-let tri_timer_dls : (int * int ref) ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref (-1, ref 0))
+(* Per-domain triangulation timer and fill counts: avoids contending on a single shared
+   Atomic across domains on every filled polygon. *)
+type tri_local = { mutable ns : int; fills : fill_stats }
 
-type tri_timer = { tid : int; tlock : Mutex.t; mutable tlocals : int ref list }
+let tri_timer_counter = Atomic.make 0
+
+let tri_timer_dls : (int * tri_local) ref Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> ref (-1, { ns = 0; fills = new_fill_stats () }))
+
+type tri_timer = { tid : int; tlock : Mutex.t; mutable tlocals : tri_local list }
 
 let new_tri_timer () =
   { tid = Atomic.fetch_and_add tri_timer_counter 1; tlock = Mutex.create (); tlocals = [] }
@@ -282,15 +496,62 @@ let tri_local (tm : tri_timer) =
   let id, r = !cell in
   if id = tm.tid then r
   else begin
-    let r = ref 0 in
+    let r = { ns = 0; fills = new_fill_stats () } in
     cell := (tm.tid, r);
     Mutex.protect tm.tlock (fun () -> tm.tlocals <- r :: tm.tlocals);
     r
   end
 
-let tri_total_ns (tm : tri_timer) = List.fold_left (fun acc r -> acc + !r) 0 tm.tlocals
+let tri_total_ns (tm : tri_timer) = List.fold_left (fun acc r -> acc + r.ns) 0 tm.tlocals
 
-let triangulate ~timer =
+let tri_fills (tm : tri_timer) =
+  let s = new_fill_stats () in
+  let add a b = Array.iteri (fun i v -> a.(i) <- a.(i) + v) b in
+  List.iter
+    (fun r ->
+      add s.filled r.fills.filled;
+      add s.zero_area r.fills.zero_area;
+      add s.uncovered r.fills.uncovered;
+      add s.area2 r.fills.area2;
+      add s.area2_error r.fills.area2_error)
+    tm.tlocals;
+  s
+
+(* The triangles of a fill checked against its polygons, exactly on the integer
+   coordinates triangulated: a triangle of zero area is counted, and dropped [~on_grid]
+   (format v3: Tri_codec refuses a repeated point, and such a triangle draws nothing); the
+   feature is [uncovered] when a triangle is wound clockwise or when the triangles' area
+   differs from its polygons' (outer rings minus holes), which earcut gives exactly on a
+   simple polygon whose holes lie inside it. *)
+let check_fill (st : fill_stats) ~on_grid ~cls lons lats parts polygons tris =
+  let xs = Array.of_list lons and ys = Array.of_list lats in
+  let parts = Array.of_list parts and polygons = Array.of_list polygons in
+  let want = ref 0 in
+  for p = 0 to Array.length polygons - 2 do
+    for k = polygons.(p) to polygons.(p + 1) - 1 do
+      let a = abs (Tiers.ring_area2 xs ys parts.(k) (parts.(k + 1) - parts.(k))) in
+      want := !want + if k = polygons.(p) then a else -a
+    done
+  done;
+  let got = ref 0 and clockwise = ref false and kept = ref [] and zero = ref 0 in
+  let rec go = function
+    | a :: b :: c :: rest ->
+        let o = ((xs.(b) - xs.(a)) * (ys.(c) - ys.(a))) - ((xs.(c) - xs.(a)) * (ys.(b) - ys.(a))) in
+        if o = 0 then incr zero else if o < 0 then clockwise := true;
+        got := !got + o;
+        if on_grid && o <> 0 then kept := c :: b :: a :: !kept;
+        go rest
+    | _ -> ()
+  in
+  go tris;
+  st.filled.(cls) <- st.filled.(cls) + 1;
+  st.zero_area.(cls) <- st.zero_area.(cls) + !zero;
+  st.area2.(cls) <- st.area2.(cls) + !want;
+  st.area2_error.(cls) <- st.area2_error.(cls) + abs (!got - !want);
+  if !clockwise || !got <> !want then st.uncovered.(cls) <- st.uncovered.(cls) + 1;
+  if on_grid then List.rev !kept else tris
+
+let triangulate ~timer ~on_grid =
   E.func "triangulate" Type.(list int)
     [
       (Type.int, T.cls); (Type.bool, T.closed); (Type.(list int), T.lons); (Type.(list int), T.lats);
@@ -301,8 +562,8 @@ let triangulate ~timer =
         let t0 = Unix.gettimeofday () in
         let r = Build.triangles lons lats parts polygons in
         let acc = tri_local timer in
-        acc := !acc + int_of_float ((Unix.gettimeofday () -. t0) *. 1e9);
-        r
+        acc.ns <- acc.ns + int_of_float ((Unix.gettimeofday () -. t0) *. 1e9);
+        check_fill acc.fills ~on_grid ~cls lons lats parts polygons r
       end
       else [])
 
@@ -362,7 +623,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
         (fun index (tr : Tiers.tier) ->
           let c0 = Sys.time () in
           let lines = if Tiers.directed tr then lines else coarse_lines in
-          let table, tstats = Tiers.build ?lines db tables ~index tr in
+          let grid = if options.format_v3 then Some { Tiers.frame; quantum = v3_quantum index } else None in
+          let table, tstats = Tiers.build ?lines ?grid db tables ~index tr in
           let c1 = Sys.time () and w1 = Unix.gettimeofday () in
           let timer = new_tri_timer () in
           let first = Grow.length entries in
@@ -375,7 +637,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
              order by the calling domain, so the bytes do not depend on the number of
              domains. Each task counts its coded features in its own record. *)
           let in_flight = Queue.create () in
-          let write (chunk, bytes, box, hash, (cs : coded_stats)) =
+          let write ((np, nf, ntri, coded), bytes, box, hash, (cs : coded_stats)) =
             coded_stats.coded <- coded_stats.coded + cs.coded;
             Array.iteri (fun i n -> coded_stats.explicit.(i) <- coded_stats.explicit.(i) + n) cs.explicit;
             let len = Bytes.length bytes in
@@ -383,15 +645,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
             output_string oc (String.make pad '\000');
             offset := !offset + pad;
             output_bytes oc bytes;
-            let np = Map_chunk.points chunk and nf = Bigarray.Array1.dim chunk.Map_chunk.feat_point in
             Grow.add entries
               (Some { Map_manifest.offset = float !offset; length = len; box; features = nf; points = np; hash });
             offset := !offset + len;
             sizes := len :: !sizes;
             n_features := !n_features + nf;
             n_points := !n_points + np;
-            n_tri := !n_tri + Map_chunk.triangle_count chunk;
-            b_coded := !b_coded + String.length chunk.coded.topology + String.length chunk.coded.bits;
+            n_tri := !n_tri + ntri;
+            b_coded := !b_coded + coded;
             b_points := !b_points + (8 * np);
             b_feat := !b_feat + (16 * nf)
           in
@@ -402,17 +663,27 @@ let build ?(options = default_options) db tables ~manifest ~data =
               Queue.push
                 (Engine_pool.Pool.async (fun () ->
                      let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
-                     let chunk = encode ~tier:index ~coded_stats:cs features in
-                     let bytes, box =
+                     let counts, bytes, box =
                        if options.format_v3 then begin
-                         let v3 = Map_chunk_v3.of_chunk ~quantum:(v3_quantum index) chunk in
-                         (* The same GPU points, unpacked (the manifest's count). *)
-                         assert (Map_chunk_v3.points v3.head = Map_chunk.points chunk);
-                         (Map_chunk_v3.to_bytes v3, v3.head.box)
+                         let v3 = encode_v3 ~tier:index ~quantum:(v3_quantum index) ~coded_stats:cs features in
+                         let h = v3.head in
+                         ( ( Map_chunk_v3.points h,
+                             Map_chunk_v3.features h,
+                             Map_chunk_v3.index_count h / 3,
+                             String.length v3.coded.topology + String.length v3.coded.bits ),
+                           Map_chunk_v3.to_bytes v3,
+                           h.box )
                        end
-                       else (Map_chunk.to_bytes chunk, chunk.box)
+                       else
+                         let chunk = encode ~tier:index ~coded_stats:cs features in
+                         ( ( Map_chunk.points chunk,
+                             Bigarray.Array1.dim chunk.Map_chunk.feat_point,
+                             Map_chunk.triangle_count chunk,
+                             String.length chunk.coded.topology + String.length chunk.coded.bits ),
+                           Map_chunk.to_bytes chunk,
+                           chunk.box )
                      in
-                     (chunk, bytes, box, Digest.BLAKE128.bytes bytes, cs)))
+                     (counts, bytes, box, Digest.BLAKE128.bytes bytes, cs)))
                 in_flight;
               drain_to (2 * Engine_pool.Pool.domains ());
               pending := [];
@@ -421,7 +692,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             end
           in
           let tri_col = col ~ty:ints "triangles" in
-          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~timer) in
+          let q = Q.scan table |> Q.with_column "triangles" (triangulate ~timer ~on_grid:options.format_v3) in
           Q.iter_batches
             (fun b ->
               let n = Batch.length b in
@@ -444,8 +715,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       osm_id = Slice.get c_id i;
                       piece = Slice.get c_piece i > 0;
                       closed;
-                      xs = Array.map (Map_pack.x_of_lon frame) lons;
-                      ys = Array.map (Map_pack.y_of_lat frame) lats;
+                      (* Format v3: the grid integers of the tier table, as they are. *)
+                      xs = (if options.format_v3 then Array.map float lons else Array.map (Map_pack.x_of_lon frame) lons);
+                      ys = (if options.format_v3 then Array.map float lats else Array.map (Map_pack.y_of_lat frame) lats);
                       parts;
                       triangles;
                       points = point_layout ~cls ~closed parts;
@@ -498,6 +770,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               chunk_seconds = Sys.time () -. c1;
               chunk_wall_seconds = Unix.gettimeofday () -. w1;
               triangulation_seconds = float (tri_total_ns timer) *. 1e-9;
+              fills = tri_fills timer;
             }
             :: !stats)
         options.tiers);

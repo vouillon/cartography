@@ -287,7 +287,8 @@ end
 let type_code = function Map_chunk.Node -> 0 | Way -> 1 | Relation -> 2 | Sea -> 3
 let type_of_code = function 0 -> Map_chunk.Node | 1 -> Way | 2 -> Relation | _ -> Sea
 
-let info_code v = type_code (Map_chunk.info_osm_type v) lor (if Map_chunk.info_piece v then 4 else 0)
+let info_code osm_type ~piece = type_code osm_type lor if piece then 4 else 0
+let info_code_v2 v = info_code (Map_chunk.info_osm_type v) ~piece:(Map_chunk.info_piece v)
 
 let info_value g code =
   Map_chunk.info ~cls:g.cls ~bucket:g.bucket ~osm_type:(type_of_code (code land 3)) ~piece:(code land 4 <> 0)
@@ -427,7 +428,7 @@ let of_chunk ~quantum (c : Map_chunk.t) =
       anchors;
       deltas = Ints.contents deltas;
       coded = { topology = c.coded.topology; bits = c.coded.bits };
-      feat_info = Array.init nf (fun i -> info_code c.feat_info.{i});
+      feat_info = Array.init nf (fun i -> info_code_v2 c.feat_info.{i});
       feat_id = Array.init nf (fun i -> Int64.of_float c.feat_id.{i});
     }
   in
