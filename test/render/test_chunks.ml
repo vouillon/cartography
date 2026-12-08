@@ -345,6 +345,7 @@ let synthetic_manifest ~fanout ~counts =
     label_nodes = Array.of_list (List.rev !label_nodes);
     data = "x.chunks";
     data_length = !offset;
+    chunk_format = 2;
     paging = Map_manifest.unpaged;
   }
 
@@ -391,6 +392,14 @@ let test_manifest () =
          | exception Container.Format_error m -> Astring_contains.has m "rebuild")
         "accepted or no hint")
     [ 1; 2; 4 ];
+  (* Format 6: the chunk format recorded; version 5 read as chunk format 2. *)
+  check "manifest records its chunk format"
+    ((Map_manifest.read (src_of (Map_manifest.to_bytes { m with chunk_format = 3 }))).chunk_format = 3)
+    "chunk format not kept";
+  bad "chunk format 4" { m with chunk_format = 4 };
+  (let v5 = Bytes.copy b in
+   Bytes.set_int32_le v5 8 5l;
+   check "manifest of version 5 read with chunk format 2" ((Map_manifest.read (src_of v5)).chunk_format = 2) "not read");
   (* Tree search against brute force, on random queries of all sizes. *)
   let rnd = Random.State.make [| 11 |] in
   let ok = ref true and hits = ref 0 in

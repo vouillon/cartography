@@ -52,11 +52,13 @@ type t = {
   label_nodes : box array array array;
   data : string;
   data_length : float;
+  chunk_format : int;
   paging : paging;
 }
 
 let magic = "OSMMAP\000\000"
-let version = 5
+let version = 6
+let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 1
 let page_level t k = if k < Array.length t.paging.level then t.paging.level.(k) else 0
@@ -184,7 +186,7 @@ let to_bytes t =
       ( "meta",
         F64
           (f64
-             [| float t.fanout; t.paging.index_length; 0.; t.data_length; float t.buckets; float t.layer_step; 0.; 0. |]) );
+             [| float t.fanout; t.paging.index_length; float t.chunk_format; t.data_length; float t.buckets; float t.layer_step; 0.; 0. |]) );
       ("data_file", Bytes t.data);
       ("index_file", Bytes t.paging.index);
       ("tiers", F64 (f64 (Array.concat (Array.to_list tiers))));
@@ -211,6 +213,8 @@ let check_chunk t i c =
 
 let check t =
   let nc = Array.length t.classes in
+  if not (List.mem t.chunk_format chunk_formats) then
+    fail "geometry chunks of format %d (this client reads formats 2 and 3): a newer osmq built the map" t.chunk_format;
   if t.fanout < 2 then fail "fanout %d" t.fanout;
   if t.buckets < 1 then fail "buckets %d" t.buckets;
   Array.iteri
@@ -326,8 +330,10 @@ let chunk_at cf hashes i =
 let names_of s =
   match String.split_on_char '\n' s with [] -> [||] | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
 
+(* Version 5 is version 6 with chunks of format 2 (meta slot 2 was 0). *)
 let read src =
-  let c = Container.read ~older ~magic ~version src in
+  let file_version = if src.Container.length >= 12 then Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0) else 0 in
+  let c = Container.read ~older ~magic ~version:(if file_version = 5 then 5 else version) src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let bg = Container.f32s c "background" in
   if Array1.dim bg <> 4 then fail "background: %d values" (Array1.dim bg);
@@ -456,6 +462,7 @@ let read src =
       layers;
       fanout;
       data_length = meta.{3};
+      chunk_format = (if file_version = 5 then 2 else int_of meta.{2});
       buckets = int_of meta.{4};
       layer_step = int_of meta.{5};
       data = Container.bytes c "data_file";
@@ -512,7 +519,7 @@ let read_version4 src =
       [ "frame"; "background"; "class_names"; "layers"; "paints"; "meta"; "data_file"; "chunks"; "chunk_hash"; "label_names"; "label_styles"; "levels"; "nodes" ]
   in
   let b =
-    Container.to_bytes ~magic ~version
+    Container.to_bytes ~magic ~version:5
       (pass_through
       @ [
           ("index_file", Bytes "");

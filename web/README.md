@@ -55,7 +55,8 @@ time to issue a frame (last 60 frames), and the load timings.
 `osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256] [--no-labels] [--label-kb 32]`
 writes `NAME.map` (the manifest, `osm/render/format/map_manifest.mli`) and `NAME.chunks`
 (the data file: chunks, `map_chunk.mli`, each at a multiple of 64 bytes), and the tier
-tables `render/tier<k>` to the database. Format version 5 (M10: version 4, with
+tables `render/tier<k>` to the database. Manifest version 6 (version 5 plus the chunk
+format, below; version 5 is still read); version 5 (M10: version 4, with
 coded triangles only, the labels of M9, and from its second round one-way buckets, an
 arrows pass and fade zooms, plus the pages below): maps built before are refused with
 a message saying to rebuild them (version 4: or to convert them, `osmq map-index`;
@@ -77,11 +78,32 @@ offline store, a page is a content unit like a chunk (key `m` + its hash, checke
 the worker, kept for offline reloads, part of a downloaded region).
 
 `osmq map-index NAME.map --out DIR [--name NAME] [--page-chunks 256]` converts a
-version 4 manifest (or re-pages a version 5 one) without touching the data file, which
+version 4 or 5 manifest to version 6 (or re-pages a version 6 one) without touching the data file, which
 must sit next to the written manifest. `osmq map-sizes NAME.map [--every K] [--limit
 N]` breaks a map's bytes down per tier, category and class (points, triangles, feature
 arrays, overheads, duplicated, closing and break points, and the bytes of the points as
-quantised deltas): see `bench/m10-france.md`, "Map size".
+quantised deltas): see `bench/m10-france.md`, "Map size". With `--variants` it also
+measures other codings of format 3's points and its container overhead (measurements, not
+formats: `bench/m10-france.md`, "Map chunk v3, phase 1").
+
+**Chunk format 3** (experimental, `osmq render-chunks ... --format-v3`; the user's
+document "Map Chunk Format v3", phase 1): the geometry chunks are `OSMCHUNK` version 3
+(`osm/render/format/map_chunk_v3.mli`): points quantised on a grid of the tier's quantum
+(10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers), one
+anchor per feature and zigzag deltas, BP32-packed (`bp32.mli`); the closing vertex and
+the breaks between parts are not stored (each group's layout says how to rebuild them:
+`Raw`, `Open`, `Closed`); triangles as in format 2; the feature metadata (OSM type,
+piece, id) RLE- and delta-coded, decoded only when asked
+(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 33.2 MB instead of 93.3 MB.
+The manifest is then version 6, which records the chunk format (meta slot 2: 2 or 3);
+version 5 is still read, as format 2, and a client refuses a chunk format it does not
+know. Label chunks are unchanged. The client dispatches on the manifest's chunk format:
+with the wasm decoder, a chunk's head (`Map_chunk_v3.read_head`: header, groups, no
+stream decoded), then one `td_decode` that writes its points and its indices into the
+module's memory, both uploaded from there (`Chunk_renderer.upload_v3`; `zeroCopy`
+then means that); with `decoder=ocaml` (the fallback and the oracle), the chunk is
+decoded and converted to format 2 (`Map_chunk_v3.to_chunk`) and uploaded as one. Both
+give the same points bit for bit and the same indices, hence the same pixels.
 
 **Lines joined end to end** (`osm/render/line_merge.mli`), before the tiers: lines,
 paths, railways, waterways and coastlines split into several ways become one polyline
@@ -343,10 +365,12 @@ reason. Each feature is decoded again right after it is coded and compared with 
 triangulation at build time.
 
 Decoding runs on the main thread when a chunk arrives. By default it is the Rust
-decoder `tricodec-rs` (`data/tricodec.wasm`, 12 kB, built by `tricodec-rs/build-wasm.sh`;
-`no_std`, no dependency, no allocation: the page copies the chunk's bytes into its
-input arena and reads the indices from its output arena, see
-`tricodec-rs/src/ffi.rs`), loaded with the page; `decoder=ocaml` uses
+decoder `tricodec-rs` (`data/tricodec.wasm`, 21 kB, 8.8 kB gzipped, built by
+`tricodec-rs/build-wasm.sh` with SIMD128, `SIMD=0` without; `no_std`, no dependency, no
+allocation: the page copies the chunk's bytes into its input arena and reads the
+indices, and for format 3 the points, from its output arenas; interface version 2:
+`td_reserve(chunk_bytes, max_points, max_indices, max_features)`, `td_decode`,
+`td_points`, `td_point_count`, see `tricodec-rs/src/ffi.rs`), loaded with the page; `decoder=ocaml` uses
 `Map_format.Tri_codec` instead (also the fallback when the module does not load).
 Measured (M6c) on Luxembourg's coded map at four views, release builds, headless Chrome on
 this laptop (load average 2 to 4), per chunk of about 7,800 triangles: Rust 0.15 ms
@@ -355,7 +379,8 @@ js_of_ocaml), against 0.1 ms to read a chunk and 0.2 to 0.3 ms to upload it: the
 decoder would double or triple a chunk's main-thread cost. Both decoders give the
 same indices in the same order (`cargo test` in `tricodec-rs/` with
 `TRICODEC_REFERENCE_DIR` holding dumps of `test/render/dump_decoded.exe MAP OUT`, and
-`node tricodec-rs/wasm-smoke.mjs web/data/tricodec.wasm DATA.chunks DUMP`).
+`node tricodec-rs/wasm-smoke.mjs web/data/tricodec.wasm DATA.chunks DUMP`; for format 3
+the dump is `NAME.ref3.bin` and the points are compared bit for bit too).
 
 Sizes per tier, raw and gzipped chunk by chunk, and of the stroke-only classes (lines):
 `python3 web/test/sizes.py web/data/luxembourg.map DIR/luxembourg-unjoined.map` (a map

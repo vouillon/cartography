@@ -31,7 +31,7 @@
     chunks there; chunk numbers are global as before, so they are known without the
     pages.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 5, and these sections:
+    A {!Container} with magic ["OSMMAP\000\000"], version 6, and these sections:
 
     {v
     name         type  elements       contents
@@ -40,8 +40,8 @@
     class_names  u8    bytes          as Map_pack
     layers       i32   8 per layer    cls, kind, pass, z, bucket, 0, 0, 0 (drawing order)
     paints       f32   12 per layer   as Map_pack (with fade_zoom)
-    meta         f64   8              fanout, index length, 0, data length, buckets,
-                                      layer_step, 0, 0
+    meta         f64   8              fanout, index length, chunk format (2 or 3), data
+                                      length, buckets, layer_step, 0, 0
     data_file    u8    bytes          name of the data file, relative to the manifest
     index_file   u8    bytes          name of the index file ("" without pages)
     tiers        f64   12 per tier    min_zoom, max_zoom, tolerance_m, grid_m,
@@ -78,8 +78,11 @@
     2); version 4 (M9, second round) adds the fade of a layer ([fade_zoom] in [paints]),
     one-way arrows (pass 4) and the one-way bit of the layering buckets (below), with
     the same chunk format; version 5 (M10) the pages, with the same chunks (a version 4
-    manifest converts without touching the data file: [osmq map-index]). {!read}
-    rejects versions 1 to 4 with a message saying to rebuild (or convert) the map.
+    manifest converts without touching the data file: [osmq map-index]); version 6 records
+    the format of its geometry chunks ([meta] slot 2: 2, {!Map_chunk}, or 3,
+    {!Map_chunk_v3}). {!read} reads version 5 as version 6 with chunk format 2, and
+    rejects versions 1 to 4 with a message saying to rebuild (or convert) the map, and a
+    chunk format other than 2 and 3.
 
     {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in bits 0
     and 1 (0: ground, 1 and up: bridges and higher layers, drawn [level * layer_step]
@@ -166,6 +169,7 @@ type t = {
   label_nodes : box array array array;  (** The trees of the label chunks, as [nodes]. *)
   data : string;
   data_length : float;
+  chunk_format : int;  (** Of the geometry chunks: 2 ({!Map_chunk}) or 3 ({!Map_chunk_v3}). *)
   paging : paging;
       (** The pages. Until a page is loaded ({!load_page}), its chunks are placeholders
           (length 0, empty box, no hash) and its tree's nodes below the page level are
@@ -175,6 +179,9 @@ type t = {
 
 val magic : string
 val version : int
+val chunk_formats : int list
+(** The geometry chunk formats this code reads: 2 and 3. *)
+
 val page_magic : string
 val page_version : int
 

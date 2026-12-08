@@ -111,11 +111,38 @@ let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
 
+let groups_by_key t (gs : Map_chunk.group array) =
+  let m = t.manifest in
+  let groups = Array.make (Array.length m.classes * m.buckets) None in
+  Array.iter (fun (g : Map_chunk.group) -> groups.((g.cls * m.buckets) + g.bucket) <- Some g) gs;
+  groups
+
+let element_buffer t (a, wide) =
+  let gl = t.gl in
+  gl##bindVertexArray t.vao;
+  let b = Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_ a in
+  gl##bindVertexArray_ Js.null;
+  if wide then (b, gl##._UNSIGNED_INT_, 4) else (b, gl##._UNSIGNED_SHORT_, 2)
+
+let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices groups =
+  Gl.check t.gl "uploading a chunk";
+  {
+    index;
+    tier;
+    origin_x;
+    origin_y;
+    texture;
+    width;
+    elements;
+    groups = groups_by_key t groups;
+    bytes =
+      Line_program.texture_bytes ~width ~points + (match elements with Some (_, _, s) -> s * indices | None -> 0);
+  }
+
 let upload ?raw t ~index (c : Map_chunk.t) =
-  let gl = t.gl and m = t.manifest in
+  let gl = t.gl in
   let n = Map_chunk.points c in
   let texture = Line_program.texture gl ~width c.points in
-  let tex_bytes = Line_program.texture_bytes ~width ~points:n in
   (* The coded triangles: decoded to an index buffer here, straight into a typed array
      (or into bytes, then copied: [decoder=bytes], to compare), or by the Rust decoder
      from the chunk's bytes as fetched. *)
@@ -124,7 +151,7 @@ let upload ?raw t ~index (c : Map_chunk.t) =
     if Map_chunk.triangle_count c = 0 then None
     else begin
       let t0 = now () in
-      let a, wide =
+      let a =
         match (t.decoder, raw) with
         | Direct, _ | Wasm _, None -> (
             match Tri_codec.decode c with
@@ -139,27 +166,26 @@ let upload ?raw t ~index (c : Map_chunk.t) =
               ~indices:(3 * Map_chunk.triangle_count c)
       in
       t.last_decode_ms <- now () -. t0;
-      gl##bindVertexArray t.vao;
-      let b = Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_ a in
-      gl##bindVertexArray_ Js.null;
-      if wide then Some (b, gl##._UNSIGNED_INT_, 4) else Some (b, gl##._UNSIGNED_SHORT_, 2)
+      Some (element_buffer t a)
     end
   in
-  let keys = Array.length m.classes * m.buckets in
-  let groups = Array.make keys None in
-  Array.iter (fun (g : Map_chunk.group) -> groups.((g.cls * m.buckets) + g.bucket) <- Some g) c.groups;
-  Gl.check gl "uploading a chunk";
-  {
-    index;
-    tier = c.tier;
-    origin_x = c.origin_x;
-    origin_y = c.origin_y;
-    texture;
-    width;
-    elements;
-    groups;
-    bytes = tex_bytes + (match elements with Some (_, _, s) -> s * 3 * Map_chunk.triangle_count c | None -> 0);
-  }
+  make t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y ~texture ~points:n ~elements
+    ~indices:(3 * Map_chunk.triangle_count c) c.groups
+
+let wasm t = match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
+
+let upload_v3 t w ~index (h : Map_chunk_v3.head) buf ~pos ~len =
+  let t0 = now () in
+  let indices = Map_chunk_v3.index_count h in
+  let d =
+    Tri_wasm.decode_v3 w buf ~pos ~len ~points:(Map_chunk_v3.points h) ~features:(Map_chunk_v3.features h) ~indices
+  in
+  t.last_decode_ms <- now () -. t0;
+  (* Both straight from the module's memory. *)
+  let texture = Line_program.texture_of_view t.gl ~width d.points d.point_count in
+  let elements = if d.index_count = 0 then None else Some (element_buffer t (d.indices, d.wide)) in
+  make t ~index ~tier:h.tier ~origin_x:h.origin_x ~origin_y:h.origin_y ~texture ~points:d.point_count ~elements
+    ~indices (Map_chunk_v3.v2_groups h)
 
 let free t c =
   let gl = t.gl in

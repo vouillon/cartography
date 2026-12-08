@@ -21,6 +21,10 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 
+[features]
+# td_bench_bp32: BP32 alone through the export table (benchmarks, not the shipped module).
+bench = []
+
 [profile.release]
 opt-level = 3
 codegen-units = 1

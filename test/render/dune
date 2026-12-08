@@ -40,16 +40,34 @@
  (modules test_codec)
  (libraries map_format spatial_geom geom_gen qcheck-core qcheck-core.runner))
 
+; Map chunk format v3: BP32 and the v3 codec (properties, malformed input), and v2 ->
+; v3 -> v2 on every geometry chunk of the maps of web/data present (missing: SKIP).
+;   test_map_chunk_v3.exe [MAP.map ...]
 (test
  (name test_map_chunk_v3)
  (modules test_map_chunk_v3)
- (libraries map_format))
+ (libraries map_format qcheck-core qcheck-core.runner)
+ (deps
+  (glob_files %{project_root}/web/data/monaco.*)
+  (glob_files %{project_root}/web/data/liechtenstein.*))
+ (action
+  (run
+   %{test}
+   %{project_root}/web/data/monaco.map
+   %{project_root}/web/data/liechtenstein.map)))
 
 ; The reference indices of the Rust decoder's differential test (tricodec-rs):
 ;   dump_decoded MAP.map OUT.bin
 (executable
  (name dump_decoded)
  (modules dump_decoded)
+ (libraries map_format))
+
+; Benchmark of the OCaml v3 decoding (BP32 before and after, whole chunks):
+;   bench_v3 MAP.map [PASSES]
+(executable
+ (name bench_v3)
+ (modules bench_v3)
  (libraries map_format))
 
 ; M6c: boundaries shared point for point between area features, per tier:

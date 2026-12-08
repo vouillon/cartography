@@ -211,15 +211,31 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
          t.states.(i) <- Absent;
          Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
    else
+     (* The chunk format is the manifest's (version 6): format 3 with the wasm decoder,
+        its head only, then points and triangles in one call (upload_v3); with the OCaml
+        one (decoder=ocaml, the fallback and the oracle), converted to format 2. *)
+     let wasm_v3 = if t.m.chunk_format = 3 then Chunk_renderer.wasm t.renderer else None in
      match
-       (try Map_chunk.read (sub ()) with
-       | Container.Format_error _ -> Map_chunk_v3.to_chunk (Map_chunk_v3.read (sub ())))
+       match wasm_v3 with
+       | Some w -> `Head (Map_chunk_v3.read_head (sub ()), w)
+       | None when t.m.chunk_format = 3 -> `Chunk (Map_chunk_v3.to_chunk (Map_chunk_v3.read (sub ())), false)
+       | None -> `Chunk (Map_chunk.read (sub ()), true)
      with
      | c -> (
          read_ms := now () -. t0;
-         triangles := Map_chunk.triangle_count c;
-         t.zero_copy <- Pack_source.shares_buffer buf c.points <> None;
-         match Chunk_renderer.upload ~raw:(buf, pos, e.length) t.renderer ~index:i c with
+         match
+           match c with
+           | `Head (h, w) ->
+               triangles := Map_chunk_v3.index_count h / 3;
+               (* Points straight from the decoder's memory to the GPU. *)
+               t.zero_copy <- true;
+               Chunk_renderer.upload_v3 t.renderer w ~index:i h buf ~pos ~len:e.length
+           | `Chunk (c, raw) ->
+               triangles := Map_chunk.triangle_count c;
+               (* Format 2: the points section viewed in the fetched bytes. *)
+               t.zero_copy <- Pack_source.shares_buffer buf c.points <> None;
+               Chunk_renderer.upload ?raw:(if raw then Some (buf, pos, e.length) else None) t.renderer ~index:i c
+         with
          | g ->
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
              t.states.(i) <- Loaded g;

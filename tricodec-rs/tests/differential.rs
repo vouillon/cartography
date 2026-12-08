@@ -9,16 +9,7 @@
 mod common;
 
 use common::*;
-use tricodec::container::{Container, DType};
 use tricodec::Chunk;
-
-/// `(offset, length)` of every chunk of a manifest.
-fn manifest_chunks(map: &[u8]) -> Vec<(usize, usize)> {
-    let c = Container::parse(map, b"OSMMAP\0\0", 2).expect("manifest");
-    let s = c.section(b"chunks", DType::F64).expect("chunks section");
-    let f = |i: usize| f64::from_le_bytes(s.bytes[8 * i..8 * i + 8].try_into().unwrap());
-    (0..s.count / 8).map(|k| (f(8 * k) as usize, f(8 * k + 1) as usize)).collect()
-}
 
 #[test]
 fn against_ocaml() {
@@ -50,17 +41,17 @@ fn against_ocaml() {
             if Chunk::parse(bytes).unwrap().wide() {
                 wide += 1;
             }
-            listed.insert(k as usize);
+            listed.insert(off);
             chunks += 1;
             indices += n;
         }
         assert!(chunks > 0, "{name}: no chunk in the dump");
         // The manifest's other chunks: no triangles.
         let mut others = 0;
-        if let Ok(map) = std::fs::read(data_dir().join(format!("{name}.map"))) {
-            for (k, (off, len)) in manifest_chunks(&map).into_iter().enumerate() {
-                if !listed.contains(&k) {
-                    assert_eq!(decode_u32s(&data[off..off + len]).map(|v| v.len()), Ok(0), "{name}: chunk {k}");
+        if let Some((_, records)) = map_chunks(&data_dir(), &name) {
+            for (off, len) in records {
+                if &data[off..off + 8] == b"OSMCHUNK" && !listed.contains(&off) {
+                    assert_eq!(decode_u32s(&data[off..off + len]).map(|v| v.len()), Ok(0), "{name}: chunk at {off}");
                     others += 1;
                 }
             }

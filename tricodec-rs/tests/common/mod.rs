@@ -381,3 +381,126 @@ pub fn decode_u32s(chunk: &[u8]) -> Result<Vec<u32>, tricodec::Error> {
         Ok((0..k).map(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) as u32).collect())
     }
 }
+
+/// Every chunk record `(offset, length)` of a map `NAME.map` in `dir` (manifest of
+/// version 5 or 6: the records in it and those of the pages of its index file) and its
+/// geometry chunk format (2, or meta slot 2 of a version 6 manifest). `None` if the
+/// manifest is absent.
+pub fn map_chunks(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize)>)> {
+    use tricodec::container::{Container, DType};
+    let map = std::fs::read(dir.join(format!("{name}.map"))).ok()?;
+    let (c, version) = match Container::parse(&map, b"OSMMAP\0\0", 6) {
+        Ok(c) => (c, 6),
+        Err(_) => (Container::parse(&map, b"OSMMAP\0\0", 5).expect("manifest of version 5 or 6"), 5),
+    };
+    let f64s = |b: &[u8]| -> Vec<f64> { b.chunks_exact(8).map(|x| f64::from_le_bytes(x.try_into().unwrap())).collect() };
+    let meta = f64s(c.section(b"meta", DType::F64).expect("meta").bytes);
+    let format = if version == 6 { meta[2] as u32 } else { 2 };
+    let records = |v: Vec<f64>| -> Vec<(usize, usize)> { v.chunks_exact(8).map(|r| (r[0] as usize, r[1] as usize)).collect() };
+    let mut all = records(f64s(c.section(b"chunks", DType::F64).expect("chunks").bytes));
+    let index = c.section(b"index_file", DType::U8).expect("index_file").bytes;
+    if !index.is_empty() {
+        let idx = std::fs::read(dir.join(std::str::from_utf8(index).unwrap())).expect("index file");
+        for p in f64s(c.section(b"pages", DType::F64).expect("pages").bytes).chunks_exact(4) {
+            let (off, len) = (p[0] as usize, p[1] as usize);
+            let page = Container::parse(&idx[off..off + len], b"OSMMPAGE", 1).expect("page");
+            all.extend(records(f64s(page.section(b"chunks", DType::F64).expect("page chunks").bytes)));
+        }
+    }
+    all.sort();
+    Some((format, all))
+}
+
+/// The geometry chunks of a map (magic `OSMCHUNK`, label chunks left out).
+pub fn geometry_chunks(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, Vec<u8>)>)> {
+    let (format, records) = map_chunks(dir, name)?;
+    let data = std::fs::read(dir.join(format!("{name}.chunks"))).ok()?;
+    Some((
+        format,
+        records
+            .into_iter()
+            .filter(|&(off, _)| &data[off..off + 8] == b"OSMCHUNK")
+            .map(|(off, len)| (off, data[off..off + len].to_vec()))
+            .collect(),
+    ))
+}
+
+/// A v3 chunk decoded through the library API: its points and indices (as `u32`).
+pub fn decode_v3(bytes: &[u8]) -> Result<(Vec<f32>, Vec<u32>), tricodec::Error> {
+    let c = tricodec::chunk_v3::ChunkV3::parse(bytes)?;
+    let (np, nf, ni) = (c.points(), c.feature_count(), c.index_count());
+    let mut points = vec![0f32; 2 * np];
+    let mut feat = vec![0u32; nf];
+    let mut lens = vec![0u32; np];
+    let mut extra = vec![0u32; nf];
+    let mut values = vec![0u32; 2 * np];
+    c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values)?;
+    let mut out = vec![0u32; ni.max(1)];
+    let mut walk = vec![0u32; tricodec::decode::scratch_len(ni)];
+    let mut stack = vec![0u32; tricodec::decode::scratch_len(ni)];
+    // SAFETY: a u32 vector viewed as bytes (aligned for either index size).
+    let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 4 * out.len()) };
+    let n = c.decode_indices(&feat, bytes, &mut walk, &mut stack)?;
+    let idx = if c.index_bytes() == 4 {
+        out[..n].to_vec()
+    } else {
+        let b = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, 2 * n) };
+        b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) as u32).collect()
+    };
+    Ok((points, idx))
+}
+
+/// BP32, the reference: one bit at a time (the first Rust decoder).
+pub fn bp32_reference(bytes: &[u8], count: usize) -> Result<Vec<u32>, ()> {
+    let mut out = Vec::with_capacity(count);
+    let mut at = 0usize;
+    while out.len() < count {
+        let bw = *bytes.get(at).ok_or(())? as usize;
+        at += 1;
+        if bw > 32 {
+            return Err(());
+        }
+        let n = (count - out.len()).min(32);
+        let payload = (n * bw).div_ceil(8);
+        let data = bytes.get(at..at + payload).ok_or(())?;
+        let bit = |k: usize| (data[k / 8] >> (k % 8)) & 1;
+        for i in 0..n {
+            let mut v = 0u32;
+            for j in 0..bw {
+                v |= (bit(i * bw + j) as u32) << j;
+            }
+            out.push(v);
+        }
+        for k in n * bw..8 * payload {
+            if bit(k) != 0 {
+                return Err(());
+            }
+        }
+        at += payload;
+    }
+    if at == bytes.len() { Ok(out) } else { Err(()) }
+}
+
+/// BP32 encoder (tests).
+pub fn bp32_encode(values: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for block in values.chunks(32) {
+        let bw = block.iter().fold(0, |a, &v| a | v);
+        let bw = (32 - bw.leading_zeros()) as usize;
+        out.push(bw as u8);
+        let (mut acc, mut bits) = (0u64, 0usize);
+        for &v in block {
+            acc |= (v as u64) << bits;
+            bits += bw;
+            while bits >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                bits -= 8;
+            }
+        }
+        if bits != 0 {
+            out.push(acc as u8);
+        }
+    }
+    out
+}

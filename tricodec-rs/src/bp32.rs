@@ -1,60 +1,171 @@
-//! BP32 blocks used by map chunk format v3.
+//! BP32 blocks of map chunk format v3 (§4.3 of "Map Chunk Format v3"): a stream of
+//! `u32` values in blocks of 32 (the last one 1 to 32), each a byte of bit width
+//! `bw <= 32` then the values packed tightly in little-endian bit order, the padding
+//! bits of the last byte zero.
+//!
+//! Decoding works a block at a time on a window of 136 bytes (the block's at most 128
+//! payload bytes and 8 more): in place when the stream has that many bytes left,
+//! else copied into a zeroed buffer (the last blocks of a stream). Value `i` is then one
+//! unaligned 64-bit load at byte `(i * bw) / 8`, a shift and a mask: no branch, no
+//! bounds check per value (the byte index is masked to the window). Full blocks are
+//! monomorphised per width (the shifts constant). On wasm32 with `simd128`, blocks up to
+//! 25 bits wide are unpacked four values at a time ([`simd`]).
+//!
+//! Every check is kept: width, truncated header or payload, non-zero padding bits,
+//! exact stream end.
 
 use crate::Error;
 
-/// Decodes exactly `count` unsigned values from a BP32 stream.
-pub fn decode(bytes: &[u8], count: usize, out: &mut [u32]) -> Result<usize, Error> {
-    if out.len() < count {
-        return Err(Error::Output);
+/// The bytes a block's values are read from: its payload (at most `4 * 32`) and 8
+/// more, so that a 64-bit load at any value's first byte stays inside.
+const WINDOW: usize = 136;
+
+/// Mask of the low `bw` bits (`bw <= 32`).
+#[inline(always)]
+fn mask(bw: u32) -> u64 {
+    (1u64 << bw) - 1
+}
+
+#[inline(always)]
+fn load64(w: &[u8; WINDOW], at: usize) -> u64 {
+    // `at <= 127` (masked), so `at + 8 <= 135 < WINDOW`: the check folds away.
+    let at = at & 127;
+    u64::from_le_bytes(w[at..at + 8].try_into().unwrap())
+}
+
+/// 32 values of a block of constant width `BW` (1 to 32).
+#[inline(always)]
+fn unpack32<const BW: u32>(w: &[u8; WINDOW], out: &mut [u32; 32]) {
+    let m = mask(BW);
+    for (i, o) in out.iter_mut().enumerate() {
+        let bit = i * BW as usize;
+        *o = ((load64(w, bit >> 3) >> (bit & 7)) & m) as u32;
+    }
+}
+
+/// The first `n` values of a block of width `bw` (1 to 32), into `out[..n]`.
+#[inline(always)]
+fn unpack_n(w: &[u8; WINDOW], bw: u32, n: usize, out: &mut [u32; 32]) {
+    let m = mask(bw);
+    for (i, o) in out.iter_mut().enumerate().take(n) {
+        let bit = i * bw as usize;
+        *o = ((load64(w, bit >> 3) >> (bit & 7)) & m) as u32;
+    }
+}
+
+macro_rules! dispatch {
+    ($bw:expr, $w:expr, $out:expr, [$($k:literal)*]) => {
+        match $bw {
+            $($k => unpack32::<$k>($w, $out),)*
+            _ => unreachable_width(),
+        }
+    };
+}
+
+#[cold]
+fn unreachable_width() {}
+
+/// 32 values of a full block of width `bw` (1 to 32).
+#[inline]
+pub fn unpack_full(w: &[u8; WINDOW], bw: u32, out: &mut [u32; 32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if bw <= simd::MAX_BW {
+        return simd::unpack32(w, bw, out);
+    }
+    dispatch!(bw, w, out, [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32])
+}
+
+/// A reader of a BP32 stream, block by block (the values of each block in a buffer).
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    left: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// A reader of `count` values from the whole of `bytes`.
+    pub fn new(bytes: &'a [u8], count: usize) -> Self {
+        Reader { bytes, at: 0, left: count }
     }
 
-    let mut at = 0usize;
-    let mut dst = 0usize;
-    while dst < count {
-        let bw = *bytes.get(at).ok_or(Error::Varint)? as usize;
-        at += 1;
+    /// Values still to read.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The next block into `out`: its number of values (`1..=32`), or `Ok(0)` once all
+    /// values are read and the stream ends exactly there.
+    #[inline]
+    pub fn block(&mut self, out: &mut [u32; 32]) -> Result<usize, Error> {
+        if self.left == 0 {
+            return if self.at == self.bytes.len() { Ok(0) } else { Err(Error::Mismatch) };
+        }
+        let bytes = self.bytes;
+        let bw = *bytes.get(self.at).ok_or(Error::Varint)? as u32;
         if bw > 32 {
             return Err(Error::Container);
         }
-        let n = core::cmp::min(32, count - dst);
-        let payload = (n * bw + 7) / 8;
-        let end = at.checked_add(payload).ok_or(Error::Container)?;
-        let data = bytes.get(at..end).ok_or(Error::Varint)?;
+        let at = self.at + 1;
+        let n = self.left.min(32);
+        let payload = (n * bw as usize).div_ceil(8);
+        if payload > bytes.len() - at {
+            return Err(Error::Varint);
+        }
         if bw == 0 {
-            for v in &mut out[dst..dst + n] {
-                *v = 0;
-            }
+            out[..n].fill(0);
         } else {
-            let mut bit = 0usize;
-            for i in 0..n {
-                let mut value = 0u32;
-                for j in 0..bw {
-                    if data[(bit + j) / 8] & (1 << ((bit + j) & 7)) != 0 {
-                        value |= 1u32 << j;
-                    }
+            let mut copy = [0u8; WINDOW];
+            let w: &[u8; WINDOW] = match bytes.get(at..at + WINDOW) {
+                Some(s) => s.try_into().unwrap(),
+                None => {
+                    copy[..payload].copy_from_slice(&bytes[at..at + payload]);
+                    &copy
                 }
-                out[dst + i] = value;
-                bit += bw;
-            }
-            if bit & 7 != 0 {
-                let last = data[data.len() - 1];
-                let mask = !((1u8 << (bit & 7)) - 1);
-                if last & mask != 0 {
+            };
+            if n == 32 {
+                unpack_full(w, bw, out);
+            } else {
+                unpack_n(w, bw, n, out);
+                let bits = n * bw as usize;
+                if bits & 7 != 0 && w[payload - 1] >> (bits & 7) != 0 {
                     return Err(Error::Container);
                 }
             }
         }
-        at = end;
+        self.at = at + payload;
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+/// Decodes exactly `count` values from the whole of `bytes` into `out[..count]`.
+/// The number of bytes read (`bytes.len()`).
+pub fn decode(bytes: &[u8], count: usize, out: &mut [u32]) -> Result<usize, Error> {
+    if out.len() < count {
+        return Err(Error::Output);
+    }
+    let mut r = Reader::new(bytes, count);
+    let mut dst = 0;
+    let mut buf = [0u32; 32];
+    loop {
+        // Straight into the output when it has room for a whole block.
+        let n = match out.get_mut(dst..dst + 32) {
+            Some(o) => r.block(o.try_into().unwrap())?,
+            None => {
+                let n = r.block(&mut buf)?;
+                out[dst..dst + n].copy_from_slice(&buf[..n]);
+                n
+            }
+        };
+        if n == 0 {
+            return Ok(bytes.len());
+        }
         dst += n;
     }
-    if at != bytes.len() {
-        return Err(Error::Mismatch);
-    }
-    Ok(at)
 }
 
 /// Decodes a signed 32-bit zigzag value.
-#[inline]
+#[inline(always)]
 pub fn unzigzag32(value: u32) -> i32 {
     ((value >> 1) as i32) ^ -((value & 1) as i32)
 }
@@ -77,61 +188,62 @@ pub fn uleb128(bytes: &[u8], at: &mut usize) -> Result<u64, Error> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::decode;
-    use std::vec;
-    use std::vec::Vec;
+/// Four values at a time with `simd128` (wasm32): for value `i` of a group of four, the
+/// four bytes from its first byte gathered into lane `i` (`i8x16.swizzle` of a 16-byte
+/// load at the group's first byte), shifted left by `7 - s` (a multiply: wasm has no
+/// per-lane shift) where `s < 8` is its bit offset in that byte, then right by 7 for
+/// all lanes, and masked. Lanes hold 32 bits, so `7 + bw <= 32`: widths up to 25. The
+/// pattern repeats every 8 values (`8 * bw` bits is a whole number of bytes), so the
+/// swizzles and multipliers of the two group phases are made once per block.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub mod simd {
+    use super::WINDOW;
+    use core::arch::wasm32::*;
 
-    fn encode(values: &[u32]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for block in values.chunks(32) {
-            let bw = block.iter().copied().max().map_or(0, |v| 32 - v.leading_zeros()) as usize;
-            out.push(bw as u8);
-            let mut bits = 0usize;
-            let mut acc = 0u64;
-            for &v in block {
-                acc |= (v as u64) << bits;
-                bits += bw;
-                while bits >= 8 {
-                    out.push(acc as u8);
-                    acc >>= 8;
-                    bits -= 8;
-                }
+    /// The widest block done here.
+    pub const MAX_BW: u32 = 25;
+
+    #[inline(always)]
+    fn group(bw: usize, first: usize) -> (v128, v128, usize) {
+        let base = (first * bw) >> 3;
+        let mut idx = [0u8; 16];
+        let mut mul = [0u32; 4];
+        for k in 0..4 {
+            let bit = (first + k) * bw;
+            let o = (bit >> 3) - base;
+            for j in 0..4 {
+                idx[4 * k + j] = (o + j) as u8;
             }
-            if bits != 0 {
-                out.push(acc as u8);
-            }
+            mul[k] = 1 << (7 - (bit & 7));
         }
-        out
+        (
+            u8x16(idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6], idx[7], idx[8], idx[9], idx[10], idx[11], idx[12], idx[13], idx[14], idx[15]),
+            u32x4(mul[0], mul[1], mul[2], mul[3]),
+            base,
+        )
     }
 
-    #[test]
-    fn round_trips_partial_blocks_and_widths() {
-        let mut values = Vec::new();
-        for i in 0..97 {
-            values.push(match i % 5 {
-                0 => 0,
-                1 => 1,
-                2 => 0x1234,
-                3 => 0x8000_0000,
-                _ => u32::MAX,
-            });
+    /// 32 values of a full block of width `bw` (1 to [`MAX_BW`]).
+    #[inline]
+    pub fn unpack32(w: &[u8; WINDOW], bw: u32, out: &mut [u32; 32]) {
+        let bw = bw as usize;
+        let (i0, m0, _) = group(bw, 0);
+        let (i1, m1, b1) = group(bw, 4);
+        let mask = u32x4_splat(((1u64 << bw) - 1) as u32);
+        for g in 0..4 {
+            // Values 8g .. 8g+3 start at byte g * bw; 8g+4 .. 8g+7 at g * bw + b1.
+            let a = g * bw;
+            for (off, idx, mul, slot) in [(a, i0, m0, 8 * g), (a + b1, i1, m1, 8 * g + 4)] {
+                // `off + 16 <= 3 * 25 + 13 + 16 < WINDOW`.
+                let src: &[u8; 16] = w[off & 127..(off & 127) + 16].try_into().unwrap();
+                // SAFETY: `src` is 16 readable bytes; v128_load has no alignment need.
+                let v = unsafe { v128_load(src.as_ptr() as *const v128) };
+                let v = i8x16_swizzle(v, idx);
+                let v = v128_and(u32x4_shr(i32x4_mul(v, mul), 7), mask);
+                let dst: &mut [u32; 4] = (&mut out[slot..slot + 4]).try_into().unwrap();
+                // SAFETY: `dst` is 16 writable bytes.
+                unsafe { v128_store(dst.as_mut_ptr() as *mut v128, v) };
+            }
         }
-        let bytes = encode(&values);
-        let mut out = vec![0; values.len()];
-        decode(&bytes, values.len(), &mut out).unwrap();
-        assert_eq!(out, values);
-    }
-
-    #[test]
-    fn rejects_non_zero_padding_and_trailing_bytes() {
-        let mut bytes = encode(&[1, 2, 3]);
-        *bytes.last_mut().unwrap() |= 0x80;
-        let mut out = [0; 3];
-        assert!(decode(&bytes, 3, &mut out).is_err());
-        let mut bytes = encode(&[1, 2, 3]);
-        bytes.push(0);
-        assert!(decode(&bytes, 3, &mut out).is_err());
     }
 }

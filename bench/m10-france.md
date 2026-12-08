@@ -1352,3 +1352,393 @@ Options 1, 3 and 4 together bring the geometry to about 2.8 GB. With the labels
 (0.49 GB, a smaller share if their points get the same coding), the file is about
 3.3 GB before compression, and about 2.7–3.0 GB with deflate: roughly a third of today's
 size.
+
+## Map chunk v3, phase 1
+
+(Phase 1 of the user's document "Map Chunk Format v3" (§9): BP32 and the v3 chunk codec in
+OCaml and Rust, the manifest's chunk format, the browser's single-call decode. No change
+to the build pipeline's geometry: the v3 chunks are converted from the v2 chunks the
+pipeline makes, quantised to each tier's grid at conversion, `osmq render-chunks
+--format-v3`. Phase 2, the grid snapping in `tiers.ml`, is not started.)
+
+### Sizes, v2 against v3
+
+The same code built each map twice, with and without `--format-v3` (MB = 10^6 bytes;
+geometry chunks per tier from the manifest, as `osmq map-sizes` prints them; label
+chunks are the same in both).
+
+| Map | tier 0 | tier 1 | tier 2 | tier 3 | labels | data file | v3 / v2 |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| Monaco v2 | 0.00 | 0.01 | 0.07 | 0.49 | 0.03 | 0.61 | |
+| Monaco v3 | 0.00 | 0.00 | 0.02 | 0.15 | 0.03 | 0.22 | 35.7% |
+| Liechtenstein v2 | 0.00 | 0.22 | 1.40 | 4.62 | 0.19 | 6.43 | |
+| Liechtenstein v3 | 0.00 | 0.06 | 0.43 | 1.51 | 0.19 | 2.19 | 34.1% |
+| Luxembourg v2 | 0.01 | 3.55 | 23.88 | 62.73 | 3.07 | 93.26 | |
+| Luxembourg v3 | 0.00 | 0.99 | 7.56 | 21.60 | 3.07 | 33.24 | 35.6% |
+| Île-de-France v2 | 0.04 | 6.74 | 46.43 | 428.72 | 17.58 | 499.51 | |
+| Île-de-France v3 (converted, not built) | 0.01 | 1.90 | 14.29 | 121.27 | 17.58 | 155.04 | 31.0% |
+
+Île-de-France was not built twice: the machine had 6 to 7 GB available throughout,
+under the 8 GB required before starting a region-scale build. Its row is the existing
+v2 map (`osm-ng-scratch/webfr/idf-map`, chunks built on December 4, re-paged on
+December 5) and, for v3, the same chunks converted by `osmq map-sizes` with the
+conversion `render-chunks --format-v3` applies (`Map_chunk_v3.of_chunk` at the tier's
+quantum): the v3 chunk bytes exactly, not a manifest or a browser test. All 3,767
+geometry chunks convert.
+
+Geometry alone: 28.5% of v2 on Île-de-France (481.93 → 137.46 MB), 33.4% on Luxembourg
+(90.17 → 30.15 MB), 32.1% on Liechtenstein, 31.4% on Monaco. Points cost 2.7 to 3.3
+bytes each (breaks counted), against about 10 in v2. Where Luxembourg's v3 bytes go:
+pt_deltas 69.3%, pt_anchors 8.7%, feat_id_delta 8.7%, triangles 6.9%, groups 2.2%,
+part_lens 1.9%, the container 1.8%, the rest under 1% (Île-de-France: 63.7%, 11.5%,
+9.6%, 7.6%, 2.4%, 2.4%, 2.1%).
+
+Layouts (Luxembourg, tier 3): 4,839 `Raw` groups (fills without strokes, 2.97 M stored
+vertices), 7,936 `Open` (lines, 1.66 M), 568 `Closed` (rings, 221,499 features, 1.27 M
+stored vertices for 1.72 M GPU points). The conversion picks `Closed` when every part of
+a group is a ring (its last f32 point equal to its first, 4 points or more); no group
+mixes parts with and without breaks on any map built here. 1,389 ring parts are left in
+`Open` groups of tier 3 (groups that also hold open lines), each paying its closing
+vertex: negligible. Île-de-France, tier 3: 27,965 `Raw`, 49,598 `Open`, 4,040 `Closed`
+(3.32 M features, 23.2 M stored vertices for 29.9 M GPU points); 15,779 ring parts in
+`Open` groups.
+
+### BP32 decoding, before and after
+
+The first Rust decoder extracted one bit at a time; the first OCaml one went through an
+`Int64` accumulator. Now:
+
+- Rust (`tricodec-rs/src/bp32.rs`): a block at a time on a 136-byte window (in place,
+  or copied for the last blocks of a stream), value `i` one unaligned 64-bit load, a
+  shift and a mask, no bounds check per value; full blocks monomorphised per width; on
+  wasm32 with `simd128`, blocks up to 25 bits wide four values at a time (swizzle,
+  multiply as a per-lane shift, shift, mask). Every check is kept (width, truncation,
+  padding bits, exact end).
+- OCaml (`osm/render/format/bp32.ml`): native ints, natively a 64-bit load per value
+  for full blocks; an int accumulator otherwise; `Int64` only for widths above
+  `Sys.int_size - 8` (js_of_ocaml, wasm_of_ocaml). `decode_into` writes into a caller's
+  array.
+
+Luxembourg's v3 chunks (701 geometry chunks; part_lens, pt_anchors and pt_deltas:
+18,096,988 integers in 24.1 MB, mean width 10.6 bits, mostly 9 to 12): CPU time, best of
+7 passes, two runs alternating before and after (spread given).
+
+| Decoder | ns/integer | MB/s decoded (u32) |
+| :-- | --: | --: |
+| Rust native, bit at a time (before) | 9.3–10.1 | ≈410 |
+| Rust native, `bp32::decode` | 0.82–0.86 | ≈4,700 |
+| wasm in Node (V8), bit at a time (before) | 15.4–16.3 | 245–260 |
+| wasm, `bp32::decode`, scalar build (`SIMD=0`) | 1.25–1.26 | ≈3,180 |
+| wasm, `bp32::decode`, SIMD128 build (default) | 0.72–0.79 | 5,100–5,500 |
+| OCaml native, Int64 accumulator (before) | 4.10–4.20 | ≈960 |
+| OCaml native, `Bp32.decode` (allocates the array) | 2.91–2.94 | ≈1,370 |
+| OCaml native, `Bp32.decode_into` | 2.08–2.09 | ≈1,915 |
+
+Natively, the monomorphised full blocks measured the same as a generic loop (0.82–0.90
+ns); they are kept for wasm. The SIMD build is 21,057 bytes (8.8 kB gzipped), the scalar
+one 23,108, the module before 19,252.
+
+Whole chunks (`td_decode`: copy in, points and triangles out), Luxembourg:
+
+| | before | after |
+| :-- | --: | --: |
+| Rust native, v3 | 0.37–0.40 ms/chunk | 0.111–0.119 ms/chunk |
+| Rust native, points only (parse + `decode_points`) | 0.30–0.32 ms (22–24 ns/point) | 0.044–0.047 ms (3.3–3.6 ns/point) |
+| wasm in Node, v3 | 0.538–0.548 ms/chunk | 0.134–0.142 (SIMD), 0.146–0.155 (scalar) |
+| Rust native, v2 (triangles only) | 0.077 ms/chunk | 0.081 ms/chunk |
+| wasm in Node, v2 | 0.086 ms/chunk | 0.082 ms/chunk |
+| OCaml native, v3 `read` + `to_chunk` | | 0.25–0.26 ms/chunk (19–20 ns/point) |
+| OCaml native, v2 `Map_chunk.read` | | 0.080–0.083 ms/chunk |
+
+### In the browser
+
+The page reads the manifest's chunk format (manifest version 6). Format 3 with the wasm
+decoder (§5.3): `Map_chunk_v3.read_head` (header and groups, nothing decoded), one
+`td_decode` that writes the points and the indices into the module's memory, then
+`texSubImage2D` from a `Float32Array` view of that memory and `bufferData` from a
+`Uint16Array`/`Uint32Array` view: no copy on the OCaml side, the metadata sections left
+coded (`Map_chunk_v3.read_metadata` decodes them when asked; nothing asks yet).
+`decoder=ocaml` reads the whole chunk and converts it to format 2. Manifest version 5
+is read as format 2; a chunk format other than 2 or 3 is refused when the manifest is
+read.
+
+**Correctness.** Headless Chrome, 800×600, labels off, Luxembourg at seven views
+(z 9.3, 10.9, 11.8, 13.0, 13.9, 16.5, 18.5: tier 1's and tier 2's most detailed zooms
+included) and Monaco at three, each on a fresh page, with SwiftShader and with the
+GPU:
+
+- v3 with the wasm decoder against v3 with `decoder=ocaml`: every pixel equal at every
+  view, with both GLs; also against the js_of_ocaml build (`target=js`, 32-bit ints: the
+  other BP32 paths), wasm and OCaml decoders, at the first view of each map. The points
+  are also compared bit for bit outside the browser: OCaml against Rust native and wasm
+  (`tricodec-rs/tests/v3.rs`, `tricodec-rs/wasm-smoke.mjs`) on Monaco (57,252 points),
+  Liechtenstein (652,920) and Luxembourg (9,321,850 points, 5.3 M triangles).
+- v2 against v3 (both wasm): what quantisation changes. Pixels differing by more than
+  the antialiasing tolerance: 0.006% to 2.0% of the view (most at z 10.9, the 10 m grid
+  of tier 1 at its most detailed zoom: 9,668 pixels of 480,000; 292 at z 16.5). Pixels
+  that differ in a region that is uniform in v2 (a crack or a hole would show there): 29
+  at z 10.9, 3 at z 11.8, 1 at z 13.0, 0 elsewhere. Pixels of the background colour in
+  v3 and not in v2, against the reverse (SwiftShader; the GPU run gives the same
+  picture, 1,030 / 1,047 at z 10.9): 1,214 / 1,194 at z 10.9, 308 / 309 at z 9.3, 54 /
+  52 at z 13.0, 1 / 4 at z 16.5, 17 / 22 on Monaco's whole view: as many appear as
+  disappear, scattered single pixels (a map of them at z 10.9 shows no line), edges
+  moving by up to half a quantum. One-pixel gaps of background between two
+  non-background pixels, counted over the whole view (GPU): v2 12,580, v3 12,576 at z
+  10.9; 5,589 and 5,530 at z 9.3; within 1.5% of each other at every view (those are the
+  gaps the data already has, between polygons that do not share edges). No crack
+  measured. (Screenshots of every view and configuration, and the maps of the changed
+  background pixels: `osm-ng-scratch/v3/shots{,-gpu}/`.)
+
+**Decode timings** (the loader's per-chunk timings over the same views, GPU, each view
+on a fresh page, two rounds alternating the order; wall time with load average 2 to 4;
+read = parse, decode = triangles (v2) or `td_decode` (v3), upload = the rest):
+
+| Luxembourg, 276 chunks | kB/chunk | read | decode | upload | ms/chunk |
+| :-- | --: | --: | --: | --: | --: |
+| v2, wasm decoder | 123.0 | 0.140 | 0.195 | 0.387 | 0.722 |
+| v3, wasm decoder | 37.0 | 0.043 | 0.291 | 0.341 | 0.674 |
+| v2, `decoder=ocaml` | 123.0 | 0.134 | 0.699 | 0.561 | 1.394 |
+| v3, `decoder=ocaml` | 37.0 | 0.820 | 0.603 | 0.456 | 1.879 |
+
+On Monaco (30 chunks): v2 wasm 1.02 ms/chunk, v3 wasm 1.06; OCaml 1.39 and 2.48. With
+SwiftShader (uploads in software, 9 to 37 ms per chunk) read + decode is v2 0.44 ms,
+v3 0.48 ms per chunk (wasm). So v3 costs the main thread what v2 did with the wasm
+decoder (the points' decode, about 0.1 ms per chunk, is paid back by a smaller read
+and copy), for a third of the bytes. The OCaml decoder (wasm_of_ocaml) pays 0.8 ms per
+chunk for BP32 and the conversion: it stays a fallback.
+
+**Offline store** (`web/test/offline.sh`, which keys chunks by their hash and does not
+look inside): passes on v2 data (Luxembourg and Paris, the regenerated Monaco, the small
+cap, the region download, the benchmark), and on v3 Luxembourg (the same steps; the
+regenerated-data step still uses its v2 Monaco): the store holds what the page read,
+pixels offline equal to online, the small cap evicts and refetches, the region download
+completes and draws offline. The cold load fetches 1.00 MB of map ranges instead of
+2.71, and the store holds 2.29 MB after it instead of 4.00 (routing included in both).
+
+### Format variants measured (not implemented)
+
+`osmq map-sizes --variants` (`tools/map_variants.ml`) recodes the points of every chunk
+read and counts exact bytes; nothing in the format changes. The baseline is
+`pt_anchors` + `pt_deltas` as stored: recomputed, it equals the stored sections to the
+byte on every tier. Luxembourg: all 701 geometry chunks of the v3 map. Île-de-France:
+all 3,767 geometry chunks of the existing v2 map (`osm-ng-scratch/webfr/idf-map`),
+converted in memory exactly as `render-chunks --format-v3` converts
+(`Map_chunk_v3.of_chunk` at the tier's quantum): the whole region rather than a sample.
+Categories: buildings; roads; landuse+water (landuse/natural and water classes);
+"all" also holds boundaries, rail and the rest. kB = 10^3 bytes; percentages against
+the baseline of the same row.
+
+**1, 2. BP32 blocks and a second-order predictor.** `xy`: a width byte for the 16 x
+values of a block and one for its 16 y values (the values are interleaved x, y).
+`pfor`: patched blocks (per block the width b that minimises its bytes; the values
+wider than b are exceptions: an exception count byte, the block's widest width, a
+position byte per exception, then their high bits packed; a block without exceptions is
+BP32's). `pfor xy`: both, each half patched. `dd`: delta of deltas from a part's third
+vertex on, everywhere, or per group when the group's own stream is smaller (a flag per
+group, not counted).
+
+| Luxembourg | values | base kB | xy | pfor | pfor xy | dd always | dd per group | groups won |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 716,808 | 677.4 | −0.7% | −1.4% | −0.9% | +3.0% | −0.2% | 119 / 374 |
+| tier 2 | 4,787,720 | 5,713.9 | −1.1% | −1.7% | −1.4% | +0.5% | −0.4% | 1,376 / 4,503 |
+| tier 3 | 11,809,208 | 17,118.8 | −1.0% | −1.6% | −1.4% | +0.0% | −0.7% | 5,321 / 13,343 |
+| tier 3 buildings | 2,540,986 | 3,247.4 | +0.1% | −1.0% | −0.1% | +2.4% | 0.0% | 0 / 487 |
+| tier 3 roads | 2,561,726 | 3,805.2 | −1.4% | −1.8% | −1.7% | −1.6% | −1.7% | 3,347 / 7,266 |
+| tier 3 landuse+water | 6,023,718 | 9,120.6 | −1.2% | −1.7% | −1.5% | +0.2% | −0.2% | 1,383 / 4,418 |
+| all tiers | 17,315,218 | 23,512.2 | −1.1% | −1.6% | −1.4% | +0.2% | −0.6% | 6,816 / 18,224 |
+| roads | 3,542,166 | 4,994.2 | −1.3% | −1.8% | −1.6% | −1.4% | −1.6% | 4,247 / 9,591 |
+| landuse+water | 10,362,588 | 14,092.5 | −1.1% | −1.7% | −1.4% | +0.6% | −0.2% | 1,780 / 6,400 |
+
+| Île-de-France | values | base kB | xy | pfor | pfor xy | dd always | dd per group | groups won |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 1,301,086 | 1,332.7 | −1.2% | −2.7% | −2.0% | +1.7% | −0.2% | 270 / 809 |
+| tier 2 | 8,297,240 | 10,483.5 | −1.3% | −2.5% | −1.9% | +0.3% | −0.3% | 3,074 / 10,595 |
+| tier 3 | 70,791,840 | 91,501.2 | −0.8% | −1.8% | −1.3% | +0.8% | −0.4% | 30,491 / 81,603 |
+| tier 3 buildings | 46,353,734 | 55,717.6 | −0.2% | −1.2% | −0.5% | +1.9% | −0.0% | 17 / 3,358 |
+| tier 3 roads | 13,147,112 | 19,275.6 | −1.6% | −2.7% | −2.4% | −1.2% | −1.2% | 20,751 / 47,650 |
+| tier 3 landuse+water | 9,425,626 | 13,555.2 | −1.5% | −3.0% | −2.5% | −0.2% | −0.7% | 6,970 / 22,790 |
+| all tiers | 80,395,812 | 103,325.7 | −0.8% | −1.9% | −1.3% | +0.8% | −0.4% | 33,838 / 93,012 |
+| roads | 16,984,880 | 24,126.8 | −1.6% | −2.6% | −2.2% | −1.0% | −1.1% | 22,821 / 53,621 |
+| landuse+water | 14,302,624 | 19,367.9 | −1.5% | −3.0% | −2.4% | +0.2% | −0.5% | 7,749 / 26,684 |
+
+Decode cost (expected, not measured): `xy` makes a block two runs of 16 values with
+their own widths, interleaved on output: about the work of one block of 32. `pfor`
+adds, per block with exceptions, a second pass that ORs the high bits into scattered
+positions: a branch per block and a few scattered writes. Neither is worth 1 to 2%.
+The second-order predictor helps roads only (dense, smoothly curving lines) and loses
+on rings and buildings.
+
+**4, 5. Role-separated streams** (each its own BP32 stream; kB). `anchors`: the
+features' first vertices as stored. `start`: the first vertex of later parts. `ring`:
+the vertices of `Closed` and `Raw` parts that are not corners. `corner`: the 4th
+vertex of a 4-vertex ring (a building's last corner), coded as its residual against
+the parallelogram p1 + p3 − p2 (`plain`: its plain delta, for comparison). `line2`: a
+line's second vertex. `line`: later line vertices, plain, extrapolated
+(2 p[i−1] − p[i−2]) always, or only in parts of 6 vertices or more. `roles`: the sum of
+the streams, against the single stream; `corners`: the number of 4-vertex rings, and
+the share of them whose residual is exactly 0 on both axes.
+
+| Luxembourg | anchors | ring | corner (plain) | line2 | line / extrap / extrap6 | roles | roles extrap | roles extrap6 | corners (residual 0) |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 75.5 | 555.8 | 4.9 (5.4) | 8.8 | 32.0 / 31.1 / 31.2 | −0.0% | −0.2% | −0.2% | 2,877 (0.6%) |
+| tier 2 | 624.4 | 3,926.4 | 32.1 (37.5) | 173.9 | 949.4 / 929.9 / 930.9 | −0.1% | −0.4% | −0.4% | 15,889 (4.9%) |
+| tier 3 | 1,926.4 | 10,560.1 | 181.5 (351.3) | 421.8 | 3,855.2 / 3,753.0 / 3,755.6 | −0.9% | −1.5% | −1.5% | 139,859 (33.5%) |
+| tier 3 buildings | 696.5 | 2,274.0 | 129.1 (287.2) | 0 | 0 | −4.5% | −4.5% | −4.5% | 117,114 (36.5%) |
+| tier 3 roads | 474.1 | 494.3 | 0.5 (0.6) | 350.4 | 2,482.8 / 2,422.8 / 2,424.7 | +0.1% | −1.5% | −1.5% | 182 (8.8%) |
+| tier 3 landuse+water | 725.7 | 7,766.6 | 48.9 (60.2) | 50.7 | 519.4 / 505.8 / 506.3 | −0.1% | −0.2% | −0.2% | 21,492 (17.0%) |
+| all tiers | 2,626.8 | 15,042.7 | 218.5 (394.1) | 604.9 | 4,837.3 / 4,714.7 / 4,718.3 | −0.7% | −1.2% | −1.2% | 158,625 (30.0%) |
+
+| Île-de-France | anchors | ring | corner (plain) | line2 | line / extrap / extrap6 | roles | roles extrap | roles extrap6 | corners (residual 0) |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 165.2 | 990.6 | 7.9 (9.0) | 68.7 | 99.9 / 97.6 / 98.3 | −0.0% | −0.2% | −0.1% | 4,514 (1.8%) |
+| tier 2 | 1,684.0 | 4,927.1 | 76.7 (100.8) | 947.0 | 2,817.2 / 2,803.6 / 2,798.1 | −0.2% | −0.3% | −0.4% | 43,430 (15.3%) |
+| tier 3 | 13,952.8 | 57,269.4 | 1,897.2 (3,526.3) | 2,374.6 | 14,421.3 / 14,177.9 / 14,180.4 | −1.6% | −1.9% | −1.9% | 1,495,105 (13.6%) |
+| tier 3 buildings | 9,708.2 | 42,869.8 | 1,691.6 (3,208.0) | 0 | 0 | −2.5% | −2.5% | −2.5% | 1,373,832 (12.4%) |
+| tier 3 roads | 2,789.9 | 2,509.1 | 4.0 (5.2) | 2,167.1 | 11,804.5 / 11,618.0 / 11,618.9 | +0.1% | −0.8% | −0.8% | 1,697 (10.3%) |
+| tier 3 landuse+water | 1,207.7 | 11,514.9 | 170.4 (267.7) | 61.8 | 512.9 / 495.2 / 495.5 | −0.6% | −0.8% | −0.8% | 106,068 (27.2%) |
+| all tiers | 15,804.8 | 63,188.3 | 1,981.8 (3,636.2) | 3,392.7 | 17,340.5 / 17,081.2 / 17,078.9 | −1.4% | −1.7% | −1.7% | 1,543,049 (13.6%) |
+
+(The `start` stream is under 130 kB everywhere and left out.) Separating the roles
+alone gains little: a stream of its own costs a partial last block, and a role's widths
+are close to its neighbours'. The parallelogram is the one clear gain: it halves the
+corners' bytes on both maps (buildings −4.5% on Luxembourg, −2.5% on Île-de-France,
+where fewer buildings have 4 corners: 1.37 M of 3.32 M, against 117,114 of 221,409);
+the residual is exactly 0 for 36.5% of Luxembourg's tier-3 building corners and 12.4%
+of Île-de-France's. Line extrapolation
+gains 2.5% (Luxembourg) and 1.5% (Île-de-France) of the line stream, and nothing more
+from the 6-vertex threshold; it is item 2's predictor restricted to lines, and gets
+most of what `dd per group` gets on roads (−1.4% against −1.6%; −0.7% against −1.1%)
+without a choice per group.
+
+**6. Rice coding** per role and per axis: for each chunk, role and axis, the best k in
+0..15 (a parameter byte each), the quotient in unary then k bits; a quotient of 16 or
+more as an escape: 16 unary digits, 6 bits of length, then v − 16·2^k in that many
+bits. Against the same role streams in BP32:
+
+| Luxembourg | BP32 roles | Rice roles | BP32 roles extrap | Rice roles extrap |
+| :-- | --: | --: | --: | --: |
+| tier 1 | 677.1 | 582.9 (−13.9%) | 676.1 | 582.1 (−14.1%) |
+| tier 2 | 5,709.2 | 5,013.2 (−12.3%) | 5,689.6 | 4,994.7 (−12.6%) |
+| tier 3 | 16,957.3 | 15,555.7 (−9.1%) | 16,855.1 | 15,440.6 (−9.8%) |
+| tier 3 buildings | 3,100.4 | 2,792.7 (−14.0%) | 3,100.4 | 2,792.7 (−14.0%) |
+| tier 3 roads | 3,807.4 | 3,419.6 (−10.1%) | 3,747.5 | 3,349.2 (−12.0%) |
+| tier 3 landuse+water | 9,112.4 | 8,229.3 (−9.8%) | 9,098.8 | 8,215.8 (−9.9%) |
+| all tiers | 23,345.6 | 21,153.8 (−10.0%) | 23,223.0 | 21,019.3 (−10.6%) |
+
+(Percentages against the baseline single stream: 23,512.2 kB and, below, 103,325.7 kB.)
+
+| Île-de-France | BP32 roles | Rice roles | BP32 roles extrap | Rice roles extrap |
+| :-- | --: | --: | --: | --: |
+| tier 1 | 1,332.4 | 1,146.1 (−14.0%) | 1,330.1 | 1,144.0 (−14.2%) |
+| tier 2 | 10,464.9 | 9,263.2 (−11.6%) | 10,451.3 | 9,280.3 (−11.5%) |
+| tier 3 | 90,023.2 | 82,825.0 (−9.5%) | 89,779.8 | 82,703.0 (−9.6%) |
+| tier 3 buildings | 54,325.6 | 48,107.2 (−13.7%) | 54,325.6 | 48,107.2 (−13.7%) |
+| tier 3 roads | 19,298.5 | 17,294.0 (−10.3%) | 19,112.0 | 17,195.5 (−10.8%) |
+| tier 3 landuse+water | 13,469.0 | 12,339.4 (−9.0%) | 13,451.3 | 12,319.3 (−9.1%) |
+| all tiers | 101,828.7 | 93,241.8 (−9.8%) | 101,569.4 | 93,134.8 (−9.9%) |
+
+Decode cost, measured on one stream only (Luxembourg's zigzagged deltas as one sequence,
+15,759,774 values, one k per chunk and axis: a scalar Rust decoder, an unaligned 64-bit
+load per value and `trailing_zeros` for the quotient, both codings checked by decoding;
+CPU time, best of 7, two runs): Rice 3.65–3.66 ns/value at 9.60 bits/value, BP32
+(`bp32::decode`) 0.78–0.80 ns/value at 10.60 bits/value. Per role it would be the same
+loop with more k. So Rice saves about 10% of the points (2.5 MB of Luxembourg's 30.1 MB
+of geometry, 8%; 10.2 MB of Île-de-France's 137.5, 7%) for 4.6 times the decode time of
+the points: about 0.07 ms more per chunk natively (24,700 values per chunk), on top of
+`td_decode`'s 0.11 ms, and it has no SIMD form (each value's position depends on the
+previous one).
+
+**7. Runs shared between features.** Runs of 3 or more stored vertices equal (after
+quantisation) to a run of an earlier feature of the same chunk, in either direction:
+the shared borders of adjacent polygons. A greedy estimate (each vertex starts the
+longest run found through a hash of directed edges, at most 16 candidates). `bytes`:
+what the run's vertices cost in the BP32 streams today (their blocks' widths);
+`saved`: that minus 4 bytes per run, the coordinator's figure for a reference. It
+ignores that the vertex after a run then needs its delta from the run's end (about
+the same as today).
+
+| Luxembourg, all tiers | stored vertices | in runs | share | runs | bytes kB | saved kB |
+| :-- | --: | --: | --: | --: | --: | --: |
+| landuse/natural | 4,724,526 | 1,200,471 | 25.4% | 212,408 | 3,347.0 | 2,497.3 |
+| water | 456,768 | 20,802 | 4.6% | 3,555 | 56.4 | 42.2 |
+| boundaries | 372,795 | 186,657 | 50.1% | 2,788 | 500.0 | 488.8 |
+| buildings | 1,270,493 | 10,303 | 0.8% | 2,873 | 25.2 | 13.7 |
+| roads | 1,771,083 | 238,107 | 13.4% | 45,378 | 665.2 | 483.7 |
+| all | 8,657,609 | 1,656,863 | 19.1% | 267,093 | 4,595.2 | 3,526.8 |
+
+Per tier: 7.3% of tier 1's landuse/natural vertices, 22.8% of tier 2's, 29.1% of tier
+3's; boundaries 31.2% and 54.9% in tiers 2 and 3.
+
+| Île-de-France, all tiers | stored vertices | in runs | share | runs | bytes kB | saved kB |
+| :-- | --: | --: | --: | --: | --: | --: |
+| landuse/natural | 6,027,342 | 1,029,219 | 17.1% | 127,147 | 2,843.8 | 2,335.2 |
+| water | 1,123,970 | 23,301 | 2.1% | 2,049 | 61.7 | 53.5 |
+| boundaries | 770,436 | 352,794 | 45.8% | 15,229 | 1,076.7 | 1,015.8 |
+| buildings | 23,176,867 | 811,690 | 3.5% | 231,270 | 1,905.3 | 980.3 |
+| roads | 8,492,440 | 397,986 | 4.7% | 57,003 | 1,060.4 | 832.4 |
+| all | 40,197,906 | 2,621,633 | 6.5% | 433,740 | 6,966.2 | 5,231.3 |
+
+Île-de-France per tier: landuse/natural 13.2%, 14.0% and 18.9% in tiers 1 to 3,
+boundaries 41.4% and 48.3% in tiers 2 and 3, tier 3's buildings 3.5% (terraced
+buildings sharing walls). What is shared: the borders of adjacent landuse polygons, and
+boundaries drawn along them. The saving depends on the map: 3.5 MB of 23.5 on
+Luxembourg (15% of the points, the largest measured here), 5.2 MB of 103.3 on
+Île-de-France (5.1%), where buildings, which share little, are most of the points. It
+costs no decode time per value (a run is a copy), but the decoder would need a
+reference into its own output.
+
+**3. Container overhead** (kB; share of the chunks' bytes): the 32-byte header and the
+48-byte section entries, the padding to 64 bytes, the groups table (9 × i32 per group),
+the chunk section (8 f64). Alternatives: sections unaligned and the groups table as
+varints (class, bucket + layout in one byte, the three counts; the firsts are implied);
+and also a compact section table (12 bytes, then a varint length per section, the
+sections in a fixed order).
+
+| Luxembourg | file kB | header + table | padding | groups | chunk | overhead | unaligned + varint groups | + compact table |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 986.6 | 14.3 | 6.4 | 13.5 | 1.8 | 36.0 (3.6%) | 18.5 (1.9%) | 5.0 (0.5%) |
+| tier 2 | 7,560.2 | 94.7 | 49.4 | 162.1 | 11.8 | 318.0 (4.2%) | 133.2 (1.8%) | 44.1 (0.6%) |
+| tier 3 | 21,597.6 | 249.3 | 128.2 | 480.3 | 31.2 | 889.0 (4.1%) | 358.8 (1.7%) | 124.5 (0.6%) |
+| all | 30,148.1 | 358.9 | 184.1 | 656.1 | 44.9 | 1,244.0 (4.1%) | 511.1 (1.7%) | 173.7 (0.6%) |
+
+| Île-de-France | file kB | header + table | padding | groups | chunk | overhead | unaligned + varint groups | + compact table |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| tier 1 | 1,895.6 | 26.6 | 11.4 | 29.1 | 3.3 | 70.5 (3.7%) | 35.2 (1.9%) | 10.2 (0.5%) |
+| tier 2 | 14,285.2 | 182.3 | 93.6 | 381.4 | 22.8 | 680.1 (4.8%) | 268.1 (1.9%) | 96.8 (0.7%) |
+| tier 3 | 121,269.1 | 1,719.3 | 891.5 | 2,937.7 | 214.9 | 5,763.4 (4.8%) | 2,399.4 (2.0%) | 781.8 (0.6%) |
+| all | 137,462.9 | 1,928.7 | 996.8 | 3,348.4 | 241.1 | 6,515.0 (4.7%) | 2,703.4 (2.0%) | 888.9 (0.6%) |
+
+**Summary** (savings of the point bytes, Luxembourg / Île-de-France, unless stated):
+
+1. Rice per role with extrapolated lines: −10.6% / −9.9%, at 4.6 times the points'
+   decode time (about +0.07 ms per chunk natively) and no SIMD.
+2. Runs shared between features: −15% / −5.1%, no per-value cost; needs a run
+   reference in the stream and a copy in the decoder. A greedy estimate.
+3. Container: −2.4 / −2.7 points of the whole chunk bytes with unaligned sections and
+   varint groups, −3.5 / −4.1 with a compact section table too. The 64-byte alignment
+   is for typed views of the sections in place; the wasm decoder copies the chunk
+   into its memory anyway.
+4. Parallelogram corners: −0.7% / −1.6% overall (buildings −4.5% / −2.5%); line
+   extrapolation: −0.5% / −0.3% overall (roads −1.4% / −0.7%). Both cheap to decode.
+5. PFOR: −1.6% / −1.9%; per-half widths −1.1% / −0.8%. Cheap or nearly, small.
+6. Second-order prediction per group: −0.6% / −0.4%; always: worse.
+
+### What phase 2 needs
+
+- **Snapping before clipping and triangulation** (`osm/render/tiers.ml`): today the v3
+  points are the v2 f32 points rounded to the tier's grid after triangulation. Shared
+  vertices stay shared (equal inputs round equally), but a vertex lying on another
+  feature's edge (a T-junction, a clip point on a chunk border computed in each chunk's
+  float frame) moves by up to half a quantum independently: hairline cracks are
+  possible in principle (none measured in the browser, above). Snapping the sources to the
+  global grid first removes that, and makes triangulation see the points it will draw.
+- **Degenerate parts after snapping**: at 10 m (tiers 0 and 1), short edges collapse;
+  rings of fewer than 3 distinct points, repeated consecutive points and zero-area
+  triangles must be dropped before triangulation (Tri_codec refuses a triangle that
+  repeats a point and falls back to explicit indices).
+- **Layout per group decided by the builder**: the conversion infers `Closed` from the
+  data (every part a ring); the builder knows which groups are rings and could also
+  store fill-only multi-ring polygons as parts instead of one `Raw` run.
+- **Chunk boxes and the manifest**: the manifest entry already uses the box of the
+  quantised points; with snapping at build time, the tree's boxes come from the same.
+- **Label chunks** stay v1 (phase 4), and the content hashes BLAKE2b (§7, not started).

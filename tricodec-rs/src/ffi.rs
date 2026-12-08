@@ -20,38 +20,39 @@
 //!
 //! The module has one region of its linear memory, past everything else it
 //! uses (on wasm32: from the end of the memory at the first `td_reserve`;
-//! the module has no allocator), holding four arenas, each starting at a
+//! the module has no allocator), holding these arenas, each starting at a
 //! multiple of 64 bytes:
 //!
 //! ```text
 //! input      chunk_bytes
-//! points     8 * max_points
-//! indices    4 * max_indices
-//! feat_point 4 * max_features
-//! part_lens  4 * max_points
-//! extra      4 * max_features
-//! values     4 * (2 * max_points)
-//! groups     32 * max_features
-//! walk       4 * (max_indices / 3 + 2)
-//! stack      4 * (max_indices / 3 + 2)
+//! points     8 * max_points             unpacked points (f32 x, y), v3 chunks
+//! indices    4 * max_indices            u16 or u32 indices
+//! feat_point 4 * max_features           scratch: first point of every feature (v3)
+//! extra      4 * max_features           scratch: extra parts of every feature (v3)
+//! part_lens  4 * max_points             scratch: part lengths (v3; parts <= points)
+//! values     8 * max_points             scratch: BP32 values (v3; 2 per stored vertex)
+//! walk       4 * (max_indices / 3 + 2)  scratch: Tri_codec walk
+//! stack      4 * (max_indices / 3 + 2)  scratch: Tri_codec stack
 //! ```
 //!
 //! Only `td_reserve` grows the memory, hence only it can detach typed-array
 //! views of `memory.buffer`: a caller reserves for the largest chunk it will
-//! decode (a manifest gives every chunk's length; `index_count` is bounded
-//! by the groups, `3 * triangles`), makes its views after that call, and
-//! keeps them until the next `td_reserve`. Reservations only grow (each
-//! arena is the largest asked so far), and a call asking no more than what
-//! is reserved changes nothing. A `td_reserve` that grows anything may move
-//! the output and scratch arenas (not the input arena's start, nor what it
-//! holds) and loses their contents: take `td_input()`, `td_points()`, and
-//! `td_indices()` again after it.
-//! again after it.
+//! decode (a manifest gives every chunk's length, points and features;
+//! `index_count` is bounded by the groups, `3 * triangles`), makes its views
+//! after that call, and keeps them until the next `td_reserve`. Reservations
+//! only grow (each arena is the largest asked so far), and a call asking no
+//! more than what is reserved changes nothing. A `td_reserve` that grows
+//! anything may move the output and scratch arenas (not the input arena's
+//! start, nor what it holds) and loses their contents: take `td_input()`,
+//! `td_points()`, and `td_indices()` again after it.
 //!
 //! Then per chunk: copy its bytes to `td_input()` (`Uint8Array.set`), call
-//! `td_decode(len)`, read points at `td_points()` and `n` indices at `td_indices()` as `Uint16Array` or
+//! `td_decode(len)`, read `n` indices at `td_indices()` as `Uint16Array` or
 //! `Uint32Array` (`td_index_bytes()`, or from the chunk's points: `u32` above
-//! 65,535 points), valid until the next `td_decode` or `td_reserve`.
+//! 65,535 points) and, for a chunk of format 3, `2 * td_point_count()` `f32` at
+//! `td_points()` (a chunk of format 2 has its points in its own `points`
+//! section: `td_point_count()` is 0 and the points arena is not written); valid
+//! until the next `td_decode` or `td_reserve`.
 //!
 //! # Error codes
 //!
@@ -94,16 +95,16 @@ fn round(x: u64) -> u64 {
 }
 
 /// Arena offsets from the region's start, and the region's length, in
-/// bytes (`u64`: no overflow for any `u32` arguments).
+/// bytes (`u64`: no overflow for any `u32` arguments). Each arena is exactly
+/// the length of the slice `decode_arenas` makes of it (rounded up to 64).
 #[derive(Clone, Copy)]
 struct Layout {
     points: u64,
     indices: u64,
     feat_point: u64,
-    part_lens: u64,
     extra: u64,
+    part_lens: u64,
     values: u64,
-    groups: u64,
     walk: u64,
     stack: u64,
     end: u64,
@@ -115,14 +116,13 @@ fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -
     let points = round(in_bytes);
     let indices = points + round(8 * max_points);
     let feat_point = indices + round(4 * max_indices);
-    let part_lens = feat_point + round(4 * max_features);
-    let extra = part_lens + round(4 * max_points);
-    let values = extra + round(4 * max_features);
-    let groups = values + round(32 * max_features);
-    let walk = groups + round(4 * max_indices);
+    let extra = feat_point + round(4 * max_features);
+    let part_lens = extra + round(4 * max_features);
+    let values = part_lens + round(4 * max_points);
+    let walk = values + round(8 * max_points);
     let stack = walk + round(4 * scratch);
     let end = stack + round(4 * scratch);
-    Layout { points, indices, feat_point, part_lens, extra, values, groups, walk, stack, end, scratch }
+    Layout { points, indices, feat_point, extra, part_lens, values, walk, stack, end, scratch }
 }
 
 /// Makes the region `bytes` long, keeping its start and contents on wasm32.
@@ -288,22 +288,21 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
     let at = |off: u64| base + off as usize;
     // SAFETY: the region is `l.end` bytes from `base`, reserved by
     // `td_reserve` (and not freed or moved since: only `td_reserve` changes
-    // it). The four arenas are disjoint ranges of it; the output and scratch
-    // ones start at multiples of 64 from `base`, itself 8-aligned (natively)
-    // or 64 KiB-aligned (wasm32), so the `u32` views are aligned. The bytes
+    // it). The arenas are disjoint ranges of it (`layout`: each slice below is
+    // at most its arena's length); the output and scratch ones start at
+    // multiples of 64 from `base`, itself 8-aligned (natively) or 64
+    // KiB-aligned (wasm32), so the `u32` and `f32` views are aligned. The bytes
     // are initialised (zeroed when grown, then written by us or the caller).
     // The module is used by one thread at a time (module doc).
-    let (input, points, indices, feat_point, part_lens, extra, extra_bytes, values, groups, walk, stack) = unsafe {
+    let (input, points, indices, feat_point, extra, part_lens, values, walk, stack) = unsafe {
         (
             core::slice::from_raw_parts(at(0) as *const u8, chunk_len),
             core::slice::from_raw_parts_mut(at(l.points) as *mut f32, 2 * max_points),
             core::slice::from_raw_parts_mut(at(l.indices) as *mut u8, 4 * max),
             core::slice::from_raw_parts_mut(at(l.feat_point) as *mut u32, max_features),
-            core::slice::from_raw_parts_mut(at(l.part_lens) as *mut u32, max_points),
             core::slice::from_raw_parts_mut(at(l.extra) as *mut u32, max_features),
-            core::slice::from_raw_parts_mut(at(l.extra) as *mut u8, 4 * max_features),
+            core::slice::from_raw_parts_mut(at(l.part_lens) as *mut u32, max_points),
             core::slice::from_raw_parts_mut(at(l.values) as *mut u32, 2 * max_points),
-            core::slice::from_raw_parts_mut(at(l.groups) as *mut u8, 32 * max_features),
             core::slice::from_raw_parts_mut(at(l.walk) as *mut u32, l.scratch as usize),
             core::slice::from_raw_parts_mut(at(l.stack) as *mut u32, l.scratch as usize),
         )
@@ -314,19 +313,108 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
     if u32::from_le_bytes(input[8..12].try_into().unwrap()) == 3 {
         let chunk = crate::chunk_v3::ChunkV3::parse(input)?;
         let npoints = chunk.decode_points(points, feat_point, part_lens, extra, values)?;
-        let n = chunk.decode_indices(feat_point, groups, extra_bytes, indices, walk, stack)?;
+        let n = chunk.decode_indices(feat_point, indices, walk, stack)?;
         Ok((npoints, n, chunk.index_bytes()))
     } else {
         let chunk = crate::Chunk::parse(input)?;
         let n = chunk.decode_bytes(indices, walk, stack)?;
-        let section = crate::container::Container::parse(input, crate::CHUNK_MAGIC, crate::CHUNK_VERSION)?
-            .section(b"points", crate::container::DType::F32)?;
-        if points.len() < section.count {
-            return Err(Error::Output);
+        Ok((0, n, chunk.index_bytes()))
+    }
+}
+
+/// Benchmarks (feature `bench`): decodes the BP32 stream of `len` bytes at `src` (in
+/// the input arena) into `count` values of the values arena. 0, or an error code.
+#[cfg(feature = "bench")]
+#[unsafe(no_mangle)]
+pub extern "C" fn td_bench_bp32(src: u32, len: u32, count: u32) -> i32 {
+    bench_bp32(src, len, count, false)
+}
+
+/// The same with the first decoder of the crate (one bit at a time), for comparison.
+#[cfg(feature = "bench")]
+#[unsafe(no_mangle)]
+pub extern "C" fn td_bench_bp32_bitwise(src: u32, len: u32, count: u32) -> i32 {
+    bench_bp32(src, len, count, true)
+}
+
+#[cfg(feature = "bench")]
+fn bitwise(bytes: &[u8], count: usize, out: &mut [u32]) -> Result<(), Error> {
+    let (mut at, mut dst) = (0usize, 0usize);
+    while dst < count {
+        let bw = *bytes.get(at).ok_or(Error::Varint)? as usize;
+        at += 1;
+        if bw > 32 {
+            return Err(Error::Container);
         }
-        for (dst, src) in points[..section.count].iter_mut().zip(section.bytes.chunks_exact(4)) {
-            *dst = f32::from_le_bytes(src.try_into().unwrap());
+        let n = core::cmp::min(32, count - dst);
+        let data = bytes.get(at..at + (n * bw).div_ceil(8)).ok_or(Error::Varint)?;
+        let mut bit = 0usize;
+        for i in 0..n {
+            let mut value = 0u32;
+            for j in 0..bw {
+                if data[(bit + j) / 8] & (1 << ((bit + j) & 7)) != 0 {
+                    value |= 1u32 << j;
+                }
+            }
+            out[dst + i] = value;
+            bit += bw;
         }
-        Ok((section.count / 2, n, chunk.index_bytes()))
+        at += data.len();
+        dst += n;
+    }
+    if at == bytes.len() { Ok(()) } else { Err(Error::Mismatch) }
+}
+
+#[cfg(feature = "bench")]
+fn bench_bp32(src: u32, len: u32, count: u32, old: bool) -> i32 {
+    let base = BASE.load(Ordering::Relaxed);
+    let in_bytes = IN_BYTES.load(Ordering::Relaxed);
+    let max_points = MAX_POINTS.load(Ordering::Relaxed);
+    if base == 0 || (src as usize) + (len as usize) > in_bytes || count as usize > 2 * max_points {
+        return Error::Arg.code();
+    }
+    let l = layout(in_bytes as u64, max_points as u64, MAX_INDICES.load(Ordering::Relaxed) as u64, MAX_FEATURES.load(Ordering::Relaxed) as u64);
+    // SAFETY: within the input and values arenas (checked above; see decode_arenas).
+    let (input, values) = unsafe {
+        (
+            core::slice::from_raw_parts((base + src as usize) as *const u8, len as usize),
+            core::slice::from_raw_parts_mut((base + l.values as usize) as *mut u32, 2 * max_points),
+        )
+    };
+    let r = if old { bitwise(input, count as usize, values) } else { crate::bp32::decode(input, count as usize, values).map(|_| ()) };
+    match r {
+        Ok(()) => 0,
+        Err(e) => e.code(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layout;
+
+    /// Every arena holds the slice `decode_arenas` makes of it, before the next one.
+    #[test]
+    fn arenas_are_disjoint_and_inside() {
+        for &(i, p, n, f) in &[(0u64, 0u64, 0u64, 0u64), (100, 1, 0, 0), (5000, 70000, 0, 3), (1 << 20, 3, 1 << 20, 70000), (1, 1 << 24, 9, 1 << 22)] {
+            let l = layout(i, p, n, f);
+            let s = super::scratch_len(n as usize) as u64;
+            let arenas = [
+                (0, i),
+                (l.points, 8 * p),
+                (l.indices, 4 * n),
+                (l.feat_point, 4 * f),
+                (l.extra, 4 * f),
+                (l.part_lens, 4 * p),
+                (l.values, 8 * p),
+                (l.walk, 4 * s),
+                (l.stack, 4 * s),
+            ];
+            for w in arenas.windows(2) {
+                assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
+                assert_eq!(w[1].0 % 64, 0);
+            }
+            let last = arenas[arenas.len() - 1];
+            assert!(last.0 + last.1 <= l.end);
+        }
     }
 }

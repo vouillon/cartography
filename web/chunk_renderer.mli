@@ -1,10 +1,14 @@
 (** Draws chunked maps ({!Map_format.Map_manifest}) with WebGL2.
 
-    {b Upload.} A chunk's points section (float32, relative to the chunk's origin) is
-    uploaded as an RG32F texture straight from the typed array viewing the fetched
-    bytes; its coded triangles are decoded on the main thread to an index buffer (u16,
-    or u32 above 65,535 points; see {!decoder}), uploaded as an element buffer. Nothing
-    else is kept: the fetched buffer can be collected once a chunk is uploaded.
+    {b Upload.} A chunk of format 2: its points section (float32, relative to the
+    chunk's origin) is uploaded as an RG32F texture straight from the typed array
+    viewing the fetched bytes; its coded triangles are decoded on the main thread to an
+    index buffer (u16, or u32 above 65,535 points; see {!decoder}), uploaded as an
+    element buffer. A chunk of format 3 ({!Map_format.Map_chunk_v3}): with the wasm
+    decoder, points and indices decoded by one call into the module's memory and
+    uploaded from there ({!upload_v3}); with the OCaml one, converted to a chunk of
+    format 2 ({!Map_format.Map_chunk_v3.to_chunk}) and uploaded as one. Nothing else is
+    kept: the fetched buffer can be collected once a chunk is uploaded.
 
     {b Drawing.} Layers in the manifest's order (the style's z-order, with the layering
     buckets), and within a layer, the chunks given: global z-order across chunks.
@@ -48,6 +52,19 @@ type chunk
 val upload : ?raw:Js_of_ocaml.Typed_array.arrayBuffer Js_of_ocaml.Js.t * int * int -> t -> index:int -> Map_format.Map_chunk.t -> chunk
 (** [raw]: the buffer the chunk was read from, its position and length (for the wasm
     decoder). *)
+
+val wasm : t -> Tri_wasm.t option
+(** The wasm decoder, with [Wasm]. *)
+
+val upload_v3 :
+  t -> Tri_wasm.t -> index:int -> Map_format.Map_chunk_v3.head ->
+  Js_of_ocaml.Typed_array.arrayBuffer Js_of_ocaml.Js.t -> pos:int -> len:int -> chunk
+(** A chunk of format 3 (its head read, {!Map_format.Map_chunk_v3.read_head}, at bytes
+    [pos .. pos + len - 1] of the buffer): points and triangles decoded by one call of
+    the wasm decoder, then uploaded from its memory (§5.3 of "Map Chunk Format v3");
+    the metadata sections are left coded. {!last_decode_ms}: that call.
+    @raise Map_format.Container.Format_error on a decoding error. *)
+
 val free : t -> chunk -> unit
 
 val bytes : chunk -> int

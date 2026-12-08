@@ -20,16 +20,10 @@ fn section_range(bytes: &[u8], name: &[u8], dtype: DType) -> Option<(usize, usiz
 }
 
 fn real_chunks() -> Vec<Vec<u8>> {
-    let dir = data_dir();
-    let (Ok(map), Ok(data)) = (std::fs::read(dir.join("liechtenstein.map")), std::fs::read(dir.join("liechtenstein.chunks")))
-    else {
-        return Vec::new();
-    };
-    let c = Container::parse(&map, b"OSMMAP\0\0", 2).expect("manifest");
-    let s = c.section(b"chunks", DType::F64).expect("chunks");
-    let f = |i: usize| f64::from_le_bytes(s.bytes[8 * i..8 * i + 8].try_into().unwrap()) as usize;
-    (0..s.count / 8)
-        .map(|k| data[f(8 * k)..f(8 * k) + f(8 * k + 1)].to_vec())
+    let Some((_, chunks)) = geometry_chunks(&data_dir(), "liechtenstein") else { return Vec::new() };
+    chunks
+        .into_iter()
+        .map(|(_, b)| b)
         .filter(|b| Chunk::parse(b).map(|c| c.index_count() > 0).unwrap_or(false))
         .take(12)
         .collect()

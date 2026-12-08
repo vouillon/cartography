@@ -25,7 +25,8 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
       if v <> abi_version then failwith (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v abi_version);
       { exports; in_bytes = 0; max_points = 0; max_indices = 0; max_features = 0 })
 
-let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~indices =
+(* Reserves, copies the chunk to the input arena and decodes it: the number of indices. *)
+let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~indices =
   let e = t.exports in
   if len > t.in_bytes || points > t.max_points || indices > t.max_indices || features > t.max_features then begin
     (* Reserve with some room, so that growing is rare. *)
@@ -38,8 +39,8 @@ let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~i
       raise (Map_format.Container.Format_error "tricodec.wasm: td_reserve failed");
     t.in_bytes <- in_bytes;
     t.max_points <- max_points;
-    t.max_indices <- max_indices
-    ; t.max_features <- max_features
+    t.max_indices <- max_indices;
+    t.max_features <- max_features
   end;
   let mem = memory e in
   let input = call e "td_input" [||] in
@@ -47,6 +48,38 @@ let decode t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~i
   dst##set_fromTypedArray (new%js Typed_array.uint8Array_inBuffer buf pos len) 0;
   let n = call e "td_decode" [| num len |] in
   if n < 0 then raise (Map_format.Container.Format_error (Printf.sprintf "tricodec.wasm: decoding error %d" n));
+  (mem, n)
+
+let index_view t mem n : Typed_array.arrayBufferView Js.t * bool =
+  let e = t.exports in
   let out = call e "td_indices" [||] in
   if call e "td_index_bytes" [||] = 4 then ((new%js Typed_array.uint32Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), true)
   else ((new%js Typed_array.uint16Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), false)
+
+let decode t buf ~pos ~len ~points ~features ~indices =
+  let mem, n = run t buf ~pos ~len ~points ~features ~indices in
+  index_view t mem n
+
+type decoded = {
+  points : Typed_array.float32Array Js.t;
+  point_count : int;
+  indices : Typed_array.arrayBufferView Js.t;
+  index_count : int;
+  wide : bool;
+}
+
+let decode_v3 t buf ~pos ~len ~points ~features ~indices =
+  let mem, n = run t buf ~pos ~len ~points ~features ~indices in
+  let np = call t.exports "td_point_count" [||] in
+  if np <> points || n <> indices then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf "tricodec.wasm: %d points and %d indices, expected %d and %d" np n points indices));
+  let view, wide = index_view t mem n in
+  {
+    points = new%js Typed_array.float32Array_inBuffer mem (call t.exports "td_points" [||]) (2 * np);
+    point_count = np;
+    indices = view;
+    index_count = n;
+    wide;
+  }

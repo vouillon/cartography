@@ -290,10 +290,12 @@ let upload (gl : Gl.ctx) ~width view n =
   if n mod width > 0 then
     gl##texSubImage2D_withOffset gl##._TEXTURE_2D_ 0 0 full (n mod width) 1 gl##._RG_ float_texels view (2 * full * width)
 
-let texture (gl : Gl.ctx) ~width (xy : Map_format.Map_pack.float32s) =
-  let n = Bigarray.Array1.dim xy / 2 in
+let texture_of_view (gl : Gl.ctx) ~width view n =
   let tex = storage gl ~width ~capacity:n in
-  upload gl ~width (Gl.typed_array Typed_array.Float32 xy) n;
+  upload gl ~width view n;
   tex
+
+let texture (gl : Gl.ctx) ~width (xy : Map_format.Map_pack.float32s) =
+  texture_of_view gl ~width (Gl.typed_array Typed_array.Float32 xy) (Bigarray.Array1.dim xy / 2)
 
 let texture_bytes ~width ~points = 8 * width * max 1 ((points + width - 1) / width)

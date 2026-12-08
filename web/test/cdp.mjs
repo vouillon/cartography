@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export const candidates = (plan) => [plan.chrome, '/usr/bin/google-chrome', '/snap/bin/chromium', '/usr/bin/chromium'].filter(
+// OSM_NG_CHROME: a browser (or a wrapper starting one) to try first.
+export const candidates = (plan) => [process.env.OSM_NG_CHROME, plan.chrome, '/usr/bin/google-chrome', '/snap/bin/chromium', '/usr/bin/chromium'].filter(
   (c) => c && existsSync(c),
 );
 

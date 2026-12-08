@@ -1,0 +1,623 @@
+(* osmq map-sizes --variants: other codings of the points of format 3 (pt_anchors and
+   pt_deltas), measured in exact bytes on the chunks as converted or stored, and the
+   container's overhead. Measurements only: none of them is a format.
+
+   Each coding is applied per chunk, to the chunk's streams ("all"), and to the
+   sub-streams of a scope's groups alone (a scope: some class groups of
+   Map_sizes_cmd.categories), as if they were a chunk of their own: so the scopes do not
+   add up to "all" exactly (block boundaries).
+
+   Vertices (stored vertices of format 3, chunk-local integer quanta) have roles, after
+   MapLibre Tile's "predicted vertices": anchor (first vertex of a feature: pt_anchors);
+   start (first vertex of a later part); in Raw and Closed groups (rings, stored
+   without their closing vertex) ring, or corner (the 4th of a 4-vertex part); in Open
+   groups (lines) line2 (the 2nd vertex of a part) and line (3rd onward). *)
+
+module V3 = Map_format.Map_chunk_v3
+
+let zz v = if v >= 0 then 2 * v else (-2 * v) - 1
+
+let bit_length v =
+  let rec go v n = if v = 0 then n else go (v lsr 1) (n + 1) in
+  go v 0
+
+let varint_len v =
+  let rec go v n = if v < 128 then n else go (v lsr 7) (n + 1) in
+  go v 1
+
+(* Growable int arrays. *)
+type vec = { mutable a : int array; mutable n : int }
+
+let vec () = { a = Array.make 64 0; n = 0 }
+
+let push v x =
+  if v.n = Array.length v.a then begin
+    let b = Array.make (2 * v.n) 0 in
+    Array.blit v.a 0 b 0 v.n;
+    v.a <- b
+  end;
+  v.a.(v.n) <- x;
+  v.n <- v.n + 1
+
+(* ---- Codings of unsigned values: bytes (or bits) ---- *)
+
+(* BP32 (§4.3). *)
+let bp32 v =
+  let bytes = ref 0 and i = ref 0 in
+  while !i < v.n do
+    let m = min 32 (v.n - !i) in
+    let o = ref 0 in
+    for j = !i to !i + m - 1 do
+      o := !o lor v.a.(j)
+    done;
+    bytes := !bytes + 1 + (((m * bit_length !o) + 7) / 8);
+    i := !i + m
+  done;
+  !bytes
+
+(* Patched BP32 (PFOR-like): per block, the width b minimising its bytes; the values
+   wider than b are exceptions. Layout: a byte (b, and a flag: exceptions follow); with
+   the flag, a byte of exception count e, a byte of the block's widest width w, e bytes
+   of positions, then the e high parts (w - b bits each) packed. Without exceptions, a
+   block is exactly BP32's. [pfor_block a first m stride]: the bytes of the block of the
+   [m] values [a.(first + stride * i)]. *)
+let hist = Array.make 34 0
+
+let pfor_block a first m stride =
+  Array.fill hist 0 34 0;
+  let w = ref 0 in
+  for i = 0 to m - 1 do
+    let l = bit_length a.(first + (stride * i)) in
+    hist.(l) <- hist.(l) + 1;
+    if l > !w then w := l
+  done;
+  let best = ref max_int and exc = ref 0 in
+  for b = !w downto 0 do
+    let e = !exc in
+    let cost = 1 + (((m * b) + 7) / 8) + if e > 0 then 2 + e + (((e * (!w - b)) + 7) / 8) else 0 in
+    if cost < !best then best := cost;
+    exc := !exc + hist.(b)
+  done;
+  !best
+
+let pfor v =
+  let bytes = ref 0 and i = ref 0 in
+  while !i < v.n do
+    let m = min 32 (v.n - !i) in
+    bytes := !bytes + pfor_block v.a !i m 1;
+    i := !i + m
+  done;
+  !bytes
+
+(* Blocks of 32 values of an interleaved x, y stream (16 vertices) with a width byte for
+   the x values and one for the y values, packed together. *)
+let bp32_xy v =
+  let bytes = ref 0 and i = ref 0 in
+  while !i < v.n do
+    let m = min 32 (v.n - !i) in
+    let ox = ref 0 and oy = ref 0 in
+    for j = !i to !i + m - 1 do
+      if (j - !i) land 1 = 0 then ox := !ox lor v.a.(j) else oy := !oy lor v.a.(j)
+    done;
+    let nx = (m + 1) / 2 and ny = m / 2 in
+    bytes := !bytes + 2 + (((nx * bit_length !ox) + (ny * bit_length !oy) + 7) / 8);
+    i := !i + m
+  done;
+  !bytes
+
+(* The same blocks, each half (x, y) a patched block of its own. *)
+let pfor_xy v =
+  let bytes = ref 0 and i = ref 0 in
+  while !i < v.n do
+    let m = min 32 (v.n - !i) in
+    bytes := !bytes + pfor_block v.a !i ((m + 1) / 2) 2;
+    if m > 1 then bytes := !bytes + pfor_block v.a (!i + 1) (m / 2) 2;
+    i := !i + m
+  done;
+  !bytes
+
+(* Rice codes with the best k in 0 .. 15 (q = v lsr k: q zeros, a one and the k low bits;
+   q >= 16: 16 zeros, 6 bits of width n, the n bits of v - 16 lsl k): bits. *)
+let rice_costs = Array.make 16 0
+
+let rice_bits v =
+  if v.n = 0 then 0
+  else begin
+    Array.fill rice_costs 0 16 0;
+    for i = 0 to v.n - 1 do
+      let x = v.a.(i) in
+      for k = 0 to 15 do
+        let q = x lsr k in
+        rice_costs.(k) <- rice_costs.(k) + if q < 16 then q + 1 + k else 22 + bit_length (x - (16 lsl k))
+      done
+    done;
+    Array.fold_left min max_int rice_costs
+  end
+
+(* ---- Vertices of a chunk ---- *)
+
+let anchor = 0 and start = 1 and ring = 2 and corner = 3 and line2 = 4 and line = 5
+
+type vertices = {
+  nv : int;
+  cat : int array;  (** Class group (category) of the vertex's group. *)
+  group : int array;
+  role : int array;
+  len : int array;  (** Stored vertices of its part. *)
+  x : int array;
+  y : int array;
+  dx : int array;  (** Residual of the plain delta (the anchor's for an anchor). *)
+  dy : int array;
+  ddx : int array;  (** Second order (2 p[i-1] - p[i-2]) from the 3rd vertex of a part, else dx. *)
+  ddy : int array;
+  px : int array;  (** Corner: parallelogram p[i-3] + p[i-1] - p[i-2]; else dx. *)
+  py : int array;
+}
+
+let vertices ~category (t : V3.t) =
+  let nv = Array.fold_left ( + ) 0 t.part_lens in
+  let mk () = Array.make nv 0 in
+  let v =
+    {
+      nv; cat = mk (); group = mk (); role = mk (); len = mk (); x = mk (); y = mk (); dx = mk (); dy = mk ();
+      ddx = mk (); ddy = mk (); px = mk (); py = mk ();
+    }
+  in
+  let extra = Array.make (V3.features t.head) 0 in
+  Array.iter (fun (f, e) -> extra.(f) <- e) t.multi_parts;
+  let i = ref 0 and part = ref 0 and delta = ref 0 in
+  Array.iteri
+    (fun gi (g : V3.group) ->
+      let cat = category g.cls in
+      let ax = ref 0 and ay = ref 0 in
+      for f = g.feature_first to g.feature_first + g.feature_count - 1 do
+        ax := !ax + t.anchors.(2 * f);
+        ay := !ay + t.anchors.((2 * f) + 1);
+        let cx = ref !ax and cy = ref !ay in
+        for p = 0 to extra.(f) do
+          let l = t.part_lens.(!part) in
+          incr part;
+          for k = 0 to l - 1 do
+            let j = !i in
+            incr i;
+            v.cat.(j) <- cat;
+            v.group.(j) <- gi;
+            v.len.(j) <- l;
+            if k = 0 && p = 0 then begin
+              v.role.(j) <- anchor;
+              v.dx.(j) <- t.anchors.(2 * f);
+              v.dy.(j) <- t.anchors.((2 * f) + 1)
+            end
+            else begin
+              let ddx = t.deltas.(!delta) and ddy = t.deltas.(!delta + 1) in
+              delta := !delta + 2;
+              cx := !cx + ddx;
+              cy := !cy + ddy;
+              v.dx.(j) <- ddx;
+              v.dy.(j) <- ddy;
+              v.role.(j) <-
+                (if k = 0 then start
+                 else
+                   match g.layout with
+                   | Open -> if k = 1 then line2 else line
+                   | Raw | Closed -> if l = 4 && k = 3 then corner else ring)
+            end;
+            v.x.(j) <- !cx;
+            v.y.(j) <- !cy;
+            if k >= 2 then begin
+              v.ddx.(j) <- v.x.(j) - (2 * v.x.(j - 1)) + v.x.(j - 2);
+              v.ddy.(j) <- v.y.(j) - (2 * v.y.(j - 1)) + v.y.(j - 2)
+            end
+            else begin
+              v.ddx.(j) <- v.dx.(j);
+              v.ddy.(j) <- v.dy.(j)
+            end;
+            if v.role.(j) = corner then begin
+              v.px.(j) <- v.x.(j) - (v.x.(j - 3) + v.x.(j - 1) - v.x.(j - 2));
+              v.py.(j) <- v.y.(j) - (v.y.(j - 3) + v.y.(j - 1) - v.y.(j - 2))
+            end
+            else begin
+              v.px.(j) <- v.dx.(j);
+              v.py.(j) <- v.dy.(j)
+            end
+          done
+        done
+      done)
+    t.head.groups;
+  v
+
+(* ---- Accumulation ---- *)
+
+type t = {
+  sums : (int * string * string, int) Hashtbl.t;  (** (tier, scope, measure) *)
+  mutable values : Buffer.t option;  (** Plain delta values per chunk, for the decode benchmark. *)
+}
+
+let create () = { sums = Hashtbl.create 256; values = None }
+let add t k n = Hashtbl.replace t.sums k (n + Option.value ~default:0 (Hashtbl.find_opt t.sums k))
+let get t k = Option.value ~default:0 (Hashtbl.find_opt t.sums k)
+
+(* Scopes: names and class groups (categories of Map_sizes_cmd). *)
+let scopes = [ ("all", fun _ -> true); ("buildings", fun c -> c = 0); ("roads", fun c -> c = 1); ("landuse+water", fun c -> c = 3 || c = 5) ]
+
+(* The values of the selected vertices into fresh vectors. *)
+let stream v sel f =
+  let s = vec () in
+  for j = 0 to v.nv - 1 do
+    if sel j then f s j
+  done;
+  s
+
+let both s a b j =
+  push s (zz a.(j));
+  push s (zz b.(j))
+
+let measure_scope acc ~tier ~scope (v : vertices) in_scope =
+  let add k n = add acc (tier, scope, k) n in
+  let is r j = in_scope j && v.role.(j) = r in
+  let anchors = stream v (is anchor) (fun s j -> both s v.dx v.dy j) in
+  let not_anchor j = in_scope j && v.role.(j) <> anchor in
+  let deltas = stream v not_anchor (fun s j -> both s v.dx v.dy j) in
+  let base_a = bp32 anchors and base_d = bp32 deltas in
+  add "base anchors" base_a;
+  add "base deltas" base_d;
+  add "base" (base_a + base_d);
+  add "values" (anchors.n + deltas.n);
+  (* 1: block variants. *)
+  add "xy" (bp32_xy anchors + bp32_xy deltas);
+  add "pfor" (pfor anchors + pfor deltas);
+  add "pfor xy" (pfor_xy anchors + pfor_xy deltas);
+  (* 2: second order, always, and chosen per group (on its own sub-stream). *)
+  let dd = stream v not_anchor (fun s j -> both s v.ddx v.ddy j) in
+  add "dd always" (base_a + bp32 dd);
+  let ngroups = Array.fold_left max (-1) (Array.sub v.group 0 v.nv) + 1 in
+  let use_dd = Array.make ngroups false in
+  let gp = Array.init ngroups (fun _ -> vec ()) and gd = Array.init ngroups (fun _ -> vec ()) in
+  for j = 0 to v.nv - 1 do
+    if not_anchor j then begin
+      both gp.(v.group.(j)) v.dx v.dy j;
+      both gd.(v.group.(j)) v.ddx v.ddy j
+    end
+  done;
+  for g = 0 to ngroups - 1 do
+    if gp.(g).n > 0 then begin
+      let p = bp32 gp.(g) and d = bp32 gd.(g) in
+      add "groups" 1;
+      if d < p then begin
+        use_dd.(g) <- true;
+        add "groups dd" 1
+      end
+    end
+  done;
+  let chosen = stream v not_anchor (fun s j -> if use_dd.(v.group.(j)) then both s v.ddx v.ddy j else both s v.dx v.dy j) in
+  add "dd per group" (base_a + bp32 chosen);
+  (* 4, 5: role streams. *)
+  let role_bp r a b = bp32 (stream v (is r) (fun s j -> both s a b j)) in
+  let st = role_bp start v.dx v.dy and ri = role_bp ring v.dx v.dy and l2 = role_bp line2 v.dx v.dy in
+  let cp = role_bp corner v.px v.py and cd = role_bp corner v.dx v.dy in
+  let lp = role_bp line v.dx v.dy and le = role_bp line v.ddx v.ddy in
+  let long j = v.len.(j) >= 6 in
+  let l6 = bp32 (stream v (is line) (fun s j -> if long j then both s v.ddx v.ddy j else both s v.dx v.dy j)) in
+  List.iter2 add
+    [ "role start"; "role ring"; "role corner"; "role corner plain"; "role line2"; "role line"; "role line extrap"; "role line extrap6" ]
+    [ st; ri; cp; cd; l2; lp; le; l6 ];
+  let common = base_a + st + ri + cp + l2 in
+  add "roles" (common + lp);
+  add "roles extrap" (common + le);
+  add "roles extrap6" (common + l6);
+  for j = 0 to v.nv - 1 do
+    if is corner j then begin
+      add "corners" 1;
+      if v.px.(j) = 0 && v.py.(j) = 0 then add "corners zero" 1
+    end;
+    if is line j then add "line vertices" 1
+  done;
+  (* 6: Rice per role and axis (a parameter byte per role present). *)
+  let rice r a b =
+    let xs = stream v (is r) (fun s j -> push s (zz a.(j))) and ys = stream v (is r) (fun s j -> push s (zz b.(j))) in
+    (rice_bits xs + rice_bits ys, if xs.n > 0 then 1 else 0)
+  in
+  let sum l = List.fold_left (fun (b, p) (b', p') -> (b + b', p + p')) (0, 0) l in
+  let fixed = [ rice anchor v.dx v.dy; rice start v.dx v.dy; rice ring v.dx v.dy; rice corner v.px v.py; rice line2 v.dx v.dy ] in
+  let rline a b sel6 =
+    let xs = stream v (is line) (fun s j -> push s (zz (if sel6 j then a.(j) else v.dx.(j))))
+    and ys = stream v (is line) (fun s j -> push s (zz (if sel6 j then b.(j) else v.dy.(j)))) in
+    (rice_bits xs + rice_bits ys, if xs.n > 0 then 1 else 0)
+  in
+  List.iter
+    (fun (name, l) ->
+      let bits, params = sum (l :: fixed) in
+      add name (((bits + 7) / 8) + params))
+    [
+      ("rice", rline v.dx v.dy (fun _ -> false));
+      ("rice extrap", rline v.ddx v.ddy (fun _ -> true));
+      ("rice extrap6", rline v.ddx v.ddy long);
+    ]
+
+(* 7: runs of 3 or more consecutive vertices equal to a run of an earlier feature of the
+   chunk, forwards or backwards (greedy, longest of the first 16 candidates). Their
+   vertices per class group, and their bytes in the stored streams (each value's block
+   width, plus a byte per block of 32 shared out) against 4 bytes per run. *)
+let runs acc ~tier (v : vertices) (t : V3.t) s =
+  let ncat = 7 in
+  (* Bits of each stored value: from the actual streams. *)
+  let widths s count =
+    let b = Array.make count 0. in
+    let at = ref 0 and i = ref 0 in
+    while !i < count do
+      let m = min 32 (count - !i) in
+      let bw = Char.code s.[!at] in
+      for k = !i to !i + m - 1 do
+        b.(k) <- float bw +. (8. /. float m)
+      done;
+      at := !at + 1 + (((m * bw) + 7) / 8);
+      i := !i + m
+    done;
+    b
+  in
+  let c = Map_format.Container.read ~magic:V3.magic ~version:V3.version (Map_format.Container.source_of_string s) in
+  let na = 2 * V3.features t.head in
+  let wa = widths (Map_format.Container.bytes c "pt_anchors") na in
+  let wd = widths (Map_format.Container.bytes c "pt_deltas") (Array.length t.deltas) in
+  let bits = Array.make v.nv 0. in
+  let ia = ref 0 and id = ref 0 in
+  for j = 0 to v.nv - 1 do
+    if v.role.(j) = anchor then begin
+      bits.(j) <- wa.(!ia) +. wa.(!ia + 1);
+      ia := !ia + 2
+    end
+    else begin
+      bits.(j) <- wd.(!id) +. wd.(!id + 1);
+      id := !id + 2
+    end
+  done;
+  (* Parts: first vertex and length; features: their parts. *)
+  let key j = ((v.x.(j) + (1 lsl 30)) lsl 31) lor (v.y.(j) + (1 lsl 30)) in
+  let edges : (int * int, int * int * int * int) Hashtbl.t = Hashtbl.create 4096 in
+  (* (a, b) -> (j, dir, part first, part last): b follows a at j in direction dir. *)
+  let part_first = Array.make v.nv 0 in
+  let j = ref 0 in
+  while !j < v.nv do
+    for k = !j to !j + v.len.(!j) - 1 do
+      part_first.(k) <- !j
+    done;
+    j := !j + v.len.(!j)
+  done;
+  let run_vertices = Array.make ncat 0 and run_bits = Array.make ncat 0. and run_count = Array.make ncat 0 in
+  let stored = Array.make ncat 0 in
+  let pending = ref [] in
+  let feature_of = Array.make v.nv 0 in
+  let f = ref (-1) in
+  for j = 0 to v.nv - 1 do
+    if v.role.(j) = anchor then incr f;
+    feature_of.(j) <- !f
+  done;
+  let flush () =
+    List.iter
+      (fun j ->
+        let pf = part_first.(j) in
+        let pl = pf + v.len.(j) - 1 in
+        if j < pl then begin
+          Hashtbl.add edges (key j, key (j + 1)) (j, 1, pf, pl);
+          Hashtbl.add edges (key (j + 1), key j) (j + 1, -1, pf, pl)
+        end)
+      !pending;
+    pending := []
+  in
+  let j = ref 0 in
+  while !j < v.nv do
+    if !j > 0 && feature_of.(!j) <> feature_of.(!j - 1) then flush ();
+    let pl = part_first.(!j) + v.len.(!j) - 1 in
+    let best = ref 0 in
+    if !j < pl then begin
+      let cands = Hashtbl.find_all edges (key !j, key (!j + 1)) in
+      List.iteri
+        (fun n (i, dir, qf, ql) ->
+          if n < 16 then begin
+            let k = ref 0 in
+            while
+              !j + !k <= pl
+              && i + (dir * !k) >= qf
+              && i + (dir * !k) <= ql
+              && v.x.(!j + !k) = v.x.(i + (dir * !k))
+              && v.y.(!j + !k) = v.y.(i + (dir * !k))
+            do
+              incr k
+            done;
+            if !k > !best then best := !k
+          end)
+        cands
+    end;
+    let c = v.cat.(!j) in
+    if !best >= 3 then begin
+      run_count.(c) <- run_count.(c) + 1;
+      for k = !j to !j + !best - 1 do
+        stored.(c) <- stored.(c) + 1;
+        run_vertices.(c) <- run_vertices.(c) + 1;
+        run_bits.(c) <- run_bits.(c) +. bits.(k);
+        pending := k :: !pending
+      done;
+      j := !j + !best
+    end
+    else begin
+      stored.(c) <- stored.(c) + 1;
+      pending := !j :: !pending;
+      incr j
+    end
+  done;
+  for c = 0 to ncat - 1 do
+    let name = string_of_int c in
+    add acc (tier, name, "stored") stored.(c);
+    add acc (tier, name, "run vertices") run_vertices.(c);
+    add acc (tier, name, "runs") run_count.(c);
+    add acc (tier, name, "run bytes") (int_of_float (run_bits.(c) /. 8.))
+  done
+
+(* 3: the container's overhead: header (32 bytes), section table (48 per section),
+   padding (sections at multiples of 64), the groups table (36 bytes per group) and the
+   chunk section (64); against unaligned byte sections and a varint group table (cls,
+   bucket + 16 layout in a byte, then the point, index and feature counts: the firsts
+   are their running sums), and also a compact table (magic, version, a varint length
+   per section in a fixed order). *)
+let container acc ~tier (t : V3.t) s =
+  let module C = Map_format.Container in
+  let c = C.read ~magic:V3.magic ~version:V3.version (C.source_of_string s) in
+  let entries = C.entries c in
+  let payload = List.fold_left (fun a (e : C.entry) -> a + (e.count * C.dtype_size e.dtype)) 0 entries in
+  let n = List.length entries in
+  let table = 32 + (48 * n) in
+  let groups = 36 * Array.length t.head.groups in
+  let vgroups =
+    varint_len (Array.length t.head.groups)
+    + Array.fold_left
+        (fun a (g : V3.group) ->
+          a + varint_len g.cls + 1 + varint_len g.point_count + varint_len g.index_count + varint_len g.feature_count)
+        0 t.head.groups
+  in
+  let add k n = add acc (tier, "all", k) n in
+  add "file" (String.length s);
+  add "header+table" table;
+  add "padding" (String.length s - table - payload);
+  add "groups table" groups;
+  add "chunk" 64;
+  add "varint groups" vgroups;
+  add "compact table"
+    (12 + List.fold_left (fun a (e : C.entry) -> a + varint_len (e.count * C.dtype_size e.dtype)) 0 entries)
+
+let chunk acc ~category ~tier (t : V3.t) s =
+  let v = vertices ~category t in
+  List.iter (fun (scope, sel) -> measure_scope acc ~tier ~scope v (fun j -> sel v.cat.(j))) scopes;
+  (* The walk above against the stored streams: their exact sizes. *)
+  let c = Map_format.Container.read ~magic:V3.magic ~version:V3.version (Map_format.Container.source_of_string s) in
+  add acc (tier, "all", "stored anchors") (String.length (Map_format.Container.bytes c "pt_anchors"));
+  add acc (tier, "all", "stored deltas") (String.length (Map_format.Container.bytes c "pt_deltas"));
+  runs acc ~tier v t s;
+  container acc ~tier t s;
+  Option.iter
+    (fun b ->
+      let n = ref 0 in
+      for j = 0 to v.nv - 1 do
+        if v.role.(j) <> anchor then n := !n + 2
+      done;
+      Buffer.add_int32_le b (Int32.of_int !n);
+      for j = 0 to v.nv - 1 do
+        if v.role.(j) <> anchor then begin
+          Buffer.add_int32_le b (Int32.of_int (zz v.dx.(j)));
+          Buffer.add_int32_le b (Int32.of_int (zz v.dy.(j)))
+        end
+      done)
+    acc.values
+
+(* ---- Report ---- *)
+
+let print acc ~tiers ~categories =
+  let kb n = Printf.sprintf "%.1f" (float n /. 1e3) in
+  let pct a b = if b = 0 then "-" else Printf.sprintf "%+.1f%%" (100. *. float (a - b) /. float b) in
+  let rows f =
+    for k = 0 to tiers - 1 do
+      List.iter (fun (scope, _) -> f (Printf.sprintf "tier %d %s" k scope) (fun m -> get acc (k, scope, m))) scopes
+    done;
+    List.iter
+      (fun (scope, _) ->
+        f (Printf.sprintf "all tiers %s" scope) (fun m ->
+            let s = ref 0 in
+            for k = 0 to tiers - 1 do
+              s := !s + get acc (k, scope, m)
+            done;
+            !s))
+      scopes
+  in
+  Printf.printf
+    "\nFormat variants (kB = 10^3 bytes, pt_anchors + pt_deltas; %% against base):\n\
+     1. BP32 blocks: xy = a width byte for the 16 x values of a block and one for its 16 y values; pfor = patched blocks; pfor xy = both (each half patched).\n\
+     2. Second-order predictor (delta of deltas from a part's 3rd vertex): always; per group (best of the two on the group's own stream; groups won).\n";
+  for k = 0 to tiers - 1 do
+    let g m = get acc (k, "all", m) in
+    if g "base anchors" <> g "stored anchors" || g "base deltas" <> g "stored deltas" then
+      Printf.printf "MISMATCH tier %d: anchors %d measured, %d stored; deltas %d measured, %d stored\n" k (g "base anchors")
+        (g "stored anchors") (g "base deltas") (g "stored deltas")
+    else Printf.printf "tier %d: base = the stored pt_anchors + pt_deltas exactly (%d bytes)\n" k (g "base")
+  done;
+  Printf.printf "| %-24s | %9s | %9s | %16s | %16s | %16s | %16s | %16s | %11s |\n" "" "values" "base kB" "xy" "pfor" "pfor xy"
+    "dd always" "dd per group" "groups dd won";
+  rows (fun name g ->
+      let b = g "base" in
+      if g "values" > 0 then
+        Printf.printf "| %-24s | %9d | %9s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %5d/%5d |\n" name (g "values") (kb b)
+          (kb (g "xy")) (pct (g "xy") b) (kb (g "pfor")) (pct (g "pfor") b) (kb (g "pfor xy")) (pct (g "pfor xy") b)
+          (kb (g "dd always")) (pct (g "dd always") b) (kb (g "dd per group")) (pct (g "dd per group") b) (g "groups dd")
+          (g "groups"));
+  Printf.printf
+    "\n4, 5. Role streams, each BP32 (kB): anchors as stored; corner = parallelogram (plain: its plain delta); line: plain, \
+     extrapolated (2 p[i-1] - p[i-2]) always, in parts of 6 vertices or more. Totals against base (the single stream).\n";
+  Printf.printf "| %-24s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %16s | %16s | %16s | %13s |\n" "" "anchors"
+    "start" "ring" "corner" "(plain)" "line2" "line" "extrap" "extrap6" "roles" "roles extrap" "roles extrap6" "corners zero";
+  rows (fun name g ->
+      let b = g "base" in
+      if g "values" > 0 then
+        Printf.printf "| %-24s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s %7s | %8s %7s | %8s %7s | %6d %5.1f%% |\n"
+          name (kb (g "base anchors")) (kb (g "role start")) (kb (g "role ring")) (kb (g "role corner"))
+          (kb (g "role corner plain")) (kb (g "role line2")) (kb (g "role line")) (kb (g "role line extrap"))
+          (kb (g "role line extrap6")) (kb (g "roles")) (pct (g "roles") b) (kb (g "roles extrap")) (pct (g "roles extrap") b)
+          (kb (g "roles extrap6")) (pct (g "roles extrap6") b) (g "corners")
+          (100. *. float (g "corners zero") /. float (max 1 (g "corners"))));
+  Printf.printf "\n6. Rice per role and axis (best k per chunk; a parameter byte per role) against the same role streams in BP32 (kB).\n";
+  Printf.printf "| %-24s | %16s | %16s | %16s | %16s | %16s | %16s |\n" "" "BP32 roles" "Rice roles" "BP32 extrap" "Rice extrap"
+    "BP32 extrap6" "Rice extrap6";
+  rows (fun name g ->
+      let b = g "base" in
+      if g "values" > 0 then
+        Printf.printf "| %-24s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %8s %7s |\n" name (kb (g "roles"))
+          (pct (g "roles") b) (kb (g "rice")) (pct (g "rice") b) (kb (g "roles extrap")) (pct (g "roles extrap") b)
+          (kb (g "rice extrap")) (pct (g "rice extrap") b) (kb (g "roles extrap6")) (pct (g "roles extrap6") b)
+          (kb (g "rice extrap6")) (pct (g "rice extrap6") b));
+  Printf.printf
+    "\n7. Runs of 3+ vertices equal to a run of an earlier feature of the chunk (either direction): share of stored vertices; \
+     their bytes in the streams; saving at 4 bytes per run.\n";
+  Printf.printf "| %-26s | %10s | %10s | %8s | %8s | %10s | %10s |\n" "" "stored" "in runs" "share" "runs" "bytes kB" "saved kB";
+  let sum_t c m =
+    let s = ref 0 in
+    for k = 0 to tiers - 1 do
+      s := !s + get acc (k, string_of_int c, m)
+    done;
+    !s
+  in
+  let row name g =
+    if g "stored" > 0 then
+      Printf.printf "| %-26s | %10d | %10d | %7.1f%% | %8d | %10s | %10s |\n" name (g "stored") (g "run vertices")
+        (100. *. float (g "run vertices") /. float (g "stored"))
+        (g "runs") (kb (g "run bytes"))
+        (kb (g "run bytes" - (4 * g "runs")))
+  in
+  for k = 0 to tiers - 1 do
+    Array.iteri (fun c name -> row (Printf.sprintf "tier %d %s" k name) (fun m -> get acc (k, string_of_int c, m))) categories
+  done;
+  Array.iteri (fun c name -> row (Printf.sprintf "all tiers %s" name) (sum_t c)) categories;
+  row "all" (fun m ->
+      let s = ref 0 in
+      Array.iteri (fun c _ -> s := !s + sum_t c m) categories;
+      !s);
+  Printf.printf
+    "\n3. Container overhead (kB; share of the chunks' bytes): header and section table, padding, groups table, chunk \
+     section; alternatives: unaligned sections and varint groups; and a compact section table too.\n";
+  Printf.printf "| %-10s | %9s | %12s | %9s | %9s | %6s | %15s | %22s | %22s |\n" "" "file kB" "header+table" "padding"
+    "groups" "chunk" "overhead" "unaligned+varint grp" "+ compact table";
+  let crow name g =
+    let file = g "file" in
+    let share x = Printf.sprintf "%s %4.1f%%" (kb x) (100. *. float x /. float (max 1 file)) in
+    let o = g "header+table" + g "padding" + g "groups table" + g "chunk" in
+    let u = g "header+table" + g "varint groups" + g "chunk" in
+    let c = g "compact table" + g "varint groups" + g "chunk" in
+    if file > 0 then
+      Printf.printf "| %-10s | %9s | %12s | %9s | %9s | %6s | %15s | %22s | %22s |\n" name (kb file) (kb (g "header+table"))
+        (kb (g "padding")) (kb (g "groups table")) (kb (g "chunk")) (share o) (share u) (share c)
+  in
+  for k = 0 to tiers - 1 do
+    crow (Printf.sprintf "tier %d" k) (fun m -> get acc (k, "all", m))
+  done;
+  crow "all" (fun m ->
+      let s = ref 0 in
+      for k = 0 to tiers - 1 do
+        s := !s + get acc (k, "all", m)
+      done;
+      !s)

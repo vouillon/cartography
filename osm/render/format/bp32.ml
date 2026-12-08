@@ -2,96 +2,187 @@ exception Format_error of string
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Format_error s)) fmt
 
-let width v =
-  if v < 0 then invalid_arg "Bp32.encode: negative value";
+(* Native ints throughout. A block of width [bw] is packed and unpacked with an [int]
+   accumulator holding fewer than 8 pending bits plus one value: [bw + 7] bits, so up to
+   [Sys.int_size - 8] bits of width (55 natively; 24 with js_of_ocaml's 32-bit ints, 23
+   with wasm_of_ocaml's 31-bit ones). Wider blocks (only on those 32-bit platforms) go
+   through [Int64]. Natively, whole blocks are unpacked with one unaligned 64-bit load
+   per value. *)
+
+let fast_bits = Sys.int_size - 8
+let wide_ints = Sys.int_size >= 63
+
+external get64u : string -> int -> int64 = "%caml_string_get64u"
+
+(* The bit length of [v >= 0], below 2{^32}. *)
+let bit_length v =
   let n = ref 0 and x = ref v in
+  if !x lsr 16 <> 0 then begin
+    n := 16;
+    x := !x lsr 16
+  end;
+  if !x lsr 8 <> 0 then begin
+    n := !n + 8;
+    x := !x lsr 8
+  end;
   while !x <> 0 do
     incr n;
     x := !x lsr 1
   done;
-  min 32 !n
+  !n
+
+let check_value v =
+  if v < 0 || (wide_ints && v lsr 32 <> 0) then invalid_arg "Bp32.encode: value outside 0 .. 2^32 - 1"
 
 let encode values =
-  let out = Buffer.create (Array.length values / 2) in
+  let n = Array.length values in
+  (* At most a header byte per block and 4 bytes per value. *)
+  let out = Bytes.create ((4 * n) + ((n + 31) / 32)) in
+  let pos = ref 0 in
+  let put c =
+    Bytes.unsafe_set out !pos (Char.unsafe_chr c);
+    incr pos
+  in
   let first = ref 0 in
-  while !first < Array.length values do
-    let n = min 32 (Array.length values - !first) in
-    let bw = ref 0 in
-    for i = 0 to n - 1 do
-      let v = values.(!first + i) in
-      if v < 0 then invalid_arg "Bp32.encode: negative value";
-      bw := max !bw (width v)
+  while !first < n do
+    let m = min 32 (n - !first) in
+    let last = !first + m - 1 in
+    let o = ref 0 in
+    for i = !first to last do
+      let v = Array.unsafe_get values i in
+      check_value v;
+      o := !o lor v
     done;
-    Buffer.add_char out (Char.chr !bw);
-    if !bw > 0 then begin
-      let acc = ref 0L and bits = ref 0 in
-      for i = 0 to n - 1 do
-        let v = Int64.of_int values.(!first + i) in
-        acc := Int64.logor !acc (Int64.shift_left v !bits);
-        bits := !bits + !bw;
-        while !bits >= 8 do
-          Buffer.add_char out (Char.chr (Int64.to_int (Int64.logand !acc 0xffL)));
-          acc := Int64.shift_right_logical !acc 8;
-          bits := !bits - 8
-        done
-      done;
-      if !bits > 0 then Buffer.add_char out (Char.chr (Int64.to_int !acc))
+    let bw = bit_length !o in
+    put bw;
+    if bw > 0 then begin
+      if bw <= fast_bits then begin
+        let acc = ref 0 and bits = ref 0 in
+        for i = !first to last do
+          acc := !acc lor (Array.unsafe_get values i lsl !bits);
+          bits := !bits + bw;
+          while !bits >= 8 do
+            put (!acc land 0xff);
+            acc := !acc lsr 8;
+            bits := !bits - 8
+          done
+        done;
+        if !bits > 0 then put !acc
+      end
+      else begin
+        let acc = ref 0L and bits = ref 0 in
+        for i = !first to last do
+          acc := Int64.logor !acc (Int64.shift_left (Int64.of_int (Array.unsafe_get values i)) !bits);
+          bits := !bits + bw;
+          while !bits >= 8 do
+            put (Int64.to_int (Int64.logand !acc 0xffL));
+            acc := Int64.shift_right_logical !acc 8;
+            bits := !bits - 8
+          done
+        done;
+        if !bits > 0 then put (Int64.to_int !acc)
+      end
     end;
-    first := !first + n
+    first := !first + m
   done;
-  Buffer.contents out
+  Bytes.sub_string out 0 !pos
+
+(* Unpacks [n] values of width [bw] from [s] at [src] into [out] from [dst], with the
+   int accumulator ([bw <= fast_bits]); checks the padding bits. *)
+let unpack_bytes s src n bw out dst =
+  let mask = (1 lsl bw) - 1 in
+  let acc = ref 0 and bits = ref 0 and src = ref src in
+  for i = dst to dst + n - 1 do
+    while !bits < bw do
+      acc := !acc lor (Char.code (String.unsafe_get s !src) lsl !bits);
+      incr src;
+      bits := !bits + 8
+    done;
+    Array.unsafe_set out i (!acc land mask);
+    acc := !acc lsr bw;
+    bits := !bits - bw
+  done;
+  (* Fewer than 8 bits left: those of the last byte past the values. *)
+  if !acc <> 0 then fail "non-zero padding bits"
+
+let unpack_int64 s src n bw out dst =
+  let mask = Int64.pred (Int64.shift_left 1L bw) in
+  let acc = ref 0L and bits = ref 0 and src = ref src in
+  for i = dst to dst + n - 1 do
+    while !bits < bw do
+      acc := Int64.logor !acc (Int64.shift_left (Int64.of_int (Char.code (String.unsafe_get s !src))) !bits);
+      incr src;
+      bits := !bits + 8
+    done;
+    let v = Int64.logand !acc mask in
+    if Int64.compare v (Int64.of_int max_int) > 0 then fail "value %Ld does not fit in an int here" v;
+    Array.unsafe_set out i (Int64.to_int v);
+    acc := Int64.shift_right_logical !acc bw;
+    bits := !bits - bw
+  done;
+  if !acc <> 0L then fail "non-zero padding bits"
+
+(* Natively: a whole block of 32 values (exactly [4 * bw] bytes, no padding), with 8
+   readable bytes from each value's first byte. *)
+let unpack_words s src bw out dst =
+  let mask = (1 lsl bw) - 1 in
+  for i = 0 to 31 do
+    let bit = i * bw in
+    let w = Int64.to_int (get64u s (src + (bit lsr 3))) in
+    Array.unsafe_set out (dst + i) ((w lsr (bit land 7)) land mask)
+  done
+
+(* Tests: 1 never takes [unpack_words], 2 always [unpack_int64] (the paths of the 32-bit
+   and 31-bit platforms, natively). *)
+let path = ref 0
+
+let decode_into s ~pos ~len ~count out ~dst =
+  if count < 0 || dst < 0 || dst > Array.length out - count then invalid_arg "Bp32.decode_into";
+  if pos < 0 || len < 0 || pos > String.length s - len then invalid_arg "Bp32.decode_into: range";
+  let stop = pos + len in
+  let at = ref pos and d = ref dst and remaining = ref count in
+  while !remaining > 0 do
+    if !at >= stop then fail "truncated block header";
+    let n = if !remaining < 32 then !remaining else 32 in
+    let bw = Char.code (String.unsafe_get s !at) in
+    incr at;
+    if bw > 32 then fail "invalid bit width %d" bw;
+    let bytes = ((n * bw) + 7) lsr 3 in
+    if bytes > stop - !at then fail "truncated block payload";
+    if bw = 0 then Array.fill out !d n 0
+    else if wide_ints && n = 32 && !at + bytes + 8 <= String.length s && !path = 0 then unpack_words s !at bw out !d
+    else if bw <= fast_bits && !path < 2 then unpack_bytes s !at n bw out !d
+    else unpack_int64 s !at n bw out !d;
+    at := !at + bytes;
+    d := !d + n;
+    remaining := !remaining - n
+  done;
+  if !at <> stop then fail "trailing bytes";
+  ()
 
 let decode s ~count =
   if count < 0 then invalid_arg "Bp32.decode: negative count";
   let out = Array.make count 0 in
-  let pos = ref 0 and dst = ref 0 in
-  while !dst < count do
-    if !pos >= String.length s then fail "truncated block header";
-    let n = min 32 (count - !dst) in
-    let bw = Char.code (String.unsafe_get s !pos) in
-    incr pos;
-    if bw > 32 then fail "invalid bit width %d" bw;
-    let bytes = (n * bw + 7) / 8 in
-    if bytes > String.length s - !pos then fail "truncated block payload";
-    if bw = 0 then ()
-    else begin
-      let acc = ref 0L and bits = ref 0 and src = ref !pos in
-      let read_byte () =
-        let v = Char.code (String.unsafe_get s !src) in
-        incr src;
-        v
-      in
-      for i = 0 to n - 1 do
-        while !bits < bw do
-          acc := Int64.logor !acc (Int64.shift_left (Int64.of_int (read_byte ())) !bits);
-          bits := !bits + 8
-        done;
-        let mask = if bw = 32 then 0xffff_ffffL else Int64.pred (Int64.shift_left 1L bw) in
-        out.(!dst + i) <- Int64.to_int (Int64.logand !acc mask);
-        acc := Int64.shift_right_logical !acc bw;
-        bits := !bits - bw
-      done;
-      if !bits > 0 && Int64.logand !acc (Int64.pred (Int64.shift_left 1L !bits)) <> 0L then
-        fail "non-zero padding bits"
-    end;
-    pos := !pos + bytes;
-    dst := !dst + n
-  done;
-  if !pos <> String.length s then fail "trailing bytes";
+  decode_into s ~pos:0 ~len:(String.length s) ~count out ~dst:0;
   out
 
 let zigzag32 d =
-  let d = Int64.of_int d in
-  Int64.to_int (Int64.logand (Int64.logxor (Int64.shift_left d 1) (Int64.shift_right d 63)) 0xffff_ffffL)
+  if wide_ints && (d < -(1 lsl 31) || d >= 1 lsl 31) then invalid_arg "Bp32.zigzag32: outside the i32 range";
+  if d >= 0 then d lsl 1 else ((-d) lsl 1) - 1
 
-let unzigzag32 z =
-  let z = Int64.logand (Int64.of_int z) 0xffff_ffffL in
-  Int64.to_int (Int64.logxor (Int64.shift_right_logical z 1) (Int64.neg (Int64.logand z 1L)))
+let unzigzag32 z = (z lsr 1) lxor (- (z land 1))
 
+let decode_zigzag s ~count =
+  let out = decode s ~count in
+  for i = 0 to count - 1 do
+    Array.unsafe_set out i (unzigzag32 (Array.unsafe_get out i))
+  done;
+  out
+
+(* [v] as an unsigned 64-bit value. *)
 let put_uleb128 b v =
-  if v < 0L then invalid_arg "Bp32.put_uleb128: negative value";
   let v = ref v in
-  while !v >= 0x80L do
+  while Int64.unsigned_compare !v 0x80L >= 0 do
     Buffer.add_char b (Char.chr (Int64.to_int (Int64.logor (Int64.logand !v 0x7fL) 0x80L)));
     v := Int64.shift_right_logical !v 7
   done;
@@ -110,6 +201,22 @@ let get_uleb128 s ~pos =
     shift := !shift + 7
   done;
   !value
+
+(* Small unsigned LEB128 values (multi_parts): as ints, up to [max_int]. *)
+let put_uleb_int b v =
+  if v < 0 then invalid_arg "Bp32.put_uleb_int: negative value";
+  let v = ref v in
+  while !v >= 0x80 do
+    Buffer.add_char b (Char.unsafe_chr ((!v land 0x7f) lor 0x80));
+    v := !v lsr 7
+  done;
+  Buffer.add_char b (Char.unsafe_chr !v)
+
+let get_uleb_int s ~pos =
+  let v = get_uleb128 s ~pos in
+  (* Unsigned: a value of 2^63 or more reads as a negative int64. *)
+  if Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int max_int) > 0 then fail "uleb128 value %Lu too large" v;
+  Int64.to_int v
 
 let encode_rle3 values =
   let out = Buffer.create (Array.length values) in
@@ -133,7 +240,7 @@ let decode_rle3 s ~count =
     (fun c ->
       let v = Char.code c lsr 5 and n = (Char.code c land 31) + 1 in
       if !dst + n > count then fail "RLE exceeds feature count";
-      for i = 0 to n - 1 do out.(!dst + i) <- v done;
+      Array.fill out !dst n v;
       dst := !dst + n)
     s;
   if !dst <> count then fail "RLE feature count mismatch";
@@ -159,9 +266,8 @@ let decode_deltas64 s ~count =
   for i = 0 to count - 1 do
     let z = get_uleb128 s ~pos in
     let d = unzigzag64 z in
+    (* Two's complement: the deltas of the encoder wrap, so do these. *)
     let id = Int64.add !last d in
-    (* Overflow is malformed rather than silently wrapping the metadata. *)
-    if (d > 0L && id < !last) || (d < 0L && id > !last) then fail "feature id delta overflow";
     out.(i) <- id;
     last := id
   done;
@@ -169,30 +275,31 @@ let decode_deltas64 s ~count =
   out
 
 let encode_multi_parts entries =
-  let out = Buffer.create (List.length entries * 2) and previous = ref 0 and first = ref true in
-  List.iter
-    (fun (feature, extra) ->
-      if feature < 0 || (not !first && feature <= !previous) || extra < 1 then
+  let out = Buffer.create (Array.length entries * 2) and previous = ref 0 in
+  Array.iteri
+    (fun k (feature, extra) ->
+      if feature < 0 || (k > 0 && feature <= !previous) || extra < 1 then
         invalid_arg "Bp32.encode_multi_parts: invalid entry";
-      put_uleb128 out (Int64.of_int (feature - !previous));
-      put_uleb128 out (Int64.of_int extra);
-      previous := feature;
-      first := false)
+      put_uleb_int out (feature - !previous);
+      put_uleb_int out extra;
+      previous := feature)
     entries;
   Buffer.contents out
 
 let decode_multi_parts s =
   let pos = ref 0 and previous = ref 0 and first = ref true and out = ref [] in
   while !pos < String.length s do
-    let delta = get_uleb128 s ~pos and extra = get_uleb128 s ~pos in
-    if (not !first && delta < 1L) || extra < 1L then fail "invalid multi_parts entry";
-    let feature =
-      try Int64.to_int (Int64.add (Int64.of_int !previous) delta)
-      with _ -> fail "multi_parts feature index overflow"
-    in
-    if (not !first && feature <= !previous) then fail "multi_parts indices not increasing";
-    out := (feature, Int64.to_int extra) :: !out;
+    let delta = get_uleb_int s ~pos in
+    let extra = get_uleb_int s ~pos in
+    if ((not !first) && delta < 1) || extra < 1 then fail "invalid multi_parts entry";
+    if delta > max_int - !previous then fail "multi_parts feature index overflow";
+    let feature = !previous + delta in
+    out := (feature, extra) :: !out;
     previous := feature;
     first := false
   done;
-  List.rev !out
+  Array.of_list (List.rev !out)
+
+module For_testing = struct
+  let path = path
+end

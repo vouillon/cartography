@@ -1,20 +1,36 @@
-(** Block bit-packing of unsigned 32-bit values in blocks of at most 32. *)
+(** Block bit-packing of unsigned 32-bit values in blocks of at most 32 (map chunk
+    format v3, §4.3): per block a byte of bit width [bw <= 32], then the values packed
+    tightly, little-endian bit order, zero padding bits up to the next byte.
+
+    Native ints throughout: natively, 32 values of a full block are unpacked with one
+    unaligned 64-bit load each; with 31- or 32-bit ints (wasm_of_ocaml, js_of_ocaml)
+    blocks wider than [Sys.int_size - 8] bits go through [Int64], and a value that does
+    not fit in an [int] there raises {!Format_error}. *)
 
 exception Format_error of string
 
 val encode : int array -> string
-(** Encodes values using one byte of bit width followed by tightly packed
-    little-endian bits for each block. Values must be non-negative and fit in
-    an unsigned 32-bit integer. *)
+(** Values must be in [0 .. 2{^32} - 1]. @raise Invalid_argument otherwise *)
 
 val decode : string -> count:int -> int array
-(** Decodes exactly [count] values. Trailing bytes, non-zero padding bits,
-    truncated blocks, and invalid bit widths raise {!Format_error}. *)
+(** Decodes exactly [count] values from the whole string. Trailing bytes, non-zero
+    padding bits, truncated blocks, and invalid bit widths raise {!Format_error}. *)
+
+val decode_into : string -> pos:int -> len:int -> count:int -> int array -> dst:int -> unit
+(** [decode] of the bytes [pos .. pos + len - 1] into [out.(dst .. dst + count - 1)]. *)
+
+val decode_zigzag : string -> count:int -> int array
+(** {!decode} then {!unzigzag32}: signed values. *)
 
 val zigzag32 : int -> int
+(** A signed 32-bit value to [0 .. 2{^32} - 1]. @raise Invalid_argument outside the
+    [i32] range *)
+
 val unzigzag32 : int -> int
 
 val put_uleb128 : Buffer.t -> int64 -> unit
+(** The value as unsigned (up to 10 bytes). *)
+
 val get_uleb128 : string -> pos:int ref -> int64
 
 val encode_rle3 : int array -> string
@@ -24,11 +40,23 @@ val encode_rle3 : int array -> string
 val decode_rle3 : string -> count:int -> int array
 
 val encode_deltas64 : int64 array -> string
-(** Encodes signed values as zigzag-encoded unsigned LEB128 deltas. *)
+(** Encodes signed values as zigzag-encoded unsigned LEB128 deltas (two's complement,
+    wrapping: every [int64] sequence round-trips). *)
 
 val decode_deltas64 : string -> count:int -> int64 array
 
-val encode_multi_parts : (int * int) list -> string
-(** Encodes ascending feature indices and positive extra-part counts. *)
+val encode_multi_parts : (int * int) array -> string
+(** Encodes ascending feature indices and positive extra-part counts: pairs
+    [(index delta, extra)], the first delta from 0. *)
 
-val decode_multi_parts : string -> (int * int) list
+val decode_multi_parts : string -> (int * int) array
+(** The entries, in order; checks that indices increase and extras are positive (not
+    that they are below the feature count). *)
+
+(**/**)
+
+module For_testing : sig
+  val path : int ref
+  (** 0 (default): the fastest path for each block; 1: never the 64-bit loads; 2:
+      always the [Int64] accumulator (the paths of the 32- and 31-bit platforms). *)
+end

@@ -84,7 +84,9 @@ type stats = {
   complete : bool;  (** All visible chunks of the tier are drawn (no fallback), its pages there loaded. *)
   fallback : int;  (** The tier drawn underneath, or -1. *)
   drawn_chunks : int;
-  zero_copy : bool;  (** The last chunk read was a view of its response's buffer. *)
+  zero_copy : bool;
+      (** The points of the last chunk read went to the GPU without a copy: a view of its
+          response's buffer (format 2), of the wasm decoder's memory (format 3). *)
   label_chunks : int;  (** Label chunks of the tier in the view (with the margin). *)
   labels_complete : bool;
   store_hits : int;  (** Chunks read from the offline store. *)

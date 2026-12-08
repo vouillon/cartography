@@ -55,5 +55,9 @@ val upload : Gl.ctx -> width:int -> Typed_array.float32Array Js.t -> int -> unit
 val texture : Gl.ctx -> width:int -> Map_format.Map_pack.float32s -> WebGL.texture Js.t
 (** A texture holding exactly these points. *)
 
+val texture_of_view : Gl.ctx -> width:int -> Typed_array.float32Array Js.t -> int -> WebGL.texture Js.t
+(** [texture_of_view gl ~width view n]: a texture holding the first [n] points of [view]
+    (uploaded from it: a view of the wasm decoder's memory, say). *)
+
 val texture_bytes : width:int -> points:int -> int
 (** GPU bytes of such a texture. *)

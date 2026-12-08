@@ -375,7 +375,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
              order by the calling domain, so the bytes do not depend on the number of
              domains. Each task counts its coded features in its own record. *)
           let in_flight = Queue.create () in
-          let write (chunk, bytes, hash, (cs : coded_stats)) =
+          let write (chunk, bytes, box, hash, (cs : coded_stats)) =
             coded_stats.coded <- coded_stats.coded + cs.coded;
             Array.iteri (fun i n -> coded_stats.explicit.(i) <- coded_stats.explicit.(i) + n) cs.explicit;
             let len = Bytes.length bytes in
@@ -385,7 +385,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             output_bytes oc bytes;
             let np = Map_chunk.points chunk and nf = Bigarray.Array1.dim chunk.Map_chunk.feat_point in
             Grow.add entries
-              (Some { Map_manifest.offset = float !offset; length = len; box = chunk.box; features = nf; points = np; hash });
+              (Some { Map_manifest.offset = float !offset; length = len; box; features = nf; points = np; hash });
             offset := !offset + len;
             sizes := len :: !sizes;
             n_features := !n_features + nf;
@@ -403,13 +403,16 @@ let build ?(options = default_options) db tables ~manifest ~data =
                 (Engine_pool.Pool.async (fun () ->
                      let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
                      let chunk = encode ~tier:index ~coded_stats:cs features in
-                     let bytes =
-                       if options.format_v3 then
-                         Map_chunk_v3.to_bytes
-                           (Map_chunk_v3.of_chunk ~quantum:(v3_quantum index) ~fill:Style.has_fill chunk)
-                       else Map_chunk.to_bytes chunk
+                     let bytes, box =
+                       if options.format_v3 then begin
+                         let v3 = Map_chunk_v3.of_chunk ~quantum:(v3_quantum index) chunk in
+                         (* The same GPU points, unpacked (the manifest's count). *)
+                         assert (Map_chunk_v3.points v3.head = Map_chunk.points chunk);
+                         (Map_chunk_v3.to_bytes v3, v3.head.box)
+                       end
+                       else (Map_chunk.to_bytes chunk, chunk.box)
                      in
-                     (chunk, bytes, Digest.BLAKE128.bytes bytes, cs)))
+                     (chunk, bytes, box, Digest.BLAKE128.bytes bytes, cs)))
                 in_flight;
               drain_to (2 * Engine_pool.Pool.domains ());
               pending := [];
@@ -628,6 +631,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
       data_length = float !offset;
+      chunk_format = (if options.format_v3 then Map_chunk_v3.version else Map_chunk.version);
       paging = Map_manifest.unpaged;
     }
   in
