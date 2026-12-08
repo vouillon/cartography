@@ -1882,6 +1882,149 @@ work per value); Île-de-France's decode; the browser (Node only, and a WASI bui
 than the page's module); a native build for a newer CPU than the x86-64 baseline (AVX2
 would vectorise the combination with per-lane shifts); the anchors.
 
+**9b. The wasm combine pass, and `LUT (b)` in wasm.** (This supersedes item 9's wasm
+rows and its "not investigated" on `LUT (b)` in wasm.) The same data and crate
+(`splitbench/src/fast.rs`, item 9's decoders kept and timed in the same runs), with
+three changes to the harness: every timed loop is a function of its own (a boxed
+closure called per chunk), an untimed warm-up pass, and the rows timed in turn within
+each pass. Best of 7, two runs, item 9's own builds run alternately with the new ones.
+Evidence (wat, V8's TurboFan code, item 9's builds and source, logs):
+`osm-ng-scratch/v3/bp16/9b-evidence/`, `bench9b-*.log`.
+
+Why item 9's combination is slow in wasm (B1 alone 0.80–0.88 ns per value with SIMD,
+0.40–0.41 natively, from the same source):
+
+- B1 shifts its lanes by k_x and k_y in turn. Wasm SIMD shifts all lanes by one scalar
+  amount, and LLVM's wasm backend scalarises the per-lane shift: per 4 values, 4
+  `extract_lane`, 4 `i32.shl`, a `splat` and 3 `replace_lane`, which V8 turns into
+  `vpextrd`, `shl cl`, `vpinsrd`, with the shift counts spilled to the stack. (SSE2 has
+  no per-lane shift either. The x86 code has no scalar shift in its loop, and its
+  instruction mix (`pslld`, `paddd`, `cvttps2dq`, `pmuludq`) is consistent with 2^k made
+  by the float-exponent trick and a multiply.)
+- The checks as written (a mask of the escapes per block, `e |= (q == 16) << j`, and
+  the largest quotient) are vectorised in 32-bit lanes: each byte compare widened
+  twice, ANDed with per-lane bit constants, OR-reduced through shuffles, the maximum by
+  `i32x4.max_u` on widened lanes. `i8x16.bitmask` and `u8x16.max` need two instructions
+  per 16 values. (The x86 code compares and maxes on bytes: `pcmpeqb`, `pmaxub`.)
+- Ablation, B1 alone, wasm SIMD: item 9's loop 0.80–0.88; checks removed, shift kept
+  0.56–0.59; shift turned into a multiply, checks kept 0.80–0.87; both 0.15–0.16. Fixing
+  only one of the two gains nothing. B3 (one k per block, so `i32x4.shl`) pays for the
+  checks only: 0.43–0.47, 0.22–0.25 without them.
+- Without SIMD (1.95–1.98, where the native code is vectorised): the per-value escape
+  mask and maximum cost about 1.1 ns (a direct loop with them 1.65–1.66, without
+  0.58–0.59). Item 9's loop without its checks still takes 0.82–0.83: it copies the
+  quotients to `u32` and reads the k per lane through 32-entry arrays on the shadow
+  stack in linear memory.
+- Ruled out: bounds checks (V8 uses its trap handler, and TurboFan's code has none;
+  `--no-wasm-bounds-checks` is no faster, `--wasm-enforce-bounds-checks` slower; one
+  run each, not alternated), `wasm-opt -O3` (cargo does not run it, and running it gains
+  nothing), and tiering (the combination is a function of its own, and `--no-liftoff`
+  gives the same).
+
+The fix, in explicit `core::arch::wasm32` SIMD. 16 quotient bytes per load, widened by
+`u16x8.extend_*_u8x16`. For B1 they are multiplied by (2^k_x, 2^k_y, …) (k ≤ 15 checked
+per chunk; LLVM emits extend + `i32x4.mul`); for B3 they are shifted by `i32x4.shl`.
+Each block of 32 gets its escape mask from two `i8x16.bitmask` and its maximum from
+`u8x16.max`, and after the loop the escapes are patched from the masks (escape reads
+bounded: item 9's patch would panic on a short escape stream). The combination is fused
+with the remainders, so the output is written once:
+
+- B1's remainders are unpacked four at a time as `bp32::simd` does (swizzle, a multiply
+  as the per-lane shift, a shift by 7, a mask). The pattern repeats every 8 pairs, so
+  it is made once per chunk.
+- B3 uses `bp32::simd`'s block unpack, ORing the quotients in before the store. Its
+  swizzles and multipliers are made once per k (1 to 25), not once per block; above 25,
+  a scalar block.
+
+Without SIMD, a direct loop ORs the quotient bytes together. If the OR reaches 16, a
+post-pass over the quotient bytes (32 at a time) refuses a quotient over 16 and patches
+the escapes. With SIMD that is dearer than the masks, because most B1 chunks have an
+escape. For B3 the scalar block is monomorphised per width (r | q << K).
+
+`LUT (b)` (0.90–1.00 in wasm in item 9, against 0.20–0.25 natively) was mostly the
+harness. Item 9's "unary alone" loops were inlined into `main`, `main` runs once, and V8
+has no on-stack replacement for wasm, so those loops ran as Liftoff code throughout. In
+the same run, the inlined loop takes 0.85–0.90 and the same loop in a function of its
+own 0.35–0.37; `--no-liftoff` brings the inlined one to 0.38–0.40. The totals were not
+affected, since `decode` is a function of its own.
+
+What remains (0.29–0.37 against 0.19–0.22) is V8's code. Each table load is a `lea`
+and a load, because a wasm32 address is an i32 sum added to the memory base, so base +
+8·b + table does not fold into one x64 addressing mode. TurboFan's loop, unrolled four
+times, also reloads its spilled loop invariants from the stack. Tried:
+
+- (c) the carry chosen on the byte (b = 0) rather than on the count: no gain (B1 0.39,
+  B3 0.33–0.35).
+- (d) four bytes per 32-bit load, the bounds tested once per four: B1 0.34–0.35, B3
+  0.30–0.32.
+- (e) as (d), with static tables (the table address becomes the load's constant
+  offset) and cnt and tail in one u16 table: B1 0.31–0.33, B3 0.29–0.31, 10 to
+  15% better than (b).
+
+Since (d) and (e) finish a group of four after the last quotient, they also require the
+stream's last byte to be nonzero; without that they accepted up to 3 trailing zero
+bytes, which (b) refuses. The differential test below found it.
+
+| ns/value (default tiering) | native | wasm SIMD | wasm scalar |
+| :-- | --: | --: | --: |
+| BP32 (`bp32::decode`) | 0.88 | 0.72–0.74 | 1.21–1.22 |
+| B1 total, item 9 (`LUT (b)`, fused) | **1.01–1.06** | 1.82–1.92 | 2.89–2.90 |
+| B1 total, 9b (`LUT (e)`, fused v2) | 1.27–1.30 | **0.66–0.71** | **1.83–1.84** |
+| B3 total, item 9 | 1.25–1.28 | 1.36–1.42 | 3.37–3.41 |
+| B3 total, 9b (`LUT (e)`, fused v2) | **1.16–1.17** | **0.79–0.85** | **1.80–1.83** |
+| B1 unary, `LUT (b)` inlined into `main` (item 9's rows) | 0.22–0.23 | 0.88–0.90 | 0.85–0.88 |
+| B1 unary, `LUT (b)`, own function | 0.21 | 0.36 | 0.36–0.38 |
+| B1 unary, `LUT (e)` | 0.22 | 0.31–0.33 | 0.33–0.34 |
+| B1 combine alone, item 9 | 0.40–0.41 | 0.80–0.88 | 1.95–1.98 |
+| B1 combine alone, masks (SIMD: `bitmask`; else a mask per value) | 0.60 | 0.20–0.21 | 1.65–1.66 |
+| B1 combine alone, OR flag + post-pass | 0.52–0.53 | 0.30–0.31 | 0.80–0.81 |
+| B1 combine alone, no checks (not a decoder) | 0.35–0.36 | 0.13–0.14 | 0.58–0.59 |
+| B1 remainders + combine, fused v2 | 1.12–1.13 | 0.34–0.38 | 1.48–1.49 |
+| B3 combine alone, item 9 | 0.31 | 0.43–0.47 | 2.06–2.10 |
+| B3 combine alone, masks / OR flag / no checks | 0.17–0.18 / 0.21 / 0.13 | 0.23–0.24 / 0.26–0.28 / 0.17–0.18 | 1.61–1.62 / 0.70 / 0.57–0.58 |
+| B3 remainders + combine, fused v2 | 0.94–0.95 | 0.47–0.50 | 1.52–1.53 |
+
+(Bold: the best of each column. The "v2" fused pass uses the masks with SIMD and the OR
+flag without it. Natively v2 is portable code: B1's pair loop does not vectorise, so
+natively B1 stays on item 9's path and B3 takes v2.)
+
+- Wasm with SIMD: B1 0.66–0.71 ns per value and B3 0.79–0.85, against BP32's 0.72–0.74
+  in the same runs. Per run that is 0.92 to 0.96 times BP32 for B1 and 1.11 to 1.14 for
+  B3, against 2.5–2.6 and 1.9 times before (item 9's B3 ran at 1.36–1.42 here, 1.58–1.68
+  on its own day: compare ratios). BP32 here is `bp32::decode` as it stands, which
+  builds its swizzle patterns per block: B3's fused pass, with them made once per k
+  (0.47–0.50), is faster than item 9's B3 remainders alone (0.57–0.62), so BP32 itself
+  has room. Without SIMD: 1.80 to 1.84 ns, 1.5 times BP32, against 2.4 and 2.8 times.
+- Natively nothing regresses. B1 stays at 1.01–1.06; B3 drops from 1.25–1.28 to
+  1.16–1.17 (the monomorphised r | q << K block).
+- What the checks cost, wasm SIMD. Quotient bound and escape masks: 0.07 ns per value on
+  B1 (masks against no checks), 0.05–0.07 on B3; without SIMD the OR flag and post-pass
+  cost 0.22 and 0.12–0.13. `LUT (b)`'s checks (bounded reads, exact end, OR of the
+  carries under 32, which keeps lane 0 under 256): 0.04–0.06. The once-per-chunk and
+  per-block checks cost nothing measurable: k ≤ 15 (B1), k ≤ 32 (B3), the remainder
+  stream long enough for every 16-byte load (B1), each block's window inside the stream
+  (B3, as in item 9), (d)/(e)'s nonzero last byte.
+- Checked: every variant decodes every chunk back to its values (the ablation rows
+  without checks except where they leave escapes unpatched); so do 16 synthetic chunks
+  (1 to 100 values, odd counts, all zero, values near 2^15, values of 26 to 31 bits).
+  B3's k is over 25, the scalar path of the SIMD build, only in those: 27 blocks, none in
+  Luxembourg. The hostile streams (truncated, all zero, 32 and 3 zero bytes spliced) are
+  refused by every 9b decoder on B1 and on B3 (item 9 tested B1 only). A quotient byte
+  of 17 or 200, in the middle or in the last value, is refused by every checked
+  combination and by both fused passes, and k_x = 16 is refused. On 32,970 mutated
+  quotient streams (bits flipped, a byte inserted or removed, zeros or a one appended),
+  (c), (d) and (e) accept exactly when (b) does, with the same quotients.
+- V8 tiering: with `--no-liftoff` (everything TurboFan from the start), every
+  own-function row gives the same within noise (9b's B1 0.71–0.74, B3 0.84–0.88). Only
+  the loop inlined into `main` moves.
+
+Not measured: the browser (Node 26.13.1 only); how many of `td_decode`'s first calls
+in the page run in Liftoff, and at what cost (here Liftoff cost the LUT loop 2.4 times,
+the only loop measured in both tiers); a v128 form of the unary decoder; AVX2 natively;
+Île-de-France; B2; empty chunks (item 9's unary decoders assume at least one byte). The
+streams here are padded, so a real decoder's copy of its last blocks into a padded
+window (as `bp32::decode` does) is not included.
+
 **Summary** (savings of the point bytes, Luxembourg / Île-de-France, unless stated):
 
 1. Rice per role with extrapolated lines: −10.6% / −9.9%, at 4.6 times the points'
@@ -1900,9 +2043,13 @@ would vectorise the combination with per-lane shifts); the anchors.
 7. Split-stream Rice (item 9), decode with the store-only byte-LUT unary decoder,
    timed on Luxembourg's deltas (BP32 0.85–0.96 ns per value natively, 0.81 in wasm
    with SIMD; interleaved Rice 3.7–4.1 and 4.4–4.5): B1, a k per chunk and axis, −9.0% /
-   −6.8%, 1.06–1.19 ns natively (1.25 times BP32), 2.2 in wasm; B3, a k per block of
-   32, −9.5% / −10.2%, 1.27–1.46 ns natively (1.5 times), 1.58–1.68 in wasm (twice
-   BP32); B2, a k per role, −10.5% / −9.7%, decode not timed.
+   −6.8%, 1.06–1.19 ns natively (1.25 times BP32); B3, a k per block of 32, −9.5% /
+   −10.2%, 1.27–1.46 ns natively (1.5 times), about 10% less with item 9b's fused
+   block (1.16–1.17 against 1.25–1.28 in the same runs);
+   B2, a k per role, −10.5% / −9.7%, decode not timed. In wasm with SIMD, with item
+   9b's explicit-SIMD fused pass: B1 0.66–0.71 and B3 0.79–0.85 against BP32's
+   0.72–0.74 in the same runs (0.9 to 1.0 and 1.1 times BP32; item 9 had 2.2 and
+   1.58–1.68, twice BP32 and more); without SIMD 1.8 (1.5 times BP32).
 8. BP16 with its widths in 5 bits (item 8): −3.2% / −3.5%; with a width byte −1.5% /
    −1.7%; BP32 with 5-bit widths −0.9% / −0.9%; blocks of 64 or 128: worse. Decode not
    measured.
