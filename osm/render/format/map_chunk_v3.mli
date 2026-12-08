@@ -4,7 +4,9 @@
     Points are integers in units of [quantum] metres from the chunk's origin (itself a
     multiple of [quantum]): per group, an anchor per feature (its first vertex, a delta
     from the previous feature's anchor) and the other vertices of its parts as deltas
-    from the previous stored vertex of the feature, BP32-packed zigzag values. A group's
+    from the previous stored vertex of the feature, zigzag values coded by {!Rice32}
+    (sections [pt_anchors_rice] and [pt_deltas_rice]; a chunk of the first format-3
+    maps, whose [pt_anchors] and [pt_deltas] were BP32, is refused). A group's
     [layout] says how the stored vertices unpack to the GPU points of v2: [Raw] as they
     are, [Open] each part followed by a break, [Closed] each part followed by its first
     vertex and a break. *)

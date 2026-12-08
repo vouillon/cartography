@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Rng, decode_v3, geometry_chunks};
+use common::{Rng, decode_v3, geometry_chunks, rice_encode};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tricodec::chunk_v3::ChunkV3;
@@ -90,6 +90,12 @@ fn container(sections: Vec<(&str, u32, Vec<u8>, usize)>) -> Vec<u8> {
 }
 
 fn chunk(layout: i32, lengths: &[u32], multi_parts: &[u8], deltas: &[u32]) -> Vec<u8> {
+    chunk_named(layout, lengths, multi_parts, deltas, false)
+}
+
+/// A chunk of one group and one feature; `bp32_points`: its points as the first
+/// format-3 maps had them (sections `pt_anchors` and `pt_deltas`, BP32).
+fn chunk_named(layout: i32, lengths: &[u32], multi_parts: &[u8], deltas: &[u32], bp32_points: bool) -> Vec<u8> {
     let stored: i32 = lengths.iter().map(|&n| n as i32).sum();
     let point_count = match layout {
         0 => stored,
@@ -112,8 +118,8 @@ fn chunk(layout: i32, lengths: &[u32], multi_parts: &[u8], deltas: &[u32]) -> Ve
         ("groups", 5, groups, 4),
         ("part_lens", 1, bp32(lengths), 1),
         ("multi_parts", 1, multi_parts.to_vec(), 1),
-        ("pt_anchors", 1, bp32(&[0, 0]), 1),
-        ("pt_deltas", 1, bp32(deltas), 1),
+        if bp32_points { ("pt_anchors", 1, bp32(&[0, 0]), 1) } else { ("pt_anchors_rice", 1, rice_encode(&[0, 0]), 1) },
+        if bp32_points { ("pt_deltas", 1, bp32(deltas), 1) } else { ("pt_deltas_rice", 1, rice_encode(deltas), 1) },
         ("tri_topology", 1, vec![], 1),
         ("tri_bits", 1, vec![], 1),
         ("feat_info_rle", 1, vec![0x20], 1),
@@ -130,7 +136,7 @@ fn decodes_raw_points() {
     let mut lens = [0u32; 1];
     let mut extra = [0u32; 1];
     let mut values = [0u32; 6];
-    assert_eq!(c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values), Ok(3));
+    assert_eq!(c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values, &mut [0u8; 64], &mut [0u32; 2]), Ok(3));
     assert_eq!(points, [0., 0., 1., 0., 1., 1.]);
     assert_eq!(feat, [0]);
 }
@@ -149,7 +155,7 @@ fn decodes_open_and_closed_layouts() {
         let mut lens = [0u32; 1];
         let mut extra = [0u32; 1];
         let mut values = [0u32; 10];
-        assert_eq!(c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values), Ok(expected.len() / 2));
+        assert_eq!(c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values, &mut [0u8; 64], &mut [0u32; 2]), Ok(expected.len() / 2));
         assert_eq!(points, expected);
     }
 }
@@ -168,7 +174,7 @@ fn decodes_sparse_multipart_feature() {
     let mut lens = [0u32; 2];
     let mut extra = [0u32; 1];
     let mut values = [0u32; 12];
-    assert_eq!(c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values), Ok(6));
+    assert_eq!(c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values, &mut [0u8; 64], &mut [0u32; 2]), Ok(6));
     assert_eq!(extra, [1]);
     assert_eq!(lens, [3, 3]);
 }
@@ -260,7 +266,7 @@ fn mutated_chunks() {
             (start, start + s.bytes.len())
         };
         let ranges: Vec<(usize, usize)> =
-            [&b"groups"[..], b"part_lens", b"multi_parts", b"pt_anchors", b"pt_deltas", b"tri_topology", b"tri_bits", b"chunk", b"feat_info_rle", b"feat_id_delta"]
+            [&b"groups"[..], b"part_lens", b"multi_parts", b"pt_anchors_rice", b"pt_deltas_rice", b"tri_topology", b"tri_bits", b"chunk", b"feat_info_rle", b"feat_id_delta"]
                 .iter()
                 .map(|n| section(n))
                 .collect();
@@ -308,4 +314,27 @@ fn mutated_chunks() {
         }
     }
     println!("fuzz v3 on {} {} chunks: {rejected} rejected, {accepted} accepted (indices within the points)", chunks.len(), if is_real { "real" } else { "synthetic" });
+}
+
+/// A chunk of the first format-3 maps (BP32 points) is refused, by the library and the
+/// export table; real ones too when `$TRICODEC_OLD_V3_DIR` holds such a map
+/// (`liechtenstein`, `monaco` or `luxembourg`).
+#[test]
+fn bp32_points_refused() {
+    let _lock = FFI.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chunks = vec![chunk_named(0, &[3], &[], &[20, 0, 0, 20], true)];
+    let mut real = 0;
+    if let Some(d) = std::env::var_os("TRICODEC_OLD_V3_DIR") {
+        for name in ["monaco", "liechtenstein", "luxembourg"] {
+            if let Some((_, c)) = geometry_chunks(&PathBuf::from(&d), name) {
+                real += c.len();
+                chunks.extend(c.into_iter().map(|(_, b)| b));
+            }
+        }
+    }
+    for b in &chunks {
+        assert_eq!(ChunkV3::parse(b).err(), Some(tricodec::Error::Container));
+        assert_eq!(ffi_decode(b, 1 << 16, 1 << 14, 1 << 18).err(), Some(tricodec::Error::Container.code()));
+    }
+    println!("chunks with BP32 points refused: 1 synthetic, {real} real");
 }

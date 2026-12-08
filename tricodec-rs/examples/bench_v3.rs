@@ -1,16 +1,17 @@
 //! Benchmark of the v3 decoding, natively (thread CPU time, the best of the passes):
-//! the BP32 streams of real chunks (`pt_anchors`, `pt_deltas`, `part_lens`) with the
-//! first, bit-at-a-time decoder (copied below) and with `bp32::decode`; then whole
-//! chunks through the export table (`td_decode`: points and triangles of a v3 chunk,
-//! the triangles of a v2 one). Only the export table and `bp32::decode` are used, so the
-//! same file builds against an older version of the crate.
+//! the streams of real chunks: `part_lens` (BP32), with the first, bit-at-a-time
+//! decoder (copied below) and with `bp32::decode`; the point streams (`pt_anchors_rice`,
+//! `pt_deltas_rice`) with `rice::decode`, or, in a map of the first format-3 chunks
+//! (`pt_anchors`, `pt_deltas`, BP32), with `bp32::decode`; then the points alone
+//! (`decode_points`) and whole chunks through the export table (`td_decode`: points and
+//! triangles of a v3 chunk, the triangles of a v2 one).
 //!
 //!   cargo run --release --example bench_v3 -- DIR NAME [PASSES]
 //!
 //! (DIR/NAME.map and DIR/NAME.chunks: a map of chunk format 2 or 3.)
 
 use std::time::Duration;
-use tricodec::bp32;
+use tricodec::{bp32, rice};
 use tricodec::container::{Container, DType};
 use tricodec::ffi::{td_decode, td_input, td_reserve};
 
@@ -98,9 +99,12 @@ fn main() {
     records.retain(|&(o, _, _, _)| &data[o..o + 8] == b"OSMCHUNK");
     let v3 = u32::from_le_bytes(data[records[0].0 + 8..records[0].0 + 12].try_into().unwrap()) == 3;
 
-    // ---- BP32 streams ----
-    let mut streams: Vec<(&[u8], usize)> = Vec::new();
+    // ---- Streams: part_lens (BP32), points (Rice; BP32 in the first format-3 maps) ----
+    let mut bp: Vec<(&[u8], usize)> = Vec::new();
+    let mut lens_only: Vec<(&[u8], usize)> = Vec::new();
+    let mut points: Vec<(&[u8], usize)> = Vec::new();
     let mut hist = [0usize; 33];
+    let mut rice = false;
     if v3 {
         for &(o, l, _, _) in &records {
             let b = &data[o..o + l];
@@ -119,26 +123,43 @@ fn main() {
             let mut lens = vec![0u32; parts];
             bp32::decode(sec(b"part_lens"), parts, &mut lens).unwrap();
             let stored: usize = lens.iter().map(|&x| x as usize).sum();
-            streams.push((sec(b"part_lens"), parts));
-            streams.push((sec(b"pt_anchors"), 2 * nf));
-            streams.push((sec(b"pt_deltas"), 2 * (stored - nf)));
-            for (s, n) in [(sec(b"pt_anchors"), 2 * nf), (sec(b"pt_deltas"), 2 * (stored - nf))] {
-                let (mut at, mut left) = (0usize, n);
+            bp.push((sec(b"part_lens"), parts));
+            lens_only.push((sec(b"part_lens"), parts));
+            rice = c.find(b"pt_anchors_rice").is_some();
+            let pts = if rice {
+                [(sec(b"pt_anchors_rice"), 2 * nf), (sec(b"pt_deltas_rice"), 2 * (stored - nf))]
+            } else {
+                [(sec(b"pt_anchors"), 2 * nf), (sec(b"pt_deltas"), 2 * (stored - nf))]
+            };
+            for (s, n) in pts {
+                points.push((s, n));
+                if !rice {
+                    bp.push((s, n));
+                }
+                // Block widths (BP32) or parameters k (Rice).
+                let mut at = if rice {
+                    let mut a = 0;
+                    let u = uleb(s, &mut a);
+                    a + u as usize
+                } else {
+                    0
+                };
+                let mut left = n;
                 while left > 0 {
-                    let k = left.min(32);
+                    let m = left.min(32);
                     let bw = s[at] as usize;
-                    hist[bw] += k;
-                    at += 1 + (k * bw).div_ceil(8);
-                    left -= k;
+                    hist[bw] += m;
+                    at += 1 + (m * bw).div_ceil(8);
+                    left -= m;
                 }
             }
         }
-        let ints: usize = streams.iter().map(|s| s.1).sum();
-        let bytes: usize = streams.iter().map(|s| s.0.len()).sum();
-        let max = streams.iter().map(|s| s.1).max().unwrap();
+        let max = bp.iter().chain(&points).map(|s| s.1).max().unwrap();
         let mut out = vec![0u32; max + 32];
+        let mut q = vec![0u8; max + 32];
+        let mut escm = vec![0u32; max.div_ceil(32)];
         let total: usize = hist.iter().sum();
-        print!("{name}: point values by block width (%):");
+        print!("{name}: point values by block {} (%):", if rice { "k" } else { "width" });
         for (w, &n) in hist.iter().enumerate() {
             if n * 1000 >= total {
                 print!(" {w}:{:.1}", 100.0 * n as f64 / total as f64);
@@ -146,45 +167,62 @@ fn main() {
         }
         println!();
         let mean_bits: f64 = hist.iter().enumerate().map(|(w, &n)| (w * n) as f64).sum::<f64>() / total as f64;
-        println!("{name}: {} streams, {ints} integers in {bytes} bytes (mean width {mean_bits:.2} bits)", streams.len());
-        let mut time = |f: &mut dyn FnMut(&[u8], usize, &mut [u32])| {
+        let mut time = |streams: &[(&[u8], usize)], f: &mut dyn FnMut(&[u8], usize, &mut [u32], &mut [u8], &mut [u32])| {
             let mut best = Duration::MAX;
             for _ in 0..passes {
                 let t0 = cpu();
-                for &(s, n) in &streams {
-                    f(s, n, &mut out);
+                for &(s, n) in streams {
+                    f(s, n, &mut out, &mut q, &mut escm);
                 }
                 best = best.min(cpu() - t0);
             }
             best
         };
-        let old = time(&mut |s, n, o| decode_bitwise(s, n, o).unwrap());
-        let new = time(&mut |s, n, o| {
-            bp32::decode(s, n, o).unwrap();
-        });
-        for (label, t) in [("bit at a time", old), ("bp32::decode", new)] {
+        let report = |label: &str, streams: &[(&[u8], usize)], t: Duration| {
+            let ints: usize = streams.iter().map(|s| s.1).sum();
+            let bytes: usize = streams.iter().map(|s| s.0.len()).sum();
             let s = t.as_secs_f64();
             println!(
-                "  BP32 {label:14}: {:7.2} ms, {:6.2} ns/integer, {:7.0} MB/s decoded (u32), {:6.0} MB/s coded",
+                "  {label:34}: {:7.2} ms, {ints:9} integers in {bytes:9} bytes, {:6.2} ns/integer, {:7.0} MB/s decoded (u32), {:6.0} MB/s coded",
                 1e3 * s,
                 1e9 * s / ints as f64,
                 4.0 * ints as f64 / s / 1e6,
                 bytes as f64 / s / 1e6
             );
-        }
+        };
+        println!("{name}: mean point {} {mean_bits:.2} bits", if rice { "k" } else { "width" });
+        let t = time(&bp, &mut |s, n, o, _, _| decode_bitwise(s, n, o).unwrap());
+        report("BP32 streams, bit at a time", &bp, t);
+        let t = time(&bp, &mut |s, n, o, _, _| {
+            bp32::decode(s, n, o).unwrap();
+        });
+        report("BP32 streams, bp32::decode", &bp, t);
+        let t = time(&lens_only, &mut |s, n, o, _, _| {
+            bp32::decode(s, n, o).unwrap();
+        });
+        report("part_lens, bp32::decode", &lens_only, t);
+        let t = time(&points, &mut |s, n, o, qq, e| {
+            if rice {
+                rice::decode(s, n, o, qq, e).unwrap();
+            } else {
+                bp32::decode(s, n, o).unwrap();
+            }
+        });
+        report(if rice { "points, rice::decode" } else { "points, bp32::decode" }, &points, t);
     }
 
-    // ---- Points only (v3): parse, part lengths, BP32, reconstruction ----
-    if v3 {
+    // ---- Points only (v3): parse, part lengths, Rice, reconstruction ----
+    if v3 && rice {
         let mp = records.iter().map(|r| r.3).max().unwrap();
         let mf = records.iter().map(|r| r.2).max().unwrap();
         let (mut out, mut fp, mut lens, mut extra, mut values) = (vec![0f32; 2 * mp], vec![0u32; mf], vec![0u32; mp], vec![0u32; mf], vec![0u32; 2 * mp]);
+        let (mut q, mut escm) = (vec![0u8; 2 * mp + 32], vec![0u32; (2 * mp).div_ceil(32)]);
         let mut best = Duration::MAX;
         for _ in 0..passes {
             let t0 = cpu();
             for &(o, l, _, _) in &records {
                 let c = tricodec::chunk_v3::ChunkV3::parse(&data[o..o + l]).unwrap();
-                c.decode_points(&mut out, &mut fp, &mut lens, &mut extra, &mut values).unwrap();
+                c.decode_points(&mut out, &mut fp, &mut lens, &mut extra, &mut values, &mut q, &mut escm).unwrap();
             }
             best = best.min(cpu() - t0);
         }
@@ -195,6 +233,10 @@ fn main() {
             1e3 * best.as_secs_f64() / records.len() as f64,
             1e9 * best.as_secs_f64() / points as f64
         );
+    }
+    if v3 && !rice {
+        println!("  (BP32 points: a chunk of the first format-3 maps, refused by td_decode: whole chunks not timed)");
+        return;
     }
 
     // ---- Whole chunks through the export table ----

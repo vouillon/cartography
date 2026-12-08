@@ -3,52 +3,13 @@
 
      bench_v3 MAP.map [PASSES]
 
-   Chunk format 3: the BP32 streams of each chunk (part_lens, pt_anchors, pt_deltas)
-   with the first decoder of Bp32 (Int64 accumulator, copied below) and with
-   Bp32.decode; then whole chunks (Map_chunk_v3.read, then to_chunk). Chunk format 2:
-   whole chunks (Map_chunk.read). *)
+   Chunk format 3: the streams of each chunk, part_lens (BP32, Bp32.decode_into) and
+   the points (pt_anchors_rice and pt_deltas_rice, Rice32.decode_into; or, in a map of
+   the first format-3 chunks, pt_anchors and pt_deltas in BP32, Bp32.decode_into); then
+   whole chunks (Map_chunk_v3.read, then to_chunk), for the current format only. Chunk
+   format 2: whole chunks (Map_chunk.read). *)
 
 open Map_format
-
-(* Bp32.decode of commit bc42cb6. *)
-let decode_int64 s ~count =
-  let fail = failwith in
-  let out = Array.make count 0 in
-  let pos = ref 0 and dst = ref 0 in
-  while !dst < count do
-    if !pos >= String.length s then fail "truncated block header";
-    let n = min 32 (count - !dst) in
-    let bw = Char.code (String.unsafe_get s !pos) in
-    incr pos;
-    if bw > 32 then fail "invalid bit width";
-    let bytes = ((n * bw) + 7) / 8 in
-    if bytes > String.length s - !pos then fail "truncated block payload";
-    if bw = 0 then ()
-    else begin
-      let acc = ref 0L and bits = ref 0 and src = ref !pos in
-      let read_byte () =
-        let v = Char.code (String.unsafe_get s !src) in
-        incr src;
-        v
-      in
-      for i = 0 to n - 1 do
-        while !bits < bw do
-          acc := Int64.logor !acc (Int64.shift_left (Int64.of_int (read_byte ())) !bits);
-          bits := !bits + 8
-        done;
-        let mask = if bw = 32 then 0xffff_ffffL else Int64.pred (Int64.shift_left 1L bw) in
-        out.(!dst + i) <- Int64.to_int (Int64.logand !acc mask);
-        acc := Int64.shift_right_logical !acc bw;
-        bits := !bits - bw
-      done;
-      if !bits > 0 && Int64.logand !acc (Int64.pred (Int64.shift_left 1L !bits)) <> 0L then
-        fail "non-zero padding bits"
-    end;
-    pos := !pos + bytes;
-    dst := !dst + n
-  done;
-  if !pos <> String.length s then fail "trailing bytes";
-  out
 
 let best passes f =
   let b = ref infinity in
@@ -87,53 +48,73 @@ let () =
   let n = List.length chunks in
   let name = Filename.remove_extension (Filename.basename map) in
   if m.chunk_format = 3 then begin
+    let rice = ref true in
+    (* Per chunk: part_lens and its count; the two point streams and their counts. *)
     let streams =
-      List.concat_map
+      List.map
         (fun s ->
-          let t = Map_chunk_v3.read s in
           let c = Container.read ~magic:Map_chunk_v3.magic ~version:Map_chunk_v3.version s in
-          let nf = Map_chunk_v3.features t.head in
-          let stored = Array.fold_left ( + ) 0 t.part_lens in
-          [
-            (Container.bytes c "part_lens", Array.length t.part_lens);
-            (Container.bytes c "pt_anchors", 2 * nf);
-            (Container.bytes c "pt_deltas", 2 * (stored - nf));
-          ])
+          let g = Container.i32s c "groups" in
+          let nf = ref 0 in
+          for k = 0 to (Bigarray.Array1.dim g / 9) - 1 do
+            nf := !nf + Int32.to_int g.{(9 * k) + 8}
+          done;
+          let nf = !nf in
+          let extra = Array.fold_left (fun a (_, e) -> a + e) 0 (Bp32.decode_multi_parts (Container.bytes c "multi_parts")) in
+          let pl = Container.bytes c "part_lens" in
+          let stored = Array.fold_left ( + ) 0 (Bp32.decode pl ~count:(nf + extra)) in
+          let a, d =
+            match Container.find c "pt_anchors_rice" with
+            | Some _ -> (Container.bytes c "pt_anchors_rice", Container.bytes c "pt_deltas_rice")
+            | None ->
+                rice := false;
+                (Container.bytes c "pt_anchors", Container.bytes c "pt_deltas")
+          in
+          ((pl, nf + extra), [ (a, 2 * nf); (d, 2 * (stored - nf)) ]))
         chunks
     in
-    let ints = List.fold_left (fun a (_, k) -> a + k) 0 streams in
-    let bytes = List.fold_left (fun a (s, _) -> a + String.length s) 0 streams in
-    List.iter (fun (s, k) -> assert (decode_int64 s ~count:k = Bp32.decode s ~count:k)) streams;
-    Printf.printf "%s: %d geometry chunks, %d integers in %d BP32 bytes\n" name n ints bytes;
-    let out = Array.make (List.fold_left (fun a (_, k) -> max a k) 0 streams) 0 in
+    let coding = if !rice then "Rice32" else "BP32" in
+    let sum f = List.fold_left (fun (a, b) x -> let c, d = f x in (a + c, b + d)) (0, 0) streams in
+    let pl_ints, pl_bytes = sum (fun ((s, k), _) -> (k, String.length s)) in
+    let pt_ints, pt_bytes =
+      sum (fun (_, l) -> List.fold_left (fun (a, b) (s, k) -> (a + k, b + String.length s)) (0, 0) l)
+    in
+    Printf.printf "%s: %d geometry chunks; part_lens %d integers in %d bytes; points (%s) %d integers in %d bytes\n" name n
+      pl_ints pl_bytes coding pt_ints pt_bytes;
+    let out = Array.make (List.fold_left (fun a ((_, k), l) -> List.fold_left (fun a (_, k) -> max a k) (max a k) l) 0 streams) 0 in
+    let dec_pt s k =
+      if !rice then Rice32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0
+      else Bp32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0
+    in
     List.iter
-      (fun (label, f) ->
-        let t = best passes (fun () -> List.iter (fun (s, k) -> f s k) streams) in
-        Printf.printf "  BP32 %-28s: %7.1f ms, %6.2f ns/integer, %5.0f MB/s decoded (u32), %4.0f MB/s coded\n" label
+      (fun (label, ints, bytes, f) ->
+        let t = best passes (fun () -> List.iter f streams) in
+        Printf.printf "  %-34s: %7.1f ms, %6.2f ns/integer, %5.0f MB/s decoded (u32), %4.0f MB/s coded\n" label
           (1e3 *. t)
           (1e9 *. t /. float ints)
           (4. *. float ints /. t /. 1e6)
           (float bytes /. t /. 1e6))
       [
-        ("Int64 accumulator (before)", fun s k -> ignore (Sys.opaque_identity (decode_int64 s ~count:k)));
-        ("Bp32.decode", fun s k -> ignore (Sys.opaque_identity (Bp32.decode s ~count:k)));
-        ( "Bp32.decode_into",
-          fun s k -> Bp32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0 );
+        ( "part_lens, Bp32.decode_into", pl_ints, pl_bytes,
+          fun ((s, k), _) -> Bp32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0 );
+        ( Printf.sprintf "points, %s.decode_into" coding, pt_ints, pt_bytes,
+          fun (_, l) -> List.iter (fun (s, k) -> dec_pt s k) l );
       ];
-    let points = List.fold_left (fun a s -> a + Map_chunk_v3.points (Map_chunk_v3.read_head s)) 0 chunks in
-    List.iter
-      (fun (label, f) ->
-        let t = best passes (fun () -> List.iter f chunks) in
-        Printf.printf "  %-28s: %7.1f ms, %6.3f ms/chunk, %5.1f ns/point\n" label (1e3 *. t)
-          (1e3 *. t /. float n)
-          (1e9 *. t /. float points))
-      [
-        ("Map_chunk_v3.read_head", fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read_head s)));
-        ("Map_chunk_v3.read", fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read s)));
-        ( "read + to_chunk",
-          fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.to_chunk (Map_chunk_v3.read s)))
-        );
-      ]
+    if !rice then begin
+      let points = List.fold_left (fun a s -> a + Map_chunk_v3.points (Map_chunk_v3.read_head s)) 0 chunks in
+      List.iter
+        (fun (label, f) ->
+          let t = best passes (fun () -> List.iter f chunks) in
+          Printf.printf "  %-34s: %7.1f ms, %6.3f ms/chunk, %5.1f ns/point\n" label (1e3 *. t)
+            (1e3 *. t /. float n)
+            (1e9 *. t /. float points))
+        [
+          ("Map_chunk_v3.read_head", fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read_head s)));
+          ("Map_chunk_v3.read", fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read s)));
+          ( "read + to_chunk",
+            fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.to_chunk (Map_chunk_v3.read s))) );
+        ]
+    end
   end
   else begin
     let t = best passes (fun () -> List.iter (fun s -> ignore (Sys.opaque_identity (Map_chunk.read s))) chunks) in

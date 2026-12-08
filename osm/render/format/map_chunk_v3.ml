@@ -158,8 +158,8 @@ let to_bytes t =
       ("groups", Container.I32 (groups_payload h.groups));
       ("part_lens", Container.Bytes (Bp32.encode t.part_lens));
       ("multi_parts", Container.Bytes (Bp32.encode_multi_parts t.multi_parts));
-      ("pt_anchors", Container.Bytes (Bp32.encode (zigzag_values t.anchors)));
-      ("pt_deltas", Container.Bytes (Bp32.encode (zigzag_values t.deltas)));
+      ("pt_anchors_rice", Container.Bytes (Rice32.encode (zigzag_values t.anchors)));
+      ("pt_deltas_rice", Container.Bytes (Rice32.encode (zigzag_values t.deltas)));
       ("tri_topology", Container.Bytes t.coded.topology);
       ("tri_bits", Container.Bytes t.coded.bits);
       ("feat_info_rle", Container.Bytes (Bp32.encode_rle3 t.feat_info));
@@ -172,13 +172,19 @@ let older = "a chunk of an older map: rebuild the map with osmq render-chunks"
 
 let sections =
   [
-    ("chunk", (Container.F64 : Container.dtype)); ("groups", I32); ("part_lens", U8); ("multi_parts", U8); ("pt_anchors", U8);
-    ("pt_deltas", U8); ("tri_topology", U8); ("tri_bits", U8); ("feat_info_rle", U8); ("feat_id_delta", U8);
+    ("chunk", (Container.F64 : Container.dtype)); ("groups", I32); ("part_lens", U8); ("multi_parts", U8);
+    ("pt_anchors_rice", U8); ("pt_deltas_rice", U8); ("tri_topology", U8); ("tri_bits", U8); ("feat_info_rle", U8);
+    ("feat_id_delta", U8);
   ]
+
+(* The first maps of format 3 had their points in BP32 (sections pt_anchors and
+   pt_deltas): refused by name, before anything is decoded. *)
+let bp32_points = "a chunk of an older format-3 map (BP32 points): rebuild the map with osmq render-chunks --format-v3"
 
 let wrap f = try f () with Bp32.Format_error m -> fail "%s" m
 
 let head_of c =
+  if Container.find c "pt_anchors" <> None || Container.find c "pt_deltas" <> None then fail "%s" bp32_points;
   List.iter
     (fun (name, dtype) ->
       match Container.find c name with
@@ -241,8 +247,8 @@ let read src =
       let parts = Array.fold_left ( + ) nf extra in
       let part_lens = Bp32.decode (Container.bytes c "part_lens") ~count:parts in
       let stored = check_parts head.groups extra part_lens in
-      let anchors = Bp32.decode_zigzag (Container.bytes c "pt_anchors") ~count:(2 * nf) in
-      let deltas = Bp32.decode_zigzag (Container.bytes c "pt_deltas") ~count:(2 * (stored - nf)) in
+      let anchors = Rice32.decode_zigzag (Container.bytes c "pt_anchors_rice") ~count:(2 * nf) in
+      let deltas = Rice32.decode_zigzag (Container.bytes c "pt_deltas_rice") ~count:(2 * (stored - nf)) in
       let feat_info, feat_id = metadata c head in
       let t =
         {

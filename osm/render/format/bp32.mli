@@ -19,6 +19,11 @@ val decode : string -> count:int -> int array
 val decode_into : string -> pos:int -> len:int -> count:int -> int array -> dst:int -> unit
 (** [decode] of the bytes [pos .. pos + len - 1] into [out.(dst .. dst + count - 1)]. *)
 
+val unpack_block : string -> src:int -> n:int -> bw:int -> int array -> dst:int -> unit
+(** One block: its [n <= 32] values of width [bw <= 32], whose [(n * bw + 7) / 8] bytes
+    start at [src] (in the string: the caller checks), into [out.(dst .. dst + n - 1)].
+    Non-zero padding bits raise {!Format_error}. (The remainders of {!Rice32}.) *)
+
 val decode_zigzag : string -> count:int -> int array
 (** {!decode} then {!unzigzag32}: signed values. *)
 

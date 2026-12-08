@@ -317,10 +317,10 @@ let fmt_mb b = Printf.sprintf "%.2f" (float b /. 1e6)
 let print_v3 (m : M.t) v3s =
   let get h k = Option.value ~default:0 (Hashtbl.find_opt h k) in
   let names =
-    [ "pt_anchors"; "pt_deltas"; "part_lens"; "multi_parts"; "tri_topology"; "tri_bits"; "feat_info_rle"; "feat_id_delta";
+    [ "pt_anchors_rice"; "pt_deltas_rice"; "part_lens"; "multi_parts"; "tri_topology"; "tri_bits"; "feat_info_rle"; "feat_id_delta";
       "groups"; "chunk"; "(container)"; "(total)" ]
   in
-  Printf.printf "\nFormat 3 (%s; MB = 10^6 bytes), per section:\n| %-14s |"
+  Printf.printf "\nFormat 3 (%s; MB = 10^6 bytes), per section:\n| %-15s |"
     (if m.chunk_format = 3 then "the chunks as stored" else "the chunks converted") "";
   Array.iteri (fun k _ -> Printf.printf " tier %d MB |" k) m.tiers;
   Printf.printf " all MB | share |\n";
@@ -328,7 +328,7 @@ let print_v3 (m : M.t) v3s =
   Array.iteri (fun k _ -> total := !total + get v3s.sections (k, "(total)")) m.tiers;
   List.iter
     (fun name ->
-      Printf.printf "| %-14s |" name;
+      Printf.printf "| %-15s |" name;
       let all = ref 0 in
       Array.iteri
         (fun k _ ->

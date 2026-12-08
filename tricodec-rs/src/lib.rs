@@ -59,6 +59,7 @@ pub mod decode;
 pub mod ffi;
 pub mod bp32;
 pub mod chunk_v3;
+pub mod rice;
 
 pub use chunk::Chunk;
 

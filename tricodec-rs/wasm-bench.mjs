@@ -1,7 +1,8 @@
 // The wasm decoder under Node (V8, as in Chrome) on the chunks of a map of format 3:
 // whole chunks through td_decode (copy of the bytes included), per chunk the best of
-// the passes; and, with a module built with FEATURES=bench, the BP32 streams alone
-// (td_bench_bp32). The chunks are those listed in a reference dump of
+// the passes; and, with a module built with FEATURES=bench, the streams alone:
+// part_lens (BP32, td_bench_bp32) and the points (Rice, td_bench_rice; BP32 in a map
+// of the first format-3 chunks, whose whole chunks are then not timed). The chunks are those listed in a reference dump of
 // test/render/dump_decoded.exe (NAME.ref3.bin, or NAME.ref.bin for a map of format 2).
 //
 //   node tricodec-rs/wasm-bench.mjs tricodec.wasm NAME.chunks NAME.ref3.bin [PASSES]
@@ -60,30 +61,35 @@ if (e.td_reserve(maxLen, maxP, maxN, maxF) !== 1) throw new Error('td_reserve fa
 const src = new Uint8Array(data.buffer, data.byteOffset, data.length);
 const copy = (c) => new Uint8Array(e.memory.buffer, e.td_input(), c.len).set(src.subarray(c.off, c.off + c.len));
 let points = 0;
-const per = chunks.map(() => Infinity);
-let best = Infinity;
-for (let r = 0; r < passes; r++) {
-  const t0 = performance.now();
-  chunks.forEach((c, j) => {
-    const t = performance.now();
-    copy(c);
-    const n = e.td_decode(c.len);
-    if (n < 0) throw new Error(`chunk ${c.k}: error ${n}`);
-    per[j] = Math.min(per[j], performance.now() - t);
-  });
-  best = Math.min(best, performance.now() - t0);
-}
-for (const c of chunks) points += c.np;
-per.sort((a, b) => a - b);
-console.log(
-  `td_decode (format ${v3 ? 3 : 2}): ${chunks.length} chunks, ${best.toFixed(1)} ms in all, ` +
-    `${(best / chunks.length).toFixed(3)} ms/chunk mean, p50 ${per[per.length >> 1].toFixed(3)}, max ${per[per.length - 1].toFixed(3)}` +
-    (v3 ? `; ${((1e6 * best) / points).toFixed(1)} ns/point` : ''),
-);
+// A map of the first format-3 chunks (BP32 points, sections pt_anchors and pt_deltas)
+// is refused by td_decode since Rice: only its streams are timed.
+const bp32Points = v3 && chunks[0].s.pt_anchors !== undefined;
+if (!bp32Points || (copy(chunks[0]), e.td_decode(chunks[0].len) >= 0)) {
+  const per = chunks.map(() => Infinity);
+  let best = Infinity;
+  for (let r = 0; r < passes; r++) {
+    const t0 = performance.now();
+    chunks.forEach((c, j) => {
+      const t = performance.now();
+      copy(c);
+      const n = e.td_decode(c.len);
+      if (n < 0) throw new Error(`chunk ${c.k}: error ${n}`);
+      per[j] = Math.min(per[j], performance.now() - t);
+    });
+    best = Math.min(best, performance.now() - t0);
+  }
+  for (const c of chunks) points += c.np;
+  per.sort((a, b) => a - b);
+  console.log(
+    `td_decode (format ${v3 ? 3 : 2}): ${chunks.length} chunks, ${best.toFixed(1)} ms in all, ` +
+      `${(best / chunks.length).toFixed(3)} ms/chunk mean, p50 ${per[per.length >> 1].toFixed(3)}, max ${per[per.length - 1].toFixed(3)}` +
+      (v3 ? `; ${((1e6 * best) / points).toFixed(1)} ns/point` : ''),
+  );
+} else console.log('td_decode: BP32 points (a map of the first format-3 chunks), refused: not timed');
 if (v3 && e.td_bench_bp32) {
-  // The streams of each chunk: part_lens (count from multi_parts), anchors, deltas.
+  // The streams of each chunk: part_lens (BP32, count from multi_parts), then the
+  // points: anchors and deltas (Rice, td_bench_rice; BP32 in the first format-3 maps).
   const streams = [];
-  let ints = 0, bytes = 0;
   for (const c of chunks) {
     copy(c);
     const s = c.s;
@@ -93,29 +99,41 @@ if (v3 && e.td_bench_bp32) {
     while (at < mp.length) { uleb(); extra += uleb(); }
     const parts = c.nf + extra;
     if (e.td_bench_bp32(s.part_lens.offset, s.part_lens.count, parts) !== 0) throw new Error('part_lens');
-    // The values arena: right after the part_lens arena (layout of ffi.rs).
+    // The values arena: right after the part_lens arena (layout of ffi.rs). A wrong
+    // offset gives a wrong count, which the point decoders refuse.
     const lens = new Uint32Array(e.memory.buffer, e.td_points() + valuesOffset(), parts);
     let stored = 0;
     for (const l of lens) stored += l;
-    const list = [[s.part_lens.offset, s.part_lens.count, parts], [s.pt_anchors.offset, s.pt_anchors.count, 2 * c.nf], [s.pt_deltas.offset, s.pt_deltas.count, 2 * (stored - c.nf)]];
-    streams.push({ c, list });
-    for (const [, len, n] of list) { ints += n; bytes += len; }
+    const [a, d] = bp32Points ? [s.pt_anchors, s.pt_deltas] : [s.pt_anchors_rice, s.pt_deltas_rice];
+    streams.push({ c, lens: [[s.part_lens.offset, s.part_lens.count, parts]], points: [[a.offset, a.count, 2 * c.nf], [d.offset, d.count, 2 * (stored - c.nf)]] });
   }
-  for (const [label, f] of [['bit at a time', e.td_bench_bp32_bitwise], ['bp32::decode', e.td_bench_bp32]]) {
-    let bestBp = Infinity;
+  const time = (label, pick, f) => {
+    let ints = 0, bytes = 0;
+    for (const st of streams) for (const [, len, n] of pick(st)) { ints += n; bytes += len; }
+    let bestT = Infinity;
     for (let r = 0; r < passes; r++) {
       let t = 0;
-      for (const { c, list } of streams) {
-        copy(c);
+      for (const st of streams) {
+        copy(st.c);
+        const list = pick(st);
         const t0 = performance.now();
-        for (const [off, len, n] of list) if (f(off, len, n) !== 0) throw new Error('bp32');
+        for (const [off, len, n] of list) {
+          const err = f(off, len, n);
+          if (err !== 0) throw new Error(`${label}: error ${err}`);
+        }
         t += performance.now() - t0;
       }
-      bestBp = Math.min(bestBp, t);
+      bestT = Math.min(bestT, t);
     }
-    console.log(`BP32 ${label}: ${ints} integers, ${bestBp.toFixed(1)} ms, ${((1e6 * bestBp) / ints).toFixed(2)} ns/integer, ` +
-      `${((4 * ints) / bestBp / 1e3).toFixed(0)} MB/s decoded (u32), ${(bytes / bestBp / 1e3).toFixed(0)} MB/s coded`);
-  }
+    console.log(`${label}: ${ints} integers in ${bytes} bytes, ${bestT.toFixed(1)} ms, ${((1e6 * bestT) / ints).toFixed(2)} ns/integer, ` +
+      `${((4 * ints) / bestT / 1e3).toFixed(0)} MB/s decoded (u32), ${(bytes / bestT / 1e3).toFixed(0)} MB/s coded`);
+  };
+  const all = (st) => (bp32Points ? [...st.lens, ...st.points] : st.lens);
+  time(`BP32 streams${bp32Points ? '' : ' (part_lens)'}, bit at a time`, all, e.td_bench_bp32_bitwise);
+  time(`BP32 streams${bp32Points ? '' : ' (part_lens)'}, bp32::decode`, all, e.td_bench_bp32);
+  if (bp32Points) time('part_lens, bp32::decode', (st) => st.lens, e.td_bench_bp32);
+  if (bp32Points) time('points, bp32::decode', (st) => st.points, e.td_bench_bp32);
+  else if (e.td_bench_rice) time('points, rice::decode', (st) => st.points, e.td_bench_rice);
 }
 
 // Offset of the values arena from the points arena (ffi.rs layout).

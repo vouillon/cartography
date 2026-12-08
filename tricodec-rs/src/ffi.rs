@@ -30,7 +30,9 @@
 //! feat_point 4 * max_features           scratch: first point of every feature (v3)
 //! extra      4 * max_features           scratch: extra parts of every feature (v3)
 //! part_lens  4 * max_points             scratch: part lengths (v3; parts <= points)
-//! values     8 * max_points             scratch: BP32 values (v3; 2 per stored vertex)
+//! values     8 * max_points             scratch: point values (v3; 2 per stored vertex)
+//! quot       2 * max_points + 32        scratch: quotient bytes of a Rice stream (v3)
+//! escm       4 * ceil(max_points / 16)  scratch: escape masks of a Rice stream (v3)
 //! walk       4 * (max_indices / 3 + 2)  scratch: Tri_codec walk
 //! stack      4 * (max_indices / 3 + 2)  scratch: Tri_codec stack
 //! ```
@@ -105,6 +107,8 @@ struct Layout {
     extra: u64,
     part_lens: u64,
     values: u64,
+    quot: u64,
+    escm: u64,
     walk: u64,
     stack: u64,
     end: u64,
@@ -119,10 +123,22 @@ fn layout(in_bytes: u64, max_points: u64, max_indices: u64, max_features: u64) -
     let extra = feat_point + round(4 * max_features);
     let part_lens = extra + round(4 * max_features);
     let values = part_lens + round(4 * max_points);
-    let walk = values + round(8 * max_points);
+    let quot = values + round(8 * max_points);
+    let escm = quot + round(quot_len(max_points));
+    let walk = escm + round(4 * escm_len(max_points));
     let stack = walk + round(4 * scratch);
     let end = stack + round(4 * scratch);
-    Layout { points, indices, feat_point, extra, part_lens, values, walk, stack, end, scratch }
+    Layout { points, indices, feat_point, extra, part_lens, values, quot, escm, walk, stack, end, scratch }
+}
+
+/// Bytes of the quotient scratch: a Rice stream has at most 2 values per point.
+fn quot_len(max_points: u64) -> u64 {
+    2 * max_points + 32
+}
+
+/// Escape masks (`u32`) of a Rice stream: one per 32 values.
+fn escm_len(max_points: u64) -> u64 {
+    (2 * max_points).div_ceil(32)
 }
 
 /// Makes the region `bytes` long, keeping its start and contents on wasm32.
@@ -294,7 +310,7 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
     // KiB-aligned (wasm32), so the `u32` and `f32` views are aligned. The bytes
     // are initialised (zeroed when grown, then written by us or the caller).
     // The module is used by one thread at a time (module doc).
-    let (input, points, indices, feat_point, extra, part_lens, values, walk, stack) = unsafe {
+    let (input, points, indices, feat_point, extra, part_lens, values, quot, escm, walk, stack) = unsafe {
         (
             core::slice::from_raw_parts(at(0) as *const u8, chunk_len),
             core::slice::from_raw_parts_mut(at(l.points) as *mut f32, 2 * max_points),
@@ -303,6 +319,8 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
             core::slice::from_raw_parts_mut(at(l.extra) as *mut u32, max_features),
             core::slice::from_raw_parts_mut(at(l.part_lens) as *mut u32, max_points),
             core::slice::from_raw_parts_mut(at(l.values) as *mut u32, 2 * max_points),
+            core::slice::from_raw_parts_mut(at(l.quot) as *mut u8, quot_len(max_points as u64) as usize),
+            core::slice::from_raw_parts_mut(at(l.escm) as *mut u32, escm_len(max_points as u64) as usize),
             core::slice::from_raw_parts_mut(at(l.walk) as *mut u32, l.scratch as usize),
             core::slice::from_raw_parts_mut(at(l.stack) as *mut u32, l.scratch as usize),
         )
@@ -312,7 +330,7 @@ fn decode_arenas(chunk_len: usize) -> Result<(usize, usize, usize), Error> {
     }
     if u32::from_le_bytes(input[8..12].try_into().unwrap()) == 3 {
         let chunk = crate::chunk_v3::ChunkV3::parse(input)?;
-        let npoints = chunk.decode_points(points, feat_point, part_lens, extra, values)?;
+        let npoints = chunk.decode_points(points, feat_point, part_lens, extra, values, quot, escm)?;
         let n = chunk.decode_indices(feat_point, indices, walk, stack)?;
         Ok((npoints, n, chunk.index_bytes()))
     } else {
@@ -335,6 +353,34 @@ pub extern "C" fn td_bench_bp32(src: u32, len: u32, count: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn td_bench_bp32_bitwise(src: u32, len: u32, count: u32) -> i32 {
     bench_bp32(src, len, count, true)
+}
+
+/// Benchmarks (feature `bench`): decodes the Rice stream (`pt_anchors_rice`,
+/// `pt_deltas_rice`) of `len` bytes at `src` (in the input arena) into `count` values of
+/// the values arena. 0, or an error code.
+#[cfg(feature = "bench")]
+#[unsafe(no_mangle)]
+pub extern "C" fn td_bench_rice(src: u32, len: u32, count: u32) -> i32 {
+    let base = BASE.load(Ordering::Relaxed);
+    let in_bytes = IN_BYTES.load(Ordering::Relaxed);
+    let max_points = MAX_POINTS.load(Ordering::Relaxed);
+    if base == 0 || (src as usize) + (len as usize) > in_bytes || count as usize > 2 * max_points {
+        return Error::Arg.code();
+    }
+    let l = layout(in_bytes as u64, max_points as u64, MAX_INDICES.load(Ordering::Relaxed) as u64, MAX_FEATURES.load(Ordering::Relaxed) as u64);
+    // SAFETY: within the input, values, quot and escm arenas (see decode_arenas).
+    let (input, values, quot, escm) = unsafe {
+        (
+            core::slice::from_raw_parts((base + src as usize) as *const u8, len as usize),
+            core::slice::from_raw_parts_mut((base + l.values as usize) as *mut u32, 2 * max_points),
+            core::slice::from_raw_parts_mut((base + l.quot as usize) as *mut u8, quot_len(max_points as u64) as usize),
+            core::slice::from_raw_parts_mut((base + l.escm as usize) as *mut u32, escm_len(max_points as u64) as usize),
+        )
+    };
+    match crate::rice::decode(input, count as usize, values, quot, escm) {
+        Ok(_) => 0,
+        Err(e) => e.code(),
+    }
 }
 
 #[cfg(feature = "bench")]
@@ -406,6 +452,8 @@ mod tests {
                 (l.extra, 4 * f),
                 (l.part_lens, 4 * p),
                 (l.values, 8 * p),
+                (l.quot, super::quot_len(p)),
+                (l.escm, 4 * super::escm_len(p)),
                 (l.walk, 4 * s),
                 (l.stack, 4 * s),
             ];

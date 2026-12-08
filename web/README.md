@@ -90,11 +90,15 @@ formats: `bench/m10-france.md`, "Map chunk v3, phase 1").
 document "Map Chunk Format v3", phase 1): the geometry chunks are `OSMCHUNK` version 3
 (`osm/render/format/map_chunk_v3.mli`): points quantised on a grid of the tier's quantum
 (10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers), one
-anchor per feature and zigzag deltas, BP32-packed (`bp32.mli`); the closing vertex and
+anchor per feature and zigzag deltas, in split-stream Rice (`rice32.mli`: per block of
+32 values a parameter k, the k-bit remainders packed as BP32 packs a block, the
+quotients in unary in a stream of their own, the rare quotients of 16 or more in a
+third; the first format-3 maps had BP32 points, and their chunks are now refused: rebuild
+them); the part lengths BP32-packed (`bp32.mli`); the closing vertex and
 the breaks between parts are not stored (each group's layout says how to rebuild them:
 `Raw`, `Open`, `Closed`); triangles as in format 2; the feature metadata (OSM type,
 piece, id) RLE- and delta-coded, decoded only when asked
-(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 33.2 MB instead of 93.3 MB.
+(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 31.0 MB instead of 93.3 MB.
 The manifest is then version 6, which records the chunk format (meta slot 2: 2 or 3);
 version 5 is still read, as format 2, and a client refuses a chunk format it does not
 know. Label chunks are unchanged. The client dispatches on the manifest's chunk format:

@@ -153,6 +153,357 @@ let fixed_bp32 () =
     (match Bp32.encode [| 1 lsl 32 |] with _ -> false | exception Invalid_argument _ -> true);
   check "multi_parts: first entry absolute" (Bp32.decode_multi_parts (Bp32.encode_multi_parts [| (5, 2); (9, 1) |]) = [| (5, 2); (9, 1) |])
 
+(* ---- Rice32 ---- *)
+
+(* Bits, little-endian, as a list built in reverse. *)
+let bits_to_string l =
+  let a = Array.of_list (List.rev l) in
+  String.init ((Array.length a + 7) / 8) (fun i ->
+      let c = ref 0 in
+      for j = 0 to 7 do
+        if (8 * i) + j < Array.length a && a.((8 * i) + j) then c := !c lor (1 lsl j)
+      done;
+      Char.chr !c)
+
+let put_bits acc v n =
+  let acc = ref acc in
+  for j = 0 to n - 1 do
+    acc := ((v lsr j) land 1 = 1) :: !acc
+  done;
+  !acc
+
+(* A reference encoder with the k of every block given (any k for which the values fit:
+   a quotient up to 2^32 - 1 escapes). *)
+let rice_encode_k v ks =
+  let n = Array.length v in
+  let unary = ref [] and esc = ref [] and blocks = Buffer.create 64 in
+  let b = ref 0 in
+  while 32 * !b < n do
+    let first = 32 * !b and m = min 32 (n - (32 * !b)) in
+    let k = ks.(!b) in
+    Buffer.add_char blocks (Char.chr k);
+    let rem = ref [] in
+    for i = first to first + m - 1 do
+      let q = v.(i) lsr k in
+      rem := put_bits !rem (v.(i) land ((1 lsl k) - 1)) k;
+      let c = min q 16 in
+      unary := true :: put_bits !unary 0 c;
+      if q >= 16 then begin
+        let e = q - 16 in
+        let l = ref 0 in
+        while e lsr !l <> 0 do
+          incr l
+        done;
+        esc := put_bits (put_bits !esc !l 6) e !l
+      end
+    done;
+    Buffer.add_string blocks (bits_to_string !rem);
+    incr b
+  done;
+  let u = bits_to_string !unary in
+  let h = Buffer.create 8 in
+  Bp32.put_uleb128 h (Int64.of_int (String.length u));
+  Buffer.contents h ^ u ^ Buffer.contents blocks ^ bits_to_string !esc
+
+(* The reference decoder: one bit at a time, the checks of the format in order. *)
+let rice_ref_decode s ~count =
+  let fail m = raise (Bp32.Format_error m) in
+  let len = String.length s in
+  let bit_of p = (Char.code s.[p lsr 3] lsr (p land 7)) land 1 in
+  let pos = ref 0 in
+  let u = Bp32.get_uleb128 s ~pos in
+  if Int64.unsigned_compare u (Int64.of_int (len - !pos)) > 0 then fail "unary length";
+  let u0 = 8 * !pos and u1 = 8 * (!pos + Int64.to_int u) in
+  let q = Array.make count 0 and p = ref u0 in
+  for i = 0 to count - 1 do
+    let z = ref 0 in
+    while !p < u1 && bit_of !p = 0 do
+      incr z;
+      incr p
+    done;
+    if !p >= u1 then fail "unary: missing one";
+    if !z > 16 then fail "unary: run";
+    incr p;
+    q.(i) <- !z
+  done;
+  if (!p + 7) / 8 * 8 <> u1 then fail "unary: length";
+  for b = !p to u1 - 1 do
+    if bit_of b <> 0 then fail "unary: padding"
+  done;
+  let at = ref (u1 / 8) and out = Array.make count 0 and ks = Array.make count 0 in
+  let i = ref 0 in
+  while !i < count do
+    let m = min 32 (count - !i) in
+    if !at >= len then fail "block header";
+    let k = Char.code s.[!at] in
+    incr at;
+    if k > 32 then fail "k";
+    let bytes = ((m * k) + 7) / 8 in
+    if !at + bytes > len then fail "block payload";
+    for j = 0 to m - 1 do
+      let r = ref 0 in
+      for t = 0 to k - 1 do
+        r := !r lor (bit_of ((8 * !at) + (j * k) + t) lsl t)
+      done;
+      out.(!i + j) <- !r;
+      ks.(!i + j) <- k
+    done;
+    for t = m * k to (8 * bytes) - 1 do
+      if bit_of ((8 * !at) + t) <> 0 then fail "block padding"
+    done;
+    at := !at + bytes;
+    i := !i + m
+  done;
+  let e = ref (8 * !at) in
+  let get n =
+    if !e + n > 8 * len then fail "escape truncated";
+    let v = ref 0 in
+    for t = 0 to n - 1 do
+      v := !v lor (bit_of (!e + t) lsl t)
+    done;
+    e := !e + n;
+    !v
+  in
+  for i = 0 to count - 1 do
+    let qi =
+      if q.(i) < 16 then q.(i)
+      else begin
+        let l = get 6 in
+        if l > 32 then fail "escape length";
+        16 + get l
+      end
+    in
+    let k = ks.(i) in
+    if qi lsr (32 - k) <> 0 then fail "value over 32 bits";
+    out.(i) <- (qi lsl k) lor out.(i)
+  done;
+  if (!e + 7) / 8 <> len then fail "escape stream length";
+  for b = !e to (8 * len) - 1 do
+    if bit_of b <> 0 then fail "escape padding"
+  done;
+  out
+
+(* Values with blocks of various widths, escapes (a value far above its block's others)
+   and extremes. *)
+let gen_rice_values =
+  QCheck.Gen.(
+    let* n = oneof [ int_range 0 100; int_range 0 4; int_range 31 33; int_range 0 700 ] in
+    let* widths = array_size (return ((n + 31) / 32)) (int_range 0 32) in
+    let* vals =
+      array_size (return n)
+        (let* r = int_range 0 0x3fff_ffff and* r2 = int_range 0 3 and* kind = int_range 0 40 in
+         return ((r lsl 2) lor r2, kind))
+    in
+    return
+      (Array.mapi
+         (fun i (v, kind) ->
+           let w = widths.(i / 32) in
+           match kind with
+           | 0 -> (1 lsl 32) - 1
+           | 1 -> v (* an outlier: an escape at the block's k *)
+           | 2 -> 0
+           | _ -> if w = 0 then 0 else v land ((1 lsl w) - 1))
+         vals))
+
+let gen_rice_ks =
+  QCheck.Gen.(
+    let* v = gen_rice_values in
+    let* ks = array_size (return ((Array.length v + 31) / 32)) (int_range 0 32) in
+    return (v, ks))
+
+let rice_tests =
+  let r f = match f () with x -> Ok x | exception Bp32.Format_error _ -> Error () in
+  let mutate s k b kind =
+    match kind with
+    | 0 when s <> "" -> String.sub s 0 (k mod String.length s)
+    | 1 when s <> "" ->
+        let by = Bytes.of_string s in
+        Bytes.set by (k mod String.length s) (Char.chr b);
+        Bytes.to_string by
+    | 2 when s <> "" ->
+        let by = Bytes.of_string s in
+        let i = k mod String.length s in
+        Bytes.set by i (Char.chr (Char.code s.[i] lxor (1 lsl (b land 7))));
+        Bytes.to_string by
+    | 3 -> s ^ String.make 1 (Char.chr b)
+    | 4 when s <> "" ->
+        let i = k mod String.length s in
+        String.sub s 0 i ^ String.make 1 (Char.chr b) ^ String.sub s i (String.length s - i)
+    | 5 when s <> "" ->
+        let i = k mod String.length s in
+        String.sub s 0 i ^ String.sub s (i + 1) (String.length s - i - 1)
+    | _ -> s
+  in
+  QCheck.
+    [
+      Test.make ~name:"rice32: decode (encode v) = v = reference" ~count:3000 (make gen_rice_values) (fun v ->
+          let s = Rice32.encode v in
+          let n = Array.length v in
+          Rice32.decode s ~count:n = v && rice_ref_decode s ~count:n = v);
+      Test.make ~name:"rice32: every k given per block: decode = v = reference" ~count:3000 (make gen_rice_ks)
+        (fun (v, ks) ->
+          let s = rice_encode_k v ks in
+          let n = Array.length v in
+          Rice32.decode s ~count:n = v && rice_ref_decode s ~count:n = v);
+      Test.make ~name:"rice32: the encoder's k: fewest bits, the smallest such" ~count:500 (make gen_rice_values) (fun v ->
+          let s = Rice32.encode v in
+          let n = Array.length v in
+          (* Every other choice of one block's k is no smaller. *)
+          n = 0
+          ||
+          let nb = (n + 31) / 32 in
+          let ks = Array.make nb 0 in
+          (* The k bytes, walking the blocks after the unary stream. *)
+          let pos2 = ref 0 in
+          let u = Int64.to_int (Bp32.get_uleb128 s ~pos:pos2) in
+          let at = ref (!pos2 + u) in
+          for b = 0 to nb - 1 do
+            let m = min 32 (n - (32 * b)) in
+            ks.(b) <- Char.code s.[!at];
+            at := !at + 1 + (((m * ks.(b)) + 7) / 8)
+          done;
+          let bits ks =
+            (* The stream's bits as costed: remainders padded per block, unary, escapes. *)
+            let total = ref 0 in
+            Array.iteri
+              (fun b k ->
+                let m = min 32 (n - (32 * b)) in
+                total := !total + (8 * (((m * k) + 7) / 8));
+                for i = 32 * b to (32 * b) + m - 1 do
+                  let q = v.(i) lsr k in
+                  total := !total + (min q 16 + 1);
+                  if q >= 16 then begin
+                    let l = ref 0 in
+                    while (q - 16) lsr !l <> 0 do
+                      incr l
+                    done;
+                    total := !total + 6 + !l
+                  end
+                done)
+              ks;
+            !total
+          in
+          let best = bits ks in
+          let ok = ref true in
+          for b = 0 to nb - 1 do
+            for k = 0 to 32 do
+              let ks' = Array.copy ks in
+              ks'.(b) <- k;
+              let c = bits ks' in
+              if c < best || (c = best && k < ks.(b)) then ok := false
+            done
+          done;
+          !ok);
+      Test.make ~name:"rice32: mutated, truncated, extended streams, wrong counts: same outcome as the reference"
+        ~count:20000
+        (make
+           Gen.(
+             let* v = gen_rice_values and* k = int_range 0 100_000 and* b = int_range 0 255 and* kind = int_range 0 7 in
+             return (v, k, b, kind)))
+        (fun (v, k, b, kind) ->
+          let s = mutate (Rice32.encode v) k b kind in
+          let n = Array.length v in
+          let count = if kind = 7 then max 0 (n + (k mod 5) - 2) else n in
+          r (fun () -> Rice32.decode s ~count) = r (fun () -> rice_ref_decode s ~count));
+      Test.make ~name:"rice32: 32- and 31-bit ints (simulated), BP32's other paths: same outcome as the reference"
+        ~count:3000
+        (make
+           Gen.(
+             let* v = gen_rice_values
+             and* k = int_range 0 100_000
+             and* b = int_range 0 255
+             and* kind = int_range 0 6
+             and* bits = oneof_list [ 31; 32 ]
+             and* path = int_range 0 2 in
+             return (v, k, b, kind, bits, path)))
+        (fun (v, k, b, kind, bits, path) ->
+          let s = mutate (Rice32.encode v) k b kind in
+          let n = Array.length v in
+          let expected =
+            match r (fun () -> rice_ref_decode s ~count:n) with
+            | Ok a when Array.for_all (fun x -> x < 1 lsl (bits - 1)) a -> Ok a
+            | _ -> Error ()
+          in
+          Rice32.For_testing.int_bits := bits;
+          Bp32.For_testing.path := path;
+          Fun.protect
+            ~finally:(fun () ->
+              Rice32.For_testing.int_bits := Sys.int_size;
+              Bp32.For_testing.path := 0)
+            (fun () -> r (fun () -> Rice32.decode s ~count:n) = expected));
+      Test.make ~name:"rice32: decode_into at an offset of a larger string" ~count:300 (make gen_rice_values) (fun v ->
+          let s = Rice32.encode v in
+          let big = "xyz" ^ s ^ "tail" and out = Array.make (Array.length v + 5) (-1) in
+          Rice32.decode_into big ~pos:3 ~len:(String.length s) ~count:(Array.length v) out ~dst:2;
+          Array.sub out 2 (Array.length v) = v && out.(0) = -1 && out.(Array.length v + 2) = -1);
+    ]
+
+let fixed_rice () =
+  let fails f = match f () with _ -> false | exception Bp32.Format_error _ -> true in
+  let dec s n = Rice32.decode s ~count:n in
+  (* One value 5 at k = 1: unary 2 zeros then a one (0b100), block [1][0b1]. *)
+  check "rice32: one value" (dec "\001\004\001\001" 1 = [| 5 |]);
+  check "rice32: same as the encoder" (Rice32.encode [| 5 |] |> fun s -> dec s 1 = [| 5 |]);
+  check "rice32: empty stream is one zero byte" (Rice32.encode [||] = "\000" && dec "\000" 0 = [||]);
+  check "rice32: empty string refused" (fails (fun () -> dec "" 0));
+  check "rice32: trailing byte after an empty stream" (fails (fun () -> dec "\000\000" 0));
+  check "rice32: unary length beyond the section" (fails (fun () -> dec "\005\001" 1));
+  check "rice32: too few ones" (fails (fun () -> dec "\001\004\001\001" 2));
+  check "rice32: too many ones" (fails (fun () -> dec "\001\005\001\001" 1));
+  check "rice32: trailing zero byte in the unary stream" (fails (fun () -> dec "\002\004\000\001\001" 1));
+  (* 17 zeros, then a one: bit 17 of 3 bytes. *)
+  check "rice32: quotient of 17 refused" (fails (fun () -> dec "\003\000\000\002\000" 1));
+  check "rice32: k = 33 refused" (fails (fun () -> dec "\001\001\033\000\000\000\000\001" 1));
+  check "rice32: non-zero padding of a block refused" (fails (fun () -> dec "\001\004\001\003" 1));
+  check "rice32: truncated block" (fails (fun () -> dec "\001\004\002" 1));
+  check "rice32: missing block header" (fails (fun () -> dec "\001\004" 1));
+  (* An escape: q = 16 + 3 at k = 0: unary 16 zeros then a one (3 bytes: 0, 0, 1),
+     block [0], escape l = 2 (6 bits) then 3 (2 bits): 0b11000010. *)
+  check "rice32: escape" (dec "\003\000\000\001\000\194" 1 = [| 19 |]);
+  check "rice32: escape stream truncated" (fails (fun () -> dec "\003\000\000\001\000" 1));
+  check "rice32: escape trailing byte" (fails (fun () -> dec "\003\000\000\001\000\194\000" 1));
+  (* l = 1 (6 bits), e = 1 (1 bit): 7 bits, 0b01000001; bit 7 set: non-zero padding. *)
+  check "rice32: escape of 7 bits" (dec "\003\000\000\001\000\065" 1 = [| 17 |]);
+  check "rice32: escape non-zero padding" (fails (fun () -> dec "\003\000\000\001\000\193" 1));
+  check "rice32: bytes after the blocks without an escape" (fails (fun () -> dec "\001\004\001\001\000" 1));
+  (* l = 33 (6 bits: 0b100001) then 33 bits. *)
+  check "rice32: escape of 33 bits refused" (fails (fun () -> dec "\003\000\000\001\000\033\000\000\000\000\000" 1));
+  check "rice32: 2^32 - 1 at every k round trip"
+    (List.for_all
+       (fun k ->
+         let v = [| (1 lsl 32) - 1; 0; 1 |] in
+         Rice32.decode (rice_encode_k v [| k |]) ~count:3 = v)
+       (List.init 33 Fun.id));
+  (* q = 16 at k = 28: 2^32 (the escape's own value), refused; q = 1 at k = 32 likewise. *)
+  check "rice32: escaped value of 2^32 refused"
+    (fails (fun () -> dec "\003\000\000\001\028\000\000\000\000\000" 1));
+  check "rice32: escaped value at k = 27 accepted" (dec "\003\000\000\001\027\000\000\000\000\000" 1 = [| 1 lsl 31 |]);
+  check "rice32: q = 1 at k = 32 refused" (fails (fun () -> dec "\001\002\032\000\000\000\000" 1));
+  check "rice32: q = 8 at k = 29 refused" (fails (fun () -> dec "\002\000\001\029\000\000\000\000" 1));
+  check "rice32: q = 7 at k = 29 accepted" (dec "\001\128\029\000\000\000\000" 1 = [| 7 lsl 29 |]);
+  check "rice32: negative value refused" (match Rice32.encode [| -1 |] with _ -> false | exception Invalid_argument _ -> true);
+  check "rice32: value of 33 bits refused"
+    (match Rice32.encode [| 1 lsl 32 |] with _ -> false | exception Invalid_argument _ -> true);
+  (* A chunk of the first format-3 maps (BP32 points, sections pt_anchors and pt_deltas):
+     refused by name. *)
+  let old =
+    Container.to_bytes ~magic:"OSMCHUNK" ~version:3
+      [
+        ("chunk", Container.F64 (Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout [| 3.; 0.; 0.; 0.; 0.; 1.; 1.; 0.1 |]));
+        ("groups", Container.I32 (Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0));
+        ("part_lens", Container.Bytes ""); ("multi_parts", Container.Bytes ""); ("pt_anchors", Container.Bytes "");
+        ("pt_deltas", Container.Bytes ""); ("tri_topology", Container.Bytes ""); ("tri_bits", Container.Bytes "");
+        ("feat_info_rle", Container.Bytes ""); ("feat_id_delta", Container.Bytes "");
+      ]
+  in
+  let refused f =
+    match f () with
+    | _ -> false
+    | exception Container.Format_error m -> String.length m > 10 && String.sub m 0 10 = "a chunk of"
+  in
+  check "v3: a chunk with BP32 points refused (read)" (refused (fun () -> Map_chunk_v3.read (source old)));
+  check "v3: a chunk with BP32 points refused (read_head)" (refused (fun () -> Map_chunk_v3.read_head (source old)))
+
 (* ---- Random v3 chunks ---- *)
 
 let gen_delta =
@@ -518,7 +869,8 @@ let real_maps maps =
 
 let () =
   fixed_bp32 ();
-  Printf.printf "ok   %d fixed BP32 cases\n%!" !count;
-  let r = QCheck_base_runner.run_tests ~verbose:false (bp32_tests @ v3_tests @ conversion_tests) in
+  fixed_rice ();
+  Printf.printf "ok   %d fixed BP32 and Rice32 cases\n%!" !count;
+  let r = QCheck_base_runner.run_tests ~verbose:false (bp32_tests @ rice_tests @ v3_tests @ conversion_tests) in
   if r <> 0 then exit r;
   real_maps (List.tl (Array.to_list Sys.argv))

@@ -12,14 +12,17 @@
 //! 1. `multi_parts` into extra parts per feature; `part_lens` (BP32); per group, the
 //!    parts' lengths checked against the layout and their unpacked points summed to
 //!    the group's `point_count`; the first GPU point of every feature derived.
-//! 2. `pt_anchors` and `pt_deltas` (BP32) into one array of values, of exactly the
-//!    counts the part lengths give.
+//! 2. `pt_anchors_rice` and `pt_deltas_rice` (split-stream Rice, [`crate::rice`]) into
+//!    one array of values, of exactly the counts the part lengths give. (A chunk of the
+//!    first format-3 maps, whose `pt_anchors` and `pt_deltas` were BP32, has neither
+//!    section: refused by [`ChunkV3::parse`].)
 //! 3. Per part: unzigzag, prefix sum (`i32`, wrapping) and scale
 //!    (`(x as f64 * quantum) as f32`, the OCaml reference's rounding), written straight
 //!    into the output with the closing vertex and the break of its layout. Every count
 //!    having been checked, the loop has one bounds check per part, none per vertex.
 
 use crate::bp32::{self, unzigzag32};
+use crate::rice;
 use crate::chunk::Chunk;
 use crate::container::{Container, DType};
 use crate::{CHUNK_MAGIC, Error, MAX_U16_POINTS};
@@ -122,8 +125,8 @@ impl<'a> ChunkV3<'a> {
         }
         let part_lens = c.section(b"part_lens", DType::U8)?;
         let multi_parts = c.section(b"multi_parts", DType::U8)?;
-        let anchors = c.section(b"pt_anchors", DType::U8)?;
-        let deltas = c.section(b"pt_deltas", DType::U8)?;
+        let anchors = c.section(b"pt_anchors_rice", DType::U8)?;
+        let deltas = c.section(b"pt_deltas_rice", DType::U8)?;
         let topology = c.section(b"tri_topology", DType::U8)?;
         let bits = c.section(b"tri_bits", DType::U8)?;
         let info = c.section(b"feat_info_rle", DType::U8)?;
@@ -327,7 +330,10 @@ impl<'a> ChunkV3<'a> {
     /// Unpacks the points into `out` (2 `f32` per point: [`Self::points`]), the first
     /// point of every feature into `feat_point` (little-endian), with scratch
     /// `part_lens` (one per part: the points suffice), `extra` (one per feature) and
-    /// `values` (2 per stored vertex: twice the points suffice). The number of points.
+    /// `values` (2 per stored vertex: twice the points suffice), `quot` (the quotient
+    /// bytes of a stream: twice the points and 32 more suffice) and `escm` (a mask per
+    /// 32 values of a stream: `ceil(2 * points / 32)`). The number of points.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_points(
         &self,
         out: &mut [f32],
@@ -335,6 +341,8 @@ impl<'a> ChunkV3<'a> {
         part_lens: &mut [u32],
         extra: &mut [u32],
         values: &mut [u32],
+        quot: &mut [u8],
+        escm: &mut [u32],
     ) -> Result<usize, Error> {
         if out.len() < 2 * self.points {
             return Err(Error::Output);
@@ -346,8 +354,8 @@ impl<'a> ChunkV3<'a> {
         if values.len() < nv {
             return Err(Error::Scratch);
         }
-        bp32::decode(self.anchors, na, &mut values[..na])?;
-        bp32::decode(self.deltas, nv - na, &mut values[na..nv])?;
+        rice::decode(self.anchors, na, &mut values[..na], quot, escm)?;
+        rice::decode(self.deltas, nv - na, &mut values[na..nv], quot, escm)?;
         let (anchors, deltas) = values[..nv].split_at(na);
         let q = self.quantum;
         let scale = |v: i32| (v as f64 * q) as f32;

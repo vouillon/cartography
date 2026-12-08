@@ -136,6 +136,14 @@ let unpack_words s src bw out dst =
    and 31-bit platforms, natively). *)
 let path = ref 0
 
+(* The [n] values of width [bw] whose [((n * bw) + 7) / 8] bytes start at [src] (the
+   caller checked they are in [s]). *)
+let unpack_block s ~src ~n ~bw out ~dst =
+  if bw = 0 then Array.fill out dst n 0
+  else if wide_ints && n = 32 && src + (4 * bw) + 8 <= String.length s && !path = 0 then unpack_words s src bw out dst
+  else if bw <= fast_bits && !path < 2 then unpack_bytes s src n bw out dst
+  else unpack_int64 s src n bw out dst
+
 let decode_into s ~pos ~len ~count out ~dst =
   if count < 0 || dst < 0 || dst > Array.length out - count then invalid_arg "Bp32.decode_into";
   if pos < 0 || len < 0 || pos > String.length s - len then invalid_arg "Bp32.decode_into: range";
@@ -149,10 +157,7 @@ let decode_into s ~pos ~len ~count out ~dst =
     if bw > 32 then fail "invalid bit width %d" bw;
     let bytes = ((n * bw) + 7) lsr 3 in
     if bytes > stop - !at then fail "truncated block payload";
-    if bw = 0 then Array.fill out !d n 0
-    else if wide_ints && n = 32 && !at + bytes + 8 <= String.length s && !path = 0 then unpack_words s !at bw out !d
-    else if bw <= fast_bits && !path < 2 then unpack_bytes s !at n bw out !d
-    else unpack_int64 s !at n bw out !d;
+    unpack_block s ~src:!at ~n ~bw out ~dst:!d;
     at := !at + bytes;
     d := !d + n;
     remaining := !remaining - n

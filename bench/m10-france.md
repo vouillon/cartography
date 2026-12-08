@@ -2054,6 +2054,110 @@ window (as `bp32::decode` does) is not included.
    −1.7%; BP32 with 5-bit widths −0.9% / −0.9%; blocks of 64 or 128: worse. Decode not
    measured.
 
+### Split-stream Rice adopted
+
+(December 8, 2026.) The points of format 3 (`pt_anchors_rice`, `pt_deltas_rice`) are
+now item 9's B3: a k per block of 32 values, the remainders packed as a BP32 block, the
+quotients in unary in a stream of their own (capped at 16), the excess of a quotient of
+16 or more in a third. The layout (§4.3.1 of "Map Chunk Format v3"): a uleb128 of the
+unary stream's length, the unary stream, the blocks (a k byte, then the remainders),
+the escapes to the section's end; each stream padded with zero bits. The encoder takes,
+per block, the k in 0 to the block's width of fewest bits, the smallest on a tie. Codecs:
+`osm/render/format/rice32.ml` (the reference, used by the builder and by
+`decoder=ocaml`), `tricodec-rs/src/rice.rs`. `part_lens` stays BP32 (below). The
+sections were renamed: a chunk of the first format-3 maps (BP32 points) is refused by
+name ("rebuild the map" in OCaml, `Container` in Rust); container version 3 and
+manifest version 6 are unchanged.
+
+Deviation from item 9's B3: its section ended with the escape stream's length; this one
+starts with the unary stream's, so that the decoder reaches all three streams without
+walking the k bytes first. The unary length is usually two varint bytes where the escape
+length was one: +1.4 kB on Luxembourg (21,278,684 bytes of points against the model's
+21,277.3 kB), +7.5 kB on Île-de-France (92,830.5 kB against 92,823.0). `map_variants`'
+base is now the stored sections, checked byte for byte per tier, with BP32 as a column;
+its B3 column is item 9's model.
+
+**Sizes** (the same databases, `render-chunks --format-v3`; MB = 10^6 bytes; points =
+pt_anchors + pt_deltas; geometry chunks):
+
+| | tier 0 | tier 1 | tier 2 | tier 3 | all |
+| :-- | --: | --: | --: | --: | --: |
+| Monaco v2 | 0.00 | 0.01 | 0.07 | 0.49 | 0.57 |
+| Monaco v3, BP32 | 0.001 | 0.003 | 0.021 | 0.155 | 0.180 |
+| Monaco v3, Rice | 0.001 | 0.003 | 0.019 | 0.143 | 0.167 (−7.2%) |
+| Monaco points, Rice against BP32 | −4.2% | −11.4% | −11.7% | −10.1% | −10.2% (133.0 → 119.4 kB) |
+| Liechtenstein v2 | 0.00 | 0.22 | 1.40 | 4.62 | 6.24 |
+| Liechtenstein v3, BP32 | 0.001 | 0.063 | 0.435 | 1.506 | 2.004 |
+| Liechtenstein v3, Rice | 0.001 | 0.057 | 0.398 | 1.402 | 1.857 (−7.3%) |
+| Liechtenstein points | −3.5% | −13.2% | −11.4% | −8.6% | −9.4% (1,575.8 → 1,428.4 kB) |
+| Luxembourg v2 | 0.01 | 3.55 | 23.88 | 62.73 | 90.17 |
+| Luxembourg v3, BP32 | 0.004 | 0.987 | 7.560 | 21.598 | 30.148 |
+| Luxembourg v3, Rice | 0.004 | 0.909 | 6.934 | 20.070 | 27.917 (−7.4%) |
+| Luxembourg points | −6.5% | −11.5% | −11.0% | −8.9% | −9.5% (23,512.2 → 21,278.7 kB) |
+| Île-de-France v2 | 0.04 | 6.74 | 46.43 | 428.72 | 481.93 |
+| Île-de-France v3, BP32 (converted) | 0.013 | 1.896 | 14.285 | 121.269 | 137.463 |
+| Île-de-France v3, Rice (converted) | 0.012 | 1.723 | 13.049 | 112.186 | 126.970 (−7.6%) |
+| Île-de-France points | −8.3% | −12.9% | −11.8% | −9.9% | −10.2% (103,325.7 → 92,830.5 kB) |
+
+Item 9 predicted −9.5% (Luxembourg) and −10.2% (Île-de-France) of the point bytes:
+measured −9.50% and −10.16%. The geometry is 30.9% of v2 on Luxembourg (33.4% with
+BP32), 26.3% on Île-de-France (28.5%); Luxembourg's data file is 31.01 MB (33.24). The
+decoded points are those of the BP32 maps exactly: the OCaml dumps of every chunk
+(`dump_decoded`) are equal, points and indices, on all three maps (758 chunks, 10.0 M
+points). Île-de-France was measured, not built: `osmq map-sizes --variants` on the v2
+map, the conversion of every chunk (5 min 49 s, 28 MB peak; 5.0 GB available, under the
+8 GB asked for: run under the 4 GB cap).
+
+`part_lens` in Rice32 would be 12 to 18% smaller per tier (Luxembourg 573,103 → 493,655
+bytes, Île-de-France 3,339,164 → 2,987,455): 0.3% of the geometry bytes. Not done: not a
+clear gain for a second coding of the stream every decoder reads first.
+
+**Decode time**, Luxembourg (701 chunks, 17,315,218 point values), three runs
+alternating before and after (spread given; best of 7 passes; the machine had other
+load, 1.6 to 2.8): before, the BP32 maps and modules of commit `cf3378b`; after, the
+Rice maps. ns per value; whole chunks in ms/chunk (`td_decode`, copy in, points and
+triangles out; OCaml `Map_chunk_v3.read`, and `to_chunk` as the browser's fallback).
+
+| | points before (BP32) | points after (Rice) | td_decode before | td_decode after |
+| :-- | --: | --: | --: | --: |
+| Rust native | 0.86–0.89 | 1.24–1.34 | 0.119–0.124 | 0.126–0.141 |
+| wasm, SIMD128 build | 0.78–0.85 | 0.91–1.07 | 0.136–0.167 | 0.144–0.169 |
+| wasm, scalar build | 1.19–1.35 | 1.85–2.02 | 0.159–0.180 | 0.174–0.188 |
+| OCaml native | 2.32–2.39 | 8.2–9.4 | read 0.172–0.179, + to_chunk 0.293–0.298 | read 0.350–0.402, + to_chunk 0.443–0.487 |
+
+Natively 1.45 times BP32 per value, in wasm with SIMD 1.2 times, without 1.5 times.
+Whole chunks, run by run: with SIMD −3 to +6%, natively +6 to +17%, without SIMD −2 to
++18% (the points are under half of `td_decode`, the triangles the rest).
+`rice::decode`'s passes, natively: the unary stream 0.21 ns per value, blocks and
+escapes the rest. A first version re-read every quotient byte of a stream with an
+escape (690 of Luxembourg's 701 deltas streams have one): 1.8 ns; the post-pass now
+skips a block whose quotients' OR is under 16 (1.1–1.3 ns). The OCaml decoder (the oracle and the
+fallback) is 3.5 to 3.9 times its BP32: a byte loop over the unary stream (a table of
+trailing zeros per one bit), then `Bp32.unpack_block` per block and the combination.
+
+BP32 itself, the SIMD patterns made once per width at compile time
+(`bp32::simd::PATS`; item 9b found per-block patterns cost): on the BP32 map's points,
+0.78–0.85 → 0.46–0.52 ns per value (−40%); `part_lens` on the Rice maps 0.97–1.02 →
+0.69–0.83. Natively and in the scalar build, unchanged (1.20–1.27 scalar). The SIMD
+module is 29,898 bytes (11.9 kB gzipped; 21,057 and 8.8 kB before): the unary tables
+(2.5 kB), the patterns (26 × 96 bytes) and the Rice code; the scalar one 32,561 (23,108).
+
+Checks, every one an error and never a trap: the unary length within the section, the
+unary stream of exactly N ones with at most 16 zeros before each and no zero last byte,
+k ≤ 32, remainders and escapes within the section, zero padding bits in all three
+streams, every value below 2^32 (k ≥ 29 without escape, every escape), escape lengths
+up to 32, the escape stream ending with its last escape. Tested: OCaml (`test_map_chunk_v3`:
+40 hand-made BP32 and Rice32 cases, every check among them; 20,000 mutated streams against a bit-at-a-time
+reference; every k; simulated 31- and 32-bit ints), Rust (`tests/rice.rs`: every k and
+length 0 to 100, 60,000 mutated streams against the reference, the 1,516 real streams of
+the three maps, re-encoded byte for byte by the test's encoder; `tests/v3.rs`: real chunks
+against the OCaml dumps, mutated real chunks, BP32 chunks refused), and the wasm builds,
+SIMD and scalar (`wasm-rice-cases.mjs`: 31,910 valid and mutated streams, the
+reference's outcome on each). In Chrome (SwiftShader, 10 views of Luxembourg and Monaco),
+Rice v3 with the wasm decoder and with `decoder=ocaml` gives the pixels of BP32 v3
+exactly (0 differing pixels in every view), as do both with js_of_ocaml (one view of
+each map).
+
 ### What phase 2 needs
 
 - **Snapping before clipping and triangulation** (`osm/render/tiers.ml`): today the v3

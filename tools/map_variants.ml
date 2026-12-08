@@ -1,5 +1,5 @@
-(* osmq map-sizes --variants: other codings of the points of format 3 (pt_anchors and
-   pt_deltas), measured in exact bytes on the chunks as converted or stored, and the
+(* osmq map-sizes --variants: other codings of the points of format 3 (pt_anchors_rice
+   and pt_deltas_rice, Rice32; BP32 before), measured in exact bytes on the chunks as converted or stored, and the
    container's overhead. Measurements only: none of them is a format.
 
    Each coding is applied per chunk, to the chunk's streams ("all"), and to the
@@ -239,6 +239,15 @@ let split_blocks s v =
     i := !i + m
   done
 
+(* The stored coding of format 3 (Rice32, §4.3.1): B3 with the unary stream's byte
+   length as a varint in front (B3 above counts the escape stream's): exactly the bytes
+   of pt_anchors_rice and pt_deltas_rice. *)
+let rice32 v =
+  let s = split () in
+  split_blocks s v;
+  let u = (s.quot + 7) / 8 in
+  varint_len u + u + s.params + (s.rem / 8) + ((s.esc + 7) / 8)
+
 (* ---- Vertices of a chunk ---- *)
 
 let anchor = 0 and start = 1 and ring = 2 and corner = 3 and line2 = 4 and line = 5
@@ -363,10 +372,16 @@ let measure_scope acc ~tier ~scope (v : vertices) in_scope =
   let anchors = stream v (is anchor) (fun s j -> both s v.dx v.dy j) in
   let not_anchor j = in_scope j && v.role.(j) <> anchor in
   let deltas = stream v not_anchor (fun s j -> both s v.dx v.dy j) in
-  let base_a = bp32 anchors and base_d = bp32 deltas in
+  (* The base: the stored coding (Rice32); BP32 (the coding of the first format-3
+     maps) and its variants below. *)
+  let base_a = rice32 anchors and base_d = rice32 deltas in
   add "base anchors" base_a;
   add "base deltas" base_d;
   add "base" (base_a + base_d);
+  let bp_a = bp32 anchors and bp_d = bp32 deltas in
+  add "bp32 anchors" bp_a;
+  add "bp32 deltas" bp_d;
+  add "bp32" (bp_a + bp_d);
   add "values" (anchors.n + deltas.n);
   (* 1: block variants. *)
   add "xy" (bp32_xy anchors + bp32_xy deltas);
@@ -374,7 +389,7 @@ let measure_scope acc ~tier ~scope (v : vertices) in_scope =
   add "pfor xy" (pfor_xy anchors + pfor_xy deltas);
   (* 2: second order, always, and chosen per group (on its own sub-stream). *)
   let dd = stream v not_anchor (fun s j -> both s v.ddx v.ddy j) in
-  add "dd always" (base_a + bp32 dd);
+  add "dd always" (bp_a + bp32 dd);
   let ngroups = Array.fold_left max (-1) (Array.sub v.group 0 v.nv) + 1 in
   let use_dd = Array.make ngroups false in
   let gp = Array.init ngroups (fun _ -> vec ()) and gd = Array.init ngroups (fun _ -> vec ()) in
@@ -395,7 +410,7 @@ let measure_scope acc ~tier ~scope (v : vertices) in_scope =
     end
   done;
   let chosen = stream v not_anchor (fun s j -> if use_dd.(v.group.(j)) then both s v.ddx v.ddy j else both s v.dx v.dy j) in
-  add "dd per group" (base_a + bp32 chosen);
+  add "dd per group" (bp_a + bp32 chosen);
   (* 4, 5: role streams. *)
   let role_bp r a b = bp32 (stream v (is r) (fun s j -> both s a b j)) in
   let st = role_bp start v.dx v.dy and ri = role_bp ring v.dx v.dy and l2 = role_bp line2 v.dx v.dy in
@@ -406,7 +421,7 @@ let measure_scope acc ~tier ~scope (v : vertices) in_scope =
   List.iter2 add
     [ "role start"; "role ring"; "role corner"; "role corner plain"; "role line2"; "role line"; "role line extrap"; "role line extrap6" ]
     [ st; ri; cp; cd; l2; lp; le; l6 ];
-  let common = base_a + st + ri + cp + l2 in
+  let common = bp_a + st + ri + cp + l2 in
   add "roles" (common + lp);
   add "roles extrap" (common + le);
   add "roles extrap6" (common + l6);
@@ -482,29 +497,31 @@ let measure_scope acc ~tier ~scope (v : vertices) in_scope =
 
 (* 7: runs of 3 or more consecutive vertices equal to a run of an earlier feature of the
    chunk, forwards or backwards (greedy, longest of the first 16 candidates). Their
-   vertices per class group, and their bytes in the stored streams (each value's block
-   width, plus a byte per block of 32 shared out) against 4 bytes per run. *)
-let runs acc ~tier (v : vertices) (t : V3.t) s =
+   vertices per class group, and their bytes in BP32 streams (each value's block width,
+   plus a byte per block of 32 shared out) against 4 bytes per run. *)
+let runs acc ~tier (v : vertices) (t : V3.t) =
   let ncat = 7 in
-  (* Bits of each stored value: from the actual streams. *)
-  let widths s count =
+  (* Bits of each value in BP32 streams (pt_anchors and pt_deltas as BP32 codes them). *)
+  let widths a =
+    let count = Array.length a in
     let b = Array.make count 0. in
-    let at = ref 0 and i = ref 0 in
+    let i = ref 0 in
     while !i < count do
       let m = min 32 (count - !i) in
-      let bw = Char.code s.[!at] in
+      let o = ref 0 in
+      for k = !i to !i + m - 1 do
+        o := !o lor zz a.(k)
+      done;
+      let bw = bit_length !o in
       for k = !i to !i + m - 1 do
         b.(k) <- float bw +. (8. /. float m)
       done;
-      at := !at + 1 + (((m * bw) + 7) / 8);
       i := !i + m
     done;
     b
   in
-  let c = Map_format.Container.read ~magic:V3.magic ~version:V3.version (Map_format.Container.source_of_string s) in
-  let na = 2 * V3.features t.head in
-  let wa = widths (Map_format.Container.bytes c "pt_anchors") na in
-  let wd = widths (Map_format.Container.bytes c "pt_deltas") (Array.length t.deltas) in
+  let wa = widths t.anchors in
+  let wd = widths t.deltas in
   let bits = Array.make v.nv 0. in
   let ia = ref 0 and id = ref 0 in
   for j = 0 to v.nv - 1 do
@@ -635,9 +652,16 @@ let chunk acc ~category ~tier (t : V3.t) s =
   List.iter (fun (scope, sel) -> measure_scope acc ~tier ~scope v (fun j -> sel v.cat.(j))) scopes;
   (* The walk above against the stored streams: their exact sizes. *)
   let c = Map_format.Container.read ~magic:V3.magic ~version:V3.version (Map_format.Container.source_of_string s) in
-  add acc (tier, "all", "stored anchors") (String.length (Map_format.Container.bytes c "pt_anchors"));
-  add acc (tier, "all", "stored deltas") (String.length (Map_format.Container.bytes c "pt_deltas"));
-  runs acc ~tier v t s;
+  add acc (tier, "all", "stored anchors") (String.length (Map_format.Container.bytes c "pt_anchors_rice"));
+  add acc (tier, "all", "stored deltas") (String.length (Map_format.Container.bytes c "pt_deltas_rice"));
+  (* part_lens: stored in BP32; Rice32 measured. *)
+  let pl = vec () in
+  Array.iter (push pl) t.part_lens;
+  add acc (tier, "all", "part_lens stored") (String.length (Map_format.Container.bytes c "part_lens"));
+  add acc (tier, "all", "part_lens bp32") (bp32 pl);
+  add acc (tier, "all", "part_lens rice") (rice32 pl);
+  add acc (tier, "all", "part_lens values") pl.n;
+  runs acc ~tier v t;
   container acc ~tier t s;
   Option.iter
     (fun b ->
@@ -674,7 +698,8 @@ let print acc ~tiers ~categories =
       scopes
   in
   Printf.printf
-    "\nFormat variants (kB = 10^3 bytes, pt_anchors + pt_deltas; %% against base):\n\
+    "\nFormat variants (kB = 10^3 bytes, the points: pt_anchors + pt_deltas; %% against base = the stored coding, \
+     split-stream Rice with a k per block of 32 (Rice32); BP32 = the coding of the first format-3 maps):\n\
      1. BP32 blocks: xy = a width byte for the 16 x values of a block and one for its 16 y values; pfor = patched blocks; pfor xy = both (each half patched).\n\
      2. Second-order predictor (delta of deltas from a part's 3rd vertex): always; per group (best of the two on the group's own stream; groups won).\n";
   for k = 0 to tiers - 1 do
@@ -682,27 +707,36 @@ let print acc ~tiers ~categories =
     if g "base anchors" <> g "stored anchors" || g "base deltas" <> g "stored deltas" then
       Printf.printf "MISMATCH tier %d: anchors %d measured, %d stored; deltas %d measured, %d stored\n" k (g "base anchors")
         (g "stored anchors") (g "base deltas") (g "stored deltas")
-    else Printf.printf "tier %d: base = the stored pt_anchors + pt_deltas exactly (%d bytes)\n" k (g "base")
+    else Printf.printf "tier %d: base = the stored pt_anchors_rice + pt_deltas_rice exactly (%d bytes)\n" k (g "base")
   done;
-  Printf.printf "| %-24s | %9s | %9s | %16s | %16s | %16s | %16s | %16s | %11s |\n" "" "values" "base kB" "xy" "pfor" "pfor xy"
-    "dd always" "dd per group" "groups dd won";
+  for k = 0 to tiers - 1 do
+    let g m = get acc (k, "all", m) in
+    if g "part_lens values" > 0 then
+      Printf.printf "tier %d: part_lens (%d values) stored %d bytes (BP32 recomputed %d), Rice32 %d (%s)\n" k
+        (g "part_lens values") (g "part_lens stored") (g "part_lens bp32") (g "part_lens rice")
+        (pct (g "part_lens rice") (g "part_lens bp32"))
+  done;
+  Printf.printf "| %-24s | %9s | %9s | %16s | %16s | %16s | %16s | %16s | %16s | %11s |\n" "" "values" "base kB" "BP32" "xy"
+    "pfor" "pfor xy" "dd always" "dd per group" "groups dd won";
   rows (fun name g ->
       let b = g "base" in
       if g "values" > 0 then
-        Printf.printf "| %-24s | %9d | %9s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %5d/%5d |\n" name (g "values") (kb b)
+        Printf.printf "| %-24s | %9d | %9s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %8s %7s | %5d/%5d |\n" name
+          (g "values") (kb b) (kb (g "bp32")) (pct (g "bp32") b)
           (kb (g "xy")) (pct (g "xy") b) (kb (g "pfor")) (pct (g "pfor") b) (kb (g "pfor xy")) (pct (g "pfor xy") b)
           (kb (g "dd always")) (pct (g "dd always") b) (kb (g "dd per group")) (pct (g "dd per group") b) (g "groups dd")
           (g "groups"));
   Printf.printf
     "\n4, 5. Role streams, each BP32 (kB): anchors as stored; corner = parallelogram (plain: its plain delta); line: plain, \
-     extrapolated (2 p[i-1] - p[i-2]) always, in parts of 6 vertices or more. Totals against base (the single stream).\n";
+     extrapolated (2 p[i-1] - p[i-2]) always, in parts of 6 vertices or more. Totals against base (the stored single \
+     stream, Rice32); anchors in BP32.\n";
   Printf.printf "| %-24s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %16s | %16s | %16s | %13s |\n" "" "anchors"
     "start" "ring" "corner" "(plain)" "line2" "line" "extrap" "extrap6" "roles" "roles extrap" "roles extrap6" "corners zero";
   rows (fun name g ->
       let b = g "base" in
       if g "values" > 0 then
         Printf.printf "| %-24s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s %7s | %8s %7s | %8s %7s | %6d %5.1f%% |\n"
-          name (kb (g "base anchors")) (kb (g "role start")) (kb (g "role ring")) (kb (g "role corner"))
+          name (kb (g "bp32 anchors")) (kb (g "role start")) (kb (g "role ring")) (kb (g "role corner"))
           (kb (g "role corner plain")) (kb (g "role line2")) (kb (g "role line")) (kb (g "role line extrap"))
           (kb (g "role line extrap6")) (kb (g "roles")) (pct (g "roles") b) (kb (g "roles extrap")) (pct (g "roles extrap") b)
           (kb (g "roles extrap6")) (pct (g "roles extrap6") b) (g "corners")
@@ -770,30 +804,32 @@ let print acc ~tiers ~categories =
   in
   crow "all" all_tiers;
   Printf.printf
-    "\n8. BPn on pt_anchors and pt_deltas (kB, against base = BP32 with a width byte): blocks of n values, a width byte \
+    "\n8. BPn on pt_anchors and pt_deltas (kB, against base = the stored Rice32; BP32 = blocks of 32 with a width byte): \
+     blocks of n values, a width byte \
      per block; w5 = the widths in 5 bits, all of a stream's together, padded to a byte per stream.\n";
   Printf.printf "blocks of width 32 (not codable in 5 bits), all tiers: %d of 16 values, %d of 32 values\n"
     (all_tiers "bp16 wide") (all_tiers "bp32 wide");
-  Printf.printf "| %-24s | %9s | %16s | %16s | %16s | %16s | %16s | %16s |\n" "" "base kB" "BP8" "BP16" "BP16 w5" "BP32 w5"
-    "BP64" "BP128";
+  Printf.printf "| %-24s | %9s | %16s | %16s | %16s | %16s | %16s | %16s | %16s |\n" "" "base kB" "BP8" "BP16" "BP16 w5"
+    "BP32" "BP32 w5" "BP64" "BP128";
   rows (fun name g ->
       let b = g "base" in
       let c m = Printf.sprintf "%8s %7s" (kb (g m)) (pct (g m) b) in
       if g "values" > 0 then
-        Printf.printf "| %-24s | %9s | %s | %s | %s | %s | %s | %s |\n" name (kb b) (c "bp8") (c "bp16") (c "bp16 w5")
-          (c "bp32 w5") (c "bp64") (c "bp128"));
+        Printf.printf "| %-24s | %9s | %s | %s | %s | %s | %s | %s | %s |\n" name (kb b) (c "bp8") (c "bp16") (c "bp16 w5")
+          (c "bp32") (c "bp32 w5") (c "bp64") (c "bp128"));
   Printf.printf
     "\n9. Split-stream Rice (kB, against base): remainders bit-packed (k bits each), quotients in unary (capped at 16), \
      escapes apart. Rice 1 = the interleaved Rice of 6 on pt_anchors and pt_deltas, k per section and axis; B1 = the \
-     same split; Rice roles extrap = 6's; B2 = the same split; B3 = split, k per block of 32 (a byte), single stream. \
+     same split; Rice roles extrap = 6's; B2 = the same split; B3 = split, k per block of 32 (a byte), single stream, \
+     as measured (the escape stream's length as a varint; base, the stored Rice32, has the unary stream's). \
      esc = values escaped (q >= 16).\n";
-  Printf.printf "deltas alone, all tiers (bytes, for the decoding benchmark): BP32 %d, Rice 1 %d, B1 %d, B3 %d\n"
-    (all_tiers "base deltas") (all_tiers "rice1 deltas") (all_tiers "split1 deltas") (all_tiers "split3 deltas");
-  Printf.printf "| %-24s | %9s | %16s | %16s | %8s | %16s | %16s | %8s | %16s | %8s |\n" "" "base kB" "Rice 1" "B1 split"
+  Printf.printf "deltas alone, all tiers (bytes, for the decoding benchmark): BP32 %d, Rice 1 %d, B1 %d, B3 %d, stored %d\n"
+    (all_tiers "bp32 deltas") (all_tiers "rice1 deltas") (all_tiers "split1 deltas") (all_tiers "split3 deltas") (all_tiers "base deltas");
+  Printf.printf "| %-24s | %9s | %16s | %16s | %16s | %8s | %16s | %16s | %8s | %16s | %8s |\n" "" "base kB" "BP32" "Rice 1" "B1 split"
     "esc" "Rice roles extr" "B2 split" "esc" "B3 split" "esc";
   rows (fun name g ->
       let b = g "base" in
       let c m = Printf.sprintf "%8s %7s" (kb (g m)) (pct (g m) b) in
       if g "values" > 0 then
-        Printf.printf "| %-24s | %9s | %s | %s | %8d | %s | %s | %8d | %s | %8d |\n" name (kb b) (c "rice1") (c "split1")
+        Printf.printf "| %-24s | %9s | %s | %s | %s | %8d | %s | %s | %8d | %s | %8d |\n" name (kb b) (c "bp32") (c "rice1") (c "split1")
           (g "split1 escapes") (c "rice extrap") (c "split2") (g "split2 escapes") (c "split3") (g "split3 escapes"))

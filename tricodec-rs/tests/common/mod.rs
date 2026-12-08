@@ -434,7 +434,9 @@ pub fn decode_v3(bytes: &[u8]) -> Result<(Vec<f32>, Vec<u32>), tricodec::Error> 
     let mut lens = vec![0u32; np];
     let mut extra = vec![0u32; nf];
     let mut values = vec![0u32; 2 * np];
-    c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values)?;
+    let mut quot = vec![0u8; 2 * np + 32];
+    let mut escm = vec![0u32; (2 * np).div_ceil(32)];
+    c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values, &mut quot, &mut escm)?;
     let mut out = vec![0u32; ni.max(1)];
     let mut walk = vec![0u32; tricodec::decode::scratch_len(ni)];
     let mut stack = vec![0u32; tricodec::decode::scratch_len(ni)];
@@ -503,4 +505,191 @@ pub fn bp32_encode(values: &[u32]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Bits, least significant first (tests).
+pub struct LsbBits {
+    pub out: Vec<u8>,
+    n: usize,
+}
+
+impl LsbBits {
+    pub fn new() -> LsbBits {
+        LsbBits { out: Vec::new(), n: 0 }
+    }
+    /// The `n` low bits of `v` (`n <= 64`).
+    pub fn put(&mut self, v: u64, n: u32) {
+        for j in 0..n {
+            if self.n % 8 == 0 {
+                self.out.push(0);
+            }
+            if (v >> j) & 1 == 1 {
+                *self.out.last_mut().unwrap() |= 1 << (self.n % 8);
+            }
+            self.n += 1;
+        }
+    }
+}
+
+fn bit_length(v: u64) -> u32 {
+    64 - v.leading_zeros()
+}
+
+/// Split-stream Rice (`rice.rs`), the k of each block given (tests): uleb128 of the
+/// unary stream's length, the unary stream, the blocks, the escapes.
+pub fn rice_encode_k(values: &[u32], ks: &[u32]) -> Vec<u8> {
+    let (mut unary, mut esc) = (LsbBits::new(), LsbBits::new());
+    let mut blocks = Vec::new();
+    for (b, block) in values.chunks(32).enumerate() {
+        let k = ks[b];
+        blocks.push(k as u8);
+        let mut rem = LsbBits::new();
+        for &v in block {
+            let q = (v as u64) >> k;
+            rem.put(v as u64 & ((1u64 << k) - 1), k);
+            let c = q.min(16) as u32;
+            unary.put(1u64 << c, c + 1);
+            if q >= 16 {
+                let e = q - 16;
+                esc.put(bit_length(e) as u64, 6);
+                esc.put(e, bit_length(e));
+            }
+        }
+        blocks.extend(rem.out);
+    }
+    let mut out = Vec::new();
+    let mut u = unary.out.len() as u64;
+    while u >= 128 {
+        out.push((u as u8 & 127) | 128);
+        u >>= 7;
+    }
+    out.push(u as u8);
+    out.extend(unary.out);
+    out.extend(blocks);
+    out.extend(esc.out);
+    out
+}
+
+/// The cost in bits of a block at `k` (remainders padded to a byte, unary, escapes).
+fn rice_cost(block: &[u32], k: u32) -> u64 {
+    8 * (block.len() as u64 * k as u64).div_ceil(8)
+        + block
+            .iter()
+            .map(|&v| {
+                let q = (v as u64) >> k;
+                q.min(16) + 1 + if q >= 16 { 6 + bit_length(q - 16) as u64 } else { 0 }
+            })
+            .sum::<u64>()
+}
+
+/// Split-stream Rice with the encoder's choice of k (`Rice32.encode`): per block the k
+/// in `0..=width` of fewest bits, the smallest such.
+pub fn rice_encode(values: &[u32]) -> Vec<u8> {
+    let ks: Vec<u32> = values
+        .chunks(32)
+        .map(|b| {
+            let w = 32 - b.iter().fold(0, |a, &v| a | v).leading_zeros();
+            (0..=w).min_by_key(|&k| (rice_cost(b, k), k)).unwrap()
+        })
+        .collect();
+    rice_encode_k(values, &ks)
+}
+
+/// Split-stream Rice, the reference: one bit at a time, the checks of the format.
+pub fn rice_reference(bytes: &[u8], count: usize) -> Result<Vec<u32>, ()> {
+    let bit = |p: usize| (bytes[p / 8] >> (p % 8)) & 1;
+    let mut at = 0usize;
+    let (mut u, mut shift) = (0u64, 0u32);
+    loop {
+        let b = *bytes.get(at).ok_or(())?;
+        at += 1;
+        if shift >= 64 || (shift == 63 && b > 1) {
+            return Err(());
+        }
+        u |= ((b & 127) as u64) << shift;
+        if b < 128 {
+            break;
+        }
+        shift += 7;
+    }
+    if u > (bytes.len() - at) as u64 {
+        return Err(());
+    }
+    let (u0, u1) = (8 * at, 8 * (at + u as usize));
+    let mut p = u0;
+    let mut q = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut z = 0;
+        while p < u1 && bit(p) == 0 {
+            z += 1;
+            p += 1;
+        }
+        if p >= u1 || z > 16 {
+            return Err(());
+        }
+        p += 1;
+        q.push(z as u64);
+    }
+    if p.div_ceil(8) * 8 != u1 || (p..u1).any(|b| bit(b) != 0) {
+        return Err(());
+    }
+    let mut at = u1 / 8;
+    let (mut out, mut ks) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    while out.len() < count {
+        let m = (count - out.len()).min(32);
+        let k = *bytes.get(at).ok_or(())? as usize;
+        at += 1;
+        if k > 32 {
+            return Err(());
+        }
+        let payload = (m * k).div_ceil(8);
+        if at + payload > bytes.len() {
+            return Err(());
+        }
+        for i in 0..m {
+            let mut r = 0u64;
+            for t in 0..k {
+                r |= (bit(8 * at + i * k + t) as u64) << t;
+            }
+            out.push(r);
+            ks.push(k);
+        }
+        if (m * k..8 * payload).any(|t| bit(8 * at + t) != 0) {
+            return Err(());
+        }
+        at += payload;
+    }
+    let mut e = 8 * at;
+    let mut get = |n: usize| -> Result<u64, ()> {
+        if e + n > 8 * bytes.len() {
+            return Err(());
+        }
+        let mut v = 0u64;
+        for t in 0..n {
+            v |= (bit(e + t) as u64) << t;
+        }
+        e += n;
+        Ok(v)
+    };
+    let mut res = Vec::with_capacity(count);
+    for i in 0..count {
+        let qi = if q[i] < 16 {
+            q[i]
+        } else {
+            let l = get(6)?;
+            if l > 32 {
+                return Err(());
+            }
+            16 + get(l as usize)?
+        };
+        let k = ks[i];
+        if qi >> (32 - k) != 0 {
+            return Err(());
+        }
+        res.push(((qi << k) | out[i]) as u32);
+    }
+    if e.div_ceil(8) != bytes.len() || (e..8 * bytes.len()).any(|b| bit(b) != 0) {
+        return Err(());
+    }
+    Ok(res)
 }

@@ -9,7 +9,8 @@
 //! unaligned 64-bit load at byte `(i * bw) / 8`, a shift and a mask: no branch, no
 //! bounds check per value (the byte index is masked to the window). Full blocks are
 //! monomorphised per width (the shifts constant). On wasm32 with `simd128`, blocks up to
-//! 25 bits wide are unpacked four values at a time ([`simd`]).
+//! 25 bits wide are unpacked four values at a time (`simd`, its patterns made at compile
+//! time). The remainders of [`crate::rice`] are blocks of this layout.
 //!
 //! Every check is kept: width, truncated header or payload, non-zero padding bits,
 //! exact stream end.
@@ -18,16 +19,17 @@ use crate::Error;
 
 /// The bytes a block's values are read from: its payload (at most `4 * 32`) and 8
 /// more, so that a 64-bit load at any value's first byte stays inside.
-const WINDOW: usize = 136;
+pub const WINDOW: usize = 136;
 
 /// Mask of the low `bw` bits (`bw <= 32`).
 #[inline(always)]
-fn mask(bw: u32) -> u64 {
+pub fn mask(bw: u32) -> u64 {
     (1u64 << bw) - 1
 }
 
+/// The 8 bytes at `at` of a window, little-endian (`at` taken modulo 128).
 #[inline(always)]
-fn load64(w: &[u8; WINDOW], at: usize) -> u64 {
+pub fn load64(w: &[u8; WINDOW], at: usize) -> u64 {
     // `at <= 127` (masked), so `at + 8 <= 135 < WINDOW`: the check folds away.
     let at = at & 127;
     u64::from_le_bytes(w[at..at + 8].try_into().unwrap())
@@ -193,8 +195,9 @@ pub fn uleb128(bytes: &[u8], at: &mut usize) -> Result<u64, Error> {
 /// load at the group's first byte), shifted left by `7 - s` (a multiply: wasm has no
 /// per-lane shift) where `s < 8` is its bit offset in that byte, then right by 7 for
 /// all lanes, and masked. Lanes hold 32 bits, so `7 + bw <= 32`: widths up to 25. The
-/// pattern repeats every 8 values (`8 * bw` bits is a whole number of bytes), so the
-/// swizzles and multipliers of the two group phases are made once per block.
+/// pattern repeats every 8 values (`8 * bw` bits is a whole number of bytes): the
+/// swizzles and multipliers of the two group phases of every width are made at compile
+/// time ([`simd::PATS`]; they were made per block before).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod simd {
     use super::WINDOW;
@@ -203,43 +206,93 @@ pub mod simd {
     /// The widest block done here.
     pub const MAX_BW: u32 = 25;
 
-    #[inline(always)]
-    fn group(bw: usize, first: usize) -> (v128, v128, usize) {
+    /// The patterns of a width: swizzle `i0` and multipliers `m0` of values 0 to 3 of a
+    /// group of 8 (at its first byte), `i1` and `m1` of values 4 to 7 (at byte `b1`),
+    /// the mask of the width.
+    #[derive(Clone, Copy)]
+    pub struct Pat {
+        /// Swizzle, values 0 to 3.
+        pub i0: v128,
+        /// Multipliers, values 0 to 3.
+        pub m0: v128,
+        /// Swizzle, values 4 to 7.
+        pub i1: v128,
+        /// Multipliers, values 4 to 7.
+        pub m1: v128,
+        /// The low `bw` bits of each lane.
+        pub mask: v128,
+        /// First byte of value 4.
+        pub b1: usize,
+    }
+
+    const fn group(bw: usize, first: usize) -> ([u8; 16], [u32; 4], usize) {
         let base = (first * bw) >> 3;
         let mut idx = [0u8; 16];
         let mut mul = [0u32; 4];
-        for k in 0..4 {
+        let mut k = 0;
+        while k < 4 {
             let bit = (first + k) * bw;
             let o = (bit >> 3) - base;
-            for j in 0..4 {
+            let mut j = 0;
+            while j < 4 {
                 idx[4 * k + j] = (o + j) as u8;
+                j += 1;
             }
             mul[k] = 1 << (7 - (bit & 7));
+            k += 1;
         }
-        (
-            u8x16(idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6], idx[7], idx[8], idx[9], idx[10], idx[11], idx[12], idx[13], idx[14], idx[15]),
-            u32x4(mul[0], mul[1], mul[2], mul[3]),
-            base,
-        )
+        (idx, mul, base)
+    }
+
+    const fn pat(bw: usize) -> Pat {
+        let (i0, m0, _) = group(bw, 0);
+        let (i1, m1, b1) = group(bw, 4);
+        let m = ((1u64 << bw) - 1) as u32;
+        // SAFETY: a v128 is 16 bytes of plain data, as these arrays.
+        unsafe {
+            Pat {
+                i0: core::mem::transmute::<[u8; 16], v128>(i0),
+                m0: core::mem::transmute::<[u32; 4], v128>(m0),
+                i1: core::mem::transmute::<[u8; 16], v128>(i1),
+                m1: core::mem::transmute::<[u32; 4], v128>(m1),
+                mask: core::mem::transmute::<[u32; 4], v128>([m, m, m, m]),
+                b1,
+            }
+        }
+    }
+
+    /// The patterns of widths 1 to [`MAX_BW`] (entry 0: width 1's, unused).
+    pub static PATS: [Pat; 26] = {
+        let mut a = [pat(1); 26];
+        let mut k = 2;
+        while k <= 25 {
+            a[k] = pat(k);
+            k += 1;
+        }
+        a
+    };
+
+    /// The value lanes of the 4 values of a group of width `p` at window byte `off`
+    /// (`off + 16 <= WINDOW`), unmasked high bits included.
+    #[inline(always)]
+    pub fn lanes(w: &[u8; WINDOW], off: usize, idx: v128, mul: v128) -> v128 {
+        let src: &[u8; 16] = w[off & 127..(off & 127) + 16].try_into().unwrap();
+        // SAFETY: `src` is 16 readable bytes; v128_load has no alignment need.
+        let v = unsafe { v128_load(src.as_ptr() as *const v128) };
+        u32x4_shr(i32x4_mul(i8x16_swizzle(v, idx), mul), 7)
     }
 
     /// 32 values of a full block of width `bw` (1 to [`MAX_BW`]).
     #[inline]
     pub fn unpack32(w: &[u8; WINDOW], bw: u32, out: &mut [u32; 32]) {
+        let p = &PATS[bw as usize];
         let bw = bw as usize;
-        let (i0, m0, _) = group(bw, 0);
-        let (i1, m1, b1) = group(bw, 4);
-        let mask = u32x4_splat(((1u64 << bw) - 1) as u32);
         for g in 0..4 {
-            // Values 8g .. 8g+3 start at byte g * bw; 8g+4 .. 8g+7 at g * bw + b1.
+            // Values 8g .. 8g+3 start at byte g * bw; 8g+4 .. 8g+7 at g * bw + b1
+            // (`3 * 25 + 12 + 16 < WINDOW`).
             let a = g * bw;
-            for (off, idx, mul, slot) in [(a, i0, m0, 8 * g), (a + b1, i1, m1, 8 * g + 4)] {
-                // `off + 16 <= 3 * 25 + 13 + 16 < WINDOW`.
-                let src: &[u8; 16] = w[off & 127..(off & 127) + 16].try_into().unwrap();
-                // SAFETY: `src` is 16 readable bytes; v128_load has no alignment need.
-                let v = unsafe { v128_load(src.as_ptr() as *const v128) };
-                let v = i8x16_swizzle(v, idx);
-                let v = v128_and(u32x4_shr(i32x4_mul(v, mul), 7), mask);
+            for (off, idx, mul, slot) in [(a, p.i0, p.m0, 8 * g), (a + p.b1, p.i1, p.m1, 8 * g + 4)] {
+                let v = v128_and(lanes(w, off, idx, mul), p.mask);
                 let dst: &mut [u32; 4] = (&mut out[slot..slot + 4]).try_into().unwrap();
                 // SAFETY: `dst` is 16 writable bytes.
                 unsafe { v128_store(dst.as_mut_ptr() as *mut v128, v) };
