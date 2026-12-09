@@ -96,3 +96,10 @@
  (name name_sizes)
  (modules name_sizes)
  (libraries engine osm_geometry osm_render))
+
+; The kernels of `osmq map-sizes --triangles` (tools/tri): exact incircle, Lawson flips
+; on random polygons, Forsyth's reordering, tiles overlapped by a triangle.
+(test
+ (name test_tri_measure)
+ (modules test_tri_measure)
+ (libraries tri_measure spatial_geom geom_gen qcheck-core qcheck-core.runner))

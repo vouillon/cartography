@@ -2726,3 +2726,395 @@ Luxembourg 701 (9,322,955). Rust `cargo test --release` passes:
 `wasm-smoke.mjs` passes on the three maps, v3 and v2.
 `osmq map-index` on the v3 Luxembourg manifest rewrites it, and its index file,
 byte-identical to the build's (prefixes and tail hashes kept), and is idempotent.
+
+## Triangulation and shared-border measurements
+
+(December 8, later. Measurements only: the map format, the codecs, the build's output
+and the web app are unchanged. Tool: `osmq map-sizes --triangles`,
+`tools/map_triangles.ml`; its kernels are in `tools/tri/` (`Lawson`, `Vcache`, `Tiles`)
+and are tested by `test/render/test_tri_measure.ml`.)
+
+**Maps.** Luxembourg is the v3 map built with the current code
+(`osm-ng-scratch/v3/review/c4/luxembourg.map`), all geometry chunks, its triangles as
+stored. Île-de-France is the v2 map of `osm-ng-scratch/webfr/idf-map` (December 4),
+converted in memory as `map-sizes` converts it (`Map_chunk_v3.of_chunk` at the tier's
+quantum), all 3,767 geometry chunks. It was not built in v3. Its triangles are v2's
+(earcut on the unsnapped coordinates), quantised afterwards: 323,395 of them are
+clockwise and 42,860 have zero area once quantised (tier 3: 313,529 and 40,435, mostly
+buildings at 0.1 m). A phase-2 build has far fewer (Luxembourg: 320 clockwise, from the
+fallback of phase 2, and none of zero area). Neither they nor their neighbours are
+flipped. The run streams chunk by chunk: 250 s for Île-de-France (621 s
+in a first run under load), 52 to 60 s for Luxembourg.
+
+### What was measured
+
+- **Points and triangles.** The points are format 3's integers (quanta from the chunk's
+  origin), unpacked to the GPU points as `to_chunk` does. The triangles are decoded by
+  `Tri_codec.decode` in the order the viewer draws them. A "polygon" is a feature, that
+  is a row of the tier table: a polygon, a multipolygon or a piece of a shattered one.
+  Its size is its stored vertex count.
+- **Families.** These are explicit lists of style classes:
+  - buildings: `building`;
+  - landuse/natural: wood, park, grass, rock, sand, glacier, farmland, residential,
+    commercial, industrial, sport, parking;
+  - water: water, sea;
+  - other: pier, pedestrian_area.
+
+  `Map_sizes_cmd.category` is not used for this. It files `residential` and
+  `pedestrian_area` under roads, because its road list is tested first.
+- **Lawson flips** (`Lawson.flip`). An edge flips when both of its half-edges appear
+  exactly once, in two different triangles, and all of the following hold:
+  - both triangles are strictly counter-clockwise;
+  - the quadrilateral is strictly convex;
+  - the new diagonal is not already an edge;
+  - the opposite vertex is strictly inside the circumcircle (`incircle > 0`).
+
+  Because the test is strict, cocircular quadrilaterals stay as they are, and the
+  process terminates. Edges used by one triangle (the rings, the cut edges) never flip.
+
+  No other edge is constrained. A `Raw` group stores a polygon's rings as one part, so
+  ring edges cannot be told apart from bridges; for a valid polygon, every ring edge is a
+  boundary edge anyway. A flip replaces two triangles by two others covering the same
+  quadrilateral, so the covered area never changes.
+
+  The predicates are exact. `orient` uses native ints. `incircle` computes in native
+  ints that wrap modulo 2^63 and checks the result against a floating-point estimate
+  with an error bound. This is exact for coordinate differences below 2^24; no feature
+  reached that (features refused for their span: 0 on both maps).
+- **Tiles** (`Tiles.exact`, `Tiles.bbox`).
+  - Pixels are CSS pixels: the world is 256 · 2^z pixels wide.
+  - Coordinates are global (frame units times the scale), so every chunk uses the same
+    tile grid.
+  - A (triangle, tile) pair is counted per tile that the triangle overlaps (exact), or
+    that its bounding box overlaps (bbox). For the exact count, the tiles are counted
+    per row of tiles on the triangle's convex section in that row. It agrees with
+    clipping on 20,000 random triangles, slivers included.
+  - "Floor" is the triangles' area in tiles. No triangulation of the same polygons can
+    change it. "Excess" is the ratio of the pairs above the floor.
+  - Zooms are each tier's most detailed zoom (6.9, 10.9, 13.9) and one zoom lower. Tier
+    3 has no most detailed zoom, so it is measured at 18.5, 17.5, 16.5, 15.5 and 14.5.
+  - Totals are over whole tiers, not a view.
+  - Check: 16-pixel tiles at z − 1 are 32-pixel tiles at z on the same grid. The two
+    counts are equal in every row.
+- **Shape.** The minimum angle, and the aspect ratio (longest edge over its height,
+  l² / 2A; 2 for a right isosceles triangle, 1.15 for an equilateral one). Slivers are
+  counted among triangles of non-zero area. The perimeter is in pixels at the tier's
+  first zoom.
+
+None of this is a GPU measurement. Tile pairs are the geometric work of a binning
+rasteriser. Whether a given mobile GPU bins by bounding box or by exact coverage, and
+what a pair costs it, was not measured. The perimeter is a proxy for 2×2-quad
+overshading.
+
+### 1. Tiles touched, as stored and after flips
+
+16-pixel tiles at each tier's first zoom (the "all" row sums each tier at its own first
+zoom):
+
+| | zoom | triangles | floor | exact | flipped | ratio | excess | bbox ratio |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| Luxembourg tier 1 | 10.9 | 284,867 | 3,030 | 403,302 | 380,722 | 0.944 | 0.944 | 0.934 |
+| Luxembourg tier 2 | 13.9 | 1,586,299 | 240,070 | 4,165,115 | 3,597,205 | 0.864 | 0.855 | 0.787 |
+| Luxembourg tier 3 | 18.5 | 3,433,074 | 143,960,812 | 222,784,755 | 204,770,296 | 0.919 | 0.771 | 0.598 |
+| Luxembourg, all | | 5,304,240 | 144,203,913 | 227,353,172 | 208,748,223 | 0.918 | 0.776 | 0.600 |
+| Île-de-France tier 1 | 10.9 | 486,740 | 18,732 | 847,839 | 770,703 | 0.909 | 0.907 | 0.878 |
+| Île-de-France tier 2 | 13.9 | 1,934,781 | 1,238,798 | 7,786,908 | 6,748,855 | 0.867 | 0.841 | 0.728 |
+| Île-de-France tier 3 | 18.5 | 21,433,978 | 750,676,642 | 972,253,023 | 936,883,444 | 0.964 | 0.840 | 0.700 |
+| Île-de-France, all | | 23,855,522 | 751,934,172 | 980,887,795 | 944,403,027 | 0.963 | 0.841 | 0.700 |
+
+Tier 0 is 23 triangles on Île-de-France (ratio 1.000) and none on Luxembourg.
+
+The exact ratio at the other zooms and tile sizes:
+
+| exact ratio | 16 px, z | 32 px, z (= 16 px, z − 1) | 32 px, z − 1 |
+| :-- | --: | --: | --: |
+| Luxembourg tier 1 (10.9) | 0.944 | 0.967 | 0.982 |
+| Luxembourg tier 2 (13.9) | 0.864 | 0.899 | 0.935 |
+| Luxembourg tier 3 (18.5) | 0.919 | 0.883 | 0.856 |
+| Luxembourg tier 3 (16.5) | 0.856 | 0.851 | 0.870 |
+| Luxembourg tier 3 (14.5) | 0.870 | 0.905 | (13.5 not measured) |
+| Île-de-France tier 1 | 0.909 | 0.942 | 0.966 |
+| Île-de-France tier 2 | 0.867 | 0.886 | 0.918 |
+| Île-de-France tier 3 (18.5) | 0.964 | 0.943 | 0.925 |
+| Île-de-France tier 3 (16.5) | 0.925 | 0.924 | 0.940 |
+| Île-de-France tier 3 (14.5) | 0.940 | 0.961 | |
+
+By family and by polygon size, all tiers, 16-pixel tiles at each tier's first zoom
+(perimeter and slivers: as stored → flipped):
+
+| | triangles | exact ratio | bbox ratio | perimeter ratio | min angle < 5° | < 1° | aspect > 20 |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| Lux. buildings | 827,984 | 0.953 | 0.873 | 0.917 | 74,422 → 19,976 | 27,285 → 1,300 | 55,856 → 8,156 |
+| Lux. landuse/natural | 4,365,639 | 0.918 | 0.601 | 0.753 | 1,227,807 → 266,403 | 317,765 → 17,718 | 996,238 → 135,120 |
+| Lux. water | 97,488 | 0.796 | 0.295 | 0.597 | 28,716 → 3,786 | 8,036 → 330 | 24,301 → 1,973 |
+| Lux. other | 13,129 | 0.758 | 0.477 | 0.641 | 5,139 → 1,527 | 2,189 → 148 | 4,432 → 941 |
+| Lux. ≤ 8 vertices | 1,142,588 | 0.956 | 0.818 | 0.894 | 126,888 → 45,651 | 30,173 → 2,978 | 90,382 → 22,240 |
+| Lux. 9–64 | 3,088,068 | 0.913 | 0.610 | 0.758 | 844,785 → 176,131 | 216,078 → 11,479 | 686,966 → 89,554 |
+| Lux. 65–512 | 978,909 | 0.917 | 0.555 | 0.716 | 332,909 → 63,700 | 100,037 → 4,650 | 277,823 → 31,411 |
+| Lux. > 512 | 94,675 | 0.912 | 0.541 | 0.688 | 31,502 → 6,210 | 8,987 → 389 | 25,656 → 2,985 |
+| Lux. all | 5,304,240 | 0.918 | 0.600 | 0.760 | 1,336,084 → 291,692 | 355,275 → 19,496 | 1,080,827 → 146,190 |
+| ÎdF buildings | 16,572,449 | 0.927 | 0.833 | 0.881 | 2,525,031 → 930,101 | 1,051,391 → 288,004 | 2,000,375 → 559,035 |
+| ÎdF landuse/natural | 5,927,501 | 0.971 | 0.704 | 0.806 | 1,782,206 → 554,630 | 552,438 → 96,834 | 1,476,147 → 331,073 |
+| ÎdF water | 705,200 | 0.849 | 0.371 | 0.662 | 261,876 → 65,299 | 85,149 → 11,258 | 229,950 → 41,429 |
+| ÎdF other | 650,372 | 0.728 | 0.446 | 0.631 | 313,769 → 131,846 | 153,115 → 53,194 | 279,270 → 103,187 |
+| ÎdF ≤ 8 vertices | 9,205,127 | 0.975 | 0.888 | 0.925 | 904,424 → 376,167 | 361,075 → 103,939 | 676,826 → 215,272 |
+| ÎdF 9–64 | 11,740,525 | 0.961 | 0.711 | 0.811 | 2,820,067 → 920,105 | 1,047,947 → 253,251 | 2,305,212 → 566,495 |
+| ÎdF 65–512 | 2,619,835 | 0.963 | 0.664 | 0.774 | 1,042,749 → 350,307 | 393,002 → 85,536 | 904,842 → 231,200 |
+| ÎdF > 512 | 290,035 | 0.883 | 0.556 | 0.695 | 115,642 → 35,297 | 40,069 → 6,564 | 98,862 → 21,757 |
+| ÎdF all | 23,855,522 | 0.963 | 0.700 | 0.819 | 4,882,882 → 1,681,876 | 1,842,093 → 449,290 | 3,985,742 → 1,034,724 |
+
+Per tier, all families (exact ratio): Luxembourg landuse/natural 0.944, 0.865 and 0.919
+at tiers 1 to 3; water 0.927, 0.786 and 0.796. Île-de-France landuse/natural 0.909,
+0.868 and 0.971; water 0.904, 0.813 and 0.850; tier 3 buildings 0.927. The largest
+polygons on Luxembourg's tier 2 (> 512 vertices) give 0.791.
+
+**Flips.**
+
+| | features | of which flipped | flips | flip time | per triangle | stored triangles skipped (orientation) |
+| :-- | --: | --: | --: | --: | --: | --: |
+| Luxembourg | 560,949 | 452,972 | 3,593,518 | 5.2 to 6.5 s | 0.98 to 1.23 µs | 571 edges (320 clockwise triangles) |
+| Île-de-France | 3,879,872 | 2,954,230 | 12,957,959 | 25.0 s (51.6 s under load) | 1.05 µs (2.2 under load) | 459,084 edges (323,395 clockwise, 42,860 zero area) |
+
+The flip time is wall clock around `Lawson.flip` alone, on one thread, in a dev-profile
+build, on a machine with a load average of 2 to 11. It includes building the half-edge
+table in a `Hashtbl` per feature. For scale: 5 to 6.5 s of CPU for Luxembourg, whose v3
+build takes about 10 s of wall clock on several domains (the two are not directly
+comparable). An implementation using the adjacency that earcut already has would cost
+less; that was not measured.
+
+**Reading.**
+- Flips cut the exact (triangle, tile) pairs at 16-pixel tiles by 5 to 14% per tier:
+  0.864 at best (Luxembourg tier 2), 0.918 and 0.963 over all tiers.
+- The bounding-box count falls much more: 0.60 and 0.70 over all tiers, 0.29 for
+  Luxembourg's tier-3 water. A rasteriser that bins by bounding box would gain much more
+  than one that bins exactly.
+- Above the floor, which no triangulation removes, the excess pairs fall by 16 to 23%
+  at tier 3 (18.5).
+- Slivers almost disappear. Triangles with a minimum angle under 1° drop by 95% on
+  Luxembourg (355,275 → 19,496), and those under 5° by 78%. On Île-de-France the drops
+  are 76% and 66%; many of those left are the quantised v2 buildings.
+- The total perimeter falls by 24% (Luxembourg) and 18% (Île-de-France).
+- Larger polygons gain more. Summed over all tiers the size classes look alike, but that
+  sum is dominated by tier 3 at z 18.5, where a polygon's pairs are mostly its area. Per
+  tier, the exact ratio by size class (≤ 8, 9–64, 65–512, > 512 vertices) is:
+
+  | exact ratio | ≤ 8 | 9–64 | 65–512 | > 512 |
+  | :-- | --: | --: | --: | --: |
+  | Luxembourg tier 1 (10.9) | 0.968 | 0.949 | 0.915 | 0.875 |
+  | Luxembourg tier 2 (13.9) | 0.932 | 0.869 | 0.824 | 0.791 |
+  | Luxembourg tier 3 (18.5) | 0.957 | 0.914 | 0.918 | 0.917 |
+  | Île-de-France tier 1 | 0.967 | 0.934 | 0.884 | 0.843 |
+  | Île-de-France tier 2 | 0.951 | 0.878 | 0.847 | 0.810 |
+  | Île-de-France tier 3 | 0.975 | 0.962 | 0.964 | 0.893 |
+
+  The largest polygons at the most detailed zoom of tiers 1 and 2 come closest, at 0.79
+  to 0.88.
+
+**Item 6: the factor two is not met.** The exact pair count at 16-pixel tiles drops by
+at most 14% on any tier overall (ratio 0.864, Luxembourg tier 2; 0.867 on Île-de-France
+tier 2), far from the factor two (0.5) that would justify a flipped map and a phone
+benchmark. No family reaches it either (the lowest is 0.722, Île-de-France "other" at
+tier 3). Only the bounding-box count of a few families comes close (water 0.29 to 0.37
+at tier 3).
+
+### 2. The triangle codec on flipped triangulations
+
+The bytes of `tri_topology` + `tri_bits`. The control re-encodes the decoded triangles
+unchanged: it comes within 0.1% of the stored bytes (a few bytes fewer; the encoder gets
+the triangles in another order than the build gave them, which probably explains it, not
+investigated).
+
+| | stored | re-encoded | flipped | change | explicit (before → after) |
+| :-- | --: | --: | --: | --: | --: |
+| Luxembourg | 2,089,651 | 2,088,330 | 2,088,904 | +0.03% | 13 → 13 |
+| Île-de-France | 10,541,304 | 10,537,514 | 10,539,086 | +0.01% | 24 → 24 |
+
+Per tier, Luxembourg +0.05%, +0.04%, +0.02%; Île-de-France +0.13%, +0.06%, +0.01%. The
+fallbacks to explicit indices are the same features before and after (Luxembourg: 5
+shared directed edges, 8 interior vertices; Île-de-France: also 1 repeated vertex).
+
+A first version of the flip routine did not check whether the new diagonal was already
+an edge. On overlapping input it then made 3 more Luxembourg features fall back
+(+1.75% at tier 1), so the check was added.
+
+**Reading.** The codec does not care: it stays at 2 bits per triangle, and the walks
+are the rings in both cases.
+
+### 3. Vertex cache: the walk order against Forsyth's
+
+The ACMR is vertices fetched per triangle, through a FIFO of 16 or 32 entries.
+
+- The cache is simulated per feature. Features share no point, so a cache running
+  across a draw group gives the same misses.
+- The floor is the distinct vertices per triangle (each fetched once). A polygon with h
+  holes triangulated without interior vertices has V = T + 2 − 2h vertices, so the floor
+  is (T + 2 − 2h)/T: about 1 for large polygons (a little below 1 with many holes), and
+  the 0.5 to 0.7 of closed meshes is out of reach.
+- Forsyth (`Vcache.forsyth`) is the 2006 article's scoring with a 32-entry LRU model,
+  applied to the same triangles. Only the order of the triangles changes; the vertices
+  stay where they are.
+
+| | triangles | floor | walk, 16 | Forsyth, 16 | walk, 32 | Forsyth, 32 |
+| :-- | --: | --: | --: | --: | --: | --: |
+| Luxembourg, all | 5,304,240 | 1.210 | 1.258 | 1.232 | 1.230 | 1.217 |
+| Luxembourg, > 64 vertices | 1,073,584 | 1.005 | 1.126 | 1.078 | 1.075 | 1.036 |
+| Île-de-France, all | 23,855,522 | 1.323 | 1.352 | 1.336 | 1.334 | 1.327 |
+| Île-de-France, > 64 vertices | 2,909,870 | 1.006 | 1.121 | 1.078 | 1.071 | 1.036 |
+
+Per tier the picture is the same. For polygons over 64 vertices, the walk at 16
+entries runs at 1.120 to 1.134 and Forsyth at 1.043 to 1.082. Forsyth's reordering took
+6.2 s for Luxembourg and 21.8 s for Île-de-France.
+
+**Reading.** The walk order fetches 12% more vertices than the minimum on large
+polygons with a 16-entry FIFO, and 7% with 32 entries. Forsyth removes 40% (16 entries)
+to 55% (32 entries) of that excess.
+Over all fills, the vertices fetched fall by 2.1% (Luxembourg) and 1.2% (Île-de-France)
+at 16 entries. Fills have a trivial vertex shader (a 2D transform), so this is small
+next to the fragment and binning work. The ACMR is a simulated cache; the real
+post-transform cache of a mobile GPU is not known here.
+
+### 4. Shared borders by class
+
+Two measures, both within one chunk (borders shared across chunks are not seen).
+
+**Runs** are the greedy runs of `--variants` item 7: 3 or more stored vertices equal to
+a run of an earlier feature of the chunk, booked on the later feature. The partner is
+the feature among the first 16 candidates that gives the longest run. The totals equal
+a fresh `--variants` run exactly: Luxembourg 1,658,023 run vertices of 8,658,561 stored,
+Île-de-France 2,621,633 of 40,197,906.
+
+Each run is classified by its pair of classes, when at least one side is fill-only (a
+class with a fill and no stroke). The other side is then:
+- the same feature (another piece of it);
+- the same class;
+- another fill-only class;
+- a filled and outlined class (`building`);
+- an outline-only class (`admin_boundary`, `admin_local`);
+- a line class.
+
+Percentages are of the stored vertices of fill-only classes.
+
+| run vertices | fill-only stored | same feature | same class | other fill-only | building | boundary | line |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| Luxembourg tier 1 | 334,451 | 0 | 14,226 (4.3%) | 9,890 (3.0%) | 0 | 0 | 7 |
+| Luxembourg tier 2 | 1,847,959 | 0 | 179,305 (9.7%) | 253,808 (13.7%) | 0 | 164 | 12,994 (0.7%) |
+| Luxembourg tier 3 | 2,972,636 | 0 | 312,278 (10.5%) | 543,813 (18.3%) | 12,817 (0.4%) | 557 | 121,659 (4.1%) |
+| Luxembourg, all | 5,155,046 | 0 | 505,809 (9.8%) | 807,511 (15.7%) | 12,817 (0.2%) | 721 | 134,660 (2.6%) |
+| Île-de-France tier 1 | 541,737 | 0 | 6,504 (1.2%) | 80,859 (14.9%) | 0 | 237 | 39 |
+| Île-de-France tier 2 | 2,263,257 | 0 | 27,377 (1.2%) | 296,287 (13.1%) | 0 | 3,757 (0.2%) | 2,937 (0.1%) |
+| Île-de-France tier 3 | 5,580,292 | 0 | 84,194 (1.5%) | 686,217 (12.3%) | 211,305 (3.8%) | 7,944 (0.1%) | 30,835 (0.6%) |
+| Île-de-France, all | 8,385,315 | 0 | 118,075 (1.4%) | 1,063,363 (12.7%) | 211,305 (2.5%) | 11,938 (0.1%) | 33,811 (0.4%) |
+
+A run is booked once, with its longest partner. So a stretch that a landuse polygon
+shares with another landuse polygon and also with a boundary is counted under the
+landuse partner. The "with" table below counts every partner category.
+
+**Edges** count every ring edge of a fill-only feature: two consecutive stored vertices
+of a part (a ring's closing edge is not counted; in a `Raw` multi-ring part, the step
+from one ring to the next is counted too). Each edge is checked against the other
+features of the chunk that have the same edge in either direction. A border between two
+fill-only features counts once on each side.
+
+First, each edge is classified by the first category that applies, in the order of the
+columns:
+
+| fill-only ring edges | edges | shared | same feature | same class | other fill-only | building | boundary | line |
+| :-- | --: | --: | --: | --: | --: | --: | --: | --: |
+| Luxembourg tier 1 | 308,052 | 16.1% | 6 | 9.2% | 6.9% | 0 | 2 | 0.0% |
+| Luxembourg tier 2 | 1,715,654 | 48.5% | 112 | 19.9% | 28.1% | 0 | 64 | 0.5% |
+| Luxembourg tier 3 | 2,791,763 | 62.1% | 1,042 | 22.0% | 37.9% | 0.4% | 165 | 1.8% |
+| Luxembourg, all | 4,815,469 | 54.3% | 1,160 | 20.4% | 32.4% | 0.2% | 231 | 1.2% |
+| Île-de-France tier 1 | 511,039 | 32.1% | 30 | 2.8% | 29.3% | 0 | 101 | 0.0% |
+| Île-de-France tier 2 | 2,092,203 | 29.3% | 320 | 2.8% | 26.3% | 0 | 1,810 | 0.1% |
+| Île-de-France tier 3 | 5,220,493 | 33.8% | 4,283 | 4.3% | 24.8% | 4.1% | 4,012 | 0.4% |
+| Île-de-France, all | 7,823,763 | 32.5% | 4,633 | 3.8% | 25.5% | 2.7% | 5,923 | 0.3% |
+
+Then each category is counted on its own: the edges shared with at least one feature of
+that category, whatever else shares them.
+
+| fill-only edges shared with | same class | other fill-only | building | boundary | line |
+| :-- | --: | --: | --: | --: | --: |
+| Luxembourg tier 1 | 9.2% | 6.9% | 0 | 2 edges | 0.0% |
+| Luxembourg tier 2 | 19.9% | 28.2% | 0 | 278 edges | 1.3% |
+| Luxembourg tier 3 | 22.0% | 38.1% | 0.7% | 871 edges | 6.6% |
+| Luxembourg, all | 20.4% | 32.6% | 0.4% | 1,151 edges (0.02%) | 4.3% |
+| Île-de-France tier 1 | 2.8% | 29.4% | 0 | 358 edges | 0.0% |
+| Île-de-France tier 2 | 2.8% | 26.5% | 0 | 4,580 edges (0.2%) | 0.2% |
+| Île-de-France tier 3 | 4.3% | 25.1% | 4.5% | 10,806 edges (0.2%) | 0.8% |
+| Île-de-France, all | 3.8% | 25.8% | 3.0% | 15,744 edges (0.2%) | 0.6% |
+
+**Reading.**
+- On Luxembourg, a fifth of the fill-only ring edges border a feature of the same class,
+  so merging same-class neighbours would remove those borders without a visible change.
+  By the runs measure that is 9.8% of the fill-only vertices; by the edges measure it is
+  20.4% of the edges, because each border is counted on both sides.
+- Borders between different fill-only classes are larger still (32.6% of the edges).
+  They are visible borders and stay, but they could be stored once (the runs of item 7)
+  and simplified once (PLAN, "Simplification and topology", step 2).
+- Île-de-France has few same-class borders (3.8% of the edges) and mostly borders
+  between fill-only classes (25.8%).
+- Buildings share edges with fill-only polygons at tier 3: 4.5% of the fill-only edges
+  on Île-de-France (terraced blocks and the landuse or parking drawn around them), 0.7%
+  on Luxembourg.
+- Boundaries share almost no edges with fill-only polygons: 0.02% (Luxembourg) and 0.2%
+  (Île-de-France), vertex for vertex after quantisation, within a chunk. So item 7's
+  50% of boundary vertices in runs are not shared with landuse; they are presumably
+  shared between boundaries (admin levels along each other), which this count does not
+  classify. Its remark that boundaries are drawn along landuse borders is not borne out
+  at the level of shared vertices.
+- Line classes (roads, waterways, coastline) share 4.3% of Luxembourg's fill-only edges
+  (6.6% at tier 3), 0.6% of Île-de-France's.
+- Cell cuts: pieces of the same feature share 1,160 edges on Luxembourg and 4,633 on
+  Île-de-France, and no run of 3 or more. A cut is a single edge along the cell border.
+
+### 5. The Grünewald wood that square cells broke
+
+The wood in the box 6.1819–6.2093 E, 49.6647–49.6824 N (tier 3) is a piece of
+**relation 17875238** (wood). Its source has two polygons:
+- polygon 0: an outer ring of 1,611 vertices and 67 holes;
+- polygon 1: an outer ring of 560 vertices and 21 holes.
+
+The source was read from a copy of `render/dbs/luxembourg.db` by a throwaway copy of
+`ringcheck` (kept as `osm-ng-scratch/v3/tri/grunewald.ml`; the database copy is deleted).
+
+The relation does have **holes sharing a stretch of edge**, both in polygon 0, with ring
+numbers in assembly order:
+- hole 21 (18 vertices) and hole 34 (7 vertices) share 2 edges (3 vertices), around
+  6.1463 E, 49.6550 N;
+- hole 21 and hole 65 (6 vertices) share 4 edges (5 vertices), around 6.1435 E,
+  49.6542 N.
+
+Nothing else in the relation touches or crosses: no other contact between rings, no ring
+touching itself.
+
+Those stretches are about 3 km south-west of the box's south-west corner (4 km from its
+centre). The rings that meet the box are:
+- the two outer rings;
+- holes 5, 9, 11, 12, 28, 39, 47, 48, 51, 56 and 57 of polygon 0;
+- holes 5 and 11 of polygon 1.
+
+None of them touches another ring in the source. So the relation is of the kind counted
+in "two holes sharing a stretch of edge" (165 polygons at tier 3), as the bench guessed,
+but **the shared holes are not in the piece that was painted over**: the piece's own
+rings, in the source coordinates, are apart.
+
+That does not make step (0) of "Simplification and topology" (merging such holes)
+irrelevant here. Validity is decided per polygon before shattering, so polygon 0 is
+"invalid before snapping" everywhere and none of its pieces can get the fallback
+triangles of phase 2; merging the two pairs of holes would change that. The bad
+triangulation itself has another cause, probably in the piece as `Clip` cut it on the
+square cell, or in how earcut bridged it. The rings were checked in source coordinates
+only, not on the 0.1 m grid, and the piece was not rebuilt (square cells were not
+kept).
+
+### Not measured, not verified
+
+- No GPU or phone was measured. Tile pairs, perimeter and ACMR are proxies.
+- Tile counts are over whole tiers rather than per view, in CSS pixels at DPR 1. At DPR
+  2, a 16-pixel tile is the 8 CSS pixels of the next zoom; the ratios move as between
+  the columns of the second table.
+- The flipped triangulations' walk order (after re-encoding) was not simulated in the
+  vertex cache. Forsyth was applied to the stored triangles only.
+- Île-de-France is v2's triangulation, quantised; a phase-2 build would differ (far
+  fewer clockwise or zero-area triangles).
+- Shared borders are counted within a chunk only.

@@ -170,7 +170,7 @@ let account_v3 _m v3s ~tier (v3 : V3.t) bytes =
    categories ([by_cat.(tier).(category)]). [dump]: the quantised delta stream of the
    points at quantum 0.1 m (the second), for compression tests. *)
 let account (m : M.t) ~tier ~len ~(by_tier : acc array) ~(by_cat : acc array array) ~(by_class : acc array) ~dump
-    ~(v3s : v3_stats) ~variants (src : C.source) =
+    ~(v3s : v3_stats) ~variants ~triangles (src : C.source) =
   (* A chunk of format 3 is analysed as its v2 expansion (the same GPU points); one of
      format 2 converted to format 3 (its exact size). *)
   let ch, v3, v3_string, len =
@@ -198,6 +198,7 @@ let account (m : M.t) ~tier ~len ~(by_tier : acc array) ~(by_cat : acc array arr
   Option.iter
     (fun acc -> Map_variants.chunk acc ~category:(fun cls -> category m.classes.(cls)) ~tier v3 v3_string)
     variants;
+  Option.iter (fun acc -> Map_triangles.chunk acc ~classes:m.classes ~tier v3 ch) triangles;
   let pts = ch.points in
   let seen = Hashtbl.create 4096 in
   let nfilled = Array.fold_left (fun a (g : K.group) -> if g.index_count > 0 then a + g.feature_count else a) 0 ch.groups in
@@ -347,9 +348,10 @@ let print_v3 (m : M.t) v3s =
         [ (V3.Raw, "Raw"); (V3.Open, "Open"); (V3.Closed, "Closed") ])
     m.tiers
 
-let map_sizes manifest every dump limit variants values =
+let map_sizes manifest every dump limit variants values triangles =
   try
     let m = read_map manifest in
+    let triangles = if triangles then Some (Map_triangles.create m) else None in
     let variants =
       if variants || values <> None then begin
         let a = Map_variants.create () in
@@ -400,7 +402,7 @@ let map_sizes manifest every dump limit variants values =
                 Some b
             | _ -> None
           in
-          account m ~tier ~len:k.length ~by_tier ~by_cat ~by_class ~dump ~v3s ~variants (C.source_of_string s)
+          account m ~tier ~len:k.length ~by_tier ~by_cat ~by_class ~dump ~v3s ~variants ~triangles (C.source_of_string s)
         end)
       m.chunks;
     close_in ic;
@@ -470,6 +472,7 @@ let map_sizes manifest every dump limit variants values =
       (100. *. float all.v3_bytes /. float (max 1 all.bytes));
     print_v3 m v3s;
     Option.iter (fun a -> Map_variants.print a ~tiers:ntiers ~categories) variants;
+    Option.iter Map_triangles.print triangles;
     (match (variants, values) with
     | Some { values = Some b; _ }, Some path -> Out_channel.with_open_bin path (fun oc -> Buffer.output_buffer oc b)
     | _ -> ());
@@ -549,13 +552,22 @@ let cmd =
             "With --variants: write the zigzagged delta values of every read chunk (u32 count, then the values, \
              little-endian), for decoding benchmarks.")
   in
+  let triangles =
+    Arg.(
+      value & flag
+      & info [ "triangles" ]
+          ~doc:
+            "Also measure the fill triangulations (screen tiles touched, as stored and after Lawson flips; slivers; \
+             the triangle codec's bytes; vertex cache misses of the drawn order and of Forsyth's) and the borders \
+             shared between features by class: measurements, nothing changes.")
+  in
   Cmd.v
     (Cmd.info "map-sizes"
        ~doc:
          "Where the bytes of a chunked map go: per tier, class group and class, the points, triangles, feature \
           arrays and overheads, duplicated points, and the bytes of the points coded as quantised deltas (and with \
           a rectangle prediction) at several quanta.")
-    Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values)
+    Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values $ triangles)
 
 (* osmq map-index: a manifest of version 4, 5, 6 or 7 rewritten as version 6 (chunk
    format 2) or 7 (format 3) (the manifest and its index file of pages), the data file

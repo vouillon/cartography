@@ -1,0 +1,6 @@
+; Measurement kernels of `osmq map-sizes --triangles` (bench/m10-france.md,
+; "Triangulation and shared-border measurements"): Lawson flips, vertex cache
+; simulation and Forsyth's reordering, screen tiles touched by a triangle. Not used by
+; the build.
+(library
+ (name tri_measure))
