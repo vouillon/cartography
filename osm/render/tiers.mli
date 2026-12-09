@@ -24,6 +24,15 @@
       old renderer's area threshold), except the pieces of the sea (geometry/sea, cut
       on a grid: dropping the small pieces along the coast would leave holes); lines and outlines whose box is smaller than
       [drop_px] pixels on both axes are dropped.
+    {b Fill polygons} are kept valid ({!Topology}; since 2026-12-09): first, in every
+    tier, rings of a polygon sharing a stretch of edge (two holes drawn side by side on
+    the same nodes, which OSM allows) are merged into one ring, the shared edges removed
+    (no vertex moves, the area is the same); then, where Douglas-Peucker makes a polygon
+    whose source is valid invalid (a ring crossing or touching itself, two rings meeting,
+    a hole left outside the outer ring or inside another hole), dropped vertices are kept
+    back until it is valid ({!Topology.repair}; the tolerance still holds). A polygon
+    invalid in its source (rings touching at a point, which OSM allows too, included) is
+    simplified as before. Lines and outline-only areas are not concerned.
     Simplification is per feature: two features sharing a boundary (adjacent landuse,
     an administrative boundary and the next one) are simplified apart, and their
     shared parts may drift apart by up to the tolerance (gaps and overlaps of at most
@@ -269,6 +278,26 @@ val snap : grid -> snap_stats -> cls:int -> shape -> shape option
     part left with fewer than 2 vertices too; [None] if nothing is left. Counted in the
     stats under the class. *)
 
+(** Fill polygons kept valid, per class (summed over domains). *)
+type topo_stats = {
+  merged : int array;  (** Polygons whose rings sharing edges were merged. *)
+  merged_rings : int array;  (** Rings fewer after merging. *)
+  merged_outer : int array;  (** Of the polygons merged, those with a hole merged into the outer ring. *)
+  merge_refused : int array;  (** Rings sharing edges left as they are ({!Topology.Refused}). *)
+  simplified : int array;  (** Polygons simplified, outer ring kept. *)
+  invalid_dp : int array;  (** Of which invalid after Douglas-Peucker... *)
+  source_invalid : int array;  (** ... with an invalid source: left as Douglas-Peucker made them; *)
+  repaired : int array;  (** ... repaired; *)
+  undecided : int array;  (** ... valid after all (the quick test gave up); *)
+  stuck : int array;  (** ... not repaired ({!Topology.Stuck}, or repeated vertices in the source). *)
+  added : int array;  (** Vertices kept back by the repairs. *)
+  mutable merge_ns : int;
+  mutable check_ns : int;
+  mutable repair_ns : int;
+}
+
+val new_topo_stats : unit -> topo_stats
+
 type stats = {
   input : int;  (** Features of the tier's classes. *)
   dropped : int;  (** Removed by simplification or as too small. *)
@@ -278,6 +307,7 @@ type stats = {
   vertices_out : int;
   class_vertices : int array;  (** Vertices kept, per class. *)
   snap : snap_stats;  (** With a grid; zeros without. *)
+  topo : topo_stats;
 }
 
 val build : ?lines:Table.t -> ?grid:grid -> Db.t -> Build.tables -> index:int -> tier -> Table.t * stats
@@ -286,13 +316,15 @@ val build : ?lines:Table.t -> ?grid:grid -> Db.t -> Build.tables -> index:int ->
     budget or domains), and returns it. [~lines]: as for {!sources}. [~grid]: the
     vertices snapped to the grid (format v3, see above). *)
 
-val transform_full : ?grid:grid * snap_stats -> tier -> cls:int -> shape -> (shape * int array) list * bool
+val transform_full :
+  ?grid:grid * snap_stats -> ?topo:topo_stats -> tier -> cls:int -> shape -> (shape * int array) list * bool
 (** {!transform}, each shape with its fallback triangles ([[||]]: none). *)
 
-val transform : ?grid:grid * snap_stats -> tier -> cls:int -> shape -> shape list * bool
+val transform : ?grid:grid * snap_stats -> ?topo:topo_stats -> tier -> cls:int -> shape -> shape list * bool
 (** [transform tier ~cls shape]: the row function of {!build}, for tests: the shapes
-    one feature becomes (none if dropped; one, unchanged, for the last tier when not
-    shattered), and whether it was shattered. With [~grid], snapped to it ({!snap}, the
+    one feature becomes (none if dropped; one for the last tier when not shattered,
+    unchanged but for a fill's rings sharing edges, merged), and whether it was
+    shattered. [~topo]: where the fill polygons kept valid are counted. With [~grid], snapped to it ({!snap}, the
     shapes in grid coordinates) and shattered on the grid. *)
 
 val clip_lines : cell:int -> ?cell_y:int -> Spatial_geom.Geom.Coords.t list -> Spatial_geom.Geom.Multi_line.t list

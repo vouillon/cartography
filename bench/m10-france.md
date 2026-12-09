@@ -3118,3 +3118,370 @@ kept).
 - Île-de-France is v2's triangulation, quantised; a phase-2 build would differ (far
   fewer clockwise or zero-area triangles).
 - Shared borders are counted within a chunk only.
+
+## Simplification that keeps polygons valid
+
+(December 9: steps (0) and (1) of "Simplification and topology" in PLAN.md. Fill polygons
+that are valid in OSM now stay valid through the tiers. The v2 and v3 outputs change;
+the format, the decoders and the web app do not. Code: `osm/render/topology.ml`, called
+from `Tiers.transform_full`. Measured on Monaco, Liechtenstein and Luxembourg, on copies
+of their databases. Île-de-France and France were not built.)
+
+### What the builder does
+
+- **Holes sharing edges are merged** (`Topology.merge_shared_edges`), in every tier and
+  both formats (also in v2's tier-3 passthrough), for every closed fill polygon of two
+  rings or more, before simplification.
+  - **How**: the rings are oriented as assembly makes them, with the polygon on their
+    left. An edge `a → b` of one ring cancels the edge `b → a` of another ring. The
+    edges left are joined into rings, leaving each vertex by the edge that turns least
+    counter-clockwise from the way back.
+  - **Result**: a chain of holes becomes one hole, and a hole sharing edges with the
+    outer ring becomes a notch of it. The area is unchanged exactly, and no vertex
+    moves.
+  - **Refused** (the polygon is left as it is): an edge in two rings in the same
+    direction, an edge walked there and back within one ring, a ring of zero area, or
+    a merge that would leave an island inside a merged hole or split the outer ring.
+    None were refused on the three maps.
+  - **Holes sharing an edge with the outer ring**: none on the three maps. They are
+    handled anyway, by the same cancellation.
+- **Point contacts are left as they are.** Two rings touching at a vertex, which OSM
+  allows, stay so, and such a polygon is simplified as before.
+  - Why: a contact can only be removed by moving a vertex or splitting the polygon,
+    and splitting would make two features out of one (out of scope).
+  - Earcut accepts such rings.
+  - Luxembourg has 6 "touch only" polygons at tier 3, plus 9 among those with a
+    shared edge.
+  - Where the merged rings meet at a vertex, each ring follows the boundary of one
+    region outside the polygon:
+    - two holes meeting at a point stay two rings touching there;
+    - a C-shaped merged hole closing on itself, or an outer ring pinched by a merged
+      notch, is one ring touching itself at that vertex.
+
+    Either way no ring crosses or overlaps another ring or itself.
+- **Why in the tier builder rather than at assembly**:
+  - The database keeps OSM's rings, which the multipolygon checks against GDAL and
+    osmium (`test_rtree_data`) compare.
+  - Maps are rebuilt from the existing databases.
+  - Only fills pay for it, and polygons whose rings share no vertex cost only a sort.
+- **Repair after Douglas–Peucker** (`Topology.repair`, in the manner of Saalfeld):
+  - **Unchanged part**: each ring is still simplified alone by the Rust kernel, and the
+    size test is applied as before.
+  - **The check**: each polygon kept is then checked (strict validity: no ring
+    touching or crossing itself, no two rings meeting, each hole inside the outer ring
+    and outside the others). The check runs in the coordinates emitted: 1e-7 degrees,
+    with the latitude back from the projection.
+  - **Source invalid**: when the simplified polygon is invalid, the source polygon is
+    checked first. If the source is invalid too, the polygon keeps today's result:
+    "source invalid (as before)".
+  - **The repair loop**: otherwise, every segment in conflict gets the dropped vertex
+    farthest from it back, and the two stretches are simplified again with the
+    tolerance. This is repeated until no conflict is left.
+  - **What counts as a conflict**: a segment touching or crossing another, folding back
+    onto its neighbour, part of a ring of fewer than 3 vertices, or replacing a stretch
+    whose box holds the test vertex of a hole found on the wrong side.
+  - **The conflict finder**: exact integer predicates over a uniform grid of the
+    segments, near-linear.
+  - **Guarantees**:
+    - every vertex added is a source vertex, in order;
+    - every dropped vertex stays within the tolerance of its segment;
+    - it terminates, because each round keeps at least one more vertex and the source
+      has no conflict.
+  - **Rounds**: the most on Luxembourg was 5 refinement rounds. 1,573 polygons needed
+    1 round, 197 needed 2, 42 needed 3, 3 needed 4 and 3 needed 5, all tiers together,
+    counted by a temporary probe.
+  - **Order**: the repair runs after the size test, so the polygons dropped are those
+    dropped before.
+- **Out of scope** (as before):
+  - lines;
+  - polygons invalid in OSM;
+  - tier 3, which is not simplified (it only merges);
+  - borders shared between features.
+- **Printed** by `osmq render-chunks`, per tier and class (`topology:` lines):
+  - polygons merged, and the rings saved;
+  - polygons simplified, invalid after Douglas–Peucker, repaired, vertices kept back,
+    source invalid, not repaired;
+  - time spent merging, checking and repairing.
+
+### Counts
+
+Luxembourg, the classifier of the tier output against OSM (each polygon's output
+OR-combined over its pieces):
+
+| | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| valid in OSM → invalid after simplification | 1,083 → **0** | 653 → **0** | 0 → 0 |
+| invalid in OSM → valid after | 34 → 152 | 11 → 167 | 0 → 164 |
+| invalid in OSM → still invalid | 121 → 3 | 163 → 7 | 174 → 10 |
+
+- **Liechtenstein**: valid → invalid went from 70 and 6 (tiers 1 and 2) to 0. Its 19
+  polygons with a shared edge are all valid after merging. One touch-only polygon is
+  left.
+- **Monaco**: a building with a shared edge is merged. The one polygon that tier 2 made
+  invalid is repaired.
+
+Luxembourg's 10 left at tier 3:
+- 3 woods have a ring touching itself in OSM;
+- 1 wood had shared edges and point contacts: after merging, the point contacts
+  remain;
+- 6 polygons are touch only.
+
+At tier 1, the 3 left are 2 woods invalid in OSM (one with a ring touching itself, one
+with point contacts left after merging; Douglas–Peucker makes a ring of each cross
+itself, as before) and a touch-only farmland. At tier 2, the 7 left are 2 woods of the
+same kinds, and 5 touch-only polygons, one of whose simplified hole crosses its outer
+ring, as before.
+
+The pipeline's own counters, Luxembourg v3 (before → after):
+
+| | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| polygons merged (rings fewer) | 159 (375) | 165 (382) | 165 (382) |
+| invalid after Douglas–Peucker / repaired / source invalid | 1,159 / 1,156 / 3 | 669 / 662 / 7 | – |
+| vertices kept back | 4,621 | 1,518 | – |
+| invalid after snapping, source valid (phase-2 fallback) | 327 → 588 | 225 → 279 | 33 → 35 |
+| invalid already before snapping ("as before") | 1,095 → 4 | 750 → 7 | 174 → 10 |
+| features not covered exactly | 966 → 269 | 752 → 135 | 11 → 10 |
+| of which rows with the fallback's triangles | 144 → 266 | 105 → 134 | 9 → 9 |
+| relative area error, all fills | 4.40e-3 → 2.27e-5 | 2.38e-4 → 1.27e-7 | 2.78e-7 → 1.66e-9 |
+
+- **Fallback count**: the polygons that snapping makes invalid are now nearly all
+  "source valid", so they get the phase-2 fallback. That is why its count rises.
+- **What "not covered exactly" now means**: nearly all such features are fallback rows.
+  Their source triangles, on snapped points, have a few clockwise triangles:
+  - tier 1: 487 clockwise triangles, twice their area 4,590 grid units;
+  - tier 2: 153 clockwise triangles, 4,528 grid units.
+
+  This is overdraw of at most that area, and it is phase 2's open item (snap rounding),
+  not this one's.
+- **Tier 1's 4 invalid before snapping**: 2 woods and 1 farmland invalid in OSM, and 1
+  grass that is valid. For the grass, snapping's cleanup removed a vertex, and the
+  remaining vertices, at their positions before snapping, cross. This is phase 2's
+  check, not the simplification.
+- **Liechtenstein v3**:
+  - fallback 29, 5, 2 → 47, 7, 3;
+  - invalid before snapping 71, 25, 20 → 0, 1, 1;
+  - not covered 63, 16, 1 → 19, 4, 1;
+  - area error 2.18e-3, 1.30e-4, 0 → 0, 0, 0.
+
+### Sizes and build time
+
+| Map, format | tier | GPU points | triangles | MB | tier s |
+| :-- | :-- | --: | --: | --: | --: |
+| Luxembourg v2 | 1 | 362,592 → 366,650 | 285,235 → 290,676 | 3.39 → 3.41 | |
+| | 2 | 2,466,698 → 2,466,040 | 1,586,394 → 1,588,152 | 22.77 → 22.74 | |
+| | 3 | 6,491,664 → 6,488,784 | 3,433,136 → 3,433,133 | 59.82 → 59.80 | |
+| Luxembourg v3 | 1 | 362,449 → 366,466 | 284,867 → 290,020 | 0.84 → 0.83 | |
+| | 2 | 2,467,940 → 2,467,286 | 1,586,299 → 1,587,981 | 6.35 → 6.33 | |
+| | 3 | 6,491,670 → 6,488,790 | 3,433,074 → 3,433,085 | 18.41 → 18.40 | |
+| Liechtenstein v3 | 1 | 22,893 → 23,130 | 21,078 → 21,407 | 0.05 → 0.05 | |
+| | 2 | 145,478 → 145,397 | 93,553 → 93,536 | 0.36 → 0.36 | |
+| | 3 | 484,234 → 484,062 | 236,649 → 236,652 | 1.28 → 1.28 | |
+
+- **Points and triangles**:
+  - tier 1 has more of both (+1.1%, +1.9%), mostly the 4,621 vertices kept back;
+  - tiers 2 and 3 have fewer points: the vertices inside a shared stretch go with it.
+- **Unchanged**: features per tier, tier 0, and Monaco's data files (612,540 and
+  193,532 bytes). Monaco's tier-2 and tier-3 points move by 1 and 4.
+- **Data files**:
+  - Luxembourg v2 93,258,760 → 93,220,744 bytes (−0.04%);
+  - Luxembourg v3 29,935,112 → 29,891,400 (−0.15%);
+  - Liechtenstein v2 6,432,742 → 6,431,526;
+  - Liechtenstein v3 1,971,366 → 1,970,150.
+- **Build time, Luxembourg**: three rounds, alternating before and after. The build
+  ran at about one core here (user time ≈ elapsed).
+  - v2: 7.77, 8.30, 8.25 s → 8.21, 9.32, 8.64 s;
+  - v3: 10.84, 10.97, 12.33 → 11.62, 12.56, 12.76.
+
+  Per tier (seconds, the three rounds):
+
+  | Luxembourg, tier | v2 before | v2 after | v3 before | v3 after |
+  | :-- | :-- | :-- | :-- | :-- |
+  | tier 1 | 0.38–0.44 | 0.67–0.78 | 0.44–0.53 | 0.81–0.89 |
+  | tier 2 | 1.18–1.25 | 1.49–1.79 | 1.63–1.91 | 2.09–2.36 |
+  | tier 3 | 0.95–1.01 | 1.01–1.10 | 2.38–2.63 | 2.42–2.71 |
+
+  The topology counters sum to 0.30 s at tier 1, 0.36 s at tier 2 and 0.08 s at tier 3,
+  split as follows:
+
+  | Luxembourg | merge | check | repair |
+  | :-- | --: | --: | --: |
+  | tier 1 | 0.07 s | 0.04 s | 0.19 s |
+  | tier 2 | 0.08 s | 0.22 s | 0.06 s |
+  | tier 3 | 0.08 s | – | – |
+
+  That accounts for most of the difference.
+- **France, extrapolated**, scaled by each tier's input vertices:
+
+  | | Luxembourg | France | ratio |
+  | :-- | --: | --: | --: |
+  | tier 1 | 2.96 M | 162 M | 55× |
+  | tier 2 | 4.16 M | 287 M | 69× |
+  | tier 3 | 5.74 M | 632 M | 110× |
+
+  - About 16 + 25 + 9 ≈ 50 s of CPU, against 5,520 s of CPU for France's
+    `render-chunks` (under 1%), spread over the domains.
+  - The cost is near-linear per polygon: the merge sorts a polygon's vertices, the
+    conflict finder uses a uniform grid, the nesting tests use bands (below), and the
+    rounds are few.
+- **One large polygon, measured** (a throwaway program): an outer ring of n vertices,
+  a circle with wiggles; n / 100 holes on the wiggles' crests, which the kept vertices
+  (every 37th of the outer ring) cut off; and n / 33 square holes in pairs sharing an
+  edge.
+
+  | n | vertices | rings, merged | merge | valid | repair (vertices back) |
+  | --: | --: | --: | --: | --: | --: |
+  | 12,500 | 14,512 | 504 → 315 | 0.006 s | 0.006 s | 0.010 s (94) |
+  | 50,000 | 58,056 | 2,015 → 1,258 | 0.035 s | 0.029 s | 0.050 s (290) |
+  | 200,000 | 232,240 | 8,061 → 5,031 | 0.21 s | 0.14 s | 0.21 s (1,134) |
+  | 800,000 | 928,968 | 32,243 → 20,122 | 1.0 s | 0.68 s | 1.2 s (4,604) |
+
+  About 4 to 6 times per 4 times the size. The first version located every hole's
+  first vertex by walking the whole outer ring and every other hole: `valid` took
+  0.024, 0.34, 5.0 and 92 s on the same polygons (the conflict finder's nesting test
+  likewise), quadratic. The rings' edges and the holes' boxes are now bucketed in
+  bands of `y` (`Topology.hole_places`); the maps are byte-identical to the first
+  version's.
+
+### Lines and everything that is not a fill
+
+Decoded line groups (every class that is not a fill, per tier) were compared before and
+after by a throwaway decoder:
+- **v3**: identical on the three maps.
+- **v2**: same pieces and counts. Coordinates are within 0.5 to 1.95 mm on Liechtenstein
+  and Luxembourg (identical on Monaco). Attributed, not established, to the f32 rounding
+  of points relative to a chunk origin, which moves when a chunk's fills change; the
+  three maps' label chunks are identical.
+
+The Rust/wasm decoder on the new v3 maps (`dump_decoded`, then `tricodec-rs`'s
+`tests/v3.rs` with `TRICODEC_REFERENCE_DIR`/`TRICODEC_V3_DIR`) matches the OCaml codec
+bit for bit, on whole chunks and on geometry prefixes, through the library and through
+the export table:
+- Monaco: 7 chunks;
+- Liechtenstein: 50 chunks;
+- Luxembourg: 701 chunks, 9,323,438 points and 15,933,258 indices.
+
+### In the browser
+
+Setup: 25 views, each in v2 and v3, before against after, wasm decoder, 800 × 600,
+software GL. They are the usual views, plus:
+- relation 13116122 (the Sûre wood) at tier 1, z10.9, and at z12.4 and z13.5;
+- relation 17875238 at z12.4, z13.5 (tier 2) and z15.5 (tier 3).
+
+Results:
+- **No errors.**
+- **Nothing beyond the AA tolerance**: tier 0, Luxembourg from z16.5 up (and
+  relation 17875238 at z15.5), Monaco but its harbour (23 pixels), Liechtenstein but at
+  tier 1 (48 and 64 pixels).
+- **Tier-1 views of Luxembourg**: 300 to 1,483 pixels a view are beyond the AA
+  tolerance.
+  - One-pixel gaps rise by 0.04 to 0.85%. For example, the "tier1" view goes from 12,680
+    to 12,744 in v2 (134 new, 70 gone) and from 12,676 to 12,731 in v3.
+  - Seen enlarged, the new gaps are background showing through narrow inlets and
+    clearings of woods and rivers that were painted over before. They are true
+    outside, not cracks.
+- **Tier 2 and up**: gaps change by at most 3 a view.
+- **Relation 13116122 at tier 1**: the wood is no longer painted outside its rings.
+  - In v2, an area of about 40 pixels at the view's centre (6.42964 E, 49.81641 N) was
+    solid wood before. After, the fingers of the clearing between the wood's rings show.
+  - In v3, phase 2 had mostly hidden it: one speck was left at the centre, and it is
+    gone.
+- **Relation 17875238**: 0 to 38 pixels differ at tiers 2 and 3; nothing visible. On its
+  merged holes (6.1450 E, 49.6546 N; z16 and z17, tier 3) nothing is beyond the AA
+  tolerance in either format (39 pixels unequal in v2 at z17, the f32 origin): earcut
+  already drew those holes right; at z13.5, 31 pixels.
+- **Labels**: the label chunks are identical (hashes) on the three maps, in both
+  formats.
+
+The screenshots and enlarged crops (`zoom-*.png`) are in the scratch directory
+`v3/simplify/shots`. `web/data` was not rebuilt: it will need rebuilding to show the
+change.
+
+### The Grünewald piece with square cells, again
+
+Square cells were applied locally and then removed. Luxembourg v3 was built with them
+twice:
+- with the merge;
+- with the merge switched off by a temporary switch, which is like before at tier 3,
+  where nothing is simplified.
+
+Both builds dumped every fill whose triangles miss its area by more than 10^7 grid
+units, again through a temporary probe.
+
+- **A and B do not change the outcome.** Tier 3's area error is 6.32e-4 either way.
+  The one fill dumped is byte-identical in the two builds: the piece of relation
+  17875238 near 6.1956 E, 49.6736 N.
+  - Its two polygons have 12 and 3 rings and 384 vertices, on the cell
+    [60570, 91020] × [−256530, −226080] (grid units of 0.1 m).
+  - Its triangles exceed its area by 830,864,357 grid units, all in polygon 0.
+- **Polygon 0's outer ring is a Sutherland–Hodgman ring with Clip's documented
+  artefacts.**
+  - From the cell's bottom-left corner it runs up the left border to y = −251144. It
+    then goes round a bay of the outside, a clockwise loop through the cell's inside,
+    and comes back to the border at −251549.
+  - It runs down to the same corner again (the corner vertex twice), along the bottom
+    and round the piece. It ends with an edge down the whole left border, overlapping
+    the two edges of the loop.
+  - Hole 5 runs along the top border, over the outer ring's top edge.
+  - Polygon 1 has a hole along the right border.
+  - On the grid, these are the only contacts. Without the clipping, the rings are
+    apart (section 5 above).
+- **Earcut over-covers this piece only with its holes.**
+  - Re-triangulated alone, the outer ring is covered exactly.
+  - With each hole alone, it is exact but for hole 8 (an error of 7.5e6).
+  - With all the holes, it is 8.3e8 again, with or without hole 5.
+  - The same outer ring re-threaded (started at the corner's second copy, without the
+    first copy: the same vertices less one, now a simple ring with a notch) is covered
+    exactly with all 11 holes, hole 5 along the border included, and with each alone.
+  - So the cause is the ring that touches itself at the corner and doubles back along
+    the border, into which earcut bridges the holes wrongly. Neither the shared holes
+    elsewhere in the relation nor phase 2's snapping are involved.
+- **Ruled out**: holes sharing edges (merged, same result); simplification (none at
+  tier 3); snapping (the only contacts are the clip's border edges, and the piece was
+  not flagged). Not checked: whether the piece's signed area equals the polygon's within
+  the cell.
+- **No fix to shatter**: Clip does what its interface says. Its claim that
+  "triangulating them works" is what fails here.
+  - A fix would make the pieces valid instead: an exact clip (Greiner–Hormann or
+    Weiler–Atherton) or cancelling the border bridges after Sutherland–Hodgman.
+  - Alternatively, it would check the piece's coverage and fall back per piece.
+  - Either is a change of its own. The old cells avoid this wood by chance.
+
+### Tests
+
+- `test/render/test_topology.ml` (QCheck):
+  - **Fixed merge cases**: one hole; holes apart; touching at a corner; sharing an
+    edge; a chain of three; an L; a pinch; eight around an island (refused); a hole on
+    the outer ring; holes across the polygon (refused); same-direction overlap
+    (refused); holes wound the other way; two squares into a rectangle.
+  - **Random unions of grid cells**: 1,919 merged, 442 refused, 639 unchanged. The area
+    is exact, the outer ring is counter-clockwise and the holes clockwise, no edge is
+    left shared, and rings meet only at common vertices, without crossing.
+  - **Repair**: noisy, nearly touching, spiral, comb and ring-of-holes polygons, 3,343
+    valid sources. 529 were invalid after Douglas–Peucker, and all 529 were repaired,
+    with 20,611 vertices added.
+    - The result is valid by brute force.
+    - The vertices are a subsequence of the source's, with those Douglas–Peucker kept
+      and each ring's first vertex.
+    - Every dropped vertex is within the tolerance.
+    - A spiral of 5 turns and a comb of 30 teeth at a tolerance of their size also pass.
+  - **`valid` against brute force** on the same generators, sources and their
+    Douglas–Peucker results: 3,674 polygons, 492 invalid. On 100 holes of 36 vertices
+    (located through bands): one hole moved inside another, across it, outside the
+    outer ring.
+  - **Through `Tiers.transform` at tiers 1 and 2**: 1,066 polygons, 223 repaired, none
+    stuck.
+- `dune build` and `dune test` (dev profile) pass, including `test_chunks` on Monaco and
+  Liechtenstein and its byte-identical rebuilds. `web/test/smoke.sh` passes.
+
+### Not verified
+
+- Île-de-France and France were not built. The time is extrapolated.
+- No GPU and no phone was tested: SwiftShader only.
+- The repair's quick check (`rings_meet`, `ring_self_intersects`) has a work budget,
+  and a polygon over it goes to the exact finder. Their cost was measured on one
+  synthetic polygon of up to 930,000 vertices and 32,000 holes, not on France's
+  forests.
+- Polygons invalid in OSM in other ways (a ring touching itself, rings touching at a
+  point) are simplified as before and can still come out crossing: 3 and 7 on
+  Luxembourg at tiers 1 and 2.

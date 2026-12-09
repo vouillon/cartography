@@ -103,3 +103,10 @@
  (name test_tri_measure)
  (modules test_tri_measure)
  (libraries tri_measure spatial_geom geom_gen qcheck-core qcheck-core.runner))
+
+; Fill polygons kept valid (Topology): rings sharing edges merged, simplified polygons
+; repaired (properties against a brute-force validity test), Tiers.transform.
+(test
+ (name test_topology)
+ (modules test_topology)
+ (libraries osm_render spatial_geom qcheck-core qcheck-core.runner))

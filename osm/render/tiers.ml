@@ -389,8 +389,234 @@ let simplify_part ~tolerance ~snap ~ring px py =
   else if n < 2 then None
   else Some (xs, ys)
 
-let simplify ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : shape option =
+(* ---- Fill polygons kept valid ({!Topology}) ---- *)
+
+(* Counts per class, summed over domains. *)
+type topo_stats = {
+  merged : int array;  (* polygons whose rings sharing edges were merged *)
+  merged_rings : int array;  (* rings fewer after merging *)
+  merged_outer : int array;  (* of the polygons merged, those with a hole merged into the outer ring *)
+  merge_refused : int array;  (* rings sharing edges, left as they are (Topology.Refused) *)
+  simplified : int array;  (* polygons simplified, outer ring kept *)
+  invalid_dp : int array;  (* of which invalid after Douglas–Peucker *)
+  source_invalid : int array;  (* of which with an invalid source: left as Douglas–Peucker made them *)
+  repaired : int array;  (* of which repaired *)
+  undecided : int array;  (* of which valid after all (the quick test gave up) *)
+  stuck : int array;  (* of which not repaired: Topology.Stuck, or repeated vertices in the source *)
+  added : int array;  (* vertices kept by the repairs *)
+  mutable merge_ns : int;
+  mutable check_ns : int;
+  mutable repair_ns : int;
+}
+
+let new_topo_stats () =
+  let z () = Array.make Style.count 0 in
+  {
+    merged = z ();
+    merged_rings = z ();
+    merged_outer = z ();
+    merge_refused = z ();
+    simplified = z ();
+    invalid_dp = z ();
+    source_invalid = z ();
+    repaired = z ();
+    undecided = z ();
+    stuck = z ();
+    added = z ();
+    merge_ns = 0;
+    check_ns = 0;
+    repair_ns = 0;
+  }
+
+let add_topo_stats ~into s =
+  let add a b = Array.iteri (fun i v -> a.(i) <- a.(i) + v) b in
+  add into.merged s.merged;
+  add into.merged_rings s.merged_rings;
+  add into.merged_outer s.merged_outer;
+  add into.merge_refused s.merge_refused;
+  add into.simplified s.simplified;
+  add into.invalid_dp s.invalid_dp;
+  add into.source_invalid s.source_invalid;
+  add into.repaired s.repaired;
+  add into.undecided s.undecided;
+  add into.stuck s.stuck;
+  add into.added s.added;
+  into.merge_ns <- into.merge_ns + s.merge_ns;
+  into.check_ns <- into.check_ns + s.check_ns;
+  into.repair_ns <- into.repair_ns + s.repair_ns
+
+let clock_ns () = int_of_float (Unix.gettimeofday () *. 1e9)
+
+(* The polygons of a fill with their rings sharing edges merged ({!Topology.merge_shared_edges});
+   [None] when none changes. *)
+let merge_shared ?topo ~cls ((closed, xs, ys, parts, polygons) : shape) : shape option =
+  let t0 = clock_ns () in
+  let np = Array.length polygons - 1 in
+  let result = Array.make (max 0 np) None and changed = ref false in
+  for p = 0 to np - 1 do
+    let r0 = polygons.(p) and r1 = polygons.(p + 1) in
+    if r1 - r0 >= 2 then begin
+      let rings =
+        Array.init (r1 - r0) (fun k ->
+            let a = parts.(r0 + k) and e = parts.(r0 + k + 1) in
+            (Array.sub xs a (e - a), Array.sub ys a (e - a)))
+      in
+      match Topology.merge_shared_edges rings with
+      | Topology.Unchanged -> ()
+      | Refused -> Option.iter (fun t -> t.merge_refused.(cls) <- t.merge_refused.(cls) + 1) topo
+      | Merged m ->
+          changed := true;
+          result.(p) <- Some m;
+          Option.iter
+            (fun t ->
+              t.merged.(cls) <- t.merged.(cls) + 1;
+              t.merged_rings.(cls) <- t.merged_rings.(cls) + (r1 - r0 - Array.length m);
+              (* The outer ring changed: a hole merged into it. *)
+              let ox, oy = m.(0) and a = parts.(r0) and e = parts.(r0 + 1) in
+              if ox <> Array.sub xs a (e - a) || oy <> Array.sub ys a (e - a) then
+                t.merged_outer.(cls) <- t.merged_outer.(cls) + 1)
+            topo
+    end
+  done;
+  let r =
+    if not !changed then None
+    else begin
+      let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
+      let opolys = Grow_int.create () in
+      Grow_int.add oparts 0;
+      Grow_int.add opolys 0;
+      let ring (rx, ry) =
+        Array.iteri
+          (fun i x ->
+            Grow_int.add ox x;
+            Grow_int.add oy ry.(i))
+          rx;
+        Grow_int.add oparts (Grow_int.length ox)
+      in
+      for p = 0 to np - 1 do
+        (match result.(p) with
+        | Some m -> Array.iter ring m
+        | None ->
+            for k = polygons.(p) to polygons.(p + 1) - 1 do
+              ring (Array.sub xs parts.(k) (parts.(k + 1) - parts.(k)), Array.sub ys parts.(k) (parts.(k + 1) - parts.(k)))
+            done);
+        Grow_int.add opolys (Grow_int.length oparts - 1)
+      done;
+      Some (closed, Grow_int.to_array ox, Grow_int.to_array oy, Grow_int.to_array oparts, Grow_int.to_array opolys)
+    end
+  in
+  Option.iter (fun t -> t.merge_ns <- t.merge_ns + (clock_ns () - t0)) topo;
+  r
+
+(* The rings of polygon [r0, r1) of a fill simplified (Douglas–Peucker, each ring on its
+   own, holes too small dropped), in longitude and latitude, with the repair to apply
+   when the feature passes the size test (on the plain result, as before): when the
+   simplified polygon is invalid ({!Topology.valid}, on the coordinates emitted) while its
+   source is valid, the rings repaired ({!Topology.repair}; [None]: nothing to change).
+   [xs], [py]: the shape's longitudes and projected latitudes. [None]: the outer ring
+   dropped. *)
+let simplify_polygon (t : topo_stats) ~cls ~tolerance xs py parts r0 r1 =
+  let nr = r1 - r0 in
+  let kept =
+    Array.init nr (fun k ->
+        let a = parts.(r0 + k) and e = parts.(r0 + k + 1) in
+        if e - a < 3 then [||]
+        else
+          let rx = Array.sub xs a (e - a) and ry = Array.sub py a (e - a) in
+          let idx = Simplify.ring ~small:Drop ~tolerance (Geom.Coords.of_arrays rx ry) in
+          (* As simplify_part: a ring left with no area dropped. *)
+          let n = Array.length idx in
+          if n < 3 || ring_area (Array.map (fun i -> rx.(i)) idx) (Array.map (fun i -> ry.(i)) idx) 0 n = 0. then [||]
+          else idx)
+  in
+  if kept.(0) = [||] then None
+  else begin
+    t.simplified.(cls) <- t.simplified.(cls) + 1;
+    let live = List.filter (fun k -> kept.(k) <> [||]) (List.init nr Fun.id) in
+    let emit kept_of =
+      Array.of_list
+        (List.map
+           (fun k ->
+             let a = parts.(r0 + k) in
+             let idx = kept_of k in
+             (Array.map (fun i -> xs.(a + i)) idx, Array.map (fun i -> unproj_y py.(a + i)) idx))
+           live)
+    in
+    let plain = emit (fun k -> kept.(k)) in
+    let fix () =
+    let t0 = clock_ns () in
+    let ok = Topology.valid plain in
+    t.check_ns <- t.check_ns + (clock_ns () - t0);
+    if ok then None
+    else begin
+      let t0 = clock_ns () in
+      t.invalid_dp.(cls) <- t.invalid_dp.(cls) + 1;
+      (* The live rings whole, one after the other. *)
+      let live = Array.of_list live in
+      let starts = Array.make (Array.length live + 1) 0 in
+      Array.iteri (fun j k -> starts.(j + 1) <- starts.(j) + (parts.(r0 + k + 1) - parts.(r0 + k))) live;
+      let n = starts.(Array.length live) in
+      let px = Array.make n 0 and qy = Array.make n 0 in
+      Array.iteri
+        (fun j k ->
+          let a = parts.(r0 + k) in
+          Array.blit xs a px starts.(j) (starts.(j + 1) - starts.(j));
+          Array.blit py a qy starts.(j) (starts.(j + 1) - starts.(j)))
+        live;
+      let oy = Array.map unproj_y qy in
+      let repeated = ref false in
+      Array.iteri
+        (fun j _ ->
+          let a = starts.(j) and e = starts.(j + 1) in
+          for v = a to e - 1 do
+            let w = if v + 1 = e then a else v + 1 in
+            if px.(v) = px.(w) && oy.(v) = oy.(w) then repeated := true
+          done)
+        live;
+      let result =
+        if !repeated then begin
+          t.stuck.(cls) <- t.stuck.(cls) + 1;
+          None
+        end
+        else begin
+          let keep = Array.make n false in
+          Array.iteri (fun j k -> Array.iter (fun i -> keep.(starts.(j) + i) <- true) kept.(k)) live;
+          let poly = { Topology.rings = starts; px; py = qy; ox = px; oy } in
+          match Topology.repair poly ~tolerance keep with
+          | Valid ->
+              t.undecided.(cls) <- t.undecided.(cls) + 1;
+              None
+          | Source_invalid ->
+              t.source_invalid.(cls) <- t.source_invalid.(cls) + 1;
+              None
+          | Stuck ->
+              t.stuck.(cls) <- t.stuck.(cls) + 1;
+              None
+          | Repaired added ->
+              t.repaired.(cls) <- t.repaired.(cls) + 1;
+              t.added.(cls) <- t.added.(cls) + added;
+              Option.some @@ Array.mapi
+                (fun j _ ->
+                  let a = starts.(j) and e = starts.(j + 1) in
+                  let l = ref [] in
+                  for v = e - 1 downto a do
+                    if keep.(v) then l := v :: !l
+                  done;
+                  let idx = Array.of_list !l in
+                  (Array.map (fun v -> px.(v)) idx, Array.map (fun v -> oy.(v)) idx))
+                live
+        end
+      in
+      t.repair_ns <- t.repair_ns + (clock_ns () - t0);
+      result
+    end
+    in
+    Some (plain, fix)
+  end
+
+let simplify_fixes ?topo ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : (shape * (int * (unit -> Topology.ring array option)) list) option =
   let py = Array.map proj_y ys in
+  let fixes = ref [] in
   let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
   let opolys = Grow_int.create () in
   Grow_int.add oparts 0;
@@ -406,18 +632,36 @@ let simplify ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : shap
       px;
     Grow_int.add oparts (Grow_int.length ox)
   in
+  (* A ring already in longitude and latitude. *)
+  let append_lat (px, lat) =
+    Array.iteri
+      (fun i x ->
+        Grow_int.add ox x;
+        Grow_int.add oy lat.(i))
+      px;
+    Grow_int.add oparts (Grow_int.length ox)
+  in
   if closed then
     for p = 0 to Array.length polygons - 2 do
       let r0 = polygons.(p) and r1 = polygons.(p + 1) in
       if r1 > r0 then
-        match part parts.(r0) parts.(r0 + 1) ~ring:true with
-        | None -> ()
-        | Some outer ->
-            append outer;
-            for k = r0 + 1 to r1 - 1 do
-              Option.iter append (part parts.(k) parts.(k + 1) ~ring:true)
-            done;
-            Grow_int.add opolys (Grow_int.length oparts - 1)
+        match topo with
+        | Some (t, cls) when not snap -> (
+            match simplify_polygon t ~cls ~tolerance xs py parts r0 r1 with
+            | None -> ()
+            | Some (rings, fix) ->
+                fixes := (Grow_int.length opolys - 1, fix) :: !fixes;
+                Array.iter append_lat rings;
+                Grow_int.add opolys (Grow_int.length oparts - 1))
+        | _ -> (
+            match part parts.(r0) parts.(r0 + 1) ~ring:true with
+            | None -> ()
+            | Some outer ->
+                append outer;
+                for k = r0 + 1 to r1 - 1 do
+                  Option.iter append (part parts.(k) parts.(k + 1) ~ring:true)
+                done;
+                Grow_int.add opolys (Grow_int.length oparts - 1))
     done
   else
     for k = 0 to Array.length parts - 2 do
@@ -426,11 +670,50 @@ let simplify ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : shap
   if Grow_int.length oparts = 1 then None
   else
     Some
-      ( closed,
-        Grow_int.to_array ox,
-        Grow_int.to_array oy,
-        Grow_int.to_array oparts,
-        if closed then Grow_int.to_array opolys else [| 0 |] )
+      ( ( closed,
+          Grow_int.to_array ox,
+          Grow_int.to_array oy,
+          Grow_int.to_array oparts,
+          if closed then Grow_int.to_array opolys else [| 0 |] ),
+        List.rev !fixes )
+
+(* The repairs of [simplify_fixes] applied: the polygons they change replaced. *)
+let apply_fixes ((closed, xs, ys, parts, polygons) as shape : shape) fixes : shape =
+  let np = Array.length polygons - 1 in
+  let fixed = Array.make (max 0 np) None and any = ref false in
+  List.iter
+    (fun (p, fix) ->
+      match fix () with
+      | Some rings ->
+          fixed.(p) <- Some rings;
+          any := true
+      | None -> ())
+    fixes;
+  if not !any then shape
+  else begin
+    let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
+    let opolys = Grow_int.create () in
+    Grow_int.add oparts 0;
+    Grow_int.add opolys 0;
+    let ring (rx, ry) =
+      Array.iteri
+        (fun i x ->
+          Grow_int.add ox x;
+          Grow_int.add oy ry.(i))
+        rx;
+      Grow_int.add oparts (Grow_int.length ox)
+    in
+    for p = 0 to np - 1 do
+      (match fixed.(p) with
+      | Some rings -> Array.iter ring rings
+      | None ->
+          for k = polygons.(p) to polygons.(p + 1) - 1 do
+            ring (Array.sub xs parts.(k) (parts.(k + 1) - parts.(k)), Array.sub ys parts.(k) (parts.(k + 1) - parts.(k)))
+          done);
+      Grow_int.add opolys (Grow_int.length oparts - 1)
+    done;
+    (closed, Grow_int.to_array ox, Grow_int.to_array oy, Grow_int.to_array oparts, Grow_int.to_array opolys)
+  end
 
 (* Area of a multipolygon in projected units squared: outer rings minus holes. *)
 let area ((_, xs, ys, parts, polygons) : shape) =
@@ -739,64 +1022,8 @@ let self_intersects xs ys =
   else Spatial_geom.Predicates.ring_self_intersects_arrays (Array.init n (fun i -> xs.(k.(i)))) (Array.init n (fun i -> ys.(k.(i)))) n
 
 (* Two different rings of a polygon meeting (touching or crossing), [None]: undecided
-   within the work budget (pairs of edges examined, [64 n + 1024]). A sweep over the edges
-   sorted by their smallest [x], each compared with the earlier ones whose [x] range
-   reaches it; edges of the same ring are not compared ({!self_intersects} does). *)
-let rings_meet (rings : (int array * int array) array) =
-  let n = Array.fold_left (fun n (xs, _) -> n + Array.length xs) 0 rings in
-  let er = Array.make n 0 and ea = Array.make n 0 and eb = Array.make n 0 in
-  let ex = Array.make (2 * n) 0 and ey = Array.make (2 * n) 0 in
-  let x0 = Array.make n 0 and x1 = Array.make n 0 and y0 = Array.make n 0 and y1 = Array.make n 0 in
-  let e = ref 0 in
-  Array.iteri
-    (fun r (xs, ys) ->
-      let m = Array.length xs in
-      for i = 0 to m - 1 do
-        let j = if i = m - 1 then 0 else i + 1 in
-        let k = !e in
-        er.(k) <- r;
-        ea.(k) <- 2 * k;
-        eb.(k) <- (2 * k) + 1;
-        ex.(2 * k) <- xs.(i);
-        ey.(2 * k) <- ys.(i);
-        ex.((2 * k) + 1) <- xs.(j);
-        ey.((2 * k) + 1) <- ys.(j);
-        x0.(k) <- min xs.(i) xs.(j);
-        x1.(k) <- max xs.(i) xs.(j);
-        y0.(k) <- min ys.(i) ys.(j);
-        y1.(k) <- max ys.(i) ys.(j);
-        incr e
-      done)
-    rings;
-  let order = Array.init n Fun.id in
-  Array.sort (fun a b -> Int.compare x0.(a) x0.(b)) order;
-  let active = Array.make n 0 and m = ref 0 and budget = ref ((64 * n) + 1024) in
-  let exception Found of bool option in
-  try
-    Array.iter
-      (fun k ->
-        let w = ref 0 in
-        for i = 0 to !m - 1 do
-          let f = active.(i) in
-          if x1.(f) >= x0.(k) then begin
-            active.(!w) <- f;
-            incr w;
-            if er.(f) <> er.(k) && y1.(f) >= y0.(k) && y0.(f) <= y1.(k) then begin
-              decr budget;
-              if !budget < 0 then raise (Found None);
-              if
-                Spatial_geom.Predicates.segments_intersect ex.(ea.(f)) ey.(ea.(f)) ex.(eb.(f)) ey.(eb.(f)) ex.(ea.(k))
-                  ey.(ea.(k)) ex.(eb.(k)) ey.(eb.(k))
-              then raise (Found (Some true))
-            end
-          end
-        done;
-        m := !w;
-        active.(!m) <- k;
-        incr m)
-      order;
-    Some false
-  with Found r -> r
+   within the work budget ({!Topology.rings_meet}). *)
+let rings_meet = Topology.rings_meet
 
 (* A shape on the grid, with what the fallback needs: [src_x], [src_y], the positions
    before snapping (1e-7 degree) of the vertices kept, one to one with the shape's; and
@@ -1130,11 +1357,21 @@ let piece_sources g (sn : snapped) ~wp ~(rect : Clip.rect) ((_, xs, ys, parts, p
    decided per polygon before shattering ({!snap_full}) and applied per row after it: to
    the whole shape, or to each piece of a flagged polygon, whose vertices are matched to
    the source's ({!piece_sources}). *)
-let transform_full ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
+let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape) =
   let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
-  let simplified =
-    if tier.tolerance_px > 0. then simplify ~tolerance:(tolerance_m tier /. unit_m) ~snap:tier.snap shape
-    else Some shape
+  (* A fill's polygons: rings sharing edges merged, simplified keeping them valid. *)
+  let shape, topo =
+    if closed && fill then
+      let t = match topo with Some t -> t | None -> new_topo_stats () in
+      ((match merge_shared ~topo:t ~cls shape with Some m -> m | None -> shape), Some (t, cls))
+    else (shape, None)
+  in
+  let simplified, fixes =
+    if tier.tolerance_px > 0. then
+      match simplify_fixes ?topo ~tolerance:(tolerance_m tier /. unit_m) ~snap:tier.snap shape with
+      | Some (s, f) -> (Some s, f)
+      | None -> (None, [])
+    else (Some shape, [])
   in
   let px = pixel_m tier.detail_zoom in
   let too_small ((_, xs, ys, _, _) as shape) =
@@ -1192,6 +1429,8 @@ let transform_full ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
   | None -> ([], false)
   | Some shape when too_small shape -> ([], false)
   | Some shape -> (
+      (* Repaired once it passed the size test. *)
+      let shape = apply_fixes shape fixes in
       match snapped shape with
       | None -> ([], false)
       | Some sn -> (
@@ -1234,8 +1473,8 @@ let transform_full ?grid tier ~cls ((closed, _, _, _, _) as shape : shape) =
                     pieces,
                   true )))
 
-let transform ?grid tier ~cls shape =
-  let l, cut = transform_full ?grid tier ~cls shape in
+let transform ?grid ?topo tier ~cls shape =
+  let l, cut = transform_full ?grid ?topo tier ~cls shape in
   (List.map fst l, cut)
 
 (* ---- Building a tier table ---- *)
@@ -1249,6 +1488,7 @@ type stats = {
   vertices_out : int;
   class_vertices : int array;
   snap : snap_stats;
+  topo : topo_stats;
 }
 
 let ints = Type.(list int)
@@ -1265,6 +1505,7 @@ type local_stats = {
   mutable l_vertices_out : int;
   l_class_vertices : int array;
   l_snap : snap_stats;
+  l_topo : topo_stats;
 }
 
 let new_local_stats () =
@@ -1277,6 +1518,7 @@ let new_local_stats () =
     l_vertices_out = 0;
     l_class_vertices = Array.make Style.count 0;
     l_snap = new_snap_stats ();
+    l_topo = new_topo_stats ();
   }
 
 let build_counter = Atomic.make 0
@@ -1309,9 +1551,11 @@ let finalize_stats (c : stats_collector) : stats =
   let vertices_in = ref 0 and vertices_out = ref 0 in
   let class_vertices = Array.make Style.count 0 in
   let snap = new_snap_stats () in
+  let topo = new_topo_stats () in
   List.iter
     (fun s ->
       add_snap_stats ~into:snap s.l_snap;
+      add_topo_stats ~into:topo s.l_topo;
       input := !input + s.l_input;
       dropped := !dropped + s.l_dropped;
       shattered := !shattered + s.l_shattered;
@@ -1331,6 +1575,7 @@ let finalize_stats (c : stats_collector) : stats =
     vertices_out = !vertices_out;
     class_vertices;
     snap;
+    topo;
   }
 
 module Piece = struct
@@ -1437,7 +1682,7 @@ let transformed ?grid stats tier q =
                      Slice.get_int_array parts_c row,
                      Slice.get_int_array polygons_c row )
                  in
-                 let pieces, cut = transform_full ~grid:(g, st.l_snap) tier ~cls shape in
+                 let pieces, cut = transform_full ~grid:(g, st.l_snap) ~topo:st.l_topo tier ~cls shape in
                  if pieces = [] then st.l_dropped <- st.l_dropped + 1
                  else begin
                    if cut then st.l_shattered <- st.l_shattered + 1;
@@ -1486,18 +1731,38 @@ let transformed ?grid stats tier q =
              let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
              if (fill && stroke) || (floor_div x0 cell = floor_div x1 cell && floor_div y0 cell = floor_div y1 cell)
              then begin
+               (* A fill with a polygon of two rings or more: its rings sharing edges
+                  merged (merge_shared), the rest copied. *)
+               let merged =
+                 if closed && fill && Slice.list_length parts_c row - 1 > Slice.list_length polygons_c row - 1 then
+                   merge_shared ~topo:st.l_topo ~cls
+                     ( closed,
+                       Slice.get_int_array lons_c row,
+                       Slice.get_int_array lats_c row,
+                       Slice.get_int_array parts_c row,
+                       Slice.get_int_array polygons_c row )
+                 else None
+               in
+               let nv_out = match merged with Some (_, xs, _, _, _) -> Array.length xs | None -> nv_in in
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + nv_in;
                st.l_rows <- st.l_rows + 1;
-               st.l_vertices_out <- st.l_vertices_out + nv_in;
-               st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv_in;
+               st.l_vertices_out <- st.l_vertices_out + nv_out;
+               st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv_out;
                Rows.add out (fun o ->
                    Record.set o Piece.cut false;
                    Record.set o Piece.closed closed;
-                   Record.copy_from o Piece.lons lons_c row;
-                   Record.copy_from o Piece.lats lats_c row;
-                   Record.copy_from o Piece.parts parts_c row;
-                   Record.copy_from o Piece.polygons polygons_c row;
+                   (match merged with
+                   | None ->
+                       Record.copy_from o Piece.lons lons_c row;
+                       Record.copy_from o Piece.lats lats_c row;
+                       Record.copy_from o Piece.parts parts_c row;
+                       Record.copy_from o Piece.polygons polygons_c row
+                   | Some (_, xs, ys, parts, polygons) ->
+                       Record.set_int_array o Piece.lons xs;
+                       Record.set_int_array o Piece.lats ys;
+                       Record.set_int_array o Piece.parts parts;
+                       Record.set_int_array o Piece.polygons polygons);
                    Record.set o Piece.min_lon x0;
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;
@@ -1514,7 +1779,7 @@ let transformed ?grid stats tier q =
                    Slice.get_int_array parts_c row,
                    Slice.get_int_array polygons_c row )
                in
-               let pieces, cut = transform tier ~cls shape in
+               let pieces, cut = transform ~topo:st.l_topo tier ~cls shape in
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + nv_in;
                if pieces = [] then st.l_dropped <- st.l_dropped + 1
@@ -1559,7 +1824,7 @@ let transformed ?grid stats tier q =
                    Slice.get_int_array parts_c row,
                    Slice.get_int_array polygons_c row )
                in
-               let pieces, cut = transform tier ~cls shape in
+               let pieces, cut = transform ~topo:st.l_topo tier ~cls shape in
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + Array.length xs;
                if pieces = [] then st.l_dropped <- st.l_dropped + 1

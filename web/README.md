@@ -196,7 +196,11 @@ about 5%.
 `min_zoom` is below its upper zoom; the last one holds everything, unchanged. Coarser
 tiers are simplified (Douglas-Peucker, 0.5 pixel at the tier's upper zoom, on projected
 coordinates), drop filled areas under 8 square pixels (not sea pieces) and lines under 1
-pixel. Features larger than 1024 pixels (at the upper zoom; at zoom 16 for the last
+pixel. Fill polygons valid in OSM stay valid (`osm/render/topology.mli`, since December
+9): holes sharing a stretch of edge, which OSM allows, are first merged into one hole
+(in every tier), and a polygon that Douglas–Peucker leaves invalid gets the dropped
+vertices farthest from the offending segments back until it is valid (Saalfeld's
+approach; every dropped vertex still within the tolerance). Features larger than 1024 pixels (at the upper zoom; at zoom 16 for the last
 tier: 2.4 km) are cut on a grid (`Spatial_geom.Clip`); outline-only areas (boundaries)
 are cut as lines. Each tier is sorted by Hilbert key and cut into chunks of about
 128 kB (a chunk is a contiguous run of features: a leaf of the tier's packed R-tree,
@@ -888,6 +892,16 @@ to the cut-point rounding (outlines cut as lines), every row of every tier table
 exactly one chunk, chunk boxes containing their points, manifest hashes equal to the
 chunks' BLAKE2b-128, triangle area equal to ring area, tree search equal to brute force,
 and a rebuild with 2 domains and a 16 MB budget byte-identical.
+
+`test/render/test_topology` (native, QCheck): merging of holes that share edges (fixed
+cases, and random unions of grid cells: area exact, the outer ring counter-clockwise and
+the holes clockwise, no edge left shared, rings meeting only at common vertices without
+crossing) and the repair of simplified polygons (noisy, nearly touching, spiral, comb
+and ring-of-holes polygons, and through `Tiers.transform` at tiers 1 and 2): valid
+(checked by brute force) whenever the source is, a subsequence of the source's vertices
+that keeps those Douglas–Peucker kept and each ring's first vertex, every dropped vertex
+within the tolerance of its segment; and the validity test itself against brute force
+(the same polygons, and 100 holes of which one is moved into, across or out of place).
 
 `web/test/chunks.sh` (driver `chunks.mjs`, GPU when available): Monaco, the chunked
 renderer (tier 3, `layering=0`) against M6a at the three reference views, whole

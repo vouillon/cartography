@@ -136,6 +136,18 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
             in
             if cs = [] then string_of_int total else Printf.sprintf "%d (%s)" total (String.concat ", " cs)
           in
+          begin
+            let t = s.tier.topo in
+            let total a = Array.fold_left ( + ) 0 a in
+            Printf.printf "      topology: polygons with rings sharing edges merged %s (%d rings fewer; into the outer ring %s), left as they are %s; %.2f s\n"
+              (by_class t.merged) (total t.merged_rings) (by_class t.merged_outer) (by_class t.merge_refused)
+              (float t.merge_ns *. 1e-9);
+            if total t.simplified > 0 then
+              Printf.printf
+                "      topology: %d polygons simplified, invalid after Douglas-Peucker %s: repaired %s (%d vertices kept back), source invalid (as before) %s, valid after all %s, not repaired %s; %.2f s checking, %.2f s repairing (summed over domains)\n"
+                (total t.simplified) (by_class t.invalid_dp) (by_class t.repaired) (total t.added) (by_class t.source_invalid)
+                (by_class t.undecided) (by_class t.stuck) (float t.check_ns *. 1e-9) (float t.repair_ns *. 1e-9)
+          end;
           if format_v3 then begin
             let g = s.tier.snap in
             let total a = Array.fold_left ( + ) 0 a in
