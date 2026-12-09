@@ -4497,3 +4497,242 @@ which the classification takes into account, `cutcheck.py`).
   a phone.
 - The Iceland piece of rock relation 16304887 was not classified with
   `test_tri_corpus`.
+
+### Cell side
+
+(December 9, later. v3 cells of 1536 and 2048 pixels at the detail zoom, against the cells
+above: the "Not tried" larger side. **Not adopted: the side stays 1024 pixels; the sources are
+as at 111d69e.** A patch giving v3 cells of 1536 pixels is kept in
+`osm-ng-scratch/v3/side/v3-cell-1536px.patch`. Builds, tests and analysis scripts capped at 1 or 2 GB
+(the Python that edited the sources and one arithmetic line were not); Île-de-France and France not
+built.)
+
+- **How it was measured.** A measuring binary (`osm-ng-scratch/v3/side/bin/osmq-measure`, patch
+  `side/measure/measure.patch`) read the v3 side in pixels from `OSM_NG_V3_CELL_PX` in
+  `Tiers.grid_cell` (unset: `grid_px`, 1024) and listed the inexact fill rows (`DUMP_INEXACT`, a probe
+  in `Chunk_build.check_fill`). With the variable unset, its v3 maps of Luxembourg and Iceland are
+  `cmp`-equal to the 1024-pixel maps above (`north/maps/fp-v3`), and so are its lists of inexact rows.
+  With the equal-area side of Iceland's frame (`1024 · sqrt units_per_metre` = 1575.199… px), its
+  Iceland map is `cmp`-equal to `north/maps/ea-v3`. The scripts are those of the sections above:
+  `table3.py` (from `table2.py`) and `views3.py` (from `views2.py`), on the same views. `views3.py` adds
+  the 95th percentile and the maximum of the per-view bytes, and draws the data-weighted centres from
+  the first three builds' chunks only (`POOL=3`: old cells, equal area, 1024). It reproduces
+  `views2.py`'s numbers for those three builds exactly.
+- **What else depends on the side in v3**: only the cuts. Chunks are Hilbert runs cut at
+  `target_bytes` or `Map_chunk.max_u16_points`, the tree is packed over the chunk boxes, and keep-whole
+  tests a feature against `max_u16_points`; none of these reads the side. They change only through the
+  rows they get: fewer, larger pieces. The manifest's per-tier `grid_m`, and `render-chunks`' "grid km"
+  column, carry the side, so the `.map` changes with it. In the tests, `test_grid` expects the side
+  (`round (grid_m / q)`, 1024 px) and sets `grid_px` to choose its cells; `test_topology` sets
+  `grid_px = 1e9` to keep a feature whole on the grid. `test_chunks` reads the side from
+  `Tiers.grid_cell`. `grid_px` also sets v2's cells (in 1e-7 degree) and, in v2, the single-cell
+  passthrough of the last tier, so the patch adds a field of its own (`cell_px`, below).
+
+**Sizes** (old cells → equal area → 1024 → **1536** → **2048**; old cells, equal area and 1024 as in
+the tables above):
+
+| Luxembourg, 1536 / 2048 | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| geometry prefixes MB | 0.754 / 0.754 | 5.850 / 5.831 | 17.331 / 17.214 |
+| rows | 30,483 / 30,437 | 202,391 / 200,790 | 534,024 / 525,065 |
+| features shattered | 278 / 234 | 7,107 / 5,606 | 29,839 / 22,928 |
+| pieces (per shattered feature) | 555 / 465 (2.00 / 1.99) | 14,608 / 11,506 (2.06 / 2.05) | 64,738 / 48,868 (2.17 / 2.13) |
+| GPU points | 367,399 / 367,224 | 2,458,403 / 2,451,051 | 6,451,010 / 6,413,482 |
+| triangles | 291,318 / 291,264 | 1,585,154 / 1,582,761 | 3,420,555 / 3,408,357 |
+| chunks | 28 / 28 | 184 / 184 | 483 / 480 |
+| chunk kB, min / median / max | 27.6/30.5/31.5 · 26.4/30.4/31.6 | 27.1/35.1/36.8 · 4.1/35.1/36.6 | 29.1/39.4/44.9 · 0.5/39.5/44.7 |
+
+| Iceland, 1536 / 2048 | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: | --: |
+| geometry prefixes MB | 0.324 / 0.325 | 6.049 / 6.037 | 23.865 / 23.566 | 49.682 / 47.396 |
+| geometry MB (prefix and tail) | 0.359 / 0.359 | 6.316 / 6.300 | 24.774 / 24.438 | 51.719 / 49.233 |
+| rows | 21,074 / 21,105 | 91,330 / 90,334 | 330,714 / 312,113 | 844,334 / 720,039 |
+| features shattered | 250 / 359 | 4,660 / 3,835 | 38,764 / 31,302 | 88,365 / 76,037 |
+| pieces (per shattered feature) | 504 / 644 (2.02 / 1.79) | 9,799 / 7,978 (2.10 / 2.08) | 106,087 / 80,024 (2.74 / 2.56) | 478,381 / 341,758 (5.41 / 4.49) |
+| GPU points | 100,989 / 101,202 | 2,830,234 / 2,825,788 | 9,689,412 / 9,605,222 | 15,886,648 / 15,351,862 |
+| triangles | 44,244 / 44,348 | 2,466,844 / 2,464,885 | 6,715,178 / 6,682,051 | 9,591,202 / 9,370,969 |
+| chunks | 10 / 10 | 197 / 199 | 662 / 657 | 1,122 / 1,070 |
+| chunk kB, min / median / max | 21.2/36.0/39.2 · 21.9/36.1/38.8 | 21.6/31.5/35.5 · 7.2/31.3/38.7 | 23.3/36.6/41.4 · 16.1/36.4/42.0 | 17.4/45.8/54.4 · 17.7/45.7/54.0 |
+
+- **Data files** (change against old cells; against 1024):
+
+  | Map | old cells | 1024 | 1536 | 2048 |
+  | :-- | --: | --: | --: | --: |
+  | Luxembourg | 29,893,832 | 30,087,240 (+0.65%) | 29,708,744 (−0.62%; −1.26%) | 29,527,432 (−1.23%; −1.86%) |
+  | Iceland | 95,690,467 | 102,352,739 (+6.96%) | 95,784,163 (+0.10%; −6.42%) | 92,944,867 (−2.87%; −9.19%) |
+
+  Iceland at sides in between, with the same binary: 1450 px 96,527,651, 1500 px 96,066,851, 1600 px
+  95,304,739. The data file shrinks smoothly with the side: tier 3 has 876,473, 856,886, 844,334
+  and 823,691 rows.
+- **The largest chunk** is set by the chunk target, not by the side. The largest tier-3 chunk is
+  44.6 / 44.6 / 44.3 / 44.9 / 44.7 kB in Luxembourg and 55.0 / 54.5 / 53.1 / 54.4 / 54.0 kB in Iceland
+  (old / equal area / 1024 / 1536 / 2048). The largest geometry prefix is 42.5 to 43.2 kB in Luxembourg
+  and 52.8 to 54.3 kB in Iceland.
+- **The chunk boxes grow with the side.** Luxembourg tier 3 (old / 1024 / 1536 / 2048): median box 30 /
+  29 / 32 / 35 km², 75th percentile 40 / 37 / 42 / 46 km². The sum of box areas over the extent (the
+  mean number of boxes over a point) is 2.14 / 2.14 / 2.26 / 2.44. At tier 2 the median is 117 / 105 /
+  124 / 132 km² and the sum 3.10 / 2.86 / 3.18 / 3.58. Larger pieces make larger rows, and a chunk's
+  box is the union of its rows' boxes (inferred from the boxes, not from the rows).
+
+**Bytes per view.** The method and the views are those of "Bytes per view" above, 2,000 views per
+tier, zoom and size, exact and loader. The ranges are over the 3 zooms × 2 sizes.
+
+| change against old cells | 1536, exact | 1536, loader | 2048, exact | 2048, loader |
+| :-- | --: | --: | --: | --: |
+| Luxembourg, uniform, tier 1 | −0.1 to +2.2% | −0.1 to +1.7% | −0.2 to +1.9% | −0.2 to +0.7% |
+| tier 2 | −0.3 to +1.6% | −0.6 to +1.9% | +2.2 to +11.1% | +1.7 to +11.1% |
+| tier 3 | +3.9 to +6.0% | +3.0 to +5.7% | +8.8 to +16.8% | +8.0 to +16.7% |
+| Luxembourg, data, tier 1 | −0.2 to +1.5% | −0.1 to +1.1% | −0.2 to +2.2% | −0.2 to +2.0% |
+| tier 2 | −0.6 to +1.4% | −0.1 to +1.0% | +2.5 to +10.4% | +1.7 to +9.5% |
+| tier 3 | +3.5 to +5.9% | +3.4 to +5.6% | +8.8 to +16.7% | +8.5 to +16.5% |
+| Iceland, uniform, tier 0 | −1.0 to +0.5% | −0.3 to +0.6% | +0.5 to +0.7% | +0.6 to +0.8% |
+| tier 1 | +0.2 to +4.4% | +0.0 to +4.3% | +1.2 to +8.2% | +0.8 to +8.6% |
+| tier 2 | +4.2 to +9.3% | +3.9 to +8.9% | +7.6 to +14.4% | +6.4 to +14.1% |
+| tier 3 | +16.1 to +18.8% | +16.1 to +18.8% | +18.6 to +24.0% | +18.5 to +23.6% |
+| Iceland, data, tier 0 | −1.6 to +0.5% | −1.7 to +0.6% | +0.6 to +1.6% | +0.6 to +1.0% |
+| tier 1 | −0.0 to +2.8% | +0.0 to +2.9% | +0.4 to +8.3% | +0.7 to +9.1% |
+| tier 2 | +1.5 to +4.3% | +0.9 to +4.3% | +4.9 to +10.4% | +4.1 to +10.4% |
+| tier 3 | +14.0 to +19.5% | +12.8 to +18.8% | +16.5 to +22.3% | +15.0 to +21.6% |
+
+- **Against 1024**, exact, uniform / data:
+  - Luxembourg tier 2: 1536 +2.4 to +7.1 / +2.9 to +7.9%; 2048 +4.9 to +17.1 / +4.9 to +17.3%.
+  - Luxembourg tier 3: 1536 +5.7 to +9.3 / +5.3 to +7.5%; 2048 +10.5 to +19.9 / +10.7 to +19.0%.
+  - Luxembourg tier 1: within ±2% for both sides.
+  - Iceland tier 2: 1536 +3.9 to +7.6 / +3.2 to +5.2%; 2048 +7.3 to +13.9 / +6.7 to +12.0%.
+  - Iceland tier 3: 1536 +21 to +28 / +19 to +30%; 2048 +24 to +33 / +22 to +32%.
+
+  The loader's changes are within about a point of these.
+- **Iceland's tier 3 is dominated by a few chunks: its numbers are noise at the ±10-point level,
+  and the comparison there is unresolved.**
+  - **The 1536 and 2048 builds each have one tier-3 chunk whose box is 851 × 861 km** (732,378 km²,
+    an area 78% of the frame extent's, 45 kB). The 1024 build's largest is 141,591 km², the old cells' 336,806
+    km². Most uniform views meet that chunk.
+  - **Its rows, at 2048** (from `osmq show` of the tier table): 2,407 rows, 2,367 of them pieces of the
+    sea. They are consecutive in Hilbert order and run along the northern edge of the sea's rectangle
+    (67.50° N), with a step of 2.86° of longitude between two consecutive rows. Two other chunks of
+    204,328 and 144,300 km² are sea runs along the southern edge (62.85° N), with steps of 4.65° and
+    1.42°.
+  - **Why these boxes form**: a chunk is cut by bytes only, so a run that crosses such a jump gets a
+    box spanning it. Where the cuts fall decides which build gets one: it is a matter of realisation,
+    not of the side. The 1536 build's box was not traced to its rows; it is the same box as at 2048,
+    inferred to be the same run.
+  - **Neighbouring sides on Iceland** (exact, uniform, against old cells): tier 3 is +16.9 to +20.6% at
+    1450 px, −5.2 to −2.7% at 1500, +16.1 to +18.8% at 1536 and +14.9 to +18.2% at 1600. Tier 2 is −17.6
+    to −8.3% at 1500 and between −1 and +9% at the others. The data file moves smoothly (above).
+  - **Without the chunks whose box exceeds 100 times the tier's median** (`BIG=100`: 2 to 4 chunks
+    per tier; the same views), against 1024, exact, uniform / data:
+    - tier 3: old cells +0.4 to +3.2 / +2.9 to +6.0%; 1450 +0.7 to +3.6 / +0.3 to +2.1%; 1500 −0.3 to
+      +2.2 / +0.9 to +3.8%; 1536 +0.4 to +3.1 / +0.2 to +2.3%; 1600 +0.2 to +3.4 / −0.2 to +2.7%; 2048
+      +3.3 to +7.4 / +2.6 to +4.9%;
+    - tier 2: 1536 +4.2 to +9.6 / +3.2 to +4.9%; 2048 +5.3 to +11.1 / +5.3 to +9.3%; old cells +2.8 to
+      +7.6 / +2.6 to +6.2%.
+
+  - **The result depends on the threshold.** With 20 times the median (`BIG=20`), the exclusion drops
+    15 chunks (654 kB) of 1024's tier 3 but 52 to 65 (2.3 to 2.9 MB) of the other builds'. Against 1024,
+    exact, uniform / data:
+    - tier 3: old cells −13.8 to −9.0 / −2.0 to +1.1%; 1536 −14.3 to −10.3 / −5.0 to −2.3%; 2048 −16.2
+      to −12.5 / −3.5 to −1.7%;
+    - tier 2: 1536 +2.7 to +6.9 / +2.3 to +3.8%; 2048 +3.4 to +7.4 / +4.7 to +7.6%.
+
+    Neither threshold is a clean control: what it drops differs between builds. At tier 3, Iceland's
+    1536 is +19 to +30% against 1024 as built, and between a few points lighter and a few points
+    heavier once large boxes are dropped. Tier 2 is heavier at 1536 than at 1024 by about 2 to 10
+    points whatever the threshold.
+  - **The same holds for the adopted 1024 cells.** Its tier-3 gain over old cells in Iceland (−3.5 to
+    −8%, "Bytes per view" above) is −0.4 to −3.1% uniform and −2.8 to −5.6% data at `BIG=100`, and
+    a loss at `BIG=20` (1024 heavier than old cells by 10 to 16% uniform, −1 to +2% data). Part of that gain was the old cells' giant boxes:
+    their two largest were 336,806 and 205,538 km², against 141,591 and 133,023 km² for 1024.
+  - **Luxembourg's largest boxes are as large in every build**, and 1536's are the smallest. The
+    largest tier-3 box is 3,510 / 3,741 / 2,882 / 3,821 km² (old / 1024 / 1536 / 2048), about 100 times
+    the median and a third of the 10,617 km² extent; the largest tier-2 box is 5,396 / 5,526 / 4,201 /
+    4,217 km². They do not explain 1536's heavier views at 50°. With the boxes over 20 times the median
+    excluded (1 to 4 chunks per tier), 1536 is still +3.0 to +6.4 / +4.1 to +5.9% at tier 3 and +1.0 to
+    +4.7 / +1.8 to +7.8% at tier 2 against 1024. The order 1024 < 1536 < 2048 holds in the means and in
+    the box quantiles (one realisation per side: taken as systematic for that reason, not measured
+    over several).
+- **The heaviest views.** Absolute bytes, exact, 800 × 600, data centres: mean, then 95th percentile /
+  maximum over the 2,000 views, kB (old / equal area / 1024 / 1536 / 2048). A maximum over 2,000 views
+  is a single view: noisy.
+
+  | | mean | p95 / max |
+  | :-- | --: | --: |
+  | Luxembourg tier 2, z12.5 | 675 / 647 / 648 / 679 / 710 | 935/1156 · 934/1129 · 901/1122 · 971/1320 · 1027/1289 |
+  | Luxembourg tier 3, z16 | 164 / 172 / 162 / 173 / 188 | 261/336 · 270/369 · 248/349 · 267/380 · 283/432 |
+  | Iceland tier 2, z12.5 | 201 / 206 / 197 / 206 / 215 | 389/812 · 395/709 · 381/757 · 411/780 · 406/721 |
+  | Iceland tier 3, z16 | 102 / 101 / 96 / 119 / 122 | 183/323 · 185/327 · 178/287 · 210/367 · 212/325 |
+
+  - Over all zooms and sizes against 1024, exact, uniform / data centres. Luxembourg tier 3 at 1536:
+    95th percentile +4.4 to +15.9 / +4.9 to +10.4%, maximum +0.3 to +15.9 / +1.6 to +17.5%. At 2048:
+    95th percentile +9.4 to +20.5 / +12.4 to +17.0%, maximum +1.5 to +36.5 / +7.6 to +23.5%.
+  - Luxembourg tier 2 at 1536: 95th percentile +3.0 to +18.4 / +1.8 to +13.0%, maximum +4.3 to +22.0
+    / +3.5 to +17.7%.
+  - The heaviest views get heavier with the side, by about as much as the means.
+
+**Coverage.** These are fill rows not covered exactly, from the probe's lists and the build logs.
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: | --: |
+| Luxembourg, old / 1024 / 1536 / 2048 | 0 / 0 / 0 / 0 | 41 / 40 / 40 / 40 | 23 / 23 / 23 / 23 | 10 / 10 / 10 / 10 |
+| Iceland | 0 / 0 / 0 / 0 | 77 / 78 / 78 / 76 | 4 / 3 / 3 / 3 | 4 / 2 / 2 / 2 |
+
+- **No new feature** is inexact at 1536 or 2048. The features are exactly those of 1024, so against
+  old cells the same four are gone. Rows change where a feature is cut differently, all rows with the
+  fallback's triangles, except Luxembourg's wood way 902668034 at tier 3. That wood is piece 1 at 1024
+  and 1536, and whole at 2048, with the same error (an area excess of 2,176, `cw2` 0).
+- **Errors.** The sum of `err` (twice the area error plus twice the clockwise area) is, Luxembourg
+  tiers 1 to 3: 2,955 / 1,016 / 3,678 at 1024, 2,955 / 1,232 / 3,678 at 1536 and 2,955 / 1,016 / 3,678 at
+  2048. At 1536, tier 2's wood relation 2289365 is whole with error 314 instead of a piece with 98.
+  Iceland: 24,280 / 184 / 5,192 at 1024, 25,178 / 184 / 5,192 at 1536 and 26,168 / 184 / 5,192 at 2048.
+  The area errors of the logs are as at 1024 (Luxembourg 1.50e-5, 0, 1.66e-9; Iceland 0).
+- **Iceland tier 1's fallback**: 886 clockwise triangles (twice their area 13,518) at 1536 and 873
+  (13,084) at 2048, against 855 (12,140) at 1024.
+- **Keep-whole counters**, pieces inexact / kept whole, tiers 0 to 3:
+  - Luxembourg 1536: 0/0, 1/0, 0/0, 3/0;
+  - Luxembourg 2048: 0/0, 0/0, 1/0, 2/1;
+  - Iceland 1536: 0/0, 16/3, 1/1, 3/2;
+  - Iceland 2048: 0/0, 6/0, 0/0, 1/0;
+  - too big to keep whole: 0 everywhere.
+
+**Time.** `render-chunks --format-v3`, user seconds, three rounds alternating 1024 / 1536 / 2048 with
+the measuring binary (old cells and equal area not rerun; load 1.6 to 4.9):
+- Luxembourg: 13.2, 13.7, 15.8 / 17.4, 13.6, 15.1 / 27.3, 14.1, 13.0.
+- Iceland: 77.2, 60.3, 62.0 / 58.6, 55.5, 55.7 / 72.1, 54.7, 60.2.
+- Within the noise. Round 1's spread follows the load; no cost or gain of the side is claimed.
+
+**The patch** (`side/v3-cell-1536px.patch`, against 111d69e) adds `cell_px` to `Tiers.tier`, the side
+of v3's square cells in pixels at the detail zoom (default 1536), and `Tiers.cell_m`. `grid_cell` uses
+it; `grid_px` is left to format 2. In the tests, `test_grid` sets `cell_px` and `test_topology`'s grid
+case sets `cell_px = 1e9`. Checked on it:
+- the build;
+- `test_grid` (26 ok, no `FAIL`; the cells are 187,852 / 11,741 / 14,676 / 36,690 units, 1536.00 to
+  1536.04 px);
+- `test_topology` (34 ok);
+- Luxembourg's v3 `cmp`-equal to the 1536 measurement;
+- Luxembourg's v2 `cmp`-equal to HEAD's.
+
+Not run on it: the rest of `dune test`, `test_chunks` on Luxembourg, the Rust differential, the
+browser, and v2 on Monaco and Liechtenstein.
+
+**The side, and the trade-off.**
+- **1536 pixels buys a smaller file with heavier views.** At 50° it saves 1.3% of the data file
+  against 1024 (0.6% against old cells) for views 3 to 9% heavier at tier 3 and up to 8% at tier 2,
+  their heaviest views by as much or more. At 65° it saves 6.4% of the file (back to the old cells'
+  size). There its views are 2 to 10% heavier at tier 2; tier 3 is unresolved (+19 to +30% as built,
+  within a few points either way once the chunks of Hilbert jumps are dropped). 2048 pixels saves more file (−1.9% and −9.2%) for views heavier still (Luxembourg tier
+  3 +10 to +20%).
+- **The rule of the brief was not met**: file size clearly better, views not clearly worse. At 50° the
+  views are clearly worse for a small saving. **The side stays 1024 pixels.** At 65° alone, 1536 might
+  be a fair trade (6.4% of file for a few percent per view at tier 2), if tier 3 were settled.
+- **Iceland's per-view numbers at tier 3**, for every side including 1024, carry noise of about ±10
+  points, the earlier "Bytes per view" included. It comes from where chunk cuts fall against the
+  Hilbert jumps along the sea's rectangle. Cutting a chunk where consecutive rows jump far apart, or a
+  Hilbert key in Mercator, would remove it, and would make a comparison of sides at 65° meaningful.
+  Neither was tried.
+
+**Not verified (cell side).**
+- One realisation of the chunk cuts per side, besides the four neighbouring sides on Iceland.
+- The 1536 build's giant tier-3 box was not traced to its rows.
+- No map above 66.5° N.
+- Monaco and Liechtenstein were not built at 1536 or 2048.
+- No browser views of 1536 or 2048 maps.
+- Time not measured on a quiet machine.
