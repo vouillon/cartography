@@ -66,7 +66,17 @@
     integers) shared by both cells, and the chunk builder triangulates the grid points
     themselves: what is triangulated, stored and drawn are the same points. The tier
     table's [lons] and [lats] then hold the grid coordinates (its box and Hilbert key stay
-    in 1e-7 degree). *)
+    in 1e-7 degree).
+
+    {b Fill polygons on the grid} (since 2026-12-09): a simplified polygon (after the
+    repair in 1e-7 degree above) is also checked on the grid points it will have, cleaned
+    ({!Topology.valid_on_grid}: no crossing, overlap or T-junction, point contacts at
+    shared vertices allowed); when it is not valid there, dropped vertices are kept back
+    until it is ({!Topology.repair} [~on_grid]), as long as its whole source, snapped and
+    cleaned the same way, is valid on the grid; when it is not, the repair is tried all
+    the same for a few rounds and kept only if it succeeds. Otherwise the polygon is the
+    one of the 1e-7 degree repair, as without the grid, and goes to the fallback
+    ({!snap_full}). The tier that is not simplified (the last) is not concerned. *)
 
 open Engine
 
@@ -217,6 +227,16 @@ type snap_stats = {
   fallback_earcut_exact : int array;
       (** Flagged polygons or pieces that earcut on the grid points covers exactly: its
           triangles kept. *)
+  grid_invalid : int array;
+      (** Polygons of a fill invalid on the grid in the sense of {!Topology.valid_on_grid}
+          (crossing, overlapping, a T-junction: not only point contacts), flagged or
+          not. *)
+  grid_contacts : int array;
+      (** Polygons that cross or touch on the grid in the strict sense of the flag but are
+          valid on the grid ({!Topology.valid_on_grid}: point contacts only). *)
+  grid_valid_inexact : int array;
+      (** Of those, the polygons that earcut on the grid does not cover exactly (never
+          expected). *)
   mutable diagnostic_ns : int;  (** Time in the self-intersection and rings-meeting tests. *)
   mutable fallback_ns : int;  (** Time triangulating rows with the fallback. *)
 }
@@ -291,9 +311,23 @@ type topo_stats = {
   undecided : int array;  (** ... valid after all (the quick test gave up); *)
   stuck : int array;  (** ... not repaired ({!Topology.Stuck}, or repeated vertices in the source). *)
   added : int array;  (** Vertices kept back by the repairs. *)
+  grid_invalid : int array;
+      (** On a grid (format v3): polygons not valid on the grid ({!Topology.valid_on_grid},
+          on the grid points they will have) after the repair in 1e-7 degree... *)
+  grid_repaired : int array;  (** ... repaired on the grid ({!Topology.repair} [~on_grid]); *)
+  grid_added : int array;  (** Vertices kept back by those. *)
+  grid_stuck : int array;  (** ... not repaired although their source is valid on the grid; *)
+  grid_source_invalid : int array;  (** ... with a source not valid on the grid; *)
+  grid_anyway : int array;
+      (** of those, repaired all the same (the repair tried without the source checked, for
+          a few rounds, and kept only when the result is valid on the grid). *)
+  grid_anyway_added : int array;  (** Vertices kept back by those. *)
+  grid_inconsistent : int array;  (** The check and the repair disagreeing (never expected). *)
   mutable merge_ns : int;
   mutable check_ns : int;
   mutable repair_ns : int;
+  mutable grid_check_ns : int;
+  mutable grid_repair_ns : int;
 }
 
 val new_topo_stats : unit -> topo_stats

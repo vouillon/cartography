@@ -109,4 +109,4 @@
 (test
  (name test_topology)
  (modules test_topology)
- (libraries osm_render spatial_geom qcheck-core qcheck-core.runner))
+ (libraries osm_render map_format spatial_geom qcheck-core qcheck-core.runner))

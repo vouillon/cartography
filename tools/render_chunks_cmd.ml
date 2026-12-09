@@ -146,7 +146,13 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
               Printf.printf
                 "      topology: %d polygons simplified, invalid after Douglas-Peucker %s: repaired %s (%d vertices kept back), source invalid (as before) %s, valid after all %s, not repaired %s; %.2f s checking, %.2f s repairing (summed over domains)\n"
                 (total t.simplified) (by_class t.invalid_dp) (by_class t.repaired) (total t.added) (by_class t.source_invalid)
-                (by_class t.undecided) (by_class t.stuck) (float t.check_ns *. 1e-9) (float t.repair_ns *. 1e-9)
+                (by_class t.undecided) (by_class t.stuck) (float t.check_ns *. 1e-9) (float t.repair_ns *. 1e-9);
+            if format_v3 && total t.simplified > 0 then
+              Printf.printf
+                "      topology on the grid: invalid there %s: repaired %s (%d vertices kept back), not repaired %s, source invalid on the grid %s, of which repaired all the same %s (%d vertices kept back); inconsistent %s; %.2f s checking, %.2f s repairing (summed over domains)\n"
+                (by_class t.grid_invalid) (by_class t.grid_repaired) (total t.grid_added) (by_class t.grid_stuck)
+                (by_class t.grid_source_invalid) (by_class t.grid_anyway) (total t.grid_anyway_added)
+                (by_class t.grid_inconsistent) (float t.grid_check_ns *. 1e-9) (float t.grid_repair_ns *. 1e-9)
           end;
           if format_v3 then begin
             let g = s.tier.snap in
@@ -168,6 +174,9 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
               (by_class g.fallback_unmatched);
             Printf.printf "      fallback: triangles dropped (zero area) %s; clockwise %s (twice their area %d grid units)\n"
               (by_class g.fallback_dropped) (by_class g.fallback_flipped) (total g.fallback_flipped_area2);
+            Printf.printf
+              "      grid: polygons invalid on the grid (crossing, overlap, T-junction) %s; touching only (valid on the grid) %s, of which earcut inexact %s\n"
+              (by_class g.grid_invalid) (by_class g.grid_contacts) (by_class g.grid_valid_inexact);
             Printf.printf "      grid: %.2f s in the self-intersection tests, %.2f s in the fallback (summed over domains)\n"
               (float g.diagnostic_ns *. 1e-9) (float g.fallback_ns *. 1e-9)
           end;

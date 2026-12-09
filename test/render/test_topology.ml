@@ -565,12 +565,317 @@ let test_transform () =
     (total t.simplified) (total t.invalid_dp) (total t.repaired) (total t.source_invalid) (total t.stuck);
   check "Tiers.transform: enough repairs, none stuck" (total t.repaired > 100 && total t.stuck = 0) ""
 
+(* ---- On a grid ---- *)
+
+(* Validity on a grid by brute force, independently of Topology.grid_defects: each ring
+   cleaned (Topology.clean_ring), rings of fewer than 3 vertices or no area left out (the
+   tiers drop them; a degenerate outer ring drops the polygon); then every pair of
+   segments: two consecutive ones not folding back, two others neither crossing nor
+   overlapping along a stretch nor one ending inside the other; at every point where
+   vertices coincide, no two passes interleaving (directions compared by angle); the
+   midpoint of each hole's first segment inside the outer ring and outside the others. *)
+let brute_grid_valid (rings : Topology.ring array) =
+  let rings =
+    Array.map
+      (fun (xs, ys) ->
+        let k = Topology.clean_ring xs ys in
+        (Array.map (fun i -> xs.(i)) k, Array.map (fun i -> ys.(i)) k))
+      rings
+  in
+  let live (xs, ys) = Array.length xs >= 3 && area2 (xs, ys) <> 0 in
+  if Array.length rings = 0 || not (live rings.(0)) then true
+  else begin
+    let rs = Array.of_list (List.filter live (Array.to_list rings)) in
+    let ok = ref true in
+    let segs = ref [] in
+    Array.iteri
+      (fun r (xs, ys) ->
+        let n = Array.length xs in
+        for i = 0 to n - 1 do
+          segs := (r, i, n, xs.(i), ys.(i), xs.((i + 1) mod n), ys.((i + 1) mod n)) :: !segs
+        done)
+      rs;
+    let segs = Array.of_list !segs in
+    let m = Array.length segs in
+    for s = 0 to m - 1 do
+      for u = s + 1 to m - 1 do
+        let r1, i1, n1, ax, ay, bx, by = segs.(s) and r2, i2, _, cx, cy, dx, dy = segs.(u) in
+        if r1 = r2 && ((i1 + 1) mod n1 = i2 || (i2 + 1) mod n1 = i1) then begin
+          let px, py, vx, vy, qx, qy = if (i1 + 1) mod n1 = i2 then (ax, ay, bx, by, dx, dy) else (cx, cy, ax, ay, bx, by) in
+          if P.orient px py vx vy qx qy = 0 && ((vx - px) * (qx - vx)) + ((vy - py) * (qy - vy)) < 0 then ok := false
+        end
+        else if P.segments_cross ax ay bx by cx cy dx dy then ok := false
+        else if P.orient ax ay bx by cx cy = 0 && P.orient ax ay bx by dx dy = 0 then begin
+          let key x y = if ax <> bx then x else y in
+          let lo = max (min (key ax ay) (key bx by)) (min (key cx cy) (key dx dy)) in
+          let hi = min (max (key ax ay) (key bx by)) (max (key cx cy) (key dx dy)) in
+          if lo < hi then ok := false
+        end
+        else begin
+          let inside (px, py) (sx, sy) (tx, ty) = P.on_segment px py sx sy tx ty && (px, py) <> (sx, sy) && (px, py) <> (tx, ty) in
+          let a = (ax, ay) and b = (bx, by) and c = (cx, cy) and d = (dx, dy) in
+          if inside c a b || inside d a b || inside a c d || inside b c d then ok := false
+        end
+      done
+    done;
+    (* Passes at coinciding vertices. *)
+    let at = Hashtbl.create 16 in
+    Array.iter
+      (fun (xs, ys) ->
+        let n = Array.length xs in
+        Array.iteri
+          (fun i x ->
+            let p = (x, ys.(i)) in
+            let pass = ((xs.((i + n - 1) mod n), ys.((i + n - 1) mod n)), (xs.((i + 1) mod n), ys.((i + 1) mod n))) in
+            Hashtbl.replace at p (pass :: Option.value ~default:[] (Hashtbl.find_opt at p)))
+          xs)
+      rs;
+    Hashtbl.iter
+      (fun (px, py) passes ->
+        let passes = Array.of_list passes in
+        let ang (x, y) = Float.atan2 (float (y - py)) (float (x - px)) in
+        (* Counter-clockwise angle from [a] to [x], in [0, 2 pi). *)
+        let from a x =
+          let d = ang x -. ang a in
+          if d < 0. then d +. (2. *. Float.pi) else d
+        in
+        for i = 0 to Array.length passes - 1 do
+          for j = i + 1 to Array.length passes - 1 do
+            let a, b = passes.(i) and c, d = passes.(j) in
+            let fb = from a b and fc = from a c and fd = from a d in
+            if fc > 0. && fd > 0. && fc <> fb && fd <> fb && (fc < fb) <> (fd < fb) then ok := false
+          done
+        done)
+      at;
+    if !ok then begin
+      let dbl (xs, ys) = (Array.map (fun x -> 2 * x) xs, Array.map (fun y -> 2 * y) ys) in
+      for h = 1 to Array.length rs - 1 do
+        let xs, ys = rs.(h) in
+        let mx = xs.(0) + xs.(1) and my = ys.(0) + ys.(1) in
+        if pip (dbl rs.(0)) mx my <> 1 then ok := false;
+        for q = 1 to Array.length rs - 1 do
+          if q <> h && pip (dbl rs.(q)) mx my <> -1 then ok := false
+        done
+      done
+    end;
+    !ok
+  end
+
+(* A case at a quantum [q] of its own units: every vertex rounded to the nearest
+   multiple. *)
+let snap_coord q v = if v >= 0 then (v + (q / 2)) / q else -((-v + (q / 2)) / q)
+let snap_rings q (rings : Topology.ring array) = Array.map (fun (xs, ys) -> (Array.map (snap_coord q) xs, Array.map (snap_coord q) ys)) rings
+
+let quantum_of st c =
+  let xs = Array.concat (Array.to_list (Array.map fst c.rings)) in
+  let span = Array.fold_left max min_int xs - Array.fold_left min max_int xs in
+  1 + Random.State.int st (max 1 (span / 25))
+
+let grid_case_gen = QCheck.Gen.(map (fun (c, s) -> (c, quantum_of (Random.State.make [| s |]) c)) (pair case_gen (int_range 0 1_000_000)))
+let print_grid_case (c, q) = Printf.sprintf "quantum %d, %s" q (print_case c)
+
+let grid_valid_stats = Array.make 2 0 (* compared, invalid *)
+
+let same_grid_validity rs =
+  let v = brute_grid_valid rs in
+  grid_valid_stats.(0) <- grid_valid_stats.(0) + 1;
+  if not v then grid_valid_stats.(1) <- grid_valid_stats.(1) + 1;
+  Topology.valid_on_grid rs = v
+
+let grid_valid_prop (c, q) =
+  same_grid_validity (snap_rings q c.rings)
+  && match if brute_valid c.rings then simplify_repair c else None with
+     | None -> true
+     | Some (_, plain, _, _, _, _) -> same_grid_validity (snap_rings q plain)
+
+let test_grid_valid () =
+  run "valid_on_grid = brute force (snapped sources and Douglas-Peucker results)" ~count:2000
+    (QCheck.make ~print:print_grid_case grid_case_gen) grid_valid_prop;
+  Printf.printf "     %d polygons compared, %d invalid on the grid\n" grid_valid_stats.(0) grid_valid_stats.(1);
+  check "valid_on_grid: enough invalid cases" (grid_valid_stats.(1) > 200) (Printf.sprintf "%d" grid_valid_stats.(1))
+
+(* Triangles of a polygon (rings on the grid, cleaned, degenerate holes dropped) covering
+   it exactly, and whether Tri_codec codes them (else explicit indices). *)
+let grid_triangles (rings : Topology.ring array) =
+  let rings =
+    Array.map
+      (fun (xs, ys) ->
+        let k = Topology.clean_ring xs ys in
+        (Array.map (fun i -> xs.(i)) k, Array.map (fun i -> ys.(i)) k))
+      rings
+  in
+  let rs = Array.of_list (List.filter (fun (xs, ys) -> Array.length xs >= 3 && area2 (xs, ys) <> 0) (Array.to_list rings)) in
+  if Array.length rs = 0 || Array.length (fst rings.(0)) < 3 || area2 rings.(0) = 0 then None
+  else begin
+    let xs = Array.concat (Array.to_list (Array.map fst rs)) and ys = Array.concat (Array.to_list (Array.map snd rs)) in
+    let parts = Array.make (Array.length rs + 1) 0 in
+    Array.iteri (fun k (rx, _) -> parts.(k + 1) <- parts.(k) + Array.length rx) rs;
+    let tris =
+      Array.of_list
+        (Osm_render.Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list parts) [ 0; Array.length rs ])
+    in
+    let got = ref 0 and cw = ref false in
+    for t = 0 to (Array.length tris / 3) - 1 do
+      let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+      let o = ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) in
+      if o < 0 then cw := true;
+      got := !got + o
+    done;
+    let want = polygon_area2 rs in
+    let nonzero = List.concat_map (fun t -> let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+                                     if ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) = 0 then [] else [ a; b; d ])
+        (List.init (Array.length tris / 3) Fun.id) in
+    let coded = match Map_format.Tri_codec.encode_feature (Array.of_list nonzero) with Ok _ -> true | Error _ -> false in
+    Some ((not !cw) && !got = want, coded)
+  end
+
+(* valid sources (snapped on the grid), invalid after DP, repaired, vertices added, sources
+   invalid on the grid, stuck with a valid source, explicit (not coded) triangles *)
+let grid_stats = Array.make 7 0
+
+let grid_repair_prop (c, q) =
+  if not (brute_valid c.rings) then true
+  else
+    match simplify_repair c with
+    | None -> true
+    | Some (_, _, _, t1, _, dp_keep) ->
+        let xs = t1.px and ys = t1.py and starts = t1.rings in
+        let t = { t1 with ox = Array.map (snap_coord q) xs; oy = Array.map (snap_coord q) ys } in
+        let keep = Array.copy dp_keep in
+        let ring_of keep j =
+          let idx = List.filter (fun v -> keep.(v)) (List.init (starts.(j + 1) - starts.(j)) (fun i -> starts.(j) + i)) in
+          (Array.of_list (List.map (fun v -> t.ox.(v)) idx), Array.of_list (List.map (fun v -> t.oy.(v)) idx))
+        in
+        let nl = Array.length starts - 1 in
+        let source = Array.init nl (ring_of (Array.make (Array.length xs) true)) in
+        let plain = Array.init nl (ring_of dp_keep) in
+        let source_ok = brute_grid_valid source and plain_ok = brute_grid_valid plain in
+        let fail fmt = Printf.ksprintf (fun s -> QCheck.Test.fail_report s) fmt in
+        let outcome = Topology.repair ~on_grid:true t ~tolerance:c.tol keep in
+        let result = Array.init nl (ring_of keep) in
+        if source_ok then grid_stats.(0) <- grid_stats.(0) + 1 else grid_stats.(4) <- grid_stats.(4) + 1;
+        if source_ok && not plain_ok then grid_stats.(1) <- grid_stats.(1) + 1;
+        (match outcome with
+        | Topology.Valid -> if not plain_ok then fail "Valid, but Douglas-Peucker's result is invalid on the grid"
+        | Repaired n ->
+            grid_stats.(2) <- grid_stats.(2) + 1;
+            grid_stats.(3) <- grid_stats.(3) + n;
+            if plain_ok then fail "repaired a result valid on the grid";
+            if not (brute_grid_valid result) then fail "result invalid on the grid"
+        | Source_invalid -> if source_ok then fail "source found invalid on the grid"
+        | Stuck ->
+            if source_ok then begin
+              grid_stats.(5) <- grid_stats.(5) + 1;
+              fail "stuck, the source valid on the grid"
+            end);
+        (* Valid on the grid: covered exactly by earcut on the grid. *)
+        (match outcome with
+        | Valid | Repaired _ -> (
+            match grid_triangles result with
+            | Some (exact, coded) ->
+                if not exact then fail "valid on the grid, earcut not exact";
+                if not coded then grid_stats.(6) <- grid_stats.(6) + 1
+            | None -> ())
+        | _ -> ());
+        Array.iteri (fun v k -> if dp_keep.(v) && not k then fail "a vertex Douglas-Peucker kept dropped") keep;
+        for j = 0 to nl - 1 do
+          let a = starts.(j) and e = starts.(j + 1) in
+          let n = e - a in
+          for i = 0 to n - 1 do
+            let v = a + i in
+            if keep.(v) then begin
+              let w = ref (a + ((i + 1) mod n)) in
+              while not keep.(!w) do
+                w := a + ((!w - a + 1) mod n)
+              done;
+              let b = !w in
+              let u = ref (a + ((i + 1) mod n)) in
+              while !u <> b do
+                let d = seg_dist xs.(!u) ys.(!u) xs.(v) ys.(v) xs.(b) ys.(b) in
+                if d > c.tol *. (1. +. 1e-9) +. 1e-9 then fail "vertex %d at %.3f from its segment, tolerance %.3f" !u d c.tol;
+                u := a + ((!u - a + 1) mod n)
+              done
+            end
+          done
+        done;
+        true
+
+let test_grid_repair () =
+  run "repair on the grid: valid there whenever the snapped source is, a subsequence with Douglas-Peucker's vertices, dropped vertices within the tolerance, earcut exact"
+    ~count:4000 (QCheck.make ~print:print_grid_case grid_case_gen) grid_repair_prop;
+  Printf.printf
+    "     %d sources valid on the grid (%d not), %d of them invalid there after Douglas-Peucker, %d repaired, %d vertices added; stuck %d; triangles not coded (explicit) %d\n"
+    grid_stats.(0) grid_stats.(4) grid_stats.(1) grid_stats.(2) grid_stats.(3) grid_stats.(5) grid_stats.(6);
+  check "repair on the grid: enough repairs" (grid_stats.(2) > 300) (string_of_int grid_stats.(2))
+
+(* Through Tiers.transform with a grid, at tiers 1 and 2: every output polygon valid on
+   the grid, unless the polygon's source is not (counted by the tier). *)
+let frame =
+  Osm_render.Build.frame_of_extent ~min_lon:(lon0 - 1_000_000) ~min_lat:(lat0 - 1_000_000) ~max_lon:(lon0 + 1_000_000)
+    ~max_lat:(lat0 + 1_000_000)
+
+let grid_transform_topo = Tiers.new_topo_stats ()
+let grid_transform_counts = Array.make 2 0 (* polygons checked, skipped (source invalid on the grid) *)
+
+let grid_transform_prop (tier_index, c) =
+  (* Larger than above (a unit 1.1 m and 0.13 m), so that more sources stay valid on the
+     grid of 10 and 1 m. *)
+  let s = if tier_index = 1 then 100 else 12 in
+  let rings = Array.map (fun (xs, ys) -> (Array.map (fun x -> lon0 + (s * x)) xs, Array.map (fun y -> lat0 + (s * y)) ys)) c.rings in
+  if not (brute_valid rings) then true
+  else begin
+    let tier = { (Tiers.defaults.(tier_index)) with grid_px = 1e9; min_area_px = 0.; drop_px = 0. } in
+    let g = { Tiers.frame; quantum = (if tier_index = 1 then 10. else 1.) } in
+    let xs = Array.concat (Array.to_list (Array.map fst rings)) and ys = Array.concat (Array.to_list (Array.map snd rings)) in
+    let parts = Array.make (Array.length rings + 1) 0 in
+    Array.iteri (fun k (rx, _) -> parts.(k + 1) <- parts.(k) + Array.length rx) rings;
+    let shape = (true, xs, ys, parts, [| 0; Array.length rings |]) in
+    let t = grid_transform_topo in
+    let total a = Array.fold_left ( + ) 0 a in
+    let failed_before = total t.grid_source_invalid - total t.grid_anyway in
+    let out, _ = Tiers.transform ~grid:(g, Tiers.new_snap_stats ()) ~topo:t tier ~cls:wood shape in
+    let source_invalid = total t.grid_source_invalid - total t.grid_anyway > failed_before in
+    if source_invalid then grid_transform_counts.(1) <- grid_transform_counts.(1) + 1;
+    List.for_all
+      (fun (_, xs, ys, parts, polygons) ->
+        let ok = ref true in
+        for p = 0 to Array.length polygons - 2 do
+          let rs =
+            Array.init (polygons.(p + 1) - polygons.(p)) (fun k ->
+                let a = parts.(polygons.(p) + k) and e = parts.(polygons.(p) + k + 1) in
+                (Array.sub xs a (e - a), Array.sub ys a (e - a)))
+          in
+          grid_transform_counts.(0) <- grid_transform_counts.(0) + 1;
+          if (not source_invalid) && not (brute_grid_valid rs) then ok := false
+        done;
+        !ok)
+      out
+  end
+
+let test_grid_transform () =
+  run "Tiers.transform ~grid: output polygons valid on the grid unless their source is not (tiers 1 and 2)" ~count:1500
+    (QCheck.make
+       ~print:(fun (t, c) -> Printf.sprintf "tier %d, %s" t (print_case c))
+       QCheck.Gen.(pair (int_range 1 2) case_gen))
+    grid_transform_prop;
+  let total a = Array.fold_left ( + ) 0 a in
+  let t = grid_transform_topo in
+  Printf.printf
+    "     %d polygons out (%d with a source invalid on the grid); invalid there %d, repaired %d (%d vertices), source invalid %d (repaired all the same %d), stuck %d, inconsistent %d\n"
+    grid_transform_counts.(0) grid_transform_counts.(1) (total t.grid_invalid) (total t.grid_repaired) (total t.grid_added)
+    (total t.grid_source_invalid) (total t.grid_anyway) (total t.grid_stuck) (total t.grid_inconsistent);
+  check "Tiers.transform ~grid: enough repairs on the grid, none stuck or inconsistent"
+    (total t.grid_repaired > 50 && total t.grid_stuck = 0 && total t.grid_inconsistent = 0) ""
+
 let () =
   test_merge_fixed ();
   test_merge_random ();
   test_repair ();
   test_valid ();
   test_transform ();
+  test_grid_valid ();
+  test_grid_repair ();
+  test_grid_transform ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;
     exit 1

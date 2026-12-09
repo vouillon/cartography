@@ -404,9 +404,19 @@ type topo_stats = {
   undecided : int array;  (* of which valid after all (the quick test gave up) *)
   stuck : int array;  (* of which not repaired: Topology.Stuck, or repeated vertices in the source *)
   added : int array;  (* vertices kept by the repairs *)
+  grid_invalid : int array;  (* on a grid: polygons invalid there after the repair in 1e-7 degree *)
+  grid_repaired : int array;  (* of which repaired on the grid *)
+  grid_added : int array;  (* vertices kept by those *)
+  grid_stuck : int array;  (* of which not repaired, their source valid on the grid *)
+  grid_source_invalid : int array;  (* of which with a source invalid on the grid *)
+  grid_anyway : int array;  (* of those, repaired all the same *)
+  grid_anyway_added : int array;  (* vertices kept by those *)
+  grid_inconsistent : int array;  (* the check and the repair disagreeing (never expected) *)
   mutable merge_ns : int;
   mutable check_ns : int;
   mutable repair_ns : int;
+  mutable grid_check_ns : int;
+  mutable grid_repair_ns : int;
 }
 
 let new_topo_stats () =
@@ -423,9 +433,19 @@ let new_topo_stats () =
     undecided = z ();
     stuck = z ();
     added = z ();
+    grid_invalid = z ();
+    grid_repaired = z ();
+    grid_added = z ();
+    grid_stuck = z ();
+    grid_source_invalid = z ();
+    grid_anyway = z ();
+    grid_anyway_added = z ();
+    grid_inconsistent = z ();
     merge_ns = 0;
     check_ns = 0;
     repair_ns = 0;
+    grid_check_ns = 0;
+    grid_repair_ns = 0;
   }
 
 let add_topo_stats ~into s =
@@ -441,9 +461,19 @@ let add_topo_stats ~into s =
   add into.undecided s.undecided;
   add into.stuck s.stuck;
   add into.added s.added;
+  add into.grid_invalid s.grid_invalid;
+  add into.grid_repaired s.grid_repaired;
+  add into.grid_added s.grid_added;
+  add into.grid_stuck s.grid_stuck;
+  add into.grid_source_invalid s.grid_source_invalid;
+  add into.grid_anyway s.grid_anyway;
+  add into.grid_anyway_added s.grid_anyway_added;
+  add into.grid_inconsistent s.grid_inconsistent;
   into.merge_ns <- into.merge_ns + s.merge_ns;
   into.check_ns <- into.check_ns + s.check_ns;
-  into.repair_ns <- into.repair_ns + s.repair_ns
+  into.repair_ns <- into.repair_ns + s.repair_ns;
+  into.grid_check_ns <- into.grid_check_ns + s.grid_check_ns;
+  into.grid_repair_ns <- into.grid_repair_ns + s.grid_repair_ns
 
 let clock_ns () = int_of_float (Unix.gettimeofday () *. 1e9)
 
@@ -513,9 +543,13 @@ let merge_shared ?topo ~cls ((closed, xs, ys, parts, polygons) : shape) : shape 
    when the feature passes the size test (on the plain result, as before): when the
    simplified polygon is invalid ({!Topology.valid}, on the coordinates emitted) while its
    source is valid, the rings repaired ({!Topology.repair}; [None]: nothing to change).
+   With [on_grid] (the grid points of longitudes and latitudes, as {!snap_full} computes
+   them), the result is then checked and repaired on the grid (see [fix] below).
    [xs], [py]: the shape's longitudes and projected latitudes. [None]: the outer ring
    dropped. *)
-let simplify_polygon (t : topo_stats) ~cls ~tolerance xs py parts r0 r1 =
+let grid_rounds = 32
+
+let simplify_polygon ?on_grid (t : topo_stats) ~cls ~tolerance xs py parts r0 r1 =
   let nr = r1 - r0 in
   let kept =
     Array.init nr (fun k ->
@@ -543,78 +577,141 @@ let simplify_polygon (t : topo_stats) ~cls ~tolerance xs py parts r0 r1 =
            live)
     in
     let plain = emit (fun k -> kept.(k)) in
-    let fix () =
-    let t0 = clock_ns () in
-    let ok = Topology.valid plain in
-    t.check_ns <- t.check_ns + (clock_ns () - t0);
-    if ok then None
-    else begin
-      let t0 = clock_ns () in
-      t.invalid_dp.(cls) <- t.invalid_dp.(cls) + 1;
-      (* The live rings whole, one after the other. *)
-      let live = Array.of_list live in
-      let starts = Array.make (Array.length live + 1) 0 in
-      Array.iteri (fun j k -> starts.(j + 1) <- starts.(j) + (parts.(r0 + k + 1) - parts.(r0 + k))) live;
-      let n = starts.(Array.length live) in
-      let px = Array.make n 0 and qy = Array.make n 0 in
-      Array.iteri
-        (fun j k ->
-          let a = parts.(r0 + k) in
-          Array.blit xs a px starts.(j) (starts.(j + 1) - starts.(j));
-          Array.blit py a qy starts.(j) (starts.(j + 1) - starts.(j)))
-        live;
-      let oy = Array.map unproj_y qy in
-      let repeated = ref false in
-      Array.iteri
+    (* The live rings whole, one after the other: their first vertices [starts], longitudes
+       [px], projected latitudes [qy] and latitudes emitted [oy]. *)
+    let whole =
+      lazy
+        (let live = Array.of_list live in
+         let starts = Array.make (Array.length live + 1) 0 in
+         Array.iteri (fun j k -> starts.(j + 1) <- starts.(j) + (parts.(r0 + k + 1) - parts.(r0 + k))) live;
+         let n = starts.(Array.length live) in
+         let px = Array.make n 0 and qy = Array.make n 0 in
+         Array.iteri
+           (fun j k ->
+             let a = parts.(r0 + k) in
+             Array.blit xs a px starts.(j) (starts.(j + 1) - starts.(j));
+             Array.blit py a qy starts.(j) (starts.(j + 1) - starts.(j)))
+           live;
+         (live, starts, n, px, qy, Array.map unproj_y qy))
+    in
+    let keep_of_kept () =
+      let live, starts, n, _, _, _ = Lazy.force whole in
+      let keep = Array.make n false in
+      Array.iteri (fun j k -> Array.iter (fun i -> keep.(starts.(j) + i) <- true) kept.(k)) live;
+      keep
+    in
+    let emit_keep keep =
+      let live, starts, _, px, _, oy = Lazy.force whole in
+      Array.mapi
         (fun j _ ->
+          let a = starts.(j) and e = starts.(j + 1) in
+          let l = ref [] in
+          for v = e - 1 downto a do
+            if keep.(v) then l := v :: !l
+          done;
+          let idx = Array.of_list !l in
+          (Array.map (fun v -> px.(v)) idx, Array.map (fun v -> oy.(v)) idx))
+        live
+    in
+    (* The repair in 1e-7 degree: the vertices kept when it changes the polygon. *)
+    let fix_degrees () =
+      let t0 = clock_ns () in
+      let ok = Topology.valid plain in
+      t.check_ns <- t.check_ns + (clock_ns () - t0);
+      if ok then None
+      else begin
+        let t0 = clock_ns () in
+        t.invalid_dp.(cls) <- t.invalid_dp.(cls) + 1;
+        let _, starts, _, px, qy, oy = Lazy.force whole in
+        let repeated = ref false in
+        for j = 0 to Array.length starts - 2 do
           let a = starts.(j) and e = starts.(j + 1) in
           for v = a to e - 1 do
             let w = if v + 1 = e then a else v + 1 in
             if px.(v) = px.(w) && oy.(v) = oy.(w) then repeated := true
-          done)
-        live;
-      let result =
-        if !repeated then begin
-          t.stuck.(cls) <- t.stuck.(cls) + 1;
-          None
-        end
-        else begin
-          let keep = Array.make n false in
-          Array.iteri (fun j k -> Array.iter (fun i -> keep.(starts.(j) + i) <- true) kept.(k)) live;
-          let poly = { Topology.rings = starts; px; py = qy; ox = px; oy } in
-          match Topology.repair poly ~tolerance keep with
-          | Valid ->
-              t.undecided.(cls) <- t.undecided.(cls) + 1;
-              None
-          | Source_invalid ->
-              t.source_invalid.(cls) <- t.source_invalid.(cls) + 1;
-              None
-          | Stuck ->
-              t.stuck.(cls) <- t.stuck.(cls) + 1;
-              None
-          | Repaired added ->
-              t.repaired.(cls) <- t.repaired.(cls) + 1;
-              t.added.(cls) <- t.added.(cls) + added;
-              Option.some @@ Array.mapi
-                (fun j _ ->
-                  let a = starts.(j) and e = starts.(j + 1) in
-                  let l = ref [] in
-                  for v = e - 1 downto a do
-                    if keep.(v) then l := v :: !l
-                  done;
-                  let idx = Array.of_list !l in
-                  (Array.map (fun v -> px.(v)) idx, Array.map (fun v -> oy.(v)) idx))
-                live
-        end
-      in
-      t.repair_ns <- t.repair_ns + (clock_ns () - t0);
-      result
-    end
+          done
+        done;
+        let result =
+          if !repeated then begin
+            t.stuck.(cls) <- t.stuck.(cls) + 1;
+            None
+          end
+          else begin
+            let keep = keep_of_kept () in
+            let poly = { Topology.rings = starts; px; py = qy; ox = px; oy } in
+            match Topology.repair poly ~tolerance keep with
+            | Valid ->
+                t.undecided.(cls) <- t.undecided.(cls) + 1;
+                None
+            | Source_invalid ->
+                t.source_invalid.(cls) <- t.source_invalid.(cls) + 1;
+                None
+            | Stuck ->
+                t.stuck.(cls) <- t.stuck.(cls) + 1;
+                None
+            | Repaired added ->
+                t.repaired.(cls) <- t.repaired.(cls) + 1;
+                t.added.(cls) <- t.added.(cls) + added;
+                Some keep
+          end
+        in
+        t.repair_ns <- t.repair_ns + (clock_ns () - t0);
+        result
+      end
+    in
+    (* On a grid, then: the result checked on the grid points it will have, and repaired
+       there when it is not valid ({!Topology.repair} [~on_grid]), from the vertices kept
+       so far; when the polygon's whole source is not valid on the grid, the repair is
+       tried all the same, for at most [grid_rounds] rounds, and kept only if it succeeds.
+       On any failure, the result in 1e-7 degree, as without the grid. *)
+    let fix () =
+      let k1 = fix_degrees () in
+      match on_grid with
+      | None -> Option.map emit_keep k1
+      | Some to_grid ->
+          let t0 = clock_ns () in
+          let rings1 = match k1 with Some k -> emit_keep k | None -> plain in
+          let ok = Topology.valid_on_grid (Array.map (fun (lon, lat) -> to_grid lon lat) rings1) in
+          t.grid_check_ns <- t.grid_check_ns + (clock_ns () - t0);
+          if ok then Option.map (fun _ -> rings1) k1
+          else begin
+            let t0 = clock_ns () in
+            t.grid_invalid.(cls) <- t.grid_invalid.(cls) + 1;
+            let _, starts, _, px, qy, oy = Lazy.force whole in
+            let gx, gy = to_grid px oy in
+            let poly = { Topology.rings = starts; px; py = qy; ox = gx; oy = gy } in
+            let base = match k1 with Some k -> k | None -> keep_of_kept () in
+            let keep = Array.copy base in
+            let r =
+              match Topology.repair ~on_grid:true poly ~tolerance keep with
+              | Repaired added ->
+                  t.grid_repaired.(cls) <- t.grid_repaired.(cls) + 1;
+                  t.grid_added.(cls) <- t.grid_added.(cls) + added;
+                  Some (emit_keep keep)
+              | Valid ->
+                  t.grid_inconsistent.(cls) <- t.grid_inconsistent.(cls) + 1;
+                  Option.map (fun _ -> rings1) k1
+              | Stuck ->
+                  t.grid_stuck.(cls) <- t.grid_stuck.(cls) + 1;
+                  Option.map (fun _ -> rings1) k1
+              | Source_invalid -> (
+                  t.grid_source_invalid.(cls) <- t.grid_source_invalid.(cls) + 1;
+                  let keep = Array.copy base in
+                  match Topology.repair ~on_grid:true ~check_source:false ~max_rounds:grid_rounds poly ~tolerance keep with
+                  | Repaired added ->
+                      t.grid_anyway.(cls) <- t.grid_anyway.(cls) + 1;
+                      t.grid_anyway_added.(cls) <- t.grid_anyway_added.(cls) + added;
+                      Some (emit_keep keep)
+                  | Valid | Stuck | Source_invalid -> Option.map (fun _ -> rings1) k1)
+            in
+            t.grid_repair_ns <- t.grid_repair_ns + (clock_ns () - t0);
+            r
+          end
     in
     Some (plain, fix)
   end
 
-let simplify_fixes ?topo ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : (shape * (int * (unit -> Topology.ring array option)) list) option =
+let simplify_fixes ?on_grid ?topo ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : (shape * (int * (unit -> Topology.ring array option)) list) option =
   let py = Array.map proj_y ys in
   let fixes = ref [] in
   let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
@@ -647,7 +744,7 @@ let simplify_fixes ?topo ~tolerance ~snap ((closed, xs, ys, parts, polygons) : s
       if r1 > r0 then
         match topo with
         | Some (t, cls) when not snap -> (
-            match simplify_polygon t ~cls ~tolerance xs py parts r0 r1 with
+            match simplify_polygon ?on_grid t ~cls ~tolerance xs py parts r0 r1 with
             | None -> ()
             | Some (rings, fix) ->
                 fixes := (Grow_int.length opolys - 1, fix) :: !fixes;
@@ -894,6 +991,9 @@ type snap_stats = {
   fallback_flipped : int array;
   fallback_flipped_area2 : int array;
   fallback_earcut_exact : int array;
+  grid_invalid : int array;
+  grid_contacts : int array;
+  grid_valid_inexact : int array;
   mutable diagnostic_ns : int;
   mutable fallback_ns : int;
 }
@@ -923,6 +1023,9 @@ let new_snap_stats () =
     fallback_flipped = z ();
     fallback_flipped_area2 = z ();
     fallback_earcut_exact = z ();
+    grid_invalid = z ();
+    grid_contacts = z ();
+    grid_valid_inexact = z ();
     diagnostic_ns = 0;
     fallback_ns = 0;
   }
@@ -951,6 +1054,9 @@ let add_snap_stats ~into s =
   add into.fallback_flipped s.fallback_flipped;
   add into.fallback_flipped_area2 s.fallback_flipped_area2;
   add into.fallback_earcut_exact s.fallback_earcut_exact;
+  add into.grid_invalid s.grid_invalid;
+  add into.grid_contacts s.grid_contacts;
+  add into.grid_valid_inexact s.grid_valid_inexact;
   into.diagnostic_ns <- into.diagnostic_ns + s.diagnostic_ns;
   into.fallback_ns <- into.fallback_ns + s.fallback_ns
 
@@ -970,35 +1076,7 @@ let ring_area2 xs ys a n =
    to the previous one is dropped, and so is the tip of a spike (a vertex whose two
    neighbours are equal: an edge walked there and back), again until none is left, across
    the ring's closing too. The first vertex of each run of equal ones is kept. *)
-let clean_ring xs ys =
-  let n = Array.length xs in
-  let k = Array.make n 0 and m = ref 0 in
-  let same i j = xs.(i) = xs.(j) && ys.(i) = ys.(j) in
-  for i = 0 to n - 1 do
-    if !m > 0 && same k.(!m - 1) i then ()
-    else if !m >= 2 && same k.(!m - 2) i then decr m
-    else begin
-      k.(!m) <- i;
-      incr m
-    end
-  done;
-  let s = ref 0 and changed = ref true in
-  while !changed && !m - !s >= 2 do
-    changed := false;
-    if same k.(!s) k.(!m - 1) then begin
-      decr m;
-      changed := true
-    end
-    else if !m - !s >= 3 && same k.(!m - 2) k.(!s) then begin
-      decr m;
-      changed := true
-    end
-    else if !m - !s >= 3 && same k.(!m - 1) k.(!s + 1) then begin
-      incr s;
-      changed := true
-    end
-  done;
-  Array.sub k !s (!m - !s)
+let clean_ring = Topology.clean_ring
 
 (* The vertices of a snapped line kept: those different from the previous one. *)
 let clean_line xs ys =
@@ -1024,6 +1102,32 @@ let self_intersects xs ys =
 (* Two different rings of a polygon meeting (touching or crossing), [None]: undecided
    within the work budget ({!Topology.rings_meet}). *)
 let rings_meet = Topology.rings_meet
+
+let orient2 xs ys a b c = ((xs.(b) - xs.(a)) * (ys.(c) - ys.(a))) - ((xs.(c) - xs.(a)) * (ys.(b) - ys.(a)))
+
+(* Twice the area of a polygon (vertices [0, n), rings at [rings]): outer ring minus
+   holes. *)
+let polygon_area2 xs ys rings =
+  let t = ref 0 in
+  for k = 0 to Array.length rings - 2 do
+    let a = abs (ring_area2 xs ys rings.(k) (rings.(k + 1) - rings.(k))) in
+    t := !t + if k = 0 then a else -a
+  done;
+  !t
+
+let earcut xs ys rings =
+  Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list rings) [ 0; Array.length rings - 1 ])
+
+(* Triangles covering a polygon exactly: none clockwise, their area its area (zero-area
+   ones allowed: the bridges of a clipped piece). *)
+let exact xs ys rings tris =
+  let got = ref 0 and cw = ref false in
+  for t = 0 to (Array.length tris / 3) - 1 do
+    let o = orient2 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2) in
+    if o < 0 then cw := true;
+    got := !got + o
+  done;
+  (not !cw) && !got = polygon_area2 xs ys rings
 
 (* A shape on the grid, with what the fallback needs: [src_x], [src_y], the positions
    before snapping (1e-7 degree) of the vertices kept, one to one with the shape's; and
@@ -1118,6 +1222,19 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
     if meet then
       if Lazy.force src_meet then st.rings_meet_before.(cls) <- st.rings_meet_before.(cls) + 1
       else st.rings_meet.(cls) <- st.rings_meet.(cls) + 1;
+    if ring_invalid || meet then begin
+      (* Strictly invalid on the grid: valid there in the weaker sense of the repair
+         (point contacts allowed), and then covered exactly by earcut? *)
+      let rings = Array.map (fun (kx, ky, _, _) -> (kx, ky)) rs in
+      if Topology.valid_on_grid rings then begin
+        st.grid_contacts.(cls) <- st.grid_contacts.(cls) + 1;
+        let gx = Array.concat (Array.to_list (Array.map fst rings)) and gy = Array.concat (Array.to_list (Array.map snd rings)) in
+        let starts = Array.make (Array.length rings + 1) 0 in
+        Array.iteri (fun k (rx, _) -> starts.(k + 1) <- starts.(k) + Array.length rx) rings;
+        if not (exact gx gy starts (earcut gx gy starts)) then st.grid_valid_inexact.(cls) <- st.grid_valid_inexact.(cls) + 1
+      end
+      else st.grid_invalid.(cls) <- st.grid_invalid.(cls) + 1
+    end;
     let r =
       if ring_invalid || meet then begin
         let valid_before =
@@ -1193,32 +1310,6 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
 let snap g st ~cls shape = Option.map (fun s -> s.shape) (snap_full g st ~cls shape)
 
 (* ---- The fallback for polygons that snapping made invalid ---- *)
-
-let orient2 xs ys a b c = ((xs.(b) - xs.(a)) * (ys.(c) - ys.(a))) - ((xs.(c) - xs.(a)) * (ys.(b) - ys.(a)))
-
-(* Twice the area of a polygon (vertices [0, n), rings at [rings]): outer ring minus
-   holes. *)
-let polygon_area2 xs ys rings =
-  let t = ref 0 in
-  for k = 0 to Array.length rings - 2 do
-    let a = abs (ring_area2 xs ys rings.(k) (rings.(k + 1) - rings.(k))) in
-    t := !t + if k = 0 then a else -a
-  done;
-  !t
-
-let earcut xs ys rings =
-  Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list rings) [ 0; Array.length rings - 1 ])
-
-(* Triangles covering a polygon exactly: none clockwise, their area its area (zero-area
-   ones allowed: the bridges of a clipped piece). *)
-let exact xs ys rings tris =
-  let got = ref 0 and cw = ref false in
-  for t = 0 to (Array.length tris / 3) - 1 do
-    let o = orient2 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2) in
-    if o < 0 then cw := true;
-    got := !got + o
-  done;
-  (not !cw) && !got = polygon_area2 xs ys rings
 
 (* The triangles of one polygon that snapping made invalid: its vertices [gx], [gy] on the
    grid and [sx], [sy] before snapping (1e-7 degree, one to one), rings at [rings].
@@ -1368,7 +1459,10 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
   in
   let simplified, fixes =
     if tier.tolerance_px > 0. then
-      match simplify_fixes ?topo ~tolerance:(tolerance_m tier /. unit_m) ~snap:tier.snap shape with
+      let on_grid =
+        Option.map (fun (g, _) lon lat -> (Array.map (grid_x g) lon, Array.map (grid_y g) lat)) grid
+      in
+      match simplify_fixes ?on_grid ?topo ~tolerance:(tolerance_m tier /. unit_m) ~snap:tier.snap shape with
       | Some (s, f) -> (Some s, f)
       | None -> (None, [])
     else (Some shape, [])

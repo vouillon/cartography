@@ -3661,3 +3661,295 @@ pass.
 - The time of the shared-point search was not measured apart; it could be skipped for
   polygons without a repeated point, found by the same sort.
 - No Rust unit test; the kernel is tested through OCaml.
+
+## Repair on the grid
+
+(December 9. Format v3 snaps the simplified polygons to the tier's grid (10, 10, 1 and
+0.1 m); `Topology.repair` made them valid in 1e-7 degree but did not look at the grid, and
+the polygons that snapping made invalid went to phase 2's fallback. Measured on copies of
+the Monaco, Liechtenstein and Luxembourg databases, every process capped at 2 GB.
+Île-de-France and France were not built.)
+
+### Step 1: what the fallback polygons are
+
+A temporary probe in `Tiers.transform_full` (removed) took every polygon the fallback
+flags (snapping made it invalid, its simplified rings valid before snapping), found its
+whole source (the polygon after merging shared edges, before simplification), snapped
+every source vertex as the tier snaps the kept ones (`grid_x` of the longitude,
+`grid_y` of the latitude through the projection and back), cleaned each ring
+(`clean_ring`) and classified the result with `Topology.grid_defects` (below: crossings,
+overlaps, T-junctions and passes crossing at a shared point are defects, point contacts
+at shared vertices are not). Class (a): the snapped source is valid on the grid, so
+putting vertices back can repair the polygon; class (b): it is not.
+
+Luxembourg (Liechtenstein in brackets):
+
+| | tier 1 (10 m) | tier 2 (1 m) | tier 3 (0.1 m) |
+| :-- | --: | --: | --: |
+| fallback polygons (flagged) | 588 [47] | 279 [7] | 35 [3] |
+| (a) snapped source valid, no contact at all | 188 [22] | 126 [4] | 0 [0] |
+| (a) snapped source valid up to point contacts | 140 [10] | 120 [1] | 18 [0] |
+| (b) snapped source invalid | 260 [15] | 33 [2] | 17 [3] |
+| … a ring onto itself only | 231 [7] | 33 [0] | 17 [2] |
+| … a hole onto the outer ring (some also onto itself) | 25 [7] | 0 [2] | 0 [1] |
+| … a hole onto another hole | 4 [1] | 0 [0] | 0 [0] |
+| … a ring of zero area (or under 3 vertices) | 0 [0] | 0 [0] | 0 [0] |
+| … with a crossing (edges, or passes at a shared point) | 113 [4] | 29 [1] | 14 [1] |
+| … overlapping edges, no crossing | 103 [9] | 0 [1] | 2 [2] |
+| … T-junctions only (a vertex inside another edge) | 44 [2] | 4 [0] | 1 [0] |
+| earcut on the flagged (simplified, snapped) polygon inexact: (a) / (b) | 152 / 117 [11 / 8] | 110 / 25 [4 / 0] | 0 / 9 [0 / 1] |
+| earcut on the snapped source exact: (a) / (b) | 328 of 328 / 175 of 260 | 246 / 8 of 33 | 18 / 8 of 17 |
+
+- **Tier 3 is not simplified**, so its flagged polygons are their own sources: its (a)
+  are the 18 polygons flagged only for point contacts (all already exact with earcut on
+  the grid), and nothing can be put back.
+- **Class (a) is 56% of tier 1, 88% of tier 2**, and accounts for 152 and 110 of the
+  269 and 135 polygons that get the fallback's triangles today (earcut on the grid
+  inexact). Every (a) source is covered exactly by earcut on the grid, point contacts
+  included.
+- **Class (b) is mostly rings onto themselves**: necks and inlets narrower than the
+  quantum (tier 1: 231 of 260; tiers 2 and 3: all). The smallest sub-loop between the
+  two positions of a self-defect, at tier 1: a stretch folded back onto itself (zero
+  area) in 70, a loop of 3 vertices or fewer in 53, 4 to 10 in 63, more in 45; half of
+  them enclose under 2.5 square quanta (twice the area: median 5 grid units²). At tier 2
+  the loops are larger (median about 900 grid units² doubled, 450 m²): crossings of a
+  ring with itself at 1 m that the source already makes in the snapped data.
+- **The two remedies suggested do almost nothing**: no hole collapses to zero area on
+  the grid (dropping such holes would fix 0 polygons), and merging edges that coincide
+  after snapping (`merge_shared_edges` on the snapped source) makes 1 polygon valid at
+  tier 1 (5 merged and still invalid, 7 refused), 1 at tier 2 of Liechtenstein, 1 at its
+  tier 3. Dropping every hole involved in a defect would make 23 valid at tier 1 (it
+  removes clearings: not done).
+- **T-junctions and overlaps are kept as defects**: earcut covers most such sources
+  exactly (43 of 44 T-only, 100 of 103 overlap-only at tier 1) but not all, and the
+  three clipped pieces still inexact after the triangulator port are T-junctions.
+
+### Step 2: the repair judges validity on the grid
+
+What changed:
+
+- **`Topology.valid_on_grid` and `grid_defects`** (definition in `topology.mli`,
+  "Validity on a grid"). The rings are cleaned as the tiers clean them. Rings left with
+  fewer than 3 vertices or no area are left out, because the tiers drop them. What
+  remains must have:
+  - no crossing;
+  - no overlap of positive length, two consecutive segments folding back included;
+  - no T-junction;
+  - at coinciding vertices, no two passes crossing each other;
+  - each hole's test point (the midpoint of its first segment) strictly inside the
+    outer ring and outside the other holes.
+
+  Point contacts at shared vertices are allowed. Earcut covers such polygons exactly
+  (measured below: 0 inexact), and `Tri_codec` works on point indices. The check is
+  exact (integer predicates). It is near linear: a uniform grid of segments, then a sort
+  of the vertex keys. A polygon already strictly valid in the float sense takes the fast
+  path (`Topology.valid`).
+- **`Topology.repair ~on_grid:true`**:
+  - It finds conflicts with `grid_defects` on the kept vertices, snapped and cleaned. A
+    defect marks the dropped stretches next to it. When no progress is made, it widens
+    first to the neighbouring stretches, then to the whole rings.
+  - `?max_rounds` stops it (`Stuck`). `?check_source:false` lets it run when the
+    snapped source itself is invalid.
+  - It only puts back dropped source vertices: it never moves one and never adds one.
+  - The conflict search shares its segment-pair candidates with the float repair
+    (`segment_pairs`, factored out; v2 byte-identical).
+- **`Tiers.simplify_polygon ?on_grid`** (format v3 only, tiers 1 and 2):
+  1. Today's repair (1e-7 degree) runs first.
+  2. If its result is not valid on the grid, a grid repair starts from it.
+  3. If the snapped source is invalid, the repair is retried without the source check,
+     capped at 32 rounds, and kept only if it ends valid ("repaired all the same").
+  4. Every failure gives back today's result. The phase-2 flag and fallback stay as
+     the safety net.
+- **New counters in `render-chunks`**: "topology on the grid" (invalid there, repaired,
+  vertices put back, not repaired, source invalid, repaired all the same, inconsistent,
+  time) and "grid" (flagged polygons still invalid on the grid; touching only, and of
+  those, earcut inexact).
+
+Remedies for class (b):
+
+- Dropping zero-area holes: none exist on the grid. Not added.
+- Merging edges that coincide after snapping: 1 polygon. Not added.
+- Repairing despite an invalid source: added. It fixes 148 polygons at tier 1 and 3 at
+  tier 2 of the 221 and 34 whose snapped source is invalid. These are sources whose
+  defect lies in a stretch that simplification drops anyway.
+
+Measured on Luxembourg (`render-chunks` counters):
+
+| | tier 1 | tier 2 |
+| :-- | --: | --: |
+| invalid on the grid after today's repair | 493 | 161 |
+| repaired on the grid (vertices put back) | 272 (834) | 127 (244) |
+| source invalid on the grid | 221 | 34 |
+| … repaired all the same (vertices put back) | 148 (590) | 3 (6) |
+| not repaired (stuck or round cap) | 0 | 0 |
+| inconsistent | 0 | 0 |
+
+### Results, before and after
+
+Format v3, phase 2's counters:
+
+| Luxembourg | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| fallback polygons (flagged) | 588 → 214 | 279 → 150 | 35 → 35 |
+| polygons invalid before snapping (earcut on the grid) | 4 → 5 | 7 → 6 | 10 → 10 |
+| all invalid after snapping (the two above): still invalid on the grid / touching only | – → 73 / 146 | – → 31 / 125 | – → 19 / 26 |
+| earcut on the grid exact (kept) | 331 → 179 | 182 → 157 | 42 → 42 |
+| rows with fallback triangles | 269 → 39 | 134 → 23 | 9 → 9 |
+| clockwise triangles (twice their area, grid units²) | 487 (4,590) → 78 (699) | 153 (4,528) → 28 (600) | 9 (751) → 9 (751) |
+| not covered exactly | 269 → 41 | 135 → 23 | 10 → 10 |
+| area error | 2.27e-5 → 1.50e-5 | 1.27e-7 → 0 | 1.66e-9 → 1.66e-9 |
+| points | 366,466 → 367,852 | 2,467,286 → 2,467,540 | 6,488,790 |
+| triangles | 290,010 → 291,514 | 1,587,981 → 1,588,253 | 3,433,084 |
+| stored MB (`map-sizes`) | 0.872 → 0.873 | 6.634 → 6.635 | 19.292 |
+
+| Liechtenstein | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| flagged | 47 → 12 | 7 → 3 | 3 → 3 |
+| invalid after snapping: still invalid on the grid / touching only | – → 4 / 8 | – → 2 / 2 | – → 3 / 1 |
+| earcut on the grid exact (kept) | 30 → 9 | 3 → 3 | 3 → 3 |
+| rows with fallback triangles | 19 → 3 | 4 → 0 | 1 → 1 |
+| clockwise triangles (twice their area) | 28 (254) → 4 (53) | 7 (228) → 0 | 1 (118) → 1 (118) |
+| not covered exactly | 19 → 3 | 4 → 0 | 1 → 1 |
+| area error | 0 → 0 | 0 → 0 | 0 → 0 |
+| points | 23,130 → 23,234 | 145,397 → 145,406 | 484,062 |
+| triangles | 21,407 → 21,524 | 93,534 → 93,542 | 236,652 |
+| invalid on the grid after the 1e-7 repair / repaired (vertices) / all the same | 39 / 28 (79) / 7 | 7 / 5 (9) / 0 | – |
+
+- **Monaco**: the tier-0 sea is repaired by putting 2 vertices back, so not covered
+  goes from 1 to 0 and the map has no fallback left.
+- **Data files**:
+  - v3: Monaco 193,532 → 193,596 bytes; Liechtenstein 1,970,150 → 1,970,278;
+    Luxembourg 29,891,400 → 29,893,832 (+0.008%).
+  - v2: byte-identical on the three maps (cmp).
+- **`Tri_codec` explicit triangles**: 0 before and after.
+- **Every polygon invalid after snapping but valid on the grid (touching only) is
+  exact** with earcut on the grid (0 inexact of 146, 125, 26). This is the measured
+  basis for allowing contacts.
+- **"Not covered exactly" counts rows** (pieces after shattering). At tier 1, 39 of the
+  41 are fallback rows; the other 2 are not (3 before: 269 − 266). They are presumably
+  polygons invalid before snapping, which earcut triangulates on the grid; this was not
+  checked one by one. The count of polygons invalid before snapping moves by one at
+  tiers 1 and 2 (4 → 5, 7 → 6). The repair changes which source stretch a kept ring
+  stands for; the cause was not looked at.
+- **Polygons still invalid on the grid** (Luxembourg; flagged and invalid before
+  snapping together; 40, 23 and 10 of them inexact):
+
+  | | tier 1 | tier 2 | tier 3 |
+  | :-- | --: | --: | --: |
+  | total | 73 | 31 | 19 |
+  | crossing, a ring onto itself | 47 | 27 | 15 |
+  | crossing, with a hole | 6 | – | – |
+  | overlap, a ring onto itself | 6 | – | 3 |
+  | overlap, with a hole | 2 | – | – |
+  | T-junctions only | 12 | 4 | 1 |
+
+  They are the class-(b) polygons whose defect survives into what simplification keeps
+  (necks and inlets narrower than the quantum), and the polygons already invalid before
+  snapping. Tier 3 is not simplified, so nothing can be put back there.
+
+  The repair's counters fit this. Not repaired: 221 − 148 = 73 at tier 1 and
+  34 − 3 = 31 at tier 2, equal to the still-invalid counts. The two counters, however,
+  count different things: the repair counts polygons before shattering; the snap counts
+  pieces and includes those invalid before snapping. So the equality supports the
+  reading but does not prove it.
+
+### Time
+
+Luxembourg v3, `render-chunks`, three rounds alternating before / after. The load
+average fell from 7.7 to 4.2 during the runs.
+
+| | before | after |
+| :-- | :-- | :-- |
+| whole build, s | 11.66, 11.09, 11.24 | 11.48, 11.84, 14.08 |
+| tier 1, s | 0.83, 0.86, 0.78 | 1.15, 1.24, 1.33 |
+| tier 2, s | 2.10, 2.04, 2.01 | 2.32, 2.37, 2.69 |
+
+- **v2 was not timed in alternation.** v2 output is byte-identical. The 1e-7 stage
+  shares the factored `segment_pairs`, and its in-process cost is the same before and
+  after (tier 1: 0.04 + 0.19–0.20 s before, 0.04 + 0.18–0.21 s after).
+- **Liechtenstein and Monaco were built once each.** Their tier times moved 2–4× in
+  both directions, at tier 3 too, which the change barely touches. That is load, not
+  the change.
+- **In-process cost of the grid stage** (summed over domains):
+  - tier 1: check 0.11–0.12 s, repair 0.29–0.34 s;
+  - tier 2: check 0.38–0.44 s, repair 0.02–0.03 s.
+
+  The 1e-7 stage keeps its cost (0.04 + 0.19 s and 0.21 + 0.06 s).
+- **Tier 3 should be unchanged**: it only adds `valid_on_grid` on the flagged
+  polygons. The third "after" round is slower at tier 3 too (2.58 against 2.21–2.27 s),
+  so part of its overhead is load.
+- **Synthetic polygon** (scaling; a large zigzag ring with holes, quantum 10 m,
+  vertices 4 m apart; a temporary executable, removed):
+
+  | n | vertices | `valid_on_grid` | `repair ~on_grid` |
+  | --: | --: | --: | --: |
+  | 12.5k | 14,512 | 0.014 s | 0.039 s (64 back) |
+  | 50k | 58,060 | 0.062 s | 0.163 s (246) |
+  | 200k | 232,240 | 0.282 s | 0.695 s (991) |
+  | 800k | 928,968 | 1.375 s | 2.978 s (3,958) |
+
+  Per 4× more vertices, `valid_on_grid` grows 4.4–4.9× and the repair 4.2–4.3×: near
+  linear.
+
+### Checks
+
+- **`dune build` and `dune test --build-dir _build-v3`** pass (exit 0; 327 "ok"
+  lines). The final run on the final sources was up to date. `test_grid.ml` is
+  unchanged and passes; the tier-level property is in `test_topology.ml`, with the
+  others. New property tests in `test/render/test_topology.ml`:
+  - **`valid_on_grid` against a brute force**: all pairs, angles by `atan2`. 3,666
+    random snapped polygons, 988 of them invalid, no disagreement.
+  - **On polygons valid on the grid**: earcut is exact, and `Tri_codec` encodes and
+    decodes them.
+  - **`repair ~on_grid`**:
+    - 2,917 random sources valid on the grid;
+    - every result valid on the grid;
+    - kept vertices a subsequence of the source's;
+    - every dropped vertex within tolerance of its kept segment;
+    - 438 invalid after Douglas–Peucker, all 438 repaired, 0 stuck.
+  - **`Tiers.transform_full` with grids of 100 m and 12 m** (polygons scaled up so that
+    snapping matters):
+    - 1,246 polygons; 389 invalid on the grid;
+    - 104 repaired, 285 with a source invalid there (15 repaired all the same);
+    - 0 stuck, 0 inconsistent;
+    - every result valid on the grid where the snapped source is.
+- **v3 lines (every non-fill group) identical** before and after, on every tier of the
+  three maps (a feature-by-feature comparison).
+- **Rust decoder differential** (`tricodec-rs/tests/v3.rs`, references from
+  `dump_decoded` on the new maps): Monaco 7 chunks, Liechtenstein 50, Luxembourg 701
+  (9,325,078 points, 15,938,553 indices). Bit for bit the OCaml codec's, whole chunks
+  and geometry prefixes; 9 tests pass.
+- **Browser** (Chrome headless, wasm decoder; Luxembourg v3; 800×600; 11 views):
+  - **Tier-1 views** (zoom 10 to 10.95; three centred on formerly clockwise woods and
+    residential areas): 137 to 395 pixels differ of 480,000, 73 to 160 beyond the
+    anti-aliasing tolerance. One-pixel gaps 5,744 to 12,527 before, net 1 to 13 fewer
+    after.
+  - **Tier-2 views** (zoom 12.5 to 13.95; three centred on formerly clockwise grass and
+    wood): 0 to 28 pixels differ, 0 to 5 beyond tolerance; gaps unchanged.
+  - **No errors.** The enlarged crops (the central 200×150 pixels, 4×, centred on a
+    vertex of a formerly clockwise triangle) show scattered single pixels along edges
+    where vertices were put back, and no artefact before or after. That the clockwise
+    triangles were hidden under the fill or its neighbours is inferred, not measured.
+
+### Not verified
+
+- **Île-de-France and France were not built.** The counts there, and the time on
+  polygons with very many vertices meeting at one point, were not measured. The pass
+  comparison is quadratic per point; only near-linear behaviour in general was tested.
+- **Rounds actually used** by the grid repair on real data were not counted (only stuck
+  = 0 under the cap of 32).
+- **No GPU rendering**: SwiftShader only.
+- **The remaining polygons were not checked one by one.** The area error after comes
+  from the fallback's remaining rows. That they are class (b), or invalid before
+  snapping, is inferred from the counters above.
+
+### Options for what is left (class (b), not done)
+
+- **Split a ring at a neck** where it crosses itself on the grid, or cancel opposite
+  edges that fold back within one ring. This changes topology (one feature becomes two
+  rings, or a thin inlet disappears) and moves no vertex.
+- **Drop sub-loops** smaller than the tolerance squared (tier 1: half enclose under
+  2.5 square quanta).
+- **Snap rounding** (Hobby): vertices at hot pixels. Robust but invents vertices.
+- **Keep the fallback** for these: 73, 31 and 19 polygons on Luxembourg (4, 2 and 3 on
+  Liechtenstein).
