@@ -835,7 +835,7 @@ let floor_div a b = if a >= 0 then a / b else -(((-a) + b - 1) / b)
    segments whose bounding box touches it, found by putting every segment in the cells
    of its bounding box: the same pieces, in the same order, in time proportional to
    the segments' cells. *)
-let clip_lines ~cell ?(cell_y = cell) (lines : Geom.Coords.t list) =
+let clip_lines ~cell (lines : Geom.Coords.t list) =
   let lines = Array.of_list lines in
   let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
   Array.iter
@@ -848,12 +848,12 @@ let clip_lines ~cell ?(cell_y = cell) (lines : Geom.Coords.t list) =
         y1 := max !y1 y
       done)
     lines;
-  let i0 = floor_div !x0 cell and i1 = floor_div !x1 cell and j0 = floor_div !y0 cell_y in
+  let i0 = floor_div !x0 cell and i1 = floor_div !x1 cell and j0 = floor_div !y0 cell in
   let width = i1 - i0 + 1 in
   (* Cell [i] (closed) touches the coordinates [a, b] for i in [floor ((a - 1) / cell),
      floor (b / cell)]. *)
   let range cell a b lo hi = (max lo (floor_div (a - 1) cell), min hi (floor_div b cell)) in
-  let j1 = floor_div !y1 cell_y in
+  let j1 = floor_div !y1 cell in
   let module Int_tbl = Hashtbl.Make (Int) in
   let cells = Int_tbl.create 64 in
   Array.iteri
@@ -861,7 +861,7 @@ let clip_lines ~cell ?(cell_y = cell) (lines : Geom.Coords.t list) =
       for s = 0 to Geom.Coords.length c - 2 do
         let xa = Geom.Coords.x c s and ya = Geom.Coords.y c s in
         let xb = Geom.Coords.x c (s + 1) and yb = Geom.Coords.y c (s + 1) in
-        let ia, ib = range cell (min xa xb) (max xa xb) i0 i1 and ja, jb = range cell_y (min ya yb) (max ya yb) j0 j1 in
+        let ia, ib = range cell (min xa xb) (max xa xb) i0 i1 and ja, jb = range cell (min ya yb) (max ya yb) j0 j1 in
         for j = ja to jb do
           for i = ia to ib do
             let key = ((j - j0) * width) + (i - i0) in
@@ -876,7 +876,7 @@ let clip_lines ~cell ?(cell_y = cell) (lines : Geom.Coords.t list) =
   List.filter_map
     (fun key ->
       let i = i0 + (key mod width) and j = j0 + (key / width) in
-      let r = { Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell_y; ymax = (j + 1) * cell_y } in
+      let r = { Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
       let b = Geom.Builder.create () in
       (* Segments in order (line, then segment): clip each run of consecutive ones. *)
       let run k first last = Clip.line r (Geom.Coords.sub lines.(k) ~pos:first ~len:(last - first + 2)) b in
@@ -894,10 +894,10 @@ let clip_lines ~cell ?(cell_y = cell) (lines : Geom.Coords.t list) =
 (* The pieces of a shape on the grid of [cell] units, or [None] when it lies in one cell.
    Pieces of polygons come with their cell and, per polygon of the piece, the polygon of
    the shape it was cut from. *)
-let shatter_full ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, polygons) : shape) :
+let shatter_full ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape) :
     (shape * (Clip.rect * int array) option) list option =
   let x0, y0, x1, y1 = bounds xs ys in
-  let i0 = floor_div x0 cell and i1 = floor_div x1 cell and j0 = floor_div y0 cell_y and j1 = floor_div y1 cell_y in
+  let i0 = floor_div x0 cell and i1 = floor_div x1 cell and j0 = floor_div y0 cell and j1 = floor_div y1 cell in
   if i0 = i1 && j0 = j1 then None
   else begin
     let c = Geom.Coords.of_arrays xs ys in
@@ -940,7 +940,7 @@ let shatter_full ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, p
         in
         if columns <> [] then
           for j = j0 to j1 do
-            let r = { Clip.xmin; xmax; ymin = j * cell_y; ymax = (j + 1) * cell_y } in
+            let r = { Clip.xmin; xmax; ymin = j * cell; ymax = (j + 1) * cell } in
             let b = Geom.Builder.create () in
             let src = Grow_int.create () in
             List.iter (fun (p, col) -> if Clip.polygon_in_column r col b then Grow_int.add src p) columns;
@@ -956,7 +956,7 @@ let shatter_full ~cell ?(cell_y = cell) ~outline_only ((closed, xs, ys, parts, p
         if closed then closed_rings
         else List.init (Array.length parts - 1) (fun k -> Geom.Coords.sub c ~pos:parts.(k) ~len:(parts.(k + 1) - parts.(k)))
       in
-      Some (List.map (fun l -> (of_multi_line l, None)) (clip_lines ~cell ~cell_y lines))
+      Some (List.map (fun l -> (of_multi_line l, None)) (clip_lines ~cell lines))
   end
 
 (* ---- The grid of map chunk format v3 ---- *)
@@ -967,6 +967,17 @@ let grid_x g lon = Float.to_int (Float.round (Map_pack.x_of_lon g.frame lon /. g
 let grid_y g lat = Float.to_int (Float.round (Map_pack.y_of_lat g.frame lat /. g.quantum))
 let lon_of_grid g x = Float.to_int (Float.round (Mercator.lon_of_x ((float x *. g.quantum) +. g.frame.origin_x) *. 1e7))
 let lat_of_grid g y = Float.to_int (Float.round (Mercator.lat_of_y ((float y *. g.quantum) +. g.frame.origin_y) *. 1e7))
+
+(* Square cells of grid_m Mercator metres (the quantum is in Mercator metres too): grid_px
+   pixels on the screen at the tier's detail zoom, whatever the frame's latitude, up to
+   the rounding to a whole number of quanta. The cells in 1e-7 degree were as wide but
+   1 / cos lat times as tall; squares of their area (sides of grid_m / sqrt (cos lat0),
+   lat0 the frame's origin's) were measured too (bench/m10-france.md, "Square cells
+   adopted"). *)
+let grid_cell g tier = int_of_float (Float.round (grid_m tier /. g.quantum))
+
+let grid_cell_origin g =
+  (-Float.to_int (Float.round (g.frame.origin_x /. g.quantum)), -Float.to_int (Float.round (g.frame.origin_y /. g.quantum)))
 
 type snap_stats = {
   rings : int array;
@@ -994,8 +1005,12 @@ type snap_stats = {
   grid_invalid : int array;
   grid_contacts : int array;
   grid_valid_inexact : int array;
+  pieces_inexact : int array;
+  kept_whole : int array;
+  kept_whole_too_big : int array;
   mutable diagnostic_ns : int;
   mutable fallback_ns : int;
+  mutable pieces_ns : int;
 }
 
 let new_snap_stats () =
@@ -1026,8 +1041,12 @@ let new_snap_stats () =
     grid_invalid = z ();
     grid_contacts = z ();
     grid_valid_inexact = z ();
+    pieces_inexact = z ();
+    kept_whole = z ();
+    kept_whole_too_big = z ();
     diagnostic_ns = 0;
     fallback_ns = 0;
+    pieces_ns = 0;
   }
 
 let add_snap_stats ~into s =
@@ -1057,6 +1076,10 @@ let add_snap_stats ~into s =
   add into.grid_invalid s.grid_invalid;
   add into.grid_contacts s.grid_contacts;
   add into.grid_valid_inexact s.grid_valid_inexact;
+  add into.pieces_inexact s.pieces_inexact;
+  add into.kept_whole s.kept_whole;
+  add into.kept_whole_too_big s.kept_whole_too_big;
+  into.pieces_ns <- into.pieces_ns + s.pieces_ns;
   into.diagnostic_ns <- into.diagnostic_ns + s.diagnostic_ns;
   into.fallback_ns <- into.fallback_ns + s.fallback_ns
 
@@ -1348,6 +1371,32 @@ let fallback_polygon (st : snap_stats) ~cls ~gx ~gy ~sx ~sy rings =
       `Fallback (Grow_int.to_array kept)
     end
 
+(* How far the triangles [tris] of a row are from covering it exactly, in twice the area
+   (grid units squared): the difference between their signed sum and the polygons' area
+   (outer rings minus holes), plus twice the area of the clockwise ones (each overdraws
+   its area and counts against the sum). 0 when exact. *)
+let row_error ((_, xs, ys, parts, polygons) : shape) tris =
+  let want = ref 0 in
+  for p = 0 to Array.length polygons - 2 do
+    for k = polygons.(p) to polygons.(p + 1) - 1 do
+      let a = abs (ring_area2 xs ys parts.(k) (parts.(k + 1) - parts.(k))) in
+      want := !want + if k = polygons.(p) then a else -a
+    done
+  done;
+  let got = ref 0 and cw = ref 0 in
+  for t = 0 to (Array.length tris / 3) - 1 do
+    let o = orient2 xs ys tris.(3 * t) tris.((3 * t) + 1) tris.((3 * t) + 2) in
+    got := !got + o;
+    if o < 0 then cw := !cw - o
+  done;
+  abs (!got - !want) + (2 * !cw)
+
+(* The triangles the chunk builder gives a row: [fallback] when there are, else earcut on
+   its points (Build.triangles on the whole row, as Chunk_build). *)
+let row_tris ((_, xs, ys, parts, polygons) : shape) fallback =
+  if fallback <> [||] then fallback
+  else Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list parts) (Array.to_list polygons))
+
 (* The triangles of a row whose polygon [p] has the positions before snapping [src p]
    ([None]: earcut on the grid points, as the chunk builder does), or [[||]] when no
    polygon uses the fallback (the chunk builder then triangulates the row). *)
@@ -1488,36 +1537,34 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
   let cell =
     match grid with
     | None -> int_of_float (Float.round (grid_m tier /. unit_m))
-    | Some (g, _) -> int_of_float (Float.round (grid_m tier /. g.quantum))
+    | Some (g, _) -> grid_cell g tier
   in
   (* On the grid, the cells are aligned on the origin of Mercator coordinates (the grid
      point nearest to it), as they are in 1e-7 degree without a grid, not on the frame's
-     origin: else every tier would be cut through the middle of the map. They are as
-     tall as the cells in 1e-7 degree are at the frame's latitude (grid_m / cos lat
-     Mercator metres; as wide, grid_m), so that shattering makes as many pieces. *)
+     origin: else every tier would be cut through the middle of the map. They are square
+     ({!grid_cell}). *)
   let shatter ~cell ~outline_only shape =
     match grid with
     | None -> shatter_full ~cell ~outline_only shape
     | Some (g, _) ->
-        let ox = Float.to_int (Float.round (g.frame.origin_x /. g.quantum))
-        and oy = Float.to_int (Float.round (g.frame.origin_y /. g.quantum)) in
-        let cell_y = int_of_float (Float.round (grid_m tier *. g.frame.units_per_metre /. g.quantum)) in
+        (* Shifted so that the cells' corner is at 0, then back. *)
+        let cx, cy = grid_cell_origin g in
         let shift dx dy ((closed, xs, ys, parts, polygons) : shape) : shape =
           (closed, Array.map (fun x -> x + dx) xs, Array.map (fun y -> y + dy) ys, parts, polygons)
         in
         let _, xs, ys, _, _ = shape in
         let x0, y0, x1, y1 = bounds xs ys in
-        if floor_div (x0 + ox) cell = floor_div (x1 + ox) cell && floor_div (y0 + oy) cell_y = floor_div (y1 + oy) cell_y
+        if floor_div (x0 - cx) cell = floor_div (x1 - cx) cell && floor_div (y0 - cy) cell = floor_div (y1 - cy) cell
         then None
         else
           let back (piece, info) =
-            ( shift (-ox) (-oy) piece,
+            ( shift cx cy piece,
               Option.map
                 (fun ((r : Clip.rect), src) ->
-                  ({ Clip.xmin = r.xmin - ox; xmax = r.xmax - ox; ymin = r.ymin - oy; ymax = r.ymax - oy }, src))
+                  ({ Clip.xmin = r.xmin + cx; xmax = r.xmax + cx; ymin = r.ymin + cy; ymax = r.ymax + cy }, src))
                 info )
           in
-          Option.map (List.map back) (shatter_full ~cell ~cell_y ~outline_only (shift ox oy shape))
+          Option.map (List.map back) (shatter_full ~cell ~outline_only (shift (-cx) (-cy) shape))
   in
   match simplified with
   | None -> ([], false)
@@ -1530,11 +1577,12 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
       | Some sn -> (
           let shape = sn.shape in
           let flagged = Array.exists Fun.id sn.flagged in
-          let whole () =
+          (* [?st]: the counters, those of the grid by default. *)
+          let whole ?st () =
             match grid with
-            | Some (_, st) when flagged ->
+            | Some (_, gst) when flagged ->
                 let _, _, _, parts, polygons = shape in
-                row_triangles st ~cls shape (fun p ->
+                row_triangles (Option.value st ~default:gst) ~cls shape (fun p ->
                     if sn.flagged.(p) then
                       let v0 = parts.(polygons.(p)) and v1 = parts.(polygons.(p + 1)) in
                       Some (Array.sub sn.src_x v0 (v1 - v0), Array.sub sn.src_y v0 (v1 - v0))
@@ -1545,8 +1593,9 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
           else
             match shatter ~cell ~outline_only:(not fill) shape with
             | None -> ([ (shape, whole ()) ], false)
-            | Some pieces ->
-                ( List.map
+            | Some pieces -> (
+                let rows =
+                  List.map
                     (fun (piece, info) ->
                       match (grid, info) with
                       | Some (g, st), Some (rect, src) when flagged ->
@@ -1564,8 +1613,35 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
                           if t <> [||] then st.fallback_pieces.(cls) <- st.fallback_pieces.(cls) + 1;
                           (piece, t)
                       | _ -> (piece, [||]))
-                    pieces,
-                  true )))
+                    pieces
+                in
+                (* On the grid, a fill kept whole when its pieces are covered worse. *)
+                match grid with
+                | Some (_, st) when fill && closed ->
+                    let t0 = now_ns () in
+                    let err = List.fold_left (fun e (piece, t) -> e + row_error piece (row_tris piece t)) 0 rows in
+                    let r =
+                      if err = 0 then (rows, true)
+                      else begin
+                        st.pieces_inexact.(cls) <- st.pieces_inexact.(cls) + 1;
+                        (* Tried with counters of its own (the fallback's count the rows
+                           kept; the pieces have been counted). *)
+                        let wt = whole ~st:(new_snap_stats ()) () in
+                        let _, xs, _, _, _ = shape in
+                        if row_error shape (row_tris shape wt) >= err then (rows, true)
+                        else if Array.length xs > Map_chunk.max_u16_points then begin
+                          st.kept_whole_too_big.(cls) <- st.kept_whole_too_big.(cls) + 1;
+                          (rows, true)
+                        end
+                        else begin
+                          st.kept_whole.(cls) <- st.kept_whole.(cls) + 1;
+                          ([ (shape, whole ()) ], false)
+                        end
+                      end
+                    in
+                    st.pieces_ns <- st.pieces_ns + (now_ns () - t0);
+                    r
+                | _ -> (rows, true))))
 
 let transform ?grid ?topo tier ~cls shape =
   let l, cut = transform_full ?grid ?topo tier ~cls shape in

@@ -59,11 +59,12 @@
     simplification and the size tests (unchanged, on the source coordinates), every
     vertex is projected to the map's frame ({!Map_format.Map_pack.x_of_lon}) and rounded
     to the nearest multiple of the tier's quantum ([round (x / q)], an integer: the same
-    grid in every chunk), then cleaned ({!snap}); the shapes are then shattered on cells
-    of [round (grid_m / q)] grid units wide and [round (grid_m / cos lat / q)] tall ([lat]
-    the frame's origin's: as tall as the cells in 1e-7 degree there), aligned on the grid
-    point nearest to the Mercator origin (their sides on the grid), whose cut points are grid points too ({!Spatial_geom.Clip} rounds them to
-    integers) shared by both cells, and the chunk builder triangulates the grid points
+    grid in every chunk), then cleaned ({!snap}); the shapes are then shattered on square
+    cells of [round (grid_m / q)] grid units ([grid_px] pixels at the tier's detail zoom
+    at any latitude; {!grid_cell}), aligned on the
+    grid point nearest to the Mercator origin (their sides on the grid;
+    {!grid_cell_origin}), whose cut points are grid points too ({!Spatial_geom.Clip}
+    rounds them to integers) shared by both cells, and the chunk builder triangulates the grid points
     themselves: what is triangulated, stored and drawn are the same points. The tier
     table's [lons] and [lats] then hold the grid coordinates (its box and Hilbert key stay
     in 1e-7 degree).
@@ -184,6 +185,17 @@ val lon_of_grid : grid -> int -> int
 
 val lat_of_grid : grid -> int -> int
 
+val grid_cell : grid -> tier -> int
+(** The side of the tier's shattering cells on the grid, in grid units: square,
+    [round (grid_m tier /. quantum)], that is [grid_m] Mercator metres ([grid_px] screen
+    pixels at the tier's detail zoom) up to half a quantum, whatever the frame (cells in
+    1e-7 degree, without a grid, are [grid_m] wide and [1 / cos lat] times as tall). *)
+
+val grid_cell_origin : grid -> int * int
+(** A corner of the cells on the grid: the grid point nearest to the Mercator origin,
+    [(- round (origin_x /. quantum), - round (origin_y /. quantum))]. Cell [(i, j)] is
+    [x0 + i * side <= x <= x0 + (i + 1) * side], and the same in [y]. *)
+
 type snap_stats = {
   rings : int array;  (** Per class: rings snapped (of fills and of outlines). *)
   rings_dropped : int array;  (** Outer rings (and outlines) collapsed: their polygon dropped with its holes. *)
@@ -237,8 +249,17 @@ type snap_stats = {
   grid_valid_inexact : int array;
       (** Of those, the polygons that earcut on the grid does not cover exactly (never
           expected). *)
+  pieces_inexact : int array;
+      (** Shattered fill features with a piece that its triangles (earcut on the grid, or
+          the fallback's) do not cover exactly. *)
+  kept_whole : int array;
+      (** Of those, the features kept whole: covered better so (see {!transform_full}). *)
+  kept_whole_too_big : int array;
+      (** Of those, the features that would have been kept whole but for their size (more
+          points than a chunk holds): shattered all the same. *)
   mutable diagnostic_ns : int;  (** Time in the self-intersection and rings-meeting tests. *)
   mutable fallback_ns : int;  (** Time triangulating rows with the fallback. *)
+  mutable pieces_ns : int;  (** Time checking the coverage of fill pieces. *)
 }
 
 val new_snap_stats : unit -> snap_stats
@@ -352,7 +373,19 @@ val build : ?lines:Table.t -> ?grid:grid -> Db.t -> Build.tables -> index:int ->
 
 val transform_full :
   ?grid:grid * snap_stats -> ?topo:topo_stats -> tier -> cls:int -> shape -> (shape * int array) list * bool
-(** {!transform}, each shape with its fallback triangles ([[||]]: none). *)
+(** {!transform}, each shape with its fallback triangles ([[||]]: none).
+
+    With [~grid], a fill (without outline) is shattered unless that covers it worse:
+    each piece's triangles (those the chunk builder will use: the fallback's, or earcut
+    on the grid points) are checked against the piece; when one is not exact, the whole
+    feature's are too, and the feature is kept whole when its error (twice the area by
+    which the signed sum of its triangles misses its polygons', plus twice the area of
+    its clockwise triangles) is smaller than the pieces' together and it fits a chunk
+    ({!Map_format.Map_chunk.max_u16_points}). Clipping on the grid can make a piece
+    invalid where the polygon is not: a cut point rounded to the grid moves an edge
+    across a vertex less than a unit from it, a vertex on the cell's border meets the
+    border edge of its own piece (a T-junction), or the pieces of a polygon that
+    snapping made invalid have no valid source for the fallback. *)
 
 val transform : ?grid:grid * snap_stats -> ?topo:topo_stats -> tier -> cls:int -> shape -> shape list * bool
 (** [transform tier ~cls shape]: the row function of {!build}, for tests: the shapes
@@ -361,10 +394,10 @@ val transform : ?grid:grid * snap_stats -> ?topo:topo_stats -> tier -> cls:int -
     shattered. [~topo]: where the fill polygons kept valid are counted. With [~grid], snapped to it ({!snap}, the
     shapes in grid coordinates) and shattered on the grid. *)
 
-val clip_lines : cell:int -> ?cell_y:int -> Spatial_geom.Geom.Coords.t list -> Spatial_geom.Geom.Multi_line.t list
+val clip_lines : cell:int -> Spatial_geom.Geom.Coords.t list -> Spatial_geom.Geom.Multi_line.t list
 (** [clip_lines ~cell lines]: the pieces of the polylines in each cell of the grid of
     [cell] units within their bounding box, one multi-line per cell that has pieces, by
     rows of cells from the bottom, each from the left: the same as
     {!Spatial_geom.Clip.line} on every line, cell after cell, but in time proportional
     to the cells that each segment's bounding box covers, not to cells × vertices (how
-    lines and outlines are shattered). [cell_y] (default [cell]): the cells' height. *)
+    lines and outlines are shattered). *)

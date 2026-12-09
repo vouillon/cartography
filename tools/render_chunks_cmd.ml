@@ -177,8 +177,12 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
             Printf.printf
               "      grid: polygons invalid on the grid (crossing, overlap, T-junction) %s; touching only (valid on the grid) %s, of which earcut inexact %s\n"
               (by_class g.grid_invalid) (by_class g.grid_contacts) (by_class g.grid_valid_inexact);
-            Printf.printf "      grid: %.2f s in the self-intersection tests, %.2f s in the fallback (summed over domains)\n"
-              (float g.diagnostic_ns *. 1e-9) (float g.fallback_ns *. 1e-9)
+            Printf.printf
+              "      pieces: shattered fills with a piece not covered exactly %s; kept whole (covered better so) %s; too big to keep whole %s\n"
+              (by_class g.pieces_inexact) (by_class g.kept_whole) (by_class g.kept_whole_too_big);
+            Printf.printf
+              "      grid: %.2f s in the self-intersection tests, %.2f s in the fallback, %.2f s checking pieces (summed over domains)\n"
+              (float g.diagnostic_ns *. 1e-9) (float g.fallback_ns *. 1e-9) (float g.pieces_ns *. 1e-9)
           end;
           let f = s.fills in
           let a2 = Array.fold_left ( + ) 0 f.area2 and e2 = Array.fold_left ( + ) 0 f.area2_error in

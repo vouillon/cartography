@@ -96,7 +96,9 @@ document "Map Chunk Format v3", phases 1 and 2): the geometry chunks are `OSMCHU
 (`osm/render/format/map_chunk_v3.mli`): points on a grid of the tier's quantum
 (10 m for tiers 0 and 1, 1 m for tier 2, 0.1 m for tier 3, in chunk-local integers;
 since 2026-12-08 the builder snaps to it before shattering and triangulating, `tiers.mli`,
-"The grid of format v3"), one
+"The grid of format v3"; since 2026-12-09 it shatters on square cells of the tier's
+`grid_px` screen pixels at its detail zoom, whatever the latitude, where format 2's cells
+in degrees are 1 / cos lat times taller than wide), one
 anchor per feature and zigzag deltas, in split-stream Rice (`rice32.mli`: per block of
 32 values a parameter k, the k-bit remainders packed as BP32 packs a block, the
 quotients in unary in a stream of their own, the rare quotients of 16 or more in a
@@ -105,7 +107,7 @@ them); the part lengths BP32-packed (`bp32.mli`); the closing vertex and
 the breaks between parts are not stored (each group's layout says how to rebuild them:
 `Raw`, `Open`, `Closed`); triangles as in format 2; the feature metadata (OSM type,
 piece, id) RLE- and delta-coded, decoded only when asked
-(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 29.9 MB instead of 93.3 MB.
+(`Map_chunk_v3.read_metadata`). Luxembourg's data file is 30.1 MB instead of 93.3 MB.
 
 *Chunk layout* (since the container change of 2026-12-08; the spec's §4.1): not the
 section container of the other files, but a 76-byte header (magic, version 4, the 8

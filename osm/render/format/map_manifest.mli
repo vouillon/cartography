@@ -122,7 +122,10 @@ type tier = {
   min_zoom : float;
   max_zoom : float;  (** [infinity] for the last tier. *)
   tolerance_m : float;  (** Simplification tolerance, Mercator metres (0: none). *)
-  grid_m : float;  (** Cell of the grid oversized features are cut on, Mercator metres. *)
+  grid_m : float;
+      (** Cell of the grid oversized features are cut on, Mercator metres: its width (format
+          2, cells in degrees, taller than wide away from the equator), its side (format 3,
+          square cells on the tier's grid). Informational: no reader depends on it. *)
   chunk_first : int;
   chunk_count : int;
 }

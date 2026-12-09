@@ -910,7 +910,82 @@ let check_labels name (m : Map_manifest.t) src =
       end)
     per_tier
 
+(* Format v3's tier tables (grid integers), per tier:
+   - shattering cells: square, of side Tiers.grid_cell, with a corner at
+     Tiers.grid_cell_origin: every piece (row with piece > 0) lies in one cell (a point
+     on a side belongs to both cells);
+   - coverage, as the chunk builder triangulates (the row's fallback triangles, else
+     earcut on its points): the fill rows not covered exactly (a clockwise triangle, or
+     the triangles' signed area not the polygons'), at most as many as known for the maps
+     of the tests (the cells, the triangulator or the repair made worse otherwise), and
+     none in the wood of the Grünewald (Luxembourg, relation 17875238), which square cells
+     once painted over its clearings. *)
+let known_inexact = [ ("monaco", [| 0; 0; 0; 0 |]); ("liechtenstein", [| 0; 3; 0; 1 |]); ("luxembourg", [| 0; 40; 23; 10 |]) ]
+
+let check_v3_rows name ~base db (m : Map_manifest.t) =
+  let grunewald = ref 0 and grunewald_inexact = ref 0 in
+  Array.iteri
+    (fun k _ ->
+      let g = { Tiers.frame = m.frame; quantum = Chunk_build.v3_quantum k } in
+      let side = Tiers.grid_cell g Tiers.defaults.(k) and cx, cy = Tiers.grid_cell_origin g in
+      let fd a = if a >= 0 then a / side else -((-a + side - 1) / side) in
+      let pieces = ref 0 and outside = ref 0 and fills = ref 0 and inexact = ref 0 in
+      let open Tiers.Feature in
+      Q.scan (Db.table db (Printf.sprintf "render/tier%d" k) ~def)
+      |> Q.iter_rows (fun r ->
+          let xs = Array.of_list (Row.get r lons) and ys = Array.of_list (Row.get r lats) in
+          if Row.get r piece > 0 then begin
+            incr pieces;
+            let x0 = Array.fold_left min max_int xs and x1 = Array.fold_left max min_int xs in
+            let y0 = Array.fold_left min max_int ys and y1 = Array.fold_left max min_int ys in
+            if fd (x0 - cx) <> fd (x1 - cx - 1) && x1 > x0 || fd (y0 - cy) <> fd (y1 - cy - 1) && y1 > y0 then incr outside
+          end;
+          let cls_ = Row.get r cls in
+          if Row.get r closed && Style.has_fill cls_ then begin
+            incr fills;
+            let parts_ = Array.of_list (Row.get r parts) and polys = Array.of_list (Row.get r polygons) in
+            let t =
+              match Row.get r fallback with
+              | [] -> Array.of_list (Build.triangles (Row.get r lons) (Row.get r lats) (Row.get r parts) (Row.get r polygons))
+              | l -> Array.of_list l
+            in
+            let want = ref 0 in
+            for p = 0 to Array.length polys - 2 do
+              for q = polys.(p) to polys.(p + 1) - 1 do
+                let a = abs (Tiers.ring_area2 xs ys parts_.(q) (parts_.(q + 1) - parts_.(q))) in
+                want := !want + if q = polys.(p) then a else -a
+              done
+            done;
+            let got = ref 0 and cw = ref false in
+            for j = 0 to (Array.length t / 3) - 1 do
+              let a = t.(3 * j) and b = t.((3 * j) + 1) and d = t.((3 * j) + 2) in
+              let o = ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) in
+              if o < 0 then cw := true;
+              got := !got + o
+            done;
+            let bad = !cw || !got <> !want in
+            if bad then incr inexact;
+            if Row.get r osm_type = "relation" && Row.get r osm_id = 17875238 then begin
+              incr grunewald;
+              if bad then incr grunewald_inexact
+            end
+          end);
+      check
+        (Printf.sprintf "%s: tier %d: square cells of %d grid units, each of the %d pieces in one cell" name k side !pieces)
+        (!outside = 0) (Printf.sprintf "%d pieces over two cells" !outside);
+      match List.assoc_opt base known_inexact with
+      | Some max ->
+          check
+            (Printf.sprintf "%s: tier %d: %d fill rows not covered exactly of %d (at most %d)" name k !inexact !fills max.(k))
+            (!inexact <= max.(k)) ""
+      | None -> Printf.printf "     tier %d: %d fill rows not covered exactly of %d\n" k !inexact !fills)
+    m.tiers;
+  if !grunewald > 0 then
+    check (Printf.sprintf "%s: the Grünewald wood (relation 17875238) covered exactly in its %d rows" name !grunewald)
+      (!grunewald_inexact = 0) (Printf.sprintf "%d rows not" !grunewald_inexact)
+
 let check_map ?(v3 = false) name db ~tables ~dir =
+  let base = name in
   let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
   let name = if v3 then name ^ " (format v3)" else name in
   let c0 = Sys.time () in
@@ -998,10 +1073,12 @@ let check_map ?(v3 = false) name db ~tables ~dir =
       for q = 0 to Map_chunk.points c - 1 do
         let x = c.points.{2 * q} and y = c.points.{(2 * q) + 1} in
         if not (Map_pack.is_break x) then
+          (* Format v3's box is exact on the grid, the f32 points of to_chunk are not: each
+             is off by up to half an f32 ulp of its value relative to the origin (2^-24
+             relative; 1.6 mm in a tier-3 chunk 117 km tall). *)
+          let ex = if v3 then 1e-3 +. (Float.abs x *. 6e-8) else 0. and ey = if v3 then 1e-3 +. (Float.abs y *. 6e-8) else 0. in
           let x = x +. c.origin_x and y = y +. c.origin_y in
-          (* Format v3's box is exact on the grid, the f32 points of to_chunk are not. *)
-          let e = if v3 then 1e-3 else 0. in
-          if x < b.min_x -. e || x > b.max_x +. e || y < b.min_y -. e || y > b.max_y +. e then incr outside
+          if x < b.min_x -. ex || x > b.max_x +. ex || y < b.min_y -. ey || y > b.max_y +. ey then incr outside
       done)
     chunks;
   check (name ^ ": chunk boxes contain their points") (!outside = 0) (string_of_int !outside);
@@ -1176,6 +1253,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
       check (Printf.sprintf "%s: tier %d: each of its %d rows in exactly one chunk" name k (Table.length table)) (same && !wrong_tier = 0)
         (Printf.sprintf "%d distinct expected, %d found" (Hashtbl.length expected) (Hashtbl.length found)))
     m.tiers;
+  if v3 then check_v3_rows name ~base db m;
   (* Tree search on the real manifest. *)
   let rnd = Random.State.make [| 5 |] in
   let f = m.frame in

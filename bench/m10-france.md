@@ -3963,6 +3963,10 @@ every process capped at 2 GB; Île-de-France and France were not built. **Not ad
 the code is as before** (HEAD d206ecf). The patch, with its tests, is kept outside the
 repository, in `osm-ng-scratch/v3/square/square-cells.patch`.)
 
+*Superseded the same day: square cells were adopted, with a side measured at 50° and 65°
+(below, "Square cells adopted"). This section stays as the record of the first
+measurement, at 50° only.*
+
 ### What was tried
 
 - **Cells**: square on the grid, side `round(grid_m · sqrt(units_per_metre) / q)` (the
@@ -4164,3 +4168,332 @@ keep whole") was never reached, on the maps or in a test.
 exact (or the T-junction vertex inserted into the border edge), a clipper that does not
 make crossings when it rounds, or the fallback triangulating the piece before its cut
 points are rounded.
+
+## Square cells adopted
+
+(December 9, format v3 only. The user's decision, reversing "Square cells, not adopted"
+above, which was measured at 50° only: the cells in 1e-7 degree are a fixed width in
+longitude and a fixed height in latitude, so on a Mercator screen they are `1 / cos lat`
+times taller than wide (1.55 at Luxembourg, 2.4 in Iceland, 2.9 at 70°), and a view, a
+screen rectangle, fetches chunk area it does not show. Square cells are adopted with the
+"keep whole" fix; the side was left to measurement, on Luxembourg (50°) and Iceland
+(63.4–66.5° N). **Adopted: squares of `grid_m`, the same number of screen pixels at every
+latitude** ("fixed pixels"). v2 is byte-identical. Every process capped at 2 GB (the
+Iceland import at 3 GB); Île-de-France and France were not built.)
+
+### The two sides, in grid units
+
+- **The grid.** `Tiers.grid_x` is `round (Map_pack.x_of_lon frame lon / q)`, and
+  `Map_pack.x_of_lon` is `Mercator.x_of_lon lon - origin_x`: frame coordinates are
+  Mercator metres from the frame's origin, not scaled to the ground. The quantum `q`
+  (`Chunk_build.v3_quantum`: 10, 10, 1, 0.1 m at tiers 0 to 3) is therefore in Mercator
+  metres, and a grid unit is `q · cos lat` ground metres where the data lies.
+  `units_per_metre` is `1 / cos lat0`, `lat0` the latitude of the frame's origin (the
+  centre of the extent, rounded to a metre).
+- **`grid_m`** is `grid_px · pixel_m detail_zoom` (1024 pixels), Mercator metres: 1,252 km,
+  78.3 km, 9.78 km and 2.45 km at tiers 0 to 3.
+- **The cells before** (at HEAD): `round (grid_m / q)` units wide and `round (grid_m ·
+  units_per_metre / q)` tall, the cells in 1e-7 degree at `lat0`. Luxembourg (`lat0`
+  49.81°, ×1.550) tier 3: 24,460 × 37,906 units (1024 × 1587 px at z16); Iceland (`lat0`
+  65.00°, ×2.366): 24,460 × 57,880 (1024 × 2423 px).
+- **Equal area** (the patch of the morning): `round (grid_m · sqrt units_per_metre / q)`,
+  that is `grid_m / sqrt (cos lat0)` Mercator metres, the area of the cells before.
+  Tier 3: Luxembourg 30,450 units (1275 px), Iceland 37,626 (1575 px). It depends on the
+  frame: two maps of one place cut it differently.
+- **Fixed pixels** (adopted): `round (grid_m / q)` units, `grid_m` Mercator metres to half
+  a quantum, `grid_px` screen pixels at the detail zoom whatever the frame: 125,234,
+  7,827, 9,784 and 24,460 units at tiers 0 to 3 (1024.00, 1023.98, 1024.01, 1024.01 px).
+  On the ground a side is `grid_m · cos lat`, and a cell has `cos lat0` times the area of
+  a cell before (0.645 at Luxembourg, 0.423 in Iceland).
+- **The corner** of the cells is the grid point nearest the Mercator origin, `(- round
+  (origin_x / q), - round (origin_y / q))`, as before: within half a quantum of it. So
+  the cells of two frames coincide up to that half quantum, and up to the rounding of the
+  side (24,460 units for 24,459.8 at tier 3: 0.02 m per cell).
+
+### The northern extract
+
+- **Data**: Geofabrik's `iceland-latest.osm.pbf`, downloaded 2026-12-09 (65,027,502 bytes; 10.6
+  million nodes, 539,512 ways, 31,438 relations), in `osm-ng-scratch/v3/north/pbf/`.
+- **Database**: `osmq load --memory 1G iceland-latest.osm.pbf iceland.db` (2.4 s, peak
+  0.2 GB), then `osmq assemble --memory 1G iceland.db` (17.9 s, 15.4 s user, peak 0.47 GB; the sea
+  from the header's rectangle: 18,357 pieces), with the HEAD binary, each under `capped
+  3G`. It is kept as built in `osm-ng-scratch/v3/north/dbs/iceland.db` (378 MB); the
+  builds ran on a copy, `iceland-work.db`, which holds the tier tables.
+- **The frame**: 1,161 × 811 km of Mercator extent, latitudes 63.42 to 66.50 (`1 / cos`
+  2.24 to 2.51), much of it sea.
+
+### Sizes
+
+Current cells (HEAD) → equal area → fixed pixels, both with the keep-whole fix. MB =
+10^6 bytes, from `osmq map-sizes`; the counts from `render-chunks`; pieces are the rows of
+shattered features (rows − features kept + features shattered). Tier 0 of Luxembourg is
+one chunk, unchanged.
+
+| Luxembourg | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| geometry prefixes MB | 0.755 / 0.758 / 0.756 | 5.873 / 5.872 / 5.895 | 17.449 / 17.426 / 17.577 |
+| rows | 30,560 / 30,762 / 30,618 | 204,476 / 204,458 / 206,533 | 542,965 / 541,507 / 552,549 |
+| features shattered | 362 / 556 / 410 | 8,929 / 8,898 / 10,671 | 36,924 / 35,520 / 43,316 |
+| pieces (per shattered feature) | 716 / 1,112 / 822 (1.98 / 2.00 / 2.00) | 18,515 / 18,466 / 22,314 (2.07 / 2.08 / 2.09) | 80,764 / 77,902 / 96,740 (2.19 / 2.19 / 2.23) |
+| GPU points | 367,852 / 368,903 / 368,102 | 2,467,540 / 2,467,219 / 2,476,400 | 6,488,790 / 6,481,540 / 6,528,853 |
+| triangles | 291,514 / 291,893 / 291,612 | 1,588,253 / 1,588,214 / 1,591,200 | 3,433,084 / 3,430,406 / 3,446,378 |
+| chunks | 28 / 29 / 28 | 185 / 185 / 186 | 487 / 486 / 491 |
+| chunk kB, min / median / max | 28.8/30.5/31.5 · 0.5/30.5/31.6 · 29.5/30.5/31.5 | 18.2/35.1/36.6 · 18.4/35.2/37.0 · 11.5/35.1/36.4 | 5.9/39.5/44.6 · 18.1/39.5/44.6 · 2.0/39.5/44.3 |
+
+| Iceland | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: | --: |
+| geometry prefixes MB | 0.322 / 0.323 / 0.326 | 6.051 / 6.050 / 6.096 | 23.865 / 23.839 / 24.544 | 49.599 / 49.434 / 54.974 |
+| geometry MB (prefix and tail) | 0.356 / 0.358 / 0.360 | 6.318 / 6.316 / 6.371 | 24.781 / 24.747 / 25.543 | 51.618 / 51.450 / 57.457 |
+| rows | 20,914 / 21,034 / 21,183 | 91,265 / 91,346 / 94,359 | 329,674 / 329,170 / 372,409 | 835,773 / 831,437 / 1,146,410 |
+| features shattered | 95 / 210 / 359 | 4,545 / 4,674 / 7,061 | 38,032 / 38,470 / 48,812 | 91,368 / 87,422 / 109,111 |
+| pieces (per shattered feature) | 189 / 424 / 722 (1.99 / 2.02 / 2.01) | 9,619 / 9,829 / 15,229 (2.12 / 2.10 / 2.16) | 104,315 / 104,249 / 157,830 (2.74 / 2.71 / 3.23) | 472,823 / 464,541 / 801,203 (5.17 / 5.31 / 7.34) |
+| GPU points | 100,426 / 100,781 / 101,542 | 2,830,844 / 2,830,306 / 2,845,847 | 9,691,970 / 9,682,348 / 9,882,264 | 15,869,447 / 15,829,212 / 17,170,995 |
+| triangles | 43,983 / 44,129 / 44,517 | 2,467,124 / 2,466,900 / 2,473,659 | 6,713,291 / 6,712,261 / 6,790,108 | 9,574,056 / 9,567,401 / 10,136,446 |
+| chunks | 10 / 10 / 10 | 198 / 199 / 199 | 662 / 662 / 678 | 1,119 / 1,116 / 1,248 |
+| chunk kB, min / median / max | 20.2/35.9/38.9 · 20.5/36.1/39.0 · 23.2/36.1/38.8 | 19.0/31.4/38.0 · 19.2/31.3/38.3 · 22.5/31.4/38.7 | 27.1/36.6/41.9 · 25.0/36.7/42.1 · 28.8/36.7/42.1 | 4.3/46.0/55.0 · 31.9/45.7/54.5 · 1.9/45.4/53.1 |
+
+- **Data files**:
+
+  | Map | current cells | equal area | fixed pixels |
+  | :-- | --: | --: | --: |
+  | Luxembourg | 29,893,832 | 29,865,928 (−0.09%) | 30,087,240 (+0.65%) |
+  | Iceland | 95,690,467 | 95,489,123 (−0.21%) | 102,352,739 (+6.96%) |
+  | Liechtenstein | 1,970,278 | – | 1,979,686 (+0.48%) |
+  | Monaco | 193,596 | – | 194,620 (+0.53%) |
+
+- **Iceland, fixed pixels, by tier**: geometry +11.3% at tier 3, +3.1% at tier 2, +0.8%
+  at tier 1. Tier 3 has 801,203 pieces for 472,823: its shattered features (the sea, rock,
+  grass, streams, glaciers) are cut into 7.3 pieces on average.
+- **Where Iceland's growth is, by class** (a temporary probe in `Chunk_build` summing the
+  builder's per-feature byte estimate, `feature_bytes`, a format-2-like measure, so only
+  the shares count): at tier 3, +17.0 MB estimated, of which the sea +9.5 (56%: 188,954 →
+  365,376 rows), rock +2.7, grass +1.7, stream +0.4, glacier +0.4, water +0.4, local
+  boundaries +0.4. Without the sea the tier grows by about 5.6%. The sea is cut on cells
+  wherever it is, so an island extract pays most; the rest grows with `1 / cos lat`
+  (inferred: the land classes' pieces follow the number of cells a feature crosses).
+- **Chunk boxes** (median width / height in Mercator metres, per tier, current → equal
+  area → fixed pixels): Luxembourg tier 2 1.00 / 1.00 / 1.11, tier 3 1.14 / 1.15 / 1.21;
+  Iceland tier 1 0.80 / 0.90 / 0.92, tier 2 0.81 / 0.87 / 0.87, tier 3 0.83 / 0.85 /
+  0.85. A chunk is a Hilbert run of rows in 1e-7 degree (the tier tables' key), and its
+  box is much larger than a cell (Iceland tier 3: 24.5 × 29.6 km for 2.45 km cells): the
+  cells change the boxes' shape only a little, and the boxes stay taller than wide in
+  Iceland whatever the cells. The key was not changed.
+
+### Bytes per view
+
+The script is `osm-ng-scratch/v3/north/scripts/views2.py` (from the earlier `views.py`):
+2,000 views per tier, zoom and screen size, the same views for the three builds; screen
+rectangles in Mercator of 800 × 600 and 400 × 800 CSS pixels (a phone, portrait) at the
+tier's min + 0.5, middle and max − 0.1 zoom (tier 3: 14.5, 16, 17.9); only the tier's
+own chunks (tier 0's fallback chunks, which the loader also wants, are left out).
+
+- **Exact**: the geometry prefixes of the chunks whose box meets the view.
+- **Loader**: what `Chunk_loader` asks for on a cold start: the chunks meeting the view
+  grown by its margin (0.1 of the size on each side), their prefixes coalesced as
+  `Chunk_policy.coalesce ~max_length:1 MiB ~max_gap:32 KiB`, every byte of each range
+  counted, gaps included.
+- **Centres**: uniform in the frame's extent (the brief's measure), and, second, where
+  the data is: in the box of a chunk of the tier drawn with probability proportional to
+  its prefix bytes, from the three builds' chunks pooled (each build weighing the same).
+
+Change against the current cells, the range over the 3 zooms × 2 screen sizes:
+
+| | equal area, exact | equal area, loader | fixed pixels, exact | fixed pixels, loader |
+| :-- | --: | --: | --: | --: |
+| Luxembourg, uniform, tier 1 | +0.3 to +3.0% | +0.2 to +3.3% | +0.1 to +2.6% | +0.1 to +2.8% |
+| tier 2 | −5.1 to −2.0% | −4.7 to −1.8% | −6.4 to −1.9% | −6.1 to −1.4% |
+| tier 3 | +1.4 to +5.1% | +1.8 to +5.1% | −3.4 to −1.2% | −3.5 to −1.2% |
+| Luxembourg, data, tier 1 | +0.3 to +1.8% | +0.8 to +1.8% | +0.1 to +3.1% | +0.1 to +2.5% |
+| tier 2 | −6.2 to −1.9% | −5.1 to −1.7% | −7.0 to −1.9% | −6.3 to −1.2% |
+| tier 3 | +2.0 to +5.9% | +1.9 to +5.6% | −2.6 to −0.9% | −2.4 to −0.9% |
+| Iceland, uniform, tier 0 | +0.3 to +11.7% | +0.5 to +9.7% | +0.2 to +1.1% | +0.3 to +1.0% |
+| tier 1 | +0.2 to +6.9% | +0.1 to +5.5% | −0.7 to +1.4% | −1.7 to +0.7% |
+| tier 2 | +3.4 to +7.8% | +2.9 to +7.5% | −1.1 to +1.6% | −1.1 to +1.8% |
+| tier 3 | −4.6 to −2.9% | −4.6 to −2.6% | −7.1 to −3.5% | −7.0 to −3.3% |
+| Iceland, data, tier 0 | +0.3 to +10.1% | +0.5 to +9.8% | +0.4 to +1.6% | +0.3 to +1.0% |
+| tier 1 | +0.0 to +5.1% | −0.0 to +3.9% | −1.9 to +1.0% | −2.1 to +1.0% |
+| tier 2 | +1.3 to +6.2% | +0.9 to +6.2% | −2.3 to +0.1% | −2.7 to +0.2% |
+| tier 3 | −2.3 to −0.2% | −2.7 to −0.0% | −7.8 to −4.3% | −7.7 to −3.9% |
+
+- **Sizes of a view**, current cells, 800 × 600, exact, data centres: Luxembourg tier 2
+  at z12.5 0.67 MB in 21 chunks, tier 3 at z16 0.16 MB in 4.5; Iceland tier 2 at z12.5
+  0.20 MB in 5.6 chunks, tier 3 at z16 0.10 MB in 2.3.
+- **Luxembourg tier 1 (28 chunks) and Iceland tier 0 (10 chunks)** are too few chunks for
+  these percentages to mean much: most views there take most of the tier.
+- **Coalescing** changes the picture little: the loader's changes are within about a
+  point of the exact ones.
+- **Equal area does not do what the geometric argument expects in Iceland**: its views
+  are heavier at tiers 0 to 2 (up to +12%) and lighter only at tier 3. Fixed pixels are
+  lighter or within ±2% everywhere, and 3.5 to 8% lighter at tier 3, the tier most views
+  of a city or a walk use. At 50°, equal area makes tier 3 heavier (+1 to +6%) where fixed
+  pixels make it lighter (−1 to −3.5%).
+- Why equal area does worse than its shape promises was not established. The chunks are
+  Hilbert runs in 1e-7 degree, their boxes ten times a cell and still taller than wide
+  (above); a piece of a cut feature extends the box of the run it lands in, and smaller
+  cells make smaller pieces (inferred, not measured).
+
+### Coverage
+
+Fill rows not covered exactly, listed row by row with a temporary probe in `Chunk_build`
+(removed: the final binary's maps were compared with `cmp` to the probe's), and compared
+feature by feature with the current cells (a build of the measuring binary with the
+current cells and without the fix, `cmp`-identical to HEAD's on both maps).
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: | --: |
+| Luxembourg, current / equal area / fixed pixels | 0 / 0 / 0 | 41 / 40 / 40 | 23 / 23 / 23 | 10 / 10 / 10 |
+| Iceland | 0 / 0 / 0 | 77 / 78 / 78 | 4 / 3 / 3 | 4 / 2 / 2 |
+
+- **No new feature** is inexact with either side, on the four maps. Gone: Luxembourg's
+  wood way 905373628 (tier 1, the T-junction above; with fixed pixels it is cut elsewhere
+  and exact, not kept whole), and in Iceland rock relation 16132122 (tier 2), grass
+  relation 16257701 and rock relation 14372079 (tier 3). Area errors: Luxembourg as
+  before (1.50e-5, 0, 1.66e-9); Iceland tier 2 3.32e-5 → 0, tier 3 5.81e-7 → 0.
+- **One new inexact row, Iceland tier 1**: rock relation 16304887, already inexact with
+  the current cells, was one row (piece 2, twice its clockwise area 1,004 grid units², so
+  an error of 2,008) and is two with fixed pixels (pieces 1 and 5: 117 and 674, an error
+  of 234 + 1,348 = 1,582, smaller). Both are rows with the fallback's triangles: all 78
+  inexact rows of that tier are (a polygon that snapping made invalid, triangulated as its
+  source was, leaving clockwise triangles; exact in area). The pieces were dumped
+  (`osm-ng-scratch/v3/north/rings/fp-iceland/t1-relation-16304887-{1,5}.rings`, vertices
+  in grid units) but not classified further; the cause is inferred from the counters.
+  Equal area makes the same kind of change in five features (1 ↔ 2 rows).
+- **Liechtenstein** (fixed pixels): the same four features; wood way 477549450 at tier 3
+  is now cut, and its inexact row is a piece (2) with the same error as the whole row
+  before (twice the clockwise area 118). **Monaco**: none.
+- **The fix's counters**, fixed pixels: Luxembourg pieces inexact 1, 1, 2 at tiers 1 to 3,
+  kept whole 0; Iceland pieces inexact 12, 0, 1, kept whole 1 (tier 1); too big to keep
+  whole 0 everywhere. Equal area: Luxembourg kept whole 1, 1, 0; Iceland 1, 0, 1.
+- **Fallback**, Iceland tier 1: 855 clockwise triangles (twice their area 12,140) against
+  859 (12,468) with the current cells; Luxembourg tier 1 78 (699) as before, tier 2 27
+  (508) against 28 (600).
+
+### Time
+
+`render-chunks --format-v3`, CPU seconds, three rounds alternating current / equal area
+/ fixed pixels (load average 3 to 6, one round of Iceland at 14 to 20):
+- **Luxembourg**: current 18.4, 18.2, 19.1; equal area 20.2, 18.6, 15.2; fixed pixels
+  22.2, 18.9, 16.8. Within the noise.
+- **Iceland**: current 81.7, 71.7 (148.2 at load 20); equal area 95.7, 86.8, 92.3; fixed
+  pixels 94.2, 93.4, 73.0. In rounds 1 and 2 (load 3 to 6) fixed pixels take 15 and 30%
+  more user time than the current cells, equal area 17 and 21% more; of it, the keep-whole check takes 4.4 to 5.6 s (an earcut of every piece of a
+  shattered fill), Luxembourg 0.3 to 0.5 s. Not measured on a quiet machine.
+- **The Iceland import**: load 2.5 s, assemble 17.9 s (above).
+
+### Tests and checks
+
+- **v2 byte-identical**: Monaco, Liechtenstein and Luxembourg built in v2 with HEAD's
+  binary and the final one; `.map`, `.chunks` (and Luxembourg's `.mapidx`) `cmp`-equal.
+- **The final binary is what was measured**: its v3 maps of the four extracts are
+  `cmp`-equal to the measuring binary's with fixed pixels.
+- **`dune build` and `dune test --build-dir _build-v3`** (dev profile, `--force`): exit
+  0, no `FAIL`. After the mutation check below, `tiers.ml` was restored (`cmp`-equal to
+  the tested one), rebuilt, and `test_grid` rerun (exit 0).
+- **`test_grid`**:
+  - the square-cells property (3,000 generated polygons) now expects sides of `round
+    (grid_m / q)`: 2,979 shattered, 18 kept whole;
+  - new, the cells at every latitude: for frames centred at 0°, 49.6°, 65°, 70° and 80°,
+    each default tier and its quantum, the same side everywhere (125,234, 7,827, 9,784,
+    24,460 units: 1024.00, 1023.98, 1024.01, 1024.01 px at the detail zoom), within half a
+    quantum of `grid_m`, the corner within half a quantum of the Mercator origin; at 70°,
+    a square 3 cells wide offset by half a cell is cut into 16 pieces, 4 of them whole
+    cells of 24,460 × 24,460 units;
+  - new, too big to keep whole (the branch had never run): the generator's first two
+    polygons on cells of 7 units or more that come back whole are each given a second
+    polygon in other cells, a strip whose long sides zigzag at every unit. With 1,000
+    strip vertices the feature still comes back whole; with 66,000 (66,063 and 66,065
+    points, more than 65,535) it is shattered into about 4,700 rows, each in one cell,
+    counted as too big and not as kept whole. With the size guard disabled, both cases
+    fail (kept whole, one row). A fill without outline stores one GPU point per vertex
+    (`Chunk_build.point_layout`), so the guard's count is the chunk builder's.
+- **`test_chunks`**, Monaco and Liechtenstein (in `dune test`) and Luxembourg
+  (`OSM_NG_TEST_DB`, a copy named `luxembourg.db`): each piece in one square cell of 7,827,
+  9,784 and 24,460 units; fill rows not covered exactly at most 0 (Monaco), 3 and 1
+  (Liechtenstein, tiers 1 and 3), 40, 23, 10 (Luxembourg; the known counts are
+  unchanged); the Grünewald wood exact in its 23 rows; the Luxembourg run passed every
+  check, rebuilds included, under 2 GB (150 ok).
+- **`test_chunks`'s memory on Luxembourg**: at HEAD, without the patch, it was killed by
+  the 2 GB cap (`oom-kill` in its own scope) in `check_runs`, after the line-joining
+  checks: the same place as the patched runs of the morning. Under 3 GB it passed (141
+  ok), the scope's peak 2,675 MiB (page cache included), the process's resident peak
+  2.74 GB. With the final code it passed under 2 GB, the scope at its 2,048 MiB limit
+  (resident 2.12 GB). One run each: Luxembourg's `test_chunks` needs about 2 GB with or without square
+  cells, and whether a run survives a 2 GB cap is a matter of what the kernel can
+  reclaim. Temporary files were on disk (`TMPDIR`), not in /tmp.
+- **Rust differential** (`tricodec-rs/tests/v3.rs`, references from `dump_decoded`): 9
+  tests pass on Monaco (7 chunks), Liechtenstein (50) and Luxembourg (706 chunks,
+  9,374,251 points, 15,987,570 indices); Iceland, under the name `paris` (the test's list
+  of names is fixed): 2,135 chunks, 30,000,648 points, 58,334,190 indices, bit for bit
+  the OCaml codec's, whole chunks and geometry prefixes, library and export table.
+
+### In the browser
+
+Chrome headless (SwiftShader), wasm decoder, 800 × 600, each view on a fresh page, v3
+maps before (HEAD) and after (fixed pixels). The script is
+`osm-ng-scratch/v3/north/scripts/sqbrowser2.mjs` (from `sqbrowser.mjs`, with Iceland, a
+check of the tier drawn, and the differing pixels classified by their distance to the
+cut lines of the tier drawn, old and new; `__map.readCanvas` returns the rows bottom up,
+which the classification takes into account, `cutcheck.py`).
+
+- **Views**: 23, no error: Iceland 12 (tier 0 at z6; tier 1 at z8.5 and Reykjanes and
+  Akureyri at z10.5; tier 2 on Vatnajökull z12, Mývatn z13, Ísafjörður z13.5; tier 3 in
+  Reykjavík z15 and z17, Akureyri z16, Þingvellir z14.5, Grímsey z15); Luxembourg 11 (tier
+  0 to 3, with wood 905373628, grass 1472750660 and the Grünewald at z15 and z17). Each
+  drew the tier its name says, before and after, checked from the page's own report of
+  the tier drawn (the earlier run had two views labelled with a tier they did not draw).
+- **Pixels beyond the AA tolerance**, per view: Iceland 0 to 183, Luxembourg 0 to 223; 6
+  views identical or within the tolerance.
+- **Where they are**: 950 of 1,293 within 3 px of an old or new cut line. The rest, by
+  their distance to the nearest cut line:
+  - 3.0 to 5.4 px, the fringe of the differences on a cut line (rows of pixels along it):
+    Reykjavík z15 33, Þingvellir 7, Luxembourg tier 2 z12.5 and z13.5 2 each, z16.5 23;
+  - one-way arrows (seen on the images), placed along a line from its piece's start, so
+    moved by a cut outside the view: Luxembourg z18.5 109, z16.5 36, Akureyri z16 107;
+  - the grass 1472750660 view, 24: 20 within 18 px of a cut line (single pixels beside
+    the red rows of that cut, thin lines, inferred to be stroke ends) and 4 single pixels
+    27 to 117 px from any cut line, not explained.
+- **One-pixel gaps**: the same count in 19 views (Reykjanes: 1 new, 1 gone); −3, −2, −1
+  and +1 in four Luxembourg views (tier 1 z10, tier 2 z12.5, the wood 905373628, the
+  grass 1472750660). Where the 6 new gaps lie (on a cut line or not) was not checked.
+
+### The side chosen, and the trade-off
+
+- **Fixed pixels is the side that does what the cells were changed for.** It lowers the
+  bytes per view at tiers 2 and 3 at 50° (−1 to −7%) and at tier 3 at 65° (−3.5 to
+  −8%), and stays within about ±2% elsewhere. Equal area, the shape alone at today's
+  area, makes Iceland's views heavier at tiers 0 to 2 (up to +12%) and Luxembourg's tier 3
+  heavier (+1 to +6%).
+- **What it costs**: the data file +0.65% at 50° (Liechtenstein +0.48%, Monaco +0.53%)
+  and +7.0% at 65° (tier 3 +11%, tier 2 +3%), about half of Iceland's in the sea's
+  pieces. At 65° it costs more in file size than it gains per view: tier 3 +11% of bytes
+  for −3.5 to −8% per view, tier 2 +3% for about nothing; a map read whole (offline) pays
+  more than a view gains. The cells are `cos lat0` of today's area, so the cost grows
+  towards the pole (inferred from the cell areas, not measured beyond 66.5°).
+- **Why it was chosen all the same**: read at 65° alone, the brief's rule ("if fixed
+  pixels costs clearly more in file size than it gains per view, choose equal area")
+  selects equal area. Fixed pixels were kept because the alternative does not deliver the per-view gain
+  either (equal area is heavier per view at 65° tiers 0 to 2 and at 50° tier 3), so the
+  choice at 65° is between paying 7% of file for views 3.5 to 8% lighter at tier 3 and
+  about unchanged elsewhere, or paying nothing for views 0 to 5% lighter at tier 3 and up
+  to 12% heavier at tiers 0 to 2; at 50° fixed pixels win clearly. Going back to equal area is
+  `Tiers.grid_cell` alone (and the side expected by `test_grid`).
+- **It does not depend on the frame**: the same cells for every extract, up to half a
+  quantum, which equal area (`grid_m / sqrt (cos lat0)`) does not give.
+- **Not tried**: a larger `grid_px` with fixed pixels (fewer pieces at high latitude), or
+  a Hilbert key in Mercator rather than in 1e-7 degree (the chunk boxes stay taller than
+  wide in Iceland whatever the cells). Either could change this balance.
+
+### Not verified
+
+- Only one realisation of the chunk boundaries per build: the per-view percentages
+  include where the Hilbert runs happen to cut, and tiers of a few dozen chunks
+  (Luxembourg tier 1, Iceland tier 0) say little.
+- Bytes per view are modelled from the manifests, not fetched, except the 23 browser
+  views; tier 0's fallback chunks and labels are left out; no warm cache, no panning.
+- No region above 66.5° N, no large continental northern region (Finland, Norway),
+  Île-de-France or France built.
+- Build time on a quiet machine.
+- 4 differing pixels of the grass view, and where the 6 new one-pixel gaps lie; a GPU or
+  a phone.
+- The Iceland piece of rock relation 16304887 was not classified with
+  `test_tri_corpus`.

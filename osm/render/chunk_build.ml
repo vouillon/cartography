@@ -800,7 +800,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
               Map_manifest.min_zoom = tr.min_zoom;
               max_zoom = tr.max_zoom;
               tolerance_m = Tiers.tolerance_m tr;
-              grid_m = Tiers.grid_m tr;
+              (* Format v3: the side of its square cells on the grid (Tiers.grid_cell). *)
+              grid_m = (match grid with Some g -> float (Tiers.grid_cell g tr) *. g.quantum | None -> Tiers.grid_m tr);
               chunk_first = first;
               chunk_count = count;
             }
