@@ -3953,3 +3953,214 @@ average fell from 7.7 to 4.2 during the runs.
 - **Snap rounding** (Hobby): vertices at hot pixels. Robust but invents vertices.
 - **Keep the fallback** for these: 73, 31 and 19 polygons on Luxembourg (4, 2 and 3 on
   Liechtenstein).
+
+## Square cells, not adopted
+
+(December 9, format v3 only. Square shattering cells were tried again now that the
+triangulator handles the Grünewald piece (above, "Triangulating clipper output and point
+contacts"). Measured on copies of the Monaco, Liechtenstein and Luxembourg databases,
+every process capped at 2 GB; Île-de-France and France were not built. **Not adopted:
+the code is as before** (HEAD d206ecf). The patch, with its tests, is kept outside the
+repository, in `osm-ng-scratch/v3/square/square-cells.patch`.)
+
+### What was tried
+
+- **Cells**: square on the grid, side `round(grid_m · sqrt(units_per_metre) / q)` (the
+  area of the current cells; Luxembourg 9,744, 12,180 and 30,450 grid units at tiers 1
+  to 3, that is 97.4 km, 12.2 km and 3.05 km), with a corner at the grid point nearest
+  the Mercator origin, as now. The `cell_y` parameter of `shatter_full` and
+  `clip_lines` goes. `Tiers.grid_cell` and `grid_cell_origin` expose the cells, and the
+  manifest's `grid_m` holds the side (format 3 only, informational: no reader uses it).
+- **v2**: byte-identical. `.chunks`, `.map` and `.mapidx` were compared with `cmp` on
+  the three maps, with the final binary.
+
+### Coverage
+
+The fills not covered exactly were listed row by row with a temporary probe in
+`Chunk_build` (tier, class, OSM id, piece, areas), and compared feature by feature.
+
+- **Monaco and Liechtenstein**: the same lists as with the current cells.
+- **Luxembourg, square cells alone**: two new inexact rows, and one fewer.
+  - New: grass way 1472750660, tier 2, piece 1, over by 169 grid units (twice the
+    area). It is whole and exact with the current cells.
+  - New: water relation 12242238, tier 1, piece 2, over by 133. With the current cells
+    it is one fallback row of exact area, with clockwise triangles.
+  - Gone: wood way 905373628, tier 1, piece 1, over by 1.
+  - Area error: tier 1 1.50e-5 → 1.63e-5, tier 2 0 → 1.31e-8, tier 3 1.66e-9 both.
+- **The Grünewald wood** (relation 17875238) is exact in all its 17 rows.
+
+The three pieces, dumped as `.rings` and classified by `test_tri_corpus`:
+
+1. **The grass: a cut point rounded across a vertex.** The cell side x = 12147 cuts a
+   thin strip. The edge (12186, −33314)–(11823, −33170) meets it at y = −33298.53, which
+   `Clip` rounds to −33299. Vertex (12138, −33295) lies 0.04 unit on one side of the
+   original edge (orientation 15) and 0.4 unit on the other side of the piece's edge
+   (−135). The piece's ring crosses itself. Any cut can meet such a vertex.
+2. **The water: a flagged polygon cut into pieces with no valid source.** The polygon is
+   invalid on the grid (a hole crosses its outer ring) and stays so after the grid
+   repair. Whole, it gets the fallback's triangles. Cut, piece 1 gets them, but piece 2's
+   cut points come from the snapped, invalid polygon. Its "source" (interior vertices at
+   their positions before snapping, plus the cut points) is not valid either. Counter
+   "source triangulation inexact": 0 → 1. Earcut on the grid is kept, over by 133.
+3. **The wood (current cells only): a T-junction on the cell side.** Vertex
+   (−1929, 1484) lies on the side y = 1484, inside the piece's border edge
+   (−1906, 1484)–(−1938, 1484), with no shared vertex. Earcut is over by 1.
+
+**T-junctions and grid-aligned cuts.** Cut points are grid points: cell sides are on the
+grid and `Clip` rounds each cut point to an integer. That holds. It does not rule
+T-junctions out: a vertex of the snapped polygon can lie exactly on a cell side, and the
+piece's border edge then passes through it without sharing it. The current cells make
+one at way 905373628 (case 3). The square cells' piece 2 of relation 12242238 has three
+on its side x = −3: outer vertex (−3, −2606) inside hole edge (−3, −2608)–(−3, −2605),
+and hole vertices (−3, −2592) and (−3, −2586) inside outer edge (−3, −2514)–(−3, −2594).
+That piece also crosses itself, so its error is not the T-junctions' alone.
+
+**A fix, tried (also not in the tree): a fill kept whole when its pieces are covered
+worse.** On the grid, `Tiers.transform_full` checked each piece of a shattered fill,
+with the triangles the chunk builder will use. When one was not exact, it compared the
+pieces' summed error with the whole feature's. The error is |signed area − polygon area|
+plus twice the clockwise area. The feature was kept whole when that was smaller and it
+fits a chunk.
+- **Square cells with the fix**: Luxembourg 40, 23 and 10 inexact at tiers 1 to 3 (now
+  41, 23, 10), area error 1,557, 0 and 2,176 grid units (now 1,558, 0, 2,176).
+  - The list is the current one less way 905373628.
+  - Kept whole: the water at tier 1, the grass at tier 2. Pieces found inexact: 5, 2
+    and 0 features.
+  - Liechtenstein (3, 0, 1) and Monaco (0) are unchanged.
+- **The current cells with the fix**: the same 40, 23, 10 and 1,557, 0, 2,176. Kept
+  whole: the wood 905373628.
+- So the fix, not the cells, gains the one fill.
+- **Cost**: 0.06 s (tier 2) and 0.19 to 0.21 s (tier 3) of CPU on Luxembourg, a second
+  earcut of every fill piece. With square cells it is about 2% of the build.
+- The phase-2 fallback counters count the discarded pieces too, so they are not
+  comparable to today's: clockwise area 699 → 668 at tier 1, 600 → 616 at tier 2.
+
+### Sizes
+
+Luxembourg, the current cells → square cells with the fix. MB = 10^6 bytes, from `osmq
+map-sizes`; the counts are from `render-chunks`; pieces are rows with `piece > 0`.
+
+| Luxembourg | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| stored MB | 0.873 → 0.876 | 6.635 → 6.633 | 19.292 → 19.263 |
+| geometry prefixes MB | 0.755 → 0.758 | 5.873 → 5.872 | 17.449 → 17.426 |
+| rows | 30,560 → 30,762 | 204,476 → 204,458 | 542,965 → 541,507 |
+| features shattered | 362 → 556 | 8,929 → 8,898 | 36,924 → 35,520 |
+| pieces (per shattered feature) | 716 → 1,112 (1.98 → 2.00) | 18,515 → 18,466 (2.07 → 2.08) | 80,764 → 77,902 (2.19 → 2.19) |
+| GPU points | 367,852 → 368,903 | 2,467,540 → 2,467,219 | 6,488,790 → 6,481,540 |
+| triangles | 291,514 → 291,893 | 1,588,253 → 1,588,214 | 3,433,084 → 3,430,406 |
+| chunks (min / median / max kB) | 28 (28.8 / 30.5 / 31.5) → 29 (0.5 / 30.5 / 31.6) | 185 (18.2 / 35.1 / 36.6) → 185 (18.4 / 35.2 / 37.0) | 487 (5.9 / 39.5 / 44.6) → 486 (18.1 / 39.5 / 44.6) |
+
+- **Tier 0** is unchanged.
+- **All tiers, Luxembourg**: geometry 26.802 → 26.775 MB (−0.10%); prefixes 24.080 →
+  24.058 (−0.09%). By section: point deltas 18.875 → 18.861, anchors 2.402 → 2.399,
+  part lengths 0.573 → 0.572, triangle topology 0.725 → 0.721, triangle bits 1.328 both,
+  feature ids 2.612 → 2.610, feature info 0.109 → 0.106.
+- **Tier 1 gets a chunk of 0.5 kB.** It is the tier's last Hilbert run, a remainder.
+- **Data files**:
+
+  | Map | current cells | square cells | change |
+  | :-- | --: | --: | --: |
+  | Luxembourg | 29,893,832 | 29,865,928 | −0.093% |
+  | Liechtenstein | 1,970,278 | 1,970,470 | +0.010% |
+  | Monaco | 193,596 | 193,916 | +0.17% |
+
+  - Liechtenstein: shattered 9, 369, 1,796 → 32, 347, 1,832.
+  - Monaco: shattered 5, 19, 168 → 10, 23, 179.
+
+**Bytes per view.** 2,000 views of 800 × 600 CSS pixels per tier and zoom, centred
+uniformly in the union of the tier's chunk boxes. Each counts the geometry prefixes of
+the chunks whose box meets the view, without coalescing; the same views for both maps.
+The script is `osm-ng-scratch/v3/square/scripts/views.py` (it parses the manifests and
+pages).
+
+| Luxembourg, bytes per view | current | square | change |
+| :-- | --: | --: | --: |
+| tier 1, z7.5 / z9 / z10.9 | 755,267 / 741,227 / 333,297 | 757,618 / 742,267 / 340,869 | +0.3 / +0.1 / +2.3% |
+| tier 2, z11.5 / z12.5 / z13.9 | 951,831 / 396,196 / 163,766 | 929,084 / 381,403 / 155,763 | −2.4 / −3.7 / −4.9% |
+| tier 3, z14.5 / z16 / z17.9 | 162,590 / 91,253 / 68,669 | 164,515 / 93,835 / 71,231 | +1.2 / +2.8 / +3.7% |
+
+- **The sign is consistent per tier.** Tier 3 is larger in all 9 samples of the three
+  maps (+0.1 to +3.7%); tier 2 is smaller in all 6 of Luxembourg and Liechtenstein (−1.3
+  to −4.9%).
+- **Chunks per view** follow: tier 3 1.82 → 1.88 at z17.9; tier 2 5.11 → 4.84 at z13.9.
+- **In the browser**, the 19 views below fetched 7,762,444 → 7,950,675 bytes (+2.4%),
+  from −18% to +27% per view, as the chunk boundaries moved.
+
+### Time
+
+Luxembourg v3, `render-chunks`, three rounds alternating (load average 2 to 3):
+- **Current cells**: 12.01, 13.48, 13.58 s.
+- **Square cells with the fix**: 12.46, 13.87, 13.00 s. That is within the noise.
+- **In process**: the pieces check took 0.25 to 0.27 s, and tier 3's table took 0.2 to
+  0.3 s longer.
+- **v2**: six rounds, 7.95 to 9.92 s against 7.82 to 12.15 s. Which is faster changes from
+  round to round; the v2 code path is unchanged.
+
+### In the browser
+
+Chrome headless (SwiftShader), the wasm decoder, 800 × 600, each view on a fresh page;
+v3 maps, current cells against square cells with the fix. The script is
+`osm-ng-scratch/v3/square/scripts/sqbrowser.mjs`. The web app is unchanged: the
+manifest's format and the chunks' layout are the same, and the readers ignore `grid_m`.
+
+- **Views**: 19 in all, with no error.
+  - Luxembourg: 15, at tiers 0 to 3: the earlier views, the three features above, and
+    the Grünewald at z14.2, z15, z16 and z17.
+  - Liechtenstein: 2, at tiers 2 and 3.
+  - Monaco: 2, both at tier 3.
+- **Pixels beyond the anti-aliasing tolerance**, per view: 0 at tier 0, 36 to 87 at
+  tier 1, 55 to 365 at tier 2, 9 to 562 at tier 3.
+- **One-pixel gaps**: −6 to +3 per view.
+- **Where the pixels differ**: on the old and new cut lines, single pixels where the
+  pieces of a line meet.
+- **The Grünewald, enlarged at z16 and z17**: 11 and 9 pixels differ, all at line
+  joints. The clearings are drawn in both builds.
+
+### Tests run on the patch
+
+These ran before it was taken out:
+
+- **`dune build` and `dune test --build-dir _build-v3`**: exit 0.
+- **`test_grid`**, a new QCheck property: 3,000 polygons of the fallback generator, on
+  square cells.
+  - Every piece lies in one cell (side `grid_cell`, corner `grid_cell_origin`).
+  - The rows' summed error is never larger than the whole feature's.
+  - 2,962 were shattered and 23 kept whole.
+  - With the keep-whole decision disabled, it fails.
+- **`test_chunks`, per v3 tier**:
+  - every piece in one square cell;
+  - fill rows not covered exactly, at most the known counts (Monaco 0; Liechtenstein 3
+    and 1 at tiers 1 and 3; Luxembourg 40, 23, 10);
+  - the Grünewald relation exact (Luxembourg).
+- **Box bound**: `test_chunks`' box bound for v3's f32 points is now half an f32 ulp of
+  the chunk-local value plus 1 mm. A tier-3 chunk 117 km tall is off by 1.6 mm.
+- **Luxembourg `test_chunks`** (`OSM_NG_TEST_DB`) passes up to the line-run checks. It
+  was killed by the 2 GB cap in `check_runs` twice, before its rebuild check. Whether the
+  current code also needs more than 2 GB there was not measured.
+- **Rebuilds**: the CLI v3 builds of Luxembourg with `--domains 1`, `2` and `4` (`--memory
+  16M` for 1 and 2) are `cmp`-identical. The default appears to be 1 domain.
+- **Rust differential** (`tricodec-rs/tests/v3.rs`, references from `dump_decoded`):
+  9 tests pass. Monaco 7 chunks, Liechtenstein 50, Luxembourg 701 (9,318,558 points,
+  15,931,539 indices) are bit for bit the OCaml codec's.
+
+### Why not adopted, and what is open
+
+**Why not.** Square cells gain no measurable size: −0.09% on Luxembourg, +0.01% on
+Liechtenstein, +0.17% on Monaco. They move bytes per view between tiers (tier 2 −1 to
+−5%, tier 3 +0.1 to +4%). Without the fix they are worse on coverage, and with it they
+are equal to the current cells with the fix. The rounding crossing and the T-junction
+are not specific to square cells: any cut can make them.
+
+**Open: the keep-whole fix on the current cells.** It fixes way 905373628 (41 → 40 at
+tier 1 of Luxembourg) and guards any future change of the cells or of the clipper
+against pieces covered worse than their feature. It costs about 0.25 s of CPU on
+Luxembourg (about 2%). Only its counters were measured on the current cells: no feature
+list, tests, Rust differential or browser. Its patch is
+`osm-ng-scratch/v3/square/keep-whole-current-cells.patch`. The size guard ("too big to
+keep whole") was never reached, on the maps or in a test.
+
+**Open: exact pieces.** Pieces that are exact by construction would need the cut points
+exact (or the T-junction vertex inserted into the border edge), a clipper that does not
+make crossings when it rounds, or the fallback triangulating the piece before its cut
+points are rounded.
