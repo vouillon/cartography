@@ -6,6 +6,19 @@
     - holes are merged into the outer ring by bridges (David Eberly's
       method: from the leftmost vertex of each hole, left to right, to the
       nearest visible outer vertex);
+    - rings that pass through a point more than once, or meet other rings
+      at a vertex (OSM rings touching at a point, and {!Clip}'s pieces,
+      whose rings run along the cell's border and through its corners
+      several times): when the polygon has holes, a spike (the ring going
+      to a point and back the same way, such as a bridge of {!Clip} along
+      the border) is removed first, which changes no area; a hole whose
+      leftmost vertex is a vertex of the outer ring (or of a hole already
+      merged) is spliced in there, at a pass of each ring chosen so that the
+      hole's sector at the point lies in the outer ring's; and a bridge
+      ending at a point the outer ring passes several times ends at the pass
+      whose sector holds it. Sectors are compared by exact orientation
+      tests; a polygon without holes, or whose rings are simple and do not
+      meet, is triangulated as before;
     - ears are clipped in order; above 80 vertices, the "is there a vertex
       inside this ear" test only scans vertices whose z-order (Morton) key
       lies in the ear's bounding-box range, through a z-sorted linked list,
@@ -35,8 +48,13 @@
     Collinear and duplicate vertices, zero-area rings, holes touching the
     outer ring or each other, self-intersecting rings: the function always
     terminates and never raises, and indices are always valid; the result
-    may then cover the polygon only partly (fewer triangles), and the
-    self-intersection fallback may emit degenerate or clockwise triangles.
+    may then cover the polygon only partly (fewer triangles), or cover some
+    of it twice, and the self-intersection fallback may emit degenerate or
+    clockwise triangles. Measured (December 2026): rings touching at points
+    only are covered exactly (985 polygons of land cover, rounded to 1e-7
+    degree); of 425,015 pieces of them clipped by {!Clip} on square grids,
+    all but 3 are covered exactly, the 3 with a hole's vertex on overlapping
+    border edges of the outer ring.
     The diagonal search of the last fallback is quadratic per attempt, so it
     runs under a global work budget
     ([200 n + 100,000] segment tests); when the budget is spent, the

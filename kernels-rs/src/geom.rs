@@ -188,6 +188,49 @@ struct EarcutState {
     miny: i32,
     size: i64,
     budget: i64,
+    // Points where the rings meet (two passes or more, of one ring or several): sorted
+    // by key, each with the nodes at the point (copies made by bridges included).
+    // Empty unless the polygon has holes and such points: the merging of holes then
+    // splices a hole touching the outer ring at a shared point, and picks the pass of
+    // a bridge's end by its sector (see `find_touch`, `pass_for_bridge`).
+    touch: Vec<(u64, Vec<i32>)>,
+    in_outer: Vec<bool>,
+    keys: Vec<(u64, i32)>,
+}
+
+#[inline(always)]
+fn point_key(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+// Angles measured counter-clockwise from the direction `r`, in [0, 2 pi): the order of
+// directions `d1`, `d2` (nonzero vectors), exactly (half-turn first, then orientation).
+#[inline(always)]
+fn cross_i128(ax: i64, ay: i64, bx: i64, by: i64) -> i128 {
+    (ax as i128) * (by as i128) - (ay as i128) * (bx as i128)
+}
+
+#[inline(always)]
+fn angle_half(rx: i64, ry: i64, dx: i64, dy: i64) -> u8 {
+    let c = cross_i128(rx, ry, dx, dy);
+    if c > 0 || (c == 0 && (rx as i128) * (dx as i128) + (ry as i128) * (dy as i128) > 0) { 0 } else { 1 }
+}
+
+#[inline(always)]
+fn angle_cmp(r: (i64, i64), d1: (i64, i64), d2: (i64, i64)) -> Ordering {
+    let h1 = angle_half(r.0, r.1, d1.0, d1.1);
+    let h2 = angle_half(r.0, r.1, d2.0, d2.1);
+    if h1 != h2 {
+        return h1.cmp(&h2);
+    }
+    let c = cross_i128(d1.0, d1.1, d2.0, d2.1);
+    if c > 0 {
+        Ordering::Less
+    } else if c < 0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
 impl EarcutState {
@@ -206,6 +249,9 @@ impl EarcutState {
             miny: 0,
             size: 0,
             budget: 0,
+            touch: Vec::new(),
+            in_outer: Vec::new(),
+            keys: Vec::new(),
         }
     }
 
@@ -224,6 +270,7 @@ impl EarcutState {
         self.miny = 0;
         self.size = 0;
         self.budget = budget;
+        self.touch.clear();
     }
 
     #[inline(always)]
@@ -903,6 +950,60 @@ impl EarcutState {
         }
     }
 
+    // Whether the ring comes to `p` and goes back the way it came (its neighbours on the
+    // same side of it, on one line: a spike's tip).
+    #[inline(always)]
+    fn is_spike(&self, p: i32) -> bool {
+        let np = self.nodes[p as usize];
+        let a = self.nodes[np.prev as usize];
+        let b = self.nodes[np.next as usize];
+        let (ax, ay) = (a.x as i64 - np.x as i64, a.y as i64 - np.y as i64);
+        let (bx, by) = (b.x as i64 - np.x as i64, b.y as i64 - np.y as i64);
+        cross_i128(ax, ay, bx, by) == 0 && (ax as i128) * (bx as i128) + (ay as i128) * (by as i128) > 0
+    }
+
+    // Removes the spikes of a ring (a zero-width part going out and back: Sutherland-
+    // Hodgman's bridges along a cell's border, a ring touching itself at a point it
+    // reaches and leaves the same way), and the repeated points left where a spike was
+    // cut off, until none is left; nothing if the ring has no spike. The area of every
+    // region is unchanged. Returns a node of the ring, -1 if fewer than 3 are left.
+    fn remove_spikes(&mut self, start: i32) -> i32 {
+        let mut any = false;
+        let mut p = start;
+        loop {
+            if self.is_spike(p) {
+                any = true;
+                break;
+            }
+            p = self.nodes[p as usize].next;
+            if p == start {
+                break;
+            }
+        }
+        if !any {
+            return start;
+        }
+        let mut p = start;
+        let mut end = start;
+        loop {
+            let np = self.nodes[p as usize];
+            if np.next == p || np.next == np.prev {
+                return -1;
+            }
+            if self.is_spike(p) || self.equals(p, np.next) {
+                self.remove_node(p);
+                p = np.prev;
+                end = p;
+                continue;
+            }
+            p = np.next;
+            if p == end {
+                break;
+            }
+        }
+        p
+    }
+
     fn leftmost(&self, start: i32) -> i32 {
         let mut p = start;
         let mut best = start;
@@ -1028,11 +1129,246 @@ impl EarcutState {
     }
 
     fn eliminate_hole(&mut self, hole: i32, outer: i32) -> i32 {
+        if !self.touch.is_empty() {
+            return self.eliminate_hole_touching(hole, outer);
+        }
         let bridge = self.find_hole_bridge(hole, outer);
         if bridge < 0 {
             return outer;
         }
         let bridge_reverse = self.split_polygon(bridge, hole);
+        let br_next = self.nodes[bridge_reverse as usize].next;
+        let _ = self.filter_points(bridge_reverse, br_next);
+        let b_next = self.nodes[bridge as usize].next;
+        self.filter_points(bridge, b_next)
+    }
+
+    // ---- Rings meeting at points ----
+    //
+    // Both kinds of rings keep the polygon on their left (the outer ring is linked
+    // counter-clockwise, the holes clockwise), so at a node `o` of the outer ring at a
+    // point T the polygon is, near T, the sector swept counter-clockwise from the
+    // direction of `o`'s next point to that of its previous one; and a hole node `h` at T
+    // occupies the sector swept from its previous point to its next one. A ring can pass
+    // through T several times (Sutherland-Hodgman gives a cell corner twice, OSM rings
+    // touch themselves): each pass has its own sector, and a neighbour at T itself (a
+    // repeated point) is not a direction, so the neighbours are taken past it. A pass
+    // that comes to T and goes back the way it came (a spike) has an empty sector.
+
+    #[inline(always)]
+    fn is_live(&self, n: i32) -> bool {
+        let p = self.nodes[n as usize].prev;
+        p >= 0 && self.nodes[p as usize].next == n
+    }
+
+    // The neighbour of `n` (previous or next) past the nodes at `n`'s point; -1 if all are.
+    fn away(&self, n: i32, forward: bool) -> i32 {
+        let nn = self.nodes[n as usize];
+        let mut m = if forward { nn.next } else { nn.prev };
+        while m != n {
+            let nm = self.nodes[m as usize];
+            if nm.x != nn.x || nm.y != nn.y {
+                return m;
+            }
+            m = if forward { nm.next } else { nm.prev };
+        }
+        -1
+    }
+
+    #[inline(always)]
+    fn dir(&self, from: i32, to: i32) -> (i64, i64) {
+        let a = self.nodes[from as usize];
+        let b = self.nodes[to as usize];
+        (b.x as i64 - a.x as i64, b.y as i64 - a.y as i64)
+    }
+
+    // Whether the hole's pass at `h` fits in the sector of the outer ring's pass at `o`
+    // (same point): `Some(true)` with a sector of nonzero width, `Some(false)` a spike,
+    // `None` if it does not fit (or `o`'s sector is empty).
+    fn hole_fits(&self, o: i32, h: i32) -> Option<bool> {
+        let (po, no, ph, nh) = (self.away(o, false), self.away(o, true), self.away(h, false), self.away(h, true));
+        if po < 0 || no < 0 || ph < 0 || nh < 0 {
+            return None;
+        }
+        let r = self.dir(o, no);
+        let (dpo, dph, dnh) = (self.dir(o, po), self.dir(o, ph), self.dir(o, nh));
+        if angle_half(r.0, r.1, dpo.0, dpo.1) == 0 && cross_i128(r.0, r.1, dpo.0, dpo.1) == 0 {
+            return None;
+        }
+        let w = angle_cmp(r, dph, dnh);
+        if w != Ordering::Greater && angle_cmp(r, dnh, dpo) != Ordering::Greater {
+            Some(w == Ordering::Less)
+        } else {
+            None
+        }
+    }
+
+    // Whether the direction from `o` to the point `t` lies strictly inside the sector of
+    // the outer ring's pass at `o` (never, if that sector is empty).
+    fn sector_has(&self, o: i32, t: i32) -> bool {
+        let (po, no) = (self.away(o, false), self.away(o, true));
+        if po < 0 || no < 0 {
+            return false;
+        }
+        let r = self.dir(o, no);
+        let (dpo, dt) = (self.dir(o, po), self.dir(o, t));
+        if dt == (0, 0) {
+            return false;
+        }
+        let along = |d: (i64, i64)| angle_half(r.0, r.1, d.0, d.1) == 0 && cross_i128(r.0, r.1, d.0, d.1) == 0;
+        !along(dpo) && !along(dt) && angle_cmp(r, dt, dpo) == Ordering::Less
+    }
+
+    fn touch_nodes(&self, x: i32, y: i32) -> Option<usize> {
+        self.touch.binary_search_by_key(&point_key(x, y), |e| e.0).ok()
+    }
+
+    // The points of the polygon where rings meet: two passes or more, after the rings and
+    // holes are linked. Leaves `touch` empty when there is none.
+    fn find_touch_points(&mut self) {
+        self.keys.clear();
+        for i in 0..self.nodes.len() {
+            if self.is_live(i as i32) {
+                let nd = self.nodes[i];
+                self.keys.push((point_key(nd.x, nd.y), i as i32));
+            }
+        }
+        self.keys.sort_unstable();
+        let mut i = 0;
+        let n = self.keys.len();
+        while i < n {
+            let mut j = i + 1;
+            while j < n && self.keys[j].0 == self.keys[i].0 {
+                j += 1;
+            }
+            if j - i >= 2 {
+                // passes: nodes whose previous node is elsewhere
+                let mut passes = 0;
+                for k in i..j {
+                    let nd = self.nodes[self.keys[k].1 as usize];
+                    let pv = self.nodes[nd.prev as usize];
+                    if pv.x != nd.x || pv.y != nd.y {
+                        passes += 1;
+                    }
+                }
+                if passes >= 2 {
+                    let v: Vec<i32> = self.keys[i..j].iter().map(|e| e.1).collect();
+                    self.touch.push((self.keys[i].0, v));
+                }
+            }
+            i = j;
+        }
+    }
+
+    fn note_copy(&mut self, n: i32) {
+        let nd = self.nodes[n as usize];
+        if let Some(k) = self.touch_nodes(nd.x, nd.y) {
+            self.touch[k].1.push(n);
+        }
+        if self.in_outer.len() <= n as usize {
+            self.in_outer.resize(n as usize + 1, false);
+        }
+        self.in_outer[n as usize] = true;
+    }
+
+    // When the hole's leftmost point (`hole`, where earcut v3 starts the hole's bridge, or
+    // splices the hole if the outer ring has a vertex there) is a point of the outer ring:
+    // a pass of the hole there and a pass of the outer ring there such that the hole's
+    // sector fits in the outer ring's. One of nonzero width if there is one: a spike's
+    // empty sector fits anywhere, but splicing there would leave the hole's real pass at
+    // the point crossing the outer ring. Only at the leftmost point: splicing at any
+    // shared point, as the user's other triangulator does, covered two pieces of the
+    // clipped test corpus wrongly that the bridge covers exactly.
+    fn find_touch(&self, hole: i32) -> Option<(i32, i32)> {
+        let lm = self.nodes[hole as usize];
+        let k = self.touch_nodes(lm.x, lm.y)?;
+        let mut spike = None;
+        let mut h = hole;
+        loop {
+            let nh = self.nodes[h as usize];
+            if nh.x == lm.x && nh.y == lm.y {
+                for &o in &self.touch[k].1 {
+                    if (o as usize) < self.in_outer.len() && self.in_outer[o as usize] && self.is_live(o) {
+                        match self.hole_fits(o, h) {
+                            Some(true) => return Some((o, h)),
+                            Some(false) => {
+                                if spike.is_none() {
+                                    spike = Some((o, h))
+                                }
+                            }
+                            None => (),
+                        }
+                    }
+                }
+            }
+            h = nh.next;
+            if h == hole {
+                break;
+            }
+        }
+        spike
+    }
+
+    // The end of a bridge from the hole's point `hole`: of the outer ring's passes at the
+    // point of `bridge`, one whose sector holds the bridge strictly (`bridge` itself if it
+    // does, or if none does).
+    fn pass_for_bridge(&self, bridge: i32, hole: i32) -> i32 {
+        let nb = self.nodes[bridge as usize];
+        let Some(k) = self.touch_nodes(nb.x, nb.y) else { return bridge };
+        if self.sector_has(bridge, hole) {
+            return bridge;
+        }
+        for &o in &self.touch[k].1 {
+            if o != bridge
+                && (o as usize) < self.in_outer.len()
+                && self.in_outer[o as usize]
+                && self.is_live(o)
+                && self.sector_has(o, hole)
+            {
+                return o;
+            }
+        }
+        bridge
+    }
+
+    fn eliminate_hole_touching(&mut self, hole: i32, outer: i32) -> i32 {
+        let (bridge, h) = match self.find_touch(hole) {
+            Some((o, h)) => {
+                // after the last node of the outer ring's pass at the point
+                let mut o = o;
+                loop {
+                    let nx = self.nodes[o as usize].next;
+                    if self.equals(nx, o) && nx != o {
+                        o = nx
+                    } else {
+                        break;
+                    }
+                }
+                (o, h)
+            }
+            None => {
+                let b = self.find_hole_bridge(hole, outer);
+                if b < 0 {
+                    return outer;
+                }
+                (self.pass_for_bridge(b, hole), hole)
+            }
+        };
+        let mut p = h;
+        loop {
+            if self.in_outer.len() <= p as usize {
+                self.in_outer.resize(p as usize + 1, false);
+            }
+            self.in_outer[p as usize] = true;
+            p = self.nodes[p as usize].next;
+            if p == h {
+                break;
+            }
+        }
+        let bridge_reverse = self.split_polygon(bridge, h);
+        let a2 = self.nodes[bridge_reverse as usize].next;
+        self.note_copy(bridge_reverse);
+        self.note_copy(a2);
         let br_next = self.nodes[bridge_reverse as usize].next;
         let _ = self.filter_points(bridge_reverse, br_next);
         let b_next = self.nodes[bridge as usize].next;
@@ -1060,6 +1396,10 @@ impl EarcutState {
         {
             return;
         }
+        let outer = if nr > 1 { self.remove_spikes(outer) } else { outer };
+        if outer < 0 {
+            return;
+        }
         let mut outer = outer;
         if nr > 1 {
             self.holes.clear();
@@ -1068,9 +1408,23 @@ impl EarcutState {
                 let rk1 = (rings_tagged[k + 1] >> 1) as usize;
                 if rk1 >= rk0 + 3 {
                     let l = self.linked_list(xs, ys, rk0, rk1 - rk0, false);
+                    let l = if l >= 0 { self.remove_spikes(l) } else { l };
                     if l >= 0 {
                         let lm = self.leftmost(l);
                         self.holes.push(lm);
+                    }
+                }
+            }
+            self.find_touch_points();
+            if !self.touch.is_empty() {
+                self.in_outer.clear();
+                self.in_outer.resize(self.nodes.len(), false);
+                let mut p = outer;
+                loop {
+                    self.in_outer[p as usize] = true;
+                    p = self.nodes[p as usize].next;
+                    if p == outer {
+                        break;
                     }
                 }
             }

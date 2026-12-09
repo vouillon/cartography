@@ -40,7 +40,9 @@
     These rings have the right signed area (area is additive over a grid of
     cells, up to the cut-point rounding) and render correctly with even-odd
     or non-zero filling, but they are not OGC-valid; triangulating them works
-    (the zero-width parts produce no or degenerate triangles). Consecutive
+    (the zero-width parts produce no or degenerate triangles), but for rare
+    pieces whose hole has a vertex on the outer ring's overlapping border
+    edges ({!Triangulate}, "Degenerate input"). Consecutive
     duplicate vertices are removed; rings left with fewer than 3 vertices or
     zero area are dropped. *)
 

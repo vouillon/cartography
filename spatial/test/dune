@@ -27,3 +27,16 @@
  (name test_hilbert)
  (modules test_hilbert)
  (libraries spatial unix qcheck-core qcheck-core.runner))
+
+; Earcut's coverage, checked exactly, on fixed polygons once covered wrongly
+; (data/*.rings) and, when OSM_NG_TRI_CORPUS names a directory of JSON polygons
+; (outer, holes, in degrees), on those rounded to 1e-7 degree, with the defects of
+; their rings classified (point contacts, spikes, crossings...).
+(test
+ (name test_tri_corpus)
+ (modules test_tri_corpus)
+ (libraries spatial_geom)
+ (deps
+  (glob_files data/*.rings))
+ (action
+  (run %{test} data)))

@@ -3485,3 +3485,179 @@ units, again through a temporary probe.
 - Polygons invalid in OSM in other ways (a ring touching itself, rings touching at a
   point) are simplified as before and can still come out crossing: 3 and 7 on
   Luxembourg at tiers 1 and 2.
+
+## Triangulating clipper output and point contacts
+
+Question: does our earcut (`Triangulate`, the Rust port in `kernels-rs/src/geom.rs`)
+cover exactly the polygons that `Clip` produces, and rings that touch at points (valid
+in OSM), as the triangulator of another project does? Where it did not, its handling of
+shared points was ported to earcut. December 2026, the dev machine, every process
+capped at 2 GB.
+
+### The test driver
+
+`spatial/test/test_tri_corpus.ml` (a `dune test`):
+- **Fixed inputs**, always run: `spatial/test/data/*.rings`, which must be covered
+  exactly. They are the Grünewald piece of section "The Grünewald piece with square
+  cells, again" (`grunewald_square_cell.rings`) and three clipped pieces of land cover
+  (`clipped_corners.rings`).
+- **A corpus of JSON polygons**, run only when `OSM_NG_TRI_CORPUS` names its directory:
+  the other project's 1,057 regression polygons (CORINE Land Cover, mountain areas of
+  south-east France and north-west Italy), not copied into the repository.
+  - Coordinates are rounded to 1e-7 degree, as our grid at its finest.
+  - Coverage is checked exactly: the sum of the triangles' doubled areas against the
+    polygon's, in integers. Clockwise and zero-area triangles are counted.
+  - Each polygon's defects are classified exactly (orientation signs on integers):
+    consecutive repeated point, a ring through a point twice, a ring touching itself, a
+    spike, a hole touching the outer ring or another hole at a point, edges overlapping,
+    edges crossing (including at a shared vertex, where the passes interleave), a hole
+    outside, a degenerate ring.
+  - Each polygon with point contacts only is then cut by `Clip.column` and
+    `Clip.polygon_in_column` on 11 square grids (2 to 21 cells across, at two offsets),
+    and every piece is checked the same way.
+  - `_VERBOSE`, `_STRICT`, `_DUMP=dir` (writes the inexact pieces as `.rings`),
+    `_DIGEST=file` (a digest of every triangulation, to compare two kernels),
+    `_REPEAT=n` (times n passes over the whole polygons).
+
+### Before: what earcut did
+
+Measured with the kernel at commit 1654da5.
+
+- **Whole polygons: 1,055 of 1,057 covered exactly**; no clockwise or zero-area
+  triangle.
+  - The 2 others have two holes that cross each other (invalid input):
+    N44E008_water_059 and N45E008_water_101. Both are over by 74,712 units (1e-14
+    square degrees); the doubled area of the holes' intersection, by GDAL in floating
+    point, is 63,945. So the error is not just the overlap counted twice.
+  - **985 polygons have point contacts only** (valid but for rings touching at points,
+    or a ring touching itself): all 985 exact.
+  - Defects: 978 valid; 51 hole touching outer at a point + overlapping edges; 5 the
+    same + ring touching itself; 5 holes touching each other + overlapping edges; 4
+    hole touching outer; a few others.
+  - **Rounding to 1e-7 degree changes no defect flag** in any polygon: none becomes
+    invalid, gains a repeated point or a spike, or loses one.
+  - The other project's validator lists "Self-intersection" in 10 files and "hole not
+    contained" in 20. Our classifier calls the 10 a ring touching itself (at a vertex,
+    no crossing) and the 20 a hole touching the outer ring: its validator counts
+    contacts as errors, ours only crossings.
+- **Pieces after `Clip`: 425,015, of which 54 are not covered exactly** (all
+  over-covered; 0 clockwise). All 54 have a hole touching the outer ring and
+  overlapping edges (the clip's zero-width bridges along the border); 33 also a ring
+  through a point twice and touching itself, 17 a spike.
+- **The Grünewald piece is reproduced** as a fixed input: its triangles cover
+  2,595,265,973 units for 1,764,401,616 (polygon 0: 2,484,749,009 for 1,653,884,652),
+  as in the map. Cause: a hole's bridge ends at the cell's bottom-left corner, which
+  the outer ring passes twice; earcut takes the first pass, the tip of the spike up the
+  left border, whose sector is empty. Dropping that one vertex makes the piece exact.
+- **Luxembourg v3, polygons sent to the fallback** ("invalid after snapping, source
+  valid"), their grid rings dumped by a temporary probe and classified by the driver:
+
+  | Tier | Fallback | Crossing (earcut exact / not) | No crossing, overlapping edges | No crossing, spike | Point contacts only |
+  | :-- | --: | :-- | --: | --: | --: |
+  | 1 (q = 10) | 588 | 75 / 269 | 9 | 53 | 182 |
+  | 2 (q = 1) | 279 | 6 / 135 | 0 | 7 | 131 |
+  | 3 (q = 0.1) | 35 | 5 / 9 | 0 | 2 | 19 |
+
+  **182, 131 and 19 of them are invalid only because rings touch at points** (an
+  upper bound on "only": the classifier knows no other kind of invalidity than those
+  listed). All of these, and all those without a crossing, are already covered exactly
+  by earcut on the grid, so phase 2 keeps their grid triangles: **none of them gets the
+  source triangulation**. The polygons that do all cross. Liechtenstein, 47, 7 and 3
+  at tiers 1 to 3: point contacts only 19, 1 and 0; 28 cross; all without a crossing
+  exact.
+- In the maps, the fills not covered exactly and not in the fallback (Luxembourg: 4
+  in v2, 5 in v3, 9 with square cells) all cross after snapping, but for one inverted
+  sliver (660 units for 676) and the Grünewald piece.
+
+### What was ported
+
+Into `kernels-rs/src/geom.rs`, only for polygons with holes (a polygon without holes
+is triangulated as before):
+- **Spikes are removed** from every ring before the holes are bridged: a vertex where
+  the ring goes back the way it came (orientation 0, the two edges in the same
+  direction), then the repeated points this leaves, until none is left. Removing them
+  changes no area.
+- **A hole whose leftmost vertex is a vertex of the outer ring** (or of a hole already
+  merged) is spliced there instead of bridged. The pass of each ring is chosen with an
+  exact sector test: at the point, the hole's sector (from its previous to its next
+  point, counter-clockwise) must lie in the outer ring's sector (from its next to its
+  previous point). Directions are compared by half-plane and then the sign of a
+  128-bit cross product, past repeated points ("a repeated point is not a direction").
+  A pass whose sector is empty (a spike) never takes a hole.
+- **A bridge ending at a point the outer ring passes several times** ends at the pass
+  whose sector strictly holds the bridge.
+- The splice is only at the hole's leftmost point, unlike the other project, which
+  splices at any shared point: that variant made 2 clipped pieces inexact that were
+  exact before. Accepting a bridge along a side of a sector made 14 and 7 inexact.
+  Spike removal alone leaves 38 of the 54 inexact; the splice alone, 16.
+
+### After
+
+- **Corpus: 1,055 of 1,057 exact** (the same 2 crossing holes, the same errors). No
+  clockwise or zero-area triangle.
+- **Pieces: 425,012 of 425,015 exact** (54 before), none worse than before. The 3
+  left have a hole's vertex on the outer ring's overlapping border edges, at no shared
+  vertex (a T-junction): N43E005_clc_049, N44E005_clc_064, N45E007_clc_056.
+- **The Grünewald piece and the three clipped pieces are exact.**
+- **Triangulations that changed**, by digest of every polygon and piece: 4 whole
+  polygons of the 1,057 and 4,099 pieces of the 425,015. Every one has a spike or a
+  ring through a point twice. In the maps, by digest of every fill's triangles:
+
+  | Map | Fills (with holes) | v2 changed | v3 changed |
+  | :-- | :-- | --: | --: |
+  | Monaco | 2,682 (52) | 0 | 0 |
+  | Liechtenstein | 31,287 (767) | 4 | 4 |
+  | Luxembourg | 560,678 (5,222) | 23 | 38 |
+
+  All changed fills have holes. Why they changed was not measured in the maps (their
+  rings were not dumped); inferred from the corpus, where every changed triangulation
+  has a spike or a ring through a point twice, and from the counters below, they are
+  such fills, exact before and after. The data files of Monaco are byte-identical; those of
+  Liechtenstein and Luxembourg differ but have the same sizes:
+
+  | Map | v2 chunks | v3 chunks |
+  | :-- | --: | --: |
+  | Monaco | 612,540 | 193,532 |
+  | Liechtenstein | 6,431,526 | 1,970,150 |
+  | Luxembourg | 93,220,744 | 29,891,400 |
+
+- **Counters, identical before and after** in all six builds:
+  - phase 2's fallbacks: Luxembourg 588, 279, 35 at tiers 1 to 3; Liechtenstein 47, 7,
+    3; Monaco 1;
+  - clockwise triangles (in the fallback's source triangulations): Luxembourg 487, 153,
+    9; Liechtenstein 28, 7, 1; Monaco 1;
+  - "not covered exactly", v3: Luxembourg 269, 135, 10; Liechtenstein 19, 4, 1; Monaco
+    1. v2: Luxembourg 2, 1, 1; Liechtenstein and Monaco 0;
+  - `Tri_codec`'s explicit triangles: 0.
+
+  So on these maps, with their cells, the port fixes no fill and breaks none.
+- **Fallback classification: unchanged**, table above to the unit, with the new kernel.
+- **Square cells, applied locally and removed** (Luxembourg v3): tier 3 not covered
+  exactly 10 (11 before), area error 1.66e-9 (6.32e-4 before). The fill fixed is the
+  Grünewald piece; the 10 left cross after snapping, but for the inverted sliver.
+  Tiers 1 and 2 unchanged (271, 137).
+- **Time, alternating runs**:
+  - The corpus's 1,057 polygons, fastest of 10 passes, 4 rounds: before 0.297, 0.392,
+    0.303, 0.288 s; after 0.337, 0.411, 0.331, 0.315 s. About 10% slower on these
+    polygons, rich in holes and contacts.
+  - Luxembourg v3, triangulation of tier 3 in `render-chunks`, 3 rounds: before 0.35,
+    0.35, 0.36 s; after 0.36, 0.37, 0.40 s. The whole build: 10.72, 11.09, 11.34 s
+    before; 10.99, 11.14, 12.20 s after (load average about 2.3).
+  - Not measured, inferred: the cost is in polygons with holes, whose vertices are all
+    keyed and sorted to find shared points, even when there are none.
+
+### Tests
+
+`dune test --build-dir _build-v3` passes (exit 0), with the fixed inputs. With the
+old kernel, the driver fails on them (exit 1: 4 of 5 polygons inexact). `test_chunks` on Monaco and
+Liechtenstein, `Tri_codec` and the coverage oracle (`--check-fills` and v3's default)
+pass.
+
+### Not verified
+
+- Île-de-France and France were not built. No browser was run.
+- The 3 pieces left need a vertex on an edge (a T-junction) handled, which is not a
+  shared point. Whether the other project handles them was not checked.
+- The time of the shared-point search was not measured apart; it could be skipped for
+  polygons without a repeated point, found by the same sort.
+- No Rust unit test; the kernel is tested through OCaml.
