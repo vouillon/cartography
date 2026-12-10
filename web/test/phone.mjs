@@ -22,6 +22,8 @@
 // `DIR/` (a trailing slash) the map <base> of the directory data/DIR/, with the Rust
 // decoder (e.g. `v3/`: the same maps in format 3; manifests name their chunk files
 // without a directory, so a variant built under the same name lives in its own one).
+// A variant may end with `?K=V&...`: parameters for its runs only (e.g. `v3/?K=V` against
+// `v3/`, interleaved, for a parameter of the page).
 //
 // With --adb (a phone; ADB=program, default adb): before each run, the screen must be
 // awake (else a wake key event), Chrome in the foreground (else the run is refused), and
@@ -134,7 +136,9 @@ async function readyPhone() {
 
 // ---- Runs ----
 
-const mapOf = (path, variant) => {
+const variantQuery = (variant) => (variant.includes('?') ? variant.slice(variant.indexOf('?') + 1) : null);
+const mapOf = (path, v) => {
+  const variant = v.split('?')[0];
   const base = cfg.maps[path.split('-')[0]];
   if (!base) return null;
   if (variant.endsWith('/')) return `data/${variant}${base}.map`;
@@ -162,9 +166,10 @@ for (const sig of ['SIGINT', 'SIGTERM'])
 async function run({ mode, path, dpr, variant, round }) {
   const map = mapOf(path, variant);
   const query = [
-    `map=${map}`, 'routing=0', ...(variant === 'ocaml' ? ['decoder=ocaml'] : []), `bench=${path}`, `benchmode=${mode}`, 'hud=0',
+    `map=${map}`, 'routing=0', ...(variant.split('?')[0] === 'ocaml' ? ['decoder=ocaml'] : []), `bench=${path}`, `benchmode=${mode}`, 'hud=0',
     ...(dpr === 'native' ? [] : [`dpr=${dpr}`]), ...(cfg.frames ? [`frames=${cfg.frames}`] : []),
     ...(cfg.target === 'js' ? ['target=js'] : []), ...(cfg.query ? [cfg.query] : []),
+    ...(variantQuery(variant) ? [variantQuery(variant)] : []),
   ].join('&');
   const pre = cfg.adb ? await readyPhone() : { ok: true, state: {}, thermal: {}, note: '' };
   const row = { round, mode, path, dpr, variant, map, query, before: pre, load: loadavg().map((l) => l.toFixed(1)).join(' ') };
@@ -281,7 +286,7 @@ function table(rows, header) {
     const notes = [
       ...new Set(rs.flatMap((r) => [
         r.error ? `error: ${String(r.error).slice(0, 40)}` : null, r.result && !r.result.valid ? 'invalid (loaded while warm)' : null,
-        r.before?.note || null, r.result && r.result.decoder !== (variant === 'ocaml' ? 'ocaml' : 'wasm') ? `decoder ${r.result.decoder}` : null,
+        r.before?.note || null, r.result && r.result.decoder !== (variant.split('?')[0] === 'ocaml' ? 'ocaml' : 'wasm') ? `decoder ${r.result.decoder}` : null,
         r.result && r.result.gpu && !r.result.gpu.startsWith('EXT') ? r.result.gpu : null, r.errors?.length ? 'console errors' : null,
         r.gl && glErrors(r.gl) ? 'WebGL errors' : null, r.log?.length ? 'browser warnings' : null,
       ].filter(Boolean))),

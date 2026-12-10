@@ -14,9 +14,23 @@ type request = {
   abort : unit -> unit;
   stored : bool;  (** A read from the offline store (one chunk), not an HTTP request. *)
   mutable status : int;  (** 0 in flight, 1 done, 2 aborted, 3 failed *)
+  started : float;  (** [now ()] when made. *)
 }
 
 type timing = { chunk : int; length : int; triangles : int; read_ms : float; decode_ms : float; upload_ms : float }
+
+type source = Network | Store | Queue
+
+type delivery = {
+  at : float;
+  chunks : int;
+  bytes : int;
+  source : source;
+  receive_ms : float;
+  evict_ms : float;
+  refill_ms : float;
+  total_ms : float;
+}
 
 type stats = {
   tier : int;
@@ -48,6 +62,9 @@ type stats = {
   page_bytes : float;
 }
 
+(* A chunk received, waiting for its turn to be read and uploaded ([budget]). *)
+type pending = { p_chunk : int; p_buf : Typed_array.arrayBuffer Js.t; p_src : Container.source; p_pos : int }
+
 type t = {
   m : Map_manifest.t;
   renderer : Chunk_renderer.t;
@@ -58,6 +75,7 @@ type t = {
   mutable limit : int;
   max_in_flight : int;
   max_gap : int;
+  max_length : int;
   margin : float;
   hysteresis : float;
   mutable forced : int option;
@@ -80,6 +98,11 @@ type t = {
   mutable decode_ms : float;
   mutable decode_max_ms : float;
   mutable timings : timing list;
+  mutable deliveries : delivery list;
+  budget : float option;  (** ms of chunk reading and uploading per frame ({!update}). *)
+  mutable queue : pending list;  (** In the order received. *)
+  mutable spent : float;  (** Of the budget, since the last {!update}. *)
+  mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
   store : Store.t option;
   pages : Map_pages.t;
@@ -93,8 +116,8 @@ type t = {
   mutable stale : int;
 }
 
-let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 1024) ?(margin = 0.1) ?(hysteresis = 0.3)
-    ?store ~pages renderer (m : Map_manifest.t) ~data_url ~on_change =
+let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1) ?(hysteresis = 0.3)
+    ?budget ?store ~pages renderer (m : Map_manifest.t) ~data_url ~on_change =
   let n = Array.length m.chunks in
   Map_pages.on_load pages (fun _ -> on_change ());
   {
@@ -107,6 +130,7 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     limit;
     max_in_flight;
     max_gap;
+    max_length;
     margin;
     hysteresis;
     forced = None;
@@ -129,6 +153,11 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     decode_ms = 0.;
     decode_max_ms = 0.;
     timings = [];
+    deliveries = [];
+    budget;
+    queue = [];
+    spent = 0.;
+    slice = false;
     zero_copy = false;
     store;
     pages;
@@ -275,15 +304,60 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
     { chunk = i; length = len; triangles = !triangles; read_ms = !read_ms; decode_ms = !decode_ms; upload_ms = dt -. !read_ms -. !decode_ms }
     :: t.timings
 
+let meets (a : Map_chunk.box) (b : Map_chunk.box) =
+  a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+
+(* The next chunk of the queue: without a budget, the first received; with one, the
+   first received of those meeting the view (no margin), else the first. *)
+let take t =
+  match t.queue with
+  | [] -> None
+  | first :: rest -> (
+      let in_view p = meets t.m.chunks.(p.p_chunk).box t.view in
+      match if t.budget = None || in_view first then None else List.find_opt in_view rest with
+      | None ->
+          t.queue <- rest;
+          Some first
+      | Some p ->
+          t.queue <- List.filter (fun q -> q != p) t.queue;
+          Some p)
+
+(* Without a budget, a chunk received is read and uploaded at once. With one, it is
+   queued (still [Loading]) and the queue worked on while the chunks of this frame took
+   less than the budget (at least one chunk per frame), those in the view first; a chunk
+   no longer wanted when its turn comes is dropped. Returns the chunks read. *)
+let drain t =
+  let n = ref 0 in
+  let rec go () =
+    match t.budget with
+    | Some b when t.spent >= b -> ()
+    | _ -> (
+        match take t with
+        | None -> ()
+        | Some p ->
+            if t.states.(p.p_chunk) = Loading then
+              if t.budget = None || t.wanted.(p.p_chunk) then begin
+                let t0 = now () in
+                receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos;
+                incr n;
+                if t.budget <> None then t.spent <- t.spent +. (now () -. t0)
+              end
+              else t.states.(p.p_chunk) <- Absent;
+            go ())
+  in
+  go ();
+  !n
+
+let enqueue t i buf src ~pos = t.queue <- t.queue @ [ { p_chunk = i; p_buf = buf; p_src = src; p_pos = pos } ]
+
 (* A whole answer (no store): every chunk read in place from the response. *)
 let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
   let src = Pack_source.of_array_buffer buf in
   let base = if whole then 0. else r.range.first in
-  List.iter (fun i -> receive_chunk t i buf src ~pos:(int_of_float (t.m.chunks.(i).offset -. base))) r.range.items
+  List.iter (fun i -> enqueue t i buf src ~pos:(int_of_float (t.m.chunks.(i).offset -. base))) r.range.items
 
 (* One chunk in a buffer of its own (from the store, or cut out and checked by it). *)
-let receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
-  receive_chunk t i buf (Pack_source.of_array_buffer buf) ~pos:0
+let receive_own t i (buf : Typed_array.arrayBuffer Js.t) = enqueue t i buf (Pack_source.of_array_buffer buf) ~pos:0
 
 let error_text e : string =
   Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
@@ -307,7 +381,7 @@ let rec start t (range : int Chunk_policy.range) =
   | Some store -> start_checked t store range
   | None ->
   let controller = new%js Abort.controller in
-  let r = { range; abort = (fun () -> controller##abort); stored = false; status = 0 } in
+  let r = { range; abort = (fun () -> controller##abort); stored = false; status = 0; started = now () } in
   List.iter (fun i -> t.states.(i) <- Loading) range.items;
   t.live <- r :: t.live;
   t.log <- r :: t.log;
@@ -325,10 +399,7 @@ let rec start t (range : int Chunk_policy.range) =
         if r.status = 0 then begin
           finish t r 1;
           t.fetched <- t.fetched +. float buf##.byteLength;
-          receive t r buf ~whole;
-          evict t;
-          refill t;
-          t.on_change ()
+          deliver t ~source:Network ~bytes:buf##.byteLength (fun () -> receive t r buf ~whole)
         end)
     |> Promise.catch (fun e -> failed t r e))
 
@@ -338,7 +409,7 @@ let rec start t (range : int Chunk_policy.range) =
 and start_checked t store (range : int Chunk_policy.range) =
   let items = List.map (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix)) range.items in
   let p, abort = Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last items in
-  let r = { range; abort; stored = false; status = 0 } in
+  let r = { range; abort; stored = false; status = 0; started = now () } in
   List.iter (fun i -> t.states.(i) <- Loading) range.items;
   t.live <- r :: t.live;
   t.log <- r :: t.log;
@@ -348,19 +419,17 @@ and start_checked t store (range : int Chunk_policy.range) =
         if r.status = 0 then begin
           finish t r 1;
           t.fetched <- t.fetched +. float res.bytes;
-          List.iter2
-            (fun i (_, b) ->
-              match b with
-              | Some buf -> if t.states.(i) = Loading then receive_own t i buf
-              | None ->
-                  t.states.(i) <- Stale;
-                  t.stale <- t.stale + 1;
-                  Gl.report
-                    (Printf.sprintf "chunk %d: the bytes on the server differ from the manifest (the map was rebuilt: reload the page)" i))
-            range.items res.chunks;
-          evict t;
-          refill t;
-          t.on_change ()
+          deliver t ~source:Network ~bytes:res.bytes (fun () ->
+              List.iter2
+                (fun i (_, b) ->
+                  match b with
+                  | Some buf -> if t.states.(i) = Loading then receive_own t i buf
+                  | None ->
+                      t.states.(i) <- Stale;
+                      t.stale <- t.stale + 1;
+                      Gl.report
+                        (Printf.sprintf "chunk %d: the bytes on the server differ from the manifest (the map was rebuilt: reload the page)" i))
+                range.items res.chunks)
         end)
     |> Promise.catch (fun e -> failed t r e))
 
@@ -374,10 +443,29 @@ and failed t r e =
      again by now. *)
   Promise.resolve ()
 
+(* An answer handled (its chunks queued by [receive], the queue worked on), or a slice
+   of the queue alone; then eviction, more requests and a redraw; timed as a whole
+   ({!deliveries}). *)
+and deliver t ~source ~bytes receive =
+  let t0 = now () in
+  receive ();
+  let chunks = drain t in
+  let t1 = now () in
+  evict t;
+  let t2 = now () in
+  refill t;
+  let t3 = now () in
+  t.on_change ();
+  t.deliveries <-
+    { at = t0; chunks; bytes; source; receive_ms = t1 -. t0; evict_ms = t2 -. t1; refill_ms = t3 -. t2; total_ms = now () -. t0 }
+    :: t.deliveries
+
 (* A chunk from the offline store; a miss (evicted meanwhile) goes back to the network. *)
 and start_stored t store i =
   let e = t.m.chunks.(i) in
-  let r = { range = { first = e.offset; last = e.offset +. float (e.prefix - 1); items = [ i ] }; abort = ignore; stored = true; status = 0 } in
+  let r =
+    { range = { first = e.offset; last = e.offset +. float (e.prefix - 1); items = [ i ] }; abort = ignore; stored = true; status = 0; started = now () }
+  in
   t.states.(i) <- Loading;
   t.live <- r :: t.live;
   ignore
@@ -385,16 +473,14 @@ and start_stored t store i =
     |> Promise.map (fun b ->
         if r.status = 0 then begin
           finish t r 1;
-          (match b with
-          | Some buf ->
-              t.store_hits <- t.store_hits + 1;
-              t.store_bytes <- t.store_bytes +. float e.prefix;
-              t.fetched <- t.fetched +. float e.prefix;
-              receive_own t i buf
-          | None -> t.states.(i) <- Absent);
-          evict t;
-          refill t;
-          t.on_change ()
+          deliver t ~source:Store ~bytes:e.prefix (fun () ->
+              match b with
+              | Some buf ->
+                  t.store_hits <- t.store_hits + 1;
+                  t.store_bytes <- t.store_bytes +. float e.prefix;
+                  t.fetched <- t.fetched +. float e.prefix;
+                  receive_own t i buf
+              | None -> t.states.(i) <- Absent)
         end)
     |> Promise.catch (fun e ->
         if r.status = 0 then begin
@@ -439,7 +525,7 @@ and refill t =
     | None -> ());
     if net < t.max_in_flight && from_net <> [] then begin
       let ranges =
-        Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:t.max_gap
+        Chunk_policy.coalesce ~max_length:t.max_length ~max_gap:t.max_gap
           (List.map (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).prefix, i)) from_net)
         |> List.map (fun (r : int Chunk_policy.range) -> (List.fold_left (fun p i -> min p (priority i)) (3, infinity) r.items, r))
         |> List.sort (fun (a, _) (b, _) -> compare a b)
@@ -474,7 +560,20 @@ let request_pages t k ~view ~wide =
   t.pages_ok <- missing false k view = [];
   t.label_pages_ok <- labels = []
 
+(* The queue, after a frame: a task of its own (so that the frame is not delayed). *)
+let schedule_slice t =
+  if (not t.slice) && t.queue <> [] then begin
+    t.slice <- true;
+    ignore
+      (Dom_html.window##setTimeout
+         (Js.wrap_callback (fun () ->
+              t.slice <- false;
+              if t.queue <> [] then deliver t ~source:Queue ~bytes:0 ignore))
+         (Js.float 0.))
+  end
+
 let update t (cam : Camera.t) =
+  t.spent <- 0.;
   let tiers = t.m.tiers in
   let k =
     match t.forced with
@@ -539,12 +638,13 @@ let update t (cam : Camera.t) =
   List.iter (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c))) t.drawn;
   Option.iter (List.iter (fun (i, _) -> Lru.touch t.lru i)) t.label_set;
   evict t;
-  refill t
+  refill t;
+  schedule_slice t
 
 let passes t = t.drawn
 let labels t = t.label_set
 
-let in_flight t = List.fold_left (fun n r -> n + List.length r.range.items) 0 t.live
+let in_flight t = List.fold_left (fun n r -> n + List.length r.range.items) (List.length t.queue) t.live
 
 let stats t =
   {
@@ -578,12 +678,17 @@ let stats t =
   }
 
 let settled t =
-  t.live = [] && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
+  t.live = [] && t.queue = [] && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
 let timings t = List.rev t.timings
-let clear_timings t = t.timings <- []
+let deliveries t = List.rev t.deliveries
+
+let clear_timings t =
+  t.timings <- [];
+  t.deliveries <- []
 let forget_tier t = t.tier <- None
 
 let reset t =
+  t.queue <- [];
   List.iter
     (fun r ->
       finish t r 2;
@@ -616,5 +721,6 @@ let log t =
                  [|
                    Js.number_of_float r.range.first; Js.number_of_float r.range.last;
                    Js.number_of_float (float (List.length r.range.items)); Js.number_of_float (float r.status);
+                   Js.number_of_float r.started;
                  |])
              t.log)))

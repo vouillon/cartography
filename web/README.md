@@ -43,8 +43,12 @@ instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes),
 (draw tier K at every zoom), `cache=MB` (the cache limit, default 96), `layering=0`
 (ignore the bridge layers: the M6a drawing order), `casing=0` (no road casings: to
 measure their cost), `labels=0` (no labels: none fetched
-nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full), and `bench=PATH` with
-`benchmode=warm|cold` and `frames=N` (the benchmark mode, below).
+nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
+`chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
+next frames, those in the view first; default none: every chunk of an answer at once;
+`chunk_loader.mli`, "Budget"), `rangemax=BYTES` (the longest request of coalesced
+chunks, default 1048576), and `bench=PATH` with `benchmode=warm|cold`, `frames=N` and
+`benchdetail=1` (the benchmark mode, below).
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
 in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
@@ -453,7 +457,13 @@ first, CPU time to issue a frame, GPU time per frame by one
 `EXT_disjoint_timer_query_webgl2` query when the device has it, draw calls, per-chunk
 read/decode/upload times, bytes fetched, GPU bytes cached, time to settled, canvas size,
 pixel ratio, GPU, decoder, build and profile, visibility) is shown at the bottom of the
-page and left in `window.__map.benchResult`.
+page and left in `window.__map.benchResult`. With `benchdetail=1` the result also holds
+the run's timeline (`web/bench.mli`): every frame (`frameLog`: rAF stamp, callback entry,
+CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
+source, receive/evict/refill/total ms), the HTTP requests of the run (`requestLog`) and
+the browser's long animation frames and long tasks over 50 ms (`longFrames`, from a
+`PerformanceObserver`, with the scripts of each); `bench/m10-france.md`, "The cold-zoom
+stall", reads them.
 
 ## Release build
 
@@ -500,7 +510,9 @@ map `paris` in a directory of their own, e.g. `web/data/idf/`; other variants, s
    `<base>-NAME`, e.g. `unjoined`; `DIR/`, with a trailing slash, the map `<base>` of
    the subdirectory `DIR` of `EXTRA_DATA`, e.g. `v3/` for the same maps in format 3:
    a manifest names its chunk and index files without a directory, so two maps built
-   under one name need a directory each) on every path at the native pixel ratio and at 1, three rounds in rotating order. Before each
+   under one name need a directory each; any of these followed by `?K=V&...`, URL
+   parameters for that variant's runs only, e.g. `v3/,v3/?chunkbudget=8` to compare a
+   parameter of the page, interleaved) on every path at the native pixel ratio and at 1, three rounds in rotating order. Before each
    run it checks that the screen is on, Chrome is in front (else the run is refused) and
    `dumpsys thermalservice` says status 0 (else it waits up to 3 minutes and flags the
    row `throttled`). Options are those of `web/test/phone.mjs` (`--variants`, `--paths`,
@@ -927,7 +939,8 @@ country to the street and back with a 16 MB cache (no blank frame, cache under i
 limit, no error) and a fast pan that must abort requests; four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
-tiers 1 and 2 against the full data (measured only).
+the four views with `chunkbudget=1` (chunks spread over frames) against without, pixel
+for pixel once settled; tiers 1 and 2 against the full data (measured only).
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
@@ -986,7 +999,7 @@ error otherwise):
 | `labels()` | chunked map: the labels drawn, `[text, class, x, y, line]` (CSS pixel of the text's centre, possibly outside the view) |
 | `labelStats()` | chunked map: candidates, placed, drawn, dropped (atlas full), placements (slices of placement work) and their time, layouts, atlas entries, bytes, use, resets and shelves evicted, texts rasterised and measured, and their time; sets of label chunks placed (`jobs`) and, for the last, the time from loaded to shown, its frames and work |
 | `setLabels(b)` | chunked map: labels on or off |
-| `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status]`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
+| `setTier(k)`, `setCacheLimit(mb)`, `setLayering(b)`, `requestLog()`, `decoder` | chunked map: force a tier (-1: by zoom), the cache limit, layering on or off, the requests made (`[first, last, chunks, status, started]`, started in ms of `performance.now()`), the triangle decoder (`wasm`, `ocaml`, `bytes`) |
 | `classes` | style class names |
 | `frameToScreen(x, y)`, `screenToFrame(x, y)` | between frame coordinates (Mercator metres from the pack's origin) and CSS pixels |
 | `pixels([[x, y], ...])` | draws, returns the `[r, g, b]` under each CSS position |

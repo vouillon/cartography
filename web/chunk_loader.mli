@@ -37,6 +37,14 @@
     a sub-source of the response's [ArrayBuffer], no copy) and uploaded
     ({!Chunk_renderer.upload}); the buffer is then dropped.
 
+    {b Budget} ([?budget], ms): without one, every chunk of an answer is read and
+    uploaded in the task that receives it. With one, the chunks received go to a queue
+    (they stay loading), worked on while the chunks handled since the last {!update} (a
+    frame) took less than the budget, at least one chunk per frame: in the task that
+    receives an answer, then in a task of their own after each {!update} while the queue
+    is not empty. A chunk no longer wanted when its turn comes is dropped (asked for
+    again if wanted again). Queued chunks count as in flight; {!settled} waits for them.
+
     {b Cache.} Uploaded chunks are kept in an LRU bounded by [limit] bytes (GPU bytes,
     {!Chunk_renderer.bytes}); evicted chunks have their GPU resources freed. Wanted and
     drawn chunks are never evicted (so the cache can exceed its limit only when one view
@@ -66,11 +74,29 @@ type timing = {
 }
 (** The main-thread time of one chunk's arrival. *)
 
+type source =
+  | Network  (** An HTTP answer. *)
+  | Store  (** A read from the offline store. *)
+  | Queue  (** No answer: a slice of the queue of chunks received (with a budget). *)
+
+type delivery = {
+  at : float;  (** [performance.now ()] when its handling started. *)
+  chunks : int;  (** Chunks read and uploaded in it (any received before, with a budget). *)
+  bytes : int;  (** Bytes of the answer. *)
+  source : source;
+  receive_ms : float;  (** Reading and uploading those chunks (the sum of their {!timing}s). *)
+  evict_ms : float;
+  refill_ms : float;  (** Asking for more. *)
+  total_ms : float;
+}
+(** One task of the main thread that handled chunks: an answer (an HTTP range, a store
+    read), or a slice of the queue. *)
+
 type stats = {
   tier : int;
   visible : int;  (** Chunks of the tier in the view. *)
   loaded : int;  (** Chunks on the GPU. *)
-  in_flight : int;  (** Chunks being fetched. *)
+  in_flight : int;  (** Chunks being fetched, or received and queued (with a budget). *)
   cached_bytes : int;
   limit_bytes : int;
   fetched_bytes : float;  (** Bytes received: from the network (gaps included) and the store. *)
@@ -102,8 +128,10 @@ val create :
   ?limit:int ->
   ?max_in_flight:int ->
   ?max_gap:int ->
+  ?max_length:int ->
   ?margin:float ->
   ?hysteresis:float ->
+  ?budget:float ->
   ?store:Store.t ->
   pages:Map_pages.t ->
   Chunk_renderer.t ->
@@ -111,9 +139,10 @@ val create :
   data_url:string ->
   on_change:(unit -> unit) ->
   t
-(** [limit] in bytes (default 96 MB), [max_in_flight] 6, [max_gap] 32 kB, [margin] 0.1
+(** [limit] in bytes (default 96 MB), [max_in_flight] 6, [max_gap] 32 kB, [max_length] (of a
+    request) 1 MB, [margin] 0.1
     (of the view's size, on each side), [hysteresis] 0.3 zoom levels. [on_change] is
-    called when chunks arrive (to redraw). *)
+    called when chunks arrive (to redraw). [budget] (ms, default none): see Budget above. *)
 
 val update : t -> Camera.t -> unit
 (** Selects, cancels, requests and evicts for the camera's view. *)
@@ -136,7 +165,11 @@ val settled : t -> bool
 val timings : t -> timing list
 (** Every chunk received since the start or {!clear_timings}, in order. *)
 
+val deliveries : t -> delivery list
+(** Every answer handled since the start or {!clear_timings}, in order. *)
+
 val clear_timings : t -> unit
+(** Forgets the {!timings} and the {!deliveries}. *)
 
 val forget_tier : t -> unit
 (** The next {!update} chooses the tier from the zoom alone (no hysteresis). *)
@@ -151,5 +184,5 @@ val set_tier : t -> int option -> unit
 val set_limit : t -> int -> unit
 val manifest : t -> Map_format.Map_manifest.t
 val log : t -> Js.Unsafe.any
-(** HTTP requests made: [[first, last, chunks, status]] (status: 0 in flight, 1 done, 2
-    aborted, 3 failed). *)
+(** HTTP requests made: [[first, last, chunks, status, started]] (status: 0 in flight,
+    1 done, 2 aborted, 3 failed; started: [performance.now ()] when made). *)

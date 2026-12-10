@@ -70,6 +70,10 @@ if has('luxembourg.map'):
         # Bridges over a motorway interchange (layering, square bridge ends).
         suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'views': [['interchange', 6.1213, 49.5823, 16.8]],
                        'frames': 5, 'shots': True, 'shot_prefix': 'luxembourg-', 'name': 'interchange'})
+    # A chunk budget per frame (chunkbudget=MS, here 1 ms: most frames hold one chunk)
+    # spreads the work over frames: once settled, the same pixels.
+    suites.append({'kind': 'compare', 'a': ['data/luxembourg.map', ''], 'b': ['data/luxembourg.map', 'chunkbudget=1'],
+                   'views': views, 'exact': True})
     suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
 # The Rust decoder against the OCaml one: the same indices, so the same pixels.

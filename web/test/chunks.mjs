@@ -237,7 +237,7 @@ async function compareAny(cdp, su) {
     const imgs = [];
     for (const [k, [map, params]] of [su.a, su.b].entries()) {
       const page = await open(cdp, plan.base, `map=${map}&routing=0&labels=0${params ? '&' + params : ''}&hud=0&view=${lon},${lat},${zoom}`);
-      await evaluate(cdp, page.sessionId, '__map.settled(120000)');
+      if (!(await evaluate(cdp, page.sessionId, '__map.settled(120000)'))) fail(`${name} ${map} ${params}: not settled`);
       imgs.push(await canvas(cdp, page.sessionId));
       if (su.shots && plan.out) await shot(cdp, page.sessionId, `${su.shot_prefix || ''}${name}-${k === 0 ? 'a' : 'b'}`);
       const errs = await errorsOf(cdp, page);

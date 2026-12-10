@@ -694,7 +694,8 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
       | Some path ->
           let mode = if param "benchmode" = Some "cold" then Bench.Cold else Warm in
           let frames = Option.bind (param "frames") int_of_string_opt in
-          ignore (Bench.run (bench_env app) ~mode ?frames path : Js.Unsafe.any Promise.t))
+          let detail = param "benchdetail" = Some "1" in
+          ignore (Bench.run (bench_env app) ~mode ?frames ~detail path : Js.Unsafe.any Promise.t))
   | None -> ());
   app
 
@@ -749,7 +750,12 @@ let start_map hud url buf ~fetch_ms ~routing =
   let limit = Option.bind (param "cache") float_of_string_opt |> Option.map (fun mb -> int_of_float (mb *. 1048576.)) in
   (* M10: the index file's pages, next to the manifest. *)
   let pages = Map_pages.create ?store:!Offline.store m ~url:(Filename.concat (Filename.dirname url) m.paging.index) in
-  let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit renderer m ~data_url ~on_change in
+  (* chunkbudget=MS: ms of chunk reading and uploading per frame (0: none). *)
+  let budget = Option.bind (param "chunkbudget") float_of_string_opt |> Option.map (fun b -> Float.max 0. b) in
+  let budget = match budget with Some b when b > 0. -> Some b | _ -> None in
+  (* rangemax=BYTES: the longest request (several chunks coalesced), default 1 MB. *)
+  let max_length = Option.bind (param "rangemax") int_of_string_opt |> Option.map (max 1) in
+  let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ?max_length renderer m ~data_url ~on_change in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   if param "layering" = Some "0" then Chunk_renderer.set_layering renderer false;
   (* labels=0: none (M9). *)

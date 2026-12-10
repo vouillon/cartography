@@ -192,9 +192,40 @@ let of_spec (spec : Js.Unsafe.any) =
               match find name with Some p -> Ok (p, mode, frames) | None -> Error ("bench: no path named " ^ name))))
   | t -> Error ("bench: argument of type " ^ t)
 
+(* The browser's long animation frames and long tasks (over 50 ms) during a run, for
+   [detail]: a PerformanceObserver of each, where supported. *)
+let observe_long_frames () =
+  Js.Unsafe.fun_call
+    (Js.Unsafe.js_expr
+       {|(function () {
+           var out = { loaf: [], longtask: [], unsupported: [] }, obs = [];
+           function loaf(e) {
+             return { start: e.startTime, duration: e.duration, blocking: e.blockingDuration, renderStart: e.renderStart,
+                      styleStart: e.styleAndLayoutStart,
+                      scripts: (e.scripts || []).map(function (s) {
+                        return { type: s.invokerType, invoker: s.invoker, start: s.startTime, exec: s.executionStart,
+                                 duration: s.duration, layout: s.forcedStyleAndLayoutDuration }; }) };
+           }
+           function take(list) {
+             list.getEntries().forEach(function (e) {
+               if (e.entryType === 'long-animation-frame') out.loaf.push(loaf(e));
+               else out.longtask.push({ start: e.startTime, duration: e.duration });
+             });
+           }
+           ['long-animation-frame', 'longtask'].forEach(function (type) {
+             try { var o = new PerformanceObserver(take); o.observe({ type: type }); obs.push(o); }
+             catch (e) { out.unsupported.push(type); }
+           });
+           return function () {
+             obs.forEach(function (o) { take({ getEntries: function () { return o.takeRecords(); } }); o.disconnect(); });
+             return out;
+           };
+         })|})
+    [||]
+
 let visibility () = Js.to_string (Js.Unsafe.get Dom_html.document (Js.string "visibilityState"))
 
-let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
+let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
   if !running then Promise.reject (Promise.error_of_exn (Failure "a benchmark is already running"))
   else begin
     running := true;
@@ -256,7 +287,9 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
       Option.iter Chunk_loader.forget_tier env.loader;
       let timer = timer env.gl in
       let fetched0 = fetched () and uploads0 = uploads () in
-      let ts = Array.make frames 0. and cpu = Array.make frames 0. in
+      let ts = Array.make frames 0. and cpu = Array.make frames 0. and entry = Array.make frames 0. in
+      let measure_start = now () in
+      let long_frames = if detail then Some (observe_long_frames ()) else None in
       let calls = Array.make frames 0 and tris = Array.make frames 0 and incomplete = ref 0 in
       (* Labels: the time of each placement and of each layout during the walk. *)
       let label0 = Option.map (fun f -> f ()) env.labels in
@@ -267,6 +300,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
       let rec frame i stamp =
         if i = 0 then t_start := now ();
         ts.(i) <- stamp;
+        entry.(i) <- now ();
         place env path ~frames i;
         timer.begin_ ();
         let t0 = now () in
@@ -388,6 +422,39 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
         let renderer = Gl.renderer_name env.gl in
         let ua = Js.to_string Dom_html.window##.navigator##.userAgent in
         let mode_name = match mode with Warm -> "warm" | Cold -> "cold" in
+        (* detail: every frame, every answer handled, every request and the browser's
+           long frames, in ms of performance.now () (runStart: the first frame). *)
+        let detail_fields =
+          if not detail then []
+          else
+            let arr l = Js.Unsafe.inject (Js.array (Array.of_list l)) in
+            let nums l = arr (List.map (fun x -> num (round3 x)) l) in
+            let deliveries = match env.loader with Some l -> Chunk_loader.deliveries l | None -> [] in
+            let requests : Js.Unsafe.any =
+              match env.loader with
+              | Some l ->
+                  Js.Unsafe.fun_call
+                    (Js.Unsafe.js_expr "(function (l, t) { return l.filter(function (r) { return r[4] >= t; }); })")
+                    [| Chunk_loader.log l; num measure_start |]
+              | None -> arr []
+            in
+            [
+              ("runStart", num (round3 !t_start));
+              ("frameLog", arr (List.init frames (fun i -> nums [ ts.(i); entry.(i); cpu.(i) ])));
+              ( "deliveryLog",
+                arr
+                  (List.map
+                     (fun (d : Chunk_loader.delivery) ->
+                       nums
+                         [
+                           d.at; float d.chunks; float d.bytes; (match d.source with Network -> 0. | Store -> 1. | Queue -> 2.); d.receive_ms; d.evict_ms;
+                           d.refill_ms; d.total_ms;
+                         ])
+                     deliveries) );
+              ("requestLog", requests);
+              ("longFrames", match long_frames with Some stop -> Js.Unsafe.fun_call stop [||] | None -> arr []);
+            ]
+        in
         let result =
           obj
             ([
@@ -404,7 +471,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) path =
               ("valid", Js.Unsafe.inject (Js.bool valid)); ("visibilityBefore", str visibility_before);
               ("visibilityAfter", str (visibility ())); ("totalMs", num (round3 (now () -. started)));
             ]
-             @ label_fields)
+             @ label_fields @ detail_fields)
         in
         let json : Js.js_string Js.t =
           Js.Unsafe.fun_call (Js.Unsafe.js_expr "(function (o) { return JSON.stringify(o); })") [| result |]

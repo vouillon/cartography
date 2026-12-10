@@ -61,10 +61,17 @@ type env = {
   map : string;  (** The URL of the map. *)
 }
 
-val run : env -> ?mode:mode -> ?frames:int -> ?cache_mb:float -> path -> Js.Unsafe.any Promise.t
+val run : env -> ?mode:mode -> ?frames:int -> ?cache_mb:float -> ?detail:bool -> path -> Js.Unsafe.any Promise.t
 (** Runs a benchmark (one at a time: a second call while one runs fails); the promise
     gives the result object. [cache_mb] (default 1000, the most an OCaml int holds in bytes
-    under wasm_of_ocaml, so that the whole path stays loaded) is the cache limit during the run; the previous one is restored after. *)
+    under wasm_of_ocaml, so that the whole path stays loaded) is the cache limit during the run; the previous one is restored after.
+    [detail] (default [false]; [benchdetail=1] in the URL) adds the run's timeline to the
+    result, times in ms of [performance.now ()]: [runStart] (the first frame);
+    [frameLog], per frame [[rAF stamp, callback entry, CPU ms]]; [deliveryLog], per answer
+    handled ({!Chunk_loader.deliveries}) [[start, chunks, bytes, source (0 HTTP, 1
+    store, 2 queue), receive ms, evict ms, refill ms, total ms]]; [requestLog], the HTTP requests made
+    during the run ({!Chunk_loader.log}); [longFrames], the browser's long animation
+    frames and long tasks (over 50 ms; [{ loaf, longtask, unsupported }]). *)
 
 val of_spec : Js.Unsafe.any -> (path * mode option * int option, string) result
 (** A path from the argument of [__map.bench]: a name, or an object

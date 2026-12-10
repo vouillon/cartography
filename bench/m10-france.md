@@ -5831,3 +5831,128 @@ version: 6 for every v2 view, 7 for every v3 view; decoder `wasm`; no error of a
   cannot attach (phone gone), it stops and writes the table of the runs so far. Checked
   on this machine's Chrome (`DESKTOP=1`, 6 runs) for the normal path; the second pass on
   the phone had no stall, so the recovery itself has not run.
+
+### The cold-zoom stall
+
+(December 10, HEAD 0d4072a plus the patch below, uncommitted; same phone, maps,
+release build and harness as above. Raw outputs, logs and the analysis scripts
+(`frames.py`, `summary.py`, `agg.py`): `osm-ng-scratch/v3/stall/`, runs `phone-1` to
+`phone-4`.)
+
+**Cause.** On cold `paris-zoom` the long frames are main-thread tasks that read and
+upload chunks: every chunk of an answer is read, decoded and uploaded in the task that
+receives it (`Chunk_loader`; with the offline store, one `Worker.onmessage` per HTTP
+range), and nothing bounds the chunk work done between two frames. Per chunk the work
+is about the same in both formats (mean per run 2.3 to 3.1 ms in v3, 2.7 to 3.0 in
+v2), but v3's chunks are 3.4 times smaller, so a request of up to 1 MB holds up to 31
+chunks instead of 8, and every megabyte received brings about 3.4 times as much
+main-thread work (75 to 99 ms per MB against 25 to 27).
+- With `benchdetail=1` (below), in the runs without a budget (11 per format over
+  `phone-1` to `phone-4`): the longest chunk task is 84 to 120 ms in v3 (an answer of
+  up to 31 chunks) against 30 to 38 ms in v2 (8 chunks); the most chunk work between
+  two frame callbacks, 99 to 142 ms in v3 against 51 to 83 in v2; the frame intervals
+  over 60 ms hold those tasks, and the frame callbacks around them take 4 to 26 ms.
+- The browser's own long animation frames (a `PerformanceObserver` in the page,
+  independent of the page's counters): in v3, frames of 113 to 152 ms whose largest
+  script is one `Worker.onmessage` of 84 to 120 ms; in v2, frames of 67 to 102 ms at
+  most, made of several `Worker.onmessage` scripts of at most 38 ms each.
+- Not one merged answer, though: with requests capped at 256 kB (`rangemax=262144`,
+  at most 8 v3 chunks per answer, 38 requests instead of 25) the stall stays (p99
+  84.2, max 117.8 ms, the longest task 32 to 34 ms): four or five answers, 26 to 36
+  chunks in all (99 to 106 ms), are handled back to back between two frames. What matters is the chunk work
+  between two frames, whatever the number of answers.
+- Inferred, not measured apart: the answers bunch up because the server is reached
+  over USB (`adb reverse`); a slower network would spread them, but v3 still brings
+  3.4 times more chunk work per byte received.
+
+**Experiment and the patch.** A budget per frame for that work (`chunkbudget=MS`,
+`Chunk_loader.create ?budget`): chunks received go to a queue (still loading); the
+queue is worked on while the chunks handled since the last `update` (a frame) took
+less than the budget, at least one chunk per frame, those meeting the view first,
+first in the task that receives an answer, then in a task of its own after each frame
+while it is not empty; a chunk no longer wanted when its turn comes is dropped (fewer
+uploads: 193 against 226 in v3 `paris-zoom`); `settled` waits for the queue. Default:
+none (the behaviour of HEAD). Requests and bytes do not change. Interleaved with the
+runs without it, three rounds each; cold with `storeclear=1`; medians over the rounds:
+
+| mode | path | format | budget | frame p99 | max | dropped | longest chunk task | LoAF > 50 ms | incomplete frames | last chunk (s) | requests | MB fetched | chunks uploaded |
+| :-- | :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| cold | paris-zoom | v2 | – | 50.5 | 84.3 | 27 | 33.1 | 5 | 32 | 6.03 | 37 | 23.63 | 219 |
+| cold | paris-zoom | v2 | 16 | 33.8 | 50.5 | 27 | 26.5 | 0 | 68 | 6.24 | 38 | 22.98 | 195 |
+| cold | paris-zoom | v3 | – | 67.3 | 118.9 | 30 | 91.6 | 6 | 24 | 6.06 | 25 | 6.94 | 226 |
+| cold | paris-zoom | v3 | 16 | 33.7 | 50.5 | 22 | 23.6 | 0 | 57 | 6.06 | 23 | 6.93 | 193 |
+| cold | lux-zoom | v2 | – | 50.1 | 67.3 | 15 | 34.1 | 3 | 27 | 5.79 | 20 | 14.08 | 130 |
+| cold | lux-zoom | v2 | 16 | 33.6 | 33.8 | 8 | 19.4 | 0 | 37 | 5.69 | 21 | 14.08 | 116 |
+| cold | lux-zoom | v3 | – | 50.0 | 101.0 | 14 | 78.7 | 4 | 18 | 5.70 | 12 | 4.10 | 130 |
+| cold | lux-zoom | v3 | 16 | 33.6 | 33.7 | 9 | 21.9 | 0 | 33 | 5.66 | 11 | 4.07 | 122 |
+| warm | paris-zoom | v2 | – | 17.0 | 30.8 | 1 | | | 0 | | 0 | 0 | |
+| warm | paris-zoom | v2 | 16 | 17.0 | 19.2 | 0 | | | 0 | | 0 | 0 | |
+| warm | paris-zoom | v3 | – | 17.0 | 18.0 | 0 | | | 0 | | 0 | 0 | |
+| warm | paris-zoom | v3 | 16 | 17.0 | 19.3 | 0 | | | 0 | | 0 | 0 | |
+
+(`phone-4`, thermal status 0 throughout. "Longest chunk task": ms, the longest task
+of the run that handled chunks, from `deliveryLog`; "LoAF > 50 ms": long animation
+frames the browser reported; "incomplete frames": frames of the walk whose view was not
+complete (a coarser tier drawn under it); "last chunk": when the last chunk was
+uploaded, from the first frame; "chunks uploaded": during the cold walk, the warm
+ones' during the warm-up. Warm `lux-zoom`: p99 17.0, max 17.0 to 18.3, no dropped frame,
+in all four.)
+
+- **With a budget of 16 ms the stall is gone in both formats**: v3 `paris-zoom` p99
+  67.3 → 33.7 ms, max 118.9 → 50.5 (two rounds of three at 34.9 and 51.8), no long
+  animation frame in two rounds of three; v2 50.5 → 33.8 and 84.3 → 50.5; `lux-zoom`
+  max 101.0 → 33.7 (v3) and 67.3 → 33.8 (v2), dropped frames 14 → 9 and 15 → 8. The
+  frames that load are now two display periods (33.7 ms: frame callback plus up to 16
+  ms of chunks) instead of one long one.
+- **Cost: the view stays incomplete longer**, a coarser tier drawn under it: 24 → 57
+  frames of 480 (v3 `paris-zoom`), 32 → 68 (v2), 18 → 33 and 27 → 37 (`lux-zoom`). The
+  last chunk is on screen at the same time (6.06 s in v3; v2 6.03 → 6.24). Requests and
+  bytes unchanged.
+- **Warm**: no change in the walk (p99 17.0 everywhere; GPU p50 5.42 to 5.50 ms, CPU p95
+  13.0 to 13.6).
+- **Budget sweep** (`phone-3`, v3 cold `paris-zoom`, three rounds): 4, 8 and 16 ms all
+  bring p99 to 33.7; incomplete frames 138, 129 and 59 against 23 without; chunks
+  uploaded 164, 169, 193 against 226; last chunk 6.42, 6.44, 6.08 s against 6.07.
+  Below 16 the queue lags behind the walk (chunks dropped as the view moves on, then
+  the view incomplete for longer); 8 ms gave the same with the queue in arrival order
+  (`phone-2`: incomplete 127), so the view-first order changes little.
+- **Chunk work per chunk grows with the budget**: 4.1 to 5.1 ms per chunk in v3 with
+  16 ms (all runs of `phone-3`, `phone-4`) against 2.3 to 3.1 without, 4.3 to 5.0 in v2
+  against 2.7 to 3.0, so about 0.9 s of main-thread chunk work per run against 0.6 in
+  v3, though fewer chunks are uploaded. Not investigated (uploads right after a frame
+  meeting a busy GPU process is a guess).
+- Labels: the same placements and candidates (921 of 1572); the time from a set of
+  label chunks loaded to shown grows at small budgets (max 369 to 409 ms at 4 and 8
+  against 235 to 260) and not at 16 (140).
+
+**The trade-off, not decided.** The budget is left off by default: it trades the long
+frames for frames of two periods and a view drawn over a coarser tier for longer (about
+0.5 s more over the 8 s walk). Recommendation: 16 ms by default, which removes the
+stall in both formats without delaying the last chunk; it is one line in `main.ml`.
+
+**Instrumentation added** (all off unless asked): `benchdetail=1` puts in the
+benchmark result `frameLog` (per frame: rAF stamp, callback entry, CPU), `deliveryLog`
+(per main-thread task that handled chunks: start, chunks, bytes, source, receive /
+evict / refill / total ms; `Chunk_loader.deliveries`), the run's `requestLog` (which
+now also gives each request's start time) and `longFrames` (long animation frames and
+long tasks from a `PerformanceObserver`, with their scripts); `rangemax=BYTES` (the
+longest coalesced request, default 1 MB); in the harness, a variant `NAME?K=V&...`
+adds URL parameters to that variant's runs (so a parameter is compared interleaved).
+The page's observer is scoped to its own tab; no CDP trace was taken.
+
+**Tests.** `web/test/chunks.sh`: a new suite, the four Luxembourg views with
+`chunkbudget=1` against without, pixel for pixel once settled (equal; `compare` now
+also fails when a page does not settle); the rest passes but the fast pan of the
+Luxembourg path, "no request aborted" (1 request, 0 aborted, 4 runs), which fails the
+same way on HEAD built from `git archive` (1 request, 0 aborted; not investigated:
+probably the pan's chunks now come from the offline store, which no request covers). `web/test/offline.sh` (`REGIONS=luxembourg`):
+not run to the end; it waits without end on its first page, with the patch and on HEAD
+alike (stopped after 75 and 10 minutes): its data, `osm-ng-scratch/offline/data/maps/`,
+holds a Luxembourg manifest of version 4 (December 4), which the page now refuses
+(the likely cause, not traced further: the server log stops after the manifest), so
+the test probably needs its maps rebuilt or converted (`osmq map-index`) before it says
+anything about the patch.
+
+**Not verified.** A slower network (only USB); the budget in normal use with touch
+input (only the benchmark paths); the budget's effect on the other cold paths
+(`paris-pan`, `paris-city`, ... were not rerun).
