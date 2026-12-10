@@ -6,19 +6,22 @@
 // it; only coded triangles are left, so variants are now maps and decoders.)
 //
 //   node web/test/phone.mjs [--cdp 9222] [--base http://127.0.0.1:8790/] [--out DIR]
-//     [--variants coded,ocaml,NAME...]
+//     [--variants coded,ocaml,NAME,DIR/...]
 //     [--paths lux-pan,lux-zoom,lux-mid,lux-country,lux-region,lux-city,lux-street,
 //              paris-pan,paris-zoom,paris-mid,paris-city,paris-street]
 //     [--dpr native,1] [--modes warm] [--reps 3] [--frames N] [--target wasm|js]
 //     [--maps lux=luxembourg,paris=paris] [--emulate 412x915x2.625]
-//     [--adb] [--thermal-max 0] [--thermal-wait 180] [--timeout 300]
+//     [--adb] [--thermal-max 0] [--thermal-wait 180] [--timeout 300] [--query K=V&...]
 //
 // Runs: for each mode, path and pixel ratio, `reps` rounds of every variant, the order
 // rotating from round to round (A B C D, B C D A, ...), so that a drift (heat, other
 // load) spreads over the variants. A variant whose map is missing on the server is
 // skipped (said once). A variant: `coded` is the map <base> (from --maps by the path's
 // prefix) with the Rust decoder, `ocaml` the same map with `decoder=ocaml`, any other
-// NAME the map <base>-NAME (e.g. `unjoined`: a map built with --no-join-lines).
+// NAME the map <base>-NAME (e.g. `unjoined`: a map built with --no-join-lines), and
+// `DIR/` (a trailing slash) the map <base> of the directory data/DIR/, with the Rust
+// decoder (e.g. `v3/`: the same maps in format 3; manifests name their chunk files
+// without a directory, so a variant built under the same name lives in its own one).
 //
 // With --adb (a phone; ADB=program, default adb): before each run, the screen must be
 // awake (else a wake key event), Chrome in the foreground (else the run is refused), and
@@ -29,6 +32,12 @@
 //
 // --emulate WxHxDPR (desktop only): the tab gets a viewport of W x H CSS pixels at that
 // pixel ratio (412x915x2.625: a Pixel 8a), so that "native" means the phone's pixels.
+//
+// --query K=V&...: more parameters for every run's URL (e.g. storeclear=1: the cold runs
+// start with an empty offline store, which a fresh tab of the same origin keeps otherwise).
+// After each run, the WebGL error flags and context loss of the page's canvases are read
+// (gl_errors) and the browser's warnings and errors (CDP Log domain, where WebGL errors
+// are reported) counted (browser_log); both are in runs.jsonl.
 //
 // Output in --out (default a new directory under /tmp): runs.tsv (one row per run,
 // appended as it goes), runs.jsonl (the full results), table.md (medians over the
@@ -64,6 +73,7 @@ const cfg = {
   thermalMax: Number(opt('thermal-max', '0')),
   thermalWait: Number(opt('thermal-wait', '180')),
   timeout: Number(opt('timeout', '300')) * 1000,
+  query: opt('query', null),
   out: opt('out', null) || mkdtempSync(join(tmpdir(), 'osm-ng-phone-')),
 };
 mkdirSync(cfg.out, { recursive: true });
@@ -126,7 +136,9 @@ async function readyPhone() {
 
 const mapOf = (path, variant) => {
   const base = cfg.maps[path.split('-')[0]];
-  return base ? `data/${base}${variant === 'coded' || variant === 'ocaml' ? '' : '-' + variant}.map` : null;
+  if (!base) return null;
+  if (variant.endsWith('/')) return `data/${variant}${base}.map`;
+  return `data/${base}${variant === 'coded' || variant === 'ocaml' ? '' : '-' + variant}.map`;
 };
 const exists = new Map();
 async function mapExists(m) {
@@ -152,7 +164,7 @@ async function run({ mode, path, dpr, variant, round }) {
   const query = [
     `map=${map}`, 'routing=0', ...(variant === 'ocaml' ? ['decoder=ocaml'] : []), `bench=${path}`, `benchmode=${mode}`, 'hud=0',
     ...(dpr === 'native' ? [] : [`dpr=${dpr}`]), ...(cfg.frames ? [`frames=${cfg.frames}`] : []),
-    ...(cfg.target === 'js' ? ['target=js'] : []),
+    ...(cfg.target === 'js' ? ['target=js'] : []), ...(cfg.query ? [cfg.query] : []),
   ].join('&');
   const pre = cfg.adb ? await readyPhone() : { ok: true, state: {}, thermal: {}, note: '' };
   const row = { round, mode, path, dpr, variant, map, query, before: pre, load: loadavg().map((l) => l.toFixed(1)).join(' ') };
@@ -161,17 +173,23 @@ async function run({ mode, path, dpr, variant, round }) {
   current = targetId;
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const errors = [];
+  // The browser's own warnings and errors (WebGL errors come this way, not through the
+  // console API), kept apart from the page's errors.
+  const log = [];
   const listener = (msg) => {
     if (msg.sessionId !== sessionId) return;
+    if (msg.method === 'Log.entryAdded' && msg.params.entry.level !== 'verbose' && msg.params.entry.level !== 'info')
+      log.push(`${msg.params.entry.level} ${msg.params.entry.source}: ${String(msg.params.entry.text).slice(0, 200)}`);
     if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error')
       errors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
     if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
   };
   cdp.listeners.push(listener);
-  let result = null, failed = null;
+  let result = null, failed = null, gl = null;
   try {
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Log.enable', {}, sessionId);
     if (cfg.emulate) {
       const [w, h, d] = cfg.emulate.split('x').map(Number);
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: d, mobile: true }, sessionId);
@@ -190,18 +208,26 @@ async function run({ mode, path, dpr, variant, round }) {
       if (s) { failed = s; break; }
     }
     if (!result && !failed) failed = `no result after ${cfg.timeout / 1000} s`;
+    // The WebGL error flags (getContext returns the page's own context) and context loss.
+    // The page's own record (__map.errors(): its checks, which consume the flags) too.
+    gl = await evaluate(cdp, sessionId, `JSON.stringify({ canvases: [...document.querySelectorAll('canvas')].map((c) => {
+        const g = c.getContext('webgl2'); if (!g) return null;
+        const e = []; for (let k = 0, x; k < 8 && (x = g.getError()) !== 0; k++) e.push(x);
+        return { errors: e, lost: g.isContextLost() }; }).filter(Boolean),
+      page: window.__map && window.__map.errors ? [...window.__map.errors()] : null })`).then(JSON.parse).catch(() => null);
   } finally {
     cdp.listeners = cdp.listeners.filter((l) => l !== listener);
     try { await cdp.send('Target.closeTarget', { targetId }); } catch {}
     current = null;
   }
   const after = cfg.adb ? { thermal: thermal(), state: phoneState() } : {};
-  return { ...row, after, result, errors, error: failed };
+  return { ...row, after, result, errors, log, gl, error: failed };
 }
 
 // ---- Output ----
 
 const g = (o, k) => (o && o[k] !== undefined && o[k] !== null ? o[k] : NaN);
+const glErrors = (gl) => gl.canvases.reduce((n, c) => n + c.errors.length + (c.lost ? 1 : 0), 0) + (gl.page || []).length;
 const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : 'NA');
 const f2 = (x) => (Number.isFinite(x) ? x.toFixed(2) : 'NA');
 const columns = [
@@ -227,6 +253,8 @@ const columns = [
   ['cpu_temp_after', (r) => r.after?.thermal?.cpu ?? ''], ['note', (r) => r.before?.note ?? ''],
   ['visibility', (r) => (r.result ? `${r.result.visibilityBefore}/${r.result.visibilityAfter}` : '')],
   ['load', (r) => r.load], ['errors', (r) => (r.errors || []).length],
+  ['gl_errors', (r) => (r.gl ? glErrors(r.gl) : 'NA')],
+  ['browser_log', (r) => (r.log || []).length],
 ];
 const tsv = join(cfg.out, 'runs.tsv');
 writeFileSync(tsv, columns.map(([c]) => c).join('\t') + '\n');
@@ -255,6 +283,7 @@ function table(rows, header) {
         r.error ? `error: ${String(r.error).slice(0, 40)}` : null, r.result && !r.result.valid ? 'invalid (loaded while warm)' : null,
         r.before?.note || null, r.result && r.result.decoder !== (variant === 'ocaml' ? 'ocaml' : 'wasm') ? `decoder ${r.result.decoder}` : null,
         r.result && r.result.gpu && !r.result.gpu.startsWith('EXT') ? r.result.gpu : null, r.errors?.length ? 'console errors' : null,
+        r.gl && glErrors(r.gl) ? 'WebGL errors' : null, r.log?.length ? 'browser warnings' : null,
       ].filter(Boolean))),
     ].join('; ');
     lines.push(`| ${mode} | ${path} | ${dpr} | ${variant} | ${ok.length}/${rs.length} | ${f1(m((r) => r.result.frameMs.p50))} | ${f1(m((r) => r.result.frameMs.p95))} | ` +
@@ -268,9 +297,18 @@ function table(rows, header) {
 
 // ---- Main ----
 
-const browser = await attach(cfg.cdp, { timeout_ms: 15000 });
-cdp = new Cdp(browser.ws);
-await cdp.open();
+// A connection whose close fails the calls waiting on it (else the caller hangs, and
+// node exits on the unsettled await).
+async function connect(timeout_ms) {
+  const c = new Cdp((await attach(cfg.cdp, { timeout_ms })).ws);
+  await c.open();
+  c.ws.onclose = () => {
+    for (const { reject } of c.pending.values()) reject(new Error('CDP connection closed'));
+    c.pending.clear();
+  };
+  return c;
+}
+cdp = await connect(15000);
 const version = await cdp.send('Browser.getVersion');
 const header = [
   `# Benchmark matrix: ${new Date().toISOString()}`, '',
@@ -283,7 +321,7 @@ console.log(header.join('\n'));
 const rows = [];
 let failures = 0;
 try {
-  for (const mode of cfg.modes)
+  matrix: for (const mode of cfg.modes)
     for (const path of cfg.paths)
       for (const dpr of cfg.dprs) {
         const variants = [];
@@ -291,7 +329,39 @@ try {
         for (let round = 0; round < cfg.reps; round++)
           for (let i = 0; i < variants.length; i++) {
             const variant = variants[(i + round) % variants.length];
-            const r = await run({ mode, path, dpr, variant, round });
+            // A watchdog: a DevTools call that gets no answer fails the run instead of
+            // stalling the matrix; the connection is then opened again for the next run.
+            // (On the Pixel 8a the harness stopped twice on an unsettled await: once
+            // unexplained, once as the phone left Chrome for the launcher and then
+            // disconnected.) The limit covers the waits of readyPhone too.
+            let r, stalled = false, watchdog;
+            try {
+              r = await Promise.race([
+                run({ mode, path, dpr, variant, round }),
+                new Promise((_, reject) => {
+                  watchdog = setTimeout(() => { stalled = true; reject(new Error('no answer from the browser')); }, cfg.timeout + cfg.thermalWait * 1000 + 120000);
+                }),
+              ]);
+            } catch (e) {
+              r = { round, mode, path, dpr, variant, error: `harness: ${String(e.message).slice(0, 200)}` };
+            } finally {
+              clearTimeout(watchdog);
+            }
+            if (stalled) try { cdp.ws.close(); } catch {}
+            let lost = false;
+            if (stalled || cdp.ws.readyState !== WebSocket.OPEN) {
+              console.log('  CDP connection lost: attaching again');
+              try {
+                cdp = await connect(30000);
+                // The stalled run's tab (ours), if it is still there.
+                if (current) try { await cdp.send('Target.closeTarget', { targetId: current }); } catch {}
+                current = null;
+              } catch (e) {
+                // No browser any more (phone unplugged): the table of the runs so far.
+                console.log(`  cannot attach again (${String(e.message).slice(0, 120)}): stopping`);
+                lost = true;
+              }
+            }
             rows.push(r);
             if (r.error || !r.result) failures++;
             appendFileSync(tsv, columns.map(([, f]) => String(f(r)).replace(/\t/g, ' ')).join('\t') + '\n');
@@ -302,6 +372,7 @@ try {
                 `CPU p95 ${f2(x.cpuMs.p95)}, GPU p50 ${f2(x.gpuMs.p50)} p95 ${f2(x.gpuMs.p95)} ms, ${x.canvas.width}x${x.canvas.height}${x.valid ? '' : ' INVALID'}` +
                 (r.before?.note ? ` [${r.before.note}]` : '') + (cfg.adb ? ` thermal ${r.before?.thermal?.status}->${r.after?.thermal?.status}` : ` load ${r.load}`)
               : `FAILED: ${r.error}`));
+            if (lost) { failures++; break matrix; }
           }
       }
 } finally {

@@ -5647,3 +5647,187 @@ tiers unchanged):
 - Polygons flagged on their whole rings and then shattered: none occurs here, and the
   path (pieces on the kept vertices' positions, counted when inexact) is untested on
   real data.
+
+## Format 3 on the phone
+
+(December 10, HEAD 7d6c344; the working tree differs only in the harness (below). Pixel
+8a, Android 17, Chrome 158.0.8127.107, Mali-G715 through ANGLE, display period 16.8 ms,
+over USB with `web/test/phone.sh`; release build (`wasm_of_ocaml`, profile `release`)
+from `_build-v3`. The first run of format 3 on a real GPU. Raw outputs, logs, the
+summary scripts and the screenshots: `osm-ng-scratch/v3/phone/`.)
+
+**Maps.**
+- Luxembourg v2: `web/data/luxembourg.{map,chunks,mapidx}` (`cmp`-equal to
+  `review/w1v2/`). v3: `osm-ng-scratch/v3/review/w1/luxembourg.*`.
+- Île-de-France v2: `web/data/idf/paris.*` (`cmp`-equal to `review/w1paris/`, 500 MB of
+  chunks). v3: rebuilt from `review/dbs/idf.db` with `--name paris --format-v3` (a
+  manifest names its chunk and index files, so the name matters): chunks and index
+  `cmp`-equal to `review/w1idf/idf.*`, 26 bytes of the manifest differ (the name).
+  140 MB of chunks.
+- Both formats load `data/tricodec.wasm` (`web/data/`, Dec 8; `cmp`-equal to a fresh
+  `tricodec-rs/build-wasm.sh` from HEAD).
+
+**Method.** v2 (variant `coded`, the maps in `data/`) and v3 (variant `v3/`, the same
+names in `data/v3/`) interleaved within each cell in rotating order (v2 v3, v3 v2, v2
+v3), three rounds, native pixel ratio (1079 × 2069 at 2.625). Warm: the paths of the
+M9 run. Cold: `benchmode=cold` with `storeclear=1`, an empty offline store at each run
+(without it the store of the origin, which every fresh tab shares, serves the chunks of
+earlier runs, and `fetchedBytes` counts those reads too). Thermal status 0 before and
+after every run; battery 76% → 80% (charging over USB), 26.4 to 33.3 °C in the first
+pass; 75% → 80%, 21.8 to 26.7 °C in the second.
+
+The first pass stopped twice, each time with node exiting on an unsettled await (a
+DevTools call that got no answer, with nothing else pending): after 62 of 66 warm runs
+(in `paris-street`, 13:17), with no phone event seen, so unexplained; and after 45 of 66
+cold runs (in `paris-pan`, 13:23:42), four seconds after the launcher came to the front
+on the phone (logcat, 13:23:38). The phone then locked, and was later disconnected.
+The missing cells were run again at about 14:30, three rounds each, in a second pass (warm `paris-street`; cold `paris-pan`,
+`paris-zoom`, `paris-city`, `paris-street`); the table takes those cells from the second
+pass only. The first pass's partial cells (`warm-native/`, `cold-native/`): cold
+`paris-pan` agrees with the second pass (GPU p50 v2 4.10, v3 3.61 and 3.81; same bytes);
+warm `paris-street`, one round each, had v3 below v2 (GPU p50 4.57 against 5.03), where
+the second pass has it above (below). Pixel ratio 1 not run.
+
+| mode | path | format | runs | frame p50 | p95 | p99 | dropped | CPU p95 | GPU p50 | GPU p95 | draws | read p50 | decode p50 / max | upload p50 | MB fetched | GPU MB |
+| :-- | :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| warm | lux-pan | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 7.50 | 2.39 | 3.48 | 309 | 0.40 | 0.20 / 0.70 | 3.30 | 0.00 | 6.8 |
+| warm | lux-pan | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 7.10 | 2.27 | 3.21 | 252 | 0.30 | 0.40 / 1.10 | 3.30 | 0.00 | 6.5 |
+| warm | lux-zoom | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 11.40 | 3.61 | 5.64 | 404 | 0.20 | 0.20 / 0.50 | 2.20 | 0.00 | 19.8 |
+| warm | lux-zoom | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 11.90 | 3.58 | 5.48 | 364 | 0.10 | 0.30 / 1.20 | 2.20 | 0.00 | 19.7 |
+| warm | lux-mid | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 5.30 | 4.84 | 6.57 | 722 | 0.20 | 0.20 / 1.10 | 2.50 | 0.00 | 21.0 |
+| warm | lux-mid | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 3.80 | 4.79 | 6.35 | 680 | 0.10 | 0.30 / 3.10 | 2.50 | 0.00 | 20.6 |
+| warm | lux-country | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 1.70 | 3.51 | 4.43 | 174 | – | – / – | – | 0.00 | 4.6 |
+| warm | lux-country | v3 | 3/3 | 16.8 | 16.9 | 17.9 | 1 | 1.90 | 3.57 | 4.51 | 176 | – | – / – | – | 0.00 | 4.6 |
+| warm | lux-region | v2 | 3/3 | 16.8 | 16.9 | 17.9 | 0 | 2.20 | 3.18 | 3.77 | 369 | 0.60 | 0.60 / 1.40 | 4.10 | 0.00 | 9.3 |
+| warm | lux-region | v3 | 3/3 | 16.8 | 16.9 | 17.9 | 0 | 2.20 | 3.12 | 3.67 | 354 | 0.30 | 1.20 / 2.30 | 3.70 | 0.00 | 9.7 |
+| warm | lux-city | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 2.90 | 4.37 | 5.98 | 548 | 0.70 | 0.60 / 1.10 | 3.60 | 0.00 | 7.6 |
+| warm | lux-city | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 3.00 | 5.08 | 6.10 | 583 | 0.30 | 0.60 / 1.30 | 3.40 | 0.00 | 7.1 |
+| warm | lux-street | v2 | 3/3 | 16.8 | 16.9 | 17.9 | 1 | 3.70 | 3.26 | 4.26 | 404 | 0.70 | 0.30 / 0.60 | 3.10 | 0.00 | 6.1 |
+| warm | lux-street | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 3.40 | 2.78 | 3.61 | 248 | 0.50 | 0.40 / 1.20 | 3.30 | 0.00 | 5.8 |
+| warm | paris-pan | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 8.80 | 3.77 | 5.10 | 323 | 0.30 | 0.20 / 1.00 | 3.00 | 0.00 | 13.4 |
+| warm | paris-pan | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 8.70 | 3.79 | 5.01 | 278 | 0.20 | 0.40 / 2.10 | 2.80 | 0.00 | 13.5 |
+| warm | paris-zoom | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 13.30 | 5.12 | 9.10 | 480 | 0.20 | 0.10 / 1.00 | 2.00 | 0.00 | 30.4 |
+| warm | paris-zoom | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 13.20 | 5.51 | 8.79 | 537 | 0.10 | 0.30 / 1.00 | 2.30 | 0.00 | 30.6 |
+| warm | paris-city | v2 | 3/3 | 16.8 | 16.9 | 17.8 | 1 | 5.70 | 7.37 | 9.40 | 904 | 0.70 | 0.40 / 2.70 | 3.40 | 0.00 | 12.3 |
+| warm | paris-city | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 6.20 | 6.97 | 9.10 | 840 | 0.30 | 0.80 / 2.10 | 3.40 | 0.00 | 12.4 |
+| warm | paris-street | v2 | 3/3 | 16.8 | 16.9 | 18.1 | 1 | 4.30 | 4.41 | 5.50 | 480 | 0.50 | 0.60 / 1.10 | 3.50 | 0.00 | 11.1 |
+| warm | paris-street | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 3.50 | 4.75 | 6.12 | 540 | 0.20 | 0.90 / 1.90 | 3.10 | 0.00 | 11.4 |
+| cold | lux-pan | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 1 | 6.90 | 2.35 | 3.56 | 309 | 0.30 | 0.10 / 0.50 | 2.20 | 1.79 | 2.1 |
+| cold | lux-pan | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 0 | 6.80 | 2.27 | 3.34 | 252 | 0.20 | 0.20 / 0.70 | 1.90 | 0.52 | 1.9 |
+| cold | lux-zoom | v2 | 3/3 | 16.8 | 16.9 | 50.0 | 14 | 10.60 | 3.36 | 4.99 | 404 | 0.20 | 0.20 / 0.80 | 2.10 | 14.08 | 17.7 |
+| cold | lux-zoom | v3 | 3/3 | 16.8 | 16.9 | 34.8 | 15 | 11.00 | 3.32 | 5.36 | 363 | 0.10 | 0.30 / 0.60 | 2.10 | 4.10 | 17.9 |
+| cold | lux-mid | v2 | 3/3 | 16.8 | 16.9 | 22.9 | 5 | 7.50 | 5.14 | 6.99 | 722 | 0.20 | 0.20 / 0.60 | 2.80 | 13.01 | 16.3 |
+| cold | lux-mid | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 6 | 7.40 | 5.00 | 6.84 | 680 | 0.10 | 0.40 / 1.10 | 2.50 | 3.57 | 16.0 |
+| cold | lux-country | v2 | 3/3 | 16.8 | 16.9 | 17.1 | 4 | 2.00 | 3.31 | 4.21 | 174 | 0.20 | 0.20 / 0.40 | 2.10 | 3.44 | 4.6 |
+| cold | lux-country | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 4 | 2.00 | 3.06 | 4.68 | 176 | 0.10 | 0.30 / 0.90 | 2.00 | 0.75 | 4.6 |
+| cold | lux-region | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 1 | 2.80 | 3.06 | 3.62 | 369 | 0.10 | 0.20 / 0.70 | 1.90 | 3.73 | 4.7 |
+| cold | lux-region | v3 | 3/3 | 16.8 | 17.0 | 33.4 | 5 | 2.40 | 3.10 | 3.56 | 354 | 0.10 | 0.30 / 1.00 | 2.10 | 1.20 | 5.1 |
+| cold | lux-city | v2 | 3/3 | 16.8 | 16.9 | 23.0 | 3 | 4.10 | 4.71 | 5.71 | 548 | 0.20 | 0.20 / 0.50 | 2.00 | 2.39 | 3.0 |
+| cold | lux-city | v3 | 3/3 | 16.8 | 16.9 | 17.8 | 3 | 4.40 | 4.91 | 5.99 | 583 | 0.20 | 0.20 / 1.00 | 1.90 | 0.66 | 2.5 |
+| cold | lux-street | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 1 | 4.60 | 3.25 | 4.31 | 404 | 0.20 | 0.00 / 0.30 | 1.30 | 1.15 | 1.4 |
+| cold | lux-street | v3 | 3/3 | 16.8 | 16.9 | 17.8 | 1 | 3.80 | 2.80 | 3.73 | 248 | 0.20 | 0.10 / 0.40 | 1.60 | 0.35 | 1.2 |
+| cold | paris-pan | v2 | 3/3 | 16.8 | 16.9 | 17.0 | 2 | 10.70 | 3.88 | 5.09 | 323 | 0.20 | 0.20 / 0.70 | 2.10 | 3.67 | 5.0 |
+| cold | paris-pan | v3 | 3/3 | 16.8 | 16.9 | 17.0 | 2 | 9.80 | 3.67 | 5.10 | 278 | 0.10 | 0.40 / 1.30 | 2.60 | 1.14 | 5.0 |
+| cold | paris-zoom | v2 | 3/3 | 16.8 | 17.0 | 50.5 | 25 | 14.20 | 5.21 | 8.62 | 475 | 0.20 | 0.10 / 1.10 | 2.00 | 23.51 | 27.5 |
+| cold | paris-zoom | v3 | 3/3 | 16.8 | 16.9 | 84.1 | 29 | 13.10 | 5.26 | 8.56 | 492 | 0.10 | 0.30 / 1.30 | 2.10 | 6.94 | 28.7 |
+| cold | paris-city | v2 | 3/3 | 16.8 | 16.9 | 33.5 | 4 | 7.20 | 7.46 | 9.24 | 904 | 0.20 | 0.10 / 0.60 | 1.70 | 3.59 | 3.8 |
+| cold | paris-city | v3 | 3/3 | 16.8 | 16.9 | 24.9 | 4 | 6.80 | 7.31 | 8.81 | 840 | 0.10 | 0.30 / 0.70 | 1.80 | 1.18 | 3.9 |
+| cold | paris-street | v2 | 3/3 | 16.8 | 17.0 | 26.2 | 3 | 5.10 | 4.39 | 5.68 | 480 | 0.20 | 0.20 / 0.30 | 1.90 | 1.94 | 2.6 |
+| cold | paris-street | v3 | 3/3 | 16.8 | 16.9 | 24.6 | 3 | 5.50 | 4.73 | 5.94 | 540 | 0.10 | 0.30 / 0.60 | 2.10 | 0.68 | 2.9 |
+
+(Medians over the rounds; ms but for draws and MB. "read", "decode", "upload": per chunk
+received, on the main thread; warm, those of the warm-up walk. In v2 "decode" is the
+triangles only, the points being a view of the fetched bytes; in v3 it is points and
+triangles in one call; the two columns are not the same work.)
+
+**What differs, firmly**:
+- **Bytes fetched (cold)**: 2.9 to 4.6 times less in v3, 3.4 at the median of the 11
+  paths (`paris-zoom` 23.51 → 6.94 MB, `lux-zoom` 14.08 → 4.10, `lux-country` 3.44 →
+  0.75, `paris-street` 1.94 → 0.68). The same in every round.
+- **Cold `paris-zoom`, the longest frames are longer in v3**: p99 84.1, 84.4, 84.1 ms
+  against 50.6, 47.7, 50.5; max 101.6 to 118.7 against 67.4 to 85.1; dropped frames 29,
+  29, 31 against 29, 24, 25. What is known:
+  - Not the frame callback: its CPU time is at most 26 ms per frame in all six runs.
+  - Not more work: per chunk, read + decode + upload average 2.5 ms over 226 chunks in
+    v3 against 3.1 ms over 218 in v2 (about 0.57 s against 0.68 s per run); v3's decode
+    max (2.8, 0.9, 1.3 ms) and upload p95 (3.3 against 9.9 ms) are not larger.
+  - Not the labels: the same candidates, placements, jobs and glyph rasterisation time
+    (`labelJobMs` 210 to 377 in either).
+  - Hypothesis, untested: v3's smaller chunks put more chunks in one coalesced response
+    (ranges merged across gaps under 32 kB), all read, decoded and uploaded in one task
+    between two frames. `__map.requestLog()` would show the batch sizes.
+  - The other cold paths do not show it (`paris-city` p99 24.9 against 33.5, `lux-zoom`
+    34.8 against 50.0).
+- **GPU time of `lux-street`**: −15% in v3 (2.77–2.79 against 3.21–3.26 ms; cold 2.80
+  against 3.25), with 248 draws against 404.
+
+**Consistent over three rounds, not established** (three rounds of one format all on one
+side of the other's happen by chance in about one cell in ten, so two or so of the 22
+here; the first pass's single warm `paris-street` round had the opposite sign of the
+second pass's three): GPU time, with the draw count of the other chunk partition.
+- Lower in v3: `lux-pan` −5% (2.24–2.32 against 2.37–2.41 ms, 252 draws against 309),
+  `paris-city` warm −5% (6.85–7.23 against 7.24–7.60), `paris-pan` cold −5% (3.63–3.77
+  against 3.85–4.06, 278 draws against 323).
+- Higher in v3: `paris-zoom` warm +8% (5.49–5.61 against 5.12–5.29, 537 draws against
+  480), `paris-street` +8% warm and cold (4.55–4.92 and 4.72–4.87 against 4.29–4.42, 540
+  draws against 480).
+
+**Other differences**:
+- **Decode per chunk** is higher in v3 or equal (p50 0.1 to 1.2 ms against 0.0 to 0.6;
+  max up to 3.1 ms, `lux-mid` warm, against 1.1) and **read** lower or equal (0.1 to 0.5
+  against 0.1 to 0.7): read + decode p50 are within 0.4 ms of each other in every
+  cell. Upload p50 the same; upload p95 lower in v3 in the large cold cells (`paris-zoom` 3.3 against 9.9 ms,
+  `paris-city` 3.4 against 7.3).
+
+**What does not differ.**
+- Frame times, warm: every cell keeps up with the display in both formats (p50 16.8, p95
+  16.9; p99 17.0 to 18.1; 0 or 1 dropped frame).
+- Frame times, cold, but `paris-zoom` above: the frames dropped while loading and the p99
+  are within the spread of the rounds (`lux-zoom` 13 to 16 dropped in v2, 14 to 17 in v3;
+  p99 33 to 50 in either).
+- CPU p95 per frame, within 1.1 ms but `lux-mid` warm (3.8 against 5.3, one cell).
+- GPU MB cached: within 1.2 MB.
+- The other GPU cells: the rounds overlap (`lux-city` warm 4.37–5.09 in v3 against
+  4.31–4.87).
+
+**Correctness on the real GPU, from the runs** (the 132 runs of the table, the 5 runs of
+the first pass's partial cells, 4 smoke and 7 probe runs, 14 screenshot loads): no page
+error or exception, no WebGL error (after each run: `getError` on the page's WebGL2
+context, `isContextLost`, and `__map.errors()`, the page's own checks), no browser
+warning (CDP Log domain), every run `decoder wasm` and valid. One probe run (cold v2
+`lux-city`, the first cold run of the day) gave no result in 300 s, without any error;
+not reproduced in 76 later cold runs.
+
+**Screenshots on the phone** (`shots.mjs`: a fresh tab per view and format at
+`view=lon,lat,zoom`, wait until settled and 10 frames; `shots-1/`, side by side in
+`shots-1-cmp-*.png`, enlarged crops in `crop-*.png`). Views: Luxembourg country (z9.3),
+city (z13), street (z16.5); Paris city (z13), street (z16.5); Vexin at 1.86° E 49.14° N,
+z10.9 and z12 (relation 20740468 is near the centre). The page read its manifest's
+version: 6 for every v2 view, 7 for every v3 view; decoder `wasm`; no error of any kind.
+- By eye, every v3 view draws the same map as v2: same fills, roads, rails, water,
+  boundaries and labels, nothing missing, no stray triangle.
+- Pixels beyond the tolerance (sum of |ΔRGB| > 24) over the 1080 × 2279 screenshot:
+  0.04% (Vexin z12) to 0.51% (Vexin z10.9); `lux-country` 0.40%, `lux-city` 0.23%,
+  `paris-city` 0.25%, streets 0.09%. The densest 50 × 50 block holds 140 such pixels or
+  fewer; the enlarged crops of the densest blocks (Vexin z10.9, Luxembourg city) show
+  edges moved by a pixel, not a fill or line present in one format only.
+- Vexin z10.9: the wrong fill fixed today is not there. Before the fix it was three
+  solid clusters of about 370 pixels at pixel ratio 1, about 2,500 device pixels here;
+  no 50 × 50 block of this view holds more than 136 pixels beyond the tolerance, and
+  the enlarged centre crop (where the relation lies, from the view's centre) matches v2.
+- One-way arrows sit at other positions along some streets (`lux-street`: Boulevard Jean
+  Ulveling), as seen on the laptop.
+
+**Harness** (`web/test/phone.sh`, `phone.mjs`):
+- `EXTRA_DATA`'s `.mapidx` files are now linked (before, the Paris map of
+  `EXTRA_DATA=web/data/idf` was served without its index file; what the page then does
+  was not tried), and its subdirectories too.
+- A variant `DIR/` is the map `<base>` of `data/DIR/` (here `v3/`).
+- `--query K=V&…` adds parameters to every run (`storeclear=1` for cold runs).
+- Each row records `gl_errors` and `browser_log` (above).
+- After the first pass's two stops (`phone.mjs` only): a closed DevTools connection
+  fails the calls waiting on it; a run with no answer for `--timeout` + `--thermal-wait`
+  + 120 s is recorded as failed and the harness attaches again for the next run; if it
+  cannot attach (phone gone), it stops and writes the table of the runs so far. Checked
+  on this machine's Chrome (`DESKTOP=1`, 6 runs) for the normal path; the second pass on
+  the phone had no stall, so the recovery itself has not run.

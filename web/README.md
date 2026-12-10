@@ -497,16 +497,26 @@ map `paris` in a directory of their own, e.g. `web/data/idf/`; other variants, s
    (`adb forward tcp:9222 localabstract:chrome_devtools_remote`), keeps the screen awake,
    and runs every variant (`--variants`: `coded`, the map with the Rust decoder,
    default; `ocaml`, the same map with `decoder=ocaml`; any other `NAME`, the map
-   `<base>-NAME`, e.g. `unjoined`) on every path at the native pixel ratio and at 1, three rounds in rotating order. Before each
+   `<base>-NAME`, e.g. `unjoined`; `DIR/`, with a trailing slash, the map `<base>` of
+   the subdirectory `DIR` of `EXTRA_DATA`, e.g. `v3/` for the same maps in format 3:
+   a manifest names its chunk and index files without a directory, so two maps built
+   under one name need a directory each) on every path at the native pixel ratio and at 1, three rounds in rotating order. Before each
    run it checks that the screen is on, Chrome is in front (else the run is refused) and
    `dumpsys thermalservice` says status 0 (else it waits up to 3 minutes and flags the
    row `throttled`). Options are those of `web/test/phone.mjs` (`--variants`, `--paths`,
    `--dpr native,1`, `--modes warm,cold`, `--reps`, `--frames`, `--target js`,
-   `--out DIR`); `THERMAL_MAX=1` accepts light throttling.
+   `--out DIR`, `--query K=V&...`: more URL parameters for every run); `THERMAL_MAX=1`
+   accepts light throttling. `EXTRA_DATA`'s `.map`, `.chunks` and `.mapidx` files are
+   linked into `data/`, its subdirectories as they are. Cold runs: pass `--query
+   storeclear=1`, else the offline store of the origin (every run is a tab of the same
+   profile) serves the chunks an earlier run fetched.
 6. Output (printed, and in the `--out` directory, by default a new `/tmp/osm-ng-phone-*`):
    `runs.tsv` (one row per run: frame-time percentiles, dropped frames, CPU and GPU
    time per frame, draw calls, chunk decode and upload times, MB fetched, canvas,
-   thermal status before and after), `runs.jsonl` (the full results) and `table.md`
+   thermal status before and after, `gl_errors`: the WebGL error flags, context loss
+   and `__map.errors()` read after the run, `browser_log`: the browser's warnings and
+   errors from the CDP Log domain, where WebGL errors appear), `runs.jsonl` (the full
+   results, these two lists included) and `table.md`
    (medians over the rounds per mode, path, pixel ratio and variant; with the device,
    Android and Chrome versions). The decision rule of PLAN.md M6c reads the `p95`
    column of the pans (`lux-pan`, `paris-pan`): the best one, unless two are within

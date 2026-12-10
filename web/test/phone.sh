@@ -7,7 +7,7 @@
 #
 # Steps: builds the site in the release profile (OSM_NG_RELEASE_BUILD_DIR, default
 # _build-release) and copies it to a temporary directory (the maps of web/data/ and of
-# EXTRA_DATA, a directory of more maps, linked into it); serves it on PORT (8790);
+# EXTRA_DATA, a directory of more maps, linked into it, its subdirectories as they are); serves it on PORT (8790);
 # `adb reverse tcp:PORT tcp:PORT` (the phone reaches the server at 127.0.0.1:PORT);
 # `adb forward tcp:CDP_PORT localabstract:chrome_devtools_remote` (CDP_PORT 9222; with
 # CHROME=beta, Chrome Beta's socket chrome_devtools_remote_<pid>); collapses the status
@@ -58,8 +58,12 @@ cp -rL "$BUILD/default/web/index.html" "$BUILD/default/web/main.bc.js" "$BUILD/d
 # M8: the offline store's worker and the service worker (without them the page waits
 # for a store that never starts).
 cp -L "$BUILD/default/web/sw.js" "$BUILD/default/web/store_worker.js" "$BUILD/default/web/store_hash.js" "$SITE/"
-for f in web/data/* ${EXTRA_DATA:+"$EXTRA_DATA"/*.map "$EXTRA_DATA"/*.chunks}; do
+for f in web/data/* ${EXTRA_DATA:+"$EXTRA_DATA"/*.map "$EXTRA_DATA"/*.chunks "$EXTRA_DATA"/*.mapidx}; do
   [ -f "$f" ] && ln -sf "$(realpath "$f")" "$SITE/data/"
+done
+# The subdirectories of EXTRA_DATA, linked whole: the maps of a variant `DIR/` (phone.mjs).
+for d in ${EXTRA_DATA:+"$EXTRA_DATA"/*/}; do
+  [ -d "$d" ] && ln -sfn "$(realpath "$d")" "$SITE/data/$(basename "$d")"
 done
 python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
 PIDS="$PIDS $!"
