@@ -541,14 +541,22 @@ let segment_pairs ox oy sa sb ns test =
 (* The vertices of a snapped ring kept by the cleanup, as indices into it: a vertex equal
    to the previous one is dropped, and so is the tip of a spike (a vertex whose two
    neighbours are equal: an edge walked there and back), again until none is left, across
-   the ring's closing too. The first vertex of each run of equal ones is kept. *)
-let clean_ring xs ys =
+   the ring's closing too. The first vertex of each run of equal ones is kept.
+   With [into], each vertex dropped is recorded there as merged into a vertex kept at
+   that moment ([into.(i)], an index of the ring): a repeated vertex into the one it
+   repeats, a spike's tip and the vertex that closes the spike into the spike's base. *)
+let clean ?into xs ys =
   let n = Array.length xs in
   let k = Array.make n 0 and m = ref 0 in
   let same i j = xs.(i) = xs.(j) && ys.(i) = ys.(j) in
+  let merge v w = match into with Some a -> a.(v) <- w | None -> () in
   for i = 0 to n - 1 do
-    if !m > 0 && same k.(!m - 1) i then ()
-    else if !m >= 2 && same k.(!m - 2) i then decr m
+    if !m > 0 && same k.(!m - 1) i then merge i k.(!m - 1)
+    else if !m >= 2 && same k.(!m - 2) i then begin
+      merge k.(!m - 1) k.(!m - 2);
+      merge i k.(!m - 2);
+      decr m
+    end
     else begin
       k.(!m) <- i;
       incr m
@@ -558,19 +566,35 @@ let clean_ring xs ys =
   while !changed && !m - !s >= 2 do
     changed := false;
     if same k.(!s) k.(!m - 1) then begin
+      merge k.(!m - 1) k.(!s);
       decr m;
       changed := true
     end
     else if !m - !s >= 3 && same k.(!m - 2) k.(!s) then begin
+      merge k.(!m - 1) k.(!m - 2);
       decr m;
       changed := true
     end
     else if !m - !s >= 3 && same k.(!m - 1) k.(!s + 1) then begin
+      merge k.(!s) k.(!s + 1);
       incr s;
       changed := true
     end
   done;
   Array.sub k !s (!m - !s)
+
+let clean_ring xs ys = clean xs ys
+
+let clean_ring_into xs ys =
+  let n = Array.length xs in
+  let into = Array.make n (-1) in
+  let kept = clean ~into xs ys in
+  (* Positions in [kept]; a vertex dropped follows its merges to a vertex kept (each
+     merge is into a vertex kept at the time, dropped later if at all: no cycle). *)
+  let pos = Array.make n (-1) in
+  Array.iteri (fun j i -> pos.(i) <- j) kept;
+  let rec find i = if pos.(i) >= 0 then pos.(i) else find into.(i) in
+  (kept, if Array.length kept = 0 then [||] else Array.init n find)
 
 type grid_defect =
   | Degenerate of int

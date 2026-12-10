@@ -78,6 +78,10 @@ type fill_stats = {
       (** Format v3: rows triangulated with the fallback for polygons that snapping made
           invalid ({!Tiers.snap_full}, the tier table's [fallback_triangles]). *)
   fallback_uncovered : int array;  (** Of those, the rows not covered exactly. *)
+  overdrawn : int array;
+      (** Features whose triangles' areas, each counted positive, add up to more than
+          twice their polygons' area: drawn far beyond them (earcut over crossing rings,
+          say). A safety net: counted, not changed. *)
 }
 
 type tier_stats = {

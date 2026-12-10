@@ -76,6 +76,15 @@ val clean_ring : int array -> int array -> int array
     to the previous one is dropped, and so is the tip of a spike (a vertex whose two
     neighbours are equal), again until none is left, across the ring's closing too. *)
 
+val clean_ring_into : int array -> int array -> int array * int array
+(** [clean_ring_into xs ys]: [(kept, into)], [kept] as {!clean_ring} gives it, and for
+    every vertex [i] of the ring the position in [kept] of the vertex it stands for: its
+    own when kept; when dropped, the kept vertex it was merged into, following the
+    cleanup — a repeated vertex into the one it repeats, a spike's tip and the vertex
+    closing the spike into the spike's base (a vertex at the same grid point as the
+    closing one), again for nested spikes. Every dropped vertex between two consecutive
+    kept ones maps to one of those two. ([[||]] when nothing is kept.) *)
+
 type grid_defect =
   | Degenerate of int  (** Ring [r]: fewer than 3 vertices or no area. Left out of the rest. *)
   | Cross of int * int * int * int  (** Segment [j] of ring [r] crosses segment [i] of ring [q]. *)

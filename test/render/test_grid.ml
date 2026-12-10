@@ -281,6 +281,32 @@ let proj q (lon, lat) =
 
 let r_half = Float.sqrt 2. /. 2.
 
+(* What the triangles of the fallback add up to on a whole row (the snapped shape of
+   [sn], its polygons [sn]'s): twice each ring's signed area on the grid, counted with
+   the orientation the triangulation before snapping gives it (of the ring of the kept
+   vertices before snapping, or of the whole ring, [sn.whole_src]). *)
+let fallback_want (sn : Tiers.snapped) ((_, xs, ys, parts, polygons) : Tiers.shape) =
+  let poly_of k =
+    let p = ref 0 in
+    while polygons.(!p + 1) <= k do
+      incr p
+    done;
+    !p
+  in
+  List.fold_left ( + ) 0
+    (List.init (Array.length parts - 1) (fun k ->
+         let a = parts.(k) and m = parts.(k + 1) - parts.(k) in
+         let p = poly_of k in
+         let src =
+           match sn.whole_src.(p) with
+           | Some w ->
+               let j = k - polygons.(p) in
+               Tiers.ring_area2 w.wx w.wy w.wrings.(j) (w.wrings.(j + 1) - w.wrings.(j))
+           | None -> Tiers.ring_area2 sn.src_x sn.src_y a m
+         in
+         let role = if k = polygons.(p) then 1 else -1 in
+         role * compare src 0 * Tiers.ring_area2 xs ys a m))
+
 let check_fallback c =
   let g = grid c.fq in
   let ok = ref true in
@@ -346,25 +372,20 @@ let check_fallback c =
       let w, sh, p, f = !fstats in
       fstats := (w + 1, sh, p, f);
       List.iter
-        (fun (((_, xs, ys, parts, _) as row : Tiers.shape), tris) ->
+        (fun (((_, xs, ys, _, _) as row : Tiers.shape), tris) ->
           if tris <> [||] then begin
             let w, sh, p, f = !fstats in
             fstats := (w, sh, p, f + 1);
             check_row row tris;
-            (* Each ring with the orientation the triangulation before snapping gives it. *)
-            let want =
-              List.fold_left ( + ) 0
-                (List.init (Array.length parts - 1) (fun k ->
-                     let a = parts.(k) and m = parts.(k + 1) - parts.(k) in
-                     let src = Tiers.ring_area2 sn.src_x sn.src_y a m in
-                     let role = if k = 0 then 1 else -1 in
-                     role * compare src 0 * Tiers.ring_area2 xs ys a m))
-            in
+            let on_whole = Array.exists Option.is_some sn.whole_src in
+            let want = fallback_want sn row in
             let got = signed_area2 xs ys tris in
             if got <> want then fail "triangles' signed area %d, rings' %d" got want;
             if Float.abs ((float got /. 2.) -. area_u) > vertex_bound then
               fail "signed area %.2f, before snapping %.2f (bound %.2f)" (float got /. 2.) area_u vertex_bound;
-            (* Absolute: each triangle, before snapping, moved. *)
+            (* Absolute: each triangle, before snapping, moved (not for the whole rings:
+               a spike's tip stands for the spike's base, further than half a quantum). *)
+            if not on_whole then begin
             let abs_area = ref 0. and tri_bound = ref 0. in
             let ux = Array.map2 (fun x y -> fst (proj c.fq (x, y))) sn.src_x sn.src_y
             and uy = Array.map2 (fun x y -> snd (proj c.fq (x, y))) sn.src_x sn.src_y in
@@ -377,6 +398,7 @@ let check_fallback c =
             done;
             if Float.abs (!abs_area -. area_u) > !tri_bound +. (1e-6 *. area_u) +. 1e-6 then
               fail "absolute area %.2f, before snapping %.2f (bound %.2f)" !abs_area area_u !tri_bound
+            end
           end)
         rows;
       (* Shattered on small cells. *)
@@ -658,13 +680,259 @@ let test_too_big () =
            (List.length (List.filter (fun (r, _) -> not (one_cell r)) rows))))
     (List.rev !kept)
 
+(* ---- The cleanup's merges, and polygons valid before snapping on the grid ---- *)
+
+(* Topology.clean_ring_into on the fixed cases of the cleanup: the vertices kept as
+   clean_ring keeps them, each dropped vertex standing for the one it was merged into. *)
+let test_clean_ring_into () =
+  let case name pts want_into =
+    let xs = Array.of_list (List.map fst pts) and ys = Array.of_list (List.map snd pts) in
+    let kept, into = Osm_render.Topology.clean_ring_into xs ys in
+    check ("clean_ring_into: " ^ name)
+      (kept = Tiers.clean_ring xs ys && Array.to_list into = want_into)
+      (String.concat " " (Array.to_list (Array.map string_of_int into)))
+  in
+  let a = (0, 0) and b = (10, 0) and c = (10, 10) and d = (0, 10) in
+  case "simple" [ a; b; c; d ] [ 0; 1; 2; 3 ];
+  case "repeated" [ a; a; b; b; b; c; d; d ] [ 0; 0; 1; 1; 1; 2; 3; 3 ];
+  case "repeated across the closing" [ a; b; c; d; a; a ] [ 0; 1; 2; 3; 0; 0 ];
+  case "spike" [ a; b; (20, 0); b; c; d ] [ 0; 1; 1; 1; 2; 3 ];
+  case "nested spikes" [ a; b; (20, 0); (30, 0); (20, 0); b; c; d ] [ 0; 1; 1; 1; 1; 1; 2; 3 ];
+  case "spike tip last" [ a; b; c; d; (-5, 5); d ] [ 0; 1; 2; 3; 3; 3 ];
+  case "spike tip first" [ (-5, -5); a; b; c; d; a ] [ 0; 0; 1; 2; 3; 0 ];
+  case "all equal" [ a; a; a ] [ 0; 0; 0 ]
+
+(* Grass way 1029317124 of Luxembourg at tier 1 (10 m), as the December 10 build of the
+   map had it: its ring simplified (34 vertices, the input of Tiers.snap_full), and its
+   source (225 vertices), in the frame of that map. Snapped, two vertices of a thin spike
+   meet on the grid and the cleanup drops one; the rings of the vertices kept then cross
+   at their positions before snapping, while the whole ring does not. Before the fix the
+   polygon counted as invalid before snapping and earcut on the grid covered 2,793 units
+   (twice the area) for 1,236. *)
+let lux_frame =
+  {
+    Map_pack.origin_x = 0x1.4d102p+19;
+    origin_y = 0x1.877bbcp+22;
+    min_x = -0x1.4fa8752491abp+15;
+    min_y = -0x1.e2a803e99de8p+15;
+    max_x = 0x1.4faa28230ffcp+15;
+    max_y = 0x1.e2a913066b58p+15;
+    units_per_metre = 0x1.8cbac1b25def6p+0;
+  }
+
+let lux_ring_x =
+  [|
+    61146822; 61148429; 61166670; 61190247; 61184138; 61178975; 61179253; 61189905; 61204711; 61221539;
+    61204432; 61198238; 61128622; 61120194; 61103960; 61102518; 61110082; 61108959; 61102794; 61101975;
+    61088222; 61088551; 61078586; 61084599; 61101240; 61103551; 61083837; 61088182; 61085211; 61103629;
+    61116412; 61103839; 61116466; 61124028
+  |]
+
+let lux_ring_y =
+  [|
+    497367081; 497365573; 497348467; 497326025; 497323004; 497321422; 497321027; 497325232; 497309178;
+    497240913; 497311028; 497319012; 497385920; 497398101; 497467372; 497493457; 497481674; 497494993;
+    497494748; 497491297; 497486670; 497491299; 497486943; 497484260; 497489820; 497468996; 497470890;
+    497466770; 497470465; 497467347; 497406517; 497405477; 497405000; 497389652
+  |]
+
+let lux_source_x =
+  [|
+    61146822; 61148429; 61166670; 61175106; 61188430; 61189452; 61190247; 61189563; 61187893; 61184138;
+    61178975; 61179124; 61179253; 61184447; 61188537; 61189905; 61190323; 61191209; 61191729; 61195014;
+    61194712; 61197402; 61199722; 61202659; 61202370; 61202920; 61203396; 61204711; 61207058; 61208499;
+    61209726; 61210866; 61211490; 61211587; 61212274; 61214521; 61214457; 61214393; 61213280; 61214581;
+    61216492; 61217733; 61215875; 61215956; 61216036; 61217994; 61220757; 61221539; 61217597; 61215792;
+    61213209; 61212218; 61211510; 61210130; 61208254; 61206874; 61204432; 61201459; 61198238; 61189001;
+    61175375; 61165182; 61155237; 61147698; 61141682; 61134745; 61131595; 61128622; 61126357; 61124092;
+    61121685; 61120194; 61119416; 61117917; 61115737; 61114970; 61113281; 61112691; 61106740; 61107487;
+    61107387; 61106605; 61105938; 61104725; 61103960; 61103918; 61103833; 61103546; 61103061; 61101995;
+    61101975; 61102230; 61102478; 61102364; 61102518; 61102585; 61102736; 61103109; 61103386; 61104133;
+    61104132; 61105603; 61105723; 61106005; 61105971; 61107125; 61107789; 61109110; 61109361; 61109345;
+    61110082; 61110096; 61109475; 61108962; 61108496; 61108216; 61107998; 61107301; 61107167; 61107154;
+    61107127; 61107221; 61107502; 61107683; 61107498; 61108122; 61108959; 61106634; 61106071; 61102794;
+    61101588; 61100296; 61101962; 61102036; 61101975; 61101078; 61099608; 61098669; 61088222; 61086861;
+    61086432; 61086358; 61086546; 61086358; 61085714; 61085634; 61088128; 61088030; 61088551; 61083401;
+    61080236; 61079156; 61078674; 61078586; 61078767; 61079876; 61082161; 61084599; 61085111; 61094036;
+    61099722; 61100312; 61100902; 61101240; 61101667; 61102156; 61103072; 61103551; 61103209; 61102827;
+    61086821; 61083837; 61084192; 61084353; 61084908; 61086118; 61087163; 61088182; 61090851; 61087753;
+    61085310; 61084896; 61085211; 61086877; 61094656; 61102653; 61103202; 61103629; 61104235; 61106262;
+    61106319; 61106377; 61111544; 61110853; 61111269; 61111973; 61113797; 61116412; 61115956; 61115125;
+    61110954; 61107219; 61103847; 61103843; 61103839; 61107206; 61110672; 61111740; 61115292; 61115829;
+    61116466; 61116848; 61117130; 61117660; 61117179; 61116949; 61117700; 61117982; 61118303; 61118880;
+    61120784; 61123011; 61124028; 61126256; 61131238
+  |]
+
+let lux_source_y =
+  [|
+    497367081; 497365573; 497348467; 497340371; 497327828; 497326810; 497326025; 497325583; 497325033;
+    497323004; 497321422; 497321211; 497321027; 497322614; 497324725; 497325232; 497324773; 497323821;
+    497324044; 497320950; 497320694; 497318796; 497316052; 497312238; 497312147; 497311167; 497311276;
+    497309178; 497304965; 497301753; 497298567; 497294736; 497291732; 497291177; 497287168; 497274325;
+    497274030; 497273735; 497273826; 497272859; 497264411; 497256678; 497256479; 497256065; 497255651;
+    497255685; 497240962; 497240913; 497262001; 497272732; 497287396; 497292292; 497295541; 497299956;
+    497304142; 497306911; 497311028; 497315077; 497319012; 497328025; 497341041; 497350786; 497360370;
+    497367416; 497373226; 497379859; 497382947; 497385920; 497388299; 497391089; 497395069; 497398101;
+    497400112; 497405074; 497414873; 497414800; 497422210; 497425124; 497451264; 497451270; 497451738;
+    497451922; 497456132; 497461999; 497467372; 497468213; 497478455; 497482965; 497485318; 497488957;
+    497489733; 497490574; 497491245; 497492094; 497493457; 497493596; 497493682; 497493739; 497493745;
+    497493758; 497493297; 497493357; 497489249; 497485197; 497482505; 497482281; 497483381; 497482987;
+    497482824; 497481670; 497481674; 497482567; 497482986; 497483408; 497483928; 497484304; 497484743;
+    497487851; 497488716; 497489470; 497490075; 497490751; 497491954; 497492507; 497492538; 497494089;
+    497494993; 497495004; 497494966; 497494748; 497494481; 497494069; 497493875; 497493632; 497491297;
+    497491172; 497490968; 497490743; 497486670; 497486271; 497486717; 497487107; 497488334; 497488771;
+    497489360; 497489629; 497490581; 497490769; 497491299; 497489152; 497488065; 497487861; 497487575;
+    497486943; 497486297; 497485334; 497484622; 497484260; 497484703; 497488087; 497490392; 497490513;
+    497490357; 497489820; 497485712; 497482944; 497479304; 497468996; 497468798; 497468576; 497470885;
+    497470890; 497470171; 497469430; 497468392; 497467602; 497467248; 497466770; 497466930; 497467330;
+    497468428; 497469577; 497470465; 497470470; 497469372; 497468203; 497467835; 497467347; 497462423;
+    497451868; 497451582; 497451288; 497428253; 497426706; 497426021; 497425813; 497418329; 497406517;
+    497405910; 497405923; 497405728; 497405663; 497405694; 497405580; 497405477; 497405403; 497405503;
+    497405547; 497405693; 497405438; 497405000; 497403661; 497403379; 497402066; 497401274; 497400896;
+    497400402; 497400132; 497399826; 497398352; 497394808; 497391133; 497389652; 497386955; 497381980
+  |]
+
+
+let test_lux_way () =
+  let g = { Tiers.frame = lux_frame; quantum = 10. } in
+  let grass = cls_named "grass" in
+  let ring = (true, lux_ring_x, lux_ring_y, [| 0; Array.length lux_ring_x |], [| 0; 1 |]) in
+  let st = Tiers.new_snap_stats () in
+  let total a = Array.fold_left ( + ) 0 a in
+  (match Tiers.snap_full g st ~cls:grass ring with
+  | None -> check "Luxembourg way 1029317124: snapped" false "nothing left"
+  | Some sn ->
+      check "Luxembourg way 1029317124: flagged for the fallback on its whole ring, not invalid before snapping"
+        (sn.flagged = [| true |] && Option.is_some sn.whole_src.(0) && total st.fallback_whole = 1 && total st.invalid_before = 0)
+        (Printf.sprintf "flagged %b, invalid before %d" sn.flagged.(0) (total st.invalid_before)));
+  (* Through the tier (no simplification: the ring is the simplified one; then the
+     source, simplified and repaired as the build does), whole. *)
+  let one name tier shape =
+    let st = Tiers.new_snap_stats () in
+    match Tiers.transform_full ~grid:(g, st) ~topo:(Tiers.new_topo_stats ()) tier ~cls:grass shape with
+    | [ (((_, xs, ys, parts, _) as row), tris) ], false ->
+        let area2 = abs (Tiers.ring_area2 xs ys 0 parts.(1)) in
+        let err = row_error row tris in
+        let signed = ref 0 in
+        for t = 0 to (Array.length tris / 3) - 1 do
+          let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+          signed := !signed + (((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))))
+        done;
+        check
+          (Printf.sprintf "Luxembourg way 1029317124 (%s): fallback triangles, their signed area the ring's, error %d of %d" name err area2)
+          (tris <> [||] && !signed = area2 && err * 4 < area2 && total st.fallback_whole = 1)
+          (Printf.sprintf "%d triangles, signed %d" (Array.length tris / 3) !signed)
+    | rows, cut -> check ("Luxembourg way 1029317124 (" ^ name ^ "): one row") false (Printf.sprintf "%d rows, cut %b" (List.length rows) cut)
+  in
+  one "simplified ring" { Tiers.defaults.(1) with tolerance_px = 0.; grid_px = 1e9; min_area_px = 0. } ring;
+  one "source" { Tiers.defaults.(1) with grid_px = 1e9 }
+    (true, lux_source_x, lux_source_y, [| 0; Array.length lux_source_x |], [| 0; 1 |])
+
+(* Polygons valid before snapping (strictly, in 1e-7 degree) through Tiers.transform_full
+   on the grid, whole: no row whose triangles are earcut's on the grid points misses its
+   polygons' area (row_error 0), unless the polygon is flagged and its triangulation
+   before snapping is inexact (counted: "source triangulation inexact"). Stars with holes
+   and spiky stars as above, and thin spikes whose tip has two vertices less than a
+   quantum apart, with a vertex of the spike's side close to its other side: the cleanup
+   drops a tip vertex, and the chord left crosses that side at the positions before
+   snapping (the case of the Luxembourg way). Tiers by quantum: 10 m tier 1, 1 m tier 2
+   (both simplified and repaired on the grid), 0.1 m tier 3. *)
+let spike_gen st q =
+  let unit = q /. 0.0111 in
+  let u f = max 1 (int_of_float (unit *. f)) in
+  let fl lo hi = lo +. Random.State.float st (hi -. lo) in
+  let l = u (fl 2. 6.) and h0 = u (fl 1. 4.) and b = u (fl 1. 4.) and w = u (fl 2. 6.) in
+  let d1 = u (fl 0.05 0.45) and h1 = u (fl 0.1 0.45) in
+  (* The chord from the tip to the base [c] at mid-spike, and the side's vertex below it. *)
+  let chord = float h1 *. float (l / 2) /. float (l + d1) in
+  let a = max 1 (int_of_float (chord *. fl 0.1 0.9)) in
+  let ox = u (fl 0. 1.) and oy = u (fl 0. 1.) in
+  let ring = [ (0, 0); (0, -b); (w, -b); (w, h0); (0, h0); (-l / 2, a); (-l - d1, h1); (-l, 0) ] in
+  (* Mirrored or turned a quarter, half the time each. *)
+  let ring = if Random.State.bool st then List.rev_map (fun (x, y) -> (-x, y)) ring else ring in
+  let ring = if Random.State.bool st then List.map (fun (x, y) -> (-y, x)) ring else ring in
+  [ List.map (fun (x, y) -> (lon0 + ox + x, lat0 + oy + y)) ring ]
+
+let vgen st =
+  let fq = [| 0.1; 1.; 10. |].(Random.State.int st 3) in
+  let unit = fq /. 0.0111 in
+  let size = max 20 (int_of_float (unit *. float (int_in st 3 12))) in
+  match Random.State.int st 4 with
+  | 0 -> { fq; frings = List.map (List.map (fun (x, y) -> (lon0 + x, lat0 + y))) (Gen.simple_polygon st ~size ~max_holes:2); fcells = 0 }
+  | 1 ->
+      { fq; frings = [ List.map (fun (x, y) -> (lon0 + x, lat0 + y)) (Gen.star st ~cx:0 ~cy:0 ~rmin:(size / 5) ~rmax:size ~n:(int_in st 20 80)) ]; fcells = 0 }
+  | 2 -> { fq; frings = spike_gen st fq; fcells = 0 }
+  | _ ->
+      (* The Luxembourg way's ring (above) moved by up to two quanta of 10 m, so that it
+         meets the grid at other offsets. *)
+      let dx = Random.State.int st 1800 and dy = Random.State.int st 1200 in
+      { fq = 10.; frings = [ List.init (Array.length lux_ring_x) (fun i -> (lux_ring_x.(i) + dx, lux_ring_y.(i) + dy)) ]; fcells = 0 }
+
+(* Valid sources, rows, fallback rows, polygons flagged on their whole rings, flagged with
+   the source's triangulation inexact (counted), earcut rows exact, flagged on their whole
+   rings at tier 3 (their fallback's signed sum checked). *)
+let vstats = Array.make 7 0
+
+let check_valid_source c =
+  let src = Array.of_list (List.map (fun r -> (Array.of_list (List.map fst r), Array.of_list (List.map snd r))) c.frings) in
+  if not (Osm_render.Topology.valid src) then true
+  else begin
+    vstats.(0) <- vstats.(0) + 1;
+    let k = if c.fq = 10. then 1 else if c.fq = 1. then 2 else 3 in
+    let tier = { Tiers.defaults.(k) with grid_px = 1e9; min_area_px = 0.; drop_px = 0. } in
+    let st = Tiers.new_snap_stats () in
+    let total a = Array.fold_left ( + ) 0 a in
+    let rows, _ = Tiers.transform_full ~grid:(grid c.fq, st) ~topo:(Tiers.new_topo_stats ()) tier ~cls:wood (shape_of_rings c.frings) in
+    vstats.(3) <- vstats.(3) + total st.fallback_whole;
+    if k = 3 then vstats.(6) <- vstats.(6) + total st.fallback_whole;
+    vstats.(4) <- vstats.(4) + total st.fallback_inexact;
+    (* Not simplified (tier 3): the row is snap_full's shape, whose inputs give the
+       fallback's sum. *)
+    let sn = if k = 3 then Tiers.snap_full (grid c.fq) (Tiers.new_snap_stats ()) ~cls:wood (shape_of_rings c.frings) else None in
+    List.for_all
+      (fun (((_, xs, ys, _, _) as row), tris) ->
+        vstats.(1) <- vstats.(1) + 1;
+        if tris <> [||] then begin
+          vstats.(2) <- vstats.(2) + 1;
+          match sn with
+          | Some sn ->
+              let got = ref 0 in
+              for t = 0 to (Array.length tris / 3) - 1 do
+                let a = tris.(3 * t) and b = tris.((3 * t) + 1) and d = tris.((3 * t) + 2) in
+                got := !got + (((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))))
+              done;
+              !got = fallback_want sn row
+          | None -> true
+        end
+        else if row_error row tris = 0 then begin
+          vstats.(5) <- vstats.(5) + 1;
+          true
+        end
+        else total st.fallback_inexact > 0)
+      rows
+  end
+
+let test_valid_source () =
+  let t =
+    QCheck.Test.make ~name:"grid: polygons valid before snapping" ~count:4000 (QCheck.make ~print:fprint vgen) check_valid_source
+  in
+  let code = QCheck_base_runner.run_tests ~verbose:false ~rand:(Random.State.make [| 13 |]) [ t ] in
+  Printf.printf
+    "     %d valid sources, %d rows: %d with fallback triangles, %d earcut exact; %d polygons flagged on their whole rings (%d at tier 3), %d with the source's triangulation inexact\n"
+    vstats.(0) vstats.(1) vstats.(2) vstats.(5) vstats.(3) vstats.(6) vstats.(4);
+  check "grid: a polygon valid before snapping is covered exactly by earcut on the grid, or is a fallback row (or counted)" (code = 0) "";
+  check "grid: enough polygons flagged on their whole rings" (vstats.(3) > 20) (string_of_int vstats.(3))
+
 let () =
   test_clean_ring ();
+  test_clean_ring_into ();
   test_random ();
   test_fallback ();
   test_pieces ();
   test_cells_by_latitude ();
   test_too_big ();
+  test_lux_way ();
+  test_valid_source ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;
     exit 1

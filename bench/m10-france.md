@@ -5098,7 +5098,7 @@ scaling. France not built. Scratch, maps, logs, scripts and screenshots:
   at tier 1 over 9.9 times its area: three solid grass triangles of about 370 pixels at
   z10.9 (screenshots below). Its source polygon is valid; the polygon is classed
   "invalid before snapping" because the source of the vertices kept on the grid is not
-  (diagnosis below). Not fixed. The counter that marks this class ("of which with rings
+  (diagnosis below). Not fixed here; fixed later the same day ("The wrong fill, fixed"). The counter that marks this class ("of which with rings
   snapping made invalid") is 6 at tier 1 here, 1 on Luxembourg.
 - **Tri_codec explicit triangles are not 0**: 0 / 1 / 1 / 3 per tier in v3, 0 / 0 / 1 / 3 in
   v2 (0 on Luxembourg). All are "interior vertex", from four source polygons that are
@@ -5452,7 +5452,198 @@ All "interior vertex", all source polygons invalid in OSM:
 
 - The polygons classed "invalid before" only because cleaning dropped vertices (the wrong
   fill above): leave, judge on the whole source, or fall back when earcut's error is large.
+  Decided the same day: judged on the whole source ("The wrong fill, fixed" below).
 - Explicit triangles from invalid OSM polygons (duplicate inner rings, repeated inner
   edges): accept as lossless, or clean such rings before coding (drop a ring identical to
   another, drop repeated edges).
 - Whether France v3 should be built to confirm the extrapolation, and at which budget.
+
+### The wrong fill, fixed
+
+(December 10, on HEAD b06468a plus the patch below. Monaco, Liechtenstein, Luxembourg and
+Iceland built before and after (v2 and v3), Île-de-France v3 built before and after; every
+process capped (2 GB, Île-de-France 6 GB). Scratch, maps, logs and screenshots:
+`osm-ng-scratch/v3/wrongfill/`.)
+
+**Why the grid repair did not fix these polygons** (measured with a probe that runs each
+feature through `Tiers.transform_full`, on the six Île-de-France features at tier 1, the
+building at tier 3 and the Luxembourg way):
+- The cleaning is not the cause. `Tiers.clean_ring` is `Topology.clean_ring`, and the
+  repair checks the same grid points, cleaned the same way.
+- At tier 1 (the seven cases at simplified tiers) the repair ran and saw each polygon
+  invalid on the grid ("invalid there" +1). Each one's whole source is itself invalid on the grid ("source invalid on
+  the grid" +1): class (b) of "Repair on the grid", a spike or inlet narrower than the
+  quantum. The capped retry ("repaired all the same") failed, so the polygon stayed as
+  the 1e-7 repair left it.
+- At tier 3 nothing is simplified, so there is no repair (the building).
+- That leaves `snap_full`'s fallback as the only remedy, and it was refused by the
+  disagreement between `part` and `flag` described above.
+- Relation 17231982 is a multipolygon of 21 polygons. Its polygon 0 is the one
+  concerned; at tier 1 the probe also counts one polygon of it repaired all the same.
+
+**The fix** (option b of the brief, plus a counter for option c):
+- **`snap_full`** keeps today's test first. A polygon whose kept vertices, at their
+  positions before snapping, are simple and apart is flagged as before, so the output
+  is unchanged wherever it was already flagged.
+- Only when that test fails, and the cleanup dropped vertices, are the whole rings before
+  snapping tested (every vertex: each ring simple, no two meeting). If they pass, the
+  polygon is flagged on its whole rings (`snapped.whole_src`, counted by
+  `fallback_whole`).
+- **The fallback** then triangulates the whole rings and uses each triangle on the
+  grid points its vertices stand for:
+  - Each vertex the cleanup dropped stands for the kept vertex it was merged into, as
+    recorded by the cleanup itself (`Topology.clean_ring_into`, sharing its code with
+    `clean_ring`): a repeated vertex goes to the one it repeats, a spike's tip and the
+    vertex closing the spike go to the spike's base, chained through nested spikes and
+    across the ring's closing.
+  - A triangle with two vertices on one grid vertex has zero area and is dropped (as
+    zero-area triangles already were).
+  - Each dropped vertex maps to one of the two kept vertices around it, so the triangles'
+    signed sum is still the rings' signed area. The half-quantum bound per vertex does
+    not hold for a spike's tip, so clockwise triangles can be larger than usual; they
+    are counted as for every fallback.
+  - The pieces of such a polygon still use the kept vertices' positions. If that source
+    crosses, the piece is counted as "source triangulation inexact" and the feature may
+    be kept whole. None of the eight affected polygons is shattered.
+- **Counters.** The new counter is printed as "source valid (fallback) N (of which valid
+  only with the vertices the cleanup dropped M)". "Of which with rings snapping made
+  invalid" and "polygons whose rings meet after snapping / already before" now judge
+  "before" on the whole rings, as the rings' own self-intersection test already did; the
+  first one used the kept vertices' positions before. The meeting counters did not move
+  on the five maps.
+- **Option c**: the oracle (`Chunk_build.check_fill`) counts rows whose triangles' areas,
+  each taken positive, add up to more than twice their polygons' area: "triangles over
+  twice the area". It only counts and changes nothing. It is 0 at every tier of every map
+  after the fix. With the whole-ring branch disabled (a temporary build, reverted),
+  Luxembourg tier 1 counts 1 (grass): the counter fires on the way. Before the fix, 3 of
+  the eight features' rows were over the threshold
+  (computed by probe on the before tables): 20740468 (10.9 times), 21748502 (3.1 times)
+  and Luxembourg way 1029317124 (2.3 times). The other rows of the before tables were
+  not checked.
+- **Option a was not taken.** The repair already sees what `snap_full` does; what blocks
+  it is the source itself, and it never runs at tier 3.
+
+**Feature by feature** (tier tables before and after compared row by row, with a digest
+of the geometry and of the fallback triangles; Île-de-France 5,106,626 rows, Luxembourg
+789,854):
+- **Rows changed**: exactly the 6 Île-de-France rows below and Luxembourg way 1029317124.
+  Their geometry is identical; only the fallback triangles are new.
+- **Way 583339743** is unchanged: earcut on the grid covers it exactly. That it is now
+  flagged and keeps earcut is inferred from "earcut on the grid exact (kept)" going from
+  184 to 185.
+- **Monaco, Liechtenstein and Iceland v3 are byte-identical** (`cmp`), and so are all
+  four v2 maps. Monaco, Liechtenstein and Luxembourg v2 were rebuilt again with the
+  final binary, still byte-identical; Iceland v2 was compared with the first version
+  only. Île-de-France v2 was not rebuilt.
+- **Luxembourg v3** differs in one chunk (tier 1), in its indices only (30,786 → 30,801).
+
+Twice the area in grid units: the polygons' area, then the triangles' signed sum and the
+sum of their absolute areas, before → after:
+
+| feature | tier | area | signed sum | absolute sum | clockwise (twice their area) | row error |
+| :-- | --: | --: | :-- | :-- | :-- | :-- |
+| relation 20740468 | 1 | 4,728 | 51,637 → 4,728 | 51,637 (10.9×) → 5,428 (1.15×) | 0 → 350 | 46,909 → 700 |
+| relation 21748502 | 1 | 1,875 | 5,877 → 1,875 | 3.13× → 1.15× | 0 → 138 | 4,002 → 276 |
+| relation 21045350 | 1 | 3,133 | 4,006 → 3,133 | 1.28× → 1.03× | 0 → 46 | 873 → 92 |
+| relation 21910909 | 1 | 5,567 | 5,991 → 5,567 | 1.08× → 1.02× | 0 → 43 | 424 → 86 |
+| relation 17231982 (row of 21 polygons) | 1 | 2,257 | 2,269 → 2,257 | 1.01× → 1.00× | 0 → 2 | 12 → 4 |
+| way 583339743 | 1 | | earcut exact, unchanged | | | 0 |
+| way 104245250 (building) | 3 | 346,147 | 346,162 → 346,147 | 1.00× | 0 → 80 | 15 → 160 |
+| Luxembourg way 1029317124 | 1 | 1,236 | 2,793 → 1,236 | 2.26× → 1.12× | 0 → 73 | 1,557 → 146 |
+
+- **Seven of the eight are fallback rows now**, not exact: the fallback leaves clockwise
+  triangles, as it does for every other polygon that snapping breaks. Way 583339743
+  stays exact. Relation 21045350 also loses the zero-area earcut triangle noted above.
+- **The building is covered worse by this measure** (row error 15 → 160, that is 0.8 m²
+  at a quantum of 0.1 m). It now goes to the fallback like the others. Comparing earcut's
+  error with the fallback's and keeping the smaller was not done.
+
+**Counters, before → after** (`render-chunks --format-v3`; the other counters and the other
+tiers unchanged):
+
+| | Île-de-France tier 1 | Île-de-France tier 3 | Luxembourg tier 1 |
+| :-- | :-- | :-- | :-- |
+| source valid (fallback) | 289 → 295 | 115 → 116 | 214 → 215 |
+| … of which only with the vertices the cleanup dropped | – → 6 | – → 1 | – → 1 |
+| source invalid (as before) | 9 → 3 | 85 → 84 | 5 → 4 |
+| … of which with rings snapping made invalid | 6 → 0 | 1 → 0 | 1 → 0 |
+| earcut on the grid exact (kept) | 184 → 185 | 83 | 183 |
+| fallback triangles dropped (zero area) | 573 → 668 | 25 → 26 | 57 → 58 |
+| fallback clockwise (twice their area) | 613 (6,504) → 677 (7,083) | 170 (10,727) → 171 (10,807) | 78 (699) → 82 (772) |
+| zero-area triangles (earcut) | 1 → 0 | 0 | 0 |
+| not covered exactly | 119 → 119 | 81 → 81 | 40 → 40 |
+| … rows with the fallback's triangles | 113 → 118 | 72 → 73 | 39 → 40 |
+| area error | 8.23e-5 → 9.47e-7 | 6.79e-7 → 6.79e-7 | 1.50e-5 → 0 |
+| triangles over twice the area (new) | – → 0 | – → 0 | – → 0 |
+| triangles | 493,802 → 493,861 | 21,450,957 → 21,450,958 | 291,612 → 291,617 |
+
+- **"Not covered exactly" does not move.** The rows leave the earcut side for the
+  fallback side.
+- **Area error.** The signed error is gone: on Luxembourg tier 1 the whole 1.50e-5 was
+  this one way.
+- **Île-de-France tier 2** and every tier of Monaco, Liechtenstein and Iceland are
+  unchanged, apart from the new counters at 0.
+- **Rows not covered exactly that are not fallback rows** (Île-de-France): 6 → 1 at tier 1
+  (presumably park 5416993, invalid in OSM; not checked), and 9 → 8 at tier 3.
+
+**Checks:**
+- **Build and tests.** `dune build` and `dune test --build-dir _build-v3` pass (exit 0;
+  a forced full run, 544 "ok" lines). New in `test/render/test_grid.ml`:
+  - `clean_ring_into` on the cleanup's fixed cases;
+  - Luxembourg way 1029317124 as a fixed input: its simplified ring (34 vertices) through
+    `snap_full` and through a tier without simplification, and its source (225
+    vertices) through tier 1 as built. It must be flagged on its whole ring, with
+    fallback triangles whose signed sum is the ring's area and an error under a quarter
+    of it. With the new branch disabled, the three checks fail with the error 1,557
+    of the build.
+  - A property: polygons valid before snapping (stars with holes, spiky stars, thin
+    spikes with a two-vertex tip, and the Luxembourg ring moved by up to two quanta),
+    through `transform_full` at tiers 1, 2 or 3 by quantum. No row whose triangles are
+    earcut's on the grid misses its area, unless counted as "source triangulation
+    inexact". At tier 3, the fallback's signed sum is checked against the rings'.
+    3,999 valid sources, 230 flagged on their whole rings, 1,022 fallback rows. With
+    the new branch disabled it fails on the first moved Luxembourg ring. Only the moved
+    Luxembourg rings make it fail: with the synthetic generators alone (25 polygons
+    flagged on their whole rings), earcut on the grid covered every one exactly, and the
+    property held without the fix.
+  - The "grid: fallback" test now takes ring orientations from the whole rings where a
+    polygon uses them, and skips the per-triangle bound there. Its generator never
+    produces such polygons.
+- **Rust decoder differential** (`tricodec-rs/tests/v3.rs`, references from
+  `dump_decoded` on the new maps): Luxembourg 711 chunks (15,987,585 indices),
+  Île-de-France as "paris" 3,796 chunks (48,214,093 points, 71,669,505 indices, 180 more
+  than before). Bit for bit; 9 passed.
+- **Browser** (Chrome headless, SwiftShader, 800 × 600, one round, v3 before against v3
+  after):
+  - **The Vexin view at z10.9**: 372 pixels beyond the tolerance, 367 of them in one
+    100 × 75 window. The enlarged crops show the solid grass triangles before and none
+    after.
+  - **Views centred on relations 20740468, 21748502, 21045350 and 21910909**: 370 to
+    376 pixels beyond the tolerance each, 362 to 368 in one window. In every view that
+    window is where relation 20740468 falls, computed from the view's centre and zoom.
+    So the visible difference is that relation's; the other three change nothing beyond
+    the tolerance. Screenshots: `shots/`.
+  - **Building 104245250 at z17.5**: 0 pixels differ.
+  - **Luxembourg way at z10.9 and z10.5**: 13 and 5 pixels unequal, 0 and 1 beyond the
+    tolerance (`shots-lux/`).
+  - No page error.
+- **Time** was not measured in alternation. Île-de-France v3, one build each, load
+  average 2.3 to 3.1:
+  - Wall time: 56.8 s before, 59.1 s after with the final source. The spread of the
+    three builds above was 57.0 to 65.0 s.
+  - Self-intersection tests at tier 3: 2.48 s before, 2.45 s after.
+  - A first version computed the rings' meeting test twice for polygons whose rings
+    meet: 65.8 s and 3.11 s. The final source reuses the test on the kept vertices when
+    the cleanup dropped nothing. Its maps are `cmp`-equal to the first version's
+    (Monaco, Liechtenstein, Luxembourg, Île-de-France); Iceland v3 was rebuilt before
+    and after with it, and is byte-identical.
+
+**Not verified**:
+- Île-de-France v2, and France.
+- `test_chunks` on Île-de-France.
+- That relation 20740468's clockwise triangles (twice their area 350, about 1.75
+  hectares at 10 m) are hidden under the fill or its neighbours: inferred from the
+  crops, which show no artefact.
+- Polygons flagged on their whole rings and then shattered: none occurs here, and the
+  path (pieces on the kept vertices' positions, counted when inexact) is untested on
+  real data.

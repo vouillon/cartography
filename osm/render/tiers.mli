@@ -218,19 +218,27 @@ type snap_stats = {
   undecided : int array;  (** A self-intersection or rings-meeting test ran out of its work budget. *)
   rings_meet : int array;
       (** Polygons of a fill whose rings (outer ring and holes, or holes) touch or cross
-          each other on the grid and did not before snapping. *)
+          each other on the grid and did not before snapping (the whole rings tested, every
+          vertex before the cleanup). *)
   rings_meet_before : int array;  (** The same, already so before snapping. *)
   invalid_before : int array;
       (** Polygons invalid on the grid (a ring crossing or touching itself, or two rings
-          meeting) whose source was invalid already: triangulated on the grid, as before. *)
+          meeting) whose source was invalid already: neither the rings of the vertices
+          kept at their positions before snapping nor the whole rings before snapping
+          simple and apart. Triangulated on the grid, as before. *)
   invalid_before_made : int array;
       (** Of those, the polygons with a ring that snapping made cross or touch itself (or
-          two rings that snapping made meet): not flagged either, as the polygon was
-          invalid before snapping (rings of another kind, say a hole crossing the outer
-          ring). *)
+          two rings that snapping made meet), the whole rings before snapping tested: not
+          flagged either, as the polygon was invalid before snapping (rings of another
+          kind, say a hole crossing the outer ring). *)
   fallback : int array;
       (** Polygons invalid on the grid whose source was valid: flagged for the fallback
           (see {!snap_full}). *)
+  fallback_whole : int array;
+      (** Of those, the polygons whose source is valid only with every vertex before the
+          cleanup: the rings of the vertices kept, at their positions before snapping,
+          cross or meet (the cleanup dropped vertices whose absence makes them); the
+          fallback triangulates the whole rings (see {!snap_full}). *)
   fallback_pieces : int array;  (** Pieces (rows) of shattered flagged polygons that use it. *)
   fallback_inexact : int array;
       (** Flagged polygons or pieces where the triangulation before snapping does not
@@ -281,6 +289,16 @@ val ring_area2 : int array -> int array -> int -> int -> int
 (** [ring_area2 xs ys a n]: twice the signed area of the ring of vertices [a .. a + n -
     1], exactly. *)
 
+type whole_src = {
+  wx : int array;  (** The polygon's rings before snapping, every vertex (1e-7 degree). *)
+  wy : int array;
+  wrings : int array;  (** Where each ring starts in [wx], [wy], then their length. *)
+  into : int array;
+      (** Per vertex, the vertex of the snapped polygon it stands for (an index from the
+          polygon's first vertex): its own, or for a vertex the cleanup dropped, the one it
+          was merged into ({!Topology.clean_ring_into}). *)
+}
+
 type snapped = {
   shape : shape;
   src_x : int array;
@@ -288,14 +306,19 @@ type snapped = {
           [[||]] when no polygon is flagged. *)
   src_y : int array;
   flagged : bool array;  (** Per polygon of the shape: it gets the fallback. *)
+  whole_src : whole_src option array;
+      (** Per polygon: for a polygon flagged on its whole rings only
+          ({!snap_stats.fallback_whole}), those rings. *)
 }
 
 val snap_full : grid -> snap_stats -> cls:int -> shape -> snapped option
 (** {!snap}, with the fallback's inputs. A polygon of a fill is flagged when it is
     invalid on the grid (one of its rings crosses or touches itself, or two of its rings
     meet) and was valid before snapping: each ring of its kept vertices, at their positions
-    before snapping, simple, and no two of them meeting. A polygon that was invalid
-    before keeps the triangulation on the grid (as format 2 triangulates it as it is).
+    before snapping, simple, and no two of them meeting; or, when they are not, its rings
+    before snapping with every vertex (those the cleanup dropped too) simple and apart
+    ([whole_src]). A polygon that was invalid before keeps the triangulation on the grid
+    (as format 2 triangulates it as it is).
 
     {b The fallback}, for a flagged polygon that earcut on the grid points does not cover
     exactly (a triangle clockwise, or the triangles' area other than the polygon's; when
@@ -308,6 +331,23 @@ val snap_full : grid -> snap_stats -> cls:int -> shape -> snapped option
     number not zero) is covered, and only triangles turned clockwise by snapping (each
     vertex moving by half a quantum at most) cover a sliver twice or outside. When the
     triangulation before snapping is not exact (counted), the grid's is kept.
+
+    {b On the whole rings} ([whole_src]): the cleanup can drop vertices (a spike's tip,
+    a vertex repeated on the grid) whose absence makes the rings of the vertices kept
+    cross at their positions before snapping, while the rings with every vertex do not.
+    Those whole rings are triangulated, and each of their vertices stands for a vertex
+    of the snapped polygon: its own grid point, or for a vertex dropped, the kept vertex
+    it was merged into (the one it repeats, or the base of the spike). A triangle with
+    two vertices standing for the same one has zero area and is dropped. Each dropped
+    vertex between two consecutive kept ones stands for one of those two, so each ring's
+    image, walked in order, is the cleaned ring with repeats and back-and-forth steps
+    along its own edges: the triangles' signed sum is still the rings' signed area. The
+    bound of half a quantum per vertex does not hold for a spike's tip (it moves to the
+    spike's base): only the sum is kept, and the triangles turned clockwise are counted
+    as above. The pieces of such a polygon are matched to the positions before snapping
+    of the vertices kept (below), which may cross: their triangulation before snapping
+    is then inexact (counted) and the grid's is kept, unless the feature is kept whole
+    ({!transform_full}).
 
     {b Pieces}: the decision is taken on the whole polygon, before shattering, and the
     fallback applied to each piece of a flagged polygon after it: a piece's vertices are

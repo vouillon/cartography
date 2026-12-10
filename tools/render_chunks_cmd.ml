@@ -167,8 +167,8 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
             Printf.printf "      grid: polygons whose rings meet after snapping %s, already before %s\n" (by_class g.rings_meet)
               (by_class g.rings_meet_before);
             Printf.printf
-              "      grid: polygons invalid after snapping, source valid (fallback) %s, source invalid (as before) %s, of which with rings snapping made invalid %s\n"
-              (by_class g.fallback) (by_class g.invalid_before) (by_class g.invalid_before_made);
+              "      grid: polygons invalid after snapping, source valid (fallback) %s (of which valid only with the vertices the cleanup dropped %s), source invalid (as before) %s, of which with rings snapping made invalid %s\n"
+              (by_class g.fallback) (by_class g.fallback_whole) (by_class g.invalid_before) (by_class g.invalid_before_made);
             Printf.printf
               "      fallback: pieces %s; earcut on the grid exact (kept) %s; source triangulation inexact %s; piece vertices unmatched %s\n"
               (by_class g.fallback_pieces) (by_class g.fallback_earcut_exact) (by_class g.fallback_inexact)
@@ -189,9 +189,9 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           let a2 = Array.fold_left ( + ) 0 f.area2 and e2 = Array.fold_left ( + ) 0 f.area2_error in
           if options.check_fills then
             Printf.printf
-              "      fills: %d triangulated; zero-area triangles %s; not covered exactly %s (area error %.2e of %.2e); oracle %.2f s\n"
+              "      fills: %d triangulated; zero-area triangles %s; not covered exactly %s (area error %.2e of %.2e); triangles over twice the area %s; oracle %.2f s\n"
               (Array.fold_left ( + ) 0 f.filled) (by_class f.zero_area) (by_class f.uncovered)
-              (float e2 /. float (max 1 a2)) (float a2) s.oracle_seconds
+              (float e2 /. float (max 1 a2)) (float a2) (by_class f.overdrawn) s.oracle_seconds
           else
             Printf.printf "      fills: %d triangulated (no oracle; %.2f s dropping zero-area triangles)\n"
               (Array.fold_left ( + ) 0 f.filled) s.oracle_seconds;

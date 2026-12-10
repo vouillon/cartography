@@ -33,6 +33,7 @@ type fill_stats = {
   area2_error : int array;
   fallback : int array;
   fallback_uncovered : int array;
+  overdrawn : int array;
 }
 
 let new_fill_stats () =
@@ -45,6 +46,7 @@ let new_fill_stats () =
     area2_error = z ();
     fallback = z ();
     fallback_uncovered = z ();
+    overdrawn = z ();
   }
 
 type tier_stats = {
@@ -572,7 +574,8 @@ let tri_fills (tm : tri_timer) =
       add s.area2 r.fills.area2;
       add s.area2_error r.fills.area2_error;
       add s.fallback r.fills.fallback;
-      add s.fallback_uncovered r.fills.fallback_uncovered)
+      add s.fallback_uncovered r.fills.fallback_uncovered;
+      add s.overdrawn r.fills.overdrawn)
     tm.tlocals;
   s
 
@@ -581,7 +584,8 @@ let tri_fills (tm : tri_timer) =
    (format v3: Tri_codec refuses a repeated point, and such a triangle draws nothing); the
    feature is [uncovered] when a triangle is wound clockwise or when the triangles' area
    differs from its polygons' (outer rings minus holes), which earcut gives exactly on a
-   simple polygon whose holes lie inside it. *)
+   simple polygon whose holes lie inside it; [overdrawn] when its triangles' areas
+   (each counted positive) add up to more than twice its polygons'. *)
 let check_fill (st : fill_stats) ~on_grid ~fallback ~cls lons lats parts polygons tris =
   let xs = Array.of_list lons and ys = Array.of_list lats in
   let parts = Array.of_list parts and polygons = Array.of_list polygons in
@@ -592,12 +596,13 @@ let check_fill (st : fill_stats) ~on_grid ~fallback ~cls lons lats parts polygon
       want := !want + if k = polygons.(p) then a else -a
     done
   done;
-  let got = ref 0 and clockwise = ref false and kept = ref [] and zero = ref 0 in
+  let got = ref 0 and clockwise = ref false and kept = ref [] and zero = ref 0 and drawn = ref 0 in
   let rec go = function
     | a :: b :: c :: rest ->
         let o = ((xs.(b) - xs.(a)) * (ys.(c) - ys.(a))) - ((xs.(c) - xs.(a)) * (ys.(b) - ys.(a))) in
         if o = 0 then incr zero else if o < 0 then clockwise := true;
         got := !got + o;
+        drawn := !drawn + abs o;
         if on_grid && o <> 0 then kept := c :: b :: a :: !kept;
         go rest
     | _ -> ()
@@ -610,6 +615,7 @@ let check_fill (st : fill_stats) ~on_grid ~fallback ~cls lons lats parts polygon
     st.uncovered.(cls) <- st.uncovered.(cls) + 1;
     if fallback then st.fallback_uncovered.(cls) <- st.fallback_uncovered.(cls) + 1
   end;
+  if !drawn > 2 * !want then st.overdrawn.(cls) <- st.overdrawn.(cls) + 1;
   if on_grid then List.rev !kept else tris
 
 (* Without the oracle: only the zero-area triangles dropped [~on_grid]. *)
