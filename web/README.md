@@ -45,7 +45,7 @@ instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes),
 measure their cost), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
-next frames, those in the view first; default none: every chunk of an answer at once;
+next frames, those in the view first; default 16; 0: none, every chunk of an answer at once;
 `chunk_loader.mli`, "Budget"), `rangemax=BYTES` (the longest request of coalesced
 chunks, default 1048576), and `bench=PATH` with `benchmode=warm|cold`, `frames=N` and
 `benchdetail=1` (the benchmark mode, below).
@@ -939,7 +939,7 @@ country to the street and back with a 16 MB cache (no blank frame, cache under i
 limit, no error) and a fast pan that must abort requests; four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
-the four views with `chunkbudget=1` (chunks spread over frames) against without, pixel
+the four views with `chunkbudget=1` (chunks spread over frames) against `chunkbudget=0`, pixel
 for pixel once settled; tiers 1 and 2 against the full data (measured only).
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the

@@ -72,7 +72,7 @@ if has('luxembourg.map'):
                        'frames': 5, 'shots': True, 'shot_prefix': 'luxembourg-', 'name': 'interchange'})
     # A chunk budget per frame (chunkbudget=MS, here 1 ms: most frames hold one chunk)
     # spreads the work over frames: once settled, the same pixels.
-    suites.append({'kind': 'compare', 'a': ['data/luxembourg.map', ''], 'b': ['data/luxembourg.map', 'chunkbudget=1'],
+    suites.append({'kind': 'compare', 'a': ['data/luxembourg.map', 'chunkbudget=0'], 'b': ['data/luxembourg.map', 'chunkbudget=1'],
                    'views': views, 'exact': True})
     suites.append({'kind': 'tiers', 'map': 'data/luxembourg.map', 'full': 3,
                    'views': [['tier1', 6.13, 49.70, 10.9, 1], ['tier2', 6.1300, 49.6116, 13.9, 2]]})
