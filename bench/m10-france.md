@@ -5082,3 +5082,377 @@ rasterised a fraction of a pixel differently).
 - B for label chunks.
 - One realisation per variant at the default chunk size, besides the three chunk sizes above.
 - The tails' growth under A was not traced to the id deltas row by row.
+
+## Île-de-France in format 3
+
+(December 10, HEAD 50862d2, no source change. First build of Île-de-France in map format
+3, and a rebuild in format 2, from a copy of the Île-de-France database (inputs identical
+to the December 4 build: same features and vertices in per tier). `render-chunks` on one
+domain (the default), default memory budget, each build alone under `capped 6G`,
+`/usr/bin/time -v`, load average 0.8 to 2.4. Luxembourg rebuilt the same way for the
+scaling. France not built. Scratch, maps, logs, scripts and screenshots:
+`osm-ng-scratch/v3/idf/`.)
+
+**What broke or scaled badly, in short.**
+- **A wrong fill, visible.** Grass relation 20740468 (Vexin, 1.86° E 49.14° N) is drawn
+  at tier 1 over 9.9 times its area: three solid grass triangles of about 370 pixels at
+  z10.9 (screenshots below). Its source polygon is valid; the polygon is classed
+  "invalid before snapping" because the source of the vertices kept on the grid is not
+  (diagnosis below). Not fixed. The counter that marks this class ("of which with rings
+  snapping made invalid") is 6 at tier 1 here, 1 on Luxembourg.
+- **Tri_codec explicit triangles are not 0**: 0 / 1 / 1 / 3 per tier in v3, 0 / 0 / 1 / 3 in
+  v2 (0 on Luxembourg). All are "interior vertex", from four source polygons that are
+  invalid in OSM (below). Lossless; the Rust decoder agrees bit for bit.
+- **Source triangulation inexact: 1** (tier 2, way 947672336), where "Fallback for rings
+  made invalid by snapping" saw 0 at every tier (below).
+- **Nothing stuck, undecided, unmatched or inconsistent**; "too big to keep whole" 0 at
+  every tier; no build killed; every repeated build byte-identical.
+- **Time scales linearly in input vertices** from Luxembourg to Île-de-France, but for the
+  tier-1 grid repair (0.15 → 0.21 µs per vertex, larger polygons repaired over more
+  rounds). The France v2 build measured on December 7 is super-linear against
+  Île-de-France (below), for reasons outside format 3.
+
+### Builds: time and memory
+
+Three builds each, one domain (user + sys CPU; wall; maximum RSS; peak anon of the
+tier/chunk stage from the log):
+
+| | CPU s | wall s | max RSS GB | peak anon GB |
+| :-- | :-- | :-- | :-- | :-- |
+| Île-de-France v2 | 41.4 / 40.1 / 43.3 | 41.6 / 40.2 / 43.6 | 2.15 / 2.17 / 2.19 | 1.73 / 1.73 / 1.74 |
+| Île-de-France v3 | 56.9 / 59.5 / 64.9 | 57.0 / 59.6 / 65.0 | 2.12 / 2.14 / 2.23 | 1.75 / 1.74 / 1.72 |
+| Luxembourg v2 | 7.96 / 8.34 / 8.96 | 8.0 / 8.4 / 9.2 | 0.38 / 0.39 / 0.39 | 0.30 / 0.31 / 0.31 |
+| Luxembourg v3 | 12.6 / 13.5 / 14.1 | 12.7 / 13.6 / 14.3 | 0.39 / 0.39 / 0.39 | 0.30 / 0.31 / 0.30 |
+| Île-de-France v2, 4 domains | 56.8 | 18.8 | 2.76 | 2.37 |
+| Île-de-France v3, 4 domains | 80.4 | 28.1 | 2.75 | 2.40 |
+
+- **v3 costs 1.44 times v2's CPU** on Île-de-France (medians; 1.31 to 1.62 across pairs of
+  builds), 1.62 on Luxembourg, and the same memory: peak anon within 0.03 GB of v2 at 1
+  and 4 domains. The tier stage's budget is 1.19 GB at one domain (1.96 at four), with no
+  spill.
+- **Byte-identical**: the three builds of each map and format are `cmp`-equal, and the 4-domain
+  builds equal the 1-domain ones (both formats). Luxembourg's equal
+  `order/maps/final-v{2,3}`.
+- **Unchanged parts** (both formats): lines joined 6.1 to 7.9 s CPU, labels 3.0 to 3.3 s.
+
+Per tier, median of three (tier s / chunk s, from the log; one domain):
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- | :-- |
+| Île-de-France v2 | 0.36 / 0.00 | 1.39 / 0.42 | 3.62 / 2.19 | 6.32 / 16.18 |
+| Île-de-France v3 | 0.33 / 0.00 | 2.86 / 0.45 | 5.77 / 2.41 | 16.69 / 19.66 |
+| Luxembourg v2 | 0.05 / 0.00 | 0.67 / 0.19 | 1.51 / 1.01 | 0.99 / 2.34 |
+| Luxembourg v3 | 0.05 / 0.00 | 1.27 / 0.22 | 2.79 / 1.31 | 2.86 / 3.49 |
+
+v3's timers (summed over domains; Île-de-France first build, Luxembourg in brackets):
+
+| | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- |
+| 1e-7 topology check / repair (both formats) | 0.08 / 0.26 [0.04 / 0.20] | 0.33 / 0.17 [0.25 / 0.07] | – |
+| grid check / repair | 0.18 / 0.92 [0.11 / 0.33] | 0.57 / 0.20 [0.45 / 0.02] | – |
+| self-intersection tests | 0.12 [0.06] | 0.27 [0.23] | 2.45 [0.36] |
+| fallback / checking pieces | 0.04 / 0.03 [0.01 / 0.00] | 0.02 / 0.16 [0.03 / 0.08] | 0.01 / 0.39 [0.00 / 0.20] |
+| oracle (fills) | 0.02 [0.01] | 0.10 [0.07] | 1.21 [0.15] |
+
+### Content and sizes
+
+Inputs (vertices in, per tier): Île-de-France 755,803 / 5,233,001 / 9,767,277 /
+34,989,044; Luxembourg 128,698 / 2,961,485 / 4,163,753 / 5,738,467.
+
+| Île-de-France, v2 / v3 | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- | :-- |
+| features | 36,622 | 255,881 | 686,608 | 4,333,023 |
+| kept | 836 | 61,121 | 522,672 | 4,333,023 |
+| shattered | 0 / 34 | 1,030 / 1,456 | 23,115 / 26,918 | 98,007 / 114,427 |
+| rows | 836 / 870 | 62,173 / 62,595 | 548,699 / 553,698 | 4,461,108 / 4,489,463 |
+| vertices out | 2,839 / 2,938 | 655,273 / 657,629 | 4,149,647 / 4,167,186 | 35,391,744 / 35,473,701 |
+| points | 3,675 / 3,822 | 686,865 / 689,471 | 4,531,485 / 4,552,895 | 42,864,929 / 42,967,905 |
+| triangles | 47 / 47 | 493,645 / 493,802 | 1,940,098 / 1,944,969 | 21,434,036 / 21,450,957 |
+| chunks | 1 / 1 | 53 / 53 | 359 / 363 | 3,371 / 3,379 |
+| chunk min / median / max kB | 42.7 / 11.6 | 63.2 / 126.9 / 128.9 – 18.6 / 31.2 / 33.2 | 0.8 / 127.6 / 129.1 – 0.1 / 33.8 / 40.0 | 0.8 / 124.6 / 128.9 – 0.1 / 30.8 / 49.3 |
+| chunks cut at a jump | 0 / 0 | 1 / 1 | 5 / 6 | 17 / 13 |
+| chunks under 4 kB | 0 / 0 | 0 / 0 | 2 / 3 | 11 / 10 |
+| chunk boxes, median / max km² | – | 1,446 / 13,879 – 1,229 / 13,880 | 145 / 4,350 – 111 / 4,333 | 7.9 / 4,342 – 6.1 / 4,306 |
+| Tri_codec explicit | 0 / 0 | 0 / 1 | 1 / 1 | 3 / 3 |
+
+(kB of 1,024 bytes, as `render-chunks` prints them. Tier 0's 34 pieces: a tier-0 cell
+border, y = 5 × 1252.3 km, at 48.93° N, crosses the region.)
+
+**Sizes** (`osmq map-sizes`, MB of 10^6 bytes; geometry per tier 0 / 1 / 2 / 3):
+
+| | file | geometry | tier 0 | tier 1 | tier 2 | tier 3 | prefixes |
+| :-- | --: | --: | --: | --: | --: | --: | --: |
+| v2, today | 499.647 | 481.942 | 0.044 | 6.760 | 46.425 | 428.713 | 481.942 |
+| v3, today | 139.635 | 121.916 | 0.012 | 1.662 | 12.552 | 107.690 | 107.978 |
+| v3 / v2 | 27.9% | 25.3% | 27% | 24.6% | 27.0% | 25.1% | 22.4% |
+| plan's estimate (converted v2 of Dec. 5, "Map size") | | 121.323 | 0.011 | 1.663 | 12.464 | 107.185 | 107.643 |
+| built / estimate | | +0.49% | | −0.1% | +0.7% | +0.47% | +0.31% |
+
+- **The estimate holds**: 121.9 MB built against 121.3 estimated. `map-sizes`' exact
+  conversion of today's v2 gives 121.38 (of the December 5 v2, 121.32), so 0.44 points of
+  the 0.49% are the build (pieces, repair, fallback), not the data.
+- **Where v3's bytes are**: prefixes 107.98 MB (88.6%), of which point deltas (Rice)
+  78.63 (64.5% of geometry), anchors 14.50, part lengths 3.36, triangle bits 5.97,
+  triangle topology 4.57. Tails 13.93 (feature id deltas 13.45, feature info 0.48).
+- **v2 today against December 5's** (`webfr/idf-map`): +13,105 bytes; chunks 4,317 against
+  4,300 (geometry 3,784 against 3,767: tier 1 53 / 52, tier 2 359 / 356, tier 3 3,371 /
+  3,358), from the Mercator order and the cuts at jumps. Rows per tier within 2 (62,173 /
+  62,174 and 548,699 / 548,701; the 1e-7 topology merges). The largest chunk boxes went
+  from 33,509 / 22,505 / 21,636 km² to 13,879 / 4,350 / 4,342.
+- `web/test/sizes.py` refuses manifests of version 6 and 7 ("format version 6, not 3"):
+  not applicable to these maps.
+
+### v3 counters
+
+Île-de-France tiers 1 / 2 / 3 (Luxembourg in brackets where it matters):
+
+| | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- |
+| polygons simplified; invalid after Douglas-Peucker | 48,827; 1,002 [1,159] | 197,367; 1,125 [669] | – |
+| … repaired (vertices put back); source invalid | 1,000 (5,650); 2 | 1,103 (4,093); 22 | – |
+| invalid on the grid; repaired (vertices) | 452 [493]; 212 (651) | 376 [161]; 278 (765) | – |
+| … source invalid on the grid; repaired all the same (vertices) | 240 [221]; 74 (338) [148] | 98 [34]; 15 (58) [3] | – |
+| not repaired; inconsistent | 0; 0 | 0; 0 | – |
+| rings / holes dropped by snapping | 1 / 3 | 0 / 2 | 0 / 1 |
+| rings self-intersecting after snapping (already before) | 204 (2) | 59 (2) | 103 (4) |
+| polygons whose rings meet after snapping (already before) | 131 (1) | 45 (19) | 13 (80) |
+| undecided | 0 | 0 | 0 |
+| flagged for the fallback | 289 [214] | 102 [150] | 115 [35] |
+| invalid before snapping; of which rings snapping made invalid | 9; **6** [5; 1] | 21; 0 | 85; 1 |
+| fallback pieces; earcut exact kept | 5; 184 | 7; 85 | 5; 83 |
+| source triangulation inexact; vertices unmatched | 0; 0 | 1; 0 | 0; 0 |
+| fallback triangles: zero area dropped; clockwise (2 × area) | 573; 613 (6,504) [57; 78] | 30; 103 (2,230) [0; 27] | 25; 170 (10,727) [0; 9] |
+| invalid on the grid; touching only (earcut inexact) | 166; 132 (0) | 83; 40 (0) | 165; 35 (0) |
+| shattered fills with a piece inexact; kept whole; too big | 5; 0; 0 | 9; 0; 0 | 6; 0; 0 |
+| fills not covered exactly (relative area error) | 119 (8.2e-5) [40] | 63 (1.8e-6) [23] | 81 (6.8e-7) [10] |
+| … rows with the fallback's triangles | 113 | 48 | 72 |
+| merges at 1e-7 (both formats): merged; left as they are | 125; 3 [159; 0] | 301; 59 | 313; 60 |
+
+Tier 0: one polygon repaired (16 vertices), nothing else. Zero-area triangles after earcut:
+1 row at tier 1 (grass relation 21045350).
+
+**Checked by a probe** (`scripts/probe/probe_idf.ml`, built in the tree's `_build-v3`
+from a temporary directory, removed): it re-triangulates every fill row of the tier tables
+as `Chunk_build` does and re-runs the oracle and `Tri_codec`. It reproduces the coverage
+counts (119 / 63 / 81) and the explicit rows. A second mode re-runs `Tiers.transform_full`
+per fill with timers and prints which feature moves each counter.
+
+**What the counters that are new here are:**
+- **Tier-1 clockwise triangles** (613, against 78 on Luxembourg): 304 are in 44 grass
+  relations of the Vexin (west of 2.1° E, north of 49.0° N; ids about 20.6M to 21.9M),
+  then wood 96 and farmland 89: 5.4 per fallback row against 2 on Luxembourg. A mapping
+  style, not a scaling effect.
+- **Merges refused at tier 3** (60): 46 small park relations 18124418 to 18206068 near
+  Saint-Quentin-en-Yvelines (2.04° E 48.78° N) sharing only edges of opposite directions,
+  then pedestrian areas (relations 1060283, 3920684, 15902127, 12499642, …). Earcut
+  covers them exactly but for 18124510 (error 4 units).
+- **Source triangulation inexact** (1, tier 2): way 947672336, residential, piece 1
+  (3.12° E 48.80° N). The snapped piece crosses itself; that its vertices mix cut points
+  and source vertices is inferred.
+- **Ring dropped** (tier 1): grass relation 16884749.
+- **Shattered fills with a piece inexact, kept whole 0**: the whole is inexact too (for
+  example farmland ways 371768884 and 371768872 at tier 3, with notches under the grid),
+  so keeping whole does not fire.
+- **The grid repair's time** (tier 1, 0.92 s): 208,351 fills, 4.25 M vertices. The ten
+  costliest features take 0.29 s, led by wood 446517 (4,241 vertices, 47 ms) and water
+  18492987 (36 ms). The cost follows rounds × size (up to 32 rounds), 2.0 to 2.5 ms per
+  polygon invalid on the grid against 0.7 on Luxembourg: larger multipolygons, not
+  a super-linear term.
+
+### The wrong fill: polygons made "invalid before" by cleaning
+
+- **The feature**: grass relation 20740468, tier 1, 7 rings, 201 vertices after
+  simplification; vertices of its holes lie about 1 m from the outer ring's.
+  - In 1e-7 degree (the v2 row) the polygon is valid: `Topology.valid`, no ring
+    self-intersecting, `rings_meet` false.
+  - Snapped to 10 m, `clean_ring` drops 3 vertices, and the rings cross 24 times.
+  - The grid repair ran (28 ms) and left it invalid. That its full source is invalid on
+    the grid (class (b) of "Repair on the grid") follows from the counters (not repaired
+    0; 240 − 74 = 166 polygons left invalid on the grid at tier 1), not from a probe.
+- **Why no fallback**: the two tests of "before" in `Tiers.snap_full` disagree.
+  - `part` compares each snapped ring with its whole source ring (`Array.sub xs a (e −
+    a)`): ring 0 is simple there, so snapping "made" it cross itself.
+  - `flag` decides "source valid" on the source positions of the vertices kept on the
+    grid (`src`). With the 3 vertices `clean_ring` dropped removed, ring 0 at its 1e-7
+    positions crosses itself.
+  - So the polygon counts as invalid before snapping (and, by `part`, as "made invalid"),
+    keeps earcut on the grid, and earcut over crossing rings covers 51,637 units (twice
+    the area) for 4,728.
+- **Reproduced** with the probe's `meet` mode: the v2 row's rings tested as they are,
+  then reduced to the vertices `clean_ring` keeps after `grid_x`/`grid_y`. The v2 row
+  stands in for `snap_full`'s input (201 − 3 = 198 vertices, as in the v3 row; not
+  proven identical). Output: `logs/probe-meet.log`; dumps of both rows:
+  `logs/dumps/v{2,3}-t1-20740468.txt`.
+- **Smallest repro**: Luxembourg, tier 1, grass way 1029317124: one ring of 34 edges, one
+  vertex dropped by `clean_ring`, earcut error 1,557 for an area of 1,236 (twice the
+  area, grid units). It needs only a Luxembourg v3 build.
+- **The same in all 8 cases** of the class "of which with rings snapping made invalid":
+  - The six at tier 1 here: way 583339743, relations 21910909, 21748502, 20740468,
+    21045350 and 17231982.
+  - Tier 3: building way 104245250. Luxembourg tier 1: grass way 1029317124.
+  - In each, the full source is valid, and the source of the kept vertices has a ring
+    crossing itself (1 to 11 vertices dropped).
+- **Drawn wrong**, by raster (triangles' union against the rings' even-odd fill, at the
+  tier's top zoom):
+
+  | feature | tier | drawn outside the polygon | the polygon |
+  | :-- | --: | --: | --: |
+  | relation 20740468 (grass) | 1 | 402 px at z11 | 41 px |
+  | relation 21748502 (grass) | 1 | 28 px | 17 px |
+  | relation 21045350 (grass) | 1 | 6 px | 29 px |
+  | relations 21910909, 17231982 (grass), by area | 1 | 4 px, 0 px | |
+  | way 104245250 (building), by area | 3 | 0 px | |
+  | way 583339743 (grass) | 1 | earcut exact | |
+  | Luxembourg way 1029317124 (grass), by area | 1 | 13 px | |
+
+- **In the browser** (Vexin view, z10.9): three solid clusters of 158, 108 and 103 pixels
+  beyond the tolerance, at x 321 to 375, y 185 to 236 of the screenshot. They are this
+  relation's triangles (positions from the view's centre and zoom), against about 350
+  pixels expected at z10.9. Crop: `shots/vexin-grass-z10.9-cmp.png` (v2, v3, v3 with
+  the differing pixels in red; 6×).
+- **Options** (not done):
+  - Judge "valid before" on the whole source ring, and send these polygons to the
+    fallback. The fallback triangulates the kept vertices' source, which crosses itself,
+    so it would have to triangulate the whole source and map the dropped vertices.
+  - Drop the earcut result when its area error is large, and use the fallback's.
+  - Accept them: 6 polygons, one visibly wrong at tier 1.
+
+**Other earcut rows not covered exactly** (not fallback rows; tier 1: 6, tier 2: 15, tier
+3: 9) are polygons invalid in 1e-7 degree already (rings meeting: relations 10983297,
+13282227, 13023142, 9912421, 5597565, …), or invalid in OSM (below). Some are inexact in v3
+only:
+- **Grass 10983297**: by raster, about 57 pixels at z14 drawn outside its rings at tier 2
+  (7.5% of its area, net of the raster's edge noise), and about 250 at z17 at tier 3.
+- **Residential 13282227**: 14 pixels at z14.
+- **In views built on them** (`shots2/`, `shots3/`): `grass10983297-z13`, `-z16` and
+  `-z17`, and `res13282227-z13.5`. The differing pixels are one-way arrows and edge
+  pixels; no fill difference was seen.
+
+### Explicit triangles
+
+All "interior vertex", all source polygons invalid in OSM:
+- **Park relation 5416993** (tier 1; 2.12° E 48.85° N): its rings cross after simplification
+  and share edges, and the merge is refused at tier 3. Earcut's area error is 608 of 2,268.
+- **Wood relation 2089048**, piece 2 (tiers 2 and 3; 1.94° E 49.04° N): 21 inner edges
+  repeated in the same direction.
+- **Parks 19470169 and 19509096** (tier 3; 2.14° E 48.82° N): two identical inner rings
+  each. For example, 19509096's holes 5 to 8 and 9 to 12 are the same quad. Earcut covers
+  the hole, so a vertex has a closed fan.
+- v2 has the same, but 5416993 is coded in v2 at tier 1 (0 explicit). On December 4 v2 had
+  0 / 11 / 10 / 3 explicit; that the others went with the 1e-7 merges is inferred.
+
+### Scaling and France
+
+**Per input vertex**, Île-de-France against Luxembourg (tier s + chunk s, v3 − v2):
+- Tier 1: 0.28 against 0.20 µs. The grid repair: 0.21 against 0.15 µs per vertex.
+- Tier 2: 0.24 against 0.38 µs.
+- Tier 3: 0.40 against 0.53 µs.
+- Whole build, Île-de-France over Luxembourg: v2 4.96 times, v3 4.40 times, for 3.9 times
+  the input vertices (6.1 times at tier 3, where most of the time is). Nothing
+  super-linear in format 3's stages: the rates per vertex above do not grow but at
+  tier 1. Tier 3's extra follows the fill rings (2 to 2.5 µs per ring), the oracle the
+  fill rows (8 times for 9 times the rows).
+
+**France** (inferred; France not built):
+- **Base, measured**: France v2 `render-chunks` at c593442 (December 7, "Columnar Query
+  Engine Performance Review" §12.15), 4 domains, `--memory 2G`: 624.6 s wall, 1,811.6 s
+  CPU, peak anon 3.86 GB, 4.58 GB scratch. Line_merge 309.7 s, labels 149.0 s (wall or
+  CPU not stated there).
+  - Against Île-de-France v2 at 4 domains (18.6 s wall, 56.6 s CPU, no spill), that is 32 to 34
+    times for about 22 times the input vertices (France per tier 28.6 M / 162.1 M / 287.0 M
+    / 632.5 M).
+  - The excess is in lines, labels and spilling, not format 3. Today's v2 is not the
+    December 7 binary: the chunk order changed since.
+  - The December 4 Île-de-France log (225 s CPU, lines 38 s) predates the December 6–7
+    performance work. Today's 41 s is on the same inputs.
+- **v3's extra**, scaled per tier by input vertices, at the Luxembourg and Île-de-France
+  rates per vertex (one-domain CPU): tier 1 32 to 45 s, tier 2 69 to 109 s, tier 3 253 to
+  335 s, total 350 to 490 s.
+  - At 4 domains the extra CPU was 1.3 times the one-domain extra on Île-de-France, so
+    460 to 640 s, and France v3 about 2,270 to 2,450 s CPU (+25 to +35% over v2).
+  - Wall: about 0.39 s wall per extra CPU second at 4 domains (Île-de-France), so +180
+    to +250 s, about 800 to 875 s for `render-chunks` v3.
+- **Of that, the v3-only checks**:
+  - Grid check and repair: tier 1 24 to 34 s, tier 2 23 to 32 s.
+  - Self-intersection tests: 50 to 70 s over all tiers. Oracle: 16 to 22 s. Piece checks:
+    12 to 27 s.
+  - Total about 120 to 180 s CPU. The 1e-7 topology (both formats) about 25 s.
+- **Memory**: v3's peak equals v2's on both maps at 1 and 4 domains, so France v3 at
+  `--memory 2G` is expected near v2's 3.86 GB peak anon. That one feature's repair does
+  not add to it is assumed.
+- **Assumptions**:
+  - The rates per input vertex stay between Luxembourg's and Île-de-France's.
+  - France's largest polygons repair in time proportional to rounds × size, as here. The
+    pass comparison is quadratic per point, and France's largest forests were not seen.
+  - Spilling at 2G costs v3 as much as v2 per row.
+
+### Correctness
+
+- **`test_chunks` on Île-de-France: not run.** Estimated about 12 GB peak: 2.3 GB on
+  Luxembourg's 93 MB v2, times 5.4. It builds both maps in-process and holds the data,
+  the decoded chunks and per-row tables. Above the 6 GB cap. The probe's re-run of the
+  oracle and the codec on every fill row stands in for its coverage part only.
+- **Rust decoder** (`tricodec-rs/tests/v3.rs`, the v3 map as "paris"): 3,796 chunks, 48,214,093
+  points, 71,669,325 indices, bit for bit against the OCaml dump; 9 passed, 12.2 s, 0.8
+  GB. The dump took 3.7 s and 2.15 GB.
+- **Browser** (`scripts/idfbrowser.mjs`): v2 and v3 on one site, SwiftShader, 800 × 600, labels
+  off, 24 views over tiers 0 to 3, 2 rounds alternating the order. No page error; every view
+  drew the tier expected. Per-view table: `logs/browser-summary.md`; screenshots and crops:
+  `shots/`, and `shots2/`, `shots3/` for the views added on single features (one round).
+  - **Per chunk decoded** (602 v2, 596 v3):
+    - Size: v2 126.1 kB, v3 27.9 kB.
+    - Read: v2 0.194 ms, v3 0.106 ms. Decode: v2 0.208 ms, v3 0.317 ms. Upload: v2 11.5
+      ms, v3 9.2 ms.
+  - **Fetched per view**: 2.8 to 5.7 times less in v3, about 4 at the median (paris-z14
+    11.75 → 3.16 MB).
+  - **Time to settled**: either way, −44% to +37% (brie-z9 821 → 457 ms, paris-louvre-z16
+    666 → 914 ms), dominated by the upload; two rounds on SwiftShader.
+  - Draw calls and triangles differ with the chunk partition (−37% to +30%).
+  - **Pixels beyond the anti-aliasing tolerance** (sum of |ΔRGB| > 24):
+    - Tier 1 views: 0.49 to 1.15%. Tier 2: 0.09 to 0.34%. Tier 3: 0.02 to 0.18%.
+      `idf-z6.5`: 7 pixels.
+    - Mostly single pixels along edges: 51 to 89% of the clusters of differing pixels.
+    - One-pixel gaps: the same count within 3% in every view (seine-rueil 740 / 722,
+      parks-sqy 143 / 147).
+  - **The larger clusters**, from enlarged crops of the screenshots (`shots/*-cmp.png`):
+    - **Vexin z10.9**: the wrong fill above, the only whole-polygon difference seen.
+    - **Saint-Quentin z16.5 and La Défense z17**: one-way arrows at other positions along
+      the same roads, and road edges moved by a pixel. That the arrows follow the line
+      pieces of another chunk partition is inferred.
+    - **Louvre z16**: a 70-pixel run along one bridge casing edge, at tier 3, where the
+      quantum is 0.1 m. Not traced.
+    - **Elsewhere**: single pixels flipped along fill and line edges. Snapping moves a
+      vertex by at most half a quantum, under 0.07 pixel at each tier's top zoom (5 m at
+      z11, 0.5 m at z14, 0.05 m at z17). So these are sub-pixel moves crossing an
+      anti-aliasing threshold, plus the vertices the repairs put back, the cut points of
+      other pieces and the triangles of the fallback (inferred, not traced). They are
+      densest in the tier-1 views (0.5 to 1.2%), where the grid repair and the fallback
+      act most.
+  - "In a region uniform in v2": 0 in 16 views; 1 to 6 in five tier-1 and tier-2 views;
+    54 (Vexin, the fill above), 53 (Saint-Quentin, the arrow) and 28 (La Défense,
+    arrows).
+  - The `*-diff.png` images the browser script writes are flipped vertically against the
+    screenshots (`__map.readCanvas` returns rows bottom-up). The coordinates above are
+    from the screenshots (`crops.py`, top-down).
+
+### Not verified
+
+- `test_chunks` on Île-de-France (above), and so the rows-in-one-chunk and placement
+  checks on this map.
+- France: no v3 build; every France figure is inferred.
+- **The largest chunk boxes** (about 4,300 km² at tiers 2 and 3 in both formats, against
+  medians of 111 and 6 km²) were not traced to a row or a run.
+- The probe's `meet` mode uses the v2 row as `snap_full`'s input.
+- The Louvre casing run and the arrow positions were not traced to features.
+- No GPU: SwiftShader only. One realisation of each browser view.
+- The `*-diff.png` images and the `*-crop-*.png` crops written by the browser script are
+  flipped vertically; the `*-cmp.png` crops (from the screenshots) are not.
+
+### Open decisions
+
+- The polygons classed "invalid before" only because cleaning dropped vertices (the wrong
+  fill above): leave, judge on the whole source, or fall back when earcut's error is large.
+- Explicit triangles from invalid OSM polygons (duplicate inner rings, repeated inner
+  edges): accept as lossless, or clean such rings before coding (drop a ring identical to
+  another, drop repeated edges).
+- Whether France v3 should be built to confirm the extrapolation, and at which budget.
