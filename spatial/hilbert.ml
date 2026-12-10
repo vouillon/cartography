@@ -39,5 +39,19 @@ let coords ~order d =
    [-9e8, 9e8] already does once shifted. *)
 let of_lon_lat = Engine_kernels.Active.hilbert_of_lon_lat
 
+(* The square world of Web Mercator, [-pi R, pi R] on both axes (R = 6,378,137 m), on a
+   curve of order 31: cells of 1.9 cm. Coordinates outside it (latitudes beyond
+   +-85.0511 degrees) are clamped to its edge. *)
+let mercator_half = Float.pi *. 6_378_137.
+
+let of_mercator x y =
+  let n = 1 lsl 31 in
+  (* Clamped as floats: Float.to_int of an infinity is not specified. *)
+  let cell v =
+    let t = (v +. mercator_half) /. (2. *. mercator_half) *. float n in
+    if not (Float.compare t 0. > 0) then 0 else if Float.compare t (float n) >= 0 then n - 1 else Float.to_int t
+  in
+  key ~order:31 (cell x) (cell y)
+
 let expr x y =
   Engine.E.func2 "hilbert" Engine.Type.int Engine.Type.int Engine.Type.int of_lon_lat x y

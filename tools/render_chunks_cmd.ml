@@ -110,6 +110,7 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
             s.triangulation_seconds s.chunk_wall_seconds;
           Printf.printf "      bytes: points %s, coded triangles %s, features %s\n" (mb s.point_bytes) (mb s.coded_bytes)
             (mb s.feature_bytes);
+          Printf.printf "      chunks cut at a jump (short of the target size): %d\n" s.jump_cuts;
           begin
             let explicit = List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features in
             Printf.printf "      coded: %d features with triangles, %d explicit (%.3f%%)%s\n" (s.coded_features + explicit) explicit

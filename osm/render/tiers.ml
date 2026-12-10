@@ -1760,7 +1760,6 @@ module Piece = struct
   let min_lat = Table.int def "min_lat"
   let max_lon = Table.int def "max_lon"
   let max_lat = Table.int def "max_lat"
-  let hilbert = Table.int def "hilbert"
   let fallback = Table.list def Type.int "fallback_triangles"
 end
 
@@ -1774,7 +1773,20 @@ let min_lon_col = col ~ty:Type.int "min_lon"
 let min_lat_col = col ~ty:Type.int "min_lat"
 let max_lon_col = col ~ty:Type.int "max_lon"
 let max_lat_col = col ~ty:Type.int "max_lat"
-let hilbert_col = col ~ty:Type.int "hilbert"
+
+(* The key of a row, by which the tier table is sorted and the chunk builder cuts its
+   runs: {!Spatial.Hilbert.of_mercator} of the centre of its box in Web Mercator, so that
+   the curve's cells are squares on the screen at every latitude (the key of the feature
+   tables, {!Spatial.Hilbert.of_lon_lat} in 1e-7 degree, has cells [2 cos lat] times as
+   wide as tall there: 1.29 at 50 degrees, 0.85 at 65; bench/m10-france.md, "Chunk order
+   in Mercator and cuts at jumps"). *)
+let box_key x0 y0 x1 y1 =
+  Spatial.Hilbert.of_mercator
+    ((Mercator.x_of_lon (deg x0) +. Mercator.x_of_lon (deg x1)) /. 2.)
+    ((Mercator.y_of_lat (deg y0) +. Mercator.y_of_lat (deg y1)) /. 2.)
+
+let row_key x0 y0 x1 y1 =
+  E.func "row_key" Type.int [ (Type.int, x0); (Type.int, y0); (Type.int, x1); (Type.int, y1) ] box_key
 
 let transformed ?grid stats tier q =
   let no_simplify = tier.tolerance_px <= 0. && tier.min_area_px <= 0. && tier.drop_px <= 0. in
@@ -1787,12 +1799,12 @@ let transformed ?grid stats tier q =
   |> Q.select
        [
          cls_col; bucket_col; osm_type_col; osm_id_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts";
-         in_col "polygons"; min_lon_col; min_lat_col; max_lon_col; max_lat_col; hilbert_col;
+         in_col "polygons"; min_lon_col; min_lat_col; max_lon_col; max_lat_col;
        ]
   |> Q.flat_map_batch ~ordinal:"k" "transform" Piece.def
        [
          cls_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts"; in_col "polygons";
-         min_lon_col; min_lat_col; max_lon_col; max_lat_col; hilbert_col;
+         min_lon_col; min_lat_col; max_lon_col; max_lat_col;
        ]
        (fun b ->
          let cls_v = Slice.Int.of_slice (Batch.column b cls_col) in
@@ -1806,7 +1818,6 @@ let transformed ?grid stats tier q =
          let min_lat_v = Slice.Int.of_slice (Batch.column b min_lat_col) in
          let max_lon_v = Slice.Int.of_slice (Batch.column b max_lon_col) in
          let max_lat_v = Slice.Int.of_slice (Batch.column b max_lat_col) in
-         let hilbert_v = Slice.Int.of_slice (Batch.column b hilbert_col) in
          let st = local_of stats in
          (* Exact bbox pre-drop before simplification/array allocation (unsnapped tiers
             only keep subsets of original vertices, so bbox never grows). *)
@@ -1838,9 +1849,9 @@ let transformed ?grid stats tier q =
            match grid with
            | Some g ->
                (* Snapped to the grid (format v3): every row goes through [transform]. The
-                  box and Hilbert key stay in 1e-7 degree: the source's for a feature of
-                  the last tier left whole (as the passthrough below), else the box of
-                  the grid points brought back to longitude and latitude. *)
+                  box stays in 1e-7 degree: the source's for a feature of the last tier
+                  left whole (as the passthrough below), else the box of the grid points
+                  brought back to longitude and latitude. *)
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + nv_in;
                if pre_drop row ~cls ~closed ~has_box then st.l_dropped <- st.l_dropped + 1
@@ -1863,18 +1874,15 @@ let transformed ?grid stats tier q =
                        st.l_rows <- st.l_rows + 1;
                        st.l_vertices_out <- st.l_vertices_out + nv;
                        st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
-                       let (x0, y0, x1, y1), hilbert =
+                       let x0, y0, x1, y1 =
                          if source then
-                           ( ( Slice.Int.get min_lon_v row,
-                               Slice.Int.get min_lat_v row,
-                               Slice.Int.get max_lon_v row,
-                               Slice.Int.get max_lat_v row ),
-                             Slice.Int.get hilbert_v row )
+                           ( Slice.Int.get min_lon_v row,
+                             Slice.Int.get min_lat_v row,
+                             Slice.Int.get max_lon_v row,
+                             Slice.Int.get max_lat_v row )
                          else
                            let x0, y0, x1, y1 = bounds xs' ys in
-                           let x0 = lon_of_grid g x0 and y0 = lat_of_grid g y0 in
-                           let x1 = lon_of_grid g x1 and y1 = lat_of_grid g y1 in
-                           ((x0, y0, x1, y1), Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
+                           (lon_of_grid g x0, lat_of_grid g y0, lon_of_grid g x1, lat_of_grid g y1)
                        in
                        Rows.add out (fun o ->
                            Record.set o Piece.cut cut;
@@ -1887,7 +1895,6 @@ let transformed ?grid stats tier q =
                            Record.set o Piece.min_lat y0;
                            Record.set o Piece.max_lon x1;
                            Record.set o Piece.max_lat y1;
-                           Record.set o Piece.hilbert hilbert;
                            Record.set_int_array o Piece.fallback fallback))
                      pieces
                  end
@@ -1937,7 +1944,6 @@ let transformed ?grid stats tier q =
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;
                    Record.set o Piece.max_lat y1;
-                   Record.set o Piece.hilbert (Slice.Int.get hilbert_v row);
                    Record.set_int_array o Piece.fallback [||])
              end
              else begin
@@ -1973,7 +1979,6 @@ let transformed ?grid stats tier q =
                          Record.set o Piece.min_lat y0;
                          Record.set o Piece.max_lon x1;
                          Record.set o Piece.max_lat y1;
-                         Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
                          Record.set_int_array o Piece.fallback [||]))
                    pieces
                end
@@ -2018,7 +2023,6 @@ let transformed ?grid stats tier q =
                          Record.set o Piece.min_lat y0;
                          Record.set o Piece.max_lon x1;
                          Record.set o Piece.max_lat y1;
-                         Record.set o Piece.hilbert (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
                          Record.set_int_array o Piece.fallback [||]))
                    pieces
                end
@@ -2041,7 +2045,7 @@ let transformed ?grid stats tier q =
          Piece.min_lat;
          Piece.max_lon;
          Piece.max_lat;
-         Piece.hilbert;
+         row_key Piece.min_lon Piece.min_lat Piece.max_lon Piece.max_lat |> as_ "hilbert";
          Piece.fallback;
        ]
 

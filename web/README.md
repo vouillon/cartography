@@ -204,9 +204,13 @@ pixel. Fill polygons valid in OSM stay valid (`osm/render/topology.mli`, since D
 vertices farthest from the offending segments back until it is valid (Saalfeld's
 approach; every dropped vertex still within the tolerance). Features larger than 1024 pixels (at the upper zoom; at zoom 16 for the last
 tier: 2.4 km) are cut on a grid (`Spatial_geom.Clip`); outline-only areas (boundaries)
-are cut as lines. Each tier is sorted by Hilbert key and cut into chunks of about
-128 kB (a chunk is a contiguous run of features: a leaf of the tier's packed R-tree,
-whose upper levels are in the manifest).
+are cut as lines. Each tier is sorted by a Hilbert key in Web Mercator (of the centre
+of each row's box, so that the curve's cells are square on the screen at every latitude)
+and cut into chunks of about 128 kB (a chunk is a contiguous run of features: a leaf of
+the tier's packed R-tree, whose upper levels are in the manifest). A chunk is also cut
+short before a row across a gap of the curve, when its box grown to that row and by a
+square of 2048 pixels at the tier's detail zoom would double in area
+(`bench/m10-france.md`, "Chunk order in Mercator and cuts at jumps").
 
 **Chunks**: points as float32 relative to the chunk's origin (polylines and closed rings
 separated by break points, as M6a's `line_xy`), the triangles of the filled areas coded
@@ -282,8 +286,8 @@ they are about 80 by 80 pixels) and named roads, rivers and streams (motorways b
 whose ways of one class and text are joined end to end (`Line_merge`, keyed by the text,
 across bridges) so that a street is one label path. Per tier, the labels whose zooms
 meet the tier's, line paths simplified at a pixel of the tier's detail zoom, dropped when
-shorter than their text, and cut into pieces of 1024 pixels; sorted by Hilbert key and
-stored as label chunks (`osm/render/format/map_labels.mli`) after the geometry chunks
+shorter than their text, and cut into pieces of 1024 pixels; sorted by the tiers' key
+(Hilbert in Web Mercator) and stored as label chunks (cut by size only) (`osm/render/format/map_labels.mli`) after the geometry chunks
 of the data file, with their own tree per tier in the manifest. Only `name` is shipped:
 `name:xx` would need a choice of language at build time (one map per language) or
 several texts per label (larger chunks, and the client choosing); neither is done.

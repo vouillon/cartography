@@ -4736,3 +4736,349 @@ browser, and v2 on Monaco and Liechtenstein.
 - Monaco and Liechtenstein were not built at 1536 or 2048.
 - No browser views of 1536 or 2048 maps.
 - Time not measured on a quiet machine.
+
+## Chunk order in Mercator and cuts at jumps
+
+(December 10. Two changes to how the chunk builder cuts a tier into chunks, for both formats,
+measured on Luxembourg (v2 and v3, 50° N) and Iceland (v3, 65° N) against HEAD (a4d50b1). **Both
+adopted.** No database rebuild: the key is computed when the tier tables are built. No change of
+the chunk format or the manifest, only of where the chunks are cut. Builds, tests and scripts
+capped at 1 to 3 GB; Île-de-France and France not built. Scratch: `osm-ng-scratch/v3/order/`.)
+
+- **A, the key in Mercator.**
+  - **Before**: a tier row's key was the source feature's `hilbert` column, or for a piece of a
+    shattered feature, `Spatial.Hilbert.of_lon_lat` of the centre of its box in 1e-7 degree. That
+    is `key ~order:31 ((lon + 1.8e9) / 2) (lat + 9e8)`, with cells 2e-7 degree of longitude by
+    1e-7 of latitude. On a Mercator screen these cells are `2 cos lat` times as wide as tall: 1.29
+    at 50°, 0.85 at 65°.
+  - **Now**: `Spatial.Hilbert.of_mercator x y` of the centre of the row's box in Web Mercator.
+    `x` and `y` are each the mean of the box corners' Mercator coordinates. The curve is of order
+    31 over the square world `[−πR, πR]²` (R = 6,378,137 m), with cells of 1.866 cm. Coordinates
+    are clamped to the square as floats, so latitudes beyond ±85.05° and infinities go to its
+    edge.
+  - **Where it is computed**: in the final select of `Tiers.transformed`, for every row of every
+    tier and both formats. The function is `Tiers.box_key`, through the `row_key` expression. A
+    v3 row's box is still in 1e-7 degree, from the grid points, so the key is computed from that
+    box as in v2.
+  - **Labels use the same key.** `Labels.build` computes the label pieces' key with
+    `Tiers.box_key` over the box of their points.
+  - **Users of the key, checked.** The source tables' `hilbert` (`Build`, the feature tables and
+    `render/labels`) and `Spatial.Hilbert.of_lon_lat` are unchanged. The render pack (format 1)
+    sorts by class then `hilbert` from the source tables, and routing does not read this key.
+    The only consumers of the tier tables' and label tiers' order are the chunk builder (geometry
+    and labels) and `test_chunks`.
+- **B, cuts at jumps.** Where the data is sparse along the curve, two consecutive rows can lie far
+  apart. A chunk cut by bytes alone then gets a box spanning the gap, and every view over the box
+  fetches the chunk. An example is the sea's rows along the edges of Iceland's rectangle, with a
+  step of 2.86° of longitude between consecutive rows ("Cell side" above).
+  - **The rule** (`Chunk_build.jump`): before adding a row to a non-empty chunk that is not
+    already cut for bytes or points, the chunk is cut if its box, grown to the row's nearest point
+    and then by a margin, would have more than twice the area it has with the margin alone. The
+    margin is a square of 2048 pixels at the tier's detail zoom.
+  - **Why this rule**: the area of a box grown by a view is proportional to the number of
+    uniformly placed views that meet it. Such a row would double the views that fetch the chunk's
+    bytes.
+  - **Determinism**: the rule depends only on the rows in order, so it is independent of the
+    number of domains.
+  - **Units**: the margin is in the rows' units, Mercator metres in v2 and grid units in v3
+    (`Chunk_build.jump_margin`).
+  - **Logging**: `render-chunks` prints the number of chunks cut this way per tier.
+
+**How it was measured.** A measuring binary (`order/bin/osmq-measure2`) read the key
+(`OSM_NG_ORDER_KEY=degrees`: HEAD's), the margin and the factor (`OSM_NG_JUMP_PX`,
+`OSM_NG_JUMP_FACTOR`; factor 0: no cut), the v3 cell side (`OSM_NG_V3_CELL_PX`) and the old cells
+in degrees (`OSM_NG_V3_CELLS=degrees`) from the environment. None of this is in the sources.
+- **Checked against HEAD**: with HEAD's key and no cut, its maps are `cmp`-equal to HEAD's on
+  Luxembourg (v2 and v3) and Iceland (v3).
+- **Checked against the final binary**: the final sources' maps are `cmp`-equal to the
+  measurement with Mercator key, factor 2 and 2048 px, on the same three maps.
+- **The old cells in degrees** were checked differently. With HEAD's key and no cut, every tier's
+  features, kept, shattered, rows and vertices equal those of `north/maps/head-v3` (before square
+  cells) on both maps. The files differ by keep-whole, which that build did not have.
+- **Views**: `views4.py` is `side/scripts/views3.py` reading format 2 manifests too; it gives the
+  same numbers on v3. The views are as in "Bytes per view" above: 2,000 views per tier, zoom and
+  size, 3 zooms × 800 × 600 and 400 × 800, exact and loader.
+- **Pools**: each run draws its data-weighted centres from the chunks of all its builds, so
+  data-weighted figures are comparable only within a run.
+
+**Data files and chunks** (bytes; chunks per tier 0 / 1 / 2 / 3):
+
+| | HEAD | A | B | A+B |
+| :-- | --: | --: | --: | --: |
+| Luxembourg v3, file | 30,087,240 | 30,146,999 (+0.20%) | 30,087,048 (−0.00%) | 30,147,831 (+0.20%) |
+| chunks | 1 / 28 / 186 / 491 | 1 / 28 / 186 / 490 | 1 / 28 / 187 / 497 | 1 / 28 / 187 / 495 |
+| Iceland v3, file | 102,352,739 | 102,532,965 (+0.18%) | 102,354,147 (+0.00%) | 102,534,181 (+0.18%) |
+| chunks | 10 / 199 / 678 / 1,248 | 10 / 199 / 678 / 1,247 | 10 / 200 / 679 / 1,257 | 10 / 201 / 680 / 1,258 |
+| Luxembourg v2, file | 93,220,744 | 93,226,999 (+0.01%) | 93,230,024 (+0.01%) | 93,229,303 (+0.01%) |
+| chunks | 1 / 28 / 185 / 487 | 1 / 28 / 185 / 487 | 1 / 28 / 188 / 493 | 1 / 28 / 186 / 488 |
+
+- **Chunk counts**: A+B has 0.7% more chunks than HEAD on Luxembourg v3 (711 / 706) and Iceland
+  (2,149 / 2,135), and 0.3% more on Luxembourg v2.
+  - Chunks cut at a jump, per tier: Luxembourg v3 0 / 0 / 2 / 5, Iceland 0 / 3 / 3 / 13,
+    Luxembourg v2 0 / 0 / 2 / 3.
+  - Chunks under 4 kB: Luxembourg v3 5 (HEAD 2, one of them the 2 kB tier 0), Iceland 11 (HEAD
+    0), Luxembourg v2 0 (HEAD 0).
+  - Monaco tier 3: 4 → 6 chunks in both formats. Liechtenstein tier 3: 36 → 39 (v3) and 37 (v2).
+  - The manifest grows by 76 bytes per added chunk, about 1 kB on Iceland.
+- **Content unchanged.** On these 7 maps, every tier of the final build has the same features,
+  kept, shattered, rows, vertices, points and triangles as HEAD's (Monaco and Liechtenstein
+  included, from the `render-chunks` logs).
+- **Compression side effect**, geometry bytes per tier, A+B against HEAD:
+  - **Geometry prefixes** (what drawing fetches): Luxembourg v3 −0.14% / −0.00% / +0.01% / +0.02%,
+    Iceland +0.05% / +0.02% / +0.04% / +0.02% (tiers 0 to 3).
+  - **Whole chunks**: Luxembourg v3 tier 2 +0.18% and tier 3 +0.25%, Iceland tiers 1 to 3 +0.11 /
+    +0.20 / +0.21%. The difference is in the tails (`feat_id_delta` and `feat_info_rle`): the
+    tier-3 tails are 2.4% larger on Luxembourg. The OSM ids are delta-coded per group in row
+    order, and the Mercator order separates them more (inferred from where the bytes are, not
+    traced). Tails are not fetched for drawing.
+  - **v2**: whole chunks +0.00 to +0.01%.
+  - **B alone**: within ±0.01% everywhere.
+  - **Labels** (the rest of the file): −0.03 to +0.04%.
+
+**Chunk boxes** (km² of Mercator plane, median / 90% / 99% / max; then the mean number of boxes
+over a point, and the median box width over height on the screen):
+
+| | HEAD | A | B | A+B |
+| :-- | :-- | :-- | :-- | :-- |
+| Lux v3 tier 1 | 729 / 2,829 / 6,151 / 6,803; 3.41; 1.17 | 624 / 2,724 / 4,568 / 4,634; 2.96; 1.05 | as HEAD | as A |
+| tier 2 | 105 / 165 / 990 / 5,526; 2.86; 1.11 | 91 / 149 / 908 / 3,109; 2.25; 1.00 | 103 / 166 / 690 / 1,417; 2.28; 1.12 | 88 / 146 / 364 / 873; 1.82; 0.99 |
+| tier 3 | 29 / 50 / 465 / 3,741; 2.14; 1.21 | 24 / 38 / 228 / 3,046; 1.67; 0.99 | 27 / 49 / 194 / 321; 1.48; 1.19 | 23 / 37 / 210 / 873; 1.33; 0.99 |
+| Iceland tier 0 | 333,223 / 1,074,477 / 1,104,632 / 1,107,983; 4.83; 1.05 | 324,198 / 536,243 / 969,542 / 1,017,687; 4.06; 1.09 | as HEAD | as A |
+| tier 1 | 8,051 / 26,518 / 254,742 / 972,002; 4.65; 0.92 | 6,126 / 24,533 / 217,624 / 489,334; 3.73; 1.00 | 7,899 / 26,445 / 163,522 / 330,794; 3.85; 0.94 | 6,126 / 24,531 / 198,445 / 225,931; 3.36; 1.00 |
+| tier 2 | 1,411 / 4,982 / 73,155 / 852,191; 4.12; 0.87 | 1,150 / 5,361 / 80,444 / 489,701; 3.61; 1.00 | 1,414 / 4,880 / 68,234 / 171,653; 3.28; 0.85 | 1,151 / 4,675 / 68,505 / 163,074; 3.13; 1.00 |
+| tier 3 | 811 / 9,415 / 16,415 / 141,591; 3.31; 0.85 | 719 / 9,190 / 15,421 / 80,226; 3.12; 1.00 | 796 / 8,506 / 14,769 / 17,327; 2.91; 0.85 | 721 / 9,190 / 14,333 / 31,804; 2.84; 1.00 |
+| Lux v2 tier 2 | 117 / 216 / 959 / 5,381; 3.07; 0.97 | 109 / 166 / 906 / 3,253; 2.53; 0.75 | 116 / 197 / 453 / 1,364; 2.40; 0.99 | 105 / 159 / 439 / 880; 2.15; 0.78 |
+| tier 3 | 30 / 54 / 455 / 3,821; 2.26; 1.16 | 27 / 44 / 258 / 2,912; 1.84; 0.85 | 31 / 53 / 174 / 321; 1.57; 1.18 | 27 / 44 / 204 / 880; 1.51; 0.82 |
+
+- **A makes the boxes square on the screen** in v3 (median w/h 0.99 to 1.00, from 1.21 at 50° and
+  0.85 at 65°), and smaller at the median.
+  - In v2 the boxes come out taller than wide (0.78 to 0.85). v2's shattering cells are in
+    degrees, `1 / cos lat` times taller than wide, so its pieces are tall and so are their unions
+    (inferred).
+- **B removes the giant boxes.** Iceland's largest tier-2 box goes from 852,191 km² (990 × 861
+  km) to 163,074, and the largest tier-3 box from 141,591 to 31,804. Luxembourg's largest tier-3
+  box goes from 3,741 km² (a third of the country) to 873.
+- **A+B's largest boxes** are not jumps by the rule. On Luxembourg, the box of 873 km² (22 × 40
+  km) is a run in which no row doubled the grown box when added (`test_chunks` checks that no
+  chunk contains a jump). B alone has a largest box of 321 km² there. A's order makes different
+  runs, and the rule bounds each step, not the box.
+
+**Bytes per view**, exact mean, change against HEAD, the range over 3 zooms × 2 sizes:
+
+| | A | B | A+B |
+| :-- | --: | --: | --: |
+| Luxembourg v3, uniform, tier 1 | −6.3 to −0.0% | 0 | −6.3 to −0.0% |
+| tier 2 | −14.1 to −4.3% | −11.4 to −2.5% | −23.7 to −6.4% |
+| tier 3 | −18.1 to −10.6% | −27.7 to −13.4% | −35.6 to −18.7% |
+| Luxembourg v3, data, tier 2 | −13.8 to −3.4% | −10.6 to −2.4% | −21.4 to −5.1% |
+| tier 3 | −21.0 to −11.2% | −21.0 to −9.3% | −30.8 to −15.5% |
+| Iceland v3, uniform, tier 0 | −4.8 to +4.2% | 0 | −4.8 to +4.2% |
+| tier 1 | −21.3 to −2.9% | −13.9 to −1.4% | −25.2 to −3.3% |
+| tier 2 | −19.0 to −11.4% | −18.9 to −9.9% | −27.7 to −17.1% |
+| tier 3 | −7.2 to −4.6% | −4.2 to −2.9% | −9.0 to −6.4% |
+| Iceland v3, data, tier 1 | −18.0 to −2.4% | −11.5 to −1.1% | −20.8 to −3.3% |
+| tier 2 | −23.6 to −11.9% | −17.4 to −7.1% | −29.2 to −14.3% |
+| tier 3 | −7.4 to −5.6% | −3.8 to −0.7% | −8.4 to −7.0% |
+| Luxembourg v2, uniform, tier 1 | −5.4 to −0.0% | 0 | −5.4 to −0.0% |
+| tier 2 | −11.8 to −2.3% | −12.3 to −2.9% | −19.7 to −4.2% |
+| tier 3 | −17.1 to −8.1% | −27.1 to −13.7% | −31.1 to −14.9% |
+| Luxembourg v2, data, tier 2 | −12.4 to −2.3% | −11.8 to −2.7% | −17.8 to −3.8% |
+| tier 3 | −18.9 to −7.8% | −18.7 to −8.7% | −27.6 to −11.4% |
+
+- **The loader's means** move with the exact ones, within about 3 points. A+B against HEAD,
+  uniform, tier 3: Luxembourg v3 −34.5 to −15.8%, Iceland −9.1 to −5.9%, Luxembourg v2 −31.0 to
+  −13.2%.
+- **The heaviest views.** A+B against HEAD, uniform:
+  - 95th percentile, tier 3: Luxembourg v3 −27.6 to −12.4%, Iceland −22.6 to −1.0%, Luxembourg
+    v2 −38.8 to −8.9%. Iceland tier 2: −21.1 to −14.5%.
+  - Maximum, a single view of 2,000 and noisy: tier 3 −22.1 to +10.1% (Luxembourg v3), −23.4 to
+    +12.9% (Iceland), −12.6 to +12.0% (Luxembourg v2). Iceland tier 2: −22.9 to −7.1%.
+- **Absolute**, exact mean / loader mean / exact p95 / exact max, kB, uniform, HEAD → A+B:
+  - Luxembourg v3 tier 3 z14.5 800 × 600: 196 / 243 / 383 / 698 → 160 / 205 / 335 / 769.
+  - Luxembourg v3 tier 2 z12.5 800 × 600: 484 / 656 / 868 / 1,125 → 427 / 597 / 833 / 1,029.
+  - Iceland tier 2 z12.5 800 × 600: 138 / 152 / 252 / 757 → 107 / 120 / 207 / 584.
+  - Iceland tier 1 z9 800 × 600: 597 / 783 / 1,154 / 1,455 → 535 / 715 / 1,080 / 1,357.
+  - Luxembourg v2 tier 3 z14.5 800 × 600: 713 / 830 / 1,418 / 2,572 → 607 / 720 / 1,292 / 2,820.
+- **Tier 0** of Luxembourg is one chunk. Iceland's tier 0 (10 chunks) is within ±5% either way.
+
+**Each change on its own, at three chunk sizes.** Iceland's tier 3 per-view numbers depend on
+where the byte cuts fall ("Cell side" above). So A and B were built at `--chunk-kb` 120, 128
+(default) and 136, each with and without the other. Exact means against the build without the
+change at the same size; uniform / data centres:
+
+| | 120 kB | 128 kB | 136 kB |
+| :-- | --: | --: | --: |
+| Iceland tier 3, A over HEAD | −15.0 to −12.2 / −16.2 to −10.2% | −7.2 to −4.6 / −9.2 to −4.5% | +2.7 to +5.4 / −3.4 to −0.7% |
+| Iceland tier 3, A over B | −5.9 to −2.3 / −9.4 to −5.0% | −5.6 to −3.7 / −7.3 to −4.2% | −4.1 to −3.1 / −7.4 to −3.8% |
+| Iceland tier 3, B over A | −1.0 to +2.0 / −0.4 to +2.3% | −3.4 to −1.7 / −2.6 to −0.2% | −12.7 to −8.9 / −8.0 to −6.0% |
+| Iceland tier 3, A+B over HEAD | −15.8 to −11.2 / −14.2 to −9.6% | −9.0 to −6.4 / −9.8 to −5.1% | −10.3 to −5.6 / −11.1 to −6.7% |
+| Iceland tier 2, A over B | −7.4 to −4.9 / −10.0 to −5.0% | −10.8 to −7.6 / −14.2 to −6.7% | −9.7 to −6.1 / −11.6 to −5.0% |
+| Iceland tier 2, B over A | −10.3 to −4.2 / −6.6 to −2.2% | −10.8 to −5.0 / −7.3 to −1.7% | −11.7 to −5.6 / −7.4 to −2.7% |
+| Luxembourg v3 tier 3, A over B | −13.6 to −7.0 / −16.7 to −8.3% | −10.9 to −6.0 / −14.1 to −6.8% | −11.2 to −5.4 / −13.3 to −7.1% |
+| Luxembourg v3 tier 3, B over A | −24.7 to −10.7 / −16.0 to −7.0% | −21.7 to −9.0 / −13.9 to −5.4% | −20.2 to −9.3 / −12.8 to −6.1% |
+| Luxembourg v3 tier 2, A over B | −13.4 to −3.7 / −13.2 to −2.7% | −14.0 to −3.5 / −13.9 to −2.6% | −12.2 to −3.2 / −12.4 to −2.4% |
+
+- **A alone on Iceland's tier 3 is noise.** Against HEAD it goes from −15% to +5% with the chunk
+  size: the giant boxes of the sea's runs move with the cuts. With B present, A's gain is
+  consistent at every size and on both maps: −2 to −6% uniform and −4 to −9% data on Iceland's
+  tier 3, −2 to −17% on Luxembourg's tiers 2 and 3.
+- **B's gain on Iceland's tier 3 depends on the realisation.** On top of A it ranges from nothing
+  (120 kB) to −9 to −13% (136 kB), as A's order leaves more or fewer giant boxes to cut. Elsewhere
+  it is consistent: Iceland's tier 2 −2 to −12%, Luxembourg's tier 3 −5 to −25%.
+- **Together the gain is steady**: Iceland's tier 3 −6 to −16% against HEAD at every size, where
+  HEAD's own numbers moved by ±10 points.
+
+**The criterion, and the margin and factor chosen.**
+- **First try, not kept**: the box grown to the whole row, not to its nearest point, at 1024 px and
+  factor 2. It cut a chunk before every large row next to small ones, such as a cell-sized piece
+  after buildings. Iceland's tier 3 had 1,432 chunks (+15%), many of one row; Luxembourg v3's had
+  524.
+- **The gap alone** (the nearest point), margins 1024 and 2048 px, factors 2 and 4. Tier-3 chunks
+  (under 4 kB), Luxembourg v3 / Iceland:
+
+  | | 2 × 1024 | 2 × 2048 | 4 × 1024 | 4 × 2048 |
+  | :-- | --: | --: | --: | --: |
+  | Luxembourg tier 3 | 497 (5) | 495 (3) | 493 (1) | 493 (1) |
+  | Iceland tier 3 | 1,273 (23) | 1,258 (8) | 1,251 (1) | 1,251 (1) |
+  | Iceland tier 1, largest box km² | 225,931 | 225,931 | 489,334 | 489,334 |
+  | Luxembourg tier 2, largest box km² | 873 | 873 | 873 | 1,107 |
+
+  - **Bytes per view**: the four differ by less than the noise between chunk sizes, so no
+    per-view gain is claimed for one over another.
+  - **Factor 4 leaves the jumps of tier 1.** In Iceland a 1,483 × 330 km box remains (489,334
+    km²).
+  - **2048 px instead of 1024** halves the small chunks at the same bytes per view.
+  - **The margin is of the order of a view** at the tier's zooms. A view 800 pixels wide is 800 to
+    2263 pixels at the detail zoom of the last tier, from zoom 16 down to 14.5.
+
+**The v3 cell side, again** (the question left open in "Cell side" above). With A+B, Iceland's
+tier-3 bytes per view now move smoothly with the side. Exact, uniform, tier 3, against 1024 at
+the same order:
+
+| | 1450 | 1500 | 1536 | 1600 | 2048 | old cells |
+| :-- | --: | --: | --: | --: | --: | --: |
+| HEAD's order | +22.3 to +29.4% | +0.5 to +3.5% | +21.3 to +27.5% | +20.0 to +26.3% | +24.0 to +33.0% | +3.6 to +7.6% |
+| A+B | +5.4 to +9.9% | +6.3 to +10.3% | +6.5 to +12.4% | +5.8 to +11.9% | +1.7 to +6.2% | +6.2 to +10.8% |
+
+- **The comparison is not neutral: A favours the sides aligned on its curve.**
+  - A v3 cell of 1024 pixels at the detail zoom is `2πR / 2^(detail_zoom − 2)` Mercator metres:
+    78.27, 9.78 and 2.446 km at tiers 1 to 3. The cells are aligned on the grid point nearest the
+    Mercator origin (`Tiers.grid_cell`, `grid_m` of `grid_px` = 1024; `grid_cell_origin`). So
+    they coincide with cells of the Mercator Hilbert curve's quadtree, to the rounding of the
+    side to a quantum, and so do 2048-pixel cells, one level up.
+  - The pieces of one cell then have their keys in one stretch of the curve. A's median chunk
+    boxes in Iceland are 78.3 × 78.3 km at tier 1 and 39.1 × 39.1 km at tier 2: one cell, and
+    half a cell each way.
+  - A 1450, 1500, 1536 or 1600-pixel cell, or a cell in degrees, straddles quadtree cells. That
+    fits their flat penalty of +5 to +12% at tier 3, whatever the side, and Luxembourg's 1536
+    going from +5.7 to +9.3% under HEAD's order to +13.0 to +24.2% under A+B (the fit is
+    inferred; the alignment is from the code).
+  - **2048 pixels**, aligned and larger, was built under A+B to check (one build per map). It is
+    lighter than 1536 on Iceland and on Luxembourg's tier 3, but not on Luxembourg's tier 2.
+- **The comparison of sides, with A+B**, exact, uniform / data centres, against 1024:
+  - **Iceland 1536**: tier 3 +6.5 to +12.4 / +8.8 to +13.3%, tier 2 +10.7 to +17.4 / +10.7 to
+    +23.3%, tier 1 +2.3 to +19.9 / +1.6 to +15.9%, tier 0 within ±1%.
+  - **Iceland 2048**: tier 3 +1.7 to +6.2 / +3.2 to +7.6%, tier 2 +4.6 to +10.4 / +4.8 to +13.3%,
+    tier 1 +2.1 to +19.7 / +1.7 to +19.6%, tier 0 −0.3 to +2.2%.
+  - **Iceland, old cells**: tier 3 +6.2 to +10.8 / +7.8 to +12.3%, tier 2 +6.8 to +12.3 / +6.5 to
+    +17.7%, tier 1 +1.9 to +16.9 / +1.5 to +16.4%.
+  - **Luxembourg 1536**: tier 3 +13.0 to +24.2 / +12.3 to +23.8%, tier 2 +5.5 to +17.6 / +3.7 to
+    +17.9%, tier 1 −0.3 to +1.9%.
+  - **Luxembourg 2048**: tier 3 +8.3 to +17.1 / +8.1 to +17.3%, tier 2 +7.3 to +29.1 / +5.9 to
+    +29.6%, tier 1 −0.3 to +3.1%.
+  - **Luxembourg, old cells**: tier 3 +6.3 to +14.6 / +5.1 to +13.2%, tier 2 +2.6 to +11.1 / +2.4
+    to +10.7%.
+  - The intermediate sides on Iceland (1450, 1500, 1600) are within a point or two of 1536 at
+    tiers 2 and 3.
+- **Data files with A+B** (against 1024):
+  - Iceland: 1024 102,534,181; 1536 95,849,125 (−6.5%); 2048 93,066,341 (−9.2%); old cells
+    95,741,029 (−6.6%).
+  - Luxembourg: 1024 30,147,831; 1536 29,740,919 (−1.3%); 2048 29,561,911 (−1.9%); old cells
+    29,931,703 (−0.7%).
+- **1024 pixels is the lightest per view of the sides tried**, on both maps at tiers 2 and 3
+  (tier 1 of Luxembourg is a tie within 2 to 3%). The data file is larger, by 6.6 to 9.2% at
+  65°.
+  - The order no longer adds noise, but A favours aligned sides, so 1536's penalty is partly
+    misalignment, not size alone.
+  - Among aligned sides, 2048 at 65° costs +2 to +8% per view at tier 3 and +5 to +13% at tier 2
+    for 9.2% less file. At 50° it costs +8 to +29% for 1.9% less.
+  - **The side is not changed** (1024 in the sources). Whether 2048 is worth it at high latitudes
+    is an open decision; one realisation per side.
+  - "Old cells" here are the cells in degrees with keep-whole, through the measuring binary.
+
+**Labels.**
+- **A applies to the label chunks.** Their key is the same, and label chunks are runs cut by size
+  only. B is not applied to them.
+- **Effect**: computed in closed form over the label chunks' boxes for uniform views
+  (`order/scripts/labq.py`), A lowers the label bytes per view at tier 3 by 26% on Luxembourg and
+  17% on Iceland.
+- **Placement**: `test_chunks` checks that placement at tier 3 does not depend on the order
+  (Luxembourg, both formats).
+
+**Draw order.** The renderer draws layer by layer across chunks (`Chunk_renderer`: the manifest's
+layer order, then the chunks given). Within a chunk's group, features are drawn in row order. So
+the key changes the order of features of one class and layering bucket, which share a paint,
+and the order of chunks within a layer; the order of layers is unchanged. Two causes of pixel
+differences are expected, both inferred from the code: same-paint features overlapping at
+anti-aliased edges (blending in another order, up to 8-bit rounding), and a feature moving to a
+chunk of another origin (its points are float32 relative to the chunk's origin, so it is
+rasterised a fraction of a pixel differently).
+
+**Checks** (final sources, `_build-v3`):
+- **Build and tests**: `dune build` clean. `dune test` (dev profile) exit 0, no failure.
+  - Tests added: `test_hilbert`'s `Hilbert.of_mercator` (corners, centre, clamping, the cell
+    size).
+  - In `test_chunks`, per map and format: the tier rows are sorted by their key, each key is
+    `Tiers.box_key` of the row's box, and no chunk contains a jump. The check prints the number
+    of chunks ending before one (Monaco 2 / 2, Liechtenstein 3 v3 / 1 v2, Luxembourg 7 v3 / 5 v2).
+  - No test pinned chunk counts or orders.
+- **`test_chunks` on Luxembourg** (`OSM_NG_TEST_DB`, capped 3G, 2.3 GB peak): 152 ok, 0 FAIL.
+  This includes each tier's rows in exactly one chunk (both formats), placement independent of
+  order, and the v2 and v3 rebuilds byte-identical with 2 domains and a 16 MB budget.
+- **Byte-identical across domains**: Luxembourg v3 with 1 and 7 domains, and Iceland v3 with 1
+  and 4, give `cmp`-equal maps and manifests. For v2, the evidence is `test_chunks`' rebuild with
+  2 domains (below): the default `render-chunks` ran on one domain here (wall time about equal to
+  user time), so the v2 build "with 1 and the default" compared one domain with one.
+- **Rust decoder** (`tricodec-rs/tests/v3.rs`, against the OCaml codec's dump): Monaco 9 chunks,
+  Liechtenstein 53, Luxembourg 711, Iceland (as "paris") 2,149, bit for bit. 9 passed.
+- **Browser**: HEAD's maps against the final ones on the same site (`order/scripts/obrowser.mjs`,
+  from `north/scripts/sqbrowser2.mjs`; wasm decoder, 800 × 600). The views were Luxembourg's 11
+  in v2 and v3 and Iceland's 12 in v3, labels off and then on: 68 pairs.
+  - Every view drew its tier, with no page error.
+  - One-pixel gaps: the same in every view, except one new in Iceland's Reykjanes (z10.5) and one
+    gone in Luxembourg's z10.9 (v3) and wood view (v2).
+  - Pixels beyond the anti-aliasing tolerance: 0 to 2 per view of 480,000.
+    - In Luxembourg v3's z12.5 view, the 2 pixels are a faint hairline inside a green fill, lighter
+      after.
+    - In Iceland's Reykjavík z15, they are 2 edge pixels of a green fill and a building.
+    - These pixels and those differing within the tolerance (up to 3,437 in a view) fit the two
+      causes in "Draw order" (inferred, not traced to features).
+  - **With labels**, Luxembourg z18.5 (v2 and v3 alike): 268 pixels differ. The final maps draw one
+    more instance of "Rue Notre-Dame", at x = 4, cut by the left edge of the view.
+    - `__map.labelStats()` at that view: 1,089 candidates and 1,909 placed before, 872 and 1,498
+      after; 20 and 22 drawn.
+    - The label chunks loaded for the view (the view and its margin) hold other labels, because
+      the label chunks' boxes changed. The instance at the edge depends on which candidates are
+      loaded, not on their order.
+    - That the missing candidate is another instance of the same street, outside the view, is
+      inferred and not traced.
+  - Label bytes per view in closed form, uniform 800 × 600 (`labq.py`), HEAD → final:
+    - Luxembourg: tier 2 143.8 → 115.8 kB (−19%), tier 3 88.3 → 65.1 kB (−26%).
+    - Iceland: tier 1 169.1 → 146.0 (−14%), tier 2 78.8 → 77.6 (−2%), tier 3 60.5 → 50.0 (−17%).
+- **`web/test/smoke.sh`** (a scratch copy with `SITE` pointed at a copy of the `_build-v3` site
+  whose Monaco, Liechtenstein and Luxembourg maps are the final v2 builds; `OSM_NG_BUILD_DIR=_build-v3`):
+  29 ok, exit 0.
+
+**Not verified (order).**
+- `test_chunks` on Iceland. The Iceland maps are covered by the content counts, the
+  domain-count rebuild and the Rust differential only.
+- The extra "Rue Notre-Dame" label was not traced to the candidate missing after.
+- Time: another job kept the load at 17 to 27, so no build time is reported. The cut adds one box
+  test per row.
+- Smallest chunks: A+B makes chunks of 0.1 to 0.2 kB, in Luxembourg's tier 3 and Iceland's tiers
+  1 and 3 (a row or two cut off by jumps). Their cost to the loader was not measured beyond the
+  views above.
+- Maps above 66.5° N or crossing the antimeridian (the clamp is tested, not exercised on a map).
+- B for label chunks.
+- One realisation per variant at the default chunk size, besides the three chunk sizes above.
+- The tails' growth under A was not traced to the id deltas row by row.

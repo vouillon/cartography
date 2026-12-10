@@ -1167,13 +1167,36 @@ let check_map ?(v3 = false) name db ~tables ~dir =
         incr decode_errors;
         Printf.printf "     decode: %s\n" e
   in
+  (* The order and the cuts: the rows sorted by their key, Tiers.box_key of their box (a
+     Hilbert curve in Mercator); no row of a chunk but its first is a jump from the rows
+     before it (Chunk_build.jump, on the rows' coordinates in the chunk), and the chunks
+     cut at a jump short of the target size are counted. *)
+  let unsorted = ref 0 and bad_key = ref 0 and inner_jumps = ref 0 and jump_cuts = ref 0 in
   Array.iteri
     (fun k (tr : Map_manifest.tier) ->
       let table = Db.table db (Printf.sprintf "render/tier%d" k) ~def:Tiers.Feature.def in
       let next = ref tr.chunk_first and pending = ref [] and n_pending = ref 0 in
+      let margin = Chunk_build.jump_margin ~format_v3:v3 ~index:k Tiers.defaults.(k) in
+      let last_key = ref min_int and box = ref None in
       Q.scan table
       |> Q.iter_rows (fun r ->
           let open Tiers.Feature in
+          let key = Row.get r hilbert in
+          if key < !last_key then incr unsorted;
+          last_key := key;
+          if key <> Tiers.box_key (Row.get r min_lon) (Row.get r min_lat) (Row.get r max_lon) (Row.get r max_lat) then
+            incr bad_key;
+          let xs = List.map (fun x -> if v3 then float x else Map_pack.x_of_lon m.frame x) (Row.get r lons)
+          and ys = List.map (fun y -> if v3 then float y else Map_pack.y_of_lat m.frame y) (Row.get r lats) in
+          let rb =
+            ( List.fold_left Float.min infinity xs, List.fold_left Float.min infinity ys,
+              List.fold_left Float.max neg_infinity xs, List.fold_left Float.max neg_infinity ys )
+          in
+          (match !box with
+          | Some b when Chunk_build.jump ~margin b rb -> if !n_pending > 0 then incr inner_jumps else incr jump_cuts
+          | _ -> ());
+          let union (x0, y0, x1, y1) (a0, b0, a1, b1) = (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1) in
+          box := Some (match !box with Some b when !n_pending > 0 -> union b rb | _ -> rb);
           pending :=
             ( Row.get r cls, Row.get r bucket, Row.get r closed, Row.get r lons, Row.get r lats, Row.get r parts,
               Row.get r polygons, Row.get r fallback )
@@ -1187,6 +1210,10 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           end);
       if !n_pending <> 0 || !next <> tr.chunk_first + tr.chunk_count then incr differ)
     m.tiers;
+  check
+    (Printf.sprintf "%s: tier rows sorted by their key in Mercator; no jump inside a chunk (%d chunks end before one)" name !jump_cuts)
+    (!unsorted = 0 && !bad_key = 0 && !inner_jumps = 0)
+    (Printf.sprintf "%d rows out of order, %d keys not box_key, %d jumps inside chunks" !unsorted !bad_key !inner_jumps);
   check
     (Printf.sprintf
        "%s: decoded triangles = triangulation of the tier rows (or their fallback triangles, %d rows), per group (%d chunks \

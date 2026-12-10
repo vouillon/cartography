@@ -50,6 +50,7 @@ let new_fill_stats () =
 type tier_stats = {
   tier : Tiers.stats;
   chunks : int;
+  jump_cuts : int;  (** Chunks cut before a row that would grow their box too much ({!jump}). *)
   bytes : int;
   chunk_sizes : int array;
   features : int;
@@ -112,6 +113,50 @@ let feature_bytes f =
   let nt = Array.length f.triangles / 3 in
   (8 * f.points) + (if nt > 0 then (4 * (Array.length f.parts - 1)) + 1 + ((nt + 3) / 4) else 0) + 16
 
+let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1
+
+(* ---- Cuts at jumps ---- *)
+
+(* A chunk is a run of rows of the tier table, in the order of its key (a Hilbert curve
+   in Web Mercator, Tiers.Feature.hilbert), cut at about [target_bytes]. Where the data
+   is sparse along the curve, two consecutive rows can lie far apart, and a chunk holding
+   both gets a box spanning the gap, which every view over it fetches (a chunk of 990 x 861
+   km at Iceland's tier 2). So a chunk is also cut before a row across a gap: when its box, grown to
+   the row's nearest point and then by a square of [jump_px] pixels at the tier's detail
+   zoom, would be more than [jump_factor] times as large in area as without the row. The
+   box grown by a view has an area proportional to the number of views, placed uniformly,
+   that meet it: such a row would double the fetches of the chunk's bytes. The square is
+   of the order of a view at the tier's zooms (a view 800 pixels wide is 800 to 2263
+   pixels at the detail zoom in the last tier, from zoom 16 to 14.5); 1024 pixels gave
+   the same bytes per view with twice the chunks cut, and a box grown to the whole row
+   (not its nearest point) cut a chunk before every large row next to small ones. Measured in bench/m10-france.md,
+   "Chunk order in Mercator and cuts at jumps". *)
+let jump_px = 2048.
+let jump_factor = 2.
+
+(* Whether adding a row of box [r] to a chunk of box [b] (min_x, min_y, max_x, max_y) is a
+   jump, [margin] the side of the square in the boxes' units. Only the gap counts: the box
+   is grown to the row's nearest point, not to the whole row (a row as large as a cell
+   next to a chunk of small rows is no jump). *)
+let jump ~margin (x0, y0, x1, y1) (a0, b0, a1, b1) =
+  let area x0 y0 x1 y1 = (x1 -. x0 +. margin) *. (y1 -. y0 +. margin) in
+  area (Float.min x0 a1) (Float.min y0 b1) (Float.max x1 a0) (Float.max y1 b0) > jump_factor *. area x0 y0 x1 y1
+
+let jump_margin ~format_v3 ~index (tr : Tiers.tier) =
+  jump_px *. Tiers.pixel_m tr.detail_zoom /. if format_v3 then v3_quantum index else 1.
+
+let feature_box f =
+  let x0 = ref infinity and y0 = ref infinity and x1 = ref neg_infinity and y1 = ref neg_infinity in
+  Array.iteri
+    (fun i x ->
+      let y = f.ys.(i) in
+      if x < !x0 then x0 := x;
+      if x > !x1 then x1 := x;
+      if y < !y0 then y0 := y;
+      if y > !y1 then y1 := y)
+    f.xs;
+  (!x0, !y0, !x1, !y1)
+
 (* ---- Growable arrays ---- *)
 
 module Grow = struct
@@ -135,8 +180,6 @@ end
 (* ---- One chunk ---- *)
 
 let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
-
-let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1
 
 (* Coded features, and those left explicit by reason. *)
 type coded_stats = { mutable coded : int; explicit : int array (* by Tri_codec.failures *) }
@@ -672,6 +715,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let timer = new_tri_timer () in
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 and pending_points = ref 0 in
+          let pending_box = ref (0., 0., 0., 0.) and jump_cuts = ref 0 in
+          (* The side of the square of {!jump}, in the units of the rows' coordinates
+             (format v3: grid units). *)
+          let margin = jump_margin ~format_v3:options.format_v3 ~index tr in
           let sizes = ref [] and n_features = ref 0 and n_points = ref 0 and n_tri = ref 0 in
           let b_points = ref 0 and b_feat = ref 0 and b_coded = ref 0 in
           let coded_stats = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
@@ -779,10 +826,20 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     }
                   in
                   let fb = feature_bytes f in
-                  if
-                    !pending <> []
-                    && (!pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points)
-                  then emit ();
+                  let box = feature_box f in
+                  if !pending <> [] then begin
+                    if !pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points then
+                      emit ()
+                    else if jump ~margin !pending_box box then begin
+                      incr jump_cuts;
+                      emit ()
+                    end
+                  end;
+                  (pending_box :=
+                     if !pending = [] then box
+                     else
+                       let x0, y0, x1, y1 = !pending_box and a0, b0, a1, b1 = box in
+                       (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1));
                   pending := f :: !pending;
                   pending_bytes := !pending_bytes + fb;
                   pending_points := !pending_points + f.points
@@ -812,6 +869,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
             {
               tier = tstats;
               chunks = count;
+              jump_cuts = !jump_cuts;
               bytes = Array.fold_left ( + ) 0 sizes;
               chunk_sizes = sizes;
               features = !n_features;

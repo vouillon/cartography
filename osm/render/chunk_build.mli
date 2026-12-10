@@ -83,6 +83,9 @@ type fill_stats = {
 type tier_stats = {
   tier : Tiers.stats;
   chunks : int;
+  jump_cuts : int;
+      (** Chunks cut before a row that would have grown their box too much, short of the
+          target size (see {!build}). *)
   bytes : int;  (** Sum of the chunks' lengths. *)
   chunk_sizes : int array;  (** Sorted. *)
   features : int;
@@ -135,7 +138,25 @@ val build : ?options:options -> Db.t -> Build.tables -> manifest:string -> data:
     both go to the same directory) and its index file ({!write_manifest}), and the tier tables [render/tier<k>] (and with
     [join_lines], [render/lines] and [render/line_chains], and their [_undirected]
     versions; with [labels], the tables of
-    {!Labels}) to the database. *)
+    {!Labels}) to the database.
+
+    The chunks of a tier are runs of its table's rows, in the table's order (by key,
+    {!Tiers.Feature.hilbert}: a Hilbert curve in Web Mercator), cut when the run reaches
+    about [target_bytes] (an estimate of its bytes) or {!Map_format.Map_chunk.max_u16_points}
+    points, and also, short of these, before a row that would grow the run's box too much
+    (a jump of the curve over a region without data): when the run's box, grown to the
+    row's nearest point and then by a square of 2048 pixels at the tier's detail zoom,
+    would be more than twice as large in area as without it ({!jump}). These cuts depend
+    on the rows alone, in order: the chunks do not depend on the number of domains. *)
+
+val jump : margin:float -> float * float * float * float -> float * float * float * float -> bool
+(** [jump ~margin b r]: whether a chunk of box [b] (min x, min y, max x, max y) is cut
+    before a row of box [r] (see {!build}): the box grown to [r]'s nearest point and by
+    [margin] would be more than twice as large in area as [b] grown by [margin]. *)
+
+val jump_margin : format_v3:bool -> index:int -> Tiers.tier -> float
+(** The margin of {!jump} for tier [index], in the units of the rows' coordinates (format
+    2: Mercator metres; format 3: grid units of {!v3_quantum}). *)
 
 val v3_quantum : int -> float
 (** The quantum of a tier in format v3, Mercator metres: 10, 10, 1, then 0.1. *)

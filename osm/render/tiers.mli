@@ -1,6 +1,7 @@
 (** Zoom tiers (M6b, design note §8.1): the map stored several times, each copy holding
     what is drawn over a range of zooms, with geometry simplified to that range. Built by
-    engine queries into one feature table per tier, sorted by Hilbert key.
+    engine queries into one feature table per tier, sorted by a Hilbert key in Web
+    Mercator ({!Feature.hilbert}).
 
     {b Contents.} Tier [t], drawn at zooms [\[min_zoom, max_zoom)], holds the features
     of the classes visible somewhere in that range: a class is in the tier when its
@@ -66,8 +67,8 @@
     {!grid_cell_origin}), whose cut points are grid points too ({!Spatial_geom.Clip}
     rounds them to integers) shared by both cells, and the chunk builder triangulates the grid points
     themselves: what is triangulated, stored and drawn are the same points. The tier
-    table's [lons] and [lats] then hold the grid coordinates (its box and Hilbert key stay
-    in 1e-7 degree).
+    table's [lons] and [lats] then hold the grid coordinates (its box stays in 1e-7
+    degree, and its key is computed from that box as in format 2: {!Feature.hilbert}).
 
     {b Fill polygons on the grid} (since 2026-12-09): a simplified polygon (after the
     repair in 1e-7 degree above) is also checked on the grid points it will have, cleaned
@@ -141,7 +142,13 @@ module Feature : sig
   val min_lat : int E.t
   val max_lon : int E.t
   val max_lat : int E.t
+
   val hilbert : int E.t
+  (** The key the table is sorted by: {!Spatial.Hilbert.of_mercator} of the centre of
+      the row's box in Web Mercator (the midpoint of [x] and of [y] of its corners),
+      computed for every row here, not the source table's [hilbert] (in 1e-7 degree,
+      {!Spatial.Hilbert.of_lon_lat}): the curve's cells are squares on the screen at
+      every latitude. The chunk builder cuts the table in this order. *)
 
   val fallback : int list E.t
   (** Format v3: the triangles of a row with a polygon that snapping made invalid
@@ -370,6 +377,10 @@ val build : ?lines:Table.t -> ?grid:grid -> Db.t -> Build.tables -> index:int ->
     [osm_id], [piece] (a total order: the table does not depend on the engine's memory
     budget or domains), and returns it. [~lines]: as for {!sources}. [~grid]: the
     vertices snapped to the grid (format v3, see above). *)
+
+val box_key : int -> int -> int -> int -> int
+(** [box_key min_lon min_lat max_lon max_lat] (1e-7 degree): the key of a box,
+    {!Feature.hilbert}; the label chunks' order too ({!Labels.build}). *)
 
 val transform_full :
   ?grid:grid * snap_stats -> ?topo:topo_stats -> tier -> cls:int -> shape -> (shape * int array) list * bool

@@ -60,7 +60,11 @@ module Tier : sig
   val piece : int E.t
   val lons : int list E.t
   val lats : int list E.t
+
   val hilbert : int E.t
+  (** The key the table is sorted by, as the tier tables' ({!Tiers.box_key}: a Hilbert
+      curve in Web Mercator) of the box of the piece's points; not {!Label.hilbert}
+      (in 1e-7 degree, which orders [render/labels]). *)
 end
 
 type stats = {
@@ -76,7 +80,8 @@ val materialize : Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/label_ways], [render/label_chains] and [render/labels]; the last. *)
 
 val build : Db.t -> Table.t -> index:int -> Tiers.tier -> Table.t
-(** [render/labels<index>] from [render/labels], for a tier. *)
+(** [render/labels<index>] from [render/labels], for a tier, sorted by {!Tier.hilbert}
+    (then type, id, piece): the label chunks are runs of it, cut by size. *)
 
 val margin : float
 val in_tier : Tiers.tier -> min_zoom:float -> max_zoom:float -> bool

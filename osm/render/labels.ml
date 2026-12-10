@@ -962,28 +962,32 @@ let build db labels ~index (tr : Tiers.tier) =
     (Q.scan labels
     |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo)
     |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
-         [ Label.cls; Label.text; Label.lons; Label.lats; Label.hilbert ]
+         [ Label.cls; Label.text; Label.lons; Label.lats ]
          (fun b ->
            let cls_c = Batch.column b Label.cls in
            let text_c = Batch.column b Label.text in
            let lons_c = Batch.column b Label.lons in
            let lats_c = Batch.column b Label.lats in
-           let hilbert_c = Batch.column b Label.hilbert in
+           let lons_v = Slice.Int_list.of_slice lons_c and lats_v = Slice.Int_list.of_slice lats_c in
            fun row out ->
              let cls = Slice.get cls_c row in
+             (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
+                Hilbert curve in Web Mercator), of the box of the label's points. *)
              match Label_style.classes.(cls).style.placement with
              | Point ->
+                 let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
                  Rows.add out (fun o ->
                      Record.copy_from o Tier_label.lons lons_c row;
                      Record.copy_from o Tier_label.lats lats_c row;
-                     Record.set o Tier_label.hilbert (Slice.get hilbert_c row))
+                     Record.set o Tier_label.hilbert (Tiers.box_key x0 y0 x1 y1))
              | Line ->
                  List.iter
                    (fun (xs, ys) ->
+                     let x0, y0, x1, y1 = bounds xs ys in
                      Rows.add out (fun o ->
                          Record.set_int_array o Tier_label.lons xs;
                          Record.set_int_array o Tier_label.lats ys;
-                         Record.set o Tier_label.hilbert (hilbert_of xs ys)))
+                         Record.set o Tier_label.hilbert (Tiers.box_key x0 y0 x1 y1)))
                    (tier_pieces tr ~cls ~text:(Slice.get text_c row)
                       (Slice.get_int_array lons_c row) (Slice.get_int_array lats_c row)))
     |> Q.select

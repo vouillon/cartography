@@ -47,6 +47,23 @@ let lon_lat_test =
             lats)
         lons)
 
+(* Hilbert.of_mercator: the square world [-pi R, pi R]^2 onto [0, 2^31)^2, clamped. *)
+let mercator_test =
+  QCheck.Test.make ~name:"Hilbert.of_mercator: the corners, the centre, clamping beyond the square" ~count:1 QCheck.unit
+    (fun () ->
+      let h = Float.pi *. 6_378_137. and n = 1 lsl 31 in
+      let key x y = H.key_reference ~order:31 x y in
+      H.of_mercator (-.h) (-.h) = key 0 0
+      && H.of_mercator 0. 0. = key (n / 2) (n / 2)
+      && H.of_mercator (h *. (1. -. 1e-12)) (h *. (1. -. 1e-12)) = key (n - 1) (n - 1)
+      && H.of_mercator h h = key (n - 1) (n - 1)
+      && H.of_mercator (2. *. h) (-3. *. h) = key (n - 1) 0
+      && H.of_mercator (-.infinity) infinity = key 0 (n - 1)
+      (* One cell is 2 pi R / 2^31 = 1.866 cm: 1 cm east of the centre is still its cell,
+         2 cm is the next one. *)
+      && H.of_mercator 0.01 0. = key (n / 2) (n / 2)
+      && H.of_mercator 0.02 0. = key ((n / 2) + 1) (n / 2))
+
 let timing () =
   let n = 5_000_000 in
   let st = Random.State.make [| 42 |] in
@@ -66,4 +83,4 @@ let timing () =
 
 let () =
   timing ();
-  QCheck_base_runner.run_tests_main [ random_test; edge_test; lon_lat_test ]
+  QCheck_base_runner.run_tests_main [ random_test; edge_test; lon_lat_test; mercator_test ]
