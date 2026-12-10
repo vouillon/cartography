@@ -412,6 +412,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
         let read_s, read_q = summary (field (fun (t : Chunk_loader.timing) -> t.read_ms)) in
         let dec_s, dec_q = summary (field (fun (t : Chunk_loader.timing) -> t.decode_ms)) in
         let up_s, up_q = summary (field (fun (t : Chunk_loader.timing) -> t.upload_ms)) in
+        let check_s, _ = summary (field (fun (t : Chunk_loader.timing) -> t.check_ms)) in
         let calls_s, calls_q = summary (Array.to_list (Array.map float calls)) in
         let tris_s, _ = summary (Array.to_list (Array.map float tris)) in
         let ls = Option.map Chunk_loader.stats env.loader in
@@ -451,6 +452,16 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
                            d.refill_ms; d.total_ms;
                          ])
                      deliveries) );
+              ( "chunkLog",
+                arr
+                  (List.map
+                     (fun (c : Chunk_loader.timing) ->
+                       nums
+                         [
+                           c.at; float c.chunk; float c.nth; float c.length; float c.triangles; c.read_ms; c.decode_ms;
+                           c.upload_ms; c.check_ms;
+                         ])
+                     timings) );
               ("requestLog", requests);
               ("longFrames", match long_frames with Some stop -> Js.Unsafe.fun_call stop [||] | None -> arr []);
             ]
@@ -466,7 +477,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
               ("gpuMs", gpu_s); ("gpu", str gpu_state); ("drawCalls", calls_s); ("triangles", tris_s);
               ("incompleteFrames", num (float !incomplete)); ("pathMs", num (round3 path_ms)); ("settleMs", num (round3 settle_ms));
               ("warmupMs", num (round3 warm_ms)); ("chunks", num (float (List.length timings)));
-              ("chunkReadMs", read_s); ("chunkDecodeMs", dec_s); ("chunkUploadMs", up_s);
+              ("chunkReadMs", read_s); ("chunkDecodeMs", dec_s); ("chunkUploadMs", up_s); ("chunkCheckMs", check_s);
               ("fetchedBytes", num fetched_run); ("uploadsDuringRun", num (float uploads_run)); ("gpuBytesCached", num cached);
               ("valid", Js.Unsafe.inject (Js.bool valid)); ("visibilityBefore", str visibility_before);
               ("visibilityAfter", str (visibility ())); ("totalMs", num (round3 (now () -. started)));

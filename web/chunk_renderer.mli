@@ -44,6 +44,13 @@ val decoder_name : t -> string
 val last_decode_ms : t -> float
 (** The time the last {!upload} spent decoding coded triangles. *)
 
+val last_check_ms : t -> float
+(** The time the last upload spent in [getError] (0 when not checked). *)
+
+val set_check_uploads : t -> bool -> unit
+(** Whether each upload ends with [getError] (default [false]: it waits for the GPU
+    process; see {!Chunk_loader.create}). *)
+
 val overlays : t -> Overlay.t
 
 type chunk

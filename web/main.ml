@@ -522,7 +522,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                         (fun (c : Chunk_loader.timing) ->
                           Js.array
                             (Array.map Js.float
-                               [| float c.chunk; float c.length; float c.triangles; c.read_ms; c.decode_ms; c.upload_ms |]))
+                               [| float c.chunk; float c.length; float c.triangles; c.read_ms; c.decode_ms; c.upload_ms; c.check_ms |]))
                         (Chunk_loader.timings l)))))));
   set "gpuBench"
     (Js.Unsafe.fun_call
@@ -755,7 +755,10 @@ let start_map hud url buf ~fetch_ms ~routing =
   let budget = if budget > 0. then Some budget else None in
   (* rangemax=BYTES: the longest request (several chunks coalesced), default 1 MB. *)
   let max_length = Option.bind (param "rangemax") int_of_string_opt |> Option.map (max 1) in
-  let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ?max_length renderer m ~data_url ~on_change in
+  (* uploadcheck=1: getError after each chunk uploaded (default none: a wait for the GPU
+     process, 2 ms per chunk on a phone; errors are still found, without the chunk). *)
+  let check = param "uploadcheck" = Some "1" in
+  let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ~check ?max_length renderer m ~data_url ~on_change in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   if param "layering" = Some "0" then Chunk_renderer.set_layering renderer false;
   (* labels=0: none (M9). *)
@@ -818,7 +821,12 @@ and load_routing_from url =
             Routing.instantiate w
             |> Promise.then_ (fun exports ->
                 let t1 = now () in
-                Routing.open_any ?store:!Offline.store exports p ~url ~hybrid:(param "routemode" = Some "hybrid")
+                (* A pack refused (an older format...): its message, not an OCaml exception
+                   the page's handler can only show as "[object WebAssembly.Exception]". *)
+                (match Routing.open_any ?store:!Offline.store exports p ~url ~hybrid:(param "routemode" = Some "hybrid") with
+                | r -> r
+                | exception (Container.Format_error m | Failure m) ->
+                    Promise.reject (Promise.error_of_any (Js.Unsafe.inject (new%js Js.error_constr (Js.string (url ^ ": " ^ m))))))
                 |> Promise.map (fun r ->
                 Offline.register_routing ~url r;
                 let open_ms = now () -. t1 in

@@ -46,7 +46,9 @@ let chunk_keys (m : Map_manifest.t) p =
 let error_text e : string =
   Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
-let fail msg = Promise.reject (Promise.error_of_exn (Failure msg))
+(* A JS Error: its message survives String () (an OCaml exception shows as
+   "[object WebAssembly.Exception]"). *)
+let fail msg = Promise.reject (Promise.error_of_any (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
 
 (* Reads page [p] from [len] bytes at [pos] of [buf] into the manifest. *)
 let install t p (buf : Typed_array.arrayBuffer Js.t) ~pos =
@@ -80,6 +82,7 @@ let fetch_range t (r : int Chunk_policy.range) =
               r.items res.chunks
           with
           | () -> Promise.resolve ()
+          | exception Failure msg -> fail msg
           | exception Container.Format_error msg -> fail (Printf.sprintf "map page: %s" msg))
   | None ->
       let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in

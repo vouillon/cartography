@@ -5956,3 +5956,225 @@ anything about the patch.
 **Not verified.** A slower network (only USB); the budget in normal use with touch
 input (only the benchmark paths); the budget's effect on the other cold paths
 (`paris-pan`, `paris-city`, ... were not rerun).
+
+## Chunk cost under the budget, and the web test suites
+
+(December 10, the last test runs after midnight; HEAD c6b74d1 plus the patch below,
+uncommitted; same phone, maps, release
+build and harness as "The cold-zoom stall"; cold runs with `storeclear=1` and
+`benchdetail=1`. Raw outputs, logs and scripts: `osm-ng-scratch/v3/budget/`.)
+
+### Why a chunk cost more with the budget
+
+**Cause: one `getError` per chunk uploaded.** `Chunk_renderer` ended every upload with
+`Gl.check` (`gl.getError()`), a synchronous round trip to the GPU process that waits for
+every command sent before it. It was most of the time charged to a chunk, budget or not,
+and the budget made it worse: the queue's slices run in a task right after a frame, and
+the first chunk of each slice waits much longer in `getError` (measured below; that it
+waits for the GPU process to finish the frame is the likely reading, not measured). Not a
+measurement artefact: the main thread really is blocked that long.
+
+The evidence, in order:
+- The split of the earlier runs (`phone-4`, per chunk, means): read and decode are the
+  same with and without the budget (cold v3 `paris-zoom`: read 0.11–0.17 against
+  0.16–0.18 ms, decode 0.27–0.33 against 0.27–0.28); all the difference is in "upload"
+  (2.0–2.2 ms without, 3.6–4.7 with). The queue's own handling (`take`, `List.filter`,
+  `@`) is not it: per delivery task, chunk work equals the sum of its chunks' timings
+  within 0.05 ms.
+- By task: with the budget, the chunks read in the task that receives an answer cost
+  no more than without it (v3 `paris-zoom` 2.1 against 2.5 ms per chunk, v2 2.9 against
+  2.8), those read in the queue's slices after a frame 5.7 (v3) and 7.0 ms (v2); a fit of task time against chunks gives
+  an intercept of 10 to 12 ms per slice (none without the budget).
+- With `getError` timed apart (a new `check_ms` in `Chunk_loader.timing`, `chunkLog` in
+  `benchdetail`), v3 cold `paris-zoom`, two runs each (`diag-1`): `getError` is 2.0–2.2
+  of the 2.1–2.3 ms "upload" without the budget and 4.0–4.3 of 4.1–4.3 ms with it; the
+  first chunk of a slice waits 8.3–9.3 ms in it, the later ones of the same slice 1.6–1.7
+  ms. The texture and buffer calls themselves take 0.1 ms.
+- Without the per-chunk `getError` (below) the time does not move elsewhere: frame CPU
+  p95 and GPU time are unchanged or lower, and the last chunk is on screen 0.5 s sooner.
+- Working on the queue in the frame callback before drawing, rather than in a task
+  after it (tried, two runs): the first chunk still waits 8.3–8.7 ms in `getError`
+  (presumably the previous frame is not done in the GPU process), and the frame
+  callback grows (CPU p95 23.8 against 13.6 ms). Not kept.
+- Chunks processed twice or when no longer needed: none (no chunk id twice in a run's
+  `chunkLog`); the lower count with the budget is the dropped chunks described before.
+
+On the laptop (Intel Iris Xe through ANGLE: `chunks.sh` runs on the GPU when the browser
+has one, not SwiftShader), the figure of `chunks.sh`'s Luxembourg path ("ms each", the
+mean read + decode + upload per chunk) was 1.77 before the budget and 9.83 with it in
+the logs of the day. Run again in the evening with the path suite alone (`panexp-2`, one
+run each): with `getError` per chunk 0.85 and 0.92 ms at budget 16, 0.92 at budget 0;
+without it 0.29 to 0.36 ms at either budget. So on this machine too `getError` is about
+two thirds of the chunk cost, but the budget did not raise it in these runs, and the
+9.83 ms is not reproduced. The same code without `getError` gave 1.4 to 2.2 ms per chunk
+in six runs (two maps, with and without the store) a few hours earlier, with the release
+build `phone.sh` had left in `_build-v3` (the evening runs used the dev build that
+`offline.sh` rebuilds there): on the laptop these timings vary between runs hours apart
+and between builds, for reasons not investigated.
+
+**The change.** `getError` is no longer called on uploading: `Chunk_loader.create
+?check` (default `false`), URL parameter `uploadcheck=1` to bring it back (to tell which
+upload made a WebGL error). Upload errors are still found: the renderer checks every
+64 frames, and `__map.errors()` (which every test calls at the end of a page) checks too.
+
+**Before and after on the phone** (`matrix-1`: four variants per format, interleaved
+in rotating order within each path, three rounds, 48 runs, thermal status 0 throughout;
+medians over the rounds, chunk work as median (min–max); "upload" here without the
+`getError`, given apart as first chunk of a task / later ones):
+
+| path | format | budget | getError | frame p99 | max | dropped | incomplete frames | last chunk (s) | chunk work per run (ms) | longest chunk task | chunks uploaded | read | decode | upload | getError per chunk (first / later) |
+| :-- | :-- | --: | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| paris-zoom | v2 | 0 | per chunk | 50.5 | 68.1 | 27 | 37 | 6.09 | 633 (605–645) | 31.9 | 219 | 0.23 | 0.15 | 0.10 | 2.39 (3.91 / 1.79) |
+| paris-zoom | v2 | 16 | per chunk | 33.7 | 34.6 | 29 | 68 | 6.22 | 1011 (921–1028) | 22.6 | 196 | 0.26 | 0.16 | 0.13 | 4.60 (9.73 / 1.58) |
+| paris-zoom | v2 | 16 | none | 17.0 | 33.3 | 1 | 53 | 5.64 | 91 (88–104) | 6.3 | 202 | 0.23 | 0.13 | 0.09 | – |
+| paris-zoom | v2 | 0 | none | 17.0 | 18.0 | 0 | 53 | 5.66 | 85 (80–88) | 4.4 | 207 | 0.19 | 0.12 | 0.09 | – |
+| paris-zoom | v3 | 0 | per chunk | 84.0 | 118.4 | 31 | 22 | 6.08 | 591 (551–598) | 103.5 | 226 | 0.11 | 0.31 | 0.09 | 2.08 (2.61 / 1.89) |
+| paris-zoom | v3 | 16 | per chunk | 33.7 | 34.6 | 28 | 59 | 6.15 | 907 (761–983) | 23.9 | 193 | 0.17 | 0.30 | 0.10 | 4.06 (9.25 / 1.71) |
+| paris-zoom | v3 | 16 | none | 17.8 | 39.7 | 5 | 21 | 5.61 | 92 (88–92) | 12.6 | 224 | 0.12 | 0.19 | 0.09 | – |
+| paris-zoom | v3 | 0 | none | 17.8 | 33.7 | 4 | 24 | 5.62 | 88 (86–92) | 12.4 | 225 | 0.11 | 0.19 | 0.09 | – |
+| lux-zoom | v2 | 0 | per chunk | 33.7 | 67.2 | 15 | 27 | 5.78 | 387 (366–410) | 31.7 | 130 | 0.35 | 0.19 | 0.11 | 2.30 (3.10 / 1.80) |
+| lux-zoom | v2 | 16 | per chunk | 33.6 | 33.7 | 10 | 39 | 5.73 | 447 (442–460) | 20.3 | 114 | 0.33 | 0.22 | 0.11 | 3.21 (6.09 / 1.77) |
+| lux-zoom | v2 | 16 | none | 17.0 | 17.9 | 0 | 34 | 5.54 | 62 (57–66) | 5.9 | 123 | 0.21 | 0.16 | 0.11 | – |
+| lux-zoom | v2 | 0 | none | 17.0 | 33.2 | 1 | 31 | 5.52 | 63 (54–66) | 4.0 | 129 | 0.19 | 0.15 | 0.12 | – |
+| lux-zoom | v3 | 0 | per chunk | 33.7 | 117.7 | 17 | 18 | 5.76 | 345 (342–380) | 87.5 | 130 | 0.18 | 0.37 | 0.10 | 2.07 (2.45 / 1.92) |
+| lux-zoom | v3 | 16 | per chunk | 33.6 | 33.7 | 10 | 35 | 5.68 | 412 (410–436) | 18.9 | 118 | 0.20 | 0.34 | 0.10 | 2.82 (5.19 / 1.88) |
+| lux-zoom | v3 | 16 | none | 17.0 | 33.5 | 1 | 19 | 5.47 | 70 (64–73) | 15.3 | 128 | 0.14 | 0.25 | 0.13 | – |
+| lux-zoom | v3 | 0 | none | 17.0 | 26.8 | 1 | 18 | 5.46 | 70 (65–71) | 14.2 | 131 | 0.13 | 0.24 | 0.13 | – |
+
+(Budget 0 with the check is the behaviour before 15d04cf, 16 with the check is c6b74d1,
+16 without it is the default now. Bytes fetched, CPU p95 per frame and GPU p50 are the
+same in the four variants of a cell within 1.3 MB, 1.9 ms (lower without the check) and
+0.25 ms.)
+
+- **The cold-zoom stall was mostly `getError`.** Chunk work per run drops 5 to 11 times
+  (v3 `paris-zoom` 907 → 92 ms with the budget, 591 → 88 without), about 0.4 ms per chunk
+  in all. Frame p99 goes to 17.0–17.8 ms in every cell, dropped frames from 10–31 to 0–5;
+  the longest chunk task is 4 to 16 ms. The last chunk is on screen 0.2 to 0.6 s sooner.
+- **The budget no longer matters on this phone**: without the check, 16 ms and none give
+  the same frames (p99 17.0 or 17.8 in both; max 17.9 to 39.7 against 18.0 to 33.7, one
+  frame per run, within the spread of the rounds), the same incomplete frames and last
+  chunk: the chunk work of a frame rarely reaches 16 ms. Kept at 16 by default: it costs
+  nothing measurable here and bounds the work between two frames where chunks are dearer
+  or arrive in larger bursts (a slower phone, a faster network). Recommendation: keep it;
+  a smaller value is not useful (the budget sweep before showed the queue lagging behind
+  the walk below 16).
+- **Incomplete frames**: with the check removed they return to the level without budget
+  in v3 (21–24 against 22) and in `lux-zoom`; in v2 `paris-zoom` they are 53 in both
+  variants without the check, against 37 before the budget. Not explained: the walk
+  advances one step per frame drawn, so a run that drops frames spends more time per
+  step (v2: 27 frames dropped before the budget, 0 or 1 now), but v3 drops 31 then 4
+  or 5 frames with the same incomplete frames.
+- The stalls of up to 34 ms with the budget (p99 ≈ 34, max ≈ 50) do not come back: the
+  maxima without the check are 17.9 to 39.7 ms.
+
+**Not verified**: the warm runs (`phone-4` shows read and decode per chunk up 1.5 to 2
+times with the budget in the warm-up walks, 183 against 236 chunks: not looked at);
+other phones; a slower network.
+
+### `web/test/offline.sh`
+
+**Why it hung.** Two things together. The data at its default `OFFLINE_DATA`
+(`osm-ng-scratch/offline/data`, December 4) and `PACKS` (`m8r/packs3`, December 3) are
+older than the page accepts: map manifests of version 4 and cell packs of format 4.
+The page refuses the cell pack first, so check (a) failed at its first page, but quickly.
+The driver then hung, as read from the code (the run stopped in "b: control" with the
+first server still running): (a) returned without stopping its HTTP server, the next
+check started a second server that could not bind the port and exited, the start-up
+probe reached the first server, and `stopServer` then waited for the `exit` event of a
+process already gone, for ever. The page's message itself was unreadable
+("[object WebAssembly.Exception]": the format error was an OCaml exception thrown
+inside a promise).
+
+**Changes** (`web/test/offline.mjs`, `offline.sh`, one line of `web/main.ml`):
+- One server at a time (`startServer` stops the previous one; a server that exits at
+  start is an error), and no waiting for the exit of a process already gone.
+- Every wait bounded: each readiness poll 10 s, every DevTools call 300 s (a benchmark
+  run 1800 s; under SwiftShader a `paris-pan` run takes minutes), the whole run
+  `OFFLINE_TIMEOUT` (5400 s), after which the report so far is printed; browsers left
+  open are killed at exit. A page that reports a failure (`__map.failed`) or is not
+  ready fails its check with the page's errors; uncaught exceptions are reported with
+  their text and place; a DevTools call that fails carries the page's errors.
+- `OFFLINE_QUERY` adds URL parameters to every page (for `chunkbudget=0`).
+- The page: a refused routing pack rejects with its message (format version 4, older
+  than 5, rebuild with ...) instead of an OCaml exception.
+- On the old data the suite now ends in 21 s with three failures that name the refused
+  cell packs (one check ends with an exception because its page has no map).
+
+**New data** (`osm-ng-scratch/v3/budget/offline-data/`, script `offline-data.sh`):
+- `maps/luxembourg.*` and `maps/idf/paris.*`: links to `web/data` (format 2, manifest
+  version 6; Luxembourg `cmp`-equal to `review/o1v2/`, the build of 50862d2).
+- `regen/v{1,2}/`: Monaco from `review/dbs/monaco.db` (copied) with the current `osmq`,
+  `--chunk-kb 16` and `8`, manifests paged by 16 chunks (`osmq map-index --page-chunks
+  16`), cells of 64 and 32 kB with the current `cch` (the v1 cells are `cmp`-equal to
+  those of December 5).
+- `packs/`: Monaco and Luxembourg cells rebuilt with the current `cch`, `cmp`-equal to
+  `webfr/packs5/` (December 5, format 5); IdF cells and the `.routing` files linked
+  from there and `m8r/packs3`.
+The M10 work of December 5 had already rebuilt such data (`webfr/offline-data`,
+`webfr/packs5`) and run the suite on it; the script's defaults were never changed.
+
+**Results** (`REGIONS=luxembourg`, all checks; the `paris-pan` benchmark runs too since
+its map is there):
+
+| check | budget 16 (default) | `chunkbudget=0` |
+| :-- | :-- | :-- |
+| a, b, control | pass | pass |
+| c | fails: "mid-session errors" (below) | fails the same way |
+| d, f | pass (120 of 120 offline routes = native, hybrid and strict) | pass (the same) |
+| bench | runs to the end (lux-pan, paris-pan, 3 rounds each) | runs to the end |
+
+(The benchmark's frame times under SwiftShader vary by 2 to 5 times between rounds of
+one run, e.g. `paris-pan` frame p50 183 to 733 ms: no budget effect can be read from
+them. The store rounds made no range request in either run.)
+
+The failure of (c), a real one, not from the budget: in the mid-session switch (page on
+v1, server on v2, then panning) the page refuses index pages whose bytes are no longer
+those of its manifest, as it should, but `Map_pages` raises the refusal with
+`failwith` inside a promise, so the page reports "[object WebAssembly.Exception]" and the
+test, which allows refusals with "differ from the manifest", counts them as errors. The
+same with `chunkbudget=0`. With the data of December 5 (`webfr/offline-data`,
+`webfr/packs5`) the same code passes (c) (19 chunks refused, no error): the new regen
+data make the mid-session pan load index pages it had not loaded (inferred; it was not
+logged which pages). Verified: with `Map_pages.fail` rejecting with a JS `Error`
+and that `Failure` caught (patch `map_pages-readable-errors.patch` in the scratch
+directory, not applied: not part of today's change), check (c) passes. Once in three
+runs of (c) with `chunkbudget=0`, `__map.settled(120000)` gave no answer for 300 s after
+the switch; not reproduced in the next run, cause not found (`__map.settled` polls a
+check in a timer and would never answer if that check threw: a possible mechanism, not
+shown).
+
+### `web/test/chunks.sh`: the fast pan
+
+**Not an app regression; the test no longer exercised what it checks.** The fast pan
+ran on the path's page, with the offline store on (the default of the suites since M8,
+December 4). The path had already loaded most chunks the pan needs, so they came from
+the store, which no HTTP request covers (store reads cancelled are not counted as
+aborted). History of the check in the logs of the scratch directories: 16 to 19 requests
+and 9 to 14 aborted on December 3, before the store; with the store from December 4 to
+8, 3 requests and 1 aborted (a pass by one request); since the maps were rebuilt with
+the Mercator chunk order (50862d2), 1 request and 0 aborted. With the current code, one
+run each (`panexp-all`): current maps 1 request and 0 aborted, with `store=0` 21 and 13;
+the maps of 111d69e (`review/q1v2`) 2 and 1, with `store=0` 19 and 10. The loader's
+policy works; what changed is the data layout, which left the pan a single request
+when the store holds the rest. A pan over an area the path never visited (north of
+Luxembourg) is no fix: 15 requests and 0 aborted with the store, 2 without (larger
+rural chunks stay wanted, presumably).
+
+**Change.** The fast pan now runs on a page of its own with `store=0`, settled at its
+start view first, and fails as "not exercised" when it makes fewer than 2 requests. In
+8 runs (`panexp-2`): 20 requests and 11 or 12 aborted every time. The store's path
+aborts too: the same pan on a page with the store on but emptied (`storeclear=1`;
+three runs with a temporary copy of the driver) made 25 or 26 requests and aborted 6
+each time. `store=0` was kept for the test: `storeclear=1` would empty the store the
+later suites of the same browser use.
+
+**Result** of the whole suite (laptop GPU, budget 16 by default, `getError` off): "ok", no
+check failing; the path 64 requests, 14 aborted, 213 chunks uploaded at 0.32 ms each (max
+2.0); the fast pan 20 requests, 11 aborted; the four Luxembourg views with
+`chunkbudget=1` against `chunkbudget=0` equal pixel for pixel.
+
+`dune build` and `dune test` (build directory `_build-v3`): exit 0, with nothing to
+rebuild or rerun (no test was forced to rerun).
+
+**Not run**: `offline.sh` with `REGIONS` including `paris` (checks a and b on Paris);
+`smoke.sh`, `route.sh`; the phone with the format 2 and 3 warm paths after the change.

@@ -170,25 +170,35 @@ async function path(cdp, su) {
     `${st.requests} requests, ${st.aborted} aborted; ${st.uploads} chunks uploaded, ${(st.uploadMs / Math.max(1, st.uploads)).toFixed(2)} ms each (max ${st.uploadMaxMs.toFixed(1)})`);
   if (over) fail(`path: cache over its limit at ${over} steps`);
   if (blank) fail(`path: ${blank} blank frames`);
-  // Fast pan: moves with no wait; requests for chunks left behind must be aborted.
-  if (su.fast_pan) {
-    const f = su.fast_pan;
-    const a0 = st.aborted, r0 = st.requests;
-    for (let i = 0; i <= f.moves; i++) {
-      const t = i / f.moves;
-      await evaluate(cdp, s, `__map.setView(${f.from[0] + t * (f.to[0] - f.from[0])}, ${f.from[1] + t * (f.to[1] - f.from[1])}, ${f.zoom})`);
-      await sleep(10);
-    }
-    await evaluate(cdp, s, '__map.settled(120000)');
-    st = await evaluate(cdp, s, '__map.stats()');
-    const log = await evaluate(cdp, s, '__map.requestLog()');
-    note(`fast pan: ${f.moves} moves, ${st.requests - r0} requests, ${st.aborted - a0} aborted (${log.filter((r) => r[3] === 2).length} in the log); settled with tier ${st.tier} complete: ${st.complete}`);
-    if (st.aborted - a0 < 1) fail('fast pan: no request aborted');
-    if (!st.complete) fail('fast pan: not complete after settling');
-  }
   const errs = await errorsOf(cdp, page);
   if (errs.length) fail(`path: errors ${JSON.stringify(errs).slice(0, 400)}`);
   await page.detach();
+  // Fast pan: moves with no wait; requests for chunks left behind must be aborted. On a
+  // page of its own without the offline store (store=0): with it, the chunks the path
+  // loaded come from the store, which no HTTP request covers (on the December 10 data
+  // the pan then needs a single request, and nothing is left to abort).
+  if (su.fast_pan) {
+    const f = su.fast_pan;
+    const pan = await open(cdp, plan.slow_base, `map=${su.map}&routing=0&cache=${su.cache_mb}&store=0&view=${f.from[0]},${f.from[1]},${f.zoom}`);
+    const ps = pan.sessionId;
+    if (!(await evaluate(cdp, ps, '__map.settled(120000)'))) fail('fast pan: first view not settled');
+    st = await evaluate(cdp, ps, '__map.stats()');
+    const a0 = st.aborted, r0 = st.requests;
+    for (let i = 0; i <= f.moves; i++) {
+      const t = i / f.moves;
+      await evaluate(cdp, ps, `__map.setView(${f.from[0] + t * (f.to[0] - f.from[0])}, ${f.from[1] + t * (f.to[1] - f.from[1])}, ${f.zoom})`);
+      await sleep(10);
+    }
+    await evaluate(cdp, ps, '__map.settled(120000)');
+    st = await evaluate(cdp, ps, '__map.stats()');
+    note(`fast pan (store=0): ${f.moves} moves, ${st.requests - r0} requests, ${st.aborted - a0} aborted; settled with tier ${st.tier} complete: ${st.complete}`);
+    if (st.requests - r0 < 2) fail(`fast pan: ${st.requests - r0} requests: the pan does not exercise aborting`);
+    else if (st.aborted - a0 < 1) fail('fast pan: no request aborted');
+    if (!st.complete) fail('fast pan: not complete after settling');
+    const pe = await errorsOf(cdp, pan);
+    if (pe.length) fail(`fast pan: errors ${JSON.stringify(pe).slice(0, 400)}`);
+    await pan.detach();
+  }
 }
 
 async function views(cdp, su) {

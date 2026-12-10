@@ -17,7 +17,17 @@ type request = {
   started : float;  (** [now ()] when made. *)
 }
 
-type timing = { chunk : int; length : int; triangles : int; read_ms : float; decode_ms : float; upload_ms : float }
+type timing = {
+  chunk : int;
+  length : int;
+  triangles : int;
+  read_ms : float;
+  decode_ms : float;
+  upload_ms : float;
+  check_ms : float;
+  at : float;
+  nth : int;
+}
 
 type source = Network | Store | Queue
 
@@ -117,9 +127,10 @@ type t = {
 }
 
 let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1) ?(hysteresis = 0.3)
-    ?budget ?store ~pages renderer (m : Map_manifest.t) ~data_url ~on_change =
+    ?budget ?(check = false) ?store ~pages renderer (m : Map_manifest.t) ~data_url ~on_change =
   let n = Array.length m.chunks in
   Map_pages.on_load pages (fun _ -> on_change ());
+  Chunk_renderer.set_check_uploads renderer check;
   {
     m;
     renderer;
@@ -221,11 +232,11 @@ let finish t r status =
 (* Reads and uploads chunk [i], at byte [pos] of [buf] (of its source [src]): its first
    [prefix] bytes, all of it but the tail of a chunk of format 3 (its metadata, never
    fetched for drawing). *)
-let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
+let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
   let e = t.m.chunks.(i) in
   t.failures.(i) <- 0;
   let t0 = now () in
-  let read_ms = ref 0. and decode_ms = ref 0. and triangles = ref 0 in
+  let read_ms = ref 0. and decode_ms = ref 0. and check_ms = ref 0. and triangles = ref 0 in
   let len = e.prefix in
   let sub () = Container.sub_source src ~pos ~len in
   (* The geometry prefix as the manifest describes it: its length, points and features
@@ -286,6 +297,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
          with
          | g ->
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
+             check_ms := Chunk_renderer.last_check_ms t.renderer;
              t.states.(i) <- Loaded g;
              Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
          | exception Container.Format_error msg ->
@@ -301,7 +313,17 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos =
   t.decode_ms <- t.decode_ms +. !decode_ms;
   t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
   t.timings <-
-    { chunk = i; length = len; triangles = !triangles; read_ms = !read_ms; decode_ms = !decode_ms; upload_ms = dt -. !read_ms -. !decode_ms }
+    {
+      chunk = i;
+      length = len;
+      triangles = !triangles;
+      read_ms = !read_ms;
+      decode_ms = !decode_ms;
+      upload_ms = dt -. !read_ms -. !decode_ms;
+      check_ms = !check_ms;
+      at = t0;
+      nth;
+    }
     :: t.timings
 
 let meets (a : Map_chunk.box) (b : Map_chunk.box) =
@@ -338,7 +360,7 @@ let drain t =
             if t.states.(p.p_chunk) = Loading then
               if t.budget = None || t.wanted.(p.p_chunk) then begin
                 let t0 = now () in
-                receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos;
+                receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos ~nth:!n;
                 incr n;
                 if t.budget <> None then t.spent <- t.spent +. (now () -. t0)
               end

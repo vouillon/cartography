@@ -46,8 +46,11 @@ measure their cost), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
 next frames, those in the view first; default 16; 0: none, every chunk of an answer at once;
-`chunk_loader.mli`, "Budget"), `rangemax=BYTES` (the longest request of coalesced
-chunks, default 1048576), and `bench=PATH` with `benchmode=warm|cold`, `frames=N` and
+`chunk_loader.mli`, "Budget"), `uploadcheck=1` (`getError` after each chunk uploaded, to
+tell which upload made a WebGL error; off by default: each call waits for the GPU
+process, about 2 ms per chunk on a phone and 8 to 9 ms right after a frame, and errors
+are found anyway by the renderer's periodic check and `__map.errors()`),
+`rangemax=BYTES` (the longest request of coalesced chunks, default 1048576), and `bench=PATH` with `benchmode=warm|cold`, `frames=N` and
 `benchdetail=1` (the benchmark mode, below).
 
 Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to zoom
@@ -460,7 +463,9 @@ pixel ratio, GPU, decoder, build and profile, visibility) is shown at the bottom
 page and left in `window.__map.benchResult`. With `benchdetail=1` the result also holds
 the run's timeline (`web/bench.mli`): every frame (`frameLog`: rAF stamp, callback entry,
 CPU ms), every main-thread task that handled chunks (`deliveryLog`: start, chunks, bytes,
-source, receive/evict/refill/total ms), the HTTP requests of the run (`requestLog`) and
+source, receive/evict/refill/total ms), every chunk read (`chunkLog`: start, chunk,
+position in its task, bytes, triangles, read/decode/upload ms and the `getError` part of
+the upload), the HTTP requests of the run (`requestLog`) and
 the browser's long animation frames and long tasks over 50 ms (`longFrames`, from a
 `PerformanceObserver`, with the scripts of each); `bench/m10-france.md`, "The cold-zoom
 stall", reads them.
@@ -786,16 +791,21 @@ cap: evictions, the store under the cap, the first view and route unchanged afte
 (f) region download, then offline: views and pans inside the region complete, random
 routes equal the native full-graph routes (hybrid) and the online strict routes
 (strict); (bench) a cold benchmark path with chunks from the network and from the
-store. `OSM_NG_STORE=0` makes the other suites (`smoke.sh`, `chunks.sh`, `route.sh`) run
+store. Every wait is bounded: a page that fails or is not ready fails its check with the
+page's errors, a DevTools call without an answer fails after 300 s, and the run stops
+after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL
+parameters to every page (e.g. `chunkbudget=0`). `OSM_NG_STORE=0` makes the other suites (`smoke.sh`, `chunks.sh`, `route.sh`) run
 without the store (they run with it by default, on a fresh profile). Their browser
 profiles (which now hold the store and the service worker's cache) go to
 `OSM_NG_CHROME_DIR`, by default `_build-chrome/` at the root (ignored by git), never
 `/tmp` (`web/test/cdp.mjs`); `offline.sh` keeps its own under its `WORK`.
 
-The data of `offline.sh` (not in `web/data`):
+The data of `offline.sh` (not in `web/data`; the page refuses map manifests older than
+version 5 and cell packs older than format 5, and the test then fails at its first page
+with the page's message):
 - `OFFLINE_DATA/maps/{luxembourg,idf/paris}` (`osmq render-chunks DB --out DIR --name
-  NAME`; a map of format 4 is converted by `osmq map-index NAME.map --out DIR`, the
-  chunks file kept);
+  NAME`, or links to the same maps in `web/data`; a map of format 4 is converted by `osmq
+  map-index NAME.map --out DIR`, the chunks file kept);
 - `OFFLINE_DATA/regen/v{1,2}/regen.*`: Monaco rendered twice, `--chunk-kb 16` and `8`,
   each manifest cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that
   the store's handling of pages is exercised, and `cch cells monaco.routing OUT
@@ -936,7 +946,9 @@ renderer (tier 3, `layering=0`) against M6a at the three reference views, whole
 canvases (differences allowed on antialiased edges only), with sea and land checked at
 known places; Luxembourg on a server with 40 ms of latency: a 57-step path from the
 country to the street and back with a 16 MB cache (no blank frame, cache under its
-limit, no error) and a fast pan that must abort requests; four views on fresh pages
+limit, no error) and a fast pan that must abort requests (on a page of its own with
+`store=0`: with the offline store the chunks the path loaded are read from it, and on the
+December 10 data the pan needed a single request); four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
 the four views with `chunkbudget=1` (chunks spread over frames) against `chunkbudget=0`, pixel

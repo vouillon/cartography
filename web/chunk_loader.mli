@@ -70,7 +70,10 @@ type timing = {
   triangles : int;
   read_ms : float;  (** {!Map_format.Map_chunk.read} (views, checks). *)
   decode_ms : float;  (** Coded triangles to indices (0 for other fills). *)
-  upload_ms : float;  (** The rest: textures and buffers. *)
+  upload_ms : float;  (** The rest: textures and buffers (and [check_ms]). *)
+  check_ms : float;  (** Of which the [getError] after the upload ([check]; else 0). *)
+  at : float;  (** [performance.now ()] when its reading started. *)
+  nth : int;  (** Its position in the task that handled it (0: the first). *)
 }
 (** The main-thread time of one chunk's arrival. *)
 
@@ -132,6 +135,7 @@ val create :
   ?margin:float ->
   ?hysteresis:float ->
   ?budget:float ->
+  ?check:bool ->
   ?store:Store.t ->
   pages:Map_pages.t ->
   Chunk_renderer.t ->
@@ -142,7 +146,11 @@ val create :
 (** [limit] in bytes (default 96 MB), [max_in_flight] 6, [max_gap] 32 kB, [max_length] (of a
     request) 1 MB, [margin] 0.1
     (of the view's size, on each side), [hysteresis] 0.3 zoom levels. [on_change] is
-    called when chunks arrive (to redraw). [budget] (ms, default none): see Budget above. *)
+    called when chunks arrive (to redraw). [budget] (ms, default none): see Budget above.
+    [check] (default [false]): [getError] after each chunk uploaded, to tell which upload
+    made a WebGL error. Off, errors are found by the renderer's periodic check and by
+    {!Gl.errors}: [getError] is a round trip to the GPU process that waits for every
+    command sent before it, 2 ms per chunk on a Pixel 8a, 8 to 9 ms right after a frame. *)
 
 val update : t -> Camera.t -> unit
 (** Selects, cancels, requests and evicts for the camera's view. *)

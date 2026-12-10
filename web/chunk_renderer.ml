@@ -58,6 +58,8 @@ type t = {
   mutable layering : bool;
   mutable casing : bool;
   mutable last_decode_ms : float;
+  mutable check_uploads : bool;
+  mutable last_check_ms : float;
   mutable draws : int;
   flat_layers : Map_manifest.layer array;  (** Sorted by style z: layering off. *)
 }
@@ -97,11 +99,15 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
     layering = true;
     casing = true;
     last_decode_ms = 0.;
+    check_uploads = false;
+    last_check_ms = 0.;
     draws = 0;
     flat_layers;
   }
 
 let last_decode_ms t = t.last_decode_ms
+let last_check_ms t = t.last_check_ms
+let set_check_uploads t b = t.check_uploads <- b
 let decoder_name t = match t.decoder with Direct -> "ocaml" | Via_bytes -> "bytes" | Wasm _ -> "wasm"
 let overlays t = t.overlays
 let set_kinds t k = t.kinds <- k
@@ -125,7 +131,12 @@ let element_buffer t (a, wide) =
   if wide then (b, gl##._UNSIGNED_INT_, 4) else (b, gl##._UNSIGNED_SHORT_, 2)
 
 let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices groups =
-  Gl.check t.gl "uploading a chunk";
+  if t.check_uploads then begin
+    let t0 = now () in
+    Gl.check t.gl "uploading a chunk";
+    t.last_check_ms <- now () -. t0
+  end
+  else t.last_check_ms <- 0.;
   {
     index;
     tier;

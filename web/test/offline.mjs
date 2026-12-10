@@ -34,7 +34,12 @@
 //   bench  a cold benchmark path (plan.bench), chunks from the network (store=0) then
 //      from the store, alternating; the store rounds must make no range request.
 //
-// Prints a report; exit code 1 on failure, 2 when no browser starts.
+// Prints a report; exit code 1 on failure, 2 when no browser starts. Every wait is
+// bounded: a page that reports an error (__map.failed) or is not ready in time fails its
+// check with the page's errors; a DevTools call without an answer (a page stuck) throws
+// after plan.call_timeout_s (default 300 s; a benchmark run, plan.bench_timeout_s,
+// 1800 s); the whole run stops after plan.timeout_s
+// (default 5400 s) with the report so far. Browsers still open are killed on exit.
 
 import { spawn } from 'node:child_process';
 import { cchRoute } from './native.mjs';
@@ -51,6 +56,16 @@ const failures = [];
 const report = [];
 const fail = (m) => { failures.push(m); report.push(`  FAIL ${m}`); };
 const note = (m) => report.push(`  ${m}`);
+const progress = (m) => console.error(`offline: ${new Date().toISOString().slice(11, 19)} ${m}`);
+// A promise, or an error after ms (a DevTools call that never answers: a stuck page).
+const bounded = (p, ms, what) => {
+  let timer;
+  return Promise.race([p, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer in ${ms / 1000} s: ${what}`)), ms)))])
+    .finally(() => clearTimeout(timer));
+};
+const callTimeout = 1000 * (plan.call_timeout_s ?? 300);
+// A benchmark path under SwiftShader: frames of up to a second, hundreds of them.
+const benchTimeout = 1000 * (plan.bench_timeout_s ?? 1800);
 const kB = (b) => `${(b / 1e3).toFixed(0)} kB`;
 const MB = (b) => `${(b / 1048576).toFixed(2)} MB`;
 
@@ -58,8 +73,14 @@ const MB = (b) => `${(b / 1048576).toFixed(2)} MB`;
 
 let server = null;
 async function startServer() {
+  // One server at a time: a check that stopped early may have left its own running (a
+  // second one could not bind the port, and the probe below would reach the first).
+  await stopServer();
   server = spawn('python3', [plan.serve, plan.site, '--port', String(plan.port), '--log', plan.log], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  server.stderr.on('data', (d) => (stderr += d));
   for (let i = 0; i < 100; i++) {
+    if (server.exitCode !== null) throw new Error(`server exited (${server.exitCode}): ${stderr.slice(-400)}`);
     try { await fetch(`http://127.0.0.1:${plan.port}/index.html`, { method: 'HEAD' }); return; } catch {}
     await sleep(50);
   }
@@ -67,8 +88,12 @@ async function startServer() {
 }
 async function stopServer() {
   if (!server) return;
-  server.kill('SIGKILL');
-  await new Promise((r) => server.once('exit', r));
+  // Waiting for 'exit' of a process already gone would wait forever.
+  if (server.exitCode === null && server.signalCode === null) {
+    const exited = new Promise((r) => server.once('exit', r));
+    server.kill('SIGKILL');
+    await bounded(exited, 10000, 'server exit');
+  }
   server = null;
   // Gone for good: a connection must be refused now.
   for (let i = 0; i < 50; i++) {
@@ -92,6 +117,7 @@ const rangeRequests = (rs, ext) => rs.filter((r) => r.range && r.path.split('?')
 const glFlags = (gl) =>
   gl === 'swiftshader' ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--enable-gpu', '--ignore-gpu-blocklist', `--use-angle=${gl === 'gpu' ? 'gl-egl' : gl}`];
 
+const browsers = new Set();
 async function launch(profile) {
   const bin = candidates(plan)[0];
   if (!bin) return null;
@@ -105,7 +131,9 @@ async function launch(profile) {
     if (m) {
       const cdp = new Cdp(m[1]);
       await cdp.open();
-      return { proc, cdp, profile };
+      const b = { proc, cdp, profile };
+      browsers.add(b);
+      return b;
     }
     if (proc.exitCode !== null) break;
     await sleep(100);
@@ -115,9 +143,10 @@ async function launch(profile) {
 }
 async function close(b) {
   // A clean exit, so that the profile (OPFS, service worker) is written out.
-  try { await b.cdp.send('Browser.close'); } catch {}
+  try { await bounded(b.cdp.send('Browser.close'), 10000, 'Browser.close'); } catch {}
   for (let i = 0; i < 50 && b.proc.exitCode === null; i++) await sleep(100);
   if (b.proc.exitCode === null) b.proc.kill('SIGKILL');
+  browsers.delete(b);
   await sleep(200);
 }
 
@@ -127,31 +156,49 @@ const offlineNoise = (e) => /ERR_CONNECTION_REFUSED|Failed to fetch|NetworkError
 
 async function open(b, query, { width = 800, height = 600, timeout = 120000 } = {}) {
   const cdp = b.cdp;
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const { targetId } = await bounded(cdp.send('Target.createTarget', { url: 'about:blank' }), callTimeout, 'Target.createTarget');
+  const { sessionId } = await bounded(cdp.send('Target.attachToTarget', { targetId, flatten: true }), callTimeout, 'Target.attachToTarget');
   const errors = [];
   const listener = (msg) => {
     if (msg.sessionId !== sessionId) return;
     if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'assert'))
       errors.push(msg.params.args.map((a) => a.value ?? a.description).join(' '));
-    if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+    if (msg.method === 'Runtime.exceptionThrown') {
+      // "Uncaught (in promise)" and where, besides the value (an OCaml exception shows
+      // only as [object WebAssembly.Exception]).
+      const d = msg.params.exceptionDetails;
+      const at = d.url ? ` at ${d.url.split('/').pop()}:${d.lineNumber}` : '';
+      const top = d.stackTrace?.callFrames?.[0];
+      errors.push(`${d.text}: ${d.exception?.description || ''}${at}${top ? ` (${top.functionName || '?'} ${top.url.split('/').pop()}:${top.lineNumber})` : ''}`);
+    }
     if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') errors.push(`${msg.params.entry.text} ${msg.params.entry.url || ''}`);
   };
   cdp.listeners.push(listener);
-  for (const d of ['Runtime', 'Log', 'Page']) await cdp.send(`${d}.enable`, {}, sessionId);
-  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+  for (const d of ['Runtime', 'Log', 'Page']) await bounded(cdp.send(`${d}.enable`, {}, sessionId), callTimeout, `${d}.enable`);
+  await bounded(cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }, sessionId), callTimeout, 'setDeviceMetricsOverride');
   const t0 = Date.now();
-  await cdp.send('Page.navigate', { url: `${plan.base}?${query}` }, sessionId);
+  // plan.query (OFFLINE_QUERY): parameters added to every page, e.g. chunkbudget=0.
+  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?${query}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
   let state = null;
   while (Date.now() - t0 < timeout) {
-    state = await evaluate(cdp, sessionId, 'window.__map ? (window.__map.ready ? "ready" : (window.__map.failed || null)) : null').catch(() => null);
+    // Each poll bounded too: a page whose main thread is stuck never answers.
+    state = await bounded(evaluate(cdp, sessionId, 'window.__map ? (window.__map.ready ? "ready" : (window.__map.failed || null)) : null'), 10000, 'ready?')
+      .catch(() => null);
     if (state) break;
     await sleep(50);
   }
+  if (!state) state = `not ready after ${(timeout / 1000).toFixed(0)} s` + (errors.length ? `; page errors: ${JSON.stringify(errors).slice(0, 600)}` : '; no page error');
+  else if (state !== 'ready') state = `failed: ${state}` + (errors.length ? `; page errors: ${JSON.stringify(errors).slice(0, 600)}` : '');
   const p = {
     s: sessionId, state, errors, readyMs: Date.now() - t0, t0,
-    ev: (e) => evaluate(cdp, sessionId, e),
-    detach: async () => { cdp.listeners = cdp.listeners.filter((l) => l !== listener); await cdp.send('Target.closeTarget', { targetId }); },
+    ev: (e, ms = callTimeout) =>
+      bounded(evaluate(cdp, sessionId, e), ms, e.slice(0, 80)).catch((x) => {
+        throw new Error(`${x.message}${errors.length ? `; page errors: ${JSON.stringify(errors).slice(0, 800)}` : ''}`);
+      }),
+    detach: async () => {
+      cdp.listeners = cdp.listeners.filter((l) => l !== listener);
+      await bounded(cdp.send('Target.closeTarget', { targetId }), 30000, 'Target.closeTarget').catch(() => {});
+    },
   };
   return p;
 }
@@ -686,7 +733,7 @@ async function benchStore() {
     const run = async (extra, what, fromStore) => {
       const mark = logLines().length;
       const p = await load(b, `map=${r.map}&routing=0${extra}`, {});
-      const res = await p.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`);
+      const res = await p.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`, benchTimeout);
       const st = await p.ev('__map.stats()');
       const ranges = rangeRequests(requestsSince(mark), '.chunks').length + rangeRequests(requestsSince(mark), '.mapidx').length;
       // The warm rounds must read everything from the store, or they compare nothing.
@@ -700,7 +747,7 @@ async function benchStore() {
     };
     // Fill the store, then measure: network, store, network, store...
     const warm = await load(b, `map=${r.map}&routing=0`, {});
-    await warm.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`);
+    await warm.ev(`__map.bench({ name: '${r.path}', mode: 'cold' })`, benchTimeout);
     await warm.ev('__map.storeIdle()');
     await warm.detach();
     for (let i = 0; i < r.rounds; i++) {
@@ -716,18 +763,27 @@ async function benchStore() {
 // ---- Main ----
 
 if (!candidates(plan).length) { console.log('SKIP: no browser'); process.exit(2); }
+const finish = (code) => {
+  if (server) server.kill('SIGKILL');
+  for (const b of browsers) if (b.proc.exitCode === null) b.proc.kill('SIGKILL');
+  console.log(report.join('\n'));
+  console.log(failures.length ? `FAILED: ${failures.length} problems` : 'ok');
+  process.exit(code ?? (failures.length ? 1 : 0));
+};
+const deadline = plan.timeout_s ?? 5400;
+setTimeout(() => { fail(`the run did not end in ${deadline} s: stopped (the report so far above)`); finish(1); }, deadline * 1000).unref();
 try {
-  for (const r of plan.regions) if (plan.checks.includes('a')) if ((await warmAndOffline(r)) === 'nobrowser') { console.log('SKIP: no browser'); process.exit(2); }
-  if (plan.checks.includes('b') && plan.regions.length) await swControl(plan.regions[0]);
-  if (plan.checks.includes('c') && plan.regen) await regenerated();
-  if (plan.checks.includes('d') && plan.cap) await smallCap();
-  if (plan.checks.includes('f') && plan.region) await region();
-  if (plan.checks.includes('bench') && plan.bench) await benchStore();
+  for (const r of plan.regions)
+    if (plan.checks.includes('a')) {
+      progress(`a, b: ${r.name}`);
+      if ((await warmAndOffline(r)) === 'nobrowser') { console.log('SKIP: no browser'); finish(2); }
+    }
+  if (plan.checks.includes('b') && plan.regions.length) { progress('b: control'); await swControl(plan.regions[0]); }
+  if (plan.checks.includes('c') && plan.regen) { progress('c'); await regenerated(); }
+  if (plan.checks.includes('d') && plan.cap) { progress('d'); await smallCap(); }
+  if (plan.checks.includes('f') && plan.region) { progress('f'); await region(); }
+  if (plan.checks.includes('bench') && plan.bench) { progress('bench'); await benchStore(); }
 } catch (e) {
   fail(`exception: ${e.stack || e}`);
-} finally {
-  if (server) server.kill('SIGKILL');
 }
-console.log(report.join('\n'));
-console.log(failures.length ? `FAILED: ${failures.length} problems` : 'ok');
-process.exit(failures.length ? 1 : 0);
+finish();

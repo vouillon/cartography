@@ -19,7 +19,9 @@
 #
 #   web/test/offline.sh                 (CHECKS="a b c d f bench" by default;
 #                                        REGIONS="luxembourg paris" for a and b;
-#                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR)
+#                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
+#                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
+#                                        OFFLINE_QUERY=K=V&...: added to every page's URL)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
@@ -53,7 +55,8 @@ work, port, root, data, packs, gl, checks, regions = sys.argv[1:9]
 site = f'{work}/site'
 plan = {'base': f'http://127.0.0.1:{port}/', 'port': int(port), 'site': site, 'serve': f'{root}/web/serve.py',
         'log': f'{work}/http.log', 'work': work, 'gl': gl, 'relay': f'{work}/relay',
-        'checks': checks.split(), 'regions': []}
+        'checks': checks.split(), 'regions': [], 'timeout_s': int(os.environ.get('OFFLINE_TIMEOUT', '5400')),
+        'query': os.environ.get('OFFLINE_QUERY', '')}
 lux_native = f'{packs}/luxembourg.routing'
 if 'luxembourg' in regions.split() and os.path.exists(f'{site}/data/luxembourg.rcells'):
     plan['regions'].append({'name': 'luxembourg', 'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
@@ -85,4 +88,6 @@ mkdir -p "$WORK/relay"
 web/test/native_relay.sh "$WORK/relay" "${CARGO_TARGET_DIR:-$ROOT/routing-rs/target}/release/cch" &
 RELAY=$!
 trap 'kill $RELAY 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
-node web/test/offline.mjs "$WORK/plan.json"
+# offline.mjs bounds its own waits and stops after OFFLINE_TIMEOUT s (default 5400);
+# this timeout is only the last resort (it would leave browsers behind).
+timeout $((${OFFLINE_TIMEOUT:-5400} + 300)) node web/test/offline.mjs "$WORK/plan.json"

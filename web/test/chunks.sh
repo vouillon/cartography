@@ -5,7 +5,8 @@
 # - Luxembourg, served with 40 ms of latency: a scripted path from the country to the
 #   street and back with a small cache (16 MB): never a blank frame once the first tier
 #   is drawn, the cache under its limit, no error; then a fast pan that must abort
-#   requests;
+#   requests (on a page of its own without the offline store, which would serve the
+#   chunks the path loaded);
 # - Luxembourg: four views on fresh pages: bytes and requests, time to the settled
 #   frame, GPU time per frame (timer queries), CPU time (also at 1600x1200 unless
 #   QUICK=1);

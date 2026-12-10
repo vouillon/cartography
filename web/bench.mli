@@ -69,7 +69,9 @@ val run : env -> ?mode:mode -> ?frames:int -> ?cache_mb:float -> ?detail:bool ->
     result, times in ms of [performance.now ()]: [runStart] (the first frame);
     [frameLog], per frame [[rAF stamp, callback entry, CPU ms]]; [deliveryLog], per answer
     handled ({!Chunk_loader.deliveries}) [[start, chunks, bytes, source (0 HTTP, 1
-    store, 2 queue), receive ms, evict ms, refill ms, total ms]]; [requestLog], the HTTP requests made
+    store, 2 queue), receive ms, evict ms, refill ms, total ms]]; [chunkLog], per chunk
+    read ({!Chunk_loader.timings}) [[start, chunk, position in its task, bytes,
+    triangles, read ms, decode ms, upload ms, of which getError ms]]; [requestLog], the HTTP requests made
     during the run ({!Chunk_loader.log}); [longFrames], the browser's long animation
     frames and long tasks (over 50 ms; [{ loaf, longtask, unsupported }]). *)
 
