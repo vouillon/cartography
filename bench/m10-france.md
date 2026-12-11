@@ -6869,3 +6869,24 @@ seconds at about 5 s per G of Île-de-France: France's tier 3 in v3 took 1,582 s
   caller.
 - The profile of the final binary was not taken (the patch before its last step was).
 - `--no-check-fills` was compared on Île-de-France v3 only.
+
+### France rebuilt with the patch
+
+(December 11, HEAD 4e75bec, after disk space was freed. One build, same command and
+settings as "France in format 3": shadow database, `--format-v3 --memory 2G --domains 4`,
+`capped 6G`; log `osm-ng-scratch/v3/france/logs/build-france-v3-opt.*`.)
+
+The map is byte-identical to the one built before the patch (`cmp` of `.map`, `.chunks`
+and `.mapidx` against `maps/france-v3/`).
+
+| | v2, Dec 11 | v3 before | v3 with the patch |
+| :-- | --: | --: | --: |
+| CPU (user + sys, s) | 1,827 | 2,666 | 1,822 |
+| Wall (s) | 787 | 859 | 592 |
+| Sampled anon peak (GB) | 3.64 | 3.86 | 3.40 |
+
+The gain (-32% CPU) is twice what the Île-de-France instruction ratios gave (-14%).
+These are single builds at different times, and the machine's other load was not the
+same: format 2 was not rebuilt alongside, so the equality with format 2's CPU time is
+indicative only.
+
