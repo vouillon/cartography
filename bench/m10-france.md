@@ -6178,3 +6178,419 @@ rebuild or rerun (no test was forced to rerun).
 
 **Not run**: `offline.sh` with `REGIONS` including `paris` (checks a and b on Paris);
 `smoke.sh`, `route.sh`; the phone with the format 2 and 3 warm paths after the change.
+
+## France in format 3
+
+(December 11, HEAD b035231, no source change. First build of France in map format 3, and
+a like-for-like rebuild in format 2 with the same code, both from the same database
+(the France database of §12.15). Every process capped (`osm-ng-scratch/v3/kept/capped`;
+osmq 6 GB, probes 2 to 3 GB, decoder 4 and 6 GB, browser 2 GB with Chrome in a 4 GB scope
+of its own), one heavy job at a time. Scratch, map, logs, probes and screenshots:
+`osm-ng-scratch/v3/france/`.)
+
+**In short.**
+- **Sizes**: the data file is 2.97 GB against 9.73 GB in v2 (30.5%); geometry 2.48 GB
+  against 9.23 GB (26.8%), 0.7% over the estimate from converting the v2 map exactly.
+  Chunks 87,146 against 86,772, median geometry chunk 33 kB against 125 kB at tier 3.
+- **Time**: wall 858 s against 787 s (+9%), CPU 2,666 s against 1,827 s (+46%), above
+  the +25 to 35% extrapolated from Île-de-France. Tier 3 holds most of the excess.
+- **Memory**: peak anon of the tier and chunk stage 4.02 GB against 3.84 GB; scratch on
+  disk lower in v3 (10.6 GB written at peak against 17.5 GB).
+- **Correctness**: nothing stuck, undecided, unmatched, inconsistent or "too big to keep
+  whole" at any tier. The Rust decoder agrees with OCaml bit for bit on all 72,338
+  geometry chunks. In the browser, 16 views plus 7 on the largest errors: no page or GL
+  error, and no stray triangle, missing fill or seam seen. Where v3 shows less water or
+  grass than the old v2 map (Bouin), the extra is in the old map.
+- **Counters non-zero on France, zero on Île-de-France**: each one probed below.
+  - Fills drawn over twice their area: 2 at tier 1, both tiny pieces of shattered
+    polygons, up to 3,300 m² (about half a pixel at z11).
+  - Fills flagged on their whole rings and then shattered: 2, one of them with an error of
+    about 100 m².
+  - The largest errors are on polygons invalid in OSM: up to 1.29 km² at tier 2
+    (about 12,000 pixels at z13.9). They are over-coverage hidden under the same fill or
+    under what is drawn on top. The largest case of each counter, looked at in the
+    browser, shows no defect (below).
+- **No bug fixed.** One regression against v2 is open, on polygons invalid in OSM (farmland
+  relation 964700, below). It is not visible at z12.5.
+
+Areas in this section are in Mercator m² (the grid's units). Ground area is cos² of the
+latitude times that, about 0.47 at 47° N.
+
+### Method
+
+**Does `render-chunks --work` write into the source database?** Yes, transiently. With
+`--work` the tier tables go to the work database (`Db.create w` in
+`tools/render_chunks_cmd.ml`). But a query that scans a table spills to the `.tmp/`
+directory of the first scanned table's database (`Db.open_table`,
+`~scratch:(Filename.concat db.path ".tmp")`). For queries over the source tables, that is
+`<source>/.tmp/query.PID.N`, created on demand and removed after. `Dict_file` maps
+read-only. So the builds read a shadow database, `shadow/france.db`:
+- copied: the marker `osm-ng.db` and `_strings` (253 MB);
+- symbolic links to the original: `base`, `geometry` and `routing`.
+
+Its `.tmp` received the spills. `find` on the original `france.db` for anything newer
+than a stamp taken at the start was empty after both builds.
+
+**Builds** (`scripts/build.sh v3`, then `v2`). Each started once `free -g` showed at least
+9 GB available, with at least 15 GB free on disk. `scripts/measure` runs inside the
+cgroup under `timeout 7200` and `/usr/bin/time -v`. It samples memory.current, anon,
+file, CPU and disk every 2 s, and kills the job if free disk falls under 9 GB.
+
+```
+TMPDIR=$F/tmp capped 6G measure build-france-v3 \
+  osmq render-chunks $F/shadow/france.db --out $F/maps/france-v3 --name france \
+  --work $F/work/france-v3.db --format-v3 --memory 2G --domains 4
+```
+
+- `osmq` is `_build-v3/default/tools/osmq.exe` at HEAD (dev profile), copied to `bin/`.
+- v2 is the same command without `--format-v3`, into `maps/france-v2` and
+  `work/france-v2.db`. Both were deleted after measuring; its `france.map` and
+  `france.mapidx` are kept in `keep-v2/`.
+- No suspend during either build (journal). The laptop was suspended overnight later,
+  during a probe.
+
+### Time and memory
+
+| | v2 | v3 | v3 / v2 |
+| :-- | --: | --: | --: |
+| wall s | 786.8 | 858.5 | 1.09 |
+| CPU s (osmq's total) | 1,827.1 | 2,665.9 | 1.46 |
+| user + sys s (`time`) | 1,747.6 + 79.6 | 2,599.1 + 67.0 | |
+| CPU share | 232% | 310% | |
+| lines joined, CPU s | 165.3 | 150.2 | |
+| labels, CPU s | 128.1 | 131.5 | |
+| peak anon, tiers and chunks GB (log) | 3.84 | 4.02 | |
+| peak anon, lines GB (log) | 2.65 | 2.57 | |
+| cgroup anon, sampled peak GB | 3.64 | 3.86 | |
+| maximum RSS GB (includes mapped files) | 6.27 | 6.55 | |
+| cgroup memory.peak GB (page cache, at the cap) | 6.44 | 6.44 | |
+| engine scratch peak GB | 4.59 | 4.16 | |
+| disk written at peak GB; least free GB | 17.47; 17.3 | 10.63; 23.3 | |
+| work database GiB | 7.6 | 7.0 | |
+
+The v2 build of December 7 (§12.15, older code): 624.6 s wall, 1,811.6 s CPU, peak anon
+3.86 GB.
+
+Per tier (tier s / chunk s, summed over the 4 domains):
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- | :-- |
+| v2 | 16.77 / 0.20 | 93.77 / 35.29 | 298.49 / 167.36 | 256.76 / 642.86 |
+| v3 | 11.28 / 0.19 | 166.38 / 31.55 | 407.85 / 166.29 | 739.46 / 842.50 |
+| v3 − v2, tier + chunk | −5.5 | +68.9 | +108.3 | +682.3 (+482.7 / +199.6) |
+
+- **Against the extrapolation** from Île-de-France: +32 to 45 s at tier 1 on one domain
+  (about 1.3 times more at four), +69 to 109 s at tier 2, and +253 to 335 s at tier 3.
+  - Tiers 1 and 2 are inside or near that range.
+  - Tier 3 is twice the extrapolation: 1.08 µs per input vertex against 0.40 to 0.53. v2's
+    tier 3 passes rows through without a copy, while v3 transforms every row. That this
+    explains the excess is inferred, not measured.
+- **Memory**: 4.02 GB peak anon in the log against the 3.86 GB extrapolated, +0.18 GB
+  over today's v2 (3.84 GB) measured the same way.
+
+v3 timers (s, summed over domains):
+
+| | tier 1 | tier 2 | tier 3 |
+| :-- | --: | --: | --: |
+| 1e-7 topology check / repair (both formats; v2 in brackets) | 6.36 / 22.08 [10.41 / 34.12] | 32.55 / 7.00 [57.01 / 14.52] | – |
+| grid check / repair | 14.51 / 62.59 | 54.00 / 10.25 | – |
+| self-intersection tests | 9.04 | 25.21 | 104.73 |
+| fallback / checking pieces | 2.12 / 1.41 | 1.19 / 16.59 | 1.14 / 39.27 |
+| oracle (fills) | 1.91 | 7.91 | 60.47 |
+
+### Content and sizes
+
+| | v2 | v3 |
+| :-- | --: | --: |
+| `france.chunks` bytes | 9,726,185,639 | 2,968,928,359 |
+| chunks (labels 14,808 in both) | 86,772 | 87,146 |
+| `france.map` / `france.mapidx` bytes | – | 57,760 / 9,356,576 |
+| geometry, 10⁶ B (`map-sizes`): tier 0 / 1 / 2 / 3 | 2.42 / 259.07 / 1,521.68 / 7,450.08 | 0.70 / 62.88 / 414.33 / 1,997.80 |
+| geometry total, 10⁶ B | 9,233.25 | 2,475.72 (26.8%) |
+
+- **Per tier, v3 over v2**: 29.1 / 24.3 / 27.2 / 26.8%. The geometry prefix is 2,237.13 MB,
+  24.2% of v2's geometry. The points deltas (Rice-coded) are 68.9% of v3's geometry.
+- **Against the estimate**: `map-sizes` converting this v2 map exactly to v3 gives
+  2,458.29 MB, so the build is 0.71% over. Labels are identical (490.46 MB).
+- **Chunks per tier** (geometry): v2 20 / 2,003 / 11,679 / 58,262 (71,964); v3 20 / 2,009 /
+  11,743 / 58,566 (72,338). Cuts at jumps: v2 0 / 8 / 29 / 117; v3 0 / 8 / 34 / 108.
+- **Rows**: v2 44,033 / 1,522,590 / 12,902,286 / 71,343,528; v3 44,165 / 1,529,340 /
+  13,060,001 / 72,166,384.
+  - v3 triangles: 55,944 / 23,143,680 / 78,959,667 / 359,124,405.
+  - Tier 3 keeps 67,485,557 of 67,485,567 features in v3 (10 dropped, below); v2 keeps all.
+
+Geometry chunk size, min / median / max kB:
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- | :-- |
+| v2 | 36.4 / 121.8 / 128.9 | 0.8 / 127.0 / 130.7 | 0.9 / 127.8 / 135.7 | 0.8 / 125.0 / 143.9 |
+| v3 | 11.3 / 35.5 / 36.9 | 0.1 / 30.6 / 35.8 | 0.1 / 34.6 / 41.8 | 0.1 / 33.0 / 46.7 |
+
+Explicit Tri_codec triangles:
+- v2: 0 / 0 / 4 / 8, all "interior vertex".
+- v3: 0 / 0 / 5 / 8. At tier 2, 1 is "shared directed edge" (new against Île-de-France;
+  not identified) and 4 are "interior vertex".
+
+### v3 counters
+
+| | tier 0 | tier 1 | tier 2 | tier 3 |
+| :-- | :-- | :-- | :-- | :-- |
+| invalid after Douglas-Peucker; repaired; source invalid; not repaired | 67; 67; 0; 0 | 41,480; 41,472; 8; 0 | 12,867; 12,835; 32; 0 | – |
+| invalid on the grid; repaired | 6; 1 | 18,132; 10,863 | 4,566; 3,400 | – |
+| … source invalid on the grid; repaired all the same | 5; 4 | 7,269; 3,432 | 1,166; 216 | – |
+| not repaired; inconsistent; undecided | 0; 0; 0 | 0; 0; 0 | 0; 0; 0 | – |
+| rings / holes dropped by snapping | 0 / 0 | 5 / 66 | 0 / 9 | **9** / 28 |
+| rings self-intersecting after snapping (already before) | 1 (0) | 7,116 (13) | 1,271 (5) | 1,927 (7) |
+| polygons whose rings meet after snapping (already before) | 0 (0) | 2,277 (9) | 293 (28) | 75 (91) |
+| flagged for the fallback; of which on the whole rings | 1; 0 | 8,548; 73 | 1,544; **1** | 1,999; 1 |
+| invalid before snapping; of which made invalid | 0; 0 | 24; **4** | 33; **1** | 98; 0 |
+| fallback pieces; earcut exact kept | 0; 1 | 149; 6,935 | 149; 1,659 | 69; 1,988 |
+| source triangulation inexact; vertices unmatched | 0; 0 | **11**; 0 | 3; 0 | **1**; 0 |
+| touching only, earcut inexact | – | **2** | 0 | 0 |
+| fallback triangles: zero area dropped; clockwise (2 × area) | – | 15,637; 12,194 (103,277) | 780; 1,494 (34,986) | 128; 1,493 (104,113) |
+| shattered fills with a piece inexact; kept whole; too big | 0; 0; 0 | 146; **16**; 0 | 156; **15**; 0 | 87; **14**; 0 |
+| fills not covered exactly (relative area error) | 0 | 2,185 (5.77e-7) | 614 (1.14e-6) | 1,084 (4.01e-7) |
+| … rows with the fallback's triangles; of which not covered | 0 | 2,182; 2,176 | 590; 588 | 1,069; 1,068 |
+| fills over twice their area | 0 | **2** | 0 | **3** |
+| zero-area triangles (earcut) | 0 | 0 | 0 | 0 |
+| merges at 1e-7: merged; left as they are | 31; 1 | 5,213; 10 | 6,102; 69 | 6,140; 70 |
+| features dropped | 0 | 0 | 0 | 10 |
+
+In bold, counters that were 0 at the same tier on Île-de-France (after the fix of
+December 10) and are not 0 here. Features dropped were not reported there. Tier 3 also dropped 2 line parts (footway).
+
+**Checked by a probe** (`scripts/probe/probe_fr.ml`; built in the tree's `_build-v3`
+from a temporary directory `tmp-probe-fr/`, which was removed). Modes:
+- `ids` re-runs `Chunk_build`'s oracle on every fill row of the work database's tier
+  tables. It reproduces the build exactly at tiers 1, 2 and 3:
+  - rows: 1,128,548 / 4,932,170 / 58,261,338;
+  - not covered: 2,185 / 614 / 1,084;
+  - over twice the area: 2 / 0 / 3.
+- `scan` runs each source fill through `Tiers.transform_full` with counters of its own.
+  `V2=1` adds the same feature without the grid (format 2).
+  - Tier 1, over all fills (1,316 s CPU): reproduces the build's whole 73, inexact 11,
+    pieces 149, kept whole 16, made invalid 4, touching-only inexact 2 and over twice 2.
+    Fallback 8,578 against 8,548 and uncovered 2,192 against 2,185, presumably features
+    the build drops before.
+  - Tier 2 (1,184 s CPU): whole 1, inexact 3, made invalid 1, kept whole 15, over twice 0.
+  - Tier 3: only the candidates from `ids`.
+- `box` lists the fill rows in a box with their coverage.
+
+### What the new counters are
+
+Tier 1 (10 m grid):
+- **Flagged on the whole rings, then shattered: 2.**
+  - Grass relation 19246479 (5.60 to 5.70° E, 47.44 to 47.47° N): both pieces exact.
+  - Grass relation 13997856 (1.32° E, 47.51° N): one piece's source triangulation is
+    inexact. Earcut leaves an error of 2 units (twice), about 100 m². Not kept whole.
+- **Flagged on the whole rings, not shattered: 71.** The largest error is water relation
+  1251716 (Bouin, −1.976° E 46.838° N): clockwise 1,016 for an area of 8,051 (twice), an
+  error of about 101,600 m², and it draws 1.25 times its area.
+  - Next: grass 7669889 (69,500 m²), grass 8139455 (45,600 m²), water 7096342
+    (33,400 m²).
+  - At z10.9 (6,708 m² a pixel) the clockwise triangles cover 50,800 m², about 8 pixels,
+    and the error is about 15 pixels, spread over a marsh of thin ditches. Not
+    distinguishable on screen (below).
+- **Over twice the area: 2.** Both are tiny fallback pieces of shattered polygons:
+  - wood way 1073511884: area 7 units (twice), drawn 2.43 times, 500 m²;
+  - water relation 2920288: area 26 units (twice), drawn 3.54 times, 3,300 m², about half
+    a pixel at z11.
+- **Source triangulation inexact: 11.** Errors up to 15,800 m² (relation 278074, 0.1%).
+- **Made invalid: 4** (relations 2234580, 13770754, 283253, 15095940): all exact with
+  earcut on the grid.
+- **Touching only, earcut inexact: 2**, both water: relations 13803505 (400 m²) and
+  1251715 (3,900 m²).
+- **Kept whole: 16**, mostly exact or nearly. The worst is farmland relation 964700:
+  earcut's error is 334,650 m² on the whole (57 pixels at z11), all over-coverage
+  (clockwise 0).
+
+Every feature behind these counters, with its rows, is in `logs/probe-scan-t1.log` and
+`logs/probe-scan-t2.log` (full scans; a feature's counters follow its name) and in
+`logs/probe-ids-t{1,2,3}.log` (rows the oracle flags).
+
+Tier 2 (1 m grid):
+- **Source triangulation inexact: 3.** Way 947672336 (94 m², the Île-de-France case),
+  grass relation 15584280 and water relation 1559557.
+- **Whole: 1.** Water way 137159390, 53 m².
+- **Made invalid: 1.** Wood relation 11996720: its source is invalid, and the 1e-7 merge
+  was refused. Error 804 m² (3%).
+- **Kept whole: 15.** The worst is water relation 3600377 (the Rhône, 5.47° E 45.78° N),
+  earcut error 16,625 m² (160 pixels at z13.9), over-coverage.
+
+Tier 3 (0.1 m grid):
+- **Over twice the area: 3.** All are 4-vertex fallback rows: pier way 245112010
+  (0.4 m²), parking way 467585478 (0.2 m²) and building way 145323047 (1.6 m²).
+- **Features dropped: 10.** Eight are fills of one triangle under about 0.2 m² that
+  snapping flattens:
+  - grass 1004723915;
+  - parking 1086158226 and 1086158225;
+  - buildings 154032095 and 70815150;
+  - rock 1456696447;
+  - wood 1023976324;
+  - water 73768987.
+
+  The other 2 are footways. They and the 2 dropped footway line parts were not probed.
+  The 9 rings dropped at tier 3 are presumably the rings of these fills (not checked).
+- **Source triangulation inexact: 1.** Farmland way 281804785, kept whole, 28.5 m².
+- **Whole: 1.** Building way 104245250, 0.8 m², the Île-de-France case.
+- **Kept whole: 14.** Two were identified (water way 120161774, farmland way 281804785);
+  the restricted scan saw only the candidates.
+
+**Large errors, invalid in OSM, in both formats.** Some polygons have rings that meet
+before snapping and a 1e-7 merge that was refused. Earcut leaves large errors on them in
+v2 as in v3:
+- Grass relation 17248742 (Lot, 1.88° E 44.80° N):
+  - tier 3: a piece with an error of 634,000 m² (drawn 1.48 times);
+  - tier 2: 988,574 m² (4.5% in v3, 5.9% in v2);
+  - tier 1: 777,550 m² (2.6% in v3, 2.4% in v2).
+- Pedestrian area relation 13770135: drawn 1.34 times in both formats.
+- Relations 16511985, 2089048 and 13086919: similar in v2.
+
+**Worse in v3 than in v2.**
+- Farmland relation 964700 (1.45° E 48.66° N), tier 2: a piece with an error of 1.29 km²
+  (2.3%). In v2 it is at most 0.1% (about 0.04 km²).
+- Grass relation 10983297 and relation 13282227: v3 only, already seen on Île-de-France.
+- Park relation 13037302: relative error 1.05 in v2, 31% in v3.
+
+All are sources invalid in OSM, where the grid moves which earcut the rows get. No small
+fix that is clearly right was found, so nothing was changed.
+
+### Rust decoder
+
+`tricodec-rs/tests/v3.rs` (`against_ocaml`) on every France v3 chunk, in 10 shards
+(chunk index i mod 10 = phase; `scripts/decoder.sh 10 0 1 … 9`):
+- `scripts/probe/dump_shard.ml` writes the OCaml reference of one shard. It is
+  `test/render/dump_decoded.ml` restricted to the shard, reading chunk by chunk (capped
+  4 GB).
+- `cargo test --offline --release --test v3 against_ocaml` then reads it (capped 6 GB).
+  - The test knows four map names, so the France map is given as `paris` through symbolic
+    links in `dec/maps`.
+  - `CARGO_TARGET_DIR`, `TRICODEC_REFERENCE_DIR` and `TRICODEC_V3_DIR` point under
+    scratch.
+
+**Result.** All 72,338 geometry chunks agree bit for bit (library and export table,
+whole chunks and prefixes), with 10 times exit 0. Totals: 949,662,418 points and
+1,383,851,088 indices (461,283,696 triangles). Per shard: dump about 14 s, cargo about
+6 s, maximum RSS 4.2 GB.
+
+### In the browser
+
+The release web build of HEAD, served by `web/serve.py` on 127.0.0.1. The driver,
+`scripts/frbrowser.mjs`, is adapted from `wrongfill/`'s; node drives Chrome over CDP only.
+- Chrome is headless (`kept/chrome-capped`, its own 4 GB scope) and renders with
+  SwiftShader. Times are therefore not performance figures.
+- `uploadcheck=1`, one round, 800 × 600.
+- `data/v3` is today's map. `data/v2` is the France v2 map of December 4 and 5
+  (`osm-ng-scratch/webfr/map`, manifest version 5, older code and older chunk order).
+  The like-for-like v2 was deleted for disk space, so the comparison below is against
+  that older map.
+
+The 16 views (`name:lon:lat:zoom`):
+
+```
+france-z5.5:2.4:46.6:5.5;corsica-z8:9.05:42.15:8;brittany-z9.5:-3.45:48.78:9.5;
+alps-z9:6.7:45.6:9;bouin-z10.9:-1.976:46.838:10.9;rural-z11:1.95:46.10:11;
+marseille-z11.5:5.45:43.215:11.5;paris-z12.5:2.345:48.858:12.5;
+r964700-z12.5:1.448:48.66:12.5;r17248742-z12.5:1.89:44.81:12.5;lyon-z13:4.835:45.76:13;
+rural-z13:1.95:46.10:13;alps-z14.5:6.87:45.92:14.5;r17248742-z15:1.880:44.800:15;
+paris-z16.5:2.3575:48.8575:16.5;lyon-z17:4.832:45.764:17
+```
+
+**Result.** No page error and no GL error in any view (`__map.errors` empty, upload check
+on), in either format. Every v3 screenshot was looked at. None shows a stray triangle, a
+missing fill or a seam.
+
+MB fetched, and pixels beyond the antialiasing tolerance (v2 against v3):
+
+| view | tier | v2 MB | v3 MB | v3 / v2 | pixels differing |
+| :-- | :-- | --: | --: | --: | --: |
+| france-z5.5 | 0 | 2.42 | 0.70 | 29% | 0.009% |
+| corsica-z8 | 1 | 5.13 | 1.29 | 25% | 0.115% |
+| brittany-z9.5 | 1 | 6.54 | 1.69 | 26% | 0.610% |
+| alps-z9 | 1 | 14.71 | 3.57 | 24% | 1.003% |
+| bouin-z10.9 | 1 | 2.45 | 0.52 | 21% | 3.468% |
+| rural-z11 | 2 | 10.93 | 2.75 | 25% | 0.170% |
+| marseille-z11.5 | 2 | 5.35 | 1.48 | 28% | 0.063% |
+| paris-z12.5 | 2 | 6.78 | 1.71 | 25% | 0.297% |
+| r964700-z12.5 | 2 | 2.22 | 0.45 | 20% | 0.179% |
+| r17248742-z12.5 | 2 | 2.62 | 0.70 | 27% | 0.112% |
+| lyon-z13 | 2 | 4.32 | 0.68 | 16% | 0.353% |
+| rural-z13 | 2 | 2.35 | 0.55 | 23% | 0.188% |
+| alps-z14.5 | 3 | 1.94 | 0.46 | 24% | 0.060% |
+| r17248742-z15 | 3 | 1.29 | 0.28 | 22% | 0.019% |
+| paris-z16.5 | 3 | 2.47 | 0.59 | 24% | 0.013% |
+| lyon-z17 | 3 | 1.56 | 0.29 | 19% | 0.080% |
+| total | | 73.08 | 17.71 | 24.2% | |
+
+The chunk order changed since the old map (Mercator order, 50862d2), so the chunks fetched
+per view differ too; for example, lyon-z13 decodes 33 chunks in v2 and 21 in v3.
+
+**Bouin, z10.9: the old v2 draws more water, not v3 less.** This view differs most
+(3.5%; 7,718 pixels are background in v3 where v2 has colour). The marsh's water
+polygons (Marais breton, multipolygons of ditches a few metres wide) look solid in v2
+and speckled in v3. Measured on the centre 200 × 150 pixels:
+- **On screen**: water pixels (antialiased partial pixels counted by fraction) are about
+  2,390 in v2 and 1,410 in v3.
+- **In the v3 tier-1 table**, the water fills whose box centre falls in that window
+  (`probe_fr box`) have 1,200 pixels of area. v3 draws what the table holds.
+- **Current-code v2**: for the 16 water fills around the view centre, the same rows
+  without the grid have the same areas as v3's and are covered exactly by earcut. So v2
+  built today would draw what v3 draws.
+- **The source**: those fills' unsimplified area is 0.43 to 0.75 times the simplified
+  row's (one 1.13; median about 0.64). Simplification at tier 1 inflates thin ditches by
+  about 1.6 times, in both formats.
+- **Douglas-Peucker**: 15 of the 16 fills are invalid after it and repaired (counter
+  `invalid_dp`, `repaired` in the probe).
+- **So the extra water is in the old map.** Its tier 1 has the same rows (1,522,595
+  against 1,522,590) and bytes (246.7 against 247.1 MB) as today's v2. It predates the
+  repair of polygons made invalid by Douglas-Peucker (1654da5, December 9; 41,480 of them
+  at tier 1 on France), and 15 of these 16 fills need that repair. That the old map's
+  earcut over their crossing rings overdraws is inferred, not checked on the old chunks.
+  Its render-chunks log (`osm-ng-scratch/france/logs/france-render-chunks.out`,
+  December 5, 00:00) is presumed to be that map's build.
+
+**Farmland relation 964700 at z12.5** (the 1.29 km² error above) shows no visible
+difference: 0.18% of the pixels differ, scattered, and the field is drawn the same.
+Lot relation 17248742 differs by 0.11% of the pixels at z12.5 and 0.02% at z15.
+
+**The largest case of each new counter** (a second pass, `logs/browser2.log`, screenshots
+in `shots2/`; same setup):
+
+```
+r964700-z10.9:1.441:48.650:10.9;r964700-z13.9:1.4502:48.6622:13.9;
+r3600377-z13.9:5.469:45.783:13.9;r7669889-z10.9:7.634:47.949:10.9;
+r278074-z10.9:5.622:45.793:10.9;r11996720-z13.9:0.2096:48.0055:13.9;
+r2920288-z10.9:-0.693:43.017:10.9
+```
+
+| view | case | pixels differing | seen |
+| :-- | :-- | --: | :-- |
+| r964700-z10.9 | kept whole, tier 1, 334,650 m² | 0.824% | no defect |
+| r964700-z13.9 | worse in v3, tier 2, 1.29 km² | 0.296% | v2 and v3 look the same |
+| r3600377-z13.9 | kept whole, tier 2, 16,625 m² | 0.374% | no defect |
+| r7669889-z10.9 | whole, tier 1, 69,500 m² | 0.550% | v2 has more grass (below) |
+| r278074-z10.9 | source triangulation inexact, tier 1, 15,800 m² | 1.776% | v2 and v3 look the same |
+| r11996720-z13.9 | made invalid, tier 2, 804 m² | 0.377% | no defect |
+| r2920288-z10.9 | over twice the area, tier 1, 3,300 m² | 0.931% | no defect |
+
+- No page or GL error in either format.
+- **Relation 964700** errs by over-coverage only (clockwise 0, signed sum over the area).
+  Its holes are drawn over it, so nothing shows.
+- **Grass relation 7669889** (on the Rhine, 7.63° E 47.95° N) looks like Bouin:
+  - solid grass patches in the old v2, thin strips in v3;
+  - its source area is 0.84 times the simplified row's, and v3 draws the row's area
+    1.04 times;
+  - so again the extra is in the old map.
+
+### Not verified
+
+- `test/render` (`test_chunks`) and `dune test` were not run: no source changed.
+- The like-for-like v2 map was not looked at in the browser. Its chunks were deleted;
+  the browser compares against the map of December 4 and 5.
+- Not identified:
+  - the tier-2 "shared directed edge" explicit triangle;
+  - 12 of the 14 tier-3 "kept whole";
+  - the 2 dropped footway features and the 2 dropped footway line parts.
+- Bouin and relation 7669889: the old map's overdraw was not decoded from its chunks.
+- Tier 3's excess time is attributed to v2's zero-copy path by inference.
+- One build each. Byte-identical rebuilds were not checked at this scale.
