@@ -6890,3 +6890,312 @@ These are single builds at different times, and the machine's other load was not
 same: format 2 was not rebuilt alongside, so the equality with format 2's CPU time is
 indicative only.
 
+## Label chunks in format 2
+
+(December 11, HEAD 6d05399 plus an uncommitted patch: `osm/render/format/map_labels.ml`,
+`osm/render/deflate.ml` (new), `osm/render/chunk_build.ml`, `web/chunk_loader.ml`,
+`web/inflate.ml` (new), `tools/map_label_variants.ml` (new, measurement only), tests. The
+user's "Map Chunk Format v3", §6. Builds of copies of the databases under `capped` (osmq
+2 GB for the small maps, 3 GB for Luxembourg, 6 GB for Île-de-France, started with more
+than 8 GB available), one heavy job at a time. Scratch, maps,
+logs and scripts: `osm-ng-scratch/v3/labels2/`.)
+
+**In short.**
+- **Format**: label chunks of `--format-v3` maps are `OSMLABEL` version 2: a header
+  (magic, version, the body's length) and the body in raw deflate. The body holds the
+  fields in columns of varints, the ids as plain varints, the points on the tier's grid
+  in two Rice streams, then the texts. Maps of format 2 do not change: their `.map`,
+  `.mapidx` and `.chunks` are byte-identical to the HEAD binary's (Monaco, Liechtenstein,
+  Luxembourg, Île-de-France). Geometry bytes of format 3 are unchanged.
+- **Sizes**: label chunks are 30.3% of format 1 on Île-de-France (17.58 → 5.33 MB; data
+  file −8.8%), 31.3% on Luxembourg (3.07 → 0.96 MB; data file −7.0%), 31.1% on
+  Liechtenstein, 29.2% on Monaco. France would be about 150 MB instead of 490 MB
+  (estimate, below).
+- **Cuts at jumps**: label chunks of format 3 are also cut where the next labels' box jumps
+  away, as geometry chunks are. A view at Luxembourg's tier 3 loads 18 to 25% fewer label
+  bytes; Iceland's tiers 2 and 3, 25 to 44% fewer. The total grows by 0.01% (Luxembourg)
+  and 0.45% (Iceland).
+- **Client**: `DecompressionStream('deflate-raw')`, then an OCaml reader. Label chunks of
+  version 1 still load. In the browser, 6 Luxembourg and 7 Île-de-France views: no page or
+  GL error. With the same chunks, the labels drawn are the same in 5 of the 6 Luxembourg
+  views, positions within 0.04 px. At z18.5, two street names on screen change and a third
+  is placed elsewhere, which comes from the coordinates (below). The cuts at jumps change
+  which chunks a view loads; on Luxembourg the labels this changes are off the canvas,
+  except at z18.5. On Île-de-France (format and cuts together), three of 7 views differ
+  on screen by one or two labels.
+- **Decode cost**: inflating is 0.06 to 0.12 ms per chunk. Reading is 2 to 2.9 times format
+  1's (native 0.11 against 0.05 ms per chunk), about 1 ms more per chunk in the browser.
+- **Build**: +0.4 to 0.5% instructions for the whole build.
+
+### Where format 1's bytes go
+
+The v3 maps built at HEAD (`osmq map-sizes --label-variants`, new). Luxembourg: 95 label
+chunks, 23,053 labels, 201,909 points. Île-de-France: 533 chunks, 161,281 labels, 839,920
+points.
+
+| | Luxembourg MB | share | Île-de-France MB | share |
+| :-- | --: | --: | --: | --: |
+| header, table and padding | 0.043 | 1.4% | 0.242 | 1.4% |
+| `labels` (8 `i32` per label) | 0.738 | 24.1% | 5.161 | 29.4% |
+| `label_id` (2 `f64` per label) | 0.369 | 12.0% | 2.581 | 14.7% |
+| `points` (2 `f32` per point) | 1.615 | 52.7% | 6.719 | 38.2% |
+| `text` | 0.302 | 9.8% | 2.880 | 16.4% |
+| **stored** | **3.067** | 100% | **17.583** | 100% |
+
+### Each step alone and together
+
+The same chunks coded otherwise (`tools/map_label_variants.ml`). Points are quantised to
+the tier's grid except in the `f32` rows. "Compact" fields are one column per field as
+varints, the class a byte, type and piece in one varint; "fixed" keeps format 1's 8 `i32`.
+"Grouped" stores each field's column for the whole chunk; "rows" interleaves a label's fields.
+
+| fields | points | layout | no deflate, Luxembourg | deflate 6, Luxembourg | deflate 6, Île-de-France |
+| :-- | :-- | :-- | --: | --: | --: |
+| fixed | `f32` | grouped | 99.6% | 62.7% (level 1: 64.7%, level 9: 62.6%) | 52.8% (55.3%, 52.7%) |
+| fixed | `f32` | rows | 99.6% | 64.7% | 55.0% |
+| fixed | varint deltas | grouped | 71.1% | 37.7% | 36.2% |
+| compact | `f32` | grouped | 73.9% | 59.3% | 49.1% |
+| compact | varint deltas | grouped | 45.3% | 34.2% | 32.3% |
+| compact | varint deltas | rows | – | 34.9% | 33.3% |
+| compact | BP32 | grouped | 41.7% | 32.8% | 31.4% |
+| compact | Rice | grouped | 39.9% | 31.4% | 30.4% |
+| compact, priorities as deltas | Rice | grouped | 39.6% | 31.3% | 30.0% |
+| compact, ids zigzag (no delta) | Rice | grouped | 40.2% | 31.3% | 30.4% |
+| **compact, plain ids** | **Rice** | **grouped** | **40.1%** | **31.2%** | **30.3%** |
+
+- **Deflate alone** gives 62.7% and 52.8%, around the spec's 58.8% for France. Level 9 saves 0.01% over
+  6; level 1 costs 2%.
+- **Quantised points** are the largest step: from 62.7% to 37.7% with fixed fields.
+- **Compact fields** save about 3.5 points more once points are quantised.
+- **Rice against BP32 and varints** inside deflate: 31.4% against 32.8% and 34.2%.
+  Splitting the varint deltas into two streams (anchors, deltas) changes nothing.
+- **Ids**: the spec's zigzag deltas of `label_id` (the "compact" rows) are 0.7% larger
+  than plain ids after deflate on Luxembourg, 0.4% on Île-de-France. A chunk's labels are
+  in Hilbert order, not in id order, so the deltas are as large as the ids. Plain ids
+  were kept.
+- **Priorities as deltas** (with delta ids) save 0.4% on Luxembourg and 1.1% on
+  Île-de-France against the "compact" row; not kept, and not measured with plain ids
+  (an open choice: about 1% of the label bytes).
+- **Layout**: grouped columns beat interleaved rows (34.2% against 34.9% with varints).
+
+The format built is the last row, at level 6: 959,507 bytes before the cuts at jumps,
+959,587 after.
+
+### The format
+
+`OSMLABEL`, version 2 (`osm/render/format/map_labels.mli`, which has the full table):
+- **Stored**: the magic, `u32` 2, the body's length as a varint, then the body in raw
+  deflate (camlzip, level 6, at build time).
+- **Body**: the tier (a byte), the quantum (`f64`), an origin on the grid (two zigzag
+  varints), the label count, then the columns: class (a byte each), priority, min and max
+  zoom (hundredths; 10,000 for none), text length, point count, `piece * 4 + type`, the
+  ids (varints of up to 2^53). Then the points: each label's first point as a delta from
+  the previous label's first point (the first from the origin) in one Rice stream, the
+  other points as deltas along the label in a second, each stream after its byte length.
+  The texts come last, one after the other.
+- **Strict reader**: the inflated length must be the header's (an inflation stopped at
+  that length plus one byte; trailing bytes refused). The header's length must also be at
+  most 1,032 times the stream's (deflate's limit), so a bad header cannot ask for a large
+  buffer. Each count is bounded by the bytes left before anything is allocated. Grid
+  coordinates stay under 2^28 in absolute value at every step, so wasm's 31-bit ints
+  cannot overflow. The texts must fill the rest exactly, and the result passes
+  `Map_labels.check`. Any failure is `Format_error`.
+- **Points**: the reader's `f32` points are `(g − origin) × q`, the origin `origin × q` in
+  `f64`, so a point moves by at most half a quantum from its source (5, 5, 0.5 and 0.05 m
+  at tiers 0 to 3). The box is that of the points as read.
+- **Manifest**: unchanged (version 7). The record's length is the stored length (`prefix`
+  too); the hash is that of the stored bytes. The client tells the two versions apart by
+  the chunk's own version, so the v3 maps built before this change, with version-1 label
+  chunks, still load.
+- **Build**: `--format-v3` only; v2 maps write version 1 as before. The deflate output
+  depends on zlib's version (here 1.3.2): a rebuild with another zlib may give other bytes,
+  with the same body.
+
+### Cuts at jumps
+
+The label loop now cuts a chunk where adding the next label's box (its points grown by
+`Labels.reach`) would make the chunk's box jump (`Chunk_build.jump`, margin 2,048 pixels at
+the tier's detail zoom, in metres), as geometry chunks are cut. Format 3 only. Label bytes
+per view (`scripts/views_labels.py`: the chunks whose manifest box meets the view, "exact",
+and those the loader asks for with its margin, "loader"; 2,000 views per row, uniform
+centres), against the same map without the cuts:
+
+| | chunks | exact | loader |
+| :-- | :-- | --: | --: |
+| Luxembourg tier 2 (z11.5 to 13.9) | 13 → 13 (1 cut) | +7 to +12% | −4 to +2% |
+| Luxembourg tier 3 (z14.5 to 17.9) | 80 → 85 (7 cuts) | −18 to −25% | −19 to −29% |
+| Iceland tier 2 | 86 → 106 | −32 to −41% | −30 to −41% |
+| Iceland tier 3 | 279 → 521 | −40 to −44% | −42 to −48% |
+
+- With view centres drawn on the data instead of uniformly: Luxembourg's tier 3 −14 to
+  −20% (exact), Iceland's tiers 2 and 3 −25 to −33%.
+- Luxembourg's tier 2 has one cut, which shifts the later chunks' boundaries: the exact
+  bytes rise, the loader's do not.
+- Label bytes: Luxembourg 959,507 → 959,587, Iceland 3.864 → 3.881 MB (+0.45%; more
+  smaller chunks).
+- Kept for format 3. At Luxembourg's tier 3, z16, 800×600 (exact, mean): format 1 61,845
+  bytes, format 2 19,734, with the cuts 15,539.
+
+### Sizes
+
+Label chunks as stored, bytes (v3 maps; format 1 built by the HEAD binary):
+
+| | format 1 | format 2 | share | data file before → after |
+| :-- | --: | --: | --: | --: |
+| Monaco | 37,873 | 11,044 | 29.2% | 194,763 → 167,920 |
+| Liechtenstein | 188,602 | 58,601 | 31.1% | 1,983,183 → 1,853,135 |
+| Luxembourg | 3,066,537 | 959,587 | 31.3% | 30,147,767 → 28,041,189 |
+| Île-de-France | 17,582,453 | 5,333,728 | 30.3% | 139,635,259 → 127,386,719 |
+
+- Per tier, Luxembourg: 597 → 90, 27,724 → 7,435, 401,524 → 118,008, 2,636,692 →
+  834,054. Île-de-France: 837 → 193, 102,606 → 28,917, 1,439,893 → 427,096, 16,039,117 →
+  4,877,522; chunks 1 / 4 / 44 / 484 → 1 / 4 / 49 / 501 (7 and 20 cuts at jumps).
+- A tier-3 label chunk is about 10 kB stored (about 33 kB before); the target size
+  (`--label-kb 32`) still applies to format 1's size, unchanged.
+- **France, estimate** (not built): 490.46 MB of label chunks at 29 to 31.3% gives 142 to
+  154 MB, about 150 MB (at Île-de-France's 30.3%, 149 MB), and a data file near 2.63 GB
+  instead of 2.97 GB. The spec projected 180 to 220 MB.
+- **Build time** (`perf stat`, v3, HEAD then the patch, one build each): Luxembourg 103.52
+  → 103.96 G instructions (+0.4%), Île-de-France 447.83 → 450.24 G (+0.5%); cycles −0.4%
+  and +2.2%. CPU seconds moved more than that between repeated builds of the same binary
+  (Île-de-France 44.5 and 53.6 s at HEAD), so they are not used. Deflate and the
+  builder's reading of each body it writes (to check it and to keep the client's view)
+  are the added work. On France, +0.5% would be about +9 s CPU (estimate).
+
+### Correctness
+
+- **Same content**: every geometry record and every byte before the label chunks are equal
+  to the HEAD build's (Monaco, Liechtenstein, Luxembourg, Île-de-France, format 3). Every
+  label of the HEAD build is present with equal fields and text. The largest point
+  distance to format 1's points is 5.00 m, 0.500 m and 0.0506 m at quanta 10, 1 and 0.1 m
+  on Luxembourg, 0.0535 m at 0.1 m on Île-de-France. Both formats' `f32` rounding is
+  included: format 1's points are `f32` offsets from the chunk's origin, about 4 mm apart
+  at 30 km (format 1's chunks of Île-de-France's tier 3 span tens of kilometres where they
+  jump; inferred, the test below was not run on Île-de-France).
+- **Against the tier tables** (`test_chunks`, Luxembourg through `OSM_NG_TEST_DB`, also
+  Monaco and Liechtenstein): each row of `render/labels<k>` is in exactly one label chunk,
+  fields and text exact; points exactly on the grid of the row's frame coordinates, the
+  largest distance 1.0076 half quanta (f32 residual 3.9e-4 m); no jump inside a label
+  chunk (8 chunks end before one); every truncation of the largest tier-3 label chunk
+  rejected, 500 corruptions valid (93) or `Format_error`.
+- **Placement** (`test_chunks`, native): tier 3 at zoom 17 places 15,005 of 19,324 labels in
+  format 2 against 15,014 in format 1; the chain from 13.5 hides 134 of 61,017 point labels
+  against 137 of 61,034. Monaco's tier-3 chain check went from 2 to 1 of 241.
+- **Unit tests** (`test_labels`): round trip with grid coordinates to ±2^28 and deltas to
+  2^29, ids to 2^53; a 31-bit reader (Rice's `For_testing.int_bits`); writer refusals;
+  about 20 malformed bodies; every truncation of a body and of a stored chunk, 2,000
+  corruptions of each, a wrong length either way, a trailing byte, version 3 and a wrong
+  magic: all `Format_error`.
+
+### In the browser
+
+Chrome headless under `chrome-capped`, SwiftShader, 800×600, the final client
+(`scripts/labels.mjs`). Each Luxembourg view was loaded on a fresh page (`store=0`) with
+three maps: format 3 built at HEAD (format-1 labels), the same with format-2 labels and no
+cuts at jumps (an intermediate build), and the final build (cuts). Labels compared by text
+and class (`__map.labels()`, which also lists labels placed just outside the canvas),
+then by position. "On screen": the labels found in one map only whose anchor is on the
+canvas (within 20 px).
+
+| view | labels listed (HEAD / format 2 / final) | HEAD against format 2 | format 2 against final |
+| :-- | :-- | :-- | :-- |
+| country, z9.3 | 12 / 12 / 12 | same, ≤ 0.03 px | same |
+| region, z11.8 | 36 / 36 / 36 | same, ≤ 0.02 px | same |
+| city, z13 | 84 / 84 / 88 | same, ≤ 0.04 px | 1 / 5 differ, none on screen; 0 pixels differ |
+| z14.5 | 65 / 65 / 65 | same, ≤ 0.01 px | 2 / 2 differ, none on screen |
+| street, z16.5 | 62 / 62 / 67 | same, ≤ 0.04 px | 5 more, none on screen |
+| close, z18.5 | 25 / 24 / 25 | 3 / 2 differ; on screen 1 / 1 (Rue Louvigny / Rue du Curé), and one Grand-Rue placed elsewhere | 2 / 3 differ; on screen 2 / 1 |
+
+- No page or GL error on any page.
+- **Pixels, HEAD against format 2**: where the labels are the same, the differences are
+  whole labels moved by one pixel (point labels are drawn on whole pixels, and a shift of
+  a few hundredths of a pixel can cross the rounding): 3 to 711 pixels beyond the
+  tolerance.
+- **z18.5**: the same map loaded twice gives the same labels in both formats, so the
+  difference comes from the coordinates. The placement is a chain of steps from the
+  tier's base zoom, 20 steps to z18.5. Line labels try their previous places first, so a
+  centimetre can tip one decision and the next steps follow from it (inferred, not traced).
+- **With the cuts**, the view loads other chunks (other boundaries), so other candidates;
+  the labels that change are off the canvas, except at z18.5.
+- Placement "unchanged to the eye": yes, except two or three street names at z18.5.
+
+Île-de-France, HEAD's format-3 map against the final one (no build without the cuts):
+
+| view | label chunks, bytes (HEAD / final) | labels listed | differ (HEAD only / final only) |
+| :-- | :-- | :-- | :-- |
+| region, z9.5 | 4, 102,606 / 4, 28,917 | 53 / 53 | none, ≤ 0.03 px |
+| Paris, z12 | 16, 530,243 / 15, 148,293 | 160 / 159 | 5 / 4; on screen 1 / 0 (Polangis) |
+| z13.5 | 7, 232,201 / 7, 68,820 | 100 / 101 | 1 / 2; on screen 1 / 1 (Bercy / La Seine) |
+| centre, z15 | 10, 331,707 / 9, 90,033 | 100 / 100 | none, ≤ 0.02 px |
+| street, z16.5 | 6, 198,877 / 5, 50,179 | 72 / 73 | 1 / 2, none on screen |
+| close, z18 | 4, 132,609 / 3, 29,944 | 54 / 55 | 3 / 4; on screen 0 / 1 (Rue des Lombards) |
+| suburb, z15.5 | 7, 231,995 / 6, 60,338 | 74 / 74 | none, ≤ 0.02 px |
+
+- No page or GL error. Every view loads fewer label chunks or the same number, so fewer
+  candidates (1,021 against 1,279 at z18): where labels differ, the format and the cuts
+  are mixed.
+- Where the labels are the same, the pixel differences are again whole labels moved by
+  one pixel.
+
+**Decode time** (laptop, the same pages; timer resolution 0.1 ms):
+- Inflation alone (`DecompressionStream`, chunk after chunk on an idle page, best of 5 to 7
+  rounds): Luxembourg 95 chunks, 0.96 MB deflated, 1.23 MB inflated, 6.0 ms, **0.063 ms per
+  chunk** (12.4 ms, 0.124 ms, in a second run); Île-de-France 555 chunks, 5.33 MB
+  deflated, 7.89 MB inflated, 46.9 ms, **0.085 ms per chunk**.
+- Reading on the page's thread (the loader's `read_ms`; format 2 is `deflated_v2` and the
+  copy, then `read_body_v2` and `check`), the label chunks of the six Luxembourg views
+  (28; 29 with the cuts), medians per chunk and totals:
+
+  | | format 1 (HEAD map) | format 2, no cuts | format 2, final map |
+  | :-- | --: | --: | --: |
+  | first run (reader before its last optimisation) | 0.80 ms, 25.8 ms | 1.80 ms, 55.4 ms | 2.40 ms, 74.1 ms |
+  | second run (final reader) | 0.70 ms, 23.6 ms | 1.40 ms, 47.6 ms | 2.00 ms, 60.6 ms |
+
+  The last optimisation computes the box from the grid integers instead of reading every
+  point back (native: 12.5 → 10.8 ms for Luxembourg's 95 chunks). The final map's chunks
+  cost more per chunk than the same map without the cuts; that was not investigated (the
+  views' chunks differ). Native (`dev` profile, every Luxembourg chunk,
+  best of 20): format 1 0.050 ms, format 2 0.114 ms (inflate 0.04 ms). The browser was
+  sharing the CPU with SwiftShader and a loaded machine; the ratio is the same.
+- The loader's `decode_ms` for format 2 (inflation, from its start to its end, waiting
+  included) is 3 to 5 ms per chunk on the views: it waits behind the page's other work.
+  The chunk stays loading meanwhile, and `settled` waits for every inflation.
+- The reading after the inflation runs in the promise's callback, outside the loader's
+  per-frame chunk budget (`chunkbudget`; from the code). Format 1's reading counts in the
+  budget.
+- The reader's cost is spread: Rice decoding, the ids' `Int64` varints, the points'
+  `Bigarray` writes, the `check`. Format 1 reads its points without a copy.
+
+**Damaged chunks** (a copy of Luxembourg's final data file with one label chunk's magic
+broken and a byte flipped in the middle of another's stream; street view, z16.5): with
+`store=0`, each is reported ("bad magic"; "inflating: Error: deflate: more than 14640
+bytes"), no exception escapes, the page answers and the next view settles with its
+labels. The two chunks stay absent and are asked for again at every update (1,213
+requests in the page), and the street view shows no label while one of its label chunks
+is missing: format 1 behaves the same on a damaged chunk (the same `Absent` path; from the
+code, not run). With the store, the hash refuses them before reading ("the bytes on the
+server differ from the manifest").
+
+**Test suites** (`_build-v3`, `capped 3G`):
+- `web/test/chunks.sh` (maps of format 2 in `web/data`, format-1 labels): ok, before and
+  after the client's last change.
+- `web/test/offline.sh` with `REGIONS=luxembourg` on the December 10 data (format 2): ok
+  (a, b, c, d, f, bench).
+- The same with `OFFLINE_DATA` holding format 3 with format-2 labels: Luxembourg's final
+  map, and for (c) Monaco built twice in format 3 (`--chunk-kb 16`, then `--chunk-kb 8
+  --label-kb 4`, so that label chunks change too), the cell packs as before: ok. The store
+  holds the deflated label chunks as served. After the cold load it holds 1.78 MB, against
+  3.26 MB for the format-2 map (geometry included, which format 3 also shrinks). Reload
+  and browser restart offline give the same pixels and route. In (c), 119 keys of v1 are
+  not in v2, and 23 chunks are refused in the mid-session switch. The region download is
+  10.68 MB against 14.99 MB, and the 120 + 120 offline routes are equal. Run twice, the
+  second time with the final client: ok both times.
+
+### Not verified
+
+- No phone measurement; decode times on the laptop only, with SwiftShader.
+- The z18.5 placement change was not traced step by step.
+- `test_chunks` (rows against chunks, half a quantum) not run on Île-de-France.
+- Île-de-France's views compare format and cuts together.
+- Iceland was measured for the cuts only (per-view bytes), not loaded in the browser.
+

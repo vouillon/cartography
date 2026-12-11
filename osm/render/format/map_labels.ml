@@ -153,6 +153,253 @@ let read src =
   check t;
   t
 
+(* ---- Format 2: compact, deflated ---- *)
+
+let version_2 = 2
+
+(* Raw deflate makes at most 1032 bytes of a byte (a length of 258 in two bits). *)
+let max_ratio = 1032
+
+(* Grid coordinates: at most 2^28 in magnitude (26,843 km at 0.1 m; Mercator spans
+   +-20,037 km), so that a coordinate plus a delta (at most 2^29) fits in the 31-bit ints
+   of wasm_of_ocaml. *)
+let grid_limit = 1 lsl 28
+
+let zigzag v = if v >= 0 then 2 * v else (-2 * v) - 1
+let unzigzag z = (z lsr 1) lxor -(z land 1)
+
+let stored_version src =
+  if src.Container.length < 12 then fail "label chunk: %d bytes" src.length;
+  let h = src.sub_string ~pos:0 ~len:12 in
+  if String.sub h 0 8 <> magic then fail "label chunk: bad magic";
+  (* An unsigned u32: any version not 1 or 2 is refused, a negative one too. *)
+  Int32.to_int (String.get_int32_le h 8)
+
+let put_f64 b v =
+  let s = Bytes.create 8 in
+  Bytes.set_int64_le s 0 (Int64.bits_of_float v);
+  Buffer.add_bytes b s
+
+let body_v2 ~tier ~quantum labels ~xs ~ys =
+  let np = Array.length xs in
+  if Array.length ys <> np then invalid_arg "Map_labels.body_v2: xs and ys";
+  if tier < 0 || tier > 255 || not (Float.is_finite quantum && quantum > 0.) then invalid_arg "Map_labels.body_v2: tier or quantum";
+  Array.iter (fun v -> if abs v >= grid_limit then invalid_arg "Map_labels.body_v2: coordinate beyond 2^28") xs;
+  Array.iter (fun v -> if abs v >= grid_limit then invalid_arg "Map_labels.body_v2: coordinate beyond 2^28") ys;
+  let range a f = if np = 0 then 0 else f (Array.fold_left min max_int a) (Array.fold_left max min_int a) in
+  let mid a b = (a + b) asr 1 in
+  let ox = range xs mid and oy = range ys mid in
+  let b = Buffer.create 4096 in
+  let u = Bp32.put_uleb_int b in
+  Buffer.add_char b (Char.chr tier);
+  put_f64 b quantum;
+  u (zigzag ox);
+  u (zigzag oy);
+  u (Array.length labels);
+  (* The points of each label in order: [point_first] must follow. *)
+  let next = ref 0 in
+  Array.iter
+    (fun l ->
+      if l.point_first <> !next || l.point_count < 1 then invalid_arg "Map_labels.body_v2: labels' points not in order";
+      next := !next + l.point_count)
+    labels;
+  if !next <> np then invalid_arg "Map_labels.body_v2: points left over";
+  Array.iter (fun l -> Buffer.add_char b (Char.chr l.cls)) labels;
+  Array.iter (fun l -> u l.priority) labels;
+  Array.iter (fun l -> u (zoom_code l.min_zoom)) labels;
+  Array.iter (fun l -> u (zoom_code l.max_zoom)) labels;
+  Array.iter (fun l -> u (String.length l.text)) labels;
+  Array.iter (fun l -> u l.point_count) labels;
+  Array.iter (fun l -> u ((l.piece * 4) + l.osm_type)) labels;
+  Array.iter
+    (fun l ->
+      if not (Float.is_integer l.id && l.id >= 0. && l.id <= 0x1p53) then invalid_arg "Map_labels.body_v2: id";
+      Bp32.put_uleb128 b (Int64.of_float l.id))
+    labels;
+  (* The first point of each label from the previous label's (the first from the
+     origin), its others from the point before; x and y interleaved. *)
+  let nl = Array.length labels in
+  let anchors = Array.make (2 * nl) 0 and deltas = Array.make (2 * (np - nl)) 0 in
+  let ax = ref ox and ay = ref oy and d = ref 0 in
+  Array.iteri
+    (fun i l ->
+      let p = l.point_first in
+      anchors.(2 * i) <- zigzag (xs.(p) - !ax);
+      anchors.((2 * i) + 1) <- zigzag (ys.(p) - !ay);
+      ax := xs.(p);
+      ay := ys.(p);
+      for k = p + 1 to p + l.point_count - 1 do
+        deltas.(!d) <- zigzag (xs.(k) - xs.(k - 1));
+        deltas.(!d + 1) <- zigzag (ys.(k) - ys.(k - 1));
+        d := !d + 2
+      done)
+    labels;
+  List.iter
+    (fun v ->
+      let s = Rice32.encode v in
+      u (String.length s);
+      Buffer.add_string b s)
+    [ anchors; deltas ];
+  Array.iter (fun l -> Buffer.add_string b l.text) labels;
+  Buffer.contents b
+
+let stored_v2 ~body ~deflated =
+  let b = Buffer.create (String.length deflated + 24) in
+  Buffer.add_string b magic;
+  let v = Bytes.create 4 in
+  Bytes.set_int32_le v 0 (Int32.of_int version_2);
+  Buffer.add_bytes b v;
+  Bp32.put_uleb_int b (String.length body);
+  Buffer.add_string b deflated;
+  Buffer.contents b
+
+let deflated_v2 src =
+  if stored_version src <> version_2 then fail "label chunk: version %d, not 2" (stored_version src);
+  let head = src.sub_string ~pos:0 ~len:(min src.length 22) in
+  let pos = ref 12 in
+  let n = try Bp32.get_uleb_int head ~pos with Bp32.Format_error e -> fail "label chunk: length: %s" e in
+  let z = src.length - !pos in
+  if z < 1 then fail "label chunk: no deflate stream";
+  if n > max_ratio * z then fail "label chunk: %d bytes from %d deflated" n z;
+  (n, !pos)
+
+let read_body_v2 s =
+  let len = String.length s in
+  let pos = ref 0 in
+  try
+    if len < 9 then fail "label body: %d bytes" len;
+    let tier = Char.code s.[0] in
+    let quantum = Int64.float_of_bits (String.get_int64_le s 1) in
+    if not (Float.is_finite quantum && quantum > 0.) then fail "label body: quantum %g" quantum;
+    pos := 9;
+    let u () = Bp32.get_uleb_int s ~pos in
+    let coord () =
+      let v = unzigzag (u ()) in
+      if abs v >= grid_limit then fail "label body: coordinate %d beyond 2^28" v;
+      v
+    in
+    let ox = coord () in
+    let oy = coord () in
+    let n = u () in
+    (* A label takes at least 9 bytes: its 8 fields and a byte of text. *)
+    if n > (len - !pos) / 9 then fail "label body: %d labels in %d bytes" n (len - !pos);
+    if n > len - !pos then fail "label body: classes";
+    let cls = Array.init n (fun i -> Char.code s.[!pos + i]) in
+    pos := !pos + n;
+    let column () = Array.init n (fun _ -> u ()) in
+    let priority = column () in
+    let min_zoom = column () in
+    let max_zoom = column () in
+    let text_len = column () in
+    let point_count = column () in
+    let type_piece = column () in
+    let ids =
+      Array.init n (fun _ ->
+          let v = Bp32.get_uleb128 s ~pos in
+          if Int64.compare v 0L < 0 || Int64.compare v 0x20000000000000L > 0 then fail "label body: id %Lu" v;
+          Int64.to_float v)
+    in
+    (* The points: counts bounded by the bytes left (a bit per value in each Rice
+       stream) before they are summed or allocated. *)
+    let np = ref 0 in
+    Array.iteri
+      (fun i c ->
+        if c < 1 || c > 8 * (len - !pos) - !np then fail "label %d: %d points" i c;
+        np := !np + c)
+      point_count;
+    let np = !np in
+    let stream count =
+      let l = u () in
+      if l > len - !pos then fail "label body: point stream of %d bytes" l;
+      if count > 8 * l then fail "label body: %d values in %d bytes" count l;
+      let out = Array.make count 0 in
+      Rice32.decode_into s ~pos:!pos ~len:l ~count out ~dst:0;
+      pos := !pos + l;
+      out
+    in
+    let anchors = stream (2 * n) in
+    let deltas = stream (2 * (np - n)) in
+    let left = len - !pos in
+    let text_total =
+      Array.fold_left (fun a l -> if l < 1 || l > left - a then fail "label body: texts beyond the body" else a + l) 0 text_len
+    in
+    if text_total <> left then fail "label body: %d bytes of text, %d left" text_total left;
+    let pts = Array1.create float32 c_layout (2 * np) in
+    let origin_x = float ox *. quantum and origin_y = float oy *. quantum in
+    (* The box of the points as read: rounding to f32 is monotonic, so the f32 of the
+       extreme grid values (no point read back, no box per point). *)
+    let min_x = ref max_int and min_y = ref max_int and max_x = ref min_int and max_y = ref min_int in
+    let ax = ref ox and ay = ref oy and d = ref 0 and p = ref 0 and t = ref !pos in
+    let step a z =
+      let v = a + unzigzag z in
+      if abs v >= grid_limit then fail "label body: coordinate %d beyond 2^28" v;
+      v
+    in
+    let emit x y =
+      pts.{2 * !p} <- float (x - ox) *. quantum;
+      pts.{(2 * !p) + 1} <- float (y - oy) *. quantum;
+      if x < !min_x then min_x := x;
+      if x > !max_x then max_x := x;
+      if y < !min_y then min_y := y;
+      if y > !max_y then max_y := y;
+      incr p
+    in
+    let labels =
+      Array.init n (fun i ->
+          ax := step !ax anchors.(2 * i);
+          ay := step !ay anchors.((2 * i) + 1);
+          let first = !p in
+          emit !ax !ay;
+          let x = ref !ax and y = ref !ay in
+          for _ = 2 to point_count.(i) do
+            x := step !x deltas.(!d);
+            y := step !y deltas.(!d + 1);
+            d := !d + 2;
+            emit !x !y
+          done;
+          let text = String.sub s !t text_len.(i) in
+          t := !t + text_len.(i);
+          let zoom c = if c = no_zoom then infinity else float c /. 100. in
+          if min_zoom.(i) >= no_zoom || max_zoom.(i) > no_zoom then fail "label %d: zoom codes %d, %d" i min_zoom.(i) max_zoom.(i);
+          let tp = type_piece.(i) in
+          if tp land 3 > 2 then fail "label %d: type %d" i (tp land 3);
+          {
+            cls = cls.(i);
+            priority = priority.(i);
+            min_zoom = zoom min_zoom.(i);
+            max_zoom = zoom max_zoom.(i);
+            text;
+            osm_type = tp land 3;
+            id = ids.(i);
+            piece = tp lsr 2;
+            point_first = first;
+            point_count = point_count.(i);
+          })
+    in
+    let f32 v = Int32.float_of_bits (Int32.bits_of_float v) in
+    let x v = origin_x +. f32 (float (v - ox) *. quantum) and y v = origin_y +. f32 (float (v - oy) *. quantum) in
+    let box =
+      if np = 0 then Map_chunk.empty_box
+      else { Map_chunk.min_x = x !min_x; min_y = y !min_y; max_x = x !max_x; max_y = y !max_y }
+    in
+    let t = { tier; origin_x; origin_y; box; labels; points = pts } in
+    check t;
+    t
+  with Bp32.Format_error e -> fail "label body: %s" e
+
+let read_v2 ~inflate src =
+  let n, pos = deflated_v2 src in
+  read_body_v2 (inflate ~length:n (src.sub_string ~pos ~len:(src.length - pos)))
+
+let read_any ?inflate src =
+  match stored_version src with
+  | 1 -> read src
+  | 2 -> (
+      match inflate with
+      | Some inflate -> read_v2 ~inflate src
+      | None -> fail "label chunk of version 2: no inflate given")
+  | v -> fail "label chunk: version %d" v
+
 (* ---- Styles ---- *)
 
 let style_floats s =

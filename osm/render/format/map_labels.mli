@@ -101,6 +101,89 @@ val check : ?classes:int -> t -> unit
     zooms in order; [osm_type] and [piece] in range; with [classes], classes below it.
     @raise Container.Format_error otherwise. *)
 
+(** {1 Format 2}
+
+    The label chunks of maps of chunk format 3 ([osmq render-chunks --format-v3]):
+    the same labels, their points on the grid of the tier's quantum, the fields packed,
+    the whole deflated ("Map Chunk Format v3", §6). As stored in the data file:
+
+    {v
+    offset  size     field
+    0       8        magic "OSMLABEL"
+    8       4        version: u32 = 2
+    12      varint   R: uleb128, the length of the body once inflated
+    ...     the rest a raw deflate stream (RFC 1951, no header), inflating to the R
+                     bytes of the body exactly, nothing after it
+    v}
+
+    The manifest's record of the chunk is unchanged: its [length] (and [prefix]) the
+    stored bytes, its hash theirs. [R] is at most 1032 times the deflate stream's length
+    (deflate's largest ratio): a reader refuses more before it inflates, and stops
+    inflating at [R] bytes.
+
+    The body (unsigned LEB128 varints; [N] labels, [P] points, [P] the sum of the
+    point counts):
+
+    {v
+    tier         u8
+    quantum      f64        the grid's step, Mercator metres (Chunk_build.v3_quantum)
+    origin       2 varints  zigzag x, y on the grid (frame coordinates / quantum)
+    N            varint
+    cls          N bytes
+    priority     N varints
+    min_zoom     N varints  zoom * 100
+    max_zoom     N varints  zoom * 100, 10000: none
+    text_length  N varints  at least 1
+    point_count  N varints  at least 1
+    type_piece   N varints  piece * 4 + OSM type (0 node, 1 way, 2 relation)
+    id           N varints  the OSM id, below 2^53
+    anchors      varint length, then a Rice32 stream of 2 N values: per label, the
+                 zigzag x and y deltas of its first point from the first point of the
+                 label before (of the first label: from the origin)
+    deltas       varint length, then a Rice32 stream of 2 (P - N) values: the zigzag
+                 deltas of every other point from the point before it
+    text         the texts, one after the other, to the end of the body
+    v}
+
+    The origin is the middle of the points' box on the grid ([(min + max) asr 1]).
+    Read, a chunk is a {!t} as format 1's: [origin_x] the origin times the quantum, the
+    points [(x - origin) * quantum] in [float32], the box that of the points as read; a
+    label's [point_first] the sum of the counts before it. Grid coordinates are at most
+    [2^28] in magnitude. *)
+
+val version_2 : int
+
+val zigzag : int -> int
+(** [2 v] for [v >= 0], [-2 v - 1] below. *)
+
+val stored_version : Container.source -> int
+(** The version of a label chunk (its magic checked). @raise Container.Format_error *)
+
+val body_v2 : tier:int -> quantum:float -> label array -> xs:int array -> ys:int array -> string
+(** The body of a chunk of format 2: the labels (their texts, fields and point counts;
+    [point_first] must follow from the counts) and their points on the grid ([xs],
+    [ys]). @raise Invalid_argument on values the format cannot hold. *)
+
+val stored_v2 : body:string -> deflated:string -> string
+(** The chunk as stored, given its body and the body deflated (raw, no header). *)
+
+val deflated_v2 : Container.source -> int * int
+(** [(r, pos)]: the length of the body and where its deflate stream starts, to the
+    chunk's end; checks the magic, version 2, and [r <= 1032 * (length - pos)].
+    @raise Container.Format_error *)
+
+val read_body_v2 : string -> t
+(** Reads (inflated) and {!check}s a body: every count against the bytes left before
+    it is used, the varints and Rice streams strictly (no trailing bytes), the texts
+    ending with the body. @raise Container.Format_error *)
+
+val read_v2 : inflate:(length:int -> string -> string) -> Container.source -> t
+(** {!deflated_v2}, [inflate] (exactly [length] bytes from the deflate stream, else
+    {!Container.Format_error}), {!read_body_v2}. *)
+
+val read_any : ?inflate:(length:int -> string -> string) -> Container.source -> t
+(** A label chunk of version 1 ({!read}) or 2 ({!read_v2}, which needs [inflate]). *)
+
 val compare_label : label -> label -> int
 (** The placement order: decreasing [priority], then increasing [osm_type], [id],
     [piece] (a total order on the labels of a tier, whose ids and pieces are unique). *)

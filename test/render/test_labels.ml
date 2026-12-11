@@ -276,6 +276,192 @@ let test_format () =
   check "2000 corrupted chunks: valid or Format_error" (!crashes = 0) (string_of_int !crashes);
   check "wrong magic rejected" (raises (fun () -> read_string ("OSMCHUNK" ^ String.sub s 8 (String.length s - 8)))) ""
 
+(* ---- Format 2 ---- *)
+
+(* A body of format 2 written field by field, whatever the values (Map_labels.body_v2
+   refuses invalid ones): for malformed bodies. *)
+let raw_body ?(tier = 2) ?(quantum = 1.) ?(ox = 0) ?(oy = 0) ?n ~cls ~prio ~minz ~maxz ~tlen ~pc ~tp ~ids ~anchors ~deltas
+    text =
+  let b = Buffer.create 256 in
+  let u = Map_format.Bp32.put_uleb_int b in
+  Buffer.add_char b (Char.chr tier);
+  let f = Bytes.create 8 in
+  Bytes.set_int64_le f 0 (Int64.bits_of_float quantum);
+  Buffer.add_bytes b f;
+  u (Map_labels.zigzag ox);
+  u (Map_labels.zigzag oy);
+  u (Option.value n ~default:(List.length cls));
+  List.iter (fun c -> Buffer.add_char b (Char.chr c)) cls;
+  List.iter (List.iter u) [ prio; minz; maxz; tlen; pc; tp ];
+  List.iter (fun v -> Map_format.Bp32.put_uleb128 b v) ids;
+  List.iter
+    (fun v ->
+      let s = Map_format.Rice32.encode (Array.of_list (List.map Map_labels.zigzag v)) in
+      u (String.length s);
+      Buffer.add_string b s)
+    [ anchors; deltas ];
+  Buffer.add_string b text;
+  Buffer.contents b
+
+let inflate = Osm_render.Deflate.inflate_raw
+
+let test_format_v2 () =
+  let c = chunk () in
+  let q = 0.1 in
+  (* Grid points: negative, large (near 2^28) and jumping by up to 2^29 - 2. *)
+  let lim = (1 lsl 28) - 1 in
+  let gx = [| 0; -5; 12; lim; -lim; 7; 3; -1; 100; 200; 1 lsl 20; -(1 lsl 20) |]
+  and gy = [| 1; 2; -3; -lim; lim; 0; 0; 9; -100; 50; 3; 4 |] in
+  (* Points one after the other (1 or 3 per label), the last id 2^53. *)
+  let next = ref 0 in
+  let labels =
+    Array.map
+      (fun (l : Map_labels.label) ->
+        let n = if l.piece mod 2 = 0 then 1 else 3 in
+        let l = { l with id = (if l.piece = 5 then 0x1p53 else l.id); point_first = !next; point_count = n } in
+        next := !next + n;
+        l)
+      c.labels
+  in
+  let body = Map_labels.body_v2 ~tier:3 ~quantum:q labels ~xs:gx ~ys:gy in
+  let r = Map_labels.read_body_v2 body in
+  let ox = (Array.fold_left min max_int gx + Array.fold_left max min_int gx) asr 1
+  and oy = (Array.fold_left min max_int gy + Array.fold_left max min_int gy) asr 1 in
+  let pts_ok = ref true in
+  Array.iteri
+    (fun i x ->
+      let f v = Int32.float_of_bits (Int32.bits_of_float v) in
+      if r.points.{2 * i} <> f (float (x - ox) *. q) || r.points.{(2 * i) + 1} <> f (float (gy.(i) - oy) *. q) then pts_ok := false)
+    gx;
+  check "label chunk v2: body round trip (fields, texts, ids up to 2^53; grid points to +-2^28, deltas to 2^29)"
+    (r.labels = labels && r.tier = 3 && r.origin_x = float ox *. q && r.origin_y = float oy *. q && !pts_ok)
+    "";
+  check "label chunk v2: body deterministic (its labels read, written again)"
+    (Map_labels.body_v2 ~tier:3 ~quantum:q r.labels ~xs:gx ~ys:gy = body)
+    "";
+  let box_ok =
+    let b = r.box in
+    let ok = ref true in
+    for i = 0 to 11 do
+      let x = r.origin_x +. r.points.{2 * i} and y = r.origin_y +. r.points.{(2 * i) + 1} in
+      if x < b.min_x || x > b.max_x || y < b.min_y || y > b.max_y then ok := false
+    done;
+    !ok && b.min_x = r.origin_x +. r.points.{2 * 4}
+  in
+  check "label chunk v2: box of the points as read" box_ok "";
+  (* With 31-bit ints (wasm_of_ocaml): the same values. *)
+  let saved = !Map_format.Rice32.For_testing.int_bits in
+  Map_format.Rice32.For_testing.int_bits := 31;
+  let r31 = Map_labels.read_body_v2 body in
+  Map_format.Rice32.For_testing.int_bits := saved;
+  check "label chunk v2: read with 31-bit Rice values" (r31.labels = r.labels) "";
+  let refused f = match f () with _ -> false | exception Invalid_argument _ -> true in
+  check "label chunk v2: writer refuses a coordinate of 2^28, a negative id, points out of order"
+    (refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q labels ~xs:(Array.map (fun v -> if v = lim then lim + 1 else v) gx) ~ys:gy)
+    && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q (Array.map (fun (l : Map_labels.label) -> { l with id = -1. }) labels) ~xs:gx ~ys:gy)
+    && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q (Array.map (fun (l : Map_labels.label) -> { l with point_first = 0 }) labels) ~xs:gx ~ys:gy))
+    "";
+  (* Stored: the header, then the body deflated. *)
+  let stored = Map_labels.stored_v2 ~body ~deflated:(Osm_render.Deflate.deflate_raw ~level:6 body) in
+  let src s = Container.source_of_string s in
+  check "label chunk v2: stored round trip (deflate, inflate), read_any of both versions"
+    (Map_labels.stored_version (src stored) = 2
+    && (Map_labels.read_v2 ~inflate (src stored)).labels = labels
+    && (Map_labels.read_any ~inflate (src stored)).labels = labels
+    && (Map_labels.read_any (src (Bytes.to_string (Map_labels.to_bytes c)))).labels = c.labels)
+    "";
+  check "label chunk v2: read_any without inflate refused" (raises (fun () -> Map_labels.read_any (src stored))) "";
+  (* Malformed bodies. *)
+  let one ?tier ?quantum ?ox ?oy ?n ?(cls = [ 0 ]) ?(prio = [ 5 ]) ?(minz = [ 100 ]) ?(maxz = [ 10000 ]) ?(tlen = [ 1 ])
+      ?(pc = [ 2 ]) ?(tp = [ 4 ]) ?(ids = [ 7L ]) ?(anchors = [ 1; 2 ]) ?(deltas = [ 3; -4 ]) ?(text = "A") () =
+    raw_body ?tier ?quantum ?ox ?oy ?n ~cls ~prio ~minz ~maxz ~tlen ~pc ~tp ~ids ~anchors ~deltas text
+  in
+  check "label chunk v2: a hand-written body reads"
+    (match Map_labels.read_body_v2 (one ()) with
+    | t -> Array.length t.labels = 1 && t.labels.(0).piece = 1 && t.labels.(0).max_zoom = infinity && t.labels.(0).point_count = 2
+    | exception _ -> false)
+    "";
+  let bad name s = check ("label chunk v2 rejected: " ^ name) (raises (fun () -> Map_labels.read_body_v2 s)) "" in
+  bad "quantum 0" (one ~quantum:0. ());
+  bad "quantum NaN" (one ~quantum:nan ());
+  bad "negative quantum" (one ~quantum:(-1.) ());
+  bad "origin beyond 2^28" (one ~ox:(1 lsl 28) ());
+  bad "a point beyond 2^28" (one ~ox:((1 lsl 28) - 1) ~anchors:[ 1; 0 ] ());
+  bad "more labels than the bytes hold" (one ~n:1000 ());
+  bad "zero labels with bytes left" (one ~n:0 ());
+  bad "min zoom code 10000" (one ~minz:[ 10000 ] ());
+  bad "max zoom code over 10000" (one ~maxz:[ 10001 ] ());
+  bad "zooms out of order" (one ~minz:[ 500 ] ~maxz:[ 400 ] ());
+  bad "OSM type 3" (one ~tp:[ 3 ] ());
+  bad "empty text" (one ~tlen:[ 0 ] ~text:"" ());
+  bad "text longer than the body" (one ~tlen:[ 2 ] ());
+  bad "a byte after the texts" (one ~text:"AB" ());
+  bad "invalid UTF-8" (one ~text:"\xff" ());
+  bad "no point" (one ~pc:[ 0 ] ~deltas:[] ());
+  bad "more points than the deltas" (one ~pc:[ 3 ] ());
+  bad "fewer points than the deltas" (one ~pc:[ 1 ] ());
+  bad "id of 2^53 + 1" (one ~ids:[ Int64.add 0x20000000000000L 1L ] ());
+  bad "id over 2^63" (one ~ids:[ -1L ] ());
+  bad "a point count beyond the bytes" (one ~pc:[ 1 lsl 40 ] ());
+  (* Every truncation and 2000 corruptions of a body: an error, never a crash. *)
+  let total f s =
+    match f s with
+    | _ -> true
+    | exception Container.Format_error _ -> true
+    | exception e ->
+        Printf.printf "     %s\n" (Printexc.to_string e);
+        false
+  in
+  let trunc_ok = ref true in
+  for k = 0 to String.length body - 1 do
+    if not (raises (fun () -> Map_labels.read_body_v2 (String.sub body 0 k))) then trunc_ok := false
+  done;
+  check (Printf.sprintf "label chunk v2: every truncation of the body (%d) rejected with Format_error" (String.length body)) !trunc_ok "";
+  let rnd = Random.State.make [| 7 |] in
+  let corrupt s =
+    let b = Bytes.of_string s in
+    for _ = 1 to 1 + Random.State.int rnd 4 do
+      Bytes.set b (Random.State.int rnd (Bytes.length b)) (Char.chr (Random.State.int rnd 256))
+    done;
+    Bytes.to_string b
+  in
+  let ok = ref 0 in
+  for _ = 1 to 2000 do
+    if total Map_labels.read_body_v2 (corrupt body) then incr ok
+  done;
+  check "label chunk v2: 2000 corrupted bodies: valid or Format_error" (!ok = 2000) (string_of_int (2000 - !ok));
+  (* The stored chunk: header, length and deflate stream. *)
+  let read s = Map_labels.read_v2 ~inflate (src s) in
+  let trunc_ok = ref true in
+  for k = 0 to String.length stored - 1 do
+    if not (raises (fun () -> read (String.sub stored 0 k))) then trunc_ok := false
+  done;
+  check (Printf.sprintf "label chunk v2: every truncation of the stored chunk (%d) rejected" (String.length stored)) !trunc_ok "";
+  let with_length n =
+    let b = Buffer.create 16 in
+    Map_format.Bp32.put_uleb_int b n;
+    let pos = ref 12 in
+    ignore (Map_format.Bp32.get_uleb_int stored ~pos);
+    String.sub stored 0 12 ^ Buffer.contents b ^ String.sub stored !pos (String.length stored - !pos)
+  in
+  let z = String.length stored - 12 - String.length (let b = Buffer.create 4 in Map_format.Bp32.put_uleb_int b (String.length body); Buffer.contents b) in
+  check "label chunk v2 rejected: inflated length one more, one less, over 1032 times the stream"
+    (raises (fun () -> read (with_length (String.length body + 1)))
+    && raises (fun () -> read (with_length (String.length body - 1)))
+    && raises (fun () -> Map_labels.deflated_v2 (src (with_length ((1032 * z) + 1))))
+    && not (raises (fun () -> Map_labels.deflated_v2 (src (with_length (1032 * z))))))
+    "";
+  check "label chunk v2 rejected: a byte after the deflate stream" (raises (fun () -> read (stored ^ "\000"))) "";
+  check "label chunk v2 rejected: version 3, magic"
+    (raises (fun () -> read (String.sub stored 0 8 ^ "\003" ^ String.sub stored 9 (String.length stored - 9)))
+    && raises (fun () -> read ("OSMCHUNK" ^ String.sub stored 8 (String.length stored - 8))))
+    "";
+  let ok = ref 0 in
+  for _ = 1 to 2000 do
+    if total read (corrupt stored) then incr ok
+  done;
+  check "label chunk v2: 2000 corrupted stored chunks: valid or Format_error" (!ok = 2000) (string_of_int (2000 - !ok))
+
 (* ---- Label classes and texts ---- *)
 
 let test_style () =
@@ -506,6 +692,7 @@ let () =
   test_placement ();
   test_chain ();
   test_format ();
+  test_format_v2 ();
   test_style ();
   test_isolation ();
   if !failures > 0 then begin

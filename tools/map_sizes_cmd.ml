@@ -348,9 +348,10 @@ let print_v3 (m : M.t) v3s =
         [ (V3.Raw, "Raw"); (V3.Open, "Open"); (V3.Closed, "Closed") ])
     m.tiers
 
-let map_sizes manifest every dump limit variants values triangles =
+let map_sizes manifest every dump limit variants values triangles label_variants =
   try
     let m = read_map manifest in
+    let label_variants = if label_variants then Some (Map_label_variants.create ~ntiers:(Array.length m.tiers)) else None in
     let triangles = if triangles then Some (Map_triangles.create m) else None in
     let variants =
       if variants || values <> None then begin
@@ -382,12 +383,18 @@ let map_sizes manifest every dump limit variants values triangles =
           if i mod every = 0 then begin
             Int64.of_float k.offset |> LargeFile.seek_in ic;
             let s = really_input_string ic k.length in
-            let c = C.read ~magic:Map_format.Map_labels.magic ~version:Map_format.Map_labels.version (C.source_of_string s) in
-            List.iter
-              (fun (e : C.entry) ->
-                let b = e.count * C.dtype_size e.dtype in
-                Hashtbl.replace label_sections e.name (b + Option.value ~default:0 (Hashtbl.find_opt label_sections e.name)))
-              (C.entries c)
+            let src = C.source_of_string s in
+            Option.iter
+              (fun a ->
+                Map_label_variants.chunk a ~tier ~stored:k.length
+                  (Map_format.Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw src))
+              label_variants;
+            let add name b = Hashtbl.replace label_sections name (b + Option.value ~default:0 (Hashtbl.find_opt label_sections name)) in
+            if Map_format.Map_labels.stored_version src = Map_format.Map_labels.version_2 then
+              List.iter (fun (name, b) -> add name b) (Map_label_variants.v2_sections src)
+            else
+              let c = C.read ~magic:Map_format.Map_labels.magic ~version:Map_format.Map_labels.version src in
+              List.iter (fun (e : C.entry) -> add e.name (e.count * C.dtype_size e.dtype)) (C.entries c)
           end
         end
         else if i mod every = 0 && (limit = 0 || !sampled < limit) then begin
@@ -508,6 +515,7 @@ let map_sizes manifest every dump limit variants values triangles =
     Printf.printf "label sections (sampled):";
     Hashtbl.iter (fun k v -> Printf.printf " %s %s MB;" k (fmt_mb v)) label_sections;
     print_newline ();
+    Option.iter Map_label_variants.print label_variants;
     (match dump with
     | None -> ()
     | Some dir ->
@@ -561,13 +569,22 @@ let cmd =
              the triangle codec's bytes; vertex cache misses of the drawn order and of Forsyth's) and the borders \
              shared between features by class: measurements, nothing changes.")
   in
+  let label_variants =
+    Arg.(
+      value & flag
+      & info [ "label-variants" ]
+          ~doc:
+            "Also code the label chunks otherwise (compact fields, points on the grid as varints, BP32 or Rice, \
+             grouped or by label, raw deflate at several levels; tools/map_label_variants.ml): measurements, not \
+             formats.")
+  in
   Cmd.v
     (Cmd.info "map-sizes"
        ~doc:
          "Where the bytes of a chunked map go: per tier, class group and class, the points, triangles, feature \
           arrays and overheads, duplicated points, and the bytes of the points coded as quantised deltas (and with \
           a rectangle prediction) at several quanta.")
-    Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values $ triangles)
+    Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values $ triangles $ label_variants)
 
 (* osmq map-index: a manifest of version 4, 5, 6 or 7 rewritten as version 6 (chunk
    format 2) or 7 (format 3) (the manifest and its index file of pages), the data file

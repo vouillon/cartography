@@ -755,7 +755,7 @@ let check_labels name (m : Map_manifest.t) src =
         List.init lt.label_count (fun j ->
             let i = lt.label_first + j in
             let c = m.chunks.(i) in
-            match Map_labels.read (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length) with
+            match Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length) with
             | l ->
                 (try Map_labels.check ~classes:(Array.length m.label_classes) l with Container.Format_error e -> fail "chunk %d: %s" i e);
                 if l.tier <> k then fail "chunk %d: tier %d filed under %d" i l.tier k;
@@ -983,6 +983,145 @@ let check_v3_rows name ~base db (m : Map_manifest.t) =
   if !grunewald > 0 then
     check (Printf.sprintf "%s: the Grünewald wood (relation 17875238) covered exactly in its %d rows" name !grunewald)
       (!grunewald_inexact = 0) (Printf.sprintf "%d rows not" !grunewald_inexact)
+
+(* The labels of the label chunks against the tier tables they come from
+   (render/labels<k>): every row in exactly one chunk and nothing else there, its fields
+   and text exact, its points from the row's: in a map of format 3 (label chunks of
+   format 2) on the grid of the tier's quantum, exactly the row's frame coordinates
+   rounded to it (as Tiers.grid_x), within half a quantum of them plus the float32
+   rounding of the point relative to the chunk's origin (reported); in a map of format
+   2, within that rounding (1 mm and 2^-24 relative) of them. Format 3: no label of a
+   chunk but its first is a jump from the labels before it (Chunk_build.jump on the
+   boxes of the manifest: the rows' points grown by their reach, Labels.reach), and the
+   chunks cut at a jump short of their size are counted. *)
+let check_label_source name db (m : Map_manifest.t) src =
+  let module T = Osm_render.Labels.Tier in
+  let v3 = m.chunk_format = 3 in
+  let rows = ref 0 and missing = ref 0 and extra = ref 0 and differ = ref 0 and off = ref 0 in
+  let max_d = ref 0. and max_resid = ref 0. and versions = ref [] in
+  let inner_jumps = ref 0 and jump_cuts = ref 0 in
+  Array.iteri
+    (fun k (lt : Map_manifest.label_tier) ->
+      let h = Hashtbl.create 4096 in
+      for i = lt.label_first to lt.label_first + lt.label_count - 1 do
+        let c = m.chunks.(i) in
+        let s = Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length in
+        let v = Map_labels.stored_version s in
+        if not (List.mem v !versions) then versions := v :: !versions;
+        let ch = Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw s in
+        Array.iter (fun (l : Map_labels.label) -> Hashtbl.replace h (l.osm_type, l.id, l.piece) (i, ch, l)) ch.labels
+      done;
+      let q = Chunk_build.v3_quantum k in
+      let zoom z = if z = infinity then z else Float.round (z *. 100.) /. 100. in
+      let margin = Chunk_build.jump_margin ~format_v3:false ~index:k Tiers.defaults.(k) in
+      let last = ref (-1) and run_box = ref (0., 0., 0., 0.) in
+      Q.scan (Db.table db (Printf.sprintf "render/labels%d" k) ~def:T.def)
+      |> Q.iter_rows (fun r ->
+          incr rows;
+          let key = (Row.get r T.osm_type, float (Row.get r T.osm_id), Row.get r T.piece) in
+          match Hashtbl.find_opt h key with
+          | None -> incr missing
+          | Some (i, (ch : Map_labels.t), (l : Map_labels.label)) ->
+              Hashtbl.remove h key;
+              let lons = Array.of_list (Row.get r T.lons) and lats = Array.of_list (Row.get r T.lats) in
+              let rx, ry =
+                Osm_render.Labels.reach Tiers.defaults.(k) ~cls:(Row.get r T.cls) ~min_zoom:(Row.get r T.min_zoom)
+                  ~text:(Row.get r T.text)
+              in
+              let xs = Array.map (Map_pack.x_of_lon m.frame) lons and ys = Array.map (Map_pack.y_of_lat m.frame) lats in
+              let box =
+                ( Array.fold_left Float.min infinity xs -. rx,
+                  Array.fold_left Float.min infinity ys -. ry,
+                  Array.fold_left Float.max neg_infinity xs +. rx,
+                  Array.fold_left Float.max neg_infinity ys +. ry )
+              in
+              if !last >= 0 && Chunk_build.jump ~margin !run_box box then
+                if i = !last then incr inner_jumps else incr jump_cuts;
+              (run_box :=
+                 if i <> !last then box
+                 else
+                   let x0, y0, x1, y1 = !run_box and a0, b0, a1, b1 = box in
+                   (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1));
+              last := i;
+              if
+                l.cls <> Row.get r T.cls || l.priority <> Row.get r T.priority
+                || l.min_zoom <> zoom (Row.get r T.min_zoom)
+                || l.max_zoom <> zoom (Row.get r T.max_zoom)
+                || l.text <> Row.get r T.text
+                || l.point_count <> Array.length lons
+              then incr differ
+              else
+                Array.iteri
+                  (fun j lon ->
+                    let p = l.point_first + j in
+                    let fx = ch.points.{2 * p} and fy = ch.points.{(2 * p) + 1} in
+                    let x = ch.origin_x +. fx and y = ch.origin_y +. fy in
+                    let sx = Map_pack.x_of_lon m.frame lon and sy = Map_pack.y_of_lat m.frame lats.(j) in
+                    let d = Float.max (Float.abs (x -. sx)) (Float.abs (y -. sy)) in
+                    max_d := Float.max !max_d (if v3 then d /. (q /. 2.) else d);
+                    let rounding = 1e-3 +. (Float.max (Float.abs fx) (Float.abs fy) *. 6e-8) in
+                    if v3 then begin
+                      let gx = Float.round (sx /. q) and gy = Float.round (sy /. q) in
+                      let resid = Float.max (Float.abs (x -. (gx *. q))) (Float.abs (y -. (gy *. q))) in
+                      max_resid := Float.max !max_resid resid;
+                      if Float.round (x /. q) <> gx || Float.round (y /. q) <> gy || d > (q /. 2.) +. rounding then incr off
+                    end
+                    else if d > rounding then incr off)
+                  lons);
+      extra := !extra + Hashtbl.length h)
+    m.label_tiers;
+  let versions = List.sort compare !versions in
+  check
+    (Printf.sprintf
+       "%s: label chunks (version%s %s) hold the tier tables' labels exactly (%d rows; points: largest distance %.4f %s, float32 residual from the grid %.2e m)"
+       name
+       (if List.length versions > 1 then "s" else "")
+       (String.concat ", " (List.map string_of_int versions))
+       !rows !max_d (if v3 then "half quanta" else "m") !max_resid)
+    (!missing = 0 && !extra = 0 && !differ = 0 && !off = 0
+    && versions = if v3 then [ Map_labels.version_2 ] else [ Map_labels.version ])
+    (Printf.sprintf "%d missing, %d extra, %d differ, %d points off" !missing !extra !differ !off);
+  if v3 then begin
+    check
+      (Printf.sprintf "%s: no jump inside a label chunk (%d label chunks end before one)" name !jump_cuts)
+      (!inner_jumps = 0) (Printf.sprintf "%d jumps inside label chunks" !inner_jumps);
+    (* The largest label chunk truncated anywhere, and corrupted: Format_error, never
+       another exception. *)
+    let lt = m.label_tiers.(Array.length m.label_tiers - 1) in
+    let i = ref lt.label_first in
+    for j = lt.label_first to lt.label_first + lt.label_count - 1 do
+      if m.chunks.(j).length > m.chunks.(!i).length then i := j
+    done;
+    let c = m.chunks.(!i) in
+    let s = (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length).sub_string ~pos:0 ~len:c.length in
+    let read s = Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw (Container.source_of_string s) in
+    let other = ref 0 and accepted = ref 0 in
+    let try_ s =
+      match read s with
+      | _ -> incr accepted
+      | exception Container.Format_error _ -> ()
+      | exception e ->
+          incr other;
+          Printf.printf "     %s\n" (Printexc.to_string e)
+    in
+    for n = 0 to c.length - 1 do
+      try_ (String.sub s 0 n)
+    done;
+    let truncated_accepted = !accepted in
+    let rnd = Random.State.make [| 11 |] in
+    for _ = 1 to 500 do
+      let b = Bytes.of_string s in
+      for _ = 1 to 1 + Random.State.int rnd 4 do
+        Bytes.set b (Random.State.int rnd c.length) (Char.chr (Random.State.int rnd 256))
+      done;
+      try_ (Bytes.to_string b)
+    done;
+    check
+      (Printf.sprintf "%s: label chunk %d (%d bytes): every truncation rejected, 500 corruptions valid or Format_error (%d valid)"
+         name !i c.length (!accepted - truncated_accepted))
+      (truncated_accepted = 0 && !other = 0)
+      (Printf.sprintf "%d truncations accepted, %d other exceptions" truncated_accepted !other)
+  end
 
 let check_map ?(v3 = false) name db ~tables ~dir =
   let base = name in
@@ -1298,6 +1437,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
   done;
   check (Printf.sprintf "%s: tree search = brute force (1000 boxes, %d hits)" name !hits) !ok "";
   check_labels name m src;
+  check_label_source name db m src;
   (m, stats, file, read_file manifest)
 
 (* The lines joined end to end (render/lines, render/line_chains, written by

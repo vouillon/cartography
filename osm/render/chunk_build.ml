@@ -71,7 +71,14 @@ type tier_stats = {
   fills : fill_stats;
 }
 
-type label_stats = { labels : int; label_points : int; label_chunks : int; label_chunk_bytes : int; text_bytes : int }
+type label_stats = {
+  labels : int;
+  label_points : int;
+  label_chunks : int;
+  label_chunk_bytes : int;
+  text_bytes : int;
+  label_jump_cuts : int;
+}
 
 type stats = {
   lines : Line_merge.stats option;
@@ -538,6 +545,33 @@ let encode_labels ~tier labels : Map_labels.t =
     points = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout (Grow.to_array pts);
   }
 
+(* Format 2 (maps of format 3): the points on the tier's grid ({!Tiers.grid_x}, from
+   their frame coordinates), the body deflated at level 6 (level 9: 0.01% smaller on
+   Luxembourg; bench/m10-france.md, "Label chunks in format 2"). The chunk returned is
+   the body as the client reads it. *)
+let label_deflate_level = 6
+
+let encode_labels_v2 ~tier ~quantum labels =
+  let n = List.fold_left (fun a l -> a + Array.length l.lxs) 0 labels in
+  let xs = Array.make n 0 and ys = Array.make n 0 in
+  let first = ref 0 in
+  let labels =
+    List.map
+      (fun l ->
+        Array.iteri
+          (fun i x ->
+            xs.(!first + i) <- Float.to_int (Float.round (x /. quantum));
+            ys.(!first + i) <- Float.to_int (Float.round (l.lys.(i) /. quantum)))
+          l.lxs;
+        let lb = { l.label with point_first = !first; point_count = Array.length l.lxs } in
+        first := !first + Array.length l.lxs;
+        lb)
+      labels
+  in
+  let body = Map_labels.body_v2 ~tier ~quantum (Array.of_list labels) ~xs ~ys in
+  let chunk = Map_labels.read_body_v2 body in
+  (chunk, Map_labels.stored_v2 ~body ~deflated:(Deflate.deflate_raw ~level:label_deflate_level body))
+
 (* ---- The map ---- *)
 
 (* Per-domain triangulation timer and fill counts: avoids contending on a single shared
@@ -917,12 +951,24 @@ let build ?(options = default_options) db tables ~manifest ~data =
         (fun index table ->
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 in
+          let pending_box = ref (0., 0., 0., 0.) and label_jump_cuts = ref 0 in
+          (* Format v3: cuts at jumps too, as the geometry chunks (the labels' rows are in
+             frame metres in both formats, the boxes those of the manifest; bench/m10-france.md,
+             "Label chunks in format 2"). *)
+          let label_jumps = options.format_v3 in
+          let margin = jump_margin ~format_v3:false ~index options.tiers.(index) in
           let n_labels = ref 0 and n_points = ref 0 and n_bytes = ref 0 and n_text = ref 0 in
           let emit () =
             if !pending <> [] then begin
-              let chunk = encode_labels ~tier:index (List.rev !pending) in
+              let chunk, bytes =
+                if options.format_v3 then
+                  let chunk, s = encode_labels_v2 ~tier:index ~quantum:(v3_quantum index) (List.rev !pending) in
+                  (chunk, Bytes.unsafe_of_string s)
+                else
+                  let chunk = encode_labels ~tier:index (List.rev !pending) in
+                  (chunk, Map_labels.to_bytes chunk)
+              in
               Map_labels.check ~classes:Label_style.count chunk;
-              let bytes = Map_labels.to_bytes chunk in
               let len = Bytes.length bytes in
               let pad = ((!offset + 63) / 64 * 64) - !offset in
               output_string oc (String.make pad '\000');
@@ -999,7 +1045,26 @@ let build ?(options = default_options) db tables ~manifest ~data =
                      }
                    in
                    let lb = label_bytes l in
-                   if !pending <> [] && !pending_bytes + lb > options.label_bytes then emit ();
+                   let box =
+                     let tr = options.tiers.(index) in
+                     let rx, ry = Labels.reach tr ~cls:l.label.cls ~min_zoom:l.label.min_zoom ~text:l.label.text in
+                     ( Array.fold_left Float.min infinity l.lxs -. rx,
+                       Array.fold_left Float.min infinity l.lys -. ry,
+                       Array.fold_left Float.max neg_infinity l.lxs +. rx,
+                       Array.fold_left Float.max neg_infinity l.lys +. ry )
+                   in
+                   if !pending <> [] then begin
+                     if !pending_bytes + lb > options.label_bytes then emit ()
+                     else if label_jumps && jump ~margin !pending_box box then begin
+                       incr label_jump_cuts;
+                       emit ()
+                     end
+                   end;
+                   (pending_box :=
+                      if !pending = [] then box
+                      else
+                        let x0, y0, x1, y1 = !pending_box and a0, b0, a1, b1 = box in
+                        (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1));
                    pending := l :: !pending;
                    pending_bytes := !pending_bytes + lb
                  done))
@@ -1011,7 +1076,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
           label_nodes := Map_manifest.levels ~fanout:options.fanout boxes :: !label_nodes;
           label_tiers := { Map_manifest.label_first = first; label_count = count } :: !label_tiers;
           label_stats :=
-            { labels = !n_labels; label_points = !n_points; label_chunks = count; label_chunk_bytes = !n_bytes; text_bytes = !n_text }
+            {
+              labels = !n_labels;
+              label_points = !n_points;
+              label_chunks = count;
+              label_chunk_bytes = !n_bytes;
+              text_bytes = !n_text;
+              label_jump_cuts = !label_jump_cuts;
+            }
             :: !label_stats)
         label_tables);
   let label_seconds = Sys.time () -. c0 in

@@ -133,8 +133,25 @@ byte as before); its chunk records have a ninth value, `prefix`, the length of t
 geometry prefix (a label chunk's length), `chunk_hash` is the BLAKE2b-128 of the prefix
 and a `tail_hash` section holds that of the tail (of `""` for a label chunk), in the
 pages too. A version 6 manifest of format 3 is refused (rebuild); version 5 is still
-read, as format 2, and a client refuses a chunk format it does not know. Label chunks
-are unchanged.
+read, as format 2, and a client refuses a chunk format it does not know.
+
+*Label chunks of format 3* (since 2026-12-11; the spec's §6): `OSMLABEL` version 2
+(`osm/render/format/map_labels.mli`): the magic, the version, the body's length (a
+varint), then the body in raw deflate (level 6, camlzip at build time). The body is
+columns: the tier, the quantum, an origin on the tier's grid, then per label its class,
+priority, zoom codes, text length, point count, OSM type and piece, the ids as plain
+varints, the points on the grid in two Rice streams (each label's first point from the
+previous one's, then the deltas along the label), and the texts. Points move by at most
+half a quantum (0.05 m at tier 3). Format 3 also cuts label chunks where the next labels'
+box jumps away (`Chunk_build.jump`), as it cuts geometry chunks. Luxembourg's label chunks
+take 0.96 MB instead of 3.07 MB. The manifest is unchanged: its record's length is the
+stored (deflated) length, its `prefix` that length too, and the chunk's version says the
+format, so a format-3 map built before still loads (label chunks of version 1). The client
+inflates with `DecompressionStream('deflate-raw')` (`inflate.mli`, which refuses a
+stream longer or shorter than the length in the header), then reads the body in OCaml
+(`Map_labels.read_body_v2`, strict); the chunk stays loading meanwhile, and a reset drops
+an inflation still running. The offline store keeps the deflated bytes (the hash is
+theirs). See `bench/m10-france.md`, "Label chunks in format 2".
 
 The client fetches a chunk's first `prefix` bytes only (ranges of several chunks are
 still coalesced across gaps of up to 32 kB, so a tail between two wanted chunks is
@@ -294,7 +311,8 @@ whose ways of one class and text are joined end to end (`Line_merge`, keyed by t
 across bridges) so that a street is one label path. Per tier, the labels whose zooms
 meet the tier's, line paths simplified at a pixel of the tier's detail zoom, dropped when
 shorter than their text, and cut into pieces of 1024 pixels; sorted by the tiers' key
-(Hilbert in Web Mercator) and stored as label chunks (cut by size only) (`osm/render/format/map_labels.mli`) after the geometry chunks
+(Hilbert in Web Mercator) and stored as label chunks (cut by size only; in format 3 also
+at jumps, and deflated: above) (`osm/render/format/map_labels.mli`) after the geometry chunks
 of the data file, with their own tree per tier in the manifest. Only `name` is shipped:
 `name:xx` would need a choice of language at build time (one map per language) or
 several texts per label (larger chunks, and the client choosing); neither is done.
@@ -679,7 +697,8 @@ read too, not only its length), `sw=0` (no service worker).
 **Keys: content, not byte ranges.** A map or label chunk is stored under `m` + the
 BLAKE2b-128 of its bytes, which the map manifest already carries (`chunk_hash`; for a
 chunk of format 3, of its geometry prefix: the store holds prefixes only, the bytes
-drawing needs, and downloaded regions too); a
+drawing needs, and downloaded regions too; a label chunk of version 2 is stored deflated,
+as served, and inflated each time it is read); a
 routing chunk under `r` + its hash64, which the `.rcells` manifest carries (and which
 `rt_cells_load` checks). A key names exactly one content: a chunk unchanged by a
 regeneration is still valid, a changed one has another key, so a regenerated map can
@@ -957,10 +976,14 @@ for pixel once settled; tiers 1 and 2 against the full data (measured only).
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
 paths skipped; the label chunk format round trip, rejected chunks, every truncation and
-2,000 corrupted chunks failing cleanly; texts and classes) and, in `test_chunks`, the
-label chunks of Monaco and Liechtenstein (read and checked, in their tier and box, ids
-unique per tier, no road segment twice for a name, expected places and roads in the
-expected tiers, placement of real labels independent of order, byte-identical rebuild).
+2,000 corrupted chunks failing cleanly; texts and classes; the same for version 2, bodies
+and stored chunks, with extreme coordinates and ids, and a reader of 31-bit ints) and, in
+`test_chunks`, the label chunks of Monaco and Liechtenstein (read and checked, in their
+tier and box, ids unique per tier, no road segment twice for a name, expected places and
+roads in the expected tiers, placement of real labels independent of order, byte-identical
+rebuild; every row of the label tables in exactly one chunk, fields and texts exact, in
+format 3 points on the grid within half a quantum, no jump inside a chunk, and the largest
+chunk's truncations and corruptions failing cleanly).
 `web/test/smoke.sh` checks expected texts drawn (`__map.labels()`) in both builds:
 Luxembourg's capital at country zoom and a street at street zoom, Monaco, and the
 synthetic map of many scripts built from `web/test/scripts_map.py` (its docstring gives

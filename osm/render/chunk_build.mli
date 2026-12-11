@@ -37,7 +37,12 @@
     the chunk are all rings, [Closed]; a fill alone, [Raw] (one part per feature, its
     rings one run); else [Open], an outline's ring then storing its closing vertex. The
     GPU points unpacked are those of format 2's layout ({!point_layout}), so chunks are
-    cut at the same estimated sizes.
+    cut at the same estimated sizes. The label chunks are of format 2
+    ({!Map_format.Map_labels}: points on the tier's grid, compact, deflated), cut at the
+    same estimated sizes (format 1's bytes) and also at jumps as the geometry chunks
+    ({!jump}, the margin in Mercator metres, the boxes those of the manifest: the labels'
+    points grown by their reach); a map of format 2 keeps label chunks of format 1, cut by
+    size alone, as before.
 
     The output depends only on the database's tables and the options: the same input
     gives byte-identical files. *)
@@ -121,6 +126,7 @@ type label_stats = {
   label_chunks : int;
   label_chunk_bytes : int;
   text_bytes : int;
+  label_jump_cuts : int;  (** Format v3: label chunks cut at a jump ({!jump}). *)
 }
 
 type stats = {

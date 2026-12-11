@@ -124,6 +124,8 @@ type t = {
   mutable store_hits : int;
   mutable store_bytes : float;
   mutable stale : int;
+  mutable inflating : int;  (** Label chunks of format 2 being inflated. *)
+  mutable generation : int;  (** Incremented by {!reset}: an inflation of before is dropped. *)
 }
 
 let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1) ?(hysteresis = 0.3)
@@ -180,6 +182,8 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     store_hits = 0;
     store_bytes = 0.;
     stale = 0;
+    inflating = 0;
+    generation = 0;
   }
 
 let manifest t = t.m
@@ -225,6 +229,9 @@ let evict t =
 (* Reads from the store at a time: each costs the worker about half a millisecond. *)
 let store_reads = 16
 
+let error_text e : string =
+  Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
+
 let finish t r status =
   r.status <- status;
   t.live <- List.filter (fun x -> x != r) t.live
@@ -251,20 +258,92 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
               (Map_chunk_v3.points h) (Map_chunk_v3.features h) len e.points e.features));
     h
   in
+  let timed = ref true in
   (if Map_manifest.is_label_chunk t.m i then
-     match
-       let l = Map_labels.read (sub ()) in
-       Map_labels.check ~classes:(Array.length t.m.label_classes) l;
-       l
-     with
-     | l ->
-         read_ms := now () -. t0;
-         t.states.(i) <- Labels l;
-         (* The decoded labels and their strings: about twice the chunk. *)
-         Lru.add t.lru i ~bytes:(2 * len)
+     match Map_labels.stored_version (sub ()) with
      | exception Container.Format_error msg ->
          t.states.(i) <- Absent;
          Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
+     | v when v = Map_labels.version_2 -> (
+         (* Format 2 (maps of format 3): the deflate stream copied out of the buffer
+            (which may hold a whole range), inflated by the browser, then read; the chunk
+            stays [Loading] meanwhile, its timing recorded at the end (decode_ms: the
+            inflation, from its start to its end; read_ms: the reading on this thread,
+            before and after). *)
+         match Map_labels.deflated_v2 (sub ()) with
+         | exception Container.Format_error msg ->
+             t.states.(i) <- Absent;
+             Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
+         | n, p ->
+             timed := false;
+             let z = new%js Typed_array.uint8Array_fromBuffer (buf##slice (pos + p) (pos + len)) in
+             let generation = t.generation in
+             let t1 = now () in
+             t.inflating <- t.inflating + 1;
+             (* Once only (an exception in the reading below reaches the [catch] too):
+                whether the result is still wanted. *)
+             let pending = ref true in
+             let finish () =
+               let first = !pending in
+               if first then t.inflating <- t.inflating - 1;
+               pending := false;
+               first && generation = t.generation && match t.states.(i) with Loading -> true | _ -> false
+             in
+             let failed msg =
+               t.states.(i) <- Absent;
+               Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
+             in
+             ignore
+               (Inflate.raw z ~length:n
+               |> Promise.map (fun body ->
+                   let t2 = now () in
+                   if finish () then begin
+                     (match
+                        let l = Map_labels.read_body_v2 body in
+                        Map_labels.check ~classes:(Array.length t.m.label_classes) l;
+                        l
+                      with
+                     | l ->
+                         t.states.(i) <- Labels l;
+                         (* The decoded labels and their strings: about twice the body. *)
+                         Lru.add t.lru i ~bytes:(2 * n)
+                     | exception Container.Format_error msg -> failed msg);
+                     let t3 = now () in
+                     t.timings <-
+                       {
+                         chunk = i;
+                         length = len;
+                         triangles = 0;
+                         read_ms = t1 -. t0 +. (t3 -. t2);
+                         decode_ms = t2 -. t1;
+                         upload_ms = 0.;
+                         check_ms = 0.;
+                         at = t0;
+                         nth;
+                       }
+                       :: t.timings;
+                     t.on_change ()
+                   end)
+               |> Promise.catch (fun e ->
+                   if finish () then begin
+                     failed (Printf.sprintf "inflating: %s" (error_text e));
+                     t.on_change ()
+                   end;
+                   Promise.resolve ())))
+     | _ -> (
+         match
+           let l = Map_labels.read (sub ()) in
+           Map_labels.check ~classes:(Array.length t.m.label_classes) l;
+           l
+         with
+         | l ->
+             read_ms := now () -. t0;
+             t.states.(i) <- Labels l;
+             (* The decoded labels and their strings: about twice the chunk. *)
+             Lru.add t.lru i ~bytes:(2 * len)
+         | exception Container.Format_error msg ->
+             t.states.(i) <- Absent;
+             Gl.report (Printf.sprintf "label chunk %d: %s" i msg))
    else
      (* The chunk format is the manifest's: format 3 with the wasm decoder, its head
         only, then points and triangles in one call (upload_v3); with the OCaml one
@@ -306,6 +385,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
      | exception Container.Format_error msg ->
          t.states.(i) <- Absent;
          Gl.report (Printf.sprintf "chunk %d: %s" i msg));
+  if !timed then begin
   let dt = now () -. t0 in
   t.uploads <- t.uploads + 1;
   t.upload_ms <- t.upload_ms +. dt;
@@ -325,6 +405,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
       nth;
     }
     :: t.timings
+  end
 
 let meets (a : Map_chunk.box) (b : Map_chunk.box) =
   a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
@@ -380,9 +461,6 @@ let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
 
 (* One chunk in a buffer of its own (from the store, or cut out and checked by it). *)
 let receive_own t i (buf : Typed_array.arrayBuffer Js.t) = enqueue t i buf (Pack_source.of_array_buffer buf) ~pos:0
-
-let error_text e : string =
-  Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
 (* A failed fetch: the chunk waits 1 s, then 2, 4... up to 30 s before it is asked again
    (offline, every update would otherwise ask again at once, and report again). *)
@@ -700,7 +778,7 @@ let stats t =
   }
 
 let settled t =
-  t.live = [] && t.queue = [] && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
+  t.live = [] && t.queue = [] && t.inflating = 0 && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
 let timings t = List.rev t.timings
 let deliveries t = List.rev t.deliveries
 
@@ -710,6 +788,7 @@ let clear_timings t =
 let forget_tier t = t.tier <- None
 
 let reset t =
+  t.generation <- t.generation + 1;
   t.queue <- [];
   List.iter
     (fun r ->

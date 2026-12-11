@@ -208,8 +208,10 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
       Array.iteri
         (fun k (s : Chunk_build.label_stats) ->
           if stats.label_sources <> None then
-            Printf.printf "label tier %d: %d labels, %d points, %d chunks, %s (text %s)\n" k s.labels s.label_points
-              s.label_chunks (mb s.label_chunk_bytes) (kb s.text_bytes))
+            Printf.printf "label tier %d: %d labels, %d points, %d chunks%s, %s (text %s)\n" k s.labels s.label_points
+              s.label_chunks
+              (if format_v3 then Printf.sprintf " (format 2, %d cut at a jump)" s.label_jump_cuts else "")
+              (mb s.label_chunk_bytes) (kb s.text_bytes))
         stats.label_tiers)
 
 let render_chunks_cmd =
