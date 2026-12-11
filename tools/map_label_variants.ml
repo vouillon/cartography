@@ -274,9 +274,9 @@ let print t =
 (* The parts of a label chunk of format 2 (Map_labels): the stored bytes (head and
    deflate stream), and the body once inflated, by section, its sections' sum the body's
    length. The chunk is read first (Map_labels.read_v2: checked), then walked. *)
-let v2_sections (src : Map_format.Container.source) =
+let v2_sections ?icons (src : Map_format.Container.source) =
   let inflate = Osm_render.Deflate.inflate_raw in
-  let c = L.read_v2 ~inflate src in
+  let c = L.read_v2 ?icons ~inflate src in
   let n, pos = L.deflated_v2 src in
   let s = inflate ~length:n (src.sub_string ~pos ~len:(src.length - pos)) in
   let nl = Array.length c.labels in

@@ -37,8 +37,9 @@ type entry = {
   h : int;  (** Device pixels in the atlas. *)
 }
 
-val create : ?rows:int -> Gl.ctx -> Map_format.Map_labels.style array -> t
-(** [rows]: the atlas's height in pixels, instead of 1024 or 2048 (tests). *)
+val create : ?rows:int -> ?icons:Map_format.Map_manifest.icon array -> Gl.ctx -> Map_format.Map_labels.style array -> t
+(** [rows]: the atlas's height in pixels, instead of 1024 or 2048 (tests). [icons]: those
+    of the manifest (points of interest). *)
 
 val set_dpr : t -> float -> bool
 (** The device pixel ratio to rasterise at; [true] if it changed (the atlas and the
@@ -59,6 +60,16 @@ val find : t -> cls:int -> string -> entry option
 val get : t -> cls:int -> string -> entry option
 (** The label's image, rasterised if needed (uploaded by the next {!flush}); [None] when
     the atlas is full (or the image larger than the atlas). *)
+
+val find_icon : t -> int -> entry option
+(** The image of an icon (an index into [icons]) if in the atlas. *)
+
+val get_icon : t -> int -> entry option
+(** The image of an icon, rasterised if needed: its SVG path (a [Path2D]) scaled to
+    [icon_px] times the pixel ratio and centred, filled in red over its halo in green (a
+    stroke of [icon_halo_px] on both sides, and the fill), as a text: the shader colours
+    it with the class's colours. One image per icon, shared by every class that has it.
+    [None] when the atlas is full. *)
 
 val flush : t -> unit
 (** Uploads the columns drawn since the last flush, per shelf. The canvas draws when it

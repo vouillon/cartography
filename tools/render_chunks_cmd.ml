@@ -25,7 +25,7 @@ let memory (m : Memory.usage) =
     (gb (m.file + m.shmem)) (gb m.reserved)
 
 let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb format_v3 check_fills work
-    memory_budget domains =
+    memory_budget domains no_pois poi_label_kb =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -73,6 +73,9 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           format_v3;
           (* The oracle costs about 2% of a build: on by default with format v3 only. *)
           check_fills = Option.value check_fills ~default:format_v3;
+          (* Points of interest: with format v3, unless --no-pois. *)
+          pois = format_v3 && labels && not no_pois;
+          poi_label_bytes = poi_label_kb * 1024;
         }
       in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
@@ -212,7 +215,28 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
               s.label_chunks
               (if format_v3 then Printf.sprintf " (format 2, %d cut at a jump)" s.label_jump_cuts else "")
               (mb s.label_chunk_bytes) (kb s.text_bytes))
-        stats.label_tiers)
+        stats.label_tiers;
+      Option.iter
+        (fun (s : Osm_render.Pois.stats) ->
+          let module PS = Osm_render.Poi_style in
+          Printf.printf "points of interest: %d rows, from %d nodes and %d areas; %d nodes dropped in an area of their category, %d stops merged\n"
+            s.rows s.nodes s.areas s.dropped_nodes s.merged_stops;
+          Printf.printf "  left out: unnamed %d (group 1), %d (2), %d (3); %d place nodes, %d areas labelled as water, parks or woods\n"
+            s.unnamed.(1) s.unnamed.(2) s.unnamed.(3) s.places s.labelled_areas;
+          Printf.printf "  unnamed parking areas of at least 0, 500, 1000, 2500, 5000 m2: %s\n"
+            (String.concat ", " (Array.to_list (Array.map string_of_int s.unnamed_parkings)));
+          for g = 1 to 3 do
+            let cats = List.filter (fun c -> PS.categories.(c).group = g) (List.init PS.count Fun.id) in
+            let total = List.fold_left (fun a c -> let r, _, _ = s.per_category.(c) in a + r) 0 cats in
+            Printf.printf "  group %d: %d: %s\n" g total
+              (String.concat ", "
+                 (List.map
+                    (fun c ->
+                      let r, nm, ar = s.per_category.(c) in
+                      Printf.sprintf "%s %d (%d named, %d areas)" PS.categories.(c).name r nm ar)
+                    cats))
+          done)
+        stats.poi_sources)
 
 let render_chunks_cmd =
   let out =
@@ -269,8 +293,9 @@ let render_chunks_cmd =
       value & flag
       & info [ "format-v3" ]
           ~doc:
-            "Emit geometry chunks in map chunk format v3 (experimental), in a manifest of version 8 (content \
-             hashes SHA-256/128; without this flag, version 6 and BLAKE2b-128).")
+            "Emit geometry chunks in map chunk format v3 (experimental), in a manifest of version 9 with the \
+             points of interest (version 8 with --no-pois; content hashes SHA-256/128; without this flag, version \
+             6 and BLAKE2b-128, no points of interest).")
   in
   let check_fills =
     Arg.(
@@ -290,6 +315,18 @@ let render_chunks_cmd =
   in
   let memory = Arg.(value & opt (some string) None & info [ "memory" ] ~docv:"SIZE" ~doc:"Memory budget of the engine.") in
   let domains = Arg.(value & opt (some int) None & info [ "domains" ] ~docv:"N" ~doc:"Domains running the queries.") in
+  let no_pois =
+    Arg.(
+      value & flag
+      & info [ "no-pois" ]
+          ~doc:"With --format-v3: no points of interest (a manifest of version 8, as before them).")
+  in
+  let poi_label_kb =
+    Arg.(
+      value & opt int 8
+      & info [ "poi-label-kb" ] ~docv:"KB"
+          ~doc:"Target size of a label chunk of points of interest (as --label-kb: before compression).")
+  in
   Cmd.v
     (Cmd.info "render-chunks"
        ~doc:
@@ -299,11 +336,13 @@ let render_chunks_cmd =
           (which way is in which line). Filled areas are triangulated at build time and their triangles coded \
           with two bits each (decoded to indices by the client). Labels (place names, named roads joined by name, \
           rivers, named water and parks) are stored per tier in label chunks after the geometry, with the tables \
-          render/labels, render/labels<k>, render/label_ways and render/label_chains.")
+          render/labels, render/labels<k>, render/label_ways and render/label_chains. With --format-v3, points \
+          of interest (an icon and a name) in two label sets of the last tier, with the tables render/pois and \
+          render/poi_labels<k>.")
     Term.(
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
       $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ labels $ label_kb $ format_v3
-      $ check_fills $ work $ memory $ domains)
+      $ check_fills $ work $ memory $ domains $ no_pois $ poi_label_kb)
 
 let cmds = [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd ]

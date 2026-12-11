@@ -70,7 +70,9 @@ type label = {
   priority : int;
   min_zoom : float;
   max_zoom : float;  (** [infinity]: none. *)
-  text : string;  (** UTF-8, valid, not empty. *)
+  text : string;
+      (** UTF-8, valid, not empty; empty in format 2 for a label of a class with an icon
+          (a point of interest drawn as an icon alone, manifest version 9). *)
   osm_type : int;  (** 0 node, 1 way, 2 relation. *)
   id : float;  (** The OSM id. *)
   piece : int;
@@ -95,11 +97,12 @@ val to_bytes : t -> bytes
 val read : Container.source -> t
 (** Reads and {!check}s a label chunk. @raise Container.Format_error *)
 
-val check : ?classes:int -> t -> unit
+val check : ?classes:int -> ?icons:int array -> t -> unit
 (** Section sizes, every label's points within [points] (one for a point label, at least
-    one), its text within [text], valid UTF-8 and not empty; coordinates finite;
-    zooms in order; [osm_type] and [piece] in range; with [classes], classes below it.
-    @raise Container.Format_error otherwise. *)
+    one), its text within [text], valid UTF-8 and not empty (but for a class with an icon
+    in [icons], the icon of each class or [-1]: {!Map_manifest}'s [class_icon]); coordinates
+    finite; zooms in order; [osm_type] and [piece] in range; with [classes], classes below
+    it. @raise Container.Format_error otherwise. *)
 
 (** {1 Format 2}
 
@@ -133,7 +136,8 @@ val check : ?classes:int -> t -> unit
     priority     N varints
     min_zoom     N varints  zoom * 100
     max_zoom     N varints  zoom * 100, 10000: none
-    text_length  N varints  at least 1
+    text_length  N varints  at least 1 (0: an icon alone, for a class with an icon,
+                            manifest version 9, December 12, 2026)
     point_count  N varints  at least 1
     type_piece   N varints  piece * 4 + OSM type (0 node, 1 way, 2 relation)
     id           N varints  the OSM id, below 2^53
@@ -159,10 +163,11 @@ val zigzag : int -> int
 val stored_version : Container.source -> int
 (** The version of a label chunk (its magic checked). @raise Container.Format_error *)
 
-val body_v2 : tier:int -> quantum:float -> label array -> xs:int array -> ys:int array -> string
+val body_v2 : ?icons:int array -> tier:int -> quantum:float -> label array -> xs:int array -> ys:int array -> string
 (** The body of a chunk of format 2: the labels (their texts, fields and point counts;
     [point_first] must follow from the counts) and their points on the grid ([xs],
-    [ys]). @raise Invalid_argument on values the format cannot hold. *)
+    [ys]). @raise Invalid_argument on values the format cannot hold (an empty text but
+    for a class with an icon in [icons], as {!check}). *)
 
 val stored_v2 : body:string -> deflated:string -> string
 (** The chunk as stored, given its body and the body deflated (raw, no header). *)
@@ -172,17 +177,18 @@ val deflated_v2 : Container.source -> int * int
     chunk's end; checks the magic, version 2, and [r <= 1032 * (length - pos)].
     @raise Container.Format_error *)
 
-val read_body_v2 : string -> t
+val read_body_v2 : ?icons:int array -> string -> t
 (** Reads (inflated) and {!check}s a body: every count against the bytes left before
     it is used, the varints and Rice streams strictly (no trailing bytes), the texts
     ending with the body. @raise Container.Format_error *)
 
-val read_v2 : inflate:(length:int -> string -> string) -> Container.source -> t
+val read_v2 : ?icons:int array -> inflate:(length:int -> string -> string) -> Container.source -> t
 (** {!deflated_v2}, [inflate] (exactly [length] bytes from the deflate stream, else
     {!Container.Format_error}), {!read_body_v2}. *)
 
-val read_any : ?inflate:(length:int -> string -> string) -> Container.source -> t
-(** A label chunk of version 1 ({!read}) or 2 ({!read_v2}, which needs [inflate]). *)
+val read_any : ?icons:int array -> ?inflate:(length:int -> string -> string) -> Container.source -> t
+(** A label chunk of version 1 ({!read}, no empty text) or 2 ({!read_v2}, which needs
+    [inflate]; [icons] as {!check}). *)
 
 val compare_label : label -> label -> int
 (** The placement order: decreasing [priority], then increasing [osm_type], [id],

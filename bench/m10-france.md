@@ -7401,3 +7401,391 @@ resolution here, so per-chunk times are totals divided by the count. Three round
 - Region downloads were timed once per data set against a local server.
 - France was not rebuilt in version 8. Its version-7 map re-indexes byte for byte and
   stays BLAKE2b.
+
+## Points of interest, first milestone
+
+(December 12, HEAD 6e5476f plus an uncommitted patch: `osm/render/poi_style.ml` (new),
+`osm/render/pois.ml` (new), `osm/render/poi_icons.ml` and `poi_icons.tsv` (new, generated
+by `tools/gen_poi_icons.py`, new), `osm/render/chunk_build.ml`,
+`osm/render/format/map_manifest.ml`, `map_labels.ml`, `label_place.ml`,
+`osm/render/labels.ml`, `tools/render_chunks_cmd.ml`, `tools/map_sizes_cmd.ml`,
+`tools/map_label_variants.ml`, `web/label_layer.ml`, `web/text_atlas.ml`,
+`web/chunk_loader.ml`, `web/offline.ml`, `web/main.ml`, `web/bench.ml`,
+`web/test/offline.{sh,mjs}`, tests. For `--format-v3` maps only. Builds of copies of the
+databases under `capped` (2 GB for the small maps, 3 GB for Luxembourg, 6 GB for
+Île-de-France, started with at least 12 GB available), one heavy job at a time. Scratch,
+maps, logs and scripts: `osm-ng-scratch/v3/poi1/`.)
+
+**In short.**
+- **What**: 58 categories in three groups (group 1 from zoom 14, group 2 from 15.5, group
+  3 from 17), 48 icons from Maki and Temaki (CC0 1.0). Luxembourg has 13,045 points of
+  interest, Île-de-France 136,702.
+- **Where**: rows of label chunks (`OSMLABEL` v2), one label class per category, in two
+  label sets of the last tier: groups 1 and 2 loaded with the tier, group 3 from zoom
+  16.5. Manifest version 9 when a map has them; the icons are in the manifest.
+- **Labels unchanged**: the tiers' own label chunks, the geometry chunks and their
+  records are byte for byte those of the map without points of interest, and the labels
+  are placed exactly as without them (native test at every step of 25 to 30 views per
+  map; in the browser, no label moved). Format-2 maps and `--no-pois` maps are
+  byte-identical to the HEAD binary's.
+- **Size**: label chunks +30.5% on Luxembourg, +55.5% on Île-de-France (+21.8% with
+  groups 1 and 2 only); the data file +1.06% and +2.36%.
+- **Per view**: label bytes at zoom 14.5 and 15.5 +20 to 31% on views weighted by the
+  data, but about +100% at Châtelet; from 16.5, where group 3 is loaded, +37 to 49%
+  (+100 to 150% at Châtelet).
+- **CPU**: the labels' work for a new set of chunks grows from about 50 to 60–90 ms at the
+  desktop (2 to 4 more frames at the same per-frame budget). On a static street view the
+  frame CPU p95 rises by 2 to 5.5 ms: the exit criterion (within 2 ms) is not met.
+
+### What and how many
+
+`osm/render/poi_style.mli` holds the table: per category, its group, its rank in the
+group, the tags that select it, its icon and colours. The selection follows the research's
+`poicat.py` (its exclusions stay excluded); categories it had apart are merged where they
+share an icon (dentists and veterinaries with doctors, the many civic buildings with
+`civic`, springs, caves and waterfalls with `natural`). Group 3's "hotel" is
+`tourism=apartment`/`chalet` (`holiday_rental`); group 2's castle from areas is
+`historic=manor`. Unnamed points of interest are left out but for ATMs, toilets, drinking
+water, and public parkings mapped as areas of at least 2,500 m² on the ground (a decision
+of this patch, below): those are drawn as the icon alone.
+
+Duplicates: a node inside the box (grown by 30 m) of an area of its category is dropped
+when the names are equal or one is unnamed; bus and tram stops of one name within 100 m
+are one stop. Place nodes and named areas already labelled as water, park or wood are not
+repeated.
+
+| | Luxembourg | Île-de-France |
+| :-- | --: | --: |
+| research, groups 1–3, nodes and areas before deduplication and merging (named) | 16,326 (14,167) | 158,283 (142,881) |
+| rows: group 1 / 2 / 3 | 847 / 4,112 / 8,086 | 5,290 / 41,627 / 89,785 |
+| rows in all | 13,045 | 136,702 |
+| from nodes / areas | 11,517 / 3,463 | 122,696 / 28,826 |
+| nodes dropped in an area of their category | 13 | 190 |
+| stops merged | 1,922 | 14,630 |
+| left out, unnamed: group 1 / 2 / 3 | 591 / 11,410 / 855 | 1,020 / 58,409 / 8,204 |
+| unnamed public parking areas kept (≥ 2,500 m²) | 248 | 1,983 |
+| place nodes, labelled areas not repeated | 14, 23 | 2, 134 |
+
+The differences with the research's counts: the research counted nodes and areas before
+deduplication and before merging stops, and with the unnamed ones. Merging stops removes
+1,922 (Luxembourg) and 14,630 (Île-de-France) rows, about the research's own estimate
+(4,902 bus stops in 3,721 distinct name and 100 m cells; 35,722 in 26,718). Group 3's
+unnamed points of interest are kept only for ATMs, toilets and drinking water. Group 2
+adds the 248 and 1,983 large unnamed parkings and loses its unnamed others. With these,
+the counts agree within 2%: Île-de-France group 3, 97,517 named less 14,630 merged plus
+about 6,600 unnamed icons gives about 89,500 (89,785 built); group 1, 5,308 named (5,290).
+
+Per category, Luxembourg (rows, of them areas):
+
+| group | categories |
+| :-- | :-- |
+| 1 (847) | rail station 84, airport 6 (6), hospital 15 (15), university 7 (6), museum 92 (41), castle 57 (52), attraction 109 (30), stadium 35 (35), peak 160, viewpoint 92 (2), town hall 87 (81), monument 103 (36) |
+| 2 (4,112) | metro entrance 0, tram stop 25, bus station 20 (14), ferry 3, school 263 (241), police 58 (12), fire station 127 (81), post office 40 (9), pharmacy 110 (11), clinic 14 (2), supermarket 248 (100), hotel 251 (150), library 18 (6), theatre 81 (54), cinema 14 (7), place of worship 534 (506), fuel 238 (95), civic 208 (146), camp site 112 (111), sports centre 164 (126), parking 611 (583; 248 unnamed), information 33 (8), gallery 9 (2), manor 0, memorial 562 (11), tower 32 (27), natural 307 (18), shelter 30 (19) |
+| 3 (8,086) | restaurant 1,295 (217), café 280 (42), fast food 239 (43), bar 471 (92), food shop 580 (105), bank 205 (58), ATM 143 (69 unnamed), doctor 290 (19), bus stop 2,848, toilets 362 (72; 358 unnamed), drinking water 152 (148 unnamed), kindergarten 192 (98), bicycle rental 142 (2), car rental 16 (5), charging station 482 (4), holiday rental 174 (53), fitness 58 (8), artwork 157 (2) |
+
+Île-de-France, the largest: bus stop 20,726, restaurant 17,233, food shop 15,142, school
+10,435, fast food 6,789, cafe 4,361, parking 4,297 (1,983 unnamed), bar 3,530, bank
+3,266, pharmacy 3,154, hotel 3,127, supermarket 3,027, drinking water 2,903, doctor 2,720,
+toilets 2,675, place of worship 2,659; the full list is in the build log
+(`logs/new-f3-idf.log`).
+
+### The format
+
+- **Label sets**: the points of interest are label chunks of their own after the tiers'
+  label chunks, in two label sets of the last tier: groups 1 and 2 (`label_sets`: tier 3,
+  least zoom 0, loaded with the tier) and group 3 (tier 3, from zoom 16.5; the client
+  keeps it down to 16.2, the tiers' hysteresis). A label set is one more label tier for
+  the manifest's search and pages (`label_tiers` = tiers + sets). This is a divergence
+  from the brief, which put groups 1 and 2 into tier 3's own label chunks: interleaving
+  them would have changed every label chunk of tier 3. Separate chunks keep the tier's
+  label chunks byte-identical, which the test checks, and let the client skip them.
+- **Classes**: one label class per category (`poi_<name>`), after the labels' classes.
+  `label_icons` gives each class its icon (or −1) and its pass (0 for the labels, 1 for
+  the points of interest; a pass-1 class must have an icon and is only in label sets). A
+  label of a class with an icon may have an empty text.
+- **Icons**: in the manifest, not a file of their own: 48 icons of SVG path data,
+  21,080 bytes of path data; with the names, boxes and the sets' chunk records the
+  manifest grows by 29 kB (Île-de-France, paged) to 42 kB (Luxembourg). They are needed before
+  the first point of interest is drawn, are the same for every chunk, and come and go
+  with the manifest offline; a separate file would be one more request and one more
+  stored identity. `icon_names` and `icon_paths` ('\n'-terminated), `icon_boxes` (view
+  box, side on the map 15 CSS pixels, halo 1.5). The reader checks them
+  (`Map_manifest.check_path`: commands and argument counts, finite numbers, arc flags,
+  at most 16 kB per path). `osm/render/poi_icons.tsv` lists each icon's source file and
+  licence. Maki and Temaki are both CC0 1.0, read from their `LICENSE.txt` and
+  `LICENSE.md`.
+- **Version**: 9 only for a map with points of interest (format 3, SHA-256/128);
+  version 8 maps load as before. `--no-pois` builds version 8 byte-identical to the HEAD
+  binary's.
+- **Chunk size**: their label chunks aim at 8 kB before compression (`--poi-label-kb`,
+  about 2 kB stored), a quarter of the labels' 32 kB. Luxembourg, share added over tier
+  3's own label bytes per view (1,000 views weighted by the data, 1280×800):
+
+  | point-of-interest chunks | zoom 14.5 | 15.5 | 16.5 to 18 | label sets' bytes (chunks) |
+  | :-- | --: | --: | --: | --: |
+  | 32 kB | +45% | +55% | +118 to 126% | 265,820 (14 + 28) |
+  | 16 kB | +27% | +31% | +66% | |
+  | 8 kB (default) | +19.5% | +20.7% | +37 to 39% | 293,081 (49 + 79) |
+  | 4 kB | +14% | +13% | +19 to 23% | 317,160 (95 + 164) |
+
+  Smaller chunks fetch fewer points of interest outside the view; each chunk costs a
+  manifest record and compresses less well: at 8 kB the sets' bytes are 10% more than
+  at 32 kB.
+
+### Sizes and build
+
+| | Luxembourg, before | after | Île-de-France, before | after |
+| :-- | --: | --: | --: | --: |
+| label chunks, bytes | 959,587 | 1,252,668 (+30.5%) | 5,333,728 | 8,294,930 (+55.5%) |
+| of them label set 0 (groups 1, 2) | | 119,607 (49 chunks) | | 1,162,941 (479) |
+| of them label set 1 (group 3) | | 173,474 (79 chunks) | | 1,798,261 (805) |
+| `.chunks` | 28,041,189 | 28,338,057 (+1.06%) | 127,386,719 | 130,388,205 (+2.36%) |
+| `.map` | 50,304 | 92,288 | 29,568 | 58,368 |
+| `.mapidx` | 53,280 | 53,280 | 457,024 | 595,616 |
+| build, wall (one run) | 12.2 s | 11.3 s | 51.7 s | 58.8 s |
+| peak RSS | 0.37 GB | 0.39 GB | 2.27 GB | 2.21 GB |
+
+Île-de-France with groups 1 and 2 only (group 3 not built): +21.8% of label bytes, within
+the wish of +25%. Group 3 alone is +33.7%. The Luxembourg build times vary by a second
+between runs (the build without points of interest took 10.7 s).
+
+### Per view
+
+The label chunks the loader asks for (the view grown by 0.1 of its size on each side;
+tier 3's own label chunks and the label sets whose zoom is reached), stored bytes and
+rows. Fixed views, then the means over 1,000 views drawn in tier 3's label chunks weighted
+by their bytes (`scripts/poi_views.py`):
+
+| view | zoom | labels, bytes (rows) | points of interest, bytes (rows) | added |
+| :-- | :-- | --: | --: | --: |
+| Luxembourg-Ville, 1280×800 | 14.5 | 114,107 (3,083) | 31,996 (1,325) | +28.0% |
+| | 15.5 | 83,031 (2,260) | 21,623 (869) | +26.0% |
+| | 16.5 | 41,379 (1,163) | 38,980 (1,686) | +94.2% |
+| | 17 | 41,379 (1,163) | 36,529 (1,570) | +88.3% |
+| | 18 | 31,028 (881) | 33,676 (1,462) | +108.5% |
+| Luxembourg-Ville, 411×788 | 14.5 | 62,249 (1,716) | 26,740 (1,096) | +43.0% |
+| | 15.5 | 41,379 (1,163) | 21,623 (869) | +52.3% |
+| | 16.5, 17 | 41,379 (1,163) | 33,676 (1,462) | +81.4% |
+| | 18 | 31,028 (881) | 31,143 (1,348) | +100.4% |
+| Paris, Châtelet, 1280×800 | 14.5 | 181,164 (6,405) | 184,761 (7,585) | +102.0% |
+| | 15.5 | 100,112 (3,595) | 100,032 (4,132) | +99.9% |
+| | 16.5 | 69,958 (2,517) | 88,554 (4,065) | +126.6% |
+| | 17 | 50,097 (1,800) | 73,783 (3,401) | +147.3% |
+| | 18 | 40,024 (1,448) | 49,657 (2,229) | +124.1% |
+| Paris, Châtelet, 411×788 | 14.5 | 99,910 (3,605) | 125,865 (5,186) | +126.0% |
+| | 15.5 | 59,885 (2,165) | 71,802 (2,974) | +119.9% |
+| | 16.5 | 59,885 (2,165) | 69,317 (3,137) | +115.8% |
+| | 17 | 40,024 (1,448) | 51,837 (2,367) | +129.5% |
+| | 18 | 40,024 (1,448) | 42,438 (1,885) | +106.0% |
+
+| 1,000 views | zoom 14.5 | 15.5 | 16.5 | 17 | 18 |
+| :-- | --: | --: | --: | --: | --: |
+| Luxembourg, 1280×800 | +19.5% | +20.7% | +38.9% | +38.4% | +36.9% |
+| Luxembourg, 411×788 | +20.8% | +21.1% | +38.4% | +37.5% | +36.3% |
+| Île-de-France, 1280×800 | +30.7% | +28.5% | +48.8% | +45.8% | +42.1% |
+| Île-de-France, 411×788 | +31.0% | +28.4% | +46.1% | +43.8% | +41.0% |
+
+Central Paris has as many points of interest as labels per area: at Châtelet a view at
+zoom 14.5 fetches 7,585 points of interest of groups 1 and 2, of which the client places a
+few hundred. Group 1 alone at 14.5 would fetch far less, but group 2 is due at 15.5 and
+the client loads the set with the tier. A variant with three sets (group 1; group 2 from
+zoom 15; group 3 from 16.5), built and measured, not kept: Châtelet +17% at 14.5 but +104%
+at 15.5; on 1,000 views +9.6 to 10.2% at 14.5, +31 to 36% at 15.5, +52 to 60% from 16.5
+(more, smaller sets cut less well). The cost per view at 15.5 and above is mostly that
+the rows are fetched for the whole view while few are placed; ordering rows by priority
+within a chunk, or a per-zoom split of group 2, would be the next steps.
+
+### Placement
+
+A second chain (`Label_place.chain ~under`) runs over the labels' chain: at each
+quarter-zoom step, the points of interest are placed in the room the labels of that step
+left on the same collision grid, those placed at the step below tried first. The labels'
+steps are computed exactly as without it. Texts are measured when first tried, and not
+while the icon alone does not fit.
+
+- Native (`test_chunks`): on Monaco, Liechtenstein and Luxembourg built with points of
+  interest, the data file and chunk records of the map without them come first,
+  byte for byte; the manifest is version 9 and read back; at 25 to 30 views per map
+  (frame centre, Luxembourg-Ville, the two densest chunks of each set) at zooms 14.5,
+  15.5, 16.5, 17 and 18, 1280×800 grown by 1.2, every step up to zoom 19: the labels are
+  equal to the labels placed alone (Luxembourg 690 steps, 597,526 labels and 224,809
+  points of interest placed; Monaco 575 steps, 59,392 and 56,720; Liechtenstein 575
+  steps, 415,585 and 71,483), and no point of interest overlaps a label or another;
+  rebuilt on 2 domains, byte-identical.
+- `test_labels` (random data): the first chain equal to itself alone with the second's
+  work cut every 0, 1 or 7 checks; no overlaps; the second independent of the order of
+  its candidates; lazy measuring equal to measuring first (576 of 689 named points of
+  interest measured); the icon box.
+
+### In the browser
+
+Headless Chrome 158 on the laptop (i7-1165G7), release build, maps of format 3 built by
+the HEAD binary (`head-f3`) and by the patched one (`new-f3`), Luxembourg and Paris
+(Île-de-France, as `paris`). `web/test/phone.mjs` with the GPU (`--use-angle=gl-egl`)
+through `chrome-capped`, warm mode, dpr 1, 1280×813, three rounds, variants interleaved.
+Other work on the machine was not controlled; the frame CPU p95 of the same cell varied
+from 1.0 to 4.3 ms between runs (Luxembourg street, the HEAD map).
+
+| path | page, map | frame CPU p95, ms | labels CPU p95 / max per frame, ms | work per new set, ms (frames) | measure, ms (texts) | rasterise, ms | points of interest placed (eligible) |
+| :-- | :-- | --: | --: | --: | --: | --: | --: |
+| lux-street | HEAD, head-f3 (6 runs) | 0.9–1.3 | 0.1–0.2 / 15–21 | 40–52 (3–4) | (826) | 30–38 | |
+| | patch, head-f3 (6) | 1.0–4.3 | 0.1–0.2 / 12–20 | 46–67 (4–6) | 11–19 (788) | 30–42 | |
+| | patch, new-f3 (6) | 3.4–4.7 | 0.2–3.8 / 14–22 | 57–79 (5–6) | 18–31 (1,465–1,555) | 38–49 | 461 (869) |
+| paris-street | HEAD, head-f3 (6) | 1.1–1.3 | 0.1 / 13–24 | 55–66 (4–5) | (1,549) | 28–38 | |
+| | patch, head-f3 (6) | 1.1–1.2 | 0.1 / 18–22 | 49–61 (4–5) | 15–18 (1,399) | 28–33 | |
+| | patch, new-f3 (6) | 4.1–6.7 | 3.3–5.7 / 14–24 | 75–94 (6–8) | 31–39 (3,377–3,766) | 41–50 | 506 (2,535) |
+| paris-zoom | HEAD, head-f3 (6) | 8.6–9.3 | 7.2–7.7 / 19–24 | 10–12 p50, 25 jobs | (12,375–12,623) | 135–147 | |
+| | patch, head-f3 (6) | 9.3–10.4 | 8.0–8.8 / 14–23 | 8–9 p50, 29–32 jobs | 47–58 (6,395–6,447) | 123–146 | |
+| | patch, new-f3 (6) | 10.4–11.3 | 9.0–9.3 / 14–15 | 8 p50, 43–50 jobs | 69–78 (9,217–9,921) | 164–186 | 377–445 (1,573–1,680) |
+
+(The HEAD page has no measure timer; its texts measured are all candidates'.)
+
+- **Placement per new set of chunks**: on the street views, the labels' work (measuring
+  and placing) for the one new set grows from 40–67 ms to 57–79 ms in Luxembourg and
+  from 49–66 ms to 75–94 ms in Paris, 2,535 points of interest being eligible there. The
+  work is cut into slices of 4 ms per frame (12 ms while nothing is shown), as before,
+  so a new set takes 2 to 4 more frames, and the labels appear later by as much: the
+  labels and the points of interest of a step are shown together.
+- **Measuring**: lazy measuring halves the texts measured on the HEAD maps (12,400 to
+  6,400 on the Paris zoom). With points of interest it measures 1,465 (Luxembourg) and
+  3,377 (Paris) texts where the HEAD page measured 826 and 1,549, about 20 ms more.
+- **Frame CPU p95**: on the street paths (240 frames at a fixed view) it measures how
+  many frames carry label work, not their cost: the per-frame maximum is unchanged (the
+  4 ms slices plus 4 ms of rasterising). With points of interest, more than 5% of the
+  frames carry work: +2 to 4 ms in Luxembourg (but the HEAD map on the same page gave
+  1.0 to 4.3 ms in the same series: not conclusive there), +3 to 5.5 ms in Paris. **The
+  exit criterion (within 2 ms) is not met on paris-street.** On the zoom path, where the
+  work is spread over 480 frames, it rises by 1 to 2 ms (1 ms against the patched page
+  on the HEAD map).
+- **Not explained**: on paris-zoom, the patched page's slowest job takes 252 to 254 ms
+  from its creation to its first labels, over 16 frames, in all 12 runs and on both
+  maps, with 15 to 22 ms of work; the HEAD page's slowest takes 54 to 69 ms over 4 to 5
+  frames. The patched page also completes more jobs (29 to 32 on the HEAD map, 43 to 50
+  with points of interest, against 25), its median job takes half as long (17 to 20 ms
+  against 35 to 37), and the frame CPU p95 of the path rises by about 1 ms on the HEAD
+  map. Lazy measuring changes which jobs finish before the next set of chunks replaces
+  them; whether the slow job is one the HEAD page never finished was not determined.
+- One frame of 33 ms was dropped in two rounds of paris-street with points of interest
+  (first series), and in one round each of paris-street and paris-zoom with the HEAD
+  page; none in the second series.
+
+### Screenshots
+
+Headless Chrome (swiftshader), release page, `store=0`, each view loaded on a fresh page
+with the HEAD-built map and with the map with points of interest
+(`scripts/views.mjs`). 13 views at 1280×800, dpr 1: Luxembourg-Ville (6.1300 E,
+49.6110 N) and Paris at Châtelet (2.3470 E, 48.8590 N) at zooms 14.5, 15.5, 16.5, 17 and
+18; Vianden (rural, 15.5); Luxembourg station (17); the Pitié-Salpêtrière hospital
+(16.5). And 4 views at 411×788, dpr 2.625 (Luxembourg-Ville 17, Châtelet 15.5, 17, 18).
+In every one of the 17: settled, no page or GL error, no text dropped from the atlas, and
+the labels that are not points of interest equal to the HEAD map's in text, class and
+position (largest shift 0.000 px; 42 to 188 labels per view). The atlas was reset once in
+each phone-size view, with and without points of interest alike. The same 17 views of
+the HEAD-built maps on the HEAD page and on the patched page: the same labels, in text,
+class and position (0 only on one side, largest shift 0.000 px), so maps of version 8
+look as before. All 17 screenshots were looked at. 55 of the 58 categories were drawn in
+the 13 desktop views (not airport, bus station, shelter), so 46 of the 48 icons were
+seen drawn (not those of airports and shelters).
+
+| view | points of interest drawn (placed of eligible, in the margin) | label chunks fetched (of them points of interest) |
+| :-- | :-- | :-- |
+| Luxembourg-Ville 14.5 / 15.5 / 16.5 / 17 / 18 | 20 / 115 / 99 / 194 / 238 (81 of 172 to 962 of 1,462) | 146 / 105 / 80 / 78 / 65 kB (32 / 22 / 39 / 37 / 34) |
+| Châtelet 14.5 / 15.5 / 16.5 / 17 / 18 | 94 / 165 / 116 / 266 / 194 (111 of 718 to 941 of 2,229) | 366 / 200 / 159 / 124 / 90 kB (185 / 100 / 89 / 74 / 50) |
+| Vianden 15.5, station 17, hospital 16.5 | 22, 132, 86 | 27, 41, 126 kB (5, 20, 65) |
+
+What they show, and the defects seen:
+- The icons are sharp at both pixel ratios, with their halo, in the class colours; names
+  on their right; ATMs, toilets, drinking water and large parkings as the icon alone.
+  Labels of streets and places are where they were.
+- **Unnamed toilets** are many in central Paris (public toilets every few hundred
+  metres): at zoom 17 about 15 toilet icons in a view, a visible clutter.
+- **Stations twice**: Gare de Lyon at zoom 14.5 (two station nodes 150 m apart, the
+  main line and the metro/RER), Paris Austerlitz and "Paris Austerlitz RER". Stops are
+  merged by name within 100 m, stations are not.
+- **Attraction first**: a castle or church also tagged `tourism=attraction` gets the
+  attraction icon (a camera): Vianden's castle ("Schloss"), Église Saint-Roch. The
+  category's rank decides, and attraction ranks before them.
+- **Attraction is broad at zoom 14**: a carousel ("Dodo manège"), a zoo enclosure
+  ("Reptiles"), "PILI RATP" in group 1 next to museums and monuments.
+- **Metro stations are group 1** (`railway=station` with `station=subway`): at Paris
+  zoom 14.5 they are most of the icons (a station every 500 m), which may be intended
+  ("major transport") but crowds out monuments.
+- A tennis club mapped as a stadium shows at zoom 14.5 in Luxembourg.
+- **One name, several icons**: at Châtelet, zoom 18, "Châtelet" three times (the
+  station, a bus stop, a car rental), each a different feature.
+- Icons and names cut at the view's edges, as labels are.
+
+The screenshots are in the scratch directory (`out/shots/*.png`, `out/phone/*.png`).
+
+### Correctness
+
+- `dune build` and `dune test --force` (build directory `_build-v3`) on the final tree:
+  exit 0, 677 tests ok, none failed.
+- `test_chunks` on Luxembourg (`OSM_NG_TEST_DB`, under `capped 3G`, 5 minutes, 2.6 GB
+  peak): exit 0, all ok, the identity above included.
+- New tests in `test_chunks`: version 9 written and read back, rewrite identical, and
+  paged with its index; the label set's chunks: tier, label tier, search; rejections:
+  version 9 without its sections, version 10, label tiers for no label set, a set's tier
+  out of range, a set's zoom NaN, icons for fewer classes than there are, an icon out of
+  range, pass 2, a second-pass class without an icon, two icons of one name, an empty
+  view box, an icon size of 0, path data empty, without a move first, with an unknown
+  command, an argument short, a newline, a non-number, an exponent alone, an arc flag of
+  2. In `test_labels`: an empty text read back only for a class with an icon.
+- Byte identity with the HEAD binary (`cmp`, the final binary): format 2 Monaco,
+  Liechtenstein and Luxembourg (`.map`, `.mapidx`, `.chunks`) identical; format 3 with
+  `--no-pois` (Monaco, Liechtenstein, Luxembourg) identical; format 3 with points of interest: the
+  HEAD `.chunks` is a prefix of the new one (Luxembourg, Île-de-France), and the test
+  checks the chunk records too.
+- `web/test/chunks.sh` (`web/data`, format 2): ok.
+- `web/test/offline.sh` (`REGIONS=luxembourg`, checks a b c d f bench), the December 10
+  format-2 data: ok, unchanged but for one check added to f (after the download, the
+  region plan has nothing left to store: true here too).
+- `web/test/offline.sh` on format 3 with points of interest: Luxembourg version 9 (8 kB
+  point-of-interest chunks) and Monaco regenerated in two versions, both version 9,
+  their manifests in pages of 16 chunks (`--poi-label-kb 4` and `1`: the label sets are
+  paged in v2, 18 and 35 chunks), `OFFLINE_POIS=17` and offline views at 15, 17 and 17.5:
+  ok. The region download (98 map and 301 routing chunks, 9.76 MB) left nothing to
+  store; offline, the views at 17 and 17.5 placed 225 of 555 and 519 of 782 points of
+  interest with no error, as many eligible as online (555 and 782), so group 3's set
+  (from 16.5) came from the store. In check c
+  the switch from v1 to v2 dropped every v1 file and refused none; in the mid-session
+  switch 26 chunks were refused, never drawn nor stored.
+
+### Against the exit criteria, divergences, open decisions
+
+| criterion | result |
+| :-- | :-- |
+| labels placed exactly as without points of interest (test) | met: native test on three maps at every step; 17 browser views, 0 px |
+| Île-de-France label bytes, groups 1–3 (estimate +54%, wish ≤ +25%) | +55.5%; groups 1 and 2 only: +21.8% |
+| label bytes per view, zoom 14–16, ≤ +30% | Luxembourg +20% (1,000 views), Luxembourg-Ville +26 to 52%; Île-de-France +28.5 to 31%; Châtelet +100 to 126% |
+| no page or GL error | met (17 views, offline tests) |
+| desktop frame CPU p95 on the street paths within 2 ms | not met: +2 to 4 ms (Luxembourg, noisy), +3 to 5.5 ms (Paris) |
+
+- **Label sets instead of tier 3's label chunks** (above): this keeps the labels'
+  chunks byte-identical, and so their placement. Interleaving would also have made
+  every view at zoom 14 to 16.5 fetch groups 1 and 2.
+- **58 categories and 48 icons**, against about 40 and 30: the research's categories
+  with an icon of their own were kept rather than merged further. Merging (memorial
+  with monument, tower and shelter with civic, the two rentals) would bring it to about
+  50 and 40.
+- **Unnamed parkings**: an area of at least 2,500 m² on the ground. Without a threshold
+  Luxembourg had 6,357 unnamed public parking areas, half of group 2; with it, 248.
+- **Point-of-interest chunks of 8 kB** (`--poi-label-kb`): per-view bytes against
+  10% more bytes in all than with 32 kB.
+- **Labels wait for the points of interest**: the labels of a step and its points of
+  interest are shown together, so the first labels of a new view come about 20 to 60 ms
+  later at the desktop (time to the shown set on the street paths: 72–98 ms against
+  49–73 in Luxembourg, 108–159 against 71–95 in Paris). Showing the labels first, then
+  adding the points of interest, would keep the old timing at the cost of a second
+  change of the shown set.
+- To meet the CPU criterion, the options are fewer candidates (group 2 split by zoom,
+  or fewer categories at 15.5 in dense cities), starting the second chain a few steps
+  below the view's rather than at the tier's base (fewer steps, a shorter hysteresis),
+  or a lower per-frame budget for the second pass.
+
+### Not verified
+
+- No phone: the phone was not connected, and no phone run was attempted.
+- France was not rebuilt.
+- The research's categories that map onto one of this table's were compared in total,
+  not one by one.

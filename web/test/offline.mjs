@@ -659,9 +659,22 @@ async function region() {
   if (!progress.length) fail('f: no progress shown during the download');
   note(`panel: before "${sizeText}"; during ${progress.length} distinct progress texts (${progress.slice(0, 2).concat(progress.slice(-1)).map((x) => `"${x}"`).join(', ')}...); after "${last}"`);
   await p.ev('__map.storeIdle()');
+  // Everything the plan named is stored now (label sets of points of interest included).
+  const plan1 = await p.ev('__map.regionPlan()');
+  if (plan1.missingBytes > 0) fail(`f: after the download, ${MB(plan1.missingBytes)} of the region still not stored`);
   const regions = await p.ev('__map.regions()');
   note(`plan: ${plan0.mapChunks} map + ${plan0.routingChunks} routing chunks, ${MB(plan0.bytes)} (${MB(plan0.missingBytes)} not stored); ` +
     `downloaded in ${Date.now() - t0} ms, ${req.length} requests, ${MB(req.reduce((a, x) => a + Math.max(0, x.bytes), 0))}; regions: ${JSON.stringify(regions.map((x) => [x.name, x.keys, MB(x.bytes)]))}`);
+  // Points of interest eligible at the views of r.pois and more, online: offline, the
+  // same views must have the same (their label chunks, every label set's, in the store).
+  const poiRef = {};
+  if (r.pois)
+    for (const v of r.views)
+      if (v[2] >= r.pois) {
+        await p.ev(`__map.setView(${v[0]}, ${v[1]}, ${v[2]})`);
+        await p.ev('__map.settled(20000)');
+        poiRef[v.join(',')] = (await p.ev('__map.labelStats()')).poiCandidates;
+      }
   await p.detach();
   const box = plan0.box;
   let seed = 12345;
@@ -693,7 +706,22 @@ async function region() {
       if (!ok || !s2.complete) fail(`f: offline pan to ${c} (z ${v[2]}) not complete`);
       panned++;
     }
-    note(`offline view ${v.join(',')}: settled ${pv.settled}, tier ${st.tier} complete ${st.complete}, ${st.drawnChunks} chunks drawn; ${panned} pans inside the region settled`);
+    // Points of interest (maps with label sets, r.pois): placed offline, as many eligible
+    // as online, so their label chunks (the set loaded from zoom 16.5 included, at r.pois
+    // or more) came from the store.
+    let pois = '';
+    if (r.pois && v[2] >= r.pois) {
+      await pv.ev(`__map.setView(${v[0]}, ${v[1]}, ${v[2]})`);
+      await pv.ev('__map.settled(20000)');
+      const ls = await pv.ev('__map.labelStats()');
+      if (!(ls.pois > 0)) fail(`f: offline view ${v}: no point of interest placed (${JSON.stringify(ls).slice(0, 200)})`);
+      if (ls.poiCandidates !== poiRef[v.join(',')])
+        fail(`f: offline view ${v}: ${ls.poiCandidates} points of interest eligible, ${poiRef[v.join(',')]} online`);
+      pois = `; ${ls.pois} points of interest placed of ${ls.poiCandidates} (online ${poiRef[v.join(',')]})`;
+    }
+    const err2 = r.pois ? await realErrors(pv, true) : [];
+    if (err2.length) fail(`f: offline view ${v}: errors after the pans ${JSON.stringify(err2).slice(0, 300)}`);
+    note(`offline view ${v.join(',')}: settled ${pv.settled}, tier ${st.tier} complete ${st.complete}, ${st.drawnChunks} chunks drawn; ${panned} pans inside the region settled${pois}`);
     await pv.detach();
   }
   // Routes inside the region, offline (pairs drawn before going offline): hybrid mode

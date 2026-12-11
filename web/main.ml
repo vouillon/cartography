@@ -78,8 +78,9 @@ let chunk_lines app =
       | Some ll ->
           let ls = Label_layer.stats ll in
           [
-            Printf.sprintf "labels %d placed of %d%s (%d chunks%s) · place %.1f ms (max %.1f) · layout %.1f ms · atlas %d texts, %.0f%% used, %d resets"
+            Printf.sprintf "labels %d placed of %d%s%s (%d chunks%s) · place %.1f ms (max %.1f) · layout %.1f ms · atlas %d texts, %.0f%% used, %d resets"
               ls.placed ls.candidates
+              (if ls.poi_candidates > 0 then Printf.sprintf ", points of interest %d of %d" ls.pois ls.poi_candidates else "")
               (if ls.dropped > 0 then Printf.sprintf ", %d dropped (atlas full)" ls.dropped else "")
               s.label_chunks
               (if s.labels_complete then "" else ", loading")
@@ -493,6 +494,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                          (fun (k, v) -> (k, f (Js.float v)))
                          [|
                            ("candidates", float s.candidates); ("placed", float s.placed);
+                           ("poiCandidates", float s.poi_candidates); ("pois", float s.pois);
                            ("drawn", float s.drawn); ("dropped", float s.dropped);
                            ("placements", float s.placements); ("placeMs", s.place_ms);
                            ("placeMaxMs", s.place_max_ms); ("placeTotalMs", s.place_total_ms);

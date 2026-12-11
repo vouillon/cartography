@@ -310,8 +310,8 @@ outline from 16 to 16.5.
 ## Labels (M9)
 
 Place names, road names along the roads, water and park names, stored at build time in
-the chunked map and placed by the client; points of interest are not labelled (no
-icons this round). Each class's look (size, weight, colours, halo, spacing) is in the
+the chunked map and placed by the client; points of interest (an icon and a name) only in
+maps of format 3, below ("Points of interest"). Each class's look (size, weight, colours, halo, spacing) is in the
 manifest, from `osm/render/label_style.ml`, so the client has no style of its own.
 
 **Build** (`osm/render/labels.mli`, with the engine; part of `osmq render-chunks`,
@@ -431,6 +431,86 @@ views); the renderer's merging changes 0 to 313 pixels of a view by 1 or 2 of 25
 one-way keys (Paris zoom 12: 1.7% of the pixels by more than 8 of 255, 0.01% by more
 than 96) and at crossings of bridges (levels dropped below zoom 11, clamped to 1 below
 14).
+
+## Points of interest (first milestone, December 12, 2026)
+
+Maps built with `osmq render-chunks --format-v3` (not format 2, unchanged) carry points of
+interest: an icon and the name on its right, or the icon alone for a few unnamed kinds.
+`--no-pois` builds the map as before (manifest version 8, byte-identical);
+`--poi-label-kb 8` is the size of their label chunks (before compression, as `--label-kb`; about 2 kB stored).
+
+**What** (`osm/render/poi_style.mli`, 58 categories in three groups): group 1, landmarks
+and major transport (stations, airports, hospitals, universities, museums, castles,
+attractions, stadiums, peaks, viewpoints, town halls, monuments), from zoom 14; group 2,
+civic and major everyday places (metro entrances, tram stops, bus stations, ferries,
+schools, police, fire stations, post offices, pharmacies, clinics, supermarkets, hotels,
+libraries, theatres, cinemas, places of worship, fuel, community and civic centres, camp
+sites, sports centres, parkings, tourist information, galleries, manors, memorials,
+towers, springs, caves and waterfalls, shelters), from zoom 15.5; group 3, everyday
+amenities (restaurants, cafés, fast food, bars, food shops, banks, ATMs, doctors, bus
+stops, toilets, drinking water, kindergartens, bicycle and car rental, charging stations,
+holiday rentals, fitness), from zoom 17. A point of interest needs a name, but for ATMs,
+toilets, drinking water and public parkings (`access` not private, customers, no, permit
+nor delivery) mapped as areas of at least 2,500 m² on the ground: those have the icon
+alone. Place nodes (labelled as places) and named water, park and wood areas (labelled as
+areas) are not repeated.
+
+**Build** (`osm/render/pois.mli`): nodes and areas (an area at the pole of inaccessibility
+of its largest polygon), then duplicates: a node of a category inside the box (grown by
+30 m) of an area of the same category is dropped when their names are equal or one is
+unnamed; bus and tram stops of one name within 100 m of the group's first are one stop
+(at their mean position). Priority: the group, then the category's rank, then named
+before unnamed, then the area's size; then the OSM id. One label class per category
+(`poi_<name>`, its colour for the icon and the text), placed as points.
+
+**Where** (manifest version 9, `osm/render/format/map_manifest.mli`): in two **label
+sets** of the last tier, label chunks of their own after the tiers' label chunks: groups
+1 and 2 (loaded with the tier, as its labels) and group 3 (loaded from zoom 16.5, kept
+down to 16.2). A label set is a label tier with a tier and a least zoom (`label_sets`);
+the tier's own label chunks are byte for byte those of the map without points of
+interest. Each label class has an icon or none and a pass (`label_icons`: the points of
+interest are the second pass, only in label sets); a label of a class with an icon may
+have an empty text (`Map_labels.check`).
+
+**Icons**: SVG path data in the manifest (`icon_names`, `icon_paths`, `icon_boxes`: the
+view box, the side on the map, 15 CSS pixels, and a halo of 1.5), 48 icons, 21 kB: no
+request of their own, and offline with the manifest. Checked by the reader
+(`Map_manifest.check_path`: SVG path commands, argument counts, finite numbers). From
+Maki (`github.com/mapbox/maki`) and Temaki (`github.com/rapideditor/temaki`), both CC0 1.0
+(their licence files read), rounded to 2 decimals by `tools/gen_poi_icons.py`; each
+icon's source in `osm/render/poi_icons.tsv`. The client draws each icon once into the
+label atlas with the canvas's `Path2D` (`Text_atlas.get_icon`: coverage in red, the halo
+in green, as texts), shared by every class with that icon and coloured by the shader with
+the class's colours (96 classes at most).
+
+**Placement**: a second chain over the labels' (`Label_place.chain ~under`): at each
+step, the points of interest are placed in the room the labels of that step left on the
+same collision grid, with their own hysteresis (those of the step below tried first). The
+labels are placed exactly as without points of interest (tested on Monaco, Liechtenstein
+and Luxembourg at every step of views from zoom 14.5 to 18, `test_chunks`, and on random
+candidates, `test_labels`). A point of interest shown at a step may disappear at the next
+when a label takes its room. Texts are measured when the chain first tries them (only
+the candidates eligible up to the step placed), the same placement as measuring first.
+The chain of the labels is kept when only the label sets change (group 3 arriving at
+16.5). A point of interest whose icon alone does not fit is not measured (its box holds
+the icon's).
+
+**Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
+`poiCandidates` and `pois` (points of interest eligible and placed; `placed` and
+`candidates` count the labels only); the benchmark adds `textsMeasureMs`. `offline.sh`
+takes `OFFLINE_POIS=Z` (check f: after the region download nothing of the region is left
+to store, and every offline view at zoom Z or more places points of interest, with as
+many eligible as online, so their label chunks, the set of zoom 16.5 included, came from
+the store) and
+`OFFLINE_REGION_VIEWS=x,y,z;...` (check f's offline views).
+
+**Measured** (bench/m10-france.md, "Points of interest, first milestone"): Luxembourg
+13,045 points of interest, label chunks +30.5%, data file +1.06%; Île-de-France 136,702,
+label chunks +55.5% (+21.8% with groups 1 and 2 only), data file +2.36%, build 51.6 to
+58.7 s. Label bytes per view at zoom 14.5 and 15.5 (1,000 views weighted by the data):
++20% (Luxembourg) and +29 to 31% (Île-de-France); from 16.5 (group 3 loaded) +37 to 49%.
+At the desktop, the labels' work per new set of chunks grows from about 50 to 60–90 ms
+(Paris, a street at 16.5), spread over 2 to 3 more frames of at most 4 ms.
 
 ## Coded triangles (M6c)
 

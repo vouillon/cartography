@@ -15,7 +15,8 @@
       its smallest way.
 
     Only [name] is used ([name:xx] would be a per-language build or a client choice
-    among texts shipped together; not done). Points of interest are not labelled.
+    among texts shipped together; not done). Points of interest (maps of format 3) are
+    rows of their own table ({!Pois}), cut into label chunks of their own.
 
     {b Tables}: [render/label_ways] (the named ways), [render/label_chains] (their chains,
     {!Line_merge.places}) and [render/labels] (every label at full detail, sorted by
@@ -79,9 +80,24 @@ type stats = {
 val materialize : Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/label_ways], [render/label_chains] and [render/labels]; the last. *)
 
-val build : Db.t -> Table.t -> index:int -> Tiers.tier -> Table.t
-(** [render/labels<index>] from [render/labels], for a tier, sorted by {!Tier.hilbert}
-    (then type, id, piece): the label chunks are runs of it, cut by size. *)
+val build : ?path:string -> ?where:bool Engine.E.t -> Db.t -> Table.t -> index:int -> Tiers.tier -> Table.t
+(** [render/labels<index>] (or [path]) from [render/labels] (or another table of
+    {!Label}: [render/pois]), for a tier, the rows of [where] only, sorted by
+    {!Tier.hilbert} (then type, id, piece): the label chunks are runs of it, cut by size. *)
+
+val is_poi : int -> bool
+(** A label class of a point of interest: [Label_style.count] and above ({!Poi_style}). *)
+
+val placement : int -> Map_format.Map_labels.placement
+(** Of a label class, a point of interest's too. *)
+
+val bounds : int array -> int array -> int * int * int * int
+(** [(min x, min y, max x, max y)] of points. *)
+
+val area_anchor : int array -> int array -> int array -> int array -> (int * int * float) option
+(** [area_anchor lons lats rings polygons]: the pole of inaccessibility of the largest
+    polygon of an area (by its outer ring; lon and lat, 1e-7 degrees) and the area of the
+    whole, square Mercator metres; [None] without a polygon. *)
 
 val margin : float
 val in_tier : Tiers.tier -> min_zoom:float -> max_zoom:float -> bool

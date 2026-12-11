@@ -359,6 +359,7 @@ let synthetic_manifest ~fanout ~counts =
     chunk_format = 2;
     content_hash = Blake2b_128;
     paging = Map_manifest.unpaged;
+    extras = Map_manifest.no_extras;
   }
 
 (* The manifest as a map of format 3: its geometry chunks have a geometry prefix shorter
@@ -444,9 +445,87 @@ let test_manifest () =
     ((match Map_manifest.to_bytes { m with content_hash = Sha256_128 } with _ -> false | exception Invalid_argument _ -> true)
     && raises (fun () -> Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
-  (let b9 = Bytes.copy b8 in
+  (let b10 = Bytes.copy b8 in
+   Bytes.set_int32_le b10 8 10l;
+   bad_bytes "manifest version 10" b10;
+   (* Version 8 bytes called version 9: no label sets nor icons. *)
+   let b9 = Bytes.copy b8 in
    Bytes.set_int32_le b9 8 9l;
-   bad_bytes "manifest version 9" b9);
+   bad_bytes "manifest version 9 without its sections" b9);
+  (* Version 9 (points of interest): a label set of the last tier (three label chunks after
+     the others), an icon, a class of the second pass with it. *)
+  let m9 =
+    let n = Array.length m8.chunks and nt = Array.length m8.tiers in
+    let last = m8.chunks.(n - 1) in
+    let added = Array.init 3 (fun j -> { last with Map_manifest.offset = m8.data_length +. float (j * 1024); box = m8.chunks.(n - 1 - j).box }) in
+    {
+      m8 with
+      chunks = Array.append m8.chunks added;
+      data_length = m8.data_length +. 3072.;
+      label_tiers = Array.append m8.label_tiers [| { Map_manifest.label_first = n; label_count = 3 } |];
+      label_nodes = Array.append m8.label_nodes [| Map_manifest.levels ~fanout:m8.fanout (Array.map (fun (c : Map_manifest.chunk) -> c.box) added) |];
+      extras =
+        {
+          sets = [| { set_tier = nt - 1; set_min_zoom = 16.5 } |];
+          icons =
+            [|
+              {
+                icon_name = "dot";
+                view = { Map_chunk.min_x = 0.; min_y = 0.; max_x = 15.; max_y = 15. };
+                path = "M7.5 0A7.5 7.5 0 1 0 7.5 15A7.5 7.5 0 1 0 7.5 0Z";
+                icon_px = 15.;
+                icon_halo_px = 1.5;
+              };
+            |];
+          class_icon = [| -1; 0 |];
+          class_pass = [| 0; 1 |];
+        };
+    }
+  in
+  let b9 = Map_manifest.to_bytes m9 in
+  let r9 = Map_manifest.read (src_of b9) in
+  let nt = Array.length m9.tiers and n8 = Array.length m8.chunks in
+  check "manifest of version 9: label sets and icons read back, rewrite identical"
+    (Bytes.get_int32_le b9 8 = 9l && r9.extras = m9.extras && r9.chunks = m9.chunks && r9.label_tiers = m9.label_tiers
+    && Bytes.equal b9 (Map_manifest.to_bytes r9) && r9.content_hash = Sha256_128)
+    "differs";
+  check "manifest of version 9: the label set's chunks: tier, label tier, search"
+    (Map_manifest.tier_of_chunk r9 n8 = nt - 1 && Map_manifest.label_tier_of_chunk r9 (n8 + 2) = nt
+    && Map_manifest.label_tiers_of r9 ~tier:(nt - 1) = [ nt - 1; nt ] && Map_manifest.label_tiers_of r9 ~tier:0 = [ 0 ]
+    && Map_manifest.label_tier_min_zoom r9 nt = 16.5 && Map_manifest.label_tier_min_zoom r9 0 = 0.
+    && List.sort compare (Map_manifest.search_labels r9 ~tier:nt { Map_chunk.min_x = -1e9; min_y = -1e9; max_x = 1e9; max_y = 1e9 }) = [ n8; n8 + 1; n8 + 2 ]
+    && Map_manifest.class_icon r9 1 = 0 && Map_manifest.class_icon r9 0 = -1 && Map_manifest.class_pass r9 1 = 1
+    && Map_manifest.class_icon m8 1 = -1 && Map_manifest.icons_of_classes m8 = None)
+    "";
+  check "manifest of version 9: paged, read back with its index"
+    (let p9, idx = Map_manifest.paginate ~page_chunks:1 ~digest:Map_digest.digest m9 ~index:"x.mapidx" in
+     let rp = Map_manifest.read (src_of (Map_manifest.to_bytes p9)) in
+     Map_manifest.load_index ~digest:Map_digest.digest rp (Container.source_of_string idx);
+     Array.length rp.paging.pages > 0 && Map_manifest.complete rp && rp.extras = m9.extras && rp.chunks = m9.chunks
+     && Array.length rp.label_tiers = nt + 1)
+    "";
+  let with_extras f = { m9 with extras = f m9.extras } in
+  let with_icon f = with_extras (fun e -> { e with icons = Array.map f e.icons }) in
+  List.iter
+    (fun (name, path) -> bad ("version 9: icon path " ^ name) (with_icon (fun i -> { i with path })))
+    [ ("empty", ""); ("without a move first", "L0 0L1 1"); ("an argument short", "M0 0L1"); ("arc flag 2", "M0 0A1 1 0 2 0 3 3");
+      ("not a number", "M0 0Lx 1"); ("an unknown command", "M0 0B1 1"); ("a newline", "M0 0\nL1 1"); ("an exponent alone", "M0 0L1e 1") ];
+  bad "version 9: icon size 0" (with_icon (fun i -> { i with icon_px = 0. }));
+  bad "version 9: empty view box" (with_icon (fun i -> { i with view = { i.view with max_x = i.view.min_x } }));
+  bad "version 9: two icons of one name" (with_extras (fun e -> { e with icons = Array.append e.icons e.icons }));
+  bad "version 9: a class's icon out of range" (with_extras (fun e -> { e with class_icon = [| -1; 1 |] }));
+  bad "version 9: second pass without an icon" (with_extras (fun e -> { e with class_icon = [| -1; -1 |] }));
+  bad "version 9: pass 2" (with_extras (fun e -> { e with class_pass = [| 0; 2 |] }));
+  bad "version 9: icons of fewer classes" (with_extras (fun e -> { e with class_icon = [| -1 |]; class_pass = [| 0 |] }));
+  bad "version 9: a label set of a tier out of range" (with_extras (fun e -> { e with sets = [| { set_tier = nt; set_min_zoom = 16.5 } |] }));
+  bad "version 9: a label set of zoom nan" (with_extras (fun e -> { e with sets = [| { set_tier = 0; set_min_zoom = nan } |] }));
+  bad "version 9: label tiers for no label set" (with_extras (fun e -> { e with sets = [||] }));
+  check "version 9: label sets and icons on a map of format 2 refused"
+    (raises (fun () -> Map_manifest.check { m9 with chunk_format = 2; content_hash = Blake2b_128 })
+    && (match Map_manifest.version_of ~extras:true ~chunk_format:3 ~content_hash:Blake2b_128 () with
+        | _ -> false
+        | exception Invalid_argument _ -> true))
+    "accepted";
   bad "chunk format 4" { m with chunk_format = 4 };
   bad "format 3: a geometry prefix of the whole chunk" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = c.Map_manifest.length } else c) m3.chunks };
   bad "format 3: a geometry prefix of 0 bytes" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = 0 } else c) m3.chunks };
@@ -830,10 +909,14 @@ let check_labels name (m : Map_manifest.t) src =
         List.init lt.label_count (fun j ->
             let i = lt.label_first + j in
             let c = m.chunks.(i) in
-            match Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length) with
+            match
+              Map_labels.read_any ?icons:(Map_manifest.icons_of_classes m) ~inflate:Osm_render.Deflate.inflate_raw
+                (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+            with
             | l ->
-                (try Map_labels.check ~classes:(Array.length m.label_classes) l with Container.Format_error e -> fail "chunk %d: %s" i e);
-                if l.tier <> k then fail "chunk %d: tier %d filed under %d" i l.tier k;
+                (* Classes, icons, the tier (a label set's: its tier's) and the pass. *)
+                (try Map_manifest.check_labels m i l with Container.Format_error e -> fail "chunk %d: %s" i e);
+                if l.tier <> Map_manifest.label_tier_tier m k then fail "chunk %d: tier %d filed under %d" i l.tier k;
                 (* The manifest's box holds the chunk's and the reach of its texts. *)
                 if not (Map_chunk.contains c.box l.box) then fail "chunk %d: box not within the manifest's" i;
                 if Array.length l.labels <> c.features then fail "chunk %d: %d labels, manifest says %d" i (Array.length l.labels) c.features;
@@ -855,7 +938,7 @@ let check_labels name (m : Map_manifest.t) src =
   let dup_ids = ref 0 and zooms = ref 0 and dup_segments = ref 0 and segments = ref 0 in
   Array.iteri
     (fun k chunks ->
-      let tier = m.tiers.(k) in
+      let tier = m.tiers.(Map_manifest.label_tier_tier m k) in
       let ids = Hashtbl.create 1024 and segs = Hashtbl.create 4096 in
       List.iter
         (fun (l : Map_labels.t) ->
@@ -900,7 +983,7 @@ let check_labels name (m : Map_manifest.t) src =
         (List.for_all (fun k -> has k text cls) tiers) "")
     expected;
   (* Placement on the real labels of the last tier: deterministic under shuffling. *)
-  let k = Array.length per_tier - 1 in
+  let k = Array.length m.tiers - 1 in
   let cands =
     List.concat_map
       (fun (l : Map_labels.t) ->
@@ -912,7 +995,7 @@ let check_labels name (m : Map_manifest.t) src =
             {
               Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
               width = 7. *. float (String.length b.text); height = st.size_px *. 1.5; padding = st.padding_px; repeat = st.repeat_px;
-              max_angle = st.max_angle;
+              max_angle = st.max_angle; icon = 0.;
               xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
               ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
             }))
@@ -949,7 +1032,7 @@ let check_labels name (m : Map_manifest.t) src =
             {
               Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
               width = 7. *. float (String.length b.text); height = st.size_px *. 1.5; padding = st.padding_px; repeat = st.repeat_px;
-              max_angle = st.max_angle;
+              max_angle = st.max_angle; icon = 0.;
               xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
               ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
             })
@@ -983,7 +1066,7 @@ let check_labels name (m : Map_manifest.t) src =
              base !missed !shown)
           (!missed * 100 <= 5 * max 1 !shown || !missed <= 3) ""
       end)
-    per_tier
+    (Array.sub per_tier 0 (Array.length m.tiers))
 
 (* Format v3's tier tables (grid integers), per tier:
    - shattering cells: square, of side Tiers.grid_cell, with a corner at
@@ -1827,6 +1910,150 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
         (!shared - !kept <= max 2 (!shared / 1000)) "")
     m.tiers
 
+
+(* Points of interest (December 12, 2026): a format v3 map built with them (manifest
+   version 9) has the same geometry and label chunks as without (the data file's prefix,
+   the chunk records), and its label sets after them; read back, checked (classes of the
+   second pass with icons, empty texts only with an icon). And the exit criterion of the
+   milestone, as the client places them: for views (laptop, 1280 by 800 CSS pixels, the
+   loader's margin of 0.1) at zooms 14.5 to 18, the candidates of the label chunks the
+   loader asks for (the tier's own, and the label sets from their zoom), the labels of
+   the first chain at every step up to zoom 19 exactly as without points of interest;
+   no point of interest's box over a label's nor another's. *)
+let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
+  let dir = Filename.concat work "out-pois" in
+  if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
+  let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
+  let c0 = Sys.time () in
+  let options = { Chunk_build.default_options with format_v3 = true; pois = true } in
+  let m, stats = Chunk_build.build ~options db tables ~manifest ~data in
+  let ps = Option.get stats.poi_sources in
+  Printf.printf "     with points of interest: built in %.1f s CPU, %d chunks, %.2f MB; %d points of interest\n" (Sys.time () -. c0)
+    (Array.length m.chunks) (m.data_length /. 1048576.) ps.rows;
+  let file = read_file data in
+  let n0 = Array.length m3.chunks in
+  check (name ^ ": with points of interest, the data file and the chunk records of the map without them first")
+    (String.length file >= String.length data3
+    && String.sub file 0 (String.length data3) = data3
+    && Array.sub m.chunks 0 n0 = m3.chunks
+    && Array.sub m.label_tiers 0 (Array.length m3.label_tiers) = m3.label_tiers)
+    "";
+  let src = Container.source_of_string file in
+  let m' = Map_manifest.read (Container.source_of_string (read_file manifest)) in
+  if m'.paging.index <> "" then
+    Map_manifest.load_index ~digest:Map_digest.digest m' (Container.source_of_string (read_file (Filename.concat dir m'.paging.index)));
+  check (name ^ ": with points of interest, manifest version 9 read back")
+    (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras && Map_manifest.has_extras m'.extras
+    && Map_manifest.version_of ~extras:true ~chunk_format:m'.chunk_format ~content_hash:m'.content_hash () = 9)
+    "";
+  check_labels (name ^ " (points of interest)") m' src;
+  ignore manifest3;
+  (* The label chunks, read once. *)
+  let read i =
+    let c = m.chunks.(i) in
+    Map_labels.read_any ?icons:(Map_manifest.icons_of_classes m) ~inflate:Osm_render.Deflate.inflate_raw
+      (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+  in
+  let chunks = Hashtbl.create 256 in
+  let get i = match Hashtbl.find_opt chunks i with Some l -> l | None -> let l = read i in Hashtbl.replace chunks i l; l in
+  let cands_of ~pass is =
+    let out = ref [] in
+    List.iter
+      (fun i ->
+        let l : Map_labels.t = get i in
+        Array.iter
+          (fun (b : Map_labels.label) ->
+            if Map_manifest.class_pass m b.cls = pass then begin
+              let st = m.label_classes.(b.cls) in
+              let line = st.placement = Line && b.point_count >= 2 in
+              let n = if line then b.point_count else 1 in
+              let icon = match Map_manifest.class_icon m b.cls with -1 -> 0. | k -> m.extras.icons.(k).icon_px in
+              let c =
+                {
+                  Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
+                  width = (if b.text = "" then 0. else 7. *. float (String.length b.text)); height = (if b.text = "" then 0. else st.size_px *. 1.5);
+                  padding = st.padding_px; repeat = st.repeat_px; max_angle = st.max_angle; icon;
+                  xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
+                  ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
+                }
+              in
+              out := (c, (b.min_zoom, b.max_zoom)) :: !out
+            end)
+          l.labels)
+      is;
+    let a = Array.of_list (List.rev !out) in
+    (Array.map fst a, Array.map snd a)
+  in
+  (* Views: the frame's centre, Luxembourg-Ville for Luxembourg, and the centres of the
+     two densest label chunks of each label set. *)
+  let last = Array.length m.tiers - 1 in
+  let sets = List.filter (fun j -> j <> last) (Map_manifest.label_tiers_of m ~tier:last) in
+  let f = m.frame in
+  let dense =
+    List.concat_map
+      (fun j ->
+        let lt = m.label_tiers.(j) in
+        List.init lt.label_count (fun q -> lt.label_first + q)
+        |> List.map (fun i -> (- m.chunks.(i).features, i))
+        |> List.sort compare
+        |> List.filteri (fun r _ -> r < 2)
+        |> List.map (fun (_, i) -> let b = m.chunks.(i).box in ((b.min_x +. b.max_x) /. 2., (b.min_y +. b.max_y) /. 2.)))
+      sets
+  in
+  let centres =
+    (((f.min_x +. f.max_x) /. 2.), ((f.min_y +. f.max_y) /. 2.))
+    :: (if name = "luxembourg" then [ (Mercator.x_of_lon 6.1300 -. f.origin_x, Mercator.y_of_lat 49.6110 -. f.origin_y) ] else [])
+    @ dense
+  in
+  let views = ref 0 and steps = ref 0 and differ = ref 0 and overlaps = ref 0 and pois = ref 0 and first = ref 0 in
+  List.iter
+    (fun (cx, cy) ->
+      List.iter
+        (fun zoom ->
+          incr views;
+          let ppu = Mercator.pixels_per_unit ~zoom in
+          let hw = 1280. /. 2. /. ppu *. 1.2 and hh = 800. /. 2. /. ppu *. 1.2 in
+          let box = { Map_chunk.min_x = cx -. hw; min_y = cy -. hh; max_x = cx +. hw; max_y = cy +. hh } in
+          let own = Map_manifest.search_labels m ~tier:last box in
+          (* The same chunks as the map without points of interest. *)
+          if own <> Map_manifest.search_labels m3 ~tier:last box then incr differ;
+          let set_chunks =
+            List.concat_map
+              (fun j -> if zoom >= Map_manifest.label_tier_min_zoom m j then Map_manifest.search_labels m ~tier:j box else [])
+              sets
+          in
+          let base = m.tiers.(last).min_zoom -. 0.5 in
+          let cands, zooms = cands_of ~pass:0 own and pcands, pzooms = cands_of ~pass:1 set_chunks in
+          let alone = Label_place.chain ~base cands zooms in
+          let c = Label_place.chain ~base cands zooms in
+          let pc = Label_place.chain ~under:c ~base pcands pzooms in
+          let top = Label_place.level ~base 19. in
+          for k = 0 to top do
+            incr steps;
+            let p = Option.get (Label_place.advance pc k ~continue:(fun () -> true)) in
+            let b = Option.get (Label_place.advance c k ~continue:(fun () -> true)) in
+            first := !first + Array.length b;
+            pois := !pois + Array.length p;
+            if b <> Option.get (Label_place.advance alone k ~continue:(fun () -> true)) then incr differ;
+            let boxes a = List.concat_map (fun (q : Label_place.placed) -> q.boxes) (Array.to_list a) in
+            let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) = a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1 in
+            let bb = boxes b and pb = Array.of_list (boxes p) in
+            Array.iteri
+              (fun i x ->
+                if List.exists (overlap x) bb then incr overlaps;
+                for j = i + 1 to Array.length pb - 1 do if overlap x pb.(j) then incr overlaps done)
+              pb
+          done)
+        [ 14.5; 15.5; 16.5; 17.; 18. ])
+    centres;
+  check
+    (Printf.sprintf
+       "%s: labels placed exactly as without points of interest (%d views, %d steps: %d labels, %d points of interest placed)" name
+       !views !steps !first !pois)
+    (!differ = 0 && !pois > 0) (Printf.sprintf "%d steps differ" !differ);
+  check (Printf.sprintf "%s: no point of interest over a label or another" name) (!overlaps = 0) (Printf.sprintf "%d overlaps" !overlaps);
+  (m, file, read_file manifest)
+
 let test_db name db ~work =
   check_transform name (Build.tables_of_db db);
   let dir = Filename.concat work "out" in
@@ -1838,6 +2065,8 @@ let test_db name db ~work =
   let db3 = Db.create (Filename.concat work "v3db") in
   let m3, _, data3, manifest3 = check_map ~v3:true name db3 ~tables:(Build.tables_of_db db) ~dir:dir3 in
   let _, _, data, manifest = check_map name db ~tables:(Build.tables_of_db db) ~dir in
+  let db3p = Db.create (Filename.concat work "v3db-pois") in
+  let _, data3p, manifest3p = check_pois name db3p ~tables:(Build.tables_of_db db) ~work ~m3 ~data3 ~manifest3 in
   check_shared name ~v2:db ~v3:db3 m3;
   check_lines name db (Build.tables_of_db db);
   check_runs name db (Build.tables_of_db db) ~work;
@@ -1857,9 +2086,19 @@ let test_db name db ~work =
       Chunk_build.build ~options:{ Chunk_build.default_options with format_v3 = true } (Db.create (Filename.concat work "v3db-again"))
         (Build.tables_of_db db) ~manifest:(Filename.concat dir3' (name ^ ".map")) ~data:(Filename.concat dir3' (name ^ ".chunks"))
     in
+    let dir3p = Filename.concat work "again-pois" in
+    if not (Sys.file_exists dir3p) then Sys.mkdir dir3p 0o755;
+    let _ =
+      Chunk_build.build ~options:{ Chunk_build.default_options with format_v3 = true; pois = true }
+        (Db.create (Filename.concat work "v3db-pois-again"))
+        (Build.tables_of_db db) ~manifest:(Filename.concat dir3p (name ^ ".map")) ~data:(Filename.concat dir3p (name ^ ".chunks"))
+    in
     Config.set_domains 1;
     Config.set_parallel_chunk_rows 65536;
     Config.set_memory_budget None;
+    check (name ^ ": with points of interest, rebuild byte-identical (2 domains, 16 MB budget)")
+      (read_file (Filename.concat dir3p (name ^ ".chunks")) = data3p && read_file (Filename.concat dir3p (name ^ ".map")) = manifest3p)
+      "files differ";
     check (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
       (read_file (Filename.concat dir2 (name ^ ".chunks")) = data && read_file (Filename.concat dir2 (name ^ ".map")) = manifest
       && (let idx d = let f = Filename.concat d (name ^ ".mapidx") in if Sys.file_exists f then Some (read_file f) else None in

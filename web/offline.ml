@@ -210,11 +210,12 @@ let view_box (cam : Camera.t) =
   let hw = cam.width /. 2. /. s and hh = cam.height /. 2. /. s in
   (cam.cx -. hw, cam.cy -. hh, cam.cx +. hw, cam.cy +. hh)
 
-(* The pages of the box, of every tier (geometry and labels). *)
+(* The pages of the box, of every tier (geometry) and label tier (the tiers' own and the
+   label sets', points of interest included). *)
 let pages_of (m : Map_manifest.t) box =
   List.concat
-    (List.init (Array.length m.tiers) (fun k ->
-         Map_manifest.pages_in m ~labels:false ~tier:k box @ Map_manifest.pages_in m ~labels:true ~tier:k box))
+    (List.init (Array.length m.tiers) (fun k -> Map_manifest.pages_in m ~labels:false ~tier:k box)
+    @ List.init (Array.length m.label_tiers) (fun j -> Map_manifest.pages_in m ~labels:true ~tier:j box))
   |> List.sort_uniq compare
 
 (* The pages of the view first (they name its chunks), then the plan. *)
@@ -231,7 +232,8 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
   in
   let map_chunks =
     List.concat
-      (List.init (Array.length m.tiers) (fun k -> Map_manifest.search m ~tier:k box @ Map_manifest.search_labels m ~tier:k box))
+      (List.init (Array.length m.tiers) (fun k -> Map_manifest.search m ~tier:k box)
+      @ List.init (Array.length m.label_tiers) (fun j -> Map_manifest.search_labels m ~tier:j box))
     |> List.sort_uniq compare
   in
   let map_items =

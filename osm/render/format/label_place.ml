@@ -11,6 +11,7 @@ type candidate = {
   padding : float;
   repeat : float;
   max_angle : float;
+  icon : float;
   xs : float array;
   ys : float array;
 }
@@ -137,6 +138,8 @@ end
 type run = {
   ppu : float;
   cands : candidate array;
+  measure : (int -> candidate -> candidate) option;
+  measured : bool array;  (** Shared with the chain. *)
   geoms : geom option array;  (** Shared with the chain: filled on first use. *)
   order : int array;
   mutable next : int;
@@ -148,8 +151,16 @@ type run = {
           tried before the others. *)
 }
 
-let start ?(prior = Hashtbl.create 1) ~ppu cands geoms order =
-  { ppu; cands; geoms; order; next = 0; grid = Grid.create (); same = Hashtbl.create 256; out = []; prior }
+let start ?(prior = Hashtbl.create 1) ?measure ?(measured = [||]) ~ppu cands geoms order =
+  { ppu; cands; measure; measured; geoms; order; next = 0; grid = Grid.create (); same = Hashtbl.create 256; out = []; prior }
+
+(* A candidate is measured (its text's size) the first time it is tried. *)
+let measure_once r i =
+  match r.measure with
+  | Some f when not r.measured.(i) ->
+      r.cands.(i) <- f i r.cands.(i);
+      r.measured.(i) <- true
+  | _ -> ()
 
 let too_close r c x y =
   c.repeat > 0.
@@ -164,10 +175,29 @@ let take r i c ~x ~y ~s ~reversed boxes =
   Hashtbl.replace r.same k ((x *. r.ppu, -.y *. r.ppu) :: Option.value (Hashtbl.find_opt r.same k) ~default:[]);
   r.out <- { cand = i; x; y; s; reversed; boxes } :: r.out
 
+(* The gap between an icon and its text, CSS pixels. *)
+let icon_gap = 1.
+
+(* The box of a point label with an icon, world pixels: the icon centred on the anchor,
+   the text (if any) on its right, both centred vertically. *)
+let icon_box c x y =
+  let has_text = c.text <> "" in
+  let right = (c.icon /. 2.) +. if has_text then icon_gap +. c.width else 0. in
+  let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
+  (x -. (c.icon /. 2.) -. c.padding, y -. hh, x +. right +. c.padding, y +. hh)
+
 let attempt r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let n = Array.length c.xs in
-  if n = 0 || Array.length c.ys <> n || not (c.width > 0. && c.height > 0.) then ()
+  if c.icon > 0. then begin
+    (* A point of interest: its icon alone (no text), or its icon and its text. *)
+    if n >= 1 && Array.length c.ys = n && (c.text = "" || (c.width > 0. && c.height > 0.)) then begin
+      let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
+      let b = icon_box c x y in
+      if (not (Grid.hits r.grid b)) && not (too_close r c x y) then take r i c ~x:c.xs.(0) ~y:c.ys.(0) ~s:0. ~reversed:false [ b ]
+    end
+  end
+  else if n = 0 || Array.length c.ys <> n || not (c.width > 0. && c.height > 0.) then ()
   else if not c.line || n < 2 then begin
     let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
     let hw = (c.width /. 2.) +. c.padding and hh = (c.height /. 2.) +. c.padding in
@@ -244,6 +274,17 @@ let attempt r i =
     end
   end
 
+(* A point of interest with a text not measured yet whose icon alone does not fit: its
+   box (icon and text) holds the icon's, so it would not fit either, and its text is left
+   unmeasured (until a step where the icon fits). *)
+let icon_hits r i =
+  let c = r.cands.(i) in
+  c.icon > 0. && c.text <> "" && Option.is_some r.measure && (not r.measured.(i)) && Array.length c.xs >= 1
+  && Array.length c.ys >= 1
+  &&
+  let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu and h = (c.icon /. 2.) +. c.padding in
+  Grid.hits r.grid (x -. h, y -. h, x +. h, y +. h)
+
 (* Runs until done or [continue ()] is false (asked after every attempt, never before
    the first, so that every call makes progress; asked every 16 attempts, slices of 4 ms
    ran to 8 to 14 in the pan benchmark, to 4 after); [true] when done. *)
@@ -252,7 +293,11 @@ let resume r ~continue =
   let rec go () =
     if r.next >= n then true
     else begin
-      attempt r r.order.(r.next);
+      let i = r.order.(r.next) in
+      if not (icon_hits r i) then begin
+        measure_once r i;
+        attempt r i
+      end;
       r.next <- r.next + 1;
       if r.next < n && not (continue ()) then false else go ()
     end
@@ -281,12 +326,17 @@ type chain = {
   zooms : (float * float) array;
   by_rank : int array;
   shared : geom option array;
-  steps : (int, placed array) Hashtbl.t;  (** Steps [0 .. length - 1], boxes dropped. *)
+  steps : (int, placed array) Hashtbl.t;  (** Steps [0 .. length - 1], with their boxes. *)
   mutable current : run option;  (** Step [length steps], in progress. *)
+  under : chain option;  (** Whose step [k] is placed before this one's (its boxes first in the grid). *)
+  measure : (int -> candidate -> candidate) option;
+  measured : bool array;
 }
 
-let chain ~base cands zooms =
+let chain ?under ?measure ~base cands zooms =
   if Array.length zooms <> Array.length cands then invalid_arg "Label_place.chain";
+  (match under with Some u when u.base <> base -> invalid_arg "Label_place.chain: under a chain of another base" | _ -> ());
+  let cands = if Option.is_some measure then Array.copy cands else cands in
   {
     base;
     all = cands;
@@ -295,7 +345,12 @@ let chain ~base cands zooms =
     shared = Array.make (Array.length cands) None;
     steps = Hashtbl.create 16;
     current = None;
+    under;
+    measure;
+    measured = Array.make (Array.length cands) false;
   }
+
+let candidates c = c.all
 
 let level ~base zoom = max 0 (int_of_float (Float.floor (((zoom -. base) /. step) +. 1e-9)))
 let step_zoom ~base k = base +. (float k *. step)
@@ -331,7 +386,7 @@ let step_order c k =
   and rest = group (fun i -> not (before.(i) && not c.all.(i).line)) in
   (Array.of_list (points @ rest), prior)
 
-let advance c k ~continue =
+let rec advance c k ~continue =
   (* [continue] is also asked before a step is begun once another was finished by this
      call: otherwise a call past its deadline went on through every step to [k], each
      with its candidates' order to sort out and a candidate tried. *)
@@ -342,18 +397,29 @@ let advance c k ~continue =
     | None when !finished && Option.is_none c.current && not (continue ()) -> None
     | None ->
         let d = Hashtbl.length c.steps in
+        (* The chain under this one first: its step [d] is in the grid before this one's
+           labels are tried. *)
+        let below =
+          match c.under with
+          | None -> Some [||]
+          | Some u -> if Option.is_some c.current then Some [||] else advance u d ~continue
+        in
+        match below with
+        | None -> None
+        | Some below ->
         let r =
           match c.current with
           | Some r -> r
           | None ->
               let ppu = Mercator.pixels_per_unit ~zoom:(step_zoom ~base:c.base d) in
               let order, prior = step_order c d in
-              let r = start ~prior ~ppu c.all c.shared order in
+              let r = start ~prior ?measure:c.measure ~measured:c.measured ~ppu c.all c.shared order in
+              Array.iter (fun (p : placed) -> List.iter (Grid.add r.grid) p.boxes) below;
               c.current <- Some r;
               r
         in
         if resume r ~continue then begin
-          Hashtbl.replace c.steps d (Array.map (fun (p : placed) -> { p with boxes = [] }) (result r));
+          Hashtbl.replace c.steps d (result r);
           c.current <- None;
           finished := true;
           go ()

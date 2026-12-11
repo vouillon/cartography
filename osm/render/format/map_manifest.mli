@@ -164,7 +164,38 @@ type chunk = {
 }
 
 type label_tier = { label_first : int; label_count : int }
-(** The label chunks of a tier: a range of [chunks], after every geometry chunk. *)
+(** The label chunks of a tier (or of a label set): a range of [chunks], after every
+    geometry chunk. *)
+
+type label_set = {
+  set_tier : int;  (** The tier it belongs to. *)
+  set_min_zoom : float;  (** The client loads it from this zoom (0: with the tier). *)
+}
+(** A label set (version 9): label chunks of a tier besides its own (label tier [k] of a
+    tier [k]), loaded with the tier from a zoom: the points of interest. *)
+
+type icon = {
+  icon_name : string;
+  view : box;  (** The view box of its path. *)
+  path : string;  (** SVG path data (filled, nonzero), in the view box's units. *)
+  icon_px : float;  (** Its side on the map, CSS pixels (the view box's larger side). *)
+  icon_halo_px : float;  (** The halo stroked around it. *)
+}
+
+type label_extras = {
+  sets : label_set array;  (** Label tiers [Array.length tiers ..], in order. *)
+  icons : icon array;
+  class_icon : int array;  (** Per label class: its icon, or [-1]. *)
+  class_pass : int array;
+      (** Per label class: 0, placed in the first pass; 1, in the second, in the room the
+          first left ({!Label_place}). A class of the second pass has an icon. *)
+}
+(** Version 9 (December 12, 2026): the points of interest. [no_extras] in versions 5 to
+    8. *)
+
+val no_extras : label_extras
+
+val has_extras : label_extras -> bool
 
 type content_hash =
   | Blake2b_128  (** BLAKE2b with a 16-byte digest (OCaml's [Digest.BLAKE128]): versions 5 to 7. *)
@@ -209,16 +240,18 @@ type t = {
           (length 0, empty box, no hash) and its tree's nodes below the page level are
           empty boxes, so {!search} skips them; {!missing_pages} names the pages a query
           needs. *)
+  extras : label_extras;  (** Version 9: label sets and icons; [no_extras] before. *)
 }
 
 val magic : string
 
 val version : int
-(** The latest: 8. *)
+(** The latest: 9. *)
 
-val version_of : chunk_format:int -> content_hash:content_hash -> int
-(** The version a map is written as: 6 (format 2), 7 (format 3, BLAKE2b-128) or 8
-    (format 3, SHA-256/128). @raise Invalid_argument for format 2 with SHA-256/128. *)
+val version_of : ?extras:bool -> chunk_format:int -> content_hash:content_hash -> unit -> int
+(** The version a map is written as: 6 (format 2), 7 (format 3, BLAKE2b-128), 8 (format 3,
+    SHA-256/128) or, with label sets or icons ([extras]), 9 (format 3, SHA-256/128).
+    @raise Invalid_argument for format 2 with SHA-256/128, or extras otherwise. *)
 
 val empty_hash : content_hash -> string
 (** The hash of [""]: the tail hash of a chunk without tail. *)
@@ -312,8 +345,9 @@ val brute_force : t -> tier:int -> box -> int list
 (** Same, by scanning the tier's chunks (the oracle of {!search}). *)
 
 val search_labels : t -> tier:int -> box -> int list
-(** The label chunks of a tier whose box intersects the query box (indices into
-    [chunks]), increasing. *)
+(** The label chunks of a label tier (a tier's own, or a label set: [tier] is the label
+    tier's index) whose box intersects the query box (indices into [chunks]),
+    increasing. *)
 
 val brute_force_labels : t -> tier:int -> box -> int list
 
@@ -329,4 +363,37 @@ val page_of_chunk : t -> int -> int option
 val is_label_chunk : t -> int -> bool
 
 val tier_of_chunk : t -> int -> int
-(** The tier of a geometry or label chunk. *)
+(** The tier of a geometry or label chunk (of a label set: the set's tier). *)
+
+val label_tier_of_chunk : t -> int -> int
+(** The label tier of a label chunk: [k < Array.length tiers] for tier [k]'s own, else a
+    label set. @raise Invalid_argument for a geometry chunk. *)
+
+val label_tier_tier : t -> int -> int
+(** The tier of a label tier. *)
+
+val label_tier_min_zoom : t -> int -> float
+(** The zoom a label tier is loaded from: 0 for a tier's own, the set's otherwise. *)
+
+val label_tiers_of : t -> tier:int -> int list
+(** The label tiers of a tier: its own, then its label sets. *)
+
+val class_icon : t -> int -> int
+(** The icon of a label class, [-1]: none (versions before 9 too). *)
+
+val class_pass : t -> int -> int
+(** The pass of a label class: 0 or 1. *)
+
+val icons_of_classes : t -> int array option
+(** [class_icon] of the extras, for {!Map_labels.check}; [None] before version 9. *)
+
+val check_path : string -> string -> unit
+(** [check_path name d]: SVG path data as {!check} accepts it for an icon (the commands of
+    SVG paths, a whole number of argument groups each, finite numbers, arc flags of one
+    digit, a move first, at most 16 kB). @raise Container.Format_error *)
+
+val check_labels : t -> int -> Map_labels.t -> unit
+(** [check_labels t i l]: the label chunk [i] read as [l] is as the manifest says:
+    {!Map_labels.check} with its classes and icons, its tier that of its label tier, its
+    labels of the first pass in a tier's own label chunks, of the second (points of
+    interest) in a label set's. @raise Container.Format_error *)

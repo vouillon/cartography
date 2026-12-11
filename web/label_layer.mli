@@ -33,7 +33,17 @@
     Point labels are snapped to the device pixel grid. Fades are computed by the
     shader from the time.
 
-    {b Images} ({!Text_atlas}): texts are measured when their set is first placed,
+    {b Points of interest} (December 12, 2026; manifests of version 9): the label chunks
+    of the tier's label sets ({!Chunk_loader}) hold classes of the second pass, placed
+    by a second chain over the first ({!Map_format.Label_place.chain}'s [under]): at
+    each step, in the room the labels of that step left, so the labels are placed
+    exactly as without them. The first chain is kept when only the label sets change
+    (the set of zoom 16.5 arriving). A point of interest is drawn as its icon (an
+    image of the atlas, centred on its anchor) and its name on the right, if it has
+    one: two quads of the class's colours.
+
+    {b Images} ({!Text_atlas}): texts are measured when the chain first tries them
+    (the labels eligible up to the step placed),
     and rasterised only for the labels placed within a quarter of the view around it
     (a label's centre within its half width of that box), again when the view leaves
     that box; at most 4 ms of rasterising per frame, the rest at the next frames (by
@@ -43,7 +53,8 @@
 type t
 
 val create : ?atlas_rows:int -> Gl.ctx -> Map_format.Map_manifest.t -> t
-(** [atlas_rows]: the atlas's height, instead of 1024 or 2048 (tests of a full atlas). *)
+(** [atlas_rows]: the atlas's height, instead of 1024 or 2048 (tests of a full atlas).
+    @raise Invalid_argument with more than 96 label classes. *)
 
 val update : t -> Camera.t -> (int * Map_format.Map_labels.t) list option -> unit
 (** Before drawing a frame: the label chunks of the view when they are all loaded
@@ -64,8 +75,10 @@ val settled : t -> Camera.t -> bool
 val set_enabled : t -> bool -> unit
 
 type stats = {
-  candidates : int;  (** Labels of the set eligible at the step shown. *)
-  placed : int;
+  candidates : int;  (** Labels of the set eligible at the step shown (points of interest apart). *)
+  placed : int;  (** Points of interest apart. *)
+  poi_candidates : int;  (** Points of interest eligible at the step shown. *)
+  pois : int;  (** Points of interest placed. *)
   drawn : int;  (** Placed and in the vertex buffer (an image in the atlas). *)
   dropped : int;  (** Placed near the view but left out: the atlas was full. *)
   placements : int;  (** Frames that measured or placed (slices of placement work). *)
@@ -93,4 +106,5 @@ val stats : t -> stats
 val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 (** The labels drawn (placed, not fading out, in the vertex buffer of the last layout):
     [[text, class name, x, y, line]] with [x, y] the CSS pixel of the text's centre in the
-    current view (possibly outside it). *)
+    current view (possibly outside it); for a point of interest, of its icon's centre
+    (its text may be empty). *)

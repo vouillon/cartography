@@ -84,7 +84,10 @@ let to_bytes t =
 
 (* ---- Checking ---- *)
 
-let check ?classes t =
+(* A label of a class with an icon may have no text (an icon alone). *)
+let icon_ok icons cls = match icons with Some a -> cls >= 0 && cls < Array.length a && a.(cls) >= 0 | None -> false
+
+let check ?classes ?icons t =
   let np = Array1.dim t.points / 2 in
   if Array1.dim t.points mod 2 <> 0 then fail "label points: odd length";
   for i = 0 to Array1.dim t.points - 1 do
@@ -96,7 +99,7 @@ let check ?classes t =
       Option.iter (fun n -> if l.cls >= n then fail "label %d: class %d of %d" i l.cls n) classes;
       if l.point_count < 1 || l.point_first < 0 || l.point_first + l.point_count > np then
         fail "label %d: points %d+%d of %d" i l.point_first l.point_count np;
-      if l.text = "" then fail "label %d: empty text" i;
+      if l.text = "" && not (icon_ok icons l.cls) then fail "label %d: empty text" i;
       if not (String.is_valid_utf_8 l.text) then fail "label %d: text not UTF-8" i;
       if not (l.min_zoom >= 0. && l.min_zoom < l.max_zoom) then fail "label %d: zooms %g..%g" i l.min_zoom l.max_zoom;
       if l.osm_type < 0 || l.osm_type > 2 || l.piece < 0 then fail "label %d: type %d, piece %d" i l.osm_type l.piece;
@@ -180,8 +183,10 @@ let put_f64 b v =
   Bytes.set_int64_le s 0 (Int64.bits_of_float v);
   Buffer.add_bytes b s
 
-let body_v2 ~tier ~quantum labels ~xs ~ys =
+let body_v2 ?icons ~tier ~quantum labels ~xs ~ys =
   let np = Array.length xs in
+  Array.iter
+    (fun l -> if l.text = "" && not (icon_ok icons l.cls) then invalid_arg "Map_labels.body_v2: empty text") labels;
   if Array.length ys <> np then invalid_arg "Map_labels.body_v2: xs and ys";
   if tier < 0 || tier > 255 || not (Float.is_finite quantum && quantum > 0.) then invalid_arg "Map_labels.body_v2: tier or quantum";
   Array.iter (fun v -> if abs v >= grid_limit then invalid_arg "Map_labels.body_v2: coordinate beyond 2^28") xs;
@@ -263,7 +268,7 @@ let deflated_v2 src =
   if n > max_ratio * z then fail "label chunk: %d bytes from %d deflated" n z;
   (n, !pos)
 
-let read_body_v2 s =
+let read_body_v2 ?icons s =
   let len = String.length s in
   let pos = ref 0 in
   try
@@ -281,8 +286,8 @@ let read_body_v2 s =
     let ox = coord () in
     let oy = coord () in
     let n = u () in
-    (* A label takes at least 9 bytes: its 8 fields and a byte of text. *)
-    if n > (len - !pos) / 9 then fail "label body: %d labels in %d bytes" n (len - !pos);
+    (* A label takes at least 8 bytes: its 8 fields (its text may be empty: an icon). *)
+    if n > (len - !pos) / 8 then fail "label body: %d labels in %d bytes" n (len - !pos);
     if n > len - !pos then fail "label body: classes";
     let cls = Array.init n (fun i -> Char.code s.[!pos + i]) in
     pos := !pos + n;
@@ -321,7 +326,7 @@ let read_body_v2 s =
     let deltas = stream (2 * (np - n)) in
     let left = len - !pos in
     let text_total =
-      Array.fold_left (fun a l -> if l < 1 || l > left - a then fail "label body: texts beyond the body" else a + l) 0 text_len
+      Array.fold_left (fun a l -> if l < 0 || l > left - a then fail "label body: texts beyond the body" else a + l) 0 text_len
     in
     if text_total <> left then fail "label body: %d bytes of text, %d left" text_total left;
     let pts = Array1.create float32 c_layout (2 * np) in
@@ -383,20 +388,20 @@ let read_body_v2 s =
       else { Map_chunk.min_x = x !min_x; min_y = y !min_y; max_x = x !max_x; max_y = y !max_y }
     in
     let t = { tier; origin_x; origin_y; box; labels; points = pts } in
-    check t;
+    check ?icons t;
     t
   with Bp32.Format_error e -> fail "label body: %s" e
 
-let read_v2 ~inflate src =
+let read_v2 ?icons ~inflate src =
   let n, pos = deflated_v2 src in
-  read_body_v2 (inflate ~length:n (src.sub_string ~pos ~len:(src.length - pos)))
+  read_body_v2 ?icons (inflate ~length:n (src.sub_string ~pos ~len:(src.length - pos)))
 
-let read_any ?inflate src =
+let read_any ?icons ?inflate src =
   match stored_version src with
   | 1 -> read src
   | 2 -> (
       match inflate with
-      | Some inflate -> read_v2 ~inflate src
+      | Some inflate -> read_v2 ?icons ~inflate src
       | None -> fail "label chunk of version 2: no inflate given")
   | v -> fail "label chunk: version %d" v
 

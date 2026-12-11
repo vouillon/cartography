@@ -394,6 +394,8 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
                   ("atlasBytes", num (float s.atlas.bytes)); ("atlasEntries", num (float s.atlas.entries));
                   ("atlasUsed", num s.atlas.used); ("atlasResets", num (float s.atlas.resets));
                   ("glyphRasterMs", num (round3 s.atlas.raster_ms)); ("textsMeasured", num (float s.atlas.measured));
+                  ("textsMeasureMs", num (round3 s.atlas.measure_ms)); ("poisPlaced", num (float s.pois));
+                  ("poiCandidates", num (float s.poi_candidates));
                 ],
                 [
                   Printf.sprintf "labels: CPU per frame (update and draw) p50 %s p95 %s max %s ms" (fmt (lcpu_q 0.5))

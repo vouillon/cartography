@@ -29,6 +29,8 @@ type stats = {
 type t = {
   gl : Gl.ctx;
   styles : Map_labels.style array;
+  icons : Map_manifest.icon array;
+  paths : Js.Unsafe.any option array;  (** The icons' [Path2D], made on first use. *)
   canvas : Dom_html.canvasElement Js.t;
   ctx : Js.Unsafe.any;
   mutable texture : WebGL.texture Js.t;
@@ -82,7 +84,7 @@ let atlas_height ?rows dpr = match rows with Some r -> r | None -> if dpr > 1.5 
 (* The canvas is a copy of the atlas, in CPU memory ([willReadFrequently]): texts are
    drawn in place, and the rows drawn since the last {!flush} uploaded at once (one
    [getImageData] and one [texSubImage2D], not one per text). *)
-let create ?rows gl styles =
+let create ?rows ?(icons = [||]) gl styles =
   let h0 = atlas_height ?rows 1. in
   let canvas = Dom_html.createCanvas Dom_html.document in
   canvas##.width := atlas_w;
@@ -94,6 +96,8 @@ let create ?rows gl styles =
   {
     gl;
     styles;
+    icons;
+    paths = Array.make (Array.length icons) None;
     canvas;
     ctx;
     texture = make_texture gl atlas_w h0;
@@ -263,6 +267,89 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   call "restore" [||];
   (* restore () resets the font. *)
   t.font <- ""
+
+(* Icons (points of interest, December 12, 2026): one image per icon, whatever the class
+   (the shader colours it as the class's text: coverage in red, halo in green), under the
+   key [(-1 - icon, "")]. Their size: [icon_px] (CSS pixels, the view box's larger side
+   scaled to it) and the halo on both sides and a pixel of margin, as texts. *)
+let icon_key i = (-1 - i, "")
+
+let icon_pixel_size t i =
+  let ic = t.icons.(i) in
+  let s = int_of_float (Float.ceil ((ic.icon_px *. t.dpr) +. (2. *. ic.icon_halo_px *. t.dpr) +. 2.)) in
+  (s, s)
+
+let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
+  let ic = t.icons.(i) in
+  let c = t.ctx in
+  let call name args = ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any) in
+  let path =
+    match t.paths.(i) with
+    | Some p -> p
+    | None ->
+        let p = Js.Unsafe.new_obj (Js.Unsafe.global##._Path2D) [| str ic.path |] in
+        t.paths.(i) <- Some p;
+        p
+  in
+  let v = ic.view in
+  let vw = v.max_x -. v.min_x and vh = v.max_y -. v.min_y in
+  let scale = ic.icon_px *. t.dpr /. Float.max vw vh in
+  let halo = ic.icon_halo_px *. t.dpr in
+  let clear_w = min (w + 1) (t.aw - x0) and clear_h = min sh (t.ah - y0) in
+  call "save" [||];
+  set c "globalCompositeOperation" (str "source-over");
+  set c "fillStyle" (str "#000");
+  call "fillRect" [| num (float x0); num (float y0); num (float clear_w); num (float clear_h) |];
+  call "beginPath" [||];
+  call "rect" [| num (float x0); num (float y0); num (float w); num (float h) |];
+  call "clip" [||];
+  (* The view box centred in the image. *)
+  let cx = float x0 +. (float w /. 2.) and cy = float y0 +. (float h /. 2.) in
+  call "translate" [| num cx; num cy |];
+  call "scale" [| num scale; num scale |];
+  call "translate" [| num (-.(v.min_x +. (vw /. 2.))); num (-.(v.min_y +. (vh /. 2.))) |];
+  set c "lineJoin" (str "round");
+  if halo > 0. then begin
+    (* In view box units: the scale applies to the line width too. *)
+    set c "lineWidth" (num (2. *. halo /. scale));
+    set c "strokeStyle" (str "#0f0");
+    set c "fillStyle" (str "#0f0");
+    call "stroke" [| path |];
+    call "fill" [| path |]
+  end;
+  set c "globalCompositeOperation" (str "lighter");
+  set c "fillStyle" (str "#f00");
+  call "fill" [| path |];
+  call "restore" [||];
+  t.font <- ""
+
+let find_icon t i =
+  match Hashtbl.find_opt t.entries (icon_key i) with
+  | Some (e, s) ->
+      s.stamp <- t.pass;
+      Some e
+  | None -> None
+
+let get_icon t i =
+  match find_icon t i with
+  | Some e -> Some e
+  | None -> (
+      let w, h = icon_pixel_size t i in
+      match alloc t w h with
+      | None -> None
+      | Some (s, x, y) ->
+          let t0 = now () in
+          rasterise_icon t i ~x0:x ~y0:y ~sh:s.sh (w, h);
+          s.dx0 <- min s.dx0 x;
+          s.dx1 <- max s.dx1 (min t.aw (x + w + 1));
+          let e = { x; y; w; h } in
+          let k = icon_key i in
+          Hashtbl.replace t.entries k (e, s);
+          s.keys <- k :: s.keys;
+          s.stamp <- t.pass;
+          t.rasterised <- t.rasterised + 1;
+          t.raster_ms <- t.raster_ms +. (now () -. t0);
+          Some e)
 
 let fits t ~cls text =
   let w, h = pixel_size t ~cls (text_width t ~cls text) in

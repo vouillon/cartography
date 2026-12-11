@@ -64,6 +64,11 @@ type options = {
           it costs about 2% of a build, Luxembourg; [osmq render-chunks] turns it on with
           [--format-v3]). Without it, [fills] counts only the features filled and the
           fallback's rows, and format v3 still drops the zero-area triangles. *)
+  pois : bool;
+      (** Points of interest ({!Pois}, {!Poi_style}; default [false]; format v3 only): two
+          label sets of the last tier, a manifest of version 9. *)
+  poi_label_bytes : int;
+      (** Their label chunk size to aim for (default 8 kB, in format 1's bytes as [label_bytes]: about 2 kB stored; smaller than the labels', so that a view fetches fewer points of interest it does not show). *)
 }
 
 val default_options : options
@@ -140,7 +145,8 @@ type stats = {
   tiers : tier_stats array;
   label_sources : Labels.stats option;  (** With [labels]. *)
   label_seconds : float;  (** CPU of the labels: sources, tier tables and chunks. *)
-  label_tiers : label_stats array;
+  label_tiers : label_stats array;  (** Per label tier: the tiers', then the label sets'. *)
+  poi_sources : Pois.stats option;  (** With [pois]. *)
 }
 
 val build : ?options:options -> Db.t -> Build.tables -> manifest:string -> data:string -> Map_format.Map_manifest.t * stats

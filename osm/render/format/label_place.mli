@@ -50,6 +50,11 @@ type candidate = {
   padding : float;
   repeat : float;  (** CSS pixels; 0: no repeat, no distance between same texts. *)
   max_angle : float;  (** Degrees. *)
+  icon : float;
+      (** The side of its icon, CSS pixels; 0: none. A point label with an icon (a point of
+          interest) has the icon centred on its anchor and its text, if any ([text] may be
+          [""]), on the icon's right ({!icon_gap} between them), both centred
+          vertically; its one box spans both, plus padding. *)
   xs : float array;  (** Frame coordinates: the anchor, or the path. *)
   ys : float array;
 }
@@ -57,7 +62,7 @@ type candidate = {
 type placed = {
   cand : int;  (** Index into the array of candidates. *)
   x : float;
-  y : float;  (** Frame coordinates of the text's centre. *)
+  y : float;  (** Frame coordinates of the text's centre (with an icon: of the icon's). *)
   s : float;  (** Line labels: arc length of the centre along the path, metres. *)
   reversed : bool;  (** Line labels: laid along the path backwards. *)
   boxes : (float * float * float * float) list;
@@ -68,6 +73,12 @@ val place : ppu:float -> candidate array -> placed array
 (** In placement order. *)
 
 val compare_candidates : candidate -> candidate -> int
+
+val icon_gap : float
+(** 1: CSS pixels between an icon and its text. *)
+
+val icon_box : candidate -> float -> float -> float * float * float * float
+(** [icon_box c x y]: the box of a label with an icon at the world pixel [(x, y)]. *)
 
 (** {1 The placement chain}
 
@@ -87,9 +98,27 @@ val step : float
 
 type chain
 
-val chain : base:float -> candidate array -> (float * float) array -> chain
+val chain :
+  ?under:chain -> ?measure:(int -> candidate -> candidate) -> base:float -> candidate array -> (float * float) array -> chain
 (** [chain ~base cands zooms]: [zooms.(i)] is the [\[min_zoom, max_zoom)] of
-    [cands.(i)]. No work yet. *)
+    [cands.(i)]. No work yet.
+
+    [measure i c] (lazy measuring): the candidate [c] (number [i]) with its text measured
+    ([width], [height]), called once, the first time it is tried (the candidates are
+    copied first): the placement is the same as with every candidate measured
+    beforehand, as the order of the candidates does not depend on their size. A
+    candidate with an icon whose icon alone does not fit is not measured then (its box
+    holds the icon's, so it would not fit either).
+
+    [under] (a second pass, the points of interest, December 12, 2026): another chain of
+    the same base, placed first. Step [k] of this chain begins with the boxes of step
+    [k] of [under] in its grid, so its labels take the room the other left and never
+    change it: [under]'s steps are exactly as without this chain. A label of this
+    chain kept from step [k - 1] is tried first at step [k] as usual, but may then not
+    fit (a label of [under] that moved or appeared took its room). *)
+
+val candidates : chain -> candidate array
+(** The candidates of a chain, measured as far as tried (with [measure]). *)
 
 val level : base:float -> float -> int
 (** The step of a zoom: [floor ((zoom - base) / step)], at least 0. *)
@@ -102,7 +131,8 @@ val advance : chain -> int -> continue:(unit -> bool) -> placed array option
     [continue ()] holds (asked after every candidate tried, so that every call does
     some work, and before each step begun after one this call finished: a call past
     its deadline finishes at most one step); [None] when it stopped before. Steps computed are kept (a zoom back costs nothing) and the work resumes
-    where it stopped. The placed labels have no [boxes]. *)
+    where it stopped. The placed labels keep their [boxes] (a chain [under] another needs
+    them). With [under], also advances [under] to [k]. *)
 
 val computed : chain -> int
 (** Steps computed. *)

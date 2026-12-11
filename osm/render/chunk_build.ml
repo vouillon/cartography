@@ -11,6 +11,8 @@ type options = {
   label_bytes : int;
   format_v3 : bool;
   check_fills : bool;
+  pois : bool;
+  poi_label_bytes : int;
 }
 
 let default_options =
@@ -23,6 +25,8 @@ let default_options =
     label_bytes = 32 * 1024;
     format_v3 = false;
     check_fills = false;
+    pois = false;
+    poi_label_bytes = 8 * 1024;
   }
 
 type fill_stats = {
@@ -89,6 +93,7 @@ type stats = {
   label_sources : Labels.stats option;
   label_seconds : float;
   label_tiers : label_stats array;
+  poi_sources : Pois.stats option;
 }
 
 let point_layout ~cls ~closed parts =
@@ -551,7 +556,7 @@ let encode_labels ~tier labels : Map_labels.t =
    the body as the client reads it. *)
 let label_deflate_level = 6
 
-let encode_labels_v2 ~tier ~quantum labels =
+let encode_labels_v2 ?icons ~tier ~quantum labels =
   let n = List.fold_left (fun a l -> a + Array.length l.lxs) 0 labels in
   let xs = Array.make n 0 and ys = Array.make n 0 in
   let first = ref 0 in
@@ -568,8 +573,8 @@ let encode_labels_v2 ~tier ~quantum labels =
         lb)
       labels
   in
-  let body = Map_labels.body_v2 ~tier ~quantum (Array.of_list labels) ~xs ~ys in
-  let chunk = Map_labels.read_body_v2 body in
+  let body = Map_labels.body_v2 ?icons ~tier ~quantum (Array.of_list labels) ~xs ~ys in
+  let chunk = Map_labels.read_body_v2 ?icons body in
   (chunk, Map_labels.stored_v2 ~body ~deflated:(Deflate.deflate_raw ~level:label_deflate_level body))
 
 (* ---- The map ---- *)
@@ -947,12 +952,53 @@ let build ?(options = default_options) db tables ~manifest ~data =
       (Some s, Array.mapi (fun index tr -> Some (Labels.build db table ~index tr)) options.tiers)
     else (None, Array.map (fun _ -> None) options.tiers)
   in
+  (* The points of interest (format 3): their own label sets, of the last tier. *)
+  if options.pois && not options.format_v3 then invalid_arg "Chunk_build: points of interest need format v3";
+  (* Points of interest are labels: none without labels. *)
+  let options = { options with pois = options.pois && options.labels } in
+  let last = Array.length options.tiers - 1 in
+  let poi_sources, poi_tables =
+    if options.labels && options.pois then begin
+      let table, s = Pois.materialize db tables in
+      ( Some s,
+        Array.init Poi_style.set_count (fun set ->
+            let lo, hi = Poi_style.set_bounds set in
+            Some
+              (Labels.build
+                 ~path:(Printf.sprintf "render/poi_labels%d" set)
+                 ~where:E.(Labels.Label.min_zoom >= float lo && Labels.Label.min_zoom < float hi)
+                 db table ~index:last options.tiers.(last))) )
+    end
+    else (None, [||])
+  in
+  let label_classes = if options.pois then Array.append (Label_style.styles ()) (Poi_style.styles ()) else Label_style.styles () in
+  let extras =
+    if not options.pois then Map_manifest.no_extras
+    else
+      {
+        Map_manifest.sets = Array.init Poi_style.set_count (fun set -> { Map_manifest.set_tier = last; set_min_zoom = Poi_style.set_load_zoom set });
+        icons =
+          Array.map
+            (fun (name, (x, y, w, h), path) ->
+              {
+                Map_manifest.icon_name = name;
+                view = { Map_chunk.min_x = x; min_y = y; max_x = x +. w; max_y = y +. h };
+                path;
+                icon_px = Poi_style.icon_px;
+                icon_halo_px = Poi_style.icon_halo_px;
+              })
+            Poi_style.icons;
+        class_icon = Array.append (Array.make Label_style.count (-1)) (Poi_style.class_icons ());
+        class_pass = Array.append (Array.make Label_style.count 0) (Array.make Poi_style.count 1);
+      }
+  in
+  let icons = if options.pois then Some extras.class_icon else None in
   let label_tiers = ref [] and label_nodes = ref [] and label_stats = ref [] in
   Fun.protect
     ~finally:(fun () -> close_out_noerr oc)
     (fun () ->
-      Array.iteri
-        (fun index table ->
+      Array.iter
+        (fun (tier_index, table, target) ->
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 in
           let pending_box = ref (0., 0., 0., 0.) and label_jump_cuts = ref 0 in
@@ -960,19 +1006,19 @@ let build ?(options = default_options) db tables ~manifest ~data =
              frame metres in both formats, the boxes those of the manifest; bench/m10-france.md,
              "Label chunks in format 2"). *)
           let label_jumps = options.format_v3 in
-          let margin = jump_margin ~format_v3:false ~index options.tiers.(index) in
+          let margin = jump_margin ~format_v3:false ~index:tier_index options.tiers.(tier_index) in
           let n_labels = ref 0 and n_points = ref 0 and n_bytes = ref 0 and n_text = ref 0 in
           let emit () =
             if !pending <> [] then begin
               let chunk, bytes =
                 if options.format_v3 then
-                  let chunk, s = encode_labels_v2 ~tier:index ~quantum:(v3_quantum index) (List.rev !pending) in
+                  let chunk, s = encode_labels_v2 ?icons ~tier:tier_index ~quantum:(v3_quantum tier_index) (List.rev !pending) in
                   (chunk, Bytes.unsafe_of_string s)
                 else
-                  let chunk = encode_labels ~tier:index (List.rev !pending) in
+                  let chunk = encode_labels ~tier:tier_index (List.rev !pending) in
                   (chunk, Map_labels.to_bytes chunk)
               in
-              Map_labels.check ~classes:Label_style.count chunk;
+              Map_labels.check ~classes:(Array.length label_classes) ?icons chunk;
               let len = Bytes.length bytes in
               let pad = ((!offset + 63) / 64 * 64) - !offset in
               output_string oc (String.make pad '\000');
@@ -980,7 +1026,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               output_bytes oc bytes;
               let np = Bigarray.Array1.dim chunk.points / 2 in
               (* The manifest's box: grown by the reach of the labels' texts. *)
-              let tr = options.tiers.(index) in
+              let tr = options.tiers.(tier_index) in
               let box =
                 List.fold_left
                   (fun b (l : pending_label) ->
@@ -1050,7 +1096,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                    in
                    let lb = label_bytes l in
                    let box =
-                     let tr = options.tiers.(index) in
+                     let tr = options.tiers.(tier_index) in
                      let rx, ry = Labels.reach tr ~cls:l.label.cls ~min_zoom:l.label.min_zoom ~text:l.label.text in
                      ( Array.fold_left Float.min infinity l.lxs -. rx,
                        Array.fold_left Float.min infinity l.lys -. ry,
@@ -1058,7 +1104,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                        Array.fold_left Float.max neg_infinity l.lys +. ry )
                    in
                    if !pending <> [] then begin
-                     if !pending_bytes + lb > options.label_bytes then emit ()
+                     if !pending_bytes + lb > target then emit ()
                      else if label_jumps && jump ~margin !pending_box box then begin
                        incr label_jump_cuts;
                        emit ()
@@ -1089,7 +1135,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
               label_jump_cuts = !label_jump_cuts;
             }
             :: !label_stats)
-        label_tables);
+        (Array.append
+           (Array.mapi (fun index table -> (index, table, options.label_bytes)) label_tables)
+           (Array.map (fun table -> (last, table, options.poi_label_bytes)) poi_tables)));
   let label_seconds = Sys.time () -. c0 in
   let m =
     {
@@ -1103,7 +1151,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       tiers = Array.of_list (List.rev !tiers);
       chunks = Array.map Option.get (Grow.to_array entries);
       nodes = Array.of_list (List.rev !nodes);
-      label_classes = Label_style.styles ();
+      label_classes;
       label_tiers = Array.of_list (List.rev !label_tiers);
       label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
@@ -1111,6 +1159,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       chunk_format = (if options.format_v3 then Map_chunk_v3.format else Map_chunk.version);
       content_hash;
       paging = Map_manifest.unpaged;
+      extras;
     }
   in
   Map_manifest.check m;
@@ -1125,4 +1174,5 @@ let build ?(options = default_options) db tables ~manifest ~data =
       label_sources;
       label_seconds;
       label_tiers = Array.of_list (List.rev !label_stats);
+      poi_sources;
     } )

@@ -915,15 +915,21 @@ let cut px py n =
     List.rev !pieces
   end
 
+(* The placement of a label class: the classes of {!Label_style}, then those of the
+   points of interest ({!Poi_style}: points). *)
+let is_poi cls = cls >= Label_style.count
+
+let placement cls : Map_labels.placement = if is_poi cls then Point else Label_style.classes.(cls).style.placement
+
 (* The pieces of one label in a tier: a point label as it is; a line label simplified (1
    pixel at the tier's detail zoom), dropped when shorter than a guess of its text at
    the most detailed zoom the tier is drawn at, and cut into pieces of at most 1024
    pixels at the detail zoom. *)
 let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
-  let c = Label_style.classes.(cls) in
-  match c.style.placement with
+  match placement cls with
   | Point -> [ (lons, lats) ]
   | Line ->
+      let c = Label_style.classes.(cls) in
       let px = lons and py = Array.map proj_y lats in
       let tolerance = pixel_m tr.detail_zoom /. unit_m in
       let kept = Spatial_geom.Simplify.line ~tolerance (Geom.Coords.of_arrays px py) in
@@ -943,6 +949,13 @@ let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
    box in the manifest is grown by the reach of its labels, so that a client fetching
    the label chunks that meet its view gets the labels whose text reaches into it. *)
 let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
+  if is_poi cls then begin
+    let z = Float.max min_zoom (tr.min_zoom -. margin) in
+    let p = pixel_m (Float.max 0. z) in
+    let rx, ry = Poi_style.reach_px ~text in
+    (rx *. p, ry *. p)
+  end
+  else
   let c = Label_style.classes.(cls) in
   let s = c.style in
   let z = Float.max min_zoom (tr.min_zoom -. margin) in
@@ -954,13 +967,14 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 
-let build db labels ~index (tr : Tiers.tier) =
-  let path = tier_path index in
+let build ?path ?where db labels ~index (tr : Tiers.tier) =
+  let path = Option.value path ~default:(tier_path index) in
   let hi = tr.max_zoom +. margin in
   let lo = tr.min_zoom -. margin in
+  let q = Q.scan labels |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo) in
+  let q = match where with Some w -> Q.filter w q | None -> q in
   Db.materialize db path
-    (Q.scan labels
-    |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo)
+    (q
     |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
          [ Label.cls; Label.text; Label.lons; Label.lats ]
          (fun b ->
@@ -973,7 +987,7 @@ let build db labels ~index (tr : Tiers.tier) =
              let cls = Slice.get cls_c row in
              (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
                 Hilbert curve in Web Mercator), of the box of the label's points. *)
-             match Label_style.classes.(cls).style.placement with
+             match placement cls with
              | Point ->
                  let x0, y0, x1, y1 = bounds_slice lons_v lats_v row in
                  Rows.add out (fun o ->

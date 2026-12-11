@@ -367,7 +367,9 @@ let map_sizes manifest every dump limit variants values triangles label_variants
     let by_tier = Array.init ntiers (fun _ -> acc ()) in
     let by_cat = Array.init ntiers (fun _ -> Array.init (Array.length categories) (fun _ -> acc ())) in
     let by_class = Array.init (Array.length m.classes) (fun _ -> acc ()) in
-    let label_bytes = Array.make ntiers 0 and label_chunks = Array.make ntiers 0 in
+    (* Per label tier: the tiers' own, then the label sets (points of interest). *)
+    let nlt = Array.length m.label_tiers in
+    let label_bytes = Array.make nlt 0 and label_chunks = Array.make nlt 0 in
     let label_sections = Hashtbl.create 16 in
     let dumps = Array.init ntiers (fun _ -> Buffer.create 1024) in
     let dump_index = ref [] in
@@ -386,8 +388,9 @@ let map_sizes manifest every dump limit variants values triangles label_variants
       (fun i (k : M.chunk) ->
         let tier = M.tier_of_chunk m i in
         if M.is_label_chunk m i then begin
-          label_bytes.(tier) <- label_bytes.(tier) + k.length;
-          label_chunks.(tier) <- label_chunks.(tier) + 1;
+          let lt = M.label_tier_of_chunk m i in
+          label_bytes.(lt) <- label_bytes.(lt) + k.length;
+          label_chunks.(lt) <- label_chunks.(lt) + 1;
           if i mod every = 0 then begin
             Int64.of_float k.offset |> LargeFile.seek_in ic;
             let s = really_input_string ic k.length in
@@ -396,11 +399,11 @@ let map_sizes manifest every dump limit variants values triangles label_variants
             Option.iter
               (fun a ->
                 Map_label_variants.chunk a ~tier ~stored:k.length
-                  (Map_format.Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw src))
+                  (Map_format.Map_labels.read_any ?icons:(M.icons_of_classes m) ~inflate:Osm_render.Deflate.inflate_raw src))
               label_variants;
             let add name b = Hashtbl.replace label_sections name (b + Option.value ~default:0 (Hashtbl.find_opt label_sections name)) in
             if Map_format.Map_labels.stored_version src = Map_format.Map_labels.version_2 then
-              List.iter (fun (name, b) -> add name b) (Map_label_variants.v2_sections src)
+              List.iter (fun (name, b) -> add name b) (Map_label_variants.v2_sections ?icons:(M.icons_of_classes m) src)
             else
               let c = C.read ~magic:Map_format.Map_labels.magic ~version:Map_format.Map_labels.version src in
               List.iter (fun (e : C.entry) -> add e.name (e.count * C.dtype_size e.dtype)) (C.entries c)
@@ -428,7 +431,7 @@ let map_sizes manifest every dump limit variants values triangles label_variants
       (Array.fold_left (fun a (t : M.tier) -> a + t.chunk_count) 0 m.tiers)
       (fmt_mb total) every !sampled;
     Printf.printf "content hashes %s (manifest version %d): the %d chunks read%s %s\n" (M.content_hash_name m.content_hash)
-      (M.version_of ~chunk_format:m.chunk_format ~content_hash:m.content_hash)
+      (M.version_of ~extras:(M.has_extras m.extras) ~chunk_format:m.chunk_format ~content_hash:m.content_hash ())
       !hashed
       (if m.paging.index = "" then "" else Printf.sprintf " and the %d index pages" (Array.length m.paging.pages))
       (match !bad_hashes with
@@ -528,7 +531,13 @@ let map_sizes manifest every dump limit variants values triangles label_variants
       (fun r i -> if r < 25 then row (Printf.sprintf "%s (%s)" m.classes.(i) categories.(category m.classes.(i))) by_class.(i))
       order;
     Printf.printf "\nLabel chunks: ";
-    Array.iteri (fun k b -> Printf.printf "tier %d %d chunks %s MB; " k label_chunks.(k) (fmt_mb b)) label_bytes;
+    Array.iteri
+      (fun k b ->
+        if k < ntiers then Printf.printf "tier %d %d chunks %s MB; " k label_chunks.(k) (fmt_mb b)
+        else
+          Printf.printf "label set %d (tier %d, from zoom %g) %d chunks %s MB (%d bytes); " (k - ntiers) (M.label_tier_tier m k)
+            (M.label_tier_min_zoom m k) label_chunks.(k) (fmt_mb b) b)
+      label_bytes;
     print_newline ();
     Printf.printf "label sections (sampled):";
     Hashtbl.iter (fun k v -> Printf.printf " %s %s MB;" k (fmt_mb v)) label_sections;
@@ -604,9 +613,10 @@ let cmd =
           a rectangle prediction) at several quanta.")
     Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values $ triangles $ label_variants)
 
-(* osmq map-index: a manifest of version 4 to 8 rewritten as version 6 (chunk format 2),
-   7 (format 3, BLAKE2b-128) or 8 (format 3, SHA-256/128) (the manifest and its index
-   file of pages), the data file untouched: the map keeps its content hash. *)
+(* osmq map-index: a manifest of version 4 to 9 rewritten as version 6 (chunk format 2),
+   7 (format 3, BLAKE2b-128), 8 (format 3, SHA-256/128) or 9 (8 with label sets and
+   icons) (the manifest and its index file of pages), the data file untouched: the map
+   keeps its content hash. *)
 let map_index manifest out_dir name page_chunks =
   try
     let m = read_map manifest in
@@ -622,7 +632,7 @@ let map_index manifest out_dir name page_chunks =
     let root = M.to_bytes m in
     Out_channel.with_open_bin target (fun oc -> Out_channel.output_bytes oc root);
     Printf.printf "wrote %s (%d bytes, version %d, %s) and %s; data file %s (not rewritten: it must be next to the manifest)\n" target
-      (Bytes.length root) (M.version_of ~chunk_format:m.chunk_format ~content_hash:m.content_hash) (M.content_hash_name m.content_hash)
+      (Bytes.length root) (M.version_of ~extras:(M.has_extras m.extras) ~chunk_format:m.chunk_format ~content_hash:m.content_hash ()) (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else Printf.sprintf "%s (%d bytes, %d pages)" m.paging.index (String.length index) (Array.length m.paging.pages))
       m.data;
@@ -631,13 +641,17 @@ let map_index manifest out_dir name page_chunks =
         Printf.printf "  tier %d: %d chunks, page level %d, %d label chunks, page level %d\n" k t.chunk_count (M.page_level m k)
           m.label_tiers.(k).label_count (M.label_page_level m k))
       m.tiers;
+    for j = Array.length m.tiers to Array.length m.label_tiers - 1 do
+      Printf.printf "  label set %d (tier %d, from zoom %g): %d label chunks, page level %d\n" (j - Array.length m.tiers)
+        (M.label_tier_tier m j) (M.label_tier_min_zoom m j) m.label_tiers.(j).label_count (M.label_page_level m j)
+    done;
     0
   with C.Format_error msg | Sys_error msg | Failure msg | Invalid_argument msg ->
     prerr_endline ("osmq: " ^ msg);
     1
 
 let index_cmd =
-  let manifest = Arg.(required & pos 0 (some file) None & info [] ~docv:"NAME.map" ~doc:"The map manifest (version 4 to 8).") in
+  let manifest = Arg.(required & pos 0 (some file) None & info [] ~docv:"NAME.map" ~doc:"The map manifest (version 4 to 9).") in
   let out = Arg.(required & opt (some dir) None & info [ "out" ] ~docv:"DIR" ~doc:"Where to write the manifest and its index file.") in
   let name = Arg.(value & opt (some string) None & info [ "name" ] ~docv:"NAME" ~doc:"Base name of the files written (default: the manifest's).") in
   let page_chunks = Arg.(value & opt int 256 & info [ "page-chunks" ] ~docv:"N" ~doc:"Chunks per page (rounded up to a power of the fanout).") in

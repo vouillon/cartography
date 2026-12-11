@@ -21,7 +21,8 @@
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
-#                                        OFFLINE_QUERY=K=V&...: added to every page's URL)
+#                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
+#                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
@@ -78,6 +79,13 @@ if os.path.exists(f'{site}/data/luxembourg.rcells'):
     plan['region'] = {'name': 'luxembourg', 'map': 'data/luxembourg.map', 'routing': 'data/luxembourg.rcells',
                       'view': [6.1300, 49.6110, 14], 'views': [[6.1300, 49.6110, 15], [6.1220, 49.6070, 16], [6.1380, 49.6150, 16]],
                       'pairs': 120, 'native': lux_native}
+    # OFFLINE_POIS=Z (a map with points of interest): views of the region at Z and more must
+    # place some offline, as many eligible as online; OFFLINE_REGION_VIEWS=x,y,z;...: the
+    # offline views instead of these.
+    if os.environ.get('OFFLINE_POIS'):
+        plan['region']['pois'] = float(os.environ['OFFLINE_POIS'])
+    if os.environ.get('OFFLINE_REGION_VIEWS'):
+        plan['region']['views'] = [[float(x) for x in v.split(',')] for v in os.environ['OFFLINE_REGION_VIEWS'].split(';')]
     plan['bench'] = [{'map': 'data/luxembourg.map', 'path': 'lux-pan', 'rounds': 3}]
 if os.path.exists(f'{site}/data/idf/paris.map'):
     plan.setdefault('bench', []).append({'map': 'data/idf/paris.map', 'path': 'paris-pan', 'rounds': 3})

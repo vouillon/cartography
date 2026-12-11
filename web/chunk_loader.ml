@@ -95,6 +95,7 @@ type t = {
   mutable wanted : bool array;
   mutable visible : int list;  (** Of the current tier, in the view (no margin). *)
   mutable label_view : int list;  (** Label chunks of the current tier, in the view (margin). *)
+  mutable label_tiers_on : int list;  (** The label tiers loaded: the current tier's own, and its label sets from their zoom. *)
   mutable label_set : (int * Map_labels.t) list option;
   mutable drawn : Chunk_renderer.chunk list list;
   mutable fallback : int;
@@ -153,6 +154,7 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 102
     wanted = Array.make n false;
     visible = [];
     label_view = [];
+    label_tiers_on = [];
     label_set = None;
     drawn = [];
     fallback = -1;
@@ -299,8 +301,8 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                    let t2 = now () in
                    if finish () then begin
                      (match
-                        let l = Map_labels.read_body_v2 body in
-                        Map_labels.check ~classes:(Array.length t.m.label_classes) l;
+                        let l = Map_labels.read_body_v2 ?icons:(Map_manifest.icons_of_classes t.m) body in
+                        Map_manifest.check_labels t.m i l;
                         l
                       with
                      | l ->
@@ -333,7 +335,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
      | _ -> (
          match
            let l = Map_labels.read (sub ()) in
-           Map_labels.check ~classes:(Array.length t.m.label_classes) l;
+           Map_manifest.check_labels t.m i l;
            l
          with
          | l ->
@@ -650,7 +652,8 @@ let tier_chunks t k box = Map_manifest.search t.m ~tier:k box
    for its chunks there. *)
 let request_pages t k ~view ~wide =
   let missing labels k box = Map_manifest.missing_pages t.m ~labels ~tier:k box in
-  let geometry = missing false k wide and labels = if t.labels_on then missing true k wide else [] in
+  let geometry = missing false k wide
+  and labels = if t.labels_on then List.concat_map (fun j -> missing true j wide) t.label_tiers_on else [] in
   let all = geometry @ missing false 0 view @ labels in
   t.wide_pages_ok <- all = [];
   Map_pages.request t.pages all
@@ -681,6 +684,14 @@ let update t (cam : Camera.t) =
     | None -> Chunk_policy.choose_tier tiers ~current:t.tier ~hysteresis:t.hysteresis ~zoom:cam.zoom
   in
   t.tier <- Some k;
+  (* The label tiers of tier [k]: its own, and its label sets (points of interest) from
+     their zoom, kept down to 0.3 below it (the hysteresis of the tiers). *)
+  t.label_tiers_on <-
+    List.filter
+      (fun j ->
+        let z = Map_manifest.label_tier_min_zoom t.m j in
+        z <= 0. || cam.zoom >= z || (List.mem j t.label_tiers_on && cam.zoom >= z -. t.hysteresis))
+      (Map_manifest.label_tiers_of t.m ~tier:k);
   let view = view_box cam ~margin:0. in
   t.view <- view;
   let wide = view_box cam ~margin:t.margin in
@@ -688,7 +699,9 @@ let update t (cam : Camera.t) =
   let wanted = Array.make (Array.length t.m.chunks) false in
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t k wide);
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t 0 view);
-  let label_view = if t.labels_on then Map_manifest.search_labels t.m ~tier:k wide else [] in
+  let label_view =
+    if t.labels_on then List.concat_map (fun j -> Map_manifest.search_labels t.m ~tier:j wide) t.label_tiers_on else []
+  in
   List.iter (fun i -> wanted.(i) <- true) label_view;
   t.wanted <- wanted;
   t.visible <- tier_chunks t k view;

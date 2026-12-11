@@ -17,7 +17,7 @@ let check name ok detail =
 (* ---- Placement ---- *)
 
 let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false) ?(width = 60.) ?(height = 16.)
-    ?(padding = 2.) ?(repeat = 0.) ?(max_angle = 45.) ~id ?(text = "t" ^ string_of_int id) xs ys =
+    ?(padding = 2.) ?(repeat = 0.) ?(max_angle = 45.) ?(icon = 0.) ~id ?(text = "t" ^ string_of_int id) xs ys =
   {
     P.priority;
     osm_type;
@@ -31,6 +31,7 @@ let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
     padding;
     repeat;
     max_angle;
+    icon;
     xs = Array.of_list xs;
     ys = Array.of_list ys;
   }
@@ -361,6 +362,18 @@ let test_format_v2 () =
     && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q (Array.map (fun (l : Map_labels.label) -> { l with id = -1. }) labels) ~xs:gx ~ys:gy)
     && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q (Array.map (fun (l : Map_labels.label) -> { l with point_first = 0 }) labels) ~xs:gx ~ys:gy))
     "";
+  (* Points of interest: an empty text only for a class with an icon. *)
+  let icons = [| -1; 0 |] in
+  let empty = Array.map (fun (l : Map_labels.label) -> if l.cls = 1 then { l with text = "" } else l) labels in
+  let eb = Map_labels.body_v2 ~icons ~tier:3 ~quantum:q empty ~xs:gx ~ys:gy in
+  let er = Map_labels.read_body_v2 ~icons eb in
+  check "label chunk v2: empty texts of a class with an icon written and read back"
+    (er.labels = empty
+    && raises (fun () -> Map_labels.read_body_v2 eb)
+    && raises (fun () -> Map_labels.read_body_v2 ~icons:[| 0; -1 |] eb)
+    && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q empty ~xs:gx ~ys:gy)
+    && raises (fun () -> Map_labels.check ~icons:[| -1 |] er))
+    "";
   (* Stored: the header, then the body deflated. *)
   let stored = Map_labels.stored_v2 ~body ~deflated:(Osm_render.Deflate.deflate_raw ~level:6 body) in
   let src s = Container.source_of_string s in
@@ -688,9 +701,114 @@ let test_chain () =
   check "chain: step 0 is the placement at the base zoom" (s0 = List.hd ref_steps) "";
   check "chain: level" (P.level ~base 13. = 0 && P.level ~base 12.5 = 0 && P.level ~base 13.74 = 2 && P.level ~base 13.75 = 3) ""
 
+
+(* The second pass (points of interest, December 12, 2026): a chain [under] another. The
+   labels of the first chain are exactly those it places alone, at every step, however
+   the work is cut; the second chain's boxes meet none of the first's nor each other;
+   it does not depend on the order of its candidates; measuring lazily (when first
+   tried) places as measuring everything first, and measures only what was eligible. *)
+let test_two_pass () =
+  let rnd = Random.State.make [| 23 |] in
+  let n = 600 and np = 900 in
+  let cands = random_cands rnd n in
+  let zooms =
+    Array.init n (fun _ ->
+        let lo = 13. +. (0.05 *. float (Random.State.int rnd 60)) in
+        (lo, if Random.State.int rnd 10 = 0 then lo +. 1.5 else infinity))
+  in
+  let pois =
+    Array.init np (fun i ->
+        let x = Random.State.float rnd 2000. and y = Random.State.float rnd 2000. in
+        let named = Random.State.int rnd 4 > 0 in
+        cand ~priority:(Random.State.int rnd 1000) ~osm_type:(Random.State.int rnd 2) ~id:(10_000 + i) ~cls:(2 + Random.State.int rnd 4)
+          ~padding:1. ~icon:15. ~width:(if named then 20. +. Random.State.float rnd 80. else 0.) ~height:(if named then 21.5 else 0.)
+          ~text:(if named then Printf.sprintf "poi %d" i else "")
+          [ x ] [ y ])
+  in
+  let poi_zooms = Array.init np (fun _ -> ([| 13.5; 14.5; 15.5 |].(Random.State.int rnd 3), infinity)) in
+  let base = 13. and top = 16 in
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let reference = P.chain ~base cands zooms in
+  let ref_steps = List.init (top + 1) (step reference) in
+  (* Both chains, the second's work cut every [m] checks. *)
+  let two m =
+    let c = P.chain ~base cands zooms in
+    let pc = P.chain ~under:c ~base pois poi_zooms in
+    let calls = ref 0 in
+    let rec loop () =
+      match P.advance pc top ~continue:(fun () -> incr calls; m = 0 || !calls mod m <> 0) with Some _ -> () | None -> loop ()
+    in
+    loop ();
+    (c, pc)
+  in
+  List.iter
+    (fun m ->
+      let c, _ = two m in
+      check (Printf.sprintf "two passes (cut every %d checks): the first chain's labels as alone, at every step" m)
+        (List.init (top + 1) (step c) = ref_steps) "")
+    [ 0; 1; 7 ];
+  let c, pc = two 0 in
+  let overlaps = ref 0 and placed = ref 0 and icons_alone = ref 0 and evicted = ref 0 in
+  for k = 0 to top do
+    let b = step c k and p = step pc k in
+    placed := !placed + Array.length p;
+    Array.iter (fun (q : P.placed) -> if pois.(q.cand).text = "" then incr icons_alone) p;
+    let boxes a = List.concat_map (fun (q : P.placed) -> q.boxes) (Array.to_list a) in
+    List.iter (fun x -> List.iter (fun y -> if overlap x y then incr overlaps) (boxes b)) (boxes p);
+    if not (no_overlaps p) then incr overlaps;
+    if k < top then
+      let next = step pc (k + 1) in
+      Array.iter (fun (q : P.placed) -> if not (Array.exists (fun (o : P.placed) -> o.cand = q.cand) next) then incr evicted) p
+  done;
+  check
+    (Printf.sprintf "two passes: no box of the second over the first's or another (%d placed over %d steps, %d icons alone)" !placed (top + 1)
+       !icons_alone)
+    (!overlaps = 0 && !placed > 0 && !icons_alone > 0)
+    (Printf.sprintf "%d overlaps" !overlaps);
+  Printf.printf "     two passes: %d points of interest placed at a step and not at the next (room taken by a label of the first pass)\n" !evicted;
+  let ok = ref true in
+  for _ = 1 to 3 do
+    let perm = shuffle rnd (Array.init np Fun.id) in
+    let c' = P.chain ~base cands zooms in
+    let pc' = P.chain ~under:c' ~base (Array.map (fun i -> pois.(i)) perm) (Array.map (fun i -> poi_zooms.(i)) perm) in
+    for k = 0 to top do
+      let s = step pc' k |> Array.map (fun (q : P.placed) -> { q with cand = perm.(q.cand) }) |> signature pois in
+      if s <> signature pois (step pc k) then ok := false
+    done
+  done;
+  check "two passes: the second independent of the order of its candidates (3 shuffles)" !ok "";
+  (* Lazy measuring: sizes of 0 until measured. *)
+  let blank = Array.map (fun (c : P.candidate) -> { c with width = 0.; height = 0. }) in
+  let measured = ref [] in
+  let measure_base i (_ : P.candidate) = measured := i :: !measured; cands.(i) in
+  let lazy_c = P.chain ~measure:measure_base ~base (blank cands) zooms in
+  ignore (step lazy_c 0 : P.placed array);
+  let early = List.for_all (fun i -> fst zooms.(i) < base +. P.step && snd zooms.(i) > base) !measured in
+  let measured0 = List.length !measured in
+  let measured_p = ref 0 in
+  let lazy_p = P.chain ~under:lazy_c ~measure:(fun i _ -> if pois.(i).text <> "" then incr measured_p; pois.(i)) ~base (blank pois) poi_zooms in
+  let same = ref true in
+  for k = 0 to top do
+    if step lazy_p k <> step pc k || step lazy_c k <> List.nth ref_steps k then same := false
+  done;
+  check
+    (Printf.sprintf "lazy measuring: the same steps as measuring first; step 0 measured only %d eligible candidates of %d" measured0 n)
+    (!same && early && measured0 > 0 && measured0 < n) "";
+  (* Points of interest whose icon alone never fitted were never measured. *)
+  let named = Array.fold_left (fun a (c : P.candidate) -> if c.text <> "" then a + 1 else a) 0 pois in
+  check
+    (Printf.sprintf "lazy measuring: %d of %d named points of interest measured over %d steps (the others' icon never fitted)" !measured_p named
+       (top + 1))
+    (!measured_p > 0 && !measured_p < named) "";
+  (* The box of a label with an icon: the icon centred on the anchor, the text on its right. *)
+  let c = cand ~id:1 ~padding:1. ~icon:15. ~width:50. ~height:20. [ 0. ] [ 0. ] in
+  check "icon box" (P.icon_box c 0. 0. = (-8.5, -11., 7.5 +. P.icon_gap +. 50. +. 1., 11.)
+                    && P.icon_box { c with text = "" } 0. 0. = (-8.5, -8.5, 8.5, 8.5)) ""
+
 let () =
   test_placement ();
   test_chain ();
+  test_two_pass ();
   test_format ();
   test_format_v2 ();
   test_style ();
