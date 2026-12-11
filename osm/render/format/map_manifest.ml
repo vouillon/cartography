@@ -33,6 +33,7 @@ type chunk = {
   tail_hash : string;
 }
 type label_tier = { label_first : int; label_count : int }
+type content_hash = Blake2b_128 | Sha256_128
 
 type paging = {
   level : int array;
@@ -62,21 +63,35 @@ type t = {
   data : string;
   data_length : float;
   chunk_format : int;
+  content_hash : content_hash;
   paging : paging;
 }
 
 let magic = "OSMMAP\000\000"
-let version = 7
+let version = 8
 let chunk_formats = [ 2; 3 ]
 let page_magic = "OSMMPAGE"
 let page_version = 2
 
 (* Format 2 is written as version 6 (its pages version 1), format 3 as version 7 (pages
-   version 2): their chunk records hold the geometry prefix and the tail's hash. *)
-let version_of_format f = if f = 3 then 7 else 6
+   version 2): their chunk records hold the geometry prefix and the tail's hash; format 3
+   with SHA-256/128 hashes as version 8 (pages version 2, as version 7's). *)
+let version_of ~chunk_format ~content_hash =
+  match (chunk_format, content_hash) with
+  | 3, Sha256_128 -> 8
+  | 3, Blake2b_128 -> 7
+  | _, Blake2b_128 -> 6
+  | f, Sha256_128 -> invalid_arg (Printf.sprintf "Map_manifest: chunk format %d with SHA-256/128 hashes" f)
+
 let page_version_of_format f = if f = 3 then 2 else 1
 let record_len f = if f = 3 then 9 else 8
-let empty_hash = Digest.BLAKE128.string ""
+
+(* SHA-256 of "", its first 16 bytes (checked against the Rust SHA-256 by the tests). *)
+let empty_hash = function
+  | Blake2b_128 -> Digest.BLAKE128.string ""
+  | Sha256_128 -> Digest.from_hex "e3b0c44298fc1c149afbf4c8996fb924"
+
+let content_hash_name = function Blake2b_128 -> "BLAKE2b-128" | Sha256_128 -> "SHA-256/128"
 let page_level t k = if k < Array.length t.paging.level then t.paging.level.(k) else 0
 let label_page_level t k = if k < Array.length t.paging.label_level then t.paging.label_level.(k) else 0
 
@@ -202,7 +217,7 @@ let to_bytes t =
   List.iter (fun c -> if String.length c.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: hash") inline;
   let pages = t.paging.pages in
   Array.iter (fun (pg : page) -> if String.length pg.hash <> hash_len then invalid_arg "Map_manifest.to_bytes: page hash") pages;
-  Container.to_bytes ~magic ~version:(version_of_format t.chunk_format)
+  Container.to_bytes ~magic ~version:(version_of ~chunk_format:t.chunk_format ~content_hash:t.content_hash)
     ([
       ("frame", Container.F64 (f64 (Map_pack.frame_floats t.frame)));
       ("background", F32 (f32 [| t.background.r; t.background.g; t.background.b; t.background.a |]));
@@ -253,6 +268,7 @@ let check t =
   let nc = Array.length t.classes in
   if not (List.mem t.chunk_format chunk_formats) then
     fail "geometry chunks of format %d (this client reads formats 2 and 3): a newer osmq built the map" t.chunk_format;
+  if t.chunk_format <> 3 && t.content_hash = Sha256_128 then fail "chunks of format %d with SHA-256/128 hashes" t.chunk_format;
   if t.fanout < 2 then fail "fanout %d" t.fanout;
   if t.buckets < 1 then fail "buckets %d" t.buckets;
   Array.iteri
@@ -355,7 +371,7 @@ let int_of f = if Float.is_integer f && Float.abs f < 1e9 then int_of_float f el
 let box_at a i = { Map_chunk.min_x = a.{i}; min_y = a.{i + 1}; max_x = a.{i + 2}; max_y = a.{i + 3} }
 
 (* Record [i] of [chunks] (8 values, 9 in format 3: the prefix) and its hashes. *)
-let chunk_at format cf hashes tails i =
+let chunk_at format kind cf hashes tails i =
   let n = record_len format in
   let v k = cf.{(i * n) + k} in
   let length = int_of (v 1) in
@@ -367,29 +383,30 @@ let chunk_at format cf hashes tails i =
     features = int_of (v 6);
     points = int_of (v 7);
     hash = String.sub hashes (i * hash_len) hash_len;
-    tail_hash = (if format = 3 then String.sub tails (i * hash_len) hash_len else empty_hash);
+    tail_hash = (if format = 3 then String.sub tails (i * hash_len) hash_len else empty_hash kind);
   }
 
 let names_of s =
   match String.split_on_char '\n' s with [] -> [||] | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
 
 (* Version 5 is version 6 with chunks of format 2 (meta slot 2 was 0); version 7 has
-   chunks of format 3 (records of 9 values, tail hashes); a version 6 map of format 3
-   has chunks of an older layout. *)
+   chunks of format 3 (records of 9 values, tail hashes); version 8 is version 7 with
+   SHA-256/128 hashes; a version 6 map of format 3 has chunks of an older layout. *)
 let older_v3 =
   "a map of chunk format 3 built before the chunks' compact layout (manifest version 6): rebuild it with osmq \
    render-chunks --format-v3"
 
 let read src =
   let file_version = if src.Container.length >= 12 then Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0) else 0 in
-  let c = Container.read ~older ~magic ~version:(if file_version = 5 || file_version = 6 then file_version else version) src in
+  let c = Container.read ~older ~magic ~version:(if file_version >= 5 && file_version <= 7 then file_version else version) src in
   let meta = Container.f64s c "meta" in
   if Array1.dim meta < 6 then fail "meta: %d values" (Array1.dim meta);
   let chunk_format = if file_version = 5 then 2 else int_of meta.{2} in
   if file_version = 6 && chunk_format = 3 then fail "%s" older_v3;
   if file_version = 6 && chunk_format <> 2 then
     fail "geometry chunks of format %d (this client reads formats 2 and 3): a newer osmq built the map" chunk_format;
-  if file_version = 7 && chunk_format <> 3 then fail "manifest version 7 with chunks of format %d" chunk_format;
+  if file_version >= 7 && chunk_format <> 3 then fail "manifest version %d with chunks of format %d" file_version chunk_format;
+  let content_hash = if file_version = 8 then Sha256_128 else Blake2b_128 in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let bg = Container.f32s c "background" in
   if Array1.dim bg <> 4 then fail "background: %d values" (Array1.dim bg);
@@ -459,7 +476,7 @@ let read src =
     if pl = 0 then begin
       if inl < 0 || inl + count > ninl then fail "inline chunks %d+%d of %d" inl count ninl;
       for i = 0 to count - 1 do
-        chunks.(first + i) <- chunk_at chunk_format cf hashes tails (inl + i)
+        chunks.(first + i) <- chunk_at chunk_format content_hash cf hashes tails (inl + i)
       done
     end;
     Array.mapi (fun l size -> if l + 1 >= from then level (level_first + l + 1 - from) else Array.make size Map_chunk.empty_box) sizes
@@ -520,6 +537,7 @@ let read src =
       fanout;
       data_length = meta.{3};
       chunk_format;
+      content_hash;
       buckets = int_of meta.{4};
       layer_step = int_of meta.{5};
       data = Container.bytes c "data_file";
@@ -628,7 +646,7 @@ let load_page t j src =
   if Array1.dim cf <> record_len t.chunk_format * pg.count || String.length hashes <> hash_len * pg.count
      || (t.chunk_format = 3 && String.length tails <> hash_len * pg.count)
   then fail "page %d: chunks of the wrong size" j;
-  let cs = Array.init pg.count (fun i -> chunk_at t.chunk_format cf hashes tails i) in
+  let cs = Array.init pg.count (fun i -> chunk_at t.chunk_format t.content_hash cf hashes tails i) in
   let prev = ref (if pg.first > 0 && t.chunks.(pg.first - 1).length > 0 then t.chunks.(pg.first - 1).offset +. float t.chunks.(pg.first - 1).length else 0.) in
   Array.iteri
     (fun i c ->
@@ -667,11 +685,11 @@ let load_page t j src =
     !stored;
   t.paging.loaded.(j) <- true
 
-let page_hash_ok (pg : page) bytes = Digest.BLAKE128.string bytes = pg.hash
+let page_hash_ok ~digest t (pg : page) bytes = digest t.content_hash bytes = pg.hash
 
 (* Pages of [size] chunks (a power of the fanout) for the tiers with more chunks than
    that; the index file's bytes. *)
-let paginate ?(page_chunks = 256) t ~index =
+let paginate ?(page_chunks = 256) ~digest t ~index =
   let pl = ref 1 in
   while pow t.fanout !pl < page_chunks do incr pl done;
   let pl = !pl in
@@ -703,18 +721,18 @@ let paginate ?(page_chunks = 256) t ~index =
         while Buffer.length buf mod 64 <> 0 do Buffer.add_char buf '\000' done;
         let offset = float (Buffer.length buf) in
         Buffer.add_string buf b;
-        { pg with offset; length = String.length b; hash = Digest.BLAKE128.string b })
+        { pg with offset; length = String.length b; hash = digest t.content_hash b })
       draft
   in
   let t'' = { t' with paging = { t'.paging with pages; index_length = float (Buffer.length buf) } } in
   (t'', Buffer.contents buf)
 
-let load_index t src =
+let load_index ~digest t src =
   Array.iteri
     (fun j (pg : page) ->
       if not t.paging.loaded.(j) then begin
         let s = src.Container.sub_string ~pos:(int_of_float pg.offset) ~len:pg.length in
-        if not (page_hash_ok pg s) then fail "page %d: its bytes do not hash to the manifest's" j;
+        if not (page_hash_ok ~digest t pg s) then fail "page %d: its bytes do not hash to the manifest's" j;
         load_page t j (Container.source_of_string s)
       end)
     t.paging.pages

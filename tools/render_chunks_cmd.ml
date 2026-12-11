@@ -265,7 +265,12 @@ let render_chunks_cmd =
   in
   let label_kb = Arg.(value & opt int 32 & info [ "label-kb" ] ~docv:"KB" ~doc:"Target size of a label chunk.") in
   let format_v3 =
-    Arg.(value & flag & info [ "format-v3" ] ~doc:"Emit geometry chunks in map chunk format v3 (experimental).")
+    Arg.(
+      value & flag
+      & info [ "format-v3" ]
+          ~doc:
+            "Emit geometry chunks in map chunk format v3 (experimental), in a manifest of version 8 (content \
+             hashes SHA-256/128; without this flag, version 6 and BLAKE2b-128).")
   in
   let check_fills =
     Arg.(

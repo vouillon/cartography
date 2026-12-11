@@ -1840,3 +1840,19 @@ value caml_osmk_hilbert_of_lon_lat_i64_batch_byte(value lons, value lats, value 
 {
   return Val_long(caml_osmk_hilbert_of_lon_lat_i64_batch(lons, lats, dst, Long_val(len)));
 }
+
+/* SHA-256 (kernels-rs/src/sha256.rs) of [len] bytes of an OCaml string at [pos], into
+   the 32 bytes of [out]; [accel] 0 forces the portable code. Bounds checked by the caller
+   (sha256.ml). */
+extern void osmk_sha256(const uint8_t *ptr, uintptr_t len, uint8_t *out, int32_t accel);
+
+value caml_osmk_sha256(value s, intnat pos, intnat len, value out, intnat accel)
+{
+  osmk_sha256((const uint8_t *)String_val(s) + pos, len, Bytes_val(out), (int32_t)accel);
+  return Val_unit;
+}
+
+value caml_osmk_sha256_byte(value s, value pos, value len, value out, value accel)
+{
+  return caml_osmk_sha256(s, Long_val(pos), Long_val(len), out, Long_val(accel));
+}

@@ -18,7 +18,7 @@
 (test
  (name test_chunks)
  (modules test_chunks)
- (libraries engine osm_base osm_pbf osm_geometry osm_render spatial_geom map_format)
+ (libraries engine engine_kernels osm_base osm_pbf osm_geometry osm_render spatial_geom map_format unix)
  (deps
   (glob_files %{project_root}/data/monaco-latest.osm.pbf)
   (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))
@@ -46,7 +46,7 @@
 (test
  (name test_map_chunk_v3)
  (modules test_map_chunk_v3)
- (libraries map_format qcheck-core qcheck-core.runner)
+ (libraries map_format osm_render qcheck-core qcheck-core.runner)
  (deps
   (glob_files %{project_root}/web/data/monaco.*)
   (glob_files %{project_root}/web/data/liechtenstein.*))
@@ -68,14 +68,14 @@
 (executable
  (name dump_decoded)
  (modules dump_decoded)
- (libraries map_format))
+ (libraries map_format osm_render))
 
 ; Benchmark of the OCaml v3 decoding (BP32 before and after, whole chunks):
 ;   bench_v3 MAP.map [PASSES]
 (executable
  (name bench_v3)
  (modules bench_v3)
- (libraries map_format))
+ (libraries map_format osm_render))
 
 ; M6c: boundaries shared point for point between area features, per tier:
 ;   shared_edges DB [WORK_DB]
@@ -110,3 +110,11 @@
  (name test_topology)
  (modules test_topology)
  (libraries osm_render map_format spatial_geom qcheck-core qcheck-core.runner))
+
+; The content hashes of a map's chunks at build time (BLAKE2b-128, SHA-256 in Rust with
+; and without the SHA extensions), MB/s on one domain:
+;   bench_hash MAP.map [PASSES]
+(executable
+ (name bench_hash)
+ (modules bench_hash)
+ (libraries map_format osm_render engine_kernels unix))

@@ -303,7 +303,7 @@ let read_map manifest =
   let m = if version = 4 then M.read_version4 src else M.read src in
   if m.paging.index <> "" then begin
     let idx = In_channel.with_open_bin (Filename.concat (Filename.dirname manifest) m.paging.index) In_channel.input_all in
-    M.load_index m (C.source_of_string idx)
+    M.load_index ~digest:Osm_render.Map_digest.digest m (C.source_of_string idx)
   end;
   m
 
@@ -374,6 +374,14 @@ let map_sizes manifest every dump limit variants values triangles label_variants
     let v3s = v3_stats () in
     let n = Array.length m.chunks in
     let sampled = ref 0 in
+    (* The chunks read checked against their hashes (prefix and tail). *)
+    let hashed = ref 0 and bad_hashes = ref [] in
+    let check_hash i (k : M.chunk) s =
+      incr hashed;
+      let h = Osm_render.Map_digest.substring m.content_hash s in
+      if h ~pos:0 ~len:k.prefix <> k.hash || h ~pos:k.prefix ~len:(k.length - k.prefix) <> k.tail_hash then
+        bad_hashes := i :: !bad_hashes
+    in
     Array.iteri
       (fun i (k : M.chunk) ->
         let tier = M.tier_of_chunk m i in
@@ -383,6 +391,7 @@ let map_sizes manifest every dump limit variants values triangles label_variants
           if i mod every = 0 then begin
             Int64.of_float k.offset |> LargeFile.seek_in ic;
             let s = really_input_string ic k.length in
+            check_hash i k s;
             let src = C.source_of_string s in
             Option.iter
               (fun a ->
@@ -401,6 +410,7 @@ let map_sizes manifest every dump limit variants values triangles label_variants
           incr sampled;
           Int64.of_float k.offset |> LargeFile.seek_in ic;
           let s = really_input_string ic k.length in
+          check_hash i k s;
           let dump =
             match dump with
             | Some _ when i mod (every * 20) = 0 ->
@@ -417,6 +427,14 @@ let map_sizes manifest every dump limit variants values triangles label_variants
     Printf.printf "%s: %d chunks (%d geometry), data %s MB, manifest; every %d-th geometry chunk read (%d)\n" manifest n
       (Array.fold_left (fun a (t : M.tier) -> a + t.chunk_count) 0 m.tiers)
       (fmt_mb total) every !sampled;
+    Printf.printf "content hashes %s (manifest version %d): the %d chunks read%s %s\n" (M.content_hash_name m.content_hash)
+      (M.version_of ~chunk_format:m.chunk_format ~content_hash:m.content_hash)
+      !hashed
+      (if m.paging.index = "" then "" else Printf.sprintf " and the %d index pages" (Array.length m.paging.pages))
+      (match !bad_hashes with
+      | [] -> "match the manifest"
+      | l -> Printf.sprintf "checked: %d DIFFER from the manifest (chunks %s)" (List.length l)
+               (String.concat ", " (List.map string_of_int (List.filteri (fun j _ -> j < 10) (List.rev l)))));
     Array.iteri
       (fun k (t : M.tier) ->
         let b = ref 0 and pre = ref 0 and p = ref 0 and f = ref 0 in
@@ -586,24 +604,25 @@ let cmd =
           a rectangle prediction) at several quanta.")
     Term.(const map_sizes $ manifest $ every $ dump $ limit $ variants $ values $ triangles $ label_variants)
 
-(* osmq map-index: a manifest of version 4, 5, 6 or 7 rewritten as version 6 (chunk
-   format 2) or 7 (format 3) (the manifest and its index file of pages), the data file
-   untouched. *)
+(* osmq map-index: a manifest of version 4 to 8 rewritten as version 6 (chunk format 2),
+   7 (format 3, BLAKE2b-128) or 8 (format 3, SHA-256/128) (the manifest and its index
+   file of pages), the data file untouched: the map keeps its content hash. *)
 let map_index manifest out_dir name page_chunks =
   try
     let m = read_map manifest in
     let name = match name with Some n -> n | None -> Filename.remove_extension (Filename.basename manifest) in
     let target = Filename.concat out_dir (name ^ ".map") in
     let m = { m with paging = M.unpaged } in
-    let m, index = M.paginate ~page_chunks m ~index:(name ^ ".mapidx") in
+    (* The chunk hashes are the manifest's: the pages are hashed with the same function. *)
+    let m, index = M.paginate ~page_chunks ~digest:Osm_render.Map_digest.digest m ~index:(name ^ ".mapidx") in
     M.check m;
     let path = Filename.concat out_dir (name ^ ".mapidx") in
     if m.paging.index = "" then (if Sys.file_exists path then Sys.remove path)
     else Out_channel.with_open_bin path (fun oc -> Out_channel.output_string oc index);
     let root = M.to_bytes m in
     Out_channel.with_open_bin target (fun oc -> Out_channel.output_bytes oc root);
-    Printf.printf "wrote %s (%d bytes) and %s; data file %s (not rewritten: it must be next to the manifest)\n" target
-      (Bytes.length root)
+    Printf.printf "wrote %s (%d bytes, version %d, %s) and %s; data file %s (not rewritten: it must be next to the manifest)\n" target
+      (Bytes.length root) (M.version_of ~chunk_format:m.chunk_format ~content_hash:m.content_hash) (M.content_hash_name m.content_hash)
       (if m.paging.index = "" then "no index file (no tier has pages)"
        else Printf.sprintf "%s (%d bytes, %d pages)" m.paging.index (String.length index) (Array.length m.paging.pages))
       m.data;
@@ -618,14 +637,14 @@ let map_index manifest out_dir name page_chunks =
     1
 
 let index_cmd =
-  let manifest = Arg.(required & pos 0 (some file) None & info [] ~docv:"NAME.map" ~doc:"The map manifest (version 4 to 7).") in
+  let manifest = Arg.(required & pos 0 (some file) None & info [] ~docv:"NAME.map" ~doc:"The map manifest (version 4 to 8).") in
   let out = Arg.(required & opt (some dir) None & info [ "out" ] ~docv:"DIR" ~doc:"Where to write the manifest and its index file.") in
   let name = Arg.(value & opt (some string) None & info [ "name" ] ~docv:"NAME" ~doc:"Base name of the files written (default: the manifest's).") in
   let page_chunks = Arg.(value & opt int 256 & info [ "page-chunks" ] ~docv:"N" ~doc:"Chunks per page (rounded up to a power of the fanout).") in
   Cmd.v
     (Cmd.info "map-index"
        ~doc:
-         "Rewrites a chunked map's manifest as version 6 (chunk format 2) or 7 (format 3): a small manifest and an \
-          index file of pages (NAME.mapidx) holding the chunk records of the large tiers. The data file is not \
-          rewritten.")
+         "Rewrites a chunked map's manifest as version 6 (chunk format 2), 7 (format 3, BLAKE2b-128 hashes) or 8 \
+          (format 3, SHA-256/128 hashes; the map keeps its hash): a small manifest and an index file of pages \
+          (NAME.mapidx) holding the chunk records of the large tiers. The data file is not rewritten.")
     Term.(const map_index $ manifest $ out $ name $ page_chunks)

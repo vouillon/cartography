@@ -1,13 +1,17 @@
-// Checks web/store_hash.js (the hashes of the offline store) against the files the
-// build wrote: every chunk of a chunked map against the BLAKE2b-128 of its manifest (a
-// manifest of version 7, chunk format 3: the hash of each chunk's geometry prefix, and
-// that of its tail), and
-// every chunk of a routing cell pack against the hash64 of its manifest; also BLAKE2b-128
-// of a few strings against Python's hashlib (values below). Prints the throughput.
+// Checks the hashes of the offline store against the files the build wrote: every chunk
+// and index page of a chunked map against the hash of its manifest (a manifest of version
+// 7 or 8, chunk format 3: the hash of each chunk's geometry prefix, and that of its tail)
+// with the function of the worker (web/store_worker.js): SHA-256/128 by crypto.subtle
+// (node's WebCrypto, the API the worker calls; truncated to 16 bytes as there) for a
+// manifest of version 8, BLAKE2b-128 of web/store_hash.js for older ones; and every chunk
+// of a routing cell pack against the hash64 of its manifest (store_hash.js). Also
+// BLAKE2b-128 of a few strings against Python's hashlib and SHA-256/128 against FIPS
+// 180-4's examples (values below). Prints the throughput.
 //
 //   node web/test/store_hash.mjs [NAME.map ...] [NAME.rcells ...]
 //
-// Exit code 1 on any difference.
+// Reads the data files chunk by chunk (run it on small maps: node escapes the memory
+// wrapper). Exit code 1 on any difference.
 
 import { readFileSync, openSync, readSync, closeSync, fstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -31,6 +35,29 @@ const known = [
 for (const [s, want] of known) {
   const got = blake2b128(new TextEncoder().encode(s));
   if (want && got !== want) fail(`blake2b128(${JSON.stringify(s.slice(0, 10))}...) = ${got}, expected ${want}`);
+}
+
+// SHA-256/128 as the worker computes it.
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+async function sha128(bytes) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes), 0, 16);
+  let s = '';
+  for (let i = 0; i < 16; i++) s += HEX[d[i]];
+  return s;
+}
+// FIPS 180-4 examples, first 16 bytes.
+for (const [s, want] of [
+  ['', 'e3b0c44298fc1c149afbf4c8996fb924'],
+  ['abc', 'ba7816bf8f01cfea414140de5dae2223'],
+  ['abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '248d6a61d20638b8e5c026930c3e6039'],
+]) {
+  const got = await sha128(new TextEncoder().encode(s));
+  if (got !== want) fail(`sha128(${JSON.stringify(s.slice(0, 10))}) = ${got}, expected ${want}`);
+}
+// A view into a larger buffer hashes its own bytes only (the worker hashes views).
+{
+  const big = new TextEncoder().encode('xxabcxx');
+  if ((await sha128(big.subarray(2, 5))) !== 'ba7816bf8f01cfea414140de5dae2223') fail('sha128 of a view');
 }
 
 // A section container (osm/render/format/container.mli): { name: { dtype, offset, count } }.
@@ -61,22 +88,24 @@ for (const file of process.argv.slice(2)) {
     const data = join(dirname(file), name('data_file'));
     const fd = openSync(data, 'r');
     const hex = (buf, o) => Array.from(buf.subarray(o, o + 16), (b) => b.toString(16).padStart(2, '0')).join('');
-    const timed = (b) => { const t0 = performance.now(); const h = blake2b128(b); ms += performance.now() - t0; return h; };
-    // Version 7: records of 9 f64 (the prefix last) and a tail hash per chunk.
-    const v7 = dv.getUint32(8, true) === 7, w = v7 ? 9 : 8;
+    // Version 8: SHA-256/128; older: BLAKE2b-128.
+    const version = dv.getUint32(8, true), v8 = version >= 8;
+    const timed = async (b) => { const t0 = performance.now(); const h = v8 ? await sha128(b) : blake2b128(b); ms += performance.now() - t0; return h; };
+    // Versions 7 and 8: records of 9 f64 (the prefix last) and a tail hash per chunk.
+    const v7 = version >= 7, w = v7 ? 9 : 8;
     // The chunks of a container (the manifest, or a page of its index file).
-    const check = (buf, dv, out, where) => {
+    const check = async (buf, dv, out, where) => {
       for (let i = 0; i < out.chunks.count / w; i++) {
         const at = out.chunks.offset + 8 * w * i;
         const off = dv.getFloat64(at, true), len = dv.getFloat64(at + 8, true), prefix = v7 ? dv.getFloat64(at + 64, true) : len;
         const want = hex(buf, out.chunk_hash.offset + 16 * i);
-        const got = timed(readRange(fd, off, prefix));
+        const got = await timed(readRange(fd, off, prefix));
         n++; bytes += prefix;
         if (got !== want) fail(`${where} chunk ${i}: ${got} != ${want}`);
-        if (v7 && timed(readRange(fd, off + prefix, len - prefix)) !== hex(buf, out.tail_hash.offset + 16 * i)) fail(`${where} chunk ${i}: tail hash`);
+        if (v7 && (await timed(readRange(fd, off + prefix, len - prefix))) !== hex(buf, out.tail_hash.offset + 16 * i)) fail(`${where} chunk ${i}: tail hash`);
       }
     };
-    check(man, dv, out, file);
+    await check(man, dv, out, file);
     // Format 5: the pages of the index file, and their chunks.
     let pages = 0;
     if (out.index_file && out.index_file.count > 0) {
@@ -84,16 +113,16 @@ for (const file of process.argv.slice(2)) {
       for (let j = 0; j < out.pages.count / 4; j++) {
         const off = dv.getFloat64(out.pages.offset + 32 * j, true), len = dv.getFloat64(out.pages.offset + 32 * j + 8, true);
         const page = readRange(ifd, off, len);
-        const got = timed(page);
+        const got = await timed(page);
         if (got !== hex(man, out.page_hash.offset + 16 * j)) fail(`${file} page ${j}: ${got} != the manifest's`);
         const ps = sections(page);
-        check(page, ps.dv, ps.out, `${file} page ${j}`);
+        await check(page, ps.dv, ps.out, `${file} page ${j}`);
         pages++;
       }
       closeSync(ifd);
     }
     closeSync(fd);
-    console.log(`${file}: ${n} chunks${pages ? ` and ${pages} index pages` : ''}, BLAKE2b-128 equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
+    console.log(`${file}: version ${version}, ${n} chunks${pages ? ` and ${pages} index pages` : ''}, ${v8 ? 'SHA-256/128' : 'BLAKE2b-128'} equal to the manifest's: ${failures === 0}; ${(bytes / 1048576 / (ms / 1000)).toFixed(0)} MB/s`);
   } else {
     const fd = openSync(file.replace(/\.rcells$/, '.rchunks'), 'r');
     const chunks = out.chunk_offset.count - 1;

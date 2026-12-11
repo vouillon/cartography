@@ -193,7 +193,7 @@ let set_limit t l = t.limit <- l
 let loaded t i = match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
 let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
 let current_tier t = Option.value t.tier ~default:0
-let key t i = Store.map_key t.m.chunks.(i).hash
+let key t i = Store.map_key t.m.content_hash t.m.chunks.(i).hash
 
 let view_box (cam : Camera.t) ~margin =
   let s = Camera.pixels_per_unit cam in

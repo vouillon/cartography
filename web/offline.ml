@@ -55,7 +55,7 @@ let register_map ~url pages =
   match !store with
   | Some s when identity url <> "" ->
       let id = identity url in
-      let chunks = List.filter_map (fun (c : Map_manifest.chunk) -> if c.hash = "" then None else Some (Store.map_key c.hash)) (Array.to_list m.chunks) in
+      let chunks = List.filter_map (fun (c : Map_manifest.chunk) -> if c.hash = "" then None else Some (Store.map_key m.content_hash c.hash)) (Array.to_list m.chunks) in
       let page_keys = List.init (Array.length m.paging.pages) (Map_pages.key m) in
       ignore (Store.dataset s ~url ~identity:id (page_keys @ chunks) |> Promise.map (warn_dropped url));
       Map_pages.on_load pages (fun ps -> ignore (Store.dataset s ~url ~identity:id (List.concat_map (Map_pages.chunk_keys m) ps)))
@@ -236,7 +236,7 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
   in
   let map_items =
     (* The chunks' geometry prefixes (their hash; the metadata of format 3 is left out). *)
-    List.map (fun i -> let c = m.chunks.(i) in { key = Store.map_key c.hash; offset = c.offset; length = c.prefix }) map_chunks
+    List.map (fun i -> let c = m.chunks.(i) in { key = Store.map_key m.content_hash c.hash; offset = c.offset; length = c.prefix }) map_chunks
   in
   let routing_items =
     match routing with

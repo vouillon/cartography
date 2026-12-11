@@ -3,11 +3,15 @@
     keeping map chunks, label chunks, routing chunks and manifests in the origin private
     file system (OPFS), keyed by content hash.
 
-    {b Keys.} A map or label chunk is ["m"] followed by the BLAKE2b-128 of its bytes, in
-    hex, as its manifest gives it ({!map_key}); a routing chunk is ["r"] followed by the
-    hash64 of its bytes ({!routing_key}). A key names exactly one content: a cached
-    chunk is valid for every manifest naming its key, and a regenerated map, whose
-    manifest names other keys, can never be drawn with old chunks.
+    {b Keys.} A map or label chunk (or a page of a map's index file) is ["m"] followed
+    by the BLAKE2b-128 of its bytes in hex (manifest versions 6 and 7), or ["s"] followed
+    by their SHA-256/128 (version 8, December 11, 2026), as its manifest gives it
+    ({!map_key}); a routing chunk is ["r"] followed by the hash64 of its bytes
+    ({!routing_key}). The first letter names the hash function the worker checks the
+    bytes with. A key names exactly one content: a cached chunk is valid for every
+    manifest naming its key, and a regenerated map, whose manifest names other keys, can
+    never be drawn with old chunks. A map rebuilt with the other hash names keys of the
+    other letter: none of its old files is reused (they are evicted as usual).
 
     {b Verification.} Bytes are stored only after the worker checked their hash against
     their key ({!fetch}, {!put}). {!fetch} goes through the worker for that reason: the
@@ -36,11 +40,13 @@ val create : ?cap:float -> ?clear:bool -> ?verify:bool -> ?script:string -> unit
     [cap] bytes for the files no downloaded region holds (default: no cap; least
     recently used first beyond it), [clear] empties it first. Asks the browser to keep
     the origin's storage ([navigator.storage.persist()], see {!persisted}). [None] when
-    the browser has no OPFS or workers, or the worker fails to start (the page then
+    the browser has no OPFS or workers, or no [crypto.subtle] in workers (both need a
+    secure context: https or localhost), or the worker fails to start (the page then
     runs from the network only). *)
 
-val map_key : string -> string
-(** The key of a map or label chunk from its 16-byte hash (the manifest's). *)
+val map_key : Map_format.Map_manifest.content_hash -> string -> string
+(** The key of a map or label chunk (or of an index page) from the map's hash function
+    and its 16-byte hash (the manifest's). *)
 
 val routing_key : lo:int32 -> hi:int32 -> string
 (** The key of a routing chunk from its hash64 (the two words of the [.rcells]
@@ -82,7 +88,9 @@ type origin = Network | Stored
 type manifest = {
   buf : Typed_array.arrayBuffer Js.t;
   origin : origin;
-  identity : string;  (** BLAKE2b-128 of the manifest's bytes, hex ("": no store). *)
+  identity : string;
+      (** The hash of the manifest's bytes, hex ("": no store): SHA-256/128 for a map
+          manifest of version 8, BLAKE2b-128 for the others (see the worker). *)
   previous : string option;  (** The identity stored before, if different. *)
 }
 

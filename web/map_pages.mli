@@ -5,7 +5,8 @@
 
     {b Fetching.} Pages are fetched by HTTP range on the index file, consecutive ones
     coalesced (requests up to 1 MB). With the offline store, a page is a content unit
-    like a chunk: its key is ["m"] and its BLAKE2b-128 (the manifest's), a stored page
+    like a chunk: its key is ["m"] and its BLAKE2b-128, or ["s"] and its SHA-256/128 (the
+    manifest's, {!Store.map_key}), a stored page
     is read from the store, and the others are fetched through the store's worker,
     which checks them against their hash and keeps them (so that a reload offline finds
     them). Without the store, a page is not hashed (as chunks are not), only checked

@@ -3,8 +3,11 @@
 // web/test/store_hash.mjs):
 //
 // - blake2b128(bytes): BLAKE2b with a 16-byte digest and no key (RFC 7693), the hash of
-//   every chunk of a chunked map in its manifest (osm/render/format/map_manifest.mli,
-//   OCaml's Digest.BLAKE128) and the identity of a manifest;
+//   every chunk of a chunked map in its manifest up to version 7
+//   (osm/render/format/map_manifest.mli, OCaml's Digest.BLAKE128) and the identity of
+//   such a manifest and of a .rcells; maps of manifest version 8 use SHA-256/128 instead,
+//   computed by the worker with crypto.subtle (store_worker.js). Needed as long as
+//   format-2 and version-7 maps are served;
 // - hash64(bytes): the 64-bit hash of the chunks of a routing cell pack
 //   (routing-rs/cch/src/cells.rs, `hash64`), which the runtime checks at load.
 //

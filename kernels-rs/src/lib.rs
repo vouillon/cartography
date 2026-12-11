@@ -7,6 +7,7 @@
 
 mod codec_simd;
 mod geom;
+mod sha256;
 
 /// Sum of `len` int32 values, accumulated in i64 with wrapping.
 #[unsafe(no_mangle)]

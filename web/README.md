@@ -75,19 +75,19 @@ stencil rings or coded triangles).
 256 chunks are not in the manifest but in pages of an index file, `NAME.mapidx` next
 to it, one page per node of level 2 of the tier's tree (256 chunks at fanout 16): the
 page's chunk records and hashes and the tree levels below it. The manifest keeps the
-tree from the page level up, each page's byte range and BLAKE2b-128, and the records of
-the small tiers. France's manifest went from 7.13 MB (86,656 chunk records, fetched
+tree from the page level up, each page's byte range and content hash (BLAKE2b-128, or
+SHA-256/128 in a manifest of version 8), and the records of the small tiers. France's manifest went from 7.13 MB (86,656 chunk records, fetched
 whole before the first frame) to 54.7 kB plus 341 pages of about 21 kB; Luxembourg's
 from 81 kB to 42 kB plus 2 pages; a map without a large tier has no index file. The
 client (`map_pages.mli`) fetches the pages the view needs by range (consecutive ones
 coalesced), before the chunks they name; until they are in, that tier counts as
 incomplete there and tier 0 (always in the manifest) is drawn under it. With the
-offline store, a page is a content unit like a chunk (key `m` + its hash, checked by
-the worker, kept for offline reloads, part of a downloaded region).
+offline store, a page is a content unit like a chunk (key `m` or `s` + its hash,
+checked by the worker, kept for offline reloads, part of a downloaded region).
 
 `osmq map-index NAME.map --out DIR [--name NAME] [--page-chunks 256]` converts a
-version 4 or 5 manifest to version 6 (or re-pages a version 6 or 7 one, keeping its
-version) without touching the data file, which
+version 4 or 5 manifest to version 6 (or re-pages a version 6, 7 or 8 one, keeping its
+version, hence its content hash) without touching the data file, which
 must sit next to the written manifest. `osmq map-sizes NAME.map [--every K] [--limit
 N]` breaks a map's bytes down per tier, category and class (points, triangles, feature
 arrays, overheads, duplicated, closing and break points, and the bytes of the points as
@@ -130,10 +130,22 @@ message saying to rebuild them.
 
 *Manifest*: a map of format 3 is version 7 (one of format 2 is still version 6, byte for
 byte as before); its chunk records have a ninth value, `prefix`, the length of the
-geometry prefix (a label chunk's length), `chunk_hash` is the BLAKE2b-128 of the prefix
-and a `tail_hash` section holds that of the tail (of `""` for a label chunk), in the
-pages too. A version 6 manifest of format 3 is refused (rebuild); version 5 is still
-read, as format 2, and a client refuses a chunk format it does not know.
+geometry prefix (a label chunk's length), `chunk_hash` is the hash of the prefix and a
+`tail_hash` section holds that of the tail (of `""` for a label chunk), in the pages
+too. A version 6 manifest of format 3 is refused (rebuild); version 5 is still read, as
+format 2, and a client refuses a chunk format it does not know.
+
+*Content hashes* (since 2026-12-11; the spec's §7): `osmq render-chunks --format-v3`
+writes version 8, version 7 with every hash (chunks, tails, index pages) the first 16
+bytes of SHA-256 ("SHA-256/128") instead of BLAKE2b-128, computed at build time by a
+Rust SHA-256 in `kernels-rs` (`kernels-rs/src/sha256.rs`, with the x86-64 SHA
+extensions when the CPU has them) and checked by the store worker with
+`crypto.subtle.digest('SHA-256', …)`; the version is what says which hash a map uses.
+Format-2 maps stay version 6 with BLAKE2b-128, byte for byte as before; version 7 maps
+built before (BLAKE2b-128) are still read and checked with BLAKE2b, and `osmq
+map-index` keeps a map's hash (it does not rehash the data file). Routing chunks keep
+their hash64. A hash of a chunk can be checked against `sha256sum` of its bytes (its
+first 32 hex digits).
 
 *Label chunks of format 3* (since 2026-12-11; the spec's §6): `OSMLABEL` version 2
 (`osm/render/format/map_labels.mli`): the magic, the version, the body's length (a
@@ -685,8 +697,9 @@ The page keeps what it loads (map and label chunks, routing chunks, the two mani
 in an offline store, so that a second visit reads it locally and a visit with the server
 down still works; a service worker keeps the app shell; a region can be downloaded
 ahead. Modules: `store.mli` (the page's client), `store_worker.js` (the worker owning the
-store: layout on disk, crash safety, eviction), `store_hash.js` (BLAKE2b-128 and the
-routing runtime's hash64 in JavaScript), `offline.mli` (URL parameters, manifests,
+store: layout on disk, crash safety, eviction; SHA-256 through `crypto.subtle`),
+`store_hash.js` (BLAKE2b-128, for maps older than manifest version 8, and the routing
+runtime's hash64 in JavaScript), `offline.mli` (URL parameters, manifests,
 service worker registration, region panel, hooks), `sw.js` (the service worker).
 
 URL parameters: `store=0` (no store: everything from the network, as before),
@@ -694,21 +707,31 @@ URL parameters: `store=0` (no store: everything from the network, as before),
 regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
 read too, not only its length), `sw=0` (no service worker).
 
-**Keys: content, not byte ranges.** A map or label chunk is stored under `m` + the
-BLAKE2b-128 of its bytes, which the map manifest already carries (`chunk_hash`; for a
+**Keys: content, not byte ranges.** A map or label chunk is stored under `s` + the
+SHA-256/128 of its bytes (a map of manifest version 8) or `m` + their BLAKE2b-128 (older
+maps), which the map manifest already carries (`chunk_hash`; for a
 chunk of format 3, of its geometry prefix: the store holds prefixes only, the bytes
 drawing needs, and downloaded regions too; a label chunk of version 2 is stored deflated,
 as served, and inflated each time it is read); a
 routing chunk under `r` + its hash64, which the `.rcells` manifest carries (and which
-`rt_cells_load` checks). A key names exactly one content: a chunk unchanged by a
+`rt_cells_load` checks). The key's first letter names the hash the worker checks the
+bytes with. A key names exactly one content: a chunk unchanged by a
 regeneration is still valid, a changed one has another key, so a regenerated map can
-never be drawn with old chunks. Every byte fetched is hashed by the worker against the
-key its manifest gives before it reaches the page or the disk: if the server regenerated
+never be drawn with old chunks; a map rebuilt from BLAKE2b-128 to SHA-256/128 names only
+`s` keys, so its old `m` files are never reused, only evicted (as those of any changed
+map). Every byte fetched is hashed by the worker against the
+key its manifest gives before it reaches the page or the disk (the chunks of one request
+hashed concurrently, `Promise.all`, for SHA-256): if the server regenerated
 its files after the page read the manifest, the chunk is refused (state `Stale`, a
-message asks to reload), never drawn, routed on or stored.
+message asks to reload), never drawn, routed on or stored. `crypto.subtle`, like OPFS,
+exists only in a secure context (https, or http on localhost): elsewhere the store does
+not start and the page runs from the network only.
 
 **Manifests and identities.** `NAME.map` and `NAME.rcells` are always asked to the
-network first (`cache: no-store`); their identity is the BLAKE2b-128 of their bytes. A new
+network first (`cache: no-store`); their identity is the hash of their bytes
+(SHA-256/128 for a map manifest of version 8, read from its header; BLAKE2b-128 for older
+map manifests and `.rcells`, so that a file unchanged since an older store keeps its
+identity). A new
 identity replaces the stored copy (one atomic write) and the previous version's files
 no longer named by any manifest or region are removed. With the network down (or an HTTP
 error) the stored copy is used. A manifest and its chunks always come from the same
@@ -734,7 +757,7 @@ Chrome (200 files of 128 KiB, main-thread time from CDP `Performance.getMetrics`
 Writes: 1.4 ms wall and 0.22 ms of main thread per file with `createWritable` on the
 main thread; 2.5 ms wall and 0.015 ms of main thread from the worker (sync handle). The
 main thread's share is what competes with frames: the worker removes nearly all of it
-(and hashing runs there too: 85 MB/s alone, 1.5 ms per 128 KiB; 35 to 40 MB/s measured in the app, under load). One file per chunk rather than one
+(and hashing runs there too: BLAKE2b-128 in JavaScript 85 MB/s alone, 1.5 ms per 128 KiB, 35 to 40 MB/s measured in the app under load; since manifest version 8, SHA-256 by `crypto.subtle`, 1.0 to 1.4 GB/s in a worker on the laptop, about 0.03 ms per 32 kB chunk async hop included: `bench/m10-france.md`, "Map hashes in SHA-256/128"). One file per chunk rather than one
 pack file: the pack is faster per read but needs its own allocation, journal and
 compaction for crash safety and eviction, and its sync handle is an exclusive lock (a
 second tab could not read); per-file reads use `getFile` (no lock), writes go to a temp
@@ -947,7 +970,8 @@ assembled database, e.g. Luxembourg): simplified rings of at least 3 vertices, a
 changed by at most perimeter times tolerance, shattering conserving area and length up
 to the cut-point rounding (outlines cut as lines), every row of every tier table in
 exactly one chunk, chunk boxes containing their points, manifest hashes equal to the
-chunks' BLAKE2b-128, triangle area equal to ring area, tree search equal to brute force,
+chunks' BLAKE2b-128 (format 2) or SHA-256/128 (format 3, also against `sha256sum` on a
+few chunks; the Rust SHA-256 on FIPS 180-4's examples), triangle area equal to ring area, tree search equal to brute force,
 and a rebuild with 2 domains and a 16 MB budget byte-identical.
 
 `test/render/test_topology` (native, QCheck): merging of holes that share edges (fixed

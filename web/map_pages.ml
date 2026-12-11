@@ -33,7 +33,7 @@ let create ?store (m : Map_manifest.t) ~url =
 
 let manifest t = t.m
 let on_load t f = t.listeners <- t.listeners @ [ f ]
-let key (m : Map_manifest.t) p = Store.map_key m.paging.pages.(p).hash
+let key (m : Map_manifest.t) p = Store.map_key m.content_hash m.paging.pages.(p).hash
 let loaded t p = t.m.paging.loaded.(p)
 let loaded_count t = Array.fold_left (fun n b -> if b then n + 1 else n) 0 t.m.paging.loaded
 let requests t = t.requests
@@ -41,7 +41,7 @@ let bytes t = t.bytes
 
 let chunk_keys (m : Map_manifest.t) p =
   let pg = m.paging.pages.(p) in
-  List.init pg.count (fun i -> Store.map_key m.chunks.(pg.first + i).hash)
+  List.init pg.count (fun i -> Store.map_key m.content_hash m.chunks.(pg.first + i).hash)
 
 let error_text e : string =
   Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])

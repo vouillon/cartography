@@ -6,16 +6,27 @@
 // "Offline"): reading a chunk with OPFS's asynchronous API on the main thread costs the
 // main thread 0.18 to 0.26 ms per chunk (as much as uploading it); read here with
 // getFile() it costs the main thread 0.03 to 0.13 ms (the message and the transferred
-// buffer). The worker also hashes what it receives (85 MB/s alone, 35 to 40 MB/s
-// measured in the app under load) and writes with FileSystemSyncAccessHandle, both off
-// the main thread.
+// buffer). The worker also hashes what it receives and writes with
+// FileSystemSyncAccessHandle, both off the main thread. Hashing (web/README.md
+// "Offline"): SHA-256 by the browser (crypto.subtle, native code, asynchronous: the
+// chunks of a request hashed concurrently) for the maps of manifest version 8; the
+// JavaScript BLAKE2b-128 of store_hash.js (85 MB/s alone, 35 to 40 MB/s in the app under
+// load) for older maps, hash64 for routing chunks.
+//
+// crypto.subtle, like OPFS, exists only in a secure context (https, or http on
+// localhost): without it the worker refuses to start (init answers an error) and the
+// page runs from the network only, as without OPFS.
 //
 // Layout, under the OPFS directory "osm-ng-store":
-//   c/KEY        one file per content unit, named by its content hash: "m" + the
-//                BLAKE2b-128 of a map or label chunk (the hash in its map manifest),
-//                "r" + the hash64 of a routing chunk (in its .rcells manifest). The same
-//                key always names the same bytes, so a regenerated map can never be
-//                mixed with old chunks: its manifest names other keys.
+//   c/KEY        one file per content unit, named by its content hash: "s" + the
+//                SHA-256/128 (the first 16 bytes of SHA-256) of a map or label chunk or
+//                index page of a map manifest of version 8, "m" + the BLAKE2b-128 of
+//                one of an older manifest (6, 7), as their manifest gives them; "r" + the
+//                hash64 of a routing chunk (in its .rcells manifest). The first letter
+//                names the hash the bytes are checked with. The same key always names
+//                the same bytes, so a regenerated map can never be mixed with old
+//                chunks: its manifest names other keys (a map rebuilt with the other
+//                hash, keys of the other letter).
 //   d/ID         the last manifest seen for a URL (ID: BLAKE2b-128 of the URL).
 //   t/           files being written; emptied at start.
 //   index.json   sizes and last-use times of the files, the datasets (URL -> manifest
@@ -40,6 +51,16 @@
 importScripts('store_hash.js');
 const { blake2b128, hash64 } = self.StoreHash;
 
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+// SHA-256/128 of a Uint8Array (a promise of 32 hex digits): the first 16 bytes of its
+// SHA-256, by the browser (the bytes are copied when called).
+async function sha128(bytes) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes), 0, 16);
+  let s = '';
+  for (let i = 0; i < 16; i++) s += HEX[d[i]];
+  return s;
+}
+
 const ROOT = 'osm-ng-store';
 let root, cdir, ddir, tdir;
 let cap = Infinity;
@@ -62,12 +83,38 @@ let ready = null;
 const now = () => Date.now();
 const post = (msg, transfer) => postMessage(msg, transfer || []);
 
-function verify(key, bytes) {
-  const t0 = performance.now();
-  const ok = key[0] === 'm' ? blake2b128(bytes) === key.slice(1) : key[0] === 'r' ? hash64(bytes) === key.slice(1) : false;
-  counters.hashMs += performance.now() - t0;
-  return ok;
+// Whether bytes hash to their key, by the function its first letter names: a boolean,
+// or a promise of one for SHA-256/128.
+function matches(key, bytes) {
+  const h = key.slice(1);
+  switch (key[0]) {
+    case 's': return sha128(bytes).then((d) => d === h);
+    case 'm': return blake2b128(bytes) === h;
+    case 'r': return hash64(bytes) === h;
+    default: return false;
+  }
 }
+
+// Checks of a list of [key, bytes] (concurrent for SHA-256): a promise of booleans, in
+// order; the wall time is counted in hashMs.
+function verifyAll(items) {
+  const t0 = performance.now();
+  return Promise.all(items.map(([k, b]) => matches(k, b))).finally(() => {
+    counters.hashMs += performance.now() - t0;
+  });
+}
+const verify = (key, bytes) => verifyAll([[key, bytes]]).then((r) => r[0]);
+
+// Checks still running, with the stores that follow them: idle and clear wait for them
+// (a store is enqueued only once its bytes are checked).
+const checking = new Set();
+function tracked(p) {
+  const t = p.catch(() => {});
+  checking.add(t);
+  t.finally(() => checking.delete(t));
+  return p;
+}
+const checked = () => Promise.all([...checking]);
 
 const pinned = (key) => (pins.get(key) || 0) > 0;
 function pinnedBytes() {
@@ -250,22 +297,27 @@ async function fetchRange(m) {
     counters.fetches++;
     counters.fetchedBytes += buf.byteLength;
     const base = resp.status === 200 ? 0 : m.first;
-    const chunks = [];
-    const transfer = [];
-    for (const [key, offset, length] of m.items) {
+    const items = m.items.map(([key, offset, length]) => {
       const pos = offset - base;
       if (pos < 0 || pos + length > buf.byteLength) throw new Error(`${m.url}: answer of ${buf.byteLength} bytes misses ${offset}+${length}`);
-      const bytes = new Uint8Array(buf, pos, length);
-      if (!verify(key, bytes)) {
-        counters.stale++;
-        chunks.push([key, null]);
-        continue;
-      }
-      const copy = bytes.slice();
-      chunks.push([key, copy.buffer]);
-      transfer.push(copy.buffer);
-      if (m.store) store(key, bytes);
-    }
+      return [key, new Uint8Array(buf, pos, length)];
+    });
+    // Every item checked against its key before any reaches the page or the disk.
+    const chunks = [];
+    const transfer = [];
+    await tracked(verifyAll(items).then((ok) => {
+      items.forEach(([key, bytes], i) => {
+        if (!ok[i]) {
+          counters.stale++;
+          chunks.push([key, null]);
+          return;
+        }
+        const copy = bytes.slice();
+        chunks.push([key, copy.buffer]);
+        transfer.push(copy.buffer);
+        if (m.store) store(key, bytes);
+      });
+    }));
     post({ id: m.id, status: resp.status, bytes: buf.byteLength, chunks }, transfer);
   } catch (e) {
     post({ id: m.id, error: String(e && e.message ? e.message : e), aborted: e && e.name === 'AbortError' });
@@ -286,7 +338,7 @@ async function get(m) {
     const f = await (await cdir.getFileHandle(m.key)).getFile();
     if (m.length >= 0 && f.size !== m.length) throw new Error('size');
     const buf = await f.arrayBuffer();
-    if (m.verify && !verify(m.key, new Uint8Array(buf))) throw new Error('hash');
+    if (m.verify && !(await verify(m.key, new Uint8Array(buf)))) throw new Error('hash');
     e.atime = now();
     counters.hits++;
     counters.readBytes += buf.byteLength;
@@ -314,13 +366,23 @@ async function get(m) {
 
 const datasetFile = (url) => 'd' + blake2b128(new TextEncoder().encode(url));
 
+// The identity of a manifest: SHA-256/128 of its bytes for a map manifest of version 8
+// or later (magic "OSMMAP\0\0", version at byte 8), BLAKE2b-128 for the others (older
+// map manifests, .rcells), so that a file unchanged since an older store keeps its
+// identity (and its dataset its keys).
+const MAP_MAGIC = [79, 83, 77, 77, 65, 80, 0, 0];
+function identityOf(bytes) {
+  const v8 = bytes.length >= 12 && MAP_MAGIC.every((c, i) => bytes[i] === c) && new DataView(bytes.buffer, bytes.byteOffset, 12).getUint32(8, true) >= 8;
+  return v8 ? sha128(bytes) : Promise.resolve(blake2b128(bytes));
+}
+
 async function manifest(m) {
   const old = datasets[m.url];
   if (m.bytes) {
     // Online: this is the current manifest. A new identity replaces the stored copy
     // (atomically), then the index.
     const bytes = new Uint8Array(m.bytes);
-    const identity = blake2b128(bytes);
+    const identity = await identityOf(bytes);
     const changed = !old || old.identity !== identity;
     if (changed) {
       await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
@@ -334,7 +396,7 @@ async function manifest(m) {
   try {
     const f = await (await ddir.getFileHandle(datasetFile(m.url))).getFile();
     const buf = await f.arrayBuffer();
-    const identity = blake2b128(new Uint8Array(buf));
+    const identity = await identityOf(new Uint8Array(buf));
     post({ id: m.id, buf, identity, previous: old ? old.identity : null }, [buf]);
   } catch {
     post({ id: m.id, miss: true });
@@ -432,6 +494,11 @@ onmessage = (ev) => {
       post({ id: m.id, error: 'no OPFS sync access handles in workers' });
       return;
     }
+    // SHA-256 of the maps of manifest version 8 (secure contexts only, as OPFS).
+    if (!self.crypto || !crypto.subtle || typeof crypto.subtle.digest !== 'function') {
+      post({ id: m.id, error: 'no crypto.subtle in workers (not a secure context?)' });
+      return;
+    }
     ready = open(!!m.clear).then(
       () => {
         evict();
@@ -452,11 +519,13 @@ onmessage = (ev) => {
       }
       case 'put': {
         const bytes = new Uint8Array(m.buf);
-        if (!verify(m.key, bytes)) {
-          counters.stale++;
-          return post({ id: m.id, ok: false });
-        }
-        return store(m.key, bytes).then(() => post({ id: m.id, ok: true }));
+        return tracked(verify(m.key, bytes).then((ok) => {
+          if (!ok) {
+            counters.stale++;
+            return post({ id: m.id, ok: false });
+          }
+          return store(m.key, bytes).then(() => post({ id: m.id, ok: true }));
+        }));
       }
       case 'remove': remove(m.keys); return post({ id: m.id });
       case 'manifest': return manifest(m);
@@ -477,6 +546,7 @@ onmessage = (ev) => {
       case 'cap': cap = m.cap >= 0 ? m.cap : Infinity; evict(); return post({ id: m.id });
       case 'stats': return stats(m);
       case 'idle': return (async () => {
+        await checked();
         await queue;
         await persistNow();
         await queue;
@@ -484,6 +554,7 @@ onmessage = (ev) => {
       })();
       case 'clear': return (async () => {
         for (const c of aborts.values()) c.abort();
+        await checked();
         await queue;
         const keys = [...entries.keys()];
         await open(true);

@@ -51,7 +51,10 @@ let on_message t (ev : Js.Unsafe.any) =
     | None -> ()
 
 let hex s = String.concat "" (List.init (String.length s) (fun i -> Printf.sprintf "%02x" (Char.code s.[i])))
-let map_key hash = "m" ^ hex hash
+(* "m": BLAKE2b-128 (manifest versions 6 and 7), "s": SHA-256/128 (version 8); the
+   worker hashes a key's bytes with the function its first letter names. *)
+let map_key (kind : Map_format.Map_manifest.content_hash) hash =
+  (match kind with Blake2b_128 -> "m" | Sha256_128 -> "s") ^ hex hash
 let routing_key ~lo ~hi = Printf.sprintf "r%08lx%08lx" hi lo
 
 let ask_persist t =

@@ -47,6 +47,7 @@ import { readFileSync, writeFileSync, existsSync, rmSync, mkdirSync, symlinkSync
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 import { Cdp, evaluate, sleep, candidates } from './cdp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -279,8 +280,10 @@ function manifestKeys(file) {
   const buf = new Uint8Array(readFileSync(file));
   const { dv, out } = sections(buf);
   const keys = [];
+  // A map manifest of version 8: SHA-256/128 keys ("s") and identity; older: BLAKE2b-128 ("m").
+  const v8 = file.endsWith('.map') && dv.getUint32(8, true) >= 8;
   if (file.endsWith('.map')) {
-    const hexKeys = (b, h) => { for (let i = 0; i < h.count / 16; i++) keys.push('m' + Array.from(b.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (x) => x.toString(16).padStart(2, '0')).join('')); };
+    const hexKeys = (b, h) => { for (let i = 0; i < h.count / 16; i++) keys.push((v8 ? 's' : 'm') + Array.from(b.subarray(h.offset + 16 * i, h.offset + 16 * i + 16), (x) => x.toString(16).padStart(2, '0')).join('')); };
     hexKeys(buf, out.chunk_hash);
     // Format 5: the index file's pages and their chunks.
     if (out.index_file && out.index_file.count > 0) {
@@ -296,7 +299,7 @@ function manifestKeys(file) {
     const h = out.chunk_hash;
     for (let i = 0; i < h.count / 2; i++) keys.push('r' + dv.getUint32(h.offset + 8 * i + 4, true).toString(16).padStart(8, '0') + dv.getUint32(h.offset + 8 * i, true).toString(16).padStart(8, '0'));
   }
-  return { keys, identity: globalThis.StoreHash.blake2b128(buf) };
+  return { keys, identity: v8 ? createHash('sha256').update(buf).digest('hex').slice(0, 32) : globalThis.StoreHash.blake2b128(buf) };
 }
 
 // ---- Checks ----

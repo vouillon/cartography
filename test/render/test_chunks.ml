@@ -23,6 +23,7 @@ module Style = Osm_render.Style
 module Geom = Spatial_geom.Geom
 module Measure = Spatial_geom.Measure
 module Tri_codec = Map_format.Tri_codec
+module Map_digest = Osm_render.Map_digest
 
 let failures = ref 0
 
@@ -298,7 +299,7 @@ let synthetic_manifest ~fanout ~counts =
           let length = 64 + Random.State.int rnd 1000 in
           chunks :=
             { Map_manifest.offset = !offset; length; prefix = length; box; features = 1; points = 1; hash = String.make 16 'h';
-              tail_hash = Map_manifest.empty_hash }
+              tail_hash = Map_manifest.empty_hash Blake2b_128 }
             :: !chunks;
           offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
         boxes;
@@ -320,7 +321,7 @@ let synthetic_manifest ~fanout ~counts =
           let length = 64 + Random.State.int rnd 300 in
           chunks :=
             { Map_manifest.offset = !offset; length; prefix = length; box; features = 3; points = 9; hash = String.make 16 'l';
-              tail_hash = Map_manifest.empty_hash }
+              tail_hash = Map_manifest.empty_hash Blake2b_128 }
             :: !chunks;
           offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
         boxes;
@@ -356,15 +357,17 @@ let synthetic_manifest ~fanout ~counts =
     data = "x.chunks";
     data_length = !offset;
     chunk_format = 2;
+    content_hash = Blake2b_128;
     paging = Map_manifest.unpaged;
   }
 
 (* The manifest as a map of format 3: its geometry chunks have a geometry prefix shorter
-   than the chunk and a tail hash. *)
-let as_format3 (m : Map_manifest.t) =
+   than the chunk and a tail hash (the hashes are not those of any bytes). *)
+let as_format3 ?(content_hash = Map_manifest.Blake2b_128) (m : Map_manifest.t) =
   {
     m with
     chunk_format = 3;
+    content_hash;
     chunks =
       Array.mapi
         (fun i (c : Map_manifest.chunk) ->
@@ -426,6 +429,24 @@ let test_manifest () =
     (r3.chunk_format = 3 && Bytes.get_int32_le b3 8 = 7l && Bytes.get_int32_le b 8 = 6l && r3.chunks = m3.chunks
     && Bytes.equal b3 (Map_manifest.to_bytes r3))
     "differs";
+  (* Version 8: version 7 with SHA-256/128 hashes, the same sections; read back as such,
+     version 7 and 6 as BLAKE2b-128. *)
+  let m8 = as_format3 ~content_hash:Sha256_128 m in
+  let b8 = Map_manifest.to_bytes m8 in
+  let r8 = Map_manifest.read (src_of b8) in
+  let b8' = Bytes.copy b8 in
+  Bytes.set_int32_le b8' 8 7l;
+  check "manifest of format 3, SHA-256/128: version 8, otherwise version 7's bytes"
+    (Bytes.get_int32_le b8 8 = 8l && r8.content_hash = Sha256_128 && r8.chunks = m8.chunks && Bytes.equal b8 (Map_manifest.to_bytes r8)
+    && Bytes.equal b8' b3 && r3.content_hash = Blake2b_128 && (Map_manifest.read (src_of b)).content_hash = Blake2b_128)
+    "differs";
+  check "format 2 with SHA-256/128: not written"
+    ((match Map_manifest.to_bytes { m with content_hash = Sha256_128 } with _ -> false | exception Invalid_argument _ -> true)
+    && raises (fun () -> Map_manifest.check { m with content_hash = Sha256_128 }))
+    "accepted";
+  (let b9 = Bytes.copy b8 in
+   Bytes.set_int32_le b9 8 9l;
+   bad_bytes "manifest version 9" b9);
   bad "chunk format 4" { m with chunk_format = 4 };
   bad "format 3: a geometry prefix of the whole chunk" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = c.Map_manifest.length } else c) m3.chunks };
   bad "format 3: a geometry prefix of 0 bytes" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = 0 } else c) m3.chunks };
@@ -448,7 +469,8 @@ let test_manifest () =
       | _ -> false
       | exception Container.Format_error msg -> Astring_contains.has msg "rebuild")
      "accepted or no hint";
-   bad_bytes "manifest version 7 of format 2" (with_format b3 7 2.));
+   bad_bytes "manifest version 7 of format 2" (with_format b3 7 2.);
+   bad_bytes "manifest version 8 of format 2" (with_format b8 8 2.));
   (let v5 = Bytes.copy b in
    Bytes.set_int32_le v5 8 5l;
    check "manifest of version 5 read with chunk format 2" ((Map_manifest.read (src_of v5)).chunk_format = 2) "not read");
@@ -468,10 +490,46 @@ let test_manifest () =
   done;
   check (Printf.sprintf "tree search = brute force (2000 random boxes, %d hits)" !hits) !ok "differs"
 
+(* The Rust SHA-256 (Engine_kernels.Sha256, the content hash of manifest version 8)
+   through its binding: FIPS 180-4 examples, the SHA extensions against the portable
+   code, and the constant SHA-256/128 of "". *)
+let test_sha256 () =
+  let module S = Engine_kernels.Sha256 in
+  let hex = Digest.to_hex in
+  let h s = hex (String.sub (S.string s) 0 16) ^ hex (String.sub (S.string s) 16 16) in
+  check "SHA-256: FIPS 180-4 examples (\"\", abc, 448 and 896 bits, a million a)"
+    (h "" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    && h "abc" = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    && h "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+       = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    && h "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+       = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    && h (String.make 1_000_000 'a') = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    "";
+  let data = String.init 1000 (fun i -> Char.chr ((i * 7919) land 255)) in
+  check "SHA-256: substrings, accelerated = portable (every length to 300, every offset to 64)"
+    (List.for_all
+       (fun len ->
+         List.for_all
+           (fun pos ->
+             let d = S.substring data ~pos ~len in
+             d = S.substring_portable data ~pos ~len && d = S.string (String.sub data pos len))
+           [ 0; 1; 3; 17; 64 ])
+       (List.init 301 Fun.id))
+    "";
+  check "SHA-256/128 of \"\" (the tail hash of a chunk without tail)"
+    (Map_manifest.empty_hash Sha256_128 = String.sub (S.string "") 0 16
+    && Map_manifest.empty_hash Blake2b_128 = Digest.BLAKE128.string ""
+    && Map_digest.digest Sha256_128 "abc" = String.sub (S.string "abc") 0 16)
+    "";
+  check "SHA-256: out of bounds refused"
+    (match S.substring "abc" ~pos:2 ~len:2 with _ -> false | exception Invalid_argument _ -> true)
+    "accepted"
+
 (* Pages (format 5): the large tiers' chunk records in an index file, loaded lazily. *)
 let test_pages () =
   let full = synthetic_manifest ~fanout:4 ~counts:[ 1; 4; 5; 300 ] in
-  let paged, index = Map_manifest.paginate ~page_chunks:16 full ~index:"x.mapidx" in
+  let paged, index = Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full ~index:"x.mapidx" in
   check "pages: tiers above 16 chunks paged (level 2), the others inline"
     (Array.to_list paged.paging.level = [ 0; 0; 0; 2 ] && Array.length paged.paging.pages > 0)
     (Printf.sprintf "levels %s" (String.concat "," (List.map string_of_int (Array.to_list paged.paging.level))));
@@ -484,7 +542,7 @@ let test_pages () =
   let page_src j =
     let pg = r.paging.pages.(j) in
     let s = String.sub index (int_of_float pg.offset) pg.length in
-    if not (Map_manifest.page_hash_ok pg s) then check (Printf.sprintf "page %d hash" j) false "";
+    if not (Map_manifest.page_hash_ok ~digest:Map_digest.digest r pg s) then check (Printf.sprintf "page %d hash" j) false "";
     Container.source_of_string s
   in
   (* Loading only the pages a query names gives the chunks the full manifest gives. *)
@@ -503,7 +561,7 @@ let test_pages () =
   done;
   check (Printf.sprintf "pages: the pages a query names suffice for it (300 queries, %d page loads)" !loaded_some) !ok "differs";
   let r = root () in
-  Map_manifest.load_index r (Container.source_of_string index);
+  Map_manifest.load_index ~digest:Map_digest.digest r (Container.source_of_string index);
   check "pages: all loaded = every chunk" (Map_manifest.complete r && r.chunks = full.chunks && r.nodes = full.nodes && r.label_nodes = full.label_nodes) "";
   Map_manifest.check_tree r;
   (* Bad pages. *)
@@ -520,16 +578,33 @@ let test_pages () =
   Bytes.set_int64_le s' (e.offset + 16) (Int64.bits_of_float (-1e7));
   rejected "a chunk box changed" (Bytes.to_string s');
   rejected "truncated" (String.sub s 0 (String.length s - 8));
-  check "page hash rejects other bytes" (not (Map_manifest.page_hash_ok pg (Bytes.to_string s'))) "";
+  check "page hash rejects other bytes" (not (Map_manifest.page_hash_ok ~digest:Map_digest.digest r pg (Bytes.to_string s'))) "";
   check "the page itself loads" (match Map_manifest.load_page r j (Container.source_of_string s) with () -> true | exception _ -> false) ""
   ;
   (* Format 3: pages of version 2, with the prefixes and tail hashes; a page of version 1
      refused. *)
   let full3 = as_format3 full in
-  let paged3, index3 = Map_manifest.paginate ~page_chunks:16 full3 ~index:"x.mapidx" in
+  let paged3, index3 = Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full3 ~index:"x.mapidx" in
   let r3 = Map_manifest.read (src_of (Map_manifest.to_bytes paged3)) in
-  Map_manifest.load_index r3 (Container.source_of_string index3);
+  Map_manifest.load_index ~digest:Map_digest.digest r3 (Container.source_of_string index3);
   check "pages of format 3: all loaded = every chunk, prefixes and tail hashes kept" (Map_manifest.complete r3 && r3.chunks = full3.chunks) "";
+  (* Version 8: the same pages (version 2), hashed with SHA-256/128 in the manifest; a
+     page hash of the other function refused. *)
+  let full8 = as_format3 ~content_hash:Sha256_128 full in
+  let paged8, index8 = Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full8 ~index:"x.mapidx" in
+  let r8 = Map_manifest.read (src_of (Map_manifest.to_bytes paged8)) in
+  Map_manifest.load_index ~digest:Map_digest.digest r8 (Container.source_of_string index8);
+  let pg8 = paged8.paging.pages.(0) in
+  let s8 = String.sub index8 (int_of_float pg8.offset) pg8.length in
+  check "pages of version 8: the index file of version 7's, SHA-256/128 page hashes, all loaded = every chunk"
+    (index8 = index3 && Map_manifest.complete r8 && r8.chunks = full8.chunks
+    && pg8.hash = String.sub (Engine_kernels.Sha256.string s8) 0 16
+    && pg8.hash <> paged3.paging.pages.(0).hash)
+    "";
+  (let r8 = Map_manifest.read (src_of (Map_manifest.to_bytes { paged8 with paging = { paged8.paging with pages = Array.mapi (fun j (p : Map_manifest.page) -> if j = 0 then { p with hash = paged3.paging.pages.(0).hash } else p) paged8.paging.pages } })) in
+   check "page of version 8 with a BLAKE2b-128 hash refused"
+     (raises (fun () -> Map_manifest.load_index ~digest:Map_digest.digest r8 (Container.source_of_string index8)))
+     "accepted");
   let r3 = Map_manifest.read (src_of (Map_manifest.to_bytes paged3)) in
   let pg = r3.paging.pages.(0) in
   let s3 = String.sub index3 (int_of_float pg.offset) pg.length in
@@ -1134,7 +1209,7 @@ let check_map ?(v3 = false) name db ~tables ~dir =
   let file = read_file data in
   let src = Container.source_of_string file in
   let m' = Map_manifest.read (Container.source_of_string (read_file manifest)) in
-  if m'.paging.index <> "" then Map_manifest.load_index m' (Container.source_of_string (read_file (Filename.concat dir m'.paging.index)));
+  if m'.paging.index <> "" then Map_manifest.load_index ~digest:Map_digest.digest m' (Container.source_of_string (read_file (Filename.concat dir m'.paging.index)));
   check (name ^ ": manifest read back, with its pages") (m'.chunks = m.chunks && m'.nodes = m.nodes && Map_manifest.complete m') "";
   (try Map_manifest.check_tree m'; check (name ^ ": tree nodes bound their children") true ""
    with Container.Format_error e -> check (name ^ ": tree nodes bound their children") false e);
@@ -1191,13 +1266,50 @@ let check_map ?(v3 = false) name db ~tables ~dir =
   end;
   (* Format 3: the hash of the geometry prefix, the tail's apart; the prefix is the one
      the chunk's own tables give. *)
-  check (name ^ ": hashes are BLAKE2b-128 of the chunks' prefixes and tails (geometry and labels)")
+  let kind = if v3 then Map_manifest.Sha256_128 else Blake2b_128 in
+  (* SHA-256/128 against coreutils' sha256sum on the bytes of real chunks: the first
+     geometry chunk of each tier (its prefix and its tail) and the first label chunk. *)
+  if v3 && Sys.command "sha256sum --version > /dev/null 2>&1" = 0 then begin
+    let pieces =
+      List.concat_map
+        (fun (t : Map_manifest.tier) ->
+          if t.chunk_count = 0 then []
+          else
+            let c = m.chunks.(t.chunk_first) in
+            let o = int_of_float c.offset in
+            [ (o, c.prefix, c.hash); (o + c.prefix, c.length - c.prefix, c.tail_hash) ])
+        (Array.to_list m.tiers)
+      @
+      let c = m.chunks.(m.label_tiers.(0).label_first) in
+      [ (int_of_float c.offset, c.length, c.hash) ]
+    in
+    let tmp = Filename.concat dir "piece.bin" in
+    let ok =
+      List.for_all
+        (fun (pos, len, hash) ->
+          Out_channel.with_open_bin tmp (fun oc -> Out_channel.output_substring oc file pos len);
+          let ic = Unix.open_process_in ("sha256sum " ^ Filename.quote tmp) in
+          let line = In_channel.input_all ic in
+          ignore (Unix.close_process_in ic);
+          String.length line >= 32 && String.sub line 0 32 = Digest.to_hex hash)
+        pieces
+    in
+    Sys.remove tmp;
+    check (Printf.sprintf "%s: chunk hashes = the first 32 hex digits of sha256sum (%d pieces)" name (List.length pieces)) ok ""
+  end;
+  check
+    (Printf.sprintf "%s: hashes are %s of the chunks' prefixes and tails (geometry and labels); manifest version %ld" name
+       (Map_manifest.content_hash_name kind) (String.get_int32_le (read_file manifest) 8))
+    (m.content_hash = kind && m'.content_hash = kind
+    && String.get_int32_le (read_file manifest) 8 = if v3 then 8l else 6l)
+    "";
+  check (name ^ ": the hashes are those of the chunks' prefixes and tails")
     (List.for_all
        (fun i ->
          let c = m.chunks.(i) in
          let o = int_of_float c.offset in
-         Digest.BLAKE128.substring file o c.prefix = c.hash
-         && Digest.BLAKE128.substring file (o + c.prefix) (c.length - c.prefix) = c.tail_hash
+         Map_digest.substring kind file ~pos:o ~len:c.prefix = c.hash
+         && Map_digest.substring kind file ~pos:(o + c.prefix) ~len:(c.length - c.prefix) = c.tail_hash
          && (c.prefix = c.length) = (m.chunk_format = 2 || Map_manifest.is_label_chunk m i)
          && (m.chunk_format = 2 || Map_manifest.is_label_chunk m i
             || Map_format.Map_chunk_v3.geometry_length (Container.source_of_string (String.sub file o c.length)) = c.prefix))
@@ -1781,6 +1893,7 @@ let test_extract pbf =
 let () =
   test_chunk_format ();
   test_manifest ();
+  test_sha256 ();
   test_pages ();
   test_policy ();
   test_layering ();

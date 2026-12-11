@@ -710,7 +710,7 @@ let osm_type = function
 let index_name manifest = Filename.remove_extension (Filename.basename manifest) ^ ".mapidx"
 
 let write_manifest m ~manifest =
-  let m, index = Map_manifest.paginate m ~index:(index_name manifest) in
+  let m, index = Map_manifest.paginate ~digest:Map_digest.digest m ~index:(index_name manifest) in
   Map_manifest.check m;
   (* No index file without pages (and none left from an earlier build). *)
   let path = Filename.concat (Filename.dirname manifest) (index_name manifest) in
@@ -727,6 +727,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
   in
   let c0 = Sys.time () in
   Memory.reset_peak ();
+  (* The content hashes: SHA-256/128 for format 3 (manifest version 8), BLAKE2b-128 for
+     format 2 (version 6, unchanged). *)
+  let content_hash = if options.format_v3 then Map_manifest.Sha256_128 else Blake2b_128 in
   (* Lines joined twice when some tiers draw arrows and others not: with one-way keys
      for the former, without for the others (more joins, no one-way buckets). *)
   let directed = Array.exists Tiers.directed options.tiers
@@ -826,9 +829,10 @@ let build ?(options = default_options) db tables ~manifest ~data =
                        else Bytes.length bytes
                      in
                      let hashes =
-                       ( Digest.BLAKE128.string (Bytes.sub_string bytes 0 prefix),
-                         if options.format_v3 then Digest.BLAKE128.string (Bytes.sub_string bytes prefix (Bytes.length bytes - prefix))
-                         else Map_manifest.empty_hash )
+                       let s = Bytes.unsafe_to_string bytes in
+                       ( Map_digest.substring content_hash s ~pos:0 ~len:prefix,
+                         if options.format_v3 then Map_digest.substring content_hash s ~pos:prefix ~len:(String.length s - prefix)
+                         else Map_manifest.empty_hash content_hash )
                      in
                      (counts, bytes, prefix, box, hashes, cs)))
                 in_flight;
@@ -995,8 +999,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                      box;
                      features = Array.length chunk.labels;
                      points = np;
-                     hash = Digest.BLAKE128.bytes bytes;
-                     tail_hash = Map_manifest.empty_hash;
+                     hash = Map_digest.digest content_hash (Bytes.unsafe_to_string bytes);
+                     tail_hash = Map_manifest.empty_hash content_hash;
                    });
               offset := !offset + len;
               n_labels := !n_labels + Array.length chunk.labels;
@@ -1105,6 +1109,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
       data = Filename.basename data;
       data_length = float !offset;
       chunk_format = (if options.format_v3 then Map_chunk_v3.format else Map_chunk.version);
+      content_hash;
       paging = Map_manifest.unpaged;
     }
   in

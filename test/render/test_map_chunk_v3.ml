@@ -1118,7 +1118,7 @@ let real_maps maps =
         let read f = In_channel.with_open_bin f In_channel.input_all in
         let m = Map_manifest.read (Container.source_of_string (read map)) in
         if m.paging.index <> "" then
-          Map_manifest.load_index m (Container.source_of_string (read (Filename.concat (Filename.dirname map) m.paging.index)));
+          Map_manifest.load_index ~digest:Osm_render.Map_digest.digest m (Container.source_of_string (read (Filename.concat (Filename.dirname map) m.paging.index)));
         let data = Container.source_of_string (read (Filename.concat (Filename.dirname map) m.data)) in
         let n = ref 0 and v2 = ref 0 and v3 = ref 0 and layouts = Array.make 3 0 in
         Array.iteri

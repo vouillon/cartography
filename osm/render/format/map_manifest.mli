@@ -26,13 +26,19 @@
     data file): one page per node of level [L] of its tree (256 chunks at fanout 16,
     [L = 2]), holding the records of those chunks and the boxes of the levels below [L]
     under that node. The manifest keeps the tree from level [L] up (the pages' boxes),
-    each page's byte range and BLAKE2b-128, and the chunk records of the small tiers. A
+    each page's byte range and content hash, and the chunk records of the small tiers. A
     client loads the pages its view meets ({!missing_pages}) before it can look for
     chunks there; chunk numbers are global as before, so they are known without the
     pages.
 
-    A {!Container} with magic ["OSMMAP\000\000"], version 7 (a map of chunk format 3)
-    or 6 (format 2), and these sections:
+    {b Content hashes} ({!content_hash}): the hashes of the chunks and pages, 16 bytes
+    each, are BLAKE2b-128 (manifest versions 6 and 7) or SHA-256/128, the first 16 bytes
+    of their SHA-256 (version 8, December 11, 2026). The offline store of the browser
+    (web/store_worker.js) checks fetched bytes against them.
+
+    A {!Container} with magic ["OSMMAP\000\000"], version 8 (a map of chunk format 3,
+    SHA-256/128), 7 (format 3, BLAKE2b-128) or 6 (format 2, BLAKE2b-128), and these
+    sections:
 
     {v
     name         type  elements       contents
@@ -55,14 +61,14 @@
                                       pages, in order); version 7: 9 per chunk, then
                                       prefix (the length of the geometry prefix of a
                                       format-3 geometry chunk; the length otherwise)
-    chunk_hash   u8    16 per chunk   BLAKE2b-128 of the chunk's first [prefix] bytes
-                                      (the whole chunk but in version 7's geometry
-                                      chunks: their geometry prefix)
-    tail_hash    u8    16 per chunk   version 7 only: BLAKE2b-128 of the chunk's bytes
-                                      after its prefix (of [""] for a label chunk)
+    chunk_hash   u8    16 per chunk   the hash of the chunk's first [prefix] bytes
+                                      (the whole chunk but in the geometry chunks of
+                                      versions 7 and 8: their geometry prefix)
+    tail_hash    u8    16 per chunk   versions 7 and 8 only: the hash of the chunk's
+                                      bytes after its prefix (of [""] for a label chunk)
     pages        f64   4 per page     offset and length in the index file, first chunk,
                                       chunk count
-    page_hash    u8    16 per page    BLAKE2b-128 of the page's bytes
+    page_hash    u8    16 per page    the hash of the page's bytes
     label_names  u8    bytes          label class names, each followed by '\n'
     label_styles f32   16 per class   Map_labels.style_floats
     label_tiers  f64   8 per tier     chunk_first, chunk_count (label chunks, in
@@ -75,7 +81,7 @@
     v}
 
     A page: a {!Container} with magic ["OSMMPAGE"], version 1 (of a version 6 manifest)
-    or 2 (version 7): [head] (f64 8: 1 for labels else 0, tier, first chunk, chunk
+    or 2 (versions 7 and 8): [head] (f64 8: 1 for labels else 0, tier, first chunk, chunk
     count, page level, 0, 0, 0), [chunks] and [chunk_hash] (its chunks' records, as
     above; version 2 also [tail_hash]), [nodes] (f64 4 per node: the levels 1 to
     [L - 1] of its subtree, bottom-up).
@@ -90,11 +96,14 @@
     the format of its geometry chunks ([meta] slot 2: 2, {!Map_chunk}, or 3,
     {!Map_chunk_v3}); version 7 (December 8, 2026, the chunks of format 3 in their
     compact layout) the length of each chunk's geometry prefix and the hash of its tail:
-    a format-3 map is written as version 7, a format-2 map still as version 6. {!read}
-    reads version 5 as version 6 with chunk format 2, and rejects versions 1 to 4 with a
-    message saying to rebuild (or convert) the map, a version 6 map of format 3 (its
-    chunks have the older layout) with a message saying to rebuild it, and a chunk
-    format other than 2 and 3 (version 6) or 3 (version 7).
+    a format-3 map is written as version 7, a format-2 map still as version 6; version 8
+    (December 11, 2026) is version 7 with SHA-256/128 content hashes instead of
+    BLAKE2b-128, the same sections: osmq writes format-3 maps as version 8, format-2 maps
+    as version 6 (unchanged), and [osmq map-index] keeps a map's hash (version 7 stays 7).
+    {!read} reads version 5 as version 6 with chunk format 2, and rejects versions 1 to 4
+    with a message saying to rebuild (or convert) the map, a version 6 map of format 3
+    (its chunks have the older layout) with a message saying to rebuild it, and a chunk
+    format other than 2 and 3 (version 6) or 3 (versions 7 and 8).
 
     {b Buckets.} A layer's [bucket] (and a chunk group's) is a layering level in bits 0
     and 1 (0: ground, 1 and up: bridges and higher layers, drawn [level * layer_step]
@@ -137,7 +146,7 @@ type page = {
   count : int;
   offset : float;  (** In the index file, a multiple of 64. *)
   length : int;
-  hash : string;  (** BLAKE2b-128 of its bytes (16 bytes). *)
+  hash : string;  (** The hash of its bytes (16 bytes, {!content_hash}). *)
 }
 (** A page of the index file (see "Pages" above). *)
 
@@ -150,12 +159,17 @@ type chunk = {
   box : box;
   features : int;  (** Labels, for a label chunk. *)
   points : int;
-  hash : string;  (** 16 bytes: BLAKE2b-128 of the chunk's first [prefix] bytes. *)
-  tail_hash : string;  (** 16 bytes: BLAKE2b-128 of its bytes after [prefix] ([""] hashed when there are none). *)
+  hash : string;  (** 16 bytes: the hash of the chunk's first [prefix] bytes ({!content_hash}). *)
+  tail_hash : string;  (** 16 bytes: the hash of its bytes after [prefix] ([""] hashed when there are none). *)
 }
 
 type label_tier = { label_first : int; label_count : int }
 (** The label chunks of a tier: a range of [chunks], after every geometry chunk. *)
+
+type content_hash =
+  | Blake2b_128  (** BLAKE2b with a 16-byte digest (OCaml's [Digest.BLAKE128]): versions 5 to 7. *)
+  | Sha256_128  (** The first 16 bytes of SHA-256: version 8. *)
+(** The hash of the chunks and pages of a map, 16 bytes. *)
 
 
 type paging = {
@@ -189,6 +203,7 @@ type t = {
   data : string;
   data_length : float;
   chunk_format : int;  (** Of the geometry chunks: 2 ({!Map_chunk}) or 3 ({!Map_chunk_v3}). *)
+  content_hash : content_hash;  (** [Sha256_128] only with chunk format 3. *)
   paging : paging;
       (** The pages. Until a page is loaded ({!load_page}), its chunks are placeholders
           (length 0, empty box, no hash) and its tree's nodes below the page level are
@@ -199,13 +214,17 @@ type t = {
 val magic : string
 
 val version : int
-(** The latest: 7. *)
+(** The latest: 8. *)
 
-val version_of_format : int -> int
-(** The version a map of that chunk format is written as: 6 (format 2) or 7 (format 3). *)
+val version_of : chunk_format:int -> content_hash:content_hash -> int
+(** The version a map is written as: 6 (format 2), 7 (format 3, BLAKE2b-128) or 8
+    (format 3, SHA-256/128). @raise Invalid_argument for format 2 with SHA-256/128. *)
 
-val empty_hash : string
-(** BLAKE2b-128 of [""]: the tail hash of a chunk without tail. *)
+val empty_hash : content_hash -> string
+(** The hash of [""]: the tail hash of a chunk without tail. *)
+
+val content_hash_name : content_hash -> string
+(** ["BLAKE2b-128"], ["SHA-256/128"]. *)
 
 val chunk_formats : int list
 (** The geometry chunk formats this code reads: 2 and 3. *)
@@ -235,12 +254,13 @@ val to_bytes : t -> bytes
 (** The manifest file: the chunks of the tiers without pages, the pages' table and the
     levels from the page level up. *)
 
-val paginate : ?page_chunks:int -> t -> index:string -> t * string
-(** [paginate t ~index] cuts every tier (and label tier) of more than [page_chunks]
+val paginate : ?page_chunks:int -> digest:(content_hash -> string -> string) -> t -> index:string -> t * string
+(** [paginate ~digest t ~index] cuts every tier (and label tier) of more than [page_chunks]
     chunks (default 256; rounded up to a power of the fanout) into pages: the manifest
     to write ({!to_bytes}, every page marked loaded) and the bytes of the index file
     (named [index], next to the manifest; no index file, [""], when no tier has pages).
-    [t] has every chunk. *)
+    [t] has every chunk. The pages are hashed with [digest t.content_hash] (the build's
+    implementation is [Osm_render.Map_digest.digest]: this library has no SHA-256). *)
 
 val page_bytes : t -> int -> bytes
 (** A page's bytes (its chunks must be known). *)
@@ -253,11 +273,12 @@ val load_page : t -> int -> Container.source -> unit
     not check its hash ({!page_hash_ok}).
     @raise Container.Format_error *)
 
-val page_hash_ok : page -> string -> bool
-(** The bytes hash to the page's hash (BLAKE2b-128). *)
+val page_hash_ok : digest:(content_hash -> string -> string) -> t -> page -> string -> bool
+(** The bytes hash to the page's hash (with [digest t.content_hash]). *)
 
-val load_index : t -> Container.source -> unit
-(** Loads every page not loaded from the whole index file, hashes checked. *)
+val load_index : digest:(content_hash -> string -> string) -> t -> Container.source -> unit
+(** Loads every page not loaded from the whole index file, hashes checked
+    ({!page_hash_ok}). *)
 
 val complete : t -> bool
 (** Every page is loaded. *)
@@ -274,7 +295,8 @@ val check : t -> unit
     contiguous and covering the chunks in order, chunks in increasing non-overlapping
     64-aligned ranges within [data_length], hashes of 16 bytes, a geometry prefix
     shorter than the chunk (format 3's geometry chunks) or the chunk, node levels of the
-    sizes {!levels} gives (their boxes are not recomputed: see {!check_tree}).
+    sizes {!levels} gives (their boxes are not recomputed: see {!check_tree}), SHA-256/128
+    hashes only with chunk format 3.
     @raise Container.Format_error otherwise. *)
 
 val check_tree : t -> unit

@@ -7199,3 +7199,205 @@ server differ from the manifest").
 - Île-de-France's views compare format and cuts together.
 - Iceland was measured for the cuts only (per-view bytes), not loaded in the browser.
 
+
+## Map hashes in SHA-256/128
+
+(December 11, HEAD 63d2ee9 plus an uncommitted patch: `kernels-rs/src/sha256.rs` (new),
+`engine/kernels/sha256.ml` (new) and `rust_stubs.c`, `osm/render/map_digest.ml` (new),
+`osm/render/format/map_manifest.ml`, `osm/render/chunk_build.ml`,
+`tools/map_sizes_cmd.ml`, `web/store_worker.js`, `web/store.ml`, `web/chunk_loader.ml`,
+`web/map_pages.ml`, `web/offline.ml`, tests, `test/render/bench_hash.ml` (new,
+measurement only). The user's "Map Chunk Format v3", §7, map side only: routing chunks keep
+hash64. Builds of copies of the databases under `capped` (osmq 2 GB for the small maps,
+6 GB for Île-de-France, started with more than 8 GB available), one heavy job at a time.
+Scratch, maps, logs and scripts: `osm-ng-scratch/v3/hash/`.)
+
+**In short.**
+- **Format**: maps of format 3 are written as manifest version 8, which is version 7 with
+  every hash (`chunk_hash`, `tail_hash`, `page_hash`, and the hashes in the index pages)
+  the first 16 bytes of SHA-256 instead of BLAKE2b-128. The version says which hash a map
+  uses. Maps of format 2 stay version 6 with BLAKE2b-128. Version 7 maps built before
+  still load and are checked with BLAKE2b. `osmq map-index` keeps a map's version and
+  hash.
+- **Identity**: format-2 maps of Monaco, Liechtenstein, Luxembourg and Île-de-France
+  (`.map`, `.mapidx`, `.chunks`) are byte-identical to the HEAD binary's. Format-3 data
+  files are identical too; their manifests and index files differ only in the version
+  field and the hash sections.
+- **Build**: the Rust SHA-256 hashes at 1.4 GB/s with the x86-64 SHA extensions, against
+  0.93 GB/s for OCaml's BLAKE2b-128 (C) before; without the extensions it does
+  0.24 GB/s. On France's 2.97 GB of format-3 chunks, that is about 2.1 s of CPU instead
+  of 3.2 s (extrapolated, one domain).
+- **Browser**: in a worker, `crypto.subtle` SHA-256 hashes the chunks of Luxembourg and
+  Île-de-France at 1.0 to 1.4 GB/s (after a first warm-up round), against 74 to 88 MB/s for the JavaScript BLAKE2b.
+  That is about 0.025 ms per chunk of 30 kB, async hop included, against 0.3 to 0.35 ms.
+  In the app's cold load, hashing per request drops from 4.2 to 2.2 ms. A Luxembourg
+  region download takes the same time (770 ms), as it is not limited by hashing locally.
+- **Store**: SHA-256/128 content is stored under `s<32 hex>` and BLAKE2b content under
+  `m<32 hex>`. The worker checks bytes with the hash the key's first letter names.
+
+### The format
+
+- A manifest of version 8 has the same sections as version 7. Its index pages are
+  version 2, as version 7's. Each 16-byte hash is SHA-256 of the same bytes as before (a
+  geometry chunk's prefix, its tail, a label chunk, a page), truncated to 16 bytes. The
+  tail hash of a label chunk is SHA-256/128 of `""` (`e3b0c44298fc1c149afbf4c8996fb924`).
+- The version marks the hash rather than a `meta` slot. The store worker reads the
+  identity hash from the manifest's 12-byte header. An older client also refuses a version
+  8 map instead of loading it and then refusing every chunk as changed on the server: the
+  HEAD binary's `osmq map-index` on a version-8 Monaco says `osmq: unsupported version 8
+  (expected 7)` (the page reads manifests with the same `Map_manifest.read`).
+- `osmq render-chunks --format-v3` writes version 8. Without the flag it writes version 6
+  (BLAKE2b-128), as before. `Map_manifest` refuses format 2 with SHA-256/128 when writing
+  and reading. Version 9 is refused as unsupported.
+- `osmq map-index` copies the chunk hashes from the manifest without reading the data
+  file, so it keeps the map's hash: re-indexing a version 7 map gives version 7, and a
+  version 8 map gives version 8. Run with the new binary, it rewrites France's version-7
+  manifest and index (built December 11, before the patch) byte for byte, and Luxembourg's
+  in both versions.
+- `osmq map-sizes` now prints the hash and version, and checks every chunk it reads, and
+  every index page, against the manifest. With `--every 1`, all chunks and pages matched
+  on Luxembourg (versions 6, 7 and 8) and on Île-de-France (version 8).
+- `Map_manifest` (also compiled for the browser, standard library only) has no SHA-256.
+  `paginate`, `load_index` and `page_hash_ok` take the hash functions as a `~digest`
+  argument. The build's implementation is `Osm_render.Map_digest.digest`.
+
+### Identity with the HEAD binary
+
+The HEAD binary and the patched one both built each map from the same database copy.
+
+| | format 2 (`.map`, `.mapidx`, `.chunks`) | format 3 `.chunks` | format 3 `.map`: bytes that differ | format 3 `.mapidx` |
+| :-- | :-- | :-- | :-- | :-- |
+| Monaco | identical | identical | 449 of 17,984: version 1, `chunk_hash` 224, `tail_hash` 224 | none |
+| Liechtenstein | identical | identical | 2,011 of 23,200: version 1, 1,006, 1,004 | none |
+| Luxembourg | identical | identical | 10,111 of 50,304: version 1, 5,036, 5,042, `page_hash` 32 | 15,766 bytes, all in the pages' `chunk_hash` and `tail_hash`; same page offsets and lengths |
+| Île-de-France | identical | identical | 3,736 of 29,568: version 1, 1,722, 1,725, 288 | 135,286 bytes, likewise |
+
+The byte comparison (`bench/cmp_manifests.py` in the scratch directory) attributes each
+differing byte to a section using the container's table. The few hash bytes that happen
+to be equal account for the counts below 16 per chunk.
+
+### Build-side hashing
+
+`test/render/bench_hash MAP.map 3` hashes every chunk of a map as the build does (prefix
+and tail apart), three passes, one domain, on the laptop (i7-1165G7, which has SHA-NI).
+MB = 10^6 bytes:
+
+| | chunks, MB (median chunk) | BLAKE2b-128 (OCaml, C) | SHA-256 Rust, SHA-NI | SHA-256 Rust, portable |
+| :-- | :-- | --: | --: | --: |
+| Île-de-France, format 3 | 4,351, 127.3 (31 kB) | 925 MB/s | 1,419 MB/s | 239 MB/s |
+| Île-de-France, format 2 | 4,317, 499.5 (127 kB) | 934 MB/s | 1,441 MB/s | 241 MB/s |
+| Luxembourg, format 3 | 811, 28.0 (37 kB) | 889 MB/s | 1,365 MB/s | 230 MB/s |
+
+The portable code alone would have made build-side hashing four times slower than
+before: about 12 s of CPU for France instead of 3. This is still small against a build
+of tens of minutes, but it is why the SHA-NI path was added. It is chosen at run time,
+and the tests compare it with the portable code on every length up to 300 bytes and on
+FIPS 180-4's examples.
+
+### In the browser
+
+Headless Chrome 158 on the laptop (other work on the machine not controlled). The worker is a copy of the store's
+hashing (`hashbench_worker.js` in the scratch directory). It hashes the bytes the store
+hashes: geometry prefixes, label chunks, index pages. `performance.now()` has 0.1 ms
+resolution here, so per-chunk times are totals divided by the count. Three rounds each:
+
+| | items, MB (median) | JS BLAKE2b-128, one by one | SHA-256, each awaited | SHA-256, a request's chunks together (`Promise.all`) | 4 requests at a time | all at once |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| Luxembourg | 813, 25.2 (33 kB) | 285–342 ms, 74–88 MB/s, 0.35–0.42 ms each | 20.7–32.8 ms, 0.77–1.22 GB/s, 0.025–0.04 ms each | 19.3–21.1 ms, 1.20–1.31 GB/s | 18.4–19.4 ms, 1.30–1.37 GB/s | 18.4–19.7 ms |
+| Île-de-France | 4,369, 113.8 (28 kB) | 1,309–1,320 ms, 86–87 MB/s, 0.30 ms each | 99–109 ms, 1.04–1.15 GB/s, 0.023–0.025 ms each | 87–92 ms, 1.23–1.31 GB/s | 87–88 ms, 1.29–1.31 GB/s | 87–89 ms |
+
+- A digest of 0 bytes costs 4.5 to 6.7 µs: the async hop is small against the hashing.
+- Concurrency gains about 15%. Chrome's digest work does not spread over several cores
+  here, but hashing a request's chunks with `Promise.all` costs nothing, and the worker
+  does that.
+- The slowest round of Luxembourg's awaited SHA-256 (32.8 ms) is the first, a warm-up.
+- In the app (`web/test/offline.sh`, swiftshader, Luxembourg cold load of a z15 view and a
+  route, map and routing requests together; routing chunks are still hash64): hashing per
+  request is 4.19 ms (36 MB/s) with the version-7 map and 2.24 ms (68 MB/s) with version
+  8. The format-2 map gives 5.35 ms (47 MB/s, with chunks 3.5 times larger). One run each.
+  These do not measure the same thing: before the patch the counter summed synchronous
+  hashing time; with SHA-256 it sums the wall time of each request's `Promise.all`, which
+  includes waiting behind other work in the worker. The worker benchmark above is the
+  throughput figure.
+- Region download (`__map.downloadRegion` through check f; 67 map and 301 routing chunks,
+  9.68 MB fetched from a local server): 771 ms with the version-7 map, 770 and 825 ms with
+  version 8 (two runs). Locally the download is not limited by hashing. On a phone, a
+  region of 300 MB to 3 GB would spend minutes in the JS BLAKE2b at 35 to 40 MB/s; this
+  was not measured (no phone).
+
+### The store
+
+- **Keys**: SHA-256/128 content is stored under `s` + 32 hex digits and BLAKE2b-128
+  content under `m` + 32 hex digits, so the two are never confused: the worker checks
+  bytes with the hash the first letter names. The spec said `m<32 hex>` for both; the
+  first letter is what tells the worker which hash to use. A map rebuilt from version 7
+  to version 8 names only `s` keys. Its old `m` files are dropped when the new identity is
+  seen, as for any changed map: in check c with a version-7 v1 and a version-8 v2, 126
+  keys of v1 are not in v2, and none of them is left after the switch.
+- **Checking**: the chunks of a request are checked together (`Promise.all`) before any
+  of them is posted to the page or written. `idle` and `clear` wait for checks in flight,
+  with the writes that follow them. `get` with `storeverify=1` checks with the key's hash.
+- **Identity**: a manifest's identity is SHA-256/128 of its bytes for a map manifest of
+  version 8. It stays BLAKE2b-128 for older map manifests and `.rcells`, so a file that
+  did not change keeps its identity and its dataset. The stored manifest's file name
+  (`d/` + BLAKE2b-128 of its URL) is unchanged.
+- **Secure context**: `crypto.subtle`, like OPFS, exists only on https or localhost. The
+  page was opened on `http://insecure.test` (mapped to 127.0.0.1, not a secure context):
+  `isSecureContext` false, no `crypto.subtle`, no `navigator.storage`, no store
+  (`__map.store()` null), and the map settled from the network. On `http://127.0.0.1`:
+  secure, store present. The worker also refuses to start without `crypto.subtle`, so the
+  page then runs without the store, as without OPFS; this case did not occur in a real
+  browser.
+- **An existing store**: a store written by the HEAD page and worker (Luxembourg version 7
+  at z15, 25 `m` files), then opened by the patched page on the same origin and browser
+  profile: the same identity (`54372dfe…`), no `previous`, 25 reads from the store, no
+  request to the data or index file, nothing dropped or written. Stores of version-7 and
+  format-2 maps carry over as they are.
+- **What still needs BLAKE2b in `store_hash.js`**: format-2 maps (version 6), version-7
+  maps built before December 11, the identities of older map manifests and of `.rcells`,
+  and the store's per-URL manifest file names. Rebuilding or retiring format-2 and
+  version-7 maps would allow deleting it, with routing pack v6 for the `.rcells`
+  identities, and a migration of `d/` names (or accepting that stored manifests saved
+  before are not found offline once).
+
+### Correctness
+
+- `dune build` and `dune test --force` (build directory `_build-v3`) on the final tree:
+  exit 0, all tests pass. An earlier full run failed only in `test_engine`'s "parallel:
+  same rows on 1 and several domains" with random seed 487056102
+  (`Invalid_argument("index out of bounds")`, batch=64 chunk=6 domains=2 budget=1). The
+  HEAD tree, exported and built apart, fails the same way with that seed: a pre-existing
+  failure that depends on the seed, unrelated to the patch, and not investigated.
+- New in `test_chunks`: the Rust SHA-256 through its binding (FIPS 180-4's examples
+  including a million `a`, SHA-NI against portable code, bounds); version 8 written,
+  read back and equal to version 7 but for the version; format 2 with SHA-256 refused;
+  pages of version 8 with SHA-256/128 page hashes, and a BLAKE2b page hash refused; on
+  Monaco and Liechtenstein in format 3, the manifest is version 8, its hashes are those of
+  the chunks, and 9 pieces per map are equal to the first 32 hex digits of `sha256sum`.
+  `cargo test` in `kernels-rs`: the same vectors.
+- `web/test/store_hash.mjs` (node, WebCrypto as in the worker, small maps only): versions
+  8 (Monaco, Liechtenstein, regen with pages), 7, 6 and a cell pack: equal.
+- `web/test/chunks.sh` (`web/data`, format 2): ok.
+- `web/test/offline.sh` (`REGIONS=luxembourg`, checks a b c d f bench):
+  - the December 10 format-2 data: ok;
+  - Luxembourg and both regen versions built by the HEAD binary (version 7, BLAKE2b) on
+    the new page: ok;
+  - Luxembourg version 8, regen v1 version 7 to v2 version 8: ok;
+  - regen v1 and v2 both version 8 (checks c and f): ok.
+
+  In every case, offline reload and browser restart give the same pixels and route. In
+  the mid-session switch, 22 or 23 chunks are refused and never drawn nor stored.
+- A version-8 Luxembourg with one byte flipped in each of its 711 geometry and 100 label
+  chunks, through the store at z16.5: 13 chunks refused ("the bytes on the server differ
+  from the manifest"), 0 drawn, only the 2 intact index pages stored. The intact map then
+  draws on the same profile, its 13 chunks stored.
+
+### Not verified
+
+- No phone: the spec's 1–2 GB/s for ARMv8 SHA in Chrome was not measured, nor the
+  region download time on a phone.
+- The worker's refusal without `crypto.subtle` when OPFS exists did not occur in a real
+  browser: an insecure page has neither.
+- Region downloads were timed once per data set against a local server.
+- France was not rebuilt in version 8. Its version-7 map re-indexes byte for byte and
+  stays BLAKE2b.
