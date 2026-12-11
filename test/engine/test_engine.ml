@@ -1070,6 +1070,100 @@ let domains_test =
       && scratch_entries () = []
       && check_rows ~name:"domains" sequential parallel)
 
+(* An empty right side, under a budget already exceeded by other operators (seed
+   487056102 of the test above: a left join on both branches of a union under a sort,
+   budget of 1 byte; the sort buffering the rows of the first branch is enough, on one
+   domain as on two). Its index of 0 bytes then did not fit, the lookup
+   join was partitioned, and its one partition had no right chunk: Invalid_argument
+   "index out of bounds". Every kind of join, by lookup (unique int key) or merge, on 1
+   and 2 domains, with and without a reservation held beyond the budget: the rows of
+   the reference, in the left order for a lookup join. *)
+let empty_right_tests () =
+  let a_rows =
+    [
+      [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ];
+      [ Value.Null; Value.String "y"; Value.Int (-1); Value.Null ];
+      [ Value.Int 0; Value.String "x"; Value.Int 5; Value.Float 2.25 ];
+    ]
+  in
+  let ta = chunked 1 A.def (build_a a_rows) in
+  let unique_b = build_b ~unique:(Exprs.of_list [ E.Any B.k1 ]) [] in
+  let plain_b = build_b [] in
+  let failures = ref [] in
+  List.iter
+    (fun (kind, join) ->
+      List.iter
+        (fun (tb, lookup) ->
+          let q = Q.scan ta |> join ~on:(on_of K1) (Q.scan tb) in
+          let is_lookup =
+            Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 1
+          in
+          (* Semi and anti joins look up a non-unique right side too. *)
+          if lookup && not is_lookup then failwith "empty right side: not a lookup join";
+          let expected = R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a_rows [] in
+          let union = Q.union [ q; q |> Q.filter E.(A.v > int 0) ] |> Q.order_by [ A.v ] in
+          let union_expected =
+            R.sort_by [ 2 ]
+              (expected
+              @ List.filter (fun r -> match R.get r 2 with Value.Int v -> v > 0 | _ -> false) expected)
+          in
+          List.iter
+            (fun (domains, budget, held) ->
+              Config.set_domains domains;
+              Config.set_memory_budget budget;
+              Engine_exec.Budget.force held;
+              let run q =
+                match Q.to_rows ~batch_size:64 q with
+                | rows -> Ok rows
+                | exception e -> Error (Printexc.to_string e)
+              in
+              let rows, union_rows =
+                Fun.protect
+                  ~finally:(fun () ->
+                    Engine_exec.Budget.release held;
+                    Config.set_domains 1;
+                    Config.set_memory_budget None)
+                  (fun () -> (run q, run union))
+              in
+              let ok rows expected ~ordered =
+                match rows with
+                | Ok rows -> if ordered then rows = expected else R.sort_rows rows = R.sort_rows expected
+                | Error _ -> false
+              in
+              if
+                not
+                  (ok rows expected ~ordered:is_lookup
+                  && ok union_rows union_expected ~ordered:true
+                  && Engine_exec.Budget.reserved () = 0
+                  && scratch_entries () = [])
+              then
+                failures :=
+                  Printf.sprintf "%s %s domains=%d budget=%s held=%d: %s" (kind_name kind)
+                    (if is_lookup then "lookup" else "merge")
+                    domains
+                    (match budget with None -> "none" | Some b -> string_of_int b)
+                    held
+                    (match (rows, union_rows) with
+                    | Error e, _ | _, Error e -> e
+                    | Ok _, Ok _ -> "wrong rows, reservation or scratch left")
+                  :: !failures)
+            [
+              (1, None, 0);
+              (1, Some 1, 0);
+              (1, Some 1, 64);
+              (2, Some 1, 0);
+              (2, Some 1, 64);
+              (2, Some 2000, 4000);
+            ])
+        [ (unique_b, true); (plain_b, false) ])
+    [ (R.Inner, Q.join); (R.Left, Q.left_join); (R.Semi, Q.semi_join); (R.Anti, Q.anti_join) ];
+  if !failures <> [] then failwith (String.concat "\n" (List.rev !failures))
+
+(* The failing run itself: the test above with the state the runner makes from
+   [--seed 487056102] (its cases change if the generators do). *)
+let domains_seed_test () =
+  QCheck2.Test.check_exn ~rand:(Random.State.make [| 487056102 |]) domains_test
+
 (* Lookup joins whose right side does not fit: partitioned by key range, the outputs
    merged back into the left order. Larger inputs with spread keys, unsorted on both
    sides, so that the right side spills into many partitions. *)
@@ -2137,8 +2231,23 @@ let unit name f =
       f ();
       true)
 
+(* ENGINE_TEST_ONLY=substring runs only the tests whose name contains it. Every test
+   draws from its own copy of the seeded state, so a test run alone with [--seed s]
+   sees the same cases as in the whole suite. *)
+let only tests =
+  match Sys.getenv_opt "ENGINE_TEST_ONLY" with
+  | None | Some "" -> tests
+  | Some sub ->
+      let contains s =
+        let n = String.length sub in
+        let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
+        at 0
+      in
+      List.filter (fun (QCheck2.Test.Test cell) -> contains (QCheck2.Test.get_name cell)) tests
+
 let () =
   QCheck_base_runner.run_tests_main
+  @@ only
     [
       scan_test;
       scan_list_test;
@@ -2175,6 +2284,8 @@ let () =
       unit "strings: dictionaries and order" string_tests;
       unit "errors: plan-time and table declarations" error_tests;
       unit "hilbert keys" hilbert_tests;
+      unit "joins: empty right side under an exceeded budget" empty_right_tests;
+      unit "parallel: same rows on 1 and several domains, seed 487056102" domains_seed_test;
       unit "union and udf_record: API" union_api_tests;
       unit "flat_map and unnest: API" flat_map_api_tests;
     ]

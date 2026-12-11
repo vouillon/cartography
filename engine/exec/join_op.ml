@@ -1528,7 +1528,13 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             (* The partition's chunks as they are (lookup_join gathers from several): a
                concatenated copy doubled the memory of each partition joined. Its rows
                and their index are counted. *)
-            let right = Array.init (stop - cuts.(p)) (fun k -> Store.read build (cuts.(p) + k)) in
+            let right =
+              if chunks = 0 then
+                (* An empty right side (partitioned only because other operators held
+                   more than the budget): one empty chunk, as when not partitioned. *)
+                [| Store.to_columns build |]
+              else Array.init (stop - cuts.(p)) (fun k -> Store.read build (cuts.(p) + k))
+            in
             let bytes =
               Array.fold_left
                 (fun n cols -> n + Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols))
