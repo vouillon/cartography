@@ -285,6 +285,12 @@ val clean_ring : int array -> int array -> int array
     neighbours are equal), again until there is none, across the ring's closing too; of
     a run of equal vertices, the first is kept. *)
 
+val self_intersects : int array -> int array -> bool option
+(** [self_intersects xs ys]: whether a ring crosses or touches itself
+    ({!Spatial_geom.Predicates.ring_self_intersects_arrays}; [None]: undecided within its
+    work budget), consecutive repeated vertices removed first, and a last vertex equal to
+    the first. *)
+
 val ring_area2 : int array -> int array -> int -> int -> int
 (** [ring_area2 xs ys a n]: twice the signed area of the ring of vertices [a .. a + n -
     1], exactly. *)

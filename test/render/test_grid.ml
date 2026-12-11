@@ -923,7 +923,69 @@ let test_valid_source () =
   check "grid: a polygon valid before snapping is covered exactly by earcut on the grid, or is a fallback row (or counted)" (code = 0) "";
   check "grid: enough polygons flagged on their whole rings" (vstats.(3) > 20) (string_of_int vstats.(3))
 
+(* Tiers.self_intersects against its first version (December 11: it now tests a ring
+   without repeated vertices as it is, without copies): consecutive repeats removed, a
+   last vertex equal to the first dropped, then the predicate on copies. Random rings of
+   few distinct points (repeats, closings, spikes, touching and crossing), and fixed
+   ones. *)
+let self_intersects_reference xs ys =
+  let n = Array.length xs in
+  let k = ref [] in
+  for i = 0 to n - 1 do
+    match !k with j :: _ when xs.(j) = xs.(i) && ys.(j) = ys.(i) -> () | _ -> k := i :: !k
+  done;
+  let k = Array.of_list (List.rev !k) in
+  let n = Array.length k in
+  let n = if n > 1 && xs.(k.(0)) = xs.(k.(n - 1)) && ys.(k.(0)) = ys.(k.(n - 1)) then n - 1 else n in
+  if n < 3 then Some false
+  else P.ring_self_intersects_arrays (Array.init n (fun i -> xs.(k.(i)))) (Array.init n (fun i -> ys.(k.(i)))) n
+
+let test_self_intersects () =
+  let gen =
+    QCheck.Gen.(
+      let* side = oneof_list [ 2; 3; 5; 20; 1000 ] and* n = int_range 0 14 and* close = bool and* dups = int_range 0 3 in
+      let* pts = list_size (return n) (pair (int_range 0 side) (int_range 0 side)) in
+      let* at = list_size (return dups) (int_range 0 (max 0 (n - 1))) in
+      (* Some vertices repeated in place, and the ring closed or not. *)
+      let pts = List.concat (List.mapi (fun i p -> if List.mem i at then [ p; p ] else [ p ]) pts) in
+      let pts = match pts with p :: _ when close -> pts @ [ p ] | _ -> pts in
+      return (Array.of_list (List.map fst pts), Array.of_list (List.map snd pts)))
+  in
+  let print (xs, ys) =
+    String.concat " " (Array.to_list (Array.mapi (fun i x -> Printf.sprintf "(%d,%d)" x ys.(i)) xs))
+  in
+  let t =
+    QCheck.Test.make ~name:"grid: self_intersects = its first version" ~count:20000 (QCheck.make ~print gen)
+      (fun (xs, ys) -> Tiers.self_intersects xs ys = self_intersects_reference xs ys)
+  in
+  let code = QCheck_base_runner.run_tests ~verbose:false ~rand:(Random.State.make [| 17 |]) [ t ] in
+  check "grid: self_intersects = its first version (random rings)" (code = 0) "";
+  let ring l = (Array.of_list (List.map fst l), Array.of_list (List.map snd l)) in
+  let cases =
+    [
+      ("empty", [], Some false);
+      ("two points", [ (0, 0); (1, 0) ], Some false);
+      ("triangle closed", [ (0, 0); (4, 0); (0, 4); (0, 0) ], Some false);
+      ("flat triangle", [ (0, 0); (2, 0); (4, 0) ], Some true);
+      ("square open", [ (0, 0); (4, 0); (4, 4); (0, 4) ], Some false);
+      ("square closed", [ (0, 0); (4, 0); (4, 4); (0, 4); (0, 0) ], Some false);
+      ("bowtie closed", [ (0, 0); (4, 4); (4, 0); (0, 4); (0, 0) ], Some true);
+      ("pentagram", [ (0, 2); (4, 2); (1, 0); (2, 4); (3, 0); (0, 2) ], Some true);
+      ("pinch", [ (0, 0); (10, 0); (5, 5); (10, 10); (0, 10); (5, 5); (0, 0) ], Some true);
+      ("spike", [ (0, 0); (10, 0); (20, 0); (10, 0); (10, 10); (0, 0) ], Some true);
+      ("repeat at the start", [ (0, 0); (0, 0); (4, 0); (4, 4); (0, 4); (0, 0) ], Some false);
+      ("closing twice", [ (0, 0); (4, 0); (4, 4); (0, 4); (0, 0); (0, 0) ], Some false);
+    ]
+  in
+  List.iter
+    (fun (name, l, want) ->
+      let xs, ys = ring l in
+      let got = Tiers.self_intersects xs ys and r = self_intersects_reference xs ys in
+      check ("grid: self_intersects, " ^ name) (got = want && r = want) "")
+    cases
+
 let () =
+  test_self_intersects ();
   test_clean_ring ();
   test_clean_ring_into ();
   test_random ();

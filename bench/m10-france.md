@@ -6594,3 +6594,278 @@ r2920288-z10.9:-0.693:43.017:10.9
 - Bouin and relation 7669889: the old map's overdraw was not decoded from its chunks.
 - Tier 3's excess time is attributed to v2's zero-copy path by inference.
 - One build each. Byte-identical rebuilds were not checked at this scale.
+
+## Tier-3 CPU in format 3
+
+(December 11, HEAD e54810a plus an uncommitted patch to `osm/render/format/rice32.ml`,
+`osm/render/tiers.ml`, `osm/render/topology.ml`, `osm/render/chunk_build.ml` and two test
+files. Builds of copies of the databases under `capped` (osmq 2 GB for the small maps,
+6 GB for Île-de-France), one at a time. Scratch, binaries, logs and scripts:
+`osm-ng-scratch/v3/cpu/`. France was not rebuilt: too little disk, below.)
+
+**In short.**
+- **France's tier 3 against the extrapolation**: France costs more per input vertex than
+  Île-de-France at 4 domains in both formats (about 1.5 to 1.8 times, single builds). The
+  extrapolation scaled Île-de-France linearly. Most of the doubling is that slowdown
+  applied to v3's larger cost; the piece checks are the one clearly super-linear timer
+  (3.5 to 4.2 times per vertex).
+- **Where tier 3's CPU goes in v3** (Île-de-France, instructions): tier stage 151 G
+  against v2's 56 G, chunk stage 168 G against 144 G.
+  - The tier stage's extra (95 G) is projection (15 G more than v2's tier stage; v2
+    projects in its chunk stage instead), the snapping's bookkeeping, copies and cleaning
+    (41 G), the self-intersection tests (15 G, the Rust sweep 7.4 G of it), and 24 G of
+    smaller items (row closure, `transform_full`, input arrays, piece checks…).
+  - The chunk stage's largest item is Rice coding of the points: 55 G, a third of the
+    stage (v2 spends 26 G there on projection and its encoder instead).
+  - Most of it has no timer in the log, hence the 331 s (tier stage) and 157 s (chunk
+    stage) of France's v3 extra that the timers do not cover.
+- **The patch**: Île-de-France v3 from 527.5 to 448.0 G instructions (−15.1%). Tier 3 from
+  320 to 250 G; its extra over v2 from 120 to about 50 G. The v3 chunk stage now runs
+  fewer instructions than v2's.
+- **Byte-identical**: `.map`, `.mapidx` and `.chunks` of Monaco, Liechtenstein, Luxembourg
+  and Île-de-France, v2 and v3, equal those of the HEAD binary. Île-de-France's counters
+  are unchanged.
+- **Times**: the machine was shared with other builds throughout. In three alternating
+  pairs started under load 4, one domain: cycles −14%, CPU 61.5 → 56.5 s (medians, −8%),
+  tier 3 37.8 → 31.9 s (−16%). At 4 domains (two pairs) cycles −14%, CPU and wall within
+  the noise. Instruction counts repeat to 0.4%; seconds varied by up to 2.5 times for the
+  same binary under heavier load.
+
+### Why France's tier 3 is twice the extrapolation
+
+France's tier 3 (the builds of the section above) against Île-de-France at 4 domains
+(the December 10 builds, one build each, code of that day: one tier-3 triangle differs
+from today's). Tier s + chunk s summed over domains; France has 18.08 times the tier-3
+input vertices:
+
+| | Île-de-France | France | ratio | per vertex, France / Île-de-France |
+| :-- | --: | --: | --: | --: |
+| v2 | 8.70 + 23.09 = 31.79 | 256.76 + 642.86 = 899.62 | 28.3 | 1.57 |
+| v3 | 22.44 + 27.34 = 49.78 | 739.46 + 842.50 = 1,581.96 | 31.8 | 1.76 |
+| v3 − v2 | 17.99 | 682.3 | 37.9 | 2.10 |
+| self-intersection tests | 3.29 | 104.73 | 31.8 | 1.76 |
+| oracle | 1.77 | 60.47 | 34.2 | 1.89 |
+| checking pieces | 0.52 | 39.27 | 75.5 | 4.18 |
+
+- **Linear at Île-de-France's 4-domain rates**, v3's extra would be 325 s. The
+  extrapolation of December 10 gave 253 to 335 s from one-domain rates (the 1.3 factor of 4
+  domains applied to the total only).
+- **v2 itself is 1.57 times slower per vertex** on France. That factor alone takes v3's
+  extra to 510 s (v3 at 1.57 times Île-de-France's rate, less v2).
+- **v3 by these builds is slower still**, 1.76 times: 173 s more. Each v3 timer grows
+  like that (1.76 to 1.89), except the piece checks (4.2 times: large shattered
+  polygons), 23 s above the 1.76 factor.
+- **These factors rest on single builds.** Today's 4-domain HEAD builds of Île-de-France
+  (below, load 3.5) took 58.3 and 59.0 s at tier 3 instead of 49.8 s, which makes v3's
+  factor 1.49. The v3/v2 difference between the factors is within that noise; the piece
+  checks' is not (0.52 to 0.63 s in all four of today's 4-domain builds: 3.5 to 4.2 times
+  per vertex on France).
+- Why France is slower per vertex in both formats was not measured. Candidates: the clock
+  under a sustained 4-core load, caches and memory with larger tables, spilling at
+  `--memory 2G`.
+
+### Where tier 3's CPU goes
+
+Île-de-France, one domain (the default), `perf record -e instructions:u -c 2000003 --call-graph lbr`
+(OCaml 5 has no frame pointers, and DWARF unwinding gave no OCaml stacks; LBR does). Each
+sample is put in one category by its leaf and its branch stack
+(`scripts/attrib.py`), and the build is cut into stages by time (the tier stage and the
+chunk stage of each tier). G = 10⁹ instructions, user space. "Patched" is the patch
+without its last step (2.1 G less, in "snapping's bookkeeping"); the final binary was
+counted only as a whole (below).
+
+Tier stage (`Tiers.build`):
+
+| | v3 HEAD | v3 patched | v2 HEAD |
+| :-- | --: | --: | --: |
+| engine: reading rows | 21.5 | 21.5 | 23.1 |
+| projection (`grid_x`/`grid_y`, `Map_pack.y_of_lat`) | 17.1 | 17.2 | 2.1 |
+| snapping: bookkeeping and copies (`snap_full`, its parts, `Grow_int`) | 31.0 | 12.1 | – |
+| snapping: cleaning (`clean_ring`, `clean_line` outside the tests) | 9.6 | 4.1 | – |
+| self-intersection tests: Rust sweep + `clean_line` + OCaml side | 7.4 + 3.9 + 3.8 = 15.1 | 7.5 + 0 + 0.6 = 8.1 | – |
+| rings-meet tests (`rings_meet` itself) | 1.7 | 1.6 | – |
+| row closure (`Tiers` per row) | 13.5 | 10.7 | 8.1 |
+| shattering | 5.1 | 5.1 | 4.6 |
+| output rows (`Record.set`…) | 7.1 | 6.8 | 4.3 |
+| sort (Hilbert keys 0.7) | 4.1 | 4.1 | 4.1 |
+| `transform_full`, other | 4.6 | 4.8 | – |
+| input arrays (`Slice.get_int_array`) | 3.6 | 3.5 | – |
+| GC | 2.9 | 2.7 | 1.7 |
+| engine, other | 4.3 | 4.2 | 4.3 |
+| earcut of the piece checks | 1.9 | 1.9 | – |
+| `merge_shared` | 1.4 | 0.4 | 0.4 |
+| ring areas | 1.2 | 1.3 | – |
+| rest | 5.7 | 6.0 | 3.6 |
+| **total** | **151.4** | **116.1** | **56.3** |
+
+- The self-intersection row counts every sample with the test in its branch stack
+  (16.2 and 8.1 G, less 1.0 G counted elsewhere at HEAD). LBR stacks are branch records,
+  not call stacks: a pattern can also match unrelated samples (the rings-meet tests'
+  "inclusive" count, 6.3 G, spreads over every category, so only `rings_meet`'s own
+  samples are given).
+- The log's timers (`Unix.gettimeofday`): 2.6 G at HEAD, 1.6 G patched.
+- Fallback, validity on the grid and the triangles of the fallback: 0.1 G each.
+
+Chunk stage (`Chunk_build`):
+
+| | v3 HEAD | v3 patched | v2 HEAD |
+| :-- | --: | --: | --: |
+| Rice coding of the points | 54.9 | 27.8 | – |
+| build loop (`Chunk_build`) | 32.0 | 28.8 | 41.9 |
+| GC | 15.4 | 13.3 | 21.4 |
+| engine: reading rows | 13.1 | 12.9 | 12.5 |
+| earcut | 11.6 | 11.8 | 12.0 |
+| `Tri_codec` | 11.6 | 11.5 | 11.7 |
+| oracle (`check_fill`) | 8.5 | 8.3 | – |
+| `encode_v3` / v2's encoder | 4.2 | 4.7 | 15.4 |
+| `to_bytes`; `Bp32` | 3.8; 3.3 | 3.4; 3.2 | 4.5; – |
+| input arrays | 3.8 | 3.8 | 3.8 |
+| hash | 1.7 | 1.7 | 6.8 |
+| projection | – | – | 10.2 |
+| engine other; ring areas; rest | 2.7; 1.0; 0.8 | 2.7; 1.0; 0.8 | 2.8; –; 0.7 |
+| **total** | **168.4** | **135.7** | **143.7** |
+
+- **Rice** at HEAD: the parameter search costs every `k` from 0 to the bit length of
+  the block's largest value in full (`cost`, `bit_length` a bit at a time), and `min` is
+  the polymorphic one.
+- **Oracle**: 5.4 G of its 8.3 G convert the engine's lists to arrays
+  (`Array.of_list`).
+- **Cycles** (`cycles:u`, one HEAD profile): tier stage 55.7 G, chunk stage 76.8 G; Rice
+  32% of the chunk stage, GC 11.5%, so the same picture as the instructions.
+
+**What decides the output, and what is diagnostic only:**
+- Output: projection and snapping, cleaning, the self-intersection and rings-meet tests
+  (they decide the fallback), the earcut of the piece checks (it decides "kept whole"),
+  shattering, triangulation, `Tri_codec`, Rice and the oracle's dropping of zero-area
+  triangles (the same as `drop_zero_area`, which runs instead with `--no-check-fills`).
+- Diagnostic only: the oracle's coverage check and counters (most of its 8.3 G; it can
+  already be turned off with `--no-check-fills`), the log's timers (1.6 G),
+  `valid_on_grid` and the earcut of `flag`'s counters (under 0.1 G).
+- Rings that do not change are not tested again (`before` is lazy), and the Rust
+  self-intersection kernel already has its fast paths for 3 and 4 vertices and convex
+  rings.
+
+### The patch
+
+Each step was built and compared with the HEAD binary's maps (below) before the next.
+
+| change | file | instructions saved, Île-de-France v3 |
+| :-- | :-- | --: |
+| Rice parameter: first `k` from the block's mean, each other `k` costed only until it passes the best, none above the best once its remainders and one bit per value reach it; `bit_length` by bytes; `Int.min` | `rice32.ml` | 27 G |
+| `self_intersects`: a ring with no repeated vertex (a cleaned ring) is tested on its arrays, without `clean_line` and its copies | `tiers.ml` | 7 G |
+| `Topology.clean` on `int array`: no polymorphic comparison (`caml_equal`) | `topology.ml` | 5.5 G |
+| `snap_full`: the kept parts in a list, concatenated once (no `Grow_int` of 64 per array, 5 per feature); a shape of one part not copied; one polygon without lists to convert (the last step, 2.1 G) | `tiers.ml` | 21 G |
+| `merge_shared` only for polygons with holes (as v2's passthrough; it returned `None` for the others) | `tiers.ml` | 1 G |
+| `Grow_int.to_array` returns the array when full | `tiers.ml` | small |
+| `encode_v3`'s point buffer sized for the chunk up front | `chunk_build.ml` | 3 G, GC 2 G |
+
+Gains are differences of categories between the profiles, so their split is approximate.
+
+**Byte identity**: `cmp` of `.map`, `.mapidx` and `.chunks` against builds by the HEAD
+binary (`bin/osmq-head`), all equal:
+- the final binary: Monaco, Liechtenstein, Luxembourg and Île-de-France, v2 and v3; also
+  every timing build below (1 and 4 domains), Île-de-France v2 again and the
+  `--no-check-fills` build;
+- three intermediate binaries along the way: the three small maps in v2 and v3 (two of
+  them), Île-de-France v3 (two of them).
+
+Île-de-France's logs show the same counters as HEAD's in both formats.
+
+**Tests**: `capped 2G dune build --build-dir _build-v3` and
+`capped 2G dune test --build-dir _build-v3 --force`, exit status 0, on the final tree. New:
+- `test_map_chunk_v3`: `Rice32.encode` equals the encoding at the parameter of the old
+  exhaustive search, on 5,000 random value arrays and 20,000 arrays of point deltas
+  (QCheck), plus a tie below the first guess (the smaller `k` wins).
+- `test_grid`: `Tiers.self_intersects` (now exported) equals the old algorithm on 20,000
+  random rings (sides 2 to 1,000, 0 to 14 vertices, repeated and closing vertices), plus
+  12 fixed rings.
+
+### Before and after
+
+Île-de-France v3, HEAD and final binary alternating, at the default domain count (1) and
+at 4 (France's), each build started once the load average was under 4 and at least 8 GB
+available (`perf stat -e instructions:u,cycles:u`;
+CPU is osmq's; tier 3 in tier s / chunk s from the log, summed over domains):
+
+| | instructions G | cycles G | CPU s | wall s | tier 3 |
+| :-- | --: | --: | --: | --: | :-- |
+| 1 domain, HEAD | 527.4 / 527.3 / 527.3 | 229.7 / 217.2 / 219.2 | 64.73 / 60.03 / 61.51 | 66.77 / 59.95 / 61.84 | 18.31 / 19.48; 17.51 / 19.91; 17.53 / 20.96 |
+| 1 domain, final | 447.9 / 448.1 / 448.1 | 182.3 / 191.4 / 187.9 | 49.09 / 58.93 / 56.45 | 49.00 / 59.10 / 56.48 | 12.99 / 14.85; 16.71 / 18.34; 16.02 / 15.87 |
+| 4 domains, HEAD | 544.8 / 543.7 | 278.1 / 263.1 | 86.62 / 88.53 | 27.29 / 26.87 | 24.23 / 34.02; 27.46 / 31.51 |
+| 4 domains, final | 466.3 / 464.7 | 244.3 / 219.1 | 81.61 / 91.87 | 26.07 / 29.05 | 21.32 / 30.45; 26.83 / 28.28 |
+
+Per tier, tier s / chunk s (medians of the three 1-domain builds, means of the two at 4
+domains; tier 0 under 0.6 s):
+
+| | tier 1 | tier 2 | tier 3 | tier 3 chunk wall | wall |
+| :-- | :-- | :-- | :-- | --: | --: |
+| 1 domain, HEAD | 2.95 / 0.45 | 5.66 / 2.45 | 17.53 / 19.91 | – | 61.84 |
+| 1 domain, final | 2.82 / 0.39 | 5.64 / 2.46 | 16.02 / 15.87 | – | 56.48 |
+| 4 domains, HEAD | 3.55 / 0.50 | 6.66 / 3.02 | 25.85 / 32.77 | 9.24 | 27.08 |
+| 4 domains, final | 3.95 / 0.59 | 8.25 / 3.19 | 24.08 / 29.37 | 8.63 | 27.56 |
+
+- **1 domain**, medians: instructions −15.0%, cycles −14.3%, CPU 61.51 → 56.45 s (−8%),
+  tier 3 37.79 → 31.89 s (−16%). The CPU seconds vary more than the cycles: the clock
+  follows the other jobs.
+- **4 domains**: instructions −14.4%, cycles −14.4% (means), CPU and wall within the
+  noise (one pair better, one worse); tier 3 −9% in CPU, tiers 1 and 2 higher (noise:
+  the patch saves instructions there too).
+- **Earlier builds, without the load gate** (load average up to 17 while they ran),
+  1 domain: HEAD 5 builds, 527.2 to 527.6 G instructions, 60.1 to 143.1 s CPU, 60.3 to
+  206.3 s wall; the final binary and the patch before its last step, 5 builds, 448.0 to
+  450.1 G, 67.0 to 153.5 s CPU, 76.8 to 294.9 s wall. Not usable for time.
+- **v2 unchanged**: Île-de-France v2, HEAD 371.0 G instructions, 41.67 s CPU; final 370.8
+  G, 40.45 s.
+- **Without the oracle** (`--no-check-fills`, final binary): 443.5 G instructions, 4.6 G
+  fewer than with it, and `.map`, `.mapidx` and `.chunks` equal to the reference. The
+  oracle's own 8.3 G is partly replaced by `drop_zero_area`'s, which converts the same
+  lists.
+
+### France, extrapolated (not built)
+
+France was not rebuilt. Free disk was 7.6 to 12 GB; deleting the December 11 work
+database (7.0 GB) would have left 15 to 19 GB, under the 23 GB required: the build writes about
+17 GB at peak (work database, spills and output), and 6 GB must stay free.
+
+**Extrapolation**, not a measurement: the instruction ratios of Île-de-France's tier-3
+stages applied to France's tier-3 CPU of December 11 (4 domains):
+- tier stage 739.5 s × 116.1 / 151.4 = 567 s (−172 s);
+- chunk stage 842.5 s × 135.7 / 168.4 = 679 s (−164 s);
+- the other tiers and stages: the rest of the saving, 9.5 G of 208 G (4.6%) at
+  Île-de-France, about −35 s on France's 783 s of tiers 0 to 2;
+- in all about −370 s, France v3 near 2,300 s CPU against 2,666 s (v2 1,827 s): +26%
+  over v2 instead of +46%, if CPU seconds follow instructions.
+- France is built at 4 domains, where Île-de-France's CPU seconds moved by −1% only
+  (87.6 → 86.7 s, means of two builds each, noisy) for −14% instructions and cycles.
+- This assumes CPU time follows instructions. Cycles did (−14% at 1 and 4 domains); CPU
+  seconds fell 8% at 1 domain (medians), and at that ratio the saving would be about
+  −200 s, France v3 near 2,470 s CPU (+35% over v2).
+
+### Larger options, not done
+
+Estimates from the Île-de-France profiles (instructions at tier 3, one domain). France
+seconds at about 5 s per G of Île-de-France: France's tier 3 in v3 took 1,582 s for
+Île-de-France's 320 G.
+
+| option | saving, Île-de-France | France, about | risk to the bytes |
+| :-- | --: | --: | :-- |
+| Rice: a word-at-a-time bit writer (`put` now adds a byte at a time to a `Buffer`), fewer `put` calls | up to half of 27.8 G | 50 to 70 s | none if the bits are the same |
+| Oracle off in production builds (`--no-check-fills`) | 4.6 G measured, whole build | about 25 s (France's oracle timer: 60 s) | none: byte-identical on Île-de-France |
+| `check_fill` and `drop_zero_area` on arrays instead of lists | up to 5.4 G | up to 25 s | none |
+| Projection in a Rust kernel or tabulated `y_of_lat` | up to 8 of 17.2 G | 30 to 40 s | `tan`/`log` must round the same: to check |
+| Snapping's bookkeeping (about 10 G left): parts kept as index ranges, no `Array.sub`/`concat` | 3 to 5 G | 15 to 25 s | none |
+| Self-intersection sweep (7.5 G): a test only around the vertices snapping moved | up to 7.5 G | up to 35 s | needs the source ring known simple, which tier 3 does not establish: not safe as is |
+| Piece checks: keep their triangles for the chunk stage instead of a second earcut | about 1.9 G | up to the checks' own 39 s (super-linear on France) | the tier tables change, the chunks need not |
+| GC: a larger minor heap | part of 16 G | unknown | none |
+| Log timers per feature off | 1.6 G | 8 s | none (log only) |
+| Rows not materialised (v2's zero-copy path) | – | – | not possible: v3 changes every row |
+
+### Not verified
+
+- No time measured on a quiet machine: the CPU and wall seconds above depend on the
+  other jobs, and the gains are given in instructions.
+- France not rebuilt; the per-vertex slowdown on France (both formats) not explained.
+- The categories are by leaf function and branch stack: inlined code counts in its
+  caller.
+- The profile of the final binary was not taken (the patch before its last step was).
+- `--no-check-fills` was compared on Île-de-France v3 only.

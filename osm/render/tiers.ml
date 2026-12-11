@@ -68,7 +68,9 @@ module Grow_int = struct
 
   let length t = t.n
   let last t = t.a.(t.n - 1)
-  let to_array t = Array.sub t.a 0 t.n
+  (* The array itself when full (nothing writes to it afterwards: [add] then grows into
+     a new one). *)
+  let to_array t = if t.n = Array.length t.a then t.a else Array.sub t.a 0 t.n
 end
 
 let class_min_zoom c =
@@ -1119,6 +1121,15 @@ let clean_line xs ys =
 (* A ring of fill crossing or touching itself (Predicates.ring_self_intersects; [None]:
    undecided within its work budget), consecutive repeated vertices removed first. *)
 let self_intersects xs ys =
+  let len = Array.length xs in
+  let rec repeated i = i < len && ((xs.(i) = xs.(i - 1) && ys.(i) = ys.(i - 1)) || repeated (i + 1)) in
+  if not (repeated 1) then begin
+    (* Nothing repeated (a ring cleaned already): the same test on the arrays as they
+       are, without copies. *)
+    let n = if len > 1 && xs.(0) = xs.(len - 1) && ys.(0) = ys.(len - 1) then len - 1 else len in
+    if n < 3 then Some false else Spatial_geom.Predicates.ring_self_intersects_arrays xs ys n
+  end
+  else
   let k = clean_line xs ys in
   let n = Array.length k in
   let n = if n > 1 && xs.(k.(0)) = xs.(k.(n - 1)) && ys.(k.(0)) = ys.(k.(n - 1)) then n - 1 else n in
@@ -1188,11 +1199,10 @@ type snapped_part = {
    than 2. [None] when nothing is left. Counted in [st] under the class. *)
 let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shape) : snapped option =
   let fill = Style.has_fill cls in
-  let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
-  let srcs = ref [] and any_flag = ref false in
-  let opolys = Grow_int.create () and flags = Grow_int.create () and wholes = ref [] in
-  Grow_int.add oparts 0;
-  Grow_int.add opolys 0;
+  (* The parts kept, the polygons' ends (parts kept so far) and their flags, each list
+     the last first; assembled at the end. *)
+  let kept_parts = ref [] and n_kept = ref 0 and poly_ends = ref [] and flags = ref [] in
+  let srcs = ref [] and any_flag = ref false and wholes = ref [] in
   let removed = ref 0 in
   let gx = Array.map (grid_x g) xs and gy = Array.map (grid_y g) ys in
   (* The part [k] snapped and cleaned: its grid points, its points before snapping, and
@@ -1200,7 +1210,8 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
      collapsed. *)
   let part k ~ring =
     let a = parts.(k) and e = parts.(k + 1) in
-    let sx = Array.sub gx a (e - a) and sy = Array.sub gy a (e - a) in
+    (* The whole arrays for a shape of one part (read only). *)
+    let sx, sy = if a = 0 && e = Array.length gx then (gx, gy) else (Array.sub gx a (e - a), Array.sub gy a (e - a)) in
     let kept = if ring then clean_ring sx sy else clean_line sx sy in
     let n = Array.length kept in
     removed := !removed + (e - a - n);
@@ -1245,14 +1256,10 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
       Some { kx; ky; src; invalid; dropped = n < e - a; whole; before; merged }
     end
   in
-  let append { kx; ky; src; _ } =
-    srcs := src :: !srcs;
-    Array.iteri
-      (fun i x ->
-        Grow_int.add ox x;
-        Grow_int.add oy ky.(i))
-      kx;
-    Grow_int.add oparts (Grow_int.length ox)
+  let append p =
+    srcs := p.src :: !srcs;
+    kept_parts := p :: !kept_parts;
+    incr n_kept
   in
   (* A polygon of a fill, its rings kept: made invalid by snapping, with a valid source:
      [`Kept] when the rings of the vertices kept, at their positions before snapping, are
@@ -1371,11 +1378,11 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
                 (List.init (r1 - r0 - 1) (fun i -> r0 + 1 + i))
             in
             List.iter append (outer :: holes);
-            Grow_int.add opolys (Grow_int.length oparts - 1);
+            poly_ends := !n_kept :: !poly_ends;
             let f = if fill then flag (outer :: holes) else `No in
             let flagged, w = match f with `No -> (false, None) | `Kept -> (true, None) | `Whole w -> (true, Some w) in
             if flagged then any_flag := true;
-            Grow_int.add flags (if flagged then 1 else 0);
+            flags := flagged :: !flags;
             wholes := w :: !wholes
       end
     done
@@ -1387,24 +1394,36 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
       | Some l -> append l
     done;
   st.vertices_removed.(cls) <- st.vertices_removed.(cls) + !removed;
-  if Grow_int.length oparts = 1 then begin
+  if !n_kept = 0 then begin
     st.features_dropped.(cls) <- st.features_dropped.(cls) + 1;
     None
   end
-  else
+  else begin
+    let kept = List.rev !kept_parts in
+    (* One part: its arrays as they are (read only from here on). *)
+    let ox, oy =
+      match kept with
+      | [ p ] -> (p.kx, p.ky)
+      | _ -> (Array.concat (List.map (fun p -> p.kx) kept), Array.concat (List.map (fun p -> p.ky) kept))
+    in
+    let oparts = Array.make (!n_kept + 1) 0 in
+    List.iteri (fun i p -> oparts.(i + 1) <- oparts.(i) + Array.length p.kx) kept;
     Some
       {
         shape =
           ( closed,
-            Grow_int.to_array ox,
-            Grow_int.to_array oy,
-            Grow_int.to_array oparts,
-            if closed then Grow_int.to_array opolys else [| 0 |] );
+            ox,
+            oy,
+            oparts,
+            if closed then (match !poly_ends with [ e ] -> [| 0; e |] | l -> Array.of_list (0 :: List.rev l)) else [| 0 |]
+          );
         src_x = (if !any_flag then Array.concat (List.rev_map (fun s -> fst (Lazy.force s)) !srcs) else [||]);
         src_y = (if !any_flag then Array.concat (List.rev_map (fun s -> snd (Lazy.force s)) !srcs) else [||]);
-        flagged = Array.map (fun f -> f = 1) (Grow_int.to_array flags);
-        whole_src = Array.of_list (List.rev !wholes);
+        (* One polygon (most features): no list to convert. *)
+        flagged = (match !flags with [ f ] -> [| f |] | l -> Array.of_list (List.rev l));
+        whole_src = (match !wholes with [ w ] -> [| w |] | l -> Array.of_list (List.rev l));
       }
+  end
 
 let snap g st ~cls shape = Option.map (fun s -> s.shape) (snap_full g st ~cls shape)
 
@@ -1585,7 +1604,11 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
   let shape, topo =
     if closed && fill then
       let t = match topo with Some t -> t | None -> new_topo_stats () in
-      ((match merge_shared ~topo:t ~cls shape with Some m -> m | None -> shape), Some (t, cls))
+      let _, _, _, parts, polygons = shape in
+      (* Only polygons of two rings or more can change (as the passthrough of
+         {!transformed}). *)
+      let merged = if Array.length parts > Array.length polygons then merge_shared ~topo:t ~cls shape else None in
+      ((match merged with Some m -> m | None -> shape), Some (t, cls))
     else (shape, None)
   in
   let simplified, fixes =

@@ -316,6 +316,57 @@ let gen_rice_ks =
     let* ks = array_size (return ((Array.length v + 31) / 32)) (int_range 0 32) in
     return (v, ks))
 
+(* The encoder's choice of k as it was before its search was bounded (December 11): every
+   k from 0 to the bit length of the block's largest value, costed in full, the first of
+   fewest bits. *)
+let rice_exhaustive_ks v =
+  let n = Array.length v in
+  let bit_length x =
+    let l = ref 0 in
+    while x lsr !l <> 0 do
+      incr l
+    done;
+    !l
+  in
+  Array.init ((n + 31) / 32) (fun b ->
+      let first = 32 * b and m = min 32 (n - (32 * b)) in
+      let o = ref 0 in
+      for i = first to first + m - 1 do
+        o := !o lor v.(i)
+      done;
+      let best = ref 0 and best_bits = ref max_int in
+      for k = 0 to bit_length !o do
+        let bits = ref (8 * (((m * k) + 7) / 8)) in
+        for i = first to first + m - 1 do
+          let q = v.(i) lsr k in
+          bits := !bits + if q < 16 then q + 1 else 16 + 1 + 6 + bit_length (q - 16)
+        done;
+        if !bits < !best_bits then begin
+          best := k;
+          best_bits := !bits
+        end
+      done;
+      !best)
+
+(* Zigzagged deltas as chunks have them: per block a scale (a few units to 2^24), most
+   values near it, some far above (escapes), runs of small values (ties between k). *)
+let gen_rice_deltas =
+  QCheck.Gen.(
+    let* n = oneof [ int_range 0 3; int_range 1 40; int_range 30 700 ] in
+    let* scales = array_size (return ((n + 31) / 32)) (int_range 0 24) in
+    let* vals = array_size (return n) (pair (int_range 0 0xff_ffff) (int_range 0 30)) in
+    return
+      (Array.mapi
+         (fun i (r, kind) ->
+           let s = scales.(i / 32) in
+           match kind with
+           | 0 -> (1 lsl 32) - 1
+           | 1 | 2 -> r lsl (r land 7) (* far above *)
+           | 3 -> 0
+           | 4 | 5 -> r land 3
+           | _ -> r land ((1 lsl s) - 1) lsr (r land 3))
+         vals))
+
 let rice_tests =
   let r f = match f () with x -> Ok x | exception Bp32.Format_error _ -> Error () in
   let mutate s k b kind =
@@ -341,6 +392,10 @@ let rice_tests =
   in
   QCheck.
     [
+      Test.make ~name:"rice32: encode = the reference at the k of the exhaustive search (values)" ~count:5000
+        (make gen_rice_values) (fun v -> Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
+      Test.make ~name:"rice32: encode = the reference at the k of the exhaustive search (deltas)" ~count:20000
+        (make gen_rice_deltas) (fun v -> Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
       Test.make ~name:"rice32: decode (encode v) = v = reference" ~count:3000 (make gen_rice_values) (fun v ->
           let s = Rice32.encode v in
           let n = Array.length v in
@@ -450,6 +505,11 @@ let fixed_rice () =
   check "rice32: one value" (dec "\001\004\001\001" 1 = [| 5 |]);
   check "rice32: same as the encoder" (Rice32.encode [| 5 |] |> fun s -> dec s 1 = [| 5 |]);
   check "rice32: empty stream is one zero byte" (Rice32.encode [||] = "\000" && dec "\000" 0 = [||]);
+  (* 32 values of 64: 256 bits at k = 5, 6 and 7 (more below), the search's first guess
+     7: the smallest k of fewest bits, 5. *)
+  check "rice32: a tie below the first guess goes to the smaller k"
+    (let v = Array.make 32 64 in
+     rice_exhaustive_ks v = [| 5 |] && Rice32.encode v = rice_encode_k v [| 5 |]);
   check "rice32: empty string refused" (fails (fun () -> dec "" 0));
   check "rice32: trailing byte after an empty stream" (fails (fun () -> dec "\000\000" 0));
   check "rice32: unary length beyond the section" (fails (fun () -> dec "\005\001" 1));

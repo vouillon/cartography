@@ -545,7 +545,7 @@ let segment_pairs ox oy sa sb ns test =
    With [into], each vertex dropped is recorded there as merged into a vertex kept at
    that moment ([into.(i)], an index of the ring): a repeated vertex into the one it
    repeats, a spike's tip and the vertex that closes the spike into the spike's base. *)
-let clean ?into xs ys =
+let clean ?into (xs : int array) (ys : int array) =
   let n = Array.length xs in
   let k = Array.make n 0 and m = ref 0 in
   let same i j = xs.(i) = xs.(j) && ys.(i) = ys.(j) in

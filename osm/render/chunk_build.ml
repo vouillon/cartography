@@ -197,6 +197,9 @@ module Ints = struct
 
   let create () = { a = Array.make 1024 0; n = 0 }
 
+  (* Room for [n] (at least one) without growing. *)
+  let create_n n = { a = Array.make (max n 1) 0; n = 0 }
+
   let add t x =
     if t.n = Array.length t.a then begin
       let b = Array.make (2 * t.n) 0 in
@@ -260,7 +263,9 @@ let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
   in
   let nf = List.length features in
   let anchors = Array.make (2 * nf) 0 and feat_info = Array.make nf 0 and feat_id = Array.make nf 0L in
-  let part_lens = Ints.create () and deltas = Ints.create () and multi = Ints.create () in
+  (* Sized for every point stored (each vertex, and a closing one per part at most). *)
+  let nv = List.fold_left (fun n f -> n + Array.length f.xs + Array.length f.parts) 0 features in
+  let part_lens = Ints.create () and deltas = Ints.create_n (2 * nv) and multi = Ints.create () in
   let writer = Tri_codec.writer () in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   (* The runs of features of one group (the features are sorted by group). *)

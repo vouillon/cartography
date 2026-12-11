@@ -3,8 +3,8 @@ let fail fmt = Printf.ksprintf (fun s -> raise (Bp32.Format_error s)) fmt
 (* A quotient of [cap] or more is an escape. *)
 let cap = 16
 
-(* The bit length of [v >= 0], below 2{^32}. *)
-let bit_length v =
+(* The bit length of [v >= 0], below 2{^32}, a bit at a time. *)
+let bit_length_loop v =
   let n = ref 0 and x = ref v in
   if !x lsr 16 <> 0 then begin
     n := 16;
@@ -15,6 +15,16 @@ let bit_length v =
     x := !x lsr 1
   done;
   !n
+
+(* The bit length of each byte. *)
+let byte_length = Array.init 256 bit_length_loop
+
+(* The same by bytes, the encoder's parameter search calling it for every escape. *)
+let bit_length v =
+  if v < 0x100 then byte_length.(v)
+  else if v < 0x10000 then 8 + byte_length.(v lsr 8)
+  else if v < 0x1000000 then 16 + byte_length.(v lsr 16)
+  else bit_length_loop v
 
 (* ---- Encoding ---- *)
 
@@ -53,14 +63,50 @@ let check_value v =
   if v < 0 || (Sys.int_size > 33 && v lsr 32 <> 0) then invalid_arg "Rice32.encode: value outside 0 .. 2^32 - 1"
 
 (* The bits of the [m] values from [first] at parameter [k]: remainders (padded to a
-   byte), unary, escapes. *)
-let cost a first m k =
-  let bits = ref (8 * (((m * k) + 7) / 8)) in
-  for i = first to first + m - 1 do
-    let q = Array.unsafe_get a i lsr k in
-    bits := !bits + if q < cap then q + 1 else cap + 1 + 6 + bit_length (q - cap)
+   byte), unary, escapes; or, as soon as they exceed [limit], some number above it (the
+   sum so far: it only grows). *)
+let cost a first m k limit =
+  let bits = ref (8 * (((m * k) + 7) / 8)) and i = ref first in
+  let stop = first + m in
+  while !i < stop && !bits <= limit do
+    let q = Array.unsafe_get a !i lsr k in
+    bits := !bits + if q < cap then q + 1 else cap + 1 + 6 + bit_length (q - cap);
+    incr i
   done;
   !bits
+
+(* The smallest [k] in [0 .. w] of fewest bits ({!cost}) for the [m] values from
+   [first], [w] the bit length of the largest: the choice of trying every [k] in turn.
+   A first [k] about the bit length of their mean bounds the others: a [k] is costed
+   only until its bits pass the best so far (or reach it, above the best [k]), and none
+   is tried above the best once its remainders and the unary stream's ones alone (a bit
+   per value) reach the best: they only grow with [k]. *)
+let parameter a first m =
+  let o = ref 0 and sum = ref 0 in
+  for i = first to first + m - 1 do
+    let v = Array.unsafe_get a i in
+    o := !o lor v;
+    (* A 32nd of each: no overflow with 31- or 32-bit ints. *)
+    sum := !sum + (v lsr 5)
+  done;
+  let w = bit_length !o in
+  let guess = Int.min w (bit_length !sum) in
+  let best = ref guess and best_bits = ref (cost a first m guess max_int) in
+  (try
+     for k = 0 to w do
+       if k > !best && (8 * (((m * k) + 7) / 8)) + m >= !best_bits then raise Exit;
+       if k <> guess then begin
+         (* Below the best, as few bits win (the smaller k); above, fewer only. *)
+         let limit = if k < !best then !best_bits else !best_bits - 1 in
+         let b = cost a first m k limit in
+         if b <= limit then begin
+           best := k;
+           best_bits := b
+         end
+       end
+     done
+   with Exit -> ());
+  !best
 
 let encode values =
   let n = Array.length values in
@@ -68,27 +114,15 @@ let encode values =
   let unary = writer (n / 2) and blocks = writer (2 * n) and esc = writer 16 in
   let first = ref 0 in
   while !first < n do
-    let m = min 32 (n - !first) in
+    let m = Int.min 32 (n - !first) in
     let last = !first + m - 1 in
-    let o = ref 0 in
-    for i = !first to last do
-      o := !o lor values.(i)
-    done;
-    let best = ref 0 and best_bits = ref max_int in
-    for k = 0 to bit_length !o do
-      let b = cost values !first m k in
-      if b < !best_bits then begin
-        best := k;
-        best_bits := b
-      end
-    done;
-    let k = !best in
+    let k = parameter values !first m in
     put blocks k 8;
     for i = !first to last do
       let v = values.(i) in
       let q = v lsr k in
       put blocks (v land ((1 lsl k) - 1)) k;
-      let c = min q cap in
+      let c = Int.min q cap in
       put unary (1 lsl c) (c + 1);
       if q >= cap then begin
         let l = bit_length (q - cap) in
