@@ -12,6 +12,9 @@ module R = Engine_plan.Rexpr
 module X = Engine_exec
 module D = Engine_core.Dict
 
+(* Temporary files (the scratch of the stores tested) in the build tree. *)
+let () = Test_tmp.setup ()
+
 (* ---- Columns ---- *)
 
 let wide = [| min_int; -(1 lsl 40); -3; -1; 0; 1; 7; 1 lsl 50; max_int |]
@@ -410,6 +413,83 @@ let chunked_test =
                    (List.filteri (fun i _ -> i < List.length chunks - 1) chunks)
                    (List.tl chunks))))
 
+(* Join_op.lookup_join_partitioned over a right store of no chunk. The executor no longer
+   partitions an empty right side (it joins it in memory), so only this test reaches the
+   case: before 5d0d967, its one partition read a right chunk that did not exist
+   (Invalid_argument). Every kind, the right side known sorted or not, on 1 and 2
+   domains, under a budget of 1 byte exceeded by a held reservation: the rows of
+   [lookup_join] over one empty chunk, in the left order (null keys, a batch with a
+   selection); nothing left reserved. *)
+let empty_partitioned_test =
+  QCheck.Test.make ~name:"Join_op: partitioned lookup join over an empty right store = lookup join"
+    ~count:1 QCheck.unit (fun () ->
+      let n = 1000 and batch = 64 in
+      let keys = C.of_options T.Int (List.init n (fun i -> if i mod 7 = 0 then None else Some (i mod 13))) in
+      let strs = C.of_list T.String (List.init n string_of_int) in
+      let left_types = [| T.Any T.Int; T.Any T.String |] in
+      let right_types = [| T.Any T.Int; T.Any T.Int |] in
+      let batches =
+        List.init ((n + batch - 1) / batch) (fun k ->
+            let pos = k * batch in
+            let len = min batch (n - pos) in
+            {
+              Engine_core.Batch.length = len;
+              columns = [| C.Any (C.sub keys ~pos ~len); C.Any (C.sub strs ~pos ~len) |];
+              selection =
+                (if k = 1 then begin
+                   let sel = B.create B.int32 (len / 2) in
+                   for i = 0 to (len / 2) - 1 do
+                     Bigarray.Array1.set sel i (Int32.of_int (2 * i))
+                   done;
+                   Some sel
+                 end
+                 else None);
+            })
+      in
+      let run join =
+        let out = ref [] in
+        let sink = join { X.Sink.push = (fun b -> out := X.Keys.compact b :: !out); finish = ignore } in
+        List.iter sink.X.Sink.push batches;
+        sink.finish ();
+        List.concat_map
+          (fun (b : Engine_core.Batch.t) ->
+            List.init b.length (fun i -> Array.to_list (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
+          (List.rev !out)
+      in
+      let empty = [| C.Any (C.of_list T.Int []); C.Any (C.of_list T.Int []) |] in
+      List.for_all
+        (fun (kind : Engine_plan.Logical.join_kind) ->
+          let expected = run (X.Join_op.lookup_join kind 0 0 [| empty |]) in
+          List.for_all
+            (fun (domains, sorted) ->
+              Pool.set_domains domains;
+              X.Settings.set_memory (Some 1);
+              X.Budget.force 64;
+              let rows =
+                Fun.protect
+                  ~finally:(fun () ->
+                    X.Budget.release 64;
+                    X.Settings.set_memory None;
+                    Pool.set_domains 1)
+                  (fun () ->
+                    X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+                        let build = X.Store.create scratch right_types in
+                        if X.Store.chunk_count build <> 0 then failwith "a store of no chunk expected";
+                        run
+                          (X.Join_op.lookup_join_partitioned ~sorted ~batch_size:batch ~scratch ~budget:1 kind
+                             0 0 left_types right_types build)))
+              in
+              (rows = expected && X.Budget.reserved () = 0)
+              || QCheck.Test.fail_reportf "kind %s, %d domains, sorted %b: %d rows, %d expected, %d bytes reserved"
+                   (match kind with
+                   | Engine_plan.Logical.Inner -> "inner"
+                   | Left -> "left"
+                   | Semi -> "semi"
+                   | Anti -> "anti")
+                   domains sorted (List.length rows) (List.length expected) (X.Budget.reserved ()))
+            [ (1, false); (1, true); (2, false); (2, true) ])
+        [ Engine_plan.Logical.Inner; Left; Semi; Anti ])
+
 (* Merge.parallel_merge against Merge.merge: sorted runs (keys repeating within and across
    runs, with nulls) cut into chunks of random lengths, empty ones included, held in
    memory or in spilled stores; cut into ranges as small as one row, on 1 to 4 domains.
@@ -603,6 +683,6 @@ let dict_duplicate_test =
 let () =
   QCheck_base_runner.run_tests_main
     [
-      eval_test; filter_test; permutation_test; key_index_test; pool_test; store_pieces_test; chunked_test; parallel_merge_test; dict_test;
-      dict_duplicate_test;
+      eval_test; filter_test; permutation_test; key_index_test; pool_test; store_pieces_test; chunked_test; empty_partitioned_test;
+      parallel_merge_test; dict_test; dict_duplicate_test;
     ]

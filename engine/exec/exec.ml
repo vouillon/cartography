@@ -381,6 +381,21 @@ let rec has_join (p : Physical.t) =
 
 let types (schema : Schema.t) = Array.map (fun (e : Schema.entry) -> e.ty) schema
 
+(* Whether the right side of a lookup join, in [store], is joined in memory: its rows and
+   their index fit in the budget (the index then reserved, [Key_index.bytes_per_row] a
+   row); otherwise the join is partitioned. An empty right side always is, without
+   reservation: when other operators held more than the budget, even its index of 0
+   bytes did not fit, and partitioning spilled every left row only to merge them back
+   for no right row. Joined in memory over one empty chunk, the left rows stream through
+   as they come: none for an inner or semi join, all for a left join (with nulls) or an
+   anti join, in their order, as without a budget. *)
+let fits_in_memory scratch store =
+  let rows = Store.length store in
+  rows = 0
+  || rows <= Key_index.max_rows
+     && (not (Store.spilled store))
+     && Scratch.try_reserve scratch (Key_index.bytes_per_row * rows)
+
 let rec run_ctx ctx (p : Physical.t) sink =
   let batch_size = ctx.batch_size in
   match (p.op, p.inputs) with
@@ -446,7 +461,7 @@ and gather ctx cleanups (p : Physical.t) stages =
           let store = store ctx right in
           let too_many_rows = Store.length store > Key_index.max_rows in
           let index_bytes = Key_index.bytes_per_row * Store.length store in
-          let fits = (not too_many_rows) && (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
+          let fits = fits_in_memory ctx.scratch store in
           match (too_many_rows, Settings.memory ()) with
           | true, _ | false, Some _ when not fits ->
               Store.spill store;
@@ -525,7 +540,7 @@ and run_sequential ctx (p : Physical.t) sink =
           let store = store ctx right in
           let too_many_rows = Store.length store > Key_index.max_rows in
           let index_bytes = Key_index.bytes_per_row * Store.length store in
-          let fits = (not too_many_rows) && (not (Store.spilled store)) && Scratch.try_reserve ctx.scratch index_bytes in
+          let fits = fits_in_memory ctx.scratch store in
           match (too_many_rows, Settings.memory ()) with
           | true, _ | false, Some _ when not fits ->
               Store.spill store;

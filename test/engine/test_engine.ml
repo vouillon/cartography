@@ -5,6 +5,9 @@ open Engine
 module R = Reference
 module G = QCheck.Gen
 
+(* Temporary files (the scratch of queries over in-memory tables) in the build tree. *)
+let () = Test_tmp.setup ()
+
 (* ---- Test tables ---- *)
 
 module A = struct
@@ -913,6 +916,56 @@ let steps tb =
         |> Q.select [ A.k1; A.k2; A.v ] );
   |]
 
+(* Chained steps can join on repeated keys into millions of rows: seed 29 of the parallel
+   test made 1.5 million rows, whose two lists of rows took 3 GB (the query itself, 0.2
+   GB); seed 539 went beyond 2 GB in the engine itself (three joins then a sort, of some
+   16 million rows by its key counts). A case is skipped (passes) when an upper bound of
+   the rows of its query, before or after any step, exceeds [max_rows]. The bound comes
+   from the rows of the tables (deduplicated for a unique layout), nothing is run: a join
+   on k1 multiplies the rows by the largest number of rows of b sharing a k1 ([fan_out]), the
+   row functions by 3 (replicate), the union with itself by 2; a step added to [steps]
+   that can give more rows than it gets must be added to [step_rows]. With
+   ENGINE_TEST_SKIPPED set, tests say on stderr which cases they skip. *)
+let max_rows = 100_000
+
+let step_rows name ~fan_out rows =
+  match name with
+  | "join b" -> rows * fan_out
+  | "left_join b" -> rows * max 1 fan_out
+  | "flat_map with ordinal" | "flat_map" -> 3 * rows
+  | "union with itself" -> 2 * rows
+  | "group_by ()" -> 1
+  | _ -> rows
+
+let fan_out b_rows =
+  let counts = Hashtbl.create 16 in
+  List.iter
+    (fun r ->
+      match R.get r 0 with
+      | Value.Null -> ()
+      | k -> Hashtbl.replace counts k (1 + Option.value ~default:0 (Hashtbl.find_opt counts k)))
+    b_rows;
+  Hashtbl.fold (fun _ n m -> max n m) counts 0
+
+(* The query of the chosen steps over [q] (a step that does not apply left out), and the
+   bound of its rows (at most [max_rows + 1]) at the step where it is largest; [rows]: the
+   rows of [q]. *)
+let apply_steps steps ~fan_out ~rows chosen q =
+  List.fold_left
+    (fun (q, rows, most) i ->
+      let name, step = steps.(i) in
+      match step q with
+      | q' ->
+          let rows = min (max_rows + 1) (step_rows name ~fan_out rows) in
+          (q', rows, max most rows)
+      | exception Query_error _ -> (q, rows, most))
+    (q, rows, rows) chosen
+
+let skipped name =
+  if Option.is_some (Sys.getenv_opt "ENGINE_TEST_SKIPPED") then
+    Printf.eprintf "\n%s: case skipped, more than %d rows\n%!" name max_rows;
+  true
+
 let properties_test =
   let gen =
     G.(
@@ -925,15 +978,23 @@ let properties_test =
       Printf.sprintf "batch=%d steps=%s" bs
         (String.concat "," (List.map string_of_int steps)))
     (fun (a, b, layout, chosen, batch_size) ->
-      let tb = snd (make_input build_b b_columns layout [ 0 ] b) in
-      let _, ta = make_input build_a a_columns layout [ 0; 1 ] a in
+      let b_rows, tb = make_input build_b b_columns layout [ 0 ] b in
+      let a_rows, ta = make_input build_a a_columns layout [ 0; 1 ] a in
       let steps = steps tb in
       let q = ref (Q.scan ta) in
+      let fan_out = fan_out b_rows and bound = ref (List.length a_rows) in
+      let exception Skipped in
+      try
       List.for_all
         (fun i ->
           let name, step = steps.(i) in
           (* A step may not apply (a column was dropped): skip it. *)
-          (match step !q with q' -> q := q' | exception Query_error _ -> ());
+          (match step !q with
+          | q' ->
+              q := q';
+              bound := min (max_rows + 1) (step_rows name ~fan_out !bound)
+          | exception Query_error _ -> ());
+          if !bound > max_rows then raise Skipped;
           let p = Q.plan !q in
           let rows = Q.to_rows ~batch_size !q in
           let sorted = Plan.sorted_by_positions p in
@@ -955,7 +1016,8 @@ let properties_test =
                   (Plan.to_string p) (show_rows rows))
             (Plan.unique_positions p);
           true)
-        chosen)
+        chosen
+      with Skipped -> skipped "planner")
 
 (* ---- Out of core: results do not depend on the memory budget ---- *)
 
@@ -985,15 +1047,12 @@ let budget_test =
       Printf.sprintf "batch=%d budget=%d steps=%s" bs budget
         (String.concat "," (List.map string_of_int steps)))
     (fun (a, b, layout, chosen, (batch_size, budget)) ->
-      let tb = snd (make_input build_b b_columns layout [ 0 ] b) in
-      let _, ta = make_input build_a a_columns layout [ 0; 1 ] a in
+      let b_rows, tb = make_input build_b b_columns layout [ 0 ] b in
+      let a_rows, ta = make_input build_a a_columns layout [ 0; 1 ] a in
       let steps = steps tb in
-      let q =
-        List.fold_left
-          (fun q i ->
-            match (snd steps.(i)) q with q' -> q' | exception Query_error _ -> q)
-          (Q.scan ta) chosen
-      in
+      let q, _, most = apply_steps steps ~fan_out:(fan_out b_rows) ~rows:(List.length a_rows) chosen (Q.scan ta) in
+      if most > max_rows then skipped "out of core"
+      else
       let unlimited = Q.to_rows ~batch_size q in
       Config.set_memory_budget (Some budget);
       let limited =
@@ -1044,15 +1103,14 @@ let domains_test =
     (fun (a, b, layout, chosen, (batch_size, rows, domains, budget)) ->
       if Table.length (build_a a) = 0 then true
       else
-      let tb = chunked rows B.def (snd (make_input build_b b_columns layout [ 0 ] b)) in
-      let ta = chunked rows A.def (snd (make_input build_a a_columns layout [ 0; 1 ] a)) in
+      let b_rows, tb = make_input build_b b_columns layout [ 0 ] b in
+      let tb = chunked rows B.def tb in
+      let a_rows, ta = make_input build_a a_columns layout [ 0; 1 ] a in
+      let ta = chunked rows A.def ta in
       let steps = steps tb in
-      let q =
-        List.fold_left
-          (fun q i ->
-            match (snd steps.(i)) q with q' -> q' | exception Query_error _ -> q)
-          (Q.scan ta) chosen
-      in
+      let q, _, most = apply_steps steps ~fan_out:(fan_out b_rows) ~rows:(List.length a_rows) chosen (Q.scan ta) in
+      if most > max_rows then skipped "parallel"
+      else
       let sequential = Q.to_rows ~batch_size q in
       Config.set_domains domains;
       Config.set_memory_budget budget;
@@ -1163,6 +1221,58 @@ let empty_right_tests () =
    [--seed 487056102] (its cases change if the generators do). *)
 let domains_seed_test () =
   QCheck2.Test.check_exn ~rand:(Random.State.make [| 487056102 |]) domains_test
+
+(* An empty right side is not partitioned: under a budget exceeded by other operators (a
+   held reservation), a lookup join of thousands of left rows writes no scratch file
+   (partitioned, it spilled every left row and merged them back), on 1 and 2 domains,
+   every kind; the rows of the reference in the left order, nothing left reserved. *)
+let empty_right_no_spill_tests () =
+  let a_rows =
+    List.init 5000 (fun i ->
+        [
+          (if i mod 11 = 0 then Value.Null else Value.Int (i mod 97));
+          Value.String (if i mod 3 = 0 then "x" else "y");
+          Value.Int i;
+          Value.Float 0.5;
+        ])
+  in
+  let ta = chunked 512 A.def (build_a a_rows) in
+  let tb = build_b ~unique:(Exprs.of_list [ E.Any B.k1 ]) [] in
+  let failures = ref [] in
+  List.iter
+    (fun (kind, join) ->
+      let q = Q.scan ta |> join ~on:(on_of K1) (Q.scan tb) in
+      if Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) <> 1 then
+        failwith "empty right side: not a lookup join";
+      let expected = R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a_rows [] in
+      List.iter
+        (fun domains ->
+          Config.set_domains domains;
+          Config.set_memory_budget (Some 1);
+          Engine_exec.Budget.force 64;
+          Atomic.set Engine_exec.Scratch.max_peak 0;
+          let rows =
+            Fun.protect
+              ~finally:(fun () ->
+                Engine_exec.Budget.release 64;
+                Config.set_domains 1;
+                Config.set_memory_budget None)
+              (fun () -> Q.to_rows ~batch_size:64 q)
+          in
+          let spilled = Atomic.get Engine_exec.Scratch.max_peak in
+          if
+            not
+              (rows = expected && spilled = 0
+              && Engine_exec.Budget.reserved () = 0
+              && scratch_entries () = [])
+          then
+            failures :=
+              Printf.sprintf "%s domains=%d: %d rows (%d expected), %d scratch bytes" (kind_name kind)
+                domains (List.length rows) (List.length expected) spilled
+              :: !failures)
+        [ 1; 2 ])
+    [ (R.Inner, Q.join); (R.Left, Q.left_join); (R.Semi, Q.semi_join); (R.Anti, Q.anti_join) ];
+  if !failures <> [] then failwith (String.concat "\n" (List.rev !failures))
 
 (* Lookup joins whose right side does not fit: partitioned by key range, the outputs
    merged back into the left order. Larger inputs with spread keys, unsorted on both
@@ -2286,6 +2396,7 @@ let () =
       unit "hilbert keys" hilbert_tests;
       unit "joins: empty right side under an exceeded budget" empty_right_tests;
       unit "parallel: same rows on 1 and several domains, seed 487056102" domains_seed_test;
+      unit "joins: an empty right side neither partitions nor spills" empty_right_no_spill_tests;
       unit "union and udf_record: API" union_api_tests;
       unit "flat_map and unnest: API" flat_map_api_tests;
     ]
