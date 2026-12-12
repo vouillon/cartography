@@ -122,6 +122,27 @@ val compare : t -> int -> t -> int -> int
 (** [compare d1 c1 d2 c2] compares string [c1] of [d1] with string [c2] of [d2], in byte
     order (as [String.compare]), without copying the strings. *)
 
+val check_sorted_i64 :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  t ->
+  pos:int ->
+  len:int ->
+  strict:bool ->
+  int
+(** Checks that [(x0, dict[codes])] is sorted (and strictly increasing when [strict])
+    over [[pos, pos + len)]. Returns [0] if valid, [+i] for an order violation at [i],
+    or [-i] for a duplicate at [i]. *)
+
+val check_sorted_i32 :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  t ->
+  pos:int ->
+  len:int ->
+  strict:bool ->
+  int
+
 val size : t -> int
 
 val base_size : t -> int

@@ -569,3 +569,98 @@ let hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len =
   match !impl with
   | Ocaml -> Reference.hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len
   | Rust -> Rust.hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len
+
+let check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
+
+let check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict =
+  match !impl with
+  | Ocaml -> Reference.check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
+  | Rust -> Rust.check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
+
+let check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
+    ~tail_data ~tail_ends ~tail_n =
+  match !impl with
+  | Ocaml ->
+      Reference.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends
+        ~base_n ~tail_data ~tail_ends ~tail_n
+  | Rust ->
+      Rust.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
+        ~tail_data ~tail_ends ~tail_n
+
+let check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
+    ~tail_data ~tail_ends ~tail_n =
+  match !impl with
+  | Ocaml ->
+      Reference.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends
+        ~base_n ~tail_data ~tail_ends ~tail_n
+  | Rust ->
+      Rust.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
+        ~tail_data ~tail_ends ~tail_n
+
+let check_bounds_i32 src ~pos ~len ~limit =
+  match !impl with
+  | Ocaml -> Reference.check_bounds_i32 src ~pos ~len ~limit
+  | Rust -> Rust.check_bounds_i32 src ~pos ~len ~limit
+
+let remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos =
+  match !impl with
+  | Ocaml -> Reference.remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos
+  | Rust -> Rust.remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos
+
+let key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats =
+  match !impl with
+  | Ocaml ->
+      Reference.key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
+  | Rust -> Rust.key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
+
+let key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats =
+  match !impl with
+  | Ocaml ->
+      Reference.key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
+  | Rust -> Rust.key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
+
+let add_const_i64 buf ~pos ~len ~delta =
+  match !impl with
+  | Ocaml -> Reference.add_const_i64 buf ~pos ~len ~delta
+  | Rust -> Rust.add_const_i64 buf ~pos ~len ~delta
+
+let key_index_dedup_i64 ~keys ~rows ~len ~unique =
+  match !impl with
+  | Ocaml -> Reference.key_index_dedup_i64 ~keys ~rows ~len ~unique
+  | Rust -> Rust.key_index_dedup_i64 ~keys ~rows ~len ~unique
+
+let key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1 =
+  match !impl with
+  | Ocaml -> Reference.key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1
+  | Rust -> Rust.key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1
+
+let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
+  match !impl with
+  | Ocaml ->
+      Reference.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids
+        ~offs
+  | Rust ->
+      Rust.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs
+
+let merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
+    ~semi ~out_sel ~state =
+  match !impl with
+  | Ocaml ->
+      Reference.merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
+        ~base ~lim ~semi ~out_sel ~state
+  | Rust ->
+      Rust.merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base
+        ~lim ~semi ~out_sel ~state
+
+let merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
+    ~is_left ~lrows ~rrows ~state =
+  match !impl with
+  | Ocaml ->
+      Reference.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
+        ~base ~lim ~is_left ~lrows ~rrows ~state
+  | Rust ->
+      Rust.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
+        ~base ~lim ~is_left ~lrows ~rrows ~state

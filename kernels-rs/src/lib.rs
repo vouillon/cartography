@@ -3546,3 +3546,1100 @@ pub unsafe extern "C" fn osmk_window_lead_u32(
         dst[i] = src[i + 1] & mask;
     }
 }
+
+// =============================================================================
+// Item 4: Load fast paths (Order_check (i64|i32, dict), bounds check, remap)
+// =============================================================================
+
+#[inline(always)]
+unsafe fn offheap_dict_slice<'a>(
+    code: i32,
+    base_data: *const u8,
+    base_ends: *const i64,
+    base_n: usize,
+    tail_data: *const u8,
+    tail_ends: *const i64,
+    tail_n: usize,
+) -> Option<&'a [u8]> {
+    if code < 0 {
+        return None;
+    }
+    let cu = code as usize;
+    if cu < base_n {
+        let s = if cu == 0 {
+            0usize
+        } else {
+            unsafe { *base_ends.add(cu - 1) as usize }
+        };
+        let e = unsafe { *base_ends.add(cu) as usize };
+        Some(unsafe { std::slice::from_raw_parts(base_data.add(s), e - s) })
+    } else {
+        let j = cu - base_n;
+        if j >= tail_n {
+            return None;
+        }
+        let s = if j == 0 {
+            0usize
+        } else {
+            unsafe { *tail_ends.add(j - 1) as usize }
+        };
+        let e = unsafe { *tail_ends.add(j) as usize };
+        Some(unsafe { std::slice::from_raw_parts(tail_data.add(s), e - s) })
+    }
+}
+
+/// Checks that `(x0, dict[codes])` is sorted (and strictly increasing if `strict != 0`).
+/// Returns `0` if valid, `+i` for order violation at `i`, `-i` for duplicate at `i`,
+/// or `-(len as i64) - 1` if a dict code is out of bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i64_offheap_dict(
+    x0_ptr: *const i64,
+    codes_ptr: *const i32,
+    len: usize,
+    strict: usize,
+    base_data: *const u8,
+    base_ends: *const i64,
+    base_n: usize,
+    tail_data: *const u8,
+    tail_ends: *const i64,
+    tail_n: usize,
+) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let x0 = unsafe { std::slice::from_raw_parts(x0_ptr, len) };
+    let codes = unsafe { std::slice::from_raw_parts(codes_ptr, len) };
+    let mut p0 = x0[0];
+    let mut p1 = codes[0];
+    for i in 1..len {
+        let c0 = x0[i];
+        let c1 = codes[i];
+        if c0 < p0 {
+            return i as i64;
+        }
+        if c0 == p0 {
+            if c1 == p1 {
+                if strict != 0 {
+                    return -(i as i64);
+                }
+            } else {
+                let s_prev = match unsafe {
+                    offheap_dict_slice(p1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                } {
+                    Some(s) => s,
+                    None => return -(len as i64) - 1,
+                };
+                let s_cur = match unsafe {
+                    offheap_dict_slice(c1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                } {
+                    Some(s) => s,
+                    None => return -(len as i64) - 1,
+                };
+                match s_prev.cmp(s_cur) {
+                    std::cmp::Ordering::Greater => return i as i64,
+                    std::cmp::Ordering::Equal => {
+                        if strict != 0 {
+                            return -(i as i64);
+                        }
+                    }
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+        }
+        p0 = c0;
+        p1 = c1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_sorted_i32_offheap_dict(
+    x0_ptr: *const i32,
+    codes_ptr: *const i32,
+    len: usize,
+    strict: usize,
+    base_data: *const u8,
+    base_ends: *const i64,
+    base_n: usize,
+    tail_data: *const u8,
+    tail_ends: *const i64,
+    tail_n: usize,
+) -> i64 {
+    if len <= 1 {
+        return 0;
+    }
+    let x0 = unsafe { std::slice::from_raw_parts(x0_ptr, len) };
+    let codes = unsafe { std::slice::from_raw_parts(codes_ptr, len) };
+    let mut p0 = x0[0];
+    let mut p1 = codes[0];
+    for i in 1..len {
+        let c0 = x0[i];
+        let c1 = codes[i];
+        if c0 < p0 {
+            return i as i64;
+        }
+        if c0 == p0 {
+            if c1 == p1 {
+                if strict != 0 {
+                    return -(i as i64);
+                }
+            } else {
+                let s_prev = match unsafe {
+                    offheap_dict_slice(p1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                } {
+                    Some(s) => s,
+                    None => return -(len as i64) - 1,
+                };
+                let s_cur = match unsafe {
+                    offheap_dict_slice(c1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                } {
+                    Some(s) => s,
+                    None => return -(len as i64) - 1,
+                };
+                match s_prev.cmp(s_cur) {
+                    std::cmp::Ordering::Greater => return i as i64,
+                    std::cmp::Ordering::Equal => {
+                        if strict != 0 {
+                            return -(i as i64);
+                        }
+                    }
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+        }
+        p0 = c0;
+        p1 = c1;
+    }
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn check_bounds_i32_avx2(src: *const i32, len: usize, limit: i32) -> i64 {
+    use std::arch::x86_64::*;
+    let vzero = _mm256_setzero_si256();
+    let vlim = _mm256_set1_epi32(limit);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let v = unsafe { _mm256_loadu_si256(src.add(i) as *const __m256i) };
+        let neg = _mm256_cmpgt_epi32(vzero, v);
+        let lt_lim = _mm256_cmpgt_epi32(vlim, v);
+        let ok = _mm256_andnot_si256(neg, lt_lim);
+        if _mm256_movemask_epi8(ok) != -1 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len {
+        let v = unsafe { *src.add(i) };
+        if v < 0 || v >= limit {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Checks `0 <= src[i] < limit` for all `i in 0..len`. Returns `-1` if all valid, else first bad `i`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_bounds_i32(src: *const i32, len: usize, limit: i32) -> i64 {
+    if len == 0 {
+        return -1;
+    }
+    if limit <= 0 {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && is_x86_feature_detected!("avx2") {
+        return unsafe { check_bounds_i32_avx2(src, len, limit) };
+    }
+    let s = unsafe { std::slice::from_raw_parts(src, len) };
+    let ulim = limit as u32;
+    for i in 0..len {
+        if (s[i] as u32) >= ulim {
+            return i as i64;
+        }
+    }
+    -1
+}
+
+/// Fused bounds-check and code remap: `dst[i] = (codes_tagged[src[i]] >> 1) as i32`.
+/// Returns `-1` if all `0 <= src[i] < n_codes`, else first out-of-bounds index `i`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_remap_codes_i32(
+    src: *const i32,
+    len: usize,
+    codes_tagged: *const i64,
+    n_codes: usize,
+    dst: *mut i32,
+) -> i64 {
+    if len == 0 {
+        return -1;
+    }
+    let s = unsafe { std::slice::from_raw_parts(src, len) };
+    let codes = unsafe { std::slice::from_raw_parts(codes_tagged, n_codes) };
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    for i in 0..len {
+        let k = s[i];
+        if k < 0 || (k as usize) >= n_codes {
+            return i as i64;
+        }
+        out[i] = (codes[k as usize] >> 1) as i32;
+    }
+    -1
+}
+
+// =============================================================================
+// Item 5: Execution operator kernels (Key_index, Sort_op, Join_op)
+// =============================================================================
+
+/// Fill `(dst_keys, dst_rows)` from an `i64` chunk (with optional validity mask), tracking
+/// `[min, max, first, last, sorted, count]` into `out_stats_tagged[0..6]` (tagged OCaml ints).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_key_index_fill_i64(
+    src_ptr: *const i64,
+    valid_ptr: *const u8,
+    n: usize,
+    base_row: i32,
+    dst_keys: *mut i64,
+    dst_rows: *mut i32,
+    out_stats_tagged: *mut i64,
+) {
+    let mut mn = i64::MAX >> 1; // OCaml max_int
+    let mut mx = -(i64::MAX >> 1) - 1; // OCaml min_int
+    let mut first: i64 = 0;
+    let mut prev: i64 = mx;
+    let mut sorted: i64 = 1;
+    let mut cnt: usize = 0;
+
+    if n > 0 {
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, n) };
+        if valid_ptr.is_null() {
+            let dk = unsafe { std::slice::from_raw_parts_mut(dst_keys, n) };
+            let dr = unsafe { std::slice::from_raw_parts_mut(dst_rows, n) };
+            let v0 = src[0];
+            first = v0;
+            mn = v0;
+            mx = v0;
+            prev = v0;
+            dk[0] = v0;
+            dr[0] = base_row;
+            for i in 1..n {
+                let v = src[i];
+                if v < prev {
+                    sorted = 0;
+                }
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                prev = v;
+                dk[i] = v;
+                dr[i] = base_row + (i as i32);
+            }
+            cnt = n;
+        } else {
+            let valid = unsafe { std::slice::from_raw_parts(valid_ptr, n) };
+            let mut have = false;
+            for i in 0..n {
+                if valid[i] != 0 {
+                    let v = src[i];
+                    if !have {
+                        first = v;
+                        mn = v;
+                        mx = v;
+                        have = true;
+                    } else {
+                        if v < prev {
+                            sorted = 0;
+                        }
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                    prev = v;
+                    unsafe {
+                        *dst_keys.add(cnt) = v;
+                        *dst_rows.add(cnt) = base_row + (i as i32);
+                    }
+                    cnt += 1;
+                }
+            }
+        }
+    }
+
+    unsafe {
+        *out_stats_tagged.add(0) = (mn << 1) | 1;
+        *out_stats_tagged.add(1) = (mx << 1) | 1;
+        *out_stats_tagged.add(2) = (first << 1) | 1;
+        *out_stats_tagged.add(3) = (prev << 1) | 1;
+        *out_stats_tagged.add(4) = (sorted << 1) | 1;
+        *out_stats_tagged.add(5) = ((cnt as i64) << 1) | 1;
+    }
+}
+
+/// Same as `osmk_key_index_fill_i64` directly from an `i32` chunk (avoids `to_int64s` copy).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_key_index_fill_i32(
+    src_ptr: *const i32,
+    valid_ptr: *const u8,
+    n: usize,
+    base_row: i32,
+    dst_keys: *mut i64,
+    dst_rows: *mut i32,
+    out_stats_tagged: *mut i64,
+) {
+    let mut mn = i64::MAX >> 1;
+    let mut mx = -(i64::MAX >> 1) - 1;
+    let mut first: i64 = 0;
+    let mut prev: i64 = mx;
+    let mut sorted: i64 = 1;
+    let mut cnt: usize = 0;
+
+    if n > 0 {
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, n) };
+        if valid_ptr.is_null() {
+            let dk = unsafe { std::slice::from_raw_parts_mut(dst_keys, n) };
+            let dr = unsafe { std::slice::from_raw_parts_mut(dst_rows, n) };
+            let v0 = src[0] as i64;
+            first = v0;
+            mn = v0;
+            mx = v0;
+            prev = v0;
+            dk[0] = v0;
+            dr[0] = base_row;
+            for i in 1..n {
+                let v = src[i] as i64;
+                if v < prev {
+                    sorted = 0;
+                }
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                prev = v;
+                dk[i] = v;
+                dr[i] = base_row + (i as i32);
+            }
+            cnt = n;
+        } else {
+            let valid = unsafe { std::slice::from_raw_parts(valid_ptr, n) };
+            let mut have = false;
+            for i in 0..n {
+                if valid[i] != 0 {
+                    let v = src[i] as i64;
+                    if !have {
+                        first = v;
+                        mn = v;
+                        mx = v;
+                        have = true;
+                    } else {
+                        if v < prev {
+                            sorted = 0;
+                        }
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                    prev = v;
+                    unsafe {
+                        *dst_keys.add(cnt) = v;
+                        *dst_rows.add(cnt) = base_row + (i as i32);
+                    }
+                    cnt += 1;
+                }
+            }
+        }
+    }
+
+    unsafe {
+        *out_stats_tagged.add(0) = (mn << 1) | 1;
+        *out_stats_tagged.add(1) = (mx << 1) | 1;
+        *out_stats_tagged.add(2) = (first << 1) | 1;
+        *out_stats_tagged.add(3) = (prev << 1) | 1;
+        *out_stats_tagged.add(4) = (sorted << 1) | 1;
+        *out_stats_tagged.add(5) = ((cnt as i64) << 1) | 1;
+    }
+}
+
+/// Add a constant delta in place to an `i64` slice (wrapping).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_add_const_i64(buf_ptr: *mut i64, len: usize, delta: i64) {
+    if len == 0 || delta == 0 {
+        return;
+    }
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, len) };
+    for v in buf.iter_mut() {
+        *v = v.wrapping_add(delta);
+    }
+}
+
+/// Deduplicate sorted `(keys, rows)` in place.
+/// Returns new length `>= 0`, or `-1` if `unique != 0` and a duplicate was found.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_key_index_dedup_i64(
+    keys_ptr: *mut i64,
+    rows_ptr: *mut i32,
+    len: usize,
+    unique: usize,
+) -> i64 {
+    if len <= 1 {
+        return len as i64;
+    }
+    let keys = unsafe { std::slice::from_raw_parts_mut(keys_ptr, len) };
+    let rows = unsafe { std::slice::from_raw_parts_mut(rows_ptr, len) };
+    let mut prev = keys[0];
+    if unique != 0 {
+        for p in 1..len {
+            let k = keys[p];
+            if k == prev {
+                return -1;
+            }
+            prev = k;
+        }
+        return len as i64;
+    }
+    let mut w = 1usize;
+    for p in 1..len {
+        let k = keys[p];
+        if k != prev {
+            if w != p {
+                keys[w] = k;
+                rows[w] = rows[p];
+            }
+            prev = k;
+            w += 1;
+        }
+    }
+    w as i64
+}
+
+/// Build `Key_index` bucket directory entries `dir[b0..=b1]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_key_index_build_dir(
+    keys_ptr: *const i64,
+    size: usize,
+    mn: i64,
+    shift: u32,
+    dir_ptr: *mut i32,
+    b0: usize,
+    b1: usize,
+) {
+    if b0 > b1 {
+        return;
+    }
+    let keys = if size > 0 {
+        unsafe { std::slice::from_raw_parts(keys_ptr, size) }
+    } else {
+        &[]
+    };
+    let dir = unsafe { std::slice::from_raw_parts_mut(dir_ptr, b1 + 1) };
+    let mut p = if b0 == 0 {
+        0usize
+    } else {
+        let mut lo = 0usize;
+        let mut hi = size;
+        let b0_u = b0 as u64;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            let kb = (keys[mid].wrapping_sub(mn) as u64) >> shift;
+            if kb < b0_u {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    for b in b0..=b1 {
+        let b_u = b as u64;
+        while p < size && ((keys[p].wrapping_sub(mn) as u64) >> shift) < b_u {
+            p += 1;
+        }
+        dir[b] = p as i32;
+    }
+}
+
+/// Split `order[base..base+len]` (tagged OCaml ints) into `(ids, offsets)` (tagged OCaml ints)
+/// using `starts[0..=nchunks]`. Returns `1` on success, `0` if any index is out of `[0, total)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_split_chunk_order(
+    order_ptr: *const i64,
+    len: usize,
+    starts_ptr: *const i64,
+    nchunks: usize,
+    uniform_shift: i64,
+    uniform: i64,
+    ids_ptr: *mut i64,
+    offs_ptr: *mut i64,
+) -> i32 {
+    if len == 0 {
+        return 1;
+    }
+    let order = unsafe { std::slice::from_raw_parts(order_ptr, len) };
+    let starts = unsafe { std::slice::from_raw_parts(starts_ptr, nchunks + 1) };
+    let total_tag = starts[nchunks];
+    let total_u = total_tag as u64;
+
+    if nchunks == 1 {
+        if std::ptr::eq(order_ptr, offs_ptr) {
+            for &r_tag in order {
+                if (r_tag as u64) >= total_u {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+        let offs = unsafe { std::slice::from_raw_parts_mut(offs_ptr, len) };
+        for k in 0..len {
+            let r_tag = order[k];
+            if (r_tag as u64) >= total_u {
+                return 0;
+            }
+            offs[k] = r_tag;
+        }
+        return 1;
+    }
+
+    let ids = unsafe { std::slice::from_raw_parts_mut(ids_ptr, len) };
+    let offs = unsafe { std::slice::from_raw_parts_mut(offs_ptr, len) };
+    if uniform_shift >= 0 {
+        let sh = uniform_shift as u32;
+        let mask = (1u64 << sh) - 1;
+        for k in 0..len {
+            let r_tag = order[k];
+            if (r_tag as u64) >= total_u {
+                return 0;
+            }
+            let r = (r_tag >> 1) as u64;
+            ids[k] = (((r >> sh) as i64) << 1) | 1;
+            offs[k] = (((r & mask) as i64) << 1) | 1;
+        }
+    } else if uniform > 0 {
+        let u = uniform as u64;
+        for k in 0..len {
+            let r_tag = order[k];
+            if (r_tag as u64) >= total_u {
+                return 0;
+            }
+            let r = (r_tag >> 1) as u64;
+            let c = r / u;
+            ids[k] = ((c as i64) << 1) | 1;
+            offs[k] = (((r - c * u) as i64) << 1) | 1;
+        }
+    } else {
+        let hi0 = nchunks - 1;
+        for k in 0..len {
+            let r_tag = order[k];
+            if (r_tag as u64) >= total_u {
+                return 0;
+            }
+            let mut lo = 0usize;
+            let mut hi = hi0;
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1;
+                let le = unsafe { *starts.get_unchecked(mid) } <= r_tag;
+                lo = if le { mid } else { lo };
+                hi = if le { hi } else { mid - 1 };
+            }
+            let st = unsafe { *starts.get_unchecked(lo) };
+            ids[k] = ((lo as i64) << 1) | 1;
+            offs[k] = (r_tag - st) | 1;
+        }
+    }
+    1
+}
+
+#[inline(always)]
+fn gallop_i64(rx: &[i64], base: usize, lim: usize, p0: usize, lv: i64) -> usize {
+    let mut p = p0;
+    if p < lim && unsafe { *rx.get_unchecked(p - base) } < lv {
+        let mut step = 1usize;
+        while p < lim && unsafe { *rx.get_unchecked(p - base) } < lv {
+            let nxt = p + step;
+            if nxt < lim && unsafe { *rx.get_unchecked(nxt - base) } < lv {
+                p = nxt;
+                step <<= 1;
+            } else {
+                let mut a = p + 1;
+                let mut b = lim.min(nxt);
+                while a < b {
+                    let mid = (a + b) >> 1;
+                    if unsafe { *rx.get_unchecked(mid - base) } < lv {
+                        a = mid + 1;
+                    } else {
+                        b = mid;
+                    }
+                }
+                p = a;
+                break;
+            }
+        }
+    }
+    p
+}
+
+#[inline(always)]
+fn gallop_i32(rx: &[i32], base: usize, lim: usize, p0: usize, lv: i64) -> usize {
+    let mut p = p0;
+    if p < lim && (unsafe { *rx.get_unchecked(p - base) } as i64) < lv {
+        let mut step = 1usize;
+        while p < lim && (unsafe { *rx.get_unchecked(p - base) } as i64) < lv {
+            let nxt = p + step;
+            if nxt < lim && (unsafe { *rx.get_unchecked(nxt - base) } as i64) < lv {
+                p = nxt;
+                step <<= 1;
+            } else {
+                let mut a = p + 1;
+                let mut b = lim.min(nxt);
+                while a < b {
+                    let mid = (a + b) >> 1;
+                    if (unsafe { *rx.get_unchecked(mid - base) } as i64) < lv {
+                        a = mid + 1;
+                    } else {
+                        b = mid;
+                    }
+                }
+                p = a;
+                break;
+            }
+        }
+    }
+    p
+}
+
+#[inline(always)]
+fn merge_semi_anti_impl<FL, FR>(
+    nrows: usize,
+    sel_ptr: *const i32,
+    base: usize,
+    lim: usize,
+    semi: bool,
+    out_sel: *mut i32,
+    state: &mut [i64; 6],
+    lv_at: FL,
+    gallop_and_eq: FR,
+) where
+    FL: Fn(usize) -> i64,
+    FR: Fn(usize, i64) -> (usize, bool),
+{
+    let mut i = (state[0] >> 1) as usize;
+    let mut cur_lo = (state[1] >> 1) as usize;
+    let mut hp = (state[2] >> 1) != 0;
+    let mut pv = state[3] >> 1;
+    let mut pm = (state[4] >> 1) != 0;
+    let mut out_n = (state[5] >> 1) as usize;
+    let has_sel = !sel_ptr.is_null();
+
+    while i < nrows {
+        let row = if has_sel {
+            unsafe { *sel_ptr.add(i) as usize }
+        } else {
+            i
+        };
+        let lv = lv_at(row);
+        if hp && pv == lv {
+            if pm == semi {
+                unsafe { *out_sel.add(out_n) = row as i32 };
+                out_n += 1;
+            }
+            i += 1;
+        } else {
+            let (p, matched) = gallop_and_eq(cur_lo, lv);
+            cur_lo = p;
+            if p < lim {
+                hp = true;
+                pv = lv;
+                pm = matched;
+                if matched == semi {
+                    unsafe { *out_sel.add(out_n) = row as i32 };
+                    out_n += 1;
+                }
+                i += 1;
+            } else {
+                let _ = base;
+                break;
+            }
+        }
+    }
+
+    state[0] = ((i as i64) << 1) | 1;
+    state[1] = ((cur_lo as i64) << 1) | 1;
+    state[2] = ((hp as i64) << 1) | 1;
+    state[3] = (pv << 1) | 1;
+    state[4] = ((pm as i64) << 1) | 1;
+    state[5] = ((out_n as i64) << 1) | 1;
+}
+
+/// Semi/Anti merge-join chunk step over `(i64|i32) x (i64|i32)` sorted integer keys.
+/// `state_tagged`: `[k; cur_lo; hp; pv; pm; out_n]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_merge_semi_anti(
+    lx_ptr: *const u8,
+    lx_is_i64: usize,
+    sel_ptr: *const i32,
+    nrows: usize,
+    rx_ptr: *const u8,
+    rx_is_i64: usize,
+    base: usize,
+    lim: usize,
+    semi: usize,
+    out_sel: *mut i32,
+    state_tagged: *mut i64,
+) {
+    let state = unsafe { &mut *(state_tagged as *mut [i64; 6]) };
+    let semi_b = semi != 0;
+    let rlen = lim - base;
+    match (lx_is_i64 != 0, rx_is_i64 != 0) {
+        (true, true) => {
+            let lx = lx_ptr as *const i64;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i64, rlen) };
+            merge_semi_anti_impl(
+                nrows,
+                sel_ptr,
+                base,
+                lim,
+                semi_b,
+                out_sel,
+                state,
+                |r| unsafe { *lx.add(r) },
+                |p0, lv| {
+                    let p = gallop_i64(rx, base, lim, p0, lv);
+                    let m = p < lim && unsafe { *rx.get_unchecked(p - base) } == lv;
+                    (p, m)
+                },
+            );
+        }
+        (true, false) => {
+            let lx = lx_ptr as *const i64;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i32, rlen) };
+            merge_semi_anti_impl(
+                nrows,
+                sel_ptr,
+                base,
+                lim,
+                semi_b,
+                out_sel,
+                state,
+                |r| unsafe { *lx.add(r) },
+                |p0, lv| {
+                    let p = gallop_i32(rx, base, lim, p0, lv);
+                    let m = p < lim && (unsafe { *rx.get_unchecked(p - base) } as i64) == lv;
+                    (p, m)
+                },
+            );
+        }
+        (false, true) => {
+            let lx = lx_ptr as *const i32;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i64, rlen) };
+            merge_semi_anti_impl(
+                nrows,
+                sel_ptr,
+                base,
+                lim,
+                semi_b,
+                out_sel,
+                state,
+                |r| unsafe { *lx.add(r) as i64 },
+                |p0, lv| {
+                    let p = gallop_i64(rx, base, lim, p0, lv);
+                    let m = p < lim && unsafe { *rx.get_unchecked(p - base) } == lv;
+                    (p, m)
+                },
+            );
+        }
+        (false, false) => {
+            let lx = lx_ptr as *const i32;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i32, rlen) };
+            merge_semi_anti_impl(
+                nrows,
+                sel_ptr,
+                base,
+                lim,
+                semi_b,
+                out_sel,
+                state,
+                |r| unsafe { *lx.add(r) as i64 },
+                |p0, lv| {
+                    let p = gallop_i32(rx, base, lim, p0, lv);
+                    let m = p < lim && (unsafe { *rx.get_unchecked(p - base) } as i64) == lv;
+                    (p, m)
+                },
+            );
+        }
+    }
+}
+
+#[inline(always)]
+fn merge_inner_left_impl<FL, FG>(
+    nrows: usize,
+    sel_ptr: *const i32,
+    lim: usize,
+    left: bool,
+    lrows: *mut i64,
+    rrows: *mut i64,
+    cap: usize,
+    state: &mut [i64; 8],
+    lv_at: FL,
+    gallop_and_scan: FG,
+) -> i32
+where
+    FL: Fn(usize) -> i64,
+    FG: Fn(usize, i64) -> (usize, usize), // returns (p, q): if p == lim -> chunk end; if q == p -> no match; if q == lim -> hit chunk boundary
+{
+    let mut i = (state[0] >> 1) as usize;
+    let mut cur_lo = (state[1] >> 1) as usize;
+    let mut cur_rs = state[2] >> 1;
+    let mut cur_re = state[3] >> 1;
+    let mut hp = (state[4] >> 1) != 0;
+    let mut pv = state[5] >> 1;
+    let mut out_n = (state[6] >> 1) as usize;
+    let mut need: usize = 0;
+    let mut reason: i32 = 0;
+    let has_sel = !sel_ptr.is_null();
+
+    while i < nrows {
+        let row = if has_sel {
+            unsafe { *sel_ptr.add(i) as usize }
+        } else {
+            i
+        };
+        let lv = lv_at(row);
+        if hp && pv == lv {
+            if cur_re > cur_rs {
+                let cnt = (cur_re - cur_rs) as usize;
+                if out_n + cnt > cap {
+                    need = cnt;
+                    reason = 1;
+                    break;
+                }
+                let row_tag = ((row as i64) << 1) | 1;
+                for j in cur_rs..cur_re {
+                    unsafe {
+                        *lrows.add(out_n) = row_tag;
+                        *rrows.add(out_n) = (j << 1) | 1;
+                    }
+                    out_n += 1;
+                }
+            } else if left {
+                if out_n + 1 > cap {
+                    need = 1;
+                    reason = 1;
+                    break;
+                }
+                unsafe {
+                    *lrows.add(out_n) = ((row as i64) << 1) | 1;
+                    *rrows.add(out_n) = (-1i64 << 1) | 1;
+                }
+                out_n += 1;
+            }
+            i += 1;
+        } else {
+            let (p, q) = gallop_and_scan(cur_lo, lv);
+            cur_lo = p;
+            if p >= lim {
+                reason = 3;
+                break;
+            }
+            if q > p {
+                if q < lim {
+                    let cnt = q - p;
+                    cur_rs = p as i64;
+                    cur_re = q as i64;
+                    hp = true;
+                    pv = lv;
+                    if out_n + cnt > cap {
+                        need = cnt;
+                        reason = 1;
+                        break;
+                    }
+                    let row_tag = ((row as i64) << 1) | 1;
+                    for j in p..q {
+                        unsafe {
+                            *lrows.add(out_n) = row_tag;
+                            *rrows.add(out_n) = ((j as i64) << 1) | 1;
+                        }
+                        out_n += 1;
+                    }
+                    i += 1;
+                } else {
+                    // Equality run reached chunk end: OCaml finishes cross-chunk scan.
+                    reason = 2;
+                    break;
+                }
+            } else {
+                cur_rs = p as i64;
+                cur_re = p as i64;
+                hp = true;
+                pv = lv;
+                if left {
+                    if out_n + 1 > cap {
+                        need = 1;
+                        reason = 1;
+                        break;
+                    }
+                    unsafe {
+                        *lrows.add(out_n) = ((row as i64) << 1) | 1;
+                        *rrows.add(out_n) = (-1i64 << 1) | 1;
+                    }
+                    out_n += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    state[0] = ((i as i64) << 1) | 1;
+    state[1] = ((cur_lo as i64) << 1) | 1;
+    state[2] = (cur_rs << 1) | 1;
+    state[3] = (cur_re << 1) | 1;
+    state[4] = ((hp as i64) << 1) | 1;
+    state[5] = (pv << 1) | 1;
+    state[6] = ((out_n as i64) << 1) | 1;
+    state[7] = ((need as i64) << 1) | 1;
+    reason
+}
+
+/// Inner/Left merge-join chunk step over `(i64|i32) x (i64|i32)` sorted integer keys.
+/// `state_tagged`: `[k; cur_lo; cur_rs; cur_re; hp; pv; out_n; need]`.
+/// Returns: `0` = done batch, `1` = need output grow (`state[7]`), `2` = eq run hit `lim`, `3` = galloped to `lim`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_merge_inner_left(
+    lx_ptr: *const u8,
+    lx_is_i64: usize,
+    sel_ptr: *const i32,
+    nrows: usize,
+    rx_ptr: *const u8,
+    rx_is_i64: usize,
+    base: usize,
+    lim: usize,
+    is_left: usize,
+    lrows_tagged: *mut i64,
+    rrows_tagged: *mut i64,
+    cap: usize,
+    state_tagged: *mut i64,
+) -> i32 {
+    let state = unsafe { &mut *(state_tagged as *mut [i64; 8]) };
+    let left_b = is_left != 0;
+    let rlen = lim - base;
+    match (lx_is_i64 != 0, rx_is_i64 != 0) {
+        (true, true) => {
+            let lx = lx_ptr as *const i64;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i64, rlen) };
+            merge_inner_left_impl(
+                nrows,
+                sel_ptr,
+                lim,
+                left_b,
+                lrows_tagged,
+                rrows_tagged,
+                cap,
+                state,
+                |r| unsafe { *lx.add(r) },
+                |p0, lv| {
+                    let p = gallop_i64(rx, base, lim, p0, lv);
+                    if p < lim && unsafe { *rx.get_unchecked(p - base) } == lv {
+                        let mut q = p + 1;
+                        while q < lim && unsafe { *rx.get_unchecked(q - base) } == lv {
+                            q += 1;
+                        }
+                        (p, q)
+                    } else {
+                        (p, p)
+                    }
+                },
+            )
+        }
+        (true, false) => {
+            let lx = lx_ptr as *const i64;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i32, rlen) };
+            merge_inner_left_impl(
+                nrows,
+                sel_ptr,
+                lim,
+                left_b,
+                lrows_tagged,
+                rrows_tagged,
+                cap,
+                state,
+                |r| unsafe { *lx.add(r) },
+                |p0, lv| {
+                    let p = gallop_i32(rx, base, lim, p0, lv);
+                    if p < lim && (unsafe { *rx.get_unchecked(p - base) } as i64) == lv {
+                        let mut q = p + 1;
+                        while q < lim && (unsafe { *rx.get_unchecked(q - base) } as i64) == lv {
+                            q += 1;
+                        }
+                        (p, q)
+                    } else {
+                        (p, p)
+                    }
+                },
+            )
+        }
+        (false, true) => {
+            let lx = lx_ptr as *const i32;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i64, rlen) };
+            merge_inner_left_impl(
+                nrows,
+                sel_ptr,
+                lim,
+                left_b,
+                lrows_tagged,
+                rrows_tagged,
+                cap,
+                state,
+                |r| unsafe { *lx.add(r) as i64 },
+                |p0, lv| {
+                    let p = gallop_i64(rx, base, lim, p0, lv);
+                    if p < lim && unsafe { *rx.get_unchecked(p - base) } == lv {
+                        let mut q = p + 1;
+                        while q < lim && unsafe { *rx.get_unchecked(q - base) } == lv {
+                            q += 1;
+                        }
+                        (p, q)
+                    } else {
+                        (p, p)
+                    }
+                },
+            )
+        }
+        (false, false) => {
+            let lx = lx_ptr as *const i32;
+            let rx = unsafe { std::slice::from_raw_parts(rx_ptr as *const i32, rlen) };
+            merge_inner_left_impl(
+                nrows,
+                sel_ptr,
+                lim,
+                left_b,
+                lrows_tagged,
+                rrows_tagged,
+                cap,
+                state,
+                |r| unsafe { *lx.add(r) as i64 },
+                |p0, lv| {
+                    let p = gallop_i32(rx, base, lim, p0, lv);
+                    if p < lim && (unsafe { *rx.get_unchecked(p - base) } as i64) == lv {
+                        let mut q = p + 1;
+                        while q < lim && (unsafe { *rx.get_unchecked(q - base) } as i64) == lv {
+                            q += 1;
+                        }
+                        (p, q)
+                    } else {
+                        (p, p)
+                    }
+                },
+            )
+        }
+    }
+}

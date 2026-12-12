@@ -227,6 +227,42 @@ extern int32_t osmk_hilbert_of_lon_lat_i32_batch(const int32_t *lons, const int3
                                                  int64_t *dst, uintptr_t len);
 extern int32_t osmk_hilbert_of_lon_lat_i64_batch(const int64_t *lons, const int64_t *lats,
                                                  int64_t *dst, uintptr_t len);
+extern int64_t osmk_check_sorted_i64_offheap_dict(
+    const int64_t *x0, const int32_t *codes, uintptr_t len, uintptr_t strict,
+    const uint8_t *base_data, const int64_t *base_ends, uintptr_t base_n,
+    const uint8_t *tail_data, const int64_t *tail_ends, uintptr_t tail_n);
+extern int64_t osmk_check_sorted_i32_offheap_dict(
+    const int32_t *x0, const int32_t *codes, uintptr_t len, uintptr_t strict,
+    const uint8_t *base_data, const int64_t *base_ends, uintptr_t base_n,
+    const uint8_t *tail_data, const int64_t *tail_ends, uintptr_t tail_n);
+extern int64_t osmk_check_bounds_i32(const int32_t *src, uintptr_t len, int32_t limit);
+extern int64_t osmk_remap_codes_i32(const int32_t *src, uintptr_t len,
+                                    const int64_t *codes_tagged, uintptr_t n_codes,
+                                    int32_t *dst);
+extern void osmk_key_index_fill_i64(const int64_t *src, const uint8_t *valid, uintptr_t n,
+                                    int32_t base_row, int64_t *dst_keys, int32_t *dst_rows,
+                                    int64_t *out_stats_tagged);
+extern void osmk_key_index_fill_i32(const int32_t *src, const uint8_t *valid, uintptr_t n,
+                                    int32_t base_row, int64_t *dst_keys, int32_t *dst_rows,
+                                    int64_t *out_stats_tagged);
+extern void osmk_add_const_i64(int64_t *buf, uintptr_t len, int64_t delta);
+extern int64_t osmk_key_index_dedup_i64(int64_t *keys, int32_t *rows, uintptr_t len,
+                                        uintptr_t unique);
+extern void osmk_key_index_build_dir(const int64_t *keys, uintptr_t size, int64_t mn,
+                                     uint32_t shift, int32_t *dir, uintptr_t b0, uintptr_t b1);
+extern int32_t osmk_split_chunk_order(const int64_t *order_tagged, uintptr_t len,
+                                      const int64_t *starts_tagged, uintptr_t nchunks,
+                                      int64_t uniform_shift, int64_t uniform,
+                                      int64_t *ids_tagged, int64_t *offs_tagged);
+extern void osmk_merge_semi_anti(const uint8_t *lx, uintptr_t lx_is_i64, const int32_t *sel,
+                                 uintptr_t nrows, const uint8_t *rx, uintptr_t rx_is_i64,
+                                 uintptr_t base, uintptr_t lim, uintptr_t semi, int32_t *out_sel,
+                                 int64_t *state_tagged);
+extern int32_t osmk_merge_inner_left(const uint8_t *lx, uintptr_t lx_is_i64, const int32_t *sel,
+                                     uintptr_t nrows, const uint8_t *rx, uintptr_t rx_is_i64,
+                                     uintptr_t base, uintptr_t lim, uintptr_t is_left,
+                                     int64_t *lrows_tagged, int64_t *rrows_tagged, uintptr_t cap,
+                                     int64_t *state_tagged);
 
 _Static_assert(sizeof(value) == 8 && sizeof(intnat) == 8 && sizeof(uintptr_t) == 8,
                "64-bit OCaml required");
@@ -1839,6 +1875,335 @@ intnat caml_osmk_hilbert_of_lon_lat_i64_batch(value lons, value lats, value dst,
 value caml_osmk_hilbert_of_lon_lat_i64_batch_byte(value lons, value lats, value dst, value len)
 {
   return Val_long(caml_osmk_hilbert_of_lon_lat_i64_batch(lons, lats, dst, Long_val(len)));
+}
+
+static inline int cmp_caml_strings(value s1, value s2)
+{
+  mlsize_t n1 = caml_string_length(s1);
+  mlsize_t n2 = caml_string_length(s2);
+  mlsize_t m = n1 < n2 ? n1 : n2;
+  int c = m > 0 ? memcmp(String_val(s1), String_val(s2), m) : 0;
+  if (c != 0) return c;
+  return (n1 < n2) ? -1 : (n1 > n2) ? 1 : 0;
+}
+
+intnat caml_osmk_check_sorted_i64_small_dict(
+    value x0_ba, value codes_ba, value small_tail, intnat tail_size,
+    intnat pos, intnat len, intnat strict)
+{
+  if (len <= 1) return 0;
+  const int64_t *x0 = (const int64_t *)Caml_ba_data_val(x0_ba) + pos;
+  const int32_t *codes = (const int32_t *)Caml_ba_data_val(codes_ba) + pos;
+  int64_t p0 = x0[0];
+  int32_t p1 = codes[0];
+  for (intnat i = 1; i < len; i++) {
+    int64_t c0 = x0[i];
+    int32_t c1 = codes[i];
+    if (c0 < p0) return i;
+    if (c0 == p0) {
+      if (c1 == p1) {
+        if (strict) return -i;
+      } else {
+        if (p1 < 0 || p1 >= tail_size || c1 < 0 || c1 >= tail_size) return -(len + 1);
+        int cmp = cmp_caml_strings(Field(small_tail, p1), Field(small_tail, c1));
+        if (cmp > 0) return i;
+        if (strict && cmp == 0) return -i;
+      }
+    }
+    p0 = c0;
+    p1 = c1;
+  }
+  return 0;
+}
+
+value caml_osmk_check_sorted_i64_small_dict_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_check_sorted_i64_small_dict(
+      argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      Long_val(argv[5]), Long_val(argv[6])));
+}
+
+intnat caml_osmk_check_sorted_i32_small_dict(
+    value x0_ba, value codes_ba, value small_tail, intnat tail_size,
+    intnat pos, intnat len, intnat strict)
+{
+  if (len <= 1) return 0;
+  const int32_t *x0 = (const int32_t *)Caml_ba_data_val(x0_ba) + pos;
+  const int32_t *codes = (const int32_t *)Caml_ba_data_val(codes_ba) + pos;
+  int32_t p0 = x0[0];
+  int32_t p1 = codes[0];
+  for (intnat i = 1; i < len; i++) {
+    int32_t c0 = x0[i];
+    int32_t c1 = codes[i];
+    if (c0 < p0) return i;
+    if (c0 == p0) {
+      if (c1 == p1) {
+        if (strict) return -i;
+      } else {
+        if (p1 < 0 || p1 >= tail_size || c1 < 0 || c1 >= tail_size) return -(len + 1);
+        int cmp = cmp_caml_strings(Field(small_tail, p1), Field(small_tail, c1));
+        if (cmp > 0) return i;
+        if (strict && cmp == 0) return -i;
+      }
+    }
+    p0 = c0;
+    p1 = c1;
+  }
+  return 0;
+}
+
+value caml_osmk_check_sorted_i32_small_dict_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_check_sorted_i32_small_dict(
+      argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      Long_val(argv[5]), Long_val(argv[6])));
+}
+
+intnat caml_osmk_check_sorted_i64_offheap_dict(
+    value x0_ba, value codes_ba, intnat pos, intnat len, intnat strict,
+    value base_data, value base_ends, intnat base_n,
+    value tail_data, value tail_ends, intnat tail_n)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i64_offheap_dict(
+      (const int64_t *)Caml_ba_data_val(x0_ba) + pos,
+      (const int32_t *)Caml_ba_data_val(codes_ba) + pos,
+      (uintptr_t)len, (uintptr_t)strict,
+      base_n > 0 ? (const uint8_t *)Caml_ba_data_val(base_data) : NULL,
+      base_n > 0 ? (const int64_t *)Caml_ba_data_val(base_ends) : NULL,
+      (uintptr_t)base_n,
+      tail_n > 0 ? (const uint8_t *)Caml_ba_data_val(tail_data) : NULL,
+      tail_n > 0 ? (const int64_t *)Caml_ba_data_val(tail_ends) : NULL,
+      (uintptr_t)tail_n);
+}
+
+value caml_osmk_check_sorted_i64_offheap_dict_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_check_sorted_i64_offheap_dict(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]), Long_val(argv[4]),
+      argv[5], argv[6], Long_val(argv[7]), argv[8], argv[9], Long_val(argv[10])));
+}
+
+intnat caml_osmk_check_sorted_i32_offheap_dict(
+    value x0_ba, value codes_ba, intnat pos, intnat len, intnat strict,
+    value base_data, value base_ends, intnat base_n,
+    value tail_data, value tail_ends, intnat tail_n)
+{
+  if (len <= 1) return 0;
+  return (intnat)osmk_check_sorted_i32_offheap_dict(
+      (const int32_t *)Caml_ba_data_val(x0_ba) + pos,
+      (const int32_t *)Caml_ba_data_val(codes_ba) + pos,
+      (uintptr_t)len, (uintptr_t)strict,
+      base_n > 0 ? (const uint8_t *)Caml_ba_data_val(base_data) : NULL,
+      base_n > 0 ? (const int64_t *)Caml_ba_data_val(base_ends) : NULL,
+      (uintptr_t)base_n,
+      tail_n > 0 ? (const uint8_t *)Caml_ba_data_val(tail_data) : NULL,
+      tail_n > 0 ? (const int64_t *)Caml_ba_data_val(tail_ends) : NULL,
+      (uintptr_t)tail_n);
+}
+
+value caml_osmk_check_sorted_i32_offheap_dict_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_check_sorted_i32_offheap_dict(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]), Long_val(argv[4]),
+      argv[5], argv[6], Long_val(argv[7]), argv[8], argv[9], Long_val(argv[10])));
+}
+
+intnat caml_osmk_check_bounds_i32(value src, intnat pos, intnat len, intnat limit)
+{
+  if (len == 0) return -1;
+  int32_t lim32 = limit > 2147483647LL ? 2147483647 : (limit < 0 ? 0 : (int32_t)limit);
+  return (intnat)osmk_check_bounds_i32(
+      (const int32_t *)Caml_ba_data_val(src) + pos, (uintptr_t)len, lim32);
+}
+
+value caml_osmk_check_bounds_i32_byte(value src, value pos, value len, value limit)
+{
+  return Val_long(caml_osmk_check_bounds_i32(src, Long_val(pos), Long_val(len), Long_val(limit)));
+}
+
+intnat caml_osmk_remap_codes_i32(value src, intnat pos, intnat len, value codes, value dst,
+                                 intnat dpos)
+{
+  if (len == 0) return -1;
+  mlsize_t n_codes = Wosize_val(codes);
+  return (intnat)osmk_remap_codes_i32(
+      (const int32_t *)Caml_ba_data_val(src) + pos, (uintptr_t)len,
+      (const int64_t *)Op_val(codes), (uintptr_t)n_codes,
+      (int32_t *)Caml_ba_data_val(dst) + dpos);
+}
+
+value caml_osmk_remap_codes_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_remap_codes_i32(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], argv[4], Long_val(argv[5])));
+}
+
+value caml_osmk_key_index_fill_i64(value src, value valid_opt, intnat n, intnat base_row,
+                                   value dst_keys, value dst_rows, intnat dpos, value out_stats)
+{
+  const uint8_t *vp = Is_block(valid_opt) ? (const uint8_t *)Caml_ba_data_val(Field(valid_opt, 0)) : NULL;
+  const int64_t *sp = n > 0 ? (const int64_t *)Caml_ba_data_val(src) : NULL;
+  int64_t *dk = n > 0 ? (int64_t *)Caml_ba_data_val(dst_keys) + dpos : NULL;
+  int32_t *dr = n > 0 ? (int32_t *)Caml_ba_data_val(dst_rows) + dpos : NULL;
+  osmk_key_index_fill_i64(sp, vp, (uintptr_t)n, (int32_t)base_row, dk, dr, (int64_t *)Op_val(out_stats));
+  return Val_unit;
+}
+
+value caml_osmk_key_index_fill_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_key_index_fill_i64(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], argv[5], Long_val(argv[6]), argv[7]);
+}
+
+value caml_osmk_key_index_fill_i32(value src, value valid_opt, intnat n, intnat base_row,
+                                   value dst_keys, value dst_rows, intnat dpos, value out_stats)
+{
+  const uint8_t *vp = Is_block(valid_opt) ? (const uint8_t *)Caml_ba_data_val(Field(valid_opt, 0)) : NULL;
+  const int32_t *sp = n > 0 ? (const int32_t *)Caml_ba_data_val(src) : NULL;
+  int64_t *dk = n > 0 ? (int64_t *)Caml_ba_data_val(dst_keys) + dpos : NULL;
+  int32_t *dr = n > 0 ? (int32_t *)Caml_ba_data_val(dst_rows) + dpos : NULL;
+  osmk_key_index_fill_i32(sp, vp, (uintptr_t)n, (int32_t)base_row, dk, dr, (int64_t *)Op_val(out_stats));
+  return Val_unit;
+}
+
+value caml_osmk_key_index_fill_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_key_index_fill_i32(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], argv[5], Long_val(argv[6]), argv[7]);
+}
+
+value caml_osmk_add_const_i64(value buf, intnat pos, intnat len, int64_t delta)
+{
+  if (len > 0 && delta != 0)
+    osmk_add_const_i64((int64_t *)Caml_ba_data_val(buf) + pos, (uintptr_t)len, delta);
+  return Val_unit;
+}
+
+value caml_osmk_add_const_i64_byte(value buf, value pos, value len, value delta)
+{
+  return caml_osmk_add_const_i64(buf, Long_val(pos), Long_val(len), Int64_val(delta));
+}
+
+intnat caml_osmk_key_index_dedup_i64(value keys, value rows, intnat len, intnat unique)
+{
+  if (len <= 1) return len;
+  return (intnat)osmk_key_index_dedup_i64(
+      (int64_t *)Caml_ba_data_val(keys), (int32_t *)Caml_ba_data_val(rows),
+      (uintptr_t)len, (uintptr_t)unique);
+}
+
+value caml_osmk_key_index_dedup_i64_byte(value keys, value rows, value len, value unique)
+{
+  return Val_long(caml_osmk_key_index_dedup_i64(keys, rows, Long_val(len), Long_val(unique)));
+}
+
+value caml_osmk_key_index_build_dir(value keys, intnat size, intnat mn, intnat shift,
+                                    value dir, intnat b0, intnat b1)
+{
+  if (b0 <= b1) {
+    const int64_t *kp = size > 0 ? (const int64_t *)Caml_ba_data_val(keys) : NULL;
+    osmk_key_index_build_dir(
+        kp, (uintptr_t)size, (int64_t)mn, (uint32_t)shift,
+        (int32_t *)Caml_ba_data_val(dir), (uintptr_t)b0, (uintptr_t)b1);
+  }
+  return Val_unit;
+}
+
+value caml_osmk_key_index_build_dir_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_key_index_build_dir(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], Long_val(argv[5]), Long_val(argv[6]));
+}
+
+intnat caml_osmk_split_chunk_order(value order, intnat base, intnat len, value starts,
+                                   intnat nchunks, intnat uniform_shift, intnat uniform,
+                                   value ids, value offs)
+{
+  if (len == 0) return 1;
+  int64_t *id_p = nchunks > 1 ? (int64_t *)Op_val(ids) : NULL;
+  return (intnat)osmk_split_chunk_order(
+      (const int64_t *)Op_val(order) + base, (uintptr_t)len,
+      (const int64_t *)Op_val(starts), (uintptr_t)nchunks,
+      (int64_t)uniform_shift, (int64_t)uniform,
+      id_p, (int64_t *)Op_val(offs));
+}
+
+value caml_osmk_split_chunk_order_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_split_chunk_order(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], Long_val(argv[4]),
+      Long_val(argv[5]), Long_val(argv[6]), argv[7], argv[8]));
+}
+
+value caml_osmk_merge_semi_anti(
+    value lx64, value lx32, intnat lx_is_i64, value sel, intnat has_sel, intnat nrows,
+    value rx64, value rx32, intnat rx_is_i64, intnat base, intnat lim, intnat semi,
+    value out_sel, value state)
+{
+  if (nrows == 0 || lim <= base) return Val_unit;
+  const uint8_t *lp = lx_is_i64 ? (const uint8_t *)Caml_ba_data_val(lx64)
+                                : (const uint8_t *)Caml_ba_data_val(lx32);
+  const int32_t *sp = has_sel ? (const int32_t *)Caml_ba_data_val(sel) : NULL;
+  const uint8_t *rp = rx_is_i64 ? (const uint8_t *)Caml_ba_data_val(rx64)
+                                : (const uint8_t *)Caml_ba_data_val(rx32);
+  osmk_merge_semi_anti(
+      lp, (uintptr_t)lx_is_i64, sp, (uintptr_t)nrows,
+      rp, (uintptr_t)rx_is_i64, (uintptr_t)base, (uintptr_t)lim,
+      (uintptr_t)semi, (int32_t *)Caml_ba_data_val(out_sel), (int64_t *)Op_val(state));
+  return Val_unit;
+}
+
+value caml_osmk_merge_semi_anti_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_merge_semi_anti(
+      argv[0], argv[1], Long_val(argv[2]), argv[3], Long_val(argv[4]), Long_val(argv[5]),
+      argv[6], argv[7], Long_val(argv[8]), Long_val(argv[9]), Long_val(argv[10]),
+      Long_val(argv[11]), argv[12], argv[13]);
+}
+
+intnat caml_osmk_merge_inner_left(
+    value lx64, value lx32, intnat lx_is_i64, value sel, intnat has_sel, intnat nrows,
+    value rx64, value rx32, intnat rx_is_i64, intnat base, intnat lim, intnat is_left,
+    value lrows, value rrows, value state)
+{
+  if (nrows == 0) return 0;
+  if (lim <= base) return 3;
+  mlsize_t cap_l = Wosize_val(lrows);
+  mlsize_t cap_r = Wosize_val(rrows);
+  mlsize_t cap = cap_l < cap_r ? cap_l : cap_r;
+  const uint8_t *lp = lx_is_i64 ? (const uint8_t *)Caml_ba_data_val(lx64)
+                                : (const uint8_t *)Caml_ba_data_val(lx32);
+  const int32_t *sp = has_sel ? (const int32_t *)Caml_ba_data_val(sel) : NULL;
+  const uint8_t *rp = rx_is_i64 ? (const uint8_t *)Caml_ba_data_val(rx64)
+                                : (const uint8_t *)Caml_ba_data_val(rx32);
+  return (intnat)osmk_merge_inner_left(
+      lp, (uintptr_t)lx_is_i64, sp, (uintptr_t)nrows,
+      rp, (uintptr_t)rx_is_i64, (uintptr_t)base, (uintptr_t)lim,
+      (uintptr_t)is_left, (int64_t *)Op_val(lrows), (int64_t *)Op_val(rrows),
+      (uintptr_t)cap, (int64_t *)Op_val(state));
+}
+
+value caml_osmk_merge_inner_left_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_merge_inner_left(
+      argv[0], argv[1], Long_val(argv[2]), argv[3], Long_val(argv[4]), Long_val(argv[5]),
+      argv[6], argv[7], Long_val(argv[8]), Long_val(argv[9]), Long_val(argv[10]),
+      Long_val(argv[11]), argv[12], argv[13], argv[14]));
 }
 
 /* SHA-256 (kernels-rs/src/sha256.rs) of [len] bytes of an OCaml string at [pos], into

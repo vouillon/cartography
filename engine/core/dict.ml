@@ -918,3 +918,31 @@ let set_persistent d =
       promote_to_offheap d)
 
 let persistent d = d.persistent
+
+let check_sorted_i64 x0 codes d ~pos ~len ~strict =
+  let r =
+    if d.base = 0 && not d.offheap_tail then
+      Engine_kernels.Active.check_sorted_i64_small_dict x0 codes ~small_tail:d.small_tail
+        ~tail_size:d.tail_size ~pos ~len ~strict
+    else
+      let tb = d.tail_buf in
+      Engine_kernels.Active.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict
+        ~base_data:d.data ~base_ends:d.ends ~base_n:d.base ~tail_data:tb.tdata
+        ~tail_ends:tb.tends ~tail_n:d.tail_size
+  in
+  if r = -(len + 1) then invalid_arg "Dict.compare";
+  r
+
+let check_sorted_i32 x0 codes d ~pos ~len ~strict =
+  let r =
+    if d.base = 0 && not d.offheap_tail then
+      Engine_kernels.Active.check_sorted_i32_small_dict x0 codes ~small_tail:d.small_tail
+        ~tail_size:d.tail_size ~pos ~len ~strict
+    else
+      let tb = d.tail_buf in
+      Engine_kernels.Active.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict
+        ~base_data:d.data ~base_ends:d.ends ~base_n:d.base ~tail_data:tb.tdata
+        ~tail_ends:tb.tends ~tail_n:d.tail_size
+  in
+  if r = -(len + 1) then invalid_arg "Dict.compare";
+  r

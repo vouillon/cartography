@@ -2082,3 +2082,580 @@ let hilbert_of_lon_lat_i64_batch ~(lons : Engine_buffer.int64s) ~(lats : Engine_
       end
   in
   go 0
+
+let check_sorted_i64_small_dict (x0 : Engine_buffer.int64s) (codes : Engine_buffer.int32s)
+    ~(small_tail : string array) ~tail_size ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  if tail_size < 0 || tail_size > Array.length small_tail then
+    invalid_arg "check_sorted_i64_small_dict: tail_size";
+  if len <= 1 then 0
+  else
+    let rec go i p0 p1 =
+      if i >= len then 0
+      else
+        let c0 = A.unsafe_get x0 (pos + i) and c1 = Int32.to_int (A.unsafe_get codes (pos + i)) in
+        let d0 = Int64.compare c0 p0 in
+        if d0 < 0 then i
+        else if d0 = 0 then
+          if c1 = p1 then if strict then -i else go (i + 1) c0 c1
+          else if p1 < 0 || p1 >= tail_size || c1 < 0 || c1 >= tail_size then -(len + 1)
+          else
+            let cmp = String.compare (Array.unsafe_get small_tail p1) (Array.unsafe_get small_tail c1) in
+            if cmp > 0 then i else if strict && cmp = 0 then -i else go (i + 1) c0 c1
+        else go (i + 1) c0 c1
+    in
+    go 1 (A.unsafe_get x0 pos) (Int32.to_int (A.unsafe_get codes pos))
+
+let check_sorted_i32_small_dict (x0 : Engine_buffer.int32s) (codes : Engine_buffer.int32s)
+    ~(small_tail : string array) ~tail_size ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  if tail_size < 0 || tail_size > Array.length small_tail then
+    invalid_arg "check_sorted_i32_small_dict: tail_size";
+  if len <= 1 then 0
+  else
+    let rec go i p0 p1 =
+      if i >= len then 0
+      else
+        let c0 = Int32.to_int (A.unsafe_get x0 (pos + i))
+        and c1 = Int32.to_int (A.unsafe_get codes (pos + i)) in
+        if c0 < p0 then i
+        else if c0 = p0 then
+          if c1 = p1 then if strict then -i else go (i + 1) c0 c1
+          else if p1 < 0 || p1 >= tail_size || c1 < 0 || c1 >= tail_size then -(len + 1)
+          else
+            let cmp = String.compare (Array.unsafe_get small_tail p1) (Array.unsafe_get small_tail c1) in
+            if cmp > 0 then i else if strict && cmp = 0 then -i else go (i + 1) c0 c1
+        else go (i + 1) c0 c1
+    in
+    go 1 (Int32.to_int (A.unsafe_get x0 pos)) (Int32.to_int (A.unsafe_get codes pos))
+
+let[@inline always] offheap_cmp
+    (base_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    (base_ends : Engine_buffer.int64s) base_n
+    (tail_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    (tail_ends : Engine_buffer.int64s) c1 c2 =
+  let slice c =
+    if c < base_n then
+      let s = if c = 0 then 0 else Int64.to_int (A.unsafe_get base_ends (c - 1)) in
+      (base_data, s, Int64.to_int (A.unsafe_get base_ends c) - s)
+    else
+      let j = c - base_n in
+      let s = if j = 0 then 0 else Int64.to_int (A.unsafe_get tail_ends (j - 1)) in
+      (tail_data, s, Int64.to_int (A.unsafe_get tail_ends j) - s)
+  in
+  let b1, o1, n1 = slice c1 and b2, o2, n2 = slice c2 in
+  compare_chars b1 o1 n1 b2 o2 n2
+
+let check_sorted_i64_offheap_dict (x0 : Engine_buffer.int64s) (codes : Engine_buffer.int32s) ~pos
+    ~len ~strict ~(base_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    ~(base_ends : Engine_buffer.int64s) ~base_n
+    ~(tail_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    ~(tail_ends : Engine_buffer.int64s) ~tail_n =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  Engine_buffer.check_range base_ends ~pos:0 ~len:base_n;
+  Engine_buffer.check_range tail_ends ~pos:0 ~len:tail_n;
+  let total = base_n + tail_n in
+  if len <= 1 then 0
+  else
+    let rec go i p0 p1 =
+      if i >= len then 0
+      else
+        let c0 = A.unsafe_get x0 (pos + i) and c1 = Int32.to_int (A.unsafe_get codes (pos + i)) in
+        let d0 = Int64.compare c0 p0 in
+        if d0 < 0 then i
+        else if d0 = 0 then
+          if c1 = p1 then if strict then -i else go (i + 1) c0 c1
+          else if p1 < 0 || p1 >= total || c1 < 0 || c1 >= total then -(len + 1)
+          else
+            let cmp = offheap_cmp base_data base_ends base_n tail_data tail_ends p1 c1 in
+            if cmp > 0 then i else if strict && cmp = 0 then -i else go (i + 1) c0 c1
+        else go (i + 1) c0 c1
+    in
+    go 1 (A.unsafe_get x0 pos) (Int32.to_int (A.unsafe_get codes pos))
+
+let check_sorted_i32_offheap_dict (x0 : Engine_buffer.int32s) (codes : Engine_buffer.int32s) ~pos
+    ~len ~strict ~(base_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    ~(base_ends : Engine_buffer.int64s) ~base_n
+    ~(tail_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) A.t)
+    ~(tail_ends : Engine_buffer.int64s) ~tail_n =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  Engine_buffer.check_range base_ends ~pos:0 ~len:base_n;
+  Engine_buffer.check_range tail_ends ~pos:0 ~len:tail_n;
+  let total = base_n + tail_n in
+  if len <= 1 then 0
+  else
+    let rec go i p0 p1 =
+      if i >= len then 0
+      else
+        let c0 = Int32.to_int (A.unsafe_get x0 (pos + i))
+        and c1 = Int32.to_int (A.unsafe_get codes (pos + i)) in
+        if c0 < p0 then i
+        else if c0 = p0 then
+          if c1 = p1 then if strict then -i else go (i + 1) c0 c1
+          else if p1 < 0 || p1 >= total || c1 < 0 || c1 >= total then -(len + 1)
+          else
+            let cmp = offheap_cmp base_data base_ends base_n tail_data tail_ends p1 c1 in
+            if cmp > 0 then i else if strict && cmp = 0 then -i else go (i + 1) c0 c1
+        else go (i + 1) c0 c1
+    in
+    go 1 (Int32.to_int (A.unsafe_get x0 pos)) (Int32.to_int (A.unsafe_get codes pos))
+
+let check_bounds_i32 (src : Engine_buffer.int32s) ~pos ~len ~limit =
+  Engine_buffer.check_range src ~pos ~len;
+  let rec go i =
+    if i >= len then -1
+    else
+      let v = Int32.to_int (A.unsafe_get src (pos + i)) in
+      if v < 0 || v >= limit then i else go (i + 1)
+  in
+  go 0
+
+let remap_codes_i32 (src : Engine_buffer.int32s) ~pos ~len ~(codes : int array)
+    ~(dst : Engine_buffer.int32s) ~dpos =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  let n = Array.length codes in
+  let rec go i =
+    if i >= len then -1
+    else
+      let k = Int32.to_int (A.unsafe_get src (pos + i)) in
+      if k < 0 || k >= n then i
+      else begin
+        A.unsafe_set dst (dpos + i) (Int32.of_int (Array.unsafe_get codes k));
+        go (i + 1)
+      end
+  in
+  go 0
+
+let key_index_fill_i64 ~(src : Engine_buffer.int64s) ~(valid : Engine_buffer.uint8s option) ~n
+    ~base_row ~(dst_keys : Engine_buffer.int64s) ~(dst_rows : Engine_buffer.int32s) ~dpos
+    ~(out_stats : int array) =
+  Engine_buffer.check_range src ~pos:0 ~len:n;
+  (match valid with None -> () | Some v -> Engine_buffer.check_range v ~pos:0 ~len:n);
+  if Array.length out_stats < 6 then invalid_arg "key_index_fill_i64: out_stats";
+  let mn = ref max_int and mx = ref min_int and sorted = ref true in
+  let prev = ref min_int and first = ref 0 and cnt = ref 0 in
+  (match valid with
+  | None ->
+      if n > 0 then begin
+        let v0 = Int64.to_int (A.unsafe_get src 0) in
+        first := v0;
+        mn := v0;
+        mx := v0;
+        prev := v0;
+        A.unsafe_set dst_keys dpos (Int64.of_int v0);
+        A.unsafe_set dst_rows dpos (Int32.of_int base_row);
+        for i = 1 to n - 1 do
+          let v = Int64.to_int (A.unsafe_get src i) in
+          if v < !prev then sorted := false;
+          if v < !mn then mn := v;
+          if v > !mx then mx := v;
+          prev := v;
+          A.unsafe_set dst_keys (dpos + i) (Int64.of_int v);
+          A.unsafe_set dst_rows (dpos + i) (Int32.of_int (base_row + i))
+        done;
+        cnt := n
+      end
+  | Some vb ->
+      let have = ref false in
+      for i = 0 to n - 1 do
+        if A.unsafe_get vb i <> 0 then begin
+          let v = Int64.to_int (A.unsafe_get src i) in
+          if not !have then begin
+            first := v;
+            mn := v;
+            mx := v;
+            have := true
+          end
+          else begin
+            if v < !prev then sorted := false;
+            if v < !mn then mn := v;
+            if v > !mx then mx := v
+          end;
+          prev := v;
+          A.unsafe_set dst_keys (dpos + !cnt) (Int64.of_int v);
+          A.unsafe_set dst_rows (dpos + !cnt) (Int32.of_int (base_row + i));
+          incr cnt
+        end
+      done);
+  Array.unsafe_set out_stats 0 !mn;
+  Array.unsafe_set out_stats 1 !mx;
+  Array.unsafe_set out_stats 2 !first;
+  Array.unsafe_set out_stats 3 !prev;
+  Array.unsafe_set out_stats 4 (if !sorted then 1 else 0);
+  Array.unsafe_set out_stats 5 !cnt
+
+let key_index_fill_i32 ~(src : Engine_buffer.int32s) ~(valid : Engine_buffer.uint8s option) ~n
+    ~base_row ~(dst_keys : Engine_buffer.int64s) ~(dst_rows : Engine_buffer.int32s) ~dpos
+    ~(out_stats : int array) =
+  Engine_buffer.check_range src ~pos:0 ~len:n;
+  (match valid with None -> () | Some v -> Engine_buffer.check_range v ~pos:0 ~len:n);
+  if Array.length out_stats < 6 then invalid_arg "key_index_fill_i32: out_stats";
+  let mn = ref max_int and mx = ref min_int and sorted = ref true in
+  let prev = ref min_int and first = ref 0 and cnt = ref 0 in
+  (match valid with
+  | None ->
+      if n > 0 then begin
+        let v0 = Int32.to_int (A.unsafe_get src 0) in
+        first := v0;
+        mn := v0;
+        mx := v0;
+        prev := v0;
+        A.unsafe_set dst_keys dpos (Int64.of_int v0);
+        A.unsafe_set dst_rows dpos (Int32.of_int base_row);
+        for i = 1 to n - 1 do
+          let v = Int32.to_int (A.unsafe_get src i) in
+          if v < !prev then sorted := false;
+          if v < !mn then mn := v;
+          if v > !mx then mx := v;
+          prev := v;
+          A.unsafe_set dst_keys (dpos + i) (Int64.of_int v);
+          A.unsafe_set dst_rows (dpos + i) (Int32.of_int (base_row + i))
+        done;
+        cnt := n
+      end
+  | Some vb ->
+      let have = ref false in
+      for i = 0 to n - 1 do
+        if A.unsafe_get vb i <> 0 then begin
+          let v = Int32.to_int (A.unsafe_get src i) in
+          if not !have then begin
+            first := v;
+            mn := v;
+            mx := v;
+            have := true
+          end
+          else begin
+            if v < !prev then sorted := false;
+            if v < !mn then mn := v;
+            if v > !mx then mx := v
+          end;
+          prev := v;
+          A.unsafe_set dst_keys (dpos + !cnt) (Int64.of_int v);
+          A.unsafe_set dst_rows (dpos + !cnt) (Int32.of_int (base_row + i));
+          incr cnt
+        end
+      done);
+  Array.unsafe_set out_stats 0 !mn;
+  Array.unsafe_set out_stats 1 !mx;
+  Array.unsafe_set out_stats 2 !first;
+  Array.unsafe_set out_stats 3 !prev;
+  Array.unsafe_set out_stats 4 (if !sorted then 1 else 0);
+  Array.unsafe_set out_stats 5 !cnt
+
+let add_const_i64 (buf : Engine_buffer.int64s) ~pos ~len ~delta =
+  Engine_buffer.check_range buf ~pos ~len;
+  if Int64.compare delta 0L <> 0 then
+    for i = 0 to len - 1 do
+      A.unsafe_set buf (pos + i) (Int64.add (A.unsafe_get buf (pos + i)) delta)
+    done
+
+let key_index_dedup_i64 ~(keys : Engine_buffer.int64s) ~(rows : Engine_buffer.int32s) ~len ~unique =
+  Engine_buffer.check_range keys ~pos:0 ~len;
+  Engine_buffer.check_range rows ~pos:0 ~len;
+  if len <= 1 then len
+  else
+    let rec go p w =
+      if p >= len then w
+      else if Int64.equal (A.unsafe_get keys p) (A.unsafe_get keys (w - 1)) then
+        if unique then -1 else go (p + 1) w
+      else begin
+        if w <> p then begin
+          A.unsafe_set keys w (A.unsafe_get keys p);
+          A.unsafe_set rows w (A.unsafe_get rows p)
+        end;
+        go (p + 1) (w + 1)
+      end
+    in
+    go 1 1
+
+let key_index_build_dir ~(keys : Engine_buffer.int64s) ~size ~min:mn ~shift
+    ~(dir : Engine_buffer.int32s) ~b0 ~b1 =
+  Engine_buffer.check_range keys ~pos:0 ~len:size;
+  if b0 <= b1 then begin
+    Engine_buffer.check_range dir ~pos:b0 ~len:(b1 - b0 + 1);
+    let p =
+      if b0 = 0 then ref 0
+      else
+        let lo = ref 0 and hi = ref size in
+        while !lo < !hi do
+          let mid = (!lo + !hi) lsr 1 in
+          if (Int64.to_int (A.unsafe_get keys mid) - mn) lsr shift < b0 then lo := mid + 1
+          else hi := mid
+        done;
+        ref !lo
+    in
+    for b = b0 to b1 do
+      while !p < size && (Int64.to_int (A.unsafe_get keys !p) - mn) lsr shift < b do
+        incr p
+      done;
+      A.unsafe_set dir b (Int32.of_int !p)
+    done
+  end
+
+let split_chunk_order ~(order : int array) ~base ~len ~(starts : int array) ~nchunks ~uniform_shift
+    ~uniform ~(ids : int array) ~(offs : int array) =
+  if base < 0 || len < 0 || base + len > Array.length order then
+    invalid_arg "split_chunk_order: order range";
+  if nchunks < 1 || Array.length starts < nchunks + 1 then
+    invalid_arg "split_chunk_order: starts";
+  if nchunks > 1 && Array.length ids < len then invalid_arg "split_chunk_order: ids";
+  if Array.length offs < len then invalid_arg "split_chunk_order: offs";
+  let total = Array.unsafe_get starts nchunks in
+  let ok = ref true in
+  if nchunks = 1 then begin
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Array.unsafe_get order (base + !k) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        Array.unsafe_set offs !k r;
+        incr k
+      end
+    done
+  end
+  else if uniform_shift >= 0 then begin
+    let mask = uniform - 1 in
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Array.unsafe_get order (base + !k) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        Array.unsafe_set ids !k (r lsr uniform_shift);
+        Array.unsafe_set offs !k (r land mask);
+        incr k
+      end
+    done
+  end
+  else if uniform > 0 then begin
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Array.unsafe_get order (base + !k) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        let c = r / uniform in
+        Array.unsafe_set ids !k c;
+        Array.unsafe_set offs !k (r - (c * uniform));
+        incr k
+      end
+    done
+  end
+  else begin
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Array.unsafe_get order (base + !k) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        let lo = ref 0 and hi = ref (nchunks - 1) in
+        while !lo < !hi do
+          let mid = (!lo + !hi + 1) lsr 1 in
+          if Array.unsafe_get starts mid <= r then lo := mid else hi := mid - 1
+        done;
+        let c = !lo in
+        Array.unsafe_set ids !k c;
+        Array.unsafe_set offs !k (r - Array.unsafe_get starts c);
+        incr k
+      end
+    done
+  end;
+  !ok
+
+let merge_semi_anti ~(lx64 : Engine_buffer.int64s) ~(lx32 : Engine_buffer.int32s) ~lx_is_i64
+    ~(sel : Engine_buffer.int32s) ~has_sel ~nrows ~(rx64 : Engine_buffer.int64s)
+    ~(rx32 : Engine_buffer.int32s) ~rx_is_i64 ~base ~lim ~semi ~(out_sel : Engine_buffer.int32s)
+    ~(state : int array) =
+  let[@inline always] row_of idx = if has_sel then Int32.to_int (A.unsafe_get sel idx) else idx in
+  let[@inline always] lv_of row =
+    if lx_is_i64 then Int64.to_int (A.unsafe_get lx64 row) else Int32.to_int (A.unsafe_get lx32 row)
+  in
+  let[@inline always] rv_of idx =
+    if rx_is_i64 then Int64.to_int (A.unsafe_get rx64 idx) else Int32.to_int (A.unsafe_get rx32 idx)
+  in
+  let i = ref state.(0) and cur_lo = ref state.(1) in
+  let hp = ref (state.(2) <> 0) and pv = ref state.(3) and pm = ref (state.(4) <> 0) in
+  let out_n = ref state.(5) in
+  let cont = ref true in
+  while !cont && !i < nrows do
+    let row = row_of !i in
+    let lv = lv_of row in
+    if !hp && !pv = lv then begin
+      if Bool.equal !pm semi then begin
+        A.unsafe_set out_sel !out_n (Int32.of_int row);
+        incr out_n
+      end;
+      incr i
+    end
+    else begin
+      let p = ref !cur_lo in
+      if !p < lim && rv_of (!p - base) < lv then begin
+        let step = ref 1 in
+        while !p < lim && rv_of (!p - base) < lv do
+          let nxt = !p + !step in
+          if nxt < lim && rv_of (nxt - base) < lv then begin
+            p := nxt;
+            step := !step lsl 1
+          end
+          else begin
+            let a = ref (!p + 1) and b = ref (min lim nxt) in
+            while !a < !b do
+              let mid = (!a + !b) lsr 1 in
+              if rv_of (mid - base) < lv then a := mid + 1 else b := mid
+            done;
+            p := !a
+          end
+        done
+      end;
+      cur_lo := !p;
+      if !p < lim then begin
+        let matched = rv_of (!p - base) = lv in
+        hp := true;
+        pv := lv;
+        pm := matched;
+        if Bool.equal matched semi then begin
+          A.unsafe_set out_sel !out_n (Int32.of_int row);
+          incr out_n
+        end;
+        incr i
+      end
+      else cont := false
+    end
+  done;
+  state.(0) <- !i;
+  state.(1) <- !cur_lo;
+  state.(2) <- (if !hp then 1 else 0);
+  state.(3) <- !pv;
+  state.(4) <- (if !pm then 1 else 0);
+  state.(5) <- !out_n
+
+let merge_inner_left ~(lx64 : Engine_buffer.int64s) ~(lx32 : Engine_buffer.int32s) ~lx_is_i64
+    ~(sel : Engine_buffer.int32s) ~has_sel ~nrows ~(rx64 : Engine_buffer.int64s)
+    ~(rx32 : Engine_buffer.int32s) ~rx_is_i64 ~base ~lim ~is_left ~(lrows : int array)
+    ~(rrows : int array) ~(state : int array) =
+  let cap = min (Array.length lrows) (Array.length rrows) in
+  let[@inline always] row_of idx = if has_sel then Int32.to_int (A.unsafe_get sel idx) else idx in
+  let[@inline always] lv_of row =
+    if lx_is_i64 then Int64.to_int (A.unsafe_get lx64 row) else Int32.to_int (A.unsafe_get lx32 row)
+  in
+  let[@inline always] rv_of idx =
+    if rx_is_i64 then Int64.to_int (A.unsafe_get rx64 idx) else Int32.to_int (A.unsafe_get rx32 idx)
+  in
+  let i = ref state.(0) and cur_lo = ref state.(1) in
+  let cur_rs = ref state.(2) and cur_re = ref state.(3) in
+  let hp = ref (state.(4) <> 0) and pv = ref state.(5) and out_n = ref state.(6) in
+  let need = ref 0 and reason = ref 0 in
+  while !reason = 0 && !i < nrows do
+    let row = row_of !i in
+    let lv = lv_of row in
+    if !hp && !pv = lv then begin
+      let rs = !cur_rs and re = !cur_re in
+      if re > rs then begin
+        let cnt = re - rs in
+        if !out_n + cnt > cap then begin
+          need := cnt;
+          reason := 1
+        end
+        else begin
+          for j = rs to re - 1 do
+            Array.unsafe_set lrows !out_n row;
+            Array.unsafe_set rrows !out_n j;
+            incr out_n
+          done;
+          incr i
+        end
+      end
+      else if is_left then begin
+        if !out_n + 1 > cap then begin
+          need := 1;
+          reason := 1
+        end
+        else begin
+          Array.unsafe_set lrows !out_n row;
+          Array.unsafe_set rrows !out_n (-1);
+          incr out_n;
+          incr i
+        end
+      end
+      else incr i
+    end
+    else begin
+      let p = ref !cur_lo in
+      if !p < lim && rv_of (!p - base) < lv then begin
+        let step = ref 1 in
+        while !p < lim && rv_of (!p - base) < lv do
+          let nxt = !p + !step in
+          if nxt < lim && rv_of (nxt - base) < lv then begin
+            p := nxt;
+            step := !step lsl 1
+          end
+          else begin
+            let a = ref (!p + 1) and b = ref (min lim nxt) in
+            while !a < !b do
+              let mid = (!a + !b) lsr 1 in
+              if rv_of (mid - base) < lv then a := mid + 1 else b := mid
+            done;
+            p := !a
+          end
+        done
+      end;
+      cur_lo := !p;
+      if !p >= lim then reason := 3
+      else if rv_of (!p - base) = lv then begin
+        let q = ref (!p + 1) in
+        while !q < lim && rv_of (!q - base) = lv do
+          incr q
+        done;
+        if !q < lim then begin
+          let cnt = !q - !p in
+          cur_rs := !p;
+          cur_re := !q;
+          hp := true;
+          pv := lv;
+          if !out_n + cnt > cap then begin
+            need := cnt;
+            reason := 1
+          end
+          else begin
+            for j = !p to !q - 1 do
+              Array.unsafe_set lrows !out_n row;
+              Array.unsafe_set rrows !out_n j;
+              incr out_n
+            done;
+            incr i
+          end
+        end
+        else reason := 2
+      end
+      else begin
+        cur_rs := !p;
+        cur_re := !p;
+        hp := true;
+        pv := lv;
+        if is_left then begin
+          if !out_n + 1 > cap then begin
+            need := 1;
+            reason := 1
+          end
+          else begin
+            Array.unsafe_set lrows !out_n row;
+            Array.unsafe_set rrows !out_n (-1);
+            incr out_n;
+            incr i
+          end
+        end
+        else incr i
+      end
+    end
+  done;
+  state.(0) <- !i;
+  state.(1) <- !cur_lo;
+  state.(2) <- !cur_rs;
+  state.(3) <- !cur_re;
+  state.(4) <- (if !hp then 1 else 0);
+  state.(5) <- !pv;
+  state.(6) <- !out_n;
+  state.(7) <- !need;
+  !reason

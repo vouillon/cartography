@@ -53,56 +53,21 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
   let c_sorted = Array.make nchunks true in
   let fill_chunk c =
     let col = chunks.(c) in
-    let x = Column.to_int64s col in
     let n = Column.length col in
-    let base = row_starts.(c) in
-    let dst = ref out_starts.(c) in
-    let mn = ref max_int and mx = ref min_int and sorted = ref true in
-    let prev = ref min_int and first = ref 0 and have = ref false in
-    (match Column.validity col with
-    | None ->
-        if n > 0 then begin
-          let v0 = Int64.to_int (A.unsafe_get x 0) in
-          first := v0;
-          mn := v0;
-          mx := v0;
-          prev := v0;
-          have := true;
-          A.unsafe_set keys !dst (Int64.of_int v0);
-          A.unsafe_set rows !dst (Int32.of_int base);
-          let d0 = !dst in
-          for i = 1 to n - 1 do
-            let v = Int64.to_int (A.unsafe_get x i) in
-            if v < !prev then sorted := false;
-            if v < !mn then mn := v;
-            if v > !mx then mx := v;
-            prev := v;
-            A.unsafe_set keys (d0 + i) (Int64.of_int v);
-            A.unsafe_set rows (d0 + i) (Int32.of_int (base + i))
-          done
-        end
-    | Some v_buf ->
-        for i = 0 to n - 1 do
-          if A.unsafe_get v_buf i <> 0 then begin
-            let v = Int64.to_int (A.unsafe_get x i) in
-            if not !have then begin
-              first := v;
-              have := true
-            end
-            else if v < !prev then sorted := false;
-            if v < !mn then mn := v;
-            if v > !mx then mx := v;
-            prev := v;
-            A.unsafe_set keys !dst (Int64.of_int v);
-            A.unsafe_set rows !dst (Int32.of_int (base + i));
-            incr dst
-          end
-        done);
-    c_min.(c) <- !mn;
-    c_max.(c) <- !mx;
-    c_first.(c) <- !first;
-    c_last.(c) <- !prev;
-    c_sorted.(c) <- !sorted
+    let base_row = row_starts.(c) and dpos = out_starts.(c) in
+    let stats = Array.make 6 0 in
+    (match Column.data col with
+    | Column.Ints x ->
+        Engine_kernels.Active.key_index_fill_i64 ~src:x ~valid:(Column.validity col) ~n ~base_row
+          ~dst_keys:keys ~dst_rows:rows ~dpos ~out_stats:stats
+    | Column.Ints32 x ->
+        Engine_kernels.Active.key_index_fill_i32 ~src:x ~valid:(Column.validity col) ~n ~base_row
+          ~dst_keys:keys ~dst_rows:rows ~dpos ~out_stats:stats);
+    c_min.(c) <- stats.(0);
+    c_max.(c) <- stats.(1);
+    c_first.(c) <- stats.(2);
+    c_last.(c) <- stats.(3);
+    c_sorted.(c) <- stats.(4) <> 0
   in
   if parallel && nchunks >= 2 && size >= 65_536 then Engine_pool.Pool.iter ~n:nchunks fill_chunk
   else
@@ -125,32 +90,17 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
     (* Radix sort of (key - min) with the rows. *)
     let base = !mn in
     let base64 = Int64.of_int base in
-    for p = 0 to size - 1 do
-      A.unsafe_set keys p (Int64.sub (A.unsafe_get keys p) base64)
-    done;
+    Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size ~delta:(Int64.neg base64);
     let bits = Permutation.bit_width (Int64.sub (Int64.of_int !mx) base64) in
     Engine_kernels.Active.radix_sort keys rows (B.create B.int64 size) (B.create B.int32 size)
       ~len:size ~bits;
-    for p = 0 to size - 1 do
-      A.unsafe_set keys p (Int64.add (A.unsafe_get keys p) base64)
-    done
+    Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size ~delta:base64
   end;
   (* Duplicates: an error, or the first row of each key is kept (the sort is stable). *)
   let size =
-    let w = ref (min size 1) in
-    for p = 1 to size - 1 do
-      if Int64.equal (A.unsafe_get keys p) (A.unsafe_get keys (!w - 1)) then begin
-        if unique then invalid_arg "Key_index.build: duplicate key"
-      end
-      else begin
-        if !w <> p then begin
-          A.unsafe_set keys !w (A.unsafe_get keys p);
-          A.unsafe_set rows !w (A.unsafe_get rows p)
-        end;
-        incr w
-      end
-    done;
-    !w
+    let w = Engine_kernels.Active.key_index_dedup_i64 ~keys ~rows ~len:size ~unique in
+    if w < 0 then invalid_arg "Key_index.build: duplicate key";
+    w
   in
   (* About one bucket per key: a direct array when keys are dense. *)
   let mn = !mn and mx = !mx in
@@ -165,32 +115,10 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
     Engine_pool.Pool.iter ~n:parts (fun t ->
         let b0 = t * per in
         let b1 = min buckets (b0 + per - 1) in
-        if b0 <= b1 then begin
-          (* Binary search for the first key with bucket >= b0. *)
-          let lo = ref 0 and hi = ref size in
-          while !lo < !hi do
-            let mid = (!lo + !hi) lsr 1 in
-            if (Int64.to_int (A.unsafe_get keys mid) - mn) lsr shift < b0 then lo := mid + 1
-            else hi := mid
-          done;
-          let p = ref !lo in
-          for b = b0 to b1 do
-            while !p < size && (Int64.to_int (A.unsafe_get keys !p) - mn) lsr shift < b do
-              incr p
-            done;
-            A.unsafe_set dir b (Int32.of_int !p)
-          done
-        end)
+        if b0 <= b1 then
+          Engine_kernels.Active.key_index_build_dir ~keys ~size ~min:mn ~shift ~dir ~b0 ~b1)
   end
-  else begin
-    let p = ref 0 in
-    for b = 0 to buckets do
-      while !p < size && (Int64.to_int (A.unsafe_get keys !p) - mn) lsr shift < b do
-        incr p
-      done;
-      A.unsafe_set dir b (Int32.of_int !p)
-    done
-  end;
+  else Engine_kernels.Active.key_index_build_dir ~keys ~size ~min:mn ~shift ~dir ~b0:0 ~b1:buckets;
   { keys; rows; min = mn; max = mx; shift; dir; size }
 
 let find t key =

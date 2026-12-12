@@ -255,21 +255,23 @@ module Column = struct
   let strings ?validity { dict; codes; identity } indices =
     let n = Array.length codes in
     let len = B.length indices in
-    for i = 0 to len - 1 do
-      let k = Int32.to_int (Bigarray.Array1.unsafe_get indices i) in
-      if k < 0 || k >= n then
-        invalid_arg
-          (Printf.sprintf "Column.strings: index %d at row %d, table of %d strings" k i n)
-    done;
     let indices =
-      if identity then indices
+      if identity then begin
+        let bad = Engine_kernels.Active.check_bounds_i32 indices ~pos:0 ~len ~limit:n in
+        if bad >= 0 then
+          let k = Int32.to_int (Bigarray.Array1.unsafe_get indices bad) in
+          invalid_arg
+            (Printf.sprintf "Column.strings: index %d at row %d, table of %d strings" k bad n)
+        else indices
+      end
       else begin
         let out = B.create B.int32 len in
-        for i = 0 to len - 1 do
-          Bigarray.Array1.unsafe_set out i
-            (Int32.of_int (Array.unsafe_get codes (Int32.to_int (Bigarray.Array1.unsafe_get indices i))))
-        done;
-        out
+        let bad = Engine_kernels.Active.remap_codes_i32 indices ~pos:0 ~len ~codes ~dst:out ~dpos:0 in
+        if bad >= 0 then
+          let k = Int32.to_int (Bigarray.Array1.unsafe_get indices bad) in
+          invalid_arg
+            (Printf.sprintf "Column.strings: index %d at row %d, table of %d strings" k bad n)
+        else out
       end
     in
     C.of_codes_unchecked ?validity dict indices

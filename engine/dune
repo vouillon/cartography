@@ -5,6 +5,7 @@
  (libraries
   prelude
   engine_buffer
+  engine_kernels
   engine_core
   engine_plan
   engine_exec

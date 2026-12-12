@@ -150,6 +150,12 @@ let non_null_ints (cols : Column.any array) k =
   | Column.Ints32 x, None -> Some (I32 x)
   | _ -> None
 
+let non_null_strings (cols : Column.any array) k =
+  let (Column.Any c) = cols.(k) in
+  match (Column.data c, Column.validity c) with
+  | Column.Strings { codes; dict }, None -> Some (codes, dict)
+  | _ -> None
+
 let add t (cols : Column.any array) =
   let n =
     if Array.length cols = 0 then 0
@@ -220,6 +226,22 @@ let add t (cols : Column.any array) =
                 (Engine_kernels.Active.check_sorted_int32_int32 x0 x1 ~pos:0 ~len:n
                    ~strict:is_unique);
               true
+          | Some (I64 x0), None -> (
+              match non_null_strings cols k1 with
+              | Some (codes, dict) ->
+                  let is_unique = not (List.is_empty t.keys) in
+                  check_boundary is_unique;
+                  handle_res (Dict.check_sorted_i64 x0 codes dict ~pos:0 ~len:n ~strict:is_unique);
+                  true
+              | None -> false)
+          | Some (I32 x0), None -> (
+              match non_null_strings cols k1 with
+              | Some (codes, dict) ->
+                  let is_unique = not (List.is_empty t.keys) in
+                  check_boundary is_unique;
+                  handle_res (Dict.check_sorted_i32 x0 codes dict ~pos:0 ~len:n ~strict:is_unique);
+                  true
+              | None -> false)
           | _ -> false)
       | [], [] -> true
       | _ -> false

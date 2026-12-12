@@ -752,4 +752,147 @@ module type S = sig
     dst:Engine_buffer.int64s ->
     len:int ->
     bool
+
+  val check_sorted_i64_small_dict :
+    Engine_buffer.int64s ->
+    Engine_buffer.int32s ->
+    small_tail:string array ->
+    tail_size:int ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    int
+
+  val check_sorted_i32_small_dict :
+    Engine_buffer.int32s ->
+    Engine_buffer.int32s ->
+    small_tail:string array ->
+    tail_size:int ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    int
+
+  val check_sorted_i64_offheap_dict :
+    Engine_buffer.int64s ->
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_ends:Engine_buffer.int64s ->
+    base_n:int ->
+    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_ends:Engine_buffer.int64s ->
+    tail_n:int ->
+    int
+
+  val check_sorted_i32_offheap_dict :
+    Engine_buffer.int32s ->
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_ends:Engine_buffer.int64s ->
+    base_n:int ->
+    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_ends:Engine_buffer.int64s ->
+    tail_n:int ->
+    int
+
+  val check_bounds_i32 : Engine_buffer.int32s -> pos:int -> len:int -> limit:int -> int
+
+  val remap_codes_i32 :
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    codes:int array ->
+    dst:Engine_buffer.int32s ->
+    dpos:int ->
+    int
+
+  val key_index_fill_i64 :
+    src:Engine_buffer.int64s ->
+    valid:Engine_buffer.uint8s option ->
+    n:int ->
+    base_row:int ->
+    dst_keys:Engine_buffer.int64s ->
+    dst_rows:Engine_buffer.int32s ->
+    dpos:int ->
+    out_stats:int array ->
+    unit
+
+  val key_index_fill_i32 :
+    src:Engine_buffer.int32s ->
+    valid:Engine_buffer.uint8s option ->
+    n:int ->
+    base_row:int ->
+    dst_keys:Engine_buffer.int64s ->
+    dst_rows:Engine_buffer.int32s ->
+    dpos:int ->
+    out_stats:int array ->
+    unit
+
+  val add_const_i64 : Engine_buffer.int64s -> pos:int -> len:int -> delta:int64 -> unit
+
+  val key_index_dedup_i64 :
+    keys:Engine_buffer.int64s -> rows:Engine_buffer.int32s -> len:int -> unique:bool -> int
+
+  val key_index_build_dir :
+    keys:Engine_buffer.int64s ->
+    size:int ->
+    min:int ->
+    shift:int ->
+    dir:Engine_buffer.int32s ->
+    b0:int ->
+    b1:int ->
+    unit
+
+  val split_chunk_order :
+    order:int array ->
+    base:int ->
+    len:int ->
+    starts:int array ->
+    nchunks:int ->
+    uniform_shift:int ->
+    uniform:int ->
+    ids:int array ->
+    offs:int array ->
+    bool
+
+  val merge_semi_anti :
+    lx64:Engine_buffer.int64s ->
+    lx32:Engine_buffer.int32s ->
+    lx_is_i64:bool ->
+    sel:Engine_buffer.int32s ->
+    has_sel:bool ->
+    nrows:int ->
+    rx64:Engine_buffer.int64s ->
+    rx32:Engine_buffer.int32s ->
+    rx_is_i64:bool ->
+    base:int ->
+    lim:int ->
+    semi:bool ->
+    out_sel:Engine_buffer.int32s ->
+    state:int array ->
+    unit
+
+  val merge_inner_left :
+    lx64:Engine_buffer.int64s ->
+    lx32:Engine_buffer.int32s ->
+    lx_is_i64:bool ->
+    sel:Engine_buffer.int32s ->
+    has_sel:bool ->
+    nrows:int ->
+    rx64:Engine_buffer.int64s ->
+    rx32:Engine_buffer.int32s ->
+    rx_is_i64:bool ->
+    base:int ->
+    lim:int ->
+    is_left:bool ->
+    lrows:int array ->
+    rrows:int array ->
+    state:int array ->
+    int
 end

@@ -61,20 +61,6 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
       ctz uniform 0
     else -1
   in
-  let uniform_mask = uniform - 1 in
-  let chunk_of r =
-    if uniform_shift >= 0 then r lsr uniform_shift
-    else if uniform > 0 then r / uniform
-    else begin
-      let lo = ref 0 and hi = ref (nchunks - 1) in
-      while !lo < !hi do
-        let mid = (!lo + !hi + 1) lsr 1 in
-        if Array.unsafe_get starts mid <= r then lo := mid else hi := mid - 1
-      done;
-      !lo
-    end
-  in
-  let total = starts.(nchunks) in
   let n = Array.length order in
   let width = if nchunks = 0 then 0 else Array.length chunks.(0) in
   let gatherers =
@@ -87,54 +73,41 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
         in
         fun ids offsets -> Column.Any (g ~nulls:false ids offsets))
   in
-  (* Reuse [ids]/[offsets] across full [batch_size] batches; allocate a shorter pair only
-     for a trailing partial batch. When [nchunks = 1], [ids] is unused by
-     [chunk_gatherer_unchecked ~nulls:false]. *)
-  let full_len = min batch_size n in
-  let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
-  let full_offs = Array.make full_len 0 in
-  let pos = ref 0 in
-  while !pos < n do
-    let base = !pos in
-    let len = min batch_size (n - base) in
-    let ids =
-      if nchunks <= 1 then full_ids
-      else if len = full_len then full_ids
-      else Array.make len 0
-    in
-    let offsets = if len = full_len then full_offs else Array.make len 0 in
-    if nchunks = 1 then
-      for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (base + k) in
-        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-        Array.unsafe_set offsets k r
-      done
-    else if uniform_shift >= 0 then
-      for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (base + k) in
-        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-        Array.unsafe_set ids k (r lsr uniform_shift);
-        Array.unsafe_set offsets k (r land uniform_mask)
-      done
-    else if uniform > 0 then
-      for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (base + k) in
-        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-        let c = r / uniform in
-        Array.unsafe_set ids k c;
-        Array.unsafe_set offsets k (r - (c * uniform))
-      done
-    else
-      for k = 0 to len - 1 do
-        let r = Array.unsafe_get order (base + k) in
-        if r < 0 || r >= total then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-        let c = chunk_of r in
-        Array.unsafe_set ids k c;
-        Array.unsafe_set offsets k (r - Array.unsafe_get starts c)
-      done;
-    emit (Array.map (fun g -> g ids offsets) gatherers);
-    pos := base + len
-  done
+  (* Single chunk fitting in one batch: validate [order] in place without copying. *)
+  if nchunks = 1 && n > 0 && n <= batch_size then begin
+    if
+      not
+        (Engine_kernels.Active.split_chunk_order ~order ~base:0 ~len:n ~starts ~nchunks:1
+           ~uniform_shift:(-1) ~uniform:0 ~ids:[||] ~offs:order)
+    then invalid_arg "Sort_op.emit_sorted: index out of bounds";
+    emit (Array.map (fun g -> g [||] order) gatherers)
+  end
+  else begin
+    (* Reuse [ids]/[offsets] across full [batch_size] batches; allocate a shorter pair only
+       for a trailing partial batch. When [nchunks = 1], [ids] is unused by
+       [chunk_gatherer_unchecked ~nulls:false]. *)
+    let full_len = min batch_size n in
+    let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
+    let full_offs = Array.make full_len 0 in
+    let pos = ref 0 in
+    while !pos < n do
+      let base = !pos in
+      let len = min batch_size (n - base) in
+      let ids =
+        if nchunks <= 1 then full_ids
+        else if len = full_len then full_ids
+        else Array.make len 0
+      in
+      let offsets = if len = full_len then full_offs else Array.make len 0 in
+      if
+        not
+          (Engine_kernels.Active.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift
+             ~uniform ~ids ~offs:offsets)
+      then invalid_arg "Sort_op.emit_sorted: index out of bounds";
+      emit (Array.map (fun g -> g ids offsets) gatherers);
+      pos := base + len
+    done
+  end
 
 (* Runs whose last row is not after the next run's first row: their concatenation is
    sorted (and stable), no merge needed. *)

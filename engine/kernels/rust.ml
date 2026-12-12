@@ -1633,3 +1633,277 @@ let hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len =
   Engine_buffer.check_range lats ~pos:0 ~len;
   Engine_buffer.check_range dst ~pos:0 ~len;
   hilbert_of_lon_lat_i64_batch_unsafe lons lats dst len <> 0
+
+external check_sorted_i64_small_dict_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  string array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_check_sorted_i64_small_dict_byte" "caml_osmk_check_sorted_i64_small_dict"
+[@@noalloc]
+
+external check_sorted_i32_small_dict_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  string array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_check_sorted_i32_small_dict_byte" "caml_osmk_check_sorted_i32_small_dict"
+[@@noalloc]
+
+external check_sorted_i64_offheap_dict_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_check_sorted_i64_offheap_dict_byte" "caml_osmk_check_sorted_i64_offheap_dict"
+[@@noalloc]
+
+external check_sorted_i32_offheap_dict_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmk_check_sorted_i32_offheap_dict_byte" "caml_osmk_check_sorted_i32_offheap_dict"
+[@@noalloc]
+
+external check_bounds_i32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_check_bounds_i32_byte" "caml_osmk_check_bounds_i32"
+[@@noalloc]
+
+external remap_codes_i32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_remap_codes_i32_byte" "caml_osmk_remap_codes_i32"
+[@@noalloc]
+
+let check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  if tail_size < 0 || tail_size > Array.length small_tail then
+    invalid_arg "check_sorted_i64_small_dict: tail_size";
+  check_sorted_i64_small_dict_unsafe x0 codes small_tail tail_size pos len (if strict then 1 else 0)
+
+let check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  if tail_size < 0 || tail_size > Array.length small_tail then
+    invalid_arg "check_sorted_i32_small_dict: tail_size";
+  check_sorted_i32_small_dict_unsafe x0 codes small_tail tail_size pos len (if strict then 1 else 0)
+
+let check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
+    ~tail_data ~tail_ends ~tail_n =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  Engine_buffer.check_range base_ends ~pos:0 ~len:base_n;
+  Engine_buffer.check_range tail_ends ~pos:0 ~len:tail_n;
+  check_sorted_i64_offheap_dict_unsafe x0 codes pos len (if strict then 1 else 0) base_data
+    base_ends base_n tail_data tail_ends tail_n
+
+let check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
+    ~tail_data ~tail_ends ~tail_n =
+  Engine_buffer.check_range x0 ~pos ~len;
+  Engine_buffer.check_range codes ~pos ~len;
+  Engine_buffer.check_range base_ends ~pos:0 ~len:base_n;
+  Engine_buffer.check_range tail_ends ~pos:0 ~len:tail_n;
+  check_sorted_i32_offheap_dict_unsafe x0 codes pos len (if strict then 1 else 0) base_data
+    base_ends base_n tail_data tail_ends tail_n
+
+let check_bounds_i32 src ~pos ~len ~limit =
+  Engine_buffer.check_range src ~pos ~len;
+  check_bounds_i32_unsafe src pos len limit
+
+let remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  remap_codes_i32_unsafe src pos len codes dst dpos
+
+external key_index_fill_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  int array ->
+  unit = "caml_osmk_key_index_fill_i64_byte" "caml_osmk_key_index_fill_i64"
+[@@noalloc]
+
+external key_index_fill_i32_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.uint8s option ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  int array ->
+  unit = "caml_osmk_key_index_fill_i32_byte" "caml_osmk_key_index_fill_i32"
+[@@noalloc]
+
+external add_const_i64_unsafe :
+  Engine_buffer.int64s -> (int[@untagged]) -> (int[@untagged]) -> (int64[@unboxed]) -> unit
+  = "caml_osmk_add_const_i64_byte" "caml_osmk_add_const_i64"
+[@@noalloc]
+
+external key_index_dedup_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_key_index_dedup_i64_byte" "caml_osmk_key_index_dedup_i64"
+[@@noalloc]
+
+external key_index_build_dir_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_key_index_build_dir_byte" "caml_osmk_key_index_build_dir"
+[@@noalloc]
+
+external split_chunk_order_unsafe :
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  (int[@untagged]) = "caml_osmk_split_chunk_order_byte" "caml_osmk_split_chunk_order"
+[@@noalloc]
+
+external merge_semi_anti_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  int array ->
+  unit = "caml_osmk_merge_semi_anti_byte" "caml_osmk_merge_semi_anti"
+[@@noalloc]
+
+external merge_inner_left_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  int array ->
+  (int[@untagged]) = "caml_osmk_merge_inner_left_byte" "caml_osmk_merge_inner_left"
+[@@noalloc]
+
+let key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats =
+  Engine_buffer.check_range src ~pos:0 ~len:n;
+  (match valid with None -> () | Some v -> Engine_buffer.check_range v ~pos:0 ~len:n);
+  if Array.length out_stats < 6 then invalid_arg "key_index_fill_i64: out_stats";
+  key_index_fill_i64_unsafe src valid n base_row dst_keys dst_rows dpos out_stats
+
+let key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats =
+  Engine_buffer.check_range src ~pos:0 ~len:n;
+  (match valid with None -> () | Some v -> Engine_buffer.check_range v ~pos:0 ~len:n);
+  if Array.length out_stats < 6 then invalid_arg "key_index_fill_i32: out_stats";
+  key_index_fill_i32_unsafe src valid n base_row dst_keys dst_rows dpos out_stats
+
+let add_const_i64 buf ~pos ~len ~delta =
+  Engine_buffer.check_range buf ~pos ~len;
+  add_const_i64_unsafe buf pos len delta
+
+let key_index_dedup_i64 ~keys ~rows ~len ~unique =
+  Engine_buffer.check_range keys ~pos:0 ~len;
+  Engine_buffer.check_range rows ~pos:0 ~len;
+  key_index_dedup_i64_unsafe keys rows len (if unique then 1 else 0)
+
+let key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1 =
+  Engine_buffer.check_range keys ~pos:0 ~len:size;
+  if b0 <= b1 then Engine_buffer.check_range dir ~pos:b0 ~len:(b1 - b0 + 1);
+  key_index_build_dir_unsafe keys size min shift dir b0 b1
+
+let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
+  if base < 0 || len < 0 || base + len > Array.length order then
+    invalid_arg "split_chunk_order: order range";
+  if nchunks < 1 || Array.length starts < nchunks + 1 then
+    invalid_arg "split_chunk_order: starts";
+  if nchunks > 1 && Array.length ids < len then invalid_arg "split_chunk_order: ids";
+  if Array.length offs < len then invalid_arg "split_chunk_order: offs";
+  split_chunk_order_unsafe order base len starts nchunks uniform_shift uniform ids offs <> 0
+
+let merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
+    ~semi ~out_sel ~state =
+  if Array.length state < 6 then invalid_arg "merge_semi_anti: state";
+  merge_semi_anti_unsafe lx64 lx32
+    (if lx_is_i64 then 1 else 0)
+    sel
+    (if has_sel then 1 else 0)
+    nrows rx64 rx32
+    (if rx_is_i64 then 1 else 0)
+    base lim
+    (if semi then 1 else 0)
+    out_sel state
+
+let merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
+    ~is_left ~lrows ~rrows ~state =
+  if Array.length state < 8 then invalid_arg "merge_inner_left: state";
+  merge_inner_left_unsafe lx64 lx32
+    (if lx_is_i64 then 1 else 0)
+    sel
+    (if has_sel then 1 else 0)
+    nrows rx64 rx32
+    (if rx_is_i64 then 1 else 0)
+    base lim
+    (if is_left then 1 else 0)
+    lrows rrows state
