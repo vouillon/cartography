@@ -154,12 +154,12 @@ let jump_factor = 2.
    jump, [margin] the side of the square in the boxes' units. Only the gap counts: the box
    is grown to the row's nearest point, not to the whole row (a row as large as a cell
    next to a chunk of small rows is no jump). *)
-let[@inline always] fmin (a : float) (b : float) = if a < b then a else b
-let[@inline always] fmax (a : float) (b : float) = if a > b then a else b
+let[@inline always] fmin (a : float) (b : float) = if a <. b then a else b
+let[@inline always] fmax (a : float) (b : float) = if a >. b then a else b
 
 let[@inline always] jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 =
   let area x0 y0 x1 y1 = (x1 -. x0 +. margin) *. (y1 -. y0 +. margin) in
-  area (fmin x0 a1) (fmin y0 b1) (fmax x1 a0) (fmax y1 b0) > jump_factor *. area x0 y0 x1 y1
+  area (fmin x0 a1) (fmin y0 b1) (fmax x1 a0) (fmax y1 b0) >. jump_factor *. area x0 y0 x1 y1
 
 let jump ~margin (x0, y0, x1, y1) (a0, b0, a1, b1) = jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1
 
@@ -193,10 +193,10 @@ let project_and_box ~format_v3 frame (lons : int array) (lats : int array) =
       let x = float (Array.unsafe_get lons i) and y = float (Array.unsafe_get lats i) in
       Array.unsafe_set xs i x;
       Array.unsafe_set ys i y;
-      if x < !x0 then x0 := x;
-      if x > !x1 then x1 := x;
-      if y < !y0 then y0 := y;
-      if y > !y1 then y1 := y
+      if x <. !x0 then x0 := x;
+      if x >. !x1 then x1 := x;
+      if y <. !y0 then y0 := y;
+      if y >. !y1 then y1 := y
     done
   else
     for i = 0 to n - 1 do
@@ -204,10 +204,10 @@ let project_and_box ~format_v3 frame (lons : int array) (lats : int array) =
       and y = Map_pack.y_of_lat frame (Array.unsafe_get lats i) in
       Array.unsafe_set xs i x;
       Array.unsafe_set ys i y;
-      if x < !x0 then x0 := x;
-      if x > !x1 then x1 := x;
-      if y < !y0 then y0 := y;
-      if y > !y1 then y1 := y
+      if x <. !x0 then x0 := x;
+      if x >. !x1 then x1 := x;
+      if y <. !y0 then y0 := y;
+      if y >. !y1 then y1 := y
     done;
   (xs, ys, (!x0, !y0, !x1, !y1))
 
@@ -242,8 +242,11 @@ end
 (* Coded features, and those left explicit by reason. *)
 type coded_stats = { mutable coded : int; explicit : int array (* by Tri_codec.failures *) }
 
-let failure_index f =
-  let rec go i = function [] -> assert false | g :: rest -> if g = f then i else go (i + 1) rest in
+let failure_index (f : Tri_codec.failure) =
+  let rec go i = function
+    | [] -> assert false
+    | g :: rest -> if Poly.(g = f) then i else go (i + 1) rest
+  in
   go 0 Tri_codec.failures
 
 (* ---- One chunk of format v3, from features on the tier's grid ---- *)
@@ -318,7 +321,7 @@ let encode_v3 ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats features 
             | Closed | Open ->
                 n_parts_tot := !n_parts_tot + np;
                 if np > 1 then incr n_multi;
-                let closing = if f.closed && layout = Open then 1 else 0 in
+                let closing = if f.closed && (match layout with Map_chunk_v3.Open -> true | _ -> false) then 1 else 0 in
                 for r = 0 to np - 1 do
                   n_stored_tot :=
                     !n_stored_tot
@@ -601,10 +604,10 @@ let encode ~tier ~bounds:(bx0, by0, bx1, by1) ~coded_stats features : Map_chunk.
               Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys v -. oy);
               let gx = Bigarray.Array1.unsafe_get points j +. ox
               and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
-              if gx < !b_min_x then b_min_x := gx;
-              if gx > !b_max_x then b_max_x := gx;
-              if gy < !b_min_y then b_min_y := gy;
-              if gy > !b_max_y then b_max_y := gy;
+              if gx <. !b_min_x then b_min_x := gx;
+              if gx >. !b_max_x then b_max_x := gx;
+              if gy <. !b_min_y then b_min_y := gy;
+              if gy >. !b_max_y then b_max_y := gy;
               p := cur + 1
             done
           else
@@ -615,10 +618,10 @@ let encode ~tier ~bounds:(bx0, by0, bx1, by1) ~coded_stats features : Map_chunk.
               Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys v -. oy);
               let gx = Bigarray.Array1.unsafe_get points j +. ox
               and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
-              if gx < !b_min_x then b_min_x := gx;
-              if gx > !b_max_x then b_max_x := gx;
-              if gy < !b_min_y then b_min_y := gy;
-              if gy > !b_max_y then b_max_y := gy;
+              if gx <. !b_min_x then b_min_x := gx;
+              if gx >. !b_max_x then b_max_x := gx;
+              if gy <. !b_min_y then b_min_y := gy;
+              if gy >. !b_max_y then b_max_y := gy;
               p := cur + 1
             done;
           if f.closed then begin
@@ -629,10 +632,10 @@ let encode ~tier ~bounds:(bx0, by0, bx1, by1) ~coded_stats features : Map_chunk.
               Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys a -. oy);
               let gx = Bigarray.Array1.unsafe_get points j +. ox
               and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
-              if gx < !b_min_x then b_min_x := gx;
-              if gx > !b_max_x then b_max_x := gx;
-              if gy < !b_min_y then b_min_y := gy;
-              if gy > !b_max_y then b_max_y := gy;
+              if gx <. !b_min_x then b_min_x := gx;
+              if gx >. !b_max_x then b_max_x := gx;
+              if gy <. !b_min_y then b_min_y := gy;
+              if gy >. !b_max_y then b_max_y := gy;
               let j2 = j + 2 in
               Bigarray.Array1.unsafe_set points j2 Map_pack.break;
               Bigarray.Array1.unsafe_set points (j2 + 1) Map_pack.break;
@@ -698,10 +701,10 @@ let encode_labels ~tier labels : Map_labels.t =
         incr nl;
         for i = 0 to n - 1 do
           let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
-          if x < !x0 then x0 := x;
-          if x > !x1 then x1 := x;
-          if y < !y0 then y0 := y;
-          if y > !y1 then y1 := y
+          if x <. !x0 then x0 := x;
+          if x >. !x1 then x1 := x;
+          if y <. !y0 then y0 := y;
+          if y >. !y1 then y1 := y
         done;
         scan rest
   in
@@ -727,10 +730,10 @@ let encode_labels ~tier labels : Map_labels.t =
           Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys i -. oy);
           let gx = Bigarray.Array1.unsafe_get points j +. ox
           and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
-          if gx < !b_min_x then b_min_x := gx;
-          if gx > !b_max_x then b_max_x := gx;
-          if gy < !b_min_y then b_min_y := gy;
-          if gy > !b_max_y then b_max_y := gy;
+          if gx <. !b_min_x then b_min_x := gx;
+          if gx >. !b_max_x then b_max_x := gx;
+          if gy <. !b_min_y then b_min_y := gy;
+          if gy >. !b_max_y then b_max_y := gy;
           p := cur + 1
         done;
         p_idx := !p;
@@ -945,7 +948,7 @@ let write_manifest m ~manifest =
   Map_manifest.check m;
   (* No index file without pages (and none left from an earlier build). *)
   let path = Filename.concat (Filename.dirname manifest) (index_name manifest) in
-  if m.paging.index = "" then (if Sys.file_exists path then Sys.remove path)
+  if String.equal m.paging.index "" then (if Sys.file_exists path then Sys.remove path)
   else Out_channel.with_open_bin path (fun oc -> Out_channel.output_string oc index);
   Out_channel.with_open_bin manifest (fun oc -> Out_channel.output_bytes oc (Map_manifest.to_bytes m));
   m
@@ -1027,7 +1030,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
           in
           let drain_to k = while Queue.length in_flight > k do write (Engine_pool.Pool.await (Queue.pop in_flight)) done in
           let emit () =
-            if !pending <> [] then begin
+            if match !pending with [] -> false | _ -> true then begin
               let features = List.rev !pending in
               let bounds = !pending_box in
               Queue.push
@@ -1102,7 +1105,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
               and b0 = Array.unsafe_get by0s k
               and a1 = Array.unsafe_get bx1s k
               and b1 = Array.unsafe_get by1s k in
-              if !pending <> [] then begin
+              if match !pending with [] -> false | _ -> true then begin
                 if !pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points then
                   emit ()
                 else
@@ -1113,10 +1116,11 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   end
               end;
               (pending_box :=
-                 if !pending = [] then (a0, b0, a1, b1)
-                 else
-                   let x0, y0, x1, y1 = !pending_box in
-                   (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
+                 match !pending with
+                 | [] -> (a0, b0, a1, b1)
+                 | _ ->
+                     let x0, y0, x1, y1 = !pending_box in
+                     (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
               pending := f :: !pending;
               pending_bytes := !pending_bytes + fb;
               pending_points := !pending_points + f.points
@@ -1368,7 +1372,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let margin = jump_margin ~format_v3:false ~index:tier_index options.tiers.(tier_index) in
           let n_labels = ref 0 and n_points = ref 0 and n_bytes = ref 0 and n_text = ref 0 in
           let emit () =
-            if !pending <> [] then begin
+            if match !pending with [] -> false | _ -> true then begin
               let chunk, bytes =
                 if options.format_v3 then
                   let chunk, s = encode_labels_v2 ?icons ~tier:tier_index ~quantum:(v3_quantum tier_index) (List.rev !pending) in
@@ -1459,7 +1463,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                      let rx, ry = Labels.reach tr ~cls:l.label.cls ~min_zoom:l.label.min_zoom ~text:l.label.text in
                      (lx0 -. rx, ly0 -. ry, lx1 +. rx, ly1 +. ry)
                    in
-                   if !pending <> [] then begin
+                   if match !pending with [] -> false | _ -> true then begin
                      if !pending_bytes + lb > target then emit ()
                      else if label_jumps && jump ~margin !pending_box box then begin
                        incr label_jump_cuts;
@@ -1467,10 +1471,11 @@ let build ?(options = default_options) db tables ~manifest ~data =
                      end
                    end;
                    (pending_box :=
-                      if !pending = [] then box
-                      else
-                        let x0, y0, x1, y1 = !pending_box and a0, b0, a1, b1 = box in
-                        (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
+                      match !pending with
+                      | [] -> box
+                      | _ ->
+                          let x0, y0, x1, y1 = !pending_box and a0, b0, a1, b1 = box in
+                          (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
                    pending := l :: !pending;
                    pending_bytes := !pending_bytes + lb
                  done))

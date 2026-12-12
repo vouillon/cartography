@@ -168,7 +168,7 @@ let isolate (ps : place_input array) =
   let last_coarse = ref (-1) in
   for idx = 0 to n - 1 do
     let p = Array.unsafe_get ps (Array.unsafe_get order idx) in
-    if p.floor < p.latest && iso_scale /. (2. ** p.floor) > fine_limit then last_coarse := idx
+    if p.floor <. p.latest && iso_scale /. (2. ** p.floor) >. fine_limit then last_coarse := idx
   done;
   let next_fine = Array.make n (-1) in
   let next_coarse = Array.make n (-1) in
@@ -187,11 +187,11 @@ let isolate (ps : place_input array) =
     let i = Array.unsafe_get order idx in
     let p = Array.unsafe_get ps i in
     let z =
-      if p.floor >= p.latest then p.latest
+      if p.floor >=. p.latest then p.latest
       else begin
         let radius = iso_scale /. (2. ** p.floor) in
         let grid, next, cell =
-          if radius <= fine_limit then (grid_fine, next_fine, cell_fine)
+          if radius <=. fine_limit then (grid_fine, next_fine, cell_fine)
           else (grid_coarse, next_coarse, cell_coarse)
         in
         let r0 = radius *. 1.000001 in
@@ -205,18 +205,18 @@ let isolate (ps : place_input array) =
           | None -> ()
           | Some head ->
               let j = ref !head in
-              while !j >= 0 && !z < latest do
+              while !j >= 0 && !z <. latest do
                 let jj = !j in
                 let hu = Array.unsafe_get until_arr jj in
-                if hu > !z then begin
+                if hu >. !z then begin
                   let dx = Array.unsafe_get px_arr jj -. px in
                   let dy = Array.unsafe_get py_arr jj -. py in
                   let d2 = (dx *. dx) +. (dy *. dy) in
-                  if d2 <= !cur_r2 && d2 <= Array.unsafe_get vis_r2 jj then begin
+                  if d2 <=. !cur_r2 && d2 <=. Array.unsafe_get vis_r2 jj then begin
                     let d = Float.hypot dx dy in
-                    let sep = if d > 0. then Float.log2 (iso_scale /. d) else infinity in
+                    let sep = if d >. 0. then Float.log2 (iso_scale /. d) else infinity in
                     let until = Float.min sep hu in
-                    if Array.unsafe_get zoom jj < until && until > !z then begin
+                    if Array.unsafe_get zoom jj <. until && until >. !z then begin
                       z := until;
                       let r = (iso_scale /. (2. ** until)) *. 1.000001 in
                       cur_r2 := r *. r;
@@ -230,18 +230,18 @@ let isolate (ps : place_input array) =
         in
         scan_cell cx cy;
         let ring = ref 1 in
-        while !ring <= !k && !z < latest do
+        while !ring <= !k && !z <. latest do
           let r = !ring in
           let a = ref (cx - r) and a_end = cx + r in
-          while !a <= a_end && !z < latest do
+          while !a <= a_end && !z <. latest do
             scan_cell !a (cy - r);
-            if !z < latest then scan_cell !a (cy + r);
+            if !z <. latest then scan_cell !a (cy + r);
             incr a
           done;
           let b = ref (cy - r + 1) and b_end = cy + r - 1 in
-          while !b <= b_end && !z < latest do
+          while !b <= b_end && !z <. latest do
             scan_cell (cx - r) !b;
-            if !z < latest then scan_cell (cx + r) !b;
+            if !z <. latest then scan_cell (cx + r) !b;
             incr b
           done;
           incr ring
@@ -250,7 +250,7 @@ let isolate (ps : place_input array) =
       end
     in
     Array.unsafe_set zoom i z;
-    if z < p.until then begin
+    if z <. p.until then begin
       let vr = (iso_scale /. (2. ** z)) *. 1.000001 in
       Array.unsafe_set vis_r2 i (vr *. vr);
       push_grid grid_fine next_fine (pack (cell_of cell_fine p.x) (cell_of cell_fine p.y)) i;
@@ -448,7 +448,7 @@ let area_anchor px lats rings polygons =
         holes := !holes +. ring_area k
       done;
       total := !total +. outer -. !holes;
-      if outer > !best_area then begin
+      if outer >. !best_area then begin
         best_area := outer;
         best := p
       end
@@ -839,7 +839,7 @@ end
 
 (* The zooms a tier is drawn at, with the loader's hysteresis (0.3 levels) and a margin. *)
 let margin = 0.5
-let in_tier (tr : Tiers.tier) ~min_zoom ~max_zoom = min_zoom < tr.max_zoom +. margin && max_zoom > tr.min_zoom -. margin
+let in_tier (tr : Tiers.tier) ~min_zoom ~max_zoom = min_zoom <. tr.max_zoom +. margin && max_zoom >. tr.min_zoom -. margin
 
 let utf8_length s =
   let n = ref 0 in
@@ -861,13 +861,13 @@ let cut px py n =
     let total = Array.unsafe_get cum (m - 1) in
     let cur_i = ref 1 in
     let point d =
-      while !cur_i < m - 1 && Array.unsafe_get cum !cur_i < d do
+      while !cur_i < m - 1 && Array.unsafe_get cum !cur_i <. d do
         incr cur_i
       done;
       let i = !cur_i in
       let prev_c = Array.unsafe_get cum (i - 1) in
       let seg = Array.unsafe_get cum i -. prev_c in
-      let t = if seg > 0. then (d -. prev_c) /. seg else 0. in
+      let t = if seg >. 0. then (d -. prev_c) /. seg else 0. in
       let lerp a b = a + int_of_float (Float.round (t *. float (b - a))) in
       (lerp (Array.unsafe_get px (i - 1)) (Array.unsafe_get px i),
        lerp (Array.unsafe_get py (i - 1)) (Array.unsafe_get py i),
@@ -937,7 +937,7 @@ let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
       let len_m = length px py *. unit_m in
       let zmax = Float.min 19. (tr.max_zoom +. margin) in
       let text_px = (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8. in
-      if Array.length px < 2 || len_m /. pixel_m zmax < text_px then []
+      if Array.length px < 2 || len_m /. pixel_m zmax <. text_px then []
       else
         let piece_m = 1024. *. pixel_m tr.detail_zoom in
         let n = max 1 (int_of_float (Float.ceil (len_m /. piece_m))) in

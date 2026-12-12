@@ -404,7 +404,7 @@ let decode_into s ~pos ~len ~count out ~dst =
   let u1 = u0 + Int64.to_int u in
   (* 1. The quotients (capped at 16) into [out]. *)
   unary s u0 u1 ~count out ~dst;
-  if u1 > u0 && String.unsafe_get s (u1 - 1) = '\000' then fail "unary: trailing zero byte";
+  if u1 > u0 && Char.equal (String.unsafe_get s (u1 - 1)) '\000' then fail "unary: trailing zero byte";
   (* 2. The blocks: remainders, combined with the quotients; escapes noted. *)
   let too_large q kb = fail "value of quotient %d at k = %d: over 2^32 - 1 or an int here" q kb in
   let at = ref u1 and rem = Array.make 32 0 and escaped = ref [] in

@@ -73,7 +73,7 @@ let max_count = if Sys.int_size > 31 then (1 lsl 31) - 1 else max_int
 
 let check_header h =
   let finite = Float.is_finite in
-  if not (finite h.origin_x && finite h.origin_y && finite h.quantum && h.quantum > 0.) then
+  if not (finite h.origin_x && finite h.origin_y && finite h.quantum && h.quantum >. 0.) then
     fail "chunk: non-finite origin or quantum";
   let b = h.box in
   if not (finite b.min_x && finite b.min_y && finite b.max_x && finite b.max_y) then fail "chunk: non-finite box";
@@ -216,7 +216,7 @@ let get_count s ~pos what =
 let parse_prefix (src : Container.source) =
   if src.length < 12 then fail "truncated chunk header (%d bytes)" src.length;
   let h = src.sub_string ~pos:0 ~len:12 in
-  if String.sub h 0 8 <> magic then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
+  if not (String.equal (String.sub h 0 8) magic) then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
   let v = Int32.to_int (String.get_int32_le h 8) in
   if v = 2 || v = 3 then fail "chunk version %d: %s" v older;
   if v <> version then fail "unsupported chunk version %d (expected %d)" v version;
@@ -261,7 +261,7 @@ let parse_prefix (src : Container.source) =
         g)
   in
   let tier = f 0 in
-  if not (Float.is_integer tier && tier >= 0. && tier < 256.) then fail "chunk: tier %g" tier;
+  if not (Float.is_integer tier && tier >=. 0. && tier <. 256.) then fail "chunk: tier %g" tier;
   let head =
     {
       tier = int_of_float tier;
@@ -389,7 +389,7 @@ let info_value g code =
   Map_chunk.info ~cls:g.cls ~bucket:g.bucket ~osm_type:(type_of_code (code land 3)) ~piece:(code land 4 <> 0)
 
 let of_chunk ~quantum (c : Map_chunk.t) =
-  if not (Float.is_finite quantum && quantum > 0.) then invalid_arg "Map_chunk_v3.of_chunk: quantum";
+  if not (Float.is_finite quantum && quantum >. 0.) then invalid_arg "Map_chunk_v3.of_chunk: quantum";
   let bad fmt = Printf.ksprintf (fun s -> invalid_arg ("Map_chunk_v3.of_chunk: " ^ s)) fmt in
   let np = Map_chunk.points c and nf = Bigarray.Array1.dim c.feat_point in
   let pts = c.points in
@@ -428,7 +428,7 @@ let of_chunk ~quantum (c : Map_chunk.t) =
   let feat_end f (g : Map_chunk.group) =
     if f + 1 < g.feature_first + g.feature_count then Int32.to_int c.feat_point.{f + 1} else g.point_first + g.point_count
   in
-  let same i j = pts.{2 * i} = pts.{2 * j} && pts.{(2 * i) + 1} = pts.{(2 * j) + 1} in
+  let same i j = pts.{2 * i} =. pts.{2 * j} && pts.{(2 * i) + 1} =. pts.{(2 * j) + 1} in
   let groups =
     Array.map
       (fun (g : Map_chunk.group) ->
@@ -492,7 +492,7 @@ let of_chunk ~quantum (c : Map_chunk.t) =
                 if is_break i then begin
                   let l = i - !start in
                   (* Closed: the repeated first vertex is not stored. *)
-                  part !start (if layout = Closed then l - 1 else l);
+                  part !start (match layout with Closed -> l - 1 | Raw | Open -> l);
                   start := i + 1
                 end
               done);

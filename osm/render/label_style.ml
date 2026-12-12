@@ -58,7 +58,7 @@ let classes =
 let count = Array.length classes
 
 let index name =
-  let rec go i = if i = count then raise Not_found else if classes.(i).style.name = name then i else go (i + 1) in
+  let rec go i = if i = count then raise Not_found else if String.equal classes.(i).style.name name then i else go (i + 1) in
   go 0
 
 let styles () = Array.map (fun c -> c.style) classes
@@ -95,7 +95,7 @@ let line_class cls =
 
 let clean s =
   let s = String.trim s in
-  if s = "" || not (String.is_valid_utf_8 s) then None else Some s
+  if String.equal s "" || not (String.is_valid_utf_8 s) then None else Some s
 
 let first_ref s = match String.split_on_char ';' s with r :: _ -> r | [] -> s
 

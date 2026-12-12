@@ -18,7 +18,7 @@ let compare_end a b =
    the node) scores 2, after every other pair. *)
 let score a b =
   let na = Float.hypot a.dx a.dy and nb = Float.hypot b.dx b.dy in
-  if na = 0. || nb = 0. then 2. else ((a.dx *. b.dx) +. (a.dy *. b.dy)) /. (na *. nb)
+  if na =. 0. || nb =. 0. then 2. else ((a.dx *. b.dx) +. (a.dy *. b.dy)) /. (na *. nb)
 
 let pair ?(directed = false) ends =
   let ends = Array.copy ends in
@@ -29,7 +29,7 @@ let pair ?(directed = false) ends =
     for j = i + 1 to n - 1 do
       (* Directed (one-way) lines join head to tail only: the last node of one, the first
          of the other. *)
-      if ends.(i).way <> ends.(j).way && ((not directed) || ends.(i).last <> ends.(j).last) then
+      if ends.(i).way <> ends.(j).way && ((not directed) || not (Bool.equal ends.(i).last ends.(j).last)) then
         let s = if n = 2 then 0. else score ends.(i) ends.(j) in
         let s = if Float.is_nan s then 2. else s in
         candidates := (s, i, j) :: !candidates
@@ -355,8 +355,8 @@ let runs ~max_extent lons lats starts =
       Map_format.Mercator.y_of_lat (float !ly1 *. 1e-7) )
   in
   let union (a0, b0, a1, b1) (c0, d0, c1, d1) = (Float.min a0 c0, Float.min b0 d0, Float.max a1 c1, Float.max b1 d1) in
-  let fits (x0, y0, x1, y1) = x1 -. x0 <= max_extent && y1 -. y0 <= max_extent in
-  if k = 1 || max_extent = infinity then [ (0, k - 1) ]
+  let fits (x0, y0, x1, y1) = x1 -. x0 <=. max_extent && y1 -. y0 <=. max_extent in
+  if k = 1 || max_extent =. infinity then [ (0, k - 1) ]
   else begin
     let out = ref [] in
     let first = ref 0 and acc = ref (box 0) in

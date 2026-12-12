@@ -33,7 +33,7 @@ type t = {
 let magic = "OSMPACK\000"
 let version = 1
 let break = 1e30
-let is_break x = Float.abs x > 1e29
+let is_break x = Float.abs x >. 1e29
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let kind_code = function Triangles -> 0 | Segments -> 1
 let pass_code = function Fill -> 0 | Outline -> 1 | Casing -> 2 | Inline -> 3 | Arrows -> 4
@@ -83,7 +83,7 @@ let width_px f p ~zoom =
   Float.min w.max_px (Float.max w.min_px px) +. p.extra_px
 
 let opacity p ~zoom =
-  if p.fade_zoom <= p.min_zoom then 1. else Float.min 1. (Float.max 0. ((zoom -. p.min_zoom) /. (p.fade_zoom -. p.min_zoom)))
+  if p.fade_zoom <=. p.min_zoom then 1. else Float.min 1. (Float.max 0. ((zoom -. p.min_zoom) /. (p.fade_zoom -. p.min_zoom)))
 
 (* ---- Writing ---- *)
 
@@ -138,7 +138,8 @@ let check ?(indices = true) t =
       let v = Container.to_u32 (Array1.unsafe_get t.fill_idx i) in
       if v >= nv then fail "fill_idx.{%d} = %d: out of the %d vertices" i v nv
     done;
-  let prev_z = ref min_int and seen_inline = Hashtbl.create 8 in
+  let module Int_tbl = Hashtbl.Make (Int) in
+  let prev_z = ref min_int and seen_inline = Int_tbl.create 8 in
   Array.iteri
     (fun i b ->
       if b.cls < 0 || b.cls >= Array.length t.classes then fail "batch %d: class %d" i b.cls;
@@ -151,8 +152,8 @@ let check ?(indices = true) t =
       | Triangles, Fill | Segments, (Outline | Casing | Inline | Arrows) -> ()
       | _ -> fail "batch %d: pass %s does not match its kind" i (pass_name b.pass));
       match b.pass with
-      | Inline -> Hashtbl.replace seen_inline b.cls ()
-      | Casing when Hashtbl.mem seen_inline b.cls ->
+      | Inline -> Int_tbl.replace seen_inline b.cls ()
+      | Casing when Int_tbl.mem seen_inline b.cls ->
           fail "batch %d: casing of class %d after its inline" i b.cls
       | _ -> ())
     t.batches

@@ -168,9 +168,9 @@ type t = { src : source; entries : entry list }
 let read ?(older = "") ~magic ~version src =
   if src.length < header_len then fail "truncated header (%d bytes)" src.length;
   let h = src.sub_string ~pos:0 ~len:header_len in
-  if String.sub h 0 8 <> magic then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
+  if not (String.equal (String.sub h 0 8) magic) then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
   let v = Int32.to_int (String.get_int32_le h 8) in
-  if v < version && older <> "" then fail "format version %d, older than %d: %s" v version older;
+  if v < version && not (String.equal older "") then fail "format version %d, older than %d: %s" v version older;
   if v <> version then fail "unsupported version %d (expected %d)" v version;
   let n = Int32.to_int (String.get_int32_le h 12) in
   let file_len = Int64.to_int (String.get_int64_le h 16) in
@@ -199,12 +199,14 @@ let read ?(older = "") ~magic ~version src =
   { src; entries }
 
 let entries t = t.entries
-let find t name = List.find_opt (fun e -> e.name = name) t.entries
+let find t name = List.find_opt (fun e -> String.equal e.name name) t.entries
+
+let dtype_equal a b = dtype_code a = dtype_code b
 
 let get t name dtype =
   match find t name with
   | None -> fail "missing section %s" name
-  | Some e when e.dtype <> dtype ->
+  | Some e when not (dtype_equal e.dtype dtype) ->
       fail "section %s: element type %s, expected %s" name (dtype_name e.dtype) (dtype_name dtype)
   | Some e -> e
 

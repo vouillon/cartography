@@ -74,7 +74,7 @@ end
 (* Classify every polygon once (reading only tags and bounding box, never coordinates).
    Bit 7 (0x80) of [cls] marks polygons whose style class has an area label and that carry
    a [name] tag, allowing {!Labels.areas} to skip >99% of polygons before decoding geometry. *)
-let area_label_mask = Array.init Style.count (fun c -> Label_style.area_class c <> None)
+let area_label_mask = Array.init Style.count (fun c -> Option.is_some (Label_style.area_class c))
 
 let polygon_classes_and_centres t =
   Q.scan t.polygons
@@ -152,19 +152,19 @@ let select_i32 (a : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Arra
   while (not !done_) && !lo < !hi do
     let l = !lo and r = !hi in
     let m = l + ((r - l) lsr 1) in
-    if A.unsafe_get a m < A.unsafe_get a l then swap l m;
-    if A.unsafe_get a r < A.unsafe_get a l then swap l r;
-    if A.unsafe_get a r < A.unsafe_get a m then swap m r;
+    if Int32.compare (A.unsafe_get a m) (A.unsafe_get a l) < 0 then swap l m;
+    if Int32.compare (A.unsafe_get a r) (A.unsafe_get a l) < 0 then swap l r;
+    if Int32.compare (A.unsafe_get a r) (A.unsafe_get a m) < 0 then swap m r;
     let pivot = A.unsafe_get a m in
     let lt = ref l and i = ref l and gt = ref r in
     while !i <= !gt do
-      let v = A.unsafe_get a !i in
-      if v < pivot then begin
+      let c = Int32.compare (A.unsafe_get a !i) pivot in
+      if c < 0 then begin
         swap !lt !i;
         incr lt;
         incr i
       end
-      else if v > pivot then begin
+      else if c > 0 then begin
         swap !i !gt;
         decr gt
       end

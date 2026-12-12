@@ -120,7 +120,7 @@ let unpack_int64 s src n bw out dst =
     acc := Int64.shift_right_logical !acc bw;
     bits := !bits - bw
   done;
-  if !acc <> 0L then fail "non-zero padding bits"
+  if not (Int64.equal !acc 0L) then fail "non-zero padding bits"
 
 (* Natively: a whole block of 32 values (exactly [4 * bw] bytes, no padding), with 8
    readable bytes from each value's first byte. *)

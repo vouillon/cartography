@@ -50,7 +50,7 @@ let compare_label a b =
 
 (* ---- Writing ---- *)
 
-let zoom_code z = if z = infinity then no_zoom else int_of_float (Float.round (z *. 100.))
+let zoom_code z = if z =. infinity then no_zoom else int_of_float (Float.round (z *. 100.))
 
 let to_bytes_with ~blit t =
   let b = t.box in
@@ -111,9 +111,9 @@ let check ?classes ?icons t =
       Option.iter (fun n -> if l.cls >= n then fail "label %d: class %d of %d" i l.cls n) classes;
       if l.point_count < 1 || l.point_first < 0 || l.point_first + l.point_count > np then
         fail "label %d: points %d+%d of %d" i l.point_first l.point_count np;
-      if l.text = "" && not (icon_ok icons l.cls) then fail "label %d: empty text" i;
+      if String.equal l.text "" && not (icon_ok icons l.cls) then fail "label %d: empty text" i;
       if not (String.is_valid_utf_8 l.text) then fail "label %d: text not UTF-8" i;
-      if not (l.min_zoom >= 0. && l.min_zoom < l.max_zoom) then fail "label %d: zooms %g..%g" i l.min_zoom l.max_zoom;
+      if not (l.min_zoom >=. 0. && l.min_zoom <. l.max_zoom) then fail "label %d: zooms %g..%g" i l.min_zoom l.max_zoom;
       if l.osm_type < 0 || l.osm_type > 2 || l.piece < 0 then fail "label %d: type %d, piece %d" i l.osm_type l.piece;
       if not (Float.is_integer l.id) then fail "label %d: id %g" i l.id)
     t.labels;
@@ -140,7 +140,7 @@ let read src =
         let first = v 4 and len = v 5 in
         if first < 0 || len < 0 || first > String.length text - len then fail "label %d: text %d+%d" i first len;
         let code = ids.{(2 * i) + 1} in
-        if not (Float.is_integer code && code >= 0. && code < 1e9) then fail "label %d: piece and type %g" i code;
+        if not (Float.is_integer code && code >=. 0. && code <. 1e9) then fail "label %d: piece and type %g" i code;
         let code = int_of_float code in
         {
           cls = v 0;
@@ -186,7 +186,7 @@ let unzigzag z = (z lsr 1) lxor -(z land 1)
 let stored_version src =
   if src.Container.length < 12 then fail "label chunk: %d bytes" src.length;
   let h = src.sub_string ~pos:0 ~len:12 in
-  if String.sub h 0 8 <> magic then fail "label chunk: bad magic";
+  if not (String.equal (String.sub h 0 8) magic) then fail "label chunk: bad magic";
   (* An unsigned u32: any version not 1 or 2 is refused, a negative one too. *)
   Int32.to_int (String.get_int32_le h 8)
 
@@ -198,9 +198,9 @@ let put_f64 b v =
 let body_v2 ?icons ~tier ~quantum labels ~xs ~ys =
   let np = Array.length xs in
   Array.iter
-    (fun l -> if l.text = "" && not (icon_ok icons l.cls) then invalid_arg "Map_labels.body_v2: empty text") labels;
+    (fun l -> if String.equal l.text "" && not (icon_ok icons l.cls) then invalid_arg "Map_labels.body_v2: empty text") labels;
   if Array.length ys <> np then invalid_arg "Map_labels.body_v2: xs and ys";
-  if tier < 0 || tier > 255 || not (Float.is_finite quantum && quantum > 0.) then invalid_arg "Map_labels.body_v2: tier or quantum";
+  if tier < 0 || tier > 255 || not (Float.is_finite quantum && quantum >. 0.) then invalid_arg "Map_labels.body_v2: tier or quantum";
   Array.iter (fun v -> if abs v >= grid_limit then invalid_arg "Map_labels.body_v2: coordinate beyond 2^28") xs;
   Array.iter (fun v -> if abs v >= grid_limit then invalid_arg "Map_labels.body_v2: coordinate beyond 2^28") ys;
   let range a f = if np = 0 then 0 else f (Array.fold_left min max_int a) (Array.fold_left max min_int a) in
@@ -230,7 +230,7 @@ let body_v2 ?icons ~tier ~quantum labels ~xs ~ys =
   Array.iter (fun l -> u ((l.piece * 4) + l.osm_type)) labels;
   Array.iter
     (fun l ->
-      if not (Float.is_integer l.id && l.id >= 0. && l.id <= 0x1p53) then invalid_arg "Map_labels.body_v2: id";
+      if not (Float.is_integer l.id && l.id >=. 0. && l.id <=. 0x1p53) then invalid_arg "Map_labels.body_v2: id";
       Bp32.put_uleb128 b (Int64.of_float l.id))
     labels;
   (* The first point of each label from the previous label's (the first from the
@@ -287,7 +287,7 @@ let read_body_v2 ?icons s =
     if len < 9 then fail "label body: %d bytes" len;
     let tier = Char.code s.[0] in
     let quantum = Int64.float_of_bits (String.get_int64_le s 1) in
-    if not (Float.is_finite quantum && quantum > 0.) then fail "label body: quantum %g" quantum;
+    if not (Float.is_finite quantum && quantum >. 0.) then fail "label body: quantum %g" quantum;
     pos := 9;
     let u () = Bp32.get_uleb_int s ~pos in
     let coord () =
@@ -432,14 +432,14 @@ let style_of_floats ~name f =
   for i = 0 to 15 do
     if not (Float.is_finite (f i)) then fail "label style %s: value %d not finite" name i
   done;
-  if f 0 <= 0. || f 0 > 200. || f 4 < 0. || f 5 < 0. || f 7 < 0. then fail "label style %s: sizes" name;
+  if f 0 <=. 0. || f 0 >. 200. || f 4 <. 0. || f 5 <. 0. || f 7 <. 0. then fail "label style %s: sizes" name;
   let colour k = { Map_pack.r = f k; g = f (k + 1); b = f (k + 2); a = f (k + 3) } in
   {
     name;
     size_px = f 0;
-    bold = f 1 <> 0.;
-    italic = f 2 <> 0.;
-    placement = (if f 3 = 0. then Point else Line);
+    bold = f 1 <>. 0.;
+    italic = f 2 <>. 0.;
+    placement = (if f 3 =. 0. then Point else Line);
     halo_px = f 4;
     repeat_px = f 5;
     max_angle = f 6;

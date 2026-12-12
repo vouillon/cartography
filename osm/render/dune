@@ -2,4 +2,6 @@
 ; feature tables by engine queries.
 (library
  (name osm_render)
- (libraries unix engine engine_kernels engine_pool osm_geometry spatial spatial_geom map_format camlzip))
+ (libraries prelude unix engine engine_kernels engine_pool osm_geometry spatial spatial_geom map_format camlzip)
+ (flags
+  (:standard -open Prelude -alert ++poly)))

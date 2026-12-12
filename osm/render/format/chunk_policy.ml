@@ -1,6 +1,6 @@
 let tier_for_zoom (tiers : Map_manifest.tier array) ~zoom =
   let n = Array.length tiers in
-  let rec go k = if k = n - 1 || zoom < tiers.(k).max_zoom then k else go (k + 1) in
+  let rec go k = if k = n - 1 || zoom <. tiers.(k).max_zoom then k else go (k + 1) in
   if n = 0 then invalid_arg "Chunk_policy.tier_for_zoom: no tier" else go 0
 
 let choose_tier (tiers : Map_manifest.tier array) ~current ~hysteresis ~zoom =
@@ -9,7 +9,7 @@ let choose_tier (tiers : Map_manifest.tier array) ~current ~hysteresis ~zoom =
       let t = tiers.(c) in
       let low = if c = 0 then neg_infinity else t.min_zoom -. hysteresis in
       let high = if c = Array.length tiers - 1 then infinity else t.max_zoom +. hysteresis in
-      if zoom >= low && zoom < high then c else tier_for_zoom tiers ~zoom
+      if zoom >=. low && zoom <. high then c else tier_for_zoom tiers ~zoom
   | _ -> tier_for_zoom tiers ~zoom
 
 type 'a range = { first : float; last : float; items : 'a list }
@@ -22,7 +22,7 @@ let coalesce ?(max_length = max_int) ~max_gap spans =
     | (off, len, item) :: rest -> (
         let last = off +. float len -. 1. in
         match cur with
-        | Some r when off -. r.last -. 1. <= float max_gap && last -. r.first +. 1. <= float max_length ->
+        | Some r when off -. r.last -. 1. <=. float max_gap && last -. r.first +. 1. <=. float max_length ->
             go acc (Some { r with last = Float.max r.last last; items = item :: r.items }) rest
         | Some r -> go (close r :: acc) (Some { first = off; last; items = [ item ] }) rest
         | None -> go acc (Some { first = off; last; items = [ item ] }) rest)
@@ -32,7 +32,7 @@ let coalesce ?(max_length = max_int) ~max_gap spans =
 module Lru = struct
   type 'k t = { entries : ('k, int * int) Hashtbl.t; mutable clock : int; mutable total : int }
 
-  let create () = { entries = Hashtbl.create 64; clock = 0; total = 0 }
+  let create () = { entries = Poly.Hashtbl.create 64; clock = 0; total = 0 }
 
   let tick t =
     t.clock <- t.clock + 1;

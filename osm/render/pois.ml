@@ -170,6 +170,13 @@ let lon_units m lat = m /. (111_195. *. Float.max 0.01 (Float.cos (float lat *. 
 
 module Int_tbl = Hashtbl.Make (Int)
 
+module Group_tbl = Hashtbl.Make (struct
+  type t = int * string
+
+  let equal (c1, s1) (c2, s2) = c1 = c2 && String.equal s1 s2
+  let hash (c, s) = (c * 31) lxor String.hash s
+end)
+
 let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
   let n = Array.length cat in
   let order = Array.init n Fun.id in
@@ -219,7 +226,7 @@ let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
     order;
   let dropped_nodes = Array.fold_left (fun n d -> if d then n + 1 else n) 0 dropped in
   (* Stops of one name within 100 m of a group's first stop. *)
-  let groups = Hashtbl.create 1024 in
+  let groups = Group_tbl.create 1024 in
   (* (cat, text) -> groups: (first, members) list, newest first *)
   let member = Array.make n (-1) in
   let merged = ref 0 in
@@ -227,17 +234,17 @@ let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
     (fun i ->
       if (not dropped.(i)) && (cat.(i) = bus_stop || cat.(i) = tram_stop) && named.(i) then begin
         let k = (cat.(i), text.(i)) in
-        let gs = Option.value (Hashtbl.find_opt groups k) ~default:[] in
+        let gs = Option.value (Group_tbl.find_opt groups k) ~default:[] in
         let near (f, _) =
           let dy = float (lat.(i) - lat.(f)) /. lat_units 1. and dx = float (lon.(i) - lon.(f)) /. lon_units 1. lat.(f) in
-          Float.hypot dx dy <= 100.
+          Float.hypot dx dy <=. 100.
         in
         (* The first group (the oldest) whose first stop is near. *)
         match List.find_opt near (List.rev gs) with
         | Some (f, _) ->
             member.(i) <- f;
             incr merged
-        | None -> Hashtbl.replace groups k ((i, ()) :: gs)
+        | None -> Group_tbl.replace groups k ((i, ()) :: gs)
       end)
     order;
   let sx = Int_tbl.create 64 and sy = Int_tbl.create 64 and sn = Int_tbl.create 64 in
@@ -291,7 +298,7 @@ let materialize db (t : Build.tables) =
             if (not named.(i)) && cat.(i) = Poi_style.index "parking" && osm_type.(i) <> 0 then begin
               let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
               let a = area.(i) *. c *. c in
-              Array.iteri (fun k m -> if a >= m then Atomic.incr parking_count.(k)) parking_sizes
+              Array.iteri (fun k m -> if a >=. m then Atomic.incr parking_count.(k)) parking_sizes
             end)
           kept;
         let group i = Poi_style.categories.(cat.(i)).group in
@@ -341,7 +348,8 @@ let materialize db (t : Build.tables) =
          for i = 0 to Batch.length b - 1 do
            let c = Slice.get cls i - Label_style.count in
            let r, nm, ar = per.(c) in
-           per.(c) <- (r + 1, (if Slice.get tx i <> "" then nm + 1 else nm), if Slice.get ty i <> 0 then ar + 1 else ar)
+           per.(c) <-
+             (r + 1, (if not (String.equal (Slice.get tx i) "") then nm + 1 else nm), if Slice.get ty i <> 0 then ar + 1 else ar)
          done);
   ( table,
     {

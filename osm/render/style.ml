@@ -243,12 +243,14 @@ let preds = Array.map fst class_defs
 let count = Array.length classes
 let name i = classes.(i).name
 
+let geometry_equal a b = match (a, b) with Area, Area | Line, Line -> true | _ -> false
+
 let classify geometry tags =
   let rec go i =
     if i = count then -1
     else
       let c = classes.(i) in
-      if c.geometry = geometry && c.select tags then i else go (i + 1)
+      if geometry_equal c.geometry geometry && c.select tags then i else go (i + 1)
   in
   go 0
 
@@ -384,7 +386,7 @@ let build_compiled geometry kc vc =
   let v_no = C.find_code vc "no" in
   let acc = ref [] in
   for i = 0 to count - 1 do
-    if classes.(i).geometry = geometry then
+    if geometry_equal classes.(i).geometry geometry then
       match compile_pred kc vc v_no preds.(i) with
       | C_false -> ()
       | C_true -> acc := (i, fun _ _ _ _ _ -> true) :: !acc
@@ -425,6 +427,6 @@ let compile_classifier geometry ~keys:kc ~values:vc =
     in
     go 0
 
-let has_fill i = List.exists (fun l -> l.pass = Fill) classes.(i).layers
-let has_stroke i = List.exists (fun l -> l.pass <> Fill) classes.(i).layers
+let has_fill i = List.exists (fun l -> match l.pass with Fill -> true | _ -> false) classes.(i).layers
+let has_stroke i = List.exists (fun l -> match l.pass with Fill -> false | _ -> true) classes.(i).layers
 let background = hex 0xf2efe9

@@ -118,11 +118,11 @@ end
 let class_min_zoom c =
   List.fold_left (fun m (l : Style.layer) -> Float.min m l.paint.min_zoom) infinity Style.classes.(c).layers
 
-let in_tier t c = class_min_zoom c < t.max_zoom
+let in_tier t c = class_min_zoom c <. t.max_zoom
 
 (* Classes whose features tile an area (the sea, cut on a grid): a small piece is not
    dropped, or the tiling would have holes. *)
-let tiles c = Style.name c = "sea"
+let tiles c = String.equal (Style.name c) "sea"
 
 (* ---- The tier tables ---- *)
 
@@ -203,7 +203,7 @@ let areas ?keep table ~keys ~values ~osm_type ~osm_id ~lons ~lats ~rings ~polygo
 (* The tier's bucket of a feature ({!Layering.tier_bucket}): no one-way bit in a tier
    without arrows, no level in a tier without casings. *)
 let max_zoom_of = function Some (t : tier) -> t.max_zoom | None -> infinity
-let directed (t : tier) = t.max_zoom > Layering.arrow_zoom
+let directed (t : tier) = t.max_zoom >. Layering.arrow_zoom
 
 let tier_bucket tier b =
   let max_zoom = max_zoom_of tier in
@@ -260,7 +260,7 @@ let joined ?tier table =
     common ~cls:J.cls ~bucket:(tier_bucket tier J.bucket) ~osm_type:(E.string "way") ~osm_id ~closed:(E.bool false) ~lons ~lats
       ~parts:(one_part_of lons) ~polygons:no_polygon_const ~box ~hilbert q
   in
-  if max_extent < infinity then
+  if max_extent <. infinity then
     Q.scan table
     |> Q.flat_map_batch "runs" Run.def
          [ J.osm_id; J.bucket; J.lons; J.lats; J.ways; J.starts; J.min_lon; J.min_lat; J.max_lon; J.max_lat; J.hilbert ]
@@ -424,7 +424,7 @@ let simplify_part ~tolerance ~snap ~ring px py =
   let nk = Array.length kept in
   if not snap then begin
     if ring then
-      if nk < 3 || ring_area_indexed px py kept = 0. then None
+      if nk < 3 || ring_area_indexed px py kept =. 0. then None
       else begin
         let xs = Array.make nk 0 and ys = Array.make nk 0 in
         for i = 0 to nk - 1 do
@@ -465,7 +465,7 @@ let simplify_part ~tolerance ~snap ~ring px py =
       else (xs, ys)
     in
     let n = Array.length xs in
-    if ring then if n < 3 || ring_area xs ys 0 n = 0. then None else Some (xs, ys)
+    if ring then if n < 3 || ring_area xs ys 0 n =. 0. then None else Some (xs, ys)
     else if n < 2 then None
     else Some (xs, ys)
   end
@@ -659,7 +659,7 @@ let simplify_polygon ?on_grid (t : topo_stats) ~cls ~tolerance xs py parts r0 r1
           let idx = Simplify.ring ~small:Drop ~tolerance (Geom.Coords.of_arrays rx ry) in
           (* As simplify_part: a ring left with no area dropped. *)
           let n = Array.length idx in
-          if n < 3 || ring_area_indexed rx ry idx = 0. then [||] else idx)
+          if n < 3 || ring_area_indexed rx ry idx =. 0. then [||] else idx)
   in
   if Array.length (Array.unsafe_get kept 0) = 0 then None
   else begin
@@ -1123,7 +1123,7 @@ let shatter_full ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape)
               else Some (p, Clip.column ~xmin ~xmax (Geom.Multi_polygon.polygon mp p)))
             (List.init np Fun.id)
         in
-        if columns <> [] then
+        if match columns with [] -> false | _ -> true then
           for j = j0 to j1 do
             let r = { Clip.xmin; xmax; ymin = j * cell; ymax = (j + 1) * cell } in
             let b = Geom.Builder.create () in
@@ -1935,7 +1935,7 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
     else (shape, None)
   in
   let simplified, fixes =
-    if tier.tolerance_px > 0. then
+    if tier.tolerance_px >. 0. then
       let on_grid =
         Option.map (fun (g, _) lon lat -> (Array.map (grid_x g) lon, Array.map (grid_y g) lat)) grid
       in
@@ -1947,13 +1947,13 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
   let px = pixel_m tier.detail_zoom in
   let too_small ((_, xs, ys, _, _) as shape) =
     if closed && fill then
-      tier.min_area_px > 0.
+      tier.min_area_px >. 0.
       && (not (tiles cls))
-      && area shape *. unit_m *. unit_m < tier.min_area_px *. px *. px
+      && area shape *. unit_m *. unit_m <. tier.min_area_px *. px *. px
     else
       let x0, y0, x1, y1 = bounds xs ys in
       let width = float (x1 - x0) *. unit_m and height = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) in
-      tier.drop_px > 0. && Float.max width height < tier.drop_px *. px
+      tier.drop_px >. 0. && Float.max width height <. tier.drop_px *. px
   in
   (* With a grid: the shape snapped to it (after simplification and the size test, on
      the coordinates of the source), then shattered on cells of the grid. *)
@@ -2220,7 +2220,7 @@ let row_key x0 y0 x1 y1 =
   E.func "row_key" Type.int [ (Type.int, x0); (Type.int, y0); (Type.int, x1); (Type.int, y1) ] box_key
 
 let transformed ?grid stats tier q =
-  let no_simplify = tier.tolerance_px <= 0. && tier.min_area_px <= 0. && tier.drop_px <= 0. in
+  let no_simplify = tier.tolerance_px <=. 0. && tier.min_area_px <=. 0. && tier.drop_px <=. 0. in
   let cell = int_of_float (Float.round (grid_m tier /. unit_m)) in
   let px = pixel_m tier.detail_zoom in
   let min_area_m2 = tier.min_area_px *. px *. px in
@@ -2258,18 +2258,18 @@ let transformed ?grid stats tier q =
              let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
              let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
              if closed && fill then
-               tier.min_area_px > 0.
+               tier.min_area_px >. 0.
                && (not (tiles cls))
                &&
                let w = float (x1 - x0 + 2) *. unit_m in
                let h = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) +. (2. *. unit_m) in
-               w *. h < min_area_m2
+               w *. h <. min_area_m2
              else
-               tier.drop_px > 0.
+               tier.drop_px >. 0.
                &&
                let w = float (x1 - x0) *. unit_m in
                let h = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) in
-               Float.max w h < drop_m
+               Float.max w h <. drop_m
            else false
          in
          fun row out ->
@@ -2295,7 +2295,7 @@ let transformed ?grid stats tier q =
                      Slice.get_int_array polygons_c row )
                  in
                  let pieces, cut = transform_full ~grid:(g, st.l_snap) ~topo:st.l_topo tier ~cls shape in
-                 if pieces = [] then st.l_dropped <- st.l_dropped + 1
+                 if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
                  else begin
                    if cut then st.l_shattered <- st.l_shattered + 1;
                    let source = no_simplify && has_box && not cut in
@@ -2389,7 +2389,7 @@ let transformed ?grid stats tier q =
                let pieces, cut = transform ~topo:st.l_topo tier ~cls shape in
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + nv_in;
-               if pieces = [] then st.l_dropped <- st.l_dropped + 1
+               if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
                else begin
                  if cut then st.l_shattered <- st.l_shattered + 1;
                  List.iter
@@ -2433,7 +2433,7 @@ let transformed ?grid stats tier q =
                let pieces, cut = transform ~topo:st.l_topo tier ~cls shape in
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + Array.length xs;
-               if pieces = [] then st.l_dropped <- st.l_dropped + 1
+               if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
                else begin
                  if cut then st.l_shattered <- st.l_shattered + 1;
                  List.iter

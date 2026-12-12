@@ -15,11 +15,11 @@ let union a b =
     max_y = Float.max a.max_y b.max_y;
   }
 
-let is_empty b = b.min_x > b.max_x || b.min_y > b.max_y
-let intersects a b = a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+let is_empty b = b.min_x >. b.max_x || b.min_y >. b.max_y
+let intersects a b = a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y && b.min_y <=. a.max_y
 
 let contains a b =
-  a.min_x <= b.min_x && b.max_x <= a.max_x && a.min_y <= b.min_y && b.max_y <= a.max_y
+  a.min_x <=. b.min_x && b.max_x <=. a.max_x && a.min_y <=. b.min_y && b.max_y <=. a.max_y
 
 type group = {
   cls : int;
@@ -202,10 +202,10 @@ let group_bounds t g =
     if not (is_break x) then begin
       let y = Array1.unsafe_get pts ((2 * q) + 1) in
       let gx = x +. ox and gy = y +. oy in
-      if gx < !min_x then min_x := gx;
-      if gx > !max_x then max_x := gx;
-      if gy < !min_y then min_y := gy;
-      if gy > !max_y then max_y := gy
+      if gx <. !min_x then min_x := gx;
+      if gx >. !max_x then max_x := gx;
+      if gy <. !min_y then min_y := gy;
+      if gy >. !max_y then max_y := gy
     end
   done;
   { min_x = !min_x; min_y = !min_y; max_x = !max_x; max_y = !max_y }

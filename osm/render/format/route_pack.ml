@@ -54,7 +54,7 @@ type header = {
 let count c name dtype =
   match Container.find c name with
   | None -> fail "missing section %s" name
-  | Some e when e.dtype <> dtype -> fail "section %s: element type %s" name (Container.dtype_name e.dtype)
+  | Some e when Container.dtype_code e.dtype <> Container.dtype_code dtype -> fail "section %s: element type %s" name (Container.dtype_name e.dtype)
   | Some e -> e.count
 
 let profiles_of c =
@@ -129,15 +129,15 @@ let read (src : Container.source) =
 let parse_groups spec profiles =
   let n = Array.length profiles in
   let groups = Array.make (n + 1) (-1) in
-  let parts = List.filter (( <> ) "") (String.split_on_char ';' spec) in
+  let parts = List.filter (fun s -> not (String.equal s "")) (String.split_on_char ';' spec) in
   List.iteri
     (fun g names ->
       List.iter
         (fun name ->
           let k =
-            if name = "length" then n
+            if String.equal name "length" then n
             else
-              match Array.find_index (( = ) name) profiles with
+              match Array.find_index (String.equal name) profiles with
               | Some k -> k
               | None -> failwith (Printf.sprintf "--groups: no profile %s" name)
           in
@@ -325,11 +325,11 @@ let defaults_chunk m k =
   if m.c_hybrid && c >= 0 then Some c else None
 
 let cells_in_box m g x0 y0 x1 y1 =
-  let meets a i = a.(i) <= x1 && a.(i + 2) >= x0 && a.(i + 1) <= y1 && a.(i + 3) >= y0 in
+  let meets a i = a.(i) <=. x1 && a.(i + 2) >=. x0 && a.(i + 1) <=. y1 && a.(i + 3) >=. y0 in
   List.filter
     (fun c ->
       (* Its bounding box, then one of its leaf boxes. *)
-      m.c_bbox.(4 * c) <= m.c_bbox.((4 * c) + 2)
+      m.c_bbox.(4 * c) <=. m.c_bbox.((4 * c) + 2)
       && meets m.c_bbox (4 * c)
       &&
       let rec any b = b < m.c_box_first.(c + 1) && (meets m.c_boxes (4 * b) || any (b + 1)) in

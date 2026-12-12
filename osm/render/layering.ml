@@ -13,8 +13,8 @@ let layered_names =
   ]
 
 let directed_names = [ "motorway"; "trunk"; "primary"; "secondary"; "tertiary"; "minor"; "pedestrian"; "service" ]
-let layered_table = Array.init Style.count (fun c -> List.mem (Style.name c) layered_names)
-let directed_table = Array.init Style.count (fun c -> List.mem (Style.name c) directed_names)
+let layered_table = Array.init Style.count (fun c -> List.exists (String.equal (Style.name c)) layered_names)
+let directed_table = Array.init Style.count (fun c -> List.exists (String.equal (Style.name c)) directed_names)
 let layered c = c >= 0 && c < Style.count && layered_table.(c)
 let directed c = c >= 0 && c < Style.count && directed_table.(c)
 
@@ -182,15 +182,15 @@ let least_zoom f =
       List.filter_map (fun (l : Style.layer) -> if f c l then Some l.paint.min_zoom else None) cls.layers)
   |> List.concat |> List.fold_left Float.min infinity
 
-let arrow_zoom = least_zoom (fun c (l : Style.layer) -> directed c && l.pass = Arrows)
-let casing_zoom = least_zoom (fun c (l : Style.layer) -> layered c && l.pass = Casing)
+let arrow_zoom = least_zoom (fun c (l : Style.layer) -> directed c && match l.pass with Arrows -> true | _ -> false)
+let casing_zoom = least_zoom (fun c (l : Style.layer) -> layered c && match l.pass with Casing -> true | _ -> false)
 
 let stack_zoom = 14.
 
 let tier_bucket ~max_zoom b =
-  let oneway = if max_zoom > arrow_zoom then b land oneway_bit else 0 in
+  let oneway = if max_zoom >. arrow_zoom then b land oneway_bit else 0 in
   let level = b land 3 in
-  let level = if max_zoom <= casing_zoom then 0 else if max_zoom <= stack_zoom then min level 1 else level in
+  let level = if max_zoom <=. casing_zoom then 0 else if max_zoom <=. stack_zoom then min level 1 else level in
   oneway lor level
 
 (* Bridges: a darker casing, as OSM Carto's (its bridges have a black one). *)
@@ -210,9 +210,13 @@ let layers () =
           List.filter_map
             (fun (l : Style.layer) ->
               let level = b land 3 and oneway = b land oneway_bit <> 0 in
-              if l.pass = Arrows && not oneway then None
+              if (match l.pass with Arrows -> true | _ -> false) && not oneway then None
               else
-                let paint = if l.pass = Casing && level > 0 then { l.paint with colour = darker l.paint.colour } else l.paint in
+                let paint =
+                  if (match l.pass with Casing -> true | _ -> false) && level > 0 then
+                    { l.paint with colour = darker l.paint.colour }
+                  else l.paint
+                in
                 Some
                   {
                     Map_format.Map_manifest.cls = c;

@@ -80,7 +80,7 @@ let locate xs ys idx m px py =
     let a = idx.(!i) and b = idx.(if !i + 1 = m then 0 else !i + 1) in
     let ax = xs.(a) and ay = ys.(a) and bx = xs.(b) and by = ys.(b) in
     if Pr.on_segment px py ax ay bx by then boundary := true
-    else if ay > py <> (by > py) then begin
+    else if not (Bool.equal (ay > py) (by > py)) then begin
       let o = Pr.orient ax ay bx by px py in
       if (ay < by && o > 0) || (ay > by && o < 0) then inside := not !inside
     end;
@@ -154,7 +154,7 @@ let locate_in l px py =
         let a = l.lidx.(i) and b = l.lidx.(if i + 1 = l.lm then 0 else i + 1) in
         let ax = l.lxs.(a) and ay = l.lys.(a) and bx = l.lxs.(b) and by = l.lys.(b) in
         if Pr.on_segment px py ax ay bx by then boundary := true
-        else if ay > py <> (by > py) then begin
+        else if not (Bool.equal (ay > py) (by > py)) then begin
           let o = Pr.orient ax ay bx by px py in
           if (ay < by && o > 0) || (ay > by && o < 0) then inside := not !inside
         end
@@ -775,7 +775,7 @@ let grid_defects xs ys (rings : int array array) f =
           (* A direction shared with [a] or [b] is an overlap, found above. *)
           let same x y = half a x = half a y && Pr.orient px py (fst x) (snd x) (fst y) (snd y) = 0 in
           if ha >= 0 && hc >= 0 && hd >= 0 && not (same b c || same b d) then begin
-            if before a c b <> before a d b then report (Interleave (r1, j1, r2, j2)) else report (Contact (r1, j1, r2, j2))
+            if not (Bool.equal (before a c b) (before a d b)) then report (Interleave (r1, j1, r2, j2)) else report (Contact (r1, j1, r2, j2))
           end
           else report (Contact (r1, j1, r2, j2))
         done
@@ -854,8 +854,8 @@ let dist2 t p a b =
   let dx = float (t.px.(b) - ax) and dy = float (t.py.(b) - ay) in
   let qx = float (t.px.(p) - ax) and qy = float (t.py.(p) - ay) in
   let d2 = (dx *. dx) +. (dy *. dy) and s = (dx *. qx) +. (dy *. qy) in
-  if d2 = 0. || s <= 0. then (qx *. qx) +. (qy *. qy)
-  else if s >= d2 then
+  if d2 =. 0. || s <=. 0. then (qx *. qx) +. (qy *. qy)
+  else if s >=. d2 then
     let ux = qx -. dx and uy = qy -. dy in
     (ux *. ux) +. (uy *. uy)
   else
@@ -1025,7 +1025,7 @@ let dp_stretch t ringix keep ~tol2 a b =
         let best = ref (-1) and best_d = ref (-1.) and v = ref (next t ringix u) in
         while !v <> w do
           let d = dist2 t !v u w in
-          if d > tol2 && d > !best_d then begin
+          if d >. tol2 && d >. !best_d then begin
             best_d := d;
             best := !v
           end;
@@ -1047,7 +1047,7 @@ let refine t ringix keep ~tol2 a =
   let best = ref (-1) and best_d = ref (-1.) and v = ref (next t ringix a) in
   while !v <> b do
     let d = dist2 t !v a b in
-    if d > !best_d then begin
+    if d >. !best_d then begin
       best_d := d;
       best := !v
     end;

@@ -81,7 +81,7 @@ let categories =
 let count = Array.length categories
 
 let index name =
-  let rec go i = if i = count then raise Not_found else if categories.(i).name = name then i else go (i + 1) in
+  let rec go i = if i = count then raise Not_found else if String.equal categories.(i).name name then i else go (i + 1) in
   go 0
 
 (* (key, value, category). *)
@@ -165,9 +165,18 @@ let food_shop = index "food_shop"
 let information = index "information"
 let parking = index "parking"
 let sports_centre = index "sports_centre"
-let by_pair : (string * string, int) Hashtbl.t =
-  let h = Hashtbl.create 256 in
-  List.iter (fun (k, v, cat) -> if not (Hashtbl.mem h (k, v)) then Hashtbl.add h (k, v) cat) table;
+module Str_pair_tbl = Hashtbl.Make (struct
+  type t = string * string
+
+  let equal (k1, v1) (k2, v2) = String.equal k1 k2 && String.equal v1 v2
+  let hash (k, v) = (String.hash k * 31) lxor String.hash v
+end)
+
+module Int_tbl = Hashtbl.Make (Int)
+
+let by_pair : int Str_pair_tbl.t =
+  let h = Str_pair_tbl.create 256 in
+  List.iter (fun (k, v, cat) -> if not (Str_pair_tbl.mem h (k, v)) then Str_pair_tbl.add h (k, v) cat) table;
   h
 
 let rec assoc (key : string) = function
@@ -189,13 +198,14 @@ let classify ~named tags =
   List.iter
     (fun (k, v) ->
       let cat =
-        match Hashtbl.find_opt by_pair (k, v) with
+        match Str_pair_tbl.find_opt by_pair (k, v) with
         | Some cat when cat = information -> (
             (* Boards, guideposts and maps are street furniture. *)
             match assoc "information" tags with Some ("office" | "visitor_centre") -> cat | _ -> -1)
-        | Some cat when cat = sports_centre && k = "leisure" && v = "swimming_pool" -> if not_public tags then -1 else cat
+        | Some cat when cat = sports_centre && String.equal k "leisure" && String.equal v "swimming_pool" ->
+            if not_public tags then -1 else cat
         | Some cat -> cat
-        | None -> if k = "shop" && List.mem v food_shops then food_shop else -1
+        | None -> if String.equal k "shop" && List.exists (String.equal v) food_shops then food_shop else -1
       in
       if cat >= 0 && better cat !best then best := cat)
     tags;
@@ -210,11 +220,11 @@ module C = Engine.Slice.String_list_codes
 let compile ~keys:kc ~values:vc =
   (* The pairs of the table as codes of these dictionaries (a pair absent from either is
      in no row), and the code of [shop]. *)
-  let pairs = Hashtbl.create 256 in
+  let pairs = Int_tbl.create 256 in
   List.iter
     (fun (k, v, _) ->
       let a = C.find_code kc k and b = C.find_code vc v in
-      if a >= 0 && b >= 0 then Hashtbl.replace pairs ((a lsl 31) lor b) ())
+      if a >= 0 && b >= 0 then Int_tbl.replace pairs ((a lsl 31) lor b) ())
     table;
   let k_shop = C.find_code kc "shop" in
   fun row ->
@@ -223,7 +233,7 @@ let compile ~keys:kc ~values:vc =
       j < k1
       &&
       let k = C.code kc j in
-      (k_shop >= 0 && k = k_shop) || Hashtbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0))) || go (j + 1)
+      (k_shop >= 0 && k = k_shop) || Int_tbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0))) || go (j + 1)
     in
     go k0
 
@@ -231,7 +241,7 @@ let unnamed_parking_m2 = 2500.
 
 let large_parking ~area_m2 ~lat =
   let c = Float.cos (float lat *. 1e-7 *. Float.pi /. 180.) in
-  area_m2 *. c *. c >= unnamed_parking_m2
+  area_m2 *. c *. c >=. unnamed_parking_m2
 
 let group_zoom = function 1 -> 14. | 2 -> 15.5 | _ -> 17.
 
@@ -242,11 +252,11 @@ let priority ~cat ~group ~named ~area_m2 =
     decr first
   done;
   let rank = cat - !first in
-  let size = if area_m2 > 1. then min 499 (int_of_float (Float.log2 area_m2 *. 16.)) else 0 in
+  let size = if area_m2 >. 1. then min 499 (int_of_float (Float.log2 area_m2 *. 16.)) else 0 in
   900_000 - (group * 100_000) - (rank * 1_000) + (if named then 500 else 0) + size
 
 let set_count = 2
-let set_of_zoom z = if z >= 17. then 1 else 0
+let set_of_zoom z = if z >=. 17. then 1 else 0
 let set_bounds = function 0 -> (neg_infinity, 17.) | _ -> (17., infinity)
 let set_load_zoom = function 0 -> 0. | _ -> 16.5
 
@@ -258,7 +268,7 @@ let icon_index name =
     if i = n then raise Not_found
     else
       let nm, _, _ = icons.(i) in
-      if nm = name then i else go (i + 1)
+      if String.equal nm name then i else go (i + 1)
   in
   go 0
 
@@ -300,5 +310,5 @@ let utf8_length s =
 
 let reach_px ~text =
   let icon = icon_px +. (2. *. icon_halo_px) in
-  let text_w = if text = "" then 0. else gap_px +. (0.62 *. size_px *. float (utf8_length text)) +. (2. *. halo_px) +. 2. in
+  let text_w = if String.equal text "" then 0. else gap_px +. (0.62 *. size_px *. float (utf8_length text)) +. (2. *. halo_px) +. 2. in
   ((icon /. 2.) +. text_w +. padding_px +. 2., (Float.max icon ((size_px *. 1.5) +. (2. *. halo_px) +. 2.) /. 2.) +. padding_px +. 1.)
