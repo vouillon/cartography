@@ -92,6 +92,7 @@ type t = {
 val magic : string
 val version : int
 
+val to_bytes_with : blit:(bytes -> int -> Container.payload -> unit) -> t -> bytes
 val to_bytes : t -> bytes
 
 val read : Container.source -> t

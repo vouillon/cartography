@@ -128,6 +128,7 @@ val info_piece : int32 -> bool
 
 (** {1 Reading and writing} *)
 
+val to_bytes_with : blit:(bytes -> int -> Container.payload -> unit) -> t -> bytes
 val to_bytes : t -> bytes
 
 val read : Container.source -> t

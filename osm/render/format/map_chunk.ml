@@ -77,27 +77,40 @@ let info_piece i = (Int32.to_int i lsr 14) land 1 = 1
 (* ---- Writing ---- *)
 
 let group_ints = 8
-let i32_of_list l = Array1.of_array int32 c_layout (Array.of_list (List.map Int32.of_int l))
 
-let to_bytes t =
+let to_bytes_with ~blit t =
   let b = t.box in
-  let header = Array1.of_array float64 c_layout [| float t.tier; t.origin_x; t.origin_y; b.min_x; b.min_y; b.max_x; b.max_y; 0. |] in
-  let groups =
-    i32_of_list
-      (List.concat_map
-         (fun g ->
-           [
-             g.cls; g.bucket; g.point_first; g.point_count; g.index_first; g.index_count; g.feature_first;
-             g.feature_count;
-           ])
-         (Array.to_list t.groups))
-  in
-  Container.to_bytes ~magic ~version
+  let header = Array1.create float64 c_layout 8 in
+  Array1.unsafe_set header 0 (float t.tier);
+  Array1.unsafe_set header 1 t.origin_x;
+  Array1.unsafe_set header 2 t.origin_y;
+  Array1.unsafe_set header 3 b.min_x;
+  Array1.unsafe_set header 4 b.min_y;
+  Array1.unsafe_set header 5 b.max_x;
+  Array1.unsafe_set header 6 b.max_y;
+  Array1.unsafe_set header 7 0.;
+  let ng = Array.length t.groups in
+  let groups = Array1.create int32 c_layout (ng * group_ints) in
+  for k = 0 to ng - 1 do
+    let g = Array.unsafe_get t.groups k in
+    let o = k * group_ints in
+    Array1.unsafe_set groups o (Int32.of_int g.cls);
+    Array1.unsafe_set groups (o + 1) (Int32.of_int g.bucket);
+    Array1.unsafe_set groups (o + 2) (Int32.of_int g.point_first);
+    Array1.unsafe_set groups (o + 3) (Int32.of_int g.point_count);
+    Array1.unsafe_set groups (o + 4) (Int32.of_int g.index_first);
+    Array1.unsafe_set groups (o + 5) (Int32.of_int g.index_count);
+    Array1.unsafe_set groups (o + 6) (Int32.of_int g.feature_first);
+    Array1.unsafe_set groups (o + 7) (Int32.of_int g.feature_count)
+  done;
+  Container.to_bytes_with ~blit ~magic ~version
     [
       ("chunk", Container.F64 header); ("points", F32 t.points); ("groups", I32 groups);
       ("tri_topology", Bytes t.coded.topology); ("tri_bits", Bytes t.coded.bits); ("feat_point", I32 t.feat_point);
       ("feat_info", I32 t.feat_info); ("feat_id", F64 t.feat_id);
     ]
+
+let to_bytes t = to_bytes_with ~blit:Container.blit_payload t
 
 (* ---- Checking ---- *)
 

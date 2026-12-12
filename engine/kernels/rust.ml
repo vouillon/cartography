@@ -1907,3 +1907,36 @@ let merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx
     base lim
     (if is_left then 1 else 0)
     lrows rrows state
+
+external blit_f32_to_bytes_unsafe :
+  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> int -> unit
+  = "caml_osmk_blit_f32_to_bytes"
+[@@noalloc]
+
+external blit_i32_to_bytes_unsafe :
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> int -> unit
+  = "caml_osmk_blit_i32_to_bytes"
+[@@noalloc]
+
+external blit_f64_to_bytes_unsafe :
+  (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> int -> unit
+  = "caml_osmk_blit_f64_to_bytes"
+[@@noalloc]
+
+let blit_f32_to_bytes src dst ~off =
+  let n = Bigarray.Array1.dim src in
+  if off < 0 || off + (4 * n) > Bytes.length dst then invalid_arg "blit_f32_to_bytes: range";
+  if Sys.big_endian then Reference.blit_f32_to_bytes src dst ~off
+  else blit_f32_to_bytes_unsafe src dst off
+
+let blit_i32_to_bytes src dst ~off =
+  let n = Bigarray.Array1.dim src in
+  if off < 0 || off + (4 * n) > Bytes.length dst then invalid_arg "blit_i32_to_bytes: range";
+  if Sys.big_endian then Reference.blit_i32_to_bytes src dst ~off
+  else blit_i32_to_bytes_unsafe src dst off
+
+let blit_f64_to_bytes src dst ~off =
+  let n = Bigarray.Array1.dim src in
+  if off < 0 || off + (8 * n) > Bytes.length dst then invalid_arg "blit_f64_to_bytes: range";
+  if Sys.big_endian then Reference.blit_f64_to_bytes src dst ~off
+  else blit_f64_to_bytes_unsafe src dst off

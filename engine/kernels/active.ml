@@ -664,3 +664,18 @@ let merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx
   | Rust ->
       Rust.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
         ~base ~lim ~is_left ~lrows ~rrows ~state
+
+let blit_f32_to_bytes src dst ~off =
+  match !impl with
+  | Ocaml -> Reference.blit_f32_to_bytes src dst ~off
+  | Rust -> Rust.blit_f32_to_bytes src dst ~off
+
+let blit_i32_to_bytes src dst ~off =
+  match !impl with
+  | Ocaml -> Reference.blit_i32_to_bytes src dst ~off
+  | Rust -> Rust.blit_i32_to_bytes src dst ~off
+
+let blit_f64_to_bytes src dst ~off =
+  match !impl with
+  | Ocaml -> Reference.blit_f64_to_bytes src dst ~off
+  | Rust -> Rust.blit_f64_to_bytes src dst ~off

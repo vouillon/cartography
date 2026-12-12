@@ -46,6 +46,12 @@ type payload =
   | F32 of float32s
   | F64 of float64s
 
+val blit_payload : bytes -> int -> payload -> unit
+(** Writes [payload] in little-endian wire format at byte offset [off] of [b]. *)
+
+val to_bytes_with : blit:(bytes -> int -> payload -> unit) -> magic:string -> version:int -> (string * payload) list -> bytes
+(** Like {!to_bytes}, using [blit] to write each section payload into the output buffer. *)
+
 val to_bytes : magic:string -> version:int -> (string * payload) list -> bytes
 (** The whole file. Section names are at most 24 bytes and distinct.
     @raise Invalid_argument otherwise, or if the magic is not 8 bytes. *)

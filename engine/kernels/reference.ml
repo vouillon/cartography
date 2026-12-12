@@ -2659,3 +2659,27 @@ let merge_inner_left ~(lx64 : Engine_buffer.int64s) ~(lx32 : Engine_buffer.int32
   state.(6) <- !out_n;
   state.(7) <- !need;
   !reason
+
+let blit_f32_to_bytes (src : (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    dst ~off =
+  let n = A.dim src in
+  if off < 0 || off + (4 * n) > Bytes.length dst then invalid_arg "blit_f32_to_bytes: range";
+  for i = 0 to n - 1 do
+    Bytes.set_int32_le dst (off + (4 * i)) (Int32.bits_of_float (A.unsafe_get src i))
+  done
+
+let blit_i32_to_bytes (src : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    dst ~off =
+  let n = A.dim src in
+  if off < 0 || off + (4 * n) > Bytes.length dst then invalid_arg "blit_i32_to_bytes: range";
+  for i = 0 to n - 1 do
+    Bytes.set_int32_le dst (off + (4 * i)) (A.unsafe_get src i)
+  done
+
+let blit_f64_to_bytes (src : (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    dst ~off =
+  let n = A.dim src in
+  if off < 0 || off + (8 * n) > Bytes.length dst then invalid_arg "blit_f64_to_bytes: range";
+  for i = 0 to n - 1 do
+    Bytes.set_int64_le dst (off + (8 * i)) (Int64.bits_of_float (A.unsafe_get src i))
+  done

@@ -52,35 +52,47 @@ let compare_label a b =
 
 let zoom_code z = if z = infinity then no_zoom else int_of_float (Float.round (z *. 100.))
 
-let to_bytes t =
+let to_bytes_with ~blit t =
   let b = t.box in
-  let header =
-    Array1.of_array float64 c_layout [| float t.tier; t.origin_x; t.origin_y; b.min_x; b.min_y; b.max_x; b.max_y; 0. |]
-  in
+  let header = Array1.create float64 c_layout 8 in
+  Array1.unsafe_set header 0 (float t.tier);
+  Array1.unsafe_set header 1 t.origin_x;
+  Array1.unsafe_set header 2 t.origin_y;
+  Array1.unsafe_set header 3 b.min_x;
+  Array1.unsafe_set header 4 b.min_y;
+  Array1.unsafe_set header 5 b.max_x;
+  Array1.unsafe_set header 6 b.max_y;
+  Array1.unsafe_set header 7 0.;
+  let n = Array.length t.labels in
   let buf = Buffer.create 4096 in
-  let ints = Array.make (label_ints * Array.length t.labels) 0l in
-  let ids = Array.make (2 * Array.length t.labels) 0. in
-  Array.iteri
-    (fun i l ->
-      let first = Buffer.length buf in
-      Buffer.add_string buf l.text;
-      List.iteri
-        (fun j v -> ints.((i * label_ints) + j) <- Int32.of_int v)
-        [
-          l.cls; l.priority; zoom_code l.min_zoom; zoom_code l.max_zoom; first; String.length l.text; l.point_first;
-          l.point_count;
-        ];
-      ids.(2 * i) <- l.id;
-      ids.((2 * i) + 1) <- float ((l.piece * 4) + l.osm_type))
-    t.labels;
-  Container.to_bytes ~magic ~version
+  let ints = Array1.create int32 c_layout (label_ints * n) in
+  let ids = Array1.create float64 c_layout (2 * n) in
+  for i = 0 to n - 1 do
+    let l = Array.unsafe_get t.labels i in
+    let first = Buffer.length buf in
+    Buffer.add_string buf l.text;
+    let o = i * label_ints in
+    Array1.unsafe_set ints o (Int32.of_int l.cls);
+    Array1.unsafe_set ints (o + 1) (Int32.of_int l.priority);
+    Array1.unsafe_set ints (o + 2) (Int32.of_int (zoom_code l.min_zoom));
+    Array1.unsafe_set ints (o + 3) (Int32.of_int (zoom_code l.max_zoom));
+    Array1.unsafe_set ints (o + 4) (Int32.of_int first);
+    Array1.unsafe_set ints (o + 5) (Int32.of_int (String.length l.text));
+    Array1.unsafe_set ints (o + 6) (Int32.of_int l.point_first);
+    Array1.unsafe_set ints (o + 7) (Int32.of_int l.point_count);
+    Array1.unsafe_set ids (2 * i) l.id;
+    Array1.unsafe_set ids ((2 * i) + 1) (float ((l.piece * 4) + l.osm_type))
+  done;
+  Container.to_bytes_with ~blit ~magic ~version
     [
       ("chunk", Container.F64 header);
-      ("labels", I32 (Array1.of_array int32 c_layout ints));
-      ("label_id", F64 (Array1.of_array float64 c_layout ids));
+      ("labels", I32 ints);
+      ("label_id", F64 ids);
       ("points", F32 t.points);
       ("text", Bytes (Buffer.contents buf));
     ]
+
+let to_bytes t = to_bytes_with ~blit:Container.blit_payload t
 
 (* ---- Checking ---- *)
 

@@ -152,24 +152,49 @@ let jump_factor = 2.
    jump, [margin] the side of the square in the boxes' units. Only the gap counts: the box
    is grown to the row's nearest point, not to the whole row (a row as large as a cell
    next to a chunk of small rows is no jump). *)
+let[@inline always] fmin (a : float) (b : float) = if a < b then a else b
+let[@inline always] fmax (a : float) (b : float) = if a > b then a else b
+
 let jump ~margin (x0, y0, x1, y1) (a0, b0, a1, b1) =
   let area x0 y0 x1 y1 = (x1 -. x0 +. margin) *. (y1 -. y0 +. margin) in
-  area (Float.min x0 a1) (Float.min y0 b1) (Float.max x1 a0) (Float.max y1 b0) > jump_factor *. area x0 y0 x1 y1
+  area (fmin x0 a1) (fmin y0 b1) (fmax x1 a0) (fmax y1 b0) > jump_factor *. area x0 y0 x1 y1
 
 let jump_margin ~format_v3 ~index (tr : Tiers.tier) =
   jump_px *. Tiers.pixel_m tr.detail_zoom /. if format_v3 then v3_quantum index else 1.
 
-let feature_box f =
+let project_and_box ~format_v3 frame (lons : int array) (lats : int array) =
+  let n = Array.length lons in
+  if Array.length lats <> n then invalid_arg "Chunk_build.project_and_box";
+  let xs = Array.create_float n and ys = Array.create_float n in
   let x0 = ref infinity and y0 = ref infinity and x1 = ref neg_infinity and y1 = ref neg_infinity in
-  Array.iteri
-    (fun i x ->
-      let y = f.ys.(i) in
+  if format_v3 then
+    for i = 0 to n - 1 do
+      let x = float (Array.unsafe_get lons i) and y = float (Array.unsafe_get lats i) in
+      Array.unsafe_set xs i x;
+      Array.unsafe_set ys i y;
       if x < !x0 then x0 := x;
       if x > !x1 then x1 := x;
       if y < !y0 then y0 := y;
-      if y > !y1 then y1 := y)
-    f.xs;
-  (!x0, !y0, !x1, !y1)
+      if y > !y1 then y1 := y
+    done
+  else
+    for i = 0 to n - 1 do
+      let x = Map_pack.x_of_lon frame (Array.unsafe_get lons i)
+      and y = Map_pack.y_of_lat frame (Array.unsafe_get lats i) in
+      Array.unsafe_set xs i x;
+      Array.unsafe_set ys i y;
+      if x < !x0 then x0 := x;
+      if x > !x1 then x1 := x;
+      if y < !y0 then y0 := y;
+      if y > !y1 then y1 := y
+    done;
+  (xs, ys, (!x0, !y0, !x1, !y1))
+
+let fast_blit_payload b off = function
+  | Container.F32 a -> Engine_kernels.Active.blit_f32_to_bytes a b ~off
+  | Container.U32 a | Container.I32 a -> Engine_kernels.Active.blit_i32_to_bytes a b ~off
+  | Container.F64 a -> Engine_kernels.Active.blit_f64_to_bytes a b ~off
+  | p -> Container.blit_payload b off p
 
 (* ---- Growable arrays ---- *)
 
@@ -192,8 +217,6 @@ module Grow = struct
 end
 
 (* ---- One chunk ---- *)
-
-let round32 x = Int32.float_of_bits (Int32.bits_of_float x)
 
 (* Coded features, and those left explicit by reason. *)
 type coded_stats = { mutable coded : int; explicit : int array (* by Tri_codec.failures *) }
@@ -241,29 +264,18 @@ let v3_layout ~cls features =
    feature. Measured larger (see bench/m10-france.md, "Map chunk v3, phase 2"). *)
 let raw_ring_parts = false
 
-let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
+let encode_v3 ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats features : Map_chunk_v3.t =
   (* The features' coordinates are grid integers (as floats). Origin: the middle of
      their bounds, on the grid, as Map_chunk_v3.of_chunk. *)
-  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
-  List.iter
-    (fun f ->
-      Array.iteri
-        (fun i x ->
-          let x = int_of_float x and y = int_of_float f.ys.(i) in
-          if x < !x0 then x0 := x;
-          if x > !x1 then x1 := x;
-          if y < !y0 then y0 := y;
-          if y > !y1 then y1 := y)
-        f.xs)
-    features;
-  let oxq = Float.to_int (Float.round (float (!x0 + !x1) /. 2.))
-  and oyq = Float.to_int (Float.round (float (!y0 + !y1) /. 2.)) in
+  let x0 = int_of_float bx0 and y0 = int_of_float by0 and x1 = int_of_float bx1 and y1 = int_of_float by1 in
+  let oxq = Float.to_int (Float.round (float (x0 + x1) /. 2.))
+  and oyq = Float.to_int (Float.round (float (y0 + y1) /. 2.)) in
   let box =
     {
-      Map_chunk.min_x = float !x0 *. quantum;
-      min_y = float !y0 *. quantum;
-      max_x = float !x1 *. quantum;
-      max_y = float !y1 *. quantum;
+      Map_chunk.min_x = float x0 *. quantum;
+      min_y = float y0 *. quantum;
+      max_x = float x1 *. quantum;
+      max_y = float y1 *. quantum;
     }
   in
   let features =
@@ -280,6 +292,7 @@ let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
   let part_lens = Ints.create () and deltas = Ints.create_n (2 * nv) and multi = Ints.create () in
   let writer = Tri_codec.writer () in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
+  let at_buf = ref [||] in
   (* The runs of features of one group (the features are sorted by group). *)
   let rec run c b acc = function
     | f :: rest when f.cls = c && f.bucket = b -> run c b (f :: acc) rest
@@ -305,10 +318,23 @@ let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
             feat_info.(k) <- Map_chunk_v3.info_code f.osm_type ~piece:f.piece;
             feat_id.(k) <- Int64.of_int f.osm_id;
             let first_point = !n_points in
-            let at = Array.make (Array.length f.xs) 0 in
+            let np = Array.length f.parts - 1 in
+            let nt = Array.length f.triangles in
+            let need_at =
+              nt > 0 && not (layout = Raw && np > 0 && Array.unsafe_get f.parts 0 = 0)
+            in
+            let at =
+              if need_at then begin
+                let n = Array.length f.xs in
+                if Array.length !at_buf < n then at_buf := Array.make n 0;
+                !at_buf
+              end
+              else [||]
+            in
             let px = ref 0 and py = ref 0 and first = ref true and nparts = ref 0 in
             let store v =
-              let x = int_of_float f.xs.(v) - oxq and y = int_of_float f.ys.(v) - oyq in
+              let x = int_of_float (Array.unsafe_get f.xs v) - oxq
+              and y = int_of_float (Array.unsafe_get f.ys v) - oyq in
               if !first then begin
                 anchors.(2 * k) <- x - !ax;
                 anchors.((2 * k) + 1) <- y - !ay;
@@ -323,35 +349,46 @@ let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
               px := x;
               py := y
             in
-            let np = Array.length f.parts - 1 in
             (match layout with
             | Raw ->
                 let part a e =
                   Ints.add part_lens (e - a);
                   incr nparts;
-                  for v = a to e - 1 do
-                    at.(v) <- !n_points;
-                    incr n_points;
-                    store v
-                  done
+                  if need_at then
+                    for v = a to e - 1 do
+                      Array.unsafe_set at v !n_points;
+                      incr n_points;
+                      store v
+                    done
+                  else
+                    for v = a to e - 1 do
+                      incr n_points;
+                      store v
+                    done
                 in
                 if raw_ring_parts then
                   for r = 0 to np - 1 do
-                    part f.parts.(r) f.parts.(r + 1)
+                    part (Array.unsafe_get f.parts r) (Array.unsafe_get f.parts (r + 1))
                   done
-                else part f.parts.(0) f.parts.(np)
+                else part (Array.unsafe_get f.parts 0) (Array.unsafe_get f.parts np)
             | Closed | Open ->
                 for r = 0 to np - 1 do
-                  let a = f.parts.(r) and e = f.parts.(r + 1) in
+                  let a = Array.unsafe_get f.parts r and e = Array.unsafe_get f.parts (r + 1) in
                   (* An outline in an Open group: its closing vertex stored. *)
                   let closing = f.closed && layout = Open in
                   Ints.add part_lens (e - a + if closing then 1 else 0);
                   incr nparts;
-                  for v = a to e - 1 do
-                    at.(v) <- !n_points;
-                    incr n_points;
-                    store v
-                  done;
+                  if need_at then
+                    for v = a to e - 1 do
+                      Array.unsafe_set at v !n_points;
+                      incr n_points;
+                      store v
+                    done
+                  else
+                    for v = a to e - 1 do
+                      incr n_points;
+                      store v
+                    done;
                   if closing then store a;
                   (* Closing vertex (stored or not) and break. *)
                   n_points := !n_points + if f.closed then 2 else 1
@@ -360,8 +397,19 @@ let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
               Ints.add multi k;
               Ints.add multi (!nparts - 1)
             end;
-            n_indices := !n_indices + Array.length f.triangles;
-            pending := Array.map (fun v -> at.(v) - first_point) f.triangles :: !pending)
+            n_indices := !n_indices + nt;
+            let remapped =
+              if nt = 0 then [||]
+              else if not need_at then f.triangles
+              else begin
+                let out = Array.make nt 0 in
+                for i = 0 to nt - 1 do
+                  Array.unsafe_set out i (Array.unsafe_get at (Array.unsafe_get f.triangles i) - first_point)
+                done;
+                out
+              end
+            in
+            pending := remapped :: !pending)
           fs;
         if !n_indices > i0 then
           List.iter
@@ -404,16 +452,9 @@ let encode_v3 ~tier ~quantum ~coded_stats features : Map_chunk_v3.t =
     feat_id;
   }
 
-let encode ~tier ~coded_stats features : Map_chunk.t =
+let encode ~tier ~bounds:(bx0, by0, bx1, by1) ~coded_stats features : Map_chunk.t =
   (* Origin: the centre of the features' bounds, rounded to the metre. *)
-  let b = ref Map_chunk.empty_box in
-  List.iter
-    (fun f ->
-      Array.iteri
-        (fun i x -> b := Map_chunk.union !b { min_x = x; min_y = f.ys.(i); max_x = x; max_y = f.ys.(i) })
-        f.xs)
-    features;
-  let ox = Float.round ((!b.min_x +. !b.max_x) /. 2.) and oy = Float.round ((!b.min_y +. !b.max_y) /. 2.) in
+  let ox = Float.round ((bx0 +. bx1) /. 2.) and oy = Float.round ((by0 +. by1) /. 2.) in
   let features =
     List.stable_sort
       (fun a b ->
@@ -421,96 +462,170 @@ let encode ~tier ~coded_stats features : Map_chunk.t =
         if c <> 0 then c else Int.compare a.bucket b.bucket)
       features
   in
-  let total_points = List.fold_left (fun n f -> n + f.points) 0 features in
-  let pts = Grow.create 0. in
-  let fp = Grow.create 0 and fi = Grow.create 0l and fid = Grow.create 0. in
-  let box = ref Map_chunk.empty_box in
-  let point x y =
-    let x = round32 (x -. ox) and y = round32 (y -. oy) in
-    Grow.add pts x;
-    Grow.add pts y;
-    box := Map_chunk.union !box { min_x = x +. ox; min_y = y +. oy; max_x = x +. ox; max_y = y +. oy }
+  let total_points, nf =
+    List.fold_left (fun (np, nf) f -> (np + f.points, nf + 1)) (0, 0) features
   in
-  let break () =
-    Grow.add pts Map_pack.break;
-    Grow.add pts Map_pack.break
+  let points : Map_chunk.float32s =
+    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * total_points)
   in
+  let feat_point : Map_chunk.int32s = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout nf in
+  let feat_info : Map_chunk.int32s = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout nf in
+  let feat_id : Map_chunk.float64s = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout nf in
+  let b_min_x = ref infinity and b_min_y = ref infinity in
+  let b_max_x = ref neg_infinity and b_max_y = ref neg_infinity in
+  let p_idx = ref 0 and f_idx = ref 0 in
+  let at_buf = ref [||] in
   let groups = ref [] in
-  let current = ref None in
+  let cur_cls = ref (-1) and cur_bucket = ref (-1) in
+  let cur_p0 = ref 0 and cur_i0 = ref 0 and cur_f0 = ref 0 in
   (* Coded triangles: the features of a group with triangles, in order (points relative to
      the feature's first one). *)
   let writer = Tri_codec.writer () and pending = ref [] and n_indices = ref 0 in
   let close_group () =
-    match !current with
-    | None -> ()
-    | Some (cls, bucket, p0, i0, f0) ->
-        if !n_indices > i0 then
-          List.iter
-            (fun tris ->
-              match Tri_codec.add_feature writer tris with
-              | None -> if Array.length tris > 0 then coded_stats.coded <- coded_stats.coded + 1
-              | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1)
-            (List.rev !pending);
-        pending := [];
-        groups :=
-          {
-            Map_chunk.cls;
-            bucket;
-            point_first = p0;
-            point_count = (Grow.length pts / 2) - p0;
-            index_first = i0;
-            index_count = !n_indices - i0;
-            feature_first = f0;
-            feature_count = Grow.length fp - f0;
-          }
-          :: !groups
+    if !cur_cls >= 0 then begin
+      if !n_indices > !cur_i0 then
+        List.iter
+          (fun tris ->
+            match Tri_codec.add_feature writer tris with
+            | None -> if Array.length tris > 0 then coded_stats.coded <- coded_stats.coded + 1
+            | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1)
+          (List.rev !pending);
+      pending := [];
+      groups :=
+        {
+          Map_chunk.cls = !cur_cls;
+          bucket = !cur_bucket;
+          point_first = !cur_p0;
+          point_count = !p_idx - !cur_p0;
+          index_first = !cur_i0;
+          index_count = !n_indices - !cur_i0;
+          feature_first = !cur_f0;
+          feature_count = !f_idx - !cur_f0;
+        }
+        :: !groups
+    end
   in
-  List.iter
-    (fun f ->
-      (match !current with
-      | Some (c, bk, _, _, _) when c = f.cls && bk = f.bucket -> ()
-      | _ ->
+  let rec loop = function
+    | [] -> ()
+    | f :: rest ->
+        if !cur_cls <> f.cls || !cur_bucket <> f.bucket then begin
           close_group ();
-          current := Some (f.cls, f.bucket, Grow.length pts / 2, !n_indices, Grow.length fp));
-      let first_point = Grow.length pts / 2 in
-      Grow.add fp first_point;
-      Grow.add fi (Map_chunk.info ~cls:f.cls ~bucket:f.bucket ~osm_type:f.osm_type ~piece:f.piece);
-      Grow.add fid (float f.osm_id);
-      let stroke = Style.has_stroke f.cls in
-      (* Chunk point of each vertex of the feature. *)
-      let at = Array.make (Array.length f.xs) 0 in
-      for k = 0 to Array.length f.parts - 2 do
-        let a = f.parts.(k) and e = f.parts.(k + 1) in
-        for v = a to e - 1 do
-          at.(v) <- Grow.length pts / 2;
-          point f.xs.(v) f.ys.(v)
-        done;
-        if f.closed then begin
-          if stroke then begin
-            point f.xs.(a) f.ys.(a);
-            break ()
+          cur_cls := f.cls;
+          cur_bucket := f.bucket;
+          cur_p0 := !p_idx;
+          cur_i0 := !n_indices;
+          cur_f0 := !f_idx
+        end;
+        let first_point = !p_idx in
+        let fi = !f_idx in
+        f_idx := fi + 1;
+        Bigarray.Array1.unsafe_set feat_point fi (Int32.of_int first_point);
+        Bigarray.Array1.unsafe_set feat_info fi
+          (Map_chunk.info ~cls:f.cls ~bucket:f.bucket ~osm_type:f.osm_type ~piece:f.piece);
+        Bigarray.Array1.unsafe_set feat_id fi (float f.osm_id);
+        let stroke = Style.has_stroke f.cls in
+        let xs = f.xs and ys = f.ys and parts = f.parts and tris = f.triangles in
+        let nt = Array.length tris in
+        let np = Array.length parts - 1 in
+        let need_at =
+          nt > 0 && not (f.closed && not stroke && np > 0 && Array.unsafe_get parts 0 = 0)
+        in
+        let at =
+          if need_at then begin
+            let nv = Array.length xs in
+            if Array.length !at_buf < nv then at_buf := Array.make nv 0;
+            !at_buf
           end
-        end
-        else break ()
-      done;
-      n_indices := !n_indices + Array.length f.triangles;
-      pending := Array.map (fun v -> at.(v) - first_point) f.triangles :: !pending)
-    features;
+          else [||]
+        in
+        let p = ref first_point in
+        for k = 0 to np - 1 do
+          let a = Array.unsafe_get parts k and e = Array.unsafe_get parts (k + 1) in
+          if need_at then
+            for v = a to e - 1 do
+              let cur = !p in
+              Array.unsafe_set at v cur;
+              let j = cur lsl 1 in
+              Bigarray.Array1.unsafe_set points j (Array.unsafe_get xs v -. ox);
+              Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys v -. oy);
+              let gx = Bigarray.Array1.unsafe_get points j +. ox
+              and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
+              if gx < !b_min_x then b_min_x := gx;
+              if gx > !b_max_x then b_max_x := gx;
+              if gy < !b_min_y then b_min_y := gy;
+              if gy > !b_max_y then b_max_y := gy;
+              p := cur + 1
+            done
+          else
+            for v = a to e - 1 do
+              let cur = !p in
+              let j = cur lsl 1 in
+              Bigarray.Array1.unsafe_set points j (Array.unsafe_get xs v -. ox);
+              Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys v -. oy);
+              let gx = Bigarray.Array1.unsafe_get points j +. ox
+              and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
+              if gx < !b_min_x then b_min_x := gx;
+              if gx > !b_max_x then b_max_x := gx;
+              if gy < !b_min_y then b_min_y := gy;
+              if gy > !b_max_y then b_max_y := gy;
+              p := cur + 1
+            done;
+          if f.closed then begin
+            if stroke then begin
+              let cur = !p in
+              let j = cur lsl 1 in
+              Bigarray.Array1.unsafe_set points j (Array.unsafe_get xs a -. ox);
+              Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys a -. oy);
+              let gx = Bigarray.Array1.unsafe_get points j +. ox
+              and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
+              if gx < !b_min_x then b_min_x := gx;
+              if gx > !b_max_x then b_max_x := gx;
+              if gy < !b_min_y then b_min_y := gy;
+              if gy > !b_max_y then b_max_y := gy;
+              let j2 = j + 2 in
+              Bigarray.Array1.unsafe_set points j2 Map_pack.break;
+              Bigarray.Array1.unsafe_set points (j2 + 1) Map_pack.break;
+              p := cur + 2
+            end
+          end
+          else begin
+            let cur = !p in
+            let j = cur lsl 1 in
+            Bigarray.Array1.unsafe_set points j Map_pack.break;
+            Bigarray.Array1.unsafe_set points (j + 1) Map_pack.break;
+            p := cur + 1
+          end
+        done;
+        p_idx := !p;
+        n_indices := !n_indices + nt;
+        let remapped =
+          if nt = 0 then [||]
+          else if not need_at then tris
+          else begin
+            let out = Array.make nt 0 in
+            for i = 0 to nt - 1 do
+              Array.unsafe_set out i (Array.unsafe_get at (Array.unsafe_get tris i) - first_point)
+            done;
+            out
+          end
+        in
+        pending := remapped :: !pending;
+        loop rest
+  in
+  loop features;
   close_group ();
-  assert (Grow.length pts / 2 = total_points);
-  let f32 g = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout (Grow.to_array g) in
-  let i32 g = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout (Array.map Int32.of_int (Grow.to_array g)) in
+  assert (!p_idx = total_points);
   {
     tier;
     origin_x = ox;
     origin_y = oy;
-    box = !box;
-    points = f32 pts;
+    box = { min_x = !b_min_x; min_y = !b_min_y; max_x = !b_max_x; max_y = !b_max_y };
+    points;
     groups = Array.of_list (List.rev !groups);
     coded = { topology = Tri_codec.topology writer; bits = Tri_codec.bits writer };
-    feat_point = i32 fp;
-    feat_info = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout (Grow.to_array fi);
-    feat_id = Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout (Grow.to_array fid);
+    feat_point;
+    feat_info;
+    feat_id;
   }
 
 (* ---- Label chunks ---- *)
@@ -521,33 +636,63 @@ type pending_label = { label : Map_labels.label; lxs : float array; lys : float 
 let label_bytes l = 48 + String.length l.label.text + (8 * Array.length l.lxs)
 
 let encode_labels ~tier labels : Map_labels.t =
-  let b = ref Map_chunk.empty_box in
-  List.iter
-    (fun l -> Array.iteri (fun i x -> b := Map_chunk.union !b { min_x = x; min_y = l.lys.(i); max_x = x; max_y = l.lys.(i) }) l.lxs)
-    labels;
-  let ox = Float.round ((!b.min_x +. !b.max_x) /. 2.) and oy = Float.round ((!b.min_y +. !b.max_y) /. 2.) in
-  let pts = Grow.create 0. and box = ref Map_chunk.empty_box in
-  let labels =
-    List.map
-      (fun l ->
-        let first = Grow.length pts / 2 in
-        Array.iteri
-          (fun i x ->
-            let x = round32 (x -. ox) and y = round32 (l.lys.(i) -. oy) in
-            Grow.add pts x;
-            Grow.add pts y;
-            box := Map_chunk.union !box { min_x = x +. ox; min_y = y +. oy; max_x = x +. ox; max_y = y +. oy })
-          l.lxs;
-        { l.label with point_first = first; point_count = Array.length l.lxs })
-      labels
+  let x0 = ref infinity and y0 = ref infinity and x1 = ref neg_infinity and y1 = ref neg_infinity in
+  let total_points = ref 0 and nl = ref 0 in
+  let rec scan = function
+    | [] -> ()
+    | l :: rest ->
+        let xs = l.lxs and ys = l.lys in
+        let n = Array.length xs in
+        total_points := !total_points + n;
+        incr nl;
+        for i = 0 to n - 1 do
+          let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+          if x < !x0 then x0 := x;
+          if x > !x1 then x1 := x;
+          if y < !y0 then y0 := y;
+          if y > !y1 then y1 := y
+        done;
+        scan rest
   in
+  scan labels;
+  let ox = Float.round ((!x0 +. !x1) /. 2.) and oy = Float.round ((!y0 +. !y1) /. 2.) in
+  let points : Map_chunk.float32s =
+    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * !total_points)
+  in
+  let b_min_x = ref infinity and b_min_y = ref infinity in
+  let b_max_x = ref neg_infinity and b_max_y = ref neg_infinity in
+  let p_idx = ref 0 in
+  let rec fill acc = function
+    | [] -> List.rev acc
+    | l :: rest ->
+        let xs = l.lxs and ys = l.lys in
+        let n = Array.length xs in
+        let first = !p_idx in
+        let p = ref first in
+        for i = 0 to n - 1 do
+          let cur = !p in
+          let j = cur lsl 1 in
+          Bigarray.Array1.unsafe_set points j (Array.unsafe_get xs i -. ox);
+          Bigarray.Array1.unsafe_set points (j + 1) (Array.unsafe_get ys i -. oy);
+          let gx = Bigarray.Array1.unsafe_get points j +. ox
+          and gy = Bigarray.Array1.unsafe_get points (j + 1) +. oy in
+          if gx < !b_min_x then b_min_x := gx;
+          if gx > !b_max_x then b_max_x := gx;
+          if gy < !b_min_y then b_min_y := gy;
+          if gy > !b_max_y then b_max_y := gy;
+          p := cur + 1
+        done;
+        p_idx := !p;
+        fill ({ l.label with point_first = first; point_count = n } :: acc) rest
+  in
+  let labels = Array.of_list (fill [] labels) in
   {
     Map_labels.tier;
     origin_x = ox;
     origin_y = oy;
-    box = !box;
-    labels = Array.of_list labels;
-    points = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout (Grow.to_array pts);
+    box = { min_x = !b_min_x; min_y = !b_min_y; max_x = !b_max_x; max_y = !b_max_y };
+    labels;
+    points;
   }
 
 (* Format 2 (maps of format 3): the points on the tier's grid ({!Tiers.grid_x}, from
@@ -803,12 +948,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
           let emit () =
             if !pending <> [] then begin
               let features = List.rev !pending in
+              let bounds = !pending_box in
               Queue.push
                 (Engine_pool.Pool.async (fun () ->
                      let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
                      let counts, bytes, box =
                        if options.format_v3 then begin
-                         let v3 = encode_v3 ~tier:index ~quantum:(v3_quantum index) ~coded_stats:cs features in
+                         let v3 = encode_v3 ~tier:index ~quantum:(v3_quantum index) ~bounds ~coded_stats:cs features in
                          let h = v3.head in
                          ( ( Map_chunk_v3.points h,
                              Map_chunk_v3.features h,
@@ -818,12 +964,12 @@ let build ?(options = default_options) db tables ~manifest ~data =
                            h.box )
                        end
                        else
-                         let chunk = encode ~tier:index ~coded_stats:cs features in
+                         let chunk = encode ~tier:index ~bounds ~coded_stats:cs features in
                          ( ( Map_chunk.points chunk,
                              Bigarray.Array1.dim chunk.Map_chunk.feat_point,
                              Map_chunk.triangle_count chunk,
                              String.length chunk.coded.topology + String.length chunk.coded.bits ),
-                           Map_chunk.to_bytes chunk,
+                           Map_chunk.to_bytes_with ~blit:fast_blit_payload chunk,
                            chunk.box )
                      in
                      (* Format 3: the geometry prefix (what drawing fetches) and the
@@ -863,6 +1009,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   let lons = Slice.get_int_array c_lons i and lats = Slice.get_int_array c_lats i in
                   let parts = Slice.get_int_array c_parts i in
                   let triangles = Slice.get_int_array c_tri i in
+                  let xs, ys, box = project_and_box ~format_v3:options.format_v3 frame lons lats in
                   let f =
                     {
                       cls;
@@ -872,15 +1019,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       piece = Slice.get c_piece i > 0;
                       closed;
                       (* Format v3: the grid integers of the tier table, as they are. *)
-                      xs = (if options.format_v3 then Array.map float lons else Array.map (Map_pack.x_of_lon frame) lons);
-                      ys = (if options.format_v3 then Array.map float lats else Array.map (Map_pack.y_of_lat frame) lats);
+                      xs;
+                      ys;
                       parts;
                       triangles;
                       points = point_layout ~cls ~closed parts;
                     }
                   in
                   let fb = feature_bytes f in
-                  let box = feature_box f in
                   if !pending <> [] then begin
                     if !pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points then
                       emit ()
@@ -893,7 +1039,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                      if !pending = [] then box
                      else
                        let x0, y0, x1, y1 = !pending_box and a0, b0, a1, b1 = box in
-                       (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1));
+                       (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
                   pending := f :: !pending;
                   pending_bytes := !pending_bytes + fb;
                   pending_points := !pending_points + f.points
@@ -1016,7 +1162,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   (chunk, Bytes.unsafe_of_string s)
                 else
                   let chunk = encode_labels ~tier:tier_index (List.rev !pending) in
-                  (chunk, Map_labels.to_bytes chunk)
+                  (chunk, Map_labels.to_bytes_with ~blit:fast_blit_payload chunk)
               in
               Map_labels.check ~classes:(Array.length label_classes) ?icons chunk;
               let len = Bytes.length bytes in
@@ -1026,15 +1172,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
               output_bytes oc bytes;
               let np = Bigarray.Array1.dim chunk.points / 2 in
               (* The manifest's box: grown by the reach of the labels' texts. *)
-              let tr = options.tiers.(tier_index) in
+              let bx0, by0, bx1, by1 = !pending_box in
               let box =
-                List.fold_left
-                  (fun b (l : pending_label) ->
-                    let rx, ry = Labels.reach tr ~cls:l.label.cls ~min_zoom:l.label.min_zoom ~text:l.label.text in
-                    let x0 = Array.fold_left Float.min infinity l.lxs and x1 = Array.fold_left Float.max neg_infinity l.lxs in
-                    let y0 = Array.fold_left Float.min infinity l.lys and y1 = Array.fold_left Float.max neg_infinity l.lys in
-                    Map_chunk.union b { min_x = x0 -. rx; min_y = y0 -. ry; max_x = x1 +. rx; max_y = y1 +. ry })
-                  chunk.box !pending
+                {
+                  Map_chunk.min_x = fmin chunk.box.min_x bx0;
+                  min_y = fmin chunk.box.min_y by0;
+                  max_x = fmax chunk.box.max_x bx1;
+                  max_y = fmax chunk.box.max_y by1;
+                }
               in
               Grow.add entries
                 (Some
@@ -1075,6 +1220,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                  let lats_c = Batch.column b T.lats in
                  for row = 0 to Batch.length b - 1 do
                    let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
+                   let lxs, lys, (lx0, ly0, lx1, ly1) = project_and_box ~format_v3:false frame lons lats in
                    let l =
                      {
                        label =
@@ -1090,18 +1236,15 @@ let build ?(options = default_options) db tables ~manifest ~data =
                            point_first = 0;
                            point_count = 0;
                          };
-                       lxs = Array.map (Map_pack.x_of_lon frame) lons;
-                       lys = Array.map (Map_pack.y_of_lat frame) lats;
+                       lxs;
+                       lys;
                      }
                    in
                    let lb = label_bytes l in
                    let box =
                      let tr = options.tiers.(tier_index) in
                      let rx, ry = Labels.reach tr ~cls:l.label.cls ~min_zoom:l.label.min_zoom ~text:l.label.text in
-                     ( Array.fold_left Float.min infinity l.lxs -. rx,
-                       Array.fold_left Float.min infinity l.lys -. ry,
-                       Array.fold_left Float.max neg_infinity l.lxs +. rx,
-                       Array.fold_left Float.max neg_infinity l.lys +. ry )
+                     (lx0 -. rx, ly0 -. ry, lx1 +. rx, ly1 +. ry)
                    in
                    if !pending <> [] then begin
                      if !pending_bytes + lb > target then emit ()
@@ -1114,7 +1257,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       if !pending = [] then box
                       else
                         let x0, y0, x1, y1 = !pending_box and a0, b0, a1, b1 = box in
-                        (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1));
+                        (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
                    pending := l :: !pending;
                    pending_bytes := !pending_bytes + lb
                  done))

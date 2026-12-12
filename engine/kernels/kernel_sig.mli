@@ -895,4 +895,13 @@ module type S = sig
     rrows:int array ->
     state:int array ->
     int
+
+  val blit_f32_to_bytes :
+    (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
+
+  val blit_i32_to_bytes :
+    (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
+
+  val blit_f64_to_bytes :
+    (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
 end

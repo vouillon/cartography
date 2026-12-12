@@ -2221,3 +2221,24 @@ value caml_osmk_sha256_byte(value s, value pos, value len, value out, value acce
 {
   return caml_osmk_sha256(s, Long_val(pos), Long_val(len), out, Long_val(accel));
 }
+
+value caml_osmk_blit_f32_to_bytes(value src, value dst, value off)
+{
+  intnat n = Caml_ba_array_val(src)->dim[0];
+  if (n > 0) memcpy(Bytes_val(dst) + Long_val(off), Caml_ba_data_val(src), (size_t)n * 4);
+  return Val_unit;
+}
+
+value caml_osmk_blit_i32_to_bytes(value src, value dst, value off)
+{
+  intnat n = Caml_ba_array_val(src)->dim[0];
+  if (n > 0) memcpy(Bytes_val(dst) + Long_val(off), Caml_ba_data_val(src), (size_t)n * 4);
+  return Val_unit;
+}
+
+value caml_osmk_blit_f64_to_bytes(value src, value dst, value off)
+{
+  intnat n = Caml_ba_array_val(src)->dim[0];
+  if (n > 0) memcpy(Bytes_val(dst) + Long_val(off), Caml_ba_data_val(src), (size_t)n * 8);
+  return Val_unit;
+}

@@ -67,7 +67,7 @@ let blit_payload b off = function
         Bytes.set_int64_le b (off + (8 * i)) (Int64.bits_of_float (Array1.unsafe_get a i))
       done
 
-let to_bytes ~magic ~version sections =
+let to_bytes_with ~blit ~magic ~version sections =
   if String.length magic <> 8 then invalid_arg "Container.to_bytes: magic must be 8 bytes";
   let names = List.map fst sections in
   List.iter
@@ -99,9 +99,11 @@ let to_bytes ~magic ~version sections =
       Bytes.set_int32_le b (e + 24) (Int32.of_int (dtype_code dtype));
       Bytes.set_int64_le b (e + 32) (Int64.of_int off);
       Bytes.set_int64_le b (e + 40) (Int64.of_int count);
-      blit_payload b off p)
+      blit b off p)
     placed;
   b
+
+let to_bytes ~magic ~version sections = to_bytes_with ~blit:blit_payload ~magic ~version sections
 
 (* ---- Reading ---- *)
 
