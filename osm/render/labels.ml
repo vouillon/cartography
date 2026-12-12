@@ -779,7 +779,8 @@ let materialize db (t : Build.tables) =
          [ Way.osm_id; Way.cls; Way.bucket; Way.state; Way.lons; Way.lats; Way.first_node; Way.last_node; Way.complete ]
     |> Q.bind Line_merge.Line.def
   in
-  Db.materialize db chains_path (Line_merge.places lines |> Q.order_by [ Line_merge.Place.way ]);
+  Db.materialize ~unique:[ Line_merge.Place.way ] db chains_path
+    (Line_merge.places lines |> Q.order_by [ Line_merge.Place.way ]);
   let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
   let p = places t and a = areas t and c = chains ways places_t in
   Db.materialize db labels_path

@@ -644,19 +644,21 @@ let ends lines =
                  Record.set o End.bridge bridge)
            end)
 
+let empty_ints : int array = [||]
+
 let links lines =
   let pair_udf =
     Agg.udf_record "pair" Link.def [ End.code; End.dx; End.dy; End.cell; End.bridge; Line.bucket ] (fun g o ->
         let ng = Group.length g in
-        let cells = Group.column g End.cell in
-        let cell0 = if ng > 0 then Slice.get cells 0 else 0 in
         if ng < 2 then begin
-          Record.set_int_array o Link.a [||];
-          Record.set_int_array o Link.b [||];
-          Record.set_int_array o Link.bridge [||];
-          Record.set o Link.cell cell0
+          Record.set_int_array o Link.a empty_ints;
+          Record.set_int_array o Link.b empty_ints;
+          Record.set_int_array o Link.bridge empty_ints;
+          Record.set o Link.cell 0
         end
         else if ng = 2 then begin
+          let cells = Group.column g End.cell in
+          let cell0 = Slice.get cells 0 in
           let codes = Group.column g End.code and bridges = Group.column g End.bridge in
           let directed = directed_bucket (Slice.get (Group.column g Line.bucket) 0) in
           let e0 = Slice.get codes 0 and e1 = Slice.get codes 1 in
@@ -674,13 +676,15 @@ let links lines =
             Record.set o Link.cell cell0
           end
           else begin
-            Record.set_int_array o Link.a [||];
-            Record.set_int_array o Link.b [||];
-            Record.set_int_array o Link.bridge [||];
+            Record.set_int_array o Link.a empty_ints;
+            Record.set_int_array o Link.b empty_ints;
+            Record.set_int_array o Link.bridge empty_ints;
             Record.set o Link.cell cell0
           end
         end
         else begin
+          let cells = Group.column g End.cell in
+          let cell0 = Slice.get cells 0 in
           let codes = Group.column g End.code
           and dx = Group.column g End.dx
           and dy = Group.column g End.dy
@@ -901,14 +905,14 @@ let places lines =
                  Record.copy_from o Pass2_in.d_b db_c row))
   |> Q.group_by [ Line.cls; Line.bucket; Line.state; Pass2_in.key ] [ finish_udf ]
   |> Q.unnest [ Chain.member; Chain.chain; Chain.seq; Chain.reversed; Chain.cycle ]
-  |> Q.group_by [ icol "member" ]
+  |> Q.select
        [
-         Agg.first (icol "chain") |> as_ "chain";
-         Agg.first (icol "seq") |> as_ "seq";
-         Agg.first E.(icol "reversed" = int 1) |> as_ "reversed";
-         Agg.first E.(icol "cycle" = int 1) |> as_ "cycle";
+         icol "member" |> as_ "way";
+         icol "chain";
+         icol "seq";
+         E.(icol "reversed" = int 1) |> as_ "reversed";
+         E.(icol "cycle" = int 1) |> as_ "cycle";
        ]
-  |> Q.select [ icol "member" |> as_ "way"; icol "chain"; icol "seq"; col ~ty:Type.bool "reversed"; col ~ty:Type.bool "cycle" ]
   |> Q.bind Place.def
 
 module Joined = struct
@@ -940,19 +944,30 @@ module Concat = struct
   let hilbert = Table.int def "hilbert"
 end
 
+module Singleton_meta = struct
+  let def = Table.define "line_singleton_meta"
+  let ways = Table.list def Type.int "ways"
+  let starts = Table.list def Type.int "starts"
+  let min_lon = Table.int def "min_lon"
+  let min_lat = Table.int def "min_lat"
+  let max_lon = Table.int def "max_lon"
+  let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
+end
+
+let single_start = [| 0 |]
+
 let joined_unsorted lines places =
-  let chain = col ~ty:Type.int "chain_id" and seq = col ~ty:Type.int "member_seq" in
-  let rev = col ~ty:Type.bool "member_reversed" in
   let concat_udf =
-    Agg.udf_record "concat" Concat.def [ seq; rev; Line.osm_id; Line.lons; Line.lats ] (fun g o ->
+    Agg.udf_record "concat" Concat.def [ Place.seq; Place.reversed; Line.osm_id; Line.lons; Line.lats ] (fun g o ->
         let ng = Group.length g in
-        let revs = Group.column g rev and ids = Group.column g Line.osm_id in
+        let revs = Group.column g Place.reversed and ids = Group.column g Line.osm_id in
         let lons = Group.column g Line.lons and lats = Group.column g Line.lats in
         if ng = 1 && not (Slice.get revs 0) then begin
           Record.copy_from o Concat.lons lons 0;
           Record.copy_from o Concat.lats lats 0;
           Record.set_int_array o Concat.ways [| Slice.get ids 0 |];
-          Record.set_int_array o Concat.starts [| 0 |];
+          Record.set_int_array o Concat.starts single_start;
           match (Slice.int_list_min_max_opt lons 0, Slice.int_list_min_max_opt lats 0) with
           | Some (x0, x1), Some (y0, y1) ->
               Record.set o Concat.min_lon x0;
@@ -969,10 +984,10 @@ let joined_unsorted lines places =
               let xs = Slice.get_int_array lons 0 and ys = Slice.get_int_array lats 0 in
               rev_in_place xs;
               rev_in_place ys;
-              (xs, ys, [| Slice.get ids 0 |], [| 0 |])
+              (xs, ys, [| Slice.get ids 0 |], single_start)
             end
             else begin
-              let seqs = Group.column g seq in
+              let seqs = Group.column g Place.seq in
               let order = Array.init ng Fun.id in
               Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
               let lons_v = Slice.Int_list.of_slice lons and lats_v = Slice.Int_list.of_slice lats in
@@ -1050,28 +1065,71 @@ let joined_unsorted lines places =
           end
         end)
   in
-  lines
-  |> Q.left_join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
-  |> Q.with_column "chain_id" (E.coalesce Place.chain Line.osm_id)
-  |> Q.with_column "member_seq" (E.coalesce Place.seq (E.int 0))
-  |> Q.with_column "member_reversed" (E.coalesce Place.reversed (E.bool false))
-  |> Q.group_by [ chain ] [ concat_udf; Agg.first Line.cls |> as_ "cls"; Agg.first Line.bucket |> as_ "bucket" ]
-  |> Q.select
-       [
-         chain |> as_ "osm_id";
-         col ~ty:Type.int "cls";
-         col ~ty:Type.int "bucket";
-         Concat.lons;
-         Concat.lats;
-         Concat.ways;
-         Concat.starts;
-         Concat.min_lon;
-         Concat.min_lat;
-         Concat.max_lon;
-         Concat.max_lat;
-         Concat.hilbert;
-       ]
-  |> Q.bind Joined.def
+  (* Singleton lines (not in [places]) bypass [group_by] and sorting by chain id,
+     passing [lons]/[lats] through zero-copy. *)
+  let singletons =
+    lines
+    |> Q.anti_join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
+    |> Q.flat_map_batch ~at_most_one:true "line_singleton" Singleton_meta.def
+         [ Line.osm_id; Line.lons; Line.lats ]
+         (fun b ->
+           let id_c = Batch.column b Line.osm_id
+           and lons_c = Batch.column b Line.lons
+           and lats_c = Batch.column b Line.lats in
+           fun row out ->
+             let id = Slice.get id_c row in
+             match (Slice.int_list_min_max_opt lons_c row, Slice.int_list_min_max_opt lats_c row) with
+             | Some (x0, x1), Some (y0, y1) ->
+                 Rows.add out (fun o ->
+                     Record.set_int_array o Singleton_meta.ways [| id |];
+                     Record.set_int_array o Singleton_meta.starts single_start;
+                     Record.set o Singleton_meta.min_lon x0;
+                     Record.set o Singleton_meta.min_lat y0;
+                     Record.set o Singleton_meta.max_lon x1;
+                     Record.set o Singleton_meta.max_lat y1;
+                     Record.set o Singleton_meta.hilbert
+                       (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2)))
+             | _ ->
+                 Rows.add out (fun o ->
+                     Record.set_int_array o Singleton_meta.ways [| id |];
+                     Record.set_int_array o Singleton_meta.starts single_start))
+    |> Q.select
+         [
+           Line.osm_id;
+           Line.cls;
+           Line.bucket;
+           Line.lons;
+           Line.lats;
+           Singleton_meta.ways;
+           Singleton_meta.starts;
+           Singleton_meta.min_lon;
+           Singleton_meta.min_lat;
+           Singleton_meta.max_lon;
+           Singleton_meta.max_lat;
+           Singleton_meta.hilbert;
+         ]
+  in
+  let joined =
+    lines
+    |> Q.join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
+    |> Q.group_by [ Place.chain ] [ concat_udf; Agg.first Line.cls |> as_ "cls"; Agg.first Line.bucket |> as_ "bucket" ]
+    |> Q.select
+         [
+           Place.chain |> as_ "osm_id";
+           col ~ty:Type.int "cls";
+           col ~ty:Type.int "bucket";
+           Concat.lons;
+           Concat.lats;
+           Concat.ways;
+           Concat.starts;
+           Concat.min_lon;
+           Concat.min_lat;
+           Concat.max_lon;
+           Concat.max_lat;
+           Concat.hilbert;
+         ]
+  in
+  Q.union [ singletons; joined ] |> Q.bind Joined.def
 
 let joined lines places = joined_unsorted lines places |> Q.order_by [ Joined.hilbert; Joined.osm_id ]
 
@@ -1245,12 +1303,12 @@ let materialize_undirected_from_directed db tables =
              ]
         |> Q.bind Line.def);
       let dirty_lines = Q.scan (Db.table db dirty_lines_path ~def:Line.def) in
-      Db.materialize db dirty_places_path (places dirty_lines |> Q.order_by [ Place.way ]);
+      Db.materialize ~unique:[ Place.way ] db dirty_places_path (places dirty_lines |> Q.order_by [ Place.way ]);
       let dirty_places_tbl = Db.table db dirty_places_path ~def:Place.def in
       let clean_chains =
         Q.scan prev_chains |> Q.anti_join ~on:[ (Place.chain, Dirty_id.id) ] (Q.scan dirty_chains_tbl)
       in
-      Db.materialize db out_chains_path
+      Db.materialize ~unique:[ Place.way ] db out_chains_path
         (Q.union [ clean_chains; Q.scan dirty_places_tbl ]
         |> Q.bind Place.def
         |> Q.order_by [ Place.way ]);
@@ -1289,7 +1347,7 @@ let materialize ?(directed = true) db (tables : Build.tables) =
       ~finally:(fun () -> Db.drop db tmp_path)
       (fun () ->
         let lines = Q.scan (Db.table db tmp_path ~def:Line.def) in
-        Db.materialize db chains_path (places lines |> Q.order_by [ Place.way ]);
+        Db.materialize ~unique:[ Place.way ] db chains_path (places lines |> Q.order_by [ Place.way ]);
         let places = Db.table db chains_path ~def:Place.def in
         Db.materialize db lines_path (joined lines places);
         let table = Db.table db lines_path ~def:Joined.def in

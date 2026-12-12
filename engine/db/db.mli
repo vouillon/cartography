@@ -91,9 +91,10 @@ module Writer : sig
   (** Removes what was written. *)
 end
 
-val materialize : ?row_group_size:int -> t -> string -> Logical.t -> unit
+val materialize : ?row_group_size:int -> ?unique:Exprs.t -> t -> string -> Logical.t -> unit
 (** Runs the query, streaming its output into a new table, which records the sort order
-    and unique keys the planner knows of the output (verified while writing). *)
+    and unique keys the planner knows of the output (verified while writing), plus any
+    extra [~unique] key declared by the caller (always verified while writing). *)
 
 type column_info = { name : string; ty : string; bytes : int }
 

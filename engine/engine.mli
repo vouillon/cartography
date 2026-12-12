@@ -988,11 +988,11 @@ module Db : sig
       @raise Invalid_argument
         if [name] is not made of letters a-z, digits, ['_'] and ['-']. *)
 
-  val materialize : ?row_group_size:int -> t -> string -> Q.t -> unit
+  val materialize : ?row_group_size:int -> ?unique:Exprs.t -> t -> string -> Q.t -> unit
   (** [materialize db path q] runs the query and streams its output into the table [path]
       (replacing it if it exists). The table records the order and unique keys the planner
-      knows of the output. Output column names must be distinct. [?row_group_size] is for
-      tests. *)
+      knows of the output, plus any extra [~unique] key (verified while writing). Output
+      column names must be distinct. [?row_group_size] is for tests. *)
 
   (** Streaming writers, for loaders. *)
   module Writer : sig

@@ -90,7 +90,7 @@ and _ win =
   | Lead : 'a t -> 'a win
 
 and any = Any : 'a t -> any
-and group = { length : int; inputs : (any * Slice.any) list }
+and group = { mutable length : int; exprs : any array; get : int -> Slice.any }
 
 let rec static_type : type a. a t -> a Type.t option = function
   | Const (ty, _) -> Some ty

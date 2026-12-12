@@ -114,9 +114,9 @@ and _ win =
 
 and any = Any : 'a t -> any
 
-and group = { length : int; inputs : (any * Slice.any) list }
-(** What a user-defined aggregate sees: the rows of one group, as one slice per declared
-    input. *)
+and group = { mutable length : int; exprs : any array; get : int -> Slice.any }
+(** What a user-defined aggregate sees: the rows of one group, with slices constructed
+    lazily on demand by input index. *)
 
 val static_type : 'a t -> 'a Type.t option
 (** The type of an expression when it is known without a schema, that is unless it depends

@@ -288,7 +288,7 @@ module Writer = struct
         Option.iter remove_tree old)
 end
 
-let materialize ?row_group_size db name (q : Logical.t) =
+let materialize ?row_group_size ?(unique = Exprs.[]) db name (q : Logical.t) =
   let schema = q.schema in
   let columns =
     Array.to_list (Array.map (fun (e : Schema.entry) -> (e.name, e.ty)) schema)
@@ -302,13 +302,28 @@ let materialize ?row_group_size db name (q : Logical.t) =
            ... as_"
           name n)
     columns;
+  let extra_unique =
+    match Exprs.to_list unique with
+    | [] -> []
+    | ks ->
+        [ List.map (fun (Expr.Any e) -> Schema.resolve ~context:("Db.materialize " ^ name) schema e) ks ]
+  in
   let p = Physical.plan q in
   (* The planner's unique keys are verified when that is a comparison of neighbouring
      rows; one outside the sort order is trusted (verifying it kept every key of the
-     table in the OCaml heap: France's 57 million polygons, or 17 million lines). *)
+     table in the OCaml heap: France's 57 million polygons, or 17 million lines).
+     Caller-declared [~unique] keys are always verified while writing. *)
   let sorted_by = Physical.sorted_by_positions p in
   let checked, trusted_unique =
     List.partition (Engine_storage.Order_check.checked_in_order ~sorted_by) (Physical.unique_positions p)
+  in
+  let checked =
+    List.fold_left
+      (fun acc k -> if List.exists (List.equal Int.equal k) acc then acc else k :: acc)
+      checked extra_unique
+  in
+  let trusted_unique =
+    List.filter (fun k -> not (List.exists (List.equal Int.equal k) checked)) trusted_unique
   in
   let w =
     Writer.create_columns ?row_group_size ~trusted_unique ~sorted_by ~unique:checked db name columns

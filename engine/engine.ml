@@ -163,17 +163,24 @@ module Group = struct
   let column (type a) (g : t) (e : a E.t) : a Slice.t =
     let context = "Group.column" in
     let ty = static_type ~context e in
-    match List.find_opt (fun (P.Expr.Any x, _) -> P.Expr.same_ref x e) g.inputs with
-    | None ->
+    let exprs = g.exprs in
+    let n = Array.length exprs in
+    let rec find k =
+      if k = n then
         P.Error.fail "%s: %s is not one of the inputs declared in Agg.udf" context
           (P.Expr.describe e)
-    | Some (_, D.Slice.Any s) -> (
-        match D.Type.equal (D.Slice.ty s) ty with
-        | Some Equal -> s
-        | None ->
-            P.Error.fail "%s: %s has type %s, not %s" context (P.Expr.describe e)
-              (D.Type.to_string (D.Slice.ty s))
-              (D.Type.to_string ty))
+      else
+        let (P.Expr.Any x) = Array.unsafe_get exprs k in
+        if P.Expr.same_ref x e then k else find (k + 1)
+    in
+    let k = find 0 in
+    let (D.Slice.Any s) = g.get k in
+    match D.Type.equal (D.Slice.ty s) ty with
+    | Some Equal -> s
+    | None ->
+        P.Error.fail "%s: %s has type %s, not %s" context (P.Expr.describe e)
+          (D.Type.to_string (D.Slice.ty s))
+          (D.Type.to_string ty)
 end
 
 module Record = struct

@@ -27,7 +27,13 @@ type group_rows = {
    operators spill earlier. *)
 let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
   let inputs = Array.of_list inputs in
-  let cols = ref [||] and pieces = ref [] in
+  let n_inputs = Array.length inputs in
+  let exprs = Array.map fst inputs in
+  let cols = ref [||] in
+  let single_cols = ref [||] and single_lo = ref 0 and single_len = ref 0 in
+  let multi = ref [] in
+  let cur_cols = ref [||] and cur_lo = ref 0 and cur_len = ref 0 in
+  let cur_multi = ref [||] and cur_multi_ps = ref [] in
   let held = ref 0 and counted = ref false in
   let hold () =
     match scratch with
@@ -39,38 +45,51 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
     | _ -> ()
   in
   let release () =
-    (match scratch with Some s -> Scratch.release s !held | None -> ());
-    held := 0
+    if !held > 0 then begin
+      (match scratch with Some s -> Scratch.release s !held | None -> ());
+      held := 0
+    end
   in
   let slice k ps : Slice.any =
-    let _, Rexpr.Any e = inputs.(k) in
+    let _, Rexpr.Any e = Array.unsafe_get inputs k in
     let ty = Rexpr.ty e in
-    match ps with
-    | [ ((cs : Column.any array), lo, hi) ] ->
-        Slice.Any (Slice.of_range (Column.cast ty cs.(k)) ~pos:lo ~len:(hi - lo))
-    | _ ->
-        (* The pieces' dictionary if they share one: never adding strings to a shared
-           dictionary (groups are aggregated on several domains). *)
-        let dict_of ((cs : Column.any array), _, _) =
-          let (Column.Any c) = cs.(k) in
-          Column.dict c
-        in
-        let dict =
-          match ps with
-          | p :: rest ->
-              let d = dict_of p in
-              if List.for_all (fun p' -> match (dict_of p', d) with Some a, Some b -> a == b | _ -> false) rest
-              then d
-              else None
-          | [] -> None
-        in
-        let b = Builder.create ?dict ty in
-        List.iter
-          (fun ((cs : Column.any array), lo, hi) ->
-            Builder.append b (Column.cast ty cs.(k)) ~pos:lo ~len:(hi - lo))
-          ps;
-        Slice.Any (Slice.of_column (Builder.finish b))
+    let dict_of ((cs : Column.any array), _, _) =
+      let (Column.Any c) = Array.unsafe_get cs k in
+      Column.dict c
+    in
+    let dict =
+      match ps with
+      | p :: rest ->
+          let d = dict_of p in
+          if List.for_all (fun p' -> match (dict_of p', d) with Some a, Some b -> a == b | _ -> false) rest
+          then d
+          else None
+      | [] -> None
+    in
+    let b = Builder.create ?dict ty in
+    List.iter
+      (fun ((cs : Column.any array), lo, hi) ->
+        Builder.append b (Column.cast ty (Array.unsafe_get cs k)) ~pos:lo ~len:(hi - lo))
+      ps;
+    Slice.Any (Slice.of_column (Builder.finish b))
   in
+  let get k : Slice.any =
+    let len = !cur_len in
+    if len = 0 then
+      let _, Rexpr.Any e = Array.unsafe_get inputs k in
+      Slice.Any (Slice.of_column (Builder.finish (Builder.create (Rexpr.ty e))))
+    else if Array.length !cur_multi = 0 then
+      let (Column.Any c) = Array.unsafe_get !cur_cols k in
+      Slice.Any (Slice.of_range c ~pos:!cur_lo ~len)
+    else
+      match Array.unsafe_get !cur_multi k with
+      | Some s -> s
+      | None ->
+          let s = slice k !cur_multi_ps in
+          Array.unsafe_set !cur_multi k (Some s);
+          s
+  in
+  let grp : Expr.group = { Expr.length = 0; exprs; get } in
   {
     g_prepare =
       (fun b ->
@@ -78,22 +97,89 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
         counted := false);
     g_add =
       (fun lo hi ->
-        if hi > lo then begin
-          (* The group started in an earlier batch: this one is held too. *)
-          (match !pieces with (c, _, _) :: _ when c != !cols -> hold () | _ -> ());
-          pieces := (!cols, lo, hi) :: !pieces
+        let len = hi - lo in
+        if len > 0 then begin
+          match !multi with
+          | [] ->
+              let sl = !single_len in
+              if sl = 0 then begin
+                single_cols := !cols;
+                single_lo := lo;
+                single_len := len
+              end
+              else if !single_cols == !cols && lo = !single_lo + sl then
+                single_len := sl + len
+              else begin
+                if !single_cols != !cols then hold ();
+                multi := (!cols, lo, hi) :: (!single_cols, !single_lo, !single_lo + sl) :: [];
+                single_len := 0
+              end
+          | (c, _, _) :: _ ->
+              if c != !cols then hold ();
+              multi := (!cols, lo, hi) :: !multi
         end);
     g_group =
       (fun () ->
-        let ps = List.rev !pieces in
-        pieces := [];
-        release ();
-        let length = List.fold_left (fun n (_, lo, hi) -> n + hi - lo) 0 ps in
-        {
-          Expr.length;
-          inputs = Array.to_list (Array.mapi (fun k (e, _) -> (e, slice k ps)) inputs);
-        });
+        match !multi with
+        | [] ->
+            let len = !single_len in
+            grp.length <- len;
+            cur_cols := !single_cols;
+            cur_lo := !single_lo;
+            cur_len := len;
+            cur_multi := [||];
+            cur_multi_ps := [];
+            single_len := 0;
+            grp
+        | m ->
+            let ps = List.rev m in
+            multi := [];
+            release ();
+            let len = List.fold_left (fun n (_, lo, hi) -> n + hi - lo) 0 ps in
+            grp.length <- len;
+            cur_cols := [||];
+            cur_len := len;
+            cur_multi := Array.make n_inputs None;
+            cur_multi_ps := ps;
+            single_len := 0;
+            grp);
   }
+
+type slot_writer =
+  | W_int of int * int Builder.t * int array * (unit -> unit)
+  | W_bool of int * bool Builder.t * int array * (unit -> unit)
+  | W_float of int * float Builder.t * float array * (unit -> unit)
+  | W_string of int * string Builder.t * string array * (unit -> unit)
+  | W_int_list of int * int list Builder.t * int array array * (unit -> unit)
+  | W_other of (unit -> unit)
+
+let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
+  let fallback = Expr.make_slot_writer ~clear_tag:false r k bld in
+  match Builder.ty bld with
+  | Type.Int -> W_int (k, bld, r.int_vals, fallback)
+  | Type.Bool -> W_bool (k, bld, r.int_vals, fallback)
+  | Type.Float -> W_float (k, bld, r.float_vals, fallback)
+  | Type.String -> W_string (k, bld, r.str_vals, fallback)
+  | Type.List Type.Int -> W_int_list (k, bld, r.arr_vals, fallback)
+  | _ -> W_other fallback
+
+let emit_slot (tags : int array) = function
+  | W_int (k, bld, vals, fallback) ->
+      if Array.unsafe_get tags k = 1 then Builder.add_int bld (Array.unsafe_get vals k)
+      else fallback ()
+  | W_bool (k, bld, vals, fallback) ->
+      if Array.unsafe_get tags k = 3 then Builder.add_bool bld (Array.unsafe_get vals k <> 0)
+      else fallback ()
+  | W_int_list (k, bld, arrs, fallback) ->
+      if Array.unsafe_get tags k = 5 then Builder.add_int_array bld (Array.unsafe_get arrs k)
+      else fallback ()
+  | W_float (k, bld, vals, fallback) ->
+      if Array.unsafe_get tags k = 2 then Builder.add_float bld (Array.unsafe_get vals k)
+      else fallback ()
+  | W_string (k, bld, vals, fallback) ->
+      if Array.unsafe_get tags k = 4 then Builder.add_string bld (Array.unsafe_get vals k)
+      else fallback ()
+  | W_other fallback -> fallback ()
 
 (* A multi-output aggregate, shared by its fields within one group_by. *)
 type record_state = {
@@ -246,8 +332,52 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
           seen := false)
   | Rexpr.Min e -> extremum e (fun c -> c < 0)
   | Rexpr.Max e -> extremum e (fun c -> c > 0)
-  | Rexpr.First e -> chosen e (fun row c lo _ -> if Option.is_none row then Some (c, lo) else row)
-  | Rexpr.Last e -> chosen e (fun _ c _ hi -> Some (c, hi - 1))
+  | Rexpr.First e ->
+      let cur = ref None in
+      let chosen_col = ref None and chosen_idx = ref (-1) in
+      make
+        (fun b ->
+          let c = Eval.eval e b in
+          if Option.is_none !dict then dict := Column.dict c;
+          cur := Some c)
+        (fun lo hi ->
+          if hi > lo && !chosen_idx < 0 then begin
+            chosen_col := !cur;
+            chosen_idx := lo
+          end)
+        (fun () ->
+          let i = !chosen_idx in
+          if i >= 0 then begin
+            (match !chosen_col with
+            | Some c -> Builder.add_from (builder ()) c i
+            | None -> Builder.add_null (builder ()));
+            chosen_idx := -1;
+            chosen_col := None
+          end
+          else Builder.add_null (builder ()))
+  | Rexpr.Last e ->
+      let cur = ref None in
+      let chosen_col = ref None and chosen_idx = ref (-1) in
+      make
+        (fun b ->
+          let c = Eval.eval e b in
+          if Option.is_none !dict then dict := Column.dict c;
+          cur := Some c)
+        (fun lo hi ->
+          if hi > lo then begin
+            chosen_col := !cur;
+            chosen_idx := hi - 1
+          end)
+        (fun () ->
+          let i = !chosen_idx in
+          if i >= 0 then begin
+            (match !chosen_col with
+            | Some c -> Builder.add_from (builder ()) c i
+            | None -> Builder.add_null (builder ()));
+            chosen_idx := -1;
+            chosen_col := None
+          end
+          else Builder.add_null (builder ()))
   | Rexpr.List e ->
       (* Elements are appended to one builder per output batch; each group adds an
          offset. *)
@@ -303,25 +433,58 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
               name added)
   | Rexpr.Field { record; index; _ } ->
       (* The record is computed by the first of its fields (see [group_by]); every field
-         copies its own output. *)
+         copies its own output via a cached typed slot writer. *)
       let shared = Option.get (Int_tbl.find_opt records record.uid) in
       let owner = Option.is_none shared.owner in
       if owner then begin
         shared.owner <- Some index;
         shared.out <- Some (Expr.record_out record.udf)
       end;
-      let out = Option.get shared.out in
-      make
-        (if owner then shared.rows.g_prepare else ignore)
-        (if owner then shared.rows.g_add else fun _ _ -> ())
-        (fun () ->
-          if owner then begin
-            Expr.reset_record_out out;
-            record.udf.r_f (shared.rows.g_group ()) out
-          end;
-          Expr.copy_slot_to_builder out index (builder ()))
+      let r_out = Option.get shared.out in
+      let tags = r_out.tags in
+      let writer = ref None in
+      let get_writer () =
+        match !writer with
+        | Some w -> w
+        | None ->
+            let w = make_fast_writer r_out index (builder ()) in
+            writer := Some w;
+            w
+      in
+      {
+        prepare = (if owner then shared.rows.g_prepare else ignore);
+        add = (if owner then shared.rows.g_add else fun _ _ -> ());
+        emit =
+          (fun () ->
+            if owner then begin
+              Expr.reset_record_out r_out;
+              record.udf.r_f (shared.rows.g_group ()) r_out
+            end;
+            emit_slot tags (get_writer ()));
+        take =
+          (fun () ->
+            writer := None;
+            if owner then Expr.clear_record_out_refs r_out;
+            take ());
+      }
 
 (* ---- The operator ---- *)
+
+type key_copier =
+  | K_i64 of int Builder.t * B.int64s
+  | K_i32 of int Builder.t * B.int32s
+  | K_generic of (int -> unit)
+
+let make_key_copier (Builder.Any bld) (col : Column.any) : key_copier =
+  let c = Column.cast (Builder.ty bld) col in
+  match (Builder.ty bld, Column.validity c) with
+  | Type.Int, None -> (
+      match Column.data c with
+      | Column.Ints x -> K_i64 (bld, x)
+      | Column.Ints32 x -> K_i32 (bld, x))
+  | _ -> K_generic (fun i -> Builder.add_from bld c i)
+
+let empty_batch : Batch.t = { Batch.length = 0; columns = [||]; selection = None }
 
 let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
   let records = Int_tbl.create 4 in
@@ -335,25 +498,33 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
     aggs;
   (* In order: the first field of a record computes it before the others copy it. *)
   let accs = Array.map (fun (Rexpr.Any_agg a) -> accumulator ?scratch records a) aggs in
-  let key_types = List.map (fun k -> schema.(k).Schema.ty) keys in
+  let naggs = Array.length accs in
+  let keys_arr = Array.of_list keys in
+  let nkeys = Array.length keys_arr in
+  let key_types = Array.map (fun k -> schema.(k).Schema.ty) keys_arr in
   (* Key builders share the dictionaries of the input's key columns. *)
-  let key_dicts = ref (List.map (fun _ -> None) keys) in
+  let key_dicts = Array.make nkeys None in
   let key_builders = ref None in
   let builders () =
     match !key_builders with
     | Some bs -> bs
     | None ->
         let bs =
-          Array.of_list
-            (List.map2
-               (fun (Type.Any ty) dict -> Builder.Any (Builder.create ?dict ty))
-               key_types !key_dicts)
+          Array.init nkeys (fun k ->
+              let (Type.Any ty) = Array.unsafe_get key_types k in
+              Builder.Any (Builder.create ?dict:(Array.unsafe_get key_dicts k) ty))
         in
         key_builders := Some bs;
         bs
   in
+  (* Cached per-(batch, builders) key copiers so [close_group] avoids per-group casts. *)
+  let copier_batch = ref empty_batch in
+  let copier_bs = ref [||] in
+  let copiers = ref [||] in
   (* The first row of the current group, and the last row seen. *)
-  let current = ref None and last = ref None and groups = ref 0 in
+  let has_current = ref false and cur_batch = ref empty_batch and cur_row = ref 0 in
+  let has_last = ref false and last_batch = ref empty_batch and last_row = ref 0 in
+  let groups = ref 0 in
   let flush () =
     if !groups > 0 then begin
       let columns =
@@ -363,32 +534,47 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
       in
       sink.push { length = !groups; columns; selection = None };
       key_builders := None;
+      copier_bs := [||];
       groups := 0
     end
   in
   let close_group () =
-    (match !current with
-    | Some ((b : Batch.t), i) ->
-        let bs = builders () in
-        List.iteri
-          (fun k key ->
-            let (Builder.Any bld) = bs.(k) in
-            Builder.add_from bld (Column.cast (Builder.ty bld) b.columns.(key)) i)
-          keys
-    | None -> ());
-    Array.iter (fun a -> a.emit ()) accs;
+    if !has_current && nkeys > 0 then begin
+      let b = !cur_batch and i = !cur_row in
+      let bs = builders () in
+      let cps =
+        if !copier_batch == b && !copier_bs == bs then !copiers
+        else begin
+          let c =
+            Array.init nkeys (fun k ->
+                make_key_copier (Array.unsafe_get bs k) (Array.unsafe_get b.columns (Array.unsafe_get keys_arr k)))
+          in
+          copier_batch := b;
+          copier_bs := bs;
+          copiers := c;
+          c
+        end
+      in
+      for k = 0 to nkeys - 1 do
+        match Array.unsafe_get cps k with
+        | K_i64 (bld, x) -> Builder.add_int bld (Int64.to_int (A.unsafe_get x i))
+        | K_i32 (bld, x) -> Builder.add_int bld (Int32.to_int (A.unsafe_get x i))
+        | K_generic f -> f i
+      done
+    end;
+    for j = 0 to naggs - 1 do
+      (Array.unsafe_get accs j).emit ()
+    done;
     incr groups;
     if !groups >= batch_size then flush ()
   in
   let dicts_set = ref false in
   let set_dicts (b : Batch.t) =
     dicts_set := true;
-    key_dicts :=
-      List.map
-        (fun k ->
-          let (Column.Any c) = b.columns.(k) in
-          Column.dict c)
-        keys
+    for k = 0 to nkeys - 1 do
+      let (Column.Any c) = b.columns.(Array.unsafe_get keys_arr k) in
+      Array.unsafe_set key_dicts k (Column.dict c)
+    done
   in
   (* Dictionaries taken from [prime] as if it had been the first batch. *)
   Option.iter
@@ -396,7 +582,9 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
       let b = Keys.compact b in
       if b.length > 0 then begin
         set_dicts b;
-        Array.iter (fun a -> a.prepare b) accs
+        for j = 0 to naggs - 1 do
+          (Array.unsafe_get accs j).prepare b
+        done
       end)
     prime;
   let push (b : Batch.t) =
@@ -404,29 +592,40 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
     let n = b.length in
     if n > 0 then begin
       if not !dicts_set then set_dicts b;
-      Array.iter (fun a -> a.prepare b) accs;
+      for j = 0 to naggs - 1 do
+        (Array.unsafe_get accs j).prepare b
+      done;
       let starts = Keys.run_starts b.columns keys n in
       let continues =
-        match !last with
-        | Some ((lb : Batch.t), li) -> Keys.equal_on lb.columns b.columns keys li 0
-        | None -> false
+        !has_last && Keys.equal_on (!last_batch).columns b.columns keys !last_row 0
       in
       let runs = Array.length starts in
       for r = 0 to runs - 1 do
-        let lo = starts.(r) and hi = if r + 1 < runs then starts.(r + 1) else n in
+        let lo = Array.unsafe_get starts r
+        and hi = if r + 1 < runs then Array.unsafe_get starts (r + 1) else n in
         if not (r = 0 && continues) then begin
-          if Option.is_some !current then close_group ();
-          current := Some (b, lo)
+          if !has_current then close_group ();
+          has_current := true;
+          cur_batch := b;
+          cur_row := lo
         end;
-        Array.iter (fun a -> a.add lo hi) accs
+        for j = 0 to naggs - 1 do
+          (Array.unsafe_get accs j).add lo hi
+        done
       done;
-      last := Some (b, n - 1)
+      has_last := true;
+      last_batch := b;
+      last_row := n - 1
     end
   in
   let finish () =
     (* Without keys, there is exactly one group, even for an empty input. *)
-    if Option.is_some !current || List.is_empty keys then close_group ();
+    if !has_current || nkeys = 0 then close_group ();
     flush ();
+    cur_batch := empty_batch;
+    last_batch := empty_batch;
+    copier_batch := empty_batch;
+    copiers := [||];
     sink.finish ()
   in
   { Sink.push; finish }
