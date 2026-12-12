@@ -120,7 +120,7 @@ type merge_state = {
   mutable buf_n : int;
   mutable batch_src : int;
   drain_state : int array;
-  mutable gatherers : (int array -> int array -> Column.any) array option;
+  mutable gatherers : (len:int -> int array -> int array -> Column.any) array option;
 }
 
 let create_state ~batch_size ~keys (types : Type.any array) (sources : source array)
@@ -420,7 +420,7 @@ let build_gatherers st (fallback_cols : Column.any array) =
             else fb)
       in
       let g = Column.chunk_gatherer_unchecked chunks in
-      fun ids offsets -> Column.Any (g ~nulls:false ids offsets))
+      fun ~len ids offsets -> Column.Any (g ~nulls:false ~len ids offsets))
     st.types
 
 let flush_buf st =
@@ -446,11 +446,7 @@ let flush_buf st =
             st.gatherers <- Some gs;
             gs
       in
-      let ids, offs =
-        if n = st.batch_size then (st.buf_src, st.buf_row)
-        else (Array.sub st.buf_src 0 n, Array.sub st.buf_row 0 n)
-      in
-      let columns = Array.map (fun g -> g ids offs) gs in
+      let columns = Array.map (fun g -> g ~len:n st.buf_src st.buf_row) gs in
       st.emit { Batch.length = n; columns; selection = None }
     end;
     st.buf_n <- 0;

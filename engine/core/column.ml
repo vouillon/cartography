@@ -438,7 +438,7 @@ module Builder = struct
       | Type.List elt ->
           let offsets = B.create B.int64 (capacity + 1) in
           A.set offsets 0 0L;
-          Lists { offsets; values = create_gen ~nullable:false ?dict elt }
+          Lists { offsets; values = create_gen ~nullable:false ~capacity ?dict elt }
     in
     { ty; store; length = 0; validity = empty_validity; has_null = false; nullable }
 
@@ -1057,9 +1057,9 @@ end
 
 (* ---- Gather ---- *)
 
-let rec gather_unchecked : type a. missing:bool -> a t -> int array -> a t =
- fun ~missing c rows ->
-  let n = Array.length rows in
+let rec gather_unchecked : type a. missing:bool -> ?len:int -> a t -> int array -> a t =
+ fun ~missing ?len c rows ->
+  let n = match len with Some l -> l | None -> Array.length rows in
   let validity =
     match c.validity with
     | None when not missing -> None
@@ -1213,7 +1213,7 @@ let dedup_dicts (dicts : Dict.t array) =
 (* What depends only on the chunks is computed once: the returned function is called per
    batch (a lookup join over thousands of chunks). *)
 let chunk_gatherer_unchecked (type a) (chunks : a t array) :
-    nulls:bool -> int array -> int array -> a t =
+    nulls:bool -> ?len:int -> int array -> int array -> a t =
   let nchunks = Array.length chunks in
   let validities = Array.map (fun c -> c.validity) chunks in
   let no_validity = Array.for_all Option.is_none validities in
@@ -1228,11 +1228,15 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
       in
       if has_null then Some v else None
   in
-  if nchunks = 1 then fun ~nulls ids offsets ->
-    gather_unchecked ~missing:nulls chunks.(0)
-      (if nulls then Array.mapi (fun k o -> if Array.unsafe_get ids k < 0 then -1 else o) offsets
-       else offsets)
-  else if nchunks = 0 then fun ~nulls:_ _ _ ->
+  if nchunks = 1 then fun ~nulls ?len ids offsets ->
+    let n = match len with Some l -> l | None -> Array.length offsets in
+    if nulls then
+      let rows =
+        Array.init n (fun k -> if Array.unsafe_get ids k < 0 then -1 else Array.unsafe_get offsets k)
+      in
+      gather_unchecked ~missing:true ~len:n chunks.(0) rows
+    else gather_unchecked ~missing:false ~len:n chunks.(0) offsets
+  else if nchunks = 0 then fun ~nulls:_ ?len:_ _ _ ->
     invalid_arg "Column.gather_chunks: no chunk"
   else
     let same_dict =
@@ -1243,7 +1247,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
             chunks
       | _ -> false
     in
-    let gather_int_chunks (chunks : int t array) =
+    let gather_int_chunks (chunks : int t array) :
+        nulls:bool -> ?len:int -> int array -> int array -> int t =
       let all32 =
         Array.for_all
           (fun (c : int t) -> match c.data with Ints32 _ -> true | Ints _ -> false)
@@ -1256,8 +1261,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                (fun (c : int t) -> match c.data with Ints32 x -> x | Ints _ -> assert false)
                chunks)
         in
-        fun ~nulls ids offsets ->
-          let n = Array.length ids in
+        fun ~nulls ?len ids offsets ->
+          let n = match len with Some l -> l | None -> Array.length ids in
           let dst = B.create B.int32 n in
           K.gather_chunks_i32 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
@@ -1279,8 +1284,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                  (fun (c : int t) -> match c.data with Ints x -> x | Ints32 _ -> assert false)
                  chunks)
           in
-          fun ~nulls ids offsets ->
-            let n = Array.length ids in
+          fun ~nulls ?len ids offsets ->
+            let n = match len with Some l -> l | None -> Array.length ids in
             let dst = B.create B.int64 n in
             K.gather_chunks_i64 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
             {
@@ -1297,8 +1302,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                    match c.data with Ints x -> CP.B64 x | Ints32 x -> CP.B32 x)
                  chunks)
           in
-          fun ~nulls ids offsets ->
-            let n = Array.length ids in
+          fun ~nulls ?len ids offsets ->
+            let n = match len with Some l -> l | None -> Array.length ids in
             let dst = B.create B.int64 n in
             K.gather_chunks_int_mixed ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
             {
@@ -1309,7 +1314,7 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
             }
     in
     let gather_list_chunks (type e) (chunks : e list t array) :
-        nulls:bool -> int array -> int array -> e list t =
+        nulls:bool -> ?len:int -> int array -> int array -> e list t =
       let chunk_offs =
         Array.map (fun (c : e list t) -> match c.data with Lists l -> l.offsets) chunks
       in
@@ -1337,8 +1342,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               | _ -> false)
             chunks
         in
-        fun ~nulls:_ ids offsets ->
-          let n = Array.length ids in
+        fun ~nulls:_ ?len ids offsets ->
+          let n = match len with Some l -> l | None -> Array.length ids in
           let b = Builder.create ~capacity:n ?dict:(if shared then d else None) chunks.(0).ty in
           for k = 0 to n - 1 do
             let c = Array.unsafe_get ids k in
@@ -1351,7 +1356,7 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
       else
         let v0 = chunk_vals.(0) in
         let gather_list_ints (chunks : int list t array) (chunk_vals : int t array) :
-            nulls:bool -> int array -> int array -> int list t =
+            nulls:bool -> ?len:int -> int array -> int array -> int list t =
           let all32 =
             Array.for_all
               (fun (v : int t) -> match v.data with Ints32 _ -> true | Ints _ -> false)
@@ -1370,8 +1375,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                    (fun (v : int t) -> match v.data with Ints32 b -> b | Ints _ -> assert false)
                    chunk_vals)
             in
-            fun ~nulls ids offsets ->
-              let n = Array.length ids in
+            fun ~nulls ?len ids offsets ->
+              let n = match len with Some l -> l | None -> Array.length ids in
               let off, tot = build_offsets n nulls ids offsets in
               let dst = B.create B.int32 tot in
               if tot > 0 then
@@ -1395,8 +1400,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                    (fun (v : int t) -> match v.data with Ints b -> b | Ints32 _ -> assert false)
                    chunk_vals)
             in
-            fun ~nulls ids offsets ->
-              let n = Array.length ids in
+            fun ~nulls ?len ids offsets ->
+              let n = match len with Some l -> l | None -> Array.length ids in
               let off, tot = build_offsets n nulls ids offsets in
               let dst = B.create B.int64 tot in
               if tot > 0 then
@@ -1421,8 +1426,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                      match v.data with Ints32 b -> CP.B32 b | Ints b -> CP.B64 b)
                    chunk_vals)
             in
-            fun ~nulls ids offsets ->
-              let n = Array.length ids in
+            fun ~nulls ?len ids offsets ->
+              let n = match len with Some l -> l | None -> Array.length ids in
               let off, tot = build_offsets n nulls ids offsets in
               let dst = B.create B.int64 tot in
               if tot > 0 then
@@ -1448,8 +1453,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               CP.of_f64
                 (Array.map (fun (v : float t) -> match v.data with Floats b -> b) chunk_vals)
             in
-            fun ~nulls ids offsets ->
-              let n = Array.length ids in
+            fun ~nulls ?len ids offsets ->
+              let n = match len with Some l -> l | None -> Array.length ids in
               let off, tot = build_offsets n nulls ids offsets in
               let dst = B.create B.float64 tot in
               if tot > 0 then
@@ -1471,8 +1476,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
               CP.of_u8
                 (Array.map (fun (v : bool t) -> match v.data with Bools b -> b) chunk_vals)
             in
-            fun ~nulls ids offsets ->
-              let n = Array.length ids in
+            fun ~nulls ?len ids offsets ->
+              let n = match len with Some l -> l | None -> Array.length ids in
               let off, tot = build_offsets n nulls ids offsets in
               let dst = B.create B.uint8 tot in
               if tot > 0 then
@@ -1500,8 +1505,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
             in
             if val_same_dict then
               let code_ptrs = CP.of_i32 chunk_codes in
-              fun ~nulls ids offsets ->
-                let n = Array.length ids in
+              fun ~nulls ?len ids offsets ->
+                let n = match len with Some l -> l | None -> Array.length ids in
                 let off, tot = build_offsets n nulls ids offsets in
                 let dst = B.create B.int32 tot in
                 if tot > 0 then
@@ -1524,13 +1529,16 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                 Array.map (fun (v : string t) -> match v.data with Strings s -> s.dict) chunk_vals
               in
               let uniq_dicts, dict_idx = dedup_dicts dicts in
-              fun ~nulls ids offsets ->
-                let n = Array.length ids in
-                let off, tot = build_offsets n nulls ids offsets in
+              fun ~nulls ?len ids offsets ->
+                let n = match len with Some l -> l | None -> Array.length ids in
+                let ids_sub = if n = Array.length ids then ids else Array.sub ids 0 n in
+                let offs_sub = if n = Array.length offsets then offsets else Array.sub offsets 0 n in
+                let off, tot = build_offsets n nulls ids_sub offs_sub in
                 let dst_dict = Dict.create () in
                 let dst = B.create B.int32 tot in
                 Dict.remap_list_chunks ~dst:dst_dict ~uniq_dicts ~dict_idx ~chunk_offs ~chunk_codes
-                  ~validities ~no_validity ~nulls ~ids ~offsets ~dst_codes:dst ~total_elems:tot;
+                  ~validities ~no_validity ~nulls ~ids:ids_sub ~offsets:offs_sub ~dst_codes:dst
+                  ~total_elems:tot;
                 {
                   (chunks.(0)) with
                   length = n;
@@ -1546,7 +1554,7 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
                             validity = None;
                           };
                       };
-                  validity = validity n nulls ids offsets;
+                  validity = validity n nulls ids_sub offs_sub;
                 }
         | Lists _ -> fallback ()
     in
@@ -1557,8 +1565,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
         let ptrs =
           CP.of_f64 (Array.map (fun (c : float t) -> match c.data with Floats x -> x) chunks)
         in
-        fun ~nulls ids offsets ->
-          let n = Array.length ids in
+        fun ~nulls ?len ids offsets ->
+          let n = match len with Some l -> l | None -> Array.length ids in
           let dst = B.create B.float64 n in
           K.gather_chunks_f64 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
@@ -1571,8 +1579,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
         let ptrs =
           CP.of_u8 (Array.map (fun (c : bool t) -> match c.data with Bools x -> x) chunks)
         in
-        fun ~nulls ids offsets ->
-          let n = Array.length ids in
+        fun ~nulls ?len ids offsets ->
+          let n = match len with Some l -> l | None -> Array.length ids in
           let dst = B.create B.uint8 n in
           K.gather_chunks_bool ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
@@ -1586,8 +1594,8 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
           CP.of_i32
             (Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks)
         in
-        fun ~nulls ids offsets ->
-          let n = Array.length ids in
+        fun ~nulls ?len ids offsets ->
+          let n = match len with Some l -> l | None -> Array.length ids in
           let dst = B.create B.int32 n in
           K.gather_chunks_i32 ~chunks:ptrs ~ids ~offsets ~dst ~len:n ~nulls;
           {
@@ -1604,17 +1612,19 @@ let chunk_gatherer_unchecked (type a) (chunks : a t array) :
           Array.map (fun (c : string t) -> match c.data with Strings s -> s.codes) chunks
         in
         let uniq_dicts, dict_idx = dedup_dicts dicts in
-        fun ~nulls ids offsets ->
-          let n = Array.length ids in
+        fun ~nulls ?len ids offsets ->
+          let n = match len with Some l -> l | None -> Array.length ids in
+          let ids_sub = if n = Array.length ids then ids else Array.sub ids 0 n in
+          let offs_sub = if n = Array.length offsets then offsets else Array.sub offsets 0 n in
           let dst_dict = Dict.create () in
           let dst_codes = B.create B.int32 n in
           Dict.remap_chunks ~dst:dst_dict ~uniq_dicts ~dict_idx ~chunk_codes ~validities
-            ~no_validity ~nulls ~ids ~offsets ~dst_codes;
+            ~no_validity ~nulls ~ids:ids_sub ~offsets:offs_sub ~dst_codes;
           {
             (chunks.(0)) with
             length = n;
             data = Strings { codes = dst_codes; dict = dst_dict };
-            validity = validity n nulls ids offsets;
+            validity = validity n nulls ids_sub offs_sub;
           }
     | Lists _ -> gather_list_chunks chunks
 

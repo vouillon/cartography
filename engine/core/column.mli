@@ -78,19 +78,22 @@ val validate_gather_rows : length:int -> int array -> bool
     least one index is [-1].
     @raise Invalid_argument if any index is out of bounds. *)
 
-val gather_unchecked : missing:bool -> 'a t -> int array -> 'a t
+val gather_unchecked : missing:bool -> ?len:int -> 'a t -> int array -> 'a t
 (** Like {!gather}, skipping bounds validation and [-1] scanning. Caller guarantees every
-    index in [rows] is in [0 .. length c - 1] (or [-1] only when [missing = true]). *)
+    index in [rows.(0 .. len - 1)] is in [0 .. length c - 1] (or [-1] only when
+    [missing = true]). [len] defaults to [Array.length rows]. *)
 
 val chunk_gatherer : 'a t array -> int array -> int array -> 'a t
 (** [chunk_gatherer chunks] is [gather_chunks chunks], with what depends only on the
     chunks computed once (for many calls over the same chunks). *)
 
-val chunk_gatherer_unchecked : 'a t array -> nulls:bool -> int array -> int array -> 'a t
+val chunk_gatherer_unchecked :
+  'a t array -> nulls:bool -> ?len:int -> int array -> int array -> 'a t
 (** Like {!chunk_gatherer}, skipping per-column bounds validation and null scanning.
-    Caller guarantees [Array.length ids = Array.length offsets], every [ids.(k)] is [-1]
-    (only when [nulls = true]) or in [0 .. Array.length chunks - 1], and for non-null
-    entries [offsets.(k)] is in [0 .. length chunks.(ids.(k)) - 1]. *)
+    Caller guarantees [len <= Array.length ids] and [len <= Array.length offsets], every
+    [ids.(k)] is [-1] (only when [nulls = true]) or in [0 .. Array.length chunks - 1], and
+    for non-null entries [offsets.(k)] is in [0 .. length chunks.(ids.(k)) - 1]. [len]
+    defaults to [Array.length ids]. *)
 
 val gather_chunks : 'a t array -> int array -> int array -> 'a t
 (** [gather_chunks chunks ids offsets]: row [k] is row [offsets.(k)] of

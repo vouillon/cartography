@@ -728,13 +728,14 @@ let set_by_user c =
   | None -> false
 
 let gc_params_for mem =
-  let heap_bytes = max (16 lsl 20) ((Gc.quick_stat ()).heap_words * (Sys.word_size / 8)) in
+  let heap_bytes = max (12 lsl 20) ((Gc.quick_stat ()).heap_words * (Sys.word_size / 8)) in
   match mem with
   | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000)
   | Some m when m < 4 lsl 30 ->
       let dead_target = min (256 lsl 20) (max (48 lsl 20) (m / 8)) in
-      let maj_r = max 80 (min 250 (dead_target * 100 / heap_bytes)) in
-      (1_048_576, maj_r, 150, 262_144)
+      let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
+      let min_max = min 524_288 (max 262_144 (m / 512)) in
+      (1_048_576, maj_r, 150, min_max)
   | _ ->
       let dead_target = 512 lsl 20 in
       let maj_r = max 100 (min 450 (dead_target * 100 / heap_bytes)) in

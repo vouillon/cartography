@@ -202,7 +202,7 @@ let push_offset o v =
   A.unsafe_set o.buf o.len (Int64.of_int v);
   o.len <- o.len + 1
 
-let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
+let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
   let ty = Rexpr.agg_ty agg in
   (* The output builder shares the dictionary of the argument (known once a batch is
      seen), so that strings pass through as codes. *)
@@ -212,7 +212,7 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
     match !out with
     | Some b -> b
     | None ->
-        let b = Builder.create ?dict:!dict ty in
+        let b = Builder.create ~capacity:!est_groups ?dict:!dict ty in
         out := Some b;
         b
   in
@@ -380,15 +380,17 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
           else Builder.add_null (builder ()))
   | Rexpr.List e ->
       (* Elements are appended to one builder per output batch; each group adds an
-         offset. *)
+         offset. Sizes are estimated from the previous output batch to avoid doubling
+         Bigarray churn on every batch. *)
       let prepare, col = arg e in
       let (Type.List elt) = ty in
       let elems = ref None and offsets = ref None in
+      let est_elems = ref 64 and est_offs = ref 64 in
       let elements () =
         match !elems with
         | Some b -> b
         | None ->
-            let b = Builder.create ?dict:!dict elt in
+            let b = Builder.create ~capacity:!est_elems ?dict:!dict elt in
             elems := Some b;
             b
       in
@@ -396,10 +398,16 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
         match !offsets with
         | Some o -> o
         | None ->
-            let o = { buf = B.create B.int64 64; len = 0 } in
+            let o = { buf = B.create B.int64 !est_offs; len = 0 } in
             push_offset o 0;
             offsets := Some o;
             o
+      in
+      let prepare b =
+        prepare b;
+        if b.length > !est_elems then est_elems := min (1 lsl 22) b.length;
+        let eg = !est_groups + 1 in
+        if eg > !est_offs then est_offs := min (1 lsl 20) eg
       in
       {
         prepare;
@@ -415,7 +423,11 @@ let accumulator (type a) ?scratch records (agg : a Rexpr.agg) =
         emit = (fun () -> push_offset (offs ()) (Builder.length (elements ())));
         take =
           (fun () ->
-            let o = offs () and values = Builder.finish (elements ()) in
+            let o = offs () and eb = elements () in
+            let elen = Builder.length eb in
+            est_elems := max 64 (min (1 lsl 22) (elen + (elen / 8)));
+            est_offs := max 64 (min (1 lsl 20) o.len);
+            let values = Builder.finish eb in
             elems := None;
             offsets := None;
             Column.Any (Column.of_offsets (B.sub o.buf ~pos:0 ~len:o.len) values));
@@ -496,8 +508,9 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
             { rows = group_rows ?scratch record.inputs; owner = None; out = None }
       | _ -> ())
     aggs;
+  let est_groups = ref (min batch_size 64) in
   (* In order: the first field of a record computes it before the others copy it. *)
-  let accs = Array.map (fun (Rexpr.Any_agg a) -> accumulator ?scratch records a) aggs in
+  let accs = Array.map (fun (Rexpr.Any_agg a) -> accumulator ?scratch ~est_groups records a) aggs in
   let naggs = Array.length accs in
   let keys_arr = Array.of_list keys in
   let nkeys = Array.length keys_arr in
@@ -509,10 +522,11 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
     match !key_builders with
     | Some bs -> bs
     | None ->
+        let cap = !est_groups in
         let bs =
           Array.init nkeys (fun k ->
               let (Type.Any ty) = Array.unsafe_get key_types k in
-              Builder.Any (Builder.create ?dict:(Array.unsafe_get key_dicts k) ty))
+              Builder.Any (Builder.create ~capacity:cap ?dict:(Array.unsafe_get key_dicts k) ty))
         in
         key_builders := Some bs;
         bs
@@ -527,6 +541,7 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
   let groups = ref 0 in
   let flush () =
     if !groups > 0 then begin
+      est_groups := max 64 (min batch_size !groups);
       let columns =
         Array.append
           (Array.map (fun (Builder.Any b) -> Column.Any (Builder.finish b)) (builders ()))
@@ -587,19 +602,29 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
         done
       end)
     prime;
+  (* Reusable run-starts buffer so [group_by] avoids a per-batch major-heap array. *)
+  let starts_buf = ref [||] in
   let push (b : Batch.t) =
     let b = Keys.compact b in
     let n = b.length in
     if n > 0 then begin
       if not !dicts_set then set_dicts b;
+      let starts =
+        if Array.length !starts_buf < n then begin
+          let a = Array.make n 0 in
+          starts_buf := a;
+          a
+        end
+        else !starts_buf
+      in
+      let runs = Keys.run_starts_into b.columns keys n starts in
+      if runs > !est_groups then est_groups := min batch_size runs;
       for j = 0 to naggs - 1 do
         (Array.unsafe_get accs j).prepare b
       done;
-      let starts = Keys.run_starts b.columns keys n in
       let continues =
         !has_last && Keys.equal_on (!last_batch).columns b.columns keys !last_row 0
       in
-      let runs = Array.length starts in
       for r = 0 to runs - 1 do
         let lo = Array.unsafe_get starts r
         and hi = if r + 1 < runs then Array.unsafe_get starts (r + 1) else n in

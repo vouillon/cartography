@@ -38,12 +38,20 @@ module Ivec = struct
   let sub v pos len = Array.sub v.a pos len
 end
 
-let gather_all (cols : Column.any array) rows =
+let gather_all ?len (cols : Column.any array) rows =
   if Array.length cols = 0 then [||]
   else
+    let n = match len with Some l -> l | None -> Array.length rows in
     let (Column.Any c0) = cols.(0) in
-    let missing = Column.validate_gather_rows ~length:(Column.length c0) rows in
-    Array.map (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing c rows)) cols
+    let clen = Column.length c0 in
+    let missing = ref false in
+    for k = 0 to n - 1 do
+      let i = Array.unsafe_get rows k in
+      if i < -1 || i >= clen then invalid_arg "Column.gather: index out of bounds";
+      if i < 0 then missing := true
+    done;
+    let missing = !missing in
+    Array.map (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing ~len:n c rows)) cols
 
 let selection_of (v : Ivec.t) =
   let s = B.create B.int32 v.n in
@@ -124,18 +132,20 @@ let chunk_of (r : right) j =
   done;
   !lo
 
-(* Right rows, [-1] giving nulls, as columns: gathered from the chunks they are in. *)
-let gather_right (r : right) (types : Type.any array) (rows : int array) =
-  if Array.length r.starts = 2 then gather_all (r.get 0) rows
+(* Right rows [rows.(0 .. len - 1)], [-1] giving nulls, as columns: gathered from the
+   chunks they are in using caller-owned scratch arrays. *)
+let gather_right ~ids_buf ~offs_buf ~len (r : right) (types : Type.any array) (rows : int array) =
+  if Array.length r.starts = 2 then gather_all ~len (r.get 0) rows
   else
-    let n = Array.length rows in
-    let min_j = ref max_int and max_j = ref (-1) in
+    let n = len in
+    let min_j = ref max_int and max_j = ref (-1) and has_null = ref false in
     for idx = 0 to n - 1 do
       let j = Array.unsafe_get rows idx in
       if j >= 0 then begin
         if j < !min_j then min_j := j;
         if j > !max_j then max_j := j
       end
+      else has_null := true
     done;
     if !max_j < 0 then
       Array.map
@@ -152,24 +162,24 @@ let gather_right (r : right) (types : Type.any array) (rows : int array) =
         let base = Array.unsafe_get r.starts c0 in
         let local_rows =
           if base = 0 then rows
-          else
-            let a = Array.make n (-1) in
+          else begin
             for idx = 0 to n - 1 do
               let j = Array.unsafe_get rows idx in
-              if j >= 0 then Array.unsafe_set a idx (j - base)
+              Array.unsafe_set offs_buf idx (if j >= 0 then j - base else -1)
             done;
-            a
+            offs_buf
+          end
         in
-        gather_all (r.get c0) local_rows
+        gather_all ~len:n (r.get c0) local_rows
       end
       else begin
         (* The chunks used, numbered locally. *)
         let local = Int_tbl.create 4 and used = ref [] and count = ref 0 in
         let last_c = ref (-1) and last_k = ref (-1) in
-        let ids = Array.make n (-1) in
         for idx = 0 to n - 1 do
           let j = Array.unsafe_get rows idx in
-          if j >= 0 then begin
+          if j < 0 then Array.unsafe_set ids_buf idx (-1)
+          else begin
             let c = chunk_of r j in
             let k =
               if c = !last_c then !last_k
@@ -188,24 +198,25 @@ let gather_right (r : right) (types : Type.any array) (rows : int array) =
                 last_k := k;
                 k
             in
-            Array.unsafe_set ids idx k
+            Array.unsafe_set ids_buf idx k
           end
         done;
         let used = Array.of_list (List.rev !used) in
-        let offsets = Array.make n 0 in
         for idx = 0 to n - 1 do
           let j = Array.unsafe_get rows idx in
           if j >= 0 then
-            Array.unsafe_set offsets idx
-              (j - Array.unsafe_get r.starts (Array.unsafe_get used (Array.unsafe_get ids idx)))
+            Array.unsafe_set offs_buf idx
+              (j - Array.unsafe_get r.starts (Array.unsafe_get used (Array.unsafe_get ids_buf idx)))
         done;
         let chunks = Array.map r.get used in
+        let nulls = !has_null in
         Array.mapi
           (fun col (Type.Any ty) ->
-            Column.Any
-              (Column.gather_chunks
-                 (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
-                 ids offsets))
+            let g =
+              Column.chunk_gatherer_unchecked
+                (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
+            in
+            Column.Any (g ~nulls ~len:n ids_buf offs_buf))
           types
       end
 
@@ -228,6 +239,47 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
   let single = Array.length right.starts = 2 in
   (* Reusable output index buffers across batches. *)
   let lrows_buf = Ivec.create () and rrows_buf = Ivec.create () in
+  let merge_ids_buf = ref [||] and merge_offs_buf = ref [||] in
+  let ensure_merge_bufs len =
+    if Array.length !merge_ids_buf < len then begin
+      merge_ids_buf := Array.make len 0;
+      merge_offs_buf := Array.make len 0
+    end
+  in
+  let emit_pairs (b : Batch.t) (lbuf : Ivec.t) (rbuf : Ivec.t) =
+    let n = lbuf.n in
+    if n > 0 then
+      if n <= batch_size then begin
+        ensure_merge_bufs n;
+        sink.push
+          {
+            length = n;
+            columns =
+              Array.append (gather_all ~len:n b.columns lbuf.a)
+                (gather_right ~ids_buf:!merge_ids_buf ~offs_buf:!merge_offs_buf ~len:n right
+                   right_types rbuf.a);
+            selection = None;
+          }
+      end
+      else begin
+        let pos = ref 0 in
+        while !pos < n do
+          let len = int_min batch_size (n - !pos) in
+          let l = Ivec.sub lbuf !pos len and r = Ivec.sub rbuf !pos len in
+          ensure_merge_bufs len;
+          sink.push
+            {
+              length = len;
+              columns =
+                Array.append (gather_all ~len b.columns l)
+                  (gather_right ~ids_buf:!merge_ids_buf ~offs_buf:!merge_offs_buf ~len right
+                     right_types r);
+              selection = None;
+            };
+          pos := !pos + len
+        done
+      end
+  in
   let semi_state = Array.make 6 0 and inner_state = Array.make 8 0 in
   let is_none_rk = function R_none -> true | _ -> false in
   let c_start = ref 0 and c_stop = ref 0 and rk_cur = ref R_none in
@@ -567,19 +619,7 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 incr k
           end
         done;
-        let n = lrows_buf.n in
-        let pos = ref 0 in
-        while !pos < n do
-          let len = int_min batch_size (n - !pos) in
-          let l = Ivec.sub lrows_buf !pos len and r = Ivec.sub rrows_buf !pos len in
-          sink.push
-            {
-              length = len;
-              columns = Array.append (gather_all b.columns l) (gather_right right right_types r);
-              selection = None;
-            };
-          pos := !pos + len
-        done);
+        emit_pairs b lrows_buf rrows_buf);
     if m > 0 then right.drop_before (chunk_of right (int_min !lo (m - 1)))
   in
   let push_general (b : Batch.t) =
@@ -631,39 +671,28 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     in
     (match kind with
     | Logical.Semi | Logical.Anti ->
-        let keep = Ivec.create () in
+        Ivec.clear lrows_buf;
         let semi = match kind with Logical.Semi -> true | _ -> false in
         Batch.iter_rows b (fun i ->
             let lo, hi = matches i in
-            if Bool.equal (hi > lo) semi then Ivec.push keep i);
-        push_selection sink b keep
+            if Bool.equal (hi > lo) semi then Ivec.push lrows_buf i);
+        push_selection sink b lrows_buf
     | Logical.Inner | Logical.Left ->
-        let lrows = Ivec.create () and rrows = Ivec.create () in
+        Ivec.clear lrows_buf;
+        Ivec.clear rrows_buf;
         let left = match kind with Logical.Left -> true | _ -> false in
         Batch.iter_rows b (fun i ->
             let lo, hi = matches i in
             if hi > lo then
               for j = lo to hi - 1 do
-                Ivec.push lrows i;
-                Ivec.push rrows j
+                Ivec.push lrows_buf i;
+                Ivec.push rrows_buf j
               done
             else if left then begin
-              Ivec.push lrows i;
-              Ivec.push rrows (-1)
+              Ivec.push lrows_buf i;
+              Ivec.push rrows_buf (-1)
             end);
-        let n = lrows.n in
-        let pos = ref 0 in
-        while !pos < n do
-          let len = int_min batch_size (n - !pos) in
-          let l = Ivec.sub lrows !pos len and r = Ivec.sub rrows !pos len in
-          sink.push
-            {
-              length = len;
-              columns = Array.append (gather_all b.columns l) (gather_right right right_types r);
-              selection = None;
-            };
-          pos := !pos + len
-        done);
+        emit_pairs b lrows_buf rrows_buf);
     if m > 0 then right.drop_before (chunk_of right (int_min !lo (m - 1)))
   in
   let push (b : Batch.t) =
@@ -883,7 +912,9 @@ let shared_view sh =
 
 type lookup = {
   index : Key_index.t;
-  gather_right : int array -> Column.any array;  (** Right rows, [-1] giving nulls. *)
+  gather_right :
+    ids_buf:int array -> offs_buf:int array -> len:int -> int array -> Column.any array;
+      (** Right rows [rows.(0 .. len - 1)], [-1] giving nulls. *)
 }
 
 (* The index and the gatherers are only read once built: tasks share them. *)
@@ -925,45 +956,43 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
           Column.chunk_gatherer_unchecked
             (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
         in
-        fun nulls ids offsets -> Column.Any (g ~nulls ids offsets))
+        fun nulls len ids offsets -> Column.Any (g ~nulls ~len ids offsets))
       chunks.(0)
   in
-  let gather_right rows =
-    if nchunks = 1 then gather_all chunks.(0) rows
+  let gather_right ~ids_buf ~offs_buf ~len rows =
+    if nchunks = 1 then gather_all ~len chunks.(0) rows
     else begin
-      let n = Array.length rows in
-      let ids = Array.make n 0 and offsets = Array.make n 0 in
       let has_null = ref false in
       if uniform > 0 then
-        for k = 0 to n - 1 do
+        for k = 0 to len - 1 do
           let j = Array.unsafe_get rows k in
           if j < 0 then begin
             has_null := true;
-            Array.unsafe_set ids k (-1)
+            Array.unsafe_set ids_buf k (-1)
           end
           else begin
             if j >= total then invalid_arg "Join_op.gather_right: index out of bounds";
             let c = j / uniform in
-            Array.unsafe_set ids k c;
-            Array.unsafe_set offsets k (j - (c * uniform))
+            Array.unsafe_set ids_buf k c;
+            Array.unsafe_set offs_buf k (j - (c * uniform))
           end
         done
       else
-        for k = 0 to n - 1 do
+        for k = 0 to len - 1 do
           let j = Array.unsafe_get rows k in
           if j < 0 then begin
             has_null := true;
-            Array.unsafe_set ids k (-1)
+            Array.unsafe_set ids_buf k (-1)
           end
           else begin
             if j >= total then invalid_arg "Join_op.gather_right: index out of bounds";
             let c = chunk_of j in
-            Array.unsafe_set ids k c;
-            Array.unsafe_set offsets k (j - Array.unsafe_get starts c)
+            Array.unsafe_set ids_buf k c;
+            Array.unsafe_set offs_buf k (j - Array.unsafe_get starts c)
           end
         done;
       let nulls = !has_null in
-      Array.map (fun g -> g nulls ids offsets) gatherers
+      Array.map (fun g -> g nulls len ids_buf offs_buf) gatherers
     end
   in
   { index; gather_right }
@@ -971,6 +1000,8 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
 let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
   let matches_buf = ref (Engine_buffer.create Engine_buffer.int32 4096) in
   let probes_buf = ref (Engine_buffer.create Engine_buffer.int64 4096) in
+  let lrows = Ivec.create () and rrows = Ivec.create () in
+  let ids_buf = ref [||] and offs_buf = ref [||] in
   let ensure_matches n =
     if A.dim !matches_buf < n then matches_buf := Engine_buffer.create Engine_buffer.int32 n;
     !matches_buf
@@ -978,6 +1009,12 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
   let ensure_probes n =
     if A.dim !probes_buf < n then probes_buf := Engine_buffer.create Engine_buffer.int64 n;
     !probes_buf
+  in
+  let ensure_gather_bufs n =
+    if Array.length !ids_buf < n then begin
+      ids_buf := Array.make n 0;
+      offs_buf := Array.make n 0
+    end
   in
   let push (b : Batch.t) =
     let key = Column.cast Type.Int b.columns.(left_key) in
@@ -997,41 +1034,67 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
               done);
           match kind with
           | Logical.Semi | Logical.Anti ->
-              let keep = Ivec.create () in
+              Ivec.clear lrows;
+              Ivec.ensure lrows n;
               let semi = match kind with Logical.Semi -> true | _ -> false in
               for i = 0 to n - 1 do
-                if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then Ivec.push keep i
+                if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then Ivec.push lrows i
               done;
-              push_selection sink b keep
+              push_selection sink b lrows
           | Logical.Left ->
-              let r = Array.init n (fun i -> Int32.to_int (A.unsafe_get m i)) in
-              sink.push { b with columns = Array.append b.columns (gather_right r) }
+              Ivec.clear rrows;
+              Ivec.ensure rrows n;
+              let ra = rrows.a in
+              for i = 0 to n - 1 do
+                Array.unsafe_set ra i (Int32.to_int (A.unsafe_get m i))
+              done;
+              ensure_gather_bufs n;
+              sink.push
+                {
+                  b with
+                  columns =
+                    Array.append b.columns
+                      (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len:n ra);
+                }
           | Logical.Inner ->
-              let lrows = Ivec.create () and rrows = Ivec.create () in
+              Ivec.clear lrows;
+              Ivec.clear rrows;
+              Ivec.ensure lrows n;
+              Ivec.ensure rrows n;
+              let la = lrows.a and ra = rrows.a in
+              let k = ref 0 in
               for i = 0 to n - 1 do
                 let r = Int32.to_int (A.unsafe_get m i) in
                 if r >= 0 then begin
-                  Ivec.push lrows i;
-                  Ivec.push rrows r
+                  let j = !k in
+                  Array.unsafe_set la j i;
+                  Array.unsafe_set ra j r;
+                  k := j + 1
                 end
               done;
-              if lrows.n = n then
+              let len = !k in
+              if len = n then begin
+                ensure_gather_bufs n;
                 sink.push
                   {
                     b with
                     columns =
-                      Array.append b.columns (gather_right (Ivec.sub rrows 0 n));
+                      Array.append b.columns
+                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len:n ra);
                   }
-              else if lrows.n > 0 then
+              end
+              else if len > 0 then begin
+                ensure_gather_bufs len;
                 sink.push
                   {
-                    length = lrows.n;
+                    length = len;
                     columns =
                       Array.append
-                        (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
-                        (gather_right (Ivec.sub rrows 0 rrows.n));
+                        (gather_all ~len b.columns la)
+                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len ra);
                     selection = None;
                   }
+              end
         end
     | Some sel ->
         let n = A.dim sel in
@@ -1052,33 +1115,44 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
               done);
           match kind with
           | Logical.Semi | Logical.Anti ->
-              let keep = Ivec.create () in
+              Ivec.clear lrows;
+              Ivec.ensure lrows n;
               let semi = match kind with Logical.Semi -> true | _ -> false in
               for k = 0 to n - 1 do
                 if Bool.equal (Int32.to_int (A.unsafe_get m k) >= 0) semi then
-                  Ivec.push keep (Int32.to_int (A.unsafe_get sel k))
+                  Ivec.push lrows (Int32.to_int (A.unsafe_get sel k))
               done;
-              push_selection sink b keep
+              push_selection sink b lrows
           | Logical.Inner | Logical.Left ->
-              let lrows = Ivec.create () and rrows = Ivec.create () in
+              Ivec.clear lrows;
+              Ivec.clear rrows;
+              Ivec.ensure lrows n;
+              Ivec.ensure rrows n;
+              let la = lrows.a and ra = rrows.a in
               let left = match kind with Logical.Left -> true | _ -> false in
+              let out_k = ref 0 in
               for k = 0 to n - 1 do
                 let r = Int32.to_int (A.unsafe_get m k) in
                 if r >= 0 || left then begin
-                  Ivec.push lrows (Int32.to_int (A.unsafe_get sel k));
-                  Ivec.push rrows r
+                  let j = !out_k in
+                  Array.unsafe_set la j (Int32.to_int (A.unsafe_get sel k));
+                  Array.unsafe_set ra j r;
+                  out_k := j + 1
                 end
               done;
-              if lrows.n > 0 then
+              let len = !out_k in
+              if len > 0 then begin
+                ensure_gather_bufs len;
                 sink.push
                   {
-                    length = lrows.n;
+                    length = len;
                     columns =
                       Array.append
-                        (gather_all b.columns (Ivec.sub lrows 0 lrows.n))
-                        (gather_right (Ivec.sub rrows 0 rrows.n));
+                        (gather_all ~len b.columns la)
+                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len ra);
                     selection = None;
                   }
+              end
         end
   in
   { sink with push }

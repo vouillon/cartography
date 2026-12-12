@@ -10,7 +10,7 @@ type writer = {
   unique : int list list;
   row_group_size : int;
   files : Column_file.writer array;
-  mutable builders : Column.Builder.any array;
+  mutable builders : Column.Builder.any array option;
   mutable rows : int;
   mutable groups : int;
   check : Order_check.t;
@@ -49,7 +49,7 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
     unique = unique @ trusted_unique;
     row_group_size;
     files;
-    builders = new_builders dict columns;
+    builders = None;
     rows = 0;
     groups = 0;
     check =
@@ -84,29 +84,53 @@ let wait w =
     drain_one w
   done
 
-let flush w =
+let flush_columns w (cols : Column.any array) =
   let bufs =
     if Queue.is_empty w.free_bufs then Array.map (fun _ -> Words.create ()) w.columns
     else Queue.pop w.free_bufs
   in
   let rg =
     Array.mapi
-      (fun i (Column.Builder.Any b) ->
-        let c = Column.Builder.finish b in
+      (fun i (Column.Any c) ->
+        (* Intern any foreign-dictionary strings synchronously in strict order before
+           dispatching parallel page encoding. *)
+        let c = Column.with_dict w.dict c in
         let buf = bufs.(i) in
         Engine_pool.Pool.async (fun () -> Column_file.encode_page ~buf c))
-      w.builders
+      cols
   in
   Queue.push (rg, bufs) w.pending;
-  w.builders <- new_builders ~capacity:(min w.row_group_size 65_536) w.dict w.columns;
   w.groups <- w.groups + 1;
   while Queue.length w.pending >= w.max_in_flight do
     drain_one w
   done
 
+let flush w =
+  match w.builders with
+  | None -> ()
+  | Some bs ->
+      w.builders <- None;
+      let cols =
+        Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) bs
+      in
+      flush_columns w cols
+
 let buffered w =
-  let (Column.Builder.Any b) = w.builders.(0) in
-  Column.Builder.length b
+  match w.builders with
+  | None -> 0
+  | Some bs ->
+      if Array.length bs = 0 then 0
+      else
+        let (Column.Builder.Any b) = bs.(0) in
+        Column.Builder.length b
+
+let get_builders w =
+  match w.builders with
+  | Some bs -> bs
+  | None ->
+      let bs = new_builders ~capacity:(min w.row_group_size 65_536) w.dict w.columns in
+      w.builders <- Some bs;
+      bs
 
 let add w (cols : Column.any array) =
   if Array.length cols <> Array.length w.columns then
@@ -138,15 +162,30 @@ let add w (cols : Column.any array) =
   Order_check.add w.check cols;
   let pos = ref 0 in
   while !pos < n do
-    let len = min (n - !pos) (w.row_group_size - buffered w) in
-    Array.iteri
-      (fun i (Column.Builder.Any b) ->
-        Column.Builder.append b
-          (Column.cast (Column.Builder.ty b) cols.(i))
-          ~pos:!pos ~len)
-      w.builders;
-    pos := !pos + len;
-    if buffered w = w.row_group_size then flush w
+    let rem = n - !pos in
+    if Option.is_none w.builders && rem >= w.row_group_size then begin
+      (* Fast path: encode full row groups directly without copying through builders. *)
+      let rg_cols =
+        if !pos = 0 && rem = w.row_group_size then cols
+        else
+          let p = !pos and len = w.row_group_size in
+          Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:p ~len)) cols
+      in
+      flush_columns w rg_cols;
+      pos := !pos + w.row_group_size
+    end
+    else begin
+      let bs = get_builders w in
+      let len = min rem (w.row_group_size - buffered w) in
+      Array.iteri
+        (fun i (Column.Builder.Any b) ->
+          Column.Builder.append b
+            (Column.cast (Column.Builder.ty b) cols.(i))
+            ~pos:!pos ~len)
+        bs;
+      pos := !pos + len;
+      if buffered w = w.row_group_size then flush w
+    end
   done;
   w.rows <- w.rows + n
 

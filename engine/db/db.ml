@@ -329,16 +329,8 @@ let materialize ?row_group_size ?(unique = Exprs.[]) db name (q : Logical.t) =
     Writer.create_columns ?row_group_size ~trusted_unique ~sorted_by ~unique:checked db name columns
   in
   let push (b : Batch.t) =
-    let cols =
-      match b.selection with
-      | None -> b.columns
-      | Some _ ->
-          let rows = Array.init (Batch.rows b) (Batch.row b) in
-          Array.map
-            (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing:false c rows))
-            b.columns
-    in
-    Writer.add_columns w cols
+    let b = Engine_exec.Keys.compact b in
+    Writer.add_columns w b.columns
   in
   (try Engine_exec.Exec.run p { push; finish = ignore }
    with e ->

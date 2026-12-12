@@ -71,7 +71,7 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
           Column.chunk_gatherer_unchecked
             (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(j)) chunks)
         in
-        fun ids offsets -> Column.Any (g ~nulls:false ids offsets))
+        fun ~len ids offsets -> Column.Any (g ~nulls:false ~len ids offsets))
   in
   (* Single chunk fitting in one batch: validate [order] in place without copying. *)
   if nchunks = 1 && n > 0 && n <= batch_size then begin
@@ -80,12 +80,10 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
         (Engine_kernels.Active.split_chunk_order ~order ~base:0 ~len:n ~starts ~nchunks:1
            ~uniform_shift:(-1) ~uniform:0 ~ids:[||] ~offs:order)
     then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-    emit (Array.map (fun g -> g [||] order) gatherers)
+    emit (Array.map (fun g -> g ~len:n [||] order) gatherers)
   end
   else begin
-    (* Reuse [ids]/[offsets] across full [batch_size] batches; allocate a shorter pair only
-       for a trailing partial batch. When [nchunks = 1], [ids] is unused by
-       [chunk_gatherer_unchecked ~nulls:false]. *)
+    (* Reuse [ids]/[offsets] across all batches (including trailing partial batches). *)
     let full_len = min batch_size n in
     let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
     let full_offs = Array.make full_len 0 in
@@ -93,18 +91,12 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
     while !pos < n do
       let base = !pos in
       let len = min batch_size (n - base) in
-      let ids =
-        if nchunks <= 1 then full_ids
-        else if len = full_len then full_ids
-        else Array.make len 0
-      in
-      let offsets = if len = full_len then full_offs else Array.make len 0 in
       if
         not
           (Engine_kernels.Active.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift
-             ~uniform ~ids ~offs:offsets)
+             ~uniform ~ids:full_ids ~offs:full_offs)
       then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-      emit (Array.map (fun g -> g ids offsets) gatherers);
+      emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
       pos := base + len
     done
   end

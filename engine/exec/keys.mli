@@ -16,5 +16,12 @@ val run_starts : Column.any array -> int list -> int -> int array
 (** [run_starts cols positions n]: the first row of each run of consecutive rows equal
     on [positions], among rows [\[0, n)], increasing (starting with 0 when [n > 0]). *)
 
+val run_starts_into : Column.any array -> int list -> int -> int array -> int
+(** Like {!run_starts}, writing into [out] (must have length at least [n]) and returning
+    the number of runs. *)
+
+val last_run_start : Column.any array -> int list -> int -> int
+(** The first row of the last run among rows [\[0, n)] (0 when [n <= 1]). *)
+
 val compact : Batch.t -> Batch.t
 (** The selected rows of a batch, gathered: a batch without selection. *)

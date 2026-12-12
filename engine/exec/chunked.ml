@@ -22,8 +22,7 @@ let cut ?(one_run = 0) keys (pending : Batch.t array) =
     if i < 0 then None
     else
       let b = pending.(i) in
-      let starts = Keys.run_starts b.columns keys b.length in
-      let s = starts.(Array.length starts - 1) in
+      let s = Keys.last_run_start b.columns keys b.length in
       if s > 0 then Some (batches 0 i @ [ slice b 0 s ], slice b s (b.length - s) :: batches (i + 1) (n - i - 1))
       else if i = 0 then None
       else
