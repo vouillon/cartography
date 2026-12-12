@@ -387,7 +387,91 @@ let multi_polygon xs ys parts polygons =
    their exact coordinates; with [snap], they are then moved to the nearest point of a
    grid of [tolerance] units (the old renderer's surfaces.ml), consecutive duplicates
    removed. *)
-let proj_y lat = int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
+(* Exact-guarded piecewise cubic Taylor table for [Mercator.y_of_lat] on integer latitudes
+   (1e-7 deg), binned by [|lat| lsr 19] (~0.0524 deg/bin, 1620 bins covering +/-84.93 deg).
+   Each bin stores [(c0, c1, c2, c3, err_m)] contiguously in one unboxed [Float.Array.t]
+   where [err_m] strictly upper-bounds [|y_approx - y_exact|] across the bin. Rounding to
+   a grid/unit scale proves bit-exactness whenever [|u - round u| <= 0.5 - err_m / scale],
+   falling back to exact [Mercator.y_of_lat] only near half-integer boundaries. *)
+let merc_bins = 1620
+let merc_stride = 5
+
+let merc_table =
+  let t = Float.Array.make (merc_bins * merc_stride) 0. in
+  let rad_per_unit = 1e-7 *. Float.pi /. 180. in
+  let r = Mercator.radius in
+  let h_rad = float 262_144 *. rad_per_unit in
+  let h4_24 = h_rad *. h_rad *. h_rad *. h_rad /. 24. in
+  for b = 0 to merc_bins - 1 do
+    let lat_c = (b lsl 19) + 262_144 in
+    let phi = float lat_c *. rad_per_unit in
+    let sec = 1. /. Float.cos phi in
+    let tan_p = Float.tan phi in
+    let c0 = Mercator.y_of_lat (float lat_c *. 1e-7) in
+    let c1 = r *. sec *. rad_per_unit in
+    let c2 = 0.5 *. r *. sec *. tan_p *. rad_per_unit *. rad_per_unit in
+    let c3 =
+      (1. /. 6.) *. r *. sec *. (1. +. (2. *. tan_p *. tan_p)) *. rad_per_unit *. rad_per_unit
+      *. rad_per_unit
+    in
+    let phi_hi = float ((b + 1) lsl 19) *. rad_per_unit in
+    let sec_hi = 1. /. Float.cos phi_hi in
+    let tan_hi = Float.tan phi_hi in
+    let d4_max = r *. sec_hi *. tan_hi *. (5. +. (6. *. tan_hi *. tan_hi)) in
+    let err = (d4_max *. h4_24 *. 2.) +. 1e-6 in
+    let off = b * merc_stride in
+    Float.Array.unsafe_set t off c0;
+    Float.Array.unsafe_set t (off + 1) c1;
+    Float.Array.unsafe_set t (off + 2) c2;
+    Float.Array.unsafe_set t (off + 3) c3;
+    Float.Array.unsafe_set t (off + 4) err
+  done;
+  t
+
+let[@inline always] fast_y_rounded ~origin ~scale lat =
+  let neg = lat < 0 in
+  let alat = if neg then -lat else lat in
+  let bin = alat lsr 19 in
+  if alat >= 0 && bin < merc_bins then begin
+    let off = bin * merc_stride in
+    let dl = float (alat - ((bin lsl 19) + 262_144)) in
+    let y0 =
+      Float.Array.unsafe_get merc_table off
+      +. dl
+         *. (Float.Array.unsafe_get merc_table (off + 1)
+            +. dl
+               *. (Float.Array.unsafe_get merc_table (off + 2)
+                  +. (dl *. Float.Array.unsafe_get merc_table (off + 3))))
+    in
+    let y = if neg then -.y0 else y0 in
+    let u = (y -. origin) /. scale in
+    let r = Float.round u in
+    let eps = (Float.Array.unsafe_get merc_table (off + 4) /. scale) +. 1e-9 in
+    if Float.abs (u -. r) <=. 0.5 -. eps then Float.to_int r
+    else Float.to_int (Float.round ((Mercator.y_of_lat (float lat *. 1e-7) -. origin) /. scale))
+  end
+  else Float.to_int (Float.round ((Mercator.y_of_lat (float lat *. 1e-7) -. origin) /. scale))
+
+let[@inline always] fast_y_approx_err lat =
+  let neg = lat < 0 in
+  let alat = if neg then -lat else lat in
+  let bin = alat lsr 19 in
+  if alat >= 0 && bin < merc_bins then begin
+    let off = bin * merc_stride in
+    let dl = float (alat - ((bin lsl 19) + 262_144)) in
+    let y0 =
+      Float.Array.unsafe_get merc_table off
+      +. dl
+         *. (Float.Array.unsafe_get merc_table (off + 1)
+            +. dl
+               *. (Float.Array.unsafe_get merc_table (off + 2)
+                  +. (dl *. Float.Array.unsafe_get merc_table (off + 3))))
+    in
+    ((if neg then -.y0 else y0), Float.Array.unsafe_get merc_table (off + 4))
+  end
+  else (Mercator.y_of_lat (float lat *. 1e-7), 0.)
+
+let proj_y lat = fast_y_rounded ~origin:0. ~scale:unit_m lat
 let unproj_y y = int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
 
 let snap_to g v =
@@ -1149,7 +1233,7 @@ let shatter_full ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape)
 type grid = { frame : Map_pack.frame; quantum : float }
 
 let grid_x g lon = Float.to_int (Float.round (Map_pack.x_of_lon g.frame lon /. g.quantum))
-let grid_y g lat = Float.to_int (Float.round (Map_pack.y_of_lat g.frame lat /. g.quantum))
+let grid_y g lat = fast_y_rounded ~origin:g.frame.origin_y ~scale:g.quantum lat
 let lon_of_grid g x = Float.to_int (Float.round (Mercator.lon_of_x ((float x *. g.quantum) +. g.frame.origin_x) *. 1e7))
 let lat_of_grid g y = Float.to_int (Float.round (Mercator.lat_of_y ((float y *. g.quantum) +. g.frame.origin_y) *. 1e7))
 
@@ -1659,9 +1743,10 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) as sha
   let n_pts = Array.length xs in
   let gx = Array.make n_pts 0 and gy = Array.make n_pts 0 in
   let frame = g.frame and quantum = g.quantum in
+  let origin_y = frame.origin_y in
   for i = 0 to n_pts - 1 do
     Array.unsafe_set gx i (Float.to_int (Float.round (Map_pack.x_of_lon frame (Array.unsafe_get xs i) /. quantum)));
-    Array.unsafe_set gy i (Float.to_int (Float.round (Map_pack.y_of_lat frame (Array.unsafe_get ys i) /. quantum)))
+    Array.unsafe_set gy i (fast_y_rounded ~origin:origin_y ~scale:quantum (Array.unsafe_get ys i))
   done;
   if (not closed) && Array.length parts = 2 && Array.unsafe_get parts 0 = 0 && Array.unsafe_get parts 1 = n_pts then begin
     (* Fast path: single-part open line. *)
@@ -2213,10 +2298,21 @@ let empty_ints : int array = [||]
    tables, {!Spatial.Hilbert.of_lon_lat} in 1e-7 degree, has cells [2 cos lat] times as
    wide as tall there: 1.29 at 50 degrees, 0.85 at 65; bench/m10-france.md, "Chunk order
    in Mercator and cuts at jumps"). *)
+let mercator_half = Float.pi *. Mercator.radius
+let mercator_scale_31 = float (1 lsl 31) /. (2. *. mercator_half)
+
 let box_key x0 y0 x1 y1 =
-  Spatial.Hilbert.of_mercator
-    ((Mercator.x_of_lon (deg x0) +. Mercator.x_of_lon (deg x1)) /. 2.)
-    ((Mercator.y_of_lat (deg y0) +. Mercator.y_of_lat (deg y1)) /. 2.)
+  let x = (Mercator.x_of_lon (deg x0) +. Mercator.x_of_lon (deg x1)) /. 2. in
+  let ya0, e0 = fast_y_approx_err y0 and ya1, e1 = fast_y_approx_err y1 in
+  let y = (ya0 +. ya1) /. 2. in
+  let err = ((e0 +. e1) *. 0.5) +. 1e-7 in
+  let t_lo = (y -. err +. mercator_half) *. mercator_scale_31 in
+  let t_hi = (y +. err +. mercator_half) *. mercator_scale_31 in
+  let lim = float (1 lsl 31) in
+  if t_lo >. 0. && t_hi <. lim && Float.to_int t_lo = Float.to_int t_hi then
+    Spatial.Hilbert.of_mercator x y
+  else
+    Spatial.Hilbert.of_mercator x ((Mercator.y_of_lat (deg y0) +. Mercator.y_of_lat (deg y1)) /. 2.)
 
 let transformed ?grid stats tier q =
   let no_simplify = tier.tolerance_px <=. 0. && tier.min_area_px <=. 0. && tier.drop_px <=. 0. in
@@ -2271,14 +2367,28 @@ let transformed ?grid stats tier q =
                && (not (tiles cls))
                &&
                let w = float (x1 - x0 + 2) *. unit_m in
-               let h = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) +. (2. *. unit_m) in
-               w *. h <. min_area_m2
+               let ya0, e0 = fast_y_approx_err y0 and ya1, e1 = fast_y_approx_err y1 in
+               let h_approx = ya1 -. ya0 +. (2. *. unit_m) in
+               let err = e0 +. e1 in
+               if w *. (h_approx +. err) <. min_area_m2 then true
+               else if w *. (h_approx -. err) >=. min_area_m2 then false
+               else
+                 let h = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) +. (2. *. unit_m) in
+                 w *. h <. min_area_m2
              else
                tier.drop_px >. 0.
                &&
                let w = float (x1 - x0) *. unit_m in
-               let h = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) in
-               Float.max w h <. drop_m
+               if w >=. drop_m then false
+               else
+                 let ya0, e0 = fast_y_approx_err y0 and ya1, e1 = fast_y_approx_err y1 in
+                 let h_approx = ya1 -. ya0 in
+                 let err = e0 +. e1 in
+                 if h_approx +. err <. drop_m then true
+                 else if h_approx -. err >=. drop_m then false
+                 else
+                   let h = Mercator.y_of_lat (deg y1) -. Mercator.y_of_lat (deg y0) in
+                   Float.max w h <. drop_m
            else false
          in
          fun row out ->
@@ -2309,6 +2419,7 @@ let transformed ?grid stats tier q =
                            && Slice.Int_list.elem polygons_v (g0 + 1) = 1))
                    then begin
                      let frame = g.frame and quantum = g.quantum in
+                     let origin_y = frame.origin_y in
                      let t0 = Slice.Int_list.row_start lats_v row in
                      let gx = Array.make nv_in 0 and gy = Array.make nv_in 0 in
                      let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int in
@@ -2316,10 +2427,7 @@ let transformed ?grid stats tier q =
                        let x =
                          Float.to_int
                            (Float.round (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum))
-                       and y =
-                         Float.to_int
-                           (Float.round (Map_pack.y_of_lat frame (Slice.Int_list.elem lats_v (t0 + i)) /. quantum))
-                       in
+                       and y = fast_y_rounded ~origin:origin_y ~scale:quantum (Slice.Int_list.elem lats_v (t0 + i)) in
                        Array.unsafe_set gx i x;
                        Array.unsafe_set gy i y;
                        if x < !gx0 then gx0 := x;
