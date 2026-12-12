@@ -385,6 +385,26 @@ let key_index_probe_test =
         ~out:o_ref ~dst:0;
       to_array o_rust = to_array o_ref)
 
+let rice32_encode_zigzag_test =
+  let gen =
+    QCheck.Gen.(
+      let* n = oneof [ int_range 0 5; int_range 1 40; int_range 32 300 ] in
+      let* scale = int_range 0 24 in
+      array_size (return n)
+        (oneof
+           [
+             return 0;
+             return (-1);
+             return 1;
+             return (-(1 lsl 31));
+             return ((1 lsl 31) - 1);
+             map (fun x -> x - (1 lsl scale)) (int_range 0 ((1 lsl (scale + 1)) - 1));
+             int_range (-(1 lsl 20)) (1 lsl 20);
+           ]))
+  in
+  QCheck.Test.make ~count:500 ~name:"rice32_encode_zigzag" (QCheck.make gen) (fun a ->
+      String.equal (Rust.rice32_encode_zigzag a) (Ref.rice32_encode_zigzag a))
+
 let () =
   edge_cases ();
   QCheck_base_runner.run_tests_main
@@ -405,4 +425,5 @@ let () =
     ; normalize_test
     ; run_starts_test
     ; key_index_probe_test
+    ; rice32_encode_zigzag_test
     ]

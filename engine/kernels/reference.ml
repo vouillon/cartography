@@ -2951,3 +2951,117 @@ let widen_i32_to_i64 ~(src : Engine_buffer.int32s) ~pos ~(dst : Engine_buffer.in
   for k = 0 to len - 1 do
     A.unsafe_set dst (dpos + k) (Int64.of_int32 (A.unsafe_get src (pos + k)))
   done
+
+let rice32_encode_zigzag (values : int array) : string =
+  let cap = 16 in
+  let bit_length_loop v =
+    let n = ref 0 and x = ref v in
+    if !x lsr 16 <> 0 then begin
+      n := 16;
+      x := !x lsr 16
+    end;
+    while !x <> 0 do
+      incr n;
+      x := !x lsr 1
+    done;
+    !n
+  in
+  let byte_length = Array.init 256 bit_length_loop in
+  let bit_length v =
+    if v < 0x100 then Array.unsafe_get byte_length v
+    else if v < 0x10000 then 8 + Array.unsafe_get byte_length (v lsr 8)
+    else if v < 0x1000000 then 16 + Array.unsafe_get byte_length (v lsr 16)
+    else 24 + Array.unsafe_get byte_length (v lsr 24)
+  in
+  let cost a m k limit =
+    let bits = ref (((m * k) + 7) land lnot 7) and i = ref 0 in
+    while !i < m && !bits <= limit do
+      let q = Array.unsafe_get a !i lsr k in
+      bits := !bits + if q < cap then q + 1 else cap + 1 + 6 + bit_length (q - cap);
+      incr i
+    done;
+    !bits
+  in
+  let put_bits buf cur nbits v n =
+    let mask = if n >= 32 then 0xffff_ffff else (1 lsl n) - 1 in
+    cur := !cur lor ((v land mask) lsl !nbits);
+    nbits := !nbits + n;
+    while !nbits >= 8 do
+      Buffer.add_uint8 buf (!cur land 0xff);
+      cur := !cur lsr 8;
+      nbits := !nbits - 8
+    done
+  in
+  let flush_bits buf cur nbits =
+    if !nbits > 0 then begin
+      Buffer.add_uint8 buf !cur;
+      cur := 0;
+      nbits := 0
+    end
+  in
+  let n = Array.length values in
+  let unary = Buffer.create ((n / 2) + 16) in
+  let blocks = Buffer.create ((2 * n) + 16) in
+  let esc = Buffer.create 16 in
+  let u_cur = ref 0 and u_nbits = ref 0 in
+  let e_cur = ref 0 and e_nbits = ref 0 in
+  let blk = Array.make 32 0 in
+  let first = ref 0 in
+  while !first < n do
+    let m = Int.min 32 (n - !first) in
+    let o = ref 0 in
+    for j = 0 to m - 1 do
+      let d = Array.unsafe_get values (!first + j) in
+      if d < -(1 lsl 31) || d >= 1 lsl 31 then invalid_arg "Bp32.zigzag32: outside the i32 range";
+      let z = if d >= 0 then d lsl 1 else ((-d) lsl 1) - 1 in
+      Array.unsafe_set blk j z;
+      o := !o lor z
+    done;
+    let w = bit_length !o in
+    let best = ref 0 and best_bits = ref max_int in
+    for k = 0 to w do
+      let c = cost blk m k (!best_bits - 1) in
+      if c < !best_bits then begin
+        best := k;
+        best_bits := c
+      end
+    done;
+    let k = !best in
+    let b_cur = ref 0 and b_nbits = ref 0 in
+    Buffer.add_uint8 blocks k;
+    let mask = if k >= 32 then 0xffff_ffff else (1 lsl k) - 1 in
+    for j = 0 to m - 1 do
+      let v = Array.unsafe_get blk j in
+      let q = v lsr k in
+      if k > 0 then put_bits blocks b_cur b_nbits (v land mask) k;
+      let c = Int.min q cap in
+      put_bits unary u_cur u_nbits (1 lsl c) (c + 1);
+      if q >= cap then begin
+        let d = q - cap in
+        let l = bit_length d in
+        put_bits esc e_cur e_nbits l 6;
+        if l > 0 then put_bits esc e_cur e_nbits d l
+      end
+    done;
+    flush_bits blocks b_cur b_nbits;
+    first := !first + m
+  done;
+  flush_bits unary u_cur u_nbits;
+  flush_bits esc e_cur e_nbits;
+  let ulen = Buffer.length unary in
+  let out = Buffer.create (10 + ulen + Buffer.length blocks + Buffer.length esc) in
+  let u = ref ulen in
+  let cont = ref true in
+  while !cont do
+    let b = !u land 0x7f in
+    u := !u lsr 7;
+    if !u = 0 then begin
+      Buffer.add_uint8 out b;
+      cont := false
+    end
+    else Buffer.add_uint8 out (b lor 0x80)
+  done;
+  Buffer.add_buffer out unary;
+  Buffer.add_buffer out blocks;
+  Buffer.add_buffer out esc;
+  Buffer.contents out

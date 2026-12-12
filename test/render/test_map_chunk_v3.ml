@@ -396,6 +396,10 @@ let rice_tests =
         (make gen_rice_values) (fun v -> Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
       Test.make ~name:"rice32: encode = the reference at the k of the exhaustive search (deltas)" ~count:20000
         (make gen_rice_deltas) (fun v -> Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
+      Test.make ~name:"rice32: native Rust encode_zigzag = pure OCaml Rice32.encode_zigzag" ~count:5000
+        (make gen_rice_deltas) (fun v ->
+          let signed = Array.map Bp32.unzigzag32 v in
+          String.equal (Engine_kernels.Rust.rice32_encode_zigzag signed) (Rice32.encode_zigzag signed));
       Test.make ~name:"rice32: decode (encode v) = v = reference" ~count:3000 (make gen_rice_values) (fun v ->
           let s = Rice32.encode v in
           let n = Array.length v in

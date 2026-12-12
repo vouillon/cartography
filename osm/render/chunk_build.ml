@@ -1044,7 +1044,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
                              Map_chunk_v3.features h,
                              Map_chunk_v3.index_count h / 3,
                              String.length v3.coded.topology + String.length v3.coded.bits ),
-                           Map_chunk_v3.to_bytes v3,
+                           Map_chunk_v3.to_bytes_with
+                             ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag v3,
                            h.box )
                        end
                        else

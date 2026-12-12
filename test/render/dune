@@ -46,7 +46,7 @@
 (test
  (name test_map_chunk_v3)
  (modules test_map_chunk_v3)
- (libraries map_format osm_render qcheck-core qcheck-core.runner)
+ (libraries map_format osm_render engine_kernels qcheck-core qcheck-core.runner)
  (deps
   (glob_files %{project_root}/web/data/monaco.*)
   (glob_files %{project_root}/web/data/liechtenstein.*))

@@ -161,7 +161,7 @@ let check t =
 
 (* ---- Writing ---- *)
 
-let to_bytes t =
+let to_bytes_with ~encode_rice_zigzag t =
   check t;
   let h = t.head in
   let b = Buffer.create 4096 in
@@ -183,8 +183,8 @@ let to_bytes t =
     [
       Bp32.encode t.part_lens;
       Bp32.encode_multi_parts t.multi_parts;
-      Rice32.encode_zigzag t.anchors;
-      Rice32.encode_zigzag t.deltas;
+      encode_rice_zigzag t.anchors;
+      encode_rice_zigzag t.deltas;
       t.coded.topology;
       t.coded.bits;
     ]
@@ -196,6 +196,8 @@ let to_bytes t =
   Buffer.add_string b info;
   Buffer.add_string b (Bp32.encode_deltas64 t.feat_id);
   Buffer.to_bytes b
+
+let to_bytes t = to_bytes_with ~encode_rice_zigzag:Rice32.encode_zigzag t
 
 (* ---- Reading ---- *)
 

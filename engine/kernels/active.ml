@@ -734,3 +734,8 @@ let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
   match !impl with
   | Ocaml -> Reference.widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len
   | Rust -> Rust.widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len
+
+let rice32_encode_zigzag values =
+  match !impl with
+  | Ocaml -> Reference.rice32_encode_zigzag values
+  | Rust -> Rust.rice32_encode_zigzag values

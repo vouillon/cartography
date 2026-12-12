@@ -75,6 +75,10 @@ val index_count : head -> int
 val to_bytes : t -> bytes
 (** The whole chunk, prefix and tail. @raise Container.Format_error if {!check} fails. *)
 
+val to_bytes_with : encode_rice_zigzag:(int array -> string) -> t -> bytes
+(** Like {!to_bytes}, using [encode_rice_zigzag] in place of {!Rice32.encode_zigzag}
+    for the anchor and delta streams. *)
+
 val read : Container.source -> t
 (** The whole chunk (prefix and tail, exactly) decoded, every check of §4.7 made.
     @raise Container.Format_error *)

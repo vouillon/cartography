@@ -2095,3 +2095,5 @@ let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
   Engine_buffer.check_range src ~pos ~len;
   Engine_buffer.check_range dst ~pos:dpos ~len;
   widen_i32_to_i64_unsafe src pos dst dpos len
+
+external rice32_encode_zigzag : int array -> string = "caml_osmk_rice32_encode_zigzag"

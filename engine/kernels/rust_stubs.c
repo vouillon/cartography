@@ -11,6 +11,7 @@
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
 #include <caml/bigarray.h>
+#include <caml/fail.h>
 #include <caml/memory.h>
 #include <caml/threads.h>
 
@@ -2429,4 +2430,20 @@ value caml_osmk_widen_i32_to_i64(value src, intnat pos, value dst, intnat dpos, 
 value caml_osmk_widen_i32_to_i64_byte(value src, value pos, value dst, value dpos, value len)
 {
   return caml_osmk_widen_i32_to_i64(src, Long_val(pos), dst, Long_val(dpos), Long_val(len));
+}
+
+extern intptr_t osmk_rice32_encode_zigzag(const int64_t *src_tagged, uintptr_t len,
+                                          const uint8_t **out_ptr);
+
+value caml_osmk_rice32_encode_zigzag(value values)
+{
+  uintptr_t len = Wosize_val(values);
+  const uint8_t *ptr = NULL;
+  intptr_t out_len = osmk_rice32_encode_zigzag((const int64_t *)Op_val(values), len, &ptr);
+  if (out_len == -2)
+    caml_invalid_argument("Bp32.zigzag32: outside the i32 range");
+  value res = caml_alloc_string((mlsize_t)out_len);
+  if (out_len > 0)
+    memcpy(Bytes_val(res), ptr, (size_t)out_len);
+  return res;
 }

@@ -979,4 +979,7 @@ module type S = sig
     dpos:int ->
     len:int ->
     unit
+
+  val rice32_encode_zigzag : int array -> string
+  (** Zigzag + blocked Rice32 encoder bit-exact with [Map_format.Rice32.encode_zigzag]. *)
 end
