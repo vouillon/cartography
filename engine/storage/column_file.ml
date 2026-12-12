@@ -2,7 +2,8 @@ module A = Bigarray.Array1
 module B = Engine_buffer
 
 let fail = Storage_error.fail
-let version = 1
+let version_v1 = 1
+let version = 2
 let magic = Int64.of_string "0x4c4f43474e4d534f" (* "OSMNGCOL" little-endian *)
 let magic_end = Int64.of_string "0x2e534e4d554c4f43" (* "COLUMNS." little-endian *)
 let header_words = 2
@@ -60,7 +61,7 @@ let encode_page ?(scratch = false) ?buf c =
     rows = Column.length c;
     nulls;
     zone;
-    checksum = (if scratch then 0 else Codec.checksum (Words.buffer words) ~pos:0 ~len:n);
+    checksum = (if scratch then 0 else Codec.checksum_v2 (Words.buffer words) ~pos:0 ~len:n);
   }
 
 let write_encoded w p =
@@ -95,7 +96,7 @@ let add w c =
       rows = Column.length c;
       nulls;
       zone = (if w.fast then fast_zone c else zone);
-      checksum = (if w.fast then 0 else Codec.checksum (Words.buffer w.scratch) ~pos:0 ~len:n);
+      checksum = (if w.fast then 0 else Codec.checksum_v2 (Words.buffer w.scratch) ~pos:0 ~len:n);
     }
   in
   Words.output w.oc w.scratch;
@@ -130,7 +131,7 @@ let abort w = Out_channel.close_noerr w.oc
 
 (* ---- Reading ---- *)
 
-type t = { path : string; words : B.int64s; entries : entry array; verify : bool }
+type t = { path : string; words : B.int64s; entries : entry array; verify : bool; checksum_v2 : bool }
 
 let map path =
   if Sys.big_endian then fail "%s: column files are little-endian" path;
@@ -153,8 +154,12 @@ let open_ ?(scratch = false) path =
   let n = A.dim words in
   let get i = A.get words i in
   if not (Int64.equal (get 0) magic) then fail "%s: not a column file" path;
-  if not (Int64.equal (get 1) (Int64.of_int version)) then
-    fail "%s: format version %Ld, expected %d" path (get 1) version;
+  let file_ver = get 1 in
+  let checksum_v2 =
+    if Int64.equal file_ver (Int64.of_int version) then true
+    else if Int64.equal file_ver (Int64.of_int version_v1) then false
+    else fail "%s: format version %Ld, expected %d" path file_ver version
+  in
   if not (Int64.equal (get (n - 1)) magic_end) then fail "%s: truncated (no trailer)" path;
   let count = get (n - 3) and dir = get (n - 2) in
   let max_count = (n - header_words - trailer_words) / entry_words in
@@ -184,7 +189,7 @@ let open_ ?(scratch = false) path =
         let zone = if Int64.equal (e 4) 0L then None else Some (e 5, e 6) in
         { offset; words; rows; nulls; zone; checksum = Int64.to_int (e 7) })
   in
-  { path; words; entries; verify = not scratch }
+  { path; words; entries; verify = not scratch; checksum_v2 }
 
 let row_groups t = Array.length t.entries
 
@@ -200,7 +205,12 @@ let zone t i = (entry t i).zone
 
 let read t ty ~dict i =
   let e = entry t i in
-  if t.verify && Codec.checksum t.words ~pos:e.offset ~len:e.words <> e.checksum then
-    fail "%s: row group %d: checksum mismatch (corrupted data)" t.path i;
+  if t.verify then begin
+    let got =
+      if t.checksum_v2 then Codec.checksum_v2 t.words ~pos:e.offset ~len:e.words
+      else Codec.checksum t.words ~pos:e.offset ~len:e.words
+    in
+    if got <> e.checksum then fail "%s: row group %d: checksum mismatch (corrupted data)" t.path i
+  end;
   try Page.decode ?zone:e.zone ty ~dict t.words ~pos:e.offset ~len:e.words ~rows:e.rows
   with Storage_error.Error msg -> fail "%s: row group %d: %s" t.path i msg

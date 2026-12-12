@@ -1940,3 +1940,158 @@ let blit_f64_to_bytes src dst ~off =
   if off < 0 || off + (8 * n) > Bytes.length dst then invalid_arg "blit_f64_to_bytes: range";
   if Sys.big_endian then Reference.blit_f64_to_bytes src dst ~off
   else blit_f64_to_bytes_unsafe src dst off
+
+external checksum_v2_int64_unsafe :
+  Engine_buffer.int64s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmk_checksum_v2_int64_byte" "caml_osmk_checksum_v2_int64"
+[@@noalloc]
+
+let checksum_v2_int64 words ~pos ~len =
+  Engine_buffer.check_range words ~pos ~len;
+  checksum_v2_int64_unsafe words pos len
+
+external merge_drain1_unsafe :
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s array ->
+  Engine_buffer.int32s array ->
+  bool array ->
+  int array ->
+  int array ->
+  bool array ->
+  int array ->
+  int array ->
+  int array ->
+  int array ->
+  int array ->
+  unit = "caml_osmk_merge_drain1_byte" "caml_osmk_merge_drain1"
+[@@noalloc]
+
+let merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive ~tree
+    ~cur_k0 ~buf_src ~buf_row ~state =
+  if k < 2 || k > 256 then
+    Reference.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive
+      ~tree ~cur_k0 ~buf_src ~buf_row ~state
+  else
+    merge_drain1_unsafe k batch_size k0_mode k0_i64 k0_i32 k0_is32 src_pos src_len alive tree cur_k0
+      buf_src buf_row state
+
+external merge_drain2_unsafe :
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s array ->
+  Engine_buffer.int32s array ->
+  bool array ->
+  Engine_buffer.int64s array ->
+  Engine_buffer.int32s array ->
+  bool array ->
+  int array ->
+  int array ->
+  bool array ->
+  int array ->
+  int array ->
+  int array ->
+  int array ->
+  int array ->
+  int array ->
+  unit = "caml_osmk_merge_drain2_byte" "caml_osmk_merge_drain2"
+[@@noalloc]
+
+let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
+    ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state =
+  if k < 2 || k > 256 then
+    Reference.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32
+      ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state
+  else
+    merge_drain2_unsafe k batch_size k0_mode k1_mode k0_i64 k0_i32 k0_is32 k1_i64 k1_i32 k1_is32
+      src_pos src_len alive tree cur_k0 cur_k1 buf_src buf_row state
+
+external normalize_i64_unsafe :
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) = "caml_osmk_normalize_i64_byte" "caml_osmk_normalize_i64"
+[@@noalloc]
+
+external normalize_i32_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.uint8s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) = "caml_osmk_normalize_i32_byte" "caml_osmk_normalize_i32"
+[@@noalloc]
+
+let empty_u8_norm = Engine_buffer.create Engine_buffer.uint8 0
+
+let normalize_i64 ~src ~valid ~len ~dst =
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  match valid with
+  | None -> normalize_i64_unsafe src empty_u8_norm 0 len dst
+  | Some v ->
+      Engine_buffer.check_range v ~pos:0 ~len;
+      normalize_i64_unsafe src v 1 len dst
+
+let normalize_i32 ~src ~valid ~len ~dst =
+  Engine_buffer.check_range src ~pos:0 ~len;
+  Engine_buffer.check_range dst ~pos:0 ~len;
+  match valid with
+  | None -> normalize_i32_unsafe src empty_u8_norm 0 len dst
+  | Some v ->
+      Engine_buffer.check_range v ~pos:0 ~len;
+      normalize_i32_unsafe src v 1 len dst
+
+external run_starts_i64_unsafe :
+  Engine_buffer.int64s -> (int[@untagged]) -> int array -> (int[@untagged])
+  = "caml_osmk_run_starts_i64_byte" "caml_osmk_run_starts_i64"
+[@@noalloc]
+
+external run_starts_i32_unsafe :
+  Engine_buffer.int32s -> (int[@untagged]) -> int array -> (int[@untagged])
+  = "caml_osmk_run_starts_i32_byte" "caml_osmk_run_starts_i32"
+[@@noalloc]
+
+let run_starts_i64 ~src ~len ~out =
+  Engine_buffer.check_range src ~pos:0 ~len;
+  if len > Array.length out then invalid_arg "run_starts_i64: out";
+  run_starts_i64_unsafe src len out
+
+let run_starts_i32 ~src ~len ~out =
+  Engine_buffer.check_range src ~pos:0 ~len;
+  if len > Array.length out then invalid_arg "run_starts_i32: out";
+  run_starts_i32_unsafe src len out
+
+external shift_offsets_i64_unsafe :
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int64[@unboxed]) ->
+  unit = "caml_osmk_shift_offsets_i64_byte" "caml_osmk_shift_offsets_i64"
+[@@noalloc]
+
+let shift_offsets_i64 ~src ~pos ~dst ~dpos ~len ~shift =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  shift_offsets_i64_unsafe src pos dst dpos len shift
+
+external widen_i32_to_i64_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_osmk_widen_i32_to_i64_byte" "caml_osmk_widen_i32_to_i64"
+[@@noalloc]
+
+let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
+  Engine_buffer.check_range src ~pos ~len;
+  Engine_buffer.check_range dst ~pos:dpos ~len;
+  widen_i32_to_i64_unsafe src pos dst dpos len

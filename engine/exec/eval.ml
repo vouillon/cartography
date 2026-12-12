@@ -1371,6 +1371,92 @@ and func_generic : type f r. Batch.t -> r Type.t -> (f, r) Rexpr.args -> f -> r 
             else Column.Builder.add_null out
           done;
           Column.Builder.finish out)
+  | Cons (c0, Cons (c1, Cons (c2, Cons (c3, Cons (c4, Nil))))) -> (
+      let g0 = Column.getter c0 and g1 = Column.getter c1 and g2 = Column.getter c2 in
+      let g3 = Column.getter c3 and g4 = Column.getter c4 in
+      let v0 = Column.validity c0 and v1 = Column.validity c1 and v2 = Column.validity c2 in
+      let v3 = Column.validity c3 and v4 = Column.validity c4 in
+      match (b.selection, v0, v1, v2, v3, v4) with
+      | None, None, None, None, None, None ->
+          run_dense ret (fun i -> f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i))
+      | None, _, _, _, _, _ ->
+          let out = Column.Builder.create ~capacity:n ret in
+          for i = 0 to n - 1 do
+            if col_ok v0 i && col_ok v1 i && col_ok v2 i && col_ok v3 i && col_ok v4 i then
+              Column.Builder.add out (f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i))
+            else Column.Builder.add_null out
+          done;
+          Column.Builder.finish out
+      | Some _, _, _, _, _, _ ->
+          let active = Batch.active b in
+          let out = Column.Builder.create ~capacity:n ret in
+          for i = 0 to n - 1 do
+            if
+              Array.unsafe_get active i && col_ok v0 i && col_ok v1 i && col_ok v2 i && col_ok v3 i
+              && col_ok v4 i
+            then Column.Builder.add out (f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i))
+            else Column.Builder.add_null out
+          done;
+          Column.Builder.finish out)
+  | Cons (c0, Cons (c1, Cons (c2, Cons (c3, Cons (c4, Cons (c5, Nil)))))) -> (
+      let g0 = Column.getter c0 and g1 = Column.getter c1 and g2 = Column.getter c2 in
+      let g3 = Column.getter c3 and g4 = Column.getter c4 and g5 = Column.getter c5 in
+      let v0 = Column.validity c0 and v1 = Column.validity c1 and v2 = Column.validity c2 in
+      let v3 = Column.validity c3 and v4 = Column.validity c4 and v5 = Column.validity c5 in
+      match (b.selection, v0, v1, v2, v3, v4, v5) with
+      | None, None, None, None, None, None, None ->
+          run_dense ret (fun i -> f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i) (g5 i))
+      | None, _, _, _, _, _, _ ->
+          let out = Column.Builder.create ~capacity:n ret in
+          for i = 0 to n - 1 do
+            if
+              col_ok v0 i && col_ok v1 i && col_ok v2 i && col_ok v3 i && col_ok v4 i && col_ok v5 i
+            then Column.Builder.add out (f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i) (g5 i))
+            else Column.Builder.add_null out
+          done;
+          Column.Builder.finish out
+      | Some _, _, _, _, _, _, _ ->
+          let active = Batch.active b in
+          let out = Column.Builder.create ~capacity:n ret in
+          for i = 0 to n - 1 do
+            if
+              Array.unsafe_get active i && col_ok v0 i && col_ok v1 i && col_ok v2 i && col_ok v3 i
+              && col_ok v4 i && col_ok v5 i
+            then Column.Builder.add out (f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i) (g5 i))
+            else Column.Builder.add_null out
+          done;
+          Column.Builder.finish out)
+  | Cons (c0, Cons (c1, Cons (c2, Cons (c3, Cons (c4, Cons (c5, Cons (c6, Nil))))))) -> (
+      let g0 = Column.getter c0 and g1 = Column.getter c1 and g2 = Column.getter c2 in
+      let g3 = Column.getter c3 and g4 = Column.getter c4 and g5 = Column.getter c5 in
+      let g6 = Column.getter c6 in
+      let v0 = Column.validity c0 and v1 = Column.validity c1 and v2 = Column.validity c2 in
+      let v3 = Column.validity c3 and v4 = Column.validity c4 and v5 = Column.validity c5 in
+      let v6 = Column.validity c6 in
+      match (b.selection, v0, v1, v2, v3, v4, v5, v6) with
+      | None, None, None, None, None, None, None, None ->
+          run_dense ret (fun i -> f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i) (g5 i) (g6 i))
+      | None, _, _, _, _, _, _, _ ->
+          let out = Column.Builder.create ~capacity:n ret in
+          for i = 0 to n - 1 do
+            if
+              col_ok v0 i && col_ok v1 i && col_ok v2 i && col_ok v3 i && col_ok v4 i && col_ok v5 i
+              && col_ok v6 i
+            then Column.Builder.add out (f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i) (g5 i) (g6 i))
+            else Column.Builder.add_null out
+          done;
+          Column.Builder.finish out
+      | Some _, _, _, _, _, _, _, _ ->
+          let active = Batch.active b in
+          let out = Column.Builder.create ~capacity:n ret in
+          for i = 0 to n - 1 do
+            if
+              Array.unsafe_get active i && col_ok v0 i && col_ok v1 i && col_ok v2 i && col_ok v3 i
+              && col_ok v4 i && col_ok v5 i && col_ok v6 i
+            then Column.Builder.add out (f (g0 i) (g1 i) (g2 i) (g3 i) (g4 i) (g5 i) (g6 i))
+            else Column.Builder.add_null out
+          done;
+          Column.Builder.finish out)
   | _ ->
       let out = Column.Builder.create ~capacity:n ret in
       (match b.selection with

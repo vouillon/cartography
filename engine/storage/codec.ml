@@ -36,3 +36,4 @@ let pack_bits = K.pack_bits
 let unpack_bits = K.unpack_bits
 let count_zero_bytes = K.count_zero_bytes
 let checksum = K.checksum_int64
+let checksum_v2 = K.checksum_v2_int64

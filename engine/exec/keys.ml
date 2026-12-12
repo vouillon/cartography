@@ -42,38 +42,40 @@ let compare_on a b positions = compare_pairs a positions b positions
 (* Starts of the runs of rows equal on [positions] among rows [0, n): a typed loop for one
    non-null int column, equality closures otherwise. *)
 let run_starts (cols : Column.any array) positions n =
-  let starts = Array.make (max n 1) 0 in
-  let count = ref 0 in
-  let add i =
-    starts.(!count) <- i;
-    incr count
-  in
-  if n > 0 then begin
-    add 0;
-    match positions with
-    | [ k ] -> (
-        let (Column.Any c) = cols.(k) in
-        match (Column.data c, Column.validity c) with
-        | Column.Ints x, None ->
-            for i = 1 to n - 1 do
-              if not (Int64.equal (A.unsafe_get x (i - 1)) (A.unsafe_get x i)) then add i
-            done
-        | Column.Ints32 x, None ->
-            for i = 1 to n - 1 do
-              if not (Int32.equal (A.unsafe_get x (i - 1)) (A.unsafe_get x i)) then add i
-            done
-        | _ ->
-            let eq = Column.equality c c in
-            for i = 1 to n - 1 do
-              if not (eq (i - 1) i) then add i
-            done)
-    | _ ->
-        let eq = equal_on cols cols positions in
-        for i = 1 to n - 1 do
-          if not (eq (i - 1) i) then add i
-        done
-  end;
-  Array.sub starts 0 !count
+  if n <= 0 then [||]
+  else
+    let starts = Array.make n 0 in
+    let count =
+      match positions with
+      | [ k ] -> (
+          let (Column.Any c) = cols.(k) in
+          match (Column.data c, Column.validity c) with
+          | Column.Ints x, None -> Engine_kernels.Active.run_starts_i64 ~src:x ~len:n ~out:starts
+          | Column.Ints32 x, None -> Engine_kernels.Active.run_starts_i32 ~src:x ~len:n ~out:starts
+          | _ ->
+              Array.unsafe_set starts 0 0;
+              let count = ref 1 in
+              let eq = Column.equality c c in
+              for i = 1 to n - 1 do
+                if not (eq (i - 1) i) then begin
+                  Array.unsafe_set starts !count i;
+                  incr count
+                end
+              done;
+              !count)
+      | _ ->
+          Array.unsafe_set starts 0 0;
+          let count = ref 1 in
+          let eq = equal_on cols cols positions in
+          for i = 1 to n - 1 do
+            if not (eq (i - 1) i) then begin
+              Array.unsafe_set starts !count i;
+              incr count
+            end
+          done;
+          !count
+    in
+    if count = n then starts else Array.sub starts 0 count
 
 let compact (b : Batch.t) =
   match b.selection with

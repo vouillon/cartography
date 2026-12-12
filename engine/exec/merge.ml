@@ -101,6 +101,8 @@ type merge_state = {
   k0_i32 : Engine_buffer.int32s array;
   k1_i64 : Engine_buffer.int64s array;
   k1_i32 : Engine_buffer.int32s array;
+  k0_is32 : bool array;
+  k1_is32 : bool array;
   k0_fast : bool array;
   k1_fast : bool array;
   cur_k0 : int array;
@@ -117,6 +119,7 @@ type merge_state = {
   buf_row : int array;
   mutable buf_n : int;
   mutable batch_src : int;
+  drain_state : int array;
   mutable gatherers : (int array -> int array -> Column.any) array option;
 }
 
@@ -146,6 +149,8 @@ let create_state ~batch_size ~keys (types : Type.any array) (sources : source ar
     k0_i32 = Array.make k empty_i32;
     k1_i64 = Array.make k empty_i64;
     k1_i32 = Array.make k empty_i32;
+    k0_is32 = Array.make k false;
+    k1_is32 = Array.make k false;
     k0_fast = Array.make k false;
     k1_fast = Array.make k false;
     cur_k0 = Array.make k max_int;
@@ -161,6 +166,7 @@ let create_state ~batch_size ~keys (types : Type.any array) (sources : source ar
     buf_row = Array.make (max 1 batch_size) 0;
     buf_n = 0;
     batch_src = -1;
+    drain_state = [| 0; 0; -1 |];
     gatherers = None;
   }
 
@@ -232,6 +238,8 @@ let mark_exhausted st i =
   Array.unsafe_set st.k0_i32 i empty_i32;
   Array.unsafe_set st.k1_i64 i empty_i64;
   Array.unsafe_set st.k1_i32 i empty_i32;
+  Array.unsafe_set st.k0_is32 i false;
+  Array.unsafe_set st.k1_is32 i false;
   Array.unsafe_set st.k0_fast i false;
   Array.unsafe_set st.k1_fast i false;
   Array.unsafe_set st.cur_k0 i max_int;
@@ -248,13 +256,16 @@ let setup_cols st i cols len =
     (match kc with
     | K_i64 x ->
         Array.unsafe_set st.k0_i64 i x;
+        Array.unsafe_set st.k0_is32 i false;
         Array.unsafe_set st.k0_fast i true;
         Array.unsafe_set st.cur_k0 i (Int64.to_int (A.unsafe_get x 0))
     | K_i32 x ->
         Array.unsafe_set st.k0_i32 i x;
+        Array.unsafe_set st.k0_is32 i true;
         Array.unsafe_set st.k0_fast i true;
         Array.unsafe_set st.cur_k0 i (Int32.to_int (A.unsafe_get x 0))
     | K_other ->
+        Array.unsafe_set st.k0_is32 i false;
         Array.unsafe_set st.k0_fast i false;
         Array.unsafe_set st.cur_k0 i 0)
   end;
@@ -264,13 +275,16 @@ let setup_cols st i cols len =
     (match kc with
     | K_i64 x ->
         Array.unsafe_set st.k1_i64 i x;
+        Array.unsafe_set st.k1_is32 i false;
         Array.unsafe_set st.k1_fast i true;
         Array.unsafe_set st.cur_k1 i (Int64.to_int (A.unsafe_get x 0))
     | K_i32 x ->
         Array.unsafe_set st.k1_i32 i x;
+        Array.unsafe_set st.k1_is32 i true;
         Array.unsafe_set st.k1_fast i true;
         Array.unsafe_set st.cur_k1 i (Int32.to_int (A.unsafe_get x 0))
     | K_other ->
+        Array.unsafe_set st.k1_is32 i false;
         Array.unsafe_set st.k1_fast i false;
         Array.unsafe_set st.cur_k1 i 0)
   end;
@@ -476,175 +490,11 @@ let drain_until st ~stream_idx =
     let buf_src = st.buf_src and buf_row = st.buf_row in
     let src_pos = st.src_pos and src_len = st.src_len in
     let tree = st.tree and cur_k0 = st.cur_k0 and cur_k1 = st.cur_k1 and alive_b = st.alive_b in
-    let k0_i64 = st.k0_i64 and k0_i32 = st.k0_i32 and k0_col = st.k0_col in
-    let k1_i64 = st.k1_i64 and k1_i32 = st.k1_i32 and k1_col = st.k1_col in
+    let k0_i64 = st.k0_i64 and k0_i32 = st.k0_i32 and k0_is32 = st.k0_is32 in
+    let k1_i64 = st.k1_i64 and k1_i32 = st.k1_i32 and k1_is32 = st.k1_is32 in
+    let drain_state = st.drain_state in
     let fast1 = st.k0_idx >= 0 && st.k1_idx < 0 && List.is_empty st.rest_keys in
     let fast2 = st.k0_idx >= 0 && st.k1_idx >= 0 && List.is_empty st.rest_keys in
-    let rec loop1_i64 w bn bsrc =
-      let p = Array.unsafe_get src_pos w in
-      Array.unsafe_set buf_src bn w;
-      Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
-      let bn' = bn + 1 and p' = p + 1 in
-      Array.unsafe_set src_pos w p';
-      if p' < Array.unsafe_get src_len w then begin
-        let kw = Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p') in
-        Array.unsafe_set cur_k0 w kw;
-        let w' = replay_alive1 ~k ~tree ~cur_k0 ~alive_b w kw in
-        if bn' < batch_size then loop1_i64 w' bn' bsrc
-        else begin
-          st.winner <- w';
-          st.buf_n <- bn';
-          st.batch_src <- bsrc
-        end
-      end
-      else begin
-        st.winner <- w;
-        st.buf_n <- bn';
-        st.batch_src <- bsrc
-      end
-    in
-    let rec loop1_i32 w bn bsrc =
-      let p = Array.unsafe_get src_pos w in
-      Array.unsafe_set buf_src bn w;
-      Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
-      let bn' = bn + 1 and p' = p + 1 in
-      Array.unsafe_set src_pos w p';
-      if p' < Array.unsafe_get src_len w then begin
-        let kw = Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 w) p') in
-        Array.unsafe_set cur_k0 w kw;
-        let w' = replay_alive1 ~k ~tree ~cur_k0 ~alive_b w kw in
-        if bn' < batch_size then loop1_i32 w' bn' bsrc
-        else begin
-          st.winner <- w';
-          st.buf_n <- bn';
-          st.batch_src <- bsrc
-        end
-      end
-      else begin
-        st.winner <- w;
-        st.buf_n <- bn';
-        st.batch_src <- bsrc
-      end
-    in
-    let rec loop1_mixed w bn bsrc =
-      let p = Array.unsafe_get src_pos w in
-      Array.unsafe_set buf_src bn w;
-      Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
-      let bn' = bn + 1 and p' = p + 1 in
-      Array.unsafe_set src_pos w p';
-      if p' < Array.unsafe_get src_len w then begin
-        let kw =
-          match Array.unsafe_get k0_col w with
-          | K_i64 x -> Int64.to_int (A.unsafe_get x p')
-          | K_i32 x -> Int32.to_int (A.unsafe_get x p')
-          | K_other -> assert false
-        in
-        Array.unsafe_set cur_k0 w kw;
-        let w' = replay_alive1 ~k ~tree ~cur_k0 ~alive_b w kw in
-        if bn' < batch_size then loop1_mixed w' bn' bsrc
-        else begin
-          st.winner <- w';
-          st.buf_n <- bn';
-          st.batch_src <- bsrc
-        end
-      end
-      else begin
-        st.winner <- w;
-        st.buf_n <- bn';
-        st.batch_src <- bsrc
-      end
-    in
-    let rec loop2_64_64 w bn bsrc =
-      let p = Array.unsafe_get src_pos w in
-      Array.unsafe_set buf_src bn w;
-      Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
-      let bn' = bn + 1 and p' = p + 1 in
-      Array.unsafe_set src_pos w p';
-      if p' < Array.unsafe_get src_len w then begin
-        let kw0 = Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p') in
-        let kw1 = Int64.to_int (A.unsafe_get (Array.unsafe_get k1_i64 w) p') in
-        Array.unsafe_set cur_k0 w kw0;
-        Array.unsafe_set cur_k1 w kw1;
-        let w' = replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w kw0 kw1 in
-        if bn' < batch_size then loop2_64_64 w' bn' bsrc
-        else begin
-          st.winner <- w';
-          st.buf_n <- bn';
-          st.batch_src <- bsrc
-        end
-      end
-      else begin
-        st.winner <- w;
-        st.buf_n <- bn';
-        st.batch_src <- bsrc
-      end
-    in
-    let rec loop2_64_32 w bn bsrc =
-      let p = Array.unsafe_get src_pos w in
-      Array.unsafe_set buf_src bn w;
-      Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
-      let bn' = bn + 1 and p' = p + 1 in
-      Array.unsafe_set src_pos w p';
-      if p' < Array.unsafe_get src_len w then begin
-        let kw0 = Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p') in
-        let kw1 = Int32.to_int (A.unsafe_get (Array.unsafe_get k1_i32 w) p') in
-        Array.unsafe_set cur_k0 w kw0;
-        Array.unsafe_set cur_k1 w kw1;
-        let w' = replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w kw0 kw1 in
-        if bn' < batch_size then loop2_64_32 w' bn' bsrc
-        else begin
-          st.winner <- w';
-          st.buf_n <- bn';
-          st.batch_src <- bsrc
-        end
-      end
-      else begin
-        st.winner <- w;
-        st.buf_n <- bn';
-        st.batch_src <- bsrc
-      end
-    in
-    let rec loop2_mixed w bn bsrc =
-      let p = Array.unsafe_get src_pos w in
-      Array.unsafe_set buf_src bn w;
-      Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
-      let bn' = bn + 1 and p' = p + 1 in
-      Array.unsafe_set src_pos w p';
-      if p' < Array.unsafe_get src_len w then begin
-        let kw0 =
-          match Array.unsafe_get k0_col w with
-          | K_i64 x -> Int64.to_int (A.unsafe_get x p')
-          | K_i32 x -> Int32.to_int (A.unsafe_get x p')
-          | K_other -> assert false
-        in
-        let kw1 =
-          match Array.unsafe_get k1_col w with
-          | K_i64 x -> Int64.to_int (A.unsafe_get x p')
-          | K_i32 x -> Int32.to_int (A.unsafe_get x p')
-          | K_other -> assert false
-        in
-        Array.unsafe_set cur_k0 w kw0;
-        Array.unsafe_set cur_k1 w kw1;
-        let w' = replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w kw0 kw1 in
-        if bn' < batch_size then loop2_mixed w' bn' bsrc
-        else begin
-          st.winner <- w';
-          st.buf_n <- bn';
-          st.batch_src <- bsrc
-        end
-      end
-      else begin
-        st.winner <- w;
-        st.buf_n <- bn';
-        st.batch_src <- bsrc
-      end
-    in
     let rec loop_slow w bn bsrc =
       let p = Array.unsafe_get src_pos w in
       Array.unsafe_set buf_src bn w;
@@ -675,12 +525,28 @@ let drain_until st ~stream_idx =
     in
     while keep_going () do
       let w = st.winner in
-      if fast1 && st.k0_mode = 0 then loop1_i64 w st.buf_n st.batch_src
-      else if fast1 && st.k0_mode = 1 then loop1_i32 w st.buf_n st.batch_src
-      else if fast1 && st.k0_mode = 2 then loop1_mixed w st.buf_n st.batch_src
-      else if fast2 && st.k0_mode = 0 && st.k1_mode = 0 then loop2_64_64 w st.buf_n st.batch_src
-      else if fast2 && st.k0_mode = 0 && st.k1_mode = 1 then loop2_64_32 w st.buf_n st.batch_src
-      else if fast2 && st.k0_mode <= 2 && st.k1_mode <= 2 then loop2_mixed w st.buf_n st.batch_src
+      if fast1 && st.k0_mode <= 2 then begin
+        Array.unsafe_set drain_state 0 w;
+        Array.unsafe_set drain_state 1 st.buf_n;
+        Array.unsafe_set drain_state 2 st.batch_src;
+        Engine_kernels.Active.merge_drain1 ~k ~batch_size ~k0_mode:st.k0_mode ~k0_i64 ~k0_i32
+          ~k0_is32 ~src_pos ~src_len ~alive:alive_b ~tree ~cur_k0 ~buf_src ~buf_row
+          ~state:drain_state;
+        st.winner <- Array.unsafe_get drain_state 0;
+        st.buf_n <- Array.unsafe_get drain_state 1;
+        st.batch_src <- Array.unsafe_get drain_state 2
+      end
+      else if fast2 && st.k0_mode <= 2 && st.k1_mode <= 2 then begin
+        Array.unsafe_set drain_state 0 w;
+        Array.unsafe_set drain_state 1 st.buf_n;
+        Array.unsafe_set drain_state 2 st.batch_src;
+        Engine_kernels.Active.merge_drain2 ~k ~batch_size ~k0_mode:st.k0_mode ~k1_mode:st.k1_mode
+          ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive:alive_b ~tree
+          ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state:drain_state;
+        st.winner <- Array.unsafe_get drain_state 0;
+        st.buf_n <- Array.unsafe_get drain_state 1;
+        st.batch_src <- Array.unsafe_get drain_state 2
+      end
       else loop_slow w st.buf_n st.batch_src;
       let w = st.winner in
       if Array.unsafe_get src_pos w >= Array.unsafe_get src_len w then begin

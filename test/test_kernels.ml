@@ -284,6 +284,56 @@ let checksum_test =
       let b = of_array B.int64 a in
       Rust.checksum_int64 b ~pos ~len = Ref.checksum_int64 b ~pos ~len)
 
+let checksum_v2_test =
+  QCheck.Test.make ~name:"checksum_v2_int64: rust = reference" ~count:800
+    (arb_range QCheck.Gen.int64 Int64.to_string)
+    (fun (a, pos, len) ->
+      let b = of_array B.int64 a in
+      Rust.checksum_v2_int64 b ~pos ~len = Ref.checksum_v2_int64 b ~pos ~len)
+
+let normalize_test =
+  let gen =
+    let open QCheck.Gen in
+    let* n = oneof_weighted [ (1, return 0); (1, return 1); (4, int_range 2 40); (2, int_range 41 200) ] in
+    let* has_v = bool in
+    let* v_arr = array_size (return n) (int_range 0 1) in
+    let* a64 = array_size (return n) int64 in
+    let+ a32 = array_size (return n) int32 in
+    (n, has_v, v_arr, a64, a32)
+  in
+  QCheck.Test.make ~name:"normalize_i64/i32: rust = reference" ~count:600 (QCheck.make gen)
+    (fun (n, has_v, v_arr, a64, a32) ->
+      let valid = if has_v then Some (of_array B.uint8 v_arr) else None in
+      let s64 = of_array B.int64 a64 and s32 = of_array B.int32 a32 in
+      let d64_r = B.create B.int64 n and d64_o = B.create B.int64 n in
+      let d32_r = B.create B.int64 n and d32_o = B.create B.int64 n in
+      let w64_r = Rust.normalize_i64 ~src:s64 ~valid ~len:n ~dst:d64_r
+      and w64_o = Ref.normalize_i64 ~src:s64 ~valid ~len:n ~dst:d64_o in
+      let w32_r = Rust.normalize_i32 ~src:s32 ~valid ~len:n ~dst:d32_r
+      and w32_o = Ref.normalize_i32 ~src:s32 ~valid ~len:n ~dst:d32_o in
+      w64_r = w64_o && to_array d64_r = to_array d64_o && w32_r = w32_o
+      && to_array d32_r = to_array d32_o)
+
+let run_starts_test =
+  let gen =
+    let open QCheck.Gen in
+    let* n = oneof_weighted [ (1, return 0); (1, return 1); (4, int_range 2 40); (2, int_range 41 200) ] in
+    let+ a32 = array_size (return n) (map Int32.of_int (int_range (-4) 4)) in
+    (n, a32)
+  in
+  QCheck.Test.make ~name:"run_starts_i64/i32: rust = reference" ~count:600 (QCheck.make gen)
+    (fun (n, a32) ->
+      let s32 = of_array B.int32 a32 in
+      let s64 = of_array B.int64 (Array.map Int64.of_int32 a32) in
+      let o32_r = Array.make (max 1 n) 0 and o32_o = Array.make (max 1 n) 0 in
+      let o64_r = Array.make (max 1 n) 0 and o64_o = Array.make (max 1 n) 0 in
+      let c32_r = Rust.run_starts_i32 ~src:s32 ~len:n ~out:o32_r
+      and c32_o = Ref.run_starts_i32 ~src:s32 ~len:n ~out:o32_o in
+      let c64_r = Rust.run_starts_i64 ~src:s64 ~len:n ~out:o64_r
+      and c64_o = Ref.run_starts_i64 ~src:s64 ~len:n ~out:o64_o in
+      c32_r = c32_o && Array.sub o32_r 0 c32_r = Array.sub o32_o 0 c32_o && c64_r = c64_o
+      && Array.sub o64_r 0 c64_r = Array.sub o64_o 0 c64_o)
+
 let key_index_probe_test =
   let gen =
     let open QCheck.Gen in
@@ -351,5 +401,8 @@ let () =
     ; pack_deltas_test
     ; bits_and_zeros_test
     ; checksum_test
+    ; checksum_v2_test
+    ; normalize_test
+    ; run_starts_test
     ; key_index_probe_test
     ]

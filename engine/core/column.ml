@@ -142,32 +142,43 @@ let list_length (c : 'a list t) i =
   Int64.to_int (Int64.sub (A.get offsets (i + 1)) (A.get offsets i))
 
 let int_list_min_max_opt (c : int list t) i =
-  if is_null c i then None
-  else
-    let (Lists { offsets; values }) = c.data in
-    let lo = Int64.to_int (A.get offsets i)
-    and hi = Int64.to_int (A.get offsets (i + 1)) in
-    if lo >= hi then None
-    else
-      match values.data with
-      | Ints b ->
-          let v0 = Int64.to_int (A.unsafe_get b lo) in
-          let mn = ref v0 and mx = ref v0 in
-          for k = lo + 1 to hi - 1 do
-            let v = Int64.to_int (A.unsafe_get b k) in
-            if v < !mn then mn := v;
-            if v > !mx then mx := v
-          done;
-          Some (!mn, !mx)
-      | Ints32 b ->
-          let v0 = Int32.to_int (A.unsafe_get b lo) in
-          let mn = ref v0 and mx = ref v0 in
-          for k = lo + 1 to hi - 1 do
-            let v = Int32.to_int (A.unsafe_get b k) in
-            if v < !mn then mn := v;
-            if v > !mx then mx := v
-          done;
-          Some (!mn, !mx)
+  if i < 0 || i >= c.length then invalid_arg "Column.int_list_min_max_opt";
+  match c.validity with
+  | Some v when A.unsafe_get v i = 0 -> None
+  | _ -> (
+      let (Lists { offsets; values }) = c.data in
+      let lo = Int64.to_int (A.unsafe_get offsets i)
+      and hi = Int64.to_int (A.unsafe_get offsets (i + 1)) in
+      let len = hi - lo in
+      if len <= 0 then None
+      else
+        match values.data with
+        | Ints b ->
+            if len >= 16 then
+              let mn, mx = K.min_max_int64 b ~pos:lo ~len in
+              Some (Int64.to_int mn, Int64.to_int mx)
+            else
+              let v0 = Int64.to_int (A.unsafe_get b lo) in
+              let rec go k mn mx =
+                if k >= hi then Some (mn, mx)
+                else
+                  let v = Int64.to_int (A.unsafe_get b k) in
+                  go (k + 1) (if v < mn then v else mn) (if v > mx then v else mx)
+              in
+              go (lo + 1) v0 v0
+        | Ints32 b ->
+            if len >= 16 then
+              let mn, mx = K.min_max_int32 b ~pos:lo ~len in
+              Some (Int32.to_int mn, Int32.to_int mx)
+            else
+              let v0 = Int32.to_int (A.unsafe_get b lo) in
+              let rec go k mn mx =
+                if k >= hi then Some (mn, mx)
+                else
+                  let v = Int32.to_int (A.unsafe_get b k) in
+                  go (k + 1) (if v < mn then v else mn) (if v > mx then v else mx)
+              in
+              go (lo + 1) v0 v0)
 
 let get_opt c i = if is_null c i then None else Some (get c i)
 let value c i = if is_null c i then Value.Null else Value.of_typed c.ty (get c i)
@@ -309,25 +320,46 @@ let of_offsets_unchecked ?validity offsets values =
 module Builder = struct
   type 'col column = 'col t
 
-  (* Growable buffers: the capacity is the buffer's length. *)
-  let grow (type a b) (kind : (a, b) Bigarray.kind) (buf : (a, b) B.t) needed : (a, b) B.t =
-    let cap = B.length buf in
-    if needed <= cap then buf
-    else begin
-      let buf' = B.create kind (max needed (2 * cap)) in
-      if cap > 0 then (
-        match kind with
-        | Bigarray.Int32 -> B.unsafe_blit_i32 buf 0 buf' 0 cap
-        | Bigarray.Int64 -> B.unsafe_blit_i64 buf 0 buf' 0 cap
-        | Bigarray.Float64 -> B.unsafe_blit_f64 buf 0 buf' 0 cap
-        | Bigarray.Int8_unsigned -> B.unsafe_blit_u8 buf 0 buf' 0 cap
-        | _ -> A.blit buf (B.sub buf' ~pos:0 ~len:cap));
-      buf'
-    end
+  (* Growable buffers: inline capacity check on the hot path, cold reallocation helper. *)
+  let[@inline never] grow_i32_slow (buf : B.int32s) needed : B.int32s =
+    let cap = A.dim buf in
+    let buf' = B.create B.int32 (max needed (2 * cap)) in
+    if cap > 0 then B.unsafe_blit_i32 buf 0 buf' 0 cap;
+    buf'
+
+  let[@inline never] grow_i64_slow (buf : B.int64s) needed : B.int64s =
+    let cap = A.dim buf in
+    let buf' = B.create B.int64 (max needed (2 * cap)) in
+    if cap > 0 then B.unsafe_blit_i64 buf 0 buf' 0 cap;
+    buf'
+
+  let[@inline never] grow_f64_slow (buf : B.float64s) needed : B.float64s =
+    let cap = A.dim buf in
+    let buf' = B.create B.float64 (max needed (2 * cap)) in
+    if cap > 0 then B.unsafe_blit_f64 buf 0 buf' 0 cap;
+    buf'
+
+  let[@inline never] grow_u8_slow (buf : B.uint8s) needed : B.uint8s =
+    let cap = A.dim buf in
+    let buf' = B.create B.uint8 (max needed (2 * cap)) in
+    if cap > 0 then B.unsafe_blit_u8 buf 0 buf' 0 cap;
+    buf'
+
+  let[@inline always] grow_i32 (buf : B.int32s) needed =
+    if needed <= A.dim buf then buf else grow_i32_slow buf needed
+
+  let[@inline always] grow_i64 (buf : B.int64s) needed =
+    if needed <= A.dim buf then buf else grow_i64_slow buf needed
+
+  let[@inline always] grow_f64 (buf : B.float64s) needed =
+    if needed <= A.dim buf then buf else grow_f64_slow buf needed
+
+  let[@inline always] grow_u8 (buf : B.uint8s) needed =
+    if needed <= A.dim buf then buf else grow_u8_slow buf needed
 
   let empty_i32 = B.create B.int32 0
   let empty_i64 = B.create B.int64 0
-  let fits_i32 v = v >= -0x8000_0000 && v <= 0x7fff_ffff
+  let[@inline always] fits_i32 v = v >= -0x8000_0000 && v <= 0x7fff_ffff
 
   type int_store = {
     mutable is32 : bool;
@@ -336,32 +368,36 @@ module Builder = struct
     mutable buf64 : B.int64s;
   }
 
-  let ensure_i32 (s : int_store) needed =
-    let cap = B.length s.buf32 in
-    if needed > cap then begin
-      let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
-      let b' = B.create B.int32 cap' in
-      if cap > 0 then B.unsafe_blit_i32 s.buf32 0 b' 0 cap;
-      s.buf32 <- b'
-    end
+  let[@inline never] ensure_i32_slow (s : int_store) needed =
+    let cap = A.dim s.buf32 in
+    let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
+    let b' = B.create B.int32 cap' in
+    if cap > 0 then B.unsafe_blit_i32 s.buf32 0 b' 0 cap;
+    s.buf32 <- b'
 
-  let ensure_i64 (s : int_store) needed =
-    let cap = B.length s.buf64 in
-    if needed > cap then begin
-      let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
-      let b' = B.create B.int64 cap' in
-      if cap > 0 then B.unsafe_blit_i64 s.buf64 0 b' 0 cap;
-      s.buf64 <- b'
-    end
+  let[@inline always] ensure_i32 (s : int_store) needed =
+    if needed > A.dim s.buf32 then ensure_i32_slow s needed
 
-  let promote_i64 (s : int_store) ~len ~needed =
+  let[@inline never] ensure_i64_slow (s : int_store) needed =
+    let cap = A.dim s.buf64 in
+    let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
+    let b' = B.create B.int64 cap' in
+    if cap > 0 then B.unsafe_blit_i64 s.buf64 0 b' 0 cap;
+    s.buf64 <- b'
+
+  let[@inline always] ensure_i64 (s : int_store) needed =
+    if needed > A.dim s.buf64 then ensure_i64_slow s needed
+
+  let[@inline never] promote_i64 (s : int_store) ~len ~needed =
     let cap = max needed (max s.init_cap (max 16 (2 * len))) in
     let b64 = B.create B.int64 cap in
     if len > 0 then begin
       let b32 = s.buf32 in
-      for i = 0 to len - 1 do
-        A.unsafe_set b64 i (Int64.of_int32 (A.unsafe_get b32 i))
-      done
+      if len > 8 then K.widen_i32_to_i64 ~src:b32 ~pos:0 ~dst:b64 ~dpos:0 ~len
+      else
+        for i = 0 to len - 1 do
+          A.unsafe_set b64 i (Int64.of_int32 (A.unsafe_get b32 i))
+        done
     end;
     s.is32 <- false;
     s.buf64 <- b64;
@@ -418,21 +454,21 @@ module Builder = struct
     if n > 0 then B.unsafe_fill_u8 b.validity 0 n 1;
     b.has_null <- true
 
-  let[@inline] reserve_valid b =
+  let[@inline always] reserve_valid b =
     if b.has_null then begin
       let n = b.length in
-      b.validity <- grow B.uint8 b.validity (n + 1);
+      b.validity <- grow_u8 b.validity (n + 1);
       A.unsafe_set b.validity n 1
     end
 
   (* Makes room for one more row and records its validity. *)
-  let reserve b ~valid =
+  let[@inline always] reserve b ~valid =
     if valid then reserve_valid b
     else if not b.nullable then invalid_arg "Builder: null element in non-nullable column"
     else begin
       let n = b.length in
       if not b.has_null then materialize_validity b (n + 1)
-      else b.validity <- grow B.uint8 b.validity (n + 1);
+      else b.validity <- grow_u8 b.validity (n + 1);
       A.unsafe_set b.validity n 0
     end
 
@@ -459,7 +495,7 @@ module Builder = struct
     reserve_valid b;
     let n = b.length in
     let (Floats s) = b.store in
-    s.buf <- grow B.float64 s.buf (n + 1);
+    s.buf <- grow_f64 s.buf (n + 1);
     A.unsafe_set s.buf n v;
     b.length <- n + 1
 
@@ -467,7 +503,7 @@ module Builder = struct
     reserve_valid b;
     let n = b.length in
     let (Bools s) = b.store in
-    s.buf <- grow B.uint8 s.buf (n + 1);
+    s.buf <- grow_u8 s.buf (n + 1);
     A.unsafe_set s.buf n (if v then 1 else 0);
     b.length <- n + 1
 
@@ -475,7 +511,7 @@ module Builder = struct
     reserve_valid b;
     let n = b.length in
     let (Strings s) = b.store in
-    s.codes <- grow B.int32 s.codes (n + 1);
+    s.codes <- grow_i32 s.codes (n + 1);
     A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v));
     b.length <- n + 1
 
@@ -499,13 +535,13 @@ module Builder = struct
           A.unsafe_set s.buf64 n (Int64.of_int v)
         end
     | Floats s ->
-        s.buf <- grow B.float64 s.buf (n + 1);
+        s.buf <- grow_f64 s.buf (n + 1);
         A.unsafe_set s.buf n v
     | Bools s ->
-        s.buf <- grow B.uint8 s.buf (n + 1);
+        s.buf <- grow_u8 s.buf (n + 1);
         A.unsafe_set s.buf n (if v then 1 else 0)
     | Strings s ->
-        s.codes <- grow B.int32 s.codes (n + 1);
+        s.codes <- grow_i32 s.codes (n + 1);
         A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v))
     | Lists s ->
         (match (s.values.nullable, s.values.store) with
@@ -553,7 +589,7 @@ module Builder = struct
             let m = List.length v in
             if m > 0 then begin
               let base = s.values.length in
-              vs.buf <- grow B.float64 vs.buf (base + m);
+              vs.buf <- grow_f64 vs.buf (base + m);
               let buf = vs.buf in
               let rec go idx = function
                 | [] -> ()
@@ -568,7 +604,7 @@ module Builder = struct
             let m = List.length v in
             if m > 0 then begin
               let base = s.values.length in
-              vs.codes <- grow B.int32 vs.codes (base + m);
+              vs.codes <- grow_i32 vs.codes (base + m);
               let codes = vs.codes and dict = vs.dict in
               let rec go idx = function
                 | [] -> ()
@@ -580,7 +616,7 @@ module Builder = struct
               s.values.length <- base + m
             end
         | _ -> List.iter (add s.values) v);
-        s.offsets <- grow B.int64 s.offsets (n + 2);
+        s.offsets <- grow_i64 s.offsets (n + 2);
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length));
     b.length <- n + 1
 
@@ -594,20 +630,47 @@ module Builder = struct
     if m > 0 then begin
       if vs.is32 then begin
         ensure_i32 vs (base + m);
-        let copied = K.try_copy_int_array_to_i32 arr ~pos:0 ~dst:vs.buf32 ~dpos:base ~len:m in
-        if copied < m then begin
-          promote_i64 vs ~len:(base + copied) ~needed:(base + m);
-          K.copy_int_array_to_i64 arr ~pos:copied ~dst:vs.buf64 ~dpos:(base + copied)
-            ~len:(m - copied)
+        if m <= 4 then begin
+          let buf32 = vs.buf32 in
+          let rec go k =
+            if k < m then
+              let x = Array.unsafe_get arr k in
+              if fits_i32 x then begin
+                A.unsafe_set buf32 (base + k) (Int32.of_int x);
+                go (k + 1)
+              end
+              else begin
+                promote_i64 vs ~len:(base + k) ~needed:(base + m);
+                let buf64 = vs.buf64 in
+                for j = k to m - 1 do
+                  A.unsafe_set buf64 (base + j) (Int64.of_int (Array.unsafe_get arr j))
+                done
+              end
+          in
+          go 0
+        end
+        else begin
+          let copied = K.try_copy_int_array_to_i32 arr ~pos:0 ~dst:vs.buf32 ~dpos:base ~len:m in
+          if copied < m then begin
+            promote_i64 vs ~len:(base + copied) ~needed:(base + m);
+            K.copy_int_array_to_i64 arr ~pos:copied ~dst:vs.buf64 ~dpos:(base + copied)
+              ~len:(m - copied)
+          end
         end
       end
       else begin
         ensure_i64 vs (base + m);
-        K.copy_int_array_to_i64 arr ~pos:0 ~dst:vs.buf64 ~dpos:base ~len:m
+        if m <= 4 then begin
+          let buf64 = vs.buf64 in
+          for k = 0 to m - 1 do
+            A.unsafe_set buf64 (base + k) (Int64.of_int (Array.unsafe_get arr k))
+          done
+        end
+        else K.copy_int_array_to_i64 arr ~pos:0 ~dst:vs.buf64 ~dpos:base ~len:m
       end;
       s.values.length <- base + m
     end;
-    s.offsets <- grow B.int64 s.offsets (n + 2);
+    s.offsets <- grow_i64 s.offsets (n + 2);
     A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + m));
     b.length <- n + 1
 
@@ -625,17 +688,17 @@ module Builder = struct
           A.unsafe_set s.buf64 n 0L
         end
     | Floats s ->
-        s.buf <- grow B.float64 s.buf (n + 1);
-        A.set s.buf n 0.
+        s.buf <- grow_f64 s.buf (n + 1);
+        A.unsafe_set s.buf n 0.
     | Bools s ->
-        s.buf <- grow B.uint8 s.buf (n + 1);
-        A.set s.buf n 0
+        s.buf <- grow_u8 s.buf (n + 1);
+        A.unsafe_set s.buf n 0
     | Strings s ->
-        s.codes <- grow B.int32 s.codes (n + 1);
-        A.set s.codes n 0l
+        s.codes <- grow_i32 s.codes (n + 1);
+        A.unsafe_set s.codes n 0l
     | Lists s ->
-        s.offsets <- grow B.int64 s.offsets (n + 2);
-        A.set s.offsets (n + 1) (A.get s.offsets n));
+        s.offsets <- grow_i64 s.offsets (n + 2);
+        A.unsafe_set s.offsets (n + 1) (A.unsafe_get s.offsets n));
     b.length <- n + 1
 
   (* [dst.{dpos + k} <- src.{spos + k}]: inline loop for tiny ranges (avoids C/memmove
@@ -686,7 +749,7 @@ module Builder = struct
       match c.validity with
       | None ->
           if b.has_null then begin
-            b.validity <- grow B.uint8 b.validity (n + len);
+            b.validity <- grow_u8 b.validity (n + len);
             let bv = b.validity in
             if len <= 16 then
               for k = 0 to len - 1 do
@@ -696,7 +759,7 @@ module Builder = struct
           end
       | Some v ->
           if b.has_null then begin
-            b.validity <- grow B.uint8 b.validity (n + len);
+            b.validity <- grow_u8 b.validity (n + len);
             copy_u8 v pos b.validity n len
           end
           else if has_zero_u8 v ~pos ~len then begin
@@ -718,35 +781,41 @@ module Builder = struct
         else begin
           ensure_i64 s (n + len);
           let dst = s.buf64 in
-          for k = 0 to len - 1 do
-            A.unsafe_set dst (n + k) (Int64.of_int32 (A.unsafe_get src (pos + k)))
-          done
+          if len > 8 then K.widen_i32_to_i64 ~src ~pos ~dst ~dpos:n ~len
+          else
+            for k = 0 to len - 1 do
+              A.unsafe_set dst (n + k) (Int64.of_int32 (A.unsafe_get src (pos + k)))
+            done
         end
     | Floats s, Floats src ->
-        s.buf <- grow B.float64 s.buf (n + len);
+        s.buf <- grow_f64 s.buf (n + len);
         copy_f64 src pos s.buf n len
     | Bools s, Bools src ->
-        s.buf <- grow B.uint8 s.buf (n + len);
+        s.buf <- grow_u8 s.buf (n + len);
         let dst = s.buf in
         for k = 0 to len - 1 do
           A.unsafe_set dst (n + k) (if A.unsafe_get src (pos + k) <> 0 then 1 else 0)
         done
     | Strings s, Strings src ->
-        s.codes <- grow B.int32 s.codes (n + len);
+        s.codes <- grow_i32 s.codes (n + len);
         if s.dict == src.dict then copy_i32 src.codes pos s.codes n len
         else
           Dict.remap_codes ~dst:s.dict ~src:src.dict ~src_codes:src.codes ~pos
             ~dst_codes:s.codes ~dpos:n ~len ?validity:c.validity ()
     | Lists s, Lists src ->
-        s.offsets <- grow B.int64 s.offsets (n + len + 1);
-        let first = Int64.to_int (A.get src.offsets pos) in
-        let last = Int64.to_int (A.get src.offsets (pos + len)) in
+        s.offsets <- grow_i64 s.offsets (n + len + 1);
+        let first = Int64.to_int (A.unsafe_get src.offsets pos) in
+        let last = Int64.to_int (A.unsafe_get src.offsets (pos + len)) in
         let shift = Int64.of_int (s.values.length - first) in
         let dst_offs = s.offsets in
-        for k = 1 to len do
-          A.unsafe_set dst_offs (n + k)
-            (Int64.add (A.unsafe_get src.offsets (pos + k)) shift)
-        done;
+        if len > 8 then
+          K.shift_offsets_i64 ~src:src.offsets ~pos:(pos + 1) ~dst:dst_offs ~dpos:(n + 1) ~len
+            ~shift
+        else
+          for k = 1 to len do
+            A.unsafe_set dst_offs (n + k)
+              (Int64.add (A.unsafe_get src.offsets (pos + k)) shift)
+          done;
         append s.values src.values ~pos:first ~len:(last - first));
     b.length <- n + len
 
@@ -770,7 +839,7 @@ module Builder = struct
           match c.validity with
           | None ->
               if b.has_null then begin
-                b.validity <- grow B.uint8 b.validity (n + len);
+                b.validity <- grow_u8 b.validity (n + len);
                 let bv = b.validity in
                 if len <= 16 then
                   for k = 0 to len - 1 do
@@ -780,7 +849,7 @@ module Builder = struct
               end
           | Some v ->
               if b.has_null then begin
-                b.validity <- grow B.uint8 b.validity (n + len);
+                b.validity <- grow_u8 b.validity (n + len);
                 ignore
                   (K.gather_validity ~src:v ~rows ~dst:b.validity ~dpos:n ~len ~missing:false : bool)
               end
@@ -811,20 +880,20 @@ module Builder = struct
               K.gather_i32_to_i64 ~src ~rows ~dst:s.buf64 ~dpos:n ~len ~missing:false
             end
         | Floats s, Floats src ->
-            s.buf <- grow B.float64 s.buf (n + len);
+            s.buf <- grow_f64 s.buf (n + len);
             K.gather_f64 ~src ~rows ~dst:s.buf ~dpos:n ~len ~missing:false
         | Bools s, Bools src ->
-            s.buf <- grow B.uint8 s.buf (n + len);
+            s.buf <- grow_u8 s.buf (n + len);
             K.gather_bool ~src ~rows ~dst:s.buf ~dpos:n ~len ~missing:false
         | Strings s, Strings src ->
-            s.codes <- grow B.int32 s.codes (n + len);
+            s.codes <- grow_i32 s.codes (n + len);
             if s.dict == src.dict then
               K.gather_i32 ~src:src.codes ~rows ~dst:s.codes ~dpos:n ~len ~missing:false
             else
               Dict.remap_rows ~dst:s.dict ~src:src.dict ~src_codes:src.codes ~rows
                 ~dst_codes:s.codes ~dpos:n ~len ?validity:c.validity ()
         | Lists s, Lists src ->
-            s.offsets <- grow B.int64 s.offsets (n + len + 1);
+            s.offsets <- grow_i64 s.offsets (n + len + 1);
             let dst_offs = s.offsets and src_offs = src.offsets in
             let base = s.values.length in
             let last =
@@ -850,15 +919,15 @@ module Builder = struct
                       ~dpos:base ~len ~missing:false
                   end
               | Floats vs, Floats sv ->
-                  vs.buf <- grow B.float64 vs.buf (base + total);
+                  vs.buf <- grow_f64 vs.buf (base + total);
                   K.gather_list_f64 ~src_offs ~src_vals:sv ~rows ~dst:vs.buf ~dpos:base ~len
                     ~missing:false
               | Bools vs, Bools sv ->
-                  vs.buf <- grow B.uint8 vs.buf (base + total);
+                  vs.buf <- grow_u8 vs.buf (base + total);
                   K.gather_list_bool ~src_offs ~src_vals:sv ~rows ~dst:vs.buf ~dpos:base ~len
                     ~missing:false
               | Strings vs, Strings sv ->
-                  vs.codes <- grow B.int32 vs.codes (base + total);
+                  vs.codes <- grow_i32 vs.codes (base + total);
                   if vs.dict == sv.dict then
                     K.gather_list_i32 ~src_offs ~src_vals:sv.codes ~rows ~dst:vs.codes
                       ~dpos:base ~len ~missing:false
@@ -878,11 +947,53 @@ module Builder = struct
    fun b c i ->
     if i < 0 || i >= c.length then invalid_arg "Builder.add_from";
     match (b.store, c.data) with
-    | Strings s, Strings src when s.dict != src.dict -> append b c ~pos:i ~len:1
+    | Strings s, Strings src ->
+        if s.dict != src.dict then append b c ~pos:i ~len:1
+        else begin
+          let valid = match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+          reserve b ~valid;
+          let n = b.length in
+          s.codes <- grow_i32 s.codes (n + 1);
+          A.unsafe_set s.codes n (A.unsafe_get src.codes i);
+          b.length <- n + 1
+        end
+    | Ints s, Ints32 src ->
+        let valid = match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+        reserve b ~valid;
+        let n = b.length in
+        if s.is32 then begin
+          ensure_i32 s (n + 1);
+          A.unsafe_set s.buf32 n (A.unsafe_get src i)
+        end
+        else begin
+          ensure_i64 s (n + 1);
+          A.unsafe_set s.buf64 n (Int64.of_int32 (A.unsafe_get src i))
+        end;
+        b.length <- n + 1
+    | Ints s, Ints src ->
+        let valid = match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+        reserve b ~valid;
+        let n = b.length in
+        if s.is32 then promote_i64 s ~len:n ~needed:(n + 1)
+        else ensure_i64 s (n + 1);
+        A.unsafe_set s.buf64 n (A.unsafe_get src i);
+        b.length <- n + 1
+    | Floats s, Floats src ->
+        let valid = match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+        reserve b ~valid;
+        let n = b.length in
+        s.buf <- grow_f64 s.buf (n + 1);
+        A.unsafe_set s.buf n (A.unsafe_get src i);
+        b.length <- n + 1
+    | Bools s, Bools src ->
+        let valid = match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
+        reserve b ~valid;
+        let n = b.length in
+        s.buf <- grow_u8 s.buf (n + 1);
+        A.unsafe_set s.buf n (if A.unsafe_get src i <> 0 then 1 else 0);
+        b.length <- n + 1
     | Lists s, Lists src ->
-        let valid =
-          match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0
-        in
+        let valid = match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
         reserve b ~valid;
         let n = b.length in
         let lo = Int64.to_int (A.unsafe_get src.offsets i) in
@@ -899,9 +1010,11 @@ module Builder = struct
               else begin
                 ensure_i64 vs (base + m);
                 let dst = vs.buf64 in
-                for k = 0 to m - 1 do
-                  A.unsafe_set dst (base + k) (Int64.of_int32 (A.unsafe_get sv (lo + k)))
-                done
+                if m > 8 then K.widen_i32_to_i64 ~src:sv ~pos:lo ~dst ~dpos:base ~len:m
+                else
+                  for k = 0 to m - 1 do
+                    A.unsafe_set dst (base + k) (Int64.of_int32 (A.unsafe_get sv (lo + k)))
+                  done
               end;
               s.values.length <- base + m
           | Ints vs, Ints sv, None ->
@@ -910,48 +1023,17 @@ module Builder = struct
               copy_i64 sv lo vs.buf64 base m;
               s.values.length <- base + m
           | Floats vs, Floats sv, None ->
-              vs.buf <- grow B.float64 vs.buf (base + m);
+              vs.buf <- grow_f64 vs.buf (base + m);
               copy_f64 sv lo vs.buf base m;
               s.values.length <- base + m
           | Strings vs, Strings sv, None when vs.dict == sv.dict ->
-              vs.codes <- grow B.int32 vs.codes (base + m);
+              vs.codes <- grow_i32 vs.codes (base + m);
               copy_i32 sv.codes lo vs.codes base m;
               s.values.length <- base + m
           | _ -> append s.values src.values ~pos:lo ~len:m
         end;
-        s.offsets <- grow B.int64 s.offsets (n + 2);
+        s.offsets <- grow_i64 s.offsets (n + 2);
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length);
-        b.length <- n + 1
-    | _ ->
-        let valid =
-          match c.validity with None -> true | Some v -> A.unsafe_get v i <> 0
-        in
-        reserve b ~valid;
-        let n = b.length in
-        (match (b.store, c.data) with
-        | Ints s, Ints src ->
-            if s.is32 then promote_i64 s ~len:n ~needed:(n + 1)
-            else ensure_i64 s (n + 1);
-            A.unsafe_set s.buf64 n (A.unsafe_get src i)
-        | Ints s, Ints32 src ->
-            if s.is32 then begin
-              ensure_i32 s (n + 1);
-              A.unsafe_set s.buf32 n (A.unsafe_get src i)
-            end
-            else begin
-              ensure_i64 s (n + 1);
-              A.unsafe_set s.buf64 n (Int64.of_int32 (A.unsafe_get src i))
-            end
-        | Floats s, Floats src ->
-            s.buf <- grow B.float64 s.buf (n + 1);
-            A.unsafe_set s.buf n (A.unsafe_get src i)
-        | Bools s, Bools src ->
-            s.buf <- grow B.uint8 s.buf (n + 1);
-            A.unsafe_set s.buf n (if A.unsafe_get src i <> 0 then 1 else 0)
-        | Strings s, Strings src ->
-            s.codes <- grow B.int32 s.codes (n + 1);
-            A.unsafe_set s.codes n (A.unsafe_get src.codes i)
-        | Lists _, _ -> assert false);
         b.length <- n + 1
 
   let rec finish : type a. a t -> a column =

@@ -904,4 +904,79 @@ module type S = sig
 
   val blit_f64_to_bytes :
     (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
+
+  val checksum_v2_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int
+
+  val merge_drain1 :
+    k:int ->
+    batch_size:int ->
+    k0_mode:int ->
+    k0_i64:Engine_buffer.int64s array ->
+    k0_i32:Engine_buffer.int32s array ->
+    k0_is32:bool array ->
+    src_pos:int array ->
+    src_len:int array ->
+    alive:bool array ->
+    tree:int array ->
+    cur_k0:int array ->
+    buf_src:int array ->
+    buf_row:int array ->
+    state:int array ->
+    unit
+
+  val merge_drain2 :
+    k:int ->
+    batch_size:int ->
+    k0_mode:int ->
+    k1_mode:int ->
+    k0_i64:Engine_buffer.int64s array ->
+    k0_i32:Engine_buffer.int32s array ->
+    k0_is32:bool array ->
+    k1_i64:Engine_buffer.int64s array ->
+    k1_i32:Engine_buffer.int32s array ->
+    k1_is32:bool array ->
+    src_pos:int array ->
+    src_len:int array ->
+    alive:bool array ->
+    tree:int array ->
+    cur_k0:int array ->
+    cur_k1:int array ->
+    buf_src:int array ->
+    buf_row:int array ->
+    state:int array ->
+    unit
+
+  val normalize_i64 :
+    src:Engine_buffer.int64s ->
+    valid:Engine_buffer.uint8s option ->
+    len:int ->
+    dst:Engine_buffer.int64s ->
+    int
+
+  val normalize_i32 :
+    src:Engine_buffer.int32s ->
+    valid:Engine_buffer.uint8s option ->
+    len:int ->
+    dst:Engine_buffer.int64s ->
+    int
+
+  val run_starts_i64 : src:Engine_buffer.int64s -> len:int -> out:int array -> int
+  val run_starts_i32 : src:Engine_buffer.int32s -> len:int -> out:int array -> int
+
+  val shift_offsets_i64 :
+    src:Engine_buffer.int64s ->
+    pos:int ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    shift:int64 ->
+    unit
+
+  val widen_i32_to_i64 :
+    src:Engine_buffer.int32s ->
+    pos:int ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    unit
 end

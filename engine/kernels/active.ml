@@ -679,3 +679,58 @@ let blit_f64_to_bytes src dst ~off =
   match !impl with
   | Ocaml -> Reference.blit_f64_to_bytes src dst ~off
   | Rust -> Rust.blit_f64_to_bytes src dst ~off
+
+let checksum_v2_int64 words ~pos ~len =
+  match !impl with
+  | Ocaml -> Reference.checksum_v2_int64 words ~pos ~len
+  | Rust -> Rust.checksum_v2_int64 words ~pos ~len
+
+let merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive ~tree
+    ~cur_k0 ~buf_src ~buf_row ~state =
+  match !impl with
+  | Ocaml ->
+      Reference.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len
+        ~alive ~tree ~cur_k0 ~buf_src ~buf_row ~state
+  | Rust ->
+      Rust.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive
+        ~tree ~cur_k0 ~buf_src ~buf_row ~state
+
+let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
+    ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state =
+  match !impl with
+  | Ocaml ->
+      Reference.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64
+        ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state
+  | Rust ->
+      Rust.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32
+        ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state
+
+let normalize_i64 ~src ~valid ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.normalize_i64 ~src ~valid ~len ~dst
+  | Rust -> Rust.normalize_i64 ~src ~valid ~len ~dst
+
+let normalize_i32 ~src ~valid ~len ~dst =
+  match !impl with
+  | Ocaml -> Reference.normalize_i32 ~src ~valid ~len ~dst
+  | Rust -> Rust.normalize_i32 ~src ~valid ~len ~dst
+
+let run_starts_i64 ~src ~len ~out =
+  match !impl with
+  | Ocaml -> Reference.run_starts_i64 ~src ~len ~out
+  | Rust -> Rust.run_starts_i64 ~src ~len ~out
+
+let run_starts_i32 ~src ~len ~out =
+  match !impl with
+  | Ocaml -> Reference.run_starts_i32 ~src ~len ~out
+  | Rust -> Rust.run_starts_i32 ~src ~len ~out
+
+let shift_offsets_i64 ~src ~pos ~dst ~dpos ~len ~shift =
+  match !impl with
+  | Ocaml -> Reference.shift_offsets_i64 ~src ~pos ~dst ~dpos ~len ~shift
+  | Rust -> Rust.shift_offsets_i64 ~src ~pos ~dst ~dpos ~len ~shift
+
+let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
+  match !impl with
+  | Ocaml -> Reference.widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len
+  | Rust -> Rust.widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len

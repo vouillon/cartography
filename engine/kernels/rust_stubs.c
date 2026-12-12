@@ -2242,3 +2242,191 @@ value caml_osmk_blit_f64_to_bytes(value src, value dst, value off)
   if (n > 0) memcpy(Bytes_val(dst) + Long_val(off), Caml_ba_data_val(src), (size_t)n * 8);
   return Val_unit;
 }
+
+extern int64_t osmk_checksum_v2_i64(const uint64_t *words, uintptr_t len);
+
+intnat caml_osmk_checksum_v2_int64(value words, intnat pos, intnat len)
+{
+  if (len == 0) return (intnat)osmk_checksum_v2_i64(NULL, 0);
+  return (intnat)osmk_checksum_v2_i64((const uint64_t *)Caml_ba_data_val(words) + pos, len);
+}
+
+value caml_osmk_checksum_v2_int64_byte(value words, value pos, value len)
+{
+  return Val_long(caml_osmk_checksum_v2_int64(words, Long_val(pos), Long_val(len)));
+}
+
+extern void osmk_merge_drain1(
+    uintptr_t k, uintptr_t batch_size, uintptr_t k0_mode,
+    const uint8_t *const *k0_ptrs, const uint8_t *k0_is32,
+    int64_t *src_pos, const int64_t *src_len, const int64_t *alive,
+    int64_t *tree, int64_t *cur_k0,
+    int64_t *buf_src, int64_t *buf_row, int64_t *state);
+
+value caml_osmk_merge_drain1(
+    intnat k, intnat batch_size, intnat k0_mode,
+    value k0_i64, value k0_i32, value k0_is32,
+    value src_pos, value src_len, value alive,
+    value tree, value cur_k0,
+    value buf_src, value buf_row, value state)
+{
+  const uint8_t *ptrs[256];
+  uint8_t is32[256];
+  if (k < 2 || k > 256) return Val_unit;
+  for (intnat i = 0; i < k; i++) {
+    int b = (k0_mode == 1) || (k0_mode != 0 && Long_val(Field(k0_is32, i)) != 0);
+    is32[i] = (uint8_t)b;
+    ptrs[i] = (const uint8_t *)Caml_ba_data_val(Field(b ? k0_i32 : k0_i64, i));
+  }
+  osmk_merge_drain1(
+      (uintptr_t)k, (uintptr_t)batch_size, (uintptr_t)k0_mode,
+      ptrs, is32,
+      (int64_t *)Op_val(src_pos), (const int64_t *)Op_val(src_len), (const int64_t *)Op_val(alive),
+      (int64_t *)Op_val(tree), (int64_t *)Op_val(cur_k0),
+      (int64_t *)Op_val(buf_src), (int64_t *)Op_val(buf_row), (int64_t *)Op_val(state));
+  return Val_unit;
+}
+
+value caml_osmk_merge_drain1_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_merge_drain1(
+      Long_val(argv[0]), Long_val(argv[1]), Long_val(argv[2]),
+      argv[3], argv[4], argv[5], argv[6], argv[7], argv[8],
+      argv[9], argv[10], argv[11], argv[12], argv[13]);
+}
+
+extern void osmk_merge_drain2(
+    uintptr_t k, uintptr_t batch_size, uintptr_t k0_mode, uintptr_t k1_mode,
+    const uint8_t *const *k0_ptrs, const uint8_t *k0_is32,
+    const uint8_t *const *k1_ptrs, const uint8_t *k1_is32,
+    int64_t *src_pos, const int64_t *src_len, const int64_t *alive,
+    int64_t *tree, int64_t *cur_k0, int64_t *cur_k1,
+    int64_t *buf_src, int64_t *buf_row, int64_t *state);
+
+value caml_osmk_merge_drain2(
+    intnat k, intnat batch_size, intnat k0_mode, intnat k1_mode,
+    value k0_i64, value k0_i32, value k0_is32,
+    value k1_i64, value k1_i32, value k1_is32,
+    value src_pos, value src_len, value alive,
+    value tree, value cur_k0, value cur_k1,
+    value buf_src, value buf_row, value state)
+{
+  const uint8_t *ptrs0[256];
+  uint8_t is32_0[256];
+  const uint8_t *ptrs1[256];
+  uint8_t is32_1[256];
+  if (k < 2 || k > 256) return Val_unit;
+  for (intnat i = 0; i < k; i++) {
+    int b0 = (k0_mode == 1) || (k0_mode != 0 && Long_val(Field(k0_is32, i)) != 0);
+    is32_0[i] = (uint8_t)b0;
+    ptrs0[i] = (const uint8_t *)Caml_ba_data_val(Field(b0 ? k0_i32 : k0_i64, i));
+    int b1 = (k1_mode == 1) || (k1_mode != 0 && Long_val(Field(k1_is32, i)) != 0);
+    is32_1[i] = (uint8_t)b1;
+    ptrs1[i] = (const uint8_t *)Caml_ba_data_val(Field(b1 ? k1_i32 : k1_i64, i));
+  }
+  osmk_merge_drain2(
+      (uintptr_t)k, (uintptr_t)batch_size, (uintptr_t)k0_mode, (uintptr_t)k1_mode,
+      ptrs0, is32_0, ptrs1, is32_1,
+      (int64_t *)Op_val(src_pos), (const int64_t *)Op_val(src_len), (const int64_t *)Op_val(alive),
+      (int64_t *)Op_val(tree), (int64_t *)Op_val(cur_k0), (int64_t *)Op_val(cur_k1),
+      (int64_t *)Op_val(buf_src), (int64_t *)Op_val(buf_row), (int64_t *)Op_val(state));
+  return Val_unit;
+}
+
+value caml_osmk_merge_drain2_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_merge_drain2(
+      Long_val(argv[0]), Long_val(argv[1]), Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], argv[5], argv[6], argv[7], argv[8], argv[9],
+      argv[10], argv[11], argv[12], argv[13], argv[14], argv[15],
+      argv[16], argv[17], argv[18]);
+}
+
+extern int64_t osmk_normalize_i64(const int64_t *src, const uint8_t *valid, uintptr_t len, uint64_t *dst);
+extern int64_t osmk_normalize_i32(const int32_t *src, const uint8_t *valid, uintptr_t len, uint64_t *dst);
+
+intnat caml_osmk_normalize_i64(value src, value valid, intnat has_valid, intnat len, value dst)
+{
+  const uint8_t *vp = has_valid ? (const uint8_t *)Caml_ba_data_val(valid) : NULL;
+  return (intnat)osmk_normalize_i64(
+      (const int64_t *)Caml_ba_data_val(src), vp, (uintptr_t)len, (uint64_t *)Caml_ba_data_val(dst));
+}
+
+value caml_osmk_normalize_i64_byte(value src, value valid, value has_valid, value len, value dst)
+{
+  return Val_long(caml_osmk_normalize_i64(src, valid, Long_val(has_valid), Long_val(len), dst));
+}
+
+intnat caml_osmk_normalize_i32(value src, value valid, intnat has_valid, intnat len, value dst)
+{
+  const uint8_t *vp = has_valid ? (const uint8_t *)Caml_ba_data_val(valid) : NULL;
+  return (intnat)osmk_normalize_i32(
+      (const int32_t *)Caml_ba_data_val(src), vp, (uintptr_t)len, (uint64_t *)Caml_ba_data_val(dst));
+}
+
+value caml_osmk_normalize_i32_byte(value src, value valid, value has_valid, value len, value dst)
+{
+  return Val_long(caml_osmk_normalize_i32(src, valid, Long_val(has_valid), Long_val(len), dst));
+}
+
+extern uintptr_t osmk_run_starts_i64(const int64_t *src, uintptr_t len, int64_t *out_t);
+extern uintptr_t osmk_run_starts_i32(const int32_t *src, uintptr_t len, int64_t *out_t);
+
+intnat caml_osmk_run_starts_i64(value src, intnat len, value out)
+{
+  return (intnat)osmk_run_starts_i64(
+      (const int64_t *)Caml_ba_data_val(src), (uintptr_t)len, (int64_t *)Op_val(out));
+}
+
+value caml_osmk_run_starts_i64_byte(value src, value len, value out)
+{
+  return Val_long(caml_osmk_run_starts_i64(src, Long_val(len), out));
+}
+
+intnat caml_osmk_run_starts_i32(value src, intnat len, value out)
+{
+  return (intnat)osmk_run_starts_i32(
+      (const int32_t *)Caml_ba_data_val(src), (uintptr_t)len, (int64_t *)Op_val(out));
+}
+
+value caml_osmk_run_starts_i32_byte(value src, value len, value out)
+{
+  return Val_long(caml_osmk_run_starts_i32(src, Long_val(len), out));
+}
+
+extern void osmk_shift_offsets_i64(const int64_t *src, int64_t *dst, uintptr_t len, int64_t shift);
+extern void osmk_widen_i32_to_i64(const int32_t *src, int64_t *dst, uintptr_t len);
+
+value caml_osmk_shift_offsets_i64(value src, intnat pos, value dst, intnat dpos, intnat len, int64_t shift)
+{
+  if (len > 0)
+    osmk_shift_offsets_i64(
+        (const int64_t *)Caml_ba_data_val(src) + pos,
+        (int64_t *)Caml_ba_data_val(dst) + dpos,
+        (uintptr_t)len, shift);
+  return Val_unit;
+}
+
+value caml_osmk_shift_offsets_i64_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_shift_offsets_i64(
+      argv[0], Long_val(argv[1]), argv[2], Long_val(argv[3]), Long_val(argv[4]), Int64_val(argv[5]));
+}
+
+value caml_osmk_widen_i32_to_i64(value src, intnat pos, value dst, intnat dpos, intnat len)
+{
+  if (len > 0)
+    osmk_widen_i32_to_i64(
+        (const int32_t *)Caml_ba_data_val(src) + pos,
+        (int64_t *)Caml_ba_data_val(dst) + dpos,
+        (uintptr_t)len);
+  return Val_unit;
+}
+
+value caml_osmk_widen_i32_to_i64_byte(value src, value pos, value dst, value dpos, value len)
+{
+  return caml_osmk_widen_i32_to_i64(src, Long_val(pos), dst, Long_val(dpos), Long_val(len));
+}

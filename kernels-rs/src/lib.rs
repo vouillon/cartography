@@ -4643,3 +4643,989 @@ pub unsafe extern "C" fn osmk_merge_inner_left(
         }
     }
 }
+
+// ---- Fast 8-lane striped AVX2 checksum (Column_file v2) ----
+
+const CKSUM_SEEDS: [u64; 8] = [
+    0x9e37_79b1_85eb_ca87,
+    0xc2b2_ae3d_27d4_eb4f,
+    0x1656_67b1_9e37_79f9,
+    0x85eb_ca77_c2b2_ae63,
+    0x27d4_eb2f_1656_67c5,
+    0x94d0_49bb_1331_11eb,
+    0xbf58_476d_1ce4_e5b9,
+    0x4bf2_9ce4_8422_2325,
+];
+
+#[inline(always)]
+fn cksum_v2_finalize(acc: [u64; 8], len: usize) -> i64 {
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const P3: u64 = 0x1656_67b1_9e37_79f9;
+    const P4: u64 = 0x94d0_49bb_1331_11eb;
+    const MASK62: u64 = 0x3fff_ffff_ffff_ffff;
+    let mut h = (len as u64).wrapping_mul(P1) ^ 0x4bf2_9ce4_8422_2325;
+    for &a in &acc {
+        let mut m = a ^ (a >> 33);
+        m = m.wrapping_mul(P2);
+        h = (h ^ m).wrapping_mul(P3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P4);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P1);
+    h ^= h >> 32;
+    (h & MASK62) as i64
+}
+
+#[inline(always)]
+fn cksum_v2_step(a: u64, w: u64) -> u64 {
+    let x = w ^ a;
+    let prod = (x & 0xffff_ffff).wrapping_mul(x >> 32);
+    a.wrapping_add(w.rotate_left(32)).wrapping_add(prod)
+}
+
+fn checksum_v2_scalar(words: &[u64]) -> i64 {
+    let mut acc = CKSUM_SEEDS;
+    let mut i = 0;
+    let n = words.len();
+    while i + 8 <= n {
+        for j in 0..8 {
+            acc[j] = cksum_v2_step(acc[j], unsafe { *words.get_unchecked(i + j) });
+        }
+        i += 8;
+    }
+    let mut j = 0;
+    while i < n {
+        acc[j] = cksum_v2_step(acc[j], unsafe { *words.get_unchecked(i) });
+        i += 1;
+        j += 1;
+    }
+    cksum_v2_finalize(acc, n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn checksum_v2_avx2(words: &[u64]) -> i64 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut acc0 = _mm256_loadu_si256(CKSUM_SEEDS.as_ptr() as *const __m256i);
+        let mut acc1 = _mm256_loadu_si256(CKSUM_SEEDS.as_ptr().add(4) as *const __m256i);
+        let mut ptr = words.as_ptr();
+        let n = words.len();
+        let mut rem = n;
+        while rem >= 8 {
+            let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+            let v1 = _mm256_loadu_si256(ptr.add(4) as *const __m256i);
+
+            let x0 = _mm256_xor_si256(v0, acc0);
+            let x1 = _mm256_xor_si256(v1, acc1);
+
+            let p0 = _mm256_mul_epu32(x0, _mm256_srli_epi64(x0, 32));
+            let p1 = _mm256_mul_epu32(x1, _mm256_srli_epi64(x1, 32));
+
+            let r0 = _mm256_shuffle_epi32(v0, 0xb1);
+            let r1 = _mm256_shuffle_epi32(v1, 0xb1);
+
+            acc0 = _mm256_add_epi64(_mm256_add_epi64(acc0, r0), p0);
+            acc1 = _mm256_add_epi64(_mm256_add_epi64(acc1, r1), p1);
+
+            ptr = ptr.add(8);
+            rem -= 8;
+        }
+        let mut acc = [0u64; 8];
+        _mm256_storeu_si256(acc.as_mut_ptr() as *mut __m256i, acc0);
+        _mm256_storeu_si256(acc.as_mut_ptr().add(4) as *mut __m256i, acc1);
+        for j in 0..rem {
+            acc[j] = cksum_v2_step(acc[j], *ptr.add(j));
+        }
+        cksum_v2_finalize(acc, n)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_checksum_v2_i64(words: *const u64, len: usize) -> i64 {
+    if len == 0 {
+        return cksum_v2_finalize(CKSUM_SEEDS, 0);
+    }
+    let slice = unsafe { std::slice::from_raw_parts(words, len) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { checksum_v2_avx2(slice) };
+        }
+    }
+    checksum_v2_scalar(slice)
+}
+
+// ---- Merge loser-tree batch drain (1-key and 2-key) ----
+
+const MERGE_MAX_K: usize = 256;
+
+#[inline(always)]
+fn untag_i64(v: i64) -> i64 {
+    v >> 1
+}
+
+#[inline(always)]
+fn tag_i64(v: i64) -> i64 {
+    (v << 1) | 1
+}
+
+#[inline(always)]
+fn to_ocaml_int(v: i64) -> i64 {
+    (v << 1) >> 1
+}
+
+#[inline(always)]
+unsafe fn load_key(ptrs: &[*const u8; MERGE_MAX_K], is32: &[u8; MERGE_MAX_K], mode: usize, w: usize, p: usize) -> i64 {
+    unsafe {
+        let ptr = *ptrs.get_unchecked(w);
+        if mode == 1 || (mode != 0 && *is32.get_unchecked(w) != 0) {
+            *(ptr as *const i32).add(p) as i64
+        } else {
+            to_ocaml_int(*(ptr as *const i64).add(p))
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn merge_drain1_impl<const MODE: usize>(
+    k: usize,
+    batch_size: usize,
+    ptrs: &[*const u8; MERGE_MAX_K],
+    is32: &[u8; MERGE_MAX_K],
+    pos: &mut [usize; MERGE_MAX_K],
+    len: &[usize; MERGE_MAX_K],
+    tree: &mut [usize; MERGE_MAX_K],
+    cur_k0: &mut [i64; MERGE_MAX_K],
+    buf_src_t: *mut i64,
+    buf_row_t: *mut i64,
+    mut w: usize,
+    mut bn: usize,
+    mut bsrc: i64,
+) -> (usize, usize, i64) {
+    unsafe {
+        loop {
+            let p = *pos.get_unchecked(w);
+            *buf_src_t.add(bn) = tag_i64(w as i64);
+            *buf_row_t.add(bn) = tag_i64(p as i64);
+            let wi = w as i64;
+            if bsrc != -2 {
+                if bsrc == -1 {
+                    bsrc = wi;
+                } else if bsrc != wi {
+                    bsrc = -2;
+                }
+            }
+            bn += 1;
+            let p_next = p + 1;
+            *pos.get_unchecked_mut(w) = p_next;
+            if p_next < *len.get_unchecked(w) {
+                let mut kw = load_key(ptrs, is32, MODE, w, p_next);
+                *cur_k0.get_unchecked_mut(w) = kw;
+                let mut node = (w + k) >> 1;
+                while node >= 1 {
+                    let other = *tree.get_unchecked(node);
+                    let ko = *cur_k0.get_unchecked(other);
+                    if ko < kw || (ko == kw && other < w) {
+                        *tree.get_unchecked_mut(node) = w;
+                        w = other;
+                        kw = ko;
+                    }
+                    node >>= 1;
+                }
+                if bn >= batch_size {
+                    return (w, bn, bsrc);
+                }
+            } else {
+                return (w, bn, bsrc);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_merge_drain1(
+    k: usize,
+    batch_size: usize,
+    k0_mode: usize,
+    k0_ptrs_in: *const *const u8,
+    k0_is32_in: *const u8,
+    src_pos_t: *mut i64,
+    src_len_t: *const i64,
+    alive_t: *const i64,
+    tree_t: *mut i64,
+    cur_k0_t: *mut i64,
+    buf_src_t: *mut i64,
+    buf_row_t: *mut i64,
+    state_t: *mut i64,
+) {
+    if k < 2 || k > MERGE_MAX_K {
+        return;
+    }
+    unsafe {
+        let mut ptrs = [core::ptr::null::<u8>(); MERGE_MAX_K];
+        let mut is32 = [0u8; MERGE_MAX_K];
+        let mut pos = [0usize; MERGE_MAX_K];
+        let mut len = [0usize; MERGE_MAX_K];
+        let mut tree = [0usize; MERGE_MAX_K];
+        let mut cur_k0 = [i64::MAX; MERGE_MAX_K];
+        let mut alive = [false; MERGE_MAX_K];
+
+        for i in 0..k {
+            ptrs[i] = *k0_ptrs_in.add(i);
+            is32[i] = *k0_is32_in.add(i);
+            pos[i] = untag_i64(*src_pos_t.add(i)) as usize;
+            len[i] = untag_i64(*src_len_t.add(i)) as usize;
+            tree[i] = untag_i64(*tree_t.add(i)) as usize;
+            let al = untag_i64(*alive_t.add(i)) != 0;
+            alive[i] = al;
+            if al {
+                cur_k0[i] = untag_i64(*cur_k0_t.add(i));
+            }
+        }
+
+        let w0 = untag_i64(*state_t.add(0)) as usize;
+        let bn0 = untag_i64(*state_t.add(1)) as usize;
+        let bsrc0 = untag_i64(*state_t.add(2));
+
+        let (w, bn, bsrc) = match k0_mode {
+            0 => merge_drain1_impl::<0>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            1 => merge_drain1_impl::<1>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            _ => merge_drain1_impl::<2>(
+                k, batch_size, &ptrs, &is32, &mut pos, &len, &mut tree, &mut cur_k0,
+                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+        };
+
+        for i in 0..k {
+            *src_pos_t.add(i) = tag_i64(pos[i] as i64);
+            *tree_t.add(i) = tag_i64(tree[i] as i64);
+            if alive[i] {
+                *cur_k0_t.add(i) = tag_i64(cur_k0[i]);
+            }
+        }
+        *state_t.add(0) = tag_i64(w as i64);
+        *state_t.add(1) = tag_i64(bn as i64);
+        *state_t.add(2) = tag_i64(bsrc);
+    }
+}
+
+#[inline(always)]
+unsafe fn merge_drain2_impl<const M0: usize, const M1: usize>(
+    k: usize,
+    batch_size: usize,
+    ptrs0: &[*const u8; MERGE_MAX_K],
+    is32_0: &[u8; MERGE_MAX_K],
+    ptrs1: &[*const u8; MERGE_MAX_K],
+    is32_1: &[u8; MERGE_MAX_K],
+    pos: &mut [usize; MERGE_MAX_K],
+    len: &[usize; MERGE_MAX_K],
+    tree: &mut [usize; MERGE_MAX_K],
+    cur_k0: &mut [i64; MERGE_MAX_K],
+    cur_k1: &mut [i64; MERGE_MAX_K],
+    buf_src_t: *mut i64,
+    buf_row_t: *mut i64,
+    mut w: usize,
+    mut bn: usize,
+    mut bsrc: i64,
+) -> (usize, usize, i64) {
+    unsafe {
+        loop {
+            let p = *pos.get_unchecked(w);
+            *buf_src_t.add(bn) = tag_i64(w as i64);
+            *buf_row_t.add(bn) = tag_i64(p as i64);
+            let wi = w as i64;
+            if bsrc != -2 {
+                if bsrc == -1 {
+                    bsrc = wi;
+                } else if bsrc != wi {
+                    bsrc = -2;
+                }
+            }
+            bn += 1;
+            let p_next = p + 1;
+            *pos.get_unchecked_mut(w) = p_next;
+            if p_next < *len.get_unchecked(w) {
+                let mut kw0 = load_key(ptrs0, is32_0, M0, w, p_next);
+                let mut kw1 = load_key(ptrs1, is32_1, M1, w, p_next);
+                *cur_k0.get_unchecked_mut(w) = kw0;
+                *cur_k1.get_unchecked_mut(w) = kw1;
+                let mut node = (w + k) >> 1;
+                while node >= 1 {
+                    let other = *tree.get_unchecked(node);
+                    let ko0 = *cur_k0.get_unchecked(other);
+                    if ko0 < kw0 {
+                        *tree.get_unchecked_mut(node) = w;
+                        w = other;
+                        kw0 = ko0;
+                        kw1 = *cur_k1.get_unchecked(other);
+                    } else if ko0 == kw0 {
+                        let ko1 = *cur_k1.get_unchecked(other);
+                        if ko1 < kw1 || (ko1 == kw1 && other < w) {
+                            *tree.get_unchecked_mut(node) = w;
+                            w = other;
+                            kw0 = ko0;
+                            kw1 = ko1;
+                        }
+                    }
+                    node >>= 1;
+                }
+                if bn >= batch_size {
+                    return (w, bn, bsrc);
+                }
+            } else {
+                return (w, bn, bsrc);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_merge_drain2(
+    k: usize,
+    batch_size: usize,
+    k0_mode: usize,
+    k1_mode: usize,
+    k0_ptrs_in: *const *const u8,
+    k0_is32_in: *const u8,
+    k1_ptrs_in: *const *const u8,
+    k1_is32_in: *const u8,
+    src_pos_t: *mut i64,
+    src_len_t: *const i64,
+    alive_t: *const i64,
+    tree_t: *mut i64,
+    cur_k0_t: *mut i64,
+    cur_k1_t: *mut i64,
+    buf_src_t: *mut i64,
+    buf_row_t: *mut i64,
+    state_t: *mut i64,
+) {
+    if k < 2 || k > MERGE_MAX_K {
+        return;
+    }
+    unsafe {
+        let mut ptrs0 = [core::ptr::null::<u8>(); MERGE_MAX_K];
+        let mut is32_0 = [0u8; MERGE_MAX_K];
+        let mut ptrs1 = [core::ptr::null::<u8>(); MERGE_MAX_K];
+        let mut is32_1 = [0u8; MERGE_MAX_K];
+        let mut pos = [0usize; MERGE_MAX_K];
+        let mut len = [0usize; MERGE_MAX_K];
+        let mut tree = [0usize; MERGE_MAX_K];
+        let mut cur_k0 = [i64::MAX; MERGE_MAX_K];
+        let mut cur_k1 = [0i64; MERGE_MAX_K];
+        let mut alive = [false; MERGE_MAX_K];
+
+        for i in 0..k {
+            ptrs0[i] = *k0_ptrs_in.add(i);
+            is32_0[i] = *k0_is32_in.add(i);
+            ptrs1[i] = *k1_ptrs_in.add(i);
+            is32_1[i] = *k1_is32_in.add(i);
+            pos[i] = untag_i64(*src_pos_t.add(i)) as usize;
+            len[i] = untag_i64(*src_len_t.add(i)) as usize;
+            tree[i] = untag_i64(*tree_t.add(i)) as usize;
+            let al = untag_i64(*alive_t.add(i)) != 0;
+            alive[i] = al;
+            if al {
+                cur_k0[i] = untag_i64(*cur_k0_t.add(i));
+                cur_k1[i] = untag_i64(*cur_k1_t.add(i));
+            }
+        }
+
+        let w0 = untag_i64(*state_t.add(0)) as usize;
+        let bn0 = untag_i64(*state_t.add(1)) as usize;
+        let bsrc0 = untag_i64(*state_t.add(2));
+
+        let (w, bn, bsrc) = match (k0_mode, k1_mode) {
+            (0, 0) => merge_drain2_impl::<0, 0>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
+                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (0, 1) => merge_drain2_impl::<0, 1>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
+                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            (1, 1) => merge_drain2_impl::<1, 1>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
+                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+            _ => merge_drain2_impl::<2, 2>(
+                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
+                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+            ),
+        };
+
+        for i in 0..k {
+            *src_pos_t.add(i) = tag_i64(pos[i] as i64);
+            *tree_t.add(i) = tag_i64(tree[i] as i64);
+            if alive[i] {
+                *cur_k0_t.add(i) = tag_i64(cur_k0[i]);
+                *cur_k1_t.add(i) = tag_i64(cur_k1[i]);
+            }
+        }
+        *state_t.add(0) = tag_i64(w as i64);
+        *state_t.add(1) = tag_i64(bn as i64);
+        *state_t.add(2) = tag_i64(bsrc);
+    }
+}
+
+// ---- Permutation normalization (i64 / i32 -> unsigned u64 + bit width) ----
+
+#[inline(always)]
+fn norm_bit_width(x: u64) -> i64 {
+    if x == 0 {
+        0
+    } else {
+        (64 - x.leading_zeros()) as i64
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn normalize_i64_dense_avx2(src: &[i64], dst: &mut [u64]) -> Option<i64> {
+    use core::arch::x86_64::*;
+    let n = src.len();
+    unsafe {
+        let mut vmin = _mm256_set1_epi64x(i64::MAX);
+        let mut vmax = _mm256_set1_epi64x(i64::MIN);
+        let mut bad = _mm256_setzero_si256();
+        let bit62 = _mm256_set1_epi64x(1i64 << 62);
+        let mut i = 0usize;
+        let ptr = src.as_ptr();
+        while i + 4 <= n {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let shifted = _mm256_srli_epi64(v, 1);
+            let diff = _mm256_and_si256(_mm256_xor_si256(v, shifted), bit62);
+            bad = _mm256_or_si256(bad, diff);
+            let lt = _mm256_cmpgt_epi64(vmin, v);
+            vmin = _mm256_blendv_epi8(vmin, v, lt);
+            let gt = _mm256_cmpgt_epi64(v, vmax);
+            vmax = _mm256_blendv_epi8(vmax, v, gt);
+            i += 4;
+        }
+        if _mm256_testz_si256(bad, bad) == 0 {
+            return None;
+        }
+        let mut mins = [0i64; 4];
+        let mut maxs = [0i64; 4];
+        _mm256_storeu_si256(mins.as_mut_ptr() as *mut __m256i, vmin);
+        _mm256_storeu_si256(maxs.as_mut_ptr() as *mut __m256i, vmax);
+        let mut mn = mins[0].min(mins[1]).min(mins[2]).min(mins[3]);
+        let mut mx = maxs[0].max(maxs[1]).max(maxs[2]).max(maxs[3]);
+        while i < n {
+            let raw = *ptr.add(i);
+            let v = to_ocaml_int(raw);
+            if v != raw {
+                return None;
+            }
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+            i += 1;
+        }
+        let vbase = _mm256_set1_epi64x(mn);
+        let dptr = dst.as_mut_ptr();
+        let mut j = 0usize;
+        while j + 4 <= n {
+            let v = _mm256_loadu_si256(ptr.add(j) as *const __m256i);
+            let out = _mm256_sub_epi64(v, vbase);
+            _mm256_storeu_si256(dptr.add(j) as *mut __m256i, out);
+            j += 4;
+        }
+        let base_u = mn as u64;
+        while j < n {
+            *dptr.add(j) = (*ptr.add(j) as u64).wrapping_sub(base_u);
+            j += 1;
+        }
+        Some(norm_bit_width((mx as u64).wrapping_sub(base_u)))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_normalize_i64(
+    src_ptr: *const i64,
+    valid_ptr: *const u8,
+    len: usize,
+    dst_ptr: *mut u64,
+) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
+    if valid_ptr.is_null() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                if let Some(w) = unsafe { normalize_i64_dense_avx2(src, dst) } {
+                    return w;
+                }
+            }
+        }
+        let mut mn = to_ocaml_int(src[0]);
+        let mut mx = mn;
+        for i in 1..len {
+            let v = to_ocaml_int(unsafe { *src.get_unchecked(i) });
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+        }
+        let base = mn as u64;
+        for i in 0..len {
+            let v = to_ocaml_int(unsafe { *src.get_unchecked(i) }) as u64;
+            unsafe { *dst.get_unchecked_mut(i) = v.wrapping_sub(base) };
+        }
+        norm_bit_width((mx as u64).wrapping_sub(base))
+    } else {
+        let valid = unsafe { std::slice::from_raw_parts(valid_ptr, len) };
+        let mut mn = i64::MAX;
+        let mut mx = i64::MIN;
+        let mut any = false;
+        for i in 0..len {
+            if unsafe { *valid.get_unchecked(i) } != 0 {
+                let v = to_ocaml_int(unsafe { *src.get_unchecked(i) });
+                any = true;
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        if !any {
+            dst.fill(0);
+            return 0;
+        }
+        let base = mn as u64;
+        for i in 0..len {
+            let out = if unsafe { *valid.get_unchecked(i) } != 0 {
+                (to_ocaml_int(unsafe { *src.get_unchecked(i) }) as u64)
+                    .wrapping_sub(base)
+                    .wrapping_add(1)
+            } else {
+                0
+            };
+            unsafe { *dst.get_unchecked_mut(i) = out };
+        }
+        norm_bit_width((mx as u64).wrapping_sub(base).wrapping_add(1))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn normalize_i32_dense_avx2(src: &[i32], dst: &mut [u64]) -> i64 {
+    use core::arch::x86_64::*;
+    let n = src.len();
+    unsafe {
+        let mut vmin = _mm256_set1_epi32(i32::MAX);
+        let mut vmax = _mm256_set1_epi32(i32::MIN);
+        let ptr = src.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            vmin = _mm256_min_epi32(vmin, v);
+            vmax = _mm256_max_epi32(vmax, v);
+            i += 8;
+        }
+        let mut mins = [0i32; 8];
+        let mut maxs = [0i32; 8];
+        _mm256_storeu_si256(mins.as_mut_ptr() as *mut __m256i, vmin);
+        _mm256_storeu_si256(maxs.as_mut_ptr() as *mut __m256i, vmax);
+        let mut mn = mins[0];
+        let mut mx = maxs[0];
+        for k in 1..8 {
+            if mins[k] < mn {
+                mn = mins[k];
+            }
+            if maxs[k] > mx {
+                mx = maxs[k];
+            }
+        }
+        while i < n {
+            let v = *ptr.add(i);
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+            i += 1;
+        }
+        let vbase = _mm256_set1_epi64x(mn as i64);
+        let dptr = dst.as_mut_ptr();
+        let mut j = 0usize;
+        while j + 8 <= n {
+            let lo32 = _mm_loadu_si128(ptr.add(j) as *const __m128i);
+            let hi32 = _mm_loadu_si128(ptr.add(j + 4) as *const __m128i);
+            let lo64 = _mm256_sub_epi64(_mm256_cvtepi32_epi64(lo32), vbase);
+            let hi64 = _mm256_sub_epi64(_mm256_cvtepi32_epi64(hi32), vbase);
+            _mm256_storeu_si256(dptr.add(j) as *mut __m256i, lo64);
+            _mm256_storeu_si256(dptr.add(j + 4) as *mut __m256i, hi64);
+            j += 8;
+        }
+        let base_u = (mn as i64) as u64;
+        while j < n {
+            *dptr.add(j) = ((*ptr.add(j) as i64) as u64).wrapping_sub(base_u);
+            j += 1;
+        }
+        norm_bit_width(((mx as i64) as u64).wrapping_sub(base_u))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_normalize_i32(
+    src_ptr: *const i32,
+    valid_ptr: *const u8,
+    len: usize,
+    dst_ptr: *mut u64,
+) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
+    if valid_ptr.is_null() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                return unsafe { normalize_i32_dense_avx2(src, dst) };
+            }
+        }
+        let mut mn = src[0];
+        let mut mx = mn;
+        for i in 1..len {
+            let v = unsafe { *src.get_unchecked(i) };
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+        }
+        let base = (mn as i64) as u64;
+        for i in 0..len {
+            let v = (unsafe { *src.get_unchecked(i) } as i64) as u64;
+            unsafe { *dst.get_unchecked_mut(i) = v.wrapping_sub(base) };
+        }
+        norm_bit_width(((mx as i64) as u64).wrapping_sub(base))
+    } else {
+        let valid = unsafe { std::slice::from_raw_parts(valid_ptr, len) };
+        let mut mn = i32::MAX;
+        let mut mx = i32::MIN;
+        let mut any = false;
+        for i in 0..len {
+            if unsafe { *valid.get_unchecked(i) } != 0 {
+                let v = unsafe { *src.get_unchecked(i) };
+                any = true;
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        if !any {
+            dst.fill(0);
+            return 0;
+        }
+        let base = (mn as i64) as u64;
+        for i in 0..len {
+            let out = if unsafe { *valid.get_unchecked(i) } != 0 {
+                ((unsafe { *src.get_unchecked(i) } as i64) as u64)
+                    .wrapping_sub(base)
+                    .wrapping_add(1)
+            } else {
+                0
+            };
+            unsafe { *dst.get_unchecked_mut(i) = out };
+        }
+        norm_bit_width(((mx as i64) as u64).wrapping_sub(base).wrapping_add(1))
+    }
+}
+
+// ---- Keys.run_starts (AVX2 i64 & i32 -> OCaml tagged int array) ----
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_starts_i32_avx2(src: &[i32], out_t: *mut i64) -> usize {
+    use core::arch::x86_64::*;
+    let n = src.len();
+    unsafe {
+        *out_t = tag_i64(0);
+        let mut count = 1usize;
+        let ptr = src.as_ptr();
+        let mut i = 1usize;
+        while i + 8 <= n {
+            let cur = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let prev = _mm256_loadu_si256(ptr.add(i - 1) as *const __m256i);
+            let eq = _mm256_cmpeq_epi32(cur, prev);
+            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
+            let mut neq = (!mask) & 0xff;
+            while neq != 0 {
+                let tz = neq.trailing_zeros() as usize;
+                *out_t.add(count) = tag_i64((i + tz) as i64);
+                count += 1;
+                neq &= neq - 1;
+            }
+            i += 8;
+        }
+        while i < n {
+            if *ptr.add(i) != *ptr.add(i - 1) {
+                *out_t.add(count) = tag_i64(i as i64);
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_run_starts_i32(
+    src_ptr: *const i32,
+    len: usize,
+    out_t: *mut i64,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { run_starts_i32_avx2(src, out_t) };
+        }
+    }
+    unsafe {
+        *out_t = tag_i64(0);
+        let mut count = 1usize;
+        for i in 1..len {
+            if *src.get_unchecked(i) != *src.get_unchecked(i - 1) {
+                *out_t.add(count) = tag_i64(i as i64);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_starts_i64_avx2(src: &[i64], out_t: *mut i64) -> usize {
+    use core::arch::x86_64::*;
+    let n = src.len();
+    unsafe {
+        *out_t = tag_i64(0);
+        let mut count = 1usize;
+        let ptr = src.as_ptr();
+        let mut i = 1usize;
+        while i + 4 <= n {
+            let cur = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let prev = _mm256_loadu_si256(ptr.add(i - 1) as *const __m256i);
+            let eq = _mm256_cmpeq_epi64(cur, prev);
+            let mask = _mm256_movemask_pd(_mm256_castsi256_pd(eq)) as u32;
+            let mut neq = (!mask) & 0xf;
+            while neq != 0 {
+                let tz = neq.trailing_zeros() as usize;
+                *out_t.add(count) = tag_i64((i + tz) as i64);
+                count += 1;
+                neq &= neq - 1;
+            }
+            i += 4;
+        }
+        while i < n {
+            if *ptr.add(i) != *ptr.add(i - 1) {
+                *out_t.add(count) = tag_i64(i as i64);
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_run_starts_i64(
+    src_ptr: *const i64,
+    len: usize,
+    out_t: *mut i64,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { run_starts_i64_avx2(src, out_t) };
+        }
+    }
+    unsafe {
+        *out_t = tag_i64(0);
+        let mut count = 1usize;
+        for i in 1..len {
+            if *src.get_unchecked(i) != *src.get_unchecked(i - 1) {
+                *out_t.add(count) = tag_i64(i as i64);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+// ---- Builder.append helpers: shift_offsets_i64 & widen_i32_to_i64 ----
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shift_offsets_i64_avx2(src: *const i64, dst: *mut i64, len: usize, shift: i64) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let vshift = _mm256_set1_epi64x(shift);
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let out = _mm256_add_epi64(v, vshift);
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, out);
+            i += 4;
+        }
+        while i < len {
+            *dst.add(i) = (*src.add(i)).wrapping_add(shift);
+            i += 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_shift_offsets_i64(
+    src: *const i64,
+    dst: *mut i64,
+    len: usize,
+    shift: i64,
+) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { shift_offsets_i64_avx2(src, dst, len, shift) };
+            return;
+        }
+    }
+    unsafe {
+        for i in 0..len {
+            *dst.add(i) = (*src.add(i)).wrapping_add(shift);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn widen_i32_to_i64_avx2(src: *const i32, dst: *mut i64, len: usize) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let lo = _mm_loadu_si128(src.add(i) as *const __m128i);
+            let hi = _mm_loadu_si128(src.add(i + 4) as *const __m128i);
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_cvtepi32_epi64(lo));
+            _mm256_storeu_si256(dst.add(i + 4) as *mut __m256i, _mm256_cvtepi32_epi64(hi));
+            i += 8;
+        }
+        while i < len {
+            *dst.add(i) = *src.add(i) as i64;
+            i += 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_widen_i32_to_i64(src: *const i32, dst: *mut i64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { widen_i32_to_i64_avx2(src, dst, len) };
+            return;
+        }
+    }
+    unsafe {
+        for i in 0..len {
+            *dst.add(i) = *src.add(i) as i64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod item234_tests {
+    use super::*;
+
+    #[test]
+    fn test_checksum_v2_avx2_matches_scalar() {
+        for len in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257] {
+            let mut words = Vec::with_capacity(len);
+            let mut s = 0x1234_5678_9abc_def0u64;
+            for _ in 0..len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                words.push(s);
+            }
+            let sc = checksum_v2_scalar(&words);
+            let fn_res = unsafe { osmk_checksum_v2_i64(words.as_ptr(), len) };
+            assert_eq!(sc, fn_res, "len={len}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_i32_and_i64() {
+        let a32: Vec<i32> = (-20..50).map(|x| x * 13 - 7).collect();
+        let mut out32 = vec![0u64; a32.len()];
+        let w32 = unsafe { osmk_normalize_i32(a32.as_ptr(), core::ptr::null(), a32.len(), out32.as_mut_ptr()) };
+        let mn32 = *a32.iter().min().unwrap() as i64;
+        let mx32 = *a32.iter().max().unwrap() as i64;
+        assert_eq!(w32, norm_bit_width((mx32 - mn32) as u64));
+        for (i, &x) in a32.iter().enumerate() {
+            assert_eq!(out32[i], (x as i64 - mn32) as u64);
+        }
+
+        let a64: Vec<i64> = (-20..50).map(|x| x * 1_000_000_003 - 7).collect();
+        let mut out64 = vec![0u64; a64.len()];
+        let w64 = unsafe { osmk_normalize_i64(a64.as_ptr(), core::ptr::null(), a64.len(), out64.as_mut_ptr()) };
+        let mn64 = *a64.iter().min().unwrap();
+        let mx64 = *a64.iter().max().unwrap();
+        assert_eq!(w64, norm_bit_width((mx64 - mn64) as u64));
+        for (i, &x) in a64.iter().enumerate() {
+            assert_eq!(out64[i], (x - mn64) as u64);
+        }
+    }
+
+    #[test]
+    fn test_run_starts() {
+        let a32 = [1i32, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 5, 6];
+        let mut out = vec![0i64; a32.len()];
+        let c = unsafe { osmk_run_starts_i32(a32.as_ptr(), a32.len(), out.as_mut_ptr()) };
+        let got: Vec<i64> = out[..c].iter().map(|&v| untag_i64(v)).collect();
+        assert_eq!(got, vec![0, 3, 5, 14, 15, 17]);
+
+        let a64: Vec<i64> = a32.iter().map(|&x| x as i64).collect();
+        let c64 = unsafe { osmk_run_starts_i64(a64.as_ptr(), a64.len(), out.as_mut_ptr()) };
+        let got64: Vec<i64> = out[..c64].iter().map(|&v| untag_i64(v)).collect();
+        assert_eq!(got64, vec![0, 3, 5, 14, 15, 17]);
+    }
+}

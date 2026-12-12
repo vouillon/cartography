@@ -2683,3 +2683,271 @@ let blit_f64_to_bytes (src : (float, Bigarray.float64_elt, Bigarray.c_layout) Bi
   for i = 0 to n - 1 do
     Bytes.set_int64_le dst (off + (8 * i)) (Int64.bits_of_float (A.unsafe_get src i))
   done
+
+let cksum_v2_seeds =
+  [|
+    0x9e37_79b1_85eb_ca87L;
+    0xc2b2_ae3d_27d4_eb4fL;
+    0x1656_67b1_9e37_79f9L;
+    0x85eb_ca77_c2b2_ae63L;
+    0x27d4_eb2f_1656_67c5L;
+    0x94d0_49bb_1331_11ebL;
+    0xbf58_476d_1ce4_e5b9L;
+    0x4bf2_9ce4_8422_2325L;
+  |]
+
+let[@inline always] cksum_v2_step a w =
+  let x = Int64.logxor w a in
+  let prod = Int64.mul (Int64.logand x 0xffff_ffffL) (Int64.shift_right_logical x 32) in
+  let rot = Int64.logor (Int64.shift_left w 32) (Int64.shift_right_logical w 32) in
+  Int64.add (Int64.add a rot) prod
+
+let checksum_v2_int64 (words : Engine_buffer.int64s) ~pos ~len =
+  Engine_buffer.check_range words ~pos ~len;
+  let a0 = ref cksum_v2_seeds.(0)
+  and a1 = ref cksum_v2_seeds.(1)
+  and a2 = ref cksum_v2_seeds.(2)
+  and a3 = ref cksum_v2_seeds.(3)
+  and a4 = ref cksum_v2_seeds.(4)
+  and a5 = ref cksum_v2_seeds.(5)
+  and a6 = ref cksum_v2_seeds.(6)
+  and a7 = ref cksum_v2_seeds.(7) in
+  let i = ref 0 in
+  while !i + 8 <= len do
+    let p = pos + !i in
+    a0 := cksum_v2_step !a0 (A.unsafe_get words p);
+    a1 := cksum_v2_step !a1 (A.unsafe_get words (p + 1));
+    a2 := cksum_v2_step !a2 (A.unsafe_get words (p + 2));
+    a3 := cksum_v2_step !a3 (A.unsafe_get words (p + 3));
+    a4 := cksum_v2_step !a4 (A.unsafe_get words (p + 4));
+    a5 := cksum_v2_step !a5 (A.unsafe_get words (p + 5));
+    a6 := cksum_v2_step !a6 (A.unsafe_get words (p + 6));
+    a7 := cksum_v2_step !a7 (A.unsafe_get words (p + 7));
+    i := !i + 8
+  done;
+  let acc = [| !a0; !a1; !a2; !a3; !a4; !a5; !a6; !a7 |] in
+  let j = ref 0 in
+  while !i < len do
+    let idx = !j in
+    acc.(idx) <- cksum_v2_step acc.(idx) (A.unsafe_get words (pos + !i));
+    incr i;
+    incr j
+  done;
+  let p1 = 0x9e37_79b1_85eb_ca87L
+  and p2 = 0xc2b2_ae3d_27d4_eb4fL
+  and p3 = 0x1656_67b1_9e37_79f9L
+  and p4 = 0x94d0_49bb_1331_11ebL in
+  let h = ref (Int64.logxor (Int64.mul (Int64.of_int len) p1) 0x4bf2_9ce4_8422_2325L) in
+  for k = 0 to 7 do
+    let a = acc.(k) in
+    let m = Int64.mul (Int64.logxor a (Int64.shift_right_logical a 33)) p2 in
+    h := Int64.mul (Int64.logxor !h m) p3
+  done;
+  let x = !h in
+  let x = Int64.mul (Int64.logxor x (Int64.shift_right_logical x 33)) p4 in
+  let x = Int64.mul (Int64.logxor x (Int64.shift_right_logical x 29)) p1 in
+  let x = Int64.logxor x (Int64.shift_right_logical x 32) in
+  Int64.to_int (Int64.logand x 0x3fff_ffff_ffff_ffffL)
+
+let merge_drain1 ~k ~batch_size ~k0_mode ~(k0_i64 : Engine_buffer.int64s array)
+    ~(k0_i32 : Engine_buffer.int32s array) ~k0_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~buf_src
+    ~buf_row ~state =
+  let rec up w kw node =
+    if node >= 1 then
+      let other = Array.unsafe_get tree node in
+      let ko = Array.unsafe_get cur_k0 other in
+      if ko < kw || (ko = kw && other < w && Array.unsafe_get alive other) then begin
+        Array.unsafe_set tree node w;
+        up other ko (node lsr 1)
+      end
+      else up w kw (node lsr 1)
+    else w
+  in
+  let rec loop w bn bsrc =
+    let p = Array.unsafe_get src_pos w in
+    Array.unsafe_set buf_src bn w;
+    Array.unsafe_set buf_row bn p;
+    let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
+    let bn' = bn + 1 and p' = p + 1 in
+    Array.unsafe_set src_pos w p';
+    if p' < Array.unsafe_get src_len w then begin
+      let kw =
+        if k0_mode = 1 || (k0_mode <> 0 && Array.unsafe_get k0_is32 w) then
+          Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 w) p')
+        else Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p')
+      in
+      Array.unsafe_set cur_k0 w kw;
+      let w' = up w kw ((w + k) lsr 1) in
+      if bn' < batch_size then loop w' bn' bsrc
+      else begin
+        state.(0) <- w';
+        state.(1) <- bn';
+        state.(2) <- bsrc
+      end
+    end
+    else begin
+      state.(0) <- w;
+      state.(1) <- bn';
+      state.(2) <- bsrc
+    end
+  in
+  loop state.(0) state.(1) state.(2)
+
+let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~(k0_i64 : Engine_buffer.int64s array)
+    ~(k0_i32 : Engine_buffer.int32s array) ~k0_is32 ~(k1_i64 : Engine_buffer.int64s array)
+    ~(k1_i32 : Engine_buffer.int32s array) ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1
+    ~buf_src ~buf_row ~state =
+  let rec up w kw0 kw1 node =
+    if node >= 1 then
+      let other = Array.unsafe_get tree node in
+      let ko0 = Array.unsafe_get cur_k0 other in
+      if ko0 < kw0 then begin
+        Array.unsafe_set tree node w;
+        up other ko0 (Array.unsafe_get cur_k1 other) (node lsr 1)
+      end
+      else if ko0 = kw0 && Array.unsafe_get alive other then
+        let ko1 = Array.unsafe_get cur_k1 other in
+        if ko1 < kw1 || (ko1 = kw1 && other < w) then begin
+          Array.unsafe_set tree node w;
+          up other ko0 ko1 (node lsr 1)
+        end
+        else up w kw0 kw1 (node lsr 1)
+      else up w kw0 kw1 (node lsr 1)
+    else w
+  in
+  let rec loop w bn bsrc =
+    let p = Array.unsafe_get src_pos w in
+    Array.unsafe_set buf_src bn w;
+    Array.unsafe_set buf_row bn p;
+    let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
+    let bn' = bn + 1 and p' = p + 1 in
+    Array.unsafe_set src_pos w p';
+    if p' < Array.unsafe_get src_len w then begin
+      let kw0 =
+        if k0_mode = 1 || (k0_mode <> 0 && Array.unsafe_get k0_is32 w) then
+          Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 w) p')
+        else Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 w) p')
+      in
+      let kw1 =
+        if k1_mode = 1 || (k1_mode <> 0 && Array.unsafe_get k1_is32 w) then
+          Int32.to_int (A.unsafe_get (Array.unsafe_get k1_i32 w) p')
+        else Int64.to_int (A.unsafe_get (Array.unsafe_get k1_i64 w) p')
+      in
+      Array.unsafe_set cur_k0 w kw0;
+      Array.unsafe_set cur_k1 w kw1;
+      let w' = up w kw0 kw1 ((w + k) lsr 1) in
+      if bn' < batch_size then loop w' bn' bsrc
+      else begin
+        state.(0) <- w';
+        state.(1) <- bn';
+        state.(2) <- bsrc
+      end
+    end
+    else begin
+      state.(0) <- w;
+      state.(1) <- bn';
+      state.(2) <- bsrc
+    end
+  in
+  loop state.(0) state.(1) state.(2)
+
+let bit_width_norm x =
+  let rec go x n = if Int64.equal x 0L then n else go (Int64.shift_right_logical x 1) (n + 1) in
+  go x 0
+
+let normalize_i64 ~(src : Engine_buffer.int64s) ~(valid : Engine_buffer.uint8s option) ~len
+    ~(dst : Engine_buffer.int64s) =
+  let ok i = match valid with None -> true | Some v -> A.unsafe_get v i <> 0 in
+  let mn = ref max_int and mx = ref min_int and any = ref false in
+  for i = 0 to len - 1 do
+    if ok i then begin
+      let v = Int64.to_int (A.unsafe_get src i) in
+      any := true;
+      if v < !mn then mn := v;
+      if v > !mx then mx := v
+    end
+  done;
+  let nulls = if Option.is_none valid then 0L else 1L in
+  if not !any then begin
+    for i = 0 to len - 1 do
+      A.unsafe_set dst i 0L
+    done;
+    0
+  end
+  else begin
+    let base = Int64.of_int !mn in
+    for i = 0 to len - 1 do
+      A.unsafe_set dst i
+        (if ok i then Int64.add (Int64.sub (Int64.of_int (Int64.to_int (A.unsafe_get src i))) base) nulls
+         else 0L)
+    done;
+    bit_width_norm (Int64.add (Int64.sub (Int64.of_int !mx) base) nulls)
+  end
+
+let normalize_i32 ~(src : Engine_buffer.int32s) ~(valid : Engine_buffer.uint8s option) ~len
+    ~(dst : Engine_buffer.int64s) =
+  let ok i = match valid with None -> true | Some v -> A.unsafe_get v i <> 0 in
+  let mn = ref max_int and mx = ref min_int and any = ref false in
+  for i = 0 to len - 1 do
+    if ok i then begin
+      let v = Int32.to_int (A.unsafe_get src i) in
+      any := true;
+      if v < !mn then mn := v;
+      if v > !mx then mx := v
+    end
+  done;
+  let nulls = if Option.is_none valid then 0L else 1L in
+  if not !any then begin
+    for i = 0 to len - 1 do
+      A.unsafe_set dst i 0L
+    done;
+    0
+  end
+  else begin
+    let base = Int64.of_int !mn in
+    for i = 0 to len - 1 do
+      A.unsafe_set dst i
+        (if ok i then Int64.add (Int64.sub (Int64.of_int32 (A.unsafe_get src i)) base) nulls
+         else 0L)
+    done;
+    bit_width_norm (Int64.add (Int64.sub (Int64.of_int !mx) base) nulls)
+  end
+
+let run_starts_i64 ~(src : Engine_buffer.int64s) ~len ~out =
+  if len <= 0 then 0
+  else begin
+    Array.unsafe_set out 0 0;
+    let count = ref 1 in
+    for i = 1 to len - 1 do
+      if not (Int64.equal (A.unsafe_get src (i - 1)) (A.unsafe_get src i)) then begin
+        Array.unsafe_set out !count i;
+        incr count
+      end
+    done;
+    !count
+  end
+
+let run_starts_i32 ~(src : Engine_buffer.int32s) ~len ~out =
+  if len <= 0 then 0
+  else begin
+    Array.unsafe_set out 0 0;
+    let count = ref 1 in
+    for i = 1 to len - 1 do
+      if not (Int32.equal (A.unsafe_get src (i - 1)) (A.unsafe_get src i)) then begin
+        Array.unsafe_set out !count i;
+        incr count
+      end
+    done;
+    !count
+  end
+
+let shift_offsets_i64 ~(src : Engine_buffer.int64s) ~pos ~(dst : Engine_buffer.int64s) ~dpos ~len
+    ~shift =
+  for k = 0 to len - 1 do
+    A.unsafe_set dst (dpos + k) (Int64.add (A.unsafe_get src (pos + k)) shift)
+  done
+
+let widen_i32_to_i64 ~(src : Engine_buffer.int32s) ~pos ~(dst : Engine_buffer.int64s) ~dpos ~len =
+  for k = 0 to len - 1 do
+    A.unsafe_set dst (dpos + k) (Int64.of_int32 (A.unsafe_get src (pos + k)))
+  done

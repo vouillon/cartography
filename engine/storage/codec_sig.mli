@@ -52,5 +52,8 @@ module type S = sig
   val count_zero_bytes : uint8s -> pos:int -> len:int -> int
 
   val checksum : int64s -> pos:int -> len:int -> int
-  (** A hash of the words, to detect corruption. *)
+  (** A hash of the words, to detect corruption (Column_file v1, FNV-1a). *)
+
+  val checksum_v2 : int64s -> pos:int -> len:int -> int
+  (** Fast 8-lane striped checksum (Column_file v2). *)
 end
