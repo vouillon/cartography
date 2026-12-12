@@ -55,19 +55,33 @@ let unit_m = 2. *. Float.pi *. Mercator.radius /. 360e7
 module Grow_int = struct
   type t = { mutable a : int array; mutable n : int }
 
-  let create () = { a = Array.make 64 0; n = 0 }
+  let create_cap cap = { a = Array.make (max 1 cap) 0; n = 0 }
+  let create () = create_cap 64
 
-  let add t x =
-    if t.n = Array.length t.a then begin
-      let b = Array.make (2 * t.n) 0 in
+  let ensure t needed =
+    let len = Array.length t.a in
+    if needed > len then begin
+      let cap = ref (max 1 (2 * len)) in
+      while !cap < needed do
+        cap := 2 * !cap
+      done;
+      let b = Array.make !cap 0 in
       Array.blit t.a 0 b 0 t.n;
       t.a <- b
+    end
+
+  let add t x =
+    let n = t.n in
+    if n = Array.length t.a then begin
+      let b = Array.make (2 * n) 0 in
+      Array.blit t.a 0 b 0 n;
+      t.a <- b
     end;
-    t.a.(t.n) <- x;
-    t.n <- t.n + 1
+    Array.unsafe_set t.a n x;
+    t.n <- n + 1
 
   let length t = t.n
-  let last t = t.a.(t.n - 1)
+  let last t = Array.unsafe_get t.a (t.n - 1)
   (* The array itself when full (nothing writes to it afterwards: [add] then grows into
      a new one). *)
   let to_array t = if t.n = Array.length t.a then t.a else Array.sub t.a 0 t.n
@@ -357,7 +371,21 @@ let ring_area xs ys a n =
   let s = ref 0. in
   for i = 0 to n - 1 do
     let j = if i = n - 1 then 0 else i + 1 in
-    s := !s +. ((float xs.(a + i) *. float ys.(a + j)) -. (float xs.(a + j) *. float ys.(a + i)))
+    let xi = Array.unsafe_get xs (a + i) and yi = Array.unsafe_get ys (a + i) in
+    let xj = Array.unsafe_get xs (a + j) and yj = Array.unsafe_get ys (a + j) in
+    s := !s +. ((float xi *. float yj) -. (float xj *. float yi))
+  done;
+  !s /. 2.
+
+let ring_area_indexed xs ys idx =
+  let n = Array.length idx in
+  let s = ref 0. in
+  for i = 0 to n - 1 do
+    let j = if i = n - 1 then 0 else i + 1 in
+    let ii = Array.unsafe_get idx i and jj = Array.unsafe_get idx j in
+    let xi = Array.unsafe_get xs ii and yi = Array.unsafe_get ys ii in
+    let xj = Array.unsafe_get xs jj and yj = Array.unsafe_get ys jj in
+    s := !s +. ((float xi *. float yj) -. (float xj *. float yi))
   done;
   !s /. 2.
 
@@ -365,31 +393,54 @@ let ring_area xs ys a n =
 let simplify_part ~tolerance ~snap ~ring px py =
   let c = Geom.Coords.of_arrays px py in
   let kept = if ring then Simplify.ring ~small:Drop ~tolerance c else Simplify.line ~tolerance c in
-  let xs = Array.map (fun i -> px.(i)) kept and ys = Array.map (fun i -> py.(i)) kept in
-  let xs, ys =
-    if not snap then (xs, ys)
+  let nk = Array.length kept in
+  if not snap then begin
+    if ring then
+      if nk < 3 || ring_area_indexed px py kept = 0. then None
+      else begin
+        let xs = Array.make nk 0 and ys = Array.make nk 0 in
+        for i = 0 to nk - 1 do
+          let idx = Array.unsafe_get kept i in
+          Array.unsafe_set xs i (Array.unsafe_get px idx);
+          Array.unsafe_set ys i (Array.unsafe_get py idx)
+        done;
+        Some (xs, ys)
+      end
+    else if nk < 2 then None
     else begin
-      let g = max 1 (int_of_float tolerance) in
-      let sx = Array.map (snap_to g) xs and sy = Array.map (snap_to g) ys in
-      let ox = Grow_int.create () and oy = Grow_int.create () in
-      Array.iteri
-        (fun i x ->
-          let n = Grow_int.length ox in
-          if n = 0 || Grow_int.last ox <> x || Grow_int.last oy <> sy.(i) then begin
-            Grow_int.add ox x;
-            Grow_int.add oy sy.(i)
-          end)
-        sx;
-      let xs = Grow_int.to_array ox and ys = Grow_int.to_array oy in
-      let n = Array.length xs in
-      if ring && n > 1 && xs.(0) = xs.(n - 1) && ys.(0) = ys.(n - 1) then (Array.sub xs 0 (n - 1), Array.sub ys 0 (n - 1))
-      else (xs, ys)
+      let xs = Array.make nk 0 and ys = Array.make nk 0 in
+      for i = 0 to nk - 1 do
+        let idx = Array.unsafe_get kept i in
+        Array.unsafe_set xs i (Array.unsafe_get px idx);
+        Array.unsafe_set ys i (Array.unsafe_get py idx)
+      done;
+      Some (xs, ys)
     end
-  in
-  let n = Array.length xs in
-  if ring then if n < 3 || ring_area xs ys 0 n = 0. then None else Some (xs, ys)
-  else if n < 2 then None
-  else Some (xs, ys)
+  end
+  else begin
+    let g = max 1 (int_of_float tolerance) in
+    let ox = Grow_int.create_cap nk and oy = Grow_int.create_cap nk in
+    for i = 0 to nk - 1 do
+      let idx = Array.unsafe_get kept i in
+      let x = snap_to g (Array.unsafe_get px idx) and y = snap_to g (Array.unsafe_get py idx) in
+      let n = Grow_int.length ox in
+      if n = 0 || Grow_int.last ox <> x || Grow_int.last oy <> y then begin
+        Grow_int.add ox x;
+        Grow_int.add oy y
+      end
+    done;
+    let xs = Grow_int.to_array ox and ys = Grow_int.to_array oy in
+    let n = Array.length xs in
+    let xs, ys =
+      if ring && n > 1 && xs.(0) = xs.(n - 1) && ys.(0) = ys.(n - 1) then
+        (Array.sub xs 0 (n - 1), Array.sub ys 0 (n - 1))
+      else (xs, ys)
+    in
+    let n = Array.length xs in
+    if ring then if n < 3 || ring_area xs ys 0 n = 0. then None else Some (xs, ys)
+    else if n < 2 then None
+    else Some (xs, ys)
+  end
 
 (* ---- Fill polygons kept valid ({!Topology}) ---- *)
 
@@ -482,9 +533,21 @@ let clock_ns () = int_of_float (Unix.gettimeofday () *. 1e9)
 (* The polygons of a fill with their rings sharing edges merged ({!Topology.merge_shared_edges});
    [None] when none changes. *)
 let merge_shared ?topo ~cls ((closed, xs, ys, parts, polygons) : shape) : shape option =
-  let t0 = clock_ns () in
   let np = Array.length polygons - 1 in
-  let result = Array.make (max 0 np) None and changed = ref false in
+  let has_multi =
+    if np <= 0 || Array.length parts <= Array.length polygons then false
+    else
+      let rec go p =
+        if p >= np then false
+        else if Array.unsafe_get polygons (p + 1) - Array.unsafe_get polygons p >= 2 then true
+        else go (p + 1)
+      in
+      go 0
+  in
+  if not has_multi then None
+  else begin
+  let t0 = clock_ns () in
+  let result = Array.make np None and changed = ref false in
   for p = 0 to np - 1 do
     let r0 = polygons.(p) and r1 = polygons.(p + 1) in
     if r1 - r0 >= 2 then begin
@@ -539,6 +602,7 @@ let merge_shared ?topo ~cls ((closed, xs, ys, parts, polygons) : shape) : shape 
   in
   Option.iter (fun t -> t.merge_ns <- t.merge_ns + (clock_ns () - t0)) topo;
   r
+  end
 
 (* The rings of polygon [r0, r1) of a fill simplified (Douglas–Peucker, each ring on its
    own, holes too small dropped), in longitude and latitude, with the repair to apply
@@ -553,37 +617,60 @@ let grid_rounds = 32
 
 let simplify_polygon ?on_grid (t : topo_stats) ~cls ~tolerance xs py parts r0 r1 =
   let nr = r1 - r0 in
+  let n_all = Array.length xs in
   let kept =
     Array.init nr (fun k ->
-        let a = parts.(r0 + k) and e = parts.(r0 + k + 1) in
-        if e - a < 3 then [||]
+        let a = Array.unsafe_get parts (r0 + k) and e = Array.unsafe_get parts (r0 + k + 1) in
+        let m = e - a in
+        if m < 3 then [||]
         else
-          let rx = Array.sub xs a (e - a) and ry = Array.sub py a (e - a) in
+          let rx, ry =
+            if a = 0 && m = n_all then (xs, py) else (Array.sub xs a m, Array.sub py a m)
+          in
           let idx = Simplify.ring ~small:Drop ~tolerance (Geom.Coords.of_arrays rx ry) in
           (* As simplify_part: a ring left with no area dropped. *)
           let n = Array.length idx in
-          if n < 3 || ring_area (Array.map (fun i -> rx.(i)) idx) (Array.map (fun i -> ry.(i)) idx) 0 n = 0. then [||]
-          else idx)
+          if n < 3 || ring_area_indexed rx ry idx = 0. then [||] else idx)
   in
-  if kept.(0) = [||] then None
+  if Array.length (Array.unsafe_get kept 0) = 0 then None
   else begin
     t.simplified.(cls) <- t.simplified.(cls) + 1;
-    let live = List.filter (fun k -> kept.(k) <> [||]) (List.init nr Fun.id) in
-    let emit kept_of =
-      Array.of_list
-        (List.map
-           (fun k ->
-             let a = parts.(r0 + k) in
-             let idx = kept_of k in
-             (Array.map (fun i -> xs.(a + i)) idx, Array.map (fun i -> unproj_y py.(a + i)) idx))
-           live)
+    let emit_ring a idx =
+      let n = Array.length idx in
+      let rx = Array.make n 0 and ry = Array.make n 0 in
+      for i = 0 to n - 1 do
+        let v = a + Array.unsafe_get idx i in
+        Array.unsafe_set rx i (Array.unsafe_get xs v);
+        Array.unsafe_set ry i (unproj_y (Array.unsafe_get py v))
+      done;
+      (rx, ry)
     in
-    let plain = emit (fun k -> kept.(k)) in
+    let live_arr, plain =
+      if nr = 1 then ([| 0 |], [| emit_ring (Array.unsafe_get parts r0) (Array.unsafe_get kept 0) |])
+      else begin
+        let nlive = ref 0 in
+        for k = 0 to nr - 1 do
+          if Array.length (Array.unsafe_get kept k) > 0 then incr nlive
+        done;
+        let la = Array.make !nlive 0 in
+        let pl = Array.make !nlive ([||], [||]) in
+        let j = ref 0 in
+        for k = 0 to nr - 1 do
+          let idx = Array.unsafe_get kept k in
+          if Array.length idx > 0 then begin
+            Array.unsafe_set la !j k;
+            Array.unsafe_set pl !j (emit_ring (Array.unsafe_get parts (r0 + k)) idx);
+            incr j
+          end
+        done;
+        (la, pl)
+      end
+    in
     (* The live rings whole, one after the other: their first vertices [starts], longitudes
        [px], projected latitudes [qy] and latitudes emitted [oy]. *)
     let whole =
       lazy
-        (let live = Array.of_list live in
+        (let live = live_arr in
          let starts = Array.make (Array.length live + 1) 0 in
          Array.iteri (fun j k -> starts.(j + 1) <- starts.(j) + (parts.(r0 + k + 1) - parts.(r0 + k))) live;
          let n = starts.(Array.length live) in
@@ -714,67 +801,128 @@ let simplify_polygon ?on_grid (t : topo_stats) ~cls ~tolerance xs py parts r0 r1
   end
 
 let simplify_fixes ?on_grid ?topo ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : (shape * (int * (unit -> Topology.ring array option)) list) option =
-  let py = Array.map proj_y ys in
-  let fixes = ref [] in
-  let ox = Grow_int.create () and oy = Grow_int.create () and oparts = Grow_int.create () in
-  let opolys = Grow_int.create () in
-  Grow_int.add oparts 0;
-  Grow_int.add opolys 0;
+  let n_all = Array.length ys in
+  let py = Array.make n_all 0 in
+  for i = 0 to n_all - 1 do
+    Array.unsafe_set py i (proj_y (Array.unsafe_get ys i))
+  done;
   let part a e ~ring =
-    simplify_part ~tolerance ~snap ~ring (Array.sub xs a (e - a)) (Array.sub py a (e - a))
+    let m = e - a in
+    let rx, ry = if a = 0 && m = n_all then (xs, py) else (Array.sub xs a m, Array.sub py a m) in
+    simplify_part ~tolerance ~snap ~ring rx ry
   in
-  let append (px, qy) =
-    Array.iteri
-      (fun i x ->
-        Grow_int.add ox x;
-        Grow_int.add oy (unproj_y qy.(i)))
-      px;
-    Grow_int.add oparts (Grow_int.length ox)
-  in
-  (* A ring already in longitude and latitude. *)
-  let append_lat (px, lat) =
-    Array.iteri
-      (fun i x ->
-        Grow_int.add ox x;
-        Grow_int.add oy lat.(i))
-      px;
-    Grow_int.add oparts (Grow_int.length ox)
-  in
-  if closed then
-    for p = 0 to Array.length polygons - 2 do
-      let r0 = polygons.(p) and r1 = polygons.(p + 1) in
-      if r1 > r0 then
-        match topo with
-        | Some (t, cls) when not snap -> (
-            match simplify_polygon ?on_grid t ~cls ~tolerance xs py parts r0 r1 with
-            | None -> ()
-            | Some (rings, fix) ->
-                fixes := (Grow_int.length opolys - 1, fix) :: !fixes;
-                Array.iter append_lat rings;
-                Grow_int.add opolys (Grow_int.length oparts - 1))
-        | _ -> (
-            match part parts.(r0) parts.(r0 + 1) ~ring:true with
-            | None -> ()
-            | Some outer ->
-                append outer;
-                for k = r0 + 1 to r1 - 1 do
-                  Option.iter append (part parts.(k) parts.(k + 1) ~ring:true)
-                done;
-                Grow_int.add opolys (Grow_int.length oparts - 1))
-    done
-  else
-    for k = 0 to Array.length parts - 2 do
-      if parts.(k + 1) - parts.(k) >= 2 then Option.iter append (part parts.(k) parts.(k + 1) ~ring:false)
-    done;
-  if Grow_int.length oparts = 1 then None
-  else
-    Some
-      ( ( closed,
-          Grow_int.to_array ox,
-          Grow_int.to_array oy,
-          Grow_int.to_array oparts,
-          if closed then Grow_int.to_array opolys else [| 0 |] ),
-        List.rev !fixes )
+  let n_parts = Array.length parts - 1 in
+  let n_polys = Array.length polygons - 1 in
+  (* Fast paths for single-ring polygons and single-part lines (avoid all Grow_int churn). *)
+  if closed && n_polys = 1 && n_parts = 1 then begin
+    let r0 = Array.unsafe_get polygons 0 and r1 = Array.unsafe_get polygons 1 in
+    if r1 <= r0 then None
+    else
+      match topo with
+      | Some (t, cls) when not snap -> (
+          match simplify_polygon ?on_grid t ~cls ~tolerance xs py parts r0 r1 with
+          | None -> None
+          | Some (rings, fix) ->
+              let rx, ry = Array.unsafe_get rings 0 in
+              Some ((true, rx, ry, [| 0; Array.length rx |], [| 0; 1 |]), [ (0, fix) ]))
+      | _ -> (
+          match part (Array.unsafe_get parts r0) (Array.unsafe_get parts (r0 + 1)) ~ring:true with
+          | None -> None
+          | Some (px, qy) ->
+              let m = Array.length px in
+              let oy = Array.make m 0 in
+              for i = 0 to m - 1 do
+                Array.unsafe_set oy i (unproj_y (Array.unsafe_get qy i))
+              done;
+              Some ((true, px, oy, [| 0; m |], [| 0; 1 |]), []))
+  end
+  else if (not closed) && n_parts = 1 then begin
+    let a = Array.unsafe_get parts 0 and e = Array.unsafe_get parts 1 in
+    if e - a < 2 then None
+    else
+      match part a e ~ring:false with
+      | None -> None
+      | Some (px, qy) ->
+          let m = Array.length px in
+          let oy = Array.make m 0 in
+          for i = 0 to m - 1 do
+            Array.unsafe_set oy i (unproj_y (Array.unsafe_get qy i))
+          done;
+          Some ((false, px, oy, [| 0; m |], [| 0 |]), [])
+  end
+  else begin
+    let fixes = ref [] in
+    let ox = Grow_int.create_cap (min n_all 64) and oy = Grow_int.create_cap (min n_all 64) in
+    let oparts = Grow_int.create_cap (max 2 (n_parts + 1)) in
+    let opolys = Grow_int.create_cap (if closed then max 2 (n_polys + 1) else 1) in
+    Grow_int.add oparts 0;
+    Grow_int.add opolys 0;
+    let append (px, qy) =
+      let m = Array.length px in
+      let base = Grow_int.length ox in
+      Grow_int.ensure ox (base + m);
+      Grow_int.ensure oy (base + m);
+      let oxa = ox.Grow_int.a and oya = oy.Grow_int.a in
+      for i = 0 to m - 1 do
+        Array.unsafe_set oxa (base + i) (Array.unsafe_get px i);
+        Array.unsafe_set oya (base + i) (unproj_y (Array.unsafe_get qy i))
+      done;
+      ox.Grow_int.n <- base + m;
+      oy.Grow_int.n <- base + m;
+      Grow_int.add oparts (base + m)
+    in
+    (* A ring already in longitude and latitude. *)
+    let append_lat (px, lat) =
+      let m = Array.length px in
+      let base = Grow_int.length ox in
+      Grow_int.ensure ox (base + m);
+      Grow_int.ensure oy (base + m);
+      Array.blit px 0 ox.Grow_int.a base m;
+      Array.blit lat 0 oy.Grow_int.a base m;
+      ox.Grow_int.n <- base + m;
+      oy.Grow_int.n <- base + m;
+      Grow_int.add oparts (base + m)
+    in
+    if closed then
+      for p = 0 to n_polys - 1 do
+        let r0 = Array.unsafe_get polygons p and r1 = Array.unsafe_get polygons (p + 1) in
+        if r1 > r0 then
+          match topo with
+          | Some (t, cls) when not snap -> (
+              match simplify_polygon ?on_grid t ~cls ~tolerance xs py parts r0 r1 with
+              | None -> ()
+              | Some (rings, fix) ->
+                  fixes := (Grow_int.length opolys - 1, fix) :: !fixes;
+                  for j = 0 to Array.length rings - 1 do
+                    append_lat (Array.unsafe_get rings j)
+                  done;
+                  Grow_int.add opolys (Grow_int.length oparts - 1))
+          | _ -> (
+              match part (Array.unsafe_get parts r0) (Array.unsafe_get parts (r0 + 1)) ~ring:true with
+              | None -> ()
+              | Some outer ->
+                  append outer;
+                  for k = r0 + 1 to r1 - 1 do
+                    Option.iter append
+                      (part (Array.unsafe_get parts k) (Array.unsafe_get parts (k + 1)) ~ring:true)
+                  done;
+                  Grow_int.add opolys (Grow_int.length oparts - 1))
+      done
+    else
+      for k = 0 to n_parts - 1 do
+        let a = Array.unsafe_get parts k and e = Array.unsafe_get parts (k + 1) in
+        if e - a >= 2 then Option.iter append (part a e ~ring:false)
+      done;
+    if Grow_int.length oparts = 1 then None
+    else
+      Some
+        ( ( closed,
+            Grow_int.to_array ox,
+            Grow_int.to_array oy,
+            Grow_int.to_array oparts,
+            if closed then Grow_int.to_array opolys else [| 0 |] ),
+          List.rev !fixes )
+  end
 
 (* The repairs of [simplify_fixes] applied: the polygons they change replaced. *)
 let apply_fixes ((closed, xs, ys, parts, polygons) as shape : shape) fixes : shape =
@@ -816,12 +964,18 @@ let apply_fixes ((closed, xs, ys, parts, polygons) as shape : shape) fixes : sha
 
 (* Area of a multipolygon in projected units squared: outer rings minus holes. *)
 let area ((_, xs, ys, parts, polygons) : shape) =
-  let py = Array.map proj_y ys in
+  let n = Array.length ys in
+  let py = Array.make n 0 in
+  for i = 0 to n - 1 do
+    Array.unsafe_set py i (proj_y (Array.unsafe_get ys i))
+  done;
   let total = ref 0. in
   for p = 0 to Array.length polygons - 2 do
-    for k = polygons.(p) to polygons.(p + 1) - 1 do
-      let a = Float.abs (ring_area xs py parts.(k) (parts.(k + 1) - parts.(k))) in
-      total := !total +. if k = polygons.(p) then a else -.a
+    let r0 = Array.unsafe_get polygons p and r1 = Array.unsafe_get polygons (p + 1) in
+    for k = r0 to r1 - 1 do
+      let pk = Array.unsafe_get parts k and pk1 = Array.unsafe_get parts (k + 1) in
+      let a = Float.abs (ring_area xs py pk (pk1 - pk)) in
+      total := !total +. if k = r0 then a else -.a
     done
   done;
   !total
