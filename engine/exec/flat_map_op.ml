@@ -1,5 +1,23 @@
 module Builder = Column.Builder
 
+type slot_writer =
+  | W_int of int * int Builder.t * int array * (unit -> unit)
+  | W_bool of int * bool Builder.t * int array * (unit -> unit)
+  | W_float of int * float Builder.t * float array * (unit -> unit)
+  | W_string of int * string Builder.t * string array * (unit -> unit)
+  | W_int_list of int * int list Builder.t * int array array * (unit -> unit)
+  | W_other of (unit -> unit)
+
+let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
+  let fallback = Expr.make_slot_writer ~clear_tag:true r k bld in
+  match Builder.ty bld with
+  | Type.Int -> W_int (k, bld, r.int_vals, fallback)
+  | Type.Bool -> W_bool (k, bld, r.int_vals, fallback)
+  | Type.Float -> W_float (k, bld, r.float_vals, fallback)
+  | Type.String -> W_string (k, bld, r.str_vals, fallback)
+  | Type.List Type.Int -> W_int_list (k, bld, r.arr_vals, fallback)
+  | _ -> W_other fallback
+
 let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~origin
     (f : Logical.row_fn) (sink : Sink.t) =
   let kept = Array.of_list kept and passthrough = Array.of_list passthrough in
@@ -8,6 +26,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
     { Expr.r_name = name; origin; outputs = Array.to_list outputs; r_inputs = []; r_f = (fun _ _ -> ()) }
   in
   let r = Expr.record_out udf in
+  let tags = r.tags in
   let sources = Array.make batch_size 0 in
   let ordinals = if ordinal then Array.make batch_size 0 else [||] in
   let est_cap = ref 64 in
@@ -33,7 +52,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
         let ws =
           Array.mapi
             (fun j (Builder.Any bld) ->
-              Expr.make_slot_writer ~clear_tag:true r (Array.unsafe_get kept j) bld)
+              make_fast_writer r (Array.unsafe_get kept j) bld)
             bs
         in
         builders := bs;
@@ -90,7 +109,38 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
         set r;
         let ws = !writers in
         for j = 0 to nkept - 1 do
-          (Array.unsafe_get ws j) ()
+          match Array.unsafe_get ws j with
+          | W_int (k, bld, vals, fallback) ->
+              if Array.unsafe_get tags k = 1 then begin
+                Array.unsafe_set tags k 0;
+                Builder.add_int bld (Array.unsafe_get vals k)
+              end
+              else fallback ()
+          | W_bool (k, bld, vals, fallback) ->
+              if Array.unsafe_get tags k = 3 then begin
+                Array.unsafe_set tags k 0;
+                Builder.add_bool bld (Array.unsafe_get vals k <> 0)
+              end
+              else fallback ()
+          | W_int_list (k, bld, arrs, fallback) ->
+              if Array.unsafe_get tags k = 5 then begin
+                Array.unsafe_set tags k 0;
+                Builder.add_int_array bld (Array.unsafe_get arrs k)
+              end
+              else fallback ()
+          | W_float (k, bld, vals, fallback) ->
+              if Array.unsafe_get tags k = 2 then begin
+                Array.unsafe_set tags k 0;
+                Builder.add_float bld (Array.unsafe_get vals k)
+              end
+              else fallback ()
+          | W_string (k, bld, vals, fallback) ->
+              if Array.unsafe_get tags k = 4 then begin
+                Array.unsafe_set tags k 0;
+                Builder.add_string bld (Array.unsafe_get vals k)
+              end
+              else fallback ()
+          | W_other fallback -> fallback ()
         done;
         let c = !count and i = !cur_row in
         if c = 0 then first_src := i

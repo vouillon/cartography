@@ -2181,7 +2181,7 @@ let finalize_stats (c : stats_collector) : stats =
 
 module Piece = struct
   let def = Table.define "tier_piece"
-  let cut = Table.bool def "cut"  (* Shattered: pieces numbered from 1. *)
+  let piece = Table.int def "piece"  (* 0: whole; shattered pieces numbered from 1. *)
   let closed = Table.bool def "closed"
   let lons = Table.list def Type.int "lons"
   let lats = Table.list def Type.int "lats"
@@ -2191,10 +2191,10 @@ module Piece = struct
   let min_lat = Table.int def "min_lat"
   let max_lon = Table.int def "max_lon"
   let max_lat = Table.int def "max_lat"
+  let hilbert = Table.int def "hilbert"
   let fallback = Table.list def Type.int "fallback_triangles"
 end
 
-let k_col = col ~ty:Type.int "k"
 let bucket_col = col ~ty:Type.int "bucket"
 let osm_type_col = col ~ty:Type.string "osm_type"
 let osm_id_col = col ~ty:Type.int "osm_id"
@@ -2204,6 +2204,8 @@ let min_lon_col = col ~ty:Type.int "min_lon"
 let min_lat_col = col ~ty:Type.int "min_lat"
 let max_lon_col = col ~ty:Type.int "max_lon"
 let max_lat_col = col ~ty:Type.int "max_lat"
+
+let empty_ints : int array = [||]
 
 (* The key of a row, by which the tier table is sorted and the chunk builder cuts its
    runs: {!Spatial.Hilbert.of_mercator} of the centre of its box in Web Mercator, so that
@@ -2216,9 +2218,6 @@ let box_key x0 y0 x1 y1 =
     ((Mercator.x_of_lon (deg x0) +. Mercator.x_of_lon (deg x1)) /. 2.)
     ((Mercator.y_of_lat (deg y0) +. Mercator.y_of_lat (deg y1)) /. 2.)
 
-let row_key x0 y0 x1 y1 =
-  E.func "row_key" Type.int [ (Type.int, x0); (Type.int, y0); (Type.int, x1); (Type.int, y1) ] box_key
-
 let transformed ?grid stats tier q =
   let no_simplify = tier.tolerance_px <=. 0. && tier.min_area_px <=. 0. && tier.drop_px <=. 0. in
   let cell = int_of_float (Float.round (grid_m tier /. unit_m)) in
@@ -2226,13 +2225,20 @@ let transformed ?grid stats tier q =
   let min_area_m2 = tier.min_area_px *. px *. px in
   let drop_m = tier.drop_px *. px in
   let can_pre_drop = not tier.snap in
+  let grid_params =
+    match grid with
+    | None -> None
+    | Some g ->
+        let cx, cy = grid_cell_origin g in
+        Some (g, grid_cell g tier, cx, cy)
+  in
   q
   |> Q.select
        [
          cls_col; bucket_col; osm_type_col; osm_id_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts";
          in_col "polygons"; min_lon_col; min_lat_col; max_lon_col; max_lat_col;
        ]
-  |> Q.flat_map_batch ~ordinal:"k" "transform" Piece.def
+  |> Q.flat_map_batch "transform" Piece.def
        [
          cls_col; closed_col; in_col "lons"; in_col "lats"; in_col "parts"; in_col "polygons";
          min_lon_col; min_lat_col; max_lon_col; max_lat_col;
@@ -2243,8 +2249,11 @@ let transformed ?grid stats tier q =
          let lons_c = Batch.column b (in_col "lons") in
          let lons_v = Slice.Int_list.of_slice lons_c in
          let lats_c = Batch.column b (in_col "lats") in
+         let lats_v = Slice.Int_list.of_slice lats_c in
          let parts_c = Batch.column b (in_col "parts") in
+         let parts_v = Slice.Int_list.of_slice parts_c in
          let polygons_c = Batch.column b (in_col "polygons") in
+         let polygons_v = Slice.Int_list.of_slice polygons_c in
          let min_lon_v = Slice.Int.of_slice (Batch.column b min_lon_col) in
          let min_lat_v = Slice.Int.of_slice (Batch.column b min_lat_col) in
          let max_lon_v = Slice.Int.of_slice (Batch.column b max_lon_col) in
@@ -2275,59 +2284,207 @@ let transformed ?grid stats tier q =
          fun row out ->
            let cls = Slice.Int.get cls_v row in
            let closed = Slice.Bool.get closed_v row in
-           let nv_in = Slice.Int_list.row_end lons_v row - Slice.Int_list.row_start lons_v row in
+           let l0 = Slice.Int_list.row_start lons_v row and l1 = Slice.Int_list.row_end lons_v row in
+           let nv_in = l1 - l0 in
            let has_box = nv_in > 0 && not (Slice.Int.is_null min_lon_v row) in
-           match grid with
-           | Some g ->
-               (* Snapped to the grid (format v3): every row goes through [transform]. The
-                  box stays in 1e-7 degree: the source's for a feature of the last tier
-                  left whole (as the passthrough below), else the box of the grid points
-                  brought back to longitude and latitude. *)
+           match grid_params with
+           | Some (g, gcell, cx, cy) ->
+               (* Snapped to the grid (format v3): zero-copy single-part fast path for
+                  unsimplified features that stay inside one grid cell (~97% of tier 3),
+                  reading lons/lats directly from the batch slice without intermediate
+                  OCaml array allocations. *)
                st.l_input <- st.l_input + 1;
                st.l_vertices_in <- st.l_vertices_in + nv_in;
-               if pre_drop row ~cls ~closed ~has_box then st.l_dropped <- st.l_dropped + 1
-               else begin
-                 let shape =
-                   ( closed,
-                     Slice.get_int_array lons_c row,
-                     Slice.get_int_array lats_c row,
-                     Slice.get_int_array parts_c row,
-                     Slice.get_int_array polygons_c row )
-                 in
-                 let pieces, cut = transform_full ~grid:(g, st.l_snap) ~topo:st.l_topo tier ~cls shape in
-                 if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
-                 else begin
-                   if cut then st.l_shattered <- st.l_shattered + 1;
-                   let source = no_simplify && has_box && not cut in
-                   List.iter
-                     (fun (((closed, xs', ys, parts, polygons) : shape), fallback) ->
-                       let nv = Array.length xs' in
-                       st.l_rows <- st.l_rows + 1;
-                       st.l_vertices_out <- st.l_vertices_out + nv;
-                       st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
-                       let x0, y0, x1, y1 =
-                         if source then
-                           ( Slice.Int.get min_lon_v row,
-                             Slice.Int.get min_lat_v row,
-                             Slice.Int.get max_lon_v row,
-                             Slice.Int.get max_lat_v row )
-                         else
-                           let x0, y0, x1, y1 = bounds xs' ys in
-                           (lon_of_grid g x0, lat_of_grid g y0, lon_of_grid g x1, lat_of_grid g y1)
+               let handled =
+                 if no_simplify && has_box then
+                   let p0 = Slice.Int_list.row_start parts_v row and p1 = Slice.Int_list.row_end parts_v row in
+                   let g0 = Slice.Int_list.row_start polygons_v row and g1 = Slice.Int_list.row_end polygons_v row in
+                   if
+                     p1 - p0 = 2
+                     && Slice.Int_list.elem parts_v p0 = 0
+                     && Slice.Int_list.elem parts_v (p0 + 1) = nv_in
+                     && ((not closed)
+                        || (g1 - g0 = 2
+                           && Slice.Int_list.elem polygons_v g0 = 0
+                           && Slice.Int_list.elem polygons_v (g0 + 1) = 1))
+                   then begin
+                     let frame = g.frame and quantum = g.quantum in
+                     let t0 = Slice.Int_list.row_start lats_v row in
+                     let gx = Array.make nv_in 0 and gy = Array.make nv_in 0 in
+                     let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int in
+                     for i = 0 to nv_in - 1 do
+                       let x =
+                         Float.to_int
+                           (Float.round (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum))
+                       and y =
+                         Float.to_int
+                           (Float.round (Map_pack.y_of_lat frame (Slice.Int_list.elem lats_v (t0 + i)) /. quantum))
                        in
-                       Rows.add out (fun o ->
-                           Record.set o Piece.cut cut;
-                           Record.set o Piece.closed closed;
-                           Record.set_int_array o Piece.lons xs';
-                           Record.set_int_array o Piece.lats ys;
-                           Record.set_int_array o Piece.parts parts;
-                           Record.set_int_array o Piece.polygons polygons;
-                           Record.set o Piece.min_lon x0;
-                           Record.set o Piece.min_lat y0;
-                           Record.set o Piece.max_lon x1;
-                           Record.set o Piece.max_lat y1;
-                           Record.set_int_array o Piece.fallback fallback))
-                     pieces
+                       Array.unsafe_set gx i x;
+                       Array.unsafe_set gy i y;
+                       if x < !gx0 then gx0 := x;
+                       if x > !gx1 then gx1 := x;
+                       if y < !gy0 then gy0 := y;
+                       if y > !gy1 then gy1 := y
+                     done;
+                     let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
+                     let s = st.l_snap in
+                     if not closed then begin
+                       let clean_opt = clean_line_opt gx gy in
+                       let n, kx, ky, bx0, by0, bx1, by1 =
+                         match clean_opt with
+                         | None -> (nv_in, gx, gy, !gx0, !gy0, !gx1, !gy1)
+                         | Some kept ->
+                             let n = Array.length kept in
+                             let kx = Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i))
+                             and ky = Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) in
+                             let bx0, by0, bx1, by1 = if n > 0 then bounds kx ky else (0, 0, 0, 0) in
+                             (n, kx, ky, bx0, by0, bx1, by1)
+                       in
+                       if
+                         n >= 2
+                         && ((fill && stroke)
+                            || (floor_div (bx0 - cx) gcell = floor_div (bx1 - cx) gcell
+                               && floor_div (by0 - cy) gcell = floor_div (by1 - cy) gcell))
+                       then begin
+                         s.line_parts.(cls) <- s.line_parts.(cls) + 1;
+                         s.vertices_removed.(cls) <- s.vertices_removed.(cls) + (nv_in - n);
+                         st.l_rows <- st.l_rows + 1;
+                         st.l_vertices_out <- st.l_vertices_out + n;
+                         st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + n;
+                         let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
+                         let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
+                         let h = box_key x0 y0 x1 y1 in
+                         let clean = Option.is_none clean_opt in
+                         Rows.add out (fun o ->
+                             Record.set o Piece.piece 0;
+                             Record.set o Piece.closed false;
+                             Record.set_int_array o Piece.lons kx;
+                             Record.set_int_array o Piece.lats ky;
+                             if clean then Record.copy_from o Piece.parts parts_c row
+                             else Record.set_int_array o Piece.parts [| 0; n |];
+                             Record.copy_from o Piece.polygons polygons_c row;
+                             Record.set o Piece.min_lon x0;
+                             Record.set o Piece.min_lat y0;
+                             Record.set o Piece.max_lon x1;
+                             Record.set o Piece.max_lat y1;
+                             Record.set o Piece.hilbert h;
+                             Record.set_int_array o Piece.fallback empty_ints);
+                         true
+                       end
+                       else false
+                     end
+                     else begin
+                       let clean_opt = Topology.clean_ring_opt gx gy in
+                       let n, kx, ky, bx0, by0, bx1, by1 =
+                         match clean_opt with
+                         | None -> (nv_in, gx, gy, !gx0, !gy0, !gx1, !gy1)
+                         | Some kept ->
+                             let n = Array.length kept in
+                             let kx = Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i))
+                             and ky = Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) in
+                             let bx0, by0, bx1, by1 = if n > 0 then bounds kx ky else (0, 0, 0, 0) in
+                             (n, kx, ky, bx0, by0, bx1, by1)
+                       in
+                       if
+                         n >= 3
+                         && ring_area2 kx ky 0 n <> 0
+                         && ((fill && stroke)
+                            || (floor_div (bx0 - cx) gcell = floor_div (bx1 - cx) gcell
+                               && floor_div (by0 - cy) gcell = floor_div (by1 - cy) gcell))
+                       then
+                         let ok, undecided =
+                           if not fill || n = 3 then (true, false)
+                           else
+                             match Spatial_geom.Predicates.ring_self_intersects_arrays kx ky n with
+                             | Some false -> (true, false)
+                             | None -> (true, true)
+                             | Some true -> (false, false)
+                         in
+                         if ok then begin
+                           s.rings.(cls) <- s.rings.(cls) + 1;
+                           s.vertices_removed.(cls) <- s.vertices_removed.(cls) + (nv_in - n);
+                           if undecided then s.undecided.(cls) <- s.undecided.(cls) + 1;
+                           st.l_rows <- st.l_rows + 1;
+                           st.l_vertices_out <- st.l_vertices_out + n;
+                           st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + n;
+                           let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
+                           let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
+                           let h = box_key x0 y0 x1 y1 in
+                           let clean = Option.is_none clean_opt in
+                           Rows.add out (fun o ->
+                               Record.set o Piece.piece 0;
+                               Record.set o Piece.closed true;
+                               Record.set_int_array o Piece.lons kx;
+                               Record.set_int_array o Piece.lats ky;
+                               if clean then Record.copy_from o Piece.parts parts_c row
+                               else Record.set_int_array o Piece.parts [| 0; n |];
+                               Record.copy_from o Piece.polygons polygons_c row;
+                               Record.set o Piece.min_lon x0;
+                               Record.set o Piece.min_lat y0;
+                               Record.set o Piece.max_lon x1;
+                               Record.set o Piece.max_lat y1;
+                               Record.set o Piece.hilbert h;
+                               Record.set_int_array o Piece.fallback empty_ints);
+                           true
+                         end
+                         else false
+                       else false
+                     end
+                   end
+                   else false
+                 else false
+               in
+               if not handled then begin
+                 if pre_drop row ~cls ~closed ~has_box then st.l_dropped <- st.l_dropped + 1
+                 else begin
+                   let shape =
+                     ( closed,
+                       Slice.get_int_array lons_c row,
+                       Slice.get_int_array lats_c row,
+                       Slice.get_int_array parts_c row,
+                       Slice.get_int_array polygons_c row )
+                   in
+                   let pieces, cut = transform_full ~grid:(g, st.l_snap) ~topo:st.l_topo tier ~cls shape in
+                   if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
+                   else begin
+                     if cut then st.l_shattered <- st.l_shattered + 1;
+                     let source = no_simplify && has_box && not cut in
+                     let idx = ref 0 in
+                     List.iter
+                       (fun (((closed, xs', ys, parts, polygons) : shape), fallback) ->
+                         let piece = if cut then !idx + 1 else 0 in
+                         incr idx;
+                         let nv = Array.length xs' in
+                         st.l_rows <- st.l_rows + 1;
+                         st.l_vertices_out <- st.l_vertices_out + nv;
+                         st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
+                         let x0, y0, x1, y1 =
+                           if source then
+                             ( Slice.Int.get min_lon_v row,
+                               Slice.Int.get min_lat_v row,
+                               Slice.Int.get max_lon_v row,
+                               Slice.Int.get max_lat_v row )
+                           else
+                             let x0, y0, x1, y1 = bounds xs' ys in
+                             (lon_of_grid g x0, lat_of_grid g y0, lon_of_grid g x1, lat_of_grid g y1)
+                         in
+                         let h = box_key x0 y0 x1 y1 in
+                         Rows.add out (fun o ->
+                             Record.set o Piece.piece piece;
+                             Record.set o Piece.closed closed;
+                             Record.set_int_array o Piece.lons xs';
+                             Record.set_int_array o Piece.lats ys;
+                             Record.set_int_array o Piece.parts parts;
+                             Record.set_int_array o Piece.polygons polygons;
+                             Record.set o Piece.min_lon x0;
+                             Record.set o Piece.min_lat y0;
+                             Record.set o Piece.max_lon x1;
+                             Record.set o Piece.max_lat y1;
+                             Record.set o Piece.hilbert h;
+                             Record.set_int_array o Piece.fallback fallback))
+                       pieces
+                   end
                  end
                end
            | None ->
@@ -2357,8 +2514,9 @@ let transformed ?grid stats tier q =
                st.l_rows <- st.l_rows + 1;
                st.l_vertices_out <- st.l_vertices_out + nv_out;
                st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv_out;
+               let h = box_key x0 y0 x1 y1 in
                Rows.add out (fun o ->
-                   Record.set o Piece.cut false;
+                   Record.set o Piece.piece 0;
                    Record.set o Piece.closed closed;
                    (match merged with
                    | None ->
@@ -2375,7 +2533,8 @@ let transformed ?grid stats tier q =
                    Record.set o Piece.min_lat y0;
                    Record.set o Piece.max_lon x1;
                    Record.set o Piece.max_lat y1;
-                   Record.set_int_array o Piece.fallback [||])
+                   Record.set o Piece.hilbert h;
+                   Record.set_int_array o Piece.fallback empty_ints)
              end
              else begin
                let xs = Slice.get_int_array lons_c row in
@@ -2392,15 +2551,19 @@ let transformed ?grid stats tier q =
                if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
                else begin
                  if cut then st.l_shattered <- st.l_shattered + 1;
+                 let idx = ref 0 in
                  List.iter
                    (fun ((closed, xs', ys, parts, polygons) : shape) ->
+                     let piece = if cut then !idx + 1 else 0 in
+                     incr idx;
                      let nv = Array.length xs' in
                      st.l_rows <- st.l_rows + 1;
                      st.l_vertices_out <- st.l_vertices_out + nv;
                      st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
                      let x0, y0, x1, y1 = bounds xs' ys in
+                     let h = box_key x0 y0 x1 y1 in
                      Rows.add out (fun o ->
-                         Record.set o Piece.cut cut;
+                         Record.set o Piece.piece piece;
                          Record.set o Piece.closed closed;
                          Record.set_int_array o Piece.lons xs';
                          Record.set_int_array o Piece.lats ys;
@@ -2410,7 +2573,8 @@ let transformed ?grid stats tier q =
                          Record.set o Piece.min_lat y0;
                          Record.set o Piece.max_lon x1;
                          Record.set o Piece.max_lat y1;
-                         Record.set_int_array o Piece.fallback [||]))
+                         Record.set o Piece.hilbert h;
+                         Record.set_int_array o Piece.fallback empty_ints))
                    pieces
                end
              end
@@ -2436,15 +2600,19 @@ let transformed ?grid stats tier q =
                if match pieces with [] -> true | _ -> false then st.l_dropped <- st.l_dropped + 1
                else begin
                  if cut then st.l_shattered <- st.l_shattered + 1;
+                 let idx = ref 0 in
                  List.iter
                    (fun ((closed, xs', ys, parts, polygons) : shape) ->
+                     let piece = if cut then !idx + 1 else 0 in
+                     incr idx;
                      let nv = Array.length xs' in
                      st.l_rows <- st.l_rows + 1;
                      st.l_vertices_out <- st.l_vertices_out + nv;
                      st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + nv;
                      let x0, y0, x1, y1 = bounds xs' ys in
+                     let h = box_key x0 y0 x1 y1 in
                      Rows.add out (fun o ->
-                         Record.set o Piece.cut cut;
+                         Record.set o Piece.piece piece;
                          Record.set o Piece.closed closed;
                          Record.set_int_array o Piece.lons xs';
                          Record.set_int_array o Piece.lats ys;
@@ -2454,7 +2622,8 @@ let transformed ?grid stats tier q =
                          Record.set o Piece.min_lat y0;
                          Record.set o Piece.max_lon x1;
                          Record.set o Piece.max_lat y1;
-                         Record.set_int_array o Piece.fallback [||]))
+                         Record.set o Piece.hilbert h;
+                         Record.set_int_array o Piece.fallback empty_ints))
                    pieces
                end
              end
@@ -2466,7 +2635,7 @@ let transformed ?grid stats tier q =
          bucket_col;
          osm_type_col;
          osm_id_col;
-         E.(if_ Piece.cut ~then_:(k_col + int 1) ~else_:(int 0)) |> as_ "piece";
+         Piece.piece;
          Piece.closed;
          Piece.lons;
          Piece.lats;
@@ -2476,22 +2645,25 @@ let transformed ?grid stats tier q =
          Piece.min_lat;
          Piece.max_lon;
          Piece.max_lat;
-         row_key Piece.min_lon Piece.min_lat Piece.max_lon Piece.max_lat |> as_ "hilbert";
+         Piece.hilbert;
          Piece.fallback;
        ]
 
 let build ?lines ?grid db tables ~index tier =
   let path = Printf.sprintf "render/tier%d" index in
   let stats = new_collector () in
+  let all_classes = Array.for_all (in_tier tier) (Array.init Style.count Fun.id) in
   (* Each source runs its filter, row function and projection in parallel on all domains,
      feeding the union and final Hilbert sort directly with no intermediate pieces table. *)
   Db.materialize db path
     (Q.union
        (List.map
           (fun source ->
-            source
-            |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
-            |> transformed ?grid stats tier)
+            let s =
+              if all_classes then source
+              else source |> Q.filter (E.func1 "in_tier" Type.int Type.bool (in_tier tier) cls_col)
+            in
+            s |> transformed ?grid stats tier)
           (sources_with ~filter_tier:true ?lines ~tier tables))
     |> Q.bind Feature.def
     |> Q.order_by [ Feature.hilbert; Feature.osm_type; Feature.osm_id; Feature.piece ]);
