@@ -20,33 +20,72 @@ let bit_length_loop v =
 let byte_length = Array.init 256 bit_length_loop
 
 (* The same by bytes, the encoder's parameter search calling it for every escape. *)
-let bit_length v =
-  if v < 0x100 then byte_length.(v)
-  else if v < 0x10000 then 8 + byte_length.(v lsr 8)
-  else if v < 0x1000000 then 16 + byte_length.(v lsr 16)
-  else bit_length_loop v
+let[@inline always] bit_length v =
+  if v < 0x100 then Array.unsafe_get byte_length v
+  else if v < 0x10000 then 8 + Array.unsafe_get byte_length (v lsr 8)
+  else if v < 0x1000000 then 16 + Array.unsafe_get byte_length (v lsr 16)
+  else 24 + Array.unsafe_get byte_length (v lsr 24)
 
 (* ---- Encoding ---- *)
 
-(* Bits, little-endian, fewer than 8 pending in [cur]: with any int size (fields of at
-   most 16 bits at a time). *)
-type writer = { buf : Buffer.t; mutable cur : int; mutable nbits : int }
+let fast64 = Sys.int_size >= 63
 
-let writer n = { buf = Buffer.create n; cur = 0; nbits = 0 }
+(* Growable byte buffer with pending low bits in [cur] ([nbits] bits). *)
+type writer = { mutable b : bytes; mutable pos : int; mutable cur : int; mutable nbits : int }
+
+let writer n = { b = Bytes.create (max 16 n); pos = 0; cur = 0; nbits = 0 }
+
+let[@inline never] grow_writer w need =
+  let cap = ref (Bytes.length w.b) in
+  while !cap < need do
+    cap := !cap * 2
+  done;
+  let b' = Bytes.create !cap in
+  Bytes.blit w.b 0 b' 0 w.pos;
+  w.b <- b'
+
+let[@inline always] ensure_writer w extra =
+  let need = w.pos + extra in
+  if need > Bytes.length w.b then grow_writer w need
 
 (* The [n <= 32] low bits of [v >= 0]. *)
 let rec put w v n =
-  if n > 16 then begin
+  if fast64 then begin
+    ensure_writer w 8;
+    let mask = if n >= 32 then 0xffff_ffff else (1 lsl n) - 1 in
+    let acc = ref (w.cur lor ((v land mask) lsl w.nbits)) and bits = ref (w.nbits + n) in
+    let p = ref w.pos and b = w.b in
+    while !bits >= 32 do
+      Bytes.set_int32_le b !p (Int32.of_int !acc);
+      p := !p + 4;
+      acc := !acc lsr 32;
+      bits := !bits - 32
+    done;
+    while !bits >= 8 do
+      Bytes.unsafe_set b !p (Char.unsafe_chr (!acc land 0xff));
+      incr p;
+      acc := !acc lsr 8;
+      bits := !bits - 8
+    done;
+    w.pos <- !p;
+    w.cur <- !acc;
+    w.nbits <- !bits
+  end
+  else if n > 16 then begin
     put w (v land 0xffff) 16;
     put w (v lsr 16) (n - 16)
   end
   else begin
+    ensure_writer w 4;
     let acc = ref (w.cur lor ((v land ((1 lsl n) - 1)) lsl w.nbits)) and bits = ref (w.nbits + n) in
+    let p = ref w.pos and b = w.b in
     while !bits >= 8 do
-      Buffer.add_char w.buf (Char.unsafe_chr (!acc land 0xff));
+      Bytes.unsafe_set b !p (Char.unsafe_chr (!acc land 0xff));
+      incr p;
       acc := !acc lsr 8;
       bits := !bits - 8
     done;
+    w.pos <- !p;
     w.cur <- !acc;
     w.nbits <- !bits
   end
@@ -54,7 +93,19 @@ let rec put w v n =
 (* Pads with zero bits to a byte. *)
 let flush w =
   if w.nbits > 0 then begin
-    Buffer.add_char w.buf (Char.unsafe_chr w.cur);
+    ensure_writer w 8;
+    let acc = ref w.cur and bits = ref w.nbits and p = ref w.pos and b = w.b in
+    while !bits >= 8 do
+      Bytes.unsafe_set b !p (Char.unsafe_chr (!acc land 0xff));
+      incr p;
+      acc := !acc lsr 8;
+      bits := !bits - 8
+    done;
+    if !bits > 0 then begin
+      Bytes.unsafe_set b !p (Char.unsafe_chr !acc);
+      incr p
+    end;
+    w.pos <- !p;
     w.cur <- 0;
     w.nbits <- 0
   end
@@ -66,7 +117,7 @@ let check_value v =
    byte), unary, escapes; or, as soon as they exceed [limit], some number above it (the
    sum so far: it only grows). *)
 let cost a first m k limit =
-  let bits = ref (8 * (((m * k) + 7) / 8)) and i = ref first in
+  let bits = ref (((m * k) + 7) land lnot 7) and i = ref first in
   let stop = first + m in
   while !i < stop && !bits <= limit do
     let q = Array.unsafe_get a !i lsr k in
@@ -76,71 +127,208 @@ let cost a first m k limit =
   !bits
 
 (* The smallest [k] in [0 .. w] of fewest bits ({!cost}) for the [m] values from
-   [first], [w] the bit length of the largest: the choice of trying every [k] in turn.
-   A first [k] about the bit length of their mean bounds the others: a [k] is costed
-   only until its bits pass the best so far (or reach it, above the best [k]), and none
-   is tried above the best once its remainders and the unary stream's ones alone (a bit
-   per value) reach the best: they only grow with [k]. *)
-let parameter a first m =
+   [first], [w] the bit length of the largest. Uses a 1-pass bit-length histogram to
+   compute an O(1) exact lower bound per [k] and skips any [k] whose lower bound cannot
+   beat the current best. *)
+let parameter cnt suf a first m =
   let o = ref 0 and sum = ref 0 in
   for i = first to first + m - 1 do
     let v = Array.unsafe_get a i in
     o := !o lor v;
-    (* A 32nd of each: no overflow with 31- or 32-bit ints. *)
-    sum := !sum + (v lsr 5)
+    sum := !sum + (v lsr 5);
+    let bl = bit_length v in
+    Array.unsafe_set cnt bl (Array.unsafe_get cnt bl + 1)
   done;
   let w = bit_length !o in
-  let guess = Int.min w (bit_length !sum) in
-  let best = ref guess and best_bits = ref (cost a first m guess max_int) in
-  (try
-     for k = 0 to w do
-       if k > !best && (8 * (((m * k) + 7) / 8)) + m >= !best_bits then raise Exit;
-       if k <> guess then begin
-         (* Below the best, as few bits win (the smaller k); above, fewer only. *)
-         let limit = if k < !best then !best_bits else !best_bits - 1 in
-         let b = cost a first m k limit in
-         if b <= limit then begin
-           best := k;
-           best_bits := b
-         end
-       end
-     done
-   with Exit -> ());
-  !best
+  if w = 0 then begin
+    Array.unsafe_set cnt 0 0;
+    0
+  end
+  else begin
+    let s = ref 0 in
+    for b = w downto 0 do
+      s := !s + Array.unsafe_get cnt b;
+      Array.unsafe_set suf b !s
+    done;
+    for b = w + 1 to w + 5 do
+      Array.unsafe_set cnt b 0;
+      Array.unsafe_set suf b 0
+    done;
+    let guess = Int.min w (bit_length !sum) in
+    let best = ref guess and best_bits = ref (cost a first m guess max_int) in
+    let[@inline always] try_k k =
+      let limit = if k < !best then !best_bits else !best_bits - 1 in
+      let rem_bits = ((m * k) + 7) land lnot 7 in
+      let lb =
+        rem_bits + m
+        + Array.unsafe_get cnt (k + 1)
+        + (Array.unsafe_get cnt (k + 2) lsl 1)
+        + (Array.unsafe_get cnt (k + 3) lsl 2)
+        + (Array.unsafe_get cnt (k + 4) lsl 3)
+        + (22 * Array.unsafe_get suf (k + 5))
+      in
+      if lb <= limit then begin
+        let b = if k >= w - 1 then lb else cost a first m k limit in
+        if b <= limit then begin
+          best := k;
+          best_bits := b
+        end
+      end
+    in
+    if guess > 0 then try_k (guess - 1);
+    if guess < w then try_k (guess + 1);
+    let k = ref 0 in
+    let stop = ref false in
+    while !k <= w && not !stop do
+      let kk = !k in
+      if kk > !best && (((m * kk) + 7) land lnot 7) + m >= !best_bits then stop := true
+      else begin
+        if kk <> guess && kk <> guess - 1 && kk <> guess + 1 then try_k kk;
+        incr k
+      end
+    done;
+    for b = 0 to w do
+      Array.unsafe_set cnt b 0
+    done;
+    !best
+  end
 
-let encode values =
+let[@inline always] zigzag32_fast d =
+  if fast64 && (d < -(1 lsl 31) || d >= 1 lsl 31) then invalid_arg "Bp32.zigzag32: outside the i32 range";
+  if d >= 0 then d lsl 1 else ((-d) lsl 1) - 1
+
+let encode_gen ~zigzag values =
   let n = Array.length values in
-  Array.iter check_value values;
-  let unary = writer (n / 2) and blocks = writer (2 * n) and esc = writer 16 in
+  if not zigzag then
+    for i = 0 to n - 1 do
+      check_value (Array.unsafe_get values i)
+    done;
+  let unary = writer ((n / 2) + 16) and blocks = writer ((2 * n) + 16) and esc = writer 16 in
+  let cnt = Array.make 38 0 and suf = Array.make 38 0 in
+  let blk = if zigzag then Array.make 32 0 else [||] in
   let first = ref 0 in
   while !first < n do
     let m = Int.min 32 (n - !first) in
-    let last = !first + m - 1 in
-    let k = parameter values !first m in
-    put blocks k 8;
-    for i = !first to last do
-      let v = values.(i) in
-      let q = v lsr k in
-      put blocks (v land ((1 lsl k) - 1)) k;
-      let c = Int.min q cap in
-      put unary (1 lsl c) (c + 1);
-      if q >= cap then begin
-        let l = bit_length (q - cap) in
-        put esc l 6;
-        put esc (q - cap) l
+    let arr, base =
+      if zigzag then begin
+        let f = !first in
+        for j = 0 to m - 1 do
+          let z = zigzag32_fast (Array.unsafe_get values (f + j)) in
+          Array.unsafe_set blk j z
+        done;
+        (blk, 0)
       end
-    done;
-    flush blocks;
+      else (values, !first)
+    in
+    let k = parameter cnt suf arr base m in
+    if fast64 then begin
+      ensure_writer blocks (1 + (((m * k) + 7) lsr 3) + 8);
+      ensure_writer unary ((m * 3) + 8);
+      let bb = blocks.b and bp = ref blocks.pos in
+      Bytes.unsafe_set bb !bp (Char.unsafe_chr k);
+      incr bp;
+      let ub = unary.b and up = ref unary.pos in
+      let u_acc = ref unary.cur and u_bits = ref unary.nbits in
+      if k = 0 then begin
+        for j = 0 to m - 1 do
+          let q = Array.unsafe_get arr (base + j) in
+          let c = if q < cap then q else cap in
+          u_acc := !u_acc lor (1 lsl (!u_bits + c));
+          u_bits := !u_bits + c + 1;
+          if !u_bits >= 32 then begin
+            Bytes.set_int32_le ub !up (Int32.of_int !u_acc);
+            up := !up + 4;
+            u_acc := !u_acc lsr 32;
+            u_bits := !u_bits - 32
+          end;
+          if q >= cap then begin
+            let d = q - cap in
+            let l = bit_length d in
+            put esc l 6;
+            put esc d l
+          end
+        done
+      end
+      else begin
+        let b_acc = ref 0 and b_bits = ref 0 in
+        let mask = if k >= 32 then 0xffff_ffff else (1 lsl k) - 1 in
+        for j = 0 to m - 1 do
+          let v = Array.unsafe_get arr (base + j) in
+          let q = v lsr k in
+          b_acc := !b_acc lor ((v land mask) lsl !b_bits);
+          b_bits := !b_bits + k;
+          if !b_bits >= 32 then begin
+            Bytes.set_int32_le bb !bp (Int32.of_int !b_acc);
+            bp := !bp + 4;
+            b_acc := !b_acc lsr 32;
+            b_bits := !b_bits - 32
+          end;
+          let c = if q < cap then q else cap in
+          u_acc := !u_acc lor (1 lsl (!u_bits + c));
+          u_bits := !u_bits + c + 1;
+          if !u_bits >= 32 then begin
+            Bytes.set_int32_le ub !up (Int32.of_int !u_acc);
+            up := !up + 4;
+            u_acc := !u_acc lsr 32;
+            u_bits := !u_bits - 32
+          end;
+          if q >= cap then begin
+            let d = q - cap in
+            let l = bit_length d in
+            put esc l 6;
+            put esc d l
+          end
+        done;
+        while !b_bits >= 8 do
+          Bytes.unsafe_set bb !bp (Char.unsafe_chr (!b_acc land 0xff));
+          incr bp;
+          b_acc := !b_acc lsr 8;
+          b_bits := !b_bits - 8
+        done;
+        if !b_bits > 0 then begin
+          Bytes.unsafe_set bb !bp (Char.unsafe_chr !b_acc);
+          incr bp
+        end
+      end;
+      blocks.pos <- !bp;
+      unary.pos <- !up;
+      unary.cur <- !u_acc;
+      unary.nbits <- !u_bits
+    end
+    else begin
+      put blocks k 8;
+      let mask = if k >= Sys.int_size - 1 then max_int else (1 lsl k) - 1 in
+      for j = 0 to m - 1 do
+        let v = Array.unsafe_get arr (base + j) in
+        let q = v lsr k in
+        put blocks (v land mask) k;
+        let c = Int.min q cap in
+        put unary (1 lsl c) (c + 1);
+        if q >= cap then begin
+          let l = bit_length (q - cap) in
+          put esc l 6;
+          put esc (q - cap) l
+        end
+      done;
+      flush blocks
+    end;
     first := !first + m
   done;
   flush unary;
   flush esc;
-  let b = Buffer.create (Buffer.length unary.buf + Buffer.length blocks.buf + Buffer.length esc.buf + 4) in
-  Bp32.put_uleb128 b (Int64.of_int (Buffer.length unary.buf));
-  Buffer.add_buffer b unary.buf;
-  Buffer.add_buffer b blocks.buf;
-  Buffer.add_buffer b esc.buf;
-  Buffer.contents b
+  let ulen = unary.pos and blen = blocks.pos and elen = esc.pos in
+  let hbuf = Buffer.create 8 in
+  Bp32.put_uleb128 hbuf (Int64.of_int ulen);
+  let hlen = Buffer.length hbuf in
+  let out = Bytes.create (hlen + ulen + blen + elen) in
+  Bytes.blit_string (Buffer.contents hbuf) 0 out 0 hlen;
+  Bytes.blit unary.b 0 out hlen ulen;
+  Bytes.blit blocks.b 0 out (hlen + ulen) blen;
+  Bytes.blit esc.b 0 out (hlen + ulen + blen) elen;
+  Bytes.unsafe_to_string out
+
+let encode values = encode_gen ~zigzag:false values
+let encode_zigzag values = encode_gen ~zigzag:true values
 
 (* ---- Decoding ---- *)
 

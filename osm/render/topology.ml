@@ -3,6 +3,13 @@
 
 module Pr = Spatial_geom.Predicates
 
+let min (a : int) (b : int) = if a <= b then a else b
+let max (a : int) (b : int) = if a >= b then a else b
+
+let int_hash (x : int) =
+  let h = x * 0x1e3779b97f4a7c15 in
+  (h lxor (h lsr 32)) land max_int
+
 type ring = int array * int array
 
 (* ---- Validity ---- *)
@@ -208,7 +215,7 @@ let hole_places xs ys (idx : int array array) f =
   end
 
 (* Consecutive repeated vertices removed, and the closing one. *)
-let distinct (xs, ys) =
+let distinct ((xs : int array), (ys : int array)) =
   let n = Array.length xs in
   let k = Array.make n 0 and m = ref 0 in
   for i = 0 to n - 1 do
@@ -242,8 +249,11 @@ let nesting_ok (rings : ring array) =
 let valid (rings : ring array) =
   let rings = Array.map distinct rings in
   Array.for_all (fun (xs, _) -> Array.length xs >= 3) rings
-  && Array.for_all (fun (xs, ys) -> Pr.ring_self_intersects_arrays xs ys (Array.length xs) = Some false) rings
-  && (Array.length rings < 2 || (rings_meet rings = Some false && nesting_ok rings))
+  && Array.for_all
+       (fun (xs, ys) -> match Pr.ring_self_intersects_arrays xs ys (Array.length xs) with Some false -> true | _ -> false)
+       rings
+  && (Array.length rings < 2
+     || ((match rings_meet rings with Some false -> true | _ -> false) && nesting_ok rings))
 
 (* ---- Merging rings that share edges ---- *)
 
@@ -258,11 +268,16 @@ let cross ax ay bx by = Pr.det_sign ax by ay bx
 module Edge_tbl = Hashtbl.Make (struct
   type t = int * int
 
-  let equal (a, b) (c, d) = a = c && b = d
-  let hash (a, b) = Hashtbl.hash (a * 31 + b)
+  let equal ((a : int), (b : int)) ((c : int), (d : int)) = a = c && b = d
+  let hash (a, b) = int_hash ((a * 31) + b)
 end)
 
-module Int_tbl = Hashtbl.Make (Int)
+module Int_tbl = Hashtbl.Make (struct
+  type t = int
+
+  let equal = Int.equal
+  let hash = int_hash
+end)
 
 let merge_shared_edges (rings : ring array) =
   let nr = Array.length rings in
@@ -427,7 +442,7 @@ let merge_shared_edges (rings : ring array) =
                 if c = 0 then begin
                   match ccw with [ o ] -> outer := o | _ -> raise Refuse
                 end
-                else if ccw <> [] then raise Refuse;
+                else (match ccw with [] -> () | _ -> raise Refuse);
                 holes := List.rev_append cw !holes
               end
             done;
@@ -581,9 +596,37 @@ let clean ?into (xs : int array) (ys : int array) =
       changed := true
     end
   done;
-  Array.sub k !s (!m - !s)
+  if !s = 0 && !m = n then k else Array.sub k !s (!m - !s)
 
-let clean_ring xs ys = clean xs ys
+let is_clean_ring (xs : int array) (ys : int array) =
+  let n = Array.length xs in
+  if n <= 1 then true
+  else if n = 2 then
+    not (Array.unsafe_get xs 0 = Array.unsafe_get xs 1 && Array.unsafe_get ys 0 = Array.unsafe_get ys 1)
+  else begin
+    let ok = ref true in
+    let x_prev = ref (Array.unsafe_get xs (n - 1)) in
+    let y_prev = ref (Array.unsafe_get ys (n - 1)) in
+    let x_prev2 = ref (Array.unsafe_get xs (n - 2)) in
+    let y_prev2 = ref (Array.unsafe_get ys (n - 2)) in
+    let i = ref 0 in
+    while !ok && !i < n do
+      let x = Array.unsafe_get xs !i and y = Array.unsafe_get ys !i in
+      if (x = !x_prev && y = !y_prev) || (x = !x_prev2 && y = !y_prev2) then ok := false
+      else begin
+        x_prev2 := !x_prev;
+        y_prev2 := !y_prev;
+        x_prev := x;
+        y_prev := y;
+        incr i
+      end
+    done;
+    !ok
+  end
+
+let clean_ring_opt xs ys = if is_clean_ring xs ys then None else Some (clean xs ys)
+
+let clean_ring xs ys = if is_clean_ring xs ys then Array.init (Array.length xs) Fun.id else clean xs ys
 
 let clean_ring_into xs ys =
   let n = Array.length xs in
@@ -649,7 +692,7 @@ let grid_defects xs ys (rings : int array array) f =
       end)
     rings;
   let succ s = if sj.(s) + 1 = sn.(s) then s - sj.(s) else s + 1 in
-  let seen = Hashtbl.create 16 in
+  let seen = ref None in
   let test s u =
     if s <> u then begin
       let s, u = if s < u then (s, u) else (u, s) in
@@ -659,7 +702,20 @@ let grid_defects xs ys (rings : int array array) f =
       let o1 = Pr.orient ax ay bx by cx cy and o2 = Pr.orient ax ay bx by dx dy in
       let o3 = Pr.orient cx cy dx dy ax ay and o4 = Pr.orient cx cy dx dy bx by in
       let r1 = sr.(s) and j1 = sj.(s) and r2 = sr.(u) and j2 = sj.(u) in
-      let once d = if not (Hashtbl.mem seen (s, u)) then begin Hashtbl.replace seen (s, u) (); report d end in
+      let once d =
+        let k = (s * ns) + u in
+        match !seen with
+        | None ->
+            let tbl = Int_tbl.create 16 in
+            Int_tbl.add tbl k ();
+            seen := Some tbl;
+            report d
+        | Some tbl ->
+            if not (Int_tbl.mem tbl k) then begin
+              Int_tbl.add tbl k ();
+              report d
+            end
+      in
       if o1 * o2 < 0 && o3 * o4 < 0 then once (Cross (r1, j1, r2, j2))
       else if o1 = 0 && o2 = 0 then begin
         (* Collinear: an overlap of positive length, or one point in common (an end of
@@ -672,7 +728,9 @@ let grid_defects xs ys (rings : int array array) f =
       else if (succ s = u || succ u = s) && sr.(s) = sr.(u) then ()
         (* Consecutive and not collinear: they share their common vertex only. *)
       else begin
-        let at_end px py ux uy vx vy = (px = ux && py = uy) || (px = vx && py = vy) in
+        let at_end (px : int) (py : int) (ux : int) (uy : int) (vx : int) (vy : int) =
+          (px = ux && py = uy) || (px = vx && py = vy)
+        in
         let t_at px py o ux uy vx vy = on_closed o ux uy vx vy px py && not (at_end px py ux uy vx vy) in
         if t_at cx cy o1 ax ay bx by || t_at dx dy o2 ax ay bx by || t_at ax ay o3 cx cy dx dy || t_at bx by o4 cx cy dx dy
         then once (T_junction (r1, j1, r2, j2))
@@ -961,12 +1019,9 @@ let conflicts t ringix keep =
 (* Douglas–Peucker on the stretch from kept vertex [a] to kept vertex [b] (all the vertices
    between them dropped): the vertices farther than the tolerance kept, recursively. *)
 let dp_stretch t ringix keep ~tol2 a b =
-  let stack = ref [ (a, b) ] in
-  while !stack <> [] do
-    match !stack with
+  let rec go = function
     | [] -> ()
     | (u, w) :: rest ->
-        stack := rest;
         let best = ref (-1) and best_d = ref (-1.) and v = ref (next t ringix u) in
         while !v <> w do
           let d = dist2 t !v u w in
@@ -978,9 +1033,11 @@ let dp_stretch t ringix keep ~tol2 a b =
         done;
         if !best >= 0 then begin
           keep.(!best) <- true;
-          stack := (u, !best) :: (!best, w) :: !stack
+          go ((u, !best) :: (!best, w) :: rest)
         end
-  done
+        else go rest
+  in
+  go [ (a, b) ]
 
 (* Refines the segment from kept vertex [a]: its dropped vertex farthest from it kept,
    then the two stretches simplified again with the tolerance. [false]: nothing to add

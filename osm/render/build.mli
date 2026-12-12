@@ -63,6 +63,9 @@ val triangles : int list -> int list -> int list -> int list -> int list
     {!Spatial_geom.Triangulate} of each polygon of the multipolygon, on the integer
     coordinates, as indices into its vertices. *)
 
+val triangles_arrays : int array -> int array -> int array -> int array -> int array
+(** Array-native version of {!triangles}, avoiding intermediate list allocations. *)
+
 (** {1 Projection} *)
 
 val frame_of_extent : min_lon:int -> min_lat:int -> max_lon:int -> max_lat:int -> Map_pack.frame

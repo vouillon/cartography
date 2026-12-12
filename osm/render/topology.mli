@@ -76,6 +76,10 @@ val clean_ring : int array -> int array -> int array
     to the previous one is dropped, and so is the tip of a spike (a vertex whose two
     neighbours are equal), again until none is left, across the ring's closing too. *)
 
+val clean_ring_opt : int array -> int array -> int array option
+(** [clean_ring_opt xs ys]: [None] when every vertex is kept (zero allocation), else
+    [Some kept] as {!clean_ring}. *)
+
 val clean_ring_into : int array -> int array -> int array * int array
 (** [clean_ring_into xs ys]: [(kept, into)], [kept] as {!clean_ring} gives it, and for
     every vertex [i] of the ring the position in [kept] of the vertex it stands for: its

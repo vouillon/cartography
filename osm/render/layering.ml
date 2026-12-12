@@ -225,5 +225,5 @@ let layers () =
             cls.layers)
         bs)
   |> List.concat
-  |> List.stable_sort (fun (a : Map_format.Map_manifest.layer) b -> compare a.z b.z)
+  |> List.stable_sort (fun (a : Map_format.Map_manifest.layer) b -> Int.compare a.z b.z)
   |> Array.of_list

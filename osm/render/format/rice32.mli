@@ -29,6 +29,9 @@
 val encode : int array -> string
 (** Values must be in [0 .. 2{^32} - 1]. @raise Invalid_argument otherwise *)
 
+val encode_zigzag : int array -> string
+(** {!Bp32.zigzag32} then {!encode}: signed 32-bit values without allocating an intermediate array. *)
+
 val decode : string -> count:int -> int array
 (** Exactly [count] values from the whole string. Refused (with {!Bp32.Format_error}):
     a unary stream longer than the rest, or not of exactly [count] ones, or with more

@@ -10,6 +10,34 @@ module Clip = Spatial_geom.Clip
 let min (a : int) (b : int) = if a <= b then a else b
 let max (a : int) (b : int) = if a >= b then a else b
 
+let int_hash (x : int) =
+  let h = x * 0x1e3779b97f4a7c15 in
+  (h lxor (h lsr 32)) land max_int
+
+module Fast_int_tbl = Hashtbl.Make (struct
+  type t = int
+
+  let equal = Int.equal
+  let hash = int_hash
+end)
+
+module Int_pair_tbl = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal ((a : int), (b : int)) ((c : int), (d : int)) = a = c && b = d
+  let hash (a, b) = int_hash ((a * 31) + b)
+end)
+
+let int_array_eq_sub (a : int array) (b : int array) off len =
+  if Array.length a <> len then false
+  else begin
+    let i = ref 0 in
+    while !i < len && Array.unsafe_get a !i = Array.unsafe_get b (off + !i) do
+      incr i
+    done;
+    !i = len
+  end
+
 type tier = {
   min_zoom : float;
   max_zoom : float;
@@ -568,7 +596,8 @@ let merge_shared ?topo ~cls ((closed, xs, ys, parts, polygons) : shape) : shape 
               t.merged_rings.(cls) <- t.merged_rings.(cls) + (r1 - r0 - Array.length m);
               (* The outer ring changed: a hole merged into it. *)
               let ox, oy = m.(0) and a = parts.(r0) and e = parts.(r0 + 1) in
-              if ox <> Array.sub xs a (e - a) || oy <> Array.sub ys a (e - a) then
+              let len = e - a in
+              if not (int_array_eq_sub ox xs a len && int_array_eq_sub oy ys a len) then
                 t.merged_outer.(cls) <- t.merged_outer.(cls) + 1)
             topo
     end
@@ -1010,7 +1039,7 @@ let clip_lines ~cell (lines : Geom.Coords.t list) =
      floor (b / cell)]. *)
   let range cell a b lo hi = (max lo (floor_div (a - 1) cell), min hi (floor_div b cell)) in
   let j1 = floor_div !y1 cell in
-  let module Int_tbl = Hashtbl.Make (Int) in
+  let module Int_tbl = Fast_int_tbl in
   let cells = Int_tbl.create 64 in
   Array.iteri
     (fun k c ->
@@ -1260,17 +1289,39 @@ let ring_area2 xs ys a n =
    the ring's closing too. The first vertex of each run of equal ones is kept. *)
 let clean_ring = Topology.clean_ring
 
-(* The vertices of a snapped line kept: those different from the previous one. *)
-let clean_line xs ys =
+(* The vertices of a snapped line kept: those different from the previous one.
+   [None] when every vertex is kept (zero allocation). *)
+let clean_line_opt (xs : int array) (ys : int array) =
   let n = Array.length xs in
-  let k = Array.make n 0 and m = ref 0 in
-  for i = 0 to n - 1 do
-    if !m = 0 || xs.(k.(!m - 1)) <> xs.(i) || ys.(k.(!m - 1)) <> ys.(i) then begin
-      k.(!m) <- i;
-      incr m
+  if n <= 1 then None
+  else begin
+    let i = ref 1 in
+    while
+      !i < n
+      && not (Array.unsafe_get xs !i = Array.unsafe_get xs (!i - 1) && Array.unsafe_get ys !i = Array.unsafe_get ys (!i - 1))
+    do
+      incr i
+    done;
+    if !i = n then None
+    else begin
+      let k = Array.make n 0 in
+      for j = 0 to !i - 1 do
+        Array.unsafe_set k j j
+      done;
+      let m = ref !i in
+      for j = !i + 1 to n - 1 do
+        let prev = Array.unsafe_get k (!m - 1) in
+        if Array.unsafe_get xs prev <> Array.unsafe_get xs j || Array.unsafe_get ys prev <> Array.unsafe_get ys j then begin
+          Array.unsafe_set k !m j;
+          incr m
+        end
+      done;
+      Some (Array.sub k 0 !m)
     end
-  done;
-  Array.sub k 0 !m
+  end
+
+let clean_line xs ys =
+  match clean_line_opt xs ys with None -> Array.init (Array.length xs) Fun.id | Some k -> k
 
 (* A ring of fill crossing or touching itself (Predicates.ring_self_intersects; [None]:
    undecided within its work budget), consecutive repeated vertices removed first. *)
@@ -1307,7 +1358,7 @@ let polygon_area2 xs ys rings =
   !t
 
 let earcut xs ys rings =
-  Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list rings) [ 0; Array.length rings - 1 ])
+  Build.triangles_arrays xs ys rings [| 0; Array.length rings - 1 |]
 
 (* Triangles covering a polygon exactly: none clockwise, their area its area (zero-area
    ones allowed: the bridges of a clipped piece). *)
@@ -1351,63 +1402,76 @@ type snapped_part = {
    the quantum, then cleaned (clean_ring, clean_line); a ring left with fewer than 3
    vertices or no area is dropped (an outer ring with its holes), a line part with fewer
    than 2. [None] when nothing is left. Counted in [st] under the class. *)
-let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shape) : snapped option =
-  let fill = Style.has_fill cls in
+let snap_full_general (st : snap_stats) ~cls ~fill (closed, xs, ys, parts, polygons) gx gy : snapped option =
   (* The parts kept, the polygons' ends (parts kept so far) and their flags, each list
      the last first; assembled at the end. *)
   let kept_parts = ref [] and n_kept = ref 0 and poly_ends = ref [] and flags = ref [] in
   let srcs = ref [] and any_flag = ref false and wholes = ref [] in
   let removed = ref 0 in
-  let gx = Array.map (grid_x g) xs and gy = Array.map (grid_y g) ys in
   (* The part [k] snapped and cleaned: its grid points, its points before snapping, and
      (rings of a fill) whether it crosses or touches itself on the grid; [None] if it
      collapsed. *)
   let part k ~ring =
     let a = parts.(k) and e = parts.(k + 1) in
+    let len = e - a in
     (* The whole arrays for a shape of one part (read only). *)
-    let sx, sy = if a = 0 && e = Array.length gx then (gx, gy) else (Array.sub gx a (e - a), Array.sub gy a (e - a)) in
-    let kept = if ring then clean_ring sx sy else clean_line sx sy in
-    let n = Array.length kept in
-    removed := !removed + (e - a - n);
-    let pick v = if n = e - a then v else Array.map (fun i -> v.(i)) kept in
-    let kx = pick sx and ky = pick sy in
+    let sx, sy = if a = 0 && e = Array.length gx then (gx, gy) else (Array.sub gx a len, Array.sub gy a len) in
+    let kept_opt = if ring then Topology.clean_ring_opt sx sy else clean_line_opt sx sy in
+    let n, kx, ky, dropped =
+      match kept_opt with
+      | None -> (len, sx, sy, false)
+      | Some kept ->
+          let n = Array.length kept in
+          ( n,
+            Array.init n (fun i -> Array.unsafe_get sx (Array.unsafe_get kept i)),
+            Array.init n (fun i -> Array.unsafe_get sy (Array.unsafe_get kept i)),
+            true )
+    in
+    removed := !removed + (len - n);
     let ok = if ring then n >= 3 && ring_area2 kx ky 0 n <> 0 else n >= 2 in
     if not ok then None
     else begin
       (* The whole ring before snapping (every vertex, 1e-7 degree), and whether it
          crosses or touches itself. *)
-      let whole = lazy (Array.sub xs a (e - a), Array.sub ys a (e - a)) in
+      let whole = lazy (Array.sub xs a len, Array.sub ys a len) in
       let before = lazy (let wx, wy = Lazy.force whole in self_intersects wx wy) in
       let invalid =
         if ring && fill then begin
-          let t0 = now_ns () in
-          let r =
-            match self_intersects kx ky with
-            | Some false -> 0
-            | None ->
-                st.undecided.(cls) <- st.undecided.(cls) + 1;
-                0
-            | Some true ->
-                if Lazy.force before = Some true then begin
-                  st.self_intersecting_before.(cls) <- st.self_intersecting_before.(cls) + 1;
-                  2
-                end
-                else begin
-                  st.self_intersecting.(cls) <- st.self_intersecting.(cls) + 1;
-                  1
-                end
-          in
-          st.diagnostic_ns <- st.diagnostic_ns + (now_ns () - t0);
-          r
+          let res = if n = 3 then Some false else Spatial_geom.Predicates.ring_self_intersects_arrays kx ky n in
+          match res with
+          | Some false -> 0
+          | None ->
+              st.undecided.(cls) <- st.undecided.(cls) + 1;
+              0
+          | Some true ->
+              let t0 = now_ns () in
+              let r =
+                match Lazy.force before with
+                | Some true ->
+                    st.self_intersecting_before.(cls) <- st.self_intersecting_before.(cls) + 1;
+                    2
+                | _ ->
+                    st.self_intersecting.(cls) <- st.self_intersecting.(cls) + 1;
+                    1
+              in
+              st.diagnostic_ns <- st.diagnostic_ns + (now_ns () - t0);
+              r
         end
         else 0
       in
       (* The positions before snapping of the vertices kept: only for flagged polygons. *)
-      let src = lazy (let pick v = if n = e - a then Array.sub v a n else Array.map (fun i -> v.(a + i)) kept in (pick xs, pick ys)) in
+      let src =
+        lazy
+          (match kept_opt with
+          | None -> (Array.sub xs a n, Array.sub ys a n)
+          | Some kept ->
+              ( Array.init n (fun i -> Array.unsafe_get xs (a + Array.unsafe_get kept i)),
+                Array.init n (fun i -> Array.unsafe_get ys (a + Array.unsafe_get kept i)) ))
+      in
       (* Per vertex of the whole ring, the vertex kept it stands for (for the fallback on
          the whole ring). *)
       let merged = lazy (snd (Topology.clean_ring_into sx sy)) in
-      Some { kx; ky; src; invalid; dropped = n < e - a; whole; before; merged }
+      Some { kx; ky; src; invalid; dropped; whole; before; merged }
     end
   in
   let append p =
@@ -1421,99 +1485,110 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
      vertices are (the cleanup dropped vertices whose absence makes the others cross);
      [`No]: not flagged. *)
   let flag rs =
-    let t0 = now_ns () in
     let rs = Array.of_list rs in
     let ring_invalid = Array.exists (fun r -> r.invalid > 0) rs in
-    let ring_made = Array.exists (fun r -> r.invalid = 1) rs in
     let several = Array.length rs > 1 in
-    let meet =
-      several
-      &&
-      match rings_meet (Array.map (fun r -> (r.kx, r.ky)) rs) with
-      | Some b -> b
-      | None ->
-          st.undecided.(cls) <- st.undecided.(cls) + 1;
-          false
-    in
-    let src_meet = lazy (several && rings_meet (Array.map (fun r -> Lazy.force r.src) rs) <> Some false) in
-    (* The whole rings are those of the vertices kept unless the cleanup dropped some. *)
-    let any_dropped = Array.exists (fun r -> r.dropped) rs in
-    let whole_meet =
-      lazy
-        (if any_dropped then several && rings_meet (Array.map (fun r -> Lazy.force r.whole) rs) <> Some false
-         else Lazy.force src_meet)
-    in
-    (* Before snapping: the whole rings, as for a ring's own test in [part]. *)
-    if meet then
-      if Lazy.force whole_meet then st.rings_meet_before.(cls) <- st.rings_meet_before.(cls) + 1
-      else st.rings_meet.(cls) <- st.rings_meet.(cls) + 1;
-    if ring_invalid || meet then begin
-      (* Strictly invalid on the grid: valid there in the weaker sense of the repair
-         (point contacts allowed), and then covered exactly by earcut? *)
-      let rings = Array.map (fun r -> (r.kx, r.ky)) rs in
-      if Topology.valid_on_grid rings then begin
-        st.grid_contacts.(cls) <- st.grid_contacts.(cls) + 1;
-        let gx = Array.concat (Array.to_list (Array.map fst rings)) and gy = Array.concat (Array.to_list (Array.map snd rings)) in
-        let starts = Array.make (Array.length rings + 1) 0 in
-        Array.iteri (fun k (rx, _) -> starts.(k + 1) <- starts.(k) + Array.length rx) rings;
-        if not (exact gx gy starts (earcut gx gy starts)) then st.grid_valid_inexact.(cls) <- st.grid_valid_inexact.(cls) + 1
-      end
-      else st.grid_invalid.(cls) <- st.grid_invalid.(cls) + 1
-    end;
-    let r =
-      if ring_invalid || meet then begin
-        let valid_kept =
-          Array.for_all
-            (fun r ->
-              let sx, sy = Lazy.force r.src in
-              self_intersects sx sy = Some false)
-            rs
-          && not (Lazy.force src_meet)
-        in
-        (* The whole rings differ from those of the vertices kept only where the cleanup
-           dropped vertices. *)
-        let valid_whole =
-          lazy
-            (any_dropped
-            && Array.for_all (fun r -> Lazy.force r.before = Some false) rs
-            && not (Lazy.force whole_meet))
-        in
-        if valid_kept then begin
-          st.fallback.(cls) <- st.fallback.(cls) + 1;
-          `Kept
-        end
-        else if Lazy.force valid_whole then begin
-          st.fallback.(cls) <- st.fallback.(cls) + 1;
-          st.fallback_whole.(cls) <- st.fallback_whole.(cls) + 1;
-          (* The rings before snapping one after the other, each vertex mapped to the
-             polygon's vertex kept it stands for (offsets of the rings kept). *)
-          let nw = Array.fold_left (fun n r -> n + Array.length (fst (Lazy.force r.whole))) 0 rs in
-          let wx = Array.make nw 0 and wy = Array.make nw 0 and into = Array.make nw 0 in
-          let wrings = Array.make (Array.length rs + 1) 0 in
-          let base = ref 0 in
-          Array.iteri
-            (fun j r ->
-              let rx, ry = Lazy.force r.whole in
-              let m = Array.length rx and o = wrings.(j) in
-              Array.blit rx 0 wx o m;
-              Array.blit ry 0 wy o m;
-              Array.iteri (fun i p -> into.(o + i) <- !base + p) (Lazy.force r.merged);
-              wrings.(j + 1) <- o + m;
-              base := !base + Array.length r.kx)
-            rs;
-          `Whole { wx; wy; wrings; into }
-        end
+    if (not ring_invalid) && not several then `No
+    else begin
+      let t0 = now_ns () in
+      let ring_made = Array.exists (fun r -> r.invalid = 1) rs in
+      let meet =
+        several
+        &&
+        match rings_meet (Array.map (fun r -> (r.kx, r.ky)) rs) with
+        | Some b -> b
+        | None ->
+            st.undecided.(cls) <- st.undecided.(cls) + 1;
+            false
+      in
+      let r =
+        if not (ring_invalid || meet) then `No
         else begin
-          st.invalid_before.(cls) <- st.invalid_before.(cls) + 1;
-          if ring_made || (meet && not (Lazy.force whole_meet)) then
-            st.invalid_before_made.(cls) <- st.invalid_before_made.(cls) + 1;
-          `No
+          let src_meet =
+            lazy
+              (several
+              &&
+              match rings_meet (Array.map (fun r -> Lazy.force r.src) rs) with Some false -> false | _ -> true)
+          in
+          (* The whole rings are those of the vertices kept unless the cleanup dropped some. *)
+          let any_dropped = Array.exists (fun r -> r.dropped) rs in
+          let whole_meet =
+            lazy
+              (if any_dropped then
+                 several
+                 &&
+                 match rings_meet (Array.map (fun r -> Lazy.force r.whole) rs) with Some false -> false | _ -> true
+               else Lazy.force src_meet)
+          in
+          (* Before snapping: the whole rings, as for a ring's own test in [part]. *)
+          if meet then
+            if Lazy.force whole_meet then st.rings_meet_before.(cls) <- st.rings_meet_before.(cls) + 1
+            else st.rings_meet.(cls) <- st.rings_meet.(cls) + 1;
+          (* Strictly invalid on the grid: valid there in the weaker sense of the repair
+             (point contacts allowed), and then covered exactly by earcut? *)
+          let rings = Array.map (fun r -> (r.kx, r.ky)) rs in
+          if Topology.valid_on_grid rings then begin
+            st.grid_contacts.(cls) <- st.grid_contacts.(cls) + 1;
+            let gx = Array.concat (Array.to_list (Array.map fst rings))
+            and gy = Array.concat (Array.to_list (Array.map snd rings)) in
+            let starts = Array.make (Array.length rings + 1) 0 in
+            Array.iteri (fun k (rx, _) -> starts.(k + 1) <- starts.(k) + Array.length rx) rings;
+            if not (exact gx gy starts (earcut gx gy starts)) then
+              st.grid_valid_inexact.(cls) <- st.grid_valid_inexact.(cls) + 1
+          end
+          else st.grid_invalid.(cls) <- st.grid_invalid.(cls) + 1;
+          let valid_kept =
+            Array.for_all
+              (fun r ->
+                let sx, sy = Lazy.force r.src in
+                match self_intersects sx sy with Some false -> true | _ -> false)
+              rs
+            && not (Lazy.force src_meet)
+          in
+          (* The whole rings differ from those of the vertices kept only where the cleanup
+             dropped vertices. *)
+          let valid_whole =
+            lazy
+              (any_dropped
+              && Array.for_all (fun r -> match Lazy.force r.before with Some false -> true | _ -> false) rs
+              && not (Lazy.force whole_meet))
+          in
+          if valid_kept then begin
+            st.fallback.(cls) <- st.fallback.(cls) + 1;
+            `Kept
+          end
+          else if Lazy.force valid_whole then begin
+            st.fallback.(cls) <- st.fallback.(cls) + 1;
+            st.fallback_whole.(cls) <- st.fallback_whole.(cls) + 1;
+            (* The rings before snapping one after the other, each vertex mapped to the
+               polygon's vertex kept it stands for (offsets of the rings kept). *)
+            let nw = Array.fold_left (fun n r -> n + Array.length (fst (Lazy.force r.whole))) 0 rs in
+            let wx = Array.make nw 0 and wy = Array.make nw 0 and into = Array.make nw 0 in
+            let wrings = Array.make (Array.length rs + 1) 0 in
+            let base = ref 0 in
+            Array.iteri
+              (fun j r ->
+                let rx, ry = Lazy.force r.whole in
+                let m = Array.length rx and o = wrings.(j) in
+                Array.blit rx 0 wx o m;
+                Array.blit ry 0 wy o m;
+                Array.iteri (fun i p -> into.(o + i) <- !base + p) (Lazy.force r.merged);
+                wrings.(j + 1) <- o + m;
+                base := !base + Array.length r.kx)
+              rs;
+            `Whole { wx; wy; wrings; into }
+          end
+          else begin
+            st.invalid_before.(cls) <- st.invalid_before.(cls) + 1;
+            if ring_made || (meet && not (Lazy.force whole_meet)) then
+              st.invalid_before_made.(cls) <- st.invalid_before_made.(cls) + 1;
+            `No
+          end
         end
-      end
-      else `No
-    in
-    st.diagnostic_ns <- st.diagnostic_ns + (now_ns () - t0);
-    r
+      in
+      st.diagnostic_ns <- st.diagnostic_ns + (now_ns () - t0);
+      r
+    end
   in
   if closed then
     for p = 0 to Array.length polygons - 2 do
@@ -1527,7 +1602,7 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
               List.filter_map
                 (fun k ->
                   let h = part k ~ring:true in
-                  if h = None then st.holes_dropped.(cls) <- st.holes_dropped.(cls) + 1;
+                  if Option.is_none h then st.holes_dropped.(cls) <- st.holes_dropped.(cls) + 1;
                   h)
                 (List.init (r1 - r0 - 1) (fun i -> r0 + 1 + i))
             in
@@ -1578,6 +1653,98 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) : shap
         whole_src = (match !wholes with [ w ] -> [| w |] | l -> Array.of_list (List.rev l));
       }
   end
+
+let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) as shape : shape) : snapped option =
+  let fill = Style.has_fill cls in
+  let n_pts = Array.length xs in
+  let gx = Array.make n_pts 0 and gy = Array.make n_pts 0 in
+  let frame = g.frame and quantum = g.quantum in
+  for i = 0 to n_pts - 1 do
+    Array.unsafe_set gx i (Float.to_int (Float.round (Map_pack.x_of_lon frame (Array.unsafe_get xs i) /. quantum)));
+    Array.unsafe_set gy i (Float.to_int (Float.round (Map_pack.y_of_lat frame (Array.unsafe_get ys i) /. quantum)))
+  done;
+  if (not closed) && Array.length parts = 2 && Array.unsafe_get parts 0 = 0 && Array.unsafe_get parts 1 = n_pts then begin
+    (* Fast path: single-part open line. *)
+    st.line_parts.(cls) <- st.line_parts.(cls) + 1;
+    let n, kx, ky =
+      match clean_line_opt gx gy with
+      | None -> (n_pts, gx, gy)
+      | Some kept ->
+          let n = Array.length kept in
+          ( n,
+            Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i)),
+            Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) )
+    in
+    st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
+    if n < 2 then begin
+      st.line_parts_dropped.(cls) <- st.line_parts_dropped.(cls) + 1;
+      st.features_dropped.(cls) <- st.features_dropped.(cls) + 1;
+      None
+    end
+    else
+      Some { shape = (false, kx, ky, [| 0; n |], [| 0 |]); src_x = [||]; src_y = [||]; flagged = [||]; whole_src = [||] }
+  end
+  else if
+    closed && Array.length polygons = 2 && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1
+    && Array.length parts = 2 && Array.unsafe_get parts 0 = 0 && Array.unsafe_get parts 1 = n_pts
+  then begin
+    (* Fast path: single-ring polygon (most buildings and fills). *)
+    let n, kx, ky =
+      match Topology.clean_ring_opt gx gy with
+      | None -> (n_pts, gx, gy)
+      | Some kept ->
+          let n = Array.length kept in
+          ( n,
+            Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i)),
+            Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) )
+    in
+    if n < 3 || ring_area2 kx ky 0 n = 0 then begin
+      st.rings.(cls) <- st.rings.(cls) + 1;
+      st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
+      st.rings_dropped.(cls) <- st.rings_dropped.(cls) + 1;
+      st.features_dropped.(cls) <- st.features_dropped.(cls) + 1;
+      None
+    end
+    else if not fill then begin
+      st.rings.(cls) <- st.rings.(cls) + 1;
+      st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
+      Some
+        {
+          shape = (true, kx, ky, [| 0; n |], [| 0; 1 |]);
+          src_x = [||];
+          src_y = [||];
+          flagged = [| false |];
+          whole_src = [| None |];
+        }
+    end
+    else
+      match if n = 3 then Some false else Spatial_geom.Predicates.ring_self_intersects_arrays kx ky n with
+      | Some false ->
+          st.rings.(cls) <- st.rings.(cls) + 1;
+          st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
+          Some
+            {
+              shape = (true, kx, ky, [| 0; n |], [| 0; 1 |]);
+              src_x = [||];
+              src_y = [||];
+              flagged = [| false |];
+              whole_src = [| None |];
+            }
+      | None ->
+          st.rings.(cls) <- st.rings.(cls) + 1;
+          st.vertices_removed.(cls) <- st.vertices_removed.(cls) + (n_pts - n);
+          st.undecided.(cls) <- st.undecided.(cls) + 1;
+          Some
+            {
+              shape = (true, kx, ky, [| 0; n |], [| 0; 1 |]);
+              src_x = [||];
+              src_y = [||];
+              flagged = [| false |];
+              whole_src = [| None |];
+            }
+      | Some true -> snap_full_general st ~cls ~fill shape gx gy
+  end
+  else snap_full_general st ~cls ~fill shape gx gy
 
 let snap g st ~cls shape = Option.map (fun s -> s.shape) (snap_full g st ~cls shape)
 
@@ -1649,8 +1816,8 @@ let row_error ((_, xs, ys, parts, polygons) : shape) tris =
 (* The triangles the chunk builder gives a row: [fallback] when there are, else earcut on
    its points (Build.triangles on the whole row, as Chunk_build). *)
 let row_tris ((_, xs, ys, parts, polygons) : shape) fallback =
-  if fallback <> [||] then fallback
-  else Array.of_list (Build.triangles (Array.to_list xs) (Array.to_list ys) (Array.to_list parts) (Array.to_list polygons))
+  if Array.length fallback > 0 then fallback
+  else Build.triangles_arrays xs ys parts polygons
 
 (* The triangles of a row whose polygon [p] has the source [src p] ({!fallback_polygon};
    [None]: earcut on the grid points, as the chunk builder does), or [[||]] when no
@@ -1687,18 +1854,20 @@ let row_triangles st ~cls ((_, xs, ys, parts, polygons) : shape) src =
    vertex inside matches none. *)
 let piece_sources g (sn : snapped) ~wp ~(rect : Clip.rect) ((_, xs, ys, parts, polygons) : shape) p =
   let _, wxs, wys, wparts, wpolys = sn.shape in
-  let ring_of = Hashtbl.create 64 in
-  let tbl = Hashtbl.create 256 in
-  for k = wpolys.(wp) to wpolys.(wp + 1) - 1 do
+  let wr0 = wpolys.(wp) and wr1 = wpolys.(wp + 1) in
+  let wv0 = wparts.(wr0) and wv1 = wparts.(wr1) in
+  let ring_of = Array.make (wv1 - wv0) 0 in
+  let tbl = Int_pair_tbl.create (max 16 (wv1 - wv0)) in
+  for k = wr0 to wr1 - 1 do
     for v = wparts.(k) to wparts.(k + 1) - 1 do
-      Hashtbl.replace ring_of v k;
-      Hashtbl.add tbl (wxs.(v), wys.(v)) v
+      Array.unsafe_set ring_of (v - wv0) k;
+      Int_pair_tbl.add tbl (wxs.(v), wys.(v)) v
     done
   done;
   (* Steps along its ring from [a] to [b] (forward), [max_int] on another ring. *)
   let dist a b =
-    let k = Hashtbl.find ring_of a in
-    if Hashtbl.find ring_of b <> k then max_int
+    let k = Array.unsafe_get ring_of (a - wv0) in
+    if Array.unsafe_get ring_of (b - wv0) <> k then max_int
     else
       let n = wparts.(k + 1) - wparts.(k) in
       (b - a + n) mod n
@@ -1711,7 +1880,7 @@ let piece_sources g (sn : snapped) ~wp ~(rect : Clip.rect) ((_, xs, ys, parts, p
     for k = r0 to r1 - 1 do
       let a = parts.(k) and n = parts.(k + 1) - parts.(k) in
       let border v = xs.(v) = rect.xmin || xs.(v) = rect.xmax || ys.(v) = rect.ymin || ys.(v) = rect.ymax in
-      let cands v = Hashtbl.find_all tbl (xs.(v), ys.(v)) in
+      let cands v = Int_pair_tbl.find_all tbl (xs.(v), ys.(v)) in
       (* Start at a vertex inside the cell with one candidate. *)
       let start = ref (-1) in
       for i = n - 1 downto 0 do
@@ -1872,7 +2041,7 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
                                 end
                                 else None)
                           in
-                          if t <> [||] then st.fallback_pieces.(cls) <- st.fallback_pieces.(cls) + 1;
+                          if Array.length t > 0 then st.fallback_pieces.(cls) <- st.fallback_pieces.(cls) + 1;
                           (piece, t)
                       | _ -> (piece, [||]))
                     pieces

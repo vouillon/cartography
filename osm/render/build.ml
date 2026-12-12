@@ -491,6 +491,103 @@ let triangles lons lats rings polygons =
       else triangles_general lons lats rings polygons
   | _ -> triangles_general lons lats rings polygons
 
+let triangles_arrays_general (lons : int array) (lats : int array) (rings : int array)
+    (polygons : int array) =
+  let module A = Bigarray.Array1 in
+  let n = Array.length lons in
+  if Array.length lats <> n then invalid_arg "Coords.of_arrays: lengths differ";
+  let sc = Domain.DLS.get tri_dls in
+  let xs, ys =
+    if n <= tri_scratch_max_retain then begin
+      if A.dim sc.xs < n then begin
+        let cap = ref (max 256 (A.dim sc.xs)) in
+        while !cap < n do
+          cap := 2 * !cap
+        done;
+        let cap = min !cap tri_scratch_max_retain in
+        sc.xs <- Engine_buffer.create Engine_buffer.int32 cap;
+        sc.ys <- Engine_buffer.create Engine_buffer.int32 cap
+      end;
+      (sc.xs, sc.ys)
+    end
+    else (Engine_buffer.create Engine_buffer.int32 n, Engine_buffer.create Engine_buffer.int32 n)
+  in
+  for i = 0 to n - 1 do
+    let x = Array.unsafe_get lons i and y = Array.unsafe_get lats i in
+    if not (fits_i32 x && fits_i32 y) then invalid_arg "Coords.of_arrays: value out of int32 range";
+    A.unsafe_set xs i (Int32.of_int x);
+    A.unsafe_set ys i (Int32.of_int y)
+  done;
+  let out = sc.out in
+  Geom.Ints.clear out;
+  let np = Array.length polygons - 1 in
+  if np = 1 && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1 then begin
+    let nr = Array.length rings - 1 in
+    if nr = 1 && Array.unsafe_get rings 0 = 0 then
+      Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len:(Array.unsafe_get rings 1) ~rings out
+    else if nr > 0 then begin
+      let v0 = Array.unsafe_get rings 0 and v1 = Array.unsafe_get rings nr in
+      let sub_r =
+        if v0 = 0 then rings else Array.init (nr + 1) (fun k -> Array.unsafe_get rings k - v0)
+      in
+      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+    end
+  end
+  else
+    for p = 0 to np - 1 do
+      let r0 = Array.unsafe_get polygons p and r1 = Array.unsafe_get polygons (p + 1) in
+      let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
+      let sub_r = Array.init (r1 - r0 + 1) (fun k -> Array.unsafe_get rings (r0 + k) - v0) in
+      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+    done;
+  Geom.Ints.to_array out
+
+let triangles_arrays (lons : int array) (lats : int array) (rings : int array)
+    (polygons : int array) =
+  let n = Array.length lons in
+  if
+    n = 3 && Array.length lats = 3 && Array.length polygons = 2 && Array.length rings = 2
+    && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1
+    && Array.unsafe_get rings 0 = 0 && Array.unsafe_get rings 1 = 3
+  then
+    let x0 = Array.unsafe_get lons 0
+    and x1 = Array.unsafe_get lons 1
+    and x2 = Array.unsafe_get lons 2 in
+    let y0 = Array.unsafe_get lats 0
+    and y1 = Array.unsafe_get lats 1
+    and y2 = Array.unsafe_get lats 2 in
+    if fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 then
+      let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
+      if o > 0 then [| 1; 2; 0 |] else if o < 0 then [| 1; 0; 2 |] else [||]
+    else triangles_arrays_general lons lats rings polygons
+  else if
+    n = 4 && Array.length lats = 4 && Array.length polygons = 2 && Array.length rings = 2
+    && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1
+    && Array.unsafe_get rings 0 = 0 && Array.unsafe_get rings 1 = 4
+  then
+    let x0 = Array.unsafe_get lons 0
+    and x1 = Array.unsafe_get lons 1
+    and x2 = Array.unsafe_get lons 2
+    and x3 = Array.unsafe_get lons 3 in
+    let y0 = Array.unsafe_get lats 0
+    and y1 = Array.unsafe_get lats 1
+    and y2 = Array.unsafe_get lats 2
+    and y3 = Array.unsafe_get lats 3 in
+    if
+      fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3 && fits_i32 y0 && fits_i32 y1
+      && fits_i32 y2 && fits_i32 y3
+    then
+      let module P = Spatial_geom.Predicates in
+      let o0 = P.orient x0 y0 x1 y1 x2 y2 in
+      let o1 = P.orient x1 y1 x2 y2 x3 y3 in
+      let o2 = P.orient x2 y2 x3 y3 x0 y0 in
+      let o3 = P.orient x3 y3 x0 y0 x1 y1 in
+      if o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0 then [| 2; 3; 0; 0; 1; 2 |]
+      else if o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0 then [| 1; 0; 3; 3; 2; 1 |]
+      else triangles_arrays_general lons lats rings polygons
+    else triangles_arrays_general lons lats rings polygons
+  else triangles_arrays_general lons lats rings polygons
+
 let triangulate =
   E.func "triangulate" Type.(list int)
     [

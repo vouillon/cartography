@@ -75,7 +75,7 @@ let to_bytes_with ~blit ~magic ~version sections =
       if String.length n = 0 || String.length n > name_len then
         invalid_arg ("Container.to_bytes: bad section name " ^ n))
     names;
-  if List.length (List.sort_uniq compare names) <> List.length names then
+  if List.length (List.sort_uniq String.compare names) <> List.length names then
     invalid_arg "Container.to_bytes: duplicate section names";
   let table_end = header_len + (entry_len * List.length sections) in
   let placed, file_len =

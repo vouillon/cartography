@@ -161,8 +161,6 @@ let check t =
 
 (* ---- Writing ---- *)
 
-let zigzag_values a = Array.map Bp32.zigzag32 a
-
 let to_bytes t =
   check t;
   let h = t.head in
@@ -185,8 +183,8 @@ let to_bytes t =
     [
       Bp32.encode t.part_lens;
       Bp32.encode_multi_parts t.multi_parts;
-      Rice32.encode (zigzag_values t.anchors);
-      Rice32.encode (zigzag_values t.deltas);
+      Rice32.encode_zigzag t.anchors;
+      Rice32.encode_zigzag t.deltas;
       t.coded.topology;
       t.coded.bits;
     ]
