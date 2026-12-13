@@ -5685,11 +5685,33 @@ fn rice_bit_len32(v: u32) -> usize {
 }
 
 #[inline(always)]
-fn rice_cost(blk: &[u32; 32], m: usize, k: usize, limit: u32) -> u32 {
+fn rice_cost_no_esc(blk: &[u32; 32], m: usize, k: usize) -> u32 {
+    let mut qsum = 0u32;
+    let sh = k as u32;
+    if m == 32 {
+        for i in 0..32 {
+            qsum += blk[i] >> sh;
+        }
+    } else {
+        for i in 0..m {
+            qsum += blk[i] >> sh;
+        }
+    }
+    (((m * k + 7) & !7) + m) as u32 + qsum
+}
+
+#[inline(always)]
+fn rice_cost(blk: &[u32; 32], m: usize, o: u32, k: usize, limit: u32) -> u32 {
+    if k >= 32 {
+        return (((m * k + 7) & !7) + m) as u32;
+    }
+    if (o >> k) < 16 {
+        return rice_cost_no_esc(blk, m, k);
+    }
     let mut bits = ((m * k + 7) & !7) as u32;
     let mut i = 0usize;
     while i < m && bits <= limit {
-        let q = ((blk[i] as u64) >> k) as u32;
+        let q = blk[i] >> k;
         bits += if q < 16 {
             q + 1
         } else {
@@ -5719,7 +5741,7 @@ fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -
     }
     let guess = w.min(rice_bit_len32(sum));
     let mut best = guess;
-    let mut best_bits = rice_cost(blk, m, guess, u32::MAX);
+    let mut best_bits = rice_cost(blk, m, o, guess, u32::MAX);
 
     let try_k = |k: usize, best: &mut usize, best_bits: &mut u32| {
         let limit = if k < *best { *best_bits } else { *best_bits - 1 };
@@ -5732,7 +5754,7 @@ fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -
             + (cnt[k + 4] << 3)
             + 22 * suf[k + 5];
         if lb <= limit {
-            let c = if k + 1 >= w { lb } else { rice_cost(blk, m, k, limit) };
+            let c = if k + 1 >= w { lb } else { rice_cost(blk, m, o, k, limit) };
             if c <= limit {
                 *best = k;
                 *best_bits = c;
@@ -5789,8 +5811,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
         sc.out.clear();
 
         if len > 0 {
-            sc.unary.reserve((len / 2) + 16);
-            sc.blocks.reserve((len * 2) + 16);
+            sc.unary.reserve((len / 2) + 80);
+            sc.blocks.reserve((len * 2) + 144);
         }
 
         let mut u_acc: u64 = 0;
@@ -5804,97 +5826,198 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
             let m = 32usize.min(len - first);
             let mut o: u32 = 0;
             let mut sum: u32 = 0;
+            let mut bad: i64 = 0;
             let mut cnt = [0u32; 38];
             for j in 0..m {
                 let d = unsafe { *src_tagged.add(first + j) } >> 1;
-                if d < -(1i64 << 31) || d >= (1i64 << 31) {
-                    return -2;
-                }
+                bad |= d ^ ((d as i32) as i64);
                 let z = ((d << 1) ^ (d >> 31)) as u32;
                 blk[j] = z;
                 o |= z;
                 sum += z >> 5;
                 cnt[rice_bit_len32(z)] += 1;
             }
+            if bad != 0 {
+                return -2;
+            }
             let k = rice_choose_k(&blk, m, o, sum, &cnt);
-            sc.blocks.push(k as u8);
+
+            // Reserve exact per-block upper bounds once so inner loops write without Vec checks.
+            sc.unary.reserve(80);
+            sc.blocks.reserve(140);
+            let mut u_len = sc.unary.len();
+            let u_ptr = sc.unary.as_mut_ptr();
+            let mut b_len = sc.blocks.len();
+            let b_ptr = sc.blocks.as_mut_ptr();
+            unsafe {
+                *b_ptr.add(b_len) = k as u8;
+            }
+            b_len += 1;
 
             if k == 0 {
-                for j in 0..m {
-                    let q = blk[j];
-                    let c = q.min(16) as usize;
-                    u_acc |= 1u64 << (u_bits + c);
-                    u_bits += c + 1;
-                    if u_bits >= 32 {
-                        sc.unary.extend_from_slice(&(u_acc as u32).to_le_bytes());
-                        u_acc >>= 32;
-                        u_bits -= 32;
-                    }
-                    if q >= 16 {
-                        let d = q - 16;
-                        let l = rice_bit_len32(d);
-                        e_acc |= (l as u64) << e_bits;
-                        e_bits += 6;
-                        if e_bits >= 32 {
-                            sc.esc.extend_from_slice(&(e_acc as u32).to_le_bytes());
-                            e_acc >>= 32;
-                            e_bits -= 32;
+                if o < 16 {
+                    for j in 0..m {
+                        let c = blk[j] as usize;
+                        u_acc |= 1u64 << (u_bits + c);
+                        u_bits += c + 1;
+                        if u_bits >= 32 {
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                            }
+                            u_len += 4;
+                            u_acc >>= 32;
+                            u_bits -= 32;
                         }
-                        if l > 0 {
-                            e_acc |= (d as u64) << e_bits;
-                            e_bits += l;
+                    }
+                } else {
+                    for j in 0..m {
+                        let q = blk[j];
+                        let c = q.min(16) as usize;
+                        u_acc |= 1u64 << (u_bits + c);
+                        u_bits += c + 1;
+                        if u_bits >= 32 {
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                            }
+                            u_len += 4;
+                            u_acc >>= 32;
+                            u_bits -= 32;
+                        }
+                        if q >= 16 {
+                            let d = q - 16;
+                            let l = rice_bit_len32(d);
+                            e_acc |= (l as u64) << e_bits;
+                            e_bits += 6;
                             if e_bits >= 32 {
                                 sc.esc.extend_from_slice(&(e_acc as u32).to_le_bytes());
                                 e_acc >>= 32;
                                 e_bits -= 32;
                             }
+                            if l > 0 {
+                                e_acc |= (d as u64) << e_bits;
+                                e_bits += l;
+                                if e_bits >= 32 {
+                                    sc.esc.extend_from_slice(&(e_acc as u32).to_le_bytes());
+                                    e_acc >>= 32;
+                                    e_bits -= 32;
+                                }
+                            }
                         }
                     }
+                }
+            } else if k == 32 {
+                // Every q = 0: emit m one-bits to unary and raw u32s to blocks.
+                let ones = if m == 32 { 0xffff_ffffu64 } else { (1u64 << m) - 1 };
+                u_acc |= ones << u_bits;
+                u_bits += m;
+                if u_bits >= 32 {
+                    unsafe {
+                        (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                    }
+                    u_len += 4;
+                    u_acc >>= 32;
+                    u_bits -= 32;
+                }
+                for j in 0..m {
+                    unsafe {
+                        (b_ptr.add(b_len) as *mut u32).write_unaligned(blk[j].to_le());
+                    }
+                    b_len += 4;
                 }
             } else {
-                let mask: u64 = if k >= 32 { 0xffff_ffff } else { (1u64 << k) - 1 };
+                let mask: u64 = (1u64 << k) - 1;
                 let mut b_acc: u64 = 0;
                 let mut b_bits: usize = 0;
-                for j in 0..m {
-                    let v = blk[j];
-                    let q = ((v as u64) >> k) as u32;
-                    b_acc |= ((v as u64) & mask) << b_bits;
-                    b_bits += k;
-                    if b_bits >= 32 {
-                        sc.blocks.extend_from_slice(&(b_acc as u32).to_le_bytes());
-                        b_acc >>= 32;
-                        b_bits -= 32;
-                    }
-                    let c = q.min(16) as usize;
-                    u_acc |= 1u64 << (u_bits + c);
-                    u_bits += c + 1;
-                    if u_bits >= 32 {
-                        sc.unary.extend_from_slice(&(u_acc as u32).to_le_bytes());
-                        u_acc >>= 32;
-                        u_bits -= 32;
-                    }
-                    if q >= 16 {
-                        let d = q - 16;
-                        let l = rice_bit_len32(d);
-                        e_acc |= (l as u64) << e_bits;
-                        e_bits += 6;
-                        if e_bits >= 32 {
-                            sc.esc.extend_from_slice(&(e_acc as u32).to_le_bytes());
-                            e_acc >>= 32;
-                            e_bits -= 32;
+                if (o >> k) < 16 {
+                    for j in 0..m {
+                        let v = blk[j];
+                        let c = (v >> k) as usize;
+                        b_acc |= ((v as u64) & mask) << b_bits;
+                        b_bits += k;
+                        if b_bits >= 32 {
+                            unsafe {
+                                (b_ptr.add(b_len) as *mut u32).write_unaligned((b_acc as u32).to_le());
+                            }
+                            b_len += 4;
+                            b_acc >>= 32;
+                            b_bits -= 32;
                         }
-                        if l > 0 {
-                            e_acc |= (d as u64) << e_bits;
-                            e_bits += l;
+                        u_acc |= 1u64 << (u_bits + c);
+                        u_bits += c + 1;
+                        if u_bits >= 32 {
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                            }
+                            u_len += 4;
+                            u_acc >>= 32;
+                            u_bits -= 32;
+                        }
+                    }
+                } else {
+                    for j in 0..m {
+                        let v = blk[j];
+                        let q = v >> k;
+                        b_acc |= ((v as u64) & mask) << b_bits;
+                        b_bits += k;
+                        if b_bits >= 32 {
+                            unsafe {
+                                (b_ptr.add(b_len) as *mut u32).write_unaligned((b_acc as u32).to_le());
+                            }
+                            b_len += 4;
+                            b_acc >>= 32;
+                            b_bits -= 32;
+                        }
+                        let c = q.min(16) as usize;
+                        u_acc |= 1u64 << (u_bits + c);
+                        u_bits += c + 1;
+                        if u_bits >= 32 {
+                            unsafe {
+                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                            }
+                            u_len += 4;
+                            u_acc >>= 32;
+                            u_bits -= 32;
+                        }
+                        if q >= 16 {
+                            let d = q - 16;
+                            let l = rice_bit_len32(d);
+                            e_acc |= (l as u64) << e_bits;
+                            e_bits += 6;
                             if e_bits >= 32 {
                                 sc.esc.extend_from_slice(&(e_acc as u32).to_le_bytes());
                                 e_acc >>= 32;
                                 e_bits -= 32;
                             }
+                            if l > 0 {
+                                e_acc |= (d as u64) << e_bits;
+                                e_bits += l;
+                                if e_bits >= 32 {
+                                    sc.esc.extend_from_slice(&(e_acc as u32).to_le_bytes());
+                                    e_acc >>= 32;
+                                    e_bits -= 32;
+                                }
+                            }
                         }
                     }
                 }
-                rice_flush_bits(&mut sc.blocks, b_acc, b_bits);
+                while b_bits >= 8 {
+                    unsafe {
+                        *b_ptr.add(b_len) = (b_acc & 0xff) as u8;
+                    }
+                    b_len += 1;
+                    b_acc >>= 8;
+                    b_bits -= 8;
+                }
+                if b_bits > 0 {
+                    unsafe {
+                        *b_ptr.add(b_len) = b_acc as u8;
+                    }
+                    b_len += 1;
+                }
+            }
+            unsafe {
+                sc.unary.set_len(u_len);
+                sc.blocks.set_len(b_len);
             }
             first += m;
         }
