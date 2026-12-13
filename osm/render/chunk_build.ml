@@ -412,6 +412,11 @@ let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
     c.c_nf <- nf1
   end
 
+external rust_tri_fast_walk_i32 :
+  Engine_buffer.int32s -> (int[@untagged]) -> (int[@untagged]) -> int array -> (int[@untagged])
+  = "caml_osmg_tri_fast_walk_i32_byte" "caml_osmg_tri_fast_walk_i32"
+[@@noalloc]
+
 let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.t =
   let x0 = int_of_float bx0 and y0 = int_of_float by0 and x1 = int_of_float bx1 and y1 = int_of_float by1 in
   let oxq = Float.to_int (Float.round (float (x0 + x1) /. 2.))
@@ -528,7 +533,7 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
   let part_lens = Array.make !n_parts_tot 0 in
   let deltas = Array.make (2 * (!n_stored_tot - nf)) 0 in
   let multi_parts = Array.make !n_multi (0, 0) in
-  let writer = Tri_codec.writer () in
+  let writer = Tri_codec.writer ~fast_walk_i32:rust_tri_fast_walk_i32 () in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   let pl_idx = ref 0 and dl_idx = ref 0 and mp_idx = ref 0 in
   let at_buf = ref [||] and remap_buf = ref [||] in

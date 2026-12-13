@@ -69,7 +69,17 @@ val failures : failure list
 type writer
 (** The two streams of one chunk, being written. *)
 
-val writer : unit -> writer
+type fast_walk_i32_fn =
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  int ->
+  int array ->
+  int
+(** Optional native fast-path hook for {!add_feature_i32_sub}: given [(tris, off, nt, masks_buf)],
+    writes [nt] 2-bit masks into [masks_buf.(0 .. nt - 1)] and returns [1] (forward walk),
+    [-1] (reversed walk), or [0] (fall back to general encoder). *)
+
+val writer : ?fast_walk_i32:fast_walk_i32_fn -> unit -> writer
 
 val add_feature : writer -> int array -> failure option
 (** [add_feature w tris]: appends a feature, given its triangles (three points per

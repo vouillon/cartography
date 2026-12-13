@@ -14,63 +14,14 @@ type ring = int array * int array
 
 (* ---- Validity ---- *)
 
+external rust_rings_meet : ring array -> (int[@untagged]) = "caml_osmg_rings_meet_byte" "caml_osmg_rings_meet" [@@noalloc]
+
 (* Two different rings of a polygon meeting (touching or crossing), [None]: undecided
    within the work budget (pairs of edges examined, [64 n + 1024]). A sweep over the edges
    sorted by their smallest [x], each compared with the earlier ones whose [x] range
    reaches it; edges of the same ring are not compared. *)
 let rings_meet (rings : ring array) =
-  let n = Array.fold_left (fun n (xs, _) -> n + Array.length xs) 0 rings in
-  let er = Array.make n 0 and ea = Array.make n 0 and eb = Array.make n 0 in
-  let ex = Array.make (2 * n) 0 and ey = Array.make (2 * n) 0 in
-  let x0 = Array.make n 0 and x1 = Array.make n 0 and y0 = Array.make n 0 and y1 = Array.make n 0 in
-  let e = ref 0 in
-  Array.iteri
-    (fun r (xs, ys) ->
-      let m = Array.length xs in
-      for i = 0 to m - 1 do
-        let j = if i = m - 1 then 0 else i + 1 in
-        let k = !e in
-        er.(k) <- r;
-        ea.(k) <- 2 * k;
-        eb.(k) <- (2 * k) + 1;
-        ex.(2 * k) <- xs.(i);
-        ey.(2 * k) <- ys.(i);
-        ex.((2 * k) + 1) <- xs.(j);
-        ey.((2 * k) + 1) <- ys.(j);
-        x0.(k) <- min xs.(i) xs.(j);
-        x1.(k) <- max xs.(i) xs.(j);
-        y0.(k) <- min ys.(i) ys.(j);
-        y1.(k) <- max ys.(i) ys.(j);
-        incr e
-      done)
-    rings;
-  let order = Array.init n Fun.id in
-  Int_sort.sort_by_key order x0 n;
-  let active = Array.make n 0 and m = ref 0 and budget = ref ((64 * n) + 1024) in
-  let exception Found of bool option in
-  try
-    Array.iter
-      (fun k ->
-        let w = ref 0 in
-        for i = 0 to !m - 1 do
-          let f = active.(i) in
-          if x1.(f) >= x0.(k) then begin
-            active.(!w) <- f;
-            incr w;
-            if er.(f) <> er.(k) && y1.(f) >= y0.(k) && y0.(f) <= y1.(k) then begin
-              decr budget;
-              if !budget < 0 then raise (Found None);
-              if Pr.segments_intersect ex.(ea.(f)) ey.(ea.(f)) ex.(eb.(f)) ey.(eb.(f)) ex.(ea.(k)) ey.(ea.(k)) ex.(eb.(k)) ey.(eb.(k))
-              then raise (Found (Some true))
-            end
-          end
-        done;
-        m := !w;
-        active.(!m) <- k;
-        incr m)
-      order;
-    Some false
-  with Found r -> r
+  match rust_rings_meet rings with 0 -> Some false | 1 -> Some true | _ -> None
 
 (* Where a point is against a ring (vertices [idx.(0 .. m - 1)] of [xs], [ys]): 1 inside, 0
    on the boundary, -1 outside. Crossing number, half-open on [y], exact orientation. *)

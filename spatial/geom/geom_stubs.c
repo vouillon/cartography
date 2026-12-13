@@ -67,6 +67,14 @@ extern void osmk_project_grid_tagged(
     intptr_t *gx_tagged, intptr_t *gy_tagged, uintptr_t n,
     double origin_x, double origin_y, double quantum);
 
+extern void osmk_rings_meet_reset(uintptr_t total_edges);
+extern void osmk_rings_meet_push_tagged(
+    uint32_t ring, const intptr_t *xs_tagged, const intptr_t *ys_tagged, uintptr_t m);
+extern int32_t osmk_rings_meet_run(void);
+
+extern int32_t osmk_tri_fast_walk_i32(
+    const int32_t *tris, uintptr_t nt, intptr_t *masks_tagged);
+
 /* Helper to get a non-volatile pointer to OCaml int array elements inside
    a [@@noalloc] stub (where no GC or concurrent OCaml write to this array occurs). */
 static inline const intptr_t *int_array_cptr(value arr, mlsize_t pos)
@@ -450,4 +458,53 @@ value caml_osmg_project_grid_tagged_byte(value *argv, int argn)
   return caml_osmg_project_grid_tagged(
       argv[0], argv[1], argv[2], argv[3],
       Double_val(argv[4]), Double_val(argv[5]), Double_val(argv[6]));
+}
+
+/* ---- Topology.rings_meet ---- */
+
+intnat caml_osmg_rings_meet(value rings)
+{
+  mlsize_t nr = Wosize_val(rings);
+  if (nr < 2) return 0;
+  uintptr_t total = 0;
+  for (mlsize_t r = 0; r < nr; r++) {
+    value pair = Field(rings, r);
+    total += (uintptr_t)Wosize_val(Field(pair, 0));
+  }
+  if (total < 2) return 0;
+  osmk_rings_meet_reset(total);
+  for (mlsize_t r = 0; r < nr; r++) {
+    value pair = Field(rings, r);
+    value xs = Field(pair, 0);
+    value ys = Field(pair, 1);
+    mlsize_t m = Wosize_val(xs);
+    if (m > 0) {
+      osmk_rings_meet_push_tagged(
+          (uint32_t)r, int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)m);
+    }
+  }
+  return (intnat)osmk_rings_meet_run();
+}
+
+value caml_osmg_rings_meet_byte(value rings)
+{
+  return Val_long(caml_osmg_rings_meet(rings));
+}
+
+/* ---- Tri_codec fast walk on int32 Bigarray ---- */
+
+intnat caml_osmg_tri_fast_walk_i32(value tris_ba, intnat off, intnat nt, value masks_arr)
+{
+  if (nt < 3 || off < 0) return 0;
+  intnat dim = Caml_ba_array_val(tris_ba)->dim[0];
+  if (off + 3 * nt > dim || (mlsize_t)nt > Wosize_val(masks_arr)) return 0;
+  const int32_t *p = (const int32_t *)Caml_ba_data_val(tris_ba) + off;
+  return (intnat)osmk_tri_fast_walk_i32(p, (uintptr_t)nt, int_array_mptr(masks_arr, 0));
+}
+
+value caml_osmg_tri_fast_walk_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_tri_fast_walk_i32(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3]));
 }

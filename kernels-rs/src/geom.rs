@@ -5025,6 +5025,372 @@ unsafe fn project_grid_tagged_avx2(
     }
 }
 
+// ---- Fast multi-ring intersection sweep (Topology.rings_meet) ----
+
+#[derive(Clone, Copy)]
+struct RingsMeetEdge {
+    x0: i64,
+    x1: i64,
+    y0: i64,
+    y1: i64,
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    ring: u32,
+    idx: u32,
+}
+
+struct RingsMeetState {
+    edges: Vec<RingsMeetEdge>,
+    active: Vec<usize>,
+}
+
+impl RingsMeetState {
+    fn new() -> Self {
+        Self {
+            edges: Vec::new(),
+            active: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static RINGS_MEET: RefCell<RingsMeetState> = RefCell::new(RingsMeetState::new());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn osmk_rings_meet_reset(total_edges: usize) {
+    RINGS_MEET.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.edges.clear();
+        let cap = st.edges.capacity();
+        if cap < total_edges {
+            st.edges.reserve(total_edges - cap);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_rings_meet_push_tagged(
+    ring: u32,
+    xs_tagged: *const isize,
+    ys_tagged: *const isize,
+    m: usize,
+) {
+    if m == 0 {
+        return;
+    }
+    RINGS_MEET.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let mut base_idx = st.edges.len() as u32;
+        for i in 0..m {
+            let j = if i + 1 == m { 0 } else { i + 1 };
+            let ax = unsafe { (*xs_tagged.add(i)) >> 1 } as i64;
+            let ay = unsafe { (*ys_tagged.add(i)) >> 1 } as i64;
+            let bx = unsafe { (*xs_tagged.add(j)) >> 1 } as i64;
+            let by = unsafe { (*ys_tagged.add(j)) >> 1 } as i64;
+            let (x0, x1) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+            let (y0, y1) = if ay <= by { (ay, by) } else { (by, ay) };
+            st.edges.push(RingsMeetEdge {
+                x0,
+                x1,
+                y0,
+                y1,
+                ax,
+                ay,
+                bx,
+                by,
+                ring,
+                idx: base_idx,
+            });
+            base_idx += 1;
+        }
+    });
+}
+
+/// Runs the sweep-line test for two distinct rings touching or crossing.
+/// Returns: 0 = false (disjoint), 1 = true (meet), -1 = undecided (budget exhausted).
+#[unsafe(no_mangle)]
+pub extern "C" fn osmk_rings_meet_run() -> i32 {
+    RINGS_MEET.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let RingsMeetState { edges, active } = &mut *st;
+        let n = edges.len();
+        if n < 2 {
+            return 0;
+        }
+        edges.sort_unstable_by_key(|e| (e.x0, e.idx));
+        active.clear();
+        let acap = active.capacity();
+        if acap < n {
+            active.reserve(n - acap);
+        }
+        let mut budget: i64 = (64 * (n as i64)) + 1024;
+        for k in 0..n {
+            let ek = unsafe { *edges.get_unchecked(k) };
+            let mut w = 0usize;
+            let cur_m = active.len();
+            for i in 0..cur_m {
+                let f = unsafe { *active.get_unchecked(i) };
+                let ef = unsafe { *edges.get_unchecked(f) };
+                if ef.x1 >= ek.x0 {
+                    unsafe { *active.get_unchecked_mut(w) = f };
+                    w += 1;
+                    if ef.ring != ek.ring && ef.y1 >= ek.y0 && ef.y0 <= ek.y1 {
+                        budget -= 1;
+                        if budget < 0 {
+                            return -1;
+                        }
+                        if segments_intersect_no_bbox(
+                            ef.ax, ef.ay, ef.bx, ef.by, ek.ax, ek.ay, ek.bx, ek.by,
+                        ) {
+                            return 1;
+                        }
+                    }
+                }
+            }
+            active.truncate(w);
+            active.push(k);
+        }
+        0
+    })
+}
+
+// ---- Fast triangulation walk encoder (Tri_codec.try_fast_walk_i32_sub) ----
+
+struct TriWalkState {
+    ht_key: Vec<u64>,
+    ht_val: Vec<u32>,
+    ht_gen: Vec<u32>,
+    epoch: u32,
+    stack: Vec<u64>,
+}
+
+impl TriWalkState {
+    fn new() -> Self {
+        Self {
+            ht_key: vec![0; 64],
+            ht_val: vec![0; 64],
+            ht_gen: vec![0; 64],
+            epoch: 0,
+            stack: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn ht_reset(&mut self, min_cap: usize) -> usize {
+        if self.ht_gen.len() < min_cap {
+            let mut cap = 64usize;
+            while cap < min_cap {
+                cap <<= 1;
+            }
+            self.ht_key.resize(cap, 0);
+            self.ht_val.resize(cap, 0);
+            self.ht_gen.clear();
+            self.ht_gen.resize(cap, 0);
+            self.epoch = 1;
+        } else {
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.ht_gen.fill(0);
+                self.epoch = 1;
+            }
+        }
+        self.ht_gen.len() - 1
+    }
+}
+
+thread_local! {
+    static TRI_WALK: RefCell<TriWalkState> = RefCell::new(TriWalkState::new());
+}
+
+#[inline(always)]
+fn tri_ht_hash(k: u64) -> usize {
+    let h = k.wrapping_mul(0x1e37_79b9_7f4a_7c15);
+    (h ^ (h >> 32)) as usize
+}
+
+/// Fast single-ring triangulation walk encoder directly on `int32` triangle indices.
+/// Returns: 1 = forward walk encoded, -1 = reversed walk encoded, 0 = fallback to general.
+/// Writes `nt` OCaml-tagged 2-bit masks (0..3) into `masks_tagged[0..nt]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
+    tris: *const i32,
+    nt: usize,
+    masks_tagged: *mut isize,
+) -> i32 {
+    let m = nt + 2;
+    if nt < 3 || m > (1usize << 30) {
+        return 0;
+    }
+    let tris_s = unsafe { std::slice::from_raw_parts(tris, nt * 3) };
+    let a0 = tris_s[0] as i64;
+    let b0 = tris_s[1] as i64;
+    let c0 = tris_s[2] as i64;
+    let (p0, q0, r0) = if a0 <= b0 && a0 <= c0 {
+        (a0, b0, c0)
+    } else if b0 <= c0 {
+        (b0, c0, a0)
+    } else {
+        (c0, a0, b0)
+    };
+    let mi = m as i64;
+    let dir = if p0 >= 0 && p0 < q0 && q0 < r0 && r0 < mi {
+        1i32
+    } else if p0 >= 0 && p0 < r0 && r0 < q0 && q0 < mi {
+        -1i32
+    } else {
+        return 0;
+    };
+    let rev = dir < 0;
+    let m1 = mi - 1;
+    let m_u64 = m as u64;
+
+    if nt <= 8 {
+        let mut keys = [0u64; 8];
+        let mut vals = [0u32; 8];
+        for t in 0..nt {
+            let h0 = 3 * t;
+            let mut a = unsafe { *tris_s.get_unchecked(h0) } as i64;
+            let mut b = unsafe { *tris_s.get_unchecked(h0 + 1) } as i64;
+            let mut c = unsafe { *tris_s.get_unchecked(h0 + 2) } as i64;
+            if rev {
+                a = m1 - a;
+                b = m1 - b;
+                c = m1 - c;
+            }
+            let (i, k, j) = if a < b && a < c {
+                (a, b, c)
+            } else if b < c {
+                (b, c, a)
+            } else {
+                (c, a, b)
+            };
+            if !(i >= 0 && i < k && k < j && j < mi) {
+                return 0;
+            }
+            let key = (i as u64) * m_u64 + (j as u64);
+            for p in 0..t {
+                if keys[p] == key {
+                    return 0;
+                }
+            }
+            keys[t] = key;
+            vals[t] = k as u32;
+        }
+        let mut stack = [0u64; 16];
+        let mut sp = 1usize;
+        stack[0] = m1 as u64;
+        let mut visited = 0usize;
+        while sp > 0 {
+            sp -= 1;
+            let packed = stack[sp];
+            let i = (packed >> 32) as u64;
+            let j = (packed & 0xffff_ffff) as u64;
+            let key = i * m_u64 + j;
+            let mut k_opt = u32::MAX;
+            for idx in 0..nt {
+                if keys[idx] == key {
+                    k_opt = vals[idx];
+                    break;
+                }
+            }
+            if k_opt == u32::MAX {
+                return 0;
+            }
+            let k = k_opt as u64;
+            let left = k > i + 1;
+            let right = j > k + 1;
+            let mask_val = ((left as isize) | ((right as isize) << 1)) as isize;
+            unsafe { *masks_tagged.add(visited) = (mask_val << 1) | 1 };
+            visited += 1;
+            if right {
+                stack[sp] = (k << 32) | j;
+                sp += 1;
+            }
+            if left {
+                stack[sp] = (i << 32) | k;
+                sp += 1;
+            }
+        }
+        return if visited == nt { dir } else { 0 };
+    }
+
+    TRI_WALK.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let mask = st.ht_reset(2 * nt);
+        let epoch = st.epoch;
+        for t in 0..nt {
+            let h0 = 3 * t;
+            let mut a = unsafe { *tris_s.get_unchecked(h0) } as i64;
+            let mut b = unsafe { *tris_s.get_unchecked(h0 + 1) } as i64;
+            let mut c = unsafe { *tris_s.get_unchecked(h0 + 2) } as i64;
+            if rev {
+                a = m1 - a;
+                b = m1 - b;
+                c = m1 - c;
+            }
+            let (i, k, j) = if a < b && a < c {
+                (a, b, c)
+            } else if b < c {
+                (b, c, a)
+            } else {
+                (c, a, b)
+            };
+            if !(i >= 0 && i < k && k < j && j < mi) {
+                return 0;
+            }
+            let key = (i as u64) * m_u64 + (j as u64);
+            let mut slot = tri_ht_hash(key) & mask;
+            loop {
+                if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                    unsafe {
+                        *st.ht_gen.get_unchecked_mut(slot) = epoch;
+                        *st.ht_key.get_unchecked_mut(slot) = key;
+                        *st.ht_val.get_unchecked_mut(slot) = k as u32;
+                    }
+                    break;
+                }
+                if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                    return 0;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        st.stack.clear();
+        st.stack.push(m1 as u64);
+        let mut visited = 0usize;
+        while let Some(packed) = st.stack.pop() {
+            let i = (packed >> 32) as u64;
+            let j = (packed & 0xffff_ffff) as u64;
+            let key = i * m_u64 + j;
+            let mut slot = tri_ht_hash(key) & mask;
+            let k_val = loop {
+                if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                    return 0;
+                }
+                if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                    break unsafe { *st.ht_val.get_unchecked(slot) } as u64;
+                }
+                slot = (slot + 1) & mask;
+            };
+            let left = k_val > i + 1;
+            let right = j > k_val + 1;
+            let mask_val = ((left as isize) | ((right as isize) << 1)) as isize;
+            unsafe { *masks_tagged.add(visited) = (mask_val << 1) | 1 };
+            visited += 1;
+            if right {
+                st.stack.push((k_val << 32) | j);
+            }
+            if left {
+                st.stack.push((i << 32) | k_val);
+            }
+        }
+        if visited == nt { dir } else { 0 }
+    })
+}
+
 #[cfg(test)]
 mod tier_proj_tests {
     use super::*;

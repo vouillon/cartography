@@ -211,29 +211,41 @@ let twins_into sc tris =
       done;
       !m + 1
     in
-    let mask = ht_reset sc (2 * n) in
     let nt = n / 3 in
+    let mask = ht_reset sc (4 * nt) in
+    let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
+    let insert_edge h u v =
+      let lo, hi = if u < v then (u, v) else (v, u) in
+      let k = (lo * nv) + hi in
+      let slot = ref (ht_hash k land mask) in
+      let done_ = ref false in
+      while not !done_ do
+        let s = !slot in
+        if Array.unsafe_get hg s <> g then begin
+          Array.unsafe_set hg s g;
+          Array.unsafe_set hk s k;
+          Array.unsafe_set hv s h;
+          done_ := true
+        end
+        else if Array.unsafe_get hk s = k then begin
+          let prev = Array.unsafe_get hv s in
+          if Array.unsafe_get tris prev = u || Array.unsafe_get out prev >= 0 then fail Shared_edge;
+          Array.unsafe_set out h prev;
+          Array.unsafe_set out prev h;
+          done_ := true
+        end
+        else slot := (s + 1) land mask
+      done
+    in
     for t = 0 to nt - 1 do
       let h0 = 3 * t in
       let v0 = Array.unsafe_get tris h0
       and v1 = Array.unsafe_get tris (h0 + 1)
       and v2 = Array.unsafe_get tris (h0 + 2) in
       if v0 = v1 || v1 = v2 || v2 = v0 then fail Repeated_vertex;
-      ht_insert_unique sc mask ((v0 * nv) + v1) h0 Shared_edge;
-      ht_insert_unique sc mask ((v1 * nv) + v2) (h0 + 1) Shared_edge;
-      ht_insert_unique sc mask ((v2 * nv) + v0) (h0 + 2) Shared_edge
-    done;
-    for t = 0 to nt - 1 do
-      let h0 = 3 * t in
-      let v0 = Array.unsafe_get tris h0
-      and v1 = Array.unsafe_get tris (h0 + 1)
-      and v2 = Array.unsafe_get tris (h0 + 2) in
-      let r0 = ht_find sc mask ((v1 * nv) + v0) in
-      if r0 >= 0 then Array.unsafe_set out h0 r0;
-      let r1 = ht_find sc mask ((v2 * nv) + v1) in
-      if r1 >= 0 then Array.unsafe_set out (h0 + 1) r1;
-      let r2 = ht_find sc mask ((v0 * nv) + v2) in
-      if r2 >= 0 then Array.unsafe_set out (h0 + 2) r2
+      insert_edge h0 v0 v1;
+      insert_edge (h0 + 1) v1 v2;
+      insert_edge (h0 + 2) v2 v0
     done;
     out
   end
@@ -886,10 +898,18 @@ let decode c : Map_chunk.indices =
 
 (* ---- The writer, with a round trip per feature ---- *)
 
+type fast_walk_i32_fn =
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  int ->
+  int array ->
+  int
+
 type writer = {
   topology_buf : Buffer.t;
   bits_buf : bits;
   enc : enc_scratch;
+  fast_walk_i32 : fast_walk_i32_fn option;
   rt_topo : Buffer.t;
   rt_bits : bits;
   mutable rt_topo_bytes : bytes;
@@ -901,11 +921,12 @@ type writer = {
   mutable rt_norm2 : int array;
 }
 
-let writer () =
+let writer ?fast_walk_i32 () =
   {
     topology_buf = Buffer.create 4096;
     bits_buf = new_bits ();
     enc = new_enc_scratch ();
+    fast_walk_i32;
     rt_topo = Buffer.create 64;
     rt_bits = { buf = Buffer.create 64; byte = 0; count = 0 };
     rt_topo_bytes = Bytes.create 64;
@@ -1361,6 +1382,33 @@ let add_feature w tris = add_feature_sub w tris 0 (Array.length tris)
 
 let try_fast_walk_i32_sub w
     (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off nt =
+  match w.fast_walk_i32 with
+  | Some fn ->
+      let m = nt + 2 in
+      if m > 1 lsl 30 then false
+      else begin
+        let sc = w.enc in
+        if Array.length sc.masks_buf < nt then
+          sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+        let mbuf = sc.masks_buf in
+        let dir = fn tris off nt mbuf in
+        if dir = 0 then false
+        else begin
+          if dir < 0 then begin
+            put_varint w.topology_buf 6;
+            put_varint w.topology_buf 1;
+            put_varint w.topology_buf (zigzag (m - 1));
+            put_varint w.topology_buf (zigzag (-m))
+          end
+          else put_varint w.topology_buf (4 * m);
+          let bits_buf = w.bits_buf in
+          for i = 0 to nt - 1 do
+            put_mask bits_buf (Array.unsafe_get mbuf i)
+          done;
+          true
+        end
+      end
+  | None ->
   let module A = Bigarray.Array1 in
   let m = nt + 2 in
   if m > 1 lsl 30 then false
