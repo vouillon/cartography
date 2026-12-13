@@ -82,16 +82,6 @@ type cached_codes = {
 
 let layering_cache : cached_codes option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
 
-let assoc_code kc vc k0 v0 len kcode =
-  if kcode < 0 then -1
-  else
-    let rec go j =
-      if j = len then -1
-      else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
-      else go (j + 1)
-    in
-    go 0
-
 let compile ~keys:kc ~values:vc =
   let d =
     match Domain.DLS.get layering_cache with
@@ -136,23 +126,24 @@ let compile ~keys:kc ~values:vc =
       let k0 = C.row_start kc row and k1 = C.row_end kc row in
       let v0 = C.row_start vc row in
       let len = k1 - k0 in
-      let ow = assoc_code kc vc k0 v0 len d.k_oneway in
+      let ow = ref (-1) and jv = ref (-1) and hv = ref (-1) in
+      for j = 0 to len - 1 do
+        let k = C.code kc (k0 + j) in
+        if k = d.k_oneway then (if !ow < 0 then ow := C.code vc (v0 + j))
+        else if k = d.k_junction then (if !jv < 0 then jv := C.code vc (v0 + j))
+        else if k = d.k_highway then (if !hv < 0 then hv := C.code vc (v0 + j))
+      done;
+      let ow = !ow in
       if ow >= 0 then
         if ow = d.v_yes || ow = d.v_true || ow = d.v_1 then 1
         else if ow = d.v_m1 || ow = d.v_reverse then -1
         else if ow = d.v_no || ow = d.v_false || ow = d.v_0 || ow = d.v_reversible || ow = d.v_alternating then 0
-        else
-          let jv = assoc_code kc vc k0 v0 len d.k_junction in
-          if jv >= 0 && (jv = d.v_roundabout || jv = d.v_circular) then 1
-          else
-            let hv = assoc_code kc vc k0 v0 len d.k_highway in
-            if hv >= 0 && (hv = d.v_motorway || hv = d.v_motorway_link) then 1 else 0
-      else
-        let jv = assoc_code kc vc k0 v0 len d.k_junction in
-        if jv >= 0 && (jv = d.v_roundabout || jv = d.v_circular) then 1
-        else
-          let hv = assoc_code kc vc k0 v0 len d.k_highway in
-          if hv >= 0 && (hv = d.v_motorway || hv = d.v_motorway_link) then 1 else 0
+        else if !jv >= 0 && (!jv = d.v_roundabout || !jv = d.v_circular) then 1
+        else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link) then 1
+        else 0
+      else if !jv >= 0 && (!jv = d.v_roundabout || !jv = d.v_circular) then 1
+      else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link) then 1
+      else 0
   in
   let level_row c row =
     if not (layered c) then 0
@@ -160,14 +151,17 @@ let compile ~keys:kc ~values:vc =
       let k0 = C.row_start kc row and k1 = C.row_end kc row in
       let v0 = C.row_start vc row in
       let len = k1 - k0 in
-      let lv = assoc_code kc vc k0 v0 len d.k_layer in
-      let layer = if lv >= 0 then int_of_string_opt (C.get_string vc lv) else None in
+      let lv = ref (-1) and bv = ref (-1) in
+      for j = 0 to len - 1 do
+        let k = C.code kc (k0 + j) in
+        if k = d.k_layer then (if !lv < 0 then lv := C.code vc (v0 + j))
+        else if k = d.k_bridge then (if !bv < 0 then bv := C.code vc (v0 + j))
+      done;
+      let layer = if !lv >= 0 then int_of_string_opt (C.get_string vc !lv) else None in
       let l =
         match layer with
         | Some l -> l
-        | None ->
-            let bv = assoc_code kc vc k0 v0 len d.k_bridge in
-            if bv >= 0 && bv <> d.v_no then 1 else 0
+        | None -> if !bv >= 0 && !bv <> d.v_no then 1 else 0
       in
       max 0 (min (levels - 1) l)
   in

@@ -425,32 +425,26 @@ let compile_state ~keys:kc ~values:vc =
   let k_bridge = C.find_code kc "bridge" in
   let k_tunnel = C.find_code kc "tunnel" in
   let v_no = C.find_code vc "no" in
-  let assoc_code k0 v0 len kcode =
-    if kcode < 0 then -1
-    else
-      let rec go j =
-        if j = len then -1
-        else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
-        else go (j + 1)
-      in
-      go 0
-  in
   fun row ->
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
     let len = k1 - k0 in
-    let lv = assoc_code k0 v0 len k_layer in
+    let lv = ref (-1) and bv = ref (-1) and tv = ref (-1) in
+    for j = 0 to len - 1 do
+      let k = C.code kc (k0 + j) in
+      if k = k_layer then (if !lv < 0 then lv := C.code vc (v0 + j))
+      else if k = k_bridge then (if !bv < 0 then bv := C.code vc (v0 + j))
+      else if k = k_tunnel then (if !tv < 0 then tv := C.code vc (v0 + j))
+    done;
     let layer =
-      if lv < 0 then 0
+      if !lv < 0 then 0
       else
-        match int_of_string_opt (C.get_string vc lv) with
+        match int_of_string_opt (C.get_string vc !lv) with
         | Some l -> max (-100) (min 100 l)
         | None -> 0
     in
-    let bv = assoc_code k0 v0 len k_bridge in
-    let bridge = bv >= 0 && bv <> v_no in
-    let tv = assoc_code k0 v0 len k_tunnel in
-    let tunnel = tv >= 0 && tv <> v_no in
+    let bridge = !bv >= 0 && !bv <> v_no in
+    let tunnel = !tv >= 0 && !tv <> v_no in
     ((layer + 100) * 4) + (2 * Bool.to_int bridge) + Bool.to_int tunnel
 
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
@@ -473,9 +467,10 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            fun row out ->
              let c = classify row in
              if c >= 0 && ((not only_directed_classes) || Layering.directed c) then begin
-               let b = if directed then lay.bucket_row c row else lay.level_row c row in
+               let ow = lay.oneway_row c row in
+               let b = lay.level_row c row + if directed && ow <> 0 then Layering.oneway_bit else 0 in
                let st = state_row row in
-               let back = lay.oneway_row c row < 0 in
+               let back = ow < 0 in
                let f = Slice.get first_c row and l = Slice.get last_c row in
                if back then begin
                  let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in

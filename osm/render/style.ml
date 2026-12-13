@@ -256,149 +256,276 @@ let classify geometry tags =
 
 module C = Engine.Slice.String_list_codes
 
-let assoc_code kc vc k0 v0 len kcode =
-  let rec go j =
-    if j = len then -1
-    else if C.code kc (k0 + j) = kcode then C.code vc (v0 + j)
-    else go (j + 1)
+(* Compact open-addressed int -> int table (power-of-two capacity, -1 = empty key). *)
+type int_map = { keys : int array; vals : int array; mask : int }
+
+let empty_int_map = { keys = [| -1 |]; vals = [| -1 |]; mask = 0 }
+
+let make_int_map pairs =
+  let n = List.length pairs in
+  if n = 0 then empty_int_map
+  else
+    let cap =
+      let rec go c = if c >= max 8 (n * 4) then c else go (c lsl 1) in
+      go 8
+    in
+    let mask = cap - 1 in
+    let keys = Array.make cap (-1) and vals = Array.make cap (-1) in
+    List.iter
+      (fun (k, v) ->
+        if k >= 0 then
+          let rec ins slot =
+            let cur = Array.unsafe_get keys slot in
+            if cur = -1 then begin
+              Array.unsafe_set keys slot k;
+              Array.unsafe_set vals slot v
+            end
+            else if cur = k then ()
+            else ins ((slot + 1) land mask)
+          in
+          ins (((k * 0x9e3779b9) lsr 20) land mask))
+      pairs;
+    { keys; vals; mask }
+
+let[@inline always] map_find m k =
+  let keys = m.keys and mask = m.mask in
+  let rec go slot =
+    let cur = Array.unsafe_get keys slot in
+    if cur = k then Array.unsafe_get m.vals slot
+    else if cur = -1 then -1
+    else go ((slot + 1) land mask)
   in
-  go 0
+  go (((k * 0x9e3779b9) lsr 20) land mask)
 
-let mem_int (x : int) (a : int array) =
-  let n = Array.length a in
-  let rec go i =
-    if i = n then false
-    else if Array.unsafe_get a i = x then true
-    else go (i + 1)
+module String_tbl = Hashtbl.Make (String)
+module Int_tbl = Hashtbl.Make (Int)
+
+(* Collect all string values mentioned for a given key across [preds] of a geometry. *)
+let collect_values geometry key =
+  let seen = String_tbl.create 32 in
+  let rec walk = function
+    | Is (k, vs) when String.equal k key -> List.iter (fun v -> String_tbl.replace seen v ()) vs
+    | Any ps | All ps -> List.iter walk ps
+    | Not p -> walk p
+    | Is _ | Has _ | Int_tag _ -> ()
   in
-  go 0
+  for i = 0 to count - 1 do
+    if geometry_equal classes.(i).geometry geometry then walk preds.(i)
+  done;
+  String_tbl.fold (fun v () acc -> v :: acc) seen []
 
-type compiled_pred =
-  | C_false
-  | C_true
-  | C_fn of (C.codes -> C.codes -> int -> int -> int -> bool)
+let build_line_classifier kc vc =
+  let k_hw = C.find_code kc "highway" in
+  let k_rw = C.find_code kc "railway" in
+  let k_ww = C.find_code kc "waterway" in
+  let k_nat = C.find_code kc "natural" in
+  let k_tun = C.find_code kc "tunnel" in
+  let v_yes = C.find_code vc "yes" in
+  let v_culvert = C.find_code vc "culvert" in
+  let make_val_map key extra =
+    let vals = collect_values Line key in
+    let pairs =
+      List.filter_map
+        (fun v ->
+          let vc_code = C.find_code vc v in
+          if vc_code < 0 then None
+          else
+            let cls = classify Line ((key, v) :: extra) in
+            if cls < 0 then None else Some (vc_code, cls))
+        vals
+    in
+    make_int_map pairs
+  in
+  let hw_normal = make_val_map "highway" [] in
+  let hw_tunnel = make_val_map "highway" [ ("tunnel", "yes") ] in
+  let rw_normal = make_val_map "railway" [] in
+  let rw_tunnel = make_val_map "railway" [ ("tunnel", "yes") ] in
+  let ww_map = make_val_map "waterway" [] in
+  let nat_map = make_val_map "natural" [] in
+  fun kc vc k0 v0 len ->
+    let v_hw = ref (-1) and v_rw = ref (-1) and v_ww = ref (-1) in
+    let v_nat = ref (-1) and v_tun = ref (-1) in
+    for j = 0 to len - 1 do
+      let k = C.code kc (k0 + j) in
+      if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
+      else if k = k_tun then (if !v_tun < 0 then v_tun := C.code vc (v0 + j))
+      else if k = k_rw then (if !v_rw < 0 then v_rw := C.code vc (v0 + j))
+      else if k = k_ww then (if !v_ww < 0 then v_ww := C.code vc (v0 + j))
+      else if k = k_nat then (if !v_nat < 0 then v_nat := C.code vc (v0 + j))
+    done;
+    let tun = !v_tun >= 0 && (!v_tun = v_yes || !v_tun = v_culvert) in
+    let r =
+      if !v_hw >= 0 then map_find (if tun then hw_tunnel else hw_normal) !v_hw else -1
+    in
+    if r >= 0 then r
+    else
+      let r =
+        if !v_rw >= 0 then map_find (if tun then rw_tunnel else rw_normal) !v_rw else -1
+      in
+      if r >= 0 then r
+      else
+        let r = if !v_ww >= 0 then map_find ww_map !v_ww else -1 in
+        if r >= 0 then r
+        else if !v_nat >= 0 then map_find nat_map !v_nat
+        else -1
 
-let rec compile_pred kc vc v_no = function
-  | Is (key, values) ->
-      let kcode = C.find_code kc key in
-      if kcode < 0 then C_false
-      else
-        let vcodes =
-          List.filter_map (fun s -> let c = C.find_code vc s in if c >= 0 then Some c else None) values
-          |> Array.of_list
-        in
-        let nv = Array.length vcodes in
-        if nv = 0 then C_false
-        else if nv = 1 then
-          let want = vcodes.(0) in
-          C_fn (fun kc vc k0 v0 len -> assoc_code kc vc k0 v0 len kcode = want)
-        else
-          C_fn
-            (fun kc vc k0 v0 len ->
-              let v = assoc_code kc vc k0 v0 len kcode in
-              v >= 0 && mem_int v vcodes)
-  | Has key ->
-      let kcode = C.find_code kc key in
-      if kcode < 0 then C_false
-      else
-        C_fn
-          (fun kc vc k0 v0 len ->
-            let v = assoc_code kc vc k0 v0 len kcode in
-            v >= 0 && v <> v_no)
-  | Int_tag (key, low, high) ->
-      let kcode = C.find_code kc key in
-      if kcode < 0 then C_false
-      else
-        C_fn
-          (fun kc vc k0 v0 len ->
-            let v = assoc_code kc vc k0 v0 len kcode in
-            if v < 0 then false
-            else
-              match int_of_string_opt (C.get_string vc v) with
-              | Some n -> low <= n && n <= high
-              | None -> false)
-  | Not p -> (
-      match compile_pred kc vc v_no p with
-      | C_false -> C_true
-      | C_true -> C_false
-      | C_fn f -> C_fn (fun kc vc k0 v0 len -> not (f kc vc k0 v0 len)))
-  | Any ps ->
-      let rec go acc = function
-        | [] -> (
-            match List.rev acc with
-            | [] -> C_false
-            | [ f ] -> C_fn f
-            | fs ->
-                let arr = Array.of_list fs in
-                let n = Array.length arr in
-                C_fn
-                  (fun kc vc k0 v0 len ->
-                    let rec check i =
-                      if i = n then false
-                      else if (Array.unsafe_get arr i) kc vc k0 v0 len then true
-                      else check (i + 1)
-                    in
-                    check 0))
-        | p :: rest -> (
-            match compile_pred kc vc v_no p with
-            | C_true -> C_true
-            | C_false -> go acc rest
-            | C_fn f -> go (f :: acc) rest)
-      in
-      go [] ps
-  | All ps ->
-      let rec go acc = function
-        | [] -> (
-            match List.rev acc with
-            | [] -> C_true
-            | [ f ] -> C_fn f
-            | fs ->
-                let arr = Array.of_list fs in
-                let n = Array.length arr in
-                C_fn
-                  (fun kc vc k0 v0 len ->
-                    let rec check i =
-                      if i = n then true
-                      else if (Array.unsafe_get arr i) kc vc k0 v0 len then check (i + 1)
-                      else false
-                    in
-                    check 0))
-        | p :: rest -> (
-            match compile_pred kc vc v_no p with
-            | C_false -> C_false
-            | C_true -> go acc rest
-            | C_fn f -> go (f :: acc) rest)
-      in
-      go [] ps
+let build_area_classifier kc vc =
+  let v_no = C.find_code vc "no" in
+  let k_building = C.find_code kc "building" in
+  let v_admin = C.find_code vc "administrative" in
+  let key_info : (int ref * int Int_tbl.t) String_tbl.t = String_tbl.create 32 in
+  let get_key k =
+    match String_tbl.find_opt key_info k with
+    | Some e -> e
+    | None ->
+        let e = (ref max_int, Int_tbl.create 16) in
+        String_tbl.add key_info k e;
+        e
+  in
+  let admin_rules = ref [] in
+  let cls_admin_min = ref max_int in
+  let rec register cls = function
+    | Has k ->
+        let has_cls, _ = get_key k in
+        if cls < !has_cls then has_cls := cls
+    | Is (k, vs) ->
+        let _, vtbl = get_key k in
+        List.iter
+          (fun v ->
+            let vc_code = C.find_code vc v in
+            if vc_code >= 0 then
+              match Int_tbl.find_opt vtbl vc_code with
+              | Some prev when prev <= cls -> ()
+              | _ -> Int_tbl.replace vtbl vc_code cls)
+          vs
+    | Any ps -> List.iter (register cls) ps
+    | All [ p ] -> register cls p
+    | All [ Is ("boundary", [ "administrative" ]); Int_tag ("admin_level", low, high) ] ->
+        admin_rules := (cls, low, high) :: !admin_rules;
+        if cls < !cls_admin_min then cls_admin_min := cls
+    | _ -> invalid_arg "Style.build_area_classifier: unsupported area predicate shape"
+  in
+  for i = 0 to count - 1 do
+    if geometry_equal classes.(i).geometry Area then register i preds.(i)
+  done;
+  let admin_rules = Array.of_list (List.rev !admin_rules) in
+  let cls_admin_min = !cls_admin_min in
+  (* Assign compact slot indices: slot 0 is reserved for "building". *)
+  let slots_has = ref [ 0 ] in
+  let slots_vmaps = ref [ empty_int_map ] in
+  let key_pairs = ref [] in
+  let next_slot = ref 1 in
+  String_tbl.iter
+    (fun k (has_cls, vtbl) ->
+      if not (String.equal k "building") then
+        let kcode = C.find_code kc k in
+        if kcode >= 0 then begin
+          let slot = !next_slot in
+          incr next_slot;
+          key_pairs := (kcode, slot) :: !key_pairs;
+          slots_has := !has_cls :: !slots_has;
+          let vpairs = Int_tbl.fold (fun vc_c cls acc -> (vc_c, cls) :: acc) vtbl [] in
+          slots_vmaps := make_int_map vpairs :: !slots_vmaps
+        end)
+    key_info;
+  let slot_boundary =
+    let kcode = C.find_code kc "boundary" in
+    if kcode >= 0 && v_admin >= 0 && Array.length admin_rules > 0 then begin
+      let slot = !next_slot in
+      incr next_slot;
+      key_pairs := (kcode, slot) :: !key_pairs;
+      slots_has := max_int :: !slots_has;
+      slots_vmaps := empty_int_map :: !slots_vmaps;
+      slot
+    end
+    else -1
+  in
+  let slot_admin_level =
+    let kcode = C.find_code kc "admin_level" in
+    if kcode >= 0 && slot_boundary >= 0 then begin
+      let slot = !next_slot in
+      incr next_slot;
+      key_pairs := (kcode, slot) :: !key_pairs;
+      slots_has := max_int :: !slots_has;
+      slots_vmaps := empty_int_map :: !slots_vmaps;
+      slot
+    end
+    else -1
+  in
+  let key_map = make_int_map !key_pairs in
+  let slot_has_cls = Array.of_list (List.rev !slots_has) in
+  let slot_val_maps = Array.of_list (List.rev !slots_vmaps) in
+  let has_building_cls =
+    match String_tbl.find_opt key_info "building" with Some (r, _) -> !r | None -> max_int
+  in
+  fun kc vc k0 v0 len ->
+    let best = ref max_int in
+    let seen = ref 0 in
+    let has_admin = ref false in
+    let admin_lv_code = ref (-1) in
+    let j = ref 0 in
+    while !j < len do
+      let idx = !j in
+      let k = C.code kc (k0 + idx) in
+      if k = k_building then begin
+        if !seen land 1 = 0 then begin
+          seen := !seen lor 1;
+          if C.code vc (v0 + idx) <> v_no then begin
+            best := has_building_cls;
+            if has_building_cls = 0 then j := len
+          end
+        end
+      end
+      else begin
+        let slot = map_find key_map k in
+        if slot >= 0 then begin
+          let bit = 1 lsl slot in
+          if !seen land bit = 0 then begin
+            seen := !seen lor bit;
+            let v = C.code vc (v0 + idx) in
+            if slot = slot_boundary then (if v = v_admin then has_admin := true)
+            else if slot = slot_admin_level then admin_lv_code := v
+            else begin
+              let hc = Array.unsafe_get slot_has_cls slot in
+              if hc < !best && v <> v_no then best := hc;
+              let vm = Array.unsafe_get slot_val_maps slot in
+              if vm.mask > 0 then
+                let c = map_find vm v in
+                if c >= 0 && c < !best then best := c
+            end
+          end
+        end
+      end;
+      j := !j + 1
+    done;
+    if !has_admin && !admin_lv_code >= 0 && !best > cls_admin_min then
+      (match int_of_string_opt (C.get_string vc !admin_lv_code) with
+      | Some n ->
+          for r = 0 to Array.length admin_rules - 1 do
+            let cls, low, high = Array.unsafe_get admin_rules r in
+            if cls < !best && low <= n && n <= high then best := cls
+          done
+      | None -> ());
+    if !best = max_int then -1 else !best
 
 type compiled_table = {
   kc_ref : C.codes;
   k_size : int;
   vc_ref : C.codes;
   v_size : int;
-  rules : (int * (C.codes -> C.codes -> int -> int -> int -> bool)) array;
+  run : C.codes -> C.codes -> int -> int -> int -> int;
 }
 
 let area_cache : compiled_table option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
 let line_cache : compiled_table option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
 
 let build_compiled geometry kc vc =
-  let v_no = C.find_code vc "no" in
-  let acc = ref [] in
-  for i = 0 to count - 1 do
-    if geometry_equal classes.(i).geometry geometry then
-      match compile_pred kc vc v_no preds.(i) with
-      | C_false -> ()
-      | C_true -> acc := (i, fun _ _ _ _ _ -> true) :: !acc
-      | C_fn f -> acc := (i, f) :: !acc
-  done;
-  {
-    kc_ref = kc;
-    k_size = C.dict_size kc;
-    vc_ref = vc;
-    v_size = C.dict_size vc;
-    rules = Array.of_list (List.rev !acc);
-  }
+  let run =
+    match geometry with
+    | Line -> build_line_classifier kc vc
+    | Area -> build_area_classifier kc vc
+  in
+  { kc_ref = kc; k_size = C.dict_size kc; vc_ref = vc; v_size = C.dict_size vc; run }
 
 let compile_classifier geometry ~keys:kc ~values:vc =
   let cache = match geometry with Area -> area_cache | Line -> line_cache in
@@ -413,19 +540,11 @@ let compile_classifier geometry ~keys:kc ~values:vc =
         Domain.DLS.set cache (Some t);
         t
   in
-  let rules = tbl.rules in
-  let n = Array.length rules in
+  let run = tbl.run in
   fun row ->
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
-    let len = k1 - k0 in
-    let rec go i =
-      if i = n then -1
-      else
-        let cls, f = Array.unsafe_get rules i in
-        if f kc vc k0 v0 len then cls else go (i + 1)
-    in
-    go 0
+    run kc vc k0 v0 (k1 - k0)
 
 let has_fill i = List.exists (fun l -> match l.pass with Fill -> true | _ -> false) classes.(i).layers
 let has_stroke i = List.exists (fun l -> match l.pass with Fill -> false | _ -> true) classes.(i).layers
