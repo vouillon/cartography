@@ -18,6 +18,8 @@ type disk = {
   mutable files : CF.t array option;
   mutable dicts : Dict.t option array list;  (** Per chunk, in reverse. *)
   mutable dicts_arr : Dict.t option array array;
+  mutable firsts : Column.any array list;  (** Per chunk 1-row key snapshots, in reverse. *)
+  mutable firsts_arr : Column.any array array;
   mutable lengths : int list;
   mutable count : int;
   mutable bytes : int;
@@ -26,8 +28,11 @@ type disk = {
 type t = {
   scratch : Scratch.t;
   types : Type.any array;
+  first_keys : int list;
   mutable mem : Column.any array list;  (** In reverse. *)
   mutable mem_arr : Column.any array array;  (** [mem] in order, once closed. *)
+  mutable mem_firsts : Column.any array list;  (** Per [mem] chunk, in reverse. *)
+  mutable mem_firsts_arr : Column.any array array;
   mutable mem_bytes : int;
   mutable disk : disk option;
   mutable rows : int;
@@ -35,15 +40,31 @@ type t = {
   source : (Table.t * int list) option;  (** A stored table's chunks, for {!of_table}. *)
 }
 
-let create scratch types =
-  { scratch; types; mem = []; mem_arr = [||]; mem_bytes = 0; disk = None; rows = 0; closed = false; source = None }
+let create ?(first_keys = []) scratch types =
+  {
+    scratch;
+    types;
+    first_keys;
+    mem = [];
+    mem_arr = [||];
+    mem_firsts = [];
+    mem_firsts_arr = [||];
+    mem_bytes = 0;
+    disk = None;
+    rows = 0;
+    closed = false;
+    source = None;
+  }
 
 let of_table scratch types table columns =
   {
     scratch;
     types;
+    first_keys = [];
     mem = [];
     mem_arr = [||];
+    mem_firsts = [];
+    mem_firsts_arr = [||];
     mem_bytes = 0;
     disk = None;
     rows = Table.length table;
@@ -80,6 +101,8 @@ let disk t =
           files = None;
           dicts = [];
           dicts_arr = [||];
+          firsts = [];
+          firsts_arr = [||];
           lengths = [];
           count = 0;
           bytes = 0;
@@ -95,17 +118,30 @@ let disk t =
    1.9 GB outside the budget. *)
 let disk_chunk_bytes = 1 lsl 20
 
-let write_encoded_piece d (cols : Column.any array) (pages : CF.encoded_page array) =
+let capture_first keys (cols : Column.any array) =
+  let copy p = match cols.(p) with Column.Any c -> Column.Any (Column.gather c [| 0 |]) in
+  match keys with
+  | [] -> [||]
+  | k0 :: rest ->
+      let a = Array.make (Array.length cols) (copy k0) in
+      List.iter (fun p -> a.(p) <- copy p) rest;
+      a
+
+let write_encoded_piece t d (cols : Column.any array) (pages : CF.encoded_page array) =
   let ws = Option.get d.writers in
   Array.iteri (fun j p -> CF.write_encoded ws.(j) p) pages;
   d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+  if not (List.is_empty t.first_keys) then
+    d.firsts <- capture_first t.first_keys cols :: d.firsts;
   d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
 
-let write_piece d (cols : Column.any array) =
+let write_piece t d (cols : Column.any array) =
   let ws = Option.get d.writers in
   Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
   d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+  if not (List.is_empty t.first_keys) then
+    d.firsts <- capture_first t.first_keys cols :: d.firsts;
   d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
 
@@ -127,7 +163,7 @@ let split_pieces (cols : Column.any array) =
 
 let write_chunk t (cols : Column.any array) =
   let d = disk t in
-  List.iter (write_piece d) (split_pieces cols)
+  List.iter (write_piece t d) (split_pieces cols)
 
 external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
@@ -141,6 +177,7 @@ let spill t =
   if not (List.is_empty t.mem) then begin
     let chunks = List.rev t.mem in
     t.mem <- [];
+    t.mem_firsts <- [];
     let d = disk t in
     if Engine_pool.Pool.parallel () then begin
       let pieces = Array.of_list (List.concat_map split_pieces chunks) in
@@ -169,11 +206,11 @@ let spill t =
             (pages, bufs))
           (fun k (pages, bufs) ->
             let cols = Array.unsafe_get pieces k in
-            write_encoded_piece d cols pages;
+            write_encoded_piece t d cols pages;
             Array.unsafe_set pieces k [||];
             release bufs)
       end
-      else if np = 1 then write_piece d (Array.unsafe_get pieces 0)
+      else if np = 1 then write_piece t d (Array.unsafe_get pieces 0)
     end
     else List.iter (write_chunk t) chunks;
     Scratch.release t.scratch t.mem_bytes;
@@ -186,23 +223,22 @@ let spill t =
     | _ -> ()
   end
 
+let push_mem t cols bytes n =
+  t.mem <- cols :: t.mem;
+  if not (List.is_empty t.first_keys) then
+    t.mem_firsts <- capture_first t.first_keys cols :: t.mem_firsts;
+  t.mem_bytes <- t.mem_bytes + bytes;
+  t.rows <- t.rows + n
+
 let add_columns t (cols : Column.any array) =
   if t.closed then invalid_arg "Store.add: closed";
   let n = columns_length cols in
   if n > 0 then begin
     let bytes = columns_bytes cols in
-    if Scratch.try_reserve t.scratch bytes then begin
-      t.mem <- cols :: t.mem;
-      t.mem_bytes <- t.mem_bytes + bytes;
-      t.rows <- t.rows + n
-    end
+    if Scratch.try_reserve t.scratch bytes then push_mem t cols bytes n
     else begin
       spill t;
-      if Scratch.try_reserve t.scratch bytes then begin
-        t.mem <- cols :: t.mem;
-        t.mem_bytes <- t.mem_bytes + bytes;
-        t.rows <- t.rows + n
-      end
+      if Scratch.try_reserve t.scratch bytes then push_mem t cols bytes n
       else begin
         write_chunk t cols;
         t.rows <- t.rows + n
@@ -227,6 +263,10 @@ let close t =
   if not t.closed then begin
     t.closed <- true;
     t.mem_arr <- Array.of_list (List.rev t.mem);
+    if not (List.is_empty t.first_keys) then begin
+      t.mem_firsts_arr <- Array.of_list (List.rev t.mem_firsts);
+      t.mem_firsts <- []
+    end;
     match t.disk with
     | None -> ()
     | Some d ->
@@ -236,7 +276,11 @@ let close t =
         d.bytes <- Array.fold_left (fun n f -> n + (Unix.stat f).st_size) 0 names;
         Scratch.account t.scratch d.bytes;
         d.files <- Some (Array.map (CF.open_ ~scratch:true) names);
-        d.dicts_arr <- Array.of_list (List.rev d.dicts)
+        d.dicts_arr <- Array.of_list (List.rev d.dicts);
+        if not (List.is_empty t.first_keys) then begin
+          d.firsts_arr <- Array.of_list (List.rev d.firsts);
+          d.firsts <- []
+        end
   end
 
 let chunk_lengths t =
@@ -365,6 +409,17 @@ let to_columns t =
           builders);
     Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) builders
 
+let first_keys t ~keys =
+  if List.is_empty keys || not (List.equal Int.equal t.first_keys keys) then None
+  else begin
+    close t;
+    let disk = disk_chunks t in
+    Some
+      (fun i ->
+        if i < disk then (Option.get t.disk).firsts_arr.(i)
+        else t.mem_firsts_arr.(i - disk))
+  end
+
 let memory_bytes t = t.mem_bytes
 
 let free t =
@@ -372,6 +427,8 @@ let free t =
   t.mem_bytes <- 0;
   t.mem <- [];
   t.mem_arr <- [||];
+  t.mem_firsts <- [];
+  t.mem_firsts_arr <- [||];
   t.closed <- true;
   match t.disk with
   | None -> ()

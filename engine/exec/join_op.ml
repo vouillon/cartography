@@ -1371,7 +1371,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   (* On multiple domains, buffer a macro-batch of probe batches and run key partitioning,
      row scattering, per-partition builder appends, and probe spills in parallel across
      domains while keeping exact ascending sequence order in every partition. *)
-  let macro_target_rows = min (d * 32_768) 262_144 in
+  let macro_target_rows = min (d * 65_536) 524_288 in
   let macro_target_bytes = max (1 lsl 20) (min (32 lsl 20) (budget / 16)) in
   let macro_buf = ref [] and macro_rows = ref 0 and macro_bytes = ref 0 in
   let flush_macro () =
@@ -1545,7 +1545,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
       | Logical.Inner | Logical.Left -> Array.concat [ left_types; right_types; [| Type.Any Type.Int |] ]
       | Logical.Semi | Logical.Anti -> probe_types
     in
-    let outputs = Array.init parts (fun _ -> Store.create scratch out_types) in
+    let last = Array.length out_types - 1 in
+    let outputs = Array.init parts (fun _ -> Store.create ~first_keys:[ last ] scratch out_types) in
     let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
     (* Size per-partition output chunks so parallel final merge has <= 1 boundary chunk per
@@ -1633,12 +1634,25 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             if Budget.available () < join_headroom then Store.spill outputs.(p)
           end);
         (* If in-memory partition outputs consumed over two-thirds of the budget, spill
-           just enough of them so [Sort_op.merge_runs] has headroom for parallel merging. *)
+           just enough of them (in parallel when several) so [Sort_op.merge_runs] has
+           headroom for parallel merging. *)
         (match Settings.memory () with
         | Some m when Engine_pool.Pool.parallel () && parts > 1 && Budget.available () < m / 3 ->
+            let need = ref ((m / 2) - Budget.available ()) in
+            let to_spill = ref [] in
             for p = 0 to parts - 1 do
-              if Budget.available () < m / 2 then Store.spill outputs.(p)
-            done
+              if !need > 0 then begin
+                let mb = Store.memory_bytes outputs.(p) in
+                if mb > 0 then begin
+                  to_spill := p :: !to_spill;
+                  need := !need - mb
+                end
+              end
+            done;
+            let ps = Array.of_list (List.rev !to_spill) in
+            if Array.length ps = 1 then Store.spill outputs.(ps.(0))
+            else if Array.length ps > 1 then
+              Engine_pool.Pool.iter ~n:(Array.length ps) (fun i -> Store.spill outputs.(ps.(i)))
         | _ -> ());
         Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count outputs.(p) : int));
         (* The outputs, merged back into the order of the left input. *)
@@ -1654,7 +1668,6 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                   else None))
             outputs
         in
-        let last = Array.length out_types - 1 in
         let rows = Array.fold_left (fun n st -> n + Store.length st) 0 outputs in
         let bytes = max 1 (Atomic.get total_out_bytes) in
         Sort_op.merge_runs ~batch_size ~scratch ~keys:[ last ] ~rows ~bytes out_types

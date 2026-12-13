@@ -631,26 +631,35 @@ type run = {
   read : int -> Column.any array;  (** Chunk [c] (several domains may read at once). *)
   read_keys : int -> Column.any array;
       (** Chunk [c] with at least its key columns (the others may be anything). *)
+  read_first : (int -> Column.any array) option;
+      (** Optional cached 1-row key snapshot of row 0 of chunk [c] (no disk decode). *)
 }
 
 (* The non-empty chunks of [lengths], numbered anew. *)
-let non_empty lengths read read_keys =
+let non_empty lengths read read_keys read_first =
   let ids = Array.of_list (List.filter (fun c -> lengths.(c) > 0) (List.init (Array.length lengths) Fun.id)) in
-  { lengths = Array.map (fun c -> lengths.(c)) ids; read = (fun c -> read ids.(c)); read_keys = (fun c -> read_keys ids.(c)) }
+  {
+    lengths = Array.map (fun c -> lengths.(c)) ids;
+    read = (fun c -> read ids.(c));
+    read_keys = (fun c -> read_keys ids.(c));
+    read_first = Option.map (fun rf c -> rf ids.(c)) read_first;
+  }
 
 let run_chunks r = Array.length r.lengths
 
 let run_of_chunks (cs : Column.any array array) =
-  non_empty (Array.map Store.columns_length cs) (fun c -> cs.(c)) (fun c -> cs.(c))
+  non_empty (Array.map Store.columns_length cs) (fun c -> cs.(c)) (fun c -> cs.(c)) None
 
 let run_of_store ~keys st =
   let width = Array.length (Store.types st) in
-  non_empty (Store.chunk_lengths st) (Store.read st) (fun c ->
+  non_empty (Store.chunk_lengths st) (Store.read st)
+    (fun c ->
       let cols = Store.read_columns st c keys in
       (* Only the key positions are compared. *)
       let a = Array.make width cols.(0) in
       List.iteri (fun k p -> a.(p) <- cols.(k)) keys;
       a)
+    (Store.first_keys st ~keys)
 
 (* The first row's key columns of [cols], as 1-row copies (the chunk can go); the other
    positions hold one of them (never compared). *)
@@ -671,14 +680,27 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
         s)
       runs
   in
-  (* The first row of every chunk, decoded on the domain pool. *)
+  (* The first row of every chunk: read directly from cached per-chunk snapshots when
+     available, otherwise decoded on the domain pool. *)
   let index =
     Array.of_list (List.concat (List.init nr (fun r -> List.init (Array.length runs.(r).lengths) (fun c -> (r, c)))))
   in
   let firsts = Array.map (fun r -> Array.make (Array.length r.lengths) [||]) runs in
-  Engine_pool.Pool.iter ~n:(Array.length index) (fun k ->
-      let r, c = index.(k) in
-      firsts.(r).(c) <- first_row keys (runs.(r).read_keys c));
+  if Array.for_all (fun r -> Option.is_some r.read_first) runs then
+    for r = 0 to nr - 1 do
+      let rf = Option.get runs.(r).read_first in
+      let fr = firsts.(r) in
+      for c = 0 to Array.length fr - 1 do
+        fr.(c) <- rf c
+      done
+    done
+  else
+    Engine_pool.Pool.iter ~n:(Array.length index) (fun k ->
+        let r, c = index.(k) in
+        firsts.(r).(c) <-
+          (match runs.(r).read_first with
+          | Some rf -> rf c
+          | None -> first_row keys (runs.(r).read_keys c)));
   let samples = Array.copy index in
   Array.stable_sort (fun (r, c) (r', c') -> compare_rows keys firsts.(r).(c) 0 firsts.(r').(c') 0) samples;
   (* Splitters: a new range at the first sample after [range_rows] rows (distinct keys). *)

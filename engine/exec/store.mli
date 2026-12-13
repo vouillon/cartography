@@ -10,8 +10,10 @@
 
 type t
 
-val create : Scratch.t -> Type.any array -> t
-(** A store for rows of these column types. *)
+val create : ?first_keys:int list -> Scratch.t -> Type.any array -> t
+(** A store for rows of these column types. When [first_keys] is non-empty, row 0 of those
+    key columns is retained in memory per chunk so {!first_keys} can return it without
+    decoding disk pages. *)
 
 val of_table : Scratch.t -> Type.any array -> Table.t -> int list -> t
 (** [of_table scratch types table columns]: the chunks of a stored table (these columns,
@@ -69,3 +71,8 @@ val disk_chunk_bytes : int
 val table_key_zone : t -> int -> (int -> Table.zone) option
 (** When the store wraps a stored table ({!of_table}), returns a function giving
     {!Table.zone} of column [pos] in chunk [c] without decoding any page. *)
+
+val first_keys : t -> keys:int list -> (int -> Column.any array) option
+(** When the store was created with [~first_keys:keys], returns a function giving a 1-row
+    array containing row 0 of each key column in [keys] for chunk [c] without decoding any
+    disk page. *)

@@ -606,7 +606,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   let launch_run cs reserved =
     let task =
       Engine_pool.Pool.async (fun () ->
-          let run = Store.create scratch types in
+          let run = Store.create ~first_keys:keys scratch types in
           Fun.protect
             ~finally:(fun () -> Scratch.release scratch reserved)
             (fun () ->

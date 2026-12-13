@@ -57,6 +57,7 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
       (let d = Engine_pool.Pool.domains () in
        let ncols = max 1 (Array.length columns) in
        if d <= 1 then 1
+       else if d >= 4 then max 4 (min 6 (((d + ncols - 1) / ncols) + 1))
        else max 3 (min 5 (((d + ncols - 1) / ncols) + 1)));
   }
 
@@ -81,20 +82,32 @@ let wait w =
     drain_one w
   done
 
+let is_list_col (_, Type.Any ty) = match ty with Type.List _ -> true | _ -> false
+
+let dispatch_list_first columns f =
+  let n = Array.length columns in
+  let rg = Array.make n None in
+  for i = 0 to n - 1 do
+    if is_list_col columns.(i) then rg.(i) <- Some (f i)
+  done;
+  for i = 0 to n - 1 do
+    if not (is_list_col columns.(i)) then rg.(i) <- Some (f i)
+  done;
+  Array.map Option.get rg
+
 let flush_columns w (cols : Column.any array) =
   let bufs =
     if Queue.is_empty w.free_bufs then Array.map (fun _ -> Words.create ()) w.columns
     else Queue.pop w.free_bufs
   in
+  (* Intern any foreign-dictionary strings synchronously in strict column order before
+     dispatching parallel page encoding (list columns first to avoid stragglers). *)
+  let interned = Array.map (fun (Column.Any c) -> Column.Any (Column.with_dict w.dict c)) cols in
   let rg =
-    Array.mapi
-      (fun i (Column.Any c) ->
-        (* Intern any foreign-dictionary strings synchronously in strict order before
-           dispatching parallel page encoding. *)
-        let c = Column.with_dict w.dict c in
+    dispatch_list_first w.columns (fun i ->
+        let (Column.Any c) = interned.(i) in
         let buf = bufs.(i) in
         Engine_pool.Pool.async (fun () -> Column_file.encode_page ~buf c))
-      cols
   in
   Queue.push (rg, bufs) w.pending;
   w.groups <- w.groups + 1;
@@ -122,8 +135,8 @@ let flush_staged w =
         else Queue.pop w.free_bufs
       in
       let rg =
-        Array.mapi
-          (fun i (_, Type.Any ty) ->
+        dispatch_list_first w.columns (fun i ->
+            let _, Type.Any ty = w.columns.(i) in
             let buf = bufs.(i) in
             Engine_pool.Pool.async (fun () ->
                 let b = Column.Builder.create ~capacity:nrows ~dict:w.dict ty in
@@ -132,7 +145,6 @@ let flush_staged w =
                   Column.Builder.append b (Column.cast ty (Array.unsafe_get cols i)) ~pos:p ~len
                 done;
                 Column_file.encode_page ~buf (Column.Builder.finish b)))
-          w.columns
       in
       Queue.push (rg, bufs) w.pending;
       w.groups <- w.groups + 1;
@@ -158,9 +170,13 @@ let stage_slice w (cols : Column.any array) ~pos ~len =
   if has_foreign then begin
     let interned =
       Array.map
-        (fun (Column.Any c) ->
-          let s = Column.sub c ~pos ~len in
-          Column.Any (Column.with_dict w.dict s))
+        (fun (Column.Any c as col) ->
+          let full = pos = 0 && len = Column.length c in
+          match Column.dict c with
+          | Some d when d != w.dict ->
+              let s = if full then c else Column.sub c ~pos ~len in
+              Column.Any (Column.with_dict w.dict s)
+          | _ -> if full then col else Column.Any (Column.sub c ~pos ~len))
         cols
     in
     w.staged <- (interned, 0, len) :: w.staged
