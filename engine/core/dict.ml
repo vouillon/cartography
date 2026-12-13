@@ -17,7 +17,11 @@ type tail_buf = { tdata : chars; tends : Engine_buffer.int64s }
    hold zero strings in the OCaml heap. *)
 let small_limit = 4096
 
+let next_dict_id = Atomic.make 0
+let fresh_id () = Atomic.fetch_and_add next_dict_id 1
+
 type t = {
+  id : int;  (** Monotonic unique ID for lock-free/GC-free remap cache keying. *)
   data : chars;  (** Base strings, concatenated. *)
   ends : Engine_buffer.int64s;  (** End offset of each base string. *)
   base : int;
@@ -32,6 +36,12 @@ type t = {
       (** Off-heap strings read recently, direct-mapped by code (allocated on first use):
           reading the same string again does not copy it again. Each slot holds an
           immutable pair, so that domains racing on a slot see a consistent one. *)
+  mutable last_remap_id : int;
+      (** 1-entry cache of the last source dictionary ID remapped into [dst] (protected
+          by [dst.lock]): reuses the code-mapping array across columns sharing a block
+          dictionary without retaining source dictionaries or touching ephemerons. *)
+  mutable last_remap_len : int;
+  mutable last_remap : int array;
   mutable persistent : bool;
 }
 
@@ -45,6 +55,7 @@ let empty_tail_buf () =
 
 let create () =
   {
+    id = fresh_id ();
     data = empty_chars;
     ends = Engine_buffer.create Engine_buffer.int64 0;
     base = 0;
@@ -56,6 +67,9 @@ let create () =
     index = None;
     lock = Mutex.create ();
     cache = [||];
+    last_remap_id = -1;
+    last_remap_len = 0;
+    last_remap = [||];
     persistent = false;
   }
 
@@ -69,6 +83,7 @@ let of_buffers ~data ~ends =
     prev := e
   done;
   {
+    id = fresh_id ();
     data;
     ends;
     base = n;
@@ -80,6 +95,9 @@ let of_buffers ~data ~ends =
     index = None;
     lock = Mutex.create ();
     cache = [||];
+    last_remap_id = -1;
+    last_remap_len = 0;
+    last_remap = [||];
     persistent = false;
   }
 
@@ -108,6 +126,7 @@ let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
     prev := e
   done;
   {
+    id = fresh_id ();
     data = buf;
     ends;
     base = n;
@@ -119,6 +138,9 @@ let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
     index = None;
     lock = Mutex.create ();
     cache = [||];
+    last_remap_id = -1;
+    last_remap_len = 0;
+    last_remap = [||];
     persistent = false;
   }
 
@@ -543,6 +565,7 @@ let of_array (table : string array) =
     let ix = { slots; count = 0 } in
     let d =
       {
+        id = fresh_id ();
         data = empty_chars;
         ends = Engine_buffer.create Engine_buffer.int64 0;
         base = 0;
@@ -554,6 +577,9 @@ let of_array (table : string array) =
         index = Some ix;
         lock = Mutex.create ();
         cache = [||];
+        last_remap_id = -1;
+        last_remap_len = 0;
+        last_remap = [||];
         persistent = false;
       }
     in
@@ -593,6 +619,7 @@ let of_array (table : string array) =
     let ix = { slots; count = 0 } in
     let d =
       {
+        id = fresh_id ();
         data = empty_chars;
         ends = Engine_buffer.create Engine_buffer.int64 0;
         base = 0;
@@ -604,6 +631,9 @@ let of_array (table : string array) =
         index = Some ix;
         lock = Mutex.create ();
         cache = [||];
+        last_remap_id = -1;
+        last_remap_len = 0;
+        last_remap = [||];
         persistent = false;
       }
     in
@@ -660,6 +690,43 @@ let make_add_src ~dst ~ix ~src =
     let get_src = fast_get src in
     fun sc -> add_unlocked dst ix (get_src sc)
 
+let acquire_remap_unlocked ~dst ~src src_sz =
+  if src_sz > 262_144 then Array.make src_sz (-1)
+  else if dst.last_remap_id = src.id then begin
+    let r = dst.last_remap in
+    let valid = dst.last_remap_len in
+    if src_sz <= valid then r
+    else if src_sz <= Array.length r then begin
+      Array.fill r valid (src_sz - valid) (-1);
+      dst.last_remap_len <- src_sz;
+      r
+    end
+    else begin
+      let r' = Array.make src_sz (-1) in
+      Array.blit r 0 r' 0 valid;
+      dst.last_remap <- r';
+      dst.last_remap_len <- src_sz;
+      r'
+    end
+  end
+  else begin
+    let r = dst.last_remap in
+    let r =
+      if Array.length r >= src_sz then begin
+        Array.fill r 0 src_sz (-1);
+        r
+      end
+      else begin
+        let r' = Array.make src_sz (-1) in
+        dst.last_remap <- r';
+        r'
+      end
+    in
+    dst.last_remap_id <- src.id;
+    dst.last_remap_len <- src_sz;
+    r
+  end
+
 let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
     ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
   if len > 0 then
@@ -667,8 +734,9 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
     let ix = index dst in
     let src_sz = size src in
     let add_src = make_add_src ~dst ~ix ~src in
-    if len >= 16 && src_sz <= max 256 (len * 4) then begin
-      let remap = Array.make src_sz (-1) in
+    let cached_hit = dst.last_remap_id = src.id in
+    if cached_hit || (len >= 16 && src_sz <= max 256 (len * 4)) then begin
+      let remap = acquire_remap_unlocked ~dst ~src src_sz in
       match validity with
       | None ->
           for k = 0 to len - 1 do

@@ -1734,7 +1734,7 @@ let with_dict d c =
   | None -> c
   | Some d' when d' == d -> c
   | Some _ ->
-      let b = Builder.create ~dict:d c.ty in
+      let b = Builder.create ~capacity:c.length ~dict:d c.ty in
       Builder.append b c ~pos:0 ~len:c.length;
       Builder.finish b
 

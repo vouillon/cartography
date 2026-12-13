@@ -440,6 +440,19 @@ let read_blocks ?domains ~check file w =
         | None -> max 1 (Engine_pool.Pool.domains ())
       in
       let use_pool = d > 1 && Engine_pool.Pool.parallel () in
+      (* Reserve 1 domain from the pool budget for the dedicated string-writer lane when
+         [d] already saturates the machine's cores so total active OCaml domains stay at
+         [d] (avoiding [d + 1] STW barrier oversubscription). *)
+      let prev_pool_domains = Engine_pool.Pool.domains () in
+      let pool_d =
+        if use_pool && d >= 3 && d >= Domain.recommended_domain_count () then d - 1 else d
+      in
+      if use_pool && pool_d <> prev_pool_domains then Engine_pool.Pool.set_domains pool_d;
+      Fun.protect
+        ~finally:(fun () ->
+          if use_pool && Engine_pool.Pool.domains () <> prev_pool_domains then
+            Engine_pool.Pool.set_domains prev_pool_domains)
+        (fun () ->
       let str_lock = Mutex.create () in
       let str_not_empty = Condition.create () in
       let str_not_full = Condition.create () in
@@ -534,7 +547,7 @@ let read_blocks ?domains ~check file w =
       (try
          if use_pool then begin
            (try
-              Osm_pbf.Reader.map_with ~window:((2 * d) + 2)
+              Osm_pbf.Reader.map_with ~window:((2 * pool_d) + 2)
                 ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await reader
                 prepare_block consume
             with e ->
@@ -550,7 +563,7 @@ let read_blocks ?domains ~check file w =
          List.iter Db.Writer.commit (all w)
        with e ->
          List.iter Db.Writer.abort (all w);
-         raise e);
+         raise e));
       (header, !blocks))
 
 (* The key each base table is sorted by, as the sort of its staged copy. *)
