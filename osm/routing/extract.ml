@@ -40,9 +40,18 @@ module Way_speeds = struct
   let foot_fwd, foot_bwd = mk_cols Profile.foot
 end
 
+(* Compact open-addressed code->slot map sized to Profile.way_keys (O(|way_keys|), not
+   O(|Dict|)), and holding only dict_key (not chunk Bigarrays) in DLS. *)
+let way_key_ht_size =
+  let need = max 64 (4 * Array.length Profile.way_keys) in
+  let rec p2 x = if x >= need then x else p2 (x * 2) in
+  p2 64
+
 type key_map_cache = {
-  mutable last_codes : Slice.String_codes.codes option;
-  mutable slot_tbl : bytes;
+  mutable last_dict : Slice.String_codes.dict_key option;
+  mutable last_dict_size : int;
+  ht_codes : int array;
+  ht_slots : int array;
   slots : string option array;
   touched : int array;
 }
@@ -50,28 +59,45 @@ type key_map_cache = {
 let way_key_cache =
   Domain.DLS.new_key (fun () ->
       {
-        last_codes = None;
-        slot_tbl = Bytes.empty;
+        last_dict = None;
+        last_dict_size = 0;
+        ht_codes = Array.make way_key_ht_size (-1);
+        ht_slots = Array.make way_key_ht_size 0;
         slots = Array.make (Array.length Profile.way_keys) None;
         touched = Array.make (Array.length Profile.way_keys) 0;
       })
 
-let get_way_slot_table cache (kc : Slice.String_codes.codes) =
-  match cache.last_codes with
-  | Some prev
-    when Slice.String_codes.same_dict prev kc
-         && Bytes.length cache.slot_tbl = Slice.String_codes.dict_size kc ->
-      cache.slot_tbl
+let refresh_way_slot_table cache (kc : Slice.String_codes.codes) =
+  let sz = Slice.String_codes.dict_size kc in
+  match cache.last_dict with
+  | Some prev when Slice.String_codes.same_dict_key prev kc && cache.last_dict_size = sz -> ()
   | _ ->
-      let tbl = Bytes.make (Slice.String_codes.dict_size kc) '\000' in
+      let mask = way_key_ht_size - 1 in
+      Array.fill cache.ht_codes 0 way_key_ht_size (-1);
       Array.iteri
         (fun idx k ->
           let c = Slice.String_codes.find_code kc k in
-          if c >= 0 then Bytes.unsafe_set tbl c (Char.chr (idx + 1)))
+          if c >= 0 then begin
+            let p = ref (((c * 0x9e3779b9) lsr 16) land mask) in
+            while Array.unsafe_get cache.ht_codes !p >= 0 do
+              p := (!p + 1) land mask
+            done;
+            Array.unsafe_set cache.ht_codes !p c;
+            Array.unsafe_set cache.ht_slots !p (idx + 1)
+          end)
         Profile.way_keys;
-      cache.last_codes <- Some kc;
-      cache.slot_tbl <- tbl;
-      tbl
+      cache.last_dict <- Some (Slice.String_codes.dict_key kc);
+      cache.last_dict_size <- sz
+
+let[@inline always] lookup_way_slot (ht_codes : int array) (ht_slots : int array) (c : int) =
+  let mask = way_key_ht_size - 1 in
+  let rec probe p =
+    let k = Array.unsafe_get ht_codes p in
+    if k = c then Array.unsafe_get ht_slots p
+    else if k < 0 then 0
+    else probe ((p + 1) land mask)
+  in
+  probe (((c * 0x9e3779b9) lsr 16) land mask)
 
 (* All profile speeds (both directions) computed together once per way via dictionary-code
    dispatch (skipping non-routing tags without string allocation or linear scans). *)
@@ -80,12 +106,13 @@ let way_speeds =
       let cache = Domain.DLS.get way_key_cache in
       let kc = Slice.String_codes.of_slice (Group.column g Way_tags.key) in
       let vc = Slice.String_codes.of_slice (Group.column g Way_tags.value) in
-      let tbl = get_way_slot_table cache kc in
+      refresh_way_slot_table cache kc;
+      let ht_codes = cache.ht_codes and ht_slots = cache.ht_slots in
       let slots = cache.slots and touched = cache.touched in
       let nt = ref 0 in
       let n = Group.length g in
       for i = 0 to n - 1 do
-        let slot = Char.code (Bytes.unsafe_get tbl (Slice.String_codes.code kc i)) in
+        let slot = lookup_way_slot ht_codes ht_slots (Slice.String_codes.code kc i) in
         if slot > 0 then begin
           let idx = slot - 1 in
           let v = Slice.String_codes.get_string vc (Slice.String_codes.code vc i) in

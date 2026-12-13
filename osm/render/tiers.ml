@@ -508,6 +508,23 @@ external rust_tier_snap_single_i32 :
   = "caml_osmg_tier_snap_single_i32_byte" "caml_osmg_tier_snap_single_i32"
 [@@noalloc]
 
+external rust_tier_snap_single_i32_rel :
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  int ->
+  float ->
+  float ->
+  float ->
+  int ->
+  int ->
+  int ->
+  int ->
+  int array ->
+  int array ->
+  int = "caml_osmg_tier_snap_single_i32_rel_byte" "caml_osmg_tier_snap_single_i32_rel"
+
 external rust_project_y_tagged : int array -> int array -> unit = "caml_osmg_project_y_tagged" [@@noalloc]
 
 external rust_project_grid_tagged :
@@ -2622,15 +2639,20 @@ let transformed ?grid stats tier q =
                      let frame = g.frame and quantum = g.quantum in
                      let origin_y = frame.origin_y in
                      let t0 = Slice.Int_list.row_start lats_v row in
-                     if nv_in > Array.length st.l_gx then begin
-                       let ncap = ref (max 64 (Array.length st.l_gx)) in
-                       while !ncap < nv_in do
-                         ncap := 2 * !ncap
-                       done;
-                       st.l_gx <- Array.make !ncap 0;
-                       st.l_gy <- Array.make !ncap 0
-                     end;
-                     let gx = st.l_gx and gy = st.l_gy in
+                     let gx, gy =
+                       if nv_in <= Array.length st.l_gx then (st.l_gx, st.l_gy)
+                       else if nv_in <= 65_536 then begin
+                         let ncap = ref (max 64 (Array.length st.l_gx)) in
+                         while !ncap < nv_in do
+                           ncap := 2 * !ncap
+                         done;
+                         let cap = min 65_536 !ncap in
+                         st.l_gx <- Array.make cap 0;
+                         st.l_gy <- Array.make cap 0;
+                         (st.l_gx, st.l_gy)
+                       end
+                       else (Array.make nv_in 0, Array.make nv_in 0)
+                     in
                      let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
                      let s = st.l_snap in
                      match (Slice.Int_list.elems lons_v, Slice.Int_list.elems lats_v) with
@@ -2641,8 +2663,12 @@ let transformed ?grid stats tier q =
                            lor (if not (fill && stroke) then 4 else 0)
                          in
                          let res =
-                           rust_tier_snap_single_i32 lons_b l0 lats_b t0 nv_in frame.origin_x origin_y quantum
-                             flags cx cy gcell gx gy
+                           if nv_in >= 512 then
+                             rust_tier_snap_single_i32_rel lons_b l0 lats_b t0 nv_in frame.origin_x origin_y quantum
+                               flags cx cy gcell gx gy
+                           else
+                             rust_tier_snap_single_i32 lons_b l0 lats_b t0 nv_in frame.origin_x origin_y quantum
+                               flags cx cy gcell gx gy
                          in
                          if res land 1 = 0 then false
                          else begin

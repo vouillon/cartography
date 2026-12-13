@@ -180,7 +180,10 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
     | None -> max_window
     | Some m ->
         if !est_chunk = 0 then 1
-        else max 1 (min budget_max_window (m / (4 * !est_chunk)))
+        else
+          let avail = Budget.available () in
+          let allowance = max (m / 16) (min (m / 3) (avail / 2)) in
+          max 1 (min budget_max_window (allowance / !est_chunk))
   in
   Engine_pool.Pool.map_ordered ~n:(Array.length chunks) ~window_fn
     (fun k ->
@@ -760,7 +763,12 @@ let gc_params_for mem =
       let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
       let min_max = min 1_048_576 (max 262_144 (m / 256)) in
       (1_048_576, maj_r, 250, min_max)
-  | _ ->
+  | Some m ->
+      let dead_target = min (256 lsl 20) (max (128 lsl 20) (m / 16)) in
+      let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
+      let min_max = min 1_048_576 (max 262_144 (m / 512)) in
+      (2_097_152, maj_r, 300, min_max)
+  | None ->
       let dead_target = 512 lsl 20 in
       let maj_r = max 100 (min 450 (dead_target * 100 / heap_bytes)) in
       (2_097_152, maj_r, 500, 2_097_152)
@@ -807,9 +815,17 @@ let tune_gc () =
 let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   tune_gc ();
   let root = match scratch_root p with Some r -> r | None -> default_scratch () in
+  let peak_before = Budget.peak () in
   Fun.protect
     ~finally:(fun () ->
-      if Option.is_some (Settings.memory ()) then ignore (malloc_trim () : bool))
+      match Settings.memory () with
+      | Some m ->
+          (* If this query moved substantial off-heap memory, run a major GC before
+             malloc_trim so dead Bigarrays and unlinked Store mmaps are released
+             promptly instead of lingering into the next stage. *)
+          if Budget.peak () > peak_before || Budget.peak () >= m / 2 then Gc.major ();
+          ignore (malloc_trim () : bool)
+      | None -> ())
     (fun () -> Scratch.with_scratch root (fun scratch -> f { batch_size; scratch }))
 
 let run ?batch_size (p : Physical.t) sink = with_ctx ?batch_size p (fun ctx -> run_ctx ctx p sink)

@@ -70,9 +70,12 @@ end
 (** Direct read-only view over the dictionary codes of a [string] slice. *)
 module String_codes : sig
   type codes
+  type dict_key
 
   val of_slice : string t -> codes
   val same_dict : codes -> codes -> bool
+  val dict_key : codes -> dict_key
+  val same_dict_key : dict_key -> codes -> bool
   val dict_size : codes -> int
   val find_code : codes -> string -> int
   val get_string : codes -> int -> string
@@ -95,9 +98,12 @@ end
     zero-allocation scanning and dictionary-code matching. *)
 module String_list_codes : sig
   type codes
+  type dict_key
 
   val of_slice : string list t -> codes
   val same_dict : codes -> codes -> bool
+  val dict_key : codes -> dict_key
+  val same_dict_key : dict_key -> codes -> bool
   val dict_size : codes -> int
   val find_code : codes -> string -> int
   (** Dictionary code of the string, or [-1] if absent. *)

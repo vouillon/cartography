@@ -117,12 +117,16 @@ module String_codes = struct
     pos : int;
   }
 
+  type dict_key = Dict.t
+
   let of_slice (s : string t) =
     let (Column.Strings { codes; dict }) = Column.data s.column in
     let sel = match s.batch with None -> None | Some b -> b.selection in
     { codes; dict; sel; pos = s.pos }
 
   let same_dict a b = a.dict == b.dict
+  let dict_key a = a.dict
+  let same_dict_key d a = d == a.dict
   let dict_size a = Dict.size a.dict
   let find_code a s = match Dict.find a.dict s with Some c -> c | None -> -1
   let get_string a c = Dict.get a.dict c
@@ -192,6 +196,8 @@ module String_list_codes = struct
     pos : int;
   }
 
+  type dict_key = Dict.t
+
   let of_slice (s : string list t) =
     let (Column.Lists { offsets; values }) = Column.data s.column in
     let (Column.Strings { codes; dict }) = Column.data values in
@@ -199,6 +205,8 @@ module String_list_codes = struct
     { offsets; codes; dict; validity = Column.validity s.column; sel; pos = s.pos }
 
   let same_dict a b = a.dict == b.dict
+  let dict_key a = a.dict
+  let same_dict_key d a = d == a.dict
   let dict_size a = Dict.size a.dict
   let find_code a s = match Dict.find a.dict s with Some c -> c | None -> -1
   let get_string a c = Dict.get a.dict c

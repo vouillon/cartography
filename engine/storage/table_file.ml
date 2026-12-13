@@ -64,13 +64,24 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
 
 let rows w = w.rows
 
+(* Cap per-column reusable Words.t buffers at 8 MiB (1M words) so a single giant
+   multipolygon row group does not pin multi-tens-of-MB scratch buffers across the write. *)
+let max_retained_words = 1 lsl 20
+
+let recycle_bufs w bufs =
+  for i = 0 to Array.length bufs - 1 do
+    if Bigarray.Array1.dim (Words.buffer (Array.unsafe_get bufs i)) > max_retained_words then
+      Array.unsafe_set bufs i (Words.create ())
+  done;
+  Queue.push bufs w.free_bufs
+
 (* Pages are encoded concurrently across multiple row groups in the domain pool;
    completed row groups are written to the column files in strict FIFO order so the
    on-disk layout is byte-identical. Each in-flight slot reuses its [Words.t] buffers. *)
 let drain_one w =
   let rg, bufs = Queue.pop w.pending in
   Fun.protect
-    ~finally:(fun () -> Queue.push bufs w.free_bufs)
+    ~finally:(fun () -> recycle_bufs w bufs)
     (fun () ->
       Array.iteri
         (fun i p ->
@@ -267,6 +278,7 @@ let add w (cols : Column.any array) =
 let finish w =
   flush_staged w;
   wait w;
+  Queue.clear w.free_bufs;
   Array.iter Column_file.close w.files;
   let m =
     {
@@ -287,6 +299,7 @@ let abort w =
     let rg, _ = Queue.pop w.pending in
     Array.iter (fun p -> try ignore (Engine_pool.Pool.await p : Column_file.encoded_page) with _ -> ()) rg
   done;
+  Queue.clear w.free_bufs;
   Array.iter Column_file.abort w.files
 
 (* ---- Reading ---- *)

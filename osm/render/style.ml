@@ -509,9 +509,9 @@ let build_area_classifier kc vc =
     if !best = max_int then -1 else !best
 
 type compiled_table = {
-  kc_ref : C.codes;
+  k_dict : C.dict_key;
   k_size : int;
-  vc_ref : C.codes;
+  v_dict : C.dict_key;
   v_size : int;
   run : C.codes -> C.codes -> int -> int -> int -> int;
 }
@@ -525,15 +525,15 @@ let build_compiled geometry kc vc =
     | Line -> build_line_classifier kc vc
     | Area -> build_area_classifier kc vc
   in
-  { kc_ref = kc; k_size = C.dict_size kc; vc_ref = vc; v_size = C.dict_size vc; run }
+  { k_dict = C.dict_key kc; k_size = C.dict_size kc; v_dict = C.dict_key vc; v_size = C.dict_size vc; run }
 
 let compile_classifier geometry ~keys:kc ~values:vc =
   let cache = match geometry with Area -> area_cache | Line -> line_cache in
   let tbl =
     match Domain.DLS.get cache with
     | Some t
-      when C.same_dict t.kc_ref kc && t.k_size = C.dict_size kc
-           && C.same_dict t.vc_ref vc && t.v_size = C.dict_size vc ->
+      when C.same_dict_key t.k_dict kc && t.k_size = C.dict_size kc
+           && C.same_dict_key t.v_dict vc && t.v_size = C.dict_size vc ->
         t
     | _ ->
         let t = build_compiled geometry kc vc in

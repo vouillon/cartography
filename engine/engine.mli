@@ -354,9 +354,12 @@ module Slice : sig
 
   module String_codes : sig
     type codes = Engine_core.Slice.String_codes.codes
+    type dict_key = Engine_core.Slice.String_codes.dict_key
 
     val of_slice : string t -> codes
     val same_dict : codes -> codes -> bool
+    val dict_key : codes -> dict_key
+    val same_dict_key : dict_key -> codes -> bool
     val dict_size : codes -> int
     val find_code : codes -> string -> int
     val get_string : codes -> int -> string
@@ -376,9 +379,12 @@ module Slice : sig
 
   module String_list_codes : sig
     type codes = Engine_core.Slice.String_list_codes.codes
+    type dict_key = Engine_core.Slice.String_list_codes.dict_key
 
     val of_slice : string list t -> codes
     val same_dict : codes -> codes -> bool
+    val dict_key : codes -> dict_key
+    val same_dict_key : dict_key -> codes -> bool
     val dict_size : codes -> int
     val find_code : codes -> string -> int
     val get_string : codes -> int -> string

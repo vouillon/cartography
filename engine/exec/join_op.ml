@@ -736,6 +736,7 @@ type shared = {
   loaded : Condition.t;
   idle : (int * int) Queue.t;  (** Released chunks [(chunk, stamp)], oldest first. *)
   mutable idle_count : int;
+  mutable idle_bytes : int;
   mutable clock : int;
 }
 
@@ -763,11 +764,20 @@ let share ~scratch store right_keys =
     loaded = Condition.create ();
     idle = Queue.create ();
     idle_count = 0;
+    idle_bytes = 0;
     clock = 0;
   }
 
-(* Released chunks kept decoded, besides those held. *)
+(* Released chunks kept decoded, besides those held. Capped by both chunk count and
+   available budget so wide List-column tables do not pin multi-GB idle chunks. *)
 let idle_kept () = 2 * Engine_pool.Pool.domains ()
+
+let idle_byte_cap () =
+  match Settings.memory () with
+  | None -> max_int
+  | Some m ->
+      let avail = Budget.available () in
+      max (4 lsl 20) (min (m / 8) (avail / 2))
 
 let acquire sh c =
   if Store.resident sh.store c then Store.read sh.store c
@@ -776,8 +786,11 @@ let acquire sh c =
     Mutex.lock sh.lock;
     let rec go () =
       match slot.state with
-      | Ready (cols, _) ->
-          if slot.refs = 0 then sh.idle_count <- sh.idle_count - 1;
+      | Ready (cols, bytes) ->
+          if slot.refs = 0 then begin
+            sh.idle_count <- sh.idle_count - 1;
+            sh.idle_bytes <- sh.idle_bytes - bytes
+          end;
           slot.refs <- slot.refs + 1;
           Mutex.unlock sh.lock;
           cols
@@ -811,13 +824,20 @@ let release_chunk sh c =
         let slot = sh.slots.(c) in
         slot.refs <- slot.refs - 1;
         if slot.refs = 0 then begin
+          let b = match slot.state with Ready (_, bytes) -> bytes | Empty | Loading -> 0 in
           sh.clock <- sh.clock + 1;
           slot.stamp <- sh.clock;
           Queue.push (c, sh.clock) sh.idle;
           sh.idle_count <- sh.idle_count + 1;
-          (* The oldest released chunks beyond the few kept are dropped (entries of
+          sh.idle_bytes <- sh.idle_bytes + b;
+          (* The oldest released chunks beyond count or budget cap are dropped (entries of
              chunks taken again since are stale). *)
-          while sh.idle_count > idle_kept () do
+          let byte_cap = idle_byte_cap () in
+          while
+            (not (Queue.is_empty sh.idle))
+            && (sh.idle_count > idle_kept ()
+                || (sh.idle_count > 1 && sh.idle_bytes > byte_cap))
+          do
             let c', stamp = Queue.pop sh.idle in
             let s = sh.slots.(c') in
             if s.refs = 0 && s.stamp = stamp then
@@ -825,6 +845,7 @@ let release_chunk sh c =
               | Ready (_, bytes) ->
                   s.state <- Empty;
                   sh.idle_count <- sh.idle_count - 1;
+                  sh.idle_bytes <- sh.idle_bytes - bytes;
                   Scratch.release sh.scratch bytes
               | Empty | Loading -> ()
           done
@@ -842,7 +863,8 @@ let unshare sh =
           | Empty | Loading -> ())
         sh.slots;
       Queue.clear sh.idle;
-      sh.idle_count <- 0)
+      sh.idle_count <- 0;
+      sh.idle_bytes <- 0)
 
 let shared_view sh =
   (* The chunks this view holds. *)

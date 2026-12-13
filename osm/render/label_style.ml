@@ -116,9 +116,9 @@ let text ~cls tags =
 module C = Engine.Slice.String_list_codes
 
 type text_codes = {
-  kc_ref : C.codes;
+  k_dict : C.dict_key;
   k_size : int;
-  vc_ref : C.codes;
+  v_dict : C.dict_key;
   v_size : int;
   k_name : int;
   k_ref : int;
@@ -143,15 +143,15 @@ let compile_text ~keys:kc ~values:vc =
   let d =
     match Domain.DLS.get text_cache with
     | Some d
-      when C.same_dict d.kc_ref kc && d.k_size = C.dict_size kc
-           && C.same_dict d.vc_ref vc && d.v_size = C.dict_size vc ->
+      when C.same_dict_key d.k_dict kc && d.k_size = C.dict_size kc
+           && C.same_dict_key d.v_dict vc && d.v_size = C.dict_size vc ->
         d
     | _ ->
         let d =
           {
-            kc_ref = kc;
+            k_dict = C.dict_key kc;
             k_size = C.dict_size kc;
-            vc_ref = vc;
+            v_dict = C.dict_key vc;
             v_size = C.dict_size vc;
             k_name = C.find_code kc "name";
             k_ref = C.find_code kc "ref";

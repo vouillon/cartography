@@ -168,9 +168,9 @@ module Int_tbl = Hashtbl.Make (Int)
 type compiled_area_rule = C_any_but of int array | C_only of int array
 
 type compiled_way_kind_rules = {
-  kc_ref : Slice.String_list_codes.codes;
+  k_dict : Slice.String_list_codes.dict_key;
   k_size : int;
-  vc_ref : Slice.String_list_codes.codes;
+  v_dict : Slice.String_list_codes.dict_key;
   v_size : int;
   k_natural : int;
   v_coastline : int;
@@ -211,9 +211,9 @@ let compile_way_kind_rules kc vc =
         Int_tbl.replace rules kcode cr)
     area_keys;
   {
-    kc_ref = kc;
+    k_dict = C.dict_key kc;
     k_size = C.dict_size kc;
-    vc_ref = vc;
+    v_dict = C.dict_key vc;
     v_size = C.dict_size vc;
     k_natural = C.find_code kc "natural";
     v_coastline = C.find_code vc "coastline";
@@ -232,8 +232,8 @@ let compile_way_kind ~keys:kc ~values:vc =
   let r =
     match Domain.DLS.get way_kind_cache with
     | Some c
-      when C.same_dict c.kc_ref kc && c.k_size = C.dict_size kc
-           && C.same_dict c.vc_ref vc && c.v_size = C.dict_size vc ->
+      when C.same_dict_key c.k_dict kc && c.k_size = C.dict_size kc
+           && C.same_dict_key c.v_dict vc && c.v_size = C.dict_size vc ->
         c
     | _ ->
         let c = compile_way_kind_rules kc vc in

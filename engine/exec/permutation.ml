@@ -32,24 +32,31 @@ let normalize_bools n (x : B.uint8s) (validity : B.uint8s option) =
 
 module Int_tbl = Hashtbl.Make (Int)
 
-(* Ranks of the codes present, in string order. *)
+(* Ranks of the codes present, in string order. Direct lookup is capped at 65,536 slots
+   so low-cardinality columns sharing a huge DB dictionary (e.g. osm_type with 2 values
+   against 150M DB strings) never allocate O(|Dict|) arrays per concurrent sort run. *)
 let normalize_strings n (codes : B.int32s) dict (validity : B.uint8s option) =
   let valid i = match validity with None -> true | Some v -> A.unsafe_get v i <> 0 in
   let size = Dict.size dict in
-  let direct = size <= 4 * n + 1024 in
+  let direct = size <= min 65_536 ((4 * n) + 1024) in
   let seen = if direct then Array.make size (-1) else [||] in
-  let table = if direct then Int_tbl.create 0 else Int_tbl.create 1024 in
+  let table = if direct then Int_tbl.create 0 else Int_tbl.create 64 in
   let distinct = ref [] and count = ref 0 in
+  let last_c = ref (-1) in
   for i = 0 to n - 1 do
     if valid i then begin
       let c = Int32.to_int (A.unsafe_get codes i) in
-      let fresh =
-        if direct then seen.(c) < 0 && (seen.(c) <- 0; true)
-        else (not (Int_tbl.mem table c)) && (Int_tbl.add table c 0; true)
-      in
-      if fresh then begin
-        distinct := c :: !distinct;
-        incr count
+      if c <> !last_c then begin
+        last_c := c;
+        let fresh =
+          if direct then
+            Array.unsafe_get seen c < 0 && (Array.unsafe_set seen c 0; true)
+          else (not (Int_tbl.mem table c)) && (Int_tbl.add table c 0; true)
+        in
+        if fresh then begin
+          distinct := c :: !distinct;
+          incr count
+        end
       end
     end
   done;
@@ -57,14 +64,22 @@ let normalize_strings n (codes : B.int32s) dict (validity : B.uint8s option) =
   Array.sort (fun a b -> Dict.compare dict a dict b) sorted;
   let nulls = if Option.is_none validity then 0 else 1 in
   Array.iteri
-    (fun r c -> if direct then seen.(c) <- r + nulls else Int_tbl.replace table c (r + nulls))
+    (fun r c ->
+      if direct then Array.unsafe_set seen c (r + nulls) else Int_tbl.replace table c (r + nulls))
     sorted;
   let out = B.create B.int64 n in
+  let mru_c = ref (-1) and mru_r = ref 0L in
   for i = 0 to n - 1 do
     A.unsafe_set out i
       (if valid i then
          let c = Int32.to_int (A.unsafe_get codes i) in
-         Int64.of_int (if direct then seen.(c) else Int_tbl.find table c)
+         if c = !mru_c then !mru_r
+         else begin
+           let r = Int64.of_int (if direct then Array.unsafe_get seen c else Int_tbl.find table c) in
+           mru_c := c;
+           mru_r := r;
+           r
+         end
        else 0L)
   done;
   { values = out; width = bit_width (Int64.of_int (!count - 1 + nulls)) }
