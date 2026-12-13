@@ -702,7 +702,16 @@ let chains ways places =
         else begin
           let seqs = Group.column g L.seq in
           let order = Array.init ng Fun.id in
-          Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
+          if ng = 2 then begin
+            if Slice.get seqs 0 > Slice.get seqs 1 then begin
+              Array.unsafe_set order 0 1;
+              Array.unsafe_set order 1 0
+            end
+          end
+          else if ng > 2 then begin
+            let keys = Array.init ng (fun i -> Slice.get seqs i) in
+            Int_sort.sort_by_key order keys ng
+          end;
           let lv = Slice.Int_list.of_slice lons in
           let tv = Slice.Int_list.of_slice lats in
           let total = ref 0 in

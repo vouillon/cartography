@@ -45,7 +45,7 @@ let rings_meet (rings : ring array) =
       done)
     rings;
   let order = Array.init n Fun.id in
-  Array.sort (fun a b -> Int.compare x0.(a) x0.(b)) order;
+  Int_sort.sort_by_key order x0 n;
   let active = Array.make n 0 and m = ref 0 and budget = ref ((64 * n) + 1024) in
   let exception Found of bool option in
   try
@@ -297,7 +297,7 @@ let merge_shared_edges (rings : ring array) =
           xs)
       rings;
     let order = Array.init total Fun.id in
-    Array.sort (fun a b -> Int.compare keys.(a) keys.(b)) order;
+    Int_sort.sort_by_key order keys total;
     let shared = ref false in
     for i = 1 to total - 1 do
       if keys.(order.(i)) = keys.(order.(i - 1)) && owner.(order.(i)) <> owner.(order.(i - 1)) then shared := true
@@ -523,32 +523,46 @@ let segment_pairs ox oy sa sb ns test =
         done
     done;
     let n = !nc in
-    let cell_of, seg_of =
-      if packed then begin
-        let a = Array.sub !cells 0 n in
-        Array.sort Int.compare a;
-        ((fun i -> a.(i) lsr sbits), fun i -> a.(i) land ((1 lsl sbits) - 1))
-      end
-      else begin
-        let ks = !cells and ss = !segs in
-        let o = Array.init n Fun.id in
-        Array.sort (fun i j -> if ks.(i) <> ks.(j) then Int.compare ks.(i) ks.(j) else Int.compare ss.(i) ss.(j)) o;
-        ((fun i -> ks.(o.(i))), fun i -> ss.(o.(i)))
-      end
-    in
-    let i = ref 0 in
-    while !i < n do
-      let j = ref (!i + 1) in
-      while !j < n && cell_of !j = cell_of !i do
-        incr j
-      done;
-      for p = !i to !j - 1 do
-        for q = p + 1 to !j - 1 do
-          test (seg_of p) (seg_of q)
-        done
-      done;
-      i := !j
-    done
+    if packed then begin
+      let a = !cells in
+      Int_sort.sort_range a 0 n;
+      let mask = (1 lsl sbits) - 1 in
+      let i = ref 0 in
+      while !i < n do
+        let c0 = Array.unsafe_get a !i lsr sbits in
+        let j = ref (!i + 1) in
+        while !j < n && Array.unsafe_get a !j lsr sbits = c0 do
+          incr j
+        done;
+        for p = !i to !j - 1 do
+          let sp = Array.unsafe_get a p land mask in
+          for q = p + 1 to !j - 1 do
+            test sp (Array.unsafe_get a q land mask)
+          done
+        done;
+        i := !j
+      done
+    end
+    else begin
+      let ks = !cells and ss = !segs in
+      let o = Array.init n Fun.id in
+      Int_sort.sort_by_key2 o ks ss n;
+      let i = ref 0 in
+      while !i < n do
+        let c0 = Array.unsafe_get ks (Array.unsafe_get o !i) in
+        let j = ref (!i + 1) in
+        while !j < n && Array.unsafe_get ks (Array.unsafe_get o !j) = c0 do
+          incr j
+        done;
+        for p = !i to !j - 1 do
+          let sp = Array.unsafe_get ss (Array.unsafe_get o p) in
+          for q = p + 1 to !j - 1 do
+            test sp (Array.unsafe_get ss (Array.unsafe_get o q))
+          done
+        done;
+        i := !j
+      done
+    end
   end
 
 (* ---- Validity on a grid: point contacts allowed ---- *)
@@ -743,7 +757,7 @@ let grid_defects xs ys (rings : int array array) f =
   let order = Array.init ns Fun.id in
   let vkey s = key xs.(sa.(s)) ys.(sa.(s)) in
   let keys = Array.init ns vkey in
-  Array.sort (fun a b -> Int.compare keys.(a) keys.(b)) order;
+  Int_sort.sort_by_key order keys ns;
   let prev s = if sj.(s) = 0 then s + sn.(s) - 1 else s - 1 in
   let i = ref 0 in
   while !i < ns do

@@ -79,7 +79,7 @@ let chains_with_cycles ?(directed = false) links =
         a.(2 * i) <- w;
         a.((2 * i) + 1) <- v)
       links;
-    Array.sort Int.compare a;
+    Int_sort.sort a;
     (* Distinct. *)
     let k = ref 0 in
     Array.iteri
@@ -182,7 +182,7 @@ let chains_flat ?(directed = false) (raw_a : int array) (raw_b : int array) =
       Array.unsafe_set a (2 * i) (way_of (Array.unsafe_get raw_a i));
       Array.unsafe_set a ((2 * i) + 1) (way_of (Array.unsafe_get raw_b i))
     done;
-    Array.sort Int.compare a;
+    Int_sort.sort a;
     let k = ref 0 in
     for i = 0 to (2 * nl) - 1 do
       let w = Array.unsafe_get a i in
@@ -989,7 +989,16 @@ let joined_unsorted lines places =
             else begin
               let seqs = Group.column g Place.seq in
               let order = Array.init ng Fun.id in
-              Array.sort (fun i j -> Int.compare (Slice.get seqs i) (Slice.get seqs j)) order;
+              if ng = 2 then begin
+                if Slice.get seqs 0 > Slice.get seqs 1 then begin
+                  Array.unsafe_set order 0 1;
+                  Array.unsafe_set order 1 0
+                end
+              end
+              else begin
+                let keys = Array.init ng (fun i -> Slice.get seqs i) in
+                Int_sort.sort_by_key order keys ng
+              end;
               let lons_v = Slice.Int_list.of_slice lons and lats_v = Slice.Int_list.of_slice lats in
               let starts = Array.make ng 0 and ways = Array.make ng 0 in
               let total = ref 0 in
