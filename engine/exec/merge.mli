@@ -38,6 +38,12 @@ val run_of_store : keys:int list -> Store.t -> run
 val run_chunks : run -> int
 (** Its non-empty chunks. *)
 
+val run_rows : run -> int
+(** Total rows across all chunks of the run. *)
+
+val source_of_run : run -> source
+(** Sequential {!source} reading the run's chunks in order. *)
+
 val parallel_merge :
   ?scratch:Scratch.t ->
   ?window:int ->
@@ -48,11 +54,8 @@ val parallel_merge :
   run array ->
   (Batch.t -> unit) ->
   unit
-(** The rows of {!merge} over the runs, in the same order: cut into ranges of keys of
-    about [range_rows] rows (splitters among the first rows of the runs' chunks; equal
-    keys always in one range), each range merged by a pool task, the outputs emitted in
-    order (each counted in the budget of [scratch] until emitted). A range never adds
-    strings to a database's dictionary ({!Dict.persistent}: the order would depend on
-    scheduling); a range that would is merged on the calling domain with all the rows
-    after it, as {!merge} does, so that the rows and the strings added come in the same
-    order. *)
+(** The rows of {!merge} over the runs, in the same order: cut into ranges of about
+    [range_rows] rows using composite [(key, run, row)] splitters taken from the first
+    rows of the runs' chunks (splitting heavy-hitter equal-key runs across domains while
+    preserving exact stability), each range merged by a pool task, the outputs emitted in
+    order (each counted in the budget of [scratch] until emitted). *)

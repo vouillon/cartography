@@ -14,7 +14,7 @@ let rec mkdir_p dir =
     try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
   end
 
-let max_open_writers = 64
+let max_open_writers = 256
 
 type t = {
   root : string;
@@ -23,9 +23,10 @@ type t = {
   mutable peak : int;
   lock : Mutex.t;
   fd_lock : Mutex.t;
-  mutable open_writers : writer list;
+  mutable lru_head : writer option;  (** Most-recently-used inactive open writer. *)
+  mutable lru_tail : writer option;  (** Least-recently-used inactive open writer. *)
+  mutable open_head : writer option;  (** All currently open writers (active + inactive). *)
   mutable open_count : int;
-  mutable tick : int;
   reserved : int Atomic.t;  (** Of the memory budget, by this query. *)
   mutable cleanups : (unit -> unit) list;
 }
@@ -34,9 +35,13 @@ and writer = {
   scratch : t;
   path : string;
   mutable oc : Out_channel.t option;
-  mutable active : bool;
   mutable created : bool;
-  mutable last_use : int;
+  mutable in_lru : bool;
+  mutable lru_prev : writer option;
+  mutable lru_next : writer option;
+  mutable in_open : bool;
+  mutable open_prev : writer option;
+  mutable open_next : writer option;
 }
 
 let create root =
@@ -47,9 +52,10 @@ let create root =
     peak = 0;
     lock = Mutex.create ();
     fd_lock = Mutex.create ();
-    open_writers = [];
+    lru_head = None;
+    lru_tail = None;
+    open_head = None;
     open_count = 0;
-    tick = 0;
     reserved = Atomic.make 0;
     cleanups = [];
   }
@@ -87,38 +93,83 @@ let dir t =
 let path t name = Filename.concat (dir t) (fresh name)
 
 let create_writer t path =
-  { scratch = t; path; oc = None; active = false; created = false; last_use = 0 }
+  {
+    scratch = t;
+    path;
+    oc = None;
+    created = false;
+    in_lru = false;
+    lru_prev = None;
+    lru_next = None;
+    in_open = false;
+    open_prev = None;
+    open_next = None;
+  }
 
 let open_writers t = Mutex.protect t.fd_lock (fun () -> t.open_count)
 
-(* Detaches the least-recently-used inactive open writer under [t.fd_lock], returning its
-   channel to be closed outside the lock. *)
+let lru_remove_locked t w =
+  if w.in_lru then begin
+    w.in_lru <- false;
+    (match w.lru_prev with
+    | Some p -> p.lru_next <- w.lru_next
+    | None -> t.lru_head <- w.lru_next);
+    (match w.lru_next with
+    | Some n -> n.lru_prev <- w.lru_prev
+    | None -> t.lru_tail <- w.lru_prev);
+    w.lru_prev <- None;
+    w.lru_next <- None
+  end
+
+let lru_push_head_locked t w =
+  if not w.in_lru then begin
+    w.in_lru <- true;
+    w.lru_prev <- None;
+    w.lru_next <- t.lru_head;
+    (match t.lru_head with
+    | Some h -> h.lru_prev <- Some w
+    | None -> t.lru_tail <- Some w);
+    t.lru_head <- Some w
+  end
+
+let open_add_locked t w =
+  if not w.in_open then begin
+    w.in_open <- true;
+    w.open_prev <- None;
+    w.open_next <- t.open_head;
+    (match t.open_head with Some h -> h.open_prev <- Some w | None -> ());
+    t.open_head <- Some w
+  end
+
+let open_remove_locked t w =
+  if w.in_open then begin
+    w.in_open <- false;
+    (match w.open_prev with
+    | Some p -> p.open_next <- w.open_next
+    | None -> t.open_head <- w.open_next);
+    (match w.open_next with Some n -> n.open_prev <- w.open_prev | None -> ());
+    w.open_prev <- None;
+    w.open_next <- None
+  end
+
+(* Detaches the least-recently-used inactive open writer in O(1) under [t.fd_lock],
+   returning its channel to be closed outside the lock. *)
 let detach_lru_locked t =
-  let best = ref None in
-  List.iter
-    (fun w ->
-      if (not w.active) && Option.is_some w.oc then
-        match !best with
-        | None -> best := Some w
-        | Some b when w.last_use < b.last_use -> best := Some w
-        | Some _ -> ())
-    t.open_writers;
-  match !best with
+  match t.lru_tail with
   | None -> None
   | Some v ->
+      lru_remove_locked t v;
+      open_remove_locked t v;
       let oc = v.oc in
       v.oc <- None;
       t.open_count <- t.open_count - 1;
-      t.open_writers <- List.filter (fun w -> w != v) t.open_writers;
       oc
 
 let acquire_writer w =
   let s = w.scratch in
   let existing, evicted =
     Mutex.protect s.fd_lock (fun () ->
-        s.tick <- s.tick + 1;
-        w.last_use <- s.tick;
-        w.active <- true;
+        lru_remove_locked s w;
         match w.oc with
         | Some oc -> (Some oc, None)
         | None ->
@@ -139,31 +190,33 @@ let acquire_writer w =
           end
           else open_out_gen [ Open_wronly; Open_append; Open_binary ] 0o600 w.path
         with e ->
-          Mutex.protect s.fd_lock (fun () ->
-              s.open_count <- s.open_count - 1;
-              w.active <- false);
+          Mutex.protect s.fd_lock (fun () -> s.open_count <- s.open_count - 1);
           raise e
       in
       Mutex.protect s.fd_lock (fun () ->
           w.oc <- Some oc;
-          s.open_writers <- w :: s.open_writers);
+          open_add_locked s w);
       oc
 
 let with_writer w f =
   let oc = acquire_writer w in
   Fun.protect
-    ~finally:(fun () -> Mutex.protect w.scratch.fd_lock (fun () -> w.active <- false))
+    ~finally:(fun () ->
+      let s = w.scratch in
+      Mutex.protect s.fd_lock (fun () ->
+          if Option.is_some w.oc then lru_push_head_locked s w))
     (fun () -> f oc)
 
 let close_writer w =
   let s = w.scratch in
   let oc_opt =
     Mutex.protect s.fd_lock (fun () ->
+        lru_remove_locked s w;
+        open_remove_locked s w;
         let oc = w.oc in
         if Option.is_some oc then begin
           w.oc <- None;
-          s.open_count <- s.open_count - 1;
-          s.open_writers <- List.filter (fun w' -> w' != w) s.open_writers
+          s.open_count <- s.open_count - 1
         end;
         oc)
   in
@@ -172,17 +225,27 @@ let close_writer w =
 let close_all_writers t =
   let ocs =
     Mutex.protect t.fd_lock (fun () ->
-        let ocs =
-          List.filter_map
-            (fun w ->
-              let oc = w.oc in
+        let acc = ref [] in
+        let rec loop = function
+          | None -> ()
+          | Some w ->
+              let nxt = w.open_next in
+              Option.iter (fun oc -> acc := oc :: !acc) w.oc;
               w.oc <- None;
-              oc)
-            t.open_writers
+              w.in_open <- false;
+              w.open_prev <- None;
+              w.open_next <- None;
+              w.in_lru <- false;
+              w.lru_prev <- None;
+              w.lru_next <- None;
+              loop nxt
         in
-        t.open_writers <- [];
+        loop t.open_head;
+        t.open_head <- None;
+        t.lru_head <- None;
+        t.lru_tail <- None;
         t.open_count <- 0;
-        ocs)
+        !acc)
   in
   List.iter Out_channel.close_noerr ocs
 

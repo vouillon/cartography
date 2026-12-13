@@ -647,6 +647,17 @@ let non_empty lengths read read_keys read_first =
 
 let run_chunks r = Array.length r.lengths
 
+let run_rows r = Array.fold_left ( + ) 0 r.lengths
+
+let source_of_run r =
+  let n = Array.length r.lengths and i = ref 0 in
+  source (fun () ->
+      if !i < n then begin
+        incr i;
+        Some (r.read (!i - 1))
+      end
+      else None)
+
 let run_of_chunks (cs : Column.any array array) =
   non_empty (Array.map Store.columns_length cs) (fun c -> cs.(c)) (fun c -> cs.(c)) None
 
@@ -703,17 +714,17 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
           | None -> first_row keys (runs.(r).read_keys c)));
   let samples = Array.copy index in
   Array.stable_sort (fun (r, c) (r', c') -> compare_rows keys firsts.(r).(c) 0 firsts.(r').(c') 0) samples;
-  (* Splitters: a new range at the first sample after [range_rows] rows (distinct keys). *)
+  (* Splitters: a new range at the first sample after [range_rows] rows. Because [samples]
+     is stably sorted in ascending [(key, run, chunk)] order (matching the exact total
+     order of a stable merge), we do NOT skip equal keys: a heavy-hitter key spanning many
+     chunks/runs is split across parallel ranges by [(key, run, row)] while remaining
+     bit-for-bit identical to {!merge}. *)
   let splitters = ref [] and acc = ref 0 in
   Array.iter
     (fun (r, c) ->
-      let f = firsts.(r).(c) in
       if !acc >= range_rows then begin
-        match !splitters with
-        | s :: _ when compare_rows keys s 0 f 0 = 0 -> ()
-        | _ ->
-            splitters := f :: !splitters;
-            acc := 0
+        splitters := (r, c) :: !splitters;
+        acc := 0
       end;
       acc := !acc + runs.(r).lengths.(c))
     samples;
@@ -725,26 +736,52 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
     bounds.(ranges).(r) <- starts.(r).(Array.length runs.(r).lengths)
   done;
   Engine_pool.Pool.iter ~n:(Array.length splitters) (fun p ->
-      let s = splitters.(p) in
+      let sr, sc = splitters.(p) in
+      let s = firsts.(sr).(sc) in
       for r = 0 to nr - 1 do
-        (* The last chunk whose first row is below [s], then its first row not below. *)
-        let lo = ref (-1) and hi = ref (Array.length runs.(r).lengths - 1) in
-        while !lo < !hi do
-          let mid = (!lo + !hi + 1) / 2 in
-          if compare_rows keys firsts.(r).(mid) 0 s 0 < 0 then lo := mid else hi := mid - 1
-        done;
-        let c = !lo in
-        bounds.(p + 1).(r) <-
-          (if c < 0 then 0
-           else begin
-             let cols = runs.(r).read_keys c in
-             let a = ref 0 and b = ref runs.(r).lengths.(c) in
-             while !a < !b do
-               let mid = (!a + !b) / 2 in
-               if compare_rows keys cols mid s 0 < 0 then a := mid + 1 else b := mid
-             done;
-             starts.(r).(c) + !a
-           end)
+        if r = sr then bounds.(p + 1).(r) <- starts.(r).(sc)
+        else if r < sr then begin
+          (* Upper bound: runs before [sr] win ties on [s], so every row [<= s] belongs
+             to the range before this splitter. *)
+          let lo = ref (-1) and hi = ref (Array.length runs.(r).lengths - 1) in
+          while !lo < !hi do
+            let mid = (!lo + !hi + 1) / 2 in
+            if compare_rows keys firsts.(r).(mid) 0 s 0 <= 0 then lo := mid else hi := mid - 1
+          done;
+          let c = !lo in
+          bounds.(p + 1).(r) <-
+            (if c < 0 then 0
+             else begin
+               let cols = runs.(r).read_keys c in
+               let a = ref 0 and b = ref runs.(r).lengths.(c) in
+               while !a < !b do
+                 let mid = (!a + !b) / 2 in
+                 if compare_rows keys cols mid s 0 <= 0 then a := mid + 1 else b := mid
+               done;
+               starts.(r).(c) + !a
+             end)
+        end
+        else begin
+          (* Lower bound: runs after [sr] lose ties on [s], so every row [< s] belongs
+             to the range before this splitter. *)
+          let lo = ref (-1) and hi = ref (Array.length runs.(r).lengths - 1) in
+          while !lo < !hi do
+            let mid = (!lo + !hi + 1) / 2 in
+            if compare_rows keys firsts.(r).(mid) 0 s 0 < 0 then lo := mid else hi := mid - 1
+          done;
+          let c = !lo in
+          bounds.(p + 1).(r) <-
+            (if c < 0 then 0
+             else begin
+               let cols = runs.(r).read_keys c in
+               let a = ref 0 and b = ref runs.(r).lengths.(c) in
+               while !a < !b do
+                 let mid = (!a + !b) / 2 in
+                 if compare_rows keys cols mid s 0 < 0 then a := mid + 1 else b := mid
+               done;
+               starts.(r).(c) + !a
+             end)
+        end
       done);
   (* Rows [a, b) of run [r], chunk by chunk. *)
   let source r a b =

@@ -408,7 +408,7 @@ let store_fd_cap_test =
         ~finally:(fun () -> Pool.set_domains 1)
         (fun () ->
           X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
-              let n_stores = 200 in
+              let n_stores = X.Scratch.max_open_writers + 100 in
               let types = [| T.Any T.Int; T.Any T.String; T.Any (T.List T.Int) |] in
               let dict = D.create () in
               let stores =
@@ -791,9 +791,182 @@ let dict_duplicate_test =
       Bigarray.Array1.set ends 1 4L;
       match D.find (D.of_buffers ~data ~ends) "ab" with _ -> false | exception Invalid_argument _ -> true)
 
+let rows_of_batches batches =
+  List.concat_map
+    (fun (b : Engine_core.Batch.t) ->
+      List.init b.length (fun i ->
+          Array.to_list (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
+    batches
+
+(* Bounded fan-in multi-pass merge: merging 25 sorted runs (including empty runs and
+   duplicate keys across runs) with [max_fan_in:4] forces 3 merge passes (25 -> 7 -> 2 -> 1),
+   frees every input run via [on_run_done], and produces bit-exact identical output to
+   single-pass [Merge.merge]. *)
+let multipass_merge_test =
+  QCheck.Test.make ~name:"Sort_op.merge_runs: bounded fan-in multi-pass merge = Merge.merge" ~count:1
+    QCheck.unit (fun () ->
+      Pool.set_domains 4;
+      Fun.protect
+        ~finally:(fun () -> Pool.set_domains 1)
+        (fun () ->
+          X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+              let n_runs = 25 in
+              let types = [| T.Any T.Int; T.Any T.Int |] in
+              let stores =
+                Array.init n_runs (fun r ->
+                    let st = X.Store.create ~first_keys:[ 0 ] scratch types in
+                    if r mod 6 <> 0 then begin
+                      (* 3 chunks per non-empty run, keys overlapping heavily across runs. *)
+                      for c = 0 to 2 do
+                        let base_k = c * 30 in
+                        let len = 40 in
+                        let kcol = C.of_list T.Int (List.init len (fun i -> base_k + (i / 3))) in
+                        let vcol =
+                          C.of_list T.Int (List.init len (fun i -> (r * 100_000) + (c * 1000) + i))
+                        in
+                        X.Store.add_to_disk st [| C.Any kcol; C.Any vcol |]
+                      done
+                    end;
+                    ignore (X.Store.chunk_count st : int);
+                    st)
+              in
+              let rows = Array.fold_left (fun a st -> a + X.Store.length st) 0 stores in
+              let sources () =
+                Array.map
+                  (fun st ->
+                    let i = ref 0 in
+                    X.Merge.source (fun () ->
+                        if !i < X.Store.chunk_count st then begin
+                          incr i;
+                          Some (X.Store.read st (!i - 1))
+                        end
+                        else None))
+                  stores
+              in
+              let expected = ref [] in
+              X.Merge.merge ~batch_size:37 ~keys:[ 0 ] types (sources ()) (fun b ->
+                  expected := b :: !expected);
+              let freed = Array.make n_runs false in
+              let actual = ref [] in
+              Fun.protect
+                ~finally:(fun () -> Array.iter X.Store.free stores)
+                (fun () ->
+                  X.Sort_op.merge_runs ~max_fan_in:4
+                    ~on_run_done:(fun i ->
+                      freed.(i) <- true;
+                      X.Store.free stores.(i))
+                    ~batch_size:37 ~scratch ~keys:[ 0 ] ~rows ~bytes:(rows * 16) types
+                    (Array.map (X.Merge.run_of_store ~keys:[ 0 ]) stores)
+                    sources
+                    (fun b -> actual := b :: !actual));
+              let exp_rows = rows_of_batches (List.rev !expected)
+              and act_rows = rows_of_batches (List.rev !actual) in
+              Array.for_all Fun.id freed
+              && List.compare (List.compare V.compare) exp_rows act_rows = 0)))
+
+(* Heavy-hitter equal-key ranges: both [Merge.parallel_merge] and in-memory parallel
+   [Sort_op.sort] (1-key and 2-key Rust merge_drain* paths) split huge runs of equal keys
+   across domains while preserving exact input-order stability. *)
+let heavy_hitter_test =
+  QCheck.Test.make
+    ~name:"Merge.parallel_merge & Sort_op: heavy-hitter equal keys split stably across domains"
+    ~count:1 QCheck.unit (fun () ->
+      Pool.set_domains 4;
+      let old_cr = X.Settings.chunk_rows () in
+      X.Settings.set_chunk_rows 64;
+      Fun.protect
+        ~finally:(fun () ->
+          X.Settings.set_chunk_rows old_cr;
+          Pool.set_domains 1)
+        (fun () ->
+          X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+              (* 1. Merge.parallel_merge with 6 runs of 12 chunks each, 90% key = 42. *)
+              let types2 = [| T.Any T.Int; T.Any T.Int |] in
+              let n_runs = 6 in
+              let runs_data =
+                Array.init n_runs (fun r ->
+                    Array.init 12 (fun c ->
+                        let len = 32 in
+                        let kcol =
+                          C.of_list T.Int
+                            (List.init len (fun i ->
+                                 if c = 0 && i < 4 then 1
+                                 else if c = 11 && i >= 28 then 99
+                                 else 42))
+                        in
+                        let vcol =
+                          C.of_list T.Int (List.init len (fun i -> (r * 10_000) + (c * 100) + i))
+                        in
+                        [| C.Any kcol; C.Any vcol |]))
+              in
+              let sources () =
+                Array.map
+                  (fun cs ->
+                    let i = ref 0 in
+                    X.Merge.source (fun () ->
+                        if !i < Array.length cs then begin
+                          incr i;
+                          Some cs.(!i - 1)
+                        end
+                        else None))
+                  runs_data
+              in
+              let exp_m = ref [] and act_m = ref [] in
+              X.Merge.merge ~batch_size:50 ~keys:[ 0 ] types2 (sources ()) (fun b ->
+                  exp_m := b :: !exp_m);
+              X.Merge.parallel_merge ~scratch ~batch_size:50 ~keys:[ 0 ] ~range_rows:80 types2
+                (Array.map X.Merge.run_of_chunks runs_data)
+                (fun b -> act_m := b :: !act_m);
+              let ok_merge =
+                List.compare (List.compare V.compare) (rows_of_batches (List.rev !exp_m))
+                  (rows_of_batches (List.rev !act_m))
+                = 0
+              in
+              (* 2. In-memory parallel Sort_op.sort (1-key & 2-key Rust merge_drain paths)
+                 with heavy-hitter keys across 20 chunks (>= 4 * chunk_rows). *)
+              let check_in_mem keys =
+                let types3 = [| T.Any T.Int; T.Any T.Int; T.Any T.Int |] in
+                let batches =
+                  List.init 20 (fun b ->
+                      let len = 64 in
+                      let k0 =
+                        C.of_list T.Int
+                          (List.init len (fun i ->
+                               let g = (b * len) + i in
+                               if g mod 17 = 0 then g mod 5 else 7))
+                      in
+                      let k1 =
+                        C.of_list T.Int
+                          (List.init len (fun i ->
+                               let g = (b * len) + i in
+                               if g mod 13 = 0 then g mod 3 else 11))
+                      in
+                      let seq = C.of_list T.Int (List.init len (fun i -> (b * len) + i)) in
+                      {
+                        Engine_core.Batch.length = len;
+                        columns = [| C.Any k0; C.Any k1; C.Any seq |];
+                        selection = None;
+                      })
+                in
+                let run_sort domains =
+                  Pool.set_domains domains;
+                  let out = ref [] in
+                  let s =
+                    X.Sort_op.sort ~batch_size:48 ~scratch ~keys types3
+                      { push = (fun b -> out := b :: !out); finish = ignore }
+                  in
+                  List.iter s.push batches;
+                  s.finish ();
+                  rows_of_batches (List.rev !out)
+                in
+                let r1 = run_sort 1 and r4 = run_sort 4 in
+                List.compare (List.compare V.compare) r1 r4 = 0
+              in
+              ok_merge && check_in_mem [ 0 ] && check_in_mem [ 0; 1 ])))
+
 let () =
   QCheck_base_runner.run_tests_main
     [
       eval_test; filter_test; permutation_test; key_index_test; pool_test; pool_iter_test; store_pieces_test; store_fd_cap_test; chunked_test; empty_partitioned_test;
-      parallel_merge_test; dict_test; dict_duplicate_test;
+      parallel_merge_test; multipass_merge_test; heavy_hitter_test; dict_test; dict_duplicate_test;
     ]

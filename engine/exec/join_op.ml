@@ -1325,7 +1325,11 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           sizes.(c) <-
             Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)));
   let d = Engine_pool.Pool.domains () in
-  let target = max 1 ((budget * 2) / (5 * d)) in
+  let total_build = Array.fold_left ( + ) 0 sizes in
+  let max_parts = 256 in
+  let target_by_d = max 1 ((budget * 2) / (5 * d)) in
+  let target_by_cap = (total_build + max_parts - 1) / max_parts in
+  let target = max 1 (min (max 1 (budget / 2)) (max target_by_d target_by_cap)) in
   (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
      high-RAM Planet servers. *)
   let max_part_rows = 1_000_000_000 in
@@ -1345,10 +1349,12 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   done;
   let cuts = Array.of_list (List.rev !cuts) in
   let parts = Array.length cuts in
-  (* Headroom reserved for [min parts d] concurrent partitions during the join phase so
-     in-memory probe/output chunks never starve concurrent [Key_index] builds into budget
-     overshoots. *)
-  let join_headroom = min parts d * target in
+  (* Cap concurrent active partitions when [target] grew above [budget * 2 / (5 * d)]
+     so capping [parts <= 256] on high-core Planet runs never overshoots RAM. *)
+  let max_conc = max 1 (min d ((budget * 2) / (5 * target))) in
+  (* Headroom reserved for [min parts max_conc] concurrent partitions during the join phase
+     so in-memory probe/output chunks never starve concurrent [Key_index] builds. *)
+  let join_headroom = min ((budget * 2) / 5) (min parts max_conc * target) in
   (* Lower key bound of each partition (the first is open). *)
   let lower_buf = B.create B.int64 parts in
   for p = 0 to parts - 1 do
@@ -1573,11 +1579,32 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
     let outputs = Array.init parts (fun _ -> Store.create ~first_keys:[ last ] scratch out_types) in
     let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
-    (* Size per-partition output chunks so parallel final merge has <= 1 boundary chunk per
-       partition within the memory budget. *)
+    (* Size per-partition output chunks for bounded fan-in merge (at most 64 runs per pass)
+       so parallel final merge has <= 1 boundary chunk per active run within the budget. *)
     let out_chunk_bytes =
       if parts <= 1 then Store.disk_chunk_bytes
-      else min Store.disk_chunk_bytes (max (128 lsl 10) (budget / (4 * (d + 1) * parts)))
+      else
+        let merge_fan_in = min parts 64 in
+        min Store.disk_chunk_bytes (max (128 lsl 10) (budget / (4 * (d + 1) * merge_fan_in)))
+    in
+    let conc_lock = Mutex.create () and conc_cond = Condition.create () and conc_active = ref 0 in
+    let with_part_slot f =
+      if max_conc >= d || not (Engine_pool.Pool.parallel ()) then f ()
+      else begin
+        Mutex.lock conc_lock;
+        while !conc_active >= max_conc do
+          Condition.wait conc_cond conc_lock
+        done;
+        incr conc_active;
+        Mutex.unlock conc_lock;
+        Fun.protect
+          ~finally:(fun () ->
+            Mutex.lock conc_lock;
+            decr conc_active;
+            Condition.signal conc_cond;
+            Mutex.unlock conc_lock)
+          f
+      end
     in
     Fun.protect
       ~finally:(fun () ->
@@ -1593,9 +1620,11 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         if Budget.available () < join_headroom then
           Engine_pool.Pool.iter ~n:parts (fun p -> Store.spill probes.(p));
         Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count probes.(p) : int));
-        (* Partitions are independent: joined by tasks of the domain pool. *)
+        (* Partitions are independent: joined by tasks of the domain pool, gated to at most
+           [max_conc] concurrent active partitions when partitions were capped at 256. *)
         Engine_pool.Pool.iter ~n:parts (fun p ->
-          if Store.length probes.(p) > 0 then begin
+          if Store.length probes.(p) > 0 then
+            with_part_slot (fun () ->
             let stop = if p + 1 < parts then cuts.(p + 1) else chunks in
             (* The partition's chunks as they are (lookup_join gathers from several): a
                concatenated copy doubled the memory of each partition joined. Its rows
@@ -1655,8 +1684,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                     join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
                 flush_out ();
                 Store.free probes.(p));
-            if Budget.available () < join_headroom then Store.spill outputs.(p)
-          end);
+            if Budget.available () < join_headroom then Store.spill outputs.(p)));
         (* If in-memory partition outputs consumed over two-thirds of the budget, spill
            just enough of them (in parallel when several) so [Sort_op.merge_runs] has
            headroom for parallel merging. *)
@@ -1694,7 +1722,9 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         in
         let rows = Array.fold_left (fun n st -> n + Store.length st) 0 outputs in
         let bytes = max 1 (Atomic.get total_out_bytes) in
-        Sort_op.merge_runs ~batch_size ~scratch ~keys:[ last ] ~rows ~bytes out_types
+        Sort_op.merge_runs
+          ~on_run_done:(fun p -> Store.free outputs.(p))
+          ~batch_size ~scratch ~keys:[ last ] ~rows ~bytes out_types
           (Array.map (Merge.run_of_store ~keys:[ last ]) outputs)
           sources
           (fun (o : Batch.t) -> sink.push { o with columns = Array.sub o.columns 0 last }));
