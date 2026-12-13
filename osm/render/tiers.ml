@@ -428,6 +428,14 @@ let merc_table =
   done;
   t
 
+(* Exact IEEE-754 round-half-away-from-zero to int for finite |u| < 2^52:
+   uses single-instruction cvttsd2si + Sterbenz-exact residual [u -. float t],
+   avoiding libm round() C calls. *)
+let[@inline always] round_to_int u =
+  let t = Float.to_int u in
+  let d = u -. float t in
+  if d >=. 0.5 then t + 1 else if d <=. -0.5 then t - 1 else t
+
 let[@inline always] fast_y_rounded ~origin ~scale lat =
   let neg = lat < 0 in
   let alat = if neg then -lat else lat in
@@ -445,12 +453,16 @@ let[@inline always] fast_y_rounded ~origin ~scale lat =
     in
     let y = if neg then -.y0 else y0 in
     let u = (y -. origin) /. scale in
-    let r = Float.round u in
+    let t = Float.to_int u in
+    let d = u -. float t in
+    let ad = Float.abs d in
+    let dist = if ad >=. 0.5 then 1.0 -. ad else ad in
     let eps = (Float.Array.unsafe_get merc_table (off + 4) /. scale) +. 1e-9 in
-    if Float.abs (u -. r) <=. 0.5 -. eps then Float.to_int r
-    else Float.to_int (Float.round ((Mercator.y_of_lat (float lat *. 1e-7) -. origin) /. scale))
+    if dist <=. 0.5 -. eps then
+      if d >=. 0.5 then t + 1 else if d <=. -0.5 then t - 1 else t
+    else round_to_int ((Mercator.y_of_lat (float lat *. 1e-7) -. origin) /. scale)
   end
-  else Float.to_int (Float.round ((Mercator.y_of_lat (float lat *. 1e-7) -. origin) /. scale))
+  else round_to_int ((Mercator.y_of_lat (float lat *. 1e-7) -. origin) /. scale)
 
 let[@inline always] fast_y_approx_err lat =
   let neg = lat < 0 in
@@ -472,7 +484,7 @@ let[@inline always] fast_y_approx_err lat =
   else (Mercator.y_of_lat (float lat *. 1e-7), 0.)
 
 let proj_y lat = fast_y_rounded ~origin:0. ~scale:unit_m lat
-let unproj_y y = int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
+let unproj_y y = round_to_int (Mercator.lat_of_y (float y *. unit_m) *. 1e7)
 
 let snap_to g v =
   let h = g / 2 in
@@ -1232,10 +1244,10 @@ let shatter_full ~cell ~outline_only ((closed, xs, ys, parts, polygons) : shape)
 
 type grid = { frame : Map_pack.frame; quantum : float }
 
-let grid_x g lon = Float.to_int (Float.round (Map_pack.x_of_lon g.frame lon /. g.quantum))
+let grid_x g lon = round_to_int (Map_pack.x_of_lon g.frame lon /. g.quantum)
 let grid_y g lat = fast_y_rounded ~origin:g.frame.origin_y ~scale:g.quantum lat
-let lon_of_grid g x = Float.to_int (Float.round (Mercator.lon_of_x ((float x *. g.quantum) +. g.frame.origin_x) *. 1e7))
-let lat_of_grid g y = Float.to_int (Float.round (Mercator.lat_of_y ((float y *. g.quantum) +. g.frame.origin_y) *. 1e7))
+let lon_of_grid g x = round_to_int (Mercator.lon_of_x ((float x *. g.quantum) +. g.frame.origin_x) *. 1e7)
+let lat_of_grid g y = round_to_int (Mercator.lat_of_y ((float y *. g.quantum) +. g.frame.origin_y) *. 1e7)
 
 (* Square cells of grid_m Mercator metres (the quantum is in Mercator metres too): grid_px
    pixels on the screen at the tier's detail zoom, whatever the frame's latitude, up to
@@ -2192,6 +2204,9 @@ type local_stats = {
   l_class_vertices : int array;
   l_snap : snap_stats;
   l_topo : topo_stats;
+  mutable l_gx : int array;
+  mutable l_gy : int array;
+  l_part2 : int array;
 }
 
 let new_local_stats () =
@@ -2205,7 +2220,78 @@ let new_local_stats () =
     l_class_vertices = Array.make Style.count 0;
     l_snap = new_snap_stats ();
     l_topo = new_topo_stats ();
+    l_gx = Array.make 64 0;
+    l_gy = Array.make 64 0;
+    l_part2 = [| 0; 0 |];
   }
+
+let is_clean_ring_len (xs : int array) (ys : int array) n =
+  if n <= 1 then true
+  else if n = 2 then
+    not (Array.unsafe_get xs 0 = Array.unsafe_get xs 1 && Array.unsafe_get ys 0 = Array.unsafe_get ys 1)
+  else begin
+    let ok = ref true in
+    let x_prev = ref (Array.unsafe_get xs (n - 1)) in
+    let y_prev = ref (Array.unsafe_get ys (n - 1)) in
+    let x_prev2 = ref (Array.unsafe_get xs (n - 2)) in
+    let y_prev2 = ref (Array.unsafe_get ys (n - 2)) in
+    let i = ref 0 in
+    while !ok && !i < n do
+      let x = Array.unsafe_get xs !i and y = Array.unsafe_get ys !i in
+      if (x = !x_prev && y = !y_prev) || (x = !x_prev2 && y = !y_prev2) then ok := false
+      else begin
+        x_prev2 := !x_prev;
+        y_prev2 := !y_prev;
+        x_prev := x;
+        y_prev := y;
+        incr i
+      end
+    done;
+    !ok
+  end
+
+let clean_line_in_place (xs : int array) (ys : int array) n =
+  if n <= 1 then n
+  else begin
+    let i = ref 1 in
+    while
+      !i < n
+      && not
+           (Array.unsafe_get xs !i = Array.unsafe_get xs (!i - 1)
+           && Array.unsafe_get ys !i = Array.unsafe_get ys (!i - 1))
+    do
+      incr i
+    done;
+    if !i = n then n
+    else begin
+      let m = ref !i in
+      for j = !i + 1 to n - 1 do
+        let prev = !m - 1 in
+        let x = Array.unsafe_get xs j and y = Array.unsafe_get ys j in
+        if Array.unsafe_get xs prev <> x || Array.unsafe_get ys prev <> y then begin
+          Array.unsafe_set xs !m x;
+          Array.unsafe_set ys !m y;
+          incr m
+        end
+      done;
+      !m
+    end
+  end
+
+let bounds_len (xs : int array) (ys : int array) n =
+  if n = 0 then (0, 0, 0, 0)
+  else begin
+    let x0 = ref (Array.unsafe_get xs 0) and y0 = ref (Array.unsafe_get ys 0) in
+    let x1 = ref !x0 and y1 = ref !y0 in
+    for i = 1 to n - 1 do
+      let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+      if x < !x0 then x0 := x;
+      if x > !x1 then x1 := x;
+      if y < !y0 then y0 := y;
+      if y > !y1 then y1 := y
+    done;
+    (!x0, !y0, !x1, !y1)
+  end
 
 let build_counter = Atomic.make 0
 
@@ -2421,12 +2507,18 @@ let transformed ?grid stats tier q =
                      let frame = g.frame and quantum = g.quantum in
                      let origin_y = frame.origin_y in
                      let t0 = Slice.Int_list.row_start lats_v row in
-                     let gx = Array.make nv_in 0 and gy = Array.make nv_in 0 in
+                     if nv_in > Array.length st.l_gx then begin
+                       let ncap = ref (max 64 (Array.length st.l_gx)) in
+                       while !ncap < nv_in do
+                         ncap := 2 * !ncap
+                       done;
+                       st.l_gx <- Array.make !ncap 0;
+                       st.l_gy <- Array.make !ncap 0
+                     end;
+                     let gx = st.l_gx and gy = st.l_gy in
                      let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int in
                      for i = 0 to nv_in - 1 do
-                       let x =
-                         Float.to_int
-                           (Float.round (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum))
+                       let x = round_to_int (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum)
                        and y = fast_y_rounded ~origin:origin_y ~scale:quantum (Slice.Int_list.elem lats_v (t0 + i)) in
                        Array.unsafe_set gx i x;
                        Array.unsafe_set gy i y;
@@ -2438,17 +2530,9 @@ let transformed ?grid stats tier q =
                      let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
                      let s = st.l_snap in
                      if not closed then begin
-                       let clean_opt = clean_line_opt gx gy in
-                       let n, kx, ky, bx0, by0, bx1, by1 =
-                         match clean_opt with
-                         | None -> (nv_in, gx, gy, !gx0, !gy0, !gx1, !gy1)
-                         | Some kept ->
-                             let n = Array.length kept in
-                             let kx = Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i))
-                             and ky = Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) in
-                             let bx0, by0, bx1, by1 = if n > 0 then bounds kx ky else (0, 0, 0, 0) in
-                             (n, kx, ky, bx0, by0, bx1, by1)
-                       in
+                       let n = clean_line_in_place gx gy nv_in in
+                       let clean = n = nv_in in
+                       let bx0, by0, bx1, by1 = if clean then (!gx0, !gy0, !gx1, !gy1) else bounds_len gx gy n in
                        if
                          n >= 2
                          && ((fill && stroke)
@@ -2463,14 +2547,14 @@ let transformed ?grid stats tier q =
                          let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
                          let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
                          let h = box_key x0 y0 x1 y1 in
-                         let clean = Option.is_none clean_opt in
+                         Array.unsafe_set st.l_part2 1 n;
                          Rows.add out (fun o ->
                              Record.set o Piece.piece 0;
                              Record.set o Piece.closed false;
-                             Record.set_int_array o Piece.lons kx;
-                             Record.set_int_array o Piece.lats ky;
+                             Record.set_int_subarray o Piece.lons gx 0 n;
+                             Record.set_int_subarray o Piece.lats gy 0 n;
                              if clean then Record.copy_from o Piece.parts parts_c row
-                             else Record.set_int_array o Piece.parts [| 0; n |];
+                             else Record.set_int_subarray o Piece.parts st.l_part2 0 2;
                              Record.copy_from o Piece.polygons polygons_c row;
                              Record.set o Piece.min_lon x0;
                              Record.set o Piece.min_lat y0;
@@ -2483,16 +2567,16 @@ let transformed ?grid stats tier q =
                        else false
                      end
                      else begin
-                       let clean_opt = Topology.clean_ring_opt gx gy in
+                       let clean = is_clean_ring_len gx gy nv_in in
                        let n, kx, ky, bx0, by0, bx1, by1 =
-                         match clean_opt with
-                         | None -> (nv_in, gx, gy, !gx0, !gy0, !gx1, !gy1)
-                         | Some kept ->
-                             let n = Array.length kept in
-                             let kx = Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i))
-                             and ky = Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) in
-                             let bx0, by0, bx1, by1 = if n > 0 then bounds kx ky else (0, 0, 0, 0) in
-                             (n, kx, ky, bx0, by0, bx1, by1)
+                         if clean then (nv_in, gx, gy, !gx0, !gy0, !gx1, !gy1)
+                         else
+                           let kept = Topology.clean_ring (Array.sub gx 0 nv_in) (Array.sub gy 0 nv_in) in
+                           let n = Array.length kept in
+                           let kx = Array.init n (fun i -> Array.unsafe_get gx (Array.unsafe_get kept i))
+                           and ky = Array.init n (fun i -> Array.unsafe_get gy (Array.unsafe_get kept i)) in
+                           let bx0, by0, bx1, by1 = if n > 0 then bounds kx ky else (0, 0, 0, 0) in
+                           (n, kx, ky, bx0, by0, bx1, by1)
                        in
                        if
                          n >= 3
@@ -2519,14 +2603,14 @@ let transformed ?grid stats tier q =
                            let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
                            let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
                            let h = box_key x0 y0 x1 y1 in
-                           let clean = Option.is_none clean_opt in
+                           Array.unsafe_set st.l_part2 1 n;
                            Rows.add out (fun o ->
                                Record.set o Piece.piece 0;
                                Record.set o Piece.closed true;
-                               Record.set_int_array o Piece.lons kx;
-                               Record.set_int_array o Piece.lats ky;
+                               Record.set_int_subarray o Piece.lons kx 0 n;
+                               Record.set_int_subarray o Piece.lats ky 0 n;
                                if clean then Record.copy_from o Piece.parts parts_c row
-                               else Record.set_int_array o Piece.parts [| 0; n |];
+                               else Record.set_int_subarray o Piece.parts st.l_part2 0 2;
                                Record.copy_from o Piece.polygons polygons_c row;
                                Record.set o Piece.min_lon x0;
                                Record.set o Piece.min_lat y0;

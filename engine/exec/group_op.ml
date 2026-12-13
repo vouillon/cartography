@@ -150,7 +150,7 @@ type slot_writer =
   | W_bool of int * bool Builder.t * int array * (unit -> unit)
   | W_float of int * float Builder.t * float array * (unit -> unit)
   | W_string of int * string Builder.t * string array * (unit -> unit)
-  | W_int_list of int * int list Builder.t * int array array * (unit -> unit)
+  | W_int_list of int * int list Builder.t * int array array * int array * int array * (unit -> unit)
   | W_other of (unit -> unit)
 
 let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
@@ -160,7 +160,7 @@ let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t
   | Type.Bool -> W_bool (k, bld, r.int_vals, fallback)
   | Type.Float -> W_float (k, bld, r.float_vals, fallback)
   | Type.String -> W_string (k, bld, r.str_vals, fallback)
-  | Type.List Type.Int -> W_int_list (k, bld, r.arr_vals, fallback)
+  | Type.List Type.Int -> W_int_list (k, bld, r.arr_vals, r.arr_pos, r.arr_len, fallback)
   | _ -> W_other fallback
 
 let emit_slot (tags : int array) = function
@@ -170,8 +170,10 @@ let emit_slot (tags : int array) = function
   | W_bool (k, bld, vals, fallback) ->
       if Array.unsafe_get tags k = 3 then Builder.add_bool bld (Array.unsafe_get vals k <> 0)
       else fallback ()
-  | W_int_list (k, bld, arrs, fallback) ->
-      if Array.unsafe_get tags k = 5 then Builder.add_int_array bld (Array.unsafe_get arrs k)
+  | W_int_list (k, bld, arrs, poss, lens, fallback) ->
+      if Array.unsafe_get tags k = 5 then
+        Builder.add_int_subarray bld (Array.unsafe_get arrs k) ~pos:(Array.unsafe_get poss k)
+          ~len:(Array.unsafe_get lens k)
       else fallback ()
   | W_float (k, bld, vals, fallback) ->
       if Array.unsafe_get tags k = 2 then Builder.add_float bld (Array.unsafe_get vals k)

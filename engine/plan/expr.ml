@@ -70,6 +70,8 @@ and record_out = {
   float_vals : float array;
   str_vals : string array;
   arr_vals : int array array;
+  arr_pos : int array;
+  arr_len : int array;
   slice_cols : Column.any array;
   slice_rows : int array;
   slots : slot array;
@@ -267,6 +269,8 @@ let record_out (r : record_udf) =
     float_vals = Array.make n 0.;
     str_vals = Array.make n "";
     arr_vals = Array.make n [||];
+    arr_pos = Array.make n 0;
+    arr_len = Array.make n 0;
     slice_cols = Array.make n dummy_col;
     slice_rows = Array.make n 0;
     slots = Array.make n Unset;
@@ -392,21 +396,30 @@ let record_set : type a. record_out -> a t -> a option -> unit =
               | Some v -> write_val out k ty v
               | None -> Array.unsafe_set out.tags k 0)))
 
-let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
+let record_set_int_subarray (out : record_out) (e : int list t) (arr : int array) (pos : int)
+    (len : int) =
   match e with
   | Column c when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
-      Array.unsafe_set out.arr_vals c.index arr;
-      Array.unsafe_set out.tags c.index 5
+      let idx = c.index in
+      Array.unsafe_set out.arr_vals idx arr;
+      Array.unsafe_set out.arr_pos idx pos;
+      Array.unsafe_set out.arr_len idx len;
+      Array.unsafe_set out.tags idx 5
   | _ -> (
-      let name, k = find_field_index ~fn:"Record.set_int_array" out e in
+      let name, k = find_field_index ~fn:"Record.set_int_subarray" out e in
       let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
       match Type.equal (Type.List Type.Int) declared with
       | None ->
-          Error.fail "Record.set_int_array (%s): %s has type %s, used as int list" out.out_name name
+          Error.fail "Record.set_int_subarray (%s): %s has type %s, used as int list" out.out_name name
             (Type.to_string declared)
       | Some Equal ->
           Array.unsafe_set out.arr_vals k arr;
+          Array.unsafe_set out.arr_pos k pos;
+          Array.unsafe_set out.arr_len k len;
           Array.unsafe_set out.tags k 5)
+
+let record_set_int_array (out : record_out) (e : int list t) (arr : int array) =
+  record_set_int_subarray out e arr 0 (Array.length arr)
 
 let record_set_from_slice (type a) (out : record_out) (e : a t) (slice : a Slice.t) (row : int) =
   let col = Slice.column slice and phys = Slice.physical slice row in
@@ -483,11 +496,14 @@ let make_slot_writer (type a) ~clear_tag (out : record_out) (k : int) (bld : a C
         else if t = 6 then add_from_slice ()
         else assert false
   | Type.List Type.Int ->
-      let arr_vals = out.arr_vals and slots = out.slots in
+      let arr_vals = out.arr_vals and arr_pos = out.arr_pos and arr_len = out.arr_len in
+      let slots = out.slots in
       fun () ->
         let t = Array.unsafe_get tags k in
         if clear_tag then Array.unsafe_set tags k 0;
-        if t = 5 then Column.Builder.add_int_array bld (Array.unsafe_get arr_vals k)
+        if t = 5 then
+          Column.Builder.add_int_subarray bld (Array.unsafe_get arr_vals k)
+            ~pos:(Array.unsafe_get arr_pos k) ~len:(Array.unsafe_get arr_len k)
         else if t = 6 then add_from_slice ()
         else if t = 0 then Column.Builder.add_null bld
         else (
@@ -550,7 +566,9 @@ let copy_slot_to_builder (type a) (out : record_out) (k : int) (bld : a Column.B
           | None -> assert false
         else assert false
     | Type.List Type.Int ->
-        if t = 5 then Column.Builder.add_int_array bld (Array.unsafe_get out.arr_vals k)
+        if t = 5 then
+          Column.Builder.add_int_subarray bld (Array.unsafe_get out.arr_vals k)
+            ~pos:(Array.unsafe_get out.arr_pos k) ~len:(Array.unsafe_get out.arr_len k)
         else if t = 6 then
           let (Column.Any col) = Array.unsafe_get out.slice_cols k in
           match Type.equal (Column.ty col) (Type.List Type.Int) with

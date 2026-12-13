@@ -91,6 +91,8 @@ and record_out = {
   float_vals : float array;
   str_vals : string array;
   arr_vals : int array array;
+  arr_pos : int array;
+  arr_len : int array;
   slice_cols : Column.any array;
   slice_rows : int array;
   slots : slot array;
@@ -160,6 +162,7 @@ val record_set : record_out -> 'a t -> 'a option -> unit
     @raise Error.Error if it is not an output or its type differs. *)
 
 val record_set_int_array : record_out -> int list t -> int array -> unit
+val record_set_int_subarray : record_out -> int list t -> int array -> int -> int -> unit
 (** Sets an [int list] field directly from an [int array], avoiding intermediate lists. *)
 
 val record_set_from_slice : record_out -> 'a t -> 'a Slice.t -> int -> unit

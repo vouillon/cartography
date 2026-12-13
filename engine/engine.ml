@@ -135,6 +135,7 @@ module Builder = struct
 
   let add = D.Column.Builder.add
   let add_int_array = D.Column.Builder.add_int_array
+  let add_int_subarray = D.Column.Builder.add_int_subarray
   let add_null = D.Column.Builder.add_null
 end
 
@@ -189,6 +190,7 @@ module Record = struct
   let set r e v = P.Expr.record_set_some r e v
   let set_opt r e v = P.Expr.record_set r e v
   let set_int_array r e arr = P.Expr.record_set_int_array r e arr
+  let set_int_subarray r e arr pos len = P.Expr.record_set_int_subarray r e arr pos len
   let copy_from r e s row = P.Expr.record_set_from_slice r e s row
 end
 

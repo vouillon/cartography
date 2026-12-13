@@ -620,59 +620,63 @@ module Builder = struct
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length));
     b.length <- n + 1
 
-  let add_int_array (b : int list t) (arr : int array) =
+  let add_int_subarray (b : int list t) (arr : int array) ~pos ~len =
+    if pos < 0 || len < 0 || pos + len > Array.length arr then
+      invalid_arg "Column.Builder.add_int_subarray";
     reserve_valid b;
     let n = b.length in
     let (Lists s) = b.store in
     let (Ints vs) = s.values.store in
-    let m = Array.length arr in
     let base = s.values.length in
-    if m > 0 then begin
+    if len > 0 then begin
       if vs.is32 then begin
-        ensure_i32 vs (base + m);
-        if m <= 4 then begin
+        ensure_i32 vs (base + len);
+        if len <= 4 then begin
           let buf32 = vs.buf32 in
           let rec go k =
-            if k < m then
-              let x = Array.unsafe_get arr k in
+            if k < len then
+              let x = Array.unsafe_get arr (pos + k) in
               if fits_i32 x then begin
                 A.unsafe_set buf32 (base + k) (Int32.of_int x);
                 go (k + 1)
               end
               else begin
-                promote_i64 vs ~len:(base + k) ~needed:(base + m);
+                promote_i64 vs ~len:(base + k) ~needed:(base + len);
                 let buf64 = vs.buf64 in
-                for j = k to m - 1 do
-                  A.unsafe_set buf64 (base + j) (Int64.of_int (Array.unsafe_get arr j))
+                for j = k to len - 1 do
+                  A.unsafe_set buf64 (base + j) (Int64.of_int (Array.unsafe_get arr (pos + j)))
                 done
               end
           in
           go 0
         end
         else begin
-          let copied = K.try_copy_int_array_to_i32 arr ~pos:0 ~dst:vs.buf32 ~dpos:base ~len:m in
-          if copied < m then begin
-            promote_i64 vs ~len:(base + copied) ~needed:(base + m);
-            K.copy_int_array_to_i64 arr ~pos:copied ~dst:vs.buf64 ~dpos:(base + copied)
-              ~len:(m - copied)
+          let copied = K.try_copy_int_array_to_i32 arr ~pos ~dst:vs.buf32 ~dpos:base ~len in
+          if copied < len then begin
+            promote_i64 vs ~len:(base + copied) ~needed:(base + len);
+            K.copy_int_array_to_i64 arr ~pos:(pos + copied) ~dst:vs.buf64 ~dpos:(base + copied)
+              ~len:(len - copied)
           end
         end
       end
       else begin
-        ensure_i64 vs (base + m);
-        if m <= 4 then begin
+        ensure_i64 vs (base + len);
+        if len <= 4 then begin
           let buf64 = vs.buf64 in
-          for k = 0 to m - 1 do
-            A.unsafe_set buf64 (base + k) (Int64.of_int (Array.unsafe_get arr k))
+          for k = 0 to len - 1 do
+            A.unsafe_set buf64 (base + k) (Int64.of_int (Array.unsafe_get arr (pos + k)))
           done
         end
-        else K.copy_int_array_to_i64 arr ~pos:0 ~dst:vs.buf64 ~dpos:base ~len:m
+        else K.copy_int_array_to_i64 arr ~pos ~dst:vs.buf64 ~dpos:base ~len
       end;
-      s.values.length <- base + m
+      s.values.length <- base + len
     end;
     s.offsets <- grow_i64 s.offsets (n + 2);
-    A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + m));
+    A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
     b.length <- n + 1
+
+  let add_int_array (b : int list t) (arr : int array) =
+    add_int_subarray b arr ~pos:0 ~len:(Array.length arr)
 
   let add_null (type a) (b : a t) =
     reserve b ~valid:false;

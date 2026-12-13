@@ -95,12 +95,14 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
   |> Q.flat_map_batch ~at_most_one:true "assemble_way" Assembled.def
        [ first_node; last_node; lons; lats; complete ]
        (fun b ->
-         let first_c = Batch.column b first_node in
-         let last_c = Batch.column b last_node in
+         let first_v = Slice.Int.of_slice (Batch.column b first_node) in
+         let last_v = Slice.Int.of_slice (Batch.column b last_node) in
          let lons_v = Slice.Int_list.of_slice (Batch.column b lons) in
          let lats_v = Slice.Int_list.of_slice (Batch.column b lats) in
          let lons_c = Batch.column b lons in
-         let complete_c = Batch.column b complete in
+         let complete_v = Slice.Bool.of_slice (Batch.column b complete) in
+         let xs_buf = ref (Array.make 64 0) and ys_buf = ref (Array.make 64 0) in
+         let ring2 = [| 0; 0 |] in
          let emit_empty o ~complete ~diag =
            Record.set_int_array o Assembled.lons empty_ints;
            Record.set_int_array o Assembled.lats empty_ints;
@@ -111,18 +113,18 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
          in
          fun row out ->
            Rows.add out (fun o ->
-               if Slice.is_null complete_c row || not (Slice.get complete_c row) || Slice.is_null lons_c row then
+               if Slice.Bool.is_null complete_v row || not (Slice.Bool.get complete_v row) || Slice.is_null lons_c row then
                  emit_empty o ~complete:false ~diag:""
                else
                  let lo = Slice.Int_list.row_start lons_v row and hi = Slice.Int_list.row_end lons_v row in
                  let len = hi - lo in
                  if len = 0 then emit_empty o ~complete:false ~diag:""
                  else if len < 2 then emit_empty o ~complete:true ~diag:"empty-member"
-                 else if Slice.get first_c row <> Slice.get last_c row then
+                 else if Slice.Int.get first_v row <> Slice.Int.get last_v row then
                    emit_empty o ~complete:true ~diag:"unclosed"
                  else begin
-                   (* Single closed way: deduplicate directly from Bigarray into int arrays
-                      with zero intermediate Geom.Coords/Bigarray allocations. *)
+                   (* Single closed way: deduplicate directly from Bigarray into reusable
+                      batch scratch arrays with zero per-row array allocations. *)
                    let x0 = Slice.Int_list.elem lons_v lo and y0 = Slice.Int_list.elem lats_v lo in
                    let stop = ref (hi - 1) in
                    while
@@ -133,7 +135,15 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
                      decr stop
                    done;
                    let cap = !stop - lo + 1 in
-                   let xs = Array.make cap 0 and ys = Array.make cap 0 in
+                   if cap > Array.length !xs_buf then begin
+                     let ncap = ref (max 64 (Array.length !xs_buf)) in
+                     while !ncap < cap do
+                       ncap := 2 * !ncap
+                     done;
+                     xs_buf := Array.make !ncap 0;
+                     ys_buf := Array.make !ncap 0
+                   end;
+                   let xs = !xs_buf and ys = !ys_buf in
                    Array.unsafe_set xs 0 x0;
                    Array.unsafe_set ys 0 y0;
                    let m = ref 1 in
@@ -157,11 +167,10 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
                        rev_in_place xs m;
                        rev_in_place ys m
                      end;
-                     let xs = if m = cap then xs else Array.sub xs 0 m in
-                     let ys = if m = cap then ys else Array.sub ys 0 m in
-                     Record.set_int_array o Assembled.lons xs;
-                     Record.set_int_array o Assembled.lats ys;
-                     Record.set_int_array o Assembled.rings [| 0; m |];
+                     Array.unsafe_set ring2 1 m;
+                     Record.set_int_subarray o Assembled.lons xs 0 m;
+                     Record.set_int_subarray o Assembled.lats ys 0 m;
+                     Record.set_int_subarray o Assembled.rings ring2 0 2;
                      Record.set_int_array o Assembled.polygons one_poly;
                      Record.set o Assembled.complete true;
                      Record.set o Assembled.diagnostics (if self_int then "self-intersection" else "")

@@ -170,6 +170,7 @@ module Builder : sig
   val add_bool : bool t -> bool -> unit
   val add_string : string t -> string -> unit
   val add_int_array : int list t -> int array -> unit
+  val add_int_subarray : int list t -> int array -> pos:int -> len:int -> unit
   val add_null : _ t -> unit
 
   val add_from : 'a t -> 'a column -> int -> unit

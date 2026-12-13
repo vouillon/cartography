@@ -388,6 +388,7 @@ module Builder : sig
 
   val add : 'a t -> 'a -> unit
   val add_int_array : int list t -> int array -> unit
+  val add_int_subarray : int list t -> int array -> pos:int -> len:int -> unit
   val add_null : 'a t -> unit
 end
 
@@ -417,6 +418,7 @@ module Record : sig
   (** [None] is null. *)
 
   val set_int_array : t -> int list E.t -> int array -> unit
+  val set_int_subarray : t -> int list E.t -> int array -> int -> int -> unit
   (** Sets an [int list] output directly from an [int array], avoiding intermediate lists. *)
 
   val copy_from : t -> 'a E.t -> 'a Slice.t -> int -> unit
