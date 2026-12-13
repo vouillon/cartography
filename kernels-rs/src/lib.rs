@@ -1574,26 +1574,15 @@ pub unsafe extern "C" fn osmk_gather_u64(
     if len == 0 {
         return;
     }
-    const PF: usize = 12;
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
     if missing == 0 {
-        for k in 0..len {
-            if k + PF < len {
-                let pi = (unsafe { *rows.get_unchecked(k + PF) } >> 1) as usize;
-                unsafe { prefetch_t0(src.add(pi)) };
-            }
-            let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
             unsafe { *dst.add(k) = *src.add(i) };
         }
     } else {
-        for k in 0..len {
-            if k + PF < len {
-                let pi = unsafe { *rows.get_unchecked(k + PF) } >> 1;
-                if pi >= 0 {
-                    unsafe { prefetch_t0(src.add(pi as usize)) };
-                }
-            }
-            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
             unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) } else { 0 } };
         }
     }
@@ -1611,26 +1600,15 @@ pub unsafe extern "C" fn osmk_gather_u32(
     if len == 0 {
         return;
     }
-    const PF: usize = 12;
     let rows = unsafe { std::slice::from_raw_parts(tagged_rows, len) };
     if missing == 0 {
-        for k in 0..len {
-            if k + PF < len {
-                let pi = (unsafe { *rows.get_unchecked(k + PF) } >> 1) as usize;
-                unsafe { prefetch_t0(src.add(pi)) };
-            }
-            let i = (unsafe { *rows.get_unchecked(k) } >> 1) as usize;
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = (tr >> 1) as usize;
             unsafe { *dst.add(k) = *src.add(i) };
         }
     } else {
-        for k in 0..len {
-            if k + PF < len {
-                let pi = unsafe { *rows.get_unchecked(k + PF) } >> 1;
-                if pi >= 0 {
-                    unsafe { prefetch_t0(src.add(pi as usize)) };
-                }
-            }
-            let i = unsafe { *rows.get_unchecked(k) } >> 1;
+        for (k, &tr) in rows.iter().enumerate() {
+            let i = tr >> 1;
             unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) } else { 0 } };
         }
     }
@@ -1987,17 +1965,10 @@ pub unsafe extern "C" fn osmk_gather_chunks_u64(
     if len == 0 {
         return;
     }
-    const PF: usize = 12;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     if nulls == 0 {
         for k in 0..len {
-            if k + PF < len {
-                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
-                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                let pp = unsafe { *ptrs.add(pc) } as *const u64;
-                unsafe { prefetch_t0(pp.add(po)) };
-            }
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
             let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
             let p = unsafe { *ptrs.add(c) } as *const u64;
@@ -2005,14 +1976,6 @@ pub unsafe extern "C" fn osmk_gather_chunks_u64(
         }
     } else {
         for k in 0..len {
-            if k + PF < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
-                if pc >= 0 {
-                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u64;
-                    unsafe { prefetch_t0(pp.add(po)) };
-                }
-            }
             let c = unsafe { *ids.get_unchecked(k) } >> 1;
             if c >= 0 {
                 let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
@@ -2038,17 +2001,10 @@ pub unsafe extern "C" fn osmk_gather_chunks_u32(
     if len == 0 {
         return;
     }
-    const PF: usize = 12;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     if nulls == 0 {
         for k in 0..len {
-            if k + PF < len {
-                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
-                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                let pp = unsafe { *ptrs.add(pc) } as *const u32;
-                unsafe { prefetch_t0(pp.add(po)) };
-            }
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
             let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
             let p = unsafe { *ptrs.add(c) } as *const u32;
@@ -2056,14 +2012,6 @@ pub unsafe extern "C" fn osmk_gather_chunks_u32(
         }
     } else {
         for k in 0..len {
-            if k + PF < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
-                if pc >= 0 {
-                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u32;
-                    unsafe { prefetch_t0(pp.add(po)) };
-                }
-            }
             let c = unsafe { *ids.get_unchecked(k) } >> 1;
             if c >= 0 {
                 let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
@@ -2089,17 +2037,10 @@ pub unsafe extern "C" fn osmk_gather_chunks_bool(
     if len == 0 {
         return;
     }
-    const PF: usize = 12;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     if nulls == 0 {
         for k in 0..len {
-            if k + PF < len {
-                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
-                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                let pp = unsafe { *ptrs.add(pc) } as *const u8;
-                unsafe { prefetch_t0(pp.add(po)) };
-            }
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
             let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
             let p = unsafe { *ptrs.add(c) } as *const u8;
@@ -2107,14 +2048,6 @@ pub unsafe extern "C" fn osmk_gather_chunks_bool(
         }
     } else {
         for k in 0..len {
-            if k + PF < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
-                if pc >= 0 {
-                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u8;
-                    unsafe { prefetch_t0(pp.add(po)) };
-                }
-            }
             let c = unsafe { *ids.get_unchecked(k) } >> 1;
             if c >= 0 {
                 let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
@@ -2141,21 +2074,10 @@ pub unsafe extern "C" fn osmk_gather_chunks_int_mixed(
     if len == 0 {
         return;
     }
-    const PF: usize = 12;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     if nulls == 0 {
         for k in 0..len {
-            if k + PF < len {
-                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
-                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                let pptr = unsafe { *ptrs.add(pc) };
-                if unsafe { *is64.add(pc) } != 0 {
-                    unsafe { prefetch_t0((pptr as *const i64).add(po)) };
-                } else {
-                    unsafe { prefetch_t0((pptr as *const i32).add(po)) };
-                }
-            }
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
             let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
             let ptr = unsafe { *ptrs.add(c) };
@@ -2168,19 +2090,6 @@ pub unsafe extern "C" fn osmk_gather_chunks_int_mixed(
         }
     } else {
         for k in 0..len {
-            if k + PF < len {
-                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
-                if pc >= 0 {
-                    let pcu = pc as usize;
-                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
-                    let pptr = unsafe { *ptrs.add(pcu) };
-                    if unsafe { *is64.add(pcu) } != 0 {
-                        unsafe { prefetch_t0((pptr as *const i64).add(po)) };
-                    } else {
-                        unsafe { prefetch_t0((pptr as *const i32).add(po)) };
-                    }
-                }
-            }
             let c = unsafe { *ids.get_unchecked(k) } >> 1;
             if c >= 0 {
                 let cu = c as usize;

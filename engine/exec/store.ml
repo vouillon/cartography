@@ -322,9 +322,8 @@ let iter t f =
       let window =
         if Engine_pool.Pool.parallel () && n_disk > 1 then
           match Settings.memory () with
-          | Some m when m < 16 * disk_chunk_bytes -> 1
-          | Some m -> min (Engine_pool.Pool.domains ()) (max 2 (min 8 (m / (8 * disk_chunk_bytes))))
-          | None -> Engine_pool.Pool.domains ()
+          | Some m when m < 32 * disk_chunk_bytes -> 1
+          | Some _ | None -> min 3 (max 2 (Engine_pool.Pool.domains () / 2))
         else 1
       in
       if window > 1 then begin
