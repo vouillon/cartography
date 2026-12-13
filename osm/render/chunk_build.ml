@@ -105,6 +105,14 @@ let point_layout ~cls ~closed parts =
   done;
   !n
 
+let[@inline always] point_layout_sub ~cls ~closed (parts : int array) p0 np =
+  let extra = if closed then if Style.has_stroke cls then 2 else 0 else 1 in
+  let n = ref 0 in
+  for k = 0 to np - 1 do
+    n := !n + (Array.unsafe_get parts (p0 + k + 1) - Array.unsafe_get parts (p0 + k)) + extra
+  done;
+  !n
+
 (* ---- Features read from a tier table ---- *)
 
 type feature = {
@@ -114,10 +122,8 @@ type feature = {
   osm_id : int;
   piece : bool;
   closed : bool;
-  xs : float array;  (** Format v2: frame coordinates, float64; format v3: empty. *)
+  xs : float array;  (** Format v2: frame coordinates, float64. *)
   ys : float array;
-  ixs : int array;  (** Format v3: grid integers; format v2: empty. *)
-  iys : int array;
   parts : int array;
   triangles : int array;  (** Indices into the feature's vertices. *)
   points : int;  (** {!point_layout}. *)
@@ -125,9 +131,12 @@ type feature = {
 
 (* The bytes a feature adds to a chunk, to cut chunks of about the target size: coded
    triangles are counted as a few bytes of walk per ring and two bits per triangle. *)
+let[@inline always] feature_bytes_raw ~points ~np ~nt_indices =
+  let nt = nt_indices / 3 in
+  (8 * points) + (if nt > 0 then (4 * np) + 1 + ((nt + 3) / 4) else 0) + 16
+
 let feature_bytes f =
-  let nt = Array.length f.triangles / 3 in
-  (8 * f.points) + (if nt > 0 then (4 * (Array.length f.parts - 1)) + 1 + ((nt + 3) / 4) else 0) + 16
+  feature_bytes_raw ~points:f.points ~np:(Array.length f.parts - 1) ~nt_indices:(Array.length f.triangles)
 
 let v3_quantum tier = match tier with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1
 
@@ -165,23 +174,6 @@ let jump ~margin (x0, y0, x1, y1) (a0, b0, a1, b1) = jump_coords ~margin x0 y0 x
 
 let jump_margin ~format_v3 ~index (tr : Tiers.tier) =
   jump_px *. Tiers.pixel_m tr.detail_zoom /. if format_v3 then v3_quantum index else 1.
-
-let int_box (lons : int array) (lats : int array) =
-  let n = Array.length lons in
-  if Array.length lats <> n then invalid_arg "Chunk_build.int_box";
-  if n = 0 then (infinity, infinity, neg_infinity, neg_infinity)
-  else begin
-    let x0 = ref (Array.unsafe_get lons 0) and y0 = ref (Array.unsafe_get lats 0) in
-    let x1 = ref !x0 and y1 = ref !y0 in
-    for i = 1 to n - 1 do
-      let x = Array.unsafe_get lons i and y = Array.unsafe_get lats i in
-      if x < !x0 then x0 := x;
-      if x > !x1 then x1 := x;
-      if y < !y0 then y0 := y;
-      if y > !y1 then y1 := y
-    done;
-    (float !x0, float !y0, float !x1, float !y1)
-  end
 
 let project_and_box ~format_v3 frame (lons : int array) (lats : int array) =
   let n = Array.length lons in
@@ -256,21 +248,162 @@ let failure_index (f : Tri_codec.failure) =
    vertices, Raw; lines, Open, and so are outlines (rings of a class with a stroke and
    no fill) in a group that also has lines (their pieces once shattered): those store
    their closing vertex (§4.2). *)
-let v3_layout ~cls features =
-  let stroke = Style.has_stroke cls in
-  let all_closed = List.for_all (fun f -> f.closed) features in
-  if all_closed then if stroke then Map_chunk_v3.Closed else Raw
-  else if List.exists (fun f -> f.closed && not stroke) features then
-    invalid_arg (Printf.sprintf "render-chunks: class %s has unstroked rings and lines" (Style.name cls))
-  else Open
 
 (* Fill-only polygons with holes: one part per ring (Raw groups) instead of one part per
    feature. Measured larger (see bench/m10-france.md, "Map chunk v3, phase 2"). *)
 let raw_ring_parts = false
 
-let encode_v3 ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats features : Map_chunk_v3.t =
-  (* The features' coordinates are grid integers ([ixs], [iys]). Origin: the middle of
-     their bounds, on the grid, as Map_chunk_v3.of_chunk. *)
+(* ---- Flat v3 feature staging ----
+   All per-slice and per-chunk v3 staging lives in flat non-pointer [int] (and unboxed
+   [float]) arrays rather than per-feature OCaml records and sub-arrays, eliminating
+   millions of promoted heap objects and write barriers across in-flight chunks. *)
+
+type v3_slice = {
+  sn : int;
+  s_cls : int array;
+  s_bucket : int array;
+  s_flags : int array;  (** [(info_code lsl 1) lor (if closed then 1 else 0)] *)
+  s_id : int array;
+  s_points : int array;
+  s_bytes : int array;
+  s_bx0 : float array;
+  s_by0 : float array;
+  s_bx1 : float array;
+  s_by1 : float array;
+  s_v_off : int array;  (** Length [sn + 1]. *)
+  s_p_off : int array;  (** Length [sn + 1]. *)
+  s_t_off : int array;  (** Length [sn + 1]. *)
+  s_ixs : int array;
+  s_iys : int array;
+  s_parts : int array;
+  s_tris : int array;
+}
+
+type v3_chunk_buf = {
+  mutable c_nf : int;
+  mutable c_cls : int array;
+  mutable c_bucket : int array;
+  mutable c_flags : int array;
+  mutable c_id : int array;
+  mutable c_points : int array;
+  mutable c_v_off : int array;
+  mutable c_p_off : int array;
+  mutable c_t_off : int array;
+  mutable c_v_len : int;
+  mutable c_ixs : int array;
+  mutable c_iys : int array;
+  mutable c_p_len : int;
+  mutable c_parts : int array;
+  mutable c_t_len : int;
+  mutable c_tris : int array;
+}
+
+let new_v3_chunk_buf ~nf_cap ~v_cap ~p_cap ~t_cap =
+  {
+    c_nf = 0;
+    c_cls = Array.make nf_cap 0;
+    c_bucket = Array.make nf_cap 0;
+    c_flags = Array.make nf_cap 0;
+    c_id = Array.make nf_cap 0;
+    c_points = Array.make nf_cap 0;
+    c_v_off = Array.make (nf_cap + 1) 0;
+    c_p_off = Array.make (nf_cap + 1) 0;
+    c_t_off = Array.make (nf_cap + 1) 0;
+    c_v_len = 0;
+    c_ixs = Array.make v_cap 0;
+    c_iys = Array.make v_cap 0;
+    c_p_len = 0;
+    c_parts = Array.make p_cap 0;
+    c_t_len = 0;
+    c_tris = Array.make t_cap 0;
+  }
+
+let grow_int_arr (a : int array) used need =
+  let cap = ref (max 16 (Array.length a)) in
+  while !cap < need do
+    cap := 2 * !cap
+  done;
+  let b = Array.make !cap 0 in
+  if used > 0 then Array.blit a 0 b 0 used;
+  b
+
+let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
+  let m = k1 - k0 in
+  if m > 0 then begin
+    let nf0 = c.c_nf in
+    let nf1 = nf0 + m in
+    if nf1 > Array.length c.c_cls then begin
+      let cap = ref (max 256 (Array.length c.c_cls)) in
+      while !cap < nf1 do
+        cap := 2 * !cap
+      done;
+      let cap = !cap in
+      let grow old used n =
+        let b = Array.make n 0 in
+        if used > 0 then Array.blit old 0 b 0 used;
+        b
+      in
+      c.c_cls <- grow c.c_cls nf0 cap;
+      c.c_bucket <- grow c.c_bucket nf0 cap;
+      c.c_flags <- grow c.c_flags nf0 cap;
+      c.c_id <- grow c.c_id nf0 cap;
+      c.c_points <- grow c.c_points nf0 cap;
+      c.c_v_off <- grow c.c_v_off (nf0 + 1) (cap + 1);
+      c.c_p_off <- grow c.c_p_off (nf0 + 1) (cap + 1);
+      c.c_t_off <- grow c.c_t_off (nf0 + 1) (cap + 1)
+    end;
+    Array.blit s.s_cls k0 c.c_cls nf0 m;
+    Array.blit s.s_bucket k0 c.c_bucket nf0 m;
+    Array.blit s.s_flags k0 c.c_flags nf0 m;
+    Array.blit s.s_id k0 c.c_id nf0 m;
+    Array.blit s.s_points k0 c.c_points nf0 m;
+    let vs = Array.unsafe_get s.s_v_off k0 in
+    let vc = Array.unsafe_get s.s_v_off k1 - vs in
+    if vc > 0 then begin
+      let need = c.c_v_len + vc in
+      if need > Array.length c.c_ixs then begin
+        c.c_ixs <- grow_int_arr c.c_ixs c.c_v_len need;
+        c.c_iys <- grow_int_arr c.c_iys c.c_v_len need
+      end;
+      Array.blit s.s_ixs vs c.c_ixs c.c_v_len vc;
+      Array.blit s.s_iys vs c.c_iys c.c_v_len vc
+    end;
+    let dv = c.c_v_len - vs in
+    let cv = c.c_v_off and sv = s.s_v_off in
+    for i = 0 to m - 1 do
+      Array.unsafe_set cv (nf0 + 1 + i) (Array.unsafe_get sv (k0 + 1 + i) + dv)
+    done;
+    c.c_v_len <- c.c_v_len + vc;
+    let ps = Array.unsafe_get s.s_p_off k0 in
+    let pc = Array.unsafe_get s.s_p_off k1 - ps in
+    if pc > 0 then begin
+      let need = c.c_p_len + pc in
+      if need > Array.length c.c_parts then c.c_parts <- grow_int_arr c.c_parts c.c_p_len need;
+      Array.blit s.s_parts ps c.c_parts c.c_p_len pc
+    end;
+    let dp = c.c_p_len - ps in
+    let cp = c.c_p_off and sp = s.s_p_off in
+    for i = 0 to m - 1 do
+      Array.unsafe_set cp (nf0 + 1 + i) (Array.unsafe_get sp (k0 + 1 + i) + dp)
+    done;
+    c.c_p_len <- c.c_p_len + pc;
+    let ts = Array.unsafe_get s.s_t_off k0 in
+    let tc = Array.unsafe_get s.s_t_off k1 - ts in
+    if tc > 0 then begin
+      let need = c.c_t_len + tc in
+      if need > Array.length c.c_tris then c.c_tris <- grow_int_arr c.c_tris c.c_t_len need;
+      Array.blit s.s_tris ts c.c_tris c.c_t_len tc
+    end;
+    let dt = c.c_t_len - ts in
+    let ct = c.c_t_off and st = s.s_t_off in
+    for i = 0 to m - 1 do
+      Array.unsafe_set ct (nf0 + 1 + i) (Array.unsafe_get st (k0 + 1 + i) + dt)
+    done;
+    c.c_t_len <- c.c_t_len + tc;
+    c.c_nf <- nf1
+  end
+
+let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.t =
   let x0 = int_of_float bx0 and y0 = int_of_float by0 and x1 = int_of_float bx1 and y1 = int_of_float by1 in
   let oxq = Float.to_int (Float.round (float (x0 + x1) /. 2.))
   and oyq = Float.to_int (Float.round (float (y0 + y1) /. 2.)) in
@@ -282,56 +415,109 @@ let encode_v3 ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats features 
       max_y = float y1 *. quantum;
     }
   in
-  let features =
-    List.stable_sort
-      (fun a b ->
-        let c = Int.compare a.cls b.cls in
-        if c <> 0 then c else Int.compare a.bucket b.bucket)
-      features
+  let nf = c.c_nf in
+  let c_cls = c.c_cls and c_bucket = c.c_bucket and c_flags = c.c_flags in
+  let c_id = c.c_id and c_points = c.c_points in
+  let c_v_off = c.c_v_off and c_p_off = c.c_p_off and c_t_off = c.c_t_off in
+  let c_ixs = c.c_ixs and c_iys = c.c_iys and c_parts = c.c_parts and c_tris = c.c_tris in
+  (* Stable sort 0 .. nf - 1 by (cls, bucket). *)
+  let sorted = ref true and can_pack = ref (nf < 1 lsl 24) in
+  let total_points = ref 0 in
+  for i = 0 to nf - 1 do
+    let ci = Array.unsafe_get c_cls i and bi = Array.unsafe_get c_bucket i in
+    total_points := !total_points + Array.unsafe_get c_points i;
+    if ci < 0 || ci >= 1024 || bi < 0 || bi >= 65536 then can_pack := false;
+    if !sorted && i > 0 then begin
+      let cp = Array.unsafe_get c_cls (i - 1) in
+      if ci < cp || (ci = cp && bi < Array.unsafe_get c_bucket (i - 1)) then sorted := false
+    end
+  done;
+  let order =
+    if !sorted then Array.init nf Fun.id
+    else if !can_pack then begin
+      let a = Array.make nf 0 in
+      for i = 0 to nf - 1 do
+        Array.unsafe_set a i
+          ((Array.unsafe_get c_cls i lsl 40) lor (Array.unsafe_get c_bucket i lsl 24) lor i)
+      done;
+      Int_sort.sort a;
+      for i = 0 to nf - 1 do
+        Array.unsafe_set a i (Array.unsafe_get a i land 0xffffff)
+      done;
+      a
+    end
+    else begin
+      let a = Array.init nf Fun.id in
+      Array.stable_sort
+        (fun i j ->
+          let cmp = Int.compare (Array.unsafe_get c_cls i) (Array.unsafe_get c_cls j) in
+          if cmp <> 0 then cmp else Int.compare (Array.unsafe_get c_bucket i) (Array.unsafe_get c_bucket j))
+        a;
+      a
+    end
   in
-  (* The runs of features of one group (the features are sorted by group). *)
-  let rec run c b acc = function
-    | f :: rest when f.cls = c && f.bucket = b -> run c b (f :: acc) rest
-    | l -> (List.rev acc, l)
-  in
-  let rec runs acc = function
-    | [] -> List.rev acc
-    | f :: _ as l ->
-        let same, rest = run f.cls f.bucket [] l in
-        runs ((f.cls, f.bucket, same) :: acc) rest
-  in
-  let grouped = runs [] features in
-  (* Exact section sizes in one pass (avoids Grow/Ints copying). *)
-  let nf = ref 0 and n_parts_tot = ref 0 and n_stored_tot = ref 0 and n_multi = ref 0 in
-  let group_layouts =
-    List.map
-      (fun (cls, bucket, fs) ->
-        let layout = v3_layout ~cls fs in
-        List.iter
-          (fun f ->
-            incr nf;
-            let np = Array.length f.parts - 1 in
-            match layout with
-            | Raw ->
-                let nparts = if raw_ring_parts then np else 1 in
-                n_parts_tot := !n_parts_tot + nparts;
-                if nparts > 1 then incr n_multi;
-                n_stored_tot :=
-                  !n_stored_tot + (Array.unsafe_get f.parts np - Array.unsafe_get f.parts 0)
-            | Closed | Open ->
-                n_parts_tot := !n_parts_tot + np;
-                if np > 1 then incr n_multi;
-                let closing = if f.closed && (match layout with Map_chunk_v3.Open -> true | _ -> false) then 1 else 0 in
-                for r = 0 to np - 1 do
-                  n_stored_tot :=
-                    !n_stored_tot
-                    + (Array.unsafe_get f.parts (r + 1) - Array.unsafe_get f.parts r + closing)
-                done)
-          fs;
-        (cls, bucket, layout, fs))
-      grouped
-  in
-  let nf = !nf in
+  (* Group runs and exact section sizes in one pass. *)
+  let n_parts_tot = ref 0 and n_stored_tot = ref 0 and n_multi = ref 0 in
+  let group_runs = ref [] in
+  let gi = ref 0 in
+  while !gi < nf do
+    let g0 = !gi in
+    let f0 = Array.unsafe_get order g0 in
+    let cls = Array.unsafe_get c_cls f0 and bucket = Array.unsafe_get c_bucket f0 in
+    let all_closed = ref true and any_closed = ref false and has_tris = ref false in
+    let g1 = ref g0 in
+    while
+      !g1 < nf
+      &&
+      let fi = Array.unsafe_get order !g1 in
+      Array.unsafe_get c_cls fi = cls && Array.unsafe_get c_bucket fi = bucket
+    do
+      let fi = Array.unsafe_get order !g1 in
+      let closed = Array.unsafe_get c_flags fi land 1 <> 0 in
+      if closed then any_closed := true else all_closed := false;
+      if Array.unsafe_get c_t_off (fi + 1) > Array.unsafe_get c_t_off fi then has_tris := true;
+      incr g1
+    done;
+    let g1 = !g1 in
+    let stroke = Style.has_stroke cls in
+    let layout =
+      if !all_closed then if stroke then Map_chunk_v3.Closed else Raw
+      else if !any_closed && not stroke then
+        invalid_arg (Printf.sprintf "render-chunks: class %s has unstroked rings and lines" (Style.name cls))
+      else Open
+    in
+    (match layout with
+    | Raw ->
+        for idx = g0 to g1 - 1 do
+          let fi = Array.unsafe_get order idx in
+          let p0 = Array.unsafe_get c_p_off fi in
+          let np = Array.unsafe_get c_p_off (fi + 1) - p0 - 1 in
+          let nparts = if raw_ring_parts then np else 1 in
+          n_parts_tot := !n_parts_tot + nparts;
+          if nparts > 1 then incr n_multi;
+          n_stored_tot :=
+            !n_stored_tot + (Array.unsafe_get c_parts (p0 + np) - Array.unsafe_get c_parts p0)
+        done
+    | Closed | Open ->
+        let is_open = match layout with Map_chunk_v3.Open -> true | _ -> false in
+        for idx = g0 to g1 - 1 do
+          let fi = Array.unsafe_get order idx in
+          let p0 = Array.unsafe_get c_p_off fi in
+          let np = Array.unsafe_get c_p_off (fi + 1) - p0 - 1 in
+          let closed = Array.unsafe_get c_flags fi land 1 <> 0 in
+          n_parts_tot := !n_parts_tot + np;
+          if np > 1 then incr n_multi;
+          let closing = if closed && is_open then 1 else 0 in
+          for r = 0 to np - 1 do
+            n_stored_tot :=
+              !n_stored_tot
+              + (Array.unsafe_get c_parts (p0 + r + 1) - Array.unsafe_get c_parts (p0 + r) + closing)
+          done
+        done);
+    group_runs := (cls, bucket, layout, !has_tris, g0, g1) :: !group_runs;
+    gi := g1
+  done;
+  let group_runs = List.rev !group_runs in
   let anchors = Array.make (2 * nf) 0 and feat_info = Array.make nf 0 and feat_id = Array.make nf 0L in
   let part_lens = Array.make !n_parts_tot 0 in
   let deltas = Array.make (2 * (!n_stored_tot - nf)) 0 in
@@ -339,154 +525,151 @@ let encode_v3 ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats features 
   let writer = Tri_codec.writer () in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   let pl_idx = ref 0 and dl_idx = ref 0 and mp_idx = ref 0 in
-  let at_buf = ref [||] in
+  let at_buf = ref [||] and remap_buf = ref [||] in
   let groups =
     List.map
-      (fun (cls, bucket, layout, fs) ->
-        let p0 = !n_points and i0 = !n_indices and f0 = !fidx in
+      (fun (cls, bucket, layout, has_tris, g0, g1) ->
+        let p0_grp = !n_points and i0_grp = !n_indices and f0_grp = !fidx in
         let ax = ref 0 and ay = ref 0 in
-        let pending = ref [] in
-        let rec loop_fs = function
-          | [] -> ()
-          | f :: rest ->
-              let k = !fidx in
-              fidx := k + 1;
-              Array.unsafe_set feat_info k (Map_chunk_v3.info_code f.osm_type ~piece:f.piece);
-              Array.unsafe_set feat_id k (Int64.of_int f.osm_id);
-              let first_point = !n_points in
-              let ixs = f.ixs and iys = f.iys and parts = f.parts and tris = f.triangles in
-              let np = Array.length parts - 1 in
-              let nt = Array.length tris in
-              let is_raw = match layout with Map_chunk_v3.Raw -> true | _ -> false in
-              let need_at =
-                nt > 0 && not (is_raw && np > 0 && Array.unsafe_get parts 0 = 0)
+        let is_raw = match layout with Map_chunk_v3.Raw -> true | _ -> false in
+        let is_open = match layout with Map_chunk_v3.Open -> true | _ -> false in
+        for idx = g0 to g1 - 1 do
+          let fi = Array.unsafe_get order idx in
+          let k = !fidx in
+          fidx := k + 1;
+          let flags = Array.unsafe_get c_flags fi in
+          let closed = flags land 1 <> 0 in
+          Array.unsafe_set feat_info k (flags lsr 1);
+          Array.unsafe_set feat_id k (Int64.of_int (Array.unsafe_get c_id fi));
+          let first_point = !n_points in
+          let v0 = Array.unsafe_get c_v_off fi and nv = Array.unsafe_get c_v_off (fi + 1) - Array.unsafe_get c_v_off fi in
+          let p0 = Array.unsafe_get c_p_off fi and np = Array.unsafe_get c_p_off (fi + 1) - Array.unsafe_get c_p_off fi - 1 in
+          let t0 = Array.unsafe_get c_t_off fi and nt = Array.unsafe_get c_t_off (fi + 1) - Array.unsafe_get c_t_off fi in
+          let need_at = nt > 0 && not (is_raw && np > 0 && Array.unsafe_get c_parts p0 = 0) in
+          let at =
+            if need_at then begin
+              if Array.length !at_buf < nv then at_buf := Array.make nv 0;
+              !at_buf
+            end
+            else [||]
+          in
+          let px = ref 0 and py = ref 0 and first = ref true and nparts = ref 0 in
+          let cur_p = ref first_point and cur_dl = ref !dl_idx and cur_pl = ref !pl_idx in
+          (match layout with
+          | Raw ->
+              let do_part a e =
+                Array.unsafe_set part_lens !cur_pl (e - a);
+                cur_pl := !cur_pl + 1;
+                nparts := !nparts + 1;
+                for v = a to e - 1 do
+                  if need_at then Array.unsafe_set at v !cur_p;
+                  cur_p := !cur_p + 1;
+                  let x = Array.unsafe_get c_ixs (v0 + v) - oxq
+                  and y = Array.unsafe_get c_iys (v0 + v) - oyq in
+                  if !first then begin
+                    Array.unsafe_set anchors (2 * k) (x - !ax);
+                    Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
+                    ax := x;
+                    ay := y;
+                    first := false
+                  end
+                  else begin
+                    let di = !cur_dl in
+                    Array.unsafe_set deltas di (x - !px);
+                    Array.unsafe_set deltas (di + 1) (y - !py);
+                    cur_dl := di + 2
+                  end;
+                  px := x;
+                  py := y
+                done
               in
-              let at =
-                if need_at then begin
-                  let n = Array.length ixs in
-                  if Array.length !at_buf < n then at_buf := Array.make n 0;
-                  !at_buf
-                end
-                else [||]
-              in
-              let px = ref 0 and py = ref 0 and first = ref true and nparts = ref 0 in
-              let cur_p = ref first_point and cur_dl = ref !dl_idx and cur_pl = ref !pl_idx in
-              (match layout with
-              | Raw ->
-                  let do_part a e =
-                    Array.unsafe_set part_lens !cur_pl (e - a);
-                    cur_pl := !cur_pl + 1;
-                    nparts := !nparts + 1;
-                    for v = a to e - 1 do
-                      if need_at then Array.unsafe_set at v !cur_p;
-                      cur_p := !cur_p + 1;
-                      let x = Array.unsafe_get ixs v - oxq and y = Array.unsafe_get iys v - oyq in
-                      if !first then begin
-                        Array.unsafe_set anchors (2 * k) (x - !ax);
-                        Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
-                        ax := x;
-                        ay := y;
-                        first := false
-                      end
-                      else begin
-                        let di = !cur_dl in
-                        Array.unsafe_set deltas di (x - !px);
-                        Array.unsafe_set deltas (di + 1) (y - !py);
-                        cur_dl := di + 2
-                      end;
-                      px := x;
-                      py := y
-                    done
-                  in
-                  if raw_ring_parts then
-                    for r = 0 to np - 1 do
-                      do_part (Array.unsafe_get parts r) (Array.unsafe_get parts (r + 1))
-                    done
-                  else do_part (Array.unsafe_get parts 0) (Array.unsafe_get parts np)
-              | Closed | Open ->
-                  let closing = f.closed && (match layout with Map_chunk_v3.Open -> true | _ -> false) in
-                  let extra_pts = if f.closed then 2 else 1 in
-                  for r = 0 to np - 1 do
-                    let a = Array.unsafe_get parts r and e = Array.unsafe_get parts (r + 1) in
-                    Array.unsafe_set part_lens !cur_pl (e - a + if closing then 1 else 0);
-                    cur_pl := !cur_pl + 1;
-                    nparts := !nparts + 1;
-                    for v = a to e - 1 do
-                      if need_at then Array.unsafe_set at v !cur_p;
-                      cur_p := !cur_p + 1;
-                      let x = Array.unsafe_get ixs v - oxq and y = Array.unsafe_get iys v - oyq in
-                      if !first then begin
-                        Array.unsafe_set anchors (2 * k) (x - !ax);
-                        Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
-                        ax := x;
-                        ay := y;
-                        first := false
-                      end
-                      else begin
-                        let di = !cur_dl in
-                        Array.unsafe_set deltas di (x - !px);
-                        Array.unsafe_set deltas (di + 1) (y - !py);
-                        cur_dl := di + 2
-                      end;
-                      px := x;
-                      py := y
-                    done;
-                    if closing then begin
-                      let x = Array.unsafe_get ixs a - oxq and y = Array.unsafe_get iys a - oyq in
-                      let di = !cur_dl in
-                      Array.unsafe_set deltas di (x - !px);
-                      Array.unsafe_set deltas (di + 1) (y - !py);
-                      cur_dl := di + 2;
-                      px := x;
-                      py := y
-                    end;
-                    cur_p := !cur_p + extra_pts
-                  done);
-              n_points := !cur_p;
-              dl_idx := !cur_dl;
-              pl_idx := !cur_pl;
-              if !nparts > 1 then begin
-                Array.unsafe_set multi_parts !mp_idx (k, !nparts - 1);
-                mp_idx := !mp_idx + 1
-              end;
-              n_indices := !n_indices + nt;
-              let remapped =
-                if nt = 0 then [||]
-                else if not need_at then tris
-                else begin
-                  let out = Array.make nt 0 in
-                  for i = 0 to nt - 1 do
-                    Array.unsafe_set out i
-                      (Array.unsafe_get at (Array.unsafe_get tris i) - first_point)
-                  done;
-                  out
-                end
-              in
-              pending := remapped :: !pending;
-              loop_fs rest
-        in
-        loop_fs fs;
-        if !n_indices > i0 then
-          List.iter
-            (fun tris ->
-              match Tri_codec.add_feature writer tris with
-              | None -> if Array.length tris > 0 then coded_stats.coded <- coded_stats.coded + 1
-              | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1)
-            (List.rev !pending);
+              if raw_ring_parts then
+                for r = 0 to np - 1 do
+                  do_part (Array.unsafe_get c_parts (p0 + r)) (Array.unsafe_get c_parts (p0 + r + 1))
+                done
+              else do_part (Array.unsafe_get c_parts p0) (Array.unsafe_get c_parts (p0 + np))
+          | Closed | Open ->
+              let closing = closed && is_open in
+              let extra_pts = if closed then 2 else 1 in
+              for r = 0 to np - 1 do
+                let a = Array.unsafe_get c_parts (p0 + r)
+                and e = Array.unsafe_get c_parts (p0 + r + 1) in
+                Array.unsafe_set part_lens !cur_pl (e - a + if closing then 1 else 0);
+                cur_pl := !cur_pl + 1;
+                nparts := !nparts + 1;
+                for v = a to e - 1 do
+                  if need_at then Array.unsafe_set at v !cur_p;
+                  cur_p := !cur_p + 1;
+                  let x = Array.unsafe_get c_ixs (v0 + v) - oxq
+                  and y = Array.unsafe_get c_iys (v0 + v) - oyq in
+                  if !first then begin
+                    Array.unsafe_set anchors (2 * k) (x - !ax);
+                    Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
+                    ax := x;
+                    ay := y;
+                    first := false
+                  end
+                  else begin
+                    let di = !cur_dl in
+                    Array.unsafe_set deltas di (x - !px);
+                    Array.unsafe_set deltas (di + 1) (y - !py);
+                    cur_dl := di + 2
+                  end;
+                  px := x;
+                  py := y
+                done;
+                if closing then begin
+                  let x = Array.unsafe_get c_ixs (v0 + a) - oxq
+                  and y = Array.unsafe_get c_iys (v0 + a) - oyq in
+                  let di = !cur_dl in
+                  Array.unsafe_set deltas di (x - !px);
+                  Array.unsafe_set deltas (di + 1) (y - !py);
+                  cur_dl := di + 2;
+                  px := x;
+                  py := y
+                end;
+                cur_p := !cur_p + extra_pts
+              done);
+          n_points := !cur_p;
+          dl_idx := !cur_dl;
+          pl_idx := !cur_pl;
+          if !nparts > 1 then begin
+            Array.unsafe_set multi_parts !mp_idx (k, !nparts - 1);
+            mp_idx := !mp_idx + 1
+          end;
+          n_indices := !n_indices + nt;
+          if has_tris then begin
+            let res =
+              if nt = 0 then Tri_codec.add_feature_sub writer c_tris 0 0
+              else if not need_at then Tri_codec.add_feature_sub writer c_tris t0 nt
+              else begin
+                if Array.length !remap_buf < nt then remap_buf := Array.make (max nt (2 * Array.length !remap_buf)) 0;
+                let rb = !remap_buf in
+                for i = 0 to nt - 1 do
+                  Array.unsafe_set rb i (Array.unsafe_get at (Array.unsafe_get c_tris (t0 + i)) - first_point)
+                done;
+                Tri_codec.add_feature_sub writer rb 0 nt
+              end
+            in
+            match res with
+            | None -> if nt > 0 then coded_stats.coded <- coded_stats.coded + 1
+            | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1
+          end
+        done;
         {
           Map_chunk_v3.cls;
           bucket;
           layout;
-          point_first = p0;
-          point_count = !n_points - p0;
-          index_first = i0;
-          index_count = !n_indices - i0;
-          feature_first = f0;
-          feature_count = !fidx - f0;
+          point_first = p0_grp;
+          point_count = !n_points - p0_grp;
+          index_first = i0_grp;
+          index_count = !n_indices - i0_grp;
+          feature_first = f0_grp;
+          feature_count = !fidx - f0_grp;
         })
-      group_layouts
+      group_runs
   in
-  assert (!n_points = List.fold_left (fun n f -> n + f.points) 0 features);
+  assert (!n_points = !total_points);
   {
     Map_chunk_v3.head =
       {
@@ -941,6 +1124,91 @@ let osm_type = function
   | "sea" -> Sea
   | t -> failwith ("render-chunks: unknown OSM type " ^ t)
 
+(* Sub-slice oracle and zero-area triangle drop for flat v3 staging: returns the number
+   of zero-area triangles found in [tris.(t0 .. t1 - 1)] (local indices into
+   [xs.(v0 ..), ys.(v0 ..)]). *)
+let check_fill_sub (st : fill_stats) ~fallback ~cls (xs : int array) (ys : int array) v0
+    (parts : int array) p0 (polys : Slice.Int_list.view) poly_row (tris : int array) t0 t1 =
+  let poly_lo = Slice.Int_list.row_start polys poly_row
+  and poly_hi = Slice.Int_list.row_end polys poly_row in
+  let np = poly_hi - poly_lo - 1 in
+  let want = ref 0 in
+  for p = 0 to np - 1 do
+    let r0 = Slice.Int_list.elem polys (poly_lo + p)
+    and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
+    for k = r0 to r1 - 1 do
+      let pk = Array.unsafe_get parts (p0 + k)
+      and pk1 = Array.unsafe_get parts (p0 + k + 1) in
+      let a = abs (Tiers.ring_area2 xs ys (v0 + pk) (pk1 - pk)) in
+      want := !want + if k = r0 then a else -a
+    done
+  done;
+  let nt = (t1 - t0) / 3 in
+  let got = ref 0 and clockwise = ref false and zero = ref 0 and drawn = ref 0 in
+  for t = 0 to nt - 1 do
+    let base = t0 + (3 * t) in
+    let a = Array.unsafe_get tris base
+    and b = Array.unsafe_get tris (base + 1)
+    and c = Array.unsafe_get tris (base + 2) in
+    let xa = Array.unsafe_get xs (v0 + a) and ya = Array.unsafe_get ys (v0 + a) in
+    let o =
+      ((Array.unsafe_get xs (v0 + b) - xa) * (Array.unsafe_get ys (v0 + c) - ya))
+      - ((Array.unsafe_get xs (v0 + c) - xa) * (Array.unsafe_get ys (v0 + b) - ya))
+    in
+    if o = 0 then incr zero else if o < 0 then clockwise := true;
+    got := !got + o;
+    drawn := !drawn + abs o
+  done;
+  st.zero_area.(cls) <- st.zero_area.(cls) + !zero;
+  st.area2.(cls) <- st.area2.(cls) + !want;
+  st.area2_error.(cls) <- st.area2_error.(cls) + abs (!got - !want);
+  if !clockwise || !got <> !want then begin
+    st.uncovered.(cls) <- st.uncovered.(cls) + 1;
+    if fallback then st.fallback_uncovered.(cls) <- st.fallback_uncovered.(cls) + 1
+  end;
+  if !drawn > 2 * !want then st.overdrawn.(cls) <- st.overdrawn.(cls) + 1;
+  !zero
+
+let count_zero_area_sub (xs : int array) (ys : int array) v0 (tris : int array) t0 t1 =
+  let nt = (t1 - t0) / 3 in
+  let zero = ref 0 in
+  for t = 0 to nt - 1 do
+    let base = t0 + (3 * t) in
+    let a = Array.unsafe_get tris base
+    and b = Array.unsafe_get tris (base + 1)
+    and c = Array.unsafe_get tris (base + 2) in
+    let xa = Array.unsafe_get xs (v0 + a) and ya = Array.unsafe_get ys (v0 + a) in
+    let o =
+      ((Array.unsafe_get xs (v0 + b) - xa) * (Array.unsafe_get ys (v0 + c) - ya))
+      - ((Array.unsafe_get xs (v0 + c) - xa) * (Array.unsafe_get ys (v0 + b) - ya))
+    in
+    if o = 0 then incr zero
+  done;
+  !zero
+
+let compact_non_zero_tris (xs : int array) (ys : int array) v0 (tris : int array) t0 t1 w0 =
+  let nt = (t1 - t0) / 3 in
+  let w = ref w0 in
+  for t = 0 to nt - 1 do
+    let base = t0 + (3 * t) in
+    let a = Array.unsafe_get tris base
+    and b = Array.unsafe_get tris (base + 1)
+    and c = Array.unsafe_get tris (base + 2) in
+    let xa = Array.unsafe_get xs (v0 + a) and ya = Array.unsafe_get ys (v0 + a) in
+    let o =
+      ((Array.unsafe_get xs (v0 + b) - xa) * (Array.unsafe_get ys (v0 + c) - ya))
+      - ((Array.unsafe_get xs (v0 + c) - xa) * (Array.unsafe_get ys (v0 + b) - ya))
+    in
+    if o <> 0 then begin
+      let p = !w in
+      Array.unsafe_set tris p a;
+      Array.unsafe_set tris (p + 1) b;
+      Array.unsafe_set tris (p + 2) c;
+      w := p + 3
+    end
+  done;
+  !w
+
 let index_name manifest = Filename.remove_extension (Filename.basename manifest) ^ ".mapidx"
 
 let write_manifest m ~manifest =
@@ -1029,242 +1297,541 @@ let build ?(options = default_options) db tables ~manifest ~data =
             b_feat := !b_feat + (16 * nf)
           in
           let drain_to k = while Queue.length in_flight > k do write (Engine_pool.Pool.await (Queue.pop in_flight)) done in
-          let emit () =
-            if match !pending with [] -> false | _ -> true then begin
-              let features = List.rev !pending in
-              let bounds = !pending_box in
-              Queue.push
-                (Engine_pool.Pool.async (fun () ->
-                     let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
-                     let counts, bytes, box =
-                       if options.format_v3 then begin
-                         let v3 = encode_v3 ~tier:index ~quantum:(v3_quantum index) ~bounds ~coded_stats:cs features in
-                         let h = v3.head in
-                         ( ( Map_chunk_v3.points h,
-                             Map_chunk_v3.features h,
-                             Map_chunk_v3.index_count h / 3,
-                             String.length v3.coded.topology + String.length v3.coded.bits ),
-                           Map_chunk_v3.to_bytes_with
-                             ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag v3,
-                           h.box )
-                       end
-                       else
-                         let chunk = encode ~tier:index ~bounds ~coded_stats:cs features in
-                         ( ( Map_chunk.points chunk,
-                             Bigarray.Array1.dim chunk.Map_chunk.feat_point,
-                             Map_chunk.triangle_count chunk,
-                             String.length chunk.coded.topology + String.length chunk.coded.bits ),
-                           Map_chunk.to_bytes_with ~blit:fast_blit_payload chunk,
-                           chunk.box )
-                     in
-                     (* Format 3: the geometry prefix (what drawing fetches) and the
-                        tail (the metadata) hashed apart; format 2: the whole chunk. *)
-                     let prefix =
-                       if options.format_v3 then
-                         Map_chunk_v3.geometry_length (Map_format.Container.source_of_string (Bytes.unsafe_to_string bytes))
-                       else Bytes.length bytes
-                     in
-                     let hashes =
-                       let s = Bytes.unsafe_to_string bytes in
-                       ( Map_digest.substring content_hash s ~pos:0 ~len:prefix,
-                         if options.format_v3 then Map_digest.substring content_hash s ~pos:prefix ~len:(String.length s - prefix)
-                         else Map_manifest.empty_hash content_hash )
-                     in
-                     (counts, bytes, prefix, box, hashes, cs)))
-                in_flight;
-              drain_to (2 * Engine_pool.Pool.domains ());
-              pending := [];
-              pending_bytes := 0;
-              pending_points := 0
-            end
-          in
           let format_v3 = options.format_v3 and check_fills = options.check_fills in
           let n_workers = max 1 (Engine_pool.Pool.domains ()) in
           let slice_rows = 1024 in
-          let dummy_feat =
-            {
-              cls = 0;
-              bucket = 0;
-              osm_type = Map_chunk.Way;
-              osm_id = 0;
-              piece = false;
-              closed = false;
-              xs = [||];
-              ys = [||];
-              ixs = [||];
-              iys = [||];
-              parts = [||];
-              triangles = [||];
-              points = 0;
-            }
-          in
-          let consume_slice (feats, fbs, bx0s, by0s, bx1s, by1s) =
-            for k = 0 to Array.length feats - 1 do
-              let f = Array.unsafe_get feats k in
-              let fb = Array.unsafe_get fbs k in
-              let a0 = Array.unsafe_get bx0s k
-              and b0 = Array.unsafe_get by0s k
-              and a1 = Array.unsafe_get bx1s k
-              and b1 = Array.unsafe_get by1s k in
-              if match !pending with [] -> false | _ -> true then begin
-                if !pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points then
-                  emit ()
-                else
-                  let x0, y0, x1, y1 = !pending_box in
-                  if jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 then begin
-                    incr jump_cuts;
-                    emit ()
+          if format_v3 then begin
+            let est_nf = ref 256 and est_v = ref 2048 and est_p = ref 512 and est_t = ref 2048 in
+            let cur_chunk = ref (new_v3_chunk_buf ~nf_cap:!est_nf ~v_cap:!est_v ~p_cap:!est_p ~t_cap:!est_t) in
+            let pending_nf = ref 0 in
+            let emit_v3 () =
+              if !pending_nf > 0 then begin
+                let chunk_buf = !cur_chunk in
+                let bounds = !pending_box in
+                est_nf := max 256 (min 32768 (chunk_buf.c_nf + (chunk_buf.c_nf lsr 3) + 16));
+                est_v := max 2048 (min 131072 (chunk_buf.c_v_len + (chunk_buf.c_v_len lsr 3) + 64));
+                est_p := max 512 (min 65536 (chunk_buf.c_p_len + (chunk_buf.c_p_len lsr 3) + 32));
+                est_t := max 2048 (min 262144 (chunk_buf.c_t_len + (chunk_buf.c_t_len lsr 3) + 64));
+                cur_chunk := new_v3_chunk_buf ~nf_cap:!est_nf ~v_cap:!est_v ~p_cap:!est_p ~t_cap:!est_t;
+                pending_nf := 0;
+                pending_bytes := 0;
+                pending_points := 0;
+                Queue.push
+                  (Engine_pool.Pool.async (fun () ->
+                       let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
+                       let v3 =
+                         encode_v3_flat ~tier:index ~quantum:(v3_quantum index) ~bounds ~coded_stats:cs chunk_buf
+                       in
+                       let h = v3.head in
+                       let counts =
+                         ( Map_chunk_v3.points h,
+                           Map_chunk_v3.features h,
+                           Map_chunk_v3.index_count h / 3,
+                           String.length v3.coded.topology + String.length v3.coded.bits )
+                       in
+                       let bytes =
+                         Map_chunk_v3.to_bytes_with
+                           ~encode_rice_zigzag:Engine_kernels.Active.rice32_encode_zigzag v3
+                       in
+                       let s = Bytes.unsafe_to_string bytes in
+                       let prefix = Map_chunk_v3.geometry_length (Map_format.Container.source_of_string s) in
+                       let hashes =
+                         ( Map_digest.substring content_hash s ~pos:0 ~len:prefix,
+                           Map_digest.substring content_hash s ~pos:prefix ~len:(String.length s - prefix) )
+                       in
+                       (counts, bytes, prefix, h.box, hashes, cs)))
+                  in_flight;
+                drain_to (2 * Engine_pool.Pool.domains ())
+              end
+            in
+            let consume_slice_v3 (s : v3_slice) =
+              let sn = s.sn in
+              let s_bytes = s.s_bytes and s_points = s.s_points in
+              let s_bx0 = s.s_bx0 and s_by0 = s.s_by0 and s_bx1 = s.s_bx1 and s_by1 = s.s_by1 in
+              let run_start = ref 0 in
+              for k = 0 to sn - 1 do
+                let fb = Array.unsafe_get s_bytes k in
+                let pts = Array.unsafe_get s_points k in
+                let a0 = Array.unsafe_get s_bx0 k
+                and b0 = Array.unsafe_get s_by0 k
+                and a1 = Array.unsafe_get s_bx1 k
+                and b1 = Array.unsafe_get s_by1 k in
+                if !pending_nf > 0 then begin
+                  let cut =
+                    if !pending_bytes + fb > options.target_bytes || !pending_points + pts > Map_chunk.max_u16_points then
+                      true
+                    else
+                      let x0, y0, x1, y1 = !pending_box in
+                      if jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 then begin
+                        incr jump_cuts;
+                        true
+                      end
+                      else false
+                  in
+                  if cut then begin
+                    if k > !run_start then append_slice_run !cur_chunk s !run_start k;
+                    emit_v3 ();
+                    run_start := k
                   end
-              end;
-              (pending_box :=
-                 match !pending with
-                 | [] -> (a0, b0, a1, b1)
-                 | _ ->
+                end;
+                (pending_box :=
+                   if !pending_nf = 0 then (a0, b0, a1, b1)
+                   else
                      let x0, y0, x1, y1 = !pending_box in
                      (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
-              pending := f :: !pending;
-              pending_bytes := !pending_bytes + fb;
-              pending_points := !pending_points + f.points
-            done
-          in
-          Q.iter_batches
-            (fun b ->
-              let n = Batch.length b in
-              if n > 0 then begin
-                let c_cls = Batch.column b T.cls and c_closed = Batch.column b T.closed in
-                let c_lons = Batch.column b T.lons and c_lats = Batch.column b T.lats in
-                let c_parts = Batch.column b T.parts and c_polys = Batch.column b T.polygons in
-                let c_fb = Batch.column b T.fallback in
-                let c_bucket = Batch.column b T.bucket and c_type = Batch.column b T.osm_type in
-                let c_id = Batch.column b T.osm_id and c_piece = Batch.column b T.piece in
-                let prepare_slice lo len =
-                  let acc = tri_local timer in
-                  let feats = Array.make len dummy_feat in
-                  let fbs = Array.make len 0 in
-                  let bx0s = Array.make len 0. and by0s = Array.make len 0. in
-                  let bx1s = Array.make len 0. and by1s = Array.make len 0. in
-                  let lons_a = Array.make len [||] and lats_a = Array.make len [||] in
-                  let parts_a = Array.make len [||] and cls_a = Array.make len 0 in
-                  let fill_a = Array.make len false and fb_a = Array.make len false in
-                  let tris_a = Array.make len [||] in
-                  let polys_a = if check_fills then Array.make len [||] else [||] in
-                  let has_any_fill = ref false in
-                  for k = 0 to len - 1 do
-                    let i = lo + k in
-                    let cls = Slice.get c_cls i and closed = Slice.get c_closed i in
-                    Array.unsafe_set cls_a k cls;
-                    Array.unsafe_set lons_a k (Slice.get_int_array c_lons i);
-                    Array.unsafe_set lats_a k (Slice.get_int_array c_lats i);
-                    Array.unsafe_set parts_a k (Slice.get_int_array c_parts i);
-                    if closed && Style.has_fill cls then begin
-                      Array.unsafe_set fill_a k true;
-                      has_any_fill := true
+                pending_nf := !pending_nf + 1;
+                pending_bytes := !pending_bytes + fb;
+                pending_points := !pending_points + pts
+              done;
+              if sn > !run_start then append_slice_run !cur_chunk s !run_start sn
+            in
+            Q.iter_batches
+              (fun b ->
+                let n = Batch.length b in
+                if n > 0 then begin
+                  let v_cls = Slice.Int.of_slice (Batch.column b T.cls) in
+                  let v_closed = Slice.Bool.of_slice (Batch.column b T.closed) in
+                  let v_lons = Slice.Int_list.of_slice (Batch.column b T.lons) in
+                  let v_lats = Slice.Int_list.of_slice (Batch.column b T.lats) in
+                  let v_parts = Slice.Int_list.of_slice (Batch.column b T.parts) in
+                  let v_polys = Slice.Int_list.of_slice (Batch.column b T.polygons) in
+                  let v_fb = Slice.Int_list.of_slice (Batch.column b T.fallback) in
+                  let v_bucket = Slice.Int.of_slice (Batch.column b T.bucket) in
+                  let v_type = Slice.String_codes.of_slice (Batch.column b T.osm_type) in
+                  let v_id = Slice.Int.of_slice (Batch.column b T.osm_id) in
+                  let v_piece = Slice.Int.of_slice (Batch.column b T.piece) in
+                  let code_way = Slice.String_codes.find_code v_type "way" in
+                  let code_rel = Slice.String_codes.find_code v_type "relation" in
+                  let code_node = Slice.String_codes.find_code v_type "node" in
+                  let code_sea = Slice.String_codes.find_code v_type "sea" in
+                  let ic_way_f = Map_chunk_v3.info_code Map_chunk.Way ~piece:false
+                  and ic_way_t = Map_chunk_v3.info_code Map_chunk.Way ~piece:true
+                  and ic_rel_f = Map_chunk_v3.info_code Map_chunk.Relation ~piece:false
+                  and ic_rel_t = Map_chunk_v3.info_code Map_chunk.Relation ~piece:true
+                  and ic_node_f = Map_chunk_v3.info_code Map_chunk.Node ~piece:false
+                  and ic_node_t = Map_chunk_v3.info_code Map_chunk.Node ~piece:true
+                  and ic_sea_f = Map_chunk_v3.info_code Map_chunk.Sea ~piece:false
+                  and ic_sea_t = Map_chunk_v3.info_code Map_chunk.Sea ~piece:true in
+                  let prepare_slice_v3 lo len =
+                    let acc = tri_local timer in
+                    let s_cls = Array.make len 0 in
+                    let s_bucket = Array.make len 0 in
+                    let s_flags = Array.make len 0 in
+                    let s_id = Array.make len 0 in
+                    let s_points = Array.make len 0 in
+                    let s_bytes = Array.make len 0 in
+                    let s_bx0 = Array.create_float len and s_by0 = Array.create_float len in
+                    let s_bx1 = Array.create_float len and s_by1 = Array.create_float len in
+                    let s_v_off = Array.make (len + 1) 0 in
+                    let s_p_off = Array.make (len + 1) 0 in
+                    let s_t_off = Array.make (len + 1) 0 in
+                    let has_any_fill = ref false in
+                    let v_tot = ref 0 and p_tot = ref 0 in
+                    for k = 0 to len - 1 do
+                      let i = lo + k in
+                      let cls = Slice.Int.get v_cls i in
+                      let closed = Slice.Bool.get v_closed i in
+                      let tc = Slice.String_codes.code v_type i in
+                      let piece = Slice.Int.get v_piece i > 0 in
+                      let ic =
+                        if tc = code_way then if piece then ic_way_t else ic_way_f
+                        else if tc = code_rel then if piece then ic_rel_t else ic_rel_f
+                        else if tc = code_node then if piece then ic_node_t else ic_node_f
+                        else if tc = code_sea then if piece then ic_sea_t else ic_sea_f
+                        else
+                          failwith ("render-chunks: unknown OSM type " ^ Slice.String_codes.get_string v_type tc)
+                      in
+                      Array.unsafe_set s_cls k cls;
+                      Array.unsafe_set s_bucket k (Slice.Int.get v_bucket i);
+                      Array.unsafe_set s_flags k ((ic lsl 1) lor if closed then 1 else 0);
+                      Array.unsafe_set s_id k (Slice.Int.get v_id i);
+                      if closed && Style.has_fill cls then has_any_fill := true;
+                      let nv = Slice.Int_list.row_end v_lons i - Slice.Int_list.row_start v_lons i in
+                      let np_len = Slice.Int_list.row_end v_parts i - Slice.Int_list.row_start v_parts i in
+                      v_tot := !v_tot + nv;
+                      p_tot := !p_tot + np_len;
+                      Array.unsafe_set s_v_off (k + 1) !v_tot;
+                      Array.unsafe_set s_p_off (k + 1) !p_tot
+                    done;
+                    let s_ixs = Array.make !v_tot 0 in
+                    let s_iys = Array.make !v_tot 0 in
+                    let s_parts = Array.make !p_tot 0 in
+                    for k = 0 to len - 1 do
+                      let i = lo + k in
+                      let v0 = Array.unsafe_get s_v_off k in
+                      let nv = Array.unsafe_get s_v_off (k + 1) - v0 in
+                      let x_lo = Slice.Int_list.row_start v_lons i in
+                      let y_lo = Slice.Int_list.row_start v_lats i in
+                      if Slice.Int_list.row_end v_lats i - y_lo <> nv then invalid_arg "Chunk_build.int_box";
+                      if nv = 0 then begin
+                        Array.unsafe_set s_bx0 k infinity;
+                        Array.unsafe_set s_by0 k infinity;
+                        Array.unsafe_set s_bx1 k neg_infinity;
+                        Array.unsafe_set s_by1 k neg_infinity
+                      end
+                      else begin
+                        let x0_v = Slice.Int_list.elem v_lons x_lo in
+                        let y0_v = Slice.Int_list.elem v_lats y_lo in
+                        Array.unsafe_set s_ixs v0 x0_v;
+                        Array.unsafe_set s_iys v0 y0_v;
+                        let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
+                        for j = 1 to nv - 1 do
+                          let x = Slice.Int_list.elem v_lons (x_lo + j) in
+                          let y = Slice.Int_list.elem v_lats (y_lo + j) in
+                          Array.unsafe_set s_ixs (v0 + j) x;
+                          Array.unsafe_set s_iys (v0 + j) y;
+                          if x < !x0 then x0 := x;
+                          if x > !x1 then x1 := x;
+                          if y < !y0 then y0 := y;
+                          if y > !y1 then y1 := y
+                        done;
+                        Array.unsafe_set s_bx0 k (float !x0);
+                        Array.unsafe_set s_by0 k (float !y0);
+                        Array.unsafe_set s_bx1 k (float !x1);
+                        Array.unsafe_set s_by1 k (float !y1)
+                      end;
+                      let p0 = Array.unsafe_get s_p_off k in
+                      let p_len = Array.unsafe_get s_p_off (k + 1) - p0 in
+                      let p_lo = Slice.Int_list.row_start v_parts i in
+                      for j = 0 to p_len - 1 do
+                        Array.unsafe_set s_parts (p0 + j) (Slice.Int_list.elem v_parts (p_lo + j))
+                      done;
+                      let cls = Array.unsafe_get s_cls k in
+                      let closed = Array.unsafe_get s_flags k land 1 <> 0 in
+                      Array.unsafe_set s_points k (point_layout_sub ~cls ~closed s_parts p0 (p_len - 1))
+                    done;
+                    let s_tris =
+                      if not !has_any_fill then [||]
+                      else begin
+                        let tris_out = Spatial_geom.Geom.Ints.create ~capacity:(max 64 (3 * !v_tot)) () in
+                        let fb_a = Array.make len false in
+                        let t0_time = Unix.gettimeofday () in
+                        for k = 0 to len - 1 do
+                          let cls = Array.unsafe_get s_cls k in
+                          let closed = Array.unsafe_get s_flags k land 1 <> 0 in
+                          if closed && Style.has_fill cls then begin
+                            let i = lo + k in
+                            let fb_lo = Slice.Int_list.row_start v_fb i
+                            and fb_hi = Slice.Int_list.row_end v_fb i in
+                            let fb_len = fb_hi - fb_lo in
+                            acc.fills.filled.(cls) <- acc.fills.filled.(cls) + 1;
+                            if fb_len > 0 then begin
+                              Array.unsafe_set fb_a k true;
+                              acc.fills.fallback.(cls) <- acc.fills.fallback.(cls) + 1;
+                              let base = Spatial_geom.Geom.Ints.length tris_out in
+                              let d = Spatial_geom.Geom.Ints.unsafe_ensure tris_out fb_len in
+                              for j = 0 to fb_len - 1 do
+                                Array.unsafe_set d (base + j) (Slice.Int_list.elem v_fb (fb_lo + j))
+                              done;
+                              Spatial_geom.Geom.Ints.unsafe_set_len tris_out (base + fb_len)
+                            end
+                            else begin
+                              let v0 = Array.unsafe_get s_v_off k in
+                              let nv = Array.unsafe_get s_v_off (k + 1) - v0 in
+                              let p0 = Array.unsafe_get s_p_off k in
+                              let nr_len = Array.unsafe_get s_p_off (k + 1) - p0 in
+                              Build.triangles_sub_into ~lons:s_ixs ~lats:s_iys ~v_off:v0 ~nv ~rings:s_parts ~r_off:p0
+                                ~nr_len ~polys:v_polys ~poly_row:i tris_out
+                            end
+                          end;
+                          Array.unsafe_set s_t_off (k + 1) (Spatial_geom.Geom.Ints.length tris_out)
+                        done;
+                        let t1_time = Unix.gettimeofday () in
+                        acc.ns <- acc.ns + int_of_float ((t1_time -. t0_time) *. 1e9);
+                        let tris_arr = Spatial_geom.Geom.Ints.unsafe_ensure tris_out 0 in
+                        let w_tris = ref 0 and any_dropped = ref false in
+                        for k = 0 to len - 1 do
+                          let t0 = Array.unsafe_get s_t_off k in
+                          let t1 = Array.unsafe_get s_t_off (k + 1) in
+                          let cls = Array.unsafe_get s_cls k in
+                          let closed = Array.unsafe_get s_flags k land 1 <> 0 in
+                          if closed && Style.has_fill cls then begin
+                            let v0 = Array.unsafe_get s_v_off k in
+                            let zero =
+                              if check_fills then
+                                check_fill_sub acc.fills ~fallback:(Array.unsafe_get fb_a k) ~cls s_ixs s_iys v0
+                                  s_parts (Array.unsafe_get s_p_off k) v_polys (lo + k) tris_arr t0 t1
+                              else count_zero_area_sub s_ixs s_iys v0 tris_arr t0 t1
+                            in
+                            if zero > 0 then begin
+                              any_dropped := true;
+                              Array.unsafe_set s_t_off k !w_tris;
+                              w_tris := compact_non_zero_tris s_ixs s_iys v0 tris_arr t0 t1 !w_tris
+                            end
+                            else if !any_dropped then begin
+                              Array.unsafe_set s_t_off k !w_tris;
+                              let cnt = t1 - t0 in
+                              if cnt > 0 then Array.blit tris_arr t0 tris_arr !w_tris cnt;
+                              w_tris := !w_tris + cnt
+                            end
+                            else w_tris := t1
+                          end
+                          else if !any_dropped then Array.unsafe_set s_t_off k !w_tris
+                        done;
+                        if !any_dropped then Array.unsafe_set s_t_off len !w_tris;
+                        acc.oracle_ns <- acc.oracle_ns + int_of_float ((Unix.gettimeofday () -. t1_time) *. 1e9);
+                        tris_arr
+                      end
+                    in
+                    for k = 0 to len - 1 do
+                      let np = Array.unsafe_get s_p_off (k + 1) - Array.unsafe_get s_p_off k - 1 in
+                      let nt_indices = Array.unsafe_get s_t_off (k + 1) - Array.unsafe_get s_t_off k in
+                      Array.unsafe_set s_bytes k
+                        (feature_bytes_raw ~points:(Array.unsafe_get s_points k) ~np ~nt_indices)
+                    done;
+                    {
+                      sn = len;
+                      s_cls;
+                      s_bucket;
+                      s_flags;
+                      s_id;
+                      s_points;
+                      s_bytes;
+                      s_bx0;
+                      s_by0;
+                      s_bx1;
+                      s_by1;
+                      s_v_off;
+                      s_p_off;
+                      s_t_off;
+                      s_ixs;
+                      s_iys;
+                      s_parts;
+                      s_tris;
+                    }
+                  in
+                  if n_workers = 1 || n <= slice_rows then consume_slice_v3 (prepare_slice_v3 0 n)
+                  else begin
+                    let window = n_workers * slice_rows in
+                    let off = ref 0 in
+                    while !off < n do
+                      let wlen = min window (n - !off) in
+                      let nw = min n_workers ((wlen + slice_rows - 1) / slice_rows) in
+                      let step = (wlen + nw - 1) / nw in
+                      let tasks =
+                        Array.init (nw - 1) (fun j ->
+                            let lo = !off + ((j + 1) * step) in
+                            let len = min step (!off + wlen - lo) in
+                            Engine_pool.Pool.async (fun () -> prepare_slice_v3 lo len))
+                      in
+                      let s0 = prepare_slice_v3 !off (min step wlen) in
+                      consume_slice_v3 s0;
+                      for j = 0 to nw - 2 do
+                        consume_slice_v3 (Engine_pool.Pool.await (Array.unsafe_get tasks j))
+                      done;
+                      off := !off + wlen
+                    done
+                  end
+                end)
+              (Q.scan table);
+            emit_v3 ()
+          end
+          else begin
+            let emit () =
+              if match !pending with [] -> false | _ -> true then begin
+                let features = List.rev !pending in
+                let bounds = !pending_box in
+                Queue.push
+                  (Engine_pool.Pool.async (fun () ->
+                       let cs = { coded = 0; explicit = Array.make (List.length Tri_codec.failures) 0 } in
+                       let chunk = encode ~tier:index ~bounds ~coded_stats:cs features in
+                       let counts =
+                         ( Map_chunk.points chunk,
+                           Bigarray.Array1.dim chunk.Map_chunk.feat_point,
+                           Map_chunk.triangle_count chunk,
+                           String.length chunk.coded.topology + String.length chunk.coded.bits )
+                       in
+                       let bytes = Map_chunk.to_bytes_with ~blit:fast_blit_payload chunk in
+                       let prefix = Bytes.length bytes in
+                       let hashes =
+                         let s = Bytes.unsafe_to_string bytes in
+                         ( Map_digest.substring content_hash s ~pos:0 ~len:prefix,
+                           Map_manifest.empty_hash content_hash )
+                       in
+                       (counts, bytes, prefix, chunk.box, hashes, cs)))
+                  in_flight;
+                drain_to (2 * Engine_pool.Pool.domains ());
+                pending := [];
+                pending_bytes := 0;
+                pending_points := 0
+              end
+            in
+            let dummy_feat =
+              {
+                cls = 0;
+                bucket = 0;
+                osm_type = Map_chunk.Way;
+                osm_id = 0;
+                piece = false;
+                closed = false;
+                xs = [||];
+                ys = [||];
+                parts = [||];
+                triangles = [||];
+                points = 0;
+              }
+            in
+            let consume_slice (feats, fbs, bx0s, by0s, bx1s, by1s) =
+              for k = 0 to Array.length feats - 1 do
+                let f = Array.unsafe_get feats k in
+                let fb = Array.unsafe_get fbs k in
+                let a0 = Array.unsafe_get bx0s k
+                and b0 = Array.unsafe_get by0s k
+                and a1 = Array.unsafe_get bx1s k
+                and b1 = Array.unsafe_get by1s k in
+                if match !pending with [] -> false | _ -> true then begin
+                  if !pending_bytes + fb > options.target_bytes || !pending_points + f.points > Map_chunk.max_u16_points then
+                    emit ()
+                  else
+                    let x0, y0, x1, y1 = !pending_box in
+                    if jump_coords ~margin x0 y0 x1 y1 a0 b0 a1 b1 then begin
+                      incr jump_cuts;
+                      emit ()
                     end
-                  done;
-                  if !has_any_fill then begin
-                    let t0 = Unix.gettimeofday () in
+                end;
+                (pending_box :=
+                   match !pending with
+                   | [] -> (a0, b0, a1, b1)
+                   | _ ->
+                       let x0, y0, x1, y1 = !pending_box in
+                       (fmin x0 a0, fmin y0 b0, fmax x1 a1, fmax y1 b1));
+                pending := f :: !pending;
+                pending_bytes := !pending_bytes + fb;
+                pending_points := !pending_points + f.points
+              done
+            in
+            Q.iter_batches
+              (fun b ->
+                let n = Batch.length b in
+                if n > 0 then begin
+                  let c_cls = Batch.column b T.cls and c_closed = Batch.column b T.closed in
+                  let c_lons = Batch.column b T.lons and c_lats = Batch.column b T.lats in
+                  let c_parts = Batch.column b T.parts and c_polys = Batch.column b T.polygons in
+                  let c_fb = Batch.column b T.fallback in
+                  let c_bucket = Batch.column b T.bucket and c_type = Batch.column b T.osm_type in
+                  let c_id = Batch.column b T.osm_id and c_piece = Batch.column b T.piece in
+                  let prepare_slice lo len =
+                    let acc = tri_local timer in
+                    let feats = Array.make len dummy_feat in
+                    let fbs = Array.make len 0 in
+                    let bx0s = Array.make len 0. and by0s = Array.make len 0. in
+                    let bx1s = Array.make len 0. and by1s = Array.make len 0. in
+                    let lons_a = Array.make len [||] and lats_a = Array.make len [||] in
+                    let parts_a = Array.make len [||] and cls_a = Array.make len 0 in
+                    let fill_a = Array.make len false and fb_a = Array.make len false in
+                    let tris_a = Array.make len [||] in
+                    let polys_a = if check_fills then Array.make len [||] else [||] in
+                    let has_any_fill = ref false in
                     for k = 0 to len - 1 do
-                      if Array.unsafe_get fill_a k then begin
-                        let i = lo + k in
-                        let cls = Array.unsafe_get cls_a k in
-                        let fallback = Slice.get_int_array c_fb i in
-                        let has_fb = Array.length fallback > 0 in
-                        Array.unsafe_set fb_a k has_fb;
-                        acc.fills.filled.(cls) <- acc.fills.filled.(cls) + 1;
-                        if has_fb then begin
-                          acc.fills.fallback.(cls) <- acc.fills.fallback.(cls) + 1;
-                          Array.unsafe_set tris_a k fallback;
-                          if check_fills then Array.unsafe_set polys_a k (Slice.get_int_array c_polys i)
-                        end
-                        else begin
-                          let polygons = Slice.get_int_array c_polys i in
-                          if check_fills then Array.unsafe_set polys_a k polygons;
-                          Array.unsafe_set tris_a k
-                            (Build.triangles_arrays (Array.unsafe_get lons_a k) (Array.unsafe_get lats_a k)
-                               (Array.unsafe_get parts_a k) polygons)
-                        end
+                      let i = lo + k in
+                      let cls = Slice.get c_cls i and closed = Slice.get c_closed i in
+                      Array.unsafe_set cls_a k cls;
+                      Array.unsafe_set lons_a k (Slice.get_int_array c_lons i);
+                      Array.unsafe_set lats_a k (Slice.get_int_array c_lats i);
+                      Array.unsafe_set parts_a k (Slice.get_int_array c_parts i);
+                      if closed && Style.has_fill cls then begin
+                        Array.unsafe_set fill_a k true;
+                        has_any_fill := true
                       end
                     done;
-                    let t1 = Unix.gettimeofday () in
-                    acc.ns <- acc.ns + int_of_float ((t1 -. t0) *. 1e9);
+                    if !has_any_fill then begin
+                      let t0 = Unix.gettimeofday () in
+                      for k = 0 to len - 1 do
+                        if Array.unsafe_get fill_a k then begin
+                          let i = lo + k in
+                          let cls = Array.unsafe_get cls_a k in
+                          let fallback = Slice.get_int_array c_fb i in
+                          let has_fb = Array.length fallback > 0 in
+                          Array.unsafe_set fb_a k has_fb;
+                          acc.fills.filled.(cls) <- acc.fills.filled.(cls) + 1;
+                          if has_fb then begin
+                            acc.fills.fallback.(cls) <- acc.fills.fallback.(cls) + 1;
+                            Array.unsafe_set tris_a k fallback;
+                            if check_fills then Array.unsafe_set polys_a k (Slice.get_int_array c_polys i)
+                          end
+                          else begin
+                            let polygons = Slice.get_int_array c_polys i in
+                            if check_fills then Array.unsafe_set polys_a k polygons;
+                            Array.unsafe_set tris_a k
+                              (Build.triangles_arrays (Array.unsafe_get lons_a k) (Array.unsafe_get lats_a k)
+                                 (Array.unsafe_get parts_a k) polygons)
+                          end
+                        end
+                      done;
+                      let t1 = Unix.gettimeofday () in
+                      acc.ns <- acc.ns + int_of_float ((t1 -. t0) *. 1e9);
+                      for k = 0 to len - 1 do
+                        if Array.unsafe_get fill_a k then begin
+                          let r =
+                            if check_fills then
+                              check_fill_arrays acc.fills ~on_grid:false ~fallback:(Array.unsafe_get fb_a k)
+                                ~cls:(Array.unsafe_get cls_a k) (Array.unsafe_get lons_a k) (Array.unsafe_get lats_a k)
+                                (Array.unsafe_get parts_a k) (Array.unsafe_get polys_a k) (Array.unsafe_get tris_a k)
+                            else
+                              drop_zero_area_arrays ~on_grid:false (Array.unsafe_get lons_a k) (Array.unsafe_get lats_a k)
+                                (Array.unsafe_get tris_a k)
+                          in
+                          Array.unsafe_set tris_a k r
+                        end
+                      done;
+                      acc.oracle_ns <- acc.oracle_ns + int_of_float ((Unix.gettimeofday () -. t1) *. 1e9)
+                    end;
                     for k = 0 to len - 1 do
-                      if Array.unsafe_get fill_a k then begin
-                        let r =
-                          if check_fills then
-                            check_fill_arrays acc.fills ~on_grid:format_v3 ~fallback:(Array.unsafe_get fb_a k)
-                              ~cls:(Array.unsafe_get cls_a k) (Array.unsafe_get lons_a k) (Array.unsafe_get lats_a k)
-                              (Array.unsafe_get parts_a k) (Array.unsafe_get polys_a k) (Array.unsafe_get tris_a k)
-                          else
-                            drop_zero_area_arrays ~on_grid:format_v3 (Array.unsafe_get lons_a k) (Array.unsafe_get lats_a k)
-                              (Array.unsafe_get tris_a k)
-                        in
-                        Array.unsafe_set tris_a k r
-                      end
+                      let i = lo + k in
+                      let cls = Array.unsafe_get cls_a k and closed = Slice.get c_closed i in
+                      let lons = Array.unsafe_get lons_a k and lats = Array.unsafe_get lats_a k in
+                      let parts = Array.unsafe_get parts_a k and triangles = Array.unsafe_get tris_a k in
+                      let xs, ys, (a0, b0, a1, b1) = project_and_box ~format_v3:false frame lons lats in
+                      let f =
+                        {
+                          cls;
+                          bucket = Slice.get c_bucket i;
+                          osm_type = osm_type (Slice.get c_type i);
+                          osm_id = Slice.get c_id i;
+                          piece = Slice.get c_piece i > 0;
+                          closed;
+                          xs;
+                          ys;
+                          parts;
+                          triangles;
+                          points = point_layout ~cls ~closed parts;
+                        }
+                      in
+                      Array.unsafe_set feats k f;
+                      Array.unsafe_set fbs k (feature_bytes f);
+                      Array.unsafe_set bx0s k a0;
+                      Array.unsafe_set by0s k b0;
+                      Array.unsafe_set bx1s k a1;
+                      Array.unsafe_set by1s k b1
                     done;
-                    acc.oracle_ns <- acc.oracle_ns + int_of_float ((Unix.gettimeofday () -. t1) *. 1e9)
-                  end;
-                  for k = 0 to len - 1 do
-                    let i = lo + k in
-                    let cls = Array.unsafe_get cls_a k and closed = Slice.get c_closed i in
-                    let lons = Array.unsafe_get lons_a k and lats = Array.unsafe_get lats_a k in
-                    let parts = Array.unsafe_get parts_a k and triangles = Array.unsafe_get tris_a k in
-                    let xs, ys, ixs, iys, (a0, b0, a1, b1) =
-                      if format_v3 then ([||], [||], lons, lats, int_box lons lats)
-                      else
-                        let xs, ys, box = project_and_box ~format_v3:false frame lons lats in
-                        (xs, ys, [||], [||], box)
-                    in
-                    let f =
-                      {
-                        cls;
-                        bucket = Slice.get c_bucket i;
-                        osm_type = osm_type (Slice.get c_type i);
-                        osm_id = Slice.get c_id i;
-                        piece = Slice.get c_piece i > 0;
-                        closed;
-                        xs;
-                        ys;
-                        ixs;
-                        iys;
-                        parts;
-                        triangles;
-                        points = point_layout ~cls ~closed parts;
-                      }
-                    in
-                    Array.unsafe_set feats k f;
-                    Array.unsafe_set fbs k (feature_bytes f);
-                    Array.unsafe_set bx0s k a0;
-                    Array.unsafe_set by0s k b0;
-                    Array.unsafe_set bx1s k a1;
-                    Array.unsafe_set by1s k b1
-                  done;
-                  (feats, fbs, bx0s, by0s, bx1s, by1s)
-                in
-                if n_workers = 1 || n <= slice_rows then consume_slice (prepare_slice 0 n)
-                else begin
-                  let window = n_workers * slice_rows in
-                  let off = ref 0 in
-                  while !off < n do
-                    let wlen = min window (n - !off) in
-                    let nw = min n_workers ((wlen + slice_rows - 1) / slice_rows) in
-                    let step = (wlen + nw - 1) / nw in
-                    let tasks =
-                      Array.init (nw - 1) (fun j ->
-                          let lo = !off + ((j + 1) * step) in
-                          let len = min step (!off + wlen - lo) in
-                          Engine_pool.Pool.async (fun () -> prepare_slice lo len))
-                    in
-                    let s0 = prepare_slice !off (min step wlen) in
-                    consume_slice s0;
-                    for j = 0 to nw - 2 do
-                      consume_slice (Engine_pool.Pool.await (Array.unsafe_get tasks j))
-                    done;
-                    off := !off + wlen
-                  done
-                end
-              end)
-            (Q.scan table);
-          emit ();
+                    (feats, fbs, bx0s, by0s, bx1s, by1s)
+                  in
+                  if n_workers = 1 || n <= slice_rows then consume_slice (prepare_slice 0 n)
+                  else begin
+                    let window = n_workers * slice_rows in
+                    let off = ref 0 in
+                    while !off < n do
+                      let wlen = min window (n - !off) in
+                      let nw = min n_workers ((wlen + slice_rows - 1) / slice_rows) in
+                      let step = (wlen + nw - 1) / nw in
+                      let tasks =
+                        Array.init (nw - 1) (fun j ->
+                            let lo = !off + ((j + 1) * step) in
+                            let len = min step (!off + wlen - lo) in
+                            Engine_pool.Pool.async (fun () -> prepare_slice lo len))
+                      in
+                      let s0 = prepare_slice !off (min step wlen) in
+                      consume_slice s0;
+                      for j = 0 to nw - 2 do
+                        consume_slice (Engine_pool.Pool.await (Array.unsafe_get tasks j))
+                      done;
+                      off := !off + wlen
+                    done
+                  end
+                end)
+              (Q.scan table);
+            emit ()
+          end;
           drain_to 0;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in

@@ -588,6 +588,144 @@ let triangles_arrays (lons : int array) (lats : int array) (rings : int array)
     else triangles_arrays_general lons lats rings polygons
   else triangles_arrays_general lons lats rings polygons
 
+let triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out =
+  let module A = Bigarray.Array1 in
+  let sc = Domain.DLS.get tri_dls in
+  let xs, ys =
+    if nv <= tri_scratch_max_retain then begin
+      if A.dim sc.xs < nv then begin
+        let cap = ref (max 256 (A.dim sc.xs)) in
+        while !cap < nv do
+          cap := 2 * !cap
+        done;
+        let cap = min !cap tri_scratch_max_retain in
+        sc.xs <- Engine_buffer.create Engine_buffer.int32 cap;
+        sc.ys <- Engine_buffer.create Engine_buffer.int32 cap
+      end;
+      (sc.xs, sc.ys)
+    end
+    else (Engine_buffer.create Engine_buffer.int32 nv, Engine_buffer.create Engine_buffer.int32 nv)
+  in
+  for i = 0 to nv - 1 do
+    let x = Array.unsafe_get lons (v_off + i) and y = Array.unsafe_get lats (v_off + i) in
+    if not (fits_i32 x && fits_i32 y) then invalid_arg "Coords.of_arrays: value out of int32 range";
+    A.unsafe_set xs i (Int32.of_int x);
+    A.unsafe_set ys i (Int32.of_int y)
+  done;
+  let np = poly_hi - poly_lo - 1 in
+  if
+    np = 1
+    && Slice.Int_list.elem polys poly_lo = 0
+    && Slice.Int_list.elem polys (poly_lo + 1) = 1
+  then begin
+    let nr = nr_len - 1 in
+    if nr = 1 && Array.unsafe_get rings r_off = 0 then begin
+      let len = Array.unsafe_get rings (r_off + 1) in
+      let sub_r = [| 0; len |] in
+      Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len ~rings:sub_r out
+    end
+    else if nr > 0 then begin
+      let v0 = Array.unsafe_get rings r_off and v1 = Array.unsafe_get rings (r_off + nr) in
+      let sub_r = Array.init (nr + 1) (fun k -> Array.unsafe_get rings (r_off + k) - v0) in
+      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+    end
+  end
+  else
+    for p = 0 to np - 1 do
+      let r0 = Slice.Int_list.elem polys (poly_lo + p)
+      and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
+      let v0 = Array.unsafe_get rings (r_off + r0) and v1 = Array.unsafe_get rings (r_off + r1) in
+      let sub_r = Array.init (r1 - r0 + 1) (fun k -> Array.unsafe_get rings (r_off + r0 + k) - v0) in
+      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+    done
+
+let triangles_sub_into ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_row out =
+  let poly_lo = Slice.Int_list.row_start polys poly_row
+  and poly_hi = Slice.Int_list.row_end polys poly_row in
+  let poly_len = poly_hi - poly_lo in
+  if
+    nv = 3 && poly_len = 2 && nr_len = 2
+    && Slice.Int_list.elem polys poly_lo = 0
+    && Slice.Int_list.elem polys (poly_lo + 1) = 1
+    && Array.unsafe_get rings r_off = 0
+    && Array.unsafe_get rings (r_off + 1) = 3
+  then
+    let x0 = Array.unsafe_get lons v_off
+    and x1 = Array.unsafe_get lons (v_off + 1)
+    and x2 = Array.unsafe_get lons (v_off + 2) in
+    let y0 = Array.unsafe_get lats v_off
+    and y1 = Array.unsafe_get lats (v_off + 1)
+    and y2 = Array.unsafe_get lats (v_off + 2) in
+    if fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 then begin
+      let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
+      if o > 0 then begin
+        let base = Geom.Ints.length out in
+        let d = Geom.Ints.unsafe_ensure out 3 in
+        Array.unsafe_set d base 1;
+        Array.unsafe_set d (base + 1) 2;
+        Array.unsafe_set d (base + 2) 0;
+        Geom.Ints.unsafe_set_len out (base + 3)
+      end
+      else if o < 0 then begin
+        let base = Geom.Ints.length out in
+        let d = Geom.Ints.unsafe_ensure out 3 in
+        Array.unsafe_set d base 1;
+        Array.unsafe_set d (base + 1) 0;
+        Array.unsafe_set d (base + 2) 2;
+        Geom.Ints.unsafe_set_len out (base + 3)
+      end
+    end
+    else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
+  else if
+    nv = 4 && poly_len = 2 && nr_len = 2
+    && Slice.Int_list.elem polys poly_lo = 0
+    && Slice.Int_list.elem polys (poly_lo + 1) = 1
+    && Array.unsafe_get rings r_off = 0
+    && Array.unsafe_get rings (r_off + 1) = 4
+  then
+    let x0 = Array.unsafe_get lons v_off
+    and x1 = Array.unsafe_get lons (v_off + 1)
+    and x2 = Array.unsafe_get lons (v_off + 2)
+    and x3 = Array.unsafe_get lons (v_off + 3) in
+    let y0 = Array.unsafe_get lats v_off
+    and y1 = Array.unsafe_get lats (v_off + 1)
+    and y2 = Array.unsafe_get lats (v_off + 2)
+    and y3 = Array.unsafe_get lats (v_off + 3) in
+    if
+      fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3 && fits_i32 y0 && fits_i32 y1
+      && fits_i32 y2 && fits_i32 y3
+    then
+      let module P = Spatial_geom.Predicates in
+      let o0 = P.orient x0 y0 x1 y1 x2 y2 in
+      let o1 = P.orient x1 y1 x2 y2 x3 y3 in
+      let o2 = P.orient x2 y2 x3 y3 x0 y0 in
+      let o3 = P.orient x3 y3 x0 y0 x1 y1 in
+      if o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0 then begin
+        let base = Geom.Ints.length out in
+        let d = Geom.Ints.unsafe_ensure out 6 in
+        Array.unsafe_set d base 2;
+        Array.unsafe_set d (base + 1) 3;
+        Array.unsafe_set d (base + 2) 0;
+        Array.unsafe_set d (base + 3) 0;
+        Array.unsafe_set d (base + 4) 1;
+        Array.unsafe_set d (base + 5) 2;
+        Geom.Ints.unsafe_set_len out (base + 6)
+      end
+      else if o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0 then begin
+        let base = Geom.Ints.length out in
+        let d = Geom.Ints.unsafe_ensure out 6 in
+        Array.unsafe_set d base 1;
+        Array.unsafe_set d (base + 1) 0;
+        Array.unsafe_set d (base + 2) 3;
+        Array.unsafe_set d (base + 3) 3;
+        Array.unsafe_set d (base + 4) 2;
+        Array.unsafe_set d (base + 5) 1;
+        Geom.Ints.unsafe_set_len out (base + 6)
+      end
+      else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
+    else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
+  else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
+
 let triangulate =
   E.func "triangulate" Type.(list int)
     [

@@ -77,6 +77,10 @@ val add_feature : writer -> int array -> failure option
     when it cannot be ([Some reason]). Each coded feature is decoded again and compared
     (a mismatch gives [Some Round_trip] and explicit indices). *)
 
+val add_feature_sub : writer -> int array -> int -> int -> failure option
+(** [add_feature_sub w tris off len]: {!add_feature} on the slice
+    [tris.(off .. off + len - 1)], avoiding copies on the fast paths. *)
+
 val topology : writer -> string
 val bits : writer -> string
 (** The streams (the last byte of the bits padded with zeros). *)

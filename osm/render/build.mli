@@ -66,6 +66,21 @@ val triangles : int list -> int list -> int list -> int list -> int list
 val triangles_arrays : int array -> int array -> int array -> int array -> int array
 (** Array-native version of {!triangles}, avoiding intermediate list allocations. *)
 
+val triangles_sub_into :
+  lons:int array ->
+  lats:int array ->
+  v_off:int ->
+  nv:int ->
+  rings:int array ->
+  r_off:int ->
+  nr_len:int ->
+  polys:Slice.Int_list.view ->
+  poly_row:int ->
+  Spatial_geom.Geom.Ints.t ->
+  unit
+(** Appends the triangulated vertex indices (local to [0 .. nv - 1]) of a feature stored
+    in flat slice arrays directly into [out], avoiding per-feature array allocations. *)
+
 (** {1 Projection} *)
 
 val frame_of_extent : min_lon:int -> min_lat:int -> max_lon:int -> max_lat:int -> Map_pack.frame

@@ -1114,13 +1114,13 @@ let tri_123 = (1 lsl 40) lor (2 lsl 20) lor 3
    0 -> 1 -> ... -> m - 1 -> 0 (or its reverse), exact rotation start 0 (or m - 1),
    and mathematically guaranteed exact round-trip — bypassing half-edge/twin/loop/fan/
    union-find construction and round-trip decode/sort completely. *)
-let try_fast_walk w (tris : int array) nt =
+let try_fast_walk_sub w (tris : int array) off nt =
   let m = nt + 2 in
   if m > 1 lsl 30 then false
   else
-    let a0 = Array.unsafe_get tris 0
-    and b0 = Array.unsafe_get tris 1
-    and c0 = Array.unsafe_get tris 2 in
+    let a0 = Array.unsafe_get tris off
+    and b0 = Array.unsafe_get tris (off + 1)
+    and c0 = Array.unsafe_get tris (off + 2) in
     let p0, q0, r0 =
       if a0 <= b0 && a0 <= c0 then (a0, b0, c0)
       else if b0 <= c0 then (b0, c0, a0)
@@ -1146,7 +1146,7 @@ let try_fast_walk w (tris : int array) nt =
         let a_key = sc.a_key and a_val = sc.a_val in
         let t = ref 0 in
         while !ok && !t < nt do
-          let h0 = 3 * !t in
+          let h0 = off + (3 * !t) in
           let a = Array.unsafe_get tris h0
           and b = Array.unsafe_get tris (h0 + 1)
           and c = Array.unsafe_get tris (h0 + 2) in
@@ -1206,7 +1206,7 @@ let try_fast_walk w (tris : int array) nt =
         let mask = ht_reset sc (2 * nt) in
         let t = ref 0 in
         while !ok && !t < nt do
-          let h0 = 3 * !t in
+          let h0 = off + (3 * !t) in
           let a = Array.unsafe_get tris h0
           and b = Array.unsafe_get tris (h0 + 1)
           and c = Array.unsafe_get tris (h0 + 2) in
@@ -1281,14 +1281,15 @@ let add_feature_general w tris =
         Some Round_trip
       end
 
-let add_feature w tris =
-  let n = Array.length tris in
+let add_feature_sub w tris off n =
   if n = 0 then begin
     put_varint w.topology_buf 0;
     None
   end
   else if n = 3 then begin
-    let a = Array.unsafe_get tris 0 and b = Array.unsafe_get tris 1 and c = Array.unsafe_get tris 2 in
+    let a = Array.unsafe_get tris off
+    and b = Array.unsafe_get tris (off + 1)
+    and c = Array.unsafe_get tris (off + 2) in
     if (a lor b lor c) >= 0 && a < 3 && b < 3 && c < 3 then
       let p = pack_tri a b c in
       if p = tri_012 then begin
@@ -1304,12 +1305,16 @@ let add_feature w tris =
         put_mask w.bits_buf 0;
         None
       end
-      else add_feature_general w tris
-    else add_feature_general w tris
+      else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+    else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
   end
   else if n = 6 then begin
-    let a0 = Array.unsafe_get tris 0 and b0 = Array.unsafe_get tris 1 and c0 = Array.unsafe_get tris 2
-    and a1 = Array.unsafe_get tris 3 and b1 = Array.unsafe_get tris 4 and c1 = Array.unsafe_get tris 5 in
+    let a0 = Array.unsafe_get tris off
+    and b0 = Array.unsafe_get tris (off + 1)
+    and c0 = Array.unsafe_get tris (off + 2)
+    and a1 = Array.unsafe_get tris (off + 3)
+    and b1 = Array.unsafe_get tris (off + 4)
+    and c1 = Array.unsafe_get tris (off + 5) in
     if (a0 lor b0 lor c0 lor a1 lor b1 lor c1) land lnot 3 = 0 then
       let t0 = pack_tri a0 b0 c0 and t1 = pack_tri a1 b1 c1 in
       let p0 = min t0 t1 and p1 = max t0 t1 in
@@ -1346,8 +1351,10 @@ let add_feature w tris =
           put_mask w.bits_buf 0;
           None
         end
-        else add_feature_general w tris
-    else add_feature_general w tris
+        else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+    else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
   end
-  else if n >= 9 && n mod 3 = 0 && try_fast_walk w tris (n / 3) then None
-  else add_feature_general w tris
+  else if n >= 9 && n mod 3 = 0 && try_fast_walk_sub w tris off (n / 3) then None
+  else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+
+let add_feature w tris = add_feature_sub w tris 0 (Array.length tris)
