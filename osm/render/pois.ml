@@ -16,18 +16,60 @@ type stats = {
   unnamed_parkings : int array;
 }
 
-(* Counts of the row functions (on any domain) and of the aggregate. *)
-let unnamed_count = Array.init 4 (fun _ -> Atomic.make 0)
-let place_count = Atomic.make 0
-let labelled_count = Atomic.make 0
+(* Per-domain local counters for the row functions (merged once per materialize call
+   to avoid global Atomic cache-line bouncing across domains). *)
 let parking_sizes = [| 0.; 500.; 1000.; 2500.; 5000. |]
-let parking_count = Array.init (Array.length parking_sizes) (fun _ -> Atomic.make 0)
+
+type local_counts = {
+  mutable gen : int;
+  unnamed : int array;
+  mutable places : int;
+  mutable labelled : int;
+}
+
+let current_gen = Atomic.make 0
+let all_locals_lock = Mutex.create ()
+let all_locals : local_counts list ref = ref []
+
+let local_counts_dls =
+  Domain.DLS.new_key (fun () ->
+      let lc = { gen = -1; unnamed = Array.make 4 0; places = 0; labelled = 0 } in
+      Mutex.protect all_locals_lock (fun () -> all_locals := lc :: !all_locals);
+      lc)
+
+let get_local_counts () =
+  let lc = Domain.DLS.get local_counts_dls in
+  let g = Atomic.get current_gen in
+  if lc.gen <> g then begin
+    lc.gen <- g;
+    Array.fill lc.unnamed 0 4 0;
+    lc.places <- 0;
+    lc.labelled <- 0
+  end;
+  lc
+
+let collect_local_counts g =
+  let unnamed = Array.make 4 0 and places = ref 0 and labelled = ref 0 in
+  Mutex.protect all_locals_lock (fun () ->
+      List.iter
+        (fun lc ->
+          if lc.gen = g then begin
+            for i = 0 to 3 do
+              unnamed.(i) <- unnamed.(i) + lc.unnamed.(i)
+            done;
+            places := !places + lc.places;
+            labelled := !labelled + lc.labelled
+          end)
+        !all_locals);
+  (unnamed, !places, !labelled)
 
 (* Not a point of interest for want of a name: counted by the group it would have. *)
-let count_unnamed ~named tags =
+let count_unnamed lc ~named tags =
   if not named then
     let c = Poi_style.classify ~named:true tags in
-    if c >= 0 then Atomic.incr unnamed_count.(Poi_style.categories.(c).group)
+    if c >= 0 then
+      let grp = Poi_style.categories.(c).group in
+      lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
 
 let path = "render/pois"
 
@@ -98,19 +140,23 @@ let nodes (t : Build.tables) =
          let keys_c = Batch.column b Pt.tag_keys and vals_c = Batch.column b Pt.tag_values in
          let kc = Slice.String_list_codes.of_slice keys_c and vc = Slice.String_list_codes.of_slice vals_c in
          let maybe = Poi_style.compile ~keys:kc ~values:vc in
+         let lc = get_local_counts () in
          fun row out ->
            if maybe row then begin
              let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
              let text = name_of tags in
              let named = Option.is_some text in
              let cat = Poi_style.classify ~named tags in
-             if cat < 0 then count_unnamed ~named tags;
+             if cat < 0 then count_unnamed lc ~named tags;
              (* A place node is labelled as a place already. *)
              let place = cat >= 0 && named && Option.is_some (Label_style.place_class tags) in
-             if place then Atomic.incr place_count;
+             if place then lc.places <- lc.places + 1;
              (* An unnamed parking: an area large enough only (its size unknown here). *)
              let small = cat = parking && not named in
-             if small then Atomic.incr unnamed_count.(Poi_style.categories.(cat).group);
+             if small then begin
+               let grp = Poi_style.categories.(cat).group in
+               lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+             end;
              if cat >= 0 && not place && not small then
                let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
                set_row out ~cat ~named ~text:(Option.value text ~default:"") ~osm_type:0 ~osm_id:(Slice.get osm_id_c row) ~lon
@@ -129,13 +175,14 @@ let areas (t : Build.tables) =
          let kc = Slice.String_list_codes.of_slice keys_c and vc = Slice.String_list_codes.of_slice vals_c in
          let maybe = Poi_style.compile ~keys:kc ~values:vc in
          let style_class = Style.compile_classifier Area ~keys:kc ~values:vc in
+         let lc = get_local_counts () in
          fun row out ->
            if maybe row then begin
              let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
              let text = name_of tags in
              let named = Option.is_some text in
              let cat = Poi_style.classify ~named tags in
-             if cat < 0 then count_unnamed ~named tags;
+             if cat < 0 then count_unnamed lc ~named tags;
              (* A named area of water, a park or a wood has its area label. *)
              let labelled () =
                named
@@ -144,13 +191,14 @@ let areas (t : Build.tables) =
                sc >= 0 && Option.is_some (Label_style.area_class sc)
              in
              let labelled = cat >= 0 && labelled () in
-             if labelled then Atomic.incr labelled_count;
+             if labelled then lc.labelled <- lc.labelled + 1;
              if cat >= 0 && not labelled then
                let lons = Slice.get_int_array lons_c row and lats = Slice.get_int_array lats_c row in
                match Labels.area_anchor lons lats (Slice.get_int_array rings_c row) (Slice.get_int_array polygons_c row) with
                | None -> ()
                | Some (_, y, area) when (not named) && cat = parking && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
-                   Atomic.incr unnamed_count.(Poi_style.categories.(cat).group)
+                   let grp = Poi_style.categories.(cat).group in
+                   lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
                | Some (x, y, area) ->
                    let box = Labels.bounds lons lats in
                    let osm_type = match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1 in
@@ -274,7 +322,7 @@ let dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box =
 (* ---- The table ---- *)
 
 (* The counts of the aggregate (one group: it runs once). *)
-let counts = Atomic.make (0, 0, 0, 0)
+let counts = Atomic.make (0, 0, 0, 0, [||])
 
 let materialize db (t : Build.tables) =
   let udf =
@@ -291,16 +339,17 @@ let materialize db (t : Build.tables) =
         let box = Array.init n (fun i -> (x0.(i), y0.(i), x1.(i), y1.(i))) in
         let kept, anchors, dropped, merged = dedup ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat ~box in
         let nodes = Array.fold_left (fun a ty -> if ty = 0 then a + 1 else a) 0 osm_type in
-        Atomic.set counts (nodes, n - nodes, dropped, merged);
+        let pk = Array.make (Array.length parking_sizes) 0 in
         (* Unnamed parkings by their area (square metres on the ground). *)
         Array.iter
           (fun i ->
             if (not named.(i)) && cat.(i) = Poi_style.index "parking" && osm_type.(i) <> 0 then begin
               let c = Float.cos (float lat.(i) *. 1e-7 *. Float.pi /. 180.) in
               let a = area.(i) *. c *. c in
-              Array.iteri (fun k m -> if a >=. m then Atomic.incr parking_count.(k)) parking_sizes
+              Array.iteri (fun k m -> if a >=. m then pk.(k) <- pk.(k) + 1) parking_sizes
             end)
           kept;
+        Atomic.set counts (nodes, n - nodes, dropped, merged, pk);
         let group i = Poi_style.categories.(cat.(i)).group in
         Record.set_int_array o Kept.cls (Array.map (fun i -> Label_style.count + cat.(i)) kept);
         Record.set_int_array o Kept.priority
@@ -334,11 +383,12 @@ let materialize db (t : Build.tables) =
     |> Q.bind Labels.Label.def
     |> Q.order_by [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ]
   in
-  Atomic.set counts (0, 0, 0, 0);
-  List.iter (fun a -> Atomic.set a 0) ([ place_count; labelled_count ] @ Array.to_list unnamed_count @ Array.to_list parking_count);
+  let gen = Atomic.fetch_and_add current_gen 1 + 1 in
+  Atomic.set counts (0, 0, 0, 0, Array.make (Array.length parking_sizes) 0);
   Db.materialize db path q;
   let table = Db.table db path ~def:Labels.Label.def in
-  let nn, na, dropped_nodes, merged_stops = Atomic.get counts in
+  let nn, na, dropped_nodes, merged_stops, unnamed_parkings = Atomic.get counts in
+  let unnamed, places, labelled_areas = collect_local_counts gen in
   let per = Array.make Poi_style.count (0, 0, 0) in
   let module L = Labels.Label in
   Q.scan table
@@ -355,12 +405,12 @@ let materialize db (t : Build.tables) =
     {
       nodes = nn;
       areas = na;
-      unnamed = Array.map Atomic.get unnamed_count;
-      places = Atomic.get place_count;
-      labelled_areas = Atomic.get labelled_count;
+      unnamed;
+      places;
+      labelled_areas;
       dropped_nodes;
       merged_stops;
       rows = Table.length table;
       per_category = per;
-      unnamed_parkings = Array.map Atomic.get parking_count;
+      unnamed_parkings;
     } )

@@ -255,12 +255,14 @@ let in_runs (runs : (int * int) array) i =
   go 0 (Array.length runs)
 
 let runs_by_row runs =
-  let t = Int_tbl.create 64 in
+  let tmp = Int_tbl.create 64 in
   List.iter
-    (fun (j, a, b) -> Int_tbl.replace t j ((a, b) :: Option.value ~default:[] (Int_tbl.find_opt t j)))
+    (fun (j, a, b) -> Int_tbl.replace tmp j ((a, b) :: Option.value ~default:[] (Int_tbl.find_opt tmp j)))
     runs;
+  let t = Int_tbl.create (Int_tbl.length tmp) in
+  Int_tbl.iter (fun j l -> Int_tbl.add t j (Array.of_list (List.rev l))) tmp;
   fun i j ->
-    match Int_tbl.find_opt t j with Some l -> in_runs (Array.of_list (List.rev l)) i | None -> false
+    match Int_tbl.find_opt t j with Some arr -> in_runs arr i | None -> false
 
 let assembly t ~cells =
   let g = grid_of t in
