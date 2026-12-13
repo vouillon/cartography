@@ -312,9 +312,32 @@ let read_columns t i positions =
 
 let iter t f =
   let n = chunk_count t in
-  for i = 0 to n - 1 do
-    f (read t i)
-  done
+  match t.source with
+  | Some _ ->
+      for i = 0 to n - 1 do
+        f (read t i)
+      done
+  | None ->
+      let n_disk = disk_chunks t in
+      let window =
+        if Engine_pool.Pool.parallel () && n_disk > 1 then
+          match Settings.memory () with
+          | Some m when m < 16 * disk_chunk_bytes -> 1
+          | Some m -> min (Engine_pool.Pool.domains ()) (max 2 (min 8 (m / (8 * disk_chunk_bytes))))
+          | None -> Engine_pool.Pool.domains ()
+        else 1
+      in
+      if window > 1 then begin
+        let d = Option.get t.disk in
+        Engine_pool.Pool.map_ordered ~n:n_disk ~window (fun i -> read_disk t d i) (fun _ cols -> f cols);
+        for i = 0 to Array.length t.mem_arr - 1 do
+          f (Array.unsafe_get t.mem_arr i)
+        done
+      end
+      else
+        for i = 0 to n - 1 do
+          f (read t i)
+        done
 
 (* All the rows as one chunk. *)
 let to_columns t =
