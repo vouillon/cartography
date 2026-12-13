@@ -39,6 +39,8 @@ let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
         end;
         incr row
       done);
+  if !points > 0xFFFF_FFFF then
+    invalid_arg "Routing_pack.shapes: exceeds 2^32 - 1 shape points for OSMROUTE v3";
   first.{ne} <- Int32.of_int !points;
   let xy = Array1.create float32 c_layout (2 * !points) in
   let k = ref 0 in
@@ -69,13 +71,13 @@ let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
   (first, xy, !points)
 
 (* The segments (point [k] to [k + 1] within an edge), in Hilbert order of their
-   midpoints computed on the float32 values: the same order as {!hilbert_order} on the
-   segments in increasing order, but sorting one int per segment (key, then segment) in
-   place of the four arrays (keys, coordinates, indices) of the general function. *)
+   midpoints computed on the float32 values: stably radix-sorted off-heap on the 32-bit
+   order-16 Hilbert key with unsigned 32-bit segment indices, supporting up to 2^32 - 1
+   shape points without OCaml heap pressure or 2^30 bit-packing limits. *)
 let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
     (xy : (float, float32_elt, c_layout) Array1.t) =
   let ne = Array1.dim first - 1 in
-  let get (a : (int32, int32_elt, c_layout) Array1.t) i = Int32.to_int a.{i} in
+  let get (a : (int32, int32_elt, c_layout) Array1.t) i = Int32.to_int a.{i} land 0xFFFF_FFFF in
   let iter f =
     for e = 0 to ne - 1 do
       for k = get first e to get first (e + 1) - 2 do
@@ -93,43 +95,37 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
       y1 := Float.max !y1 (mid 1 k));
   let side = 65535. in
   let q v lo hi = if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0 in
-  let points = get first ne in
-  let bits = ref 1 in
-  while 1 lsl !bits <= points do
-    incr bits
-  done;
-  (* An order-16 key has 32 bits. *)
-  if !bits + 32 > Sys.int_size - 1 then failwith "routing pack: too many shape points";
-  let keyed = Array.make !n 0 in
+  let n = !n in
+  let keys = Engine_buffer.create Engine_buffer.int64 n in
+  let segs = Engine_buffer.create Engine_buffer.int32 n in
   let i = ref 0 in
   iter (fun k ->
       let key = Spatial.Hilbert.key ~order:16 (q (mid 0 k) !x0 !x1) (q (mid 1 k) !y0 !y1) in
-      keyed.(!i) <- (key lsl !bits) lor k;
+      Array1.unsafe_set keys !i (Int64.of_int key);
+      Array1.unsafe_set segs !i (Int32.of_int k);
       incr i);
-  Array.stable_sort compare keyed;
-  let mask = (1 lsl !bits) - 1 in
-  let segs = Array1.create int32 c_layout !n in
-  Array.iteri (fun i x -> segs.{i} <- Int32.of_int (x land mask)) keyed;
+  if n > 1 then begin
+    let tmp_keys = Engine_buffer.create Engine_buffer.int64 n in
+    let tmp_idx = Engine_buffer.create Engine_buffer.int32 n in
+    Engine_kernels.Active.radix_sort keys segs tmp_keys tmp_idx ~len:n ~bits:32
+  end;
   segs
 
 let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
+  let arc_edge_file = tmp ^ ".arc_edge" in
   let cch_file g = Printf.sprintf "%s.%d.cch" tmp g in
   let profiles = Array.of_list (List.map (fun (p : Profile.t) -> p.name) Profile.all) in
   let groups = Route_pack.parse_groups groups profiles in
   let ng = Array.fold_left max (-1) (Array.sub groups 0 (Array.length profiles)) + 1 in
-  let temporary = graph_file :: List.init ng cch_file in
+  let temporary = graph_file :: arc_edge_file :: List.init ng cch_file in
   Fun.protect
     ~finally:(fun () -> List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) temporary)
     (fun () ->
-      (* The graph, written out; only the arcs' edges and the edges' rows are kept (the
-         rest of the graph is a few gigabytes for a country, and the topologies are
-         built next, by another process, in the same memory). *)
-      let gstats, arc_edge, edge_rows =
-        let g = Graph_file.build ~vertices ~edges in
-        assert (Array.for_all2 String.equal (Array.of_list (List.map fst g.metrics)) profiles);
-        Out_channel.with_open_bin graph_file (fun oc -> Graph_file.output oc g);
-        (Graph_file.stats g, g.arc_edge, g.edge_rows)
+      (* Stream the graph and arc_edge to disk (out-of-core in vertex stripes when above
+         budget) so CCH builders and shape extraction never compete with CSR RAM. *)
+      let gstats, edge_rows, n_arcs =
+        Graph_file.write_with_edge_map ~arc_edge_file ~vertices ~edges graph_file
       in
       Gc.full_major ();
       for gi = 0 to ng - 1 do
@@ -153,7 +149,7 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         ]
         @ List.init ng (fun g -> file (Printf.sprintf "cch:%d" g) (cch_file g))
         @ [
-            section "arc_edge" 4 (Array1.dim arc_edge) (Flat_out.int32s arc_edge);
+            section "arc_edge" 4 n_arcs (Flat_out.file arc_edge_file);
             section "shape_first" 4 (Array1.dim shape_first) (Flat_out.int32s shape_first);
             section "shape_xy" 6 (Array1.dim shape_xy) (Flat_out.float32s shape_xy);
             section "snap_seg" 4 (Array1.dim snap_seg) (Flat_out.int32s snap_seg);

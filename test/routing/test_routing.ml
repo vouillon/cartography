@@ -186,6 +186,37 @@ let check_export ~name (reference : Ref.graph) ~vertices ~edges =
     ~finally:(fun () -> Sys.remove file)
     (fun () ->
       ignore (Graph_file.write file ~vertices ~edges : Graph_file.stats);
+      (* Verify striped out-of-core CSR writer matches in-memory byte-for-byte. *)
+      let striped_file = Filename.temp_file "test_routing_striped" ".graph" in
+      let ae_mem_file = Filename.temp_file "test_routing_ae_mem" ".bin" in
+      let ae_str_file = Filename.temp_file "test_routing_ae_str" ".bin" in
+      Fun.protect
+        ~finally:(fun () ->
+          List.iter (fun f -> try Sys.remove f with Sys_error _ -> ())
+            [ striped_file; ae_mem_file; ae_str_file ])
+        (fun () ->
+          let mem_bytes = In_channel.with_open_bin file In_channel.input_all in
+          let st_str = Graph_file.write_striped ~stripe_bytes:256 striped_file ~vertices ~edges in
+          let str_bytes = In_channel.with_open_bin striped_file In_channel.input_all in
+          if not (String.equal mem_bytes str_bytes) then
+            failwith (name ^ ": striped OSMGRAPH differs from in-memory");
+          let st_m, er_m, n_m =
+            Graph_file.write_with_edge_map ~arc_edge_file:ae_mem_file ~vertices ~edges file
+          in
+          let st_s, er_s, n_s =
+            Graph_file.write_with_edge_map ~stripe_bytes:256 ~arc_edge_file:ae_str_file ~vertices
+              ~edges striped_file
+          in
+          let aem = In_channel.with_open_bin ae_mem_file In_channel.input_all in
+          let aes = In_channel.with_open_bin ae_str_file In_channel.input_all in
+          if st_str <> st_m || st_s <> st_m || n_s <> n_m || not (String.equal aem aes) then
+            failwith (name ^ ": striped write_with_edge_map differs from in-memory");
+          if Bigarray.Array1.dim er_m <> Bigarray.Array1.dim er_s then
+            failwith (name ^ ": striped edge_rows length mismatch");
+          for i = 0 to Bigarray.Array1.dim er_m - 1 do
+            if not (Int32.equal er_m.{i} er_s.{i}) then
+              failwith (name ^ ": striped edge_rows differs")
+          done);
       let sections = read_graph file in
       let get n = List.assoc n sections in
       let expected = of_reference reference in
@@ -677,13 +708,73 @@ let chunk_range_tests () =
   expect 3 4294967000. 117303000;
   expect 4 4412270000. 972
 
+(* Multi-stripe CSR test: exercises both direct-scan (<= 4 stripes) and bucketed (> 4
+   stripes) paths on 1 and 4 domains and verifies byte-for-byte identity with in-memory. *)
+let striped_bucketed_csr_test () =
+  Fun.protect
+    ~finally:(fun () -> Engine.Config.set_domains 1)
+    (fun () ->
+      let n_nodes = 400 in
+      let nodes =
+        List.init n_nodes (fun i ->
+            { Ref.id = i + 1; lon = 74_200_000 + (i * 100); lat = 437_300_000 + ((i mod 20) * 100); tags = [] })
+      in
+      let ways =
+        List.init 250 (fun w ->
+            let a = (w mod (n_nodes - 2)) + 1 in
+            let b = ((w * 7 + 3) mod (n_nodes - 2)) + 1 in
+            let c = ((w * 13 + 5) mod (n_nodes - 2)) + 1 in
+            let a = if a = b then a + 1 else a in
+            let c = if c = b then (c mod (n_nodes - 1)) + 1 else c in
+            let tags =
+              if w mod 3 = 0 then [ ("highway", "residential"); ("oneway", "yes") ]
+              else [ ("highway", "primary") ]
+            in
+            way ~tags (w + 1) [ a; b; c ])
+      in
+      let r = extract_tables ~nodes ~ways in
+      let f_mem = Filename.temp_file "csr_mem" ".graph" in
+      let f_str = Filename.temp_file "csr_str" ".graph" in
+      let ae_mem = Filename.temp_file "csr_ae_mem" ".bin" in
+      let ae_str = Filename.temp_file "csr_ae_str" ".bin" in
+      Fun.protect
+        ~finally:(fun () ->
+          List.iter (fun f -> try Sys.remove f with Sys_error _ -> ())
+            [ f_mem; f_str; ae_mem; ae_str ])
+        (fun () ->
+          Engine.Config.set_domains 1;
+          let st_ref, er_ref, n_ref =
+            Graph_file.write_with_edge_map ~arc_edge_file:ae_mem ~vertices:r.vertices ~edges:r.edges
+              f_mem
+          in
+          let b_ref = In_channel.with_open_bin f_mem In_channel.input_all in
+          let ae_ref = In_channel.with_open_bin ae_mem In_channel.input_all in
+          List.iter
+            (fun (d, sb) ->
+              Engine.Config.set_domains d;
+              let st, er, n =
+                Graph_file.write_with_edge_map ~stripe_bytes:sb ~arc_edge_file:ae_str
+                  ~vertices:r.vertices ~edges:r.edges f_str
+              in
+              let b = In_channel.with_open_bin f_str In_channel.input_all in
+              let ae = In_channel.with_open_bin ae_str In_channel.input_all in
+              if st <> st_ref || n <> n_ref || not (String.equal b b_ref) || not (String.equal ae ae_ref) then
+                failwith (Printf.sprintf "striped CSR mismatch (domains=%d stripe_bytes=%d)" d sb);
+              for i = 0 to Bigarray.Array1.dim er_ref - 1 do
+                if not (Int32.equal er_ref.{i} er.{i}) then
+                  failwith (Printf.sprintf "striped edge_rows mismatch (domains=%d stripe_bytes=%d)" d sb)
+              done)
+            [ (1, 16_384); (4, 16_384); (1, 1024); (4, 1024) ]))
+
 let () =
   let files = List.tl (Array.to_list Sys.argv) in
   let code =
     QCheck_base_runner.run_tests ~verbose:false
       (maxspeed_test :: profile_test :: unit "hand-checked details" detail_tests
        :: unit "profile groups and older packs" group_tests
-       :: unit "chunk ranges past 2 GiB" chunk_range_tests :: random_test :: List.map case_test cases)
+       :: unit "chunk ranges past 2 GiB" chunk_range_tests
+       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
+       :: random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;
   List.iter check_file files

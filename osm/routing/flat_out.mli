@@ -15,6 +15,18 @@ type section = {
   write : Out_channel.t -> unit;  (** Writes exactly [count] elements. *)
 }
 
+type planned = {
+  header : bytes;  (** The 32-byte header + 48-byte-per-section table. *)
+  offsets : int array;  (** Byte offset of each section payload, 64-byte aligned. *)
+  lengths : int array;  (** Byte length of each section payload. *)
+  file_len : int;  (** Total file length in bytes. *)
+}
+
+val plan : magic:string -> version:int -> (string * int * int) list -> planned
+(** [plan ~magic ~version specs] validates [(name, dtype, count)] specs and computes the
+    exact header bytes and section byte offsets of {!write}, for random-access / striped
+    writers that populate sections out of order. *)
+
 val write : Out_channel.t -> magic:string -> version:int -> section list -> int
 (** Writes the file at the current position of the channel (which must be 0 for the
     offsets to be right); returns its length.

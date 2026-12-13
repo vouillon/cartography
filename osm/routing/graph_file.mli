@@ -14,13 +14,32 @@ open Engine
 type stats = { nodes : int; arcs : int; length_dm : int; open_arcs : (string * int) list }
 (** [length_dm]: total over the undirected edges. [open_arcs]: per profile. *)
 
-val write : string -> vertices:Table.t -> edges:Table.t -> stats
-(** [write file ~vertices ~edges] (tables of {!Route_tables}): {!build}, then {!output}. *)
-
-(** {1 In memory} *)
-
 type int32s = (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t
 type int64s = (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+val write : string -> vertices:Table.t -> edges:Table.t -> stats
+(** [write file ~vertices ~edges] (tables of {!Route_tables}): streams the OSMGRAPH file
+    to [file]. Uses the fast in-memory parallel CSR builder when it fits within the memory
+    budget, and automatically switches to a vertex-striped out-of-core CSR writer
+    (bit-for-bit identical) when the CSR arrays exceed the budget. *)
+
+val write_striped : ?stripe_bytes:int -> string -> vertices:Table.t -> edges:Table.t -> stats
+(** Like {!write}, with an optional [stripe_bytes] cap forcing striped out-of-core CSR
+    construction (primarily for testing and memory-bounded exports). *)
+
+val write_with_edge_map :
+  ?stripe_bytes:int ->
+  arc_edge_file:string ->
+  vertices:Table.t ->
+  edges:Table.t ->
+  string ->
+  stats * int32s * int
+(** [write_with_edge_map ~arc_edge_file ~vertices ~edges graph_file] streams the OSMGRAPH
+    file to [graph_file] and raw little-endian [u32] [arc_edge] values to [arc_edge_file],
+    returning [(stats, edge_rows, arc_count)]. Bounds peak memory via vertex-striped
+    out-of-core CSR construction when above the memory budget. *)
+
+(** {1 In memory} *)
 
 type t = {
   lon : int32s;
