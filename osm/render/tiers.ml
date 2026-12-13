@@ -483,6 +483,39 @@ let[@inline always] fast_y_approx_err lat =
   end
   else (Mercator.y_of_lat (float lat *. 1e-7), 0.)
 
+external rust_tier_snap_single_i32 :
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int[@untagged]) ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (float[@unboxed]) ->
+  (float[@unboxed]) ->
+  (float[@unboxed]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  (int[@untagged])
+  = "caml_osmg_tier_snap_single_i32_byte" "caml_osmg_tier_snap_single_i32"
+[@@noalloc]
+
+external rust_project_y_tagged : int array -> int array -> unit = "caml_osmg_project_y_tagged" [@@noalloc]
+
+external rust_project_grid_tagged :
+  int array ->
+  int array ->
+  int array ->
+  int array ->
+  (float[@unboxed]) ->
+  (float[@unboxed]) ->
+  (float[@unboxed]) ->
+  unit
+  = "caml_osmg_project_grid_tagged_byte" "caml_osmg_project_grid_tagged"
+[@@noalloc]
+
 let proj_y lat = fast_y_rounded ~origin:0. ~scale:unit_m lat
 let unproj_y y = round_to_int (Mercator.lat_of_y (float y *. unit_m) *. 1e7)
 
@@ -928,9 +961,7 @@ let simplify_polygon ?on_grid (t : topo_stats) ~cls ~tolerance xs py parts r0 r1
 let simplify_fixes ?on_grid ?topo ~tolerance ~snap ((closed, xs, ys, parts, polygons) : shape) : (shape * (int * (unit -> Topology.ring array option)) list) option =
   let n_all = Array.length ys in
   let py = Array.make n_all 0 in
-  for i = 0 to n_all - 1 do
-    Array.unsafe_set py i (proj_y (Array.unsafe_get ys i))
-  done;
+  rust_project_y_tagged ys py;
   let part a e ~ring =
     let m = e - a in
     let rx, ry = if a = 0 && m = n_all then (xs, py) else (Array.sub xs a m, Array.sub py a m) in
@@ -1755,11 +1786,7 @@ let snap_full g (st : snap_stats) ~cls ((closed, xs, ys, parts, polygons) as sha
   let n_pts = Array.length xs in
   let gx = Array.make n_pts 0 and gy = Array.make n_pts 0 in
   let frame = g.frame and quantum = g.quantum in
-  let origin_y = frame.origin_y in
-  for i = 0 to n_pts - 1 do
-    Array.unsafe_set gx i (Float.to_int (Float.round (Map_pack.x_of_lon frame (Array.unsafe_get xs i) /. quantum)));
-    Array.unsafe_set gy i (fast_y_rounded ~origin:origin_y ~scale:quantum (Array.unsafe_get ys i))
-  done;
+  rust_project_grid_tagged xs ys gx gy frame.origin_x frame.origin_y quantum;
   if (not closed) && Array.length parts = 2 && Array.unsafe_get parts 0 = 0 && Array.unsafe_get parts 1 = n_pts then begin
     (* Fast path: single-part open line. *)
     st.line_parts.(cls) <- st.line_parts.(cls) + 1;
@@ -2034,7 +2061,13 @@ let transform_full ?grid ?topo tier ~cls ((closed, _, _, _, _) as shape : shape)
   let simplified, fixes =
     if tier.tolerance_px >. 0. then
       let on_grid =
-        Option.map (fun (g, _) lon lat -> (Array.map (grid_x g) lon, Array.map (grid_y g) lat)) grid
+        Option.map
+          (fun (g, _) lon lat ->
+            let n = Array.length lon in
+            let gx = Array.make n 0 and gy = Array.make n 0 in
+            rust_project_grid_tagged lon lat gx gy g.frame.origin_x g.frame.origin_y g.quantum;
+            (gx, gy))
+          grid
       in
       match simplify_fixes ?on_grid ?topo ~tolerance:(tolerance_m tier /. unit_m) ~snap:tier.snap shape with
       | Some (s, f) -> (Some s, f)
@@ -2516,34 +2549,68 @@ let transformed ?grid stats tier q =
                        st.l_gy <- Array.make !ncap 0
                      end;
                      let gx = st.l_gx and gy = st.l_gy in
-                     let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int in
-                     (match (Slice.Int_list.elems lons_v, Slice.Int_list.elems lats_v) with
-                     | Slice.Int_list.I32 lons_b, Slice.Int_list.I32 lats_b ->
-                         for i = 0 to nv_in - 1 do
-                           let lon = Int32.to_int (Bigarray.Array1.unsafe_get lons_b (l0 + i)) in
-                           let lat = Int32.to_int (Bigarray.Array1.unsafe_get lats_b (t0 + i)) in
-                           let x = round_to_int (Map_pack.x_of_lon frame lon /. quantum)
-                           and y = fast_y_rounded ~origin:origin_y ~scale:quantum lat in
-                           Array.unsafe_set gx i x;
-                           Array.unsafe_set gy i y;
-                           if x < !gx0 then gx0 := x;
-                           if x > !gx1 then gx1 := x;
-                           if y < !gy0 then gy0 := y;
-                           if y > !gy1 then gy1 := y
-                         done
-                     | _ ->
-                         for i = 0 to nv_in - 1 do
-                           let x = round_to_int (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum)
-                           and y = fast_y_rounded ~origin:origin_y ~scale:quantum (Slice.Int_list.elem lats_v (t0 + i)) in
-                           Array.unsafe_set gx i x;
-                           Array.unsafe_set gy i y;
-                           if x < !gx0 then gx0 := x;
-                           if x > !gx1 then gx1 := x;
-                           if y < !gy0 then gy0 := y;
-                           if y > !gy1 then gy1 := y
-                         done);
                      let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
                      let s = st.l_snap in
+                     match (Slice.Int_list.elems lons_v, Slice.Int_list.elems lats_v) with
+                     | Slice.Int_list.I32 lons_b, Slice.Int_list.I32 lats_b ->
+                         let flags =
+                           (if closed then 1 else 0)
+                           lor (if fill then 2 else 0)
+                           lor (if not (fill && stroke) then 4 else 0)
+                         in
+                         let res =
+                           rust_tier_snap_single_i32 lons_b l0 lats_b t0 nv_in frame.origin_x origin_y quantum
+                             flags cx cy gcell gx gy
+                         in
+                         if res land 1 = 0 then false
+                         else begin
+                           let n = res lsr 3 in
+                           let clean = (res lsr 2) land 1 <> 0 in
+                           let undecided = (res lsr 1) land 1 <> 0 in
+                           if not closed then begin
+                             s.line_parts.(cls) <- s.line_parts.(cls) + 1;
+                             s.vertices_removed.(cls) <- s.vertices_removed.(cls) + (nv_in - n)
+                           end
+                           else begin
+                             s.rings.(cls) <- s.rings.(cls) + 1;
+                             s.vertices_removed.(cls) <- s.vertices_removed.(cls) + (nv_in - n);
+                             if undecided then s.undecided.(cls) <- s.undecided.(cls) + 1
+                           end;
+                           st.l_rows <- st.l_rows + 1;
+                           st.l_vertices_out <- st.l_vertices_out + n;
+                           st.l_class_vertices.(cls) <- st.l_class_vertices.(cls) + n;
+                           let x0 = Slice.Int.get min_lon_v row and y0 = Slice.Int.get min_lat_v row in
+                           let x1 = Slice.Int.get max_lon_v row and y1 = Slice.Int.get max_lat_v row in
+                           let h = box_key x0 y0 x1 y1 in
+                           Array.unsafe_set st.l_part2 1 n;
+                           Rows.add out (fun o ->
+                               Record.set o Piece.piece 0;
+                               Record.set o Piece.closed closed;
+                               Record.set_int_subarray o Piece.lons gx 0 n;
+                               Record.set_int_subarray o Piece.lats gy 0 n;
+                               if clean then Record.copy_from o Piece.parts parts_c row
+                               else Record.set_int_subarray o Piece.parts st.l_part2 0 2;
+                               Record.copy_from o Piece.polygons polygons_c row;
+                               Record.set o Piece.min_lon x0;
+                               Record.set o Piece.min_lat y0;
+                               Record.set o Piece.max_lon x1;
+                               Record.set o Piece.max_lat y1;
+                               Record.set o Piece.hilbert h;
+                               Record.set_int_array o Piece.fallback empty_ints);
+                           true
+                         end
+                     | _ ->
+                     let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int in
+                     for i = 0 to nv_in - 1 do
+                       let x = round_to_int (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum)
+                       and y = fast_y_rounded ~origin:origin_y ~scale:quantum (Slice.Int_list.elem lats_v (t0 + i)) in
+                       Array.unsafe_set gx i x;
+                       Array.unsafe_set gy i y;
+                       if x < !gx0 then gx0 := x;
+                       if x > !gx1 then gx1 := x;
+                       if y < !gy0 then gy0 := y;
+                       if y > !gy1 then gy1 := y
+                     done;
                      if not closed then begin
                        let n = clean_line_in_place gx gy nv_in in
                        let clean = n = nv_in in

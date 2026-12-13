@@ -53,6 +53,20 @@ extern void osmk_polylabel_search(
     int64_t ox, int64_t oy, double w, double hgt, double gx, double gy,
     double precision, double *out_xy);
 
+extern intptr_t osmk_tier_snap_single_i32(
+    const int32_t *lons, const int32_t *lats, uintptr_t nv_in,
+    double origin_x, double origin_y, double quantum,
+    uint32_t flags, int64_t cx, int64_t cy, int64_t gcell,
+    intptr_t *out_x_tagged, intptr_t *out_y_tagged);
+
+extern void osmk_project_y_tagged(
+    const intptr_t *ys_tagged, intptr_t *py_tagged, uintptr_t n);
+
+extern void osmk_project_grid_tagged(
+    const intptr_t *xs_tagged, const intptr_t *ys_tagged,
+    intptr_t *gx_tagged, intptr_t *gy_tagged, uintptr_t n,
+    double origin_x, double origin_y, double quantum);
+
 /* Helper to get a non-volatile pointer to OCaml int array elements inside
    a [@@noalloc] stub (where no GC or concurrent OCaml write to this array occurs). */
 static inline const intptr_t *int_array_cptr(value arr, mlsize_t pos)
@@ -373,4 +387,67 @@ value caml_osmg_polylabel_search_byte(value *argv, int argn)
       argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
       Double_val(argv[5]), Double_val(argv[6]), Double_val(argv[7]),
       Double_val(argv[8]), Double_val(argv[9]), argv[10]);
+}
+
+/* ---- Mercator projection & fused Tier-3 single-part snap ---- */
+
+intnat caml_osmg_tier_snap_single_i32(
+    value lons_ba, intnat l0, value lats_ba, intnat t0, intnat nv_in,
+    double origin_x, double origin_y, double quantum,
+    intnat flags, intnat cx, intnat cy, intnat gcell,
+    value out_x, value out_y)
+{
+  if (nv_in <= 0) return 0;
+  intnat ldim = Caml_ba_array_val(lons_ba)->dim[0];
+  intnat tdim = Caml_ba_array_val(lats_ba)->dim[0];
+  if (l0 < 0 || t0 < 0 || l0 + nv_in > ldim || t0 + nv_in > tdim) return 0;
+  if ((mlsize_t)nv_in > Wosize_val(out_x) || (mlsize_t)nv_in > Wosize_val(out_y)) return 0;
+  const int32_t *pl = (const int32_t *)Caml_ba_data_val(lons_ba) + l0;
+  const int32_t *pt = (const int32_t *)Caml_ba_data_val(lats_ba) + t0;
+  return (intnat)osmk_tier_snap_single_i32(
+      pl, pt, (uintptr_t)nv_in,
+      origin_x, origin_y, quantum,
+      (uint32_t)flags, (int64_t)cx, (int64_t)cy, (int64_t)gcell,
+      int_array_mptr(out_x, 0), int_array_mptr(out_y, 0));
+}
+
+value caml_osmg_tier_snap_single_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_tier_snap_single_i32(
+      argv[0], Long_val(argv[1]), argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      Double_val(argv[5]), Double_val(argv[6]), Double_val(argv[7]),
+      Long_val(argv[8]), Long_val(argv[9]), Long_val(argv[10]), Long_val(argv[11]),
+      argv[12], argv[13]));
+}
+
+value caml_osmg_project_y_tagged(value ys, value py)
+{
+  mlsize_t n = Wosize_val(ys);
+  if (n > 0 && Wosize_val(py) >= n) {
+    osmk_project_y_tagged(int_array_cptr(ys, 0), int_array_mptr(py, 0), (uintptr_t)n);
+  }
+  return Val_unit;
+}
+
+value caml_osmg_project_grid_tagged(
+    value xs, value ys, value gx, value gy,
+    double origin_x, double origin_y, double quantum)
+{
+  mlsize_t n = Wosize_val(xs);
+  if (n > 0 && Wosize_val(ys) >= n && Wosize_val(gx) >= n && Wosize_val(gy) >= n) {
+    osmk_project_grid_tagged(
+        int_array_cptr(xs, 0), int_array_cptr(ys, 0),
+        int_array_mptr(gx, 0), int_array_mptr(gy, 0),
+        (uintptr_t)n, origin_x, origin_y, quantum);
+  }
+  return Val_unit;
+}
+
+value caml_osmg_project_grid_tagged_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_project_grid_tagged(
+      argv[0], argv[1], argv[2], argv[3],
+      Double_val(argv[4]), Double_val(argv[5]), Double_val(argv[6]));
 }

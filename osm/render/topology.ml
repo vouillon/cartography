@@ -217,15 +217,42 @@ let hole_places xs ys (idx : int array array) f =
 (* Consecutive repeated vertices removed, and the closing one. *)
 let distinct ((xs : int array), (ys : int array)) =
   let n = Array.length xs in
-  let k = Array.make n 0 and m = ref 0 in
-  for i = 0 to n - 1 do
-    if !m = 0 || xs.(k.(!m - 1)) <> xs.(i) || ys.(k.(!m - 1)) <> ys.(i) then begin
-      k.(!m) <- i;
-      incr m
+  if n <= 1 then (xs, ys)
+  else begin
+    let ok = ref true in
+    let px = ref (Array.unsafe_get xs (n - 1)) in
+    let py = ref (Array.unsafe_get ys (n - 1)) in
+    let i = ref 0 in
+    while !ok && !i < n do
+      let x = Array.unsafe_get xs !i and y = Array.unsafe_get ys !i in
+      if x = !px && y = !py then ok := false
+      else begin
+        px := x;
+        py := y;
+        incr i
+      end
+    done;
+    if !ok then (xs, ys)
+    else begin
+      let k = Array.make n 0 and m = ref 0 in
+      for i = 0 to n - 1 do
+        if !m = 0 || Array.unsafe_get xs (Array.unsafe_get k (!m - 1)) <> Array.unsafe_get xs i
+           || Array.unsafe_get ys (Array.unsafe_get k (!m - 1)) <> Array.unsafe_get ys i
+        then begin
+          Array.unsafe_set k !m i;
+          incr m
+        end
+      done;
+      let m =
+        if !m > 1 && Array.unsafe_get xs (Array.unsafe_get k 0) = Array.unsafe_get xs (Array.unsafe_get k (!m - 1))
+           && Array.unsafe_get ys (Array.unsafe_get k 0) = Array.unsafe_get ys (Array.unsafe_get k (!m - 1))
+        then !m - 1
+        else !m
+      in
+      (Array.init m (fun i -> Array.unsafe_get xs (Array.unsafe_get k i)),
+       Array.init m (fun i -> Array.unsafe_get ys (Array.unsafe_get k i)))
     end
-  done;
-  let m = if !m > 1 && xs.(k.(0)) = xs.(k.(!m - 1)) && ys.(k.(0)) = ys.(k.(!m - 1)) then !m - 1 else !m in
-  (Array.init m (fun i -> xs.(k.(i))), Array.init m (fun i -> ys.(k.(i))))
+  end
 
 (* Hole [r]'s first vertex strictly inside ring 0 and strictly outside every other hole. *)
 let nesting_ok (rings : ring array) =
@@ -847,15 +874,47 @@ let cleaned (rings : ring array) =
   (xs, ys, idx)
 
 let valid_on_grid (rings : ring array) =
-  let xs, ys, idx = cleaned rings in
-  let exception Invalid in
-  (* Valid in the strict sense (the sweeps of {!valid}) implies valid on the grid. *)
-  valid (Array.map (fun k -> (Array.map (fun v -> xs.(v)) k, Array.map (fun v -> ys.(v)) k)) idx)
-  ||
-  try
-    grid_defects xs ys idx (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
-    true
-  with Invalid -> false
+  (* Zero-allocation fast path for single-ring polygons (99%+ of calls). *)
+  if Array.length rings = 1 then begin
+    let rx, ry = Array.unsafe_get rings 0 in
+    let n = Array.length rx in
+    if is_clean_ring rx ry then begin
+      if n >= 3 && (match Pr.ring_self_intersects_arrays rx ry n with Some false -> true | _ -> false) then
+        true
+      else
+        let exception Invalid in
+        let idx = [| Array.init n Fun.id |] in
+        try
+          grid_defects rx ry idx (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
+          true
+        with Invalid -> false
+    end
+    else begin
+      let kept = clean rx ry in
+      let m = Array.length kept in
+      let kx = Array.init m (fun i -> Array.unsafe_get rx (Array.unsafe_get kept i)) in
+      let ky = Array.init m (fun i -> Array.unsafe_get ry (Array.unsafe_get kept i)) in
+      if m >= 3 && (match Pr.ring_self_intersects_arrays kx ky m with Some false -> true | _ -> false) then
+        true
+      else
+        let exception Invalid in
+        try
+          grid_defects rx ry [| kept |] (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
+          true
+        with Invalid -> false
+    end
+  end
+  else begin
+    let xs, ys, idx = cleaned rings in
+    let exception Invalid in
+    (* Valid in the strict sense (the sweeps of {!valid}) implies valid on the grid. *)
+    valid (Array.map (fun k -> (Array.map (fun v -> xs.(v)) k, Array.map (fun v -> ys.(v)) k)) idx)
+    ||
+    try
+      grid_defects xs ys idx (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
+      true
+    with Invalid -> false
+  end
 
 (* ---- Repairing a simplified polygon ---- *)
 

@@ -4041,6 +4041,1079 @@ pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i64_batch(
     1
 }
 
+// ---- AVX2 Mercator projection & fused Tier-3 single-part snap kernel ----
+
+const MERC_RADIUS: f64 = 6_378_137.0;
+const MERC_DEG: f64 = std::f64::consts::PI / 180.0;
+const MERC_BINS: usize = 1620;
+const MERC_STRIDE: usize = 5;
+const MERC_UNIT_M: f64 = 2.0 * std::f64::consts::PI * MERC_RADIUS / 360e7;
+
+#[inline(always)]
+fn merc_max_lat() -> f64 {
+    ((2.0 * std::f64::consts::PI.exp().atan()) - std::f64::consts::FRAC_PI_2) / MERC_DEG
+}
+
+#[inline(always)]
+fn merc_y_of_lat_exact(lat_deg: f64) -> f64 {
+    let max_lat = merc_max_lat();
+    let lat = if lat_deg > max_lat {
+        max_lat
+    } else if lat_deg < -max_lat {
+        -max_lat
+    } else {
+        lat_deg
+    };
+    MERC_RADIUS * ((std::f64::consts::FRAC_PI_4) + (lat * MERC_DEG / 2.0)).tan().ln()
+}
+
+#[inline(always)]
+fn round_to_i64(u: f64) -> i64 {
+    let t = u as i64;
+    let d = u - (t as f64);
+    if d >= 0.5 {
+        t + 1
+    } else if d <= -0.5 {
+        t - 1
+    } else {
+        t
+    }
+}
+
+fn merc_table() -> &'static [f64; MERC_BINS * MERC_STRIDE] {
+    static TABLE: std::sync::OnceLock<Box<[f64; MERC_BINS * MERC_STRIDE]>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = vec![0.0f64; MERC_BINS * MERC_STRIDE].into_boxed_slice();
+        let rad_per_unit = 1e-7 * std::f64::consts::PI / 180.0;
+        let r = MERC_RADIUS;
+        let h_rad = (262_144.0f64) * rad_per_unit;
+        let h4_24 = h_rad * h_rad * h_rad * h_rad / 24.0;
+        for b in 0..MERC_BINS {
+            let lat_c = (b << 19) + 262_144;
+            let phi = (lat_c as f64) * rad_per_unit;
+            let sec = 1.0 / phi.cos();
+            let tan_p = phi.tan();
+            let c0 = merc_y_of_lat_exact((lat_c as f64) * 1e-7);
+            let c1 = r * sec * rad_per_unit;
+            let c2 = 0.5 * r * sec * tan_p * rad_per_unit * rad_per_unit;
+            let c3 = (1.0 / 6.0)
+                * r
+                * sec
+                * (1.0 + (2.0 * tan_p * tan_p))
+                * rad_per_unit
+                * rad_per_unit
+                * rad_per_unit;
+            let phi_hi = (((b + 1) << 19) as f64) * rad_per_unit;
+            let sec_hi = 1.0 / phi_hi.cos();
+            let tan_hi = phi_hi.tan();
+            let d4_max = r * sec_hi * tan_hi * (5.0 + (6.0 * tan_hi * tan_hi));
+            let err = (d4_max * h4_24 * 2.0) + 1e-6;
+            let off = b * MERC_STRIDE;
+            t[off] = c0;
+            t[off + 1] = c1;
+            t[off + 2] = c2;
+            t[off + 3] = c3;
+            t[off + 4] = err;
+        }
+        t.try_into().unwrap()
+    })
+}
+
+#[inline(always)]
+fn fast_x_rounded_scalar(lon: i64, origin_x: f64, quantum: f64) -> i64 {
+    let lon_deg = (lon as f64) * 1e-7;
+    let x_m = (MERC_RADIUS * lon_deg) * MERC_DEG;
+    round_to_i64((x_m - origin_x) / quantum)
+}
+
+#[inline(always)]
+fn fast_y_rounded_scalar(lat: i64, origin_y: f64, scale: f64, tbl: &[f64; MERC_BINS * MERC_STRIDE]) -> i64 {
+    let neg = lat < 0;
+    let alat = if neg { -lat } else { lat };
+    let bin = (alat >> 19) as usize;
+    if alat >= 0 && bin < MERC_BINS {
+        let off = bin * MERC_STRIDE;
+        let dl = (alat - (((bin as i64) << 19) + 262_144)) as f64;
+        let y0 = unsafe {
+            *tbl.get_unchecked(off)
+                + dl * (*tbl.get_unchecked(off + 1)
+                    + dl * (*tbl.get_unchecked(off + 2)
+                        + dl * *tbl.get_unchecked(off + 3)))
+        };
+        let y = if neg { -y0 } else { y0 };
+        let u = (y - origin_y) / scale;
+        let t = u as i64;
+        let d = u - (t as f64);
+        let ad = d.abs();
+        let dist = if ad >= 0.5 { 1.0 - ad } else { ad };
+        let eps = (unsafe { *tbl.get_unchecked(off + 4) } / scale) + 1e-9;
+        if dist <= 0.5 - eps {
+            if d >= 0.5 {
+                t + 1
+            } else if d <= -0.5 {
+                t - 1
+            } else {
+                t
+            }
+        } else {
+            round_to_i64((merc_y_of_lat_exact((lat as f64) * 1e-7) - origin_y) / scale)
+        }
+    } else {
+        round_to_i64((merc_y_of_lat_exact((lat as f64) * 1e-7) - origin_y) / scale)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn round_pd_to_i32_exact(u: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let t = _mm256_round_pd(u, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    let d = _mm256_sub_pd(u, t);
+    let half = _mm256_set1_pd(0.5);
+    let nhalf = _mm256_set1_pd(-0.5);
+    let one = _mm256_set1_pd(1.0);
+    let none = _mm256_set1_pd(-1.0);
+    let zero = _mm256_setzero_pd();
+    let ge = _mm256_cmp_pd(d, half, _CMP_GE_OQ);
+    let le = _mm256_cmp_pd(d, nhalf, _CMP_LE_OQ);
+    let adj = _mm256_add_pd(
+        _mm256_blendv_pd(zero, one, ge),
+        _mm256_blendv_pd(zero, none, le),
+    );
+    _mm256_cvttpd_epi32(_mm256_add_pd(t, adj))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn project_grid_i32_avx2(
+    lons: &[i32],
+    lats: &[i32],
+    out_x: &mut [i32],
+    out_y: &mut [i32],
+    origin_x: f64,
+    origin_y: f64,
+    quantum: f64,
+    tbl: &[f64; MERC_BINS * MERC_STRIDE],
+) -> Option<(i32, i32, i32, i32)> {
+    use std::arch::x86_64::*;
+    unsafe {
+    let n = lons.len();
+    let v_1e7 = _mm256_set1_pd(1e-7);
+    let v_rad = _mm256_set1_pd(MERC_RADIUS);
+    let v_deg = _mm256_set1_pd(MERC_DEG);
+    let v_ox = _mm256_set1_pd(origin_x);
+    let v_oy = _mm256_set1_pd(origin_y);
+    let v_q = _mm256_set1_pd(quantum);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_nhalf = _mm256_set1_pd(-0.5);
+    let v_one = _mm256_set1_pd(1.0);
+    let v_none = _mm256_set1_pd(-1.0);
+    let v_zero = _mm256_setzero_pd();
+    let v_abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64));
+    let v_sign_bit = _mm256_set1_pd(-0.0);
+    let v_1e9 = _mm256_set1_pd(1e-9);
+    let v_lim = _mm256_set1_pd(2_000_000_000.0);
+
+    let mut v_min_x = _mm_set1_epi32(i32::MAX);
+    let mut v_max_x = _mm_set1_epi32(i32::MIN);
+    let mut v_min_y = _mm_set1_epi32(i32::MAX);
+    let mut v_max_y = _mm_set1_epi32(i32::MIN);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let lons4 = _mm_loadu_si128(lons.as_ptr().add(i) as *const __m128i);
+        let lats4 = _mm_loadu_si128(lats.as_ptr().add(i) as *const __m128i);
+
+        // X: exact IEEE-754 ((RADIUS * (lon * 1e-7)) * DEG - origin_x) / quantum
+        let lon_d = _mm256_cvtepi32_pd(lons4);
+        let x_m = _mm256_mul_pd(_mm256_mul_pd(v_rad, _mm256_mul_pd(lon_d, v_1e7)), v_deg);
+        let ux = _mm256_div_pd(_mm256_sub_pd(x_m, v_ox), v_q);
+        let ux_ok = _mm256_movemask_pd(_mm256_cmp_pd(_mm256_and_pd(ux, v_abs_mask), v_lim, _CMP_LT_OQ)) == 0xF;
+        let rx4 = if ux_ok {
+            round_pd_to_i32_exact(ux)
+        } else {
+            let mut tmp = [0i32; 4];
+            for k in 0..4 {
+                let v = fast_x_rounded_scalar(*lons.get_unchecked(i + k) as i64, origin_x, quantum);
+                if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                    return None;
+                }
+                tmp[k] = v as i32;
+            }
+            _mm_loadu_si128(tmp.as_ptr() as *const __m128i)
+        };
+        _mm_storeu_si128(out_x.as_mut_ptr().add(i) as *mut __m128i, rx4);
+        v_min_x = _mm_min_epi32(v_min_x, rx4);
+        v_max_x = _mm_max_epi32(v_max_x, rx4);
+
+        // Y: 4-wide cubic Horner in merc_table with same-bin broadcast fast path
+        let l0 = *lats.get_unchecked(i);
+        let l1 = *lats.get_unchecked(i + 1);
+        let l2 = *lats.get_unchecked(i + 2);
+        let l3 = *lats.get_unchecked(i + 3);
+        let a0 = (l0 as i64).abs();
+        let a1 = (l1 as i64).abs();
+        let a2 = (l2 as i64).abs();
+        let a3 = (l3 as i64).abs();
+        let b0 = (a0 >> 19) as usize;
+        let b1 = (a1 >> 19) as usize;
+        let b2 = (a2 >> 19) as usize;
+        let b3 = (a3 >> 19) as usize;
+        let ry4 = if b0 < MERC_BINS && b1 < MERC_BINS && b2 < MERC_BINS && b3 < MERC_BINS {
+            let (c0, c1, c2, c3, err, dl) = if b0 == b1 && b1 == b2 && b2 == b3 {
+                let off = b0 * MERC_STRIDE;
+                let center = ((b0 as i64) << 19) + 262_144;
+                let dl = _mm256_set_pd(
+                    (a3 - center) as f64,
+                    (a2 - center) as f64,
+                    (a1 - center) as f64,
+                    (a0 - center) as f64,
+                );
+                (
+                    _mm256_set1_pd(*tbl.get_unchecked(off)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 1)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 2)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 3)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 4)),
+                    dl,
+                )
+            } else {
+                let o0 = b0 * MERC_STRIDE;
+                let o1 = b1 * MERC_STRIDE;
+                let o2 = b2 * MERC_STRIDE;
+                let o3 = b3 * MERC_STRIDE;
+                let dl = _mm256_set_pd(
+                    (a3 - (((b3 as i64) << 19) + 262_144)) as f64,
+                    (a2 - (((b2 as i64) << 19) + 262_144)) as f64,
+                    (a1 - (((b1 as i64) << 19) + 262_144)) as f64,
+                    (a0 - (((b0 as i64) << 19) + 262_144)) as f64,
+                );
+                (
+                    _mm256_set_pd(*tbl.get_unchecked(o3), *tbl.get_unchecked(o2), *tbl.get_unchecked(o1), *tbl.get_unchecked(o0)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 1), *tbl.get_unchecked(o2 + 1), *tbl.get_unchecked(o1 + 1), *tbl.get_unchecked(o0 + 1)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 2), *tbl.get_unchecked(o2 + 2), *tbl.get_unchecked(o1 + 2), *tbl.get_unchecked(o0 + 2)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 3), *tbl.get_unchecked(o2 + 3), *tbl.get_unchecked(o1 + 3), *tbl.get_unchecked(o0 + 3)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 4), *tbl.get_unchecked(o2 + 4), *tbl.get_unchecked(o1 + 4), *tbl.get_unchecked(o0 + 4)),
+                    dl,
+                )
+            };
+            let y0 = _mm256_add_pd(
+                c0,
+                _mm256_mul_pd(dl, _mm256_add_pd(c1, _mm256_mul_pd(dl, _mm256_add_pd(c2, _mm256_mul_pd(dl, c3))))),
+            );
+            let lat_d = _mm256_cvtepi32_pd(lats4);
+            let neg_sign = _mm256_and_pd(lat_d, v_sign_bit);
+            let y = _mm256_xor_pd(y0, neg_sign);
+            let uy = _mm256_div_pd(_mm256_sub_pd(y, v_oy), v_q);
+            let t = _mm256_round_pd(uy, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            let d = _mm256_sub_pd(uy, t);
+            let ad = _mm256_and_pd(d, v_abs_mask);
+            let ge_h = _mm256_cmp_pd(ad, v_half, _CMP_GE_OQ);
+            let dist = _mm256_blendv_pd(ad, _mm256_sub_pd(v_one, ad), ge_h);
+            let eps = _mm256_add_pd(_mm256_div_pd(err, v_q), v_1e9);
+            let safe = _mm256_cmp_pd(dist, _mm256_sub_pd(v_half, eps), _CMP_LE_OQ);
+            let in_range = _mm256_cmp_pd(_mm256_and_pd(uy, v_abs_mask), v_lim, _CMP_LT_OQ);
+            if _mm256_movemask_pd(_mm256_and_pd(safe, in_range)) == 0xF {
+                let ge = _mm256_cmp_pd(d, v_half, _CMP_GE_OQ);
+                let le = _mm256_cmp_pd(d, v_nhalf, _CMP_LE_OQ);
+                let adj = _mm256_add_pd(
+                    _mm256_blendv_pd(v_zero, v_one, ge),
+                    _mm256_blendv_pd(v_zero, v_none, le),
+                );
+                _mm256_cvttpd_epi32(_mm256_add_pd(t, adj))
+            } else {
+                let mut tmp = [0i32; 4];
+                for k in 0..4 {
+                    let v = fast_y_rounded_scalar(*lats.get_unchecked(i + k) as i64, origin_y, quantum, tbl);
+                    if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                        return None;
+                    }
+                    tmp[k] = v as i32;
+                }
+                _mm_loadu_si128(tmp.as_ptr() as *const __m128i)
+            }
+        } else {
+            let mut tmp = [0i32; 4];
+            for k in 0..4 {
+                let v = fast_y_rounded_scalar(*lats.get_unchecked(i + k) as i64, origin_y, quantum, tbl);
+                if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                    return None;
+                }
+                tmp[k] = v as i32;
+            }
+            _mm_loadu_si128(tmp.as_ptr() as *const __m128i)
+        };
+        _mm_storeu_si128(out_y.as_mut_ptr().add(i) as *mut __m128i, ry4);
+        v_min_y = _mm_min_epi32(v_min_y, ry4);
+        v_max_y = _mm_max_epi32(v_max_y, ry4);
+        i += 4;
+    }
+
+    let mut min_x_a = [0i32; 4];
+    let mut max_x_a = [0i32; 4];
+    let mut min_y_a = [0i32; 4];
+    let mut max_y_a = [0i32; 4];
+    _mm_storeu_si128(min_x_a.as_mut_ptr() as *mut __m128i, v_min_x);
+    _mm_storeu_si128(max_x_a.as_mut_ptr() as *mut __m128i, v_max_x);
+    _mm_storeu_si128(min_y_a.as_mut_ptr() as *mut __m128i, v_min_y);
+    _mm_storeu_si128(max_y_a.as_mut_ptr() as *mut __m128i, v_max_y);
+    let mut gx0 = min_x_a[0].min(min_x_a[1]).min(min_x_a[2]).min(min_x_a[3]);
+    let mut gx1 = max_x_a[0].max(max_x_a[1]).max(max_x_a[2]).max(max_x_a[3]);
+    let mut gy0 = min_y_a[0].min(min_y_a[1]).min(min_y_a[2]).min(min_y_a[3]);
+    let mut gy1 = max_y_a[0].max(max_y_a[1]).max(max_y_a[2]).max(max_y_a[3]);
+
+    while i < n {
+        let vx = fast_x_rounded_scalar(*lons.get_unchecked(i) as i64, origin_x, quantum);
+        let vy = fast_y_rounded_scalar(*lats.get_unchecked(i) as i64, origin_y, quantum, tbl);
+        if vx < i32::MIN as i64 || vx > i32::MAX as i64 || vy < i32::MIN as i64 || vy > i32::MAX as i64 {
+            return None;
+        }
+        let x = vx as i32;
+        let y = vy as i32;
+        *out_x.get_unchecked_mut(i) = x;
+        *out_y.get_unchecked_mut(i) = y;
+        if x < gx0 { gx0 = x; }
+        if x > gx1 { gx1 = x; }
+        if y < gy0 { gy0 = y; }
+        if y > gy1 { gy1 = y; }
+        i += 1;
+    }
+    Some((gx0, gy0, gx1, gy1))
+    }
+}
+
+struct TierSnapScratch {
+    bx: Vec<i32>,
+    by: Vec<i32>,
+    k: Vec<usize>,
+    tx: Vec<i32>,
+    ty: Vec<i32>,
+}
+
+impl TierSnapScratch {
+    fn new() -> Self {
+        Self {
+            bx: Vec::new(),
+            by: Vec::new(),
+            k: Vec::new(),
+            tx: Vec::new(),
+            ty: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TIER_SNAP: RefCell<TierSnapScratch> = RefCell::new(TierSnapScratch::new());
+}
+
+#[inline(always)]
+fn is_clean_ring_i32(xs: &[i32], ys: &[i32]) -> bool {
+    let n = xs.len();
+    if n <= 1 {
+        return true;
+    }
+    if n == 2 {
+        return !(xs[0] == xs[1] && ys[0] == ys[1]);
+    }
+    let mut x_prev = xs[n - 1];
+    let mut y_prev = ys[n - 1];
+    let mut x_prev2 = xs[n - 2];
+    let mut y_prev2 = ys[n - 2];
+    for i in 0..n {
+        let x = unsafe { *xs.get_unchecked(i) };
+        let y = unsafe { *ys.get_unchecked(i) };
+        if (x == x_prev && y == y_prev) || (x == x_prev2 && y == y_prev2) {
+            return false;
+        }
+        x_prev2 = x_prev;
+        y_prev2 = y_prev;
+        x_prev = x;
+        y_prev = y;
+    }
+    true
+}
+
+fn clean_ring_i32_in_place(
+    bx: &mut [i32],
+    by: &mut [i32],
+    k_buf: &mut Vec<usize>,
+    tx: &mut Vec<i32>,
+    ty: &mut Vec<i32>,
+) -> usize {
+    let n = bx.len();
+    k_buf.clear();
+    if k_buf.capacity() < n {
+        k_buf.reserve(n - k_buf.capacity());
+    }
+    for i in 0..n {
+        let m = k_buf.len();
+        let xi = unsafe { *bx.get_unchecked(i) };
+        let yi = unsafe { *by.get_unchecked(i) };
+        if m > 0 {
+            let p1 = unsafe { *k_buf.get_unchecked(m - 1) };
+            if unsafe { *bx.get_unchecked(p1) } == xi && unsafe { *by.get_unchecked(p1) } == yi {
+                continue;
+            }
+            if m >= 2 {
+                let p2 = unsafe { *k_buf.get_unchecked(m - 2) };
+                if unsafe { *bx.get_unchecked(p2) } == xi && unsafe { *by.get_unchecked(p2) } == yi {
+                    k_buf.pop();
+                    continue;
+                }
+            }
+        }
+        k_buf.push(i);
+    }
+    let mut s = 0usize;
+    let mut m = k_buf.len();
+    let mut changed = true;
+    while changed && m - s >= 2 {
+        changed = false;
+        let ks = k_buf[s];
+        let km1 = k_buf[m - 1];
+        if bx[ks] == bx[km1] && by[ks] == by[km1] {
+            m -= 1;
+            changed = true;
+        } else if m - s >= 3 && bx[k_buf[m - 2]] == bx[ks] && by[k_buf[m - 2]] == by[ks] {
+            m -= 1;
+            changed = true;
+        } else if m - s >= 3 && bx[km1] == bx[k_buf[s + 1]] && by[km1] == by[k_buf[s + 1]] {
+            s += 1;
+            changed = true;
+        }
+    }
+    let out_n = m - s;
+    tx.clear();
+    ty.clear();
+    for &idx in &k_buf[s..m] {
+        tx.push(unsafe { *bx.get_unchecked(idx) });
+        ty.push(unsafe { *by.get_unchecked(idx) });
+    }
+    bx[..out_n].copy_from_slice(&tx[..out_n]);
+    by[..out_n].copy_from_slice(&ty[..out_n]);
+    out_n
+}
+
+#[inline(always)]
+fn bounds_i32(xs: &[i32], ys: &[i32]) -> (i32, i32, i32, i32) {
+    let mut x0 = i32::MAX;
+    let mut y0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut y1 = i32::MIN;
+    for i in 0..xs.len() {
+        let x = unsafe { *xs.get_unchecked(i) };
+        let y = unsafe { *ys.get_unchecked(i) };
+        if x < x0 { x0 = x; }
+        if x > x1 { x1 = x; }
+        if y < y0 { y0 = y; }
+        if y > y1 { y1 = y; }
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Fused Tier-3 single-part grid projection + cleaning + area/cell/self-intersect check.
+/// Returns 0 if not handled (caller falls back to general `transform_full`), or
+/// `(n << 3) | ((clean as isize) << 2) | ((undecided as isize) << 1) | 1` with cleaned
+/// tagged grid coordinates written to `out_x_tagged[0..n]` and `out_y_tagged[0..n]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_tier_snap_single_i32(
+    lons: *const i32,
+    lats: *const i32,
+    nv_in: usize,
+    origin_x: f64,
+    origin_y: f64,
+    quantum: f64,
+    flags: u32,
+    cx: i64,
+    cy: i64,
+    gcell: i64,
+    out_x_tagged: *mut isize,
+    out_y_tagged: *mut isize,
+) -> isize {
+    unsafe {
+    if nv_in == 0 {
+        return 0;
+    }
+    let closed = (flags & 1) != 0;
+    let fill = (flags & 2) != 0;
+    let check_cell = (flags & 4) != 0;
+    let lons_s = std::slice::from_raw_parts(lons, nv_in);
+    let lats_s = std::slice::from_raw_parts(lats, nv_in);
+    let tbl = merc_table();
+
+    TIER_SNAP.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.bx.len() < nv_in {
+            st.bx.resize(nv_in, 0);
+            st.by.resize(nv_in, 0);
+        }
+        let TierSnapScratch { bx, by, k, tx, ty } = &mut *st;
+        let bx_s = &mut bx[..nv_in];
+        let by_s = &mut by[..nv_in];
+
+        let bbox_opt = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if nv_in >= 4 && std::is_x86_feature_detected!("avx2") {
+                    project_grid_i32_avx2(lons_s, lats_s, bx_s, by_s, origin_x, origin_y, quantum, tbl)
+                } else {
+                    let mut x0 = i32::MAX;
+                    let mut y0 = i32::MAX;
+                    let mut x1 = i32::MIN;
+                    let mut y1 = i32::MIN;
+                    let mut ok = true;
+                    for i in 0..nv_in {
+                        let vx = fast_x_rounded_scalar(*lons_s.get_unchecked(i) as i64, origin_x, quantum);
+                        let vy = fast_y_rounded_scalar(*lats_s.get_unchecked(i) as i64, origin_y, quantum, tbl);
+                        if vx < i32::MIN as i64 || vx > i32::MAX as i64 || vy < i32::MIN as i64 || vy > i32::MAX as i64 {
+                            ok = false;
+                            break;
+                        }
+                        let x = vx as i32;
+                        let y = vy as i32;
+                        *bx_s.get_unchecked_mut(i) = x;
+                        *by_s.get_unchecked_mut(i) = y;
+                        if x < x0 { x0 = x; }
+                        if x > x1 { x1 = x; }
+                        if y < y0 { y0 = y; }
+                        if y > y1 { y1 = y; }
+                    }
+                    if ok { Some((x0, y0, x1, y1)) } else { None }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let mut x0 = i32::MAX;
+                let mut y0 = i32::MAX;
+                let mut x1 = i32::MIN;
+                let mut y1 = i32::MIN;
+                let mut ok = true;
+                for i in 0..nv_in {
+                    let vx = fast_x_rounded_scalar(*lons_s.get_unchecked(i) as i64, origin_x, quantum);
+                    let vy = fast_y_rounded_scalar(*lats_s.get_unchecked(i) as i64, origin_y, quantum, tbl);
+                    if vx < i32::MIN as i64 || vx > i32::MAX as i64 || vy < i32::MIN as i64 || vy > i32::MAX as i64 {
+                        ok = false;
+                        break;
+                    }
+                    let x = vx as i32;
+                    let y = vy as i32;
+                    *bx_s.get_unchecked_mut(i) = x;
+                    *by_s.get_unchecked_mut(i) = y;
+                    if x < x0 { x0 = x; }
+                    if x > x1 { x1 = x; }
+                    if y < y0 { y0 = y; }
+                    if y > y1 { y1 = y; }
+                }
+                if ok { Some((x0, y0, x1, y1)) } else { None }
+            }
+        };
+
+        let (gx0, gy0, gx1, gy1) = match bbox_opt {
+            Some(b) => b,
+            None => return 0,
+        };
+
+        if !closed {
+            // Clean consecutive duplicates in place
+            let mut w = 1usize;
+            for i in 1..nv_in {
+                let x = *bx_s.get_unchecked(i);
+                let y = *by_s.get_unchecked(i);
+                if x != *bx_s.get_unchecked(w - 1) || y != *by_s.get_unchecked(w - 1) {
+                    *bx_s.get_unchecked_mut(w) = x;
+                    *by_s.get_unchecked_mut(w) = y;
+                    w += 1;
+                }
+            }
+            if w < 2 {
+                return 0;
+            }
+            let clean = w == nv_in;
+            let (bx0, by0, bx1, by1) = if clean {
+                (gx0, gy0, gx1, gy1)
+            } else {
+                bounds_i32(&bx_s[..w], &by_s[..w])
+            };
+            if check_cell
+                && ((bx0 as i64 - cx).div_euclid(gcell) != (bx1 as i64 - cx).div_euclid(gcell)
+                    || (by0 as i64 - cy).div_euclid(gcell) != (by1 as i64 - cy).div_euclid(gcell))
+            {
+                return 0;
+            }
+            for i in 0..w {
+                *out_x_tagged.add(i) = ((*bx_s.get_unchecked(i) as isize) << 1) | 1;
+                *out_y_tagged.add(i) = ((*by_s.get_unchecked(i) as isize) << 1) | 1;
+            }
+            ((w as isize) << 3) | ((clean as isize) << 2) | 1
+        } else {
+            let clean = is_clean_ring_i32(bx_s, by_s);
+            let (n, bx0, by0, bx1, by1) = if clean {
+                (nv_in, gx0, gy0, gx1, gy1)
+            } else {
+                let n = clean_ring_i32_in_place(bx_s, by_s, k, tx, ty);
+                if n < 3 {
+                    return 0;
+                }
+                let (x0, y0, x1, y1) = bounds_i32(&bx_s[..n], &by_s[..n]);
+                (n, x0, y0, x1, y1)
+            };
+            if n < 3 {
+                return 0;
+            }
+            // Exact shoelace area2 != 0
+            let mut area2: i128 = 0;
+            let mut px = *bx_s.get_unchecked(n - 1) as i128;
+            let mut py = *by_s.get_unchecked(n - 1) as i128;
+            for i in 0..n {
+                let x = *bx_s.get_unchecked(i) as i128;
+                let y = *by_s.get_unchecked(i) as i128;
+                area2 += px * y - x * py;
+                px = x;
+                py = y;
+            }
+            if area2 == 0 {
+                return 0;
+            }
+            if check_cell
+                && ((bx0 as i64 - cx).div_euclid(gcell) != (bx1 as i64 - cx).div_euclid(gcell)
+                    || (by0 as i64 - cy).div_euclid(gcell) != (by1 as i64 - cy).div_euclid(gcell))
+            {
+                return 0;
+            }
+            let undecided = if !fill || n == 3 {
+                false
+            } else {
+                let r = osmk_ring_self_intersects_i32(bx_s.as_ptr(), by_s.as_ptr(), n, -1);
+                if r == 1 {
+                    return 0;
+                }
+                r != 0
+            };
+            for i in 0..n {
+                *out_x_tagged.add(i) = ((*bx_s.get_unchecked(i) as isize) << 1) | 1;
+                *out_y_tagged.add(i) = ((*by_s.get_unchecked(i) as isize) << 1) | 1;
+            }
+            ((n as isize) << 3) | ((clean as isize) << 2) | ((undecided as isize) << 1) | 1
+        }
+    })
+    }
+}
+
+/// Batch project OCaml tagged `ys` -> tagged `py` (`proj_y`, origin=0, scale=unit_m).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_project_y_tagged(
+    ys_tagged: *const isize,
+    py_tagged: *mut isize,
+    n: usize,
+) {
+    let tbl = merc_table();
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if n >= 4 && std::is_x86_feature_detected!("avx2") {
+            project_y_tagged_avx2(ys_tagged, py_tagged, n, tbl);
+            return;
+        }
+        for i in 0..n {
+            let lat = (*ys_tagged.add(i)) >> 1;
+            let y = fast_y_rounded_scalar(lat as i64, 0.0, MERC_UNIT_M, tbl);
+            *py_tagged.add(i) = ((y as isize) << 1) | 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn project_y_tagged_avx2(
+    ys_tagged: *const isize,
+    py_tagged: *mut isize,
+    n: usize,
+    tbl: &[f64; MERC_BINS * MERC_STRIDE],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+    let v_scale = _mm256_set1_pd(MERC_UNIT_M);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_nhalf = _mm256_set1_pd(-0.5);
+    let v_one = _mm256_set1_pd(1.0);
+    let v_none = _mm256_set1_pd(-1.0);
+    let v_zero = _mm256_setzero_pd();
+    let v_abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64));
+    let v_sign_bit = _mm256_set1_pd(-0.0);
+    let v_1e9 = _mm256_set1_pd(1e-9);
+    let v_lim = _mm256_set1_pd(2_000_000_000.0);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let l0 = ((*ys_tagged.add(i)) >> 1) as i64;
+        let l1 = ((*ys_tagged.add(i + 1)) >> 1) as i64;
+        let l2 = ((*ys_tagged.add(i + 2)) >> 1) as i64;
+        let l3 = ((*ys_tagged.add(i + 3)) >> 1) as i64;
+        let a0 = l0.abs();
+        let a1 = l1.abs();
+        let a2 = l2.abs();
+        let a3 = l3.abs();
+        let b0 = (a0 >> 19) as usize;
+        let b1 = (a1 >> 19) as usize;
+        let b2 = (a2 >> 19) as usize;
+        let b3 = (a3 >> 19) as usize;
+        if b0 < MERC_BINS && b1 < MERC_BINS && b2 < MERC_BINS && b3 < MERC_BINS {
+            let (c0, c1, c2, c3, err, dl) = if b0 == b1 && b1 == b2 && b2 == b3 {
+                let off = b0 * MERC_STRIDE;
+                let center = ((b0 as i64) << 19) + 262_144;
+                let dl = _mm256_set_pd(
+                    (a3 - center) as f64,
+                    (a2 - center) as f64,
+                    (a1 - center) as f64,
+                    (a0 - center) as f64,
+                );
+                (
+                    _mm256_set1_pd(*tbl.get_unchecked(off)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 1)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 2)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 3)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 4)),
+                    dl,
+                )
+            } else {
+                let o0 = b0 * MERC_STRIDE;
+                let o1 = b1 * MERC_STRIDE;
+                let o2 = b2 * MERC_STRIDE;
+                let o3 = b3 * MERC_STRIDE;
+                let dl = _mm256_set_pd(
+                    (a3 - (((b3 as i64) << 19) + 262_144)) as f64,
+                    (a2 - (((b2 as i64) << 19) + 262_144)) as f64,
+                    (a1 - (((b1 as i64) << 19) + 262_144)) as f64,
+                    (a0 - (((b0 as i64) << 19) + 262_144)) as f64,
+                );
+                (
+                    _mm256_set_pd(*tbl.get_unchecked(o3), *tbl.get_unchecked(o2), *tbl.get_unchecked(o1), *tbl.get_unchecked(o0)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 1), *tbl.get_unchecked(o2 + 1), *tbl.get_unchecked(o1 + 1), *tbl.get_unchecked(o0 + 1)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 2), *tbl.get_unchecked(o2 + 2), *tbl.get_unchecked(o1 + 2), *tbl.get_unchecked(o0 + 2)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 3), *tbl.get_unchecked(o2 + 3), *tbl.get_unchecked(o1 + 3), *tbl.get_unchecked(o0 + 3)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 4), *tbl.get_unchecked(o2 + 4), *tbl.get_unchecked(o1 + 4), *tbl.get_unchecked(o0 + 4)),
+                    dl,
+                )
+            };
+            let y0 = _mm256_add_pd(
+                c0,
+                _mm256_mul_pd(dl, _mm256_add_pd(c1, _mm256_mul_pd(dl, _mm256_add_pd(c2, _mm256_mul_pd(dl, c3))))),
+            );
+            let lat_d = _mm256_set_pd(l3 as f64, l2 as f64, l1 as f64, l0 as f64);
+            let y = _mm256_xor_pd(y0, _mm256_and_pd(lat_d, v_sign_bit));
+            let uy = _mm256_div_pd(y, v_scale);
+            let t = _mm256_round_pd(uy, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            let d = _mm256_sub_pd(uy, t);
+            let ad = _mm256_and_pd(d, v_abs_mask);
+            let ge_h = _mm256_cmp_pd(ad, v_half, _CMP_GE_OQ);
+            let dist = _mm256_blendv_pd(ad, _mm256_sub_pd(v_one, ad), ge_h);
+            let eps = _mm256_add_pd(_mm256_div_pd(err, v_scale), v_1e9);
+            let safe = _mm256_cmp_pd(dist, _mm256_sub_pd(v_half, eps), _CMP_LE_OQ);
+            let in_range = _mm256_cmp_pd(_mm256_and_pd(uy, v_abs_mask), v_lim, _CMP_LT_OQ);
+            if _mm256_movemask_pd(_mm256_and_pd(safe, in_range)) == 0xF {
+                let ge = _mm256_cmp_pd(d, v_half, _CMP_GE_OQ);
+                let le = _mm256_cmp_pd(d, v_nhalf, _CMP_LE_OQ);
+                let adj = _mm256_add_pd(
+                    _mm256_blendv_pd(v_zero, v_one, ge),
+                    _mm256_blendv_pd(v_zero, v_none, le),
+                );
+                let r4 = _mm256_cvttpd_epi32(_mm256_add_pd(t, adj));
+                let mut out4 = [0i32; 4];
+                _mm_storeu_si128(out4.as_mut_ptr() as *mut __m128i, r4);
+                *py_tagged.add(i) = ((out4[0] as isize) << 1) | 1;
+                *py_tagged.add(i + 1) = ((out4[1] as isize) << 1) | 1;
+                *py_tagged.add(i + 2) = ((out4[2] as isize) << 1) | 1;
+                *py_tagged.add(i + 3) = ((out4[3] as isize) << 1) | 1;
+                i += 4;
+                continue;
+            }
+        }
+        *py_tagged.add(i) = ((fast_y_rounded_scalar(l0, 0.0, MERC_UNIT_M, tbl) as isize) << 1) | 1;
+        *py_tagged.add(i + 1) = ((fast_y_rounded_scalar(l1, 0.0, MERC_UNIT_M, tbl) as isize) << 1) | 1;
+        *py_tagged.add(i + 2) = ((fast_y_rounded_scalar(l2, 0.0, MERC_UNIT_M, tbl) as isize) << 1) | 1;
+        *py_tagged.add(i + 3) = ((fast_y_rounded_scalar(l3, 0.0, MERC_UNIT_M, tbl) as isize) << 1) | 1;
+        i += 4;
+    }
+    while i < n {
+        let lat = ((*ys_tagged.add(i)) >> 1) as i64;
+        *py_tagged.add(i) = ((fast_y_rounded_scalar(lat, 0.0, MERC_UNIT_M, tbl) as isize) << 1) | 1;
+        i += 1;
+    }
+    }
+}
+
+/// Batch project OCaml tagged `(xs, ys)` -> tagged grid `(gx, gy)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_project_grid_tagged(
+    xs_tagged: *const isize,
+    ys_tagged: *const isize,
+    gx_tagged: *mut isize,
+    gy_tagged: *mut isize,
+    n: usize,
+    origin_x: f64,
+    origin_y: f64,
+    quantum: f64,
+) {
+    let tbl = merc_table();
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if n >= 4 && std::is_x86_feature_detected!("avx2") {
+            project_grid_tagged_avx2(xs_tagged, ys_tagged, gx_tagged, gy_tagged, n, origin_x, origin_y, quantum, tbl);
+            return;
+        }
+        for i in 0..n {
+            let lon = ((*xs_tagged.add(i)) >> 1) as i64;
+            let lat = ((*ys_tagged.add(i)) >> 1) as i64;
+            *gx_tagged.add(i) = ((fast_x_rounded_scalar(lon, origin_x, quantum) as isize) << 1) | 1;
+            *gy_tagged.add(i) = ((fast_y_rounded_scalar(lat, origin_y, quantum, tbl) as isize) << 1) | 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn project_grid_tagged_avx2(
+    xs_tagged: *const isize,
+    ys_tagged: *const isize,
+    gx_tagged: *mut isize,
+    gy_tagged: *mut isize,
+    n: usize,
+    origin_x: f64,
+    origin_y: f64,
+    quantum: f64,
+    tbl: &[f64; MERC_BINS * MERC_STRIDE],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+    let v_1e7 = _mm256_set1_pd(1e-7);
+    let v_rad = _mm256_set1_pd(MERC_RADIUS);
+    let v_deg = _mm256_set1_pd(MERC_DEG);
+    let v_ox = _mm256_set1_pd(origin_x);
+    let v_oy = _mm256_set1_pd(origin_y);
+    let v_q = _mm256_set1_pd(quantum);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_nhalf = _mm256_set1_pd(-0.5);
+    let v_one = _mm256_set1_pd(1.0);
+    let v_none = _mm256_set1_pd(-1.0);
+    let v_zero = _mm256_setzero_pd();
+    let v_abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64));
+    let v_sign_bit = _mm256_set1_pd(-0.0);
+    let v_1e9 = _mm256_set1_pd(1e-9);
+    let v_lim = _mm256_set1_pd(2_000_000_000.0);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let x0 = ((*xs_tagged.add(i)) >> 1) as i64;
+        let x1 = ((*xs_tagged.add(i + 1)) >> 1) as i64;
+        let x2 = ((*xs_tagged.add(i + 2)) >> 1) as i64;
+        let x3 = ((*xs_tagged.add(i + 3)) >> 1) as i64;
+        let lon_d = _mm256_set_pd(x3 as f64, x2 as f64, x1 as f64, x0 as f64);
+        let x_m = _mm256_mul_pd(_mm256_mul_pd(v_rad, _mm256_mul_pd(lon_d, v_1e7)), v_deg);
+        let ux = _mm256_div_pd(_mm256_sub_pd(x_m, v_ox), v_q);
+        if _mm256_movemask_pd(_mm256_cmp_pd(_mm256_and_pd(ux, v_abs_mask), v_lim, _CMP_LT_OQ)) == 0xF {
+            let rx4 = round_pd_to_i32_exact(ux);
+            let mut out4 = [0i32; 4];
+            _mm_storeu_si128(out4.as_mut_ptr() as *mut __m128i, rx4);
+            *gx_tagged.add(i) = ((out4[0] as isize) << 1) | 1;
+            *gx_tagged.add(i + 1) = ((out4[1] as isize) << 1) | 1;
+            *gx_tagged.add(i + 2) = ((out4[2] as isize) << 1) | 1;
+            *gx_tagged.add(i + 3) = ((out4[3] as isize) << 1) | 1;
+        } else {
+            *gx_tagged.add(i) = ((fast_x_rounded_scalar(x0, origin_x, quantum) as isize) << 1) | 1;
+            *gx_tagged.add(i + 1) = ((fast_x_rounded_scalar(x1, origin_x, quantum) as isize) << 1) | 1;
+            *gx_tagged.add(i + 2) = ((fast_x_rounded_scalar(x2, origin_x, quantum) as isize) << 1) | 1;
+            *gx_tagged.add(i + 3) = ((fast_x_rounded_scalar(x3, origin_x, quantum) as isize) << 1) | 1;
+        }
+
+        let l0 = ((*ys_tagged.add(i)) >> 1) as i64;
+        let l1 = ((*ys_tagged.add(i + 1)) >> 1) as i64;
+        let l2 = ((*ys_tagged.add(i + 2)) >> 1) as i64;
+        let l3 = ((*ys_tagged.add(i + 3)) >> 1) as i64;
+        let a0 = l0.abs();
+        let a1 = l1.abs();
+        let a2 = l2.abs();
+        let a3 = l3.abs();
+        let b0 = (a0 >> 19) as usize;
+        let b1 = (a1 >> 19) as usize;
+        let b2 = (a2 >> 19) as usize;
+        let b3 = (a3 >> 19) as usize;
+        if b0 < MERC_BINS && b1 < MERC_BINS && b2 < MERC_BINS && b3 < MERC_BINS {
+            let (c0, c1, c2, c3, err, dl) = if b0 == b1 && b1 == b2 && b2 == b3 {
+                let off = b0 * MERC_STRIDE;
+                let center = ((b0 as i64) << 19) + 262_144;
+                let dl = _mm256_set_pd(
+                    (a3 - center) as f64,
+                    (a2 - center) as f64,
+                    (a1 - center) as f64,
+                    (a0 - center) as f64,
+                );
+                (
+                    _mm256_set1_pd(*tbl.get_unchecked(off)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 1)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 2)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 3)),
+                    _mm256_set1_pd(*tbl.get_unchecked(off + 4)),
+                    dl,
+                )
+            } else {
+                let o0 = b0 * MERC_STRIDE;
+                let o1 = b1 * MERC_STRIDE;
+                let o2 = b2 * MERC_STRIDE;
+                let o3 = b3 * MERC_STRIDE;
+                let dl = _mm256_set_pd(
+                    (a3 - (((b3 as i64) << 19) + 262_144)) as f64,
+                    (a2 - (((b2 as i64) << 19) + 262_144)) as f64,
+                    (a1 - (((b1 as i64) << 19) + 262_144)) as f64,
+                    (a0 - (((b0 as i64) << 19) + 262_144)) as f64,
+                );
+                (
+                    _mm256_set_pd(*tbl.get_unchecked(o3), *tbl.get_unchecked(o2), *tbl.get_unchecked(o1), *tbl.get_unchecked(o0)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 1), *tbl.get_unchecked(o2 + 1), *tbl.get_unchecked(o1 + 1), *tbl.get_unchecked(o0 + 1)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 2), *tbl.get_unchecked(o2 + 2), *tbl.get_unchecked(o1 + 2), *tbl.get_unchecked(o0 + 2)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 3), *tbl.get_unchecked(o2 + 3), *tbl.get_unchecked(o1 + 3), *tbl.get_unchecked(o0 + 3)),
+                    _mm256_set_pd(*tbl.get_unchecked(o3 + 4), *tbl.get_unchecked(o2 + 4), *tbl.get_unchecked(o1 + 4), *tbl.get_unchecked(o0 + 4)),
+                    dl,
+                )
+            };
+            let y0 = _mm256_add_pd(
+                c0,
+                _mm256_mul_pd(dl, _mm256_add_pd(c1, _mm256_mul_pd(dl, _mm256_add_pd(c2, _mm256_mul_pd(dl, c3))))),
+            );
+            let lat_d = _mm256_set_pd(l3 as f64, l2 as f64, l1 as f64, l0 as f64);
+            let y = _mm256_xor_pd(y0, _mm256_and_pd(lat_d, v_sign_bit));
+            let uy = _mm256_div_pd(_mm256_sub_pd(y, v_oy), v_q);
+            let t = _mm256_round_pd(uy, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            let d = _mm256_sub_pd(uy, t);
+            let ad = _mm256_and_pd(d, v_abs_mask);
+            let ge_h = _mm256_cmp_pd(ad, v_half, _CMP_GE_OQ);
+            let dist = _mm256_blendv_pd(ad, _mm256_sub_pd(v_one, ad), ge_h);
+            let eps = _mm256_add_pd(_mm256_div_pd(err, v_q), v_1e9);
+            let safe = _mm256_cmp_pd(dist, _mm256_sub_pd(v_half, eps), _CMP_LE_OQ);
+            let in_range = _mm256_cmp_pd(_mm256_and_pd(uy, v_abs_mask), v_lim, _CMP_LT_OQ);
+            if _mm256_movemask_pd(_mm256_and_pd(safe, in_range)) == 0xF {
+                let ge = _mm256_cmp_pd(d, v_half, _CMP_GE_OQ);
+                let le = _mm256_cmp_pd(d, v_nhalf, _CMP_LE_OQ);
+                let adj = _mm256_add_pd(
+                    _mm256_blendv_pd(v_zero, v_one, ge),
+                    _mm256_blendv_pd(v_zero, v_none, le),
+                );
+                let ry4 = _mm256_cvttpd_epi32(_mm256_add_pd(t, adj));
+                let mut out4 = [0i32; 4];
+                _mm_storeu_si128(out4.as_mut_ptr() as *mut __m128i, ry4);
+                *gy_tagged.add(i) = ((out4[0] as isize) << 1) | 1;
+                *gy_tagged.add(i + 1) = ((out4[1] as isize) << 1) | 1;
+                *gy_tagged.add(i + 2) = ((out4[2] as isize) << 1) | 1;
+                *gy_tagged.add(i + 3) = ((out4[3] as isize) << 1) | 1;
+                i += 4;
+                continue;
+            }
+        }
+        *gy_tagged.add(i) = ((fast_y_rounded_scalar(l0, origin_y, quantum, tbl) as isize) << 1) | 1;
+        *gy_tagged.add(i + 1) = ((fast_y_rounded_scalar(l1, origin_y, quantum, tbl) as isize) << 1) | 1;
+        *gy_tagged.add(i + 2) = ((fast_y_rounded_scalar(l2, origin_y, quantum, tbl) as isize) << 1) | 1;
+        *gy_tagged.add(i + 3) = ((fast_y_rounded_scalar(l3, origin_y, quantum, tbl) as isize) << 1) | 1;
+        i += 4;
+    }
+    while i < n {
+        let lon = ((*xs_tagged.add(i)) >> 1) as i64;
+        let lat = ((*ys_tagged.add(i)) >> 1) as i64;
+        *gx_tagged.add(i) = ((fast_x_rounded_scalar(lon, origin_x, quantum) as isize) << 1) | 1;
+        *gy_tagged.add(i) = ((fast_y_rounded_scalar(lat, origin_y, quantum, tbl) as isize) << 1) | 1;
+        i += 1;
+    }
+    }
+}
+
+#[cfg(test)]
+mod tier_proj_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_mercator_projection_matches_exact_reference() {
+        let tbl = merc_table();
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let n = 4099;
+        let mut lons = Vec::with_capacity(n);
+        let mut lats = Vec::with_capacity(n);
+        for i in 0..n {
+            let lon = if i % 7 == 0 {
+                ((next_u64() % 3_600_000_000) as i64 - 1_800_000_000) as i32
+            } else {
+                // Cluster in France-like bins
+                23_500_000 + ((next_u64() % 200_000) as i32 - 100_000)
+            };
+            let lat = if i % 7 == 0 {
+                ((next_u64() % 1_700_000_000) as i64 - 850_000_000) as i32
+            } else {
+                488_500_000 + ((next_u64() % 200_000) as i32 - 100_000)
+            };
+            lons.push(lon);
+            lats.push(lat);
+        }
+        let origin_x = 261_600.12345;
+        let origin_y = 6_249_500.6789;
+        let quantum = 0.07464553543474244;
+
+        let xs_tag: Vec<isize> = lons.iter().map(|&v| ((v as isize) << 1) | 1).collect();
+        let ys_tag: Vec<isize> = lats.iter().map(|&v| ((v as isize) << 1) | 1).collect();
+        let mut py_tag = vec![0isize; n];
+        let mut gx_tag = vec![0isize; n];
+        let mut gy_tag = vec![0isize; n];
+        unsafe {
+            osmk_project_y_tagged(ys_tag.as_ptr(), py_tag.as_mut_ptr(), n);
+            osmk_project_grid_tagged(
+                xs_tag.as_ptr(),
+                ys_tag.as_ptr(),
+                gx_tag.as_mut_ptr(),
+                gy_tag.as_mut_ptr(),
+                n,
+                origin_x,
+                origin_y,
+                quantum,
+            );
+        }
+        for i in 0..n {
+            let exp_py = round_to_i64(merc_y_of_lat_exact((lats[i] as f64) * 1e-7) / MERC_UNIT_M);
+            assert_eq!((py_tag[i] >> 1) as i64, exp_py, "proj_y mismatch at {i} lat={}", lats[i]);
+            let exp_gx = fast_x_rounded_scalar(lons[i] as i64, origin_x, quantum);
+            let exp_gy = round_to_i64((merc_y_of_lat_exact((lats[i] as f64) * 1e-7) - origin_y) / quantum);
+            assert_eq!((gx_tag[i] >> 1) as i64, exp_gx, "grid_x mismatch at {i}");
+            assert_eq!((gy_tag[i] >> 1) as i64, exp_gy, "grid_y mismatch at {i} lat={}", lats[i]);
+            assert_eq!(fast_y_rounded_scalar(lats[i] as i64, origin_y, quantum, tbl), exp_gy);
+        }
+        // Also test osmk_tier_snap_single_i32 on a simple square ring
+        let r_lons = [23_500_000i32, 23_501_000, 23_501_000, 23_500_000];
+        let r_lats = [488_500_000i32, 488_500_000, 488_501_000, 488_501_000];
+        let mut ox = [0isize; 4];
+        let mut oy = [0isize; 4];
+        let res = unsafe {
+            osmk_tier_snap_single_i32(
+                r_lons.as_ptr(),
+                r_lats.as_ptr(),
+                4,
+                origin_x,
+                origin_y,
+                quantum,
+                1 | 2 | 4,
+                0,
+                0,
+                100_000,
+                ox.as_mut_ptr(),
+                oy.as_mut_ptr(),
+            )
+        };
+        assert_eq!(res & 1, 1);
+        assert_eq!(res >> 3, 4);
+        assert_eq!((res >> 2) & 1, 1);
+        assert_eq!((res >> 1) & 1, 0);
+    }
+}
+
 #[cfg(test)]
 mod small_self_intersect_tests {
     use super::*;
