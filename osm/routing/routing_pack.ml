@@ -22,33 +22,49 @@ let hilbert_order xs ys =
    to count the points, so that the coordinates go straight into float32 arrays. *)
 let shapes ~frame ~edges ~edge_rows =
   let ne = Array.length edge_rows in
-  let scan f =
-    let row = ref 0 and e = ref 0 in
-    Q.scan edges
-    |> Q.select [ Route_tables.Edges.lons; Route_tables.Edges.lats ]
-    |> Q.iter_rows (fun r ->
-        if !e < ne && edge_rows.(!e) = !row then begin
-          f !e r;
-          incr e
-        end;
-        incr row)
-  in
   let first = Array1.create int32 c_layout (ne + 1) in
   let points = ref 0 in
-  scan (fun e r ->
-      first.{e} <- Int32.of_int !points;
-      points := !points + List.length (Row.get r Route_tables.Edges.lons));
+  let row = ref 0 and e = ref 0 in
+  Q.scan edges
+  |> Q.select [ Route_tables.Edges.lons ]
+  |> Q.iter_batches (fun b ->
+      let lons_v = Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lons) in
+      let len_b = Batch.length b in
+      for i = 0 to len_b - 1 do
+        if !e < ne && Array.unsafe_get edge_rows !e = !row then begin
+          first.{!e} <- Int32.of_int !points;
+          points := !points + (Slice.Int_list.row_end lons_v i - Slice.Int_list.row_start lons_v i);
+          incr e
+        end;
+        incr row
+      done);
   first.{ne} <- Int32.of_int !points;
   let xy = Array1.create float32 c_layout (2 * !points) in
   let k = ref 0 in
-  scan (fun _ r ->
-      List.iter2
-        (fun lon lat ->
-          xy.{2 * !k} <- Map_pack.x_of_lon frame lon;
-          xy.{(2 * !k) + 1} <- Map_pack.y_of_lat frame lat;
-          incr k)
-        (Row.get r Route_tables.Edges.lons)
-        (Row.get r Route_tables.Edges.lats));
+  row := 0;
+  e := 0;
+  Q.scan edges
+  |> Q.select [ Route_tables.Edges.lons; Route_tables.Edges.lats ]
+  |> Q.iter_batches (fun b ->
+      let lons_v = Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lons) in
+      let lats_v = Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lats) in
+      let len_b = Batch.length b in
+      for i = 0 to len_b - 1 do
+        if !e < ne && Array.unsafe_get edge_rows !e = !row then begin
+          let x0 = Slice.Int_list.row_start lons_v i and x1 = Slice.Int_list.row_end lons_v i in
+          let y0 = Slice.Int_list.row_start lats_v i in
+          for p = 0 to x1 - x0 - 1 do
+            let lon = Slice.Int_list.elem lons_v (x0 + p) in
+            let lat = Slice.Int_list.elem lats_v (y0 + p) in
+            let kk = !k in
+            xy.{2 * kk} <- Map_pack.x_of_lon frame lon;
+            xy.{(2 * kk) + 1} <- Map_pack.y_of_lat frame lat;
+            k := kk + 1
+          done;
+          incr e
+        end;
+        incr row
+      done);
   (first, xy, !points)
 
 (* The segments (point [k] to [k + 1] within an edge), in Hilbert order of their

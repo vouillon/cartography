@@ -27,24 +27,19 @@ let build ~vertices ~edges =
   let n = Table.length vertices in
   let lon = Array.make n 0 and lat = Array.make n 0 in
   Q.scan vertices
-  |> Q.iter_rows (fun r ->
-      let v = Row.get r Vertices.vertex in
-      lon.(v) <- Row.get r Vertices.lon;
-      lat.(v) <- Row.get r Vertices.lat);
+  |> Q.iter_batches (fun b ->
+      let vv = Slice.Int.of_slice (Batch.column b Vertices.vertex) in
+      let lonv = Slice.Int.of_slice (Batch.column b Vertices.lon) in
+      let latv = Slice.Int.of_slice (Batch.column b Vertices.lat) in
+      for i = 0 to Batch.length b - 1 do
+        let v = Slice.Int.get vv i in
+        lon.(v) <- Slice.Int.get lonv i;
+        lat.(v) <- Slice.Int.get latv i
+      done);
   let profiles = Array.of_list Profile.all in
   let np = Array.length profiles in
-  let w = Array.make np inf in
-  (* The weights of an edge in direction [d] into [w]; whether any is open. *)
-  let weights r d =
-    let any = ref false in
-    Array.iteri
-      (fun k p ->
-        let x = Option.value (Row.get_opt r (Edges.time p d)) ~default:inf in
-        w.(k) <- x;
-        if x <> inf then any := true)
-      profiles;
-    !any
-  in
+  let fwd_exprs = Array.map (fun p -> Edges.time p Profile.Forward) profiles in
+  let bwd_exprs = Array.map (fun p -> Edges.time p Profile.Backward) profiles in
   let directions = [ (Profile.Forward, 0); (Profile.Backward, 1) ] in
   (* Only the columns used: a scan of the whole table decoded the shapes too (France:
      the graph took 8 GB to build, near the cap of the routing pack's cgroup). *)
@@ -55,25 +50,52 @@ let build ~vertices ~edges =
     in
     Q.scan edges |> Q.select (List.fold_right (fun e acc -> Exprs.(e :: acc)) ints Exprs.[])
   in
-  let ends r rev =
-    let s = Row.get r Edges.source and t = Row.get r Edges.target in
-    if rev = 0 then (s, t) else (t, s)
+  let w = Array.make np inf in
+  let[@inline] any_open (cols : Slice.Int.view array) i =
+    let any = ref false in
+    for k = 0 to np - 1 do
+      let c = Array.unsafe_get cols k in
+      if (not (Slice.Int.is_null c i)) && Slice.Int.get c i <> inf then any := true
+    done;
+    !any
+  in
+  let[@inline] load_weights (cols : Slice.Int.view array) i =
+    let any = ref false in
+    for k = 0 to np - 1 do
+      let c = Array.unsafe_get cols k in
+      let x = if Slice.Int.is_null c i then inf else Slice.Int.get c i in
+      Array.unsafe_set w k x;
+      if x <> inf then any := true
+    done;
+    !any
   in
   (* Pass 1: out-degrees, kept rows, total length. *)
   let first_out = Array.make (n + 1) 0 and total = ref 0 and kept_rows = ref 0 in
   scan_edges ()
-  |> Q.iter_rows (fun r ->
-      total := !total + Row.get r Edges.length_dm;
-      let kept = ref false in
-      List.iter
-        (fun (d, rev) ->
-          if weights r d then begin
-            kept := true;
-            let tail, _ = ends r rev in
-            first_out.(tail + 1) <- first_out.(tail + 1) + 1
-          end)
-        directions;
-      if !kept then incr kept_rows);
+  |> Q.iter_batches (fun b ->
+      let srcv = Slice.Int.of_slice (Batch.column b Edges.source) in
+      let dstv = Slice.Int.of_slice (Batch.column b Edges.target) in
+      let lenv = Slice.Int.of_slice (Batch.column b Edges.length_dm) in
+      let fwd = Array.map (fun e -> Slice.Int.of_slice (Batch.column b e)) fwd_exprs in
+      let bwd = Array.map (fun e -> Slice.Int.of_slice (Batch.column b e)) bwd_exprs in
+      let len_b = Batch.length b in
+      let tot = ref !total and kr = ref !kept_rows in
+      for i = 0 to len_b - 1 do
+        tot := !tot + Slice.Int.get lenv i;
+        let open_f = any_open fwd i in
+        let open_b = any_open bwd i in
+        if open_f then begin
+          let tail = Slice.Int.get srcv i in
+          first_out.(tail + 1) <- first_out.(tail + 1) + 1
+        end;
+        if open_b then begin
+          let tail = Slice.Int.get dstv i in
+          first_out.(tail + 1) <- first_out.(tail + 1) + 1
+        end;
+        if open_f || open_b then incr kr
+      done;
+      total := !tot;
+      kept_rows := !kr);
   for u = 0 to n - 1 do
     first_out.(u + 1) <- first_out.(u + 1) + first_out.(u)
   done;
@@ -85,27 +107,46 @@ let build ~vertices ~edges =
   let edge_rows = Array.make !kept_rows 0 in
   let row = ref 0 and e = ref 0 in
   scan_edges ()
-  |> Q.iter_rows (fun r ->
-      let len = Row.get r Edges.length_dm in
-      let kept = ref false in
-      List.iter
-        (fun (d, rev) ->
-          if weights r d then begin
-            kept := true;
-            let tail, h = ends r rev in
-            let a = next.(tail) in
-            next.(tail) <- a + 1;
-            head.(a) <- h;
-            length.(a) <- len;
-            arc_edge.(a) <- (2 * !e) + rev;
-            Array.iteri (fun k x -> metrics.(k).(a) <- x) w
-          end)
-        directions;
-      if !kept then begin
-        edge_rows.(!e) <- !row;
-        incr e
-      end;
-      incr row);
+  |> Q.iter_batches (fun b ->
+      let srcv = Slice.Int.of_slice (Batch.column b Edges.source) in
+      let dstv = Slice.Int.of_slice (Batch.column b Edges.target) in
+      let lenv = Slice.Int.of_slice (Batch.column b Edges.length_dm) in
+      let fwd = Array.map (fun expr -> Slice.Int.of_slice (Batch.column b expr)) fwd_exprs in
+      let bwd = Array.map (fun expr -> Slice.Int.of_slice (Batch.column b expr)) bwd_exprs in
+      let len_b = Batch.length b in
+      for i = 0 to len_b - 1 do
+        let len = Slice.Int.get lenv i in
+        let kept = ref false in
+        if load_weights fwd i then begin
+          kept := true;
+          let tail = Slice.Int.get srcv i and h = Slice.Int.get dstv i in
+          let a = next.(tail) in
+          next.(tail) <- a + 1;
+          Array.unsafe_set head a h;
+          Array.unsafe_set length a len;
+          Array.unsafe_set arc_edge a (2 * !e);
+          for k = 0 to np - 1 do
+            Array.unsafe_set (Array.unsafe_get metrics k) a (Array.unsafe_get w k)
+          done
+        end;
+        if load_weights bwd i then begin
+          kept := true;
+          let tail = Slice.Int.get dstv i and h = Slice.Int.get srcv i in
+          let a = next.(tail) in
+          next.(tail) <- a + 1;
+          Array.unsafe_set head a h;
+          Array.unsafe_set length a len;
+          Array.unsafe_set arc_edge a ((2 * !e) + 1);
+          for k = 0 to np - 1 do
+            Array.unsafe_set (Array.unsafe_get metrics k) a (Array.unsafe_get w k)
+          done
+        end;
+        if !kept then begin
+          Array.unsafe_set edge_rows !e !row;
+          incr e
+        end;
+        incr row
+      done);
   {
     lon;
     lat;
