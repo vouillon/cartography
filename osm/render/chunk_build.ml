@@ -108,16 +108,11 @@ let point_layout ~cls ~closed parts =
   !n
 
 let[@inline always] point_layout_sub_i32 ~cls ~closed (parts : Engine_buffer.int32s) p0 np =
-  let module A = Bigarray.Array1 in
-  let extra = if closed then if Style.has_stroke cls then 2 else 0 else 1 in
-  let n = ref 0 in
-  for k = 0 to np - 1 do
-    n :=
-      !n
-      + (Int32.to_int (A.unsafe_get parts (p0 + k + 1)) - Int32.to_int (A.unsafe_get parts (p0 + k)))
-      + extra
-  done;
-  !n
+  if np <= 0 then 0
+  else
+    let module A = Bigarray.Array1 in
+    let extra = if closed then if Style.has_stroke cls then 2 else 0 else 1 in
+    (Int32.to_int (A.unsafe_get parts (p0 + np)) - Int32.to_int (A.unsafe_get parts p0)) + (np * extra)
 
 (* ---- Features read from a tier table ---- *)
 
@@ -559,7 +554,7 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
           let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
           let t0 = i32_get cm (o_toff + fi) in
           let nt = i32_get cm (o_toff + fi + 1) - t0 in
-          let need_at = nt > 0 && not (is_raw && np > 0 && i32_get c_parts p0 = 0) in
+          let need_at = nt > 0 && not ((is_raw || np = 1) && np > 0 && i32_get c_parts p0 = 0) in
           let at =
             if need_at then begin
               if Array.length !at_buf < nv then at_buf := Array.make nv 0;
@@ -572,29 +567,60 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
           (match layout with
           | Raw ->
               let do_part a e =
-                Array.unsafe_set part_lens !cur_pl (e - a);
+                let len_p = e - a in
+                Array.unsafe_set part_lens !cur_pl len_p;
                 cur_pl := !cur_pl + 1;
                 nparts := !nparts + 1;
-                for v = a to e - 1 do
-                  if need_at then Array.unsafe_set at v !cur_p;
-                  cur_p := !cur_p + 1;
-                  let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
-                  if !first then begin
-                    Array.unsafe_set anchors (2 * k) (x - !ax);
-                    Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
-                    ax := x;
-                    ay := y;
-                    first := false
+                if len_p > 0 then begin
+                  let v_start =
+                    if !first then begin
+                      if need_at then Array.unsafe_set at a !cur_p;
+                      let x = i32_get c_ixs (v0 + a) - oxq and y = i32_get c_iys (v0 + a) - oyq in
+                      Array.unsafe_set anchors (2 * k) (x - !ax);
+                      Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
+                      ax := x;
+                      ay := y;
+                      px := x;
+                      py := y;
+                      first := false;
+                      if need_at then cur_p := !cur_p + 1;
+                      a + 1
+                    end
+                    else a
+                  in
+                  let mutable_px = ref !px and mutable_py = ref !py in
+                  let di = ref !cur_dl in
+                  if not need_at then begin
+                    for v = v_start to e - 1 do
+                      let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
+                      let d = !di in
+                      Array.unsafe_set deltas d (x - !mutable_px);
+                      Array.unsafe_set deltas (d + 1) (y - !mutable_py);
+                      di := d + 2;
+                      mutable_px := x;
+                      mutable_py := y
+                    done;
+                    cur_p := !cur_p + len_p
                   end
                   else begin
-                    let di = !cur_dl in
-                    Array.unsafe_set deltas di (x - !px);
-                    Array.unsafe_set deltas (di + 1) (y - !py);
-                    cur_dl := di + 2
+                    let cp = ref !cur_p in
+                    for v = v_start to e - 1 do
+                      Array.unsafe_set at v !cp;
+                      cp := !cp + 1;
+                      let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
+                      let d = !di in
+                      Array.unsafe_set deltas d (x - !mutable_px);
+                      Array.unsafe_set deltas (d + 1) (y - !mutable_py);
+                      di := d + 2;
+                      mutable_px := x;
+                      mutable_py := y
+                    done;
+                    cur_p := !cp
                   end;
-                  px := x;
-                  py := y
-                done
+                  cur_dl := !di;
+                  px := !mutable_px;
+                  py := !mutable_py
+                end
               in
               if raw_ring_parts then
                 for r = 0 to np - 1 do
@@ -606,29 +632,60 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
               let extra_pts = if closed then 2 else 1 in
               for r = 0 to np - 1 do
                 let a = i32_get c_parts (p0 + r) and e = i32_get c_parts (p0 + r + 1) in
-                Array.unsafe_set part_lens !cur_pl (e - a + if closing then 1 else 0);
+                let len_p = e - a in
+                Array.unsafe_set part_lens !cur_pl (len_p + if closing then 1 else 0);
                 cur_pl := !cur_pl + 1;
                 nparts := !nparts + 1;
-                for v = a to e - 1 do
-                  if need_at then Array.unsafe_set at v !cur_p;
-                  cur_p := !cur_p + 1;
-                  let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
-                  if !first then begin
-                    Array.unsafe_set anchors (2 * k) (x - !ax);
-                    Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
-                    ax := x;
-                    ay := y;
-                    first := false
+                if len_p > 0 then begin
+                  let v_start =
+                    if !first then begin
+                      if need_at then Array.unsafe_set at a !cur_p;
+                      let x = i32_get c_ixs (v0 + a) - oxq and y = i32_get c_iys (v0 + a) - oyq in
+                      Array.unsafe_set anchors (2 * k) (x - !ax);
+                      Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
+                      ax := x;
+                      ay := y;
+                      px := x;
+                      py := y;
+                      first := false;
+                      if need_at then cur_p := !cur_p + 1;
+                      a + 1
+                    end
+                    else a
+                  in
+                  let mutable_px = ref !px and mutable_py = ref !py in
+                  let di = ref !cur_dl in
+                  if not need_at then begin
+                    for v = v_start to e - 1 do
+                      let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
+                      let d = !di in
+                      Array.unsafe_set deltas d (x - !mutable_px);
+                      Array.unsafe_set deltas (d + 1) (y - !mutable_py);
+                      di := d + 2;
+                      mutable_px := x;
+                      mutable_py := y
+                    done;
+                    cur_p := !cur_p + len_p
                   end
                   else begin
-                    let di = !cur_dl in
-                    Array.unsafe_set deltas di (x - !px);
-                    Array.unsafe_set deltas (di + 1) (y - !py);
-                    cur_dl := di + 2
+                    let cp = ref !cur_p in
+                    for v = v_start to e - 1 do
+                      Array.unsafe_set at v !cp;
+                      cp := !cp + 1;
+                      let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
+                      let d = !di in
+                      Array.unsafe_set deltas d (x - !mutable_px);
+                      Array.unsafe_set deltas (d + 1) (y - !mutable_py);
+                      di := d + 2;
+                      mutable_px := x;
+                      mutable_py := y
+                    done;
+                    cur_p := !cp
                   end;
-                  px := x;
-                  py := y
-                done;
+                  cur_dl := !di;
+                  px := !mutable_px;
+                  py := !mutable_py
+                end;
                 if closing then begin
                   let x = i32_get c_ixs (v0 + a) - oxq and y = i32_get c_iys (v0 + a) - oyq in
                   let di = !cur_dl in
@@ -1472,54 +1529,102 @@ let build ?(options = default_options) db tables ~manifest ~data =
                     let s_ixs = Engine_buffer.create Engine_buffer.int32 !v_tot in
                     let s_iys = Engine_buffer.create Engine_buffer.int32 !v_tot in
                     let s_parts = Engine_buffer.create Engine_buffer.int32 !p_tot in
-                    for k = 0 to len - 1 do
-                      let i = lo + k in
-                      let v0 = i32_get sm (o_voff + k) in
-                      let nv = i32_get sm (o_voff + k + 1) - v0 in
-                      let x_lo = Slice.Int_list.row_start v_lons i in
-                      let y_lo = Slice.Int_list.row_start v_lats i in
-                      if Slice.Int_list.row_end v_lats i - y_lo <> nv then invalid_arg "Chunk_build.int_box";
-                      if nv = 0 then begin
-                        Array.unsafe_set s_bx0 k infinity;
-                        Array.unsafe_set s_by0 k infinity;
-                        Array.unsafe_set s_bx1 k neg_infinity;
-                        Array.unsafe_set s_by1 k neg_infinity
-                      end
-                      else begin
-                        let x0_v = Slice.Int_list.elem v_lons x_lo in
-                        let y0_v = Slice.Int_list.elem v_lats y_lo in
-                        if not (fits_i32 x0_v && fits_i32 y0_v) then
-                          invalid_arg "Chunk_build: coord out of int32 range";
-                        i32_set s_ixs v0 x0_v;
-                        i32_set s_iys v0 y0_v;
-                        let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
-                        for j = 1 to nv - 1 do
-                          let x = Slice.Int_list.elem v_lons (x_lo + j) in
-                          let y = Slice.Int_list.elem v_lats (y_lo + j) in
-                          if not (fits_i32 x && fits_i32 y) then
-                            invalid_arg "Chunk_build: coord out of int32 range";
-                          i32_set s_ixs (v0 + j) x;
-                          i32_set s_iys (v0 + j) y;
-                          if x < !x0 then x0 := x;
-                          if x > !x1 then x1 := x;
-                          if y < !y0 then y0 := y;
-                          if y > !y1 then y1 := y
-                        done;
-                        Array.unsafe_set s_bx0 k (float !x0);
-                        Array.unsafe_set s_by0 k (float !y0);
-                        Array.unsafe_set s_bx1 k (float !x1);
-                        Array.unsafe_set s_by1 k (float !y1)
-                      end;
-                      let p0 = i32_get sm (o_poff + k) in
-                      let p_len = i32_get sm (o_poff + k + 1) - p0 in
-                      let p_lo = Slice.Int_list.row_start v_parts i in
-                      for j = 0 to p_len - 1 do
-                        i32_set s_parts (p0 + j) (Slice.Int_list.elem v_parts (p_lo + j))
-                      done;
-                      let cls = i32_get sm (o_cls + k) in
-                      let closed = i32_get sm (o_flags + k) land 1 <> 0 in
-                      i32_set sm (o_pts + k) (point_layout_sub_i32 ~cls ~closed s_parts p0 (p_len - 1))
-                    done;
+                    (match (Slice.Int_list.elems v_lons, Slice.Int_list.elems v_lats, Slice.Int_list.elems v_parts) with
+                    | Slice.Int_list.I32 lons_b, Slice.Int_list.I32 lats_b, Slice.Int_list.I32 parts_b
+                      when len > 0
+                           && Slice.Int_list.row_end v_lons (lo + len - 1) - Slice.Int_list.row_start v_lons lo = !v_tot
+                           && Slice.Int_list.row_end v_lats (lo + len - 1) - Slice.Int_list.row_start v_lats lo = !v_tot
+                           && Slice.Int_list.row_end v_parts (lo + len - 1) - Slice.Int_list.row_start v_parts lo = !p_tot
+                      ->
+                        if !v_tot > 0 then begin
+                          Engine_buffer.unsafe_blit_i32 lons_b (Slice.Int_list.row_start v_lons lo) s_ixs 0 !v_tot;
+                          Engine_buffer.unsafe_blit_i32 lats_b (Slice.Int_list.row_start v_lats lo) s_iys 0 !v_tot
+                        end;
+                        if !p_tot > 0 then
+                          Engine_buffer.unsafe_blit_i32 parts_b (Slice.Int_list.row_start v_parts lo) s_parts 0 !p_tot;
+                        for k = 0 to len - 1 do
+                          let i = lo + k in
+                          let v0 = i32_get sm (o_voff + k) in
+                          let v1 = i32_get sm (o_voff + k + 1) in
+                          let nv = v1 - v0 in
+                          if Slice.Int_list.row_end v_lats i - Slice.Int_list.row_start v_lats i <> nv then
+                            invalid_arg "Chunk_build.int_box";
+                          if nv = 0 then begin
+                            Array.unsafe_set s_bx0 k infinity;
+                            Array.unsafe_set s_by0 k infinity;
+                            Array.unsafe_set s_bx1 k neg_infinity;
+                            Array.unsafe_set s_by1 k neg_infinity
+                          end
+                          else begin
+                            let x0_v = i32_get s_ixs v0 and y0_v = i32_get s_iys v0 in
+                            let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
+                            for idx = v0 + 1 to v1 - 1 do
+                              let x = i32_get s_ixs idx and y = i32_get s_iys idx in
+                              if x < !x0 then x0 := x;
+                              if x > !x1 then x1 := x;
+                              if y < !y0 then y0 := y;
+                              if y > !y1 then y1 := y
+                            done;
+                            Array.unsafe_set s_bx0 k (float !x0);
+                            Array.unsafe_set s_by0 k (float !y0);
+                            Array.unsafe_set s_bx1 k (float !x1);
+                            Array.unsafe_set s_by1 k (float !y1)
+                          end;
+                          let p0 = i32_get sm (o_poff + k) in
+                          let p_len = i32_get sm (o_poff + k + 1) - p0 in
+                          let cls = i32_get sm (o_cls + k) in
+                          let closed = i32_get sm (o_flags + k) land 1 <> 0 in
+                          i32_set sm (o_pts + k) (point_layout_sub_i32 ~cls ~closed s_parts p0 (p_len - 1))
+                        done
+                    | _ ->
+                        for k = 0 to len - 1 do
+                          let i = lo + k in
+                          let v0 = i32_get sm (o_voff + k) in
+                          let nv = i32_get sm (o_voff + k + 1) - v0 in
+                          let x_lo = Slice.Int_list.row_start v_lons i in
+                          let y_lo = Slice.Int_list.row_start v_lats i in
+                          if Slice.Int_list.row_end v_lats i - y_lo <> nv then invalid_arg "Chunk_build.int_box";
+                          if nv = 0 then begin
+                            Array.unsafe_set s_bx0 k infinity;
+                            Array.unsafe_set s_by0 k infinity;
+                            Array.unsafe_set s_bx1 k neg_infinity;
+                            Array.unsafe_set s_by1 k neg_infinity
+                          end
+                          else begin
+                            let x0_v = Slice.Int_list.elem v_lons x_lo in
+                            let y0_v = Slice.Int_list.elem v_lats y_lo in
+                            if not (fits_i32 x0_v && fits_i32 y0_v) then
+                              invalid_arg "Chunk_build: coord out of int32 range";
+                            i32_set s_ixs v0 x0_v;
+                            i32_set s_iys v0 y0_v;
+                            let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
+                            for j = 1 to nv - 1 do
+                              let x = Slice.Int_list.elem v_lons (x_lo + j) in
+                              let y = Slice.Int_list.elem v_lats (y_lo + j) in
+                              if not (fits_i32 x && fits_i32 y) then
+                                invalid_arg "Chunk_build: coord out of int32 range";
+                              i32_set s_ixs (v0 + j) x;
+                              i32_set s_iys (v0 + j) y;
+                              if x < !x0 then x0 := x;
+                              if x > !x1 then x1 := x;
+                              if y < !y0 then y0 := y;
+                              if y > !y1 then y1 := y
+                            done;
+                            Array.unsafe_set s_bx0 k (float !x0);
+                            Array.unsafe_set s_by0 k (float !y0);
+                            Array.unsafe_set s_bx1 k (float !x1);
+                            Array.unsafe_set s_by1 k (float !y1)
+                          end;
+                          let p0 = i32_get sm (o_poff + k) in
+                          let p_len = i32_get sm (o_poff + k + 1) - p0 in
+                          let p_lo = Slice.Int_list.row_start v_parts i in
+                          for j = 0 to p_len - 1 do
+                            i32_set s_parts (p0 + j) (Slice.Int_list.elem v_parts (p_lo + j))
+                          done;
+                          let cls = i32_get sm (o_cls + k) in
+                          let closed = i32_get sm (o_flags + k) land 1 <> 0 in
+                          i32_set sm (o_pts + k) (point_layout_sub_i32 ~cls ~closed s_parts p0 (p_len - 1))
+                        done);
                     let s_tris =
                       if not !has_any_fill then begin
                         for k = 1 to len do
