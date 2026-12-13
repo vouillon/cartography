@@ -21,6 +21,16 @@ val on_cleanup : t -> (unit -> unit) -> unit
 val path : t -> string -> string
 (** A fresh path in the scratch directory, its name starting with the given prefix. *)
 
+type writer
+(** A scratch run file handle managed by an LRU-bounded open-FD pool so queries with
+    hundreds of spilled stores never exhaust [ulimit -n]. *)
+
+val max_open_writers : int
+val create_writer : t -> string -> writer
+val with_writer : writer -> (Out_channel.t -> 'a) -> 'a
+val close_writer : writer -> unit
+val open_writers : t -> int
+
 val account : t -> int -> unit
 (** Records bytes written to ([n > 0]) or removed from ([n < 0]) the scratch space. *)
 

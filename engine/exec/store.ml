@@ -1,4 +1,5 @@
-module CF = Engine_storage.Column_file
+module Page = Engine_storage.Page
+module Words = Engine_storage.Words
 
 let columns_bytes (cols : Column.any array) =
   Array.fold_left (fun n (Column.Any c) -> n + Column.bytes c) 0 cols
@@ -9,18 +10,32 @@ let columns_length (cols : Column.any array) =
     let (Column.Any c) = cols.(0) in
     Column.length c
 
-(* Chunks on disk: one column file per column, one page per chunk. Dictionaries stay
-   in memory, per chunk and column: strings are spilled as codes and read back with
-   the same dictionary, never recoded. *)
+let i32_zone = Some (Int64.of_int32 Int32.min_int, Int64.of_int32 Int32.max_int)
+
+let is_i32_col (Column.Any c) = match Column.data c with Column.Ints32 _ -> true | _ -> false
+
+(* Chunks on disk: all columns of a store are multiplexed sequentially into ONE run file
+   managed by [Scratch.writer] (bounded open-FD pool while writing, single [mmap] VMA and
+   zero open FDs while reading). Dictionaries stay in memory per chunk and column so
+   strings are spilled as codes and read back with the same dictionary, never recoded. *)
+type chunk_meta = {
+  offsets : int array;  (** Word offset of each column's page in the run file. *)
+  word_lens : int array;  (** Word length of each column's page. *)
+  is_i32 : bool array;  (** Whether the column was stored as [Ints32] (for zero-copy decode). *)
+  dicts : Dict.t option array;
+  rows : int;
+}
+
 type disk = {
-  dir : string;
-  mutable writers : CF.writer array option;
-  mutable files : CF.t array option;
-  mutable dicts : Dict.t option array list;  (** Per chunk, in reverse. *)
-  mutable dicts_arr : Dict.t option array array;
+  path : string;
+  writer : Scratch.writer;
+  scratch_buf : Words.t;  (** Reused for single-piece serial writes. *)
+  mutable written : int;  (** Total 64-bit words written to [path]. *)
+  mutable words : Engine_buffer.int64s option;  (** Mapped run file once closed. *)
+  mutable chunks : chunk_meta list;  (** Per chunk, in reverse. *)
+  mutable chunks_arr : chunk_meta array;
   mutable firsts : Column.any array list;  (** Per chunk 1-row key snapshots, in reverse. *)
   mutable firsts_arr : Column.any array array;
-  mutable lengths : int list;
   mutable count : int;
   mutable bytes : int;
 }
@@ -87,23 +102,18 @@ let disk t =
   match t.disk with
   | Some d -> d
   | None ->
-      let dir = Scratch.path t.scratch "run" in
-      Unix.mkdir dir 0o755;
-      let writers =
-        Array.mapi
-          (fun j _ -> CF.create ~scratch:true (Filename.concat dir (string_of_int j)))
-          t.types
-      in
+      let path = Scratch.path t.scratch "run" in
       let d =
         {
-          dir;
-          writers = Some writers;
-          files = None;
-          dicts = [];
-          dicts_arr = [||];
+          path;
+          writer = Scratch.create_writer t.scratch path;
+          scratch_buf = Words.create ();
+          written = 0;
+          words = None;
+          chunks = [];
+          chunks_arr = [||];
           firsts = [];
           firsts_arr = [||];
-          lengths = [];
           count = 0;
           bytes = 0;
         }
@@ -127,22 +137,61 @@ let capture_first keys (cols : Column.any array) =
       List.iter (fun p -> a.(p) <- copy p) rest;
       a
 
-let write_encoded_piece t d (cols : Column.any array) (pages : CF.encoded_page array) =
-  let ws = Option.get d.writers in
-  Array.iteri (fun j p -> CF.write_encoded ws.(j) p) pages;
-  d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+let write_encoded_piece t d (cols : Column.any array) (bufs : Words.t array) =
+  let ncols = Array.length cols in
+  let offsets = Array.make ncols 0 in
+  let word_lens = Array.make ncols 0 in
+  Scratch.with_writer d.writer (fun oc ->
+      for j = 0 to ncols - 1 do
+        let w = Array.unsafe_get bufs j in
+        let n = Words.length w in
+        Array.unsafe_set offsets j d.written;
+        Array.unsafe_set word_lens j n;
+        Words.output oc w;
+        d.written <- d.written + n
+      done);
+  let meta =
+    {
+      offsets;
+      word_lens;
+      is_i32 = Array.map is_i32_col cols;
+      dicts = Array.map (fun (Column.Any c) -> Column.dict c) cols;
+      rows = columns_length cols;
+    }
+  in
+  d.chunks <- meta :: d.chunks;
   if not (List.is_empty t.first_keys) then
     d.firsts <- capture_first t.first_keys cols :: d.firsts;
-  d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
 
 let write_piece t d (cols : Column.any array) =
-  let ws = Option.get d.writers in
-  Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
-  d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+  let ncols = Array.length cols in
+  let offsets = Array.make ncols 0 in
+  let word_lens = Array.make ncols 0 in
+  let buf = d.scratch_buf in
+  Scratch.with_writer d.writer (fun oc ->
+      for j = 0 to ncols - 1 do
+        let (Column.Any c) = Array.unsafe_get cols j in
+        Words.clear buf;
+        ignore (Page.encode_with_stats ~fast:true buf c : int * (int64 * int64) option);
+        let n = Words.length buf in
+        Array.unsafe_set offsets j d.written;
+        Array.unsafe_set word_lens j n;
+        Words.output oc buf;
+        d.written <- d.written + n
+      done);
+  let meta =
+    {
+      offsets;
+      word_lens;
+      is_i32 = Array.map is_i32_col cols;
+      dicts = Array.map (fun (Column.Any c) -> Column.dict c) cols;
+      rows = columns_length cols;
+    }
+  in
+  d.chunks <- meta :: d.chunks;
   if not (List.is_empty t.first_keys) then
     d.firsts <- capture_first t.first_keys cols :: d.firsts;
-  d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
 
 let split_pieces (cols : Column.any array) =
@@ -185,11 +234,10 @@ let spill t =
       if np > 1 then begin
         let ncols = Array.length (Array.unsafe_get pieces 0) in
         let free_lock = Mutex.create () in
-        let free_bufs : Engine_storage.Words.t array Queue.t = Queue.create () in
+        let free_bufs : Words.t array Queue.t = Queue.create () in
         let acquire () =
           Mutex.protect free_lock (fun () ->
-              if Queue.is_empty free_bufs then
-                Array.init ncols (fun _ -> Engine_storage.Words.create ())
+              if Queue.is_empty free_bufs then Array.init ncols (fun _ -> Words.create ())
               else Queue.pop free_bufs)
         in
         let release bufs = Mutex.protect free_lock (fun () -> Queue.push bufs free_bufs) in
@@ -197,16 +245,16 @@ let spill t =
           (fun k ->
             let cols = Array.unsafe_get pieces k in
             let bufs = acquire () in
-            let pages =
-              Array.mapi
-                (fun j (Column.Any c) ->
-                  CF.encode_page ~scratch:true ~buf:(Array.unsafe_get bufs j) c)
-                cols
-            in
-            (pages, bufs))
-          (fun k (pages, bufs) ->
+            for j = 0 to ncols - 1 do
+              let (Column.Any c) = Array.unsafe_get cols j in
+              let buf = Array.unsafe_get bufs j in
+              Words.clear buf;
+              ignore (Page.encode_with_stats ~fast:true buf c : int * (int64 * int64) option)
+            done;
+            bufs)
+          (fun k bufs ->
             let cols = Array.unsafe_get pieces k in
-            write_encoded_piece t d cols pages;
+            write_encoded_piece t d cols bufs;
             Array.unsafe_set pieces k [||];
             release bufs)
       end
@@ -257,8 +305,18 @@ let add_to_disk t (cols : Column.any array) =
     t.rows <- t.rows + n
   end
 
+let map_run path nwords =
+  if nwords = 0 then Engine_buffer.create Engine_buffer.int64 0
+  else
+    let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        Bigarray.array1_of_genarray
+          (Unix.map_file fd Bigarray.int64 Bigarray.c_layout false [| nwords |]))
+
 (* Once closed, a store is only read: several domains may read it at once (the chunks
-   in memory are an array, the files mapped). *)
+   in memory are an array, the single multiplexed run file is mapped and its FD closed). *)
 let close t =
   if not t.closed then begin
     t.closed <- true;
@@ -270,13 +328,13 @@ let close t =
     match t.disk with
     | None -> ()
     | Some d ->
-        Option.iter (Array.iter CF.close) d.writers;
-        d.writers <- None;
-        let names = Array.mapi (fun j _ -> Filename.concat d.dir (string_of_int j)) t.types in
-        d.bytes <- Array.fold_left (fun n f -> n + (Unix.stat f).st_size) 0 names;
+        Scratch.close_writer d.writer;
+        Words.clear d.scratch_buf;
+        d.bytes <- d.written * 8;
         Scratch.account t.scratch d.bytes;
-        d.files <- Some (Array.map (CF.open_ ~scratch:true) names);
-        d.dicts_arr <- Array.of_list (List.rev d.dicts);
+        if d.count > 0 then d.words <- Some (map_run d.path d.written);
+        d.chunks_arr <- Array.of_list (List.rev d.chunks);
+        d.chunks <- [];
         if not (List.is_empty t.first_keys) then begin
           d.firsts_arr <- Array.of_list (List.rev d.firsts);
           d.firsts <- []
@@ -289,12 +347,19 @@ let chunk_lengths t =
   | Some (table, _) ->
       let n = Table.chunk_count table in
       Array.init n (fun i ->
-          (if i + 1 < n then Table.chunk_start table (i + 1) else Table.length table) - Table.chunk_start table i)
+          (if i + 1 < n then Table.chunk_start table (i + 1) else Table.length table)
+          - Table.chunk_start table i)
   | None ->
-      let disk = match t.disk with None -> [] | Some d -> List.rev d.lengths in
-      Array.of_list (disk @ List.rev_map columns_length t.mem)
+      let disk =
+        match t.disk with
+        | None -> [||]
+        | Some d -> Array.map (fun (m : chunk_meta) -> m.rows) d.chunks_arr
+      in
+      let mem = Array.map columns_length t.mem_arr in
+      Array.append disk mem
 
 let disk_chunks t = match t.disk with None -> 0 | Some d -> d.count
+
 let chunk_count t =
   match t.source with
   | Some (table, _) -> Table.chunk_count table
@@ -304,15 +369,20 @@ let chunk_count t =
 
 let no_dict = Dict.create ()
 
+let decode_col t d (meta : chunk_meta) j =
+  let (Type.Any ty) = Array.unsafe_get t.types j in
+  let dict = match Array.unsafe_get meta.dicts j with Some dict -> dict | None -> no_dict in
+  let zone = if Array.unsafe_get meta.is_i32 j then i32_zone else None in
+  let words = Option.get d.words in
+  Column.Any
+    (Page.decode ?zone ty ~dict words
+       ~pos:(Array.unsafe_get meta.offsets j)
+       ~len:(Array.unsafe_get meta.word_lens j)
+       ~rows:meta.rows)
+
 let read_disk t d i =
-  let files = Option.get d.files in
-  Array.mapi
-    (fun j (Type.Any ty) ->
-      let dict =
-        match d.dicts_arr.(i).(j) with Some dict -> dict | None -> no_dict
-      in
-      Column.Any (CF.read files.(j) ty ~dict i))
-    t.types
+  let meta = d.chunks_arr.(i) in
+  Array.init (Array.length t.types) (fun j -> decode_col t d meta j)
 
 let read t i =
   match t.source with
@@ -342,13 +412,8 @@ let read_columns t i positions =
       let disk = disk_chunks t in
       if i < disk then begin
         let d = Option.get t.disk in
-        let files = Option.get d.files in
-        Array.map
-          (fun j ->
-            let (Type.Any ty) = t.types.(j) in
-            let dict = match d.dicts_arr.(i).(j) with Some dict -> dict | None -> no_dict in
-            Column.Any (CF.read files.(j) ty ~dict i))
-          positions
+        let meta = d.chunks_arr.(i) in
+        Array.map (fun j -> decode_col t d meta j) positions
       end
       else
         let cols = t.mem_arr.(i - disk) in
@@ -374,7 +439,9 @@ let iter t f =
       in
       if window > 1 then begin
         let d = Option.get t.disk in
-        Engine_pool.Pool.map_ordered ~n:n_disk ~window (fun i -> read_disk t d i) (fun _ cols -> f cols);
+        Engine_pool.Pool.map_ordered ~n:n_disk ~window
+          (fun i -> read_disk t d i)
+          (fun _ cols -> f cols);
         for i = 0 to Array.length t.mem_arr - 1 do
           f (Array.unsafe_get t.mem_arr i)
         done
@@ -435,9 +502,8 @@ let free t =
   match t.disk with
   | None -> ()
   | Some d ->
-      Option.iter (Array.iter CF.abort) d.writers;
-      d.writers <- None;
-      d.files <- None;
-      Scratch.remove_tree d.dir;
+      Scratch.close_writer d.writer;
+      d.words <- None;
+      (try Sys.remove d.path with Sys_error _ -> ());
       Scratch.account t.scratch (-d.bytes);
       t.disk <- None

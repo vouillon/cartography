@@ -397,6 +397,72 @@ let store_pieces_test =
           && List.for_all (fun p -> X.Store.columns_bytes p <= mb + (bytes / n)) pieces
           && (List.length pieces = 1) = (bytes <= mb)))
 
+(* 200 interleaved spilled multi-column stores: open writer FDs stay strictly bounded by
+   [Scratch.max_open_writers], drop to 0 once closed, and every chunk + cached first_key
+   round-trips identically across multiple rounds of LRU eviction and reopen. *)
+let store_fd_cap_test =
+  QCheck.Test.make ~name:"Store: 200 spilled stores stay within FD cap and round-trip" ~count:1
+    QCheck.unit (fun () ->
+      Pool.set_domains 4;
+      Fun.protect
+        ~finally:(fun () -> Pool.set_domains 1)
+        (fun () ->
+          X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+              let n_stores = 200 in
+              let types = [| T.Any T.Int; T.Any T.String; T.Any (T.List T.Int) |] in
+              let dict = D.create () in
+              let stores =
+                Array.init n_stores (fun _ -> X.Store.create ~first_keys:[ 0 ] scratch types)
+              in
+              let peak_fds = Atomic.make 0 in
+              let record_fds () =
+                let cur = X.Scratch.open_writers scratch in
+                let rec bump () =
+                  let p = Atomic.get peak_fds in
+                  if cur > p && not (Atomic.compare_and_set peak_fds p cur) then bump ()
+                in
+                bump ()
+              in
+              for round = 0 to 2 do
+                Pool.iter ~n:n_stores (fun p ->
+                    let k0 = (p * 1000) + (round * 10) in
+                    let ints = C.of_list T.Int [ k0; k0 + 1; k0 + 2 ] in
+                    let strs =
+                      let b = C.Builder.create ~capacity:3 ~dict T.String in
+                      C.Builder.add b (Printf.sprintf "s%d_%d" p round);
+                      C.Builder.add b "shared";
+                      C.Builder.add b (Printf.sprintf "z%d" k0);
+                      C.Builder.finish b
+                    in
+                    let lists = C.of_list (T.List T.Int) [ [ p; round ]; []; [ k0 ] ] in
+                    X.Store.add_to_disk stores.(p) [| C.Any ints; C.Any strs; C.Any lists |];
+                    record_fds ())
+              done;
+              let ok_peak = Atomic.get peak_fds <= X.Scratch.max_open_writers in
+              Pool.iter ~n:n_stores (fun p -> ignore (X.Store.chunk_count stores.(p) : int));
+              let ok_closed = X.Scratch.open_writers scratch = 0 in
+              let ok_data = Atomic.make true in
+              Pool.iter ~n:n_stores (fun p ->
+                  let fk = Option.get (X.Store.first_keys stores.(p) ~keys:[ 0 ]) in
+                  for round = 0 to 2 do
+                    let cols = X.Store.read stores.(p) round in
+                    let fcols = fk round in
+                    let k0 = (p * 1000) + (round * 10) in
+                    let c0 = C.cast T.Int cols.(0) in
+                    let fc0 = C.cast T.Int fcols.(0) in
+                    let c1 = C.cast T.String cols.(1) in
+                    let c2 = C.cast (T.List T.Int) cols.(2) in
+                    if C.get c0 0 <> k0 || C.get c0 2 <> k0 + 2 || C.get fc0 0 <> k0
+                       || not (String.equal (C.get c1 0) (Printf.sprintf "s%d_%d" p round))
+                       || not (String.equal (C.get c1 1) "shared")
+                       || not (List.equal Int.equal (C.get c2 0) [ p; round ])
+                       || not (List.equal Int.equal (C.get c2 1) [])
+                       || not (List.equal Int.equal (C.get c2 2) [ k0 ])
+                    then Atomic.set ok_data false
+                  done);
+              Array.iter X.Store.free stores;
+              ok_peak && ok_closed && Atomic.get ok_data)))
+
 (* Chunked.sink (parallel group_by and window): every row comes out once, in order,
    and no run of equal keys is split between two instances of the operator. Batches of
    one to a few rows with runs from one row to thousands of batches (a long run used to
@@ -728,6 +794,6 @@ let dict_duplicate_test =
 let () =
   QCheck_base_runner.run_tests_main
     [
-      eval_test; filter_test; permutation_test; key_index_test; pool_test; pool_iter_test; store_pieces_test; chunked_test; empty_partitioned_test;
+      eval_test; filter_test; permutation_test; key_index_test; pool_test; pool_iter_test; store_pieces_test; store_fd_cap_test; chunked_test; empty_partitioned_test;
       parallel_merge_test; dict_test; dict_duplicate_test;
     ]
