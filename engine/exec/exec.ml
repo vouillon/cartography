@@ -412,6 +412,7 @@ let rec run_ctx ctx (p : Physical.t) sink =
 
 and run_pipeline ctx p sink =
   let cleanups = ref [] in
+  let feed = { sink with finish = ignore } in
   Fun.protect
     ~finally:(fun () -> List.iter (fun f -> f ()) !cleanups)
     (fun () ->
@@ -420,22 +421,23 @@ and run_pipeline ctx p sink =
       match base with
       | Plan { op = Physical.Scan { table; columns }; inputs = []; _ } when Table.chunk_count table > 1 ->
           parallel_chunks ~batch_size:ctx.batch_size ~scratch:ctx.scratch ~preds:(leading_stages stages)
-            table columns make sink
+            table columns make feed
       | Plan source ->
-          let s, abort = ordered_tasks ~scratch:ctx.scratch make sink in
+          let s, abort = ordered_tasks ~scratch:ctx.scratch make feed in
           (try run_ctx ctx source s
            with e ->
              let bt = Printexc.get_raw_backtrace () in
              abort ();
              Printexc.raise_with_backtrace e bt)
-      | Partitioned (join, store) when List.is_empty stages -> lookup_partitioned ctx join store sink
+      | Partitioned (join, store) when List.is_empty stages -> lookup_partitioned ctx join store feed
       | Partitioned (join, store) ->
-          let s, abort = ordered_tasks ~scratch:ctx.scratch make sink in
+          let s, abort = ordered_tasks ~scratch:ctx.scratch make feed in
           (try lookup_partitioned ctx join store s
            with e ->
              let bt = Printexc.get_raw_backtrace () in
              abort ();
-             Printexc.raise_with_backtrace e bt))
+             Printexc.raise_with_backtrace e bt));
+  sink.finish ()
 
 (* The stages above the source of [p], bottom-up, their right sides collected (what to
    free at the end added to [cleanups]); [stages]: those above [p]. *)
@@ -447,7 +449,12 @@ and gather ctx cleanups (p : Physical.t) stages =
       let store =
         match right.op with
         | Physical.Scan { table; columns } -> Store.of_table ctx.scratch (types right.schema) table columns
-        | _ -> store ctx right
+        | _ ->
+            let s = store ctx right in
+            (match Settings.memory () with
+            | Some m when Budget.available () < m / 2 -> Store.spill s
+            | _ -> ());
+            s
       in
       cleanups := (fun () -> Store.free store) :: !cleanups;
       let shared = Join_op.share ~scratch:ctx.scratch store right_keys in
@@ -527,7 +534,8 @@ and run_sequential ctx (p : Physical.t) sink =
         (fun () ->
           run_ctx ctx left
             (Join_op.merge_join ~batch_size kind left_keys right_keys (types right.schema)
-               (Join_op.right_of_store store) sink))
+               (Join_op.right_of_store store) { sink with finish = ignore }));
+      sink.finish ()
   | Physical.Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
       match large_table ctx right with
       | Some store ->
@@ -557,7 +565,9 @@ and run_sequential ctx (p : Physical.t) sink =
                     | 0 -> [| Store.to_columns store |]
                     | n -> Array.init n (Store.read store)
                   in
-                  run_ctx ctx left (Join_op.lookup_join kind left_key right_key chunks sink))))
+                  run_ctx ctx left
+                    (Join_op.lookup_join kind left_key right_key chunks { sink with finish = ignore }));
+              sink.finish ()))
   | ( Physical.Group_by { keys; aggs },
       [ { op = Physical.Sort sort_keys; inputs = [ raw ]; schema = sort_schema; _ } ] )
     when Group_op.can_hash_agg sort_schema keys sort_keys aggs ->

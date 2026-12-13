@@ -660,8 +660,8 @@ let first_row keys (cols : Column.any array) =
   List.iter (fun p -> a.(p) <- copy p) keys;
   a
 
-let parallel_merge ?scratch ~batch_size ~keys ~range_rows (types : Type.any array) (runs : run array)
-    (emit : Batch.t -> unit) =
+let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.any array)
+    (runs : run array) (emit : Batch.t -> unit) =
   let nr = Array.length runs in
   let starts =
     Array.map
@@ -761,8 +761,9 @@ let parallel_merge ?scratch ~batch_size ~keys ~range_rows (types : Type.any arra
       forced.(p) <- 0
     done
   in
+  let window = max 1 (Option.value window ~default:(Engine_pool.Pool.domains () + 1)) in
   match
-    Engine_pool.Pool.map_ordered ~n:ranges ~window:(Engine_pool.Pool.domains () + 1)
+    Engine_pool.Pool.map_ordered ~n:ranges ~window
       (fun p ->
         let out = ref [] and bytes = ref 0 in
         merge_gen ~strict:true ~batch_size ~keys types

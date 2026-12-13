@@ -124,25 +124,37 @@ let spill_trim_counter = Atomic.make 0
 
 (* Moves the chunks held in memory to disk, freeing their reservation. *)
 let spill t =
-  List.iter (write_chunk t) (List.rev t.mem);
-  t.mem <- [];
-  Scratch.release t.scratch t.mem_bytes;
-  t.mem_bytes <- 0;
-  if Option.is_some (Settings.memory ()) && Atomic.fetch_and_add spill_trim_counter 1 land 63 = 63 then
-    ignore (malloc_trim () : bool)
+  if not (List.is_empty t.mem) then begin
+    List.iter (write_chunk t) (List.rev t.mem);
+    t.mem <- [];
+    Scratch.release t.scratch t.mem_bytes;
+    t.mem_bytes <- 0;
+    if Option.is_some (Settings.memory ()) && Atomic.fetch_and_add spill_trim_counter 1 land 63 = 63 then
+      ignore (malloc_trim () : bool)
+  end
 
 let add_columns t (cols : Column.any array) =
   if t.closed then invalid_arg "Store.add: closed";
   let n = columns_length cols in
   if n > 0 then begin
     let bytes = columns_bytes cols in
-    if not (Scratch.try_reserve t.scratch bytes) then begin
+    if Scratch.try_reserve t.scratch bytes then begin
+      t.mem <- cols :: t.mem;
+      t.mem_bytes <- t.mem_bytes + bytes;
+      t.rows <- t.rows + n
+    end
+    else begin
       spill t;
-      Scratch.force ~site:"store chunk" t.scratch bytes
-    end;
-    t.mem <- cols :: t.mem;
-    t.mem_bytes <- t.mem_bytes + bytes;
-    t.rows <- t.rows + n
+      if Scratch.try_reserve t.scratch bytes then begin
+        t.mem <- cols :: t.mem;
+        t.mem_bytes <- t.mem_bytes + bytes;
+        t.rows <- t.rows + n
+      end
+      else begin
+        write_chunk t cols;
+        t.rows <- t.rows + n
+      end
+    end
   end
 
 let add t (b : Batch.t) = add_columns t (Keys.compact b).columns

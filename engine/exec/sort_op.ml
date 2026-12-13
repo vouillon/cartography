@@ -201,38 +201,44 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
    (way nodes joined with nodes, --memory 4G) reached 8 GB. *)
 let sort_bytes_per_row keys = (16 * List.length keys) + 32
 
-(* Rows of a range of a parallel final merge, or [None] to merge on one domain. A few
-   ranges per domain; at least one chunk of every run per range (so boundary overlap is
-   bounded), and the [domains + 1] ranges in flight within 2/3 of the budget. *)
-let range_rows ~rows ~bytes ~runs ~chunks =
+(* Rows of a range and concurrency window of a parallel final merge, or [None] to merge
+   on one domain. Tries [domains + 1] ranges in flight within 2/3 of the budget, stepping
+   the window down toward 2 under tight budgets rather than collapsing straight to serial. *)
+let range_plan ~rows ~bytes ~runs ~chunks =
   let d = Engine_pool.Pool.domains () in
-  let w = d + 1 in
   let target = (rows + (4 * d) - 1) / (4 * d) in
-  let cap =
-    match Settings.memory () with
-    | Some m when rows > 0 && bytes > 0 -> (m * 2) / (3 * w * max 1 (bytes / rows))
-    | _ -> max_int
-  in
+  let row_bytes = max 1 (if rows > 0 then bytes / rows else 1) in
   let by_chunks = if chunks = 0 then 0 else runs * ((rows + chunks - 1) / chunks) in
   (* Not ranges of a few rows: each costs a search in every run. *)
-  let r = max (max by_chunks (min 1024 target)) (min target cap) in
-  if r <= cap && rows >= 2 * r then Some r else None
+  let min_r = max by_chunks (min 1024 target) in
+  let rec try_w w =
+    if w < 2 then None
+    else
+      let cap =
+        match Settings.memory () with
+        | Some m when rows > 0 && bytes > 0 -> (m * 2) / (3 * w * row_bytes)
+        | _ -> max_int
+      in
+      let r = max min_r (min target cap) in
+      if r <= cap && rows >= 2 * r then Some (r, w)
+      else try_w (w - 1)
+  in
+  try_w (d + 1)
 
 (* The runs merged in order: by ranges of keys on the domain pool when there are several
    ranges' worth of rows, by one loser tree otherwise. Same rows, same order. *)
 let merge_runs ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merge.run array) sources emit =
   let chunks = Array.fold_left (fun n r -> n + Merge.run_chunks r) 0 runs in
   let serial () = Merge.merge ~batch_size ~keys types (sources ()) emit in
-  match range_rows ~rows ~bytes ~runs:(Array.length runs) ~chunks with
-  | Some range_rows when Engine_pool.Pool.parallel () && Array.length runs > 1 ->
+  match range_plan ~rows ~bytes ~runs:(Array.length runs) ~chunks with
+  | Some (range_rows, w) when Engine_pool.Pool.parallel () && Array.length runs > 1 ->
       (* The outputs of the ranges in flight, reserved beforehand (on one domain if they
          do not fit), rather than forced beyond the budget. *)
-      let w = Engine_pool.Pool.domains () + 1 in
       let held = min bytes (w * range_rows * max 1 (bytes / max 1 rows)) in
       if Scratch.try_reserve scratch held then
         Fun.protect
           ~finally:(fun () -> Scratch.release scratch held)
-          (fun () -> Merge.parallel_merge ~batch_size ~keys ~range_rows types runs emit)
+          (fun () -> Merge.parallel_merge ~window:w ~batch_size ~keys ~range_rows types runs emit)
       else serial ()
   | _ -> serial ()
 
@@ -256,16 +262,10 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   in
   let await_oldest () = written := Engine_pool.Pool.await (Queue.pop pending) :: !written in
   (* Runs are sorted and written by tasks of the domain pool while the next one fills;
-     each keeps its memory reserved until written. At most one run per domain is in
-     flight, so that the memory held stays within a few runs. *)
-  let write_run () =
-    let cs = buffered () and reserved = !bytes in
-    run_bytes := !run_bytes + !data;
-    run_rows := !run_rows + !buf_rows;
-    bytes := 0;
-    data := 0;
-    buf_rows := 0;
-    chunks := [];
+     each keeps its memory reserved until written. When the first spill is large (e.g.
+     a full budget buffered before spilling began), it is split into several sub-runs
+     sorted concurrently so worker domains do not sit idle behind a single huge sort. *)
+  let launch_run cs reserved =
     let task =
       Engine_pool.Pool.async (fun () ->
           let run = Store.create scratch types in
@@ -283,6 +283,45 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       await_oldest ()
     done
   in
+  let write_run () =
+    let cs = buffered () and reserved = !bytes in
+    run_bytes := !run_bytes + !data;
+    run_rows := !run_rows + !buf_rows;
+    bytes := 0;
+    data := 0;
+    buf_rows := 0;
+    chunks := [];
+    let d = Engine_pool.Pool.domains () in
+    let split_k =
+      match Settings.memory () with
+      | Some m when Engine_pool.Pool.parallel () && Array.length cs >= 2 && reserved > m / 2 ->
+          min (min d 4) (Array.length cs)
+      | _ -> 1
+    in
+    if split_k <= 1 then launch_run cs reserved
+    else begin
+      let total = Array.length cs in
+      let rem_reserved = ref reserved in
+      for g = 0 to split_k - 1 do
+        let lo = g * total / split_k and hi = (g + 1) * total / split_k in
+        let sub = Array.sub cs lo (hi - lo) in
+        let res_g =
+          if g = split_k - 1 then !rem_reserved
+          else
+            let r =
+              Array.fold_left
+                (fun acc cols ->
+                  acc + Store.columns_bytes cols + (per_row * Store.columns_length cols))
+                0 sub
+            in
+            let r = min !rem_reserved r in
+            rem_reserved := !rem_reserved - r;
+            r
+        in
+        launch_run sub res_g
+      done
+    end
+  in
   let push (b : Batch.t) =
     let cols = (Keys.compact b).columns in
     let nrows = Store.columns_length cols in
@@ -290,13 +329,15 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       let d = Store.columns_bytes cols in
       let n = d + (per_row * nrows) in
       if (not (List.is_empty !chunks)) && !buf_rows + nrows > max_run_rows then write_run ();
-      (* Once spilling has begun, cap individual runs to ~1/3 of the memory budget so
-         one run can sort and write in the pool while the next run fills concurrently. *)
+      (* Once spilling has begun, cap individual runs to ~budget / min(d+1, 8) (at least
+         32 MB) so multiple domains sort and write runs concurrently while staying within
+         the budget. *)
       (match Settings.memory () with
       | Some m
         when ((not (List.is_empty !written)) || not (Queue.is_empty pending))
              && (not (List.is_empty !chunks))
-             && !bytes + n > m / 3 ->
+             && !bytes + n > max (min (32 lsl 20) (m / 3)) (m / max 3 (min (Engine_pool.Pool.domains () + 1) 8))
+        ->
           write_run ()
       | _ -> ());
       let rec reserve () =

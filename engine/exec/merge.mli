@@ -40,6 +40,7 @@ val run_chunks : run -> int
 
 val parallel_merge :
   ?scratch:Scratch.t ->
+  ?window:int ->
   batch_size:int ->
   keys:int list ->
   range_rows:int ->

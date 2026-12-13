@@ -1294,7 +1294,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           lasts.(c) <- b;
           sizes.(c) <-
             Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)));
-  let target = max 1 (budget / (2 * Engine_pool.Pool.domains ())) in
+  let d = Engine_pool.Pool.domains () in
+  let target = max 1 ((budget * 2) / (5 * d)) in
   (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
      high-RAM Planet servers. *)
   let max_part_rows = 1_000_000_000 in
@@ -1314,6 +1315,10 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   done;
   let cuts = Array.of_list (List.rev !cuts) in
   let parts = Array.length cuts in
+  (* Headroom reserved for [min parts d] concurrent partitions during the join phase so
+     in-memory probe/output chunks never starve concurrent [Key_index] builds into budget
+     overshoots. *)
+  let join_headroom = min parts d * target in
   (* Lower key bound of each partition (the first is open). *)
   let lower_buf = B.create B.int64 parts in
   for p = 0 to parts - 1 do
@@ -1351,8 +1356,90 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         in
         Array.unsafe_set part_builders p None;
         Array.unsafe_set pending_rows p 0;
-        Store.add_columns probes.(p) chunk
+        if Budget.available () < join_headroom then Store.add_to_disk probes.(p) chunk
+        else Store.add_columns probes.(p) chunk
     | _ -> ()
+  in
+  (* On multiple domains, buffer a macro-batch of probe batches and run key partitioning,
+     row scattering, per-partition builder appends, and probe spills in parallel across
+     domains while keeping exact ascending sequence order in every partition. *)
+  let macro_target_rows = min (d * 32_768) 262_144 in
+  let macro_target_bytes = max (1 lsl 20) (min (32 lsl 20) (budget / 16)) in
+  let macro_buf = ref [] and macro_rows = ref 0 and macro_bytes = ref 0 in
+  let flush_macro () =
+    if not (List.is_empty !macro_buf) then begin
+      let items = Array.of_list (List.rev !macro_buf) in
+      let nb = Array.length items in
+      macro_buf := [];
+      macro_rows := 0;
+      macro_bytes := 0;
+      let item_cols = Array.make nb [||] in
+      let item_offs = Array.make nb [||] in
+      let item_scatter = Array.make nb [||] in
+      Engine_pool.Pool.iter ~n:nb (fun bi ->
+          let cols_in, base, n = items.(bi) in
+          let numbers = Engine_buffer.create Engine_buffer.int64 n in
+          for i = 0 to n - 1 do
+            A.unsafe_set numbers i (Int64.of_int (base + i))
+          done;
+          let cols = Array.append cols_in [| Column.Any (Column.of_ints numbers) |] in
+          let key = int_column cols left_key in
+          let val_opt = Column.validity key in
+          let part_ids = B.create B.int32 n in
+          let counts = B.create B.int32 parts in
+          for p = 0 to parts - 1 do
+            A.unsafe_set counts p 0l
+          done;
+          (match Column.data key with
+          | Column.Ints x ->
+              Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt ~len:n ~lower:lower_buf
+                ~parts ~part_ids ~counts
+          | Column.Ints32 x ->
+              Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt ~len:n ~lower:lower_buf
+                ~parts ~part_ids ~counts);
+          let offs = Array.make (parts + 1) 0 in
+          let cur = Array.make parts 0 in
+          let s = ref 0 in
+          for p = 0 to parts - 1 do
+            Array.unsafe_set offs p !s;
+            Array.unsafe_set cur p !s;
+            s := !s + Int32.to_int (A.unsafe_get counts p)
+          done;
+          Array.unsafe_set offs parts !s;
+          let scatter = Array.make n 0 in
+          for i = 0 to n - 1 do
+            let p = Int32.to_int (A.unsafe_get part_ids i) in
+            let k = Array.unsafe_get cur p in
+            Array.unsafe_set scatter k i;
+            Array.unsafe_set cur p (k + 1)
+          done;
+          item_cols.(bi) <- cols;
+          item_offs.(bi) <- offs;
+          item_scatter.(bi) <- scatter);
+      Engine_pool.Pool.iter ~n:parts (fun p ->
+          let iv = Array.unsafe_get part_rows p in
+          for bi = 0 to nb - 1 do
+            let offs = Array.unsafe_get item_offs bi in
+            let s0 = Array.unsafe_get offs p in
+            let cnt = Array.unsafe_get offs (p + 1) - s0 in
+            if cnt > 0 then begin
+              if cnt > Array.length iv.a then iv.a <- Array.make (max cnt (2 * Array.length iv.a)) 0;
+              Array.blit (Array.unsafe_get item_scatter bi) s0 iv.a 0 cnt;
+              let cols = Array.unsafe_get item_cols bi in
+              let bs = get_builders p cols in
+              let ncols = Array.length cols in
+              for j = 0 to ncols - 1 do
+                let (Column.Builder.Any bld) = Array.unsafe_get bs j in
+                Column.Builder.append_rows bld
+                  (Column.cast (Column.Builder.ty bld) (Array.unsafe_get cols j))
+                  iv.a cnt
+              done;
+              let nr = Array.unsafe_get pending_rows p + cnt in
+              Array.unsafe_set pending_rows p nr;
+              if nr >= batch_size then flush p
+            end
+          done)
+    end
   in
   let seq = ref 0 in
   let push (b : Batch.t) =
@@ -1360,14 +1447,27 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
     let n = b.length in
     if n > 0 then begin
       let base = !seq in
-      let numbers = Engine_buffer.create Engine_buffer.int64 n in
-      for i = 0 to n - 1 do
-        A.unsafe_set numbers i (Int64.of_int (base + i))
-      done;
       seq := base + n;
-      let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
-      if parts = 1 then Store.add_columns probes.(0) cols
+      if parts = 1 then begin
+        let numbers = Engine_buffer.create Engine_buffer.int64 n in
+        for i = 0 to n - 1 do
+          A.unsafe_set numbers i (Int64.of_int (base + i))
+        done;
+        let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
+        Store.add_columns probes.(0) cols
+      end
+      else if Engine_pool.Pool.parallel () then begin
+        macro_buf := (b.columns, base, n) :: !macro_buf;
+        macro_rows := !macro_rows + n;
+        macro_bytes := !macro_bytes + Store.columns_bytes b.columns;
+        if !macro_rows >= macro_target_rows || !macro_bytes >= macro_target_bytes then flush_macro ()
+      end
       else begin
+        let numbers = Engine_buffer.create Engine_buffer.int64 n in
+        for i = 0 to n - 1 do
+          A.unsafe_set numbers i (Int64.of_int (base + i))
+        done;
+        let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
         let key = int_column cols left_key in
         let val_opt = Column.validity key in
         if B.length !part_ids_buf < n then part_ids_buf := B.create B.int32 n;
@@ -1423,7 +1523,6 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
     let outputs = Array.init parts (fun _ -> Store.create scratch out_types) in
     let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
-    let d = Engine_pool.Pool.domains () in
     (* Size per-partition output chunks so parallel final merge has <= 1 boundary chunk per
        partition within the memory budget. *)
     let out_chunk_bytes =
@@ -1436,13 +1535,12 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         Array.iter Store.free outputs;
         Store.free build)
       (fun () ->
-        for p = 0 to parts - 1 do
-          flush p
-        done;
+        flush_macro ();
+        Engine_pool.Pool.iter ~n:parts (fun p -> flush p);
         (* The probe rows held in memory took the budget while the left input came: they
            go to disk when the partitions joined at once ([domains] of them, each forced
            in the budget) would not fit beside them. *)
-        if Budget.available () < min parts d * target then
+        if Budget.available () < join_headroom then
           Engine_pool.Pool.iter ~n:parts (fun p -> Store.spill probes.(p));
         Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count probes.(p) : int));
         (* Partitions are independent: joined by tasks of the domain pool. *)
@@ -1473,7 +1571,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                 ignore (Atomic.fetch_and_add total_out_bytes cb : int);
                 out_buf := [];
                 out_bytes := 0;
-                if Budget.available () < 0 then Store.add_to_disk outputs.(p) chunk
+                if Budget.available () < join_headroom then Store.add_to_disk outputs.(p) chunk
                 else Store.add_columns outputs.(p) chunk
               end
             in
@@ -1507,7 +1605,7 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                     join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
                 flush_out ();
                 Store.free probes.(p));
-            if Budget.available () < 0 then Store.spill outputs.(p);
+            if Budget.available () < join_headroom then Store.spill outputs.(p);
             ignore (Store.chunk_count outputs.(p) : int)
           end);
         (* The outputs, merged back into the order of the left input. *)
