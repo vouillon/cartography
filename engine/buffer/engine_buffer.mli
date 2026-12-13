@@ -41,3 +41,8 @@ val unsafe_blit_i64 : int64s -> int -> int64s -> int -> int -> unit
 val unsafe_blit_f64 : float64s -> int -> float64s -> int -> int -> unit
 val unsafe_blit_u8 : uint8s -> int -> uint8s -> int -> int -> unit
 val unsafe_fill_u8 : uint8s -> int -> int -> int -> unit
+val unsafe_blit_to_bytes : (_, _) t -> int -> bytes -> int -> int -> unit
+(** [unsafe_blit_to_bytes src sbyte dst dbyte nbytes]: raw byte copy from a Bigarray to [bytes]. *)
+
+val unsafe_zero_i32 : int32s -> int -> int -> unit
+val unsafe_zero_i64 : int64s -> int -> int -> unit

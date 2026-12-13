@@ -2134,3 +2134,59 @@ let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
   widen_i32_to_i64_unsafe src pos dst dpos len
 
 external rice32_encode_zigzag : int array -> string = "caml_osmk_rice32_encode_zigzag"
+
+external csr_add_degrees_unsafe :
+  Engine_buffer.int32s -> int -> Engine_buffer.int32s -> unit = "caml_osmk_csr_add_degrees"
+
+let csr_add_degrees ~tails ~len ~deg =
+  Engine_buffer.check_range tails ~pos:0 ~len;
+  csr_add_degrees_unsafe tails len deg
+
+external csr_scatter_arcs_unsafe :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  int ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_csr_scatter_arcs_byte" "caml_osmk_csr_scatter_arcs"
+
+let csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len ~first_out
+    ~cursor ~out_head ~out_length ~out_arc_edge ~(out_metrics : Engine_buffer.int32s Chunk_ptrs.t) =
+  Engine_buffer.check_range tails ~pos:0 ~len;
+  Engine_buffer.check_range heads ~pos:0 ~len;
+  Engine_buffer.check_range lengths ~pos:0 ~len;
+  Engine_buffer.check_range arc_edges ~pos:0 ~len;
+  if np <> Array.length out_metrics.bufs then invalid_arg "csr_scatter_arcs: np";
+  if np > 0 && w_stride < len then invalid_arg "csr_scatter_arcs: w_stride";
+  if np > 0 then Engine_buffer.check_range w_flat ~pos:0 ~len:(np * w_stride);
+  csr_scatter_arcs_unsafe tails heads lengths arc_edges w_flat w_stride np len first_out cursor
+    out_head out_length out_arc_edge out_metrics.ptrs;
+  ignore (Sys.opaque_identity out_metrics.bufs)
+
+external csr_sort_tails_unsafe :
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int64s ->
+  int ->
+  unit = "caml_osmk_csr_sort_tails_byte" "caml_osmk_csr_sort_tails"
+
+let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
+    ~(out_metrics : Engine_buffer.int32s Chunk_ptrs.t) =
+  if u_start < 0 || u_end < u_start || u_end >= Engine_buffer.length first_out then
+    invalid_arg "csr_sort_tails: range";
+  let np = Array.length out_metrics.bufs in
+  csr_sort_tails_unsafe u_start u_end first_out arc_edge head length out_metrics.ptrs np;
+  ignore (Sys.opaque_identity out_metrics.bufs)

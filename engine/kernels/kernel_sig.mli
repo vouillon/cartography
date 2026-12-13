@@ -1006,4 +1006,39 @@ module type S = sig
 
   val rice32_encode_zigzag : int array -> string
   (** Zigzag + blocked Rice32 encoder bit-exact with [Map_format.Rice32.encode_zigzag]. *)
+
+  val csr_add_degrees :
+    tails:Engine_buffer.int32s -> len:int -> deg:Engine_buffer.int32s -> unit
+  (** Increments [deg.{tails.{i}}] for [i] in [0..len-1] (atomically under Rust). *)
+
+  val csr_scatter_arcs :
+    tails:Engine_buffer.int32s ->
+    heads:Engine_buffer.int32s ->
+    lengths:Engine_buffer.int32s ->
+    arc_edges:Engine_buffer.int32s ->
+    w_flat:Engine_buffer.int32s ->
+    w_stride:int ->
+    np:int ->
+    len:int ->
+    first_out:Engine_buffer.int64s ->
+    cursor:Engine_buffer.int32s ->
+    out_head:Engine_buffer.int32s ->
+    out_length:Engine_buffer.int32s ->
+    out_arc_edge:Engine_buffer.int32s ->
+    out_metrics:Engine_buffer.int32s Chunk_ptrs.t ->
+    unit
+  (** Scatters [len] packed arcs into CSR output arrays using [first_out] + [cursor]
+      (atomically under Rust). *)
+
+  val csr_sort_tails :
+    u_start:int ->
+    u_end:int ->
+    first_out:Engine_buffer.int64s ->
+    arc_edge:Engine_buffer.int32s ->
+    head:Engine_buffer.int32s ->
+    length:Engine_buffer.int32s ->
+    out_metrics:Engine_buffer.int32s Chunk_ptrs.t ->
+    unit
+  (** Sorts each vertex [u] in [u_start..u_end-1]'s adjacency list by unsigned 32-bit
+      [arc_edge] ascending. *)
 end

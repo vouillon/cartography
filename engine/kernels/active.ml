@@ -756,3 +756,24 @@ let rice32_encode_zigzag values =
   match !impl with
   | Ocaml -> Reference.rice32_encode_zigzag values
   | Rust -> Rust.rice32_encode_zigzag values
+
+let csr_add_degrees ~tails ~len ~deg =
+  match !impl with
+  | Ocaml -> Reference.csr_add_degrees ~tails ~len ~deg
+  | Rust -> Rust.csr_add_degrees ~tails ~len ~deg
+
+let csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len ~first_out
+    ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics =
+  match !impl with
+  | Ocaml ->
+      Reference.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len
+        ~first_out ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics
+  | Rust ->
+      Rust.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len ~first_out
+        ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics
+
+let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length ~out_metrics =
+  match !impl with
+  | Ocaml ->
+      Reference.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length ~out_metrics
+  | Rust -> Rust.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length ~out_metrics

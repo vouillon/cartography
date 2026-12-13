@@ -20,18 +20,19 @@ let hilbert_order xs ys =
 (* The shapes of the kept rows ([edge_rows], increasing), projected: [shape_first] (one
    offset per edge, then the total) and [shape_xy]. Two scans of the edges, the first
    to count the points, so that the coordinates go straight into float32 arrays. *)
-let shapes ~frame ~edges ~edge_rows =
-  let ne = Array.length edge_rows in
+let shapes ~frame ~edges ~(edge_rows : Graph_file.int32s) =
+  let ne = Array1.dim edge_rows in
   let first = Array1.create int32 c_layout (ne + 1) in
   let points = ref 0 in
   let row = ref 0 and e = ref 0 in
+  let edge_row i = Int32.to_int (Array1.unsafe_get edge_rows i) land 0xFFFF_FFFF in
   Q.scan edges
   |> Q.select [ Route_tables.Edges.lons ]
   |> Q.iter_batches (fun b ->
       let lons_v = Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lons) in
       let len_b = Batch.length b in
       for i = 0 to len_b - 1 do
-        if !e < ne && Array.unsafe_get edge_rows !e = !row then begin
+        if !e < ne && edge_row !e = !row then begin
           first.{!e} <- Int32.of_int !points;
           points := !points + (Slice.Int_list.row_end lons_v i - Slice.Int_list.row_start lons_v i);
           incr e
@@ -50,7 +51,7 @@ let shapes ~frame ~edges ~edge_rows =
       let lats_v = Slice.Int_list.of_slice (Batch.column b Route_tables.Edges.lats) in
       let len_b = Batch.length b in
       for i = 0 to len_b - 1 do
-        if !e < ne && Array.unsafe_get edge_rows !e = !row then begin
+        if !e < ne && edge_row !e = !row then begin
           let x0 = Slice.Int_list.row_start lons_v i and x1 = Slice.Int_list.row_end lons_v i in
           let y0 = Slice.Int_list.row_start lats_v i in
           for p = 0 to x1 - x0 - 1 do
@@ -152,7 +153,7 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         ]
         @ List.init ng (fun g -> file (Printf.sprintf "cch:%d" g) (cch_file g))
         @ [
-            section "arc_edge" 4 (Array.length arc_edge) (Flat_out.ints_u32 arc_edge);
+            section "arc_edge" 4 (Array1.dim arc_edge) (Flat_out.int32s arc_edge);
             section "shape_first" 4 (Array1.dim shape_first) (Flat_out.int32s shape_first);
             section "shape_xy" 6 (Array1.dim shape_xy) (Flat_out.float32s shape_xy);
             section "snap_seg" 4 (Array1.dim snap_seg) (Flat_out.int32s snap_seg);
@@ -162,7 +163,7 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         Out_channel.with_open_bin out (fun oc ->
             Flat_out.write oc ~magic:Route_pack.magic ~version:Route_pack.version sections)
       in
-      ( { graph = gstats; edges = Array.length edge_rows; shape_points = points; segments = Array1.dim snap_seg },
+      ( { graph = gstats; edges = Array1.dim edge_rows; shape_points = points; segments = Array1.dim snap_seg },
         {
           file_bytes = bytes;
           graph_bytes = Flat_out.file_length graph_file;

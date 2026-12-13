@@ -373,26 +373,35 @@ let check_routing_pack ~name ~vertices ~edges =
     then raise (Failure "header or nested files differ after the round trip");
     if streamed <> Bytes.to_string (Route_pack.to_bytes pack) then
       raise (Failure "the streamed file differs from Route_pack.to_bytes");
-    if ne <> Array.length g.edge_rows || ne <> stats.edges then raise (Failure "edge count");
+    if ne <> Bigarray.Array1.dim g.edge_rows || ne <> stats.edges then raise (Failure "edge count");
     (* Arcs: their edge's row has the same ends, in the arc's direction. *)
-    let tails = Array.make (Array.length g.head) 0 in
-    Array.iteri (fun u o -> if u < Array.length g.first_out - 1 then for a = o to g.first_out.(u + 1) - 1 do tails.(a) <- u done) g.first_out;
+    let n_arcs = Bigarray.Array1.dim g.head in
+    let n_nodes = Bigarray.Array1.dim g.lon in
+    let tails = Array.make n_arcs 0 in
+    for u = 0 to n_nodes - 1 do
+      for a = Int64.to_int g.first_out.{u} to Int64.to_int g.first_out.{u + 1} - 1 do
+        tails.(a) <- u
+      done
+    done;
     let has = Array.make (2 * ne) false in
-    Array.iteri
-      (fun a h ->
-        let ae = u32 back.arc_edge a in
-        let e = ae / 2 and r = ae mod 2 in
-        if has.(ae) then raise (Failure "two arcs in one direction of an edge");
-        has.(ae) <- true;
-        let s, t, _, _ = rows.(g.edge_rows.(e)) in
-        if (if r = 0 then (s, t) else (t, s)) <> (tails.(a), h) then
-          raise (Failure (Printf.sprintf "arc %d: not the edge's ends" a)))
-      g.head;
+    for a = 0 to n_arcs - 1 do
+      let h = u32 g.head a in
+      let ae = u32 back.arc_edge a in
+      let e = ae / 2 and r = ae mod 2 in
+      if has.(ae) then raise (Failure "two arcs in one direction of an edge");
+      has.(ae) <- true;
+      let s, t, _, _ = rows.(u32 g.edge_rows e) in
+      if (if r = 0 then (s, t) else (t, s)) <> (tails.(a), h) then
+        raise (Failure (Printf.sprintf "arc %d: not the edge's ends" a))
+    done;
     (* Shapes: the projected shape of the row, its ends at the vertices. *)
-    let vx = Array.make (Array.length g.lon) 0. and vy = Array.make (Array.length g.lon) 0. in
-    Array.iteri (fun v lon -> vx.(v) <- f32 (Map_pack.x_of_lon frame lon); vy.(v) <- f32 (Map_pack.y_of_lat frame g.lat.(v))) g.lon;
+    let vx = Array.make n_nodes 0. and vy = Array.make n_nodes 0. in
+    for v = 0 to n_nodes - 1 do
+      vx.(v) <- f32 (Map_pack.x_of_lon frame (Int32.to_int g.lon.{v}));
+      vy.(v) <- f32 (Map_pack.y_of_lat frame (Int32.to_int g.lat.{v}))
+    done;
     for e = 0 to ne - 1 do
-      let s, t, lons, lats = rows.(g.edge_rows.(e)) in
+      let s, t, lons, lats = rows.(u32 g.edge_rows e) in
       if not (has.(2 * e) || has.((2 * e) + 1)) then raise (Failure "edge without arc");
       let first = u32 back.shape_first e and last = u32 back.shape_first (e + 1) - 1 in
       if last - first + 1 <> List.length lons then raise (Failure "shape length");

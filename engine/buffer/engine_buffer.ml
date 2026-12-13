@@ -60,6 +60,16 @@ external fill_u8_raw :
   = "caml_ebuf_fill_u8_byte" "caml_ebuf_fill_u8"
 [@@noalloc]
 
+external blit_to_bytes_raw :
+  ('a, 'b) t -> (int[@untagged]) -> bytes -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_blit_to_bytes_byte" "caml_ebuf_blit_to_bytes"
+[@@noalloc]
+
+external zero_bytes_raw :
+  ('a, 'b) t -> (int[@untagged]) -> (int[@untagged]) -> unit
+  = "caml_ebuf_zero_bytes_byte" "caml_ebuf_zero_bytes"
+[@@noalloc]
+
 let unsafe_blit_i32 (src : int32s) spos (dst : int32s) dpos len =
   blit_bytes src (spos lsl 2) dst (dpos lsl 2) (len lsl 2)
 
@@ -73,3 +83,6 @@ let unsafe_blit_u8 (src : uint8s) spos (dst : uint8s) dpos len =
   blit_bytes src spos dst dpos len
 
 let unsafe_fill_u8 (dst : uint8s) pos len v = fill_u8_raw dst pos len v
+let unsafe_blit_to_bytes src sbyte dst dbyte nbytes = blit_to_bytes_raw src sbyte dst dbyte nbytes
+let unsafe_zero_i32 (dst : int32s) pos len = zero_bytes_raw dst (pos lsl 2) (len lsl 2)
+let unsafe_zero_i64 (dst : int64s) pos len = zero_bytes_raw dst (pos lsl 3) (len lsl 3)

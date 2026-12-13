@@ -3165,3 +3165,66 @@ let rice32_encode_zigzag (values : int array) : string =
   Buffer.add_buffer out blocks;
   Buffer.add_buffer out esc;
   Buffer.contents out
+
+let csr_add_degrees ~tails ~len ~deg =
+  Engine_buffer.check_range tails ~pos:0 ~len;
+  for i = 0 to len - 1 do
+    let u = Int32.to_int (A.unsafe_get tails i) land 0xFFFF_FFFF in
+    A.unsafe_set deg u (Int32.succ (A.unsafe_get deg u))
+  done
+
+let csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len ~first_out
+    ~cursor ~out_head ~out_length ~out_arc_edge ~(out_metrics : Engine_buffer.int32s Chunk_ptrs.t) =
+  Engine_buffer.check_range tails ~pos:0 ~len;
+  let mbufs = out_metrics.bufs in
+  for i = 0 to len - 1 do
+    let u = Int32.to_int (A.unsafe_get tails i) land 0xFFFF_FFFF in
+    let k = Int32.to_int (A.unsafe_get cursor u) land 0xFFFF_FFFF in
+    A.unsafe_set cursor u (Int32.of_int (k + 1));
+    let a = Int64.to_int (A.unsafe_get first_out u) + k in
+    A.unsafe_set out_head a (A.unsafe_get heads i);
+    A.unsafe_set out_length a (A.unsafe_get lengths i);
+    if A.dim out_arc_edge > 0 then A.unsafe_set out_arc_edge a (A.unsafe_get arc_edges i);
+    for p = 0 to np - 1 do
+      A.unsafe_set (Array.unsafe_get mbufs p) a (A.unsafe_get w_flat ((p * w_stride) + i))
+    done
+  done
+
+let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
+    ~(out_metrics : Engine_buffer.int32s Chunk_ptrs.t) =
+  let mbufs = out_metrics.bufs in
+  let np = Array.length mbufs in
+  let u32 x = Int32.to_int x land 0xFFFF_FFFF in
+  let saved_m = Array.make np 0l in
+  for u = u_start to u_end - 1 do
+    let lo = Int64.to_int (A.unsafe_get first_out u) in
+    let hi = Int64.to_int (A.unsafe_get first_out (u + 1)) in
+    for i = lo + 1 to hi - 1 do
+      let ki = A.unsafe_get arc_edge i in
+      let ku = u32 ki in
+      if u32 (A.unsafe_get arc_edge (i - 1)) > ku then begin
+        let hv = A.unsafe_get head i in
+        let lv = A.unsafe_get length i in
+        for p = 0 to np - 1 do
+          Array.unsafe_set saved_m p (A.unsafe_get (Array.unsafe_get mbufs p) i)
+        done;
+        let j = ref i in
+        while !j > lo && u32 (A.unsafe_get arc_edge (!j - 1)) > ku do
+          A.unsafe_set arc_edge !j (A.unsafe_get arc_edge (!j - 1));
+          A.unsafe_set head !j (A.unsafe_get head (!j - 1));
+          A.unsafe_set length !j (A.unsafe_get length (!j - 1));
+          for p = 0 to np - 1 do
+            let mp = Array.unsafe_get mbufs p in
+            A.unsafe_set mp !j (A.unsafe_get mp (!j - 1))
+          done;
+          decr j
+        done;
+        A.unsafe_set arc_edge !j ki;
+        A.unsafe_set head !j hv;
+        A.unsafe_set length !j lv;
+        for p = 0 to np - 1 do
+          A.unsafe_set (Array.unsafe_get mbufs p) !j (Array.unsafe_get saved_m p)
+        done
+      end
+    done
+  done

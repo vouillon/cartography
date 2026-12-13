@@ -19,19 +19,22 @@ val write : string -> vertices:Table.t -> edges:Table.t -> stats
 
 (** {1 In memory} *)
 
+type int32s = (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t
+type int64s = (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t
+
 type t = {
-  lon : int array;
-  lat : int array;  (** Per node (vertex id), 1e-7 degree. *)
-  first_out : int array;  (** CSR offsets, [nodes + 1]. *)
-  head : int array;  (** Per arc. *)
-  length : int array;  (** Per arc: [length_dm] of its edge. *)
-  metrics : (string * int array) list;  (** Per profile, per arc; [0xFFFFFFFF]: closed. *)
-  arc_edge : int array;
-      (** Per arc: [2 e + r], [e] the edge it comes from (numbered below), [r = 1] when the
-          arc runs from the edge's target to its source. *)
-  edge_rows : int array;
+  lon : int32s;
+  lat : int32s;  (** Per node (vertex id), 1e-7 degree. *)
+  first_out : int64s;  (** CSR offsets, [nodes + 1]. *)
+  head : int32s;  (** Per arc. *)
+  length : int32s;  (** Per arc: [length_dm] of its edge. *)
+  metrics : (string * int32s) list;  (** Per profile, per arc; [-1l] ([0xFFFFFFFF]): closed. *)
+  arc_edge : int32s;
+      (** Per arc: [2 e + r] (unsigned 32-bit), [e] the edge it comes from (numbered
+          below), [r = 1] when the arc runs from the edge's target to its source. *)
+  edge_rows : int32s;
       (** The edges: rows of [routing/edges] (positions in table order) that gave at least
-          one arc, in table order. *)
+          one arc, in table order (unsigned 32-bit). *)
   total_length_dm : int;  (** Over all rows of [routing/edges]. *)
 }
 

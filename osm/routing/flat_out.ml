@@ -78,13 +78,33 @@ let encoded n ~size set oc =
 let ints_u32 a oc =
   encoded (Array.length a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Int32.of_int (Array.unsafe_get a i))) oc
 
+let stream_ba_raw n ~size a oc =
+  let b = Bytes.create block in
+  let per = block / size in
+  let i = ref 0 in
+  while !i < n do
+    let k = min per (n - !i) in
+    let nbytes = k * size in
+    Engine_buffer.unsafe_blit_to_bytes a (!i * size) b 0 nbytes;
+    Out_channel.output oc b 0 nbytes;
+    i := !i + k
+  done
+
 let int32s (a : (int32, int32_elt, c_layout) Array1.t) oc =
-  encoded (Array1.dim a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i)) oc
+  if not Sys.big_endian then stream_ba_raw (Array1.dim a) ~size:4 a oc
+  else encoded (Array1.dim a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i)) oc
+
+let int64s_u32 (a : (int64, int64_elt, c_layout) Array1.t) oc =
+  encoded (Array1.dim a) ~size:4
+    (fun b o i -> Bytes.set_int32_le b o (Int64.to_int32 (Array1.unsafe_get a i)))
+    oc
 
 let float32s (a : (float, float32_elt, c_layout) Array1.t) oc =
-  encoded (Array1.dim a) ~size:4
-    (fun b o i -> Bytes.set_int32_le b o (Int32.bits_of_float (Array1.unsafe_get a i)))
-    oc
+  if not Sys.big_endian then stream_ba_raw (Array1.dim a) ~size:4 a oc
+  else
+    encoded (Array1.dim a) ~size:4
+      (fun b o i -> Bytes.set_int32_le b o (Int32.bits_of_float (Array1.unsafe_get a i)))
+      oc
 
 let floats_f64 a oc =
   encoded (Array.length a) ~size:8 (fun b o i -> Bytes.set_int64_le b o (Int64.bits_of_float a.(i))) oc

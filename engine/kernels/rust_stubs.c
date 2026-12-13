@@ -2515,3 +2515,109 @@ value caml_osmk_rice32_encode_zigzag(value values)
     memcpy(Bytes_val(res), ptr, (size_t)out_len);
   return res;
 }
+
+extern void osmk_csr_add_degrees(const int32_t *tails, uintptr_t len, int32_t *deg);
+extern void osmk_csr_scatter_arcs(
+    const int32_t *tails, const int32_t *heads, const int32_t *lengths,
+    const int32_t *arc_edges, const int32_t *w_flat, uintptr_t w_stride,
+    uintptr_t np, uintptr_t len, const int64_t *first_out, int32_t *cursor,
+    int32_t *out_head, int32_t *out_length, int32_t *out_arc_edge,
+    const int64_t *out_metric_ptrs);
+extern void osmk_csr_sort_tails(
+    uintptr_t u_start, uintptr_t u_end, const int64_t *first_out,
+    int32_t *arc_edge, int32_t *head, int32_t *length,
+    const int64_t *out_metric_ptrs, uintptr_t np);
+
+value caml_osmk_csr_add_degrees(value tails, value len_v, value deg)
+{
+  CAMLparam2(tails, deg);
+  uintptr_t len = (uintptr_t)Long_val(len_v);
+  if (len > 0) {
+    const int32_t *t = (const int32_t *)Caml_ba_data_val(tails);
+    int32_t *d = (int32_t *)Caml_ba_data_val(deg);
+    if (len >= 4096) {
+      caml_release_runtime_system();
+      osmk_csr_add_degrees(t, len, d);
+      caml_acquire_runtime_system();
+    } else {
+      osmk_csr_add_degrees(t, len, d);
+    }
+  }
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_csr_scatter_arcs(
+    value tails, value heads, value lengths, value arc_edges, value w_flat,
+    value w_stride_v, value np_v, value len_v, value first_out, value cursor,
+    value out_head, value out_length, value out_arc_edge, value out_metric_ptrs)
+{
+  CAMLparam5(tails, heads, lengths, arc_edges, w_flat);
+  CAMLxparam5(first_out, cursor, out_head, out_length, out_arc_edge);
+  CAMLxparam1(out_metric_ptrs);
+  uintptr_t w_stride = (uintptr_t)Long_val(w_stride_v);
+  uintptr_t np = (uintptr_t)Long_val(np_v);
+  uintptr_t len = (uintptr_t)Long_val(len_v);
+  if (len > 0) {
+    const int32_t *t = (const int32_t *)Caml_ba_data_val(tails);
+    const int32_t *h = (const int32_t *)Caml_ba_data_val(heads);
+    const int32_t *l = (const int32_t *)Caml_ba_data_val(lengths);
+    const int32_t *ae = (const int32_t *)Caml_ba_data_val(arc_edges);
+    const int32_t *wf = (np == 0) ? NULL : (const int32_t *)Caml_ba_data_val(w_flat);
+    const int64_t *fo = (const int64_t *)Caml_ba_data_val(first_out);
+    int32_t *cur = (int32_t *)Caml_ba_data_val(cursor);
+    int32_t *oh = (int32_t *)Caml_ba_data_val(out_head);
+    int32_t *ol = (int32_t *)Caml_ba_data_val(out_length);
+    int32_t *oae = (Caml_ba_array_val(out_arc_edge)->dim[0] == 0)
+                       ? NULL
+                       : (int32_t *)Caml_ba_data_val(out_arc_edge);
+    const int64_t *mp = (np == 0) ? NULL : (const int64_t *)Caml_ba_data_val(out_metric_ptrs);
+    if (len >= 4096) {
+      caml_release_runtime_system();
+      osmk_csr_scatter_arcs(t, h, l, ae, wf, w_stride, np, len, fo, cur, oh, ol, oae, mp);
+      caml_acquire_runtime_system();
+    } else {
+      osmk_csr_scatter_arcs(t, h, l, ae, wf, w_stride, np, len, fo, cur, oh, ol, oae, mp);
+    }
+  }
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_csr_scatter_arcs_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_csr_scatter_arcs(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6],
+      argv[7], argv[8], argv[9], argv[10], argv[11], argv[12], argv[13]);
+}
+
+value caml_osmk_csr_sort_tails(
+    value u_start_v, value u_end_v, value first_out, value arc_edge,
+    value head, value length, value out_metric_ptrs, value np_v)
+{
+  CAMLparam5(first_out, arc_edge, head, length, out_metric_ptrs);
+  uintptr_t u_start = (uintptr_t)Long_val(u_start_v);
+  uintptr_t u_end = (uintptr_t)Long_val(u_end_v);
+  uintptr_t np = (uintptr_t)Long_val(np_v);
+  if (u_start < u_end) {
+    const int64_t *fo = (const int64_t *)Caml_ba_data_val(first_out);
+    int32_t *ae = (int32_t *)Caml_ba_data_val(arc_edge);
+    int32_t *h = (int32_t *)Caml_ba_data_val(head);
+    int32_t *l = (int32_t *)Caml_ba_data_val(length);
+    const int64_t *mp = (np == 0) ? NULL : (const int64_t *)Caml_ba_data_val(out_metric_ptrs);
+    if (u_end - u_start >= 4096) {
+      caml_release_runtime_system();
+      osmk_csr_sort_tails(u_start, u_end, fo, ae, h, l, mp, np);
+      caml_acquire_runtime_system();
+    } else {
+      osmk_csr_sort_tails(u_start, u_end, fo, ae, h, l, mp, np);
+    }
+  }
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_csr_sort_tails_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_csr_sort_tails(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+}

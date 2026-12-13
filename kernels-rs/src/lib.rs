@@ -6,6 +6,7 @@
 //! hence the early returns.
 
 mod codec_simd;
+mod csr;
 mod geom;
 mod sha256;
 

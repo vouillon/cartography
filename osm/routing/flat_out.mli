@@ -27,6 +27,9 @@ val ints_u32 : int array -> Out_channel.t -> unit
 (** Each value's low 32 bits (so [0xFFFFFFFF] and [-1] give the same bytes). *)
 
 val int32s : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t -> Out_channel.t -> unit
+val int64s_u32 : (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t -> Out_channel.t -> unit
+(** Each value's low 32 bits as little-endian [u32]. *)
+
 val float32s : (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t -> Out_channel.t -> unit
 val floats_f64 : float array -> Out_channel.t -> unit
 val string : string -> Out_channel.t -> unit
