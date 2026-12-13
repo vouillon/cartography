@@ -8,15 +8,12 @@ let fail = Storage_error.fail
 (* ---- Encoding ---- *)
 
 let plain = 0L
-and frame = 1L
-and delta = 2L
 and runs = 3L
 and plain32 = 4L
 
 (* Values are bit-packed in miniblocks, each with its own base and width, so
    that an outlier only widens its own miniblock. *)
 let miniblock = 128
-let width_of (mn, mx) = C.bit_width (Int64.sub mx mn)
 
 let encode_plain w x ~pos ~len =
   Words.push w plain;
@@ -149,51 +146,34 @@ let rec best ?(slot = 0) ~runs_allowed x ~pos ~len =
     end;
     (!best_cost, !best_emit, Some (omin, omax))
 
-(* 1-pass fast bitpacking for ephemeral scratch spills: samples only the first miniblock
-   to pick plain vs. frame vs. delta, then encodes directly in one pass without RLE
-   trials or plan arrays. Cuts France scratch I/O ~3x while staying at Rust SIMD speed. *)
-let encode_frame_fast w x ~pos ~len =
-  Words.push w frame;
-  let stop = pos + len in
-  let p = ref pos in
-  while !p < stop do
-    let m = min miniblock (stop - !p) in
-    let mn, mx = C.min_max x ~pos:!p ~len:m in
-    let width = width_of (mn, mx) in
-    Words.push w mn;
-    Words.push w (Int64.of_int width);
-    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-    C.pack x ~pos:!p ~len:m ~base:mn ~width (Words.buffer w) ~dst;
-    p := !p + m
-  done
-
-let encode_delta_fast w x ~pos ~len =
-  Words.push w delta;
-  Words.push w (A.unsafe_get x pos);
-  let n = len - 1 in
-  let k = ref 0 in
-  while !k < n do
-    let m = min miniblock (n - !k) in
-    let dmn, dmx = C.delta_min_max x ~pos:(pos + !k) ~len:(m + 1) in
-    let width = width_of (dmn, dmx) in
-    Words.push w dmn;
-    Words.push w (Int64.of_int width);
-    let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-    C.pack_deltas x ~pos:(pos + !k) ~len:(m + 1) ~base:dmn ~width (Words.buffer w) ~dst;
-    k := !k + m
-  done
-
+(* 1-pass AVX2 fast bitpacking for ephemeral scratch spills: uses the fused Rust SIMD
+   plan+pack kernels with RLE disabled (zero per-miniblock OCaml allocations or FFI
+   churn), choosing the smallest of plain / frame / delta across the full page. *)
 let encode_ints_fast w x ~pos ~len =
   if len < 32 then encode_plain w x ~pos ~len
   else
-    let m0 = min miniblock len in
-    let mn0, mx0 = C.min_max x ~pos ~len:m0 in
-    let wf = width_of (mn0, mx0) in
-    let dmn0, dmx0 = C.delta_min_max x ~pos ~len:m0 in
-    let wd = width_of (dmn0, dmx0) in
-    if min wf wd >= 56 then encode_plain w x ~pos ~len
-    else if wd < wf then encode_delta_fast w x ~pos ~len
-    else encode_frame_fast w x ~pos ~len
+    let sc = Domain.DLS.get encode_dls in
+    let nb_f = (len + miniblock - 1) / miniblock in
+    let nb_d = (len - 1 + miniblock - 1) / miniblock in
+    let frame_bases, frame_widths, delta_bases, delta_widths, stats =
+      get_plan_bufs sc 0 nb_f nb_d
+    in
+    K.page_plan_int64 x ~pos ~len ~runs_allowed:false ~frame_bases ~frame_widths ~delta_bases
+      ~delta_widths ~stats;
+    let frame_cost = Int64.to_int (A.unsafe_get stats 0) in
+    let delta_cost = Int64.to_int (A.unsafe_get stats 1) in
+    let plain_cost = 1 + len in
+    if delta_cost < frame_cost && delta_cost < plain_cost then begin
+      let dst = Words.reserve w delta_cost in
+      K.pack_delta_plan_int64 x ~pos ~len ~bases:delta_bases ~widths:delta_widths
+        ~words:(Words.buffer w) ~dst ~cost:delta_cost
+    end
+    else if frame_cost < plain_cost then begin
+      let dst = Words.reserve w frame_cost in
+      K.pack_frame_plan_int64 x ~pos ~len ~bases:frame_bases ~widths:frame_widths
+        ~words:(Words.buffer w) ~dst ~cost:frame_cost
+    end
+    else encode_plain w x ~pos ~len
 
 let encode_ints ~fast w x ~pos ~len =
   if fast then begin
@@ -289,44 +269,28 @@ let best_i32 (x : B.int32s) ~pos ~len =
 let encode_ints32_fast w (x : B.int32s) ~pos ~len =
   if len < 64 then encode_plain32 w x ~pos ~len
   else
-    let m0 = min miniblock len in
-    let mn0_32, mx0_32 = K.min_max_int32 x ~pos ~len:m0 in
-    let wf = width_of (Int64.of_int32 mn0_32, Int64.of_int32 mx0_32) in
-    let dmn0, dmx0 = K.delta_min_max_int32 x ~pos ~len:m0 in
-    let wd = width_of (dmn0, dmx0) in
-    if min wf wd >= 26 then encode_plain32 w x ~pos ~len
-    else if wd < wf then begin
-      Words.push w delta;
-      Words.push w (Int64.of_int32 (A.unsafe_get x pos));
-      let n = len - 1 in
-      let k = ref 0 in
-      while !k < n do
-        let m = min miniblock (n - !k) in
-        let dmn, dmx = K.delta_min_max_int32 x ~pos:(pos + !k) ~len:(m + 1) in
-        let width = width_of (dmn, dmx) in
-        Words.push w dmn;
-        Words.push w (Int64.of_int width);
-        let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-        K.pack_deltas_int32 x ~pos:(pos + !k) ~len:(m + 1) ~base:dmn ~width (Words.buffer w) ~dst;
-        k := !k + m
-      done
+    let sc = Domain.DLS.get encode_dls in
+    let nb_f = (len + miniblock - 1) / miniblock in
+    let nb_d = (len - 1 + miniblock - 1) / miniblock in
+    let frame_bases, frame_widths, delta_bases, delta_widths, stats =
+      get_plan_bufs sc 0 nb_f nb_d
+    in
+    K.page_plan_int32 x ~pos ~len ~runs_allowed:false ~frame_bases ~frame_widths ~delta_bases
+      ~delta_widths ~stats;
+    let frame_cost = Int64.to_int (A.unsafe_get stats 0) in
+    let delta_cost = Int64.to_int (A.unsafe_get stats 1) in
+    let plain32_cost = 1 + ((len + 1) lsr 1) in
+    if delta_cost < frame_cost && delta_cost < plain32_cost then begin
+      let dst = Words.reserve w delta_cost in
+      K.pack_delta_plan_int32 x ~pos ~len ~bases:delta_bases ~widths:delta_widths
+        ~words:(Words.buffer w) ~dst ~cost:delta_cost
     end
-    else begin
-      Words.push w frame;
-      let stop = pos + len in
-      let p = ref pos in
-      while !p < stop do
-        let m = min miniblock (stop - !p) in
-        let mn32, mx32 = K.min_max_int32 x ~pos:!p ~len:m in
-        let mn = Int64.of_int32 mn32 and mx = Int64.of_int32 mx32 in
-        let width = width_of (mn, mx) in
-        Words.push w mn;
-        Words.push w (Int64.of_int width);
-        let dst = Words.reserve w (C.packed_words ~len:m ~width) in
-        K.pack_int32 x ~pos:!p ~len:m ~base:mn ~width (Words.buffer w) ~dst;
-        p := !p + m
-      done
+    else if frame_cost < plain32_cost then begin
+      let dst = Words.reserve w frame_cost in
+      K.pack_frame_plan_int32 x ~pos ~len ~bases:frame_bases ~widths:frame_widths
+        ~words:(Words.buffer w) ~dst ~cost:frame_cost
     end
+    else encode_plain32 w x ~pos ~len
 
 let encode_ints32 ~fast w (x : B.int32s) ~pos ~len =
   if fast then begin
@@ -368,8 +332,7 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> int * (int64 
         encode_bits w x ~len:rows;
         None
     | Column.Strings { codes; _ } ->
-        if fast then encode_plain32 w codes ~pos:0 ~len:rows
-        else ignore (encode_ints32 ~fast:false w codes ~pos:0 ~len:rows);
+        ignore (encode_ints32 ~fast w codes ~pos:0 ~len:rows);
         None
     | Column.Lists { offsets; values } ->
         let sc = Domain.DLS.get encode_dls in

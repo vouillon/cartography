@@ -364,29 +364,33 @@ module Builder = struct
   type int_store = {
     mutable is32 : bool;
     init_cap : int;
+    mutable cap32 : int;
+    mutable cap64 : int;
     mutable buf32 : B.int32s;
     mutable buf64 : B.int64s;
   }
 
   let[@inline never] ensure_i32_slow (s : int_store) needed =
-    let cap = A.dim s.buf32 in
+    let cap = s.cap32 in
     let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
     let b' = B.create B.int32 cap' in
     if cap > 0 then B.unsafe_blit_i32 s.buf32 0 b' 0 cap;
-    s.buf32 <- b'
+    s.buf32 <- b';
+    s.cap32 <- cap'
 
   let[@inline always] ensure_i32 (s : int_store) needed =
-    if needed > A.dim s.buf32 then ensure_i32_slow s needed
+    if needed > s.cap32 then ensure_i32_slow s needed
 
   let[@inline never] ensure_i64_slow (s : int_store) needed =
-    let cap = A.dim s.buf64 in
+    let cap = s.cap64 in
     let cap' = max needed (if cap = 0 then s.init_cap else 2 * cap) in
     let b' = B.create B.int64 cap' in
     if cap > 0 then B.unsafe_blit_i64 s.buf64 0 b' 0 cap;
-    s.buf64 <- b'
+    s.buf64 <- b';
+    s.cap64 <- cap'
 
   let[@inline always] ensure_i64 (s : int_store) needed =
-    if needed > A.dim s.buf64 then ensure_i64_slow s needed
+    if needed > s.cap64 then ensure_i64_slow s needed
 
   let[@inline never] promote_i64 (s : int_store) ~len ~needed =
     let cap = max needed (max s.init_cap (max 16 (2 * len))) in
@@ -401,7 +405,9 @@ module Builder = struct
     end;
     s.is32 <- false;
     s.buf64 <- b64;
-    s.buf32 <- empty_i32
+    s.cap64 <- cap;
+    s.buf32 <- empty_i32;
+    s.cap32 <- 0
 
   type _ store =
     | Ints : int_store -> int store
@@ -429,7 +435,9 @@ module Builder = struct
     let capacity = max 1 capacity in
     let store : a store =
       match ty with
-      | Type.Int -> Ints { is32 = true; init_cap = capacity; buf32 = empty_i32; buf64 = empty_i64 }
+      | Type.Int ->
+          Ints
+            { is32 = true; init_cap = capacity; cap32 = 0; cap64 = 0; buf32 = empty_i32; buf64 = empty_i64 }
       | Type.Float -> Floats { buf = B.create B.float64 capacity }
       | Type.Bool -> Bools { buf = B.create B.uint8 capacity }
       | Type.String ->
@@ -472,10 +480,8 @@ module Builder = struct
       A.unsafe_set b.validity n 0
     end
 
-  let add_int (b : int t) (v : int) =
-    reserve_valid b;
-    let n = b.length in
-    let (Ints s) = b.store in
+  let[@inline never] add_int_slow (b : int t) (s : int_store) (n : int) (v : int) =
+    if b.has_null then reserve_valid b;
     if s.is32 then
       if fits_i32 v then begin
         ensure_i32 s (n + 1);
@@ -490,6 +496,15 @@ module Builder = struct
       A.unsafe_set s.buf64 n (Int64.of_int v)
     end;
     b.length <- n + 1
+
+  let add_int (b : int t) (v : int) =
+    let n = b.length in
+    let (Ints s) = b.store in
+    if (not b.has_null) && s.is32 && fits_i32 v && n < s.cap32 then begin
+      A.unsafe_set s.buf32 n (Int32.of_int v);
+      b.length <- n + 1
+    end
+    else add_int_slow b s n v
 
   let add_float (b : float t) (v : float) =
     reserve_valid b;
