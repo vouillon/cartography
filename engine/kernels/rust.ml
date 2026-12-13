@@ -1111,6 +1111,84 @@ external decode_delta_blocks_int32_checked_unsafe :
   = "caml_osmk_decode_delta_blocks_i32_checked_byte" "caml_osmk_decode_delta_blocks_i32_checked"
 [@@noalloc]
 
+external page_plan_int64_rel :
+  Engine_buffer.int64s ->
+  int ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_page_plan_i64_rel_byte" "caml_osmk_page_plan_i64_rel"
+
+external page_plan_int32_rel :
+  Engine_buffer.int32s ->
+  int ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  unit = "caml_osmk_page_plan_i32_rel_byte" "caml_osmk_page_plan_i32_rel"
+
+external pack_frame_plan_int64_rel :
+  Engine_buffer.int64s ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  int ->
+  unit = "caml_osmk_pack_frame_plan_i64_rel_byte" "caml_osmk_pack_frame_plan_i64_rel"
+
+external pack_delta_plan_int64_rel :
+  Engine_buffer.int64s ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  int ->
+  unit = "caml_osmk_pack_delta_plan_i64_rel_byte" "caml_osmk_pack_delta_plan_i64_rel"
+
+external pack_frame_plan_int32_rel :
+  Engine_buffer.int32s ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  int ->
+  unit = "caml_osmk_pack_frame_plan_i32_rel_byte" "caml_osmk_pack_frame_plan_i32_rel"
+
+external pack_delta_plan_int32_rel :
+  Engine_buffer.int32s ->
+  int ->
+  int ->
+  Engine_buffer.int64s ->
+  Engine_buffer.uint8s ->
+  Engine_buffer.int64s ->
+  int ->
+  unit = "caml_osmk_pack_delta_plan_i32_rel_byte" "caml_osmk_pack_delta_plan_i32_rel"
+
+external decode_blocks_int64_rel :
+  Engine_buffer.int64s -> int -> int -> Engine_buffer.int64s -> int -> int -> int
+  = "caml_osmk_decode_blocks_i64_rel_byte" "caml_osmk_decode_blocks_i64_rel"
+
+external decode_blocks_int32_rel :
+  Engine_buffer.int64s -> int -> int -> Engine_buffer.int32s -> int -> int -> int
+  = "caml_osmk_decode_blocks_i32_rel_byte" "caml_osmk_decode_blocks_i32_rel"
+
+external decode_delta_blocks_int32_checked_rel :
+  Engine_buffer.int64s -> int -> int -> int -> Engine_buffer.int32s -> int -> int -> int
+  = "caml_osmk_decode_delta_blocks_i32_checked_rel_byte" "caml_osmk_decode_delta_blocks_i32_checked_rel"
+
+let page_rel_threshold = 16_384
+
 let page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
     ~delta_widths ~stats =
   Engine_buffer.check_range x ~pos ~len;
@@ -1121,9 +1199,10 @@ let page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_
   Engine_buffer.check_range delta_bases ~pos:0 ~len:nb_d;
   Engine_buffer.check_range delta_widths ~pos:0 ~len:nb_d;
   Engine_buffer.check_range stats ~pos:0 ~len:5;
-  page_plan_int64_unsafe x pos len
-    (if runs_allowed then 1 else 0)
-    frame_bases frame_widths delta_bases delta_widths stats
+  let ra = if runs_allowed then 1 else 0 in
+  if len >= page_rel_threshold then
+    page_plan_int64_rel x pos len ra frame_bases frame_widths delta_bases delta_widths stats
+  else page_plan_int64_unsafe x pos len ra frame_bases frame_widths delta_bases delta_widths stats
 
 let page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
     ~delta_widths ~stats =
@@ -1135,9 +1214,10 @@ let page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_
   Engine_buffer.check_range delta_bases ~pos:0 ~len:nb_d;
   Engine_buffer.check_range delta_widths ~pos:0 ~len:nb_d;
   Engine_buffer.check_range stats ~pos:0 ~len:5;
-  page_plan_int32_unsafe x pos len
-    (if runs_allowed then 1 else 0)
-    frame_bases frame_widths delta_bases delta_widths stats
+  let ra = if runs_allowed then 1 else 0 in
+  if len >= page_rel_threshold then
+    page_plan_int32_rel x pos len ra frame_bases frame_widths delta_bases delta_widths stats
+  else page_plan_int32_unsafe x pos len ra frame_bases frame_widths delta_bases delta_widths stats
 
 let pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   Engine_buffer.check_range x ~pos ~len;
@@ -1145,7 +1225,8 @@ let pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   Engine_buffer.check_range bases ~pos:0 ~len:nb;
   Engine_buffer.check_range widths ~pos:0 ~len:nb;
   Engine_buffer.check_range words ~pos:dst ~len:cost;
-  pack_frame_plan_int64_unsafe x pos len bases widths words dst
+  if len >= page_rel_threshold then pack_frame_plan_int64_rel x pos len bases widths words dst
+  else pack_frame_plan_int64_unsafe x pos len bases widths words dst
 
 let pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   if len < 1 then invalid_arg "pack_delta_plan_int64: len";
@@ -1154,7 +1235,8 @@ let pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   Engine_buffer.check_range bases ~pos:0 ~len:nb;
   Engine_buffer.check_range widths ~pos:0 ~len:nb;
   Engine_buffer.check_range words ~pos:dst ~len:cost;
-  pack_delta_plan_int64_unsafe x pos len bases widths words dst
+  if len >= page_rel_threshold then pack_delta_plan_int64_rel x pos len bases widths words dst
+  else pack_delta_plan_int64_unsafe x pos len bases widths words dst
 
 let pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   Engine_buffer.check_range x ~pos ~len;
@@ -1162,7 +1244,8 @@ let pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   Engine_buffer.check_range bases ~pos:0 ~len:nb;
   Engine_buffer.check_range widths ~pos:0 ~len:nb;
   Engine_buffer.check_range words ~pos:dst ~len:cost;
-  pack_frame_plan_int32_unsafe x pos len bases widths words dst
+  if len >= page_rel_threshold then pack_frame_plan_int32_rel x pos len bases widths words dst
+  else pack_frame_plan_int32_unsafe x pos len bases widths words dst
 
 let pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   if len < 1 then invalid_arg "pack_delta_plan_int32: len";
@@ -1171,25 +1254,30 @@ let pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   Engine_buffer.check_range bases ~pos:0 ~len:nb;
   Engine_buffer.check_range widths ~pos:0 ~len:nb;
   Engine_buffer.check_range words ~pos:dst ~len:cost;
-  pack_delta_plan_int32_unsafe x pos len bases widths words dst
+  if len >= page_rel_threshold then pack_delta_plan_int32_rel x pos len bases widths words dst
+  else pack_delta_plan_int32_unsafe x pos len bases widths words dst
 
 let decode_blocks_int64 words ~pos ~stop ~out ~dst ~count =
   if pos < 0 || stop < pos || stop > Engine_buffer.length words then
     invalid_arg "decode_blocks_int64: words range";
   Engine_buffer.check_range out ~pos:dst ~len:count;
-  decode_blocks_int64_unsafe words pos stop out dst count
+  if count >= page_rel_threshold then decode_blocks_int64_rel words pos stop out dst count
+  else decode_blocks_int64_unsafe words pos stop out dst count
 
 let decode_blocks_int32 words ~pos ~stop ~out ~dst ~count =
   if pos < 0 || stop < pos || stop > Engine_buffer.length words then
     invalid_arg "decode_blocks_int32: words range";
   Engine_buffer.check_range out ~pos:dst ~len:count;
-  decode_blocks_int32_unsafe words pos stop out dst count
+  if count >= page_rel_threshold then decode_blocks_int32_rel words pos stop out dst count
+  else decode_blocks_int32_unsafe words pos stop out dst count
 
 let decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count =
   if pos < 0 || stop < pos || stop > Engine_buffer.length words then
     invalid_arg "decode_delta_blocks_int32_checked: words range";
   Engine_buffer.check_range out ~pos:dst ~len:count;
-  decode_delta_blocks_int32_checked_unsafe words pos stop acc out dst count
+  if count >= page_rel_threshold then
+    decode_delta_blocks_int32_checked_rel words pos stop acc out dst count
+  else decode_delta_blocks_int32_checked_unsafe words pos stop acc out dst count
 
 external dict_probe_string_unsafe :
   (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
@@ -1887,19 +1975,33 @@ let key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_s
   if Array.length out_stats < 6 then invalid_arg "key_index_fill_i32: out_stats";
   key_index_fill_i32_unsafe src valid n base_row dst_keys dst_rows dpos out_stats
 
+external add_const_i64_rel : Engine_buffer.int64s -> int -> int -> int64 -> unit
+  = "caml_osmk_add_const_i64_rel"
+
+external key_index_dedup_i64_rel : Engine_buffer.int64s -> Engine_buffer.int32s -> int -> int -> int
+  = "caml_osmk_key_index_dedup_i64_rel"
+
+external key_index_build_dir_rel :
+  Engine_buffer.int64s -> int -> int -> int -> Engine_buffer.int32s -> int -> int -> unit
+  = "caml_osmk_key_index_build_dir_rel_byte" "caml_osmk_key_index_build_dir_rel"
+
 let add_const_i64 buf ~pos ~len ~delta =
   Engine_buffer.check_range buf ~pos ~len;
-  add_const_i64_unsafe buf pos len delta
+  if len >= page_rel_threshold then add_const_i64_rel buf pos len delta
+  else add_const_i64_unsafe buf pos len delta
 
 let key_index_dedup_i64 ~keys ~rows ~len ~unique =
   Engine_buffer.check_range keys ~pos:0 ~len;
   Engine_buffer.check_range rows ~pos:0 ~len;
-  key_index_dedup_i64_unsafe keys rows len (if unique then 1 else 0)
+  let u = if unique then 1 else 0 in
+  if len >= page_rel_threshold then key_index_dedup_i64_rel keys rows len u
+  else key_index_dedup_i64_unsafe keys rows len u
 
 let key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1 =
   Engine_buffer.check_range keys ~pos:0 ~len:size;
   if b0 <= b1 then Engine_buffer.check_range dir ~pos:b0 ~len:(b1 - b0 + 1);
-  key_index_build_dir_unsafe keys size min shift dir b0 b1
+  if b1 - b0 >= page_rel_threshold then key_index_build_dir_rel keys size min shift dir b0 b1
+  else key_index_build_dir_unsafe keys size min shift dir b0 b1
 
 let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
   if base < 0 || len < 0 || base + len > Array.length order then
@@ -1983,9 +2085,13 @@ external checksum_v2_int64_unsafe :
   = "caml_osmk_checksum_v2_int64_byte" "caml_osmk_checksum_v2_int64"
 [@@noalloc]
 
+external checksum_v2_int64_rel : Engine_buffer.int64s -> int -> int -> int
+  = "caml_osmk_checksum_v2_int64_rel"
+
 let checksum_v2_int64 words ~pos ~len =
   Engine_buffer.check_range words ~pos ~len;
-  checksum_v2_int64_unsafe words pos len
+  if len >= page_rel_threshold then checksum_v2_int64_rel words pos len
+  else checksum_v2_int64_unsafe words pos len
 
 external merge_drain1_unsafe :
   (int[@untagged]) ->

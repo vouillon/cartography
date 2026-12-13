@@ -144,6 +144,9 @@ external rust_ring_self_intersects_tagged :
   = "caml_osmg_ring_self_intersects_tagged_byte" "caml_osmg_ring_self_intersects_tagged"
 [@@noalloc]
 
+external rust_ring_self_intersects_tagged_rel : int array -> int array -> int -> int -> int
+  = "caml_osmg_ring_self_intersects_tagged_rel"
+
 external rust_ring_self_intersects_i32 :
   Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged])
   = "caml_osmg_ring_self_intersects_i32_byte" "caml_osmg_ring_self_intersects_i32"
@@ -187,7 +190,11 @@ let ring_self_intersects_arrays ?budget xs ys n =
   end
   else
     let b = match budget with Some b -> max 0 b | None -> -1 in
-    decode_sweep_res (rust_ring_self_intersects_tagged xs ys n b)
+    let r =
+      if n >= 512 then rust_ring_self_intersects_tagged_rel xs ys n b
+      else rust_ring_self_intersects_tagged xs ys n b
+    in
+    decode_sweep_res r
 
 let ring_self_intersects ?budget (c : C.t) =
   let n0 = C.length c in

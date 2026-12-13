@@ -893,3 +893,150 @@ value caml_osmg_polylabel_search_rel_byte(value *argv, int argn)
       argv[0], argv[1], argv[2], argv[3], argv[4],
       argv[5], argv[6], argv[7], argv[8], argv[9], argv[10]);
 }
+
+value caml_osmg_ring_self_intersects_tagged_rel(value xs, value ys, value v_n, value v_budget)
+{
+  CAMLparam2(xs, ys);
+  intnat n = Long_val(v_n);
+  if (n < 3) CAMLreturn(Val_long(0));
+  int64_t budget = (int64_t)Long_val(v_budget);
+  intptr_t *tx = (intptr_t *)malloc((size_t)n * sizeof(intptr_t));
+  intptr_t *ty = (intptr_t *)malloc((size_t)n * sizeof(intptr_t));
+  if (!tx || !ty) {
+    free(tx);
+    free(ty);
+    int32_t r = osmk_ring_self_intersects_tagged(
+        int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)n, budget);
+    CAMLreturn(Val_long((intnat)r));
+  }
+  memcpy(tx, int_array_cptr(xs, 0), (size_t)n * sizeof(intptr_t));
+  memcpy(ty, int_array_cptr(ys, 0), (size_t)n * sizeof(intptr_t));
+  caml_release_runtime_system();
+  int32_t r = osmk_ring_self_intersects_tagged(tx, ty, (uintptr_t)n, budget);
+  caml_acquire_runtime_system();
+  free(tx);
+  free(ty);
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_clip_ring_x_rel(value xs, value ys, value v_xmin, value v_xmax)
+{
+  CAMLparam2(xs, ys);
+  intnat n = Caml_ba_array_val(xs)->dim[0];
+  if (n < 3) CAMLreturn(Val_long(0));
+  int64_t xmin = (int64_t)Long_val(v_xmin);
+  int64_t xmax = (int64_t)Long_val(v_xmax);
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(xs);
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(ys);
+  caml_release_runtime_system();
+  uintptr_t r = osmk_clip_ring_x(px, py, (uintptr_t)n, xmin, xmax);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_clip_ring_full_rel(value cxs, value cys, value rect)
+{
+  CAMLparam3(cxs, cys, rect);
+  intnat cn = Caml_ba_array_val(cxs)->dim[0];
+  if (cn < 3) CAMLreturn(Val_long(0));
+  int64_t xmin = (int64_t)Long_val(Field(rect, 0));
+  int64_t ymin = (int64_t)Long_val(Field(rect, 1));
+  int64_t xmax = (int64_t)Long_val(Field(rect, 2));
+  int64_t ymax = (int64_t)Long_val(Field(rect, 3));
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(cxs);
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(cys);
+  caml_release_runtime_system();
+  intptr_t r = osmk_clip_ring_full(px, py, (uintptr_t)cn, xmin, ymin, xmax, ymax, NULL, NULL, 0);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_rings_meet_rel(value rings)
+{
+  CAMLparam1(rings);
+  mlsize_t nr = Wosize_val(rings);
+  if (nr < 2) CAMLreturn(Val_long(0));
+  uintptr_t total = 0;
+  for (mlsize_t r = 0; r < nr; r++) {
+    value pair = Field(rings, r);
+    total += (uintptr_t)Wosize_val(Field(pair, 0));
+  }
+  if (total < 2) CAMLreturn(Val_long(0));
+  osmk_rings_meet_reset(total);
+  for (mlsize_t r = 0; r < nr; r++) {
+    value pair = Field(rings, r);
+    value xs = Field(pair, 0);
+    value ys = Field(pair, 1);
+    mlsize_t m = Wosize_val(xs);
+    if (m > 0) {
+      osmk_rings_meet_push_tagged(
+          (uint32_t)r, int_array_cptr(xs, 0), int_array_cptr(ys, 0), (uintptr_t)m);
+    }
+  }
+  caml_release_runtime_system();
+  int32_t res = osmk_rings_meet_run();
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)res));
+}
+
+value caml_osmg_tier_snap_single_i32_rel(
+    value lons_ba, value v_l0, value lats_ba, value v_t0, value v_nv_in,
+    value v_origin_x, value v_origin_y, value v_quantum,
+    value v_flags, value v_cx, value v_cy, value v_gcell,
+    value out_x, value out_y)
+{
+  CAMLparam4(lons_ba, lats_ba, out_x, out_y);
+  intnat l0 = Long_val(v_l0);
+  intnat t0 = Long_val(v_t0);
+  intnat nv_in = Long_val(v_nv_in);
+  if (nv_in <= 0) CAMLreturn(Val_long(0));
+  intnat ldim = Caml_ba_array_val(lons_ba)->dim[0];
+  intnat tdim = Caml_ba_array_val(lats_ba)->dim[0];
+  if (l0 < 0 || t0 < 0 || l0 + nv_in > ldim || t0 + nv_in > tdim) CAMLreturn(Val_long(0));
+  if ((mlsize_t)nv_in > Wosize_val(out_x) || (mlsize_t)nv_in > Wosize_val(out_y))
+    CAMLreturn(Val_long(0));
+  double origin_x = Double_val(v_origin_x);
+  double origin_y = Double_val(v_origin_y);
+  double quantum = Double_val(v_quantum);
+  uint32_t flags = (uint32_t)Long_val(v_flags);
+  int64_t cx = (int64_t)Long_val(v_cx);
+  int64_t cy = (int64_t)Long_val(v_cy);
+  int64_t gcell = (int64_t)Long_val(v_gcell);
+  intptr_t *tx = (intptr_t *)malloc((size_t)nv_in * sizeof(intptr_t));
+  intptr_t *ty = (intptr_t *)malloc((size_t)nv_in * sizeof(intptr_t));
+  const int32_t *pl = (const int32_t *)Caml_ba_data_val(lons_ba) + l0;
+  const int32_t *pt = (const int32_t *)Caml_ba_data_val(lats_ba) + t0;
+  if (!tx || !ty) {
+    free(tx);
+    free(ty);
+    intptr_t r = osmk_tier_snap_single_i32(
+        pl, pt, (uintptr_t)nv_in, origin_x, origin_y, quantum, flags, cx, cy, gcell,
+        int_array_mptr(out_x, 0), int_array_mptr(out_y, 0));
+    CAMLreturn(Val_long((intnat)r));
+  }
+  caml_release_runtime_system();
+  intptr_t r = osmk_tier_snap_single_i32(
+      pl, pt, (uintptr_t)nv_in, origin_x, origin_y, quantum, flags, cx, cy, gcell, tx, ty);
+  caml_acquire_runtime_system();
+  if ((r & 1) != 0) {
+    size_t n = (size_t)(r >> 3);
+    if (n > (size_t)nv_in) n = (size_t)nv_in;
+    if (n > 0) {
+      memcpy(int_array_mptr(out_x, 0), tx, n * sizeof(intptr_t));
+      memcpy(int_array_mptr(out_y, 0), ty, n * sizeof(intptr_t));
+    }
+  }
+  free(tx);
+  free(ty);
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_tier_snap_single_i32_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_tier_snap_single_i32_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4],
+      argv[5], argv[6], argv[7],
+      argv[8], argv[9], argv[10], argv[11],
+      argv[12], argv[13]);
+}

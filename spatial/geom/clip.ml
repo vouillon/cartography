@@ -129,6 +129,12 @@ external rust_clip_out_drain : int array -> int array -> (int[@untagged]) -> (in
   = "caml_osmg_clip_out_drain_byte" "caml_osmg_clip_out_drain"
 [@@noalloc]
 
+external rust_clip_ring_x_rel : Geom.int32s -> Geom.int32s -> int -> int -> int
+  = "caml_osmg_clip_ring_x_rel"
+
+external rust_clip_ring_full_rel : Geom.int32s -> Geom.int32s -> rect -> int
+  = "caml_osmg_clip_ring_full_rel"
+
 (* An x-clipped working ring stored compactly in flat OCaml int arrays. *)
 type work = { wxs : int array; wys : int array; wsrc : int array }
 
@@ -136,7 +142,10 @@ let bbox_misses (bb : P.bbox) r =
   bb.xmax < r.xmin || bb.xmin > r.xmax || bb.ymax < r.ymin || bb.ymin > r.ymax
 
 let x_clipped r (c : C.t) =
-  let m = rust_clip_ring_x c.xs c.ys r.xmin r.xmax in
+  let m =
+    if C.length c >= 512 then rust_clip_ring_x_rel c.xs c.ys r.xmin r.xmax
+    else rust_clip_ring_x c.xs c.ys r.xmin r.xmax
+  in
   if m = 0 then { wxs = [||]; wys = [||]; wsrc = [||] }
   else begin
     let wxs = Array.make m 0 and wys = Array.make m 0 and wsrc = Array.make m 0 in
@@ -183,10 +192,15 @@ let ring r (c : C.t) b =
   else begin
     let bxs = B.unsafe_xs b and bys = B.unsafe_ys b in
     let pos = Geom.Ints.length bxs in
-    let est = n + 8 in
-    let ox = Geom.Ints.unsafe_ensure bxs est in
-    let oy = Geom.Ints.unsafe_ensure bys est in
-    let res = rust_clip_ring_full c.xs c.ys r ox oy pos in
+    let res =
+      if n >= 512 then rust_clip_ring_full_rel c.xs c.ys r
+      else begin
+        let est = n + 8 in
+        let ox = Geom.Ints.unsafe_ensure bxs est in
+        let oy = Geom.Ints.unsafe_ensure bys est in
+        rust_clip_ring_full c.xs c.ys r ox oy pos
+      end
+    in
     commit_clip b pos res
   end
 

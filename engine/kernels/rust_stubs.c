@@ -2675,3 +2675,298 @@ value caml_osmk_csr_sort_tails_byte(value *argv, int argn)
   return caml_osmk_csr_sort_tails(
       argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
 }
+
+/* ---- Runtime-lock-releasing variants for large Bigarray-only kernels ---- */
+
+value caml_osmk_page_plan_i64_rel(value src, value v_pos, value v_len, value v_runs_allowed,
+                                  value frame_bases, value frame_widths, value delta_bases,
+                                  value delta_widths, value stats)
+{
+  CAMLparam5(src, frame_bases, frame_widths, delta_bases, delta_widths);
+  CAMLxparam1(stats);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  intnat runs_allowed = Long_val(v_runs_allowed);
+  const int64_t *sp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(src) + pos;
+  int64_t *fb = (len == 0) ? NULL : (int64_t *)Caml_ba_data_val(frame_bases);
+  uint8_t *fw = (len == 0) ? NULL : (uint8_t *)Caml_ba_data_val(frame_widths);
+  int64_t *db = (len <= 1) ? NULL : (int64_t *)Caml_ba_data_val(delta_bases);
+  uint8_t *dw = (len <= 1) ? NULL : (uint8_t *)Caml_ba_data_val(delta_widths);
+  int64_t *st = (int64_t *)Caml_ba_data_val(stats);
+  caml_release_runtime_system();
+  osmk_page_plan_i64(sp, (uintptr_t)len, (uintptr_t)runs_allowed, fb, fw, db, dw, st);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_page_plan_i64_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_page_plan_i64_rel(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                     argv[5], argv[6], argv[7], argv[8]);
+}
+
+value caml_osmk_page_plan_i32_rel(value src, value v_pos, value v_len, value v_runs_allowed,
+                                  value frame_bases, value frame_widths, value delta_bases,
+                                  value delta_widths, value stats)
+{
+  CAMLparam5(src, frame_bases, frame_widths, delta_bases, delta_widths);
+  CAMLxparam1(stats);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  intnat runs_allowed = Long_val(v_runs_allowed);
+  const int32_t *sp = (len == 0) ? NULL : (const int32_t *)Caml_ba_data_val(src) + pos;
+  int64_t *fb = (len == 0) ? NULL : (int64_t *)Caml_ba_data_val(frame_bases);
+  uint8_t *fw = (len == 0) ? NULL : (uint8_t *)Caml_ba_data_val(frame_widths);
+  int64_t *db = (len <= 1) ? NULL : (int64_t *)Caml_ba_data_val(delta_bases);
+  uint8_t *dw = (len <= 1) ? NULL : (uint8_t *)Caml_ba_data_val(delta_widths);
+  int64_t *st = (int64_t *)Caml_ba_data_val(stats);
+  caml_release_runtime_system();
+  osmk_page_plan_i32(sp, (uintptr_t)len, (uintptr_t)runs_allowed, fb, fw, db, dw, st);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_page_plan_i32_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_page_plan_i32_rel(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                     argv[5], argv[6], argv[7], argv[8]);
+}
+
+value caml_osmk_pack_frame_plan_i64_rel(value src, value v_pos, value v_len, value bases,
+                                        value widths, value words, value v_dst)
+{
+  CAMLparam4(src, bases, widths, words);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  intnat dst = Long_val(v_dst);
+  const int64_t *sp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(src) + pos;
+  const int64_t *bp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len == 0) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  uint64_t *out = (uint64_t *)Caml_ba_data_val(words) + dst;
+  caml_release_runtime_system();
+  osmk_pack_frame_plan_i64(sp, (uintptr_t)len, bp, wp, out);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_pack_frame_plan_i64_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_frame_plan_i64_rel(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                           argv[5], argv[6]);
+}
+
+value caml_osmk_pack_delta_plan_i64_rel(value src, value v_pos, value v_len, value bases,
+                                        value widths, value words, value v_dst)
+{
+  CAMLparam4(src, bases, widths, words);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  intnat dst = Long_val(v_dst);
+  const int64_t *sp = (const int64_t *)Caml_ba_data_val(src) + pos;
+  const int64_t *bp = (len <= 1) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len <= 1) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  uint64_t *out = (uint64_t *)Caml_ba_data_val(words) + dst;
+  caml_release_runtime_system();
+  osmk_pack_delta_plan_i64(sp, (uintptr_t)len, bp, wp, out);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_pack_delta_plan_i64_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_delta_plan_i64_rel(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                           argv[5], argv[6]);
+}
+
+value caml_osmk_pack_frame_plan_i32_rel(value src, value v_pos, value v_len, value bases,
+                                        value widths, value words, value v_dst)
+{
+  CAMLparam4(src, bases, widths, words);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  intnat dst = Long_val(v_dst);
+  const int32_t *sp = (len == 0) ? NULL : (const int32_t *)Caml_ba_data_val(src) + pos;
+  const int64_t *bp = (len == 0) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len == 0) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  uint64_t *out = (uint64_t *)Caml_ba_data_val(words) + dst;
+  caml_release_runtime_system();
+  osmk_pack_frame_plan_i32(sp, (uintptr_t)len, bp, wp, out);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_pack_frame_plan_i32_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_frame_plan_i32_rel(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                           argv[5], argv[6]);
+}
+
+value caml_osmk_pack_delta_plan_i32_rel(value src, value v_pos, value v_len, value bases,
+                                        value widths, value words, value v_dst)
+{
+  CAMLparam4(src, bases, widths, words);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  intnat dst = Long_val(v_dst);
+  const int32_t *sp = (const int32_t *)Caml_ba_data_val(src) + pos;
+  const int64_t *bp = (len <= 1) ? NULL : (const int64_t *)Caml_ba_data_val(bases);
+  const uint8_t *wp = (len <= 1) ? NULL : (const uint8_t *)Caml_ba_data_val(widths);
+  uint64_t *out = (uint64_t *)Caml_ba_data_val(words) + dst;
+  caml_release_runtime_system();
+  osmk_pack_delta_plan_i32(sp, (uintptr_t)len, bp, wp, out);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_pack_delta_plan_i32_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_pack_delta_plan_i32_rel(argv[0], argv[1], argv[2], argv[3], argv[4],
+                                           argv[5], argv[6]);
+}
+
+value caml_osmk_decode_blocks_i64_rel(value words, value v_pos, value v_stop, value out,
+                                      value v_dst, value v_count)
+{
+  CAMLparam2(words, out);
+  intnat pos = Long_val(v_pos);
+  intnat stop = Long_val(v_stop);
+  intnat dst = Long_val(v_dst);
+  intnat count = Long_val(v_count);
+  if (count == 0) CAMLreturn(Val_long(pos));
+  const uint64_t *wp = (const uint64_t *)Caml_ba_data_val(words);
+  int64_t *op = (int64_t *)Caml_ba_data_val(out) + dst;
+  caml_release_runtime_system();
+  int64_t r = osmk_decode_blocks_i64(wp, (uintptr_t)pos, (uintptr_t)stop, op, (uintptr_t)count);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmk_decode_blocks_i64_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_decode_blocks_i64_rel(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+}
+
+value caml_osmk_decode_blocks_i32_rel(value words, value v_pos, value v_stop, value out,
+                                      value v_dst, value v_count)
+{
+  CAMLparam2(words, out);
+  intnat pos = Long_val(v_pos);
+  intnat stop = Long_val(v_stop);
+  intnat dst = Long_val(v_dst);
+  intnat count = Long_val(v_count);
+  if (count == 0) CAMLreturn(Val_long(pos));
+  const uint64_t *wp = (const uint64_t *)Caml_ba_data_val(words);
+  int32_t *op = (int32_t *)Caml_ba_data_val(out) + dst;
+  caml_release_runtime_system();
+  int64_t r = osmk_decode_blocks_i32(wp, (uintptr_t)pos, (uintptr_t)stop, op, (uintptr_t)count);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmk_decode_blocks_i32_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_decode_blocks_i32_rel(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+}
+
+value caml_osmk_decode_delta_blocks_i32_checked_rel(value words, value v_pos, value v_stop,
+                                                    value v_acc, value out, value v_dst,
+                                                    value v_count)
+{
+  CAMLparam2(words, out);
+  intnat pos = Long_val(v_pos);
+  intnat stop = Long_val(v_stop);
+  int64_t acc = (int64_t)Long_val(v_acc);
+  intnat dst = Long_val(v_dst);
+  intnat count = Long_val(v_count);
+  if (count == 0) CAMLreturn(Val_long(pos));
+  const uint64_t *wp = (const uint64_t *)Caml_ba_data_val(words);
+  int32_t *op = (int32_t *)Caml_ba_data_val(out) + dst;
+  caml_release_runtime_system();
+  int64_t r = osmk_decode_delta_blocks_i32_checked(
+      wp, (uintptr_t)pos, (uintptr_t)stop, acc, op, (uintptr_t)count);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmk_decode_delta_blocks_i32_checked_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_decode_delta_blocks_i32_checked_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+}
+
+value caml_osmk_checksum_v2_int64_rel(value words, value v_pos, value v_len)
+{
+  CAMLparam1(words);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  const uint64_t *wp = (len == 0) ? NULL : (const uint64_t *)Caml_ba_data_val(words) + pos;
+  caml_release_runtime_system();
+  int64_t r = osmk_checksum_v2_i64(wp, (uintptr_t)len);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmk_add_const_i64_rel(value buf, value v_pos, value v_len, value v_delta)
+{
+  CAMLparam1(buf);
+  intnat pos = Long_val(v_pos);
+  intnat len = Long_val(v_len);
+  int64_t delta = Int64_val(v_delta);
+  if (len > 0 && delta != 0) {
+    int64_t *p = (int64_t *)Caml_ba_data_val(buf) + pos;
+    caml_release_runtime_system();
+    osmk_add_const_i64(p, (uintptr_t)len, delta);
+    caml_acquire_runtime_system();
+  }
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_key_index_dedup_i64_rel(value keys, value rows, value v_len, value v_unique)
+{
+  CAMLparam2(keys, rows);
+  intnat len = Long_val(v_len);
+  intnat unique = Long_val(v_unique);
+  if (len <= 1) CAMLreturn(Val_long(len));
+  int64_t *kp = (int64_t *)Caml_ba_data_val(keys);
+  int32_t *rp = (int32_t *)Caml_ba_data_val(rows);
+  caml_release_runtime_system();
+  int64_t r = osmk_key_index_dedup_i64(kp, rp, (uintptr_t)len, (uintptr_t)unique);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmk_key_index_build_dir_rel(value keys, value v_size, value v_mn, value v_shift,
+                                        value dir, value v_b0, value v_b1)
+{
+  CAMLparam2(keys, dir);
+  intnat size = Long_val(v_size);
+  intnat mn = Long_val(v_mn);
+  intnat shift = Long_val(v_shift);
+  intnat b0 = Long_val(v_b0);
+  intnat b1 = Long_val(v_b1);
+  if (b0 <= b1) {
+    const int64_t *kp = size > 0 ? (const int64_t *)Caml_ba_data_val(keys) : NULL;
+    int32_t *dp = (int32_t *)Caml_ba_data_val(dir);
+    caml_release_runtime_system();
+    osmk_key_index_build_dir(kp, (uintptr_t)size, (int64_t)mn, (uint32_t)shift,
+                             dp, (uintptr_t)b0, (uintptr_t)b1);
+    caml_acquire_runtime_system();
+  }
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_key_index_build_dir_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_key_index_build_dir_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+}

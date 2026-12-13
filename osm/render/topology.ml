@@ -15,13 +15,20 @@ type ring = int array * int array
 (* ---- Validity ---- *)
 
 external rust_rings_meet : ring array -> (int[@untagged]) = "caml_osmg_rings_meet_byte" "caml_osmg_rings_meet" [@@noalloc]
+external rust_rings_meet_rel : ring array -> int = "caml_osmg_rings_meet_rel"
 
 (* Two different rings of a polygon meeting (touching or crossing), [None]: undecided
    within the work budget (pairs of edges examined, [64 n + 1024]). A sweep over the edges
    sorted by their smallest [x], each compared with the earlier ones whose [x] range
    reaches it; edges of the same ring are not compared. *)
 let rings_meet (rings : ring array) =
-  match rust_rings_meet rings with 0 -> Some false | 1 -> Some true | _ -> None
+  let nr = Array.length rings in
+  let total = ref 0 in
+  for i = 0 to nr - 1 do
+    total := !total + Array.length (fst (Array.unsafe_get rings i))
+  done;
+  let r = if !total >= 512 then rust_rings_meet_rel rings else rust_rings_meet rings in
+  match r with 0 -> Some false | 1 -> Some true | _ -> None
 
 (* Where a point is against a ring (vertices [idx.(0 .. m - 1)] of [xs], [ys]): 1 inside, 0
    on the boundary, -1 outside. Crossing number, half-open on [y], exact orientation. *)
