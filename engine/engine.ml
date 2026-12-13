@@ -262,8 +262,12 @@ module Column = struct
     let dict, codes, identity = D.Dict.of_array table in
     { dict; codes; identity }
 
+  let packed_dictionary data offsets =
+    let dict = D.Dict.of_packed_strings ~data ~offsets in
+    { dict; codes = [||]; identity = true }
+
   let strings ?validity { dict; codes; identity } indices =
-    let n = Array.length codes in
+    let n = if identity then D.Dict.size dict else Array.length codes in
     let len = B.length indices in
     let indices =
       if identity then begin

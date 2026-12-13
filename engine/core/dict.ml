@@ -83,6 +83,45 @@ let of_buffers ~data ~ends =
     persistent = false;
   }
 
+let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
+  let m = A.dim offsets in
+  if m < 1 then invalid_arg "Dict.of_packed_strings: offsets empty";
+  let n = m - 1 in
+  let total = Int32.to_int (A.unsafe_get offsets n) in
+  if total < 0 || total > String.length data then
+    invalid_arg "Dict.of_packed_strings: offsets out of bounds";
+  let buf = A.create Bigarray.char Bigarray.c_layout total in
+  if total > 0 then begin
+    if total = String.length data then Engine_kernels.Active.blit_string_to_chars data buf ~dpos:0
+    else
+      for k = 0 to total - 1 do
+        A.unsafe_set buf k (String.unsafe_get data k)
+      done
+  end;
+  let ends = Engine_buffer.create Engine_buffer.int64 n in
+  let prev = ref 0 in
+  for i = 0 to n - 1 do
+    let e = Int32.to_int (A.unsafe_get offsets (i + 1)) in
+    if e < !prev || e > total then
+      invalid_arg "Dict.of_packed_strings: string offsets are not increasing";
+    A.unsafe_set ends i (Int64.of_int e);
+    prev := e
+  done;
+  {
+    data = buf;
+    ends;
+    base = n;
+    small_tail = [||];
+    tail_buf = empty_tail_buf ();
+    tail_bytes = 0;
+    tail_size = 0;
+    offheap_tail = true;
+    index = None;
+    lock = Mutex.create ();
+    cache = [||];
+    persistent = false;
+  }
+
 let size d = d.base + d.tail_size
 let base_size d = d.base
 
@@ -398,6 +437,63 @@ let rehash_slots d ix code =
   end;
   ix.slots <- slots
 
+let append_offheap_chars d (src : chars) ~pos ~len =
+  let tb = d.tail_buf in
+  let cur_ends = A.dim tb.tends and cur_data = A.dim tb.tdata in
+  let need_ends = d.tail_size + 1 and need_data = d.tail_bytes + len in
+  let tb =
+    if need_ends > cur_ends || need_data > cur_data then begin
+      let tends =
+        if need_ends > cur_ends then begin
+          let cap = max need_ends (max 16 (2 * cur_ends)) in
+          let e = Engine_buffer.create Engine_buffer.int64 cap in
+          if d.tail_size > 0 then A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
+          e
+        end
+        else tb.tends
+      in
+      let tdata =
+        if need_data > cur_data then begin
+          let cap = max need_data (max 256 (2 * cur_data)) in
+          let b = A.create Bigarray.char Bigarray.c_layout cap in
+          if d.tail_bytes > 0 then A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
+          b
+        end
+        else tb.tdata
+      in
+      let tb' = { tdata; tends } in
+      d.tail_buf <- tb';
+      tb'
+    end
+    else tb
+  in
+  let o = d.tail_bytes in
+  if len > 0 then A.blit (A.sub src pos len) (A.sub tb.tdata o len);
+  let new_bytes = o + len in
+  A.unsafe_set tb.tends d.tail_size (Int64.of_int new_bytes);
+  d.tail_bytes <- new_bytes;
+  d.tail_size <- d.tail_size + 1
+
+let add_chars_unlocked d ix (src : chars) ~pos ~len =
+  let tb = d.tail_buf in
+  let r =
+    Engine_kernels.Active.dict_probe_chars ~base_data:d.data ~base_ends:d.ends ~base:d.base
+      ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots:ix.slots src ~pos ~len
+  in
+  if r >= 0 then r
+  else begin
+    let code = size d in
+    if code > Int32.to_int Int32.max_int then failwith "Dict.add: too many strings";
+    append_offheap_chars d src ~pos ~len;
+    if 2 * (ix.count + 1) > A.dim ix.slots then begin
+      rehash_slots d ix code;
+      insert_new ix.slots (hash_chars src pos len) code
+    end
+    else A.unsafe_set ix.slots (-r - 1) (Int32.of_int code);
+    ix.count <- ix.count + 1;
+    code
+  end
+
 let add_unlocked d ix s =
   if d.offheap_tail then
     let tb = d.tail_buf in
@@ -548,13 +644,29 @@ let fast_get src =
     fun sc -> Array.unsafe_get st sc
   else fun sc -> get src sc
 
+let make_add_src ~dst ~ix ~src =
+  if dst.offheap_tail && (src.base > 0 || src.offheap_tail) then
+    let sbase = src.base and sdata = src.data and sends = src.ends in
+    fun sc ->
+      if sc < sbase then
+        let o = start_in sends sc in
+        add_chars_unlocked dst ix sdata ~pos:o ~len:(stop_in sends sc - o)
+      else
+        let tb = src.tail_buf in
+        let j = sc - sbase in
+        let o = start_in tb.tends j in
+        add_chars_unlocked dst ix tb.tdata ~pos:o ~len:(stop_in tb.tends j - o)
+  else
+    let get_src = fast_get src in
+    fun sc -> add_unlocked dst ix (get_src sc)
+
 let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
     ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
   if len > 0 then
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in
     let src_sz = size src in
-    let get_src = fast_get src in
+    let add_src = make_add_src ~dst ~ix ~src in
     if len >= 16 && src_sz <= max 256 (len * 4) then begin
       let remap = Array.make src_sz (-1) in
       match validity with
@@ -565,7 +677,7 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
             let dc =
               if dc >= 0 then dc
               else begin
-                let c = add_unlocked dst ix (get_src sc) in
+                let c = add_src sc in
                 Array.unsafe_set remap sc c;
                 c
               end
@@ -581,7 +693,7 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
               let dc =
                 if dc >= 0 then dc
                 else begin
-                  let c = add_unlocked dst ix (get_src sc) in
+                  let c = add_src sc in
                   Array.unsafe_set remap sc c;
                   c
                 end
@@ -595,14 +707,14 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
       | None ->
           for k = 0 to len - 1 do
             let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
-            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get_src sc)))
+            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
           done
       | Some v ->
           for k = 0 to len - 1 do
             if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
             else
               let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
-              A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get_src sc)))
+              A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
           done
 
 let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
@@ -611,7 +723,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in
     let src_sz = size src in
-    let get_src = fast_get src in
+    let add_src = make_add_src ~dst ~ix ~src in
     if len >= 16 && src_sz <= max 256 (len * 4) then begin
       let remap = Array.make src_sz (-1) in
       match validity with
@@ -623,7 +735,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
             let dc =
               if dc >= 0 then dc
               else begin
-                let c = add_unlocked dst ix (get_src sc) in
+                let c = add_src sc in
                 Array.unsafe_set remap sc c;
                 c
               end
@@ -640,7 +752,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
               let dc =
                 if dc >= 0 then dc
                 else begin
-                  let c = add_unlocked dst ix (get_src sc) in
+                  let c = add_src sc in
                   Array.unsafe_set remap sc c;
                   c
                 end
@@ -654,7 +766,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
       | None ->
           for k = 0 to len - 1 do
             let sc = Int32.to_int (A.unsafe_get src_codes (Array.unsafe_get rows k)) in
-            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get_src sc)))
+            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
           done
       | Some v ->
           for k = 0 to len - 1 do
@@ -662,7 +774,7 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
             if A.unsafe_get v r = 0 then A.unsafe_set dst_codes (dpos + k) 0l
             else
               let sc = Int32.to_int (A.unsafe_get src_codes r) in
-              A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_unlocked dst ix (get_src sc)))
+              A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
           done
 
 let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
@@ -672,7 +784,7 @@ let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in
     let src_sz = size src in
-    let get_src = fast_get src in
+    let add_src = make_add_src ~dst ~ix ~src in
     let pos = ref dpos in
     if total_elems >= 16 && src_sz <= max 256 (total_elems * 4) then begin
       let remap = Array.make src_sz (-1) in
@@ -686,7 +798,7 @@ let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
           let dc =
             if dc >= 0 then dc
             else begin
-              let c = add_unlocked dst ix (get_src sc) in
+              let c = add_src sc in
               Array.unsafe_set remap sc c;
               c
             end
@@ -703,7 +815,7 @@ let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
         let hi = Int64.to_int (A.unsafe_get src_offsets (r + 1)) in
         for e = lo to hi - 1 do
           let sc = Int32.to_int (A.unsafe_get src_codes e) in
-          A.unsafe_set dst_codes !pos (Int32.of_int (add_unlocked dst ix (get_src sc)));
+          A.unsafe_set dst_codes !pos (Int32.of_int (add_src sc));
           incr pos
         done
       done

@@ -1567,6 +1567,39 @@ let dict_probe_string
   in
   go ((!h land max_int) land mask)
 
+let dict_probe_chars
+    ~(base_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    ~(base_ends : Engine_buffer.int64s) ~base
+    ~(tail_data : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    ~(tail_ends : Engine_buffer.int64s) ~(slots : Engine_buffer.int32s)
+    (src : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t) ~pos ~len =
+  let h = ref 0x4bf29ce484222325 in
+  for k = 0 to len - 1 do
+    h := (!h lxor Char.code (A.unsafe_get src (pos + k))) * 0x100000001b3
+  done;
+  let mask = A.dim slots - 1 in
+  let rec eq_bytes (buf : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t)
+      o k =
+    k = len || (Char.equal (A.unsafe_get buf (o + k)) (A.unsafe_get src (pos + k)) && eq_bytes buf o (k + 1))
+  in
+  let rec go i =
+    let c = A.unsafe_get slots i in
+    if Int32.equal c (-1l) then -i - 1
+    else
+      let cu = Int32.to_int c in
+      let buf, o, blen =
+        if cu < base then
+          let o = if cu = 0 then 0 else Int64.to_int (A.unsafe_get base_ends (cu - 1)) in
+          (base_data, o, Int64.to_int (A.unsafe_get base_ends cu) - o)
+        else
+          let j = cu - base in
+          let o = if j = 0 then 0 else Int64.to_int (A.unsafe_get tail_ends (j - 1)) in
+          (tail_data, o, Int64.to_int (A.unsafe_get tail_ends j) - o)
+      in
+      if blen = len && eq_bytes buf o 0 then cu else go ((i + 1) land mask)
+  in
+  go ((!h land max_int) land mask)
+
 let blit_string_to_chars s
     (dst : (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t) ~dpos =
   let len = String.length s in

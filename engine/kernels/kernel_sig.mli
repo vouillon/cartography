@@ -563,6 +563,18 @@ module type S = sig
     string ->
     int
 
+  val dict_probe_chars :
+    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_ends:Engine_buffer.int64s ->
+    base:int ->
+    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_ends:Engine_buffer.int64s ->
+    slots:Engine_buffer.int32s ->
+    (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    pos:int ->
+    len:int ->
+    int
+
   val blit_string_to_chars :
     string ->
     (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->

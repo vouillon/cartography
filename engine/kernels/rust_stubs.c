@@ -1480,6 +1480,37 @@ value caml_osmk_dict_probe_string_byte(value *argv, int argn)
                                                argv[4], argv[5], argv[6]));
 }
 
+intnat caml_osmk_dict_probe_chars(value base_data, value base_ends, intnat base_n,
+                                  value tail_data, value tail_ends, value slots,
+                                  value src_data, intnat src_pos, intnat src_len)
+{
+  const uint8_t *bd = (base_n == 0 || Caml_ba_array_val(base_data)->dim[0] == 0)
+                          ? NULL
+                          : (const uint8_t *)Caml_ba_data_val(base_data);
+  const int64_t *be = (base_n == 0) ? NULL : (const int64_t *)Caml_ba_data_val(base_ends);
+  const uint8_t *td = (Caml_ba_array_val(tail_data)->dim[0] == 0)
+                          ? NULL
+                          : (const uint8_t *)Caml_ba_data_val(tail_data);
+  const int64_t *te = (Caml_ba_array_val(tail_ends)->dim[0] == 0)
+                          ? NULL
+                          : (const int64_t *)Caml_ba_data_val(tail_ends);
+  intnat slots_len = Caml_ba_array_val(slots)->dim[0];
+  const uint8_t *sp = (src_len == 0 || Caml_ba_array_val(src_data)->dim[0] == 0)
+                          ? NULL
+                          : (const uint8_t *)Caml_ba_data_val(src_data) + src_pos;
+  return (intnat)osmk_dict_probe_string(bd, be, (uintptr_t)base_n, td, te,
+                                        (const int32_t *)Caml_ba_data_val(slots),
+                                        (uintptr_t)slots_len, sp, (uintptr_t)src_len);
+}
+
+value caml_osmk_dict_probe_chars_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_dict_probe_chars(argv[0], argv[1], Long_val(argv[2]), argv[3],
+                                              argv[4], argv[5], argv[6], Long_val(argv[7]),
+                                              Long_val(argv[8])));
+}
+
 value caml_osmk_blit_string_to_chars(value s, value dst, intnat dpos)
 {
   intnat n = caml_string_length(s);

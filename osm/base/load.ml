@@ -105,19 +105,66 @@ let owner_only (ids : B.int64s) (offsets : B.int32s) =
   if n > 0 && total > 0 then Engine_kernels.Active.expand_owners ~ids ~offsets ~n ~owner;
   owner
 
+(* Zero-allocation lexicographical comparison of two packed PBF strings. *)
+let compare_packed (data : string) (offs : B.int32s) a b =
+  let sa = int32 offs a in
+  let la = int32 offs (a + 1) - sa in
+  let sb = int32 offs b in
+  let lb = int32 offs (b + 1) - sb in
+  let m = if la <= lb then la else lb in
+  let i = ref 0 in
+  while !i < m && Char.equal (String.unsafe_get data (sa + !i)) (String.unsafe_get data (sb + !i)) do
+    incr i
+  done;
+  if !i = m then Int.compare la lb
+  else Char.compare (String.unsafe_get data (sa + !i)) (String.unsafe_get data (sb + !i))
+
+let equal_packed (data : string) (offs : B.int32s) a b =
+  let sa = int32 offs a in
+  let la = int32 offs (a + 1) - sa in
+  let sb = int32 offs b in
+  let lb = int32 offs (b + 1) - sb in
+  if la <> lb then false
+  else begin
+    let i = ref 0 in
+    while !i < la && Char.equal (String.unsafe_get data (sa + !i)) (String.unsafe_get data (sb + !i)) do
+      incr i
+    done;
+    !i = la
+  end
+
+(* Per-domain scratch for [tags]: avoids per-block [ranks] array allocation. *)
+type tag_scratch = {
+  mutable ranks : int array;
+  mutable uniq : int array;
+}
+
+let tag_scratch_dls =
+  Domain.DLS.new_key (fun () -> { ranks = Array.make 256 (-1); uniq = Array.make 64 0 })
+
 (* Tags, sorted by key within each element (tag order carries no meaning in
    OSM; sorting gives the tables the order (owner, key)). Computes dense sorted
-   ranks over only the distinct key IDs present in this block, then sorts
-   [t.keys] and [t.values] in place by integer rank. *)
-let tags dict (strings : string array) ids (t : Block.tags) =
+   ranks over only the distinct key IDs present in this block directly on the
+   packed PBF string table (zero OCaml string allocations), then sorts [t.keys]
+   and [t.values] in place by integer rank. *)
+let tags dict (b : Block.t) ids (t : Block.tags) =
   let owner = owner_only ids t.offsets in
   let total = A.dim owner in
   if total = 0 then
     (Column.ints owner, Column.strings dict t.keys, Column.strings dict t.values)
   else begin
-    let ns = Array.length strings in
-    let ranks = Array.make ns (-1) in
-    let uniq = ref (Array.make 64 0) in
+    let ns = Block.string_count b in
+    let sdata = b.strings.data and soffs = b.strings.offsets in
+    let sc = Domain.DLS.get tag_scratch_dls in
+    let ranks =
+      if Array.length sc.ranks >= ns then sc.ranks
+      else if ns <= 131_072 then begin
+        let a = Array.make (max ns (2 * Array.length sc.ranks)) (-1) in
+        sc.ranks <- a;
+        a
+      end
+      else Array.make ns (-1)
+    in
     let nk = ref 0 in
     let keys = t.keys and vals = t.values in
     for k = 0 to total - 1 do
@@ -125,31 +172,28 @@ let tags dict (strings : string array) ids (t : Block.tags) =
       if Array.unsafe_get ranks kid < 0 then begin
         Array.unsafe_set ranks kid 0;
         let c = !nk in
-        let u = !uniq in
+        let u = sc.uniq in
         if c = Array.length u then begin
           let u' = Array.make (2 * c) 0 in
           Array.blit u 0 u' 0 c;
-          uniq := u'
+          sc.uniq <- u'
         end;
-        Array.unsafe_set !uniq c kid;
+        Array.unsafe_set sc.uniq c kid;
         nk := c + 1
       end
     done;
     let nk = !nk in
-    let sorted = Array.sub !uniq 0 nk in
-    Array.sort
-      (fun a b -> String.compare (Array.unsafe_get strings a) (Array.unsafe_get strings b))
-      sorted;
+    let sorted = Array.sub sc.uniq 0 nk in
+    Array.sort (fun a b -> compare_packed sdata soffs a b) sorted;
     if nk > 0 then begin
       let r = ref 0 in
-      let prev = ref (Array.unsafe_get strings (Array.unsafe_get sorted 0)) in
-      Array.unsafe_set ranks (Array.unsafe_get sorted 0) 0;
+      let prev = ref (Array.unsafe_get sorted 0) in
+      Array.unsafe_set ranks !prev 0;
       for i = 1 to nk - 1 do
         let id = Array.unsafe_get sorted i in
-        let s = Array.unsafe_get strings id in
-        if not (String.equal s !prev) then begin
+        if not (equal_packed sdata soffs id !prev) then begin
           incr r;
-          prev := s
+          prev := id
         end;
         Array.unsafe_set ranks id !r
       done
@@ -193,10 +237,14 @@ let tags dict (strings : string array) ids (t : Block.tags) =
           end
         done
     done;
+    for i = 0 to nk - 1 do
+      Array.unsafe_set ranks (Array.unsafe_get sorted i) (-1)
+    done;
     (Column.ints owner, Column.strings dict keys, Column.strings dict vals)
   end
 
 let member_types = Column.dictionary [| "node"; "way"; "relation" |]
+let empty_dict = Column.dictionary [||]
 
 type prepared = {
   block : Block.t;
@@ -206,12 +254,20 @@ type prepared = {
 }
 
 let prepare_block (b : Block.t) =
-  let strings = Array.init (Block.string_count b) (Block.string b) in
-  let dict = Column.dictionary strings in
+  let has_strings =
+    A.dim b.nodes.tags.keys > 0
+    || A.dim b.ways.tags.keys > 0
+    || A.dim b.relations.tags.keys > 0
+    || A.dim b.relations.member_roles > 0
+  in
+  let dict =
+    if has_strings then Column.packed_dictionary b.strings.data b.strings.offsets
+    else empty_dict
+  in
   let p_nodes =
     let n = b.nodes in
     if Block.node_count b > 0 then
-      let owner, keys, values = tags dict strings n.ids n.tags in
+      let owner, keys, values = tags dict b n.ids n.tags in
       Some
         ( [
             Table.of_column Nodes.id (Column.ints n.ids);
@@ -230,7 +286,7 @@ let prepare_block (b : Block.t) =
     if Block.way_count b > 0 then
       let way, seq = owners wy.ids wy.ref_offsets in
       let refs = B.sub wy.refs ~pos:0 ~len:(A.dim way) in
-      let owner, keys, values = tags dict strings wy.ids wy.tags in
+      let owner, keys, values = tags dict b wy.ids wy.tags in
       Some
         ( [ Table.of_column Ways.id (Column.ints wy.ids) ],
           [
@@ -254,7 +310,7 @@ let prepare_block (b : Block.t) =
       for k = 0 to m - 1 do
         A.unsafe_set types k (Int32.of_int (A.unsafe_get r.member_types k))
       done;
-      let owner, keys, values = tags dict strings r.ids r.tags in
+      let owner, keys, values = tags dict b r.ids r.tags in
       Some
         ( [ Table.of_column Relations.id (Column.ints r.ids) ],
           [

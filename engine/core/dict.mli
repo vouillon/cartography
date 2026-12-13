@@ -28,6 +28,11 @@ val of_buffers : data:chars -> ends:Engine_buffer.int64s -> t
     duplicated string raises [Invalid_argument] when the index is built.
     @raise Invalid_argument if the ends decrease or go past [data]. *)
 
+val of_packed_strings : data:string -> offsets:Engine_buffer.int32s -> t
+(** A read-mostly off-heap dictionary built directly from a packed string table [data]
+    and increasing [n + 1] byte offsets [offsets.{0} .. offsets.{n}], without allocating
+    per-string OCaml values or building a hash index. *)
+
 val add : t -> string -> int
 (** The code of the string, adding it if needed. *)
 

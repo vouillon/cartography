@@ -1202,6 +1202,19 @@ external dict_probe_string_unsafe :
   (int[@untagged]) = "caml_osmk_dict_probe_string_byte" "caml_osmk_dict_probe_string"
 [@@noalloc]
 
+external dict_probe_chars_unsafe :
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmk_dict_probe_chars_byte" "caml_osmk_dict_probe_chars"
+[@@noalloc]
+
 external blit_string_to_chars_unsafe :
   string ->
   (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
@@ -1238,6 +1251,9 @@ external expand_owners_seq_unsafe :
 
 let dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s =
   dict_probe_string_unsafe base_data base_ends base tail_data tail_ends slots s
+
+let dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos ~len =
+  dict_probe_chars_unsafe base_data base_ends base tail_data tail_ends slots src pos len
 
 let blit_string_to_chars s dst ~dpos =
   let len = String.length s in

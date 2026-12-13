@@ -568,6 +568,10 @@ module Column : sig
   val dictionary : string array -> dictionary
   (** The array may contain duplicates. *)
 
+  val packed_dictionary : string -> Engine_buffer.int32s -> dictionary
+  (** A read-mostly dictionary built directly from packed UTF-8 bytes and increasing
+      [n + 1] offsets, without allocating per-string OCaml values or hashing up front. *)
+
   val strings :
     ?validity:Engine_buffer.uint8s -> dictionary -> Engine_buffer.int32s -> string t
   (** [strings d indices]: row [i] is the string at index [indices.{i}] of the array [d]

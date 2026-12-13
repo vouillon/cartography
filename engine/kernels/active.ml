@@ -415,6 +415,14 @@ let dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
       Reference.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
   | Rust -> Rust.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
 
+let dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos ~len =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos
+        ~len
+  | Rust ->
+      Rust.dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos ~len
+
 let blit_string_to_chars s dst ~dpos =
   match !impl with
   | Ocaml -> Reference.blit_string_to_chars s dst ~dpos
