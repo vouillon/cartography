@@ -81,6 +81,15 @@ val add_feature_sub : writer -> int array -> int -> int -> failure option
 (** [add_feature_sub w tris off len]: {!add_feature} on the slice
     [tris.(off .. off + len - 1)], avoiding copies on the fast paths. *)
 
+val add_feature_i32_sub :
+  writer ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  int ->
+  failure option
+(** [add_feature_i32_sub w tris off len]: {!add_feature} on an off-heap [int32]
+    Bigarray slice, avoiding copies on the fast paths. *)
+
 val topology : writer -> string
 val bits : writer -> string
 (** The streams (the last byte of the bits padded with zeros). *)

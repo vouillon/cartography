@@ -1358,3 +1358,231 @@ let add_feature_sub w tris off n =
   else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
 
 let add_feature w tris = add_feature_sub w tris 0 (Array.length tris)
+
+let try_fast_walk_i32_sub w
+    (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off nt =
+  let module A = Bigarray.Array1 in
+  let m = nt + 2 in
+  if m > 1 lsl 30 then false
+  else
+    let a0 = Int32.to_int (A.unsafe_get tris off)
+    and b0 = Int32.to_int (A.unsafe_get tris (off + 1))
+    and c0 = Int32.to_int (A.unsafe_get tris (off + 2)) in
+    let p0, q0, r0 =
+      if a0 <= b0 && a0 <= c0 then (a0, b0, c0)
+      else if b0 <= c0 then (b0, c0, a0)
+      else (c0, a0, b0)
+    in
+    let dir =
+      if p0 >= 0 && p0 < q0 && q0 < r0 && r0 < m then 1
+      else if p0 >= 0 && p0 < r0 && r0 < q0 && q0 < m then -1
+      else 0
+    in
+    if dir = 0 then false
+    else begin
+      let sc = w.enc in
+      if Array.length sc.enc_stack < m then sc.enc_stack <- Array.make (max m (2 * Array.length sc.enc_stack)) 0;
+      if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+      let stack = sc.enc_stack and mbuf = sc.masks_buf in
+      let shift = if m <= 0x10000 then 16 else 30 in
+      let lo_mask = (1 lsl shift) - 1 in
+      let m1 = m - 1 in
+      let rev = dir < 0 in
+      let ok = ref true in
+      if nt <= 8 then begin
+        let a_key = sc.a_key and a_val = sc.a_val in
+        let t = ref 0 in
+        while !ok && !t < nt do
+          let h0 = off + (3 * !t) in
+          let a = Int32.to_int (A.unsafe_get tris h0)
+          and b = Int32.to_int (A.unsafe_get tris (h0 + 1))
+          and c = Int32.to_int (A.unsafe_get tris (h0 + 2)) in
+          let a, b, c = if rev then (m1 - a, m1 - b, m1 - c) else (a, b, c) in
+          let i, k, j = if a < b && a < c then (a, b, c) else if b < c then (b, c, a) else (c, a, b) in
+          if not (i >= 0 && i < k && k < j && j < m) then ok := false
+          else begin
+            let key = (i * m) + j in
+            let dup = ref false and p = ref 0 in
+            while !p < !t && not !dup do
+              if Array.unsafe_get a_key !p = key then dup := true;
+              incr p
+            done;
+            if !dup then ok := false
+            else begin
+              Array.unsafe_set a_key !t key;
+              Array.unsafe_set a_val !t k
+            end
+          end;
+          incr t
+        done;
+        if !ok then begin
+          let sp = ref 1 in
+          Array.unsafe_set stack 0 m1;
+          let visited = ref 0 in
+          while !ok && !sp > 0 do
+            decr sp;
+            let packed = Array.unsafe_get stack !sp in
+            let i = packed lsr shift and j = packed land lo_mask in
+            let key = (i * m) + j in
+            let k = ref (-1) and idx = ref 0 in
+            while !idx < nt && !k < 0 do
+              if Array.unsafe_get a_key !idx = key then k := Array.unsafe_get a_val !idx;
+              incr idx
+            done;
+            let k = !k in
+            if k < 0 then ok := false
+            else begin
+              let v = !visited in
+              visited := v + 1;
+              let left = k > i + 1 and right = j > k + 1 in
+              Array.unsafe_set mbuf v ((if left then 1 else 0) lor if right then 2 else 0);
+              if right then begin
+                Array.unsafe_set stack !sp ((k lsl shift) lor j);
+                incr sp
+              end;
+              if left then begin
+                Array.unsafe_set stack !sp ((i lsl shift) lor k);
+                incr sp
+              end
+            end
+          done;
+          if !visited <> nt then ok := false
+        end
+      end
+      else begin
+        let mask = ht_reset sc (2 * nt) in
+        let t = ref 0 in
+        while !ok && !t < nt do
+          let h0 = off + (3 * !t) in
+          let a = Int32.to_int (A.unsafe_get tris h0)
+          and b = Int32.to_int (A.unsafe_get tris (h0 + 1))
+          and c = Int32.to_int (A.unsafe_get tris (h0 + 2)) in
+          let a, b, c = if rev then (m1 - a, m1 - b, m1 - c) else (a, b, c) in
+          let i, k, j = if a < b && a < c then (a, b, c) else if b < c then (b, c, a) else (c, a, b) in
+          if not (i >= 0 && i < k && k < j && j < m) then ok := false
+          else if not (ht_insert_unique_ok sc mask ((i * m) + j) k) then ok := false;
+          incr t
+        done;
+        if !ok then begin
+          let sp = ref 1 in
+          Array.unsafe_set stack 0 m1;
+          let visited = ref 0 in
+          while !ok && !sp > 0 do
+            decr sp;
+            let packed = Array.unsafe_get stack !sp in
+            let i = packed lsr shift and j = packed land lo_mask in
+            let k = ht_find sc mask ((i * m) + j) in
+            if k < 0 then ok := false
+            else begin
+              let v = !visited in
+              visited := v + 1;
+              let left = k > i + 1 and right = j > k + 1 in
+              Array.unsafe_set mbuf v ((if left then 1 else 0) lor if right then 2 else 0);
+              if right then begin
+                Array.unsafe_set stack !sp ((k lsl shift) lor j);
+                incr sp
+              end;
+              if left then begin
+                Array.unsafe_set stack !sp ((i lsl shift) lor k);
+                incr sp
+              end
+            end
+          done;
+          if !visited <> nt then ok := false
+        end
+      end;
+      if !ok then begin
+        if rev then begin
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 1;
+          put_varint w.topology_buf (zigzag m1);
+          put_varint w.topology_buf (zigzag (-m))
+        end
+        else put_varint w.topology_buf (4 * m);
+        let bits_buf = w.bits_buf in
+        for i = 0 to nt - 1 do
+          put_mask bits_buf (Array.unsafe_get mbuf i)
+        done;
+        true
+      end
+      else false
+    end
+
+let add_feature_i32_sub w
+    (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off n =
+  let module A = Bigarray.Array1 in
+  let copy_arr () = Array.init n (fun i -> Int32.to_int (A.unsafe_get tris (off + i))) in
+  if n = 0 then begin
+    put_varint w.topology_buf 0;
+    None
+  end
+  else if n = 3 then begin
+    let a = Int32.to_int (A.unsafe_get tris off)
+    and b = Int32.to_int (A.unsafe_get tris (off + 1))
+    and c = Int32.to_int (A.unsafe_get tris (off + 2)) in
+    if (a lor b lor c) >= 0 && a < 3 && b < 3 && c < 3 then
+      let p = pack_tri a b c in
+      if p = tri_012 then begin
+        put_varint w.topology_buf 12;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else if p = tri_021 then begin
+        put_varint w.topology_buf 6;
+        put_varint w.topology_buf 1;
+        put_varint w.topology_buf 4;
+        put_varint w.topology_buf 5;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else add_feature_general w (copy_arr ())
+    else add_feature_general w (copy_arr ())
+  end
+  else if n = 6 then begin
+    let a0 = Int32.to_int (A.unsafe_get tris off)
+    and b0 = Int32.to_int (A.unsafe_get tris (off + 1))
+    and c0 = Int32.to_int (A.unsafe_get tris (off + 2))
+    and a1 = Int32.to_int (A.unsafe_get tris (off + 3))
+    and b1 = Int32.to_int (A.unsafe_get tris (off + 4))
+    and c1 = Int32.to_int (A.unsafe_get tris (off + 5)) in
+    if (a0 lor b0 lor c0 lor a1 lor b1 lor c1) land lnot 3 = 0 then
+      let t0 = pack_tri a0 b0 c0 and t1 = pack_tri a1 b1 c1 in
+      let p0 = min t0 t1 and p1 = max t0 t1 in
+      if p0 = tri_012 && p1 = tri_023 then begin
+        put_varint w.topology_buf 16;
+        put_mask w.bits_buf 1;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else if p0 = tri_013 && p1 = tri_123 then begin
+        put_varint w.topology_buf 16;
+        put_mask w.bits_buf 2;
+        put_mask w.bits_buf 0;
+        None
+      end
+      else
+        let r0 = pack_tri (3 - a0) (3 - b0) (3 - c0) and r1 = pack_tri (3 - a1) (3 - b1) (3 - c1) in
+        let q0 = min r0 r1 and q1 = max r0 r1 in
+        if q0 = tri_012 && q1 = tri_023 then begin
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 1;
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 7;
+          put_mask w.bits_buf 1;
+          put_mask w.bits_buf 0;
+          None
+        end
+        else if q0 = tri_013 && q1 = tri_123 then begin
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 1;
+          put_varint w.topology_buf 6;
+          put_varint w.topology_buf 7;
+          put_mask w.bits_buf 2;
+          put_mask w.bits_buf 0;
+          None
+        end
+        else add_feature_general w (copy_arr ())
+    else add_feature_general w (copy_arr ())
+  end
+  else if n >= 9 && n mod 3 = 0 && try_fast_walk_i32_sub w tris off (n / 3) then None
+  else add_feature_general w (copy_arr ())

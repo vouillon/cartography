@@ -105,11 +105,15 @@ let point_layout ~cls ~closed parts =
   done;
   !n
 
-let[@inline always] point_layout_sub ~cls ~closed (parts : int array) p0 np =
+let[@inline always] point_layout_sub_i32 ~cls ~closed (parts : Engine_buffer.int32s) p0 np =
+  let module A = Bigarray.Array1 in
   let extra = if closed then if Style.has_stroke cls then 2 else 0 else 1 in
   let n = ref 0 in
   for k = 0 to np - 1 do
-    n := !n + (Array.unsafe_get parts (p0 + k + 1) - Array.unsafe_get parts (p0 + k)) + extra
+    n :=
+      !n
+      + (Int32.to_int (A.unsafe_get parts (p0 + k + 1)) - Int32.to_int (A.unsafe_get parts (p0 + k)))
+      + extra
   done;
   !n
 
@@ -253,78 +257,79 @@ let failure_index (f : Tri_codec.failure) =
    feature. Measured larger (see bench/m10-france.md, "Map chunk v3, phase 2"). *)
 let raw_ring_parts = false
 
-(* ---- Flat v3 feature staging ----
-   All per-slice and per-chunk v3 staging lives in flat non-pointer [int] (and unboxed
-   [float]) arrays rather than per-feature OCaml records and sub-arrays, eliminating
-   millions of promoted heap objects and write barriers across in-flight chunks. *)
+(* ---- Flat off-heap v3 feature staging ----
+   All per-slice and per-chunk v3 staging lives in off-heap [Engine_buffer.int32s] /
+   [int64s] Bigarrays (and unboxed [float array] boxes), avoiding OCaml major-heap
+   marking/sweeping, [caml_uniform_array_make], [caml_uniform_array_blit] write
+   barriers, and [int array -> int32s] copies before earcut triangulation. *)
 
+let[@inline always] i32_get (a : Engine_buffer.int32s) i = Int32.to_int (Bigarray.Array1.unsafe_get a i)
+let[@inline always] i32_set (a : Engine_buffer.int32s) i v = Bigarray.Array1.unsafe_set a i (Int32.of_int v)
+let[@inline always] fits_i32 (x : int) = (x + 0x80000000) land lnot 0xffffffff = 0
+
+let empty_i32 = Engine_buffer.create Engine_buffer.int32 0
+
+(* Slice metadata packed into one int32s of length [8 * s_stride] where [s_stride = sn + 1]:
+   slot 0: cls, 1: bucket, 2: flags ((info_code lsl 1) lor closed), 3: points,
+   4: bytes, 5: v_off, 6: p_off, 7: t_off. *)
 type v3_slice = {
   sn : int;
-  s_cls : int array;
-  s_bucket : int array;
-  s_flags : int array;  (** [(info_code lsl 1) lor (if closed then 1 else 0)] *)
-  s_id : int array;
-  s_points : int array;
-  s_bytes : int array;
+  s_stride : int;
+  s_meta : Engine_buffer.int32s;
+  s_id : Engine_buffer.int64s;
   s_bx0 : float array;
   s_by0 : float array;
   s_bx1 : float array;
   s_by1 : float array;
-  s_v_off : int array;  (** Length [sn + 1]. *)
-  s_p_off : int array;  (** Length [sn + 1]. *)
-  s_t_off : int array;  (** Length [sn + 1]. *)
-  s_ixs : int array;
-  s_iys : int array;
-  s_parts : int array;
-  s_tris : int array;
+  s_ixs : Engine_buffer.int32s;
+  s_iys : Engine_buffer.int32s;
+  s_parts : Engine_buffer.int32s;
+  s_tris : Engine_buffer.int32s;
 }
 
+(* Chunk metadata packed into one int32s of length [7 * c_stride] where [c_stride = c_cap + 1]:
+   slot 0: cls, 1: bucket, 2: flags, 3: points, 4: v_off, 5: p_off, 6: t_off. *)
 type v3_chunk_buf = {
   mutable c_nf : int;
-  mutable c_cls : int array;
-  mutable c_bucket : int array;
-  mutable c_flags : int array;
-  mutable c_id : int array;
-  mutable c_points : int array;
-  mutable c_v_off : int array;
-  mutable c_p_off : int array;
-  mutable c_t_off : int array;
+  mutable c_cap : int;
+  mutable c_meta : Engine_buffer.int32s;
+  mutable c_id : Engine_buffer.int64s;
   mutable c_v_len : int;
-  mutable c_ixs : int array;
-  mutable c_iys : int array;
+  mutable c_ixs : Engine_buffer.int32s;
+  mutable c_iys : Engine_buffer.int32s;
   mutable c_p_len : int;
-  mutable c_parts : int array;
+  mutable c_parts : Engine_buffer.int32s;
   mutable c_t_len : int;
-  mutable c_tris : int array;
+  mutable c_tris : Engine_buffer.int32s;
 }
 
 let new_v3_chunk_buf ~nf_cap ~v_cap ~p_cap ~t_cap =
+  let stride = nf_cap + 1 in
+  let c_meta = Engine_buffer.create Engine_buffer.int32 (7 * stride) in
+  i32_set c_meta (4 * stride) 0;
+  i32_set c_meta (5 * stride) 0;
+  i32_set c_meta (6 * stride) 0;
   {
     c_nf = 0;
-    c_cls = Array.make nf_cap 0;
-    c_bucket = Array.make nf_cap 0;
-    c_flags = Array.make nf_cap 0;
-    c_id = Array.make nf_cap 0;
-    c_points = Array.make nf_cap 0;
-    c_v_off = Array.make (nf_cap + 1) 0;
-    c_p_off = Array.make (nf_cap + 1) 0;
-    c_t_off = Array.make (nf_cap + 1) 0;
+    c_cap = nf_cap;
+    c_meta;
+    c_id = Engine_buffer.create Engine_buffer.int64 nf_cap;
     c_v_len = 0;
-    c_ixs = Array.make v_cap 0;
-    c_iys = Array.make v_cap 0;
+    c_ixs = Engine_buffer.create Engine_buffer.int32 v_cap;
+    c_iys = Engine_buffer.create Engine_buffer.int32 v_cap;
     c_p_len = 0;
-    c_parts = Array.make p_cap 0;
+    c_parts = Engine_buffer.create Engine_buffer.int32 p_cap;
     c_t_len = 0;
-    c_tris = Array.make t_cap 0;
+    c_tris = Engine_buffer.create Engine_buffer.int32 t_cap;
   }
 
-let grow_int_arr (a : int array) used need =
-  let cap = ref (max 16 (Array.length a)) in
+let grow_i32_buf (a : Engine_buffer.int32s) used need =
+  let cap = ref (max 16 (Bigarray.Array1.dim a)) in
   while !cap < need do
     cap := 2 * !cap
   done;
-  let b = Array.make !cap 0 in
-  if used > 0 then Array.blit a 0 b 0 used;
+  let b = Engine_buffer.create Engine_buffer.int32 !cap in
+  if used > 0 then Engine_buffer.unsafe_blit_i32 a 0 b 0 used;
   b
 
 let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
@@ -332,72 +337,79 @@ let append_slice_run (c : v3_chunk_buf) (s : v3_slice) k0 k1 =
   if m > 0 then begin
     let nf0 = c.c_nf in
     let nf1 = nf0 + m in
-    if nf1 > Array.length c.c_cls then begin
-      let cap = ref (max 256 (Array.length c.c_cls)) in
-      while !cap < nf1 do
-        cap := 2 * !cap
+    if nf1 > c.c_cap then begin
+      let old_stride = c.c_cap + 1 in
+      let ncap = ref (max 256 c.c_cap) in
+      while !ncap < nf1 do
+        ncap := 2 * !ncap
       done;
-      let cap = !cap in
-      let grow old used n =
-        let b = Array.make n 0 in
-        if used > 0 then Array.blit old 0 b 0 used;
-        b
-      in
-      c.c_cls <- grow c.c_cls nf0 cap;
-      c.c_bucket <- grow c.c_bucket nf0 cap;
-      c.c_flags <- grow c.c_flags nf0 cap;
-      c.c_id <- grow c.c_id nf0 cap;
-      c.c_points <- grow c.c_points nf0 cap;
-      c.c_v_off <- grow c.c_v_off (nf0 + 1) (cap + 1);
-      c.c_p_off <- grow c.c_p_off (nf0 + 1) (cap + 1);
-      c.c_t_off <- grow c.c_t_off (nf0 + 1) (cap + 1)
+      let ncap = !ncap in
+      let nstride = ncap + 1 in
+      let nmeta = Engine_buffer.create Engine_buffer.int32 (7 * nstride) in
+      let old = c.c_meta in
+      if nf0 > 0 then begin
+        Engine_buffer.unsafe_blit_i32 old 0 nmeta 0 nf0;
+        Engine_buffer.unsafe_blit_i32 old old_stride nmeta nstride nf0;
+        Engine_buffer.unsafe_blit_i32 old (2 * old_stride) nmeta (2 * nstride) nf0;
+        Engine_buffer.unsafe_blit_i32 old (3 * old_stride) nmeta (3 * nstride) nf0
+      end;
+      Engine_buffer.unsafe_blit_i32 old (4 * old_stride) nmeta (4 * nstride) (nf0 + 1);
+      Engine_buffer.unsafe_blit_i32 old (5 * old_stride) nmeta (5 * nstride) (nf0 + 1);
+      Engine_buffer.unsafe_blit_i32 old (6 * old_stride) nmeta (6 * nstride) (nf0 + 1);
+      let nid = Engine_buffer.create Engine_buffer.int64 ncap in
+      if nf0 > 0 then Engine_buffer.unsafe_blit_i64 c.c_id 0 nid 0 nf0;
+      c.c_cap <- ncap;
+      c.c_meta <- nmeta;
+      c.c_id <- nid
     end;
-    Array.blit s.s_cls k0 c.c_cls nf0 m;
-    Array.blit s.s_bucket k0 c.c_bucket nf0 m;
-    Array.blit s.s_flags k0 c.c_flags nf0 m;
-    Array.blit s.s_id k0 c.c_id nf0 m;
-    Array.blit s.s_points k0 c.c_points nf0 m;
-    let vs = Array.unsafe_get s.s_v_off k0 in
-    let vc = Array.unsafe_get s.s_v_off k1 - vs in
+    let cs = c.c_cap + 1 and ss = s.s_stride in
+    let cm = c.c_meta and sm = s.s_meta in
+    Engine_buffer.unsafe_blit_i32 sm k0 cm nf0 m;
+    Engine_buffer.unsafe_blit_i32 sm (ss + k0) cm (cs + nf0) m;
+    Engine_buffer.unsafe_blit_i32 sm ((2 * ss) + k0) cm ((2 * cs) + nf0) m;
+    Engine_buffer.unsafe_blit_i32 sm ((3 * ss) + k0) cm ((3 * cs) + nf0) m;
+    Engine_buffer.unsafe_blit_i64 s.s_id k0 c.c_id nf0 m;
+    let sv_base = 5 * ss and cv_base = 4 * cs in
+    let vs = i32_get sm (sv_base + k0) in
+    let vc = i32_get sm (sv_base + k1) - vs in
     if vc > 0 then begin
       let need = c.c_v_len + vc in
-      if need > Array.length c.c_ixs then begin
-        c.c_ixs <- grow_int_arr c.c_ixs c.c_v_len need;
-        c.c_iys <- grow_int_arr c.c_iys c.c_v_len need
+      if need > Bigarray.Array1.dim c.c_ixs then begin
+        c.c_ixs <- grow_i32_buf c.c_ixs c.c_v_len need;
+        c.c_iys <- grow_i32_buf c.c_iys c.c_v_len need
       end;
-      Array.blit s.s_ixs vs c.c_ixs c.c_v_len vc;
-      Array.blit s.s_iys vs c.c_iys c.c_v_len vc
+      Engine_buffer.unsafe_blit_i32 s.s_ixs vs c.c_ixs c.c_v_len vc;
+      Engine_buffer.unsafe_blit_i32 s.s_iys vs c.c_iys c.c_v_len vc
     end;
     let dv = c.c_v_len - vs in
-    let cv = c.c_v_off and sv = s.s_v_off in
     for i = 0 to m - 1 do
-      Array.unsafe_set cv (nf0 + 1 + i) (Array.unsafe_get sv (k0 + 1 + i) + dv)
+      i32_set cm (cv_base + nf0 + 1 + i) (i32_get sm (sv_base + k0 + 1 + i) + dv)
     done;
     c.c_v_len <- c.c_v_len + vc;
-    let ps = Array.unsafe_get s.s_p_off k0 in
-    let pc = Array.unsafe_get s.s_p_off k1 - ps in
+    let sp_base = 6 * ss and cp_base = 5 * cs in
+    let ps = i32_get sm (sp_base + k0) in
+    let pc = i32_get sm (sp_base + k1) - ps in
     if pc > 0 then begin
       let need = c.c_p_len + pc in
-      if need > Array.length c.c_parts then c.c_parts <- grow_int_arr c.c_parts c.c_p_len need;
-      Array.blit s.s_parts ps c.c_parts c.c_p_len pc
+      if need > Bigarray.Array1.dim c.c_parts then c.c_parts <- grow_i32_buf c.c_parts c.c_p_len need;
+      Engine_buffer.unsafe_blit_i32 s.s_parts ps c.c_parts c.c_p_len pc
     end;
     let dp = c.c_p_len - ps in
-    let cp = c.c_p_off and sp = s.s_p_off in
     for i = 0 to m - 1 do
-      Array.unsafe_set cp (nf0 + 1 + i) (Array.unsafe_get sp (k0 + 1 + i) + dp)
+      i32_set cm (cp_base + nf0 + 1 + i) (i32_get sm (sp_base + k0 + 1 + i) + dp)
     done;
     c.c_p_len <- c.c_p_len + pc;
-    let ts = Array.unsafe_get s.s_t_off k0 in
-    let tc = Array.unsafe_get s.s_t_off k1 - ts in
+    let st_base = 7 * ss and ct_base = 6 * cs in
+    let ts = i32_get sm (st_base + k0) in
+    let tc = i32_get sm (st_base + k1) - ts in
     if tc > 0 then begin
       let need = c.c_t_len + tc in
-      if need > Array.length c.c_tris then c.c_tris <- grow_int_arr c.c_tris c.c_t_len need;
-      Array.blit s.s_tris ts c.c_tris c.c_t_len tc
+      if need > Bigarray.Array1.dim c.c_tris then c.c_tris <- grow_i32_buf c.c_tris c.c_t_len need;
+      Engine_buffer.unsafe_blit_i32 s.s_tris ts c.c_tris c.c_t_len tc
     end;
     let dt = c.c_t_len - ts in
-    let ct = c.c_t_off and st = s.s_t_off in
     for i = 0 to m - 1 do
-      Array.unsafe_set ct (nf0 + 1 + i) (Array.unsafe_get st (k0 + 1 + i) + dt)
+      i32_set cm (ct_base + nf0 + 1 + i) (i32_get sm (st_base + k0 + 1 + i) + dt)
     done;
     c.c_t_len <- c.c_t_len + tc;
     c.c_nf <- nf1
@@ -416,20 +428,21 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
     }
   in
   let nf = c.c_nf in
-  let c_cls = c.c_cls and c_bucket = c.c_bucket and c_flags = c.c_flags in
-  let c_id = c.c_id and c_points = c.c_points in
-  let c_v_off = c.c_v_off and c_p_off = c.c_p_off and c_t_off = c.c_t_off in
+  let cs = c.c_cap + 1 in
+  let cm = c.c_meta and c_id = c.c_id in
+  let o_cls = 0 and o_bucket = cs and o_flags = 2 * cs and o_pts = 3 * cs in
+  let o_voff = 4 * cs and o_poff = 5 * cs and o_toff = 6 * cs in
   let c_ixs = c.c_ixs and c_iys = c.c_iys and c_parts = c.c_parts and c_tris = c.c_tris in
   (* Stable sort 0 .. nf - 1 by (cls, bucket). *)
   let sorted = ref true and can_pack = ref (nf < 1 lsl 24) in
   let total_points = ref 0 in
   for i = 0 to nf - 1 do
-    let ci = Array.unsafe_get c_cls i and bi = Array.unsafe_get c_bucket i in
-    total_points := !total_points + Array.unsafe_get c_points i;
+    let ci = i32_get cm (o_cls + i) and bi = i32_get cm (o_bucket + i) in
+    total_points := !total_points + i32_get cm (o_pts + i);
     if ci < 0 || ci >= 1024 || bi < 0 || bi >= 65536 then can_pack := false;
     if !sorted && i > 0 then begin
-      let cp = Array.unsafe_get c_cls (i - 1) in
-      if ci < cp || (ci = cp && bi < Array.unsafe_get c_bucket (i - 1)) then sorted := false
+      let cp = i32_get cm (o_cls + i - 1) in
+      if ci < cp || (ci = cp && bi < i32_get cm (o_bucket + i - 1)) then sorted := false
     end
   done;
   let order =
@@ -437,8 +450,7 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
     else if !can_pack then begin
       let a = Array.make nf 0 in
       for i = 0 to nf - 1 do
-        Array.unsafe_set a i
-          ((Array.unsafe_get c_cls i lsl 40) lor (Array.unsafe_get c_bucket i lsl 24) lor i)
+        Array.unsafe_set a i ((i32_get cm (o_cls + i) lsl 40) lor (i32_get cm (o_bucket + i) lsl 24) lor i)
       done;
       Int_sort.sort a;
       for i = 0 to nf - 1 do
@@ -450,8 +462,8 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
       let a = Array.init nf Fun.id in
       Array.stable_sort
         (fun i j ->
-          let cmp = Int.compare (Array.unsafe_get c_cls i) (Array.unsafe_get c_cls j) in
-          if cmp <> 0 then cmp else Int.compare (Array.unsafe_get c_bucket i) (Array.unsafe_get c_bucket j))
+          let cmp = Int.compare (i32_get cm (o_cls + i)) (i32_get cm (o_cls + j)) in
+          if cmp <> 0 then cmp else Int.compare (i32_get cm (o_bucket + i)) (i32_get cm (o_bucket + j)))
         a;
       a
     end
@@ -463,19 +475,19 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
   while !gi < nf do
     let g0 = !gi in
     let f0 = Array.unsafe_get order g0 in
-    let cls = Array.unsafe_get c_cls f0 and bucket = Array.unsafe_get c_bucket f0 in
+    let cls = i32_get cm (o_cls + f0) and bucket = i32_get cm (o_bucket + f0) in
     let all_closed = ref true and any_closed = ref false and has_tris = ref false in
     let g1 = ref g0 in
     while
       !g1 < nf
       &&
       let fi = Array.unsafe_get order !g1 in
-      Array.unsafe_get c_cls fi = cls && Array.unsafe_get c_bucket fi = bucket
+      i32_get cm (o_cls + fi) = cls && i32_get cm (o_bucket + fi) = bucket
     do
       let fi = Array.unsafe_get order !g1 in
-      let closed = Array.unsafe_get c_flags fi land 1 <> 0 in
+      let closed = i32_get cm (o_flags + fi) land 1 <> 0 in
       if closed then any_closed := true else all_closed := false;
-      if Array.unsafe_get c_t_off (fi + 1) > Array.unsafe_get c_t_off fi then has_tris := true;
+      if i32_get cm (o_toff + fi + 1) > i32_get cm (o_toff + fi) then has_tris := true;
       incr g1
     done;
     let g1 = !g1 in
@@ -490,28 +502,25 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
     | Raw ->
         for idx = g0 to g1 - 1 do
           let fi = Array.unsafe_get order idx in
-          let p0 = Array.unsafe_get c_p_off fi in
-          let np = Array.unsafe_get c_p_off (fi + 1) - p0 - 1 in
+          let p0 = i32_get cm (o_poff + fi) in
+          let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
           let nparts = if raw_ring_parts then np else 1 in
           n_parts_tot := !n_parts_tot + nparts;
           if nparts > 1 then incr n_multi;
-          n_stored_tot :=
-            !n_stored_tot + (Array.unsafe_get c_parts (p0 + np) - Array.unsafe_get c_parts p0)
+          n_stored_tot := !n_stored_tot + (i32_get c_parts (p0 + np) - i32_get c_parts p0)
         done
     | Closed | Open ->
         let is_open = match layout with Map_chunk_v3.Open -> true | _ -> false in
         for idx = g0 to g1 - 1 do
           let fi = Array.unsafe_get order idx in
-          let p0 = Array.unsafe_get c_p_off fi in
-          let np = Array.unsafe_get c_p_off (fi + 1) - p0 - 1 in
-          let closed = Array.unsafe_get c_flags fi land 1 <> 0 in
+          let p0 = i32_get cm (o_poff + fi) in
+          let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
+          let closed = i32_get cm (o_flags + fi) land 1 <> 0 in
           n_parts_tot := !n_parts_tot + np;
           if np > 1 then incr n_multi;
           let closing = if closed && is_open then 1 else 0 in
           for r = 0 to np - 1 do
-            n_stored_tot :=
-              !n_stored_tot
-              + (Array.unsafe_get c_parts (p0 + r + 1) - Array.unsafe_get c_parts (p0 + r) + closing)
+            n_stored_tot := !n_stored_tot + (i32_get c_parts (p0 + r + 1) - i32_get c_parts (p0 + r) + closing)
           done
         done);
     group_runs := (cls, bucket, layout, !has_tris, g0, g1) :: !group_runs;
@@ -537,15 +546,18 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
           let fi = Array.unsafe_get order idx in
           let k = !fidx in
           fidx := k + 1;
-          let flags = Array.unsafe_get c_flags fi in
+          let flags = i32_get cm (o_flags + fi) in
           let closed = flags land 1 <> 0 in
           Array.unsafe_set feat_info k (flags lsr 1);
-          Array.unsafe_set feat_id k (Int64.of_int (Array.unsafe_get c_id fi));
+          Array.unsafe_set feat_id k (Bigarray.Array1.unsafe_get c_id fi);
           let first_point = !n_points in
-          let v0 = Array.unsafe_get c_v_off fi and nv = Array.unsafe_get c_v_off (fi + 1) - Array.unsafe_get c_v_off fi in
-          let p0 = Array.unsafe_get c_p_off fi and np = Array.unsafe_get c_p_off (fi + 1) - Array.unsafe_get c_p_off fi - 1 in
-          let t0 = Array.unsafe_get c_t_off fi and nt = Array.unsafe_get c_t_off (fi + 1) - Array.unsafe_get c_t_off fi in
-          let need_at = nt > 0 && not (is_raw && np > 0 && Array.unsafe_get c_parts p0 = 0) in
+          let v0 = i32_get cm (o_voff + fi) in
+          let nv = i32_get cm (o_voff + fi + 1) - v0 in
+          let p0 = i32_get cm (o_poff + fi) in
+          let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
+          let t0 = i32_get cm (o_toff + fi) in
+          let nt = i32_get cm (o_toff + fi + 1) - t0 in
+          let need_at = nt > 0 && not (is_raw && np > 0 && i32_get c_parts p0 = 0) in
           let at =
             if need_at then begin
               if Array.length !at_buf < nv then at_buf := Array.make nv 0;
@@ -564,8 +576,7 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
                 for v = a to e - 1 do
                   if need_at then Array.unsafe_set at v !cur_p;
                   cur_p := !cur_p + 1;
-                  let x = Array.unsafe_get c_ixs (v0 + v) - oxq
-                  and y = Array.unsafe_get c_iys (v0 + v) - oyq in
+                  let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
                   if !first then begin
                     Array.unsafe_set anchors (2 * k) (x - !ax);
                     Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
@@ -585,23 +596,21 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
               in
               if raw_ring_parts then
                 for r = 0 to np - 1 do
-                  do_part (Array.unsafe_get c_parts (p0 + r)) (Array.unsafe_get c_parts (p0 + r + 1))
+                  do_part (i32_get c_parts (p0 + r)) (i32_get c_parts (p0 + r + 1))
                 done
-              else do_part (Array.unsafe_get c_parts p0) (Array.unsafe_get c_parts (p0 + np))
+              else do_part (i32_get c_parts p0) (i32_get c_parts (p0 + np))
           | Closed | Open ->
               let closing = closed && is_open in
               let extra_pts = if closed then 2 else 1 in
               for r = 0 to np - 1 do
-                let a = Array.unsafe_get c_parts (p0 + r)
-                and e = Array.unsafe_get c_parts (p0 + r + 1) in
+                let a = i32_get c_parts (p0 + r) and e = i32_get c_parts (p0 + r + 1) in
                 Array.unsafe_set part_lens !cur_pl (e - a + if closing then 1 else 0);
                 cur_pl := !cur_pl + 1;
                 nparts := !nparts + 1;
                 for v = a to e - 1 do
                   if need_at then Array.unsafe_set at v !cur_p;
                   cur_p := !cur_p + 1;
-                  let x = Array.unsafe_get c_ixs (v0 + v) - oxq
-                  and y = Array.unsafe_get c_iys (v0 + v) - oyq in
+                  let x = i32_get c_ixs (v0 + v) - oxq and y = i32_get c_iys (v0 + v) - oyq in
                   if !first then begin
                     Array.unsafe_set anchors (2 * k) (x - !ax);
                     Array.unsafe_set anchors ((2 * k) + 1) (y - !ay);
@@ -619,8 +628,7 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
                   py := y
                 done;
                 if closing then begin
-                  let x = Array.unsafe_get c_ixs (v0 + a) - oxq
-                  and y = Array.unsafe_get c_iys (v0 + a) - oyq in
+                  let x = i32_get c_ixs (v0 + a) - oxq and y = i32_get c_iys (v0 + a) - oyq in
                   let di = !cur_dl in
                   Array.unsafe_set deltas di (x - !px);
                   Array.unsafe_set deltas (di + 1) (y - !py);
@@ -640,13 +648,13 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
           n_indices := !n_indices + nt;
           if has_tris then begin
             let res =
-              if nt = 0 then Tri_codec.add_feature_sub writer c_tris 0 0
-              else if not need_at then Tri_codec.add_feature_sub writer c_tris t0 nt
+              if nt = 0 then Tri_codec.add_feature_i32_sub writer c_tris 0 0
+              else if not need_at then Tri_codec.add_feature_i32_sub writer c_tris t0 nt
               else begin
                 if Array.length !remap_buf < nt then remap_buf := Array.make (max nt (2 * Array.length !remap_buf)) 0;
                 let rb = !remap_buf in
                 for i = 0 to nt - 1 do
-                  Array.unsafe_set rb i (Array.unsafe_get at (Array.unsafe_get c_tris (t0 + i)) - first_point)
+                  Array.unsafe_set rb i (Array.unsafe_get at (i32_get c_tris (t0 + i)) - first_point)
                 done;
                 Tri_codec.add_feature_sub writer rb 0 nt
               end
@@ -1124,11 +1132,22 @@ let osm_type = function
   | "sea" -> Sea
   | t -> failwith ("render-chunks: unknown OSM type " ^ t)
 
-(* Sub-slice oracle and zero-area triangle drop for flat v3 staging: returns the number
-   of zero-area triangles found in [tris.(t0 .. t1 - 1)] (local indices into
-   [xs.(v0 ..), ys.(v0 ..)]). *)
-let check_fill_sub (st : fill_stats) ~fallback ~cls (xs : int array) (ys : int array) v0
-    (parts : int array) p0 (polys : Slice.Int_list.view) poly_row (tris : int array) t0 t1 =
+let ring_area2_i32 (xs : Engine_buffer.int32s) (ys : Engine_buffer.int32s) a n =
+  let x0 = i32_get xs a and y0 = i32_get ys a in
+  let s = ref 0 in
+  for i = 1 to n - 2 do
+    s :=
+      !s
+      + (((i32_get xs (a + i) - x0) * (i32_get ys (a + i + 1) - y0))
+        - ((i32_get xs (a + i + 1) - x0) * (i32_get ys (a + i) - y0)))
+  done;
+  !s
+
+(* Sub-slice oracle and zero-area triangle drop for off-heap v3 staging: returns the
+   number of zero-area triangles found in [tris.(t0 .. t1 - 1)]. *)
+let check_fill_sub_i32 (st : fill_stats) ~fallback ~cls (xs : Engine_buffer.int32s)
+    (ys : Engine_buffer.int32s) v0 (parts : Engine_buffer.int32s) p0 (polys : Slice.Int_list.view)
+    poly_row (tris : Engine_buffer.int32s) t0 t1 =
   let poly_lo = Slice.Int_list.row_start polys poly_row
   and poly_hi = Slice.Int_list.row_end polys poly_row in
   let np = poly_hi - poly_lo - 1 in
@@ -1137,9 +1156,8 @@ let check_fill_sub (st : fill_stats) ~fallback ~cls (xs : int array) (ys : int a
     let r0 = Slice.Int_list.elem polys (poly_lo + p)
     and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
     for k = r0 to r1 - 1 do
-      let pk = Array.unsafe_get parts (p0 + k)
-      and pk1 = Array.unsafe_get parts (p0 + k + 1) in
-      let a = abs (Tiers.ring_area2 xs ys (v0 + pk) (pk1 - pk)) in
+      let pk = i32_get parts (p0 + k) and pk1 = i32_get parts (p0 + k + 1) in
+      let a = abs (ring_area2_i32 xs ys (v0 + pk) (pk1 - pk)) in
       want := !want + if k = r0 then a else -a
     done
   done;
@@ -1147,13 +1165,11 @@ let check_fill_sub (st : fill_stats) ~fallback ~cls (xs : int array) (ys : int a
   let got = ref 0 and clockwise = ref false and zero = ref 0 and drawn = ref 0 in
   for t = 0 to nt - 1 do
     let base = t0 + (3 * t) in
-    let a = Array.unsafe_get tris base
-    and b = Array.unsafe_get tris (base + 1)
-    and c = Array.unsafe_get tris (base + 2) in
-    let xa = Array.unsafe_get xs (v0 + a) and ya = Array.unsafe_get ys (v0 + a) in
+    let a = i32_get tris base and b = i32_get tris (base + 1) and c = i32_get tris (base + 2) in
+    let xa = i32_get xs (v0 + a) and ya = i32_get ys (v0 + a) in
     let o =
-      ((Array.unsafe_get xs (v0 + b) - xa) * (Array.unsafe_get ys (v0 + c) - ya))
-      - ((Array.unsafe_get xs (v0 + c) - xa) * (Array.unsafe_get ys (v0 + b) - ya))
+      ((i32_get xs (v0 + b) - xa) * (i32_get ys (v0 + c) - ya))
+      - ((i32_get xs (v0 + c) - xa) * (i32_get ys (v0 + b) - ya))
     in
     if o = 0 then incr zero else if o < 0 then clockwise := true;
     got := !got + o;
@@ -1169,41 +1185,39 @@ let check_fill_sub (st : fill_stats) ~fallback ~cls (xs : int array) (ys : int a
   if !drawn > 2 * !want then st.overdrawn.(cls) <- st.overdrawn.(cls) + 1;
   !zero
 
-let count_zero_area_sub (xs : int array) (ys : int array) v0 (tris : int array) t0 t1 =
+let count_zero_area_sub_i32 (xs : Engine_buffer.int32s) (ys : Engine_buffer.int32s) v0
+    (tris : Engine_buffer.int32s) t0 t1 =
   let nt = (t1 - t0) / 3 in
   let zero = ref 0 in
   for t = 0 to nt - 1 do
     let base = t0 + (3 * t) in
-    let a = Array.unsafe_get tris base
-    and b = Array.unsafe_get tris (base + 1)
-    and c = Array.unsafe_get tris (base + 2) in
-    let xa = Array.unsafe_get xs (v0 + a) and ya = Array.unsafe_get ys (v0 + a) in
+    let a = i32_get tris base and b = i32_get tris (base + 1) and c = i32_get tris (base + 2) in
+    let xa = i32_get xs (v0 + a) and ya = i32_get ys (v0 + a) in
     let o =
-      ((Array.unsafe_get xs (v0 + b) - xa) * (Array.unsafe_get ys (v0 + c) - ya))
-      - ((Array.unsafe_get xs (v0 + c) - xa) * (Array.unsafe_get ys (v0 + b) - ya))
+      ((i32_get xs (v0 + b) - xa) * (i32_get ys (v0 + c) - ya))
+      - ((i32_get xs (v0 + c) - xa) * (i32_get ys (v0 + b) - ya))
     in
     if o = 0 then incr zero
   done;
   !zero
 
-let compact_non_zero_tris (xs : int array) (ys : int array) v0 (tris : int array) t0 t1 w0 =
+let compact_non_zero_tris_i32 (xs : Engine_buffer.int32s) (ys : Engine_buffer.int32s) v0
+    (tris : Engine_buffer.int32s) t0 t1 w0 =
   let nt = (t1 - t0) / 3 in
   let w = ref w0 in
   for t = 0 to nt - 1 do
     let base = t0 + (3 * t) in
-    let a = Array.unsafe_get tris base
-    and b = Array.unsafe_get tris (base + 1)
-    and c = Array.unsafe_get tris (base + 2) in
-    let xa = Array.unsafe_get xs (v0 + a) and ya = Array.unsafe_get ys (v0 + a) in
+    let a = i32_get tris base and b = i32_get tris (base + 1) and c = i32_get tris (base + 2) in
+    let xa = i32_get xs (v0 + a) and ya = i32_get ys (v0 + a) in
     let o =
-      ((Array.unsafe_get xs (v0 + b) - xa) * (Array.unsafe_get ys (v0 + c) - ya))
-      - ((Array.unsafe_get xs (v0 + c) - xa) * (Array.unsafe_get ys (v0 + b) - ya))
+      ((i32_get xs (v0 + b) - xa) * (i32_get ys (v0 + c) - ya))
+      - ((i32_get xs (v0 + c) - xa) * (i32_get ys (v0 + b) - ya))
     in
     if o <> 0 then begin
       let p = !w in
-      Array.unsafe_set tris p a;
-      Array.unsafe_set tris (p + 1) b;
-      Array.unsafe_set tris (p + 2) c;
+      i32_set tris p a;
+      i32_set tris (p + 1) b;
+      i32_set tris (p + 2) c;
       w := p + 3
     end
   done;
@@ -1345,13 +1359,13 @@ let build ?(options = default_options) db tables ~manifest ~data =
               end
             in
             let consume_slice_v3 (s : v3_slice) =
-              let sn = s.sn in
-              let s_bytes = s.s_bytes and s_points = s.s_points in
+              let sn = s.sn and ss = s.s_stride and sm = s.s_meta in
+              let o_pts = 3 * ss and o_bytes = 4 * ss in
               let s_bx0 = s.s_bx0 and s_by0 = s.s_by0 and s_bx1 = s.s_bx1 and s_by1 = s.s_by1 in
               let run_start = ref 0 in
               for k = 0 to sn - 1 do
-                let fb = Array.unsafe_get s_bytes k in
-                let pts = Array.unsafe_get s_points k in
+                let fb = i32_get sm (o_bytes + k) in
+                let pts = i32_get sm (o_pts + k) in
                 let a0 = Array.unsafe_get s_bx0 k
                 and b0 = Array.unsafe_get s_by0 k
                 and a1 = Array.unsafe_get s_bx1 k
@@ -1414,17 +1428,16 @@ let build ?(options = default_options) db tables ~manifest ~data =
                   and ic_sea_t = Map_chunk_v3.info_code Map_chunk.Sea ~piece:true in
                   let prepare_slice_v3 lo len =
                     let acc = tri_local timer in
-                    let s_cls = Array.make len 0 in
-                    let s_bucket = Array.make len 0 in
-                    let s_flags = Array.make len 0 in
-                    let s_id = Array.make len 0 in
-                    let s_points = Array.make len 0 in
-                    let s_bytes = Array.make len 0 in
+                    let ss = len + 1 in
+                    let sm = Engine_buffer.create Engine_buffer.int32 (8 * ss) in
+                    let o_cls = 0 and o_bucket = ss and o_flags = 2 * ss and o_pts = 3 * ss in
+                    let o_bytes = 4 * ss and o_voff = 5 * ss and o_poff = 6 * ss and o_toff = 7 * ss in
+                    i32_set sm o_voff 0;
+                    i32_set sm o_poff 0;
+                    i32_set sm o_toff 0;
+                    let s_id = Engine_buffer.create Engine_buffer.int64 len in
                     let s_bx0 = Array.create_float len and s_by0 = Array.create_float len in
                     let s_bx1 = Array.create_float len and s_by1 = Array.create_float len in
-                    let s_v_off = Array.make (len + 1) 0 in
-                    let s_p_off = Array.make (len + 1) 0 in
-                    let s_t_off = Array.make (len + 1) 0 in
                     let has_any_fill = ref false in
                     let v_tot = ref 0 and p_tot = ref 0 in
                     for k = 0 to len - 1 do
@@ -1441,25 +1454,25 @@ let build ?(options = default_options) db tables ~manifest ~data =
                         else
                           failwith ("render-chunks: unknown OSM type " ^ Slice.String_codes.get_string v_type tc)
                       in
-                      Array.unsafe_set s_cls k cls;
-                      Array.unsafe_set s_bucket k (Slice.Int.get v_bucket i);
-                      Array.unsafe_set s_flags k ((ic lsl 1) lor if closed then 1 else 0);
-                      Array.unsafe_set s_id k (Slice.Int.get v_id i);
+                      i32_set sm (o_cls + k) cls;
+                      i32_set sm (o_bucket + k) (Slice.Int.get v_bucket i);
+                      i32_set sm (o_flags + k) ((ic lsl 1) lor if closed then 1 else 0);
+                      Bigarray.Array1.unsafe_set s_id k (Int64.of_int (Slice.Int.get v_id i));
                       if closed && Style.has_fill cls then has_any_fill := true;
                       let nv = Slice.Int_list.row_end v_lons i - Slice.Int_list.row_start v_lons i in
                       let np_len = Slice.Int_list.row_end v_parts i - Slice.Int_list.row_start v_parts i in
                       v_tot := !v_tot + nv;
                       p_tot := !p_tot + np_len;
-                      Array.unsafe_set s_v_off (k + 1) !v_tot;
-                      Array.unsafe_set s_p_off (k + 1) !p_tot
+                      i32_set sm (o_voff + k + 1) !v_tot;
+                      i32_set sm (o_poff + k + 1) !p_tot
                     done;
-                    let s_ixs = Array.make !v_tot 0 in
-                    let s_iys = Array.make !v_tot 0 in
-                    let s_parts = Array.make !p_tot 0 in
+                    let s_ixs = Engine_buffer.create Engine_buffer.int32 !v_tot in
+                    let s_iys = Engine_buffer.create Engine_buffer.int32 !v_tot in
+                    let s_parts = Engine_buffer.create Engine_buffer.int32 !p_tot in
                     for k = 0 to len - 1 do
                       let i = lo + k in
-                      let v0 = Array.unsafe_get s_v_off k in
-                      let nv = Array.unsafe_get s_v_off (k + 1) - v0 in
+                      let v0 = i32_get sm (o_voff + k) in
+                      let nv = i32_get sm (o_voff + k + 1) - v0 in
                       let x_lo = Slice.Int_list.row_start v_lons i in
                       let y_lo = Slice.Int_list.row_start v_lats i in
                       if Slice.Int_list.row_end v_lats i - y_lo <> nv then invalid_arg "Chunk_build.int_box";
@@ -1472,14 +1485,18 @@ let build ?(options = default_options) db tables ~manifest ~data =
                       else begin
                         let x0_v = Slice.Int_list.elem v_lons x_lo in
                         let y0_v = Slice.Int_list.elem v_lats y_lo in
-                        Array.unsafe_set s_ixs v0 x0_v;
-                        Array.unsafe_set s_iys v0 y0_v;
+                        if not (fits_i32 x0_v && fits_i32 y0_v) then
+                          invalid_arg "Chunk_build: coord out of int32 range";
+                        i32_set s_ixs v0 x0_v;
+                        i32_set s_iys v0 y0_v;
                         let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
                         for j = 1 to nv - 1 do
                           let x = Slice.Int_list.elem v_lons (x_lo + j) in
                           let y = Slice.Int_list.elem v_lats (y_lo + j) in
-                          Array.unsafe_set s_ixs (v0 + j) x;
-                          Array.unsafe_set s_iys (v0 + j) y;
+                          if not (fits_i32 x && fits_i32 y) then
+                            invalid_arg "Chunk_build: coord out of int32 range";
+                          i32_set s_ixs (v0 + j) x;
+                          i32_set s_iys (v0 + j) y;
                           if x < !x0 then x0 := x;
                           if x > !x1 then x1 := x;
                           if y < !y0 then y0 := y;
@@ -1490,25 +1507,31 @@ let build ?(options = default_options) db tables ~manifest ~data =
                         Array.unsafe_set s_bx1 k (float !x1);
                         Array.unsafe_set s_by1 k (float !y1)
                       end;
-                      let p0 = Array.unsafe_get s_p_off k in
-                      let p_len = Array.unsafe_get s_p_off (k + 1) - p0 in
+                      let p0 = i32_get sm (o_poff + k) in
+                      let p_len = i32_get sm (o_poff + k + 1) - p0 in
                       let p_lo = Slice.Int_list.row_start v_parts i in
                       for j = 0 to p_len - 1 do
-                        Array.unsafe_set s_parts (p0 + j) (Slice.Int_list.elem v_parts (p_lo + j))
+                        i32_set s_parts (p0 + j) (Slice.Int_list.elem v_parts (p_lo + j))
                       done;
-                      let cls = Array.unsafe_get s_cls k in
-                      let closed = Array.unsafe_get s_flags k land 1 <> 0 in
-                      Array.unsafe_set s_points k (point_layout_sub ~cls ~closed s_parts p0 (p_len - 1))
+                      let cls = i32_get sm (o_cls + k) in
+                      let closed = i32_get sm (o_flags + k) land 1 <> 0 in
+                      i32_set sm (o_pts + k) (point_layout_sub_i32 ~cls ~closed s_parts p0 (p_len - 1))
                     done;
                     let s_tris =
-                      if not !has_any_fill then [||]
+                      if not !has_any_fill then begin
+                        for k = 1 to len do
+                          i32_set sm (o_toff + k) 0
+                        done;
+                        empty_i32
+                      end
                       else begin
-                        let tris_out = Spatial_geom.Geom.Ints.create ~capacity:(max 64 (3 * !v_tot)) () in
-                        let fb_a = Array.make len false in
+                        let tris_out = ref (Engine_buffer.create Engine_buffer.int32 (max 64 (3 * !v_tot))) in
+                        let tris_len = ref 0 in
+                        let fb_a = Bytes.make len '\000' in
                         let t0_time = Unix.gettimeofday () in
                         for k = 0 to len - 1 do
-                          let cls = Array.unsafe_get s_cls k in
-                          let closed = Array.unsafe_get s_flags k land 1 <> 0 in
+                          let cls = i32_get sm (o_cls + k) in
+                          let closed = i32_get sm (o_flags + k) land 1 <> 0 in
                           if closed && Style.has_fill cls then begin
                             let i = lo + k in
                             let fb_lo = Slice.Int_list.row_start v_fb i
@@ -1516,84 +1539,83 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             let fb_len = fb_hi - fb_lo in
                             acc.fills.filled.(cls) <- acc.fills.filled.(cls) + 1;
                             if fb_len > 0 then begin
-                              Array.unsafe_set fb_a k true;
+                              Bytes.unsafe_set fb_a k '\001';
                               acc.fills.fallback.(cls) <- acc.fills.fallback.(cls) + 1;
-                              let base = Spatial_geom.Geom.Ints.length tris_out in
-                              let d = Spatial_geom.Geom.Ints.unsafe_ensure tris_out fb_len in
+                              let base = !tris_len in
+                              let need = base + fb_len in
+                              if need > Bigarray.Array1.dim !tris_out then
+                                tris_out := grow_i32_buf !tris_out base need;
+                              let d = !tris_out in
                               for j = 0 to fb_len - 1 do
-                                Array.unsafe_set d (base + j) (Slice.Int_list.elem v_fb (fb_lo + j))
+                                i32_set d (base + j) (Slice.Int_list.elem v_fb (fb_lo + j))
                               done;
-                              Spatial_geom.Geom.Ints.unsafe_set_len tris_out (base + fb_len)
+                              tris_len := need
                             end
                             else begin
-                              let v0 = Array.unsafe_get s_v_off k in
-                              let nv = Array.unsafe_get s_v_off (k + 1) - v0 in
-                              let p0 = Array.unsafe_get s_p_off k in
-                              let nr_len = Array.unsafe_get s_p_off (k + 1) - p0 in
-                              Build.triangles_sub_into ~lons:s_ixs ~lats:s_iys ~v_off:v0 ~nv ~rings:s_parts ~r_off:p0
-                                ~nr_len ~polys:v_polys ~poly_row:i tris_out
+                              let v0 = i32_get sm (o_voff + k) in
+                              let nv = i32_get sm (o_voff + k + 1) - v0 in
+                              let p0 = i32_get sm (o_poff + k) in
+                              let nr_len = i32_get sm (o_poff + k + 1) - p0 in
+                              Build.triangles_sub_i32_into ~lons:s_ixs ~lats:s_iys ~v_off:v0 ~nv
+                                ~rings:s_parts ~r_off:p0 ~nr_len ~polys:v_polys ~poly_row:i
+                                ~out:tris_out ~out_len:tris_len
                             end
                           end;
-                          Array.unsafe_set s_t_off (k + 1) (Spatial_geom.Geom.Ints.length tris_out)
+                          i32_set sm (o_toff + k + 1) !tris_len
                         done;
                         let t1_time = Unix.gettimeofday () in
                         acc.ns <- acc.ns + int_of_float ((t1_time -. t0_time) *. 1e9);
-                        let tris_arr = Spatial_geom.Geom.Ints.unsafe_ensure tris_out 0 in
+                        let tris_arr = !tris_out in
                         let w_tris = ref 0 and any_dropped = ref false in
                         for k = 0 to len - 1 do
-                          let t0 = Array.unsafe_get s_t_off k in
-                          let t1 = Array.unsafe_get s_t_off (k + 1) in
-                          let cls = Array.unsafe_get s_cls k in
-                          let closed = Array.unsafe_get s_flags k land 1 <> 0 in
+                          let t0 = i32_get sm (o_toff + k) in
+                          let t1 = i32_get sm (o_toff + k + 1) in
+                          let cls = i32_get sm (o_cls + k) in
+                          let closed = i32_get sm (o_flags + k) land 1 <> 0 in
                           if closed && Style.has_fill cls then begin
-                            let v0 = Array.unsafe_get s_v_off k in
+                            let v0 = i32_get sm (o_voff + k) in
                             let zero =
                               if check_fills then
-                                check_fill_sub acc.fills ~fallback:(Array.unsafe_get fb_a k) ~cls s_ixs s_iys v0
-                                  s_parts (Array.unsafe_get s_p_off k) v_polys (lo + k) tris_arr t0 t1
-                              else count_zero_area_sub s_ixs s_iys v0 tris_arr t0 t1
+                                check_fill_sub_i32 acc.fills
+                                  ~fallback:(Char.code (Bytes.unsafe_get fb_a k) <> 0) ~cls s_ixs s_iys
+                                  v0 s_parts (i32_get sm (o_poff + k)) v_polys (lo + k) tris_arr t0 t1
+                              else count_zero_area_sub_i32 s_ixs s_iys v0 tris_arr t0 t1
                             in
                             if zero > 0 then begin
                               any_dropped := true;
-                              Array.unsafe_set s_t_off k !w_tris;
-                              w_tris := compact_non_zero_tris s_ixs s_iys v0 tris_arr t0 t1 !w_tris
+                              i32_set sm (o_toff + k) !w_tris;
+                              w_tris := compact_non_zero_tris_i32 s_ixs s_iys v0 tris_arr t0 t1 !w_tris
                             end
                             else if !any_dropped then begin
-                              Array.unsafe_set s_t_off k !w_tris;
+                              i32_set sm (o_toff + k) !w_tris;
                               let cnt = t1 - t0 in
-                              if cnt > 0 then Array.blit tris_arr t0 tris_arr !w_tris cnt;
+                              if cnt > 0 then Engine_buffer.unsafe_blit_i32 tris_arr t0 tris_arr !w_tris cnt;
                               w_tris := !w_tris + cnt
                             end
                             else w_tris := t1
                           end
-                          else if !any_dropped then Array.unsafe_set s_t_off k !w_tris
+                          else if !any_dropped then i32_set sm (o_toff + k) !w_tris
                         done;
-                        if !any_dropped then Array.unsafe_set s_t_off len !w_tris;
+                        if !any_dropped then i32_set sm (o_toff + len) !w_tris;
                         acc.oracle_ns <- acc.oracle_ns + int_of_float ((Unix.gettimeofday () -. t1_time) *. 1e9);
                         tris_arr
                       end
                     in
                     for k = 0 to len - 1 do
-                      let np = Array.unsafe_get s_p_off (k + 1) - Array.unsafe_get s_p_off k - 1 in
-                      let nt_indices = Array.unsafe_get s_t_off (k + 1) - Array.unsafe_get s_t_off k in
-                      Array.unsafe_set s_bytes k
-                        (feature_bytes_raw ~points:(Array.unsafe_get s_points k) ~np ~nt_indices)
+                      let np = i32_get sm (o_poff + k + 1) - i32_get sm (o_poff + k) - 1 in
+                      let nt_indices = i32_get sm (o_toff + k + 1) - i32_get sm (o_toff + k) in
+                      i32_set sm (o_bytes + k)
+                        (feature_bytes_raw ~points:(i32_get sm (o_pts + k)) ~np ~nt_indices)
                     done;
                     {
                       sn = len;
-                      s_cls;
-                      s_bucket;
-                      s_flags;
+                      s_stride = ss;
+                      s_meta = sm;
                       s_id;
-                      s_points;
-                      s_bytes;
                       s_bx0;
                       s_by0;
                       s_bx1;
                       s_by1;
-                      s_v_off;
-                      s_p_off;
-                      s_t_off;
                       s_ixs;
                       s_iys;
                       s_parts;

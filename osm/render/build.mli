@@ -66,20 +66,22 @@ val triangles : int list -> int list -> int list -> int list -> int list
 val triangles_arrays : int array -> int array -> int array -> int array -> int array
 (** Array-native version of {!triangles}, avoiding intermediate list allocations. *)
 
-val triangles_sub_into :
-  lons:int array ->
-  lats:int array ->
+val triangles_sub_i32_into :
+  lons:Engine_buffer.int32s ->
+  lats:Engine_buffer.int32s ->
   v_off:int ->
   nv:int ->
-  rings:int array ->
+  rings:Engine_buffer.int32s ->
   r_off:int ->
   nr_len:int ->
   polys:Slice.Int_list.view ->
   poly_row:int ->
-  Spatial_geom.Geom.Ints.t ->
+  out:Engine_buffer.int32s ref ->
+  out_len:int ref ->
   unit
 (** Appends the triangulated vertex indices (local to [0 .. nv - 1]) of a feature stored
-    in flat slice arrays directly into [out], avoiding per-feature array allocations. *)
+    in off-heap [int32] Bigarrays directly into [out] (growing [out] as needed), passing
+    [lons]/[lats] directly to earcut without copying. *)
 
 (** {1 Projection} *)
 

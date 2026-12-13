@@ -588,30 +588,27 @@ let triangles_arrays (lons : int array) (lats : int array) (rings : int array)
     else triangles_arrays_general lons lats rings polygons
   else triangles_arrays_general lons lats rings polygons
 
-let triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out =
+let ensure_i32_out (out : Engine_buffer.int32s ref) used need =
+  let cur = !out in
+  let cap = Bigarray.Array1.dim cur in
+  if used + need <= cap then cur
+  else begin
+    let ncap = ref (max 64 cap) in
+    while !ncap < used + need do
+      ncap := 2 * !ncap
+    done;
+    let next = Engine_buffer.create Engine_buffer.int32 !ncap in
+    if used > 0 then Engine_buffer.unsafe_blit_i32 cur 0 next 0 used;
+    out := next;
+    next
+  end
+
+let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s) ~v_off
+    ~(rings : Engine_buffer.int32s) ~r_off ~nr_len ~polys ~poly_lo ~poly_hi ~out ~out_len =
   let module A = Bigarray.Array1 in
   let sc = Domain.DLS.get tri_dls in
-  let xs, ys =
-    if nv <= tri_scratch_max_retain then begin
-      if A.dim sc.xs < nv then begin
-        let cap = ref (max 256 (A.dim sc.xs)) in
-        while !cap < nv do
-          cap := 2 * !cap
-        done;
-        let cap = min !cap tri_scratch_max_retain in
-        sc.xs <- Engine_buffer.create Engine_buffer.int32 cap;
-        sc.ys <- Engine_buffer.create Engine_buffer.int32 cap
-      end;
-      (sc.xs, sc.ys)
-    end
-    else (Engine_buffer.create Engine_buffer.int32 nv, Engine_buffer.create Engine_buffer.int32 nv)
-  in
-  for i = 0 to nv - 1 do
-    let x = Array.unsafe_get lons (v_off + i) and y = Array.unsafe_get lats (v_off + i) in
-    if not (fits_i32 x && fits_i32 y) then invalid_arg "Coords.of_arrays: value out of int32 range";
-    A.unsafe_set xs i (Int32.of_int x);
-    A.unsafe_set ys i (Int32.of_int y)
-  done;
+  let scratch = sc.out in
+  Geom.Ints.clear scratch;
   let np = poly_hi - poly_lo - 1 in
   if
     np = 1
@@ -619,27 +616,47 @@ let triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~p
     && Slice.Int_list.elem polys (poly_lo + 1) = 1
   then begin
     let nr = nr_len - 1 in
-    if nr = 1 && Array.unsafe_get rings r_off = 0 then begin
-      let len = Array.unsafe_get rings (r_off + 1) in
+    if nr = 1 && Int32.to_int (A.unsafe_get rings r_off) = 0 then begin
+      let len = Int32.to_int (A.unsafe_get rings (r_off + 1)) in
       let sub_r = [| 0; len |] in
-      Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len ~rings:sub_r out
+      Triangulate.polygon_sub ~offset:0 ~xs:lons ~ys:lats ~base:v_off ~len ~rings:sub_r scratch
     end
     else if nr > 0 then begin
-      let v0 = Array.unsafe_get rings r_off and v1 = Array.unsafe_get rings (r_off + nr) in
-      let sub_r = Array.init (nr + 1) (fun k -> Array.unsafe_get rings (r_off + k) - v0) in
-      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+      let v0 = Int32.to_int (A.unsafe_get rings r_off)
+      and v1 = Int32.to_int (A.unsafe_get rings (r_off + nr)) in
+      let sub_r =
+        Array.init (nr + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + k)) - v0)
+      in
+      Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
+        ~rings:sub_r scratch
     end
   end
   else
     for p = 0 to np - 1 do
       let r0 = Slice.Int_list.elem polys (poly_lo + p)
       and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
-      let v0 = Array.unsafe_get rings (r_off + r0) and v1 = Array.unsafe_get rings (r_off + r1) in
-      let sub_r = Array.init (r1 - r0 + 1) (fun k -> Array.unsafe_get rings (r_off + r0 + k) - v0) in
-      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
-    done
+      let v0 = Int32.to_int (A.unsafe_get rings (r_off + r0))
+      and v1 = Int32.to_int (A.unsafe_get rings (r_off + r1)) in
+      let sub_r =
+        Array.init (r1 - r0 + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + r0 + k)) - v0)
+      in
+      Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
+        ~rings:sub_r scratch
+    done;
+  let cnt = Geom.Ints.length scratch in
+  if cnt > 0 then begin
+    let base = !out_len in
+    let dst = ensure_i32_out out base cnt in
+    let src = Geom.Ints.unsafe_ensure scratch 0 in
+    for i = 0 to cnt - 1 do
+      A.unsafe_set dst (base + i) (Int32.of_int (Array.unsafe_get src i))
+    done;
+    out_len := base + cnt
+  end
 
-let triangles_sub_into ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_row out =
+let triangles_sub_i32_into ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s) ~v_off ~nv
+    ~(rings : Engine_buffer.int32s) ~r_off ~nr_len ~polys ~poly_row ~out ~out_len =
+  let module A = Bigarray.Array1 in
   let poly_lo = Slice.Int_list.row_start polys poly_row
   and poly_hi = Slice.Int_list.row_end polys poly_row in
   let poly_len = poly_hi - poly_lo in
@@ -647,84 +664,82 @@ let triangles_sub_into ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly
     nv = 3 && poly_len = 2 && nr_len = 2
     && Slice.Int_list.elem polys poly_lo = 0
     && Slice.Int_list.elem polys (poly_lo + 1) = 1
-    && Array.unsafe_get rings r_off = 0
-    && Array.unsafe_get rings (r_off + 1) = 3
-  then
-    let x0 = Array.unsafe_get lons v_off
-    and x1 = Array.unsafe_get lons (v_off + 1)
-    and x2 = Array.unsafe_get lons (v_off + 2) in
-    let y0 = Array.unsafe_get lats v_off
-    and y1 = Array.unsafe_get lats (v_off + 1)
-    and y2 = Array.unsafe_get lats (v_off + 2) in
-    if fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 then begin
-      let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
-      if o > 0 then begin
-        let base = Geom.Ints.length out in
-        let d = Geom.Ints.unsafe_ensure out 3 in
-        Array.unsafe_set d base 1;
-        Array.unsafe_set d (base + 1) 2;
-        Array.unsafe_set d (base + 2) 0;
-        Geom.Ints.unsafe_set_len out (base + 3)
-      end
-      else if o < 0 then begin
-        let base = Geom.Ints.length out in
-        let d = Geom.Ints.unsafe_ensure out 3 in
-        Array.unsafe_set d base 1;
-        Array.unsafe_set d (base + 1) 0;
-        Array.unsafe_set d (base + 2) 2;
-        Geom.Ints.unsafe_set_len out (base + 3)
-      end
+    && Int32.to_int (A.unsafe_get rings r_off) = 0
+    && Int32.to_int (A.unsafe_get rings (r_off + 1)) = 3
+  then begin
+    let x0 = Int32.to_int (A.unsafe_get lons v_off)
+    and x1 = Int32.to_int (A.unsafe_get lons (v_off + 1))
+    and x2 = Int32.to_int (A.unsafe_get lons (v_off + 2)) in
+    let y0 = Int32.to_int (A.unsafe_get lats v_off)
+    and y1 = Int32.to_int (A.unsafe_get lats (v_off + 1))
+    and y2 = Int32.to_int (A.unsafe_get lats (v_off + 2)) in
+    let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
+    if o > 0 then begin
+      let base = !out_len in
+      let d = ensure_i32_out out base 3 in
+      A.unsafe_set d base 1l;
+      A.unsafe_set d (base + 1) 2l;
+      A.unsafe_set d (base + 2) 0l;
+      out_len := base + 3
     end
-    else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
+    else if o < 0 then begin
+      let base = !out_len in
+      let d = ensure_i32_out out base 3 in
+      A.unsafe_set d base 1l;
+      A.unsafe_set d (base + 1) 0l;
+      A.unsafe_set d (base + 2) 2l;
+      out_len := base + 3
+    end
+  end
   else if
     nv = 4 && poly_len = 2 && nr_len = 2
     && Slice.Int_list.elem polys poly_lo = 0
     && Slice.Int_list.elem polys (poly_lo + 1) = 1
-    && Array.unsafe_get rings r_off = 0
-    && Array.unsafe_get rings (r_off + 1) = 4
-  then
-    let x0 = Array.unsafe_get lons v_off
-    and x1 = Array.unsafe_get lons (v_off + 1)
-    and x2 = Array.unsafe_get lons (v_off + 2)
-    and x3 = Array.unsafe_get lons (v_off + 3) in
-    let y0 = Array.unsafe_get lats v_off
-    and y1 = Array.unsafe_get lats (v_off + 1)
-    and y2 = Array.unsafe_get lats (v_off + 2)
-    and y3 = Array.unsafe_get lats (v_off + 3) in
-    if
-      fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3 && fits_i32 y0 && fits_i32 y1
-      && fits_i32 y2 && fits_i32 y3
-    then
-      let module P = Spatial_geom.Predicates in
-      let o0 = P.orient x0 y0 x1 y1 x2 y2 in
-      let o1 = P.orient x1 y1 x2 y2 x3 y3 in
-      let o2 = P.orient x2 y2 x3 y3 x0 y0 in
-      let o3 = P.orient x3 y3 x0 y0 x1 y1 in
-      if o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0 then begin
-        let base = Geom.Ints.length out in
-        let d = Geom.Ints.unsafe_ensure out 6 in
-        Array.unsafe_set d base 2;
-        Array.unsafe_set d (base + 1) 3;
-        Array.unsafe_set d (base + 2) 0;
-        Array.unsafe_set d (base + 3) 0;
-        Array.unsafe_set d (base + 4) 1;
-        Array.unsafe_set d (base + 5) 2;
-        Geom.Ints.unsafe_set_len out (base + 6)
-      end
-      else if o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0 then begin
-        let base = Geom.Ints.length out in
-        let d = Geom.Ints.unsafe_ensure out 6 in
-        Array.unsafe_set d base 1;
-        Array.unsafe_set d (base + 1) 0;
-        Array.unsafe_set d (base + 2) 3;
-        Array.unsafe_set d (base + 3) 3;
-        Array.unsafe_set d (base + 4) 2;
-        Array.unsafe_set d (base + 5) 1;
-        Geom.Ints.unsafe_set_len out (base + 6)
-      end
-      else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
-    else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
-  else triangles_sub_general ~lons ~lats ~v_off ~nv ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi out
+    && Int32.to_int (A.unsafe_get rings r_off) = 0
+    && Int32.to_int (A.unsafe_get rings (r_off + 1)) = 4
+  then begin
+    let x0 = Int32.to_int (A.unsafe_get lons v_off)
+    and x1 = Int32.to_int (A.unsafe_get lons (v_off + 1))
+    and x2 = Int32.to_int (A.unsafe_get lons (v_off + 2))
+    and x3 = Int32.to_int (A.unsafe_get lons (v_off + 3)) in
+    let y0 = Int32.to_int (A.unsafe_get lats v_off)
+    and y1 = Int32.to_int (A.unsafe_get lats (v_off + 1))
+    and y2 = Int32.to_int (A.unsafe_get lats (v_off + 2))
+    and y3 = Int32.to_int (A.unsafe_get lats (v_off + 3)) in
+    let module P = Spatial_geom.Predicates in
+    let o0 = P.orient x0 y0 x1 y1 x2 y2 in
+    let o1 = P.orient x1 y1 x2 y2 x3 y3 in
+    let o2 = P.orient x2 y2 x3 y3 x0 y0 in
+    let o3 = P.orient x3 y3 x0 y0 x1 y1 in
+    if o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0 then begin
+      let base = !out_len in
+      let d = ensure_i32_out out base 6 in
+      A.unsafe_set d base 2l;
+      A.unsafe_set d (base + 1) 3l;
+      A.unsafe_set d (base + 2) 0l;
+      A.unsafe_set d (base + 3) 0l;
+      A.unsafe_set d (base + 4) 1l;
+      A.unsafe_set d (base + 5) 2l;
+      out_len := base + 6
+    end
+    else if o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0 then begin
+      let base = !out_len in
+      let d = ensure_i32_out out base 6 in
+      A.unsafe_set d base 1l;
+      A.unsafe_set d (base + 1) 0l;
+      A.unsafe_set d (base + 2) 3l;
+      A.unsafe_set d (base + 3) 3l;
+      A.unsafe_set d (base + 4) 2l;
+      A.unsafe_set d (base + 5) 1l;
+      out_len := base + 6
+    end
+    else
+      triangles_sub_i32_general ~lons ~lats ~v_off ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi
+        ~out ~out_len
+  end
+  else
+    triangles_sub_i32_general ~lons ~lats ~v_off ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi ~out
+      ~out_len
 
 let triangulate =
   E.func "triangulate" Type.(list int)
