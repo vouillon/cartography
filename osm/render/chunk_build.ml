@@ -13,6 +13,7 @@ type options = {
   check_fills : bool;
   pois : bool;
   poi_label_bytes : int;
+  drop_intermediate : bool;
 }
 
 let default_options =
@@ -27,6 +28,7 @@ let default_options =
     check_fills = false;
     pois = false;
     poi_label_bytes = 8 * 1024;
+    drop_intermediate = false;
   }
 
 type fill_stats = {
@@ -1236,6 +1238,7 @@ let write_manifest m ~manifest =
   m
 
 let build ?(options = default_options) db tables ~manifest ~data =
+  let drop_if path = if options.drop_intermediate && Db.mem db path then Db.drop db path in
   let frame =
     match Build.extent tables with
     | Some (min_lon, min_lat, max_lon, max_lat) -> Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
@@ -1855,6 +1858,24 @@ let build ?(options = default_options) db tables ~manifest ~data =
             emit ()
           end;
           drain_to 0;
+          drop_if (Printf.sprintf "render/tier%d" index);
+          if options.join_lines then begin
+            let more_with pred =
+              let found = ref false in
+              for j = index + 1 to Array.length options.tiers - 1 do
+                if pred options.tiers.(j) then found := true
+              done;
+              !found
+            in
+            if undirected && not (more_with (fun t -> not (Tiers.directed t))) then begin
+              drop_if "render/lines_undirected";
+              drop_if "render/line_chains_undirected"
+            end;
+            if directed && not (more_with Tiers.directed) then begin
+              drop_if "render/lines";
+              drop_if "render/line_chains"
+            end
+          end;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in
           let boxes = Array.init count (fun i -> (Option.get all.(first + i)).Map_manifest.box) in
@@ -1902,8 +1923,14 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let label_sources, label_tables =
     if options.labels then
       let table, s = Labels.materialize db tables in
-      (Some s, Array.mapi (fun index tr -> Some (Labels.build db table ~index tr)) options.tiers)
-    else (None, Array.map (fun _ -> None) options.tiers)
+      drop_if "render/label_ways";
+      drop_if "render/label_chains";
+      let tbls =
+        Array.mapi (fun index tr -> (Some (Labels.build db table ~index tr), Printf.sprintf "render/labels%d" index)) options.tiers
+      in
+      drop_if "render/labels";
+      (Some s, tbls)
+    else (None, Array.map (fun _ -> (None, "")) options.tiers)
   in
   (* The points of interest (format 3): their own label sets, of the last tier. *)
   if options.pois && not options.format_v3 then invalid_arg "Chunk_build: points of interest need format v3";
@@ -1913,14 +1940,18 @@ let build ?(options = default_options) db tables ~manifest ~data =
   let poi_sources, poi_tables =
     if options.labels && options.pois then begin
       let table, s = Pois.materialize db tables in
-      ( Some s,
+      let tbls =
         Array.init Poi_style.set_count (fun set ->
             let lo, hi = Poi_style.set_bounds set in
-            Some
-              (Labels.build
-                 ~path:(Printf.sprintf "render/poi_labels%d" set)
-                 ~where:E.(Labels.Label.min_zoom >= float lo && Labels.Label.min_zoom < float hi)
-                 db table ~index:last options.tiers.(last))) )
+            let path = Printf.sprintf "render/poi_labels%d" set in
+            ( Some
+                (Labels.build ~path
+                   ~where:E.(Labels.Label.min_zoom >= float lo && Labels.Label.min_zoom < float hi)
+                   db table ~index:last options.tiers.(last)),
+              path ))
+      in
+      drop_if "render/pois";
+      (Some s, tbls)
     end
     else (None, [||])
   in
@@ -1951,7 +1982,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
     ~finally:(fun () -> close_out_noerr oc)
     (fun () ->
       Array.iter
-        (fun (tier_index, table, target) ->
+        (fun (tier_index, table, target, path) ->
           let first = Grow.length entries in
           let pending = ref [] and pending_bytes = ref 0 in
           let pending_box = ref (0., 0., 0., 0.) and label_jump_cuts = ref 0 in
@@ -2071,6 +2102,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                  done))
             table;
           emit ();
+          if not (String.equal path "") then drop_if path;
           let count = Grow.length entries - first in
           let all = Grow.to_array entries in
           let boxes = Array.init count (fun i -> (Option.get all.(first + i)).Map_manifest.box) in
@@ -2087,8 +2119,8 @@ let build ?(options = default_options) db tables ~manifest ~data =
             }
             :: !label_stats)
         (Array.append
-           (Array.mapi (fun index table -> (index, table, options.label_bytes)) label_tables)
-           (Array.map (fun table -> (last, table, options.poi_label_bytes)) poi_tables)));
+           (Array.mapi (fun index (table, path) -> (index, table, options.label_bytes, path)) label_tables)
+           (Array.map (fun (table, path) -> (last, table, options.poi_label_bytes, path)) poi_tables)));
   let label_seconds = Sys.time () -. c0 in
   let m =
     {

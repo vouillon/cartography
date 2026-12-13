@@ -69,6 +69,9 @@ type options = {
           label sets of the last tier, a manifest of version 9. *)
   poi_label_bytes : int;
       (** Their label chunk size to aim for (default 8 kB, in format 1's bytes as [label_bytes]: about 2 kB stored; smaller than the labels', so that a view fetches fewer points of interest it does not show). *)
+  drop_intermediate : bool;
+      (** Drop intermediate [render/*] tables as soon as their last consumer finishes
+          (default [false]). *)
 }
 
 val default_options : options

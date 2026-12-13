@@ -350,7 +350,36 @@ let assemble dir explain row_group_size pbf drop resume =
         end
         else Assemble.in_db ?row_group_size db ~path def q
       in
-      let r = Assemble.run ~stage ?extract store base in
+      let areas_stats areas =
+        let n = Table.length areas in
+        let incomplete = ref 0 and diag = ref 0 and no_poly = ref 0 in
+        Q.scan areas
+        |> Q.select Feature_tables.Areas.[ complete; diagnostics; polygons ]
+        |> Q.iter_batches (fun b ->
+               let c_comp = Batch.column b Feature_tables.Areas.complete in
+               let c_diag = Batch.column b Feature_tables.Areas.diagnostics in
+               let c_poly = Batch.column b Feature_tables.Areas.polygons in
+               let dc = Slice.String_codes.of_slice c_diag in
+               let empty_code = Slice.String_codes.find_code dc "" in
+               for i = 0 to Batch.length b - 1 do
+                 if not (Slice.get c_comp i) then incr incomplete;
+                 if (not (Slice.is_null c_diag i)) && Slice.String_codes.code dc i <> empty_code then
+                   incr diag;
+                 if Slice.list_length c_poly i = 1 then incr no_poly
+               done);
+        (n, !incomplete, !diag, !no_poly)
+      in
+      let saved_areas_stats = ref None in
+      let eager_drop =
+        if drop && (not explain) && not resume then
+          Some
+            (fun path ->
+              if String.equal path Feature_tables.Areas.path && Db.mem db path then
+                saved_areas_stats := Some (areas_stats (Db.table db path ~def:Feature_tables.Areas.def));
+              if Db.mem db path then drop_tables db [ path ])
+        else None
+      in
+      let r = Assemble.run ~stage ?drop:eager_drop ?extract store base in
       Printf.printf "  total       %6.2f s CPU\n" !total;
       let count q = List.length (Q.to_rows q) in
       let count_true t c = count (Q.scan t |> Q.filter c) in
@@ -359,11 +388,13 @@ let assemble dir explain row_group_size pbf drop resume =
         (count_true r.relations Feature_tables.Relations.old_style);
       Printf.printf "  %d members of type relation ignored (super-relations)\n"
         (count (Assemble.relation_members_ignored base));
+      let a_total, a_incomplete, a_diag, a_no_poly =
+        match !saved_areas_stats with
+        | Some s -> s
+        | None -> areas_stats r.areas
+      in
       Printf.printf "areas: %d assembled, %d incomplete, %d with diagnostics, %d without polygon\n"
-        (Table.length r.areas)
-        (count_true r.areas E.(not Feature_tables.Areas.complete))
-        (count_true r.areas E.(Feature_tables.Areas.diagnostics <> string ""))
-        (count_true r.areas E.(list_length Feature_tables.Areas.polygons = int 1));
+        a_total a_incomplete a_diag a_no_poly;
       Printf.printf "absorbed member ways: %d; incomplete lines: %d\n" (Table.length r.absorbed)
         (count_true r.lines E.(not Feature_tables.Lines.complete));
       Printf.printf "coastlines: %d ways\n" (Table.length r.coastlines);
@@ -398,7 +429,9 @@ let assemble dir explain row_group_size pbf drop resume =
             ("coastlines", Assemble.coastlines ~ways:r.ways);
             ("points", Assemble.points base);
           ];
-      if drop then drop_tables db Assemble.intermediate_paths)
+      if drop then
+        let remaining = List.filter (Db.mem db) Assemble.intermediate_paths in
+        if remaining <> [] then drop_tables db remaining)
 
 let assemble_cmd =
   let explain =

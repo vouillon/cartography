@@ -25,7 +25,7 @@ let memory (m : Memory.usage) =
     (gb (m.file + m.shmem)) (gb m.reserved)
 
 let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lines labels label_kb format_v3 check_fills work
-    memory_budget domains no_pois poi_label_kb =
+    memory_budget domains no_pois poi_label_kb drop_intermediate =
   guard (fun () ->
       Option.iter Config.set_domains domains;
       Option.iter
@@ -76,6 +76,7 @@ let render_chunks dir out name chunk_kb fanout snap min_area drop chain join_lin
           (* Points of interest: with format v3, unless --no-pois. *)
           pois = format_v3 && labels && not no_pois;
           poi_label_bytes = poi_label_kb * 1024;
+          drop_intermediate;
         }
       in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
@@ -327,6 +328,12 @@ let render_chunks_cmd =
       & info [ "poi-label-kb" ] ~docv:"KB"
           ~doc:"Target size of a label chunk of points of interest (as --label-kb: before compression).")
   in
+  let drop_intermediate =
+    Arg.(
+      value & flag
+      & info [ "drop-intermediate" ]
+          ~doc:"Drop intermediate render/* tables as soon as they are no longer needed.")
+  in
   Cmd.v
     (Cmd.info "render-chunks"
        ~doc:
@@ -343,6 +350,6 @@ let render_chunks_cmd =
       const render_chunks
       $ Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
       $ out $ name $ chunk_kb $ fanout $ snap $ min_area $ drop $ chain $ join_lines $ labels $ label_kb $ format_v3
-      $ check_fills $ work $ memory $ domains $ no_pois $ poi_label_kb)
+      $ check_fills $ work $ memory $ domains $ no_pois $ poi_label_kb $ drop_intermediate)
 
 let cmds = [ render_chunks_cmd; Map_sizes_cmd.cmd; Map_sizes_cmd.index_cmd ]

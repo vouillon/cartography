@@ -84,12 +84,15 @@ type result = {
 
 val run :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
+  ?drop:(string -> unit) ->
   ?extract:Spatial_geom.Clip.rect ->
   ?sea_cell:int ->
   store ->
   base ->
   result
-(** Runs the stages in order; [stage name f] wraps each (e.g. to time it). [?extract] is
+(** Runs the stages in order; [stage name f] wraps each (e.g. to time it). [drop path],
+    when given, is called on each table of {!intermediate_paths} as soon as its last
+    consumer finishes, so disk space is reclaimed before later stages run. [?extract] is
     the rectangle of the sea polygons, normally the PBF header's bounding box
     ({!Coast.extract_of_header}); without it the sea table is empty. [?sea_cell]: the grid
     step of the sea pieces (default {!Coast.default_cell}). *)
