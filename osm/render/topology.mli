@@ -76,6 +76,10 @@ val clean_ring : int array -> int array -> int array
     to the previous one is dropped, and so is the tip of a spike (a vertex whose two
     neighbours are equal), again until none is left, across the ring's closing too. *)
 
+val is_clean_ring : int array -> int array -> bool
+(** [is_clean_ring xs ys]: [true] when every vertex of the ring would be kept by
+    {!clean_ring} (no consecutive repeated vertices or back-and-forth spikes). *)
+
 val clean_ring_opt : int array -> int array -> int array option
 (** [clean_ring_opt xs ys]: [None] when every vertex is kept (zero allocation), else
     [Some kept] as {!clean_ring}. *)

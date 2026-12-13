@@ -225,13 +225,20 @@ let nesting_ok (rings : ring array) =
   !ok
 
 let valid (rings : ring array) =
-  let rings = Array.map distinct rings in
-  Array.for_all (fun (xs, _) -> Array.length xs >= 3) rings
-  && Array.for_all
-       (fun (xs, ys) -> match Pr.ring_self_intersects_arrays xs ys (Array.length xs) with Some false -> true | _ -> false)
-       rings
-  && (Array.length rings < 2
-     || ((match rings_meet rings with Some false -> true | _ -> false) && nesting_ok rings))
+  if Array.length rings = 1 then
+    let xs, ys = distinct (Array.unsafe_get rings 0) in
+    let n = Array.length xs in
+    n >= 3
+    &&
+    match Pr.ring_self_intersects_arrays xs ys n with Some false -> true | _ -> false
+  else
+    let rings = Array.map distinct rings in
+    Array.for_all (fun (xs, _) -> Array.length xs >= 3) rings
+    && Array.for_all
+         (fun (xs, ys) -> match Pr.ring_self_intersects_arrays xs ys (Array.length xs) with Some false -> true | _ -> false)
+         rings
+    && (Array.length rings < 2
+       || ((match rings_meet rings with Some false -> true | _ -> false) && nesting_ok rings))
 
 (* ---- Merging rings that share edges ---- *)
 
