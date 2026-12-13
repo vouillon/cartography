@@ -15,6 +15,7 @@ module Config = struct
   let set_domains = S.set_domains
   let domains = S.domains
   let parse_size = S.parse_size
+  let tune_gc = Engine_exec.Exec.tune_gc
   let scratch_peak () = Atomic.get Engine_exec.Scratch.max_peak
   let set_parallel_chunk_rows = S.set_chunk_rows
 end

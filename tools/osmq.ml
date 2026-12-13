@@ -71,6 +71,7 @@ let engine_options =
 let load file dir domains =
   guard (fun () ->
       Option.iter Config.set_domains domains;
+      Config.tune_gc ();
       let t0 = Unix.gettimeofday () in
       let db = Db.create dir in
       let s = Osm_base.load ?domains db file in

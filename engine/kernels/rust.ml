@@ -198,17 +198,16 @@ external key_index_probe_unsafe :
   Engine_buffer.int64s ->
   Engine_buffer.int32s ->
   Engine_buffer.int32s ->
-  (int[@untagged]) ->
-  (int[@untagged]) ->
-  (int[@untagged]) ->
-  (int[@untagged]) ->
+  int ->
+  int ->
+  int ->
+  int ->
   Engine_buffer.int64s ->
-  (int[@untagged]) ->
-  (int[@untagged]) ->
+  int ->
+  int ->
   Engine_buffer.int32s ->
-  (int[@untagged]) ->
+  int ->
   unit = "caml_osmk_key_index_probe_byte" "caml_osmk_key_index_probe"
-[@@noalloc]
 
 external dict_build_index_unsafe :
   (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->

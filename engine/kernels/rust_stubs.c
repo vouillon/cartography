@@ -523,28 +523,40 @@ value caml_osmk_checksum_int64_byte(value words, value pos, value len)
   return Val_long(caml_osmk_checksum_int64(words, Long_val(pos), Long_val(len)));
 }
 
-value caml_osmk_key_index_probe(value keys, value rows, value dir, intnat min_k,
-                                intnat max_k, intnat shift, intnat size, value probes,
-                                intnat pos, intnat len, value out, intnat dst)
+value caml_osmk_key_index_probe(value keys, value rows, value dir, value v_min_k,
+                                value v_max_k, value v_shift, value v_size, value probes,
+                                value v_pos, value v_len, value out, value v_dst)
 {
+  CAMLparam5(keys, rows, dir, probes, out);
+  intnat len = Long_val(v_len);
   if (len > 0) {
+    intnat min_k = Long_val(v_min_k);
+    intnat max_k = Long_val(v_max_k);
+    intnat shift = Long_val(v_shift);
+    intnat size = Long_val(v_size);
+    intnat pos = Long_val(v_pos);
+    intnat dst = Long_val(v_dst);
     const int64_t *k = (size == 0) ? NULL : (const int64_t *)Caml_ba_data_val(keys);
     const int32_t *r = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(rows);
     const int32_t *d = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(dir);
-    osmk_key_index_probe(k, r, d, min_k, max_k, shift, size,
-                         (const int64_t *)Caml_ba_data_val(probes) + pos, len,
-                         (int32_t *)Caml_ba_data_val(out) + dst);
+    const int64_t *p = (const int64_t *)Caml_ba_data_val(probes) + pos;
+    int32_t *o = (int32_t *)Caml_ba_data_val(out) + dst;
+    if (len >= 8192 && size >= 16384) {
+      caml_release_runtime_system();
+      osmk_key_index_probe(k, r, d, min_k, max_k, shift, size, p, len, o);
+      caml_acquire_runtime_system();
+    } else {
+      osmk_key_index_probe(k, r, d, min_k, max_k, shift, size, p, len, o);
+    }
   }
-  return Val_unit;
+  CAMLreturn(Val_unit);
 }
 
 value caml_osmk_key_index_probe_byte(value *argv, int argn)
 {
   (void)argn;
-  return caml_osmk_key_index_probe(argv[0], argv[1], argv[2], Long_val(argv[3]),
-                                   Long_val(argv[4]), Long_val(argv[5]),
-                                   Long_val(argv[6]), argv[7], Long_val(argv[8]),
-                                   Long_val(argv[9]), argv[10], Long_val(argv[11]));
+  return caml_osmk_key_index_probe(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
+                                   argv[6], argv[7], argv[8], argv[9], argv[10], argv[11]);
 }
 
 value caml_osmk_dict_build_index(value data, value ends, value n_val, value slots)

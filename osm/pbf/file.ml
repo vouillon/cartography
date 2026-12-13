@@ -50,24 +50,11 @@ let read_blob ic =
       let data = really_read ic datasize "blob" in
       Some { kind; offset; data }
 
+external inflate_zlib_raw : string -> int -> int -> int -> string = "caml_pbf_inflate_zlib"
+
 let inflate s ~pos ~len ~raw_size =
-  let zs = Zlib.inflate_init true in
-  Fun.protect
-    ~finally:(fun () -> try Zlib.inflate_end zs with Zlib.Error _ -> ())
-    (fun () ->
-      let out = Bytes.create raw_size in
-      let finished, used_in, used_out =
-        try Zlib.inflate_string zs s pos len out 0 raw_size Zlib.Z_FINISH
-        with Zlib.Error (f, msg) -> Wire.malformed "zlib: %s: %s" f msg
-      in
-      if not finished then
-        Wire.malformed "zlib: data does not inflate to raw_size %d" raw_size;
-      if used_out <> raw_size then
-        Wire.malformed "zlib: inflated to %d bytes, raw_size is %d" used_out
-          raw_size;
-      if used_in <> len then
-        Wire.malformed "zlib: %d trailing bytes after the stream" (len - used_in);
-      Bytes.unsafe_to_string out)
+  try inflate_zlib_raw s pos len raw_size
+  with Failure msg -> Wire.malformed "%s" msg
 
 let decompress s =
   let c = Wire.cursor s in

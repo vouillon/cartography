@@ -741,15 +741,20 @@ let gc_params_for mem =
   let heap_bytes = max (12 lsl 20) ((Gc.quick_stat ()).heap_words * (Sys.word_size / 8)) in
   match mem with
   | Some m when m < 64 lsl 20 -> (262_144, 100, 100, 70_000)
-  | Some m when m < 4 lsl 30 ->
-      let dead_target = min (256 lsl 20) (max (48 lsl 20) (m / 8)) in
+  | Some m when m < 256 lsl 20 ->
+      let dead_target = min (128 lsl 20) (max (48 lsl 20) (m / 8)) in
       let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
       let min_max = min 524_288 (max 262_144 (m / 512)) in
       (1_048_576, maj_r, 150, min_max)
+  | Some m when m < 2 lsl 30 ->
+      let dead_target = min (256 lsl 20) (max (64 lsl 20) (m / 8)) in
+      let maj_r = max 80 (min 350 (dead_target * 100 / heap_bytes)) in
+      let min_max = min 1_048_576 (max 262_144 (m / 256)) in
+      (1_048_576, maj_r, 250, min_max)
   | _ ->
       let dead_target = 512 lsl 20 in
       let maj_r = max 100 (min 450 (dead_target * 100 / heap_bytes)) in
-      (1_048_576, maj_r, 300, 1_048_576)
+      (2_097_152, maj_r, 500, 2_097_152)
 
 let tune_gc () =
   let mem = Settings.memory () in
@@ -780,11 +785,14 @@ let tune_gc () =
   end;
   if budget_changed then begin
     Atomic.set last_tuned_mem (Some mem);
-    match mem with
-    | Some m when Option.is_none (Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_") ->
-        let thresh = min (1 lsl 20) (max (256 lsl 10) (m / 1024)) in
-        ignore (set_mmap_threshold thresh : bool)
-    | _ -> ()
+    if Option.is_none (Sys.getenv_opt "MALLOC_MMAP_THRESHOLD_") then begin
+      let thresh =
+        match mem with
+        | Some m -> min (8 lsl 20) (max (256 lsl 10) (m / 512))
+        | None -> 8 lsl 20
+      in
+      ignore (set_mmap_threshold thresh : bool)
+    end
   end
 
 let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =

@@ -2,4 +2,8 @@
  (name osm_pbf)
  (flags
   (:standard -open Prelude -alert ++poly))
+ (foreign_stubs
+  (language c)
+  (names zlib_stubs))
+ (c_library_flags (-lz))
  (libraries prelude engine_buffer engine_kernels camlzip))

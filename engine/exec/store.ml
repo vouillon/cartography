@@ -129,8 +129,12 @@ let spill t =
     t.mem <- [];
     Scratch.release t.scratch t.mem_bytes;
     t.mem_bytes <- 0;
-    if Option.is_some (Settings.memory ()) && Atomic.fetch_and_add spill_trim_counter 1 land 63 = 63 then
-      ignore (malloc_trim () : bool)
+    match Settings.memory () with
+    | Some m
+      when Budget.available () < m / 4
+           && Atomic.fetch_and_add spill_trim_counter 1 land 255 = 255 ->
+        ignore (malloc_trim () : bool)
+    | _ -> ()
   end
 
 let add_columns t (cols : Column.any array) =

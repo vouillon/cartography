@@ -70,6 +70,10 @@ module Config : sig
   val parse_size : string -> int option
   (** ["512"], ["64k"], ["64M"], ["2G"] (powers of 1024). *)
 
+  val tune_gc : unit -> unit
+  (** Applies GC and allocator tuning for the current memory budget (also run
+      automatically on {!set_memory_budget} and before queries). *)
+
   (** On its first query, the engine tunes the memory management of column buffers
       (bigarrays, short-lived). Without a memory budget, it sets the GC's
       [custom_major_ratio] to 200 (unless [OCAMLRUNPARAM] sets [M]): their memory then
