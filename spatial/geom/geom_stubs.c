@@ -90,6 +90,19 @@ extern void osmk_check_fill_i32(
     const int32_t *tris, uintptr_t t0, uintptr_t t1,
     intptr_t *out_tagged);
 
+extern intptr_t osmk_triangulate_single_ring_i32(
+    const int32_t *xs, const int32_t *ys, uintptr_t len,
+    int32_t *out_i32, uintptr_t out_cap);
+extern intptr_t osmk_triangulate_drain_i32(int32_t *out_i32, uintptr_t out_cap);
+extern void osmk_v3_pack_group_points_i32(
+    const intptr_t *order_tagged, uintptr_t g0, uintptr_t g1, uintptr_t f0_grp,
+    int64_t oxq, int64_t oyq, int32_t layout_code, int32_t raw_ring_parts,
+    const int32_t *cm, uintptr_t cs,
+    const int32_t *c_ixs, const int32_t *c_iys, const int32_t *c_parts,
+    intptr_t *anchors_tagged, intptr_t *deltas_tagged, intptr_t *part_lens_tagged,
+    uintptr_t p_start, uintptr_t dl_start, uintptr_t pl_start,
+    intptr_t *out_state_tagged);
+
 /* Helper to get a non-volatile pointer to OCaml int array elements inside
    a [@@noalloc] stub (where no GC or concurrent OCaml write to this array occurs). */
 static inline const intptr_t *int_array_cptr(value arr, mlsize_t pos)
@@ -638,4 +651,75 @@ value caml_osmg_check_fill_i32_byte(value *argv, int argn)
       argv[5], Long_val(argv[6]), Long_val(argv[7]), Long_val(argv[8]),
       argv[9], Long_val(argv[10]), Long_val(argv[11]),
       argv[12]);
+}
+
+intnat caml_osmg_triangulate_single_ring_i32(
+    value xs_ba, value ys_ba, intnat base, intnat len, value out_ba, intnat pos)
+{
+  if (len < 3) return 0;
+  const int32_t *xs = (const int32_t *)Caml_ba_data_val(xs_ba) + base;
+  const int32_t *ys = (const int32_t *)Caml_ba_data_val(ys_ba) + base;
+  int32_t *out = (int32_t *)Caml_ba_data_val(out_ba) + pos;
+  intnat cap = (intnat)Caml_ba_array_val(out_ba)->dim[0] - pos;
+  if (cap < 0) cap = 0;
+  return (intnat)osmk_triangulate_single_ring_i32(
+      xs, ys, (uintptr_t)len, out, (uintptr_t)cap);
+}
+
+value caml_osmg_triangulate_single_ring_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_triangulate_single_ring_i32(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]),
+      argv[4], Long_val(argv[5])));
+}
+
+intnat caml_osmg_triangulate_drain_i32(value out_ba, intnat pos)
+{
+  int32_t *out = (int32_t *)Caml_ba_data_val(out_ba) + pos;
+  intnat cap = (intnat)Caml_ba_array_val(out_ba)->dim[0] - pos;
+  if (cap < 0) cap = 0;
+  return (intnat)osmk_triangulate_drain_i32(out, (uintptr_t)cap);
+}
+
+value caml_osmg_triangulate_drain_i32_byte(value out_ba, value pos)
+{
+  return Val_long(caml_osmg_triangulate_drain_i32(out_ba, Long_val(pos)));
+}
+
+value caml_osmg_v3_pack_group_points_i32(
+    value order_arr, intnat g0, intnat g1, intnat f0_grp,
+    intnat oxq, intnat oyq, intnat layout_code, intnat raw_ring_parts,
+    value cm_ba, intnat cs,
+    value c_ixs_ba, value c_iys_ba, value c_parts_ba,
+    value anchors_arr, value deltas_arr, value part_lens_arr,
+    intnat p_start, intnat dl_start, intnat pl_start,
+    value out_state_arr)
+{
+  osmk_v3_pack_group_points_i32(
+      int_array_cptr(order_arr, 0), (uintptr_t)g0, (uintptr_t)g1, (uintptr_t)f0_grp,
+      (int64_t)oxq, (int64_t)oyq, (int32_t)layout_code, (int32_t)raw_ring_parts,
+      (const int32_t *)Caml_ba_data_val(cm_ba), (uintptr_t)cs,
+      (const int32_t *)Caml_ba_data_val(c_ixs_ba),
+      (const int32_t *)Caml_ba_data_val(c_iys_ba),
+      (const int32_t *)Caml_ba_data_val(c_parts_ba),
+      int_array_mptr(anchors_arr, 0),
+      int_array_mptr(deltas_arr, 0),
+      int_array_mptr(part_lens_arr, 0),
+      (uintptr_t)p_start, (uintptr_t)dl_start, (uintptr_t)pl_start,
+      int_array_mptr(out_state_arr, 0));
+  return Val_unit;
+}
+
+value caml_osmg_v3_pack_group_points_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_v3_pack_group_points_i32(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), Long_val(argv[3]),
+      Long_val(argv[4]), Long_val(argv[5]), Long_val(argv[6]), Long_val(argv[7]),
+      argv[8], Long_val(argv[9]),
+      argv[10], argv[11], argv[12],
+      argv[13], argv[14], argv[15],
+      Long_val(argv[16]), Long_val(argv[17]), Long_val(argv[18]),
+      argv[19]);
 }

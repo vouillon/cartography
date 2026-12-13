@@ -26,6 +26,26 @@ external rust_triangulate_drain : int array -> (int[@untagged]) -> (int[@untagge
   = "caml_osmg_triangulate_drain_byte" "caml_osmg_triangulate_drain"
 [@@noalloc]
 
+external rust_triangulate_single_ring_i32 :
+  Geom.int32s ->
+  Geom.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Geom.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmg_triangulate_single_ring_i32_byte" "caml_osmg_triangulate_single_ring_i32"
+[@@noalloc]
+
+external rust_triangulate_drain_i32 : Geom.int32s -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_triangulate_drain_i32_byte" "caml_osmg_triangulate_drain_i32"
+[@@noalloc]
+
+let single_ring_i32 ~xs ~ys ~base ~len ~out ~pos =
+  rust_triangulate_single_ring_i32 xs ys base len out pos
+
+let drain_i32 ~out ~pos = rust_triangulate_drain_i32 out pos
+
 let triangulate_rust ~offset (poly : Geom.Polygon.t) out =
   let n = Geom.Polygon.num_vertices poly in
   let nr = Geom.Polygon.num_rings poly in

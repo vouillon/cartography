@@ -77,3 +77,12 @@ val polygon_sub :
 
 val indices : Geom.Polygon.t -> int array
 (** Convenience: the triangles as a fresh array. *)
+
+val single_ring_i32 :
+  xs:Geom.int32s -> ys:Geom.int32s -> base:int -> len:int -> out:Geom.int32s -> pos:int -> int
+(** Triangulates a single-ring polygon [xs/ys[base .. base + len - 1]] directly into
+    [out] starting at [pos], returning indices written (>= 0) or [-needed] if [out]
+    lacks capacity (in which case resize and call {!drain_i32}). *)
+
+val drain_i32 : out:Geom.int32s -> pos:int -> int
+(** Drains buffered triangles from {!single_ring_i32} into [out] at [pos]. *)

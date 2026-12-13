@@ -1617,55 +1617,149 @@ thread_local! {
 /// Stack-allocated fast path for single-ring polygons with `3 <= len <= 64`:
 /// tracks reflex vertices in a single `u64` bitmask, avoids `EARCUT` TLS/Vec traffic,
 /// and writes tagged OCaml indices directly into `dst`. Returns `None` if pass 0 stalls
-/// (falling back to full `EarcutState` pass 1/2/split) or if `dst` is too small.
+trait TriOut {
+    fn capacity(&self) -> usize;
+    unsafe fn write_tri(&mut self, pos: usize, a: isize, b: isize, c: isize);
+}
+
+struct TaggedOut<'a>(&'a mut [isize]);
+impl<'a> TriOut for TaggedOut<'a> {
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    unsafe fn write_tri(&mut self, pos: usize, a: isize, b: isize, c: isize) {
+        unsafe {
+            *self.0.get_unchecked_mut(pos) = (a << 1) | 1;
+            *self.0.get_unchecked_mut(pos + 1) = (b << 1) | 1;
+            *self.0.get_unchecked_mut(pos + 2) = (c << 1) | 1;
+        }
+    }
+}
+
+struct I32Out<'a>(&'a mut [i32]);
+impl<'a> TriOut for I32Out<'a> {
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    unsafe fn write_tri(&mut self, pos: usize, a: isize, b: isize, c: isize) {
+        unsafe {
+            *self.0.get_unchecked_mut(pos) = a as i32;
+            *self.0.get_unchecked_mut(pos + 1) = b as i32;
+            *self.0.get_unchecked_mut(pos + 2) = c as i32;
+        }
+    }
+}
+
+/// Fast zero-allocation earcut for small single-ring polygons (`len <= 64`).
+/// Returns `None` if pass 0 stalls (falling back to full `EarcutState` pass 1/2/split)
+/// or if `dst` is too small.
 #[inline]
-fn try_triangulate_small_single_ring(
+fn try_triangulate_small_single_ring<O: TriOut>(
     xs: &[i32],
     ys: &[i32],
     r0: usize,
     r1: usize,
     offset: isize,
-    dst: &mut [isize],
+    dst: &mut O,
 ) -> Option<isize> {
     use std::mem::MaybeUninit;
     let len = r1 - r0;
-    if len < 3 || len > 64 || r1 > xs.len() || dst.len() < 3 * (len - 2) {
+    if len < 3 || len > 64 || r1 > xs.len() || dst.capacity() < 3 * (len - 2) {
         return None;
     }
     let rxs = &xs[r0..r1];
     let rys = &ys[r0..r1];
+    let base_v = r0 as isize + offset;
+    // Ultra-fast zero-array paths for non-degenerate triangles and strictly convex quads.
+    if len == 3 {
+        let (x0, y0) = (rxs[0] as i64, rys[0] as i64);
+        let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
+        let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
+        if x2 == x0 && y2 == y0 {
+            return Some(0);
+        }
+        let cross = ((x1 - x0) as i128) * ((y2 - y0) as i128)
+            - ((y1 - y0) as i128) * ((x2 - x0) as i128);
+        if cross > 0 {
+            unsafe { dst.write_tri(0, base_v + 1, base_v + 2, base_v) };
+            return Some(3);
+        } else if cross < 0 {
+            unsafe { dst.write_tri(0, base_v + 1, base_v, base_v + 2) };
+            return Some(3);
+        } else {
+            return None;
+        }
+    }
+    if len == 4 {
+        let (x0, y0) = (rxs[0] as i64, rys[0] as i64);
+        let (x3, y3) = (rxs[3] as i64, rys[3] as i64);
+        if !(x3 == x0 && y3 == y0) {
+            let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
+            let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
+            let t0 = ((x0 - x3) as i128) * ((y1 - y0) as i128)
+                - ((y0 - y3) as i128) * ((x1 - x0) as i128);
+            let t1 = ((x1 - x0) as i128) * ((y2 - y1) as i128)
+                - ((y1 - y0) as i128) * ((x2 - x1) as i128);
+            let t2 = ((x2 - x1) as i128) * ((y3 - y2) as i128)
+                - ((y2 - y1) as i128) * ((x3 - x2) as i128);
+            let t3 = ((x3 - x2) as i128) * ((y0 - y3) as i128)
+                - ((y3 - y2) as i128) * ((x0 - x3) as i128);
+            if t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0 {
+                unsafe {
+                    dst.write_tri(0, base_v + 2, base_v + 3, base_v);
+                    dst.write_tri(3, base_v, base_v + 1, base_v + 2);
+                }
+                return Some(6);
+            } else if t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0 {
+                unsafe {
+                    dst.write_tri(0, base_v + 1, base_v, base_v + 3);
+                    dst.write_tri(3, base_v + 3, base_v + 2, base_v + 1);
+                }
+                return Some(6);
+            }
+        }
+    }
     let s = ring_sign_i32(rxs, rys);
     let forward = s > 0;
     let mut px_u = [MaybeUninit::<i32>::uninit(); 64];
     let mut py_u = [MaybeUninit::<i32>::uninit(); 64];
-    let mut vi_u = [MaybeUninit::<isize>::uninit(); 64];
     let mut prev_u = [MaybeUninit::<u8>::uninit(); 64];
     let mut next_u = [MaybeUninit::<u8>::uninit(); 64];
     let last_idx = (len - 1) as u8;
-    if forward {
+    let (px, py): (&[i32], &[i32]) = if forward {
         for k in 0..len {
-            px_u[k].write(rxs[k]);
-            py_u[k].write(rys[k]);
-            vi_u[k].write((((r0 + k) as isize + offset) << 1) | 1);
             prev_u[k].write(if k == 0 { last_idx } else { (k - 1) as u8 });
             next_u[k].write(if k + 1 == len { 0 } else { (k + 1) as u8 });
         }
+        (rxs, rys)
     } else {
         for k in 0..len {
             let j = len - 1 - k;
             px_u[k].write(rxs[j]);
             py_u[k].write(rys[j]);
-            vi_u[k].write((((r0 + j) as isize + offset) << 1) | 1);
             prev_u[k].write(if k == 0 { last_idx } else { (k - 1) as u8 });
             next_u[k].write(if k + 1 == len { 0 } else { (k + 1) as u8 });
         }
-    }
-    // SAFETY: indices 0..len were all initialized above; all subsequent accesses are in 0..len.
-    let px = unsafe { std::slice::from_raw_parts(px_u.as_ptr() as *const i32, len) };
-    let py = unsafe { std::slice::from_raw_parts(py_u.as_ptr() as *const i32, len) };
-    let vi = unsafe { std::slice::from_raw_parts(vi_u.as_ptr() as *const isize, len) };
+        unsafe {
+            (
+                std::slice::from_raw_parts(px_u.as_ptr() as *const i32, len),
+                std::slice::from_raw_parts(py_u.as_ptr() as *const i32, len),
+            )
+        }
+    };
     let prev = unsafe { std::slice::from_raw_parts_mut(prev_u.as_mut_ptr() as *mut u8, len) };
     let next = unsafe { std::slice::from_raw_parts_mut(next_u.as_mut_ptr() as *mut u8, len) };
+    let v_of = |k: usize| -> isize {
+        if forward {
+            base_v + k as isize
+        } else {
+            base_v + (len - 1 - k) as isize
+        }
+    };
     let mut last = len - 1;
     if px[last] == px[0] && py[last] == py[0] {
         let pv = prev[last] as usize;
@@ -1744,9 +1838,7 @@ fn try_triangulate_small_single_ring(
         };
         if ok {
             unsafe {
-                *dst.get_unchecked_mut(out_pos) = vi[pv];
-                *dst.get_unchecked_mut(out_pos + 1) = vi[ear];
-                *dst.get_unchecked_mut(out_pos + 2) = vi[nx];
+                dst.write_tri(out_pos, v_of(pv), v_of(ear), v_of(nx));
             }
             out_pos += 3;
             let nx_next = next[nx] as usize;
@@ -1820,8 +1912,8 @@ pub unsafe extern "C" fn osmk_triangulate_polygon(
         }
         let len = r1 - r0;
         if len <= 64 && out_cap >= 3 * (len - 2) {
-            let dst = unsafe { std::slice::from_raw_parts_mut(out_tagged, out_cap) };
-            if let Some(written) = try_triangulate_small_single_ring(xs, ys, r0, r1, offset, dst) {
+            let mut dst = TaggedOut(unsafe { std::slice::from_raw_parts_mut(out_tagged, out_cap) });
+            if let Some(written) = try_triangulate_small_single_ring(xs, ys, r0, r1, offset, &mut dst) {
                 return written;
             }
         }
@@ -1842,6 +1934,218 @@ pub unsafe extern "C" fn osmk_triangulate_polygon(
         }
         len as isize
     })
+}
+
+/// Triangulate a single-ring polygon (`0..len`) directly into an `i32` buffer (zero
+/// OCaml array allocation or tagged-int copy). Returns indices written (`>= 0`), or
+/// `-needed` if `out_cap` was too small (caller resizes and calls `osmk_triangulate_drain_i32`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_triangulate_single_ring_i32(
+    xs: *const i32,
+    ys: *const i32,
+    len: usize,
+    out_i32: *mut i32,
+    out_cap: usize,
+) -> isize {
+    if len < 3 {
+        return 0;
+    }
+    let xs = unsafe { std::slice::from_raw_parts(xs, len) };
+    let ys = unsafe { std::slice::from_raw_parts(ys, len) };
+    if len <= 64 && out_cap >= 3 * (len - 2) {
+        let mut dst = I32Out(unsafe { std::slice::from_raw_parts_mut(out_i32, out_cap) });
+        if let Some(written) = try_triangulate_small_single_ring(xs, ys, 0, len, 0, &mut dst) {
+            return written;
+        }
+    }
+    let rings_tagged = [1isize, ((len as isize) << 1) | 1];
+    EARCUT.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.triangulate(xs, ys, &rings_tagged, 0);
+        let n = st.out.len();
+        if n == 0 {
+            return 0;
+        }
+        if n > out_cap {
+            return -(n as isize);
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_i32, n) };
+        for (d, &v) in dst.iter_mut().zip(st.out.iter()) {
+            *d = v as i32;
+        }
+        n as isize
+    })
+}
+
+/// Drain previously computed triangulation output directly into an `i32` buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_triangulate_drain_i32(out_i32: *mut i32, out_cap: usize) -> isize {
+    EARCUT.with(|cell| {
+        let st = cell.borrow();
+        let len = st.out.len().min(out_cap);
+        if len == 0 {
+            return 0;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_i32, len) };
+        for (d, &v) in dst.iter_mut().zip(st.out.iter().take(len)) {
+            *d = v as i32;
+        }
+        len as isize
+    })
+}
+
+/// Pack `anchors`, `deltas`, and `part_lens` for an entire v3 draw group `[g0, g1)`
+/// whose features do not need vertex-index remapping (`not need_at`).
+/// `layout_code`: 0 = Raw, 1 = Closed, 2 = Open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_v3_pack_group_points_i32(
+    order_tagged: *const isize,
+    g0: usize,
+    g1: usize,
+    f0_grp: usize,
+    oxq: i64,
+    oyq: i64,
+    layout_code: i32,
+    raw_ring_parts: i32,
+    cm: *const i32,
+    cs: usize,
+    c_ixs: *const i32,
+    c_iys: *const i32,
+    c_parts: *const i32,
+    anchors_tagged: *mut isize,
+    deltas_tagged: *mut isize,
+    part_lens_tagged: *mut isize,
+    p_start: usize,
+    dl_start: usize,
+    pl_start: usize,
+    out_state_tagged: *mut isize,
+) {
+    let o_flags = 2 * cs;
+    let o_voff = 4 * cs;
+    let o_poff = 5 * cs;
+    let mut ax: i64 = 0;
+    let mut ay: i64 = 0;
+    let mut cur_p = p_start;
+    let mut cur_dl = dl_start;
+    let mut cur_pl = pl_start;
+    unsafe {
+        if layout_code == 0 {
+            for idx in g0..g1 {
+                let fi = (*order_tagged.add(idx) >> 1) as usize;
+                let k = f0_grp + (idx - g0);
+                let v0 = *cm.add(o_voff + fi) as usize;
+                let p0 = *cm.add(o_poff + fi) as usize;
+                let np = (*cm.add(o_poff + fi + 1) as usize) - p0 - 1;
+                let mut px: i64 = 0;
+                let mut py: i64 = 0;
+                let mut first = true;
+                let part_count = if raw_ring_parts != 0 { np } else { 1 };
+                for r in 0..part_count {
+                    let a = if raw_ring_parts != 0 {
+                        *c_parts.add(p0 + r) as usize
+                    } else {
+                        *c_parts.add(p0) as usize
+                    };
+                    let e = if raw_ring_parts != 0 {
+                        *c_parts.add(p0 + r + 1) as usize
+                    } else {
+                        *c_parts.add(p0 + np) as usize
+                    };
+                    let len_p = e - a;
+                    *part_lens_tagged.add(cur_pl) = ((len_p as isize) << 1) | 1;
+                    cur_pl += 1;
+                    if len_p > 0 {
+                        let v_start = if first {
+                            let x = *c_ixs.add(v0 + a) as i64 - oxq;
+                            let y = *c_iys.add(v0 + a) as i64 - oyq;
+                            *anchors_tagged.add(2 * k) = (((x - ax) as isize) << 1) | 1;
+                            *anchors_tagged.add(2 * k + 1) = (((y - ay) as isize) << 1) | 1;
+                            ax = x;
+                            ay = y;
+                            px = x;
+                            py = y;
+                            first = false;
+                            a + 1
+                        } else {
+                            a
+                        };
+                        for v in v_start..e {
+                            let x = *c_ixs.add(v0 + v) as i64 - oxq;
+                            let y = *c_iys.add(v0 + v) as i64 - oyq;
+                            *deltas_tagged.add(cur_dl) = (((x - px) as isize) << 1) | 1;
+                            *deltas_tagged.add(cur_dl + 1) = (((y - py) as isize) << 1) | 1;
+                            cur_dl += 2;
+                            px = x;
+                            py = y;
+                        }
+                        cur_p += len_p;
+                    }
+                }
+            }
+        } else {
+            let is_open = layout_code == 2;
+            for idx in g0..g1 {
+                let fi = (*order_tagged.add(idx) >> 1) as usize;
+                let k = f0_grp + (idx - g0);
+                let closed = (*cm.add(o_flags + fi) & 1) != 0;
+                let closing = closed && is_open;
+                let extra_pts: usize = if closed { 2 } else { 1 };
+                let v0 = *cm.add(o_voff + fi) as usize;
+                let p0 = *cm.add(o_poff + fi) as usize;
+                let np = (*cm.add(o_poff + fi + 1) as usize) - p0 - 1;
+                let mut px: i64 = 0;
+                let mut py: i64 = 0;
+                let mut first = true;
+                for r in 0..np {
+                    let a = *c_parts.add(p0 + r) as usize;
+                    let e = *c_parts.add(p0 + r + 1) as usize;
+                    let len_p = e - a;
+                    let pl_val = len_p + if closing { 1 } else { 0 };
+                    *part_lens_tagged.add(cur_pl) = ((pl_val as isize) << 1) | 1;
+                    cur_pl += 1;
+                    if len_p > 0 {
+                        let v_start = if first {
+                            let x = *c_ixs.add(v0 + a) as i64 - oxq;
+                            let y = *c_iys.add(v0 + a) as i64 - oyq;
+                            *anchors_tagged.add(2 * k) = (((x - ax) as isize) << 1) | 1;
+                            *anchors_tagged.add(2 * k + 1) = (((y - ay) as isize) << 1) | 1;
+                            ax = x;
+                            ay = y;
+                            px = x;
+                            py = y;
+                            first = false;
+                            a + 1
+                        } else {
+                            a
+                        };
+                        for v in v_start..e {
+                            let x = *c_ixs.add(v0 + v) as i64 - oxq;
+                            let y = *c_iys.add(v0 + v) as i64 - oyq;
+                            *deltas_tagged.add(cur_dl) = (((x - px) as isize) << 1) | 1;
+                            *deltas_tagged.add(cur_dl + 1) = (((y - py) as isize) << 1) | 1;
+                            cur_dl += 2;
+                            px = x;
+                            py = y;
+                        }
+                        cur_p += len_p;
+                    }
+                    if closing {
+                        let x = *c_ixs.add(v0 + a) as i64 - oxq;
+                        let y = *c_iys.add(v0 + a) as i64 - oyq;
+                        *deltas_tagged.add(cur_dl) = (((x - px) as isize) << 1) | 1;
+                        *deltas_tagged.add(cur_dl + 1) = (((y - py) as isize) << 1) | 1;
+                        cur_dl += 2;
+                        px = x;
+                        py = y;
+                    }
+                    cur_p += extra_pts;
+                }
+            }
+        }
+        *out_state_tagged.add(0) = ((cur_p as isize) << 1) | 1;
+        *out_state_tagged.add(1) = ((cur_dl as isize) << 1) | 1;
+        *out_state_tagged.add(2) = ((cur_pl as isize) << 1) | 1;
+    }
 }
 
 /// Drain previously computed triangulation output after OCaml resized `out_tagged`.
@@ -6536,6 +6840,21 @@ mod small_self_intersect_tests {
             };
             assert!(written >= 0);
             assert_eq!(&out_fast[..written as usize], &expected[..], "mismatch case={case} n={}", xs.len());
+            if offset == 0 {
+                let mut out_i32 = vec![0i32; 512];
+                let w32 = unsafe {
+                    osmk_triangulate_single_ring_i32(
+                        xs.as_ptr(),
+                        ys.as_ptr(),
+                        xs.len(),
+                        out_i32.as_mut_ptr(),
+                        out_i32.len(),
+                    )
+                };
+                assert_eq!(w32, written);
+                let exp32: Vec<i32> = st.out.iter().map(|&v| v as i32).collect();
+                assert_eq!(&out_i32[..w32 as usize], &exp32[..], "i32 mismatch case={case} n={}", xs.len());
+            }
         }
     }
 

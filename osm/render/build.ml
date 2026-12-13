@@ -606,52 +606,72 @@ let ensure_i32_out (out : Engine_buffer.int32s ref) used need =
 let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s) ~v_off
     ~(rings : Engine_buffer.int32s) ~r_off ~nr_len ~polys ~poly_lo ~poly_hi ~out ~out_len =
   let module A = Bigarray.Array1 in
-  let sc = Domain.DLS.get tri_dls in
-  let scratch = sc.out in
-  Geom.Ints.clear scratch;
   let np = poly_hi - poly_lo - 1 in
   if
-    np = 1
+    np = 1 && nr_len = 2
     && Slice.Int_list.elem polys poly_lo = 0
     && Slice.Int_list.elem polys (poly_lo + 1) = 1
+    && Int32.to_int (A.unsafe_get rings r_off) = 0
   then begin
-    let nr = nr_len - 1 in
-    if nr = 1 && Int32.to_int (A.unsafe_get rings r_off) = 0 then begin
-      let len = Int32.to_int (A.unsafe_get rings (r_off + 1)) in
-      let sub_r = [| 0; len |] in
-      Triangulate.polygon_sub ~offset:0 ~xs:lons ~ys:lats ~base:v_off ~len ~rings:sub_r scratch
-    end
-    else if nr > 0 then begin
-      let v0 = Int32.to_int (A.unsafe_get rings r_off)
-      and v1 = Int32.to_int (A.unsafe_get rings (r_off + nr)) in
-      let sub_r =
-        Array.init (nr + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + k)) - v0)
+    let len = Int32.to_int (A.unsafe_get rings (r_off + 1)) in
+    if len >= 3 then begin
+      let base = !out_len in
+      let est = (3 * len) + 16 in
+      let dst = ensure_i32_out out base est in
+      let r =
+        Triangulate.single_ring_i32 ~xs:lons ~ys:lats ~base:v_off ~len ~out:dst ~pos:base
       in
-      Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
-        ~rings:sub_r scratch
+      if r >= 0 then out_len := base + r
+      else begin
+        let need = -r in
+        let dst2 = ensure_i32_out out base need in
+        let written = Triangulate.drain_i32 ~out:dst2 ~pos:base in
+        out_len := base + written
+      end
     end
   end
-  else
-    for p = 0 to np - 1 do
-      let r0 = Slice.Int_list.elem polys (poly_lo + p)
-      and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
-      let v0 = Int32.to_int (A.unsafe_get rings (r_off + r0))
-      and v1 = Int32.to_int (A.unsafe_get rings (r_off + r1)) in
-      let sub_r =
-        Array.init (r1 - r0 + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + r0 + k)) - v0)
-      in
-      Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
-        ~rings:sub_r scratch
-    done;
-  let cnt = Geom.Ints.length scratch in
-  if cnt > 0 then begin
-    let base = !out_len in
-    let dst = ensure_i32_out out base cnt in
-    let src = Geom.Ints.unsafe_ensure scratch 0 in
-    for i = 0 to cnt - 1 do
-      A.unsafe_set dst (base + i) (Int32.of_int (Array.unsafe_get src i))
-    done;
-    out_len := base + cnt
+  else begin
+    let sc = Domain.DLS.get tri_dls in
+    let scratch = sc.out in
+    Geom.Ints.clear scratch;
+    if
+      np = 1
+      && Slice.Int_list.elem polys poly_lo = 0
+      && Slice.Int_list.elem polys (poly_lo + 1) = 1
+    then begin
+      let nr = nr_len - 1 in
+      if nr > 0 then begin
+        let v0 = Int32.to_int (A.unsafe_get rings r_off)
+        and v1 = Int32.to_int (A.unsafe_get rings (r_off + nr)) in
+        let sub_r =
+          Array.init (nr + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + k)) - v0)
+        in
+        Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
+          ~rings:sub_r scratch
+      end
+    end
+    else
+      for p = 0 to np - 1 do
+        let r0 = Slice.Int_list.elem polys (poly_lo + p)
+        and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
+        let v0 = Int32.to_int (A.unsafe_get rings (r_off + r0))
+        and v1 = Int32.to_int (A.unsafe_get rings (r_off + r1)) in
+        let sub_r =
+          Array.init (r1 - r0 + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + r0 + k)) - v0)
+        in
+        Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
+          ~rings:sub_r scratch
+      done;
+    let cnt = Geom.Ints.length scratch in
+    if cnt > 0 then begin
+      let base = !out_len in
+      let dst = ensure_i32_out out base cnt in
+      let src = Geom.Ints.unsafe_ensure scratch 0 in
+      for i = 0 to cnt - 1 do
+        A.unsafe_set dst (base + i) (Int32.of_int (Array.unsafe_get src i))
+      done;
+      out_len := base + cnt
+    end
   end
 
 let triangles_sub_i32_into ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s) ~v_off ~nv

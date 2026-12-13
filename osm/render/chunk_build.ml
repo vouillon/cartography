@@ -489,6 +489,31 @@ external rust_check_fill_i32_p64 :
   = "caml_osmg_check_fill_i32_byte" "caml_osmg_check_fill_i32"
 [@@noalloc]
 
+external rust_v3_pack_group_points_i32 :
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  int array ->
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  unit
+  = "caml_osmg_v3_pack_group_points_i32_byte" "caml_osmg_v3_pack_group_points_i32"
+[@@noalloc]
+
 let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.t =
   let x0 = int_of_float bx0 and y0 = int_of_float by0 and x1 = int_of_float bx1 and y1 = int_of_float by1 in
   let oxq = Float.to_int (Float.round (float (x0 + x1) /. 2.))
@@ -612,14 +637,68 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
   in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   let pl_idx = ref 0 and dl_idx = ref 0 and mp_idx = ref 0 in
-  let at_buf = ref [||] and remap_buf = ref [||] in
+  let at_buf = ref [||] and remap_buf = ref [||] and pack_state = Array.make 3 0 in
   let groups =
     List.map
       (fun (cls, bucket, layout, has_tris, g0, g1) ->
         let p0_grp = !n_points and i0_grp = !n_indices and f0_grp = !fidx in
-        let ax = ref 0 and ay = ref 0 in
         let is_raw = match layout with Map_chunk_v3.Raw -> true | _ -> false in
         let is_open = match layout with Map_chunk_v3.Open -> true | _ -> false in
+        let all_no_need_at =
+          if not has_tris then true
+          else
+            let ok = ref true and idx = ref g0 in
+            while !ok && !idx < g1 do
+              let fi = Array.unsafe_get order !idx in
+              let nt = i32_get cm (o_toff + fi + 1) - i32_get cm (o_toff + fi) in
+              if nt > 0 then begin
+                let p0 = i32_get cm (o_poff + fi) in
+                let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
+                if not ((is_raw || np = 1) && np > 0 && i32_get c_parts p0 = 0) then ok := false
+              end;
+              incr idx
+            done;
+            !ok
+        in
+        if all_no_need_at then begin
+          let layout_code = if is_raw then 0 else if is_open then 2 else 1 in
+          rust_v3_pack_group_points_i32 order g0 g1 f0_grp oxq oyq layout_code
+            (if raw_ring_parts then 1 else 0)
+            cm cs c_ixs c_iys c_parts anchors deltas part_lens !n_points !dl_idx !pl_idx pack_state;
+          n_points := Array.unsafe_get pack_state 0;
+          dl_idx := Array.unsafe_get pack_state 1;
+          pl_idx := Array.unsafe_get pack_state 2;
+          let count = g1 - g0 in
+          fidx := f0_grp + count;
+          for idx = g0 to g1 - 1 do
+            let fi = Array.unsafe_get order idx in
+            let k = f0_grp + (idx - g0) in
+            let flags = i32_get cm (o_flags + fi) in
+            Array.unsafe_set feat_info k (flags lsr 1);
+            Array.unsafe_set feat_id k (Bigarray.Array1.unsafe_get c_id fi);
+            let p0 = i32_get cm (o_poff + fi) in
+            let np = i32_get cm (o_poff + fi + 1) - p0 - 1 in
+            let nparts = if is_raw && not raw_ring_parts then 1 else np in
+            if nparts > 1 then begin
+              Array.unsafe_set multi_parts !mp_idx (k, nparts - 1);
+              mp_idx := !mp_idx + 1
+            end;
+            if has_tris then begin
+              let t0 = i32_get cm (o_toff + fi) in
+              let nt = i32_get cm (o_toff + fi + 1) - t0 in
+              n_indices := !n_indices + nt;
+              let res =
+                if nt = 0 then Tri_codec.add_feature_i32_sub writer c_tris 0 0
+                else Tri_codec.add_feature_i32_sub writer c_tris t0 nt
+              in
+              match res with
+              | None -> if nt > 0 then coded_stats.coded <- coded_stats.coded + 1
+              | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1
+            end
+          done
+        end
+        else begin
+        let ax = ref 0 and ay = ref 0 in
         for idx = g0 to g1 - 1 do
           let fi = Array.unsafe_get order idx in
           let k = !fidx in
@@ -803,7 +882,8 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
             | None -> if nt > 0 then coded_stats.coded <- coded_stats.coded + 1
             | Some f -> coded_stats.explicit.(failure_index f) <- coded_stats.explicit.(failure_index f) + 1
           end
-        done;
+        done
+        end;
         {
           Map_chunk_v3.cls;
           bucket;
