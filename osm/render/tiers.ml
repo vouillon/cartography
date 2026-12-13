@@ -2517,16 +2517,31 @@ let transformed ?grid stats tier q =
                      end;
                      let gx = st.l_gx and gy = st.l_gy in
                      let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int in
-                     for i = 0 to nv_in - 1 do
-                       let x = round_to_int (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum)
-                       and y = fast_y_rounded ~origin:origin_y ~scale:quantum (Slice.Int_list.elem lats_v (t0 + i)) in
-                       Array.unsafe_set gx i x;
-                       Array.unsafe_set gy i y;
-                       if x < !gx0 then gx0 := x;
-                       if x > !gx1 then gx1 := x;
-                       if y < !gy0 then gy0 := y;
-                       if y > !gy1 then gy1 := y
-                     done;
+                     (match (Slice.Int_list.elems lons_v, Slice.Int_list.elems lats_v) with
+                     | Slice.Int_list.I32 lons_b, Slice.Int_list.I32 lats_b ->
+                         for i = 0 to nv_in - 1 do
+                           let lon = Int32.to_int (Bigarray.Array1.unsafe_get lons_b (l0 + i)) in
+                           let lat = Int32.to_int (Bigarray.Array1.unsafe_get lats_b (t0 + i)) in
+                           let x = round_to_int (Map_pack.x_of_lon frame lon /. quantum)
+                           and y = fast_y_rounded ~origin:origin_y ~scale:quantum lat in
+                           Array.unsafe_set gx i x;
+                           Array.unsafe_set gy i y;
+                           if x < !gx0 then gx0 := x;
+                           if x > !gx1 then gx1 := x;
+                           if y < !gy0 then gy0 := y;
+                           if y > !gy1 then gy1 := y
+                         done
+                     | _ ->
+                         for i = 0 to nv_in - 1 do
+                           let x = round_to_int (Map_pack.x_of_lon frame (Slice.Int_list.elem lons_v (l0 + i)) /. quantum)
+                           and y = fast_y_rounded ~origin:origin_y ~scale:quantum (Slice.Int_list.elem lats_v (t0 + i)) in
+                           Array.unsafe_set gx i x;
+                           Array.unsafe_set gy i y;
+                           if x < !gx0 then gx0 := x;
+                           if x > !gx1 then gx1 := x;
+                           if y < !gy0 then gy0 := y;
+                           if y > !gy1 then gy1 := y
+                         done);
                      let fill = Style.has_fill cls and stroke = Style.has_stroke cls in
                      let s = st.l_snap in
                      if not closed then begin

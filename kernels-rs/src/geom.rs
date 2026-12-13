@@ -167,17 +167,13 @@ struct ZNode {
     nextz: i32,
 }
 
-#[derive(Clone, Copy)]
-struct ReflexNode {
-    node: i32,
-    x: i32,
-    y: i32,
-}
-
 struct EarcutState {
     nodes: Vec<EarNode>,
     znodes: Vec<ZNode>,
-    reflex: Vec<ReflexNode>,
+    reflex_x: Vec<i32>,
+    reflex_y: Vec<i32>,
+    reflex_node: Vec<i32>,
+    has_avx2: bool,
     holes: Vec<i32>,
     z_nodes: Vec<i32>,
     out: Vec<isize>,
@@ -235,10 +231,17 @@ fn angle_cmp(r: (i64, i64), d1: (i64, i64), d2: (i64, i64)) -> Ordering {
 
 impl EarcutState {
     fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
         Self {
             nodes: Vec::with_capacity(64),
             znodes: Vec::new(),
-            reflex: Vec::with_capacity(32),
+            reflex_x: Vec::with_capacity(32),
+            reflex_y: Vec::with_capacity(32),
+            reflex_node: Vec::with_capacity(32),
+            has_avx2,
             holes: Vec::with_capacity(8),
             z_nodes: Vec::new(),
             out: Vec::with_capacity(128),
@@ -258,7 +261,9 @@ impl EarcutState {
     #[inline(always)]
     fn reset(&mut self, cap: usize, offset: isize, budget: i64) {
         self.nodes.clear();
-        self.reflex.clear();
+        self.reflex_x.clear();
+        self.reflex_y.clear();
+        self.reflex_node.clear();
         self.out.clear();
         if self.nodes.capacity() < cap {
             self.nodes.reserve(cap);
@@ -487,19 +492,19 @@ impl EarcutState {
     }
 
     fn rebuild_reflex(&mut self, start: i32) {
-        self.reflex.clear();
+        self.reflex_x.clear();
+        self.reflex_y.clear();
+        self.reflex_node.clear();
         let mut p = start;
         loop {
             let pu = p as usize;
             let nd = self.nodes[pu];
             if self.turn_nonpos(nd.prev, p, nd.next) {
-                let idx = self.reflex.len() as i32;
+                let idx = self.reflex_node.len() as i32;
                 self.nodes[pu].reflex_idx = idx;
-                self.reflex.push(ReflexNode {
-                    node: p,
-                    x: nd.x,
-                    y: nd.y,
-                });
+                self.reflex_x.push(nd.x);
+                self.reflex_y.push(nd.y);
+                self.reflex_node.push(p);
             } else {
                 self.nodes[pu].reflex_idx = -1;
             }
@@ -518,33 +523,41 @@ impl EarcutState {
         let old_idx = nd.reflex_idx;
         if now_reflex {
             if old_idx < 0 {
-                let idx = self.reflex.len() as i32;
+                let idx = self.reflex_node.len() as i32;
                 self.nodes[uu].reflex_idx = idx;
-                self.reflex.push(ReflexNode {
-                    node: u,
-                    x: nd.x,
-                    y: nd.y,
-                });
+                self.reflex_x.push(nd.x);
+                self.reflex_y.push(nd.y);
+                self.reflex_node.push(u);
             }
         } else if old_idx >= 0 {
-            let last = self.reflex.pop().unwrap();
+            let last_x = self.reflex_x.pop().unwrap();
+            let last_y = self.reflex_y.pop().unwrap();
+            let last_node = self.reflex_node.pop().unwrap();
             let oi = old_idx as usize;
-            if oi < self.reflex.len() {
-                self.reflex[oi] = last;
-                self.nodes[last.node as usize].reflex_idx = old_idx;
+            if oi < self.reflex_node.len() {
+                self.reflex_x[oi] = last_x;
+                self.reflex_y[oi] = last_y;
+                self.reflex_node[oi] = last_node;
+                self.nodes[last_node as usize].reflex_idx = old_idx;
             }
             self.nodes[uu].reflex_idx = -1;
         }
     }
 
-    #[inline(always)]
-    fn is_ear_reflex(&self, ear: i32, a: i32, c: i32) -> bool {
-        let na = self.nodes[a as usize];
-        let nb = self.nodes[ear as usize];
-        let nc = self.nodes[c as usize];
-        let (ax, ay) = (na.x, na.y);
-        let (bx, by) = (nb.x, nb.y);
-        let (cx, cy) = (nc.x, nc.y);
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn is_ear_reflex_avx2(
+        &self,
+        a: i32,
+        c: i32,
+        ax: i32,
+        ay: i32,
+        bx: i32,
+        by: i32,
+        cx: i32,
+        cy: i32,
+    ) -> bool {
+        use std::arch::x86_64::*;
         let x0 = ax.min(bx.min(cx));
         let x1 = ax.max(bx.max(cx));
         let y0 = ay.min(by.min(cy));
@@ -552,12 +565,91 @@ impl EarcutState {
         let (ax64, ay64) = (ax as i64, ay as i64);
         let (bx64, by64) = (bx as i64, by as i64);
         let (cx64, cy64) = (cx as i64, cy as i64);
-        for r in &self.reflex {
-            let px = r.x;
+        let vx0 = _mm256_set1_epi32(x0);
+        let vx1 = _mm256_set1_epi32(x1);
+        let vy0 = _mm256_set1_epi32(y0);
+        let vy1 = _mm256_set1_epi32(y1);
+        let rx = self.reflex_x.as_ptr();
+        let ry = self.reflex_y.as_ptr();
+        let rn = self.reflex_node.as_ptr();
+        let len = self.reflex_node.len();
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let vpx = unsafe { _mm256_loadu_si256(rx.add(i) as *const __m256i) };
+            let vpy = unsafe { _mm256_loadu_si256(ry.add(i) as *const __m256i) };
+            let oob_x = _mm256_or_si256(_mm256_cmpgt_epi32(vx0, vpx), _mm256_cmpgt_epi32(vpx, vx1));
+            let oob_y = _mm256_or_si256(_mm256_cmpgt_epi32(vy0, vpy), _mm256_cmpgt_epi32(vpy, vy1));
+            let oob = _mm256_or_si256(oob_x, oob_y);
+            let mut mask = (!_mm256_movemask_ps(_mm256_castsi256_ps(oob))) & 0xFF;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let k = i + bit;
+                let p = unsafe { *rn.add(k) };
+                if p != a && p != c {
+                    let px = unsafe { *rx.add(k) };
+                    let py = unsafe { *ry.add(k) };
+                    if !(ax == px && ay == py) {
+                        let (px64, py64) = (px as i64, py as i64);
+                        if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
+                            && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
+                            && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            i += 8;
+        }
+        while i < len {
+            let px = unsafe { *rx.add(i) };
             if px >= x0 && px <= x1 {
-                let py = r.y;
+                let py = unsafe { *ry.add(i) };
                 if py >= y0 && py <= y1 {
-                    let p = r.node;
+                    let p = unsafe { *rn.add(i) };
+                    if p != a && p != c && !(ax == px && ay == py) {
+                        let (px64, py64) = (px as i64, py as i64);
+                        if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
+                            && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
+                            && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn is_ear_reflex(&self, ear: i32, a: i32, c: i32) -> bool {
+        let na = unsafe { *self.nodes.get_unchecked(a as usize) };
+        let nb = unsafe { *self.nodes.get_unchecked(ear as usize) };
+        let nc = unsafe { *self.nodes.get_unchecked(c as usize) };
+        let (ax, ay) = (na.x, na.y);
+        let (bx, by) = (nb.x, nb.y);
+        let (cx, cy) = (nc.x, nc.y);
+        #[cfg(target_arch = "x86_64")]
+        if self.has_avx2 && self.reflex_node.len() >= 8 {
+            return unsafe { self.is_ear_reflex_avx2(a, c, ax, ay, bx, by, cx, cy) };
+        }
+        let x0 = ax.min(bx.min(cx));
+        let x1 = ax.max(bx.max(cx));
+        let y0 = ay.min(by.min(cy));
+        let y1 = ay.max(by.max(cy));
+        let (ax64, ay64) = (ax as i64, ay as i64);
+        let (bx64, by64) = (bx as i64, by as i64);
+        let (cx64, cy64) = (cx as i64, cy as i64);
+        let len = self.reflex_node.len();
+        for i in 0..len {
+            let px = unsafe { *self.reflex_x.get_unchecked(i) };
+            if px >= x0 && px <= x1 {
+                let py = unsafe { *self.reflex_y.get_unchecked(i) };
+                if py >= y0 && py <= y1 {
+                    let p = unsafe { *self.reflex_node.get_unchecked(i) };
                     if p != a && p != c && !(ax == px && ay == py) {
                         let (px64, py64) = (px as i64, py as i64);
                         if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
@@ -896,8 +988,9 @@ impl EarcutState {
             return;
         }
         self.rebuild_reflex(ear_in);
+        let hash_thresh = if self.has_avx2 { 192 } else { 48 };
         if pass == 0 {
-            if self.can_hash && self.reflex.len() > 48 {
+            if self.can_hash && self.reflex_node.len() > hash_thresh {
                 self.hashed = true;
                 self.index_curve(ear_in);
             } else {
@@ -912,9 +1005,9 @@ impl EarcutState {
             let nx = ne.next;
             let ok = if ne.reflex_idx >= 0 {
                 false
-            } else if self.reflex.is_empty() {
+            } else if self.reflex_node.is_empty() {
                 true
-            } else if self.hashed && self.reflex.len() > 48 {
+            } else if self.hashed && self.reflex_node.len() > hash_thresh {
                 self.is_ear_hashed(ear, pv, nx)
             } else {
                 self.is_ear_reflex(ear, pv, nx)
@@ -1979,22 +2072,25 @@ impl SweepState {
                 self.edges[j] = key;
             }
         } else {
-            self.edges.sort_by_key(|e| e.xmin);
+            self.edges.sort_unstable_by_key(|e| e.xmin);
         }
 
-        let edges = &self.edges;
+        let edges = self.edges.as_slice();
         let mut work: i64 = 0;
         for i in 0..n {
-            let ei = edges[i];
+            let ei = unsafe { *edges.get_unchecked(i) };
             let xmax = ei.xmax;
             let e = ei.flags_and_idx >> 2;
             let mut j = i + 1;
-            while j < n && edges[j].xmin <= xmax {
+            while j < n {
+                let ej = unsafe { *edges.get_unchecked(j) };
+                if ej.xmin > xmax {
+                    break;
+                }
                 work += 1;
                 if work > budget {
                     return -1;
                 }
-                let ej = edges[j];
                 if !(ei.ymax < ej.ymin || ej.ymax < ei.ymin) {
                     let f = ej.flags_and_idx >> 2;
                     let adjacent = (e + 1 == f)
@@ -2348,16 +2444,79 @@ impl SimplifyState {
         self.stack.clear();
         self.stack.push((i0, i1));
         while let Some((a, b)) = self.stack.pop() {
+            if a + 1 >= b {
+                continue;
+            }
             let ia = if a == n_wrap { 0 } else { a };
             let ib = if b == n_wrap { 0 } else { b };
             let mut best: isize = -1;
             let mut best_d: f64 = -1.0;
-            for i in (a + 1)..b {
-                let ii = if i == n_wrap { 0 } else { i };
-                let d = Self::badness(tol2, xs, ys, ii, ia, ib);
-                if d > best_d {
-                    best_d = d;
-                    best = i as isize;
+            if tol2 > 0.0 {
+                let ax = unsafe { *xs.get_unchecked(ia) } as i64;
+                let ay = unsafe { *ys.get_unchecked(ia) } as i64;
+                let dx = (unsafe { *xs.get_unchecked(ib) } as i64 - ax) as f64;
+                let dy = (unsafe { *ys.get_unchecked(ib) } as i64 - ay) as f64;
+                let d2 = dx * dx + dy * dy;
+                if d2 == 0.0 {
+                    for i in (a + 1)..b {
+                        let ii = if i == n_wrap { 0 } else { i };
+                        let px = (unsafe { *xs.get_unchecked(ii) } as i64 - ax) as f64;
+                        let py = (unsafe { *ys.get_unchecked(ii) } as i64 - ay) as f64;
+                        let d = px * px + py * py;
+                        if d > tol2 && d > best_d {
+                            best_d = d;
+                            best = i as isize;
+                        }
+                    }
+                } else {
+                    // Guarded fdiv: skip cr*cr/d2 whenever cr*cr is strictly below
+                    // (1 - 1e-12) * max(tol2, best_d) * d2; exact fdiv on candidates
+                    // preserves 100% IEEE-754 bit-exact winner selection.
+                    const GUARD: f64 = 1.0 - 1e-12;
+                    let mut thresh_cr2 = tol2 * d2 * GUARD;
+                    for i in (a + 1)..b {
+                        let ii = if i == n_wrap { 0 } else { i };
+                        let px = (unsafe { *xs.get_unchecked(ii) } as i64 - ax) as f64;
+                        let py = (unsafe { *ys.get_unchecked(ii) } as i64 - ay) as f64;
+                        let t = dx * px + dy * py;
+                        if t <= 0.0 {
+                            let d = px * px + py * py;
+                            if d > tol2 && d > best_d {
+                                best_d = d;
+                                best = i as isize;
+                                thresh_cr2 = best_d * d2 * GUARD;
+                            }
+                        } else if t >= d2 {
+                            let qx = px - dx;
+                            let qy = py - dy;
+                            let d = qx * qx + qy * qy;
+                            if d > tol2 && d > best_d {
+                                best_d = d;
+                                best = i as isize;
+                                thresh_cr2 = best_d * d2 * GUARD;
+                            }
+                        } else {
+                            let cr = dx * py - dy * px;
+                            let cr2 = cr * cr;
+                            if cr2 >= thresh_cr2 {
+                                let d = cr2 / d2;
+                                if d > tol2 && d > best_d {
+                                    best_d = d;
+                                    best = i as isize;
+                                    thresh_cr2 = best_d * d2 * GUARD;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in (a + 1)..b {
+                    let ii = if i == n_wrap { 0 } else { i };
+                    let d = Self::badness(tol2, xs, ys, ii, ia, ib);
+                    if d > best_d {
+                        best_d = d;
+                        best = i as isize;
+                    }
                 }
             }
             if best >= 0 {
@@ -2434,10 +2593,14 @@ pub unsafe extern "C" fn osmk_simplify_ring(
     let out = unsafe { std::slice::from_raw_parts_mut(out_tagged, n) };
     SIMPLIFY.with(|cell| {
         let mut st = cell.borrow_mut();
+        let x0 = xs[0] as i64;
+        let y0 = ys[0] as i64;
         let mut far = 0usize;
         let mut far_d = -1.0f64;
         for i in 1..n {
-            let d = SimplifyState::dist2(xs, ys, i, 0, 0);
+            let px = (unsafe { *xs.get_unchecked(i) } as i64 - x0) as f64;
+            let py = (unsafe { *ys.get_unchecked(i) } as i64 - y0) as f64;
+            let d = px * px + py * py;
             if d > far_d {
                 far_d = d;
                 far = i;

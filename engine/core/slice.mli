@@ -81,9 +81,11 @@ end
 
 (** Direct read-only view over an [int list] slice, for zero-allocation element access. *)
 module Int_list : sig
+  type elems = I64 of Engine_buffer.int64s | I32 of Engine_buffer.int32s
   type view
 
   val of_slice : int list t -> view
+  val elems : view -> elems
   val row_start : view -> int -> int
   val row_end : view -> int -> int
   val elem : view -> int -> int

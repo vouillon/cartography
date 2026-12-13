@@ -157,6 +157,8 @@ module Int_list = struct
     let sel = match s.batch with None -> None | Some b -> b.selection in
     { offsets; elems; validity = Column.validity s.column; sel; pos = s.pos }
 
+  let elems v = v.elems
+
   let physical a k =
     match a.sel with
     | None -> a.pos + k
