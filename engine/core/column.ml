@@ -1729,6 +1729,24 @@ let equality (type a) (a : a t) (b : a t) : int -> int -> bool =
       let c = comparator a b in
       fun i j -> c i j = 0
 
+let can_defer_intern dst c =
+  match dict c with
+  | None -> true
+  | Some src -> Dict.can_defer_intern ~dst ~src
+
+let rec intern_dict : type a. Dict.t -> a t -> pos:int -> len:int -> unit =
+ fun dst c ~pos ~len ->
+  if len > 0 then
+    match c.data with
+    | Strings { codes; dict } ->
+        if dict != dst then
+          Dict.intern_codes ~dst ~src:dict ~src_codes:codes ~pos ~len ?validity:c.validity ()
+    | Lists { offsets; values } ->
+        let first = Int64.to_int (A.unsafe_get offsets pos) in
+        let last = Int64.to_int (A.unsafe_get offsets (pos + len)) in
+        intern_dict dst values ~pos:first ~len:(last - first)
+    | Ints _ | Ints32 _ | Floats _ | Bools _ -> ()
+
 let with_dict d c =
   match dict c with
   | None -> c

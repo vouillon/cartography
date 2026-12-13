@@ -42,6 +42,11 @@ type t = {
           dictionary without retaining source dictionaries or touching ephemerons. *)
   mutable last_remap_len : int;
   mutable last_remap : int array;
+  mutable src_remap_dst : int;
+      (** Destination dictionary ID cached on [src] by {!intern_codes} ([-1] until bound).
+          Once bound, slots transition at most once from [-1] to [>= 0] before worker
+          tasks read them, enabling lock-free parallel {!remap_codes}. *)
+  mutable src_remap : int array;
   mutable persistent : bool;
 }
 
@@ -70,6 +75,8 @@ let create () =
     last_remap_id = -1;
     last_remap_len = 0;
     last_remap = [||];
+    src_remap_dst = -1;
+    src_remap = [||];
     persistent = false;
   }
 
@@ -98,6 +105,8 @@ let of_buffers ~data ~ends =
     last_remap_id = -1;
     last_remap_len = 0;
     last_remap = [||];
+    src_remap_dst = -1;
+    src_remap = [||];
     persistent = false;
   }
 
@@ -141,6 +150,8 @@ let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
     last_remap_id = -1;
     last_remap_len = 0;
     last_remap = [||];
+    src_remap_dst = -1;
+    src_remap = [||];
     persistent = false;
   }
 
@@ -580,6 +591,8 @@ let of_array (table : string array) =
         last_remap_id = -1;
         last_remap_len = 0;
         last_remap = [||];
+        src_remap_dst = -1;
+        src_remap = [||];
         persistent = false;
       }
     in
@@ -634,6 +647,8 @@ let of_array (table : string array) =
         last_remap_id = -1;
         last_remap_len = 0;
         last_remap = [||];
+        src_remap_dst = -1;
+        src_remap = [||];
         persistent = false;
       }
     in
@@ -727,35 +742,134 @@ let acquire_remap_unlocked ~dst ~src src_sz =
     r
   end
 
-let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
-    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
-  if len > 0 then
-    Mutex.protect dst.lock @@ fun () ->
-    let ix = index dst in
-    let src_sz = size src in
-    let add_src = make_add_src ~dst ~ix ~src in
-    let cached_hit = dst.last_remap_id = src.id in
-    if cached_hit || (len >= 16 && src_sz <= max 256 (len * 4)) then begin
-      let remap = acquire_remap_unlocked ~dst ~src src_sz in
+let can_defer_intern ~dst ~src =
+  if src == dst then true
+  else
+    let sz = size src in
+    sz <= 262_144 && (src.src_remap_dst = -1 || src.src_remap_dst = dst.id)
+
+let ensure_src_remap ~dst ~src =
+  let src_sz = size src in
+  if src.src_remap_dst = dst.id && Array.length src.src_remap >= src_sz then src.src_remap
+  else if src.src_remap_dst = -1 then begin
+    let r = Array.make src_sz (-1) in
+    src.src_remap <- r;
+    src.src_remap_dst <- dst.id;
+    r
+  end
+  else if src.src_remap_dst = dst.id then begin
+    let old = src.src_remap in
+    let r = Array.make src_sz (-1) in
+    Array.blit old 0 r 0 (Array.length old);
+    src.src_remap <- r;
+    r
+  end
+  else invalid_arg "Dict.intern_codes: source dictionary bound to another destination"
+
+let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
+    ?(validity : Engine_buffer.uint8s option) () =
+  if len > 0 && src != dst then begin
+    let remap = ensure_src_remap ~dst ~src in
+    let first_miss =
       match validity with
       | None ->
-          for k = 0 to len - 1 do
+          let rec scan k =
+            if k >= len then len
+            else
+              let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+              if Array.unsafe_get remap sc >= 0 then scan (k + 1) else k
+          in
+          scan 0
+      | Some v ->
+          let rec scan k =
+            if k >= len then len
+            else if A.unsafe_get v (pos + k) = 0 then scan (k + 1)
+            else
+              let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+              if Array.unsafe_get remap sc >= 0 then scan (k + 1) else k
+          in
+          scan 0
+    in
+    if first_miss < len then
+      Mutex.protect dst.lock @@ fun () ->
+      let ix = index dst in
+      let add_src = make_add_src ~dst ~ix ~src in
+      match validity with
+      | None ->
+          for k = first_miss to len - 1 do
             let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
-            let dc = Array.unsafe_get remap sc in
-            let dc =
-              if dc >= 0 then dc
-              else begin
-                let c = add_src sc in
-                Array.unsafe_set remap sc c;
-                c
-              end
-            in
-            A.unsafe_set dst_codes (dpos + k) (Int32.of_int dc)
+            if Array.unsafe_get remap sc < 0 then
+              Array.unsafe_set remap sc (add_src sc)
           done
       | Some v ->
-          for k = 0 to len - 1 do
-            if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
-            else begin
+          for k = first_miss to len - 1 do
+            if A.unsafe_get v (pos + k) <> 0 then begin
+              let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+              if Array.unsafe_get remap sc < 0 then
+                Array.unsafe_set remap sc (add_src sc)
+            end
+          done
+  end
+
+let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
+    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
+  if len > 0 then begin
+    (* Lock-free fast path when [src] was pre-interned into [dst] via {!intern_codes}. *)
+    let done_k =
+      if src.src_remap_dst = dst.id then
+        let remap = src.src_remap in
+        let rlen = Array.length remap in
+        match validity with
+        | None ->
+            let rec loop k =
+              if k >= len then len
+              else
+                let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+                if sc < rlen then begin
+                  let dc = Array.unsafe_get remap sc in
+                  if dc >= 0 then begin
+                    A.unsafe_set dst_codes (dpos + k) (Int32.of_int dc);
+                    loop (k + 1)
+                  end
+                  else k
+                end
+                else k
+            in
+            loop 0
+        | Some v ->
+            let rec loop k =
+              if k >= len then len
+              else if A.unsafe_get v (pos + k) = 0 then begin
+                A.unsafe_set dst_codes (dpos + k) 0l;
+                loop (k + 1)
+              end
+              else
+                let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+                if sc < rlen then begin
+                  let dc = Array.unsafe_get remap sc in
+                  if dc >= 0 then begin
+                    A.unsafe_set dst_codes (dpos + k) (Int32.of_int dc);
+                    loop (k + 1)
+                  end
+                  else k
+                end
+                else k
+            in
+            loop 0
+      else 0
+    in
+    let pos = pos + done_k and dpos = dpos + done_k and len = len - done_k in
+    if len > 0 then
+      Mutex.protect dst.lock @@ fun () ->
+      let ix = index dst in
+      let src_sz = size src in
+      let add_src = make_add_src ~dst ~ix ~src in
+      let cached_hit = dst.last_remap_id = src.id in
+      if cached_hit || (len >= 16 && src_sz <= max 256 (len * 4)) then begin
+        let remap = acquire_remap_unlocked ~dst ~src src_sz in
+        match validity with
+        | None ->
+            for k = 0 to len - 1 do
               let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
               let dc = Array.unsafe_get remap sc in
               let dc =
@@ -767,23 +881,40 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
                 end
               in
               A.unsafe_set dst_codes (dpos + k) (Int32.of_int dc)
-            end
-          done
-    end
-    else
-      match validity with
-      | None ->
-          for k = 0 to len - 1 do
-            let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
-            A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
-          done
-      | Some v ->
-          for k = 0 to len - 1 do
-            if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
-            else
+            done
+        | Some v ->
+            for k = 0 to len - 1 do
+              if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+              else begin
+                let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+                let dc = Array.unsafe_get remap sc in
+                let dc =
+                  if dc >= 0 then dc
+                  else begin
+                    let c = add_src sc in
+                    Array.unsafe_set remap sc c;
+                    c
+                  end
+                in
+                A.unsafe_set dst_codes (dpos + k) (Int32.of_int dc)
+              end
+            done
+      end
+      else
+        match validity with
+        | None ->
+            for k = 0 to len - 1 do
               let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
               A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
-          done
+            done
+        | Some v ->
+            for k = 0 to len - 1 do
+              if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+              else
+                let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
+                A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
+            done
+  end
 
 let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
     ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =

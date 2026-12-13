@@ -36,6 +36,23 @@ val of_packed_strings : data:string -> offsets:Engine_buffer.int32s -> t
 val add : t -> string -> int
 (** The code of the string, adding it if needed. *)
 
+val can_defer_intern : dst:t -> src:t -> bool
+(** Whether [src] can be pre-interned into [dst] via {!intern_codes} so subsequent
+    {!remap_codes} calls run lock-free in parallel without touching [dst.lock]. *)
+
+val intern_codes :
+  dst:t ->
+  src:t ->
+  src_codes:Engine_buffer.int32s ->
+  pos:int ->
+  len:int ->
+  ?validity:Engine_buffer.uint8s ->
+  unit ->
+  unit
+(** Interns every distinct string referenced by [src_codes] in [[pos, pos + len)] into
+    [dst] in exact first-seen order and caches the resulting code map on [src] so later
+    {!remap_codes} calls translate codes lock-free in parallel. *)
+
 val remap_codes :
   dst:t ->
   src:t ->

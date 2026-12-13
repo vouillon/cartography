@@ -108,6 +108,14 @@ val equality : 'a t -> 'a t -> int -> int -> bool
 (** [equality a b i j] is [compare_at a i b j = 0] (nulls equal to each other), with
     string codes of a shared dictionary compared as integers. *)
 
+val can_defer_intern : Dict.t -> 'a t -> bool
+(** Whether foreign strings in this column can be pre-interned via {!intern_dict} so code
+    remapping can run lock-free in parallel workers. *)
+
+val intern_dict : Dict.t -> 'a t -> pos:int -> len:int -> unit
+(** Interns strings referenced in [[pos, pos + len)] into the destination dictionary in
+    exact first-seen order without copying or rewriting the column buffers. *)
+
 val with_dict : Dict.t -> 'a t -> 'a t
 (** The same values, with every string (including inside lists) coded in the given
     dictionary, adding strings to it as needed. Returns the column itself when it already

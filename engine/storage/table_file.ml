@@ -102,13 +102,29 @@ let flush_columns w (cols : Column.any array) =
     else Queue.pop w.free_bufs
   in
   (* Intern any foreign-dictionary strings synchronously in strict column order before
-     dispatching parallel page encoding (list columns first to avoid stragglers). *)
-  let interned = Array.map (fun (Column.Any c) -> Column.Any (Column.with_dict w.dict c)) cols in
+     dispatching parallel page encoding (list columns first to avoid stragglers). When a
+     source dictionary can be pre-interned, defer the code-array rewrite itself to the
+     parallel worker domain so the coordinator allocates and copies nothing. *)
+  let prepared =
+    Array.map
+      (fun (Column.Any c as col) ->
+        match Column.dict c with
+        | Some d when d != w.dict ->
+            if Column.can_defer_intern w.dict c then begin
+              Column.intern_dict w.dict c ~pos:0 ~len:(Column.length c);
+              col
+            end
+            else Column.Any (Column.with_dict w.dict c)
+        | _ -> col)
+      cols
+  in
   let rg =
     dispatch_list_first w.columns (fun i ->
-        let (Column.Any c) = interned.(i) in
+        let (Column.Any c) = prepared.(i) in
         let buf = bufs.(i) in
-        Engine_pool.Pool.async (fun () -> Column_file.encode_page ~buf c))
+        Engine_pool.Pool.async (fun () ->
+            let c = Column.with_dict w.dict c in
+            Column_file.encode_page ~buf c))
   in
   Queue.push (rg, bufs) w.pending;
   w.groups <- w.groups + 1;
@@ -156,31 +172,43 @@ let flush_staged w =
   end
 
 let stage_slice w (cols : Column.any array) ~pos ~len =
-  (* Intern any foreign-dictionary strings synchronously in strict row order before
-     staging for parallel per-column concatenation and encoding. *)
-  let has_foreign =
-    let found = ref false in
-    for i = 0 to Array.length cols - 1 do
-      if not !found then
+  (* Intern any foreign-dictionary strings synchronously in strict row/column order before
+     staging for parallel per-column concatenation and encoding. When every foreign
+     dictionary can be pre-interned, only populate its code map here so all code rewriting
+     runs lock-free in parallel inside [flush_staged] / [flush_columns], avoiding
+     double-copying on the coordinator. *)
+  let has_foreign = ref false and all_defer = ref true in
+  for i = 0 to Array.length cols - 1 do
+    match Array.unsafe_get cols i with
+    | Column.Any c -> (
+        match Column.dict c with
+        | Some d when d != w.dict ->
+            has_foreign := true;
+            if not (Column.can_defer_intern w.dict c) then all_defer := false
+        | _ -> ())
+  done;
+  if !has_foreign then begin
+    if !all_defer then begin
+      for i = 0 to Array.length cols - 1 do
         match Array.unsafe_get cols i with
-        | Column.Any c -> (
-            match Column.dict c with Some d when d != w.dict -> found := true | _ -> ())
-    done;
-    !found
-  in
-  if has_foreign then begin
-    let interned =
-      Array.map
-        (fun (Column.Any c as col) ->
-          let full = pos = 0 && len = Column.length c in
-          match Column.dict c with
-          | Some d when d != w.dict ->
-              let s = if full then c else Column.sub c ~pos ~len in
-              Column.Any (Column.with_dict w.dict s)
-          | _ -> if full then col else Column.Any (Column.sub c ~pos ~len))
-        cols
-    in
-    w.staged <- (interned, 0, len) :: w.staged
+        | Column.Any c -> Column.intern_dict w.dict c ~pos ~len
+      done;
+      w.staged <- (cols, pos, len) :: w.staged
+    end
+    else begin
+      let interned =
+        Array.map
+          (fun (Column.Any c as col) ->
+            let full = pos = 0 && len = Column.length c in
+            match Column.dict c with
+            | Some d when d != w.dict ->
+                let s = if full then c else Column.sub c ~pos ~len in
+                Column.Any (Column.with_dict w.dict s)
+            | _ -> if full then col else Column.Any (Column.sub c ~pos ~len))
+          cols
+      in
+      w.staged <- (interned, 0, len) :: w.staged
+    end
   end
   else w.staged <- (cols, pos, len) :: w.staged;
   w.staged_rows <- w.staged_rows + len;
