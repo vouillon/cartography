@@ -31,14 +31,14 @@ let concat (chunks : Column.any array array) j =
 
 (* The sort permutation of buffered chunks, as global row numbers. *)
 let permutation (chunks : Column.any array array) keys =
-  if Array.length chunks = 1 then Permutation.sort chunks.(0) keys
+  if Array.length chunks = 1 then Permutation.sort_order chunks.(0) keys
   else
     let key_columns = Array.of_list (List.map (concat chunks) keys) in
-    Permutation.sort key_columns (List.init (List.length keys) Fun.id)
+    Permutation.sort_order key_columns (List.init (List.length keys) Fun.id)
 
 (* Emits the rows of [chunks] in [order], in batches of [batch_size]. *)
-let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Column.any array -> unit)
-    =
+let emit_sorted ~batch_size (chunks : Column.any array array) (order : Permutation.order)
+    (emit : Column.any array -> unit) =
   let nchunks = Array.length chunks in
   let starts =
     let s = Array.make (nchunks + 1) 0 in
@@ -61,7 +61,12 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
       ctz uniform 0
     else -1
   in
-  let n = Array.length order in
+  let n =
+    match order with
+    | Permutation.Identity n -> n
+    | I32 idx -> Bigarray.Array1.dim idx
+    | Arr a -> Array.length a
+  in
   let width = if nchunks = 0 then 0 else Array.length chunks.(0) in
   let gatherers =
     Array.init width (fun j ->
@@ -73,33 +78,78 @@ let emit_sorted ~batch_size (chunks : Column.any array array) order (emit : Colu
         in
         fun ~len ids offsets -> Column.Any (g ~nulls:false ~len ids offsets))
   in
-  (* Single chunk fitting in one batch: validate [order] in place without copying. *)
-  if nchunks = 1 && n > 0 && n <= batch_size then begin
-    if
-      not
-        (Engine_kernels.Active.split_chunk_order ~order ~base:0 ~len:n ~starts ~nchunks:1
-           ~uniform_shift:(-1) ~uniform:0 ~ids:[||] ~offs:order)
-    then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-    emit (Array.map (fun g -> g ~len:n [||] order) gatherers)
-  end
-  else begin
-    (* Reuse [ids]/[offsets] across all batches (including trailing partial batches). *)
-    let full_len = min batch_size n in
-    let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
-    let full_offs = Array.make full_len 0 in
-    let pos = ref 0 in
-    while !pos < n do
-      let base = !pos in
-      let len = min batch_size (n - base) in
+  match order with
+  | Permutation.Arr arr when nchunks = 1 && n > 0 && n <= batch_size ->
       if
         not
-          (Engine_kernels.Active.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift
-             ~uniform ~ids:full_ids ~offs:full_offs)
+          (Engine_kernels.Active.split_chunk_order ~order:arr ~base:0 ~len:n ~starts ~nchunks:1
+             ~uniform_shift:(-1) ~uniform:0 ~ids:[||] ~offs:arr)
       then invalid_arg "Sort_op.emit_sorted: index out of bounds";
-      emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
-      pos := base + len
-    done
-  end
+      emit (Array.map (fun g -> g ~len:n [||] arr) gatherers)
+  | Permutation.Identity _ ->
+      let full_len = min batch_size n in
+      let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
+      let full_offs = Array.make full_len 0 in
+      let pos = ref 0 in
+      let cur_chunk = ref 0 in
+      while !pos < n do
+        let base = !pos in
+        let len = min batch_size (n - base) in
+        if nchunks <= 1 then
+          for k = 0 to len - 1 do
+            Array.unsafe_set full_offs k (base + k)
+          done
+        else begin
+          let c = ref !cur_chunk in
+          let c_start = ref (Array.unsafe_get starts !c) in
+          let c_end = ref (Array.unsafe_get starts (!c + 1)) in
+          for k = 0 to len - 1 do
+            let r = base + k in
+            while r >= !c_end do
+              incr c;
+              c_start := !c_end;
+              c_end := Array.unsafe_get starts (!c + 1)
+            done;
+            Array.unsafe_set full_ids k !c;
+            Array.unsafe_set full_offs k (r - !c_start)
+          done;
+          cur_chunk := !c
+        end;
+        emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
+        pos := base + len
+      done
+  | Permutation.I32 idx ->
+      let full_len = min batch_size n in
+      let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
+      let full_offs = Array.make full_len 0 in
+      let pos = ref 0 in
+      while !pos < n do
+        let base = !pos in
+        let len = min batch_size (n - base) in
+        if
+          not
+            (Engine_kernels.Active.split_chunk_order_i32 ~order:idx ~base ~len ~starts ~nchunks
+               ~uniform_shift ~uniform ~ids:full_ids ~offs:full_offs)
+        then invalid_arg "Sort_op.emit_sorted: index out of bounds";
+        emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
+        pos := base + len
+      done
+  | Permutation.Arr arr ->
+      let full_len = min batch_size n in
+      let full_ids = if nchunks <= 1 then [||] else Array.make full_len 0 in
+      let full_offs = Array.make full_len 0 in
+      let pos = ref 0 in
+      while !pos < n do
+        let base = !pos in
+        let len = min batch_size (n - base) in
+        if
+          not
+            (Engine_kernels.Active.split_chunk_order ~order:arr ~base ~len ~starts ~nchunks
+               ~uniform_shift ~uniform ~ids:full_ids ~offs:full_offs)
+        then invalid_arg "Sort_op.emit_sorted: index out of bounds";
+        emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
+        pos := base + len
+      done
 
 (* Runs whose last row is not after the next run's first row: their concatenation is
    sorted (and stable), no merge needed. *)

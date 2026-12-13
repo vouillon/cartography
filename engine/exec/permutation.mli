@@ -7,6 +7,15 @@
     input already in order is detected in one pass. Keys with a [float] or list column
     take a stable comparison sort. *)
 
+type order =
+  | Identity of int
+  | I32 of Engine_buffer.int32s
+  | Arr of int array
+
+val sort_order : Column.any array -> int list -> order
+(** [sort_order columns keys]: the sort permutation, kept off-heap in [I32] for radix
+    sort or as [Identity n] when already sorted, avoiding an [n]-element OCaml array. *)
+
 val sort : Column.any array -> int list -> int array
 (** [sort columns keys]: the row indices in the order of the columns at positions [keys]
     (lexicographic, nulls first), equal rows in their original order. *)

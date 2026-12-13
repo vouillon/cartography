@@ -255,6 +255,10 @@ extern int32_t osmk_split_chunk_order(const int64_t *order_tagged, uintptr_t len
                                       const int64_t *starts_tagged, uintptr_t nchunks,
                                       int64_t uniform_shift, int64_t uniform,
                                       int64_t *ids_tagged, int64_t *offs_tagged);
+extern int32_t osmk_split_chunk_order_i32(const int32_t *order, uintptr_t len,
+                                          const int64_t *starts_tagged, uintptr_t nchunks,
+                                          int64_t uniform_shift, int64_t uniform,
+                                          int64_t *ids_tagged, int64_t *offs_tagged);
 extern void osmk_merge_semi_anti(const uint8_t *lx, uintptr_t lx_is_i64, const int32_t *sel,
                                  uintptr_t nrows, const uint8_t *rx, uintptr_t rx_is_i64,
                                  uintptr_t base, uintptr_t lim, uintptr_t semi, int32_t *out_sel,
@@ -2145,6 +2149,27 @@ value caml_osmk_split_chunk_order_byte(value *argv, int argn)
 {
   (void)argn;
   return Val_long(caml_osmk_split_chunk_order(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], Long_val(argv[4]),
+      Long_val(argv[5]), Long_val(argv[6]), argv[7], argv[8]));
+}
+
+intnat caml_osmk_split_chunk_order_i32(value order, intnat base, intnat len, value starts,
+                                       intnat nchunks, intnat uniform_shift, intnat uniform,
+                                       value ids, value offs)
+{
+  if (len == 0) return 1;
+  int64_t *id_p = nchunks > 1 ? (int64_t *)Op_val(ids) : NULL;
+  return (intnat)osmk_split_chunk_order_i32(
+      (const int32_t *)Caml_ba_data_val(order) + base, (uintptr_t)len,
+      (const int64_t *)Op_val(starts), (uintptr_t)nchunks,
+      (int64_t)uniform_shift, (int64_t)uniform,
+      id_p, (int64_t *)Op_val(offs));
+}
+
+value caml_osmk_split_chunk_order_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmk_split_chunk_order_i32(
       argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], Long_val(argv[4]),
       Long_val(argv[5]), Long_val(argv[6]), argv[7], argv[8]));
 }

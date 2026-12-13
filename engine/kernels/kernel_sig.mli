@@ -861,6 +861,18 @@ module type S = sig
     offs:int array ->
     bool
 
+  val split_chunk_order_i32 :
+    order:Engine_buffer.int32s ->
+    base:int ->
+    len:int ->
+    starts:int array ->
+    nchunks:int ->
+    uniform_shift:int ->
+    uniform:int ->
+    ids:int array ->
+    offs:int array ->
+    bool
+
   val merge_semi_anti :
     lx64:Engine_buffer.int64s ->
     lx32:Engine_buffer.int32s ->

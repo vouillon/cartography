@@ -135,7 +135,12 @@ let words_sorted n (words : (B.int64s * int) list) =
   in
   ok 1
 
-let radix n (words : (B.int64s * int) list) =
+type order =
+  | Identity of int
+  | I32 of Engine_buffer.int32s
+  | Arr of int array
+
+let radix_i32 n (words : (B.int64s * int) list) =
   let keys = B.create B.int64 n and idx = B.create B.int32 n in
   let tk = B.create B.int64 n and ti = B.create B.int32 n in
   for i = 0 to n - 1 do
@@ -148,7 +153,7 @@ let radix n (words : (B.int64s * int) list) =
       done;
       Engine_kernels.Active.radix_sort keys idx tk ti ~len:n ~bits)
     words;
-  Array.init n (fun j -> Int32.to_int (A.unsafe_get idx j))
+  idx
 
 let comparison (columns : Column.any array) keys n =
   let cmp = Keys.compare_on columns columns keys in
@@ -156,11 +161,11 @@ let comparison (columns : Column.any array) keys n =
   for i = 1 to n - 1 do
     if !sorted && cmp (i - 1) i > 0 then sorted := false
   done;
-  if !sorted then identity n
+  if !sorted then Identity n
   else begin
     let order = identity n in
     Array.stable_sort cmp order;
-    order
+    Arr order
   end
 
 let length (columns : Column.any array) =
@@ -171,7 +176,7 @@ let length (columns : Column.any array) =
 
 let max_radix_rows = Int32.to_int Int32.max_int
 
-let sort (columns : Column.any array) keys =
+let sort_order (columns : Column.any array) keys =
   let n = length columns in
   let fields =
     List.map
@@ -180,11 +185,20 @@ let sort (columns : Column.any array) keys =
         normalize c)
       keys
   in
-  if n <= 1 then identity n
+  if n <= 1 then Identity n
   else if n > max_radix_rows || List.exists Option.is_none fields then comparison columns keys n
   else
     let words = pack n (List.map Option.get fields) in
-    if words_sorted n words then identity n else radix n words
+    if words_sorted n words then Identity n else I32 (radix_i32 n words)
+
+let to_array = function
+  | Identity n -> identity n
+  | I32 idx ->
+      let n = A.dim idx in
+      Array.init n (fun j -> Int32.to_int (A.unsafe_get idx j))
+  | Arr a -> a
+
+let sort (columns : Column.any array) keys = to_array (sort_order columns keys)
 
 let sort_by_comparison (columns : Column.any array) keys =
-  comparison columns keys (length columns)
+  to_array (comparison columns keys (length columns))

@@ -4160,6 +4160,89 @@ pub unsafe extern "C" fn osmk_split_chunk_order(
     1
 }
 
+/// Split `order[0..len]` (untagged `i32` Bigarray) into `(ids, offsets)` (tagged OCaml ints)
+/// using `starts[0..=nchunks]`. Returns `1` on success, `0` if any index is out of `[0, total)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_split_chunk_order_i32(
+    order_ptr: *const i32,
+    len: usize,
+    starts_ptr: *const i64,
+    nchunks: usize,
+    uniform_shift: i64,
+    uniform: i64,
+    ids_ptr: *mut i64,
+    offs_ptr: *mut i64,
+) -> i32 {
+    if len == 0 {
+        return 1;
+    }
+    let order = unsafe { std::slice::from_raw_parts(order_ptr, len) };
+    let starts = unsafe { std::slice::from_raw_parts(starts_ptr, nchunks + 1) };
+    let total = starts[nchunks] >> 1;
+    let total_u = total as u64;
+
+    if nchunks == 1 {
+        let offs = unsafe { std::slice::from_raw_parts_mut(offs_ptr, len) };
+        for k in 0..len {
+            let r = order[k] as i64;
+            if (r as u64) >= total_u {
+                return 0;
+            }
+            offs[k] = (r << 1) | 1;
+        }
+        return 1;
+    }
+
+    let ids = unsafe { std::slice::from_raw_parts_mut(ids_ptr, len) };
+    let offs = unsafe { std::slice::from_raw_parts_mut(offs_ptr, len) };
+    if uniform_shift >= 0 {
+        let sh = uniform_shift as u32;
+        let mask = (1u64 << sh) - 1;
+        for k in 0..len {
+            let r = order[k] as i64;
+            if (r as u64) >= total_u {
+                return 0;
+            }
+            let ru = r as u64;
+            ids[k] = (((ru >> sh) as i64) << 1) | 1;
+            offs[k] = (((ru & mask) as i64) << 1) | 1;
+        }
+    } else if uniform > 0 {
+        let u = uniform as u64;
+        for k in 0..len {
+            let r = order[k] as i64;
+            if (r as u64) >= total_u {
+                return 0;
+            }
+            let ru = r as u64;
+            let c = ru / u;
+            ids[k] = ((c as i64) << 1) | 1;
+            offs[k] = (((ru - c * u) as i64) << 1) | 1;
+        }
+    } else {
+        let hi0 = nchunks - 1;
+        for k in 0..len {
+            let r = order[k] as i64;
+            if (r as u64) >= total_u {
+                return 0;
+            }
+            let r_tag = (r << 1) | 1;
+            let mut lo = 0usize;
+            let mut hi = hi0;
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1;
+                let le = unsafe { *starts.get_unchecked(mid) } <= r_tag;
+                lo = if le { mid } else { lo };
+                hi = if le { hi } else { mid - 1 };
+            }
+            let st = unsafe { *starts.get_unchecked(lo) };
+            ids[k] = ((lo as i64) << 1) | 1;
+            offs[k] = (r_tag - st) | 1;
+        }
+    }
+    1
+}
+
 #[inline(always)]
 fn gallop_i64(rx: &[i64], base: usize, lim: usize, p0: usize, lv: i64) -> usize {
     let mut p = p0;

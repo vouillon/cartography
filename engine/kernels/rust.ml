@@ -1810,6 +1810,19 @@ external split_chunk_order_unsafe :
   (int[@untagged]) = "caml_osmk_split_chunk_order_byte" "caml_osmk_split_chunk_order"
 [@@noalloc]
 
+external split_chunk_order_i32_unsafe :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  (int[@untagged]) = "caml_osmk_split_chunk_order_i32_byte" "caml_osmk_split_chunk_order_i32"
+[@@noalloc]
+
 external merge_semi_anti_unsafe :
   Engine_buffer.int64s ->
   Engine_buffer.int32s ->
@@ -1881,6 +1894,15 @@ let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform
   if nchunks > 1 && Array.length ids < len then invalid_arg "split_chunk_order: ids";
   if Array.length offs < len then invalid_arg "split_chunk_order: offs";
   split_chunk_order_unsafe order base len starts nchunks uniform_shift uniform ids offs <> 0
+
+let split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
+  if base < 0 || len < 0 || base + len > Bigarray.Array1.dim order then
+    invalid_arg "split_chunk_order_i32: order range";
+  if nchunks < 1 || Array.length starts < nchunks + 1 then
+    invalid_arg "split_chunk_order_i32: starts";
+  if nchunks > 1 && Array.length ids < len then invalid_arg "split_chunk_order_i32: ids";
+  if Array.length offs < len then invalid_arg "split_chunk_order_i32: offs";
+  split_chunk_order_i32_unsafe order base len starts nchunks uniform_shift uniform ids offs <> 0
 
 let merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
     ~semi ~out_sel ~state =

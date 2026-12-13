@@ -1607,6 +1607,121 @@ fn check_n3_n4_fast(
     0
 }
 
+const SMALL_SELF_INTERSECT_MAX: usize = 16;
+
+/// Stack-based pairwise self-intersection check for small rings (`5 <= n <= 16`)
+/// whose adjacent spikes have already been ruled out and whose default budget
+/// (`64*n + 1024`) cannot be exceeded.
+#[inline]
+fn check_small_nonconvex(xs: &[i64], ys: &[i64]) -> i32 {
+    let n = xs.len();
+    debug_assert!(n >= 5 && n <= SMALL_SELF_INTERSECT_MAX);
+    let mut xmin = [0i64; SMALL_SELF_INTERSECT_MAX];
+    let mut xmax = [0i64; SMALL_SELF_INTERSECT_MAX];
+    let mut ymin = [0i64; SMALL_SELF_INTERSECT_MAX];
+    let mut ymax = [0i64; SMALL_SELF_INTERSECT_MAX];
+    for e in 0..n {
+        let e1 = if e + 1 < n { e + 1 } else { 0 };
+        let ax = xs[e];
+        let ay = ys[e];
+        let bx = xs[e1];
+        let by = ys[e1];
+        if ax <= bx {
+            xmin[e] = ax;
+            xmax[e] = bx;
+        } else {
+            xmin[e] = bx;
+            xmax[e] = ax;
+        }
+        if ay <= by {
+            ymin[e] = ay;
+            ymax[e] = by;
+        } else {
+            ymin[e] = by;
+            ymax[e] = ay;
+        }
+    }
+    for e in 0..n - 2 {
+        let ex0 = xmin[e];
+        let ex1 = xmax[e];
+        let ey0 = ymin[e];
+        let ey1 = ymax[e];
+        let ax = xs[e];
+        let ay = ys[e];
+        let bx = xs[e + 1];
+        let by = ys[e + 1];
+        let f_end = if e == 0 { n - 1 } else { n };
+        for f in e + 2..f_end {
+            if ex0 <= xmax[f] && xmin[f] <= ex1 && ey0 <= ymax[f] && ymin[f] <= ey1 {
+                let f1 = if f + 1 < n { f + 1 } else { 0 };
+                if segments_intersect_no_bbox(ax, ay, bx, by, xs[f], ys[f], xs[f1], ys[f1]) {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[inline]
+fn check_ring_i64_small(xs: &[i64], ys: &[i64], budget: i64) -> Option<i32> {
+    let n = xs.len();
+    if n < 3 {
+        return Some(0);
+    }
+    if budget < 0 && n == 3 {
+        return Some(if orient(xs[0], ys[0], xs[1], ys[1], xs[2], ys[2]) == 0 {
+            1
+        } else {
+            0
+        });
+    }
+    if budget < 0 && n == 4 {
+        return Some(check_n3_n4_fast(
+            xs[0], ys[0], xs[1], ys[1], xs[2], ys[2], xs[3], ys[3],
+        ));
+    }
+    let mut ax = xs[0];
+    let mut ay = ys[0];
+    let mut bx = xs[1];
+    let mut by = ys[1];
+    let x_last = xs[n - 1];
+    let y_last = ys[n - 1];
+    let mut prev_dir = (ax > x_last) || (ax == x_last && ay > y_last);
+    let mut all_pos = true;
+    let mut all_neg = true;
+    let mut reversals: u32 = 0;
+    for e in 0..n {
+        let c_idx = if e + 2 < n { e + 2 } else { e + 2 - n };
+        let cx = xs[c_idx];
+        let cy = ys[c_idx];
+        let o = orient(ax, ay, bx, by, cx, cy);
+        if adj_spike(ax, ay, bx, by, cx, cy, o) {
+            return Some(1);
+        }
+        all_pos &= o > 0;
+        all_neg &= o < 0;
+        let dir = (bx > ax) || (bx == ax && by > ay);
+        if dir != prev_dir {
+            reversals += 1;
+            prev_dir = dir;
+        }
+        ax = bx;
+        ay = by;
+        bx = cx;
+        by = cy;
+    }
+    if budget < 0 {
+        if (all_pos || all_neg) && reversals == 2 {
+            return Some(0);
+        }
+        if n <= SMALL_SELF_INTERSECT_MAX {
+            return Some(check_small_nonconvex(xs, ys));
+        }
+    }
+    None
+}
+
 struct SweepState {
     xs: Vec<i64>,
     ys: Vec<i64>,
@@ -1743,6 +1858,18 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_tagged(
         );
     }
 
+    if budget < 0 && n <= SMALL_SELF_INTERSECT_MAX {
+        let mut xs_buf = [0i64; SMALL_SELF_INTERSECT_MAX];
+        let mut ys_buf = [0i64; SMALL_SELF_INTERSECT_MAX];
+        for i in 0..n {
+            xs_buf[i] = (xs_in[i] >> 1) as i64;
+            ys_buf[i] = (ys_in[i] >> 1) as i64;
+        }
+        if let Some(res) = check_ring_i64_small(&xs_buf[..n], &ys_buf[..n], budget) {
+            return res;
+        }
+    }
+
     // Single-pass adjacent-spike + strict convexity check directly on input slices.
     let x_last = (xs_in[n - 1] >> 1) as i64;
     let y_last = (ys_in[n - 1] >> 1) as i64;
@@ -1812,6 +1939,38 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
     }
     let xs_in = unsafe { std::slice::from_raw_parts(xs, n0) };
     let ys_in = unsafe { std::slice::from_raw_parts(ys, n0) };
+    if n0 <= SMALL_SELF_INTERSECT_MAX + 1 {
+        let mut xs_buf = [0i64; SMALL_SELF_INTERSECT_MAX + 1];
+        let mut ys_buf = [0i64; SMALL_SELF_INTERSECT_MAX + 1];
+        let mut n = 0usize;
+        for i in 0..n0 {
+            let x = xs_in[i] as i64;
+            let y = ys_in[i] as i64;
+            if n == 0 || xs_buf[n - 1] != x || ys_buf[n - 1] != y {
+                xs_buf[n] = x;
+                ys_buf[n] = y;
+                n += 1;
+            }
+        }
+        while n > 1 && xs_buf[0] == xs_buf[n - 1] && ys_buf[0] == ys_buf[n - 1] {
+            n -= 1;
+        }
+        if let Some(res) = check_ring_i64_small(&xs_buf[..n], &ys_buf[..n], budget) {
+            return res;
+        }
+        return SWEEP.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.edges.clear();
+            st.edges.reserve(n);
+            for e in 0..n - 1 {
+                st.edges
+                    .push(make_sweep_edge(xs_buf[e], ys_buf[e], xs_buf[e + 1], ys_buf[e + 1], e));
+            }
+            st.edges
+                .push(make_sweep_edge(xs_buf[n - 1], ys_buf[n - 1], xs_buf[0], ys_buf[0], n - 1));
+            st.run_sweep_edges(n, budget)
+        });
+    }
     SWEEP.with(|cell| {
         let mut st = cell.borrow_mut();
         st.xs.clear();
@@ -1884,6 +2043,9 @@ pub unsafe extern "C" fn osmk_ring_self_intersects_i32(
         }
         if budget < 0 && (all_pos || all_neg) && reversals == 2 {
             return 0;
+        }
+        if budget < 0 && n <= SMALL_SELF_INTERSECT_MAX {
+            return check_small_nonconvex(&st.xs[..n], &st.ys[..n]);
         }
 
         st.edges.clear();
@@ -3361,4 +3523,94 @@ pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i64_batch(
         dst[i] = interleave_scalar(i1, i0);
     }
     1
+}
+
+#[cfg(test)]
+mod small_self_intersect_tests {
+    use super::*;
+
+    #[test]
+    fn small_nonconvex_matches_sweep() {
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut st = SweepState::new();
+        for _ in 0..5000 {
+            let n = 3 + (next_u64() as usize % 16); // 3..18
+            let span = match next_u64() % 3 {
+                0 => 6i64,
+                1 => 25i64,
+                _ => 10_000i64,
+            };
+            let mut xs_i32 = Vec::with_capacity(n + 1);
+            let mut ys_i32 = Vec::with_capacity(n + 1);
+            for _ in 0..n {
+                xs_i32.push(((next_u64() % (span as u64)) as i64 - span / 2) as i32);
+                ys_i32.push(((next_u64() % (span as u64)) as i64 - span / 2) as i32);
+            }
+            if next_u64() % 2 == 0 {
+                xs_i32.push(xs_i32[0]);
+                ys_i32.push(ys_i32[0]);
+            }
+            // Reference via SweepState (with explicit large budget to bypass fast paths).
+            st.xs.clear();
+            st.ys.clear();
+            for i in 0..xs_i32.len() {
+                let x = xs_i32[i] as i64;
+                let y = ys_i32[i] as i64;
+                if st.xs.is_empty() || *st.xs.last().unwrap() != x || *st.ys.last().unwrap() != y {
+                    st.xs.push(x);
+                    st.ys.push(y);
+                }
+            }
+            while st.xs.len() > 1
+                && st.xs[0] == *st.xs.last().unwrap()
+                && st.ys[0] == *st.ys.last().unwrap()
+            {
+                st.xs.pop();
+                st.ys.pop();
+            }
+            let m = st.xs.len();
+            let expected = if m < 3 {
+                0
+            } else {
+                let mut spike = false;
+                for e in 0..m {
+                    let b = (e + 1) % m;
+                    let c = (e + 2) % m;
+                    let o = orient(st.xs[e], st.ys[e], st.xs[b], st.ys[b], st.xs[c], st.ys[c]);
+                    if adj_spike(st.xs[e], st.ys[e], st.xs[b], st.ys[b], st.xs[c], st.ys[c], o) {
+                        spike = true;
+                        break;
+                    }
+                }
+                if spike {
+                    1
+                } else {
+                    st.edges.clear();
+                    for e in 0..m {
+                        let e1 = (e + 1) % m;
+                        st.edges.push(make_sweep_edge(
+                            st.xs[e], st.ys[e], st.xs[e1], st.ys[e1], e,
+                        ));
+                    }
+                    st.run_sweep_edges(m, -1)
+                }
+            };
+            let got_i32 = unsafe {
+                osmk_ring_self_intersects_i32(xs_i32.as_ptr(), ys_i32.as_ptr(), xs_i32.len(), -1)
+            };
+            assert_eq!(got_i32, expected, "i32 mismatch for n={m}");
+            let xs_tag: Vec<isize> = st.xs.iter().map(|&v| ((v as isize) << 1) | 1).collect();
+            let ys_tag: Vec<isize> = st.ys.iter().map(|&v| ((v as isize) << 1) | 1).collect();
+            let got_tag = unsafe {
+                osmk_ring_self_intersects_tagged(xs_tag.as_ptr(), ys_tag.as_ptr(), m, -1)
+            };
+            assert_eq!(got_tag, expected, "tagged mismatch for n={m}");
+        }
+    }
 }

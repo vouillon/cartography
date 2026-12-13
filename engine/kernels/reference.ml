@@ -2464,6 +2464,73 @@ let split_chunk_order ~(order : int array) ~base ~len ~(starts : int array) ~nch
   end;
   !ok
 
+let split_chunk_order_i32 ~(order : Engine_buffer.int32s) ~base ~len ~(starts : int array) ~nchunks
+    ~uniform_shift ~uniform ~(ids : int array) ~(offs : int array) =
+  if base < 0 || len < 0 || base + len > A.dim order then
+    invalid_arg "split_chunk_order_i32: order range";
+  if nchunks < 1 || Array.length starts < nchunks + 1 then
+    invalid_arg "split_chunk_order_i32: starts";
+  if nchunks > 1 && Array.length ids < len then invalid_arg "split_chunk_order_i32: ids";
+  if Array.length offs < len then invalid_arg "split_chunk_order_i32: offs";
+  let total = Array.unsafe_get starts nchunks in
+  let ok = ref true in
+  if nchunks = 1 then begin
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Int32.to_int (A.unsafe_get order (base + !k)) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        Array.unsafe_set offs !k r;
+        incr k
+      end
+    done
+  end
+  else if uniform_shift >= 0 then begin
+    let mask = uniform - 1 in
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Int32.to_int (A.unsafe_get order (base + !k)) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        Array.unsafe_set ids !k (r lsr uniform_shift);
+        Array.unsafe_set offs !k (r land mask);
+        incr k
+      end
+    done
+  end
+  else if uniform > 0 then begin
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Int32.to_int (A.unsafe_get order (base + !k)) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        let c = r / uniform in
+        Array.unsafe_set ids !k c;
+        Array.unsafe_set offs !k (r - (c * uniform));
+        incr k
+      end
+    done
+  end
+  else begin
+    let k = ref 0 in
+    while !ok && !k < len do
+      let r = Int32.to_int (A.unsafe_get order (base + !k)) in
+      if r < 0 || r >= total then ok := false
+      else begin
+        let lo = ref 0 and hi = ref (nchunks - 1) in
+        while !lo < !hi do
+          let mid = (!lo + !hi + 1) lsr 1 in
+          if Array.unsafe_get starts mid <= r then lo := mid else hi := mid - 1
+        done;
+        let c = !lo in
+        Array.unsafe_set ids !k c;
+        Array.unsafe_set offs !k (r - Array.unsafe_get starts c);
+        incr k
+      end
+    done
+  end;
+  !ok
+
 let merge_semi_anti ~(lx64 : Engine_buffer.int64s) ~(lx32 : Engine_buffer.int32s) ~lx_is_i64
     ~(sel : Engine_buffer.int32s) ~has_sel ~nrows ~(rx64 : Engine_buffer.int64s)
     ~(rx32 : Engine_buffer.int32s) ~rx_is_i64 ~base ~lim ~semi ~(out_sel : Engine_buffer.int32s)

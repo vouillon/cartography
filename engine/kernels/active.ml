@@ -645,6 +645,15 @@ let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform
   | Rust ->
       Rust.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs
 
+let split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
+  match !impl with
+  | Ocaml ->
+      Reference.split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform
+        ~ids ~offs
+  | Rust ->
+      Rust.split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids
+        ~offs
+
 let merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
     ~semi ~out_sel ~state =
   match !impl with
