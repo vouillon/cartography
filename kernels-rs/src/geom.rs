@@ -538,44 +538,6 @@ impl EarcutState {
     }
 
     #[inline(always)]
-    fn is_ear_small(&self, ear: i32, a: i32, c: i32) -> bool {
-        let na = self.nodes[a as usize];
-        let nb = self.nodes[ear as usize];
-        let nc = self.nodes[c as usize];
-        let (ax64, ay64) = (na.x as i64, na.y as i64);
-        let (bx64, by64) = (nb.x as i64, nb.y as i64);
-        let (cx64, cy64) = (nc.x as i64, nc.y as i64);
-        if turn_nonpos_i64(ax64, ay64, bx64, by64, cx64, cy64) {
-            return false;
-        }
-        let x0 = na.x.min(nb.x.min(nc.x));
-        let x1 = na.x.max(nb.x.max(nc.x));
-        let y0 = na.y.min(nb.y.min(nc.y));
-        let y1 = na.y.max(nb.y.max(nc.y));
-        let mut p = nc.next;
-        while p != a {
-            let np = self.nodes[p as usize];
-            if np.x >= x0
-                && np.x <= x1
-                && np.y >= y0
-                && np.y <= y1
-                && !(na.x == np.x && na.y == np.y)
-            {
-                let (px64, py64) = (np.x as i64, np.y as i64);
-                if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
-                    && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
-                    && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
-                    && self.turn_nonpos(np.prev, p, np.next)
-                {
-                    return false;
-                }
-            }
-            p = np.next;
-        }
-        true
-    }
-
-    #[inline(always)]
     fn is_ear_reflex(&self, ear: i32, a: i32, c: i32) -> bool {
         let na = self.nodes[a as usize];
         let nb = self.nodes[ear as usize];
@@ -827,20 +789,88 @@ impl EarcutState {
         if n0.prev == n0.next {
             return;
         }
-        if !self.can_hash && self.nodes.len() <= 20 {
+        if !self.can_hash && self.nodes.len() <= 64 {
             self.hashed = false;
+            let mut reflex_mask: u64 = 0;
+            let mut u = ear_in;
+            loop {
+                let nu = unsafe { *self.nodes.get_unchecked(u as usize) };
+                if self.turn_nonpos(nu.prev, u, nu.next) {
+                    reflex_mask |= 1u64 << (u as u32);
+                }
+                u = nu.next;
+                if u == ear_in {
+                    break;
+                }
+            }
             let mut ear = ear_in;
             let mut stop = ear_in;
-            while self.nodes[ear as usize].prev != self.nodes[ear as usize].next {
-                let ne = self.nodes[ear as usize];
+            while unsafe {
+                let ne = *self.nodes.get_unchecked(ear as usize);
+                ne.prev != ne.next
+            } {
+                let ne = unsafe { *self.nodes.get_unchecked(ear as usize) };
                 let pv = ne.prev;
                 let nx = ne.next;
-                if self.is_ear_small(ear, pv, nx) {
+                let ok = if (reflex_mask & (1u64 << (ear as u32))) != 0 {
+                    false
+                } else {
+                    let mut cand = reflex_mask & !((1u64 << (pv as u32)) | (1u64 << (nx as u32)));
+                    if cand == 0 {
+                        true
+                    } else {
+                        let na = unsafe { *self.nodes.get_unchecked(pv as usize) };
+                        let nc = unsafe { *self.nodes.get_unchecked(nx as usize) };
+                        let (ax, ay) = (na.x, na.y);
+                        let (bx, by) = (ne.x, ne.y);
+                        let (cx, cy) = (nc.x, nc.y);
+                        let x0 = ax.min(bx.min(cx));
+                        let x1 = ax.max(bx.max(cx));
+                        let y0 = ay.min(by.min(cy));
+                        let y1 = ay.max(by.max(cy));
+                        let (ax64, ay64) = (ax as i64, ay as i64);
+                        let (bx64, by64) = (bx as i64, by as i64);
+                        let (cx64, cy64) = (cx as i64, cy as i64);
+                        let mut good = true;
+                        while cand != 0 {
+                            let p = cand.trailing_zeros() as usize;
+                            cand &= cand - 1;
+                            let np = unsafe { *self.nodes.get_unchecked(p) };
+                            let px = np.x;
+                            if px >= x0 && px <= x1 {
+                                let py = np.y;
+                                if py >= y0 && py <= y1 && !(ax == px && ay == py) {
+                                    let (px64, py64) = (px as i64, py as i64);
+                                    if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
+                                        && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
+                                        && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
+                                    {
+                                        good = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        good
+                    }
+                };
+                if ok {
                     self.emit(pv, ear, nx);
-                    let nx_next = self.nodes[nx as usize].next;
+                    let nx_next = unsafe { self.nodes.get_unchecked(nx as usize).next };
                     self.remove_node(ear);
                     if pv == nx_next {
                         break;
+                    }
+                    let pv_prev = unsafe { self.nodes.get_unchecked(pv as usize).prev };
+                    if self.turn_nonpos(pv_prev, pv, nx) {
+                        reflex_mask |= 1u64 << (pv as u32);
+                    } else {
+                        reflex_mask &= !(1u64 << (pv as u32));
+                    }
+                    if self.turn_nonpos(pv, nx, nx_next) {
+                        reflex_mask |= 1u64 << (nx as u32);
+                    } else {
+                        reflex_mask &= !(1u64 << (nx as u32));
                     }
                     ear = nx_next;
                     stop = ear;
@@ -1491,6 +1521,184 @@ thread_local! {
     static EARCUT: RefCell<EarcutState> = RefCell::new(EarcutState::new());
 }
 
+/// Stack-allocated fast path for single-ring polygons with `3 <= len <= 64`:
+/// tracks reflex vertices in a single `u64` bitmask, avoids `EARCUT` TLS/Vec traffic,
+/// and writes tagged OCaml indices directly into `dst`. Returns `None` if pass 0 stalls
+/// (falling back to full `EarcutState` pass 1/2/split) or if `dst` is too small.
+#[inline]
+fn try_triangulate_small_single_ring(
+    xs: &[i32],
+    ys: &[i32],
+    r0: usize,
+    r1: usize,
+    offset: isize,
+    dst: &mut [isize],
+) -> Option<isize> {
+    use std::mem::MaybeUninit;
+    let len = r1 - r0;
+    if len < 3 || len > 64 || r1 > xs.len() || dst.len() < 3 * (len - 2) {
+        return None;
+    }
+    let rxs = &xs[r0..r1];
+    let rys = &ys[r0..r1];
+    let s = ring_sign_i32(rxs, rys);
+    let forward = s > 0;
+    let mut px_u = [MaybeUninit::<i32>::uninit(); 64];
+    let mut py_u = [MaybeUninit::<i32>::uninit(); 64];
+    let mut vi_u = [MaybeUninit::<isize>::uninit(); 64];
+    let mut prev_u = [MaybeUninit::<u8>::uninit(); 64];
+    let mut next_u = [MaybeUninit::<u8>::uninit(); 64];
+    let last_idx = (len - 1) as u8;
+    if forward {
+        for k in 0..len {
+            px_u[k].write(rxs[k]);
+            py_u[k].write(rys[k]);
+            vi_u[k].write((((r0 + k) as isize + offset) << 1) | 1);
+            prev_u[k].write(if k == 0 { last_idx } else { (k - 1) as u8 });
+            next_u[k].write(if k + 1 == len { 0 } else { (k + 1) as u8 });
+        }
+    } else {
+        for k in 0..len {
+            let j = len - 1 - k;
+            px_u[k].write(rxs[j]);
+            py_u[k].write(rys[j]);
+            vi_u[k].write((((r0 + j) as isize + offset) << 1) | 1);
+            prev_u[k].write(if k == 0 { last_idx } else { (k - 1) as u8 });
+            next_u[k].write(if k + 1 == len { 0 } else { (k + 1) as u8 });
+        }
+    }
+    // SAFETY: indices 0..len were all initialized above; all subsequent accesses are in 0..len.
+    let px = unsafe { std::slice::from_raw_parts(px_u.as_ptr() as *const i32, len) };
+    let py = unsafe { std::slice::from_raw_parts(py_u.as_ptr() as *const i32, len) };
+    let vi = unsafe { std::slice::from_raw_parts(vi_u.as_ptr() as *const isize, len) };
+    let prev = unsafe { std::slice::from_raw_parts_mut(prev_u.as_mut_ptr() as *mut u8, len) };
+    let next = unsafe { std::slice::from_raw_parts_mut(next_u.as_mut_ptr() as *mut u8, len) };
+    let mut last = len - 1;
+    if px[last] == px[0] && py[last] == py[0] {
+        let pv = prev[last] as usize;
+        let nx = next[last] as usize;
+        next[pv] = nx as u8;
+        prev[nx] = pv as u8;
+        last = nx;
+    }
+    if prev[last] == next[last] {
+        return Some(0);
+    }
+    let mut reflex_mask: u64 = 0;
+    let mut u = last;
+    loop {
+        let pv = prev[u] as usize;
+        let nx = next[u] as usize;
+        if turn_nonpos_i64(
+            px[pv] as i64,
+            py[pv] as i64,
+            px[u] as i64,
+            py[u] as i64,
+            px[nx] as i64,
+            py[nx] as i64,
+        ) {
+            reflex_mask |= 1u64 << u;
+        }
+        u = nx;
+        if u == last {
+            break;
+        }
+    }
+    let mut ear = last;
+    let mut stop = last;
+    let mut out_pos = 0usize;
+    while prev[ear] != next[ear] {
+        let pv = prev[ear] as usize;
+        let nx = next[ear] as usize;
+        let ok = if (reflex_mask & (1u64 << ear)) != 0 {
+            false
+        } else {
+            let mut cand = reflex_mask & !((1u64 << pv) | (1u64 << nx));
+            if cand == 0 {
+                true
+            } else {
+                let (ax, ay) = (px[pv], py[pv]);
+                let (bx, by) = (px[ear], py[ear]);
+                let (cx, cy) = (px[nx], py[nx]);
+                let x0 = ax.min(bx.min(cx));
+                let x1 = ax.max(bx.max(cx));
+                let y0 = ay.min(by.min(cy));
+                let y1 = ay.max(by.max(cy));
+                let (ax64, ay64) = (ax as i64, ay as i64);
+                let (bx64, by64) = (bx as i64, by as i64);
+                let (cx64, cy64) = (cx as i64, cy as i64);
+                let mut good = true;
+                while cand != 0 {
+                    let p = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    let qx = px[p];
+                    if qx >= x0 && qx <= x1 {
+                        let qy = py[p];
+                        if qy >= y0 && qy <= y1 && !(ax == qx && ay == qy) {
+                            let (px64, py64) = (qx as i64, qy as i64);
+                            if turn_nonneg_i64(ax64, ay64, bx64, by64, px64, py64)
+                                && turn_nonneg_i64(bx64, by64, cx64, cy64, px64, py64)
+                                && turn_nonneg_i64(cx64, cy64, ax64, ay64, px64, py64)
+                            {
+                                good = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                good
+            }
+        };
+        if ok {
+            unsafe {
+                *dst.get_unchecked_mut(out_pos) = vi[pv];
+                *dst.get_unchecked_mut(out_pos + 1) = vi[ear];
+                *dst.get_unchecked_mut(out_pos + 2) = vi[nx];
+            }
+            out_pos += 3;
+            let nx_next = next[nx] as usize;
+            next[pv] = nx as u8;
+            prev[nx] = pv as u8;
+            if pv == nx_next {
+                break;
+            }
+            let pv_prev = prev[pv] as usize;
+            if turn_nonpos_i64(
+                px[pv_prev] as i64,
+                py[pv_prev] as i64,
+                px[pv] as i64,
+                py[pv] as i64,
+                px[nx] as i64,
+                py[nx] as i64,
+            ) {
+                reflex_mask |= 1u64 << pv;
+            } else {
+                reflex_mask &= !(1u64 << pv);
+            }
+            if turn_nonpos_i64(
+                px[pv] as i64,
+                py[pv] as i64,
+                px[nx] as i64,
+                py[nx] as i64,
+                px[nx_next] as i64,
+                py[nx_next] as i64,
+            ) {
+                reflex_mask |= 1u64 << nx;
+            } else {
+                reflex_mask &= !(1u64 << nx);
+            }
+            ear = nx_next;
+            stop = ear;
+        } else {
+            ear = nx;
+            if ear == stop {
+                return None;
+            }
+        }
+    }
+    Some(out_pos as isize)
+}
+
 /// Triangulate a polygon into `out_tagged` (OCaml `int array` starting at caller's write offset).
 /// Returns number of indices written (`>= 0`), or `-needed` if `out_cap` was too small
 /// (in which case the caller resizes and calls `osmk_triangulate_drain`).
@@ -1511,6 +1719,20 @@ pub unsafe extern "C" fn osmk_triangulate_polygon(
     let xs = unsafe { std::slice::from_raw_parts(xs, n_verts) };
     let ys = unsafe { std::slice::from_raw_parts(ys, n_verts) };
     let rings = unsafe { std::slice::from_raw_parts(rings_tagged, n_rings_plus_1) };
+    if n_rings_plus_1 == 2 {
+        let r0 = (rings[0] >> 1) as usize;
+        let r1 = (rings[1] >> 1) as usize;
+        if r1 < r0 + 3 {
+            return 0;
+        }
+        let len = r1 - r0;
+        if len <= 64 && out_cap >= 3 * (len - 2) {
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_tagged, out_cap) };
+            if let Some(written) = try_triangulate_small_single_ring(xs, ys, r0, r1, offset, dst) {
+                return written;
+            }
+        }
+    }
     EARCUT.with(|cell| {
         let mut st = cell.borrow_mut();
         st.triangulate(xs, ys, rings, offset);
@@ -3611,6 +3833,70 @@ mod small_self_intersect_tests {
                 osmk_ring_self_intersects_tagged(xs_tag.as_ptr(), ys_tag.as_ptr(), m, -1)
             };
             assert_eq!(got_tag, expected, "tagged mismatch for n={m}");
+        }
+    }
+
+    #[test]
+    fn small_single_ring_earcut_matches_full() {
+        let mut rng: u64 = 0xfedc_ba98_7654_3210;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut st = EarcutState::new();
+        let mut out_fast = vec![0isize; 256];
+        for case in 0..3000 {
+            let n = 3 + (next_u64() as usize % 62); // 3..64
+            let mut xs = Vec::with_capacity(n + 1);
+            let mut ys = Vec::with_capacity(n + 1);
+            if case % 2 == 0 {
+                // Star-shaped / notched polygon (always simple, exercises reflex bits)
+                let mut angles: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let base = (i as f64) * std::f64::consts::TAU / (n as f64);
+                        base + ((next_u64() % 1000) as f64 / 1000.0) * 0.5 / (n as f64)
+                    })
+                    .collect();
+                if next_u64() % 2 == 0 {
+                    angles.reverse();
+                }
+                for a in angles {
+                    let rad = 50.0 + (next_u64() % 200) as f64;
+                    xs.push((rad * a.cos()).round() as i32);
+                    ys.push((rad * a.sin()).round() as i32);
+                }
+            } else {
+                // Arbitrary random points (may self-intersect / trigger pass 1/2 fallback)
+                let span = if case % 4 == 1 { 12i64 } else { 500i64 };
+                for _ in 0..n {
+                    xs.push(((next_u64() % span as u64) as i64 - span / 2) as i32);
+                    ys.push(((next_u64() % span as u64) as i64 - span / 2) as i32);
+                }
+            }
+            if next_u64() % 3 == 0 && xs.len() < 64 {
+                xs.push(xs[0]);
+                ys.push(ys[0]);
+            }
+            let rings_tagged = [1isize, ((xs.len() as isize) << 1) | 1];
+            let offset = (next_u64() % 7) as isize;
+            st.triangulate(&xs, &ys, &rings_tagged, offset);
+            let expected: Vec<isize> = st.out.iter().map(|&v| (v << 1) | 1).collect();
+            let written = unsafe {
+                osmk_triangulate_polygon(
+                    xs.as_ptr(),
+                    ys.as_ptr(),
+                    xs.len(),
+                    rings_tagged.as_ptr(),
+                    rings_tagged.len(),
+                    offset,
+                    out_fast.as_mut_ptr(),
+                    out_fast.len(),
+                )
+            };
+            assert!(written >= 0);
+            assert_eq!(&out_fast[..written as usize], &expected[..], "mismatch case={case} n={}", xs.len());
         }
     }
 }
