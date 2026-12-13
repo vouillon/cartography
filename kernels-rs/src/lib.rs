@@ -594,7 +594,15 @@ fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> 
     if lo >= hi || hi > keys.len() {
         return -1;
     }
-    if hi - lo <= 8 {
+    let len = hi - lo;
+    if len == 1 {
+        return if unsafe { *keys.get_unchecked(lo) } == key {
+            unsafe { *rows.get_unchecked(lo) }
+        } else {
+            -1
+        };
+    }
+    if len <= 8 {
         let mut p = lo;
         while p < hi {
             // SAFETY: lo <= p < hi <= keys.len() == rows.len()
@@ -613,11 +621,9 @@ fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> 
         while hi - lo > 1 {
             let mid = (lo + hi) >> 1;
             // SAFETY: lo < mid < hi <= keys.len()
-            if unsafe { *keys.get_unchecked(mid) } <= key {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+            let le = unsafe { *keys.get_unchecked(mid) } <= key;
+            lo = if le { mid } else { lo };
+            hi = if le { hi } else { mid };
         }
         // SAFETY: lo < hi <= keys.len() == rows.len()
         if unsafe { *keys.get_unchecked(lo) } == key {
@@ -654,7 +660,8 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     let probes = unsafe { std::slice::from_raw_parts(probes, len) };
     let keys = unsafe { std::slice::from_raw_parts(keys, size) };
     let rows = unsafe { std::slice::from_raw_parts(rows, size) };
-    let buckets = (((max.wrapping_sub(min) as u64) >> shift) as usize) + 1;
+    let span_u = max.wrapping_sub(min) as u64;
+    let buckets = ((span_u >> shift) as usize) + 1;
     let dir = unsafe { std::slice::from_raw_parts(dir, buckets + 1) };
 
     const PF_KEY: usize = 8;
@@ -663,10 +670,11 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     if len < PF_KEY {
         for i in 0..len {
             let key = probes[i];
-            if key < min || key > max {
+            let diff = key.wrapping_sub(min) as u64;
+            if diff > span_u {
                 out[i] = -1;
             } else {
-                let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+                let b = (diff >> shift) as usize;
                 let lo = dir[b] as usize;
                 let hi = dir[b + 1] as usize;
                 out[i] = search_bucket(keys, rows, lo, hi, key);
@@ -680,21 +688,21 @@ pub unsafe extern "C" fn osmk_key_index_probe(
 
     // Stage 0 prologue: prefetch directory buckets for probes[0..min(len, PF_DIR)].
     for j in 0..len.min(PF_DIR) {
-        let key = unsafe { *probes.get_unchecked(j) };
-        if key >= min && key <= max {
-            let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+        let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+        if diff <= span_u {
+            let b = (diff >> shift) as usize;
             unsafe { prefetch_t0(dir.as_ptr().add(b)) };
         }
     }
 
     // Stage 1 prologue: read directory bounds and prefetch keys/rows for probes[0..PF_KEY].
     for j in 0..PF_KEY {
-        let key = unsafe { *probes.get_unchecked(j) };
-        if key < min || key > max {
+        let diff = unsafe { *probes.get_unchecked(j) }.wrapping_sub(min) as u64;
+        if diff > span_u {
             buf_lo[j] = usize::MAX;
             buf_hi[j] = 0;
         } else {
-            let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+            let b = (diff >> shift) as usize;
             let lo = unsafe { *dir.get_unchecked(b) } as usize;
             let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
             buf_lo[j] = lo;
@@ -716,9 +724,9 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     for i in 0..len {
         let j_dir = i + PF_DIR;
         if j_dir < len {
-            let key = unsafe { *probes.get_unchecked(j_dir) };
-            if key >= min && key <= max {
-                let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+            let diff = unsafe { *probes.get_unchecked(j_dir) }.wrapping_sub(min) as u64;
+            if diff <= span_u {
+                let b = (diff >> shift) as usize;
                 unsafe { prefetch_t0(dir.as_ptr().add(b)) };
             }
         }
@@ -733,12 +741,12 @@ pub unsafe extern "C" fn osmk_key_index_probe(
 
         let j_key = i + PF_KEY;
         if j_key < len {
-            let key = unsafe { *probes.get_unchecked(j_key) };
-            if key < min || key > max {
+            let diff = unsafe { *probes.get_unchecked(j_key) }.wrapping_sub(min) as u64;
+            if diff > span_u {
                 buf_lo[slot] = usize::MAX;
                 buf_hi[slot] = 0;
             } else {
-                let b = ((key.wrapping_sub(min) as u64) >> shift) as usize;
+                let b = (diff >> shift) as usize;
                 let lo = unsafe { *dir.get_unchecked(b) } as usize;
                 let hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
                 buf_lo[slot] = lo;
