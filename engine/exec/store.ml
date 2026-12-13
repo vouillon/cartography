@@ -95,75 +95,19 @@ let disk t =
    1.9 GB outside the budget. *)
 let disk_chunk_bytes = 1 lsl 20
 
-(* Bounded pool of [Words.t] buffers reused across parallel [spill] / [write_piece]
-   page encodings (eliminating repeated doubling allocations per spilled column). *)
-let words_pool_lock = Mutex.create ()
-let words_pool : Engine_storage.Words.t list ref = ref []
-let words_pool_count = ref 0
-let words_pool_max = 64
-let words_max_keep = 262_144
-
-let acquire_words () =
-  Mutex.protect words_pool_lock (fun () ->
-      match !words_pool with
-      | w :: rest ->
-          words_pool := rest;
-          decr words_pool_count;
-          w
-      | [] -> Engine_storage.Words.create ())
-
-let release_words w =
-  if Bigarray.Array1.dim (Engine_storage.Words.buffer w) <= words_max_keep then
-    Mutex.protect words_pool_lock (fun () ->
-        if !words_pool_count < words_pool_max then begin
-          words_pool := w :: !words_pool;
-          incr words_pool_count
-        end)
-
-let write_encoded_piece d (cols : Column.any array)
-    (pages : (CF.encoded_page * Engine_storage.Words.t) array) =
+let write_encoded_piece d (cols : Column.any array) (pages : CF.encoded_page array) =
   let ws = Option.get d.writers in
-  Array.iteri
-    (fun j (p, buf) ->
-      CF.write_encoded ws.(j) p;
-      release_words buf)
-    pages;
+  Array.iteri (fun j p -> CF.write_encoded ws.(j) p) pages;
   d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
   d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
 
 let write_piece d (cols : Column.any array) =
-  let ncols = Array.length cols in
-  if Engine_pool.Pool.parallel () && ncols > 1 then begin
-    let tasks =
-      Array.init (ncols - 1) (fun j ->
-          let (Column.Any c) = Array.unsafe_get cols (j + 1) in
-          Engine_pool.Pool.async (fun () ->
-              let buf = acquire_words () in
-              (CF.encode_page ~scratch:true ~buf c, buf)))
-    in
-    let (Column.Any c0) = Array.unsafe_get cols 0 in
-    let buf0 = acquire_words () in
-    let p0 = CF.encode_page ~scratch:true ~buf:buf0 c0 in
-    let ws = Option.get d.writers in
-    CF.write_encoded ws.(0) p0;
-    release_words buf0;
-    for j = 1 to ncols - 1 do
-      let p, buf = Engine_pool.Pool.await (Array.unsafe_get tasks (j - 1)) in
-      CF.write_encoded ws.(j) p;
-      release_words buf
-    done;
-    d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
-    d.lengths <- columns_length cols :: d.lengths;
-    d.count <- d.count + 1
-  end
-  else begin
-    let ws = Option.get d.writers in
-    Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
-    d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
-    d.lengths <- columns_length cols :: d.lengths;
-    d.count <- d.count + 1
-  end
+  let ws = Option.get d.writers in
+  Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
+  d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+  d.lengths <- columns_length cols :: d.lengths;
+  d.count <- d.count + 1
 
 let split_pieces (cols : Column.any array) =
   let n = columns_length cols and bytes = columns_bytes cols in
@@ -191,7 +135,8 @@ let spill_trim_counter = Atomic.make 0
 
 (* Moves the chunks held in memory to disk, freeing their reservation. When several
    pieces are spilled on the calling domain, encodes their pages in parallel across the
-   domain pool and writes them in strict FIFO order. *)
+   domain pool using a spill-scoped buffer queue and writes them in strict FIFO order,
+   dropping each piece reference immediately after writing so its Bigarrays can be freed. *)
 let spill t =
   if not (List.is_empty t.mem) then begin
     let chunks = List.rev t.mem in
@@ -200,16 +145,34 @@ let spill t =
     if Engine_pool.Pool.parallel () then begin
       let pieces = Array.of_list (List.concat_map split_pieces chunks) in
       let np = Array.length pieces in
-      if np > 1 then
-        Engine_pool.Pool.map_ordered ~n:np ~window:(2 * Engine_pool.Pool.domains ())
+      if np > 1 then begin
+        let ncols = Array.length (Array.unsafe_get pieces 0) in
+        let free_lock = Mutex.create () in
+        let free_bufs : Engine_storage.Words.t array Queue.t = Queue.create () in
+        let acquire () =
+          Mutex.protect free_lock (fun () ->
+              if Queue.is_empty free_bufs then
+                Array.init ncols (fun _ -> Engine_storage.Words.create ())
+              else Queue.pop free_bufs)
+        in
+        let release bufs = Mutex.protect free_lock (fun () -> Queue.push bufs free_bufs) in
+        Engine_pool.Pool.map_ordered ~n:np ~window:(Engine_pool.Pool.domains ())
           (fun k ->
             let cols = Array.unsafe_get pieces k in
-            Array.map
-              (fun (Column.Any c) ->
-                let buf = acquire_words () in
-                (CF.encode_page ~scratch:true ~buf c, buf))
-              cols)
-          (fun k pages -> write_encoded_piece d (Array.unsafe_get pieces k) pages)
+            let bufs = acquire () in
+            let pages =
+              Array.mapi
+                (fun j (Column.Any c) ->
+                  CF.encode_page ~scratch:true ~buf:(Array.unsafe_get bufs j) c)
+                cols
+            in
+            (pages, bufs))
+          (fun k (pages, bufs) ->
+            let cols = Array.unsafe_get pieces k in
+            write_encoded_piece d cols pages;
+            Array.unsafe_set pieces k [||];
+            release bufs)
+      end
       else if np = 1 then write_piece d (Array.unsafe_get pieces 0)
     end
     else List.iter (write_chunk t) chunks;
