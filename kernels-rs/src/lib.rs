@@ -60,29 +60,170 @@ pub unsafe extern "C" fn osmk_radix_sort(
     radix_sort(keys, idx, tmp_keys, tmp_idx, bits);
 }
 
-const DIGIT_BITS: usize = 11;
-const BUCKETS: usize = 1 << DIGIT_BITS;
+const RADIX_BITS: usize = 8;
+const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
+const RADIX_MASK: usize = RADIX_BUCKETS - 1;
+const RADIX_BUF_LEN: usize = 8;
+
+struct RadixBufs {
+    keys: [[u64; RADIX_BUF_LEN]; RADIX_BUCKETS],
+    idx: [[u32; RADIX_BUF_LEN]; RADIX_BUCKETS],
+}
+
+thread_local! {
+    static RADIX_BUFS: std::cell::UnsafeCell<Box<RadixBufs>> = std::cell::UnsafeCell::new(
+        Box::new(RadixBufs {
+            keys: [[0u64; RADIX_BUF_LEN]; RADIX_BUCKETS],
+            idx: [[0u32; RADIX_BUF_LEN]; RADIX_BUCKETS],
+        })
+    );
+}
+
+#[inline(never)]
+fn radix_scatter_direct(
+    sk: &[u64],
+    si: &[u32],
+    dk: &mut [u64],
+    di: &mut [u32],
+    count: &mut [usize; RADIX_BUCKETS],
+    shift: usize,
+) {
+    let len = sk.len();
+    let skp = sk.as_ptr();
+    let sip = si.as_ptr();
+    let dkp = dk.as_mut_ptr();
+    let dip = di.as_mut_ptr();
+    for i in 0..len {
+        unsafe {
+            let k = *skp.add(i);
+            let d = ((k >> shift) as usize) & RADIX_MASK;
+            let cptr = count.get_unchecked_mut(d);
+            let pos = *cptr;
+            *cptr = pos + 1;
+            *dkp.add(pos) = k;
+            *dip.add(pos) = *sip.add(i);
+        }
+    }
+}
+
+#[inline(never)]
+fn radix_scatter_buffered(
+    sk: &[u64],
+    si: &[u32],
+    dk: &mut [u64],
+    di: &mut [u32],
+    count: &mut [usize; RADIX_BUCKETS],
+    shift: usize,
+) {
+    let len = sk.len();
+    let skp = sk.as_ptr();
+    let sip = si.as_ptr();
+    let dkp = dk.as_mut_ptr();
+    let dip = di.as_mut_ptr();
+    let mut blen = [0u8; RADIX_BUCKETS];
+
+    RADIX_BUFS.with(|cell| {
+        let bufs = unsafe { &mut *cell.get() };
+        for i in 0..len {
+            unsafe {
+                let k = *skp.add(i);
+                let v = *sip.add(i);
+                let d = ((k >> shift) as usize) & RADIX_MASK;
+                let n = *blen.get_unchecked(d) as usize;
+                *bufs.keys.get_unchecked_mut(d).get_unchecked_mut(n) = k;
+                *bufs.idx.get_unchecked_mut(d).get_unchecked_mut(n) = v;
+                let n1 = n + 1;
+                if n1 == RADIX_BUF_LEN {
+                    let cptr = count.get_unchecked_mut(d);
+                    let pos = *cptr;
+                    *cptr = pos + RADIX_BUF_LEN;
+                    std::ptr::copy_nonoverlapping(
+                        bufs.keys.get_unchecked(d).as_ptr(),
+                        dkp.add(pos),
+                        RADIX_BUF_LEN,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        bufs.idx.get_unchecked(d).as_ptr(),
+                        dip.add(pos),
+                        RADIX_BUF_LEN,
+                    );
+                    *blen.get_unchecked_mut(d) = 0;
+                } else {
+                    *blen.get_unchecked_mut(d) = n1 as u8;
+                }
+            }
+        }
+        for d in 0..RADIX_BUCKETS {
+            let n = unsafe { *blen.get_unchecked(d) } as usize;
+            if n > 0 {
+                unsafe {
+                    let cptr = count.get_unchecked_mut(d);
+                    let pos = *cptr;
+                    *cptr = pos + n;
+                    std::ptr::copy_nonoverlapping(
+                        bufs.keys.get_unchecked(d).as_ptr(),
+                        dkp.add(pos),
+                        n,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        bufs.idx.get_unchecked(d).as_ptr(),
+                        dip.add(pos),
+                        n,
+                    );
+                }
+            }
+        }
+    });
+}
 
 fn radix_sort(keys: &mut [u64], idx: &mut [u32], tmp_keys: &mut [u64], tmp_idx: &mut [u32], bits: usize) {
     let len = keys.len();
-    let passes = bits.min(64).div_ceil(DIGIT_BITS);
-    let mut counts = vec![0usize; passes * BUCKETS];
-    for &k in keys.iter() {
-        for p in 0..passes {
-            let d = ((k >> (p * DIGIT_BITS)) as usize) & (BUCKETS - 1);
-            counts[p * BUCKETS + d] += 1;
-        }
+    let max_passes = bits.min(64).div_ceil(RADIX_BITS);
+    let mut counts = [[0usize; RADIX_BUCKETS]; 8];
+    let first = unsafe { *keys.get_unchecked(0) };
+    let mut prev = first;
+    let mut sorted = true;
+    let mut or_diff = 0u64;
+
+    macro_rules! hist_loop {
+        ($($p:literal),+) => {
+            for &k in keys.iter() {
+                sorted &= k >= prev;
+                prev = k;
+                or_diff |= k ^ first;
+                $(
+                    unsafe {
+                        *counts[$p].get_unchecked_mut(((k >> ($p * RADIX_BITS)) as usize) & RADIX_MASK) += 1;
+                    }
+                )+
+            }
+        };
     }
-    let first = keys[0];
+
+    match max_passes {
+        0 => return,
+        1 => hist_loop!(0),
+        2 => hist_loop!(0, 1),
+        3 => hist_loop!(0, 1, 2),
+        4 => hist_loop!(0, 1, 2, 3),
+        5 => hist_loop!(0, 1, 2, 3, 4),
+        6 => hist_loop!(0, 1, 2, 3, 4, 5),
+        7 => hist_loop!(0, 1, 2, 3, 4, 5, 6),
+        _ => hist_loop!(0, 1, 2, 3, 4, 5, 6, 7),
+    }
+
+    if sorted || or_diff == 0 {
+        return;
+    }
+
     let mut in_tmp = false;
-    for p in 0..passes {
-        let shift = p * DIGIT_BITS;
-        let count = &mut counts[p * BUCKETS..(p + 1) * BUCKETS];
-        let d0 = ((first >> shift) as usize) & (BUCKETS - 1);
-        if count[d0] == len {
+    for p in 0..max_passes {
+        let shift = p * RADIX_BITS;
+        if ((or_diff >> shift) & (RADIX_MASK as u64)) == 0 {
             continue;
         }
-        let mut sum = 0;
+        let count = &mut counts[p];
+        let mut sum = 0usize;
         for c in count.iter_mut() {
             let n = *c;
             *c = sum;
@@ -93,13 +234,10 @@ fn radix_sort(keys: &mut [u64], idx: &mut [u32], tmp_keys: &mut [u64], tmp_idx: 
         } else {
             (&*keys, &*idx, &mut *tmp_keys, &mut *tmp_idx)
         };
-        for i in 0..len {
-            let k = sk[i];
-            let d = ((k >> shift) as usize) & (BUCKETS - 1);
-            let pos = count[d];
-            count[d] = pos + 1;
-            dk[pos] = k;
-            di[pos] = si[i];
+        if len >= 4096 {
+            radix_scatter_buffered(sk, si, dk, di, count, shift);
+        } else {
+            radix_scatter_direct(sk, si, dk, di, count, shift);
         }
         in_tmp = !in_tmp;
     }
@@ -605,17 +743,14 @@ fn search_bucket(keys: &[i64], rows: &[i32], lo: usize, hi: usize, key: i64) -> 
     }
     if len <= 8 {
         let mut p = lo;
-        while p < hi {
-            // SAFETY: lo <= p < hi <= keys.len() == rows.len()
-            let k = unsafe { *keys.get_unchecked(p) };
-            if k == key {
-                return unsafe { *rows.get_unchecked(p) };
-            } else if k > key {
-                return -1;
-            }
+        while p < hi && unsafe { *keys.get_unchecked(p) } < key {
             p += 1;
         }
-        -1
+        if p < hi && unsafe { *keys.get_unchecked(p) } == key {
+            unsafe { *rows.get_unchecked(p) }
+        } else {
+            -1
+        }
     } else {
         let mut lo = lo;
         let mut hi = hi;
@@ -665,8 +800,8 @@ pub unsafe extern "C" fn osmk_key_index_probe(
     let buckets = ((span_u >> shift) as usize) + 1;
     let dir = unsafe { std::slice::from_raw_parts(dir, buckets + 1) };
 
-    const PF_KEY: usize = 8;
-    const PF_DIR: usize = 16;
+    const PF_KEY: usize = 16;
+    const PF_DIR: usize = 32;
 
     if len < PF_KEY {
         for i in 0..len {
@@ -709,10 +844,14 @@ pub unsafe extern "C" fn osmk_key_index_probe(
             buf_lo[j] = lo;
             buf_hi[j] = hi;
             if lo < hi && hi <= size {
-                let idx = if hi - lo <= 8 { lo } else { (lo + hi) >> 1 };
-                unsafe {
-                    prefetch_t0(keys.as_ptr().add(idx));
-                    prefetch_t0(rows.as_ptr().add(idx));
+                if hi - lo <= 8 {
+                    unsafe {
+                        prefetch_t0(keys.as_ptr().add(lo));
+                        prefetch_t0(rows.as_ptr().add(lo));
+                    }
+                } else {
+                    let mid = (lo + hi) >> 1;
+                    unsafe { prefetch_t0(keys.as_ptr().add(mid)) };
                 }
             }
         }
@@ -753,10 +892,14 @@ pub unsafe extern "C" fn osmk_key_index_probe(
                 buf_lo[slot] = lo;
                 buf_hi[slot] = hi;
                 if lo < hi && hi <= size {
-                    let idx = if hi - lo <= 8 { lo } else { (lo + hi) >> 1 };
-                    unsafe {
-                        prefetch_t0(keys.as_ptr().add(idx));
-                        prefetch_t0(rows.as_ptr().add(idx));
+                    if hi - lo <= 8 {
+                        unsafe {
+                            prefetch_t0(keys.as_ptr().add(lo));
+                            prefetch_t0(rows.as_ptr().add(lo));
+                        }
+                    } else {
+                        let mid = (lo + hi) >> 1;
+                        unsafe { prefetch_t0(keys.as_ptr().add(mid)) };
                     }
                 }
             }
@@ -1966,10 +2109,17 @@ pub unsafe extern "C" fn osmk_gather_chunks_u64(
     if len == 0 {
         return;
     }
+    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     if nulls == 0 {
         for k in 0..len {
+            if k + PF < len {
+                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
+                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
+                let pp = unsafe { *ptrs.add(pc) } as *const u64;
+                unsafe { prefetch_t0(pp.add(po)) };
+            }
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
             let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
             let p = unsafe { *ptrs.add(c) } as *const u64;
@@ -1977,6 +2127,14 @@ pub unsafe extern "C" fn osmk_gather_chunks_u64(
         }
     } else {
         for k in 0..len {
+            if k + PF < len {
+                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
+                if pc >= 0 {
+                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
+                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u64;
+                    unsafe { prefetch_t0(pp.add(po)) };
+                }
+            }
             let c = unsafe { *ids.get_unchecked(k) } >> 1;
             if c >= 0 {
                 let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
@@ -2002,10 +2160,17 @@ pub unsafe extern "C" fn osmk_gather_chunks_u32(
     if len == 0 {
         return;
     }
+    const PF: usize = 16;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     if nulls == 0 {
         for k in 0..len {
+            if k + PF < len {
+                let pc = (unsafe { *ids.get_unchecked(k + PF) } >> 1) as usize;
+                let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
+                let pp = unsafe { *ptrs.add(pc) } as *const u32;
+                unsafe { prefetch_t0(pp.add(po)) };
+            }
             let c = (unsafe { *ids.get_unchecked(k) } >> 1) as usize;
             let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
             let p = unsafe { *ptrs.add(c) } as *const u32;
@@ -2013,6 +2178,14 @@ pub unsafe extern "C" fn osmk_gather_chunks_u32(
         }
     } else {
         for k in 0..len {
+            if k + PF < len {
+                let pc = unsafe { *ids.get_unchecked(k + PF) } >> 1;
+                if pc >= 0 {
+                    let po = (unsafe { *offs.get_unchecked(k + PF) } >> 1) as usize;
+                    let pp = unsafe { *ptrs.add(pc as usize) } as *const u32;
+                    unsafe { prefetch_t0(pp.add(po)) };
+                }
+            }
             let c = unsafe { *ids.get_unchecked(k) } >> 1;
             if c >= 0 {
                 let o = (unsafe { *offs.get_unchecked(k) } >> 1) as usize;
@@ -2230,8 +2403,8 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u32(
     if len == 0 {
         return;
     }
-    const PF_DATA: usize = 8;
-    const PF_OFF: usize = 16;
+    const PF_DATA: usize = 16;
+    const PF_OFF: usize = 32;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     let mut pos = 0usize;
@@ -2354,8 +2527,8 @@ pub unsafe extern "C" fn osmk_gather_list_chunks_u64(
     if len == 0 {
         return;
     }
-    const PF_DATA: usize = 8;
-    const PF_OFF: usize = 16;
+    const PF_DATA: usize = 16;
+    const PF_OFF: usize = 32;
     let ids = unsafe { std::slice::from_raw_parts(tagged_ids, len) };
     let offs = unsafe { std::slice::from_raw_parts(tagged_offs, len) };
     let mut pos = 0usize;
@@ -4441,6 +4614,52 @@ pub unsafe extern "C" fn osmk_split_chunk_order(
             ids[k] = ((c as i64) << 1) | 1;
             offs[k] = (((r - c * u) as i64) << 1) | 1;
         }
+    } else if len >= 512 && nchunks >= 8 && total_u > 1 {
+        let total_untagged = (total_tag >> 1) as u64;
+        const DIR_BITS: u32 = 12;
+        const DIR_CAP: usize = 1 << DIR_BITS;
+        let shift = (64 - (total_untagged - 1).leading_zeros()).saturating_sub(DIR_BITS);
+        let buckets = (((total_untagged - 1) >> shift) as usize) + 1;
+        debug_assert!(buckets <= DIR_CAP);
+        let mut dir = [0u32; DIR_CAP + 1];
+        let hi0 = nchunks - 1;
+        let mut cur = 0usize;
+        for b in 0..buckets {
+            let key_tag = (((b as u64) << shift) as i64) << 1 | 1;
+            while cur < hi0 && unsafe { *starts.get_unchecked(cur + 1) } <= key_tag {
+                cur += 1;
+            }
+            dir[b] = cur as u32;
+        }
+        dir[buckets] = hi0 as u32;
+        for k in 0..len {
+            let r_tag = unsafe { *order.get_unchecked(k) };
+            if (r_tag as u64) >= total_u {
+                return 0;
+            }
+            let b = (((r_tag >> 1) as u64) >> shift) as usize;
+            let mut lo = unsafe { *dir.get_unchecked(b) } as usize;
+            let mut hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+            if lo < hi {
+                if lo + 1 == hi {
+                    if unsafe { *starts.get_unchecked(hi) } <= r_tag {
+                        lo = hi;
+                    }
+                } else {
+                    while lo < hi {
+                        let mid = (lo + hi + 1) >> 1;
+                        let le = unsafe { *starts.get_unchecked(mid) } <= r_tag;
+                        lo = if le { mid } else { lo };
+                        hi = if le { hi } else { mid - 1 };
+                    }
+                }
+            }
+            let st = unsafe { *starts.get_unchecked(lo) };
+            unsafe {
+                *ids.get_unchecked_mut(k) = ((lo as i64) << 1) | 1;
+                *offs.get_unchecked_mut(k) = (r_tag - st) | 1;
+            }
+        }
     } else {
         let hi0 = nchunks - 1;
         for k in 0..len {
@@ -4522,6 +4741,53 @@ pub unsafe extern "C" fn osmk_split_chunk_order_i32(
             let c = ru / u;
             ids[k] = ((c as i64) << 1) | 1;
             offs[k] = (((ru - c * u) as i64) << 1) | 1;
+        }
+    } else if len >= 512 && nchunks >= 8 && total_u > 0 {
+        const DIR_BITS: u32 = 12;
+        const DIR_CAP: usize = 1 << DIR_BITS;
+        let shift = (64 - (total_u - 1).leading_zeros()).saturating_sub(DIR_BITS);
+        let buckets = (((total_u - 1) >> shift) as usize) + 1;
+        debug_assert!(buckets <= DIR_CAP);
+        let mut dir = [0u32; DIR_CAP + 1];
+        let hi0 = nchunks - 1;
+        let mut cur = 0usize;
+        for b in 0..buckets {
+            let key_tag = (((b as u64) << shift) as i64) << 1 | 1;
+            while cur < hi0 && unsafe { *starts.get_unchecked(cur + 1) } <= key_tag {
+                cur += 1;
+            }
+            dir[b] = cur as u32;
+        }
+        dir[buckets] = hi0 as u32;
+        for k in 0..len {
+            let r = unsafe { *order.get_unchecked(k) } as i64;
+            let ru = r as u64;
+            if ru >= total_u {
+                return 0;
+            }
+            let r_tag = (r << 1) | 1;
+            let b = (ru >> shift) as usize;
+            let mut lo = unsafe { *dir.get_unchecked(b) } as usize;
+            let mut hi = unsafe { *dir.get_unchecked(b + 1) } as usize;
+            if lo < hi {
+                if lo + 1 == hi {
+                    if unsafe { *starts.get_unchecked(hi) } <= r_tag {
+                        lo = hi;
+                    }
+                } else {
+                    while lo < hi {
+                        let mid = (lo + hi + 1) >> 1;
+                        let le = unsafe { *starts.get_unchecked(mid) } <= r_tag;
+                        lo = if le { mid } else { lo };
+                        hi = if le { hi } else { mid - 1 };
+                    }
+                }
+            }
+            let st = unsafe { *starts.get_unchecked(lo) };
+            unsafe {
+                *ids.get_unchecked_mut(k) = ((lo as i64) << 1) | 1;
+                *offs.get_unchecked_mut(k) = (r_tag - st) | 1;
+            }
         }
     } else {
         let hi0 = nchunks - 1;
@@ -6412,5 +6678,150 @@ mod item234_tests {
         let c64 = unsafe { osmk_run_starts_i64(a64.as_ptr(), a64.len(), out.as_mut_ptr()) };
         let got64: Vec<i64> = out[..c64].iter().map(|&v| untag_i64(v)).collect();
         assert_eq!(got64, vec![0, 3, 5, 14, 15, 17]);
+    }
+
+    #[test]
+    fn test_radix_sort_stability_and_edge_cases() {
+        for &(len, bits) in &[
+            (0usize, 32usize),
+            (1, 32),
+            (2, 64),
+            (17, 16),
+            (500, 38),
+            (4096, 32),
+            (12345, 64),
+            (10000, 38),
+        ] {
+            let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (len as u64);
+            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let mut keys = Vec::with_capacity(len);
+            let mut idx = Vec::with_capacity(len);
+            for i in 0..len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // Force some duplicate keys to verify stability.
+                let k = if i % 7 == 0 && i > 0 { keys[i - 1] } else { s & mask };
+                keys.push(k);
+                idx.push(i as u32);
+            }
+            let mut expected: Vec<(u64, u32)> = keys.iter().copied().zip(idx.iter().copied()).collect();
+            expected.sort_by_key(|&(k, _)| k);
+
+            let mut tk = vec![0u64; len];
+            let mut ti = vec![0u32; len];
+            unsafe {
+                osmk_radix_sort(
+                    keys.as_mut_ptr(),
+                    idx.as_mut_ptr(),
+                    tk.as_mut_ptr(),
+                    ti.as_mut_ptr(),
+                    len,
+                    bits,
+                );
+            }
+            let got: Vec<(u64, u32)> = keys.iter().copied().zip(idx.iter().copied()).collect();
+            assert_eq!(got, expected, "len={len} bits={bits}");
+
+            // Already-sorted re-sort must be a no-op and stay identical.
+            unsafe {
+                osmk_radix_sort(
+                    keys.as_mut_ptr(),
+                    idx.as_mut_ptr(),
+                    tk.as_mut_ptr(),
+                    ti.as_mut_ptr(),
+                    len,
+                    bits,
+                );
+            }
+            let got2: Vec<(u64, u32)> = keys.iter().copied().zip(idx.iter().copied()).collect();
+            assert_eq!(got2, expected, "already-sorted len={len} bits={bits}");
+        }
+    }
+
+    #[test]
+    fn test_split_chunk_order_dir_matches_bsearch() {
+        // Non-uniform chunk sizes including empty chunks.
+        let lens = [0i64, 17, 1000, 0, 3, 50000, 12345, 7, 99999, 0, 4096, 8192, 1, 25000];
+        let nchunks = lens.len();
+        let mut starts = vec![0i64; nchunks + 1];
+        let mut acc = 0i64;
+        for i in 0..nchunks {
+            starts[i] = (acc << 1) | 1;
+            acc += lens[i];
+        }
+        starts[nchunks] = (acc << 1) | 1;
+        let total = acc as usize;
+
+        let len = 2000usize;
+        let mut s = 0x123456789abcdef0u64;
+        let mut order_i32 = Vec::with_capacity(len);
+        let mut order_tag = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = (s as usize) % total;
+            order_i32.push(r as i32);
+            order_tag.push(((r as i64) << 1) | 1);
+        }
+
+        let mut ids1 = vec![0i64; len];
+        let mut offs1 = vec![0i64; len];
+        let ok1 = unsafe {
+            osmk_split_chunk_order_i32(
+                order_i32.as_ptr(),
+                len,
+                starts.as_ptr(),
+                nchunks,
+                -1,
+                0,
+                ids1.as_mut_ptr(),
+                offs1.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ok1, 1);
+
+        let mut ids2 = vec![0i64; len];
+        let mut offs2 = vec![0i64; len];
+        let ok2 = unsafe {
+            osmk_split_chunk_order(
+                order_tag.as_ptr(),
+                len,
+                starts.as_ptr(),
+                nchunks,
+                -1,
+                0,
+                ids2.as_mut_ptr(),
+                offs2.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ok2, 1);
+        assert_eq!(ids1, ids2);
+        assert_eq!(offs1, offs2);
+
+        for k in 0..len {
+            let r = order_i32[k] as i64;
+            let c = (ids1[k] >> 1) as usize;
+            let o = offs1[k] >> 1;
+            let st = starts[c] >> 1;
+            let en = starts[c + 1] >> 1;
+            assert!(r >= st && r < en, "k={k} r={r} c={c} st={st} en={en}");
+            assert_eq!(o, r - st);
+        }
+
+        // Out of range must return 0.
+        order_i32[100] = total as i32;
+        assert_eq!(
+            unsafe {
+                osmk_split_chunk_order_i32(
+                    order_i32.as_ptr(),
+                    len,
+                    starts.as_ptr(),
+                    nchunks,
+                    -1,
+                    0,
+                    ids1.as_mut_ptr(),
+                    offs1.as_mut_ptr(),
+                )
+            },
+            0
+        );
     }
 }

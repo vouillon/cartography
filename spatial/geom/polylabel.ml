@@ -78,6 +78,20 @@ external rust_polylabel_search :
   unit = "caml_osmg_polylabel_search_byte" "caml_osmg_polylabel_search"
 [@@noalloc]
 
+external rust_polylabel_search_rel :
+  Geom.int32s ->
+  Geom.int32s ->
+  int array ->
+  int ->
+  int ->
+  float ->
+  float ->
+  float ->
+  float ->
+  float ->
+  float array ->
+  unit = "caml_osmg_polylabel_search_rel_byte" "caml_osmg_polylabel_search_rel"
+
 let polygon ?precision (p : Geom.Polygon.t) =
   let n = Geom.Polygon.num_vertices p in
   if n = 0 then invalid_arg "Polylabel.polygon: empty polygon";
@@ -101,7 +115,9 @@ let polygon ?precision (p : Geom.Polygon.t) =
   else begin
     let gx, gy = Measure.centroid p in
     let out_xy = [| 0.; 0. |] in
-    rust_polylabel_search p.coords.xs p.coords.ys p.rings ox oy w hgt gx gy precision out_xy;
+    if n >= 256 then
+      rust_polylabel_search_rel p.coords.xs p.coords.ys p.rings ox oy w hgt gx gy precision out_xy
+    else rust_polylabel_search p.coords.xs p.coords.ys p.rings ox oy w hgt gx gy precision out_xy;
     match finish p (Array.unsafe_get out_xy 0) (Array.unsafe_get out_xy 1) with
     | Some l -> l
     | None -> fallback ()

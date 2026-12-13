@@ -10,6 +10,19 @@ external rust_simplify_ring :
   = "caml_osmg_simplify_ring_byte" "caml_osmg_simplify_ring"
 [@@noalloc]
 
+external rust_simplify_line_rel : Geom.int32s -> Geom.int32s -> float -> int array -> int
+  = "caml_osmg_simplify_line_rel"
+
+external rust_simplify_ring_rel : Geom.int32s -> Geom.int32s -> float -> int -> int array -> int
+  = "caml_osmg_simplify_ring_rel"
+
+let simplify_line_call xs ys n tol2 buf =
+  if n >= 1024 then rust_simplify_line_rel xs ys tol2 buf else rust_simplify_line xs ys tol2 buf
+
+let simplify_ring_call xs ys n tol2 keep_min buf =
+  if n >= 1024 then rust_simplify_ring_rel xs ys tol2 keep_min buf
+  else rust_simplify_ring xs ys tol2 keep_min buf
+
 let idx_buf_dls : int array ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref (Array.make 128 0))
 
 let scratch_idx n =
@@ -27,7 +40,7 @@ let line ~tolerance (c : C.t) =
   if n <= 2 then Array.init n Fun.id
   else begin
     let buf = scratch_idx n in
-    let k = rust_simplify_line c.xs c.ys tol2 buf in
+    let k = simplify_line_call c.xs c.ys n tol2 buf in
     Array.sub buf 0 k
   end
 
@@ -40,7 +53,7 @@ let ring ?(small = Keep_minimum) ~tolerance (c : C.t) =
   else begin
     let buf = scratch_idx n in
     let keep_min = match small with Keep_minimum -> 1 | Drop -> 0 in
-    let k = rust_simplify_ring c.xs c.ys tol2 keep_min buf in
+    let k = simplify_ring_call c.xs c.ys n tol2 keep_min buf in
     if k = 0 then [||] else Array.sub buf 0 k
   end
 
@@ -55,7 +68,7 @@ let line_into ~tolerance (c : C.t) b =
   end
   else begin
     let buf = scratch_idx n in
-    let k = rust_simplify_line c.xs c.ys tol2 buf in
+    let k = simplify_line_call c.xs c.ys n tol2 buf in
     for j = 0 to k - 1 do
       let i = Array.unsafe_get buf j in
       Geom.Builder.add b (C.x c i) (C.y c i)
@@ -71,7 +84,7 @@ let polygon ?(small = Keep_minimum) ~tolerance (p : Geom.Polygon.t) b =
     if n < 3 then false
     else begin
       let buf = scratch_idx n in
-      let k = rust_simplify_ring r.xs r.ys tol2 keep_min buf in
+      let k = simplify_ring_call r.xs r.ys n tol2 keep_min buf in
       if k = 0 then false
       else begin
         for j = 0 to k - 1 do

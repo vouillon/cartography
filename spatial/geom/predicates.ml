@@ -149,6 +149,9 @@ external rust_ring_self_intersects_i32 :
   = "caml_osmg_ring_self_intersects_i32_byte" "caml_osmg_ring_self_intersects_i32"
 [@@noalloc]
 
+external rust_ring_self_intersects_i32_rel : Geom.int32s -> Geom.int32s -> int -> int
+  = "caml_osmg_ring_self_intersects_i32_rel"
+
 let adj_spike ax ay bx by cx cy o =
   o = 0 && det_sign (bx - ax) (cx - bx) (-(by - ay)) (cy - by) < 0
 
@@ -191,4 +194,8 @@ let ring_self_intersects ?budget (c : C.t) =
   if n0 < 3 then Some false
   else
     let b = match budget with Some b -> max 0 b | None -> -1 in
-    decode_sweep_res (rust_ring_self_intersects_i32 c.xs c.ys b)
+    let r =
+      if n0 >= 512 then rust_ring_self_intersects_i32_rel c.xs c.ys b
+      else rust_ring_self_intersects_i32 c.xs c.ys b
+    in
+    decode_sweep_res r

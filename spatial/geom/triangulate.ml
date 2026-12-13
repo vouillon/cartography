@@ -41,18 +41,33 @@ external rust_triangulate_drain_i32 : Geom.int32s -> (int[@untagged]) -> (int[@u
   = "caml_osmg_triangulate_drain_i32_byte" "caml_osmg_triangulate_drain_i32"
 [@@noalloc]
 
+external rust_triangulate_single_ring_i32_rel :
+  Geom.int32s -> Geom.int32s -> int -> int -> Geom.int32s -> int -> int
+  = "caml_osmg_triangulate_single_ring_i32_rel_byte" "caml_osmg_triangulate_single_ring_i32_rel"
+
+external rust_triangulate_polygon_sub_rel :
+  Geom.int32s -> Geom.int32s -> int -> int -> int array -> int -> int
+  = "caml_osmg_triangulate_polygon_sub_rel_byte" "caml_osmg_triangulate_polygon_sub_rel"
+
 let single_ring_i32 ~xs ~ys ~base ~len ~out ~pos =
-  rust_triangulate_single_ring_i32 xs ys base len out pos
+  if len >= 512 then rust_triangulate_single_ring_i32_rel xs ys base len out pos
+  else rust_triangulate_single_ring_i32 xs ys base len out pos
 
 let drain_i32 ~out ~pos = rust_triangulate_drain_i32 out pos
 
 let triangulate_rust ~offset (poly : Geom.Polygon.t) out =
   let n = Geom.Polygon.num_vertices poly in
   let nr = Geom.Polygon.num_rings poly in
-  let est = (3 * (n + (2 * nr))) + 16 in
   let pos = Geom.Ints.length out in
-  let buf = Geom.Ints.unsafe_ensure out est in
-  let r = rust_triangulate_polygon poly.coords.xs poly.coords.ys poly.rings offset buf pos in
+  let r =
+    if n >= 512 then
+      rust_triangulate_polygon_sub_rel poly.coords.xs poly.coords.ys 0 n poly.rings offset
+    else begin
+      let est = (3 * (n + (2 * nr))) + 16 in
+      let buf = Geom.Ints.unsafe_ensure out est in
+      rust_triangulate_polygon poly.coords.xs poly.coords.ys poly.rings offset buf pos
+    end
+  in
   if r >= 0 then Geom.Ints.unsafe_set_len out (pos + r)
   else begin
     let need = -r in
@@ -63,10 +78,15 @@ let triangulate_rust ~offset (poly : Geom.Polygon.t) out =
 
 let triangulate_rust_sub ~offset ~xs ~ys ~base ~len ~rings out =
   let nr = Array.length rings - 1 in
-  let est = (3 * (len + (2 * nr))) + 16 in
   let pos = Geom.Ints.length out in
-  let buf = Geom.Ints.unsafe_ensure out est in
-  let r = rust_triangulate_polygon_sub xs ys base len rings offset buf pos in
+  let r =
+    if len >= 512 then rust_triangulate_polygon_sub_rel xs ys base len rings offset
+    else begin
+      let est = (3 * (len + (2 * nr))) + 16 in
+      let buf = Geom.Ints.unsafe_ensure out est in
+      rust_triangulate_polygon_sub xs ys base len rings offset buf pos
+    end
+  in
   if r >= 0 then Geom.Ints.unsafe_set_len out (pos + r)
   else begin
     let need = -r in

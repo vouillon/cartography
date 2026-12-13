@@ -303,7 +303,7 @@ value caml_osmk_delta_decode_int64_byte(value ba, value pos, value len)
    it. Bigarray data lives outside the OCaml heap and never moves; the Bigarray
    values themselves are registered as roots while the lock is released. */
 
-#define OSMK_RELEASE_THRESHOLD 65536
+#define OSMK_RELEASE_THRESHOLD 8192
 
 value caml_osmk_radix_sort(value keys, value idx, value tmp_keys, value tmp_idx,
                            value len, value bits)
@@ -541,7 +541,7 @@ value caml_osmk_key_index_probe(value keys, value rows, value dir, value v_min_k
     const int32_t *d = (size == 0) ? NULL : (const int32_t *)Caml_ba_data_val(dir);
     const int64_t *p = (const int64_t *)Caml_ba_data_val(probes) + pos;
     int32_t *o = (int32_t *)Caml_ba_data_val(out) + dst;
-    if (len >= 8192 && size >= 16384) {
+    if (len >= 2048 && size >= 16384) {
       caml_release_runtime_system();
       osmk_key_index_probe(k, r, d, min_k, max_k, shift, size, p, len, o);
       caml_acquire_runtime_system();

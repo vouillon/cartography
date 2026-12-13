@@ -1,8 +1,12 @@
 /* Glue between spatial_geom OCaml externals and kernels-rs geometry kernels. */
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <caml/mlvalues.h>
 #include <caml/bigarray.h>
+#include <caml/memory.h>
+#include <caml/threads.h>
 
 extern intptr_t osmk_triangulate_polygon(
     const int32_t *xs, const int32_t *ys, uintptr_t n_verts,
@@ -722,4 +726,170 @@ value caml_osmg_v3_pack_group_points_i32_byte(value *argv, int argn)
       argv[13], argv[14], argv[15],
       Long_val(argv[16]), Long_val(argv[17]), Long_val(argv[18]),
       argv[19]);
+}
+
+/* ---- Runtime-lock-releasing variants for large geometries (prevents STW stalls) ---- */
+
+value caml_osmg_triangulate_single_ring_i32_rel(
+    value xs_ba, value ys_ba, value v_base, value v_len, value out_ba, value v_pos)
+{
+  CAMLparam3(xs_ba, ys_ba, out_ba);
+  intnat base = Long_val(v_base);
+  intnat len = Long_val(v_len);
+  intnat pos = Long_val(v_pos);
+  if (len < 3) CAMLreturn(Val_long(0));
+  const int32_t *xs = (const int32_t *)Caml_ba_data_val(xs_ba) + base;
+  const int32_t *ys = (const int32_t *)Caml_ba_data_val(ys_ba) + base;
+  int32_t *out = (int32_t *)Caml_ba_data_val(out_ba) + pos;
+  intnat cap = (intnat)Caml_ba_array_val(out_ba)->dim[0] - pos;
+  if (cap < 0) cap = 0;
+  caml_release_runtime_system();
+  intptr_t r = osmk_triangulate_single_ring_i32(xs, ys, (uintptr_t)len, out, (uintptr_t)cap);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_triangulate_single_ring_i32_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_triangulate_single_ring_i32_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+}
+
+value caml_osmg_triangulate_polygon_sub_rel(
+    value xs, value ys, value v_base, value v_n_verts, value rings, value v_offset)
+{
+  CAMLparam3(xs, ys, rings);
+  intnat base = Long_val(v_base);
+  intnat n_verts = Long_val(v_n_verts);
+  intnat offset = Long_val(v_offset);
+  intnat xs_dim = Caml_ba_array_val(xs)->dim[0];
+  intnat ys_dim = Caml_ba_array_val(ys)->dim[0];
+  mlsize_t n_rings_p1 = Wosize_val(rings);
+  if (base < 0 || n_verts < 3 || base + n_verts > xs_dim || base + n_verts > ys_dim
+      || n_rings_p1 < 2)
+    CAMLreturn(Val_long(0));
+  intptr_t stack_rings[64];
+  intptr_t *rings_copy = (n_rings_p1 <= 64)
+      ? stack_rings
+      : (intptr_t *)malloc(n_rings_p1 * sizeof(intptr_t));
+  if (!rings_copy) CAMLreturn(Val_long(0));
+  memcpy(rings_copy, int_array_cptr(rings, 0), n_rings_p1 * sizeof(intptr_t));
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(xs) + base;
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(ys) + base;
+  caml_release_runtime_system();
+  intptr_t r = osmk_triangulate_polygon(
+      px, py, (uintptr_t)n_verts, rings_copy, (uintptr_t)n_rings_p1,
+      (intptr_t)offset, NULL, 0);
+  caml_acquire_runtime_system();
+  if (rings_copy != stack_rings) free(rings_copy);
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_triangulate_polygon_sub_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_triangulate_polygon_sub_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+}
+
+value caml_osmg_ring_self_intersects_i32_rel(value xs, value ys, value v_budget)
+{
+  CAMLparam2(xs, ys);
+  intnat n0 = Caml_ba_array_val(xs)->dim[0];
+  if (n0 < 3) CAMLreturn(Val_long(0));
+  int64_t budget = (int64_t)Long_val(v_budget);
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(xs);
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(ys);
+  caml_release_runtime_system();
+  int32_t r = osmk_ring_self_intersects_i32(px, py, (uintptr_t)n0, budget);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_simplify_line_rel(value xs, value ys, value v_tol2, value out_arr)
+{
+  CAMLparam3(xs, ys, out_arr);
+  intnat n = Caml_ba_array_val(xs)->dim[0];
+  if (n <= 0) CAMLreturn(Val_long(0));
+  double tol2 = Double_val(v_tol2);
+  intptr_t *tmp = (intptr_t *)malloc((size_t)n * sizeof(intptr_t));
+  if (!tmp) CAMLreturn(Val_long(0));
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(xs);
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(ys);
+  caml_release_runtime_system();
+  uintptr_t k = osmk_simplify_line(px, py, (uintptr_t)n, tol2, tmp);
+  caml_acquire_runtime_system();
+  mlsize_t out_len = Wosize_val(out_arr);
+  if (k > (uintptr_t)out_len) k = (uintptr_t)out_len;
+  if (k > 0) memcpy(int_array_mptr(out_arr, 0), tmp, k * sizeof(intptr_t));
+  free(tmp);
+  CAMLreturn(Val_long((intnat)k));
+}
+
+value caml_osmg_simplify_ring_rel(
+    value xs, value ys, value v_tol2, value v_keep_min, value out_arr)
+{
+  CAMLparam3(xs, ys, out_arr);
+  intnat n = Caml_ba_array_val(xs)->dim[0];
+  if (n < 3) CAMLreturn(Val_long(0));
+  double tol2 = Double_val(v_tol2);
+  int32_t keep_min = (int32_t)Long_val(v_keep_min);
+  intptr_t *tmp = (intptr_t *)malloc((size_t)n * sizeof(intptr_t));
+  if (!tmp) CAMLreturn(Val_long(0));
+  const int32_t *px = (const int32_t *)Caml_ba_data_val(xs);
+  const int32_t *py = (const int32_t *)Caml_ba_data_val(ys);
+  caml_release_runtime_system();
+  uintptr_t k = osmk_simplify_ring(px, py, (uintptr_t)n, tol2, keep_min, tmp);
+  caml_acquire_runtime_system();
+  mlsize_t out_len = Wosize_val(out_arr);
+  if (k > (uintptr_t)out_len) k = (uintptr_t)out_len;
+  if (k > 0) memcpy(int_array_mptr(out_arr, 0), tmp, k * sizeof(intptr_t));
+  free(tmp);
+  CAMLreturn(Val_long((intnat)k));
+}
+
+value caml_osmg_polylabel_search_rel(
+    value xs, value ys, value rings, value v_ox, value v_oy,
+    value v_w, value v_hgt, value v_gx, value v_gy, value v_precision, value out_xy)
+{
+  CAMLparam4(xs, ys, rings, out_xy);
+  intnat n_verts = Caml_ba_array_val(xs)->dim[0];
+  mlsize_t n_rings_p1 = Wosize_val(rings);
+  int64_t ox = (int64_t)Long_val(v_ox);
+  int64_t oy = (int64_t)Long_val(v_oy);
+  double w = Double_val(v_w);
+  double hgt = Double_val(v_hgt);
+  double gx = Double_val(v_gx);
+  double gy = Double_val(v_gy);
+  double precision = Double_val(v_precision);
+  double res[2] = { gx, gy };
+  if (n_verts > 0 && n_rings_p1 >= 2) {
+    intptr_t stack_rings[64];
+    intptr_t *rings_copy = (n_rings_p1 <= 64)
+        ? stack_rings
+        : (intptr_t *)malloc(n_rings_p1 * sizeof(intptr_t));
+    if (rings_copy) {
+      memcpy(rings_copy, int_array_cptr(rings, 0), n_rings_p1 * sizeof(intptr_t));
+      const int32_t *px = (const int32_t *)Caml_ba_data_val(xs);
+      const int32_t *py = (const int32_t *)Caml_ba_data_val(ys);
+      caml_release_runtime_system();
+      osmk_polylabel_search(
+          px, py, (uintptr_t)n_verts, rings_copy, (uintptr_t)n_rings_p1,
+          ox, oy, w, hgt, gx, gy, precision, res);
+      caml_acquire_runtime_system();
+      if (rings_copy != stack_rings) free(rings_copy);
+    }
+  }
+  Store_double_field(out_xy, 0, res[0]);
+  Store_double_field(out_xy, 1, res[1]);
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmg_polylabel_search_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_polylabel_search_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4],
+      argv[5], argv[6], argv[7], argv[8], argv[9], argv[10]);
 }
