@@ -242,6 +242,107 @@ let add t (cols : Column.any array) =
                   handle_res (Dict.check_sorted_i32 x0 codes dict ~pos:0 ~len:n ~strict:is_unique);
                   true
               | None -> false)
+          | None, Some col1 -> (
+              match non_null_strings cols k0 with
+              | Some (codes, dict) ->
+                  let is_unique = not (List.is_empty t.keys) in
+                  check_boundary is_unique;
+                  let module A = Bigarray.Array1 in
+                  let res = ref 0 in
+                  let check_loop get1 =
+                    let prev_c = ref (Int32.to_int (A.unsafe_get codes 0)) in
+                    let prev_x = ref (get1 0) in
+                    let i = ref 1 in
+                    while !i < n && !res = 0 do
+                      let k = !i in
+                      let c = Int32.to_int (A.unsafe_get codes k) in
+                      let x = get1 k in
+                      if c = !prev_c then begin
+                        if x < !prev_x then res := k
+                        else if is_unique && x = !prev_x then res := -k
+                      end
+                      else begin
+                        let cmp = Dict.compare dict !prev_c dict c in
+                        if cmp > 0 then res := k
+                        else if cmp = 0 then begin
+                          if x < !prev_x then res := k
+                          else if is_unique && x = !prev_x then res := -k
+                        end
+                      end;
+                      prev_c := c;
+                      prev_x := x;
+                      incr i
+                    done
+                  in
+                  (match col1 with
+                  | I64 x1 -> check_loop (fun k -> Int64.to_int (A.unsafe_get x1 k))
+                  | I32 x1 -> check_loop (fun k -> Int32.to_int (A.unsafe_get x1 k)));
+                  handle_res !res;
+                  true
+              | None -> false)
+          | _ -> false)
+      | [ k0; k1; k2 ], ([] | [ { key = [ _; _; _ ]; rest = []; _ } ])
+        when List.is_empty t.keys || List.equal Int.equal (List.hd t.keys).key [ k0; k1; k2 ] -> (
+          match (non_null_ints cols k0, non_null_strings cols k1, non_null_ints cols k2) with
+          | Some col0, Some (codes, dict), Some col2 ->
+              let is_unique = not (List.is_empty t.keys) in
+              check_boundary is_unique;
+              let module A = Bigarray.Array1 in
+              let res = ref 0 in
+              let check_loop get0 get2 =
+                let prev_x0 = ref (get0 0) in
+                let prev_c1 = ref (Int32.to_int (A.unsafe_get codes 0)) in
+                let prev_x2 = ref (get2 0) in
+                let i = ref 1 in
+                while !i < n && !res = 0 do
+                  let k = !i in
+                  let x0 = get0 k in
+                  if x0 > !prev_x0 then begin
+                    prev_x0 := x0;
+                    prev_c1 := Int32.to_int (A.unsafe_get codes k);
+                    prev_x2 := get2 k
+                  end
+                  else if x0 < !prev_x0 then res := k
+                  else begin
+                    let c1 = Int32.to_int (A.unsafe_get codes k) in
+                    let x2 = get2 k in
+                    if c1 = !prev_c1 then begin
+                      if x2 < !prev_x2 then res := k
+                      else if is_unique && x2 = !prev_x2 then res := -k
+                    end
+                    else begin
+                      let cmp = Dict.compare dict !prev_c1 dict c1 in
+                      if cmp > 0 then res := k
+                      else if cmp = 0 then begin
+                        if x2 < !prev_x2 then res := k
+                        else if is_unique && x2 = !prev_x2 then res := -k
+                      end
+                    end;
+                    prev_c1 := c1;
+                    prev_x2 := x2
+                  end;
+                  incr i
+                done
+              in
+              (match (col0, col2) with
+              | I64 x0, I64 x2 ->
+                  check_loop
+                    (fun k -> Int64.to_int (A.unsafe_get x0 k))
+                    (fun k -> Int64.to_int (A.unsafe_get x2 k))
+              | I64 x0, I32 x2 ->
+                  check_loop
+                    (fun k -> Int64.to_int (A.unsafe_get x0 k))
+                    (fun k -> Int32.to_int (A.unsafe_get x2 k))
+              | I32 x0, I64 x2 ->
+                  check_loop
+                    (fun k -> Int32.to_int (A.unsafe_get x0 k))
+                    (fun k -> Int64.to_int (A.unsafe_get x2 k))
+              | I32 x0, I32 x2 ->
+                  check_loop
+                    (fun k -> Int32.to_int (A.unsafe_get x0 k))
+                    (fun k -> Int32.to_int (A.unsafe_get x2 k)));
+              handle_res !res;
+              true
           | _ -> false)
       | [], [] -> true
       | _ -> false

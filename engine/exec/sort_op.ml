@@ -164,17 +164,18 @@ let in_sequence keys (runs : Store.t array) =
   done;
   !ok
 
-(* A buffer large enough, on several domains, when the copy its sorted runs make fits in
-   the budget: the chunks cut into one group per domain, of about equal rows. *)
+(* A buffer large enough, on several domains: the chunks cut into one group per domain,
+   of about equal rows. Each group is sorted in place by index only (using the sort
+   temporaries already reserved in the buffer's budget) and then range-merged directly
+   into final output batches with a single gather pass and no intermediate data copy. *)
 let parallel_min_rows () = 4 * Settings.chunk_rows ()
 
-let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
+let parallel_groups_of (cs : Column.any array array) keys =
   let rows = Array.fold_left (fun n c -> n + Store.columns_length c) 0 cs in
   let d = Engine_pool.Pool.domains () in
   if
     (not (Engine_pool.Pool.parallel ()))
-    || rows < parallel_min_rows () || Array.length cs < 2
-    || not (Scratch.try_reserve scratch bytes)
+    || List.is_empty keys || rows < parallel_min_rows () || Array.length cs < 2
   then None
   else begin
     let target = (rows + d - 1) / d in
@@ -190,8 +191,333 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
         end)
       cs;
     if not (List.is_empty !current) then groups := Array.of_list (List.rev !current) :: !groups;
-    Some (Array.of_list (List.rev !groups))
+    let gs = Array.of_list (List.rev !groups) in
+    if Array.length gs >= 2 then Some gs else None
   end
+
+let[@inline always] perm_at (order : Permutation.order) i =
+  match order with
+  | Permutation.Identity _ -> i
+  | Permutation.I32 a -> Int32.to_int (Bigarray.Array1.unsafe_get a i)
+  | Permutation.Arr a -> Array.unsafe_get a i
+
+let empty_i64 = Engine_buffer.create Engine_buffer.int64 0
+let empty_i32 = Engine_buffer.create Engine_buffer.int32 0
+
+let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.any array array)
+    (groups : Column.any array array array) (emit : Batch.t -> unit) =
+  let module A = Bigarray.Array1 in
+  let ng = Array.length groups in
+  let nchunks = Array.length cs in
+  let nkeys = List.length keys in
+  let key_ids = List.init nkeys Fun.id in
+  let rest_key_ids = List.tl key_ids in
+  let rest_after_k1 = match rest_key_ids with _ :: r -> r | [] -> [] in
+  let cs_starts =
+    let s = Array.make (nchunks + 1) 0 in
+    Array.iteri (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols) cs;
+    s
+  in
+  let total_rows = cs_starts.(nchunks) in
+  let uniform =
+    let l0 = cs_starts.(1) in
+    let ok = ref (l0 > 0 && cs_starts.(nchunks) - cs_starts.(nchunks - 1) <= l0) in
+    for c = 1 to nchunks - 2 do
+      if cs_starts.(c + 1) - cs_starts.(c) <> l0 then ok := false
+    done;
+    if !ok then l0 else 0
+  in
+  let uniform_shift =
+    if uniform > 0 && uniform land (uniform - 1) = 0 then
+      let rec ctz x s = if x <= 1 then s else ctz (x lsr 1) (s + 1) in
+      ctz uniform 0
+    else -1
+  in
+  let g_len = Array.map (fun g -> Array.fold_left (fun n c -> n + Store.columns_length c) 0 g) groups in
+  let g_row_base = Array.make ng 0 in
+  for g = 1 to ng - 1 do
+    g_row_base.(g) <- g_row_base.(g - 1) + g_len.(g - 1)
+  done;
+  (* Phase 1: sort each group's key columns on the pool (zero copy of payload columns). *)
+  let g_keys = Array.make ng [||] in
+  let g_order = Array.make ng (Permutation.Identity 0) in
+  Engine_pool.Pool.iter ~n:ng (fun g ->
+      let grp = groups.(g) in
+      let kcols =
+        if Array.length grp = 1 then Array.of_list (List.map (fun k -> grp.(0).(k)) keys)
+        else Array.of_list (List.map (concat grp) keys)
+      in
+      let ord = Permutation.sort_order kcols key_ids in
+      g_keys.(g) <- kcols;
+      g_order.(g) <- ord);
+  (* Detect unboxed int fast paths for key 0 (and key 1) across all groups. *)
+  let extract_int_mode pos =
+    let has64 = ref false and has32 = ref false and has_other = ref false in
+    let b64 = Array.make ng empty_i64 and b32 = Array.make ng empty_i32 in
+    for g = 0 to ng - 1 do
+      let (Column.Any c) = g_keys.(g).(pos) in
+      match (Column.data c, Column.validity c) with
+      | Column.Ints x, None ->
+          has64 := true;
+          b64.(g) <- x
+      | Column.Ints32 x, None ->
+          has32 := true;
+          b32.(g) <- x
+      | _ -> has_other := true
+    done;
+    let mode =
+      if !has_other || (!has64 && !has32) then 2
+      else if !has32 then 1
+      else 0
+    in
+    (mode, b64, b32)
+  in
+  let k0_mode, k0_i64, k0_i32 = extract_int_mode 0 in
+  let k1_mode, k1_i64, k1_i32 =
+    if nkeys >= 2 && k0_mode < 2 then extract_int_mode 1
+    else (2, Array.make ng empty_i64, Array.make ng empty_i32)
+  in
+  let cmp_entry ga ra gb rb = Merge.compare_rows key_ids g_keys.(ga) ra g_keys.(gb) rb in
+  (* Stateless chunk gatherers over [cs], shared lock-free across all range tasks. *)
+  let width = Array.length cs.(0) in
+  let gatherers =
+    Array.init width (fun j ->
+        let (Column.Any c0) = cs.(0).(j) in
+        let ty = Column.ty c0 in
+        let g =
+          Column.chunk_gatherer_unchecked
+            (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(j)) cs)
+        in
+        fun ~len ids offsets -> Column.Any (g ~nulls:false ~len ids offsets))
+  in
+  let merge_range lo_arr hi_arr push_cols =
+    let pos = Array.copy lo_arr in
+    let alive = Array.make ng false in
+    let cur_raw = Array.make ng 0 in
+    let cur_k0 = Array.make ng max_int in
+    let cur_k1 = Array.make ng 0 in
+    let alive_count = ref 0 in
+    let load_cur g =
+      let raw = perm_at (Array.unsafe_get g_order g) (Array.unsafe_get pos g) in
+      Array.unsafe_set cur_raw g raw;
+      if k0_mode = 0 then
+        Array.unsafe_set cur_k0 g (Int64.to_int (A.unsafe_get (Array.unsafe_get k0_i64 g) raw))
+      else if k0_mode = 1 then
+        Array.unsafe_set cur_k0 g (Int32.to_int (A.unsafe_get (Array.unsafe_get k0_i32 g) raw));
+      if k1_mode = 0 then
+        Array.unsafe_set cur_k1 g (Int64.to_int (A.unsafe_get (Array.unsafe_get k1_i64 g) raw))
+      else if k1_mode = 1 then
+        Array.unsafe_set cur_k1 g (Int32.to_int (A.unsafe_get (Array.unsafe_get k1_i32 g) raw))
+    in
+    for g = 0 to ng - 1 do
+      if pos.(g) < hi_arr.(g) then begin
+        alive.(g) <- true;
+        incr alive_count;
+        load_cur g
+      end
+    done;
+    if !alive_count > 0 then begin
+      let beats a b =
+        if not (Array.unsafe_get alive a) then false
+        else if not (Array.unsafe_get alive b) then true
+        else if k0_mode < 2 then
+          let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+          if ka < kb then true
+          else if ka > kb then false
+          else if nkeys = 1 then a < b
+          else if k1_mode < 2 then
+            let k1a = Array.unsafe_get cur_k1 a and k1b = Array.unsafe_get cur_k1 b in
+            if k1a < k1b then true
+            else if k1a > k1b then false
+            else if List.is_empty rest_after_k1 then a < b
+            else
+              let c =
+                Merge.compare_rows rest_after_k1 (Array.unsafe_get g_keys a)
+                  (Array.unsafe_get cur_raw a) (Array.unsafe_get g_keys b)
+                  (Array.unsafe_get cur_raw b)
+              in
+              c < 0 || (c = 0 && a < b)
+          else
+            let c =
+              Merge.compare_rows rest_key_ids (Array.unsafe_get g_keys a)
+                (Array.unsafe_get cur_raw a) (Array.unsafe_get g_keys b)
+                (Array.unsafe_get cur_raw b)
+            in
+            c < 0 || (c = 0 && a < b)
+        else
+          let c =
+            Merge.compare_rows key_ids (Array.unsafe_get g_keys a) (Array.unsafe_get cur_raw a)
+              (Array.unsafe_get g_keys b) (Array.unsafe_get cur_raw b)
+          in
+          c < 0 || (c = 0 && a < b)
+      in
+      let tree = Array.make ng (-1) in
+      let winner = ref (-1) in
+      let replay i =
+        let w = ref i in
+        let p = ref ((ng + i) lsr 1) in
+        while !p > 0 do
+          let l = Array.unsafe_get tree !p in
+          if l < 0 then begin
+            Array.unsafe_set tree !p !w;
+            w := -1;
+            p := 0
+          end
+          else begin
+            if not (beats !w l) then begin
+              Array.unsafe_set tree !p !w;
+              w := l
+            end;
+            p := !p lsr 1
+          end
+        done;
+        if !w >= 0 then winner := !w
+      in
+      for g = 0 to ng - 1 do
+        replay g
+      done;
+      let global_rows = Array.make batch_size 0 in
+      let ids = Array.make batch_size 0 in
+      let offs = Array.make batch_size 0 in
+      let buf_n = ref 0 in
+      let flush () =
+        let len = !buf_n in
+        if len > 0 then begin
+          if
+            not
+              (Engine_kernels.Active.split_chunk_order ~order:global_rows ~base:0 ~len
+                 ~starts:cs_starts ~nchunks ~uniform_shift ~uniform ~ids ~offs)
+          then invalid_arg "Sort_op.emit_parallel_in_memory: index out of bounds";
+          let cols = Array.map (fun g -> g ~len ids offs) gatherers in
+          push_cols cols;
+          buf_n := 0
+        end
+      in
+      while !alive_count > 0 do
+        let w = !winner in
+        let raw = Array.unsafe_get cur_raw w in
+        Array.unsafe_set global_rows !buf_n (Array.unsafe_get g_row_base w + raw);
+        buf_n := !buf_n + 1;
+        if !buf_n = batch_size then flush ();
+        let nxt = Array.unsafe_get pos w + 1 in
+        Array.unsafe_set pos w nxt;
+        if nxt < Array.unsafe_get hi_arr w then load_cur w
+        else begin
+          Array.unsafe_set alive w false;
+          Array.unsafe_set cur_k0 w max_int;
+          decr alive_count
+        end;
+        if !alive_count > 0 then replay w
+      done;
+      flush ()
+    end
+  in
+  (* Phase 2: plan parallel ranges within currently available memory budget. *)
+  let d = Engine_pool.Pool.domains () in
+  let row_bytes = max 1 (data_bytes / max 1 total_rows) in
+  let target = max batch_size ((total_rows + (4 * d) - 1) / (4 * d)) in
+  let avail =
+    match Settings.memory () with
+    | Some m -> Some (min m (max 0 (Budget.available ())))
+    | None -> None
+  in
+  let rec plan_w w =
+    if w < 2 then None
+    else
+      let cap =
+        match avail with
+        | Some a -> (a * 2) / (3 * w * row_bytes)
+        | None -> max_int
+      in
+      let r = min target cap in
+      if r >= batch_size && total_rows >= 2 * r then Some (r, w)
+      else plan_w (w - 1)
+  in
+  let run_serial () =
+    let lo = Array.make ng 0 in
+    merge_range lo g_len (fun cols ->
+        emit { Batch.length = Store.columns_length cols; columns = cols; selection = None })
+  in
+  match plan_w (d + 1) with
+  | None -> run_serial ()
+  | Some (range_rows, w) -> (
+      let rec reserve w =
+        if w < 2 then None
+        else
+          let held = min data_bytes (w * range_rows * row_bytes) in
+          if Scratch.try_reserve scratch held then Some (w, held)
+          else reserve (w - 1)
+      in
+      match reserve w with
+      | None -> run_serial ()
+      | Some (w, held) ->
+          Fun.protect
+            ~finally:(fun () -> Scratch.release scratch held)
+            (fun () ->
+              (* Sample every [range_rows / ng] rows per group to form balanced splitters. *)
+              let step = max 1 (range_rows / ng) in
+              let sample_list = ref [] in
+              for g = 0 to ng - 1 do
+                let len = g_len.(g) in
+                let i = ref step in
+                while !i < len do
+                  sample_list := (g, perm_at g_order.(g) !i) :: !sample_list;
+                  i := !i + step
+                done
+              done;
+              let samples = Array.of_list !sample_list in
+              Array.stable_sort
+                (fun (ga, ra) (gb, rb) ->
+                  let c = cmp_entry ga ra gb rb in
+                  if c <> 0 then c else Int.compare ga gb)
+                samples;
+              let splitters_rev = ref [] in
+              let last_s = ref None in
+              let n_samples = Array.length samples in
+              let idx = ref (ng - 1) in
+              while !idx < n_samples do
+                let sg, srow = samples.(!idx) in
+                let is_dup =
+                  match !last_s with
+                  | Some (pg, prow) -> cmp_entry pg prow sg srow = 0
+                  | None -> false
+                in
+                if not is_dup then begin
+                  splitters_rev := (sg, srow) :: !splitters_rev;
+                  last_s := Some (sg, srow)
+                end;
+                idx := !idx + ng
+              done;
+              let splitters = Array.of_list (List.rev !splitters_rev) in
+              let nranges = Array.length splitters + 1 in
+              if nranges <= 1 then run_serial ()
+              else begin
+                let bounds = Array.make_matrix (nranges + 1) ng 0 in
+                for g = 0 to ng - 1 do
+                  bounds.(nranges).(g) <- g_len.(g)
+                done;
+                Engine_pool.Pool.iter ~n:(Array.length splitters) (fun p ->
+                    let sg, srow = splitters.(p) in
+                    for g = 0 to ng - 1 do
+                      let ord = g_order.(g) in
+                      let a = ref 0 and b = ref g_len.(g) in
+                      while !a < !b do
+                        let mid = (!a + !b) lsr 1 in
+                        if cmp_entry g (perm_at ord mid) sg srow < 0 then a := mid + 1
+                        else b := mid
+                      done;
+                      bounds.(p + 1).(g) <- !a
+                    done);
+                Engine_pool.Pool.map_ordered ~n:nranges ~window:w
+                  (fun p ->
+                    let out = ref [] in
+                    merge_range bounds.(p) bounds.(p + 1) (fun cols ->
+                        out :=
+                          { Batch.length = Store.columns_length cols; columns = cols; selection = None }
+                          :: !out);
+                    List.rev !out)
+                  (fun _ batches -> List.iter emit batches)
+              end))
 
 (* Bytes per row that sorting a buffer takes besides the buffer, counted with it: the
    key columns concatenated and normalised (8 bytes each per key), the radix sort's keys,
@@ -371,9 +697,6 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       buf_rows := !buf_rows + nrows
     end
   in
-  (* The sorted copies of the parallel path: the buffer's size (its sort temporaries are
-     already counted). *)
-  let parallel_groups cs = parallel_groups_of ~scratch ~bytes:!data cs in
   let finish () =
     let to_sink cols =
       sink.push { Batch.length = Store.columns_length cols; columns = cols; selection = None }
@@ -381,38 +704,11 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     if Queue.is_empty pending && List.is_empty !written then begin
       if not (List.is_empty !chunks) then begin
         let cs = buffered () in
+        let data_bytes = !data in
         Fun.protect ~finally:release (fun () ->
-            match parallel_groups cs with
+            match parallel_groups_of cs keys with
             | Some groups ->
-                (* Runs sorted by pool tasks, kept in memory (their bytes reserved), merged
-                   stably in input order. *)
-                let copy = !data in
-                Fun.protect
-                  ~finally:(fun () -> Scratch.release scratch copy)
-                  (fun () ->
-                    let runs =
-                      Array.make (Array.length groups) [||]
-                    in
-                    Engine_pool.Pool.iter ~n:(Array.length groups) (fun g ->
-                        let out = ref [] in
-                        emit_sorted ~batch_size groups.(g) (permutation groups.(g) keys)
-                          (fun cols -> out := cols :: !out);
-                        runs.(g) <- Array.of_list (List.rev !out));
-                    let sources () =
-                      Array.map
-                        (fun run ->
-                          let i = ref 0 in
-                          Merge.source (fun () ->
-                              if !i < Array.length run then begin
-                                incr i;
-                                Some run.(!i - 1)
-                              end
-                              else None))
-                        runs
-                    in
-                    (* On one domain: merged by ranges, the runs in memory took 0.5 GB more
-                       (IdF [polygons] at 4 GB) for no gain in wall time. *)
-                    Merge.merge ~batch_size ~keys types (sources ()) sink.push)
+                emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes cs groups sink.push
             | None -> emit_sorted ~batch_size cs (permutation cs keys) to_sink)
       end
     end

@@ -399,6 +399,28 @@ let union_props schema (inputs : t list) =
         monotone = [];
       }
 
+let rec const_eq_cols (e : bool Rexpr.t) =
+  match e with
+  | Rexpr.And (a, b) -> const_eq_cols a @ const_eq_cols b
+  | Rexpr.Compare (Expr.Eq, Rexpr.Input (_, j), Rexpr.Const _)
+  | Rexpr.Compare (Expr.Eq, Rexpr.Const _, Rexpr.Input (_, j)) -> [ j ]
+  | _ -> []
+
+(* Columns constrained to a constant by [pred] have only one value in the filtered output:
+   they may be skipped in [sorted_by] ([monotone]) and dropped from [unique] keys. *)
+let filter_props schema props pred =
+  match const_eq_cols pred with
+  | [] -> props
+  | cols ->
+      let const_ids = ids_of schema cols in
+      let monotone =
+        dedupe (props.monotone @ List.filter (fun id -> mem_int id props.sorted_by) const_ids)
+      in
+      let unique =
+        List.map (fun u -> List.filter (fun id -> not (mem_int id const_ids)) u) props.unique
+      in
+      { props with monotone; unique }
+
 let rec push_filter pred (p : t) =
   match (p.op, p.inputs) with
   | Union, inputs ->
@@ -424,9 +446,21 @@ let rec push_filter pred (p : t) =
             pred
         in
         let input' = push_filter pred' input in
-        { p with inputs = [ input' ] }
-      else { op = Filter pred; schema = p.schema; props = p.props; inputs = [ p ] }
-  | _ -> { op = Filter pred; schema = p.schema; props = p.props; inputs = [ p ] }
+        { p with inputs = [ input' ]; props = restrict input'.props (Schema.ids p.schema) }
+      else
+        {
+          op = Filter pred;
+          schema = p.schema;
+          props = filter_props p.schema p.props pred;
+          inputs = [ p ];
+        }
+  | _ ->
+      {
+        op = Filter pred;
+        schema = p.schema;
+        props = filter_props p.schema p.props pred;
+        inputs = [ p ];
+      }
 
 let rec plan_node (q : Logical.t) =
   let p =

@@ -648,7 +648,57 @@ let boundary_tests () =
   check "unique with a sort prefix, new run"
     (accepted ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 1 "b" ] ]);
   check "unique with nulls"
-    (rejected ~unique:[ T.i ] [ [ row 1 "a"; [ Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ]; [ [ Value.Null; Value.String "x"; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ] ])
+    (rejected ~unique:[ T.i ] [ [ row 1 "a"; [ Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ]; [ [ Value.Null; Value.String "x"; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ] ]);
+  (* Fast paths for (string, int) and (int, string, int) sort/unique checks. *)
+  check "(string, int) sorted+unique valid"
+    (accepted ~sorted_by:[ T.s; T.i ] ~unique:[ T.s; T.i ]
+       [ [ row 1 "a"; row 2 "a"; row 1 "b" ]; [ row 2 "b"; row 0 "c" ] ]);
+  check "(string, int) out of order within chunk"
+    (rejected ~sorted_by:[ T.s; T.i ] [ [ row 2 "a"; row 1 "a" ] ]);
+  check "(string, int) string out of order within chunk"
+    (rejected ~sorted_by:[ T.s; T.i ] [ [ row 1 "b"; row 2 "a" ] ]);
+  check "(string, int) duplicate within chunk"
+    (rejected ~sorted_by:[ T.s; T.i ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 1 "a" ] ]);
+  let module T3 = struct
+    let def = Table.define "t3"
+    let h = Table.int def "h"
+    let s = Table.string def "s"
+    let id = Table.int def "id"
+  end in
+  let write3 ?sorted_by ?unique chunks =
+    with_db (fun db ->
+        match
+          let w = Db.Writer.create ?sorted_by ?unique db "t3" T3.def in
+          List.iter
+            (fun rows ->
+              let t =
+                Table.build T3.def
+                  [
+                    Table.values T3.h (List.map (fun (h, _, _) -> h) rows);
+                    Table.values T3.s (List.map (fun (_, s, _) -> s) rows);
+                    Table.values T3.id (List.map (fun (_, _, id) -> id) rows);
+                  ]
+              in
+              Q.iter_batches (fun b -> Db.Writer.add_batch w b) (Q.scan t))
+            chunks;
+          Db.Writer.commit w
+        with
+        | () -> true
+        | exception Storage_error _ -> false)
+  in
+  check "(int, string, int) valid"
+    (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] ~unique:[ T3.h; T3.s; T3.id ]
+       [ [ (1, "a", 1); (1, "a", 2); (1, "b", 0); (2, "a", 0) ] ]);
+  check "(int, string, int) int0 out of order"
+    (not (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] [ [ (2, "a", 1); (1, "a", 2) ] ]));
+  check "(int, string, int) string out of order on tie"
+    (not (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] [ [ (1, "b", 1); (1, "a", 2) ] ]));
+  check "(int, string, int) int2 out of order on tie"
+    (not (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] [ [ (1, "a", 2); (1, "a", 1) ] ]));
+  check "(int, string, int) duplicate on tie"
+    (not
+       (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] ~unique:[ T3.h; T3.s; T3.id ]
+          [ [ (1, "a", 2); (1, "a", 2) ] ]))
 
 (* A group_by without keys has one row, known unique on the empty key ("at most one row"):
    stored, the key is kept, read back and used by the planner; a manifest declaring it

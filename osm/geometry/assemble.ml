@@ -250,45 +250,40 @@ let absorbed base ~ways ~relations ~areas =
 (* ---- Features ---- *)
 
 let polygons ~areas ~ways ~relations ~absorbed =
-  (* Relations first: the union is then sorted by type and id, as [areas] is, and the
-     two are merge joined without sorting the tags of every area way. *)
-  let tags =
-    Q.union
-      [
-        Q.scan relations
-        |> Q.filter (Rules.any_significant Relations.tag_keys)
-        |> Q.select
-             [
-               E.string "relation" |> as_ "osm_type";
-               Relations.rel |> as_ "osm_id";
-               Relations.tag_keys;
-               Relations.tag_values;
-             ];
-        Q.scan ways
-        |> Q.filter E.(Ways.kind = string "area")
-        |> Q.anti_join ~on:[ (Ways.way, Absorbed.way) ] (Q.scan absorbed)
-        |> Q.select
-             [
-               E.string "way" |> as_ "osm_type";
-               Ways.way |> as_ "osm_id";
-               Ways.tag_keys;
-               Ways.tag_values;
-             ];
-      ]
+  (* Split relation and way polygons so each branch merge-joins on the single integer id
+     key directly against the stored table ([ways] and [absorbed] read in place without
+     materializing/spilling a unioned tags store or running a 2-key string+int join). *)
+  let relation_polygons =
+    Q.scan areas
+    |> Q.filter E.(Areas.osm_type = string "relation" && list_length Areas.polygons > int 1)
+    |> Q.join ~on:[ (Areas.osm_id, Relations.rel) ]
+         (Q.scan relations
+         |> Q.filter (Rules.any_significant Relations.tag_keys)
+         |> Q.select [ Relations.rel; Relations.tag_keys; Relations.tag_values ])
+    |> with_bbox ~lons:Areas.lons ~lats:Areas.lats
+    |> Q.select
+         [
+           E.string "relation" |> as_ "osm_type";
+           Areas.osm_id; Areas.lons; Areas.lats; Areas.rings; Areas.polygons;
+           Areas.complete; Areas.diagnostics; Relations.tag_keys; Relations.tag_values;
+           col "min_lon"; col "min_lat"; col "max_lon"; col "max_lat"; col "hilbert";
+         ]
+  and way_polygons =
+    Q.scan areas
+    |> Q.filter E.(Areas.osm_type = string "way" && list_length Areas.polygons > int 1)
+    |> Q.anti_join ~on:[ (Areas.osm_id, Absorbed.way) ] (Q.scan absorbed)
+    |> Q.join ~on:[ (Areas.osm_id, Ways.way) ] (Q.scan ways)
+    |> with_bbox ~lons:Areas.lons ~lats:Areas.lats
+    |> Q.select
+         [
+           E.string "way" |> as_ "osm_type";
+           Areas.osm_id; Areas.lons; Areas.lats; Areas.rings; Areas.polygons;
+           Areas.complete; Areas.diagnostics; Ways.tag_keys; Ways.tag_values;
+           col "min_lon"; col "min_lat"; col "max_lon"; col "max_lat"; col "hilbert";
+         ]
   in
-  Q.scan areas
-  |> Q.filter E.(list_length Areas.polygons > int 1)
-  |> Q.join
-       ~on:[ (Areas.osm_type, col "tags.osm_type"); (Areas.osm_id, col "tags.osm_id") ]
-       (tags |> Q.alias "tags")
-  |> with_bbox ~lons:Areas.lons ~lats:Areas.lats
-  |> Q.select
-       [
-         Areas.osm_type; Areas.osm_id; Areas.lons; Areas.lats; Areas.rings; Areas.polygons;
-         Areas.complete; Areas.diagnostics; col "tag_keys"; col "tag_values"; col "min_lon";
-         col "min_lat"; col "max_lon"; col "max_lat"; col "hilbert";
-       ]
-  |> Q.order_by [ col "hilbert"; Areas.osm_type; Areas.osm_id ]
+  Q.union [ relation_polygons; way_polygons ]
+  |> Q.order_by [ col "hilbert"; col "osm_type"; col "osm_id" ]
 
 let line_features ways =
   ways

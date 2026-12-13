@@ -187,7 +187,9 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
       let cols = Table.read_chunk ~columns table chunks.(k) in
       let n = if Array.length cols = 0 then 0 else column_length cols.(0) in
       let out = ref [] and pos = ref 0 in
-      let local, release = make { push = (fun b -> out := b :: !out); finish = ignore } in
+      let local, release =
+        make { push = (fun b -> out := Keys.compact b :: !out); finish = ignore }
+      in
       Fun.protect ~finally:release (fun () ->
           while !pos < n do
             let len = min batch_size (n - !pos) in
@@ -257,7 +259,9 @@ let ordered_tasks ~scratch make (sink : Sink.t) =
       let task =
         Engine_pool.Pool.async (fun () ->
             let out = ref [] in
-            let local, release = make { push = (fun b -> out := b :: !out); finish = ignore } in
+            let local, release =
+              make { push = (fun b -> out := Keys.compact b :: !out); finish = ignore }
+            in
             Fun.protect ~finally:release (fun () -> List.iter local.push batches);
             let out_bytes =
               List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 !out
