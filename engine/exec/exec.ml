@@ -173,13 +173,14 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
     Array.of_list (List.filter keep (List.init (Table.chunk_count table) Fun.id))
   in
   let max_window = 2 * Engine_pool.Pool.domains () in
-  let peak_chunk = ref 0 in
+  let budget_max_window = Engine_pool.Pool.domains () + 1 in
+  let est_chunk = ref 0 in
   let window_fn () =
     match Settings.memory () with
     | None -> max_window
     | Some m ->
-        if !peak_chunk = 0 then 1
-        else max 1 (min max_window (m / (3 * !peak_chunk)))
+        if !est_chunk = 0 then 1
+        else max 1 (min budget_max_window (m / (4 * !est_chunk)))
   in
   Engine_pool.Pool.map_ordered ~n:(Array.length chunks) ~window_fn
     (fun k ->
@@ -200,7 +201,11 @@ let parallel_chunks ~batch_size ~scratch ~preds table columns make sink =
       Scratch.force ~site:"parallel scan output" scratch bytes;
       (List.rev !out, bytes))
     (fun _ (batches, bytes) ->
-      peak_chunk := max !peak_chunk (max 1 bytes);
+      let b = max 1 bytes in
+      (* Jump up immediately on larger chunks (e.g. relation multipolygons), decay
+         smoothly on smaller chunks so one outlier chunk does not lock the rest of the
+         scan to window = 1. *)
+      est_chunk := if b >= !est_chunk then b else max b ((!est_chunk + b) / 2);
       Fun.protect
         ~finally:(fun () -> Scratch.release scratch bytes)
         (fun () -> List.iter sink.push batches));

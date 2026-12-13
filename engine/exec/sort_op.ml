@@ -202,9 +202,10 @@ let parallel_groups_of ~scratch ~bytes (cs : Column.any array array) =
 let sort_bytes_per_row keys = (16 * List.length keys) + 32
 
 (* Rows of a range and concurrency window of a parallel final merge, or [None] to merge
-   on one domain. Tries [domains + 1] ranges in flight within 2/3 of the budget, stepping
-   the window down toward 2 under tight budgets rather than collapsing straight to serial. *)
-let range_plan ~rows ~bytes ~runs ~chunks =
+   on one domain. Tries [domains + 1] ranges in flight within 2/3 of the currently
+   available budget, stepping the window down toward 2 under tight budgets rather than
+   collapsing straight to serial. *)
+let range_plan ~avail ~rows ~bytes ~runs ~chunks =
   let d = Engine_pool.Pool.domains () in
   let target = (rows + (4 * d) - 1) / (4 * d) in
   let row_bytes = max 1 (if rows > 0 then bytes / rows else 1) in
@@ -215,8 +216,8 @@ let range_plan ~rows ~bytes ~runs ~chunks =
     if w < 2 then None
     else
       let cap =
-        match Settings.memory () with
-        | Some m when rows > 0 && bytes > 0 -> (m * 2) / (3 * w * row_bytes)
+        match avail with
+        | Some a when rows > 0 && bytes > 0 -> (a * 2) / (3 * w * row_bytes)
         | _ -> max_int
       in
       let r = max min_r (min target cap) in
@@ -230,16 +231,27 @@ let range_plan ~rows ~bytes ~runs ~chunks =
 let merge_runs ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merge.run array) sources emit =
   let chunks = Array.fold_left (fun n r -> n + Merge.run_chunks r) 0 runs in
   let serial () = Merge.merge ~batch_size ~keys types (sources ()) emit in
-  match range_plan ~rows ~bytes ~runs:(Array.length runs) ~chunks with
+  let avail =
+    match Settings.memory () with
+    | Some m -> Some (min m (max 0 (Budget.available ())))
+    | None -> None
+  in
+  match range_plan ~avail ~rows ~bytes ~runs:(Array.length runs) ~chunks with
   | Some (range_rows, w) when Engine_pool.Pool.parallel () && Array.length runs > 1 ->
-      (* The outputs of the ranges in flight, reserved beforehand (on one domain if they
-         do not fit), rather than forced beyond the budget. *)
-      let held = min bytes (w * range_rows * max 1 (bytes / max 1 rows)) in
-      if Scratch.try_reserve scratch held then
-        Fun.protect
-          ~finally:(fun () -> Scratch.release scratch held)
-          (fun () -> Merge.parallel_merge ~window:w ~batch_size ~keys ~range_rows types runs emit)
-      else serial ()
+      (* The outputs of the ranges in flight, reserved beforehand (stepping [w] down if
+         needed, falling back to one domain if even 2 ranges do not fit). *)
+      let row_bytes = max 1 (bytes / max 1 rows) in
+      let rec reserve w =
+        if w < 2 then serial ()
+        else
+          let held = min bytes (w * range_rows * row_bytes) in
+          if Scratch.try_reserve scratch held then
+            Fun.protect
+              ~finally:(fun () -> Scratch.release scratch held)
+              (fun () -> Merge.parallel_merge ~window:w ~batch_size ~keys ~range_rows types runs emit)
+          else reserve (w - 1)
+      in
+      reserve w
   | _ -> serial ()
 
 let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =

@@ -1630,9 +1630,17 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                     join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
                 flush_out ();
                 Store.free probes.(p));
-            if Budget.available () < join_headroom then Store.spill outputs.(p);
-            ignore (Store.chunk_count outputs.(p) : int)
+            if Budget.available () < join_headroom then Store.spill outputs.(p)
           end);
+        (* If in-memory partition outputs consumed over two-thirds of the budget, spill
+           just enough of them so [Sort_op.merge_runs] has headroom for parallel merging. *)
+        (match Settings.memory () with
+        | Some m when Engine_pool.Pool.parallel () && parts > 1 && Budget.available () < m / 3 ->
+            for p = 0 to parts - 1 do
+              if Budget.available () < m / 2 then Store.spill outputs.(p)
+            done
+        | _ -> ());
+        Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count outputs.(p) : int));
         (* The outputs, merged back into the order of the left input. *)
         let sources () =
           Array.map

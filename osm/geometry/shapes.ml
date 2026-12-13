@@ -207,20 +207,63 @@ let with_bbox ~lons ~lats q =
   q
   |> Q.flat_map_batch ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun b ->
          let lons_c = Batch.column b lons and lats_c = Batch.column b lats in
+         let lons_v = Slice.Int_list.of_slice lons_c and lats_v = Slice.Int_list.of_slice lats_c in
+         let lons_e = Slice.Int_list.elems lons_v and lats_e = Slice.Int_list.elems lats_v in
+         let x0 = ref 0 and x1 = ref 0 and y0 = ref 0 and y1 = ref 0 in
+         let[@inline] row_min_max c v e row out_mn out_mx =
+           let lo = Slice.Int_list.row_start v row and hi = Slice.Int_list.row_end v row in
+           let len = hi - lo in
+           if len <= 0 then false
+           else if len >= 16 then
+             match Slice.int_list_min_max_opt c row with
+             | Some (mn, mx) ->
+                 out_mn := mn;
+                 out_mx := mx;
+                 true
+             | None -> false
+           else
+             match e with
+             | Slice.Int_list.I32 a ->
+                 let v0 = Int32.to_int (Bigarray.Array1.unsafe_get a lo) in
+                 let mn = ref v0 and mx = ref v0 in
+                 for k = lo + 1 to hi - 1 do
+                   let x = Int32.to_int (Bigarray.Array1.unsafe_get a k) in
+                   if x < !mn then mn := x;
+                   if x > !mx then mx := x
+                 done;
+                 out_mn := !mn;
+                 out_mx := !mx;
+                 true
+             | Slice.Int_list.I64 a ->
+                 let v0 = Int64.to_int (Bigarray.Array1.unsafe_get a lo) in
+                 let mn = ref v0 and mx = ref v0 in
+                 for k = lo + 1 to hi - 1 do
+                   let x = Int64.to_int (Bigarray.Array1.unsafe_get a k) in
+                   if x < !mn then mn := x;
+                   if x > !mx then mx := x
+                 done;
+                 out_mn := !mn;
+                 out_mx := !mx;
+                 true
+         in
          fun row out ->
            Rows.add out (fun o ->
-               match (Slice.int_list_min_max_opt lons_c row, Slice.int_list_min_max_opt lats_c row) with
-               | Some (x0, x1), Some (y0, y1) ->
-                   Record.set o Bbox.min_lon x0;
-                   Record.set o Bbox.min_lat y0;
-                   Record.set o Bbox.max_lon x1;
-                   Record.set o Bbox.max_lat y1;
-                   Record.set o Bbox.hilbert
-                     (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
-               | Some (x0, x1), None ->
-                   Record.set o Bbox.min_lon x0;
-                   Record.set o Bbox.max_lon x1
-               | None, Some (y0, y1) ->
-                   Record.set o Bbox.min_lat y0;
-                   Record.set o Bbox.max_lat y1
-               | None, None -> ()))
+               let has_x = row_min_max lons_c lons_v lons_e row x0 x1 in
+               let has_y = row_min_max lats_c lats_v lats_e row y0 y1 in
+               if has_x && has_y then begin
+                 let mn_x = !x0 and mx_x = !x1 and mn_y = !y0 and mx_y = !y1 in
+                 Record.set o Bbox.min_lon mn_x;
+                 Record.set o Bbox.min_lat mn_y;
+                 Record.set o Bbox.max_lon mx_x;
+                 Record.set o Bbox.max_lat mx_y;
+                 Record.set o Bbox.hilbert
+                   (Spatial.Hilbert.of_lon_lat ((mn_x + mx_x) / 2) ((mn_y + mx_y) / 2))
+               end
+               else if has_x then begin
+                 Record.set o Bbox.min_lon !x0;
+                 Record.set o Bbox.max_lon !x1
+               end
+               else if has_y then begin
+                 Record.set o Bbox.min_lat !y0;
+                 Record.set o Bbox.max_lat !y1
+               end))

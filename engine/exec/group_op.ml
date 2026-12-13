@@ -275,7 +275,7 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
         seen := false)
   in
   let result_int (b : int Builder.t) = function
-    | Some v -> Builder.add b v
+    | Some v -> Builder.add_int b v
     | None -> Builder.add_null b
   in
   (* Keeps a reference to the chosen row, copied to the output at the end of the
@@ -304,13 +304,165 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
           | Some (c', i') when not (better (Column.compare_at c !best c' i')) -> row
           | _ -> Some (c, !best))
   in
+  let bool_extremum (e : bool Rexpr.t) ~is_max (bld : unit -> bool Builder.t) =
+    let cur_x = ref (B.create B.uint8 0) and cur_v = ref None in
+    let seen = ref false and best = ref (not is_max) in
+    make
+      (fun b ->
+        let c = Eval.eval e b in
+        let (Column.Bools x) = Column.data c in
+        cur_x := x;
+        cur_v := Column.validity c)
+      (fun lo hi ->
+        if hi > lo && not (!seen && Bool.equal !best is_max) then
+          let x = !cur_x in
+          match !cur_v with
+          | None ->
+              seen := true;
+              if is_max then begin
+                let i = ref lo in
+                while !i < hi && A.unsafe_get x !i = 0 do
+                  incr i
+                done;
+                if !i < hi then best := true
+              end
+              else begin
+                let i = ref lo in
+                while !i < hi && A.unsafe_get x !i <> 0 do
+                  incr i
+                done;
+                if !i < hi then best := false
+              end
+          | Some v ->
+              for i = lo to hi - 1 do
+                if A.unsafe_get v i <> 0 then begin
+                  let b = A.unsafe_get x i <> 0 in
+                  if not !seen then begin
+                    seen := true;
+                    best := b
+                  end
+                  else if Bool.equal b is_max then best := is_max
+                end
+              done)
+      (fun () ->
+        if !seen then Builder.add_bool (bld ()) !best else Builder.add_null (bld ());
+        seen := false;
+        best := not is_max)
+  in
+  let int_extremum (e : int Rexpr.t) ~is_max (bld : unit -> int Builder.t) =
+    let cur_i64 = ref (B.create B.int64 0) and cur_i32 = ref (B.create B.int32 0) in
+    let cur_is32 = ref false and cur_v = ref None in
+    let seen = ref false and best = ref 0 in
+    make
+      (fun b ->
+        let c = Eval.eval e b in
+        (match Column.data c with
+        | Column.Ints x ->
+            cur_i64 := x;
+            cur_is32 := false
+        | Column.Ints32 x ->
+            cur_i32 := x;
+            cur_is32 := true);
+        cur_v := Column.validity c)
+      (fun lo hi ->
+        if hi > lo then
+          match (!cur_is32, !cur_v) with
+          | false, None ->
+              let x = !cur_i64 in
+              let acc = ref (if !seen then !best else Int64.to_int (A.unsafe_get x lo)) in
+              let start = if !seen then lo else lo + 1 in
+              seen := true;
+              if is_max then
+                for i = start to hi - 1 do
+                  let v = Int64.to_int (A.unsafe_get x i) in
+                  if v > !acc then acc := v
+                done
+              else
+                for i = start to hi - 1 do
+                  let v = Int64.to_int (A.unsafe_get x i) in
+                  if v < !acc then acc := v
+                done;
+              best := !acc
+          | true, None ->
+              let x = !cur_i32 in
+              let acc = ref (if !seen then !best else Int32.to_int (A.unsafe_get x lo)) in
+              let start = if !seen then lo else lo + 1 in
+              seen := true;
+              if is_max then
+                for i = start to hi - 1 do
+                  let v = Int32.to_int (A.unsafe_get x i) in
+                  if v > !acc then acc := v
+                done
+              else
+                for i = start to hi - 1 do
+                  let v = Int32.to_int (A.unsafe_get x i) in
+                  if v < !acc then acc := v
+                done;
+              best := !acc
+          | false, Some vbuf ->
+              let x = !cur_i64 in
+              for i = lo to hi - 1 do
+                if A.unsafe_get vbuf i <> 0 then begin
+                  let v = Int64.to_int (A.unsafe_get x i) in
+                  if (not !seen) || (if is_max then v > !best else v < !best) then begin
+                    seen := true;
+                    best := v
+                  end
+                end
+              done
+          | true, Some vbuf ->
+              let x = !cur_i32 in
+              for i = lo to hi - 1 do
+                if A.unsafe_get vbuf i <> 0 then begin
+                  let v = Int32.to_int (A.unsafe_get x i) in
+                  if (not !seen) || (if is_max then v > !best else v < !best) then begin
+                    seen := true;
+                    best := v
+                  end
+                end
+              done)
+      (fun () ->
+        if !seen then Builder.add_int (bld ()) !best else Builder.add_null (bld ());
+        seen := false)
+  in
+  let int_first_last (e : int Rexpr.t) ~is_last (bld : unit -> int Builder.t) =
+    let cur_i64 = ref (B.create B.int64 0) and cur_i32 = ref (B.create B.int32 0) in
+    let cur_is32 = ref false and cur_v = ref None in
+    (* 0 = unset, 1 = null, 2 = int *)
+    let state = ref 0 and chosen_v = ref 0 in
+    make
+      (fun b ->
+        let c = Eval.eval e b in
+        (match Column.data c with
+        | Column.Ints x ->
+            cur_i64 := x;
+            cur_is32 := false
+        | Column.Ints32 x ->
+            cur_i32 := x;
+            cur_is32 := true);
+        cur_v := Column.validity c)
+      (fun lo hi ->
+        if hi > lo && (is_last || !state = 0) then begin
+          let idx = if is_last then hi - 1 else lo in
+          match !cur_v with
+          | Some vbuf when A.unsafe_get vbuf idx = 0 -> state := 1
+          | _ ->
+              chosen_v :=
+                if !cur_is32 then Int32.to_int (A.unsafe_get !cur_i32 idx)
+                else Int64.to_int (A.unsafe_get !cur_i64 idx);
+              state := 2
+        end)
+      (fun () ->
+        if !state = 2 then Builder.add_int (bld ()) !chosen_v else Builder.add_null (bld ());
+        state := 0)
+  in
   match agg with
   | Rexpr.Count ->
       let n = ref 0 in
       make ignore
         (fun lo hi -> n := !n + hi - lo)
         (fun () ->
-          Builder.add (builder ()) !n;
+          Builder.add_int (builder ()) !n;
           n := 0)
   | Rexpr.Sum e -> int_fold e ( + ) (fun r -> result_int (builder ()) r)
   | Rexpr.Xor e -> int_fold e ( lxor ) (fun r -> result_int (builder ()) r)
@@ -332,60 +484,76 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
           if !seen then Builder.add (builder ()) !acc else Builder.add_null (builder ());
           acc := 0.;
           seen := false)
-  | Rexpr.Min e -> extremum e (fun c -> c < 0)
-  | Rexpr.Max e -> extremum e (fun c -> c > 0)
-  | Rexpr.First e ->
-      let cur = ref None in
-      let chosen_col = ref None and chosen_idx = ref (-1) in
-      make
-        (fun b ->
-          let c = Eval.eval e b in
-          if Option.is_none !dict then dict := Column.dict c;
-          cur := Some c)
-        (fun lo hi ->
-          if hi > lo && !chosen_idx < 0 then begin
-            chosen_col := !cur;
-            chosen_idx := lo
-          end)
-        (fun () ->
-          let i = !chosen_idx in
-          if i >= 0 then begin
-            (match !chosen_col with
-            | Some c -> Builder.add_from (builder ()) c i
-            | None -> Builder.add_null (builder ()));
-            chosen_idx := -1;
-            chosen_col := None
-          end
-          else Builder.add_null (builder ()))
-  | Rexpr.Last e ->
-      let cur = ref None in
-      let chosen_col = ref None and chosen_idx = ref (-1) in
-      make
-        (fun b ->
-          let c = Eval.eval e b in
-          if Option.is_none !dict then dict := Column.dict c;
-          cur := Some c)
-        (fun lo hi ->
-          if hi > lo then begin
-            chosen_col := !cur;
-            chosen_idx := hi - 1
-          end)
-        (fun () ->
-          let i = !chosen_idx in
-          if i >= 0 then begin
-            (match !chosen_col with
-            | Some c -> Builder.add_from (builder ()) c i
-            | None -> Builder.add_null (builder ()));
-            chosen_idx := -1;
-            chosen_col := None
-          end
-          else Builder.add_null (builder ()))
+  | Rexpr.Min e -> (
+      match ty with
+      | Type.Bool -> bool_extremum e ~is_max:false builder
+      | Type.Int -> int_extremum e ~is_max:false builder
+      | _ -> extremum e (fun c -> c < 0))
+  | Rexpr.Max e -> (
+      match ty with
+      | Type.Bool -> bool_extremum e ~is_max:true builder
+      | Type.Int -> int_extremum e ~is_max:true builder
+      | _ -> extremum e (fun c -> c > 0))
+  | Rexpr.First e -> (
+      match ty with
+      | Type.Int -> int_first_last e ~is_last:false builder
+      | _ ->
+          let cur = ref None in
+          let chosen_col = ref None and chosen_idx = ref (-1) in
+          make
+            (fun b ->
+              let c = Eval.eval e b in
+              if Option.is_none !dict then dict := Column.dict c;
+              cur := Some c)
+            (fun lo hi ->
+              if hi > lo && !chosen_idx < 0 then begin
+                chosen_col := !cur;
+                chosen_idx := lo
+              end)
+            (fun () ->
+              let i = !chosen_idx in
+              if i >= 0 then begin
+                (match !chosen_col with
+                | Some c -> Builder.add_from (builder ()) c i
+                | None -> Builder.add_null (builder ()));
+                chosen_idx := -1;
+                chosen_col := None
+              end
+              else Builder.add_null (builder ())))
+  | Rexpr.Last e -> (
+      match ty with
+      | Type.Int -> int_first_last e ~is_last:true builder
+      | _ ->
+          let cur = ref None in
+          let chosen_col = ref None and chosen_idx = ref (-1) in
+          make
+            (fun b ->
+              let c = Eval.eval e b in
+              if Option.is_none !dict then dict := Column.dict c;
+              cur := Some c)
+            (fun lo hi ->
+              if hi > lo then begin
+                chosen_col := !cur;
+                chosen_idx := hi - 1
+              end)
+            (fun () ->
+              let i = !chosen_idx in
+              if i >= 0 then begin
+                (match !chosen_col with
+                | Some c -> Builder.add_from (builder ()) c i
+                | None -> Builder.add_null (builder ()));
+                chosen_idx := -1;
+                chosen_col := None
+              end
+              else Builder.add_null (builder ())))
   | Rexpr.List e ->
-      (* Elements are appended to one builder per output batch; each group adds an
-         offset. Sizes are estimated from the previous output batch to avoid doubling
-         Bigarray churn on every batch. *)
-      let prepare, col = arg e in
+      (* Elements are coalesced across consecutive non-null group runs within a batch and
+         copied in one [Builder.append] call at batch/flush boundaries instead of once per
+         group. Sizes are estimated from the previous output batch to avoid doubling
+         Bigarray churn. *)
       let (Type.List elt) = ty in
+      let cur_col = ref None and cur_val = ref None in
+      let seg_lo = ref 0 and seg_hi = ref 0 and elem_count = ref 0 in
       let elems = ref None and offsets = ref None in
       let est_elems = ref 64 and est_offs = ref 64 in
       let elements () =
@@ -405,8 +573,23 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
             offsets := Some o;
             o
       in
+      let flush_seg () =
+        let lo = !seg_lo and hi = !seg_hi in
+        if hi > lo then begin
+          (match !cur_col with
+          | Some c -> Builder.append (elements ()) c ~pos:lo ~len:(hi - lo)
+          | None -> ());
+          seg_lo := hi
+        end
+      in
       let prepare b =
-        prepare b;
+        flush_seg ();
+        let c = Eval.eval e b in
+        if Option.is_none !dict then dict := Column.dict c;
+        cur_col := Some c;
+        cur_val := Column.validity c;
+        seg_lo := 0;
+        seg_hi := 0;
         if b.length > !est_elems then est_elems := min (1 lsl 22) b.length;
         let eg = !est_groups + 1 in
         if eg > !est_offs then est_offs := min (1 lsl 20) eg
@@ -415,16 +598,47 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
         prepare;
         add =
           (fun lo hi ->
-            let c = col () and b = elements () in
-            match Column.validity c with
-            | None -> Builder.append b c ~pos:lo ~len:(hi - lo)
-            | Some _ ->
-                for i = lo to hi - 1 do
-                  if not (Column.is_null c i) then Builder.add_from b c i
-                done);
-        emit = (fun () -> push_offset (offs ()) (Builder.length (elements ())));
+            if hi > lo then
+              match !cur_val with
+              | None ->
+                  if !seg_hi = lo then seg_hi := hi
+                  else begin
+                    flush_seg ();
+                    seg_lo := lo;
+                    seg_hi := hi
+                  end;
+                  elem_count := !elem_count + (hi - lo)
+              | Some v ->
+                  flush_seg ();
+                  let c = Option.get !cur_col and b = elements () in
+                  let added = ref 0 in
+                  (match Column.data c with
+                  | Column.Ints x ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get v i <> 0 then begin
+                          Builder.add_int b (Int64.to_int (A.unsafe_get x i));
+                          incr added
+                        end
+                      done
+                  | Column.Ints32 x ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get v i <> 0 then begin
+                          Builder.add_int b (Int32.to_int (A.unsafe_get x i));
+                          incr added
+                        end
+                      done
+                  | _ ->
+                      for i = lo to hi - 1 do
+                        if A.unsafe_get v i <> 0 then begin
+                          Builder.add_from b c i;
+                          incr added
+                        end
+                      done);
+                  elem_count := !elem_count + !added);
+        emit = (fun () -> push_offset (offs ()) !elem_count);
         take =
           (fun () ->
+            flush_seg ();
             let o = offs () and eb = elements () in
             let elen = Builder.length eb in
             est_elems := max 64 (min (1 lsl 22) (elen + (elen / 8)));
@@ -432,6 +646,7 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
             let values = Builder.finish eb in
             elems := None;
             offsets := None;
+            elem_count := 0;
             Column.Any (Column.of_offsets (B.sub o.buf ~pos:0 ~len:o.len) values));
       }
   | Rexpr.Udf { name; inputs; f; _ } ->
