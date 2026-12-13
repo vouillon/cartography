@@ -79,7 +79,29 @@ type fast_walk_i32_fn =
     writes [nt] 2-bit masks into [masks_buf.(0 .. nt - 1)] and returns [1] (forward walk),
     [-1] (reversed walk), or [0] (fall back to general encoder). *)
 
-val writer : ?fast_walk_i32:fast_walk_i32_fn -> unit -> writer
+type encode_general_i32_fn =
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  int ->
+  int array ->
+  int array ->
+  int array ->
+  int
+(** Optional native general encoder for {!add_feature_i32_sub}: given
+    [(tris, off, len, masks_buf, walk_offs, walk_verts)], writes masks and flattened
+    walks and returns [ncomp > 0] on success, negative failure code [-1 .. -6], or [0]
+    to fall back to OCaml. *)
+
+type encode_general_arr_fn =
+  int array -> int -> int -> int array -> int array -> int array -> int
+(** Optional native general encoder for {!add_feature_sub} on an [int array] slice. *)
+
+val writer :
+  ?fast_walk_i32:fast_walk_i32_fn ->
+  ?encode_general_i32:encode_general_i32_fn ->
+  ?encode_general_arr:encode_general_arr_fn ->
+  unit ->
+  writer
 
 val add_feature : writer -> int array -> failure option
 (** [add_feature w tris]: appends a feature, given its triangles (three points per

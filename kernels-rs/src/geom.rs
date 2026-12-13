@@ -5391,6 +5391,912 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
     })
 }
 
+// ---- General Tri_codec feature encoder (holes, multi-component, arbitrary walks) ----
+
+struct TriGeneralState {
+    tris: Vec<i32>,
+    twin: Vec<i32>,
+    nxt: Vec<i32>,
+    seen: Vec<u8>,
+    loop_tmp: Vec<i32>,
+    loop_offs: Vec<usize>,
+    loop_elems: Vec<i32>,
+    pos: Vec<i32>,
+    loop_of: Vec<i32>,
+    par: Vec<i32>,
+    comp: Vec<i32>,
+    lpar: Vec<i32>,
+    walk_offs: Vec<usize>,
+    walk_elems: Vec<i32>,
+    by_comp_offs: Vec<usize>,
+    by_comp_elems: Vec<i32>,
+    comp_map: Vec<usize>,
+    comp_count: Vec<usize>,
+    ht_key: Vec<u64>,
+    ht_val: Vec<i32>,
+    ht_gen: Vec<u32>,
+    epoch: u32,
+    stack: Vec<u64>,
+}
+
+impl TriGeneralState {
+    fn new() -> Self {
+        Self {
+            tris: Vec::new(),
+            twin: Vec::new(),
+            nxt: Vec::new(),
+            seen: Vec::new(),
+            loop_tmp: Vec::new(),
+            loop_offs: Vec::new(),
+            loop_elems: Vec::new(),
+            pos: Vec::new(),
+            loop_of: Vec::new(),
+            par: Vec::new(),
+            comp: Vec::new(),
+            lpar: Vec::new(),
+            walk_offs: Vec::new(),
+            walk_elems: Vec::new(),
+            by_comp_offs: Vec::new(),
+            by_comp_elems: Vec::new(),
+            comp_map: Vec::new(),
+            comp_count: Vec::new(),
+            ht_key: Vec::new(),
+            ht_val: Vec::new(),
+            ht_gen: Vec::new(),
+            epoch: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn ht_reset(&mut self, min_size: usize) -> usize {
+        let mut sz = 16usize;
+        while sz < min_size {
+            sz <<= 1;
+        }
+        if self.ht_gen.len() < sz {
+            self.ht_key.resize(sz, 0);
+            self.ht_val.resize(sz, 0);
+            self.ht_gen.resize(sz, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.ht_gen.fill(0);
+            self.epoch = 1;
+        }
+        sz - 1
+    }
+}
+
+thread_local! {
+    static TRI_GENERAL: RefCell<TriGeneralState> = RefCell::new(TriGeneralState::new());
+}
+
+#[inline(always)]
+fn half_next(h: usize) -> usize {
+    if h % 3 == 2 { h - 2 } else { h + 1 }
+}
+
+#[inline(always)]
+fn half_prev(h: usize) -> usize {
+    if h % 3 == 0 { h + 2 } else { h - 1 }
+}
+
+#[inline(always)]
+fn uf_find(par: &mut [i32], mut x: usize) -> usize {
+    let mut r = x;
+    while par[r] as usize != r {
+        r = par[r] as usize;
+    }
+    while par[x] as usize != r {
+        let nx = par[x] as usize;
+        par[x] = r as i32;
+        x = nx;
+    }
+    r
+}
+
+fn trace_loops(
+    n: usize,
+    twin: &[i32],
+    nxt: &mut Vec<i32>,
+    seen: &mut Vec<u8>,
+    loop_tmp: &mut Vec<i32>,
+    out_offs: &mut Vec<usize>,
+    out_elems: &mut Vec<i32>,
+) -> bool {
+    nxt.clear();
+    nxt.resize(n, -1);
+    for h in 0..n {
+        if unsafe { *twin.get_unchecked(h) } < 0 {
+            let mut h1 = half_next(h);
+            let mut guard = 0usize;
+            while unsafe { *twin.get_unchecked(h1) } >= 0 {
+                h1 = half_next(unsafe { *twin.get_unchecked(h1) } as usize);
+                guard += 1;
+                if guard > n {
+                    return false;
+                }
+            }
+            unsafe { *nxt.get_unchecked_mut(h) = h1 as i32 };
+        }
+    }
+    seen.clear();
+    seen.resize(n, 0);
+    if loop_tmp.len() < n {
+        loop_tmp.resize(n, 0);
+    }
+    out_offs.clear();
+    out_elems.clear();
+    out_offs.push(0);
+    for h in 0..n {
+        if unsafe { *nxt.get_unchecked(h) } >= 0 && unsafe { *seen.get_unchecked(h) } == 0 {
+            let mut len = 0usize;
+            let mut x = h;
+            while unsafe { *seen.get_unchecked(x) } == 0 {
+                unsafe {
+                    *seen.get_unchecked_mut(x) = 1;
+                    *loop_tmp.get_unchecked_mut(len) = x as i32;
+                }
+                len += 1;
+                x = unsafe { *nxt.get_unchecked(x) } as usize;
+            }
+            if x != h {
+                return false;
+            }
+            out_elems.extend_from_slice(&loop_tmp[..len]);
+            out_offs.push(out_elems.len());
+        }
+    }
+    true
+}
+
+fn build_fans(
+    n: usize,
+    twin: &[i32],
+    offs: &[usize],
+    elems: &[i32],
+    pos: &mut Vec<i32>,
+    loop_of: &mut Vec<i32>,
+) -> bool {
+    pos.clear();
+    pos.resize(n, -1);
+    loop_of.clear();
+    loop_of.resize(n, -1);
+    let nl = offs.len().saturating_sub(1);
+    for l in 0..nl {
+        let a = offs[l];
+        let b = offs[l + 1];
+        for (p, &h_i32) in elems[a..b].iter().enumerate() {
+            let h = h_i32 as usize;
+            unsafe {
+                *pos.get_unchecked_mut(h) = p as i32;
+                *loop_of.get_unchecked_mut(h) = l as i32;
+            }
+            let mut x = unsafe { *twin.get_unchecked(half_prev(h)) };
+            while x >= 0 {
+                let xu = x as usize;
+                if unsafe { *pos.get_unchecked(xu) } >= 0 {
+                    return false;
+                }
+                unsafe {
+                    *pos.get_unchecked_mut(xu) = p as i32;
+                    *loop_of.get_unchecked_mut(xu) = l as i32;
+                }
+                x = unsafe { *twin.get_unchecked(half_prev(xu)) };
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn rotation_of_loop(tris: &[i32], lp: &[i32]) -> usize {
+    let m = lp.len();
+    for i in 0..m {
+        let prev_i = if i == 0 { m - 1 } else { i - 1 };
+        let d = tris[lp[i] as usize] - tris[lp[prev_i] as usize];
+        if d != 1 && d != -1 {
+            return i;
+        }
+    }
+    0
+}
+
+/// Core general Tri_codec feature encoder (exact mirror of `Tri_codec.encode_feature_into`).
+/// Reads `st.tris[0..n]` (all >= 0, `n = 3 * nt >= 3`).
+/// Writes OCaml-tagged 2-bit masks into `masks_tagged[0..nt]`,
+/// walk offsets into `walk_offs_tagged[0..=ncomp]`, and walk vertex indices into `walk_verts_tagged`.
+/// Returns: >0 = `ncomp` (Ok), -1 = Repeated_vertex, -2 = Shared_edge, -3 = Open_boundary,
+///          -4 = Interior_vertex, -5 = Not_a_disc, -6 = Against_walk, 0 = fallback.
+unsafe fn tri_encode_general_core(
+    st: &mut TriGeneralState,
+    masks_tagged: *mut isize,
+    walk_offs_tagged: *mut isize,
+    walk_verts_tagged: *mut isize,
+) -> i32 {
+    let n = st.tris.len();
+    if n == 0 || n % 3 != 0 {
+        return 0;
+    }
+    let nt = n / 3;
+
+    // 1. twins
+    st.twin.clear();
+    st.twin.resize(n, -1);
+    if n <= 24 {
+        for t in 0..nt {
+            let h0 = 3 * t;
+            let v0 = st.tris[h0];
+            let v1 = st.tris[h0 + 1];
+            let v2 = st.tris[h0 + 2];
+            if v0 == v1 || v1 == v2 || v2 == v0 {
+                return -1;
+            }
+            for t2 in 0..t {
+                let g0 = 3 * t2;
+                let w0 = st.tris[g0];
+                let w1 = st.tris[g0 + 1];
+                let w2 = st.tris[g0 + 2];
+                let edges_h = [(h0, v0, v1), (h0 + 1, v1, v2), (h0 + 2, v2, v0)];
+                let edges_g = [(g0, w0, w1), (g0 + 1, w1, w2), (g0 + 2, w2, w0)];
+                for &(h, u, v) in &edges_h {
+                    for &(g, a, b) in &edges_g {
+                        if a == u && b == v {
+                            return -2;
+                        }
+                        if a == v && b == u {
+                            st.twin[h] = g as i32;
+                            st.twin[g] = h as i32;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let mut max_v = 0i32;
+        for &v in &st.tris {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let nv = (max_v as u64) + 1;
+        let mask = st.ht_reset(4 * nt);
+        let epoch = st.epoch;
+        for t in 0..nt {
+            let h0 = 3 * t;
+            let v0 = st.tris[h0];
+            let v1 = st.tris[h0 + 1];
+            let v2 = st.tris[h0 + 2];
+            if v0 == v1 || v1 == v2 || v2 == v0 {
+                return -1;
+            }
+            let edges = [(h0, v0, v1), (h0 + 1, v1, v2), (h0 + 2, v2, v0)];
+            for &(h, u, v) in &edges {
+                let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                let k = lo * nv + hi;
+                let mut slot = tri_ht_hash(k) & mask;
+                loop {
+                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                        unsafe {
+                            *st.ht_gen.get_unchecked_mut(slot) = epoch;
+                            *st.ht_key.get_unchecked_mut(slot) = k;
+                            *st.ht_val.get_unchecked_mut(slot) = h as i32;
+                        }
+                        break;
+                    }
+                    if unsafe { *st.ht_key.get_unchecked(slot) } == k {
+                        let prev = unsafe { *st.ht_val.get_unchecked(slot) } as usize;
+                        if st.tris[prev] == u || st.twin[prev] >= 0 {
+                            return -2;
+                        }
+                        st.twin[h] = prev as i32;
+                        st.twin[prev] = h as i32;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+    }
+
+    // 2. trace loops
+    if !trace_loops(
+        n,
+        &st.twin,
+        &mut st.nxt,
+        &mut st.seen,
+        &mut st.loop_tmp,
+        &mut st.loop_offs,
+        &mut st.loop_elems,
+    ) {
+        return -3;
+    }
+
+    // 3. fans
+    if !build_fans(n, &st.twin, &st.loop_offs, &st.loop_elems, &mut st.pos, &mut st.loop_of) {
+        return -5;
+    }
+    for h in 0..n {
+        if unsafe { *st.loop_of.get_unchecked(h) } < 0 {
+            return -4;
+        }
+    }
+
+    // 4. connected components (numbered in order of first triangle)
+    st.par.clear();
+    st.par.extend(0..(nt as i32));
+    for h in 0..n {
+        let hp = unsafe { *st.twin.get_unchecked(h) };
+        if hp >= 0 {
+            let a = uf_find(&mut st.par, h / 3);
+            let b = uf_find(&mut st.par, (hp as usize) / 3);
+            st.par[a] = b as i32;
+        }
+    }
+    st.comp.clear();
+    st.comp.resize(nt, -1);
+    let mut ncomp = 0usize;
+    for t in 0..nt {
+        let r = uf_find(&mut st.par, t);
+        if st.comp[r] < 0 {
+            st.comp[r] = ncomp as i32;
+            ncomp += 1;
+        }
+        st.comp[t] = st.comp[r];
+    }
+
+    let nl = st.loop_offs.len() - 1;
+    // 5. cuts / rotation / walk_of + wpos
+    if nl == 1 && ncomp == 1 {
+        let m = st.loop_elems.len();
+        let rot = rotation_of_loop(&st.tris, &st.loop_elems);
+        st.by_comp_offs.clear();
+        st.by_comp_elems.clear();
+        st.by_comp_offs.push(0);
+        if rot == 0 {
+            st.by_comp_elems.extend_from_slice(&st.loop_elems);
+        } else {
+            st.by_comp_elems.extend_from_slice(&st.loop_elems[rot..m]);
+            st.by_comp_elems.extend_from_slice(&st.loop_elems[0..rot]);
+            let rot_i = rot as i32;
+            let m_i = m as i32;
+            for h in 0..n {
+                let p = unsafe { *st.pos.get_unchecked(h) } - rot_i;
+                unsafe { *st.pos.get_unchecked_mut(h) = if p < 0 { p + m_i } else { p } };
+            }
+        }
+        st.by_comp_offs.push(m);
+    } else {
+        st.lpar.clear();
+        st.lpar.extend(0..(nl as i32));
+        let mut any_cut = false;
+        for h in 0..n {
+            let hp = st.twin[h];
+            if hp >= 0 && st.tris[h] < st.tris[half_next(h)] {
+                let a = uf_find(&mut st.lpar, st.loop_of[h] as usize);
+                let b = uf_find(&mut st.lpar, st.loop_of[half_next(h)] as usize);
+                if a != b {
+                    st.lpar[a] = b as i32;
+                    st.twin[h] = -1;
+                    st.twin[hp as usize] = -1;
+                    any_cut = true;
+                }
+            }
+        }
+        if any_cut {
+            if !trace_loops(
+                n,
+                &st.twin,
+                &mut st.nxt,
+                &mut st.seen,
+                &mut st.loop_tmp,
+                &mut st.walk_offs,
+                &mut st.walk_elems,
+            ) {
+                return -3;
+            }
+        } else {
+            st.walk_offs.clear();
+            st.walk_offs.extend_from_slice(&st.loop_offs);
+            st.walk_elems.clear();
+            st.walk_elems.extend_from_slice(&st.loop_elems);
+        }
+        let nw = st.walk_offs.len() - 1;
+        if nw != ncomp {
+            return -5;
+        }
+        st.comp_map.clear();
+        st.comp_map.resize(ncomp, usize::MAX);
+        for w in 0..nw {
+            let a = st.walk_offs[w];
+            let c = st.comp[(st.walk_elems[a] as usize) / 3] as usize;
+            if st.comp_map[c] != usize::MAX {
+                return -5;
+            }
+            st.comp_map[c] = w;
+        }
+        st.by_comp_offs.clear();
+        st.by_comp_elems.clear();
+        st.by_comp_offs.push(0);
+        for c in 0..ncomp {
+            let w = st.comp_map[c];
+            let a = st.walk_offs[w];
+            let b = st.walk_offs[w + 1];
+            let lp = &st.walk_elems[a..b];
+            let rot = rotation_of_loop(&st.tris, lp);
+            if rot == 0 {
+                st.by_comp_elems.extend_from_slice(lp);
+            } else {
+                st.by_comp_elems.extend_from_slice(&lp[rot..]);
+                st.by_comp_elems.extend_from_slice(&lp[..rot]);
+            }
+            st.by_comp_offs.push(st.by_comp_elems.len());
+        }
+        if !build_fans(
+            n,
+            &st.twin,
+            &st.by_comp_offs,
+            &st.by_comp_elems,
+            &mut st.pos,
+            &mut st.loop_of,
+        ) {
+            return -5;
+        }
+    }
+
+    // 6. Apex table + preorder DFS masks
+    if ncomp == 1 {
+        let m = st.by_comp_elems.len();
+        if nt != m.saturating_sub(2) {
+            return -5;
+        }
+        let m_u64 = m as u64;
+        if nt <= 8 {
+            let mut a_key = [0u64; 8];
+            let mut a_val = [0u32; 8];
+            for t in 0..nt {
+                let h0 = 3 * t;
+                if st.loop_of[h0] != 0 || st.loop_of[h0 + 1] != 0 || st.loop_of[h0 + 2] != 0 {
+                    return -5;
+                }
+                let a = st.pos[h0];
+                let b = st.pos[h0 + 1];
+                let d = st.pos[h0 + 2];
+                let (i, k, j) = if a < b && a < d {
+                    (a, b, d)
+                } else if b < d {
+                    (b, d, a)
+                } else {
+                    (d, a, b)
+                };
+                if !(i < k && k < j) {
+                    return -6;
+                }
+                let key = (i as u64) * m_u64 + (j as u64);
+                for prev in 0..t {
+                    if a_key[prev] == key {
+                        return -6;
+                    }
+                }
+                a_key[t] = key;
+                a_val[t] = k as u32;
+            }
+            let mut stack = [0u64; 16];
+            let mut sp = 1usize;
+            stack[0] = (m - 1) as u64;
+            let mut visited = 0usize;
+            while sp > 0 {
+                sp -= 1;
+                let packed = stack[sp];
+                let i = packed >> 32;
+                let j = packed & 0xffff_ffff;
+                let key = i * m_u64 + j;
+                let mut k_opt = u32::MAX;
+                for idx in 0..nt {
+                    if a_key[idx] == key {
+                        k_opt = a_val[idx];
+                        break;
+                    }
+                }
+                if k_opt == u32::MAX {
+                    return -5;
+                }
+                let k = k_opt as u64;
+                let left = k > i + 1;
+                let right = j > k + 1;
+                let mask_val = (left as isize) | ((right as isize) << 1);
+                unsafe { *masks_tagged.add(visited) = (mask_val << 1) | 1 };
+                visited += 1;
+                if right {
+                    stack[sp] = (k << 32) | j;
+                    sp += 1;
+                }
+                if left {
+                    stack[sp] = (i << 32) | k;
+                    sp += 1;
+                }
+            }
+            if visited != nt {
+                return -5;
+            }
+        } else {
+            let mask = st.ht_reset(2 * nt);
+            let epoch = st.epoch;
+            for t in 0..nt {
+                let h0 = 3 * t;
+                if unsafe { *st.loop_of.get_unchecked(h0) } != 0
+                    || unsafe { *st.loop_of.get_unchecked(h0 + 1) } != 0
+                    || unsafe { *st.loop_of.get_unchecked(h0 + 2) } != 0
+                {
+                    return -5;
+                }
+                let a = unsafe { *st.pos.get_unchecked(h0) };
+                let b = unsafe { *st.pos.get_unchecked(h0 + 1) };
+                let d = unsafe { *st.pos.get_unchecked(h0 + 2) };
+                let (i, k, j) = if a < b && a < d {
+                    (a, b, d)
+                } else if b < d {
+                    (b, d, a)
+                } else {
+                    (d, a, b)
+                };
+                if !(i < k && k < j) {
+                    return -6;
+                }
+                let key = (i as u64) * m_u64 + (j as u64);
+                let mut slot = tri_ht_hash(key) & mask;
+                loop {
+                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                        unsafe {
+                            *st.ht_gen.get_unchecked_mut(slot) = epoch;
+                            *st.ht_key.get_unchecked_mut(slot) = key;
+                            *st.ht_val.get_unchecked_mut(slot) = k;
+                        }
+                        break;
+                    }
+                    if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                        return -6;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            st.stack.clear();
+            st.stack.push((m - 1) as u64);
+            let mut visited = 0usize;
+            while let Some(packed) = st.stack.pop() {
+                let i = packed >> 32;
+                let j = packed & 0xffff_ffff;
+                let key = i * m_u64 + j;
+                let mut slot = tri_ht_hash(key) & mask;
+                let k_val = loop {
+                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                        return -5;
+                    }
+                    if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                        break unsafe { *st.ht_val.get_unchecked(slot) } as u64;
+                    }
+                    slot = (slot + 1) & mask;
+                };
+                let left = k_val > i + 1;
+                let right = j > k_val + 1;
+                let mask_val = (left as isize) | ((right as isize) << 1);
+                unsafe { *masks_tagged.add(visited) = (mask_val << 1) | 1 };
+                visited += 1;
+                if right {
+                    st.stack.push((k_val << 32) | j);
+                }
+                if left {
+                    st.stack.push((i << 32) | k_val);
+                }
+            }
+            if visited != nt {
+                return -5;
+            }
+        }
+    } else {
+        // Multi-component: key by `(c, i, j)` using offset `base_c = by_comp_offs[c]` so
+        // `(base_c + i, base_c + j)` is globally unique across all components.
+        let total_w = st.by_comp_elems.len() as u64;
+        let mask = st.ht_reset(2 * nt);
+        let epoch = st.epoch;
+        st.comp_count.clear();
+        st.comp_count.resize(ncomp, 0);
+        for t in 0..nt {
+            let h0 = 3 * t;
+            let c_i32 = st.loop_of[h0];
+            if c_i32 != st.comp[t] || st.loop_of[h0 + 1] != c_i32 || st.loop_of[h0 + 2] != c_i32 {
+                return -5;
+            }
+            let c = c_i32 as usize;
+            let a = st.pos[h0];
+            let b = st.pos[h0 + 1];
+            let d = st.pos[h0 + 2];
+            let (i, k, j) = if a < b && a < d {
+                (a, b, d)
+            } else if b < d {
+                (b, d, a)
+            } else {
+                (d, a, b)
+            };
+            if !(i < k && k < j) {
+                return -6;
+            }
+            let base_c = st.by_comp_offs[c] as u64;
+            let key = (base_c + i as u64) * total_w + (base_c + j as u64);
+            let mut slot = tri_ht_hash(key) & mask;
+            loop {
+                if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                    unsafe {
+                        *st.ht_gen.get_unchecked_mut(slot) = epoch;
+                        *st.ht_key.get_unchecked_mut(slot) = key;
+                        *st.ht_val.get_unchecked_mut(slot) = k;
+                    }
+                    break;
+                }
+                if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                    return -6;
+                }
+                slot = (slot + 1) & mask;
+            }
+            st.comp_count[c] += 1;
+        }
+        let mut out_pos = 0usize;
+        for c in 0..ncomp {
+            let base_c = st.by_comp_offs[c] as u64;
+            let m = st.by_comp_offs[c + 1] - st.by_comp_offs[c];
+            if st.comp_count[c] != m.saturating_sub(2) {
+                return -5;
+            }
+            st.stack.clear();
+            st.stack.push((m - 1) as u64);
+            let mut visited = 0usize;
+            while let Some(packed) = st.stack.pop() {
+                let i = packed >> 32;
+                let j = packed & 0xffff_ffff;
+                let key = (base_c + i) * total_w + (base_c + j);
+                let mut slot = tri_ht_hash(key) & mask;
+                let k_val = loop {
+                    if unsafe { *st.ht_gen.get_unchecked(slot) } != epoch {
+                        return -5;
+                    }
+                    if unsafe { *st.ht_key.get_unchecked(slot) } == key {
+                        break unsafe { *st.ht_val.get_unchecked(slot) } as u64;
+                    }
+                    slot = (slot + 1) & mask;
+                };
+                visited += 1;
+                let left = k_val > i + 1;
+                let right = j > k_val + 1;
+                let mask_val = (left as isize) | ((right as isize) << 1);
+                unsafe { *masks_tagged.add(out_pos) = (mask_val << 1) | 1 };
+                out_pos += 1;
+                if right {
+                    st.stack.push((k_val << 32) | j);
+                }
+                if left {
+                    st.stack.push((i << 32) | k_val);
+                }
+            }
+            if visited != m - 2 {
+                return -5;
+            }
+        }
+    }
+
+    // 7. Write flattened walk offsets and vertex indices (OCaml-tagged ints)
+    for c in 0..=ncomp {
+        let o = st.by_comp_offs[c] as isize;
+        unsafe { *walk_offs_tagged.add(c) = (o << 1) | 1 };
+    }
+    let total_v = st.by_comp_elems.len();
+    for idx in 0..total_v {
+        let h = unsafe { *st.by_comp_elems.get_unchecked(idx) } as usize;
+        let v = unsafe { *st.tris.get_unchecked(h) } as isize;
+        unsafe { *walk_verts_tagged.add(idx) = (v << 1) | 1 };
+    }
+    ncomp as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_tri_encode_general_i32(
+    tris: *const i32,
+    n: usize,
+    masks_tagged: *mut isize,
+    walk_offs_tagged: *mut isize,
+    walk_verts_tagged: *mut isize,
+) -> i32 {
+    if n == 0 || n % 3 != 0 {
+        return 0;
+    }
+    TRI_GENERAL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.tris.clear();
+        st.tris.reserve(n);
+        let src = unsafe { std::slice::from_raw_parts(tris, n) };
+        for &v in src {
+            if v < 0 {
+                return 0;
+            }
+            st.tris.push(v);
+        }
+        unsafe { tri_encode_general_core(&mut st, masks_tagged, walk_offs_tagged, walk_verts_tagged) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_tri_encode_general_tagged(
+    tris_tagged: *const isize,
+    n: usize,
+    masks_tagged: *mut isize,
+    walk_offs_tagged: *mut isize,
+    walk_verts_tagged: *mut isize,
+) -> i32 {
+    if n == 0 || n % 3 != 0 {
+        return 0;
+    }
+    TRI_GENERAL.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.tris.clear();
+        st.tris.reserve(n);
+        let src = unsafe { std::slice::from_raw_parts(tris_tagged, n) };
+        for &tv in src {
+            let v = tv >> 1;
+            if v < 0 || v > i32::MAX as isize {
+                return 0;
+            }
+            st.tris.push(v as i32);
+        }
+        unsafe { tri_encode_general_core(&mut st, masks_tagged, walk_offs_tagged, walk_verts_tagged) }
+    })
+}
+
+/// Computes per-feature bounding boxes for a v3 staging slice in one tight loop.
+/// `meta` holds `v_off[0..=len]` starting at `o_voff`.
+/// Writes `f64` min/max directly into unboxed OCaml `float array`s `bx0, by0, bx1, by1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_slice_boxes_i32(
+    ixs: *const i32,
+    iys: *const i32,
+    voffs: *const i32,
+    len: usize,
+    bx0: *mut f64,
+    by0: *mut f64,
+    bx1: *mut f64,
+    by1: *mut f64,
+) {
+    for k in 0..len {
+        let v0 = unsafe { *voffs.add(k) } as usize;
+        let v1 = unsafe { *voffs.add(k + 1) } as usize;
+        if v1 <= v0 {
+            unsafe {
+                *bx0.add(k) = f64::INFINITY;
+                *by0.add(k) = f64::INFINITY;
+                *bx1.add(k) = f64::NEG_INFINITY;
+                *by1.add(k) = f64::NEG_INFINITY;
+            }
+        } else {
+            let mut x0 = unsafe { *ixs.add(v0) };
+            let mut x1 = x0;
+            let mut y0 = unsafe { *iys.add(v0) };
+            let mut y1 = y0;
+            let mut idx = v0 + 1;
+            while idx < v1 {
+                let x = unsafe { *ixs.add(idx) };
+                let y = unsafe { *iys.add(idx) };
+                if x < x0 { x0 = x; }
+                if x > x1 { x1 = x; }
+                if y < y0 { y0 = y; }
+                if y > y1 { y1 = y; }
+                idx += 1;
+            }
+            unsafe {
+                *bx0.add(k) = x0 as f64;
+                *by0.add(k) = y0 as f64;
+                *bx1.add(k) = x1 as f64;
+                *by1.add(k) = y1 as f64;
+            }
+        }
+    }
+}
+
+/// Computes exact fill-check oracle metrics on off-heap `int32` coordinates & triangles:
+/// `out_tagged[0] = want_area2`, `out_tagged[1] = got_area2`, `out_tagged[2] = drawn_area2`,
+/// `out_tagged[3] = zero_count`, `out_tagged[4] = has_clockwise (0/1)`.
+/// `polys_is_i32`: 1 if `polys_ptr` is `*const i32`, 0 if `*const i64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_check_fill_i32(
+    xs: *const i32,
+    ys: *const i32,
+    v0: usize,
+    parts: *const i32,
+    p0: usize,
+    polys_ptr: *const u8,
+    polys_is_i32: i32,
+    poly_lo: usize,
+    poly_hi: usize,
+    tris: *const i32,
+    t0: usize,
+    t1: usize,
+    out_tagged: *mut isize,
+) {
+    let np = poly_hi.saturating_sub(poly_lo).saturating_sub(1);
+    let mut want: i64 = 0;
+    for p in 0..np {
+        let (r0, r1) = if polys_is_i32 != 0 {
+            let pp = polys_ptr as *const i32;
+            (
+                unsafe { *pp.add(poly_lo + p) } as usize,
+                unsafe { *pp.add(poly_lo + p + 1) } as usize,
+            )
+        } else {
+            let pp = polys_ptr as *const i64;
+            (
+                unsafe { *pp.add(poly_lo + p) } as usize,
+                unsafe { *pp.add(poly_lo + p + 1) } as usize,
+            )
+        };
+        for k in r0..r1 {
+            let pk = unsafe { *parts.add(p0 + k) } as usize;
+            let pk1 = unsafe { *parts.add(p0 + k + 1) } as usize;
+            let n = pk1 - pk;
+            let mut s: i64 = 0;
+            if n >= 3 {
+                let a = v0 + pk;
+                let x0 = unsafe { *xs.add(a) } as i64;
+                let y0 = unsafe { *ys.add(a) } as i64;
+                let mut i = 1usize;
+                while i + 1 < n {
+                    let xi = unsafe { *xs.add(a + i) } as i64 - x0;
+                    let yi = unsafe { *ys.add(a + i) } as i64 - y0;
+                    let xj = unsafe { *xs.add(a + i + 1) } as i64 - x0;
+                    let yj = unsafe { *ys.add(a + i + 1) } as i64 - y0;
+                    s += xi * yj - xj * yi;
+                    i += 1;
+                }
+            }
+            let area = s.abs();
+            if k == r0 {
+                want += area;
+            } else {
+                want -= area;
+            }
+        }
+    }
+
+    let nt = t1.saturating_sub(t0) / 3;
+    let mut got: i64 = 0;
+    let mut drawn: i64 = 0;
+    let mut zero: i64 = 0;
+    let mut clockwise: i64 = 0;
+    let mut t = 0usize;
+    while t < nt {
+        let base = t0 + 3 * t;
+        let a = v0 + (unsafe { *tris.add(base) } as usize);
+        let b = v0 + (unsafe { *tris.add(base + 1) } as usize);
+        let c = v0 + (unsafe { *tris.add(base + 2) } as usize);
+        let xa = unsafe { *xs.add(a) } as i64;
+        let ya = unsafe { *ys.add(a) } as i64;
+        let o = (unsafe { *xs.add(b) } as i64 - xa) * (unsafe { *ys.add(c) } as i64 - ya)
+            - (unsafe { *xs.add(c) } as i64 - xa) * (unsafe { *ys.add(b) } as i64 - ya);
+        if o == 0 {
+            zero += 1;
+        } else if o < 0 {
+            clockwise = 1;
+        }
+        got += o;
+        drawn += o.abs();
+        t += 1;
+    }
+
+    unsafe {
+        *out_tagged.add(0) = ((want as isize) << 1) | 1;
+        *out_tagged.add(1) = ((got as isize) << 1) | 1;
+        *out_tagged.add(2) = ((drawn as isize) << 1) | 1;
+        *out_tagged.add(3) = ((zero as isize) << 1) | 1;
+        *out_tagged.add(4) = ((clockwise as isize) << 1) | 1;
+    }
+}
+
 #[cfg(test)]
 mod tier_proj_tests {
     use super::*;

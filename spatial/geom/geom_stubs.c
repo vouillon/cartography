@@ -74,6 +74,21 @@ extern int32_t osmk_rings_meet_run(void);
 
 extern int32_t osmk_tri_fast_walk_i32(
     const int32_t *tris, uintptr_t nt, intptr_t *masks_tagged);
+extern int32_t osmk_tri_encode_general_i32(
+    const int32_t *tris, uintptr_t n,
+    intptr_t *masks_tagged, intptr_t *walk_offs_tagged, intptr_t *walk_verts_tagged);
+extern int32_t osmk_tri_encode_general_tagged(
+    const intptr_t *tris_tagged, uintptr_t n,
+    intptr_t *masks_tagged, intptr_t *walk_offs_tagged, intptr_t *walk_verts_tagged);
+extern void osmk_slice_boxes_i32(
+    const int32_t *ixs, const int32_t *iys, const int32_t *voffs, uintptr_t len,
+    double *bx0, double *by0, double *bx1, double *by1);
+extern void osmk_check_fill_i32(
+    const int32_t *xs, const int32_t *ys, uintptr_t v0,
+    const int32_t *parts, uintptr_t p0,
+    const uint8_t *polys_ptr, int32_t polys_is_i32, uintptr_t poly_lo, uintptr_t poly_hi,
+    const int32_t *tris, uintptr_t t0, uintptr_t t1,
+    intptr_t *out_tagged);
 
 /* Helper to get a non-volatile pointer to OCaml int array elements inside
    a [@@noalloc] stub (where no GC or concurrent OCaml write to this array occurs). */
@@ -507,4 +522,120 @@ value caml_osmg_tri_fast_walk_i32_byte(value *argv, int argn)
   (void)argn;
   return Val_long(caml_osmg_tri_fast_walk_i32(
       argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3]));
+}
+
+/* ---- Tri_codec general encoder (i32 Bigarray & OCaml int array) ---- */
+
+intnat caml_osmg_tri_encode_general_i32(
+    value tris_ba, intnat off, intnat n,
+    value masks_arr, value walk_offs_arr, value walk_verts_arr)
+{
+  if (n <= 0 || (n % 3) != 0 || off < 0) return 0;
+  intnat nt = n / 3;
+  intnat dim = Caml_ba_array_val(tris_ba)->dim[0];
+  if (off + n > dim
+      || (mlsize_t)nt > Wosize_val(masks_arr)
+      || (mlsize_t)(nt + 1) > Wosize_val(walk_offs_arr)
+      || (mlsize_t)n > Wosize_val(walk_verts_arr)) {
+    return 0;
+  }
+  const int32_t *p = (const int32_t *)Caml_ba_data_val(tris_ba) + off;
+  return (intnat)osmk_tri_encode_general_i32(
+      p, (uintptr_t)n,
+      int_array_mptr(masks_arr, 0),
+      int_array_mptr(walk_offs_arr, 0),
+      int_array_mptr(walk_verts_arr, 0));
+}
+
+value caml_osmg_tri_encode_general_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_tri_encode_general_i32(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], argv[4], argv[5]));
+}
+
+intnat caml_osmg_tri_encode_general_arr(
+    value tris_arr, intnat off, intnat n,
+    value masks_arr, value walk_offs_arr, value walk_verts_arr)
+{
+  if (n <= 0 || (n % 3) != 0 || off < 0) return 0;
+  intnat nt = n / 3;
+  if ((mlsize_t)(off + n) > Wosize_val(tris_arr)
+      || (mlsize_t)nt > Wosize_val(masks_arr)
+      || (mlsize_t)(nt + 1) > Wosize_val(walk_offs_arr)
+      || (mlsize_t)n > Wosize_val(walk_verts_arr)) {
+    return 0;
+  }
+  return (intnat)osmk_tri_encode_general_tagged(
+      int_array_cptr(tris_arr, (mlsize_t)off), (uintptr_t)n,
+      int_array_mptr(masks_arr, 0),
+      int_array_mptr(walk_offs_arr, 0),
+      int_array_mptr(walk_verts_arr, 0));
+}
+
+value caml_osmg_tri_encode_general_arr_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_tri_encode_general_arr(
+      argv[0], Long_val(argv[1]), Long_val(argv[2]), argv[3], argv[4], argv[5]));
+}
+
+/* ---- v3 staging slice boxes & fill-check oracle ---- */
+
+intnat caml_osmg_slice_boxes_i32(
+    value ixs_ba, value iys_ba, value meta_ba, intnat o_voff, intnat len,
+    value bx0, value by0, value bx1, value by1)
+{
+  if (len <= 0) return 1;
+  if (Tag_val(bx0) != Double_array_tag || Tag_val(by0) != Double_array_tag
+      || Tag_val(bx1) != Double_array_tag || Tag_val(by1) != Double_array_tag) {
+    return 0;
+  }
+  const int32_t *ixs = (const int32_t *)Caml_ba_data_val(ixs_ba);
+  const int32_t *iys = (const int32_t *)Caml_ba_data_val(iys_ba);
+  const int32_t *voffs = (const int32_t *)Caml_ba_data_val(meta_ba) + o_voff;
+  osmk_slice_boxes_i32(
+      ixs, iys, voffs, (uintptr_t)len,
+      (double *)bx0, (double *)by0, (double *)bx1, (double *)by1);
+  return 1;
+}
+
+value caml_osmg_slice_boxes_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_slice_boxes_i32(
+      argv[0], argv[1], argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      argv[5], argv[6], argv[7], argv[8]));
+}
+
+value caml_osmg_check_fill_i32(
+    value xs_ba, value ys_ba, intnat v0,
+    value parts_ba, intnat p0,
+    value polys_ba, intnat polys_is_i32, intnat poly_lo, intnat poly_hi,
+    value tris_ba, intnat t0, intnat t1,
+    value out_arr)
+{
+  const int32_t *xs = (const int32_t *)Caml_ba_data_val(xs_ba);
+  const int32_t *ys = (const int32_t *)Caml_ba_data_val(ys_ba);
+  const int32_t *parts = (const int32_t *)Caml_ba_data_val(parts_ba);
+  const uint8_t *polys = (const uint8_t *)Caml_ba_data_val(polys_ba);
+  const int32_t *tris = (const int32_t *)Caml_ba_data_val(tris_ba);
+  osmk_check_fill_i32(
+      xs, ys, (uintptr_t)v0,
+      parts, (uintptr_t)p0,
+      polys, (int32_t)polys_is_i32, (uintptr_t)poly_lo, (uintptr_t)poly_hi,
+      tris, (uintptr_t)t0, (uintptr_t)t1,
+      int_array_mptr(out_arr, 0));
+  return Val_unit;
+}
+
+value caml_osmg_check_fill_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_check_fill_i32(
+      argv[0], argv[1], Long_val(argv[2]),
+      argv[3], Long_val(argv[4]),
+      argv[5], Long_val(argv[6]), Long_val(argv[7]), Long_val(argv[8]),
+      argv[9], Long_val(argv[10]), Long_val(argv[11]),
+      argv[12]);
 }

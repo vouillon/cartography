@@ -417,6 +417,78 @@ external rust_tri_fast_walk_i32 :
   = "caml_osmg_tri_fast_walk_i32_byte" "caml_osmg_tri_fast_walk_i32"
 [@@noalloc]
 
+external rust_tri_encode_general_i32 :
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  int array ->
+  (int[@untagged])
+  = "caml_osmg_tri_encode_general_i32_byte" "caml_osmg_tri_encode_general_i32"
+[@@noalloc]
+
+external rust_tri_encode_general_arr :
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  int array ->
+  int array ->
+  (int[@untagged])
+  = "caml_osmg_tri_encode_general_arr_byte" "caml_osmg_tri_encode_general_arr"
+[@@noalloc]
+
+external rust_slice_boxes_i32 :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  float array ->
+  float array ->
+  float array ->
+  float array ->
+  (int[@untagged])
+  = "caml_osmg_slice_boxes_i32_byte" "caml_osmg_slice_boxes_i32"
+[@@noalloc]
+
+external rust_check_fill_i32_p32 :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  unit
+  = "caml_osmg_check_fill_i32_byte" "caml_osmg_check_fill_i32"
+[@@noalloc]
+
+external rust_check_fill_i32_p64 :
+  Engine_buffer.int32s ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  Engine_buffer.int64s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  Engine_buffer.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  int array ->
+  unit
+  = "caml_osmg_check_fill_i32_byte" "caml_osmg_check_fill_i32"
+[@@noalloc]
+
 let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c : v3_chunk_buf) : Map_chunk_v3.t =
   let x0 = int_of_float bx0 and y0 = int_of_float by0 and x1 = int_of_float bx1 and y1 = int_of_float by1 in
   let oxq = Float.to_int (Float.round (float (x0 + x1) /. 2.))
@@ -533,7 +605,11 @@ let encode_v3_flat ~tier ~quantum ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c :
   let part_lens = Array.make !n_parts_tot 0 in
   let deltas = Array.make (2 * (!n_stored_tot - nf)) 0 in
   let multi_parts = Array.make !n_multi (0, 0) in
-  let writer = Tri_codec.writer ~fast_walk_i32:rust_tri_fast_walk_i32 () in
+  let writer =
+    Tri_codec.writer ~fast_walk_i32:rust_tri_fast_walk_i32
+      ~encode_general_i32:rust_tri_encode_general_i32
+      ~encode_general_arr:rust_tri_encode_general_arr ()
+  in
   let n_points = ref 0 and n_indices = ref 0 and fidx = ref 0 in
   let pl_idx = ref 0 and dl_idx = ref 0 and mp_idx = ref 0 in
   let at_buf = ref [||] and remap_buf = ref [||] in
@@ -1196,58 +1272,32 @@ let osm_type = function
   | "sea" -> Sea
   | t -> failwith ("render-chunks: unknown OSM type " ^ t)
 
-let ring_area2_i32 (xs : Engine_buffer.int32s) (ys : Engine_buffer.int32s) a n =
-  let x0 = i32_get xs a and y0 = i32_get ys a in
-  let s = ref 0 in
-  for i = 1 to n - 2 do
-    s :=
-      !s
-      + (((i32_get xs (a + i) - x0) * (i32_get ys (a + i + 1) - y0))
-        - ((i32_get xs (a + i + 1) - x0) * (i32_get ys (a + i) - y0)))
-  done;
-  !s
-
 (* Sub-slice oracle and zero-area triangle drop for off-heap v3 staging: returns the
    number of zero-area triangles found in [tris.(t0 .. t1 - 1)]. *)
-let check_fill_sub_i32 (st : fill_stats) ~fallback ~cls (xs : Engine_buffer.int32s)
-    (ys : Engine_buffer.int32s) v0 (parts : Engine_buffer.int32s) p0 (polys : Slice.Int_list.view)
-    poly_row (tris : Engine_buffer.int32s) t0 t1 =
+let check_fill_sub_i32 (st : fill_stats) (out_buf : int array) ~fallback ~cls
+    (xs : Engine_buffer.int32s) (ys : Engine_buffer.int32s) v0 (parts : Engine_buffer.int32s) p0
+    (polys : Slice.Int_list.view) poly_row (tris : Engine_buffer.int32s) t0 t1 =
   let poly_lo = Slice.Int_list.row_start polys poly_row
   and poly_hi = Slice.Int_list.row_end polys poly_row in
-  let np = poly_hi - poly_lo - 1 in
-  let want = ref 0 in
-  for p = 0 to np - 1 do
-    let r0 = Slice.Int_list.elem polys (poly_lo + p)
-    and r1 = Slice.Int_list.elem polys (poly_lo + p + 1) in
-    for k = r0 to r1 - 1 do
-      let pk = i32_get parts (p0 + k) and pk1 = i32_get parts (p0 + k + 1) in
-      let a = abs (ring_area2_i32 xs ys (v0 + pk) (pk1 - pk)) in
-      want := !want + if k = r0 then a else -a
-    done
-  done;
-  let nt = (t1 - t0) / 3 in
-  let got = ref 0 and clockwise = ref false and zero = ref 0 and drawn = ref 0 in
-  for t = 0 to nt - 1 do
-    let base = t0 + (3 * t) in
-    let a = i32_get tris base and b = i32_get tris (base + 1) and c = i32_get tris (base + 2) in
-    let xa = i32_get xs (v0 + a) and ya = i32_get ys (v0 + a) in
-    let o =
-      ((i32_get xs (v0 + b) - xa) * (i32_get ys (v0 + c) - ya))
-      - ((i32_get xs (v0 + c) - xa) * (i32_get ys (v0 + b) - ya))
-    in
-    if o = 0 then incr zero else if o < 0 then clockwise := true;
-    got := !got + o;
-    drawn := !drawn + abs o
-  done;
-  st.zero_area.(cls) <- st.zero_area.(cls) + !zero;
-  st.area2.(cls) <- st.area2.(cls) + !want;
-  st.area2_error.(cls) <- st.area2_error.(cls) + abs (!got - !want);
-  if !clockwise || !got <> !want then begin
+  (match Slice.Int_list.elems polys with
+  | Slice.Int_list.I32 pb ->
+      rust_check_fill_i32_p32 xs ys v0 parts p0 pb 1 poly_lo poly_hi tris t0 t1 out_buf
+  | Slice.Int_list.I64 pb ->
+      rust_check_fill_i32_p64 xs ys v0 parts p0 pb 0 poly_lo poly_hi tris t0 t1 out_buf);
+  let want = Array.unsafe_get out_buf 0
+  and got = Array.unsafe_get out_buf 1
+  and drawn = Array.unsafe_get out_buf 2
+  and zero = Array.unsafe_get out_buf 3
+  and clockwise = Array.unsafe_get out_buf 4 <> 0 in
+  st.zero_area.(cls) <- st.zero_area.(cls) + zero;
+  st.area2.(cls) <- st.area2.(cls) + want;
+  st.area2_error.(cls) <- st.area2_error.(cls) + abs (got - want);
+  if clockwise || got <> want then begin
     st.uncovered.(cls) <- st.uncovered.(cls) + 1;
     if fallback then st.fallback_uncovered.(cls) <- st.fallback_uncovered.(cls) + 1
   end;
-  if !drawn > 2 * !want then st.overdrawn.(cls) <- st.overdrawn.(cls) + 1;
-  !zero
+  if drawn > 2 * want then st.overdrawn.(cls) <- st.overdrawn.(cls) + 1;
+  zero
 
 let count_zero_area_sub_i32 (xs : Engine_buffer.int32s) (ys : Engine_buffer.int32s) v0
     (tris : Engine_buffer.int32s) t0 t1 =
@@ -1547,6 +1597,9 @@ let build ?(options = default_options) db tables ~manifest ~data =
                         end;
                         if !p_tot > 0 then
                           Engine_buffer.unsafe_blit_i32 parts_b (Slice.Int_list.row_start v_parts lo) s_parts 0 !p_tot;
+                        let boxes_done =
+                          rust_slice_boxes_i32 s_ixs s_iys sm o_voff len s_bx0 s_by0 s_bx1 s_by1 <> 0
+                        in
                         for k = 0 to len - 1 do
                           let i = lo + k in
                           let v0 = i32_get sm (o_voff + k) in
@@ -1554,26 +1607,28 @@ let build ?(options = default_options) db tables ~manifest ~data =
                           let nv = v1 - v0 in
                           if Slice.Int_list.row_end v_lats i - Slice.Int_list.row_start v_lats i <> nv then
                             invalid_arg "Chunk_build.int_box";
-                          if nv = 0 then begin
-                            Array.unsafe_set s_bx0 k infinity;
-                            Array.unsafe_set s_by0 k infinity;
-                            Array.unsafe_set s_bx1 k neg_infinity;
-                            Array.unsafe_set s_by1 k neg_infinity
-                          end
-                          else begin
-                            let x0_v = i32_get s_ixs v0 and y0_v = i32_get s_iys v0 in
-                            let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
-                            for idx = v0 + 1 to v1 - 1 do
-                              let x = i32_get s_ixs idx and y = i32_get s_iys idx in
-                              if x < !x0 then x0 := x;
-                              if x > !x1 then x1 := x;
-                              if y < !y0 then y0 := y;
-                              if y > !y1 then y1 := y
-                            done;
-                            Array.unsafe_set s_bx0 k (float !x0);
-                            Array.unsafe_set s_by0 k (float !y0);
-                            Array.unsafe_set s_bx1 k (float !x1);
-                            Array.unsafe_set s_by1 k (float !y1)
+                          if not boxes_done then begin
+                            if nv = 0 then begin
+                              Array.unsafe_set s_bx0 k infinity;
+                              Array.unsafe_set s_by0 k infinity;
+                              Array.unsafe_set s_bx1 k neg_infinity;
+                              Array.unsafe_set s_by1 k neg_infinity
+                            end
+                            else begin
+                              let x0_v = i32_get s_ixs v0 and y0_v = i32_get s_iys v0 in
+                              let x0 = ref x0_v and y0 = ref y0_v and x1 = ref x0_v and y1 = ref y0_v in
+                              for idx = v0 + 1 to v1 - 1 do
+                                let x = i32_get s_ixs idx and y = i32_get s_iys idx in
+                                if x < !x0 then x0 := x;
+                                if x > !x1 then x1 := x;
+                                if y < !y0 then y0 := y;
+                                if y > !y1 then y1 := y
+                              done;
+                              Array.unsafe_set s_bx0 k (float !x0);
+                              Array.unsafe_set s_by0 k (float !y0);
+                              Array.unsafe_set s_bx1 k (float !x1);
+                              Array.unsafe_set s_by1 k (float !y1)
+                            end
                           end;
                           let p0 = i32_get sm (o_poff + k) in
                           let p_len = i32_get sm (o_poff + k + 1) - p0 in
@@ -1679,6 +1734,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                         let t1_time = Unix.gettimeofday () in
                         acc.ns <- acc.ns + int_of_float ((t1_time -. t0_time) *. 1e9);
                         let tris_arr = !tris_out in
+                        let check_out = Array.make 5 0 in
                         let w_tris = ref 0 and any_dropped = ref false in
                         for k = 0 to len - 1 do
                           let t0 = i32_get sm (o_toff + k) in
@@ -1689,7 +1745,7 @@ let build ?(options = default_options) db tables ~manifest ~data =
                             let v0 = i32_get sm (o_voff + k) in
                             let zero =
                               if check_fills then
-                                check_fill_sub_i32 acc.fills
+                                check_fill_sub_i32 acc.fills check_out
                                   ~fallback:(Char.code (Bytes.unsafe_get fb_a k) <> 0) ~cls s_ixs s_iys
                                   v0 s_parts (i32_get sm (o_poff + k)) v_polys (lo + k) tris_arr t0 t1
                               else count_zero_area_sub_i32 s_ixs s_iys v0 tris_arr t0 t1

@@ -148,16 +148,22 @@ end
 
 (* ---- Sources: each feature table mapped to one schema ---- *)
 
-let bounds xs ys =
+let bounds (xs : int array) (ys : int array) =
   let n = Array.length xs in
-  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
-  for i = 0 to n - 1 do
-    x0 := min !x0 xs.(i);
-    x1 := max !x1 xs.(i);
-    y0 := min !y0 ys.(i);
-    y1 := max !y1 ys.(i)
-  done;
-  (!x0, !y0, !x1, !y1)
+  if n = 0 then (max_int, max_int, min_int, min_int)
+  else begin
+    if Array.length ys < n then invalid_arg "Tiers.bounds";
+    let x0_v = Array.unsafe_get xs 0 and y0_v = Array.unsafe_get ys 0 in
+    let x0 = ref x0_v and x1 = ref x0_v and y0 = ref y0_v and y1 = ref y0_v in
+    for i = 1 to n - 1 do
+      let x = Array.unsafe_get xs i and y = Array.unsafe_get ys i in
+      if x < !x0 then x0 := x;
+      if x > !x1 then x1 := x;
+      if y < !y0 then y0 := y;
+      if y > !y1 then y1 := y
+    done;
+    (!x0, !y0, !x1, !y1)
+  end
 
 let common ~cls ~bucket ~osm_type ~osm_id ~closed ~lons ~lats ~parts ~polygons ~box:(x0, y0, x1, y1) ~hilbert q =
   q

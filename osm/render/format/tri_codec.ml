@@ -645,9 +645,86 @@ let write_coded_buf topo bits walks mbuf nt =
     put_mask bits (Array.unsafe_get mbuf i)
   done
 
+let write_coded_buf_flat topo bits walk_offs walk_verts ncomp mbuf nt =
+  let is_id =
+    if ncomp <> 1 then false
+    else
+      let w0 = Array.unsafe_get walk_offs 0 and w1 = Array.unsafe_get walk_offs 1 in
+      let m = w1 - w0 in
+      let rec go i = i = m || (Array.unsafe_get walk_verts (w0 + i) = i && go (i + 1)) in
+      go 0
+  in
+  if is_id then
+    put_varint topo (4 * (Array.unsafe_get walk_offs 1 - Array.unsafe_get walk_offs 0))
+  else begin
+    put_varint topo ((4 * ncomp) + 2);
+    let cursor = ref 0 in
+    for c = 0 to ncomp - 1 do
+      let w0 = Array.unsafe_get walk_offs c and w1 = Array.unsafe_get walk_offs (c + 1) in
+      let m = w1 - w0 in
+      let nruns = ref 0 and i = ref 0 in
+      while !i < m do
+        let s = Array.unsafe_get walk_verts (w0 + !i) in
+        let dir =
+          if !i + 1 < m && Array.unsafe_get walk_verts (w0 + !i + 1) - s = -1 then -1 else 1
+        in
+        let l = ref 1 in
+        while
+          !i + !l < m
+          && Array.unsafe_get walk_verts (w0 + !i + !l)
+             - Array.unsafe_get walk_verts (w0 + !i + !l - 1)
+             = dir
+        do
+          incr l
+        done;
+        incr nruns;
+        i := !i + !l
+      done;
+      put_varint topo !nruns;
+      i := 0;
+      while !i < m do
+        let s = Array.unsafe_get walk_verts (w0 + !i) in
+        let dir =
+          if !i + 1 < m && Array.unsafe_get walk_verts (w0 + !i + 1) - s = -1 then -1 else 1
+        in
+        let l = ref 1 in
+        while
+          !i + !l < m
+          && Array.unsafe_get walk_verts (w0 + !i + !l)
+             - Array.unsafe_get walk_verts (w0 + !i + !l - 1)
+             = dir
+        do
+          incr l
+        done;
+        let slen = dir * !l in
+        put_varint topo (zigzag (s - !cursor));
+        put_varint topo (zigzag slen);
+        cursor := s + slen;
+        i := !i + !l
+      done
+    done
+  end;
+  for i = 0 to nt - 1 do
+    put_mask bits (Array.unsafe_get mbuf i)
+  done
+
 let write_explicit topo tris =
   put_varint topo ((2 * (Array.length tris / 3)) + 1);
   Array.iter (put_varint topo) tris
+
+let write_explicit_sub topo (tris : int array) off n =
+  put_varint topo ((2 * (n / 3)) + 1);
+  for i = 0 to n - 1 do
+    put_varint topo (Array.unsafe_get tris (off + i))
+  done
+
+let write_explicit_i32_sub topo
+    (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off n =
+  let module A = Bigarray.Array1 in
+  put_varint topo ((2 * (n / 3)) + 1);
+  for i = 0 to n - 1 do
+    put_varint topo (Int32.to_int (A.unsafe_get tris (off + i)))
+  done
 
 (* ---- Decoding ---- *)
 
@@ -905,11 +982,27 @@ type fast_walk_i32_fn =
   int array ->
   int
 
+type encode_general_i32_fn =
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  int ->
+  int ->
+  int array ->
+  int array ->
+  int array ->
+  int
+
+type encode_general_arr_fn =
+  int array -> int -> int -> int array -> int array -> int array -> int
+
 type writer = {
   topology_buf : Buffer.t;
   bits_buf : bits;
   enc : enc_scratch;
   fast_walk_i32 : fast_walk_i32_fn option;
+  encode_general_i32 : encode_general_i32_fn option;
+  encode_general_arr : encode_general_arr_fn option;
+  mutable gen_walk_offs : int array;
+  mutable gen_walk_verts : int array;
   rt_topo : Buffer.t;
   rt_bits : bits;
   mutable rt_topo_bytes : bytes;
@@ -921,12 +1014,16 @@ type writer = {
   mutable rt_norm2 : int array;
 }
 
-let writer ?fast_walk_i32 () =
+let writer ?fast_walk_i32 ?encode_general_i32 ?encode_general_arr () =
   {
     topology_buf = Buffer.create 4096;
     bits_buf = new_bits ();
     enc = new_enc_scratch ();
     fast_walk_i32;
+    encode_general_i32;
+    encode_general_arr;
+    gen_walk_offs = Array.make 64 0;
+    gen_walk_verts = Array.make 192 0;
     rt_topo = Buffer.create 64;
     rt_bits = { buf = Buffer.create 64; byte = 0; count = 0 };
     rt_topo_bytes = Bytes.create 64;
@@ -1282,6 +1379,264 @@ let try_fast_walk_sub w (tris : int array) off nt =
       else false
     end
 
+let failure_of_code = function
+  | -1 -> Repeated_vertex
+  | -2 -> Shared_edge
+  | -3 -> Open_boundary
+  | -4 -> Interior_vertex
+  | -5 -> Not_a_disc
+  | -6 -> Against_walk
+  | _ -> assert false
+
+let round_trip_buf_flat_arr w (tris : int array) off n walk_offs walk_verts ncomp mbuf nt =
+  Buffer.clear w.rt_topo;
+  Buffer.clear w.rt_bits.buf;
+  w.rt_bits.byte <- 0;
+  w.rt_bits.count <- 0;
+  write_coded_buf_flat w.rt_topo w.rt_bits walk_offs walk_verts ncomp mbuf nt;
+  let npts =
+    let m = ref 0 in
+    for i = 0 to n - 1 do
+      let v = Array.unsafe_get tris (off + i) in
+      if v > !m then m := v
+    done;
+    !m + 1
+  in
+  if Array.length w.rt_out < n then w.rt_out <- Array.make (max n (2 * Array.length w.rt_out)) 0;
+  let topo_len = Buffer.length w.rt_topo in
+  if Bytes.length w.rt_topo_bytes < topo_len then
+    w.rt_topo_bytes <- Bytes.create (max topo_len (2 * Bytes.length w.rt_topo_bytes));
+  Buffer.blit w.rt_topo 0 w.rt_topo_bytes 0 topo_len;
+  let bfull = Buffer.length w.rt_bits.buf in
+  let has_rem = w.rt_bits.count land 3 <> 0 in
+  let bits_len = bfull + if has_rem then 1 else 0 in
+  if Bytes.length w.rt_bits_bytes < bits_len then
+    w.rt_bits_bytes <- Bytes.create (max bits_len (2 * Bytes.length w.rt_bits_bytes));
+  Buffer.blit w.rt_bits.buf 0 w.rt_bits_bytes 0 bfull;
+  if has_rem then Bytes.unsafe_set w.rt_bits_bytes bfull (Char.chr w.rt_bits.byte);
+  let st =
+    {
+      topo = Bytes.unsafe_to_string w.rt_topo_bytes;
+      topo_len;
+      tp = 0;
+      bits = Bytes.unsafe_to_string w.rt_bits_bytes;
+      bits_len;
+      mp = 0;
+      out = w.rt_out;
+      ni = 0;
+      walk = w.rt_walk;
+      stack = w.rt_stack;
+    }
+  in
+  let res =
+    match
+      decode_feature st ~base:0 ~npts ~limit:n;
+      finish st;
+      st.ni
+    with
+    | ni when ni = n ->
+        if npts < 1 lsl 20 then begin
+          if nt <= 16 then begin
+            if Array.length w.rt_norm1 < nt then begin
+              let cap = max nt (2 * Array.length w.rt_norm1) in
+              w.rt_norm1 <- Array.make cap 0;
+              w.rt_norm2 <- Array.make cap 0
+            end;
+            normalise_packed_into st.out w.rt_norm1 nt;
+            for t = 0 to nt - 1 do
+              let h = off + (3 * t) in
+              Array.unsafe_set w.rt_norm2 t
+                (pack_tri (Array.unsafe_get tris h) (Array.unsafe_get tris (h + 1)) (Array.unsafe_get tris (h + 2)))
+            done;
+            insertion_sort_prefix w.rt_norm2 nt;
+            equal_int_prefix w.rt_norm1 w.rt_norm2 nt
+          end
+          else if off = 0 then multiset_equal_packed w.enc st.out tris nt
+          else
+            let sc = w.enc in
+            let mask = ht_reset sc (2 * nt) in
+            let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
+            for t = 0 to nt - 1 do
+              let h = off + (3 * t) in
+              let k = pack_tri (Array.unsafe_get tris h) (Array.unsafe_get tris (h + 1)) (Array.unsafe_get tris (h + 2)) in
+              let slot = ref (ht_hash k land mask) and done_ = ref false in
+              while not !done_ do
+                let s = !slot in
+                if Array.unsafe_get hg s <> g then begin
+                  Array.unsafe_set hg s g;
+                  Array.unsafe_set hk s k;
+                  Array.unsafe_set hv s 1;
+                  done_ := true
+                end
+                else if Array.unsafe_get hk s = k then begin
+                  Array.unsafe_set hv s (Array.unsafe_get hv s + 1);
+                  done_ := true
+                end
+                else slot := (s + 1) land mask
+              done
+            done;
+            let ok = ref true and t = ref 0 in
+            while !ok && !t < nt do
+              let h = 3 * !t in
+              let k = pack_tri (Array.unsafe_get st.out h) (Array.unsafe_get st.out (h + 1)) (Array.unsafe_get st.out (h + 2)) in
+              let slot = ref (ht_hash k land mask) and found = ref false and done_ = ref false in
+              while not !done_ do
+                let s = !slot in
+                if Array.unsafe_get hg s <> g then done_ := true
+                else if Array.unsafe_get hk s = k then begin
+                  let c = Array.unsafe_get hv s in
+                  if c > 0 then begin
+                    Array.unsafe_set hv s (c - 1);
+                    found := true
+                  end;
+                  done_ := true
+                end
+                else slot := (s + 1) land mask
+              done;
+              if not !found then ok := false;
+              incr t
+            done;
+            !ok
+        end
+        else equal_tuple_arrays (normalise_tuples st.out nt) (normalise_tuples (Array.sub tris off n) nt)
+    | _ -> false
+    | exception Container.Format_error _ -> false
+  in
+  w.rt_walk <- st.walk;
+  w.rt_stack <- st.stack;
+  res
+
+let round_trip_buf_flat_i32 w
+    (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off n walk_offs
+    walk_verts ncomp mbuf nt =
+  let module A = Bigarray.Array1 in
+  Buffer.clear w.rt_topo;
+  Buffer.clear w.rt_bits.buf;
+  w.rt_bits.byte <- 0;
+  w.rt_bits.count <- 0;
+  write_coded_buf_flat w.rt_topo w.rt_bits walk_offs walk_verts ncomp mbuf nt;
+  let npts =
+    let m = ref 0 in
+    for i = 0 to n - 1 do
+      let v = Int32.to_int (A.unsafe_get tris (off + i)) in
+      if v > !m then m := v
+    done;
+    !m + 1
+  in
+  if Array.length w.rt_out < n then w.rt_out <- Array.make (max n (2 * Array.length w.rt_out)) 0;
+  let topo_len = Buffer.length w.rt_topo in
+  if Bytes.length w.rt_topo_bytes < topo_len then
+    w.rt_topo_bytes <- Bytes.create (max topo_len (2 * Bytes.length w.rt_topo_bytes));
+  Buffer.blit w.rt_topo 0 w.rt_topo_bytes 0 topo_len;
+  let bfull = Buffer.length w.rt_bits.buf in
+  let has_rem = w.rt_bits.count land 3 <> 0 in
+  let bits_len = bfull + if has_rem then 1 else 0 in
+  if Bytes.length w.rt_bits_bytes < bits_len then
+    w.rt_bits_bytes <- Bytes.create (max bits_len (2 * Bytes.length w.rt_bits_bytes));
+  Buffer.blit w.rt_bits.buf 0 w.rt_bits_bytes 0 bfull;
+  if has_rem then Bytes.unsafe_set w.rt_bits_bytes bfull (Char.chr w.rt_bits.byte);
+  let st =
+    {
+      topo = Bytes.unsafe_to_string w.rt_topo_bytes;
+      topo_len;
+      tp = 0;
+      bits = Bytes.unsafe_to_string w.rt_bits_bytes;
+      bits_len;
+      mp = 0;
+      out = w.rt_out;
+      ni = 0;
+      walk = w.rt_walk;
+      stack = w.rt_stack;
+    }
+  in
+  let res =
+    match
+      decode_feature st ~base:0 ~npts ~limit:n;
+      finish st;
+      st.ni
+    with
+    | ni when ni = n ->
+        if npts < 1 lsl 20 then begin
+          if nt <= 16 then begin
+            if Array.length w.rt_norm1 < nt then begin
+              let cap = max nt (2 * Array.length w.rt_norm1) in
+              w.rt_norm1 <- Array.make cap 0;
+              w.rt_norm2 <- Array.make cap 0
+            end;
+            normalise_packed_into st.out w.rt_norm1 nt;
+            for t = 0 to nt - 1 do
+              let h = off + (3 * t) in
+              Array.unsafe_set w.rt_norm2 t
+                (pack_tri
+                   (Int32.to_int (A.unsafe_get tris h))
+                   (Int32.to_int (A.unsafe_get tris (h + 1)))
+                   (Int32.to_int (A.unsafe_get tris (h + 2))))
+            done;
+            insertion_sort_prefix w.rt_norm2 nt;
+            equal_int_prefix w.rt_norm1 w.rt_norm2 nt
+          end
+          else begin
+            let sc = w.enc in
+            let mask = ht_reset sc (2 * nt) in
+            let g = sc.gen and hk = sc.ht_key and hv = sc.ht_val and hg = sc.ht_gen in
+            for t = 0 to nt - 1 do
+              let h = off + (3 * t) in
+              let k =
+                pack_tri
+                  (Int32.to_int (A.unsafe_get tris h))
+                  (Int32.to_int (A.unsafe_get tris (h + 1)))
+                  (Int32.to_int (A.unsafe_get tris (h + 2)))
+              in
+              let slot = ref (ht_hash k land mask) and done_ = ref false in
+              while not !done_ do
+                let s = !slot in
+                if Array.unsafe_get hg s <> g then begin
+                  Array.unsafe_set hg s g;
+                  Array.unsafe_set hk s k;
+                  Array.unsafe_set hv s 1;
+                  done_ := true
+                end
+                else if Array.unsafe_get hk s = k then begin
+                  Array.unsafe_set hv s (Array.unsafe_get hv s + 1);
+                  done_ := true
+                end
+                else slot := (s + 1) land mask
+              done
+            done;
+            let ok = ref true and t = ref 0 in
+            while !ok && !t < nt do
+              let h = 3 * !t in
+              let k = pack_tri (Array.unsafe_get st.out h) (Array.unsafe_get st.out (h + 1)) (Array.unsafe_get st.out (h + 2)) in
+              let slot = ref (ht_hash k land mask) and found = ref false and done_ = ref false in
+              while not !done_ do
+                let s = !slot in
+                if Array.unsafe_get hg s <> g then done_ := true
+                else if Array.unsafe_get hk s = k then begin
+                  let c = Array.unsafe_get hv s in
+                  if c > 0 then begin
+                    Array.unsafe_set hv s (c - 1);
+                    found := true
+                  end;
+                  done_ := true
+                end
+                else slot := (s + 1) land mask
+              done;
+              if not !found then ok := false;
+              incr t
+            done;
+            !ok
+          end
+        end
+        else
+          let copy = Array.init n (fun i -> Int32.to_int (A.unsafe_get tris (off + i))) in
+          equal_tuple_arrays (normalise_tuples st.out nt) (normalise_tuples copy nt)
+    | _ -> false
+    | exception Container.Format_error _ -> false
+  in
+  w.rt_walk <- st.walk;
+  w.rt_stack <- st.stack;
+  res
+
 let add_feature_general w tris =
   match encode_feature_into w.enc tris with
   | Error f ->
@@ -1301,6 +1656,74 @@ let add_feature_general w tris =
         write_explicit w.topology_buf tris;
         Some Round_trip
       end
+
+let add_feature_general_arr_sub w (tris : int array) off n =
+  match w.encode_general_arr with
+  | Some fn when n > 0 && n mod 3 = 0 ->
+      let nt = n / 3 in
+      let sc = w.enc in
+      if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+      if Array.length w.gen_walk_offs < nt + 1 then
+        w.gen_walk_offs <- Array.make (max (nt + 1) (2 * Array.length w.gen_walk_offs)) 0;
+      if Array.length w.gen_walk_verts < n then
+        w.gen_walk_verts <- Array.make (max n (2 * Array.length w.gen_walk_verts)) 0;
+      let mbuf = sc.masks_buf and woffs = w.gen_walk_offs and wverts = w.gen_walk_verts in
+      let st = fn tris off n mbuf woffs wverts in
+      if st > 0 then begin
+        if round_trip_buf_flat_arr w tris off n woffs wverts st mbuf nt then begin
+          Buffer.add_buffer w.topology_buf w.rt_topo;
+          let bits_buf = w.bits_buf in
+          for i = 0 to nt - 1 do
+            put_mask bits_buf (Array.unsafe_get mbuf i)
+          done;
+          None
+        end
+        else begin
+          write_explicit_sub w.topology_buf tris off n;
+          Some Round_trip
+        end
+      end
+      else if st < 0 then begin
+        write_explicit_sub w.topology_buf tris off n;
+        Some (failure_of_code st)
+      end
+      else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+  | _ -> add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+
+let add_feature_general_i32_sub w
+    (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off n =
+  let module A = Bigarray.Array1 in
+  match w.encode_general_i32 with
+  | Some fn when n > 0 && n mod 3 = 0 ->
+      let nt = n / 3 in
+      let sc = w.enc in
+      if Array.length sc.masks_buf < nt then sc.masks_buf <- Array.make (max nt (2 * Array.length sc.masks_buf)) 0;
+      if Array.length w.gen_walk_offs < nt + 1 then
+        w.gen_walk_offs <- Array.make (max (nt + 1) (2 * Array.length w.gen_walk_offs)) 0;
+      if Array.length w.gen_walk_verts < n then
+        w.gen_walk_verts <- Array.make (max n (2 * Array.length w.gen_walk_verts)) 0;
+      let mbuf = sc.masks_buf and woffs = w.gen_walk_offs and wverts = w.gen_walk_verts in
+      let st = fn tris off n mbuf woffs wverts in
+      if st > 0 then begin
+        if round_trip_buf_flat_i32 w tris off n woffs wverts st mbuf nt then begin
+          Buffer.add_buffer w.topology_buf w.rt_topo;
+          let bits_buf = w.bits_buf in
+          for i = 0 to nt - 1 do
+            put_mask bits_buf (Array.unsafe_get mbuf i)
+          done;
+          None
+        end
+        else begin
+          write_explicit_i32_sub w.topology_buf tris off n;
+          Some Round_trip
+        end
+      end
+      else if st < 0 then begin
+        write_explicit_i32_sub w.topology_buf tris off n;
+        Some (failure_of_code st)
+      end
+      else add_feature_general w (Array.init n (fun i -> Int32.to_int (A.unsafe_get tris (off + i))))
+  | _ -> add_feature_general w (Array.init n (fun i -> Int32.to_int (A.unsafe_get tris (off + i))))
 
 let add_feature_sub w tris off n =
   if n = 0 then begin
@@ -1326,8 +1749,8 @@ let add_feature_sub w tris off n =
         put_mask w.bits_buf 0;
         None
       end
-      else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
-    else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+      else add_feature_general_arr_sub w tris off n
+    else add_feature_general_arr_sub w tris off n
   end
   else if n = 6 then begin
     let a0 = Array.unsafe_get tris off
@@ -1372,11 +1795,11 @@ let add_feature_sub w tris off n =
           put_mask w.bits_buf 0;
           None
         end
-        else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
-    else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+        else add_feature_general_arr_sub w tris off n
+    else add_feature_general_arr_sub w tris off n
   end
   else if n >= 9 && n mod 3 = 0 && try_fast_walk_sub w tris off (n / 3) then None
-  else add_feature_general w (if off = 0 && n = Array.length tris then tris else Array.sub tris off n)
+  else add_feature_general_arr_sub w tris off n
 
 let add_feature w tris = add_feature_sub w tris 0 (Array.length tris)
 
@@ -1559,7 +1982,6 @@ let try_fast_walk_i32_sub w
 let add_feature_i32_sub w
     (tris : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) off n =
   let module A = Bigarray.Array1 in
-  let copy_arr () = Array.init n (fun i -> Int32.to_int (A.unsafe_get tris (off + i))) in
   if n = 0 then begin
     put_varint w.topology_buf 0;
     None
@@ -1583,8 +2005,8 @@ let add_feature_i32_sub w
         put_mask w.bits_buf 0;
         None
       end
-      else add_feature_general w (copy_arr ())
-    else add_feature_general w (copy_arr ())
+      else add_feature_general_i32_sub w tris off n
+    else add_feature_general_i32_sub w tris off n
   end
   else if n = 6 then begin
     let a0 = Int32.to_int (A.unsafe_get tris off)
@@ -1629,8 +2051,8 @@ let add_feature_i32_sub w
           put_mask w.bits_buf 0;
           None
         end
-        else add_feature_general w (copy_arr ())
-    else add_feature_general w (copy_arr ())
+        else add_feature_general_i32_sub w tris off n
+    else add_feature_general_i32_sub w tris off n
   end
   else if n >= 9 && n mod 3 = 0 && try_fast_walk_i32_sub w tris off (n / 3) then None
-  else add_feature_general w (copy_arr ())
+  else add_feature_general_i32_sub w tris off n
