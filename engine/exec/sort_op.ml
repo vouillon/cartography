@@ -633,7 +633,7 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     let split_k =
       match Settings.memory () with
       | Some m when Engine_pool.Pool.parallel () && Array.length cs >= 2 && reserved > m / 2 ->
-          min (min d 4) (Array.length cs)
+          min (min d 16) (Array.length cs)
       | _ -> 1
     in
     if split_k <= 1 then launch_run cs reserved
@@ -667,14 +667,14 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       let d = Store.columns_bytes cols in
       let n = d + (per_row * nrows) in
       if (not (List.is_empty !chunks)) && !buf_rows + nrows > max_run_rows then write_run ();
-      (* Once spilling has begun, cap individual runs to ~budget / min(d+1, 8) (at least
-         32 MB) so multiple domains sort and write runs concurrently while staying within
+      (* Once spilling has begun, cap individual runs to ~budget / min(d+1, 32) (at least
+         32 MB) so all worker domains sort and write runs concurrently while staying within
          the budget. *)
       (match Settings.memory () with
       | Some m
         when ((not (List.is_empty !written)) || not (Queue.is_empty pending))
              && (not (List.is_empty !chunks))
-             && !bytes + n > max (min (32 lsl 20) (m / 3)) (m / max 3 (min (Engine_pool.Pool.domains () + 1) 8))
+             && !bytes + n > max (min (32 lsl 20) (m / 3)) (m / max 3 (min (Engine_pool.Pool.domains () + 1) 32))
         ->
           write_run ()
       | _ -> ());

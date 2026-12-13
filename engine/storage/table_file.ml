@@ -57,8 +57,9 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
       (let d = Engine_pool.Pool.domains () in
        let ncols = max 1 (Array.length columns) in
        if d <= 1 then 1
-       else if d >= 4 then max 4 (min 6 (((d + ncols - 1) / ncols) + 1))
-       else max 3 (min 5 (((d + ncols - 1) / ncols) + 1)));
+       else
+         let by_cores = ((d + ncols - 1) / ncols) + 1 in
+         max 3 (min (max 5 (d / 2)) (max 4 by_cores)));
   }
 
 let rows w = w.rows

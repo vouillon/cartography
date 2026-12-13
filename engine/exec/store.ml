@@ -365,9 +365,11 @@ let iter t f =
       let n_disk = disk_chunks t in
       let window =
         if Engine_pool.Pool.parallel () && n_disk > 1 then
+          let target = min 16 (max 2 (Engine_pool.Pool.domains () / 2)) in
           match Settings.memory () with
           | Some m when m < 32 * disk_chunk_bytes -> 1
-          | Some _ | None -> min 3 (max 2 (Engine_pool.Pool.domains () / 2))
+          | Some m -> min target (max 2 (m / (16 * disk_chunk_bytes)))
+          | None -> target
         else 1
       in
       if window > 1 then begin

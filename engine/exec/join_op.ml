@@ -1371,8 +1371,10 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   (* On multiple domains, buffer a macro-batch of probe batches and run key partitioning,
      row scattering, per-partition builder appends, and probe spills in parallel across
      domains while keeping exact ascending sequence order in every partition. *)
-  let macro_target_rows = min (d * 65_536) 524_288 in
-  let macro_target_bytes = max (1 lsl 20) (min (32 lsl 20) (budget / 16)) in
+  let macro_target_rows = d * 65_536 in
+  let macro_target_bytes =
+    max (1 lsl 20) (min (max (32 lsl 20) (d * (4 lsl 20))) (budget / 16))
+  in
   let macro_buf = ref [] and macro_rows = ref 0 and macro_bytes = ref 0 in
   let flush_macro () =
     if not (List.is_empty !macro_buf) then begin

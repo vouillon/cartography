@@ -320,6 +320,51 @@ let pool_test =
           (* Nested use runs inline. *)
           && Pool.map_ordered ~n:3 (fun i -> i) (fun _ _ -> ()) = ()))
 
+let pool_iter_test =
+  QCheck.Test.make ~name:"Pool.iter: lock-free dispatch, lowest exception, mixed async" ~count:200
+    (QCheck.make
+       G.(triple (int_range 1 8) (int_range 0 300) (option (int_range 0 299)))
+       ~print:(fun (d, n, f) ->
+         Printf.sprintf "domains=%d n=%d fail=%s" d n
+           (match f with None -> "-" | Some i -> string_of_int i)))
+    (fun (domains, n, fail) ->
+      Pool.set_domains domains;
+      Fun.protect
+        ~finally:(fun () -> Pool.set_domains 1)
+        (fun () ->
+          (* Launch background async tasks first to verify [iter] coexists cleanly. *)
+          let bg = Array.init 6 (fun k -> Pool.async (fun () -> k * 3)) in
+          let counts = Array.init n (fun _ -> Atomic.make 0) in
+          let nested_ok = Atomic.make true in
+          let f i =
+            if Pool.parallel () then Atomic.set nested_ok false;
+            ignore (Atomic.fetch_and_add counts.(i) 1 : int);
+            let s = ref 0 in
+            for k = 0 to (i * 7919 mod 11) * 200 do
+              s := !s + k
+            done;
+            ignore (Sys.opaque_identity !s);
+            match fail with Some j when i >= j && i mod 3 = j mod 3 -> raise (Task i) | _ -> ()
+          in
+          let result =
+            match Pool.iter ~n f with
+            | () -> None
+            | exception Task i -> Some i
+          in
+          let bg_ok = Array.for_all Fun.id (Array.mapi (fun k p -> Pool.await p = k * 3) bg) in
+          let expected_fail = match fail with Some j when j < n -> Some j | _ -> None in
+          let counts_ok =
+            match expected_fail with
+            | None -> Array.for_all (fun a -> Atomic.get a = 1) counts
+            | Some j ->
+                let ok = ref true in
+                for i = 0 to j do
+                  if Atomic.get counts.(i) <> 1 then ok := false
+                done;
+                !ok
+          in
+          bg_ok && Atomic.get nested_ok && result = expected_fail && counts_ok))
+
 (* A chunk spilled to disk comes back in pieces of about 1 MB at most (so that a merge
    holding one chunk per run holds little), the same rows in the same order; a chunk of
    at most 1 MB stays whole. Rows of equal size, so that a piece is at most 1 MB and a
@@ -683,6 +728,6 @@ let dict_duplicate_test =
 let () =
   QCheck_base_runner.run_tests_main
     [
-      eval_test; filter_test; permutation_test; key_index_test; pool_test; store_pieces_test; chunked_test; empty_partitioned_test;
+      eval_test; filter_test; permutation_test; key_index_test; pool_test; pool_iter_test; store_pieces_test; chunked_test; empty_partitioned_test;
       parallel_merge_test; dict_test; dict_duplicate_test;
     ]
