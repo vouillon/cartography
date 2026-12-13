@@ -95,9 +95,39 @@ let disk t =
    1.9 GB outside the budget. *)
 let disk_chunk_bytes = 1 lsl 20
 
-let write_encoded_piece d (cols : Column.any array) (pages : CF.encoded_page array) =
+(* Bounded pool of [Words.t] buffers reused across parallel [spill] / [write_piece]
+   page encodings (eliminating repeated doubling allocations per spilled column). *)
+let words_pool_lock = Mutex.create ()
+let words_pool : Engine_storage.Words.t list ref = ref []
+let words_pool_count = ref 0
+let words_pool_max = 64
+let words_max_keep = 262_144
+
+let acquire_words () =
+  Mutex.protect words_pool_lock (fun () ->
+      match !words_pool with
+      | w :: rest ->
+          words_pool := rest;
+          decr words_pool_count;
+          w
+      | [] -> Engine_storage.Words.create ())
+
+let release_words w =
+  if Bigarray.Array1.dim (Engine_storage.Words.buffer w) <= words_max_keep then
+    Mutex.protect words_pool_lock (fun () ->
+        if !words_pool_count < words_pool_max then begin
+          words_pool := w :: !words_pool;
+          incr words_pool_count
+        end)
+
+let write_encoded_piece d (cols : Column.any array)
+    (pages : (CF.encoded_page * Engine_storage.Words.t) array) =
   let ws = Option.get d.writers in
-  Array.iteri (fun j p -> CF.write_encoded ws.(j) p) pages;
+  Array.iteri
+    (fun j (p, buf) ->
+      CF.write_encoded ws.(j) p;
+      release_words buf)
+    pages;
   d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
   d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
@@ -108,14 +138,20 @@ let write_piece d (cols : Column.any array) =
     let tasks =
       Array.init (ncols - 1) (fun j ->
           let (Column.Any c) = Array.unsafe_get cols (j + 1) in
-          Engine_pool.Pool.async (fun () -> CF.encode_page ~scratch:true c))
+          Engine_pool.Pool.async (fun () ->
+              let buf = acquire_words () in
+              (CF.encode_page ~scratch:true ~buf c, buf)))
     in
     let (Column.Any c0) = Array.unsafe_get cols 0 in
-    let p0 = CF.encode_page ~scratch:true c0 in
+    let buf0 = acquire_words () in
+    let p0 = CF.encode_page ~scratch:true ~buf:buf0 c0 in
     let ws = Option.get d.writers in
     CF.write_encoded ws.(0) p0;
+    release_words buf0;
     for j = 1 to ncols - 1 do
-      CF.write_encoded ws.(j) (Engine_pool.Pool.await (Array.unsafe_get tasks (j - 1)))
+      let p, buf = Engine_pool.Pool.await (Array.unsafe_get tasks (j - 1)) in
+      CF.write_encoded ws.(j) p;
+      release_words buf
     done;
     d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
     d.lengths <- columns_length cols :: d.lengths;
@@ -168,7 +204,11 @@ let spill t =
         Engine_pool.Pool.map_ordered ~n:np ~window:(2 * Engine_pool.Pool.domains ())
           (fun k ->
             let cols = Array.unsafe_get pieces k in
-            Array.map (fun (Column.Any c) -> CF.encode_page ~scratch:true c) cols)
+            Array.map
+              (fun (Column.Any c) ->
+                let buf = acquire_words () in
+                (CF.encode_page ~scratch:true ~buf c, buf))
+              cols)
           (fun k pages -> write_encoded_piece d (Array.unsafe_get pieces k) pages)
       else if np = 1 then write_piece d (Array.unsafe_get pieces 0)
     end

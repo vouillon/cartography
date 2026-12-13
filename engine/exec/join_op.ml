@@ -1216,6 +1216,14 @@ let sorted_by_key store key =
       done);
   !ok
 
+type part_macro_scratch = {
+  mutable part_ids : B.int32s;
+  mutable counts : B.int32s;
+}
+
+let part_macro_dls =
+  Domain.DLS.new_key (fun () -> { part_ids = B.create B.int32 0; counts = B.create B.int32 0 })
+
 let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind left_key right_key
     (left_types : Type.any array) (right_types : Type.any array) (build : Store.t)
     (sink : Sink.t) =
@@ -1385,8 +1393,25 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           let cols = Array.append cols_in [| Column.Any (Column.of_ints numbers) |] in
           let key = int_column cols left_key in
           let val_opt = Column.validity key in
-          let part_ids = B.create B.int32 n in
-          let counts = B.create B.int32 parts in
+          let ms = Domain.DLS.get part_macro_dls in
+          let part_ids =
+            if B.length ms.part_ids >= n then ms.part_ids
+            else if n <= 131_072 then begin
+              let b = B.create B.int32 (max n (max 4096 (2 * B.length ms.part_ids))) in
+              ms.part_ids <- b;
+              b
+            end
+            else B.create B.int32 n
+          in
+          let counts =
+            if B.length ms.counts >= parts then ms.counts
+            else if parts <= 65_536 then begin
+              let b = B.create B.int32 (max parts (max 64 (2 * B.length ms.counts))) in
+              ms.counts <- b;
+              b
+            end
+            else B.create B.int32 parts
+          in
           for p = 0 to parts - 1 do
             A.unsafe_set counts p 0l
           done;

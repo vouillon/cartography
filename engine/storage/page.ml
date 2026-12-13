@@ -23,23 +23,88 @@ let encode_plain w x ~pos ~len =
   let dst = Words.reserve w len in
   if len > 0 then B.unsafe_blit_i64 x pos (Words.buffer w) dst len
 
+(* Per-domain scratch buffers for [best]/[best_i32] and [Column.Lists] encoding.
+   Recursion depth of [best] is at most 2: slot 0 = outer call, slot 1 = runs values,
+   slot 2 = runs lengths. Buffers beyond [scratch_cap] elements fall back to fresh
+   allocations so rare huge pages do not pin memory in DLS. *)
+type plan_slot = {
+  mutable frame_bases : B.int64s;
+  mutable frame_widths : B.uint8s;
+  mutable delta_bases : B.int64s;
+  mutable delta_widths : B.uint8s;
+  stats : B.int64s;
+}
+
+type encode_scratch = {
+  slots : plan_slot array;
+  mutable run_values : B.int64s;
+  mutable run_lengths : B.int64s;
+  mutable list_lengths : B.int64s;
+}
+
+let scratch_cap = 131_072
+
+let make_plan_slot () =
+  {
+    frame_bases = B.create B.int64 0;
+    frame_widths = B.create B.uint8 0;
+    delta_bases = B.create B.int64 0;
+    delta_widths = B.create B.uint8 0;
+    stats = B.create B.int64 5;
+  }
+
+let encode_dls =
+  Domain.DLS.new_key (fun () ->
+      {
+        slots = [| make_plan_slot (); make_plan_slot (); make_plan_slot () |];
+        run_values = B.create B.int64 0;
+        run_lengths = B.create B.int64 0;
+        list_lengths = B.create B.int64 0;
+      })
+
+let acquire_i64 cur set n =
+  if n <= A.dim cur then cur
+  else if n <= scratch_cap then begin
+    let b = B.create B.int64 (max n (max 64 (2 * A.dim cur))) in
+    set b;
+    b
+  end
+  else B.create B.int64 n
+
+let acquire_u8 cur set n =
+  if n <= A.dim cur then cur
+  else if n <= scratch_cap then begin
+    let b = B.create B.uint8 (max n (max 64 (2 * A.dim cur))) in
+    set b;
+    b
+  end
+  else B.create B.uint8 n
+
+let get_plan_bufs sc slot_idx nb_f nb_d =
+  let s = Array.unsafe_get sc.slots slot_idx in
+  let fb = acquire_i64 s.frame_bases (fun b -> s.frame_bases <- b) nb_f in
+  let fw = acquire_u8 s.frame_widths (fun b -> s.frame_widths <- b) nb_f in
+  let db = acquire_i64 s.delta_bases (fun b -> s.delta_bases <- b) nb_d in
+  let dw = acquire_u8 s.delta_widths (fun b -> s.delta_widths <- b) nb_d in
+  (fb, fw, db, dw, s.stats)
+
 (* Runs of equal values: (values, lengths), given pre-counted run count [r]. *)
-let runs_of (x : B.int64s) ~pos ~len ~r =
-  let values = B.create B.int64 r and lengths = B.create B.int64 r in
+let runs_of sc (x : B.int64s) ~pos ~len ~r =
+  let values = acquire_i64 sc.run_values (fun b -> sc.run_values <- b) r in
+  let lengths = acquire_i64 sc.run_lengths (fun b -> sc.run_lengths <- b) r in
   K.runs_of_int64 x ~pos ~len ~values ~lengths ~r;
   (values, lengths)
 
 (* The cheapest encoding of [x.{pos .. pos + len - 1}], as [(cost, emit, min_max_opt)]. *)
-let rec best ~runs_allowed x ~pos ~len =
+let rec best ?(slot = 0) ~runs_allowed x ~pos ~len =
   if len = 0 then (1, (fun w -> encode_plain w x ~pos ~len), None)
   else
+    let sc = Domain.DLS.get encode_dls in
     let nb_f = (len + miniblock - 1) / miniblock in
     let nb_d = if len > 1 then (len - 1 + miniblock - 1) / miniblock else 0 in
-    let frame_bases = B.create B.int64 nb_f in
-    let frame_widths = B.create B.uint8 nb_f in
-    let delta_bases = B.create B.int64 nb_d in
-    let delta_widths = B.create B.uint8 nb_d in
-    let stats = B.create B.int64 5 in
+    let frame_bases, frame_widths, delta_bases, delta_widths, stats =
+      get_plan_bufs sc slot nb_f nb_d
+    in
     K.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
       ~delta_widths ~stats;
     let frame_cost = Int64.to_int (A.unsafe_get stats 0) in
@@ -67,9 +132,9 @@ let rec best ~runs_allowed x ~pos ~len =
     if runs_allowed && len > 1 then begin
       let limit = len / 2 in
       if r <= limit then begin
-        let values, lengths = runs_of x ~pos ~len ~r in
-        let cv, ev, _ = best ~runs_allowed:false values ~pos:0 ~len:r in
-        let cl, el, _ = best ~runs_allowed:false lengths ~pos:0 ~len:r in
+        let values, lengths = runs_of sc x ~pos ~len ~r in
+        let cv, ev, _ = best ~slot:1 ~runs_allowed:false values ~pos:0 ~len:r in
+        let cl, el, _ = best ~slot:2 ~runs_allowed:false lengths ~pos:0 ~len:r in
         let c = 2 + cv + cl in
         if c < !best_cost then begin
           best_cost := c;
@@ -162,21 +227,21 @@ let encode_plain_of_i32 w (x : B.int32s) ~pos ~len =
     A.unsafe_set buf (dst + i) (Int64.of_int32 (A.unsafe_get x (pos + i)))
   done
 
-let runs_of_i32 (x : B.int32s) ~pos ~len ~r =
-  let values = B.create B.int64 r and lengths = B.create B.int64 r in
+let runs_of_i32 sc (x : B.int32s) ~pos ~len ~r =
+  let values = acquire_i64 sc.run_values (fun b -> sc.run_values <- b) r in
+  let lengths = acquire_i64 sc.run_lengths (fun b -> sc.run_lengths <- b) r in
   K.runs_of_int32 x ~pos ~len ~values ~lengths ~r;
   (values, lengths)
 
 let best_i32 (x : B.int32s) ~pos ~len =
   if len = 0 then (1, (fun w -> encode_plain_of_i32 w x ~pos ~len), None)
   else
+    let sc = Domain.DLS.get encode_dls in
     let nb_f = (len + miniblock - 1) / miniblock in
     let nb_d = if len > 1 then (len - 1 + miniblock - 1) / miniblock else 0 in
-    let frame_bases = B.create B.int64 nb_f in
-    let frame_widths = B.create B.uint8 nb_f in
-    let delta_bases = B.create B.int64 nb_d in
-    let delta_widths = B.create B.uint8 nb_d in
-    let stats = B.create B.int64 5 in
+    let frame_bases, frame_widths, delta_bases, delta_widths, stats =
+      get_plan_bufs sc 0 nb_f nb_d
+    in
     K.page_plan_int32 x ~pos ~len ~runs_allowed:true ~frame_bases ~frame_widths ~delta_bases
       ~delta_widths ~stats;
     let frame_cost = Int64.to_int (A.unsafe_get stats 0) in
@@ -204,9 +269,9 @@ let best_i32 (x : B.int32s) ~pos ~len =
     if len > 1 then begin
       let limit = len / 2 in
       if r <= limit then begin
-        let values, lengths = runs_of_i32 x ~pos ~len ~r in
-        let cv, ev, _ = best ~runs_allowed:false values ~pos:0 ~len:r in
-        let cl, el, _ = best ~runs_allowed:false lengths ~pos:0 ~len:r in
+        let values, lengths = runs_of_i32 sc x ~pos ~len ~r in
+        let cv, ev, _ = best ~slot:1 ~runs_allowed:false values ~pos:0 ~len:r in
+        let cl, el, _ = best ~slot:2 ~runs_allowed:false lengths ~pos:0 ~len:r in
         let c = 2 + cv + cl in
         if c < !best_cost then begin
           best_cost := c;
@@ -307,7 +372,8 @@ let rec encode_col : type a. fast:bool -> Words.t -> a Column.t -> int * (int64 
         else ignore (encode_ints32 ~fast:false w codes ~pos:0 ~len:rows);
         None
     | Column.Lists { offsets; values } ->
-        let lengths = B.create B.int64 rows in
+        let sc = Domain.DLS.get encode_dls in
+        let lengths = acquire_i64 sc.list_lengths (fun b -> sc.list_lengths <- b) rows in
         for i = 0 to rows - 1 do
           A.unsafe_set lengths i (Int64.sub (A.unsafe_get offsets (i + 1)) (A.unsafe_get offsets i))
         done;
