@@ -59,16 +59,24 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   (* The first batches of [pending] known to be one run (see [cut]). *)
   let one_run = ref 0 in
   let in_flight = Queue.create () in
+  let in_flight_bytes = ref 0 in
+  (* Single cleanup callback for the operator (avoids leaking one closure per chunk). *)
+  Scratch.on_cleanup scratch (fun () ->
+      while not (Queue.is_empty in_flight) do
+        let p, n = Queue.pop in_flight in
+        in_flight_bytes := !in_flight_bytes - n;
+        (try ignore (Pool.await p : Batch.t list) with _ -> ());
+        Scratch.release scratch n
+      done);
   (* Once dictionaries differ: one instance on the calling domain. *)
   let sequential = ref None in
   let downstream = { sink with finish = ignore } in
   let drain_one () =
-    let p, n, cell = Queue.pop in_flight in
+    let p, n = Queue.pop in_flight in
+    in_flight_bytes := !in_flight_bytes - n;
     let outputs =
       Fun.protect
-        ~finally:(fun () ->
-          cell := None;
-          Scratch.release scratch n)
+        ~finally:(fun () -> Scratch.release scratch n)
         (fun () -> Pool.await p)
     in
     List.iter sink.push outputs
@@ -90,13 +98,14 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
             op.finish ();
             List.rev !out)
       in
-      (* If the query fails, the task is waited for before its memory is released (the
-         cell is emptied once the outputs are taken, so that they are not kept). *)
-      let cell = ref (Some task) in
-      Scratch.on_cleanup scratch (fun () ->
-          Option.iter (fun t -> ignore (Pool.await t : Batch.t list)) !cell);
-      Queue.push (task, n, cell) in_flight;
-      while Queue.length in_flight > Pool.domains () do
+      Queue.push (task, n) in_flight;
+      in_flight_bytes := !in_flight_bytes + n;
+      let max_in_flight = max 2 (2 * Pool.domains ()) in
+      let mem_cap = max (1024 * 1024) (Budget.available () / 4) in
+      while
+        Queue.length in_flight > max_in_flight
+        || (Queue.length in_flight > 1 && !in_flight_bytes > mem_cap)
+      do
         drain_one ()
       done
     end

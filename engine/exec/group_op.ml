@@ -103,7 +103,8 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
           | [] ->
               let sl = !single_len in
               if sl = 0 then begin
-                single_cols := !cols;
+                let c = !cols in
+                if !single_cols != c then single_cols := c;
                 single_lo := lo;
                 single_len := len
               end
@@ -124,11 +125,12 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
         | [] ->
             let len = !single_len in
             grp.length <- len;
-            cur_cols := !single_cols;
+            let sc = !single_cols in
+            if !cur_cols != sc then cur_cols := sc;
             cur_lo := !single_lo;
             cur_len := len;
-            cur_multi := [||];
-            cur_multi_ps := [];
+            if Array.length !cur_multi <> 0 then cur_multi := [||];
+            if not (List.is_empty !cur_multi_ps) then cur_multi_ps := [];
             single_len := 0;
             grp
         | m ->
@@ -145,42 +147,84 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
             grp);
   }
 
+type 'a slice_cache = {
+  mutable any : Column.any;
+  mutable col : 'a Column.t option;
+}
+
 type slot_writer =
-  | W_int of int * int Builder.t * int array * (unit -> unit)
-  | W_bool of int * bool Builder.t * int array * (unit -> unit)
-  | W_float of int * float Builder.t * float array * (unit -> unit)
-  | W_string of int * string Builder.t * string array * (unit -> unit)
-  | W_int_list of int * int list Builder.t * int array array * int array * int array * (unit -> unit)
+  | W_int of int * int Builder.t * int array * int slice_cache
+  | W_bool of int * bool Builder.t * int array * bool slice_cache
+  | W_float of int * float Builder.t * float array * float slice_cache
+  | W_string of int * string Builder.t * string array * string slice_cache
+  | W_int_list of int * int list Builder.t * int array array * int array * int array * int list slice_cache * (unit -> unit)
   | W_other of (unit -> unit)
 
-let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
-  let fallback = Expr.make_slot_writer ~clear_tag:false r k bld in
-  match Builder.ty bld with
-  | Type.Int -> W_int (k, bld, r.int_vals, fallback)
-  | Type.Bool -> W_bool (k, bld, r.int_vals, fallback)
-  | Type.Float -> W_float (k, bld, r.float_vals, fallback)
-  | Type.String -> W_string (k, bld, r.str_vals, fallback)
-  | Type.List Type.Int -> W_int_list (k, bld, r.arr_vals, r.arr_pos, r.arr_len, fallback)
-  | _ -> W_other fallback
+let dummy_any = Column.Any (Column.of_bools (B.create B.uint8 0))
+let make_cache () = { any = dummy_any; col = None }
 
-let emit_slot (tags : int array) = function
-  | W_int (k, bld, vals, fallback) ->
-      if Array.unsafe_get tags k = 1 then Builder.add_int bld (Array.unsafe_get vals k)
-      else fallback ()
-  | W_bool (k, bld, vals, fallback) ->
-      if Array.unsafe_get tags k = 3 then Builder.add_bool bld (Array.unsafe_get vals k <> 0)
-      else fallback ()
-  | W_int_list (k, bld, arrs, poss, lens, fallback) ->
-      if Array.unsafe_get tags k = 5 then
+let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
+    (cache : a slice_cache) (slice_cols : Column.any array) (slice_rows : int array) (k : int) =
+  let any = Array.unsafe_get slice_cols k in
+  let col =
+    match cache.col with
+    | Some c when any == cache.any -> c
+    | _ -> (
+        let (Column.Any c) = any in
+        match Type.equal (Column.ty c) ty with
+        | Some Equal ->
+            cache.any <- any;
+            cache.col <- Some c;
+            c
+        | None -> assert false)
+  in
+  Builder.add_from bld col (Array.unsafe_get slice_rows k)
+
+let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
+  match Builder.ty bld with
+  | Type.Int -> W_int (k, bld, r.int_vals, make_cache ())
+  | Type.Bool -> W_bool (k, bld, r.int_vals, make_cache ())
+  | Type.Float -> W_float (k, bld, r.float_vals, make_cache ())
+  | Type.String -> W_string (k, bld, r.str_vals, make_cache ())
+  | Type.List Type.Int ->
+      W_int_list
+        (k, bld, r.arr_vals, r.arr_pos, r.arr_len, make_cache (),
+         Expr.make_slot_writer ~clear_tag:false r k bld)
+  | _ -> W_other (Expr.make_slot_writer ~clear_tag:false r k bld)
+
+let emit_slot (tags : int array) (slice_cols : Column.any array) (slice_rows : int array) = function
+  | W_int (k, bld, vals, cache) ->
+      let t = Array.unsafe_get tags k in
+      if t = 1 then Builder.add_int bld (Array.unsafe_get vals k)
+      else if t = 0 then Builder.add_null bld
+      else if t = 6 then add_from_cached Type.Int bld cache slice_cols slice_rows k
+      else assert false
+  | W_bool (k, bld, vals, cache) ->
+      let t = Array.unsafe_get tags k in
+      if t = 3 then Builder.add_bool bld (Array.unsafe_get vals k <> 0)
+      else if t = 0 then Builder.add_null bld
+      else if t = 6 then add_from_cached Type.Bool bld cache slice_cols slice_rows k
+      else assert false
+  | W_int_list (k, bld, arrs, poss, lens, cache, fallback) ->
+      let t = Array.unsafe_get tags k in
+      if t = 5 then
         Builder.add_int_subarray bld (Array.unsafe_get arrs k) ~pos:(Array.unsafe_get poss k)
           ~len:(Array.unsafe_get lens k)
+      else if t = 6 then add_from_cached (Type.List Type.Int) bld cache slice_cols slice_rows k
+      else if t = 0 then Builder.add_null bld
       else fallback ()
-  | W_float (k, bld, vals, fallback) ->
-      if Array.unsafe_get tags k = 2 then Builder.add_float bld (Array.unsafe_get vals k)
-      else fallback ()
-  | W_string (k, bld, vals, fallback) ->
-      if Array.unsafe_get tags k = 4 then Builder.add_string bld (Array.unsafe_get vals k)
-      else fallback ()
+  | W_float (k, bld, vals, cache) ->
+      let t = Array.unsafe_get tags k in
+      if t = 2 then Builder.add_float bld (Array.unsafe_get vals k)
+      else if t = 0 then Builder.add_null bld
+      else if t = 6 then add_from_cached Type.Float bld cache slice_cols slice_rows k
+      else assert false
+  | W_string (k, bld, vals, cache) ->
+      let t = Array.unsafe_get tags k in
+      if t = 4 then Builder.add_string bld (Array.unsafe_get vals k)
+      else if t = 0 then Builder.add_null bld
+      else if t = 6 then add_from_cached Type.String bld cache slice_cols slice_rows k
+      else assert false
   | W_other fallback -> fallback ()
 
 (* A multi-output aggregate, shared by its fields within one group_by. *)
@@ -192,17 +236,21 @@ type record_state = {
 
 (* ---- Built-in aggregates ---- *)
 
-(* Growable int64 buffer. *)
-type offsets = { mutable buf : B.int64s; mutable len : int }
+(* Growable int64 buffer with cached capacity to avoid Bigarray dim loads per group. *)
+type offsets = { mutable buf : B.int64s; mutable cap : int; mutable len : int }
 
-let push_offset o v =
-  if o.len = A.dim o.buf then begin
-    let buf = B.create B.int64 (2 * o.len) in
-    A.blit o.buf (A.sub buf 0 o.len);
-    o.buf <- buf
-  end;
-  A.unsafe_set o.buf o.len (Int64.of_int v);
-  o.len <- o.len + 1
+let[@inline never] grow_offsets o =
+  let cap' = max 16 (2 * o.cap) in
+  let buf = B.create B.int64 cap' in
+  if o.len > 0 then B.unsafe_blit_i64 o.buf 0 buf 0 o.len;
+  o.buf <- buf;
+  o.cap <- cap'
+
+let[@inline always] push_offset o v =
+  let len = o.len in
+  if len = o.cap then grow_offsets o;
+  A.unsafe_set o.buf len (Int64.of_int v);
+  o.len <- len + 1
 
 let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
   let ty = Rexpr.agg_ty agg in
@@ -500,52 +548,68 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
       | _ ->
           let cur = ref None in
           let chosen_col = ref None and chosen_idx = ref (-1) in
-          make
-            (fun b ->
-              let c = Eval.eval e b in
-              if Option.is_none !dict then dict := Column.dict c;
-              cur := Some c)
-            (fun lo hi ->
-              if hi > lo && !chosen_idx < 0 then begin
-                chosen_col := !cur;
-                chosen_idx := lo
-              end)
-            (fun () ->
-              let i = !chosen_idx in
-              if i >= 0 then begin
-                (match !chosen_col with
-                | Some c -> Builder.add_from (builder ()) c i
-                | None -> Builder.add_null (builder ()));
-                chosen_idx := -1;
-                chosen_col := None
-              end
-              else Builder.add_null (builder ())))
+          {
+            prepare =
+              (fun b ->
+                let c = Eval.eval e b in
+                if Option.is_none !dict then dict := Column.dict c;
+                cur := Some c);
+            add =
+              (fun lo hi ->
+                if hi > lo && !chosen_idx < 0 then begin
+                  let c = !cur in
+                  if !chosen_col != c then chosen_col := c;
+                  chosen_idx := lo
+                end);
+            emit =
+              (fun () ->
+                let i = !chosen_idx in
+                if i >= 0 then begin
+                  (match !chosen_col with
+                  | Some c -> Builder.add_from (builder ()) c i
+                  | None -> Builder.add_null (builder ()));
+                  chosen_idx := -1
+                end
+                else Builder.add_null (builder ()));
+            take =
+              (fun () ->
+                if !chosen_idx < 0 then chosen_col := None;
+                take ());
+          })
   | Rexpr.Last e -> (
       match ty with
       | Type.Int -> int_first_last e ~is_last:true builder
       | _ ->
           let cur = ref None in
           let chosen_col = ref None and chosen_idx = ref (-1) in
-          make
-            (fun b ->
-              let c = Eval.eval e b in
-              if Option.is_none !dict then dict := Column.dict c;
-              cur := Some c)
-            (fun lo hi ->
-              if hi > lo then begin
-                chosen_col := !cur;
-                chosen_idx := hi - 1
-              end)
-            (fun () ->
-              let i = !chosen_idx in
-              if i >= 0 then begin
-                (match !chosen_col with
-                | Some c -> Builder.add_from (builder ()) c i
-                | None -> Builder.add_null (builder ()));
-                chosen_idx := -1;
-                chosen_col := None
-              end
-              else Builder.add_null (builder ())))
+          {
+            prepare =
+              (fun b ->
+                let c = Eval.eval e b in
+                if Option.is_none !dict then dict := Column.dict c;
+                cur := Some c);
+            add =
+              (fun lo hi ->
+                if hi > lo then begin
+                  let c = !cur in
+                  if !chosen_col != c then chosen_col := c;
+                  chosen_idx := hi - 1
+                end);
+            emit =
+              (fun () ->
+                let i = !chosen_idx in
+                if i >= 0 then begin
+                  (match !chosen_col with
+                  | Some c -> Builder.add_from (builder ()) c i
+                  | None -> Builder.add_null (builder ()));
+                  chosen_idx := -1
+                end
+                else Builder.add_null (builder ()));
+            take =
+              (fun () ->
+                if !chosen_idx < 0 then chosen_col := None;
+                take ());
+          })
   | Rexpr.List e ->
       (* Elements are coalesced across consecutive non-null group runs within a batch and
          copied in one [Builder.append] call at batch/flush boundaries instead of once per
@@ -568,7 +632,8 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
         match !offsets with
         | Some o -> o
         | None ->
-            let o = { buf = B.create B.int64 !est_offs; len = 0 } in
+            let cap = max 16 !est_offs in
+            let o = { buf = B.create B.int64 cap; cap; len = 0 } in
             push_offset o 0;
             offsets := Some o;
             o
@@ -670,7 +735,7 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
         shared.out <- Some (Expr.record_out record.udf)
       end;
       let r_out = Option.get shared.out in
-      let tags = r_out.tags in
+      let tags = r_out.tags and slice_cols = r_out.slice_cols and slice_rows = r_out.slice_rows in
       let writer = ref None in
       let get_writer () =
         match !writer with
@@ -689,7 +754,7 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
               Expr.reset_record_out r_out;
               record.udf.r_f (shared.rows.g_group ()) r_out
             end;
-            emit_slot tags (get_writer ()));
+            emit_slot tags slice_cols slice_rows (get_writer ()));
         take =
           (fun () ->
             writer := None;
@@ -848,7 +913,7 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
         if not (r = 0 && continues) then begin
           if !has_current then close_group ();
           has_current := true;
-          cur_batch := b;
+          if !cur_batch != b then cur_batch := b;
           cur_row := lo
         end;
         for j = 0 to naggs - 1 do
