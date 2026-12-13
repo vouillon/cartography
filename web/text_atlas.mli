@@ -50,6 +50,11 @@ val size : t -> cls:int -> string -> float * float
     by the canvas (cached), not rasterised. Equal to the entry's [w], [h] divided by the
     pixel ratio. *)
 
+val min_size : t -> cls:int -> string -> float * float
+(** A guaranteed lower bound on {!size} (CSS pixels) without calling the canvas: exact
+    when the text is already cached in [t], otherwise exact height plus a conservative
+    lower bound on width. *)
+
 val fits : t -> cls:int -> string -> bool
 (** The label's image is at most as wide as the atlas and a quarter as high (a longer
     text is never drawn). *)

@@ -271,7 +271,8 @@ let set_enabled t b =
 let path_length xs ys =
   let l = ref 0. in
   for i = 1 to Array.length xs - 1 do
-    l := !l +. Float.hypot (xs.(i) -. xs.(i - 1)) (ys.(i) -. ys.(i - 1))
+    let dx = xs.(i) -. xs.(i - 1) and dy = ys.(i) -. ys.(i - 1) in
+    l := !l +. Float.sqrt ((dx *. dx) +. (dy *. dy))
   done;
   !l
 
@@ -507,8 +508,11 @@ let measure t _ (c : P.candidate) =
   end
   else c
 
+let min_size t _ (c : P.candidate) =
+  if c.text <> "" then Text_atlas.min_size t.atlas ~cls:c.cls c.text else (0., 0.)
+
 let make_chain ?under t ~base cands =
-  P.chain ?under ~measure:(measure t) ~base (Array.map (fun (c : cand) -> c.c) cands)
+  P.chain ?under ~measure:(measure t) ~min_size:(min_size t) ~base (Array.map (fun (c : cand) -> c.c) cands)
     (Array.map (fun (c : cand) -> (c.min_zoom, c.max_zoom)) cands)
 
 (* The chain of the tier's own labels is kept when only the label sets change (those of

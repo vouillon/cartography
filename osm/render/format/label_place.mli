@@ -99,16 +99,28 @@ val step : float
 type chain
 
 val chain :
-  ?under:chain -> ?measure:(int -> candidate -> candidate) -> base:float -> candidate array -> (float * float) array -> chain
+  ?under:chain ->
+  ?measure:(int -> candidate -> candidate) ->
+  ?min_size:(int -> candidate -> float * float) ->
+  base:float ->
+  candidate array ->
+  (float * float) array ->
+  chain
 (** [chain ~base cands zooms]: [zooms.(i)] is the [\[min_zoom, max_zoom)] of
     [cands.(i)]. No work yet.
 
     [measure i c] (lazy measuring): the candidate [c] (number [i]) with its text measured
     ([width], [height]), called once, the first time it is tried (the candidates are
     copied first): the placement is the same as with every candidate measured
-    beforehand, as the order of the candidates does not depend on their size. A
-    candidate with an icon whose icon alone does not fit is not measured then (its box
-    holds the icon's, so it would not fit either).
+    beforehand, as the order of the candidates does not depend on their size. Candidates
+    that cannot fit even with a minimal box (e.g. a point of interest whose icon alone
+    does not fit, a point label whose anchor is already covered or too close to a same
+    text, or a line shorter than its padding) are left unmeasured until a step where they
+    might fit.
+
+    [min_size i c]: optional lower bound [(min_w, min_h)] on the measured [(width, height)]
+    of [c], used to reject candidates that cannot fit before calling [measure]. Must never
+    exceed the size returned by [measure].
 
     [under] (a second pass, the points of interest, December 12, 2026): another chain of
     the same base, placed first. Step [k] of this chain begins with the boxes of step

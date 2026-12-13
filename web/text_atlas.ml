@@ -187,6 +187,24 @@ let size t ~cls text =
   let w, h = pixel_size t ~cls (text_width t ~cls text) in
   (float w /. t.dpr, float h /. t.dpr)
 
+let min_size t ~cls text =
+  match Hashtbl.find_opt t.widths (cls, text) with
+  | Some tw ->
+      let w, h = pixel_size t ~cls tw in
+      (float w /. t.dpr, float h /. t.dpr)
+  | None ->
+      let s = t.styles.(cls) in
+      let n = ref 0 in
+      for i = 0 to String.length text - 1 do
+        let c = Char.code (String.unsafe_get text i) in
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) then incr n
+      done;
+      (* Conservative lower bound: every ASCII alphanumeric glyph in sans-serif is well
+         above 0.18 em even in narrow fonts (Arial 'i'/'l' is 0.222 em). *)
+      let min_tw = float !n *. s.size_px *. t.dpr *. 0.18 in
+      let w, h = pixel_size t ~cls min_tw in
+      (float w /. t.dpr, float h /. t.dpr)
+
 let begin_pass t = t.pass <- t.pass + 1
 
 let fitting h s = s.sh >= h && s.sh * 4 <= h * 5

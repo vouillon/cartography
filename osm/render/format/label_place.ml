@@ -45,12 +45,15 @@ let compare_candidates a b =
 
 (* ---- Paths ---- *)
 
+let rad_to_deg = 180. /. Float.pi
+
 (* Cumulative arc lengths of a path. *)
 let cumulative xs ys =
   let n = Array.length xs in
   let c = Array.make n 0. in
   for i = 1 to n - 1 do
-    c.(i) <- c.(i - 1) +. Float.hypot (xs.(i) -. xs.(i - 1)) (ys.(i) -. ys.(i - 1))
+    let dx = xs.(i) -. xs.(i - 1) and dy = ys.(i) -. ys.(i - 1) in
+    c.(i) <- c.(i - 1) +. Float.sqrt ((dx *. dx) +. (dy *. dy))
   done;
   c
 
@@ -66,40 +69,53 @@ let segment cum d =
   done;
   !lo
 
-let point_at xs ys cum d =
-  let i = segment cum d in
-  let l = cum.(i) -. cum.(i - 1) in
-  let t = if l >. 0. then (d -. cum.(i - 1)) /. l else 0. in
-  (xs.(i - 1) +. (t *. (xs.(i) -. xs.(i - 1))), ys.(i - 1) +. (t *. (ys.(i) -. ys.(i - 1))))
-
-let turns_with cum xs ys =
+let turns_arrays cum xs ys =
   let n = Array.length xs in
-  let out = ref [] in
-  for i = 1 to n - 2 do
-    let ax = xs.(i) -. xs.(i - 1) and ay = ys.(i) -. ys.(i - 1) in
-    let bx = xs.(i + 1) -. xs.(i) and by = ys.(i + 1) -. ys.(i) in
-    if Float.hypot ax ay >. 0. && Float.hypot bx by >. 0. then
-      let a = Float.atan2 ((ax *. by) -. (ay *. bx)) ((ax *. bx) +. (ay *. by)) in
-      out := (cum.(i), Float.abs a *. 180. /. Float.pi) :: !out
-  done;
-  List.rev !out
+  if n <= 2 then ([||], [||])
+  else begin
+    let cap = n - 2 in
+    let td = Array.make cap 0. and ta = Array.make cap 0. in
+    let k = ref 0 in
+    for i = 1 to n - 2 do
+      let ax = xs.(i) -. xs.(i - 1) and ay = ys.(i) -. ys.(i - 1) in
+      let bx = xs.(i + 1) -. xs.(i) and by = ys.(i + 1) -. ys.(i) in
+      if (ax <>. 0. || ay <>. 0.) && (bx <>. 0. || by <>. 0.) then begin
+        let a = Float.atan2 ((ax *. by) -. (ay *. bx)) ((ax *. bx) +. (ay *. by)) in
+        td.(!k) <- cum.(i);
+        ta.(!k) <- Float.abs a *. rad_to_deg;
+        incr k
+      end
+    done;
+    if !k = cap then (td, ta) else (Array.sub td 0 !k, Array.sub ta 0 !k)
+  end
 
-let path_turns xs ys = turns_with (cumulative xs ys) xs ys
+let path_turns xs ys =
+  let cum = cumulative xs ys in
+  let td, ta = turns_arrays cum xs ys in
+  let n = Array.length td in
+  let rec build i acc = if i < 0 then acc else build (i - 1) ((td.(i), ta.(i)) :: acc) in
+  build (n - 1) []
 
 (* The geometry of a line candidate in frame metres, computed once and scaled to each
    zoom's pixels (turn angles do not depend on the scale): a placement at another zoom
    costs no path walk. The client measured these walks as the bulk of a placement. *)
-type geom = { cum : float array; turns : (float * float) list }
+type geom = {
+  cum : float array;
+  turn_d : float array;
+  turn_a : float array;
+}
 
 let geom c =
   let cum = cumulative c.xs c.ys in
-  { cum; turns = turns_with cum c.xs c.ys }
+  let turn_d, turn_a = turns_arrays cum c.xs c.ys in
+  { cum; turn_d; turn_a }
 
 (* ---- The collision grid ---- *)
 
-let cell = 64.
+let inv_cell = 1. /. 64.
 
 module Int_tbl = Hashtbl.Make (Int)
+module String_tbl = Hashtbl.Make (String)
 
 module Same_tbl = Hashtbl.Make (struct
   type t = int * string
@@ -108,34 +124,304 @@ module Same_tbl = Hashtbl.Make (struct
   let hash (c, s) = (c * 31) lxor String.hash s
 end)
 
+(* All-float scratch record (unboxed [Double_array_tag]) so [hits_bbox] and [add_bbox]
+   never box float arguments at call sites. *)
+type bbox = {
+  mutable qx0 : float;
+  mutable qy0 : float;
+  mutable qx1 : float;
+  mutable qy1 : float;
+}
+
+(* Cache-compact flat collision grid:
+   - [boxes]: interleaved [x0, y0, x1, y1] (stride 4, 1 cache line per box)
+   - [entries]: interleaved [box_offset, next_entry_offset] (stride 2, -1 = end)
+   - [cells]: open-addressed hash table, interleaved [stamp, i, j, head] (stride 4)
+   Stamped reset clears the grid in O(1) with zero allocations, allowing a chain to
+   alternate two grids across steps without major-heap churn while still sharing the
+   previous step's grid read-only with a dependent [~under] chain. *)
 module Grid = struct
-  (* Cells keyed by one integer (two would allocate a tuple per probe); keys of distinct
-     cells may collide, which only costs a few more box tests. *)
-  type t = (float * float * float * float) list Int_tbl.t
+  type t = {
+    mutable boxes : float array;
+    mutable n_boxes : int;
+    mutable entries : int array;
+    mutable n_entries : int;
+    mutable cells : int array;
+    mutable n_cells : int;
+    mutable mask : int;
+    mutable stamp : int;
+    mutable readers : int;  (** Active read-only users from a child [~under] run. *)
+  }
 
-  let create () : t = Int_tbl.create 1024
-  let key i j = (i lsl 24) lxor (j land 0xffffff)
+  let next_pow2 n =
+    let rec go p = if p >= n then p else go (p lsl 1) in
+    go 64
 
-  let hits (g : t) (x0, y0, x1, y1) =
-    let i0 = int_of_float (Float.floor (x0 /. cell)) and i1 = int_of_float (Float.floor (x1 /. cell)) in
-    let j0 = int_of_float (Float.floor (y0 /. cell)) and j1 = int_of_float (Float.floor (y1 /. cell)) in
-    let rec cells i j =
-      if i > i1 then false
-      else if j > j1 then cells (i + 1) j0
-      else
-        match Int_tbl.find_opt g (key i j) with
-        | Some l when List.exists (fun (a0, b0, a1, b1) -> a0 <. x1 && x0 <. a1 && b0 <. y1 && y0 <. b1) l -> true
-        | _ -> cells i (j + 1)
-    in
-    cells i0 j0
+  let create ?(box_hint = 64) ?(entry_hint = 128) ?(cell_hint = 64) () : t =
+    let box_cap = max 64 box_hint in
+    let ent_cap = max 128 entry_hint in
+    let cap = next_pow2 (max 64 (cell_hint * 2)) in
+    {
+      boxes = Array.make (box_cap * 4) 0.;
+      n_boxes = 0;
+      entries = Array.make (ent_cap * 2) (-1);
+      n_entries = 0;
+      cells = Array.make (cap * 4) 0;
+      n_cells = 0;
+      mask = cap - 1;
+      stamp = 1;
+      readers = 0;
+    }
 
-  let add (g : t) ((x0, y0, x1, y1) as b) =
-    for i = int_of_float (Float.floor (x0 /. cell)) to int_of_float (Float.floor (x1 /. cell)) do
-      for j = int_of_float (Float.floor (y0 /. cell)) to int_of_float (Float.floor (y1 /. cell)) do
-        let k = key i j in
-        Int_tbl.replace g k (b :: Option.value (Int_tbl.find_opt g k) ~default:[])
+  let reset g =
+    g.n_boxes <- 0;
+    g.n_entries <- 0;
+    g.n_cells <- 0;
+    let s = g.stamp + 1 in
+    if s <= 0 then begin
+      (* Stamp wraparound (every ~1e9 resets on 31-bit): clear stamps explicitly. *)
+      Array.fill g.cells 0 (Array.length g.cells) 0;
+      g.stamp <- 1
+    end
+    else g.stamp <- s
+
+  (* Odd constants < 2^30 so multiplication stays safe on 31-bit wasm_of_ocaml ints. *)
+  let[@inline always] hash_cell i j mask = ((i * 0x27d4eb2d) lxor (j * 0x165667b1)) land mask
+
+  (* Fast inline floor-to-int avoiding libm [floor] C calls and float boxing. *)
+  let[@inline always] floor_int v =
+    let i = int_of_float v in
+    if float i >. v then i - 1 else i
+
+  let grow_boxes g =
+    let old = g.boxes in
+    let na = Array.make (Array.length old * 2) 0. in
+    Array.blit old 0 na 0 (g.n_boxes * 4);
+    g.boxes <- na
+
+  let grow_entries g =
+    let old = g.entries in
+    let na = Array.make (Array.length old * 2) (-1) in
+    Array.blit old 0 na 0 (g.n_entries * 2);
+    g.entries <- na
+
+  let grow_table g =
+    let old = g.cells in
+    let old_cap = Array.length old lsr 2 in
+    let new_cap = old_cap * 2 in
+    let new_mask = new_cap - 1 in
+    let nc = Array.make (new_cap * 4) 0 in
+    let st = g.stamp in
+    for s = 0 to old_cap - 1 do
+      let s4 = s lsl 2 in
+      if Array.unsafe_get old s4 = st then begin
+        let i = Array.unsafe_get old (s4 + 1) in
+        let j = Array.unsafe_get old (s4 + 2) in
+        let h = Array.unsafe_get old (s4 + 3) in
+        let slot = ref (hash_cell i j new_mask) in
+        while Array.unsafe_get nc (!slot lsl 2) = st do
+          slot := (!slot + 1) land new_mask
+        done;
+        let d4 = !slot lsl 2 in
+        Array.unsafe_set nc d4 st;
+        Array.unsafe_set nc (d4 + 1) i;
+        Array.unsafe_set nc (d4 + 2) j;
+        Array.unsafe_set nc (d4 + 3) h
+      end
+    done;
+    g.cells <- nc;
+    g.mask <- new_mask
+
+  let hits_bbox (g : t) (q : bbox) =
+    if g.n_boxes = 0 then false
+    else
+      let x0 = q.qx0 and y0 = q.qy0 and x1 = q.qx1 and y1 = q.qy1 in
+      let i0 = floor_int (x0 *. inv_cell) and i1 = floor_int (x1 *. inv_cell) in
+      let j0 = floor_int (y0 *. inv_cell) and j1 = floor_int (y1 *. inv_cell) in
+      let cells = g.cells and mask = g.mask and st = g.stamp in
+      let entries = g.entries and boxes = g.boxes in
+      let hit = ref false in
+      let i = ref i0 in
+      while !i <= i1 && not !hit do
+        let ii = !i in
+        let j = ref j0 in
+        while !j <= j1 && not !hit do
+          let jj = !j in
+          let slot = ref (hash_cell ii jj mask) in
+          let probing = ref true in
+          while !probing do
+            let sl = !slot in
+            let s4 = sl lsl 2 in
+            if Array.unsafe_get cells s4 <> st then probing := false
+            else if Array.unsafe_get cells (s4 + 1) = ii && Array.unsafe_get cells (s4 + 2) = jj then begin
+              probing := false;
+              let cur = ref (Array.unsafe_get cells (s4 + 3)) in
+              while !cur >= 0 do
+                let e2 = !cur in
+                let bo = Array.unsafe_get entries e2 in
+                if
+                  Array.unsafe_get boxes bo <. x1
+                  && x0 <. Array.unsafe_get boxes (bo + 2)
+                  && Array.unsafe_get boxes (bo + 1) <. y1
+                  && y0 <. Array.unsafe_get boxes (bo + 3)
+                then begin
+                  hit := true;
+                  cur := -1
+                end
+                else cur := Array.unsafe_get entries (e2 + 1)
+              done
+            end
+            else slot := (sl + 1) land mask
+          done;
+          incr j
+        done;
+        incr i
+      done;
+      !hit
+
+  let add_bbox (g : t) (q : bbox) =
+    let x0 = q.qx0 and y0 = q.qy0 and x1 = q.qx1 and y1 = q.qy1 in
+    let b = g.n_boxes in
+    let bo = b lsl 2 in
+    if bo >= Array.length g.boxes then grow_boxes g;
+    let boxes = g.boxes in
+    Array.unsafe_set boxes bo x0;
+    Array.unsafe_set boxes (bo + 1) y0;
+    Array.unsafe_set boxes (bo + 2) x1;
+    Array.unsafe_set boxes (bo + 3) y1;
+    g.n_boxes <- b + 1;
+    let i0 = floor_int (x0 *. inv_cell) and i1 = floor_int (x1 *. inv_cell) in
+    let j0 = floor_int (y0 *. inv_cell) and j1 = floor_int (y1 *. inv_cell) in
+    let st = g.stamp in
+    for i = i0 to i1 do
+      for j = j0 to j1 do
+        if g.n_cells * 2 >= Array.length g.cells lsr 2 then grow_table g;
+        let e = g.n_entries in
+        let e2 = e lsl 1 in
+        if e2 >= Array.length g.entries then grow_entries g;
+        let cells = g.cells and entries = g.entries and mask = g.mask in
+        let slot = ref (hash_cell i j mask) in
+        let done_ins = ref false in
+        while not !done_ins do
+          let sl = !slot in
+          let s4 = sl lsl 2 in
+          if Array.unsafe_get cells s4 <> st then begin
+            Array.unsafe_set cells s4 st;
+            Array.unsafe_set cells (s4 + 1) i;
+            Array.unsafe_set cells (s4 + 2) j;
+            Array.unsafe_set cells (s4 + 3) e2;
+            g.n_cells <- g.n_cells + 1;
+            Array.unsafe_set entries e2 bo;
+            Array.unsafe_set entries (e2 + 1) (-1);
+            g.n_entries <- e + 1;
+            done_ins := true
+          end
+          else if Array.unsafe_get cells (s4 + 1) = i && Array.unsafe_get cells (s4 + 2) = j then begin
+            let h = Array.unsafe_get cells (s4 + 3) in
+            Array.unsafe_set entries e2 bo;
+            Array.unsafe_set entries (e2 + 1) h;
+            Array.unsafe_set cells (s4 + 3) e2;
+            g.n_entries <- e + 1;
+            done_ins := true
+          end
+          else slot := (sl + 1) land mask
+        done
       done
     done
+end
+
+(* ---- Same-text spacing table ---- *)
+
+module Same = struct
+  type coords = {
+    mutable xs : float array;
+    mutable ys : float array;
+    mutable len : int;
+  }
+
+  let cls_slots = 128
+
+  type t = {
+    by_cls : coords String_tbl.t option array;
+    mutable extra : coords Same_tbl.t option;
+  }
+
+  let create () = { by_cls = Array.make cls_slots None; extra = None }
+
+  let[@inline] find_bucket t cls text =
+    if cls >= 0 && cls < cls_slots then
+      match t.by_cls.(cls) with Some tbl -> String_tbl.find_opt tbl text | None -> None
+    else match t.extra with Some tbl -> Same_tbl.find_opt tbl (cls, text) | None -> None
+
+  let coords_too_close (b : coords) x y repeat =
+    let xs = b.xs and ys = b.ys in
+    let k = ref (b.len - 1) in
+    let hit = ref false in
+    while !k >= 0 && not !hit do
+      let idx = !k in
+      let dx = xs.(idx) -. x in
+      if Float.abs dx <. repeat then begin
+        let dy = ys.(idx) -. y in
+        if Float.abs dy <. repeat && Float.sqrt ((dx *. dx) +. (dy *. dy)) <. repeat then hit := true
+      end;
+      decr k
+    done;
+    !hit
+
+  let[@inline] too_close t cls text x y repeat =
+    if repeat <=. 0. then false
+    else match find_bucket t cls text with None -> false | Some b -> coords_too_close b x y repeat
+
+  let push_coord (b : coords) x y =
+    let n = b.len in
+    if n >= Array.length b.xs then begin
+      let nxs = Array.make (n * 2) 0. and nys = Array.make (n * 2) 0. in
+      Array.blit b.xs 0 nxs 0 n;
+      Array.blit b.ys 0 nys 0 n;
+      b.xs <- nxs;
+      b.ys <- nys
+    end;
+    b.xs.(n) <- x;
+    b.ys.(n) <- y;
+    b.len <- n + 1
+
+  let add t cls text x y =
+    let make () = { xs = [| x; 0.; 0.; 0. |]; ys = [| y; 0.; 0.; 0. |]; len = 1 } in
+    if cls >= 0 && cls < cls_slots then
+      let tbl =
+        match t.by_cls.(cls) with
+        | Some tbl -> tbl
+        | None ->
+            let tbl = String_tbl.create 32 in
+            t.by_cls.(cls) <- Some tbl;
+            tbl
+      in
+      match String_tbl.find_opt tbl text with
+      | Some b ->
+          push_coord b x y;
+          b
+      | None ->
+          let b = make () in
+          String_tbl.add tbl text b;
+          b
+    else
+      let tbl =
+        match t.extra with
+        | Some tbl -> tbl
+        | None ->
+            let tbl = Same_tbl.create 32 in
+            t.extra <- Some tbl;
+            tbl
+      in
+      let k = (cls, text) in
+      match Same_tbl.find_opt tbl k with
+      | Some b ->
+          push_coord b x y;
+          b
+      | None ->
+          let b = make () in
+          Same_tbl.add tbl k b;
+          b
 end
 
 (* ---- Placement ---- *)
@@ -146,41 +432,81 @@ type run = {
   ppu : float;
   cands : candidate array;
   measure : (int -> candidate -> candidate) option;
+  min_size : (int -> candidate -> float * float) option;
   measured : bool array;  (** Shared with the chain. *)
   geoms : geom option array;  (** Shared with the chain: filled on first use. *)
   order : int array;
+  n_kept_points : int;
+      (** Prefix of [order] guaranteed to fit (kept point labels when [under = None]). *)
   mutable next : int;
+  under_grid : Grid.t option;  (** Read-only grid from [under]'s same step, when available. *)
   grid : Grid.t;
-  same : (float * float) list Same_tbl.t;
+  same : Same.t;
   mutable out : placed list;
-  prior : float list Int_tbl.t;
+  prior : float list ref Int_tbl.t option;
       (** Line labels: the positions (arc length, metres) they had at the step below,
           tried before the others. *)
+  q : bbox;
+  mutable tmp_bx : float array;
+  mutable tmp_by : float array;
 }
 
-let start ?(prior = Int_tbl.create 1) ?measure ?(measured = [||]) ~ppu cands geoms order =
-  { ppu; cands; measure; measured; geoms; order; next = 0; grid = Grid.create (); same = Same_tbl.create 256; out = []; prior }
+let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid ?(n_kept_points = 0) ~ppu cands geoms order =
+  (match under_grid with Some ug -> ug.Grid.readers <- ug.Grid.readers + 1 | None -> ());
+  let grid = match grid with Some g -> g | None -> Grid.create () in
+  {
+    ppu;
+    cands;
+    measure;
+    min_size;
+    measured;
+    geoms;
+    order;
+    n_kept_points;
+    next = 0;
+    under_grid;
+    grid;
+    same = Same.create ();
+    out = [];
+    prior;
+    q = { qx0 = 0.; qy0 = 0.; qx1 = 0.; qy1 = 0. };
+    tmp_bx = Array.make 32 0.;
+    tmp_by = Array.make 32 0.;
+  }
 
-(* A candidate is measured (its text's size) the first time it is tried. *)
-let measure_once r i =
+let[@inline always] set_q (q : bbox) x0 y0 x1 y1 =
+  q.qx0 <- x0;
+  q.qy0 <- y0;
+  q.qx1 <- x1;
+  q.qy1 <- y1
+
+let[@inline always] hits_any_q r =
+  let q = r.q in
+  (match r.under_grid with Some ug -> Grid.hits_bbox ug q | None -> false) || Grid.hits_bbox r.grid q
+
+(* A candidate is measured (its text's size) the first time it is tried; returns [true]
+   when [measure] was actually invoked. *)
+let[@inline] measure_once r i =
   match r.measure with
   | Some f when not r.measured.(i) ->
       r.cands.(i) <- f i r.cands.(i);
-      r.measured.(i) <- true
-  | _ -> ()
+      r.measured.(i) <- true;
+      true
+  | _ -> false
 
-let too_close r c x y =
-  c.repeat >. 0.
-  &&
-  match Same_tbl.find_opt r.same (c.cls, c.text) with
-  | None -> false
-  | Some l -> List.exists (fun (a, b) -> Float.hypot (a -. x) (b -. y) <. c.repeat) l
+let[@inline] get_geom r i c =
+  match r.geoms.(i) with
+  | Some g -> (g, false)
+  | None ->
+      let g = geom c in
+      r.geoms.(i) <- Some g;
+      (g, true)
 
-let take r i c ~x ~y ~s ~reversed boxes =
-  List.iter (Grid.add r.grid) boxes;
-  let k = (c.cls, c.text) in
-  Same_tbl.replace r.same k ((x *. r.ppu, -.y *. r.ppu) :: Option.value (Same_tbl.find_opt r.same k) ~default:[]);
-  r.out <- { cand = i; x; y; s; reversed; boxes } :: r.out
+let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
+  let q = r.q in
+  Grid.add_bbox r.grid q;
+  if c.repeat >. 0. then ignore (Same.add r.same c.cls c.text wx wy : Same.coords);
+  r.out <- { cand = i; x; y; s = 0.; reversed = false; boxes = [ (q.qx0, q.qy0, q.qx1, q.qy1) ] } :: r.out
 
 (* The gap between an icon and its text, CSS pixels. *)
 let icon_gap = 1.
@@ -193,6 +519,185 @@ let icon_box c x y =
   let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
   (x -. (c.icon /. 2.) -. c.padding, y -. hh, x +. right +. c.padding, y +. hh)
 
+(* Check that turns strictly inside [(a, b)] (world pixels) satisfy the window limit
+   (sum over any [height]-pixel window <= [max_angle]) and total limit (<= [2 * max_angle]),
+   in O(k) with zero heap allocations. *)
+let turns_ok (g : geom) ppu a b height max_angle =
+  let td = g.turn_d in
+  let nt = Array.length td in
+  if nt = 0 then true
+  else
+    (* Smallest index [lo] in [0, nt] with [td.(lo) *. ppu >. a]. *)
+    let lo = ref 0 and hi = ref nt in
+    while !lo < !hi do
+      let mid = (!lo + !hi) lsr 1 in
+      if td.(mid) *. ppu <=. a then lo := mid + 1 else hi := mid
+    done;
+    let first = !lo in
+    if first >= nt || td.(first) *. ppu >=. b then true
+    else
+      let ta = g.turn_a in
+      let max2 = 2. *. max_angle in
+      let left = ref first in
+      let right = ref first in
+      let win_sum = ref 0. in
+      let total_turn = ref 0. in
+      let ok = ref true in
+      let running = ref true in
+      while !running do
+        let l = !left in
+        let lim = (td.(l) *. ppu) +. height in
+        let reached_end = ref false in
+        let adv = ref true in
+        while !adv do
+          let ri = !right in
+          if ri >= nt then begin
+            reached_end := true;
+            adv := false
+          end
+          else
+            let e = td.(ri) *. ppu in
+            if e >=. b then begin
+              reached_end := true;
+              adv := false
+            end
+            else if e <=. lim then begin
+              let ang = ta.(ri) in
+              win_sum := !win_sum +. ang;
+              total_turn := !total_turn +. ang;
+              right := ri + 1
+            end
+            else adv := false
+        done;
+        if !win_sum >. max_angle || !total_turn >. max2 then begin
+          ok := false;
+          running := false
+        end
+        else if !reached_end then running := false
+        else begin
+          let nl = l + 1 in
+          left := nl;
+          if nl >= !right then win_sum := 0. else win_sum := !win_sum -. ta.(l)
+        end
+      done;
+      !ok
+
+let ensure_tmp r need =
+  if Array.length r.tmp_bx < need then begin
+    let cap = max need (Array.length r.tmp_bx * 2) in
+    r.tmp_bx <- Array.make cap 0.;
+    r.tmp_by <- Array.make cap 0.
+  end
+
+(* Try a single anchor [s] (world pixels) for line candidate [i]. *)
+let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single has_repeat same_bucket placed s =
+  let a = s -. half_w and b = s +. half_w in
+  if a >=. 0. && b <=. total && not (single && !placed) then begin
+    let cum = g.cum and xs = c.xs and ys = c.ys in
+    let has_centre = ref false in
+    let cx_ref = ref 0. and cy_ref = ref 0. in
+    let too_close =
+      match !same_bucket with
+      | Some sb ->
+          let sm = s /. ppu in
+          let si = segment cum sm in
+          let l = cum.(si) -. cum.(si - 1) in
+          let t = if l >. 0. then (sm -. cum.(si - 1)) /. l else 0. in
+          let cx = (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu in
+          let cy = -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu in
+          has_centre := true;
+          cx_ref := cx;
+          cy_ref := cy;
+          Same.coords_too_close sb cx cy c.repeat
+      | None -> false
+    in
+    if (not too_close) && turns_ok g ppu a b c.height c.max_angle then begin
+      (* Boxes: squares of the text's height, every half height along it.
+         Stream collision checks linearly along [cum] with cached per-segment slope
+         and bail on first hit. *)
+      let span = b -. a in
+      let m = max 1 (int_of_float (Float.ceil (span /. hh))) in
+      ensure_tmp r (m + 1);
+      let bx = r.tmp_bx and by = r.tmp_by in
+      let fm = float m in
+      let seg = ref (segment cum (a /. ppu)) in
+      let cur_seg = ref (-1) in
+      let c_base = ref 0. in
+      let x_base = ref 0. and y_base = ref 0. in
+      let dx_pm = ref 0. and dy_pm = ref 0. in
+      let q = r.q in
+      let k = ref 0 in
+      let clear = ref true in
+      while !k <= m && !clear do
+        let kk = !k in
+        let dm = (a +. (span *. float kk /. fm)) /. ppu in
+        while !seg < n - 1 && cum.(!seg) <=. dm do
+          incr seg
+        done;
+        let si = !seg in
+        if si <> !cur_seg then begin
+          cur_seg := si;
+          let cb = cum.(si - 1) in
+          let l = cum.(si) -. cb in
+          c_base := cb;
+          x_base := xs.(si - 1);
+          y_base := ys.(si - 1);
+          if l >. 0. then begin
+            let inv_l = 1. /. l in
+            dx_pm := (xs.(si) -. xs.(si - 1)) *. inv_l;
+            dy_pm := (ys.(si) -. ys.(si - 1)) *. inv_l
+          end
+          else begin
+            dx_pm := 0.;
+            dy_pm := 0.
+          end
+        end;
+        let off = dm -. !c_base in
+        let x = (!x_base +. (off *. !dx_pm)) *. ppu in
+        let y = -.(!y_base +. (off *. !dy_pm)) *. ppu in
+        set_q q (x -. hh) (y -. hh) (x +. hh) (y +. hh);
+        if hits_any_q r then clear := false
+        else begin
+          bx.(kk) <- x;
+          by.(kk) <- y;
+          incr k
+        end
+      done;
+      if !clear then begin
+        if not !has_centre then begin
+          if m land 1 = 0 then begin
+            let mid_k = m lsr 1 in
+            cx_ref := bx.(mid_k);
+            cy_ref := by.(mid_k)
+          end
+          else begin
+            let sm = s /. ppu in
+            let si = segment cum sm in
+            let l = cum.(si) -. cum.(si - 1) in
+            let t = if l >. 0. then (sm -. cum.(si - 1)) /. l else 0. in
+            cx_ref := (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu;
+            cy_ref := -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu
+          end
+        end;
+        let cx = !cx_ref and cy = !cy_ref in
+        let x0 = bx.(0) and y0 = by.(0) and x1 = bx.(m) and y1 = by.(m) in
+        let reversed = x1 <. x0 || (x1 =. x0 && y1 <. y0) in
+        let boxes = ref [] in
+        for kk = m downto 0 do
+          let x = bx.(kk) and y = by.(kk) in
+          let bx0 = x -. hh and by0 = y -. hh and bx1 = x +. hh and by1 = y +. hh in
+          set_q q bx0 by0 bx1 by1;
+          Grid.add_bbox r.grid q;
+          boxes := (bx0, by0, bx1, by1) :: !boxes
+        done;
+        if has_repeat then same_bucket := Some (Same.add r.same c.cls c.text cx cy);
+        placed := true;
+        r.out <- { cand = i; x = cx /. ppu; y = -.cy /. ppu; s = s /. ppu; reversed; boxes = !boxes } :: r.out
+      end
+    end
+  end
+
+(* Try to place candidate [i]; returns [true] if [geom] was computed during this attempt. *)
 let attempt r i =
   let c = r.cands.(i) and ppu = r.ppu in
   let n = Array.length c.xs in
@@ -200,118 +705,168 @@ let attempt r i =
     (* A point of interest: its icon alone (no text), or its icon and its text. *)
     if n >= 1 && Array.length c.ys = n && (String.equal c.text "" || (c.width >. 0. && c.height >. 0.)) then begin
       let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-      let b = icon_box c x y in
-      if (not (Grid.hits r.grid b)) && not (too_close r c x y) then take r i c ~x:c.xs.(0) ~y:c.ys.(0) ~s:0. ~reversed:false [ b ]
-    end
+      let has_text = not (String.equal c.text "") in
+      let half_icon = c.icon /. 2. in
+      let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
+      let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
+      set_q r.q (x -. half_icon -. c.padding) (y -. hh) (x +. right +. c.padding) (y +. hh);
+      if (not (hits_any_q r)) && not (Same.too_close r.same c.cls c.text x y c.repeat) then
+        take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+    end;
+    false
   end
-  else if n = 0 || Array.length c.ys <> n || not (c.width >. 0. && c.height >. 0.) then ()
+  else if n = 0 || Array.length c.ys <> n || not (c.width >. 0. && c.height >. 0.) then false
   else if not c.line || n < 2 then begin
     let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
     let hw = (c.width /. 2.) +. c.padding and hh = (c.height /. 2.) +. c.padding in
-    let b = (x -. hw, y -. hh, x +. hw, y +. hh) in
-    if (not (Grid.hits r.grid b)) && not (too_close r c x y) then take r i c ~x:c.xs.(0) ~y:c.ys.(0) ~s:0. ~reversed:false [ b ]
+    set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
+    if (not (hits_any_q r)) && not (Same.too_close r.same c.cls c.text x y c.repeat) then
+      take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y;
+    false
   end
   else begin
-    let g =
-      match r.geoms.(i) with
-      | Some g -> g
-      | None ->
-          let g = geom c in
-          r.geoms.(i) <- Some g;
-          g
-    in
-    (* Arc lengths in world pixels; points in metres, then pixels ([y] down). *)
-    let at d =
-      let x, y = point_at c.xs c.ys g.cum (d /. ppu) in
-      (x *. ppu, -.y *. ppu)
-    in
+    let g, built_geom = get_geom r i c in
     let total = g.cum.(n - 1) *. ppu in
     let w = c.width +. (2. *. c.padding) in
     if total >=. w then begin
       let mid = total /. 2. in
-      let before = List.map (fun s -> s *. ppu) (Option.value (Int_tbl.find_opt r.prior i) ~default:[]) in
-      (* One place only (no repeat, or a path too short to repeat): the first that
-         works, a former one if any. *)
+      let half_w = w /. 2. in
+      let hh = (c.height +. (2. *. c.padding)) /. 2. in
       let single = c.repeat <=. 0. || total <. 2. *. c.repeat in
-      let anchors =
-        before
-        @
-        if single then [ mid ]
-        else begin
-          let k = int_of_float (Float.floor ((mid -. (w /. 2.)) /. c.repeat)) in
-          List.concat (List.init (k + 1) (fun j -> if j = 0 then [ mid ] else [ mid -. (float j *. c.repeat); mid +. (float j *. c.repeat) ]))
-        end
-      in
+      let has_repeat = c.repeat >. 0. in
+      let same_bucket = ref (if has_repeat then Same.find_bucket r.same c.cls c.text else None) in
       let placed = ref false in
-      List.iter
-        (fun s ->
-          let a = s -. (w /. 2.) and b = s +. (w /. 2.) in
-          if a >=. 0. && b <=. total && not (single && !placed) then begin
-            let inside =
-              List.filter_map (fun (d, x) -> let d = d *. ppu in if d >. a && d <. b then Some (d, x) else None) g.turns
-            in
-            let total_turn = List.fold_left (fun t (_, x) -> t +. x) 0. inside in
-            let window_ok =
-              List.for_all
-                (fun (d, _) ->
-                  List.fold_left (fun t (e, x) -> if e >=. d && e <=. d +. c.height then t +. x else t) 0. inside
-                  <=. c.max_angle)
-                inside
-            in
-            if window_ok && total_turn <=. 2. *. c.max_angle then begin
-              (* Boxes: squares of the text's height, every half height along it. *)
-              let h = c.height +. (2. *. c.padding) in
-              let m = max 1 (int_of_float (Float.ceil ((b -. a) /. (h /. 2.)))) in
-              let boxes =
-                List.init (m + 1) (fun k ->
-                    let d = a +. ((b -. a) *. float k /. float m) in
-                    let x, y = at d in
-                    (x -. (h /. 2.), y -. (h /. 2.), x +. (h /. 2.), y +. (h /. 2.)))
+      (match r.prior with
+      | Some pr -> (
+          match Int_tbl.find_opt pr i with
+          | Some l ->
+              let rec iter_prior = function
+                | [] -> ()
+                | s_m :: tl ->
+                    if not (single && !placed) then begin
+                      try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed (s_m *. ppu);
+                      iter_prior tl
+                    end
               in
-              let cx, cy = at s in
-              if (not (List.exists (Grid.hits r.grid) boxes)) && not (too_close r c cx cy) then begin
-                let x0, y0 = at a and x1, y1 = at b in
-                let reversed = x1 <. x0 || (x1 =. x0 && y1 <. y0) in
-                placed := true;
-                take r i c ~x:(cx /. ppu) ~y:(-.cy /. ppu) ~s:(s /. ppu) ~reversed boxes
-              end
-            end
-          end)
-        anchors
-    end
+              iter_prior !l
+          | None -> ())
+      | None -> ());
+      if not (single && !placed) then begin
+        if single then try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed mid
+        else begin
+          let k = int_of_float (Float.floor ((mid -. half_w) /. c.repeat)) in
+          try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed mid;
+          for j = 1 to k do
+            let off = float j *. c.repeat in
+            try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed (mid -. off);
+            try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed (mid +. off)
+          done
+        end
+      end
+    end;
+    built_geom
   end
 
-(* A point of interest with a text not measured yet whose icon alone does not fit: its
-   box (icon and text) holds the icon's, so it would not fit either, and its text is left
-   unmeasured (until a step where the icon fits). *)
-let icon_hits r i =
-  let c = r.cands.(i) in
-  c.icon >. 0. && (not (String.equal c.text "")) && Option.is_some r.measure && (not r.measured.(i)) && Array.length c.xs >= 1
-  && Array.length c.ys >= 1
-  &&
-  let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu and h = (c.icon /. 2.) +. c.padding in
-  Grid.hits r.grid (x -. h, y -. h, x +. h, y +. h)
+(* Fast path for point labels kept from step [k - 1] when [under = None]: anchors only
+   move apart as zoom grows while boxes and [repeat] stay constant, so they always fit. *)
+let place_kept_point r i =
+  let c = r.cands.(i) and ppu = r.ppu in
+  let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
+  if c.icon >. 0. then begin
+    let has_text = not (String.equal c.text "") in
+    let half_icon = c.icon /. 2. in
+    let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
+    let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
+    set_q r.q (x -. half_icon -. c.padding) (y -. hh) (x +. right +. c.padding) (y +. hh);
+    take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+  end
+  else begin
+    let hw = (c.width /. 2.) +. c.padding and hh = (c.height /. 2.) +. c.padding in
+    set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
+    take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+  end
 
-(* Runs until done or [continue ()] is false (asked after every attempt, never before
-   the first, so that every call makes progress; asked every 16 attempts, slices of 4 ms
-   ran to 8 to 14 in the pan benchmark, to 4 after); [true] when done. *)
+(* Pre-measure rejection: returns [(skip, built_geom)] where [skip = true] guarantees that
+   candidate [i] cannot fit regardless of its measured text size, so its text is left
+   unmeasured until a step where it might fit. *)
+let skip_before_measure r i =
+  if Option.is_none r.measure || r.measured.(i) then (false, false)
+  else
+    let c = r.cands.(i) in
+    let n = Array.length c.xs in
+    if c.icon >. 0. then begin
+      if String.equal c.text "" then (false, false)
+      else if n < 1 || Array.length c.ys <> n then (true, false)
+      else
+        let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
+        if Same.too_close r.same c.cls c.text x y c.repeat then (true, false)
+        else
+          let min_w, min_h = match r.min_size with Some f -> f i c | None -> (0., 0.) in
+          let half_icon = c.icon /. 2. in
+          let right = half_icon +. icon_gap +. min_w in
+          let hh = (Float.max c.icon min_h /. 2.) +. c.padding in
+          set_q r.q (x -. half_icon -. c.padding) (y -. hh) (x +. right +. c.padding) (y +. hh);
+          (hits_any_q r, false)
+    end
+    else if n = 0 || Array.length c.ys <> n then (true, false)
+    else if not c.line || n < 2 then begin
+      let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
+      if Same.too_close r.same c.cls c.text x y c.repeat then (true, false)
+      else
+        let min_w, min_h = match r.min_size with Some f -> f i c | None -> (0., 0.) in
+        let hw = (min_w /. 2.) +. c.padding and hh = (min_h /. 2.) +. c.padding in
+        set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
+        (hits_any_q r, false)
+    end
+    else begin
+      let g, built_geom = get_geom r i c in
+      let total = g.cum.(n - 1) *. r.ppu in
+      let min_w, _ = match r.min_size with Some f -> f i c | None -> (0., 0.) in
+      let too_short = if min_w >. 0. then total <. min_w +. (2. *. c.padding) else total <=. 2. *. c.padding in
+      (too_short, built_geom)
+    end
+
+let check_stride = 16
+
+(* Runs until done or [continue ()] is false. Checked immediately after any candidate that
+   invoked [measure] or built path geometry (keeping frame slices within budget), and
+   every [check_stride] fast attempts otherwise (avoiding per-candidate clock FFI calls).
+   Returns [true] when done. *)
 let resume r ~continue =
   let n = Array.length r.order in
-  let rec go () =
-    if r.next >= n then true
-    else begin
-      let i = r.order.(r.next) in
-      if not (icon_hits r i) then begin
-        measure_once r i;
-        attempt r i
-      end;
-      r.next <- r.next + 1;
-      if r.next < n && not (continue ()) then false else go ()
+  let steps_since_check = ref 0 in
+  let stopped = ref false in
+  while r.next < n && not !stopped do
+    let i = r.order.(r.next) in
+    let slow =
+      if r.next < r.n_kept_points then begin
+        ignore (measure_once r i : bool);
+        place_kept_point r i;
+        false
+      end
+      else
+        let skip, built1 = skip_before_measure r i in
+        if skip then built1
+        else
+          let did_measure = measure_once r i in
+          let built2 = attempt r i in
+          did_measure || built1 || built2
+    in
+    r.next <- r.next + 1;
+    if r.next < n then begin
+      let steps = !steps_since_check + 1 in
+      if slow || steps >= check_stride then begin
+        steps_since_check := 0;
+        if not (continue ()) then stopped := true
+      end
+      else steps_since_check := steps
     end
-  in
-  go ()
+  done;
+  r.next >= n
 
-let result r = Array.of_list (List.rev r.out)
+let finish_run r =
+  (match r.under_grid with Some ug -> ug.Grid.readers <- ug.Grid.readers - 1 | None -> ());
+  Array.of_list (List.rev r.out)
 
 let sorted cands =
   let order = Array.init (Array.length cands) Fun.id in
@@ -321,7 +876,7 @@ let sorted cands =
 let place ~ppu cands =
   let r = start ~ppu cands (Array.make (Array.length cands) None) (sorted cands) in
   ignore (resume r ~continue:(fun () -> true) : bool);
-  result r
+  finish_run r
 
 (* ---- The chain ---- *)
 
@@ -335,32 +890,80 @@ type chain = {
   shared : geom option array;
   steps : placed array Int_tbl.t;  (** Steps [0 .. length - 1], with their boxes. *)
   mutable current : run option;  (** Step [length steps], in progress. *)
+  mutable last_grid_step : int;  (** Step whose final grid is cached in [last_grid]. *)
+  mutable last_grid : Grid.t option;
+  mutable spare_grid : Grid.t option;  (** Alternating grid reused across steps in O(1). *)
   under : chain option;  (** Whose step [k] is placed before this one's (its boxes first in the grid). *)
   measure : (int -> candidate -> candidate) option;
+  min_size : (int -> candidate -> float * float) option;
   measured : bool array;
+  has_lines : bool;
+  min_step : int;  (** Earliest step with at least one eligible candidate. *)
+  before_buf : bool array;
+  order_buf : int array;
+  rest_buf : int array;
 }
 
-let chain ?under ?measure ~base cands zooms =
+let step_zoom ~base k = base +. (float k *. step)
+
+let compute_min_step ~base zooms =
+  let best = ref max_int in
+  for i = 0 to Array.length zooms - 1 do
+    let lo, hi = zooms.(i) in
+    if lo <. hi then begin
+      let k = ref (max 0 (int_of_float (Float.floor ((lo -. base) /. step)) - 1)) in
+      while !k < !best && not (lo <. step_zoom ~base !k +. step) do
+        incr k
+      done;
+      if !k < !best && hi >. step_zoom ~base !k then best := !k
+    end
+  done;
+  !best
+
+let chain ?under ?measure ?min_size ~base cands zooms =
   if Array.length zooms <> Array.length cands then invalid_arg "Label_place.chain";
   (match under with Some u when u.base <>. base -> invalid_arg "Label_place.chain: under a chain of another base" | _ -> ());
   let cands = if Option.is_some measure then Array.copy cands else cands in
+  let n = Array.length cands in
+  let has_lines = Array.exists (fun (c : candidate) -> c.line && Array.length c.xs >= 2) cands in
   {
     base;
     all = cands;
     zooms;
     by_rank = sorted cands;
-    shared = Array.make (Array.length cands) None;
+    shared = if has_lines then Array.make n None else [||];
     steps = Int_tbl.create 16;
     current = None;
+    last_grid_step = -1;
+    last_grid = None;
+    spare_grid = None;
     under;
     measure;
-    measured = Array.make (Array.length cands) false;
+    min_size;
+    measured = if Option.is_some measure then Array.make n false else [||];
+    has_lines;
+    min_step = compute_min_step ~base zooms;
+    before_buf = Array.make n false;
+    order_buf = Array.make n 0;
+    rest_buf = Array.make n 0;
   }
 
 let candidates c = c.all
 
 let level ~base zoom = max 0 (int_of_float (Float.floor (((zoom -. base) /. step) +. 1e-9)))
-let step_zoom ~base k = base +. (float k *. step)
+
+let acquire_grid c =
+  match c.spare_grid with
+  | Some g when g.Grid.readers = 0 ->
+      c.spare_grid <- None;
+      Grid.reset g;
+      g
+  | _ -> Grid.create ()
+
+let cache_grid c d g =
+  (match c.last_grid with Some prev when prev.Grid.readers = 0 -> c.spare_grid <- Some prev | _ -> ());
+  c.last_grid_step <- d;
+  c.last_grid <- Some g
 
 (* Step [k]'s candidates, in the order they are tried: the point labels placed at step
    [k - 1] (by priority), then all the others by priority. Kept points first, because
@@ -371,27 +974,55 @@ let step_zoom ~base k = base +. (float k *. step)
    then the usual ones: zooming in, it stays where it was unless a label of higher
    priority now needs the room. *)
 let step_order c k =
+  let n = Array.length c.all in
   let z = step_zoom ~base:c.base k in
-  let eligible i =
-    let lo, hi = c.zooms.(i) in
-    lo <. z +. step && hi >. z
-  in
-  let before = Array.make (Array.length c.all) false in
-  let prior = Int_tbl.create 256 in
-  if k > 0 then
+  let z_hi = z +. step in
+  let before = c.before_buf in
+  let prior = if k > 0 && c.has_lines then Some (Int_tbl.create 64) else None in
+  let prev = if k > 0 then Int_tbl.find c.steps (k - 1) else [||] in
+  if k > 0 then begin
     Array.iter
       (fun (p : placed) ->
         before.(p.cand) <- true;
-        if c.all.(p.cand).line then
-          Int_tbl.replace prior p.cand (p.s :: Option.value (Int_tbl.find_opt prior p.cand) ~default:[]))
-      (Int_tbl.find c.steps (k - 1));
-  (* In placement order (the list was built backwards). *)
-  Int_tbl.filter_map_inplace (fun _ l -> Some (List.rev l)) prior;
-  let ranked = Array.to_list c.by_rank in
-  let group f = List.filter (fun i -> f i && eligible i) ranked in
-  let points = group (fun i -> before.(i) && not c.all.(i).line)
-  and rest = group (fun i -> not (before.(i) && not c.all.(i).line)) in
-  (Array.of_list (points @ rest), prior)
+        match prior with
+        | Some pr when c.all.(p.cand).line -> (
+            match Int_tbl.find_opt pr p.cand with
+            | Some r -> r := p.s :: !r
+            | None -> Int_tbl.add pr p.cand (ref [ p.s ]))
+        | _ -> ())
+      prev;
+    match prior with
+    | Some pr -> Int_tbl.iter (fun _ r -> r := List.rev !r) pr
+    | None -> ()
+  end;
+  let order_buf = c.order_buf and rest_buf = c.rest_buf in
+  let by_rank = c.by_rank and zooms = c.zooms and all = c.all in
+  let np = ref 0 and nr = ref 0 in
+  for idx = 0 to n - 1 do
+    let i = by_rank.(idx) in
+    let lo, hi = zooms.(i) in
+    if lo <. z_hi && hi >. z then
+      if before.(i) && not all.(i).line then begin
+        order_buf.(!np) <- i;
+        incr np
+      end
+      else begin
+        rest_buf.(!nr) <- i;
+        incr nr
+      end
+  done;
+  if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
+  let total = !np + !nr in
+  let order =
+    if total = 0 then [||]
+    else begin
+      let a = Array.make total 0 in
+      if !np > 0 then Array.blit order_buf 0 a 0 !np;
+      if !nr > 0 then Array.blit rest_buf 0 a !np !nr;
+      a
+    end
+  in
+  (order, !np, prior)
 
 let rec advance c k ~continue =
   (* [continue] is also asked before a step is begun once another was finished by this
@@ -402,7 +1033,7 @@ let rec advance c k ~continue =
     match Int_tbl.find_opt c.steps k with
     | Some p -> Some p
     | None when !finished && Option.is_none c.current && not (continue ()) -> None
-    | None ->
+    | None -> (
         let d = Int_tbl.length c.steps in
         (* The chain under this one first: its step [d] is in the grid before this one's
            labels are tried. *)
@@ -413,25 +1044,61 @@ let rec advance c k ~continue =
         in
         match below with
         | None -> None
-        | Some below ->
-        let r =
-          match c.current with
-          | Some r -> r
-          | None ->
-              let ppu = Mercator.pixels_per_unit ~zoom:(step_zoom ~base:c.base d) in
-              let order, prior = step_order c d in
-              let r = start ~prior ?measure:c.measure ~measured:c.measured ~ppu c.all c.shared order in
-              Array.iter (fun (p : placed) -> List.iter (Grid.add r.grid) p.boxes) below;
-              c.current <- Some r;
-              r
-        in
-        if resume r ~continue then begin
-          Int_tbl.replace c.steps d (result r);
-          c.current <- None;
-          finished := true;
-          go ()
-        end
-        else None
+        | Some below -> (
+            if Option.is_none c.current && d < c.min_step then begin
+              Int_tbl.replace c.steps d [||];
+              finished := true;
+              go ()
+            end
+            else
+              let r_opt =
+                match c.current with
+                | Some r -> Some r
+                | None ->
+                    let order, n_kept_points, prior = step_order c d in
+                    if Array.length order = 0 then None
+                    else begin
+                      let ppu = Mercator.pixels_per_unit ~zoom:(step_zoom ~base:c.base d) in
+                      let under_grid, need_copy =
+                        match c.under with
+                        | Some u when u.last_grid_step = d -> (
+                            match u.last_grid with Some ug -> (Some ug, false) | None -> (None, true))
+                        | Some _ -> (None, true)
+                        | None -> (None, false)
+                      in
+                      let kept = if Option.is_none c.under then n_kept_points else 0 in
+                      let grid = acquire_grid c in
+                      let r =
+                        start ?prior ?measure:c.measure ?min_size:c.min_size ~measured:c.measured ?under_grid ~grid
+                          ~n_kept_points:kept ~ppu c.all c.shared order
+                      in
+                      if need_copy then
+                        Array.iter
+                          (fun (p : placed) ->
+                            List.iter
+                              (fun (x0, y0, x1, y1) ->
+                                set_q r.q x0 y0 x1 y1;
+                                Grid.add_bbox r.grid r.q)
+                              p.boxes)
+                          below;
+                      c.current <- Some r;
+                      Some r
+                    end
+              in
+              match r_opt with
+              | None ->
+                  Int_tbl.replace c.steps d [||];
+                  finished := true;
+                  go ()
+              | Some r ->
+                  if resume r ~continue then begin
+                    Int_tbl.replace c.steps d (finish_run r);
+                    cache_grid c d r.grid;
+                    c.current <- None;
+                    finished := true;
+                    go ()
+                  end
+                  else None))
   in
   if k < 0 then invalid_arg "Label_place.advance" else go ()
 
@@ -439,28 +1106,67 @@ let computed c = Int_tbl.length c.steps
 
 (* ---- Layout ---- *)
 
+(* Work directly in frame metres along [c.xs, c.ys] with monotonic segment cursors: avoids
+   allocating scaled [wx, wy] arrays, avoids [Float.hypot], and walks [cum] in O(k + n)
+   instead of 3 * (k + 1) binary searches. *)
 let ribbon ~ppu c p ~step =
-  let n = Array.length c.xs in
-  let wx = Array.map (fun x -> x *. ppu) c.xs and wy = Array.map (fun y -> -.y *. ppu) c.ys in
-  let cum = cumulative wx wy in
-  let s = p.s *. ppu and w = c.width and h = c.height in
-  let tangent d =
-    let x0, y0 = point_at wx wy cum (d -. (h /. 2.)) and x1, y1 = point_at wx wy cum (d +. (h /. 2.)) in
-    let dx = x1 -. x0 and dy = y1 -. y0 in
-    let l = Float.hypot dx dy in
-    if l >. 0. then (dx /. l, dy /. l)
-    else
-      let i = segment cum d in
-      let dx = wx.(i) -. wx.(i - 1) and dy = wy.(i) -. wy.(i - 1) in
-      let l = Float.max 1e-9 (Float.hypot dx dy) in
-      (dx /. l, dy /. l)
-  in
-  ignore n;
+  let xs = c.xs and ys = c.ys in
+  let n = Array.length xs in
+  let cum = cumulative xs ys in
+  let w = c.width and h = c.height in
+  let s_m = p.s and w_m = w /. ppu and hh_m = h /. (2. *. ppu) in
   let k = max 1 (int_of_float (Float.ceil (w /. step))) in
+  let fk = float k in
+  let rev = p.reversed in
+  let[@inline always] advance_seg seg dm =
+    if rev then begin
+      while !seg > 1 && cum.(!seg - 1) >. dm do
+        decr seg
+      done
+    end
+    else begin
+      while !seg < n - 1 && cum.(!seg) <=. dm do
+        incr seg
+      done
+    end
+  in
+  let d0 = if rev then s_m +. (w_m /. 2.) else s_m -. (w_m /. 2.) in
+  let seg_lo = ref (segment cum (d0 -. hh_m)) in
+  let seg_mid = ref (segment cum d0) in
+  let seg_hi = ref (segment cum (d0 +. hh_m)) in
   Array.init (k + 1) (fun j ->
-      let t = w *. float j /. float k in
-      let d = if p.reversed then s +. (w /. 2.) -. t else s -. (w /. 2.) +. t in
-      let x, y = point_at wx wy cum d in
-      let tx, ty = tangent d in
-      let tx, ty = if p.reversed then (-.tx, -.ty) else (tx, ty) in
-      { px = x /. ppu; py = -.y /. ppu; nx = -.ty; ny = tx; u = t /. w })
+      let u = float j /. fk in
+      let t_m = w_m *. u in
+      let dm = if rev then s_m +. (w_m /. 2.) -. t_m else s_m -. (w_m /. 2.) +. t_m in
+      let dm_lo = dm -. hh_m and dm_hi = dm +. hh_m in
+      if j > 0 then begin
+        advance_seg seg_lo dm_lo;
+        advance_seg seg_mid dm;
+        advance_seg seg_hi dm_hi
+      end;
+      let im = !seg_mid in
+      let lm = cum.(im) -. cum.(im - 1) in
+      let tm = if lm >. 0. then (dm -. cum.(im - 1)) /. lm else 0. in
+      let px = xs.(im - 1) +. (tm *. (xs.(im) -. xs.(im - 1))) in
+      let py = ys.(im - 1) +. (tm *. (ys.(im) -. ys.(im - 1))) in
+      let il = !seg_lo in
+      let ll = cum.(il) -. cum.(il - 1) in
+      let tl = if ll >. 0. then (dm_lo -. cum.(il - 1)) /. ll else 0. in
+      let x0 = xs.(il - 1) +. (tl *. (xs.(il) -. xs.(il - 1))) in
+      let y0 = ys.(il - 1) +. (tl *. (ys.(il) -. ys.(il - 1))) in
+      let ih = !seg_hi in
+      let lh = cum.(ih) -. cum.(ih - 1) in
+      let th = if lh >. 0. then (dm_hi -. cum.(ih - 1)) /. lh else 0. in
+      let x1 = xs.(ih - 1) +. (th *. (xs.(ih) -. xs.(ih - 1))) in
+      let y1 = ys.(ih - 1) +. (th *. (ys.(ih) -. ys.(ih - 1))) in
+      let dx = x1 -. x0 and dy = -.(y1 -. y0) in
+      let l = Float.sqrt ((dx *. dx) +. (dy *. dy)) in
+      let tx, ty =
+        if l >. 0. then (dx /. l, dy /. l)
+        else
+          let dx = xs.(im) -. xs.(im - 1) and dy = -.(ys.(im) -. ys.(im - 1)) in
+          let l = Float.max (1e-9 /. ppu) (Float.sqrt ((dx *. dx) +. (dy *. dy))) in
+          (dx /. l, dy /. l)
+      in
+      let tx, ty = if rev then (-.tx, -.ty) else (tx, ty) in
+      { px; py; nx = -.ty; ny = tx; u })

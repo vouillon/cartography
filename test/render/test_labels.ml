@@ -800,6 +800,42 @@ let test_two_pass () =
     (Printf.sprintf "lazy measuring: %d of %d named points of interest measured over %d steps (the others' icon never fitted)" !measured_p named
        (top + 1))
     (!measured_p > 0 && !measured_p < named) "";
+  (* Lazy measuring with [min_size]: identical steps, even fewer measurements. *)
+  let measured_p_min = ref 0 in
+  let min_size_base i _ = (cands.(i).width *. 0.5, cands.(i).height) in
+  let min_size_poi i _ = (pois.(i).width *. 0.5, pois.(i).height) in
+  let lazy_c2 = P.chain ~measure:(fun i _ -> cands.(i)) ~min_size:min_size_base ~base (blank cands) zooms in
+  let lazy_p2 =
+    P.chain ~under:lazy_c2
+      ~measure:(fun i _ -> if pois.(i).text <> "" then incr measured_p_min; pois.(i))
+      ~min_size:min_size_poi ~base (blank pois) poi_zooms
+  in
+  let same2 = ref true in
+  for k = 0 to top do
+    if step lazy_p2 k <> step pc k || step lazy_c2 k <> List.nth ref_steps k then same2 := false
+  done;
+  check
+    (Printf.sprintf "lazy measuring with min_size: identical steps (%d vs %d named POIs measured)" !measured_p_min !measured_p)
+    (!same2 && !measured_p_min <= !measured_p) "";
+  (* Empty early steps (all POIs eligible only from step 8 onward) with [under] and deadline cuts. *)
+  let late_zooms = Array.make np (base +. (8. *. P.step), infinity) in
+  let late_c = P.chain ~base cands zooms in
+  let late_p = P.chain ~under:late_c ~base pois late_zooms in
+  let late_bounded = ref true in
+  let rec drain () =
+    let before = P.computed late_p in
+    match P.advance late_p top ~continue:(fun () -> false) with
+    | Some _ -> ()
+    | None ->
+        if P.computed late_p > before + 1 then late_bounded := false;
+        drain ()
+  in
+  drain ();
+  let early_empty =
+    List.init 8 (fun k -> Array.length (step late_p k) = 0) |> List.for_all Fun.id
+  in
+  check "two passes with empty early steps: bounded per call, empty before min_step, base unchanged"
+    (!late_bounded && early_empty && List.init (top + 1) (step late_c) = ref_steps) "";
   (* The box of a label with an icon: the icon centred on the anchor, the text on its right. *)
   let c = cand ~id:1 ~padding:1. ~icon:15. ~width:50. ~height:20. [ 0. ] [ 0. ] in
   check "icon box" (P.icon_box c 0. 0. = (-8.5, -11., 7.5 +. P.icon_gap +. 50. +. 1., 11.)
