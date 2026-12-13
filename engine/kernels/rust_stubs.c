@@ -2516,6 +2516,60 @@ value caml_osmk_rice32_encode_zigzag(value values)
   return res;
 }
 
+extern void osmk_dict_probe_batch(
+    const uint8_t *base_data, const int64_t *base_ends, uintptr_t base_n,
+    const uint8_t *tail_data, const int64_t *tail_ends,
+    const int32_t *slots, uintptr_t slots_len,
+    const uint8_t *src_data, const int64_t *src_ends,
+    const int32_t *src_ids, uintptr_t n, int32_t *out_codes);
+
+value caml_osmk_dict_probe_batch(
+    value base_data, value base_ends, value base_n_v,
+    value tail_data, value tail_ends, value slots,
+    value src_data, value src_ends, value src_ids, value len_v, value out_codes)
+{
+  CAMLparam5(base_data, base_ends, tail_data, tail_ends, slots);
+  CAMLxparam4(src_data, src_ends, src_ids, out_codes);
+  uintptr_t n = (uintptr_t)Long_val(len_v);
+  if (n > 0) {
+    uintptr_t base_n = (uintptr_t)Long_val(base_n_v);
+    uintptr_t slots_len = (uintptr_t)Caml_ba_array_val(slots)->dim[0];
+    const uint8_t *bd = (base_n == 0 || Caml_ba_array_val(base_data)->dim[0] == 0)
+                            ? NULL
+                            : (const uint8_t *)Caml_ba_data_val(base_data);
+    const int64_t *be = (base_n == 0) ? NULL : (const int64_t *)Caml_ba_data_val(base_ends);
+    const uint8_t *td = (Caml_ba_array_val(tail_data)->dim[0] == 0)
+                            ? NULL
+                            : (const uint8_t *)Caml_ba_data_val(tail_data);
+    const int64_t *te = (Caml_ba_array_val(tail_ends)->dim[0] == 0)
+                            ? NULL
+                            : (const int64_t *)Caml_ba_data_val(tail_ends);
+    const int32_t *sl = (const int32_t *)Caml_ba_data_val(slots);
+    const uint8_t *sd = (Caml_ba_array_val(src_data)->dim[0] == 0)
+                            ? NULL
+                            : (const uint8_t *)Caml_ba_data_val(src_data);
+    const int64_t *se = (const int64_t *)Caml_ba_data_val(src_ends);
+    const int32_t *si = (const int32_t *)Caml_ba_data_val(src_ids);
+    int32_t *oc = (int32_t *)Caml_ba_data_val(out_codes);
+    if (n >= 1024) {
+      caml_release_runtime_system();
+      osmk_dict_probe_batch(bd, be, base_n, td, te, sl, slots_len, sd, se, si, n, oc);
+      caml_acquire_runtime_system();
+    } else {
+      osmk_dict_probe_batch(bd, be, base_n, td, te, sl, slots_len, sd, se, si, n, oc);
+    }
+  }
+  CAMLreturn(Val_unit);
+}
+
+value caml_osmk_dict_probe_batch_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmk_dict_probe_batch(
+      argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
+      argv[6], argv[7], argv[8], argv[9], argv[10]);
+}
+
 extern void osmk_csr_add_degrees(const int32_t *tails, uintptr_t len, int32_t *deg);
 extern void osmk_csr_scatter_arcs(
     const int32_t *tails, const int32_t *heads, const int32_t *lengths,

@@ -5,5 +5,5 @@
  (foreign_stubs
   (language c)
   (names zlib_stubs))
- (c_library_flags (-lz))
+ (c_library_flags (-ldeflate))
  (libraries prelude engine_buffer engine_kernels camlzip))

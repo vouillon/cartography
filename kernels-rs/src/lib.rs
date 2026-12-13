@@ -3140,6 +3140,130 @@ pub unsafe extern "C" fn osmk_dict_probe_string(
     }
 }
 
+/// Batch-probes an off-heap dictionary hash table for `n` strings identified by
+/// `src_ids[0..n]` in a packed source dictionary `(src_data, src_ends)`, with
+/// software prefetching 12 slots ahead to hide DRAM latency on large global dicts.
+/// Writes `out_codes[k] = code >= 0` on hit, or `-1` on miss.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_dict_probe_batch(
+    base_data: *const u8,
+    base_ends: *const i64,
+    base_n: usize,
+    tail_data: *const u8,
+    tail_ends: *const i64,
+    slots: *const i32,
+    slots_len: usize,
+    src_data: *const u8,
+    src_ends: *const i64,
+    src_ids: *const i32,
+    n: usize,
+    out_codes: *mut i32,
+) {
+    if n == 0 {
+        return;
+    }
+    const PREFETCH: usize = 12;
+    let mask = slots_len - 1;
+
+    #[inline(always)]
+    unsafe fn src_slice<'a>(src_data: *const u8, src_ends: *const i64, sc: usize) -> &'a [u8] {
+        let o = if sc == 0 {
+            0
+        } else {
+            unsafe { *src_ends.add(sc - 1) as usize }
+        };
+        let e = unsafe { *src_ends.add(sc) as usize };
+        let len = e - o;
+        if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(src_data.add(o), len) }
+        }
+    }
+
+    #[inline(always)]
+    fn fnv_slot(s: &[u8], mask: usize) -> usize {
+        let mut h: u64 = 0x4bf2_9ce4_8422_2325;
+        for &b in s {
+            h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        ((h & 0x3fff_ffff_ffff_ffff) as usize) & mask
+    }
+
+    #[inline(always)]
+    unsafe fn prefetch_slot(slots: *const i32, idx: usize) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                slots.add(idx) as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (slots, idx);
+        }
+    }
+
+    // Ring buffer of precomputed initial hash slots so we prefetch 12 probes ahead.
+    let mut ring = [0usize; 16];
+    let warm = n.min(PREFETCH);
+    for k in 0..warm {
+        let sc = unsafe { *src_ids.add(k) } as usize;
+        let s = unsafe { src_slice(src_data, src_ends, sc) };
+        let slot = fnv_slot(s, mask);
+        ring[k & 15] = slot;
+        unsafe { prefetch_slot(slots, slot) };
+    }
+
+    for k in 0..n {
+        let ahead = k + PREFETCH;
+        if ahead < n {
+            let sc_a = unsafe { *src_ids.add(ahead) } as usize;
+            let s_a = unsafe { src_slice(src_data, src_ends, sc_a) };
+            let slot_a = fnv_slot(s_a, mask);
+            ring[ahead & 15] = slot_a;
+            unsafe { prefetch_slot(slots, slot_a) };
+        }
+        let sc = unsafe { *src_ids.add(k) } as usize;
+        let s = unsafe { src_slice(src_data, src_ends, sc) };
+        let s_len = s.len();
+        let mut i = ring[k & 15];
+        let mut found = -1i32;
+        loop {
+            let c = unsafe { *slots.add(i) };
+            if c < 0 {
+                break;
+            }
+            let cu = c as usize;
+            let (ptr, len) = if cu < base_n {
+                let o = if cu == 0 {
+                    0
+                } else {
+                    unsafe { *base_ends.add(cu - 1) as usize }
+                };
+                let e = unsafe { *base_ends.add(cu) as usize };
+                (base_data.wrapping_add(o), e - o)
+            } else {
+                let j = cu - base_n;
+                let o = if j == 0 {
+                    0
+                } else {
+                    unsafe { *tail_ends.add(j - 1) as usize }
+                };
+                let e = unsafe { *tail_ends.add(j) as usize };
+                (tail_data.wrapping_add(o), e - o)
+            };
+            if len == s_len && (len == 0 || unsafe { std::slice::from_raw_parts(ptr, len) } == s) {
+                found = c;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        unsafe { *out_codes.add(k) = found };
+    }
+}
+
 /// Expands CSR `offsets[0..=n]` and `ids[0..n]` into flat `owner[0..total]`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_expand_owners(

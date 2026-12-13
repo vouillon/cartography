@@ -2135,6 +2135,27 @@ let widen_i32_to_i64 ~src ~pos ~dst ~dpos ~len =
 
 external rice32_encode_zigzag : int array -> string = "caml_osmk_rice32_encode_zigzag"
 
+external dict_probe_batch_unsafe :
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  int ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Engine_buffer.int64s ->
+  Engine_buffer.int32s ->
+  int ->
+  Engine_buffer.int32s ->
+  unit = "caml_osmk_dict_probe_batch_byte" "caml_osmk_dict_probe_batch"
+
+let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data ~src_ends
+    ~src_ids ~len ~out_codes =
+  Engine_buffer.check_range src_ids ~pos:0 ~len;
+  Engine_buffer.check_range out_codes ~pos:0 ~len;
+  dict_probe_batch_unsafe base_data base_ends base tail_data tail_ends slots src_data src_ends
+    src_ids len out_codes
+
 external csr_add_degrees_unsafe :
   Engine_buffer.int32s -> int -> Engine_buffer.int32s -> unit = "caml_osmk_csr_add_degrees"
 

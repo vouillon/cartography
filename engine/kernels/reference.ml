@@ -3166,6 +3166,19 @@ let rice32_encode_zigzag (values : int array) : string =
   Buffer.add_buffer out esc;
   Buffer.contents out
 
+let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data ~src_ends
+    ~src_ids ~len ~out_codes =
+  for k = 0 to len - 1 do
+    let sc = Int32.to_int (A.unsafe_get src_ids k) in
+    let o = if sc = 0 then 0 else Int64.to_int (A.unsafe_get src_ends (sc - 1)) in
+    let e = Int64.to_int (A.unsafe_get src_ends sc) in
+    let r =
+      dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src_data ~pos:o
+        ~len:(e - o)
+    in
+    A.unsafe_set out_codes k (if r >= 0 then Int32.of_int r else -1l)
+  done
+
 let csr_add_degrees ~tails ~len ~deg =
   Engine_buffer.check_range tails ~pos:0 ~len;
   for i = 0 to len - 1 do

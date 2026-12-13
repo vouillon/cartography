@@ -757,6 +757,16 @@ let rice32_encode_zigzag values =
   | Ocaml -> Reference.rice32_encode_zigzag values
   | Rust -> Rust.rice32_encode_zigzag values
 
+let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data ~src_ends
+    ~src_ids ~len ~out_codes =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data
+        ~src_ends ~src_ids ~len ~out_codes
+  | Rust ->
+      Rust.dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data
+        ~src_ends ~src_ids ~len ~out_codes
+
 let csr_add_degrees ~tails ~len ~deg =
   match !impl with
   | Ocaml -> Reference.csr_add_degrees ~tails ~len ~deg

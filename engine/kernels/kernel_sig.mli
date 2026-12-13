@@ -1007,6 +1007,22 @@ module type S = sig
   val rice32_encode_zigzag : int array -> string
   (** Zigzag + blocked Rice32 encoder bit-exact with [Map_format.Rice32.encode_zigzag]. *)
 
+  val dict_probe_batch :
+    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_ends:Engine_buffer.int64s ->
+    base:int ->
+    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_ends:Engine_buffer.int64s ->
+    slots:Engine_buffer.int32s ->
+    src_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    src_ends:Engine_buffer.int64s ->
+    src_ids:Engine_buffer.int32s ->
+    len:int ->
+    out_codes:Engine_buffer.int32s ->
+    unit
+  (** Batch-probes [len] strings from [(src_data, src_ends)] at indices [src_ids.{0..len-1}],
+      writing matching destination codes ([>= 0]) or [-1l] on miss into [out_codes]. *)
+
   val csr_add_degrees :
     tails:Engine_buffer.int32s -> len:int -> deg:Engine_buffer.int32s -> unit
   (** Increments [deg.{tails.{i}}] for [i] in [0..len-1] (atomically under Rust). *)
