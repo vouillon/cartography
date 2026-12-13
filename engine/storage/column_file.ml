@@ -46,6 +46,11 @@ type encoded_page = {
   checksum : int;
 }
 
+let i32_zone = Some (Int64.of_int32 Int32.min_int, Int64.of_int32 Int32.max_int)
+
+let fast_zone (type a) (c : a Column.t) =
+  match Column.data c with Column.Ints32 _ -> i32_zone | _ -> None
+
 let encode_page ?(scratch = false) ?buf c =
   let words =
     match buf with
@@ -60,7 +65,7 @@ let encode_page ?(scratch = false) ?buf c =
     words;
     rows = Column.length c;
     nulls;
-    zone;
+    zone = (if scratch then fast_zone c else zone);
     checksum = (if scratch then 0 else Codec.checksum_v2 (Words.buffer words) ~pos:0 ~len:n);
   }
 
@@ -79,11 +84,6 @@ let write_encoded w p =
   Words.output w.oc p.words;
   w.written <- w.written + n;
   w.entries <- entry :: w.entries
-
-let i32_zone = Some (Int64.of_int32 Int32.min_int, Int64.of_int32 Int32.max_int)
-
-let fast_zone (type a) (c : a Column.t) =
-  match Column.data c with Column.Ints32 _ -> i32_zone | _ -> None
 
 let add w c =
   Words.clear w.scratch;

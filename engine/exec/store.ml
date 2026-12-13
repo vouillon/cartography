@@ -95,38 +95,84 @@ let disk t =
    1.9 GB outside the budget. *)
 let disk_chunk_bytes = 1 lsl 20
 
-let write_piece d (cols : Column.any array) =
+let write_encoded_piece d (cols : Column.any array) (pages : CF.encoded_page array) =
   let ws = Option.get d.writers in
-  Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
+  Array.iteri (fun j p -> CF.write_encoded ws.(j) p) pages;
   d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
   d.lengths <- columns_length cols :: d.lengths;
   d.count <- d.count + 1
 
-let write_chunk t (cols : Column.any array) =
-  let d = disk t in
+let write_piece d (cols : Column.any array) =
+  let ncols = Array.length cols in
+  if Engine_pool.Pool.parallel () && ncols > 1 then begin
+    let tasks =
+      Array.init (ncols - 1) (fun j ->
+          let (Column.Any c) = Array.unsafe_get cols (j + 1) in
+          Engine_pool.Pool.async (fun () -> CF.encode_page ~scratch:true c))
+    in
+    let (Column.Any c0) = Array.unsafe_get cols 0 in
+    let p0 = CF.encode_page ~scratch:true c0 in
+    let ws = Option.get d.writers in
+    CF.write_encoded ws.(0) p0;
+    for j = 1 to ncols - 1 do
+      CF.write_encoded ws.(j) (Engine_pool.Pool.await (Array.unsafe_get tasks (j - 1)))
+    done;
+    d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+    d.lengths <- columns_length cols :: d.lengths;
+    d.count <- d.count + 1
+  end
+  else begin
+    let ws = Option.get d.writers in
+    Array.iteri (fun j (Column.Any c) -> CF.add ws.(j) c) cols;
+    d.dicts <- Array.map (fun (Column.Any c) -> Column.dict c) cols :: d.dicts;
+    d.lengths <- columns_length cols :: d.lengths;
+    d.count <- d.count + 1
+  end
+
+let split_pieces (cols : Column.any array) =
   let n = columns_length cols and bytes = columns_bytes cols in
-  if bytes <= disk_chunk_bytes || n <= 1 then write_piece d cols
+  if bytes <= disk_chunk_bytes || n <= 1 then [ cols ]
   else begin
     (* Cut into pieces of equal rows, of about [disk_chunk_bytes] on average. *)
     let pieces = min n ((bytes + disk_chunk_bytes - 1) / disk_chunk_bytes) in
     let per = (n + pieces - 1) / pieces in
-    let pos = ref 0 in
+    let acc = ref [] and pos = ref 0 in
     while !pos < n do
       let len = min per (n - !pos) in
-      write_piece d (Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len)) cols);
+      acc := Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len)) cols :: !acc;
       pos := !pos + len
-    done
+    done;
+    List.rev !acc
   end
+
+let write_chunk t (cols : Column.any array) =
+  let d = disk t in
+  List.iter (write_piece d) (split_pieces cols)
 
 external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
 let spill_trim_counter = Atomic.make 0
 
-(* Moves the chunks held in memory to disk, freeing their reservation. *)
+(* Moves the chunks held in memory to disk, freeing their reservation. When several
+   pieces are spilled on the calling domain, encodes their pages in parallel across the
+   domain pool and writes them in strict FIFO order. *)
 let spill t =
   if not (List.is_empty t.mem) then begin
-    List.iter (write_chunk t) (List.rev t.mem);
+    let chunks = List.rev t.mem in
     t.mem <- [];
+    let d = disk t in
+    if Engine_pool.Pool.parallel () then begin
+      let pieces = Array.of_list (List.concat_map split_pieces chunks) in
+      let np = Array.length pieces in
+      if np > 1 then
+        Engine_pool.Pool.map_ordered ~n:np ~window:(2 * Engine_pool.Pool.domains ())
+          (fun k ->
+            let cols = Array.unsafe_get pieces k in
+            Array.map (fun (Column.Any c) -> CF.encode_page ~scratch:true c) cols)
+          (fun k pages -> write_encoded_piece d (Array.unsafe_get pieces k) pages)
+      else if np = 1 then write_piece d (Array.unsafe_get pieces 0)
+    end
+    else List.iter (write_chunk t) chunks;
     Scratch.release t.scratch t.mem_bytes;
     t.mem_bytes <- 0;
     match Settings.memory () with
