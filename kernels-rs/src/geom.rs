@@ -2134,6 +2134,137 @@ thread_local! {
     static SWEEP: RefCell<SweepState> = RefCell::new(SweepState::new());
 }
 
+#[inline(always)]
+fn locate_scaled_edge(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    px: i64,
+    py: i64,
+    inside: &mut bool,
+) -> bool {
+    let ymin = ay.min(by);
+    let ymax = ay.max(by);
+    if py >= ymin && py <= ymax {
+        let xmin = ax.min(bx);
+        let xmax = ax.max(bx);
+        if px >= xmin && px <= xmax && orient(ax, ay, bx, by, px, py) == 0 {
+            return true;
+        }
+        if (ay > py) != (by > py) && px <= xmax {
+            if px < xmin {
+                *inside = !*inside;
+            } else {
+                let o = orient(ax, ay, bx, by, px, py);
+                if (ay < by && o > 0) || (ay > by && o < 0) {
+                    *inside = !*inside;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn locate_scaled_i32_avx2(xs: &[i32], ys: &[i32], s: i64, px: i64, py: i64) -> i32 {
+    use std::arch::x86_64::*;
+    let n = xs.len();
+    let mut inside = false;
+    // y values strictly > py_hi have s*y > py; y values strictly < py_lo have s*y < py.
+    // For s in {1, 2} and i32 y, clamp bounds cleanly to i32.
+    let (y_gt, y_lt) = if s == 1 {
+        if py > i32::MAX as i64 || py < i32::MIN as i64 {
+            return 0;
+        }
+        (py as i32, py as i32)
+    } else {
+        // s == 2: 2*y > py <=> y > floor(py / 2); 2*y < py <=> y < ceil(py / 2)
+        let lo = py.div_euclid(2);
+        let hi = (py + 1).div_euclid(2);
+        if lo > i32::MAX as i64 || hi < i32::MIN as i64 {
+            return 0;
+        }
+        (lo.clamp(i32::MIN as i64, i32::MAX as i64) as i32, hi.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+    };
+    let v_gt = _mm256_set1_epi32(y_gt);
+    let v_lt = _mm256_set1_epi32(y_lt);
+    let xptr = xs.as_ptr();
+    let yptr = ys.as_ptr();
+    let mut i = 0usize;
+    while i + 9 <= n {
+        // Check 8 consecutive edges (i..i+8), touching vertices i..=i+8.
+        let y0 = unsafe { _mm256_loadu_si256(yptr.add(i) as *const __m256i) };
+        let y1 = unsafe { _mm256_loadu_si256(yptr.add(i + 1) as *const __m256i) };
+        let all_above = _mm256_and_si256(_mm256_cmpgt_epi32(y0, v_gt), _mm256_cmpgt_epi32(y1, v_gt));
+        let all_below = _mm256_and_si256(_mm256_cmpgt_epi32(v_lt, y0), _mm256_cmpgt_epi32(v_lt, y1));
+        let skip = _mm256_or_si256(all_above, all_below);
+        let mut active = (!_mm256_movemask_ps(_mm256_castsi256_ps(skip))) & 0xFF;
+        while active != 0 {
+            let bit = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let k = i + bit;
+            let ax = (unsafe { *xptr.add(k) } as i64) * s;
+            let ay = (unsafe { *yptr.add(k) } as i64) * s;
+            let bx = (unsafe { *xptr.add(k + 1) } as i64) * s;
+            let by = (unsafe { *yptr.add(k + 1) } as i64) * s;
+            if locate_scaled_edge(ax, ay, bx, by, px, py, &mut inside) {
+                return 1;
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        let j = if i + 1 < n { i + 1 } else { 0 };
+        let ax = (unsafe { *xptr.add(i) } as i64) * s;
+        let ay = (unsafe { *yptr.add(i) } as i64) * s;
+        let bx = (unsafe { *xptr.add(j) } as i64) * s;
+        let by = (unsafe { *yptr.add(j) } as i64) * s;
+        if locate_scaled_edge(ax, ay, bx, by, px, py, &mut inside) {
+            return 1;
+        }
+        i += 1;
+    }
+    if inside { 2 } else { 0 }
+}
+
+/// Exact point-in-ring crossing test on scaled (`s` = 1 or 2) `i32` coordinates.
+/// Returns: 0 = Outside, 1 = Boundary, 2 = Inside.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_locate_scaled_i32(
+    xs_ptr: *const i32,
+    ys_ptr: *const i32,
+    n: usize,
+    s: i64,
+    px: i64,
+    py: i64,
+) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let xs = unsafe { std::slice::from_raw_parts(xs_ptr, n) };
+    let ys = unsafe { std::slice::from_raw_parts(ys_ptr, n) };
+    #[cfg(target_arch = "x86_64")]
+    if n >= 16 && (s == 1 || s == 2) && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { locate_scaled_i32_avx2(xs, ys, s, px, py) };
+    }
+    let mut inside = false;
+    let mut ax = (unsafe { *xs.get_unchecked(0) } as i64) * s;
+    let mut ay = (unsafe { *ys.get_unchecked(0) } as i64) * s;
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 };
+        let bx = (unsafe { *xs.get_unchecked(j) } as i64) * s;
+        let by = (unsafe { *ys.get_unchecked(j) } as i64) * s;
+        if locate_scaled_edge(ax, ay, bx, by, px, py, &mut inside) {
+            return 1;
+        }
+        ax = bx;
+        ay = by;
+    }
+    if inside { 2 } else { 0 }
+}
+
 /// Ring self-intersection on OCaml tagged `int array`s (already deduplicated).
 /// `budget < 0` means default budget. Returns: 0 = Some false, 1 = Some true, -1 = None.
 #[unsafe(no_mangle)]
@@ -4060,6 +4191,75 @@ mod small_self_intersect_tests {
             };
             assert!(written >= 0);
             assert_eq!(&out_fast[..written as usize], &expected[..], "mismatch case={case} n={}", xs.len());
+        }
+    }
+
+    #[test]
+    fn locate_scaled_matches_reference() {
+        let mut seed: u64 = 0x517cc1b727220a95;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let ref_locate = |xs: &[i32], ys: &[i32], s: i64, px: i64, py: i64| -> i32 {
+            let n = xs.len();
+            let mut inside = false;
+            for i in 0..n {
+                let j = if i + 1 < n { i + 1 } else { 0 };
+                let ax = (xs[i] as i64) * s;
+                let ay = (ys[i] as i64) * s;
+                let bx = (xs[j] as i64) * s;
+                let by = (ys[j] as i64) * s;
+                let on_seg = ax.min(bx) <= px && px <= ax.max(bx)
+                    && ay.min(by) <= py && py <= ay.max(by)
+                    && orient(ax, ay, bx, by, px, py) == 0;
+                if on_seg {
+                    return 1;
+                }
+                if (ay > py) != (by > py) {
+                    let o = orient(ax, ay, bx, by, px, py);
+                    if (ay < by && o > 0) || (ay > by && o < 0) {
+                        inside = !inside;
+                    }
+                }
+            }
+            if inside { 2 } else { 0 }
+        };
+        for case in 0..300 {
+            let n = 3 + (next_u64() as usize % 120);
+            let mut xs = Vec::with_capacity(n);
+            let mut ys = Vec::with_capacity(n);
+            for i in 0..n {
+                let a = (i as f64) * std::f64::consts::TAU / (n as f64);
+                let rad = 20.0 + (next_u64() % 180) as f64;
+                xs.push((rad * a.cos()).round() as i32);
+                ys.push((rad * a.sin()).round() as i32);
+            }
+            for _ in 0..20 {
+                let s = if next_u64() % 2 == 0 { 1 } else { 2 };
+                let (px, py) = match next_u64() % 4 {
+                    0 => {
+                        let k = next_u64() as usize % n;
+                        ((xs[k] as i64) * s, (ys[k] as i64) * s)
+                    }
+                    1 => {
+                        let k = next_u64() as usize % n;
+                        let k2 = (k + 1) % n;
+                        if s == 2 {
+                            (xs[k] as i64 + xs[k2] as i64, ys[k] as i64 + ys[k2] as i64)
+                        } else {
+                            ((xs[k] as i64 + xs[k2] as i64) / 2, (ys[k] as i64 + ys[k2] as i64) / 2)
+                        }
+                    }
+                    _ => (
+                        ((next_u64() % 500) as i64 - 250) * s + ((next_u64() % 3) as i64 - 1),
+                        ((next_u64() % 500) as i64 - 250) * s + ((next_u64() % 3) as i64 - 1),
+                    ),
+                };
+                let exp = ref_locate(&xs, &ys, s, px, py);
+                let got = unsafe { osmk_locate_scaled_i32(xs.as_ptr(), ys.as_ptr(), n, s, px, py) };
+                assert_eq!(got, exp, "case={case} n={n} s={s} p=({px},{py})");
+            }
         }
     }
 }

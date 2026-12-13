@@ -17,6 +17,9 @@ extern int32_t osmk_ring_self_intersects_tagged(
 extern int32_t osmk_ring_self_intersects_i32(
     const int32_t *xs, const int32_t *ys, uintptr_t n0, int64_t budget);
 
+extern int32_t osmk_locate_scaled_i32(
+    const int32_t *xs, const int32_t *ys, uintptr_t n, int64_t s, int64_t px, int64_t py);
+
 extern uintptr_t osmk_simplify_line(
     const int32_t *xs, const int32_t *ys, uintptr_t n, double tol2, intptr_t *out_tagged);
 
@@ -179,6 +182,23 @@ intnat caml_osmg_ring_self_intersects_i32(value xs, value ys, intnat budget)
 value caml_osmg_ring_self_intersects_i32_byte(value xs, value ys, value budget)
 {
   return Val_long(caml_osmg_ring_self_intersects_i32(xs, ys, Long_val(budget)));
+}
+
+intnat caml_osmg_locate_scaled_i32(value xs, value ys, intnat s, intnat px, intnat py)
+{
+  intnat n = Caml_ba_array_val(xs)->dim[0];
+  if (n <= 0) return 0;
+  return (intnat)osmk_locate_scaled_i32(
+      (const int32_t *)Caml_ba_data_val(xs),
+      (const int32_t *)Caml_ba_data_val(ys),
+      (uintptr_t)n, (int64_t)s, (int64_t)px, (int64_t)py);
+}
+
+value caml_osmg_locate_scaled_i32_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_locate_scaled_i32(
+      argv[0], argv[1], Long_val(argv[2]), Long_val(argv[3]), Long_val(argv[4])));
 }
 
 /* ---- Simplify ---- */

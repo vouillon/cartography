@@ -91,27 +91,20 @@ let between (a : int) (b : int) (c : int) = if a <= b then a <= c && c <= b else
 let on_segment px py ax ay bx by =
   between ax bx px && between ay by py && orient ax ay bx by px py = 0
 
+external rust_locate_scaled_i32 :
+  Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  = "caml_osmg_locate_scaled_i32_byte" "caml_osmg_locate_scaled_i32"
+[@@noalloc]
+
 (* Crossing number on the ring scaled by [s] (1 or 2), against point (px, py)
    given in scaled coordinates. Half-open rule on y; exact orientation. *)
-let locate_scaled s c px py =
-  let n = C.length c in
-  if n = 0 then Outside
-  else begin
-    let inside = ref false and boundary = ref false in
-    let i = ref 0 in
-    while (not !boundary) && !i < n do
-      let j = if !i + 1 = n then 0 else !i + 1 in
-      let ax = s * C.x c !i and ay = s * C.y c !i in
-      let bx = s * C.x c j and by = s * C.y c j in
-      if on_segment px py ax ay bx by then boundary := true
-      else if not (Bool.equal (ay > py) (by > py)) then begin
-        let o = orient ax ay bx by px py in
-        if (ay < by && o > 0) || (ay > by && o < 0) then inside := not !inside
-      end;
-      incr i
-    done;
-    if !boundary then Boundary else if !inside then Inside else Outside
-  end
+let locate_scaled s (c : C.t) px py =
+  if C.length c = 0 then Outside
+  else
+    match rust_locate_scaled_i32 c.xs c.ys s px py with
+    | 0 -> Outside
+    | 1 -> Boundary
+    | _ -> Inside
 
 let point_in_ring c x y = locate_scaled 1 c x y
 let midpoint_in_ring c ax ay bx by = locate_scaled 2 c (ax + bx) (ay + by)
