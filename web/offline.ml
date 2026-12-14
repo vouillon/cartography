@@ -303,6 +303,8 @@ type plan = {
   page_items : item list;  (** Pages of the index file (M10). *)
   map_items : item list;
   routing_items : item list;
+  dem_url : string;
+  dem_items : item list;
   box : float array;  (** lon0, lat0, lon1, lat1 *)
   bytes : float;  (** The region's chunks, in all. *)
   missing : float;  (** Of which not stored yet. *)
@@ -324,15 +326,19 @@ let pages_of (m : Map_manifest.t) box =
   |> List.sort_uniq compare
 
 (* The pages of the view first (they name its chunks), then the plan. *)
-let rec plan store (cam : Camera.t) pages (routing : Routing.t option) =
+let rec plan store (cam : Camera.t) pages (routing : Routing.t option) dem =
   let x0, y0, x1, y1 = view_box cam in
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
   Map_pages.load pages ps
-  |> Promise.map (fun () -> plan_loaded store m ps (x0, y0, x1, y1) box routing)
+  |> Promise.then_ (fun () ->
+      match dem with None -> Promise.resolve None | Some p -> p)
+  |> Promise.map (fun source ->
+      plan_loaded store m ps (x0, y0, x1, y1) box routing source)
 
-and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
+and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing
+    source =
   let page_items =
     List.map
       (fun p ->
@@ -388,7 +394,16 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
                 { key = c.keys.(ch); offset = off; length = len }))
     | None -> []
   in
-  let all = page_items @ map_items @ routing_items in
+  let dem_url, dem_items =
+    match source with
+    | None -> ("", [])
+    | Some d ->
+        let url, blobs = Dem_source.region d m.frame box in
+        ( url,
+          List.map (fun (key, offset, length) -> { key; offset; length }) blobs
+        )
+  in
+  let all = page_items @ map_items @ routing_items @ dem_items in
   let sum l = List.fold_left (fun a it -> a +. float it.length) 0. l in
   let f = m.frame in
   let lon x = Mercator.lon_of_x (x +. f.origin_x)
@@ -397,6 +412,8 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
     page_items;
     map_items;
     routing_items;
+    dem_url;
+    dem_items;
     box =
       [|
         lon x0; Float.min (lat y0) (lat y1); lon x1; Float.max (lat y0) (lat y1);
@@ -432,13 +449,16 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   let t0 = now () in
   let tag = Printf.sprintf "download-%s-%.0f" name t0 in
   let keys =
-    List.map (fun it -> it.key) (p.page_items @ p.map_items @ p.routing_items)
+    List.map
+      (fun it -> it.key)
+      (p.page_items @ p.map_items @ p.routing_items @ p.dem_items)
   in
   let done_bytes = ref 0. and fetched = ref 0. in
   let jobs =
     (* The pages were loaded for the plan, through the store: normally there already. *)
     (requests store ~url:index_url ~gap:4096 p.page_items
     @ requests store ~url:data_url ~gap:(32 * 1024) p.map_items
+    @ requests store ~url:p.dem_url ~gap:0 p.dem_items
     @
     match Option.bind routing Routing.cells with
     | Some c -> requests store ~url:c.chunks_url ~gap:16384 p.routing_items
@@ -477,7 +497,7 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   |> Promise.catch (fun e ->
       Store.unpin store ~tag |> Promise.map (fun () -> Error (error_text e)))
 
-let install_regions ~cam ~map_url ~data_url pages ~routing =
+let install_regions ~cam ~map_url ~data_url pages ~routing ~dem =
   match !store with
   | None -> ()
   | Some store ->
@@ -525,15 +545,18 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
           show size false;
           set_text "looking up the view's chunks…";
           ignore
-            (plan store cam pages (routing ())
+            (plan store cam pages (routing ()) dem
             |> Promise.map (fun p ->
                 current := Some p;
                 set_text
                   (Printf.sprintf
-                     "%d map + %d routing chunks: %.1f MB to download (%.1f MB \
-                      in all)"
+                     "%d map + %d routing%s chunks · %.1f MB to download (%.1f \
+                      MB in all)"
                      (List.length p.map_items)
                      (List.length p.routing_items)
+                     (if Option.is_some dem then
+                        Printf.sprintf " + %d terrain" (List.length p.dem_items)
+                      else "")
                      (mb p.missing) (mb p.bytes));
                 show go true;
                 show cancel true)
@@ -579,7 +602,7 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
         (inj
            (Js.wrap_callback (fun () ->
                 Promise.to_any
-                  (plan store cam pages (routing ())
+                  (plan store cam pages (routing ()) dem
                   |> Promise.map (fun p ->
                       inj
                         (Js.Unsafe.obj
@@ -588,10 +611,12 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
                                inj
                                  (List.length p.page_items
                                 + List.length p.map_items
-                                 + List.length p.routing_items) );
+                                 + List.length p.routing_items
+                                 + List.length p.dem_items) );
                              ("pages", inj (List.length p.page_items));
                              ("mapChunks", inj (List.length p.map_items));
                              ("routingChunks", inj (List.length p.routing_items));
+                             ("demChunks", inj (List.length p.dem_items));
                              ("bytes", num p.bytes);
                              ("missingBytes", num p.missing);
                              ( "box",
@@ -603,7 +628,7 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
         (inj
            (Js.wrap_callback (fun name ->
                 Promise.to_any
-                  (plan store cam pages (routing ())
+                  (plan store cam pages (routing ()) dem
                   |> Promise.then_ (fun p ->
                       download store p ~name:(Js.to_string name) ~map_url
                         ~data_url ~index_url ~routing:(routing ())

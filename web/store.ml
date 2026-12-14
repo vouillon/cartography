@@ -281,15 +281,15 @@ let fetch_network url =
              (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
       else r##arrayBuffer)
 
-let fetch_manifest store url =
+let fetch_manifest ?(load = fetch_network) store url =
   match store with
   | None ->
-      fetch_network url
+      load url
       |> Promise.map (fun buf ->
           { buf; origin = Network; identity = ""; previous = None })
   | Some t ->
       let key = absolute url in
-      fetch_network url
+      load url
       |> Promise.then_
            ~on_error:(fun e ->
              request t [ ("op", str "manifest"); ("url", str key) ]

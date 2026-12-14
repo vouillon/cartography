@@ -118,6 +118,7 @@ let draw_scene app =
   | Pack (r, _) -> Renderer.draw r app.cam
   | Chunked (r, l) ->
       Chunk_loader.update l app.cam;
+      Option.iter (fun d -> Relief.update d app.frame app.cam) app.relief;
       let labels =
         Option.map
           (fun ll ->
@@ -568,6 +569,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
           |]
       in
       set "settled" settled;
+      Option.iter
+        (fun d ->
+          set "demStats" (f (Js.wrap_callback (fun () -> Relief.stats d))))
+        app.relief;
       set "decoder" (f (Js.string (decoder_name r)));
       set "setTier"
         (f
@@ -1020,7 +1025,12 @@ let start_map hud url buf ~fetch_ms ~routing =
   in
   let relief =
     Option.map
-      (fun url -> Relief.create gl ~store:!Offline.store ~url ~on_change)
+      (fun url ->
+        let capacity =
+          Option.bind (param "demslots") int_of_string_opt
+          |> Option.value ~default:128 |> max 1 |> min 256
+        in
+        Relief.create gl ~store:!Offline.store ~url ~capacity ~on_change)
       (param "dem")
   in
   let a =
@@ -1034,7 +1044,8 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* M8: the manifest's chunks for the offline store, the region download panel. *)
   Offline.register_map ~url pages;
   Offline.install_regions ~cam:a.cam ~map_url:url ~data_url pages
-    ~routing:(fun () -> Option.map Route_ui.routing a.route)
+    ~dem:(Option.map Relief.directory relief) ~routing:(fun () ->
+      Option.map Route_ui.routing a.route)
 
 let fetch_buffer url =
   Fetch.fetch (Js.string url)

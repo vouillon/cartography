@@ -2,6 +2,7 @@
 """Build a small, lossless DEMPACK1 from local, datum-matched DEMs in metres."""
 
 import argparse
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import numpy as np
 from osgeo import gdal
 
 WORLD = 2 * math.pi * 6378137
-LIMIT = 128
+LIMIT = 1024  # One uncompressed 16 KiB leaf, independent of GPU capacity
 
 
 def tile_id(z, x, y):
@@ -107,9 +108,12 @@ def archive(blobs, lo, hi):
             entries.append([key, 1, ref])
     leaf = b"".join(struct.pack("<IIQ", *e) for e in entries)
     root = struct.pack("<IIII", entries[0][0], 0, len(leaf), len(entries))
-    header = struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 0, 1,
-                         64, 80, 80+len(leaf), len(data), len(blobs), len(offsets), 0)
-    return header + root + leaf + data
+    # Flag bit 1 (mask 2): SHA-256/128 keys for the offline store, indexed
+    # by first occurrence, once per distinct blob. Keep offsets data-relative.
+    hashes = b"".join(hashlib.sha256(blob).digest()[:16] for blob in offsets)
+    header = struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 2, 1,
+                         64, 80, 80+len(leaf)+len(hashes), len(data), len(blobs), len(offsets), 0)
+    return header + root + leaf + hashes + data
 
 
 def main():

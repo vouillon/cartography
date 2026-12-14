@@ -1,15 +1,27 @@
 // With the Liechtenstein example in web/README.md, from the repository root:
-// node web/test/relief.mjs _build-web/default/web
+// node web/test/relief.mjs _build-web/default/web [data/another.dempack]
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createHash} from 'node:crypto';
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {Cdp, evaluate, openPage, sleep, start, stop} from './cdp.mjs';
+import {directory} from '../dem_worker.js';
 
 const port = process.env.PORT || '8953';
-const server = spawn('python3', ['web/serve.py', process.argv[2], '--port', port], {stdio: 'inherit'});
+const site = process.argv[2];
+const file = process.argv[3] || 'data/liechtenstein.dempack';
+const bytes = Uint8Array.from(readFileSync(join(site, file)));
+const {tiles, blobs} = directory(bytes.buffer);
+const work = mkdtempSync(join(tmpdir(), 'osm-ng-dem-'));
+const log = join(work, 'http.log');
+const server = spawn('python3', ['web/serve.py', site, '--port', port, '--log', log], {stdio: 'inherit'});
 const base = 'http://127.0.0.1:' + port + '/?map=data/liechtenstein.map&routing=0&view=9.568,47.119,14.4';
 const tried = [];
+const requests = () => readFileSync(log, 'utf8').trim().split('\n')
+  .filter(line => line.startsWith('GET /' + file + ' '));
 let browser;
 try {
   browser = await start({}, tried);
@@ -17,32 +29,98 @@ try {
   assert.equal(server.exitCode, null);
   const cdp = new Cdp(browser.ws);
   await cdp.open();
-  async function frame(query, online) {
-    const page = await openPage(cdp, base + query, {width: 800, height: 600, timeout_ms: 15000});
+  async function frame(query, online, {pan = false, zoom = false} = {}) {
+    const startView = zoom ? base.replace('14.4', '11.5') : base;
+    const page = await openPage(cdp, startView + query, {width: 800, height: 600, timeout_ms: 15000});
     const ev = expr => evaluate(cdp, page.sessionId, expr);
+    const pixels = async () => createHash('sha256').update(await ev('__map.readCanvas().rgba')).digest('hex');
     assert.equal(page.state, 'ready', JSON.stringify(page.errors));
     assert(await ev('__map.settled(15000)'));
-    if (online) {
+    if (zoom) {
+      // Inspect the first frame synchronously before the worker can reply.
+      const first = await ev('(__map.setView(9.568,47.119,14.4), __map.demStats())');
+      assert.equal(first.fallbacks, 2);
+      assert(await ev('__map.settled(15000)'));
+      assert.equal(await ev('__map.demStats().fallbacks'), 0);
+    }
+    if (online && !query.includes('store=0')) {
       await ev('__map.storeIdle()');
       for (let i=0; i<100 && !await ev('__map.shellCached'); i++) await sleep(50);
       assert(await ev('__map.shellCached'));
-      assert.deepEqual(page.errors, []);
     }
-    const hash = createHash('sha256').update(await ev('__map.readCanvas().rgba')).digest('hex');
+    const hash = await pixels();
+    if (pan) {
+      // The starting view straddles a z12 boundary. Only these two blobs
+      // should be fetched, coalesced if consecutive in the archive.
+      const stats = await ev('__map.demStats()');
+      assert.equal(stats.visible, 2);
+      assert.equal(stats.resident, 2);
+      const initial = requests();
+      if (bytes[13] === 2) {
+        const first = tiles.filter(t => t.z === 12 && (t.x === 2156 || t.x === 2157) && t.y === 1438);
+        const ranges = initial.map(line => {
+          const [, , range, status, sent] = line.split(' ');
+          assert.equal(status, '206');
+          const start = Number(range.match(/^bytes=(\d+)-/)[1]);
+          return [start, start + Number(sent)];
+        });
+        const prefix = new DataView(bytes.buffer).getUint32(32, true);
+        const expected = first.map(t => blobs[t.index]);
+        const payload = ranges.filter(([start]) => start >= prefix);
+        for (const {offset, len} of expected)
+          assert(payload.some(([start,end]) => start <= offset && end >= offset + len));
+        const total = ranges.reduce((sum,[a,b]) => sum + b - a, 0);
+        assert.equal(total, 64 + prefix + expected.reduce((sum,b) => sum + b.len, 0));
+        console.log('Initial DEM bytes:', total, 'of', bytes.length, 'in', initial.length, 'ranges');
+      }
+      const move = async (lon, lat) => {
+        await ev(`__map.setView(${lon},${lat},14.4)`);
+        assert(await ev('__map.settled(15000)'));
+        await ev('__map.storeIdle()');
+        assert((await ev('__map.demStats().resident')) <= 4);
+      };
+      await move(9.47, 47.216);
+      await move(9.60, 47.216);
+      assert((await ev('__map.demStats().evictions')) > 0);
+      const before = requests().length;
+      await move(9.568, 47.119);
+      assert.equal(await pixels(), hash);
+      assert.equal(requests().length, before, 'evicted tiles should come from OPFS');
+      if (bytes[13] === 2) {
+        const plan = await ev('__map.regionPlan()');
+        // Two z12 blobs and their z11 and z10 parents.
+        assert.equal(plan.demChunks, 4);
+        const result = await ev('__map.downloadRegion("Steg")');
+        assert(result.ok, result.error);
+        await ev('__map.storeCap(0); __map.storeIdle()');
+        const stored = await ev('__map.store(true)');
+        const keys = new Set(stored.keys);
+        assert.equal(blobs.filter(b => keys.has(b.key)).length, 4);
+        assert.equal((await ev('__map.regionPlan()')).missingBytes, 0);
+        console.log('Region kept all four DEM blobs under a zero cache budget.');
+      }
+    }
+    if (online) assert.deepEqual(page.errors, []);
     assert.deepEqual(await ev('__map.errors()'), []);
     await page.detach();
     return hash;
   }
-  const query = '&dem=data/liechtenstein.dempack';
-  const terrain = await frame(query, true);
+  const query = '&dem=' + file + '&demslots=4';
+  const terrain = await frame(query, true, {pan: true});
   assert.notEqual(terrain, await frame('', true));
+  assert.equal(terrain, await frame('&dem=' + file + '&store=0', true));
+  // Label atlas placement can change rounding by one channel value after
+  // a zoom, even on a vector-only map. Isolate terrain for this comparison.
+  const noLabels = '&dem=' + file + '&store=0&labels=0';
+  assert.equal(await frame(noLabels, true), await frame(noLabels, true, {zoom: true}));
   assert.notEqual(await frame(query + '&target=js', true), await frame('&target=js', true));
   const exited = once(server, 'exit');
   server.kill();
   await exited;
   assert.equal(await frame(query, false), terrain);
-  console.log('Relief changes the view. Online and offline terrain pixels match.');
+  console.log('Relief changes the view. Cold, evicted, store-disabled and offline terrain pixels match.');
 } finally {
   if (server.exitCode === null && !server.killed) server.kill();
   if (browser) await stop(browser);
+  rmSync(work, {recursive: true, force: true});
 }

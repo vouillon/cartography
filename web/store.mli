@@ -1,18 +1,19 @@
 (** The offline store (M8), seen from the page: a dedicated worker
     ([web/store_worker.js], which documents the layout on disk and the crash
-    safety) keeping map chunks, label chunks, routing chunks and manifests in
-    the origin private file system (OPFS), keyed by content hash.
+    safety) keeping map chunks, label chunks, routing chunks, terrain blobs and
+    manifests in the origin private file system (OPFS), keyed by content hash.
 
     {b Keys.} A map or label chunk (or a page of a map's index file) is ["m"]
     followed by the BLAKE2b-128 of its bytes in hex (manifest versions 6 and 7),
     or ["s"] followed by their SHA-256/128 (version 8, December 11, 2026), as
-    its manifest gives it ({!map_key}); a routing chunk is ["r"] followed by the
-    hash64 of its bytes ({!routing_key}). The first letter names the hash
-    function the worker checks the bytes with. A key names exactly one content:
-    a cached chunk is valid for every manifest naming its key, and a regenerated
-    map, whose manifest names other keys, can never be drawn with old chunks. A
-    map rebuilt with the other hash names keys of the other letter: none of its
-    old files is reused (they are evicted as usual).
+    its manifest gives it ({!map_key}). Terrain blobs use ["s"] with the same
+    SHA-256/128 scheme. A routing chunk is ["r"] followed by the hash64 of its
+    bytes ({!routing_key}). The first letter names the hash function the worker
+    checks the bytes with. A key names exactly one content: a cached chunk is
+    valid for every manifest naming its key, and a regenerated map, whose
+    manifest names other keys, can never be drawn with old chunks. A map rebuilt
+    with the other hash names keys of the other letter: none of its old files is
+    reused (they are evicted as usual).
 
     {b Verification.} Bytes are stored only after the worker checked their hash
     against their key ({!fetch}, {!put}). {!fetch} goes through the worker for
@@ -110,11 +111,17 @@ type manifest = {
   previous : string option;  (** The identity stored before, if different. *)
 }
 
-val fetch_manifest : t option -> string -> manifest Promise.t
+val fetch_manifest :
+  ?load:(string -> Typed_array.arrayBuffer Js.t Promise.t) ->
+  t option ->
+  string ->
+  manifest Promise.t
 (** The manifest at a URL: fetched from the network when it answers (its copy in
     the store replaced, atomically, when its identity changed); otherwise
     (network error or an HTTP error) the copy stored at the last online visit.
-    Rejected when neither is available. Without a store: the network only. *)
+    Rejected when neither is available. Without a store: the network only.
+    [load] overrides the network read, for a manifest embedded as a prefix of a
+    larger archive. *)
 
 val dataset : t -> url:string -> identity:string -> string list -> int Promise.t
 (** Keys the manifest at [url] (of this identity) names. With the identity

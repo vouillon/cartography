@@ -61,7 +61,7 @@ time to issue a frame (last 60 frames), and the load timings.
 
 Add `&dem=data/liechtenstein.dempack` to a chunked map URL. The layer is
 optional. Without it, the viewer makes no terrain requests. With it, the
-viewer loads one small pack, draws hillshade and contours between landcover
+viewer streams visible tiles, draws hillshade and contours between landcover
 and water, and reuses the highest available grid at closer zooms. Minor
 intervals are 100 m from z9, 50 m from z11, 20 m from z13 and 10 m from z15.
 Every fifth contour is heavier. Below z9 only hillshade is drawn.
@@ -87,7 +87,9 @@ web/serve.sh
 
 Open [the Rhine valley](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.553,47.135,12.5&routing=0)
 or [the slopes near Steg](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.568,47.119,14.4&routing=0).
-This example produced 48 tiles across z10–12 and 2,279,974 bytes.
+This example produced 48 tiles across z10–12 and 2,280,742 bytes. On a
+cold load at Steg (800×600 CSS pixels), the header, directory and two
+adjacent tiles took three requests and 92,258 bytes in total.
 Map © OpenStreetMap contributors. Elevation produced using Copernicus
 WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH
 2014–2018 provided under COPERNICUS by the European Union and ESA. All
@@ -110,16 +112,37 @@ rights reserved.
   one uncompressed DEMPACK1 leaf in Hilbert order, deduplicates identical
   blobs and stores constant elevations inline. The example uses a single
   local process per tile for encoding.
-- The builder limits the mosaic to 32 million samples and the pack to 128
-  tiles. The worker reads the whole directory and decodes each unique blob
-  once with scalar Wasm. The viewer uploads up to four R16UI slices per
-  frame and shows the layer when all are ready. At most 17.3 MB of texture
-  storage is needed. There is no range streaming, eviction, multi-pack
-  fallback, lossy profile or contour labelling yet.
-- With the default store and service worker on localhost or HTTPS, the pack
-  is saved whole by URL like a manifest in OPFS, separately from the region
-  download and chunk eviction budget. After the first complete load, the
-  same view can be reloaded offline. The usual vector coverage rules apply.
+- The regional builder limits the mosaic to 32 million samples and the
+  directory to 1,024 logical tiles. The directory is always resident.
+  The viewer does not yet support multiple leaves, multiple packs,
+  lossy profiles or contour labelling.
+
+### Streaming and offline use
+
+The builder sets header flag bit 1 (mask `0x02`), a local extension to
+DEMPACK1. After the leaf and before `data_offset`, each unique blob has a
+16-byte key (the first 16 bytes of SHA-256, in first-seen order). Blob
+offsets remain relative to `data_offset`. The updated viewer also reads
+older packs without keys. Those packs and servers that ignore HTTP Range
+use a whole-file download. Rebuild old packs to enable streaming.
+
+The viewer reads the 64-byte header to size the directory, then reads the
+prefix ending just before `data_offset`. Adjacent visible blobs are fetched
+together, up to 1 MiB per range. On localhost or HTTPS the default offline
+store checks blob hashes and caches the directory by URL and the blobs
+by content. Visited tiles share the map's eviction budget. **Offline
+region downloads** also pin the terrain intersecting the view at every
+stored zoom. Reopen with the same `dem=` URL. With `store=0`, terrain is
+read directly from the network without hash verification or persistence.
+
+The Wasm worker decodes on demand. A frame uploads up to four R16UI
+slices before drawing, keeping visible tiles in a GPU LRU. A resident
+ancestor can fill a quad until the finer tile arrives. `demslots=N`
+sets the capacity (1–256, default 128 or 17.3 MB, capped by the number of
+unique blobs). The viewer steps down to a coarser level if needed to fit
+the view. If even the lowest level exceeds capacity the layer is hidden.
+`__map.demStats()` reports visible tiles, resident slices, cumulative
+evictions and quads drawn from ancestors in the last frame.
 
 Run the checks from the repository root. The last two use the example
 above, Node 22+ and, for the offline comparison, headless Chrome.

@@ -75,12 +75,14 @@ val install_regions :
   data_url:string ->
   Map_pages.t ->
   routing:(unit -> Routing.t option) ->
+  dem:Dem_source.t option Promise.t option ->
   unit
 (** The region panel and the hooks [__map.regionPlan()] (a promise of what a
     download of the view would fetch:
-    [{ keys, bytes, missingBytes, pages, mapChunks, routingChunks }]; the view's
-    index pages, of every tier, are loaded first, and are part of the region),
-    [__map.downloadRegion(name)] (a promise of
+    [{ keys, bytes, missingBytes, pages, mapChunks, routingChunks, demChunks }];
+    the view's index pages, of every tier, are loaded first, and are part of the
+    region), [__map.downloadRegion(name)] (a promise of
     [{ ok, error, bytes, fetched, ms }]) and [__map.regions()] (a promise of the
     stored regions). Nothing without a store. [routing ()]: the router, if any
-    (a cell pack registered by {!register_routing}). *)
+    (a cell pack registered by {!register_routing}). With [dem], the plan
+    includes overlapping terrain blobs at all native zooms. *)

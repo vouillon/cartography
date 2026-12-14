@@ -6,10 +6,12 @@ open Map_format
 let vertex =
   {|#version 300 es
 uniform vec4 u_bounds;
+uniform vec3 u_uv; // offset and scale within the resident ancestor
 out vec2 uv;
 void main() {
-  uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-  gl_Position = vec4(mix(u_bounds.xy, u_bounds.zw, uv), 0., 1.);
+  vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  uv = u_uv.xy + u_uv.z * corner;
+  gl_Position = vec4(mix(u_bounds.xy, u_bounds.zw, corner), 0., 1.);
 }
 |}
 
@@ -89,169 +91,267 @@ void main() {
 }
 |}
 
-type tile = {
-  z : int;
-  x : int;
-  y : int;
-  slot : int;
-  base : float;
-  step : float;
-}
+module Lru = Chunk_policy.Lru
+module Int_tbl = Hashtbl.Make (Int)
+
+type resident = { slot : int; base : float; step : float }
+
+type status =
+  | Missing
+  | Pending
+  | Queued of Dem_source.decoded
+  | Resident of resident
+  | Failed
 
 type layer = {
+  source : Dem_source.t;
   program : WebGL.program Js.t;
   texture : WebGL.texture Js.t;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
+  uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   height : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `vec3 ] WebGL.uniformLocation Js.t;
   style : [ `vec3 ] WebGL.uniformLocation Js.t;
   slot : int WebGL.uniformLocation Js.t;
-  tiles : tile array;
-  lo : int;
-  hi : int;
+  capacity : int;
+  lru : int Lru.t;
+  states : status array;
+  wanted : bool array;
+  lookup : int Int_tbl.t array;
+  mutable pending : int;
+  mutable visible : Dem_source.tile list;
+  mutable evictions : int;
+  mutable fallbacks : int;
 }
 
 type state = Loading | Loaded of layer | Empty
-type t = { gl : Gl.ctx; mutable state : state; on_change : unit -> unit }
 
-let settled t = t.state != Loading
-let ready t = match t.state with Loaded _ -> true | _ -> false
-let field o name = Js.Unsafe.get o (Js.string name)
-let number o name = Js.float_of_number (field o name)
-let int o name = int_of_float (number o name)
+type t = {
+  gl : Gl.ctx;
+  mutable state : state;
+  directory : Dem_source.t option Promise.t;
+  on_change : unit -> unit;
+  mutable settled : bool;
+}
 
-let upload t msg =
-  let gl = t.gl in
-  let slices : Typed_array.uint16Array Js.t array =
-    Js.to_array (field msg "slices")
-  in
-  let count = Array.length slices in
-  if count = 0 then (
+let directory t = t.directory
+let settled t = t.settled
+
+let ready t =
+  match t.state with Loaded l -> not (List.is_empty l.visible) | _ -> false
+
+(* z <= 15: the packed x,y pair fits a 31-bit OCaml int. *)
+let key x y = (y lsl 15) lor x
+
+let make_layer (gl : Gl.ctx) source capacity =
+  let count = Dem_source.count source in
+  let capacity = min count capacity in
+  let lookup = Array.init 16 (fun _ -> Int_tbl.create 16) in
+  Array.iter
+    (fun (t : Dem_source.tile) ->
+      Int_tbl.add lookup.(t.z) (key t.x t.y) t.index)
+    (Dem_source.tiles source);
+  let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
+  let uniform name = Gl.uniform gl program name in
+  gl##useProgram program;
+  gl##uniform1i (uniform "u_grid") 0;
+  let texture = gl##createTexture in
+  let target = gl##._TEXTURE_2D_ARRAY_ in
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture target texture;
+  gl##texStorage3D target 1 gl##._R16UI_ 260 260 capacity;
+  List.iter
+    (fun (p, v) -> gl##texParameteri target p v)
+    [
+      (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST);
+      (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST);
+    ];
+  List.iter
+    (fun p -> gl##texParameteri target p gl##._CLAMP_TO_EDGE_)
+    [ gl##._TEXTURE_WRAP_S_; gl##._TEXTURE_WRAP_T_ ];
+  {
+    program;
+    texture;
+    source;
+    bounds = uniform "u_bounds";
+    uv = uniform "u_uv";
+    height = uniform "u_height";
+    scale = uniform "u_scale";
+    style = uniform "u_style";
+    slot = uniform "u_slot";
+    capacity;
+    lookup;
+    states = Array.make count Missing;
+    wanted = Array.make count false;
+    lru = Lru.create ();
+    pending = 0;
+    visible = [];
+    evictions = 0;
+    fallbacks = 0;
+  }
+
+let create gl ~store ~url ~capacity ~on_change =
+  let directory, resolve, _ = Promise.with_resolvers () in
+  let t = { gl; state = Loading; on_change; settled = false; directory } in
+  let empty () =
     t.state <- Empty;
-    t.on_change ())
-  else begin
-    let tiles =
-      Array.map
-        (fun v ->
-          {
-            z = int v "z";
-            x = int v "x";
-            y = int v "y";
-            slot = int v "slot";
-            base = number v "base";
-            step = number v "step";
-          })
-        (Js.to_array (field msg "tiles"))
-    in
-    let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
-    let uniform name = Gl.uniform gl program name in
-    gl##useProgram program;
-    gl##uniform1i (uniform "u_grid") 0;
-    let texture = gl##createTexture in
-    let layer =
-      {
-        program;
-        texture;
-        tiles;
-        lo = int msg "min";
-        hi = int msg "max";
-        bounds = uniform "u_bounds";
-        height = uniform "u_height";
-        scale = uniform "u_scale";
-        style = uniform "u_style";
-        slot = uniform "u_slot";
-      }
-    in
-    let target = gl##._TEXTURE_2D_ARRAY_ in
-    let bind () =
-      gl##activeTexture gl##._TEXTURE0;
-      gl##bindTexture target texture
-    in
-    bind ();
-    gl##texStorage3D target 1 gl##._R16UI_ 260 260 count;
-    List.iter
-      (fun (p, v) -> gl##texParameteri target p v)
-      [
-        (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST);
-        (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST);
-      ];
-    List.iter
-      (fun p -> gl##texParameteri target p gl##._CLAMP_TO_EDGE_)
-      [ gl##._TEXTURE_WRAP_S_; gl##._TEXTURE_WRAP_T_ ];
-    let ushort : WebGL.pixelType = field gl "UNSIGNED_SHORT" in
-    let rec batch first =
-      bind ();
-      let stop = min (first + 4) count in
-      for i = first to stop - 1 do
-        gl##texSubImage3D_fromView target 0 0 0 i 260 260 1 gl##._RED_INTEGER_
-          ushort slices.(i)
-      done;
-      if stop = count then (
-        Gl.check gl "DEM upload";
-        t.state <- Loaded layer;
-        t.on_change ())
-      else
-        ignore
-          (Dom_html.window##requestAnimationFrame
-             (Js.wrap_callback (fun _ -> batch stop)))
-    in
-    batch 0
-  end
-
-let create gl ~store ~url ~on_change =
-  let t = { gl; state = Loading; on_change } in
-  let fail reason =
-    t.state <- Empty;
-    Gl.report ("relief: " ^ reason);
+    t.settled <- true;
     on_change ()
   in
-  (* Small regional packs are stored atomically under their URL, like manifests. *)
-  ignore
-    (Store.fetch_manifest store url
-    |> Promise.map (fun (m : Store.manifest) ->
-        let inj = Js.Unsafe.inject in
-        let worker =
-          Js.Unsafe.new_obj
-            (field Js.Unsafe.global "Worker")
-            [| inj (Js.string "dem_worker.js") |]
-        in
-        let stop () = ignore (Js.Unsafe.meth_call worker "terminate" [||]) in
-        let message ev =
-          stop ();
-          let msg = field ev "data" in
-          let error = field msg "error" in
-          if Js.Unsafe.equals error Js.null then
-            try upload t msg with Failure s -> fail s
-          else fail (Js.to_string error)
-        in
-        Js.Unsafe.set worker "onmessage" (Js.wrap_callback message);
-        Js.Unsafe.set worker "onerror"
-          (Js.wrap_callback (fun _ ->
-               stop ();
-               fail "worker failed"));
-        ignore
-          (Js.Unsafe.meth_call worker "postMessage"
-             [| inj m.buf; inj (Js.array [| m.buf |]) |]))
-    |> Promise.catch (fun _ ->
-        fail ("could not load " ^ url);
-        Promise.resolve ()));
+  let on_error reason =
+    resolve None;
+    Gl.report ("relief: " ^ reason);
+    empty ()
+  in
+  let on_ready source =
+    resolve (Some source);
+    if Dem_source.count source = 0 then empty ()
+    else
+      try
+        t.state <- Loaded (make_layer gl source capacity);
+        on_change ()
+      with Failure s -> on_error s
+  in
+  let finish index result =
+    match t.state with
+    | Loaded l ->
+        l.pending <- l.pending - 1;
+        l.states.(index) <- (if l.wanted.(index) then result else Missing);
+        on_change ()
+    | _ -> ()
+  in
+  Dem_source.open_pack ~store ~url ~on_ready ~on_error
+    ~on_tile:(fun d -> finish d.index (Queued d))
+    ~on_failure:(fun i -> finish i Failed);
   t
 
-let draw t (frame : Map_pack.frame) (cam : Camera.t) =
-  match t.state with
-  | Loading | Empty -> 0
-  | Loaded l ->
-      let gl = t.gl in
-      let z = max l.lo (min l.hi (int_of_float cam.zoom)) in
-      let span = 2. *. Float.pi /. float (1 lsl z) in
-      let size = Mercator.radius *. span in
-      let cx = ((cam.cx +. frame.origin_x) /. size) +. (float (1 lsl z) /. 2.)
-      and cy =
-        (float (1 lsl z) /. 2.) -. ((cam.cy +. frame.origin_y) /. size)
+let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
+  let n = float (1 lsl z) in
+  let size = Mercator.radius *. 2. *. Float.pi /. n in
+  let cx = ((cam.cx +. frame.origin_x) /. size) +. (n /. 2.)
+  and cy = (n /. 2.) -. ((cam.cy +. frame.origin_y) /. size) in
+  let px = size *. Camera.pixels_per_unit cam *. cam.dpr in
+  let sx = 2. *. px /. Float.round (cam.width *. cam.dpr)
+  and sy = 2. *. px /. Float.round (cam.height *. cam.dpr) in
+  ((fun i -> (float i -. cx) *. sx), fun j -> (cy -. float j) *. sy)
+
+(* Choose a uniform zoom that fits the cache, even on a large display.
+   A pack with no sufficiently coarse overview stays hidden at that scale. *)
+let visible l frame (cam : Camera.t) =
+  let lo, hi = Dem_source.levels l.source in
+  let rec select z =
+    if z < lo then []
+    else
+      let x, y = geometry frame cam z in
+      let tiles =
+        Array.fold_right
+          (fun (tile : Dem_source.tile) acc ->
+            if
+              tile.z = z
+              && x tile.x <. 1.
+              && x (tile.x + 1) >. -1.
+              && y (tile.y + 1) <. 1.
+              && y tile.y >. -1.
+            then tile :: acc
+            else acc)
+          (Dem_source.tiles l.source)
+          []
       in
-      let px = size *. Camera.pixels_per_unit cam *. cam.dpr in
-      let sx = 2. *. px /. Float.round (cam.width *. cam.dpr)
-      and sy = 2. *. px /. Float.round (cam.height *. cam.dpr) in
+      let distinct =
+        List.map (fun (t : Dem_source.tile) -> t.index) tiles
+        |> List.sort_uniq compare
+      in
+      if List.length distinct <= l.capacity then tiles else select (z - 1)
+  in
+  select (max lo (min hi (int_of_float cam.zoom)))
+
+let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
+  let slot =
+    if Lru.length l.lru < l.capacity then Lru.length l.lru
+    else
+      match
+        Lru.victims l.lru ~limit:(l.capacity - 1) ~keep:(fun i -> l.wanted.(i))
+      with
+      | i :: _ -> (
+          match l.states.(i) with
+          | Resident r ->
+              Lru.remove l.lru i;
+              l.states.(i) <- Missing;
+              l.evictions <- l.evictions + 1;
+              r.slot
+          | _ -> assert false)
+      | [] -> assert false
+  in
+  let target = gl##._TEXTURE_2D_ARRAY_ in
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture target l.texture;
+  let ushort : WebGL.pixelType =
+    Js.Unsafe.get gl (Js.string "UNSIGNED_SHORT")
+  in
+  gl##texSubImage3D_fromView target 0 0 0 slot 260 260 1 gl##._RED_INTEGER_
+    ushort d.samples;
+  Lru.add l.lru d.index ~bytes:1;
+  l.states.(d.index) <- Resident { slot; base = d.base; step = d.step }
+
+(* A frame first protects its entire target set, then uploads, then resolves
+   fallbacks. No asynchronous callback changes texture contents during drawing. *)
+let update t frame cam =
+  match t.state with
+  | Loading | Empty -> ()
+  | Loaded l ->
+      l.visible <- visible l frame cam;
+      Array.fill l.wanted 0 (Array.length l.wanted) false;
+      List.iter
+        (fun (v : Dem_source.tile) -> l.wanted.(v.index) <- true)
+        l.visible;
+      let budget = ref 4 and missing = ref [] in
+      t.settled <- true;
+      Array.iteri
+        (fun i state ->
+          if l.wanted.(i) then
+            match state with
+            | Queued d when !budget > 0 ->
+                decr budget;
+                upload t.gl l d
+            | Queued _ ->
+                t.settled <- false;
+                t.on_change ()
+            | Pending -> t.settled <- false
+            | Missing ->
+                t.settled <- false;
+                if l.pending < 12 then (
+                  l.states.(i) <- Pending;
+                  l.pending <- l.pending + 1;
+                  missing := i :: !missing)
+            | Resident _ | Failed -> ()
+          else
+            match state with
+            | Queued _ | Failed -> l.states.(i) <- Missing
+            | _ -> ())
+        l.states;
+      if not (List.is_empty !missing) then
+        Dem_source.request l.source ~wanted:(fun i -> l.wanted.(i)) !missing
+
+let resolve l (tile : Dem_source.tile) =
+  let lo, _ = Dem_source.levels l.source in
+  let rec find z x y =
+    if z < lo then None
+    else
+      match Int_tbl.find_opt l.lookup.(z) (key x y) with
+      | Some i when Lru.mem l.lru i -> (
+          Lru.touch l.lru i;
+          match l.states.(i) with
+          | Resident r -> Some (r, z, x, y)
+          | _ -> assert false)
+      | _ -> find (z - 1) (x lsr 1) (y lsr 1)
+  in
+  find tile.z tile.x tile.y
+
+let draw t frame (cam : Camera.t) =
+  match t.state with
+  | Loaded ({ visible = first :: _; _ } as l) ->
+      let gl = t.gl in
+      let x, y = geometry frame cam first.z in
       let ex, interval =
         match int_of_float cam.zoom with
         | n when n < 9 -> (1.5, 0.)
@@ -265,27 +365,52 @@ let draw t (frame : Map_pack.frame) (cam : Camera.t) =
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
       gl##uniform3f l.style (Js.float ex) (Js.float interval) (Js.float cam.dpr);
+      l.fallbacks <- 0;
       let calls = ref 0 in
-      Array.iter
-        (fun (tile : tile) ->
-          if tile.z = z then begin
-            let x i = (float i -. cx) *. sx and y j = (cy -. float j) *. sy in
-            let left = x tile.x
-            and right = x (tile.x + 1)
-            and top = y tile.y
-            and bottom = y (tile.y + 1) in
-            if left <. 1. && right >. -1. && bottom <. 1. && top >. -1. then begin
-              gl##uniform4f l.bounds (Js.float left) (Js.float top)
-                (Js.float right) (Js.float bottom);
-              gl##uniform2f l.height (Js.float tile.base) (Js.float tile.step);
+      List.iter
+        (fun (tile : Dem_source.tile) ->
+          match resolve l tile with
+          | None -> ()
+          | Some (r, z, ax, ay) ->
+              let span = 2. *. Float.pi /. float (1 lsl z) in
+              let dz = tile.z - z in
+              if dz > 0 then l.fallbacks <- l.fallbacks + 1;
+              let scale = 1. /. float (1 lsl dz) in
+              let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
+              gl##uniform3f l.uv (offset tile.x ax) (offset tile.y ay)
+                (Js.float scale);
+              gl##uniform4f l.bounds
+                (Js.float (x tile.x))
+                (Js.float (y tile.y))
+                (Js.float (x (tile.x + 1)))
+                (Js.float (y (tile.y + 1)));
+              gl##uniform2f l.height (Js.float r.base) (Js.float r.step);
               gl##uniform3f l.scale
-                (Js.float (Float.pi -. (float tile.y *. span)))
+                (Js.float (Float.pi -. (float ay *. span)))
                 (Js.float span)
-                (Js.float (256. /. size));
-              gl##uniform1i l.slot tile.slot;
+                (Js.float (256. /. (Mercator.radius *. span)));
+              gl##uniform1i l.slot r.slot;
               gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
-              incr calls
-            end
-          end)
-        l.tiles;
+              incr calls)
+        l.visible;
       !calls
+  | _ -> 0
+
+let stats t =
+  let resident, evictions, visible, fallbacks =
+    match t.state with
+    | Loaded l ->
+        ( Lru.length l.lru,
+          l.evictions,
+          List.length l.visible,
+          if List.is_empty l.visible then 0 else l.fallbacks )
+    | _ -> (0, 0, 0, 0)
+  in
+  let n i = Js.Unsafe.inject (Js.number_of_float (float i)) in
+  Js.Unsafe.obj
+    [|
+      ("resident", n resident);
+      ("evictions", n evictions);
+      ("visible", n visible);
+      ("fallbacks", n fallbacks);
+    |]

@@ -1,14 +1,31 @@
 // Exercise the same directory reader and wasm module as the viewer.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {unpack} from '../../web/dem_worker.js';
+import {createHash} from 'node:crypto';
+import {directory, decode} from '../../web/dem_worker.js';
 
 const wasm = readFileSync(new URL('../../web/data/dem.wasm', import.meta.url));
 const {instance} = await WebAssembly.instantiate(wasm);
 const bytes = Uint8Array.from(readFileSync(process.argv[2]));
-const read = b => unpack(b.buffer, instance.exports);
+function read(b) {
+  const {tiles, blobs, whole} = directory(b.buffer);
+  assert(whole);
+  if (b[13] === 2) {
+    const prefix = b.slice(0, new DataView(b.buffer).getUint32(32, true));
+    assert.deepEqual(directory(prefix.buffer).blobs, blobs);
+  }
+  const slices = blobs.map(({offset, len, key}) => {
+    const blob = b.subarray(offset, offset+len);
+    if (key) assert.equal(key, 's' + createHash('sha256').update(blob).digest('hex').slice(0, 32));
+    return decode(blob, instance.exports);
+  });
+  return {tiles, slices};
+}
 const {tiles, slices} = read(bytes);
-const height = (tile, x, y) => tile.base + tile.step * slices[tile.slot][260*y+x];
+function height(tile, x, y) {
+  const {base, step, samples} = slices[tile.index];
+  return base + step * samples[260*y+x];
+}
 let edges = 0;
 for (const a of tiles) {
   for (const [dx, dy] of [[1,0], [0,1]]) {

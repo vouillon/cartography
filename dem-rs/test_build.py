@@ -1,4 +1,5 @@
 """Small synthetic checks, no external DEM or compiled binaries needed."""
+import hashlib
 import struct
 import unittest
 
@@ -46,7 +47,10 @@ class Builder(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 0, 48, 3))
         self.assertEqual(struct.unpack_from("<IIfI", pack, 96), (2, 2, -10.5, 1 << 31))
         self.assertEqual(pack[88:96], pack[120:128])
-        self.assertEqual(pack[128:], blob)
+        self.assertEqual(pack[13], 2)
+        self.assertEqual(struct.unpack_from("<Q", pack, 32), (144,))
+        self.assertEqual(pack[128:144], hashlib.sha256(blob).digest()[:16])
+        self.assertEqual(pack[144:], blob)
 
 
 if __name__ == "__main__":
