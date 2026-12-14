@@ -1,11 +1,12 @@
 let memory = Atomic.make None
 
 let set_memory m =
-  (match m with Some b when b < 1 -> invalid_arg "Settings.set_memory" | _ -> ());
+  (match m with
+  | Some b when b < 1 -> invalid_arg "Settings.set_memory"
+  | _ -> ());
   Atomic.set memory m
 
 let set_domains = Engine_pool.Pool.set_domains
-
 let memory () = Atomic.get memory
 let domains = Engine_pool.Pool.domains
 

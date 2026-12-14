@@ -2,17 +2,20 @@
 ; main.bc.wasm.assets/) and, from the same sources, to JavaScript (main.bc.js). The
 ; routing runtime is Rust (routing-rs/build-wasm.sh writes data/routing.wasm). See
 ; README.md.
+
 (executable
  (name main)
  (modes js wasm)
  (flags
   (:standard -open Prelude -alert ++poly))
  (libraries js_of_ocaml map_format)
- (wasm_of_ocaml (flags --pretty))
+ (wasm_of_ocaml
+  (flags --pretty))
  (preprocess
   (pps js_of_ocaml-ppx)))
 
 ; The dune profile of the build (release or dev), recorded by the benchmarks.
+
 (rule
  (targets build_info.ml)
  (action
@@ -21,6 +24,7 @@
    (echo "let profile = \"%{profile}\"\n"))))
 
 ; A directory to serve: dune build --build-dir _build-web @web/site
+
 (rule
  (alias site)
  (deps
@@ -38,5 +42,4 @@
   (glob_files data/*.chunks)
   (glob_files data/*.routing)
   (glob_files data/*.wasm))
- (action
-  (progn)))
+ (action (progn)))

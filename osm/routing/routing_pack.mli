@@ -1,10 +1,11 @@
-(** The routing pack of an extract ({!Map_format.Route_pack}): the routing graph, one CCH
-    topology per profile group, the edge shapes projected in the map's frame, and the
-    segments to snap to.
+(** The routing pack of an extract ({!Map_format.Route_pack}): the routing
+    graph, one CCH topology per profile group, the edge shapes projected in the
+    map's frame, and the segments to snap to.
 
-    Built from the tables of {!Route_tables} ([routing/vertices], [routing/edges]) and a
-    frame (the map pack's, so that routes overlay the map exactly). The CCH topologies
-    come from the Rust builder ([routing-rs], [cch build --open]), given as a function. *)
+    Built from the tables of {!Route_tables} ([routing/vertices],
+    [routing/edges]) and a frame (the map pack's, so that routes overlay the map
+    exactly). The CCH topologies come from the Rust builder ([routing-rs],
+    [cch build --open]), given as a function. *)
 
 open Engine
 
@@ -15,7 +16,11 @@ type stats = {
   segments : int;
 }
 
-type sizes = { file_bytes : int; graph_bytes : int; cch_bytes : int list  (** Per group. *) }
+type sizes = {
+  file_bytes : int;
+  graph_bytes : int;
+  cch_bytes : int list;  (** Per group. *)
+}
 
 val write :
   frame:Map_format.Map_pack.frame ->
@@ -26,17 +31,18 @@ val write :
   tmp:string ->
   string ->
   stats * sizes
-(** [write ~frame ~groups ~cch ~vertices ~edges ~tmp file] writes the pack to [file],
-    streamed: the bytes of {!Map_format.Route_pack.to_bytes} without holding the pack in
-    memory. [groups] is the profile group spec ({!Map_format.Route_pack.parse_groups},
-    e.g. ["car;bicycle,foot,length"]). [cch ~graph ~open_ out] writes to [out] the OSMCCH
-    file of the topology of the arcs of the OSMGRAPH file [graph] open to some profile of
-    [open_]; it is called after the graph is written and released, so that a builder run
-    as another process has the memory. The graph and the topologies are temporary files
-    [tmp ^ ".graph"] and [tmp ^ ".<group>.cch"], removed at the end.
+(** [write ~frame ~groups ~cch ~vertices ~edges ~tmp file] writes the pack to
+    [file], streamed: the bytes of {!Map_format.Route_pack.to_bytes} without
+    holding the pack in memory. [groups] is the profile group spec
+    ({!Map_format.Route_pack.parse_groups}, e.g. ["car;bicycle,foot,length"]).
+    [cch ~graph ~open_ out] writes to [out] the OSMCCH file of the topology of
+    the arcs of the OSMGRAPH file [graph] open to some profile of [open_]; it is
+    called after the graph is written and released, so that a builder run as
+    another process has the memory. The graph and the topologies are temporary
+    files [tmp ^ ".graph"] and [tmp ^ ".<group>.cch"], removed at the end.
 
-    Memory: the graph's arrays while it is built (about 70 bytes per arc), then the arcs'
-    edges, the shapes in float32 and one int per snapping segment.
+    Memory: the graph's arrays while it is built (about 70 bytes per arc), then
+    the arcs' edges, the shapes in float32 and one int per snapping segment.
     @raise Failure on a bad group spec. *)
 
 val build :
@@ -46,9 +52,9 @@ val build :
   vertices:Table.t ->
   edges:Table.t ->
   Map_format.Route_pack.t * stats
-(** {!write} to a temporary file, read back: for tests and small extracts. [cch graph
-    ~open_] takes and returns the files' contents. *)
+(** {!write} to a temporary file, read back: for tests and small extracts.
+    [cch graph ~open_] takes and returns the files' contents. *)
 
 val hilbert_order : float array -> float array -> int array
-(** [hilbert_order xs ys]: the indices of the points sorted by the key of an order-16
-    Hilbert curve over their bounding box (ties: by index). *)
+(** [hilbert_order xs ys]: the indices of the points sorted by the key of an
+    order-16 Hilbert curve over their bounding box (ties: by index). *)

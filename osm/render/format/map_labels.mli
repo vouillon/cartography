@@ -1,24 +1,26 @@
-(** Labels of a chunked map (M9): the names to draw, stored apart from the geometry in
-    {e label chunks} of the data file of a map ({!Map_manifest}: per tier, their own
-    range of chunks and their own tree), fetched by HTTP range like geometry chunks.
+(** Labels of a chunked map (M9): the names to draw, stored apart from the
+    geometry in {e label chunks} of the data file of a map ({!Map_manifest}: per
+    tier, their own range of chunks and their own tree), fetched by HTTP range
+    like geometry chunks.
 
-    Why apart: the geometry chunks are unchanged by labels (their bytes, boxes and the
-    Rust decoder), a label chunk's box can bound whole label paths without stretching
-    the boxes of the geometry chunks, and the client places labels only once the label
-    chunks of a view are all in (small, fetched before the geometry of the tier).
+    Why apart: the geometry chunks are unchanged by labels (their bytes, boxes
+    and the Rust decoder), a label chunk's box can bound whole label paths
+    without stretching the boxes of the geometry chunks, and the client places
+    labels only once the label chunks of a view are all in (small, fetched
+    before the geometry of the tier).
 
-    {b Classes and styles.} A label has a class, an index into the manifest's label
-    classes ({!style}): what it is (a city, a primary road, a lake), how it is drawn
-    (size, weight, colours, halo) and placed (at a point, or along a line). The client has
-    no style of its own.
+    {b Classes and styles.} A label has a class, an index into the manifest's
+    label classes ({!style}): what it is (a city, a primary road, a lake), how
+    it is drawn (size, weight, colours, halo) and placed (at a point, or along a
+    line). The client has no style of its own.
 
-    {b A label} is a text (UTF-8, OSM [name], or [ref] for motorways and trunks without
-    a name), an anchor or a path, a priority (higher first: the client places labels
-    greedily in decreasing priority, then increasing id), and the zooms it is drawn at
-    ([\[min_zoom, max_zoom)]). Its id is the OSM element it comes from: a place node, an
-    area, or the smallest way of a chain of named ways ([osm_type] says which), and
-    [piece] numbers the pieces of a long path (from 0). Each label is stored once per
-    tier, in one chunk.
+    {b A label} is a text (UTF-8, OSM [name], or [ref] for motorways and trunks
+    without a name), an anchor or a path, a priority (higher first: the client
+    places labels greedily in decreasing priority, then increasing id), and the
+    zooms it is drawn at ([\[min_zoom, max_zoom)]). Its id is the OSM element it
+    comes from: a place node, an area, or the smallest way of a chain of named
+    ways ([osm_type] says which), and [piece] numbers the pieces of a long path
+    (from 0). Each label is stored once per tier, in one chunk.
 
     A {!Container} with magic ["OSMLABEL"], version 1, and these sections:
 
@@ -34,9 +36,10 @@
     text      u8    bytes         the texts, UTF-8, one after the other
     v}
 
-    A point label has one point (its anchor: a place node, or a point inside an area, the
-    pole of inaccessibility); a line label has its path (at least two points), simplified
-    for its tier. The box bounds every point of every label. *)
+    A point label has one point (its anchor: a place node, or a point inside an
+    area, the pole of inaccessibility); a line label has its path (at least two
+    points), simplified for its tier. The box bounds every point of every label.
+*)
 
 type float32s = Container.float32s
 
@@ -54,12 +57,12 @@ type style = {
   halo : Map_pack.colour;
   halo_px : float;  (** Halo width around the glyphs, CSS pixels. *)
   repeat_px : float;
-      (** Line labels: the spacing of repeated labels along a path, and the least
-          distance between two placed labels of the same text and class (point labels
-          too, CSS pixels). *)
+      (** Line labels: the spacing of repeated labels along a path, and the
+          least distance between two placed labels of the same text and class
+          (point labels too, CSS pixels). *)
   max_angle : float;
-      (** Line labels: the largest turn of the path under the text, degrees (summed over
-          a window of the text's height). *)
+      (** Line labels: the largest turn of the path under the text, degrees
+          (summed over a window of the text's height). *)
   padding_px : float;  (** Around the text's box for collisions. *)
 }
 
@@ -71,8 +74,9 @@ type label = {
   min_zoom : float;
   max_zoom : float;  (** [infinity]: none. *)
   text : string;
-      (** UTF-8, valid, not empty; empty in format 2 for a label of a class with an icon
-          (a point of interest drawn as an icon alone, manifest version 9). *)
+      (** UTF-8, valid, not empty; empty in format 2 for a label of a class with
+          an icon (a point of interest drawn as an icon alone, manifest version
+          9). *)
   osm_type : int;  (** 0 node, 1 way, 2 relation. *)
   id : float;  (** The OSM id. *)
   piece : int;
@@ -92,7 +96,9 @@ type t = {
 val magic : string
 val version : int
 
-val to_bytes_with : blit:(bytes -> int -> Container.payload -> unit) -> t -> bytes
+val to_bytes_with :
+  blit:(bytes -> int -> Container.payload -> unit) -> t -> bytes
+
 val to_bytes : t -> bytes
 
 val read : Container.source -> t
@@ -107,9 +113,10 @@ val check : ?classes:int -> ?icons:int array -> t -> unit
 
 (** {1 Format 2}
 
-    The label chunks of maps of chunk format 3 ([osmq render-chunks --format-v3]):
-    the same labels, their points on the grid of the tier's quantum, the fields packed,
-    the whole deflated ("Map Chunk Format v3", §6). As stored in the data file:
+    The label chunks of maps of chunk format 3
+    ([osmq render-chunks --format-v3]): the same labels, their points on the
+    grid of the tier's quantum, the fields packed, the whole deflated ("Map
+    Chunk Format v3", §6). As stored in the data file:
 
     {v
     offset  size     field
@@ -120,13 +127,13 @@ val check : ?classes:int -> ?icons:int array -> t -> unit
                      bytes of the body exactly, nothing after it
     v}
 
-    The manifest's record of the chunk is unchanged: its [length] (and [prefix]) the
-    stored bytes, its hash theirs. [R] is at most 1032 times the deflate stream's length
-    (deflate's largest ratio): a reader refuses more before it inflates, and stops
-    inflating at [R] bytes.
+    The manifest's record of the chunk is unchanged: its [length] (and [prefix])
+    the stored bytes, its hash theirs. [R] is at most 1032 times the deflate
+    stream's length (deflate's largest ratio): a reader refuses more before it
+    inflates, and stops inflating at [R] bytes.
 
-    The body (unsigned LEB128 varints; [N] labels, [P] points, [P] the sum of the
-    point counts):
+    The body (unsigned LEB128 varints; [N] labels, [P] points, [P] the sum of
+    the point counts):
 
     {v
     tier         u8
@@ -150,11 +157,11 @@ val check : ?classes:int -> ?icons:int array -> t -> unit
     text         the texts, one after the other, to the end of the body
     v}
 
-    The origin is the middle of the points' box on the grid ([(min + max) asr 1]).
-    Read, a chunk is a {!t} as format 1's: [origin_x] the origin times the quantum, the
-    points [(x - origin) * quantum] in [float32], the box that of the points as read; a
-    label's [point_first] the sum of the counts before it. Grid coordinates are at most
-    [2^28] in magnitude. *)
+    The origin is the middle of the points' box on the grid
+    ([(min + max) asr 1]). Read, a chunk is a {!t} as format 1's: [origin_x] the
+    origin times the quantum, the points [(x - origin) * quantum] in [float32],
+    the box that of the points as read; a label's [point_first] the sum of the
+    counts before it. Grid coordinates are at most [2^28] in magnitude. *)
 
 val version_2 : int
 
@@ -164,18 +171,27 @@ val zigzag : int -> int
 val stored_version : Container.source -> int
 (** The version of a label chunk (its magic checked). @raise Container.Format_error *)
 
-val body_v2 : ?icons:int array -> tier:int -> quantum:float -> label array -> xs:int array -> ys:int array -> string
+val body_v2 :
+  ?icons:int array ->
+  tier:int ->
+  quantum:float ->
+  label array ->
+  xs:int array ->
+  ys:int array ->
+  string
 (** The body of a chunk of format 2: the labels (their texts, fields and point counts;
     [point_first] must follow from the counts) and their points on the grid ([xs],
     [ys]). @raise Invalid_argument on values the format cannot hold (an empty text but
     for a class with an icon in [icons], as {!check}). *)
 
 val stored_v2 : body:string -> deflated:string -> string
-(** The chunk as stored, given its body and the body deflated (raw, no header). *)
+(** The chunk as stored, given its body and the body deflated (raw, no header).
+*)
 
 val deflated_v2 : Container.source -> int * int
-(** [(r, pos)]: the length of the body and where its deflate stream starts, to the
-    chunk's end; checks the magic, version 2, and [r <= 1032 * (length - pos)].
+(** [(r, pos)]: the length of the body and where its deflate stream starts, to
+    the chunk's end; checks the magic, version 2, and
+    [r <= 1032 * (length - pos)].
     @raise Container.Format_error *)
 
 val read_body_v2 : ?icons:int array -> string -> t
@@ -183,23 +199,33 @@ val read_body_v2 : ?icons:int array -> string -> t
     it is used, the varints and Rice streams strictly (no trailing bytes), the texts
     ending with the body. @raise Container.Format_error *)
 
-val read_v2 : ?icons:int array -> inflate:(length:int -> string -> string) -> Container.source -> t
-(** {!deflated_v2}, [inflate] (exactly [length] bytes from the deflate stream, else
-    {!Container.Format_error}), {!read_body_v2}. *)
+val read_v2 :
+  ?icons:int array ->
+  inflate:(length:int -> string -> string) ->
+  Container.source ->
+  t
+(** {!deflated_v2}, [inflate] (exactly [length] bytes from the deflate stream,
+    else {!Container.Format_error}), {!read_body_v2}. *)
 
-val read_any : ?icons:int array -> ?inflate:(length:int -> string -> string) -> Container.source -> t
-(** A label chunk of version 1 ({!read}, no empty text) or 2 ({!read_v2}, which needs
-    [inflate]; [icons] as {!check}). *)
+val read_any :
+  ?icons:int array ->
+  ?inflate:(length:int -> string -> string) ->
+  Container.source ->
+  t
+(** A label chunk of version 1 ({!read}, no empty text) or 2 ({!read_v2}, which
+    needs [inflate]; [icons] as {!check}). *)
 
 val compare_label : label -> label -> int
-(** The placement order: decreasing [priority], then increasing [osm_type], [id],
-    [piece] (a total order on the labels of a tier, whose ids and pieces are unique). *)
+(** The placement order: decreasing [priority], then increasing [osm_type],
+    [id], [piece] (a total order on the labels of a tier, whose ids and pieces
+    are unique). *)
 
 (** {1 Styles in the manifest} *)
 
 val style_floats : style -> float array
 (** 16 floats, as in the manifest's [label_styles] section: size, bold, italic,
-    placement, halo_px, repeat_px, max_angle, padding_px, colour (4), halo (4). *)
+    placement, halo_px, repeat_px, max_angle, padding_px, colour (4), halo (4).
+*)
 
 val style_of_floats : name:string -> (int -> float) -> style
 (** The inverse; [(int -> float)] gives the 16 floats. @raise Container.Format_error on

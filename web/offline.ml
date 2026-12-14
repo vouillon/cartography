@@ -4,13 +4,14 @@ module Route_pack = Map_format.Route_pack
 
 let inj = Js.Unsafe.inject
 let num x = inj (Js.number_of_float x)
-let now () = Js.to_float (Performance.performance##now)
+let now () = Js.to_float Performance.performance##now
 let hook () = Js.Unsafe.get Js.Unsafe.global (Js.string "__map")
 let set_hook name v = Js.Unsafe.set (hook ()) (Js.string name) v
 let mb x = x /. 1048576.
 
 let error_text e : string =
-  Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
+  Js.to_string
+    (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
 (* ---- The store and the manifests ---- *)
 
@@ -23,33 +24,52 @@ let start param =
   | None ->
       let p =
         match param "store" with
-          Some "0" -> Promise.resolve ()
+        | Some "0" -> Promise.resolve ()
         | _ ->
-          let cap = Option.bind (param "storecap") float_of_string_opt |> Option.map (fun m -> m *. 1048576.) in
-          Store.create ?cap ~clear:(match param "storeclear" with Some "1" -> true | _ -> false) ~verify:(match param "storeverify" with Some "1" -> true | _ -> false) ()
-          |> Promise.map (fun s -> store := s)
-          |> Promise.catch (fun _ -> Promise.resolve ())
+            let cap =
+              Option.bind (param "storecap") float_of_string_opt
+              |> Option.map (fun m -> m *. 1048576.)
+            in
+            Store.create ?cap
+              ~clear:
+                (match param "storeclear" with Some "1" -> true | _ -> false)
+              ~verify:
+                (match param "storeverify" with Some "1" -> true | _ -> false)
+              ()
+            |> Promise.map (fun s -> store := s)
+            |> Promise.catch (fun _ -> Promise.resolve ())
       in
       started := Some p;
       p
 
-module String_tbl = Hashtbl.Make(String)
+module String_tbl = Hashtbl.Make (String)
 
 (* Per manifest URL: its identity and where it came from. *)
 let manifests : Store.manifest String_tbl.t = String_tbl.create 4
 let routing_url = ref None
 
 let fetch_manifest url =
-  let is_manifest = Filename.check_suffix url ".map" || Filename.check_suffix url ".rcells" in
+  let is_manifest =
+    Filename.check_suffix url ".map" || Filename.check_suffix url ".rcells"
+  in
   Store.fetch_manifest (if is_manifest then !store else None) url
   |> Promise.map (fun (m : Store.manifest) ->
       String_tbl.replace manifests url m;
-      if m.origin == Stored then Console.console##log (Js.string (Printf.sprintf "offline: %s from the store" url));
+      if m.origin == Stored then
+        Console.console##log
+          (Js.string (Printf.sprintf "offline: %s from the store" url));
       m.buf)
 
-let identity url = match String_tbl.find_opt manifests url with Some m -> m.identity | None -> ""
+let identity url =
+  match String_tbl.find_opt manifests url with
+  | Some m -> m.identity
+  | None -> ""
 
-let warn_dropped what n = if n > 0 then Console.console##log (Js.string (Printf.sprintf "store: %s changed, %d old files removed" what n))
+let warn_dropped what n =
+  if n > 0 then
+    Console.console##log
+      (Js.string
+         (Printf.sprintf "store: %s changed, %d old files removed" what n))
 
 (* The keys of a map: its pages and the chunks the manifest has (placeholders, of the
    pages not loaded, have no hash); the chunks of each page as it loads, added (M10). *)
@@ -58,10 +78,23 @@ let register_map ~url pages =
   match !store with
   | Some s when not (String.equal (identity url) "") ->
       let id = identity url in
-      let chunks = List.filter_map (fun (c : Map_manifest.chunk) -> if String.equal c.hash "" then None else Some (Store.map_key m.content_hash c.hash)) (Array.to_list m.chunks) in
-      let page_keys = List.init (Array.length m.paging.pages) (Map_pages.key m) in
-      ignore (Store.dataset s ~url ~identity:id (page_keys @ chunks) |> Promise.map (warn_dropped url));
-      Map_pages.on_load pages (fun ps -> ignore (Store.dataset s ~url ~identity:id (List.concat_map (Map_pages.chunk_keys m) ps)))
+      let chunks =
+        List.filter_map
+          (fun (c : Map_manifest.chunk) ->
+            if String.equal c.hash "" then None
+            else Some (Store.map_key m.content_hash c.hash))
+          (Array.to_list m.chunks)
+      in
+      let page_keys =
+        List.init (Array.length m.paging.pages) (Map_pages.key m)
+      in
+      ignore
+        (Store.dataset s ~url ~identity:id (page_keys @ chunks)
+        |> Promise.map (warn_dropped url));
+      Map_pages.on_load pages (fun ps ->
+          ignore
+            (Store.dataset s ~url ~identity:id
+               (List.concat_map (Map_pages.chunk_keys m) ps)))
   | _ -> ()
 
 let register_routing ~url r =
@@ -69,7 +102,9 @@ let register_routing ~url r =
   | Some s, Some c ->
       routing_url := Some url;
       if not (String.equal (identity url) "") then
-        ignore (Store.dataset s ~url ~identity:(identity url) (Array.to_list c.keys) |> Promise.map (warn_dropped url))
+        ignore
+          (Store.dataset s ~url ~identity:(identity url) (Array.to_list c.keys)
+          |> Promise.map (warn_dropped url))
   | _ -> ()
 
 let hud_line (s : Chunk_loader.stats) =
@@ -77,9 +112,14 @@ let hud_line (s : Chunk_loader.stats) =
   | None -> []
   | Some st ->
       [
-        Printf.sprintf "offline store: %d files · map: %d chunks (%.1f MB) read from it%s" (Store.key_count st) s.store_hits
-          (mb s.store_bytes)
-          (if s.stale > 0 then Printf.sprintf " · %d chunks refused (the map changed on the server: reload)" s.stale else "");
+        Printf.sprintf
+          "offline store: %d files · map: %d chunks (%.1f MB) read from it%s"
+          (Store.key_count st) s.store_hits (mb s.store_bytes)
+          (if s.stale > 0 then
+             Printf.sprintf
+               " · %d chunks refused (the map changed on the server: reload)"
+               s.stale
+           else "");
       ]
 
 let shell_cached = ref false
@@ -97,18 +137,39 @@ let install_hook () =
                       (Js.Unsafe.obj
                          [|
                            ("identity", inj (Js.string m.identity));
-                           ("origin", inj (Js.string (match m.origin with Network -> "network" | Stored -> "store")));
-                           ("previous", match m.previous with Some p -> inj (Js.string p) | None -> inj Js.null);
+                           ( "origin",
+                             inj
+                               (Js.string
+                                  (match m.origin with
+                                  | Network -> "network"
+                                  | Stored -> "store")) );
+                           ( "previous",
+                             match m.previous with
+                             | Some p -> inj (Js.string p)
+                             | None -> inj Js.null );
                          |]) )
                   :: acc)
                 manifests []))));
   match !store with
   | None -> set_hook "store" (inj (Js.wrap_callback (fun () -> inj Js.null)))
   | Some s ->
-      set_hook "store" (inj (Js.wrap_callback (fun (keys : Js.Unsafe.any) -> Promise.to_any (Store.stats ~keys:(Js.Unsafe.equals keys Js._true) s))));
-      set_hook "storeIdle" (inj (Js.wrap_callback (fun () -> Promise.to_any (Store.idle s |> Promise.map (fun () -> true)))));
-      set_hook "storeClear" (inj (Js.wrap_callback (fun () -> Promise.to_any (Store.clear s |> Promise.map (fun () -> true)))));
-      set_hook "storeCap" (inj (Js.wrap_callback (fun m -> Store.set_cap s (Js.float_of_number m *. 1048576.))));
+      set_hook "store"
+        (inj
+           (Js.wrap_callback (fun (keys : Js.Unsafe.any) ->
+                Promise.to_any
+                  (Store.stats ~keys:(Js.Unsafe.equals keys Js._true) s))));
+      set_hook "storeIdle"
+        (inj
+           (Js.wrap_callback (fun () ->
+                Promise.to_any (Store.idle s |> Promise.map (fun () -> true)))));
+      set_hook "storeClear"
+        (inj
+           (Js.wrap_callback (fun () ->
+                Promise.to_any (Store.clear s |> Promise.map (fun () -> true)))));
+      set_hook "storeCap"
+        (inj
+           (Js.wrap_callback (fun m ->
+                Store.set_cap s (Js.float_of_number m *. 1048576.))));
       (* Read latency as the page sees it: [n] reads one after the other (no overlap, so
          that each time is one round trip: message, file read, transfer back). *)
       set_hook "storeReadBench"
@@ -118,15 +179,22 @@ let install_hook () =
                 Promise.to_any
                   (Store.stats ~keys:true s
                   |> Promise.then_ (fun st ->
-                      let keys : Js.js_string Js.t Js.js_array Js.t = Js.Unsafe.get st "keys" in
-                      let sizes : Js.number Js.t Js.js_array Js.t = Js.Unsafe.get st "sizes" in
+                      let keys : Js.js_string Js.t Js.js_array Js.t =
+                        Js.Unsafe.get st "keys"
+                      in
+                      let sizes : Js.number Js.t Js.js_array Js.t =
+                        Js.Unsafe.get st "sizes"
+                      in
                       let k = keys##.length in
                       let times = ref [] and bytes = ref 0. in
                       let rec loop i =
                         if i >= n || k = 0 then Promise.resolve ()
                         else
                           let j = i * 7919 mod k in
-                          let key = Js.to_string (Js.Unsafe.get keys j) and len = Js.float_of_number (Js.Unsafe.get sizes j) in
+                          let key = Js.to_string (Js.Unsafe.get keys j)
+                          and len =
+                            Js.float_of_number (Js.Unsafe.get sizes j)
+                          in
                           let t0 = now () in
                           Store.get s key ~length:(int_of_float len)
                           |> Promise.then_ (fun _ ->
@@ -139,13 +207,26 @@ let install_hook () =
                           let a = Array.of_list !times in
                           Array.sort Float.compare a;
                           let m = Array.length a in
-                          let q f = if m = 0 then 0. else a.(min (m - 1) (int_of_float (f *. float m))) in
+                          let q f =
+                            if m = 0 then 0.
+                            else a.(min (m - 1) (int_of_float (f *. float m)))
+                          in
                           inj
                             (Js.Unsafe.obj
                                [|
-                                 ("reads", inj m); ("meanBytes", num (if m = 0 then 0. else !bytes /. float m));
-                                 ("meanMs", num (if m = 0 then 0. else Array.fold_left ( +. ) 0. a /. float m));
-                                 ("p50", num (q 0.5)); ("p90", num (q 0.9)); ("max", num (q 1.));
+                                 ("reads", inj m);
+                                 ( "meanBytes",
+                                   num (if m = 0 then 0. else !bytes /. float m)
+                                 );
+                                 ( "meanMs",
+                                   num
+                                     (if m = 0 then 0.
+                                      else
+                                        Array.fold_left ( +. ) 0. a /. float m)
+                                 );
+                                 ("p50", num (q 0.5));
+                                 ("p90", num (q 0.9));
+                                 ("max", num (q 1.));
                                |])))))))
 
 (* ---- The service worker ---- *)
@@ -170,32 +251,46 @@ let shell_urls () =
 
 let register_shell param =
   match param "sw" with
-  | Some "0" ->
-    ()
+  | Some "0" -> ()
   | _ ->
-    let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
-    let sw : Js.Unsafe.any = Js.Unsafe.get nav "serviceWorker" in
-    if not (Js.Unsafe.equals sw Js.null) then
-      ignore
-        (Promise.of_any (Js.Unsafe.meth_call sw "register" [| inj (Js.string "sw.js") |])
-        |> Promise.then_ (fun _ -> Promise.of_any (Js.Unsafe.get sw "ready"))
-        |> Promise.then_ (fun (reg : Js.Unsafe.any) ->
-            (* The page's resources, cached by the worker; it answers on a channel. *)
-            Promise.make (fun ~resolve ~reject:_ ->
-                let ch = Js.Unsafe.new_obj (Js.Unsafe.get Js.Unsafe.global "MessageChannel") [||] in
-                Js.Unsafe.set (Js.Unsafe.get ch "port1") (Js.string "onmessage") (inj (Js.wrap_callback (fun ev -> resolve ev)));
-                ignore
-                  (Js.Unsafe.meth_call (Js.Unsafe.get reg "active") "postMessage"
-                     [|
-                       inj (Js.Unsafe.obj [| ("op", inj (Js.string "cache")); ("urls", shell_urls ()) |]);
-                       inj (Js.array [| Js.Unsafe.get ch "port2" |]);
-                     |])))
-        |> Promise.map (fun _ ->
-            shell_cached := true;
-            set_hook "shellCached" (inj Js._true))
-        |> Promise.catch (fun e ->
-            Console.console##warn (Js.string ("service worker: " ^ error_text e));
-            Promise.resolve ()))
+      let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
+      let sw : Js.Unsafe.any = Js.Unsafe.get nav "serviceWorker" in
+      if not (Js.Unsafe.equals sw Js.null) then
+        ignore
+          (Promise.of_any
+             (Js.Unsafe.meth_call sw "register" [| inj (Js.string "sw.js") |])
+          |> Promise.then_ (fun _ -> Promise.of_any (Js.Unsafe.get sw "ready"))
+          |> Promise.then_ (fun (reg : Js.Unsafe.any) ->
+              (* The page's resources, cached by the worker; it answers on a channel. *)
+              Promise.make (fun ~resolve ~reject:_ ->
+                  let ch =
+                    Js.Unsafe.new_obj
+                      (Js.Unsafe.get Js.Unsafe.global "MessageChannel")
+                      [||]
+                  in
+                  Js.Unsafe.set (Js.Unsafe.get ch "port1")
+                    (Js.string "onmessage")
+                    (inj (Js.wrap_callback (fun ev -> resolve ev)));
+                  ignore
+                    (Js.Unsafe.meth_call
+                       (Js.Unsafe.get reg "active")
+                       "postMessage"
+                       [|
+                         inj
+                           (Js.Unsafe.obj
+                              [|
+                                ("op", inj (Js.string "cache"));
+                                ("urls", shell_urls ());
+                              |]);
+                         inj (Js.array [| Js.Unsafe.get ch "port2" |]);
+                       |])))
+          |> Promise.map (fun _ ->
+              shell_cached := true;
+              set_hook "shellCached" (inj Js._true))
+          |> Promise.catch (fun e ->
+              Console.console##warn
+                (Js.string ("service worker: " ^ error_text e));
+              Promise.resolve ()))
 
 (* ---- Regions ---- *)
 
@@ -219,8 +314,10 @@ let view_box (cam : Camera.t) =
    label sets', points of interest included). *)
 let pages_of (m : Map_manifest.t) box =
   List.concat
-    (List.init (Array.length m.tiers) (fun k -> Map_manifest.pages_in m ~labels:false ~tier:k box)
-    @ List.init (Array.length m.label_tiers) (fun j -> Map_manifest.pages_in m ~labels:true ~tier:j box))
+    (List.init (Array.length m.tiers) (fun k ->
+         Map_manifest.pages_in m ~labels:false ~tier:k box)
+    @ List.init (Array.length m.label_tiers) (fun j ->
+        Map_manifest.pages_in m ~labels:true ~tier:j box))
   |> List.sort_uniq compare
 
 (* The pages of the view first (they name its chunks), then the plan. *)
@@ -229,21 +326,36 @@ let rec plan store (cam : Camera.t) pages (routing : Routing.t option) =
   let box = { Map_chunk.min_x = x0; min_y = y0; max_x = x1; max_y = y1 } in
   let m = Map_pages.manifest pages in
   let ps = pages_of m box in
-  Map_pages.load pages ps |> Promise.map (fun () -> plan_loaded store m ps (x0, y0, x1, y1) box routing)
+  Map_pages.load pages ps
+  |> Promise.map (fun () -> plan_loaded store m ps (x0, y0, x1, y1) box routing)
 
 and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
   let page_items =
-    List.map (fun p -> let pg = m.paging.pages.(p) in { key = Map_pages.key m p; offset = pg.offset; length = pg.length }) ps
+    List.map
+      (fun p ->
+        let pg = m.paging.pages.(p) in
+        { key = Map_pages.key m p; offset = pg.offset; length = pg.length })
+      ps
   in
   let map_chunks =
     List.concat
-      (List.init (Array.length m.tiers) (fun k -> Map_manifest.search m ~tier:k box)
-      @ List.init (Array.length m.label_tiers) (fun j -> Map_manifest.search_labels m ~tier:j box))
+      (List.init (Array.length m.tiers) (fun k ->
+           Map_manifest.search m ~tier:k box)
+      @ List.init (Array.length m.label_tiers) (fun j ->
+          Map_manifest.search_labels m ~tier:j box))
     |> List.sort_uniq compare
   in
   let map_items =
     (* The chunks' geometry prefixes (their hash; the metadata of format 3 is left out). *)
-    List.map (fun i -> let c = m.chunks.(i) in { key = Store.map_key m.content_hash c.hash; offset = c.offset; length = c.prefix }) map_chunks
+    List.map
+      (fun i ->
+        let c = m.chunks.(i) in
+        {
+          key = Store.map_key m.content_hash c.hash;
+          offset = c.offset;
+          length = c.prefix;
+        })
+      map_chunks
   in
   let routing_items =
     match routing with
@@ -258,9 +370,14 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
                 (List.init cm.c_groups (fun g ->
                      Route_pack.t_part cm g
                      :: List.map (Route_pack.cell_part cm)
-                          (Route_pack.cells_in_box cm g (x0 -. margin) (y0 -. margin) (x1 +. margin) (y1 +. margin))))
+                          (Route_pack.cells_in_box cm g (x0 -. margin)
+                             (y0 -. margin) (x1 +. margin) (y1 +. margin))))
             in
-            let defaults = List.filter_map (Route_pack.defaults_chunk cm) (List.init (Array.length cm.c_metric_group) Fun.id) in
+            let defaults =
+              List.filter_map
+                (Route_pack.defaults_chunk cm)
+                (List.init (Array.length cm.c_metric_group) Fun.id)
+            in
             List.concat_map (Route_pack.part_chunks cm) parts @ defaults
             |> List.sort_uniq compare
             |> List.map (fun ch ->
@@ -271,12 +388,16 @@ and plan_loaded store (m : Map_manifest.t) ps (x0, y0, x1, y1) box routing =
   let all = page_items @ map_items @ routing_items in
   let sum l = List.fold_left (fun a it -> a +. float it.length) 0. l in
   let f = m.frame in
-  let lon x = Mercator.lon_of_x (x +. f.origin_x) and lat y = Mercator.lat_of_y (y +. f.origin_y) in
+  let lon x = Mercator.lon_of_x (x +. f.origin_x)
+  and lat y = Mercator.lat_of_y (y +. f.origin_y) in
   {
     page_items;
     map_items;
     routing_items;
-    box = [| lon x0; Float.min (lat y0) (lat y1); lon x1; Float.max (lat y0) (lat y1) |];
+    box =
+      [|
+        lon x0; Float.min (lat y0) (lat y1); lon x1; Float.max (lat y0) (lat y1);
+      |];
     bytes = sum all;
     missing = sum (List.filter (fun it -> not (Store.has store it.key)) all);
   }
@@ -295,31 +416,49 @@ let pool n (jobs : (unit -> unit Promise.t) list) =
 
 (* Requests for the items not stored: spans at most [gap] bytes apart, up to 4 MB. *)
 let requests store ~url ~gap items =
-  Chunk_policy.coalesce ~max_length:(4 * 1024 * 1024) ~max_gap:gap
-    (List.filter_map (fun it -> if Store.has store it.key then None else Some (it.offset, it.length, it)) items)
+  Chunk_policy.coalesce
+    ~max_length:(4 * 1024 * 1024)
+    ~max_gap:gap
+    (List.filter_map
+       (fun it ->
+         if Store.has store it.key then None else Some (it.offset, it.length, it))
+       items)
   |> List.map (fun (r : item Chunk_policy.range) -> (url, r))
 
 let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   let t0 = now () in
   let tag = Printf.sprintf "download-%s-%.0f" name t0 in
-  let keys = List.map (fun it -> it.key) (p.page_items @ p.map_items @ p.routing_items) in
+  let keys =
+    List.map (fun it -> it.key) (p.page_items @ p.map_items @ p.routing_items)
+  in
   let done_bytes = ref 0. and fetched = ref 0. in
   let jobs =
     (* The pages were loaded for the plan, through the store: normally there already. *)
-    requests store ~url:index_url ~gap:4096 p.page_items
+    (requests store ~url:index_url ~gap:4096 p.page_items
     @ requests store ~url:data_url ~gap:(32 * 1024) p.map_items
-    @ (match Option.bind routing Routing.cells with
-      | Some c -> requests store ~url:c.chunks_url ~gap:16384 p.routing_items
-      | None -> [])
+    @
+    match Option.bind routing Routing.cells with
+    | Some c -> requests store ~url:c.chunks_url ~gap:16384 p.routing_items
+    | None -> [])
     |> List.map (fun (url, (r : item Chunk_policy.range)) () ->
-        let items = List.map (fun it -> (it.key, it.offset, it.length)) r.items in
+        let items =
+          List.map (fun it -> (it.key, it.offset, it.length)) r.items
+        in
         fst (Store.fetch store ~url ~first:r.first ~last:r.last items)
         |> Promise.map (fun (res : Store.fetched) ->
             fetched := !fetched +. float res.bytes;
             List.iter
-              (fun (k, b) -> if Option.is_none b then failwith (Printf.sprintf "%s: chunk %s differs from its manifest (rebuilt on the server: reload)" url k))
+              (fun (k, b) ->
+                if Option.is_none b then
+                  failwith
+                    (Printf.sprintf
+                       "%s: chunk %s differs from its manifest (rebuilt on the \
+                        server: reload)"
+                       url k))
               res.chunks;
-            done_bytes := !done_bytes +. List.fold_left (fun a it -> a +. float it.length) 0. r.items;
+            done_bytes :=
+              !done_bytes
+              +. List.fold_left (fun a it -> a +. float it.length) 0. r.items;
             progress !done_bytes))
   in
   Store.pin store ~tag keys
@@ -332,29 +471,37 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
   |> Promise.then_ (function
     | Ok () -> Promise.resolve (Ok (!fetched, now () -. t0))
     | Error e -> Store.unpin store ~tag |> Promise.map (fun () -> Error e))
-  |> Promise.catch (fun e -> Store.unpin store ~tag |> Promise.map (fun () -> Error (error_text e)))
+  |> Promise.catch (fun e ->
+      Store.unpin store ~tag |> Promise.map (fun () -> Error (error_text e)))
 
 let install_regions ~cam ~map_url ~data_url pages ~routing =
   match !store with
   | None -> ()
   | Some store ->
       let m = Map_pages.manifest pages in
-      let index_url = Filename.concat (Filename.dirname map_url) m.paging.index in
+      let index_url =
+        Filename.concat (Filename.dirname map_url) m.paging.index
+      in
       let document = Dom_html.document in
       let panel = Dom_html.createDiv document in
       panel##.id := Js.string "offline";
       panel##setAttribute (Js.string "style")
         (Js.string
-           "position:fixed;left:8px;bottom:8px;z-index:1;padding:4px 6px;display:flex;gap:6px;align-items:center;\
-            font:13px ui-sans-serif,sans-serif;background:rgba(255,255,255,0.85)");
+           "position:fixed;left:8px;bottom:8px;z-index:1;padding:4px \
+            6px;display:flex;gap:6px;align-items:center;font:13px \
+            ui-sans-serif,sans-serif;background:rgba(255,255,255,0.85)");
       let text = Dom_html.createSpan document in
       let button label =
         let b = Dom_html.createButton document in
         b##.textContent := Js.some (Js.string label);
         b
       in
-      let size = button "offline: this view…" and go = button "download" and cancel = button "cancel" in
-      let show (e : #Dom_html.element Js.t) on = e##.style##.display := Js.string (if on then "" else "none") in
+      let size = button "offline: this view…"
+      and go = button "download"
+      and cancel = button "cancel" in
+      let show (e : #Dom_html.element Js.t) on =
+        e##.style##.display := Js.string (if on then "" else "none")
+      in
       let set_text s = text##.textContent := Js.some (Js.string s) in
       let current = ref None in
       let reset () =
@@ -379,8 +526,12 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
             |> Promise.map (fun p ->
                 current := Some p;
                 set_text
-                  (Printf.sprintf "%d map + %d routing chunks: %.1f MB to download (%.1f MB in all)" (List.length p.map_items)
-                     (List.length p.routing_items) (mb p.missing) (mb p.bytes));
+                  (Printf.sprintf
+                     "%d map + %d routing chunks: %.1f MB to download (%.1f MB \
+                      in all)"
+                     (List.length p.map_items)
+                     (List.length p.routing_items)
+                     (mb p.missing) (mb p.bytes));
                 show go true;
                 show cancel true)
             |> Promise.catch (fun e ->
@@ -396,13 +547,23 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
           | Some p ->
               show go false;
               show cancel false;
-              let name = Printf.sprintf "%.4f,%.4f,%.4f,%.4f" p.box.(0) p.box.(1) p.box.(2) p.box.(3) in
+              let name =
+                Printf.sprintf "%.4f,%.4f,%.4f,%.4f" p.box.(0) p.box.(1)
+                  p.box.(2) p.box.(3)
+              in
               ignore
-                (download store p ~name ~map_url ~data_url ~index_url ~routing:(routing ())
-                   ~progress:(fun d -> set_text (Printf.sprintf "downloading: %.1f / %.1f MB" (mb d) (mb p.missing)))
+                (download store p ~name ~map_url ~data_url ~index_url
+                   ~routing:(routing ()) ~progress:(fun d ->
+                     set_text
+                       (Printf.sprintf "downloading: %.1f / %.1f MB" (mb d)
+                          (mb p.missing)))
                 |> Promise.map (fun r ->
                     (match r with
-                    | Ok (_, ms) -> set_text (Printf.sprintf "kept for offline use: %.1f MB (%.1f s)" (mb p.bytes) (ms /. 1000.))
+                    | Ok (_, ms) ->
+                        set_text
+                          (Printf.sprintf
+                             "kept for offline use: %.1f MB (%.1f s)"
+                             (mb p.bytes) (ms /. 1000.))
                     | Error e -> set_text ("download failed: " ^ e));
                     reset ())));
       Dom.appendChild panel size;
@@ -420,11 +581,20 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
                       inj
                         (Js.Unsafe.obj
                            [|
-                             ("keys", inj (List.length p.page_items + List.length p.map_items + List.length p.routing_items));
+                             ( "keys",
+                               inj
+                                 (List.length p.page_items
+                                + List.length p.map_items
+                                 + List.length p.routing_items) );
                              ("pages", inj (List.length p.page_items));
-                             ("mapChunks", inj (List.length p.map_items)); ("routingChunks", inj (List.length p.routing_items));
-                             ("bytes", num p.bytes); ("missingBytes", num p.missing);
-                             ("box", inj (Js.array (Array.map Js.number_of_float p.box)));
+                             ("mapChunks", inj (List.length p.map_items));
+                             ("routingChunks", inj (List.length p.routing_items));
+                             ("bytes", num p.bytes);
+                             ("missingBytes", num p.missing);
+                             ( "box",
+                               inj
+                                 (Js.array (Array.map Js.number_of_float p.box))
+                             );
                            |]))))));
       set_hook "downloadRegion"
         (inj
@@ -432,14 +602,30 @@ let install_regions ~cam ~map_url ~data_url pages ~routing =
                 Promise.to_any
                   (plan store cam pages (routing ())
                   |> Promise.then_ (fun p ->
-                      download store p ~name:(Js.to_string name) ~map_url ~data_url ~index_url ~routing:(routing ()) ~progress:ignore
+                      download store p ~name:(Js.to_string name) ~map_url
+                        ~data_url ~index_url ~routing:(routing ())
+                        ~progress:ignore
                       |> Promise.map (fun r -> (p, r)))
                   |> Promise.map (fun (p, r) ->
                       inj
                         (Js.Unsafe.obj
                            (match r with
                            | Ok (fetched, ms) ->
-                               [| ("ok", inj Js._true); ("bytes", num p.bytes); ("missing", num p.missing); ("fetched", num fetched); ("ms", num ms) |]
-                           | Error e -> [| ("ok", inj Js._false); ("error", inj (Js.string e)) |])))))));
+                               [|
+                                 ("ok", inj Js._true);
+                                 ("bytes", num p.bytes);
+                                 ("missing", num p.missing);
+                                 ("fetched", num fetched);
+                                 ("ms", num ms);
+                               |]
+                           | Error e ->
+                               [|
+                                 ("ok", inj Js._false);
+                                 ("error", inj (Js.string e));
+                               |])))))));
       set_hook "regions"
-        (inj (Js.wrap_callback (fun () -> Promise.to_any (Store.stats store |> Promise.map (fun d -> Js.Unsafe.get d "regions")))))
+        (inj
+           (Js.wrap_callback (fun () ->
+                Promise.to_any
+                  (Store.stats store
+                  |> Promise.map (fun d -> Js.Unsafe.get d "regions")))))

@@ -1,7 +1,7 @@
-(** A map chunk (M6b): a contiguous run of the features of one tier, in Hilbert order,
-    ready to draw once its triangles are decoded. Chunks are stored one after the other
-    in the data file of a map ({!Map_manifest}), each at an offset that is a multiple of
-    64, and fetched by HTTP range.
+(** A map chunk (M6b): a contiguous run of the features of one tier, in Hilbert
+    order, ready to draw once its triangles are decoded. Chunks are stored one
+    after the other in the data file of a map ({!Map_manifest}), each at an
+    offset that is a multiple of 64, and fetched by HTTP range.
 
     A {!Container} with magic ["OSMCHUNK"], version 2, and these sections:
 
@@ -21,35 +21,37 @@
     feat_id      f64   1 per feature OSM id
     v}
 
-    Version 1 (M6b, M6c) also had explicit triangle indices ([indices]) and rings for
-    stencil-then-cover fills ([ring_first], [ring_count], and two more ints per group);
-    {!read} rejects it with a message saying to rebuild the map.
+    Version 1 (M6b, M6c) also had explicit triangle indices ([indices]) and
+    rings for stencil-then-cover fills ([ring_first], [ring_count], and two more
+    ints per group); {!read} rejects it with a message saying to rebuild the
+    map.
 
-    {b Coordinates} are Web Mercator metres relative to the chunk's origin (frame
-    coordinates of {!Map_pack.frame}, rounded to the metre), stored as [float32]: the
-    client passes [camera - origin] (computed in float64) to the shaders, so precision
-    depends on the chunk's extent only: at most [2{^ -24}] of it (6 mm for a chunk 100 km
-    wide).
+    {b Coordinates} are Web Mercator metres relative to the chunk's origin
+    (frame coordinates of {!Map_pack.frame}, rounded to the metre), stored as
+    [float32]: the client passes [camera - origin] (computed in float64) to the
+    shaders, so precision depends on the chunk's extent only: at most [2{^ -24}]
+    of it (6 mm for a chunk 100 km wide).
 
-    {b Draw groups.} The features are sorted by draw group ([cls], then [bucket], the
-    layering bucket of {!Map_manifest.layer}), then Hilbert key. Each group present has
-    one entry, sorted, with the ranges of its points, triangle indices and features.
-    Within a group's points:
-    - a class with a stroke layer stores each part (open polyline, or closed ring with
-      its first point repeated at the end) followed by a break point, so a stroke batch
-      draws the whole range as segments (as {!Map_pack} [line_xy]);
-    - a class with a fill only stores its rings as their points alone (no closing point,
-      no break): only triangles refer to them.
-    Triangles index the points of the chunk (a group's triangles refer to its own
-    points). They are stored coded ({!Tri_codec}: a quarter of a byte per triangle plus
-    a few bytes per feature; a feature the codec cannot take keeps explicit indices
-    inline in [tri_topology]), and decoded to an index buffer by the client ([u16], or
-    [u32] when the chunk has more than 65,535 points); a group's [index_first] and
-    [index_count] are its range in that buffer.
+    {b Draw groups.} The features are sorted by draw group ([cls], then
+    [bucket], the layering bucket of {!Map_manifest.layer}), then Hilbert key.
+    Each group present has one entry, sorted, with the ranges of its points,
+    triangle indices and features. Within a group's points:
+    - a class with a stroke layer stores each part (open polyline, or closed
+      ring with its first point repeated at the end) followed by a break point,
+      so a stroke batch draws the whole range as segments (as {!Map_pack}
+      [line_xy]);
+    - a class with a fill only stores its rings as their points alone (no
+      closing point, no break): only triangles refer to them. Triangles index
+      the points of the chunk (a group's triangles refer to its own points).
+      They are stored coded ({!Tri_codec}: a quarter of a byte per triangle plus
+      a few bytes per feature; a feature the codec cannot take keeps explicit
+      indices inline in [tri_topology]), and decoded to an index buffer by the
+      client ([u16], or [u32] when the chunk has more than 65,535 points); a
+      group's [index_first] and [index_count] are its range in that buffer.
 
     A feature is a row of a tier table: a whole OSM feature, or one piece of a
-    shattered one ([piece] = 1). Its points run from [feat_point] to the next feature's
-    (or the group's end). *)
+    shattered one ([piece] = 1). Its points run from [feat_point] to the next
+    feature's (or the group's end). *)
 
 type float32s = Container.float32s
 type float64s = Container.float64s
@@ -77,12 +79,14 @@ type group = {
   feature_count : int;
 }
 
-type indices = U16 of Container.uint16s | U32 of int32s
-(** A decoded index buffer ({!Tri_codec.decode}). *)
+type indices =
+  | U16 of Container.uint16s
+  | U32 of int32s  (** A decoded index buffer ({!Tri_codec.decode}). *)
 
 type coded = {
   topology : string;  (** Section [tri_topology]: varints, see {!Tri_codec}. *)
-  bits : string;  (** Section [tri_bits]: two bits per triangle, four to a byte. *)
+  bits : string;
+      (** Section [tri_bits]: two bits per triangle, four to a byte. *)
 }
 
 type t = {
@@ -109,7 +113,6 @@ val triangle_count : t -> int
 (** From the groups: what the coded triangles hold. *)
 
 val points : t -> int
-
 val index_get : indices -> int -> int
 
 (** {1 Feature info} *)
@@ -118,7 +121,9 @@ type osm_type =
   | Node
   | Way
   | Relation
-  | Sea  (** A piece of geometry/sea (not an OSM element: its id is the piece's). *)
+  | Sea
+      (** A piece of geometry/sea (not an OSM element: its id is the piece's).
+      *)
 
 val info : cls:int -> bucket:int -> osm_type:osm_type -> piece:bool -> int32
 val info_cls : int32 -> int
@@ -128,7 +133,9 @@ val info_piece : int32 -> bool
 
 (** {1 Reading and writing} *)
 
-val to_bytes_with : blit:(bytes -> int -> Container.payload -> unit) -> t -> bytes
+val to_bytes_with :
+  blit:(bytes -> int -> Container.payload -> unit) -> t -> bytes
+
 val to_bytes : t -> bytes
 
 val read : Container.source -> t
@@ -136,11 +143,12 @@ val read : Container.source -> t
     @raise Container.Format_error, also on a chunk of format version 1 *)
 
 val check : t -> unit
-(** Section sizes; groups sorted by [(cls, bucket)], unique, with ranges within their
-    sections and contiguous in group order (index ranges: into the decoded buffer, the
-    sum of the groups' [index_count]); features within their group's points. The coded
-    streams are checked by {!Tri_codec.decode}.
+(** Section sizes; groups sorted by [(cls, bucket)], unique, with ranges within
+    their sections and contiguous in group order (index ranges: into the decoded
+    buffer, the sum of the groups' [index_count]); features within their group's
+    points. The coded streams are checked by {!Tri_codec.decode}.
     @raise Container.Format_error otherwise. *)
 
 val group_bounds : t -> group -> box
-(** Bounds of the points of a group (frame coordinates), break points skipped. *)
+(** Bounds of the points of a group (frame coordinates), break points skipped.
+*)

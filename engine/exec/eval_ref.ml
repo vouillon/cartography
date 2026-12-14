@@ -26,14 +26,18 @@ let test op c =
   | Expr.Ge -> c >= 0
 
 (* Evaluated arguments of a user function, typed like its arguments. *)
-type (_, _) cols = Nil : ('r, 'r) cols | Cons : 'a Column.t * ('f, 'r) cols -> ('a -> 'f, 'r) cols
+type (_, _) cols =
+  | Nil : ('r, 'r) cols
+  | Cons : 'a Column.t * ('f, 'r) cols -> ('a -> 'f, 'r) cols
 
 let rec apply : type f r. (f, r) cols -> f -> int -> r option =
  fun cols f i ->
   match cols with
   | Nil -> Some f
   | Cons (c, rest) -> (
-      match Column.get_opt c i with None -> None | Some v -> apply rest (f v) i)
+      match Column.get_opt c i with
+      | None -> None
+      | Some v -> apply rest (f v) i)
 
 let eval e (b : Batch.t) =
   let n = b.length in
@@ -75,7 +79,10 @@ let eval e (b : Batch.t) =
     match l with
     | [] -> None
     | h :: t ->
-        Some (List.fold_left (fun a x -> if pick (Type.compare ty x a) then x else a) h t)
+        Some
+          (List.fold_left
+             (fun a x -> if pick (Type.compare ty x a) then x else a)
+             h t)
   in
   let rec go : type a. a Rexpr.t -> a Column.t = function
     | Input (ty, i) -> Column.cast ty b.columns.(i)
@@ -114,7 +121,9 @@ let eval e (b : Batch.t) =
     | Coalesce (x, y) ->
         let ty = Rexpr.ty x and x = go x and y = go y in
         build ty (fun i ->
-            match Column.get_opt x i with Some v -> Some v | None -> Column.get_opt y i)
+            match Column.get_opt x i with
+            | Some v -> Some v
+            | None -> Column.get_opt y i)
     | If (c, x, y) ->
         let ty = Rexpr.ty x and c = go c and x = go x and y = go y in
         build ty (fun i ->
@@ -142,4 +151,3 @@ let eval e (b : Batch.t) =
     | Rexpr.Arg (x, rest) -> Cons (go x, columns rest)
   in
   go e
-

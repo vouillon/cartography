@@ -17,9 +17,17 @@ type _ t =
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
   | List_append : 'a list t * 'a t -> 'a list t
-  | Func : { name : string; ret : 'r Type.t; args : ('f, 'r) args; f : 'f } -> 'r t
+  | Func : {
+      name : string;
+      ret : 'r Type.t;
+      args : ('f, 'r) args;
+      f : 'f;
+    }
+      -> 'r t
 
-and (_, _) args = Nil : ('r, 'r) args | Arg : 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
+and (_, _) args =
+  | Nil : ('r, 'r) args
+  | Arg : 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
 
 type any = Any : 'a t -> any
 
@@ -104,8 +112,10 @@ let to_string name e =
     | Input (_, i) -> name i
     | Null _ -> "null"
     | Int_op (op, a, b) -> Printf.sprintf "(%s %s %s)" (go a) (int_op op) (go b)
-    | Float_op (op, a, b) -> Printf.sprintf "(%s %s %s)" (go a) (float_op op) (go b)
-    | Compare (op, a, b) -> Printf.sprintf "(%s %s %s)" (go a) (Expr.cmp_name op) (go b)
+    | Float_op (op, a, b) ->
+        Printf.sprintf "(%s %s %s)" (go a) (float_op op) (go b)
+    | Compare (op, a, b) ->
+        Printf.sprintf "(%s %s %s)" (go a) (Expr.cmp_name op) (go b)
     | And (a, b) -> Printf.sprintf "(%s && %s)" (go a) (go b)
     | Or (a, b) -> Printf.sprintf "(%s || %s)" (go a) (go b)
     | Not a -> Printf.sprintf "not %s" (go a)
@@ -118,7 +128,8 @@ let to_string name e =
     | List_min a -> Printf.sprintf "list_min(%s)" (go a)
     | List_max a -> Printf.sprintf "list_max(%s)" (go a)
     | List_append (l, x) -> Printf.sprintf "list_append(%s, %s)" (go l) (go x)
-    | Func { name; args; _ } -> Printf.sprintf "%s(%s)" name (String.concat ", " (go_args args))
+    | Func { name; args; _ } ->
+        Printf.sprintf "%s(%s)" name (String.concat ", " (go_args args))
   and go_args : type f r. (f, r) args -> string list = function
     | Nil -> []
     | Arg (x, rest) -> go x :: go_args rest
@@ -139,10 +150,12 @@ let agg_to_string (type a) name (a : a agg) =
   | List e -> call "list" e
   | Udf { name = n; inputs; _ } ->
       Printf.sprintf "%s(%s)" n
-        (String.concat ", " (List.map (fun (_, Any e) -> to_string name e) inputs))
+        (String.concat ", "
+           (List.map (fun (_, Any e) -> to_string name e) inputs))
   | Field { record; index; _ } ->
       Printf.sprintf "%s(%s).%s" record.name
-        (String.concat ", " (List.map (fun (_, Any e) -> to_string name e) record.inputs))
+        (String.concat ", "
+           (List.map (fun (_, Any e) -> to_string name e) record.inputs))
         (fst record.outputs.(index))
 
 type _ win =
@@ -176,7 +189,8 @@ let win_to_string (type a) name (w : a win) =
   | Running_sum { exclusive; x } ->
       Printf.sprintf "running_sum(%s%s)" (to_string name x) (excl exclusive)
   | Running_count { exclusive; cond } ->
-      Printf.sprintf "running_count(%s%s)" (to_string name cond) (excl exclusive)
+      Printf.sprintf "running_count(%s%s)" (to_string name cond)
+        (excl exclusive)
   | Lag e -> Printf.sprintf "lag(%s)" (to_string name e)
   | Lead e -> Printf.sprintf "lead(%s)" (to_string name e)
 
@@ -188,23 +202,40 @@ let inputs e =
   let rec go : type a. a t -> unit = function
     | Const _ | Null _ -> ()
     | Input (_, i) -> acc := i :: !acc
-    | Int_op (_, a, b) -> go a; go b
-    | Float_op (_, a, b) -> go a; go b
-    | Compare (_, a, b) -> go a; go b
-    | And (a, b) | Or (a, b) -> go a; go b
+    | Int_op (_, a, b) ->
+        go a;
+        go b
+    | Float_op (_, a, b) ->
+        go a;
+        go b
+    | Compare (_, a, b) ->
+        go a;
+        go b
+    | And (a, b) | Or (a, b) ->
+        go a;
+        go b
     | Not a -> go a
     | Is_null a -> go a
-    | Coalesce (a, b) -> go a; go b
-    | If (c, a, b) -> go c; go a; go b
+    | Coalesce (a, b) ->
+        go a;
+        go b
+    | If (c, a, b) ->
+        go c;
+        go a;
+        go b
     | Float_of_int a -> go a
     | Int_of_bool a -> go a
     | List_length a -> go a
     | List_min a | List_max a -> go a
-    | List_append (l, x) -> go l; go x
+    | List_append (l, x) ->
+        go l;
+        go x
     | Func { args; _ } -> go_args args
   and go_args : type f r. (f, r) args -> unit = function
     | Nil -> ()
-    | Arg (x, rest) -> go x; go_args rest
+    | Arg (x, rest) ->
+        go x;
+        go_args rest
   in
   go e;
   List.sort_uniq compare !acc
@@ -233,7 +264,9 @@ let rec map_inputs : type a. (int -> int) -> a t -> a t =
   | Func r -> Func { r with args = map_args f r.args }
 
 and map_args : type g r. (int -> int) -> (g, r) args -> (g, r) args =
- fun f -> function Nil -> Nil | Arg (x, rest) -> Arg (map_inputs f x, map_args f rest)
+ fun f -> function
+  | Nil -> Nil
+  | Arg (x, rest) -> Arg (map_inputs f x, map_args f rest)
 
 let agg_inputs (type a) (a : a agg) =
   match a with
@@ -257,11 +290,15 @@ let map_agg_inputs (type a) f (a : a agg) : a agg =
   | First e -> First (m e)
   | Last e -> Last (m e)
   | List e -> List (m e)
-  | Udf r -> Udf { r with inputs = List.map (fun (x, Any e) -> (x, Any (m e))) r.inputs }
+  | Udf r ->
+      Udf
+        { r with inputs = List.map (fun (x, Any e) -> (x, Any (m e))) r.inputs }
   | Field r ->
       (* Every field of a record is mapped with the same function: the copies stay
          equivalent, and are still recognised by [uid]. *)
-      let inputs = List.map (fun (x, Any e) -> (x, Any (m e))) r.record.inputs in
+      let inputs =
+        List.map (fun (x, Any e) -> (x, Any (m e))) r.record.inputs
+      in
       Field { r with record = { r.record with inputs } }
 
 let win_inputs (type a) (w : a win) =

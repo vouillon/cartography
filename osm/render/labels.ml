@@ -13,12 +13,20 @@ let max (a : int) (b : int) = if a >= b then a else b
 
 let unit_m = Line_merge.unit_m
 let deg v = float v *. 1e-7
-let proj_y lat = int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
-let unproj_y y = int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
+
+let proj_y lat =
+  int_of_float (Float.round (Mercator.y_of_lat (deg lat) /. unit_m))
+
+let unproj_y y =
+  int_of_float (Float.round (Mercator.lat_of_y (float y *. unit_m) *. 1e7))
+
 let pixel_m z = 2. *. Float.pi *. Mercator.radius /. 256. /. (2. ** z)
 
 let bounds xs ys =
-  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+  let x0 = ref max_int
+  and y0 = ref max_int
+  and x1 = ref min_int
+  and y1 = ref min_int in
   Array.iteri
     (fun i x ->
       x0 := min !x0 x;
@@ -29,11 +37,16 @@ let bounds xs ys =
   (!x0, !y0, !x1, !y1)
 
 let bounds_slice lons_v lats_v row =
-  let a = Slice.Int_list.row_start lons_v row and b = Slice.Int_list.row_end lons_v row in
+  let a = Slice.Int_list.row_start lons_v row
+  and b = Slice.Int_list.row_end lons_v row in
   let la = Slice.Int_list.row_start lats_v row in
-  let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+  let x0 = ref max_int
+  and y0 = ref max_int
+  and x1 = ref min_int
+  and y1 = ref min_int in
   for k = 0 to b - a - 1 do
-    let x = Slice.Int_list.elem lons_v (a + k) and y = Slice.Int_list.elem lats_v (la + k) in
+    let x = Slice.Int_list.elem lons_v (a + k)
+    and y = Slice.Int_list.elem lats_v (la + k) in
     if x < !x0 then x0 := x;
     if x > !x1 then x1 := x;
     if y < !y0 then y0 := y;
@@ -53,13 +66,16 @@ let hilbert_of_slice lons_v lats_v row =
 let length px py =
   let l = ref 0. in
   for i = 1 to Array.length px - 1 do
-    l := !l +. Float.hypot (float (px.(i) - px.(i - 1))) (float (py.(i) - py.(i - 1)))
+    l :=
+      !l
+      +. Float.hypot (float (px.(i) - px.(i - 1))) (float (py.(i) - py.(i - 1)))
   done;
   !l
 
 (* Projected length directly from Slice.Int_list lon/lat columns, with zero array allocation. *)
 let length_lon_lat_slice lons_v lats_v row =
-  let a = Slice.Int_list.row_start lons_v row and b = Slice.Int_list.row_end lons_v row in
+  let a = Slice.Int_list.row_start lons_v row
+  and b = Slice.Int_list.row_end lons_v row in
   let n = b - a in
   if n < 2 then 0.
   else begin
@@ -93,8 +109,8 @@ module Label = struct
   let hilbert = Table.int def "hilbert"
 end
 
-
-let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons ~lats =
+let emit out ~cls ~priority ~min_zoom ~max_zoom ~text ~osm_type ~osm_id ~lons
+    ~lats =
   Rows.add out (fun o ->
       Record.set o Label.cls cls;
       Record.set o Label.priority priority;
@@ -111,8 +127,16 @@ let finish q =
   q
   |> Q.select
        [
-         Label.cls; Label.priority; Label.min_zoom; Label.max_zoom; Label.text; Label.osm_type; Label.osm_id; Label.lons;
-         Label.lats; Label.hilbert;
+         Label.cls;
+         Label.priority;
+         Label.min_zoom;
+         Label.max_zoom;
+         Label.text;
+         Label.osm_type;
+         Label.osm_id;
+         Label.lons;
+         Label.lats;
+         Label.hilbert;
        ]
   |> Q.bind Label.def
 
@@ -168,12 +192,15 @@ let isolate (ps : place_input array) =
   let last_coarse = ref (-1) in
   for idx = 0 to n - 1 do
     let p = Array.unsafe_get ps (Array.unsafe_get order idx) in
-    if p.floor <. p.latest && iso_scale /. (2. ** p.floor) >. fine_limit then last_coarse := idx
+    if p.floor <. p.latest && iso_scale /. (2. ** p.floor) >. fine_limit then
+      last_coarse := idx
   done;
   let next_fine = Array.make n (-1) in
   let next_coarse = Array.make n (-1) in
   let grid_fine : int ref Int_tbl.t = Int_tbl.create (max 16 (n / 2)) in
-  let grid_coarse : int ref Int_tbl.t = Int_tbl.create (max 16 (min (n / 8) (!last_coarse + 1))) in
+  let grid_coarse : int ref Int_tbl.t =
+    Int_tbl.create (max 16 (min (n / 8) (!last_coarse + 1)))
+  in
   let pack cx cy = ((cx + 0x2000_0000) lsl 30) lor (cy + 0x2000_0000) in
   let cell_of c v = int_of_float (Float.floor (v /. c)) in
   let push_grid g next k i =
@@ -214,11 +241,13 @@ let isolate (ps : place_input array) =
                   let d2 = (dx *. dx) +. (dy *. dy) in
                   if d2 <=. !cur_r2 && d2 <=. Array.unsafe_get vis_r2 jj then begin
                     let d = Float.hypot dx dy in
-                    let sep = if d >. 0. then Float.log2 (iso_scale /. d) else infinity in
+                    let sep =
+                      if d >. 0. then Float.log2 (iso_scale /. d) else infinity
+                    in
                     let until = Float.min sep hu in
                     if Array.unsafe_get zoom jj <. until && until >. !z then begin
                       z := until;
-                      let r = (iso_scale /. (2. ** until)) *. 1.000001 in
+                      let r = iso_scale /. (2. ** until) *. 1.000001 in
                       cur_r2 := r *. r;
                       let k' = int_of_float (Float.ceil (r /. cell)) in
                       if k' < !k then k := k'
@@ -251,11 +280,15 @@ let isolate (ps : place_input array) =
     in
     Array.unsafe_set zoom i z;
     if z <. p.until then begin
-      let vr = (iso_scale /. (2. ** z)) *. 1.000001 in
+      let vr = iso_scale /. (2. ** z) *. 1.000001 in
       Array.unsafe_set vis_r2 i (vr *. vr);
-      push_grid grid_fine next_fine (pack (cell_of cell_fine p.x) (cell_of cell_fine p.y)) i;
+      push_grid grid_fine next_fine
+        (pack (cell_of cell_fine p.x) (cell_of cell_fine p.y))
+        i;
       if idx < !last_coarse then
-        push_grid grid_coarse next_coarse (pack (cell_of cell_coarse p.x) (cell_of cell_coarse p.y)) i
+        push_grid grid_coarse next_coarse
+          (pack (cell_of cell_coarse p.x) (cell_of cell_coarse p.y))
+          i
     end;
     if idx = !last_coarse then Int_tbl.reset grid_coarse
   done;
@@ -322,7 +355,9 @@ let places (t : Build.tables) =
                    scan (j + 1) (hp || c = k_place) (hn || c = k_name)
                in
                if scan k0 false false then
-                 let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
+                 let tags =
+                   Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)
+                 in
                  match Label_style.place_class tags with
                  | None -> ()
                  | Some cls -> (
@@ -332,31 +367,54 @@ let places (t : Build.tables) =
                          let c = Label_style.classes.(cls) in
                          Rows.add out (fun o ->
                              Record.set o Place_row.cls cls;
-                             Record.set o Place_row.priority (Label_style.place_priority ~cls tags);
-                             Record.set o Place_row.floor_zoom (Label_style.place_floor_zoom ~cls tags);
-                             Record.set o Place_row.min_zoom (Label_style.place_min_zoom ~cls tags);
+                             Record.set o Place_row.priority
+                               (Label_style.place_priority ~cls tags);
+                             Record.set o Place_row.floor_zoom
+                               (Label_style.place_floor_zoom ~cls tags);
+                             Record.set o Place_row.min_zoom
+                               (Label_style.place_min_zoom ~cls tags);
                              Record.set o Place_row.max_zoom c.max_zoom;
                              Record.set o Place_row.text text;
-                             Record.set o Place_row.osm_id (Slice.get osm_id_c row);
+                             Record.set o Place_row.osm_id
+                               (Slice.get osm_id_c row);
                              Record.set o Place_row.lon (Slice.get lon_c row);
                              Record.set o Place_row.lat (Slice.get lat_c row))))
     |> Q.select
          [
-           Place_row.cls; Place_row.priority; Place_row.floor_zoom; Place_row.min_zoom; Place_row.max_zoom;
-           Place_row.text; Place_row.osm_id; Place_row.lon; Place_row.lat;
+           Place_row.cls;
+           Place_row.priority;
+           Place_row.floor_zoom;
+           Place_row.min_zoom;
+           Place_row.max_zoom;
+           Place_row.text;
+           Place_row.osm_id;
+           Place_row.lon;
+           Place_row.lat;
          ]
   in
   let udf =
     Agg.udf_record "place_isolation" Isolation.def
       [
-        Place_row.cls; Place_row.priority; Place_row.floor_zoom; Place_row.min_zoom; Place_row.max_zoom;
-        Place_row.text; Place_row.osm_id; Place_row.lon; Place_row.lat;
-      ]
-      (fun g o ->
+        Place_row.cls;
+        Place_row.priority;
+        Place_row.floor_zoom;
+        Place_row.min_zoom;
+        Place_row.max_zoom;
+        Place_row.text;
+        Place_row.osm_id;
+        Place_row.lon;
+        Place_row.lat;
+      ] (fun g o ->
         let c x = Group.column g x in
-        let cls_c = c Place_row.cls and pr = c Place_row.priority and fl = c Place_row.floor_zoom in
-        let mz = c Place_row.min_zoom and xz = c Place_row.max_zoom and text_c = c Place_row.text in
-        let ids = c Place_row.osm_id and lon_c = c Place_row.lon and lat_c = c Place_row.lat in
+        let cls_c = c Place_row.cls
+        and pr = c Place_row.priority
+        and fl = c Place_row.floor_zoom in
+        let mz = c Place_row.min_zoom
+        and xz = c Place_row.max_zoom
+        and text_c = c Place_row.text in
+        let ids = c Place_row.osm_id
+        and lon_c = c Place_row.lon
+        and lat_c = c Place_row.lat in
         let ng = Group.length g in
         let cls_arr = Array.make ng 0 in
         let pr_arr = Array.make ng 0 in
@@ -402,25 +460,40 @@ let places (t : Build.tables) =
   and u_osm_id = col ~ty:Type.int "osm_id"
   and u_lon = col ~ty:Type.int "lon"
   and u_lat = col ~ty:Type.int "lat" in
-  rows
-  |> Q.group_by [] [ udf ]
+  rows |> Q.group_by [] [ udf ]
   |> Q.unnest
        [
-         Isolation.cls; Isolation.priority; Isolation.min_zoom; Isolation.max_zoom; Isolation.text;
-         Isolation.osm_id; Isolation.lon; Isolation.lat;
+         Isolation.cls;
+         Isolation.priority;
+         Isolation.min_zoom;
+         Isolation.max_zoom;
+         Isolation.text;
+         Isolation.osm_id;
+         Isolation.lon;
+         Isolation.lat;
        ]
-  |> Q.flat_map_batch ~at_most_one:true "place_geom" Place_geom.def [ u_lon; u_lat ] (fun b ->
-       let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
-       fun row out ->
-         let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
-         Rows.add out (fun o ->
-             Record.set_int_array o Place_geom.lons [| lon |];
-             Record.set_int_array o Place_geom.lats [| lat |];
-             Record.set o Place_geom.hilbert (Spatial.Hilbert.of_lon_lat lon lat)))
+  |> Q.flat_map_batch ~at_most_one:true "place_geom" Place_geom.def
+       [ u_lon; u_lat ] (fun b ->
+         let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
+         fun row out ->
+           let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
+           Rows.add out (fun o ->
+               Record.set_int_array o Place_geom.lons [| lon |];
+               Record.set_int_array o Place_geom.lats [| lat |];
+               Record.set o Place_geom.hilbert
+                 (Spatial.Hilbert.of_lon_lat lon lat)))
   |> Q.select
        [
-         u_cls; u_priority; u_min_zoom; u_max_zoom; u_text; E.int 0 |> as_ "osm_type"; u_osm_id;
-         Place_geom.lons; Place_geom.lats; Place_geom.hilbert;
+         u_cls;
+         u_priority;
+         u_min_zoom;
+         u_max_zoom;
+         u_text;
+         E.int 0 |> as_ "osm_type";
+         u_osm_id;
+         Place_geom.lons;
+         Place_geom.lats;
+         Place_geom.hilbert;
        ]
   |> Q.bind Label.def
 
@@ -434,7 +507,10 @@ let area_anchor px lats rings polygons =
     let s = ref 0. in
     for i = 0 to n - 1 do
       let j = if i = n - 1 then 0 else i + 1 in
-      s := !s +. ((float px.(a + i) *. float py.(a + j)) -. (float px.(a + j) *. float py.(a + i)))
+      s :=
+        !s
+        +. ((float px.(a + i) *. float py.(a + j))
+           -. (float px.(a + j) *. float py.(a + i)))
     done;
     Float.abs !s /. 2.
   in
@@ -458,9 +534,15 @@ let area_anchor px lats rings polygons =
   else begin
     let r0 = polygons.(!best) and r1 = polygons.(!best + 1) in
     let v0 = rings.(r0) and v1 = rings.(r1) in
-    let sub_x = Array.sub px v0 (v1 - v0) and sub_y = Array.sub py v0 (v1 - v0) in
+    let sub_x = Array.sub px v0 (v1 - v0)
+    and sub_y = Array.sub py v0 (v1 - v0) in
     let coords = Geom.Coords.of_arrays sub_x sub_y in
-    let poly = { Geom.Polygon.coords; rings = Array.init (r1 - r0 + 1) (fun k -> rings.(r0 + k) - v0) } in
+    let poly =
+      {
+        Geom.Polygon.coords;
+        rings = Array.init (r1 - r0 + 1) (fun k -> rings.(r0 + k) - v0);
+      }
+    in
     let x0, y0, x1, y1 = bounds sub_x sub_y in
     (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
        any zoom it is drawn at, and big rings cost less. *)
@@ -470,7 +552,8 @@ let area_anchor px lats rings polygons =
   end
 
 let area_label_of_style =
-  Array.init Style.count (fun c -> match Label_style.area_class c with Some lc -> lc | None -> -1)
+  Array.init Style.count (fun c ->
+      match Label_style.area_class c with Some lc -> lc | None -> -1)
 
 (* Named areas of the classes with an area label (water, parks, woods).
    When {!Build.cached_polygon_classes} is available, bit 7 filters to named area-label
@@ -482,13 +565,24 @@ let areas (t : Build.tables) =
       let poly_tbl, area_cls =
         Table.with_int8_column t.polygons ~name:"area_cls" cls_ba
           ~decode:(fun b ->
-            if b = 255 || b land 0x80 = 0 then -1 else Array.unsafe_get area_label_of_style (b land 0x7f))
+            if b = 255 || b land 0x80 = 0 then -1
+            else Array.unsafe_get area_label_of_style (b land 0x7f))
           ~keep:(fun c -> c >= 0)
           ()
       in
       Q.scan poly_tbl
       |> Q.flat_map_batch ~at_most_one:true "area_label" Label.def
-           [ area_cls; P.osm_type; P.osm_id; P.lons; P.lats; P.rings; P.polygons; P.tag_keys; P.tag_values ] (fun b ->
+           [
+             area_cls;
+             P.osm_type;
+             P.osm_id;
+             P.lons;
+             P.lats;
+             P.rings;
+             P.polygons;
+             P.tag_keys;
+             P.tag_values;
+           ] (fun b ->
              let cls_c = Batch.column b area_cls in
              let osm_type_c = Batch.column b P.osm_type in
              let osm_id_c = Batch.column b P.osm_id in
@@ -496,8 +590,12 @@ let areas (t : Build.tables) =
              let lats_c = Batch.column b P.lats in
              let rings_c = Batch.column b P.rings in
              let polygons_c = Batch.column b P.polygons in
-             let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys) in
-             let vc = Slice.String_list_codes.of_slice (Batch.column b P.tag_values) in
+             let kc =
+               Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+             in
+             let vc =
+               Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
+             in
              let text_of = Label_style.compile_text ~keys:kc ~values:vc in
              fun row out ->
                let cls = Slice.get cls_c row in
@@ -505,28 +603,51 @@ let areas (t : Build.tables) =
                | None -> ()
                | Some text -> (
                    match
-                     area_anchor (Slice.get_int_array lons_c row) (Slice.get_int_array lats_c row)
-                       (Slice.get_int_array rings_c row) (Slice.get_int_array polygons_c row)
+                     area_anchor
+                       (Slice.get_int_array lons_c row)
+                       (Slice.get_int_array lats_c row)
+                       (Slice.get_int_array rings_c row)
+                       (Slice.get_int_array polygons_c row)
                    with
                    | None -> ()
                    | Some (x, y, area_m2) ->
-                       let osm_type = match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1 in
-                       emit out ~cls ~priority:(Label_style.size_priority ~cls area_m2)
-                         ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2) ~max_zoom:infinity ~text ~osm_type
-                         ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |] ~lats:[| y |]))
+                       let osm_type =
+                         match Slice.get osm_type_c row with
+                         | "relation" -> 2
+                         | _ -> 1
+                       in
+                       emit out ~cls
+                         ~priority:(Label_style.size_priority ~cls area_m2)
+                         ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2)
+                         ~max_zoom:infinity ~text ~osm_type
+                         ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |]
+                         ~lats:[| y |]))
       |> finish
   | None ->
       Q.scan t.polygons
       |> Q.flat_map_batch ~at_most_one:true "area_label" Label.def
-           [ P.osm_type; P.osm_id; P.lons; P.lats; P.rings; P.polygons; P.tag_keys; P.tag_values ] (fun b ->
+           [
+             P.osm_type;
+             P.osm_id;
+             P.lons;
+             P.lats;
+             P.rings;
+             P.polygons;
+             P.tag_keys;
+             P.tag_values;
+           ] (fun b ->
              let osm_type_c = Batch.column b P.osm_type in
              let osm_id_c = Batch.column b P.osm_id in
              let lons_c = Batch.column b P.lons in
              let lats_c = Batch.column b P.lats in
              let rings_c = Batch.column b P.rings in
              let polygons_c = Batch.column b P.polygons in
-             let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys) in
-             let vc = Slice.String_list_codes.of_slice (Batch.column b P.tag_values) in
+             let kc =
+               Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+             in
+             let vc =
+               Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
+             in
              let k_name = Slice.String_list_codes.find_code kc "name" in
              let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
              let text_of = Label_style.compile_text ~keys:kc ~values:vc in
@@ -548,15 +669,27 @@ let areas (t : Build.tables) =
                        | None -> ()
                        | Some text -> (
                            match
-                             area_anchor (Slice.get_int_array lons_c row) (Slice.get_int_array lats_c row)
-                               (Slice.get_int_array rings_c row) (Slice.get_int_array polygons_c row)
+                             area_anchor
+                               (Slice.get_int_array lons_c row)
+                               (Slice.get_int_array lats_c row)
+                               (Slice.get_int_array rings_c row)
+                               (Slice.get_int_array polygons_c row)
                            with
                            | None -> ()
                            | Some (x, y, area_m2) ->
-                               let osm_type = match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1 in
-                               emit out ~cls ~priority:(Label_style.size_priority ~cls area_m2)
-                                 ~min_zoom:(Label_style.area_min_zoom ~cls ~area_m2) ~max_zoom:infinity ~text ~osm_type
-                                 ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |] ~lats:[| y |]))
+                               let osm_type =
+                                 match Slice.get osm_type_c row with
+                                 | "relation" -> 2
+                                 | _ -> 1
+                               in
+                               emit out ~cls
+                                 ~priority:
+                                   (Label_style.size_priority ~cls area_m2)
+                                 ~min_zoom:
+                                   (Label_style.area_min_zoom ~cls ~area_m2)
+                                 ~max_zoom:infinity ~text ~osm_type
+                                 ~osm_id:(Slice.get osm_id_c row) ~lons:[| x |]
+                                 ~lats:[| y |]))
       |> finish
 
 (* ---- Named lines joined end to end: render/label_ways, render/label_chains ---- *)
@@ -594,11 +727,23 @@ let label_ways (t : Build.tables) =
   let source (module M : F.LINES) table =
     Q.scan table
     |> Q.flat_map_batch "label_way" Way.def
-         [ M.osm_id; M.tag_keys; M.tag_values; M.lons; M.lats; M.first_node; M.last_node; M.complete ]
-         (fun b ->
+         [
+           M.osm_id;
+           M.tag_keys;
+           M.tag_values;
+           M.lons;
+           M.lats;
+           M.first_node;
+           M.last_node;
+           M.complete;
+         ] (fun b ->
            let osm_id_c = Batch.column b M.osm_id in
-           let kc = Slice.String_list_codes.of_slice (Batch.column b M.tag_keys) in
-           let vc = Slice.String_list_codes.of_slice (Batch.column b M.tag_values) in
+           let kc =
+             Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
+           in
+           let vc =
+             Slice.String_list_codes.of_slice (Batch.column b M.tag_values)
+           in
            let lons_c = Batch.column b M.lons in
            let lats_c = Batch.column b M.lats in
            let first_c = Batch.column b M.first_node in
@@ -616,7 +761,8 @@ let label_ways (t : Build.tables) =
                  if j = k1 then false
                  else
                    let c = Slice.String_list_codes.code kc j in
-                   if c = k_name || c = k_ref then true else has_label_key (j + 1)
+                   if c = k_name || c = k_ref then true
+                   else has_label_key (j + 1)
                in
                if has_label_key k0 then
                  let sc = classify row in
@@ -635,12 +781,22 @@ let label_ways (t : Build.tables) =
                                Record.set o Way.text text;
                                Record.copy_from o Way.lons lons_c row;
                                Record.copy_from o Way.lats lats_c row;
-                               Record.set o Way.first_node (Slice.get first_c row);
+                               Record.set o Way.first_node
+                                 (Slice.get first_c row);
                                Record.set o Way.last_node (Slice.get last_c row);
-                               Record.set o Way.complete (Slice.get complete_c row))))
+                               Record.set o Way.complete
+                                 (Slice.get complete_c row))))
     |> Q.select
          [
-           Way.osm_id; Way.cls; Way.bucket; Way.state; Way.text; Way.lons; Way.lats; Way.first_node; Way.last_node;
+           Way.osm_id;
+           Way.cls;
+           Way.bucket;
+           Way.state;
+           Way.text;
+           Way.lons;
+           Way.lats;
+           Way.first_node;
+           Way.last_node;
            Way.complete;
          ]
   in
@@ -658,8 +814,8 @@ let chains ways places =
   let module L = Line_merge.Place in
   let emit_line_label ~id_col ~cls_col ~text_col ~lons_col ~lats_col q =
     q
-    |> Q.flat_map_batch ~at_most_one:true "chain_label" Label.def [ id_col; cls_col; text_col; lons_col; lats_col ]
-         (fun b ->
+    |> Q.flat_map_batch ~at_most_one:true "chain_label" Label.def
+         [ id_col; cls_col; text_col; lons_col; lats_col ] (fun b ->
            let id_c = Batch.column b id_col in
            let cls_c = Batch.column b cls_col in
            let text_c = Batch.column b text_col in
@@ -674,7 +830,8 @@ let chains ways places =
              let h = hilbert_of_slice lons_v lats_v row in
              Rows.add out (fun o ->
                  Record.set o Label.cls cls;
-                 Record.set o Label.priority (Label_style.size_priority ~cls len_m);
+                 Record.set o Label.priority
+                   (Label_style.size_priority ~cls len_m);
                  Record.set o Label.min_zoom c.min_zoom;
                  Record.set o Label.max_zoom c.max_zoom;
                  Record.set o Label.text (Slice.get text_c row);
@@ -688,10 +845,12 @@ let chains ways places =
   let singletons =
     Q.scan ways
     |> Q.anti_join ~on:[ (Way.osm_id, L.way) ] (Q.scan places)
-    |> emit_line_label ~id_col:Way.osm_id ~cls_col:Way.cls ~text_col:Way.text ~lons_col:Way.lons ~lats_col:Way.lats
+    |> emit_line_label ~id_col:Way.osm_id ~cls_col:Way.cls ~text_col:Way.text
+         ~lons_col:Way.lons ~lats_col:Way.lats
   in
   let concat_udf =
-    Agg.udf_record "label_concat" Concat.def [ L.seq; L.reversed; Way.lons; Way.lats ] (fun g o ->
+    Agg.udf_record "label_concat" Concat.def
+      [ L.seq; L.reversed; Way.lons; Way.lats ] (fun g o ->
         let ng = Group.length g in
         let revs = Group.column g L.reversed in
         let lons = Group.column g Way.lons and lats = Group.column g Way.lats in
@@ -702,12 +861,12 @@ let chains ways places =
         else begin
           let seqs = Group.column g L.seq in
           let order = Array.init ng Fun.id in
-          if ng = 2 then begin
-            if Slice.get seqs 0 > Slice.get seqs 1 then begin
+          if ng = 2 then
+            begin if Slice.get seqs 0 > Slice.get seqs 1 then begin
               Array.unsafe_set order 0 1;
               Array.unsafe_set order 1 0
             end
-          end
+            end
           else if ng > 2 then begin
             let keys = Array.init ng (fun i -> Slice.get seqs i) in
             Int_sort.sort_by_key order keys ng
@@ -717,7 +876,9 @@ let chains ways places =
           let total = ref 0 in
           for k = 0 to ng - 1 do
             let idx = Array.unsafe_get order k in
-            let len = Slice.Int_list.row_end lv idx - Slice.Int_list.row_start lv idx in
+            let len =
+              Slice.Int_list.row_end lv idx - Slice.Int_list.row_start lv idx
+            in
             if k = 0 then total := len else total := !total + len - 1
           done;
           let xs = Array.make !total 0 in
@@ -726,20 +887,25 @@ let chains ways places =
           for k = 0 to ng - 1 do
             let idx = Array.unsafe_get order k in
             let rev = Slice.get revs idx in
-            let a = Slice.Int_list.row_start lv idx and b = Slice.Int_list.row_end lv idx in
+            let a = Slice.Int_list.row_start lv idx
+            and b = Slice.Int_list.row_end lv idx in
             let la = Slice.Int_list.row_start tv idx in
             let len = b - a in
             if len = 0 then invalid_arg "Line_merge.concat: empty member";
             let first_x, first_y =
-              if rev then (Slice.Int_list.elem lv (b - 1), Slice.Int_list.elem tv (la + len - 1))
+              if rev then
+                ( Slice.Int_list.elem lv (b - 1),
+                  Slice.Int_list.elem tv (la + len - 1) )
               else (Slice.Int_list.elem lv a, Slice.Int_list.elem tv la)
             in
             let start_j =
               if k = 0 then 0
               else begin
                 let p = !pos - 1 in
-                if Array.unsafe_get xs p <> first_x || Array.unsafe_get ys p <> first_y then
-                  invalid_arg "Line_merge.concat: members do not meet";
+                if
+                  Array.unsafe_get xs p <> first_x
+                  || Array.unsafe_get ys p <> first_y
+                then invalid_arg "Line_merge.concat: members do not meet";
                 1
               end
             in
@@ -762,12 +928,19 @@ let chains ways places =
           Record.set_int_array o Concat.lats ys
         end)
   in
-  let cls = col ~ty:Type.int "label_cls" and text = col ~ty:Type.string "label_text" in
+  let cls = col ~ty:Type.int "label_cls"
+  and text = col ~ty:Type.string "label_text" in
   let joined =
     Q.scan ways
     |> Q.join ~on:[ (Way.osm_id, L.way) ] (Q.scan places)
-    |> Q.group_by [ L.chain ] [ concat_udf; Agg.first Way.cls |> as_ "label_cls"; Agg.first Way.text |> as_ "label_text" ]
-    |> emit_line_label ~id_col:L.chain ~cls_col:cls ~text_col:text ~lons_col:Concat.lons ~lats_col:Concat.lats
+    |> Q.group_by [ L.chain ]
+         [
+           concat_udf;
+           Agg.first Way.cls |> as_ "label_cls";
+           Agg.first Way.text |> as_ "label_text";
+         ]
+    |> emit_line_label ~id_col:L.chain ~cls_col:cls ~text_col:text
+         ~lons_col:Concat.lons ~lats_col:Concat.lats
   in
   Q.union [ singletons; joined ] |> finish
 
@@ -777,7 +950,14 @@ let ways_path = "render/label_ways"
 let chains_path = "render/label_chains"
 let labels_path = "render/labels"
 
-type stats = { places : int; areas : int; ways : int; chains : int; lines : int; rows : int }
+type stats = {
+  places : int;
+  areas : int;
+  ways : int;
+  chains : int;
+  lines : int;
+  rows : int;
+}
 
 let materialize db (t : Build.tables) =
   Db.materialize db ways_path (label_ways t |> Q.order_by [ Way.osm_id ]);
@@ -785,7 +965,17 @@ let materialize db (t : Build.tables) =
   let lines =
     Q.scan ways
     |> Q.select
-         [ Way.osm_id; Way.cls; Way.bucket; Way.state; Way.lons; Way.lats; Way.first_node; Way.last_node; Way.complete ]
+         [
+           Way.osm_id;
+           Way.cls;
+           Way.bucket;
+           Way.state;
+           Way.lons;
+           Way.lats;
+           Way.first_node;
+           Way.last_node;
+           Way.complete;
+         ]
     |> Q.bind Line_merge.Line.def
   in
   Db.materialize ~unique:[ Line_merge.Place.way ] db chains_path
@@ -793,20 +983,21 @@ let materialize db (t : Build.tables) =
   let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
   let p = places t and a = areas t and c = chains ways places_t in
   Db.materialize db labels_path
-    (Q.union [ p; a; c ] |> Q.bind Label.def |> Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ]);
+    (Q.union [ p; a; c ]
+    |> Q.bind Label.def
+    |> Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ]);
   Build.clear_polygon_classes ();
   let table = Db.table db labels_path ~def:Label.def in
   let np = ref 0 and na = ref 0 and nl = ref 0 in
-  Q.scan table
-  |> Q.select [ Label.cls ]
+  Q.scan table |> Q.select [ Label.cls ]
   |> Q.iter_batches (fun b ->
-         let cls_c = Batch.column b Label.cls in
-         for i = 0 to Batch.length b - 1 do
-           match Label_style.classes.(Slice.get cls_c i).kind with
-           | Place -> incr np
-           | Area -> incr na
-           | Road | Waterway -> incr nl
-         done);
+      let cls_c = Batch.column b Label.cls in
+      for i = 0 to Batch.length b - 1 do
+        match Label_style.classes.(Slice.get cls_c i).kind with
+        | Place -> incr np
+        | Area -> incr na
+        | Road | Waterway -> incr nl
+      done);
   let chain_count = ref 0 in
   Q.scan places_t
   |> Q.filter E.(Line_merge.Place.seq = int 0)
@@ -849,7 +1040,9 @@ end
 
 (* The zooms a tier is drawn at, with the loader's hysteresis (0.3 levels) and a margin. *)
 let margin = 0.5
-let in_tier (tr : Tiers.tier) ~min_zoom ~max_zoom = min_zoom <. tr.max_zoom +. margin && max_zoom >. tr.min_zoom -. margin
+
+let in_tier (tr : Tiers.tier) ~min_zoom ~max_zoom =
+  min_zoom <. tr.max_zoom +. margin && max_zoom >. tr.min_zoom -. margin
 
 let utf8_length s =
   let n = ref 0 in
@@ -866,7 +1059,9 @@ let cut px py n =
     for i = 1 to m - 1 do
       Array.unsafe_set cum i
         (Array.unsafe_get cum (i - 1)
-        +. Float.hypot (float (px.(i) - px.(i - 1))) (float (py.(i) - py.(i - 1))))
+        +. Float.hypot
+             (float (px.(i) - px.(i - 1)))
+             (float (py.(i) - py.(i - 1))))
     done;
     let total = Array.unsafe_get cum (m - 1) in
     let cur_i = ref 1 in
@@ -879,9 +1074,9 @@ let cut px py n =
       let seg = Array.unsafe_get cum i -. prev_c in
       let t = if seg >. 0. then (d -. prev_c) /. seg else 0. in
       let lerp a b = a + int_of_float (Float.round (t *. float (b - a))) in
-      (lerp (Array.unsafe_get px (i - 1)) (Array.unsafe_get px i),
-       lerp (Array.unsafe_get py (i - 1)) (Array.unsafe_get py i),
-       i)
+      ( lerp (Array.unsafe_get px (i - 1)) (Array.unsafe_get px i),
+        lerp (Array.unsafe_get py (i - 1)) (Array.unsafe_get py i),
+        i )
     in
     let pieces = ref [] in
     let sx = ref px.(0) and sy = ref py.(0) and from = ref 1 in
@@ -917,7 +1112,10 @@ let cut px py n =
       end;
       let len = !w in
       if len >= 2 then
-        pieces := (if len = cap then (xs, ys) else (Array.sub xs 0 len, Array.sub ys 0 len)) :: !pieces;
+        pieces :=
+          (if len = cap then (xs, ys)
+           else (Array.sub xs 0 len, Array.sub ys 0 len))
+          :: !pieces;
       sx := ex;
       sy := ey;
       from := next
@@ -929,7 +1127,8 @@ let cut px py n =
    points of interest ({!Poi_style}: points). *)
 let is_poi cls = cls >= Label_style.count
 
-let placement cls : Map_labels.placement = if is_poi cls then Point else Label_style.classes.(cls).style.placement
+let placement cls : Map_labels.placement =
+  if is_poi cls then Point else Label_style.classes.(cls).style.placement
 
 (* The pieces of one label in a tier: a point label as it is; a line label simplified (1
    pixel at the tier's detail zoom), dropped when shorter than a guess of its text at
@@ -942,11 +1141,16 @@ let tier_pieces (tr : Tiers.tier) ~cls ~text lons lats =
       let c = Label_style.classes.(cls) in
       let px = lons and py = Array.map proj_y lats in
       let tolerance = pixel_m tr.detail_zoom /. unit_m in
-      let kept = Spatial_geom.Simplify.line ~tolerance (Geom.Coords.of_arrays px py) in
-      let px = Array.map (fun i -> px.(i)) kept and py = Array.map (fun i -> py.(i)) kept in
+      let kept =
+        Spatial_geom.Simplify.line ~tolerance (Geom.Coords.of_arrays px py)
+      in
+      let px = Array.map (fun i -> px.(i)) kept
+      and py = Array.map (fun i -> py.(i)) kept in
       let len_m = length px py *. unit_m in
       let zmax = Float.min 19. (tr.max_zoom +. margin) in
-      let text_px = (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8. in
+      let text_px =
+        (0.55 *. c.style.size_px *. float (utf8_length text)) +. 8.
+      in
       if Array.length px < 2 || len_m /. pixel_m zmax <. text_px then []
       else
         let piece_m = 1024. *. pixel_m tr.detail_zoom in
@@ -966,14 +1170,18 @@ let reach (tr : Tiers.tier) ~cls ~min_zoom ~text =
     (rx *. p, ry *. p)
   end
   else
-  let c = Label_style.classes.(cls) in
-  let s = c.style in
-  let z = Float.max min_zoom (tr.min_zoom -. margin) in
-  let p = pixel_m (Float.max 0. z) in
-  let h = (s.size_px *. 0.75) +. s.halo_px +. s.padding_px +. 1. in
-  match s.placement with
-  | Point -> ((((0.62 *. s.size_px *. float (utf8_length text)) /. 2.) +. s.halo_px +. s.padding_px +. 2.) *. p, h *. p)
-  | Line -> (h *. p, h *. p)
+    let c = Label_style.classes.(cls) in
+    let s = c.style in
+    let z = Float.max min_zoom (tr.min_zoom -. margin) in
+    let p = pixel_m (Float.max 0. z) in
+    let h = (s.size_px *. 0.75) +. s.halo_px +. s.padding_px +. 1. in
+    match s.placement with
+    | Point ->
+        ( ((0.62 *. s.size_px *. float (utf8_length text) /. 2.)
+          +. s.halo_px +. s.padding_px +. 2.)
+          *. p,
+          h *. p )
+    | Line -> (h *. p, h *. p)
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 
@@ -981,18 +1189,21 @@ let build ?path ?where db labels ~index (tr : Tiers.tier) =
   let path = Option.value path ~default:(tier_path index) in
   let hi = tr.max_zoom +. margin in
   let lo = tr.min_zoom -. margin in
-  let q = Q.scan labels |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo) in
+  let q =
+    Q.scan labels
+    |> Q.filter E.(Label.min_zoom < float hi && Label.max_zoom > float lo)
+  in
   let q = match where with Some w -> Q.filter w q | None -> q in
   Db.materialize db path
     (q
     |> Q.flat_map_batch ~ordinal:"piece" "label_pieces" Tier_label.def
-         [ Label.cls; Label.text; Label.lons; Label.lats ]
-         (fun b ->
+         [ Label.cls; Label.text; Label.lons; Label.lats ] (fun b ->
            let cls_c = Batch.column b Label.cls in
            let text_c = Batch.column b Label.text in
            let lons_c = Batch.column b Label.lons in
            let lats_c = Batch.column b Label.lats in
-           let lons_v = Slice.Int_list.of_slice lons_c and lats_v = Slice.Int_list.of_slice lats_c in
+           let lons_v = Slice.Int_list.of_slice lons_c
+           and lats_v = Slice.Int_list.of_slice lats_c in
            fun row out ->
              let cls = Slice.get cls_c row in
              (* The key of the label chunks' order: the tier tables' (Tiers.box_key, a
@@ -1011,13 +1222,24 @@ let build ?path ?where db labels ~index (tr : Tiers.tier) =
                      Rows.add out (fun o ->
                          Record.set_int_array o Tier_label.lons xs;
                          Record.set_int_array o Tier_label.lats ys;
-                         Record.set o Tier_label.hilbert (Tiers.box_key x0 y0 x1 y1)))
+                         Record.set o Tier_label.hilbert
+                           (Tiers.box_key x0 y0 x1 y1)))
                    (tier_pieces tr ~cls ~text:(Slice.get text_c row)
-                      (Slice.get_int_array lons_c row) (Slice.get_int_array lats_c row)))
+                      (Slice.get_int_array lons_c row)
+                      (Slice.get_int_array lats_c row)))
     |> Q.select
          [
-           Label.cls; Label.priority; Label.min_zoom; Label.max_zoom; Label.text; Label.osm_type; Label.osm_id;
-           col ~ty:Type.int "piece"; Tier_label.lons; Tier_label.lats; Tier_label.hilbert;
+           Label.cls;
+           Label.priority;
+           Label.min_zoom;
+           Label.max_zoom;
+           Label.text;
+           Label.osm_type;
+           Label.osm_id;
+           col ~ty:Type.int "piece";
+           Tier_label.lons;
+           Tier_label.lats;
+           Tier_label.hilbert;
          ]
     |> Q.bind Tier.def
     |> Q.order_by [ Tier.hilbert; Tier.osm_type; Tier.osm_id; Tier.piece ]);

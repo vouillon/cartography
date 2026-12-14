@@ -5,7 +5,10 @@ let length (b : Batch.t) = b.length
 let slice (b : Batch.t) pos len =
   {
     Batch.length = len;
-    columns = Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos ~len)) b.columns;
+    columns =
+      Array.map
+        (fun (Column.Any c) -> Column.Any (Column.sub c ~pos ~len))
+        b.columns;
     selection = None;
   }
 
@@ -23,7 +26,10 @@ let cut ?(one_run = 0) keys (pending : Batch.t array) =
     else
       let b = pending.(i) in
       let s = Keys.last_run_start b.columns keys b.length in
-      if s > 0 then Some (batches 0 i @ [ slice b 0 s ], slice b s (b.length - s) :: batches (i + 1) (n - i - 1))
+      if s > 0 then
+        Some
+          ( batches 0 i @ [ slice b 0 s ],
+            slice b s (b.length - s) :: batches (i + 1) (n - i - 1) )
       else if i = 0 then None
       else
         let p = pending.(i - 1) in
@@ -35,21 +41,25 @@ let cut ?(one_run = 0) keys (pending : Batch.t array) =
 
 let same_dicts columns (first : Batch.t) (b : Batch.t) =
   let ok = ref true in
-  List.iter (fun j ->
-    if !ok then
-      let (Column.Any a) = first.columns.(j) in
-      let (Column.Any c) = b.columns.(j) in
-      (* Strings of [c] are added to the dictionary of [a] by the operator's builders:
+  List.iter
+    (fun j ->
+      if !ok then
+        let (Column.Any a) = first.columns.(j) in
+        let (Column.Any c) = b.columns.(j) in
+        (* Strings of [c] are added to the dictionary of [a] by the operator's builders:
          harmful only to a stored dictionary (a private one is recoded by value when
          written). *)
-      match (Column.dict a, Column.dict c) with
-      | Some x, Some y when x != y && Dict.persistent x -> ok := false
-      | Some x, None when Dict.persistent x -> ok := false
-      | _ -> ())
+        match (Column.dict a, Column.dict c) with
+        | Some x, Some y when x != y && Dict.persistent x -> ok := false
+        | Some x, None when Dict.persistent x -> ok := false
+        | _ -> ())
     columns;
   !ok
 
-let bytes batches = List.fold_left (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns) 0 batches
+let bytes batches =
+  List.fold_left
+    (fun n (b : Batch.t) -> n + Store.columns_bytes b.columns)
+    0 batches
 
 let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
   if List.is_empty keys then invalid_arg "Chunked.sink: no key";
@@ -93,7 +103,10 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
       let task =
         Pool.async (fun () ->
             let out = ref [] in
-            let op = make ~prime:None { Sink.push = (fun b -> out := b :: !out); finish = ignore } in
+            let op =
+              make ~prime:None
+                { Sink.push = (fun b -> out := b :: !out); finish = ignore }
+            in
             List.iter op.Sink.push chunk;
             op.finish ();
             List.rev !out)
@@ -121,7 +134,7 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
     if length b > 0 then
       match !sequential with
       | Some op -> op.push b
-      | None ->
+      | None -> (
           if Option.is_none !first then first := Some b;
           pending := b :: !pending;
           pending_rows := !pending_rows + length b;
@@ -139,7 +152,7 @@ let sink ~scratch ~keys ~columns ~make (sink : Sink.t) =
                 pending := List.rev tail;
                 pending_rows := List.fold_left (fun n b -> n + length b) 0 tail;
                 one_run := List.length tail;
-                submit chunk
+                submit chunk)
   in
   let finish () =
     (match !sequential with

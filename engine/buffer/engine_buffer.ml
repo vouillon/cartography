@@ -1,7 +1,6 @@
 module A = Bigarray.Array1
 
 type ('a, 'b) t = ('a, 'b, Bigarray.c_layout) A.t
-
 type int32s = (int32, Bigarray.int32_elt) t
 type int64s = (int64, Bigarray.int64_elt) t
 type uint8s = (int, Bigarray.int8_unsigned_elt) t
@@ -12,6 +11,7 @@ let int64 = Bigarray.int64
 let uint8 = Bigarray.int8_unsigned
 let float64 = Bigarray.float64
 let create kind n = A.create kind Bigarray.c_layout n
+
 (* One loop per kind of element, so that each is compiled with inline accesses (a
    loop polymorphic in the kind makes a C call and an allocation per element). *)
 let init (type a b) (kind : (a, b) Bigarray.kind) n (f : int -> a) : (a, b) t =
@@ -38,6 +38,7 @@ let init (type a b) (kind : (a, b) Bigarray.kind) n (f : int -> a) : (a, b) t =
         A.unsafe_set b i (f i)
       done);
   b
+
 let length = A.dim
 
 let check_range b ~pos ~len =
@@ -51,8 +52,12 @@ let sub b ~pos ~len =
   A.sub b pos len
 
 external blit_bytes :
-  ('a, 'b) t -> (int[@untagged]) -> ('a, 'b) t -> (int[@untagged]) -> (int[@untagged]) -> unit
-  = "caml_ebuf_blit_bytes_byte" "caml_ebuf_blit_bytes"
+  ('a, 'b) t ->
+  (int[@untagged]) ->
+  ('a, 'b) t ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_ebuf_blit_bytes_byte" "caml_ebuf_blit_bytes"
 [@@noalloc]
 
 external fill_u8_raw :
@@ -61,8 +66,12 @@ external fill_u8_raw :
 [@@noalloc]
 
 external blit_to_bytes_raw :
-  ('a, 'b) t -> (int[@untagged]) -> bytes -> (int[@untagged]) -> (int[@untagged]) -> unit
-  = "caml_ebuf_blit_to_bytes_byte" "caml_ebuf_blit_to_bytes"
+  ('a, 'b) t ->
+  (int[@untagged]) ->
+  bytes ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  unit = "caml_ebuf_blit_to_bytes_byte" "caml_ebuf_blit_to_bytes"
 [@@noalloc]
 
 external zero_bytes_raw :
@@ -83,6 +92,12 @@ let unsafe_blit_u8 (src : uint8s) spos (dst : uint8s) dpos len =
   blit_bytes src spos dst dpos len
 
 let unsafe_fill_u8 (dst : uint8s) pos len v = fill_u8_raw dst pos len v
-let unsafe_blit_to_bytes src sbyte dst dbyte nbytes = blit_to_bytes_raw src sbyte dst dbyte nbytes
-let unsafe_zero_i32 (dst : int32s) pos len = zero_bytes_raw dst (pos lsl 2) (len lsl 2)
-let unsafe_zero_i64 (dst : int64s) pos len = zero_bytes_raw dst (pos lsl 3) (len lsl 3)
+
+let unsafe_blit_to_bytes src sbyte dst dbyte nbytes =
+  blit_to_bytes_raw src sbyte dst dbyte nbytes
+
+let unsafe_zero_i32 (dst : int32s) pos len =
+  zero_bytes_raw dst (pos lsl 2) (len lsl 2)
+
+let unsafe_zero_i64 (dst : int64s) pos len =
+  zero_bytes_raw dst (pos lsl 3) (len lsl 3)

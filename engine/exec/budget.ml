@@ -32,20 +32,31 @@ let force ?(site = "other") n =
   match Settings.memory () with
   | Some limit when r > limit ->
       Mutex.protect sites_lock (fun () ->
-          let over, count = Option.value (String_tbl.find_opt sites site) ~default:(0, 0) in
+          let over, count =
+            Option.value (String_tbl.find_opt sites site) ~default:(0, 0)
+          in
           String_tbl.replace sites site (max over (r - limit), count + 1))
   | _ -> ()
 
 let over_budget () =
   Mutex.protect sites_lock (fun () ->
-      List.sort (fun (_, a, _) (_, b, _) -> compare b a)
-        (String_tbl.fold (fun site (over, count) acc -> (site, over, count) :: acc) sites []))
+      List.sort
+        (fun (_, a, _) (_, b, _) -> compare b a)
+        (String_tbl.fold
+           (fun site (over, count) acc -> (site, over, count) :: acc)
+           sites []))
+
 let release n = ignore (Atomic.fetch_and_add reserved (-n) : int)
+
 let available () =
-  match Settings.memory () with None -> max_int | Some limit -> limit - Atomic.get reserved
+  match Settings.memory () with
+  | None -> max_int
+  | Some limit -> limit - Atomic.get reserved
 
 let peak () = Atomic.get peak_bytes
+
 let reset_peak () =
   Atomic.set peak_bytes (Atomic.get reserved);
   Mutex.protect sites_lock (fun () -> String_tbl.reset sites)
+
 let reserved () = Atomic.get reserved

@@ -6,7 +6,13 @@ module C = Geom.Coords
 module P = Predicates
 
 external rust_triangulate_polygon :
-  Geom.int32s -> Geom.int32s -> int array -> (int[@untagged]) -> int array -> (int[@untagged]) -> (int[@untagged])
+  Geom.int32s ->
+  Geom.int32s ->
+  int array ->
+  (int[@untagged]) ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged])
   = "caml_osmg_triangulate_polygon_byte" "caml_osmg_triangulate_polygon"
 [@@noalloc]
 
@@ -19,10 +25,12 @@ external rust_triangulate_polygon_sub :
   (int[@untagged]) ->
   int array ->
   (int[@untagged]) ->
-  (int[@untagged]) = "caml_osmg_triangulate_polygon_sub_byte" "caml_osmg_triangulate_polygon_sub"
+  (int[@untagged])
+  = "caml_osmg_triangulate_polygon_sub_byte" "caml_osmg_triangulate_polygon_sub"
 [@@noalloc]
 
-external rust_triangulate_drain : int array -> (int[@untagged]) -> (int[@untagged])
+external rust_triangulate_drain :
+  int array -> (int[@untagged]) -> (int[@untagged])
   = "caml_osmg_triangulate_drain_byte" "caml_osmg_triangulate_drain"
 [@@noalloc]
 
@@ -34,20 +42,24 @@ external rust_triangulate_single_ring_i32 :
   Geom.int32s ->
   (int[@untagged]) ->
   (int[@untagged])
-  = "caml_osmg_triangulate_single_ring_i32_byte" "caml_osmg_triangulate_single_ring_i32"
+  = "caml_osmg_triangulate_single_ring_i32_byte"
+    "caml_osmg_triangulate_single_ring_i32"
 [@@noalloc]
 
-external rust_triangulate_drain_i32 : Geom.int32s -> (int[@untagged]) -> (int[@untagged])
+external rust_triangulate_drain_i32 :
+  Geom.int32s -> (int[@untagged]) -> (int[@untagged])
   = "caml_osmg_triangulate_drain_i32_byte" "caml_osmg_triangulate_drain_i32"
 [@@noalloc]
 
 external rust_triangulate_single_ring_i32_rel :
   Geom.int32s -> Geom.int32s -> int -> int -> Geom.int32s -> int -> int
-  = "caml_osmg_triangulate_single_ring_i32_rel_byte" "caml_osmg_triangulate_single_ring_i32_rel"
+  = "caml_osmg_triangulate_single_ring_i32_rel_byte"
+    "caml_osmg_triangulate_single_ring_i32_rel"
 
 external rust_triangulate_polygon_sub_rel :
   Geom.int32s -> Geom.int32s -> int -> int -> int array -> int -> int
-  = "caml_osmg_triangulate_polygon_sub_rel_byte" "caml_osmg_triangulate_polygon_sub_rel"
+  = "caml_osmg_triangulate_polygon_sub_rel_byte"
+    "caml_osmg_triangulate_polygon_sub_rel"
 
 let single_ring_i32 ~xs ~ys ~base ~len ~out ~pos =
   if len >= 512 then rust_triangulate_single_ring_i32_rel xs ys base len out pos
@@ -61,11 +73,13 @@ let triangulate_rust ~offset (poly : Geom.Polygon.t) out =
   let pos = Geom.Ints.length out in
   let r =
     if n >= 512 then
-      rust_triangulate_polygon_sub_rel poly.coords.xs poly.coords.ys 0 n poly.rings offset
+      rust_triangulate_polygon_sub_rel poly.coords.xs poly.coords.ys 0 n
+        poly.rings offset
     else begin
       let est = (3 * (n + (2 * nr))) + 16 in
       let buf = Geom.Ints.unsafe_ensure out est in
-      rust_triangulate_polygon poly.coords.xs poly.coords.ys poly.rings offset buf pos
+      rust_triangulate_polygon poly.coords.xs poly.coords.ys poly.rings offset
+        buf pos
     end
   in
   if r >= 0 then Geom.Ints.unsafe_set_len out (pos + r)
@@ -80,7 +94,8 @@ let triangulate_rust_sub ~offset ~xs ~ys ~base ~len ~rings out =
   let nr = Array.length rings - 1 in
   let pos = Geom.Ints.length out in
   let r =
-    if len >= 512 then rust_triangulate_polygon_sub_rel xs ys base len rings offset
+    if len >= 512 then
+      rust_triangulate_polygon_sub_rel xs ys base len rings offset
     else begin
       let est = (3 * (len + (2 * nr))) + 16 in
       let buf = Geom.Ints.unsafe_ensure out est in
@@ -104,9 +119,12 @@ let polygon_sub ?(offset = 0) ~xs ~ys ~base ~len ~rings out =
       let module A = Bigarray.Array1 in
       if nr = 1 && r0_len = 3 then begin
         let p = base + r0 in
-        let x0 = Int32.to_int (A.unsafe_get xs p) and y0 = Int32.to_int (A.unsafe_get ys p) in
-        let x1 = Int32.to_int (A.unsafe_get xs (p + 1)) and y1 = Int32.to_int (A.unsafe_get ys (p + 1)) in
-        let x2 = Int32.to_int (A.unsafe_get xs (p + 2)) and y2 = Int32.to_int (A.unsafe_get ys (p + 2)) in
+        let x0 = Int32.to_int (A.unsafe_get xs p)
+        and y0 = Int32.to_int (A.unsafe_get ys p) in
+        let x1 = Int32.to_int (A.unsafe_get xs (p + 1))
+        and y1 = Int32.to_int (A.unsafe_get ys (p + 1)) in
+        let x2 = Int32.to_int (A.unsafe_get xs (p + 2))
+        and y2 = Int32.to_int (A.unsafe_get ys (p + 2)) in
         let o = P.orient x0 y0 x1 y1 x2 y2 in
         if o > 0 then begin
           Geom.Ints.add out (r0 + 1 + offset);
@@ -121,10 +139,14 @@ let polygon_sub ?(offset = 0) ~xs ~ys ~base ~len ~rings out =
       end
       else if nr = 1 && r0_len = 4 then begin
         let p = base + r0 in
-        let x0 = Int32.to_int (A.unsafe_get xs p) and y0 = Int32.to_int (A.unsafe_get ys p) in
-        let x1 = Int32.to_int (A.unsafe_get xs (p + 1)) and y1 = Int32.to_int (A.unsafe_get ys (p + 1)) in
-        let x2 = Int32.to_int (A.unsafe_get xs (p + 2)) and y2 = Int32.to_int (A.unsafe_get ys (p + 2)) in
-        let x3 = Int32.to_int (A.unsafe_get xs (p + 3)) and y3 = Int32.to_int (A.unsafe_get ys (p + 3)) in
+        let x0 = Int32.to_int (A.unsafe_get xs p)
+        and y0 = Int32.to_int (A.unsafe_get ys p) in
+        let x1 = Int32.to_int (A.unsafe_get xs (p + 1))
+        and y1 = Int32.to_int (A.unsafe_get ys (p + 1)) in
+        let x2 = Int32.to_int (A.unsafe_get xs (p + 2))
+        and y2 = Int32.to_int (A.unsafe_get ys (p + 2)) in
+        let x3 = Int32.to_int (A.unsafe_get xs (p + 3))
+        and y3 = Int32.to_int (A.unsafe_get ys (p + 3)) in
         let o0 = P.orient x0 y0 x1 y1 x2 y2 in
         let o1 = P.orient x1 y1 x2 y2 x3 y3 in
         let o2 = P.orient x2 y2 x3 y3 x0 y0 in

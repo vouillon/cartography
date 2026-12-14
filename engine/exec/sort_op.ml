@@ -9,14 +9,17 @@
 
 let concat (chunks : Column.any array array) j =
   let (Column.Any c0) = chunks.(0).(j) in
-  let total = Array.fold_left (fun n cols -> n + Store.columns_length cols) 0 chunks in
+  let total =
+    Array.fold_left (fun n cols -> n + Store.columns_length cols) 0 chunks
+  in
   (* The chunks' dictionary if they share one (never adding to a shared one: runs are
      sorted on several domains). *)
   let shared =
     Array.for_all
       (fun (cols : Column.any array) ->
         match (cols.(j), Column.dict c0) with
-        | Column.Any c, Some d -> ( match Column.dict c with Some d' -> d == d' | None -> false)
+        | Column.Any c, Some d -> (
+            match Column.dict c with Some d' -> d == d' | None -> false)
         | _, None -> true)
       chunks
   in
@@ -37,12 +40,14 @@ let permutation (chunks : Column.any array array) keys =
     Permutation.sort_order key_columns (List.init (List.length keys) Fun.id)
 
 (* Emits the rows of [chunks] in [order], in batches of [batch_size]. *)
-let emit_sorted ~batch_size (chunks : Column.any array array) (order : Permutation.order)
-    (emit : Column.any array -> unit) =
+let emit_sorted ~batch_size (chunks : Column.any array array)
+    (order : Permutation.order) (emit : Column.any array -> unit) =
   let nchunks = Array.length chunks in
   let starts =
     let s = Array.make (nchunks + 1) 0 in
-    Array.iteri (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols) chunks;
+    Array.iteri
+      (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols)
+      chunks;
     s
   in
   let uniform =
@@ -74,7 +79,9 @@ let emit_sorted ~batch_size (chunks : Column.any array array) (order : Permutati
         let ty = Column.ty c0 in
         let g =
           Column.chunk_gatherer_unchecked
-            (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(j)) chunks)
+            (Array.map
+               (fun (cols : Column.any array) -> Column.cast ty cols.(j))
+               chunks)
         in
         fun ~len ids offsets -> Column.Any (g ~nulls:false ~len ids offsets))
   in
@@ -82,8 +89,9 @@ let emit_sorted ~batch_size (chunks : Column.any array array) (order : Permutati
   | Permutation.Arr arr when nchunks = 1 && n > 0 && n <= batch_size ->
       if
         not
-          (Engine_kernels.Active.split_chunk_order ~order:arr ~base:0 ~len:n ~starts ~nchunks:1
-             ~uniform_shift:(-1) ~uniform:0 ~ids:[||] ~offs:arr)
+          (Engine_kernels.Active.split_chunk_order ~order:arr ~base:0 ~len:n
+             ~starts ~nchunks:1 ~uniform_shift:(-1) ~uniform:0 ~ids:[||]
+             ~offs:arr)
       then invalid_arg "Sort_op.emit_sorted: index out of bounds";
       emit (Array.map (fun g -> g ~len:n [||] arr) gatherers)
   | Permutation.Identity _ ->
@@ -128,8 +136,9 @@ let emit_sorted ~batch_size (chunks : Column.any array array) (order : Permutati
         let len = min batch_size (n - base) in
         if
           not
-            (Engine_kernels.Active.split_chunk_order_i32 ~order:idx ~base ~len ~starts ~nchunks
-               ~uniform_shift ~uniform ~ids:full_ids ~offs:full_offs)
+            (Engine_kernels.Active.split_chunk_order_i32 ~order:idx ~base ~len
+               ~starts ~nchunks ~uniform_shift ~uniform ~ids:full_ids
+               ~offs:full_offs)
         then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
         pos := base + len
@@ -144,8 +153,9 @@ let emit_sorted ~batch_size (chunks : Column.any array array) (order : Permutati
         let len = min batch_size (n - base) in
         if
           not
-            (Engine_kernels.Active.split_chunk_order ~order:arr ~base ~len ~starts ~nchunks
-               ~uniform_shift ~uniform ~ids:full_ids ~offs:full_offs)
+            (Engine_kernels.Active.split_chunk_order ~order:arr ~base ~len
+               ~starts ~nchunks ~uniform_shift ~uniform ~ids:full_ids
+               ~offs:full_offs)
         then invalid_arg "Sort_op.emit_sorted: index out of bounds";
         emit (Array.map (fun g -> g ~len full_ids full_offs) gatherers);
         pos := base + len
@@ -158,8 +168,11 @@ let in_sequence keys (runs : Store.t array) =
   for i = 0 to Array.length runs - 2 do
     if !ok then begin
       let a = runs.(i) and b = runs.(i + 1) in
-      let last = Store.read a (Store.chunk_count a - 1) and first = Store.read b 0 in
-      if Merge.compare_rows keys last (Store.columns_length last - 1) first 0 > 0 then ok := false
+      let last = Store.read a (Store.chunk_count a - 1)
+      and first = Store.read b 0 in
+      if
+        Merge.compare_rows keys last (Store.columns_length last - 1) first 0 > 0
+      then ok := false
     end
   done;
   !ok
@@ -175,7 +188,9 @@ let parallel_groups_of (cs : Column.any array array) keys =
   let d = Engine_pool.Pool.domains () in
   if
     (not (Engine_pool.Pool.parallel ()))
-    || List.is_empty keys || rows < parallel_min_rows () || Array.length cs < 2
+    || List.is_empty keys
+    || rows < parallel_min_rows ()
+    || Array.length cs < 2
   then None
   else begin
     let target = (rows + d - 1) / d in
@@ -190,7 +205,8 @@ let parallel_groups_of (cs : Column.any array array) keys =
           n := 0
         end)
       cs;
-    if not (List.is_empty !current) then groups := Array.of_list (List.rev !current) :: !groups;
+    if not (List.is_empty !current) then
+      groups := Array.of_list (List.rev !current) :: !groups;
     let gs = Array.of_list (List.rev !groups) in
     if Array.length gs >= 2 then Some gs else None
   end
@@ -212,7 +228,8 @@ let gather_sorted_i64 (src : Engine_buffer.int64s) (ord : Permutation.order) =
       let n = A.dim idx in
       let dst = Engine_buffer.create Engine_buffer.int64 n in
       for i = 0 to n - 1 do
-        A.unsafe_set dst i (A.unsafe_get src (Int32.to_int (A.unsafe_get idx i)))
+        A.unsafe_set dst i
+          (A.unsafe_get src (Int32.to_int (A.unsafe_get idx i)))
       done;
       dst
   | Permutation.Arr a ->
@@ -231,7 +248,8 @@ let gather_sorted_i32 (src : Engine_buffer.int32s) (ord : Permutation.order) =
       let n = A.dim idx in
       let dst = Engine_buffer.create Engine_buffer.int32 n in
       for i = 0 to n - 1 do
-        A.unsafe_set dst i (A.unsafe_get src (Int32.to_int (A.unsafe_get idx i)))
+        A.unsafe_set dst i
+          (A.unsafe_get src (Int32.to_int (A.unsafe_get idx i)))
       done;
       dst
   | Permutation.Arr a ->
@@ -242,8 +260,9 @@ let gather_sorted_i32 (src : Engine_buffer.int32s) (ord : Permutation.order) =
       done;
       dst
 
-let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.any array array)
-    (groups : Column.any array array array) (emit : Batch.t -> unit) =
+let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
+    (cs : Column.any array array) (groups : Column.any array array array)
+    (emit : Batch.t -> unit) =
   let module A = Bigarray.Array1 in
   let ng = Array.length groups in
   let nchunks = Array.length cs in
@@ -251,13 +270,17 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
   let key_ids = List.init nkeys Fun.id in
   let cs_starts =
     let s = Array.make (nchunks + 1) 0 in
-    Array.iteri (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols) cs;
+    Array.iteri
+      (fun i cols -> s.(i + 1) <- s.(i) + Store.columns_length cols)
+      cs;
     s
   in
   let total_rows = cs_starts.(nchunks) in
   let uniform =
     let l0 = cs_starts.(1) in
-    let ok = ref (l0 > 0 && cs_starts.(nchunks) - cs_starts.(nchunks - 1) <= l0) in
+    let ok =
+      ref (l0 > 0 && cs_starts.(nchunks) - cs_starts.(nchunks - 1) <= l0)
+    in
     for c = 1 to nchunks - 2 do
       if cs_starts.(c + 1) - cs_starts.(c) <> l0 then ok := false
     done;
@@ -269,7 +292,11 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
       ctz uniform 0
     else -1
   in
-  let g_len = Array.map (fun g -> Array.fold_left (fun n c -> n + Store.columns_length c) 0 g) groups in
+  let g_len =
+    Array.map
+      (fun g -> Array.fold_left (fun n c -> n + Store.columns_length c) 0 g)
+      groups
+  in
   let g_row_base = Array.make ng 0 in
   for g = 1 to ng - 1 do
     g_row_base.(g) <- g_row_base.(g - 1) + g_len.(g - 1)
@@ -287,7 +314,8 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
   Engine_pool.Pool.iter ~n:ng (fun g ->
       let grp = groups.(g) in
       let kcols =
-        if Array.length grp = 1 then Array.of_list (List.map (fun k -> grp.(0).(k)) keys)
+        if Array.length grp = 1 then
+          Array.of_list (List.map (fun k -> grp.(0).(k)) keys)
         else Array.of_list (List.map (concat grp) keys)
       in
       let ord = Permutation.sort_order kcols key_ids in
@@ -333,10 +361,14 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
     else 0
   in
   let k0_mode = if nkeys <= 2 then summarize_mode k0_kind else 3 in
-  let k1_mode = if nkeys = 2 && k0_mode <= 2 then summarize_mode k1_kind else 3 in
+  let k1_mode =
+    if nkeys = 2 && k0_mode <= 2 then summarize_mode k1_kind else 3
+  in
   let fast1 = nkeys = 1 && k0_mode <= 2 in
   let fast2 = nkeys = 2 && k0_mode <= 2 && k1_mode <= 2 in
-  let cmp_entry ga ra gb rb = Merge.compare_rows key_ids g_keys.(ga) ra g_keys.(gb) rb in
+  let cmp_entry ga ra gb rb =
+    Merge.compare_rows key_ids g_keys.(ga) ra g_keys.(gb) rb
+  in
   (* Stateless chunk gatherers over [cs], shared lock-free across all range tasks. *)
   let width = Array.length cs.(0) in
   let gatherers =
@@ -345,7 +377,9 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
         let ty = Column.ty c0 in
         let g =
           Column.chunk_gatherer_unchecked
-            (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(j)) cs)
+            (Array.map
+               (fun (cols : Column.any array) -> Column.cast ty cols.(j))
+               cs)
         in
         fun ~len ids offsets -> Column.Any (g ~nulls:false ~len ids offsets))
   in
@@ -380,11 +414,13 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
           if not (Array.unsafe_get alive a) then false
           else if not (Array.unsafe_get alive b) then true
           else
-            let ka = Array.unsafe_get cur_k0 a and kb = Array.unsafe_get cur_k0 b in
+            let ka = Array.unsafe_get cur_k0 a
+            and kb = Array.unsafe_get cur_k0 b in
             if ka <> kb then ka < kb
             else if fast1 then a < b
             else
-              let k1a = Array.unsafe_get cur_k1 a and k1b = Array.unsafe_get cur_k1 b in
+              let k1a = Array.unsafe_get cur_k1 a
+              and k1b = Array.unsafe_get cur_k1 b in
               if k1a <> k1b then k1a < k1b else a < b
         in
         let tree = Array.make ng 0 in
@@ -435,11 +471,13 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
                   done
               | Permutation.I32 a ->
                   for i = 0 to len - 1 do
-                    Array.unsafe_set global_rows i (base_g + Int32.to_int (A.unsafe_get a (r0 + i)))
+                    Array.unsafe_set global_rows i
+                      (base_g + Int32.to_int (A.unsafe_get a (r0 + i)))
                   done
               | Permutation.Arr a ->
                   for i = 0 to len - 1 do
-                    Array.unsafe_set global_rows i (base_g + Array.unsafe_get a (r0 + i))
+                    Array.unsafe_set global_rows i
+                      (base_g + Array.unsafe_get a (r0 + i))
                   done
             end
             else
@@ -447,13 +485,16 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
                 let g = Array.unsafe_get buf_src i in
                 let r = Array.unsafe_get buf_row i in
                 let raw = perm_at (Array.unsafe_get g_order g) r in
-                Array.unsafe_set global_rows i (Array.unsafe_get g_row_base g + raw)
+                Array.unsafe_set global_rows i
+                  (Array.unsafe_get g_row_base g + raw)
               done;
             if
               not
-                (Engine_kernels.Active.split_chunk_order ~order:global_rows ~base:0 ~len
-                   ~starts:cs_starts ~nchunks ~uniform_shift ~uniform ~ids ~offs)
-            then invalid_arg "Sort_op.emit_parallel_in_memory: index out of bounds";
+                (Engine_kernels.Active.split_chunk_order ~order:global_rows
+                   ~base:0 ~len ~starts:cs_starts ~nchunks ~uniform_shift
+                   ~uniform ~ids ~offs)
+            then
+              invalid_arg "Sort_op.emit_parallel_in_memory: index out of bounds";
             let cols = Array.map (fun g -> g ~len ids offs) gatherers in
             push_cols cols;
             buf_n := 0;
@@ -465,12 +506,14 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
           Array.unsafe_set drain_state 1 !buf_n;
           Array.unsafe_set drain_state 2 !batch_src;
           if fast1 then
-            Engine_kernels.Active.merge_drain1 ~k:ng ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32
-              ~src_pos:pos ~src_len:hi_arr ~alive ~tree ~cur_k0 ~buf_src ~buf_row ~state:drain_state
+            Engine_kernels.Active.merge_drain1 ~k:ng ~batch_size ~k0_mode
+              ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos:pos ~src_len:hi_arr ~alive ~tree
+              ~cur_k0 ~buf_src ~buf_row ~state:drain_state
           else
-            Engine_kernels.Active.merge_drain2 ~k:ng ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32
-              ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos:pos ~src_len:hi_arr ~alive ~tree ~cur_k0
-              ~cur_k1 ~buf_src ~buf_row ~state:drain_state;
+            Engine_kernels.Active.merge_drain2 ~k:ng ~batch_size ~k0_mode
+              ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
+              ~src_pos:pos ~src_len:hi_arr ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src
+              ~buf_row ~state:drain_state;
           let w = Array.unsafe_get drain_state 0 in
           buf_n := Array.unsafe_get drain_state 1;
           batch_src := Array.unsafe_get drain_state 2;
@@ -501,8 +544,11 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
           else if not (Array.unsafe_get alive b) then true
           else
             let c =
-              Merge.compare_rows key_ids (Array.unsafe_get g_keys a) (Array.unsafe_get cur_raw a)
-                (Array.unsafe_get g_keys b) (Array.unsafe_get cur_raw b)
+              Merge.compare_rows key_ids
+                (Array.unsafe_get g_keys a)
+                (Array.unsafe_get cur_raw a)
+                (Array.unsafe_get g_keys b)
+                (Array.unsafe_get cur_raw b)
             in
             c < 0 || (c = 0 && a < b)
         in
@@ -540,9 +586,11 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
           if len > 0 then begin
             if
               not
-                (Engine_kernels.Active.split_chunk_order ~order:global_rows ~base:0 ~len
-                   ~starts:cs_starts ~nchunks ~uniform_shift ~uniform ~ids ~offs)
-            then invalid_arg "Sort_op.emit_parallel_in_memory: index out of bounds";
+                (Engine_kernels.Active.split_chunk_order ~order:global_rows
+                   ~base:0 ~len ~starts:cs_starts ~nchunks ~uniform_shift
+                   ~uniform ~ids ~offs)
+            then
+              invalid_arg "Sort_op.emit_parallel_in_memory: index out of bounds";
             let cols = Array.map (fun g -> g ~len ids offs) gatherers in
             push_cols cols;
             buf_n := 0
@@ -551,13 +599,15 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
         while !alive_count > 0 do
           let w = !winner in
           let raw = Array.unsafe_get cur_raw w in
-          Array.unsafe_set global_rows !buf_n (Array.unsafe_get g_row_base w + raw);
+          Array.unsafe_set global_rows !buf_n
+            (Array.unsafe_get g_row_base w + raw);
           buf_n := !buf_n + 1;
           if !buf_n = batch_size then flush ();
           let nxt = Array.unsafe_get pos w + 1 in
           Array.unsafe_set pos w nxt;
           if nxt < Array.unsafe_get hi_arr w then
-            Array.unsafe_set cur_raw w (perm_at (Array.unsafe_get g_order w) nxt)
+            Array.unsafe_set cur_raw w
+              (perm_at (Array.unsafe_get g_order w) nxt)
           else begin
             Array.unsafe_set alive w false;
             decr alive_count
@@ -582,7 +632,7 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
     else
       let cap =
         match avail with
-        | Some a -> (a * 2) / (3 * w * row_bytes)
+        | Some a -> a * 2 / (3 * w * row_bytes)
         | None -> max_int
       in
       let r = min target cap in
@@ -592,7 +642,12 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
   let run_serial () =
     let lo = Array.make ng 0 in
     merge_range lo g_len (fun cols ->
-        emit { Batch.length = Store.columns_length cols; columns = cols; selection = None })
+        emit
+          {
+            Batch.length = Store.columns_length cols;
+            columns = cols;
+            selection = None;
+          })
   in
   match plan_w (d + 1) with
   | None -> run_serial ()
@@ -657,13 +712,15 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
                         if g < sg then
                           while !a < !b do
                             let mid = (!a + !b) lsr 1 in
-                            if cmp_entry g (perm_at ord mid) sg srow <= 0 then a := mid + 1
+                            if cmp_entry g (perm_at ord mid) sg srow <= 0 then
+                              a := mid + 1
                             else b := mid
                           done
                         else
                           while !a < !b do
                             let mid = (!a + !b) lsr 1 in
-                            if cmp_entry g (perm_at ord mid) sg srow < 0 then a := mid + 1
+                            if cmp_entry g (perm_at ord mid) sg srow < 0 then
+                              a := mid + 1
                             else b := mid
                           done;
                         bounds.(p + 1).(g) <- !a
@@ -672,9 +729,15 @@ let emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes (cs : Column.
                 Engine_pool.Pool.map_ordered ~n:nranges ~window:w
                   (fun p ->
                     let out = ref [] in
-                    merge_range bounds.(p) bounds.(p + 1) (fun cols ->
+                    merge_range bounds.(p)
+                      bounds.(p + 1)
+                      (fun cols ->
                         out :=
-                          { Batch.length = Store.columns_length cols; columns = cols; selection = None }
+                          {
+                            Batch.length = Store.columns_length cols;
+                            columns = cols;
+                            selection = None;
+                          }
                           :: !out);
                     List.rev !out)
                   (fun _ batches -> List.iter emit batches)
@@ -707,20 +770,19 @@ let range_plan ~avail ~rows ~bytes ~runs ~chunks =
       let cap =
         match avail with
         | Some a when rows > 0 && bytes > 0 ->
-            let per_w = ((a * 2) / (3 * w)) - cursor_per_w in
+            let per_w = (a * 2 / (3 * w)) - cursor_per_w in
             if per_w <= 0 then 0 else per_w / row_bytes
         | _ -> max_int
       in
       let r = max min_r (min target cap) in
-      if cap > 0 && r <= cap && rows >= 2 * r then Some (r, w)
-      else try_w (w - 1)
+      if cap > 0 && r <= cap && rows >= 2 * r then Some (r, w) else try_w (w - 1)
   in
   try_w (d + 1)
 
 (* Single pass of at most [fan_in] runs merged in order: by composite [(key, run, row)]
    ranges on the domain pool when several ranges fit in budget, else one loser tree. *)
-let merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merge.run array)
-    sources emit =
+let merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types
+    (runs : Merge.run array) sources emit =
   let nr = Array.length runs in
   let chunks = Array.fold_left (fun n r -> n + Merge.run_chunks r) 0 runs in
   let serial () = Merge.merge ~batch_size ~keys types (sources ()) emit in
@@ -734,7 +796,9 @@ let merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merg
       (* Reserve both output batches and per-range run cursors beforehand (stepping [w]
          down if needed, falling back to one domain if even 2 ranges do not fit). *)
       let row_bytes = max 1 (bytes / max 1 rows) in
-      let avg_chunk_bytes = if chunks = 0 then 0 else max 4096 (bytes / chunks) in
+      let avg_chunk_bytes =
+        if chunks = 0 then 0 else max 4096 (bytes / chunks)
+      in
       let cursor_per_w = min bytes (nr * avg_chunk_bytes) in
       let rec reserve w =
         if w < 2 then serial ()
@@ -744,7 +808,9 @@ let merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merg
           if Scratch.try_reserve scratch held then
             Fun.protect
               ~finally:(fun () -> Scratch.release scratch held)
-              (fun () -> Merge.parallel_merge ~window:w ~batch_size ~keys ~range_rows types runs emit)
+              (fun () ->
+                Merge.parallel_merge ~window:w ~batch_size ~keys ~range_rows
+                  types runs emit)
           else reserve (w - 1)
       in
       reserve w
@@ -754,10 +820,14 @@ let merge_single_pass ~batch_size ~scratch ~keys ~rows ~bytes types (runs : Merg
    sized to keep merge cursors <= 1/8 of the memory budget), merges contiguous groups of
    at most [fan_in] runs into temporary scratch stores, freeing consumed input stores
    incrementally so peak disk usage stays near 1x and exact stability is preserved. *)
-let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes types
-    (runs : Merge.run array) sources emit =
-  let total_chunks = Array.fold_left (fun n r -> n + Merge.run_chunks r) 0 runs in
-  let avg_chunk_bytes = if total_chunks = 0 then 0 else max 4096 (bytes / total_chunks) in
+let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes
+    types (runs : Merge.run array) sources emit =
+  let total_chunks =
+    Array.fold_left (fun n r -> n + Merge.run_chunks r) 0 runs
+  in
+  let avg_chunk_bytes =
+    if total_chunks = 0 then 0 else max 4096 (bytes / total_chunks)
+  in
   let default_fan_in =
     match Settings.memory () with
     | None -> 64
@@ -766,13 +836,16 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes 
         else max 8 (min 64 (m / max 1 (8 * avg_chunk_bytes)))
   in
   let fan_in = max 2 (Option.value max_fan_in ~default:default_fan_in) in
-  let rec multi_pass ~first_pass (cur_runs : Merge.run array) (cur_stores : Store.t array option)
-      cur_rows cur_bytes =
+  let rec multi_pass ~first_pass (cur_runs : Merge.run array)
+      (cur_stores : Store.t array option) cur_rows cur_bytes =
     let nr = Array.length cur_runs in
     if nr <= fan_in then begin
-      let srcs () = if first_pass then sources () else Array.map Merge.source_of_run cur_runs in
-      merge_single_pass ~batch_size ~scratch ~keys ~rows:cur_rows ~bytes:cur_bytes types cur_runs
-        srcs emit
+      let srcs () =
+        if first_pass then sources ()
+        else Array.map Merge.source_of_run cur_runs
+      in
+      merge_single_pass ~batch_size ~scratch ~keys ~rows:cur_rows
+        ~bytes:cur_bytes types cur_runs srcs emit
     end
     else begin
       let ng = (nr + fan_in - 1) / fan_in in
@@ -785,13 +858,16 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes 
           for g = 0 to ng - 1 do
             let lo = g * nr / ng and hi = (g + 1) * nr / ng in
             let sub_runs = Array.sub cur_runs lo (hi - lo) in
-            let sub_rows = Array.fold_left (fun acc r -> acc + Merge.run_rows r) 0 sub_runs in
+            let sub_rows =
+              Array.fold_left (fun acc r -> acc + Merge.run_rows r) 0 sub_runs
+            in
             let sub_bytes =
               if cur_rows > 0 then
                 max 1
                   (Int64.to_int
                      (Int64.div
-                        (Int64.mul (Int64.of_int cur_bytes) (Int64.of_int sub_rows))
+                        (Int64.mul (Int64.of_int cur_bytes)
+                           (Int64.of_int sub_rows))
                         (Int64.of_int cur_rows)))
               else max 1 (cur_bytes * (hi - lo) / nr)
             in
@@ -799,9 +875,10 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes 
             next_stores.(g) <- Some out_store;
             let sub_bytes_actual = ref 0 in
             let sub_sources () = Array.map Merge.source_of_run sub_runs in
-            merge_single_pass ~batch_size ~scratch ~keys ~rows:sub_rows ~bytes:sub_bytes types
-              sub_runs sub_sources (fun (b : Batch.t) ->
-                sub_bytes_actual := !sub_bytes_actual + Store.columns_bytes b.columns;
+            merge_single_pass ~batch_size ~scratch ~keys ~rows:sub_rows
+              ~bytes:sub_bytes types sub_runs sub_sources (fun (b : Batch.t) ->
+                sub_bytes_actual :=
+                  !sub_bytes_actual + Store.columns_bytes b.columns;
                 Store.add_to_disk out_store b.columns);
             ignore (Store.chunk_count out_store : int);
             total_next_rows := !total_next_rows + sub_rows;
@@ -824,8 +901,8 @@ let merge_runs ?max_fan_in ?on_run_done ~batch_size ~scratch ~keys ~rows ~bytes 
           done;
           let next_runs_arr = Array.of_list (List.rev !next_runs) in
           let next_stores_arr = Array.map Option.get next_stores in
-          multi_pass ~first_pass:false next_runs_arr (Some next_stores_arr) !total_next_rows
-            !total_next_bytes)
+          multi_pass ~first_pass:false next_runs_arr (Some next_stores_arr)
+            !total_next_rows !total_next_bytes)
     end
   in
   multi_pass ~first_pass:true runs None rows bytes
@@ -848,7 +925,9 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     buf_rows := 0;
     chunks := []
   in
-  let await_oldest () = written := Engine_pool.Pool.await (Queue.pop pending) :: !written in
+  let await_oldest () =
+    written := Engine_pool.Pool.await (Queue.pop pending) :: !written
+  in
   (* Runs are sorted and written by tasks of the domain pool while the next one fills;
      each keeps its memory reserved until written. When the first spill is large (e.g.
      a full budget buffered before spilling began), it is split into several sub-runs
@@ -860,12 +939,14 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
           Fun.protect
             ~finally:(fun () -> Scratch.release scratch reserved)
             (fun () ->
-              emit_sorted ~batch_size cs (permutation cs keys) (Store.add_to_disk run);
+              emit_sorted ~batch_size cs (permutation cs keys)
+                (Store.add_to_disk run);
               ignore (Store.chunk_count run : int);
               run))
     in
     (* If the query fails, the task is waited for before the scratch space goes. *)
-    Scratch.on_cleanup scratch (fun () -> Store.free (Engine_pool.Pool.await task));
+    Scratch.on_cleanup scratch (fun () ->
+        Store.free (Engine_pool.Pool.await task));
     Queue.push task pending;
     while Queue.length pending >= Engine_pool.Pool.domains () do
       await_oldest ()
@@ -882,7 +963,10 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     let d = Engine_pool.Pool.domains () in
     let split_k =
       match Settings.memory () with
-      | Some m when Engine_pool.Pool.parallel () && Array.length cs >= 2 && reserved > m / 2 ->
+      | Some m
+        when Engine_pool.Pool.parallel ()
+             && Array.length cs >= 2
+             && reserved > m / 2 ->
           let max_by_size = max 2 (reserved / (4 lsl 20)) in
           min (min d max_by_size) (Array.length cs)
       | _ -> 1
@@ -900,7 +984,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
             let r =
               Array.fold_left
                 (fun acc cols ->
-                  acc + Store.columns_bytes cols + (per_row * Store.columns_length cols))
+                  acc + Store.columns_bytes cols
+                  + (per_row * Store.columns_length cols))
                 0 sub
             in
             let r = min !rem_reserved r in
@@ -917,7 +1002,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
     if nrows > 0 then begin
       let d = Store.columns_bytes cols in
       let n = d + (per_row * nrows) in
-      if (not (List.is_empty !chunks)) && !buf_rows + nrows > max_run_rows then write_run ();
+      if (not (List.is_empty !chunks)) && !buf_rows + nrows > max_run_rows then
+        write_run ();
       (* Once spilling has begun, cap individual runs to ~budget / (d + 1) (at least
          32 MB, or m / 3 under small budgets) so all worker domains sort and write runs
          concurrently across high core counts while bounded multi-pass merge handles the
@@ -926,8 +1012,10 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       | Some m
         when ((not (List.is_empty !written)) || not (Queue.is_empty pending))
              && (not (List.is_empty !chunks))
-             && !bytes + n > max (min (32 lsl 20) (m / 3)) (m / max 3 (Engine_pool.Pool.domains () + 1))
-        ->
+             && !bytes + n
+                > max
+                    (min (32 lsl 20) (m / 3))
+                    (m / max 3 (Engine_pool.Pool.domains () + 1)) ->
           write_run ()
       | _ -> ());
       let rec reserve () =
@@ -951,19 +1039,25 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
   in
   let finish () =
     let to_sink cols =
-      sink.push { Batch.length = Store.columns_length cols; columns = cols; selection = None }
+      sink.push
+        {
+          Batch.length = Store.columns_length cols;
+          columns = cols;
+          selection = None;
+        }
     in
-    if Queue.is_empty pending && List.is_empty !written then begin
-      if not (List.is_empty !chunks) then begin
+    if Queue.is_empty pending && List.is_empty !written then
+      begin if not (List.is_empty !chunks) then begin
         let cs = buffered () in
         let data_bytes = !data in
         Fun.protect ~finally:release (fun () ->
             match parallel_groups_of cs keys with
             | Some groups ->
-                emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes cs groups sink.push
+                emit_parallel_in_memory ~batch_size ~scratch ~keys ~data_bytes
+                  cs groups sink.push
             | None -> emit_sorted ~batch_size cs (permutation cs keys) to_sink)
       end
-    end
+      end
     else begin
       if not (List.is_empty !chunks) then write_run ();
       while not (Queue.is_empty pending) do
@@ -973,7 +1067,8 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
       Fun.protect
         ~finally:(fun () -> Array.iter Store.free runs)
         (fun () ->
-          if in_sequence keys runs then Array.iter (fun r -> Store.iter r to_sink) runs
+          if in_sequence keys runs then
+            Array.iter (fun r -> Store.iter r to_sink) runs
           else
             let sources () =
               Array.map
@@ -987,9 +1082,11 @@ let sort ~batch_size ~scratch ~keys (types : Type.any array) (sink : Sink.t) =
                       else None))
                 runs
             in
-            merge_runs ~on_run_done:(fun i -> Store.free runs.(i)) ~batch_size ~scratch ~keys
-              ~rows:!run_rows ~bytes:!run_bytes types
-              (Array.map (Merge.run_of_store ~keys) runs) sources sink.push)
+            merge_runs
+              ~on_run_done:(fun i -> Store.free runs.(i))
+              ~batch_size ~scratch ~keys ~rows:!run_rows ~bytes:!run_bytes types
+              (Array.map (Merge.run_of_store ~keys) runs)
+              sources sink.push)
     end;
     sink.finish ()
   in

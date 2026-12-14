@@ -1,6 +1,7 @@
-(** Flat section container: a header, a section table, and typed payloads aligned on 64
-    bytes, all little-endian. The same layout as [routing-rs/cch/src/flat.rs] (shared by
-    the routing graph and CCH files), with three more element types ([u16], [f32], [f64]).
+(** Flat section container: a header, a section table, and typed payloads
+    aligned on 64 bytes, all little-endian. The same layout as
+    [routing-rs/cch/src/flat.rs] (shared by the routing graph and CCH files),
+    with three more element types ([u16], [f32], [f64]).
 
     {v
     offset  size  field
@@ -19,14 +20,20 @@
       ...         payloads, zero padding between them
     v}
 
-    Because every payload is 64-byte aligned, a reader holding the file in one buffer
-    (an mmap, a browser [ArrayBuffer]) can view each section as a typed array in place:
-    see {!source}. *)
+    Because every payload is 64-byte aligned, a reader holding the file in one
+    buffer (an mmap, a browser [ArrayBuffer]) can view each section as a typed
+    array in place: see {!source}. *)
 
 type int32s = (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t
-type float32s = (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
-type float64s = (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
-type uint16s = (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+type float32s =
+  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+type float64s =
+  (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+type uint16s =
+  (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
 
 exception Format_error of string
 
@@ -41,16 +48,24 @@ val dtype_name : dtype -> string
 type payload =
   | Bytes of string  (** [u8] *)
   | U16 of uint16s
-  | U32 of int32s  (** [u32], stored in [int32] (values read back with {!to_u32}). *)
+  | U32 of int32s
+      (** [u32], stored in [int32] (values read back with {!to_u32}). *)
   | I32 of int32s
   | F32 of float32s
   | F64 of float64s
 
 val blit_payload : bytes -> int -> payload -> unit
-(** Writes [payload] in little-endian wire format at byte offset [off] of [b]. *)
+(** Writes [payload] in little-endian wire format at byte offset [off] of [b].
+*)
 
-val to_bytes_with : blit:(bytes -> int -> payload -> unit) -> magic:string -> version:int -> (string * payload) list -> bytes
-(** Like {!to_bytes}, using [blit] to write each section payload into the output buffer. *)
+val to_bytes_with :
+  blit:(bytes -> int -> payload -> unit) ->
+  magic:string ->
+  version:int ->
+  (string * payload) list ->
+  bytes
+(** Like {!to_bytes}, using [blit] to write each section payload into the output
+    buffer. *)
 
 val to_bytes : magic:string -> version:int -> (string * payload) list -> bytes
 (** The whole file. Section names are at most 24 bytes and distinct.
@@ -66,27 +81,31 @@ type source = {
   float32s : pos:int -> len:int -> float32s;
   float64s : pos:int -> len:int -> float64s;
 }
-(** Access to the bytes of a file. The [int32s], [float32s] and [float64s] functions
-    (and [uint16s]) give [len] little-endian elements starting at byte [pos] (a multiple of 64): a view
-    in place where the platform allows it (a typed array over the browser's
-    [ArrayBuffer], see [web/]), a decoded copy otherwise ({!source_of_string}). *)
+(** Access to the bytes of a file. The [int32s], [float32s] and [float64s]
+    functions (and [uint16s]) give [len] little-endian elements starting at byte
+    [pos] (a multiple of 64): a view in place where the platform allows it (a
+    typed array over the browser's [ArrayBuffer], see [web/]), a decoded copy
+    otherwise ({!source_of_string}). *)
 
 val source_of_string : string -> source
 (** Copies each section out when it is read. Portable (no Unix). *)
 
 val sub_source : source -> pos:int -> len:int -> source
-(** The bytes [pos .. pos + len - 1] of a source as a source of their own ([pos] a multiple
-    of 64, so that the sections of a container stored there stay aligned): a chunk inside
-    a data file or inside the body of a range request covering several chunks.
+(** The bytes [pos .. pos + len - 1] of a source as a source of their own ([pos]
+    a multiple of 64, so that the sections of a container stored there stay
+    aligned): a chunk inside a data file or inside the body of a range request
+    covering several chunks.
     @raise Format_error if the range is out of the source or misaligned. *)
 
 type entry = { name : string; dtype : dtype; offset : int; count : int }
 type t
 
 val read : ?older:string -> magic:string -> version:int -> source -> t
-(** Checks the header (magic, version, length) and the section table (alignment, bounds).
-    @raise Format_error otherwise; for a file of an older version, with the message
-    [older] when given (what to do about it). *)
+(** Checks the header (magic, version, length) and the section table (alignment,
+    bounds).
+    @raise Format_error
+      otherwise; for a file of an older version, with the message [older] when
+      given (what to do about it). *)
 
 val entries : t -> entry list
 val find : t -> string -> entry option
@@ -103,5 +122,6 @@ val f64s : t -> string -> float64s
 
 val to_u32 : int32 -> int
 (** The unsigned value.
-    @raise Format_error if it does not fit in an [int] (above [2{^30} - 1] with
-    wasm_of_ocaml's 31-bit integers, [2{^31} - 1] with js_of_ocaml's). *)
+    @raise Format_error
+      if it does not fit in an [int] (above [2{^30} - 1] with wasm_of_ocaml's
+      31-bit integers, [2{^31} - 1] with js_of_ocaml's). *)

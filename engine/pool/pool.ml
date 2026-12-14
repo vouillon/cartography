@@ -27,7 +27,6 @@ let state =
 
 let wanted = Atomic.make 1
 let in_task = Domain.DLS.new_key (fun () -> false)
-
 let domains () = Atomic.get wanted
 let parallel () = Atomic.get wanted > 1 && not (Domain.DLS.get in_task)
 
@@ -87,15 +86,19 @@ let submit_batch nw task =
   for _ = 1 to nw do
     Queue.push task state.queue
   done;
-  if state.idle_workers > 0 then begin
-    if nw = 1 then Condition.signal state.work
+  if state.idle_workers > 0 then
+    begin if nw = 1 then Condition.signal state.work
     else Condition.broadcast state.work
-  end;
+    end;
   Mutex.unlock state.lock
 
 (* ---- Promises ---- *)
 
-type 'a result = Pending | Value of 'a | Raised of exn * Printexc.raw_backtrace
+type 'a result =
+  | Pending
+  | Value of 'a
+  | Raised of exn * Printexc.raw_backtrace
+
 type 'a promise = { result : 'a result Atomic.t }
 
 let submit p f =
@@ -195,22 +198,23 @@ let map_ordered ~n ?window ?window_fn f consume =
     let finish_all () =
       for i = 0 to !started - 1 do
         match promises.(i) with
-        | Some p -> (match Atomic.get p.result with Pending -> wait p | _ -> ())
+        | Some p -> (
+            match Atomic.get p.result with Pending -> wait p | _ -> ())
         | None -> ()
       done
     in
-    (try
-       for i = 0 to n - 1 do
-         let p = Option.get promises.(i) in
-         let v = await p in
-         promises.(i) <- None;
-         consume i v;
-         start_until (i + 1 + cur_window ())
-       done
-     with e ->
-       let bt = Printexc.get_raw_backtrace () in
-       finish_all ();
-       Printexc.raise_with_backtrace e bt)
+    try
+      for i = 0 to n - 1 do
+        let p = Option.get promises.(i) in
+        let v = await p in
+        promises.(i) <- None;
+        consume i v;
+        start_until (i + 1 + cur_window ())
+      done
+    with e ->
+      let bt = Printexc.get_raw_backtrace () in
+      finish_all ();
+      Printexc.raise_with_backtrace e bt
   end
 
 (* ---- Lock-free parallel iteration ---- *)
@@ -230,7 +234,9 @@ let iter ~n f =
     ensure_workers ();
     let nw = min (n - 1) (domains () - 1) in
     let next = Atomic.make 0 in
-    let err : (int * exn * Printexc.raw_backtrace) option Atomic.t = Atomic.make None in
+    let err : (int * exn * Printexc.raw_backtrace) option Atomic.t =
+      Atomic.make None
+    in
     let remaining = Atomic.make nw in
     let done_lock = Mutex.create () in
     let done_cond = Condition.create () in
@@ -240,18 +246,19 @@ let iter ~n f =
         let skip =
           match Atomic.get err with Some (j, _, _) -> i > j | None -> false
         in
-        if not skip then begin
-          try f i
+        if not skip then
+          begin try f i
           with e ->
             let bt = Printexc.get_raw_backtrace () in
             let rec record () =
               match Atomic.get err with
               | Some (j, _, _) when j <= i -> ()
               | cur ->
-                  if not (Atomic.compare_and_set err cur (Some (i, e, bt))) then record ()
+                  if not (Atomic.compare_and_set err cur (Some (i, e, bt))) then
+                    record ()
             in
             record ()
-        end;
+          end;
         run_loop ()
       end
     in

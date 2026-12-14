@@ -1,6 +1,7 @@
 ; The map pack format, shared by the build side (osmq render-pack) and the browser client
 ; (web/, compiled with wasm_of_ocaml and js_of_ocaml): only the standard library, no
 ; Unix, no engine.
+
 (library
  (name map_format)
  (libraries prelude)

@@ -46,8 +46,8 @@ let same_rows a b =
 
 let check_rows ~name expected actual =
   same_rows expected actual
-  || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name (show_rows expected)
-       (show_rows actual)
+  || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name
+       (show_rows expected) (show_rows actual)
 
 let sort_rows rows = List.sort (List.compare Value.compare) rows
 
@@ -79,7 +79,9 @@ let gen_int64s =
                  (fun acc d -> Int64.add (List.hd acc) (Int64.of_int d) :: acc)
                  [ start ] steps))
           (pair gen_int64 (list_size (int_range 0 200) (int_range 0 1000)));
-        map (fun (v, n) -> List.init n (fun _ -> v)) (pair gen_int64 (int_range 0 100));
+        map
+          (fun (v, n) -> List.init n (fun _ -> v))
+          (pair gen_int64 (int_range 0 100));
       ])
 
 let to_buffer l =
@@ -87,7 +89,8 @@ let to_buffer l =
   B.init B.int64 (Array.length a) (fun i -> a.(i))
 
 let codec_test =
-  QCheck.Test.make ~name:"codec: pack/unpack and delta round-trip, any width" ~count:500
+  QCheck.Test.make ~name:"codec: pack/unpack and delta round-trip, any width"
+    ~count:500
     (QCheck.make
        G.(pair gen_int64s (int_range 0 64))
        ~print:(fun (l, w) ->
@@ -133,8 +136,11 @@ let gen_page_case =
     [
       map
         (fun l -> (0L, l))
-        (list_size n gen_int64 >>= fun l -> return (l @ [ Int64.min_int; Int64.max_int ]));
-      map (fun l -> (1L, l)) (list_size n (map Int64.of_int (int_range (-500) 500)));
+        ( list_size n gen_int64 >>= fun l ->
+          return (l @ [ Int64.min_int; Int64.max_int ]) );
+      map
+        (fun l -> (1L, l))
+        (list_size n (map Int64.of_int (int_range (-500) 500)));
       map
         (fun (start, steps) ->
           ( 2L,
@@ -149,7 +155,8 @@ let gen_page_case =
             List.concat_map
               (fun (v, k) -> List.init k (fun _ -> Int64.of_int v))
               (List.sort compare runs) ))
-        (list_size (int_range 100 600) (pair (int_range 0 1_000_000_000) (int_range 3 9)));
+        (list_size (int_range 100 600)
+           (pair (int_range 0 1_000_000_000) (int_range 3 9)));
     ]
 
 let page_test =
@@ -164,8 +171,9 @@ let page_test =
       S.Page.encode w c;
       let words = S.Words.buffer w in
       let d =
-        S.Page.decode Engine_core.Type.Int ~dict:(Engine_core.Dict.create ()) words ~pos:0
-          ~len:(S.Words.length w) ~rows:(A.dim x)
+        S.Page.decode Engine_core.Type.Int
+          ~dict:(Engine_core.Dict.create ())
+          words ~pos:0 ~len:(S.Words.length w) ~rows:(A.dim x)
       in
       let same = ref true in
       for i = 0 to A.dim x - 1 do
@@ -213,7 +221,10 @@ let rec of_value : type a. a Type.t -> Value.t -> a =
 let values_of (type a) (e : a E.t) (ty : a Type.t) k rows =
   Table.values_opt e
     (List.map
-       (fun r -> match List.nth r k with Value.Null -> None | v -> Some (of_value ty v))
+       (fun r ->
+         match List.nth r k with
+         | Value.Null -> None
+         | v -> Some (of_value ty v))
        rows)
 
 let build ?sorted_by ?unique rows =
@@ -236,7 +247,12 @@ let gen_i =
   int_v
     G.(
       oneof_weighted
-        [ (5, int_range (-3) 3); (1, return min_int); (1, return max_int); (2, int) ])
+        [
+          (5, int_range (-3) 3);
+          (1, return min_int);
+          (1, return max_int);
+          (2, int);
+        ])
 
 let gen_str =
   G.(
@@ -250,7 +266,9 @@ let gen_str =
 
 let gen_f =
   G.(
-    map (fun x -> Value.Float x) (oneof_list [ 0.5; -1.; nan; infinity; 0.; -0.; 1e300 ]))
+    map
+      (fun x -> Value.Float x)
+      (oneof_list [ 0.5; -1.; nan; infinity; 0.; -0.; 1e300 ]))
 
 let gen_b = G.map (fun b -> Value.Bool b) G.bool
 
@@ -270,7 +288,12 @@ let gen_rows =
   G.(
     list_size
       (oneof_weighted
-         [ (1, return 0); (1, return 1); (4, int_range 2 30); (2, int_range 31 150) ])
+         [
+           (1, return 0);
+           (1, return 1);
+           (4, int_range 2 30);
+           (2, int_range 31 150);
+         ])
       gen_row)
 
 let gen_rgs = G.oneof_list [ 1; 2; 3; 7; 64; 65_536 ]
@@ -298,12 +321,16 @@ let write_rows ?sorted_by ?unique ?row_group_size db name chunks =
     chunks;
   Db.Writer.commit w
 
-let print_case (rows, rgs, _) = Printf.sprintf "row groups of %d\n%s" rgs (show_rows rows)
-let gen_case = G.(triple gen_rows gen_rgs (list_size (int_range 0 5) (int_range 0 40)))
+let print_case (rows, rgs, _) =
+  Printf.sprintf "row groups of %d\n%s" rgs (show_rows rows)
+
+let gen_case =
+  G.(triple gen_rows gen_rgs (list_size (int_range 0 5) (int_range 0 40)))
 
 let roundtrip_test =
   QCheck.Test.make ~name:"db: tables round-trip (every type, nulls, row groups)"
-    ~count:200 (QCheck.make gen_case ~print:print_case) (fun (rows, rgs, sizes) ->
+    ~count:200 (QCheck.make gen_case ~print:print_case)
+    (fun (rows, rgs, sizes) ->
       with_dir (fun dir ->
           let db = Db.create dir in
           let chunks = chunks_of sizes (build rows) in
@@ -324,8 +351,10 @@ let sorted_rows rows =
   List.stable_sort (fun a b -> Value.compare (List.nth a 0) (List.nth b 0)) rows
 
 let order_test =
-  QCheck.Test.make ~name:"db: declared order and keys verified on write, across chunks"
-    ~count:200 (QCheck.make gen_case ~print:print_case) (fun (rows, rgs, sizes) ->
+  QCheck.Test.make
+    ~name:"db: declared order and keys verified on write, across chunks"
+    ~count:200 (QCheck.make gen_case ~print:print_case)
+    (fun (rows, rgs, sizes) ->
       with_dir (fun dir ->
           let db = Db.create dir in
           let keys = List.map (fun r -> List.nth r 0) rows in
@@ -355,18 +384,19 @@ let order_test =
           let sorted_rows = sorted_rows rows in
           let both =
             outcome (fun () ->
-                write_rows ~sorted_by:[ T.i; T.s ] ~unique:[ T.i ] ~row_group_size:rgs db
-                  "b"
+                write_rows ~sorted_by:[ T.i; T.s ] ~unique:[ T.i ]
+                  ~row_group_size:rgs db "b"
                   (chunks_of sizes (build sorted_rows)))
           in
           (sorted = is_sorted
-          || QCheck.Test.fail_reportf "sorted: verified %b, actual %b" sorted is_sorted)
+          || QCheck.Test.fail_reportf "sorted: verified %b, actual %b" sorted
+               is_sorted)
           && (unique = is_unique
-             || QCheck.Test.fail_reportf "unique: verified %b, actual %b" unique is_unique
-             )
-          && (both = is_unique
-             || QCheck.Test.fail_reportf "sorted+unique: verified %b, actual %b" both
+             || QCheck.Test.fail_reportf "unique: verified %b, actual %b" unique
                   is_unique)
+          && (both = is_unique
+             || QCheck.Test.fail_reportf "sorted+unique: verified %b, actual %b"
+                  both is_unique)
           (* A failed write leaves nothing behind. *)
           && Db.mem db "s" = sorted
           && Db.mem db "u" = unique
@@ -385,7 +415,8 @@ let gen_u_rows =
   G.(
     list_size (int_range 0 60)
       (triple
-         (oneof_weighted [ (1, return None); (6, map Option.some (int_range 0 5)) ])
+         (oneof_weighted
+            [ (1, return None); (6, map Option.some (int_range 0 5)) ])
          (oneof_weighted
             [
               (1, return None);
@@ -426,19 +457,23 @@ let queries t u =
     ("order_by", t |> Q.order_by [ T.s; T.f; T.i ]);
     ("group_by join", u |> Q.group_by [ U.s; U.k ] [ Agg.count; Agg.sum U.v ]);
     (* Column pruning: these read a few columns of the stored tables. *)
-    ("select lists", t |> Q.filter E.(T.b = bool true) |> Q.select [ T.sl; T.ill ]);
+    ( "select lists",
+      t |> Q.filter E.(T.b = bool true) |> Q.select [ T.sl; T.ill ] );
     ( "window on u",
       u
       |> Q.group_by [ U.k; U.s ] [ Agg.max U.v |> as_ "v" ]
       |> Q.window ~within:[ U.k ] ~order_by:[ U.s ]
-           [ Win.lag (col "v") |> as_ "pv"; Win.running_count E.(col "v" > int 0) |> as_ "n" ]
+           [
+             Win.lag (col "v") |> as_ "pv";
+             Win.running_count E.(col "v" > int 0) |> as_ "n";
+           ]
       |> Q.select [ U.k; col "pv"; col "n" ] );
     ("limit", u |> Q.select [ U.v ] |> Q.limit 7);
   ]
 
 let query_test =
-  QCheck.Test.make ~name:"db: queries over stored tables equal queries in memory"
-    ~count:100
+  QCheck.Test.make
+    ~name:"db: queries over stored tables equal queries in memory" ~count:100
     (QCheck.make
        G.(triple gen_rows gen_u_rows gen_rgs)
        ~print:(fun (r, _, rgs) -> print_case (r, rgs, [])))
@@ -449,17 +484,20 @@ let query_test =
           let u = build_u ~sorted_by:[ U.k ] (List.sort compare urows) in
           Db.materialize ~row_group_size:rgs db "t" (Q.scan t);
           Db.materialize ~row_group_size:rgs db "u" (Q.scan u);
-          let td = Db.table db "t" ~def:T.def and ud = Db.table db "u" ~def:U.def in
+          let td = Db.table db "t" ~def:T.def
+          and ud = Db.table db "u" ~def:U.def in
           (* The stored table keeps the declared order. *)
           Plan.sorted_by (Q.plan (Q.scan ud)) = [ "u.k" ]
           (* Only the columns used are decoded. *)
           && Plan.scanned_columns
-               (List.hd (Plan.inputs (Q.plan (Q.scan td |> Q.select [ T.s; T.l ]))))
+               (List.hd
+                  (Plan.inputs (Q.plan (Q.scan td |> Q.select [ T.s; T.l ]))))
              = Some [ "s"; "l" ]
           && List.for_all2
                (fun (name, mem) (_, disk) ->
                  let expected = sort_rows (Q.to_rows mem) in
-                 check_rows ~name expected (sort_rows (Q.to_rows ~batch_size:3 disk))
+                 check_rows ~name expected
+                   (sort_rows (Q.to_rows ~batch_size:3 disk))
                  &&
                  (* Materializing the query gives the same rows. *)
                  (Db.materialize ~row_group_size:rgs db "out" disk;
@@ -481,7 +519,8 @@ let corrupt path f =
   Out_channel.with_open_bin path (fun oc -> Out_channel.output_string oc (f s))
 
 let sample_rows =
-  QCheck.Gen.generate1 ~rand:(Random.State.make [| 7 |])
+  QCheck.Gen.generate1
+    ~rand:(Random.State.make [| 7 |])
     G.(list_size (return 300) gen_row)
 
 let with_sample f =
@@ -504,18 +543,28 @@ let corruption_tests () =
   let cases =
     [
       ("empty manifest", "manifest", fun _ -> "");
-      ("truncated manifest", "manifest", fun s -> String.sub s 0 (String.length s / 2));
+      ( "truncated manifest",
+        "manifest",
+        fun s -> String.sub s 0 (String.length s / 2) );
       ( "manifest version",
         "manifest",
         fun s -> "osm-ng table 99" ^ String.sub s 15 (String.length s - 15) );
-      ("manifest rows", "manifest", fun s -> replace_first s "rows 300" "rows 301");
-      ("manifest type", "manifest", fun s -> replace_first s "\"i\" int" "\"i\" string");
+      ( "manifest rows",
+        "manifest",
+        fun s -> replace_first s "rows 300" "rows 301" );
+      ( "manifest type",
+        "manifest",
+        fun s -> replace_first s "\"i\" int" "\"i\" string" );
       ("manifest garbage", "manifest", fun s -> s ^ "what\n");
       ( "manifest dictionary",
         "manifest",
         fun s -> replace_first s "dictionary " "dictionary 9" );
-      ("truncated column", "0.col", fun s -> String.sub s 0 (String.length s - 8));
-      ("column not words", "0.col", fun s -> String.sub s 0 (String.length s - 3));
+      ( "truncated column",
+        "0.col",
+        fun s -> String.sub s 0 (String.length s - 8) );
+      ( "column not words",
+        "0.col",
+        fun s -> String.sub s 0 (String.length s - 3) );
       ("empty column", "1.col", fun _ -> "");
       ("bad magic", "2.col", fun s -> "X" ^ String.sub s 1 (String.length s - 1));
       ( "flipped page bit",
@@ -541,7 +590,8 @@ let corruption_tests () =
           read_all (Db.open_ dir) "t"));
   with_sample (fun dir _ ->
       corrupt (Filename.concat dir "_strings/data") (fun _ -> "");
-      expect_error "dictionary data missing" (fun () -> read_all (Db.open_ dir) "t"));
+      expect_error "dictionary data missing" (fun () ->
+          read_all (Db.open_ dir) "t"));
   with_dir (fun dir ->
       expect_error "not a database" (fun () -> Db.open_ dir);
       Unix.mkdir dir 0o755;
@@ -559,8 +609,8 @@ let mutation_test =
              (fun f -> (f, (Unix.stat (Filename.concat tdir f)).st_size))
              (List.sort compare (Array.to_list (Sys.readdir tdir)))))
   in
-  QCheck.Test.make ~name:"db: a corrupted byte gives the same rows or Storage_error"
-    ~count:300
+  QCheck.Test.make
+    ~name:"db: a corrupted byte gives the same rows or Storage_error" ~count:300
     (QCheck.make
        G.(triple (int_range 0 1000) (int_range 0 max_int) (int_range 1 255))
        ~print:(fun (f, p, x) -> Printf.sprintf "file %d, byte %d, xor %d" f p x))
@@ -622,7 +672,17 @@ let unit name f =
 (* Violations exactly at the boundary between two chunks given to a writer (the first
    row of a chunk against the last row of the previous one), and within a chunk. *)
 let boundary_tests () =
-  let row i s = [ Value.Int i; Value.String s; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] in
+  let row i s =
+    [
+      Value.Int i;
+      Value.String s;
+      Value.Null;
+      Value.Null;
+      Value.Null;
+      Value.Null;
+      Value.Null;
+    ]
+  in
   let with_db f = with_dir (fun dir -> f (Db.create dir)) in
   let rejected ?sorted_by ?unique chunks =
     with_db (fun db ->
@@ -635,20 +695,54 @@ let boundary_tests () =
         write_rows ?sorted_by ?unique db "t" chunks;
         Db.mem db "t")
   in
-  let check name ok = if not ok then failwith ("boundary check failed: " ^ name) in
-  check "order across chunks" (rejected ~sorted_by:[ T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 0 "a" ] ]);
-  check "order within a chunk" (rejected ~sorted_by:[ T.i ] [ [ row 2 "a"; row 1 "a" ] ]);
-  check "equal across chunks is sorted" (accepted ~sorted_by:[ T.i ] [ [ row 1 "a" ]; [ row 1 "a" ] ]);
+  let check name ok =
+    if not ok then failwith ("boundary check failed: " ^ name)
+  in
+  check "order across chunks"
+    (rejected ~sorted_by:[ T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 0 "a" ] ]);
+  check "order within a chunk"
+    (rejected ~sorted_by:[ T.i ] [ [ row 2 "a"; row 1 "a" ] ]);
+  check "equal across chunks is sorted"
+    (accepted ~sorted_by:[ T.i ] [ [ row 1 "a" ]; [ row 1 "a" ] ]);
   check "unique (sorted) across chunks"
-    (rejected ~sorted_by:[ T.i ] ~unique:[ T.i ] [ [ row 1 "a" ]; [ row 1 "b" ] ]);
+    (rejected ~sorted_by:[ T.i ] ~unique:[ T.i ]
+       [ [ row 1 "a" ]; [ row 1 "b" ] ]);
   check "unique (unsorted) across chunks"
-    (rejected ~unique:[ T.i ] [ [ row 1 "a"; row 5 "a" ]; [ row 3 "b"; row 1 "b" ] ]);
+    (rejected ~unique:[ T.i ]
+       [ [ row 1 "a"; row 5 "a" ]; [ row 3 "b"; row 1 "b" ] ]);
   check "unique with a sort prefix, across chunks"
-    (rejected ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 1 "a" ] ]);
+    (rejected ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ]
+       [ [ row 1 "a"; row 2 "a" ]; [ row 1 "a" ] ]);
   check "unique with a sort prefix, new run"
-    (accepted ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 2 "a" ]; [ row 1 "b" ] ]);
+    (accepted ~sorted_by:[ T.s ] ~unique:[ T.s; T.i ]
+       [ [ row 1 "a"; row 2 "a" ]; [ row 1 "b" ] ]);
   check "unique with nulls"
-    (rejected ~unique:[ T.i ] [ [ row 1 "a"; [ Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ]; [ [ Value.Null; Value.String "x"; Value.Null; Value.Null; Value.Null; Value.Null; Value.Null ] ] ]);
+    (rejected ~unique:[ T.i ]
+       [
+         [
+           row 1 "a";
+           [
+             Value.Null;
+             Value.Null;
+             Value.Null;
+             Value.Null;
+             Value.Null;
+             Value.Null;
+             Value.Null;
+           ];
+         ];
+         [
+           [
+             Value.Null;
+             Value.String "x";
+             Value.Null;
+             Value.Null;
+             Value.Null;
+             Value.Null;
+             Value.Null;
+           ];
+         ];
+       ]);
   (* Fast paths for (string, int) and (int, string, int) sort/unique checks. *)
   check "(string, int) sorted+unique valid"
     (accepted ~sorted_by:[ T.s; T.i ] ~unique:[ T.s; T.i ]
@@ -658,7 +752,8 @@ let boundary_tests () =
   check "(string, int) string out of order within chunk"
     (rejected ~sorted_by:[ T.s; T.i ] [ [ row 1 "b"; row 2 "a" ] ]);
   check "(string, int) duplicate within chunk"
-    (rejected ~sorted_by:[ T.s; T.i ] ~unique:[ T.s; T.i ] [ [ row 1 "a"; row 1 "a" ] ]);
+    (rejected ~sorted_by:[ T.s; T.i ] ~unique:[ T.s; T.i ]
+       [ [ row 1 "a"; row 1 "a" ] ]);
   let module T3 = struct
     let def = Table.define "t3"
     let h = Table.int def "h"
@@ -690,11 +785,17 @@ let boundary_tests () =
     (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] ~unique:[ T3.h; T3.s; T3.id ]
        [ [ (1, "a", 1); (1, "a", 2); (1, "b", 0); (2, "a", 0) ] ]);
   check "(int, string, int) int0 out of order"
-    (not (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] [ [ (2, "a", 1); (1, "a", 2) ] ]));
+    (not
+       (write3 ~sorted_by:[ T3.h; T3.s; T3.id ]
+          [ [ (2, "a", 1); (1, "a", 2) ] ]));
   check "(int, string, int) string out of order on tie"
-    (not (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] [ [ (1, "b", 1); (1, "a", 2) ] ]));
+    (not
+       (write3 ~sorted_by:[ T3.h; T3.s; T3.id ]
+          [ [ (1, "b", 1); (1, "a", 2) ] ]));
   check "(int, string, int) int2 out of order on tie"
-    (not (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] [ [ (1, "a", 2); (1, "a", 1) ] ]));
+    (not
+       (write3 ~sorted_by:[ T3.h; T3.s; T3.id ]
+          [ [ (1, "a", 2); (1, "a", 1) ] ]));
   check "(int, string, int) duplicate on tie"
     (not
        (write3 ~sorted_by:[ T3.h; T3.s; T3.id ] ~unique:[ T3.h; T3.s; T3.id ]
@@ -707,7 +808,10 @@ let empty_key_tests () =
   with_dir (fun dir ->
       let db = Db.create dir in
       write_rows db "t" [ sample_rows ];
-      let q = Q.scan (Db.table db "t" ~def:T.def) |> Q.group_by [] [ Agg.count; Agg.max T.i |> as_ "max" ] in
+      let q =
+        Q.scan (Db.table db "t" ~def:T.def)
+        |> Q.group_by [] [ Agg.count; Agg.max T.i |> as_ "max" ]
+      in
       assert (Plan.unique (Q.plan q) = [ [] ]);
       Db.materialize db "one" q;
       assert ((Db.info db "one").unique = [ [] ]);
@@ -717,11 +821,20 @@ let empty_key_tests () =
       (* The planner still knows it: no sort, a lookup join on any int column. *)
       let p = Q.plan (Q.scan one |> Q.order_by [ col "max" ]) in
       assert (Plan.count (( = ) Plan.Sort) p = 0);
-      let j = Q.scan (Db.table db "t" ~def:T.def) |> Q.join ~on:[ (T.i, col "count") ] (Q.scan one) in
-      assert (Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan j) = 1);
+      let j =
+        Q.scan (Db.table db "t" ~def:T.def)
+        |> Q.join ~on:[ (T.i, col "count") ] (Q.scan one)
+      in
+      assert (
+        Plan.count
+          (function Plan.Lookup_join _ -> true | _ -> false)
+          (Q.plan j)
+        = 1);
       (* Empty: still readable. *)
       Db.materialize db "none" (Q.scan one |> Q.filter E.(col "count" < int 0));
-      assert (Table.length (Db.table db "none") = 0 && (Db.info db "none").unique = [ [] ]);
+      assert (
+        Table.length (Db.table db "none") = 0
+        && (Db.info db "none").unique = [ [] ]);
       (* A manifest claiming at most one row over two rows is corrupted. *)
       let m = Filename.concat dir "t/manifest" in
       let text = In_channel.with_open_bin m In_channel.input_all in
@@ -747,6 +860,7 @@ let () =
       order_test;
       query_test;
       mutation_test;
-      unit "db: corrupted and truncated files raise Storage_error" corruption_tests;
+      unit "db: corrupted and truncated files raise Storage_error"
+        corruption_tests;
       unit "db: replace, abort, shared dictionary, drop" db_tests;
     ]

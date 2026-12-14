@@ -14,5 +14,5 @@ val sort_by_key : int array -> int array -> int -> unit
     [keys.(order.(i))]. *)
 
 val sort_by_key2 : int array -> int array -> int array -> int -> unit
-(** [sort_by_key2 order k1 k2 n] sorts [order.(0 .. n - 1)] lexicographically
-    by ascending [(k1.(order.(i)), k2.(order.(i)))]. *)
+(** [sort_by_key2 order k1 k2 n] sorts [order.(0 .. n - 1)] lexicographically by
+    ascending [(k1.(order.(i)), k2.(order.(i)))]. *)

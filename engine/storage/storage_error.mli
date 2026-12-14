@@ -1,5 +1,5 @@
-(** Errors in stored data: missing, truncated or corrupted files, a manifest that cannot
-    be parsed, data that does not match its declaration. *)
+(** Errors in stored data: missing, truncated or corrupted files, a manifest
+    that cannot be parsed, data that does not match its declaration. *)
 
 exception Error of string
 

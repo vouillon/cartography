@@ -7,7 +7,9 @@ type t = {
 }
 
 let rows b = match b.selection with None -> b.length | Some s -> A.dim s
-let row b k = match b.selection with None -> k | Some s -> Int32.to_int (A.get s k)
+
+let row b k =
+  match b.selection with None -> k | Some s -> Int32.to_int (A.get s k)
 
 let iter_rows b f =
   for k = 0 to rows b - 1 do

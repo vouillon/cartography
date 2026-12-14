@@ -1,8 +1,15 @@
 (* Rows [pos, pos + len) of [column], or the selected rows of [batch]. *)
-type 'a t = { column : 'a Column.t; batch : Batch.t option; pos : int; len : int }
+type 'a t = {
+  column : 'a Column.t;
+  batch : Batch.t option;
+  pos : int;
+  len : int;
+}
+
 type any = Any : 'a t -> any
 
-let of_column column = { column; batch = None; pos = 0; len = Column.length column }
+let of_column column =
+  { column; batch = None; pos = 0; len = Column.length column }
 
 let of_range column ~pos ~len =
   if pos < 0 || len < 0 || pos + len > Column.length column then
@@ -12,7 +19,6 @@ let of_range column ~pos ~len =
 let of_batch b column = { column; batch = Some b; pos = 0; len = Batch.rows b }
 let ty s = Column.ty s.column
 let length s = s.len
-
 let column s = s.column
 
 let physical s k =
@@ -29,11 +35,13 @@ let get s k =
 
 let get_int_array_opt (s : int list t) k =
   let i = physical s k in
-  if Column.is_null s.column i then None else Some (Column.get_int_array s.column i)
+  if Column.is_null s.column i then None
+  else Some (Column.get_int_array s.column i)
 
 let get_int_array (s : int list t) k =
   let i = physical s k in
-  if Column.is_null s.column i then invalid_arg "Slice.get_int_array: null value"
+  if Column.is_null s.column i then
+    invalid_arg "Slice.get_int_array: null value"
   else Column.get_int_array s.column i
 
 let list_length (s : 'a list t) k =
@@ -202,7 +210,14 @@ module String_list_codes = struct
     let (Column.Lists { offsets; values }) = Column.data s.column in
     let (Column.Strings { codes; dict }) = Column.data values in
     let sel = match s.batch with None -> None | Some b -> b.selection in
-    { offsets; codes; dict; validity = Column.validity s.column; sel; pos = s.pos }
+    {
+      offsets;
+      codes;
+      dict;
+      validity = Column.validity s.column;
+      sel;
+      pos = s.pos;
+    }
 
   let same_dict a b = a.dict == b.dict
   let dict_key a = a.dict

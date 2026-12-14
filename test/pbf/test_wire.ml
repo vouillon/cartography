@@ -58,8 +58,10 @@ let test_varint () =
   (* The terminating byte exists in the string, but not in the range. *)
   raises_malformed "truncated by range" (fun () ->
       Wire.varint (Wire.cursor ~len:1 "\x80\x01"));
-  raises_malformed "11 bytes" (fun () -> varint_of (String.make 10 '\xff' ^ "\x01"));
-  raises_invalid "cursor out of string" (fun () -> Wire.cursor ~pos:2 ~len:2 "abc");
+  raises_malformed "11 bytes" (fun () ->
+      varint_of (String.make 10 '\xff' ^ "\x01"));
+  raises_invalid "cursor out of string" (fun () ->
+      Wire.cursor ~pos:2 ~len:2 "abc");
   raises_invalid "cursor negative" (fun () -> Wire.cursor ~pos:(-1) "abc")
 
 let test_zigzag () =
@@ -77,14 +79,17 @@ let test_zigzag () =
   let rng = Random.State.make [| 42 |] in
   for _ = 1 to 10_000 do
     let v = Random.State.int64 rng Int64.max_int |> Int64.to_int in
-    let v = (v asr Random.State.int rng 62) * if Random.State.bool rng then 1 else -1 in
+    let v =
+      (v asr Random.State.int rng 62) * if Random.State.bool rng then 1 else -1
+    in
     let v = v asr 1 in
     check (Printf.sprintf "zigzag roundtrip %d" v) (Wire.zigzag (E.zigzag v) = v);
     check
       (Printf.sprintf "sint roundtrip %d" v)
       (Wire.sint (Wire.cursor (E.varint_string (E.zigzag v))) = v);
     if v >= 0 then
-      check (Printf.sprintf "varint roundtrip %d" v)
+      check
+        (Printf.sprintf "varint roundtrip %d" v)
         (varint_of (E.varint_string v) = v)
   done
 
@@ -128,17 +133,19 @@ let test_fields () =
   ignore (Wire.key c);
   let start = Wire.length_delimited c in
   check "length_delimited" (String.sub s start (c.pos - start) = "testing");
-  raises_malformed "expect" (fun () -> Wire.expect ((1 lsl 3) lor 0) Wire.wt_length_delimited);
+  raises_malformed "expect" (fun () ->
+      Wire.expect ((1 lsl 3) lor 0) Wire.wt_length_delimited);
   List.iter
     (fun wt ->
-      raises_malformed
-        (Printf.sprintf "wire type %d" wt)
-        (fun () -> Wire.key (Wire.cursor (E.varint_string ((1 lsl 3) lor wt)))))
+      raises_malformed (Printf.sprintf "wire type %d" wt) (fun () ->
+          Wire.key (Wire.cursor (E.varint_string ((1 lsl 3) lor wt)))))
     [ 3; 4; 6; 7 ];
   raises_malformed "field 0" (fun () -> Wire.key (Wire.cursor "\x00"));
   (* Truncations. *)
-  raises_malformed "fixed32 truncated" (fun () -> Wire.fixed32 (Wire.cursor "abc"));
-  raises_malformed "fixed64 truncated" (fun () -> Wire.fixed64 (Wire.cursor "abcdefg"));
+  raises_malformed "fixed32 truncated" (fun () ->
+      Wire.fixed32 (Wire.cursor "abc"));
+  raises_malformed "fixed64 truncated" (fun () ->
+      Wire.fixed64 (Wire.cursor "abcdefg"));
   raises_malformed "skip fixed32 truncated" (fun () ->
       Wire.skip (Wire.cursor "abc") Wire.wt_fixed32);
   raises_malformed "skip fixed64 truncated" (fun () ->
@@ -193,8 +200,9 @@ let test_kernels () =
   raises_malformed "delta_zigzag truncated" (fun () ->
       Kernels.delta_zigzag "\x02\x80" ~pos:0 ~len:2 (create int64 4) ~dst_pos:0);
   raises_malformed "delta_zigzag 11-byte varint" (fun () ->
-      Kernels.delta_zigzag (String.make 10 '\xff' ^ "\x01") ~pos:0 ~len:11
-        (create int64 4) ~dst_pos:0);
+      Kernels.delta_zigzag
+        (String.make 10 '\xff' ^ "\x01")
+        ~pos:0 ~len:11 (create int64 4) ~dst_pos:0);
   raises_invalid "delta_zigzag range" (fun () ->
       Kernels.delta_zigzag s ~pos:(-1) ~len:2 dst ~dst_pos:0);
   (* Coordinates. *)
@@ -202,12 +210,17 @@ let test_kernels () =
   let s = packed_string (List.map E.zigzag (E.deltas raws)) in
   let len = String.length s in
   let dst = create int32 3 in
-  ignore (Kernels.delta_coords s ~pos:0 ~len dst ~dst_pos:0 ~offset:300 ~granularity:1000);
+  ignore
+    (Kernels.delta_coords s ~pos:0 ~len dst ~dst_pos:0 ~offset:300
+       ~granularity:1000);
   check "delta_coords fast path" (to_list dst = [ 103l; -197l; 73l ]);
   (* 5 * 10 - 50 = 0; 5 * -20 - 50 = -150 is not a multiple of 100. *)
   raises_malformed "delta_coords not representable" (fun () ->
-      Kernels.delta_coords s ~pos:0 ~len dst ~dst_pos:0 ~offset:(-50) ~granularity:5);
-  ignore (Kernels.delta_coords s ~pos:0 ~len dst ~dst_pos:0 ~offset:0 ~granularity:100);
+      Kernels.delta_coords s ~pos:0 ~len dst ~dst_pos:0 ~offset:(-50)
+        ~granularity:5);
+  ignore
+    (Kernels.delta_coords s ~pos:0 ~len dst ~dst_pos:0 ~offset:0
+       ~granularity:100);
   check "delta_coords default" (to_list dst = [ 10l; -20l; 7l ]);
   let big = packed_string [ E.zigzag (1 lsl 31) ] in
   raises_malformed "delta_coords out of int32" (fun () ->
@@ -238,7 +251,8 @@ let test_kernels () =
       Kernels.string_ids s ~pos:0 ~len:3 dst ~dst_pos:0 ~strings:3);
   raises_malformed "string_ids negative" (fun () ->
       let s = E.varint_string (-1) in
-      Kernels.string_ids s ~pos:0 ~len:(String.length s) dst ~dst_pos:0 ~strings:3);
+      Kernels.string_ids s ~pos:0 ~len:(String.length s) dst ~dst_pos:0
+        ~strings:3);
   (* Member types. *)
   let dst = create uint8 3 in
   check "member_types"
@@ -249,7 +263,9 @@ let test_kernels () =
   (* Dense tags: node 0 has (1,2) (3,4), node 1 none, node 2 has (5,1). *)
   let kv = packed_string [ 1; 2; 3; 4; 0; 0; 5; 1; 0 ] in
   let len = String.length kv in
-  let offsets = create int32 4 and keys = create int32 3 and values = create int32 3 in
+  let offsets = create int32 4
+  and keys = create int32 3
+  and values = create int32 3 in
   let dense ?(nodes = 3) ?(strings = 6) s =
     Kernels.dense_tags s ~pos:0 ~len:(String.length s) ~nodes ~offsets
       ~offsets_pos:0 ~keys ~values ~tags_pos:0 ~strings

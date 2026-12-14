@@ -32,8 +32,12 @@ let rec mem_str (v : string) = function
 
 let rec eval_pred p tags =
   match p with
-  | Is (key, values) -> (match assoc_str key tags with Some v -> mem_str v values | None -> false)
-  | Has key -> (match assoc_str key tags with Some v -> not (String.equal v "no") | None -> false)
+  | Is (key, values) -> (
+      match assoc_str key tags with Some v -> mem_str v values | None -> false)
+  | Has key -> (
+      match assoc_str key tags with
+      | Some v -> not (String.equal v "no")
+      | None -> false)
   | Any ps -> List.exists (fun p -> eval_pred p tags) ps
   | All ps -> List.for_all (fun p -> eval_pred p tags) ps
   | Not p -> not (eval_pred p tags)
@@ -48,7 +52,6 @@ let any ps = Any ps
 let all ps = All ps
 let not_ p = Not p
 let int_tag key ~low ~high = Int_tag (key, low, high)
-
 let in_tunnel = is "tunnel" [ "yes"; "culvert" ]
 
 (* ---- Paints ---- *)
@@ -59,22 +62,30 @@ let hex ?(a = 1.) c =
 
 (* One-way arrows: OSM Carto's blue. *)
 let arrow_colour = hex 0x6c70d5
-
 let no_width = { metres = 0.; min_px = 0.; max_px = 0. }
 
 (* [fade]: the zoom at which the layer is fully opaque, fading in from [min_zoom]
    (0: none). *)
 let fill ?(min_zoom = 0.) ?(fade = 0.) ~z colour =
-  { pass = Fill; z; paint = { colour; width = no_width; extra_px = 0.; min_zoom; fade_zoom = fade } }
+  {
+    pass = Fill;
+    z;
+    paint =
+      { colour; width = no_width; extra_px = 0.; min_zoom; fade_zoom = fade };
+  }
 
-let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ~z colour width =
+let stroke ?(pass = Inline) ?(min_zoom = 0.) ?(fade = 0.) ?(extra_px = 0.) ~z
+    colour width =
   { pass; z; paint = { colour; width; extra_px; min_zoom; fade_zoom = fade } }
 
 let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
 let pixels px = { metres = 0.; min_px = px; max_px = px }
 
-let area name pred layers = (pred, { name; geometry = Area; select = eval_pred pred; layers })
-let line name pred layers = (pred, { name; geometry = Line; select = eval_pred pred; layers })
+let area name pred layers =
+  (pred, { name; geometry = Area; select = eval_pred pred; layers })
+
+let line name pred layers =
+  (pred, { name; geometry = Line; select = eval_pred pred; layers })
 
 (* A road: a casing (darker, 2.5 px wider) under an inline. Every casing (z 60..67) is
    drawn before every inline (z 70..77), so that crossing roads merge; within each, the
@@ -82,23 +93,40 @@ let line name pred layers = (pred, { name; geometry = Line; select = eval_pred p
    {!Layering}) also get arrows along them from zoom 16, over their inline (same [z],
    after it), except motorways (one-way by definition: arrows would only clutter). The
    arrows' width is the road's: the client sizes them from it. *)
-let road name ~rank ~values ~m ~min_px ?(casing_zoom = 12.) ?(min_zoom = 0.) ?(arrows = true) ~colour ~casing () =
+let road name ~rank ~values ~m ~min_px ?(casing_zoom = 12.) ?(min_zoom = 0.)
+    ?(arrows = true) ~colour ~casing () =
   let width = metres m ~min_px in
   line name
     (all [ is "highway" values; not_ in_tunnel ])
     ([
-       stroke ~pass:Casing ~min_zoom:(Float.max min_zoom casing_zoom) ~extra_px:2.5 ~z:(60 + rank) casing width;
+       stroke ~pass:Casing
+         ~min_zoom:(Float.max min_zoom casing_zoom)
+         ~extra_px:2.5 ~z:(60 + rank) casing width;
        stroke ~min_zoom ~z:(70 + rank) colour width;
      ]
-    @ if arrows then [ stroke ~pass:Arrows ~min_zoom:16. ~z:(70 + rank) arrow_colour width ] else [])
+    @
+    if arrows then
+      [ stroke ~pass:Arrows ~min_zoom:16. ~z:(70 + rank) arrow_colour width ]
+    else [])
 
 let links l = l @ List.map (fun v -> v ^ "_link") l
+
 let vehicle_roads =
   links [ "motorway"; "trunk"; "primary"; "secondary"; "tertiary" ]
   @ [ "residential"; "unclassified"; "living_street"; "road"; "service" ]
 
 let major_roads = links [ "motorway"; "trunk"; "primary"; "secondary" ]
-let rails = [ "rail"; "light_rail"; "narrow_gauge"; "tram"; "subway"; "funicular"; "monorail" ]
+
+let rails =
+  [
+    "rail";
+    "light_rail";
+    "narrow_gauge";
+    "tram";
+    "subway";
+    "funicular";
+    "monorail";
+  ]
 
 (* ---- The table ----
 
@@ -120,7 +148,8 @@ let class_defs =
       (all [ has "building" ])
       [
         fill ~min_zoom:14. ~fade:14.5 ~z:40 (hex 0xd9d0c9);
-        stroke ~pass:Outline ~min_zoom:16. ~fade:16.5 ~z:41 (hex 0xb9a99c) (pixels 1.);
+        stroke ~pass:Outline ~min_zoom:16. ~fade:16.5 ~z:41 (hex 0xb9a99c)
+          (pixels 1.);
       ];
     area "water"
       (any
@@ -133,7 +162,9 @@ let class_defs =
            is "waterway" [ "riverbank"; "dock"; "canal" ];
          ])
       [ fill ~z:20 (hex 0xaad3df) ];
-    area "pier" (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ]) [ fill ~z:22 (hex 0xe6e1da) ];
+    area "pier"
+      (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ])
+      [ fill ~z:22 (hex 0xe6e1da) ];
     area "pedestrian_area"
       (any
          [
@@ -144,39 +175,83 @@ let class_defs =
            is "public_transport" [ "platform" ];
          ])
       [ fill ~min_zoom:13. ~z:30 (hex 0xdddde8) ];
-    area "sport" (is "leisure" [ "pitch"; "track"; "sports_centre"; "stadium" ]) [ fill ~min_zoom:10. ~z:16 (hex 0xaae0cb) ];
+    area "sport"
+      (is "leisure" [ "pitch"; "track"; "sports_centre"; "stadium" ])
+      [ fill ~min_zoom:10. ~z:16 (hex 0xaae0cb) ];
     area "parking"
-      (is "amenity" [ "parking"; "motorcycle_parking"; "bicycle_parking"; "parking_space" ])
+      (is "amenity"
+         [ "parking"; "motorcycle_parking"; "bicycle_parking"; "parking_space" ])
       [ fill ~min_zoom:13. ~z:18 (hex 0xeeeeee) ];
-    area "wood" (any [ is "natural" [ "wood"; "scrub" ]; is "landuse" [ "forest" ] ]) [ fill ~min_zoom:8. ~z:14 (hex 0xadd19e) ];
+    area "wood"
+      (any [ is "natural" [ "wood"; "scrub" ]; is "landuse" [ "forest" ] ])
+      [ fill ~min_zoom:8. ~z:14 (hex 0xadd19e) ];
     area "park"
       (any
          [
-           is "leisure" [ "park"; "garden"; "playground"; "dog_park"; "golf_course" ];
+           is "leisure"
+             [ "park"; "garden"; "playground"; "dog_park"; "golf_course" ];
            is "landuse" [ "recreation_ground"; "cemetery"; "village_green" ];
          ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xc8facc) ];
     area "grass"
-      (any [ is "landuse" [ "grass"; "meadow"; "flowerbed" ]; is "natural" [ "grassland"; "heath" ] ])
+      (any
+         [
+           is "landuse" [ "grass"; "meadow"; "flowerbed" ];
+           is "natural" [ "grassland"; "heath" ];
+         ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xcdebb0) ];
-    area "rock" (is "natural" [ "bare_rock"; "scree"; "shingle" ]) [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
-    area "sand" (is "natural" [ "beach"; "sand" ]) [ fill ~min_zoom:10. ~z:14 (hex 0xfff1ba) ];
-    area "glacier" (is "natural" [ "glacier" ]) [ fill ~min_zoom:10. ~z:14 (hex 0xddecec) ];
+    area "rock"
+      (is "natural" [ "bare_rock"; "scree"; "shingle" ])
+      [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
+    area "sand"
+      (is "natural" [ "beach"; "sand" ])
+      [ fill ~min_zoom:10. ~z:14 (hex 0xfff1ba) ];
+    area "glacier"
+      (is "natural" [ "glacier" ])
+      [ fill ~min_zoom:10. ~z:14 (hex 0xddecec) ];
     area "farmland"
       (is "landuse"
-         [ "farmland"; "farmyard"; "orchard"; "vineyard"; "allotments"; "greenhouse_horticulture"; "plant_nursery" ])
+         [
+           "farmland";
+           "farmyard";
+           "orchard";
+           "vineyard";
+           "allotments";
+           "greenhouse_horticulture";
+           "plant_nursery";
+         ])
       [ fill ~min_zoom:10. ~z:10 (hex 0xeef0d5) ];
-    area "residential" (is "landuse" [ "residential" ]) [ fill ~min_zoom:10. ~z:10 (hex 0xe0dfdf) ];
-    area "commercial" (is "landuse" [ "commercial"; "retail" ]) [ fill ~min_zoom:10. ~z:10 (hex 0xf2dad9) ];
+    area "residential"
+      (is "landuse" [ "residential" ])
+      [ fill ~min_zoom:10. ~z:10 (hex 0xe0dfdf) ];
+    area "commercial"
+      (is "landuse" [ "commercial"; "retail" ])
+      [ fill ~min_zoom:10. ~z:10 (hex 0xf2dad9) ];
     area "industrial"
-      (is "landuse" [ "industrial"; "railway"; "construction"; "brownfield"; "quarry"; "garages" ])
+      (is "landuse"
+         [
+           "industrial";
+           "railway";
+           "construction";
+           "brownfield";
+           "quarry";
+           "garages";
+         ])
       [ fill ~min_zoom:10. ~z:10 (hex 0xebdbe8) ];
     (* Boundaries are areas (relations) drawn by their rings only: never filled. *)
     area "admin_boundary"
-      (all [ is "boundary" [ "administrative" ]; int_tag "admin_level" ~low:2 ~high:4 ])
+      (all
+         [
+           is "boundary" [ "administrative" ];
+           int_tag "admin_level" ~low:2 ~high:4;
+         ])
       [ stroke ~pass:Outline ~z:91 (hex 0xa77ca9) (pixels 2.) ];
     area "admin_local"
-      (all [ is "boundary" [ "administrative" ]; int_tag "admin_level" ~low:5 ~high:8 ])
+      (all
+         [
+           is "boundary" [ "administrative" ];
+           int_tag "admin_level" ~low:5 ~high:8;
+         ])
       [ stroke ~pass:Outline ~min_zoom:12. ~z:90 (hex 0xc3a6c4) (pixels 1.) ];
     (* Lines. Vehicle roads in tunnels are drawn faded (a light casing and a pale
        inline), major and minor roads apart, under buildings (z 26 to 29); railways in
@@ -184,56 +259,89 @@ let class_defs =
     line "tunnel_major"
       (all [ in_tunnel; is "highway" major_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26 (hex 0xc9b8ad) (metres 16. ~min_px:1.2);
+        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26 (hex 0xc9b8ad)
+          (metres 16. ~min_px:1.2);
         stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1) (metres 16. ~min_px:1.2);
       ];
     line "tunnel_minor"
       (all [ in_tunnel; is "highway" vehicle_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26 (hex 0xc6c3c0) (metres 8. ~min_px:0.8);
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:26 (hex 0xc6c3c0)
+          (metres 8. ~min_px:0.8);
         stroke ~min_zoom:14. ~z:27 (hex 0xf6f5f3) (metres 8. ~min_px:0.8);
       ];
     line "tunnel_rail"
       (all [ in_tunnel; is "railway" rails ])
-      [ stroke ~min_zoom:13. ~z:29 (hex 0xd2cfcc) (metres 2.5 ~min_px:0.8 ~max_px:5.) ];
-    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6 ~arrows:false ~colour:(hex 0xe892a2)
-      ~casing:(hex 0xdc2a67) ();
-    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:18. ~min_px:1.5 ~colour:(hex 0xf9b29c)
-      ~casing:(hex 0xc84e2f) ();
-    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:16. ~min_px:1.4 ~min_zoom:7. ~colour:(hex 0xfcd6a4)
-      ~casing:(hex 0xa06b00) ();
-    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:14. ~min_px:1.2 ~min_zoom:8.
-      ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
-    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:12. ~min_px:1.0 ~min_zoom:10. ~colour:(hex 0xffffff)
-      ~casing:(hex 0x8f8f8f) ();
-    road "minor" ~rank:2 ~values:[ "residential"; "unclassified"; "living_street"; "road" ] ~m:9.
-      ~min_px:0.8 ~casing_zoom:13. ~min_zoom:11. ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ();
-    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8 ~casing_zoom:14.
-      ~min_zoom:13. ~colour:(hex 0xdddde8) ~casing:(hex 0xa5a5a5) ();
-    road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6 ~casing_zoom:14. ~min_zoom:13.
-      ~colour:(hex 0xffffff) ~casing:(hex 0xb5b5b5) ();
+      [
+        stroke ~min_zoom:13. ~z:29 (hex 0xd2cfcc)
+          (metres 2.5 ~min_px:0.8 ~max_px:5.);
+      ];
+    road "motorway" ~rank:7 ~values:(links [ "motorway" ]) ~m:20. ~min_px:1.6
+      ~arrows:false ~colour:(hex 0xe892a2) ~casing:(hex 0xdc2a67) ();
+    road "trunk" ~rank:6 ~values:(links [ "trunk" ]) ~m:18. ~min_px:1.5
+      ~colour:(hex 0xf9b29c) ~casing:(hex 0xc84e2f) ();
+    road "primary" ~rank:5 ~values:(links [ "primary" ]) ~m:16. ~min_px:1.4
+      ~min_zoom:7. ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00) ();
+    road "secondary" ~rank:4 ~values:(links [ "secondary" ]) ~m:14. ~min_px:1.2
+      ~min_zoom:8. ~colour:(hex 0xf7fabf) ~casing:(hex 0x707d05) ();
+    road "tertiary" ~rank:3 ~values:(links [ "tertiary" ]) ~m:12. ~min_px:1.0
+      ~min_zoom:10. ~colour:(hex 0xffffff) ~casing:(hex 0x8f8f8f) ();
+    road "minor" ~rank:2
+      ~values:[ "residential"; "unclassified"; "living_street"; "road" ]
+      ~m:9. ~min_px:0.8 ~casing_zoom:13. ~min_zoom:11. ~colour:(hex 0xffffff)
+      ~casing:(hex 0xa8a8a8) ();
+    road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8
+      ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
+      ~casing:(hex 0xa5a5a5) ();
+    road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6
+      ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
+      ~casing:(hex 0xb5b5b5) ();
     line "footway"
-      (all [ is "highway" [ "footway"; "path"; "bridleway"; "corridor" ]; not_ in_tunnel ])
-      [ stroke ~min_zoom:14. ~z:50 (hex 0xfa8072) (metres 1.5 ~min_px:0.8 ~max_px:4.) ];
+      (all
+         [
+           is "highway" [ "footway"; "path"; "bridleway"; "corridor" ];
+           not_ in_tunnel;
+         ])
+      [
+        stroke ~min_zoom:14. ~z:50 (hex 0xfa8072)
+          (metres 1.5 ~min_px:0.8 ~max_px:4.);
+      ];
     line "cycleway"
       (all [ is "highway" [ "cycleway" ]; not_ in_tunnel ])
-      [ stroke ~min_zoom:13. ~z:51 (hex 0x3355ff) (metres 1.5 ~min_px:0.8 ~max_px:4.) ];
+      [
+        stroke ~min_zoom:13. ~z:51 (hex 0x3355ff)
+          (metres 1.5 ~min_px:0.8 ~max_px:4.);
+      ];
     line "track"
       (all [ is "highway" [ "track" ]; not_ in_tunnel ])
-      [ stroke ~min_zoom:13. ~z:52 (hex 0x996600) (metres 2.5 ~min_px:0.8 ~max_px:5.) ];
+      [
+        stroke ~min_zoom:13. ~z:52 (hex 0x996600)
+          (metres 2.5 ~min_px:0.8 ~max_px:5.);
+      ];
     line "steps"
       (all [ is "highway" [ "steps" ]; not_ in_tunnel ])
-      [ stroke ~min_zoom:15. ~z:53 (hex 0xe0604f) (metres 2. ~min_px:1.5 ~max_px:6.) ];
+      [
+        stroke ~min_zoom:15. ~z:53 (hex 0xe0604f)
+          (metres 2. ~min_px:1.5 ~max_px:6.);
+      ];
     line "rail"
       (all [ is "railway" rails; not_ in_tunnel ])
-      [ stroke ~min_zoom:8. ~z:80 (hex 0x707070) (metres 2.5 ~min_px:1.2 ~max_px:5.) ];
+      [
+        stroke ~min_zoom:8. ~z:80 (hex 0x707070)
+          (metres 2.5 ~min_px:1.2 ~max_px:5.);
+      ];
     line "river"
       (is "waterway" [ "river"; "canal" ])
       [ stroke ~z:24 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
     line "stream"
       (is "waterway" [ "stream"; "ditch"; "drain" ])
-      [ stroke ~min_zoom:12. ~z:25 (hex 0xaad3df) (metres 2. ~min_px:0.7 ~max_px:6.) ];
-    line "coastline" (is "natural" [ "coastline" ]) [ stroke ~z:95 (hex 0x4a7fae) (pixels 1.5) ];
+      [
+        stroke ~min_zoom:12. ~z:25 (hex 0xaad3df)
+          (metres 2. ~min_px:0.7 ~max_px:6.);
+      ];
+    line "coastline"
+      (is "natural" [ "coastline" ])
+      [ stroke ~z:95 (hex 0x4a7fae) (pixels 1.5) ];
     (* The sea pieces of geometry/sea (tagged natural=sea), under everything. *)
     area "sea" (is "natural" [ "sea" ]) [ fill ~z:5 (hex 0xaad3df) ];
   |]
@@ -243,14 +351,16 @@ let preds = Array.map fst class_defs
 let count = Array.length classes
 let name i = classes.(i).name
 
-let geometry_equal a b = match (a, b) with Area, Area | Line, Line -> true | _ -> false
+let geometry_equal a b =
+  match (a, b) with Area, Area | Line, Line -> true | _ -> false
 
 let classify geometry tags =
   let rec go i =
     if i = count then -1
     else
       let c = classes.(i) in
-      if geometry_equal c.geometry geometry && c.select tags then i else go (i + 1)
+      if geometry_equal c.geometry geometry && c.select tags then i
+      else go (i + 1)
   in
   go 0
 
@@ -304,7 +414,8 @@ module Int_tbl = Hashtbl.Make (Int)
 let collect_values geometry key =
   let seen = String_tbl.create 32 in
   let rec walk = function
-    | Is (k, vs) when String.equal k key -> List.iter (fun v -> String_tbl.replace seen v ()) vs
+    | Is (k, vs) when String.equal k key ->
+        List.iter (fun v -> String_tbl.replace seen v ()) vs
     | Any ps | All ps -> List.iter walk ps
     | Not p -> walk p
     | Is _ | Has _ | Int_tag _ -> ()
@@ -351,16 +462,18 @@ let build_line_classifier kc vc =
       else if k = k_tun then (if !v_tun < 0 then v_tun := C.code vc (v0 + j))
       else if k = k_rw then (if !v_rw < 0 then v_rw := C.code vc (v0 + j))
       else if k = k_ww then (if !v_ww < 0 then v_ww := C.code vc (v0 + j))
-      else if k = k_nat then (if !v_nat < 0 then v_nat := C.code vc (v0 + j))
+      else if k = k_nat then if !v_nat < 0 then v_nat := C.code vc (v0 + j)
     done;
     let tun = !v_tun >= 0 && (!v_tun = v_yes || !v_tun = v_culvert) in
     let r =
-      if !v_hw >= 0 then map_find (if tun then hw_tunnel else hw_normal) !v_hw else -1
+      if !v_hw >= 0 then map_find (if tun then hw_tunnel else hw_normal) !v_hw
+      else -1
     in
     if r >= 0 then r
     else
       let r =
-        if !v_rw >= 0 then map_find (if tun then rw_tunnel else rw_normal) !v_rw else -1
+        if !v_rw >= 0 then map_find (if tun then rw_tunnel else rw_normal) !v_rw
+        else -1
       in
       if r >= 0 then r
       else
@@ -373,7 +486,9 @@ let build_area_classifier kc vc =
   let v_no = C.find_code vc "no" in
   let k_building = C.find_code kc "building" in
   let v_admin = C.find_code vc "administrative" in
-  let key_info : (int ref * int Int_tbl.t) String_tbl.t = String_tbl.create 32 in
+  let key_info : (int ref * int Int_tbl.t) String_tbl.t =
+    String_tbl.create 32
+  in
   let get_key k =
     match String_tbl.find_opt key_info k with
     | Some e -> e
@@ -400,10 +515,16 @@ let build_area_classifier kc vc =
           vs
     | Any ps -> List.iter (register cls) ps
     | All [ p ] -> register cls p
-    | All [ Is ("boundary", [ "administrative" ]); Int_tag ("admin_level", low, high) ] ->
+    | All
+        [
+          Is ("boundary", [ "administrative" ]);
+          Int_tag ("admin_level", low, high);
+        ] ->
         admin_rules := (cls, low, high) :: !admin_rules;
         if cls < !cls_admin_min then cls_admin_min := cls
-    | _ -> invalid_arg "Style.build_area_classifier: unsupported area predicate shape"
+    | _ ->
+        invalid_arg
+          "Style.build_area_classifier: unsupported area predicate shape"
   in
   for i = 0 to count - 1 do
     if geometry_equal classes.(i).geometry Area then register i preds.(i)
@@ -424,7 +545,9 @@ let build_area_classifier kc vc =
           incr next_slot;
           key_pairs := (kcode, slot) :: !key_pairs;
           slots_has := !has_cls :: !slots_has;
-          let vpairs = Int_tbl.fold (fun vc_c cls acc -> (vc_c, cls) :: acc) vtbl [] in
+          let vpairs =
+            Int_tbl.fold (fun vc_c cls acc -> (vc_c, cls) :: acc) vtbl []
+          in
           slots_vmaps := make_int_map vpairs :: !slots_vmaps
         end)
     key_info;
@@ -456,7 +579,9 @@ let build_area_classifier kc vc =
   let slot_has_cls = Array.of_list (List.rev !slots_has) in
   let slot_val_maps = Array.of_list (List.rev !slots_vmaps) in
   let has_building_cls =
-    match String_tbl.find_opt key_info "building" with Some (r, _) -> !r | None -> max_int
+    match String_tbl.find_opt key_info "building" with
+    | Some (r, _) -> !r
+    | None -> max_int
   in
   fun kc vc k0 v0 len ->
     let best = ref max_int in
@@ -467,15 +592,15 @@ let build_area_classifier kc vc =
     while !j < len do
       let idx = !j in
       let k = C.code kc (k0 + idx) in
-      if k = k_building then begin
-        if !seen land 1 = 0 then begin
+      if k = k_building then
+        begin if !seen land 1 = 0 then begin
           seen := !seen lor 1;
           if C.code vc (v0 + idx) <> v_no then begin
             best := has_building_cls;
             if has_building_cls = 0 then j := len
           end
         end
-      end
+        end
       else begin
         let slot = map_find key_map k in
         if slot >= 0 then begin
@@ -498,14 +623,14 @@ let build_area_classifier kc vc =
       end;
       j := !j + 1
     done;
-    if !has_admin && !admin_lv_code >= 0 && !best > cls_admin_min then
-      (match int_of_string_opt (C.get_string vc !admin_lv_code) with
-      | Some n ->
-          for r = 0 to Array.length admin_rules - 1 do
-            let cls, low, high = Array.unsafe_get admin_rules r in
-            if cls < !best && low <= n && n <= high then best := cls
-          done
-      | None -> ());
+    (if !has_admin && !admin_lv_code >= 0 && !best > cls_admin_min then
+       match int_of_string_opt (C.get_string vc !admin_lv_code) with
+       | Some n ->
+           for r = 0 to Array.length admin_rules - 1 do
+             let cls, low, high = Array.unsafe_get admin_rules r in
+             if cls < !best && low <= n && n <= high then best := cls
+           done
+       | None -> ());
     if !best = max_int then -1 else !best
 
 type compiled_table = {
@@ -516,8 +641,11 @@ type compiled_table = {
   run : C.codes -> C.codes -> int -> int -> int -> int;
 }
 
-let area_cache : compiled_table option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
-let line_cache : compiled_table option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+let area_cache : compiled_table option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let line_cache : compiled_table option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
 
 let build_compiled geometry kc vc =
   let run =
@@ -525,15 +653,23 @@ let build_compiled geometry kc vc =
     | Line -> build_line_classifier kc vc
     | Area -> build_area_classifier kc vc
   in
-  { k_dict = C.dict_key kc; k_size = C.dict_size kc; v_dict = C.dict_key vc; v_size = C.dict_size vc; run }
+  {
+    k_dict = C.dict_key kc;
+    k_size = C.dict_size kc;
+    v_dict = C.dict_key vc;
+    v_size = C.dict_size vc;
+    run;
+  }
 
 let compile_classifier geometry ~keys:kc ~values:vc =
   let cache = match geometry with Area -> area_cache | Line -> line_cache in
   let tbl =
     match Domain.DLS.get cache with
     | Some t
-      when C.same_dict_key t.k_dict kc && t.k_size = C.dict_size kc
-           && C.same_dict_key t.v_dict vc && t.v_size = C.dict_size vc ->
+      when C.same_dict_key t.k_dict kc
+           && t.k_size = C.dict_size kc
+           && C.same_dict_key t.v_dict vc
+           && t.v_size = C.dict_size vc ->
         t
     | _ ->
         let t = build_compiled geometry kc vc in
@@ -546,6 +682,14 @@ let compile_classifier geometry ~keys:kc ~values:vc =
     let v0 = C.row_start vc row in
     run kc vc k0 v0 (k1 - k0)
 
-let has_fill i = List.exists (fun l -> match l.pass with Fill -> true | _ -> false) classes.(i).layers
-let has_stroke i = List.exists (fun l -> match l.pass with Fill -> false | _ -> true) classes.(i).layers
+let has_fill i =
+  List.exists
+    (fun l -> match l.pass with Fill -> true | _ -> false)
+    classes.(i).layers
+
+let has_stroke i =
+  List.exists
+    (fun l -> match l.pass with Fill -> false | _ -> true)
+    classes.(i).layers
+
 let background = hex 0xf2efe9

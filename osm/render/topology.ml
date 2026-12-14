@@ -8,13 +8,16 @@ let max (a : int) (b : int) = if a >= b then a else b
 
 let int_hash (x : int) =
   let h = x * 0x1e3779b97f4a7c15 in
-  (h lxor (h lsr 32)) land max_int
+  h lxor (h lsr 32) land max_int
 
 type ring = int array * int array
 
 (* ---- Validity ---- *)
 
-external rust_rings_meet : ring array -> (int[@untagged]) = "caml_osmg_rings_meet_byte" "caml_osmg_rings_meet" [@@noalloc]
+external rust_rings_meet : ring array -> (int[@untagged])
+  = "caml_osmg_rings_meet_byte" "caml_osmg_rings_meet"
+[@@noalloc]
+
 external rust_rings_meet_rel : ring array -> int = "caml_osmg_rings_meet_rel"
 
 (* Two different rings of a polygon meeting (touching or crossing), [None]: undecided
@@ -27,7 +30,9 @@ let rings_meet (rings : ring array) =
   for i = 0 to nr - 1 do
     total := !total + Array.length (fst (Array.unsafe_get rings i))
   done;
-  let r = if !total >= 512 then rust_rings_meet_rel rings else rust_rings_meet rings in
+  let r =
+    if !total >= 512 then rust_rings_meet_rel rings else rust_rings_meet rings
+  in
   match r with 0 -> Some false | 1 -> Some true | _ -> None
 
 (* Where a point is against a ring (vertices [idx.(0 .. m - 1)] of [xs], [ys]): 1 inside, 0
@@ -50,7 +55,13 @@ let locate xs ys idx m px py =
    that may hold a given y: those of its band. The height is such that there are at most
    4 n entries and 2 n + 1 bands. *)
 module Bands = struct
-  type t = { ylo : int; h : int; nb : int; start : int array; items : int array }
+  type t = {
+    ylo : int;
+    h : int;
+    nb : int;
+    start : int array;
+    items : int array;
+  }
 
   let build lo hi n =
     if n = 0 then { ylo = 0; h = 1; nb = 0; start = [| 0 |]; items = [||] }
@@ -93,7 +104,13 @@ module Bands = struct
 end
 
 (* {!locate} against one ring, for many points: its edges in bands. *)
-type locator = { lxs : int array; lys : int array; lidx : int array; lm : int; bands : Bands.t }
+type locator = {
+  lxs : int array;
+  lys : int array;
+  lidx : int array;
+  lm : int;
+  bands : Bands.t;
+}
 
 let locator xs ys idx m =
   let lo = Array.make m 0 and hi = Array.make m 0 in
@@ -110,7 +127,10 @@ let locate_in l px py =
   Bands.iter l.bands py (fun i ->
       if not !boundary then begin
         let a = l.lidx.(i) and b = l.lidx.(if i + 1 = l.lm then 0 else i + 1) in
-        let ax = l.lxs.(a) and ay = l.lys.(a) and bx = l.lxs.(b) and by = l.lys.(b) in
+        let ax = l.lxs.(a)
+        and ay = l.lys.(a)
+        and bx = l.lxs.(b)
+        and by = l.lys.(b) in
         if Pr.on_segment px py ax ay bx by then boundary := true
         else if not (Bool.equal (ay > py) (by > py)) then begin
           let o = Pr.orient ax ay bx by px py in
@@ -128,10 +148,16 @@ let locate_in l px py =
 let hole_places xs ys (idx : int array array) f =
   let nr = Array.length idx in
   if nr > 1 then begin
-    let x0 = Array.make nr 0 and x1 = Array.make nr 0 and y0 = Array.make nr 0 and y1 = Array.make nr 0 in
+    let x0 = Array.make nr 0
+    and x1 = Array.make nr 0
+    and y0 = Array.make nr 0
+    and y1 = Array.make nr 0 in
     Array.iteri
       (fun q k ->
-        let a = ref max_int and b = ref min_int and c = ref max_int and d = ref min_int in
+        let a = ref max_int
+        and b = ref min_int
+        and c = ref max_int
+        and d = ref min_int in
         Array.iter
           (fun v ->
             a := min !a xs.(v);
@@ -161,14 +187,22 @@ let hole_places xs ys (idx : int array array) f =
         locate_in l px py
     in
     (* The holes' boxes in bands, by their [y] range. *)
-    let holes = Bands.build (Array.sub y0 1 (nr - 1)) (Array.sub y1 1 (nr - 1)) (nr - 1) in
+    let holes =
+      Bands.build (Array.sub y0 1 (nr - 1)) (Array.sub y1 1 (nr - 1)) (nr - 1)
+    in
     for r = 1 to nr - 1 do
       let p = idx.(r).(0) in
       let px = xs.(p) and py = ys.(p) in
       f r 0 (where 0 px py);
       Bands.iter holes py (fun i ->
           let q = i + 1 in
-          if q <> r && x0.(q) <= px && px <= x1.(q) && y0.(q) <= py && py <= y1.(q) then f r q (where q px py))
+          if
+            q <> r
+            && x0.(q) <= px
+            && px <= x1.(q)
+            && y0.(q) <= py
+            && py <= y1.(q)
+          then f r q (where q px py))
     done
   end
 
@@ -194,21 +228,29 @@ let distinct ((xs : int array), (ys : int array)) =
     else begin
       let k = Array.make n 0 and m = ref 0 in
       for i = 0 to n - 1 do
-        if !m = 0 || Array.unsafe_get xs (Array.unsafe_get k (!m - 1)) <> Array.unsafe_get xs i
-           || Array.unsafe_get ys (Array.unsafe_get k (!m - 1)) <> Array.unsafe_get ys i
+        if
+          !m = 0
+          || Array.unsafe_get xs (Array.unsafe_get k (!m - 1))
+             <> Array.unsafe_get xs i
+          || Array.unsafe_get ys (Array.unsafe_get k (!m - 1))
+             <> Array.unsafe_get ys i
         then begin
           Array.unsafe_set k !m i;
           incr m
         end
       done;
       let m =
-        if !m > 1 && Array.unsafe_get xs (Array.unsafe_get k 0) = Array.unsafe_get xs (Array.unsafe_get k (!m - 1))
-           && Array.unsafe_get ys (Array.unsafe_get k 0) = Array.unsafe_get ys (Array.unsafe_get k (!m - 1))
+        if
+          !m > 1
+          && Array.unsafe_get xs (Array.unsafe_get k 0)
+             = Array.unsafe_get xs (Array.unsafe_get k (!m - 1))
+          && Array.unsafe_get ys (Array.unsafe_get k 0)
+             = Array.unsafe_get ys (Array.unsafe_get k (!m - 1))
         then !m - 1
         else !m
       in
-      (Array.init m (fun i -> Array.unsafe_get xs (Array.unsafe_get k i)),
-       Array.init m (fun i -> Array.unsafe_get ys (Array.unsafe_get k i)))
+      ( Array.init m (fun i -> Array.unsafe_get xs (Array.unsafe_get k i)),
+        Array.init m (fun i -> Array.unsafe_get ys (Array.unsafe_get k i)) )
     end
   end
 
@@ -228,7 +270,8 @@ let nesting_ok (rings : ring array) =
       rings
   in
   let ok = ref true in
-  hole_places xs ys idx (fun _ q w -> if (q = 0 && w <> 1) || (q > 0 && w <> -1) then ok := false);
+  hole_places xs ys idx (fun _ q w ->
+      if (q = 0 && w <> 1) || (q > 0 && w <> -1) then ok := false);
   !ok
 
 let valid (rings : ring array) =
@@ -237,15 +280,21 @@ let valid (rings : ring array) =
     let n = Array.length xs in
     n >= 3
     &&
-    match Pr.ring_self_intersects_arrays xs ys n with Some false -> true | _ -> false
+    match Pr.ring_self_intersects_arrays xs ys n with
+    | Some false -> true
+    | _ -> false
   else
     let rings = Array.map distinct rings in
     Array.for_all (fun (xs, _) -> Array.length xs >= 3) rings
     && Array.for_all
-         (fun (xs, ys) -> match Pr.ring_self_intersects_arrays xs ys (Array.length xs) with Some false -> true | _ -> false)
+         (fun (xs, ys) ->
+           match Pr.ring_self_intersects_arrays xs ys (Array.length xs) with
+           | Some false -> true
+           | _ -> false)
          rings
     && (Array.length rings < 2
-       || ((match rings_meet rings with Some false -> true | _ -> false) && nesting_ok rings))
+       || (match rings_meet rings with Some false -> true | _ -> false)
+          && nesting_ok rings)
 
 (* ---- Merging rings that share edges ---- *)
 
@@ -254,7 +303,6 @@ type merge = Unchanged | Merged of ring array | Refused
 (* A vertex as one int: the pair of coordinates, injective for 32-bit longitudes and
    31-bit latitudes (wrapping into the sign bit is fine: only equality is used). *)
 let key x y = ((x + 0x8000_0000) lsl 31) lor (y + 0x4000_0000)
-
 let cross ax ay bx by = Pr.det_sign ax by ay bx
 
 module Edge_tbl = Hashtbl.Make (struct
@@ -276,7 +324,9 @@ let merge_shared_edges (rings : ring array) =
   if nr < 2 then Unchanged
   else begin
     (* A vertex of two different rings, else nothing to merge. *)
-    let total = Array.fold_left (fun n (xs, _) -> n + Array.length xs) 0 rings in
+    let total =
+      Array.fold_left (fun n (xs, _) -> n + Array.length xs) 0 rings
+    in
     let keys = Array.make total 0 and owner = Array.make total 0 in
     let p = ref 0 in
     Array.iteri
@@ -292,7 +342,10 @@ let merge_shared_edges (rings : ring array) =
     Int_sort.sort_by_key order keys total;
     let shared = ref false in
     for i = 1 to total - 1 do
-      if keys.(order.(i)) = keys.(order.(i - 1)) && owner.(order.(i)) <> owner.(order.(i - 1)) then shared := true
+      if
+        keys.(order.(i)) = keys.(order.(i - 1))
+        && owner.(order.(i)) <> owner.(order.(i - 1))
+      then shared := true
     done;
     if not !shared then Unchanged
     else begin
@@ -308,16 +361,25 @@ let merge_shared_edges (rings : ring array) =
             if s = want || s = 0 then ring
             else
               let n = Array.length xs in
-              (Array.init n (fun i -> xs.(n - 1 - i)), Array.init n (fun i -> ys.(n - 1 - i))))
+              ( Array.init n (fun i -> xs.(n - 1 - i)),
+                Array.init n (fun i -> ys.(n - 1 - i)) ))
           rings
       in
-      if Array.exists (fun (xs, ys) -> Pr.ring_sign_arrays xs ys (Array.length xs) = 0) rings then Refused
+      if
+        Array.exists
+          (fun (xs, ys) -> Pr.ring_sign_arrays xs ys (Array.length xs) = 0)
+          rings
+      then Refused
       else begin
         (* Directed edges, numbered ring by ring. *)
         let first = Array.make (nr + 1) 0 in
-        Array.iteri (fun r (xs, _) -> first.(r + 1) <- first.(r) + Array.length xs) rings;
+        Array.iteri
+          (fun r (xs, _) -> first.(r + 1) <- first.(r) + Array.length xs)
+          rings;
         let m = first.(nr) in
-        let ering = Array.make m 0 and ex0 = Array.make m 0 and ey0 = Array.make m 0 in
+        let ering = Array.make m 0
+        and ex0 = Array.make m 0
+        and ey0 = Array.make m 0 in
         let ex1 = Array.make m 0 and ey1 = Array.make m 0 in
         Array.iteri
           (fun r (xs, ys) ->
@@ -366,7 +428,8 @@ let merge_shared_edges (rings : ring array) =
             (* The edges left, by start vertex. *)
             let out = Int_tbl.create 64 in
             for e = 0 to m - 1 do
-              if (not gone.(e)) && size.(comp.(ering.(e))) > 1 then Int_tbl.add out (k0 e) e
+              if (not gone.(e)) && size.(comp.(ering.(e))) > 1 then
+                Int_tbl.add out (k0 e) e
             done;
             (* The successor of each edge left: at its end vertex, the edge leaving it with
                the smallest counter-clockwise turn from the way back (the same direction
@@ -383,19 +446,29 @@ let merge_shared_edges (rings : ring array) =
                   let c = cross rx ry dx dy in
                   if c > 0 then 0
                   else if c < 0 then 1
-                  else if Pr.det_sign rx dx (-ry) dy < 0 then 1 (* rx dx + ry dy < 0: the way back's opposite *)
+                  else if Pr.det_sign rx dx (-ry) dy < 0 then 1
+                    (* rx dx + ry dy < 0: the way back's opposite *)
                   else 2
                 in
                 let before f g =
                   let hf = half f and hg = half g in
                   if hf <> hg then hf < hg
-                  else hf < 2 && cross (ex1.(f) - vx) (ey1.(f) - vy) (ex1.(g) - vx) (ey1.(g) - vy) > 0
+                  else
+                    hf < 2
+                    && cross
+                         (ex1.(f) - vx)
+                         (ey1.(f) - vy)
+                         (ex1.(g) - vx)
+                         (ey1.(g) - vy)
+                       > 0
                 in
                 let best =
                   List.fold_left
                     (fun b f -> if b < 0 || before f b then f else b)
                     (-1)
-                    (List.filter (fun f -> comp.(ering.(f)) = comp.(ering.(e))) (Int_tbl.find_all out (key vx vy)))
+                    (List.filter
+                       (fun f -> comp.(ering.(f)) = comp.(ering.(e)))
+                       (Int_tbl.find_all out (key vx vy)))
                 in
                 if best < 0 || taken.(best) then raise Refuse;
                 taken.(best) <- true;
@@ -406,7 +479,8 @@ let merge_shared_edges (rings : ring array) =
             let seen = Array.make m false in
             let cycles = Array.make nr [] in
             for e = 0 to m - 1 do
-              if (not gone.(e)) && size.(comp.(ering.(e))) > 1 && not seen.(e) then begin
+              if (not gone.(e)) && size.(comp.(ering.(e))) > 1 && not seen.(e)
+              then begin
                 let xs = ref [] and ys = ref [] and f = ref e in
                 while not seen.(!f) do
                   seen.(!f) <- true;
@@ -416,7 +490,9 @@ let merge_shared_edges (rings : ring array) =
                 done;
                 if !f <> e then raise Refuse;
                 let c = comp.(ering.(e)) in
-                cycles.(c) <- (Array.of_list (List.rev !xs), Array.of_list (List.rev !ys)) :: cycles.(c)
+                cycles.(c) <-
+                  (Array.of_list (List.rev !xs), Array.of_list (List.rev !ys))
+                  :: cycles.(c)
               end
             done;
             let sign (xs, ys) = Pr.ring_sign_arrays xs ys (Array.length xs) in
@@ -426,15 +502,20 @@ let merge_shared_edges (rings : ring array) =
             let outer = ref original.(0) and holes = ref [] in
             for r = 0 to nr - 1 do
               let c = comp.(r) in
-              if size.(c) = 1 then (if r > 0 then holes := original.(r) :: !holes)
+              if size.(c) = 1 then (
+                if r > 0 then holes := original.(r) :: !holes)
               else if c = r then begin
                 let cs = List.rev cycles.(c) in
-                let ccw = List.filter (fun x -> sign x > 0) cs and cw = List.filter (fun x -> sign x < 0) cs in
-                if List.length ccw + List.length cw <> List.length cs then raise Refuse;
-                if c = 0 then begin
-                  match ccw with [ o ] -> outer := o | _ -> raise Refuse
-                end
-                else (match ccw with [] -> () | _ -> raise Refuse);
+                let ccw = List.filter (fun x -> sign x > 0) cs
+                and cw = List.filter (fun x -> sign x < 0) cs in
+                if List.length ccw + List.length cw <> List.length cs then
+                  raise Refuse;
+                (if c = 0 then
+                   begin match ccw with
+                   | [ o ] -> outer := o
+                   | _ -> raise Refuse
+                   end
+                 else match ccw with [] -> () | _ -> raise Refuse);
                 holes := List.rev_append cw !holes
               end
             done;
@@ -451,7 +532,11 @@ let merge_shared_edges (rings : ring array) =
    meet are tested. *)
 let segment_pairs ox oy sa sb ns test =
   if ns > 0 then begin
-    let gx0 = ref max_int and gy0 = ref max_int and gx1 = ref min_int and gy1 = ref min_int and len = ref 0 in
+    let gx0 = ref max_int
+    and gy0 = ref max_int
+    and gx1 = ref min_int
+    and gy1 = ref min_int
+    and len = ref 0 in
     for s = 0 to ns - 1 do
       let a = sa.(s) and b = sb.(s) in
       gx0 := min !gx0 (min ox.(a) ox.(b));
@@ -491,8 +576,14 @@ let segment_pairs ox oy sa sb ns test =
     in
     for s = 0 to ns - 1 do
       let a = sa.(s) and b = sb.(s) in
-      let ax = ox.(a) - !gx0 and ay = oy.(a) - !gy0 and bx = ox.(b) - !gx0 and by = oy.(b) - !gy0 in
-      let xlo = min ax bx and xhi = max ax bx and ylo = min ay by and yhi = max ay by in
+      let ax = ox.(a) - !gx0
+      and ay = oy.(a) - !gy0
+      and bx = ox.(b) - !gx0
+      and by = oy.(b) - !gy0 in
+      let xlo = min ax bx
+      and xhi = max ax bx
+      and ylo = min ay by
+      and yhi = max ay by in
       let c0 = xlo / c and c1 = xhi / c in
       if c0 = c1 then
         for row = ylo / c to yhi / c do
@@ -608,7 +699,9 @@ let is_clean_ring (xs : int array) (ys : int array) =
   let n = Array.length xs in
   if n <= 1 then true
   else if n = 2 then
-    not (Array.unsafe_get xs 0 = Array.unsafe_get xs 1 && Array.unsafe_get ys 0 = Array.unsafe_get ys 1)
+    not
+      (Array.unsafe_get xs 0 = Array.unsafe_get xs 1
+      && Array.unsafe_get ys 0 = Array.unsafe_get ys 1)
   else begin
     let ok = ref true in
     let x_prev = ref (Array.unsafe_get xs (n - 1)) in
@@ -618,7 +711,8 @@ let is_clean_ring (xs : int array) (ys : int array) =
     let i = ref 0 in
     while !ok && !i < n do
       let x = Array.unsafe_get xs !i and y = Array.unsafe_get ys !i in
-      if (x = !x_prev && y = !y_prev) || (x = !x_prev2 && y = !y_prev2) then ok := false
+      if (x = !x_prev && y = !y_prev) || (x = !x_prev2 && y = !y_prev2) then
+        ok := false
       else begin
         x_prev2 := !x_prev;
         y_prev2 := !y_prev;
@@ -630,9 +724,12 @@ let is_clean_ring (xs : int array) (ys : int array) =
     !ok
   end
 
-let clean_ring_opt xs ys = if is_clean_ring xs ys then None else Some (clean xs ys)
+let clean_ring_opt xs ys =
+  if is_clean_ring xs ys then None else Some (clean xs ys)
 
-let clean_ring xs ys = if is_clean_ring xs ys then Array.init (Array.length xs) Fun.id else clean xs ys
+let clean_ring xs ys =
+  if is_clean_ring xs ys then Array.init (Array.length xs) Fun.id
+  else clean xs ys
 
 let clean_ring_into xs ys =
   let n = Array.length xs in
@@ -656,11 +753,18 @@ type grid_defect =
 
 (* Whether [p] lies on the closed segment [a, b], given [o = orient a b p]. *)
 let on_closed o ax ay bx by px py =
-  o = 0 && min ax bx <= px && px <= max ax bx && min ay by <= py && py <= max ay by
+  o = 0
+  && min ax bx <= px
+  && px <= max ax bx
+  && min ay by <= py
+  && py <= max ay by
 
 let grid_defects xs ys (rings : int array array) f =
   let nr = Array.length rings in
-  let ring_xy r = (Array.map (fun v -> xs.(v)) rings.(r), Array.map (fun v -> ys.(v)) rings.(r)) in
+  let ring_xy r =
+    ( Array.map (fun v -> xs.(v)) rings.(r),
+      Array.map (fun v -> ys.(v)) rings.(r) )
+  in
   let live =
     Array.init nr (fun r ->
         let m = Array.length rings.(r) in
@@ -705,8 +809,10 @@ let grid_defects xs ys (rings : int array array) f =
       let a = sa.(s) and b = sb.(s) and c = sa.(u) and d = sb.(u) in
       let ax = xs.(a) and ay = ys.(a) and bx = xs.(b) and by = ys.(b) in
       let cx = xs.(c) and cy = ys.(c) and dx = xs.(d) and dy = ys.(d) in
-      let o1 = Pr.orient ax ay bx by cx cy and o2 = Pr.orient ax ay bx by dx dy in
-      let o3 = Pr.orient cx cy dx dy ax ay and o4 = Pr.orient cx cy dx dy bx by in
+      let o1 = Pr.orient ax ay bx by cx cy
+      and o2 = Pr.orient ax ay bx by dx dy in
+      let o3 = Pr.orient cx cy dx dy ax ay
+      and o4 = Pr.orient cx cy dx dy bx by in
       let r1 = sr.(s) and j1 = sj.(s) and r2 = sr.(u) and j2 = sj.(u) in
       let once d =
         let k = (s * ns) + u in
@@ -727,18 +833,25 @@ let grid_defects xs ys (rings : int array array) f =
         (* Collinear: an overlap of positive length, or one point in common (an end of
            both, a shared vertex: a contact, checked at the vertex). *)
         let key x y = if ax <> bx then x else y in
-        let lo1 = min (key ax ay) (key bx by) and hi1 = max (key ax ay) (key bx by) in
-        let lo2 = min (key cx cy) (key dx dy) and hi2 = max (key cx cy) (key dx dy) in
+        let lo1 = min (key ax ay) (key bx by)
+        and hi1 = max (key ax ay) (key bx by) in
+        let lo2 = min (key cx cy) (key dx dy)
+        and hi2 = max (key cx cy) (key dx dy) in
         if max lo1 lo2 < min hi1 hi2 then once (Overlap (r1, j1, r2, j2))
       end
       else if (succ s = u || succ u = s) && sr.(s) = sr.(u) then ()
         (* Consecutive and not collinear: they share their common vertex only. *)
       else begin
-        let at_end (px : int) (py : int) (ux : int) (uy : int) (vx : int) (vy : int) =
+        let at_end (px : int) (py : int) (ux : int) (uy : int) (vx : int)
+            (vy : int) =
           (px = ux && py = uy) || (px = vx && py = vy)
         in
-        let t_at px py o ux uy vx vy = on_closed o ux uy vx vy px py && not (at_end px py ux uy vx vy) in
-        if t_at cx cy o1 ax ay bx by || t_at dx dy o2 ax ay bx by || t_at ax ay o3 cx cy dx dy || t_at bx by o4 cx cy dx dy
+        let t_at px py o ux uy vx vy =
+          on_closed o ux uy vx vy px py && not (at_end px py ux uy vx vy)
+        in
+        if
+          t_at cx cy o1 ax ay bx by || t_at dx dy o2 ax ay bx by
+          || t_at ax ay o3 cx cy dx dy || t_at bx by o4 cx cy dx dy
         then once (T_junction (r1, j1, r2, j2))
       end
     end
@@ -765,24 +878,36 @@ let grid_defects xs ys (rings : int array array) f =
       let half (ax, ay) (x, y) =
         let ux = ax - px and uy = ay - py and wx = x - px and wy = y - py in
         let c = Pr.det_sign ux wy uy wx in
-        if c > 0 then 0 else if c < 0 then 1 else if Pr.det_sign ux wx (-uy) wy > 0 then -1 else 1
+        if c > 0 then 0
+        else if c < 0 then 1
+        else if Pr.det_sign ux wx (-uy) wy > 0 then -1
+        else 1
       in
       let before a p q =
         let hp = half a p and hq = half a q in
-        hp < hq || (hp = hq && Pr.orient px py (fst p) (snd p) (fst q) (snd q) > 0)
+        hp < hq
+        || (hp = hq && Pr.orient px py (fst p) (snd p) (fst q) (snd q) > 0)
       in
       for p = !i to !j - 1 do
         for q = p + 1 to !j - 1 do
           let s = order.(p) and u = order.(q) in
           let pt v = (xs.(v), ys.(v)) in
-          let a = pt sa.(prev s) and b = pt sb.(s) and c = pt sa.(prev u) and d = pt sb.(u) in
+          let a = pt sa.(prev s)
+          and b = pt sb.(s)
+          and c = pt sa.(prev u)
+          and d = pt sb.(u) in
           let ha = half a b and hc = half a c and hd = half a d in
           let r1 = sr.(s) and j1 = sj.(s) and r2 = sr.(u) and j2 = sj.(u) in
           (* A direction shared with [a] or [b] is an overlap, found above. *)
-          let same x y = half a x = half a y && Pr.orient px py (fst x) (snd x) (fst y) (snd y) = 0 in
-          if ha >= 0 && hc >= 0 && hd >= 0 && not (same b c || same b d) then begin
-            if not (Bool.equal (before a c b) (before a d b)) then report (Interleave (r1, j1, r2, j2)) else report (Contact (r1, j1, r2, j2))
-          end
+          let same x y =
+            half a x = half a y
+            && Pr.orient px py (fst x) (snd x) (fst y) (snd y) = 0
+          in
+          if ha >= 0 && hc >= 0 && hd >= 0 && not (same b c || same b d) then
+            begin if not (Bool.equal (before a c b) (before a d b)) then
+              report (Interleave (r1, j1, r2, j2))
+            else report (Contact (r1, j1, r2, j2))
+            end
           else report (Contact (r1, j1, r2, j2))
         done
       done
@@ -793,10 +918,14 @@ let grid_defects xs ys (rings : int array array) f =
      other ring, as no edge crosses, overlaps or ends on another) strictly inside the outer
      ring and outside the other holes. Doubled coordinates, the midpoint first. *)
   if (not !found) && nr > 1 && live.(0) then begin
-    let lv = List.filter (fun r -> live.(r)) (List.init nr Fun.id) |> Array.of_list in
+    let lv =
+      List.filter (fun r -> live.(r)) (List.init nr Fun.id) |> Array.of_list
+    in
     let nl = Array.length lv in
     if nl > 1 then begin
-      let total = Array.fold_left (fun n r -> n + Array.length rings.(r) + 1) 0 lv in
+      let total =
+        Array.fold_left (fun n r -> n + Array.length rings.(r) + 1) 0 lv
+      in
       let x2 = Array.make total 0 and y2 = Array.make total 0 and o = ref 0 in
       let idx =
         Array.map
@@ -817,7 +946,8 @@ let grid_defects xs ys (rings : int array array) f =
       in
       hole_places x2 y2 idx (fun h q w ->
           if (q = 0 && w <> 1) || (q > 0 && w <> -1) then
-            report (Nesting (lv.(h), lv.(q), x2.(idx.(h).(0)), y2.(idx.(h).(0)))))
+            report
+              (Nesting (lv.(h), lv.(q), x2.(idx.(h).(0)), y2.(idx.(h).(0)))))
     end
   end
 
@@ -843,28 +973,46 @@ let valid_on_grid (rings : ring array) =
   if Array.length rings = 1 then begin
     let rx, ry = Array.unsafe_get rings 0 in
     let n = Array.length rx in
-    if is_clean_ring rx ry then begin
-      if n >= 3 && (match Pr.ring_self_intersects_arrays rx ry n with Some false -> true | _ -> false) then
-        true
+    if is_clean_ring rx ry then
+      begin if
+        n >= 3
+        &&
+        match Pr.ring_self_intersects_arrays rx ry n with
+        | Some false -> true
+        | _ -> false
+      then true
       else
         let exception Invalid in
         let idx = [| Array.init n Fun.id |] in
         try
-          grid_defects rx ry idx (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
+          grid_defects rx ry idx (function
+            | Contact _ | Degenerate _ -> ()
+            | _ -> raise Invalid);
           true
         with Invalid -> false
-    end
+      end
     else begin
       let kept = clean rx ry in
       let m = Array.length kept in
-      let kx = Array.init m (fun i -> Array.unsafe_get rx (Array.unsafe_get kept i)) in
-      let ky = Array.init m (fun i -> Array.unsafe_get ry (Array.unsafe_get kept i)) in
-      if m >= 3 && (match Pr.ring_self_intersects_arrays kx ky m with Some false -> true | _ -> false) then
-        true
+      let kx =
+        Array.init m (fun i -> Array.unsafe_get rx (Array.unsafe_get kept i))
+      in
+      let ky =
+        Array.init m (fun i -> Array.unsafe_get ry (Array.unsafe_get kept i))
+      in
+      if
+        m >= 3
+        &&
+        match Pr.ring_self_intersects_arrays kx ky m with
+        | Some false -> true
+        | _ -> false
+      then true
       else
         let exception Invalid in
         try
-          grid_defects rx ry [| kept |] (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
+          grid_defects rx ry [| kept |] (function
+            | Contact _ | Degenerate _ -> ()
+            | _ -> raise Invalid);
           true
         with Invalid -> false
     end
@@ -873,17 +1021,29 @@ let valid_on_grid (rings : ring array) =
     let xs, ys, idx = cleaned rings in
     let exception Invalid in
     (* Valid in the strict sense (the sweeps of {!valid}) implies valid on the grid. *)
-    valid (Array.map (fun k -> (Array.map (fun v -> xs.(v)) k, Array.map (fun v -> ys.(v)) k)) idx)
+    valid
+      (Array.map
+         (fun k ->
+           (Array.map (fun v -> xs.(v)) k, Array.map (fun v -> ys.(v)) k))
+         idx)
     ||
-    try
-      grid_defects xs ys idx (function Contact _ | Degenerate _ -> () | _ -> raise Invalid);
-      true
-    with Invalid -> false
+      try
+        grid_defects xs ys idx (function
+          | Contact _ | Degenerate _ -> ()
+          | _ -> raise Invalid);
+        true
+      with Invalid -> false
   end
 
 (* ---- Repairing a simplified polygon ---- *)
 
-type polygon = { rings : int array; px : int array; py : int array; ox : int array; oy : int array }
+type polygon = {
+  rings : int array;
+  px : int array;
+  py : int array;
+  ox : int array;
+  oy : int array;
+}
 
 (* Squared distance from vertex [p] to the segment [a, b] in the simplification's
    coordinates ([px], [py]), as the Douglas–Peucker kernel computes it. *)
@@ -973,7 +1133,8 @@ let conflicts t ringix keep =
       sr.(s) = sr.(u)
       &&
       let m = sn.(s) in
-      sj.(u) = (if sj.(s) + 1 = m then 0 else sj.(s) + 1) || sj.(s) = if sj.(u) + 1 = m then 0 else sj.(u) + 1
+      (sj.(u) = if sj.(s) + 1 = m then 0 else sj.(s) + 1)
+      || sj.(s) = if sj.(u) + 1 = m then 0 else sj.(u) + 1
     in
     let test s u =
       if s <> u && not (bad.(sa.(s)) && bad.(sa.(u))) then begin
@@ -983,8 +1144,15 @@ let conflicts t ringix keep =
             (* Folding back at the shared vertex. *)
             let p, v, q = if b = c then (a, b, d) else (c, a, b) in
             Pr.orient ox.(p) oy.(p) ox.(v) oy.(v) ox.(q) oy.(q) = 0
-            && Pr.det_sign (ox.(v) - ox.(p)) (ox.(q) - ox.(v)) (-(oy.(v) - oy.(p))) (oy.(q) - oy.(v)) < 0
-          else Pr.segments_intersect ox.(a) oy.(a) ox.(b) oy.(b) ox.(c) oy.(c) ox.(d) oy.(d)
+            && Pr.det_sign
+                 (ox.(v) - ox.(p))
+                 (ox.(q) - ox.(v))
+                 (-(oy.(v) - oy.(p)))
+                 (oy.(q) - oy.(v))
+               < 0
+          else
+            Pr.segments_intersect ox.(a) oy.(a) ox.(b) oy.(b) ox.(c) oy.(c)
+              ox.(d) oy.(d)
         in
         if hit then begin
           mark a;
@@ -1004,7 +1172,10 @@ let conflicts t ringix keep =
         | None ->
             let k = ks.(q) in
             let m = Array.length k in
-            let bx0 = Array.make m 0 and bx1 = Array.make m 0 and by0 = Array.make m 0 and by1 = Array.make m 0 in
+            let bx0 = Array.make m 0
+            and bx1 = Array.make m 0
+            and by0 = Array.make m 0
+            and by1 = Array.make m 0 in
             let has = Array.make m false in
             Array.iteri
               (fun j v ->
@@ -1013,8 +1184,10 @@ let conflicts t ringix keep =
                 by1.(j) <- oy.(v);
                 if next t ringix v <> w then begin
                   has.(j) <- true;
-                  let x0 = ref (min ox.(v) ox.(w)) and x1 = ref (max ox.(v) ox.(w)) in
-                  let y0 = ref (min oy.(v) oy.(w)) and y1 = ref (max oy.(v) oy.(w)) in
+                  let x0 = ref (min ox.(v) ox.(w))
+                  and x1 = ref (max ox.(v) ox.(w)) in
+                  let y0 = ref (min oy.(v) oy.(w))
+                  and y1 = ref (max oy.(v) oy.(w)) in
                   let u = ref (next t ringix v) in
                   while !u <> w do
                     x0 := min !x0 ox.(!u);
@@ -1038,7 +1211,13 @@ let conflicts t ringix keep =
         let bands, bx0, bx1, by0, by1, has = stretch_boxes q in
         let found = ref false in
         Bands.iter bands py (fun j ->
-            if has.(j) && bx0.(j) <= px && px <= bx1.(j) && by0.(j) <= py && py <= by1.(j) then begin
+            if
+              has.(j)
+              && bx0.(j) <= px
+              && px <= bx1.(j)
+              && by0.(j) <= py
+              && py <= by1.(j)
+            then begin
               mark ks.(q).(j);
               found := true
             end);
@@ -1060,7 +1239,9 @@ let dp_stretch t ringix keep ~tol2 a b =
   let rec go = function
     | [] -> ()
     | (u, w) :: rest ->
-        let best = ref (-1) and best_d = ref (-1.) and v = ref (next t ringix u) in
+        let best = ref (-1)
+        and best_d = ref (-1.)
+        and v = ref (next t ringix u) in
         while !v <> w do
           let d = dist2 t !v u w in
           if d >. tol2 && d >. !best_d then begin
@@ -1110,7 +1291,14 @@ let refine t ringix keep ~tol2 a =
 let conflicts_grid t ringix keep =
   let ks = kept_rings t keep in
   let ox = t.ox and oy = t.oy in
-  let cl = Array.map (fun k -> clean_ring (Array.map (fun v -> ox.(v)) k) (Array.map (fun v -> oy.(v)) k)) ks in
+  let cl =
+    Array.map
+      (fun k ->
+        clean_ring
+          (Array.map (fun v -> ox.(v)) k)
+          (Array.map (fun v -> oy.(v)) k))
+      ks
+  in
   let rings = Array.mapi (fun r c -> Array.map (fun p -> ks.(r).(p)) c) cl in
   let bad = Array.make (Array.length t.px) false and any = ref false in
   let mark v =
@@ -1150,7 +1338,10 @@ let conflicts_grid t ringix keep =
     | None ->
         let k = ks.(q) in
         let m = Array.length k in
-        let bx0 = Array.make m 0 and bx1 = Array.make m 0 and by0 = Array.make m 0 and by1 = Array.make m 0 in
+        let bx0 = Array.make m 0
+        and bx1 = Array.make m 0
+        and by0 = Array.make m 0
+        and by1 = Array.make m 0 in
         let has = Array.make m false in
         Array.iteri
           (fun j v ->
@@ -1159,8 +1350,10 @@ let conflicts_grid t ringix keep =
             by1.(j) <- 2 * oy.(v);
             if next t ringix v <> w then begin
               has.(j) <- true;
-              let x0 = ref (min ox.(v) ox.(w)) and x1 = ref (max ox.(v) ox.(w)) in
-              let y0 = ref (min oy.(v) oy.(w)) and y1 = ref (max oy.(v) oy.(w)) in
+              let x0 = ref (min ox.(v) ox.(w))
+              and x1 = ref (max ox.(v) ox.(w)) in
+              let y0 = ref (min oy.(v) oy.(w))
+              and y1 = ref (max oy.(v) oy.(w)) in
               let u = ref (next t ringix v) in
               while !u <> w do
                 x0 := min !x0 ox.(!u);
@@ -1184,7 +1377,13 @@ let conflicts_grid t ringix keep =
       let bands, bx0, bx1, by0, by1, has = stretch_boxes q in
       let found = ref false in
       Bands.iter bands y2 (fun j ->
-          if has.(j) && bx0.(j) <= x2 && x2 <= bx1.(j) && by0.(j) <= y2 && y2 <= by1.(j) then begin
+          if
+            has.(j)
+            && bx0.(j) <= x2
+            && x2 <= bx1.(j)
+            && by0.(j) <= y2
+            && y2 <= by1.(j)
+          then begin
             mark ks.(q).(j);
             found := true
           end);
@@ -1210,7 +1409,8 @@ let prev_kept t ringix keep v =
   done;
   !w
 
-let repair ?(on_grid = false) ?(check_source = true) ?max_rounds t ~tolerance keep =
+let repair ?(on_grid = false) ?(check_source = true) ?max_rounds t ~tolerance
+    keep =
   let tol2 = tolerance *. tolerance in
   let ringix = ring_of t in
   let all = Array.make (Array.length t.px) true in
@@ -1234,7 +1434,10 @@ let repair ?(on_grid = false) ?(check_source = true) ?max_rounds t ~tolerance ke
     let before = Array.fold_left (fun n k -> if k then n + 1 else n) 0 keep in
     let refine_all bad =
       let progress = ref false in
-      Array.iteri (fun v b -> if b && keep.(v) && refine t ringix keep ~tol2 v then progress := true) bad;
+      Array.iteri
+        (fun v b ->
+          if b && keep.(v) && refine t ringix keep ~tol2 v then progress := true)
+        bad;
       !progress
     in
     (* On the grid, the cleanup can remove a stretch whose segments are all edges of the
@@ -1259,10 +1462,18 @@ let repair ?(on_grid = false) ?(check_source = true) ?max_rounds t ~tolerance ke
     let rec loop first rounds =
       match conflicts t ringix keep with
       | None ->
-          if first then Valid else Repaired (Array.fold_left (fun n k -> if k then n + 1 else n) 0 keep - before)
-      | Some _ when (match max_rounds with Some m -> rounds >= m | None -> false) -> Stuck
+          if first then Valid
+          else
+            Repaired
+              (Array.fold_left (fun n k -> if k then n + 1 else n) 0 keep
+              - before)
+      | Some _
+        when match max_rounds with Some m -> rounds >= m | None -> false ->
+          Stuck
       | Some bad ->
-          if refine_all bad || (on_grid && widen bad) then loop false (rounds + 1) else Stuck
+          if refine_all bad || (on_grid && widen bad) then
+            loop false (rounds + 1)
+          else Stuck
     in
     loop true 0
   end

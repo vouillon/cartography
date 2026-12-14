@@ -16,13 +16,34 @@ let maxspeed () =
     (fun (s, expected) ->
       check (Printf.sprintf "maxspeed %S" s) (parse_maxspeed s = expected))
     [
-      ("50", Some 50); ("050", Some 50); ("300", Some 300); ("301", None); ("0", None);
-      ("30 mph", Some 48); ("30mph", Some 48); ("186 mph", Some 299); ("187 mph", None);
-      ("50 km/h", Some 50); ("50km/h", Some 50); ("50 kmh", Some 50); ("50kph", Some 50);
-      ("50  km/h", None); ("50 ", None); (" 50", None); ("+50", None); ("50.5", None);
-      ("none", None); ("walk", Some 5); ("", None); ("mph", None); ("RU:urban", None);
-      ("99999999999999999999999999", None); ("99999999999999999999999999 mph", None);
-      ("50 MPH", None); ("0x10", None); ("1_0", None);
+      ("50", Some 50);
+      ("050", Some 50);
+      ("300", Some 300);
+      ("301", None);
+      ("0", None);
+      ("30 mph", Some 48);
+      ("30mph", Some 48);
+      ("186 mph", Some 299);
+      ("187 mph", None);
+      ("50 km/h", Some 50);
+      ("50km/h", Some 50);
+      ("50 kmh", Some 50);
+      ("50kph", Some 50);
+      ("50  km/h", None);
+      ("50 ", None);
+      (" 50", None);
+      ("+50", None);
+      ("50.5", None);
+      ("none", None);
+      ("walk", Some 5);
+      ("", None);
+      ("mph", None);
+      ("RU:urban", None);
+      ("99999999999999999999999999", None);
+      ("99999999999999999999999999 mph", None);
+      ("50 MPH", None);
+      ("0x10", None);
+      ("1_0", None);
     ]
 
 let speeds () =
@@ -31,7 +52,8 @@ let speeds () =
     (s [ ("highway", "residential"); ("oneway", "-1") ]
     = [| (None, Some 30); (None, Some 18); (Some 5, Some 5) |]);
   check "motorway"
-    (s [ ("highway", "motorway") ] = [| (Some 110, None); (None, None); (None, None) |]);
+    (s [ ("highway", "motorway") ]
+    = [| (Some 110, None); (None, None); (None, None) |]);
   check "primary maxspeed"
     (s [ ("highway", "primary"); ("maxspeed", "120") ]
     = [| (Some 120, Some 120); (Some 18, Some 18); (Some 5, Some 5) |]);
@@ -39,10 +61,16 @@ let speeds () =
     (s [ ("highway", "primary"); ("maxspeed", "10") ]
     = [| (Some 10, Some 10); (Some 10, Some 10); (Some 5, Some 5) |]);
   check "cycleway opposite"
-    (s [ ("highway", "residential"); ("oneway", "yes"); ("cycleway", "opposite") ]
+    (s
+       [
+         ("highway", "residential"); ("oneway", "yes"); ("cycleway", "opposite");
+       ]
     = [| (Some 30, None); (Some 18, Some 18); (Some 5, Some 5) |]);
   check "oneway:bicycle=no wins"
-    (s [ ("highway", "residential"); ("oneway", "yes"); ("oneway:bicycle", "no") ]
+    (s
+       [
+         ("highway", "residential"); ("oneway", "yes"); ("oneway:bicycle", "no");
+       ]
     = [| (Some 30, None); (Some 18, Some 18); (Some 5, Some 5) |]);
   check "footway access=no foot=yes"
     (s [ ("highway", "footway"); ("access", "no"); ("foot", "yes") ]
@@ -67,20 +95,34 @@ let speeds () =
     = [| (None, None); (Some 12, Some 12); (None, None) |])
 
 let barriers () =
-  check "bollard" (node_blocks [ ("barrier", "bollard") ] = [| true; false; false |]);
+  check "bollard"
+    (node_blocks [ ("barrier", "bollard") ] = [| true; false; false |]);
   check "gate" (node_blocks [ ("barrier", "gate") ] = [| false; false; false |]);
   check "bollard motorcar=yes"
-    (node_blocks [ ("barrier", "bollard"); ("motorcar", "yes") ] = [| false; false; false |]);
-  check "gate access=no" (node_blocks [ ("barrier", "gate"); ("access", "no") ] = [| true; true; true |]);
+    (node_blocks [ ("barrier", "bollard"); ("motorcar", "yes") ]
+    = [| false; false; false |]);
+  check "gate access=no"
+    (node_blocks [ ("barrier", "gate"); ("access", "no") ]
+    = [| true; true; true |]);
   check "fence foot=yes"
-    (node_blocks [ ("barrier", "fence"); ("foot", "yes") ] = [| true; true; false |]);
-  check "no barrier, access=no" (node_blocks [ ("access", "no") ] = [| false; false; false |])
+    (node_blocks [ ("barrier", "fence"); ("foot", "yes") ]
+    = [| true; true; false |]);
+  check "no barrier, access=no"
+    (node_blocks [ ("access", "no") ] = [| false; false; false |])
 
 let node ?(tags = []) id = { id; lon = id * 10000; lat = id * 3000; tags }
-let ways_of l = List.mapi (fun i (refs, wtags) -> { wid = 100 + i; refs; wtags }) l
+
+let ways_of l =
+  List.mapi (fun i (refs, wtags) -> { wid = 100 + i; refs; wtags }) l
+
 let res = [ ("highway", "residential") ]
 
-let ends g = List.sort compare (List.map (fun e -> (e.way, e.source, e.target, List.length e.shape)) g.edges)
+let ends g =
+  List.sort compare
+    (List.map
+       (fun e -> (e.way, e.source, e.target, List.length e.shape))
+       g.edges)
+
 let vids g = List.sort compare (List.map (fun (id, _, _) -> id) g.vertices)
 
 let graphs () =
@@ -91,7 +133,8 @@ let graphs () =
   check "loop vertices" (vids g = [ 1 ]);
   (* revisiting a node *)
   let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3; 2; 4 ], res) ]) in
-  check "revisit edges" (ends g = [ (100, 1, 2, 2); (100, 2, 2, 3); (100, 2, 4, 2) ]);
+  check "revisit edges"
+    (ends g = [ (100, 1, 2, 2); (100, 2, 2, 3); (100, 2, 4, 2) ]);
   (* dangling ref *)
   let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 99; 3; 4 ], res) ]) in
   check "dangling edges" (ends g = [ (100, 1, 2, 2); (100, 3, 4, 2) ]);
@@ -102,14 +145,29 @@ let graphs () =
   (* intersection of two ways, non-routable way ignored *)
   let g =
     of_elements ~nodes
-      ~ways:(ways_of [ ([ 1; 2; 3 ], res); ([ 4; 2; 5 ], res); ([ 1; 3 ], [ ("building", "yes") ]) ])
+      ~ways:
+        (ways_of
+           [
+             ([ 1; 2; 3 ], res);
+             ([ 4; 2; 5 ], res);
+             ([ 1; 3 ], [ ("building", "yes") ]);
+           ])
   in
   check "crossing edges"
     (ends g = [ (100, 1, 2, 2); (100, 2, 3, 2); (101, 2, 5, 2); (101, 4, 2, 2) ]);
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3 ], res); ([ 1; 3 ], [ ("building", "yes") ]) ]) in
+  let g =
+    of_elements ~nodes
+      ~ways:
+        (ways_of [ ([ 1; 2; 3 ], res); ([ 1; 3 ], [ ("building", "yes") ]) ])
+  in
   check "non-routable ignored" (ends g = [ (100, 1, 3, 3) ]);
   (* barrier node *)
-  let nodes_b = List.map (fun id -> if id = 2 then node ~tags:[ ("barrier", "bollard") ] id else node id) [ 1; 2; 3 ] in
+  let nodes_b =
+    List.map
+      (fun id ->
+        if id = 2 then node ~tags:[ ("barrier", "bollard") ] id else node id)
+      [ 1; 2; 3 ]
+  in
   let g = of_elements ~nodes:nodes_b ~ways:(ways_of [ ([ 1; 2; 3 ], res) ]) in
   check "barrier edges" (ends g = [ (100, 1, 2, 2); (100, 2, 3, 2) ]);
   List.iter
@@ -119,11 +177,17 @@ let graphs () =
         (e.times = [| (None, None); (t 18, t 18); (t 5, t 5) |]))
     g.edges;
   (* oneway=-1, lengths, shape *)
-  let g = of_elements ~nodes ~ways:(ways_of [ ([ 1; 2; 3 ], [ ("highway", "residential"); ("oneway", "-1") ]) ]) in
+  let g =
+    of_elements ~nodes
+      ~ways:
+        (ways_of
+           [ ([ 1; 2; 3 ], [ ("highway", "residential"); ("oneway", "-1") ]) ])
+  in
   (match g.edges with
   | [ e ] ->
       let t s = Some (((e.length_dm * 36) + (5 * s)) / (10 * s)) in
-      check "oneway=-1 times" (e.times = [| (None, t 30); (None, t 18); (t 5, t 5) |]);
+      check "oneway=-1 times"
+        (e.times = [| (None, t 30); (None, t 18); (t 5, t 5) |]);
       check "shape" (e.shape = [ (10000, 3000); (20000, 6000); (30000, 9000) ]);
       (* two equal hops of about 116 m each *)
       check "length" (e.length_dm > 2300 && e.length_dm < 2340)

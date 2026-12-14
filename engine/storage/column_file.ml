@@ -5,7 +5,10 @@ let fail = Storage_error.fail
 let version_v1 = 1
 let version = 2
 let magic = Int64.of_string "0x4c4f43474e4d534f" (* "OSMNGCOL" little-endian *)
-let magic_end = Int64.of_string "0x2e534e4d554c4f43" (* "COLUMNS." little-endian *)
+
+let magic_end =
+  Int64.of_string "0x2e534e4d554c4f43" (* "COLUMNS." little-endian *)
+
 let header_words = 2
 let entry_words = 8
 let trailer_words = 3
@@ -31,7 +34,9 @@ type writer = {
 
 let create ?(scratch = false) path =
   let oc = Out_channel.open_bin path in
-  let w = { oc; scratch = Words.create (); fast = scratch; written = 0; entries = [] } in
+  let w =
+    { oc; scratch = Words.create (); fast = scratch; written = 0; entries = [] }
+  in
   Words.push w.scratch magic;
   Words.push w.scratch (Int64.of_int version);
   Words.output oc w.scratch;
@@ -66,7 +71,9 @@ let encode_page ?(scratch = false) ?buf c =
     rows = Column.length c;
     nulls;
     zone = (if scratch then fast_zone c else zone);
-    checksum = (if scratch then 0 else Codec.checksum_v2 (Words.buffer words) ~pos:0 ~len:n);
+    checksum =
+      (if scratch then 0
+       else Codec.checksum_v2 (Words.buffer words) ~pos:0 ~len:n);
   }
 
 let write_encoded w p =
@@ -96,7 +103,9 @@ let add w c =
       rows = Column.length c;
       nulls;
       zone = (if w.fast then fast_zone c else zone);
-      checksum = (if w.fast then 0 else Codec.checksum_v2 (Words.buffer w.scratch) ~pos:0 ~len:n);
+      checksum =
+        (if w.fast then 0
+         else Codec.checksum_v2 (Words.buffer w.scratch) ~pos:0 ~len:n);
     }
   in
   Words.output w.oc w.scratch;
@@ -131,19 +140,27 @@ let abort w = Out_channel.close_noerr w.oc
 
 (* ---- Reading ---- *)
 
-type t = { path : string; words : B.int64s; entries : entry array; verify : bool; checksum_v2 : bool }
+type t = {
+  path : string;
+  words : B.int64s;
+  entries : entry array;
+  verify : bool;
+  checksum_v2 : bool;
+}
 
 let map path =
   if Sys.big_endian then fail "%s: column files are little-endian" path;
   let fd =
     try Unix.openfile path [ Unix.O_RDONLY ] 0
-    with Unix.Unix_error (e, _, _) -> fail "%s: %s" path (Unix.error_message e)
+    with Unix.Unix_error (e, _, _) ->
+      fail "%s: %s" path (Unix.error_message e)
   in
   Fun.protect
     ~finally:(fun () -> Unix.close fd)
     (fun () ->
       let size = (Unix.fstat fd).st_size in
-      if size mod 8 <> 0 then fail "%s: size %d is not a whole number of words" path size;
+      if size mod 8 <> 0 then
+        fail "%s: size %d is not a whole number of words" path size;
       if size < 8 * (header_words + trailer_words) then
         fail "%s: truncated (%d bytes)" path size;
       Bigarray.array1_of_genarray
@@ -160,14 +177,20 @@ let open_ ?(scratch = false) path =
     else if Int64.equal file_ver (Int64.of_int version_v1) then false
     else fail "%s: format version %Ld, expected %d" path file_ver version
   in
-  if not (Int64.equal (get (n - 1)) magic_end) then fail "%s: truncated (no trailer)" path;
+  if not (Int64.equal (get (n - 1)) magic_end) then
+    fail "%s: truncated (no trailer)" path;
   let count = get (n - 3) and dir = get (n - 2) in
   let max_count = (n - header_words - trailer_words) / entry_words in
-  if Int64.compare count 0L < 0 || Int64.compare count (Int64.of_int max_count) > 0 then
-    fail "%s: invalid row group count %Ld" path count;
+  if
+    Int64.compare count 0L < 0
+    || Int64.compare count (Int64.of_int max_count) > 0
+  then fail "%s: invalid row group count %Ld" path count;
   let count = Int64.to_int count in
-  if not (Int64.equal dir (Int64.of_int (n - trailer_words - (count * entry_words)))) then
-    fail "%s: directory offset %Ld does not match the file size" path dir;
+  if
+    not
+      (Int64.equal dir
+         (Int64.of_int (n - trailer_words - (count * entry_words))))
+  then fail "%s: directory offset %Ld does not match the file size" path dir;
   let dir = Int64.to_int dir in
   let entries =
     Array.init count (fun i ->
@@ -182,7 +205,8 @@ let open_ ?(scratch = false) path =
         if offset < header_words || offset + words > dir then
           fail "%s: row group %d: page out of the data section" path i;
         let rows = Int64.to_int (e 2) in
-        if Int64.compare (e 2) 0L < 0 then fail "%s: row group %d: invalid row count" path i;
+        if Int64.compare (e 2) 0L < 0 then
+          fail "%s: row group %d: invalid row count" path i;
         let nulls = Int64.to_int (e 3) in
         if Int64.compare (e 3) 0L < 0 || nulls > rows then
           fail "%s: row group %d: invalid null count" path i;
@@ -196,7 +220,8 @@ let row_groups t = Array.length t.entries
 let entry t i =
   if i < 0 || i >= Array.length t.entries then
     invalid_arg
-      (Printf.sprintf "Column_file: row group %d of %d" i (Array.length t.entries));
+      (Printf.sprintf "Column_file: row group %d of %d" i
+         (Array.length t.entries));
   t.entries.(i)
 
 let rows t i = (entry t i).rows
@@ -210,7 +235,10 @@ let read t ty ~dict i =
       if t.checksum_v2 then Codec.checksum_v2 t.words ~pos:e.offset ~len:e.words
       else Codec.checksum t.words ~pos:e.offset ~len:e.words
     in
-    if got <> e.checksum then fail "%s: row group %d: checksum mismatch (corrupted data)" t.path i
+    if got <> e.checksum then
+      fail "%s: row group %d: checksum mismatch (corrupted data)" t.path i
   end;
-  try Page.decode ?zone:e.zone ty ~dict t.words ~pos:e.offset ~len:e.words ~rows:e.rows
+  try
+    Page.decode ?zone:e.zone ty ~dict t.words ~pos:e.offset ~len:e.words
+      ~rows:e.rows
   with Storage_error.Error msg -> fail "%s: row group %d: %s" t.path i msg

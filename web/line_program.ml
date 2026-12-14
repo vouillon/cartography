@@ -213,7 +213,8 @@ let create (gl : Gl.ctx) =
     last_h = nan;
   }
 
-let premultiplied (c : Map_format.Map_pack.colour) = (c.r *. c.a, c.g *. c.a, c.b *. c.a, c.a)
+let premultiplied (c : Map_format.Map_pack.colour) =
+  (c.r *. c.a, c.g *. c.a, c.b *. c.a, c.a)
 
 let set_colour (gl : Gl.ctx) loc c =
   let r, g, b, a = premultiplied c in
@@ -221,7 +222,9 @@ let set_colour (gl : Gl.ctx) loc c =
 
 let width_shift width =
   if width <= 0 || width land (width - 1) <> 0 then
-    invalid_arg (Printf.sprintf "Line_program: texture width %d must be a power of 2" width);
+    invalid_arg
+      (Printf.sprintf "Line_program: texture width %d must be a power of 2"
+         width);
   let rec go s w = if w = 1 then s else go (s + 1) (w lsr 1) in
   go 0 width
 
@@ -279,16 +282,23 @@ let storage (gl : Gl.ctx) ~width ~capacity =
   gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RG32F_ width rows;
   List.iter
     (fun (p, v) -> gl##texParameteri gl##._TEXTURE_2D_ p v)
-    [ (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST); (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST) ];
+    [
+      (gl##._TEXTURE_MIN_FILTER_, gl##._NEAREST);
+      (gl##._TEXTURE_MAG_FILTER_, gl##._NEAREST);
+    ];
   tex
 
 let upload (gl : Gl.ctx) ~width view n =
   (* FLOAT as a texel type: missing from the binding's pixelType constants. *)
   let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
   let full = n / width in
-  if full > 0 then gl##texSubImage2D_withOffset gl##._TEXTURE_2D_ 0 0 0 width full gl##._RG_ float_texels view 0;
+  if full > 0 then
+    gl##texSubImage2D_withOffset
+      gl##._TEXTURE_2D_ 0 0 0 width full gl##._RG_ float_texels view 0;
   if n mod width > 0 then
-    gl##texSubImage2D_withOffset gl##._TEXTURE_2D_ 0 0 full (n mod width) 1 gl##._RG_ float_texels view (2 * full * width)
+    gl##texSubImage2D_withOffset
+      gl##._TEXTURE_2D_ 0 0 full (n mod width) 1 gl##._RG_ float_texels view
+      (2 * full * width)
 
 let texture_of_view (gl : Gl.ctx) ~width view n =
   let tex = storage gl ~width ~capacity:n in
@@ -296,6 +306,9 @@ let texture_of_view (gl : Gl.ctx) ~width view n =
   tex
 
 let texture (gl : Gl.ctx) ~width (xy : Map_format.Map_pack.float32s) =
-  texture_of_view gl ~width (Gl.typed_array Typed_array.Float32 xy) (Bigarray.Array1.dim xy / 2)
+  texture_of_view gl ~width
+    (Gl.typed_array Typed_array.Float32 xy)
+    (Bigarray.Array1.dim xy / 2)
 
-let texture_bytes ~width ~points = 8 * width * max 1 ((points + width - 1) / width)
+let texture_bytes ~width ~points =
+  8 * width * max 1 ((points + width - 1) / width)

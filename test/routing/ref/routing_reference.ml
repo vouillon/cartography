@@ -29,7 +29,9 @@ let tag tags k =
     None tags
 
 let has_key tags k = List.exists (fun (k', _) -> String.equal k k') tags
-let tag_in tags k set = match tag tags k with Some v -> List.mem v set | None -> false
+
+let tag_in tags k set =
+  match tag tags k with Some v -> List.mem v set | None -> false
 
 (* ---------- Profiles ---------- *)
 
@@ -40,10 +42,27 @@ let profiles = [| Car; Bicycle; Foot |]
 type decision = Denied | Allowed | Undecided
 
 let denied_values =
-  [ "no"; "private"; "agricultural"; "forestry"; "emergency"; "psv"; "military"; "delivery" ]
+  [
+    "no";
+    "private";
+    "agricultural";
+    "forestry";
+    "emergency";
+    "psv";
+    "military";
+    "delivery";
+  ]
 
 let allowed_values =
-  [ "yes"; "permissive"; "designated"; "destination"; "customers"; "official"; "permit" ]
+  [
+    "yes";
+    "permissive";
+    "designated";
+    "destination";
+    "customers";
+    "official";
+    "permit";
+  ]
 
 let access_keys = function
   | Car -> [ "motorcar"; "motor_vehicle"; "vehicle"; "access" ]
@@ -64,26 +83,68 @@ let decision p tags =
 let speed_table = function
   | Car ->
       [
-        ("motorway", 110); ("motorway_link", 60); ("trunk", 90); ("trunk_link", 50);
-        ("primary", 70); ("primary_link", 45); ("secondary", 60); ("secondary_link", 40);
-        ("tertiary", 50); ("tertiary_link", 35); ("unclassified", 40); ("residential", 30);
-        ("living_street", 10); ("service", 15); ("road", 30); ("ferry", 10);
+        ("motorway", 110);
+        ("motorway_link", 60);
+        ("trunk", 90);
+        ("trunk_link", 50);
+        ("primary", 70);
+        ("primary_link", 45);
+        ("secondary", 60);
+        ("secondary_link", 40);
+        ("tertiary", 50);
+        ("tertiary_link", 35);
+        ("unclassified", 40);
+        ("residential", 30);
+        ("living_street", 10);
+        ("service", 15);
+        ("road", 30);
+        ("ferry", 10);
       ]
   | Bicycle ->
       [
-        ("trunk", 18); ("trunk_link", 18); ("primary", 18); ("primary_link", 18);
-        ("secondary", 18); ("secondary_link", 18); ("tertiary", 18); ("tertiary_link", 18);
-        ("unclassified", 18); ("residential", 18); ("road", 15); ("living_street", 10);
-        ("service", 15); ("track", 12); ("path", 12); ("cycleway", 18); ("footway", 6);
-        ("pedestrian", 6); ("ferry", 10);
+        ("trunk", 18);
+        ("trunk_link", 18);
+        ("primary", 18);
+        ("primary_link", 18);
+        ("secondary", 18);
+        ("secondary_link", 18);
+        ("tertiary", 18);
+        ("tertiary_link", 18);
+        ("unclassified", 18);
+        ("residential", 18);
+        ("road", 15);
+        ("living_street", 10);
+        ("service", 15);
+        ("track", 12);
+        ("path", 12);
+        ("cycleway", 18);
+        ("footway", 6);
+        ("pedestrian", 6);
+        ("ferry", 10);
       ]
   | Foot ->
       [
-        ("trunk", 5); ("trunk_link", 5); ("primary", 5); ("primary_link", 5);
-        ("secondary", 5); ("secondary_link", 5); ("tertiary", 5); ("tertiary_link", 5);
-        ("unclassified", 5); ("residential", 5); ("road", 5); ("living_street", 5);
-        ("service", 5); ("track", 5); ("path", 5); ("cycleway", 5); ("footway", 5);
-        ("pedestrian", 5); ("bridleway", 5); ("steps", 3); ("ferry", 10);
+        ("trunk", 5);
+        ("trunk_link", 5);
+        ("primary", 5);
+        ("primary_link", 5);
+        ("secondary", 5);
+        ("secondary_link", 5);
+        ("tertiary", 5);
+        ("tertiary_link", 5);
+        ("unclassified", 5);
+        ("residential", 5);
+        ("road", 5);
+        ("living_street", 5);
+        ("service", 5);
+        ("track", 5);
+        ("path", 5);
+        ("cycleway", 5);
+        ("footway", 5);
+        ("pedestrian", 5);
+        ("bridleway", 5);
+        ("steps", 3);
+        ("ferry", 10);
       ]
 
 (* ---------- maxspeed ---------- *)
@@ -179,7 +240,8 @@ let profile_speed tags p =
   else
     (* 2. *)
     let cls =
-      if tag tags "route" = Some "ferry" then Some "ferry" else tag tags "highway"
+      if tag tags "route" = Some "ferry" then Some "ferry"
+      else tag tags "highway"
     in
     match cls with
     | None -> closed
@@ -211,8 +273,8 @@ let profile_speed tags p =
                 | Bicycle -> bicycle_direction tags cls
                 | Foot -> foot_direction tags
               in
-              ( (if f then Some speed else None),
-                if b then Some speed else None ))
+              ((if f then Some speed else None), if b then Some speed else None)
+        )
 
 let profile_speeds tags = Array.map (profile_speed tags) profiles
 
@@ -224,12 +286,33 @@ let routable speeds =
 let blocked_set = function
   | Car ->
       [
-        "bollard"; "block"; "bus_trap"; "chain"; "cycle_barrier"; "debris"; "fence";
-        "full-height_turnstile"; "hedge"; "jersey_barrier"; "kissing_gate"; "log";
-        "motorcycle_barrier"; "stile"; "turnstile"; "wall";
+        "bollard";
+        "block";
+        "bus_trap";
+        "chain";
+        "cycle_barrier";
+        "debris";
+        "fence";
+        "full-height_turnstile";
+        "hedge";
+        "jersey_barrier";
+        "kissing_gate";
+        "log";
+        "motorcycle_barrier";
+        "stile";
+        "turnstile";
+        "wall";
       ]
   | Bicycle ->
-      [ "fence"; "full-height_turnstile"; "hedge"; "kissing_gate"; "stile"; "turnstile"; "wall" ]
+      [
+        "fence";
+        "full-height_turnstile";
+        "hedge";
+        "kissing_gate";
+        "stile";
+        "turnstile";
+        "wall";
+      ]
   | Foot -> [ "fence"; "hedge"; "wall" ]
 
 let is_barrier tags = has_key tags "barrier"
@@ -266,10 +349,14 @@ let of_elements ~nodes ~ways =
     (n.lon, n.lat)
   in
   let barrier id =
-    match Hashtbl.find_opt node_tbl id with Some n -> is_barrier n.tags | None -> false
+    match Hashtbl.find_opt node_tbl id with
+    | Some n -> is_barrier n.tags
+    | None -> false
   in
   let node_blocks_p p id =
-    match Hashtbl.find_opt node_tbl id with Some n -> blocks p n.tags | None -> false
+    match Hashtbl.find_opt node_tbl id with
+    | Some n -> blocks p n.tags
+    | None -> false
   in
   (* routable ways with their speeds *)
   let routable_ways =
@@ -316,7 +403,8 @@ let of_elements ~nodes ~ways =
       (* hops, in seq order: first row index *)
       let hops = ref [] in
       for r = 0 to nrows - 2 do
-        if loc.(r) && loc.(r + 1) && rows.(r) <> rows.(r + 1) then hops := r :: !hops
+        if loc.(r) && loc.(r + 1) && rows.(r) <> rows.(r + 1) then
+          hops := r :: !hops
       done;
       let hops = List.rev !hops in
       (* group hops by the number of their first row, keeping hop order *)
@@ -337,7 +425,8 @@ let of_elements ~nodes ~ways =
           (* consecutive check *)
           let rec check = function
             | a :: (b :: _ as rest) ->
-                if b <> a + 1 then failwith "routing_reference: non-consecutive hops";
+                if b <> a + 1 then
+                  failwith "routing_reference: non-consecutive hops";
                 check rest
             | _ -> ()
           in
@@ -345,11 +434,14 @@ let of_elements ~nodes ~ways =
           let first = List.hd hs in
           let last = List.nth hs (List.length hs - 1) in
           let source = rows.(first) and target = rows.(last + 1) in
-          let shape = coords source :: List.map (fun r -> coords rows.(r + 1)) hs in
+          let shape =
+            coords source :: List.map (fun r -> coords rows.(r + 1)) hs
+          in
           let length_m =
             List.fold_left
               (fun acc r ->
-                let lon1, lat1 = coords rows.(r) and lon2, lat2 = coords rows.(r + 1) in
+                let lon1, lat1 = coords rows.(r)
+                and lon2, lat2 = coords rows.(r + 1) in
                 acc +. distance_m lon1 lat1 lon2 lat2)
               0.0 hs
           in
@@ -358,7 +450,9 @@ let of_elements ~nodes ~ways =
             Array.mapi
               (fun i p ->
                 let fs, bs = speeds.(i) in
-                let ok = (not (node_blocks_p p source)) && not (node_blocks_p p target) in
+                let ok =
+                  (not (node_blocks_p p source)) && not (node_blocks_p p target)
+                in
                 let t = function
                   | Some s when ok -> Some (time_ds length_dm s)
                   | _ -> None
@@ -366,7 +460,8 @@ let of_elements ~nodes ~ways =
                 (t fs, t bs))
               profiles
           in
-          edges := { way = w.wid; source; target; length_dm; shape; times } :: !edges)
+          edges :=
+            { way = w.wid; source; target; length_dm; shape; times } :: !edges)
         (List.rev !order))
     routable_ways;
   let edges = List.rev !edges in
@@ -392,9 +487,12 @@ let of_pbf path =
   let nodes = ref [] and ways = ref [] in
   Osm_pbf.Reader.with_file path (fun r ->
       Osm_pbf.Reader.iter ~domains:1 r (fun (b : Osm_pbf.Block.t) ->
-          let strings = Array.init (Osm_pbf.Block.string_count b) (Osm_pbf.Block.string b) in
+          let strings =
+            Array.init (Osm_pbf.Block.string_count b) (Osm_pbf.Block.string b)
+          in
           let tags_of (t : Osm_pbf.Block.tags) i =
-            let lo = Int32.to_int t.offsets.{i} and hi = Int32.to_int t.offsets.{i + 1} in
+            let lo = Int32.to_int t.offsets.{i}
+            and hi = Int32.to_int t.offsets.{i + 1} in
             List.init (hi - lo) (fun j ->
                 ( strings.(Int32.to_int t.keys.{lo + j}),
                   strings.(Int32.to_int t.values.{lo + j}) ))
@@ -414,7 +512,11 @@ let of_pbf path =
           for i = 0 to Osm_pbf.Block.way_count b - 1 do
             let lo = Int32.to_int ws.ref_offsets.{i}
             and hi = Int32.to_int ws.ref_offsets.{i + 1} in
-            let refs = List.init (hi - lo) (fun j -> Int64.to_int ws.refs.{lo + j}) in
-            ways := { wid = Int64.to_int ws.ids.{i}; refs; wtags = tags_of ws.tags i } :: !ways
+            let refs =
+              List.init (hi - lo) (fun j -> Int64.to_int ws.refs.{lo + j})
+            in
+            ways :=
+              { wid = Int64.to_int ws.ids.{i}; refs; wtags = tags_of ws.tags i }
+              :: !ways
           done));
   of_elements ~nodes:(List.rev !nodes) ~ways:(List.rev !ways)

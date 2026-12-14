@@ -20,7 +20,8 @@ let rec expr : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any =
           | None -> mismatch ~context e ty expected)
       | None -> Any (Input (ty, i)))
   | Expr.As (_, e) -> expr ~context s e
-  | Expr.Int_op (op, a, b) -> Any (Int_op (op, check Type.Int a, check Type.Int b))
+  | Expr.Int_op (op, a, b) ->
+      Any (Int_op (op, check Type.Int a, check Type.Int b))
   | Expr.Float_op (op, a, b) ->
       Any (Float_op (op, check Type.Float a, check Type.Float b))
   | Expr.Compare (op, a, b) ->
@@ -45,39 +46,40 @@ let rec expr : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any =
       match Rexpr.ty rl with
       | Type.List _ -> Any (List_length rl)
       | ty ->
-          Error.fail "%s: list_length of %s, which has type %s" context (Expr.describe l)
-            (Type.to_string ty))
+          Error.fail "%s: list_length of %s, which has type %s" context
+            (Expr.describe l) (Type.to_string ty))
   | Expr.List_min l -> (
       let (Any rl) = expr ~context s l in
       match Rexpr.ty rl with
       | Type.List _ -> Any (List_min rl)
       | ty ->
-          Error.fail "%s: list_min of %s, which has type %s" context (Expr.describe l)
-            (Type.to_string ty))
+          Error.fail "%s: list_min of %s, which has type %s" context
+            (Expr.describe l) (Type.to_string ty))
   | Expr.List_max l -> (
       let (Any rl) = expr ~context s l in
       match Rexpr.ty rl with
       | Type.List _ -> Any (List_max rl)
       | ty ->
-          Error.fail "%s: list_max of %s, which has type %s" context (Expr.describe l)
-            (Type.to_string ty))
+          Error.fail "%s: list_max of %s, which has type %s" context
+            (Expr.describe l) (Type.to_string ty))
   | Expr.List_append (l, x) -> (
       let (Any rl) = expr ~context s l in
       match Rexpr.ty rl with
       | Type.List ty -> Any (List_append (rl, check ty x))
       | ty ->
-          Error.fail "%s: list_append to %s, which has type %s" context (Expr.describe l)
-            (Type.to_string ty))
-  | Expr.Func { name; ret; args; f } -> Any (Func { name; ret; args = check_args ~context s args; f })
+          Error.fail "%s: list_append to %s, which has type %s" context
+            (Expr.describe l) (Type.to_string ty))
+  | Expr.Func { name; ret; args; f } ->
+      Any (Func { name; ret; args = check_args ~context s args; f })
   | Expr.Agg _ ->
       Error.fail
-        "%s: %s is an aggregate; aggregates are only allowed in the aggregate list of \
-         Q.group_by"
+        "%s: %s is an aggregate; aggregates are only allowed in the aggregate \
+         list of Q.group_by"
         context (Expr.describe e)
   | Expr.Win _ ->
       Error.fail
-        "%s: %s is a window function; window functions are only allowed in the list of \
-         Q.window"
+        "%s: %s is a window function; window functions are only allowed in the \
+         list of Q.window"
         context (Expr.describe e)
 
 (* [b] must have the type of [a], already resolved as [ra]. *)
@@ -100,17 +102,20 @@ and same_type : type a b c.
         (Expr.describe b)
         (Type.to_string (Rexpr.ty rb))
 
-and check : type a b. context:string -> Schema.t -> a Type.t -> b Expr.t -> a Rexpr.t =
+and check : type a b.
+    context:string -> Schema.t -> a Type.t -> b Expr.t -> a Rexpr.t =
  fun ~context s expected e ->
   let (Any r) = expr ~context s e in
   match Type.equal (Rexpr.ty r) expected with
   | Some Equal -> r
   | None -> mismatch ~context e (Rexpr.ty r) expected
 
-and check_args : type f r. context:string -> Schema.t -> (f, r) Expr.args -> (f, r) Rexpr.args =
+and check_args : type f r.
+    context:string -> Schema.t -> (f, r) Expr.args -> (f, r) Rexpr.args =
  fun ~context s -> function
   | Expr.Nil -> Rexpr.Nil
-  | Expr.Arg (ty, x, rest) -> Rexpr.Arg (check ~context s ty x, check_args ~context s rest)
+  | Expr.Arg (ty, x, rest) ->
+      Rexpr.Arg (check ~context s ty x, check_args ~context s rest)
 
 let rec agg : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_agg =
  fun ~context s e ->
@@ -139,18 +144,21 @@ let rec agg : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_agg =
           Any_agg (List r)
       | Expr.Udf { name; ret; inputs; f } ->
           let inputs =
-            List.map (fun (Expr.Any x) -> (Expr.Any x, expr ~context s x)) inputs
+            List.map
+              (fun (Expr.Any x) -> (Expr.Any x, expr ~context s x))
+              inputs
           in
           Any_agg (Udf { name; ret; inputs; f })
       | Expr.Udf_record { r_name; _ } ->
           Error.fail
-            "%s: the multi-output aggregate %s is only allowed directly in the aggregate \
-             list of Q.group_by (its outputs are named after its declaration, without as_)"
+            "%s: the multi-output aggregate %s is only allowed directly in the \
+             aggregate list of Q.group_by (its outputs are named after its \
+             declaration, without as_)"
             context r_name)
   | _ ->
       Error.fail
-        "%s: %s is not an aggregate; the aggregate list of Q.group_by takes Agg.count, \
-         Agg.sum, Agg.list, ..."
+        "%s: %s is not an aggregate; the aggregate list of Q.group_by takes \
+         Agg.count, Agg.sum, Agg.list, ..."
         context (Expr.describe e)
 
 let record_uid = ref 0
@@ -159,7 +167,8 @@ let aggs : type a.
     context:string ->
     Schema.t ->
     a Expr.t ->
-    [ `Single of Rexpr.any_agg | `Record of (string * Type.any * Rexpr.any_agg) list ] =
+    [ `Single of Rexpr.any_agg
+    | `Record of (string * Type.any * Rexpr.any_agg) list ] =
  fun ~context s e ->
   match e with
   | Expr.Agg (Expr.Udf_record ({ r_name; outputs; r_inputs; _ } as udf)) ->
@@ -168,7 +177,10 @@ let aggs : type a.
         {
           Rexpr.uid = !record_uid;
           name = r_name;
-          inputs = List.map (fun (Expr.Any x) -> (Expr.Any x, expr ~context s x)) r_inputs;
+          inputs =
+            List.map
+              (fun (Expr.Any x) -> (Expr.Any x, expr ~context s x))
+              r_inputs;
           outputs = Array.of_list outputs;
           udf;
         }
@@ -176,7 +188,9 @@ let aggs : type a.
       `Record
         (List.mapi
            (fun index (name, Type.Any ty) ->
-             (name, Type.Any ty, Rexpr.Any_agg (Rexpr.Field { record; index; ty })))
+             ( name,
+               Type.Any ty,
+               Rexpr.Any_agg (Rexpr.Field { record; index; ty }) ))
            outputs)
   | e -> `Single (agg ~context s e)
 
@@ -193,7 +207,8 @@ let rec win : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_win =
       | Expr.Running_sum { exclusive; x } ->
           Any_win (Running_sum { exclusive; x = check ~context s Type.Int x })
       | Expr.Running_count { exclusive; cond } ->
-          Any_win (Running_count { exclusive; cond = check ~context s Type.Bool cond })
+          Any_win
+            (Running_count { exclusive; cond = check ~context s Type.Bool cond })
       | Expr.Lag x ->
           let (Any r) = expr ~context s x in
           Any_win (Lag r)
@@ -202,6 +217,6 @@ let rec win : type a. context:string -> Schema.t -> a Expr.t -> Rexpr.any_win =
           Any_win (Lead r))
   | _ ->
       Error.fail
-        "%s: %s is not a window function; the list of Q.window takes Win.index, \
-         Win.running_sum, Win.lag, ..."
+        "%s: %s is not a window function; the list of Q.window takes \
+         Win.index, Win.running_sum, Win.lag, ..."
         context (Expr.describe e)

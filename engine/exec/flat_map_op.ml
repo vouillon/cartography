@@ -10,14 +10,18 @@ type slot_writer =
   | W_bool of int * bool Builder.t * bool slice_cache
   | W_float of int * float Builder.t * float slice_cache
   | W_string of int * string Builder.t * string slice_cache
-  | W_int_list of int * int list Builder.t * int list slice_cache * (unit -> unit)
+  | W_int_list of
+      int * int list Builder.t * int list slice_cache * (unit -> unit)
   | W_other of (unit -> unit)
 
-let dummy_any = Column.Any (Column.of_bools (Engine_buffer.create Engine_buffer.uint8 0))
+let dummy_any =
+  Column.Any (Column.of_bools (Engine_buffer.create Engine_buffer.uint8 0))
+
 let make_cache () = { any = dummy_any; col = None }
 
 let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
-    (cache : a slice_cache) (slice_cols : Column.any array) (slice_rows : int array) (k : int) =
+    (cache : a slice_cache) (slice_cols : Column.any array)
+    (slice_rows : int array) (k : int) =
   let any = Array.unsafe_get slice_cols k in
   let col =
     match cache.col with
@@ -33,22 +37,30 @@ let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
   in
   Builder.add_from bld col (Array.unsafe_get slice_rows k)
 
-let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
+let make_fast_writer (type a) (r : Expr.record_out) (k : int)
+    (bld : a Builder.t) : slot_writer =
   match Builder.ty bld with
   | Type.Int -> W_int (k, bld, make_cache ())
   | Type.Bool -> W_bool (k, bld, make_cache ())
   | Type.Float -> W_float (k, bld, make_cache ())
   | Type.String -> W_string (k, bld, make_cache ())
   | Type.List Type.Int ->
-      W_int_list (k, bld, make_cache (), Expr.make_slot_writer ~clear_tag:true r k bld)
+      W_int_list
+        (k, bld, make_cache (), Expr.make_slot_writer ~clear_tag:true r k bld)
   | _ -> W_other (Expr.make_slot_writer ~clear_tag:true r k bld)
 
-let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~origin
-    (f : Logical.row_fn) (sink : Sink.t) =
+let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
+    ~origin (f : Logical.row_fn) (sink : Sink.t) =
   let kept = Array.of_list kept and passthrough = Array.of_list passthrough in
   let nkept = Array.length kept and npass = Array.length passthrough in
   let udf =
-    { Expr.r_name = name; origin; outputs = Array.to_list outputs; r_inputs = []; r_f = (fun _ _ -> ()) }
+    {
+      Expr.r_name = name;
+      origin;
+      outputs = Array.to_list outputs;
+      r_inputs = [];
+      r_f = (fun _ _ -> ());
+    }
   in
   let r = Expr.record_out udf in
   let tags = r.tags in
@@ -68,7 +80,12 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
     let n = b.length in
     if n > 0 then begin
       let args =
-        { Batch.length = n; columns = Array.map (fun (Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs; selection = None }
+        {
+          Batch.length = n;
+          columns =
+            Array.map (fun (Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs;
+          selection = None;
+        }
       in
       let call = f args in
       let builders = ref [||] in
@@ -114,19 +131,26 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
               Array.map
                 (fun j ->
                   let (Column.Any col) = b.columns.(j) in
-                  Column.Any (Column.gather_unchecked ~missing:false ~len:c col sources))
+                  Column.Any
+                    (Column.gather_unchecked ~missing:false ~len:c col sources))
                 passthrough
           in
-          let outs = Array.map (fun (Builder.Any bld) -> Column.Any (Builder.finish bld)) !builders in
+          let outs =
+            Array.map
+              (fun (Builder.Any bld) -> Column.Any (Builder.finish bld))
+              !builders
+          in
           let columns =
             if npass = 0 && not ordinal then outs
             else if not ordinal then Array.append pass outs
             else begin
               let b_ord = Engine_buffer.create Engine_buffer.int64 c in
               for i = 0 to c - 1 do
-                Bigarray.Array1.unsafe_set b_ord i (Int64.of_int (Array.unsafe_get ordinals i))
+                Bigarray.Array1.unsafe_set b_ord i
+                  (Int64.of_int (Array.unsafe_get ordinals i))
               done;
-              Array.concat [ pass; outs; [| Column.Any (Column.of_ints b_ord) |] ]
+              Array.concat
+                [ pass; outs; [| Column.Any (Column.of_ints b_ord) |] ]
             end
           in
           builders := [||];
@@ -149,41 +173,50 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name ~ori
               Array.unsafe_set tags k 0;
               if t = 1 then Builder.add_int bld (Array.unsafe_get int_vals k)
               else if t = 0 then Builder.add_null bld
-              else if t = 6 then add_from_cached Type.Int bld cache slice_cols slice_rows k
+              else if t = 6 then
+                add_from_cached Type.Int bld cache slice_cols slice_rows k
               else assert false
           | W_bool (k, bld, cache) ->
               let t = Array.unsafe_get tags k in
               Array.unsafe_set tags k 0;
-              if t = 3 then Builder.add_bool bld (Array.unsafe_get int_vals k <> 0)
+              if t = 3 then
+                Builder.add_bool bld (Array.unsafe_get int_vals k <> 0)
               else if t = 0 then Builder.add_null bld
-              else if t = 6 then add_from_cached Type.Bool bld cache slice_cols slice_rows k
+              else if t = 6 then
+                add_from_cached Type.Bool bld cache slice_cols slice_rows k
               else assert false
           | W_int_list (k, bld, cache, fallback) ->
               let t = Array.unsafe_get tags k in
               if t = 5 then begin
                 Array.unsafe_set tags k 0;
-                Builder.add_int_subarray bld (Array.unsafe_get arr_vals k)
-                  ~pos:(Array.unsafe_get arr_pos k) ~len:(Array.unsafe_get arr_len k)
+                Builder.add_int_subarray bld
+                  (Array.unsafe_get arr_vals k)
+                  ~pos:(Array.unsafe_get arr_pos k)
+                  ~len:(Array.unsafe_get arr_len k)
               end
               else if t = 6 then begin
                 Array.unsafe_set tags k 0;
-                add_from_cached (Type.List Type.Int) bld cache slice_cols slice_rows k
+                add_from_cached (Type.List Type.Int) bld cache slice_cols
+                  slice_rows k
               end
               else if t = 0 then Builder.add_null bld
               else fallback ()
           | W_float (k, bld, cache) ->
               let t = Array.unsafe_get tags k in
               Array.unsafe_set tags k 0;
-              if t = 2 then Builder.add_float bld (Array.unsafe_get float_vals k)
+              if t = 2 then
+                Builder.add_float bld (Array.unsafe_get float_vals k)
               else if t = 0 then Builder.add_null bld
-              else if t = 6 then add_from_cached Type.Float bld cache slice_cols slice_rows k
+              else if t = 6 then
+                add_from_cached Type.Float bld cache slice_cols slice_rows k
               else assert false
           | W_string (k, bld, cache) ->
               let t = Array.unsafe_get tags k in
               Array.unsafe_set tags k 0;
               if t = 4 then Builder.add_string bld (Array.unsafe_get str_vals k)
               else if t = 0 then Builder.add_null bld
-              else if t = 6 then add_from_cached Type.String bld cache slice_cols slice_rows k
+              else if t = 6 then
+                add_from_cached Type.String bld cache slice_cols slice_rows k
               else assert false
           | W_other fallback -> fallback ()
         done;

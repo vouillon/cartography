@@ -2,19 +2,19 @@
 
     Coordinates are fixed-point integers in units of 10{^ -7} degree (the OSM
     convention): [x] is the longitude, [y] the latitude, so
-    [|x| <= 1_800_000_000] and [|y| <= 900_000_000]. They are stored as
-    [int32] in off-heap buffers ({!Engine_buffer.int32s}) and read as native
-    OCaml ints for arithmetic. The [y] axis points north, so "counter-clockwise"
-    (CCW) means counter-clockwise on a map with north up.
+    [|x| <= 1_800_000_000] and [|y| <= 900_000_000]. They are stored as [int32]
+    in off-heap buffers ({!Engine_buffer.int32s}) and read as native OCaml ints
+    for arithmetic. The [y] axis points north, so "counter-clockwise" (CCW)
+    means counter-clockwise on a map with north up.
 
     A geometry is a pair of coordinate buffers plus offset arrays: offsets of
     rings (or line parts) into the vertices, and offsets of polygons into the
-    rings. This is the layout of an engine list column, so an aggregate UDF
-    can hand out a group's column slices ([Bigarray.Array1.sub], no copy) and
-    call the algorithms directly.
+    rings. This is the layout of an engine list column, so an aggregate UDF can
+    hand out a group's column slices ([Bigarray.Array1.sub], no copy) and call
+    the algorithms directly.
 
-    Rings are always stored {e without} a repeated closing vertex: a ring of
-    [n] vertices has the [n] edges [(v{_i}, v{_(i+1) mod n})]. *)
+    Rings are always stored {e without} a repeated closing vertex: a ring of [n]
+    vertices has the [n] edges [(v{_i}, v{_(i+1) mod n})]. *)
 
 type int32s = Engine_buffer.int32s
 
@@ -28,7 +28,6 @@ module Coords : sig
 
   val empty : t
   val length : t -> int
-
   val x : t -> int -> int
   val y : t -> int -> int
 
@@ -37,8 +36,8 @@ module Coords : sig
 
   val of_arrays : int array -> int array -> t
   (** Copies into fresh buffers.
-      @raise Invalid_argument if the lengths differ or a value does not fit
-      in 32 bits. *)
+      @raise Invalid_argument
+        if the lengths differ or a value does not fit in 32 bits. *)
 
   val of_list : (int * int) list -> t
   val to_list : t -> (int * int) list
@@ -51,8 +50,8 @@ module Polygon : sig
   (** [rings] has length [num_rings + 1] and is non-decreasing, with
       [rings.(0) = 0] and [rings.(num_rings) = Coords.length coords]. Ring [k]
       is vertices [rings.(k) .. rings.(k+1) - 1]. Ring 0 is the outer ring.
-      Orientation is not enforced by the type; {!Ring_assembly} produces
-      CCW outer rings and CW holes. *)
+      Orientation is not enforced by the type; {!Ring_assembly} produces CCW
+      outer rings and CW holes. *)
 
   val num_rings : t -> int
   val num_vertices : t -> int
@@ -70,11 +69,10 @@ end
 (** Several polygons sharing one vertex buffer. *)
 module Multi_polygon : sig
   type t = { coords : Coords.t; rings : int array; polygons : int array }
-  (** [rings] as in {!Polygon.t} (offsets into the vertices, over all
-      polygons); [polygons] has length [num_polygons + 1] and gives offsets
-      into the rings: polygon [p] owns rings
-      [polygons.(p) .. polygons.(p+1) - 1], the first of them being its outer
-      ring. *)
+  (** [rings] as in {!Polygon.t} (offsets into the vertices, over all polygons);
+      [polygons] has length [num_polygons + 1] and gives offsets into the rings:
+      polygon [p] owns rings [polygons.(p) .. polygons.(p+1) - 1], the first of
+      them being its outer ring. *)
 
   val empty : t
   val num_polygons : t -> int
@@ -85,8 +83,8 @@ module Multi_polygon : sig
   val to_lists : t -> (int * int) list list list
 end
 
-(** Several lines sharing one vertex buffer (also: the output of line
-    clipping). *)
+(** Several lines sharing one vertex buffer (also: the output of line clipping).
+*)
 module Multi_line : sig
   type t = { coords : Coords.t; parts : int array }
   (** [parts] has length [num_parts + 1]; part [k] is vertices
@@ -97,9 +95,9 @@ module Multi_line : sig
   val to_lists : t -> (int * int) list list
 end
 
-(** Growable int arrays, used for index outputs (triangles, kept vertices)
-    and internally by {!Builder}. Amortised O(1) append, no allocation per
-    element. *)
+(** Growable int arrays, used for index outputs (triangles, kept vertices) and
+    internally by {!Builder}. Amortised O(1) append, no allocation per element.
+*)
 module Ints : sig
   type t
 
@@ -127,8 +125,8 @@ module Ints : sig
   (** Set the length directly after writing into the backing array. *)
 end
 
-(** Append-only builder for vertices grouped into parts (rings or line
-    parts), and parts grouped into polygons. *)
+(** Append-only builder for vertices grouped into parts (rings or line parts),
+    and parts grouped into polygons. *)
 module Builder : sig
   type t
 
@@ -142,6 +140,7 @@ module Builder : sig
   (** Number of vertices in the current (unfinished) part. *)
 
   val last_x : t -> int
+
   val last_y : t -> int
   (** The last vertex of the current part.
       @raise Invalid_argument if the part is empty. *)
@@ -153,15 +152,15 @@ module Builder : sig
   (** Drops the vertices of the current part. *)
 
   val end_polygon : t -> unit
-  (** Groups the parts finished since the previous [end_polygon] into a
-      polygon. A polygon with no part is ignored. *)
+  (** Groups the parts finished since the previous [end_polygon] into a polygon.
+      A polygon with no part is ignored. *)
 
   val num_parts : t -> int
   val num_polygons : t -> int
 
   val multi_polygon : t -> Multi_polygon.t
-  (** Copies the contents out. Parts finished after the last [end_polygon]
-      are not included. *)
+  (** Copies the contents out. Parts finished after the last [end_polygon] are
+      not included. *)
 
   val multi_line : t -> Multi_line.t
   (** Copies the finished parts out, ignoring polygon grouping. *)

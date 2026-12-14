@@ -137,7 +137,8 @@ let print_stats (h : Header.t) st =
     (match h.bbox with
     | None -> "none"
     | Some b -> Printf.sprintf "%d %d %d %d" b.left b.right b.top b.bottom);
-  p "header.writing_program: %s" (Option.value ~default:"none" h.writing_program);
+  p "header.writing_program: %s"
+    (Option.value ~default:"none" h.writing_program);
   p "blocks: %d" st.blocks;
   let kind name k =
     p "%s.count: %d" name k.ids.n;
@@ -183,12 +184,15 @@ let () =
   let spec =
     Arg.align
       [
-        ("-domains", Arg.Set_int domains, "N decoding domains (default: cores - 1)");
+        ( "-domains",
+          Arg.Set_int domains,
+          "N decoding domains (default: cores - 1)" );
         ( "-window",
           Arg.Int (fun w -> window := Some w),
           "N blobs read ahead (default: 2 * domains + 2)" );
         ( "-mode",
-          Arg.Symbol ([ "stats"; "decode"; "inflate"; "read" ], fun m -> mode := m),
+          Arg.Symbol
+            ([ "stats"; "decode"; "inflate"; "read" ], fun m -> mode := m),
           " what to time: stats (default: decode and compute the statistics), \
            decode (read, inflate and decode only), inflate (read and inflate, \
            in the calling domain), read (read the blobs)" );
@@ -224,9 +228,11 @@ let () =
     try
       Reader.with_file file (fun r ->
           (match !mode with
-          | "stats" -> Reader.iter ~domains:!domains ?window:!window r (add_block st)
+          | "stats" ->
+              Reader.iter ~domains:!domains ?window:!window r (add_block st)
           | "decode" ->
-              Reader.iter ~domains:!domains ?window:!window r (fun _ -> incr blobs)
+              Reader.iter ~domains:!domains ?window:!window r (fun _ ->
+                  incr blobs)
           | _ ->
               (* Bypasses Reader: blobs straight from the file layer. *)
               In_channel.with_open_bin file (fun ic ->
@@ -237,7 +243,8 @@ let () =
                     | Some b ->
                         incr blobs;
                         if !mode = "inflate" then
-                          bytes := !bytes + String.length (File.decompress b.data);
+                          bytes :=
+                            !bytes + String.length (File.decompress b.data);
                         loop ()
                   in
                   loop ()));
@@ -252,7 +259,8 @@ let () =
   in
   let t1 = Unix.gettimeofday () in
   if !mode = "stats" then print_stats header st
-  else Printf.printf "mode: %s, %d blobs, %d bytes inflated\n" !mode !blobs !bytes;
+  else
+    Printf.printf "mode: %s, %d blobs, %d bytes inflated\n" !mode !blobs !bytes;
   let size = float (Unix.stat file).st_size /. 1e6 in
   Printf.printf "time.domains: %d\n" !domains;
   Printf.printf "time.wall_s: %.3f\n" (t1 -. t0);

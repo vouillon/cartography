@@ -1,8 +1,9 @@
-(** Row functions: zero or more output rows per input row ({!Physical.Flat_map}).
+(** Row functions: zero or more output rows per input row
+    ({!Physical.Flat_map}).
 
-    Streams: each input batch gives output batches of at most [batch_size] rows, in input
-    order, the rows emitted from one input row being consecutive. Holds no batch between
-    calls. *)
+    Streams: each input batch gives output batches of at most [batch_size] rows,
+    in input order, the rows emitted from one input row being consecutive. Holds
+    no batch between calls. *)
 
 val flat_map :
   batch_size:int ->

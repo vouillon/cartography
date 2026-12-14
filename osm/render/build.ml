@@ -8,19 +8,35 @@ module Rules = Osm_geometry.Rules
 module Geom = Spatial_geom.Geom
 module Triangulate = Spatial_geom.Triangulate
 
-type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t; sea : Table.t; points : Table.t }
+type tables = {
+  polygons : Table.t;
+  lines : Table.t;
+  coastlines : Table.t;
+  sea : Table.t;
+  points : Table.t;
+}
 
 let tables_of_db db =
   let sea =
     if Db.mem db F.Sea.path then F.Sea.table db
-    else Q.to_table ~def:F.Sea.def (Q.scan (P.table db) |> Q.filter (E.bool false))
+    else
+      Q.to_table ~def:F.Sea.def (Q.scan (P.table db) |> Q.filter (E.bool false))
   in
-  { points = F.Points.table db; polygons = P.table db; lines = L.table db; coastlines = C.table db; sea }
+  {
+    points = F.Points.table db;
+    polygons = P.table db;
+    lines = L.table db;
+    coastlines = C.table db;
+    sea;
+  }
 
 (* ---- Classification ---- *)
 
 let style_class geometry keys values =
-  E.func2 "style_class" Type.(list string) Type.(list string) Type.int
+  E.func2 "style_class"
+    Type.(list string)
+    Type.(list string)
+    Type.int
     (fun keys values -> Style.classify geometry (Rules.zip keys values))
     keys values
 
@@ -31,20 +47,28 @@ end
 
 let classify_query geometry ~keys ~values q =
   q
-  |> Q.flat_map_batch ~at_most_one:true "classify" Style_out.def [ keys; values ] (fun b ->
+  |> Q.flat_map_batch ~at_most_one:true "classify" Style_out.def
+       [ keys; values ] (fun b ->
          let kc = Slice.String_list_codes.of_slice (Batch.column b keys) in
          let vc = Slice.String_list_codes.of_slice (Batch.column b values) in
          let classify = Style.compile_classifier geometry ~keys:kc ~values:vc in
          fun row out ->
            let c = classify row in
-           if c >= 0 then Rows.add out (fun o -> Record.set o Style_out.style_class c))
+           if c >= 0 then
+             Rows.add out (fun o -> Record.set o Style_out.style_class c))
 
 let classified table geometry ~keys ~values =
   Q.scan table |> classify_query geometry ~keys ~values
 
-let classified_polygons t = classified t.polygons Area ~keys:P.tag_keys ~values:P.tag_values
-let classified_lines t = classified t.lines Line ~keys:L.tag_keys ~values:L.tag_values
-let classified_coastlines t = classified t.coastlines Line ~keys:C.tag_keys ~values:C.tag_values
+let classified_polygons t =
+  classified t.polygons Area ~keys:P.tag_keys ~values:P.tag_values
+
+let classified_lines t =
+  classified t.lines Line ~keys:L.tag_keys ~values:L.tag_values
+
+let classified_coastlines t =
+  classified t.coastlines Line ~keys:C.tag_keys ~values:C.tag_values
+
 let class_has f = E.func1 "class_has" Type.int Type.bool f (col "style_class")
 
 (* ---- Extent and projection ---- *)
@@ -74,15 +98,20 @@ end
 (* Classify every polygon once (reading only tags and bounding box, never coordinates).
    Bit 7 (0x80) of [cls] marks polygons whose style class has an area label and that carry
    a [name] tag, allowing {!Labels.areas} to skip >99% of polygons before decoding geometry. *)
-let area_label_mask = Array.init Style.count (fun c -> Option.is_some (Label_style.area_class c))
+let area_label_mask =
+  Array.init Style.count (fun c -> Option.is_some (Label_style.area_class c))
 
 let polygon_classes_and_centres t =
   Q.scan t.polygons
   |> Q.flat_map_batch ~at_most_one:true "classify_extent" Cls_centre.def
        [ P.tag_keys; P.tag_values; P.min_lon; P.max_lon; P.min_lat; P.max_lat ]
        (fun b ->
-         let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys) in
-         let vc = Slice.String_list_codes.of_slice (Batch.column b P.tag_values) in
+         let kc =
+           Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+         in
+         let vc =
+           Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
+         in
          let x0_v = Slice.Int.of_slice (Batch.column b P.min_lon)
          and x1_v = Slice.Int.of_slice (Batch.column b P.max_lon) in
          let y0_v = Slice.Int.of_slice (Batch.column b P.min_lat)
@@ -105,9 +134,12 @@ let polygon_classes_and_centres t =
            in
            Rows.add out (fun o ->
                Record.set o Cls_centre.cls flagged;
-               if c >= 0 && Style.has_fill c && not (Slice.Int.is_null x0_v row) then begin
-                 Record.set o Cls_centre.lon ((Slice.Int.get x0_v row + Slice.Int.get x1_v row) / 2);
-                 Record.set o Cls_centre.lat ((Slice.Int.get y0_v row + Slice.Int.get y1_v row) / 2)
+               if c >= 0 && Style.has_fill c && not (Slice.Int.is_null x0_v row)
+               then begin
+                 Record.set o Cls_centre.lon
+                   ((Slice.Int.get x0_v row + Slice.Int.get x1_v row) / 2);
+                 Record.set o Cls_centre.lat
+                   ((Slice.Int.get y0_v row + Slice.Int.get y1_v row) / 2)
                end))
   |> Q.select [ Cls_centre.cls; Cls_centre.lon; Cls_centre.lat ]
 
@@ -140,7 +172,8 @@ let centres t =
            ]
 
 (* In-place 3-way quickselect on an int32 bigarray: returns the k-th smallest value. *)
-let select_i32 (a : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) n k =
+let select_i32
+    (a : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) n k =
   let module A = Bigarray.Array1 in
   let swap i j =
     let t = A.unsafe_get a i in
@@ -236,58 +269,71 @@ let extent t =
   let lon_col = col ~ty:Type.int "lon" and lat_col = col ~ty:Type.int "lat" in
   polygon_classes_and_centres t
   |> Q.iter_batches (fun b ->
-         let len = Batch.length b in
-         if len > 0 then begin
-           let cc = Slice.Int.of_slice (Batch.column b Cls_centre.cls) in
-           let lc = Slice.Int.of_slice (Batch.column b Cls_centre.lon)
-           and tc = Slice.Int.of_slice (Batch.column b Cls_centre.lat) in
-           (match cls_ba with
-           | Some ba ->
-               let base = !row_idx in
-               for i = 0 to len - 1 do
-                 let c = Slice.Int.get cc i in
-                 A.unsafe_set ba (base + i) (if c < 0 then 255 else c)
-               done
-           | None -> ());
-           row_idx := !row_idx + len;
-           (* Count filled rows in this batch before buffering. *)
-           let kept = ref 0 in
-           for i = 0 to len - 1 do
-             let c = Slice.Int.get cc i in
-             if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.Int.is_null lc i) then incr kept
-           done;
-           let klen = !kept in
-           if klen > 0 then begin
-             if (not !hist_mode) && !n + klen > in_mem_limit then switch_to_hist ();
-             if !hist_mode then begin
-               let lh = !lon_hist and th = !lat_hist in
-               for i = 0 to len - 1 do
-                 let c = Slice.Int.get cc i in
-                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.Int.is_null lc i) then begin
-                   let bx = bucket_of (Slice.Int.get lc i) and by = bucket_of (Slice.Int.get tc i) in
-                   Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
-                   Array.unsafe_set th by (Array.unsafe_get th by + 1)
-                 end
-               done;
-               n := !n + klen
-             end
-             else begin
-               ensure (!n + klen);
-               let xs = !lons and ys = !lats in
-               let w = ref !n in
-               for i = 0 to len - 1 do
-                 let c = Slice.Int.get cc i in
-                 if c >= 0 && Style.has_fill (c land 0x7f) && not (Slice.Int.is_null lc i) then begin
-                   let pos = !w in
-                   A.unsafe_set xs pos (Int32.of_int (Slice.Int.get lc i));
-                   A.unsafe_set ys pos (Int32.of_int (Slice.Int.get tc i));
-                   w := pos + 1
-                 end
-               done;
-               n := !w
-             end
-           end
-         end);
+      let len = Batch.length b in
+      if len > 0 then begin
+        let cc = Slice.Int.of_slice (Batch.column b Cls_centre.cls) in
+        let lc = Slice.Int.of_slice (Batch.column b Cls_centre.lon)
+        and tc = Slice.Int.of_slice (Batch.column b Cls_centre.lat) in
+        (match cls_ba with
+        | Some ba ->
+            let base = !row_idx in
+            for i = 0 to len - 1 do
+              let c = Slice.Int.get cc i in
+              A.unsafe_set ba (base + i) (if c < 0 then 255 else c)
+            done
+        | None -> ());
+        row_idx := !row_idx + len;
+        (* Count filled rows in this batch before buffering. *)
+        let kept = ref 0 in
+        for i = 0 to len - 1 do
+          let c = Slice.Int.get cc i in
+          if
+            c >= 0
+            && Style.has_fill (c land 0x7f)
+            && not (Slice.Int.is_null lc i)
+          then incr kept
+        done;
+        let klen = !kept in
+        if klen > 0 then begin
+          if (not !hist_mode) && !n + klen > in_mem_limit then switch_to_hist ();
+          if !hist_mode then begin
+            let lh = !lon_hist and th = !lat_hist in
+            for i = 0 to len - 1 do
+              let c = Slice.Int.get cc i in
+              if
+                c >= 0
+                && Style.has_fill (c land 0x7f)
+                && not (Slice.Int.is_null lc i)
+              then begin
+                let bx = bucket_of (Slice.Int.get lc i)
+                and by = bucket_of (Slice.Int.get tc i) in
+                Array.unsafe_set lh bx (Array.unsafe_get lh bx + 1);
+                Array.unsafe_set th by (Array.unsafe_get th by + 1)
+              end
+            done;
+            n := !n + klen
+          end
+          else begin
+            ensure (!n + klen);
+            let xs = !lons and ys = !lats in
+            let w = ref !n in
+            for i = 0 to len - 1 do
+              let c = Slice.Int.get cc i in
+              if
+                c >= 0
+                && Style.has_fill (c land 0x7f)
+                && not (Slice.Int.is_null lc i)
+              then begin
+                let pos = !w in
+                A.unsafe_set xs pos (Int32.of_int (Slice.Int.get lc i));
+                A.unsafe_set ys pos (Int32.of_int (Slice.Int.get tc i));
+                w := pos + 1
+              end
+            done;
+            n := !w
+          end
+        end
+      end);
   (match cls_ba with
   | Some ba when !row_idx = poly_len ->
       Atomic.set last_poly_cls (Some { tbl = t.polygons; cls = ba })
@@ -298,9 +344,13 @@ let extent t =
     let lo_rank = n / 1000 and hi_rank = n - 1 - (n / 1000) in
     if not !hist_mode then
       let min_lon = select_i32 !lons n lo_rank in
-      let max_lon = if hi_rank = lo_rank then min_lon else select_i32 !lons n hi_rank in
+      let max_lon =
+        if hi_rank = lo_rank then min_lon else select_i32 !lons n hi_rank
+      in
       let min_lat = select_i32 !lats n lo_rank in
-      let max_lat = if hi_rank = lo_rank then min_lat else select_i32 !lats n hi_rank in
+      let max_lat =
+        if hi_rank = lo_rank then min_lat else select_i32 !lats n hi_rank
+      in
       Some (min_lon, min_lat, max_lon, max_lat)
     else begin
       let find_bucket hist rank =
@@ -315,38 +365,44 @@ let extent t =
       let b_y0, r_y0, c_y0 = find_bucket !lat_hist lo_rank in
       let b_y1, r_y1, c_y1 = find_bucket !lat_hist hi_rank in
       let x0_buf = A.create Bigarray.int32 Bigarray.c_layout c_x0 in
-      let x1_buf = if b_x1 = b_x0 then x0_buf else A.create Bigarray.int32 Bigarray.c_layout c_x1 in
+      let x1_buf =
+        if b_x1 = b_x0 then x0_buf
+        else A.create Bigarray.int32 Bigarray.c_layout c_x1
+      in
       let y0_buf = A.create Bigarray.int32 Bigarray.c_layout c_y0 in
-      let y1_buf = if b_y1 = b_y0 then y0_buf else A.create Bigarray.int32 Bigarray.c_layout c_y1 in
+      let y1_buf =
+        if b_y1 = b_y0 then y0_buf
+        else A.create Bigarray.int32 Bigarray.c_layout c_y1
+      in
       let ix0 = ref 0 and ix1 = ref 0 and iy0 = ref 0 and iy1 = ref 0 in
       centres t
       |> Q.iter_batches (fun b ->
-             let len = Batch.length b in
-             if len > 0 then begin
-               let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
-               for i = 0 to len - 1 do
-                 let x = Slice.get lc i in
-                 let bx = bucket_of x in
-                 if bx = b_x0 then begin
-                   A.unsafe_set x0_buf !ix0 (Int32.of_int x);
-                   incr ix0
-                 end
-                 else if bx = b_x1 then begin
-                   A.unsafe_set x1_buf !ix1 (Int32.of_int x);
-                   incr ix1
-                 end;
-                 let y = Slice.get tc i in
-                 let by = bucket_of y in
-                 if by = b_y0 then begin
-                   A.unsafe_set y0_buf !iy0 (Int32.of_int y);
-                   incr iy0
-                 end
-                 else if by = b_y1 then begin
-                   A.unsafe_set y1_buf !iy1 (Int32.of_int y);
-                   incr iy1
-                 end
-               done
-             end);
+          let len = Batch.length b in
+          if len > 0 then begin
+            let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
+            for i = 0 to len - 1 do
+              let x = Slice.get lc i in
+              let bx = bucket_of x in
+              if bx = b_x0 then begin
+                A.unsafe_set x0_buf !ix0 (Int32.of_int x);
+                incr ix0
+              end
+              else if bx = b_x1 then begin
+                A.unsafe_set x1_buf !ix1 (Int32.of_int x);
+                incr ix1
+              end;
+              let y = Slice.get tc i in
+              let by = bucket_of y in
+              if by = b_y0 then begin
+                A.unsafe_set y0_buf !iy0 (Int32.of_int y);
+                incr iy0
+              end
+              else if by = b_y1 then begin
+                A.unsafe_set y1_buf !iy1 (Int32.of_int y);
+                incr iy1
+              end
+            done
+          end);
       let min_lon = select_i32 x0_buf !ix0 r_x0 in
       let max_lon =
         if hi_rank = lo_rank then min_lon
@@ -365,9 +421,12 @@ let extent t =
 let deg x = float x *. 1e-7
 
 let frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat : Map_pack.frame =
-  let x0 = Mercator.x_of_lon (deg min_lon) and x1 = Mercator.x_of_lon (deg max_lon) in
-  let y0 = Mercator.y_of_lat (deg min_lat) and y1 = Mercator.y_of_lat (deg max_lat) in
-  let origin_x = Float.round ((x0 +. x1) /. 2.) and origin_y = Float.round ((y0 +. y1) /. 2.) in
+  let x0 = Mercator.x_of_lon (deg min_lon)
+  and x1 = Mercator.x_of_lon (deg max_lon) in
+  let y0 = Mercator.y_of_lat (deg min_lat)
+  and y1 = Mercator.y_of_lat (deg max_lat) in
+  let origin_x = Float.round ((x0 +. x1) /. 2.)
+  and origin_y = Float.round ((y0 +. y1) /. 2.) in
   {
     origin_x;
     origin_y;
@@ -381,12 +440,16 @@ let frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat : Map_pack.frame =
 let project = Map_pack.project
 
 let xs (f : Map_pack.frame) lons =
-  E.func1 "mercator_x" Type.(list int) Type.(list float)
+  E.func1 "mercator_x"
+    Type.(list int)
+    Type.(list float)
     (List.map (Map_pack.x_of_lon f))
     lons
 
 let ys (f : Map_pack.frame) lats =
-  E.func1 "mercator_y" Type.(list int) Type.(list float)
+  E.func1 "mercator_y"
+    Type.(list int)
+    Type.(list float)
     (List.map (Map_pack.y_of_lat f))
     lats
 
@@ -431,13 +494,15 @@ let triangles_general lons lats rings polygons =
       (sc.xs, sc.ys)
     end
     else
-      (Engine_buffer.create Engine_buffer.int32 n, Engine_buffer.create Engine_buffer.int32 n)
+      ( Engine_buffer.create Engine_buffer.int32 n,
+        Engine_buffer.create Engine_buffer.int32 n )
   in
   let rec fill i lx ly =
     match (lx, ly) with
     | [], [] -> ()
     | x :: tx, y :: ty ->
-        if not (fits_i32 x && fits_i32 y) then invalid_arg "Coords.of_arrays: value out of int32 range";
+        if not (fits_i32 x && fits_i32 y) then
+          invalid_arg "Coords.of_arrays: value out of int32 range";
         A.unsafe_set xs i (Int32.of_int x);
         A.unsafe_set ys i (Int32.of_int y);
         fill (i + 1) tx ty
@@ -450,14 +515,19 @@ let triangles_general lons lats rings polygons =
   | [ 0; 1 ] -> (
       match rings with
       | [ 0; m ] ->
-          Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len:m ~rings:[| 0; m |] out
+          Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len:m
+            ~rings:[| 0; m |] out
       | _ ->
           let r_arr = Array.of_list rings in
           let nr = Array.length r_arr - 1 in
           if nr > 0 then begin
             let v0 = r_arr.(0) and v1 = r_arr.(nr) in
-            let sub_r = if v0 = 0 then r_arr else Array.init (nr + 1) (fun k -> r_arr.(k) - v0) in
-            Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+            let sub_r =
+              if v0 = 0 then r_arr
+              else Array.init (nr + 1) (fun k -> r_arr.(k) - v0)
+            in
+            Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0)
+              ~rings:sub_r out
           end)
   | _ ->
       let r_arr = Array.of_list rings and p_arr = Array.of_list polygons in
@@ -465,7 +535,8 @@ let triangles_general lons lats rings polygons =
         let r0 = p_arr.(p) and r1 = p_arr.(p + 1) in
         let v0 = r_arr.(r0) and v1 = r_arr.(r1) in
         let sub_r = Array.init (r1 - r0 + 1) (fun k -> r_arr.(r0 + k) - v0) in
-        Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+        Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0)
+          ~rings:sub_r out
       done);
   Geom.Ints.to_list out
 
@@ -475,12 +546,13 @@ let triangles_general lons lats rings polygons =
 let triangles lons lats rings polygons =
   match (polygons, rings, lons, lats) with
   | [ 0; 1 ], [ 0; 3 ], [ x0; x1; x2 ], [ y0; y1; y2 ]
-    when fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 ->
+    when fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1
+         && fits_i32 y2 ->
       let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
       if o > 0 then [ 1; 2; 0 ] else if o < 0 then [ 1; 0; 2 ] else []
   | [ 0; 1 ], [ 0; 4 ], [ x0; x1; x2; x3 ], [ y0; y1; y2; y3 ]
-    when fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3
-         && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 && fits_i32 y3 ->
+    when fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3 && fits_i32 y0
+         && fits_i32 y1 && fits_i32 y2 && fits_i32 y3 ->
       let module P = Spatial_geom.Predicates in
       let o0 = P.orient x0 y0 x1 y1 x2 y2 in
       let o1 = P.orient x1 y1 x2 y2 x3 y3 in
@@ -491,8 +563,8 @@ let triangles lons lats rings polygons =
       else triangles_general lons lats rings polygons
   | _ -> triangles_general lons lats rings polygons
 
-let triangles_arrays_general (lons : int array) (lats : int array) (rings : int array)
-    (polygons : int array) =
+let triangles_arrays_general (lons : int array) (lats : int array)
+    (rings : int array) (polygons : int array) =
   let module A = Bigarray.Array1 in
   let n = Array.length lons in
   if Array.length lats <> n then invalid_arg "Coords.of_arrays: lengths differ";
@@ -510,35 +582,47 @@ let triangles_arrays_general (lons : int array) (lats : int array) (rings : int 
       end;
       (sc.xs, sc.ys)
     end
-    else (Engine_buffer.create Engine_buffer.int32 n, Engine_buffer.create Engine_buffer.int32 n)
+    else
+      ( Engine_buffer.create Engine_buffer.int32 n,
+        Engine_buffer.create Engine_buffer.int32 n )
   in
   for i = 0 to n - 1 do
     let x = Array.unsafe_get lons i and y = Array.unsafe_get lats i in
-    if not (fits_i32 x && fits_i32 y) then invalid_arg "Coords.of_arrays: value out of int32 range";
+    if not (fits_i32 x && fits_i32 y) then
+      invalid_arg "Coords.of_arrays: value out of int32 range";
     A.unsafe_set xs i (Int32.of_int x);
     A.unsafe_set ys i (Int32.of_int y)
   done;
   let out = sc.out in
   Geom.Ints.clear out;
   let np = Array.length polygons - 1 in
-  if np = 1 && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1 then begin
+  if
+    np = 1 && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1
+  then begin
     let nr = Array.length rings - 1 in
     if nr = 1 && Array.unsafe_get rings 0 = 0 then
-      Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0 ~len:(Array.unsafe_get rings 1) ~rings out
+      Triangulate.polygon_sub ~offset:0 ~xs ~ys ~base:0
+        ~len:(Array.unsafe_get rings 1) ~rings out
     else if nr > 0 then begin
       let v0 = Array.unsafe_get rings 0 and v1 = Array.unsafe_get rings nr in
       let sub_r =
-        if v0 = 0 then rings else Array.init (nr + 1) (fun k -> Array.unsafe_get rings k - v0)
+        if v0 = 0 then rings
+        else Array.init (nr + 1) (fun k -> Array.unsafe_get rings k - v0)
       in
-      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0)
+        ~rings:sub_r out
     end
   end
   else
     for p = 0 to np - 1 do
-      let r0 = Array.unsafe_get polygons p and r1 = Array.unsafe_get polygons (p + 1) in
+      let r0 = Array.unsafe_get polygons p
+      and r1 = Array.unsafe_get polygons (p + 1) in
       let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
-      let sub_r = Array.init (r1 - r0 + 1) (fun k -> Array.unsafe_get rings (r0 + k) - v0) in
-      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0) ~rings:sub_r out
+      let sub_r =
+        Array.init (r1 - r0 + 1) (fun k -> Array.unsafe_get rings (r0 + k) - v0)
+      in
+      Triangulate.polygon_sub ~offset:v0 ~xs ~ys ~base:v0 ~len:(v1 - v0)
+        ~rings:sub_r out
     done;
   Geom.Ints.to_array out
 
@@ -546,9 +630,14 @@ let triangles_arrays (lons : int array) (lats : int array) (rings : int array)
     (polygons : int array) =
   let n = Array.length lons in
   if
-    n = 3 && Array.length lats = 3 && Array.length polygons = 2 && Array.length rings = 2
-    && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1
-    && Array.unsafe_get rings 0 = 0 && Array.unsafe_get rings 1 = 3
+    n = 3
+    && Array.length lats = 3
+    && Array.length polygons = 2
+    && Array.length rings = 2
+    && Array.unsafe_get polygons 0 = 0
+    && Array.unsafe_get polygons 1 = 1
+    && Array.unsafe_get rings 0 = 0
+    && Array.unsafe_get rings 1 = 3
   then
     let x0 = Array.unsafe_get lons 0
     and x1 = Array.unsafe_get lons 1
@@ -556,14 +645,22 @@ let triangles_arrays (lons : int array) (lats : int array) (rings : int array)
     let y0 = Array.unsafe_get lats 0
     and y1 = Array.unsafe_get lats 1
     and y2 = Array.unsafe_get lats 2 in
-    if fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1 && fits_i32 y2 then
+    if
+      fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 y0 && fits_i32 y1
+      && fits_i32 y2
+    then
       let o = Spatial_geom.Predicates.orient x0 y0 x1 y1 x2 y2 in
       if o > 0 then [| 1; 2; 0 |] else if o < 0 then [| 1; 0; 2 |] else [||]
     else triangles_arrays_general lons lats rings polygons
   else if
-    n = 4 && Array.length lats = 4 && Array.length polygons = 2 && Array.length rings = 2
-    && Array.unsafe_get polygons 0 = 0 && Array.unsafe_get polygons 1 = 1
-    && Array.unsafe_get rings 0 = 0 && Array.unsafe_get rings 1 = 4
+    n = 4
+    && Array.length lats = 4
+    && Array.length polygons = 2
+    && Array.length rings = 2
+    && Array.unsafe_get polygons 0 = 0
+    && Array.unsafe_get polygons 1 = 1
+    && Array.unsafe_get rings 0 = 0
+    && Array.unsafe_get rings 1 = 4
   then
     let x0 = Array.unsafe_get lons 0
     and x1 = Array.unsafe_get lons 1
@@ -574,8 +671,8 @@ let triangles_arrays (lons : int array) (lats : int array) (rings : int array)
     and y2 = Array.unsafe_get lats 2
     and y3 = Array.unsafe_get lats 3 in
     if
-      fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3 && fits_i32 y0 && fits_i32 y1
-      && fits_i32 y2 && fits_i32 y3
+      fits_i32 x0 && fits_i32 x1 && fits_i32 x2 && fits_i32 x3 && fits_i32 y0
+      && fits_i32 y1 && fits_i32 y2 && fits_i32 y3
     then
       let module P = Spatial_geom.Predicates in
       let o0 = P.orient x0 y0 x1 y1 x2 y2 in
@@ -603,8 +700,9 @@ let ensure_i32_out (out : Engine_buffer.int32s ref) used need =
     next
   end
 
-let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s) ~v_off
-    ~(rings : Engine_buffer.int32s) ~r_off ~nr_len ~polys ~poly_lo ~poly_hi ~out ~out_len =
+let triangles_sub_i32_general ~(lons : Engine_buffer.int32s)
+    ~(lats : Engine_buffer.int32s) ~v_off ~(rings : Engine_buffer.int32s) ~r_off
+    ~nr_len ~polys ~poly_lo ~poly_hi ~out ~out_len =
   let module A = Bigarray.Array1 in
   let np = poly_hi - poly_lo - 1 in
   if
@@ -619,7 +717,8 @@ let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buf
       let est = (3 * len) + 16 in
       let dst = ensure_i32_out out base est in
       let r =
-        Triangulate.single_ring_i32 ~xs:lons ~ys:lats ~base:v_off ~len ~out:dst ~pos:base
+        Triangulate.single_ring_i32 ~xs:lons ~ys:lats ~base:v_off ~len ~out:dst
+          ~pos:base
       in
       if r >= 0 then out_len := base + r
       else begin
@@ -644,10 +743,11 @@ let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buf
         let v0 = Int32.to_int (A.unsafe_get rings r_off)
         and v1 = Int32.to_int (A.unsafe_get rings (r_off + nr)) in
         let sub_r =
-          Array.init (nr + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + k)) - v0)
+          Array.init (nr + 1) (fun k ->
+              Int32.to_int (A.unsafe_get rings (r_off + k)) - v0)
         in
-        Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
-          ~rings:sub_r scratch
+        Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0)
+          ~len:(v1 - v0) ~rings:sub_r scratch
       end
     end
     else
@@ -657,10 +757,12 @@ let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buf
         let v0 = Int32.to_int (A.unsafe_get rings (r_off + r0))
         and v1 = Int32.to_int (A.unsafe_get rings (r_off + r1)) in
         let sub_r =
-          Array.init (r1 - r0 + 1) (fun k -> Int32.to_int (A.unsafe_get rings (r_off + r0 + k)) - v0)
+          Array.init
+            (r1 - r0 + 1)
+            (fun k -> Int32.to_int (A.unsafe_get rings (r_off + r0 + k)) - v0)
         in
-        Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0) ~len:(v1 - v0)
-          ~rings:sub_r scratch
+        Triangulate.polygon_sub ~offset:v0 ~xs:lons ~ys:lats ~base:(v_off + v0)
+          ~len:(v1 - v0) ~rings:sub_r scratch
       done;
     let cnt = Geom.Ints.length scratch in
     if cnt > 0 then begin
@@ -674,8 +776,9 @@ let triangles_sub_i32_general ~(lons : Engine_buffer.int32s) ~(lats : Engine_buf
     end
   end
 
-let triangles_sub_i32_into ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer.int32s) ~v_off ~nv
-    ~(rings : Engine_buffer.int32s) ~r_off ~nr_len ~polys ~poly_row ~out ~out_len =
+let triangles_sub_i32_into ~(lons : Engine_buffer.int32s)
+    ~(lats : Engine_buffer.int32s) ~v_off ~nv ~(rings : Engine_buffer.int32s)
+    ~r_off ~nr_len ~polys ~poly_row ~out ~out_len =
   let module A = Bigarray.Array1 in
   let poly_lo = Slice.Int_list.row_start polys poly_row
   and poly_hi = Slice.Int_list.row_end polys poly_row in
@@ -754,17 +857,21 @@ let triangles_sub_i32_into ~(lons : Engine_buffer.int32s) ~(lats : Engine_buffer
       out_len := base + 6
     end
     else
-      triangles_sub_i32_general ~lons ~lats ~v_off ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi
-        ~out ~out_len
+      triangles_sub_i32_general ~lons ~lats ~v_off ~rings ~r_off ~nr_len ~polys
+        ~poly_lo ~poly_hi ~out ~out_len
   end
   else
-    triangles_sub_i32_general ~lons ~lats ~v_off ~rings ~r_off ~nr_len ~polys ~poly_lo ~poly_hi ~out
-      ~out_len
+    triangles_sub_i32_general ~lons ~lats ~v_off ~rings ~r_off ~nr_len ~polys
+      ~poly_lo ~poly_hi ~out ~out_len
 
 let triangulate =
-  E.func "triangulate" Type.(list int)
+  E.func "triangulate"
+    Type.(list int)
     [
-      (Type.(list int), P.lons); (Type.(list int), P.lats); (Type.(list int), P.rings); (Type.(list int), P.polygons);
+      (Type.(list int), P.lons);
+      (Type.(list int), P.lats);
+      (Type.(list int), P.rings);
+      (Type.(list int), P.polygons);
     ]
     triangles
 
@@ -789,7 +896,12 @@ let fills t ~frame =
 (* ---- Strokes ---- *)
 
 let strokes t ~frame =
-  let one_part lons = E.func1 "one_part" Type.int Type.(list int) (fun n -> [ 0; n ]) (E.list_length lons) in
+  let one_part lons =
+    E.func1 "one_part" Type.int
+      Type.(list int)
+      (fun n -> [ 0; n ])
+      (E.list_length lons)
+  in
   let lines q ~lons ~lats ~hilbert =
     q
     |> Q.select
@@ -819,7 +931,8 @@ let strokes t ~frame =
     [
       rings;
       classified_lines t |> lines ~lons:L.lons ~lats:L.lats ~hilbert:L.hilbert;
-      classified_coastlines t |> lines ~lons:C.lons ~lats:C.lats ~hilbert:C.hilbert;
+      classified_coastlines t
+      |> lines ~lons:C.lons ~lats:C.lats ~hilbert:C.hilbert;
     ]
   |> Q.order_by [ col "style_class"; col "hilbert" ]
 
@@ -832,9 +945,13 @@ module Grow (K : sig
   val kind : (elt, kind) Bigarray.kind
 end) =
 struct
-  type t = { mutable a : (K.elt, K.kind, Bigarray.c_layout) Bigarray.Array1.t; mutable n : int }
+  type t = {
+    mutable a : (K.elt, K.kind, Bigarray.c_layout) Bigarray.Array1.t;
+    mutable n : int;
+  }
 
-  let create () = { a = Bigarray.Array1.create K.kind Bigarray.c_layout 1024; n = 0 }
+  let create () =
+    { a = Bigarray.Array1.create K.kind Bigarray.c_layout 1024; n = 0 }
 
   let add t x =
     let cap = Bigarray.Array1.dim t.a in
@@ -889,12 +1006,15 @@ let extend r c ~first ~last =
 let pack t =
   let frame =
     match extent t with
-    | Some (min_lon, min_lat, max_lon, max_lat) -> frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
+    | Some (min_lon, min_lat, max_lon, max_lat) ->
+        frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
     | None -> failwith "render-pack: no filled area to draw"
   in
   let features = Array.make Style.count 0 in
   (* Fills: vertices, then the triangles offset by the first vertex of the feature. *)
-  let fill_xy = F32.create () and fill_idx = I32.create () and fill_ranges = ranges () in
+  let fill_xy = F32.create ()
+  and fill_idx = I32.create ()
+  and fill_ranges = ranges () in
   Q.iter_rows
     (fun r ->
       let c = Row.get r (col ~ty:Type.int "style_class") in
@@ -905,7 +1025,9 @@ let pack t =
           F32.add fill_xy y)
         (Row.get r (col ~ty:floats "xs"))
         (Row.get r (col ~ty:floats "ys"));
-      List.iter (fun i -> I32.add fill_idx (Int32.of_int (base + i))) (Row.get r (col ~ty:ints "triangles"));
+      List.iter
+        (fun i -> I32.add fill_idx (Int32.of_int (base + i)))
+        (Row.get r (col ~ty:ints "triangles"));
       features.(c) <- features.(c) + 1;
       extend fill_ranges c ~first ~last:(I32.length fill_idx))
     (fills t ~frame);
@@ -942,7 +1064,18 @@ let pack t =
         (* No arrows in a pack: it does not know which lines are one-way. *)
         List.filter_map
           (fun (l : Style.layer) ->
-            let batch kind (first, count) = Some { Map_pack.cls = c; kind; pass = l.pass; z = l.z; first; count; paint = l.paint } in
+            let batch kind (first, count) =
+              Some
+                {
+                  Map_pack.cls = c;
+                  kind;
+                  pass = l.pass;
+                  z = l.z;
+                  first;
+                  count;
+                  paint = l.paint;
+                }
+            in
             match l.pass with
             | Fill -> batch Map_pack.Triangles fill_ranges.(c)
             | Outline | Casing | Inline -> batch Segments line_ranges.(c)

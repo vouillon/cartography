@@ -26,13 +26,13 @@ let decode_blob (blob : File.blob) = Block.decode (File.decompress blob.data)
 
 (* Blob [index] (0-based among the OSMData blobs). *)
 let with_context index (blob : File.blob) f =
-  try f () with
-  | Wire.Malformed msg ->
-      let bt = Printexc.get_raw_backtrace () in
-      Printexc.raise_with_backtrace
-        (Wire.Malformed
-           (Printf.sprintf "blob %d at offset %d: %s" index blob.offset msg))
-        bt
+  try f ()
+  with Wire.Malformed msg ->
+    let bt = Printexc.get_raw_backtrace () in
+    Printexc.raise_with_backtrace
+      (Wire.Malformed
+         (Printf.sprintf "blob %d at offset %d: %s" index blob.offset msg))
+      bt
 
 (* The next OSMData blob, skipping blobs of unknown type. *)
 let rec next_data_blob ic =
@@ -51,7 +51,9 @@ let catch f =
   | exception e -> Error (e, Printexc.get_raw_backtrace ())
 
 let deliver f (r : outcome) =
-  match r with Ok b -> f b | Error (e, bt) -> Printexc.raise_with_backtrace e bt
+  match r with
+  | Ok b -> f b
+  | Error (e, bt) -> Printexc.raise_with_backtrace e bt
 
 let iter_sequential r f =
   let index = ref 0 in
@@ -119,7 +121,9 @@ let iter_parallel ~domains ~window r f =
       stop = false;
     }
   in
-  let workers = List.init domains (fun _ -> Domain.spawn (fun () -> worker sh)) in
+  let workers =
+    List.init domains (fun _ -> Domain.spawn (fun () -> worker sh))
+  in
   let shutdown () =
     Mutex.lock sh.mutex;
     sh.stop <- true;

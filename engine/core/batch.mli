@@ -1,10 +1,11 @@
 (** Batches: the unit of work of the executor.
 
-    A batch holds one column per field of its schema, all of the same physical length, and
-    an optional selection vector. When present, the selection lists, in increasing order,
-    the physical rows that are part of the batch; the other rows are to be ignored (a
-    filter only computes a selection, it does not copy). Columns computed for a batch have
-    a value at every selected row; values at unselected rows are unspecified. *)
+    A batch holds one column per field of its schema, all of the same physical
+    length, and an optional selection vector. When present, the selection lists,
+    in increasing order, the physical rows that are part of the batch; the other
+    rows are to be ignored (a filter only computes a selection, it does not
+    copy). Columns computed for a batch have a value at every selected row;
+    values at unselected rows are unspecified. *)
 
 type t = {
   length : int;  (** Physical length of every column. *)
@@ -25,5 +26,5 @@ val active : t -> bool array
 (** [active b] tells, for each physical row, whether it is selected. *)
 
 val select : t -> int list -> t option
-(** [select b rows] keeps the given physical rows (in increasing order), or returns [None]
-    if the list is empty. *)
+(** [select b rows] keeps the given physical rows (in increasing order), or
+    returns [None] if the list is empty. *)

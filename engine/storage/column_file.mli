@@ -7,9 +7,9 @@
     directory: n entries of 8 words: offset words rows nulls has_zone min max checksum
     n directory_offset "COLUMNS."
     v}
-    Offsets are in words from the start of the file. The checksum is {!Codec.checksum} of
-    the page's words, verified on each read. A file is read through [mmap]: opening it
-    reads only the trailer and the directory. *)
+    Offsets are in words from the start of the file. The checksum is
+    {!Codec.checksum} of the page's words, verified on each read. A file is read
+    through [mmap]: opening it reads only the trailer and the directory. *)
 
 val version : int
 
@@ -18,8 +18,8 @@ val version : int
 type writer
 
 val create : ?scratch:bool -> string -> writer
-(** When [~scratch:true] (for ephemeral spills), skips compression trials, zone maps, and
-    checksums. *)
+(** When [~scratch:true] (for ephemeral spills), skips compression trials, zone
+    maps, and checksums. *)
 
 val add : writer -> 'a Column.t -> unit
 (** Appends the page of a row group. *)
@@ -27,9 +27,9 @@ val add : writer -> 'a Column.t -> unit
 type encoded_page
 
 val encode_page : ?scratch:bool -> ?buf:Words.t -> 'a Column.t -> encoded_page
-(** Pure page encoding, safe to run concurrently across row groups in the domain pool.
-    When [~buf] is given, that {!Words.t} is cleared and reused (caller must not reuse it
-    until {!write_encoded} has finished). *)
+(** Pure page encoding, safe to run concurrently across row groups in the domain
+    pool. When [~buf] is given, that {!Words.t} is cleared and reused (caller
+    must not reuse it until {!write_encoded} has finished). *)
 
 val write_encoded : writer -> encoded_page -> unit
 (** Appends a page encoded by {!encode_page} to the file. *)
@@ -45,7 +45,8 @@ val abort : writer -> unit
 type t
 
 val open_ : ?scratch:bool -> string -> t
-(** @raise Storage_error.Error if the file is missing, truncated or malformed. *)
+(** @raise Storage_error.Error if the file is missing, truncated or malformed.
+*)
 
 val row_groups : t -> int
 val rows : t -> int -> int

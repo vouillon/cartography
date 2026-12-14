@@ -5,13 +5,7 @@ type kind = Node | Way | Relation
 type strings = { data : string; offsets : int32s }
 type tags = { offsets : int32s; keys : int32s; values : int32s }
 type nodes = { ids : int64s; lons : int32s; lats : int32s; tags : tags }
-
-type ways = {
-  ids : int64s;
-  ref_offsets : int32s;
-  refs : int64s;
-  tags : tags;
-}
+type ways = { ids : int64s; ref_offsets : int32s; refs : int64s; tags : tags }
 
 type relations = {
   ids : int64s;
@@ -49,7 +43,10 @@ let member_kind = function
   | 2 -> Relation
   | _ -> invalid_arg "Block.member_kind"
 
-let kind_name = function Node -> "node" | Way -> "way" | Relation -> "relation"
+let kind_name = function
+  | Node -> "node"
+  | Way -> "way"
+  | Relation -> "relation"
 
 (* ------------------------------------------------------------------------ *)
 (* Element parsing.
@@ -62,7 +59,6 @@ let kind_name = function Node -> "node" | Way -> "way" | Relation -> "relation"
 
 (* A packed field: [pos = -1] when absent. *)
 type range = { mutable pos : int; mutable len : int }
-
 type element = Dense | Plain_node | Way_elt | Relation_elt
 
 (* Scalar fields: [present] has bit 0 for [id], 1 for [lat], 2 for [lon].
@@ -75,7 +71,7 @@ type scratch = {
   mutable lon : int;
   keys : range;
   vals : range;
-  refs : range;  (* Way refs. *)
+  refs : range; (* Way refs. *)
   roles : range;
   memids : range;
   types : range;
@@ -188,7 +184,8 @@ let iter_elements s groups sc f =
       done)
     groups
 
-let count s r = if r.pos < 0 then 0 else Wire.packed_count s ~pos:r.pos ~len:r.len
+let count s r =
+  if r.pos < 0 then 0 else Wire.packed_count s ~pos:r.pos ~len:r.len
 
 let required sc bit what =
   if sc.present land bit = 0 then
@@ -283,7 +280,6 @@ let close_segment n =
       { kind = n.seg_kind; first = n.seg_first; count = n.seg_count }
       :: n.segments
 
-
 let tag_count s sc what =
   let n = count s sc.keys in
   if count s sc.vals <> n then
@@ -303,8 +299,8 @@ let count_element s n sc =
           else
             let m = count s sc.keys_vals in
             if m < k || (m - k) land 1 <> 0 then
-              Wire.malformed "dense nodes: keys_vals has %d entries for %d nodes"
-                m k;
+              Wire.malformed
+                "dense nodes: keys_vals has %d entries for %d nodes" m k;
             (m - k) / 2
         in
         n.node_elts <-
@@ -380,7 +376,9 @@ let count_element s n sc =
         1
   in
   let kind_equal a b =
-    match (a, b) with Node, Node | Way, Way | Relation, Relation -> true | _ -> false
+    match (a, b) with
+    | Node, Node | Way, Way | Relation, Relation -> true
+    | _ -> false
   in
   let kind = kind_of_element sc.element in
   if elements > 0 then
@@ -392,9 +390,9 @@ let count_element s n sc =
       (* Index of the first new element in its kind's columns. *)
       n.seg_first <-
         (match kind with
-        | Node -> n.nodes
-        | Way -> n.ways
-        | Relation -> n.relations)
+          | Node -> n.nodes
+          | Way -> n.ways
+          | Relation -> n.relations)
         - elements;
       n.seg_count <- elements
     end
@@ -427,7 +425,8 @@ type fill = {
 }
 
 let string_ids_range s f ~pos ~len dst ~dst_pos =
-  if pos < 0 then 0 else Kernels.string_ids s ~pos ~len dst ~dst_pos ~strings:f.nstrings
+  if pos < 0 then 0
+  else Kernels.string_ids s ~pos ~len dst ~dst_pos ~strings:f.nstrings
 
 let delta_zigzag_range s ~pos ~len dst ~dst_pos =
   if pos < 0 then 0 else Kernels.delta_zigzag s ~pos ~len dst ~dst_pos
@@ -439,16 +438,28 @@ let fill_tags_range s f (tags : tags) i t ~k_pos ~k_len ~v_pos ~v_len =
   n
 
 let fill_node s f = function
-  | P_dense { ids_pos; ids_len; lats_pos; lats_len; lons_pos; lons_len; kv_pos; kv_len } ->
+  | P_dense
+      {
+        ids_pos;
+        ids_len;
+        lats_pos;
+        lats_len;
+        lons_pos;
+        lons_len;
+        kv_pos;
+        kv_len;
+      } ->
       let nodes = f.b.nodes and first = f.node in
-      let k = delta_zigzag_range s ~pos:ids_pos ~len:ids_len nodes.ids ~dst_pos:first in
+      let k =
+        delta_zigzag_range s ~pos:ids_pos ~len:ids_len nodes.ids ~dst_pos:first
+      in
       if k > 0 then begin
         ignore
-          (Kernels.delta_coords s ~pos:lats_pos ~len:lats_len nodes.lats ~dst_pos:first
-             ~offset:f.lat_offset ~granularity:f.granularity);
+          (Kernels.delta_coords s ~pos:lats_pos ~len:lats_len nodes.lats
+             ~dst_pos:first ~offset:f.lat_offset ~granularity:f.granularity);
         ignore
-          (Kernels.delta_coords s ~pos:lons_pos ~len:lons_len nodes.lons ~dst_pos:first
-             ~offset:f.lon_offset ~granularity:f.granularity)
+          (Kernels.delta_coords s ~pos:lons_pos ~len:lons_len nodes.lons
+             ~dst_pos:first ~offset:f.lon_offset ~granularity:f.granularity)
       end;
       let t =
         if kv_pos < 0 then begin
@@ -458,9 +469,9 @@ let fill_node s f = function
           0
         end
         else
-          Kernels.dense_tags s ~pos:kv_pos ~len:kv_len ~nodes:k ~offsets:nodes.tags.offsets
-            ~offsets_pos:first ~keys:nodes.tags.keys ~values:nodes.tags.values
-            ~tags_pos:f.node_tag ~strings:f.nstrings
+          Kernels.dense_tags s ~pos:kv_pos ~len:kv_len ~nodes:k
+            ~offsets:nodes.tags.offsets ~offsets_pos:first ~keys:nodes.tags.keys
+            ~values:nodes.tags.values ~tags_pos:f.node_tag ~strings:f.nstrings
       in
       f.node <- first + k;
       f.node_tag <- f.node_tag + t
@@ -468,10 +479,14 @@ let fill_node s f = function
       let nodes = f.b.nodes and i = f.node in
       let g = f.granularity in
       A.unsafe_set nodes.ids i (Int64.of_int id);
-      A.unsafe_set nodes.lats i (Kernels.coord ~offset:f.lat_offset ~granularity:g lat);
-      A.unsafe_set nodes.lons i (Kernels.coord ~offset:f.lon_offset ~granularity:g lon);
+      A.unsafe_set nodes.lats i
+        (Kernels.coord ~offset:f.lat_offset ~granularity:g lat);
+      A.unsafe_set nodes.lons i
+        (Kernels.coord ~offset:f.lon_offset ~granularity:g lon);
       f.node_tag <-
-        f.node_tag + fill_tags_range s f nodes.tags i f.node_tag ~k_pos ~k_len ~v_pos ~v_len;
+        f.node_tag
+        + fill_tags_range s f nodes.tags i f.node_tag ~k_pos ~k_len ~v_pos
+            ~v_len;
       f.node <- i + 1
 
 let fill_ways s f (way_buf : int array) n_ways =
@@ -487,9 +502,12 @@ let fill_ways s f (way_buf : int array) n_ways =
     let r_len = Array.unsafe_get way_buf (idx + 6) in
     A.unsafe_set ways.ids i (Int64.of_int id);
     A.unsafe_set ways.ref_offsets i (Int32.of_int f.way_ref);
-    f.way_ref <- f.way_ref + delta_zigzag_range s ~pos:r_pos ~len:r_len ways.refs ~dst_pos:f.way_ref;
+    f.way_ref <-
+      f.way_ref
+      + delta_zigzag_range s ~pos:r_pos ~len:r_len ways.refs ~dst_pos:f.way_ref;
     f.way_tag <-
-      f.way_tag + fill_tags_range s f ways.tags i f.way_tag ~k_pos ~k_len ~v_pos ~v_len
+      f.way_tag
+      + fill_tags_range s f ways.tags i f.way_tag ~k_pos ~k_len ~v_pos ~v_len
   done;
   f.way <- n_ways
 
@@ -498,16 +516,23 @@ let fill_rel s f (r : parsed_rel) =
   let m = f.member in
   A.unsafe_set rels.ids i (Int64.of_int r.id);
   A.unsafe_set rels.member_offsets i (Int32.of_int m);
-  let n = delta_zigzag_range s ~pos:r.memids_pos ~len:r.memids_len rels.member_ids ~dst_pos:m in
+  let n =
+    delta_zigzag_range s ~pos:r.memids_pos ~len:r.memids_len rels.member_ids
+      ~dst_pos:m
+  in
   if n > 0 then begin
-    ignore (Kernels.member_types s ~pos:r.types_pos ~len:r.types_len rels.member_types ~dst_pos:m);
-    ignore (string_ids_range s f ~pos:r.roles_pos ~len:r.roles_len rels.member_roles ~dst_pos:m)
+    ignore
+      (Kernels.member_types s ~pos:r.types_pos ~len:r.types_len
+         rels.member_types ~dst_pos:m);
+    ignore
+      (string_ids_range s f ~pos:r.roles_pos ~len:r.roles_len rels.member_roles
+         ~dst_pos:m)
   end;
   f.member <- m + n;
   f.relation_tag <-
     f.relation_tag
-    + fill_tags_range s f rels.tags i f.relation_tag ~k_pos:r.k_pos ~k_len:r.k_len ~v_pos:r.v_pos
-        ~v_len:r.v_len;
+    + fill_tags_range s f rels.tags i f.relation_tag ~k_pos:r.k_pos
+        ~k_len:r.k_len ~v_pos:r.v_pos ~v_len:r.v_len;
   f.relation <- i + 1
 
 (* ------------------------------------------------------------------------ *)
@@ -652,9 +677,11 @@ let decode s =
       relation_tag = 0;
     }
   in
-  if not (List.is_empty n.node_elts) then List.iter (fill_node s f) (List.rev n.node_elts);
+  if not (List.is_empty n.node_elts) then
+    List.iter (fill_node s f) (List.rev n.node_elts);
   if n.ways > 0 then fill_ways s f n.way_buf n.ways;
-  if not (List.is_empty n.rel_elts) then List.iter (fill_rel s f) (List.rev n.rel_elts);
+  if not (List.is_empty n.rel_elts) then
+    List.iter (fill_rel s f) (List.rev n.rel_elts);
   A.set b.nodes.tags.offsets n.nodes (Int32.of_int f.node_tag);
   A.set b.ways.ref_offsets n.ways (Int32.of_int f.way_ref);
   A.set b.ways.tags.offsets n.ways (Int32.of_int f.way_tag);

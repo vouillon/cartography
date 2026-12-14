@@ -12,8 +12,8 @@
     unique "id"
     end
     v}
-    [dictionary] is the number of database strings the table may refer to. Column [i] is
-    stored in the file [<i>.col] of the table's directory. *)
+    [dictionary] is the number of database strings the table may refer to.
+    Column [i] is stored in the file [<i>.col] of the table's directory. *)
 
 type t = {
   rows : int;

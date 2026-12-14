@@ -1,4 +1,8 @@
-type props = { sorted_by : int list; unique : int list list; monotone : int list }
+type props = {
+  sorted_by : int list;
+  unique : int list list;
+  monotone : int list;
+}
 
 type op =
   | Scan of { table : Table.t; columns : int list }
@@ -13,7 +17,11 @@ type op =
   | Lookup_join of { kind : Logical.join_kind; left_key : int; right_key : int }
   | Group_by of { keys : int list; aggs : Rexpr.any_agg array }
   | Distinct
-  | Window of { within : int list; order_by : string list; funcs : Rexpr.any_win array }
+  | Window of {
+      within : int list;
+      order_by : string list;
+      funcs : Rexpr.any_win array;
+    }
   | Limit of int
   | Union
   | Merge_union of int list
@@ -35,12 +43,14 @@ type t = { op : op; schema : Schema.t; props : props; inputs : t list }
 let mem_int (x : int) l = List.exists (fun y -> y = x) l
 
 let dedupe l =
-  List.rev (List.fold_left (fun acc x -> if mem_int x acc then acc else x :: acc) [] l)
+  List.rev
+    (List.fold_left (fun acc x -> if mem_int x acc then acc else x :: acc) [] l)
 
 let subset a b = List.for_all (fun x -> mem_int x b) a
 
 (* Some unique key lies within these columns: no two rows agree on them. *)
-let rows_distinct_on props ids = List.exists (fun u -> subset u ids) props.unique
+let rows_distinct_on props ids =
+  List.exists (fun u -> subset u ids) props.unique
 
 let satisfies props required =
   let rec go seen sorted = function
@@ -58,7 +68,10 @@ let satisfies props required =
 (* An order of [keys] (taken as a set) that the input may already have: the
    longest prefix of [sorted_by] made of keys, then the other keys. *)
 let order_for props keys =
-  let rec prefix = function s :: ss when mem_int s keys -> s :: prefix ss | _ -> [] in
+  let rec prefix = function
+    | s :: ss when mem_int s keys -> s :: prefix ss
+    | _ -> []
+  in
   let p = dedupe (prefix props.sorted_by) in
   p @ List.filter (fun k -> not (mem_int k p)) (dedupe keys)
 
@@ -80,7 +93,12 @@ let restrict props present =
 
 let ids_of schema positions = List.map (fun i -> schema.(i).Schema.id) positions
 let positions_of schema ids = List.map (Schema.position_of_id schema) ids
-let names schema ids = String.concat ", " (List.map (fun id -> Schema.display schema.(Schema.position_of_id schema id)) ids)
+
+let names schema ids =
+  String.concat ", "
+    (List.map
+       (fun id -> Schema.display schema.(Schema.position_of_id schema id))
+       ids)
 
 let lookup_joins = Atomic.make true
 let set_lookup_joins b = Atomic.set lookup_joins b
@@ -116,7 +134,9 @@ let rec sort keys input =
   in
   let any_sorted u_keys u_inputs =
     List.length u_inputs >= 2
-    && List.exists (fun b -> satisfies b.props (ids_of b.schema u_keys)) u_inputs
+    && List.exists
+         (fun b -> satisfies b.props (ids_of b.schema u_keys))
+         u_inputs
   in
   let default () =
     {
@@ -135,9 +155,13 @@ let rec sort keys input =
   | Union, u_inputs when any_sorted keys u_inputs ->
       make_merge_union keys input.schema u_inputs
   | Project exprs, [ { op = Union; inputs = u_inputs; schema = u_schema; _ } ]
-    when Array.for_all (function Rexpr.Any (Rexpr.Input _) -> true | _ -> false) exprs ->
+    when Array.for_all
+           (function Rexpr.Any (Rexpr.Input _) -> true | _ -> false)
+           exprs ->
       let src_of j =
-        match exprs.(j) with Rexpr.Any (Rexpr.Input (_, src)) -> src | _ -> assert false
+        match exprs.(j) with
+        | Rexpr.Any (Rexpr.Input (_, src)) -> src
+        | _ -> assert false
       in
       let u_keys = List.map src_of keys in
       if any_sorted u_keys u_inputs then
@@ -153,7 +177,8 @@ let rec sort keys input =
 
 (* [input] sorted by the column ids [ids], adding a sort if needed. *)
 and ensure_sorted input ids =
-  if satisfies input.props ids then input else sort (positions_of input.schema ids) input
+  if satisfies input.props ids then input
+  else sort (positions_of input.schema ids) input
 
 let project exprs schema input =
   {
@@ -165,7 +190,9 @@ let project exprs schema input =
 
 let merge_join kind keys schema left right =
   let pairs =
-    List.map (fun (l, r) -> (left.schema.(l).Schema.id, right.schema.(r).Schema.id)) keys
+    List.map
+      (fun (l, r) -> (left.schema.(l).Schema.id, right.schema.(r).Schema.id))
+      keys
   in
   (* Candidate key orders, as permutations of the pairs: the one the left
      input may have, the one the right input may have. Keep the one that
@@ -176,7 +203,9 @@ let merge_join kind keys schema left right =
       match order with
       | [] -> remaining
       | id :: rest ->
-          let matching, others = List.partition (fun p -> side_ids p = id) remaining in
+          let matching, others =
+            List.partition (fun p -> side_ids p = id) remaining
+          in
           matching @ pick rest others
     in
     pick order pairs
@@ -198,12 +227,15 @@ let merge_join kind keys schema left right =
     Atomic.get lookup_joins
     &&
     match (keys, perm) with
-    | [ (l, _) ], [ (_, r) ] ->
-        (match left.schema.(l).Schema.ty with Type.Any Type.Int -> true | _ -> false)
+    | [ (l, _) ], [ (_, r) ] -> (
+        (match left.schema.(l).Schema.ty with
+          | Type.Any Type.Int -> true
+          | _ -> false)
         && cost perm > 0
-        && (match kind with
-           | Logical.Inner | Logical.Left -> rows_distinct_on right.props [ r ]
-           | Logical.Semi | Logical.Anti -> true)
+        &&
+        match kind with
+        | Logical.Inner | Logical.Left -> rows_distinct_on right.props [ r ]
+        | Logical.Semi | Logical.Anti -> true)
     | _ -> false
   in
   if lookup then
@@ -215,26 +247,33 @@ let merge_join kind keys schema left right =
       inputs = [ left; right ];
     }
   else
-  let left = ensure_sorted left (List.map fst perm) in
-  let right = ensure_sorted right (List.map snd perm) in
-  let unique =
-    match kind with
-    | Logical.Semi | Logical.Anti -> left.props.unique
-    | Logical.Inner | Logical.Left ->
-        if rows_distinct_on right.props (List.map snd perm) then left.props.unique else []
-  in
-  {
-    op =
-      Merge_join
+    let left = ensure_sorted left (List.map fst perm) in
+    let right = ensure_sorted right (List.map snd perm) in
+    let unique =
+      match kind with
+      | Logical.Semi | Logical.Anti -> left.props.unique
+      | Logical.Inner | Logical.Left ->
+          if rows_distinct_on right.props (List.map snd perm) then
+            left.props.unique
+          else []
+    in
+    {
+      op =
+        Merge_join
+          {
+            kind;
+            left_keys = positions_of left.schema (List.map fst perm);
+            right_keys = positions_of right.schema (List.map snd perm);
+          };
+      schema;
+      props =
         {
-          kind;
-          left_keys = positions_of left.schema (List.map fst perm);
-          right_keys = positions_of right.schema (List.map snd perm);
+          sorted_by = left.props.sorted_by;
+          unique;
+          monotone = left.props.monotone;
         };
-    schema;
-    props = { sorted_by = left.props.sorted_by; unique; monotone = left.props.monotone };
-    inputs = [ left; right ];
-  }
+      inputs = [ left; right ];
+    }
 
 let group_by keys aggs schema input =
   let key_ids = ids_of input.schema keys in
@@ -280,19 +319,27 @@ let is_order_independent (Rexpr.Any_win w) =
 let window ~within ~order_by funcs schema input =
   let w_ids = dedupe (ids_of input.schema within) in
   let w_order = order_for input.props w_ids in
-  let o_ids = List.filter (fun i -> not (mem_int i w_ids)) (dedupe (ids_of input.schema order_by)) in
-  let order_independent = List.is_empty o_ids && Array.for_all is_order_independent funcs in
+  let o_ids =
+    List.filter
+      (fun i -> not (mem_int i w_ids))
+      (dedupe (ids_of input.schema order_by))
+  in
+  let order_independent =
+    List.is_empty o_ids && Array.for_all is_order_independent funcs
+  in
   let required = w_order @ o_ids in
   let input = ensure_sorted input required in
   if (not order_independent) && not (rows_distinct_on input.props required) then
     Error.fail
-      "Q.window: the order within partitions is not total: the rows are not known to be \
-       unique on (%s). Add order keys that make it so (e.g. a unique id). Known unique \
-       keys: %s"
+      "Q.window: the order within partitions is not total: the rows are not \
+       known to be unique on (%s). Add order keys that make it so (e.g. a \
+       unique id). Known unique keys: %s"
       (names input.schema required)
       (match input.props.unique with
       | [] -> "none"
-      | l -> String.concat " " (List.map (fun u -> "(" ^ names input.schema u ^ ")") l));
+      | l ->
+          String.concat " "
+            (List.map (fun u -> "(" ^ names input.schema u ^ ")") l));
   let width = Array.length input.schema in
   let func_id k = schema.(width + k).Schema.id in
   let counter =
@@ -321,7 +368,12 @@ let window ~within ~order_by funcs schema input =
       Window
         {
           within;
-          order_by = List.map (fun id -> Schema.display input.schema.(Schema.position_of_id input.schema id)) o_ids;
+          order_by =
+            List.map
+              (fun id ->
+                Schema.display
+                  input.schema.(Schema.position_of_id input.schema id))
+              o_ids;
           funcs;
         };
     schema;
@@ -341,7 +393,9 @@ let flat_props props present ~at_most_one ord =
       let distinct = rows_distinct_on props r.sorted_by in
       {
         sorted_by = (if distinct then r.sorted_by @ [ o ] else r.sorted_by);
-        unique = (if at_most_one then r.unique else List.map (fun u -> u @ [ o ]) r.unique);
+        unique =
+          (if at_most_one then r.unique
+           else List.map (fun u -> u @ [ o ]) r.unique);
         monotone = (if distinct then [] else r.monotone);
       }
 
@@ -358,7 +412,9 @@ let union_props schema (inputs : t list) =
   let rec const k (p : t) =
     match (p.op, p.inputs) with
     | Project exprs, _ when k < Array.length exprs -> (
-        match exprs.(k) with Rexpr.Any (Rexpr.Const (ty, v)) -> Some (Constant (ty, v)) | _ -> None)
+        match exprs.(k) with
+        | Rexpr.Any (Rexpr.Const (ty, v)) -> Some (Constant (ty, v))
+        | _ -> None)
     | Filter _, [ input ] -> const k input
     | _ -> None
   in
@@ -376,8 +432,14 @@ let union_props schema (inputs : t list) =
   match List.find_opt increasing (List.init (Array.length schema) Fun.id) with
   | None -> none
   | Some k ->
-      let positions (p : t) l = List.filter (fun i -> i <> k) (positions_of p.schema l) in
-      let rec common a b = match (a, b) with x :: a, y :: b when x = y -> x :: common a b | _ -> [] in
+      let positions (p : t) l =
+        List.filter (fun i -> i <> k) (positions_of p.schema l)
+      in
+      let rec common a b =
+        match (a, b) with
+        | x :: a, y :: b when x = y -> x :: common a b
+        | _ -> []
+      in
       let sorted =
         match List.map (fun p -> positions p p.props.sorted_by) inputs with
         | [] -> []
@@ -390,7 +452,12 @@ let union_props schema (inputs : t list) =
         | p0 :: _ ->
             List.filter
               (fun u ->
-                List.for_all (fun p -> List.exists (fun v -> subset v u) (List.map (positions p) p.props.unique)) inputs)
+                List.for_all
+                  (fun p ->
+                    List.exists
+                      (fun v -> subset v u)
+                      (List.map (positions p) p.props.unique))
+                  inputs)
               (List.map (positions p0) p0.props.unique)
       in
       {
@@ -403,7 +470,8 @@ let rec const_eq_cols (e : bool Rexpr.t) =
   match e with
   | Rexpr.And (a, b) -> const_eq_cols a @ const_eq_cols b
   | Rexpr.Compare (Expr.Eq, Rexpr.Input (_, j), Rexpr.Const _)
-  | Rexpr.Compare (Expr.Eq, Rexpr.Const _, Rexpr.Input (_, j)) -> [ j ]
+  | Rexpr.Compare (Expr.Eq, Rexpr.Const _, Rexpr.Input (_, j)) ->
+      [ j ]
   | _ -> []
 
 (* Columns constrained to a constant by [pred] have only one value in the filtered output:
@@ -414,10 +482,14 @@ let filter_props schema props pred =
   | cols ->
       let const_ids = ids_of schema cols in
       let monotone =
-        dedupe (props.monotone @ List.filter (fun id -> mem_int id props.sorted_by) const_ids)
+        dedupe
+          (props.monotone
+          @ List.filter (fun id -> mem_int id props.sorted_by) const_ids)
       in
       let unique =
-        List.map (fun u -> List.filter (fun id -> not (mem_int id const_ids)) u) props.unique
+        List.map
+          (fun u -> List.filter (fun id -> not (mem_int id const_ids)) u)
+          props.unique
       in
       { props with monotone; unique }
 
@@ -425,7 +497,12 @@ let rec push_filter pred (p : t) =
   match (p.op, p.inputs) with
   | Union, inputs ->
       let pushed = List.map (push_filter pred) inputs in
-      { p with op = Union; inputs = pushed; props = union_props p.schema pushed }
+      {
+        p with
+        op = Union;
+        inputs = pushed;
+        props = union_props p.schema pushed;
+      }
   | Merge_union keys, inputs ->
       let pushed = List.map (push_filter pred) inputs in
       { p with op = Merge_union keys; inputs = pushed }
@@ -433,7 +510,10 @@ let rec push_filter pred (p : t) =
       let refs = Rexpr.inputs pred in
       let all_passthrough =
         List.for_all
-          (fun j -> match exprs.(j) with Rexpr.Any (Rexpr.Input _) -> true | _ -> false)
+          (fun j ->
+            match exprs.(j) with
+            | Rexpr.Any (Rexpr.Input _) -> true
+            | _ -> false)
           refs
       in
       if all_passthrough then
@@ -446,7 +526,11 @@ let rec push_filter pred (p : t) =
             pred
         in
         let input' = push_filter pred' input in
-        { p with inputs = [ input' ]; props = restrict input'.props (Schema.ids p.schema) }
+        {
+          p with
+          inputs = [ input' ];
+          props = restrict input'.props (Schema.ids p.schema);
+        }
       else
         {
           op = Filter pred;
@@ -473,20 +557,35 @@ let rec plan_node (q : Logical.t) =
     | Logical.Order_by (keys, input) ->
         let input = plan_node input in
         ensure_sorted input (ids_of input.schema keys)
-    | Logical.Group_by { keys; aggs; input } -> group_by keys aggs q.schema (plan_node input)
+    | Logical.Group_by { keys; aggs; input } ->
+        group_by keys aggs q.schema (plan_node input)
     | Logical.Distinct input -> distinct (plan_node input)
     | Logical.Window { within; order_by; funcs; input } ->
         window ~within ~order_by funcs q.schema (plan_node input)
     | Logical.Limit (n, input) ->
         let input = plan_node input in
-        { op = Limit n; schema = q.schema; props = input.props; inputs = [ input ] }
+        {
+          op = Limit n;
+          schema = q.schema;
+          props = input.props;
+          inputs = [ input ];
+        }
     | Logical.Union inputs ->
         let inputs = List.map plan_node inputs in
-        { op = Union; schema = q.schema; props = union_props q.schema inputs; inputs }
-    | Logical.Flat_map { name; inputs; outputs; origin; ordinal; at_most_one; f; input } ->
+        {
+          op = Union;
+          schema = q.schema;
+          props = union_props q.schema inputs;
+          inputs;
+        }
+    | Logical.Flat_map
+        { name; inputs; outputs; origin; ordinal; at_most_one; f; input } ->
         let input = plan_node input in
         let w = Array.length input.schema in
-        let ord = if ordinal then Some q.schema.(Array.length q.schema - 1).Schema.id else None in
+        let ord =
+          if ordinal then Some q.schema.(Array.length q.schema - 1).Schema.id
+          else None
+        in
         {
           op =
             Flat_map
@@ -501,7 +600,8 @@ let rec plan_node (q : Logical.t) =
                 f;
               };
           schema = q.schema;
-          props = flat_props input.props (Schema.ids input.schema) ~at_most_one ord;
+          props =
+            flat_props input.props (Schema.ids input.schema) ~at_most_one ord;
           inputs = [ input ];
         }
   in
@@ -537,7 +637,9 @@ let rec prune p needed =
       (* At least one column, which carries the row count. *)
       let kept = if List.is_empty kept && width > 0 then [ 0 ] else kept in
       let columns = Array.of_list columns in
-      node (Scan { table; columns = List.map (fun i -> columns.(i)) kept }) [] kept
+      node
+        (Scan { table; columns = List.map (fun i -> columns.(i)) kept })
+        [] kept
   | Filter pred, [ input ] ->
       let input, m = prune input (needed @ Rexpr.inputs pred) in
       node (Filter (remap_expr m pred)) [ input ] (kept_of m)
@@ -566,7 +668,12 @@ let rec prune p needed =
       let wl = Array.length left.schema in
       let join ml mr left right kept =
         node
-          (Merge_join { kind; left_keys = remap ml left_keys; right_keys = remap mr right_keys })
+          (Merge_join
+             {
+               kind;
+               left_keys = remap ml left_keys;
+               right_keys = remap mr right_keys;
+             })
           [ left; right ] kept
       in
       match kind with
@@ -576,15 +683,21 @@ let rec prune p needed =
           join ml mr left right (kept_of ml)
       | Logical.Inner | Logical.Left ->
           let ln = List.filter (fun i -> i < wl) needed in
-          let rn = List.filter_map (fun i -> if i >= wl then Some (i - wl) else None) needed in
+          let rn =
+            List.filter_map
+              (fun i -> if i >= wl then Some (i - wl) else None)
+              needed
+          in
           let left, ml = prune left (ln @ left_keys) in
           let right, mr = prune right (rn @ right_keys) in
-          join ml mr left right (kept_of ml @ List.map (fun i -> i + wl) (kept_of mr)))
+          join ml mr left right
+            (kept_of ml @ List.map (fun i -> i + wl) (kept_of mr)))
   | Lookup_join { kind; left_key; right_key }, [ left; right ] -> (
       let wl = Array.length left.schema in
       let join ml mr left right kept =
         node
-          (Lookup_join { kind; left_key = ml.(left_key); right_key = mr.(right_key) })
+          (Lookup_join
+             { kind; left_key = ml.(left_key); right_key = mr.(right_key) })
           [ left; right ] kept
       in
       match kind with
@@ -594,14 +707,21 @@ let rec prune p needed =
           join ml mr left right (kept_of ml)
       | Logical.Inner | Logical.Left ->
           let ln = List.filter (fun i -> i < wl) needed in
-          let rn = List.filter_map (fun i -> if i >= wl then Some (i - wl) else None) needed in
+          let rn =
+            List.filter_map
+              (fun i -> if i >= wl then Some (i - wl) else None)
+              needed
+          in
           let left, ml = prune left (left_key :: ln) in
           let right, mr = prune right (right_key :: rn) in
-          join ml mr left right (kept_of ml @ List.map (fun i -> i + wl) (kept_of mr)))
+          join ml mr left right
+            (kept_of ml @ List.map (fun i -> i + wl) (kept_of mr)))
   | Group_by { keys; aggs }, [ input ] ->
       let nk = List.length keys in
       let kept_aggs =
-        List.filter (fun j -> mem_int (nk + j) needed) (List.init (Array.length aggs) Fun.id)
+        List.filter
+          (fun j -> mem_int (nk + j) needed)
+          (List.init (Array.length aggs) Fun.id)
       in
       let used =
         keys
@@ -629,7 +749,9 @@ let rec prune p needed =
   | Window { within; order_by; funcs }, [ input ] ->
       let wi = Array.length input.schema in
       let kept_funcs =
-        List.filter (fun j -> mem_int (wi + j) needed) (List.init (Array.length funcs) Fun.id)
+        List.filter
+          (fun j -> mem_int (wi + j) needed)
+          (List.init (Array.length funcs) Fun.id)
       in
       let used =
         List.filter (fun i -> i < wi) needed
@@ -649,7 +771,8 @@ let rec prune p needed =
           kept_funcs
       in
       node
-        (Window { within = remap m within; order_by; funcs = Array.of_list funcs })
+        (Window
+           { within = remap m within; order_by; funcs = Array.of_list funcs })
         [ input ]
         (kept_of m @ List.map (fun j -> wi + j) kept_funcs)
   | Limit n, [ input ] ->
@@ -661,7 +784,9 @@ let rec prune p needed =
       let kept = List.sort_uniq compare needed in
       let exactly input =
         let input, m = prune input kept in
-        if List.equal Int.equal (kept_of m) kept && Array.length input.schema = List.length kept
+        if
+          List.equal Int.equal (kept_of m) kept
+          && Array.length input.schema = List.length kept
         then input
         else
           let exprs =
@@ -671,7 +796,9 @@ let rec prune p needed =
                 Rexpr.Any (Rexpr.Input (ty, m.(i))))
               kept
           in
-          let schema = Array.of_list (List.map (fun i -> input.schema.(m.(i))) kept) in
+          let schema =
+            Array.of_list (List.map (fun i -> input.schema.(m.(i))) kept)
+          in
           {
             op = Project (Array.of_list exprs);
             schema;
@@ -684,7 +811,9 @@ let rec prune p needed =
       let kept = List.sort_uniq compare (keys @ needed) in
       let exactly input =
         let input, m = prune input kept in
-        if List.equal Int.equal (kept_of m) kept && Array.length input.schema = List.length kept
+        if
+          List.equal Int.equal (kept_of m) kept
+          && Array.length input.schema = List.length kept
         then input
         else
           let exprs =
@@ -694,7 +823,9 @@ let rec prune p needed =
                 Rexpr.Any (Rexpr.Input (ty, m.(i))))
               kept
           in
-          let schema = Array.of_list (List.map (fun i -> input.schema.(m.(i))) kept) in
+          let schema =
+            Array.of_list (List.map (fun i -> input.schema.(m.(i))) kept)
+          in
           {
             op = Project (Array.of_list exprs);
             schema;
@@ -705,7 +836,8 @@ let rec prune p needed =
       let m = Array.make width (-1) in
       List.iteri (fun j i -> m.(i) <- j) kept;
       node (Merge_union (remap m keys)) (List.map exactly inputs) kept
-  | Flat_map { name; inputs; passthrough; outputs; origin; kept; ordinal; f }, [ input ] ->
+  | ( Flat_map { name; inputs; passthrough; outputs; origin; kept; ordinal; f },
+      [ input ] ) ->
       let np = List.length passthrough and nk = List.length kept in
       let pass = Array.of_list passthrough and kept_a = Array.of_list kept in
       let needed = List.sort_uniq compare needed in
@@ -714,14 +846,19 @@ let rec prune p needed =
       let need_ord = ordinal && mem_int (np + nk) needed in
       let used =
         List.map (fun j -> pass.(j)) need_pass
-        @ List.concat_map (fun (Rexpr.Any e) -> Rexpr.inputs e) (Array.to_list inputs)
+        @ List.concat_map
+            (fun (Rexpr.Any e) -> Rexpr.inputs e)
+            (Array.to_list inputs)
       in
       let input, m = prune input used in
       node
         (Flat_map
            {
              name;
-             inputs = Array.map (fun (Rexpr.Any e) -> Rexpr.Any (remap_expr m e)) inputs;
+             inputs =
+               Array.map
+                 (fun (Rexpr.Any e) -> Rexpr.Any (remap_expr m e))
+                 inputs;
              passthrough = List.map (fun j -> m.(pass.(j))) need_pass;
              outputs;
              origin;
@@ -756,11 +893,14 @@ let props_to_string p =
         ^ String.concat " "
             (List.map
                (fun u ->
-                 if List.is_empty u then "(at most one row)" else "(" ^ names p.schema u ^ ")")
+                 if List.is_empty u then "(at most one row)"
+                 else "(" ^ names p.schema u ^ ")")
                p.props.unique);
       ]
   in
-  match sorted @ unique with [] -> "" | l -> "  [" ^ String.concat "; " l ^ "]"
+  match sorted @ unique with
+  | [] -> ""
+  | l -> "  [" ^ String.concat "; " l ^ "]"
 
 let op_to_string p =
   let input_name i = Schema.display (List.hd p.inputs).schema.(i) in
@@ -787,20 +927,25 @@ let op_to_string p =
                 (fun j (Rexpr.Any e) ->
                   let out = Schema.display p.schema.(j) in
                   let e = Rexpr.to_string input_name e in
-                  if String.equal e out then out else p.schema.(j).name ^ " = " ^ e)
+                  if String.equal e out then out
+                  else p.schema.(j).name ^ " = " ^ e)
                 exprs))
   | Sort ks -> "sort by " ^ keys (List.hd p.inputs).schema ks
   | Merge_join { kind; left_keys; right_keys } ->
       let l = List.nth p.inputs 0 and r = List.nth p.inputs 1 in
-      Printf.sprintf "merge %s on %s" (Logical.join_kind_name kind)
+      Printf.sprintf "merge %s on %s"
+        (Logical.join_kind_name kind)
         (String.concat ", "
            (List.map2
               (fun a b ->
-                Schema.display l.schema.(a) ^ " = " ^ Schema.display r.schema.(b))
+                Schema.display l.schema.(a)
+                ^ " = "
+                ^ Schema.display r.schema.(b))
               left_keys right_keys))
   | Lookup_join { kind; left_key; right_key } ->
       let l = List.nth p.inputs 0 and r = List.nth p.inputs 1 in
-      Printf.sprintf "lookup %s on %s = %s" (Logical.join_kind_name kind)
+      Printf.sprintf "lookup %s on %s = %s"
+        (Logical.join_kind_name kind)
         (Schema.display l.schema.(left_key))
         (Schema.display r.schema.(right_key))
   | Group_by { keys = ks; aggs } ->
@@ -810,9 +955,11 @@ let op_to_string p =
            (let seen = ref [] in
             fun (Rexpr.Any_agg a) ->
               match a with
-              | Rexpr.Field { record; index; _ } when mem_int record.uid !seen ->
+              | Rexpr.Field { record; index; _ } when mem_int record.uid !seen
+                ->
                   (* The inputs were shown with the first output of the record. *)
-                  Printf.sprintf "%s(...).%s" record.name (fst record.outputs.(index))
+                  Printf.sprintf "%s(...).%s" record.name
+                    (fst record.outputs.(index))
               | Rexpr.Field { record; _ } ->
                   seen := record.uid :: !seen;
                   Rexpr.agg_to_string input_name a
@@ -822,9 +969,12 @@ let op_to_string p =
   | Window { within; order_by; funcs } ->
       let input = List.hd p.inputs in
       Printf.sprintf "window%s%s: %s"
-        (if List.is_empty within then "" else " within " ^ keys input.schema within)
-        (if List.is_empty order_by then "" else " order_by " ^ String.concat ", " order_by)
-        (outputs (Array.length input.schema)
+        (if List.is_empty within then ""
+         else " within " ^ keys input.schema within)
+        (if List.is_empty order_by then ""
+         else " order_by " ^ String.concat ", " order_by)
+        (outputs
+           (Array.length input.schema)
            (fun (Rexpr.Any_win w) -> Rexpr.win_to_string input_name w)
            (Array.to_list funcs))
   | Limit n -> Printf.sprintf "limit %d" n
@@ -833,9 +983,13 @@ let op_to_string p =
   | Flat_map { name; inputs; outputs; kept; ordinal; _ } ->
       Printf.sprintf "flat_map %s(%s) -> %s%s" name
         (String.concat ", "
-           (Array.to_list (Array.map (fun (Rexpr.Any e) -> Rexpr.to_string input_name e) inputs)))
+           (Array.to_list
+              (Array.map
+                 (fun (Rexpr.Any e) -> Rexpr.to_string input_name e)
+                 inputs)))
         (String.concat ", " (List.map (fun k -> fst outputs.(k)) kept))
-        (if ordinal then " + " ^ p.schema.(Array.length p.schema - 1).name else "")
+        (if ordinal then " + " ^ p.schema.(Array.length p.schema - 1).name
+         else "")
 
 let to_string p =
   let b = Buffer.create 256 in

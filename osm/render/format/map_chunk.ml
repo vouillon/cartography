@@ -5,7 +5,13 @@ type float64s = Container.float64s
 type int32s = Container.int32s
 type box = { min_x : float; min_y : float; max_x : float; max_y : float }
 
-let empty_box = { min_x = infinity; min_y = infinity; max_x = neg_infinity; max_y = neg_infinity }
+let empty_box =
+  {
+    min_x = infinity;
+    min_y = infinity;
+    max_x = neg_infinity;
+    max_y = neg_infinity;
+  }
 
 let union a b =
   {
@@ -16,10 +22,14 @@ let union a b =
   }
 
 let is_empty b = b.min_x >. b.max_x || b.min_y >. b.max_y
-let intersects a b = a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y && b.min_y <=. a.max_y
+
+let intersects a b =
+  a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y
+  && b.min_y <=. a.max_y
 
 let contains a b =
-  a.min_x <=. b.min_x && b.max_x <=. a.max_x && a.min_y <=. b.min_y && b.max_y <=. a.max_y
+  a.min_x <=. b.min_x && b.max_x <=. a.max_x && a.min_y <=. b.min_y
+  && b.max_y <=. a.max_y
 
 type group = {
   cls : int;
@@ -53,8 +63,12 @@ let version = 2
 let max_u16_points = 65_535
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let points t = Array1.dim t.points / 2
-let triangle_count t = Array.fold_left (fun n g -> n + (g.index_count / 3)) 0 t.groups
-let index_get a i = match a with U16 a -> a.{i} | U32 a -> Container.to_u32 a.{i}
+
+let triangle_count t =
+  Array.fold_left (fun n g -> n + (g.index_count / 3)) 0 t.groups
+
+let index_get a i =
+  match a with U16 a -> a.{i} | U32 a -> Container.to_u32 a.{i}
 
 (* ---- Feature info ---- *)
 
@@ -63,14 +77,22 @@ type osm_type = Node | Way | Relation | Sea
 let type_code = function Node -> 0 | Way -> 1 | Relation -> 2 | Sea -> 3
 
 let info ~cls ~bucket ~osm_type ~piece =
-  if cls < 0 || cls > 255 || bucket < 0 || bucket > 15 then invalid_arg "Map_chunk.info";
-  Int32.of_int (cls lor (bucket lsl 8) lor (type_code osm_type lsl 12) lor (Bool.to_int piece lsl 14))
+  if cls < 0 || cls > 255 || bucket < 0 || bucket > 15 then
+    invalid_arg "Map_chunk.info";
+  Int32.of_int
+    (cls lor (bucket lsl 8)
+    lor (type_code osm_type lsl 12)
+    lor (Bool.to_int piece lsl 14))
 
 let info_cls i = Int32.to_int i land 0xff
 let info_bucket i = (Int32.to_int i lsr 8) land 0xf
 
 let info_osm_type i =
-  match (Int32.to_int i lsr 12) land 3 with 0 -> Node | 1 -> Way | 2 -> Relation | _ -> Sea
+  match (Int32.to_int i lsr 12) land 3 with
+  | 0 -> Node
+  | 1 -> Way
+  | 2 -> Relation
+  | _ -> Sea
 
 let info_piece i = (Int32.to_int i lsr 14) land 1 = 1
 
@@ -105,9 +127,14 @@ let to_bytes_with ~blit t =
   done;
   Container.to_bytes_with ~blit ~magic ~version
     [
-      ("chunk", Container.F64 header); ("points", F32 t.points); ("groups", I32 groups);
-      ("tri_topology", Bytes t.coded.topology); ("tri_bits", Bytes t.coded.bits); ("feat_point", I32 t.feat_point);
-      ("feat_info", I32 t.feat_info); ("feat_id", F64 t.feat_id);
+      ("chunk", Container.F64 header);
+      ("points", F32 t.points);
+      ("groups", I32 groups);
+      ("tri_topology", Bytes t.coded.topology);
+      ("tri_bits", Bytes t.coded.bits);
+      ("feat_point", I32 t.feat_point);
+      ("feat_info", I32 t.feat_info);
+      ("feat_id", F64 t.feat_id);
     ]
 
 let to_bytes t = to_bytes_with ~blit:Container.blit_payload t
@@ -122,7 +149,8 @@ let check t =
   (* The groups' index ranges are into the buffer the coded triangles decode to. *)
   let ni = Array.fold_left (fun n g -> n + max 0 g.index_count) 0 t.groups in
   let nf = Array1.dim t.feat_point in
-  if Array1.dim t.feat_info <> nf || Array1.dim t.feat_id <> nf then fail "feature sections differ in length";
+  if Array1.dim t.feat_info <> nf || Array1.dim t.feat_id <> nf then
+    fail "feature sections differ in length";
   let p = ref 0 and i = ref 0 and f = ref 0 in
   Array.iteri
     (fun k g ->
@@ -131,27 +159,42 @@ let check t =
         if h.cls > g.cls || (h.cls = g.cls && h.bucket >= g.bucket) then
           fail "group %d: not sorted or not unique" k
       end;
-      if g.cls < 0 || g.bucket < 0 then fail "group %d: class %d bucket %d" k g.cls g.bucket;
-      if g.point_first <> !p || g.index_first <> !i || g.feature_first <> !f then fail "group %d: ranges not contiguous" k;
-      if g.point_count < 0 || g.index_count < 0 || g.feature_count < 0 then fail "group %d: negative count" k;
+      if g.cls < 0 || g.bucket < 0 then
+        fail "group %d: class %d bucket %d" k g.cls g.bucket;
+      if g.point_first <> !p || g.index_first <> !i || g.feature_first <> !f
+      then fail "group %d: ranges not contiguous" k;
+      if g.point_count < 0 || g.index_count < 0 || g.feature_count < 0 then
+        fail "group %d: negative count" k;
       p := !p + g.point_count;
       i := !i + g.index_count;
       f := !f + g.feature_count;
-      if !p > np || !i > ni || !f > nf then fail "group %d: range out of its section" k;
-      if g.index_count mod 3 <> 0 then fail "group %d: %d indices" k g.index_count;
+      if !p > np || !i > ni || !f > nf then
+        fail "group %d: range out of its section" k;
+      if g.index_count mod 3 <> 0 then
+        fail "group %d: %d indices" k g.index_count;
       for j = g.feature_first to g.feature_first + g.feature_count - 1 do
         let a = Int32.to_int t.feat_point.{j} in
-        let b = if j + 1 < g.feature_first + g.feature_count then Int32.to_int t.feat_point.{j + 1} else g.point_first + g.point_count in
-        if a < g.point_first || b < a || b > g.point_first + g.point_count then fail "feature %d: points %d..%d" j a b;
-        if info_cls t.feat_info.{j} <> g.cls || info_bucket t.feat_info.{j} <> g.bucket then
-          fail "feature %d: class or bucket differs from its group" j
+        let b =
+          if j + 1 < g.feature_first + g.feature_count then
+            Int32.to_int t.feat_point.{j + 1}
+          else g.point_first + g.point_count
+        in
+        if a < g.point_first || b < a || b > g.point_first + g.point_count then
+          fail "feature %d: points %d..%d" j a b;
+        if
+          info_cls t.feat_info.{j} <> g.cls
+          || info_bucket t.feat_info.{j} <> g.bucket
+        then fail "feature %d: class or bucket differs from its group" j
       done)
     t.groups;
-  if !p <> np || !i <> ni || !f <> nf then fail "sections longer than the groups"
+  if !p <> np || !i <> ni || !f <> nf then
+    fail "sections longer than the groups"
 
 (* ---- Reading ---- *)
 
-let older = "a chunk of an older map (explicit, stencil or coded fills): rebuild the map with osmq render-chunks"
+let older =
+  "a chunk of an older map (explicit, stencil or coded fills): rebuild the map \
+   with osmq render-chunks"
 
 let read src =
   let c = Container.read ~older ~magic ~version src in
@@ -174,7 +217,12 @@ let read src =
           feature_count = v 7;
         })
   in
-  let coded = { topology = Container.bytes c "tri_topology"; bits = Container.bytes c "tri_bits" } in
+  let coded =
+    {
+      topology = Container.bytes c "tri_topology";
+      bits = Container.bytes c "tri_bits";
+    }
+  in
   let t =
     {
       tier = int_of_float h.{0};

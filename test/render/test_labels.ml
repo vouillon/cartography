@@ -16,8 +16,9 @@ let check name ok detail =
 
 (* ---- Placement ---- *)
 
-let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false) ?(width = 60.) ?(height = 16.)
-    ?(padding = 2.) ?(repeat = 0.) ?(max_angle = 45.) ?(icon = 0.) ~id ?(text = "t" ^ string_of_int id) xs ys =
+let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
+    ?(width = 60.) ?(height = 16.) ?(padding = 2.) ?(repeat = 0.)
+    ?(max_angle = 45.) ?(icon = 0.) ~id ?(text = "t" ^ string_of_int id) xs ys =
   {
     P.priority;
     osm_type;
@@ -36,7 +37,8 @@ let cand ?(priority = 0) ?(osm_type = 0) ?(piece = 0) ?(cls = 0) ?(line = false)
     ys = Array.of_list ys;
   }
 
-let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) = a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
+let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) =
+  a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
 
 let no_overlaps (placed : P.placed array) =
   let ok = ref true in
@@ -44,7 +46,11 @@ let no_overlaps (placed : P.placed array) =
     (fun i (p : P.placed) ->
       Array.iteri
         (fun j (q : P.placed) ->
-          if i < j then List.iter (fun a -> List.iter (fun b -> if overlap a b then ok := false) q.boxes) p.boxes)
+          if i < j then
+            List.iter
+              (fun a ->
+                List.iter (fun b -> if overlap a b then ok := false) q.boxes)
+              p.boxes)
         placed)
     placed;
   !ok
@@ -54,7 +60,12 @@ let signature cands (placed : P.placed array) =
   Array.to_list placed
   |> List.map (fun (p : P.placed) ->
       let c = cands.(p.cand) in
-      (c.P.osm_type, c.id, c.piece, Float.round (p.x *. 1000.), Float.round (p.y *. 1000.), p.reversed))
+      ( c.P.osm_type,
+        c.id,
+        c.piece,
+        Float.round (p.x *. 1000.),
+        Float.round (p.y *. 1000.),
+        p.reversed ))
   |> List.sort compare
 
 let shuffle rnd a =
@@ -70,19 +81,24 @@ let shuffle rnd a =
 let random_cands rnd n =
   Array.init n (fun i ->
       let line = Random.State.bool rnd in
-      let x = Random.State.float rnd 2000. and y = Random.State.float rnd 2000. in
+      let x = Random.State.float rnd 2000.
+      and y = Random.State.float rnd 2000. in
       let priority = Random.State.int rnd 5 in
-      if line then
+      if line then (
         let k = 2 + Random.State.int rnd 5 in
         let xs = ref [ x ] and ys = ref [ y ] in
         for _ = 2 to k do
           xs := (List.hd !xs +. Random.State.float rnd 300.) :: !xs;
           ys := (List.hd !ys +. Random.State.float rnd 200. -. 100.) :: !ys
         done;
-        cand ~priority ~osm_type:1 ~id:i ~cls:1 ~line:true ~repeat:250. ~width:(40. +. Random.State.float rnd 80.)
+        cand ~priority ~osm_type:1 ~id:i ~cls:1 ~line:true ~repeat:250.
+          ~width:(40. +. Random.State.float rnd 80.)
           ~text:(Printf.sprintf "road %d" (i mod 7))
-          (List.rev !xs) (List.rev !ys)
-      else cand ~priority ~id:i ~width:(20. +. Random.State.float rnd 80.) [ x ] [ y ])
+          (List.rev !xs) (List.rev !ys))
+      else
+        cand ~priority ~id:i
+          ~width:(20. +. Random.State.float rnd 80.)
+          [ x ] [ y ])
 
 let test_placement () =
   let ppu = 1. in
@@ -95,27 +111,40 @@ let test_placement () =
     let s = shuffle rnd cands in
     if signature s (P.place ~ppu s) <> base then same := false
   done;
-  check (Printf.sprintf "placement independent of candidate order (400 candidates, %d placed, 20 shuffles)" (List.length base))
+  check
+    (Printf.sprintf
+       "placement independent of candidate order (400 candidates, %d placed, \
+        20 shuffles)"
+       (List.length base))
     !same "";
   check "placed boxes never overlap" (no_overlaps (P.place ~ppu cands)) "";
   check "some point and some line labels placed"
     (let p = P.place ~ppu cands in
-     Array.exists (fun (q : P.placed) -> cands.(q.cand).line) p && Array.exists (fun (q : P.placed) -> not cands.(q.cand).line) p)
+     Array.exists (fun (q : P.placed) -> cands.(q.cand).line) p
+     && Array.exists (fun (q : P.placed) -> not cands.(q.cand).line) p)
     "";
   (* Priority: of two colliding labels, the higher priority wins; equal priorities: the
      lower id. *)
-  let a = cand ~id:2 ~priority:5 [ 0. ] [ 0. ] and b = cand ~id:1 ~priority:3 [ 10. ] [ 0. ] in
+  let a = cand ~id:2 ~priority:5 [ 0. ] [ 0. ]
+  and b = cand ~id:1 ~priority:3 [ 10. ] [ 0. ] in
   let p = P.place ~ppu [| b; a |] in
-  check "higher priority wins a collision" (Array.length p = 1 && p.(0).cand = 1) "";
+  check "higher priority wins a collision"
+    (Array.length p = 1 && p.(0).cand = 1)
+    "";
   let a = cand ~id:2 [ 0. ] [ 0. ] and b = cand ~id:1 [ 10. ] [ 0. ] in
   let p = P.place ~ppu [| a; b |] in
-  check "equal priority: lower id wins" (Array.length p = 1 && p.(0).cand = 1) "";
+  check "equal priority: lower id wins"
+    (Array.length p = 1 && p.(0).cand = 1)
+    "";
   let a = cand ~id:2 [ 0. ] [ 0. ] and b = cand ~id:1 [ 100. ] [ 0. ] in
-  check "distant labels both placed" (Array.length (P.place ~ppu [| a; b |]) = 2) "";
+  check "distant labels both placed"
+    (Array.length (P.place ~ppu [| a; b |]) = 2)
+    "";
   (* Zoom: collisions are in pixels, so labels that collide at one zoom do not at a higher. *)
   let a = cand ~id:1 [ 0. ] [ 0. ] and b = cand ~id:2 [ 40. ] [ 0. ] in
   check "colliding at ppu 1, apart at ppu 4"
-    (Array.length (P.place ~ppu:1. [| a; b |]) = 1 && Array.length (P.place ~ppu:4. [| a; b |]) = 2)
+    (Array.length (P.place ~ppu:1. [| a; b |]) = 1
+    && Array.length (P.place ~ppu:4. [| a; b |]) = 2)
     "";
   (* Lines: upright, along the path. *)
   let right = cand ~id:1 ~line:true [ 0.; 200. ] [ 0.; 0. ] in
@@ -123,10 +152,15 @@ let test_placement () =
   let p = P.place ~ppu [| right; left |] in
   check "line running rightwards: not reversed; leftwards: reversed"
     (Array.length p = 2
-    && List.for_all (fun (q : P.placed) -> q.reversed = (q.cand = 1)) (Array.to_list p))
+    && List.for_all
+         (fun (q : P.placed) -> q.reversed = (q.cand = 1))
+         (Array.to_list p))
     "";
   check "line label centred on its path"
-    (Array.exists (fun (q : P.placed) -> q.cand = 0 && Float.abs (q.x -. 100.) < 1e-6 && Float.abs q.y < 1e-6) p)
+    (Array.exists
+       (fun (q : P.placed) ->
+         q.cand = 0 && Float.abs (q.x -. 100.) < 1e-6 && Float.abs q.y < 1e-6)
+       p)
     "";
   (* Ribbon: from left to right across the text, on the path. *)
   let q = Array.find_opt (fun (q : P.placed) -> q.cand = 1) p |> Option.get in
@@ -134,52 +168,83 @@ let test_placement () =
   check "ribbon of a reversed label reads left to right, on the path"
     (Array.length r > 2
     && r.(0).px < r.(Array.length r - 1).px
-    && Array.for_all (fun (s : P.strip) -> Float.abs (s.py -. 50.) < 1e-6 && s.ny > 0.99) r
-    && r.(0).u = 0. && r.(Array.length r - 1).u = 1.)
+    && Array.for_all
+         (fun (s : P.strip) -> Float.abs (s.py -. 50.) < 1e-6 && s.ny > 0.99)
+         r
+    && r.(0).u = 0.
+    && r.(Array.length r - 1).u = 1.)
     "";
   (* Too short, too bent. *)
   let short = cand ~id:1 ~line:true ~width:100. [ 0.; 80. ] [ 0.; 0. ] in
-  check "line shorter than its text: skipped" (P.place ~ppu [| short |] = [||]) "";
+  check "line shorter than its text: skipped"
+    (P.place ~ppu [| short |] = [||])
+    "";
   let zigzag =
     cand ~id:1 ~line:true ~width:100.
       (List.init 21 (fun i -> float (i * 10)))
       (List.init 21 (fun i -> if i mod 2 = 0 then 0. else 10.))
   in
-  check "zigzag path (90 degree turns every 10 px): skipped" (P.place ~ppu [| zigzag |] = [||]) "";
+  check "zigzag path (90 degree turns every 10 px): skipped"
+    (P.place ~ppu [| zigzag |] = [||])
+    "";
   let gentle =
     cand ~id:1 ~line:true ~width:100. ~height:16.
       (List.init 21 (fun i -> 300. *. Float.cos (float i *. 0.05)))
       (List.init 21 (fun i -> 300. *. Float.sin (float i *. 0.05)))
   in
-  check "gentle curve (3 degrees per 15 px): placed" (Array.length (P.place ~ppu [| gentle |]) = 1) "";
-  (* Repeat: along a long road, every [repeat] pixels; same texts kept apart. *)
-  let long = cand ~id:1 ~line:true ~width:80. ~repeat:300. [ 0.; 2000. ] [ 0.; 0. ] in
-  let p = P.place ~ppu [| long |] in
-  let xs = Array.map (fun (q : P.placed) -> q.x) p |> Array.to_list |> List.sort compare in
-  check
-    (Printf.sprintf "long road: label repeated (%d times, 300 px apart)" (List.length xs))
-    (List.length xs >= 5
-    && List.for_all2 (fun a b -> Float.abs (b -. a -. 300.) < 1e-6) (List.rev (List.tl (List.rev xs))) (List.tl xs))
+  check "gentle curve (3 degrees per 15 px): placed"
+    (Array.length (P.place ~ppu [| gentle |]) = 1)
     "";
-  let twin = cand ~id:2 ~line:true ~width:80. ~repeat:300. ~text:"t1" [ 0.; 2000. ] [ 40.; 40. ] in
+  (* Repeat: along a long road, every [repeat] pixels; same texts kept apart. *)
+  let long =
+    cand ~id:1 ~line:true ~width:80. ~repeat:300. [ 0.; 2000. ] [ 0.; 0. ]
+  in
+  let p = P.place ~ppu [| long |] in
+  let xs =
+    Array.map (fun (q : P.placed) -> q.x) p
+    |> Array.to_list |> List.sort compare
+  in
+  check
+    (Printf.sprintf "long road: label repeated (%d times, 300 px apart)"
+       (List.length xs))
+    (List.length xs >= 5
+    && List.for_all2
+         (fun a b -> Float.abs (b -. a -. 300.) < 1e-6)
+         (List.rev (List.tl (List.rev xs)))
+         (List.tl xs))
+    "";
+  let twin =
+    cand ~id:2 ~line:true ~width:80. ~repeat:300. ~text:"t1" [ 0.; 2000. ]
+      [ 40.; 40. ]
+  in
   let p = P.place ~ppu [| long; twin |] in
   check "a parallel road of the same name: no copy within the repeat distance"
     (Array.for_all (fun (q : P.placed) -> q.cand = 0) p)
     "";
   let other = { twin with text = "other" } in
   let p = P.place ~ppu [| long; other |] in
-  check "a parallel road of another name 40 px away: placed too" (Array.exists (fun (q : P.placed) -> q.cand = 1) p) "";
+  check "a parallel road of another name 40 px away: placed too"
+    (Array.exists (fun (q : P.placed) -> q.cand = 1) p)
+    "";
   (* Path turns. *)
   let turns = P.path_turns [| 0.; 10.; 10. |] [| 0.; 0.; 10. |] in
-  check "path_turns: a right angle" (match turns with [ (10., a) ] -> Float.abs (a -. 90.) < 1e-9 | _ -> false) "";
+  check "path_turns: a right angle"
+    (match turns with
+    | [ (10., a) ] -> Float.abs (a -. 90.) < 1e-9
+    | _ -> false)
+    "";
   (* Degenerate candidates are skipped, not fatal. *)
   let bad =
     [|
-      cand ~id:1 [] []; cand ~id:2 ~width:0. [ 0. ] [ 0. ]; cand ~id:3 ~line:true [ 0. ] [ 0. ];
+      cand ~id:1 [] [];
+      cand ~id:2 ~width:0. [ 0. ] [ 0. ];
+      cand ~id:3 ~line:true [ 0. ] [ 0. ];
       cand ~id:4 ~line:true [ 0.; 0. ] [ 0.; 0. ];
     |]
   in
-  check "degenerate candidates: no crash" (Array.length (P.place ~ppu bad) <= 1) ""
+  check "degenerate candidates: no crash"
+    (Array.length (P.place ~ppu bad) <= 1)
+    ""
 
 (* ---- The label chunk format ---- *)
 
@@ -199,7 +264,9 @@ let style : Map_labels.style =
   }
 
 let chunk () : Map_labels.t =
-  let texts = [ "Luxembourg"; "Москва"; "القاهرة"; "東京"; "Øresund"; "Ελλάδα" ] in
+  let texts =
+    [ "Luxembourg"; "Москва"; "القاهرة"; "東京"; "Øresund"; "Ελλάδα" ]
+  in
   let labels =
     List.mapi
       (fun i text ->
@@ -218,37 +285,77 @@ let chunk () : Map_labels.t =
       texts
     |> Array.of_list
   in
-  let points = Bigarray.Array1.init Bigarray.float32 Bigarray.c_layout 24 (fun k -> float k *. 0.5) in
-  { tier = 2; origin_x = 1000.; origin_y = -2000.; box = { min_x = 1000.; min_y = -2000.; max_x = 1006.; max_y = -1994. }; labels; points }
+  let points =
+    Bigarray.Array1.init Bigarray.float32 Bigarray.c_layout 24 (fun k ->
+        float k *. 0.5)
+  in
+  {
+    tier = 2;
+    origin_x = 1000.;
+    origin_y = -2000.;
+    box = { min_x = 1000.; min_y = -2000.; max_x = 1006.; max_y = -1994. };
+    labels;
+    points;
+  }
 
 let read_string s = Map_labels.read (Container.source_of_string s)
 
-let raises f = match f () with _ -> false | exception Container.Format_error _ -> true
+let raises f =
+  match f () with _ -> false | exception Container.Format_error _ -> true
 
 let test_format () =
   let c = chunk () in
   let s = Bytes.to_string (Map_labels.to_bytes c) in
   let r = read_string s in
-  check "label chunk round trip (Latin, Cyrillic, Arabic, CJK, Greek; zooms; ids above 2^31)"
-    (r.labels = c.labels && r.tier = c.tier && r.origin_x = c.origin_x && r.box = c.box && r.points = c.points)
+  check
+    "label chunk round trip (Latin, Cyrillic, Arabic, CJK, Greek; zooms; ids \
+     above 2^31)"
+    (r.labels = c.labels && r.tier = c.tier && r.origin_x = c.origin_x
+   && r.box = c.box && r.points = c.points)
     "";
-  check "label chunk to_bytes deterministic" (Bytes.to_string (Map_labels.to_bytes r) = s) "";
+  check "label chunk to_bytes deterministic"
+    (Bytes.to_string (Map_labels.to_bytes r) = s)
+    "";
   check "style floats round trip"
-    (Map_labels.style_of_floats ~name:"x" (Array.get (Map_labels.style_floats style)) = style)
+    (Map_labels.style_of_floats ~name:"x"
+       (Array.get (Map_labels.style_floats style))
+    = style)
     "";
-  let bad name t = check ("label chunk rejected: " ^ name) (raises (fun () -> read_string (Bytes.to_string (Map_labels.to_bytes t)))) "" in
-  let set i f = { c with labels = Array.mapi (fun j l -> if i = j then f l else l) c.labels } in
+  let bad name t =
+    check
+      ("label chunk rejected: " ^ name)
+      (raises (fun () -> read_string (Bytes.to_string (Map_labels.to_bytes t))))
+      ""
+  in
+  let set i f =
+    {
+      c with
+      labels = Array.mapi (fun j l -> if i = j then f l else l) c.labels;
+    }
+  in
   bad "empty text" (set 0 (fun l -> { l with text = "" }));
   bad "invalid UTF-8" (set 1 (fun l -> { l with text = "\xff\xfe" }));
-  bad "truncated UTF-8 sequence" (set 1 (fun l -> { l with text = String.sub "Москва" 0 3 }));
-  bad "points out of range" (set 2 (fun l -> { l with point_first = 11; point_count = 2 }));
+  bad "truncated UTF-8 sequence"
+    (set 1 (fun l -> { l with text = String.sub "Москва" 0 3 }));
+  bad "points out of range"
+    (set 2 (fun l -> { l with point_first = 11; point_count = 2 }));
   bad "no point" (set 2 (fun l -> { l with point_count = 0 }));
-  bad "zooms out of order" (set 2 (fun l -> { l with min_zoom = 5.; max_zoom = 4. }));
+  bad "zooms out of order"
+    (set 2 (fun l -> { l with min_zoom = 5.; max_zoom = 4. }));
   bad "negative class" (set 2 (fun l -> { l with cls = -1 }));
   bad "non-finite point"
-    { c with points = Bigarray.Array1.init Bigarray.float32 Bigarray.c_layout 24 (fun k -> if k = 5 then nan else 0.) };
-  check "class beyond the manifest's: rejected with ~classes" (raises (fun () -> Map_labels.check ~classes:1 c)) "";
-  check "classes within the manifest's: accepted" (not (raises (fun () -> Map_labels.check ~classes:2 c))) "";
+    {
+      c with
+      points =
+        Bigarray.Array1.init Bigarray.float32 Bigarray.c_layout 24 (fun k ->
+            if k = 5 then nan else 0.);
+    };
+  check "class beyond the manifest's: rejected with ~classes"
+    (raises (fun () -> Map_labels.check ~classes:1 c))
+    "";
+  check "classes within the manifest's: accepted"
+    (not (raises (fun () -> Map_labels.check ~classes:2 c)))
+    "";
   (* Truncated files and flipped bytes: an error, never a crash. *)
   let trunc_ok = ref true in
   for n = 0 to String.length s - 1 do
@@ -259,30 +366,46 @@ let test_format () =
         trunc_ok := false;
         Printf.printf "     truncated at %d: %s\n" n (Printexc.to_string e)
   done;
-  check (Printf.sprintf "every truncation (%d) rejected with Format_error" (String.length s)) !trunc_ok "";
+  check
+    (Printf.sprintf "every truncation (%d) rejected with Format_error"
+       (String.length s))
+    !trunc_ok "";
   let rnd = Random.State.make [| 3 |] in
   let crashes = ref 0 in
   for _ = 1 to 2000 do
     let b = Bytes.of_string s in
     for _ = 1 to 1 + Random.State.int rnd 4 do
-      Bytes.set b (Random.State.int rnd (Bytes.length b)) (Char.chr (Random.State.int rnd 256))
+      Bytes.set b
+        (Random.State.int rnd (Bytes.length b))
+        (Char.chr (Random.State.int rnd 256))
     done;
     match read_string (Bytes.to_string b) with
-    | t -> if not (Array.for_all (fun (l : Map_labels.label) -> String.is_valid_utf_8 l.text && l.text <> "") t.labels) then incr crashes
+    | t ->
+        if
+          not
+            (Array.for_all
+               (fun (l : Map_labels.label) ->
+                 String.is_valid_utf_8 l.text && l.text <> "")
+               t.labels)
+        then incr crashes
     | exception Container.Format_error _ -> ()
     | exception e ->
         incr crashes;
         Printf.printf "     %s\n" (Printexc.to_string e)
   done;
-  check "2000 corrupted chunks: valid or Format_error" (!crashes = 0) (string_of_int !crashes);
-  check "wrong magic rejected" (raises (fun () -> read_string ("OSMCHUNK" ^ String.sub s 8 (String.length s - 8)))) ""
+  check "2000 corrupted chunks: valid or Format_error" (!crashes = 0)
+    (string_of_int !crashes);
+  check "wrong magic rejected"
+    (raises (fun () ->
+         read_string ("OSMCHUNK" ^ String.sub s 8 (String.length s - 8))))
+    ""
 
 (* ---- Format 2 ---- *)
 
 (* A body of format 2 written field by field, whatever the values (Map_labels.body_v2
    refuses invalid ones): for malformed bodies. *)
-let raw_body ?(tier = 2) ?(quantum = 1.) ?(ox = 0) ?(oy = 0) ?n ~cls ~prio ~minz ~maxz ~tlen ~pc ~tp ~ids ~anchors ~deltas
-    text =
+let raw_body ?(tier = 2) ?(quantum = 1.) ?(ox = 0) ?(oy = 0) ?n ~cls ~prio ~minz
+    ~maxz ~tlen ~pc ~tp ~ids ~anchors ~deltas text =
   let b = Buffer.create 256 in
   let u = Map_format.Bp32.put_uleb_int b in
   Buffer.add_char b (Char.chr tier);
@@ -297,7 +420,9 @@ let raw_body ?(tier = 2) ?(quantum = 1.) ?(ox = 0) ?(oy = 0) ?n ~cls ~prio ~minz
   List.iter (fun v -> Map_format.Bp32.put_uleb128 b v) ids;
   List.iter
     (fun v ->
-      let s = Map_format.Rice32.encode (Array.of_list (List.map Map_labels.zigzag v)) in
+      let s =
+        Map_format.Rice32.encode (Array.of_list (List.map Map_labels.zigzag v))
+      in
       u (String.length s);
       Buffer.add_string b s)
     [ anchors; deltas ];
@@ -319,23 +444,41 @@ let test_format_v2 () =
     Array.map
       (fun (l : Map_labels.label) ->
         let n = if l.piece mod 2 = 0 then 1 else 3 in
-        let l = { l with id = (if l.piece = 5 then 0x1p53 else l.id); point_first = !next; point_count = n } in
+        let l =
+          {
+            l with
+            id = (if l.piece = 5 then 0x1p53 else l.id);
+            point_first = !next;
+            point_count = n;
+          }
+        in
         next := !next + n;
         l)
       c.labels
   in
   let body = Map_labels.body_v2 ~tier:3 ~quantum:q labels ~xs:gx ~ys:gy in
   let r = Map_labels.read_body_v2 body in
-  let ox = (Array.fold_left min max_int gx + Array.fold_left max min_int gx) asr 1
-  and oy = (Array.fold_left min max_int gy + Array.fold_left max min_int gy) asr 1 in
+  let ox =
+    (Array.fold_left min max_int gx + Array.fold_left max min_int gx) asr 1
+  and oy =
+    (Array.fold_left min max_int gy + Array.fold_left max min_int gy) asr 1
+  in
   let pts_ok = ref true in
   Array.iteri
     (fun i x ->
       let f v = Int32.float_of_bits (Int32.bits_of_float v) in
-      if r.points.{2 * i} <> f (float (x - ox) *. q) || r.points.{(2 * i) + 1} <> f (float (gy.(i) - oy) *. q) then pts_ok := false)
+      if
+        r.points.{2 * i} <> f (float (x - ox) *. q)
+        || r.points.{(2 * i) + 1} <> f (float (gy.(i) - oy) *. q)
+      then pts_ok := false)
     gx;
-  check "label chunk v2: body round trip (fields, texts, ids up to 2^53; grid points to +-2^28, deltas to 2^29)"
-    (r.labels = labels && r.tier = 3 && r.origin_x = float ox *. q && r.origin_y = float oy *. q && !pts_ok)
+  check
+    "label chunk v2: body round trip (fields, texts, ids up to 2^53; grid \
+     points to +-2^28, deltas to 2^29)"
+    (r.labels = labels && r.tier = 3
+    && r.origin_x = float ox *. q
+    && r.origin_y = float oy *. q
+    && !pts_ok)
     "";
   check "label chunk v2: body deterministic (its labels read, written again)"
     (Map_labels.body_v2 ~tier:3 ~quantum:q r.labels ~xs:gx ~ys:gy = body)
@@ -344,8 +487,10 @@ let test_format_v2 () =
     let b = r.box in
     let ok = ref true in
     for i = 0 to 11 do
-      let x = r.origin_x +. r.points.{2 * i} and y = r.origin_y +. r.points.{(2 * i) + 1} in
-      if x < b.min_x || x > b.max_x || y < b.min_y || y > b.max_y then ok := false
+      let x = r.origin_x +. r.points.{2 * i}
+      and y = r.origin_y +. r.points.{(2 * i) + 1} in
+      if x < b.min_x || x > b.max_x || y < b.min_y || y > b.max_y then
+        ok := false
     done;
     !ok && b.min_x = r.origin_x +. r.points.{2 * 4}
   in
@@ -355,46 +500,89 @@ let test_format_v2 () =
   Map_format.Rice32.For_testing.int_bits := 31;
   let r31 = Map_labels.read_body_v2 body in
   Map_format.Rice32.For_testing.int_bits := saved;
-  check "label chunk v2: read with 31-bit Rice values" (r31.labels = r.labels) "";
-  let refused f = match f () with _ -> false | exception Invalid_argument _ -> true in
-  check "label chunk v2: writer refuses a coordinate of 2^28, a negative id, points out of order"
-    (refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q labels ~xs:(Array.map (fun v -> if v = lim then lim + 1 else v) gx) ~ys:gy)
-    && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q (Array.map (fun (l : Map_labels.label) -> { l with id = -1. }) labels) ~xs:gx ~ys:gy)
-    && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q (Array.map (fun (l : Map_labels.label) -> { l with point_first = 0 }) labels) ~xs:gx ~ys:gy))
+  check "label chunk v2: read with 31-bit Rice values" (r31.labels = r.labels)
+    "";
+  let refused f =
+    match f () with _ -> false | exception Invalid_argument _ -> true
+  in
+  check
+    "label chunk v2: writer refuses a coordinate of 2^28, a negative id, \
+     points out of order"
+    (refused (fun () ->
+         Map_labels.body_v2 ~tier:3 ~quantum:q labels
+           ~xs:(Array.map (fun v -> if v = lim then lim + 1 else v) gx)
+           ~ys:gy)
+    && refused (fun () ->
+        Map_labels.body_v2 ~tier:3 ~quantum:q
+          (Array.map (fun (l : Map_labels.label) -> { l with id = -1. }) labels)
+          ~xs:gx ~ys:gy)
+    && refused (fun () ->
+        Map_labels.body_v2 ~tier:3 ~quantum:q
+          (Array.map
+             (fun (l : Map_labels.label) -> { l with point_first = 0 })
+             labels)
+          ~xs:gx ~ys:gy))
     "";
   (* Points of interest: an empty text only for a class with an icon. *)
   let icons = [| -1; 0 |] in
-  let empty = Array.map (fun (l : Map_labels.label) -> if l.cls = 1 then { l with text = "" } else l) labels in
+  let empty =
+    Array.map
+      (fun (l : Map_labels.label) ->
+        if l.cls = 1 then { l with text = "" } else l)
+      labels
+  in
   let eb = Map_labels.body_v2 ~icons ~tier:3 ~quantum:q empty ~xs:gx ~ys:gy in
   let er = Map_labels.read_body_v2 ~icons eb in
-  check "label chunk v2: empty texts of a class with an icon written and read back"
+  check
+    "label chunk v2: empty texts of a class with an icon written and read back"
     (er.labels = empty
     && raises (fun () -> Map_labels.read_body_v2 eb)
     && raises (fun () -> Map_labels.read_body_v2 ~icons:[| 0; -1 |] eb)
-    && refused (fun () -> Map_labels.body_v2 ~tier:3 ~quantum:q empty ~xs:gx ~ys:gy)
+    && refused (fun () ->
+        Map_labels.body_v2 ~tier:3 ~quantum:q empty ~xs:gx ~ys:gy)
     && raises (fun () -> Map_labels.check ~icons:[| -1 |] er))
     "";
   (* Stored: the header, then the body deflated. *)
-  let stored = Map_labels.stored_v2 ~body ~deflated:(Osm_render.Deflate.deflate_raw ~level:6 body) in
+  let stored =
+    Map_labels.stored_v2 ~body
+      ~deflated:(Osm_render.Deflate.deflate_raw ~level:6 body)
+  in
   let src s = Container.source_of_string s in
-  check "label chunk v2: stored round trip (deflate, inflate), read_any of both versions"
+  check
+    "label chunk v2: stored round trip (deflate, inflate), read_any of both \
+     versions"
     (Map_labels.stored_version (src stored) = 2
     && (Map_labels.read_v2 ~inflate (src stored)).labels = labels
     && (Map_labels.read_any ~inflate (src stored)).labels = labels
-    && (Map_labels.read_any (src (Bytes.to_string (Map_labels.to_bytes c)))).labels = c.labels)
+    && (Map_labels.read_any (src (Bytes.to_string (Map_labels.to_bytes c))))
+         .labels = c.labels)
     "";
-  check "label chunk v2: read_any without inflate refused" (raises (fun () -> Map_labels.read_any (src stored))) "";
+  check "label chunk v2: read_any without inflate refused"
+    (raises (fun () -> Map_labels.read_any (src stored)))
+    "";
   (* Malformed bodies. *)
-  let one ?tier ?quantum ?ox ?oy ?n ?(cls = [ 0 ]) ?(prio = [ 5 ]) ?(minz = [ 100 ]) ?(maxz = [ 10000 ]) ?(tlen = [ 1 ])
-      ?(pc = [ 2 ]) ?(tp = [ 4 ]) ?(ids = [ 7L ]) ?(anchors = [ 1; 2 ]) ?(deltas = [ 3; -4 ]) ?(text = "A") () =
-    raw_body ?tier ?quantum ?ox ?oy ?n ~cls ~prio ~minz ~maxz ~tlen ~pc ~tp ~ids ~anchors ~deltas text
+  let one ?tier ?quantum ?ox ?oy ?n ?(cls = [ 0 ]) ?(prio = [ 5 ])
+      ?(minz = [ 100 ]) ?(maxz = [ 10000 ]) ?(tlen = [ 1 ]) ?(pc = [ 2 ])
+      ?(tp = [ 4 ]) ?(ids = [ 7L ]) ?(anchors = [ 1; 2 ]) ?(deltas = [ 3; -4 ])
+      ?(text = "A") () =
+    raw_body ?tier ?quantum ?ox ?oy ?n ~cls ~prio ~minz ~maxz ~tlen ~pc ~tp ~ids
+      ~anchors ~deltas text
   in
   check "label chunk v2: a hand-written body reads"
     (match Map_labels.read_body_v2 (one ()) with
-    | t -> Array.length t.labels = 1 && t.labels.(0).piece = 1 && t.labels.(0).max_zoom = infinity && t.labels.(0).point_count = 2
+    | t ->
+        Array.length t.labels = 1
+        && t.labels.(0).piece = 1
+        && t.labels.(0).max_zoom = infinity
+        && t.labels.(0).point_count = 2
     | exception _ -> false)
     "";
-  let bad name s = check ("label chunk v2 rejected: " ^ name) (raises (fun () -> Map_labels.read_body_v2 s)) "" in
+  let bad name s =
+    check
+      ("label chunk v2 rejected: " ^ name)
+      (raises (fun () -> Map_labels.read_body_v2 s))
+      ""
+  in
   bad "quantum 0" (one ~quantum:0. ());
   bad "quantum NaN" (one ~quantum:nan ());
   bad "negative quantum" (one ~quantum:(-1.) ());
@@ -427,14 +615,22 @@ let test_format_v2 () =
   in
   let trunc_ok = ref true in
   for k = 0 to String.length body - 1 do
-    if not (raises (fun () -> Map_labels.read_body_v2 (String.sub body 0 k))) then trunc_ok := false
+    if not (raises (fun () -> Map_labels.read_body_v2 (String.sub body 0 k)))
+    then trunc_ok := false
   done;
-  check (Printf.sprintf "label chunk v2: every truncation of the body (%d) rejected with Format_error" (String.length body)) !trunc_ok "";
+  check
+    (Printf.sprintf
+       "label chunk v2: every truncation of the body (%d) rejected with \
+        Format_error"
+       (String.length body))
+    !trunc_ok "";
   let rnd = Random.State.make [| 7 |] in
   let corrupt s =
     let b = Bytes.of_string s in
     for _ = 1 to 1 + Random.State.int rnd 4 do
-      Bytes.set b (Random.State.int rnd (Bytes.length b)) (Char.chr (Random.State.int rnd 256))
+      Bytes.set b
+        (Random.State.int rnd (Bytes.length b))
+        (Char.chr (Random.State.int rnd 256))
     done;
     Bytes.to_string b
   in
@@ -442,51 +638,87 @@ let test_format_v2 () =
   for _ = 1 to 2000 do
     if total Map_labels.read_body_v2 (corrupt body) then incr ok
   done;
-  check "label chunk v2: 2000 corrupted bodies: valid or Format_error" (!ok = 2000) (string_of_int (2000 - !ok));
+  check "label chunk v2: 2000 corrupted bodies: valid or Format_error"
+    (!ok = 2000)
+    (string_of_int (2000 - !ok));
   (* The stored chunk: header, length and deflate stream. *)
   let read s = Map_labels.read_v2 ~inflate (src s) in
   let trunc_ok = ref true in
   for k = 0 to String.length stored - 1 do
-    if not (raises (fun () -> read (String.sub stored 0 k))) then trunc_ok := false
+    if not (raises (fun () -> read (String.sub stored 0 k))) then
+      trunc_ok := false
   done;
-  check (Printf.sprintf "label chunk v2: every truncation of the stored chunk (%d) rejected" (String.length stored)) !trunc_ok "";
+  check
+    (Printf.sprintf
+       "label chunk v2: every truncation of the stored chunk (%d) rejected"
+       (String.length stored))
+    !trunc_ok "";
   let with_length n =
     let b = Buffer.create 16 in
     Map_format.Bp32.put_uleb_int b n;
     let pos = ref 12 in
     ignore (Map_format.Bp32.get_uleb_int stored ~pos);
-    String.sub stored 0 12 ^ Buffer.contents b ^ String.sub stored !pos (String.length stored - !pos)
+    String.sub stored 0 12 ^ Buffer.contents b
+    ^ String.sub stored !pos (String.length stored - !pos)
   in
-  let z = String.length stored - 12 - String.length (let b = Buffer.create 4 in Map_format.Bp32.put_uleb_int b (String.length body); Buffer.contents b) in
-  check "label chunk v2 rejected: inflated length one more, one less, over 1032 times the stream"
+  let z =
+    String.length stored - 12
+    - String.length
+        (let b = Buffer.create 4 in
+         Map_format.Bp32.put_uleb_int b (String.length body);
+         Buffer.contents b)
+  in
+  check
+    "label chunk v2 rejected: inflated length one more, one less, over 1032 \
+     times the stream"
     (raises (fun () -> read (with_length (String.length body + 1)))
     && raises (fun () -> read (with_length (String.length body - 1)))
-    && raises (fun () -> Map_labels.deflated_v2 (src (with_length ((1032 * z) + 1))))
-    && not (raises (fun () -> Map_labels.deflated_v2 (src (with_length (1032 * z))))))
+    && raises (fun () ->
+        Map_labels.deflated_v2 (src (with_length ((1032 * z) + 1))))
+    && not
+         (raises (fun () ->
+              Map_labels.deflated_v2 (src (with_length (1032 * z))))))
     "";
-  check "label chunk v2 rejected: a byte after the deflate stream" (raises (fun () -> read (stored ^ "\000"))) "";
+  check "label chunk v2 rejected: a byte after the deflate stream"
+    (raises (fun () -> read (stored ^ "\000")))
+    "";
   check "label chunk v2 rejected: version 3, magic"
-    (raises (fun () -> read (String.sub stored 0 8 ^ "\003" ^ String.sub stored 9 (String.length stored - 9)))
-    && raises (fun () -> read ("OSMCHUNK" ^ String.sub stored 8 (String.length stored - 8))))
+    (raises (fun () ->
+         read
+           (String.sub stored 0 8 ^ "\003"
+           ^ String.sub stored 9 (String.length stored - 9)))
+    && raises (fun () ->
+        read ("OSMCHUNK" ^ String.sub stored 8 (String.length stored - 8))))
     "";
   let ok = ref 0 in
   for _ = 1 to 2000 do
     if total read (corrupt stored) then incr ok
   done;
-  check "label chunk v2: 2000 corrupted stored chunks: valid or Format_error" (!ok = 2000) (string_of_int (2000 - !ok))
+  check "label chunk v2: 2000 corrupted stored chunks: valid or Format_error"
+    (!ok = 2000)
+    (string_of_int (2000 - !ok))
 
 (* ---- Label classes and texts ---- *)
 
 let test_style () =
   let open Osm_render in
-  let major = Label_style.index "road_major" and city = Label_style.index "city" in
+  let major = Label_style.index "road_major"
+  and city = Label_style.index "city" in
   let text cls tags = Label_style.text ~cls tags in
   check "motorway: ref first"
-    (text major [ ("highway", "motorway"); ("ref", "A 1"); ("name", "Autoroute du Soleil") ] = Some "A 1")
+    (text major
+       [
+         ("highway", "motorway"); ("ref", "A 1"); ("name", "Autoroute du Soleil");
+       ]
+    = Some "A 1")
     "";
-  check "motorway with several refs: the first" (text major [ ("highway", "motorway"); ("ref", "A 6;E 15") ] = Some "A 6") "";
+  check "motorway with several refs: the first"
+    (text major [ ("highway", "motorway"); ("ref", "A 6;E 15") ] = Some "A 6")
+    "";
   check "trunk: name first, else ref"
-    (text major [ ("highway", "trunk"); ("ref", "N 7"); ("name", "Route Nationale") ] = Some "Route Nationale"
+    (text major
+       [ ("highway", "trunk"); ("ref", "N 7"); ("name", "Route Nationale") ]
+     = Some "Route Nationale"
     && text major [ ("highway", "trunk"); ("ref", "N 7") ] = Some "N 7")
     "";
   check "name trimmed; blank or invalid UTF-8: none"
@@ -496,35 +728,46 @@ let test_style () =
     && text city [] = None)
     "";
   check "name used as is (no name:xx)"
-    (text city [ ("name", "Lëtzebuerg"); ("name:fr", "Luxembourg") ] = Some "Lëtzebuerg")
+    (text city [ ("name", "Lëtzebuerg"); ("name:fr", "Luxembourg") ]
+    = Some "Lëtzebuerg")
     "";
   check "place classes"
     (Label_style.place_class [ ("place", "city") ] = Some city
-    && Label_style.place_class [ ("place", "quarter") ] = Some (Label_style.index "suburb")
+    && Label_style.place_class [ ("place", "quarter") ]
+       = Some (Label_style.index "suburb")
     && Label_style.place_class [ ("place", "farm") ] = None)
     "";
   let p pop = Label_style.place_priority ~cls:city [ ("population", pop) ] in
-  check "larger population, higher priority; capitals higher" (p "100000" > p "1000" && p "x" = p "0"
+  check "larger population, higher priority; capitals higher"
+    (p "100000" > p "1000"
+    && p "x" = p "0"
     && Label_style.place_priority ~cls:city [ ("capital", "yes") ] > p "0")
     "";
   check "capital cities from zoom 4"
     (Label_style.place_min_zoom ~cls:city [ ("capital", "yes") ] = 4.
-    && Label_style.place_min_zoom ~cls:city [] = Label_style.classes.(city).min_zoom)
+    && Label_style.place_min_zoom ~cls:city []
+       = Label_style.classes.(city).min_zoom)
     "";
   let water = Label_style.index "water" in
   check "larger areas from lower zooms"
-    (Label_style.area_min_zoom ~cls:water ~area_m2:1e10 < Label_style.area_min_zoom ~cls:water ~area_m2:1e5)
+    (Label_style.area_min_zoom ~cls:water ~area_m2:1e10
+    < Label_style.area_min_zoom ~cls:water ~area_m2:1e5)
     "";
   check "styles: one per class, names unique"
     (let s = Label_style.styles () in
      Array.length s = Label_style.count
-     && List.length (List.sort_uniq compare (Array.to_list (Array.map (fun (s : Map_labels.style) -> s.name) s))) = Array.length s)
+     && List.length
+          (List.sort_uniq compare
+             (Array.to_list
+                (Array.map (fun (s : Map_labels.style) -> s.name) s)))
+        = Array.length s)
     ""
 
 (* Density: isolation zooms of places. *)
 let test_isolation () =
   let open Osm_render in
-  let p ?(priority = 100) ?(floor = 9.) ?(latest = 12.) ?(until = infinity) id x y =
+  let p ?(priority = 100) ?(floor = 9.) ?(latest = 12.) ?(until = infinity) id x
+      y =
     { Labels.id; priority; floor; latest; until; x; y }
   in
   (* Metres per pixel at zoom 0 and the distance of [isolation_px] at a zoom. *)
@@ -538,26 +781,52 @@ let test_isolation () =
     Array.of_list
       (towns
       @ [
-          p ~priority:200 2 100_000. 0.; p ~priority:200 3 (at 10.5) 0.; p ~priority:200 4 0. 1.;
+          p ~priority:200 2 100_000. 0.;
+          p ~priority:200 3 (at 10.5) 0.;
+          p ~priority:200 4 0. 1.;
           p ~priority:150 5 (at 10.5 +. (at 11.2 *. 0.99)) 0.;
         ])
   in
   let z = Labels.isolate ps in
-  let ok = z.(0) = 7. && z.(1) = 9. && z.(2) = 10.5 && z.(3) = 12. && z.(4) > 11.2 && z.(4) <= 11.25 in
-  check "isolation: floor when alone, from the zoom of separation near a place shown, latest at most" ok
+  let ok =
+    z.(0) = 7.
+    && z.(1) = 9.
+    && z.(2) = 10.5
+    && z.(3) = 12.
+    && z.(4) > 11.2
+    && z.(4) <= 11.25
+  in
+  check
+    "isolation: floor when alone, from the zoom of separation near a place \
+     shown, latest at most"
+    ok
     (String.concat " " (Array.to_list (Array.map string_of_float z)));
   (* A neighbour of higher priority shown only from zoom 11 does not hold back a place
      separated from it by zoom 10. *)
-  let late = Labels.isolate [| p ~priority:500 ~floor:11. ~latest:11. 1 0. 0.; p 2 (at 10.) 0. |] in
-  check "isolation: a neighbour shown later does not count" (late.(1) = 9.) (string_of_float late.(1));
+  let late =
+    Labels.isolate
+      [| p ~priority:500 ~floor:11. ~latest:11. 1 0. 0.; p 2 (at 10.) 0. |]
+  in
+  check "isolation: a neighbour shown later does not count"
+    (late.(1) = 9.)
+    (string_of_float late.(1));
   (* A neighbour gone (max_zoom 10) holds a place back until then only. *)
-  let gone = Labels.isolate [| p ~priority:500 ~floor:7. ~latest:7. ~until:10. 1 0. 0.; p 2 (at 11.) 0. |] in
-  check "isolation: a neighbour hidden from its max_zoom holds back until then" (gone.(1) = 10.) (string_of_float gone.(1));
+  let gone =
+    Labels.isolate
+      [|
+        p ~priority:500 ~floor:7. ~latest:7. ~until:10. 1 0. 0.; p 2 (at 11.) 0.;
+      |]
+  in
+  check "isolation: a neighbour hidden from its max_zoom holds back until then"
+    (gone.(1) = 10.)
+    (string_of_float gone.(1));
   (* Independent of the order of the input. *)
   let rnd = Random.State.make [| 3 |] in
   let many =
     Array.init 300 (fun i ->
-        p ~priority:(Random.State.int rnd 5) ~floor:9. ~latest:12. i (Random.State.float rnd 50_000.) (Random.State.float rnd 50_000.))
+        p ~priority:(Random.State.int rnd 5) ~floor:9. ~latest:12. i
+          (Random.State.float rnd 50_000.)
+          (Random.State.float rnd 50_000.))
   in
   let base = Labels.isolate many in
   let ok = ref true in
@@ -569,7 +838,6 @@ let test_isolation () =
     Array.iteri (fun k i -> if z.(k) <> base.(i) then ok := false) perm
   done;
   check "isolation: independent of the order of the places" !ok ""
-
 
 (* ---- The placement chain (hysteresis) ---- *)
 
@@ -587,7 +855,10 @@ let test_chain () =
   let all c = Option.get (P.advance c top ~continue:(fun () -> true)) in
   let reference = P.chain ~base cands zooms in
   ignore (all reference : P.placed array);
-  let steps c = List.init (top + 1) (fun k -> signature cands (Option.get (P.advance c k ~continue:(fun () -> false)))) in
+  let steps c =
+    List.init (top + 1) (fun k ->
+        signature cands (Option.get (P.advance c k ~continue:(fun () -> false))))
+  in
   let ref_steps = steps reference in
   (* The work cut anywhere: [continue] false every [m] calls. *)
   let cut m =
@@ -596,7 +867,10 @@ let test_chain () =
       match
         P.advance c top ~continue:(fun () ->
             incr calls;
-            if !calls mod m = 0 then (incr stops; false) else true)
+            if !calls mod m = 0 then (
+              incr stops;
+              false)
+            else true)
       with
       | Some _ -> ()
       | None -> loop ()
@@ -607,7 +881,10 @@ let test_chain () =
   List.iter
     (fun m ->
       let s, stops = cut m in
-      check (Printf.sprintf "chain: cut every %d checks (%d cuts), same steps" m stops) (s = ref_steps) "")
+      check
+        (Printf.sprintf "chain: cut every %d checks (%d cuts), same steps" m
+           stops)
+        (s = ref_steps) "")
     [ 1; 2; 7; 50 ];
   (* Past its deadline, a call finishes at most one step (the slices stay short). *)
   let c = P.chain ~base cands zooms and calls = ref 0 and bounded = ref true in
@@ -622,13 +899,21 @@ let test_chain () =
   in
   loop ();
   check
-    (Printf.sprintf "chain: past the deadline, at most one step per call (%d calls for %d steps)" !calls (top + 1))
-    (!bounded && !calls > top) "";
+    (Printf.sprintf
+       "chain: past the deadline, at most one step per call (%d calls for %d \
+        steps)"
+       !calls (top + 1))
+    (!bounded && !calls > top)
+    "";
   (* Order of the candidates: a shuffled array gives the same labels at every step. *)
   let ok = ref true in
   for _ = 1 to 5 do
     let perm = shuffle rnd (Array.init n Fun.id) in
-    let c = P.chain ~base (Array.map (fun i -> cands.(i)) perm) (Array.map (fun i -> zooms.(i)) perm) in
+    let c =
+      P.chain ~base
+        (Array.map (fun i -> cands.(i)) perm)
+        (Array.map (fun i -> zooms.(i)) perm)
+    in
     ignore (all c : P.placed array);
     for k = 0 to top do
       let s =
@@ -639,25 +924,44 @@ let test_chain () =
       if s <> List.nth ref_steps k then ok := false
     done
   done;
-  check "chain: independent of the order of the candidates (5 shuffles, 17 steps)" !ok "";
+  check
+    "chain: independent of the order of the candidates (5 shuffles, 17 steps)"
+    !ok "";
   (* The zooms visited: asking step 9 first, then 3, then 16, gives the same steps. *)
   let c = P.chain ~base cands zooms in
-  let visit k = signature cands (Option.get (P.advance c k ~continue:(fun () -> true))) in
-  check "chain: independent of the zooms visited before" (visit 9 = List.nth ref_steps 9 && visit 3 = List.nth ref_steps 3 && visit 16 = List.nth ref_steps 16) "";
+  let visit k =
+    signature cands (Option.get (P.advance c k ~continue:(fun () -> true)))
+  in
+  check "chain: independent of the zooms visited before"
+    (visit 9 = List.nth ref_steps 9
+    && visit 3 = List.nth ref_steps 3
+    && visit 16 = List.nth ref_steps 16)
+    "";
   (* Hysteresis: a point label placed at step k and eligible at k + 1 stays. *)
   let kept = ref true and grew = ref 0 in
   for k = 0 to top - 1 do
     let ids p = Array.to_list p |> List.map (fun (q : P.placed) -> q.cand) in
     let a = ids (Option.get (P.advance reference k ~continue:(fun () -> false)))
-    and b = ids (Option.get (P.advance reference (k + 1) ~continue:(fun () -> false))) in
+    and b =
+      ids (Option.get (P.advance reference (k + 1) ~continue:(fun () -> false)))
+    in
     if List.length b > List.length a then incr grew;
     List.iter
       (fun i ->
         let _, hi = zooms.(i) in
-        if (not cands.(i).P.line) && hi > P.step_zoom ~base (k + 1) && not (List.mem i b) then kept := false)
+        if
+          (not cands.(i).P.line)
+          && hi > P.step_zoom ~base (k + 1)
+          && not (List.mem i b)
+        then kept := false)
       a
   done;
-  check (Printf.sprintf "chain: point labels never removed by zooming in (%d of %d steps add labels)" !grew top) !kept "";
+  check
+    (Printf.sprintf
+       "chain: point labels never removed by zooming in (%d of %d steps add \
+        labels)"
+       !grew top)
+    !kept "";
   (* Line labels: once per candidate when it does not repeat, and most of those kept
      from a step to the next stay where they were (same arc length). *)
   let once = ref true and kept_lines = ref 0 and moved_lines = ref 0 in
@@ -667,40 +971,69 @@ let test_chain () =
     Array.iter
       (fun (q : P.placed) ->
         let c = cands.(q.cand) in
-        if c.P.line && c.repeat <= 0. && Hashtbl.mem seen q.cand then once := false;
+        if c.P.line && c.repeat <= 0. && Hashtbl.mem seen q.cand then
+          once := false;
         Hashtbl.replace seen q.cand ())
       p;
     if k > 0 then begin
-      let prev = Option.get (P.advance reference (k - 1) ~continue:(fun () -> false)) in
+      let prev =
+        Option.get (P.advance reference (k - 1) ~continue:(fun () -> false))
+      in
       Array.iter
         (fun (q : P.placed) ->
           if cands.(q.cand).P.line then
-            if Array.exists (fun (o : P.placed) -> o.cand = q.cand && Float.abs (o.s -. q.s) < 1e-6) p then incr kept_lines
-            else if Array.exists (fun (o : P.placed) -> o.cand = q.cand) p then incr moved_lines)
+            if
+              Array.exists
+                (fun (o : P.placed) ->
+                  o.cand = q.cand && Float.abs (o.s -. q.s) < 1e-6)
+                p
+            then incr kept_lines
+            else if Array.exists (fun (o : P.placed) -> o.cand = q.cand) p then
+              incr moved_lines)
         prev
     end
   done;
   check
-    (Printf.sprintf "chain: line labels kept in place from step to step (%d kept, %d moved)" !kept_lines !moved_lines)
-    (!kept_lines > 10 * !moved_lines) "";
-  let lone = cand ~id:9000 ~line:true ~width:40. ~text:"lone" [ 0.; 400.; 800. ] [ 0.; 0.; 0. ] in
+    (Printf.sprintf
+       "chain: line labels kept in place from step to step (%d kept, %d moved)"
+       !kept_lines !moved_lines)
+    (!kept_lines > 10 * !moved_lines)
+    "";
+  let lone =
+    cand ~id:9000 ~line:true ~width:40. ~text:"lone" [ 0.; 400.; 800. ]
+      [ 0.; 0.; 0. ]
+  in
   let lc = P.chain ~base:13. [| lone |] [| (13., infinity) |] in
   let all_once = ref true in
   for k = 0 to 12 do
-    if Array.length (Option.get (P.advance lc k ~continue:(fun () -> true))) > 1 then all_once := false
+    if Array.length (Option.get (P.advance lc k ~continue:(fun () -> true))) > 1
+    then all_once := false
   done;
-  check "chain: a line label without repeat placed once at every step" (!once && !all_once) "";
+  check "chain: a line label without repeat placed once at every step"
+    (!once && !all_once) "";
   (* Step 0 is the plain placement of what is eligible at the base zoom. *)
-  let elig = List.filter (fun i -> fst zooms.(i) < base +. P.step && snd zooms.(i) > base) (List.init n Fun.id) in
+  let elig =
+    List.filter
+      (fun i -> fst zooms.(i) < base +. P.step && snd zooms.(i) > base)
+      (List.init n Fun.id)
+  in
   let sub = Array.of_list (List.map (fun i -> cands.(i)) elig) in
   let p0 = P.place ~ppu:(Mercator.pixels_per_unit ~zoom:base) sub in
   let s0 =
-    Array.to_list p0 |> List.map (fun (p : P.placed) -> { p with cand = List.nth elig p.cand; boxes = [] }) |> Array.of_list
-    |> signature cands
+    Array.to_list p0
+    |> List.map (fun (p : P.placed) ->
+        { p with cand = List.nth elig p.cand; boxes = [] })
+    |> Array.of_list |> signature cands
   in
-  check "chain: step 0 is the placement at the base zoom" (s0 = List.hd ref_steps) "";
-  check "chain: level" (P.level ~base 13. = 0 && P.level ~base 12.5 = 0 && P.level ~base 13.74 = 2 && P.level ~base 13.75 = 3) ""
-
+  check "chain: step 0 is the placement at the base zoom"
+    (s0 = List.hd ref_steps)
+    "";
+  check "chain: level"
+    (P.level ~base 13. = 0
+    && P.level ~base 12.5 = 0
+    && P.level ~base 13.74 = 2
+    && P.level ~base 13.75 = 3)
+    ""
 
 (* The second pass (points of interest, December 12, 2026): a chain [under] another. The
    labels of the first chain are exactly those it places alone, at every step, however
@@ -718,14 +1051,23 @@ let test_two_pass () =
   in
   let pois =
     Array.init np (fun i ->
-        let x = Random.State.float rnd 2000. and y = Random.State.float rnd 2000. in
+        let x = Random.State.float rnd 2000.
+        and y = Random.State.float rnd 2000. in
         let named = Random.State.int rnd 4 > 0 in
-        cand ~priority:(Random.State.int rnd 1000) ~osm_type:(Random.State.int rnd 2) ~id:(10_000 + i) ~cls:(2 + Random.State.int rnd 4)
-          ~padding:1. ~icon:15. ~width:(if named then 20. +. Random.State.float rnd 80. else 0.) ~height:(if named then 21.5 else 0.)
+        cand
+          ~priority:(Random.State.int rnd 1000)
+          ~osm_type:(Random.State.int rnd 2) ~id:(10_000 + i)
+          ~cls:(2 + Random.State.int rnd 4)
+          ~padding:1. ~icon:15.
+          ~width:(if named then 20. +. Random.State.float rnd 80. else 0.)
+          ~height:(if named then 21.5 else 0.)
           ~text:(if named then Printf.sprintf "poi %d" i else "")
           [ x ] [ y ])
   in
-  let poi_zooms = Array.init np (fun _ -> ([| 13.5; 14.5; 15.5 |].(Random.State.int rnd 3), infinity)) in
+  let poi_zooms =
+    Array.init np (fun _ ->
+        ([| 13.5; 14.5; 15.5 |].(Random.State.int rnd 3), infinity))
+  in
   let base = 13. and top = 16 in
   let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
   let reference = P.chain ~base cands zooms in
@@ -736,7 +1078,13 @@ let test_two_pass () =
     let pc = P.chain ~under:c ~base pois poi_zooms in
     let calls = ref 0 in
     let rec loop () =
-      match P.advance pc top ~continue:(fun () -> incr calls; m = 0 || !calls mod m <> 0) with Some _ -> () | None -> loop ()
+      match
+        P.advance pc top ~continue:(fun () ->
+            incr calls;
+            m = 0 || !calls mod m <> 0)
+      with
+      | Some _ -> ()
+      | None -> loop ()
     in
     loop ();
     (c, pc)
@@ -744,79 +1092,152 @@ let test_two_pass () =
   List.iter
     (fun m ->
       let c, _ = two m in
-      check (Printf.sprintf "two passes (cut every %d checks): the first chain's labels as alone, at every step" m)
-        (List.init (top + 1) (step c) = ref_steps) "")
+      check
+        (Printf.sprintf
+           "two passes (cut every %d checks): the first chain's labels as \
+            alone, at every step"
+           m)
+        (List.init (top + 1) (step c) = ref_steps)
+        "")
     [ 0; 1; 7 ];
   let c, pc = two 0 in
-  let overlaps = ref 0 and placed = ref 0 and icons_alone = ref 0 and evicted = ref 0 in
+  let overlaps = ref 0
+  and placed = ref 0
+  and icons_alone = ref 0
+  and evicted = ref 0 in
   for k = 0 to top do
     let b = step c k and p = step pc k in
     placed := !placed + Array.length p;
-    Array.iter (fun (q : P.placed) -> if pois.(q.cand).text = "" then incr icons_alone) p;
-    let boxes a = List.concat_map (fun (q : P.placed) -> q.boxes) (Array.to_list a) in
-    List.iter (fun x -> List.iter (fun y -> if overlap x y then incr overlaps) (boxes b)) (boxes p);
+    Array.iter
+      (fun (q : P.placed) -> if pois.(q.cand).text = "" then incr icons_alone)
+      p;
+    let boxes a =
+      List.concat_map (fun (q : P.placed) -> q.boxes) (Array.to_list a)
+    in
+    List.iter
+      (fun x ->
+        List.iter (fun y -> if overlap x y then incr overlaps) (boxes b))
+      (boxes p);
     if not (no_overlaps p) then incr overlaps;
     if k < top then
       let next = step pc (k + 1) in
-      Array.iter (fun (q : P.placed) -> if not (Array.exists (fun (o : P.placed) -> o.cand = q.cand) next) then incr evicted) p
+      Array.iter
+        (fun (q : P.placed) ->
+          if not (Array.exists (fun (o : P.placed) -> o.cand = q.cand) next)
+          then incr evicted)
+        p
   done;
   check
-    (Printf.sprintf "two passes: no box of the second over the first's or another (%d placed over %d steps, %d icons alone)" !placed (top + 1)
-       !icons_alone)
+    (Printf.sprintf
+       "two passes: no box of the second over the first's or another (%d \
+        placed over %d steps, %d icons alone)"
+       !placed (top + 1) !icons_alone)
     (!overlaps = 0 && !placed > 0 && !icons_alone > 0)
     (Printf.sprintf "%d overlaps" !overlaps);
-  Printf.printf "     two passes: %d points of interest placed at a step and not at the next (room taken by a label of the first pass)\n" !evicted;
+  Printf.printf
+    "     two passes: %d points of interest placed at a step and not at the \
+     next (room taken by a label of the first pass)\n"
+    !evicted;
   let ok = ref true in
   for _ = 1 to 3 do
     let perm = shuffle rnd (Array.init np Fun.id) in
     let c' = P.chain ~base cands zooms in
-    let pc' = P.chain ~under:c' ~base (Array.map (fun i -> pois.(i)) perm) (Array.map (fun i -> poi_zooms.(i)) perm) in
+    let pc' =
+      P.chain ~under:c' ~base
+        (Array.map (fun i -> pois.(i)) perm)
+        (Array.map (fun i -> poi_zooms.(i)) perm)
+    in
     for k = 0 to top do
-      let s = step pc' k |> Array.map (fun (q : P.placed) -> { q with cand = perm.(q.cand) }) |> signature pois in
+      let s =
+        step pc' k
+        |> Array.map (fun (q : P.placed) -> { q with cand = perm.(q.cand) })
+        |> signature pois
+      in
       if s <> signature pois (step pc k) then ok := false
     done
   done;
-  check "two passes: the second independent of the order of its candidates (3 shuffles)" !ok "";
+  check
+    "two passes: the second independent of the order of its candidates (3 \
+     shuffles)"
+    !ok "";
   (* Lazy measuring: sizes of 0 until measured. *)
-  let blank = Array.map (fun (c : P.candidate) -> { c with width = 0.; height = 0. }) in
+  let blank =
+    Array.map (fun (c : P.candidate) -> { c with width = 0.; height = 0. })
+  in
   let measured = ref [] in
-  let measure_base i (_ : P.candidate) = measured := i :: !measured; cands.(i) in
+  let measure_base i (_ : P.candidate) =
+    measured := i :: !measured;
+    cands.(i)
+  in
   let lazy_c = P.chain ~measure:measure_base ~base (blank cands) zooms in
   ignore (step lazy_c 0 : P.placed array);
-  let early = List.for_all (fun i -> fst zooms.(i) < base +. P.step && snd zooms.(i) > base) !measured in
+  let early =
+    List.for_all
+      (fun i -> fst zooms.(i) < base +. P.step && snd zooms.(i) > base)
+      !measured
+  in
   let measured0 = List.length !measured in
   let measured_p = ref 0 in
-  let lazy_p = P.chain ~under:lazy_c ~measure:(fun i _ -> if pois.(i).text <> "" then incr measured_p; pois.(i)) ~base (blank pois) poi_zooms in
+  let lazy_p =
+    P.chain ~under:lazy_c
+      ~measure:(fun i _ ->
+        if pois.(i).text <> "" then incr measured_p;
+        pois.(i))
+      ~base (blank pois) poi_zooms
+  in
   let same = ref true in
   for k = 0 to top do
-    if step lazy_p k <> step pc k || step lazy_c k <> List.nth ref_steps k then same := false
+    if step lazy_p k <> step pc k || step lazy_c k <> List.nth ref_steps k then
+      same := false
   done;
   check
-    (Printf.sprintf "lazy measuring: the same steps as measuring first; step 0 measured only %d eligible candidates of %d" measured0 n)
-    (!same && early && measured0 > 0 && measured0 < n) "";
+    (Printf.sprintf
+       "lazy measuring: the same steps as measuring first; step 0 measured \
+        only %d eligible candidates of %d"
+       measured0 n)
+    (!same && early && measured0 > 0 && measured0 < n)
+    "";
   (* Points of interest whose icon alone never fitted were never measured. *)
-  let named = Array.fold_left (fun a (c : P.candidate) -> if c.text <> "" then a + 1 else a) 0 pois in
+  let named =
+    Array.fold_left
+      (fun a (c : P.candidate) -> if c.text <> "" then a + 1 else a)
+      0 pois
+  in
   check
-    (Printf.sprintf "lazy measuring: %d of %d named points of interest measured over %d steps (the others' icon never fitted)" !measured_p named
-       (top + 1))
-    (!measured_p > 0 && !measured_p < named) "";
+    (Printf.sprintf
+       "lazy measuring: %d of %d named points of interest measured over %d \
+        steps (the others' icon never fitted)"
+       !measured_p named (top + 1))
+    (!measured_p > 0 && !measured_p < named)
+    "";
   (* Lazy measuring with [min_size]: identical steps, even fewer measurements. *)
   let measured_p_min = ref 0 in
   let min_size_base i _ = (cands.(i).width *. 0.5, cands.(i).height) in
   let min_size_poi i _ = (pois.(i).width *. 0.5, pois.(i).height) in
-  let lazy_c2 = P.chain ~measure:(fun i _ -> cands.(i)) ~min_size:min_size_base ~base (blank cands) zooms in
+  let lazy_c2 =
+    P.chain
+      ~measure:(fun i _ -> cands.(i))
+      ~min_size:min_size_base ~base (blank cands) zooms
+  in
   let lazy_p2 =
     P.chain ~under:lazy_c2
-      ~measure:(fun i _ -> if pois.(i).text <> "" then incr measured_p_min; pois.(i))
+      ~measure:(fun i _ ->
+        if pois.(i).text <> "" then incr measured_p_min;
+        pois.(i))
       ~min_size:min_size_poi ~base (blank pois) poi_zooms
   in
   let same2 = ref true in
   for k = 0 to top do
-    if step lazy_p2 k <> step pc k || step lazy_c2 k <> List.nth ref_steps k then same2 := false
+    if step lazy_p2 k <> step pc k || step lazy_c2 k <> List.nth ref_steps k
+    then same2 := false
   done;
   check
-    (Printf.sprintf "lazy measuring with min_size: identical steps (%d vs %d named POIs measured)" !measured_p_min !measured_p)
-    (!same2 && !measured_p_min <= !measured_p) "";
+    (Printf.sprintf
+       "lazy measuring with min_size: identical steps (%d vs %d named POIs \
+        measured)"
+       !measured_p_min !measured_p)
+    (!same2 && !measured_p_min <= !measured_p)
+    "";
   (* Empty early steps (all POIs eligible only from step 8 onward) with [under] and deadline cuts. *)
   let late_zooms = Array.make np (base +. (8. *. P.step), infinity) in
   let late_c = P.chain ~base cands zooms in
@@ -832,14 +1253,23 @@ let test_two_pass () =
   in
   drain ();
   let early_empty =
-    List.init 8 (fun k -> Array.length (step late_p k) = 0) |> List.for_all Fun.id
+    List.init 8 (fun k -> Array.length (step late_p k) = 0)
+    |> List.for_all Fun.id
   in
-  check "two passes with empty early steps: bounded per call, empty before min_step, base unchanged"
-    (!late_bounded && early_empty && List.init (top + 1) (step late_c) = ref_steps) "";
+  check
+    "two passes with empty early steps: bounded per call, empty before \
+     min_step, base unchanged"
+    (!late_bounded && early_empty
+    && List.init (top + 1) (step late_c) = ref_steps)
+    "";
   (* The box of a label with an icon: the icon centred on the anchor, the text on its right. *)
-  let c = cand ~id:1 ~padding:1. ~icon:15. ~width:50. ~height:20. [ 0. ] [ 0. ] in
-  check "icon box" (P.icon_box c 0. 0. = (-8.5, -11., 7.5 +. P.icon_gap +. 50. +. 1., 11.)
-                    && P.icon_box { c with text = "" } 0. 0. = (-8.5, -8.5, 8.5, 8.5)) ""
+  let c =
+    cand ~id:1 ~padding:1. ~icon:15. ~width:50. ~height:20. [ 0. ] [ 0. ]
+  in
+  check "icon box"
+    (P.icon_box c 0. 0. = (-8.5, -11., 7.5 +. P.icon_gap +. 50. +. 1., 11.)
+    && P.icon_box { c with text = "" } 0. 0. = (-8.5, -8.5, 8.5, 8.5))
+    ""
 
 let () =
   test_placement ();

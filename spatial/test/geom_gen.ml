@@ -14,10 +14,14 @@ let star st ~cx ~cy ~rmin ~rmax ~n =
     List.init n (fun i ->
         let a = (float_of_int i +. (0.4 *. Random.State.float st 1.)) *. step in
         let r = float_of_int (int_in st rmin rmax) in
-        (cx + Float.to_int (Float.round (r *. cos a)), cy + Float.to_int (Float.round (r *. sin a))))
+        ( cx + Float.to_int (Float.round (r *. cos a)),
+          cy + Float.to_int (Float.round (r *. sin a)) ))
   in
   (* Rounding may create duplicates for tiny radii: remove them. *)
-  let rec dedup = function a :: (b :: _ as rest) -> if a = b then dedup rest else a :: dedup rest | l -> l in
+  let rec dedup = function
+    | a :: (b :: _ as rest) -> if a = b then dedup rest else a :: dedup rest
+    | l -> l
+  in
   let pts = dedup pts in
   match (pts, List.rev pts) with
   | first :: _, last :: rest_rev when first = last -> List.rev rest_rev
@@ -33,10 +37,13 @@ let wobbly st ~cx ~cy ~r ~n =
       let a = float_of_int i *. step in
       let rr =
         float_of_int r
-        *. (1. +. (0.2 *. sin ((5. *. a) +. phase)) +. (0.05 *. sin (37. *. a))
+        *. (1.
+           +. (0.2 *. sin ((5. *. a) +. phase))
+           +. (0.05 *. sin (37. *. a))
            +. (0.2 *. step *. (Random.State.float st 1. -. 0.5)))
       in
-      (cx + Float.to_int (Float.round (rr *. cos a)), cy + Float.to_int (Float.round (rr *. sin a))))
+      ( cx + Float.to_int (Float.round (rr *. cos a)),
+        cy + Float.to_int (Float.round (rr *. sin a)) ))
 
 (* A polygon (outer CCW, holes CW): a star outer ring plus holes, each a
    star inside its own cell of a grid inscribed in the safe disk, so holes
@@ -55,8 +62,14 @@ let polygon_with_holes st ~cx ~cy ~size ~max_holes =
     for i = 0 to g - 1 do
       for j = 0 to g - 1 do
         if List.length !holes < max_holes && Random.State.bool st then begin
-          let hx = cx + Float.to_int ((-.side /. 2.) +. ((float_of_int i +. 0.5) *. cell)) in
-          let hy = cy + Float.to_int ((-.side /. 2.) +. ((float_of_int j +. 0.5) *. cell)) in
+          let hx =
+            cx
+            + Float.to_int ((-.side /. 2.) +. ((float_of_int i +. 0.5) *. cell))
+          in
+          let hy =
+            cy
+            + Float.to_int ((-.side /. 2.) +. ((float_of_int j +. 0.5) *. cell))
+          in
           let hr = Float.to_int (cell *. 0.4) in
           if hr >= 20 then begin
             let hn = int_in st 8 16 in
@@ -69,7 +82,10 @@ let polygon_with_holes st ~cx ~cy ~size ~max_holes =
   (outer, List.rev !holes)
 
 let simple_polygon st ~size ~max_holes =
-  let outer, holes = polygon_with_holes st ~cx:(int_in st (-1000) 1000) ~cy:(int_in st (-1000) 1000) ~size ~max_holes in
+  let outer, holes =
+    polygon_with_holes st ~cx:(int_in st (-1000) 1000)
+      ~cy:(int_in st (-1000) 1000) ~size ~max_holes
+  in
   outer :: List.map fst holes
 
 (* A random polyline: a random walk. *)
@@ -101,6 +117,7 @@ let canon_ring r =
 
 let canon_polygon = function
   | [] -> []
-  | outer :: holes -> canon_ring outer :: List.sort compare (List.map canon_ring holes)
+  | outer :: holes ->
+      canon_ring outer :: List.sort compare (List.map canon_ring holes)
 
 let canon_polygons ps = List.sort compare (List.map canon_polygon ps)

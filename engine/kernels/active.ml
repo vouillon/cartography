@@ -1,7 +1,10 @@
 type impl = Ocaml | Rust
 
 let impl =
-  ref (match Sys.getenv_opt "OSMNG_KERNELS" with Some "ocaml" -> Ocaml | _ -> Rust)
+  ref
+    (match Sys.getenv_opt "OSMNG_KERNELS" with
+    | Some "ocaml" -> Ocaml
+    | _ -> Rust)
 
 let set i = impl := i
 let current () = !impl
@@ -83,8 +86,11 @@ let unpack_int32 words ~pos ~width ~base out ~dst ~len =
 
 let unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len =
   match !impl with
-  | Ocaml -> Reference.unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len
-  | Rust -> Rust.unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len
+  | Ocaml ->
+      Reference.unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst
+        ~len
+  | Rust ->
+      Rust.unpack_delta_int32_checked words ~pos ~width ~base ~acc out ~dst ~len
 
 let delta_decode_int32 b ~pos ~len =
   match !impl with
@@ -93,7 +99,8 @@ let delta_decode_int32 b ~pos ~len =
 
 let lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements =
   match !impl with
-  | Ocaml -> Reference.lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements
+  | Ocaml ->
+      Reference.lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements
   | Rust -> Rust.lengths_to_offsets_int64 src ~pos offsets ~len ~max_elements
 
 let try_narrow_i64_to_i32 src ~pos dst ~dst:dpos ~len =
@@ -121,14 +128,15 @@ let checksum_int64 words ~pos ~len =
   | Ocaml -> Reference.checksum_int64 words ~pos ~len
   | Rust -> Rust.checksum_int64 words ~pos ~len
 
-let key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~out ~dst =
+let key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len
+    ~out ~dst =
   match !impl with
   | Ocaml ->
-      Reference.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len
-        ~out ~dst
+      Reference.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes
+        ~pos ~len ~out ~dst
   | Rust ->
-      Rust.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos ~len ~out
-        ~dst
+      Rust.key_index_probe ~keys ~rows ~dir ~min ~max ~shift ~size ~probes ~pos
+        ~len ~out ~dst
 
 let dict_build_index ~data ~ends ~n ~slots =
   match !impl with
@@ -172,7 +180,8 @@ let pbf_delta_zigzag s ~pos ~len dst ~dst_pos =
 
 let pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity =
   match !impl with
-  | Ocaml -> Reference.pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity
+  | Ocaml ->
+      Reference.pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity
   | Rust -> Rust.pbf_delta_coords s ~pos ~len dst ~dst_pos ~offset ~granularity
 
 let pbf_string_ids s ~pos ~len dst ~dst_pos ~strings =
@@ -180,14 +189,15 @@ let pbf_string_ids s ~pos ~len dst ~dst_pos ~strings =
   | Ocaml -> Reference.pbf_string_ids s ~pos ~len dst ~dst_pos ~strings
   | Rust -> Rust.pbf_string_ids s ~pos ~len dst ~dst_pos ~strings
 
-let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos ~strings =
+let pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
+    ~tags_pos ~strings =
   match !impl with
   | Ocaml ->
-      Reference.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos
-        ~strings
+      Reference.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys
+        ~values ~tags_pos ~strings
   | Rust ->
-      Rust.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values ~tags_pos
-        ~strings
+      Rust.pbf_dense_tags s ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
+        ~tags_pos ~strings
 
 let runs_of_int64 x ~pos ~len ~values ~lengths ~r =
   match !impl with
@@ -236,33 +246,52 @@ let validity_from_rows ~rows ~dst ~dpos ~len =
 
 let gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing =
   match !impl with
-  | Ocaml -> Reference.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing
-  | Rust -> Rust.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing
+  | Ocaml ->
+      Reference.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len
+        ~missing
+  | Rust ->
+      Rust.gather_list_offsets ~src_offs ~rows ~dst_offs ~dpos ~len ~missing
 
 let gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
   match !impl with
-  | Ocaml -> Reference.gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
-  | Rust -> Rust.gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Ocaml ->
+      Reference.gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len
+        ~missing
+  | Rust ->
+      Rust.gather_list_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
 
 let gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
   match !impl with
-  | Ocaml -> Reference.gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
-  | Rust -> Rust.gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Ocaml ->
+      Reference.gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len
+        ~missing
+  | Rust ->
+      Rust.gather_list_f64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
 
 let gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
   match !impl with
-  | Ocaml -> Reference.gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
-  | Rust -> Rust.gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Ocaml ->
+      Reference.gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len
+        ~missing
+  | Rust ->
+      Rust.gather_list_i32 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
 
 let gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
   match !impl with
-  | Ocaml -> Reference.gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
-  | Rust -> Rust.gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Ocaml ->
+      Reference.gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len
+        ~missing
+  | Rust ->
+      Rust.gather_list_i32_to_i64 ~src_offs ~src_vals ~rows ~dst ~dpos ~len
+        ~missing
 
 let gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing =
   match !impl with
-  | Ocaml -> Reference.gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
-  | Rust -> Rust.gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
+  | Ocaml ->
+      Reference.gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len
+        ~missing
+  | Rust ->
+      Rust.gather_list_bool ~src_offs ~src_vals ~rows ~dst ~dpos ~len ~missing
 
 let gather_chunks_i64 ~chunks ~ids ~offsets ~dst ~len ~nulls =
   match !impl with
@@ -286,113 +315,127 @@ let gather_chunks_bool ~chunks ~ids ~offsets ~dst ~len ~nulls =
 
 let gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls =
   match !impl with
-  | Ocaml -> Reference.gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Ocaml ->
+      Reference.gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls
   | Rust -> Rust.gather_chunks_int_mixed ~chunks ~ids ~offsets ~dst ~len ~nulls
 
 let gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls =
   match !impl with
-  | Ocaml -> Reference.gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls
+  | Ocaml ->
+      Reference.gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls
   | Rust -> Rust.gather_chunks_validity ~chunks ~ids ~offsets ~dst ~len ~nulls
 
-let build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets ~dst_offs ~len
-    ~nulls =
+let build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets
+    ~dst_offs ~len ~nulls =
   match !impl with
   | Ocaml ->
-      Reference.build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets
-        ~dst_offs ~len ~nulls
+      Reference.build_list_offsets_chunks ~chunk_offs ~validities ~no_validity
+        ~ids ~offsets ~dst_offs ~len ~nulls
   | Rust ->
-      Rust.build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids ~offsets
-        ~dst_offs ~len ~nulls
+      Rust.build_list_offsets_chunks ~chunk_offs ~validities ~no_validity ~ids
+        ~offsets ~dst_offs ~len ~nulls
 
-let gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
-    ~len ~nulls =
+let gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+    ~offsets ~dst ~len ~nulls =
   match !impl with
   | Ocaml ->
-      Reference.gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
-        ~offsets ~dst ~len ~nulls
+      Reference.gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
   | Rust ->
-      Rust.gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
-        ~dst ~len ~nulls
+      Rust.gather_list_chunks_i32 ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
 
-let gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
-    ~len ~nulls =
+let gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+    ~offsets ~dst ~len ~nulls =
   match !impl with
   | Ocaml ->
-      Reference.gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
-        ~offsets ~dst ~len ~nulls
+      Reference.gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
   | Rust ->
-      Rust.gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
-        ~dst ~len ~nulls
+      Rust.gather_list_chunks_i64 ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
 
-let gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
-    ~len ~nulls =
+let gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
+    ~offsets ~dst ~len ~nulls =
   match !impl with
   | Ocaml ->
-      Reference.gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
-        ~offsets ~dst ~len ~nulls
+      Reference.gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
   | Rust ->
-      Rust.gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
-        ~dst ~len ~nulls
+      Rust.gather_list_chunks_f64 ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
 
-let gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
-    ~dst ~len ~nulls =
+let gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities
+    ~no_validity ~ids ~offsets ~dst ~len ~nulls =
   match !impl with
   | Ocaml ->
-      Reference.gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
-        ~offsets ~dst ~len ~nulls
+      Reference.gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
   | Rust ->
-      Rust.gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
-        ~offsets ~dst ~len ~nulls
+      Rust.gather_list_chunks_int_mixed ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
 
-let gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets ~dst
-    ~len ~nulls =
+let gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity
+    ~ids ~offsets ~dst ~len ~nulls =
   match !impl with
   | Ocaml ->
-      Reference.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids
-        ~offsets ~dst ~len ~nulls
+      Reference.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
   | Rust ->
-      Rust.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities ~no_validity ~ids ~offsets
-        ~dst ~len ~nulls
+      Rust.gather_list_chunks_bool ~chunk_offs ~chunk_vals ~validities
+        ~no_validity ~ids ~offsets ~dst ~len ~nulls
 
-let page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
-    ~delta_widths ~stats =
+let page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
+    ~delta_bases ~delta_widths ~stats =
   match !impl with
   | Ocaml ->
-      Reference.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
+      Reference.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases
+        ~frame_widths ~delta_bases ~delta_widths ~stats
+  | Rust ->
+      Rust.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
         ~delta_bases ~delta_widths ~stats
-  | Rust ->
-      Rust.page_plan_int64 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
-        ~delta_widths ~stats
 
-let page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
-    ~delta_widths ~stats =
+let page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
+    ~delta_bases ~delta_widths ~stats =
   match !impl with
   | Ocaml ->
-      Reference.page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
-        ~delta_bases ~delta_widths ~stats
+      Reference.page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases
+        ~frame_widths ~delta_bases ~delta_widths ~stats
   | Rust ->
-      Rust.page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths ~delta_bases
-        ~delta_widths ~stats
+      Rust.page_plan_int32 x ~pos ~len ~runs_allowed ~frame_bases ~frame_widths
+        ~delta_bases ~delta_widths ~stats
 
 let pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   match !impl with
-  | Ocaml -> Reference.pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
-  | Rust -> Rust.pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Ocaml ->
+      Reference.pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst
+        ~cost
+  | Rust ->
+      Rust.pack_frame_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
 
 let pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   match !impl with
-  | Ocaml -> Reference.pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
-  | Rust -> Rust.pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Ocaml ->
+      Reference.pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst
+        ~cost
+  | Rust ->
+      Rust.pack_delta_plan_int64 x ~pos ~len ~bases ~widths ~words ~dst ~cost
 
 let pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   match !impl with
-  | Ocaml -> Reference.pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
-  | Rust -> Rust.pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Ocaml ->
+      Reference.pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst
+        ~cost
+  | Rust ->
+      Rust.pack_frame_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
 
 let pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost =
   match !impl with
-  | Ocaml -> Reference.pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
-  | Rust -> Rust.pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
+  | Ocaml ->
+      Reference.pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst
+        ~cost
+  | Rust ->
+      Rust.pack_delta_plan_int32 x ~pos ~len ~bases ~widths ~words ~dst ~cost
 
 let decode_blocks_int64 words ~pos ~stop ~out ~dst ~count =
   match !impl with
@@ -406,22 +449,32 @@ let decode_blocks_int32 words ~pos ~stop ~out ~dst ~count =
 
 let decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count =
   match !impl with
-  | Ocaml -> Reference.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count
-  | Rust -> Rust.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst ~count
-
-let dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s =
-  match !impl with
   | Ocaml ->
-      Reference.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
-  | Rust -> Rust.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
-
-let dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos ~len =
-  match !impl with
-  | Ocaml ->
-      Reference.dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos
-        ~len
+      Reference.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out
+        ~dst ~count
   | Rust ->
-      Rust.dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots src ~pos ~len
+      Rust.decode_delta_blocks_int32_checked words ~pos ~stop ~acc ~out ~dst
+        ~count
+
+let dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots s
+    =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_probe_string ~base_data ~base_ends ~base ~tail_data
+        ~tail_ends ~slots s
+  | Rust ->
+      Rust.dict_probe_string ~base_data ~base_ends ~base ~tail_data ~tail_ends
+        ~slots s
+
+let dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
+    src ~pos ~len =
+  match !impl with
+  | Ocaml ->
+      Reference.dict_probe_chars ~base_data ~base_ends ~base ~tail_data
+        ~tail_ends ~slots src ~pos ~len
+  | Rust ->
+      Rust.dict_probe_chars ~base_data ~base_ends ~base ~tail_data ~tail_ends
+        ~slots src ~pos ~len
 
 let blit_string_to_chars s dst ~dpos =
   match !impl with
@@ -460,13 +513,19 @@ let filter_indices ~cond ~valid ~sel ~len ~out_sel =
 
 let partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts =
   match !impl with
-  | Ocaml -> Reference.partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
-  | Rust -> Rust.partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
+  | Ocaml ->
+      Reference.partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids
+        ~counts
+  | Rust ->
+      Rust.partition_keys_i64 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
 
 let partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts =
   match !impl with
-  | Ocaml -> Reference.partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
-  | Rust -> Rust.partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
+  | Ocaml ->
+      Reference.partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids
+        ~counts
+  | Rust ->
+      Rust.partition_keys_i32 ~keys ~valid ~len ~lower ~parts ~part_ids ~counts
 
 let window_index ~starts ~len ~init ~out =
   match !impl with
@@ -475,8 +534,11 @@ let window_index ~starts ~len ~init ~out =
 
 let window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out =
   match !impl with
-  | Ocaml -> Reference.window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out
-  | Rust -> Rust.window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out
+  | Ocaml ->
+      Reference.window_running_count ~starts ~cond ~valid ~len ~init ~exclusive
+        ~out
+  | Rust ->
+      Rust.window_running_count ~starts ~cond ~valid ~len ~init ~exclusive ~out
 
 let window_has_peers ~starts ~len ~last_ends ~out =
   match !impl with
@@ -578,35 +640,45 @@ let hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len =
   | Ocaml -> Reference.hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len
   | Rust -> Rust.hilbert_of_lon_lat_i64_batch ~lons ~lats ~dst ~len
 
-let check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict =
-  match !impl with
-  | Ocaml -> Reference.check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
-  | Rust -> Rust.check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
-
-let check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict =
-  match !impl with
-  | Ocaml -> Reference.check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
-  | Rust -> Rust.check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len ~strict
-
-let check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
-    ~tail_data ~tail_ends ~tail_n =
+let check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len
+    ~strict =
   match !impl with
   | Ocaml ->
-      Reference.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends
-        ~base_n ~tail_data ~tail_ends ~tail_n
+      Reference.check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos
+        ~len ~strict
   | Rust ->
-      Rust.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
-        ~tail_data ~tail_ends ~tail_n
+      Rust.check_sorted_i64_small_dict x0 codes ~small_tail ~tail_size ~pos ~len
+        ~strict
 
-let check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
-    ~tail_data ~tail_ends ~tail_n =
+let check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len
+    ~strict =
   match !impl with
   | Ocaml ->
-      Reference.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends
-        ~base_n ~tail_data ~tail_ends ~tail_n
+      Reference.check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos
+        ~len ~strict
   | Rust ->
-      Rust.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data ~base_ends ~base_n
-        ~tail_data ~tail_ends ~tail_n
+      Rust.check_sorted_i32_small_dict x0 codes ~small_tail ~tail_size ~pos ~len
+        ~strict
+
+let check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data
+    ~base_ends ~base_n ~tail_data ~tail_ends ~tail_n =
+  match !impl with
+  | Ocaml ->
+      Reference.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict
+        ~base_data ~base_ends ~base_n ~tail_data ~tail_ends ~tail_n
+  | Rust ->
+      Rust.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict ~base_data
+        ~base_ends ~base_n ~tail_data ~tail_ends ~tail_n
+
+let check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data
+    ~base_ends ~base_n ~tail_data ~tail_ends ~tail_n =
+  match !impl with
+  | Ocaml ->
+      Reference.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict
+        ~base_data ~base_ends ~base_n ~tail_data ~tail_ends ~tail_n
+  | Rust ->
+      Rust.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict ~base_data
+        ~base_ends ~base_n ~tail_data ~tail_ends ~tail_n
 
 let check_bounds_i32 src ~pos ~len ~limit =
   match !impl with
@@ -618,17 +690,25 @@ let remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos =
   | Ocaml -> Reference.remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos
   | Rust -> Rust.remap_codes_i32 src ~pos ~len ~codes ~dst ~dpos
 
-let key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats =
+let key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos
+    ~out_stats =
   match !impl with
   | Ocaml ->
-      Reference.key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
-  | Rust -> Rust.key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
+      Reference.key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows
+        ~dpos ~out_stats
+  | Rust ->
+      Rust.key_index_fill_i64 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos
+        ~out_stats
 
-let key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats =
+let key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos
+    ~out_stats =
   match !impl with
   | Ocaml ->
-      Reference.key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
-  | Rust -> Rust.key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos ~out_stats
+      Reference.key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows
+        ~dpos ~out_stats
+  | Rust ->
+      Rust.key_index_fill_i32 ~src ~valid ~n ~base_row ~dst_keys ~dst_rows ~dpos
+        ~out_stats
 
 let add_const_i64 buf ~pos ~len ~delta =
   match !impl with
@@ -645,42 +725,45 @@ let key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1 =
   | Ocaml -> Reference.key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1
   | Rust -> Rust.key_index_build_dir ~keys ~size ~min ~shift ~dir ~b0 ~b1
 
-let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
+let split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform
+    ~ids ~offs =
   match !impl with
   | Ocaml ->
-      Reference.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids
-        ~offs
+      Reference.split_chunk_order ~order ~base ~len ~starts ~nchunks
+        ~uniform_shift ~uniform ~ids ~offs
   | Rust ->
-      Rust.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs
+      Rust.split_chunk_order ~order ~base ~len ~starts ~nchunks ~uniform_shift
+        ~uniform ~ids ~offs
 
-let split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids ~offs =
+let split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift
+    ~uniform ~ids ~offs =
   match !impl with
   | Ocaml ->
-      Reference.split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform
-        ~ids ~offs
+      Reference.split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks
+        ~uniform_shift ~uniform ~ids ~offs
   | Rust ->
-      Rust.split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks ~uniform_shift ~uniform ~ids
-        ~offs
+      Rust.split_chunk_order_i32 ~order ~base ~len ~starts ~nchunks
+        ~uniform_shift ~uniform ~ids ~offs
 
-let merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
-    ~semi ~out_sel ~state =
+let merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32
+    ~rx_is_i64 ~base ~lim ~semi ~out_sel ~state =
   match !impl with
   | Ocaml ->
-      Reference.merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
-        ~base ~lim ~semi ~out_sel ~state
+      Reference.merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows
+        ~rx64 ~rx32 ~rx_is_i64 ~base ~lim ~semi ~out_sel ~state
   | Rust ->
-      Rust.merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base
-        ~lim ~semi ~out_sel ~state
+      Rust.merge_semi_anti ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64
+        ~rx32 ~rx_is_i64 ~base ~lim ~semi ~out_sel ~state
 
-let merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64 ~base ~lim
-    ~is_left ~lrows ~rrows ~state =
+let merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32
+    ~rx_is_i64 ~base ~lim ~is_left ~lrows ~rrows ~state =
   match !impl with
   | Ocaml ->
-      Reference.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
-        ~base ~lim ~is_left ~lrows ~rrows ~state
+      Reference.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows
+        ~rx64 ~rx32 ~rx_is_i64 ~base ~lim ~is_left ~lrows ~rrows ~state
   | Rust ->
-      Rust.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64 ~rx32 ~rx_is_i64
-        ~base ~lim ~is_left ~lrows ~rrows ~state
+      Rust.merge_inner_left ~lx64 ~lx32 ~lx_is_i64 ~sel ~has_sel ~nrows ~rx64
+        ~rx32 ~rx_is_i64 ~base ~lim ~is_left ~lrows ~rrows ~state
 
 let blit_f32_to_bytes src dst ~off =
   match !impl with
@@ -702,25 +785,28 @@ let checksum_v2_int64 words ~pos ~len =
   | Ocaml -> Reference.checksum_v2_int64 words ~pos ~len
   | Rust -> Rust.checksum_v2_int64 words ~pos ~len
 
-let merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive ~tree
-    ~cur_k0 ~buf_src ~buf_row ~state =
+let merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos
+    ~src_len ~alive ~tree ~cur_k0 ~buf_src ~buf_row ~state =
   match !impl with
   | Ocaml ->
-      Reference.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len
-        ~alive ~tree ~cur_k0 ~buf_src ~buf_row ~state
+      Reference.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32
+        ~src_pos ~src_len ~alive ~tree ~cur_k0 ~buf_src ~buf_row ~state
   | Rust ->
-      Rust.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive
-        ~tree ~cur_k0 ~buf_src ~buf_row ~state
+      Rust.merge_drain1 ~k ~batch_size ~k0_mode ~k0_i64 ~k0_i32 ~k0_is32
+        ~src_pos ~src_len ~alive ~tree ~cur_k0 ~buf_src ~buf_row ~state
 
-let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
-    ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state =
+let merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32
+    ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1
+    ~buf_src ~buf_row ~state =
   match !impl with
   | Ocaml ->
-      Reference.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64
-        ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state
+      Reference.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32
+        ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0
+        ~cur_k1 ~buf_src ~buf_row ~state
   | Rust ->
-      Rust.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32
-        ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state
+      Rust.merge_drain2 ~k ~batch_size ~k0_mode ~k1_mode ~k0_i64 ~k0_i32
+        ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive ~tree ~cur_k0
+        ~cur_k1 ~buf_src ~buf_row ~state
 
 let normalize_i64 ~src ~valid ~len ~dst =
   match !impl with
@@ -757,33 +843,39 @@ let rice32_encode_zigzag values =
   | Ocaml -> Reference.rice32_encode_zigzag values
   | Rust -> Rust.rice32_encode_zigzag values
 
-let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data ~src_ends
-    ~src_ids ~len ~out_codes =
+let dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots
+    ~src_data ~src_ends ~src_ids ~len ~out_codes =
   match !impl with
   | Ocaml ->
-      Reference.dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data
-        ~src_ends ~src_ids ~len ~out_codes
+      Reference.dict_probe_batch ~base_data ~base_ends ~base ~tail_data
+        ~tail_ends ~slots ~src_data ~src_ends ~src_ids ~len ~out_codes
   | Rust ->
-      Rust.dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends ~slots ~src_data
-        ~src_ends ~src_ids ~len ~out_codes
+      Rust.dict_probe_batch ~base_data ~base_ends ~base ~tail_data ~tail_ends
+        ~slots ~src_data ~src_ends ~src_ids ~len ~out_codes
 
 let csr_add_degrees ~tails ~len ~deg =
   match !impl with
   | Ocaml -> Reference.csr_add_degrees ~tails ~len ~deg
   | Rust -> Rust.csr_add_degrees ~tails ~len ~deg
 
-let csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len ~first_out
-    ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics =
+let csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np
+    ~len ~first_out ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics =
   match !impl with
   | Ocaml ->
-      Reference.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len
-        ~first_out ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics
+      Reference.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat
+        ~w_stride ~np ~len ~first_out ~cursor ~out_head ~out_length
+        ~out_arc_edge ~out_metrics
   | Rust ->
-      Rust.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride ~np ~len ~first_out
-        ~cursor ~out_head ~out_length ~out_arc_edge ~out_metrics
+      Rust.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat ~w_stride
+        ~np ~len ~first_out ~cursor ~out_head ~out_length ~out_arc_edge
+        ~out_metrics
 
-let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length ~out_metrics =
+let csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
+    ~out_metrics =
   match !impl with
   | Ocaml ->
-      Reference.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length ~out_metrics
-  | Rust -> Rust.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length ~out_metrics
+      Reference.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head
+        ~length ~out_metrics
+  | Rust ->
+      Rust.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
+        ~out_metrics

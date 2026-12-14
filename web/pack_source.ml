@@ -2,20 +2,28 @@ open Js_of_ocaml
 
 let array1 ta = Bigarray.array1_of_genarray (Typed_array.to_genarray ta)
 
-let of_array_buffer (buf : Typed_array.arrayBuffer Js.t) : Map_format.Container.source =
+let of_array_buffer (buf : Typed_array.arrayBuffer Js.t) :
+    Map_format.Container.source =
   let length = buf##.byteLength in
   let check pos len size =
-    if pos < 0 || len < 0 || pos > length || len > (length - pos) / size || pos mod size <> 0 then
+    if
+      pos < 0 || len < 0 || pos > length
+      || len > (length - pos) / size
+      || pos mod size <> 0
+    then
       raise
         (Map_format.Container.Format_error
-           (Printf.sprintf "view %d+%d*%d out of the buffer (%d bytes) or misaligned" pos len size length))
+           (Printf.sprintf
+              "view %d+%d*%d out of the buffer (%d bytes) or misaligned" pos len
+              size length))
   in
   {
     length;
     sub_string =
       (fun ~pos ~len ->
         check pos len 1;
-        Typed_array.String.of_uint8Array (new%js Typed_array.uint8Array_inBuffer buf pos len));
+        Typed_array.String.of_uint8Array
+          (new%js Typed_array.uint8Array_inBuffer buf pos len));
     uint16s =
       (fun ~pos ~len ->
         check pos len 2;
@@ -35,5 +43,8 @@ let of_array_buffer (buf : Typed_array.arrayBuffer Js.t) : Map_format.Container.
   }
 
 let shares_buffer buf ba =
-  let ta = Typed_array.from_genarray Typed_array.Float32 (Bigarray.genarray_of_array1 ba) in
+  let ta =
+    Typed_array.from_genarray Typed_array.Float32
+      (Bigarray.genarray_of_array1 ba)
+  in
   if Js.strict_equals ta##.buffer buf then Some ta##.byteOffset else None

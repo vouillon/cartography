@@ -15,7 +15,7 @@ open Map_format
 
 let window = Dom_html.window
 let document = Dom_html.document
-let now () = Js.to_float (Performance.performance##now)
+let now () = Js.to_float Performance.performance##now
 
 type scene =
   | Pack of Renderer.t * Map_pack.t
@@ -34,7 +34,8 @@ type app = {
   mutable stats : Renderer.stats;
   mutable scheduled : bool;
   mutable held : bool;  (** A benchmark draws: no redraw of our own. *)
-  dpr_override : float option;  (** [dpr=]: the device pixel ratio to draw at. *)
+  dpr_override : float option;
+      (** [dpr=]: the device pixel ratio to draw at. *)
   mutable route : Route_ui.t option;
   labels : Label_layer.t option;  (** Chunked maps (M9). *)
 }
@@ -45,7 +46,10 @@ let resize app =
   let c = app.cam in
   c.width <- float app.canvas##.clientWidth;
   c.height <- float app.canvas##.clientHeight;
-  c.dpr <- (match app.dpr_override with Some d -> d | None -> Js.to_float window##.devicePixelRatio);
+  c.dpr <-
+    (match app.dpr_override with
+    | Some d -> d
+    | None -> Js.to_float window##.devicePixelRatio);
   let w = int_of_float (Float.round (c.width *. c.dpr))
   and h = int_of_float (Float.round (c.height *. c.dpr)) in
   if app.canvas##.width <> w then app.canvas##.width := w;
@@ -57,20 +61,33 @@ let decoder_name = Chunk_renderer.decoder_name
 let chunk_lines app =
   match app.scene with
   | Pack _ -> []
-  | Chunked (r, l) ->
+  | Chunked (r, l) -> (
       let s = Chunk_loader.stats l in
       [
-        Printf.sprintf "tier %d%s · chunks: %d visible, %d loaded, %d in flight, %d drawn · %s decoder" s.tier
-          (if s.fallback >= 0 then Printf.sprintf " (drawing tier %d under it)" s.fallback else "")
+        Printf.sprintf
+          "tier %d%s · chunks: %d visible, %d loaded, %d in flight, %d drawn · \
+           %s decoder"
+          s.tier
+          (if s.fallback >= 0 then
+             Printf.sprintf " (drawing tier %d under it)" s.fallback
+           else "")
           s.visible s.loaded s.in_flight s.drawn_chunks (decoder_name r);
-        Printf.sprintf "cache %.1f / %.0f MB · fetched %.1f MB in %d requests (%d aborted) · upload %.2f ms/chunk (max %.1f)"
-          (mb (float s.cached_bytes)) (mb (float s.limit_bytes)) (mb s.fetched_bytes) s.requests s.aborted
+        Printf.sprintf
+          "cache %.1f / %.0f MB · fetched %.1f MB in %d requests (%d aborted) \
+           · upload %.2f ms/chunk (max %.1f)"
+          (mb (float s.cached_bytes))
+          (mb (float s.limit_bytes))
+          (mb s.fetched_bytes) s.requests s.aborted
           (if s.uploads = 0 then 0. else s.upload_ms /. float s.uploads)
           s.upload_max_ms;
       ]
       @ (if s.pages = 0 then []
          else
-           [ Printf.sprintf "index pages: %d of %d loaded · %.2f MB in %d requests" s.pages_loaded s.pages (mb s.page_bytes) s.page_requests ])
+           [
+             Printf.sprintf
+               "index pages: %d of %d loaded · %.2f MB in %d requests"
+               s.pages_loaded s.pages (mb s.page_bytes) s.page_requests;
+           ])
       @ Offline.hud_line s (* M8: the offline store *)
       @
       match app.labels with
@@ -78,14 +95,22 @@ let chunk_lines app =
       | Some ll ->
           let ls = Label_layer.stats ll in
           [
-            Printf.sprintf "labels %d placed of %d%s%s (%d chunks%s) · place %.1f ms (max %.1f) · layout %.1f ms · atlas %d texts, %.0f%% used, %d resets"
+            Printf.sprintf
+              "labels %d placed of %d%s%s (%d chunks%s) · place %.1f ms (max \
+               %.1f) · layout %.1f ms · atlas %d texts, %.0f%% used, %d resets"
               ls.placed ls.candidates
-              (if ls.poi_candidates > 0 then Printf.sprintf ", points of interest %d of %d" ls.pois ls.poi_candidates else "")
-              (if ls.dropped > 0 then Printf.sprintf ", %d dropped (atlas full)" ls.dropped else "")
+              (if ls.poi_candidates > 0 then
+                 Printf.sprintf ", points of interest %d of %d" ls.pois
+                   ls.poi_candidates
+               else "")
+              (if ls.dropped > 0 then
+                 Printf.sprintf ", %d dropped (atlas full)" ls.dropped
+               else "")
               s.label_chunks
               (if s.labels_complete then "" else ", loading")
-              ls.place_ms ls.place_max_ms ls.layout_ms ls.atlas.entries (100. *. ls.atlas.used) ls.atlas.resets;
-          ]
+              ls.place_ms ls.place_max_ms ls.layout_ms ls.atlas.entries
+              (100. *. ls.atlas.used) ls.atlas.resets;
+          ])
 
 let draw_scene app =
   match app.scene with
@@ -106,10 +131,15 @@ let rec render app =
   let t0 = now () in
   app.stats <- draw_scene app;
   Hud.record_frame app.hud (now () -. t0);
-  let lines = chunk_lines app @ match app.route with Some r -> Route_ui.hud_lines r | None -> [] in
+  let lines =
+    chunk_lines app
+    @ match app.route with Some r -> Route_ui.hud_lines r | None -> []
+  in
   Hud.show ~lines app.hud ~zoom:app.cam.zoom app.stats ~info:app.info;
   (* Label fades, or a placement held back during a zoom: another frame. *)
-  match app.labels with Some ll when Label_layer.animating ll -> request app | _ -> ()
+  match app.labels with
+  | Some ll when Label_layer.animating ll -> request app
+  | _ -> ()
 
 (* Redraws at the next animation frame, once, only when something changed. *)
 and request app =
@@ -126,9 +156,10 @@ and request app =
 
 let position app (e : #Dom_html.mouseEvent Js.t) =
   let r = app.canvas##getBoundingClientRect in
-  (Js.to_float e##.clientX -. Js.to_float r##.left, Js.to_float e##.clientY -. Js.to_float r##.top)
+  ( Js.to_float e##.clientX -. Js.to_float r##.left,
+    Js.to_float e##.clientY -. Js.to_float r##.top )
 
-module Int_tbl = Hashtbl.Make(Int)
+module Int_tbl = Hashtbl.Make (Int)
 
 (* With routing: a click (press and release within 4 pixels, not the second click of
    a double click) sets the origin, then the destination; pressing a marker drags it,
@@ -136,8 +167,13 @@ module Int_tbl = Hashtbl.Make(Int)
 let install_input app =
   let pointers = Int_tbl.create 4 in
   let canvas = app.canvas in
-  let dragging = ref None and on_marker = ref false and down_at = ref (0., 0.) and moved = ref 0. in
-  let on typ f = ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false) in
+  let dragging = ref None
+  and on_marker = ref false
+  and down_at = ref (0., 0.)
+  and moved = ref 0. in
+  let on typ f =
+    ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false)
+  in
   let frame_point p = Camera.of_screen app.cam p in
   on Dom_html.Event.pointerdown (fun e ->
       canvas##setPointerCapture e##.pointerId;
@@ -147,7 +183,8 @@ let install_input app =
         moved := 0.
       end;
       (match app.route with
-      | Some r when Int_tbl.length pointers = 0 -> dragging := Route_ui.marker_at r app.cam p
+      | Some r when Int_tbl.length pointers = 0 ->
+          dragging := Route_ui.marker_at r app.cam p
       | _ -> dragging := None);
       on_marker := Option.is_some !dragging;
       Int_tbl.replace pointers e##.pointerId p;
@@ -158,21 +195,29 @@ let install_input app =
       | None -> ()
       | Some (x0, y0) ->
           let ((x1, y1) as p1) = position app e in
-          moved := Float.max !moved (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
+          moved :=
+            Float.max !moved
+              (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
           (match (!dragging, app.route) with
           | Some slot, Some r ->
               let x, y = frame_point p1 in
               Route_ui.set_point r slot x y
           | _ -> (
-              match Int_tbl.fold (fun k p acc -> if k = id then acc else p :: acc) pointers [] with
+              match
+                Int_tbl.fold
+                  (fun k p acc -> if k = id then acc else p :: acc)
+                  pointers []
+              with
               | [] -> Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0)
               | (ox, oy) :: _ ->
                   (* Pinch: the midpoint pans, the distance zooms. *)
                   let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
                   let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
                   Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
-                  let d0 = Float.hypot (x0 -. ox) (y0 -. oy) and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
-                  if d0 >. 1. && d1 >. 1. then Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0))));
+                  let d0 = Float.hypot (x0 -. ox) (y0 -. oy)
+                  and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
+                  if d0 >. 1. && d1 >. 1. then
+                    Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0))));
           Int_tbl.replace pointers id p1;
           request app);
       Js._false);
@@ -185,7 +230,10 @@ let install_input app =
   on Dom_html.Event.pointercancel up;
   on Dom_html.Event.click (fun e ->
       (match app.route with
-      | Some r when !moved <=. 4. && (Js.Unsafe.coerce e)##.detail <= 1 && not !on_marker ->
+      | Some r
+        when !moved <=. 4.
+             && (Js.Unsafe.coerce e)##.detail <= 1
+             && not !on_marker ->
           let x, y = frame_point (position app e) in
           Route_ui.click r x y;
           request app
@@ -196,10 +244,16 @@ let install_input app =
       request app;
       Js._false);
   ignore
-    (Dom_html.addEventListenerWithOptions canvas Dom_html.Event.wheel ~passive:Js._false
+    (Dom_html.addEventListenerWithOptions canvas Dom_html.Event.wheel
+       ~passive:Js._false
        (Dom_html.handler (fun (e : Dom_html.wheelEvent Js.t) ->
             let dy = Js.to_float e##.deltaY in
-            let dy = match e##.deltaMode with Delta_pixel -> dy | Delta_line -> dy *. 33. | Delta_page -> dy *. 800. in
+            let dy =
+              match e##.deltaMode with
+              | Delta_pixel -> dy
+              | Delta_line -> dy *. 33.
+              | Delta_page -> dy *. 800.
+            in
             Camera.zoom_at app.cam (position app e) (-.dy /. 400.);
             request app;
             Js._false)));
@@ -254,7 +308,8 @@ let set_view app ~lon ~lat ~zoom =
 
 let project app lon lat =
   let f = app.frame in
-  Camera.to_screen app.cam (Mercator.x_of_lon lon -. f.origin_x, Mercator.y_of_lat lat -. f.origin_y)
+  Camera.to_screen app.cam
+    (Mercator.x_of_lon lon -. f.origin_x, Mercator.y_of_lat lat -. f.origin_y)
 
 let unproject app px py =
   let f = app.frame in
@@ -278,13 +333,16 @@ let pixel_stats app =
   for i = 0 to (w * h) - 1 do
     let r = a.{4 * i} and g = a.{(4 * i) + 1} and bl = a.{(4 * i) + 2} in
     if abs (r - br) + abs (g - bgg) + abs (bl - bb) > 12 then incr differ;
-    Int_tbl.replace colours ((r lsr 3) lor ((g lsr 3) lsl 5) lor ((bl lsr 3) lsl 10)) ()
+    Int_tbl.replace colours
+      ((r lsr 3) lor ((g lsr 3) lsl 5) lor ((bl lsr 3) lsl 10))
+      ()
   done;
   Js.Unsafe.obj
     [|
       ("width", Js.Unsafe.inject w);
       ("height", Js.Unsafe.inject h);
-      ("nonBackground", Js.Unsafe.inject (Js.float (float !differ /. float (w * h))));
+      ( "nonBackground",
+        Js.Unsafe.inject (Js.float (float !differ /. float (w * h))) );
       ("colours", Js.Unsafe.inject (Int_tbl.length colours));
     |]
 
@@ -292,16 +350,27 @@ let pixel_stats app =
 let pixels app (points : Js.Unsafe.any) =
   render app;
   let gl = app.gl in
-  let pts : Js.number Js.t Js.js_array Js.t Js.js_array Js.t = Js.Unsafe.coerce points in
+  let pts : Js.number Js.t Js.js_array Js.t Js.js_array Js.t =
+    Js.Unsafe.coerce points
+  in
   let px = new%js Typed_array.uint8Array 4 in
   let h = app.canvas##.height in
   let out =
     Array.init pts##.length (fun i ->
         let p = Js.Optdef.get (Js.array_get pts i) (fun () -> Js.array [||]) in
-        let c j = Js.float_of_number (Js.Optdef.get (Js.array_get p j) (fun () -> Js.number_of_float 0.)) in
-        let x = int_of_float (c 0 *. app.cam.dpr) and y = int_of_float (c 1 *. app.cam.dpr) in
+        let c j =
+          Js.float_of_number
+            (Js.Optdef.get (Js.array_get p j) (fun () -> Js.number_of_float 0.))
+        in
+        let x = int_of_float (c 0 *. app.cam.dpr)
+        and y = int_of_float (c 1 *. app.cam.dpr) in
         gl##readPixels x (h - 1 - y) 1 1 gl##._RGBA gl##._UNSIGNED_BYTE_ px;
-        Js.array [| Typed_array.unsafe_get px 0; Typed_array.unsafe_get px 1; Typed_array.unsafe_get px 2 |])
+        Js.array
+          [|
+            Typed_array.unsafe_get px 0;
+            Typed_array.unsafe_get px 1;
+            Typed_array.unsafe_get px 2;
+          |])
   in
   Gl.check gl "readPixels";
   Js.array out
@@ -334,7 +403,8 @@ let bench app n =
 
 let js_list l = Js.array (Array.of_list (List.map Js.string l))
 
-let scene_decoder app = match app.scene with Pack _ -> "pack" | Chunked (r, _) -> decoder_name r
+let scene_decoder app =
+  match app.scene with Pack _ -> "pack" | Chunked (r, _) -> decoder_name r
 
 (* What the benchmark mode (Bench) needs of the page. *)
 let bench_env app =
@@ -360,22 +430,27 @@ let bench_env app =
 
 let install_hook app ~(zero_copy : Js.Unsafe.any) =
   let f = Js.Unsafe.inject in
-  let hook = (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) in
+  let hook = Js.Unsafe.get Js.Unsafe.global (Js.string "__map") in
   let set name v = Js.Unsafe.set hook (Js.string name) v in
   set "project"
-    (f (Js.wrap_callback (fun lon lat ->
+    (f
+       (Js.wrap_callback (fun lon lat ->
             let x, y = project app (Js.to_float lon) (Js.to_float lat) in
             Js.array [| Js.float x; Js.float y |])));
   set "unproject"
-    (f (Js.wrap_callback (fun x y ->
+    (f
+       (Js.wrap_callback (fun x y ->
             let lon, lat = unproject app (Js.to_float x) (Js.to_float y) in
             Js.array [| Js.float lon; Js.float lat |])));
   set "setView"
-    (f (Js.wrap_callback (fun lon lat zoom ->
-            set_view app ~lon:(Js.to_float lon) ~lat:(Js.to_float lat) ~zoom:(Js.to_float zoom);
+    (f
+       (Js.wrap_callback (fun lon lat zoom ->
+            set_view app ~lon:(Js.to_float lon) ~lat:(Js.to_float lat)
+              ~zoom:(Js.to_float zoom);
             render app)));
   set "stats"
-    (f (Js.wrap_callback (fun () ->
+    (f
+       (Js.wrap_callback (fun () ->
             let s = app.stats in
             Js.Unsafe.obj
               [|
@@ -389,56 +464,65 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 ("canvasWidth", f app.canvas##.width);
                 ("canvasHeight", f app.canvas##.height);
               |]
-              |> fun o ->
-              (match app.scene with
-              | Pack (_, pack) ->
-                  List.iter
-                    (fun (k, v) -> Js.Unsafe.set o (Js.string k) (f v))
-                    [
-                      ("fillVertices", Bigarray.Array1.dim pack.fill_xy / 2);
-                      ("fillIndices", Bigarray.Array1.dim pack.fill_idx);
-                      ("linePoints", Bigarray.Array1.dim pack.line_xy / 2);
-                      ("batches", Array.length pack.batches);
-                    ]
-              | Chunked (_, l) ->
-                  let c = Chunk_loader.stats l in
-                  List.iter
-                    (fun (k, v) -> Js.Unsafe.set o (Js.string k) v)
-                    [
-                      ("tier", f c.tier);
-                      ("visible", f c.visible);
-                      ("loaded", f c.loaded);
-                      ("inFlight", f c.in_flight);
-                      ("cachedBytes", f c.cached_bytes);
-                      ("limitBytes", f c.limit_bytes);
-                      ("fetchedBytes", f (Js.float c.fetched_bytes));
-                      ("requests", f c.requests);
-                      ("aborted", f c.aborted);
-                      ("uploads", f c.uploads);
-                      ("uploadMs", f (Js.float c.upload_ms));
-                      ("uploadMaxMs", f (Js.float c.upload_max_ms));
-                      ("decodeMs", f (Js.float c.decode_ms));
-                      ("decodeMaxMs", f (Js.float c.decode_max_ms));
-                      ("complete", f (Js.bool c.complete));
-                      ("fallback", f c.fallback);
-                      ("drawnChunks", f c.drawn_chunks);
-                      ("pages", f c.pages);
-                      ("pagesLoaded", f c.pages_loaded);
-                      ("pageRequests", f c.page_requests);
-                      ("pageBytes", f (Js.float c.page_bytes));
-                    ]);
-              o)));
+            |> fun o ->
+            (match app.scene with
+            | Pack (_, pack) ->
+                List.iter
+                  (fun (k, v) -> Js.Unsafe.set o (Js.string k) (f v))
+                  [
+                    ("fillVertices", Bigarray.Array1.dim pack.fill_xy / 2);
+                    ("fillIndices", Bigarray.Array1.dim pack.fill_idx);
+                    ("linePoints", Bigarray.Array1.dim pack.line_xy / 2);
+                    ("batches", Array.length pack.batches);
+                  ]
+            | Chunked (_, l) ->
+                let c = Chunk_loader.stats l in
+                List.iter
+                  (fun (k, v) -> Js.Unsafe.set o (Js.string k) v)
+                  [
+                    ("tier", f c.tier);
+                    ("visible", f c.visible);
+                    ("loaded", f c.loaded);
+                    ("inFlight", f c.in_flight);
+                    ("cachedBytes", f c.cached_bytes);
+                    ("limitBytes", f c.limit_bytes);
+                    ("fetchedBytes", f (Js.float c.fetched_bytes));
+                    ("requests", f c.requests);
+                    ("aborted", f c.aborted);
+                    ("uploads", f c.uploads);
+                    ("uploadMs", f (Js.float c.upload_ms));
+                    ("uploadMaxMs", f (Js.float c.upload_max_ms));
+                    ("decodeMs", f (Js.float c.decode_ms));
+                    ("decodeMaxMs", f (Js.float c.decode_max_ms));
+                    ("complete", f (Js.bool c.complete));
+                    ("fallback", f c.fallback);
+                    ("drawnChunks", f c.drawn_chunks);
+                    ("pages", f c.pages);
+                    ("pagesLoaded", f c.pages_loaded);
+                    ("pageRequests", f c.page_requests);
+                    ("pageBytes", f (Js.float c.page_bytes));
+                  ]);
+            o)));
   set "pixelStats" (f (Js.wrap_callback (fun () -> pixel_stats app)));
   (* bench(n): n frames to completion; bench(name or {...}): the benchmark mode. *)
   set "bench"
-    (f (Js.wrap_callback (fun (arg : Js.Unsafe.any) ->
-            if String.equal (Js.to_string (Js.typeof arg)) "number" then f (Js.float (bench app (int_of_float (Js.float_of_number (Js.Unsafe.coerce arg)))))
+    (f
+       (Js.wrap_callback (fun (arg : Js.Unsafe.any) ->
+            if String.equal (Js.to_string (Js.typeof arg)) "number" then
+              f
+                (Js.float
+                   (bench app
+                      (int_of_float (Js.float_of_number (Js.Unsafe.coerce arg)))))
             else
               match Bench.of_spec arg with
-              | Ok (path, mode, frames) -> Promise.to_any (Bench.run (bench_env app) ?mode ?frames path)
-              | Error e -> Promise.to_any (Promise.reject (Promise.error_of_exn (Failure e))))));
+              | Ok (path, mode, frames) ->
+                  Promise.to_any (Bench.run (bench_env app) ?mode ?frames path)
+              | Error e ->
+                  Promise.to_any
+                    (Promise.reject (Promise.error_of_exn (Failure e))))));
   set "only"
-    (f (Js.wrap_callback (fun kinds ->
+    (f
+       (Js.wrap_callback (fun kinds ->
             let k : Map_pack.kind list =
               match Js.to_string kinds with
               | "fill" -> [ Triangles ]
@@ -446,7 +530,9 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
               | "none" -> []
               | _ -> [ Triangles; Segments ]
             in
-            match app.scene with Pack (r, _) -> Renderer.set_kinds r k | Chunked (r, _) -> Chunk_renderer.set_kinds r k)));
+            match app.scene with
+            | Pack (r, _) -> Renderer.set_kinds r k
+            | Chunked (r, _) -> Chunk_renderer.set_kinds r k)));
   set "renderer" (f (Js.string (Gl.renderer_name app.gl)));
   (match app.scene with
   | Pack _ -> ()
@@ -459,74 +545,114 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                  (function poll() { if (check()) res(true); else if (performance.now() - t0 > (timeout || 60000)) res(false);
                    else setTimeout(poll, 10); })(); }); }; })|})
           [|
-            f (Js.wrap_callback (fun () ->
-                 Chunk_loader.update l app.cam;
-                 Option.iter (fun ll -> Label_layer.update ll app.cam (Chunk_loader.labels l)) app.labels;
-                 (* M9: what this update changed is drawn (and laid out) by a frame. *)
-                 (match app.labels with Some ll when Label_layer.animating ll -> request app | _ -> ());
-                 Js.bool
-                   (Chunk_loader.settled l
-                   && match app.labels with Some ll -> Label_layer.settled ll app.cam | None -> true)));
+            f
+              (Js.wrap_callback (fun () ->
+                   Chunk_loader.update l app.cam;
+                   Option.iter
+                     (fun ll ->
+                       Label_layer.update ll app.cam (Chunk_loader.labels l))
+                     app.labels;
+                   (* M9: what this update changed is drawn (and laid out) by a frame. *)
+                   (match app.labels with
+                   | Some ll when Label_layer.animating ll -> request app
+                   | _ -> ());
+                   Js.bool
+                     (Chunk_loader.settled l
+                     &&
+                     match app.labels with
+                     | Some ll -> Label_layer.settled ll app.cam
+                     | None -> true)));
           |]
       in
       set "settled" settled;
       set "decoder" (f (Js.string (decoder_name r)));
       set "setTier"
-        (f (Js.wrap_callback (fun k ->
+        (f
+           (Js.wrap_callback (fun k ->
                 let k = int_of_float (Js.float_of_number k) in
                 Chunk_loader.set_tier l (if k < 0 then None else Some k);
                 render app)));
       set "setCacheLimit"
-        (f (Js.wrap_callback (fun mb ->
-                Chunk_loader.set_limit l (int_of_float (Js.float_of_number mb *. 1048576.));
+        (f
+           (Js.wrap_callback (fun mb ->
+                Chunk_loader.set_limit l
+                  (int_of_float (Js.float_of_number mb *. 1048576.));
                 render app)));
       set "setLayering"
-        (f (Js.wrap_callback (fun b ->
+        (f
+           (Js.wrap_callback (fun b ->
                 Chunk_renderer.set_layering r (Js.to_bool b);
                 render app)));
       set "requestLog" (f (Js.wrap_callback (fun () -> Chunk_loader.log l)));
       Option.iter
         (fun ll ->
-          set "labels" (f (Js.wrap_callback (fun () -> Label_layer.placed ll app.cam)));
+          set "labels"
+            (f (Js.wrap_callback (fun () -> Label_layer.placed ll app.cam)));
           set "labelStats"
-            (f (Js.wrap_callback (fun () ->
+            (f
+               (Js.wrap_callback (fun () ->
                     let s = Label_layer.stats ll in
                     Js.Unsafe.obj
                       (Array.map
                          (fun (k, v) -> (k, f (Js.float v)))
                          [|
-                           ("candidates", float s.candidates); ("placed", float s.placed);
-                           ("poiCandidates", float s.poi_candidates); ("pois", float s.pois);
-                           ("drawn", float s.drawn); ("dropped", float s.dropped);
-                           ("placements", float s.placements); ("placeMs", s.place_ms);
-                           ("placeMaxMs", s.place_max_ms); ("placeTotalMs", s.place_total_ms);
-                           ("layoutMs", s.layout_ms); ("layouts", float s.layouts);
-                           ("vertices", float s.vertices); ("atlasEntries", float s.atlas.entries);
-                           ("atlasBytes", float s.atlas.bytes); ("atlasUsed", s.atlas.used);
-                           ("atlasResets", float s.atlas.resets); ("atlasUploads", float s.atlas.uploads); ("rasterised", float s.atlas.rasterised);
-                           ("rasterMs", s.atlas.raster_ms); ("measured", float s.atlas.measured);
+                           ("candidates", float s.candidates);
+                           ("placed", float s.placed);
+                           ("poiCandidates", float s.poi_candidates);
+                           ("pois", float s.pois);
+                           ("drawn", float s.drawn);
+                           ("dropped", float s.dropped);
+                           ("placements", float s.placements);
+                           ("placeMs", s.place_ms);
+                           ("placeMaxMs", s.place_max_ms);
+                           ("placeTotalMs", s.place_total_ms);
+                           ("layoutMs", s.layout_ms);
+                           ("layouts", float s.layouts);
+                           ("vertices", float s.vertices);
+                           ("atlasEntries", float s.atlas.entries);
+                           ("atlasBytes", float s.atlas.bytes);
+                           ("atlasUsed", s.atlas.used);
+                           ("atlasResets", float s.atlas.resets);
+                           ("atlasUploads", float s.atlas.uploads);
+                           ("rasterised", float s.atlas.rasterised);
+                           ("rasterMs", s.atlas.raster_ms);
+                           ("measured", float s.atlas.measured);
                            ("measureMs", s.atlas.measure_ms);
                            (* M9, second round. *)
-                           ("atlasEvictions", float s.atlas.evictions); ("jobs", float s.jobs);
-                           ("jobMs", s.job_ms); ("jobMaxMs", s.job_max_ms); ("jobFrames", float s.job_frames);
-                           ("jobWorkMs", s.job_work_ms); ("jobMaxWorkMs", s.job_max_work_ms);
+                           ("atlasEvictions", float s.atlas.evictions);
+                           ("jobs", float s.jobs);
+                           ("jobMs", s.job_ms);
+                           ("jobMaxMs", s.job_max_ms);
+                           ("jobFrames", float s.job_frames);
+                           ("jobWorkMs", s.job_work_ms);
+                           ("jobMaxWorkMs", s.job_max_work_ms);
                          |]))));
           set "setLabels"
-            (f (Js.wrap_callback (fun b ->
+            (f
+               (Js.wrap_callback (fun b ->
                     let b = Js.to_bool b in
                     Chunk_loader.set_labels l b;
                     Label_layer.set_enabled ll b;
                     render app))))
         app.labels;
       set "chunkTimings"
-        (f (Js.wrap_callback (fun () ->
+        (f
+           (Js.wrap_callback (fun () ->
                 Js.array
                   (Array.of_list
                      (List.map
                         (fun (c : Chunk_loader.timing) ->
                           Js.array
                             (Array.map Js.float
-                               [| float c.chunk; float c.length; float c.triangles; c.read_ms; c.decode_ms; c.upload_ms; c.check_ms |]))
+                               [|
+                                 float c.chunk;
+                                 float c.length;
+                                 float c.triangles;
+                                 c.read_ms;
+                                 c.decode_ms;
+                                 c.upload_ms;
+                                 c.check_ms;
+                               |]))
                         (Chunk_loader.timings l)))))));
   set "gpuBench"
     (Js.Unsafe.fun_call
@@ -548,17 +674,24 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 })(); }); }; })|})
        [| f app.gl; f (Js.wrap_callback (fun () -> render app)) |]);
   set "errors"
-    (f (Js.wrap_callback (fun () ->
-         (* The chunked renderer checks every 64 frames only: check now. *)
-         Gl.check app.gl "drawing";
-         js_list (Gl.errors ()))));
+    (f
+       (Js.wrap_callback (fun () ->
+            (* The chunked renderer checks every 64 frames only: check now. *)
+            Gl.check app.gl "drawing";
+            js_list (Gl.errors ()))));
   set "frameToScreen"
-    (f (Js.wrap_callback (fun x y ->
-            let sx, sy = Camera.to_screen app.cam (Js.to_float x, Js.to_float y) in
+    (f
+       (Js.wrap_callback (fun x y ->
+            let sx, sy =
+              Camera.to_screen app.cam (Js.to_float x, Js.to_float y)
+            in
             Js.array [| Js.float sx; Js.float sy |])));
   set "screenToFrame"
-    (f (Js.wrap_callback (fun x y ->
-            let fx, fy = Camera.of_screen app.cam (Js.to_float x, Js.to_float y) in
+    (f
+       (Js.wrap_callback (fun x y ->
+            let fx, fy =
+              Camera.of_screen app.cam (Js.to_float x, Js.to_float y)
+            in
             Js.array [| Js.float fx; Js.float fy |])));
   set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
   set "readCanvas" (f (Js.wrap_callback (fun () -> read_canvas app)));
@@ -567,57 +700,86 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
     (fun r ->
       set "routeState" (f (Js.wrap_callback (fun () -> Route_ui.state r)));
       set "routeLog" (f (Js.wrap_callback (fun () -> Route_ui.log r)));
-      set "clearRouteLog" (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
+      set "clearRouteLog"
+        (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
       set "setProfile"
-        (f (Js.wrap_callback (fun name ->
-                (match Array.find_index (fun s -> String.equal s (Js.to_string name)) (Route_ui.profile_names r) with
+        (f
+           (Js.wrap_callback (fun name ->
+                (match
+                   Array.find_index
+                     (fun s -> String.equal s (Js.to_string name))
+                     (Route_ui.profile_names r)
+                 with
                 | Some k -> Route_ui.set_profile r k
                 | None -> ());
                 render app)));
       set "setRoute"
-        (f (Js.wrap_callback (fun x0 y0 x1 y1 ->
+        (f
+           (Js.wrap_callback (fun x0 y0 x1 y1 ->
                 Route_ui.set_point r 0 (Js.to_float x0) (Js.to_float y0);
                 Route_ui.set_point r 1 (Js.to_float x1) (Js.to_float y1);
                 render app)));
       set "clearRoute"
-        (f (Js.wrap_callback (fun () ->
+        (f
+           (Js.wrap_callback (fun () ->
                 Route_ui.clear r;
                 render app)));
       set "routeTimings"
-        (f (Js.wrap_callback (fun queries runs ->
-                let res = Route_ui.timings r queries ~runs:(int_of_float (Js.float_of_number runs)) in
+        (f
+           (Js.wrap_callback (fun queries runs ->
+                let res =
+                  Route_ui.timings r queries
+                    ~runs:(int_of_float (Js.float_of_number runs))
+                in
                 render app;
                 res)));
       set "routeMany"
-        (f (Js.wrap_callback (fun queries ->
+        (f
+           (Js.wrap_callback (fun queries ->
                 let res = Route_ui.route_many r queries in
                 render app;
                 res))))
     app.route;
   set "zeroCopy" zero_copy;
   set "classes"
-    (f (js_list (Array.to_list (match app.scene with Pack (_, p) -> p.classes | Chunked (_, l) -> (Chunk_loader.manifest l).classes))));
+    (f
+       (js_list
+          (Array.to_list
+             (match app.scene with
+             | Pack (_, p) -> p.classes
+             | Chunked (_, l) -> (Chunk_loader.manifest l).classes))));
   set "ready" (f Js._true)
 
 (* ---- Start ---- *)
 
 let param name =
   let search = Js.to_string window##.location##.search in
-  let search = if String.length search > 0 then String.sub search 1 (String.length search - 1) else "" in
+  let search =
+    if String.length search > 0 then
+      String.sub search 1 (String.length search - 1)
+    else ""
+  in
   List.find_map
     (fun kv ->
       match String.index_opt kv '=' with
       | Some i when String.equal (String.sub kv 0 i) name ->
-          Some (Js.to_string (Js.decodeURIComponent (Js.string (String.sub kv (i + 1) (String.length kv - i - 1)))))
+          Some
+            (Js.to_string
+               (Js.decodeURIComponent
+                  (Js.string (String.sub kv (i + 1) (String.length kv - i - 1)))))
       | _ -> None)
     (String.split_on_char '&' search)
 
 let fail hud msg =
   Gl.report msg;
   Hud.show_errors hud;
-  Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "failed") (Js.Unsafe.inject (Js.string msg))
+  Js.Unsafe.set
+    (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
+    (Js.string "failed")
+    (Js.Unsafe.inject (Js.string msg))
 
-let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays ~zero_copy ~routing =
+let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
+    ~zero_copy ~routing =
   let app =
     {
       canvas;
@@ -632,7 +794,9 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
       stats = { draw_calls = 0; triangles = 0; segments = 0 };
       scheduled = false;
       held = false;
-      dpr_override = Option.bind (param "dpr") float_of_string_opt |> Option.map (Float.max 0.25);
+      dpr_override =
+        Option.bind (param "dpr") float_of_string_opt
+        |> Option.map (Float.max 0.25);
       route = None;
       labels;
     }
@@ -641,21 +805,36 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
   | None -> ()
   | Some (r, routing_info) ->
       let h = Routing.header r in
-      if h.h_frame.origin_x <>. frame.origin_x || h.h_frame.origin_y <>. frame.origin_y then
+      if
+        h.h_frame.origin_x <>. frame.origin_x
+        || h.h_frame.origin_y <>. frame.origin_y
+      then
         Gl.report
-          (Printf.sprintf "routing pack framed at (%.0f, %.0f), map at (%.0f, %.0f): routing disabled"
+          (Printf.sprintf
+             "routing pack framed at (%.0f, %.0f), map at (%.0f, %.0f): \
+              routing disabled"
              h.h_frame.origin_x h.h_frame.origin_y frame.origin_x frame.origin_y)
       else begin
         let profile =
           match param "profile" with
-          | Some p -> Option.value (Array.find_index (fun s -> String.equal s p) h.h_profiles) ~default:0
+          | Some p ->
+              Option.value
+                (Array.find_index (fun s -> String.equal s p) h.h_profiles)
+                ~default:0
           | None -> 0
         in
         (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
-        let ru = Route_ui.create ~prefetch:(match param "routeprefetch" with Some "1" -> true | _ -> false) overlays r ~profile in
+        let ru =
+          Route_ui.create
+            ~prefetch:
+              (match param "routeprefetch" with Some "1" -> true | _ -> false)
+            overlays r ~profile
+        in
         app.route <- Some ru;
         install_panel app ru;
-        Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "routingInfo")
+        Js.Unsafe.set
+          (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
+          (Js.string "routingInfo")
           (Js.Unsafe.inject (Js.string routing_info))
       end);
   resize app;
@@ -663,7 +842,11 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
   Camera.fit app.cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
   (match Option.map (String.split_on_char ',') (param "view") with
   | Some [ lon; lat; zoom ] -> (
-      match (float_of_string_opt lon, float_of_string_opt lat, float_of_string_opt zoom) with
+      match
+        ( float_of_string_opt lon,
+          float_of_string_opt lat,
+          float_of_string_opt zoom )
+      with
       | Some lon, Some lat, Some zoom -> set_view app ~lon ~lat ~zoom
       | _ -> ())
   | _ -> ());
@@ -673,7 +856,10 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
   | Some r, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
-        | [ Some lon; Some lat ] -> Some (Mercator.x_of_lon lon -. f.origin_x, Mercator.y_of_lat lat -. f.origin_y)
+        | [ Some lon; Some lat ] ->
+            Some
+              ( Mercator.x_of_lon lon -. f.origin_x,
+                Mercator.y_of_lat lat -. f.origin_y )
         | _ -> None
       in
       match List.map point (String.split_on_char ';' spec) with
@@ -694,12 +880,19 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
       | None ->
           Gl.report
             (Printf.sprintf "bench: no path named %s (%s)" name
-               (String.concat ", " (List.map (fun (p : Bench.path) -> p.name) Bench.paths)))
+               (String.concat ", "
+                  (List.map (fun (p : Bench.path) -> p.name) Bench.paths)))
       | Some path ->
-          let mode = match param "benchmode" with Some "cold" -> Bench.Cold | _ -> Warm in
+          let mode =
+            match param "benchmode" with Some "cold" -> Bench.Cold | _ -> Warm
+          in
           let frames = Option.bind (param "frames") int_of_string_opt in
-          let detail = match param "benchdetail" with Some "1" -> true | _ -> false in
-          ignore (Bench.run (bench_env app) ~mode ?frames ~detail path : Js.Unsafe.any Promise.t))
+          let detail =
+            match param "benchdetail" with Some "1" -> true | _ -> false
+          in
+          ignore
+            (Bench.run (bench_env app) ~mode ?frames ~detail path
+              : Js.Unsafe.any Promise.t))
   | None -> ());
   app
 
@@ -707,7 +900,10 @@ let new_canvas () =
   let canvas = Dom_html.createCanvas document in
   canvas##.id := Js.string "map";
   Dom.appendChild document##.body canvas;
-  (canvas, Gl.create ~msaa:(match param "msaa" with Some "0" -> false | _ -> true) canvas)
+  ( canvas,
+    Gl.create
+      ~msaa:(match param "msaa" with Some "0" -> false | _ -> true)
+      canvas )
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -722,12 +918,21 @@ let start_pack hud url buf ~fetch_ms ~routing =
   let renderer = Renderer.create gl pack in
   let upload_ms = now () -. t1 in
   let info =
-    Printf.sprintf "%s: %.0f kB · fetch %.0f ms · read %.1f ms · upload %.1f ms · zero-copy %b\n%s" url
-      (float buf##.byteLength /. 1e3) fetch_ms read_ms upload_ms zero_copy (Gl.renderer_name gl)
+    Printf.sprintf
+      "%s: %.0f kB · fetch %.0f ms · read %.1f ms · upload %.1f ms · zero-copy \
+       %b\n\
+       %s"
+      url
+      (float buf##.byteLength /. 1e3)
+      fetch_ms read_ms upload_ms zero_copy (Gl.renderer_name gl)
   in
   ignore
-    (start hud ~url ~scene:(Pack (renderer, pack)) ~gl ~canvas ~frame:pack.frame ~background:pack.background ~info
-       ~overlays:(Renderer.overlays renderer) ~zero_copy:(Js.Unsafe.inject (Js.bool zero_copy)) ~routing
+    (start hud ~url
+       ~scene:(Pack (renderer, pack))
+       ~gl ~canvas ~frame:pack.frame ~background:pack.background ~info
+       ~overlays:(Renderer.overlays renderer)
+       ~zero_copy:(Js.Unsafe.inject (Js.bool zero_copy))
+       ~routing
       : app)
 
 (* The Rust decoder of coded triangles (data/tricodec.wasm, decoder=wasm, the default when
@@ -748,68 +953,98 @@ let start_map hud url buf ~fetch_ms ~routing =
   let renderer = Chunk_renderer.create ~decoder gl m in
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
   (match param "casing" with
-   | Some "0" -> Chunk_renderer.set_casing renderer false
-   | _ -> ());
+  | Some "0" -> Chunk_renderer.set_casing renderer false
+  | _ -> ());
   let data_url = Filename.concat (Filename.dirname url) m.data in
   let app = ref None in
   let on_change () = Option.iter request !app in
-  let limit = Option.bind (param "cache") float_of_string_opt |> Option.map (fun mb -> int_of_float (mb *. 1048576.)) in
+  let limit =
+    Option.bind (param "cache") float_of_string_opt
+    |> Option.map (fun mb -> int_of_float (mb *. 1048576.))
+  in
   (* M10: the index file's pages, next to the manifest. *)
-  let pages = Map_pages.create ?store:!Offline.store m ~url:(Filename.concat (Filename.dirname url) m.paging.index) in
+  let pages =
+    Map_pages.create ?store:!Offline.store m
+      ~url:(Filename.concat (Filename.dirname url) m.paging.index)
+  in
   (* chunkbudget=MS: ms of chunk reading and uploading per frame (default 16; 0: none). *)
-  let budget = Option.bind (param "chunkbudget") float_of_string_opt |> Option.value ~default:16. in
+  let budget =
+    Option.bind (param "chunkbudget") float_of_string_opt
+    |> Option.value ~default:16.
+  in
   let budget = if budget >. 0. then Some budget else None in
   (* rangemax=BYTES: the longest request (several chunks coalesced), default 1 MB. *)
-  let max_length = Option.bind (param "rangemax") int_of_string_opt |> Option.map (max 1) in
+  let max_length =
+    Option.bind (param "rangemax") int_of_string_opt |> Option.map (max 1)
+  in
   (* uploadcheck=1: getError after each chunk uploaded (default none: a wait for the GPU
      process, 2 ms per chunk on a phone; errors are still found, without the chunk). *)
   let check = match param "uploadcheck" with Some "1" -> true | _ -> false in
-  let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ~check ?max_length renderer m ~data_url ~on_change in
+  let loader =
+    Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ~check
+      ?max_length renderer m ~data_url ~on_change
+  in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   (match param "layering" with
-   | Some "0" -> Chunk_renderer.set_layering renderer false
-   | _ -> ());
+  | Some "0" -> Chunk_renderer.set_layering renderer false
+  | _ -> ());
   (* labels=0: none (M9). *)
   let labels =
     match param "labels" with
     | Some "0" -> None
-    | _ -> Some (Label_layer.create ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt) gl m)
+    | _ ->
+        Some
+          (Label_layer.create
+             ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt)
+             gl m)
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
   let info =
-    Printf.sprintf "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n%s" url
-      (float buf##.byteLength /. 1e3) (Array.length m.chunks) (m.data_length /. 1048576.) fetch_ms read_ms
-      (Gl.renderer_name gl)
+    Printf.sprintf
+      "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n\
+       %s"
+      url
+      (float buf##.byteLength /. 1e3)
+      (Array.length m.chunks)
+      (m.data_length /. 1048576.)
+      fetch_ms read_ms (Gl.renderer_name gl)
   in
   let zero_copy =
-    Js.Unsafe.inject (Js.wrap_callback (fun () -> Js.bool (Chunk_loader.stats loader).zero_copy))
+    Js.Unsafe.inject
+      (Js.wrap_callback (fun () ->
+           Js.bool (Chunk_loader.stats loader).zero_copy))
   in
   let a =
-    start ?labels hud ~url ~scene:(Chunked (renderer, loader)) ~gl ~canvas ~frame:m.frame ~background:m.background ~info
-      ~overlays:(Chunk_renderer.overlays renderer) ~zero_copy ~routing
+    start ?labels hud ~url
+      ~scene:(Chunked (renderer, loader))
+      ~gl ~canvas ~frame:m.frame ~background:m.background ~info
+      ~overlays:(Chunk_renderer.overlays renderer)
+      ~zero_copy ~routing
   in
   app := Some a;
   (* M8: the manifest's chunks for the offline store, the region download panel. *)
   Offline.register_map ~url pages;
-  Offline.install_regions ~cam:a.cam ~map_url:url ~data_url pages ~routing:(fun () -> Option.map Route_ui.routing a.route)
+  Offline.install_regions ~cam:a.cam ~map_url:url ~data_url pages
+    ~routing:(fun () -> Option.map Route_ui.routing a.route)
 
 let fetch_buffer url =
   Fetch.fetch (Js.string url)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if not (Js.to_bool r##.ok) then
-        Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
+        Promise.reject
+          (Promise.error_of_exn
+             (Failure (Printf.sprintf "%s: HTTP %d" url r##.status)))
       else r##arrayBuffer)
 
 let load_tricodec ~chunked =
-  match chunked, param "decoder" with
-  | false, _
-  | _, Some ("ocaml" | "bytes") ->
-    Promise.resolve ()
+  match (chunked, param "decoder") with
+  | false, _ | _, Some ("ocaml" | "bytes") -> Promise.resolve ()
   | _ ->
-    fetch_buffer (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
-    |> Promise.then_ Tri_wasm.instantiate
-    |> Promise.map (fun t -> tricodec := Some t)
-    |> Promise.catch (fun _ -> Promise.resolve ())
+      fetch_buffer
+        (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
+      |> Promise.then_ Tri_wasm.instantiate
+      |> Promise.map (fun t -> tricodec := Some t)
+      |> Promise.catch (fun _ -> Promise.resolve ())
 
 (* The routing runtime and pack, instantiated and opened, with a line for the HUD.
    [routing=URL] names the pack and must load; [routing=0] disables routing. Without the
@@ -824,33 +1059,51 @@ let rec load_routing ~pack =
   | Some url -> load_routing_from url
 
 and load_routing_from url =
-      let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
-      let t0 = now () in
-      Promise.all [ fetch_buffer wasm; Offline.fetch_manifest url (* M8: or the stored copy *) ]
-      |> Promise.then_ (function
-        | [ w; p ] ->
-            let fetch_ms = now () -. t0 in
-            Routing.instantiate w
-            |> Promise.then_ (fun exports ->
-                let t1 = now () in
-                (* A pack refused (an older format...): its message, not an OCaml exception
+  let wasm = Option.value (param "wasm") ~default:"data/routing.wasm" in
+  let t0 = now () in
+  Promise.all
+    [
+      fetch_buffer wasm; Offline.fetch_manifest url (* M8: or the stored copy *);
+    ]
+  |> Promise.then_ (function
+    | [ w; p ] ->
+        let fetch_ms = now () -. t0 in
+        Routing.instantiate w
+        |> Promise.then_ (fun exports ->
+            let t1 = now () in
+            (* A pack refused (an older format...): its message, not an OCaml exception
                    the page's handler can only show as "[object WebAssembly.Exception]". *)
-                (match Routing.open_any ?store:!Offline.store exports p ~url ~hybrid:(match param "routemode" with Some "hybrid" -> true | _ -> false) with
-                | r -> r
-                | exception (Container.Format_error m | Failure m) ->
-                    Promise.reject (Promise.error_of_any (Js.Unsafe.inject (new%js Js.error_constr (Js.string (url ^ ": " ^ m))))))
-                |> Promise.map (fun r ->
+            (match
+               Routing.open_any ?store:!Offline.store exports p ~url
+                 ~hybrid:
+                   (match param "routemode" with
+                   | Some "hybrid" -> true
+                   | _ -> false)
+             with
+              | r -> r
+              | exception (Container.Format_error m | Failure m) ->
+                  Promise.reject
+                    (Promise.error_of_any
+                       (Js.Unsafe.inject
+                          (new%js Js.error_constr (Js.string (url ^ ": " ^ m))))))
+            |> Promise.map (fun r ->
                 Offline.register_routing ~url r;
                 let open_ms = now () -. t1 in
                 Some
                   ( r,
-                    Printf.sprintf "%s: %.0f kB, wasm %.0f kB · fetch %.0f ms · open %.1f ms · %d kB allocated"
-                      url (float p##.byteLength /. 1e3) (float w##.byteLength /. 1e3) fetch_ms open_ms
+                    Printf.sprintf
+                      "%s: %.0f kB, wasm %.0f kB · fetch %.0f ms · open %.1f \
+                       ms · %d kB allocated"
+                      url
+                      (float p##.byteLength /. 1e3)
+                      (float w##.byteLength /. 1e3)
+                      fetch_ms open_ms
                       (Routing.runtime_bytes r / 1000) )))
-        | _ -> assert false)
+    | _ -> assert false)
 
 let () =
-  Js.Unsafe.set Js.Unsafe.global (Js.string "__map") (Js.Unsafe.obj [| ("ready", Js.Unsafe.inject Js._false) |]);
+  Js.Unsafe.set Js.Unsafe.global (Js.string "__map")
+    (Js.Unsafe.obj [| ("ready", Js.Unsafe.inject Js._false) |]);
   let hud = Hud.create () in
   let chunked, url =
     match (param "map", param "pack") with
@@ -865,19 +1118,31 @@ let () =
     | e -> fail hud (Printf.sprintf "%s" (Printexc.to_string e))
   in
   (* M8: the offline store opens first; the manifests come from it when offline. *)
-  let map = Offline.start param |> Promise.then_ (fun () -> Offline.fetch_manifest url) |> Promise.map (fun buf -> (buf, now () -. t0)) in
+  let map =
+    Offline.start param
+    |> Promise.then_ (fun () -> Offline.fetch_manifest url)
+    |> Promise.map (fun buf -> (buf, now () -. t0))
+  in
   ignore
     (Promise.all
        [
-         Promise.map (fun m -> `Map m) map; Promise.map (fun r -> `Routing r) (Offline.start param |> Promise.then_ (fun () -> load_routing ~pack:url));
+         Promise.map (fun m -> `Map m) map;
+         Promise.map
+           (fun r -> `Routing r)
+           (Offline.start param
+           |> Promise.then_ (fun () -> load_routing ~pack:url));
          Promise.map (fun () -> `Tricodec) (load_tricodec ~chunked);
        ]
     |> Promise.map
          (guard (function
            | [ `Map (buf, fetch_ms); `Routing routing; `Tricodec ] ->
-               (if chunked then start_map else start_pack) hud url buf ~fetch_ms ~routing
+               (if chunked then start_map else start_pack)
+                 hud url buf ~fetch_ms ~routing
            | _ -> assert false))
     |> Promise.catch (fun e ->
-        let text = Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |] in
+        let text =
+          Js.Unsafe.fun_call Js.Unsafe.global##._String
+            [| Promise.error_to_any e |]
+        in
         fail hud (Printf.sprintf "loading %s: %s" url (Js.to_string text));
         Promise.resolve ()))

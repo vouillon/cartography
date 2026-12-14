@@ -17,7 +17,9 @@ let compare_on keys (a : row) (b : row) =
 let compare_rows (a : row) (b : row) = List.compare Value.compare a b
 let sort_by keys rows = List.stable_sort (compare_on keys) rows
 let sort_rows rows = List.sort compare_rows rows
-let has_null_key (r : row) keys = List.exists (fun k -> get r k = Value.Null) keys
+
+let has_null_key (r : row) keys =
+  List.exists (fun k -> get r k = Value.Null) keys
 
 let matches lkeys rkeys (l : row) (r : row) =
   (not (has_null_key l lkeys))
@@ -47,7 +49,8 @@ let groups keys rows =
     match groups with
     | [] -> [ (project r keys, [ r ]) ]
     | (k, rs) :: gs ->
-        if List.compare Value.compare k (project r keys) = 0 then (k, r :: rs) :: gs
+        if List.compare Value.compare k (project r keys) = 0 then
+          (k, r :: rs) :: gs
         else (k, rs) :: add gs r
   in
   List.fold_left add [] rows |> List.map (fun (k, rs) -> (k, List.rev rs))
@@ -82,14 +85,16 @@ let sum_float col : agg =
   | vs ->
       Value.Float
         (List.fold_left
-           (fun s v -> match v with Value.Float x -> s +. x | _ -> assert false)
+           (fun s v ->
+             match v with Value.Float x -> s +. x | _ -> assert false)
            0. vs)
 
 let extremum pick col : agg =
  fun rs ->
   match non_null col rs with
   | [] -> Value.Null
-  | v :: vs -> List.fold_left (fun a x -> if pick (Value.compare x a) then x else a) v vs
+  | v :: vs ->
+      List.fold_left (fun a x -> if pick (Value.compare x a) then x else a) v vs
 
 let min = extremum (fun c -> c < 0)
 let max = extremum (fun c -> c > 0)
@@ -147,13 +152,15 @@ let window ~within ~order funcs rows =
                     Value.Int
                       (prefix_sum
                          (if exclusive then i - 1 else i)
-                         (fun r -> match get r col with Value.Int x -> x | _ -> 0))
+                         (fun r ->
+                           match get r col with Value.Int x -> x | _ -> 0))
                 | Running_count { exclusive; cond } ->
                     Value.Int
                       (prefix_sum
                          (if exclusive then i - 1 else i)
                          (fun r -> if cond r = Some true then 1 else 0))
                 | Lag col -> if i = 0 then Value.Null else get a.(i - 1) col
-                | Lead col -> if i = n - 1 then Value.Null else get a.(i + 1) col)
+                | Lead col ->
+                    if i = n - 1 then Value.Null else get a.(i + 1) col)
               funcs))
     (partitions within rows)

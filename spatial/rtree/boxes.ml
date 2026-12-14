@@ -29,8 +29,12 @@ let max_x w ~page i = get w ~page 2 i
 let max_y w ~page i = get w ~page 3 i
 let is_empty w ~page i = min_x w ~page i > max_x w ~page i
 
-let intersecting (w : words) ~page ~first ~count qx0 qy0 qx1 qy1 (out : int array) =
-  if count < 0 || (first land (per_page - 1)) + count > per_page || Array.length out < count
+let intersecting (w : words) ~page ~first ~count qx0 qy0 qx1 qy1
+    (out : int array) =
+  if
+    count < 0
+    || (first land (per_page - 1)) + count > per_page
+    || Array.length out < count
   then invalid_arg "Boxes.intersecting";
   if count = 0 then 0
   else begin

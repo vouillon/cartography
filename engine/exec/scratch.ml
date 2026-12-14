@@ -3,7 +3,9 @@ let counter = Atomic.make 0
 let rec remove_tree path =
   match (Unix.lstat path).st_kind with
   | Unix.S_DIR ->
-      Array.iter (fun f -> remove_tree (Filename.concat path f)) (Sys.readdir path);
+      Array.iter
+        (fun f -> remove_tree (Filename.concat path f))
+        (Sys.readdir path);
       Unix.rmdir path
   | _ -> Sys.remove path
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
@@ -23,9 +25,12 @@ type t = {
   mutable peak : int;
   lock : Mutex.t;
   fd_lock : Mutex.t;
-  mutable lru_head : writer option;  (** Most-recently-used inactive open writer. *)
-  mutable lru_tail : writer option;  (** Least-recently-used inactive open writer. *)
-  mutable open_head : writer option;  (** All currently open writers (active + inactive). *)
+  mutable lru_head : writer option;
+      (** Most-recently-used inactive open writer. *)
+  mutable lru_tail : writer option;
+      (** Least-recently-used inactive open writer. *)
+  mutable open_head : writer option;
+      (** All currently open writers (active + inactive). *)
   mutable open_count : int;
   reserved : int Atomic.t;  (** Of the memory budget, by this query. *)
   mutable cleanups : (unit -> unit) list;
@@ -63,9 +68,9 @@ let create root =
 let try_reserve t n =
   Budget.try_reserve n
   && begin
-       ignore (Atomic.fetch_and_add t.reserved n : int);
-       true
-     end
+    ignore (Atomic.fetch_and_add t.reserved n : int);
+    true
+  end
 
 let force ?site t n =
   Budget.force ?site n;
@@ -75,9 +80,12 @@ let release t n =
   Budget.release n;
   ignore (Atomic.fetch_and_add t.reserved (-n) : int)
 
-let on_cleanup t f = Mutex.protect t.lock (fun () -> t.cleanups <- f :: t.cleanups)
+let on_cleanup t f =
+  Mutex.protect t.lock (fun () -> t.cleanups <- f :: t.cleanups)
 
-let fresh name = Printf.sprintf "%s.%d.%d" name (Unix.getpid ()) (Atomic.fetch_and_add counter 1)
+let fresh name =
+  Printf.sprintf "%s.%d.%d" name (Unix.getpid ())
+    (Atomic.fetch_and_add counter 1)
 
 let dir t =
   Mutex.protect t.lock (fun () ->
@@ -173,7 +181,10 @@ let acquire_writer w =
         match w.oc with
         | Some oc -> (Some oc, None)
         | None ->
-            let ev = if s.open_count >= max_open_writers then detach_lru_locked s else None in
+            let ev =
+              if s.open_count >= max_open_writers then detach_lru_locked s
+              else None
+            in
             s.open_count <- s.open_count + 1;
             (None, ev))
   in
@@ -188,7 +199,8 @@ let acquire_writer w =
             w.created <- true;
             oc
           end
-          else open_out_gen [ Open_wronly; Open_append; Open_binary ] 0o600 w.path
+          else
+            open_out_gen [ Open_wronly; Open_append; Open_binary ] 0o600 w.path
         with e ->
           Mutex.protect s.fd_lock (fun () -> s.open_count <- s.open_count - 1);
           raise e
@@ -260,12 +272,18 @@ let peak t = t.peak
 (* Tasks still running for the query are waited for first (they may write files), then
    what the query still holds of the budget is released and its directory removed. *)
 let cleanup t =
-  let cleanups = Mutex.protect t.lock (fun () -> let c = t.cleanups in t.cleanups <- []; c) in
+  let cleanups =
+    Mutex.protect t.lock (fun () ->
+        let c = t.cleanups in
+        t.cleanups <- [];
+        c)
+  in
   List.iter (fun f -> try f () with _ -> ()) (List.rev cleanups);
   close_all_writers t;
   Budget.release (Atomic.exchange t.reserved 0);
   Mutex.protect t.lock (fun () ->
-      (try Option.iter remove_tree t.dir with Unix.Unix_error _ | Sys_error _ -> ());
+      (try Option.iter remove_tree t.dir
+       with Unix.Unix_error _ | Sys_error _ -> ());
       t.dir <- None;
       t.bytes <- 0)
 

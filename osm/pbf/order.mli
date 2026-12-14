@@ -1,7 +1,7 @@
-(** Checking the [Sort.Type_then_ID] order: nodes, then ways, then
-    relations, with strictly increasing ids within each type (signed
-    comparison). The order is a writer's convention, announced in the
-    header, not a guarantee of the format: it must be verified.
+(** Checking the [Sort.Type_then_ID] order: nodes, then ways, then relations,
+    with strictly increasing ids within each type (signed comparison). The order
+    is a writer's convention, announced in the header, not a guarantee of the
+    format: it must be verified.
 
     Feed the blocks in file order; the first violation is kept. *)
 

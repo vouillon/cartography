@@ -5,13 +5,16 @@ type edge = {
   source : int;  (** OSM node id *)
   target : int;  (** OSM node id *)
   length_dm : int;
-  shape : (int * int) list;  (** (lon, lat) in 1e-7 degree, source first, target last *)
+  shape : (int * int) list;
+      (** (lon, lat) in 1e-7 degree, source first, target last *)
   times : (int option * int option) array;
-      (** One entry per profile, in the order car, bicycle, foot: (forward = source->target, backward), deciseconds; None = closed. *)
+      (** One entry per profile, in the order car, bicycle, foot: (forward =
+          source->target, backward), deciseconds; None = closed. *)
 }
 
 type graph = {
-  vertices : (int * int * int) list;  (** (OSM node id, lon, lat), any order, each node once *)
+  vertices : (int * int * int) list;
+      (** (OSM node id, lon, lat), any order, each node once *)
   edges : edge list;  (** any order *)
 }
 
@@ -19,13 +22,15 @@ type node = { id : int; lon : int; lat : int; tags : (string * string) list }
 type way = { wid : int; refs : int list; wtags : (string * string) list }
 
 val of_elements : nodes:node list -> ways:way list -> graph
-(** The rules applied to these elements (nodes and ways in any order; a ref to an id not in [nodes] is an unlocated node). *)
+(** The rules applied to these elements (nodes and ways in any order; a ref to
+    an id not in [nodes] is an unlocated node). *)
 
 val of_pbf : string -> graph
 (** [of_elements] on every node and way of the file. *)
 
 val profile_speeds : (string * string) list -> (int option * int option) array
-(** Per profile (car, bicycle, foot): the way's (forward, backward) speeds in km/h, for unit tests. *)
+(** Per profile (car, bicycle, foot): the way's (forward, backward) speeds in
+    km/h, for unit tests. *)
 
 val node_blocks : (string * string) list -> bool array
 (** Per profile: whether a node with these tags blocks it. *)

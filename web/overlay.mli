@@ -1,8 +1,9 @@
 (** Dynamic polylines drawn on top of the map (a route, markers), with
-    {!Line_program}: each layer is a points texture of fixed capacity, filled from a
-    typed array ([texSubImage2D] of the rows used, from the array itself: no copy), and a
-    list of batches of its points, drawn like stroke batches (a break point separates
-    lines; a segment of length 0 is a disc). Points are in frame coordinates. *)
+    {!Line_program}: each layer is a points texture of fixed capacity, filled
+    from a typed array ([texSubImage2D] of the rows used, from the array itself:
+    no copy), and a list of batches of its points, drawn like stroke batches (a
+    break point separates lines; a segment of length 0 is a disc). Points are in
+    frame coordinates. *)
 
 open Js_of_ocaml
 
@@ -10,7 +11,13 @@ type t
 (** The layers of one map, drawn in creation order. *)
 
 type layer
-type batch = { first : int; count : int; colour : Map_format.Map_pack.colour; width_px : float }
+
+type batch = {
+  first : int;
+  count : int;
+  colour : Map_format.Map_pack.colour;
+  width_px : float;
+}
 (** Points [first .. first + count - 1]; [width_px] in CSS pixels. *)
 
 val create : Gl.ctx -> t
@@ -19,12 +26,23 @@ val layer : t -> capacity:int -> layer
 (** A new layer, drawn after those created before, with a texture for [capacity]
     points. *)
 
-val set_points : t -> layer -> Typed_array.float32Array Js.t -> points:int -> unit
+val set_points :
+  t -> layer -> Typed_array.float32Array Js.t -> points:int -> unit
 (** Uploads the first [points] points (x, y interleaved) of the array. Above the
-    capacity, the texture is replaced by one twice as large (or of [points] points). *)
+    capacity, the texture is replaced by one twice as large (or of [points]
+    points). *)
 
 val set_batches : layer -> batch list -> unit
 
-val draw : t -> Line_program.t -> cx:float -> cy:float -> ppu:float -> w:float -> h:float -> dpr:float -> int * int
-(** Draws every layer, the view centred on [(cx, cy)] (frame coordinates): returns the
-    draw calls and the segments. Leaves the line program current. *)
+val draw :
+  t ->
+  Line_program.t ->
+  cx:float ->
+  cy:float ->
+  ppu:float ->
+  w:float ->
+  h:float ->
+  dpr:float ->
+  int * int
+(** Draws every layer, the view centred on [(cx, cy)] (frame coordinates):
+    returns the draw calls and the segments. Leaves the line program current. *)

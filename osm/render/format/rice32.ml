@@ -31,7 +31,12 @@ let[@inline always] bit_length v =
 let fast64 = Sys.int_size >= 63
 
 (* Growable byte buffer with pending low bits in [cur] ([nbits] bits). *)
-type writer = { mutable b : bytes; mutable pos : int; mutable cur : int; mutable nbits : int }
+type writer = {
+  mutable b : bytes;
+  mutable pos : int;
+  mutable cur : int;
+  mutable nbits : int;
+}
 
 let writer n = { b = Bytes.create (max 16 n); pos = 0; cur = 0; nbits = 0 }
 
@@ -53,7 +58,8 @@ let rec put w v n =
   if fast64 then begin
     ensure_writer w 8;
     let mask = if n >= 32 then 0xffff_ffff else (1 lsl n) - 1 in
-    let acc = ref (w.cur lor ((v land mask) lsl w.nbits)) and bits = ref (w.nbits + n) in
+    let acc = ref (w.cur lor ((v land mask) lsl w.nbits))
+    and bits = ref (w.nbits + n) in
     let p = ref w.pos and b = w.b in
     while !bits >= 32 do
       Bytes.set_int32_le b !p (Int32.of_int !acc);
@@ -77,7 +83,8 @@ let rec put w v n =
   end
   else begin
     ensure_writer w 4;
-    let acc = ref (w.cur lor ((v land ((1 lsl n) - 1)) lsl w.nbits)) and bits = ref (w.nbits + n) in
+    let acc = ref (w.cur lor ((v land ((1 lsl n) - 1)) lsl w.nbits))
+    and bits = ref (w.nbits + n) in
     let p = ref w.pos and b = w.b in
     while !bits >= 8 do
       Bytes.unsafe_set b !p (Char.unsafe_chr (!acc land 0xff));
@@ -111,7 +118,8 @@ let flush w =
   end
 
 let check_value v =
-  if v < 0 || (Sys.int_size > 33 && v lsr 32 <> 0) then invalid_arg "Rice32.encode: value outside 0 .. 2^32 - 1"
+  if v < 0 || (Sys.int_size > 33 && v lsr 32 <> 0) then
+    invalid_arg "Rice32.encode: value outside 0 .. 2^32 - 1"
 
 (* The bits of the [m] values from [first] at parameter [k]: remainders (padded to a
    byte), unary, escapes; or, as soon as they exceed [limit], some number above it (the
@@ -181,7 +189,8 @@ let parameter cnt suf a first m =
     let stop = ref false in
     while !k <= w && not !stop do
       let kk = !k in
-      if kk > !best && (((m * kk) + 7) land lnot 7) + m >= !best_bits then stop := true
+      if kk > !best && (((m * kk) + 7) land lnot 7) + m >= !best_bits then
+        stop := true
       else begin
         if kk <> guess && kk <> guess - 1 && kk <> guess + 1 then try_k kk;
         incr k
@@ -194,8 +203,9 @@ let parameter cnt suf a first m =
   end
 
 let[@inline always] zigzag32_fast d =
-  if fast64 && (d < -(1 lsl 31) || d >= 1 lsl 31) then invalid_arg "Bp32.zigzag32: outside the i32 range";
-  if d >= 0 then d lsl 1 else ((-d) lsl 1) - 1
+  if fast64 && (d < -(1 lsl 31) || d >= 1 lsl 31) then
+    invalid_arg "Bp32.zigzag32: outside the i32 range";
+  if d >= 0 then d lsl 1 else (-d lsl 1) - 1
 
 let encode_gen ~zigzag values =
   let n = Array.length values in
@@ -203,7 +213,9 @@ let encode_gen ~zigzag values =
     for i = 0 to n - 1 do
       check_value (Array.unsafe_get values i)
     done;
-  let unary = writer ((n / 2) + 16) and blocks = writer ((2 * n) + 16) and esc = writer 16 in
+  let unary = writer ((n / 2) + 16)
+  and blocks = writer ((2 * n) + 16)
+  and esc = writer 16 in
   let cnt = Array.make 38 0 and suf = Array.make 38 0 in
   let blk = if zigzag then Array.make 32 0 else [||] in
   let first = ref 0 in
@@ -343,7 +355,9 @@ let int_bits = ref Sys.int_size
 (* The largest value: 2{^32} - 1, or [max_int] (of [!int_bits]) where ints are
    narrower. *)
 let limit () =
-  if !int_bits > 33 then (1 lsl 32) - 1 else if !int_bits = Sys.int_size then max_int else (1 lsl (!int_bits - 1)) - 1
+  if !int_bits > 33 then (1 lsl 32) - 1
+  else if !int_bits = Sys.int_size then max_int
+  else (1 lsl (!int_bits - 1)) - 1
 
 (* The largest quotient at [k]: [limit lsr k], without shifting by the int size or more. *)
 let room limit k = if k >= !int_bits - 1 then 0 else limit lsr k
@@ -356,7 +370,8 @@ let get_uleb s p stop =
     let c = Char.code (String.unsafe_get s !p) in
     incr p;
     if !shift = 63 && c > 1 then fail "overlong unary length";
-    value := Int64.logor !value (Int64.shift_left (Int64.of_int (c land 0x7f)) !shift);
+    value :=
+      Int64.logor !value (Int64.shift_left (Int64.of_int (c land 0x7f)) !shift);
     continue := c land 0x80 <> 0;
     shift := !shift + 7
   done;
@@ -379,7 +394,8 @@ let unary s u0 u1 ~count out ~dst =
         let t = Array.unsafe_get ctz !c in
         let q = !run + t - !base in
         if q > cap then fail "unary: more than 16 zero bits before a one";
-        if !k >= count then fail "unary: more quotients than the %d values" count;
+        if !k >= count then
+          fail "unary: more quotients than the %d values" count;
         Array.unsafe_set out (dst + !k) q;
         incr k;
         c := !c land (!c - 1);
@@ -392,21 +408,27 @@ let unary s u0 u1 ~count out ~dst =
   if !k <> count then fail "unary: %d quotients for %d values" !k count
 
 let decode_into s ~pos ~len ~count out ~dst =
-  if count < 0 || dst < 0 || dst > Array.length out - count then invalid_arg "Rice32.decode_into";
-  if pos < 0 || len < 0 || pos > String.length s - len then invalid_arg "Rice32.decode_into: range";
+  if count < 0 || dst < 0 || dst > Array.length out - count then
+    invalid_arg "Rice32.decode_into";
+  if pos < 0 || len < 0 || pos > String.length s - len then
+    invalid_arg "Rice32.decode_into: range";
   let stop = pos + len in
   let limit = limit () in
   let rooms = Array.init 33 (room limit) in
   let p = ref pos in
   let u = get_uleb s p stop in
-  if Int64.unsigned_compare u (Int64.of_int (stop - !p)) > 0 then fail "unary stream beyond the section";
+  if Int64.unsigned_compare u (Int64.of_int (stop - !p)) > 0 then
+    fail "unary stream beyond the section";
   let u0 = !p in
   let u1 = u0 + Int64.to_int u in
   (* 1. The quotients (capped at 16) into [out]. *)
   unary s u0 u1 ~count out ~dst;
-  if u1 > u0 && Char.equal (String.unsafe_get s (u1 - 1)) '\000' then fail "unary: trailing zero byte";
+  if u1 > u0 && Char.equal (String.unsafe_get s (u1 - 1)) '\000' then
+    fail "unary: trailing zero byte";
   (* 2. The blocks: remainders, combined with the quotients; escapes noted. *)
-  let too_large q kb = fail "value of quotient %d at k = %d: over 2^32 - 1 or an int here" q kb in
+  let too_large q kb =
+    fail "value of quotient %d at k = %d: over 2^32 - 1 or an int here" q kb
+  in
   let at = ref u1 and rem = Array.make 32 0 and escaped = ref [] in
   let first = ref 0 in
   while !first < count do
@@ -423,7 +445,8 @@ let decode_into s ~pos ~len ~count out ~dst =
        (there unpack_block refuses it, but not with a simulated [!int_bits]). *)
     if kb >= !int_bits - 1 then
       for j = 0 to m - 1 do
-        if Array.unsafe_get rem j > limit then fail "remainder %d: over an int here" (Array.unsafe_get rem j)
+        if Array.unsafe_get rem j > limit then
+          fail "remainder %d: over an int here" (Array.unsafe_get rem j)
       done;
     (* [q <= room] ([limit lsr k]) makes [q * 2^k + r] at most [limit] (all ones), [r]
        being at most [limit]. A quotient of 16 is an escape: its remainder stored, its
@@ -449,8 +472,10 @@ let decode_into s ~pos ~len ~count out ~dst =
     let v = ref 0L in
     for j = 0 to n - 1 do
       let b = !bit + j in
-      if (Char.code (String.unsafe_get s (e0 + (b lsr 3))) lsr (b land 7)) land 1 = 1 then
-        v := Int64.logor !v (Int64.shift_left 1L j)
+      if
+        (Char.code (String.unsafe_get s (e0 + (b lsr 3))) lsr (b land 7)) land 1
+        = 1
+      then v := Int64.logor !v (Int64.shift_left 1L j)
     done;
     bit := !bit + n;
     !v
@@ -461,17 +486,22 @@ let decode_into s ~pos ~len ~count out ~dst =
       if l > 32 then fail "escape of %d bits" l;
       let q = Int64.add (Int64.of_int cap) (get l) in
       let r = Array.unsafe_get out i in
-      if Int64.compare q (Int64.of_int rooms.(kb)) > 0 then fail "escaped value over 2^32 - 1 or an int here";
+      if Int64.compare q (Int64.of_int rooms.(kb)) > 0 then
+        fail "escaped value over 2^32 - 1 or an int here";
       Array.unsafe_set out i ((Int64.to_int q lsl kb) lor r))
     (List.rev !escaped);
-  if (!bit + 7) / 8 <> stop - e0 then fail "escape stream: %d bytes for %d bits" (stop - e0) !bit;
-  if !bit land 7 <> 0 && Char.code (String.unsafe_get s (stop - 1)) lsr (!bit land 7) <> 0 then
-    fail "escape stream: non-zero padding bits"
+  if (!bit + 7) / 8 <> stop - e0 then
+    fail "escape stream: %d bytes for %d bits" (stop - e0) !bit;
+  if
+    !bit land 7 <> 0
+    && Char.code (String.unsafe_get s (stop - 1)) lsr (!bit land 7) <> 0
+  then fail "escape stream: non-zero padding bits"
 
 let decode s ~count =
   if count < 0 then invalid_arg "Rice32.decode: negative count";
   (* A one bit per value in the unary stream: checked before allocating. *)
-  if count / 8 > String.length s then fail "unary: %d values in %d bytes" count (String.length s);
+  if count / 8 > String.length s then
+    fail "unary: %d values in %d bytes" count (String.length s);
   let out = Array.make count 0 in
   decode_into s ~pos:0 ~len:(String.length s) ~count out ~dst:0;
   out

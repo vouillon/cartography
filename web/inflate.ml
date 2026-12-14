@@ -31,7 +31,12 @@ let inflate_js =
          })|})
 
 let raw (u8 : Typed_array.uint8Array Js.t) ~length : string Promise.t =
-  Promise.of_any (Js.Unsafe.fun_call (Lazy.force inflate_js) [| Js.Unsafe.inject u8; Js.Unsafe.inject length |])
-  |> Promise.map (fun (a : Typed_array.uint8Array Js.t) -> Typed_array.String.of_uint8Array a)
+  Promise.of_any
+    (Js.Unsafe.fun_call (Lazy.force inflate_js)
+       [| Js.Unsafe.inject u8; Js.Unsafe.inject length |])
+  |> Promise.map (fun (a : Typed_array.uint8Array Js.t) ->
+      Typed_array.String.of_uint8Array a)
 
-let supported () = Js.Optdef.test (Js.Unsafe.get Js.Unsafe.global (Js.string "DecompressionStream"))
+let supported () =
+  Js.Optdef.test
+    (Js.Unsafe.get Js.Unsafe.global (Js.string "DecompressionStream"))

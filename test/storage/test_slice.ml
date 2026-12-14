@@ -41,7 +41,9 @@ let gen_rows =
   G.(
     int_range 0 300 >>= fun n ->
     list_size (return n)
-      (quad (int_range 1 3) (option (int_range (-50) 50)) (oneof_list [ "a"; "b"; "cc" ])
+      (quad (int_range 1 3)
+         (option (int_range (-50) 50))
+         (oneof_list [ "a"; "b"; "cc" ])
          (list_size (int_range 0 4) (int_range (-9) 9)))
     >|= fun l ->
     let k = ref 0 in
@@ -71,34 +73,46 @@ let to_values r =
 (* Increasing, disjoint ranges within [0, n), some empty. *)
 let gen_ranges n =
   G.(
-    list_size (int_range 0 8) (pair (int_range 0 n) (int_range 0 n)) >|= fun l ->
-    let points = List.sort_uniq compare (List.concat_map (fun (a, b) -> [ a; b ]) l) in
-    let rec pairs = function a :: b :: rest -> (a, b) :: pairs rest | _ -> [] in
-    pairs points
-    @ match points with [ a ] -> [ (a, a) ] | _ -> [])
+    list_size (int_range 0 8) (pair (int_range 0 n) (int_range 0 n))
+    >|= fun l ->
+    let points =
+      List.sort_uniq compare (List.concat_map (fun (a, b) -> [ a; b ]) l)
+    in
+    let rec pairs = function
+      | a :: b :: rest -> (a, b) :: pairs rest
+      | _ -> []
+    in
+    pairs points @ match points with [ a ] -> [ (a, a) ] | _ -> [])
 
 let in_ranges ranges i = List.exists (fun (a, b) -> a <= i && i < b) ranges
 
 let check name expected actual =
   expected = actual
-  || QCheck.Test.fail_reportf "%s: expected %d rows, got %d" name (List.length expected)
-       (List.length actual)
+  || QCheck.Test.fail_reportf "%s: expected %d rows, got %d" name
+       (List.length expected) (List.length actual)
 
 let slice_test =
-  QCheck.Test.make ~name:"Table.slice: the rows of the ranges, memory and stored" ~count:200
+  QCheck.Test.make
+    ~name:"Table.slice: the rows of the ranges, memory and stored" ~count:200
     (QCheck.make
        G.(
          gen_rows >>= fun rows ->
          pair (return rows)
-           (pair (gen_ranges (List.length rows)) (oneof_list [ 1; 2; 7; 64; 65536 ]))))
+           (pair
+              (gen_ranges (List.length rows))
+              (oneof_list [ 1; 2; 7; 64; 65536 ]))))
     (fun (rows, (ranges, rgs)) ->
       let expected =
         List.filteri (fun i _ -> in_ranges ranges i) rows |> List.map to_values
       in
-      let mem = Table.build ~sorted_by:[ T.k ] ~unique:[ T.k ] T.def (values rows) in
+      let mem =
+        Table.build ~sorted_by:[ T.k ] ~unique:[ T.k ] T.def (values rows)
+      in
       with_dir (fun dir ->
           let db = Db.create dir in
-          let w = Db.Writer.create ~sorted_by:[ T.k ] ~row_group_size:rgs db "t" T.def in
+          let w =
+            Db.Writer.create ~sorted_by:[ T.k ] ~row_group_size:rgs db "t" T.def
+          in
           Db.Writer.add w (values rows);
           Db.Writer.commit w;
           let stored = Db.table db "t" ~def:T.def in
@@ -109,8 +123,11 @@ let slice_test =
               (* Descriptors and order are kept: no sort needed. *)
               && check (name ^ " select")
                    (List.map (fun r -> [ List.hd r ]) expected)
-                   (Q.to_rows (Q.scan s |> Q.order_by [ T.k ] |> Q.select [ T.k ]))
-              && Plan.count (( = ) Plan.Sort) (Q.plan (Q.scan s |> Q.order_by [ T.k ])) = 0
+                   (Q.to_rows
+                      (Q.scan s |> Q.order_by [ T.k ] |> Q.select [ T.k ]))
+              && Plan.count (( = ) Plan.Sort)
+                   (Q.plan (Q.scan s |> Q.order_by [ T.k ]))
+                 = 0
               (* A slice of a slice. *)
               &&
               let n = Table.length s in
@@ -121,7 +138,9 @@ let slice_test =
             [ ("memory", mem); ("stored", stored) ]))
 
 let chunks_test =
-  QCheck.Test.make ~name:"Table.read_chunk, chunk_start, chunk_count: the row groups" ~count:100
+  QCheck.Test.make
+    ~name:"Table.read_chunk, chunk_start, chunk_count: the row groups"
+    ~count:100
     (QCheck.make G.(pair gen_rows (oneof_list [ 1; 3; 64; 65536 ])))
     (fun (rows, rgs) ->
       with_dir (fun dir ->
@@ -139,10 +158,17 @@ let chunks_test =
                  let start = P.Table.chunk_start t i in
                  let cols = P.Table.read_chunk ~columns:[ 0 ] t i in
                  let (Engine_core.Column.Any c) = cols.(0) in
-                 let ks = List.init (Engine_core.Column.length c) (fun j -> Engine_core.Column.value c j) in
+                 let ks =
+                   List.init (Engine_core.Column.length c) (fun j ->
+                       Engine_core.Column.value c j)
+                 in
                  start = i * rgs
                  && ks
-                    = List.map (fun r -> Value.Int r.k) (List.filteri (fun j _ -> j >= start && j < start + rgs) rows))
+                    = List.map
+                        (fun r -> Value.Int r.k)
+                        (List.filteri
+                           (fun j _ -> j >= start && j < start + rgs)
+                           rows))
                (List.init count Fun.id)))
 
 let invalid_ranges_test () =
@@ -158,7 +184,8 @@ let invalid_ranges_test () =
 
 type cmp = Lt | Le | Gt | Ge | Eq | Ne
 
-let gen_pred = G.(pair (oneof_list [ Lt; Le; Gt; Ge; Eq; Ne ]) (int_range (-60) 400))
+let gen_pred =
+  G.(pair (oneof_list [ Lt; Le; Gt; Ge; Eq; Ne ]) (int_range (-60) 400))
 
 let expr (cmp, c) (column : int E.t) =
   let c = E.int c in
@@ -192,7 +219,11 @@ let counting_table rows ~chunk_rows =
     let get r = match j with 0 -> Some r.k | 1 -> r.v | _ -> None in
     if j > 1 then P.Table.Unknown
     else
-      let vs = List.filter_map (fun r -> get r) (Array.to_list (Array.sub arr lo (hi - lo))) in
+      let vs =
+        List.filter_map
+          (fun r -> get r)
+          (Array.to_list (Array.sub arr lo (hi - lo)))
+      in
       match vs with
       | [] -> P.Table.No_value
       | v :: _ ->
@@ -208,18 +239,21 @@ let counting_table rows ~chunk_rows =
     P.Table.iter_chunks ~columns s (fun c -> out := c);
     if hi = lo then [||] else !out
   in
-  ( P.Table.chunked T.def ~length:n ~chunk_rows ~read ~zone ~sorted_by:[ 0 ] ~unique:[ [ 0 ] ]
-      (),
+  ( P.Table.chunked T.def ~length:n ~chunk_rows ~read ~zone ~sorted_by:[ 0 ]
+      ~unique:[ [ 0 ] ] (),
     reads,
     zone )
 
 let zone_test =
-  QCheck.Test.make ~name:"zone maps: filtered scans read only the chunks that may match"
+  QCheck.Test.make
+    ~name:"zone maps: filtered scans read only the chunks that may match"
     ~count:300
     (QCheck.make G.(triple gen_rows (pair gen_pred gen_pred) (int_range 1 40)))
     (fun (rows, (p1, p2), chunk_rows) ->
       let t, reads, zone = counting_table rows ~chunk_rows in
-      let q = Q.scan t |> Q.filter E.(expr p1 T.k && expr p2 T.v) |> Q.select [ T.k ] in
+      let q =
+        Q.scan t |> Q.filter E.(expr p1 T.k && expr p2 T.v) |> Q.select [ T.k ]
+      in
       let expected =
         List.filter (fun r -> holds p1 (Some r.k) && holds p2 r.v) rows
         |> List.map (fun r -> [ Value.Int r.k ])
@@ -231,15 +265,15 @@ let zone_test =
         match z with
         | P.Table.Unknown -> true
         | P.Table.No_value -> false
-        | P.Table.Range (mn, mx) ->
+        | P.Table.Range (mn, mx) -> (
             let mn = Int64.to_int mn and mx = Int64.to_int mx in
-            (match cmp with
-               | Eq -> mn <= c && c <= mx
-               | Ne -> not (mn = c && mx = c)
-               | Lt -> mn < c
-               | Le -> mn <= c
-               | Gt -> mx > c
-               | Ge -> mx >= c)
+            match cmp with
+            | Eq -> mn <= c && c <= mx
+            | Ne -> not (mn = c && mx = c)
+            | Lt -> mn < c
+            | Le -> mn <= c
+            | Gt -> mx > c
+            | Ge -> mx >= c)
       in
       let chunks = (List.length rows + chunk_rows - 1) / chunk_rows in
       let expected_reads =
@@ -254,7 +288,8 @@ let zone_test =
               expected_reads chunks))
 
 let stored_zone_test =
-  QCheck.Test.make ~name:"zone maps: stored tables, same rows as without pruning" ~count:100
+  QCheck.Test.make
+    ~name:"zone maps: stored tables, same rows as without pruning" ~count:100
     (QCheck.make G.(triple gen_rows gen_pred (oneof_list [ 1; 3; 16; 64 ])))
     (fun (rows, p, rgs) ->
       with_dir (fun dir ->
@@ -264,9 +299,11 @@ let stored_zone_test =
           Db.Writer.commit w;
           let t = Db.table db "t" ~def:T.def in
           let expected =
-            List.filter (fun r -> holds p r.v) rows |> List.map (fun r -> [ Value.Int r.k ])
+            List.filter (fun r -> holds p r.v) rows
+            |> List.map (fun r -> [ Value.Int r.k ])
           in
-          check "stored" expected (Q.to_rows (Q.scan t |> Q.filter (expr p T.v) |> Q.select [ T.k ]))))
+          check "stored" expected
+            (Q.to_rows (Q.scan t |> Q.filter (expr p T.v) |> Q.select [ T.k ]))))
 
 let unit name f =
   QCheck.Test.make ~name ~count:1 QCheck.unit (fun () ->

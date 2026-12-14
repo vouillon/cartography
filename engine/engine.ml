@@ -11,6 +11,7 @@ module Config = struct
   let set_memory_budget m =
     S.set_memory m;
     Engine_exec.Exec.tune_gc ()
+
   let memory_budget = S.memory
   let set_domains = S.set_domains
   let domains = S.domains
@@ -127,7 +128,6 @@ module Slice = struct
   module Bool = D.Slice.Bool
   module String_codes = D.Slice.String_codes
   module Int_list = D.Slice.Int_list
-
   module String_list_codes = D.Slice.String_list_codes
 end
 
@@ -146,10 +146,12 @@ let static_type ~context e =
   | Some ty -> ty
   | None ->
       P.Error.fail
-        "%s: the type of %s is not known here; write col ~ty:Type.int (or another type)"
+        "%s: the type of %s is not known here; write col ~ty:Type.int (or \
+         another type)"
         context (P.Expr.describe e)
 
-let cast_column ~context (type a) (ty : a D.Type.t) (D.Column.Any c) : a D.Column.t =
+let cast_column ~context (type a) (ty : a D.Type.t) (D.Column.Any c) :
+    a D.Column.t =
   match D.Type.equal (D.Column.ty c) ty with
   | Some Equal -> c
   | None ->
@@ -169,8 +171,8 @@ module Group = struct
     let n = Array.length exprs in
     let rec find k =
       if k = n then
-        P.Error.fail "%s: %s is not one of the inputs declared in Agg.udf" context
-          (P.Expr.describe e)
+        P.Error.fail "%s: %s is not one of the inputs declared in Agg.udf"
+          context (P.Expr.describe e)
       else
         let (P.Expr.Any x) = Array.unsafe_get exprs k in
         if P.Expr.same_ref x e then k else find (k + 1)
@@ -191,7 +193,10 @@ module Record = struct
   let set r e v = P.Expr.record_set_some r e v
   let set_opt r e v = P.Expr.record_set r e v
   let set_int_array r e arr = P.Expr.record_set_int_array r e arr
-  let set_int_subarray r e arr pos len = P.Expr.record_set_int_subarray r e arr pos len
+
+  let set_int_subarray r e arr pos len =
+    P.Expr.record_set_int_subarray r e arr pos len
+
   let copy_from r e s row = P.Expr.record_set_from_slice r e s row
 end
 
@@ -209,7 +214,9 @@ module Agg = struct
   let first e = Agg (First e)
   let last e = Agg (Last e)
   let list e = Agg (List e)
-  let udf name ret inputs f = Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
+
+  let udf name ret inputs f =
+    Agg (Udf { name; ret; inputs = P.Exprs.to_list inputs; f })
 
   let udf_record name def inputs f =
     if List.is_empty (P.Table.declared def) then
@@ -234,7 +241,10 @@ module Win = struct
   let is_last = Win Is_last
   let has_peers = Win Has_peers
   let running_sum ?(exclusive = false) x = Win (Running_sum { exclusive; x })
-  let running_count ?(exclusive = false) cond = Win (Running_count { exclusive; cond })
+
+  let running_count ?(exclusive = false) cond =
+    Win (Running_count { exclusive; cond })
+
   let lag x = Win (Lag x)
   let lead x = Win (Lead x)
 end
@@ -271,20 +281,27 @@ module Column = struct
     let len = B.length indices in
     let indices =
       if identity then begin
-        let bad = Engine_kernels.Active.check_bounds_i32 indices ~pos:0 ~len ~limit:n in
+        let bad =
+          Engine_kernels.Active.check_bounds_i32 indices ~pos:0 ~len ~limit:n
+        in
         if bad >= 0 then
           let k = Int32.to_int (Bigarray.Array1.unsafe_get indices bad) in
           invalid_arg
-            (Printf.sprintf "Column.strings: index %d at row %d, table of %d strings" k bad n)
+            (Printf.sprintf
+               "Column.strings: index %d at row %d, table of %d strings" k bad n)
         else indices
       end
       else begin
         let out = B.create B.int32 len in
-        let bad = Engine_kernels.Active.remap_codes_i32 indices ~pos:0 ~len ~codes ~dst:out ~dpos:0 in
+        let bad =
+          Engine_kernels.Active.remap_codes_i32 indices ~pos:0 ~len ~codes
+            ~dst:out ~dpos:0
+        in
         if bad >= 0 then
           let k = Int32.to_int (Bigarray.Array1.unsafe_get indices bad) in
           invalid_arg
-            (Printf.sprintf "Column.strings: index %d at row %d, table of %d strings" k bad n)
+            (Printf.sprintf
+               "Column.strings: index %d at row %d, table of %d strings" k bad n)
         else out
       end
     in
@@ -351,7 +368,10 @@ module Plan = struct
   let unique p = List.map (names p) (unique_positions p)
 
   let rec count f p =
-    List.fold_left (fun n i -> n + count f i) (if f (operator p) then 1 else 0) (inputs p)
+    List.fold_left
+      (fun n i -> n + count f i)
+      (if f (operator p) then 1 else 0)
+      (inputs p)
 
   let to_string = P.Physical.to_string
 end
@@ -386,19 +406,22 @@ module Row = struct
     let context = "Row.get_int_array" in
     let i = P.Schema.resolve ~context r.batch.schema e in
     let c = cast_column ~context D.Type.(List Int) r.batch.batch.columns.(i) in
-    if D.Column.is_null c r.row then None else Some (D.Column.get_int_array c r.row)
+    if D.Column.is_null c r.row then None
+    else Some (D.Column.get_int_array c r.row)
 
   let get_int_array r e =
     match get_int_array_opt r e with
     | Some v -> v
-    | None -> invalid_arg ("Row.get_int_array: null value for " ^ P.Expr.describe e)
+    | None ->
+        invalid_arg ("Row.get_int_array: null value for " ^ P.Expr.describe e)
 
   let list_length (type a) r (e : a list E.t) =
     let context = "Row.list_length" in
     let ty = static_type ~context e in
     let i = P.Schema.resolve ~context r.batch.schema e in
     let c = cast_column ~context ty r.batch.batch.columns.(i) in
-    if D.Column.is_null c r.row then invalid_arg ("Row.list_length: null value for " ^ P.Expr.describe e)
+    if D.Column.is_null c r.row then
+      invalid_arg ("Row.list_length: null value for " ^ P.Expr.describe e)
     else D.Column.list_length c r.row
 
   let int_list_min_max_opt r (e : int list E.t) =
@@ -409,7 +432,9 @@ module Row = struct
 
   let values r =
     Array.to_list
-      (Array.map (fun (D.Column.Any c) -> D.Column.value c r.row) r.batch.batch.columns)
+      (Array.map
+         (fun (D.Column.Any c) -> D.Column.value c r.row)
+         r.batch.batch.columns)
 end
 
 module Rows = struct
@@ -463,7 +488,9 @@ module Q = struct
     let lists = P.Exprs.to_list lists in
     if List.is_empty lists then P.Error.fail "%s: no list column" context;
     let positions =
-      List.map (fun (P.Expr.Any e) -> P.Schema.resolve ~context q.schema e) lists
+      List.map
+        (fun (P.Expr.Any e) -> P.Schema.resolve ~context q.schema e)
+        lists
     in
     let def = P.Table.define "unnest" in
     List.iter
@@ -491,20 +518,28 @@ module Q = struct
                       match D.Column.data values with
                       | D.Column.Ints buf ->
                           fun r j idx ->
-                            P.Expr.set_slot_int r j (Int64.to_int (Bigarray.Array1.unsafe_get buf idx))
+                            P.Expr.set_slot_int r j
+                              (Int64.to_int
+                                 (Bigarray.Array1.unsafe_get buf idx))
                       | D.Column.Ints32 buf ->
                           fun r j idx ->
-                            P.Expr.set_slot_int r j (Int32.to_int (Bigarray.Array1.unsafe_get buf idx))
+                            P.Expr.set_slot_int r j
+                              (Int32.to_int
+                                 (Bigarray.Array1.unsafe_get buf idx))
                       | D.Column.Floats buf ->
                           fun r j idx ->
-                            P.Expr.set_slot_float r j (Bigarray.Array1.unsafe_get buf idx)
+                            P.Expr.set_slot_float r j
+                              (Bigarray.Array1.unsafe_get buf idx)
                       | D.Column.Bools buf ->
                           fun r j idx ->
-                            P.Expr.set_slot_bool r j (Bigarray.Array1.unsafe_get buf idx <> 0)
+                            P.Expr.set_slot_bool r j
+                              (Bigarray.Array1.unsafe_get buf idx <> 0)
                       | D.Column.Strings _ ->
-                          fun r j idx -> P.Expr.set_slot_from_column r j values idx
+                          fun r j idx ->
+                            P.Expr.set_slot_from_column r j values idx
                       | D.Column.Lists _ ->
-                          fun r j idx -> P.Expr.set_slot_from_column r j values idx
+                          fun r j idx ->
+                            P.Expr.set_slot_from_column r j values idx
                     in
                     (offsets, val_opt, set_elt)
                 | _ -> assert false)
@@ -525,8 +560,12 @@ module Q = struct
                 Array.unsafe_set lens j 0
               end
               else begin
-                let lo = Int64.to_int (Bigarray.Array1.unsafe_get offsets row) in
-                let hi = Int64.to_int (Bigarray.Array1.unsafe_get offsets (row + 1)) in
+                let lo =
+                  Int64.to_int (Bigarray.Array1.unsafe_get offsets row)
+                in
+                let hi =
+                  Int64.to_int (Bigarray.Array1.unsafe_get offsets (row + 1))
+                in
                 let len = hi - lo in
                 Array.unsafe_set los j lo;
                 Array.unsafe_set lens j len;
@@ -544,12 +583,20 @@ module Q = struct
         q
     in
     let w = Array.length q.schema in
-    let rec index x = function [] -> None | y :: r -> if x = y then Some 0 else Option.map succ (index x r) in
+    let rec index x = function
+      | [] -> None
+      | y :: r -> if x = y then Some 0 else Option.map succ (index x r)
+    in
     let order =
-      List.init w (fun i -> match index i positions with Some j -> w + j | None -> i)
-      @ match ordinal with Some _ -> [ w + List.length positions ] | None -> []
+      List.init w (fun i ->
+          match index i positions with Some j -> w + j | None -> i)
+      @
+      match ordinal with
+      | Some _ -> [ w + List.length positions ]
+      | None -> []
     in
     P.Logical.reorder order fm
+
   let union = P.Logical.union
   let bind = P.Logical.bind
   let alias = P.Logical.alias
@@ -559,7 +606,10 @@ module Q = struct
 
   let iter_batches ?batch_size f (q : t) =
     X.Exec.run ?batch_size (plan q)
-      { push = (fun batch -> f { Batch.schema = q.schema; batch }); finish = ignore }
+      {
+        push = (fun batch -> f { Batch.schema = q.schema; batch });
+        finish = ignore;
+      }
 
   let iter_rows ?batch_size f q =
     iter_batches ?batch_size
@@ -582,8 +632,8 @@ module Q = struct
         with
         | _ :: _ :: _ as l ->
             P.Error.fail
-              "Q.to_table: several output columns are named %s (%s); rename with \
-               Q.select ... as_"
+              "Q.to_table: several output columns are named %s (%s); rename \
+               with Q.select ... as_"
               e.name
               (String.concat ", " (List.map P.Schema.display l))
         | _ -> ())
@@ -597,7 +647,9 @@ module Q = struct
     | None ->
         P.Table.make ~sorted_by ~unique ~name:"result"
           (Array.to_list
-             (Array.mapi (fun i (e : P.Schema.entry) -> (e.name, columns.(i))) q.schema))
+             (Array.mapi
+                (fun i (e : P.Schema.entry) -> (e.name, columns.(i)))
+                q.schema))
 end
 
 module Db = struct
@@ -619,7 +671,11 @@ module Db = struct
     type t = { w : Db.Writer.t; def : P.Table.def; name : string }
 
     let create ?sorted_by ?unique ?row_group_size db name def =
-      { w = Db.Writer.create ?sorted_by ?unique ?row_group_size db name def; def; name }
+      {
+        w = Db.Writer.create ?sorted_by ?unique ?row_group_size db name def;
+        def;
+        name;
+      }
 
     let add w values = Db.Writer.add w.w values
     let rows w = Db.Writer.rows w.w
@@ -636,23 +692,32 @@ module Db = struct
         | [ i ] -> b.batch.columns.(i)
         | l ->
             Db.Writer.abort w.w;
-            P.Error.fail "Db.Writer.add_batch %s: %d batch columns are named %s (in %s)"
-              w.name (List.length l) name (P.Schema.describe b.schema)
+            P.Error.fail
+              "Db.Writer.add_batch %s: %d batch columns are named %s (in %s)"
+              w.name (List.length l) name
+              (P.Schema.describe b.schema)
       in
       let columns = Array.of_list (List.map column (P.Table.declared w.def)) in
       let columns =
         match b.batch.selection with
         | None -> columns
         | Some _ ->
-            let rows = Array.init (D.Batch.rows b.batch) (D.Batch.row b.batch) in
+            let rows =
+              Array.init (D.Batch.rows b.batch) (D.Batch.row b.batch)
+            in
             Array.map
-              (fun (D.Column.Any c) -> D.Column.Any (D.Column.gather_unchecked ~missing:false c rows))
+              (fun (D.Column.Any c) ->
+                D.Column.Any (D.Column.gather_unchecked ~missing:false c rows))
               columns
       in
       Db.Writer.add_columns w.w columns
   end
 
-  type column_info = Db.column_info = { name : string; ty : string; bytes : int }
+  type column_info = Db.column_info = {
+    name : string;
+    ty : string;
+    bytes : int;
+  }
 
   type info = Db.info = {
     rows : int;

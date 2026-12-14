@@ -1,6 +1,5 @@
 let min (a : int) (b : int) = if a <= b then a else b
 let max (a : int) (b : int) = if a >= b then a else b
-
 let levels = 3
 let oneway_bit = 4
 let buckets = 8
@@ -8,13 +7,41 @@ let step = 50
 
 let layered_names =
   [
-    "motorway"; "trunk"; "primary"; "secondary"; "tertiary"; "minor"; "pedestrian"; "service"; "footway"; "cycleway";
-    "track"; "steps"; "rail";
+    "motorway";
+    "trunk";
+    "primary";
+    "secondary";
+    "tertiary";
+    "minor";
+    "pedestrian";
+    "service";
+    "footway";
+    "cycleway";
+    "track";
+    "steps";
+    "rail";
   ]
 
-let directed_names = [ "motorway"; "trunk"; "primary"; "secondary"; "tertiary"; "minor"; "pedestrian"; "service" ]
-let layered_table = Array.init Style.count (fun c -> List.exists (String.equal (Style.name c)) layered_names)
-let directed_table = Array.init Style.count (fun c -> List.exists (String.equal (Style.name c)) directed_names)
+let directed_names =
+  [
+    "motorway";
+    "trunk";
+    "primary";
+    "secondary";
+    "tertiary";
+    "minor";
+    "pedestrian";
+    "service";
+  ]
+
+let layered_table =
+  Array.init Style.count (fun c ->
+      List.exists (String.equal (Style.name c)) layered_names)
+
+let directed_table =
+  Array.init Style.count (fun c ->
+      List.exists (String.equal (Style.name c)) directed_names)
+
 let layered c = c >= 0 && c < Style.count && layered_table.(c)
 let directed c = c >= 0 && c < Style.count && directed_table.(c)
 
@@ -40,7 +67,11 @@ let level c tags =
   if not (layered c) then 0
   else
     let layer = Option.bind (assoc_str "layer" tags) int_of_string_opt in
-    let bridge = match assoc_str "bridge" tags with Some v -> not (String.equal v "no") | None -> false in
+    let bridge =
+      match assoc_str "bridge" tags with
+      | Some v -> not (String.equal v "no")
+      | None -> false
+    in
     let l = match layer with Some l -> l | None -> if bridge then 1 else 0 in
     max 0 (min (levels - 1) l)
 
@@ -80,14 +111,17 @@ type cached_codes = {
   v_motorway_link : int;
 }
 
-let layering_cache : cached_codes option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+let layering_cache : cached_codes option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
 
 let compile ~keys:kc ~values:vc =
   let d =
     match Domain.DLS.get layering_cache with
     | Some d
-      when C.same_dict_key d.k_dict kc && d.k_size = C.dict_size kc
-           && C.same_dict_key d.v_dict vc && d.v_size = C.dict_size vc ->
+      when C.same_dict_key d.k_dict kc
+           && d.k_size = C.dict_size kc
+           && C.same_dict_key d.v_dict vc
+           && d.v_size = C.dict_size vc ->
         d
     | _ ->
         let d =
@@ -131,15 +165,19 @@ let compile ~keys:kc ~values:vc =
         let k = C.code kc (k0 + j) in
         if k = d.k_oneway then (if !ow < 0 then ow := C.code vc (v0 + j))
         else if k = d.k_junction then (if !jv < 0 then jv := C.code vc (v0 + j))
-        else if k = d.k_highway then (if !hv < 0 then hv := C.code vc (v0 + j))
+        else if k = d.k_highway then if !hv < 0 then hv := C.code vc (v0 + j)
       done;
       let ow = !ow in
       if ow >= 0 then
         if ow = d.v_yes || ow = d.v_true || ow = d.v_1 then 1
         else if ow = d.v_m1 || ow = d.v_reverse then -1
-        else if ow = d.v_no || ow = d.v_false || ow = d.v_0 || ow = d.v_reversible || ow = d.v_alternating then 0
+        else if
+          ow = d.v_no || ow = d.v_false || ow = d.v_0 || ow = d.v_reversible
+          || ow = d.v_alternating
+        then 0
         else if !jv >= 0 && (!jv = d.v_roundabout || !jv = d.v_circular) then 1
-        else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link) then 1
+        else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link) then
+          1
         else 0
       else if !jv >= 0 && (!jv = d.v_roundabout || !jv = d.v_circular) then 1
       else if !hv >= 0 && (!hv = d.v_motorway || !hv = d.v_motorway_link) then 1
@@ -155,9 +193,11 @@ let compile ~keys:kc ~values:vc =
       for j = 0 to len - 1 do
         let k = C.code kc (k0 + j) in
         if k = d.k_layer then (if !lv < 0 then lv := C.code vc (v0 + j))
-        else if k = d.k_bridge then (if !bv < 0 then bv := C.code vc (v0 + j))
+        else if k = d.k_bridge then if !bv < 0 then bv := C.code vc (v0 + j)
       done;
-      let layer = if !lv >= 0 then int_of_string_opt (C.get_string vc !lv) else None in
+      let layer =
+        if !lv >= 0 then int_of_string_opt (C.get_string vc !lv) else None
+      in
       let l =
         match layer with
         | Some l -> l
@@ -165,7 +205,9 @@ let compile ~keys:kc ~values:vc =
       in
       max 0 (min (levels - 1) l)
   in
-  let bucket_row c row = level_row c row + if oneway_row c row <> 0 then oneway_bit else 0 in
+  let bucket_row c row =
+    level_row c row + if oneway_row c row <> 0 then oneway_bit else 0
+  in
   { oneway_row; level_row; bucket_row }
 
 (* The least zooms of the arrows and of the casings of layered classes: below them, a
@@ -173,22 +215,35 @@ let compile ~keys:kc ~values:vc =
 let least_zoom f =
   Array.to_list Style.classes
   |> List.mapi (fun c (cls : Style.style_class) ->
-      List.filter_map (fun (l : Style.layer) -> if f c l then Some l.paint.min_zoom else None) cls.layers)
-  |> List.concat |> List.fold_left Float.min infinity
+      List.filter_map
+        (fun (l : Style.layer) -> if f c l then Some l.paint.min_zoom else None)
+        cls.layers)
+  |> List.concat
+  |> List.fold_left Float.min infinity
 
-let arrow_zoom = least_zoom (fun c (l : Style.layer) -> directed c && match l.pass with Arrows -> true | _ -> false)
-let casing_zoom = least_zoom (fun c (l : Style.layer) -> layered c && match l.pass with Casing -> true | _ -> false)
+let arrow_zoom =
+  least_zoom (fun c (l : Style.layer) ->
+      directed c && match l.pass with Arrows -> true | _ -> false)
+
+let casing_zoom =
+  least_zoom (fun c (l : Style.layer) ->
+      layered c && match l.pass with Casing -> true | _ -> false)
 
 let stack_zoom = 14.
 
 let tier_bucket ~max_zoom b =
   let oneway = if max_zoom >. arrow_zoom then b land oneway_bit else 0 in
   let level = b land 3 in
-  let level = if max_zoom <=. casing_zoom then 0 else if max_zoom <=. stack_zoom then min level 1 else level in
+  let level =
+    if max_zoom <=. casing_zoom then 0
+    else if max_zoom <=. stack_zoom then min level 1
+    else level
+  in
   oneway lor level
 
 (* Bridges: a darker casing, as OSM Carto's (its bridges have a black one). *)
-let darker (k : Map_format.Map_pack.colour) = { k with r = k.r *. 0.55; g = k.g *. 0.55; b = k.b *. 0.55 }
+let darker (k : Map_format.Map_pack.colour) =
+  { k with r = k.r *. 0.55; g = k.g *. 0.55; b = k.b *. 0.55 }
 
 let layers () =
   Style.classes |> Array.to_list
@@ -197,25 +252,30 @@ let layers () =
         if not (layered c) then [ 0 ]
         else
           List.init levels Fun.id
-          @ if directed c then List.init levels (fun l -> l + oneway_bit) else []
+          @
+          if directed c then List.init levels (fun l -> l + oneway_bit) else []
       in
       List.concat_map
         (fun b ->
           List.filter_map
             (fun (l : Style.layer) ->
               let level = b land 3 and oneway = b land oneway_bit <> 0 in
-              if (match l.pass with Arrows -> true | _ -> false) && not oneway then None
+              if (match l.pass with Arrows -> true | _ -> false) && not oneway
+              then None
               else
                 let paint =
-                  if (match l.pass with Casing -> true | _ -> false) && level > 0 then
-                    { l.paint with colour = darker l.paint.colour }
+                  if
+                    (match l.pass with Casing -> true | _ -> false)
+                    && level > 0
+                  then { l.paint with colour = darker l.paint.colour }
                   else l.paint
                 in
                 Some
                   {
                     Map_format.Map_manifest.cls = c;
                     bucket = b;
-                    kind = (match l.pass with Fill -> Triangles | _ -> Segments);
+                    kind =
+                      (match l.pass with Fill -> Triangles | _ -> Segments);
                     pass = l.pass;
                     z = l.z + (level * step);
                     paint;
@@ -223,5 +283,6 @@ let layers () =
             cls.layers)
         bs)
   |> List.concat
-  |> List.stable_sort (fun (a : Map_format.Map_manifest.layer) b -> Int.compare a.z b.z)
+  |> List.stable_sort (fun (a : Map_format.Map_manifest.layer) b ->
+      Int.compare a.z b.z)
   |> Array.of_list

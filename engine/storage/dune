@@ -6,4 +6,10 @@
  (foreign_stubs
   (language c)
   (names words_stubs))
- (libraries prelude engine_buffer engine_core engine_kernels engine_pool unix))
+ (libraries
+  prelude
+  engine_buffer
+  engine_core
+  engine_kernels
+  engine_pool
+  unix))

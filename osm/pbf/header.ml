@@ -72,8 +72,12 @@ let decode s =
     replication_base_url = !base_url;
   }
 
-let sorted_type_then_id h = List.exists (String.equal "Sort.Type_then_ID") h.optional_features
+let sorted_type_then_id h =
+  List.exists (String.equal "Sort.Type_then_ID") h.optional_features
+
 let supported_features = [ "OsmSchema-V0.6"; "DenseNodes"; "LocationsOnWays" ]
 
 let unsupported_features h =
-  List.filter (fun f -> not (List.exists (String.equal f) supported_features)) h.required_features
+  List.filter
+    (fun f -> not (List.exists (String.equal f) supported_features))
+    h.required_features

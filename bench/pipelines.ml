@@ -68,7 +68,9 @@ let sub prefix name f =
   r
 
 let highway_ways db =
-  let nodes = Nodes.table db and way_tags = Way_tags.table db and way_nodes = Way_nodes.table db in
+  let nodes = Nodes.table db
+  and way_tags = Way_tags.table db
+  and way_nodes = Way_nodes.table db in
   let list_mid_range l = E.((list_min l + list_max l) / int 2) in
   let highways =
     Q.scan way_tags
@@ -87,7 +89,9 @@ let highway_ways db =
          Agg.last Way_nodes.node |> as_ "last_node";
        ]
   |> Q.with_column "hilbert"
-       (Spatial.Hilbert.expr (list_mid_range (col "lons")) (list_mid_range (col "lats")))
+       (Spatial.Hilbert.expr
+          (list_mid_range (col "lons"))
+          (list_mid_range (col "lats")))
   |> Q.order_by [ col "hilbert" ]
 
 let run_stage stage pbf dir ?domains () =
@@ -108,7 +112,8 @@ let run_stage stage pbf dir ?domains () =
     | "routing" ->
         let db = Db.open_ dir in
         let r =
-          Osm_routing.Extract.run ~stage:(sub "routing") (Osm_routing.Extract.in_db db)
+          Osm_routing.Extract.run ~stage:(sub "routing")
+            (Osm_routing.Extract.in_db db)
             (Osm_routing.Extract.base_of_db db)
         in
         Table.length r.edges
@@ -135,7 +140,8 @@ let run_stage stage pbf dir ?domains () =
   print_metric "file_mb" (mb (m.file + m.shmem));
   print_metric "heap_mb" (mb m.heap);
   print_metric "budget_mb" (mb m.reserved);
-  print_metric "scratch_mb" (float_of_int (Engine.Config.scratch_peak ()) /. 1048576.);
+  print_metric "scratch_mb"
+    (float_of_int (Engine.Config.scratch_peak ()) /. 1048576.);
   print_metric "rows" (float_of_int rows)
 
 (* ---- Digests: to check that outputs do not change ---- *)
@@ -170,18 +176,25 @@ let digest dir =
 (* ---- Parent: runs and records ---- *)
 
 let have_perf =
-  lazy (Sys.command "perf stat -x, -e instructions:u -o /dev/null true >/dev/null 2>&1" = 0)
+  lazy
+    (Sys.command
+       "perf stat -x, -e instructions:u -o /dev/null true >/dev/null 2>&1"
+    = 0)
 
 let read_lines file = In_channel.with_open_text file In_channel.input_lines
 
 (* Runs a stage in a child process; its metrics, with instructions when perf works. *)
 let spawn_stage ~self ~extra stage pbf dir =
-  let out = Filename.temp_file "bench" ".out" and perf = Filename.temp_file "bench" ".perf" in
-  let args = String.concat " " (List.map Filename.quote ([ self; "stage"; stage; pbf; dir ] @ extra)) in
+  let out = Filename.temp_file "bench" ".out"
+  and perf = Filename.temp_file "bench" ".perf" in
+  let args =
+    String.concat " "
+      (List.map Filename.quote ([ self; "stage"; stage; pbf; dir ] @ extra))
+  in
   let cmd =
     if Lazy.force have_perf then
-      Printf.sprintf "perf stat -x, -e instructions:u,cycles:u -o %s -- %s > %s" (Filename.quote perf) args
-        (Filename.quote out)
+      Printf.sprintf "perf stat -x, -e instructions:u,cycles:u -o %s -- %s > %s"
+        (Filename.quote perf) args (Filename.quote out)
     else Printf.sprintf "%s > %s" args (Filename.quote out)
   in
   if Sys.command cmd <> 0 then failwith ("stage failed: " ^ cmd);
@@ -197,8 +210,12 @@ let spawn_stage ~self ~extra stage pbf dir =
     List.filter_map
       (fun l ->
         match String.split_on_char ',' l with
-        | v :: _ :: ev :: _ when String.starts_with ~prefix:"instructions" ev || String.starts_with ~prefix:"cycles" ev ->
-            Option.map (fun x -> (List.hd (String.split_on_char ':' ev), x)) (float_of_string_opt v)
+        | v :: _ :: ev :: _
+          when String.starts_with ~prefix:"instructions" ev
+               || String.starts_with ~prefix:"cycles" ev ->
+            Option.map
+              (fun x -> (List.hd (String.split_on_char ':' ev), x))
+              (float_of_string_opt v)
         | _ -> None)
       (try read_lines perf with _ -> [])
   in
@@ -208,8 +225,8 @@ let spawn_stage ~self ~extra stage pbf dir =
 
 let date () =
   let t = Unix.gmtime (Unix.time ()) in
-  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02dZ" (t.tm_year + 1900) (t.tm_mon + 1) t.tm_mday
-    t.tm_hour t.tm_min t.tm_sec
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02dZ" (t.tm_year + 1900)
+    (t.tm_mon + 1) t.tm_mday t.tm_hour t.tm_min t.tm_sec
 
 let header = "date\tlabel\tbench\titem\tmetric\tvalue\n"
 
@@ -230,7 +247,10 @@ let run ~label ~runs ~output ~extra ~only ~dir files =
     (fun () ->
       List.iter
         (fun pbf ->
-          let name = Filename.basename pbf |> Filename.remove_extension |> Filename.remove_extension in
+          let name =
+            Filename.basename pbf |> Filename.remove_extension
+            |> Filename.remove_extension
+          in
           let best = Hashtbl.create 16 in
           for r = 1 to runs do
             List.iter
@@ -241,7 +261,8 @@ let run ~label ~runs ~output ~extra ~only ~dir files =
                     (String.concat " "
                        (List.filter_map
                           (fun (k, v) ->
-                            if String.contains k ':' then None else Some (Printf.sprintf "%s=%.3g" k v))
+                            if String.contains k ':' then None
+                            else Some (Printf.sprintf "%s=%.3g" k v))
                           m));
                   List.iter
                     (fun (k, v) ->
@@ -253,7 +274,9 @@ let run ~label ~runs ~output ~extra ~only ~dir files =
                 end)
               stages
           done;
-          Hashtbl.iter (fun (stage, k) v -> results := (name, stage, k, v) :: !results) best)
+          Hashtbl.iter
+            (fun (stage, k) v -> results := (name, stage, k, v) :: !results)
+            best)
         files);
   let results = List.sort compare !results in
   let exists = Sys.file_exists output in
@@ -261,33 +284,44 @@ let run ~label ~runs ~output ~extra ~only ~dir files =
   if not exists then output_string oc header;
   List.iter
     (fun (name, stage, k, v) ->
-      Printf.fprintf oc "%s\t%s\tpipeline/%s\t%s\t%s\t%.6g\n" date label name stage k v)
+      Printf.fprintf oc "%s\t%s\tpipeline/%s\t%s\t%s\t%.6g\n" date label name
+        stage k v)
     results;
   close_out oc;
   Printf.printf "\nminimum of %d runs (label %s):\n" runs label;
   List.iter
     (fun (name, stage, k, v) ->
-      if not (String.contains k ':') || true then
+      if (not (String.contains k ':')) || true then
         Printf.printf "  %-22s %-9s %-26s %.4g\n" name stage k v)
     results
 
 let () =
   let label = ref "dev" and runs = ref 3 and output = ref "bench/results.tsv" in
-  let domains = ref None and memory = ref None and only = ref [] and no_lookup = ref false in
+  let domains = ref None
+  and memory = ref None
+  and only = ref []
+  and no_lookup = ref false in
   let dir = ref None in
   let anon = ref [] in
   let specs =
     [
       ("-label", Arg.Set_string label, "LABEL run label (default dev)");
       ("-runs", Arg.Set_int runs, "N runs, minimum kept (default 3)");
-      ("-o", Arg.Set_string output, "FILE results file (default bench/results.tsv)");
+      ( "-o",
+        Arg.Set_string output,
+        "FILE results file (default bench/results.tsv)" );
       ("-domains", Arg.Int (fun d -> domains := Some d), "D domains");
-      ("-memory", Arg.String (fun m -> memory := Some m), "BYTES memory budget (e.g. 64M)");
-      ("-only", Arg.String (fun s -> only := s :: !only), "STAGE run only this stage (and load)");
+      ( "-memory",
+        Arg.String (fun m -> memory := Some m),
+        "BYTES memory budget (e.g. 64M)" );
+      ( "-only",
+        Arg.String (fun s -> only := s :: !only),
+        "STAGE run only this stage (and load)" );
       ( "-dir",
         Arg.String (fun d -> dir := Some d),
-        "DIR database directory (default: in the system temporary directory, often a tmpfs, \
-         whose mapped pages then count as shared memory); removed at the end" );
+        "DIR database directory (default: in the system temporary directory, \
+         often a tmpfs, whose mapped pages then count as shared memory); \
+         removed at the end" );
       ( "-no-lookup",
         Arg.Unit
           (fun () ->
@@ -296,18 +330,25 @@ let () =
         " join by merge only (Strategy A), no lookup joins" );
     ]
   in
-  Arg.parse specs (fun a -> anon := a :: !anon) "pipelines.exe (run [options] PBF... | stage STAGE PBF DB)";
+  Arg.parse specs
+    (fun a -> anon := a :: !anon)
+    "pipelines.exe (run [options] PBF... | stage STAGE PBF DB)";
   let extra =
-    (match !domains with Some d -> [ "-domains"; string_of_int d ] | None -> [])
+    (match !domains with
+      | Some d -> [ "-domains"; string_of_int d ]
+      | None -> [])
     @ (match !memory with Some m -> [ "-memory"; m ] | None -> [])
     @ if !no_lookup then [ "-no-lookup" ] else []
   in
   Settings.apply ?domains:!domains ?memory:!memory ();
   match List.rev !anon with
-  | "stage" :: [ stage; pbf; dir ] -> run_stage stage pbf dir ?domains:!domains ()
+  | "stage" :: [ stage; pbf; dir ] ->
+      run_stage stage pbf dir ?domains:!domains ()
   | [ "digest"; dir ] -> digest dir
   | "run" :: files ->
-      run ~label:!label ~runs:!runs ~output:!output ~extra ~only:!only ~dir:!dir files
+      run ~label:!label ~runs:!runs ~output:!output ~extra ~only:!only ~dir:!dir
+        files
   | _ ->
-      prerr_endline "usage: pipelines.exe (run [options] PBF... | stage STAGE PBF DB)";
+      prerr_endline
+        "usage: pipelines.exe (run [options] PBF... | stage STAGE PBF DB)";
       exit 2

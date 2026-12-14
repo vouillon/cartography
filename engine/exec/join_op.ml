@@ -4,7 +4,6 @@ module Int_tbl = Hashtbl.Make (Int)
 
 let empty_i64 = B.create B.int64 0
 let empty_i32 = B.create B.int32 0
-
 let[@inline] int_min (a : int) (b : int) = if a < b then a else b
 let[@inline] int_max (a : int) (b : int) = if a > b then a else b
 
@@ -47,11 +46,15 @@ let gather_all ?len (cols : Column.any array) rows =
     let missing = ref false in
     for k = 0 to n - 1 do
       let i = Array.unsafe_get rows k in
-      if i < -1 || i >= clen then invalid_arg "Column.gather: index out of bounds";
+      if i < -1 || i >= clen then
+        invalid_arg "Column.gather: index out of bounds";
       if i < 0 then missing := true
     done;
     let missing = !missing in
-    Array.map (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing ~len:n c rows)) cols
+    Array.map
+      (fun (Column.Any c) ->
+        Column.Any (Column.gather_unchecked ~missing ~len:n c rows))
+      cols
 
 let selection_of (v : Ivec.t) =
   let s = B.create B.int32 v.n in
@@ -94,13 +97,20 @@ type right = {
   get : int -> Column.any array;  (** Chunk [c]. *)
   drop_before : int -> unit;  (** Chunks before [c] are no longer needed. *)
   seek : (Column.any array -> int list -> int -> int) option;
-      (** [seek columns keys i]: a right row at or before the first one whose key is not
-          below the key of row [i] of [columns] (on [keys]), not null. *)
+      (** [seek columns keys i]: a right row at or before the first one whose
+          key is not below the key of row [i] of [columns] (on [keys]), not
+          null. *)
 }
 
 let right_of_columns cols =
   let n = length cols in
-  { rows = n; starts = [| 0; n |]; get = (fun _ -> cols); drop_before = ignore; seek = None }
+  {
+    rows = n;
+    starts = [| 0; n |];
+    get = (fun _ -> cols);
+    drop_before = ignore;
+    seek = None;
+  }
 
 let right_of_store store =
   let lengths = Store.chunk_lengths store in
@@ -120,7 +130,9 @@ let right_of_store store =
             cols);
     drop_before =
       (fun c ->
-        Int_tbl.filter_map_inplace (fun c' cols -> if c' < c then None else Some cols) cache);
+        Int_tbl.filter_map_inplace
+          (fun c' cols -> if c' < c then None else Some cols)
+          cache);
     seek = None;
   }
 
@@ -134,7 +146,8 @@ let chunk_of (r : right) j =
 
 (* Right rows [rows.(0 .. len - 1)], [-1] giving nulls, as columns: gathered from the
    chunks they are in using caller-owned scratch arrays. *)
-let gather_right ~ids_buf ~offs_buf ~len (r : right) (types : Type.any array) (rows : int array) =
+let gather_right ~ids_buf ~offs_buf ~len (r : right) (types : Type.any array)
+    (rows : int array) =
   if Array.length r.starts = 2 then gather_all ~len (r.get 0) rows
   else
     let n = len in
@@ -206,7 +219,9 @@ let gather_right ~ids_buf ~offs_buf ~len (r : right) (types : Type.any array) (r
           let j = Array.unsafe_get rows idx in
           if j >= 0 then
             Array.unsafe_set offs_buf idx
-              (j - Array.unsafe_get r.starts (Array.unsafe_get used (Array.unsafe_get ids_buf idx)))
+              (j
+              - Array.unsafe_get r.starts
+                  (Array.unsafe_get used (Array.unsafe_get ids_buf idx)))
         done;
         let chunks = Array.map r.get used in
         let nulls = !has_null in
@@ -214,7 +229,9 @@ let gather_right ~ids_buf ~offs_buf ~len (r : right) (types : Type.any array) (r
           (fun col (Type.Any ty) ->
             let g =
               Column.chunk_gatherer_unchecked
-                (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
+                (Array.map
+                   (fun (cols : Column.any array) -> Column.cast ty cols.(col))
+                   chunks)
             in
             Column.Any (g ~nulls ~len:n ids_buf offs_buf))
           types
@@ -226,8 +243,8 @@ type merge_rkey =
   | R_i32 of B.int32s
   | R_cmp of (int -> int -> int)
 
-let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any array) (right : right)
-    (sink : Sink.t) =
+let merge_join ~batch_size kind left_keys right_keys
+    (right_types : Type.any array) (right : right) (sink : Sink.t) =
   let m = right.rows in
   (* Left rows come in key order, so the start of the matching run of right rows only
      moves forward. The last run is cached for duplicate left keys. *)
@@ -255,9 +272,10 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
           {
             length = n;
             columns =
-              Array.append (gather_all ~len:n b.columns lbuf.a)
-                (gather_right ~ids_buf:!merge_ids_buf ~offs_buf:!merge_offs_buf ~len:n right
-                   right_types rbuf.a);
+              Array.append
+                (gather_all ~len:n b.columns lbuf.a)
+                (gather_right ~ids_buf:!merge_ids_buf ~offs_buf:!merge_offs_buf
+                   ~len:n right right_types rbuf.a);
             selection = None;
           }
       end
@@ -271,9 +289,10 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
             {
               length = len;
               columns =
-                Array.append (gather_all ~len b.columns l)
-                  (gather_right ~ids_buf:!merge_ids_buf ~offs_buf:!merge_offs_buf ~len right
-                     right_types r);
+                Array.append
+                  (gather_all ~len b.columns l)
+                  (gather_right ~ids_buf:!merge_ids_buf
+                     ~offs_buf:!merge_offs_buf ~len right right_types r);
               selection = None;
             };
           pos := !pos + len
@@ -283,7 +302,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
   let semi_state = Array.make 6 0 and inner_state = Array.make 8 0 in
   let is_none_rk = function R_none -> true | _ -> false in
   let c_start = ref 0 and c_stop = ref 0 and rk_cur = ref R_none in
-  let push_fast_int (b : Batch.t) rk (lx64 : B.int64s option) (lx32 : B.int32s option) =
+  let push_fast_int (b : Batch.t) rk (lx64 : B.int64s option)
+      (lx32 : B.int32s option) =
     let ensure_chunk j =
       let c = if single then 0 else chunk_of right j in
       c_start := Array.unsafe_get right.starts c;
@@ -309,7 +329,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
       let hi = ref start_hi and stop_eq = ref false in
       while (not !stop_eq) && !hi < m do
         let j = !hi in
-        if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then ensure_chunk j;
+        if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then
+          ensure_chunk j;
         let base = !c_start and lim = int_min m !c_stop in
         match !rk_cur with
         | R_i64 rx ->
@@ -346,14 +367,18 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         let stop = ref false in
         while (not !stop) && !lo < m do
           let j = !lo in
-          if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then ensure_chunk j;
+          if j < !c_start || j >= !c_stop || is_none_rk !rk_cur then
+            ensure_chunk j;
           let base = !c_start and lim = int_min m !c_stop in
           match !rk_cur with
           | R_i64 rx ->
               let p = ref j and step = ref 1 in
-              while !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) < lv do
+              while
+                !p < lim && Int64.to_int (A.unsafe_get rx (!p - base)) < lv
+              do
                 let nxt = !p + !step in
-                if nxt < lim && Int64.to_int (A.unsafe_get rx (nxt - base)) < lv then begin
+                if nxt < lim && Int64.to_int (A.unsafe_get rx (nxt - base)) < lv
+                then begin
                   p := nxt;
                   step := !step lsl 1
                 end
@@ -361,7 +386,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                   let a = ref (!p + 1) and b = ref (int_min lim nxt) in
                   while !a < !b do
                     let mid = (!a + !b) lsr 1 in
-                    if Int64.to_int (A.unsafe_get rx (mid - base)) < lv then a := mid + 1
+                    if Int64.to_int (A.unsafe_get rx (mid - base)) < lv then
+                      a := mid + 1
                     else b := mid
                   done;
                   p := !a
@@ -371,9 +397,12 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
               if !p < lim then stop := true
           | R_i32 rx ->
               let p = ref j and step = ref 1 in
-              while !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) < lv do
+              while
+                !p < lim && Int32.to_int (A.unsafe_get rx (!p - base)) < lv
+              do
                 let nxt = !p + !step in
-                if nxt < lim && Int32.to_int (A.unsafe_get rx (nxt - base)) < lv then begin
+                if nxt < lim && Int32.to_int (A.unsafe_get rx (nxt - base)) < lv
+                then begin
                   p := nxt;
                   step := !step lsl 1
                 end
@@ -381,7 +410,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                   let a = ref (!p + 1) and b = ref (int_min lim nxt) in
                   while !a < !b do
                     let mid = (!a + !b) lsr 1 in
-                    if Int32.to_int (A.unsafe_get rx (mid - base)) < lv then a := mid + 1
+                    if Int32.to_int (A.unsafe_get rx (mid - base)) < lv then
+                      a := mid + 1
                     else b := mid
                   done;
                   p := !a
@@ -398,18 +428,27 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
               if !p < lim then stop := true
           | R_none -> assert false
         done;
-        if not (!run_start = !lo && !run_stop > !run_start && right_eq i !run_start lv) then
-          finish_eq_scan i lv !lo
+        if
+          not
+            (!run_start = !lo && !run_stop > !run_start
+           && right_eq i !run_start lv)
+        then finish_eq_scan i lv !lo
         else begin
           has_prev_lv := true;
           prev_lv := lv
         end
       end
     in
-    let nrows = match b.selection with None -> b.length | Some sel -> A.dim sel in
+    let nrows =
+      match b.selection with None -> b.length | Some sel -> A.dim sel
+    in
     if nrows > 0 && not !sought then begin
       sought := true;
-      let i0 = match b.selection with None -> 0 | Some sel -> Int32.to_int (A.unsafe_get sel 0) in
+      let i0 =
+        match b.selection with
+        | None -> 0
+        | Some sel -> Int32.to_int (A.unsafe_get sel 0)
+      in
       lo := int_max !lo (Option.get right.seek b.columns left_keys i0)
     end;
     let lx_is_i64 = Option.is_some lx64 in
@@ -440,7 +479,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
             k := nrows
           end
           else begin
-            if !lo < !c_start || !lo >= !c_stop || is_none_rk !rk_cur then ensure_chunk !lo;
+            if !lo < !c_start || !lo >= !c_stop || is_none_rk !rk_cur then
+              ensure_chunk !lo;
             let base = !c_start and lim = int_min m !c_stop in
             match !rk_cur with
             | R_i64 rx ->
@@ -450,9 +490,9 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 semi_state.(3) <- !prev_lv;
                 semi_state.(4) <- (if !run_stop > !run_start then 1 else 0);
                 semi_state.(5) <- !out_n;
-                Engine_kernels.Active.merge_semi_anti ~lx64:lx64_b ~lx32:lx32_b ~lx_is_i64
-                  ~sel:sel_b ~has_sel ~nrows ~rx64:rx ~rx32:empty_i32 ~rx_is_i64:true ~base ~lim
-                  ~semi ~out_sel ~state:semi_state;
+                Engine_kernels.Active.merge_semi_anti ~lx64:lx64_b ~lx32:lx32_b
+                  ~lx_is_i64 ~sel:sel_b ~has_sel ~nrows ~rx64:rx ~rx32:empty_i32
+                  ~rx_is_i64:true ~base ~lim ~semi ~out_sel ~state:semi_state;
                 k := semi_state.(0);
                 lo := semi_state.(1);
                 has_prev_lv := semi_state.(2) <> 0;
@@ -469,9 +509,9 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 semi_state.(3) <- !prev_lv;
                 semi_state.(4) <- (if !run_stop > !run_start then 1 else 0);
                 semi_state.(5) <- !out_n;
-                Engine_kernels.Active.merge_semi_anti ~lx64:lx64_b ~lx32:lx32_b ~lx_is_i64
-                  ~sel:sel_b ~has_sel ~nrows ~rx64:empty_i64 ~rx32:rx ~rx_is_i64:false ~base ~lim
-                  ~semi ~out_sel ~state:semi_state;
+                Engine_kernels.Active.merge_semi_anti ~lx64:lx64_b ~lx32:lx32_b
+                  ~lx_is_i64 ~sel:sel_b ~has_sel ~nrows ~rx64:empty_i64 ~rx32:rx
+                  ~rx_is_i64:false ~base ~lim ~semi ~out_sel ~state:semi_state;
                 k := semi_state.(0);
                 lo := semi_state.(1);
                 has_prev_lv := semi_state.(2) <> 0;
@@ -494,7 +534,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         let kn = !out_n in
         if kn > 0 then
           if kn = b.length then sink.push { b with selection = None }
-          else sink.push { b with selection = Some (B.sub out_sel ~pos:0 ~len:kn) }
+          else
+            sink.push { b with selection = Some (B.sub out_sel ~pos:0 ~len:kn) }
     | Logical.Inner | Logical.Left ->
         Ivec.clear lrows_buf;
         Ivec.clear rrows_buf;
@@ -510,7 +551,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
             k := nrows
           end
           else begin
-            if !lo < !c_start || !lo >= !c_stop || is_none_rk !rk_cur then ensure_chunk !lo;
+            if !lo < !c_start || !lo >= !c_stop || is_none_rk !rk_cur then
+              ensure_chunk !lo;
             let base = !c_start and lim = int_min m !c_stop in
             match !rk_cur with
             | R_i64 rx ->
@@ -523,9 +565,11 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 inner_state.(6) <- lrows_buf.n;
                 let rec run_chunk () =
                   let reason =
-                    Engine_kernels.Active.merge_inner_left ~lx64:lx64_b ~lx32:lx32_b ~lx_is_i64
-                      ~sel:sel_b ~has_sel ~nrows ~rx64:rx ~rx32:empty_i32 ~rx_is_i64:true ~base
-                      ~lim ~is_left:left ~lrows:lrows_buf.a ~rrows:rrows_buf.a ~state:inner_state
+                    Engine_kernels.Active.merge_inner_left ~lx64:lx64_b
+                      ~lx32:lx32_b ~lx_is_i64 ~sel:sel_b ~has_sel ~nrows
+                      ~rx64:rx ~rx32:empty_i32 ~rx_is_i64:true ~base ~lim
+                      ~is_left:left ~lrows:lrows_buf.a ~rrows:rrows_buf.a
+                      ~state:inner_state
                   in
                   lrows_buf.n <- inner_state.(6);
                   rrows_buf.n <- inner_state.(6);
@@ -568,9 +612,11 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
                 inner_state.(6) <- lrows_buf.n;
                 let rec run_chunk () =
                   let reason =
-                    Engine_kernels.Active.merge_inner_left ~lx64:lx64_b ~lx32:lx32_b ~lx_is_i64
-                      ~sel:sel_b ~has_sel ~nrows ~rx64:empty_i64 ~rx32:rx ~rx_is_i64:false ~base
-                      ~lim ~is_left:left ~lrows:lrows_buf.a ~rrows:rrows_buf.a ~state:inner_state
+                    Engine_kernels.Active.merge_inner_left ~lx64:lx64_b
+                      ~lx32:lx32_b ~lx_is_i64 ~sel:sel_b ~has_sel ~nrows
+                      ~rx64:empty_i64 ~rx32:rx ~rx_is_i64:false ~base ~lim
+                      ~is_left:left ~lrows:lrows_buf.a ~rrows:rrows_buf.a
+                      ~state:inner_state
                   in
                   lrows_buf.n <- inner_state.(6);
                   rrows_buf.n <- inner_state.(6);
@@ -630,7 +676,9 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
       match Int_tbl.find_opt comparators c with
       | Some f -> f
       | None ->
-          let f = Keys.compare_pairs b.columns left_keys (right.get c) right_keys in
+          let f =
+            Keys.compare_pairs b.columns left_keys (right.get c) right_keys
+          in
           Int_tbl.replace comparators c f;
           f
     in
@@ -638,7 +686,10 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
     let last_chunk = ref (-1) and last_cmp = ref (fun _ _ -> 0) in
     let cmp i j =
       let c = !last_chunk in
-      if c < 0 || ((not single) && (j < right.starts.(c) || j >= right.starts.(c + 1))) then begin
+      if
+        c < 0
+        || ((not single) && (j < right.starts.(c) || j >= right.starts.(c + 1)))
+      then begin
         let c = if single then 0 else chunk_of right j in
         last_chunk := c;
         last_cmp := comparator c
@@ -656,8 +707,8 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
         while !lo < m && cmp i !lo > 0 do
           incr lo
         done;
-        if !run_start = !lo && !run_stop > !run_start && cmp i !run_start = 0 then
-          (!run_start, !run_stop)
+        if !run_start = !lo && !run_stop > !run_start && cmp i !run_start = 0
+        then (!run_start, !run_stop)
         else begin
           let hi = ref !lo in
           while !hi < m && cmp i !hi = 0 do
@@ -723,18 +774,24 @@ let merge_join ~batch_size kind left_keys right_keys (right_types : Type.any arr
 
 type slot_state = Empty | Loading | Ready of Column.any array * int
 
-type slot = { mutable state : slot_state; mutable refs : int; mutable stamp : int }
+type slot = {
+  mutable state : slot_state;
+  mutable refs : int;
+  mutable stamp : int;
+}
 
 type shared = {
   store : Store.t;
   scratch : Scratch.t;
   s_starts : int array;
-  firsts : Column.any array array;  (** Per chunk, its first row's key columns. *)
+  firsts : Column.any array array;
+      (** Per chunk, its first row's key columns. *)
   s_keys : int list;  (** The key positions of the right side. *)
   slots : slot array;
   lock : Mutex.t;
   loaded : Condition.t;
-  idle : (int * int) Queue.t;  (** Released chunks [(chunk, stamp)], oldest first. *)
+  idle : (int * int) Queue.t;
+      (** Released chunks [(chunk, stamp)], oldest first. *)
   mutable idle_count : int;
   mutable idle_bytes : int;
   mutable clock : int;
@@ -824,7 +881,11 @@ let release_chunk sh c =
         let slot = sh.slots.(c) in
         slot.refs <- slot.refs - 1;
         if slot.refs = 0 then begin
-          let b = match slot.state with Ready (_, bytes) -> bytes | Empty | Loading -> 0 in
+          let b =
+            match slot.state with
+            | Ready (_, bytes) -> bytes
+            | Empty | Loading -> 0
+          in
           sh.clock <- sh.clock + 1;
           slot.stamp <- sh.clock;
           Queue.push (c, sh.clock) sh.idle;
@@ -836,7 +897,7 @@ let release_chunk sh c =
           while
             (not (Queue.is_empty sh.idle))
             && (sh.idle_count > idle_kept ()
-                || (sh.idle_count > 1 && sh.idle_bytes > byte_cap))
+               || (sh.idle_count > 1 && sh.idle_bytes > byte_cap))
           do
             let c', stamp = Queue.pop sh.idle in
             let s = sh.slots.(c') in
@@ -935,16 +996,25 @@ let shared_view sh =
 type lookup = {
   index : Key_index.t;
   gather_right :
-    ids_buf:int array -> offs_buf:int array -> len:int -> int array -> Column.any array;
+    ids_buf:int array ->
+    offs_buf:int array ->
+    len:int ->
+    int array ->
+    Column.any array;
       (** Right rows [rows.(0 .. len - 1)], [-1] giving nulls. *)
 }
 
 (* The index and the gatherers are only read once built: tasks share them. *)
 let lookup_prepare kind right_key (chunks : Column.any array array) =
-  let unique = match kind with Logical.Inner | Logical.Left -> true | _ -> false in
+  let unique =
+    match kind with Logical.Inner | Logical.Left -> true | _ -> false
+  in
   let index =
     Key_index.build_chunks ~unique
-      (Array.map (fun (cols : Column.any array) -> Column.cast Type.Int cols.(right_key)) chunks)
+      (Array.map
+         (fun (cols : Column.any array) ->
+           Column.cast Type.Int cols.(right_key))
+         chunks)
   in
   (* Right rows by global number, [-1] giving nulls: gathered from the chunks, without
      concatenating them. *)
@@ -976,7 +1046,9 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
         let ty = Column.ty c0 in
         let g =
           Column.chunk_gatherer_unchecked
-            (Array.map (fun (cols : Column.any array) -> Column.cast ty cols.(col)) chunks)
+            (Array.map
+               (fun (cols : Column.any array) -> Column.cast ty cols.(col))
+               chunks)
         in
         fun nulls len ids offsets -> Column.Any (g ~nulls ~len ids offsets))
       chunks.(0)
@@ -993,7 +1065,8 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
             Array.unsafe_set ids_buf k (-1)
           end
           else begin
-            if j >= total then invalid_arg "Join_op.gather_right: index out of bounds";
+            if j >= total then
+              invalid_arg "Join_op.gather_right: index out of bounds";
             let c = j / uniform in
             Array.unsafe_set ids_buf k c;
             Array.unsafe_set offs_buf k (j - (c * uniform))
@@ -1007,7 +1080,8 @@ let lookup_prepare kind right_key (chunks : Column.any array array) =
             Array.unsafe_set ids_buf k (-1)
           end
           else begin
-            if j >= total then invalid_arg "Join_op.gather_right: index out of bounds";
+            if j >= total then
+              invalid_arg "Join_op.gather_right: index out of bounds";
             let c = chunk_of j in
             Array.unsafe_set ids_buf k c;
             Array.unsafe_set offs_buf k (j - Array.unsafe_get starts c)
@@ -1025,11 +1099,13 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
   let lrows = Ivec.create () and rrows = Ivec.create () in
   let ids_buf = ref [||] and offs_buf = ref [||] in
   let ensure_matches n =
-    if A.dim !matches_buf < n then matches_buf := Engine_buffer.create Engine_buffer.int32 n;
+    if A.dim !matches_buf < n then
+      matches_buf := Engine_buffer.create Engine_buffer.int32 n;
     !matches_buf
   in
   let ensure_probes n =
-    if A.dim !probes_buf < n then probes_buf := Engine_buffer.create Engine_buffer.int64 n;
+    if A.dim !probes_buf < n then
+      probes_buf := Engine_buffer.create Engine_buffer.int64 n;
     !probes_buf
   in
   let ensure_gather_bufs n =
@@ -1060,7 +1136,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
               Ivec.ensure lrows n;
               let semi = match kind with Logical.Semi -> true | _ -> false in
               for i = 0 to n - 1 do
-                if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then Ivec.push lrows i
+                if Bool.equal (Int32.to_int (A.unsafe_get m i) >= 0) semi then
+                  Ivec.push lrows i
               done;
               push_selection sink b lrows
           | Logical.Left ->
@@ -1076,7 +1153,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                   b with
                   columns =
                     Array.append b.columns
-                      (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len:n ra);
+                      (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len:n
+                         ra);
                 }
           | Logical.Inner ->
               Ivec.clear lrows;
@@ -1102,7 +1180,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                     b with
                     columns =
                       Array.append b.columns
-                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len:n ra);
+                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf
+                           ~len:n ra);
                   }
               end
               else if len > 0 then begin
@@ -1113,7 +1192,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                     columns =
                       Array.append
                         (gather_all ~len b.columns la)
-                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len ra);
+                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len
+                           ra);
                     selection = None;
                   }
               end
@@ -1171,7 +1251,8 @@ let lookup_sink { index; gather_right } kind left_key (sink : Sink.t) =
                     columns =
                       Array.append
                         (gather_all ~len b.columns la)
-                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len ra);
+                        (gather_right ~ids_buf:!ids_buf ~offs_buf:!offs_buf ~len
+                           ra);
                     selection = None;
                   }
               end
@@ -1202,13 +1283,27 @@ let concat_chunks (types : Type.any array) (chunks : Column.any array list) =
         (fun j (Type.Any ty) ->
           (* The chunks' dictionary if they share one (never adding to a shared one:
              this runs on several domains). *)
-          let dicts = Array.map (fun (cols : Column.any array) -> match cols.(j) with Column.Any c -> Column.dict c) chunks in
+          let dicts =
+            Array.map
+              (fun (cols : Column.any array) ->
+                match cols.(j) with Column.Any c -> Column.dict c)
+              chunks
+          in
           let dict =
-            if Array.length dicts > 0 && Array.for_all (fun d -> match (d, dicts.(0)) with Some a, Some b -> a == b | _ -> false) dicts
+            if
+              Array.length dicts > 0
+              && Array.for_all
+                   (fun d ->
+                     match (d, dicts.(0)) with
+                     | Some a, Some b -> a == b
+                     | _ -> false)
+                   dicts
             then dicts.(0)
             else None
           in
-          let total = Array.fold_left (fun n c -> n + Store.columns_length c) 0 chunks in
+          let total =
+            Array.fold_left (fun n c -> n + Store.columns_length c) 0 chunks
+          in
           let b = Column.Builder.create ~capacity:total ?dict ty in
           Array.iter
             (fun (cols : Column.any array) ->
@@ -1244,11 +1339,12 @@ type part_macro_scratch = {
 }
 
 let part_macro_dls =
-  Domain.DLS.new_key (fun () -> { part_ids = B.create B.int32 0; counts = B.create B.int32 0 })
+  Domain.DLS.new_key (fun () ->
+      { part_ids = B.create B.int32 0; counts = B.create B.int32 0 })
 
-let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind left_key right_key
-    (left_types : Type.any array) (right_types : Type.any array) (build : Store.t)
-    (sink : Sink.t) =
+let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind
+    left_key right_key (left_types : Type.any array)
+    (right_types : Type.any array) (build : Store.t) (sink : Sink.t) =
   (* The build side in key order (known, or checked). *)
   let build =
     if sorted || sorted_by_key build right_key then build
@@ -1259,7 +1355,12 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           { push = Store.add sorted; finish = ignore }
       in
       Store.iter build (fun cols ->
-          s.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
+          s.push
+            {
+              Batch.length = Store.columns_length cols;
+              columns = cols;
+              selection = None;
+            });
       s.finish ();
       Store.free build;
       sorted
@@ -1268,7 +1369,9 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   (* Partitions: consecutive chunks of at most [budget / (2 * domains)] bytes with their index, cut where the key
      increases strictly, so that each key is in one partition. *)
   let chunks = Store.chunk_count build in
-  let firsts = Array.make chunks 0 and lasts = Array.make chunks 0 and sizes = Array.make chunks 0 in
+  let firsts = Array.make chunks 0
+  and lasts = Array.make chunks 0
+  and sizes = Array.make chunks 0 in
   let chunk_lens = Store.chunk_lengths build in
   let fixed_bytes =
     let ok = ref true and sum = ref 0 in
@@ -1323,13 +1426,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           firsts.(c) <- a;
           lasts.(c) <- b;
           sizes.(c) <-
-            Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols)));
+            Store.columns_bytes cols
+            + (Key_index.bytes_per_row * Store.columns_length cols)));
   let d = Engine_pool.Pool.domains () in
   let total_build = Array.fold_left ( + ) 0 sizes in
   let max_parts = 256 in
-  let target_by_d = max 1 ((budget * 2) / (5 * d)) in
+  let target_by_d = max 1 (budget * 2 / (5 * d)) in
   let target_by_cap = (total_build + max_parts - 1) / max_parts in
-  let target = max 1 (min (max 1 (budget / 2)) (max target_by_d target_by_cap)) in
+  let target =
+    max 1 (min (max 1 (budget / 2)) (max target_by_d target_by_cap))
+  in
   (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
      high-RAM Planet servers. *)
   let max_part_rows = 1_000_000_000 in
@@ -1337,7 +1443,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   for c = 0 to chunks - 1 do
     if
       c > 0
-      && (!acc + sizes.(c) > target || !acc_rows + chunk_lens.(c) > max_part_rows)
+      && (!acc + sizes.(c) > target
+         || !acc_rows + chunk_lens.(c) > max_part_rows)
       && firsts.(c) > lasts.(c - 1)
     then begin
       cuts := c :: !cuts;
@@ -1351,14 +1458,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   let parts = Array.length cuts in
   (* Cap concurrent active partitions when [target] grew above [budget * 2 / (5 * d)]
      so capping [parts <= 256] on high-core Planet runs never overshoots RAM. *)
-  let max_conc = max 1 (min d ((budget * 2) / (5 * target))) in
+  let max_conc = max 1 (min d (budget * 2 / (5 * target))) in
   (* Headroom reserved for [min parts max_conc] concurrent partitions during the join phase
      so in-memory probe/output chunks never starve concurrent [Key_index] builds. *)
-  let join_headroom = min ((budget * 2) / 5) (min parts max_conc * target) in
+  let join_headroom = min (budget * 2 / 5) (min parts max_conc * target) in
   (* Lower key bound of each partition (the first is open). *)
   let lower_buf = B.create B.int64 parts in
   for p = 0 to parts - 1 do
-    A.unsafe_set lower_buf p (Int64.of_int (if p = 0 then min_int else firsts.(cuts.(p))))
+    A.unsafe_set lower_buf p
+      (Int64.of_int (if p = 0 then min_int else firsts.(cuts.(p))))
   done;
   let counts_buf = B.create B.int32 parts in
   let part_ids_buf = ref (B.create B.int32 0) in
@@ -1369,7 +1477,11 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   let part_builders = Array.make parts None in
   let pending_rows = Array.make parts 0 in
   let part_rows = Array.init parts (fun _ -> Ivec.create ()) in
-  let builder_cap = max 256 (min batch_size (max 256 (budget / max 1 (16 * parts * 8 * Array.length probe_types)))) in
+  let builder_cap =
+    max 256
+      (min batch_size
+         (max 256 (budget / max 1 (16 * parts * 8 * Array.length probe_types))))
+  in
   let get_builders p (cols : Column.any array) =
     match Array.unsafe_get part_builders p with
     | Some bs -> bs
@@ -1378,7 +1490,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           Array.mapi
             (fun j (Type.Any ty) ->
               let dict = match cols.(j) with Column.Any c -> Column.dict c in
-              Column.Builder.Any (Column.Builder.create ~capacity:builder_cap ?dict ty))
+              Column.Builder.Any
+                (Column.Builder.create ~capacity:builder_cap ?dict ty))
             probe_types
         in
         Array.unsafe_set part_builders p (Some bs);
@@ -1388,11 +1501,14 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
     match Array.unsafe_get part_builders p with
     | Some bs when Array.unsafe_get pending_rows p > 0 ->
         let chunk =
-          Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) bs
+          Array.map
+            (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b))
+            bs
         in
         Array.unsafe_set part_builders p None;
         Array.unsafe_set pending_rows p 0;
-        if Budget.available () < join_headroom then Store.add_to_disk probes.(p) chunk
+        if Budget.available () < join_headroom then
+          Store.add_to_disk probes.(p) chunk
         else Store.add_columns probes.(p) chunk
     | _ -> ()
   in
@@ -1420,14 +1536,18 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           for i = 0 to n - 1 do
             A.unsafe_set numbers i (Int64.of_int (base + i))
           done;
-          let cols = Array.append cols_in [| Column.Any (Column.of_ints numbers) |] in
+          let cols =
+            Array.append cols_in [| Column.Any (Column.of_ints numbers) |]
+          in
           let key = int_column cols left_key in
           let val_opt = Column.validity key in
           let ms = Domain.DLS.get part_macro_dls in
           let part_ids =
             if B.length ms.part_ids >= n then ms.part_ids
             else if n <= 131_072 then begin
-              let b = B.create B.int32 (max n (max 4096 (2 * B.length ms.part_ids))) in
+              let b =
+                B.create B.int32 (max n (max 4096 (2 * B.length ms.part_ids)))
+              in
               ms.part_ids <- b;
               b
             end
@@ -1436,7 +1556,9 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           let counts =
             if B.length ms.counts >= parts then ms.counts
             else if parts <= 65_536 then begin
-              let b = B.create B.int32 (max parts (max 64 (2 * B.length ms.counts))) in
+              let b =
+                B.create B.int32 (max parts (max 64 (2 * B.length ms.counts)))
+              in
               ms.counts <- b;
               b
             end
@@ -1447,11 +1569,11 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
           done;
           (match Column.data key with
           | Column.Ints x ->
-              Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt ~len:n ~lower:lower_buf
-                ~parts ~part_ids ~counts
+              Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt
+                ~len:n ~lower:lower_buf ~parts ~part_ids ~counts
           | Column.Ints32 x ->
-              Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt ~len:n ~lower:lower_buf
-                ~parts ~part_ids ~counts);
+              Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt
+                ~len:n ~lower:lower_buf ~parts ~part_ids ~counts);
           let offs = Array.make (parts + 1) 0 in
           let cur = Array.make parts 0 in
           let s = ref 0 in
@@ -1478,7 +1600,8 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             let s0 = Array.unsafe_get offs p in
             let cnt = Array.unsafe_get offs (p + 1) - s0 in
             if cnt > 0 then begin
-              if cnt > Array.length iv.a then iv.a <- Array.make (max cnt (2 * Array.length iv.a)) 0;
+              if cnt > Array.length iv.a then
+                iv.a <- Array.make (max cnt (2 * Array.length iv.a)) 0;
               Array.blit (Array.unsafe_get item_scatter bi) s0 iv.a 0 cnt;
               let cols = Array.unsafe_get item_cols bi in
               let bs = get_builders p cols in
@@ -1508,21 +1631,27 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         for i = 0 to n - 1 do
           A.unsafe_set numbers i (Int64.of_int (base + i))
         done;
-        let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
+        let cols =
+          Array.append b.columns [| Column.Any (Column.of_ints numbers) |]
+        in
         Store.add_columns probes.(0) cols
       end
       else if Engine_pool.Pool.parallel () then begin
         macro_buf := (b.columns, base, n) :: !macro_buf;
         macro_rows := !macro_rows + n;
         macro_bytes := !macro_bytes + Store.columns_bytes b.columns;
-        if !macro_rows >= macro_target_rows || !macro_bytes >= macro_target_bytes then flush_macro ()
+        if
+          !macro_rows >= macro_target_rows || !macro_bytes >= macro_target_bytes
+        then flush_macro ()
       end
       else begin
         let numbers = Engine_buffer.create Engine_buffer.int64 n in
         for i = 0 to n - 1 do
           A.unsafe_set numbers i (Int64.of_int (base + i))
         done;
-        let cols = Array.append b.columns [| Column.Any (Column.of_ints numbers) |] in
+        let cols =
+          Array.append b.columns [| Column.Any (Column.of_ints numbers) |]
+        in
         let key = int_column cols left_key in
         let val_opt = Column.validity key in
         if B.length !part_ids_buf < n then part_ids_buf := B.create B.int32 n;
@@ -1532,15 +1661,16 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
         done;
         (match Column.data key with
         | Column.Ints x ->
-            Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt ~len:n ~lower:lower_buf
-              ~parts ~part_ids ~counts:counts_buf
+            Engine_kernels.Active.partition_keys_i64 ~keys:x ~valid:val_opt
+              ~len:n ~lower:lower_buf ~parts ~part_ids ~counts:counts_buf
         | Column.Ints32 x ->
-            Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt ~len:n ~lower:lower_buf
-              ~parts ~part_ids ~counts:counts_buf);
+            Engine_kernels.Active.partition_keys_i32 ~keys:x ~valid:val_opt
+              ~len:n ~lower:lower_buf ~parts ~part_ids ~counts:counts_buf);
         for p = 0 to parts - 1 do
           let iv = Array.unsafe_get part_rows p in
           let c = Int32.to_int (A.unsafe_get counts_buf p) in
-          if c > Array.length iv.a then iv.a <- Array.make (max c (2 * Array.length iv.a)) 0;
+          if c > Array.length iv.a then
+            iv.a <- Array.make (max c (2 * Array.length iv.a)) 0;
           iv.n <- 0
         done;
         for i = 0 to n - 1 do
@@ -1572,11 +1702,15 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
   let finish () =
     let out_types =
       match kind with
-      | Logical.Inner | Logical.Left -> Array.concat [ left_types; right_types; [| Type.Any Type.Int |] ]
+      | Logical.Inner | Logical.Left ->
+          Array.concat [ left_types; right_types; [| Type.Any Type.Int |] ]
       | Logical.Semi | Logical.Anti -> probe_types
     in
     let last = Array.length out_types - 1 in
-    let outputs = Array.init parts (fun _ -> Store.create ~first_keys:[ last ] scratch out_types) in
+    let outputs =
+      Array.init parts (fun _ ->
+          Store.create ~first_keys:[ last ] scratch out_types)
+    in
     let total_out_bytes = Atomic.make 0 in
     let width = Array.length left_types in
     (* Size per-partition output chunks for bounded fan-in merge (at most 64 runs per pass)
@@ -1585,9 +1719,12 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
       if parts <= 1 then Store.disk_chunk_bytes
       else
         let merge_fan_in = min parts 64 in
-        min Store.disk_chunk_bytes (max (128 lsl 10) (budget / (4 * (d + 1) * merge_fan_in)))
+        min Store.disk_chunk_bytes
+          (max (128 lsl 10) (budget / (4 * (d + 1) * merge_fan_in)))
     in
-    let conc_lock = Mutex.create () and conc_cond = Condition.create () and conc_active = ref 0 in
+    let conc_lock = Mutex.create ()
+    and conc_cond = Condition.create ()
+    and conc_active = ref 0 in
     let with_part_slot f =
       if max_conc >= d || not (Engine_pool.Pool.parallel ()) then f ()
       else begin
@@ -1619,77 +1756,96 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
            in the budget) would not fit beside them. *)
         if Budget.available () < join_headroom then
           Engine_pool.Pool.iter ~n:parts (fun p -> Store.spill probes.(p));
-        Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count probes.(p) : int));
+        Engine_pool.Pool.iter ~n:parts (fun p ->
+            ignore (Store.chunk_count probes.(p) : int));
         (* Partitions are independent: joined by tasks of the domain pool, gated to at most
            [max_conc] concurrent active partitions when partitions were capped at 256. *)
         Engine_pool.Pool.iter ~n:parts (fun p ->
-          if Store.length probes.(p) > 0 then
-            with_part_slot (fun () ->
-            let stop = if p + 1 < parts then cuts.(p + 1) else chunks in
-            (* The partition's chunks as they are (lookup_join gathers from several): a
+            if Store.length probes.(p) > 0 then
+              with_part_slot (fun () ->
+                  let stop = if p + 1 < parts then cuts.(p + 1) else chunks in
+                  (* The partition's chunks as they are (lookup_join gathers from several): a
                concatenated copy doubled the memory of each partition joined. Its rows
                and their index are counted. *)
-            let right =
-              if chunks = 0 then
-                (* An empty right side (partitioned only because other operators held
+                  let right =
+                    if chunks = 0 then
+                      (* An empty right side (partitioned only because other operators held
                    more than the budget): one empty chunk, as when not partitioned. *)
-                [| Store.to_columns build |]
-              else Array.init (stop - cuts.(p)) (fun k -> Store.read build (cuts.(p) + k))
-            in
-            let bytes =
-              Array.fold_left
-                (fun n cols -> n + Store.columns_bytes cols + (Key_index.bytes_per_row * Store.columns_length cols))
-                0 right
-            in
-            Scratch.force ~site:"lookup partition" scratch bytes;
-            let out_buf = ref [] and out_bytes = ref 0 in
-            let flush_out () =
-              if not (List.is_empty !out_buf) then begin
-                let chunk = concat_chunks out_types (List.rev !out_buf) in
-                let cb = Store.columns_bytes chunk in
-                ignore (Atomic.fetch_and_add total_out_bytes cb : int);
-                out_buf := [];
-                out_bytes := 0;
-                if Budget.available () < join_headroom then Store.add_to_disk outputs.(p) chunk
-                else Store.add_columns outputs.(p) chunk
-              end
-            in
-            Fun.protect
-              ~finally:(fun () -> Scratch.release scratch bytes)
-              (fun () ->
-                let join =
-                  lookup_join kind left_key right_key right
-                    {
-                      push =
-                        (fun (o : Batch.t) ->
-                          let o = Keys.compact o in
-                          (* Move the sequence column (after the left columns) last. *)
-                          let cols =
-                            match kind with
-                            | Logical.Semi | Logical.Anti -> o.columns
-                            | Logical.Inner | Logical.Left ->
-                                let n = Array.length o.columns in
-                                Array.init n (fun j ->
-                                    if j < width then o.columns.(j)
-                                    else if j = n - 1 then o.columns.(width)
-                                    else o.columns.(j + 1))
-                          in
-                          out_buf := cols :: !out_buf;
-                          out_bytes := !out_bytes + Store.columns_bytes cols;
-                          if !out_bytes >= out_chunk_bytes then flush_out ());
-                      finish = ignore;
-                    }
-                in
-                Store.iter probes.(p) (fun cols ->
-                    join.push { Batch.length = Store.columns_length cols; columns = cols; selection = None });
-                flush_out ();
-                Store.free probes.(p));
-            if Budget.available () < join_headroom then Store.spill outputs.(p)));
+                      [| Store.to_columns build |]
+                    else
+                      Array.init
+                        (stop - cuts.(p))
+                        (fun k -> Store.read build (cuts.(p) + k))
+                  in
+                  let bytes =
+                    Array.fold_left
+                      (fun n cols ->
+                        n + Store.columns_bytes cols
+                        + (Key_index.bytes_per_row * Store.columns_length cols))
+                      0 right
+                  in
+                  Scratch.force ~site:"lookup partition" scratch bytes;
+                  let out_buf = ref [] and out_bytes = ref 0 in
+                  let flush_out () =
+                    if not (List.is_empty !out_buf) then begin
+                      let chunk = concat_chunks out_types (List.rev !out_buf) in
+                      let cb = Store.columns_bytes chunk in
+                      ignore (Atomic.fetch_and_add total_out_bytes cb : int);
+                      out_buf := [];
+                      out_bytes := 0;
+                      if Budget.available () < join_headroom then
+                        Store.add_to_disk outputs.(p) chunk
+                      else Store.add_columns outputs.(p) chunk
+                    end
+                  in
+                  Fun.protect
+                    ~finally:(fun () -> Scratch.release scratch bytes)
+                    (fun () ->
+                      let join =
+                        lookup_join kind left_key right_key right
+                          {
+                            push =
+                              (fun (o : Batch.t) ->
+                                let o = Keys.compact o in
+                                (* Move the sequence column (after the left columns) last. *)
+                                let cols =
+                                  match kind with
+                                  | Logical.Semi | Logical.Anti -> o.columns
+                                  | Logical.Inner | Logical.Left ->
+                                      let n = Array.length o.columns in
+                                      Array.init n (fun j ->
+                                          if j < width then o.columns.(j)
+                                          else if j = n - 1 then
+                                            o.columns.(width)
+                                          else o.columns.(j + 1))
+                                in
+                                out_buf := cols :: !out_buf;
+                                out_bytes :=
+                                  !out_bytes + Store.columns_bytes cols;
+                                if !out_bytes >= out_chunk_bytes then
+                                  flush_out ());
+                            finish = ignore;
+                          }
+                      in
+                      Store.iter probes.(p) (fun cols ->
+                          join.push
+                            {
+                              Batch.length = Store.columns_length cols;
+                              columns = cols;
+                              selection = None;
+                            });
+                      flush_out ();
+                      Store.free probes.(p));
+                  if Budget.available () < join_headroom then
+                    Store.spill outputs.(p)));
         (* If in-memory partition outputs consumed over two-thirds of the budget, spill
            just enough of them (in parallel when several) so [Sort_op.merge_runs] has
            headroom for parallel merging. *)
         (match Settings.memory () with
-        | Some m when Engine_pool.Pool.parallel () && parts > 1 && Budget.available () < m / 3 ->
+        | Some m
+          when Engine_pool.Pool.parallel ()
+               && parts > 1
+               && Budget.available () < m / 3 ->
             let need = ref ((m / 2) - Budget.available ()) in
             let to_spill = ref [] in
             for p = 0 to parts - 1 do
@@ -1704,9 +1860,11 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
             let ps = Array.of_list (List.rev !to_spill) in
             if Array.length ps = 1 then Store.spill outputs.(ps.(0))
             else if Array.length ps > 1 then
-              Engine_pool.Pool.iter ~n:(Array.length ps) (fun i -> Store.spill outputs.(ps.(i)))
+              Engine_pool.Pool.iter ~n:(Array.length ps) (fun i ->
+                  Store.spill outputs.(ps.(i)))
         | _ -> ());
-        Engine_pool.Pool.iter ~n:parts (fun p -> ignore (Store.chunk_count outputs.(p) : int));
+        Engine_pool.Pool.iter ~n:parts (fun p ->
+            ignore (Store.chunk_count outputs.(p) : int));
         (* The outputs, merged back into the order of the left input. *)
         let sources () =
           Array.map
@@ -1720,14 +1878,17 @@ let lookup_join_partitioned ?(sorted = false) ~batch_size ~scratch ~budget kind 
                   else None))
             outputs
         in
-        let rows = Array.fold_left (fun n st -> n + Store.length st) 0 outputs in
+        let rows =
+          Array.fold_left (fun n st -> n + Store.length st) 0 outputs
+        in
         let bytes = max 1 (Atomic.get total_out_bytes) in
         Sort_op.merge_runs
           ~on_run_done:(fun p -> Store.free outputs.(p))
           ~batch_size ~scratch ~keys:[ last ] ~rows ~bytes out_types
           (Array.map (Merge.run_of_store ~keys:[ last ]) outputs)
           sources
-          (fun (o : Batch.t) -> sink.push { o with columns = Array.sub o.columns 0 last }));
+          (fun (o : Batch.t) ->
+            sink.push { o with columns = Array.sub o.columns 0 last }));
     sink.finish ()
   in
   { Sink.push; finish }

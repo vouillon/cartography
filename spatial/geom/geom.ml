@@ -11,7 +11,8 @@ external int_array_to_i32_ba : int array -> int32s -> (int[@untagged])
 let buffer_of_array what a =
   let n = Array.length a in
   let ba = Engine_buffer.create Engine_buffer.int32 n in
-  if int_array_to_i32_ba a ba = 0 then invalid_arg (what ^ ": value out of int32 range");
+  if int_array_to_i32_ba a ba = 0 then
+    invalid_arg (what ^ ": value out of int32 range");
   ba
 
 module Coords = struct
@@ -21,15 +22,23 @@ module Coords = struct
     if A.dim xs <> A.dim ys then invalid_arg "Coords.make: lengths differ";
     { xs; ys }
 
-  let empty = make (Engine_buffer.create Engine_buffer.int32 0) (Engine_buffer.create Engine_buffer.int32 0)
+  let empty =
+    make
+      (Engine_buffer.create Engine_buffer.int32 0)
+      (Engine_buffer.create Engine_buffer.int32 0)
+
   let length c = A.dim c.xs
   let x c i = Int32.to_int (A.get c.xs i)
   let y c i = Int32.to_int (A.get c.ys i)
   let sub c ~pos ~len = { xs = A.sub c.xs pos len; ys = A.sub c.ys pos len }
 
   let of_arrays xs ys =
-    if Array.length xs <> Array.length ys then invalid_arg "Coords.of_arrays: lengths differ";
-    { xs = buffer_of_array "Coords.of_arrays" xs; ys = buffer_of_array "Coords.of_arrays" ys }
+    if Array.length xs <> Array.length ys then
+      invalid_arg "Coords.of_arrays: lengths differ";
+    {
+      xs = buffer_of_array "Coords.of_arrays" xs;
+      ys = buffer_of_array "Coords.of_arrays" ys;
+    }
 
   let of_list l =
     of_arrays (Array.of_list (List.map fst l)) (Array.of_list (List.map snd l))
@@ -49,10 +58,16 @@ module Polygon = struct
     Coords.sub p.coords ~pos ~len:(p.rings.(k + 1) - pos)
 
   let of_rings rings =
-    let xs = Array.concat (List.map (fun r -> fst (Coords.to_arrays r)) rings) in
-    let ys = Array.concat (List.map (fun r -> snd (Coords.to_arrays r)) rings) in
+    let xs =
+      Array.concat (List.map (fun r -> fst (Coords.to_arrays r)) rings)
+    in
+    let ys =
+      Array.concat (List.map (fun r -> snd (Coords.to_arrays r)) rings)
+    in
     let offsets = Array.make (List.length rings + 1) 0 in
-    List.iteri (fun k r -> offsets.(k + 1) <- offsets.(k) + Coords.length r) rings;
+    List.iteri
+      (fun k r -> offsets.(k + 1) <- offsets.(k) + Coords.length r)
+      rings;
     { coords = Coords.of_arrays xs ys; rings = offsets }
 
   let of_lists l = of_rings (List.map Coords.of_list l)
@@ -68,11 +83,13 @@ module Multi_polygon = struct
   let polygon m p =
     let r0 = m.polygons.(p) and r1 = m.polygons.(p + 1) in
     let v0 = m.rings.(r0) and v1 = m.rings.(r1) in
-    { Polygon.coords = Coords.sub m.coords ~pos:v0 ~len:(v1 - v0)
-    ; rings = Array.init (r1 - r0 + 1) (fun k -> m.rings.(r0 + k) - v0)
+    {
+      Polygon.coords = Coords.sub m.coords ~pos:v0 ~len:(v1 - v0);
+      rings = Array.init (r1 - r0 + 1) (fun k -> m.rings.(r0 + k) - v0);
     }
 
-  let to_lists m = List.init (num_polygons m) (fun p -> Polygon.to_lists (polygon m p))
+  let to_lists m =
+    List.init (num_polygons m) (fun p -> Polygon.to_lists (polygon m p))
 end
 
 module Multi_line = struct
@@ -90,7 +107,9 @@ end
 module Ints = struct
   type t = { mutable data : int array; mutable len : int }
 
-  let create ?(capacity = 16) () = { data = Array.make (max capacity 1) 0; len = 0 }
+  let create ?(capacity = 16) () =
+    { data = Array.make (max capacity 1) 0; len = 0 }
+
   let length v = v.len
 
   let get v i =
@@ -120,14 +139,17 @@ module Ints = struct
 
   let to_list v =
     let d = v.data in
-    let rec go i acc = if i < 0 then acc else go (i - 1) (Array.unsafe_get d i :: acc) in
+    let rec go i acc =
+      if i < 0 then acc else go (i - 1) (Array.unsafe_get d i :: acc)
+    in
     go (v.len - 1) []
 
   let to_int32s v =
     let ba = Engine_buffer.create Engine_buffer.int32 v.len in
     for i = 0 to v.len - 1 do
       let x = Array.unsafe_get v.data i in
-      if x < -0x8000_0000 || x > 0x7fff_ffff then invalid_arg "Ints.to_int32s: value out of int32 range";
+      if x < -0x8000_0000 || x > 0x7fff_ffff then
+        invalid_arg "Ints.to_int32s: value out of int32 range";
       A.unsafe_set ba i (Int32.of_int x)
     done;
     ba
@@ -146,15 +168,20 @@ module Ints = struct
 end
 
 module Builder = struct
-  type t =
-    { xs : Ints.t
-    ; ys : Ints.t
-    ; parts : Ints.t (* end offsets of finished parts *)
-    ; polygons : Ints.t (* end offsets (in parts) of finished polygons *)
-    }
+  type t = {
+    xs : Ints.t;
+    ys : Ints.t;
+    parts : Ints.t (* end offsets of finished parts *);
+    polygons : Ints.t (* end offsets (in parts) of finished polygons *);
+  }
 
   let create () =
-    { xs = Ints.create (); ys = Ints.create (); parts = Ints.create (); polygons = Ints.create () }
+    {
+      xs = Ints.create ();
+      ys = Ints.create ();
+      parts = Ints.create ();
+      polygons = Ints.create ();
+    }
 
   let clear b =
     Ints.clear b.xs;
@@ -166,7 +193,9 @@ module Builder = struct
     Ints.add b.xs x;
     Ints.add b.ys y
 
-  let last_end ints = if Ints.length ints = 0 then 0 else Ints.get ints (Ints.length ints - 1)
+  let last_end ints =
+    if Ints.length ints = 0 then 0 else Ints.get ints (Ints.length ints - 1)
+
   let part_length b = Ints.length b.xs - last_end b.parts
 
   let last_x b =
@@ -185,10 +214,12 @@ module Builder = struct
     Ints.truncate b.ys n
 
   let end_polygon b =
-    if Ints.length b.parts > last_end b.polygons then Ints.add b.polygons (Ints.length b.parts)
+    if Ints.length b.parts > last_end b.polygons then
+      Ints.add b.polygons (Ints.length b.parts)
 
   let num_parts b = Ints.length b.parts
   let num_polygons b = Ints.length b.polygons
+
   let with_zero ints =
     let n = ints.Ints.len in
     let a = Array.make (n + 1) 0 in
@@ -201,8 +232,10 @@ module Builder = struct
     let bx = b.xs.Ints.data and by = b.ys.Ints.data in
     for i = 0 to n - 1 do
       let x = Array.unsafe_get bx i and y = Array.unsafe_get by i in
-      if x < -0x8000_0000 || x > 0x7fff_ffff || y < -0x8000_0000 || y > 0x7fff_ffff then
-        invalid_arg "Coords.of_arrays: value out of int32 range";
+      if
+        x < -0x8000_0000 || x > 0x7fff_ffff || y < -0x8000_0000
+        || y > 0x7fff_ffff
+      then invalid_arg "Coords.of_arrays: value out of int32 range";
       A.unsafe_set xs i (Int32.of_int x);
       A.unsafe_set ys i (Int32.of_int y)
     done;

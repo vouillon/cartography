@@ -35,7 +35,8 @@ let crc32 s =
        0xffff_ffffL)
 
 let tag_crc =
-  E.func2 "crc32_tag" Type.string Type.string Type.int (fun k v -> crc32 (k ^ "\000" ^ v))
+  E.func2 "crc32_tag" Type.string Type.string Type.int (fun k v ->
+      crc32 (k ^ "\000" ^ v))
 
 let role_crc = E.func1 "crc32" Type.string Type.int crc32
 
@@ -64,12 +65,15 @@ let summary table column ~count ~prefix =
 (* Number of tags, of tagged elements, checksum of the tags. *)
 let tag_stats name table owner key value =
   single
-    (Q.scan table |> Q.group_by [] [ Agg.count; Agg.sum (tag_crc key value) |> as_ "crc" ])
+    (Q.scan table
+    |> Q.group_by [] [ Agg.count; Agg.sum (tag_crc key value) |> as_ "crc" ])
     (fun r ->
       p "%s.tags: %d" name (Row.get r (int "count"));
-      p "%s.tags_crc_sum: %d" name (Option.value ~default:0 (Row.get_opt r (int "crc"))));
+      p "%s.tags_crc_sum: %d" name
+        (Option.value ~default:0 (Row.get_opt r (int "crc"))));
   single
-    (Q.scan table |> Q.select [ owner ] |> Q.distinct |> Q.group_by [] [ Agg.count ])
+    (Q.scan table |> Q.select [ owner ] |> Q.distinct
+    |> Q.group_by [] [ Agg.count ])
     (fun r -> p "%s.tagged: %d" name (Row.get r (int "count")))
 
 (* Keys printed as is when made of safe characters, else in hexadecimal. *)
@@ -90,7 +94,9 @@ let key_histogram name table key =
   Q.scan table
   |> Q.group_by [ key ] [ Agg.count ]
   |> Q.iter_rows (fun r ->
-      p "%s.key_count.%s: %d" name (show_key (Row.get r key)) (Row.get r (int "count")))
+      p "%s.key_count.%s: %d" name
+        (show_key (Row.get r key))
+        (Row.get r (int "count")))
 
 let () =
   let file = Sys.argv.(1) in
@@ -101,7 +107,9 @@ let () =
     (fun () ->
       let t0 = Unix.gettimeofday () and c0 = Sys.time () in
       let s = Osm_base.load (Db.create dir) file in
-      p "time.load_s: %.2f (%.2f CPU)" (Unix.gettimeofday () -. t0) (Sys.time () -. c0);
+      p "time.load_s: %.2f (%.2f CPU)"
+        (Unix.gettimeofday () -. t0)
+        (Sys.time () -. c0);
       p "order: ok";
       (match s.header.bbox with
       | Some b -> p "header.bbox: %d %d %d %d" b.left b.right b.top b.bottom
@@ -111,21 +119,24 @@ let () =
       let t0 = Unix.gettimeofday () and c0 = Sys.time () in
       let db = Db.open_ dir in
       let open Osm_base in
-      summary (Nodes.table db) Nodes.id ~count:(Some "nodes.count") ~prefix:"nodes.id";
+      summary (Nodes.table db) Nodes.id ~count:(Some "nodes.count")
+        ~prefix:"nodes.id";
       summary (Nodes.table db) Nodes.lon ~count:None ~prefix:"nodes.lon";
       summary (Nodes.table db) Nodes.lat ~count:None ~prefix:"nodes.lat";
-      summary (Ways.table db) Ways.id ~count:(Some "ways.count") ~prefix:"ways.id";
+      summary (Ways.table db) Ways.id ~count:(Some "ways.count")
+        ~prefix:"ways.id";
       summary (Relations.table db) Relations.id ~count:(Some "relations.count")
         ~prefix:"relations.id";
       tag_stats "nodes" (Node_tags.table db) Node_tags.node Node_tags.key
         Node_tags.value;
-      tag_stats "ways" (Way_tags.table db) Way_tags.way Way_tags.key Way_tags.value;
+      tag_stats "ways" (Way_tags.table db) Way_tags.way Way_tags.key
+        Way_tags.value;
       tag_stats "relations" (Rel_tags.table db) Rel_tags.rel Rel_tags.key
         Rel_tags.value;
       summary (Way_nodes.table db) Way_nodes.node ~count:(Some "ways.refs")
         ~prefix:"ways.refs";
-      summary (Rel_members.table db) Rel_members.member ~count:(Some "relations.members")
-        ~prefix:"relations.members";
+      summary (Rel_members.table db) Rel_members.member
+        ~count:(Some "relations.members") ~prefix:"relations.members";
       let by_type = Hashtbl.create 3 in
       Q.scan (Rel_members.table db)
       |> Q.group_by [ Rel_members.member_type ] [ Agg.count ]
@@ -147,4 +158,6 @@ let () =
       key_histogram "nodes" (Node_tags.table db) Node_tags.key;
       key_histogram "ways" (Way_tags.table db) Way_tags.key;
       key_histogram "relations" (Rel_tags.table db) Rel_tags.key;
-      p "time.queries_s: %.2f (%.2f CPU)" (Unix.gettimeofday () -. t0) (Sys.time () -. c0))
+      p "time.queries_s: %.2f (%.2f CPU)"
+        (Unix.gettimeofday () -. t0)
+        (Sys.time () -. c0))

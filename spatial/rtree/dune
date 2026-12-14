@@ -1,6 +1,14 @@
 ; Static packed Hilbert R-tree over stored tables (M5).
+
 (library
  (name spatial_rtree)
  (flags
   (:standard -open Prelude -alert ++poly))
- (libraries prelude engine engine_plan engine_core engine_buffer spatial_geom unix))
+ (libraries
+  prelude
+  engine
+  engine_plan
+  engine_core
+  engine_buffer
+  spatial_geom
+  unix))

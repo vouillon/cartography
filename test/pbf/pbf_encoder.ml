@@ -59,10 +59,7 @@ let packed b field values =
   field_bytes b field (message (fun m -> List.iter (varint m) values))
 
 let deltas l =
-  let rec go prev = function
-    | [] -> []
-    | x :: r -> (x - prev) :: go x r
-  in
+  let rec go prev = function [] -> [] | x :: r -> (x - prev) :: go x r in
   go 0 l
 
 let packed_delta b field values =
@@ -127,7 +124,11 @@ let string_table groups =
       l := s :: !l
     end
   in
-  let add_tags = List.iter (fun (k, v) -> add k; add v) in
+  let add_tags =
+    List.iter (fun (k, v) ->
+        add k;
+        add v)
+  in
   List.iter
     (function
       | Dense ns | Nodes ns -> List.iter (fun n -> add_tags n.ntags) ns
@@ -139,7 +140,9 @@ let string_table groups =
               List.iter (fun m -> if m.role <> "" then add m.role) r.members)
             rs)
     groups;
-  ("" :: List.rev !l, fun s -> if s = "" && not (Hashtbl.mem tbl "") then 0 else Hashtbl.find tbl s)
+  ( "" :: List.rev !l,
+    fun s ->
+      if s = "" && not (Hashtbl.mem tbl "") then 0 else Hashtbl.find tbl s )
 
 let info b metadata =
   if metadata then
@@ -173,7 +176,8 @@ let dense b sid metadata nodes =
   if metadata || List.exists (fun n -> n.ntags <> []) nodes then
     packed m 10
       (List.concat_map
-         (fun n -> List.concat_map (fun (k, v) -> [ sid k; sid v ]) n.ntags @ [ 0 ])
+         (fun n ->
+           List.concat_map (fun (k, v) -> [ sid k; sid v ]) n.ntags @ [ 0 ])
          nodes);
   field_bytes b 2 (Buffer.contents m)
 
@@ -288,11 +292,14 @@ let encode_file ?(header = default_header) blocks =
   String.concat ""
     (frame "OSMHeader" (blob (encode_header header))
     :: List.map
-         (fun blk -> frame "OSMData" (blob ~compression:blk.compression (encode_block blk)))
+         (fun blk ->
+           frame "OSMData"
+             (blob ~compression:blk.compression (encode_block blk)))
          blocks)
 
 let write_file path contents =
-  Out_channel.with_open_bin path (fun oc -> Out_channel.output_string oc contents)
+  Out_channel.with_open_bin path (fun oc ->
+      Out_channel.output_string oc contents)
 
 (* ------------------------------------------------------------------------ *)
 (* Expected decoding *)
@@ -323,6 +330,9 @@ let expected blk =
       | Relations rs ->
           List.map
             (fun r ->
-              R (r.rid, List.map (fun m -> (m.mtype, m.mref, m.role)) r.members, r.rtags))
+              R
+                ( r.rid,
+                  List.map (fun m -> (m.mtype, m.mref, m.role)) r.members,
+                  r.rtags ))
             rs)
     blk.groups

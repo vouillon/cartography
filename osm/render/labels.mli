@@ -1,31 +1,36 @@
-(** The labels of a chunked map (M9), at build time, with the engine: what to name, where,
-    and per tier, for {!Chunk_build} to write as label chunks ({!Map_format.Map_labels}).
+(** The labels of a chunked map (M9), at build time, with the engine: what to
+    name, where, and per tier, for {!Chunk_build} to write as label chunks
+    ({!Map_format.Map_labels}).
 
     {b Sources} (classes, texts, zooms and priorities: {!Label_style}):
-    - {e places}: nodes of [geometry/points] with a [place] and a [name], at the node,
-      from the zoom at which they stand apart from the places of higher priority
-      ({!isolate});
-    - {e areas}: named polygons of the {!Style} classes water, park and wood, at the pole
-      of inaccessibility of their largest polygon ({!Spatial_geom.Polylabel}), from the
-      zoom at which the area is about 80 by 80 pixels;
-    - {e lines}: named roads (by {!Style} class, [ref] for motorways), rivers and
-      streams, as {e chains}: the ways of one label class and text joined end to end
-      ({!Line_merge}, keyed by the class and a 60-bit hash of the text, on bucket 0 so
-      that a road joins across its bridges and tunnels), one label per chain, named by
-      its smallest way.
+    - {e places}: nodes of [geometry/points] with a [place] and a [name], at the
+      node, from the zoom at which they stand apart from the places of higher
+      priority ({!isolate});
+    - {e areas}: named polygons of the {!Style} classes water, park and wood, at
+      the pole of inaccessibility of their largest polygon
+      ({!Spatial_geom.Polylabel}), from the zoom at which the area is about 80
+      by 80 pixels;
+    - {e lines}: named roads (by {!Style} class, [ref] for motorways), rivers
+      and streams, as {e chains}: the ways of one label class and text joined
+      end to end ({!Line_merge}, keyed by the class and a 60-bit hash of the
+      text, on bucket 0 so that a road joins across its bridges and tunnels),
+      one label per chain, named by its smallest way.
 
-    Only [name] is used ([name:xx] would be a per-language build or a client choice
-    among texts shipped together; not done). Points of interest (maps of format 3) are
-    rows of their own table ({!Pois}), cut into label chunks of their own.
+    Only [name] is used ([name:xx] would be a per-language build or a client
+    choice among texts shipped together; not done). Points of interest (maps of
+    format 3) are rows of their own table ({!Pois}), cut into label chunks of
+    their own.
 
-    {b Tables}: [render/label_ways] (the named ways), [render/label_chains] (their chains,
-    {!Line_merge.places}) and [render/labels] (every label at full detail, sorted by
-    Hilbert key, type and id); per tier [render/labels<k>]: the labels whose zooms meet
-    the tier's (with a margin of 0.5 levels, beyond the loader's hysteresis), line paths
-    simplified at a pixel of the tier's detail zoom, dropped when shorter than a guess of
-    their text's width at the tier's most detailed zoom, and cut into pieces of at most
-    1024 pixels at the detail zoom ([piece] numbers them). Every UDF is a pure function
-    of its row: the tables, hence the files, are the same on any number of domains. *)
+    {b Tables}: [render/label_ways] (the named ways), [render/label_chains]
+    (their chains, {!Line_merge.places}) and [render/labels] (every label at
+    full detail, sorted by Hilbert key, type and id); per tier
+    [render/labels<k>]: the labels whose zooms meet the tier's (with a margin of
+    0.5 levels, beyond the loader's hysteresis), line paths simplified at a
+    pixel of the tier's detail zoom, dropped when shorter than a guess of their
+    text's width at the tier's most detailed zoom, and cut into pieces of at
+    most 1024 pixels at the detail zoom ([piece] numbers them). Every UDF is a
+    pure function of its row: the tables, hence the files, are the same on any
+    number of domains. *)
 
 open Engine
 
@@ -37,10 +42,12 @@ module Label : sig
   val min_zoom : float E.t
   val max_zoom : float E.t
   val text : string E.t
+
   val osm_type : int E.t
   (** 0 node, 1 way, 2 relation. *)
 
   val osm_id : int E.t
+
   val lons : int list E.t
   (** 1e-7 degrees. *)
 
@@ -63,9 +70,9 @@ module Tier : sig
   val lats : int list E.t
 
   val hilbert : int E.t
-  (** The key the table is sorted by, as the tier tables' ({!Tiers.box_key}: a Hilbert
-      curve in Web Mercator) of the box of the piece's points; not {!Label.hilbert}
-      (in 1e-7 degree, which orders [render/labels]). *)
+  (** The key the table is sorted by, as the tier tables' ({!Tiers.box_key}: a
+      Hilbert curve in Web Mercator) of the box of the piece's points; not
+      {!Label.hilbert} (in 1e-7 degree, which orders [render/labels]). *)
 end
 
 type stats = {
@@ -78,15 +85,25 @@ type stats = {
 }
 
 val materialize : Db.t -> Build.tables -> Table.t * stats
-(** Writes [render/label_ways], [render/label_chains] and [render/labels]; the last. *)
+(** Writes [render/label_ways], [render/label_chains] and [render/labels]; the
+    last. *)
 
-val build : ?path:string -> ?where:bool Engine.E.t -> Db.t -> Table.t -> index:int -> Tiers.tier -> Table.t
+val build :
+  ?path:string ->
+  ?where:bool Engine.E.t ->
+  Db.t ->
+  Table.t ->
+  index:int ->
+  Tiers.tier ->
+  Table.t
 (** [render/labels<index>] (or [path]) from [render/labels] (or another table of
     {!Label}: [render/pois]), for a tier, the rows of [where] only, sorted by
-    {!Tier.hilbert} (then type, id, piece): the label chunks are runs of it, cut by size. *)
+    {!Tier.hilbert} (then type, id, piece): the label chunks are runs of it, cut
+    by size. *)
 
 val is_poi : int -> bool
-(** A label class of a point of interest: [Label_style.count] and above ({!Poi_style}). *)
+(** A label class of a point of interest: [Label_style.count] and above
+    ({!Poi_style}). *)
 
 val placement : int -> Map_format.Map_labels.placement
 (** Of a label class, a point of interest's too. *)
@@ -94,15 +111,23 @@ val placement : int -> Map_format.Map_labels.placement
 val bounds : int array -> int array -> int * int * int * int
 (** [(min x, min y, max x, max y)] of points. *)
 
-val area_anchor : int array -> int array -> int array -> int array -> (int * int * float) option
-(** [area_anchor lons lats rings polygons]: the pole of inaccessibility of the largest
-    polygon of an area (by its outer ring; lon and lat, 1e-7 degrees) and the area of the
-    whole, square Mercator metres; [None] without a polygon. *)
+val area_anchor :
+  int array -> int array -> int array -> int array -> (int * int * float) option
+(** [area_anchor lons lats rings polygons]: the pole of inaccessibility of the
+    largest polygon of an area (by its outer ring; lon and lat, 1e-7 degrees)
+    and the area of the whole, square Mercator metres; [None] without a polygon.
+*)
 
 val margin : float
 val in_tier : Tiers.tier -> min_zoom:float -> max_zoom:float -> bool
 
-val tier_pieces : Tiers.tier -> cls:int -> text:string -> int array -> int array -> (int array * int array) list
+val tier_pieces :
+  Tiers.tier ->
+  cls:int ->
+  text:string ->
+  int array ->
+  int array ->
+  (int array * int array) list
 (** The pieces of a label in a tier (lons, lats in 1e-7 degrees), as above. *)
 
 val text_key : string -> int
@@ -110,9 +135,9 @@ val text_key : string -> int
 (** {1 Density of places} *)
 
 val isolation_px : float
-(** 110: a place label of a class with a floor ({!Label_style}) appears once every
-    place label of higher priority shown at that zoom is at least this many pixels
-    away. *)
+(** 110: a place label of a class with a floor ({!Label_style}) appears once
+    every place label of higher priority shown at that zoom is at least this
+    many pixels away. *)
 
 type place_input = {
   id : int;
@@ -126,16 +151,18 @@ type place_input = {
 
 val isolate : place_input array -> float array
 (** The zoom each place label appears from, in the order given: by decreasing
-    priority (then increasing id), a place's zoom is the least zoom [z >= floor] such
-    that no place done before it is within [isolation_px] pixels at a zoom in
-    [\[z_h, min (z_sep, until_h))] (shown and still too close), capped at [latest] and
-    rounded up to 0.05. Independent of the order of the array. *)
+    priority (then increasing id), a place's zoom is the least zoom [z >= floor]
+    such that no place done before it is within [isolation_px] pixels at a zoom
+    in [\[z_h, min (z_sep, until_h))] (shown and still too close), capped at
+    [latest] and rounded up to 0.05. Independent of the order of the array. *)
 
 (** {1 Label chunks} *)
 
-val reach : Tiers.tier -> cls:int -> min_zoom:float -> text:string -> float * float
-(** How far (Mercator metres, on each axis) a label's text may reach beyond its points
-    at the most zoomed-out zoom the tier draws it at: a label chunk's box in the manifest
-    is its points' box grown by its labels' reaches, so that the client's selection of
-    label chunks by view (with its small margin) finds the labels whose text reaches
-    into the view, even when their anchor is outside it. *)
+val reach :
+  Tiers.tier -> cls:int -> min_zoom:float -> text:string -> float * float
+(** How far (Mercator metres, on each axis) a label's text may reach beyond its
+    points at the most zoomed-out zoom the tier draws it at: a label chunk's box
+    in the manifest is its points' box grown by its labels' reaches, so that the
+    client's selection of label chunks by view (with its small margin) finds the
+    labels whose text reaches into the view, even when their anchor is outside
+    it. *)

@@ -2,6 +2,7 @@ open Js_of_ocaml
 open Map_format
 
 type entry = { x : int; y : int; w : int; h : int }
+
 type shelf = {
   sy : int;
   sh : int;
@@ -9,7 +10,8 @@ type shelf = {
   mutable stamp : int;  (** The last pass that used one of its images. *)
   mutable keys : (int * string) list;  (** Its images. *)
   mutable dx0 : int;
-  mutable dx1 : int;  (** Columns drawn and not uploaded yet (none when [dx1 <= dx0]). *)
+  mutable dx1 : int;
+      (** Columns drawn and not uploaded yet (none when [dx1 <= dx0]). *)
 }
 
 type stats = {
@@ -28,15 +30,17 @@ type stats = {
 
 module Pair_tbl = Hashtbl.Make (struct
   type t = int * string
+
   let equal (a, b) (c, d) = a = c && String.equal b d
-  let hash (a, b) = (a * 31) lxor String.hash b
+  let hash (a, b) = a * 31 lxor String.hash b
 end)
 
 type t = {
   gl : Gl.ctx;
   styles : Map_labels.style array;
   icons : Map_manifest.icon array;
-  paths : Js.Unsafe.any option array;  (** The icons' [Path2D], made on first use. *)
+  paths : Js.Unsafe.any option array;
+      (** The icons' [Path2D], made on first use. *)
   canvas : Dom_html.canvasElement Js.t;
   ctx : Js.Unsafe.any;
   mutable texture : WebGL.texture Js.t;
@@ -48,7 +52,8 @@ type t = {
   widths : float Pair_tbl.t;  (** Text width, device pixels. *)
   mutable shelves : shelf list;
   mutable bottom : int;
-  mutable font : string;  (** Of the canvas context, to set it only when it changes. *)
+  mutable font : string;
+      (** Of the canvas context, to set it only when it changes. *)
   mutable rasterised : int;
   mutable raster_ms : float;
   mutable measured : int;
@@ -60,14 +65,18 @@ type t = {
   mutable upload_bytes : int;
 }
 
-let now () = Js.to_float (Performance.performance##now)
+let now () = Js.to_float Performance.performance##now
 let atlas_w = 2048
-let fonts = {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
+
+let fonts =
+  {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
 
 let font t cls =
   let s = t.styles.(cls) in
-  Printf.sprintf "%s%s%.2fpx %s" (if s.italic then "italic " else "") (if s.bold then "bold " else "") (s.size_px *. t.dpr)
-    fonts
+  Printf.sprintf "%s%s%.2fpx %s"
+    (if s.italic then "italic " else "")
+    (if s.bold then "bold " else "")
+    (s.size_px *. t.dpr) fonts
 
 let set (o : Js.Unsafe.any) name v = Js.Unsafe.set o (Js.string name) v
 let str s = Js.Unsafe.inject (Js.string s)
@@ -79,13 +88,17 @@ let make_texture (gl : Gl.ctx) w h =
   gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGBA8_ w h;
   List.iter
     (fun (p, v) -> gl##texParameteri gl##._TEXTURE_2D_ p v)
-    [ (gl##._TEXTURE_MIN_FILTER_, gl##._LINEAR); (gl##._TEXTURE_MAG_FILTER_, gl##._LINEAR) ];
+    [
+      (gl##._TEXTURE_MIN_FILTER_, gl##._LINEAR);
+      (gl##._TEXTURE_MAG_FILTER_, gl##._LINEAR);
+    ];
   List.iter
     (fun p -> gl##texParameteri gl##._TEXTURE_2D_ p gl##._CLAMP_TO_EDGE_)
     [ gl##._TEXTURE_WRAP_S_; gl##._TEXTURE_WRAP_T_ ];
   tex
 
-let atlas_height ?rows dpr = match rows with Some r -> r | None -> if dpr >. 1.5 then 2048 else 1024
+let atlas_height ?rows dpr =
+  match rows with Some r -> r | None -> if dpr >. 1.5 then 2048 else 1024
 
 (* The canvas is a copy of the atlas, in CPU memory ([willReadFrequently]): texts are
    drawn in place, and the rows drawn since the last {!flush} uploaded at once (one
@@ -96,9 +109,16 @@ let create ?rows ?(icons = [||]) gl styles =
   canvas##.width := atlas_w;
   canvas##.height := h0;
   let opts =
-    Js.Unsafe.obj [| ("alpha", Js.Unsafe.inject Js._false); ("willReadFrequently", Js.Unsafe.inject Js._true) |]
+    Js.Unsafe.obj
+      [|
+        ("alpha", Js.Unsafe.inject Js._false);
+        ("willReadFrequently", Js.Unsafe.inject Js._true);
+      |]
   in
-  let ctx = Js.Unsafe.meth_call canvas "getContext" [| str "2d"; Js.Unsafe.inject opts |] in
+  let ctx =
+    Js.Unsafe.meth_call canvas "getContext"
+      [| str "2d"; Js.Unsafe.inject opts |]
+  in
   {
     gl;
     styles;
@@ -129,7 +149,9 @@ let create ?rows ?(icons = [||]) gl styles =
 
 let clear_canvas t =
   let c = t.ctx in
-  let call name args = ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any) in
+  let call name args =
+    ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
+  in
   call "save" [||];
   set c "globalCompositeOperation" (str "source-over");
   set c "fillStyle" (str "#000");
@@ -166,7 +188,10 @@ let pixel_size t ~cls text_w =
   let s = t.styles.(cls) in
   let halo = s.halo_px *. t.dpr in
   let w = int_of_float (Float.ceil (text_w +. (2. *. halo) +. 2.)) in
-  let h = int_of_float (Float.ceil ((s.size_px *. t.dpr *. 1.5) +. (2. *. halo) +. 2.)) in
+  let h =
+    int_of_float
+      (Float.ceil ((s.size_px *. t.dpr *. 1.5) +. (2. *. halo) +. 2.))
+  in
   (w, h)
 
 let set_font t cls =
@@ -203,7 +228,8 @@ let min_size t ~cls text =
       let n = ref 0 in
       for i = 0 to String.length text - 1 do
         let c = Char.code (String.unsafe_get text i) in
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) then incr n
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        then incr n
       done;
       (* Conservative lower bound: every ASCII alphanumeric glyph in sans-serif is well
          above 0.18 em even in narrow fonts (Arial 'i'/'l' is 0.222 em). *)
@@ -212,7 +238,6 @@ let min_size t ~cls text =
       (float w /. t.dpr, float h /. t.dpr)
 
 let begin_pass t = t.pass <- t.pass + 1
-
 let fitting h s = s.sh >= h && s.sh * 4 <= h * 5
 
 (* A place for [w] by [h] in the shelves: a shelf of a height between [h] and 1.25 [h]
@@ -226,12 +251,24 @@ let alloc t w h =
   in
   if w > t.aw || h > t.ah then None
   else
-    match List.find_opt (fun s -> fitting h s && s.sx + w <= t.aw) t.shelves with
+    match
+      List.find_opt (fun s -> fitting h s && s.sx + w <= t.aw) t.shelves
+    with
     | Some s -> put s
     | None -> (
         let sh = (h + 3) / 4 * 4 in
         if t.bottom + sh <= t.ah then begin
-          let s = { sy = t.bottom; sh; sx = 0; stamp = t.pass; keys = []; dx0 = max_int; dx1 = 0 } in
+          let s =
+            {
+              sy = t.bottom;
+              sh;
+              sx = 0;
+              stamp = t.pass;
+              keys = [];
+              dx0 = max_int;
+              dx1 = 0;
+            }
+          in
           t.bottom <- t.bottom + sh + 1;
           t.shelves <- s :: t.shelves;
           put s
@@ -241,7 +278,9 @@ let alloc t w h =
             List.fold_left
               (fun best s ->
                 if fitting h s && s.stamp < t.pass then
-                  match best with Some b when b.stamp <= s.stamp -> best | _ -> Some s
+                  match best with
+                  | Some b when b.stamp <= s.stamp -> best
+                  | _ -> Some s
                 else best)
               None t.shelves
           in
@@ -260,14 +299,21 @@ let alloc t w h =
 let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   let s = t.styles.(cls) in
   let c = t.ctx in
-  let call name args = ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any) in
+  let call name args =
+    ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
+  in
   let halo = s.halo_px *. t.dpr in
   let clear_w = min (w + 1) (t.aw - x0) and clear_h = min sh (t.ah - y0) in
-  let rect = [| num (float x0); num (float y0); num (float w); num (float h) |] in
+  let rect =
+    [| num (float x0); num (float y0); num (float w); num (float h) |]
+  in
   call "save" [||];
   set c "globalCompositeOperation" (str "source-over");
   set c "fillStyle" (str "#000");
-  call "fillRect" [| num (float x0); num (float y0); num (float clear_w); num (float clear_h) |];
+  call "fillRect"
+    [|
+      num (float x0); num (float y0); num (float clear_w); num (float clear_h);
+    |];
   call "beginPath" [||];
   call "rect" rect;
   call "clip" [||];
@@ -277,7 +323,8 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   set c "textAlign" (str "left");
   set c "direction" (str "inherit");
   set c "lineJoin" (str "round");
-  let x = num (float x0 +. halo +. 1.) and y = num (float y0 +. (float h /. 2.)) in
+  let x = num (float x0 +. halo +. 1.)
+  and y = num (float y0 +. (float h /. 2.)) in
   if halo >. 0. then begin
     set c "lineWidth" (num (2. *. halo));
     set c "strokeStyle" (str "#0f0");
@@ -300,18 +347,26 @@ let icon_key i = (-1 - i, "")
 
 let icon_pixel_size t i =
   let ic = t.icons.(i) in
-  let s = int_of_float (Float.ceil ((ic.icon_px *. t.dpr) +. (2. *. ic.icon_halo_px *. t.dpr) +. 2.)) in
+  let s =
+    int_of_float
+      (Float.ceil
+         ((ic.icon_px *. t.dpr) +. (2. *. ic.icon_halo_px *. t.dpr) +. 2.))
+  in
   (s, s)
 
 let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   let ic = t.icons.(i) in
   let c = t.ctx in
-  let call name args = ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any) in
+  let call name args =
+    ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
+  in
   let path =
     match t.paths.(i) with
     | Some p -> p
     | None ->
-        let p = Js.Unsafe.new_obj (Js.Unsafe.global##._Path2D) [| str ic.path |] in
+        let p =
+          Js.Unsafe.new_obj Js.Unsafe.global##._Path2D [| str ic.path |]
+        in
         t.paths.(i) <- Some p;
         p
   in
@@ -323,7 +378,10 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   call "save" [||];
   set c "globalCompositeOperation" (str "source-over");
   set c "fillStyle" (str "#000");
-  call "fillRect" [| num (float x0); num (float y0); num (float clear_w); num (float clear_h) |];
+  call "fillRect"
+    [|
+      num (float x0); num (float y0); num (float clear_w); num (float clear_h);
+    |];
   call "beginPath" [||];
   call "rect" [| num (float x0); num (float y0); num (float w); num (float h) |];
   call "clip" [||];
@@ -331,7 +389,8 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   let cx = float x0 +. (float w /. 2.) and cy = float y0 +. (float h /. 2.) in
   call "translate" [| num cx; num cy |];
   call "scale" [| num scale; num scale |];
-  call "translate" [| num (-.(v.min_x +. (vw /. 2.))); num (-.(v.min_y +. (vh /. 2.))) |];
+  call "translate"
+    [| num (-.(v.min_x +. (vw /. 2.))); num (-.(v.min_y +. (vh /. 2.))) |];
   set c "lineJoin" (str "round");
   if halo >. 0. then begin
     (* In view box units: the scale applies to the line width too. *)
@@ -418,7 +477,10 @@ let flush t =
       if s.dx1 > s.dx0 then begin
         let t0 = now () in
         let x0 = s.dx0 and w = s.dx1 - s.dx0 and h = min s.sh (t.ah - s.sy) in
-        let img = Js.Unsafe.meth_call t.ctx "getImageData" [| num (float x0); num (float s.sy); num (float w); num (float h) |] in
+        let img =
+          Js.Unsafe.meth_call t.ctx "getImageData"
+            [| num (float x0); num (float s.sy); num (float w); num (float h) |]
+        in
         let data = Js.Unsafe.get img (Js.string "data") in
         if not !bound then begin
           gl##bindTexture gl##._TEXTURE_2D_ t.texture;
@@ -427,8 +489,15 @@ let flush t =
         ignore
           (Js.Unsafe.meth_call gl "texSubImage2D"
              [|
-               Js.Unsafe.inject gl##._TEXTURE_2D_; num 0.; num (float x0); num (float s.sy); num (float w); num (float h);
-               Js.Unsafe.inject gl##._RGBA; Js.Unsafe.inject gl##._UNSIGNED_BYTE_; data;
+               Js.Unsafe.inject gl##._TEXTURE_2D_;
+               num 0.;
+               num (float x0);
+               num (float s.sy);
+               num (float w);
+               num (float h);
+               Js.Unsafe.inject gl##._RGBA;
+               Js.Unsafe.inject gl##._UNSIGNED_BYTE_;
+               data;
              |]
             : Js.Unsafe.any);
         s.dx0 <- max_int;

@@ -48,8 +48,10 @@ let run_starts_into (cols : Column.any array) positions n (starts : int array) =
     | [ k ] -> (
         let (Column.Any c) = cols.(k) in
         match (Column.data c, Column.validity c) with
-        | Column.Ints x, None -> Engine_kernels.Active.run_starts_i64 ~src:x ~len:n ~out:starts
-        | Column.Ints32 x, None -> Engine_kernels.Active.run_starts_i32 ~src:x ~len:n ~out:starts
+        | Column.Ints x, None ->
+            Engine_kernels.Active.run_starts_i64 ~src:x ~len:n ~out:starts
+        | Column.Ints32 x, None ->
+            Engine_kernels.Active.run_starts_i32 ~src:x ~len:n ~out:starts
         | _ ->
             Array.unsafe_set starts 0 0;
             let count = ref 1 in
@@ -116,7 +118,8 @@ let last_run_start (cols : Column.any array) positions n =
         done;
         !i
 
-let compact_buf_key : int array ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref [||])
+let compact_buf_key : int array ref Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> ref [||])
 
 let compact (b : Batch.t) =
   match b.selection with
@@ -139,7 +142,8 @@ let compact (b : Batch.t) =
         Batch.length = n;
         columns =
           Array.map
-            (fun (Column.Any c) -> Column.Any (Column.gather_unchecked ~missing:false ~len:n c rows))
+            (fun (Column.Any c) ->
+              Column.Any (Column.gather_unchecked ~missing:false ~len:n c rows))
             b.columns;
         selection = None;
       }

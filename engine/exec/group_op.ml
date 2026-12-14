@@ -7,7 +7,8 @@ module Int_tbl = Hashtbl.Make (Int)
    selection); a group is given as runs of rows, possibly across batches. *)
 type accumulator = {
   prepare : Batch.t -> unit;  (** Evaluates the arguments on a new batch. *)
-  add : int -> int -> unit;  (** Rows [\[lo, hi)] of the batch are in the current group. *)
+  add : int -> int -> unit;
+      (** Rows [\[lo, hi)] of the batch are in the current group. *)
   emit : unit -> unit;  (** Appends the group's result to the output; resets. *)
   take : unit -> Column.any;  (** The output so far; starts a new one. *)
 }
@@ -61,7 +62,13 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
       match ps with
       | p :: rest ->
           let d = dict_of p in
-          if List.for_all (fun p' -> match (dict_of p', d) with Some a, Some b -> a == b | _ -> false) rest
+          if
+            List.for_all
+              (fun p' ->
+                match (dict_of p', d) with
+                | Some a, Some b -> a == b
+                | _ -> false)
+              rest
           then d
           else None
       | [] -> None
@@ -69,7 +76,9 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
     let b = Builder.create ?dict ty in
     List.iter
       (fun ((cs : Column.any array), lo, hi) ->
-        Builder.append b (Column.cast ty (Array.unsafe_get cs k)) ~pos:lo ~len:(hi - lo))
+        Builder.append b
+          (Column.cast ty (Array.unsafe_get cs k))
+          ~pos:lo ~len:(hi - lo))
       ps;
     Slice.Any (Slice.of_column (Builder.finish b))
   in
@@ -93,13 +102,14 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
   {
     g_prepare =
       (fun b ->
-        cols := Array.map (fun (_, Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs;
+        cols :=
+          Array.map (fun (_, Rexpr.Any e) -> Column.Any (Eval.eval e b)) inputs;
         counted := false);
     g_add =
       (fun lo hi ->
         let len = hi - lo in
-        if len > 0 then begin
-          match !multi with
+        if len > 0 then
+          begin match !multi with
           | [] ->
               let sl = !single_len in
               if sl = 0 then begin
@@ -112,13 +122,16 @@ let group_rows ?scratch (inputs : (Expr.any * Rexpr.any) list) =
                 single_len := sl + len
               else begin
                 if !single_cols != !cols then hold ();
-                multi := (!cols, lo, hi) :: (!single_cols, !single_lo, !single_lo + sl) :: [];
+                multi :=
+                  [
+                    (!cols, lo, hi); (!single_cols, !single_lo, !single_lo + sl);
+                  ];
                 single_len := 0
               end
           | (c, _, _) :: _ ->
               if c != !cols then hold ();
               multi := (!cols, lo, hi) :: !multi
-        end);
+          end);
     g_group =
       (fun () ->
         match !multi with
@@ -157,14 +170,22 @@ type slot_writer =
   | W_bool of int * bool Builder.t * int array * bool slice_cache
   | W_float of int * float Builder.t * float array * float slice_cache
   | W_string of int * string Builder.t * string array * string slice_cache
-  | W_int_list of int * int list Builder.t * int array array * int array * int array * int list slice_cache * (unit -> unit)
+  | W_int_list of
+      int
+      * int list Builder.t
+      * int array array
+      * int array
+      * int array
+      * int list slice_cache
+      * (unit -> unit)
   | W_other of (unit -> unit)
 
 let dummy_any = Column.Any (Column.of_bools (B.create B.uint8 0))
 let make_cache () = { any = dummy_any; col = None }
 
 let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
-    (cache : a slice_cache) (slice_cols : Column.any array) (slice_rows : int array) (k : int) =
+    (cache : a slice_cache) (slice_cols : Column.any array)
+    (slice_rows : int array) (k : int) =
   let any = Array.unsafe_get slice_cols k in
   let col =
     match cache.col with
@@ -180,7 +201,8 @@ let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
   in
   Builder.add_from bld col (Array.unsafe_get slice_rows k)
 
-let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t) : slot_writer =
+let make_fast_writer (type a) (r : Expr.record_out) (k : int)
+    (bld : a Builder.t) : slot_writer =
   match Builder.ty bld with
   | Type.Int -> W_int (k, bld, r.int_vals, make_cache ())
   | Type.Bool -> W_bool (k, bld, r.int_vals, make_cache ())
@@ -188,42 +210,53 @@ let make_fast_writer (type a) (r : Expr.record_out) (k : int) (bld : a Builder.t
   | Type.String -> W_string (k, bld, r.str_vals, make_cache ())
   | Type.List Type.Int ->
       W_int_list
-        (k, bld, r.arr_vals, r.arr_pos, r.arr_len, make_cache (),
-         Expr.make_slot_writer ~clear_tag:false r k bld)
+        ( k,
+          bld,
+          r.arr_vals,
+          r.arr_pos,
+          r.arr_len,
+          make_cache (),
+          Expr.make_slot_writer ~clear_tag:false r k bld )
   | _ -> W_other (Expr.make_slot_writer ~clear_tag:false r k bld)
 
-let emit_slot (tags : int array) (slice_cols : Column.any array) (slice_rows : int array) = function
+let emit_slot (tags : int array) (slice_cols : Column.any array)
+    (slice_rows : int array) = function
   | W_int (k, bld, vals, cache) ->
       let t = Array.unsafe_get tags k in
       if t = 1 then Builder.add_int bld (Array.unsafe_get vals k)
       else if t = 0 then Builder.add_null bld
-      else if t = 6 then add_from_cached Type.Int bld cache slice_cols slice_rows k
+      else if t = 6 then
+        add_from_cached Type.Int bld cache slice_cols slice_rows k
       else assert false
   | W_bool (k, bld, vals, cache) ->
       let t = Array.unsafe_get tags k in
       if t = 3 then Builder.add_bool bld (Array.unsafe_get vals k <> 0)
       else if t = 0 then Builder.add_null bld
-      else if t = 6 then add_from_cached Type.Bool bld cache slice_cols slice_rows k
+      else if t = 6 then
+        add_from_cached Type.Bool bld cache slice_cols slice_rows k
       else assert false
   | W_int_list (k, bld, arrs, poss, lens, cache, fallback) ->
       let t = Array.unsafe_get tags k in
       if t = 5 then
-        Builder.add_int_subarray bld (Array.unsafe_get arrs k) ~pos:(Array.unsafe_get poss k)
-          ~len:(Array.unsafe_get lens k)
-      else if t = 6 then add_from_cached (Type.List Type.Int) bld cache slice_cols slice_rows k
+        Builder.add_int_subarray bld (Array.unsafe_get arrs k)
+          ~pos:(Array.unsafe_get poss k) ~len:(Array.unsafe_get lens k)
+      else if t = 6 then
+        add_from_cached (Type.List Type.Int) bld cache slice_cols slice_rows k
       else if t = 0 then Builder.add_null bld
       else fallback ()
   | W_float (k, bld, vals, cache) ->
       let t = Array.unsafe_get tags k in
       if t = 2 then Builder.add_float bld (Array.unsafe_get vals k)
       else if t = 0 then Builder.add_null bld
-      else if t = 6 then add_from_cached Type.Float bld cache slice_cols slice_rows k
+      else if t = 6 then
+        add_from_cached Type.Float bld cache slice_cols slice_rows k
       else assert false
   | W_string (k, bld, vals, cache) ->
       let t = Array.unsafe_get tags k in
       if t = 4 then Builder.add_string bld (Array.unsafe_get vals k)
       else if t = 0 then Builder.add_null bld
-      else if t = 6 then add_from_cached Type.String bld cache slice_cols slice_rows k
+      else if t = 6 then
+        add_from_cached Type.String bld cache slice_cols slice_rows k
       else assert false
   | W_other fallback -> fallback ()
 
@@ -344,12 +377,14 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
         let cmp = Column.comparator c c in
         let best = ref (-1) in
         for i = lo to hi - 1 do
-          if (not (Column.is_null c i)) && (!best < 0 || better (cmp i !best)) then best := i
+          if (not (Column.is_null c i)) && (!best < 0 || better (cmp i !best))
+          then best := i
         done;
         if !best < 0 then row
         else
           match row with
-          | Some (c', i') when not (better (Column.compare_at c !best c' i')) -> row
+          | Some (c', i') when not (better (Column.compare_at c !best c' i')) ->
+              row
           | _ -> Some (c, !best))
   in
   let bool_extremum (e : bool Rexpr.t) ~is_max (bld : unit -> bool Builder.t) =
@@ -393,12 +428,14 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
                 end
               done)
       (fun () ->
-        if !seen then Builder.add_bool (bld ()) !best else Builder.add_null (bld ());
+        if !seen then Builder.add_bool (bld ()) !best
+        else Builder.add_null (bld ());
         seen := false;
         best := not is_max)
   in
   let int_extremum (e : int Rexpr.t) ~is_max (bld : unit -> int Builder.t) =
-    let cur_i64 = ref (B.create B.int64 0) and cur_i32 = ref (B.create B.int32 0) in
+    let cur_i64 = ref (B.create B.int64 0)
+    and cur_i32 = ref (B.create B.int32 0) in
     let cur_is32 = ref false and cur_v = ref None in
     let seen = ref false and best = ref 0 in
     make
@@ -417,7 +454,9 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
           match (!cur_is32, !cur_v) with
           | false, None ->
               let x = !cur_i64 in
-              let acc = ref (if !seen then !best else Int64.to_int (A.unsafe_get x lo)) in
+              let acc =
+                ref (if !seen then !best else Int64.to_int (A.unsafe_get x lo))
+              in
               let start = if !seen then lo else lo + 1 in
               seen := true;
               if is_max then
@@ -433,7 +472,9 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
               best := !acc
           | true, None ->
               let x = !cur_i32 in
-              let acc = ref (if !seen then !best else Int32.to_int (A.unsafe_get x lo)) in
+              let acc =
+                ref (if !seen then !best else Int32.to_int (A.unsafe_get x lo))
+              in
               let start = if !seen then lo else lo + 1 in
               seen := true;
               if is_max then
@@ -452,7 +493,7 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
               for i = lo to hi - 1 do
                 if A.unsafe_get vbuf i <> 0 then begin
                   let v = Int64.to_int (A.unsafe_get x i) in
-                  if (not !seen) || (if is_max then v > !best else v < !best) then begin
+                  if (not !seen) || if is_max then v > !best else v < !best then begin
                     seen := true;
                     best := v
                   end
@@ -463,18 +504,20 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
               for i = lo to hi - 1 do
                 if A.unsafe_get vbuf i <> 0 then begin
                   let v = Int32.to_int (A.unsafe_get x i) in
-                  if (not !seen) || (if is_max then v > !best else v < !best) then begin
+                  if (not !seen) || if is_max then v > !best else v < !best then begin
                     seen := true;
                     best := v
                   end
                 end
               done)
       (fun () ->
-        if !seen then Builder.add_int (bld ()) !best else Builder.add_null (bld ());
+        if !seen then Builder.add_int (bld ()) !best
+        else Builder.add_null (bld ());
         seen := false)
   in
   let int_first_last (e : int Rexpr.t) ~is_last (bld : unit -> int Builder.t) =
-    let cur_i64 = ref (B.create B.int64 0) and cur_i32 = ref (B.create B.int32 0) in
+    let cur_i64 = ref (B.create B.int64 0)
+    and cur_i32 = ref (B.create B.int32 0) in
     let cur_is32 = ref false and cur_v = ref None in
     (* 0 = unset, 1 = null, 2 = int *)
     let state = ref 0 and chosen_v = ref 0 in
@@ -501,7 +544,8 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
               state := 2
         end)
       (fun () ->
-        if !state = 2 then Builder.add_int (bld ()) !chosen_v else Builder.add_null (bld ());
+        if !state = 2 then Builder.add_int (bld ()) !chosen_v
+        else Builder.add_null (bld ());
         state := 0)
   in
   match agg with
@@ -529,7 +573,8 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
                 end
               done)
         (fun () ->
-          if !seen then Builder.add (builder ()) !acc else Builder.add_null (builder ());
+          if !seen then Builder.add (builder ()) !acc
+          else Builder.add_null (builder ());
           acc := 0.;
           seen := false)
   | Rexpr.Min e -> (
@@ -712,7 +757,8 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
             elems := None;
             offsets := None;
             elem_count := 0;
-            Column.Any (Column.of_offsets (B.sub o.buf ~pos:0 ~len:o.len) values));
+            Column.Any
+              (Column.of_offsets (B.sub o.buf ~pos:0 ~len:o.len) values));
       }
   | Rexpr.Udf { name; inputs; f; _ } ->
       let rows = group_rows ?scratch inputs in
@@ -723,7 +769,8 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
           let added = Builder.length out - before in
           if added <> 1 then
             Error.fail
-              "Agg.udf %s: the function must add exactly one value per group, it added %d"
+              "Agg.udf %s: the function must add exactly one value per group, \
+               it added %d"
               name added)
   | Rexpr.Field { record; index; _ } ->
       (* The record is computed by the first of its fields (see [group_by]); every field
@@ -735,7 +782,9 @@ let accumulator (type a) ?scratch ~est_groups records (agg : a Rexpr.agg) =
         shared.out <- Some (Expr.record_out record.udf)
       end;
       let r_out = Option.get shared.out in
-      let tags = r_out.tags and slice_cols = r_out.slice_cols and slice_rows = r_out.slice_rows in
+      let tags = r_out.tags
+      and slice_cols = r_out.slice_cols
+      and slice_rows = r_out.slice_rows in
       let writer = ref None in
       let get_writer () =
         match !writer with
@@ -778,21 +827,31 @@ let make_key_copier (Builder.Any bld) (col : Column.any) : key_copier =
       | Column.Ints32 x -> K_i32 (bld, x))
   | _ -> K_generic (fun i -> Builder.add_from bld c i)
 
-let empty_batch : Batch.t = { Batch.length = 0; columns = [||]; selection = None }
+let empty_batch : Batch.t =
+  { Batch.length = 0; columns = [||]; selection = None }
 
-let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
+let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs
+    (sink : Sink.t) =
   let records = Int_tbl.create 4 in
   Array.iter
     (fun (Rexpr.Any_agg a) ->
       match a with
       | Rexpr.Field { record; _ } when not (Int_tbl.mem records record.uid) ->
           Int_tbl.add records record.uid
-            { rows = group_rows ?scratch record.inputs; owner = None; out = None }
+            {
+              rows = group_rows ?scratch record.inputs;
+              owner = None;
+              out = None;
+            }
       | _ -> ())
     aggs;
   let est_groups = ref (min batch_size 64) in
   (* In order: the first field of a record computes it before the others copy it. *)
-  let accs = Array.map (fun (Rexpr.Any_agg a) -> accumulator ?scratch ~est_groups records a) aggs in
+  let accs =
+    Array.map
+      (fun (Rexpr.Any_agg a) -> accumulator ?scratch ~est_groups records a)
+      aggs
+  in
   let naggs = Array.length accs in
   let keys_arr = Array.of_list keys in
   let nkeys = Array.length keys_arr in
@@ -808,7 +867,10 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
         let bs =
           Array.init nkeys (fun k ->
               let (Type.Any ty) = Array.unsafe_get key_types k in
-              Builder.Any (Builder.create ~capacity:cap ?dict:(Array.unsafe_get key_dicts k) ty))
+              Builder.Any
+                (Builder.create ~capacity:cap
+                   ?dict:(Array.unsafe_get key_dicts k)
+                   ty))
         in
         key_builders := Some bs;
         bs
@@ -818,15 +880,21 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
   let copier_bs = ref [||] in
   let copiers = ref [||] in
   (* The first row of the current group, and the last row seen. *)
-  let has_current = ref false and cur_batch = ref empty_batch and cur_row = ref 0 in
-  let has_last = ref false and last_batch = ref empty_batch and last_row = ref 0 in
+  let has_current = ref false
+  and cur_batch = ref empty_batch
+  and cur_row = ref 0 in
+  let has_last = ref false
+  and last_batch = ref empty_batch
+  and last_row = ref 0 in
   let groups = ref 0 in
   let flush () =
     if !groups > 0 then begin
       est_groups := max 64 (min batch_size !groups);
       let columns =
         Array.append
-          (Array.map (fun (Builder.Any b) -> Column.Any (Builder.finish b)) (builders ()))
+          (Array.map
+             (fun (Builder.Any b) -> Column.Any (Builder.finish b))
+             (builders ()))
           (Array.map (fun a -> a.take ()) accs)
       in
       sink.push { length = !groups; columns; selection = None };
@@ -844,7 +912,8 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
         else begin
           let c =
             Array.init nkeys (fun k ->
-                make_key_copier (Array.unsafe_get bs k) (Array.unsafe_get b.columns (Array.unsafe_get keys_arr k)))
+                make_key_copier (Array.unsafe_get bs k)
+                  (Array.unsafe_get b.columns (Array.unsafe_get keys_arr k)))
           in
           copier_batch := b;
           copier_bs := bs;
@@ -854,8 +923,10 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
       in
       for k = 0 to nkeys - 1 do
         match Array.unsafe_get cps k with
-        | K_i64 (bld, x) -> Builder.add_int bld (Int64.to_int (A.unsafe_get x i))
-        | K_i32 (bld, x) -> Builder.add_int bld (Int32.to_int (A.unsafe_get x i))
+        | K_i64 (bld, x) ->
+            Builder.add_int bld (Int64.to_int (A.unsafe_get x i))
+        | K_i32 (bld, x) ->
+            Builder.add_int bld (Int32.to_int (A.unsafe_get x i))
         | K_generic f -> f i
       done
     end;
@@ -905,7 +976,8 @@ let group_by ?scratch ?prime ~batch_size (schema : Schema.t) keys aggs (sink : S
         (Array.unsafe_get accs j).prepare b
       done;
       let continues =
-        !has_last && Keys.equal_on (!last_batch).columns b.columns keys !last_row 0
+        !has_last
+        && Keys.equal_on !last_batch.columns b.columns keys !last_row 0
       in
       for r = 0 to runs - 1 do
         let lo = Array.unsafe_get starts r
@@ -987,13 +1059,16 @@ let grow_bytes b cap =
   b'
 
 let hash_int x =
-  let h = ((x lxor (x lsr 30)) * 0xbf58476d1ce4e5b) land max_int in
+  let h = x lxor (x lsr 30) * 0xbf58476d1ce4e5b land max_int in
   h lxor (h lsr 27)
 
-let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sink.t) =
+let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs
+    (sink : Sink.t) =
   let key_col = List.hd keys in
   let key_ty = schema.(key_col).Schema.ty in
-  let is_string_key = match key_ty with Type.Any Type.String -> true | _ -> false in
+  let is_string_key =
+    match key_ty with Type.Any Type.String -> true | _ -> false
+  in
   let kinds = Array.map (fun a -> Option.get (classify_agg a)) aggs in
   let naggs = Array.length kinds in
   let max_groups =
@@ -1008,7 +1083,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
         {
           kind;
           vals = Array.make init_cap 0;
-          has = (match kind with HCount -> Bytes.empty | _ -> Bytes.make init_cap '\000');
+          has =
+            (match kind with
+            | HCount -> Bytes.empty
+            | _ -> Bytes.make init_cap '\000');
         })
       kinds
   in
@@ -1113,7 +1191,9 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                   alias = None;
                 })
         in
-        let partial_types = Array.map (fun (e : Schema.entry) -> e.ty) partial_schema in
+        let partial_types =
+          Array.map (fun (e : Schema.entry) -> e.ty) partial_schema
+        in
         let final_aggs =
           Array.mapi
             (fun j k ->
@@ -1125,8 +1205,12 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
               | HMax _ -> Rexpr.Any_agg (Rexpr.Max inp))
             kinds
         in
-        let final_gb = group_by ~scratch ~batch_size partial_schema [ 0 ] final_aggs sink in
-        let s = Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types final_gb in
+        let final_gb =
+          group_by ~scratch ~batch_size partial_schema [ 0 ] final_aggs sink
+        in
+        let s =
+          Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] partial_types final_gb
+        in
         fallback := Some s;
         s
   in
@@ -1136,9 +1220,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
     let pos = ref 0 in
     while !pos < total do
       let n = min batch_size (total - !pos) in
-      let has_null =
-        ng >= 0 && !pos = 0 && Array.unsafe_get order 0 = ng
-      in
+      let has_null = ng >= 0 && !pos = 0 && Array.unsafe_get order 0 = ng in
       let key_col_out =
         let validity =
           if not has_null then None
@@ -1150,19 +1232,21 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
             done;
             Some v
         in
-        if is_string_key then
+        if is_string_key then (
           let dict = Option.get !base_dict in
           let codes = B.create B.int32 n in
           for k = 0 to n - 1 do
             let g = Array.unsafe_get order (!pos + k) in
-            A.unsafe_set codes k (if g = ng then 0l else Int32.of_int (Array.unsafe_get !g_keys g))
+            A.unsafe_set codes k
+              (if g = ng then 0l else Int32.of_int (Array.unsafe_get !g_keys g))
           done;
-          Column.Any (Column.of_codes_unchecked ?validity dict codes)
+          Column.Any (Column.of_codes_unchecked ?validity dict codes))
         else
           let buf = B.create B.int64 n in
           for k = 0 to n - 1 do
             let g = Array.unsafe_get order (!pos + k) in
-            A.unsafe_set buf k (if g = ng then 0L else Int64.of_int (Array.unsafe_get !g_keys g))
+            A.unsafe_set buf k
+              (if g = ng then 0L else Int64.of_int (Array.unsafe_get !g_keys g))
           done;
           Column.Any (Column.of_ints ?validity buf)
       in
@@ -1181,8 +1265,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
             let any_null = ref false in
             for k = 0 to n - 1 do
               let g = Array.unsafe_get order (!pos + k) in
-              if Char.equal (Bytes.unsafe_get st.has g) '\000' then any_null := true
-              else A.unsafe_set buf k (Int64.of_int (Array.unsafe_get st.vals g))
+              if Char.equal (Bytes.unsafe_get st.has g) '\000' then
+                any_null := true
+              else
+                A.unsafe_set buf k (Int64.of_int (Array.unsafe_get st.vals g))
             done;
             let validity =
               if not !any_null then None
@@ -1190,7 +1276,9 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                 let v = B.create B.uint8 n in
                 for k = 0 to n - 1 do
                   let g = Array.unsafe_get order (!pos + k) in
-                  A.unsafe_set v k (if Char.equal (Bytes.unsafe_get st.has g) '\000' then 0 else 1)
+                  A.unsafe_set v k
+                    (if Char.equal (Bytes.unsafe_get st.has g) '\000' then 0
+                     else 1)
                 done;
                 Some v
             in
@@ -1247,8 +1335,8 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
   let push (b : Batch.t) =
     let b = Keys.compact b in
     let n = b.length in
-    if n > 0 then begin
-      if !bypass then forward_batch b
+    if n > 0 then
+      begin if !bypass then forward_batch b
       else begin
         let dict_ok =
           if not is_string_key then true
@@ -1301,7 +1389,8 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
-                        else Array.unsafe_set vals g (Array.unsafe_get vals g + v)
+                        else
+                          Array.unsafe_set vals g (Array.unsafe_get vals g + v)
                       done
                   | Some vbuf ->
                       for i = lo to hi - 1 do
@@ -1312,7 +1401,8 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
-                          else Array.unsafe_set vals g (Array.unsafe_get vals g + v)
+                          else
+                            Array.unsafe_set vals g (Array.unsafe_get vals g + v)
                         end
                       done)
               | HXor _ -> (
@@ -1328,7 +1418,9 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
-                        else Array.unsafe_set vals g (Array.unsafe_get vals g lxor v)
+                        else
+                          Array.unsafe_set vals g
+                            (Array.unsafe_get vals g lxor v)
                       done
                   | Some vbuf ->
                       for i = lo to hi - 1 do
@@ -1339,7 +1431,9 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
-                          else Array.unsafe_set vals g (Array.unsafe_get vals g lxor v)
+                          else
+                            Array.unsafe_set vals g
+                              (Array.unsafe_get vals g lxor v)
                         end
                       done)
               | HMin _ -> (
@@ -1351,7 +1445,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       for i = lo to hi - 1 do
                         let g = Array.unsafe_get gids i in
                         let v = Int64.to_int (A.unsafe_get xs i) in
-                        if Char.equal (Bytes.unsafe_get has g) '\000' || v < Array.unsafe_get vals g then begin
+                        if
+                          Char.equal (Bytes.unsafe_get has g) '\000'
+                          || v < Array.unsafe_get vals g
+                        then begin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
@@ -1361,7 +1458,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                         if A.unsafe_get vbuf i <> 0 then begin
                           let g = Array.unsafe_get gids i in
                           let v = Int64.to_int (A.unsafe_get xs i) in
-                          if Char.equal (Bytes.unsafe_get has g) '\000' || v < Array.unsafe_get vals g then begin
+                          if
+                            Char.equal (Bytes.unsafe_get has g) '\000'
+                            || v < Array.unsafe_get vals g
+                          then begin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
@@ -1376,7 +1476,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                       for i = lo to hi - 1 do
                         let g = Array.unsafe_get gids i in
                         let v = Int64.to_int (A.unsafe_get xs i) in
-                        if Char.equal (Bytes.unsafe_get has g) '\000' || v > Array.unsafe_get vals g then begin
+                        if
+                          Char.equal (Bytes.unsafe_get has g) '\000'
+                          || v > Array.unsafe_get vals g
+                        then begin
                           Array.unsafe_set vals g v;
                           Bytes.unsafe_set has g '\001'
                         end
@@ -1386,7 +1489,10 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                         if A.unsafe_get vbuf i <> 0 then begin
                           let g = Array.unsafe_get gids i in
                           let v = Int64.to_int (A.unsafe_get xs i) in
-                          if Char.equal (Bytes.unsafe_get has g) '\000' || v > Array.unsafe_get vals g then begin
+                          if
+                            Char.equal (Bytes.unsafe_get has g) '\000'
+                            || v > Array.unsafe_get vals g
+                          then begin
                             Array.unsafe_set vals g v;
                             Bytes.unsafe_set has g '\001'
                           end
@@ -1409,8 +1515,9 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
               in
               Array.unsafe_set gids i g;
               incr pos;
-              if !ngroups >= max_groups
-                 || (!ngroups = 8192 && !rows_seen < 12_288)
+              if
+                !ngroups >= max_groups
+                || (!ngroups = 8192 && !rows_seen < 12_288)
               then begin
                 apply_range !seg_start !pos;
                 let low_reduction = !rows_seen < !ngroups * 2 in
@@ -1422,10 +1529,16 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                     let rem = n - !pos in
                     let sub_cols =
                       Array.map
-                        (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len:rem))
+                        (fun (Column.Any c) ->
+                          Column.Any (Column.sub c ~pos:!pos ~len:rem))
                         b.columns
                     in
-                    forward_batch { Batch.length = rem; columns = sub_cols; selection = None };
+                    forward_batch
+                      {
+                        Batch.length = rem;
+                        columns = sub_cols;
+                        selection = None;
+                      };
                     pos := n
                   end
                 end
@@ -1447,8 +1560,9 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
               in
               Array.unsafe_set gids i g;
               incr pos;
-              if !ngroups >= max_groups
-                 || (!ngroups = 8192 && !rows_seen < 12_288)
+              if
+                !ngroups >= max_groups
+                || (!ngroups = 8192 && !rows_seen < 12_288)
               then begin
                 apply_range !seg_start !pos;
                 let low_reduction = !rows_seen < !ngroups * 2 in
@@ -1460,10 +1574,16 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
                     let rem = n - !pos in
                     let sub_cols =
                       Array.map
-                        (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len:rem))
+                        (fun (Column.Any c) ->
+                          Column.Any (Column.sub c ~pos:!pos ~len:rem))
                         b.columns
                     in
-                    forward_batch { Batch.length = rem; columns = sub_cols; selection = None };
+                    forward_batch
+                      {
+                        Batch.length = rem;
+                        columns = sub_cols;
+                        selection = None;
+                      };
                     pos := n
                   end
                 end
@@ -1473,7 +1593,7 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
           end
         end
       end
-    end
+      end
   in
   let finish () =
     match !fallback with
@@ -1498,12 +1618,18 @@ let hash_group_by ~scratch ~batch_size (schema : Schema.t) keys aggs (sink : Sin
             let dict = Option.get !base_dict in
             Array.sort
               (fun a b ->
-                Dict.compare dict (Array.unsafe_get keys_arr a) dict (Array.unsafe_get keys_arr b))
+                Dict.compare dict
+                  (Array.unsafe_get keys_arr a)
+                  dict
+                  (Array.unsafe_get keys_arr b))
               non_null
           end
           else
             Array.sort
-              (fun a b -> Int.compare (Array.unsafe_get keys_arr a) (Array.unsafe_get keys_arr b))
+              (fun a b ->
+                Int.compare
+                  (Array.unsafe_get keys_arr a)
+                  (Array.unsafe_get keys_arr b))
               non_null;
           let order =
             if ng < 0 then non_null

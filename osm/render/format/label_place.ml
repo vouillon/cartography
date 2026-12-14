@@ -80,7 +80,9 @@ let turns_arrays cum xs ys =
       let ax = xs.(i) -. xs.(i - 1) and ay = ys.(i) -. ys.(i - 1) in
       let bx = xs.(i + 1) -. xs.(i) and by = ys.(i + 1) -. ys.(i) in
       if (ax <>. 0. || ay <>. 0.) && (bx <>. 0. || by <>. 0.) then begin
-        let a = Float.atan2 ((ax *. by) -. (ay *. bx)) ((ax *. bx) +. (ay *. by)) in
+        let a =
+          Float.atan2 ((ax *. by) -. (ay *. bx)) ((ax *. bx) +. (ay *. by))
+        in
         td.(!k) <- cum.(i);
         ta.(!k) <- Float.abs a *. rad_to_deg;
         incr k
@@ -93,17 +95,15 @@ let path_turns xs ys =
   let cum = cumulative xs ys in
   let td, ta = turns_arrays cum xs ys in
   let n = Array.length td in
-  let rec build i acc = if i < 0 then acc else build (i - 1) ((td.(i), ta.(i)) :: acc) in
+  let rec build i acc =
+    if i < 0 then acc else build (i - 1) ((td.(i), ta.(i)) :: acc)
+  in
   build (n - 1) []
 
 (* The geometry of a line candidate in frame metres, computed once and scaled to each
    zoom's pixels (turn angles do not depend on the scale): a placement at another zoom
    costs no path walk. The client measured these walks as the bulk of a placement. *)
-type geom = {
-  cum : float array;
-  turn_d : float array;
-  turn_a : float array;
-}
+type geom = { cum : float array; turn_d : float array; turn_a : float array }
 
 let geom c =
   let cum = cumulative c.xs c.ys in
@@ -121,7 +121,7 @@ module Same_tbl = Hashtbl.Make (struct
   type t = int * string
 
   let equal (c1, s1) (c2, s2) = c1 = c2 && String.equal s1 s2
-  let hash (c, s) = (c * 31) lxor String.hash s
+  let hash (c, s) = c * 31 lxor String.hash s
 end)
 
 (* All-float scratch record (unboxed [Double_array_tag]) so [hits_bbox] and [add_bbox]
@@ -150,7 +150,8 @@ module Grid = struct
     mutable n_cells : int;
     mutable mask : int;
     mutable stamp : int;
-    mutable readers : int;  (** Active read-only users from a child [~under] run. *)
+    mutable readers : int;
+        (** Active read-only users from a child [~under] run. *)
   }
 
   let next_pow2 n =
@@ -186,7 +187,8 @@ module Grid = struct
     else g.stamp <- s
 
   (* Odd constants < 2^30 so multiplication stays safe on 31-bit wasm_of_ocaml ints. *)
-  let[@inline always] hash_cell i j mask = ((i * 0x27d4eb2d) lxor (j * 0x165667b1)) land mask
+  let[@inline always] hash_cell i j mask =
+    i * 0x27d4eb2d lxor (j * 0x165667b1) land mask
 
   (* Fast inline floor-to-int avoiding libm [floor] C calls and float boxing. *)
   let[@inline always] floor_int v =
@@ -253,7 +255,10 @@ module Grid = struct
             let sl = !slot in
             let s4 = sl lsl 2 in
             if Array.unsafe_get cells s4 <> st then probing := false
-            else if Array.unsafe_get cells (s4 + 1) = ii && Array.unsafe_get cells (s4 + 2) = jj then begin
+            else if
+              Array.unsafe_get cells (s4 + 1) = ii
+              && Array.unsafe_get cells (s4 + 2) = jj
+            then begin
               probing := false;
               let cur = ref (Array.unsafe_get cells (s4 + 3)) in
               while !cur >= 0 do
@@ -316,7 +321,10 @@ module Grid = struct
             g.n_entries <- e + 1;
             done_ins := true
           end
-          else if Array.unsafe_get cells (s4 + 1) = i && Array.unsafe_get cells (s4 + 2) = j then begin
+          else if
+            Array.unsafe_get cells (s4 + 1) = i
+            && Array.unsafe_get cells (s4 + 2) = j
+          then begin
             let h = Array.unsafe_get cells (s4 + 3) in
             Array.unsafe_set entries e2 bo;
             Array.unsafe_set entries (e2 + 1) h;
@@ -350,8 +358,13 @@ module Same = struct
 
   let[@inline] find_bucket t cls text =
     if cls >= 0 && cls < cls_slots then
-      match t.by_cls.(cls) with Some tbl -> String_tbl.find_opt tbl text | None -> None
-    else match t.extra with Some tbl -> Same_tbl.find_opt tbl (cls, text) | None -> None
+      match t.by_cls.(cls) with
+      | Some tbl -> String_tbl.find_opt tbl text
+      | None -> None
+    else
+      match t.extra with
+      | Some tbl -> Same_tbl.find_opt tbl (cls, text)
+      | None -> None
 
   let coords_too_close (b : coords) x y repeat =
     let xs = b.xs and ys = b.ys in
@@ -362,7 +375,10 @@ module Same = struct
       let dx = xs.(idx) -. x in
       if Float.abs dx <. repeat then begin
         let dy = ys.(idx) -. y in
-        if Float.abs dy <. repeat && Float.sqrt ((dx *. dx) +. (dy *. dy)) <. repeat then hit := true
+        if
+          Float.abs dy <. repeat
+          && Float.sqrt ((dx *. dx) +. (dy *. dy)) <. repeat
+        then hit := true
       end;
       decr k
     done;
@@ -370,7 +386,10 @@ module Same = struct
 
   let[@inline] too_close t cls text x y repeat =
     if repeat <=. 0. then false
-    else match find_bucket t cls text with None -> false | Some b -> coords_too_close b x y repeat
+    else
+      match find_bucket t cls text with
+      | None -> false
+      | Some b -> coords_too_close b x y repeat
 
   let push_coord (b : coords) x y =
     let n = b.len in
@@ -386,8 +405,10 @@ module Same = struct
     b.len <- n + 1
 
   let add t cls text x y =
-    let make () = { xs = [| x; 0.; 0.; 0. |]; ys = [| y; 0.; 0.; 0. |]; len = 1 } in
-    if cls >= 0 && cls < cls_slots then
+    let make () =
+      { xs = [| x; 0.; 0.; 0. |]; ys = [| y; 0.; 0.; 0. |]; len = 1 }
+    in
+    if cls >= 0 && cls < cls_slots then (
       let tbl =
         match t.by_cls.(cls) with
         | Some tbl -> tbl
@@ -403,7 +424,7 @@ module Same = struct
       | None ->
           let b = make () in
           String_tbl.add tbl text b;
-          b
+          b)
     else
       let tbl =
         match t.extra with
@@ -437,22 +458,27 @@ type run = {
   geoms : geom option array;  (** Shared with the chain: filled on first use. *)
   order : int array;
   n_kept_points : int;
-      (** Prefix of [order] guaranteed to fit (kept point labels when [under = None]). *)
+      (** Prefix of [order] guaranteed to fit (kept point labels when
+          [under = None]). *)
   mutable next : int;
-  under_grid : Grid.t option;  (** Read-only grid from [under]'s same step, when available. *)
+  under_grid : Grid.t option;
+      (** Read-only grid from [under]'s same step, when available. *)
   grid : Grid.t;
   same : Same.t;
   mutable out : placed list;
   prior : float list ref Int_tbl.t option;
-      (** Line labels: the positions (arc length, metres) they had at the step below,
-          tried before the others. *)
+      (** Line labels: the positions (arc length, metres) they had at the step
+          below, tried before the others. *)
   q : bbox;
   mutable tmp_bx : float array;
   mutable tmp_by : float array;
 }
 
-let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid ?(n_kept_points = 0) ~ppu cands geoms order =
-  (match under_grid with Some ug -> ug.Grid.readers <- ug.Grid.readers + 1 | None -> ());
+let start ?prior ?measure ?min_size ?(measured = [||]) ?under_grid ?grid
+    ?(n_kept_points = 0) ~ppu cands geoms order =
+  (match under_grid with
+  | Some ug -> ug.Grid.readers <- ug.Grid.readers + 1
+  | None -> ());
   let grid = match grid with Some g -> g | None -> Grid.create () in
   {
     ppu;
@@ -482,7 +508,8 @@ let[@inline always] set_q (q : bbox) x0 y0 x1 y1 =
 
 let[@inline always] hits_any_q r =
   let q = r.q in
-  (match r.under_grid with Some ug -> Grid.hits_bbox ug q | None -> false) || Grid.hits_bbox r.grid q
+  (match r.under_grid with Some ug -> Grid.hits_bbox ug q | None -> false)
+  || Grid.hits_bbox r.grid q
 
 (* A candidate is measured (its text's size) the first time it is tried; returns [true]
    when [measure] was actually invoked. *)
@@ -505,8 +532,18 @@ let[@inline] get_geom r i c =
 let[@inline] take_point_q r i c ~x ~y ~wx ~wy =
   let q = r.q in
   Grid.add_bbox r.grid q;
-  if c.repeat >. 0. then ignore (Same.add r.same c.cls c.text wx wy : Same.coords);
-  r.out <- { cand = i; x; y; s = 0.; reversed = false; boxes = [ (q.qx0, q.qy0, q.qx1, q.qy1) ] } :: r.out
+  if c.repeat >. 0. then
+    ignore (Same.add r.same c.cls c.text wx wy : Same.coords);
+  r.out <-
+    {
+      cand = i;
+      x;
+      y;
+      s = 0.;
+      reversed = false;
+      boxes = [ (q.qx0, q.qy0, q.qx1, q.qy1) ];
+    }
+    :: r.out
 
 (* The gap between an icon and its text, CSS pixels. *)
 let icon_gap = 1.
@@ -516,7 +553,9 @@ let icon_gap = 1.
 let icon_box c x y =
   let has_text = not (String.equal c.text "") in
   let right = (c.icon /. 2.) +. if has_text then icon_gap +. c.width else 0. in
-  let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
+  let hh =
+    (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding
+  in
   (x -. (c.icon /. 2.) -. c.padding, y -. hh, x +. right +. c.padding, y +. hh)
 
 (* Check that turns strictly inside [(a, b)] (world pixels) satisfy the window limit
@@ -590,7 +629,8 @@ let ensure_tmp r need =
   end
 
 (* Try a single anchor [s] (world pixels) for line candidate [i]. *)
-let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single has_repeat same_bucket placed s =
+let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single
+    has_repeat same_bucket placed s =
   let a = s -. half_w and b = s +. half_w in
   if a >=. 0. && b <=. total && not (single && !placed) then begin
     let cum = g.cum and xs = c.xs and ys = c.ys in
@@ -664,8 +704,8 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single 
         end
       done;
       if !clear then begin
-        if not !has_centre then begin
-          if m land 1 = 0 then begin
+        if not !has_centre then
+          begin if m land 1 = 0 then begin
             let mid_k = m lsr 1 in
             cx_ref := bx.(mid_k);
             cy_ref := by.(mid_k)
@@ -678,21 +718,34 @@ let try_line_anchor r i (c : candidate) (g : geom) n ppu total half_w hh single 
             cx_ref := (xs.(si - 1) +. (t *. (xs.(si) -. xs.(si - 1)))) *. ppu;
             cy_ref := -.(ys.(si - 1) +. (t *. (ys.(si) -. ys.(si - 1)))) *. ppu
           end
-        end;
+          end;
         let cx = !cx_ref and cy = !cy_ref in
         let x0 = bx.(0) and y0 = by.(0) and x1 = bx.(m) and y1 = by.(m) in
         let reversed = x1 <. x0 || (x1 =. x0 && y1 <. y0) in
         let boxes = ref [] in
         for kk = m downto 0 do
           let x = bx.(kk) and y = by.(kk) in
-          let bx0 = x -. hh and by0 = y -. hh and bx1 = x +. hh and by1 = y +. hh in
+          let bx0 = x -. hh
+          and by0 = y -. hh
+          and bx1 = x +. hh
+          and by1 = y +. hh in
           set_q q bx0 by0 bx1 by1;
           Grid.add_bbox r.grid q;
           boxes := (bx0, by0, bx1, by1) :: !boxes
         done;
-        if has_repeat then same_bucket := Some (Same.add r.same c.cls c.text cx cy);
+        if has_repeat then
+          same_bucket := Some (Same.add r.same c.cls c.text cx cy);
         placed := true;
-        r.out <- { cand = i; x = cx /. ppu; y = -.cy /. ppu; s = s /. ppu; reversed; boxes = !boxes } :: r.out
+        r.out <-
+          {
+            cand = i;
+            x = cx /. ppu;
+            y = -.cy /. ppu;
+            s = s /. ppu;
+            reversed;
+            boxes = !boxes;
+          }
+          :: r.out
       end
     end
   end
@@ -703,25 +756,43 @@ let attempt r i =
   let n = Array.length c.xs in
   if c.icon >. 0. then begin
     (* A point of interest: its icon alone (no text), or its icon and its text. *)
-    if n >= 1 && Array.length c.ys = n && (String.equal c.text "" || (c.width >. 0. && c.height >. 0.)) then begin
+    if
+      n >= 1
+      && Array.length c.ys = n
+      && (String.equal c.text "" || (c.width >. 0. && c.height >. 0.))
+    then begin
       let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
       let has_text = not (String.equal c.text "") in
       let half_icon = c.icon /. 2. in
       let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
-      let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
-      set_q r.q (x -. half_icon -. c.padding) (y -. hh) (x +. right +. c.padding) (y +. hh);
-      if (not (hits_any_q r)) && not (Same.too_close r.same c.cls c.text x y c.repeat) then
-        take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
+      let hh =
+        (Float.max c.icon (if has_text then c.height else 0.) /. 2.)
+        +. c.padding
+      in
+      set_q r.q
+        (x -. half_icon -. c.padding)
+        (y -. hh)
+        (x +. right +. c.padding)
+        (y +. hh);
+      if
+        (not (hits_any_q r))
+        && not (Same.too_close r.same c.cls c.text x y c.repeat)
+      then take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
     end;
     false
   end
-  else if n = 0 || Array.length c.ys <> n || not (c.width >. 0. && c.height >. 0.) then false
-  else if not c.line || n < 2 then begin
+  else if
+    n = 0 || Array.length c.ys <> n || not (c.width >. 0. && c.height >. 0.)
+  then false
+  else if (not c.line) || n < 2 then begin
     let x = c.xs.(0) *. ppu and y = -.c.ys.(0) *. ppu in
-    let hw = (c.width /. 2.) +. c.padding and hh = (c.height /. 2.) +. c.padding in
+    let hw = (c.width /. 2.) +. c.padding
+    and hh = (c.height /. 2.) +. c.padding in
     set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
-    if (not (hits_any_q r)) && not (Same.too_close r.same c.cls c.text x y c.repeat) then
-      take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y;
+    if
+      (not (hits_any_q r))
+      && not (Same.too_close r.same c.cls c.text x y c.repeat)
+    then take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y;
     false
   end
   else begin
@@ -734,7 +805,9 @@ let attempt r i =
       let hh = (c.height +. (2. *. c.padding)) /. 2. in
       let single = c.repeat <=. 0. || total <. 2. *. c.repeat in
       let has_repeat = c.repeat >. 0. in
-      let same_bucket = ref (if has_repeat then Same.find_bucket r.same c.cls c.text else None) in
+      let same_bucket =
+        ref (if has_repeat then Same.find_bucket r.same c.cls c.text else None)
+      in
       let placed = ref false in
       (match r.prior with
       | Some pr -> (
@@ -744,25 +817,31 @@ let attempt r i =
                 | [] -> ()
                 | s_m :: tl ->
                     if not (single && !placed) then begin
-                      try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed (s_m *. ppu);
+                      try_line_anchor r i c g n ppu total half_w hh single
+                        has_repeat same_bucket placed (s_m *. ppu);
                       iter_prior tl
                     end
               in
               iter_prior !l
           | None -> ())
       | None -> ());
-      if not (single && !placed) then begin
-        if single then try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed mid
+      if not (single && !placed) then
+        begin if single then
+          try_line_anchor r i c g n ppu total half_w hh single has_repeat
+            same_bucket placed mid
         else begin
           let k = int_of_float (Float.floor ((mid -. half_w) /. c.repeat)) in
-          try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed mid;
+          try_line_anchor r i c g n ppu total half_w hh single has_repeat
+            same_bucket placed mid;
           for j = 1 to k do
             let off = float j *. c.repeat in
-            try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed (mid -. off);
-            try_line_anchor r i c g n ppu total half_w hh single has_repeat same_bucket placed (mid +. off)
+            try_line_anchor r i c g n ppu total half_w hh single has_repeat
+              same_bucket placed (mid -. off);
+            try_line_anchor r i c g n ppu total half_w hh single has_repeat
+              same_bucket placed (mid +. off)
           done
         end
-      end
+        end
     end;
     built_geom
   end
@@ -776,12 +855,19 @@ let place_kept_point r i =
     let has_text = not (String.equal c.text "") in
     let half_icon = c.icon /. 2. in
     let right = half_icon +. if has_text then icon_gap +. c.width else 0. in
-    let hh = (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding in
-    set_q r.q (x -. half_icon -. c.padding) (y -. hh) (x +. right +. c.padding) (y +. hh);
+    let hh =
+      (Float.max c.icon (if has_text then c.height else 0.) /. 2.) +. c.padding
+    in
+    set_q r.q
+      (x -. half_icon -. c.padding)
+      (y -. hh)
+      (x +. right +. c.padding)
+      (y +. hh);
     take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
   end
   else begin
-    let hw = (c.width /. 2.) +. c.padding and hh = (c.height /. 2.) +. c.padding in
+    let hw = (c.width /. 2.) +. c.padding
+    and hh = (c.height /. 2.) +. c.padding in
     set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
     take_point_q r i c ~x:c.xs.(0) ~y:c.ys.(0) ~wx:x ~wy:y
   end
@@ -794,35 +880,49 @@ let skip_before_measure r i =
   else
     let c = r.cands.(i) in
     let n = Array.length c.xs in
-    if c.icon >. 0. then begin
-      if String.equal c.text "" then (false, false)
+    if c.icon >. 0. then
+      begin if String.equal c.text "" then (false, false)
       else if n < 1 || Array.length c.ys <> n then (true, false)
       else
         let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
         if Same.too_close r.same c.cls c.text x y c.repeat then (true, false)
         else
-          let min_w, min_h = match r.min_size with Some f -> f i c | None -> (0., 0.) in
+          let min_w, min_h =
+            match r.min_size with Some f -> f i c | None -> (0., 0.)
+          in
           let half_icon = c.icon /. 2. in
           let right = half_icon +. icon_gap +. min_w in
           let hh = (Float.max c.icon min_h /. 2.) +. c.padding in
-          set_q r.q (x -. half_icon -. c.padding) (y -. hh) (x +. right +. c.padding) (y +. hh);
+          set_q r.q
+            (x -. half_icon -. c.padding)
+            (y -. hh)
+            (x +. right +. c.padding)
+            (y +. hh);
           (hits_any_q r, false)
-    end
+      end
     else if n = 0 || Array.length c.ys <> n then (true, false)
-    else if not c.line || n < 2 then begin
+    else if (not c.line) || n < 2 then begin
       let x = c.xs.(0) *. r.ppu and y = -.c.ys.(0) *. r.ppu in
       if Same.too_close r.same c.cls c.text x y c.repeat then (true, false)
       else
-        let min_w, min_h = match r.min_size with Some f -> f i c | None -> (0., 0.) in
-        let hw = (min_w /. 2.) +. c.padding and hh = (min_h /. 2.) +. c.padding in
+        let min_w, min_h =
+          match r.min_size with Some f -> f i c | None -> (0., 0.)
+        in
+        let hw = (min_w /. 2.) +. c.padding
+        and hh = (min_h /. 2.) +. c.padding in
         set_q r.q (x -. hw) (y -. hh) (x +. hw) (y +. hh);
         (hits_any_q r, false)
     end
     else begin
       let g, built_geom = get_geom r i c in
       let total = g.cum.(n - 1) *. r.ppu in
-      let min_w, _ = match r.min_size with Some f -> f i c | None -> (0., 0.) in
-      let too_short = if min_w >. 0. then total <. min_w +. (2. *. c.padding) else total <=. 2. *. c.padding in
+      let min_w, _ =
+        match r.min_size with Some f -> f i c | None -> (0., 0.)
+      in
+      let too_short =
+        if min_w >. 0. then total <. min_w +. (2. *. c.padding)
+        else total <=. 2. *. c.padding
+      in
       (too_short, built_geom)
     end
 
@@ -865,7 +965,9 @@ let resume r ~continue =
   r.next >= n
 
 let finish_run r =
-  (match r.under_grid with Some ug -> ug.Grid.readers <- ug.Grid.readers - 1 | None -> ());
+  (match r.under_grid with
+  | Some ug -> ug.Grid.readers <- ug.Grid.readers - 1
+  | None -> ());
   Array.of_list (List.rev r.out)
 
 let sorted cands =
@@ -874,7 +976,9 @@ let sorted cands =
   order
 
 let place ~ppu cands =
-  let r = start ~ppu cands (Array.make (Array.length cands) None) (sorted cands) in
+  let r =
+    start ~ppu cands (Array.make (Array.length cands) None) (sorted cands)
+  in
   ignore (resume r ~continue:(fun () -> true) : bool);
   finish_run r
 
@@ -888,12 +992,17 @@ type chain = {
   zooms : (float * float) array;
   by_rank : int array;
   shared : geom option array;
-  steps : placed array Int_tbl.t;  (** Steps [0 .. length - 1], with their boxes. *)
+  steps : placed array Int_tbl.t;
+      (** Steps [0 .. length - 1], with their boxes. *)
   mutable current : run option;  (** Step [length steps], in progress. *)
-  mutable last_grid_step : int;  (** Step whose final grid is cached in [last_grid]. *)
+  mutable last_grid_step : int;
+      (** Step whose final grid is cached in [last_grid]. *)
   mutable last_grid : Grid.t option;
-  mutable spare_grid : Grid.t option;  (** Alternating grid reused across steps in O(1). *)
-  under : chain option;  (** Whose step [k] is placed before this one's (its boxes first in the grid). *)
+  mutable spare_grid : Grid.t option;
+      (** Alternating grid reused across steps in O(1). *)
+  under : chain option;
+      (** Whose step [k] is placed before this one's (its boxes first in the
+          grid). *)
   measure : (int -> candidate -> candidate) option;
   min_size : (int -> candidate -> float * float) option;
   measured : bool array;
@@ -911,7 +1020,9 @@ let compute_min_step ~base zooms =
   for i = 0 to Array.length zooms - 1 do
     let lo, hi = zooms.(i) in
     if lo <. hi then begin
-      let k = ref (max 0 (int_of_float (Float.floor ((lo -. base) /. step)) - 1)) in
+      let k =
+        ref (max 0 (int_of_float (Float.floor ((lo -. base) /. step)) - 1))
+      in
       while !k < !best && not (lo <. step_zoom ~base !k +. step) do
         incr k
       done;
@@ -921,17 +1032,23 @@ let compute_min_step ~base zooms =
   !best
 
 let chain ?under ?measure ?min_size ~base cands zooms =
-  if Array.length zooms <> Array.length cands then invalid_arg "Label_place.chain";
-  (match under with Some u when u.base <>. base -> invalid_arg "Label_place.chain: under a chain of another base" | _ -> ());
+  if Array.length zooms <> Array.length cands then
+    invalid_arg "Label_place.chain";
+  (match under with
+  | Some u when u.base <>. base ->
+      invalid_arg "Label_place.chain: under a chain of another base"
+  | _ -> ());
   let cands = if Option.is_some measure then Array.copy cands else cands in
   let n = Array.length cands in
-  let has_lines = Array.exists (fun (c : candidate) -> c.line && Array.length c.xs >= 2) cands in
+  let has_lines =
+    Array.exists (fun (c : candidate) -> c.line && Array.length c.xs >= 2) cands
+  in
   {
     base;
     all = cands;
     zooms;
     by_rank = sorted cands;
-    shared = if has_lines then Array.make n None else [||];
+    shared = (if has_lines then Array.make n None else [||]);
     steps = Int_tbl.create 16;
     current = None;
     last_grid_step = -1;
@@ -940,7 +1057,7 @@ let chain ?under ?measure ?min_size ~base cands zooms =
     under;
     measure;
     min_size;
-    measured = if Option.is_some measure then Array.make n false else [||];
+    measured = (if Option.is_some measure then Array.make n false else [||]);
     has_lines;
     min_step = compute_min_step ~base zooms;
     before_buf = Array.make n false;
@@ -950,7 +1067,8 @@ let chain ?under ?measure ?min_size ~base cands zooms =
 
 let candidates c = c.all
 
-let level ~base zoom = max 0 (int_of_float (Float.floor (((zoom -. base) /. step) +. 1e-9)))
+let level ~base zoom =
+  max 0 (int_of_float (Float.floor (((zoom -. base) /. step) +. 1e-9)))
 
 let acquire_grid c =
   match c.spare_grid with
@@ -961,7 +1079,9 @@ let acquire_grid c =
   | _ -> Grid.create ()
 
 let cache_grid c d g =
-  (match c.last_grid with Some prev when prev.Grid.readers = 0 -> c.spare_grid <- Some prev | _ -> ());
+  (match c.last_grid with
+  | Some prev when prev.Grid.readers = 0 -> c.spare_grid <- Some prev
+  | _ -> ());
   c.last_grid_step <- d;
   c.last_grid <- Some g
 
@@ -1032,7 +1152,8 @@ let rec advance c k ~continue =
   let rec go () =
     match Int_tbl.find_opt c.steps k with
     | Some p -> Some p
-    | None when !finished && Option.is_none c.current && not (continue ()) -> None
+    | None when !finished && Option.is_none c.current && not (continue ()) ->
+        None
     | None -> (
         let d = Int_tbl.length c.steps in
         (* The chain under this one first: its step [d] is in the grid before this one's
@@ -1040,7 +1161,9 @@ let rec advance c k ~continue =
         let below =
           match c.under with
           | None -> Some [||]
-          | Some u -> if Option.is_some c.current then Some [||] else advance u d ~continue
+          | Some u ->
+              if Option.is_some c.current then Some [||]
+              else advance u d ~continue
         in
         match below with
         | None -> None
@@ -1058,18 +1181,26 @@ let rec advance c k ~continue =
                     let order, n_kept_points, prior = step_order c d in
                     if Array.length order = 0 then None
                     else begin
-                      let ppu = Mercator.pixels_per_unit ~zoom:(step_zoom ~base:c.base d) in
+                      let ppu =
+                        Mercator.pixels_per_unit
+                          ~zoom:(step_zoom ~base:c.base d)
+                      in
                       let under_grid, need_copy =
                         match c.under with
                         | Some u when u.last_grid_step = d -> (
-                            match u.last_grid with Some ug -> (Some ug, false) | None -> (None, true))
+                            match u.last_grid with
+                            | Some ug -> (Some ug, false)
+                            | None -> (None, true))
                         | Some _ -> (None, true)
                         | None -> (None, false)
                       in
-                      let kept = if Option.is_none c.under then n_kept_points else 0 in
+                      let kept =
+                        if Option.is_none c.under then n_kept_points else 0
+                      in
                       let grid = acquire_grid c in
                       let r =
-                        start ?prior ?measure:c.measure ?min_size:c.min_size ~measured:c.measured ?under_grid ~grid
+                        start ?prior ?measure:c.measure ?min_size:c.min_size
+                          ~measured:c.measured ?under_grid ~grid
                           ~n_kept_points:kept ~ppu c.all c.shared order
                       in
                       if need_copy then
@@ -1137,7 +1268,9 @@ let ribbon ~ppu c p ~step =
   Array.init (k + 1) (fun j ->
       let u = float j /. fk in
       let t_m = w_m *. u in
-      let dm = if rev then s_m +. (w_m /. 2.) -. t_m else s_m -. (w_m /. 2.) +. t_m in
+      let dm =
+        if rev then s_m +. (w_m /. 2.) -. t_m else s_m -. (w_m /. 2.) +. t_m
+      in
       let dm_lo = dm -. hh_m and dm_hi = dm +. hh_m in
       if j > 0 then begin
         advance_seg seg_lo dm_lo;
@@ -1165,7 +1298,9 @@ let ribbon ~ppu c p ~step =
         if l >. 0. then (dx /. l, dy /. l)
         else
           let dx = xs.(im) -. xs.(im - 1) and dy = -.(ys.(im) -. ys.(im - 1)) in
-          let l = Float.max (1e-9 /. ppu) (Float.sqrt ((dx *. dx) +. (dy *. dy))) in
+          let l =
+            Float.max (1e-9 /. ppu) (Float.sqrt ((dx *. dx) +. (dy *. dy)))
+          in
           (dx /. l, dy /. l)
       in
       let tx, ty = if rev then (-.tx, -.ty) else (tx, ty) in

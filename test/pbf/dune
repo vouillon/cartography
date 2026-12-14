@@ -5,12 +5,7 @@
 (executables
  (names test_wire test_pbf gen_synthetic)
  (modules pbf_encoder pbf_gen test_wire test_pbf gen_synthetic)
- (libraries
-  osm_pbf
-  engine_buffer
-  camlzip
-  qcheck-core
-  qcheck-core.runner))
+ (libraries osm_pbf engine_buffer camlzip qcheck-core qcheck-core.runner))
 
 (rule
  (alias runtest)

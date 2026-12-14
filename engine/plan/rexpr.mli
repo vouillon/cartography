@@ -1,6 +1,6 @@
-(** Resolved expressions: column references replaced by positions in the input batch,
-    every node typed with its actual runtime type. Produced by {!Typecheck}, evaluated by
-    the executor. *)
+(** Resolved expressions: column references replaced by positions in the input
+    batch, every node typed with its actual runtime type. Produced by
+    {!Typecheck}, evaluated by the executor. *)
 
 type _ t =
   | Const : 'a Type.t * 'a -> 'a t
@@ -21,9 +21,17 @@ type _ t =
   | List_min : 'a list t -> 'a t
   | List_max : 'a list t -> 'a t
   | List_append : 'a list t * 'a t -> 'a list t
-  | Func : { name : string; ret : 'r Type.t; args : ('f, 'r) args; f : 'f } -> 'r t
+  | Func : {
+      name : string;
+      ret : 'r Type.t;
+      args : ('f, 'r) args;
+      f : 'f;
+    }
+      -> 'r t
 
-and (_, _) args = Nil : ('r, 'r) args | Arg : 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
+and (_, _) args =
+  | Nil : ('r, 'r) args
+  | Arg : 'a t * ('f, 'r) args -> ('a -> 'f, 'r) args
 
 type any = Any : 'a t -> any
 
@@ -49,8 +57,6 @@ type _ agg =
       -> 'a agg
   | Field : { record : record; index : int; ty : 'a Type.t } -> 'a agg
 
-(** A multi-output aggregate, shared by the [Field]s that read its outputs (one per output
-    column kept). Fields with the same [uid] are computed together. *)
 and record = {
   uid : int;
   name : string;
@@ -58,6 +64,9 @@ and record = {
   outputs : (string * Type.any) array;
   udf : Expr.record_udf;
 }
+(** A multi-output aggregate, shared by the [Field]s that read its outputs (one
+    per output column kept). Fields with the same [uid] are computed together.
+*)
 
 type any_agg = Any_agg : 'a agg -> any_agg
 
@@ -85,12 +94,13 @@ val win_ty : 'a win -> 'a Type.t
 val win_to_string : (int -> string) -> 'a win -> string
 
 val is_counter : 'a win -> bool
-(** [Index] and [Running_count]: non-decreasing along the window's order within a partition. *)
+(** [Index] and [Running_count]: non-decreasing along the window's order within
+    a partition. *)
 
 (** {1 Input positions}
 
-    For projection pushdown: the input positions an expression reads, and the same
-    expression reading its inputs at other positions. *)
+    For projection pushdown: the input positions an expression reads, and the
+    same expression reading its inputs at other positions. *)
 
 val inputs : 'a t -> int list
 val agg_inputs : 'a agg -> int list

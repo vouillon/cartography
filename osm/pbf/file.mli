@@ -1,8 +1,8 @@
 (** File layer: the sequence of [BlobHeader]/[Blob] pairs.
 
     A PBF file is a sequence of blobs, each preceded by a 4-byte big-endian
-    length and a [BlobHeader]. The first blob is an [OSMHeader]; the others
-    are [OSMData] blobs holding one [PrimitiveBlock] each. *)
+    length and a [BlobHeader]. The first blob is an [OSMHeader]; the others are
+    [OSMData] blobs holding one [PrimitiveBlock] each. *)
 
 type blob = {
   kind : string;  (** [BlobHeader.type]: ["OSMHeader"], ["OSMData"], ... *)

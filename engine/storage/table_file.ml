@@ -15,12 +15,15 @@ type writer = {
   mutable rows : int;
   mutable groups : int;
   check : Order_check.t;
-  pending : (Column_file.encoded_page Engine_pool.Pool.promise array * Words.t array) Queue.t;
+  pending :
+    (Column_file.encoded_page Engine_pool.Pool.promise array * Words.t array)
+    Queue.t;
   free_bufs : Words.t array Queue.t;
   max_in_flight : int;
 }
 
-let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_group_size =
+let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique
+    ~row_group_size =
   if row_group_size < 1 then invalid_arg "Table_file.create: row_group_size";
   let columns = Array.of_list columns in
   let opened = ref [] in
@@ -28,7 +31,9 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
     try
       Array.mapi
         (fun i _ ->
-          let f = Column_file.create (Filename.concat dir (Manifest.column_file i)) in
+          let f =
+            Column_file.create (Filename.concat dir (Manifest.column_file i))
+          in
           opened := f :: !opened;
           f)
         columns
@@ -50,7 +55,8 @@ let create ~trusted_unique ~dir ~name ~dict ~columns ~sorted_by ~unique ~row_gro
     rows = 0;
     groups = 0;
     check =
-      Order_check.create ~table:name ~names:(Array.map fst columns) ~sorted_by ~unique;
+      Order_check.create ~table:name ~names:(Array.map fst columns) ~sorted_by
+        ~unique;
     pending = Queue.create ();
     free_bufs = Queue.create ();
     max_in_flight =
@@ -70,8 +76,10 @@ let max_retained_words = 1 lsl 20
 
 let recycle_bufs w bufs =
   for i = 0 to Array.length bufs - 1 do
-    if Bigarray.Array1.dim (Words.buffer (Array.unsafe_get bufs i)) > max_retained_words then
-      Array.unsafe_set bufs i (Words.create ())
+    if
+      Bigarray.Array1.dim (Words.buffer (Array.unsafe_get bufs i))
+      > max_retained_words
+    then Array.unsafe_set bufs i (Words.create ())
   done;
   Queue.push bufs w.free_bufs
 
@@ -94,7 +102,8 @@ let wait w =
     drain_one w
   done
 
-let is_list_col (_, Type.Any ty) = match ty with Type.List _ -> true | _ -> false
+let is_list_col (_, Type.Any ty) =
+  match ty with Type.List _ -> true | _ -> false
 
 let dispatch_list_first columns f =
   let n = Array.length columns in
@@ -109,7 +118,8 @@ let dispatch_list_first columns f =
 
 let flush_columns w (cols : Column.any array) =
   let bufs =
-    if Queue.is_empty w.free_bufs then Array.map (fun _ -> Words.create ()) w.columns
+    if Queue.is_empty w.free_bufs then
+      Array.map (fun _ -> Words.create ()) w.columns
     else Queue.pop w.free_bufs
   in
   (* Intern any foreign-dictionary strings synchronously in strict column order before
@@ -151,15 +161,24 @@ let flush_staged w =
     if Array.length slices = 1 then begin
       let cols, p, len = slices.(0) in
       let rg_cols =
-        if p = 0 && len = (if Array.length cols = 0 then 0 else match cols.(0) with Column.Any c -> Column.length c)
+        if
+          p = 0
+          && len
+             =
+             if Array.length cols = 0 then 0
+             else match cols.(0) with Column.Any c -> Column.length c
         then cols
-        else Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:p ~len)) cols
+        else
+          Array.map
+            (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:p ~len))
+            cols
       in
       flush_columns w rg_cols
     end
     else begin
       let bufs =
-        if Queue.is_empty w.free_bufs then Array.map (fun _ -> Words.create ()) w.columns
+        if Queue.is_empty w.free_bufs then
+          Array.map (fun _ -> Words.create ()) w.columns
         else Queue.pop w.free_bufs
       in
       let rg =
@@ -170,7 +189,9 @@ let flush_staged w =
                 let b = Column.Builder.create ~capacity:nrows ~dict:w.dict ty in
                 for k = 0 to Array.length slices - 1 do
                   let cols, p, len = Array.unsafe_get slices k in
-                  Column.Builder.append b (Column.cast ty (Array.unsafe_get cols i)) ~pos:p ~len
+                  Column.Builder.append b
+                    (Column.cast ty (Array.unsafe_get cols i))
+                    ~pos:p ~len
                 done;
                 Column_file.encode_page ~buf (Column.Builder.finish b)))
       in
@@ -198,8 +219,8 @@ let stage_slice w (cols : Column.any array) ~pos ~len =
             if not (Column.can_defer_intern w.dict c) then all_defer := false
         | _ -> ())
   done;
-  if !has_foreign then begin
-    if !all_defer then begin
+  if !has_foreign then
+    begin if !all_defer then begin
       for i = 0 to Array.length cols - 1 do
         match Array.unsafe_get cols i with
         | Column.Any c -> Column.intern_dict w.dict c ~pos ~len
@@ -220,7 +241,7 @@ let stage_slice w (cols : Column.any array) ~pos ~len =
       in
       w.staged <- (interned, 0, len) :: w.staged
     end
-  end
+    end
   else w.staged <- (cols, pos, len) :: w.staged;
   w.staged_rows <- w.staged_rows + len;
   if w.staged_rows = w.row_group_size then flush_staged w
@@ -262,7 +283,9 @@ let add w (cols : Column.any array) =
         if !pos = 0 && rem = w.row_group_size then cols
         else
           let p = !pos and len = w.row_group_size in
-          Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:p ~len)) cols
+          Array.map
+            (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:p ~len))
+            cols
       in
       flush_columns w rg_cols;
       pos := !pos + w.row_group_size
@@ -297,7 +320,11 @@ let finish w =
 let abort w =
   while not (Queue.is_empty w.pending) do
     let rg, _ = Queue.pop w.pending in
-    Array.iter (fun p -> try ignore (Engine_pool.Pool.await p : Column_file.encoded_page) with _ -> ()) rg
+    Array.iter
+      (fun p ->
+        try ignore (Engine_pool.Pool.await p : Column_file.encoded_page)
+        with _ -> ())
+      rg
   done;
   Queue.clear w.free_bufs;
   Array.iter Column_file.abort w.files
@@ -314,12 +341,13 @@ type t = {
 let open_ ~dir ~dict =
   let m = Manifest.read dir in
   if m.dictionary > Dict.size dict then
-    fail "%s: the table refers to %d strings, the database dictionary has %d" dir
-      m.dictionary (Dict.size dict);
+    fail "%s: the table refers to %d strings, the database dictionary has %d"
+      dir m.dictionary (Dict.size dict);
   let files =
     Array.of_list
       (List.mapi
-         (fun i _ -> Column_file.open_ (Filename.concat dir (Manifest.column_file i)))
+         (fun i _ ->
+           Column_file.open_ (Filename.concat dir (Manifest.column_file i)))
          m.columns)
   in
   Array.iteri
@@ -349,5 +377,6 @@ let read t i = Array.init (Array.length t.files) (read_column t i)
 
 let column_bytes dir (m : Manifest.t) =
   List.mapi
-    (fun i _ -> (Unix.stat (Filename.concat dir (Manifest.column_file i))).st_size)
+    (fun i _ ->
+      (Unix.stat (Filename.concat dir (Manifest.column_file i))).st_size)
     m.columns

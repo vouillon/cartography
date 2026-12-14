@@ -6,14 +6,43 @@ type tags = (string * string) list
 
 let discarded_keys =
   [
-    "created_by"; "converted_by"; "source"; "source_ref"; "time"; "attribution"; "note";
-    "fixme"; "FIXME"; "todo"; "comment"; "odbl"; "history"; "import"; "import_uuid";
+    "created_by";
+    "converted_by";
+    "source";
+    "source_ref";
+    "time";
+    "attribution";
+    "note";
+    "fixme";
+    "FIXME";
+    "todo";
+    "comment";
+    "odbl";
+    "history";
+    "import";
+    "import_uuid";
   ]
 
 let discarded_prefixes =
   [
-    "source:"; "note:"; "fixme:"; "FIXME:"; "odbl:"; "openGeoDB:"; "tiger:"; "gnis:"; "NHD:";
-    "nhd:"; "KSJ2:"; "yh:"; "osak:"; "naptan:"; "lacounty:"; "linz:"; "LINZ:"; "geobase:";
+    "source:";
+    "note:";
+    "fixme:";
+    "FIXME:";
+    "odbl:";
+    "openGeoDB:";
+    "tiger:";
+    "gnis:";
+    "NHD:";
+    "nhd:";
+    "KSJ2:";
+    "yh:";
+    "osak:";
+    "naptan:";
+    "lacounty:";
+    "linz:";
+    "LINZ:";
+    "geobase:";
     "canvec:";
   ]
 
@@ -30,7 +59,8 @@ let is_discarded_key = set discarded_keys
 let is_insignificant_key = set insignificant_keys
 
 let discarded k =
-  is_discarded_key k || List.exists (fun p -> String.starts_with ~prefix:p k) discarded_prefixes
+  is_discarded_key k
+  || List.exists (fun p -> String.starts_with ~prefix:p k) discarded_prefixes
 
 let significant k = (not (discarded k)) && not (is_insignificant_key k)
 let is_feature tags = List.exists (fun (k, _) -> significant k) tags
@@ -50,7 +80,14 @@ let area_keys =
     ( "natural",
       Any_but
         [
-          "coastline"; "cliff"; "ridge"; "arete"; "tree_row"; "earth_bank"; "valley"; "gorge";
+          "coastline";
+          "cliff";
+          "ridge";
+          "arete";
+          "tree_row";
+          "earth_bank";
+          "valley";
+          "gorge";
           "strait";
         ] );
     ("place", any);
@@ -71,7 +108,13 @@ let area_keys =
     ( "man_made",
       Any_but
         [
-          "embankment"; "pipeline"; "cutline"; "dyke"; "breakwater"; "groyne"; "goods_conveyor";
+          "embankment";
+          "pipeline";
+          "cutline";
+          "dyke";
+          "breakwater";
+          "groyne";
+          "goods_conveyor";
         ] );
     ("power", Any_but [ "line"; "minor_line"; "cable" ]);
     ("waterway", Only [ "riverbank"; "dock"; "boatyard"; "dam" ]);
@@ -90,7 +133,8 @@ let rec assoc_str (key : string) = function
 
 let rec mem_tag ((k, v) : string * string) = function
   | [] -> false
-  | (k', v') :: rest -> (String.equal k k' && String.equal v v') || mem_tag (k, v) rest
+  | (k', v') :: rest ->
+      (String.equal k k' && String.equal v v') || mem_tag (k, v) rest
 
 let area_rule =
   let h = String_tbl.create 64 in
@@ -116,13 +160,20 @@ let is_area tags =
 type way_kind = Line | Area | Coastline
 
 let way_kind tags ~closed =
-  if is_coastline tags then Coastline else if closed && is_area tags then Area else Line
+  if is_coastline tags then Coastline
+  else if closed && is_area tags then Area
+  else Line
 
-let way_kind_name = function Line -> "line" | Area -> "area" | Coastline -> "coastline"
+let way_kind_name = function
+  | Line -> "line"
+  | Area -> "area"
+  | Coastline -> "coastline"
 
 (* ---- Relations ---- *)
 
-let is_area_relation_type = function "multipolygon" | "boundary" -> true | _ -> false
+let is_area_relation_type = function
+  | "multipolygon" | "boundary" -> true
+  | _ -> false
 
 let compare_tag (k1, v1) (k2, v2) =
   let c = String.compare k1 k2 in
@@ -137,7 +188,9 @@ let lift ~own ~outer =
     | [] -> (sort_tags own, false)
     | first :: rest ->
         let common =
-          List.filter (fun t -> significant (fst t) && List.for_all (mem_tag t) rest) first
+          List.filter
+            (fun t -> significant (fst t) && List.for_all (mem_tag t) rest)
+            first
         in
         if List.is_empty common then (sort_tags own, false)
         else
@@ -145,23 +198,32 @@ let lift ~own ~outer =
           (sort_tags (type_ @ common), true)
 
 let has_independent_tags ~way ~relation =
-  List.exists (fun ((k, _) as t) -> significant k && not (mem_tag t relation)) way
+  List.exists
+    (fun ((k, _) as t) -> significant k && not (mem_tag t relation))
+    way
 
 (* ---- As expressions ---- *)
 
 let zip = List.combine
-let kept_key key = E.func1 "kept" Type.string Type.bool (fun k -> not (discarded k)) key
-let significant_key key = E.func1 "significant" Type.string Type.bool significant key
+
+let kept_key key =
+  E.func1 "kept" Type.string Type.bool (fun k -> not (discarded k)) key
+
+let significant_key key =
+  E.func1 "significant" Type.string Type.bool significant key
 
 let any_significant keys =
-  E.func1 "any_significant" Type.(list string) Type.bool (List.exists significant) keys
+  E.func1 "any_significant"
+    Type.(list string)
+    Type.bool (List.exists significant) keys
 
 let strings = Type.(list string)
 
 let way_kind_expr keys values closed =
   E.func "way_kind" Type.string
     [ (strings, keys); (strings, values); (Type.bool, closed) ]
-    (fun keys values closed -> way_kind_name (way_kind (zip keys values) ~closed))
+    (fun keys values closed ->
+      way_kind_name (way_kind (zip keys values) ~closed))
 
 module Int_tbl = Hashtbl.Make (Int)
 
@@ -199,7 +261,11 @@ let mem_int (x : int) (a : int array) =
 let compile_way_kind_rules kc vc =
   let module C = Slice.String_list_codes in
   let codes_of l =
-    List.filter_map (fun s -> let c = C.find_code vc s in if c >= 0 then Some c else None) l
+    List.filter_map
+      (fun s ->
+        let c = C.find_code vc s in
+        if c >= 0 then Some c else None)
+      l
     |> Array.of_list
   in
   let rules = Int_tbl.create 64 in
@@ -207,7 +273,11 @@ let compile_way_kind_rules kc vc =
     (fun (k, r) ->
       let kcode = C.find_code kc k in
       if kcode >= 0 then
-        let cr = match r with Any_but l -> C_any_but (codes_of l) | Only l -> C_only (codes_of l) in
+        let cr =
+          match r with
+          | Any_but l -> C_any_but (codes_of l)
+          | Only l -> C_only (codes_of l)
+        in
         Int_tbl.replace rules kcode cr)
     area_keys;
   {
@@ -232,8 +302,10 @@ let compile_way_kind ~keys:kc ~values:vc =
   let r =
     match Domain.DLS.get way_kind_cache with
     | Some c
-      when C.same_dict_key c.k_dict kc && c.k_size = C.dict_size kc
-           && C.same_dict_key c.v_dict vc && c.v_size = C.dict_size vc ->
+      when C.same_dict_key c.k_dict kc
+           && c.k_size = C.dict_size kc
+           && C.same_dict_key c.v_dict vc
+           && c.v_size = C.dict_size vc ->
         c
     | _ ->
         let c = compile_way_kind_rules kc vc in
@@ -246,10 +318,13 @@ let compile_way_kind ~keys:kc ~values:vc =
     let len = k1 - k0 in
     let rec has_coastline j =
       if j = len then false
-      else if C.code kc (k0 + j) = r.k_natural && C.code vc (v0 + j) = r.v_coastline then true
+      else if
+        C.code kc (k0 + j) = r.k_natural && C.code vc (v0 + j) = r.v_coastline
+      then true
       else has_coastline (j + 1)
     in
-    if r.k_natural >= 0 && r.v_coastline >= 0 && has_coastline 0 then "coastline"
+    if r.k_natural >= 0 && r.v_coastline >= 0 && has_coastline 0 then
+      "coastline"
     else if not closed then "line"
     else
       let rec area_tag j =
@@ -272,23 +347,32 @@ let compile_way_kind ~keys:kc ~values:vc =
             if v <> r.v_no then
               match Int_tbl.find_opt r.rules (C.code kc (k0 + j)) with
               | None -> any_area (j + 1)
-              | Some (C_any_but arr) -> if not (mem_int v arr) then true else any_area (j + 1)
-              | Some (C_only arr) -> if mem_int v arr then true else any_area (j + 1)
+              | Some (C_any_but arr) ->
+                  if not (mem_int v arr) then true else any_area (j + 1)
+              | Some (C_only arr) ->
+                  if mem_int v arr then true else any_area (j + 1)
             else any_area (j + 1)
         in
         if any_area 0 then "area" else "line"
 
 let has_independent_tags_expr way_keys way_values rel_keys rel_values =
   E.func "has_independent_tags" Type.bool
-    [ (strings, way_keys); (strings, way_values); (strings, rel_keys); (strings, rel_values) ]
-    (fun wk wv rk rv -> has_independent_tags ~way:(zip wk wv) ~relation:(zip rk rv))
+    [
+      (strings, way_keys);
+      (strings, way_values);
+      (strings, rel_keys);
+      (strings, rel_values);
+    ]
+    (fun wk wv rk rv ->
+      has_independent_tags ~way:(zip wk wv) ~relation:(zip rk rv))
 
 let tag key keys values =
   let has = E.func1 ("has_" ^ key) strings Type.bool (mem_str key) keys in
   let value =
     E.func2 key strings strings Type.string
       (* Evaluated on every row, also where the key is absent. *)
-      (fun keys values -> Option.value ~default:"" (assoc_str key (zip keys values)))
+      (fun keys values ->
+        Option.value ~default:"" (assoc_str key (zip keys values)))
       keys values
   in
   E.(if_ has ~then_:value ~else_:(null Type.string))

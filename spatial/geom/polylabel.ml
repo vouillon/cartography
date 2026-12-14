@@ -21,9 +21,13 @@ let signed_distance (p : Geom.Polygon.t) ox oy x y =
     let n = r1 - r0 in
     for i = 0 to n - 1 do
       let a = r0 + i and b = r0 + if i + 1 = n then 0 else i + 1 in
-      let ax = float_of_int (C.x c a - ox) and ay = float_of_int (C.y c a - oy) in
-      let bx = float_of_int (C.x c b - ox) and by = float_of_int (C.y c b - oy) in
-      if (not (Bool.equal (ay >. y) (by >. y))) && x <. ((bx -. ax) *. (y -. ay) /. (by -. ay)) +. ax
+      let ax = float_of_int (C.x c a - ox)
+      and ay = float_of_int (C.y c a - oy) in
+      let bx = float_of_int (C.x c b - ox)
+      and by = float_of_int (C.y c b - oy) in
+      if
+        (not (Bool.equal (ay >. y) (by >. y)))
+        && x <. ((bx -. ax) *. (y -. ay) /. (by -. ay)) +. ax
       then inside := not !inside;
       best := Float.min !best (seg_dist2 x y ax ay bx by)
     done
@@ -98,17 +102,25 @@ let polygon ?precision (p : Geom.Polygon.t) =
   let outer = Geom.Polygon.ring p 0 in
   let bb = Predicates.bbox outer in
   let ox = bb.xmin and oy = bb.ymin in
-  let w = float_of_int (bb.xmax - bb.xmin) and hgt = float_of_int (bb.ymax - bb.ymin) in
-  let precision = match precision with Some e -> Float.max e 1e-3 | None -> Float.max 1. (Float.max w hgt /. 1000.) in
+  let w = float_of_int (bb.xmax - bb.xmin)
+  and hgt = float_of_int (bb.ymax - bb.ymin) in
+  let precision =
+    match precision with
+    | Some e -> Float.max e 1e-3
+    | None -> Float.max 1. (Float.max w hgt /. 1000.)
+  in
   let fallback () =
     let gx, gy = Measure.centroid p in
     match finish p gx gy with
     | Some l -> l
-    | None ->
-        let rx = Float.to_int (Float.round gx) and ry = Float.to_int (Float.round gy) in
+    | None -> (
+        let rx = Float.to_int (Float.round gx)
+        and ry = Float.to_int (Float.round gy) in
         match Predicates.point_in_polygon p rx ry with
-        | Predicates.Outside -> { x = C.x p.coords 0; y = C.y p.coords 0; distance = 0. }
-        | Predicates.Inside | Predicates.Boundary -> { x = rx; y = ry; distance = 0. }
+        | Predicates.Outside ->
+            { x = C.x p.coords 0; y = C.y p.coords 0; distance = 0. }
+        | Predicates.Inside | Predicates.Boundary ->
+            { x = rx; y = ry; distance = 0. })
   in
   let cell_size = Float.min w hgt in
   if cell_size <=. 0. then fallback ()
@@ -116,8 +128,11 @@ let polygon ?precision (p : Geom.Polygon.t) =
     let gx, gy = Measure.centroid p in
     let out_xy = [| 0.; 0. |] in
     if n >= 256 then
-      rust_polylabel_search_rel p.coords.xs p.coords.ys p.rings ox oy w hgt gx gy precision out_xy
-    else rust_polylabel_search p.coords.xs p.coords.ys p.rings ox oy w hgt gx gy precision out_xy;
+      rust_polylabel_search_rel p.coords.xs p.coords.ys p.rings ox oy w hgt gx
+        gy precision out_xy
+    else
+      rust_polylabel_search p.coords.xs p.coords.ys p.rings ox oy w hgt gx gy
+        precision out_xy;
     match finish p (Array.unsafe_get out_xy 0) (Array.unsafe_get out_xy 1) with
     | Some l -> l
     | None -> fallback ()

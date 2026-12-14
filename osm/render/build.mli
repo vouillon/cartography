@@ -1,70 +1,83 @@
-(** The map pack of an extract ({!Map_format.Map_pack}), built from the feature tables
-    of [geometry/] ({!Osm_geometry.Feature_tables}) by engine queries:
+(** The map pack of an extract ({!Map_format.Map_pack}), built from the feature
+    tables of [geometry/] ({!Osm_geometry.Feature_tables}) by engine queries:
 
-    + the features are classified: a [style_class] column computed from their tags
-      ({!Style.classify}); features without a class are dropped;
-    + the extent of the bulk of the filled areas gives the frame (the Mercator origin);
+    + the features are classified: a [style_class] column computed from their
+      tags ({!Style.classify}); features without a class are dropped;
+    + the extent of the bulk of the filled areas gives the frame (the Mercator
+      origin);
     + areas with a fill get their coordinates projected and their multipolygon
       triangulated ({!Spatial_geom.Triangulate}) by row functions;
-    + lines, coastlines and the rings of areas with a stroke (outlines, boundaries) are
-      projected into one stream of polylines;
-    + both streams are sorted by class then Hilbert key, and appended to the buffers of
-      the pack, which records the range of each class: the layers of {!Style.classes}
-      become the batches, sorted by [z]. *)
+    + lines, coastlines and the rings of areas with a stroke (outlines,
+      boundaries) are projected into one stream of polylines;
+    + both streams are sorted by class then Hilbert key, and appended to the
+      buffers of the pack, which records the range of each class: the layers of
+      {!Style.classes} become the batches, sorted by [z]. *)
 
 open Engine
 open Map_format
 
-type tables = { polygons : Table.t; lines : Table.t; coastlines : Table.t; sea : Table.t; points : Table.t }
-(** Bound to the declarations of {!Osm_geometry.Feature_tables}. [sea] (geometry/sea) is
-    drawn with the filled polygons; {!tables_of_db} gives an empty one for a database
-    assembled without it. [points] (geometry/points) gives the place labels ({!Labels}). *)
+type tables = {
+  polygons : Table.t;
+  lines : Table.t;
+  coastlines : Table.t;
+  sea : Table.t;
+  points : Table.t;
+}
+(** Bound to the declarations of {!Osm_geometry.Feature_tables}. [sea]
+    (geometry/sea) is drawn with the filled polygons; {!tables_of_db} gives an
+    empty one for a database assembled without it. [points] (geometry/points)
+    gives the place labels ({!Labels}). *)
 
 val tables_of_db : Db.t -> tables
 
 (** {1 The queries} *)
 
-val style_class : Style.geometry -> string list E.t -> string list E.t -> int E.t
+val style_class :
+  Style.geometry -> string list E.t -> string list E.t -> int E.t
 (** {!Style.classify} of the tags of a row ([-1]: no class). *)
 
 val classified_polygons : tables -> Q.t
 (** The polygons with a class: their columns and [style_class]. *)
 
 val extent : tables -> (int * int * int * int) option
-(** [min_lon, min_lat, max_lon, max_lat] of the bulk of the data: from the 0.1th to the 99.9th
-    percentile of the centres of the classified areas with a fill, on each axis (a window
-    query ranking them). Lines, boundaries and the few areas reaching far beyond the
-    extract (a river and its banks flowing out of it, a maritime boundary) are left
-    out. The frame's origin is its centre, and the client's initial view fits it. [None]
-    when there is no filled area. *)
+(** [min_lon, min_lat, max_lon, max_lat] of the bulk of the data: from the 0.1th
+    to the 99.9th percentile of the centres of the classified areas with a fill,
+    on each axis (a window query ranking them). Lines, boundaries and the few
+    areas reaching far beyond the extract (a river and its banks flowing out of
+    it, a maritime boundary) are left out. The frame's origin is its centre, and
+    the client's initial view fits it. [None] when there is no filled area. *)
 
 val cached_polygon_classes : Table.t -> Engine_buffer.uint8s option
-(** Cached 1-byte-per-row classification of [polygons] populated by {!extent} (255 =
-    unclassified; otherwise bits 0..6 hold [0 .. Style.count - 1] and bit 7 [0x80]
-    marks named polygons with an area label), avoiding redundant tag decoding and
-    classification across zoom tiers and {!Labels.areas}. *)
+(** Cached 1-byte-per-row classification of [polygons] populated by {!extent}
+    (255 = unclassified; otherwise bits 0..6 hold [0 .. Style.count - 1] and bit
+    7 [0x80] marks named polygons with an area label), avoiding redundant tag
+    decoding and classification across zoom tiers and {!Labels.areas}. *)
 
 val clear_polygon_classes : unit -> unit
 (** Releases the cached polygon classification buffer. *)
 
 val fills : tables -> frame:Map_pack.frame -> Q.t
-(** The polygons of classes with a fill: [style_class], [osm_type], [osm_id], projected
-    [xs], [ys] (float lists, relative to the origin), [rings] and [triangles] (vertex
-    indices, three per triangle), sorted by [style_class] then Hilbert key. *)
+(** The polygons of classes with a fill: [style_class], [osm_type], [osm_id],
+    projected [xs], [ys] (float lists, relative to the origin), [rings] and
+    [triangles] (vertex indices, three per triangle), sorted by [style_class]
+    then Hilbert key. *)
 
 val strokes : tables -> frame:Map_pack.frame -> Q.t
-(** The polylines of classes with a stroke: [style_class], [hilbert], [xs], [ys], [parts]
-    (offsets of the parts in [xs], as {!Osm_geometry.Feature_tables.Polygons.rings}, with
-    the final offset) and [closed] (rings: the first point is repeated at the end),
-    sorted by [style_class] then [hilbert]. *)
+(** The polylines of classes with a stroke: [style_class], [hilbert], [xs],
+    [ys], [parts] (offsets of the parts in [xs], as
+    {!Osm_geometry.Feature_tables.Polygons.rings}, with the final offset) and
+    [closed] (rings: the first point is repeated at the end), sorted by
+    [style_class] then [hilbert]. *)
 
 val triangles : int list -> int list -> int list -> int list -> int list
-(** [triangles lons lats rings polygons]: the row function behind [triangles] in {!fills}:
-    {!Spatial_geom.Triangulate} of each polygon of the multipolygon, on the integer
-    coordinates, as indices into its vertices. *)
+(** [triangles lons lats rings polygons]: the row function behind [triangles] in
+    {!fills}: {!Spatial_geom.Triangulate} of each polygon of the multipolygon,
+    on the integer coordinates, as indices into its vertices. *)
 
-val triangles_arrays : int array -> int array -> int array -> int array -> int array
-(** Array-native version of {!triangles}, avoiding intermediate list allocations. *)
+val triangles_arrays :
+  int array -> int array -> int array -> int array -> int array
+(** Array-native version of {!triangles}, avoiding intermediate list
+    allocations. *)
 
 val triangles_sub_i32_into :
   lons:Engine_buffer.int32s ->
@@ -79,18 +92,21 @@ val triangles_sub_i32_into :
   out:Engine_buffer.int32s ref ->
   out_len:int ref ->
   unit
-(** Appends the triangulated vertex indices (local to [0 .. nv - 1]) of a feature stored
-    in off-heap [int32] Bigarrays directly into [out] (growing [out] as needed), passing
-    [lons]/[lats] directly to earcut without copying. *)
+(** Appends the triangulated vertex indices (local to [0 .. nv - 1]) of a
+    feature stored in off-heap [int32] Bigarrays directly into [out] (growing
+    [out] as needed), passing [lons]/[lats] directly to earcut without copying.
+*)
 
 (** {1 Projection} *)
 
-val frame_of_extent : min_lon:int -> min_lat:int -> max_lon:int -> max_lat:int -> Map_pack.frame
-(** Coordinates in 1e-7 degree. The origin is the centre of the extent in Mercator
-    metres, rounded to the metre. *)
+val frame_of_extent :
+  min_lon:int -> min_lat:int -> max_lon:int -> max_lat:int -> Map_pack.frame
+(** Coordinates in 1e-7 degree. The origin is the centre of the extent in
+    Mercator metres, rounded to the metre. *)
 
 val project : Map_pack.frame -> lon:int -> lat:int -> float * float
-(** Mercator metres relative to the origin (float64, before rounding to float32). *)
+(** Mercator metres relative to the origin (float64, before rounding to
+    float32). *)
 
 (** {1 The pack} *)
 
@@ -102,8 +118,9 @@ type stats = {
   segments : int;
   batches : int;
   farthest : float;
-      (** The largest coordinate (absolute value, Mercator metres from the origin): its
-          float32 spacing bounds the rounding of the pack's coordinates. *)
+      (** The largest coordinate (absolute value, Mercator metres from the
+          origin): its float32 spacing bounds the rounding of the pack's
+          coordinates. *)
 }
 
 val pack : tables -> Map_pack.t * stats

@@ -30,7 +30,8 @@ let error_name (gl : ctx) e =
 
 let check (gl : ctx) where =
   let e = gl##getError in
-  if e != gl##._NO_ERROR_ then report (Printf.sprintf "WebGL %s after %s" (error_name gl e) where)
+  if e != gl##._NO_ERROR_ then
+    report (Printf.sprintf "WebGL %s after %s" (error_name gl e) where)
 
 let compile (gl : ctx) kind source =
   let s = gl##createShader kind in
@@ -51,14 +52,20 @@ let program (gl : ctx) ~name ~vertex ~fragment =
     else
       let shader_err tag s =
         if Js.to_bool (gl##getShaderParameter s gl##._COMPILE_STATUS_) then None
-        else Some (Printf.sprintf "shader %s (%s): %s" name tag (Js.to_string (gl##getShaderInfoLog s)))
+        else
+          Some
+            (Printf.sprintf "shader %s (%s): %s" name tag
+               (Js.to_string (gl##getShaderInfoLog s)))
       in
       match shader_err "vertex" vs with
       | Some e -> Some e
       | None -> (
           match shader_err "fragment" fs with
           | Some e -> Some e
-          | None -> Some (Printf.sprintf "program %s: %s" name (Js.to_string (gl##getProgramInfoLog p))))
+          | None ->
+              Some
+                (Printf.sprintf "program %s: %s" name
+                   (Js.to_string (gl##getProgramInfoLog p))))
   in
   gl##detachShader p vs;
   gl##detachShader p fs;
@@ -77,10 +84,13 @@ let attrib (gl : ctx) p name =
 
 let uniform (gl : ctx) p name =
   let u : 'a WebGL.uniformLocation Js.t Js.opt =
-    Js.Unsafe.meth_call gl "getUniformLocation" [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string name) |]
+    Js.Unsafe.meth_call gl "getUniformLocation"
+      [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string name) |]
   in
   Js.Opt.get u (fun () -> failwith ("no uniform " ^ name))
-let typed_array kind ba = Typed_array.from_genarray kind (Bigarray.genarray_of_array1 ba)
+
+let typed_array kind ba =
+  Typed_array.from_genarray kind (Bigarray.genarray_of_array1 ba)
 
 let static_buffer (gl : ctx) target data =
   let b = gl##createBuffer in
@@ -89,8 +99,16 @@ let static_buffer (gl : ctx) target data =
   b
 
 let renderer_name (gl : ctx) =
-  match Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_debug_renderer_info")) with
+  match
+    Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_debug_renderer_info"))
+  with
   | Some ext ->
-      let code : int = Js.Unsafe.get ext (Js.string "UNMASKED_RENDERER_WEBGL") in
-      Js.to_string (Js.Unsafe.meth_call gl "getParameter" [| Js.Unsafe.inject code |])
-  | None -> Js.to_string (Js.Unsafe.meth_call gl "getParameter" [| Js.Unsafe.inject gl##._RENDERER |])
+      let code : int =
+        Js.Unsafe.get ext (Js.string "UNMASKED_RENDERER_WEBGL")
+      in
+      Js.to_string
+        (Js.Unsafe.meth_call gl "getParameter" [| Js.Unsafe.inject code |])
+  | None ->
+      Js.to_string
+        (Js.Unsafe.meth_call gl "getParameter"
+           [| Js.Unsafe.inject gl##._RENDERER |])

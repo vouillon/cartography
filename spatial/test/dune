@@ -1,9 +1,11 @@
 ; Random geometry generators shared by the tests and the benchmark.
+
 (library
  (name geom_gen)
  (modules geom_gen))
 
 ; Unit and property tests of the geometry library.
+
 (test
  (name test_geom)
  (modules test_geom)
@@ -11,18 +13,21 @@
 
 ; Timings on large synthetic inputs, run by hand:
 ;   dune exec --build-dir _build-geom ./spatial/test/bench_geom.exe
+
 (executable
  (name bench_geom)
  (modules bench_geom)
  (libraries spatial_geom geom_gen))
 
 ; Sea polygons from coastline ways.
+
 (test
  (name test_coastline)
  (modules test_coastline)
  (libraries spatial_geom geom_gen qcheck-core qcheck-core.runner))
 
 ; Hilbert keys by table against the level-by-level reference.
+
 (test
  (name test_hilbert)
  (modules test_hilbert)
@@ -32,6 +37,7 @@
 ; (data/*.rings) and, when OSM_NG_TRI_CORPUS names a directory of JSON polygons
 ; (outer, holes, in degrees), on those rounded to 1e-7 degree, with the defects of
 ; their rings classified (point contacts, spikes, crossings...).
+
 (test
  (name test_tri_corpus)
  (modules test_tri_corpus)

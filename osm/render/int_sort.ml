@@ -231,7 +231,8 @@ let[@inline always] lt2 k1 k2 a b =
   let a1 = Array.unsafe_get k1 a and b1 = Array.unsafe_get k1 b in
   a1 < b1 || (a1 = b1 && Array.unsafe_get k2 a < Array.unsafe_get k2 b)
 
-let insertion_sort_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo hi =
+let insertion_sort_by_key2 (order : int array) (k1 : int array) (k2 : int array)
+    lo hi =
   for i = lo + 1 to hi - 1 do
     let idx = Array.unsafe_get order i in
     let v1 = Array.unsafe_get k1 idx and v2 = Array.unsafe_get k2 idx in
@@ -249,7 +250,8 @@ let insertion_sort_by_key2 (order : int array) (k1 : int array) (k2 : int array)
     Array.unsafe_set order (!j + 1) idx
   done
 
-let sift_down_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo len start =
+let sift_down_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo
+    len start =
   let root = ref start in
   let idx = Array.unsafe_get order (lo + start) in
   let continue = ref true in
@@ -275,7 +277,8 @@ let sift_down_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo l
   done;
   Array.unsafe_set order (lo + !root) idx
 
-let heapsort_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo len =
+let heapsort_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo
+    len =
   for i = (len lsr 1) - 1 downto 0 do
     sift_down_by_key2 order k1 k2 lo len i
   done;
@@ -286,7 +289,8 @@ let heapsort_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo le
     sift_down_by_key2 order k1 k2 lo last 0
   done
 
-let rec introsort_by_key2 (order : int array) (k1 : int array) (k2 : int array) lo hi depth =
+let rec introsort_by_key2 (order : int array) (k1 : int array) (k2 : int array)
+    lo hi depth =
   let n = hi - lo in
   if n <= insertion_threshold then insertion_sort_by_key2 order k1 k2 lo hi
   else if depth = 0 then heapsort_by_key2 order k1 k2 lo n
@@ -298,7 +302,9 @@ let rec introsort_by_key2 (order : int array) (k1 : int array) (k2 : int array) 
     and i_hi = Array.unsafe_get order last in
     let pidx =
       if lt2 k1 k2 i_lo i_mid then
-        if lt2 k1 k2 i_mid i_hi then i_mid else if lt2 k1 k2 i_lo i_hi then i_hi else i_lo
+        if lt2 k1 k2 i_mid i_hi then i_mid
+        else if lt2 k1 k2 i_lo i_hi then i_hi
+        else i_lo
       else if lt2 k1 k2 i_lo i_hi then i_lo
       else if lt2 k1 k2 i_mid i_hi then i_hi
       else i_mid

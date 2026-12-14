@@ -7,7 +7,8 @@ type t = {
   min : int;
   max : int;
   shift : int;
-  dir : B.int32s;  (** [dir.{b}]: first position whose bucket is [>= b]; [buckets + 1]. *)
+  dir : B.int32s;
+      (** [dir.{b}]: first position whose bucket is [>= b]; [buckets + 1]. *)
   size : int;
 }
 
@@ -16,9 +17,7 @@ let bit_width x =
   go x 0
 
 let length t = t.size
-
 let bytes t = (8 * A.dim t.keys) + (4 * A.dim t.rows) + (4 * A.dim t.dir)
-
 let bytes_per_row = 16
 let max_rows = Int32.to_int Int32.max_int
 
@@ -42,7 +41,8 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
   done;
   if row_starts.(nchunks) > max_rows then
     invalid_arg
-      (Printf.sprintf "Key_index.build_chunks: %d rows exceed 32-bit index limit (%d)"
+      (Printf.sprintf
+         "Key_index.build_chunks: %d rows exceed 32-bit index limit (%d)"
          row_starts.(nchunks) max_rows);
   let size = out_starts.(nchunks) in
   let keys = B.create B.int64 size and rows = B.create B.int32 size in
@@ -58,18 +58,21 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
     let stats = Array.make 6 0 in
     (match Column.data col with
     | Column.Ints x ->
-        Engine_kernels.Active.key_index_fill_i64 ~src:x ~valid:(Column.validity col) ~n ~base_row
-          ~dst_keys:keys ~dst_rows:rows ~dpos ~out_stats:stats
+        Engine_kernels.Active.key_index_fill_i64 ~src:x
+          ~valid:(Column.validity col) ~n ~base_row ~dst_keys:keys
+          ~dst_rows:rows ~dpos ~out_stats:stats
     | Column.Ints32 x ->
-        Engine_kernels.Active.key_index_fill_i32 ~src:x ~valid:(Column.validity col) ~n ~base_row
-          ~dst_keys:keys ~dst_rows:rows ~dpos ~out_stats:stats);
+        Engine_kernels.Active.key_index_fill_i32 ~src:x
+          ~valid:(Column.validity col) ~n ~base_row ~dst_keys:keys
+          ~dst_rows:rows ~dpos ~out_stats:stats);
     c_min.(c) <- stats.(0);
     c_max.(c) <- stats.(1);
     c_first.(c) <- stats.(2);
     c_last.(c) <- stats.(3);
     c_sorted.(c) <- stats.(4) <> 0
   in
-  if parallel && nchunks >= 2 && size >= 65_536 then Engine_pool.Pool.iter ~n:nchunks fill_chunk
+  if parallel && nchunks >= 2 && size >= 65_536 then
+    Engine_pool.Pool.iter ~n:nchunks fill_chunk
   else
     for c = 0 to nchunks - 1 do
       fill_chunk c
@@ -90,15 +93,18 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
     (* Radix sort of (key - min) with the rows. *)
     let base = !mn in
     let base64 = Int64.of_int base in
-    Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size ~delta:(Int64.neg base64);
+    Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size
+      ~delta:(Int64.neg base64);
     let bits = Permutation.bit_width (Int64.sub (Int64.of_int !mx) base64) in
-    Engine_kernels.Active.radix_sort keys rows (B.create B.int64 size) (B.create B.int32 size)
-      ~len:size ~bits;
+    Engine_kernels.Active.radix_sort keys rows (B.create B.int64 size)
+      (B.create B.int32 size) ~len:size ~bits;
     Engine_kernels.Active.add_const_i64 keys ~pos:0 ~len:size ~delta:base64
   end;
   (* Duplicates: an error, or the first row of each key is kept (the sort is stable). *)
   let size =
-    let w = Engine_kernels.Active.key_index_dedup_i64 ~keys ~rows ~len:size ~unique in
+    let w =
+      Engine_kernels.Active.key_index_dedup_i64 ~keys ~rows ~len:size ~unique
+    in
     if w < 0 then invalid_arg "Key_index.build: duplicate key";
     w
   in
@@ -116,9 +122,12 @@ let build_chunks ?(unique = true) (chunks : int Column.t array) =
         let b0 = t * per in
         let b1 = min buckets (b0 + per - 1) in
         if b0 <= b1 then
-          Engine_kernels.Active.key_index_build_dir ~keys ~size ~min:mn ~shift ~dir ~b0 ~b1)
+          Engine_kernels.Active.key_index_build_dir ~keys ~size ~min:mn ~shift
+            ~dir ~b0 ~b1)
   end
-  else Engine_kernels.Active.key_index_build_dir ~keys ~size ~min:mn ~shift ~dir ~b0:0 ~b1:buckets;
+  else
+    Engine_kernels.Active.key_index_build_dir ~keys ~size ~min:mn ~shift ~dir
+      ~b0:0 ~b1:buckets;
   { keys; rows; min = mn; max = mx; shift; dir; size }
 
 let find t key =
@@ -144,14 +153,17 @@ let find t key =
       let lo = ref lo and hi = ref hi in
       while !hi - !lo > 1 do
         let mid = (!lo + !hi) / 2 in
-        if Int64.to_int (A.unsafe_get t.keys mid) <= key then lo := mid else hi := mid
+        if Int64.to_int (A.unsafe_get t.keys mid) <= key then lo := mid
+        else hi := mid
       done;
-      if Int64.to_int (A.unsafe_get t.keys !lo) = key then Int32.to_int (A.unsafe_get t.rows !lo)
+      if Int64.to_int (A.unsafe_get t.keys !lo) = key then
+        Int32.to_int (A.unsafe_get t.rows !lo)
       else -1
     end
 
 let find_batch t probes ~pos ~len ~out ~dst =
-  Engine_kernels.Active.key_index_probe ~keys:t.keys ~rows:t.rows ~dir:t.dir ~min:t.min
-    ~max:t.max ~shift:t.shift ~size:t.size ~probes ~pos ~len ~out ~dst
+  Engine_kernels.Active.key_index_probe ~keys:t.keys ~rows:t.rows ~dir:t.dir
+    ~min:t.min ~max:t.max ~shift:t.shift ~size:t.size ~probes ~pos ~len ~out
+    ~dst
 
 let build ?unique c = build_chunks ?unique [| c |]

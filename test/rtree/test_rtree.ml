@@ -68,17 +68,25 @@ let gen_center =
         ( 3,
           map3
             (fun c dx dy ->
-              let cx, cy = List.nth [ (100_000, 100_000); (500_000, 520_000); (900_000, 300_000) ] c in
+              let cx, cy =
+                List.nth
+                  [ (100_000, 100_000); (500_000, 520_000); (900_000, 300_000) ]
+                  c
+              in
               (base_x + cx + dx, base_y + cy + dy))
             (int_range 0 2) (int_range (-2000) 2000) (int_range (-2000) 2000) );
-        (2, map2 (fun x y -> (base_x + x, base_y + y)) (int_range 0 span) (int_range 0 span));
+        ( 2,
+          map2
+            (fun x y -> (base_x + x, base_y + y))
+            (int_range 0 span) (int_range 0 span) );
       ])
 
 (* A star-shaped ring around a centre, counter-clockwise when [ccw]. *)
 let gen_ring ~ccw (cx, cy) radius =
   G.(
     int_range 3 7 >>= fun n ->
-    list_size (return n) (pair (float_range 0. 6.28) (float_range 0.3 1.)) >|= fun l ->
+    list_size (return n) (pair (float_range 0. 6.28) (float_range 0.3 1.))
+    >|= fun l ->
     let l = List.sort_uniq compare l in
     let l = if ccw then l else List.rev l in
     List.map
@@ -96,7 +104,8 @@ let gen_shape kind =
           [
             ( 5,
               gen_center >>= fun (x, y) ->
-              list_size (int_range 1 5) (pair (int_range (-800) 800) (int_range (-800) 800))
+              list_size (int_range 1 5)
+                (pair (int_range (-800) 800) (int_range (-800) 800))
               >|= fun steps ->
               let _, l =
                 List.fold_left
@@ -110,7 +119,8 @@ let gen_shape kind =
             (* Long and thin. *)
             ( 1,
               map2
-                (fun (x, y) len -> Ln [ (x, y); (x + len, y + 7); (x + (2 * len), y) ])
+                (fun (x, y) len ->
+                  Ln [ (x, y); (x + len, y + 7); (x + (2 * len), y) ])
                 gen_center (int_range 50_000 300_000) );
             (* Huge. *)
             (1, return (Ln [ (base_x, base_y); (base_x + span, base_y + span) ]));
@@ -121,17 +131,24 @@ let gen_shape kind =
           oneof_weighted
             [
               (3, return [ outer ]);
-              (1, gen_ring ~ccw:false c (radius / 4) >|= fun hole -> [ outer; hole ]);
+              ( 1,
+                gen_ring ~ccw:false c (radius / 4) >|= fun hole ->
+                [ outer; hole ] );
             ]
         in
         oneof_weighted
           [
-            (5, gen_center >>= fun c -> int_range 50 3000 >>= fun r -> polygon r c >|= fun p -> Pg [ p ]);
+            ( 5,
+              gen_center >>= fun c ->
+              int_range 50 3000 >>= fun r ->
+              polygon r c >|= fun p -> Pg [ p ] );
             ( 1,
               pair gen_center gen_center >>= fun (c1, c2) ->
-              pair (polygon 1000 c1) (polygon 500 c2) >|= fun (a, b) -> Pg [ a; b ] );
+              pair (polygon 1000 c1) (polygon 500 c2) >|= fun (a, b) ->
+              Pg [ a; b ] );
             ( 1,
-              polygon (span / 2) (base_x + (span / 2), base_y + (span / 2)) >|= fun p -> Pg [ p ] );
+              polygon (span / 2) (base_x + (span / 2), base_y + (span / 2))
+              >|= fun p -> Pg [ p ] );
           ])
 
 (* Features, some repeated (duplicates). *)
@@ -168,12 +185,16 @@ end
 
 let box_columns = function
   | Points -> R.Point { x = "x"; y = "y" }
-  | _ -> R.Box { min_x = "min_x"; min_y = "min_y"; max_x = "max_x"; max_y = "max_y" }
+  | _ ->
+      R.Box
+        { min_x = "min_x"; min_y = "min_y"; max_x = "max_x"; max_y = "max_y" }
 
 let geometry = function
   | Points -> R.Points { x = "x"; y = "y" }
   | Lines -> R.Lines { xs = "xs"; ys = "ys" }
-  | Polygons -> R.Polygons { xs = "xs"; ys = "ys"; rings = "rings"; polygons = "polygons" }
+  | Polygons ->
+      R.Polygons
+        { xs = "xs"; ys = "ys"; rings = "rings"; polygons = "polygons" }
 
 (* Ring and polygon offsets of a multipolygon, as in the feature tables. *)
 let offsets s =
@@ -256,13 +277,14 @@ let brute_nearest ~kx features ~k (x, y) =
 
 let contains x y = function
   | Pt (x', y') -> x = x' && y = y'
-  | Ln l ->
+  | Ln l -> (
       let rec go = function
-        | (ax, ay) :: ((bx, by) :: _ as rest) -> Pred.on_segment x y ax ay bx by || go rest
+        | (ax, ay) :: ((bx, by) :: _ as rest) ->
+            Pred.on_segment x y ax ay bx by || go rest
         | [ (ax, ay) ] -> ax = x && ay = y
         | [] -> false
       in
-      (match l with [ _ ] -> go l | _ -> go l)
+      match l with [ _ ] -> go l | _ -> go l)
   | Pg p ->
       List.exists
         (fun poly ->
@@ -280,7 +302,13 @@ let gen_point rows =
   let shapes = Array.of_list (List.map (fun (_, _, s) -> s) rows) in
   G.(
     oneof_weighted
-      ([ (2, map2 (fun x y -> (base_x + x, base_y + y)) (int_range (-1000) (span + 1000)) (int_range (-1000) (span + 1000))) ]
+      ([
+         ( 2,
+           map2
+             (fun x y -> (base_x + x, base_y + y))
+             (int_range (-1000) (span + 1000))
+             (int_range (-1000) (span + 1000)) );
+       ]
       @
       if shapes = [||] then []
       else
@@ -301,11 +329,23 @@ let gen_point rows =
 let gen_box rows =
   G.(
     map2
-      (fun (x, y) (w, h) -> { R.min_x = x - w; min_y = y - h; max_x = x + w; max_y = y + h })
+      (fun (x, y) (w, h) ->
+        { R.min_x = x - w; min_y = y - h; max_x = x + w; max_y = y + h })
       (gen_point rows)
-      (oneof_list [ (0, 0); (10, 10); (500, 300); (5000, 5000); (60_000, 40_000); (span, span) ]))
+      (oneof_list
+         [
+           (0, 0);
+           (10, 10);
+           (500, 300);
+           (5000, 5000);
+           (60_000, 40_000);
+           (span, span);
+         ]))
 
-type query = Search of R.box | Nearest of int * float * (int * int) | At of int * int
+type query =
+  | Search of R.box
+  | Nearest of int * float * (int * int)
+  | At of int * int
 
 let gen_query rows =
   G.(
@@ -340,7 +380,16 @@ let gen_case =
     oneof_list [ 2; 4; 16; 256 ] >>= fun fanout ->
     (* Sizes around the boundaries: 0, 1, B and B + 1 leaf pages, ... *)
     oneof_list
-      [ 0; 1; 2; leaf_rows; leaf_rows + 1; fanout * leaf_rows; (fanout * leaf_rows) + 1; -1 ]
+      [
+        0;
+        1;
+        2;
+        leaf_rows;
+        leaf_rows + 1;
+        fanout * leaf_rows;
+        (fanout * leaf_rows) + 1;
+        -1;
+      ]
     >>= fun n ->
     (if n < 0 then int_range 0 700 else return (min n 1500)) >>= fun n ->
     gen_shapes kind n >>= fun shapes ->
@@ -360,60 +409,82 @@ let gen_case =
 
 let print_case c =
   Printf.sprintf "%s, %d rows%s, leaf_rows %d, fanout %d, %s, %s"
-    (match c.kind with Points -> "points" | Lines -> "lines" | Polygons -> "polygons")
+    (match c.kind with
+    | Points -> "points"
+    | Lines -> "lines"
+    | Polygons -> "polygons")
     (List.length c.shapes)
     (if c.sorted then "" else " (not sorted)")
     c.leaf_rows c.fanout
     (match c.oversize with
     | R.No_tiers -> "no tiers"
-    | R.Tiers { factor; ratio; count } -> Printf.sprintf "tiers %g %d %d" factor ratio count)
-    (match c.storage with None -> "in memory" | Some g -> Printf.sprintf "row groups of %d" g)
+    | R.Tiers { factor; ratio; count } ->
+        Printf.sprintf "tiers %g %d %d" factor ratio count)
+    (match c.storage with
+    | None -> "in memory"
+    | Some g -> Printf.sprintf "row groups of %d" g)
 
 let show_ids a = String.concat " " (Array.to_list (Array.map string_of_int a))
 
 let with_table c f =
   let rows = make_rows ~sorted:c.sorted c.shapes in
-  let sorted_by, unique = if c.sorted then (Exprs.[ T.hilbert; T.osm_id ], Exprs.[ T.osm_id ]) else (Exprs.[], Exprs.[ T.osm_id ]) in
+  let sorted_by, unique =
+    if c.sorted then (Exprs.[ T.hilbert; T.osm_id ], Exprs.[ T.osm_id ])
+    else (Exprs.[], Exprs.[ T.osm_id ])
+  in
   with_dir (fun dir ->
       let table =
         match c.storage with
         | None -> Table.build ~sorted_by ~unique T.def (table_values rows)
         | Some rgs ->
             let db = Db.create (Filename.concat dir "db") in
-            let w = Db.Writer.create ~sorted_by ~unique ~row_group_size:rgs db "t" T.def in
+            let w =
+              Db.Writer.create ~sorted_by ~unique ~row_group_size:rgs db "t"
+                T.def
+            in
             Db.Writer.add w (table_values rows);
             Db.Writer.commit w;
             Db.table db "t" ~def:T.def
       in
       let file = Filename.concat dir "index" in
       let info =
-        R.build ~leaf_rows:c.leaf_rows ~fanout:c.fanout ~oversize:c.oversize ~file table
-          ~box:(box_columns c.kind) ~geometry:(geometry c.kind)
+        R.build ~leaf_rows:c.leaf_rows ~fanout:c.fanout ~oversize:c.oversize
+          ~file table ~box:(box_columns c.kind) ~geometry:(geometry c.kind)
       in
       f rows table (R.open_ ~file table) info file)
 
 let fail fmt = QCheck.Test.fail_reportf fmt
 
 let queries_test =
-  QCheck.Test.make ~name:"rtree: search, nearest and at equal brute force" ~count:250
-    (QCheck.make ~print:print_case gen_case)
-    (fun c ->
+  QCheck.Test.make ~name:"rtree: search, nearest and at equal brute force"
+    ~count:250 (QCheck.make ~print:print_case gen_case) (fun c ->
       with_table c (fun rows table t _ _ ->
-          let features = Array.of_list (List.map (fun (_, _, s) -> feature s) rows) in
+          let features =
+            Array.of_list (List.map (fun (_, _, s) -> feature s) rows)
+          in
           List.iter
             (function
               | Search q ->
-                  let expected = brute_search rows q and actual = R.search t q in
+                  let expected = brute_search rows q
+                  and actual = R.search t q in
                   if expected <> actual then
-                    fail "search (%d,%d)-(%d,%d): expected %s, got %s" q.min_x q.min_y q.max_x
-                      q.max_y (show_ids expected) (show_ids actual);
+                    fail "search (%d,%d)-(%d,%d): expected %s, got %s" q.min_x
+                      q.min_y q.max_x q.max_y (show_ids expected)
+                      (show_ids actual);
                   (* The same rows as a query. *)
                   let ids =
                     Q.to_rows (R.within t q |> Q.select [ T.osm_id ])
-                    |> List.map (function [ Value.Int i ] -> i | _ -> assert false)
+                    |> List.map (function
+                      | [ Value.Int i ] -> i
+                      | _ -> assert false)
                   in
                   let expected_ids =
-                    Array.to_list (Array.map (fun i -> let _, id, _ = List.nth rows i in id) expected)
+                    Array.to_list
+                      (Array.map
+                         (fun i ->
+                           let _, id, _ = List.nth rows i in
+                           id)
+                         expected)
                   in
                   if ids <> expected_ids then fail "within: different rows"
               | Nearest (k, kx, p) ->
@@ -421,14 +492,17 @@ let queries_test =
                   let actual = R.nearest ~kx t ~k p in
                   if expected <> actual then
                     let show l =
-                      String.concat " " (List.map (fun (i, d) -> Printf.sprintf "%d:%h" i d) l)
+                      String.concat " "
+                        (List.map (fun (i, d) -> Printf.sprintf "%d:%h" i d) l)
                     in
-                    fail "nearest k=%d kx=%g (%d,%d): expected %s, got %s" k kx (fst p) (snd p)
-                      (show expected) (show actual)
+                    fail "nearest k=%d kx=%g (%d,%d): expected %s, got %s" k kx
+                      (fst p) (snd p) (show expected) (show actual)
               | At (x, y) ->
-                  let expected = brute_at rows (x, y) and actual = R.at t (x, y) in
+                  let expected = brute_at rows (x, y)
+                  and actual = R.at t (x, y) in
                   if expected <> actual then
-                    fail "at (%d,%d): expected %s, got %s" x y (show_ids expected) (show_ids actual))
+                    fail "at (%d,%d): expected %s, got %s" x y
+                      (show_ids expected) (show_ids actual))
             c.queries;
           ignore table;
           true))
@@ -437,8 +511,7 @@ let queries_test =
 
 let structure_test =
   QCheck.Test.make ~name:"rtree: file round trip and level structure" ~count:150
-    (QCheck.make ~print:print_case gen_case)
-    (fun c ->
+    (QCheck.make ~print:print_case gen_case) (fun c ->
       with_table c (fun rows _ t info _ ->
           let info' = R.info t in
           if info <> info' then fail "info differs after opening";
@@ -451,7 +524,8 @@ let structure_test =
               List.iteri
                 (fun l _ ->
                   if l > 0 then begin
-                    let parent = R.level t ~tier l and child = R.level t ~tier (l - 1) in
+                    let parent = R.level t ~tier l
+                    and child = R.level t ~tier (l - 1) in
                     Array.iteri
                       (fun j (b : R.box) ->
                         if b.min_x <= b.max_x then
@@ -460,9 +534,12 @@ let structure_test =
                               (Array.length parent > j / info.fanout
                               &&
                               let p = parent.(j / info.fanout) in
-                              p.min_x <= b.min_x && p.min_y <= b.min_y && b.max_x <= p.max_x
-                              && b.max_y <= p.max_y)
-                          then fail "tier %d level %d: box %d not inside its parent" tier l j)
+                              p.min_x <= b.min_x && p.min_y <= b.min_y
+                              && b.max_x <= p.max_x && b.max_y <= p.max_y)
+                          then
+                            fail
+                              "tier %d level %d: box %d not inside its parent"
+                              tier l j)
                       child
                   end)
                 levels)
@@ -475,7 +552,9 @@ let structure_test =
                  let p = leaves.(i / info.leaf_rows) in
                  if
                    max (x1 - x0) (y1 - y0) <= info.threshold
-                   && not (p.min_x <= x0 && p.min_y <= y0 && x1 <= p.max_x && y1 <= p.max_y)
+                   && not
+                        (p.min_x <= x0 && p.min_y <= y0 && x1 <= p.max_x
+                       && y1 <= p.max_y)
                  then fail "row %d outside its leaf page" i)
                rows);
           true))
@@ -486,7 +565,11 @@ let expect_invalid name f =
   | exception R.Invalid_index _ -> ()
 
 let corruption_test () =
-  let shapes = QCheck.Gen.generate1 ~rand:(Random.State.make [| 7 |]) (gen_shapes Polygons 3000) in
+  let shapes =
+    QCheck.Gen.generate1
+      ~rand:(Random.State.make [| 7 |])
+      (gen_shapes Polygons 3000)
+  in
   let c =
     {
       kind = Polygons;
@@ -503,7 +586,10 @@ let corruption_test () =
       let original = In_channel.with_open_bin file In_channel.input_all in
       let size = String.length original in
       assert (size mod 4096 = 0 && size > 4096 * 3);
-      let write s = Out_channel.with_open_bin file (fun oc -> Out_channel.output_string oc s) in
+      let write s =
+        Out_channel.with_open_bin file (fun oc ->
+            Out_channel.output_string oc s)
+      in
       let check name s =
         write s;
         expect_invalid name (fun () -> R.open_ ~file table)
@@ -522,7 +608,10 @@ let corruption_test () =
       List.iter
         (fun p ->
           let b = Bytes.of_string original in
-          Bytes.set b p (Char.chr ((Char.code original.[p] + 1 + Random.State.int rand 255) land 255));
+          Bytes.set b p
+            (Char.chr
+               ((Char.code original.[p] + 1 + Random.State.int rand 255)
+               land 255));
           check (Printf.sprintf "byte %d changed" p) (Bytes.to_string b))
         positions;
       write original;
@@ -530,14 +619,23 @@ let corruption_test () =
       (* Another table. *)
       let other = Table.slice table [ (0, Table.length table - 1) ] in
       expect_invalid "another table" (fun () -> R.open_ ~file other);
-      expect_invalid "missing file" (fun () -> R.open_ ~file:(file ^ ".missing") table))
+      expect_invalid "missing file" (fun () ->
+          R.open_ ~file:(file ^ ".missing") table))
 
 (* ---- Builder as queries ---- *)
 
 let level_queries_test =
-  QCheck.Test.make ~name:"rtree: levels built by engine queries equal the index's" ~count:60
+  QCheck.Test.make
+    ~name:"rtree: levels built by engine queries equal the index's" ~count:60
     (QCheck.make ~print:print_case
-       G.(gen_case >|= fun c -> { c with kind = (if c.kind = Points then Points else Lines); sorted = true; queries = [] }))
+       G.(
+         gen_case >|= fun c ->
+         {
+           c with
+           kind = (if c.kind = Points then Points else Lines);
+           sorted = true;
+           queries = [];
+         }))
     (fun c ->
       with_table c (fun _ table t info _ ->
           let box (r : Value.t list) =
@@ -545,21 +643,29 @@ let level_queries_test =
             | [ _; Value.Int a; Value.Int b; Value.Int c; Value.Int d ] ->
                 { R.min_x = a; min_y = b; max_x = c; max_y = d }
             | [ _; Value.Null; Value.Null; Value.Null; Value.Null ] ->
-                { R.min_x = 0x7fffffff; min_y = 0x7fffffff; max_x = -0x80000000; max_y = -0x80000000 }
+                {
+                  R.min_x = 0x7fffffff;
+                  min_y = 0x7fffffff;
+                  max_x = -0x80000000;
+                  max_y = -0x80000000;
+                }
             | _ -> fail "level row"
           in
           let _, levels = info.tiers.(0) in
           let q =
             ref
-              (L.leaf_level table ~order:[ T.hilbert; T.osm_id ] ~leaf_rows:info.leaf_rows
-                 ~box:(box_columns c.kind) ~threshold:info.threshold)
+              (L.leaf_level table ~order:[ T.hilbert; T.osm_id ]
+                 ~leaf_rows:info.leaf_rows ~box:(box_columns c.kind)
+                 ~threshold:info.threshold)
           in
           List.iteri
             (fun l _ ->
               if l > 0 then q := L.parent_level ~fanout:info.fanout !q;
               let from_queries = Array.of_list (List.map box (Q.to_rows !q)) in
-              if from_queries <> R.level t ~tier:0 l then fail "level %d differs" l;
-              if Plan.count (( = ) Plan.Sort) (Q.plan !q) <> 0 then fail "level %d sorts" l)
+              if from_queries <> R.level t ~tier:0 l then
+                fail "level %d differs" l;
+              if Plan.count (( = ) Plan.Sort) (Q.plan !q) <> 0 then
+                fail "level %d sorts" l)
             levels;
           true))
 
@@ -571,7 +677,8 @@ let unit name f =
 let () =
   QCheck_base_runner.run_tests_main
     [
-      unit "rtree: corrupted and truncated index files raise Invalid_index" corruption_test;
+      unit "rtree: corrupted and truncated index files raise Invalid_index"
+        corruption_test;
       structure_test;
       queries_test;
       level_queries_test;

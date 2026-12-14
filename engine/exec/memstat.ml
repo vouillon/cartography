@@ -14,8 +14,10 @@ let status () =
                | Some i -> (
                    let k = String.sub l 0 i in
                    let v () =
-                     Scanf.sscanf (String.sub l (i + 1) (String.length l - i - 1)) " %d" (fun kb ->
-                         kb * 1024)
+                     Scanf.sscanf
+                       (String.sub l (i + 1) (String.length l - i - 1))
+                       " %d"
+                       (fun kb -> kb * 1024)
                    in
                    match k with
                    | "RssAnon" -> anon := v ()
@@ -66,7 +68,8 @@ let track () =
 
 let peak () =
   sample ();
-  Mutex.protect lock (fun () -> { !peaks with reserved = max !peaks.reserved (Budget.peak ()) })
+  Mutex.protect lock (fun () ->
+      { !peaks with reserved = max !peaks.reserved (Budget.peak ()) })
 
 let reset_peak () =
   Budget.reset_peak ();
@@ -76,11 +79,15 @@ let reset_peak () =
 let gb n = float_of_int n /. 1e9
 
 let to_string u =
-  Printf.sprintf "anon %.2f GB (heap %.2f), file %.2f GB, shmem %.2f GB, budget %.2f GB" (gb u.anon)
-    (gb u.heap) (gb u.file) (gb u.shmem) (gb u.reserved)
+  Printf.sprintf
+    "anon %.2f GB (heap %.2f), file %.2f GB, shmem %.2f GB, budget %.2f GB"
+    (gb u.anon) (gb u.heap) (gb u.file) (gb u.shmem) (gb u.reserved)
 
 let over_budget () =
   String.concat ", "
     (List.map
-       (fun (site, over, count) -> Printf.sprintf "%s +%.2f GB (%dx)" site (float_of_int over /. 1e9) count)
+       (fun (site, over, count) ->
+         Printf.sprintf "%s +%.2f GB (%dx)" site
+           (float_of_int over /. 1e9)
+           count)
        (Budget.over_budget ()))

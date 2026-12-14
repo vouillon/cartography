@@ -1,5 +1,6 @@
-(** Errors in queries, detected when the plan is built (unknown or ambiguous columns, type
-    mismatches, ...) or when declared table properties do not hold. *)
+(** Errors in queries, detected when the plan is built (unknown or ambiguous
+    columns, type mismatches, ...) or when declared table properties do not
+    hold. *)
 
 exception Error of string
 

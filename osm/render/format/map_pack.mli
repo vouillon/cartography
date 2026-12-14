@@ -21,35 +21,39 @@
     v}
 
     {b Coordinates.} Web Mercator metres ({!Mercator}) relative to the origin
-    [(origin_x, origin_y)], the rounded centre of the frame's extent, stored as [float32]. The
-    farthest coordinates of the slice's extracts are 34 km from the origin (the maritime
-    boundary of Monaco) and 61 km (the Rhine, north of Liechtenstein; [osmq render-pack]
-    prints this figure): below 2{^16} m, so the float32 spacing is at most
-    [2{^16-24}] m = 3.9 mm, a fortieth of a pixel at zoom 20 (0.15 Mercator metre per
-    pixel), and finer near the origin, where the data is. The client keeps the camera
-    relative to the same origin in float64 and passes only differences of the order of
-    the extent to the GPU. Larger regions (M6b) need one origin per chunk.
+    [(origin_x, origin_y)], the rounded centre of the frame's extent, stored as
+    [float32]. The farthest coordinates of the slice's extracts are 34 km from
+    the origin (the maritime boundary of Monaco) and 61 km (the Rhine, north of
+    Liechtenstein; [osmq render-pack] prints this figure): below 2{^ 16} m, so
+    the float32 spacing is at most [2{^16-24}] m = 3.9 mm, a fortieth of a pixel
+    at zoom 20 (0.15 Mercator metre per pixel), and finer near the origin, where
+    the data is. The client keeps the camera relative to the same origin in
+    float64 and passes only differences of the order of the extent to the GPU.
+    Larger regions (M6b) need one origin per chunk.
 
-    {b Batches} are the draw calls, in drawing order (increasing [z], each one a layer of
-    a style class): the style table compiled to what the client needs, so that the client
-    has no style of its own.
+    {b Batches} are the draw calls, in drawing order (increasing [z], each one a
+    layer of a style class): the style table compiled to what the client needs,
+    so that the client has no style of its own.
     - [kind] 0 (triangles): indices [first .. first + count - 1] of [fill_idx].
-    - [kind] 1 (segments): points [first .. first + count - 1] of [line_xy], drawn as the
-      [count - 1] segments between consecutive points; a segment touching a break point is
-      not drawn. The stroke is [width_px] wide ({!width_px}) with round joins and caps.
-    - [pass]: 0 fill, 1 outline (a stroke along the rings of an area class), 2 casing, 3
-      inline (road casing: the same lines drawn twice, wider and darker first; the
-      style puts every road casing below every road inline, so junctions merge).
-    - [pass] 4 (arrows, chunked maps only, {!Map_manifest}): one-way arrows along the
-      lines of a layer; never in a pack.
-    - [min_zoom]: the batch is not drawn below this zoom; with [fade_zoom] above it, it
-      fades in between ({!opacity}). [fade_zoom] was 0 in packs built before it (no fade).
+    - [kind] 1 (segments): points [first .. first + count - 1] of [line_xy],
+      drawn as the [count - 1] segments between consecutive points; a segment
+      touching a break point is not drawn. The stroke is [width_px] wide
+      ({!width_px}) with round joins and caps.
+    - [pass]: 0 fill, 1 outline (a stroke along the rings of an area class), 2
+      casing, 3 inline (road casing: the same lines drawn twice, wider and
+      darker first; the style puts every road casing below every road inline, so
+      junctions merge).
+    - [pass] 4 (arrows, chunked maps only, {!Map_manifest}): one-way arrows
+      along the lines of a layer; never in a pack.
+    - [min_zoom]: the batch is not drawn below this zoom; with [fade_zoom] above
+      it, it fades in between ({!opacity}). [fade_zoom] was 0 in packs built
+      before it (no fade).
 
-    All batches of a class share its geometry: its triangles and its lines are contiguous
-    ranges, and features are in Hilbert order within a class. *)
+    All batches of a class share its geometry: its triangles and its lines are
+    contiguous ranges, and features are in Hilbert order within a class. *)
 
 type colour = { r : float; g : float; b : float; a : float }
-(** Components in [\[0, 1\]], not premultiplied. *)
+(** Components in [[0, 1]], not premultiplied. *)
 
 type width = {
   metres : float;  (** Ground metres; 0 for a constant pixel width. *)
@@ -66,11 +70,20 @@ type paint = {
   extra_px : float;  (** Added to the clamped width: a casing's two borders. *)
   min_zoom : float;
   fade_zoom : float;
-      (** The zoom at which the layer is fully opaque: its opacity ramps from 0 at
-          [min_zoom] (buildings fade in instead of popping); at or below [min_zoom], none. *)
+      (** The zoom at which the layer is fully opaque: its opacity ramps from 0
+          at [min_zoom] (buildings fade in instead of popping); at or below
+          [min_zoom], none. *)
 }
 
-type batch = { cls : int; kind : kind; pass : pass; z : int; first : int; count : int; paint : paint }
+type batch = {
+  cls : int;
+  kind : kind;
+  pass : pass;
+  z : int;
+  first : int;
+  count : int;
+  paint : paint;
+}
 
 type frame = {
   origin_x : float;
@@ -79,9 +92,10 @@ type frame = {
   min_y : float;
   max_x : float;
   max_y : float;
-      (** The extent of the bulk of the data, relative to the origin: what the client
-          frames initially. Features may lie outside it (the build trims the outermost
-          0.1% of the filled areas, see [Osm_render.Build.extent]). *)
+      (** The extent of the bulk of the data, relative to the origin: what the
+          client frames initially. Features may lie outside it (the build trims
+          the outermost 0.1% of the filled areas, see
+          [Osm_render.Build.extent]). *)
   units_per_metre : float;  (** {!Mercator.units_per_metre} at the origin. *)
 }
 
@@ -108,9 +122,10 @@ val is_break : float -> bool
 (** [abs x > 1e29]. *)
 
 val x_of_lon : frame -> int -> float
-(** A longitude in 10{^-7} degree (OSM fixed point) to [x] in the frame: Mercator metres
-    from the origin. The one projection of the build side: the map pack and the routing
-    pack ({!Route_pack}) both use it, so a route overlays the map exactly. *)
+(** A longitude in 10{^ -7} degree (OSM fixed point) to [x] in the frame:
+    Mercator metres from the origin. The one projection of the build side: the
+    map pack and the routing pack ({!Route_pack}) both use it, so a route
+    overlays the map exactly. *)
 
 val y_of_lat : frame -> int -> float
 val project : frame -> lon:int -> lat:int -> float * float
@@ -118,12 +133,14 @@ val project : frame -> lon:int -> lat:int -> float * float
 val frame_floats : frame -> float array
 (** The 8 values of the [frame] section. *)
 
-val frame_of_floats : (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> frame
+val frame_of_floats :
+  (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> frame
 (** @raise Container.Format_error if fewer than 7 values. *)
 
 val width_px : frame -> paint -> zoom:float -> float
-(** The width of a stroke in CSS pixels: [metres] converted to pixels at the zoom (or 0
-    when [metres = 0]), clamped to [\[min_px, max_px\]], plus [extra_px]. *)
+(** The width of a stroke in CSS pixels: [metres] converted to pixels at the
+    zoom (or 0 when [metres = 0]), clamped to [[min_px, max_px]], plus
+    [extra_px]. *)
 
 val opacity : paint -> zoom:float -> float
 (** The fade factor at a zoom (at or above [min_zoom]): 1 without a fade. *)
@@ -131,19 +148,19 @@ val opacity : paint -> zoom:float -> float
 val to_bytes : t -> bytes
 
 val read : ?indices:bool -> Container.source -> t
-(** Reads and {!check}s a pack (with [?indices] as for {!check}). The arrays are those of the source (in place when the
-    source allows it).
+(** Reads and {!check}s a pack (with [?indices] as for {!check}). The arrays are
+    those of the source (in place when the source allows it).
     @raise Container.Format_error *)
 
 val check : ?indices:bool -> t -> unit
-(** Section sizes, triangle indices within [fill_xy] (unless [~indices:false]: a WebGL
-    client may skip that scan, since WebGL itself rejects out-of-range indices at draw
-    time), batch ranges within their buffers,
-    class ids within [classes], batches sorted by [z], the casing of a class before its
-    inline.
+(** Section sizes, triangle indices within [fill_xy] (unless [~indices:false]: a
+    WebGL client may skip that scan, since WebGL itself rejects out-of-range
+    indices at draw time), batch ranges within their buffers, class ids within
+    [classes], batches sorted by [z], the casing of a class before its inline.
     @raise Container.Format_error otherwise. *)
 
 val triangles : t -> int
+
 val segments : t -> int
 (** Drawable segments of [line_xy] (not touching a break point). *)
 

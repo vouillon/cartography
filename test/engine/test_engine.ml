@@ -63,7 +63,8 @@ let build_b ?sorted_by ?unique rows =
 (* A table whose rows are first sorted by [keys] (positions), declared so. *)
 let sorted_table build columns keys rows =
   let rows = R.sort_by keys rows in
-  (rows, build ~sorted_by:(Exprs.of_list (List.map (List.nth columns) keys)) rows)
+  ( rows,
+    build ~sorted_by:(Exprs.of_list (List.map (List.nth columns) keys)) rows )
 
 (* ---- Generators ---- *)
 
@@ -88,19 +89,28 @@ let gen_k1 =
   nullable (fun st -> if dense () then wide st else small st)
 
 let gen_k2 =
-  nullable G.(map (fun s -> Value.String s) (oneof_list [ "x"; "y"; "z"; ""; "highway" ]))
+  nullable
+    G.(
+      map
+        (fun s -> Value.String s)
+        (oneof_list [ "x"; "y"; "z"; ""; "highway" ]))
 
 let gen_v =
   let small = G.(map (fun i -> Value.Int i) (int_range (-20) 20)) in
   let wide =
     G.(
       oneof_weighted
-        [ (3, small); (1, map (fun i -> Value.Int i) int); (1, map (fun i -> Value.Int wide_ints.(i)) (int_range 0 6)) ])
+        [
+          (3, small);
+          (1, map (fun i -> Value.Int i) int);
+          (1, map (fun i -> Value.Int wide_ints.(i)) (int_range 0 6));
+        ])
   in
   nullable (fun st -> if dense () then wide st else small st)
 
 let gen_f =
-  nullable G.(map (fun x -> Value.Float x) (oneof_list [ 0.5; -1.; 2.25; 0.; 1e10 ]))
+  nullable
+    G.(map (fun x -> Value.Float x) (oneof_list [ 0.5; -1.; 2.25; 0.; 1e10 ]))
 
 let gen_l =
   G.(
@@ -110,15 +120,25 @@ let gen_l =
 
 let gen_size =
   let default =
-    G.(oneof_weighted [ (1, return 0); (1, return 1); (4, int_range 2 12); (3, int_range 13 40) ])
+    G.(
+      oneof_weighted
+        [
+          (1, return 0); (1, return 1); (4, int_range 2 12); (3, int_range 13 40);
+        ])
   in
-  let dense = G.(oneof_weighted [ (1, return 1); (2, int_range 2 40); (2, int_range 41 300) ]) in
+  let dense =
+    G.(
+      oneof_weighted
+        [ (1, return 1); (2, int_range 2 40); (2, int_range 41 300) ])
+  in
   fun st -> if !profile = Dense then dense st else default st
 
-let gen_a_rows = G.(list_size gen_size (flatten_list [ gen_k1; gen_k2; gen_v; gen_f ]))
+let gen_a_rows =
+  G.(list_size gen_size (flatten_list [ gen_k1; gen_k2; gen_v; gen_f ]))
 
 let gen_b_rows =
-  G.(list_size gen_size (flatten_list [ gen_k1; gen_k2; gen_v; nullable gen_l ]))
+  G.(
+    list_size gen_size (flatten_list [ gen_k1; gen_k2; gen_v; nullable gen_l ]))
 
 let gen_batch_size = G.oneof_list [ 1; 2; 3; 7; 4096 ]
 
@@ -132,8 +152,8 @@ let arb gen print = QCheck.make gen ~print
 
 let check_rows ~name expected actual =
   if expected <> actual then
-    QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name (show_rows expected)
-      (show_rows actual)
+    QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name
+      (show_rows expected) (show_rows actual)
   else true
 
 (* Value lists compare with [=] safely: no NaN is generated. *)
@@ -174,7 +194,11 @@ let rec gen_iexpr n =
   if n = 0 then
     G.(
       oneof_weighted
-        [ (1, map (fun i -> Const i) (int_range (-3) 3)); (2, return V); (1, return K1) ])
+        [
+          (1, map (fun i -> Const i) (int_range (-3) 3));
+          (2, return V);
+          (1, return K1);
+        ])
   else
     G.(
       oneof_weighted
@@ -251,19 +275,27 @@ let rec gen_bexpr n =
       oneof_weighted
         [
           (2, leaf);
-          (1, map2 (fun a b -> And (a, b)) (gen_bexpr (n / 2)) (gen_bexpr (n / 2)));
-          (1, map2 (fun a b -> Or (a, b)) (gen_bexpr (n / 2)) (gen_bexpr (n / 2)));
+          ( 1,
+            map2 (fun a b -> And (a, b)) (gen_bexpr (n / 2)) (gen_bexpr (n / 2))
+          );
+          ( 1,
+            map2 (fun a b -> Or (a, b)) (gen_bexpr (n / 2)) (gen_bexpr (n / 2))
+          );
           (1, map (fun a -> Not a) (gen_bexpr (n / 2)));
         ])
 
 let rec bexpr_to_string = function
-  | Lt (a, b) -> Printf.sprintf "(%s < %s)" (iexpr_to_string a) (iexpr_to_string b)
-  | Eq (a, b) -> Printf.sprintf "(%s = %s)" (iexpr_to_string a) (iexpr_to_string b)
+  | Lt (a, b) ->
+      Printf.sprintf "(%s < %s)" (iexpr_to_string a) (iexpr_to_string b)
+  | Eq (a, b) ->
+      Printf.sprintf "(%s = %s)" (iexpr_to_string a) (iexpr_to_string b)
   | K2_is s -> Printf.sprintf "(k2 = %S)" s
   | K2_lt s -> Printf.sprintf "(k2 < %S)" s
   | Null_v -> "is_null v"
-  | And (a, b) -> Printf.sprintf "(%s && %s)" (bexpr_to_string a) (bexpr_to_string b)
-  | Or (a, b) -> Printf.sprintf "(%s || %s)" (bexpr_to_string a) (bexpr_to_string b)
+  | And (a, b) ->
+      Printf.sprintf "(%s && %s)" (bexpr_to_string a) (bexpr_to_string b)
+  | Or (a, b) ->
+      Printf.sprintf "(%s || %s)" (bexpr_to_string a) (bexpr_to_string b)
   | Not a -> Printf.sprintf "not %s" (bexpr_to_string a)
 
 let rec engine_bexpr = function
@@ -283,9 +315,12 @@ let rec ref_bexpr row = function
   | Eq (a, b) ->
       Option.bind (ref_iexpr row a) (fun x ->
           Option.map (fun y -> x = y) (ref_iexpr row b))
-  | K2_is s -> ( match R.get row 1 with Value.String x -> Some (x = s) | _ -> None)
+  | K2_is s -> (
+      match R.get row 1 with Value.String x -> Some (x = s) | _ -> None)
   | K2_lt s -> (
-      match R.get row 1 with Value.String x -> Some (String.compare x s < 0) | _ -> None)
+      match R.get row 1 with
+      | Value.String x -> Some (String.compare x s < 0)
+      | _ -> None)
   | Null_v -> Some (R.get row 2 = Value.Null)
   | And (a, b) -> (
       match (ref_bexpr row a, ref_bexpr row b) with
@@ -307,7 +342,8 @@ let filter_test =
     (fun (rows, p, batch_size) ->
       let expected = List.filter (fun r -> ref_bexpr r p = Some true) rows in
       check_rows ~name:"filter" expected
-        (Q.to_rows ~batch_size (Q.scan (build_a rows) |> Q.filter (engine_bexpr p))))
+        (Q.to_rows ~batch_size
+           (Q.scan (build_a rows) |> Q.filter (engine_bexpr p))))
 
 let value_of_int = function Some i -> Value.Int i | None -> Value.Null
 let value_of_bool = function Some b -> Value.Bool b | None -> Value.Null
@@ -316,8 +352,8 @@ let compute_test =
   test "with_column, select: random expressions"
     G.(quad gen_a_rows (gen_iexpr 6) (gen_bexpr 3) gen_batch_size)
     (fun (rows, e, p, bs) ->
-      Printf.sprintf "batch=%d %s %s\n%s" bs (iexpr_to_string e) (bexpr_to_string p)
-        (show_rows rows))
+      Printf.sprintf "batch=%d %s %s\n%s" bs (iexpr_to_string e)
+        (bexpr_to_string p) (show_rows rows))
     (fun (rows, e, p, batch_size) ->
       let q =
         Q.scan (build_a rows)
@@ -329,7 +365,8 @@ let compute_test =
                engine_bexpr p |> as_ "p";
                A.k2;
                E.coalesce A.v (E.int 100) |> as_ "c";
-               E.(if_ (A.v > int 0) ~then_:(null Type.int) ~else_:A.v) |> as_ "n";
+               E.(if_ (A.v > int 0) ~then_:(null Type.int) ~else_:A.v)
+               |> as_ "n";
              ]
       in
       let expected =
@@ -340,7 +377,9 @@ let compute_test =
               value_of_bool (ref_bexpr r p);
               R.get r 1;
               (match R.get r 2 with Value.Null -> Value.Int 100 | v -> v);
-              (match R.get r 2 with Value.Int x when x > 0 -> Value.Null | v -> v);
+              (match R.get r 2 with
+              | Value.Int x when x > 0 -> Value.Null
+              | v -> v);
             ])
       in
       check_rows ~name:"select" expected (Q.to_rows ~batch_size q))
@@ -357,7 +396,8 @@ let list_functions_test =
                E.list_length B.l |> as_ "n";
                E.list_min B.l |> as_ "lo";
                E.list_max B.l |> as_ "hi";
-               E.(if_ (B.w > int 0) ~then_:(to_float B.w) ~else_:(float 0.5)) |> as_ "x";
+               E.(if_ (B.w > int 0) ~then_:(to_float B.w) ~else_:(float 0.5))
+               |> as_ "x";
                E.list_append B.l B.w |> as_ "app";
              ]
       in
@@ -374,7 +414,9 @@ let list_functions_test =
                     x xs
             in
             [
-              (match l with Some l -> Value.Int (List.length l) | None -> Value.Null);
+              (match l with
+              | Some l -> Value.Int (List.length l)
+              | None -> Value.Null);
               ext (fun c -> c < 0);
               ext (fun c -> c > 0);
               (match R.get r 2 with
@@ -409,7 +451,8 @@ let order_by_test =
         Q.scan (build_a rows)
         |> Q.order_by (Exprs.of_list (List.map (List.nth a_columns) keys))
       in
-      check_rows ~name:"order_by" (R.sort_by keys rows) (Q.to_rows ~batch_size q))
+      check_rows ~name:"order_by" (R.sort_by keys rows)
+        (Q.to_rows ~batch_size q))
 
 (* ---- Joins ---- *)
 
@@ -439,7 +482,8 @@ let dedupe_on keys rows =
   List.rev
     (List.fold_left
        (fun acc r ->
-         if List.exists (fun r' -> R.compare_on keys r r' = 0) acc then acc else r :: acc)
+         if List.exists (fun r' -> R.compare_on keys r r' = 0) acc then acc
+         else r :: acc)
        [] rows)
 
 let make_input build columns layout keys rows =
@@ -448,15 +492,18 @@ let make_input build columns layout keys rows =
   | Unsorted -> (rows, build ?sorted_by:None ?unique:None rows)
   | By_keys ->
       sorted_table
-        (fun ~sorted_by rows -> build ?sorted_by:(Some sorted_by) ?unique:None rows)
+        (fun ~sorted_by rows ->
+          build ?sorted_by:(Some sorted_by) ?unique:None rows)
         columns keys rows
   | By_other ->
       sorted_table
-        (fun ~sorted_by rows -> build ?sorted_by:(Some sorted_by) ?unique:None rows)
+        (fun ~sorted_by rows ->
+          build ?sorted_by:(Some sorted_by) ?unique:None rows)
         columns [ 2 ] rows
   | Unique_sorted ->
       let rows = R.sort_by keys (dedupe_on keys rows) in
-      (rows, build ?sorted_by:(Some (exprs keys)) ?unique:(Some (exprs keys)) rows)
+      ( rows,
+        build ?sorted_by:(Some (exprs keys)) ?unique:(Some (exprs keys)) rows )
   | Unique_unsorted ->
       let rows = dedupe_on keys rows in
       (rows, build ?sorted_by:None ?unique:(Some (exprs keys)) rows)
@@ -478,8 +525,8 @@ let kind_name = function
 let join_test =
   test ~count:500 "join: all kinds, key sets and input orders" gen_join
     (fun (a, b, kind, _, _, (bs, filtered)) ->
-      Printf.sprintf "%s batch=%d filtered=%b\na:\n%s\nb:\n%s" (kind_name kind) bs filtered
-        (show_rows a) (show_rows b))
+      Printf.sprintf "%s batch=%d filtered=%b\na:\n%s\nb:\n%s" (kind_name kind)
+        bs filtered (show_rows a) (show_rows b))
     (fun (a, b, kind, keys, (la, lb), (batch_size, filtered)) ->
       let pos = key_positions keys in
       let a, ta = make_input build_a a_columns la pos a in
@@ -487,7 +534,10 @@ let join_test =
       (* Optionally, a filter on the left input: its batches then have a selection. *)
       let a, left =
         if filtered then
-          ( List.filter (fun r -> match R.get r 2 with Value.Int v -> v > 0 | _ -> false) a,
+          ( List.filter
+              (fun r ->
+                match R.get r 2 with Value.Int v -> v > 0 | _ -> false)
+              a,
             Q.scan ta |> Q.filter E.(A.v > int 0) )
         else (a, Q.scan ta)
       in
@@ -502,8 +552,12 @@ let join_test =
       let expected = R.join kind ~lkeys:pos ~rkeys:pos ~right_width:4 a b in
       check_bags ~name:"join" expected (Q.to_rows ~batch_size q)
       (* A lookup join keeps the left order, as the reference does. *)
-      && (Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 0
-         || check_rows ~name:"lookup join order" expected (Q.to_rows ~batch_size q)))
+      && (Plan.count
+            (function Plan.Lookup_join _ -> true | _ -> false)
+            (Q.plan q)
+          = 0
+         || check_rows ~name:"lookup join order" expected
+              (Q.to_rows ~batch_size q)))
 
 let self_join_test =
   test "join: self-join through an alias"
@@ -532,12 +586,15 @@ let left_join_nulls_test =
       let ta = build_a a and tb = build_b b in
       let via_left =
         Q.scan ta
-        |> Q.left_join ~on:[ (A.k1, B.k1) ] (Q.scan tb |> Q.filter E.(not (is_null B.k1)))
+        |> Q.left_join
+             ~on:[ (A.k1, B.k1) ]
+             (Q.scan tb |> Q.filter E.(not (is_null B.k1)))
         |> Q.filter (E.is_null B.k1)
         |> Q.select [ A.k1; A.k2; A.v; A.f ]
       in
       let anti = Q.scan ta |> Q.anti_join ~on:[ (A.k1, B.k1) ] (Q.scan tb) in
-      check_bags ~name:"anti" (Q.to_rows ~batch_size anti)
+      check_bags ~name:"anti"
+        (Q.to_rows ~batch_size anti)
         (Q.to_rows ~batch_size via_left))
 
 (* ---- Group by ---- *)
@@ -565,7 +622,8 @@ let ref_weighted rows =
   Value.Int
     (List.fold_left ( + ) 0
        (List.mapi
-          (fun i r -> match R.get r 2 with Value.Int x -> (i + 1) * x | _ -> 0)
+          (fun i r ->
+            match R.get r 2 with Value.Int x -> (i + 1) * x | _ -> 0)
           rows))
 
 let ref_concat = function
@@ -610,7 +668,8 @@ let ref_aggs =
       max 3;
       sum_float 3;
       list 1;
-      (fun rs -> match first 2 rs with Value.Int x -> Value.Int (2 * x) | v -> v);
+      (fun rs ->
+        match first 2 rs with Value.Int x -> Value.Int (2 * x) | v -> v);
       ref_weighted;
       ref_concat;
     ]
@@ -627,7 +686,9 @@ let group_by_test =
         (show_rows rows))
     (fun (rows, keys, layout, batch_size) ->
       let rows, t =
-        make_input build_a a_columns (if keys = [] then Unsorted else layout) keys rows
+        make_input build_a a_columns
+          (if keys = [] then Unsorted else layout)
+          keys rows
       in
       let key_exprs = Exprs.of_list (List.map (List.nth a_columns) keys) in
       let q = Q.scan t |> Q.group_by key_exprs all_aggs in
@@ -650,7 +711,9 @@ let group_by_left_join_test =
         Q.scan (build_a a)
         |> Q.left_join ~on:[ (A.k1, B.k1) ] (Q.scan (build_b b))
         |> Q.group_by [ B.w ]
-             [ Agg.count; Agg.sum A.v; Agg.min B.k2; Agg.max B.l |> as_ "max_l" ]
+             [
+               Agg.count; Agg.sum A.v; Agg.min B.k2; Agg.max B.l |> as_ "max_l";
+             ]
       in
       let joined = R.join R.Left ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a b in
       let expected = R.group_by [ 6 ] R.[ count; sum 2; min 5; max 7 ] joined in
@@ -670,7 +733,6 @@ let distinct_test =
         (R.distinct (List.map (fun r -> [ R.get r 0; R.get r 1 ]) rows))
         (Q.to_rows ~batch_size narrow)
       && check_bags ~name:"wide" (R.distinct rows) (Q.to_rows ~batch_size wide))
-
 
 let sorts q = Plan.count (( = ) Plan.Sort) (Q.plan q)
 
@@ -713,13 +775,16 @@ let ref_win_funcs =
       Running_count
         {
           exclusive = false;
-          cond = (fun r -> match get r 2 with Value.Int x -> Some (x > 0) | _ -> None);
+          cond =
+            (fun r ->
+              match get r 2 with Value.Int x -> Some (x > 0) | _ -> None);
         };
       Running_count
         {
           exclusive = true;
           cond =
-            (fun r -> match get r 1 with Value.String s -> Some (s = "x") | _ -> None);
+            (fun r ->
+              match get r 1 with Value.String s -> Some (s = "x") | _ -> None);
         };
       Lag 1;
       Lead 3;
@@ -727,10 +792,13 @@ let ref_win_funcs =
     ]
 
 let window_test =
-  test ~count:500 "window: all functions, partitions, input orders, upstream filter"
+  test ~count:500
+    "window: all functions, partitions, input orders, upstream filter"
     G.(
       quad gen_a_rows (oneof_list win_choices)
-        (pair (oneof_list [ Unsorted; By_keys; Unique_sorted; Unique_unsorted ]) bool)
+        (pair
+           (oneof_list [ Unsorted; By_keys; Unique_sorted; Unique_unsorted ])
+           bool)
         gen_batch_size)
     (fun (rows, k, _, bs) ->
       Printf.sprintf "batch=%d within=%s order=%s\n%s" bs
@@ -748,14 +816,22 @@ let window_test =
             let rows = R.sort_by (within @ order) rows in
             ( rows,
               build_a
-                ~sorted_by:(Exprs.of_list (List.map (List.nth a_columns) (within @ order)))
+                ~sorted_by:
+                  (Exprs.of_list
+                     (List.map (List.nth a_columns) (within @ order)))
                 ~unique:[ A.k1; A.v ] rows )
       in
       let keep r = match R.get r 2 with Value.Int 3 -> false | _ -> true in
       let input = Q.scan t in
-      let input = if filtered then input |> Q.filter E.(coalesce A.v (int 0) <> int 3) else input in
+      let input =
+        if filtered then input |> Q.filter E.(coalesce A.v (int 0) <> int 3)
+        else input
+      in
       let exprs l = Exprs.of_list (List.map (List.nth a_columns) l) in
-      let q = input |> Q.window ~within:(exprs within) ~order_by:(exprs order) win_funcs in
+      let q =
+        input
+        |> Q.window ~within:(exprs within) ~order_by:(exprs order) win_funcs
+      in
       let expected =
         R.window ~within ~order ref_win_funcs
           (if filtered then List.filter keep rows else rows)
@@ -778,7 +854,10 @@ let window_order_test =
              [ Win.running_count E.(A.k2 = string "x") |> as_ "seg" ]
       in
       let grouped =
-        w |> Q.group_by [ A.k1; col "seg" ] [ Agg.count; Agg.list A.v |> as_ "vs" ]
+        w
+        |> Q.group_by
+             [ A.k1; col "seg" ]
+             [ Agg.count; Agg.list A.v |> as_ "vs" ]
       in
       let reordered = w |> Q.order_by [ A.k1; A.v ] in
       let windowed =
@@ -789,7 +868,9 @@ let window_order_test =
                 exclusive = false;
                 cond =
                   (fun r ->
-                    match R.get r 1 with Value.String s -> Some (s = "x") | _ -> None);
+                    match R.get r 1 with
+                    | Value.String s -> Some (s = "x")
+                    | _ -> None);
               };
           ]
           rows
@@ -807,17 +888,20 @@ let window_order_test =
 let limit_test =
   test "limit: first rows, after a sort, upstream of a group_by"
     G.(triple gen_a_rows (int_range 0 15) gen_batch_size)
-    (fun (rows, n, bs) -> Printf.sprintf "batch=%d n=%d\n%s" bs n (show_rows rows))
+    (fun (rows, n, bs) ->
+      Printf.sprintf "batch=%d n=%d\n%s" bs n (show_rows rows))
     (fun (rows, n, batch_size) ->
       let t = build_a rows in
       let first l = List.filteri (fun i _ -> i < n) l in
-      check_rows ~name:"scan" (first rows) (Q.to_rows ~batch_size (Q.scan t |> Q.limit n))
+      check_rows ~name:"scan" (first rows)
+        (Q.to_rows ~batch_size (Q.scan t |> Q.limit n))
       && check_rows ~name:"sorted"
            (first (R.sort_by [ 2 ] rows))
            (Q.to_rows ~batch_size (Q.scan t |> Q.order_by [ A.v ] |> Q.limit n))
       && check_rows ~name:"count"
            [ [ Value.Int (min n (List.length rows)) ] ]
-           (Q.to_rows ~batch_size (Q.scan t |> Q.limit n |> Q.group_by [] [ Agg.count ])))
+           (Q.to_rows ~batch_size
+              (Q.scan t |> Q.limit n |> Q.group_by [] [ Agg.count ])))
 
 (* ---- Planner: claimed properties hold ---- *)
 
@@ -852,7 +936,8 @@ let holds_sorted rows positions =
 
 let holds_unique rows key =
   let keys = List.map (fun r -> R.project r key) rows in
-  List.length (List.sort_uniq (List.compare Value.compare) keys) = List.length keys
+  List.length (List.sort_uniq (List.compare Value.compare) keys)
+  = List.length keys
 
 let steps tb =
   [|
@@ -868,7 +953,8 @@ let steps tb =
     ("group_by k1, k2", Q.group_by [ A.k1; A.k2 ] [ Agg.sum A.v |> as_ "v" ]);
     ("group_by k2", Q.group_by [ A.k2 ] [ Agg.first A.k1 |> as_ "k1" ]);
     (* No key: one row, unique on the empty key. *)
-    ("group_by ()", Q.group_by [] [ Agg.min A.k1 |> as_ "k1"; Agg.count |> as_ "v" ]);
+    ( "group_by ()",
+      Q.group_by [] [ Agg.min A.k1 |> as_ "k1"; Agg.count |> as_ "v" ] );
     ("distinct", Q.distinct);
     ("join b", Q.join ~on:[ (A.k1, B.k1) ] (Q.scan tb));
     ("left_join b", Q.left_join ~on:[ (A.k1, B.k1) ] (Q.scan tb));
@@ -892,7 +978,10 @@ let steps tb =
     ("group_by k1, rc", Q.group_by [ A.k1; col "rc" ] [ Agg.count |> as_ "n" ]);
     ("order_by k1, k2", Q.order_by [ A.k1; A.k2 ]);
     ("limit 5", Q.limit 5);
-    ("flat_map with ordinal", fun q -> q |> replicate ~ordinal:"n" |> Q.select [ A.k1; A.k2; A.v; col "n"; Fm.x ]);
+    ( "flat_map with ordinal",
+      fun q ->
+        q |> replicate ~ordinal:"n"
+        |> Q.select [ A.k1; A.k2; A.v; col "n"; Fm.x ] );
     ("flat_map", fun q -> q |> replicate |> Q.select [ A.k1; A.k2; A.v; Fm.s ]);
     ("union with itself", fun q -> Q.union [ q; q |> Q.filter E.(A.v > int 0) ]);
     (* Window then a step relying on its order, made more frequent. *)
@@ -906,13 +995,17 @@ let steps tb =
       fun q ->
         q
         |> Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ]
-             [ Win.running_count ~exclusive:true E.(A.v > int 0) |> as_ "rc2"; Win.index |> as_ "ix" ]
+             [
+               Win.running_count ~exclusive:true E.(A.v > int 0) |> as_ "rc2";
+               Win.index |> as_ "ix";
+             ]
         |> Q.filter E.(A.v <> int 1)
         |> Q.order_by [ A.k1; A.k2 ] );
     ( "window k1 by k2, select without rc",
       fun q ->
         q
-        |> Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ] [ Win.running_count E.(A.v > int 0) |> as_ "rc3" ]
+        |> Q.window ~within:[ A.k1 ] ~order_by:[ A.k2 ]
+             [ Win.running_count E.(A.v > int 0) |> as_ "rc3" ]
         |> Q.select [ A.k1; A.k2; A.v ] );
   |]
 
@@ -943,7 +1036,9 @@ let fan_out b_rows =
     (fun r ->
       match R.get r 0 with
       | Value.Null -> ()
-      | k -> Hashtbl.replace counts k (1 + Option.value ~default:0 (Hashtbl.find_opt counts k)))
+      | k ->
+          Hashtbl.replace counts k
+            (1 + Option.value ~default:0 (Hashtbl.find_opt counts k)))
     b_rows;
   Hashtbl.fold (fun _ n m -> max n m) counts 0
 
@@ -970,10 +1065,12 @@ let properties_test =
   let gen =
     G.(
       tup5 gen_a_rows gen_b_rows (oneof_list layouts)
-        (list_size (int_range 1 6) (int_range 0 (Array.length (steps (build_b [])) - 1)))
+        (list_size (int_range 1 6)
+           (int_range 0 (Array.length (steps (build_b [])) - 1)))
         gen_batch_size)
   in
-  test ~count:500 "planner: claimed sorted_by and unique hold, at every step" gen
+  test ~count:500 "planner: claimed sorted_by and unique hold, at every step"
+    gen
     (fun (_, _, _, steps, bs) ->
       Printf.sprintf "batch=%d steps=%s" bs
         (String.concat "," (List.map string_of_int steps)))
@@ -985,48 +1082,53 @@ let properties_test =
       let fan_out = fan_out b_rows and bound = ref (List.length a_rows) in
       let exception Skipped in
       try
-      List.for_all
-        (fun i ->
-          let name, step = steps.(i) in
-          (* A step may not apply (a column was dropped): skip it. *)
-          (match step !q with
-          | q' ->
-              q := q';
-              bound := min (max_rows + 1) (step_rows name ~fan_out !bound)
-          | exception Query_error _ -> ());
-          if !bound > max_rows then raise Skipped;
-          let p = Q.plan !q in
-          let rows = Q.to_rows ~batch_size !q in
-          let sorted = Plan.sorted_by_positions p in
-          if not (holds_sorted rows sorted) then
-            QCheck.Test.fail_reportf "after %s: not sorted by %s\n%s\n%s" name
-              (String.concat ", " (Plan.sorted_by p))
-              (Plan.to_string p) (show_rows rows);
-          List.iter
-            (fun m ->
-              let without = List.filter (( <> ) m) sorted in
-              if not (holds_sorted rows without) then
-                QCheck.Test.fail_reportf "after %s: monotone column %d cannot be skipped\n%s\n%s"
-                  name m (Plan.to_string p) (show_rows rows))
-            (Plan.monotone_positions p);
-          List.iter
-            (fun key ->
-              if not (holds_unique rows key) then
-                QCheck.Test.fail_reportf "after %s: not unique\n%s\n%s" name
-                  (Plan.to_string p) (show_rows rows))
-            (Plan.unique_positions p);
-          true)
-        chosen
+        List.for_all
+          (fun i ->
+            let name, step = steps.(i) in
+            (* A step may not apply (a column was dropped): skip it. *)
+            (match step !q with
+            | q' ->
+                q := q';
+                bound := min (max_rows + 1) (step_rows name ~fan_out !bound)
+            | exception Query_error _ -> ());
+            if !bound > max_rows then raise Skipped;
+            let p = Q.plan !q in
+            let rows = Q.to_rows ~batch_size !q in
+            let sorted = Plan.sorted_by_positions p in
+            if not (holds_sorted rows sorted) then
+              QCheck.Test.fail_reportf "after %s: not sorted by %s\n%s\n%s" name
+                (String.concat ", " (Plan.sorted_by p))
+                (Plan.to_string p) (show_rows rows);
+            List.iter
+              (fun m ->
+                let without = List.filter (( <> ) m) sorted in
+                if not (holds_sorted rows without) then
+                  QCheck.Test.fail_reportf
+                    "after %s: monotone column %d cannot be skipped\n%s\n%s"
+                    name m (Plan.to_string p) (show_rows rows))
+              (Plan.monotone_positions p);
+            List.iter
+              (fun key ->
+                if not (holds_unique rows key) then
+                  QCheck.Test.fail_reportf "after %s: not unique\n%s\n%s" name
+                    (Plan.to_string p) (show_rows rows))
+              (Plan.unique_positions p);
+            true)
+          chosen
       with Skipped -> skipped "planner")
 
 (* ---- Out of core: results do not depend on the memory budget ---- *)
 
-let scratch_dir = Filename.concat (Filename.get_temp_dir_name ()) "osm-ng-scratch"
+let scratch_dir =
+  Filename.concat (Filename.get_temp_dir_name ()) "osm-ng-scratch"
 
 let scratch_entries () =
   if Sys.file_exists scratch_dir then
     List.filter
-      (fun f -> String.starts_with ~prefix:(Printf.sprintf "query.%d." (Unix.getpid ())) f)
+      (fun f ->
+        String.starts_with
+          ~prefix:(Printf.sprintf "query.%d." (Unix.getpid ()))
+          f)
       (Array.to_list (Sys.readdir scratch_dir))
   else []
 
@@ -1039,7 +1141,8 @@ let budget_test =
   let gen =
     G.(
       tup5 gen_a_rows gen_b_rows (oneof_list layouts)
-        (list_size (int_range 1 6) (int_range 0 (Array.length (steps (build_b [])) - 1)))
+        (list_size (int_range 1 6)
+           (int_range 0 (Array.length (steps (build_b [])) - 1)))
         (pair (oneof_list [ 3; 7; 64; 4096 ]) (oneof_list [ 1; 100; 5000 ])))
   in
   test ~count:200 "out of core: same rows under a tiny memory budget" gen
@@ -1050,40 +1153,47 @@ let budget_test =
       let b_rows, tb = make_input build_b b_columns layout [ 0 ] b in
       let a_rows, ta = make_input build_a a_columns layout [ 0; 1 ] a in
       let steps = steps tb in
-      let q, _, most = apply_steps steps ~fan_out:(fan_out b_rows) ~rows:(List.length a_rows) chosen (Q.scan ta) in
+      let q, _, most =
+        apply_steps steps ~fan_out:(fan_out b_rows) ~rows:(List.length a_rows)
+          chosen (Q.scan ta)
+      in
       if most > max_rows then skipped "out of core"
       else
-      let unlimited = Q.to_rows ~batch_size q in
-      Config.set_memory_budget (Some budget);
-      let limited =
-        Fun.protect
-          ~finally:(fun () -> Config.set_memory_budget None)
-          (fun () -> Q.to_rows ~batch_size q)
-      in
-      if Engine_exec.Budget.reserved () <> 0 then
-        QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ());
-      if scratch_entries () <> [] then
-        QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()));
-      check_rows ~name:"budget" unlimited limited)
+        let unlimited = Q.to_rows ~batch_size q in
+        Config.set_memory_budget (Some budget);
+        let limited =
+          Fun.protect
+            ~finally:(fun () -> Config.set_memory_budget None)
+            (fun () -> Q.to_rows ~batch_size q)
+        in
+        if Engine_exec.Budget.reserved () <> 0 then
+          QCheck.Test.fail_reportf "%d bytes still reserved"
+            (Engine_exec.Budget.reserved ());
+        if scratch_entries () <> [] then
+          QCheck.Test.fail_reportf "scratch left: %s"
+            (String.concat " " (scratch_entries ()));
+        check_rows ~name:"budget" unlimited limited)
 
 (* The same table, read in chunks of [rows] rows (as the row groups of a stored table),
    so that scans run in parallel. *)
 let chunked rows def (t : Table.t) =
   if Table.length t = 0 then t
   else
-  let all = Engine_plan.Table.read_chunk t 0 in
-  let n = Table.length t in
-  Engine_plan.Table.chunked def ~length:n ~chunk_rows:rows
-    ~read:(fun i cols ->
-      let pos = i * rows in
-      let len = min rows (n - pos) in
-      Array.of_list
-        (List.map
-           (fun j ->
-             let (Engine_core.Column.Any c) = all.(j) in
-             Engine_core.Column.Any (Engine_core.Column.sub c ~pos ~len))
-           cols))
-    ~sorted_by:(Engine_plan.Table.sorted_by t) ~unique:(Engine_plan.Table.unique t) ()
+    let all = Engine_plan.Table.read_chunk t 0 in
+    let n = Table.length t in
+    Engine_plan.Table.chunked def ~length:n ~chunk_rows:rows
+      ~read:(fun i cols ->
+        let pos = i * rows in
+        let len = min rows (n - pos) in
+        Array.of_list
+          (List.map
+             (fun j ->
+               let (Engine_core.Column.Any c) = all.(j) in
+               Engine_core.Column.Any (Engine_core.Column.sub c ~pos ~len))
+             cols))
+      ~sorted_by:(Engine_plan.Table.sorted_by t)
+      ~unique:(Engine_plan.Table.unique t)
+      ()
 
 (* Random queries over chunked tables, on 1 domain and on several, with or without a
    memory budget: the same rows in the same order. *)
@@ -1091,8 +1201,12 @@ let domains_test =
   let gen =
     G.(
       tup5 gen_a_rows gen_b_rows (oneof_list layouts)
-        (list_size (int_range 1 6) (int_range 0 (Array.length (steps (build_b [])) - 1)))
-        (quad (oneof_list [ 3; 64; 4096 ]) (int_range 1 20) (oneof_list [ 2; 4 ])
+        (list_size (int_range 1 6)
+           (int_range 0 (Array.length (steps (build_b [])) - 1)))
+        (quad
+           (oneof_list [ 3; 64; 4096 ])
+           (int_range 1 20)
+           (oneof_list [ 2; 4 ])
            (oneof_list [ None; Some 1; Some 2000 ])))
   in
   test ~count:200 "parallel: same rows on 1 and several domains" gen
@@ -1103,30 +1217,33 @@ let domains_test =
     (fun (a, b, layout, chosen, (batch_size, rows, domains, budget)) ->
       if Table.length (build_a a) = 0 then true
       else
-      let b_rows, tb = make_input build_b b_columns layout [ 0 ] b in
-      let tb = chunked rows B.def tb in
-      let a_rows, ta = make_input build_a a_columns layout [ 0; 1 ] a in
-      let ta = chunked rows A.def ta in
-      let steps = steps tb in
-      let q, _, most = apply_steps steps ~fan_out:(fan_out b_rows) ~rows:(List.length a_rows) chosen (Q.scan ta) in
-      if most > max_rows then skipped "parallel"
-      else
-      let sequential = Q.to_rows ~batch_size q in
-      Config.set_domains domains;
-      Config.set_memory_budget budget;
-      (* Chunks of a parallel group_by or window: of a few rows, so that runs are cut. *)
-      Config.set_parallel_chunk_rows (1 + (rows mod 7));
-      let parallel =
-        Fun.protect
-          ~finally:(fun () ->
-            Config.set_domains 1;
-            Config.set_memory_budget None;
-            Config.set_parallel_chunk_rows 65_536)
-          (fun () -> Q.to_rows ~batch_size q)
-      in
-      Engine_exec.Budget.reserved () = 0
-      && scratch_entries () = []
-      && check_rows ~name:"domains" sequential parallel)
+        let b_rows, tb = make_input build_b b_columns layout [ 0 ] b in
+        let tb = chunked rows B.def tb in
+        let a_rows, ta = make_input build_a a_columns layout [ 0; 1 ] a in
+        let ta = chunked rows A.def ta in
+        let steps = steps tb in
+        let q, _, most =
+          apply_steps steps ~fan_out:(fan_out b_rows) ~rows:(List.length a_rows)
+            chosen (Q.scan ta)
+        in
+        if most > max_rows then skipped "parallel"
+        else
+          let sequential = Q.to_rows ~batch_size q in
+          Config.set_domains domains;
+          Config.set_memory_budget budget;
+          (* Chunks of a parallel group_by or window: of a few rows, so that runs are cut. *)
+          Config.set_parallel_chunk_rows (1 + (rows mod 7));
+          let parallel =
+            Fun.protect
+              ~finally:(fun () ->
+                Config.set_domains 1;
+                Config.set_memory_budget None;
+                Config.set_parallel_chunk_rows 65_536)
+              (fun () -> Q.to_rows ~batch_size q)
+          in
+          Engine_exec.Budget.reserved () = 0
+          && scratch_entries () = []
+          && check_rows ~name:"domains" sequential parallel)
 
 (* An empty right side, under a budget already exceeded by other operators (seed
    487056102 of the test above: a left join on both branches of a union under a sort,
@@ -1154,16 +1271,27 @@ let empty_right_tests () =
         (fun (tb, lookup) ->
           let q = Q.scan ta |> join ~on:(on_of K1) (Q.scan tb) in
           let is_lookup =
-            Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 1
+            Plan.count
+              (function Plan.Lookup_join _ -> true | _ -> false)
+              (Q.plan q)
+            = 1
           in
           (* Semi and anti joins look up a non-unique right side too. *)
-          if lookup && not is_lookup then failwith "empty right side: not a lookup join";
-          let expected = R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a_rows [] in
-          let union = Q.union [ q; q |> Q.filter E.(A.v > int 0) ] |> Q.order_by [ A.v ] in
+          if lookup && not is_lookup then
+            failwith "empty right side: not a lookup join";
+          let expected =
+            R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a_rows []
+          in
+          let union =
+            Q.union [ q; q |> Q.filter E.(A.v > int 0) ] |> Q.order_by [ A.v ]
+          in
           let union_expected =
             R.sort_by [ 2 ]
               (expected
-              @ List.filter (fun r -> match R.get r 2 with Value.Int v -> v > 0 | _ -> false) expected)
+              @ List.filter
+                  (fun r ->
+                    match R.get r 2 with Value.Int v -> v > 0 | _ -> false)
+                  expected)
           in
           List.iter
             (fun (domains, budget, held) ->
@@ -1185,7 +1313,9 @@ let empty_right_tests () =
               in
               let ok rows expected ~ordered =
                 match rows with
-                | Ok rows -> if ordered then rows = expected else R.sort_rows rows = R.sort_rows expected
+                | Ok rows ->
+                    if ordered then rows = expected
+                    else R.sort_rows rows = R.sort_rows expected
                 | Error _ -> false
               in
               if
@@ -1196,10 +1326,13 @@ let empty_right_tests () =
                   && scratch_entries () = [])
               then
                 failures :=
-                  Printf.sprintf "%s %s domains=%d budget=%s held=%d: %s" (kind_name kind)
+                  Printf.sprintf "%s %s domains=%d budget=%s held=%d: %s"
+                    (kind_name kind)
                     (if is_lookup then "lookup" else "merge")
                     domains
-                    (match budget with None -> "none" | Some b -> string_of_int b)
+                    (match budget with
+                    | None -> "none"
+                    | Some b -> string_of_int b)
                     held
                     (match (rows, union_rows) with
                     | Error e, _ | _, Error e -> e
@@ -1214,7 +1347,12 @@ let empty_right_tests () =
               (2, Some 2000, 4000);
             ])
         [ (unique_b, true); (plain_b, false) ])
-    [ (R.Inner, Q.join); (R.Left, Q.left_join); (R.Semi, Q.semi_join); (R.Anti, Q.anti_join) ];
+    [
+      (R.Inner, Q.join);
+      (R.Left, Q.left_join);
+      (R.Semi, Q.semi_join);
+      (R.Anti, Q.anti_join);
+    ];
   if !failures <> [] then failwith (String.concat "\n" (List.rev !failures))
 
 (* The failing run itself: the test above with the state the runner makes from
@@ -1242,9 +1380,15 @@ let empty_right_no_spill_tests () =
   List.iter
     (fun (kind, join) ->
       let q = Q.scan ta |> join ~on:(on_of K1) (Q.scan tb) in
-      if Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) <> 1 then
-        failwith "empty right side: not a lookup join";
-      let expected = R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a_rows [] in
+      if
+        Plan.count
+          (function Plan.Lookup_join _ -> true | _ -> false)
+          (Q.plan q)
+        <> 1
+      then failwith "empty right side: not a lookup join";
+      let expected =
+        R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:4 a_rows []
+      in
       List.iter
         (fun domains ->
           Config.set_domains domains;
@@ -1267,11 +1411,18 @@ let empty_right_no_spill_tests () =
               && scratch_entries () = [])
           then
             failures :=
-              Printf.sprintf "%s domains=%d: %d rows (%d expected), %d scratch bytes" (kind_name kind)
-                domains (List.length rows) (List.length expected) spilled
+              Printf.sprintf
+                "%s domains=%d: %d rows (%d expected), %d scratch bytes"
+                (kind_name kind) domains (List.length rows)
+                (List.length expected) spilled
               :: !failures)
         [ 1; 2 ])
-    [ (R.Inner, Q.join); (R.Left, Q.left_join); (R.Semi, Q.semi_join); (R.Anti, Q.anti_join) ];
+    [
+      (R.Inner, Q.join);
+      (R.Left, Q.left_join);
+      (R.Semi, Q.semi_join);
+      (R.Anti, Q.anti_join);
+    ];
   if !failures <> [] then failwith (String.concat "\n" (List.rev !failures))
 
 (* Lookup joins whose right side does not fit: partitioned by key range, the outputs
@@ -1294,30 +1445,40 @@ let partitioned_lookup_test =
     G.(
       let* n = int_range 0 1500 in
       let* m = int_range 0 1500 in
-      let* left = list_size (return n) (pair (option ~ratio:0.95 (int_range 0 2000)) int) in
+      let* left =
+        list_size (return n) (pair (option ~ratio:0.95 (int_range 0 2000)) int)
+      in
       let* kind = oneof_list [ R.Inner; R.Left; R.Semi; R.Anti ] in
       (* Semi and anti joins do not need a unique right side: keys then repeat. *)
       let repeat = match kind with R.Semi | R.Anti -> 3 | _ -> 1 in
       let* right =
         shuffle_list (List.init (m * repeat) (fun i -> (2 * (i / repeat)) + 1))
       in
-      let+ params = pair (oneof_list [ 7; 64; 512 ]) (oneof_list [ 1; 3000; 40000 ]) in
+      let+ params =
+        pair (oneof_list [ 7; 64; 512 ]) (oneof_list [ 1; 3000; 40000 ])
+      in
       (left, right, kind, params))
   in
-  QCheck.Test.make ~name:"lookup join: partitioned under a tiny budget = reference" ~count:150
+  QCheck.Test.make
+    ~name:"lookup join: partitioned under a tiny budget = reference" ~count:150
     (arb gen (fun (l, r, kind, (bs, budget)) ->
-         Printf.sprintf "%s left=%d right=%d batch=%d budget=%d" (kind_name kind) (List.length l)
-           (List.length r) bs budget))
+         Printf.sprintf "%s left=%d right=%d batch=%d budget=%d"
+           (kind_name kind) (List.length l) (List.length r) bs budget))
     (fun (left, right, kind, (batch_size, budget)) ->
       let lt =
         Table.build Lk.def
-          [ Table.values_opt Lk.k (List.map fst left); Table.values Lk.x (List.map snd left) ]
+          [
+            Table.values_opt Lk.k (List.map fst left);
+            Table.values Lk.x (List.map snd left);
+          ]
       in
       let rt =
         Table.build Rk.def
           ~unique:(match kind with R.Inner | R.Left -> [ Rk.k ] | _ -> [])
           [
-            Table.values Rk.k right; Table.values Rk.y (List.map (fun k -> string_of_int (k mod 97)) right);
+            Table.values Rk.k right;
+            Table.values Rk.y
+              (List.map (fun k -> string_of_int (k mod 97)) right);
           ]
       in
       let join =
@@ -1329,12 +1490,26 @@ let partitioned_lookup_test =
       in
       let q = Q.scan lt |> join ~on:[ (Lk.k, Rk.k) ] (Q.scan rt) in
       let lrows =
-        List.map (fun (k, x) -> [ (match k with Some k -> Value.Int k | None -> Value.Null); Value.Int x ]) left
-      and rrows = List.map (fun k -> [ Value.Int k; Value.String (string_of_int (k mod 97)) ]) right in
-      let expected = R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:2 lrows rrows in
+        List.map
+          (fun (k, x) ->
+            [
+              (match k with Some k -> Value.Int k | None -> Value.Null);
+              Value.Int x;
+            ])
+          left
+      and rrows =
+        List.map
+          (fun k -> [ Value.Int k; Value.String (string_of_int (k mod 97)) ])
+          right
+      in
+      let expected =
+        R.join kind ~lkeys:[ 0 ] ~rkeys:[ 0 ] ~right_width:2 lrows rrows
+      in
       let limited q =
         Config.set_memory_budget (Some budget);
-        Fun.protect ~finally:(fun () -> Config.set_memory_budget None) (fun () -> Q.to_rows ~batch_size q)
+        Fun.protect
+          ~finally:(fun () -> Config.set_memory_budget None)
+          (fun () -> Q.to_rows ~batch_size q)
       in
       let actual = limited q in
       (* The right side as a stored table of several chunks (read in place when too large
@@ -1344,19 +1519,27 @@ let partitioned_lookup_test =
         Table.build Rk.def ~sorted_by:[ Rk.k ]
           ~unique:(match kind with R.Inner | R.Left -> [ Rk.k ] | _ -> [])
           [
-            Table.values Rk.k right; Table.values Rk.y (List.map (fun k -> string_of_int (k mod 97)) right);
+            Table.values Rk.k right;
+            Table.values Rk.y
+              (List.map (fun k -> string_of_int (k mod 97)) right);
           ]
       in
       let from_tables =
         List.map
-          (fun t -> limited (Q.scan lt |> join ~on:[ (Lk.k, Rk.k) ] (Q.scan (chunked 37 Rk.def t))))
+          (fun t ->
+            limited
+              (Q.scan lt
+              |> join ~on:[ (Lk.k, Rk.k) ] (Q.scan (chunked 37 Rk.def t))))
           [ rt; sorted_rt ]
       in
-      Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 1
+      Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q)
+      = 1
       && Engine_exec.Budget.reserved () = 0
       && scratch_entries () = []
       && check_rows ~name:"partitioned lookup" expected actual
-      && List.for_all (check_rows ~name:"partitioned lookup, chunked right table" expected) from_tables)
+      && List.for_all
+           (check_rows ~name:"partitioned lookup, chunked right table" expected)
+           from_tables)
 
 (* The same on several domains, with a right side of wide rows (a list column) too large
    for the budget and a left side large enough that the partitions' outputs are merged
@@ -1369,17 +1552,28 @@ module Rw = struct
 end
 
 let parallel_partitioned_lookup_test =
-  QCheck.Test.make ~name:"lookup join: partitioned on several domains, outputs merged by ranges" ~count:30
+  QCheck.Test.make
+    ~name:
+      "lookup join: partitioned on several domains, outputs merged by ranges"
+    ~count:30
     (arb
-       G.(quad (int_range 6000 16000) (int_range 2000 5000) (int_range 2 4)
-            (pair (oneof_list [ 16; 64; 512 ]) (oneof_list [ 150_000; 300_000; 600_000 ])))
-       (fun (n, m, d, (bs, budget)) -> Printf.sprintf "left=%d right=%d domains=%d batch=%d budget=%d" n m d bs budget))
+       G.(
+         quad (int_range 6000 16000) (int_range 2000 5000) (int_range 2 4)
+           (pair
+              (oneof_list [ 16; 64; 512 ])
+              (oneof_list [ 150_000; 300_000; 600_000 ])))
+       (fun (n, m, d, (bs, budget)) ->
+         Printf.sprintf "left=%d right=%d domains=%d batch=%d budget=%d" n m d
+           bs budget))
     (fun (n, m, domains, (batch_size, budget)) ->
       let st = Random.State.make [| n; m; domains |] in
       let lt =
         Table.build Lk.def
           [
-            Table.values_opt Lk.k (List.init n (fun _ -> if Random.State.int st 30 = 0 then None else Some (Random.State.int st (2 * m))));
+            Table.values_opt Lk.k
+              (List.init n (fun _ ->
+                   if Random.State.int st 30 = 0 then None
+                   else Some (Random.State.int st (2 * m))));
             Table.values Lk.x (List.init n Fun.id);
           ]
       in
@@ -1392,7 +1586,13 @@ let parallel_partitioned_lookup_test =
       done;
       let rt =
         Table.build Rw.def ~unique:[ Rw.k ]
-          [ Table.values Rw.k (Array.to_list keys); Table.values Rw.ys (List.map (fun k -> List.init 30 (fun i -> k + i)) (Array.to_list keys)) ]
+          [
+            Table.values Rw.k (Array.to_list keys);
+            Table.values Rw.ys
+              (List.map
+                 (fun k -> List.init 30 (fun i -> k + i))
+                 (Array.to_list keys));
+          ]
       in
       let q = Q.scan lt |> Q.left_join ~on:[ (Lk.k, Rw.k) ] (Q.scan rt) in
       let sequential = Q.to_rows ~batch_size q in
@@ -1405,12 +1605,15 @@ let parallel_partitioned_lookup_test =
             Config.set_memory_budget None)
           (fun () -> Q.to_rows ~batch_size q)
       in
-      Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) = 1
+      Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q)
+      = 1
       && check_rows ~name:"partitioned, parallel" sequential parallel
       && (Engine_exec.Budget.reserved () = 0
-         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+         || QCheck.Test.fail_reportf "%d bytes still reserved"
+              (Engine_exec.Budget.reserved ()))
       && (scratch_entries () = []
-         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+         || QCheck.Test.fail_reportf "scratch left: %s"
+              (String.concat " " (scratch_entries ()))))
 
 (* Joins in parallel pipelines: the left rows cut into pieces (the row groups of a
    chunked scan, or pieces of a sort's output of [chunk_rows] rows), each piece joined in
@@ -1435,40 +1638,80 @@ let parallel_join_test =
       let* left_sorted = bool in
       let* right_filtered = bool in
       let+ params =
-        quad (oneof_list [ 1; 2; 7; 64 ]) (pair (int_range 1 40) (int_range 1 40)) (oneof_list [ 2; 3; 4 ])
-          (pair (oneof_list [ None; Some 500; Some 20_000 ]) (oneof_list [ 1; 3; 50; 65_536 ]))
+        quad
+          (oneof_list [ 1; 2; 7; 64 ])
+          (pair (int_range 1 40) (int_range 1 40))
+          (oneof_list [ 2; 3; 4 ])
+          (pair
+             (oneof_list [ None; Some 500; Some 20_000 ])
+             (oneof_list [ 1; 3; 50; 65_536 ]))
       in
       (left, right, kind, keys, left_sorted, right_filtered, params))
   in
-  QCheck.Test.make ~name:"parallel joins: pieces joined by tasks = one domain = reference" ~count:300
+  QCheck.Test.make
+    ~name:"parallel joins: pieces joined by tasks = one domain = reference"
+    ~count:300
     (arb gen (fun (l, r, kind, keys, ls, rf, (bs, (lc, rc), d, (budget, cr))) ->
-         Printf.sprintf "%s %s left=%d (sorted %b, chunk %d) right=%d (filtered %b, chunk %d) batch=%d domains=%d budget=%s chunk_rows=%d"
-           (kind_name kind) (match keys with K1 -> "k1" | _ -> "k1,k2") (List.length l) ls lc (List.length r) rf rc bs d
-           (match budget with None -> "none" | Some b -> string_of_int b) cr))
-    (fun (left, right, kind, keys, left_sorted, right_filtered, (batch_size, (lc, rc), domains, (budget, chunk_rows))) ->
+         Printf.sprintf
+           "%s %s left=%d (sorted %b, chunk %d) right=%d (filtered %b, chunk \
+            %d) batch=%d domains=%d budget=%s chunk_rows=%d"
+           (kind_name kind)
+           (match keys with K1 -> "k1" | _ -> "k1,k2")
+           (List.length l) ls lc (List.length r) rf rc bs d
+           (match budget with None -> "none" | Some b -> string_of_int b)
+           cr))
+    (fun ( left,
+           right,
+           kind,
+           keys,
+           left_sorted,
+           right_filtered,
+           (batch_size, (lc, rc), domains, (budget, chunk_rows)) )
+       ->
       let to_row (k, s, v) =
-        [ (match k with Some k -> Value.Int k | None -> Value.Null);
-          (match s with Some s -> Value.String s | None -> Value.Null); Value.Int v ]
+        [
+          (match k with Some k -> Value.Int k | None -> Value.Null);
+          (match s with Some s -> Value.String s | None -> Value.Null);
+          Value.Int v;
+        ]
       in
       let a = List.map (fun r -> to_row r @ [ Value.Float 0.5 ]) left in
-      let b = List.map (fun r -> to_row r @ [ Value.List [ Value.Int 1 ] ]) right in
+      let b =
+        List.map (fun r -> to_row r @ [ Value.List [ Value.Int 1 ] ]) right
+      in
       let pos = key_positions keys in
       let a, ta =
-        if left_sorted then sorted_table (fun ~sorted_by rows -> build_a ~sorted_by rows) a_columns pos a
+        if left_sorted then
+          sorted_table
+            (fun ~sorted_by rows -> build_a ~sorted_by rows)
+            a_columns pos a
         else (a, build_a a)
       in
-      let b, tb = sorted_table (fun ~sorted_by rows -> build_b ~sorted_by rows) b_columns pos b in
+      let b, tb =
+        sorted_table
+          (fun ~sorted_by rows -> build_b ~sorted_by rows)
+          b_columns pos b
+      in
       let ta = chunked lc A.def ta and tb = chunked rc B.def tb in
       let right_q, b =
         if right_filtered then
-          (Q.scan tb |> Q.filter E.(B.w > int 3), List.filter (fun r -> match R.get r 2 with Value.Int w -> w > 3 | _ -> false) b)
+          ( Q.scan tb |> Q.filter E.(B.w > int 3),
+            List.filter
+              (fun r ->
+                match R.get r 2 with Value.Int w -> w > 3 | _ -> false)
+              b )
         else (Q.scan tb, b)
       in
       let join =
-        match kind with R.Inner -> Q.join | R.Left -> Q.left_join | R.Semi -> Q.semi_join | R.Anti -> Q.anti_join
+        match kind with
+        | R.Inner -> Q.join
+        | R.Left -> Q.left_join
+        | R.Semi -> Q.semi_join
+        | R.Anti -> Q.anti_join
       in
       let q =
-        Q.scan ta |> join ~on:(on_of keys) right_q
+        Q.scan ta
+        |> join ~on:(on_of keys) right_q
         |> Q.with_column "c" E.(A.v * int 2)
         |> Q.filter E.(col "c" <> int 8)
       in
@@ -1476,7 +1719,12 @@ let parallel_join_test =
       let expected =
         R.join kind ~lkeys:pos ~rkeys:pos ~right_width:4 a b
         |> List.map (fun r ->
-               r @ [ (match R.get r 2 with Value.Int v -> Value.Int (2 * v) | _ -> Value.Null) ])
+            r
+            @ [
+                (match R.get r 2 with
+                | Value.Int v -> Value.Int (2 * v)
+                | _ -> Value.Null);
+              ])
         |> List.filter (fun r -> R.get r width <> Value.Int 8)
       in
       let sequential = Q.to_rows ~batch_size q in
@@ -1494,28 +1742,42 @@ let parallel_join_test =
       check_bags ~name:"reference" expected sequential
       && check_rows ~name:"parallel" sequential parallel
       && (Engine_exec.Budget.reserved () = 0
-         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+         || QCheck.Test.fail_reportf "%d bytes still reserved"
+              (Engine_exec.Budget.reserved ()))
       && (scratch_entries () = []
-         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+         || QCheck.Test.fail_reportf "scratch left: %s"
+              (String.concat " " (scratch_entries ()))))
 
 (* A limit over a parallel join stops the query early: the pieces in flight are waited
    for before the right side's store is freed; nothing stays reserved. *)
 let parallel_join_limit_test =
-  QCheck.Test.make ~name:"parallel joins: a limit stops early, releasing everything" ~count:60
-    (arb G.(triple (int_range 0 3000) (int_range 0 50) (oneof_list [ 2; 4 ])) (fun (n, k, d) ->
-         Printf.sprintf "n=%d limit=%d domains=%d" n k d))
+  QCheck.Test.make
+    ~name:"parallel joins: a limit stops early, releasing everything" ~count:60
+    (arb
+       G.(triple (int_range 0 3000) (int_range 0 50) (oneof_list [ 2; 4 ]))
+       (fun (n, k, d) -> Printf.sprintf "n=%d limit=%d domains=%d" n k d))
     (fun (n, k, domains) ->
       let lt =
         chunked 50 Lk.def
           (Table.build Lk.def ~sorted_by:[ Lk.k ]
-             [ Table.values_opt Lk.k (List.init n (fun i -> Some (i / 3))); Table.values Lk.x (List.init n Fun.id) ])
+             [
+               Table.values_opt Lk.k (List.init n (fun i -> Some (i / 3)));
+               Table.values Lk.x (List.init n Fun.id);
+             ])
       in
       let rt =
         chunked 20 Rk.def
           (Table.build Rk.def ~sorted_by:[ Rk.k ]
-             [ Table.values Rk.k (List.init 2000 (fun i -> i / 2)); Table.values Rk.y (List.init 2000 string_of_int) ])
+             [
+               Table.values Rk.k (List.init 2000 (fun i -> i / 2));
+               Table.values Rk.y (List.init 2000 string_of_int);
+             ])
       in
-      let q = Q.scan lt |> Q.join ~on:[ (Lk.k, Rk.k) ] (Q.scan rt |> Q.filter E.(Rk.k >= int 0)) |> Q.limit k in
+      let q =
+        Q.scan lt
+        |> Q.join ~on:[ (Lk.k, Rk.k) ] (Q.scan rt |> Q.filter E.(Rk.k >= int 0))
+        |> Q.limit k
+      in
       let sequential = Q.to_rows q in
       Config.set_memory_budget (Some 3000);
       Config.set_domains domains;
@@ -1530,9 +1792,11 @@ let parallel_join_limit_test =
       in
       check_rows ~name:"limit" sequential parallel
       && (Engine_exec.Budget.reserved () = 0
-         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+         || QCheck.Test.fail_reportf "%d bytes still reserved"
+              (Engine_exec.Budget.reserved ()))
       && (scratch_entries () = []
-         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+         || QCheck.Test.fail_reportf "scratch left: %s"
+              (String.concat " " (scratch_entries ()))))
 
 (* Sorts spilling runs whose final merge runs by ranges of keys on several domains: narrow
    rows (the data a quarter of what buffering them reserves), a budget between the two,
@@ -1540,19 +1804,37 @@ let parallel_join_limit_test =
    input order), with nulls. Same rows in the same order as on one domain without budget,
    and the reference's stable sort. *)
 let parallel_sort_merge_test =
-  QCheck.Test.make ~name:"sorts: spilled runs merged by ranges on the pool = one domain" ~count:60
+  QCheck.Test.make
+    ~name:"sorts: spilled runs merged by ranges on the pool = one domain"
+    ~count:60
     (arb
-       G.(quad (int_range 2000 12000) (oneof_list [ 5; 300; 100_000 ]) (int_range 2 4)
-            (pair (oneof_list [ 16; 64; 256 ]) (int_range 18 40)))
-       (fun (n, keys, d, (bs, per)) -> Printf.sprintf "n=%d keys=%d domains=%d batch=%d budget=%d*n" n keys d bs per))
+       G.(
+         quad (int_range 2000 12000)
+           (oneof_list [ 5; 300; 100_000 ])
+           (int_range 2 4)
+           (pair (oneof_list [ 16; 64; 256 ]) (int_range 18 40)))
+       (fun (n, keys, d, (bs, per)) ->
+         Printf.sprintf "n=%d keys=%d domains=%d batch=%d budget=%d*n" n keys d
+           bs per))
     (fun (n, nkeys, domains, (batch_size, per_row)) ->
       let st = Random.State.make [| n; nkeys; domains |] in
-      let ks = List.init n (fun _ -> if Random.State.int st 20 = 0 then None else Some (Random.State.int st nkeys)) in
-      let lt = Table.build Lk.def [ Table.values_opt Lk.k ks; Table.values Lk.x (List.init n Fun.id) ] in
+      let ks =
+        List.init n (fun _ ->
+            if Random.State.int st 20 = 0 then None
+            else Some (Random.State.int st nkeys))
+      in
+      let lt =
+        Table.build Lk.def
+          [ Table.values_opt Lk.k ks; Table.values Lk.x (List.init n Fun.id) ]
+      in
       let q = Q.scan lt |> Q.order_by [ Lk.k ] in
       let expected =
         List.stable_sort compare (List.mapi (fun i k -> (k, i)) ks)
-        |> List.map (fun (k, i) -> [ (match k with Some k -> Value.Int k | None -> Value.Null); Value.Int i ])
+        |> List.map (fun (k, i) ->
+            [
+              (match k with Some k -> Value.Int k | None -> Value.Null);
+              Value.Int i;
+            ])
       in
       let sequential = Q.to_rows ~batch_size q in
       Config.set_domains domains;
@@ -1567,9 +1849,11 @@ let parallel_sort_merge_test =
       check_rows ~name:"reference" expected sequential
       && check_rows ~name:"parallel" sequential parallel
       && (Engine_exec.Budget.reserved () = 0
-         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+         || QCheck.Test.fail_reportf "%d bytes still reserved"
+              (Engine_exec.Budget.reserved ()))
       && (scratch_entries () = []
-         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+         || QCheck.Test.fail_reportf "scratch left: %s"
+              (String.concat " " (scratch_entries ()))))
 
 (* A failure in the middle of a query (a user function raising on some row), under a
    tiny budget (sorts spilling runs, written by tasks on several domains, join build sides
@@ -1578,22 +1862,37 @@ let parallel_sort_merge_test =
 exception Boom of int
 
 let failure_test =
-  QCheck.Test.make ~name:"out of core: a failing query releases its memory and scratch files"
+  QCheck.Test.make
+    ~name:"out of core: a failing query releases its memory and scratch files"
     ~count:60
     (arb
-       G.(quad (int_range 50 3000) (int_range 0 3000) (oneof_list [ 1; 3 ]) (oneof_list [ 7; 64 ]))
-       (fun (n, k, d, bs) -> Printf.sprintf "n=%d fail at %d domains=%d batch=%d" n k d bs))
+       G.(
+         quad (int_range 50 3000) (int_range 0 3000)
+           (oneof_list [ 1; 3 ])
+           (oneof_list [ 7; 64 ]))
+       (fun (n, k, d, bs) ->
+         Printf.sprintf "n=%d fail at %d domains=%d batch=%d" n k d bs))
     (fun (n, k, domains, batch_size) ->
       let lt =
         chunked 100 Lk.def
           (Table.build Lk.def
-             [ Table.values_opt Lk.k (List.init n (fun i -> Some ((i * 7919) mod 1000))); Table.values Lk.x (List.init n Fun.id) ])
+             [
+               Table.values_opt Lk.k
+                 (List.init n (fun i -> Some (i * 7919 mod 1000)));
+               Table.values Lk.x (List.init n Fun.id);
+             ])
       in
       let rt =
         Table.build Rk.def ~unique:[ Rk.k ]
-          [ Table.values Rk.k (List.init 1000 (fun i -> 999 - i)); Table.values Rk.y (List.init 1000 string_of_int) ]
+          [
+            Table.values Rk.k (List.init 1000 (fun i -> 999 - i));
+            Table.values Rk.y (List.init 1000 string_of_int);
+          ]
       in
-      let fails = E.func1 "boom" Type.int Type.int (fun x -> if x = k then raise (Boom x) else x) in
+      let fails =
+        E.func1 "boom" Type.int Type.int (fun x ->
+            if x = k then raise (Boom x) else x)
+      in
       let q =
         Q.scan lt
         |> Q.with_column "y" (fails Lk.x)
@@ -1608,13 +1907,18 @@ let failure_test =
           ~finally:(fun () ->
             Config.set_memory_budget None;
             Config.set_domains 1)
-          (fun () -> match Q.to_rows ~batch_size q with _ -> None | exception Boom x -> Some x)
+          (fun () ->
+            match Q.to_rows ~batch_size q with
+            | _ -> None
+            | exception Boom x -> Some x)
       in
       (outcome = if k < n then Some k else None)
       && (Engine_exec.Budget.reserved () = 0
-         || QCheck.Test.fail_reportf "%d bytes still reserved" (Engine_exec.Budget.reserved ()))
+         || QCheck.Test.fail_reportf "%d bytes still reserved"
+              (Engine_exec.Budget.reserved ()))
       && (scratch_entries () = []
-         || QCheck.Test.fail_reportf "scratch left: %s" (String.concat " " (scratch_entries ()))))
+         || QCheck.Test.fail_reportf "scratch left: %s"
+              (String.concat " " (scratch_entries ()))))
 
 (* ---- Planner: sort elision (fixed plans) ---- *)
 
@@ -1643,11 +1947,13 @@ module Nd = struct
       [ Table.values id [ 7; 8; 9 ]; Table.values x [ 70; 80; 90 ] ]
 end
 
-let expect name cond = if not cond then failwith ("planner check failed: " ^ name)
+let expect name cond =
+  if not cond then failwith ("planner check failed: " ^ name)
 
 let elision_tests () =
   let wn = Q.scan Wn.table and nd = Q.scan Nd.table in
-  expect "order_by declared order" (sorts (wn |> Q.order_by [ Wn.way; Wn.seq ]) = 0);
+  expect "order_by declared order"
+    (sorts (wn |> Q.order_by [ Wn.way; Wn.seq ]) = 0);
   expect "order_by prefix" (sorts (wn |> Q.order_by [ Wn.way ]) = 0);
   expect "order_by beyond a unique prefix"
     (sorts (wn |> Q.order_by [ Wn.way; Wn.seq; Wn.node ]) = 0);
@@ -1660,17 +1966,26 @@ let elision_tests () =
        |> Q.order_by [ Wn.way ])
     = 0);
   expect "order_by after rename keeps the order"
-    (sorts (wn |> Q.select [ Wn.way |> as_ "w"; Wn.seq ] |> Q.order_by [ col "w" ]) = 0);
+    (sorts
+       (wn |> Q.select [ Wn.way |> as_ "w"; Wn.seq ] |> Q.order_by [ col "w" ])
+    = 0);
   expect "order_by twice"
     (sorts (wn |> Q.order_by [ Wn.node ] |> Q.order_by [ Wn.node ]) = 1);
   expect "merge join, both sorted"
     (sorts (wn |> Q.semi_join ~on:[ (Wn.way, Wn.way) ] (wn |> Q.alias "w")) = 0);
-  let lookups q = Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q) in
-  expect "lookup join: right side unique on an int key, left side not sorted on it"
+  let lookups q =
+    Plan.count (function Plan.Lookup_join _ -> true | _ -> false) (Q.plan q)
+  in
+  expect
+    "lookup join: right side unique on an int key, left side not sorted on it"
     (sorts (wn |> Q.join ~on:[ (Wn.node, Nd.id) ] nd) = 0
     && lookups (wn |> Q.join ~on:[ (Wn.node, Nd.id) ] nd) = 1);
   expect "lookup join keeps the left order: no sort to order back"
-    (sorts (wn |> Q.join ~on:[ (Wn.node, Nd.id) ] nd |> Q.order_by [ Wn.way; Wn.seq ]) = 0);
+    (sorts
+       (wn
+       |> Q.join ~on:[ (Wn.node, Nd.id) ] nd
+       |> Q.order_by [ Wn.way; Wn.seq ])
+    = 0);
   expect "lookup left join"
     (sorts (wn |> Q.left_join ~on:[ (Wn.node, Nd.id) ] nd) = 0
     && lookups (wn |> Q.left_join ~on:[ (Wn.node, Nd.id) ] nd) = 1);
@@ -1678,29 +1993,41 @@ let elision_tests () =
     (sorts (nd |> Q.semi_join ~on:[ (Nd.id, Wn.node) ] wn) = 0
     && lookups (nd |> Q.semi_join ~on:[ (Nd.id, Wn.node) ] wn) = 1);
   expect "merge join, both sorted: no lookup"
-    (lookups (wn |> Q.semi_join ~on:[ (Wn.way, Wn.way) ] (wn |> Q.alias "w")) = 0);
+    (lookups (wn |> Q.semi_join ~on:[ (Wn.way, Wn.way) ] (wn |> Q.alias "w"))
+    = 0);
   expect "merge join, right side not unique: both sorted"
     (sorts (wn |> Q.join ~on:[ (Wn.node, Wn.node) ] (wn |> Q.alias "w")) = 2
-    && lookups (wn |> Q.join ~on:[ (Wn.node, Wn.node) ] (wn |> Q.alias "w")) = 0);
+    && lookups (wn |> Q.join ~on:[ (Wn.node, Wn.node) ] (wn |> Q.alias "w")) = 0
+    );
   expect "merge join, two keys: no lookup"
-    (lookups (wn |> Q.join ~on:[ (Wn.node, Wn.node); (Wn.seq, Wn.seq) ] (wn |> Q.alias "w"))
+    (lookups
+       (wn
+       |> Q.join ~on:[ (Wn.node, Wn.node); (Wn.seq, Wn.seq) ] (wn |> Q.alias "w")
+       )
     = 0);
   expect "join keys in the inputs' common order"
-    (sorts (wn |> Q.join ~on:[ (Wn.seq, Wn.seq); (Wn.way, Wn.way) ] (wn |> Q.alias "w"))
+    (sorts
+       (wn
+       |> Q.join ~on:[ (Wn.seq, Wn.seq); (Wn.way, Wn.way) ] (wn |> Q.alias "w")
+       )
     = 0);
-  expect "group_by sorted input" (sorts (wn |> Q.group_by [ Wn.way ] [ Agg.count ]) = 0);
+  expect "group_by sorted input"
+    (sorts (wn |> Q.group_by [ Wn.way ] [ Agg.count ]) = 0);
   expect "group_by keys in any order"
     (sorts (wn |> Q.group_by [ Wn.seq; Wn.way ] [ Agg.count ]) = 0);
-  expect "group_by unsorted input" (sorts (wn |> Q.group_by [ Wn.node ] [ Agg.count ]) = 1);
+  expect "group_by unsorted input"
+    (sorts (wn |> Q.group_by [ Wn.node ] [ Agg.count ]) = 1);
   expect "group_by then order_by keys"
-    (sorts (wn |> Q.group_by [ Wn.node ] [ Agg.count ] |> Q.order_by [ Wn.node ]) = 1);
+    (sorts (wn |> Q.group_by [ Wn.node ] [ Agg.count ] |> Q.order_by [ Wn.node ])
+    = 1);
   let unique_unsorted = wn |> Q.order_by [ Wn.node ] in
   expect "group_by on a unique key needs no adjacency"
     (sorts (unique_unsorted |> Q.group_by [ Wn.seq; Wn.way ] [ Agg.count ]) = 1);
   expect "distinct on unique input is dropped"
     (Plan.count (( = ) Plan.Distinct) (Q.plan (wn |> Q.distinct)) = 0);
   expect "distinct on non-unique input"
-    (Plan.count (( = ) Plan.Distinct) (Q.plan (wn |> Q.select [ Wn.way ] |> Q.distinct))
+    (Plan.count (( = ) Plan.Distinct)
+       (Q.plan (wn |> Q.select [ Wn.way ] |> Q.distinct))
      = 1
     && sorts (wn |> Q.select [ Wn.way ] |> Q.distinct) = 0);
   let p = Q.plan (wn |> Q.join ~on:[ (Wn.node, Nd.id) ] nd) in
@@ -1710,14 +2037,26 @@ let elision_tests () =
     (Plan.sorted_by p = [ "way_nodes.way"; "way_nodes.seq" ]);
   (* A union of sorted inputs tagged by increasing constants is sorted by tag then key. *)
   let tagged tag q =
-    q |> Q.select [ E.string tag |> as_ "kind"; Wn.way |> as_ "id"; Wn.seq |> as_ "k" ]
+    q
+    |> Q.select
+         [ E.string tag |> as_ "kind"; Wn.way |> as_ "id"; Wn.seq |> as_ "k" ]
   in
-  let nodes tag = nd |> Q.select [ E.string tag |> as_ "kind"; Nd.id |> as_ "id"; Nd.x |> as_ "k" ] in
+  let nodes tag =
+    nd
+    |> Q.select
+         [ E.string tag |> as_ "kind"; Nd.id |> as_ "id"; Nd.x |> as_ "k" ]
+  in
   let u = Q.union [ tagged "a" wn; nodes "b" ] in
-  expect "union tagged by increasing constants: sorted by tag, then the common key"
+  expect
+    "union tagged by increasing constants: sorted by tag, then the common key"
     (Plan.sorted_by (Q.plan u) = [ "kind"; "id" ]
     && sorts (u |> Q.order_by [ col "kind"; col "id" ]) = 0
-    && sorts (u |> Q.group_by [ col ~ty:Type.string "kind"; col ~ty:Type.int "id" ] [ Agg.count ]) = 0);
+    && sorts
+         (u
+         |> Q.group_by
+              [ col ~ty:Type.string "kind"; col ~ty:Type.int "id" ]
+              [ Agg.count ])
+       = 0);
   expect "union tagged by increasing constants: rows in that order"
     (let rows = Q.to_rows u in
      rows = R.sort_by [ 0; 1 ] rows);
@@ -1726,13 +2065,25 @@ let elision_tests () =
     && Plan.unique
          (Q.plan
             (Q.union
-               [ tagged "a" wn; wn |> Q.select [ E.string "b" |> as_ "kind"; Wn.way |> as_ "id"; Wn.node |> as_ "k" ] ]))
+               [
+                 tagged "a" wn;
+                 wn
+                 |> Q.select
+                      [
+                        E.string "b" |> as_ "kind";
+                        Wn.way |> as_ "id";
+                        Wn.node |> as_ "k";
+                      ];
+               ]))
        = []);
   expect "union with decreasing or repeated tags: no order"
     (Plan.sorted_by (Q.plan (Q.union [ nodes "b"; tagged "a" wn ])) = []
     && Plan.sorted_by (Q.plan (Q.union [ tagged "a" wn; nodes "a" ])) = []);
   expect "union without a constant column: no order"
-    (Plan.sorted_by (Q.plan (Q.union [ wn |> Q.select [ Wn.way ]; wn |> Q.select [ Wn.way ] ])) = [])
+    (Plan.sorted_by
+       (Q.plan
+          (Q.union [ wn |> Q.select [ Wn.way ]; wn |> Q.select [ Wn.way ] ]))
+    = [])
 
 (* ---- The second sketch's join, resolved by the naming rule ---- *)
 
@@ -1757,7 +2108,8 @@ let naming_tests () =
       ]);
   let rows =
     Q.to_rows
-      (marked |> Q.select [ Wn.node; col "rc.node" |> as_ "rc_node"; col "is_vertex" ])
+      (marked
+      |> Q.select [ Wn.node; col "rc.node" |> as_ "rc_node"; col "is_vertex" ])
   in
   expect "sketch 2 join"
     (rows
@@ -1781,7 +2133,8 @@ let naming_tests () =
     marked;
   expect "rows"
     (List.rev !seen
-    = [ (1, 2, true); (1, 2, true); (2, 2, true); (2, 1, false); (2, 2, true) ]);
+    = [ (1, 2, true); (1, 2, true); (2, 2, true); (2, 1, false); (2, 2, true) ]
+    );
   let total = ref 0 in
   Q.iter_batches ~batch_size:2
     (fun b ->
@@ -1791,7 +2144,6 @@ let naming_tests () =
       done)
     (wn |> Q.filter E.(Wn.seq > int 0));
   expect "batches" (!total = 4)
-
 
 (* ---- Bind ---- *)
 
@@ -1843,7 +2195,8 @@ let api_tests () =
          [ Win.running_count (col "is_first") |> as_ "seg" ]
   in
   expect "second window on the same order" (sorts seg = 0);
-  expect "group_by on a running count" (sorts (seg |> Q.group_by [ Wn.way; col "seg" ] [ Agg.count ]) = 0);
+  expect "group_by on a running count"
+    (sorts (seg |> Q.group_by [ Wn.way; col "seg" ] [ Agg.count ]) = 0);
   expect "window rows"
     (Q.to_rows (w |> Q.select [ col "is_first"; col "is_last"; col "next" ])
     = Value.
@@ -1855,25 +2208,48 @@ let api_tests () =
           [ Bool false; Bool true; Null ];
         ]);
   expect "window on another order sorts"
-    (sorts (wn |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.node; Wn.seq ] [ Win.index ]) = 1);
+    (sorts
+       (wn
+       |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.node; Wn.seq ]
+            [ Win.index ])
+    = 1);
   (* Default names of aggregates of the same column. *)
   expect "aggregate names"
-    (Q.columns (wn |> Q.group_by [ Wn.way ] [ Agg.min Wn.node; Agg.max Wn.node; Agg.first Wn.way; Agg.list Wn.seq ])
+    (Q.columns
+       (wn
+       |> Q.group_by [ Wn.way ]
+            [
+              Agg.min Wn.node;
+              Agg.max Wn.node;
+              Agg.first Wn.way;
+              Agg.list Wn.seq;
+            ])
     = [ "way_nodes.way"; "min_node"; "max_node"; "first_way"; "seq" ]);
   (* Bind: results read through descriptors. *)
-  let bound = wn |> Q.select [ Wn.node |> as_ "x"; Wn.way |> as_ "id" ] |> Q.bind Nd.def in
+  let bound =
+    wn |> Q.select [ Wn.node |> as_ "x"; Wn.way |> as_ "id" ] |> Q.bind Nd.def
+  in
   expect "bind columns" (Q.columns bound = [ "nodes.id"; "nodes.x" ]);
   let seen = ref [] in
-  Q.iter_rows (fun r -> seen := (Row.get r Nd.id, Row.get r Nd.x) :: !seen) bound;
-  expect "bind rows" (List.rev !seen = [ (1, 7); (1, 8); (2, 8); (2, 9); (2, 7) ]);
+  Q.iter_rows
+    (fun r -> seen := (Row.get r Nd.id, Row.get r Nd.x) :: !seen)
+    bound;
+  expect "bind rows"
+    (List.rev !seen = [ (1, 7); (1, 8); (2, 8); (2, 9); (2, 7) ]);
   expect "bind keeps the order" (Plan.sorted_by (Q.plan bound) = [ "nodes.id" ]);
   (* Limit stops early and keeps properties. *)
-  expect "limit" (Q.to_rows (wn |> Q.select [ Wn.node ] |> Q.limit 2) = Value.[ [ Int 7 ]; [ Int 8 ] ]);
+  expect "limit"
+    (Q.to_rows (wn |> Q.select [ Wn.node ] |> Q.limit 2)
+    = Value.[ [ Int 7 ]; [ Int 8 ] ]);
   (* Pruning: scans read only the columns used. *)
-  expect "prune filter/select" (scanned (wn |> Q.filter E.(Wn.node > int 7) |> Q.select [ Wn.way ]) = [ [ "way"; "node" ] ]);
+  expect "prune filter/select"
+    (scanned (wn |> Q.filter E.(Wn.node > int 7) |> Q.select [ Wn.way ])
+    = [ [ "way"; "node" ] ]);
   expect "prune semi join right side"
-    (scanned (nd |> Q.semi_join ~on:[ (Nd.id, Wn.node) ] wn) = [ [ "id"; "x" ]; [ "node" ] ]);
-  expect "prune count" (scanned (wn |> Q.group_by [] [ Agg.count ]) = [ [ "way" ] ]);
+    (scanned (nd |> Q.semi_join ~on:[ (Nd.id, Wn.node) ] wn)
+    = [ [ "id"; "x" ]; [ "node" ] ]);
+  expect "prune count"
+    (scanned (wn |> Q.group_by [] [ Agg.count ]) = [ [ "way" ] ]);
   expect "prune join"
     (scanned (wn |> Q.join ~on:[ (Wn.node, Nd.id) ] nd |> Q.select [ Nd.x ])
     = [ [ "node" ]; [ "id"; "x" ] ]);
@@ -1907,16 +2283,25 @@ let string_tests () =
     Table.build S2.def ~sorted_by:[ S2.k ]
       [ Table.values S2.k [ "apple"; "fig"; "kiwi" ] ]
   in
-  let sorted = Q.to_rows (Q.scan t1 |> Q.order_by [ S1.k ] |> Q.select [ S1.n ]) in
-  expect "order_by string" (sorted = Value.[ [ Int 2 ]; [ Int 4 ]; [ Int 3 ]; [ Int 1 ] ]);
+  let sorted =
+    Q.to_rows (Q.scan t1 |> Q.order_by [ S1.k ] |> Q.select [ S1.n ])
+  in
+  expect "order_by string"
+    (sorted = Value.[ [ Int 2 ]; [ Int 4 ]; [ Int 3 ]; [ Int 1 ] ]);
   let joined =
-    Q.to_rows (Q.scan t1 |> Q.join ~on:[ (S1.k, S2.k) ] (Q.scan t2) |> Q.select [ S1.n ])
+    Q.to_rows
+      (Q.scan t1 |> Q.join ~on:[ (S1.k, S2.k) ] (Q.scan t2) |> Q.select [ S1.n ])
   in
   expect "join on strings across dictionaries"
     (joined = Value.[ [ Int 2 ]; [ Int 4 ]; [ Int 3 ] ]);
-  let lt = Q.to_rows (Q.scan t1 |> Q.filter E.(S1.k < string "g") |> Q.select [ S1.n ]) in
-  expect "string order comparison" (lt = Value.[ [ Int 2 ]; [ Int 3 ]; [ Int 4 ] ]);
-  match Table.build S2.def ~sorted_by:[ S2.k ] [ Table.values S2.k [ "b"; "a" ] ] with
+  let lt =
+    Q.to_rows (Q.scan t1 |> Q.filter E.(S1.k < string "g") |> Q.select [ S1.n ])
+  in
+  expect "string order comparison"
+    (lt = Value.[ [ Int 2 ]; [ Int 3 ]; [ Int 4 ] ]);
+  match
+    Table.build S2.def ~sorted_by:[ S2.k ] [ Table.values S2.k [ "b"; "a" ] ]
+  with
   | _ -> failwith "declared string order not verified"
   | exception Query_error _ -> ()
 
@@ -1924,7 +2309,9 @@ let string_tests () =
 
 let contains s sub =
   let n = String.length sub in
-  let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
+  let rec go i =
+    i + n <= String.length s && (String.sub s i n = sub || go (i + 1))
+  in
   go 0
 
 let error_test name ~expect:fragments f =
@@ -1940,22 +2327,28 @@ let error_test name ~expect:fragments f =
 let error_tests () =
   let wn = Q.scan Wn.table and nd = Q.scan Nd.table in
   error_test "unknown descriptor"
-    ~expect:[ "unknown column nodes.x"; "way_nodes.way : int"; "way_nodes.node : int" ]
-    (fun () -> wn |> Q.filter E.(Nd.x > int 0));
-  error_test "unknown name" ~expect:[ "Q.order_by"; "col \"wat\""; "Available columns" ]
-    (fun () -> wn |> Q.order_by [ col "wat" ]);
-  error_test "ambiguous self-join" ~expect:[ "ambiguous column way_nodes.way"; "Q.alias" ]
-    (fun () -> wn |> Q.join ~on:[ (Wn.node, Wn.node) ] wn |> Q.order_by [ Wn.way ]);
+    ~expect:
+      [
+        "unknown column nodes.x"; "way_nodes.way : int"; "way_nodes.node : int";
+      ] (fun () -> wn |> Q.filter E.(Nd.x > int 0));
+  error_test "unknown name"
+    ~expect:[ "Q.order_by"; "col \"wat\""; "Available columns" ] (fun () ->
+      wn |> Q.order_by [ col "wat" ]);
+  error_test "ambiguous self-join"
+    ~expect:[ "ambiguous column way_nodes.way"; "Q.alias" ] (fun () ->
+      wn |> Q.join ~on:[ (Wn.node, Wn.node) ] wn |> Q.order_by [ Wn.way ]);
   error_test "ambiguous name" ~expect:[ "ambiguous"; "col \"way\"" ] (fun () ->
       wn |> Q.join ~on:[ (Wn.node, Wn.node) ] wn |> Q.order_by [ col "way" ]);
   error_test "type of col"
-    ~expect:[ "comparison of col \"node\", of type int, with \"x\", of type string" ]
+    ~expect:
+      [ "comparison of col \"node\", of type int, with \"x\", of type string" ]
     (fun () -> wn |> Q.filter E.(col "node" = string "x"));
   error_test "join key types" ~expect:[ "cannot join"; "string" ] (fun () ->
       Q.scan (Table.build S2.def [ Table.values S2.k [] ])
       |> Q.join ~on:[ (col "k", Nd.id) ] nd);
-  error_test "aggregate outside group_by" ~expect:[ "Agg.count"; "only allowed" ]
-    (fun () -> wn |> Q.with_column "n" Agg.count);
+  error_test "aggregate outside group_by"
+    ~expect:[ "Agg.count"; "only allowed" ] (fun () ->
+      wn |> Q.with_column "n" Agg.count);
   error_test "not an aggregate" ~expect:[ "is not an aggregate" ] (fun () ->
       wn |> Q.group_by [ Wn.way ] [ Wn.node ]);
   error_test "unnamed computed column" ~expect:[ "needs a name" ] (fun () ->
@@ -1963,44 +2356,54 @@ let error_tests () =
   error_test "duplicate output names"
     ~expect:[ "named way (way_nodes.way and way_nodes.way)" ] (fun () ->
       wn |> Q.select [ Wn.way; Wn.way ]);
-  error_test "explicit name like a key" ~expect:[ "named way (way_nodes.way and way)" ]
-    (fun () -> wn |> Q.group_by [ Wn.way ] [ Agg.first Wn.node |> as_ "way" ]);
-  error_test "window order not total" ~expect:[ "not total"; "way_nodes.node" ] (fun () ->
-      wn |> Q.window ~within:[ Wn.node ] ~order_by:[] [ Win.index ]);
-  error_test "window function outside a window" ~expect:[ "only allowed in the list of Q.window" ]
-    (fun () -> wn |> Q.with_column "i" Win.index);
-  error_test "window function needs a name" ~expect:[ "needs a name" ] (fun () ->
+  error_test "explicit name like a key"
+    ~expect:[ "named way (way_nodes.way and way)" ] (fun () ->
+      wn |> Q.group_by [ Wn.way ] [ Agg.first Wn.node |> as_ "way" ]);
+  error_test "window order not total" ~expect:[ "not total"; "way_nodes.node" ]
+    (fun () -> wn |> Q.window ~within:[ Wn.node ] ~order_by:[] [ Win.index ]);
+  error_test "window function outside a window"
+    ~expect:[ "only allowed in the list of Q.window" ] (fun () ->
+      wn |> Q.with_column "i" Win.index);
+  error_test "window function needs a name" ~expect:[ "needs a name" ]
+    (fun () ->
       wn |> Q.window ~within:[ Wn.way ] ~order_by:[ Wn.seq ] [ Win.lag Wn.node ]);
   error_test "bind: missing column" ~expect:[ "no output column x" ] (fun () ->
       wn |> Q.select [ Wn.way |> as_ "id"; Wn.seq |> as_ "y" ] |> Q.bind Nd.def);
   error_test "existing column" ~expect:[ "already exists" ] (fun () ->
       wn |> Q.with_column "seq" (E.int 1));
-  error_test "aggregate result is a new column" ~expect:[ "col \"node\"" ] (fun () ->
-      wn |> Q.group_by [ Wn.way ] [ Agg.list Wn.node ] |> Q.filter E.(Wn.node > int 1));
-  error_test "join key must be a column" ~expect:[ "not a column reference" ] (fun () ->
-      wn |> Q.join ~on:[ (E.(Wn.node + int 1), Nd.id) ] nd);
-  error_test "to_table duplicate names"
-    ~expect:[ "several output columns are named way (way_nodes.way, r.way)" ] (fun () ->
-      Q.to_table (wn |> Q.join ~on:[ (Wn.node, Wn.node) ] (wn |> Q.alias "r")));
-  error_test "declared order" ~expect:[ "declared sorted by (id)"; "row 0 (id=2)" ]
+  error_test "aggregate result is a new column" ~expect:[ "col \"node\"" ]
     (fun () ->
+      wn
+      |> Q.group_by [ Wn.way ] [ Agg.list Wn.node ]
+      |> Q.filter E.(Wn.node > int 1));
+  error_test "join key must be a column" ~expect:[ "not a column reference" ]
+    (fun () -> wn |> Q.join ~on:[ (E.(Wn.node + int 1), Nd.id) ] nd);
+  error_test "to_table duplicate names"
+    ~expect:[ "several output columns are named way (way_nodes.way, r.way)" ]
+    (fun () ->
+      Q.to_table (wn |> Q.join ~on:[ (Wn.node, Wn.node) ] (wn |> Q.alias "r")));
+  error_test "declared order"
+    ~expect:[ "declared sorted by (id)"; "row 0 (id=2)" ] (fun () ->
       Table.build Nd.def ~sorted_by:[ Nd.id ]
         [ Table.values Nd.id [ 2; 1 ]; Table.values Nd.x [ 0; 0 ] ]);
-  error_test "declared unique" ~expect:[ "declared unique on (id)"; "rows 0 and 1" ]
-    (fun () ->
+  error_test "declared unique"
+    ~expect:[ "declared unique on (id)"; "rows 0 and 1" ] (fun () ->
       Table.build Nd.def ~unique:[ Nd.id ]
         [ Table.values Nd.id [ 1; 1 ]; Table.values Nd.x [ 0; 0 ] ]);
   error_test "missing values" ~expect:[ "no values for column x" ] (fun () ->
       Table.build Nd.def [ Table.values Nd.id [ 1 ] ]);
   error_test "length mismatch" ~expect:[ "has 2 values" ] (fun () ->
-      Table.build Nd.def [ Table.values Nd.id [ 1 ]; Table.values Nd.x [ 1; 2 ] ]);
+      Table.build Nd.def
+        [ Table.values Nd.id [ 1 ]; Table.values Nd.x [ 1; 2 ] ]);
   error_test "untyped col read from OCaml" ~expect:[ "not known" ] (fun () ->
       Q.iter_rows (fun r -> ignore (Row.get r (col "way") : int)) wn);
   error_test "udf must add one value" ~expect:[ "exactly one value" ] (fun () ->
       Q.to_rows
         (wn
-        |> Q.group_by [ Wn.way ] [ Agg.udf "bad" Type.int [ Wn.node ] (fun _ _ -> ()) ]));
-  error_test "udf input not declared" ~expect:[ "not one of the inputs" ] (fun () ->
+        |> Q.group_by [ Wn.way ]
+             [ Agg.udf "bad" Type.int [ Wn.node ] (fun _ _ -> ()) ]));
+  error_test "udf input not declared" ~expect:[ "not one of the inputs" ]
+    (fun () ->
       Q.to_rows
         (wn
         |> Q.group_by [ Wn.way ]
@@ -2030,7 +2433,6 @@ let hilbert_tests () =
     done
   done
 
-
 (* ---- User functions of any arity ---- *)
 
 let func_test =
@@ -2044,8 +2446,14 @@ let func_test =
           (fun k s w -> (100 * k) + (10 * String.length s) + w)
       in
       let f4 =
-        E.func "f4" Type.(list int)
-          [ Type.(list int), B.l; Type.int, B.w; Type.int, col "k1"; Type.string, B.k2 ]
+        E.func "f4"
+          Type.(list int)
+          [
+            (Type.(list int), B.l);
+            (Type.int, B.w);
+            (Type.int, col "k1");
+            (Type.string, B.k2);
+          ]
           (fun l w k s -> List.map (fun x -> x + w + k + String.length s) l)
       in
       let f0 = E.func "f0" Type.string [] "c" in
@@ -2056,7 +2464,10 @@ let func_test =
       let expected =
         List.map
           (fun r ->
-            let k = R.get r 0 and s = R.get r 1 and w = R.get r 2 and l = R.get r 3 in
+            let k = R.get r 0
+            and s = R.get r 1
+            and w = R.get r 2
+            and l = R.get r 3 in
             [
               (match (k, s, w) with
               | Value.Int k, Value.String s, Value.Int w ->
@@ -2097,32 +2508,47 @@ end
    last [f], null or not. *)
 let stats =
   Agg.udf_record "stats" Stats.def [ A.v; A.k2; A.f ] (fun g r ->
-      let v = Group.column g A.v and k2 = Group.column g A.k2 and f = Group.column g A.f in
-      let vs = List.filter_map (Slice.get_opt v) (List.init (Slice.length v) Fun.id) in
+      let v = Group.column g A.v
+      and k2 = Group.column g A.k2
+      and f = Group.column g A.f in
+      let vs =
+        List.filter_map (Slice.get_opt v) (List.init (Slice.length v) Fun.id)
+      in
       Record.set r Stats.n (List.length vs);
       if vs <> [] then Record.set r Stats.total (List.fold_left ( + ) 0 vs);
       Record.set r Stats.names
-        (List.filter_map (Slice.get_opt k2) (List.init (Slice.length k2) Fun.id));
+        (List.filter_map (Slice.get_opt k2)
+           (List.init (Slice.length k2) Fun.id));
       let n = Group.length g in
-      Record.set_opt r Stats.last_f (if n = 0 then None else Slice.get_opt f (n - 1)))
+      Record.set_opt r Stats.last_f
+        (if n = 0 then None else Slice.get_opt f (n - 1)))
 
 let ends =
   Agg.udf_record "ends" Ends.def [ A.k2 ] (fun g r ->
       let k2 = Group.column g A.k2 in
-      if Group.length g > 0 then Record.set_opt r Ends.first_k2 (Slice.get_opt k2 0);
+      if Group.length g > 0 then
+        Record.set_opt r Ends.first_k2 (Slice.get_opt k2 0);
       Record.set r (col ~ty:Type.int "rows") (Group.length g))
 
 let ref_stats rows =
-  let vs = List.filter_map (fun r -> match R.get r 2 with Value.Int x -> Some x | _ -> None) rows in
+  let vs =
+    List.filter_map
+      (fun r -> match R.get r 2 with Value.Int x -> Some x | _ -> None)
+      rows
+  in
   [
     Value.Int (List.length vs);
     (if vs = [] then Value.Null else Value.Int (List.fold_left ( + ) 0 vs));
-    Value.List (List.filter (( <> ) Value.Null) (List.map (fun r -> R.get r 1) rows));
+    Value.List
+      (List.filter (( <> ) Value.Null) (List.map (fun r -> R.get r 1) rows));
     (match List.rev rows with [] -> Value.Null | r :: _ -> R.get r 3);
   ]
 
 let ref_ends rows =
-  [ (match rows with [] -> Value.Null | r :: _ -> R.get r 1); Value.Int (List.length rows) ]
+  [
+    (match rows with [] -> Value.Null | r :: _ -> R.get r 1);
+    Value.Int (List.length rows);
+  ]
 
 let udf_record_test =
   test ~count:500 "udf_record: several outputs, with other aggregates, subsets"
@@ -2136,31 +2562,42 @@ let udf_record_test =
         (show_rows rows))
     (fun (rows, keys, layout, batch_size) ->
       let rows, t =
-        make_input build_a a_columns (if keys = [] then Unsorted else layout) keys rows
+        make_input build_a a_columns
+          (if keys = [] then Unsorted else layout)
+          keys rows
       in
       let key_exprs = Exprs.of_list (List.map (List.nth a_columns) keys) in
       let q =
         Q.scan t
         |> Q.group_by key_exprs
              (Exprs.of_list
-                [ E.Any stats; E.Any Agg.count; E.Any ends; E.Any (Agg.max A.v |> as_ "mx") ])
+                [
+                  E.Any stats;
+                  E.Any Agg.count;
+                  E.Any ends;
+                  E.Any (Agg.max A.v |> as_ "mx");
+                ])
       in
       let gs = R.groups keys rows in
       let gs = if keys = [] && gs = [] then [ ([], []) ] else gs in
       let expected =
         List.map
-          (fun (k, rs) -> k @ ref_stats rs @ [ R.count rs ] @ ref_ends rs @ [ R.max 2 rs ])
+          (fun (k, rs) ->
+            k @ ref_stats rs @ [ R.count rs ] @ ref_ends rs @ [ R.max 2 rs ])
           gs
       in
       let nk = List.length keys in
       (* A subset of the outputs, through their descriptors. *)
       let subset = q |> Q.select [ Stats.names; Ends.rows; col "mx" ] in
       let expected_subset =
-        List.map (fun r -> [ R.get r (nk + 2); R.get r (nk + 6); R.get r (nk + 7) ]) expected
+        List.map
+          (fun r -> [ R.get r (nk + 2); R.get r (nk + 6); R.get r (nk + 7) ])
+          expected
       in
       let total_only = q |> Q.select [ Stats.total ] in
       check_bags ~name:"udf_record" expected (Q.to_rows ~batch_size q)
-      && check_bags ~name:"subset" expected_subset (Q.to_rows ~batch_size subset)
+      && check_bags ~name:"subset" expected_subset
+           (Q.to_rows ~batch_size subset)
       && check_bags ~name:"one output"
            (List.map (fun r -> [ R.get r (nk + 1) ]) expected)
            (Q.to_rows ~batch_size total_only))
@@ -2172,7 +2609,9 @@ let ref_replicate ~ordinal rows =
     (fun r ->
       match R.get r 2 with
       | Value.Int v ->
-          List.init (abs v mod 4) (fun j ->
+          List.init
+            (abs v mod 4)
+            (fun j ->
               r
               @ [
                   Value.Int (v + j);
@@ -2194,9 +2633,11 @@ let flat_map_test =
       let expected = ref_replicate ~ordinal:true rows in
       let pick ks = List.map (fun r -> List.map (R.get r) ks) in
       check_rows ~name:"flat_map" expected (Q.to_rows ~batch_size with_ord)
-      && check_rows ~name:"flat_map, no ordinal" (ref_replicate ~ordinal:false rows)
+      && check_rows ~name:"flat_map, no ordinal"
+           (ref_replicate ~ordinal:false rows)
            (Q.to_rows ~batch_size without)
-      && check_rows ~name:"flat_map, outputs only" (pick [ 4; 7 ] expected)
+      && check_rows ~name:"flat_map, outputs only"
+           (pick [ 4; 7 ] expected)
            (Q.to_rows ~batch_size (with_ord |> Q.select [ Fm.x; col "n" ]))
       && check_rows ~name:"flat_map, input only" (pick [ 0 ] expected)
            (Q.to_rows ~batch_size (with_ord |> Q.select [ A.k1 ]))
@@ -2206,7 +2647,9 @@ let flat_map_test =
               (fun r ->
                 match R.get r 6 with
                 | Value.List l ->
-                    List.mapi (fun i e -> [ R.get r 0; e; R.get r 4; Value.Int i ]) l
+                    List.mapi
+                      (fun i e -> [ R.get r 0; e; R.get r 4; Value.Int i ])
+                      l
                 | _ -> [])
               expected)
            (Q.to_rows ~batch_size
@@ -2221,52 +2664,90 @@ let flat_map_test =
                 | Value.List l, x ->
                     let l2 = l @ [ x; x ] in
                     List.mapi
-                      (fun i e -> [ (match List.nth_opt l i with Some v -> v | None -> Value.Null); e ])
+                      (fun i e ->
+                        [
+                          (match List.nth_opt l i with
+                          | Some v -> v
+                          | None -> Value.Null);
+                          e;
+                        ])
                       l2
                 | _ -> [])
               expected)
            (Q.to_rows ~batch_size
               (with_ord
-              |> Q.select [ Fm.l; E.(list_append (list_append Fm.l Fm.x) Fm.x) |> as_ "l2" ]
+              |> Q.select
+                   [
+                     Fm.l;
+                     E.(list_append (list_append Fm.l Fm.x) Fm.x) |> as_ "l2";
+                   ]
               |> Q.unnest [ Fm.l; col "l2" ])))
 
 let flat_map_api_tests () =
-  let t = build_a [ [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ] ] in
+  let t =
+    build_a [ [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ] ]
+  in
   (* After a group_by without keys: the ordinal alone is unique, and orders the rows. *)
-  let one = Q.scan t |> Q.group_by [] [ Agg.max A.v |> as_ "v"; Agg.first A.k2 |> as_ "k2" ] in
+  let one =
+    Q.scan t
+    |> Q.group_by [] [ Agg.max A.v |> as_ "v"; Agg.first A.k2 |> as_ "k2" ]
+  in
   let fm =
     one
-    |> Q.flat_map ~ordinal:"n" "rep" Fm.def [ col ~ty:Type.int "v" ] (fun row out ->
+    |> Q.flat_map ~ordinal:"n" "rep" Fm.def
+         [ col ~ty:Type.int "v" ]
+         (fun row out ->
            for j = 1 to Row.get row (col ~ty:Type.int "v") do
              Rows.add out (fun r -> Record.set r Fm.x j)
            done)
   in
   expect "flat_map: ordinal unique" (Plan.unique (Q.plan fm) = [ [ "n" ] ]);
-  expect "flat_map: ordinal order" (Plan.count (( = ) Plan.Sort) (Q.plan (fm |> Q.order_by [ col "n" ])) = 0);
-  expect "flat_map: rows" (Q.to_rows (fm |> Q.select [ Fm.x; col "n" ]) = [ [ Value.Int 1; Value.Int 0 ]; [ Value.Int 2; Value.Int 1 ] ]);
+  expect "flat_map: ordinal order"
+    (Plan.count (( = ) Plan.Sort) (Q.plan (fm |> Q.order_by [ col "n" ])) = 0);
+  expect "flat_map: rows"
+    (Q.to_rows (fm |> Q.select [ Fm.x; col "n" ])
+    = [ [ Value.Int 1; Value.Int 0 ]; [ Value.Int 2; Value.Int 1 ] ]);
   (* Errors. *)
-  let fails name f = match f () with _ -> failwith (name ^ " accepted") | exception Query_error _ -> () in
-  fails "ordinal named like a column" (fun () -> Q.scan t |> replicate ~ordinal:"v");
+  let fails name f =
+    match f () with
+    | _ -> failwith (name ^ " accepted")
+    | exception Query_error _ -> ()
+  in
+  fails "ordinal named like a column" (fun () ->
+      Q.scan t |> replicate ~ordinal:"v");
   fails "unnest of a non-list" (fun () -> Q.scan t |> Q.unnest [ A.v ]);
   fails "unnamed computed input" (fun () ->
       Q.scan t |> Q.flat_map "f" Fm.def [ E.(A.v + int 1) ] (fun _ _ -> ()));
   fails "reading a column that is not an input" (fun () ->
-      Q.scan t |> Q.flat_map "f" Fm.def [ A.v ] (fun row _ -> ignore (Row.get row A.k1)) |> Q.to_rows);
+      Q.scan t
+      |> Q.flat_map "f" Fm.def [ A.v ] (fun row _ -> ignore (Row.get row A.k1))
+      |> Q.to_rows);
   fails "setting a foreign column" (fun () ->
-      Q.scan t |> Q.flat_map "f" Fm.def [ A.v ] (fun _ out -> Rows.add out (fun r -> Record.set r A.v 1)) |> Q.to_rows);
-  expect "explain" (contains (Q.explain (Q.scan t |> replicate ~ordinal:"n")) "flat_map replicate")
+      Q.scan t
+      |> Q.flat_map "f" Fm.def [ A.v ] (fun _ out ->
+          Rows.add out (fun r -> Record.set r A.v 1))
+      |> Q.to_rows);
+  expect "explain"
+    (contains
+       (Q.explain (Q.scan t |> replicate ~ordinal:"n"))
+       "flat_map replicate")
 
 (* ---- Union ---- *)
 
 let union_test =
   test "union: rows of each input in turn, then other operators"
-    G.(quad gen_a_rows gen_b_rows (pair (oneof_list layouts) (oneof_list layouts)) gen_batch_size)
+    G.(
+      quad gen_a_rows gen_b_rows
+        (pair (oneof_list layouts) (oneof_list layouts))
+        gen_batch_size)
     (fun (a, b, _, bs) ->
       Printf.sprintf "batch=%d\n%s\n--\n%s" bs (show_rows a) (show_rows b))
     (fun (a, b, (la, lb), batch_size) ->
       let a, ta = make_input build_a a_columns la [ 0 ] a in
       let b, tb = make_input build_b b_columns lb [ 1 ] b in
-      let left = Q.scan ta |> Q.filter E.(A.v > int 0) |> Q.select [ A.k1; A.k2; A.v ] in
+      let left =
+        Q.scan ta |> Q.filter E.(A.v > int 0) |> Q.select [ A.k1; A.k2; A.v ]
+      in
       let right = Q.scan tb |> Q.select [ B.k1; B.k2; B.w |> as_ "v" ] in
       let u = Q.union [ left; right; left ] in
       let left_rows =
@@ -2277,14 +2758,24 @@ let union_test =
             | _ -> None)
           a
       in
-      let right_rows = List.map (fun r -> [ R.get r 0; R.get r 1; R.get r 2 ]) b in
+      let right_rows =
+        List.map (fun r -> [ R.get r 0; R.get r 1; R.get r 2 ]) b
+      in
       let all = left_rows @ right_rows @ left_rows in
       let grouped =
         u
-        |> Q.group_by [ col "k2" ] [ Agg.count; Agg.sum (col "v") |> as_ "s"; Agg.list (col "k1") |> as_ "ks" ]
+        |> Q.group_by
+             [ col "k2" ]
+             [
+               Agg.count;
+               Agg.sum (col "v") |> as_ "s";
+               Agg.list (col "k1") |> as_ "ks";
+             ]
       in
       let joined =
-        u |> Q.select [ col "k2" ] |> Q.join ~on:[ (col "k2", A.k2) ] (Q.scan ta |> Q.alias "t")
+        u
+        |> Q.select [ col "k2" ]
+        |> Q.join ~on:[ (col "k2", A.k2) ] (Q.scan ta |> Q.alias "t")
         |> Q.select [ col "k2"; col "t.v" ]
       in
       check_rows ~name:"union" all (Q.to_rows ~batch_size u)
@@ -2307,11 +2798,16 @@ let union_test =
 let union_api_tests () =
   (* Descriptors still refer to the columns when every input is bound to the same
      declaration. *)
-  let t = build_a [ [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ] ] in
+  let t =
+    build_a [ [ Value.Int 1; Value.String "x"; Value.Int 2; Value.Float 0.5 ] ]
+  in
   let u = Q.union [ Q.scan t; Q.scan t |> Q.filter E.(A.v > int 0) ] in
-  expect "union keeps origin" (Q.to_rows (u |> Q.select [ A.k2 ]) = [ [ Value.String "x" ]; [ Value.String "x" ] ]);
+  expect "union keeps origin"
+    (Q.to_rows (u |> Q.select [ A.k2 ])
+    = [ [ Value.String "x" ]; [ Value.String "x" ] ]);
   expect "union plan" (Plan.count (( = ) Plan.Union) (Q.plan u) = 1);
-  expect "union: nothing known" (Plan.sorted_by (Q.plan u) = [] && Plan.unique (Q.plan u) = []);
+  expect "union: nothing known"
+    (Plan.sorted_by (Q.plan u) = [] && Plan.unique (Q.plan u) = []);
   (match Q.union [ Q.scan t; Q.scan t |> Q.select [ A.k1 ] ] with
   | _ -> failwith "union of different schemas accepted"
   | exception Query_error _ -> ());
@@ -2325,14 +2821,15 @@ let union_api_tests () =
   (match
      Q.scan t
      |> Q.group_by [ A.k1 ]
-          [ Agg.udf_record "bad" Ends.def [ A.k2 ] (fun _ r -> Record.set r Stats.n 1) ]
+          [
+            Agg.udf_record "bad" Ends.def [ A.k2 ] (fun _ r ->
+                Record.set r Stats.n 1);
+          ]
      |> Q.to_rows
    with
   | _ -> failwith "Record.set of a foreign column accepted"
   | exception Query_error _ -> ());
-  let explain =
-    Q.explain (Q.scan t |> Q.group_by [ A.k1 ] [ stats ])
-  in
+  let explain = Q.explain (Q.scan t |> Q.group_by [ A.k1 ] [ stats ]) in
   expect "explain shows the record once"
     (List.length (String.split_on_char '(' explain) < 12)
 
@@ -2350,53 +2847,60 @@ let only tests =
   | Some sub ->
       let contains s =
         let n = String.length sub in
-        let rec at i = i + n <= String.length s && (String.sub s i n = sub || at (i + 1)) in
+        let rec at i =
+          i + n <= String.length s && (String.sub s i n = sub || at (i + 1))
+        in
         at 0
       in
-      List.filter (fun (QCheck2.Test.Test cell) -> contains (QCheck2.Test.get_name cell)) tests
+      List.filter
+        (fun (QCheck2.Test.Test cell) -> contains (QCheck2.Test.get_name cell))
+        tests
 
 let () =
   QCheck_base_runner.run_tests_main
   @@ only
-    [
-      scan_test;
-      scan_list_test;
-      filter_test;
-      compute_test;
-      list_functions_test;
-      order_by_test;
-      join_test;
-      self_join_test;
-      left_join_nulls_test;
-      group_by_test;
-      group_by_left_join_test;
-      distinct_test;
-      window_test;
-      window_order_test;
-      limit_test;
-      bind_test;
-      func_test;
-      udf_record_test;
-      flat_map_test;
-      union_test;
-      properties_test;
-      budget_test;
-      partitioned_lookup_test;
-      domains_test;
-      parallel_join_test;
-      parallel_sort_merge_test;
-      parallel_partitioned_lookup_test;
-      parallel_join_limit_test;
-      failure_test;
-      unit "planner: sort elision" elision_tests;
-      unit "naming: sketch 2 join, typed rows" naming_tests;
-      unit "window, bind, aggregate names, limit, pruning" api_tests;
-      unit "strings: dictionaries and order" string_tests;
-      unit "errors: plan-time and table declarations" error_tests;
-      unit "hilbert keys" hilbert_tests;
-      unit "joins: empty right side under an exceeded budget" empty_right_tests;
-      unit "parallel: same rows on 1 and several domains, seed 487056102" domains_seed_test;
-      unit "joins: an empty right side neither partitions nor spills" empty_right_no_spill_tests;
-      unit "union and udf_record: API" union_api_tests;
-      unit "flat_map and unnest: API" flat_map_api_tests;
-    ]
+       [
+         scan_test;
+         scan_list_test;
+         filter_test;
+         compute_test;
+         list_functions_test;
+         order_by_test;
+         join_test;
+         self_join_test;
+         left_join_nulls_test;
+         group_by_test;
+         group_by_left_join_test;
+         distinct_test;
+         window_test;
+         window_order_test;
+         limit_test;
+         bind_test;
+         func_test;
+         udf_record_test;
+         flat_map_test;
+         union_test;
+         properties_test;
+         budget_test;
+         partitioned_lookup_test;
+         domains_test;
+         parallel_join_test;
+         parallel_sort_merge_test;
+         parallel_partitioned_lookup_test;
+         parallel_join_limit_test;
+         failure_test;
+         unit "planner: sort elision" elision_tests;
+         unit "naming: sketch 2 join, typed rows" naming_tests;
+         unit "window, bind, aggregate names, limit, pruning" api_tests;
+         unit "strings: dictionaries and order" string_tests;
+         unit "errors: plan-time and table declarations" error_tests;
+         unit "hilbert keys" hilbert_tests;
+         unit "joins: empty right side under an exceeded budget"
+           empty_right_tests;
+         unit "parallel: same rows on 1 and several domains, seed 487056102"
+           domains_seed_test;
+         unit "joins: an empty right side neither partitions nor spills"
+           empty_right_no_spill_tests;
+         unit "union and udf_record: API" union_api_tests;
+         unit "flat_map and unnest: API" flat_map_api_tests;
+       ]

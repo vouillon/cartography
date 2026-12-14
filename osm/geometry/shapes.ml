@@ -12,11 +12,15 @@ module Assembled = struct
   let diagnostics = Table.string def "diagnostics"
 end
 
-let coords lons lats = Geom.Coords.of_arrays (Array.of_list lons) (Array.of_list lats)
+let coords lons lats =
+  Geom.Coords.of_arrays (Array.of_list lons) (Array.of_list lats)
 
 let multi_polygon lons lats rings polygons =
-  { Geom.Multi_polygon.coords = coords lons lats; rings = Array.of_list rings;
-    polygons = Array.of_list polygons }
+  {
+    Geom.Multi_polygon.coords = coords lons lats;
+    rings = Array.of_list rings;
+    polygons = Array.of_list polygons;
+  }
 
 let diagnostic_kinds = function
   | [] -> ""
@@ -31,29 +35,36 @@ let diagnostic_kinds = function
           | Coincident_rings _ -> "coincident"
           | Role_mismatch _ -> "role-mismatch")
         diagnostics
-      |> List.sort_uniq String.compare |> String.concat ","
+      |> List.sort_uniq String.compare
+      |> String.concat ","
 
 let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
   Agg.udf_record "assemble" Assembled.def
-    [ way; role; first_node; last_node; lons; lats; complete ]
-    (fun g out ->
+    [ way; role; first_node; last_node; lons; lats; complete ] (fun g out ->
       let column e = Group.column g e in
       let way = column way and role = column role in
       let first_node = column first_node and last_node = column last_node in
-      let lons = column lons and lats = column lats and complete = column complete in
+      let lons = column lons
+      and lats = column lats
+      and complete = column complete in
       let incomplete = ref false in
       let members =
         List.filter_map
           (fun i ->
-            match (Slice.get_opt complete i, Slice.get_int_array_opt lons i) with
+            match
+              (Slice.get_opt complete i, Slice.get_int_array_opt lons i)
+            with
             | Some true, Some xs when Array.length xs > 0 ->
                 Some
                   {
                     RA.way_id = Slice.get way i;
                     first_node = Slice.get first_node i;
                     last_node = Slice.get last_node i;
-                    coords = Geom.Coords.of_arrays xs (Slice.get_int_array lats i);
-                    role = RA.role_of_string (Option.value ~default:"" (Slice.get_opt role i));
+                    coords =
+                      Geom.Coords.of_arrays xs (Slice.get_int_array lats i);
+                    role =
+                      RA.role_of_string
+                        (Option.value ~default:"" (Slice.get_opt role i));
                   }
             | _ ->
                 incomplete := true;
@@ -65,7 +76,8 @@ let assemble ~way ~role ~first_node ~last_node ~lons ~lats ~complete =
         | [] -> Geom.Multi_polygon.empty
         | _ ->
             let result = RA.assemble (Array.of_list members) in
-            Record.set out Assembled.diagnostics (diagnostic_kinds result.diagnostics);
+            Record.set out Assembled.diagnostics
+              (diagnostic_kinds result.diagnostics);
             result.polygons
       in
       let xs, ys = Geom.Coords.to_arrays polygons.coords in
@@ -93,15 +105,15 @@ let rev_in_place a n =
 let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
   q
   |> Q.flat_map_batch ~at_most_one:true "assemble_way" Assembled.def
-       [ first_node; last_node; lons; lats; complete ]
-       (fun b ->
+       [ first_node; last_node; lons; lats; complete ] (fun b ->
          let first_v = Slice.Int.of_slice (Batch.column b first_node) in
          let last_v = Slice.Int.of_slice (Batch.column b last_node) in
          let lons_v = Slice.Int_list.of_slice (Batch.column b lons) in
          let lats_v = Slice.Int_list.of_slice (Batch.column b lats) in
          let lons_c = Batch.column b lons in
          let complete_v = Slice.Bool.of_slice (Batch.column b complete) in
-         let xs_buf = ref (Array.make 64 0) and ys_buf = ref (Array.make 64 0) in
+         let xs_buf = ref (Array.make 64 0)
+         and ys_buf = ref (Array.make 64 0) in
          let ring2 = [| 0; 0 |] in
          let emit_empty o ~complete ~diag =
            Record.set_int_array o Assembled.lons empty_ints;
@@ -113,19 +125,25 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
          in
          fun row out ->
            Rows.add out (fun o ->
-               if Slice.Bool.is_null complete_v row || not (Slice.Bool.get complete_v row) || Slice.is_null lons_c row then
-                 emit_empty o ~complete:false ~diag:""
+               if
+                 Slice.Bool.is_null complete_v row
+                 || (not (Slice.Bool.get complete_v row))
+                 || Slice.is_null lons_c row
+               then emit_empty o ~complete:false ~diag:""
                else
-                 let lo = Slice.Int_list.row_start lons_v row and hi = Slice.Int_list.row_end lons_v row in
+                 let lo = Slice.Int_list.row_start lons_v row
+                 and hi = Slice.Int_list.row_end lons_v row in
                  let len = hi - lo in
                  if len = 0 then emit_empty o ~complete:false ~diag:""
-                 else if len < 2 then emit_empty o ~complete:true ~diag:"empty-member"
-                 else if Slice.Int.get first_v row <> Slice.Int.get last_v row then
-                   emit_empty o ~complete:true ~diag:"unclosed"
+                 else if len < 2 then
+                   emit_empty o ~complete:true ~diag:"empty-member"
+                 else if Slice.Int.get first_v row <> Slice.Int.get last_v row
+                 then emit_empty o ~complete:true ~diag:"unclosed"
                  else begin
                    (* Single closed way: deduplicate directly from Bigarray into reusable
                       batch scratch arrays with zero per-row array allocations. *)
-                   let x0 = Slice.Int_list.elem lons_v lo and y0 = Slice.Int_list.elem lats_v lo in
+                   let x0 = Slice.Int_list.elem lons_v lo
+                   and y0 = Slice.Int_list.elem lats_v lo in
                    let stop = ref (hi - 1) in
                    while
                      !stop > lo
@@ -148,20 +166,29 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
                    Array.unsafe_set ys 0 y0;
                    let m = ref 1 in
                    for k = lo + 1 to !stop do
-                     let x = Slice.Int_list.elem lons_v k and y = Slice.Int_list.elem lats_v k in
+                     let x = Slice.Int_list.elem lons_v k
+                     and y = Slice.Int_list.elem lats_v k in
                      let prev = !m - 1 in
-                     if x <> Array.unsafe_get xs prev || y <> Array.unsafe_get ys prev then begin
+                     if
+                       x <> Array.unsafe_get xs prev
+                       || y <> Array.unsafe_get ys prev
+                     then begin
                        Array.unsafe_set xs !m x;
                        Array.unsafe_set ys !m y;
                        incr m
                      end
                    done;
                    let m = !m in
-                   let sign = if m < 3 then 0 else Predicates.ring_sign_arrays xs ys m in
-                   if sign = 0 then emit_empty o ~complete:true ~diag:"degenerate"
+                   let sign =
+                     if m < 3 then 0 else Predicates.ring_sign_arrays xs ys m
+                   in
+                   if sign = 0 then
+                     emit_empty o ~complete:true ~diag:"degenerate"
                    else begin
                      let self_int =
-                       match Predicates.ring_self_intersects_arrays xs ys m with Some true -> true | _ -> false
+                       match Predicates.ring_self_intersects_arrays xs ys m with
+                       | Some true -> true
+                       | _ -> false
                      in
                      if sign < 0 then begin
                        rev_in_place xs m;
@@ -173,7 +200,8 @@ let assemble_way ~way:_ ~first_node ~last_node ~lons ~lats ~complete q =
                      Record.set_int_subarray o Assembled.rings ring2 0 2;
                      Record.set_int_array o Assembled.polygons one_poly;
                      Record.set o Assembled.complete true;
-                     Record.set o Assembled.diagnostics (if self_int then "self-intersection" else "")
+                     Record.set o Assembled.diagnostics
+                       (if self_int then "self-intersection" else "")
                    end
                  end))
 
@@ -206,64 +234,69 @@ end
 let with_bbox ~lons ~lats q =
   q
   |> Q.flat_map_batch ~at_most_one:true "bbox" Bbox.def [ lons; lats ] (fun b ->
-         let lons_c = Batch.column b lons and lats_c = Batch.column b lats in
-         let lons_v = Slice.Int_list.of_slice lons_c and lats_v = Slice.Int_list.of_slice lats_c in
-         let lons_e = Slice.Int_list.elems lons_v and lats_e = Slice.Int_list.elems lats_v in
-         let x0 = ref 0 and x1 = ref 0 and y0 = ref 0 and y1 = ref 0 in
-         let[@inline] row_min_max c v e row out_mn out_mx =
-           let lo = Slice.Int_list.row_start v row and hi = Slice.Int_list.row_end v row in
-           let len = hi - lo in
-           if len <= 0 then false
-           else if len >= 16 then
-             match Slice.int_list_min_max_opt c row with
-             | Some (mn, mx) ->
-                 out_mn := mn;
-                 out_mx := mx;
-                 true
-             | None -> false
-           else
-             match e with
-             | Slice.Int_list.I32 a ->
-                 let v0 = Int32.to_int (Bigarray.Array1.unsafe_get a lo) in
-                 let mn = ref v0 and mx = ref v0 in
-                 for k = lo + 1 to hi - 1 do
-                   let x = Int32.to_int (Bigarray.Array1.unsafe_get a k) in
-                   if x < !mn then mn := x;
-                   if x > !mx then mx := x
-                 done;
-                 out_mn := !mn;
-                 out_mx := !mx;
-                 true
-             | Slice.Int_list.I64 a ->
-                 let v0 = Int64.to_int (Bigarray.Array1.unsafe_get a lo) in
-                 let mn = ref v0 and mx = ref v0 in
-                 for k = lo + 1 to hi - 1 do
-                   let x = Int64.to_int (Bigarray.Array1.unsafe_get a k) in
-                   if x < !mn then mn := x;
-                   if x > !mx then mx := x
-                 done;
-                 out_mn := !mn;
-                 out_mx := !mx;
-                 true
-         in
-         fun row out ->
-           Rows.add out (fun o ->
-               let has_x = row_min_max lons_c lons_v lons_e row x0 x1 in
-               let has_y = row_min_max lats_c lats_v lats_e row y0 y1 in
-               if has_x && has_y then begin
-                 let mn_x = !x0 and mx_x = !x1 and mn_y = !y0 and mx_y = !y1 in
-                 Record.set o Bbox.min_lon mn_x;
-                 Record.set o Bbox.min_lat mn_y;
-                 Record.set o Bbox.max_lon mx_x;
-                 Record.set o Bbox.max_lat mx_y;
-                 Record.set o Bbox.hilbert
-                   (Spatial.Hilbert.of_lon_lat ((mn_x + mx_x) / 2) ((mn_y + mx_y) / 2))
-               end
-               else if has_x then begin
-                 Record.set o Bbox.min_lon !x0;
-                 Record.set o Bbox.max_lon !x1
-               end
-               else if has_y then begin
-                 Record.set o Bbox.min_lat !y0;
-                 Record.set o Bbox.max_lat !y1
-               end))
+      let lons_c = Batch.column b lons and lats_c = Batch.column b lats in
+      let lons_v = Slice.Int_list.of_slice lons_c
+      and lats_v = Slice.Int_list.of_slice lats_c in
+      let lons_e = Slice.Int_list.elems lons_v
+      and lats_e = Slice.Int_list.elems lats_v in
+      let x0 = ref 0 and x1 = ref 0 and y0 = ref 0 and y1 = ref 0 in
+      let[@inline] row_min_max c v e row out_mn out_mx =
+        let lo = Slice.Int_list.row_start v row
+        and hi = Slice.Int_list.row_end v row in
+        let len = hi - lo in
+        if len <= 0 then false
+        else if len >= 16 then
+          match Slice.int_list_min_max_opt c row with
+          | Some (mn, mx) ->
+              out_mn := mn;
+              out_mx := mx;
+              true
+          | None -> false
+        else
+          match e with
+          | Slice.Int_list.I32 a ->
+              let v0 = Int32.to_int (Bigarray.Array1.unsafe_get a lo) in
+              let mn = ref v0 and mx = ref v0 in
+              for k = lo + 1 to hi - 1 do
+                let x = Int32.to_int (Bigarray.Array1.unsafe_get a k) in
+                if x < !mn then mn := x;
+                if x > !mx then mx := x
+              done;
+              out_mn := !mn;
+              out_mx := !mx;
+              true
+          | Slice.Int_list.I64 a ->
+              let v0 = Int64.to_int (Bigarray.Array1.unsafe_get a lo) in
+              let mn = ref v0 and mx = ref v0 in
+              for k = lo + 1 to hi - 1 do
+                let x = Int64.to_int (Bigarray.Array1.unsafe_get a k) in
+                if x < !mn then mn := x;
+                if x > !mx then mx := x
+              done;
+              out_mn := !mn;
+              out_mx := !mx;
+              true
+      in
+      fun row out ->
+        Rows.add out (fun o ->
+            let has_x = row_min_max lons_c lons_v lons_e row x0 x1 in
+            let has_y = row_min_max lats_c lats_v lats_e row y0 y1 in
+            if has_x && has_y then begin
+              let mn_x = !x0 and mx_x = !x1 and mn_y = !y0 and mx_y = !y1 in
+              Record.set o Bbox.min_lon mn_x;
+              Record.set o Bbox.min_lat mn_y;
+              Record.set o Bbox.max_lon mx_x;
+              Record.set o Bbox.max_lat mx_y;
+              Record.set o Bbox.hilbert
+                (Spatial.Hilbert.of_lon_lat
+                   ((mn_x + mx_x) / 2)
+                   ((mn_y + mx_y) / 2))
+            end
+            else if has_x then begin
+              Record.set o Bbox.min_lon !x0;
+              Record.set o Bbox.max_lon !x1
+            end
+            else if has_y then begin
+              Record.set o Bbox.min_lat !y0;
+              Record.set o Bbox.max_lat !y1
+            end))

@@ -9,4 +9,6 @@ let setup () =
   Engine_exec.Scratch.remove_tree dir;
   Engine_exec.Scratch.mkdir_p dir;
   Filename.set_temp_dir_name dir;
-  at_exit (fun () -> try Engine_exec.Scratch.remove_tree dir with Unix.Unix_error _ | Sys_error _ -> ())
+  at_exit (fun () ->
+      try Engine_exec.Scratch.remove_tree dir
+      with Unix.Unix_error _ | Sys_error _ -> ())

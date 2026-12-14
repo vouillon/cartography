@@ -23,14 +23,17 @@ let base_of_db db =
 
 type store = path:string -> Table.def -> Q.t -> Table.t
 
-let intermediate_paths = Feature_tables.[ Way_shapes.path; Ways.path; Areas.path; Sea_cells.path ]
+let intermediate_paths =
+  Feature_tables.[ Way_shapes.path; Ways.path; Areas.path; Sea_cells.path ]
 
 let feature_paths =
-  Feature_tables.[ Points.path; Lines.path; Polygons.path; Coastlines.path; Sea.path ]
+  Feature_tables.
+    [ Points.path; Lines.path; Polygons.path; Coastlines.path; Sea.path ]
 
 let in_db ?row_group_size db ~path def q =
   let row_group_size =
-    if List.exists (String.equal path) feature_paths then row_group_size else None
+    if List.exists (String.equal path) feature_paths then row_group_size
+    else None
   in
   Db.materialize ?row_group_size db path (Q.bind def q);
   Db.table db path ~def
@@ -67,12 +70,18 @@ let way_shapes base =
          Agg.last Way_nodes.node |> as_ "last_node";
          Agg.count |> as_ "refs";
        ]
-  |> Q.with_column "closed" E.(col "first_node" = col "last_node" && col "refs" >= int 4)
+  |> Q.with_column "closed"
+       E.(col "first_node" = col "last_node" && col "refs" >= int 4)
   (* Agg.list skips the nulls of missing nodes. *)
   |> Q.with_column "complete" E.(list_length (col "lons") = col "refs")
   |> Q.select
        [
-         Way_nodes.way; col "lons"; col "lats"; col "first_node"; col "last_node"; col "closed";
+         Way_nodes.way;
+         col "lons";
+         col "lats";
+         col "first_node";
+         col "last_node";
+         col "closed";
          col "complete";
        ]
 
@@ -84,14 +93,16 @@ end
 let ways base ~shapes =
   let tag_keys = col ~ty:Type.(list string) "tag_keys"
   and tag_values = col ~ty:Type.(list string) "tag_values" in
-  tag_lists base.way_tags ~owner:Way_tags.way ~key:Way_tags.key ~value:Way_tags.value
+  tag_lists base.way_tags ~owner:Way_tags.way ~key:Way_tags.key
+    ~value:Way_tags.value
   |> Q.filter (col "significant")
   |> Q.join ~on:[ (Way_tags.way, Way_shapes.way) ] (Q.scan shapes)
   |> Q.flat_map_batch ~at_most_one:true "way_kind" Way_kind_out.def
-       [ tag_keys; tag_values; Way_shapes.closed ]
-       (fun b ->
+       [ tag_keys; tag_values; Way_shapes.closed ] (fun b ->
          let kc = Slice.String_list_codes.of_slice (Batch.column b tag_keys) in
-         let vc = Slice.String_list_codes.of_slice (Batch.column b tag_values) in
+         let vc =
+           Slice.String_list_codes.of_slice (Batch.column b tag_values)
+         in
          let closed_c = Batch.column b Way_shapes.closed in
          let kind_of = Rules.compile_way_kind ~keys:kc ~values:vc in
          fun row out ->
@@ -117,7 +128,8 @@ let area_relations base =
   |> Q.filter
        E.(
          Rel_tags.key = string "type"
-         && (Rel_tags.value = string "multipolygon" || Rel_tags.value = string "boundary"))
+         && (Rel_tags.value = string "multipolygon"
+            || Rel_tags.value = string "boundary"))
   |> Q.select [ Rel_tags.rel ]
 
 let members base =
@@ -142,24 +154,29 @@ end
    ways, one row per member way. *)
 let lift ~own_keys ~own_values ~role ~way_keys ~way_values =
   Agg.udf_record "lift" Lifted.def
-    [ own_keys; own_values; role; way_keys; way_values ]
-    (fun g out ->
+    [ own_keys; own_values; role; way_keys; way_values ] (fun g out ->
       let column e = Group.column g e in
       let own_keys = column own_keys and own_values = column own_values in
-      let role = column role and way_keys = column way_keys and way_values = column way_values in
+      let role = column role
+      and way_keys = column way_keys
+      and way_values = column way_values in
       let outer =
         List.filter_map
           (fun i ->
             match Slice.get_opt role i with
             | Some "inner" -> None
             | _ -> (
-                match (Slice.get_opt way_keys i, Slice.get_opt way_values i) with
+                match
+                  (Slice.get_opt way_keys i, Slice.get_opt way_values i)
+                with
                 | Some ks, Some vs -> Some (Rules.zip ks vs)
                 | _ -> Some [] (* untagged, or missing *)))
           (List.init (Group.length g) Fun.id)
       in
       let tags, lifted =
-        Rules.lift ~own:(Rules.zip (Slice.get own_keys 0) (Slice.get own_values 0)) ~outer
+        Rules.lift
+          ~own:(Rules.zip (Slice.get own_keys 0) (Slice.get own_values 0))
+          ~outer
       in
       Record.set out Lifted.tag_keys (List.map fst tags);
       Record.set out Lifted.tag_values (List.map snd tags);
@@ -167,8 +184,11 @@ let lift ~own_keys ~own_values ~role ~way_keys ~way_values =
 
 let relations base ~ways =
   let own_tags =
-    tag_lists base.rel_tags ~owner:Rel_tags.rel ~key:Rel_tags.key ~value:Rel_tags.value
-    |> Q.semi_join ~on:[ (Rel_tags.rel, Rel_tags.rel) ] (area_relations base |> Q.alias "area")
+    tag_lists base.rel_tags ~owner:Rel_tags.rel ~key:Rel_tags.key
+      ~value:Rel_tags.value
+    |> Q.semi_join
+         ~on:[ (Rel_tags.rel, Rel_tags.rel) ]
+         (area_relations base |> Q.alias "area")
   in
   way_members base
   |> Q.left_join ~on:[ (Rel_members.member, Ways.way) ] (Q.scan ways)
@@ -178,7 +198,8 @@ let relations base ~ways =
          lift
            ~own_keys:(col ~ty:Type.(list string) "own.tag_keys")
            ~own_values:(col ~ty:Type.(list string) "own.tag_values")
-           ~role:Rel_members.role ~way_keys:Ways.tag_keys ~way_values:Ways.tag_values;
+           ~role:Rel_members.role ~way_keys:Ways.tag_keys
+           ~way_values:Ways.tag_values;
        ]
 
 (* ---- Areas ---- *)
@@ -197,20 +218,28 @@ let areas base ~shapes ~ways =
     |> Q.group_by [ Rel_members.rel ]
          [
            Shapes.assemble ~way:Rel_members.member ~role:Rel_members.role
-             ~first_node:Way_shapes.first_node ~last_node:Way_shapes.last_node ~lons:Way_shapes.lons
-             ~lats:Way_shapes.lats ~complete:Way_shapes.complete;
+             ~first_node:Way_shapes.first_node ~last_node:Way_shapes.last_node
+             ~lons:Way_shapes.lons ~lats:Way_shapes.lats
+             ~complete:Way_shapes.complete;
          ]
     |> Q.select
          [
-           E.string "relation" |> as_ "osm_type"; Rel_members.rel |> as_ "osm_id"; col "lons";
-           col "lats"; col "rings"; col "polygons"; col "complete"; col "diagnostics";
+           E.string "relation" |> as_ "osm_type";
+           Rel_members.rel |> as_ "osm_id";
+           col "lons";
+           col "lats";
+           col "rings";
+           col "polygons";
+           col "complete";
+           col "diagnostics";
          ]
   in
   let way_areas =
     Q.scan ways
     |> Q.filter E.(Ways.kind = string "area")
     |> Shapes.assemble_way ~way:Ways.way ~first_node:Ways.first_node
-         ~last_node:Ways.last_node ~lons:Ways.lons ~lats:Ways.lats ~complete:Ways.complete
+         ~last_node:Ways.last_node ~lons:Ways.lons ~lats:Ways.lats
+         ~complete:Ways.complete
     |> Q.select
          [
            E.string "way" |> as_ "osm_type";
@@ -230,22 +259,27 @@ let areas base ~shapes ~ways =
 let absorbed base ~ways ~relations ~areas =
   let emitted =
     Q.scan areas
-    |> Q.filter E.(Areas.osm_type = string "relation" && list_length Areas.polygons > int 1)
+    |> Q.filter
+         E.(
+           Areas.osm_type = string "relation"
+           && list_length Areas.polygons > int 1)
     |> Q.select [ Areas.osm_id ]
   in
   way_members base
   |> Q.filter E.(Rel_members.role <> string "inner")
   |> Q.semi_join ~on:[ (Rel_members.rel, Areas.osm_id) ] emitted
   |> Q.join ~on:[ (Rel_members.member, Ways.way) ] (Q.scan ways)
-  |> Q.join ~on:[ (Rel_members.rel, Relations.rel) ] (Q.scan relations |> Q.alias "relation")
+  |> Q.join
+       ~on:[ (Rel_members.rel, Relations.rel) ]
+       (Q.scan relations |> Q.alias "relation")
   |> Q.filter
        E.(
          Rules.any_significant (col "relation.tag_keys")
          && not
               (Rules.has_independent_tags_expr Ways.tag_keys Ways.tag_values
-                 (col "relation.tag_keys") (col "relation.tag_values")))
-  |> Q.select [ Ways.way ]
-  |> Q.distinct
+                 (col "relation.tag_keys")
+                 (col "relation.tag_values")))
+  |> Q.select [ Ways.way ] |> Q.distinct
 
 (* ---- Features ---- *)
 
@@ -255,31 +289,59 @@ let polygons ~areas ~ways ~relations ~absorbed =
      materializing/spilling a unioned tags store or running a 2-key string+int join). *)
   let relation_polygons =
     Q.scan areas
-    |> Q.filter E.(Areas.osm_type = string "relation" && list_length Areas.polygons > int 1)
-    |> Q.join ~on:[ (Areas.osm_id, Relations.rel) ]
+    |> Q.filter
+         E.(
+           Areas.osm_type = string "relation"
+           && list_length Areas.polygons > int 1)
+    |> Q.join
+         ~on:[ (Areas.osm_id, Relations.rel) ]
          (Q.scan relations
          |> Q.filter (Rules.any_significant Relations.tag_keys)
-         |> Q.select [ Relations.rel; Relations.tag_keys; Relations.tag_values ])
+         |> Q.select [ Relations.rel; Relations.tag_keys; Relations.tag_values ]
+         )
     |> with_bbox ~lons:Areas.lons ~lats:Areas.lats
     |> Q.select
          [
            E.string "relation" |> as_ "osm_type";
-           Areas.osm_id; Areas.lons; Areas.lats; Areas.rings; Areas.polygons;
-           Areas.complete; Areas.diagnostics; Relations.tag_keys; Relations.tag_values;
-           col "min_lon"; col "min_lat"; col "max_lon"; col "max_lat"; col "hilbert";
+           Areas.osm_id;
+           Areas.lons;
+           Areas.lats;
+           Areas.rings;
+           Areas.polygons;
+           Areas.complete;
+           Areas.diagnostics;
+           Relations.tag_keys;
+           Relations.tag_values;
+           col "min_lon";
+           col "min_lat";
+           col "max_lon";
+           col "max_lat";
+           col "hilbert";
          ]
   and way_polygons =
     Q.scan areas
-    |> Q.filter E.(Areas.osm_type = string "way" && list_length Areas.polygons > int 1)
+    |> Q.filter
+         E.(Areas.osm_type = string "way" && list_length Areas.polygons > int 1)
     |> Q.anti_join ~on:[ (Areas.osm_id, Absorbed.way) ] (Q.scan absorbed)
     |> Q.join ~on:[ (Areas.osm_id, Ways.way) ] (Q.scan ways)
     |> with_bbox ~lons:Areas.lons ~lats:Areas.lats
     |> Q.select
          [
            E.string "way" |> as_ "osm_type";
-           Areas.osm_id; Areas.lons; Areas.lats; Areas.rings; Areas.polygons;
-           Areas.complete; Areas.diagnostics; Ways.tag_keys; Ways.tag_values;
-           col "min_lon"; col "min_lat"; col "max_lon"; col "max_lat"; col "hilbert";
+           Areas.osm_id;
+           Areas.lons;
+           Areas.lats;
+           Areas.rings;
+           Areas.polygons;
+           Areas.complete;
+           Areas.diagnostics;
+           Ways.tag_keys;
+           Ways.tag_values;
+           col "min_lon";
+           col "min_lat";
+           col "max_lon";
+           col "max_lat";
+           col "hilbert";
          ]
   in
   Q.union [ relation_polygons; way_polygons ]
@@ -291,9 +353,19 @@ let line_features ways =
   |> with_bbox ~lons:Ways.lons ~lats:Ways.lats
   |> Q.select
        [
-         Ways.way |> as_ "osm_id"; Ways.lons; Ways.lats; Ways.first_node; Ways.last_node;
-         Ways.complete; Ways.tag_keys; Ways.tag_values; col "min_lon"; col "min_lat";
-         col "max_lon"; col "max_lat"; col "hilbert";
+         Ways.way |> as_ "osm_id";
+         Ways.lons;
+         Ways.lats;
+         Ways.first_node;
+         Ways.last_node;
+         Ways.complete;
+         Ways.tag_keys;
+         Ways.tag_values;
+         col "min_lon";
+         col "min_lat";
+         col "max_lon";
+         col "max_lat";
+         col "hilbert";
        ]
   |> Q.order_by [ col "hilbert"; col "osm_id" ]
 
@@ -303,17 +375,22 @@ let lines ~ways ~absorbed =
   |> Q.anti_join ~on:[ (Ways.way, Absorbed.way) ] (Q.scan absorbed)
   |> line_features
 
-let coastlines ~ways = Q.scan ways |> Q.filter E.(Ways.kind = string "coastline") |> line_features
+let coastlines ~ways =
+  Q.scan ways |> Q.filter E.(Ways.kind = string "coastline") |> line_features
 
 let points base =
-  tag_lists base.node_tags ~owner:Node_tags.node ~key:Node_tags.key ~value:Node_tags.value
+  tag_lists base.node_tags ~owner:Node_tags.node ~key:Node_tags.key
+    ~value:Node_tags.value
   |> Q.filter (col "significant")
   |> Q.join ~on:[ (Node_tags.node, Nodes.id) ] (Q.scan base.nodes)
   |> Q.select
        [
          (* the join key of the left side, known unique *)
          Node_tags.node |> as_ "osm_id";
-         Nodes.lon; Nodes.lat; col "tag_keys"; col "tag_values";
+         Nodes.lon;
+         Nodes.lat;
+         col "tag_keys";
+         col "tag_values";
          Spatial.Hilbert.expr Nodes.lon Nodes.lat |> as_ "hilbert";
        ]
   |> Q.order_by [ col "hilbert"; col "osm_id" ]
@@ -335,28 +412,43 @@ type result = {
   points : Table.t;
 }
 
-let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell (store : store) base =
+let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell
+    (store : store) base =
   let step name path def q = stage name (fun () -> store ~path def (q ())) in
-  let shapes = step "way_shapes" Way_shapes.path Way_shapes.def (fun () -> way_shapes base) in
+  let shapes =
+    step "way_shapes" Way_shapes.path Way_shapes.def (fun () -> way_shapes base)
+  in
   let ways = step "ways" Ways.path Ways.def (fun () -> ways base ~shapes) in
-  let relations = step "relations" Relations.path Relations.def (fun () -> relations base ~ways) in
-  let areas = step "areas" Areas.path Areas.def (fun () -> areas base ~shapes ~ways) in
+  let relations =
+    step "relations" Relations.path Relations.def (fun () ->
+        relations base ~ways)
+  in
+  let areas =
+    step "areas" Areas.path Areas.def (fun () -> areas base ~shapes ~ways)
+  in
   drop Way_shapes.path;
   let absorbed =
-    step "absorbed" Absorbed.path Absorbed.def (fun () -> absorbed base ~ways ~relations ~areas)
+    step "absorbed" Absorbed.path Absorbed.def (fun () ->
+        absorbed base ~ways ~relations ~areas)
   in
   let polygons =
     step "polygons" Polygons.path Polygons.def (fun () ->
         polygons ~areas ~ways ~relations ~absorbed)
   in
   drop Areas.path;
-  let lines = step "lines" Lines.path Lines.def (fun () -> lines ~ways ~absorbed) in
-  let coastlines = step "coastlines" Coastlines.path Coastlines.def (fun () -> coastlines ~ways) in
+  let lines =
+    step "lines" Lines.path Lines.def (fun () -> lines ~ways ~absorbed)
+  in
+  let coastlines =
+    step "coastlines" Coastlines.path Coastlines.def (fun () ->
+        coastlines ~ways)
+  in
   drop Ways.path;
   (* The global step of the sea runs inside the sea_cells stage (timed with it). *)
   let ends = lazy (Coast.ends ?extract ?cell:sea_cell ~coastlines ()) in
   let sea_cells =
-    step "sea_cells" Sea_cells.path Sea_cells.def (fun () -> Coast.cells (Lazy.force ends) ~coastlines)
+    step "sea_cells" Sea_cells.path Sea_cells.def (fun () ->
+        Coast.cells (Lazy.force ends) ~coastlines)
   in
   let sea_assembly =
     step "sea_assembly" Sea_assembly.path Sea_assembly.def (fun () ->
@@ -369,6 +461,16 @@ let run ?(stage = fun _ f -> f ()) ?(drop = fun _ -> ()) ?extract ?sea_cell (sto
   drop Sea_cells.path;
   let points = step "points" Points.path Points.def (fun () -> points base) in
   {
-    way_shapes = shapes; ways; relations; areas; absorbed; polygons; lines; coastlines; sea_cells; sea_assembly;
-    sea; points;
+    way_shapes = shapes;
+    ways;
+    relations;
+    areas;
+    absorbed;
+    polygons;
+    lines;
+    coastlines;
+    sea_cells;
+    sea_assembly;
+    sea;
+    points;
   }

@@ -9,7 +9,9 @@ type t = {
   mutable dpr : float;
 }
 
-let create () = { cx = 0.; cy = 0.; zoom = 14.; width = 1.; height = 1.; dpr = 1. }
+let create () =
+  { cx = 0.; cy = 0.; zoom = 14.; width = 1.; height = 1.; dpr = 1. }
+
 let min_zoom = 3.
 let max_zoom = 22.
 let pixels_per_unit c = Mercator.pixels_per_unit ~zoom:c.zoom
@@ -20,7 +22,8 @@ let to_screen c (x, y) =
 
 let of_screen c (px, py) =
   let s = pixels_per_unit c in
-  (c.cx +. ((px -. (c.width /. 2.)) /. s), c.cy -. ((py -. (c.height /. 2.)) /. s))
+  ( c.cx +. ((px -. (c.width /. 2.)) /. s),
+    c.cy -. ((py -. (c.height /. 2.)) /. s) )
 
 let pan c ~dx ~dy =
   let s = pixels_per_unit c in
@@ -38,5 +41,9 @@ let zoom_at c p dz =
 let fit c ~min_x ~min_y ~max_x ~max_y =
   c.cx <- (min_x +. max_x) /. 2.;
   c.cy <- (min_y +. max_y) /. 2.;
-  let s = Float.min (c.width /. (max_x -. min_x)) (c.height /. (max_y -. min_y)) *. 0.9 in
-  c.zoom <- Float.min max_zoom (Float.max min_zoom (Mercator.zoom_of_pixels_per_unit s))
+  let s =
+    Float.min (c.width /. (max_x -. min_x)) (c.height /. (max_y -. min_y))
+    *. 0.9
+  in
+  c.zoom <-
+    Float.min max_zoom (Float.max min_zoom (Mercator.zoom_of_pixels_per_unit s))

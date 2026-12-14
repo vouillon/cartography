@@ -1,5 +1,4 @@
 type join_kind = Inner | Left | Semi | Anti
-
 type row_fn = Batch.t -> int -> ((Expr.record_out -> unit) -> unit) -> unit
 
 type t = { node : node; schema : Schema.t }
@@ -48,7 +47,8 @@ module String_tbl = Hashtbl.Make (String)
 let check_new_name ~context name =
   if String.equal name "" then Error.fail "%s: empty column name" context;
   if String.contains name '.' then
-    Error.fail "%s: column name %S contains a dot (reserved for alias.name)" context name
+    Error.fail "%s: column name %S contains a dot (reserved for alias.name)"
+      context name
 
 (* Plain names, not qualified ones: the output of a select or a group_by
    must be usable with [col "name"] and storable as a table. *)
@@ -59,8 +59,9 @@ let check_distinct_names ~context (schema : Schema.t) =
       (match String_tbl.find_opt seen e.name with
       | Some other ->
           Error.fail
-            "%s: two output columns are named %s (%s and %s); rename one with as_" context
-            e.name (Schema.display other) (Schema.display e)
+            "%s: two output columns are named %s (%s and %s); rename one with \
+             as_"
+            context e.name (Schema.display other) (Schema.display e)
       | None -> ());
       String_tbl.add seen e.name e)
     schema
@@ -74,7 +75,8 @@ let output_entry ~context (input : Schema.t) (Expr.Any e) =
     match Expr.default_name e with
     | Some n -> n
     | None ->
-        Error.fail "%s: the computed column %s needs a name: add |> as_ \"name\"" context
+        Error.fail
+          "%s: the computed column %s needs a name: add |> as_ \"name\"" context
           (Expr.describe e)
   in
   check_new_name ~context name;
@@ -104,9 +106,11 @@ let select items q =
 let with_column name e q =
   let context = Printf.sprintf "Q.with_column %S" name in
   check_new_name ~context name;
-  if Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema then
-    Error.fail "%s: a column named %s already exists. Available columns: %s" context name
-      (Schema.describe q.schema);
+  if
+    Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema
+  then
+    Error.fail "%s: a column named %s already exists. Available columns: %s"
+      context name (Schema.describe q.schema);
   let (Rexpr.Any r) = Typecheck.expr ~context q.schema e in
   let passthrough =
     Array.mapi
@@ -117,7 +121,8 @@ let with_column name e q =
   in
   let entry : Schema.entry =
     match r with
-    | Rexpr.Input (_, i) -> { (q.schema.(i)) with name; origin = None; alias = None }
+    | Rexpr.Input (_, i) ->
+        { (q.schema.(i)) with name; origin = None; alias = None }
     | _ ->
         {
           id = Schema.fresh_id ();
@@ -140,10 +145,14 @@ let join kind ~on right left =
     List.map
       (fun (On.Pair (l, r)) ->
         let li =
-          Schema.resolve ~context:(context ^ " (left side of ~on)") left.schema l
+          Schema.resolve
+            ~context:(context ^ " (left side of ~on)")
+            left.schema l
         in
         let ri =
-          Schema.resolve ~context:(context ^ " (right side of ~on)") right.schema r
+          Schema.resolve
+            ~context:(context ^ " (right side of ~on)")
+            right.schema r
         in
         let (Type.Any lt) = left.schema.(li).ty in
         let (Type.Any rt) = right.schema.(ri).ty in
@@ -172,7 +181,9 @@ let join kind ~on right left =
   { node = Join { kind; keys; left; right }; schema }
 
 let key_positions ~context q keys =
-  List.map (fun (Expr.Any e) -> Schema.resolve ~context q.schema e) (Exprs.to_list keys)
+  List.map
+    (fun (Expr.Any e) -> Schema.resolve ~context q.schema e)
+    (Exprs.to_list keys)
 
 let order_by keys q =
   let positions = key_positions ~context:"Q.order_by" q keys in
@@ -208,7 +219,14 @@ let group_by keys aggs q =
                in
                List.map
                  (fun (name, ty, agg) ->
-                   (agg, { Schema.id = Schema.fresh_id (); name; ty; origin; alias = None }))
+                   ( agg,
+                     {
+                       Schema.id = Schema.fresh_id ();
+                       name;
+                       ty;
+                       origin;
+                       alias = None;
+                     } ))
                  fields
            | `Single (Rexpr.Any_agg a) ->
                let name =
@@ -216,7 +234,8 @@ let group_by keys aggs q =
                  | Some n, Some prefixed when taken n k -> prefixed
                  | Some n, _ -> n
                  | None, _ ->
-                     Error.fail "%s: the aggregate %s needs a name: add |> as_ \"name\""
+                     Error.fail
+                       "%s: the aggregate %s needs a name: add |> as_ \"name\""
                        context (Expr.describe e)
                in
                check_new_name ~context name;
@@ -233,26 +252,38 @@ let group_by keys aggs q =
          aggs)
   in
   let schema =
-    Array.of_list (List.map (fun i -> q.schema.(i)) keys @ List.map snd agg_entries)
+    Array.of_list
+      (List.map (fun i -> q.schema.(i)) keys @ List.map snd agg_entries)
   in
   check_distinct_names ~context schema;
   {
-    node = Group_by { keys; aggs = Array.of_list (List.map fst agg_entries); input = q };
+    node =
+      Group_by
+        { keys; aggs = Array.of_list (List.map fst agg_entries); input = q };
     schema;
   }
 
 let distinct q = { node = Distinct q; schema = q.schema }
 
-let flat_map ~name ?ordinal ?(at_most_one = false) ~origin ~outputs inputs make q =
+let flat_map ~name ?ordinal ?(at_most_one = false) ~origin ~outputs inputs make
+    q =
   let context = "Q.flat_map " ^ name in
-  let items = List.map (output_entry ~context q.schema) (Exprs.to_list inputs) in
+  let items =
+    List.map (output_entry ~context q.schema) (Exprs.to_list inputs)
+  in
   let input_schema = Array.of_list (List.map snd items) in
   check_distinct_names ~context:(context ^ " (inputs)") input_schema;
   let outputs = Array.of_list outputs in
   let out_entries =
     Array.map
       (fun (name, ty) ->
-        { Schema.id = Schema.fresh_id (); name; ty; origin = Some origin; alias = None })
+        {
+          Schema.id = Schema.fresh_id ();
+          name;
+          ty;
+          origin = Some origin;
+          alias = None;
+        })
       outputs
   in
   let ord_entries =
@@ -260,9 +291,14 @@ let flat_map ~name ?ordinal ?(at_most_one = false) ~origin ~outputs inputs make 
     | None -> [||]
     | Some name ->
         check_new_name ~context name;
-        if Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema then
-          Error.fail "%s: a column named %s already exists. Available columns: %s" context
-            name (Schema.describe q.schema);
+        if
+          Array.exists
+            (fun (en : Schema.entry) -> String.equal en.name name)
+            q.schema
+        then
+          Error.fail
+            "%s: a column named %s already exists. Available columns: %s"
+            context name (Schema.describe q.schema);
         [|
           {
             Schema.id = Schema.fresh_id ();
@@ -301,13 +337,19 @@ let window ~within ~order_by funcs q =
           match Expr.default_name e with
           | Some n -> n
           | None ->
-              Error.fail "%s: the window function %s needs a name: add |> as_ \"name\""
+              Error.fail
+                "%s: the window function %s needs a name: add |> as_ \"name\""
                 context (Expr.describe e)
         in
         check_new_name ~context name;
-        if Array.exists (fun (en : Schema.entry) -> String.equal en.name name) q.schema then
-          Error.fail "%s: a column named %s already exists. Available columns: %s" context
-            name (Schema.describe q.schema);
+        if
+          Array.exists
+            (fun (en : Schema.entry) -> String.equal en.name name)
+            q.schema
+        then
+          Error.fail
+            "%s: a column named %s already exists. Available columns: %s"
+            context name (Schema.describe q.schema);
         let (Rexpr.Any_win w) = Typecheck.win ~context q.schema e in
         ( Rexpr.Any_win w,
           {
@@ -322,7 +364,14 @@ let window ~within ~order_by funcs q =
   let schema = Array.append q.schema (Array.of_list (List.map snd funcs)) in
   check_distinct_names ~context (Array.of_list (List.map snd funcs));
   {
-    node = Window { within; order_by; funcs = Array.of_list (List.map fst funcs); input = q };
+    node =
+      Window
+        {
+          within;
+          order_by;
+          funcs = Array.of_list (List.map fst funcs);
+          input = q;
+        };
     schema;
   }
 
@@ -339,15 +388,18 @@ let union qs =
       List.iteri
         (fun k q ->
           let differ () =
-            Error.fail "%s: input %d has columns (%s), input 0 has (%s)" context (k + 1)
-              (Schema.describe q.schema) (Schema.describe first.schema)
+            Error.fail "%s: input %d has columns (%s), input 0 has (%s)" context
+              (k + 1) (Schema.describe q.schema)
+              (Schema.describe first.schema)
           in
           if Array.length q.schema <> width then differ ();
           Array.iteri
             (fun i (e : Schema.entry) ->
               let (Type.Any a) = e.ty in
               let (Type.Any b) = first.schema.(i).ty in
-              if (not (String.equal e.name first.schema.(i).name)) || Option.is_none (Type.equal a b)
+              if
+                (not (String.equal e.name first.schema.(i).name))
+                || Option.is_none (Type.equal a b)
               then differ ())
             q.schema)
         rest;
@@ -375,7 +427,10 @@ let alias name q =
   check_new_name ~context:"Q.alias" name;
   {
     q with
-    schema = Array.map (fun (en : Schema.entry) -> { en with alias = Some name }) q.schema;
+    schema =
+      Array.map
+        (fun (en : Schema.entry) -> { en with alias = Some name })
+        q.schema;
   }
 
 let bind def q =
@@ -383,7 +438,9 @@ let bind def q =
   let declared = Table.declared def in
   let describe_decl () =
     String.concat ", "
-      (List.map (fun (n, Type.Any ty) -> n ^ " : " ^ Type.to_string ty) declared)
+      (List.map
+         (fun (n, Type.Any ty) -> n ^ " : " ^ Type.to_string ty)
+         declared)
   in
   if List.length declared <> Array.length q.schema then
     Error.fail "%s: the query has columns (%s), the declaration (%s)" context
@@ -419,7 +476,12 @@ let bind def q =
     schema =
       Array.of_list
         (List.map
-           (fun i -> { (q.schema.(i)) with origin = Some (Table.def_id def); alias = None })
+           (fun i ->
+             {
+               (q.schema.(i)) with
+               origin = Some (Table.def_id def);
+               alias = None;
+             })
            positions);
   }
 

@@ -7,7 +7,10 @@ let span s lo hi =
 
 let min3 a b c = Float.min a (Float.min b c)
 let max3 a b c = Float.max a (Float.max b c)
-let bbox s ax ay bx by cx cy = span s (min3 ax bx cx) (max3 ax bx cx) * span s (min3 ay by cy) (max3 ay by cy)
+
+let bbox s ax ay bx by cx cy =
+  span s (min3 ax bx cx) (max3 ax bx cx)
+  * span s (min3 ay by cy) (max3 ay by cy)
 
 let exact s ax ay bx by cx cy =
   let ymin = min3 ay by cy and ymax = max3 ay by cy in
@@ -15,7 +18,8 @@ let exact s ax ay bx by cx cy =
   let r1 = max r0 (Float.to_int (Float.ceil (ymax /. s)) - 1) in
   let count = ref 0 in
   for r = r0 to r1 do
-    let y0 = Float.max ymin (float r *. s) and y1 = Float.min ymax (float (r + 1) *. s) in
+    let y0 = Float.max ymin (float r *. s)
+    and y1 = Float.min ymax (float (r + 1) *. s) in
     let xmin = ref infinity and xmax = ref neg_infinity in
     let take x =
       if x < !xmin then xmin := x;
@@ -58,8 +62,12 @@ let clipped_area x0 y0 x1 y1 pts =
       List.rev !out
     end
   in
-  let cut_x x (px, py) (qx, qy) = (x, py +. ((x -. px) *. (qy -. py) /. (qx -. px))) in
-  let cut_y y (px, py) (qx, qy) = (px +. ((y -. py) *. (qx -. px) /. (qy -. py)), y) in
+  let cut_x x (px, py) (qx, qy) =
+    (x, py +. ((x -. px) *. (qy -. py) /. (qx -. px)))
+  in
+  let cut_y y (px, py) (qx, qy) =
+    (px +. ((y -. py) *. (qx -. px) /. (qy -. py)), y)
+  in
   let poly = clip (fun (x, _) -> x >= x0) (cut_x x0) pts in
   let poly = clip (fun (x, _) -> x <= x1) (cut_x x1) poly in
   let poly = clip (fun (_, y) -> y >= y0) (cut_y y0) poly in
@@ -74,20 +82,32 @@ let clipped_area x0 y0 x1 y1 pts =
   Float.abs !s /. 2.
 
 let brute s ax ay bx by cx cy =
-  let c0 = Float.to_int (Float.floor (min3 ax bx cx /. s)) and c1 = Float.to_int (Float.floor (max3 ax bx cx /. s)) in
-  let r0 = Float.to_int (Float.floor (min3 ay by cy /. s)) and r1 = Float.to_int (Float.floor (max3 ay by cy /. s)) in
+  let c0 = Float.to_int (Float.floor (min3 ax bx cx /. s))
+  and c1 = Float.to_int (Float.floor (max3 ax bx cx /. s)) in
+  let r0 = Float.to_int (Float.floor (min3 ay by cy /. s))
+  and r1 = Float.to_int (Float.floor (max3 ay by cy /. s)) in
   let count = ref 0 in
   for r = r0 to r1 do
     for c = c0 to c1 do
       let a =
-        clipped_area (float c *. s) (float r *. s) (float (c + 1) *. s) (float (r + 1) *. s) [ (ax, ay); (bx, by); (cx, cy) ]
+        clipped_area
+          (float c *. s)
+          (float r *. s)
+          (float (c + 1) *. s)
+          (float (r + 1) *. s)
+          [ (ax, ay); (bx, by); (cx, cy) ]
       in
       if a > 1e-12 *. s *. s then incr count
     done
   done;
   !count
 
-type shape = { min_angle : float; aspect : float; perimeter : float; area : float }
+type shape = {
+  min_angle : float;
+  aspect : float;
+  perimeter : float;
+  area : float;
+}
 
 let shape ax ay bx by cx cy =
   let cross = ((bx -. ax) *. (cy -. ay)) -. ((cx -. ax) *. (by -. ay)) in
@@ -97,7 +117,10 @@ let shape ax ay bx by cx cy =
     let ux = qx -. px and uy = qy -. py and vx = rx -. px and vy = ry -. py in
     Float.atan2 (Float.abs ((ux *. vy) -. (uy *. vx))) ((ux *. vx) +. (uy *. vy))
   in
-  let m = min3 (angle ax ay bx by cx cy) (angle bx by cx cy ax ay) (angle cx cy ax ay bx by) in
+  let m =
+    min3 (angle ax ay bx by cx cy) (angle bx by cx cy ax ay)
+      (angle cx cy ax ay bx by)
+  in
   let l a b c d = Float.hypot (c -. a) (d -. b) in
   let la = l ax ay bx by and lb = l bx by cx cy and lc = l cx cy ax ay in
   let lmax = max3 la lb lc in

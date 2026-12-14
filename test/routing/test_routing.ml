@@ -12,7 +12,8 @@ module G = QCheck.Gen
 
 (* ---- Comparable forms of a graph ---- *)
 
-type edge = int * int * int * int * (int option * int option) list * (int * int) list
+type edge =
+  int * int * int * int * (int option * int option) list * (int * int) list
 (* way, source node, target node, length, times per profile, shape *)
 
 type graph = { vertices : (int * int * int * int) list; edges : edge list }
@@ -22,7 +23,10 @@ type graph = { vertices : (int * int * int * int) list; edges : edge list }
 let of_reference (g : Ref.graph) =
   let vertices =
     List.sort compare
-      (List.map (fun (n, lon, lat) -> (Spatial.Hilbert.of_lon_lat lon lat, n, lon, lat)) g.vertices)
+      (List.map
+         (fun (n, lon, lat) ->
+           (Spatial.Hilbert.of_lon_lat lon lat, n, lon, lat))
+         g.vertices)
     |> List.mapi (fun i (_, n, lon, lat) -> (i, n, lon, lat))
   in
   let edges =
@@ -39,14 +43,16 @@ let of_tables ~vertices ~edges =
   Q.scan vertices
   |> Q.iter_rows (fun r ->
       vs :=
-        Vertices.(Row.get r vertex, Row.get r node, Row.get r lon, Row.get r lat) :: !vs);
+        Vertices.(Row.get r vertex, Row.get r node, Row.get r lon, Row.get r lat)
+        :: !vs);
   let node_of = Hashtbl.create 1024 in
   List.iter (fun (v, n, _, _) -> Hashtbl.replace node_of v n) !vs;
   Q.scan edges
   |> Q.iter_rows (fun r ->
       let time p d = Row.get_opt r (Edges.time p d) in
       let s = Row.get r Edges.source and t = Row.get r Edges.target in
-      let sn = Row.get r Edges.source_node and tn = Row.get r Edges.target_node in
+      let sn = Row.get r Edges.source_node
+      and tn = Row.get r Edges.target_node in
       if Hashtbl.find node_of s <> sn || Hashtbl.find node_of t <> tn then
         failwith "edge vertex ids do not match their node ids";
       es :=
@@ -79,14 +85,17 @@ let diff show a b =
       | x :: a', y :: b' ->
           let c = compare x y in
           if c = 0 then go acc n a' b'
-          else if c < 0 then go (("only expected: " ^ show x) :: acc) (n - 1) a' b
+          else if c < 0 then
+            go (("only expected: " ^ show x) :: acc) (n - 1) a' b
           else go (("only extracted: " ^ show y) :: acc) (n - 1) a b'
   in
   List.rev (go [] 10 a b)
 
 let compare_graphs ~name expected actual =
   let dv =
-    diff (fun (i, n, x, y) -> Printf.sprintf "vertex %d = node %d (%d, %d)" i n x y)
+    diff
+      (fun (i, n, x, y) ->
+        Printf.sprintf "vertex %d = node %d (%d, %d)" i n x y)
       expected.vertices actual.vertices
   and de = diff show_edge expected.edges actual.edges in
   if dv = [] && de = [] then Ok ()
@@ -94,20 +103,27 @@ let compare_graphs ~name expected actual =
 
 (* ---- Base tables in memory from elements ---- *)
 
-let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) : Extract.base =
+let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
+    Extract.base =
   let open Osm_base in
   let nodes = List.sort (fun (a : Ref.node) b -> compare a.id b.id) nodes in
   let ways = List.sort (fun (a : Ref.way) b -> compare a.wid b.wid) ways in
   let node_tags =
-    List.concat_map (fun (n : Ref.node) -> List.map (fun (k, v) -> (n.id, k, v)) n.tags) nodes
+    List.concat_map
+      (fun (n : Ref.node) -> List.map (fun (k, v) -> (n.id, k, v)) n.tags)
+      nodes
     |> List.sort compare
   in
   let way_tags =
-    List.concat_map (fun (w : Ref.way) -> List.map (fun (k, v) -> (w.wid, k, v)) w.wtags) ways
+    List.concat_map
+      (fun (w : Ref.way) -> List.map (fun (k, v) -> (w.wid, k, v)) w.wtags)
+      ways
     |> List.sort compare
   in
   let way_nodes =
-    List.concat_map (fun (w : Ref.way) -> List.mapi (fun i n -> (w.wid, i, n)) w.refs) ways
+    List.concat_map
+      (fun (w : Ref.way) -> List.mapi (fun i n -> (w.wid, i, n)) w.refs)
+      ways
   in
   let first (a, _, _) = a and second (_, b, _) = b and third (_, _, c) = c in
   {
@@ -145,12 +161,12 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) : Extract.b
           ]);
   }
 
-let extract_tables ~nodes ~ways = Extract.run Extract.in_memory (base_of_elements ~nodes ~ways)
+let extract_tables ~nodes ~ways =
+  Extract.run Extract.in_memory (base_of_elements ~nodes ~ways)
 
 let extract_elements ~nodes ~ways =
   let r = extract_tables ~nodes ~ways in
   of_tables ~vertices:r.vertices ~edges:r.edges
-
 
 (* ---- The exported file, read back ---- *)
 
@@ -166,7 +182,9 @@ let read_graph file =
       let e = 32 + (48 * k) in
       let name =
         let raw = String.sub b e 24 in
-        match String.index_opt raw '\000' with Some i -> String.sub raw 0 i | None -> raw
+        match String.index_opt raw '\000' with
+        | Some i -> String.sub raw 0 i
+        | None -> raw
       in
       let signed = u32 (e + 24) = 5 in
       let off = Int64.to_int (String.get_int64_le b (e + 32))
@@ -192,25 +210,36 @@ let check_export ~name (reference : Ref.graph) ~vertices ~edges =
       let ae_str_file = Filename.temp_file "test_routing_ae_str" ".bin" in
       Fun.protect
         ~finally:(fun () ->
-          List.iter (fun f -> try Sys.remove f with Sys_error _ -> ())
+          List.iter
+            (fun f -> try Sys.remove f with Sys_error _ -> ())
             [ striped_file; ae_mem_file; ae_str_file ])
         (fun () ->
           let mem_bytes = In_channel.with_open_bin file In_channel.input_all in
-          let st_str = Graph_file.write_striped ~stripe_bytes:256 striped_file ~vertices ~edges in
-          let str_bytes = In_channel.with_open_bin striped_file In_channel.input_all in
+          let st_str =
+            Graph_file.write_striped ~stripe_bytes:256 striped_file ~vertices
+              ~edges
+          in
+          let str_bytes =
+            In_channel.with_open_bin striped_file In_channel.input_all
+          in
           if not (String.equal mem_bytes str_bytes) then
             failwith (name ^ ": striped OSMGRAPH differs from in-memory");
           let st_m, er_m, n_m =
-            Graph_file.write_with_edge_map ~arc_edge_file:ae_mem_file ~vertices ~edges file
+            Graph_file.write_with_edge_map ~arc_edge_file:ae_mem_file ~vertices
+              ~edges file
           in
           let st_s, er_s, n_s =
-            Graph_file.write_with_edge_map ~stripe_bytes:256 ~arc_edge_file:ae_str_file ~vertices
-              ~edges striped_file
+            Graph_file.write_with_edge_map ~stripe_bytes:256
+              ~arc_edge_file:ae_str_file ~vertices ~edges striped_file
           in
           let aem = In_channel.with_open_bin ae_mem_file In_channel.input_all in
           let aes = In_channel.with_open_bin ae_str_file In_channel.input_all in
-          if st_str <> st_m || st_s <> st_m || n_s <> n_m || not (String.equal aem aes) then
-            failwith (name ^ ": striped write_with_edge_map differs from in-memory");
+          if
+            st_str <> st_m || st_s <> st_m || n_s <> n_m
+            || not (String.equal aem aes)
+          then
+            failwith
+              (name ^ ": striped write_with_edge_map differs from in-memory");
           if Bigarray.Array1.dim er_m <> Bigarray.Array1.dim er_s then
             failwith (name ^ ": striped edge_rows length mismatch");
           for i = 0 to Bigarray.Array1.dim er_m - 1 do
@@ -220,46 +249,70 @@ let check_export ~name (reference : Ref.graph) ~vertices ~edges =
       let sections = read_graph file in
       let get n = List.assoc n sections in
       let expected = of_reference reference in
-      let node = Array.of_list (List.map (fun (_, n, _, _) -> n) expected.vertices) in
+      let node =
+        Array.of_list (List.map (fun (_, n, _, _) -> n) expected.vertices)
+      in
       let first_out = get "first_out" and head = get "head" in
-      let metrics = List.map (fun (p : Profile.t) -> get ("edge:" ^ p.name)) Profile.all in
+      let metrics =
+        List.map (fun (p : Profile.t) -> get ("edge:" ^ p.name)) Profile.all
+      in
       let arcs = ref [] in
       Array.iteri
         (fun u _ ->
           if u < Array.length node then
             for e = first_out.(u) to first_out.(u + 1) - 1 do
               arcs :=
-                (node.(u), node.(head.(e)), (get "edge:length_dm").(e), List.map (fun m -> m.(e)) metrics)
+                ( node.(u),
+                  node.(head.(e)),
+                  (get "edge:length_dm").(e),
+                  List.map (fun m -> m.(e)) metrics )
                 :: !arcs
             done)
         first_out;
       let derived =
         List.concat_map
           (fun (e : Ref.edge) ->
-            let w pick = List.map (fun t -> Option.value (pick t) ~default:inf) (Array.to_list e.times) in
+            let w pick =
+              List.map
+                (fun t -> Option.value (pick t) ~default:inf)
+                (Array.to_list e.times)
+            in
             List.filter_map
-              (fun (t, h, w) -> if List.exists (( <> ) inf) w then Some (t, h, e.length_dm, w) else None)
+              (fun (t, h, w) ->
+                if List.exists (( <> ) inf) w then Some (t, h, e.length_dm, w)
+                else None)
               [ (e.source, e.target, w fst); (e.target, e.source, w snd) ])
           reference.edges
       in
       let coords_ok =
-        get "lon" = Array.of_list (List.map (fun (_, _, x, _) -> x) expected.vertices)
-        && get "lat" = Array.of_list (List.map (fun (_, _, _, y) -> y) expected.vertices)
+        get "lon"
+        = Array.of_list (List.map (fun (_, _, x, _) -> x) expected.vertices)
+        && get "lat"
+           = Array.of_list (List.map (fun (_, _, _, y) -> y) expected.vertices)
       in
       let show (t, h, l, w) =
-        Printf.sprintf "%d->%d %ddm [%s]" t h l (String.concat " " (List.map string_of_int w))
+        Printf.sprintf "%d->%d %ddm [%s]" t h l
+          (String.concat " " (List.map string_of_int w))
       in
       match diff show (List.sort compare derived) (List.sort compare !arcs) with
-      | [] when coords_ok && Array.length first_out = Array.length node + 1 -> Ok (List.length !arcs)
+      | [] when coords_ok && Array.length first_out = Array.length node + 1 ->
+          Ok (List.length !arcs)
       | [] -> Error (name ^ ": exported coordinates or node count differ")
       | d -> Error (String.concat "\n" ((name ^ ": exported arcs differ") :: d)))
 
 (* ---- Named synthetic cases ---- *)
 
 (* Node [k] at a grid position, about 100 m apart. *)
-let node ?(tags = []) k = { Ref.id = k; lon = 74_200_000 + (k mod 10 * 1_000); lat = 437_300_000 + (k / 10 * 1_000); tags }
+let node ?(tags = []) k =
+  {
+    Ref.id = k;
+    lon = 74_200_000 + (k mod 10 * 1_000);
+    lat = 437_300_000 + (k / 10 * 1_000);
+    tags;
+  }
 
-let way ?(tags = [ ("highway", "residential") ]) wid refs = { Ref.wid; refs; wtags = tags }
+let way ?(tags = [ ("highway", "residential") ]) wid refs =
+  { Ref.wid; refs; wtags = tags }
 
 let cases =
   let nodes l = List.map (fun k -> node k) l in
@@ -274,7 +327,10 @@ let cases =
       [ way 1 [ 1; 2; 3 ]; way 2 [ 12; 2 ] ],
       (4, 3) );
     ("loop way", nodes [ 1; 2; 3 ], [ way 1 [ 1; 2; 3; 1 ] ], (1, 1));
-    ("way revisiting a node", nodes [ 1; 2; 3; 4 ], [ way 1 [ 1; 2; 3; 2; 4 ] ], (3, 3));
+    ( "way revisiting a node",
+      nodes [ 1; 2; 3; 4 ],
+      [ way 1 [ 1; 2; 3; 2; 4 ] ],
+      (3, 3) );
     ( "oneway=-1",
       nodes [ 1; 2; 3 ],
       [ way ~tags:[ ("highway", "primary"); ("oneway", "-1") ] 1 [ 1; 2; 3 ] ],
@@ -284,16 +340,26 @@ let cases =
       [ way 1 [ 1; 2; 3 ] ],
       (3, 2) );
     ( "gate with access=private",
-      node 1 :: node 2 ~tags:[ ("barrier", "gate"); ("access", "private") ] :: nodes [ 3 ],
+      node 1
+      :: node 2 ~tags:[ ("barrier", "gate"); ("access", "private") ]
+      :: nodes [ 3 ],
       [ way 1 [ 1; 2; 3 ] ],
       (3, 2) );
-    ("dangling node reference", nodes [ 1; 2; 4; 5 ], [ way 1 [ 1; 2; 3; 4; 5 ] ], (4, 2));
-    ("duplicate consecutive nodes", nodes [ 1; 2; 3 ], [ way 1 [ 1; 2; 2; 3 ] ], (3, 2));
+    ( "dangling node reference",
+      nodes [ 1; 2; 4; 5 ],
+      [ way 1 [ 1; 2; 3; 4; 5 ] ],
+      (4, 2) );
+    ( "duplicate consecutive nodes",
+      nodes [ 1; 2; 3 ],
+      [ way 1 [ 1; 2; 2; 3 ] ],
+      (3, 2) );
     ( "non-routable and area ways",
       nodes [ 1; 2; 3 ],
       [
         way ~tags:[ ("building", "yes") ] 1 [ 1; 2; 3 ];
-        way ~tags:[ ("highway", "pedestrian"); ("area", "yes") ] 2 [ 1; 2; 3; 1 ];
+        way
+          ~tags:[ ("highway", "pedestrian"); ("area", "yes") ]
+          2 [ 1; 2; 3; 1 ];
         way ~tags:[ ("route", "ferry") ] 3 [ 1; 3 ];
       ],
       (2, 1) );
@@ -308,12 +374,17 @@ let case_test (name, nodes, ways, (nv, ne)) =
       (match compare_graphs ~name expected actual with
       | Ok () -> ()
       | Error msg -> QCheck.Test.fail_report msg);
-      (match check_export ~name reference ~vertices:r.vertices ~edges:r.edges with
+      (match
+         check_export ~name reference ~vertices:r.vertices ~edges:r.edges
+       with
       | Ok _ -> ()
       | Error msg -> QCheck.Test.fail_report msg);
-      if List.length actual.vertices <> nv || List.length actual.edges <> ne then
-        QCheck.Test.fail_reportf "%s: %d vertices and %d edges, expected %d and %d" name
-          (List.length actual.vertices) (List.length actual.edges) nv ne;
+      if List.length actual.vertices <> nv || List.length actual.edges <> ne
+      then
+        QCheck.Test.fail_reportf
+          "%s: %d vertices and %d edges, expected %d and %d" name
+          (List.length actual.vertices)
+          (List.length actual.edges) nv ne;
       true)
 
 (* Hand-checked details of some cases. *)
@@ -321,22 +392,39 @@ let detail_tests () =
   let check name cond = if not cond then failwith name in
   let edges nodes ways = (extract_elements ~nodes ~ways).edges in
   let times ((_, _, _, _, t, _) : edge) = t in
-  (match edges [ node 1; node 2; node 3 ] [ way ~tags:[ ("highway", "primary"); ("oneway", "-1") ] 1 [ 1; 2; 3 ] ] with
+  (match
+     edges
+       [ node 1; node 2; node 3 ]
+       [ way ~tags:[ ("highway", "primary"); ("oneway", "-1") ] 1 [ 1; 2; 3 ] ]
+   with
   | [ e ] ->
-      let car, bike, foot = match times e with [ c; b; f ] -> (c, b, f) | _ -> assert false in
+      let car, bike, foot =
+        match times e with [ c; b; f ] -> (c, b, f) | _ -> assert false
+      in
       check "oneway=-1: car backward only" (fst car = None && snd car <> None);
-      check "oneway=-1: bicycle backward only" (fst bike = None && snd bike <> None);
+      check "oneway=-1: bicycle backward only"
+        (fst bike = None && snd bike <> None);
       check "oneway=-1: foot both ways" (fst foot <> None && snd foot <> None)
   | _ -> failwith "oneway=-1: one edge");
-  let es = edges [ node 1; node 2 ~tags:[ ("barrier", "bollard") ]; node 3 ] [ way 1 [ 1; 2; 3 ] ] in
+  let es =
+    edges
+      [ node 1; node 2 ~tags:[ ("barrier", "bollard") ]; node 3 ]
+      [ way 1 [ 1; 2; 3 ] ]
+  in
   check "bollard: closed to cars, open to bicycles"
     (List.for_all
-       (fun e -> match times e with [ (None, None); (Some _, Some _); _ ] -> true | _ -> false)
+       (fun e ->
+         match times e with
+         | [ (None, None); (Some _, Some _); _ ] -> true
+         | _ -> false)
        es);
   (match edges [ node 1; node 2; node 3 ] [ way 1 [ 1; 2; 3; 1 ] ] with
-  | [ (_, 1, 1, l, _, shape) ] -> check "loop shape" (List.length shape = 4 && l > 0)
+  | [ (_, 1, 1, l, _, shape) ] ->
+      check "loop shape" (List.length shape = 4 && l > 0)
   | _ -> failwith "loop: one edge from 1 to 1");
-  match edges [ node 1; node 2; node 4; node 5 ] [ way 1 [ 1; 2; 3; 4; 5 ] ] with
+  match
+    edges [ node 1; node 2; node 4; node 5 ] [ way 1 [ 1; 2; 3; 4; 5 ] ]
+  with
   | [ (_, 1, 2, _, _, _); (_, 4, 5, _, _, _) ] -> ()
   | _ -> failwith "dangling: edges 1-2 and 4-5"
 
@@ -355,22 +443,44 @@ let check_routing_pack ~name ~vertices ~edges =
   |> Q.iter_rows (fun r ->
       lons := Row.get r Route_tables.Vertices.lon :: !lons;
       lats := Row.get r Route_tables.Vertices.lat :: !lats);
-  let mn l = List.fold_left min max_int l and mx l = List.fold_left max min_int l in
+  let mn l = List.fold_left min max_int l
+  and mx l = List.fold_left max min_int l in
   let frame : Map_pack.frame =
     if !lons = [] then
-      { origin_x = 0.; origin_y = 0.; min_x = 0.; min_y = 0.; max_x = 0.; max_y = 0.; units_per_metre = 1. }
+      {
+        origin_x = 0.;
+        origin_y = 0.;
+        min_x = 0.;
+        min_y = 0.;
+        max_x = 0.;
+        max_y = 0.;
+        units_per_metre = 1.;
+      }
     else
       let x0 = Map_format.Mercator.x_of_lon (float (mn !lons) *. 1e-7) in
       let y0 = Map_format.Mercator.y_of_lat (float (mn !lats) *. 1e-7) in
-      { origin_x = Float.round x0; origin_y = Float.round y0; min_x = 0.; min_y = 0.; max_x = float (mx !lons - mn !lons);
-        max_y = 1.; units_per_metre = 1. }
+      {
+        origin_x = Float.round x0;
+        origin_y = Float.round y0;
+        min_x = 0.;
+        min_y = 0.;
+        max_x = float (mx !lons - mn !lons);
+        max_y = 1.;
+        units_per_metre = 1.;
+      }
   in
   let pack, stats =
     Routing_pack.build ~frame ~groups:"car;bicycle,foot,length"
-      ~cch:(fun g ~open_ -> Printf.sprintf "cch of %d for %s" (String.length g) (String.concat "," open_))
+      ~cch:(fun g ~open_ ->
+        Printf.sprintf "cch of %d for %s" (String.length g)
+          (String.concat "," open_))
       ~vertices ~edges
   in
-  let back = Route_pack.read (Map_format.Container.source_of_string (Bytes.to_string (Route_pack.to_bytes pack))) in
+  let back =
+    Route_pack.read
+      (Map_format.Container.source_of_string
+         (Bytes.to_string (Route_pack.to_bytes pack)))
+  in
   (* The streamed file (Routing_pack.write, which build reads back) has the bytes of the
      in-memory writer. *)
   let streamed =
@@ -381,12 +491,18 @@ let check_routing_pack ~name ~vertices ~edges =
         let cch ~graph ~open_ file =
           let g = In_channel.with_open_bin graph In_channel.input_all in
           Out_channel.with_open_bin file (fun oc ->
-              Out_channel.output_string oc (Printf.sprintf "cch of %d for %s" (String.length g) (String.concat "," open_)))
+              Out_channel.output_string oc
+                (Printf.sprintf "cch of %d for %s" (String.length g)
+                   (String.concat "," open_)))
         in
-        ignore (Routing_pack.write ~frame ~groups:"car;bicycle,foot,length" ~cch ~vertices ~edges ~tmp:out out);
+        ignore
+          (Routing_pack.write ~frame ~groups:"car;bicycle,foot,length" ~cch
+             ~vertices ~edges ~tmp:out out);
         In_channel.with_open_bin out In_channel.input_all)
   in
-  let fail fmt = Printf.ksprintf (fun s -> Error (name ^ ": routing pack: " ^ s)) fmt in
+  let fail fmt =
+    Printf.ksprintf (fun s -> Error (name ^ ": routing pack: " ^ s)) fmt
+  in
   let g = Graph_file.build ~vertices ~edges in
   let u32 a i = Int32.to_int a.{i} land 0xFFFF_FFFF in
   let ne = Bigarray.Array1.dim back.shape_first - 1 in
@@ -395,22 +511,34 @@ let check_routing_pack ~name ~vertices ~edges =
   let rows = Dynarray.create () in
   Q.scan edges
   |> Q.iter_rows (fun r ->
-      Dynarray.add_last rows (Row.get r E.source, Row.get r E.target, Row.get r E.lons, Row.get r E.lats));
+      Dynarray.add_last rows
+        ( Row.get r E.source,
+          Row.get r E.target,
+          Row.get r E.lons,
+          Row.get r E.lats ));
   let rows = Dynarray.to_array rows in
   try
-    if back.frame <> frame || back.profiles <> [| "car"; "bicycle"; "foot" |] || back.graph <> pack.graph
-       || back.cchs <> pack.cchs || back.groups <> [| 0; 1; 1; 1 |]
-       || pack.cchs.(1) <> Printf.sprintf "cch of %d for bicycle,foot" (String.length pack.graph)
+    if
+      back.frame <> frame
+      || back.profiles <> [| "car"; "bicycle"; "foot" |]
+      || back.graph <> pack.graph || back.cchs <> pack.cchs
+      || back.groups <> [| 0; 1; 1; 1 |]
+      || pack.cchs.(1)
+         <> Printf.sprintf "cch of %d for bicycle,foot"
+              (String.length pack.graph)
     then raise (Failure "header or nested files differ after the round trip");
     if streamed <> Bytes.to_string (Route_pack.to_bytes pack) then
       raise (Failure "the streamed file differs from Route_pack.to_bytes");
-    if ne <> Bigarray.Array1.dim g.edge_rows || ne <> stats.edges then raise (Failure "edge count");
+    if ne <> Bigarray.Array1.dim g.edge_rows || ne <> stats.edges then
+      raise (Failure "edge count");
     (* Arcs: their edge's row has the same ends, in the arc's direction. *)
     let n_arcs = Bigarray.Array1.dim g.head in
     let n_nodes = Bigarray.Array1.dim g.lon in
     let tails = Array.make n_arcs 0 in
     for u = 0 to n_nodes - 1 do
-      for a = Int64.to_int g.first_out.{u} to Int64.to_int g.first_out.{u + 1} - 1 do
+      for
+        a = Int64.to_int g.first_out.{u} to Int64.to_int g.first_out.{u + 1} - 1
+      do
         tails.(a) <- u
       done
     done;
@@ -433,32 +561,52 @@ let check_routing_pack ~name ~vertices ~edges =
     done;
     for e = 0 to ne - 1 do
       let s, t, lons, lats = rows.(u32 g.edge_rows e) in
-      if not (has.(2 * e) || has.((2 * e) + 1)) then raise (Failure "edge without arc");
-      let first = u32 back.shape_first e and last = u32 back.shape_first (e + 1) - 1 in
-      if last - first + 1 <> List.length lons then raise (Failure "shape length");
+      if not (has.(2 * e) || has.((2 * e) + 1)) then
+        raise (Failure "edge without arc");
+      let first = u32 back.shape_first e
+      and last = u32 back.shape_first (e + 1) - 1 in
+      if last - first + 1 <> List.length lons then
+        raise (Failure "shape length");
       List.iteri
         (fun i (lon, lat) ->
-          if back.shape_xy.{2 * (first + i)} <> f32 (Map_pack.x_of_lon frame lon)
-             || back.shape_xy.{(2 * (first + i)) + 1} <> f32 (Map_pack.y_of_lat frame lat)
+          if
+            back.shape_xy.{2 * (first + i)} <> f32 (Map_pack.x_of_lon frame lon)
+            || back.shape_xy.{(2 * (first + i)) + 1}
+               <> f32 (Map_pack.y_of_lat frame lat)
           then raise (Failure "shape point"))
         (List.combine lons lats);
-      if (back.shape_xy.{2 * first}, back.shape_xy.{(2 * first) + 1}) <> (vx.(s), vy.(s))
-         || (back.shape_xy.{2 * last}, back.shape_xy.{(2 * last) + 1}) <> (vx.(t), vy.(t))
-      then raise (Failure (Printf.sprintf "edge %d: shape ends are not its vertices" e))
+      if
+        (back.shape_xy.{2 * first}, back.shape_xy.{(2 * first) + 1})
+        <> (vx.(s), vy.(s))
+        || (back.shape_xy.{2 * last}, back.shape_xy.{(2 * last) + 1})
+           <> (vx.(t), vy.(t))
+      then
+        raise
+          (Failure (Printf.sprintf "edge %d: shape ends are not its vertices" e))
     done;
     (* Segments: each once, in Hilbert order of their midpoints. *)
-    let segs = Array.init (Bigarray.Array1.dim back.snap_seg) (u32 back.snap_seg) in
+    let segs =
+      Array.init (Bigarray.Array1.dim back.snap_seg) (u32 back.snap_seg)
+    in
     let all = ref [] in
     for e = ne - 1 downto 0 do
       for k = u32 back.shape_first (e + 1) - 2 downto u32 back.shape_first e do
         all := k :: !all
       done
     done;
-    if List.sort compare (Array.to_list segs) <> !all then raise (Failure "segments: not every segment once");
-    let mid c k = (back.shape_xy.{(2 * k) + c} +. back.shape_xy.{(2 * (k + 1)) + c}) /. 2. in
+    if List.sort compare (Array.to_list segs) <> !all then
+      raise (Failure "segments: not every segment once");
+    let mid c k =
+      (back.shape_xy.{(2 * k) + c} +. back.shape_xy.{(2 * (k + 1)) + c}) /. 2.
+    in
     let sorted = List.sort compare !all |> Array.of_list in
-    let order = Routing_pack.hilbert_order (Array.map (mid 0) sorted) (Array.map (mid 1) sorted) in
-    if Array.map (fun i -> sorted.(i)) order <> segs then raise (Failure "segments: not in Hilbert order");
+    let order =
+      Routing_pack.hilbert_order
+        (Array.map (mid 0) sorted)
+        (Array.map (mid 1) sorted)
+    in
+    if Array.map (fun i -> sorted.(i)) order <> segs then
+      raise (Failure "segments: not in Hilbert order");
     Ok stats
   with Failure m -> fail "%s" m
 
@@ -466,14 +614,25 @@ let check_routing_pack ~name ~vertices ~edges =
 
 let gen_tags vocabulary =
   G.(
-    map
-      (List.sort_uniq compare)
+    map (List.sort_uniq compare)
       (list_size (int_range 0 4)
-         (oneof_list vocabulary >>= fun (k, vs) -> map (fun v -> (k, v)) (oneof_list vs))))
+         ( oneof_list vocabulary >>= fun (k, vs) ->
+           map (fun v -> (k, v)) (oneof_list vs) )))
 
 let way_vocabulary =
   [
-    ("highway", [ "residential"; "primary"; "motorway"; "footway"; "cycleway"; "steps"; "track"; "service"; "bogus" ]);
+    ( "highway",
+      [
+        "residential";
+        "primary";
+        "motorway";
+        "footway";
+        "cycleway";
+        "steps";
+        "track";
+        "service";
+        "bogus";
+      ] );
     ("highway", [ "residential"; "tertiary" ]);
     ("oneway", [ "yes"; "-1"; "no"; "reversible"; "1" ]);
     ("junction", [ "roundabout" ]);
@@ -499,14 +658,27 @@ let node_vocabulary =
 let gen_elements =
   let open G in
   let* n = int_range 2 25 in
-  let* present = list_size (return n) (oneof_weighted [ (8, return true); (1, return false) ]) in
-  let* node_tags = list_size (return n) (oneof_weighted [ (5, return []); (1, gen_tags node_vocabulary) ]) in
+  let* present =
+    list_size (return n)
+      (oneof_weighted [ (8, return true); (1, return false) ])
+  in
+  let* node_tags =
+    list_size (return n)
+      (oneof_weighted [ (5, return []); (1, gen_tags node_vocabulary) ])
+  in
   let nodes =
     List.concat
       (List.mapi
          (fun i (p, tags) ->
            if p then
-             [ { Ref.id = i + 1; lon = 74_200_000 + (i mod 5 * 700); lat = 437_300_000 + (i / 5 * 700); tags } ]
+             [
+               {
+                 Ref.id = i + 1;
+                 lon = 74_200_000 + (i mod 5 * 700);
+                 lat = 437_300_000 + (i / 5 * 700);
+                 tags;
+               };
+             ]
            else [])
          (List.combine present node_tags))
   in
@@ -517,7 +689,11 @@ let gen_elements =
        let* wtags = gen_tags way_vocabulary in
        return (refs, wtags))
   in
-  return (nodes, List.mapi (fun i (refs, wtags) -> { Ref.wid = (i * 3) + 1; refs; wtags }) ways)
+  return
+    ( nodes,
+      List.mapi
+        (fun i (refs, wtags) -> { Ref.wid = (i * 3) + 1; refs; wtags })
+        ways )
 
 let random_test =
   QCheck.Test.make ~name:"random graphs: extraction = reference" ~count:400
@@ -526,13 +702,15 @@ let random_test =
            (List.map
               (fun (n : Ref.node) ->
                 Printf.sprintf "node %d [%s]" n.id
-                  (String.concat "; " (List.map (fun (k, v) -> k ^ "=" ^ v) n.tags)))
+                  (String.concat "; "
+                     (List.map (fun (k, v) -> k ^ "=" ^ v) n.tags)))
               nodes
            @ List.map
                (fun (w : Ref.way) ->
                  Printf.sprintf "way %d (%s) [%s]" w.wid
                    (String.concat " " (List.map string_of_int w.refs))
-                   (String.concat "; " (List.map (fun (k, v) -> k ^ "=" ^ v) w.wtags)))
+                   (String.concat "; "
+                      (List.map (fun (k, v) -> k ^ "=" ^ v) w.wtags)))
                ways)))
     (fun (nodes, ways) ->
       let reference = Ref.of_elements ~nodes ~ways in
@@ -543,10 +721,16 @@ let random_test =
       with
       | Error msg -> QCheck.Test.fail_report msg
       | Ok () -> (
-          match check_export ~name:"random" reference ~vertices:r.vertices ~edges:r.edges with
+          match
+            check_export ~name:"random" reference ~vertices:r.vertices
+              ~edges:r.edges
+          with
           | Error msg -> QCheck.Test.fail_report msg
           | Ok _ -> (
-              match check_routing_pack ~name:"random" ~vertices:r.vertices ~edges:r.edges with
+              match
+                check_routing_pack ~name:"random" ~vertices:r.vertices
+                  ~edges:r.edges
+              with
               | Ok _ -> true
               | Error msg -> QCheck.Test.fail_report msg)))
 
@@ -557,16 +741,27 @@ let profile_test =
     (QCheck.make
        G.(pair (gen_tags way_vocabulary) (gen_tags node_vocabulary))
        ~print:(fun (w, n) ->
-         let show l = String.concat "; " (List.map (fun (k, v) -> k ^ "=" ^ v) l) in
+         let show l =
+           String.concat "; " (List.map (fun (k, v) -> k ^ "=" ^ v) l)
+         in
          show w ^ " | " ^ show n))
     (fun (wtags, ntags) ->
       let ours =
         Array.of_list
-          (List.map (fun (p : Profile.t) -> let s = p.way wtags in (s.forward, s.backward)) Profile.all)
+          (List.map
+             (fun (p : Profile.t) ->
+               let s = p.way wtags in
+               (s.forward, s.backward))
+             Profile.all)
       in
-      let blocks = Array.of_list (List.map (fun (p : Profile.t) -> p.blocks ntags) Profile.all) in
-      (ours = Ref.profile_speeds wtags || QCheck.Test.fail_report "way speeds differ")
-      && (blocks = Ref.node_blocks ntags || QCheck.Test.fail_report "barrier decisions differ"))
+      let blocks =
+        Array.of_list
+          (List.map (fun (p : Profile.t) -> p.blocks ntags) Profile.all)
+      in
+      (ours = Ref.profile_speeds wtags
+      || QCheck.Test.fail_report "way speeds differ")
+      && (blocks = Ref.node_blocks ntags
+         || QCheck.Test.fail_report "barrier decisions differ"))
 
 let maxspeed_test =
   QCheck.Test.make ~name:"maxspeed parsing = reference" ~count:2000
@@ -574,8 +769,31 @@ let maxspeed_test =
        G.(
          oneof
            [
-             oneof_list [ "50"; "30 mph"; "30mph"; "50 km/h"; "50kmh"; "50 kph"; "none"; "walk"; "0"; "301"; "186 mph"; "187 mph"; "050"; "50 "; "50  mph"; "DE:urban"; ""; "signals" ];
-             map2 (fun n u -> string_of_int n ^ u) (int_range (-5) 400) (oneof_list [ ""; " mph"; "mph"; " km/h"; " knots" ]);
+             oneof_list
+               [
+                 "50";
+                 "30 mph";
+                 "30mph";
+                 "50 km/h";
+                 "50kmh";
+                 "50 kph";
+                 "none";
+                 "walk";
+                 "0";
+                 "301";
+                 "186 mph";
+                 "187 mph";
+                 "050";
+                 "50 ";
+                 "50  mph";
+                 "DE:urban";
+                 "";
+                 "signals";
+               ];
+             map2
+               (fun n u -> string_of_int n ^ u)
+               (int_range (-5) 400)
+               (oneof_list [ ""; " mph"; "mph"; " km/h"; " knots" ]);
            ])
        ~print:(fun s -> Printf.sprintf "%S" s))
     (fun s -> Profile.parse_maxspeed s = Ref.parse_maxspeed s)
@@ -592,7 +810,8 @@ let rec remove path =
 
 let check_file file =
   let name = Filename.basename file in
-  if not (Sys.file_exists file) then Printf.printf "SKIP: %s (no data file)\n%!" name
+  if not (Sys.file_exists file) then
+    Printf.printf "SKIP: %s (no data file)\n%!" name
   else begin
     let dir = Filename.temp_file "test_routing" ".db" in
     Sys.remove dir;
@@ -612,8 +831,12 @@ let check_file file =
         let dangling =
           let open Osm_base in
           Q.scan (Way_nodes.table db)
-          |> Q.semi_join ~on:[ (Way_nodes.way, Route_tables.Ways.way) ] (Q.scan r.ways)
-          |> Q.anti_join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan (Nodes.table db))
+          |> Q.semi_join
+               ~on:[ (Way_nodes.way, Route_tables.Ways.way) ]
+               (Q.scan r.ways)
+          |> Q.anti_join
+               ~on:[ (Way_nodes.node, Nodes.id) ]
+               (Q.scan (Nodes.table db))
           |> Q.group_by [] [ Agg.count ]
           |> Q.to_rows
         in
@@ -623,13 +846,20 @@ let check_file file =
             check_routing_pack ~name ~vertices:r.vertices ~edges:r.edges )
         with
         | Ok (), Ok arcs, Ok ps ->
-            Printf.printf "ok: %s: routing pack: %d edges, %d shape points, %d segments; arcs, shapes and segments \
-                           agree with the tables\n%!" name ps.edges ps.shape_points ps.segments;
             Printf.printf
-              "ok: %s: same %d vertices (and dense ids), same %d edges (way, ends, length, \
-               times, shape) as the reference; exported file: same %d arcs; route rows with \
-               a missing node: %s; extraction %.2f s CPU, reference %.2f s CPU\n%!"
-              name (List.length actual.vertices) (List.length actual.edges) arcs
+              "ok: %s: routing pack: %d edges, %d shape points, %d segments; \
+               arcs, shapes and segments agree with the tables\n\
+               %!"
+              name ps.edges ps.shape_points ps.segments;
+            Printf.printf
+              "ok: %s: same %d vertices (and dense ids), same %d edges (way, \
+               ends, length, times, shape) as the reference; exported file: \
+               same %d arcs; route rows with a missing node: %s; extraction \
+               %.2f s CPU, reference %.2f s CPU\n\
+               %!"
+              name
+              (List.length actual.vertices)
+              (List.length actual.edges) arcs
               (match dangling with [ [ v ] ] -> Value.to_string v | _ -> "?")
               (c1 -. c0) (c2 -. c1)
         | Error msg, _, _ | _, Error msg, _ | _, _, Error msg ->
@@ -645,7 +875,9 @@ let unit name f =
 module Astring_like = struct
   let contains s sub =
     let n = String.length sub in
-    let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
+    let rec go i =
+      i + n <= String.length s && (String.sub s i n = sub || go (i + 1))
+    in
     go 0
 end
 
@@ -654,7 +886,8 @@ let group_tests () =
   let profiles = [| "car"; "bicycle"; "foot" |] in
   let ok spec expected =
     let g = Route_pack.parse_groups spec profiles in
-    if g <> expected then failwith (Printf.sprintf "groups %s: unexpected result" spec)
+    if g <> expected then
+      failwith (Printf.sprintf "groups %s: unexpected result" spec)
   in
   ok "car;bicycle,foot,length" [| 0; 1; 1; 1 |];
   ok "car;bicycle;foot,length" [| 0; 1; 2; 2 |];
@@ -666,41 +899,80 @@ let group_tests () =
       match Route_pack.parse_groups spec profiles with
       | _ -> failwith (Printf.sprintf "groups %s: accepted" spec)
       | exception Failure _ -> ())
-    [ "car;bicycle"; "car;car,bicycle,foot"; "car;length;bicycle,foot"; "car;bike,foot" ];
+    [
+      "car;bicycle";
+      "car;car,bicycle,foot";
+      "car;length;bicycle,foot";
+      "car;bike,foot";
+    ];
   let old version magic read =
-    let b = Bytes.to_string (Map_format.Container.to_bytes ~magic ~version []) in
+    let b =
+      Bytes.to_string (Map_format.Container.to_bytes ~magic ~version [])
+    in
     match read (Map_format.Container.source_of_string b) with
     | _ -> failwith "an older pack accepted"
     | exception Map_format.Container.Format_error msg ->
-        if not (Astring_like.contains msg "rebuild") then failwith ("older pack: unclear message: " ^ msg)
+        if not (Astring_like.contains msg "rebuild") then
+          failwith ("older pack: unclear message: " ^ msg)
   in
   old 1 Route_pack.magic (fun s -> ignore (Route_pack.read_header s));
-  old 2 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s));
-  old 3 Route_pack.cells_magic (fun s -> ignore (Route_pack.read_cells_manifest s))
+  old 2 Route_pack.cells_magic (fun s ->
+      ignore (Route_pack.read_cells_manifest s));
+  old 3 Route_pack.cells_magic (fun s ->
+      ignore (Route_pack.read_cells_manifest s))
 
 (* Chunk offsets past 2 GiB and 4 GiB (France's chunks file: 4.4 GB) come out exact. The
    browser build has 32-bit ints, so the offset must stay a float: an int offset
    overflowed there and the client requested the whole file. *)
 let chunk_range_tests () =
   let frame : Map_pack.frame =
-    { origin_x = 0.; origin_y = 0.; min_x = 0.; min_y = 0.; max_x = 1.; max_y = 1.; units_per_metre = 1. }
+    {
+      origin_x = 0.;
+      origin_y = 0.;
+      min_x = 0.;
+      min_y = 0.;
+      max_x = 1.;
+      max_y = 1.;
+      units_per_metre = 1.;
+    }
   in
-  let offsets = [| 0.; 2147483000.; 2147484000.; 4294967000.; 4412270000.; 4412270972. |] in
+  let offsets =
+    [| 0.; 2147483000.; 2147484000.; 4294967000.; 4412270000.; 4412270972. |]
+  in
   let m : Route_pack.cells_manifest =
     {
-      c_frame = frame; c_profiles = [||]; c_metric_group = [||]; c_groups = 0; c_group_t_part = [||];
-      c_group_first_cell = [||]; c_group_cells = [||]; c_cells = 0; c_edges = 0; c_points = 0;
-      c_max_edge_points = 0; c_hybrid = false; c_offsets = offsets; c_part_chunk = [||];
-      c_part_geom = [||]; c_geom_chunk = [||]; c_defaults_chunk = [||]; c_bbox = [||];
-      c_box_first = [||]; c_boxes = [||]; c_mask = [||]; c_cell_nodes = [||];
-      c_cell_boundary = [||]; c_bytes = 0;
+      c_frame = frame;
+      c_profiles = [||];
+      c_metric_group = [||];
+      c_groups = 0;
+      c_group_t_part = [||];
+      c_group_first_cell = [||];
+      c_group_cells = [||];
+      c_cells = 0;
+      c_edges = 0;
+      c_points = 0;
+      c_max_edge_points = 0;
+      c_hybrid = false;
+      c_offsets = offsets;
+      c_part_chunk = [||];
+      c_part_geom = [||];
+      c_geom_chunk = [||];
+      c_defaults_chunk = [||];
+      c_bbox = [||];
+      c_box_first = [||];
+      c_boxes = [||];
+      c_mask = [||];
+      c_cell_nodes = [||];
+      c_cell_boundary = [||];
+      c_bytes = 0;
     }
   in
   if Route_pack.chunk_count m <> 5 then failwith "chunk_count";
   let expect chunk off len =
     let o, l = Route_pack.chunk_range m chunk in
     if o <> off || l <> len then
-      failwith (Printf.sprintf "chunk %d: %.0f+%d, expected %.0f+%d" chunk o l off len)
+      failwith
+        (Printf.sprintf "chunk %d: %.0f+%d, expected %.0f+%d" chunk o l off len)
   in
   expect 0 0. 2147483000;
   expect 1 2147483000. 1000;
@@ -717,17 +989,23 @@ let striped_bucketed_csr_test () =
       let n_nodes = 400 in
       let nodes =
         List.init n_nodes (fun i ->
-            { Ref.id = i + 1; lon = 74_200_000 + (i * 100); lat = 437_300_000 + ((i mod 20) * 100); tags = [] })
+            {
+              Ref.id = i + 1;
+              lon = 74_200_000 + (i * 100);
+              lat = 437_300_000 + (i mod 20 * 100);
+              tags = [];
+            })
       in
       let ways =
         List.init 250 (fun w ->
             let a = (w mod (n_nodes - 2)) + 1 in
-            let b = ((w * 7 + 3) mod (n_nodes - 2)) + 1 in
-            let c = ((w * 13 + 5) mod (n_nodes - 2)) + 1 in
+            let b = (((w * 7) + 3) mod (n_nodes - 2)) + 1 in
+            let c = (((w * 13) + 5) mod (n_nodes - 2)) + 1 in
             let a = if a = b then a + 1 else a in
             let c = if c = b then (c mod (n_nodes - 1)) + 1 else c in
             let tags =
-              if w mod 3 = 0 then [ ("highway", "residential"); ("oneway", "yes") ]
+              if w mod 3 = 0 then
+                [ ("highway", "residential"); ("oneway", "yes") ]
               else [ ("highway", "primary") ]
             in
             way ~tags (w + 1) [ a; b; c ])
@@ -739,13 +1017,14 @@ let striped_bucketed_csr_test () =
       let ae_str = Filename.temp_file "csr_ae_str" ".bin" in
       Fun.protect
         ~finally:(fun () ->
-          List.iter (fun f -> try Sys.remove f with Sys_error _ -> ())
+          List.iter
+            (fun f -> try Sys.remove f with Sys_error _ -> ())
             [ f_mem; f_str; ae_mem; ae_str ])
         (fun () ->
           Engine.Config.set_domains 1;
           let st_ref, er_ref, n_ref =
-            Graph_file.write_with_edge_map ~arc_edge_file:ae_mem ~vertices:r.vertices ~edges:r.edges
-              f_mem
+            Graph_file.write_with_edge_map ~arc_edge_file:ae_mem
+              ~vertices:r.vertices ~edges:r.edges f_mem
           in
           let b_ref = In_channel.with_open_bin f_mem In_channel.input_all in
           let ae_ref = In_channel.with_open_bin ae_mem In_channel.input_all in
@@ -753,16 +1032,26 @@ let striped_bucketed_csr_test () =
             (fun (d, sb) ->
               Engine.Config.set_domains d;
               let st, er, n =
-                Graph_file.write_with_edge_map ~stripe_bytes:sb ~arc_edge_file:ae_str
-                  ~vertices:r.vertices ~edges:r.edges f_str
+                Graph_file.write_with_edge_map ~stripe_bytes:sb
+                  ~arc_edge_file:ae_str ~vertices:r.vertices ~edges:r.edges
+                  f_str
               in
               let b = In_channel.with_open_bin f_str In_channel.input_all in
               let ae = In_channel.with_open_bin ae_str In_channel.input_all in
-              if st <> st_ref || n <> n_ref || not (String.equal b b_ref) || not (String.equal ae ae_ref) then
-                failwith (Printf.sprintf "striped CSR mismatch (domains=%d stripe_bytes=%d)" d sb);
+              if
+                st <> st_ref || n <> n_ref
+                || (not (String.equal b b_ref))
+                || not (String.equal ae ae_ref)
+              then
+                failwith
+                  (Printf.sprintf
+                     "striped CSR mismatch (domains=%d stripe_bytes=%d)" d sb);
               for i = 0 to Bigarray.Array1.dim er_ref - 1 do
                 if not (Int32.equal er_ref.{i} er.{i}) then
-                  failwith (Printf.sprintf "striped edge_rows mismatch (domains=%d stripe_bytes=%d)" d sb)
+                  failwith
+                    (Printf.sprintf
+                       "striped edge_rows mismatch (domains=%d stripe_bytes=%d)"
+                       d sb)
               done)
             [ (1, 16_384); (4, 16_384); (1, 1024); (4, 1024) ]))
 
@@ -770,11 +1059,12 @@ let () =
   let files = List.tl (Array.to_list Sys.argv) in
   let code =
     QCheck_base_runner.run_tests ~verbose:false
-      (maxspeed_test :: profile_test :: unit "hand-checked details" detail_tests
-       :: unit "profile groups and older packs" group_tests
-       :: unit "chunk ranges past 2 GiB" chunk_range_tests
-       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
-       :: random_test :: List.map case_test cases)
+      (maxspeed_test :: profile_test
+      :: unit "hand-checked details" detail_tests
+      :: unit "profile groups and older packs" group_tests
+      :: unit "chunk ranges past 2 GiB" chunk_range_tests
+      :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
+      :: random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;
   List.iter check_file files

@@ -11,11 +11,13 @@ let rotate n x y rx ry =
 let key_reference ~order x y =
   if order < 1 || order > 31 then invalid_arg "Hilbert.key: order";
   let n = 1 lsl order in
-  if x < 0 || x >= n || y < 0 || y >= n then invalid_arg "Hilbert.key: coordinates";
+  if x < 0 || x >= n || y < 0 || y >= n then
+    invalid_arg "Hilbert.key: coordinates";
   let rec go s x y d =
     if s = 0 then d
     else
-      let rx = if x land s <> 0 then 1 else 0 and ry = if y land s <> 0 then 1 else 0 in
+      let rx = if x land s <> 0 then 1 else 0
+      and ry = if y land s <> 0 then 1 else 0 in
       let x, y = rotate n x y rx ry in
       go (s / 2) x y (d + (s * s * (3 * rx lxor ry)))
   in
@@ -49,9 +51,12 @@ let of_mercator x y =
   (* Clamped as floats: Float.to_int of an infinity is not specified. *)
   let cell v =
     let t = (v +. mercator_half) /. (2. *. mercator_half) *. float n in
-    if not (Float.compare t 0. > 0) then 0 else if Float.compare t (float n) >= 0 then n - 1 else Float.to_int t
+    if not (Float.compare t 0. > 0) then 0
+    else if Float.compare t (float n) >= 0 then n - 1
+    else Float.to_int t
   in
   key ~order:31 (cell x) (cell y)
 
 let expr x y =
-  Engine.E.func2 "hilbert" Engine.Type.int Engine.Type.int Engine.Type.int of_lon_lat x y
+  Engine.E.func2 "hilbert" Engine.Type.int Engine.Type.int Engine.Type.int
+    of_lon_lat x y

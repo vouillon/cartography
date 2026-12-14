@@ -13,17 +13,22 @@ module Ints_tbl = Hashtbl.Make (struct
       else false
     in
     go 0
-  let hash (a : t) = Array.fold_left (fun h x -> (h * 1_000_003) lxor x) 17 a land max_int
+
+  let hash (a : t) =
+    Array.fold_left (fun h x -> h * 1_000_003 lxor x) 17 a land max_int
 end)
 
 let fail = Storage_error.fail
 
 type key_check = {
   key : int list;
-  prefix : int list;  (** Sort columns grouping the rows; the run is checked as a unit. *)
+  prefix : int list;
+      (** Sort columns grouping the rows; the run is checked as a unit. *)
   rest : int list;  (** Key columns outside the prefix. *)
-  seen : (Value.t list, int) Hashtbl.t;  (** Rest values in the current run -> row. *)
-  ints : int Ints_tbl.t;  (** The same, for chunks whose rest columns are ints without nulls. *)
+  seen : (Value.t list, int) Hashtbl.t;
+      (** Rest values in the current run -> row. *)
+  ints : int Ints_tbl.t;
+      (** The same, for chunks whose rest columns are ints without nulls. *)
 }
 
 type t = {
@@ -39,7 +44,10 @@ let mem_int (x : int) l = List.exists (fun y -> y = x) l
 
 (* The longest prefix of the sort order made of key columns. *)
 let key_prefix sorted_by key =
-  let rec prefix = function s :: ss when mem_int s key -> s :: prefix ss | _ -> [] in
+  let rec prefix = function
+    | s :: ss when mem_int s key -> s :: prefix ss
+    | _ -> []
+  in
   prefix sorted_by
 
 let checked_in_order ~sorted_by key =
@@ -83,9 +91,11 @@ let values (cols : Column.any array) ks i =
 
 let duplicate t kc cols i other row =
   if List.is_empty kc.key then
-    fail "table %s has at most one row (unique on the empty key), but has a row %d" t.table row;
-  fail "table %s is declared unique on (%s), but rows %d and %d are both %s" t.table
-    (names t kc.key) other row (show t cols kc.key i)
+    fail
+      "table %s has at most one row (unique on the empty key), but has a row %d"
+      t.table row;
+  fail "table %s is declared unique on (%s), but rows %d and %d are both %s"
+    t.table (names t kc.key) other row (show t cols kc.key i)
 
 (* Typed comparisons between rows of two chunks, built once per chunk. *)
 let comparator positions (a : Column.any array) (b : Column.any array) =
@@ -128,7 +138,10 @@ let int_rest (cols : Column.any array) rest =
       (fun i ->
         if
           Array.exists
-            (fun (_, v) -> match v with Some v -> Bigarray.Array1.get v i = 0 | None -> false)
+            (fun (_, v) ->
+              match v with
+              | Some v -> Bigarray.Array1.get v i = 0
+              | None -> false)
             xs
         then None
         else
@@ -170,15 +183,23 @@ let add t (cols : Column.any array) =
       | Some (pc, pi) ->
           let c = comparator t.sorted_by pc cols pi 0 in
           if c > 0 then
-            fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-              t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
-              (show t pc t.sorted_by pi);
-          if is_unique && c = 0 then duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row
+            fail
+              "table %s is declared sorted by (%s), but row %d %s comes after \
+               row %d %s"
+              t.table (names t t.sorted_by) t.row
+              (show t cols t.sorted_by 0)
+              (t.row - 1) (show t pc t.sorted_by pi);
+          if is_unique && c = 0 then
+            duplicate t (List.hd t.keys) cols 0 (t.row - 1) t.row
     in
     let fail_order i =
-      fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-        t.table (names t t.sorted_by) (t.row + i) (show t cols t.sorted_by i)
-        (t.row + i - 1) (show t cols t.sorted_by (i - 1))
+      fail
+        "table %s is declared sorted by (%s), but row %d %s comes after row %d \
+         %s"
+        t.table (names t t.sorted_by) (t.row + i)
+        (show t cols t.sorted_by i)
+        (t.row + i - 1)
+        (show t cols t.sorted_by (i - 1))
     in
     let handle_res r =
       if r > 0 then fail_order r
@@ -189,7 +210,8 @@ let add t (cols : Column.any array) =
     let fast_handled =
       match (t.sorted_by, t.keys) with
       | [ k0 ], ([] | [ { key = [ _ ]; rest = []; _ } ])
-        when List.is_empty t.keys || List.equal Int.equal (List.hd t.keys).key [ k0 ] -> (
+        when List.is_empty t.keys
+             || List.equal Int.equal (List.hd t.keys).key [ k0 ] -> (
           match non_null_ints cols k0 with
           | None -> false
           | Some col0 ->
@@ -197,41 +219,48 @@ let add t (cols : Column.any array) =
               check_boundary is_unique;
               let r =
                 match col0 with
-                | I64 x -> Engine_kernels.Active.check_sorted_int64 x ~pos:0 ~len:n ~strict:is_unique
-                | I32 x -> Engine_kernels.Active.check_sorted_int32 x ~pos:0 ~len:n ~strict:is_unique
+                | I64 x ->
+                    Engine_kernels.Active.check_sorted_int64 x ~pos:0 ~len:n
+                      ~strict:is_unique
+                | I32 x ->
+                    Engine_kernels.Active.check_sorted_int32 x ~pos:0 ~len:n
+                      ~strict:is_unique
               in
               handle_res r;
               true)
       | [ k0; k1 ], ([] | [ { key = [ _; _ ]; rest = []; _ } ])
-        when List.is_empty t.keys || List.equal Int.equal (List.hd t.keys).key [ k0; k1 ] -> (
+        when List.is_empty t.keys
+             || List.equal Int.equal (List.hd t.keys).key [ k0; k1 ] -> (
           match (non_null_ints cols k0, non_null_ints cols k1) with
           | Some (I64 x0), Some (I64 x1) ->
               let is_unique = not (List.is_empty t.keys) in
               check_boundary is_unique;
               handle_res
-                (Engine_kernels.Active.check_sorted_int64_int64 x0 x1 ~pos:0 ~len:n
-                   ~strict:is_unique);
+                (Engine_kernels.Active.check_sorted_int64_int64 x0 x1 ~pos:0
+                   ~len:n ~strict:is_unique);
               true
           | Some (I64 x0), Some (I32 x1) ->
               let is_unique = not (List.is_empty t.keys) in
               check_boundary is_unique;
               handle_res
-                (Engine_kernels.Active.check_sorted_int64_int32 x0 x1 ~pos:0 ~len:n
-                   ~strict:is_unique);
+                (Engine_kernels.Active.check_sorted_int64_int32 x0 x1 ~pos:0
+                   ~len:n ~strict:is_unique);
               true
           | Some (I32 x0), Some (I32 x1) ->
               let is_unique = not (List.is_empty t.keys) in
               check_boundary is_unique;
               handle_res
-                (Engine_kernels.Active.check_sorted_int32_int32 x0 x1 ~pos:0 ~len:n
-                   ~strict:is_unique);
+                (Engine_kernels.Active.check_sorted_int32_int32 x0 x1 ~pos:0
+                   ~len:n ~strict:is_unique);
               true
           | Some (I64 x0), None -> (
               match non_null_strings cols k1 with
               | Some (codes, dict) ->
                   let is_unique = not (List.is_empty t.keys) in
                   check_boundary is_unique;
-                  handle_res (Dict.check_sorted_i64 x0 codes dict ~pos:0 ~len:n ~strict:is_unique);
+                  handle_res
+                    (Dict.check_sorted_i64 x0 codes dict ~pos:0 ~len:n
+                       ~strict:is_unique);
                   true
               | None -> false)
           | Some (I32 x0), None -> (
@@ -239,7 +268,9 @@ let add t (cols : Column.any array) =
               | Some (codes, dict) ->
                   let is_unique = not (List.is_empty t.keys) in
                   check_boundary is_unique;
-                  handle_res (Dict.check_sorted_i32 x0 codes dict ~pos:0 ~len:n ~strict:is_unique);
+                  handle_res
+                    (Dict.check_sorted_i32 x0 codes dict ~pos:0 ~len:n
+                       ~strict:is_unique);
                   true
               | None -> false)
           | None, Some col1 -> (
@@ -257,17 +288,17 @@ let add t (cols : Column.any array) =
                       let k = !i in
                       let c = Int32.to_int (A.unsafe_get codes k) in
                       let x = get1 k in
-                      if c = !prev_c then begin
-                        if x < !prev_x then res := k
+                      if c = !prev_c then
+                        begin if x < !prev_x then res := k
                         else if is_unique && x = !prev_x then res := -k
-                      end
+                        end
                       else begin
                         let cmp = Dict.compare dict !prev_c dict c in
                         if cmp > 0 then res := k
-                        else if cmp = 0 then begin
-                          if x < !prev_x then res := k
+                        else if cmp = 0 then
+                          begin if x < !prev_x then res := k
                           else if is_unique && x = !prev_x then res := -k
-                        end
+                          end
                       end;
                       prev_c := c;
                       prev_x := x;
@@ -275,15 +306,22 @@ let add t (cols : Column.any array) =
                     done
                   in
                   (match col1 with
-                  | I64 x1 -> check_loop (fun k -> Int64.to_int (A.unsafe_get x1 k))
-                  | I32 x1 -> check_loop (fun k -> Int32.to_int (A.unsafe_get x1 k)));
+                  | I64 x1 ->
+                      check_loop (fun k -> Int64.to_int (A.unsafe_get x1 k))
+                  | I32 x1 ->
+                      check_loop (fun k -> Int32.to_int (A.unsafe_get x1 k)));
                   handle_res !res;
                   true
               | None -> false)
           | _ -> false)
       | [ k0; k1; k2 ], ([] | [ { key = [ _; _; _ ]; rest = []; _ } ])
-        when List.is_empty t.keys || List.equal Int.equal (List.hd t.keys).key [ k0; k1; k2 ] -> (
-          match (non_null_ints cols k0, non_null_strings cols k1, non_null_ints cols k2) with
+        when List.is_empty t.keys
+             || List.equal Int.equal (List.hd t.keys).key [ k0; k1; k2 ] -> (
+          match
+            ( non_null_ints cols k0,
+              non_null_strings cols k1,
+              non_null_ints cols k2 )
+          with
           | Some col0, Some (codes, dict), Some col2 ->
               let is_unique = not (List.is_empty t.keys) in
               check_boundary is_unique;
@@ -306,17 +344,17 @@ let add t (cols : Column.any array) =
                   else begin
                     let c1 = Int32.to_int (A.unsafe_get codes k) in
                     let x2 = get2 k in
-                    if c1 = !prev_c1 then begin
-                      if x2 < !prev_x2 then res := k
+                    if c1 = !prev_c1 then
+                      begin if x2 < !prev_x2 then res := k
                       else if is_unique && x2 = !prev_x2 then res := -k
-                    end
+                      end
                     else begin
                       let cmp = Dict.compare dict !prev_c1 dict c1 in
                       if cmp > 0 then res := k
-                      else if cmp = 0 then begin
-                        if x2 < !prev_x2 then res := k
+                      else if cmp = 0 then
+                        begin if x2 < !prev_x2 then res := k
                         else if is_unique && x2 = !prev_x2 then res := -k
-                      end
+                        end
                     end;
                     prev_c1 := c1;
                     prev_x2 := x2
@@ -352,7 +390,9 @@ let add t (cols : Column.any array) =
          chunk for the first row. *)
       let within_sorted = comparator t.sorted_by cols cols in
       let across_sorted =
-        match t.previous with Some (pc, _) -> comparator t.sorted_by pc cols | None -> fun _ _ -> 0
+        match t.previous with
+        | Some (pc, _) -> comparator t.sorted_by pc cols
+        | None -> fun _ _ -> 0
       in
       let prefixes =
         List.map
@@ -386,19 +426,23 @@ let add t (cols : Column.any array) =
       | Some (pc, pi) ->
           let c = across_sorted pi 0 in
           if (not (List.is_empty t.sorted_by)) && c > 0 then
-            fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-              t.table (names t t.sorted_by) t.row (show t cols t.sorted_by 0) (t.row - 1)
-              (show t pc t.sorted_by pi);
+            fail
+              "table %s is declared sorted by (%s), but row %d %s comes after \
+               row %d %s"
+              t.table (names t t.sorted_by) t.row
+              (show t cols t.sorted_by 0)
+              (t.row - 1) (show t pc t.sorted_by pi);
           List.iter2
             (fun kc (_, across, _) ->
               let same = across pi 0 = 0 in
-              if not same then begin
-                if not (List.is_empty kc.rest) then begin
+              if not same then
+                begin if not (List.is_empty kc.rest) then begin
                   Hashtbl.reset kc.seen;
                   Ints.reset kc.ints
                 end
-              end
-              else if List.is_empty kc.rest then duplicate t kc cols 0 (t.row - 1) t.row)
+                end
+              else if List.is_empty kc.rest then
+                duplicate t kc cols 0 (t.row - 1) t.row)
             t.keys prefixes);
       check_rest 0 t.row;
       (* Rows 1 .. n - 1 within the chunk *)
@@ -406,19 +450,24 @@ let add t (cols : Column.any array) =
         let row = t.row + i in
         let c = within_sorted (i - 1) i in
         if (not (List.is_empty t.sorted_by)) && c > 0 then
-          fail "table %s is declared sorted by (%s), but row %d %s comes after row %d %s"
-            t.table (names t t.sorted_by) row (show t cols t.sorted_by i) (row - 1)
+          fail
+            "table %s is declared sorted by (%s), but row %d %s comes after \
+             row %d %s"
+            t.table (names t t.sorted_by) row
+            (show t cols t.sorted_by i)
+            (row - 1)
             (show t cols t.sorted_by (i - 1));
         List.iter2
           (fun kc (within, _, _) ->
             let same = within (i - 1) i = 0 in
-            if not same then begin
-              if not (List.is_empty kc.rest) then begin
+            if not same then
+              begin if not (List.is_empty kc.rest) then begin
                 Hashtbl.reset kc.seen;
                 Ints.reset kc.ints
               end
-            end
-            else if List.is_empty kc.rest then duplicate t kc cols i (row - 1) row)
+              end
+            else if List.is_empty kc.rest then
+              duplicate t kc cols i (row - 1) row)
           t.keys prefixes;
         check_rest i row
       done

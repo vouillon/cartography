@@ -1,14 +1,13 @@
 module C = Geom.Coords
 module B = Geom.Builder
 module P = Predicates
-
 module Int_tbl = Hashtbl.Make (Int)
 
 module Pair_tbl = Hashtbl.Make (struct
   type t = int * int
 
   let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
 end)
 
 let compare_pair (a1, b1) (a2, b2) =
@@ -30,7 +29,14 @@ type diagnostic =
   | Duplicate_way of { way : int }
   | Short_way of { way : int }
   | Branching_node of { node : int; incoming : int list; outgoing : int list }
-  | Dangling_end of { node : int; at_start : bool; x : int; y : int; side : side; distance : int }
+  | Dangling_end of {
+      node : int;
+      at_start : bool;
+      x : int;
+      y : int;
+      side : side;
+      distance : int;
+    }
   | Crossing_extension of { node : int }
   | Unmatched_exit of { x : int; y : int }
   | Broken_walk of { x : int; y : int }
@@ -53,7 +59,12 @@ let kind = function
   | Island_on_land _ -> "island-on-land"
   | Water_in_water _ -> "water-in-water"
 
-let side_name = function Left -> "left" | Right -> "right" | Bottom -> "bottom" | Top -> "top"
+let side_name = function
+  | Left -> "left"
+  | Right -> "right"
+  | Bottom -> "bottom"
+  | Top -> "top"
+
 let ids l = String.concat "," (List.map string_of_int l)
 
 let pp_diagnostic ppf d =
@@ -63,19 +74,27 @@ let pp_diagnostic ppf d =
   | Duplicate_way { way } -> f ppf "duplicate way %d" way
   | Short_way { way } -> f ppf "way %d has fewer than 2 vertices" way
   | Branching_node { node; incoming; outgoing } ->
-      f ppf "node %d: ways in [%s], ways out [%s]" node (ids incoming) (ids outgoing)
+      f ppf "node %d: ways in [%s], ways out [%s]" node (ids incoming)
+        (ids outgoing)
   | Dangling_end { node; at_start; x; y; side; distance } ->
-      f ppf "chain %s at node %d (%d,%d) inside the rectangle: extended to the %s side over %d"
+      f ppf
+        "chain %s at node %d (%d,%d) inside the rectangle: extended to the %s \
+         side over %d"
         (if at_start then "starts" else "ends")
         node x y (side_name side) distance
-  | Crossing_extension { node } -> f ppf "the extension at node %d meets a coastline" node
-  | Unmatched_exit { x; y } -> f ppf "exit at (%d,%d) followed by another exit" x y
-  | Broken_walk { x; y } -> f ppf "piece entering at (%d,%d) on no closed walk: dropped" x y
+  | Crossing_extension { node } ->
+      f ppf "the extension at node %d meets a coastline" node
+  | Unmatched_exit { x; y } ->
+      f ppf "exit at (%d,%d) followed by another exit" x y
+  | Broken_walk { x; y } ->
+      f ppf "piece entering at (%d,%d) on no closed walk: dropped" x y
   | Walk_orientation { x; y } ->
       f ppf "border walk through (%d,%d) is counter-clockwise: dropped" x y
   | Degenerate_ring { node } -> f ppf "degenerate ring at node %d" node
-  | Island_on_land { node } -> f ppf "island at node %d not in water: dropped" node
-  | Water_in_water { node } -> f ppf "water ring at node %d inside water: dropped" node
+  | Island_on_land { node } ->
+      f ppf "island at node %d not in water: dropped" node
+  | Water_in_water { node } ->
+      f ppf "water ring at node %d inside water: dropped" node
 
 type background = Walk | Sea | Land
 
@@ -94,7 +113,11 @@ type stats = {
   background : background;
 }
 
-type result = { sea : Geom.Multi_polygon.t; stats : stats; diagnostics : diagnostic list }
+type result = {
+  sea : Geom.Multi_polygon.t;
+  stats : stats;
+  diagnostics : diagnostic list;
+}
 
 (* ---- Growable vertex lists ---- *)
 
@@ -109,14 +132,20 @@ module V = struct
   (* Appends, skipping a consecutive duplicate. *)
   let add v x y =
     let n = length v in
-    if n = 0 || Geom.Ints.get v.xs (n - 1) <> x || Geom.Ints.get v.ys (n - 1) <> y then begin
+    if
+      n = 0
+      || Geom.Ints.get v.xs (n - 1) <> x
+      || Geom.Ints.get v.ys (n - 1) <> y
+    then begin
       Geom.Ints.add v.xs x;
       Geom.Ints.add v.ys y
     end
 
   (* As a ring: drops the closing vertices equal to the first. *)
   let unclose v =
-    while length v > 1 && x v 0 = x v (length v - 1) && y v 0 = y v (length v - 1) do
+    while
+      length v > 1 && x v 0 = x v (length v - 1) && y v 0 = y v (length v - 1)
+    do
       let n = length v - 1 in
       Geom.Ints.truncate v.xs n;
       Geom.Ints.truncate v.ys n
@@ -136,7 +165,8 @@ type chain = {
   members : int list;  (** Ids of the ways, in chain order. *)
 }
 
-let table_add t k v = Int_tbl.replace t k (v :: Option.value ~default:[] (Int_tbl.find_opt t k))
+let table_add t k v =
+  Int_tbl.replace t k (v :: Option.value ~default:[] (Int_tbl.find_opt t k))
 
 let stitch (ways : way array) diag =
   (* Duplicates and short ways out; ways in id order (deterministic results). *)
@@ -158,25 +188,34 @@ let stitch (ways : way array) diag =
     |> Array.of_list
   in
   let n = Array.length ways in
-  let outgoing = Int_tbl.create (2 * n + 1) and incoming = Int_tbl.create (2 * n + 1) in
+  let outgoing = Int_tbl.create ((2 * n) + 1)
+  and incoming = Int_tbl.create ((2 * n) + 1) in
   for i = n - 1 downto 0 do
     table_add outgoing ways.(i).first_node i;
     table_add incoming ways.(i).last_node i
   done;
-  let degree t node = List.length (Option.value ~default:[] (Int_tbl.find_opt t node)) in
+  let degree t node =
+    List.length (Option.value ~default:[] (Int_tbl.find_opt t node))
+  in
   (* Branching nodes, in order of first appearance. *)
   let reported = Int_tbl.create 16 in
   Array.iter
     (fun (w : way) ->
       List.iter
         (fun node ->
-          if (not (Int_tbl.mem reported node)) && (degree outgoing node > 1 || degree incoming node > 1)
+          if
+            (not (Int_tbl.mem reported node))
+            && (degree outgoing node > 1 || degree incoming node > 1)
           then begin
             Int_tbl.add reported node ();
             let ids t =
-              List.map (fun i -> ways.(i).id) (Option.value ~default:[] (Int_tbl.find_opt t node))
+              List.map
+                (fun i -> ways.(i).id)
+                (Option.value ~default:[] (Int_tbl.find_opt t node))
             in
-            diag (Branching_node { node; incoming = ids incoming; outgoing = ids outgoing })
+            diag
+              (Branching_node
+                 { node; incoming = ids incoming; outgoing = ids outgoing })
           end)
         [ w.first_node; w.last_node ])
     ways;
@@ -198,7 +237,9 @@ let stitch (ways : way array) diag =
       if node = start then (node, true)
       else
         match
-          List.find_opt (fun i -> not used.(i)) (Option.value ~default:[] (Int_tbl.find_opt outgoing node))
+          List.find_opt
+            (fun i -> not used.(i))
+            (Option.value ~default:[] (Int_tbl.find_opt outgoing node))
         with
         | None -> (node, false)
         | Some i ->
@@ -209,9 +250,22 @@ let stitch (ways : way array) diag =
     let end_node, closed = go ways.(w0).last_node in
     if closed then V.unclose v;
     let xs, ys = V.to_arrays v in
-    chains := { start_node = start; end_node; closed; xs; ys; members = List.rev !members } :: !chains
+    chains :=
+      {
+        start_node = start;
+        end_node;
+        closed;
+        xs;
+        ys;
+        members = List.rev !members;
+      }
+      :: !chains
   in
-  let starts phase = Array.iteri (fun i (w : way) -> if (not used.(i)) && phase w.first_node then follow i) ways in
+  let starts phase =
+    Array.iteri
+      (fun i (w : way) -> if (not used.(i)) && phase w.first_node then follow i)
+      ways
+  in
   starts (fun node -> degree incoming node = 0);
   starts (fun node -> degree incoming node < degree outgoing node);
   starts (fun _ -> true);
@@ -241,18 +295,31 @@ let position r x y =
   | Left -> (2 * w) + h + (y - r.ymin)
 
 (* The clockwise direction of the border at a side. *)
-let tangent = function Top -> (1, 0) | Right -> (0, -1) | Bottom -> (-1, 0) | Left -> (0, 1)
+let tangent = function
+  | Top -> (1, 0)
+  | Right -> (0, -1)
+  | Bottom -> (-1, 0)
+  | Left -> (0, 1)
 
 (* Corners clockwise from the top-left, with their positions. *)
 let corners r =
   let w = r.xmax - r.xmin and h = r.ymax - r.ymin in
-  [| (0, r.xmin, r.ymax); (w, r.xmax, r.ymax); (w + h, r.xmax, r.ymin); ((2 * w) + h, r.xmin, r.ymin) |]
+  [|
+    (0, r.xmin, r.ymax);
+    (w, r.xmax, r.ymax);
+    (w + h, r.xmax, r.ymin);
+    ((2 * w) + h, r.xmin, r.ymin);
+  |]
 
 (* The border points of an inside point (feet of the perpendiculars on the four
    sides), nearest first; ties: left, right, bottom, top. *)
 let border_feet r x y =
-  [ (x - r.xmin, Left, r.xmin, y); (r.xmax - x, Right, r.xmax, y); (y - r.ymin, Bottom, x, r.ymin);
-    (r.ymax - y, Top, x, r.ymax) ]
+  [
+    (x - r.xmin, Left, r.xmin, y);
+    (r.xmax - x, Right, r.xmax, y);
+    (y - r.ymin, Bottom, x, r.ymin);
+    (r.ymax - y, Top, x, r.ymax);
+  ]
   |> List.stable_sort (fun (d, _, _, _) (d', _, _, _) -> compare d d')
 
 (* ---- Rings for nesting ---- *)
@@ -269,7 +336,13 @@ type ring = {
 
 let make_ring kind node xs ys =
   let coords = C.of_arrays xs ys in
-  { kind; coords; bbox = P.bbox coords; area = Float.abs (P.signed_area2_float coords); node }
+  {
+    kind;
+    coords;
+    bbox = P.bbox coords;
+    area = Float.abs (P.signed_area2_float coords);
+    node;
+  }
 
 (* The ring [inner] lies inside [outer]: decided at the first vertex, or else edge
    midpoint, of [inner] not on the boundary of [outer]. *)
@@ -289,7 +362,9 @@ let contains outer inner =
     if i = n then false
     else
       let j = if i + 1 = n then 0 else i + 1 in
-      match P.midpoint_in_ring outer.coords (C.x c i) (C.y c i) (C.x c j) (C.y c j) with
+      match
+        P.midpoint_in_ring outer.coords (C.x c i) (C.y c i) (C.x c j) (C.y c j)
+      with
       | P.Inside -> true
       | Outside -> false
       | Boundary -> midpoints (i + 1)
@@ -327,9 +402,13 @@ let nearest_segment ~closed xs ys px py =
     let bx = float xs.(k') and by = float ys.(k') in
     let dx = bx -. ax and dy = by -. ay in
     let l2 = (dx *. dx) +. (dy *. dy) in
-    let t = if l2 =. 0. then 0. else (((fx -. ax) *. dx) +. ((fy -. ay) *. dy)) /. l2 in
+    let t =
+      if l2 =. 0. then 0. else (((fx -. ax) *. dx) +. ((fy -. ay) *. dy)) /. l2
+    in
     let where, qx, qy =
-      if t <=. 0. then (1, ax, ay) else if t >=. 1. then (2, bx, by) else (0, ax +. (t *. dx), ay +. (t *. dy))
+      if t <=. 0. then (1, ax, ay)
+      else if t >=. 1. then (2, bx, by)
+      else (0, ax +. (t *. dx), ay +. (t *. dy))
     in
     let d = ((fx -. qx) *. (fx -. qx)) +. ((fy -. qy) *. (fy -. qy)) in
     match !best with
@@ -369,11 +448,11 @@ let water_at chains px py =
       if ch.closed && Array.length ch.xs >= 3 then begin
         let c = C.of_arrays ch.xs ch.ys in
         match P.point_in_ring c px py with
-        | P.Inside ->
+        | P.Inside -> (
             let a = Float.abs (P.signed_area2_float c) in
-            (match !innermost with
-             | Some (a', _) when a' <=. a -> ()
-             | _ -> innermost := Some (a, P.ring_sign c < 0))
+            match !innermost with
+            | Some (a', _) when a' <=. a -> ()
+            | _ -> innermost := Some (a, P.ring_sign c < 0))
         | Boundary -> on_line := true
         | Outside -> ()
       end)
@@ -388,7 +467,9 @@ let water_at chains px py =
           (fun ch ->
             match nearest_side ~closed:ch.closed ch.xs ch.ys px py with
             | Some (d, side) -> (
-                match !best with Some (d', _) when d' <=. d -> () | _ -> best := Some (d, side))
+                match !best with
+                | Some (d', _) when d' <=. d -> ()
+                | _ -> best := Some (d, side))
             | None -> ())
           chains;
         Option.join (Option.map snd !best)
@@ -397,12 +478,15 @@ let water_at chains px py =
 
 type kind = Entry | Exit
 
-let kind_equal a b = match (a, b) with Entry, Entry | Exit, Exit -> true | _ -> false
+let kind_equal a b =
+  match (a, b) with Entry, Entry | Exit, Exit -> true | _ -> false
+
 let kind_rank = function Exit -> 0 | Entry -> 1
 
 type event = {
   pos : int;
-  rank : int;  (** 0: along the border backwards, 1: into the rectangle, 2: forwards. *)
+  rank : int;
+      (** 0: along the border backwards, 1: into the rectangle, 2: forwards. *)
   rx : int;  (** The direction of the piece at the border point. *)
   ry : int;
   ekind : kind;
@@ -448,8 +532,12 @@ let alternate events =
           k := e.ekind)
         group;
       if not !alternates then begin
-        let exits = List.filter (fun e -> kind_equal e.ekind Exit) (Array.to_list group) in
-        let entries = List.filter (fun e -> kind_equal e.ekind Entry) (Array.to_list group) in
+        let exits =
+          List.filter (fun e -> kind_equal e.ekind Exit) (Array.to_list group)
+        in
+        let entries =
+          List.filter (fun e -> kind_equal e.ekind Entry) (Array.to_list group)
+        in
         let rec weave want xs es =
           match (want, xs, es) with
           | _, [], l | _, l, [] -> l
@@ -469,16 +557,34 @@ let sea ?background (r : Clip.rect) (ways : way array) =
   let diag d = diagnostics := d :: !diagnostics in
   let empty_stats =
     {
-      ways = 0; chains = 0; closed = 0; rings = 0; outside = 0; pieces = 0; crossings = 0; dangling = 0;
-      walk_rings = 0; islands = 0; lakes = 0; background = Land;
+      ways = 0;
+      chains = 0;
+      closed = 0;
+      rings = 0;
+      outside = 0;
+      pieces = 0;
+      crossings = 0;
+      dangling = 0;
+      walk_rings = 0;
+      islands = 0;
+      lakes = 0;
+      background = Land;
     }
   in
   if r.xmin >= r.xmax || r.ymin >= r.ymax then
-    { sea = Geom.Multi_polygon.empty; stats = empty_stats; diagnostics = [ Invalid_rectangle ] }
+    {
+      sea = Geom.Multi_polygon.empty;
+      stats = empty_stats;
+      diagnostics = [ Invalid_rectangle ];
+    }
   else begin
     let nways, chains = stitch ways diag in
     (* Pieces (vertex arrays, entering first) and rings inside. *)
-    let pieces = ref [] and rings = ref [] and outside = ref 0 and dangling = ref 0 and crossings = ref 0 in
+    let pieces = ref []
+    and rings = ref []
+    and outside = ref 0
+    and dangling = ref 0
+    and crossings = ref 0 in
     let extensions = ref [] in
     (* The segment from (x, y) to (bx, by) meets a coastline segment not incident to
        (x, y), or an earlier extension. *)
@@ -489,11 +595,15 @@ let sea ?background (r : Clip.rect) (ways : way array) =
           let segs = if ch.closed then n else n - 1 in
           let rec go k =
             k < segs
-            && (let k' = if k + 1 = n then 0 else k + 1 in
-                let ax = ch.xs.(k) and ay = ch.ys.(k) and cx = ch.xs.(k') and cy = ch.ys.(k') in
-                (not ((ax = x && ay = y) || (cx = x && cy = y)))
-                && P.segments_intersect x y bx by ax ay cx cy
-               || go (k + 1))
+            &&
+            let k' = if k + 1 = n then 0 else k + 1 in
+            let ax = ch.xs.(k)
+            and ay = ch.ys.(k)
+            and cx = ch.xs.(k')
+            and cy = ch.ys.(k') in
+            (not ((ax = x && ay = y) || (cx = x && cy = y)))
+            && P.segments_intersect x y bx by ax ay cx cy
+            || go (k + 1)
           in
           go 0)
         chains
@@ -517,7 +627,9 @@ let sea ?background (r : Clip.rect) (ways : way array) =
           let ring = make_ring Island ch.start_node ch.xs ch.ys in
           let sign = if n >= 3 then P.ring_sign ring.coords else 0 in
           if sign = 0 then diag (Degenerate_ring { node = ch.start_node })
-          else rings := { ring with kind = (if sign > 0 then Island else Lake) } :: !rings
+          else
+            rings :=
+              { ring with kind = (if sign > 0 then Island else Lake) } :: !rings
         end
         else begin
           (* The line to clip: a closed chain opened at a vertex outside. *)
@@ -542,8 +654,14 @@ let sea ?background (r : Clip.rect) (ways : way array) =
               let extend ~at_start x y =
                 let node = if at_start then ch.start_node else ch.end_node in
                 let feet = border_feet r x y in
-                let free = List.find_opt (fun (_, _, bx, by) -> not (meets x y bx by)) feet in
-                let distance, side, bx, by = match free with Some f -> f | None -> List.hd feet in
+                let free =
+                  List.find_opt
+                    (fun (_, _, bx, by) -> not (meets x y bx by))
+                    feet
+                in
+                let distance, side, bx, by =
+                  match free with Some f -> f | None -> List.hd feet
+                in
                 diag (Dangling_end { node; at_start; x; y; side; distance });
                 if Option.is_none free then diag (Crossing_extension { node });
                 extensions := (x, y, bx, by) :: !extensions;
@@ -575,9 +693,15 @@ let sea ?background (r : Clip.rect) (ways : way array) =
        water. *)
     let degenerate (xs, ys) =
       let m = Array.length xs in
-      m < 2 || (xs.(0) = xs.(m - 1) && ys.(0) = ys.(m - 1) && P.ring_sign (C.of_arrays xs ys) = 0)
+      m < 2
+      || xs.(0) = xs.(m - 1)
+         && ys.(0) = ys.(m - 1)
+         && P.ring_sign (C.of_arrays xs ys) = 0
     in
-    let pieces = Array.of_list (List.filter (fun p -> not (degenerate p)) (List.rev !pieces)) in
+    let pieces =
+      Array.of_list
+        (List.filter (fun p -> not (degenerate p)) (List.rev !pieces))
+    in
     let np = Array.length pieces in
     (* Border events. *)
     let event ekind p =
@@ -589,12 +713,15 @@ let sea ?background (r : Clip.rect) (ways : way array) =
       let rx = xs.(j) - x and ry = ys.(j) - y in
       let tx, ty = tangent side in
       let rank =
-        if P.det_sign tx ry ty rx <> 0 then 1 else if (tx * rx) + (ty * ry) < 0 then 0 else 2
+        if P.det_sign tx ry ty rx <> 0 then 1
+        else if (tx * rx) + (ty * ry) < 0 then 0
+        else 2
       in
       { pos = position r x y; rank; rx; ry; ekind; piece = p }
     in
     let events =
-      Array.init (2 * np) (fun k -> event (if k mod 2 = 0 then Entry else Exit) (k / 2))
+      Array.init (2 * np) (fun k ->
+          event (if k mod 2 = 0 then Entry else Exit) (k / 2))
     in
     Array.stable_sort compare_events events;
     let ne = Array.length events in
@@ -611,7 +738,10 @@ let sea ?background (r : Clip.rect) (ways : way array) =
     done;
     let exit_index = Array.make np 0 and entry_index = Array.make np 0 in
     Array.iteri
-      (fun k e -> match e.ekind with Entry -> entry_index.(e.piece) <- k | Exit -> exit_index.(e.piece) <- k)
+      (fun k e ->
+        match e.ekind with
+        | Entry -> entry_index.(e.piece) <- k
+        | Exit -> exit_index.(e.piece) <- k)
       events;
     let succ = Array.make np (-1) in
     for p = 0 to np - 1 do
@@ -669,7 +799,9 @@ let sea ?background (r : Clip.rect) (ways : way array) =
           let q = succ.(!p) in
           let j = entry_index.(q) in
           let te = events.(i).pos and tn = events.(j).pos in
-          let add_corners pred = Array.iter (fun (c, x, y) -> if pred c then V.add v x y) corners in
+          let add_corners pred =
+            Array.iter (fun (c, x, y) -> if pred c then V.add v x y) corners
+          in
           if j > i then add_corners (fun c -> te < c && c < tn)
           else begin
             add_corners (fun c -> c > te);
@@ -706,7 +838,12 @@ let sea ?background (r : Clip.rect) (ways : way array) =
             if List.is_empty chains then Land
             else
               let candidates =
-                [ (r.xmin, r.ymin); (r.xmax, r.ymin); (r.xmax, r.ymax); (r.xmin, r.ymax) ]
+                [
+                  (r.xmin, r.ymin);
+                  (r.xmax, r.ymin);
+                  (r.xmax, r.ymax);
+                  (r.xmin, r.ymax);
+                ]
               in
               let rec decide = function
                 | [] -> Land
@@ -735,13 +872,17 @@ let sea ?background (r : Clip.rect) (ways : way array) =
       let best = ref (-1) in
       Array.iteri
         (fun c cand ->
-          if c <> k && cand.area >. ring.area && (!best < 0 || cand.area <. all.(!best).area)
-             && contains cand ring
+          if
+            c <> k && cand.area >. ring.area
+            && (!best < 0 || cand.area <. all.(!best).area)
+            && contains cand ring
           then best := c)
         all;
       !best
     in
-    let is_water k = match k with Walk_ring | Rect_ring | Lake -> true | Island -> false in
+    let is_water k =
+      match k with Walk_ring | Rect_ring | Lake -> true | Island -> false
+    in
     let holes = Array.make (Array.length all) [] in
     let lakes = ref [] and islands = ref 0 in
     Array.iteri
@@ -756,7 +897,8 @@ let sea ?background (r : Clip.rect) (ways : way array) =
             else diag (Island_on_land { node = ring.node })
         | Lake ->
             let p = parent k in
-            if p >= 0 && is_water all.(p).kind then diag (Water_in_water { node = ring.node })
+            if p >= 0 && is_water all.(p).kind then
+              diag (Water_in_water { node = ring.node })
             else lakes := k :: !lakes
         | Walk_ring | Rect_ring -> ())
       all;
@@ -806,7 +948,7 @@ let sea ?background (r : Clip.rect) (ways : way array) =
 (* ---- Grid split ---- *)
 
 let fdiv a b = if a >= 0 then a / b else -((-a + b - 1) / b)
-let cdiv a b = -fdiv (-a) b
+let cdiv a b = -(fdiv (-a) b)
 
 let append_polygon out (p : Geom.Polygon.t) =
   for k = 0 to Geom.Polygon.num_rings p - 1 do
@@ -840,17 +982,42 @@ let split ~cell (mp : Geom.Multi_polygon.t) =
       let halves =
         if i1 - i0 >= j1 - j0 then
           let mid = (i0 + i1 + 1) / 2 in
-          [ { xmin = bb.xmin; xmax = mid * cell; ymin = bb.ymin; ymax = bb.ymax };
-            { xmin = mid * cell; xmax = bb.xmax; ymin = bb.ymin; ymax = bb.ymax } ]
+          [
+            {
+              xmin = bb.xmin;
+              xmax = mid * cell;
+              ymin = bb.ymin;
+              ymax = bb.ymax;
+            };
+            {
+              xmin = mid * cell;
+              xmax = bb.xmax;
+              ymin = bb.ymin;
+              ymax = bb.ymax;
+            };
+          ]
         else
           let mid = (j0 + j1 + 1) / 2 in
-          [ { xmin = bb.xmin; xmax = bb.xmax; ymin = bb.ymin; ymax = mid * cell };
-            { xmin = bb.xmin; xmax = bb.xmax; ymin = mid * cell; ymax = bb.ymax } ]
+          [
+            {
+              xmin = bb.xmin;
+              xmax = bb.xmax;
+              ymin = bb.ymin;
+              ymax = mid * cell;
+            };
+            {
+              xmin = bb.xmin;
+              xmax = bb.xmax;
+              ymin = mid * cell;
+              ymax = bb.ymax;
+            };
+          ]
       in
       List.iter
         (fun h ->
           B.clear tmp;
-          if Clip.polygon h p tmp then go (Geom.Multi_polygon.polygon (B.multi_polygon tmp) 0))
+          if Clip.polygon h p tmp then
+            go (Geom.Multi_polygon.polygon (B.multi_polygon tmp) 0))
         halves
     end
   in
@@ -874,7 +1041,14 @@ type grid = { rect : rect; cell : int; i0 : int; j0 : int; i1 : int; j1 : int }
 let grid (r : rect) ~cell =
   if cell <= 0 then invalid_arg "Coastline.grid: cell <= 0";
   let i0 = fdiv r.xmin cell and j0 = fdiv r.ymin cell in
-  { rect = r; cell; i0; j0; i1 = max i0 (cdiv r.xmax cell - 1); j1 = max j0 (cdiv r.ymax cell - 1) }
+  {
+    rect = r;
+    cell;
+    i0;
+    j0;
+    i1 = max i0 (cdiv r.xmax cell - 1);
+    j1 = max j0 (cdiv r.ymax cell - 1);
+  }
 
 let cell_rect g i j =
   {
@@ -887,11 +1061,19 @@ let cell_rect g i j =
 (* The closed segment (a, b) meets the closed rectangle: the boxes overlap and the
    segment's line leaves corners on both sides (or on it). *)
 let touches (c : rect) ax ay bx by =
-  max ax bx >= c.xmin && min ax bx <= c.xmax && max ay by >= c.ymin && min ay by <= c.ymax
+  max ax bx >= c.xmin
+  && min ax bx <= c.xmax
+  && max ay by >= c.ymin
+  && min ay by <= c.ymax
   &&
   let o x y = P.orient ax ay bx by x y in
-  let s1 = o c.xmin c.ymin and s2 = o c.xmax c.ymin and s3 = o c.xmax c.ymax and s4 = o c.xmin c.ymax in
-  not ((s1 > 0 && s2 > 0 && s3 > 0 && s4 > 0) || (s1 < 0 && s2 < 0 && s3 < 0 && s4 < 0))
+  let s1 = o c.xmin c.ymin
+  and s2 = o c.xmax c.ymin
+  and s3 = o c.xmax c.ymax
+  and s4 = o c.xmin c.ymax in
+  not
+    ((s1 > 0 && s2 > 0 && s3 > 0 && s4 > 0)
+    || (s1 < 0 && s2 < 0 && s3 < 0 && s4 < 0))
 
 (* Ids of fragments and of their cut ends. A fragment is named after its way and its
    first vertex, so that fragments sort like the ways they come from; cut ends get
@@ -901,7 +1083,10 @@ let touches (c : rect) ax ay bx by =
 let id_bias = 1 lsl 24
 let vertex_bits = 20
 let fragment_id way v = ((way + id_bias) lsl vertex_bits) lor v
-let cut_node way v ~at_end = -(1 + ((fragment_id way v lsl 1) lor if at_end then 1 else 0))
+
+let cut_node way v ~at_end =
+  -(1 + ((fragment_id way v lsl 1) lor if at_end then 1 else 0))
+
 let border_node k = min_int + k
 let way_of_fragment id = (id asr vertex_bits) - id_bias
 
@@ -910,17 +1095,24 @@ let fragments g (w : way) =
   let n = C.length c in
   if n < 2 then []
   else begin
-    if n > 1 lsl vertex_bits then invalid_arg "Coastline.fragments: way with too many vertices";
+    if n > 1 lsl vertex_bits then
+      invalid_arg "Coastline.fragments: way with too many vertices";
     let cell = g.cell in
     let pairs = ref [] in
     for k = n - 2 downto 0 do
-      let ax = C.x c k and ay = C.y c k and bx = C.x c (k + 1) and by = C.y c (k + 1) in
+      let ax = C.x c k
+      and ay = C.y c k
+      and bx = C.x c (k + 1)
+      and by = C.y c (k + 1) in
       (* A coordinate on a grid line touches the cells on both sides. *)
-      let lo_i = max g.i0 (cdiv (min ax bx) cell - 1) and hi_i = min g.i1 (fdiv (max ax bx) cell) in
-      let lo_j = max g.j0 (cdiv (min ay by) cell - 1) and hi_j = min g.j1 (fdiv (max ay by) cell) in
+      let lo_i = max g.i0 (cdiv (min ax bx) cell - 1)
+      and hi_i = min g.i1 (fdiv (max ax bx) cell) in
+      let lo_j = max g.j0 (cdiv (min ay by) cell - 1)
+      and hi_j = min g.j1 (fdiv (max ay by) cell) in
       for j = hi_j downto lo_j do
         for i = hi_i downto lo_i do
-          if touches (cell_rect g i j) ax ay bx by then pairs := (j, i, k) :: !pairs
+          if touches (cell_rect g i j) ax ay bx by then
+            pairs := (j, i, k) :: !pairs
         done
       done
     done;
@@ -929,10 +1121,21 @@ let fragments g (w : way) =
     (* Maximal runs of consecutive segments in a cell. *)
     let out = ref [] in
     let emit i j a b =
-      let first_node = if a = 0 then w.first_node else cut_node w.id a ~at_end:false in
-      let last_node = if b + 1 = n - 1 then w.last_node else cut_node w.id (b + 1) ~at_end:true in
+      let first_node =
+        if a = 0 then w.first_node else cut_node w.id a ~at_end:false
+      in
+      let last_node =
+        if b + 1 = n - 1 then w.last_node
+        else cut_node w.id (b + 1) ~at_end:true
+      in
       out :=
-        ((i, j), { id = fragment_id w.id a; first_node; last_node; coords = C.sub c ~pos:a ~len:(b - a + 2) })
+        ( (i, j),
+          {
+            id = fragment_id w.id a;
+            first_node;
+            last_node;
+            coords = C.sub c ~pos:a ~len:(b - a + 2);
+          } )
         :: !out
     in
     let np = Array.length pairs in
@@ -942,8 +1145,13 @@ let fragments g (w : way) =
       let e = ref !s in
       while
         !e + 1 < np
-        && (let j', i', k' = pairs.(!e + 1) in
-            j' = j && i' = i && k' = (let _, _, k = pairs.(!e) in k + 1))
+        &&
+        let j', i', k' = pairs.(!e + 1) in
+        j' = j && i' = i
+        && k'
+           =
+           let _, _, k = pairs.(!e) in
+           k + 1
       do
         incr e
       done;
@@ -983,27 +1191,54 @@ let summary (r : rect) (w : way) =
   let n = C.length c in
   let any_inside = ref false and any_outside = ref false in
   for k = 0 to n - 1 do
-    if inside r (C.x c k) (C.y c k) then any_inside := true else any_outside := true
+    if inside r (C.x c k) (C.y c k) then any_inside := true
+    else any_outside := true
   done;
   let xs, ys = C.to_arrays c in
   let near_d, near_side, near_end =
-    match nearest_side ~closed:false xs ys r.xmin r.ymin, nearest_segment ~closed:false xs ys r.xmin r.ymin with
+    match
+      ( nearest_side ~closed:false xs ys r.xmin r.ymin,
+        nearest_segment ~closed:false xs ys r.xmin r.ymin )
+    with
     | Some (d, side), Some (_, k, where) ->
         (* At the way's first or last vertex, the side depends on the next way. *)
-        let near_end = if where = 1 && k = 0 then 1 else if where = 2 && k = n - 2 then 2 else 0 in
+        let near_end =
+          if where = 1 && k = 0 then 1
+          else if where = 2 && k = n - 2 then 2
+          else 0
+        in
         (d, side_code side, near_end)
     | _ -> (infinity, -1, 0)
   in
   let vx i = if n > 0 then C.x c (max 0 (min (n - 1) i)) else 0 in
   let vy i = if n > 0 then C.y c (max 0 (min (n - 1) i)) else 0 in
   {
-    sid = w.id; sfirst = w.first_node; slast = w.last_node; vertices = n;
-    fx = vx 0; fy = vy 0; lx = vx (n - 1); ly = vy (n - 1);
-    any_inside = !any_inside; any_outside = !any_outside; near_d; near_side; near_end;
-    sx = vx 1; sy = vy 1; px = vx (n - 2); py = vy (n - 2);
+    sid = w.id;
+    sfirst = w.first_node;
+    slast = w.last_node;
+    vertices = n;
+    fx = vx 0;
+    fy = vy 0;
+    lx = vx (n - 1);
+    ly = vy (n - 1);
+    any_inside = !any_inside;
+    any_outside = !any_outside;
+    near_d;
+    near_side;
+    near_end;
+    sx = vx 1;
+    sy = vy 1;
+    px = vx (n - 2);
+    py = vy (n - 2);
   }
 
-type dangling = { node : int; at_start : bool; x : int; y : int; feet : (int * side * int * int) list }
+type dangling = {
+  node : int;
+  at_start : bool;
+  x : int;
+  y : int;
+  feet : (int * side * int * int) list;
+}
 
 type ends = {
   erect : rect;
@@ -1030,7 +1265,9 @@ let ends (r : rect) (summaries : summary array) =
   in
   let nways, chains = stitch (Array.map stub summaries) diag in
   let by_id = Int_tbl.create (Array.length summaries) in
-  Array.iter (fun s -> if not (Int_tbl.mem by_id s.sid) then Int_tbl.add by_id s.sid s) summaries;
+  Array.iter
+    (fun s -> if not (Int_tbl.mem by_id s.sid) then Int_tbl.add by_id s.sid s)
+    summaries;
   let outside = ref 0 and crosses = ref false and dangling = ref [] in
   List.iter
     (fun (ch : chain) ->
@@ -1045,7 +1282,13 @@ let ends (r : rect) (summaries : summary array) =
           if inside r x y && not (on_border r x y) then begin
             crosses := true;
             dangling :=
-              { node = (if at_start then ch.start_node else ch.end_node); at_start; x; y; feet = border_feet r x y }
+              {
+                node = (if at_start then ch.start_node else ch.end_node);
+                at_start;
+                x;
+                y;
+                feet = border_feet r x y;
+              }
               :: !dangling
           end
         in
@@ -1077,28 +1320,43 @@ let ends (r : rect) (summaries : summary array) =
     Array.fold_left
       (fun best s ->
         match best with
-        | Some b when b.near_d <. s.near_d || (b.near_d =. s.near_d && b.sid <= s.sid) -> best
+        | Some b
+          when b.near_d <. s.near_d || (b.near_d =. s.near_d && b.sid <= s.sid)
+          ->
+            best
         | _ -> if s.near_d <. infinity && s.vertices >= 2 then Some s else best)
       None summaries
   in
   let fallback =
     match nearest with
     | None -> false
-    | Some s ->
+    | Some s -> (
         let x = r.xmin and y = r.ymin in
         let side =
           match s.near_end with
           | 1 -> (
-              match Option.bind (Int_tbl.find_opt pred s.sid) (Int_tbl.find_opt by_id) with
+              match
+                Option.bind
+                  (Int_tbl.find_opt pred s.sid)
+                  (Int_tbl.find_opt by_id)
+              with
               | Some p -> vertex_side x y (p.px, p.py) (s.fx, s.fy) (s.sx, s.sy)
               | None -> segment_side x y (s.fx, s.fy) (s.sx, s.sy))
           | 2 -> (
-              match Option.bind (Int_tbl.find_opt succ s.sid) (Int_tbl.find_opt by_id) with
+              match
+                Option.bind
+                  (Int_tbl.find_opt succ s.sid)
+                  (Int_tbl.find_opt by_id)
+              with
               | Some q -> vertex_side x y (s.px, s.py) (s.lx, s.ly) (q.sx, q.sy)
               | None -> segment_side x y (s.px, s.py) (s.lx, s.ly))
-          | _ -> (match s.near_side with 1 -> Some true | 0 -> Some false | _ -> None)
+          | _ -> (
+              match s.near_side with
+              | 1 -> Some true
+              | 0 -> Some false
+              | _ -> None)
         in
-        match side with Some true -> true | Some false | None -> false
+        match side with Some true -> true | Some false | None -> false)
   in
   {
     erect = r;
@@ -1125,14 +1383,21 @@ let blocked e (w : way) =
           (fun fi (_, _, bx, by) ->
             let x = d.x and y = d.y in
             if
-              max x bx >= bb.xmin && min x bx <= bb.xmax && max y by >= bb.ymin && min y by <= bb.ymax
+              max x bx >= bb.xmin
+              && min x bx <= bb.xmax
+              && max y by >= bb.ymin
+              && min y by <= bb.ymax
               &&
               let rec go k =
                 k < n - 1
-                && (let ax = C.x c k and ay = C.y c k and cx = C.x c (k + 1) and cy = C.y c (k + 1) in
-                    (not ((ax = x && ay = y) || (cx = x && cy = y)))
-                    && P.segments_intersect x y bx by ax ay cx cy
-                   || go (k + 1))
+                &&
+                let ax = C.x c k
+                and ay = C.y c k
+                and cx = C.x c (k + 1)
+                and cy = C.y c (k + 1) in
+                (not ((ax = x && ay = y) || (cx = x && cy = y)))
+                && P.segments_intersect x y bx by ax ay cx cy
+                || go (k + 1)
               in
               go 0
             then out := (di, fi) :: !out)
@@ -1168,17 +1433,39 @@ let extend e blocked =
                  (not (Pair_tbl.mem is_blocked (di, fi)))
                  && not
                       (List.exists
-                         (fun (ex, ey, fx, fy) -> P.segments_intersect d.x d.y bx by ex ey fx fy)
+                         (fun (ex, ey, fx, fy) ->
+                           P.segments_intersect d.x d.y bx by ex ey fx fy)
                          !chosen))
                (List.mapi (fun i f -> (i, f)) d.feet)
            in
-           let distance, side, bx, by = match free with Some (_, f) -> f | None -> List.hd d.feet in
+           let distance, side, bx, by =
+             match free with Some (_, f) -> f | None -> List.hd d.feet
+           in
            diagnostics :=
-             Dangling_end { node = d.node; at_start = d.at_start; x = d.x; y = d.y; side; distance }
+             Dangling_end
+               {
+                 node = d.node;
+                 at_start = d.at_start;
+                 x = d.x;
+                 y = d.y;
+                 side;
+                 distance;
+               }
              :: !diagnostics;
-           if Option.is_none free then diagnostics := Crossing_extension { node = d.node } :: !diagnostics;
+           if Option.is_none free then
+             diagnostics := Crossing_extension { node = d.node } :: !diagnostics;
            chosen := (d.x, d.y, bx, by) :: !chosen;
-           { dnode = d.node; dat_start = d.at_start; dx = d.x; dy = d.y; side; distance; bx; by; crossing = Option.is_none free })
+           {
+             dnode = d.node;
+             dat_start = d.at_start;
+             dx = d.x;
+             dy = d.y;
+             side;
+             distance;
+             bx;
+             by;
+             crossing = Option.is_none free;
+           })
          e.dangling)
   in
   (exts, List.rev !diagnostics)
@@ -1186,8 +1473,19 @@ let extend e blocked =
 let extension_way k x =
   let id = -(k + 1) in
   if x.dat_start then
-    { id; first_node = border_node k; last_node = x.dnode; coords = C.of_arrays [| x.bx; x.dx |] [| x.by; x.dy |] }
-  else { id; first_node = x.dnode; last_node = border_node k; coords = C.of_arrays [| x.dx; x.bx |] [| x.dy; x.by |] }
+    {
+      id;
+      first_node = border_node k;
+      last_node = x.dnode;
+      coords = C.of_arrays [| x.bx; x.dx |] [| x.by; x.dy |];
+    }
+  else
+    {
+      id;
+      first_node = x.dnode;
+      last_node = border_node k;
+      coords = C.of_arrays [| x.dx; x.bx |] [| x.dy; x.by |];
+    }
 
 (* -- One cell -- *)
 
@@ -1205,14 +1503,16 @@ let in_multi_polygon (mp : Geom.Multi_polygon.t) x y =
   let rec go k =
     k < Geom.Multi_polygon.num_polygons mp
     && ((match P.point_in_polygon (Geom.Multi_polygon.polygon mp k) x y with
-        | P.Outside -> false
-        | P.Inside | P.Boundary -> true)
+          | P.Outside -> false
+          | P.Inside | P.Boundary -> true)
        || go (k + 1))
   in
   go 0
 
 let own_diagnostics =
-  List.filter (function Duplicate_way _ | Short_way _ | Branching_node _ -> false | _ -> true)
+  List.filter (function
+    | Duplicate_way _ | Short_way _ | Branching_node _ -> false
+    | _ -> true)
 
 let cell_sea g i j ways =
   let r = cell_rect g i j in
@@ -1238,7 +1538,9 @@ let cell_sea g i j ways =
         side (fun k -> water (at r.xmin r.xmax k) r.ymin);
         side (fun k -> water (at r.xmin r.xmax k) r.ymax);
       |];
-    cstats = (if crossed then res.stats else { res.stats with lakes = land_res.stats.lakes });
+    cstats =
+      (if crossed then res.stats
+       else { res.stats with lakes = land_res.stats.lakes });
     cdiagnostics = own_diagnostics res.diagnostics;
     land_diagnostics = own_diagnostics land_res.diagnostics;
   }
@@ -1256,15 +1558,29 @@ let fill g ~cells ~background =
      when the free run before it reaches the rectangle's border). *)
   let line ~upper = function
     | [] -> None
-    | (i, (s : bool array)) :: _ -> Some (if i > g.i0 then s.(0) else if upper then s.(3) else s.(2))
+    | (i, (s : bool array)) :: _ ->
+        Some (if i > g.i0 then s.(0) else if upper then s.(3) else s.(2))
   in
   let empty_row j =
-    let rec below j' = if j' < 0 then above (j + 1) else match line ~upper:true rows.(j') with Some s -> s | None -> below (j' - 1)
-    and above j' = if j' >= nrows then background else match line ~upper:false rows.(j') with Some s -> s | None -> above (j' + 1) in
+    let rec below j' =
+      if j' < 0 then above (j + 1)
+      else
+        match line ~upper:true rows.(j') with
+        | Some s -> s
+        | None -> below (j' - 1)
+    and above j' =
+      if j' >= nrows then background
+      else
+        match line ~upper:false rows.(j') with
+        | Some s -> s
+        | None -> above (j' + 1)
+    in
     below (j - 1)
   in
   let runs = ref [] in
-  let emit j a b water = if water && a <= b then runs := (j + g.j0, a, b) :: !runs in
+  let emit j a b water =
+    if water && a <= b then runs := (j + g.j0, a, b) :: !runs
+  in
   for j = 0 to nrows - 1 do
     match rows.(j) with
     | [] -> emit j g.i0 g.i1 (empty_row j)
@@ -1278,17 +1594,15 @@ let fill g ~cells ~background =
         in
         go i s rest
   done;
-  let corner =
-    match rows.(0) with
-    | [] -> empty_row 0
-    | (_, s) :: _ -> s.(0)
-  in
+  let corner = match rows.(0) with [] -> empty_row 0 | (_, s) :: _ -> s.(0) in
   (List.rev !runs, corner)
 
 let cell_ring g i j =
   let r = cell_rect g i j in
   let b = B.create () in
-  List.iter (fun (x, y) -> B.add b x y) [ (r.xmin, r.ymin); (r.xmax, r.ymin); (r.xmax, r.ymax); (r.xmin, r.ymax) ];
+  List.iter
+    (fun (x, y) -> B.add b x y)
+    [ (r.xmin, r.ymin); (r.xmax, r.ymin); (r.xmax, r.ymax); (r.xmin, r.ymax) ];
   B.end_part b;
   B.end_polygon b;
   B.multi_polygon b
@@ -1325,41 +1639,77 @@ let sea_grid (r : rect) ~cell (ways : way array) =
       cells_water = [];
       gstats =
         {
-          gways = 0; gchains = 0; gclosed = 0; goutside = 0; gdangling = 0; cells = 0; filled = 0; gpieces = 0;
-          gcrossings = 0; gwalk_rings = 0; grings = 0; gislands = 0; glakes = 0; gbackground = Land;
+          gways = 0;
+          gchains = 0;
+          gclosed = 0;
+          goutside = 0;
+          gdangling = 0;
+          cells = 0;
+          filled = 0;
+          gpieces = 0;
+          gcrossings = 0;
+          gwalk_rings = 0;
+          grings = 0;
+          gislands = 0;
+          glakes = 0;
+          gbackground = Land;
         };
       gdiagnostics = [ Invalid_rectangle ];
     }
   else begin
     let e = ends r (Array.map (summary r) ways) in
-    let exts, xdiag = extend e (List.concat_map (blocked e) (Array.to_list ways)) in
-    let all = Array.append ways (Array.of_list (List.mapi extension_way exts)) in
+    let exts, xdiag =
+      extend e (List.concat_map (blocked e) (Array.to_list ways))
+    in
+    let all =
+      Array.append ways (Array.of_list (List.mapi extension_way exts))
+    in
     let by_cell = Pair_tbl.create 64 in
     Array.iter
       (fun w ->
         List.iter
           (fun ((i, j), f) ->
-            Pair_tbl.replace by_cell (j, i) (f :: Option.value ~default:[] (Pair_tbl.find_opt by_cell (j, i))))
+            Pair_tbl.replace by_cell (j, i)
+              (f :: Option.value ~default:[] (Pair_tbl.find_opt by_cell (j, i))))
           (fragments g w))
       all;
-    let keys = List.sort compare_pair (Pair_tbl.fold (fun k _ acc -> k :: acc) by_cell []) in
+    let keys =
+      List.sort compare_pair
+        (Pair_tbl.fold (fun k _ acc -> k :: acc) by_cell [])
+    in
     let results =
       List.map
-        (fun (j, i) -> ((i, j), cell_sea g i j (Array.of_list (List.rev (Pair_tbl.find by_cell (j, i))))))
+        (fun (j, i) ->
+          ( (i, j),
+            cell_sea g i j
+              (Array.of_list (List.rev (Pair_tbl.find by_cell (j, i)))) ))
         keys
     in
     let crossed = List.filter (fun (_, c) -> c.crossed) results in
     let runs, corner =
-      fill g ~cells:(Array.of_list (List.map (fun ((i, j), c) -> (i, j, c.sides)) crossed)) ~background:e.fallback
+      fill g
+        ~cells:
+          (Array.of_list
+             (List.map (fun ((i, j), c) -> (i, j, c.sides)) crossed))
+        ~background:e.fallback
     in
     let in_runs = Pair_tbl.create 64 in
-    List.iter (fun (j, a, b) -> for i = a to b do Pair_tbl.replace in_runs (i, j) () done) runs;
+    List.iter
+      (fun (j, a, b) ->
+        for i = a to b do
+          Pair_tbl.replace in_runs (i, j) ()
+        done)
+      runs;
     let others = Pair_tbl.create 64 in
-    List.iter (fun (k, c) -> if not c.crossed then Pair_tbl.replace others k c) results;
+    List.iter
+      (fun (k, c) -> if not c.crossed then Pair_tbl.replace others k c)
+      results;
     let filled =
       List.concat_map
         (fun (j, a, b) ->
-          List.init (b - a + 1) (fun k ->
+          List.init
+            (b - a + 1)
+            (fun k ->
               let i = a + k in
               match Pair_tbl.find_opt others (i, j) with
               | Some c -> ((i, j), c.water)
@@ -1369,27 +1719,48 @@ let sea_grid (r : rect) ~cell (ways : way array) =
     let coast =
       List.filter_map
         (fun (k, c) ->
-          let w = if c.crossed then Some c.water else if Pair_tbl.mem in_runs k then None else Some c.water_on_land in
-          match w with Some w when Geom.Multi_polygon.num_polygons w > 0 -> Some (k, w) | _ -> None)
+          let w =
+            if c.crossed then Some c.water
+            else if Pair_tbl.mem in_runs k then None
+            else Some c.water_on_land
+          in
+          match w with
+          | Some w when Geom.Multi_polygon.num_polygons w > 0 -> Some (k, w)
+          | _ -> None)
         results
     in
-    let cells_water = List.sort (fun ((i, j), _) ((i', j'), _) -> compare_pair (j, i) (j', i')) (coast @ filled) in
+    let cells_water =
+      List.sort
+        (fun ((i, j), _) ((i', j'), _) -> compare_pair (j, i) (j', i'))
+        (coast @ filled)
+    in
     let sum f = List.fold_left (fun s (_, c) -> s + f c.cstats) 0 results in
     {
       cells_water;
       gstats =
         {
-          gways = e.e_ways; gchains = e.e_chains; gclosed = e.e_closed; goutside = e.e_outside;
-          gdangling = Array.length e.dangling; cells = List.length results; filled = List.length filled;
-          gpieces = sum (fun s -> s.pieces); gcrossings = sum (fun s -> s.crossings);
-          gwalk_rings = sum (fun s -> s.walk_rings); grings = sum (fun s -> s.rings);
-          gislands = sum (fun s -> s.islands); glakes = sum (fun s -> s.lakes);
-          gbackground = (if e.crosses then Walk else if corner then Sea else Land);
+          gways = e.e_ways;
+          gchains = e.e_chains;
+          gclosed = e.e_closed;
+          goutside = e.e_outside;
+          gdangling = Array.length e.dangling;
+          cells = List.length results;
+          filled = List.length filled;
+          gpieces = sum (fun s -> s.pieces);
+          gcrossings = sum (fun s -> s.crossings);
+          gwalk_rings = sum (fun s -> s.walk_rings);
+          grings = sum (fun s -> s.rings);
+          gislands = sum (fun s -> s.islands);
+          glakes = sum (fun s -> s.lakes);
+          gbackground =
+            (if e.crosses then Walk else if corner then Sea else Land);
         };
       gdiagnostics =
         e.ediagnostics @ xdiag
         @ List.concat_map
-            (fun (k, c) -> if c.crossed || Pair_tbl.mem in_runs k then c.cdiagnostics else c.land_diagnostics)
+            (fun (k, c) ->
+              if c.crossed || Pair_tbl.mem in_runs k then c.cdiagnostics
+              else c.land_diagnostics)
             results;
     }
   end

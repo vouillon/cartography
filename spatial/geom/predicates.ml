@@ -4,9 +4,12 @@ let fast_bound = 0x4000_0000 (* 2^30 *)
 let float_bound = 0x1p61
 
 let det_sign a b c d =
-  if abs a lor abs b lor abs c lor abs d < fast_bound then Int.compare (a * b) (c * d)
+  if abs a lor abs b lor abs c lor abs d < fast_bound then
+    Int.compare (a * b) (c * d)
   else
-    let f = (float_of_int a *. float_of_int b) -. (float_of_int c *. float_of_int d) in
+    let f =
+      (float_of_int a *. float_of_int b) -. (float_of_int c *. float_of_int d)
+    in
     if Float.abs f <. float_bound then Int.compare ((a * b) - (c * d)) 0
     else if f >. 0. then 1
     else -1
@@ -26,21 +29,27 @@ let area2_both c =
       let ax = C.x c i - x0 and ay = C.y c i - y0 in
       let bx = C.x c (i + 1) - x0 and by = C.y c (i + 1) - y0 in
       w := !w + ((ax * by) - (ay * bx));
-      f := !f +. ((float_of_int ax *. float_of_int by) -. (float_of_int ay *. float_of_int bx))
+      f :=
+        !f
+        +. ((float_of_int ax *. float_of_int by)
+           -. (float_of_int ay *. float_of_int bx))
     done;
     (!w, !f)
   end
 
 let signed_area2 c =
   let w, f = area2_both c in
-  if Float.abs f >=. float_bound then invalid_arg "Predicates.signed_area2: area too large to be exact";
+  if Float.abs f >=. float_bound then
+    invalid_arg "Predicates.signed_area2: area too large to be exact";
   w
 
 let signed_area2_float c = snd (area2_both c)
 
 let ring_sign c =
   let w, f = area2_both c in
-  if Float.abs f <. float_bound then Int.compare w 0 else if f >. 0. then 1 else -1
+  if Float.abs f <. float_bound then Int.compare w 0
+  else if f >. 0. then 1
+  else -1
 
 let ring_sign_arrays xs ys n =
   if n < 3 then 0
@@ -49,11 +58,17 @@ let ring_sign_arrays xs ys n =
     let w = ref 0 and f = ref 0. in
     for i = 1 to n - 2 do
       let ax = Array.unsafe_get xs i - x0 and ay = Array.unsafe_get ys i - y0 in
-      let bx = Array.unsafe_get xs (i + 1) - x0 and by = Array.unsafe_get ys (i + 1) - y0 in
+      let bx = Array.unsafe_get xs (i + 1) - x0
+      and by = Array.unsafe_get ys (i + 1) - y0 in
       w := !w + ((ax * by) - (ay * bx));
-      f := !f +. ((float_of_int ax *. float_of_int by) -. (float_of_int ay *. float_of_int bx))
+      f :=
+        !f
+        +. ((float_of_int ax *. float_of_int by)
+           -. (float_of_int ay *. float_of_int bx))
     done;
-    if Float.abs !f <. float_bound then Int.compare !w 0 else if !f >. 0. then 1 else -1
+    if Float.abs !f <. float_bound then Int.compare !w 0
+    else if !f >. 0. then 1
+    else -1
   end
 
 let polygon_area2 (p : Geom.Polygon.t) =
@@ -69,7 +84,10 @@ type bbox = { xmin : int; ymin : int; xmax : int; ymax : int }
 let bbox c =
   let n = C.length c in
   if n = 0 then invalid_arg "Predicates.bbox: empty";
-  let xmin = ref max_int and ymin = ref max_int and xmax = ref min_int and ymax = ref min_int in
+  let xmin = ref max_int
+  and ymin = ref max_int
+  and xmax = ref min_int
+  and ymax = ref min_int in
   for i = 0 to n - 1 do
     let x = C.x c i and y = C.y c i in
     if x < !xmin then xmin := x;
@@ -79,20 +97,27 @@ let bbox c =
   done;
   { xmin = !xmin; ymin = !ymin; xmax = !xmax; ymax = !ymax }
 
-let bbox_contains o i = o.xmin <= i.xmin && o.ymin <= i.ymin && i.xmax <= o.xmax && i.ymax <= o.ymax
+let bbox_contains o i =
+  o.xmin <= i.xmin && o.ymin <= i.ymin && i.xmax <= o.xmax && i.ymax <= o.ymax
 
 let bbox_intersects a b =
   a.xmin <= b.xmax && b.xmin <= a.xmax && a.ymin <= b.ymax && b.ymin <= a.ymax
 
 type location = Outside | Boundary | Inside
 
-let between (a : int) (b : int) (c : int) = if a <= b then a <= c && c <= b else b <= c && c <= a
+let between (a : int) (b : int) (c : int) =
+  if a <= b then a <= c && c <= b else b <= c && c <= a
 
 let on_segment px py ax ay bx by =
   between ax bx px && between ay by py && orient ax ay bx by px py = 0
 
 external rust_locate_scaled_i32 :
-  Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
+  Geom.int32s ->
+  Geom.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
   = "caml_osmg_locate_scaled_i32_byte" "caml_osmg_locate_scaled_i32"
 [@@noalloc]
 
@@ -140,19 +165,27 @@ let segments_cross ax ay bx by cx cy dx dy =
   && orient cx cy dx dy ax ay * orient cx cy dx dy bx by < 0
 
 external rust_ring_self_intersects_tagged :
-  int array -> int array -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
-  = "caml_osmg_ring_self_intersects_tagged_byte" "caml_osmg_ring_self_intersects_tagged"
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged])
+  = "caml_osmg_ring_self_intersects_tagged_byte"
+    "caml_osmg_ring_self_intersects_tagged"
 [@@noalloc]
 
-external rust_ring_self_intersects_tagged_rel : int array -> int array -> int -> int -> int
+external rust_ring_self_intersects_tagged_rel :
+  int array -> int array -> int -> int -> int
   = "caml_osmg_ring_self_intersects_tagged_rel"
 
 external rust_ring_self_intersects_i32 :
   Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged])
-  = "caml_osmg_ring_self_intersects_i32_byte" "caml_osmg_ring_self_intersects_i32"
+  = "caml_osmg_ring_self_intersects_i32_byte"
+    "caml_osmg_ring_self_intersects_i32"
 [@@noalloc]
 
-external rust_ring_self_intersects_i32_rel : Geom.int32s -> Geom.int32s -> int -> int
+external rust_ring_self_intersects_i32_rel :
+  Geom.int32s -> Geom.int32s -> int -> int
   = "caml_osmg_ring_self_intersects_i32_rel"
 
 let adj_spike ax ay bx by cx cy o =
@@ -164,8 +197,9 @@ let ring_self_intersects_arrays ?budget xs ys n =
   if n < 3 then Some false
   else if Option.is_none budget && n = 3 then
     let o =
-      orient (Array.unsafe_get xs 0) (Array.unsafe_get ys 0) (Array.unsafe_get xs 1)
-        (Array.unsafe_get ys 1) (Array.unsafe_get xs 2) (Array.unsafe_get ys 2)
+      orient (Array.unsafe_get xs 0) (Array.unsafe_get ys 0)
+        (Array.unsafe_get xs 1) (Array.unsafe_get ys 1) (Array.unsafe_get xs 2)
+        (Array.unsafe_get ys 2)
     in
     Some (o = 0)
   else if Option.is_none budget && n = 4 then begin
@@ -177,8 +211,10 @@ let ring_self_intersects_arrays ?budget xs ys n =
     let o1 = orient x1 y1 x2 y2 x3 y3 in
     let o2 = orient x2 y2 x3 y3 x0 y0 in
     let o3 = orient x3 y3 x0 y0 x1 y1 in
-    if (o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0) || (o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0) then
-      Some false
+    if
+      (o0 > 0 && o1 > 0 && o2 > 0 && o3 > 0)
+      || (o0 < 0 && o1 < 0 && o2 < 0 && o3 < 0)
+    then Some false
     else
       Some
         (adj_spike x0 y0 x1 y1 x2 y2 o0

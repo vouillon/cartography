@@ -7,7 +7,12 @@ type layer = {
   mutable batches : batch list;
 }
 
-and batch = { first : int; count : int; colour : Map_format.Map_pack.colour; width_px : float }
+and batch = {
+  first : int;
+  count : int;
+  colour : Map_format.Map_pack.colour;
+  width_px : float;
+}
 
 type t = { gl : Gl.ctx; mutable layers : layer list }
 
@@ -16,7 +21,14 @@ let create gl = { gl; layers = [] }
 let layer t ~capacity =
   let gl = t.gl in
   let width = Line_program.max_width gl in
-  let l = { texture = Line_program.storage gl ~width ~capacity; width; capacity; batches = [] } in
+  let l =
+    {
+      texture = Line_program.storage gl ~width ~capacity;
+      width;
+      capacity;
+      batches = [];
+    }
+  in
   Gl.check gl "creating an overlay";
   t.layers <- t.layers @ [ l ];
   l
@@ -52,7 +64,8 @@ let draw t lp ~cx ~cy ~ppu ~w ~h ~dpr =
               used := true
             end;
             Line_program.bind_points lp ~texture:l.texture ~width:l.width;
-            Line_program.draw lp ~first:b.first ~count:b.count ~colour:b.colour ~half_width:(b.width_px *. dpr /. 2.);
+            Line_program.draw lp ~first:b.first ~count:b.count ~colour:b.colour
+              ~half_width:(b.width_px *. dpr /. 2.);
             incr calls;
             segments := !segments + b.count - 1
           end)

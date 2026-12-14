@@ -5,13 +5,13 @@
 
 module type S = sig
   val sum_int32 : Engine_buffer.int32s -> pos:int -> len:int -> int
-  (** Sum of the elements. Exact for [len < 2{^31}], which keeps the sum
-      within 63 bits. *)
+  (** Sum of the elements. Exact for [len < 2{^31}], which keeps the sum within
+      63 bits. *)
 
   val delta_decode_int64 : Engine_buffer.int64s -> pos:int -> len:int -> unit
-  (** In-place inclusive prefix sum, i.e. delta decoding with the first
-      element as base: element [i] becomes the sum of elements [pos..i].
-      Arithmetic wraps modulo 2{^64}. *)
+  (** In-place inclusive prefix sum, i.e. delta decoding with the first element
+      as base: element [i] becomes the sum of elements [pos..i]. Arithmetic
+      wraps modulo 2{^ 64}. *)
 
   val radix_sort :
     Engine_buffer.int64s ->
@@ -21,16 +21,24 @@ module type S = sig
     len:int ->
     bits:int ->
     unit
-  (** [radix_sort keys idx tmp_keys tmp_idx ~len ~bits] sorts the first [len] pairs
-      [(keys.{i}, idx.{i})] by key, the key read as an unsigned 64-bit integer, of which
-      only the low [bits] bits (0 to 64) may be non-zero. The sort is stable: pairs with
-      equal keys keep their order. The result is in [keys] and [idx]; [tmp_keys] and
-      [tmp_idx], of at least [len] elements, are scratch space. *)
+  (** [radix_sort keys idx tmp_keys tmp_idx ~len ~bits] sorts the first [len]
+      pairs [(keys.{i}, idx.{i})] by key, the key read as an unsigned 64-bit
+      integer, of which only the low [bits] bits (0 to 64) may be non-zero. The
+      sort is stable: pairs with equal keys keep their order. The result is in
+      [keys] and [idx]; [tmp_keys] and [tmp_idx], of at least [len] elements,
+      are scratch space. *)
 
-  val min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
-  val min_max_int32 : Engine_buffer.int32s -> pos:int -> len:int -> int32 * int32
-  val delta_min_max_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
-  val delta_min_max_int32 : Engine_buffer.int32s -> pos:int -> len:int -> int64 * int64
+  val min_max_int64 :
+    Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
+
+  val min_max_int32 :
+    Engine_buffer.int32s -> pos:int -> len:int -> int32 * int32
+
+  val delta_min_max_int64 :
+    Engine_buffer.int64s -> pos:int -> len:int -> int64 * int64
+
+  val delta_min_max_int32 :
+    Engine_buffer.int32s -> pos:int -> len:int -> int64 * int64
 
   val pack_int64 :
     Engine_buffer.int64s ->
@@ -72,8 +80,11 @@ module type S = sig
     dst:int ->
     unit
 
-  val count_runs_bounded_int64 : Engine_buffer.int64s -> pos:int -> len:int -> limit:int -> int
-  val count_runs_bounded_int32 : Engine_buffer.int32s -> pos:int -> len:int -> limit:int -> int
+  val count_runs_bounded_int64 :
+    Engine_buffer.int64s -> pos:int -> len:int -> limit:int -> int
+
+  val count_runs_bounded_int32 :
+    Engine_buffer.int32s -> pos:int -> len:int -> limit:int -> int
 
   val unpack_int64 :
     Engine_buffer.int64s ->
@@ -125,10 +136,20 @@ module type S = sig
     bool
 
   val pack_bits :
-    Engine_buffer.uint8s -> pos:int -> len:int -> Engine_buffer.int64s -> dst:int -> unit
+    Engine_buffer.uint8s ->
+    pos:int ->
+    len:int ->
+    Engine_buffer.int64s ->
+    dst:int ->
+    unit
 
   val unpack_bits :
-    Engine_buffer.int64s -> pos:int -> Engine_buffer.uint8s -> dst:int -> len:int -> unit
+    Engine_buffer.int64s ->
+    pos:int ->
+    Engine_buffer.uint8s ->
+    dst:int ->
+    len:int ->
+    unit
 
   val count_zero_bytes : Engine_buffer.uint8s -> pos:int -> len:int -> int
   val checksum_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int
@@ -155,17 +176,35 @@ module type S = sig
     slots:Engine_buffer.int32s ->
     int
 
-  val check_sorted_int64 : Engine_buffer.int64s -> pos:int -> len:int -> strict:bool -> int
-  val check_sorted_int32 : Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
+  val check_sorted_int64 :
+    Engine_buffer.int64s -> pos:int -> len:int -> strict:bool -> int
+
+  val check_sorted_int32 :
+    Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
 
   val check_sorted_int64_int64 :
-    Engine_buffer.int64s -> Engine_buffer.int64s -> pos:int -> len:int -> strict:bool -> int
+    Engine_buffer.int64s ->
+    Engine_buffer.int64s ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    int
 
   val check_sorted_int64_int32 :
-    Engine_buffer.int64s -> Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
+    Engine_buffer.int64s ->
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    int
 
   val check_sorted_int32_int32 :
-    Engine_buffer.int32s -> Engine_buffer.int32s -> pos:int -> len:int -> strict:bool -> int
+    Engine_buffer.int32s ->
+    Engine_buffer.int32s ->
+    pos:int ->
+    len:int ->
+    strict:bool ->
+    int
 
   val pbf_packed_count : string -> pos:int -> len:int -> int
 
@@ -183,7 +222,13 @@ module type S = sig
     int
 
   val pbf_string_ids :
-    string -> pos:int -> len:int -> Engine_buffer.int32s -> dst_pos:int -> strings:int -> int
+    string ->
+    pos:int ->
+    len:int ->
+    Engine_buffer.int32s ->
+    dst_pos:int ->
+    strings:int ->
+    int
 
   val pbf_dense_tags :
     string ->
@@ -554,20 +599,24 @@ module type S = sig
     int
 
   val dict_probe_string :
-    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     base_ends:Engine_buffer.int64s ->
     base:int ->
-    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     tail_ends:Engine_buffer.int64s ->
     slots:Engine_buffer.int32s ->
     string ->
     int
 
   val dict_probe_chars :
-    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     base_ends:Engine_buffer.int64s ->
     base:int ->
-    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     tail_ends:Engine_buffer.int64s ->
     slots:Engine_buffer.int32s ->
     (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
@@ -617,7 +666,12 @@ module type S = sig
     bool
 
   val eq_i32_const :
-    Engine_buffer.int32s -> len:int -> k:int -> equal:bool -> out:Engine_buffer.uint8s -> unit
+    Engine_buffer.int32s ->
+    len:int ->
+    k:int ->
+    equal:bool ->
+    out:Engine_buffer.uint8s ->
+    unit
 
   val filter_indices :
     cond:Engine_buffer.uint8s ->
@@ -648,7 +702,11 @@ module type S = sig
     unit
 
   val window_index :
-    starts:Engine_buffer.uint8s -> len:int -> init:int -> out:Engine_buffer.int64s -> int
+    starts:Engine_buffer.uint8s ->
+    len:int ->
+    init:int ->
+    out:Engine_buffer.int64s ->
+    int
 
   val window_running_count :
     starts:Engine_buffer.uint8s ->
@@ -661,7 +719,11 @@ module type S = sig
     int
 
   val window_has_peers :
-    starts:Engine_buffer.uint8s -> len:int -> last_ends:bool -> out:Engine_buffer.uint8s -> unit
+    starts:Engine_buffer.uint8s ->
+    len:int ->
+    last_ends:bool ->
+    out:Engine_buffer.uint8s ->
+    unit
 
   val window_lag_validity :
     starts:Engine_buffer.uint8s ->
@@ -719,7 +781,8 @@ module type S = sig
     dst:Engine_buffer.int32s ->
     unit
 
-  val frame_blocks_fit_i32 : Engine_buffer.int64s -> pos:int -> stop:int -> count:int -> int
+  val frame_blocks_fit_i32 :
+    Engine_buffer.int64s -> pos:int -> stop:int -> count:int -> int
 
   val rle_expand_i64 :
     values:Engine_buffer.int64s ->
@@ -739,14 +802,27 @@ module type S = sig
     n:int ->
     int
 
-  val slice_i32_to_int_array : Engine_buffer.int32s -> pos:int -> len:int -> int array
-  val slice_i64_to_int_array : Engine_buffer.int64s -> pos:int -> len:int -> int array
+  val slice_i32_to_int_array :
+    Engine_buffer.int32s -> pos:int -> len:int -> int array
+
+  val slice_i64_to_int_array :
+    Engine_buffer.int64s -> pos:int -> len:int -> int array
 
   val try_copy_int_array_to_i32 :
-    int array -> pos:int -> dst:Engine_buffer.int32s -> dpos:int -> len:int -> int
+    int array ->
+    pos:int ->
+    dst:Engine_buffer.int32s ->
+    dpos:int ->
+    len:int ->
+    int
 
   val copy_int_array_to_i64 :
-    int array -> pos:int -> dst:Engine_buffer.int64s -> dpos:int -> len:int -> unit
+    int array ->
+    pos:int ->
+    dst:Engine_buffer.int64s ->
+    dpos:int ->
+    len:int ->
+    unit
 
   val hilbert_key : order:int -> int -> int -> int
   val hilbert_of_lon_lat : int -> int -> int
@@ -791,10 +867,12 @@ module type S = sig
     pos:int ->
     len:int ->
     strict:bool ->
-    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     base_ends:Engine_buffer.int64s ->
     base_n:int ->
-    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     tail_ends:Engine_buffer.int64s ->
     tail_n:int ->
     int
@@ -805,15 +883,18 @@ module type S = sig
     pos:int ->
     len:int ->
     strict:bool ->
-    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     base_ends:Engine_buffer.int64s ->
     base_n:int ->
-    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     tail_ends:Engine_buffer.int64s ->
     tail_n:int ->
     int
 
-  val check_bounds_i32 : Engine_buffer.int32s -> pos:int -> len:int -> limit:int -> int
+  val check_bounds_i32 :
+    Engine_buffer.int32s -> pos:int -> len:int -> limit:int -> int
 
   val remap_codes_i32 :
     Engine_buffer.int32s ->
@@ -846,10 +927,15 @@ module type S = sig
     out_stats:int array ->
     unit
 
-  val add_const_i64 : Engine_buffer.int64s -> pos:int -> len:int -> delta:int64 -> unit
+  val add_const_i64 :
+    Engine_buffer.int64s -> pos:int -> len:int -> delta:int64 -> unit
 
   val key_index_dedup_i64 :
-    keys:Engine_buffer.int64s -> rows:Engine_buffer.int32s -> len:int -> unique:bool -> int
+    keys:Engine_buffer.int64s ->
+    rows:Engine_buffer.int32s ->
+    len:int ->
+    unique:bool ->
+    int
 
   val key_index_build_dir :
     keys:Engine_buffer.int64s ->
@@ -921,13 +1007,22 @@ module type S = sig
     int
 
   val blit_f32_to_bytes :
-    (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
+    (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    bytes ->
+    off:int ->
+    unit
 
   val blit_i32_to_bytes :
-    (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
+    (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    bytes ->
+    off:int ->
+    unit
 
   val blit_f64_to_bytes :
-    (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t -> bytes -> off:int -> unit
+    (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    bytes ->
+    off:int ->
+    unit
 
   val checksum_v2_int64 : Engine_buffer.int64s -> pos:int -> len:int -> int
 
@@ -984,8 +1079,11 @@ module type S = sig
     dst:Engine_buffer.int64s ->
     int
 
-  val run_starts_i64 : src:Engine_buffer.int64s -> len:int -> out:int array -> int
-  val run_starts_i32 : src:Engine_buffer.int32s -> len:int -> out:int array -> int
+  val run_starts_i64 :
+    src:Engine_buffer.int64s -> len:int -> out:int array -> int
+
+  val run_starts_i32 :
+    src:Engine_buffer.int32s -> len:int -> out:int array -> int
 
   val shift_offsets_i64 :
     src:Engine_buffer.int64s ->
@@ -1005,27 +1103,33 @@ module type S = sig
     unit
 
   val rice32_encode_zigzag : int array -> string
-  (** Zigzag + blocked Rice32 encoder bit-exact with [Map_format.Rice32.encode_zigzag]. *)
+  (** Zigzag + blocked Rice32 encoder bit-exact with
+      [Map_format.Rice32.encode_zigzag]. *)
 
   val dict_probe_batch :
-    base_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    base_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     base_ends:Engine_buffer.int64s ->
     base:int ->
-    tail_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    tail_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     tail_ends:Engine_buffer.int64s ->
     slots:Engine_buffer.int32s ->
-    src_data:(char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+    src_data:
+      (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t ->
     src_ends:Engine_buffer.int64s ->
     src_ids:Engine_buffer.int32s ->
     len:int ->
     out_codes:Engine_buffer.int32s ->
     unit
-  (** Batch-probes [len] strings from [(src_data, src_ends)] at indices [src_ids.{0..len-1}],
-      writing matching destination codes ([>= 0]) or [-1l] on miss into [out_codes]. *)
+  (** Batch-probes [len] strings from [(src_data, src_ends)] at indices
+      [src_ids.{0..len-1}], writing matching destination codes ([>= 0]) or [-1l]
+      on miss into [out_codes]. *)
 
   val csr_add_degrees :
     tails:Engine_buffer.int32s -> len:int -> deg:Engine_buffer.int32s -> unit
-  (** Increments [deg.{tails.{i}}] for [i] in [0..len-1] (atomically under Rust). *)
+  (** Increments [deg.{tails.{i}}] for [i] in [0..len-1] (atomically under
+      Rust). *)
 
   val csr_scatter_arcs :
     tails:Engine_buffer.int32s ->
@@ -1043,8 +1147,8 @@ module type S = sig
     out_arc_edge:Engine_buffer.int32s ->
     out_metrics:Engine_buffer.int32s Chunk_ptrs.t ->
     unit
-  (** Scatters [len] packed arcs into CSR output arrays using [first_out] + [cursor]
-      (atomically under Rust). *)
+  (** Scatters [len] packed arcs into CSR output arrays using [first_out] +
+      [cursor] (atomically under Rust). *)
 
   val csr_sort_tails :
     u_start:int ->
@@ -1055,6 +1159,6 @@ module type S = sig
     length:Engine_buffer.int32s ->
     out_metrics:Engine_buffer.int32s Chunk_ptrs.t ->
     unit
-  (** Sorts each vertex [u] in [u_start..u_end-1]'s adjacency list by unsigned 32-bit
-      [arc_edge] ascending. *)
+  (** Sorts each vertex [u] in [u_start..u_end-1]'s adjacency list by unsigned
+      32-bit [arc_edge] ascending. *)
 end

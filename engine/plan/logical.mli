@@ -1,13 +1,13 @@
-(** Logical plans: what a query computes, with names resolved and schemas checked. Each
-    constructor checks its arguments against the schema of its input, so errors are
-    reported where the query is written. *)
+(** Logical plans: what a query computes, with names resolved and schemas
+    checked. Each constructor checks its arguments against the schema of its
+    input, so errors are reported where the query is written. *)
 
 type join_kind = Inner | Left | Semi | Anti
 
 type row_fn = Batch.t -> int -> ((Expr.record_out -> unit) -> unit) -> unit
-(** A row function at run time: given a batch of the evaluated inputs (no selection) and
-    a row, calls its last argument once per output row, with a setter of that row's
-    outputs. *)
+(** A row function at run time: given a batch of the evaluated inputs (no
+    selection) and a row, calls its last argument once per output row, with a
+    setter of that row's outputs. *)
 
 type t = private { node : node; schema : Schema.t }
 
@@ -38,8 +38,9 @@ and node =
       f : row_fn;
       input : t;
     }
-      (** Output: the input columns, repeated for each row the function emits, then the
-          outputs, then the ordinal (the rank of the row among those of its input row). *)
+      (** Output: the input columns, repeated for each row the function emits,
+          then the outputs, then the ordinal (the rank of the row among those of
+          its input row). *)
 
 val scan : Table.t -> t
 val filter : bool Expr.t -> t -> t
@@ -65,18 +66,18 @@ val flat_map :
   (Schema.t -> row_fn) ->
   t ->
   t
-(** [flat_map ~name ~origin ~outputs inputs make q]: [make] receives the schema of the
-    evaluated inputs (named like select items). *)
+(** [flat_map ~name ~origin ~outputs inputs make q]: [make] receives the schema
+    of the evaluated inputs (named like select items). *)
 
 val union : t list -> t
-(** The rows of each input in turn. The inputs must have the same column names and
-    types, in the same order. Output columns are new (fresh ids, no alias); a column keeps
-    its origin when every input has the same. *)
+(** The rows of each input in turn. The inputs must have the same column names
+    and types, in the same order. Output columns are new (fresh ids, no alias);
+    a column keeps its origin when every input has the same. *)
 
 val bind : Table.def -> t -> t
-(** The same rows, with the columns of the declaration, in its order: each declared
-    column is the output column of the same name and type, whose descriptor then refers
-    to it. *)
+(** The same rows, with the columns of the declaration, in its order: each
+    declared column is the output column of the same name and type, whose
+    descriptor then refers to it. *)
 
 val reorder : int list -> t -> t
 (** The columns at these positions, unchanged (same ids, names, origins). *)

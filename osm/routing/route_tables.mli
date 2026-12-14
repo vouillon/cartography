@@ -1,6 +1,6 @@
-(** The tables of the routing graph, stored under [routing/] (all sorted, see each).
-    Per-profile columns are named after the profile: [car_fwd_kmh], [car_blocked],
-    [car_fwd_ds], ... *)
+(** The tables of the routing graph, stored under [routing/] (all sorted, see
+    each). Per-profile columns are named after the profile: [car_fwd_kmh],
+    [car_blocked], [car_fwd_ds], ... *)
 
 open Engine
 
@@ -18,8 +18,8 @@ module Ways : sig
 end
 
 module Points : sig
-  (** The located nodes of routable ways, in way order, with what cutting needs. Sorted
-      by [way], [piece], [seq]. *)
+  (** The located nodes of routable ways, in way order, with what cutting needs.
+      Sorted by [way], [piece], [seq]. *)
 
   val path : string
   val def : Table.def
@@ -40,7 +40,8 @@ module Points : sig
   val next_lat : int E.t
 
   val hop_out : bool E.t
-  (** A hop starts here: the next node of the way is located and is another node. *)
+  (** A hop starts here: the next node of the way is located and is another
+      node. *)
 
   val hop_in : bool E.t
   val blocked : Profile.t -> bool E.t
@@ -48,8 +49,8 @@ module Points : sig
 end
 
 module Vertices : sig
-  (** Sorted by [vertex] (dense, from 0, in Hilbert order of the coordinates), unique; also
-      unique on [node]. *)
+  (** Sorted by [vertex] (dense, from 0, in Hilbert order of the coordinates),
+      unique; also unique on [node]. *)
 
   val path : string
   val def : Table.def
@@ -78,6 +79,7 @@ module Edges : sig
   (** Deciseconds, [Forward] from source to target; null when closed. *)
 
   val lons : int list E.t
+
   val lats : int list E.t
   (** The shape, source first, target last. *)
 

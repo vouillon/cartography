@@ -10,13 +10,21 @@ let guard f =
     f ();
     0
   with
-  | Storage_error msg | Query_error msg | Failure msg | Invalid_argument msg | Sys_error msg
+  | Storage_error msg
+  | Query_error msg
+  | Failure msg
+  | Invalid_argument msg
+  | Sys_error msg
   | Map_format.Container.Format_error msg
   ->
     prerr_endline ("osmq: " ^ msg);
     1
 
-let db_arg = Arg.(required & pos 0 (some string) None & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
+let db_arg =
+  Arg.(
+    required
+    & pos 0 (some string) None
+    & info [] ~docv:"DB_DIR" ~doc:"Database directory.")
 
 (* The Rust CCH builder: --cch, else $OSM_NG_CCH, else the release build of routing-rs
    under the current directory, else `cch` from the PATH. *)
@@ -27,20 +35,28 @@ let cch_binary given =
       match Sys.getenv_opt "OSM_NG_CCH" with
       | Some b -> b
       | None ->
-          let local = Filename.concat "routing-rs" (Filename.concat "target" (Filename.concat "release" "cch")) in
+          let local =
+            Filename.concat "routing-rs"
+              (Filename.concat "target" (Filename.concat "release" "cch"))
+          in
           if Sys.file_exists local then local else "cch")
 
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
 (* [cch build GRAPH OUT --open P,..]: one topology. *)
 let run_cch binary ~graph ~open_ out =
-  let cmd = Filename.quote_command binary [ "build"; graph; out; "--open"; String.concat "," open_ ] in
+  let cmd =
+    Filename.quote_command binary
+      [ "build"; graph; out; "--open"; String.concat "," open_ ]
+  in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
   | Unix.WEXITED 0 -> ()
   | _ ->
       failwith
-        (Printf.sprintf "%s failed (build it with: cd routing-rs && cargo build --offline --release; or pass --cch)"
+        (Printf.sprintf
+           "%s failed (build it with: cd routing-rs && cargo build --offline \
+            --release; or pass --cch)"
            cmd)
 
 let frame_of db map =
@@ -49,22 +65,31 @@ let frame_of db map =
       (* A map pack (M6a) or the manifest of a chunked map (M6b). *)
       let bytes = read_file file in
       let src = Map_format.Container.source_of_string bytes in
-      if String.length bytes >= 8 && String.sub bytes 0 8 = Map_format.Map_manifest.magic then
-        (if Int32.to_int (String.get_int32_le bytes 8) = 4 then Map_format.Map_manifest.read_version4 src
+      if
+        String.length bytes >= 8
+        && String.sub bytes 0 8 = Map_format.Map_manifest.magic
+      then
+        (if Int32.to_int (String.get_int32_le bytes 8) = 4 then
+           Map_format.Map_manifest.read_version4 src
          else Map_format.Map_manifest.read src)
           .frame
       else (Map_pack.read ~indices:false src).frame
   | None -> (
       let open Osm_render in
       match Build.extent (Build.tables_of_db db) with
-      | Some (min_lon, min_lat, max_lon, max_lat) -> Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
+      | Some (min_lon, min_lat, max_lon, max_lat) ->
+          Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
 (* The cell pack (format 4) of the pack, by the Rust tool; [kib]: the cells' target
    size (0: the tool's default). *)
 let run_cells binary pack ~kib =
   let prefix = Filename.remove_extension pack in
-  let size = if kib > 0 then [ "--max-bytes"; string_of_int (kib * 1024); "--cells"; "0" ] else [] in
+  let size =
+    if kib > 0 then
+      [ "--max-bytes"; string_of_int (kib * 1024); "--cells"; "0" ]
+    else []
+  in
   let cmd = Filename.quote_command binary ([ "cells"; pack; prefix ] @ size) in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
@@ -77,30 +102,44 @@ let routing_pack dir out map cch cells groups reuse =
       let db = Db.open_ dir in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       let vertices, edges =
-        if reuse then (Route_tables.Vertices.table db, Route_tables.Edges.table db)
+        if reuse then
+          (Route_tables.Vertices.table db, Route_tables.Edges.table db)
         else
           let r = Extract.run (Extract.in_db db) (Extract.base_of_db db) in
           (r.vertices, r.edges)
       in
       let frame = frame_of db map in
       let s, sizes =
-        Routing_pack.write ~frame ~groups ~cch:(run_cch (cch_binary cch)) ~vertices ~edges ~tmp:(out ^ ".tmp") out
+        Routing_pack.write ~frame ~groups
+          ~cch:(run_cch (cch_binary cch))
+          ~vertices ~edges ~tmp:(out ^ ".tmp") out
       in
-      Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out sizes.file_bytes
+      Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out
+        sizes.file_bytes
         (Sys.time () -. c0)
         (Unix.gettimeofday () -. t0);
-      Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes s.graph.arcs sizes.graph_bytes;
+      Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes
+        s.graph.arcs sizes.graph_bytes;
       let profiles = List.map (fun (p : Profile.t) -> p.name) Profile.all in
       let groups = Route_pack.parse_groups groups (Array.of_list profiles) in
       List.iteri
         (fun g c ->
-          let names = List.filteri (fun k _ -> groups.(k) = g) (profiles @ [ "length" ]) in
-          Printf.printf "  group %d (%s): topology %d bytes\n" g (String.concat "," names) c)
+          let names =
+            List.filteri (fun k _ -> groups.(k) = g) (profiles @ [ "length" ])
+          in
+          Printf.printf "  group %d (%s): topology %d bytes\n" g
+            (String.concat "," names) c)
         sizes.cch_bytes;
-      List.iter (fun (p, k) -> Printf.printf "  %-8s %d arcs open\n" p k) s.graph.open_arcs;
-      Printf.printf "  %d edges, %d shape points, %d segments to snap to\n" s.edges s.shape_points s.segments;
-      Printf.printf "  frame origin %.0f %.0f (%s)\n" frame.origin_x frame.origin_y
-        (match map with Some f -> "from " ^ f | None -> "computed from the geometry tables");
+      List.iter
+        (fun (p, k) -> Printf.printf "  %-8s %d arcs open\n" p k)
+        s.graph.open_arcs;
+      Printf.printf "  %d edges, %d shape points, %d segments to snap to\n"
+        s.edges s.shape_points s.segments;
+      Printf.printf "  frame origin %.0f %.0f (%s)\n" frame.origin_x
+        frame.origin_y
+        (match map with
+        | Some f -> "from " ^ f
+        | None -> "computed from the geometry tables");
       Gc.full_major ();
       Option.iter (fun kib -> run_cells (cch_binary cch) out ~kib) cells)
 
@@ -109,7 +148,8 @@ let routing_pack_cmd =
     Arg.(
       required
       & opt (some string) None
-      & info [ "out" ] ~docv:"FILE.routing" ~doc:"The routing pack to write (see web/README.md).")
+      & info [ "out" ] ~docv:"FILE.routing"
+          ~doc:"The routing pack to write (see web/README.md).")
   in
   let map_pack =
     Arg.(
@@ -117,8 +157,9 @@ let routing_pack_cmd =
       & opt (some string) None
       & info [ "map" ] ~docv:"FILE.pack"
           ~doc:
-            "Take the frame from this map pack or chunked map manifest (default: compute it from the geometry tables, as \
-             render-pack does).")
+            "Take the frame from this map pack or chunked map manifest \
+             (default: compute it from the geometry tables, as render-pack \
+             does).")
   in
   let cch =
     Arg.(
@@ -126,8 +167,8 @@ let routing_pack_cmd =
       & opt (some string) None
       & info [ "cch" ] ~docv:"BINARY"
           ~doc:
-            "The CCH builder of routing-rs (default: \\$OSM_NG_CCH, else routing-rs/target/release/cch, \
-             else cch from the PATH).")
+            "The CCH builder of routing-rs (default: \\$OSM_NG_CCH, else \
+             routing-rs/target/release/cch, else cch from the PATH).")
   in
   let cells =
     Arg.(
@@ -135,10 +176,11 @@ let routing_pack_cmd =
       & opt ~vopt:(Some 0) (some int) None
       & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells (format 4, M8): FILE.rcells (manifest) and FILE.rchunks, \
-             next to FILE.routing. Cells of at most about $(docv) KiB each (routing data and \
-             geometry); without a value, the tool's default (512 KiB, or a hundredth of the \
-             group when larger).")
+            "Also write the pack in cells (format 4, M8): FILE.rcells \
+             (manifest) and FILE.rchunks, next to FILE.routing. Cells of at \
+             most about $(docv) KiB each (routing data and geometry); without \
+             a value, the tool's default (512 KiB, or a hundredth of the group \
+             when larger).")
   in
   let groups =
     Arg.(
@@ -146,27 +188,31 @@ let routing_pack_cmd =
       & opt string "car;bicycle,foot,length"
       & info [ "groups" ] ~docv:"SPEC"
           ~doc:
-            "Profile groups, one CCH topology each: groups separated by ';', profiles by ','; \
-             $(b,length) names the group of the length metric (default: the last group). \
-             $(b,car;bicycle;foot,length) gives one topology per profile, \
-             $(b,car,bicycle,foot,length) a single one.")
+            "Profile groups, one CCH topology each: groups separated by ';', \
+             profiles by ','; $(b,length) names the group of the length metric \
+             (default: the last group). $(b,car;bicycle;foot,length) gives one \
+             topology per profile, $(b,car,bicycle,foot,length) a single one.")
   in
   let reuse =
     Arg.(
       value & flag
       & info [ "reuse" ]
           ~doc:
-            "Take routing/vertices and routing/edges as they are in the database (from \
-             $(b,routing-graph)) instead of extracting the graph again.")
+            "Take routing/vertices and routing/edges as they are in the \
+             database (from $(b,routing-graph)) instead of extracting the \
+             graph again.")
   in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
-         "Build the routing pack of the browser client (format 3, M7/M8): graph, one CCH \
-          topology per profile group, edge shapes in the map's frame, snapping segments, in one \
-          file. Extracts the routing graph first (unless $(b,--reuse)). The graph and each \
-          topology pass through temporary files next to the output (FILE.routing.tmp.*); \
-          the pack is written as it is built (streamed).")
-    Term.(const routing_pack $ db_arg $ out $ map_pack $ cch $ cells $ groups $ reuse)
+         "Build the routing pack of the browser client (format 3, M7/M8): \
+          graph, one CCH topology per profile group, edge shapes in the map's \
+          frame, snapping segments, in one file. Extracts the routing graph \
+          first (unless $(b,--reuse)). The graph and each topology pass \
+          through temporary files next to the output (FILE.routing.tmp.*); the \
+          pack is written as it is built (streamed).")
+    Term.(
+      const routing_pack $ db_arg $ out $ map_pack $ cch $ cells $ groups
+      $ reuse)
 
 let cmds = [ routing_pack_cmd ]

@@ -1,6 +1,12 @@
 open Map_format
 
-type category = { name : string; group : int; colour : int; icon : string; unnamed : bool }
+type category = {
+  name : string;
+  group : int;
+  colour : int;
+  icon : string;
+  unnamed : bool;
+}
 
 (* Colours after OSM Carto: transport and accommodation blue, amenities and culture brown,
    health red, food and drink orange, shops purple, leisure green. *)
@@ -13,7 +19,9 @@ let leisure = 0x0d7a52
 let landform = 0x6f4a1f
 let grey = 0x4d4d4d
 let water = 0x1f5f8b
-let c ?(unnamed = false) group name colour icon = { name; group; colour; icon; unnamed }
+
+let c ?(unnamed = false) group name colour icon =
+  { name; group; colour; icon; unnamed }
 
 (* In each group, the rank of a category is its order here. *)
 let categories =
@@ -81,7 +89,11 @@ let categories =
 let count = Array.length categories
 
 let index name =
-  let rec go i = if i = count then raise Not_found else if String.equal categories.(i).name name then i else go (i + 1) in
+  let rec go i =
+    if i = count then raise Not_found
+    else if String.equal categories.(i).name name then i
+    else go (i + 1)
+  in
   go 0
 
 (* (key, value, category). *)
@@ -95,13 +107,23 @@ let table =
       t "university" [ ("amenity", "university") ];
       t "museum" [ ("tourism", "museum") ];
       t "castle" [ ("historic", "castle") ];
-      t "attraction" [ ("tourism", "attraction"); ("tourism", "theme_park"); ("tourism", "zoo") ];
+      t "attraction"
+        [
+          ("tourism", "attraction");
+          ("tourism", "theme_park");
+          ("tourism", "zoo");
+        ];
       t "stadium" [ ("leisure", "stadium") ];
       t "peak" [ ("natural", "peak"); ("natural", "volcano") ];
       t "viewpoint" [ ("tourism", "viewpoint") ];
       t "townhall" [ ("amenity", "townhall") ];
       t "monument"
-        [ ("historic", "monument"); ("historic", "archaeological_site"); ("historic", "ruins"); ("man_made", "lighthouse") ];
+        [
+          ("historic", "monument");
+          ("historic", "archaeological_site");
+          ("historic", "ruins");
+          ("man_made", "lighthouse");
+        ];
       t "subway_entrance" [ ("railway", "subway_entrance") ];
       t "tram_stop" [ ("railway", "tram_stop") ];
       t "bus_station" [ ("amenity", "bus_station") ];
@@ -112,34 +134,92 @@ let table =
       t "post_office" [ ("amenity", "post_office") ];
       t "pharmacy" [ ("amenity", "pharmacy") ];
       t "clinic" [ ("amenity", "clinic") ];
-      t "supermarket" [ ("shop", "supermarket"); ("shop", "mall"); ("shop", "department_store"); ("amenity", "marketplace") ];
-      t "hotel" [ ("tourism", "hotel"); ("tourism", "motel"); ("tourism", "hostel"); ("tourism", "guest_house") ];
+      t "supermarket"
+        [
+          ("shop", "supermarket");
+          ("shop", "mall");
+          ("shop", "department_store");
+          ("amenity", "marketplace");
+        ];
+      t "hotel"
+        [
+          ("tourism", "hotel");
+          ("tourism", "motel");
+          ("tourism", "hostel");
+          ("tourism", "guest_house");
+        ];
       t "library" [ ("amenity", "library") ];
       t "theatre" [ ("amenity", "theatre"); ("amenity", "arts_centre") ];
       t "cinema" [ ("amenity", "cinema") ];
-      t "place_of_worship" [ ("amenity", "place_of_worship"); ("historic", "church") ];
+      t "place_of_worship"
+        [ ("amenity", "place_of_worship"); ("historic", "church") ];
       t "fuel" [ ("amenity", "fuel") ];
       t "civic"
-        [ ("amenity", "courthouse"); ("amenity", "community_centre"); ("amenity", "prison"); ("amenity", "embassy"); ("office", "diplomatic") ];
+        [
+          ("amenity", "courthouse");
+          ("amenity", "community_centre");
+          ("amenity", "prison");
+          ("amenity", "embassy");
+          ("office", "diplomatic");
+        ];
       t "camp_site"
-        [ ("tourism", "camp_site"); ("tourism", "caravan_site"); ("tourism", "alpine_hut"); ("tourism", "wilderness_hut") ];
+        [
+          ("tourism", "camp_site");
+          ("tourism", "caravan_site");
+          ("tourism", "alpine_hut");
+          ("tourism", "wilderness_hut");
+        ];
       t "sports_centre"
-        [ ("leisure", "sports_centre"); ("leisure", "water_park"); ("leisure", "golf_course"); ("leisure", "swimming_pool") ];
+        [
+          ("leisure", "sports_centre");
+          ("leisure", "water_park");
+          ("leisure", "golf_course");
+          ("leisure", "swimming_pool");
+        ];
       t "parking" [ ("amenity", "parking") ];
       t "information" [ ("tourism", "information") ];
       t "gallery" [ ("tourism", "gallery") ];
       t "manor" [ ("historic", "manor") ];
-      t "memorial" [ ("historic", "memorial"); ("historic", "wayside_cross"); ("historic", "wayside_shrine") ];
-      t "tower" [ ("man_made", "tower"); ("man_made", "water_tower"); ("man_made", "windmill"); ("man_made", "watermill") ];
-      t "natural" [ ("natural", "cave_entrance"); ("natural", "spring"); ("natural", "waterfall"); ("waterway", "waterfall") ];
+      t "memorial"
+        [
+          ("historic", "memorial");
+          ("historic", "wayside_cross");
+          ("historic", "wayside_shrine");
+        ];
+      t "tower"
+        [
+          ("man_made", "tower");
+          ("man_made", "water_tower");
+          ("man_made", "windmill");
+          ("man_made", "watermill");
+        ];
+      t "natural"
+        [
+          ("natural", "cave_entrance");
+          ("natural", "spring");
+          ("natural", "waterfall");
+          ("waterway", "waterfall");
+        ];
       t "shelter" [ ("amenity", "shelter") ];
       t "restaurant" [ ("amenity", "restaurant") ];
       t "cafe" [ ("amenity", "cafe"); ("amenity", "ice_cream") ];
       t "fast_food" [ ("amenity", "fast_food") ];
-      t "bar" [ ("amenity", "bar"); ("amenity", "pub"); ("amenity", "biergarten"); ("amenity", "nightclub") ];
+      t "bar"
+        [
+          ("amenity", "bar");
+          ("amenity", "pub");
+          ("amenity", "biergarten");
+          ("amenity", "nightclub");
+        ];
       t "bank" [ ("amenity", "bank"); ("amenity", "bureau_de_change") ];
       t "atm" [ ("amenity", "atm") ];
-      t "doctor" [ ("amenity", "doctors"); ("healthcare", "doctor"); ("amenity", "dentist"); ("amenity", "veterinary") ];
+      t "doctor"
+        [
+          ("amenity", "doctors");
+          ("healthcare", "doctor");
+          ("amenity", "dentist");
+          ("amenity", "veterinary");
+        ];
       t "bus_stop" [ ("highway", "bus_stop") ];
       t "toilets" [ ("amenity", "toilets") ];
       t "drinking_water" [ ("amenity", "drinking_water") ];
@@ -157,26 +237,47 @@ let table =
    point of interest in this milestone). *)
 let food_shops =
   [
-    "bakery"; "butcher"; "convenience"; "greengrocer"; "deli"; "pastry"; "cheese"; "seafood"; "alcohol"; "wine";
-    "beverages"; "chocolate"; "confectionery"; "frozen_food"; "coffee"; "tea"; "farm"; "organic"; "general";
+    "bakery";
+    "butcher";
+    "convenience";
+    "greengrocer";
+    "deli";
+    "pastry";
+    "cheese";
+    "seafood";
+    "alcohol";
+    "wine";
+    "beverages";
+    "chocolate";
+    "confectionery";
+    "frozen_food";
+    "coffee";
+    "tea";
+    "farm";
+    "organic";
+    "general";
   ]
 
 let food_shop = index "food_shop"
 let information = index "information"
 let parking = index "parking"
 let sports_centre = index "sports_centre"
+
 module Str_pair_tbl = Hashtbl.Make (struct
   type t = string * string
 
   let equal (k1, v1) (k2, v2) = String.equal k1 k2 && String.equal v1 v2
-  let hash (k, v) = (String.hash k * 31) lxor String.hash v
+  let hash (k, v) = String.hash k * 31 lxor String.hash v
 end)
 
 module Int_tbl = Hashtbl.Make (Int)
 
 let by_pair : int Str_pair_tbl.t =
   let h = Str_pair_tbl.create 256 in
-  List.iter (fun (k, v, cat) -> if not (Str_pair_tbl.mem h (k, v)) then Str_pair_tbl.add h (k, v) cat) table;
+  List.iter
+    (fun (k, v, cat) ->
+      if not (Str_pair_tbl.mem h (k, v)) then Str_pair_tbl.add h (k, v) cat)
+    table;
   h
 
 let rec assoc (key : string) = function
@@ -184,7 +285,9 @@ let rec assoc (key : string) = function
   | (k, v) :: rest -> if String.equal k key then Some v else assoc key rest
 
 let not_public tags =
-  match assoc "access" tags with Some ("private" | "customers" | "no" | "permit" | "delivery") -> true | _ -> false
+  match assoc "access" tags with
+  | Some ("private" | "customers" | "no" | "permit" | "delivery") -> true
+  | _ -> false
 
 let better a b =
   (* The least group, then the least index. *)
@@ -201,11 +304,18 @@ let classify ~named tags =
         match Str_pair_tbl.find_opt by_pair (k, v) with
         | Some cat when cat = information -> (
             (* Boards, guideposts and maps are street furniture. *)
-            match assoc "information" tags with Some ("office" | "visitor_centre") -> cat | _ -> -1)
-        | Some cat when cat = sports_centre && String.equal k "leisure" && String.equal v "swimming_pool" ->
+            match assoc "information" tags with
+            | Some ("office" | "visitor_centre") -> cat
+            | _ -> -1)
+        | Some cat
+          when cat = sports_centre && String.equal k "leisure"
+               && String.equal v "swimming_pool" ->
             if not_public tags then -1 else cat
         | Some cat -> cat
-        | None -> if String.equal k "shop" && List.exists (String.equal v) food_shops then food_shop else -1
+        | None ->
+            if String.equal k "shop" && List.exists (String.equal v) food_shops
+            then food_shop
+            else -1
       in
       if cat >= 0 && better cat !best then best := cat)
     tags;
@@ -228,12 +338,16 @@ let compile ~keys:kc ~values:vc =
     table;
   let k_shop = C.find_code kc "shop" in
   fun row ->
-    let k0 = C.row_start kc row and k1 = C.row_end kc row and v0 = C.row_start vc row in
+    let k0 = C.row_start kc row
+    and k1 = C.row_end kc row
+    and v0 = C.row_start vc row in
     let rec go j =
       j < k1
       &&
       let k = C.code kc j in
-      (k_shop >= 0 && k = k_shop) || Int_tbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0))) || go (j + 1)
+      (k_shop >= 0 && k = k_shop)
+      || Int_tbl.mem pairs ((k lsl 31) lor C.code vc (v0 + (j - k0)))
+      || go (j + 1)
     in
     go k0
 
@@ -252,14 +366,18 @@ let priority ~cat ~group ~named ~area_m2 =
     decr first
   done;
   let rank = cat - !first in
-  let size = if area_m2 >. 1. then min 499 (int_of_float (Float.log2 area_m2 *. 16.)) else 0 in
-  900_000 - (group * 100_000) - (rank * 1_000) + (if named then 500 else 0) + size
+  let size =
+    if area_m2 >. 1. then min 499 (int_of_float (Float.log2 area_m2 *. 16.))
+    else 0
+  in
+  900_000 - (group * 100_000) - (rank * 1_000)
+  + (if named then 500 else 0)
+  + size
 
 let set_count = 2
 let set_of_zoom z = if z >=. 17. then 1 else 0
 let set_bounds = function 0 -> (neg_infinity, 17.) | _ -> (17., infinity)
 let set_load_zoom = function 0 -> 0. | _ -> 16.5
-
 let icons = Poi_icons.icons
 
 let icon_index name =
@@ -310,5 +428,13 @@ let utf8_length s =
 
 let reach_px ~text =
   let icon = icon_px +. (2. *. icon_halo_px) in
-  let text_w = if String.equal text "" then 0. else gap_px +. (0.62 *. size_px *. float (utf8_length text)) +. (2. *. halo_px) +. 2. in
-  ((icon /. 2.) +. text_w +. padding_px +. 2., (Float.max icon ((size_px *. 1.5) +. (2. *. halo_px) +. 2.) /. 2.) +. padding_px +. 1.)
+  let text_w =
+    if String.equal text "" then 0.
+    else
+      gap_px
+      +. (0.62 *. size_px *. float (utf8_length text))
+      +. (2. *. halo_px) +. 2.
+  in
+  ( (icon /. 2.) +. text_w +. padding_px +. 2.,
+    (Float.max icon ((size_px *. 1.5) +. (2. *. halo_px) +. 2.) /. 2.)
+    +. padding_px +. 1. )

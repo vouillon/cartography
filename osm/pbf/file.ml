@@ -50,7 +50,8 @@ let read_blob ic =
       let data = really_read ic datasize "blob" in
       Some { kind; offset; data }
 
-external inflate_zlib_raw : string -> int -> int -> int -> string = "caml_pbf_inflate_zlib"
+external inflate_zlib_raw : string -> int -> int -> int -> string
+  = "caml_pbf_inflate_zlib"
 
 let inflate s ~pos ~len ~raw_size =
   try inflate_zlib_raw s pos len raw_size
@@ -90,7 +91,8 @@ let decompress s =
         | 7 -> "zstd"
         | _ -> assert false
       in
-      Wire.unsupported "%s-compressed blobs are not supported (only raw and zlib)" name
+      Wire.unsupported
+        "%s-compressed blobs are not supported (only raw and zlib)" name
 
 let read_header ic =
   match read_blob ic with

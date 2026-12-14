@@ -22,13 +22,29 @@ let check name ok detail =
 (* ---- Pure core ---- *)
 
 let end_ way last dx dy = { LM.way; last; dx; dy }
-let show_pairs l = String.concat " " (List.map (fun ((a : LM.end_), (b : LM.end_)) -> Printf.sprintf "%d%s-%d%s" a.way (if a.last then "L" else "F") b.way (if b.last then "L" else "F")) l)
-let ids l = List.map (fun ((a : LM.end_), (b : LM.end_)) -> ((a.way, a.last), (b.way, b.last))) l
+
+let show_pairs l =
+  String.concat " "
+    (List.map
+       (fun ((a : LM.end_), (b : LM.end_)) ->
+         Printf.sprintf "%d%s-%d%s" a.way
+           (if a.last then "L" else "F")
+           b.way
+           (if b.last then "L" else "F"))
+       l)
+
+let ids l =
+  List.map
+    (fun ((a : LM.end_), (b : LM.end_)) -> ((a.way, a.last), (b.way, b.last)))
+    l
 
 let permutations l =
   let rec go = function
     | [] -> [ [] ]
-    | l -> List.concat_map (fun x -> List.map (fun p -> x :: p) (go (List.filter (( != ) x) l))) l
+    | l ->
+        List.concat_map
+          (fun x -> List.map (fun p -> x :: p) (go (List.filter (( != ) x) l)))
+          l
   in
   go l
 
@@ -37,62 +53,123 @@ let test_pair () =
   let t = [ end_ 1 true (-1.) 0.; end_ 2 false 1. 0.; end_ 3 false 0. 1. ] in
   let want = [ ((1, true), (2, false)) ] in
   check "pair: T junction joins the straight pair, the branch ends"
-    (List.for_all (fun p -> ids (LM.pair (Array.of_list p)) = want) (permutations t))
+    (List.for_all
+       (fun p -> ids (LM.pair (Array.of_list p)) = want)
+       (permutations t))
     (show_pairs (LM.pair (Array.of_list t)));
   (* X: two straight pairs. *)
-  let x = [ end_ 4 true (-1.) 0.; end_ 5 false 1. 0.; end_ 6 true 0. (-1.); end_ 7 false 0. 1. ] in
+  let x =
+    [
+      end_ 4 true (-1.) 0.;
+      end_ 5 false 1. 0.;
+      end_ 6 true 0. (-1.);
+      end_ 7 false 0. 1.;
+    ]
+  in
   let p = LM.pair (Array.of_list x) in
   check "pair: X junction: two straight pairs"
-    (List.sort compare (ids p) = [ ((4, true), (5, false)); ((6, true), (7, false)) ]
-    && List.for_all (fun q -> ids (LM.pair (Array.of_list q)) = ids p) (permutations x))
+    (List.sort compare (ids p)
+     = [ ((4, true), (5, false)); ((6, true), (7, false)) ]
+    && List.for_all
+         (fun q -> ids (LM.pair (Array.of_list q)) = ids p)
+         (permutations x))
     (show_pairs p);
   (* A symmetric Y (three ends at 120 degrees): a tie, broken by way id. *)
   let c = cos (2. *. Float.pi /. 3.) and s = sin (2. *. Float.pi /. 3.) in
   let y = [ end_ 30 false 1. 0.; end_ 10 true c s; end_ 20 false c (-.s) ] in
   let p = LM.pair (Array.of_list y) in
-  check "pair: symmetric Y: deterministic (ties by way id), independent of order"
-    (List.length p = 1 && List.for_all (fun q -> ids (LM.pair (Array.of_list q)) = ids p) (permutations y))
+  check
+    "pair: symmetric Y: deterministic (ties by way id), independent of order"
+    (List.length p = 1
+    && List.for_all
+         (fun q -> ids (LM.pair (Array.of_list q)) = ids p)
+         (permutations y))
     (show_pairs p);
   (* Two ends of one way never pair; a zero direction pairs last. *)
-  check "pair: never the two ends of one way" (LM.pair [| end_ 8 false 1. 0.; end_ 8 true (-1.) 0. |] = []) "";
-  let z = LM.pair [| end_ 1 true 0. 0.; end_ 2 false 1. 0.; end_ 3 true (-1.) 0. |] in
-  check "pair: a zero-length direction pairs after the others" (ids z = [ ((2, false), (3, true)) ]) (show_pairs z);
+  check "pair: never the two ends of one way"
+    (LM.pair [| end_ 8 false 1. 0.; end_ 8 true (-1.) 0. |] = [])
+    "";
+  let z =
+    LM.pair [| end_ 1 true 0. 0.; end_ 2 false 1. 0.; end_ 3 true (-1.) 0. |]
+  in
+  check "pair: a zero-length direction pairs after the others"
+    (ids z = [ ((2, false), (3, true)) ])
+    (show_pairs z);
   (* Two ends: always paired, whatever the angle. *)
-  check "pair: two ends always pair (a U-turn too)" (ids (LM.pair [| end_ 1 true 1. 0.; end_ 2 false 1. 0. |]) = [ ((1, true), (2, false)) ]) "";
+  check "pair: two ends always pair (a U-turn too)"
+    (ids (LM.pair [| end_ 1 true 1. 0.; end_ 2 false 1. 0. |])
+    = [ ((1, true), (2, false)) ])
+    "";
   (* Directed (one-way): head to tail only. Two heads meeting (two one-way streets
      ending at the same node) do not join; at a T of an incoming 1, an incoming 3 and an
      outgoing 2, 2 continues the straighter of 1 and 3. *)
-  check "pair directed: two last ends never pair" (LM.pair ~directed:true [| end_ 1 true (-1.) 0.; end_ 2 true 1. 0. |] = []) "";
-  check "pair directed: two first ends never pair" (LM.pair ~directed:true [| end_ 1 false (-1.) 0.; end_ 2 false 1. 0. |] = []) "";
+  check "pair directed: two last ends never pair"
+    (LM.pair ~directed:true [| end_ 1 true (-1.) 0.; end_ 2 true 1. 0. |] = [])
+    "";
+  check "pair directed: two first ends never pair"
+    (LM.pair ~directed:true [| end_ 1 false (-1.) 0.; end_ 2 false 1. 0. |] = [])
+    "";
   let d = [ end_ 1 true (-1.) 0.; end_ 2 false 1. 0.; end_ 3 true 0. 1. ] in
   check "pair directed: T, the straight incoming end joins the outgoing one"
-    (List.for_all (fun p -> ids (LM.pair ~directed:true (Array.of_list p)) = [ ((1, true), (2, false)) ]) (permutations d))
+    (List.for_all
+       (fun p ->
+         ids (LM.pair ~directed:true (Array.of_list p))
+         = [ ((1, true), (2, false)) ])
+       (permutations d))
     (show_pairs (LM.pair ~directed:true (Array.of_list d)));
   (* Undirected, the straightest pair of the same three ends may join two heads. *)
   let u = [ end_ 1 true (-1.) 0.; end_ 2 true 1. 0.; end_ 3 false 0. 1. ] in
-  check "pair: undirected, two last ends may pair" (ids (LM.pair (Array.of_list u)) = [ ((1, true), (2, true)) ]) "";
-  check "pair directed: the same ends, head to tail" (List.length (LM.pair ~directed:true (Array.of_list u)) = 1
-    && List.for_all (fun ((a : LM.end_), (b : LM.end_)) -> a.last <> b.last) (LM.pair ~directed:true (Array.of_list u))) ""
+  check "pair: undirected, two last ends may pair"
+    (ids (LM.pair (Array.of_list u)) = [ ((1, true), (2, true)) ])
+    "";
+  check "pair directed: the same ends, head to tail"
+    (List.length (LM.pair ~directed:true (Array.of_list u)) = 1
+    && List.for_all
+         (fun ((a : LM.end_), (b : LM.end_)) -> a.last <> b.last)
+         (LM.pair ~directed:true (Array.of_list u)))
+    ""
 
 let show_places a =
-  String.concat " " (Array.to_list (Array.map (fun (p : LM.place) -> Printf.sprintf "%d:%d/%d%s" p.member p.chain p.seq (if p.reversed then "r" else "")) a))
+  String.concat " "
+    (Array.to_list
+       (Array.map
+          (fun (p : LM.place) ->
+            Printf.sprintf "%d:%d/%d%s" p.member p.chain p.seq
+              (if p.reversed then "r" else ""))
+          a))
 
 let place member chain seq reversed = { LM.member; chain; seq; reversed }
 
 let test_chains () =
   (* 18 -> 19 (backwards) -> 20; given in any order, from either side. *)
   let links = [ (18, true, 19, true); (20, false, 19, false) ] in
-  let want = [| place 18 18 0 false; place 19 18 1 true; place 20 18 2 false |] in
-  let ok = List.for_all (fun l -> LM.chains (Array.of_list l) = want) (permutations links) in
-  let both = LM.chains [| (18, true, 19, true); (19, true, 18, true); (19, false, 20, false) |] in
-  check "chains: an open chain from its terminal of smaller id, ways reversed as needed" (ok && both = want)
+  let want =
+    [| place 18 18 0 false; place 19 18 1 true; place 20 18 2 false |]
+  in
+  let ok =
+    List.for_all
+      (fun l -> LM.chains (Array.of_list l) = want)
+      (permutations links)
+  in
+  let both =
+    LM.chains
+      [| (18, true, 19, true); (19, true, 18, true); (19, false, 20, false) |]
+  in
+  check
+    "chains: an open chain from its terminal of smaller id, ways reversed as \
+     needed"
+    (ok && both = want)
     (show_places (LM.chains (Array.of_list links)));
   (* Directed: 5 -> 2 -> 8 (links last to first): starts at 5, its head (first end
      free); no member reversed; named by its smallest way, 2. *)
   let dl = [ (5, true, 2, false); (2, true, 8, false) ] in
   let dwant = [| place 2 2 1 false; place 5 2 0 false; place 8 2 2 false |] in
-  check "chains directed: from the head, no member reversed, named by the smallest way"
-    (List.for_all (fun l -> LM.chains ~directed:true (Array.of_list l) = dwant) (permutations dl))
+  check
+    "chains directed: from the head, no member reversed, named by the smallest \
+     way"
+    (List.for_all
+       (fun l -> LM.chains ~directed:true (Array.of_list l) = dwant)
+       (permutations dl))
     (show_places (LM.chains ~directed:true (Array.of_list dl)));
   (* Undirected, the same links start at the terminal of smaller id (5 < 8). A chain
      whose smaller terminal is its tail: 9 -> 4 -> 1, undirected from 1 (reversed),
@@ -105,21 +182,35 @@ let test_chains () =
     (show_places dp ^ " / " ^ show_places up);
   (* Chain id is the smallest member, not the start: 7 -> 3 -> 9 starts at 7. *)
   let p = LM.chains [| (7, true, 3, false); (3, true, 9, false) |] in
-  check "chains: the chain is named by its smallest way" (p = [| place 3 3 1 false; place 7 3 0 false; place 9 3 2 false |]) (show_places p);
+  check "chains: the chain is named by its smallest way"
+    (p = [| place 3 3 1 false; place 7 3 0 false; place 9 3 2 false |])
+    (show_places p);
   (* A cycle 15 -> 16 -> 17 -> 15, from 15 in its direction. *)
-  let c = LM.chains [| (16, true, 17, false); (17, true, 15, false); (15, true, 16, false) |] in
-  check "chains: a cycle from its smallest way, forwards" (c = [| place 15 15 0 false; place 16 15 1 false; place 17 15 2 false |]) (show_places c);
+  let c =
+    LM.chains
+      [| (16, true, 17, false); (17, true, 15, false); (15, true, 16, false) |]
+  in
+  check "chains: a cycle from its smallest way, forwards"
+    (c = [| place 15 15 0 false; place 16 15 1 false; place 17 15 2 false |])
+    (show_places c);
   (* A cycle of two ways (both ends linked to the same way). *)
   let c2 = LM.chains [| (5, true, 6, true); (5, false, 6, false) |] in
-  check "chains: a cycle of two ways" (c2 = [| place 5 5 0 false; place 6 5 1 true |]) (show_places c2);
+  check "chains: a cycle of two ways"
+    (c2 = [| place 5 5 0 false; place 6 5 1 true |])
+    (show_places c2);
   check "chains: an end linked twice is rejected"
-    (match LM.chains [| (1, true, 2, false); (1, true, 3, false) |] with _ -> false | exception Invalid_argument _ -> true)
+    (match LM.chains [| (1, true, 2, false); (1, true, 3, false) |] with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
     ""
 
 let test_concat () =
-  let a = ([| 0; 1; 2 |], [| 10; 11; 12 |], false) and b = ([| 4; 3; 2 |], [| 14; 13; 12 |], true) in
+  let a = ([| 0; 1; 2 |], [| 10; 11; 12 |], false)
+  and b = ([| 4; 3; 2 |], [| 14; 13; 12 |], true) in
   let xs, ys = LM.concat [ a; b ] in
-  check "concat: reversed as needed, shared vertex once" (xs = [| 0; 1; 2; 3; 4 |] && ys = [| 10; 11; 12; 13; 14 |]) ""
+  check "concat: reversed as needed, shared vertex once"
+    (xs = [| 0; 1; 2; 3; 4 |] && ys = [| 10; 11; 12; 13; 14 |])
+    ""
 
 (* Runs: a line along the equator, members of 1000 units (about 111 m) each, then one of
    5000 units, then two of 1000. *)
@@ -128,35 +219,55 @@ let test_runs () =
   let lats = Array.make (Array.length lons) 0 in
   let starts = [| 0; 1; 2; 3; 4; 5 |] in
   let m = LM.unit_m in
-  let show l = String.concat " " (List.map (fun (a, b) -> Printf.sprintf "%d-%d" a b) l) in
+  let show l =
+    String.concat " " (List.map (fun (a, b) -> Printf.sprintf "%d-%d" a b) l)
+  in
   let runs e = LM.runs ~max_extent:(e *. m) lons lats starts in
-  check "runs: infinity: one run" (LM.runs ~max_extent:infinity lons lats starts = [ (0, 5) ]) "";
+  check "runs: infinity: one run"
+    (LM.runs ~max_extent:infinity lons lats starts = [ (0, 5) ])
+    "";
   check "runs: greedy from the first member, a run of one member may be larger"
-    (runs 2500. = [ (0, 1); (2, 2); (3, 3); (4, 5) ]) (show (runs 2500.));
-  check "runs: a bound reached exactly still fits" (runs 3000. = [ (0, 2); (3, 3); (4, 5) ]) (show (runs 3000.));
-  check "runs: a bound larger than the line: one run" (runs 20000. = [ (0, 5) ]) (show (runs 20000.));
+    (runs 2500. = [ (0, 1); (2, 2); (3, 3); (4, 5) ])
+    (show (runs 2500.));
+  check "runs: a bound reached exactly still fits"
+    (runs 3000. = [ (0, 2); (3, 3); (4, 5) ])
+    (show (runs 3000.));
+  check "runs: a bound larger than the line: one run"
+    (runs 20000. = [ (0, 5) ])
+    (show (runs 20000.));
   (* Every member in exactly one run, in order, for many bounds. *)
   let ok = ref true in
   List.iter
     (fun e ->
       let r = runs e in
-      let members = List.concat_map (fun (a, b) -> List.init (b - a + 1) (fun i -> a + i)) r in
+      let members =
+        List.concat_map (fun (a, b) -> List.init (b - a + 1) (fun i -> a + i)) r
+      in
       if members <> List.init 6 Fun.id then ok := false)
     [ 1.; 500.; 999.; 1000.; 1001.; 4999.; 5000.; 7000.; 1e9 ];
   check "runs: every member in exactly one run, in order" !ok "";
   check "runs: inconsistent starts are rejected"
-    (match LM.runs ~max_extent:1. lons lats [| 1; 2 |] with _ -> false | exception Invalid_argument _ -> true)
+    (match LM.runs ~max_extent:1. lons lats [| 1; 2 |] with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
     ""
 
 (* ---- The queries, on a synthetic extract ---- *)
 
-type way = { id : int; nodes : (int * int * int) list; tags : (string * string) list; complete : bool }
+type way = {
+  id : int;
+  nodes : (int * int * int) list;
+  tags : (string * string) list;
+  complete : bool;
+}
 
-let road ?(complete = true) ?(tags = [ ("highway", "residential") ]) id nodes = { id; nodes; tags; complete }
+let road ?(complete = true) ?(tags = [ ("highway", "residential") ]) id nodes =
+  { id; nodes; tags; complete }
 
 let lines_table def (module M : F.LINES) ways =
   let sorted_tags w = List.sort compare w.tags in
-  let lons w = List.map (fun (_, x, _) -> x) w.nodes and lats w = List.map (fun (_, _, y) -> y) w.nodes in
+  let lons w = List.map (fun (_, x, _) -> x) w.nodes
+  and lats w = List.map (fun (_, _, y) -> y) w.nodes in
   let fold f w = List.fold_left f (List.hd w) (List.tl w) in
   let col d f = Table.values d (List.map f ways) in
   Table.build def
@@ -164,8 +275,12 @@ let lines_table def (module M : F.LINES) ways =
       col M.osm_id (fun w -> w.id);
       col M.lons lons;
       col M.lats lats;
-      col M.first_node (fun w -> let n, _, _ = List.hd w.nodes in n);
-      col M.last_node (fun w -> let n, _, _ = List.nth w.nodes (List.length w.nodes - 1) in n);
+      col M.first_node (fun w ->
+          let n, _, _ = List.hd w.nodes in
+          n);
+      col M.last_node (fun w ->
+          let n, _, _ = List.nth w.nodes (List.length w.nodes - 1) in
+          n);
       col M.complete (fun w -> w.complete);
       col M.tag_keys (fun w -> List.map fst (sorted_tags w));
       col M.tag_values (fun w -> List.map snd (sorted_tags w));
@@ -173,7 +288,10 @@ let lines_table def (module M : F.LINES) ways =
       col M.min_lat (fun w -> fold min (lats w));
       col M.max_lon (fun w -> fold max (lons w));
       col M.max_lat (fun w -> fold max (lats w));
-      col M.hilbert (fun w -> Spatial.Hilbert.of_lon_lat ((fold min (lons w) + fold max (lons w)) / 2) ((fold min (lats w) + fold max (lats w)) / 2));
+      col M.hilbert (fun w ->
+          Spatial.Hilbert.of_lon_lat
+            ((fold min (lons w) + fold max (lons w)) / 2)
+            ((fold min (lats w) + fold max (lats w)) / 2));
     ]
 
 (* Node [n] at [(x, y)] (1e-7 degree, near the equator). *)
@@ -192,12 +310,21 @@ let scene =
     road 7 [ n 200 10000 0; n 7 10000 1000 ];
     (* Bridge (layer 1) after a road at node 300; a tunnel after a road at node 310. *)
     road 8 [ n 8 19000 0; n 300 20000 0 ];
-    road 9 ~tags:[ ("highway", "residential"); ("bridge", "yes"); ("layer", "1") ] [ n 300 20000 0; n 9 21000 0 ];
-    road 11 ~tags:[ ("highway", "residential"); ("tunnel", "yes") ] [ n 11 19000 5000; n 310 20000 5000 ];
+    road 9
+      ~tags:[ ("highway", "residential"); ("bridge", "yes"); ("layer", "1") ]
+      [ n 300 20000 0; n 9 21000 0 ];
+    road 11
+      ~tags:[ ("highway", "residential"); ("tunnel", "yes") ]
+      [ n 11 19000 5000; n 310 20000 5000 ];
     road 12 [ n 310 20000 5000; n 12 21000 5000 ];
     (* Two bridges end to end (same state) at node 320: joined. *)
-    road 40 ~tags:[ ("highway", "residential"); ("bridge", "yes"); ("layer", "1") ] [ n 40 19000 8000; n 320 20000 8000 ];
-    road 41 ~tags:[ ("highway", "residential"); ("bridge", "viaduct"); ("layer", "1") ] [ n 320 20000 8000; n 41 21000 8000 ];
+    road 40
+      ~tags:[ ("highway", "residential"); ("bridge", "yes"); ("layer", "1") ]
+      [ n 40 19000 8000; n 320 20000 8000 ];
+    road 41
+      ~tags:
+        [ ("highway", "residential"); ("bridge", "viaduct"); ("layer", "1") ]
+      [ n 320 20000 8000; n 41 21000 8000 ];
     (* Class change at node 400. *)
     road 13 [ n 13 29000 0; n 400 30000 0 ];
     road 14 ~tags:[ ("highway", "primary") ] [ n 400 30000 0; n 14 31000 0 ];
@@ -214,7 +341,14 @@ let scene =
     road 22 [ n 701 60000 0; n 702 61000 0 ];
     road 23 [ n 702 61000 0; n 703 62000 0 ];
     (* A self-touching way (its last node is also its second), then 25 from that node. *)
-    road 24 [ n 801 70000 0; n 802 71000 0; n 803 72000 0; n 804 71500 1000; n 802 71000 0 ];
+    road 24
+      [
+        n 801 70000 0;
+        n 802 71000 0;
+        n 803 72000 0;
+        n 804 71500 1000;
+        n 802 71000 0;
+      ];
     road 25 [ n 802 71000 0; n 805 71000 (-1000) ];
     (* A closed way and a way from its first node: not joined. *)
     road 26 [ n 901 80000 0; n 902 81000 0; n 903 80500 1000; n 901 80000 0 ];
@@ -226,62 +360,159 @@ let scene =
     road 30 ~tags:[ ("highway", "footway") ] [ n 100 0 0; n 31 0 (-1000) ];
   ]
 
-let coast = [ road 50 ~tags:[ ("natural", "coastline") ] [ n 50 0 20000; n 1100 1000 20000 ]; road 51 ~tags:[ ("natural", "coastline") ] [ n 1100 1000 20000; n 51 2000 20500 ] ]
+let coast =
+  [
+    road 50
+      ~tags:[ ("natural", "coastline") ]
+      [ n 50 0 20000; n 1100 1000 20000 ];
+    road 51
+      ~tags:[ ("natural", "coastline") ]
+      [ n 1100 1000 20000; n 51 2000 20500 ];
+  ]
 
 let expected_rows =
   (* chain id, member ways in order *)
   [
-    (1, [ 1; 2 ]); (3, [ 3 ]); (4, [ 4; 5 ]); (6, [ 6; 7 ]); (8, [ 8 ]); (9, [ 9 ]); (11, [ 11 ]); (12, [ 12 ]);
-    (40, [ 40; 41 ]); (13, [ 13 ]); (14, [ 14 ]); (15, [ 15; 16; 17 ]); (18, [ 18; 19; 20 ]); (21, [ 22; 21; 23 ]);
-    (24, [ 24; 25 ]); (26, [ 26 ]); (27, [ 27 ]); (28, [ 28 ]); (29, [ 29 ]); (30, [ 30 ]); (50, [ 50; 51 ]);
+    (1, [ 1; 2 ]);
+    (3, [ 3 ]);
+    (4, [ 4; 5 ]);
+    (6, [ 6; 7 ]);
+    (8, [ 8 ]);
+    (9, [ 9 ]);
+    (11, [ 11 ]);
+    (12, [ 12 ]);
+    (40, [ 40; 41 ]);
+    (13, [ 13 ]);
+    (14, [ 14 ]);
+    (15, [ 15; 16; 17 ]);
+    (18, [ 18; 19; 20 ]);
+    (21, [ 22; 21; 23 ]);
+    (24, [ 24; 25 ]);
+    (26, [ 26 ]);
+    (27, [ 27 ]);
+    (28, [ 28 ]);
+    (29, [ 29 ]);
+    (30, [ 30 ]);
+    (50, [ 50; 51 ]);
   ]
 
 let rows_of table =
   let open LM.Joined in
   let out = ref [] in
   Q.scan table
-  |> Q.iter_rows (fun r -> out := (Row.get r osm_id, Row.get r ways, Row.get r lons, Row.get r lats, Row.get r cls) :: !out);
+  |> Q.iter_rows (fun r ->
+      out :=
+        ( Row.get r osm_id,
+          Row.get r ways,
+          Row.get r lons,
+          Row.get r lats,
+          Row.get r cls )
+        :: !out);
   List.sort compare !out
 
 let test_queries () =
-  check "scene: residential, primary, footway and coastline are distinct classes"
+  check
+    "scene: residential, primary, footway and coastline are distinct classes"
     (let c t = Style.classify Line t in
-     let l = [ c [ ("highway", "residential") ]; c [ ("highway", "primary") ]; c [ ("highway", "footway") ]; c [ ("natural", "coastline") ] ] in
-     List.for_all (fun x -> x >= 0) l && List.length (List.sort_uniq compare l) = 4)
+     let l =
+       [
+         c [ ("highway", "residential") ];
+         c [ ("highway", "primary") ];
+         c [ ("highway", "footway") ];
+         c [ ("natural", "coastline") ];
+       ]
+     in
+     List.for_all (fun x -> x >= 0) l
+     && List.length (List.sort_uniq compare l) = 4)
     "";
-  let lines = lines_table F.Lines.def (module F.Lines) scene and coastlines = lines_table F.Coastlines.def (module F.Coastlines) coast in
-  let tables = { Osm_render.Build.polygons = lines; lines; coastlines; sea = lines; points = lines } in
+  let lines = lines_table F.Lines.def (module F.Lines) scene
+  and coastlines = lines_table F.Coastlines.def (module F.Coastlines) coast in
+  let tables =
+    {
+      Osm_render.Build.polygons = lines;
+      lines;
+      coastlines;
+      sea = lines;
+      points = lines;
+    }
+  in
   let dir = Filename.temp_dir "osm-ng-line-merge-" "" in
-  Fun.protect ~finally:(fun () -> ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote dir))))
+  Fun.protect ~finally:(fun () ->
+      ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote dir))))
   @@ fun () ->
   let db = Db.create (Filename.concat dir "db") in
   let table, stats = LM.materialize db tables in
   let rows = rows_of table in
   let got = List.map (fun (id, ways, _, _, _) -> (id, ways)) rows in
   let want = List.sort compare expected_rows in
-  let show l = String.concat " " (List.map (fun (id, w) -> Printf.sprintf "%d[%s]" id (String.concat "," (List.map string_of_int w))) l) in
-  check "queries: chains as expected (T, X, bridge, tunnel, class change, loop, directions, duplicates, self-touching, closed, incomplete, coastline)"
-    (got = want) (Printf.sprintf "got %s\nwant %s" (show got) (show want));
+  let show l =
+    String.concat " "
+      (List.map
+         (fun (id, w) ->
+           Printf.sprintf "%d[%s]" id
+             (String.concat "," (List.map string_of_int w)))
+         l)
+  in
+  check
+    "queries: chains as expected (T, X, bridge, tunnel, class change, loop, \
+     directions, duplicates, self-touching, closed, incomplete, coastline)"
+    (got = want)
+    (Printf.sprintf "got %s\nwant %s" (show got) (show want));
   check "queries: stats"
-    (stats.lines = List.length scene + List.length coast && stats.rows = List.length want && stats.cycles = 1
-    && stats.chains = List.length (List.filter (fun (_, w) -> List.length w > 1) want)
-    && stats.joined = List.fold_left (fun a (_, w) -> if List.length w > 1 then a + List.length w else a) 0 want)
-    (Printf.sprintf "lines %d joined %d chains %d cycles %d rows %d" stats.lines stats.joined stats.chains stats.cycles stats.rows);
-  let geometry id = List.find (fun (i, _, _, _, _) -> i = id) rows |> fun (_, _, xs, ys, _) -> List.combine xs ys in
+    (stats.lines = List.length scene + List.length coast
+    && stats.rows = List.length want
+    && stats.cycles = 1
+    && stats.chains
+       = List.length (List.filter (fun (_, w) -> List.length w > 1) want)
+    && stats.joined
+       = List.fold_left
+           (fun a (_, w) -> if List.length w > 1 then a + List.length w else a)
+           0 want)
+    (Printf.sprintf "lines %d joined %d chains %d cycles %d rows %d" stats.lines
+       stats.joined stats.chains stats.cycles stats.rows);
+  let geometry id =
+    List.find (fun (i, _, _, _, _) -> i = id) rows |> fun (_, _, xs, ys, _) ->
+    List.combine xs ys
+  in
   check "queries: geometry of 18-19-20 (19 reversed), vertices shared once"
-    (geometry 18 = [ (50000, 0); (51000, 0); (52000, 0); (53000, 0) ]) "";
+    (geometry 18 = [ (50000, 0); (51000, 0); (52000, 0); (53000, 0) ])
+    "";
   check "queries: the loop comes back to its first vertex"
-    (geometry 15 = [ (40000, 0); (41000, 0); (40500, 1000); (40000, 0) ]) "";
+    (geometry 15 = [ (40000, 0); (41000, 0); (40500, 1000); (40000, 0) ])
+    "";
   check "queries: duplicates: 22 reversed, then 21, then 23"
-    (geometry 21 = [ (61000, 0); (60000, 0); (61000, 0); (62000, 0) ]) "";
+    (geometry 21 = [ (61000, 0); (60000, 0); (61000, 0); (62000, 0) ])
+    "";
   check "queries: self-touching way joined at its end only"
-    (geometry 24 = [ (70000, 0); (71000, 0); (72000, 0); (71500, 1000); (71000, 0); (71000, -1000) ]) "";
+    (geometry 24
+    = [
+        (70000, 0);
+        (71000, 0);
+        (72000, 0);
+        (71500, 1000);
+        (71000, 0);
+        (71000, -1000);
+      ])
+    "";
   (* Places. *)
   let places = Db.table db "render/line_chains" ~def:LM.Place.def in
   let p = ref [] in
-  Q.scan places |> Q.iter_rows (fun r -> let open LM.Place in p := (Row.get r way, Row.get r chain, Row.get r seq, Row.get r reversed, Row.get r cycle) :: !p);
-  check "queries: render/line_chains: 19 is the second of 18, reversed; the loop is a cycle"
-    (List.mem (19, 18, 1, true, false) !p && List.mem (17, 15, 2, false, true) !p && not (List.exists (fun (w, _, _, _, _) -> w = 3) !p))
+  Q.scan places
+  |> Q.iter_rows (fun r ->
+      let open LM.Place in
+      p :=
+        ( Row.get r way,
+          Row.get r chain,
+          Row.get r seq,
+          Row.get r reversed,
+          Row.get r cycle )
+        :: !p);
+  check
+    "queries: render/line_chains: 19 is the second of 18, reversed; the loop \
+     is a cycle"
+    (List.mem (19, 18, 1, true, false) !p
+    && List.mem (17, 15, 2, false, true) !p
+    && not (List.exists (fun (w, _, _, _, _) -> w = 3) !p))
     "";
   (* Domains: the same tables on 3 domains, with small parallel chunks. *)
   Config.set_domains 3;
@@ -294,9 +525,12 @@ let test_queries () =
   let utable_reused, ustats_reused = LM.materialize ~directed:false db tables in
   let urows_reused = rows_of utable_reused in
   let db_fresh = Db.create (Filename.concat dir "db_fresh") in
-  let utable_fresh, ustats_fresh = LM.materialize ~directed:false db_fresh tables in
+  let utable_fresh, ustats_fresh =
+    LM.materialize ~directed:false db_fresh tables
+  in
   check "queries: undirected reuse matches standalone undirected"
-    (rows_of utable_fresh = urows_reused && ustats_fresh = ustats_reused) ""
+    (rows_of utable_fresh = urows_reused && ustats_fresh = ustats_reused)
+    ""
 
 let () =
   test_pair ();

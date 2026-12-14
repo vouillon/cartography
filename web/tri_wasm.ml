@@ -12,18 +12,31 @@ let abi_version = 3
 let num i = Js.Unsafe.inject (Js.number_of_float (float_of_int i))
 
 let call (e : Js.Unsafe.any) name args : int =
-  int_of_float (Js.float_of_number (Js.Unsafe.meth_call e name args : Js.number Js.t))
+  int_of_float
+    (Js.float_of_number (Js.Unsafe.meth_call e name args : Js.number Js.t))
 
-let memory e : Typed_array.arrayBuffer Js.t = Js.Unsafe.get (Js.Unsafe.get e "memory") "buffer"
+let memory e : Typed_array.arrayBuffer Js.t =
+  Js.Unsafe.get (Js.Unsafe.get e "memory") "buffer"
 
 let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
   let wasm = Js.Unsafe.get Js.Unsafe.global "WebAssembly" in
-  Promise.of_any (Js.Unsafe.meth_call wasm "instantiate" [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
+  Promise.of_any
+    (Js.Unsafe.meth_call wasm "instantiate"
+       [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
   |> Promise.map (fun r ->
       let exports = Js.Unsafe.get (Js.Unsafe.get r "instance") "exports" in
       let v = call exports "td_version" [||] in
-      if v <> abi_version then failwith (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v abi_version);
-      { exports; in_bytes = 0; max_points = 0; max_indices = 0; max_features = 0 })
+      if v <> abi_version then
+        failwith
+          (Printf.sprintf "tricodec.wasm: interface version %d, expected %d" v
+             abi_version);
+      {
+        exports;
+        in_bytes = 0;
+        max_points = 0;
+        max_indices = 0;
+        max_features = 0;
+      })
 
 (* [n > k * l] without overflow (31-bit ints under wasm_of_ocaml). *)
 let over n k l = l < max_int / k && n > k * l
@@ -33,21 +46,35 @@ let over n k l = l < max_int / k && n > k * l
    bytes can hold, whatever the format (at most 8 points, 4 features and 12 indices per
    byte: [tricodec-rs/src/ffi.rs]), so that a hostile head cannot make the module
    reserve gigabytes; [td_reserve] checks the same. *)
-let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~indices =
+let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features
+    ~indices =
   let e = t.exports in
-  if points < 0 || features < 0 || indices < 0 || over points 8 len || over features 4 len || over indices 12 len then
+  if
+    points < 0 || features < 0 || indices < 0 || over points 8 len
+    || over features 4 len || over indices 12 len
+  then
     raise
       (Map_format.Container.Format_error
-         (Printf.sprintf "tricodec.wasm: %d points, %d features and %d indices for a chunk of %d bytes" points features indices len));
-  if len > t.in_bytes || points > t.max_points || indices > t.max_indices || features > t.max_features then begin
+         (Printf.sprintf
+            "tricodec.wasm: %d points, %d features and %d indices for a chunk \
+             of %d bytes"
+            points features indices len));
+  if
+    len > t.in_bytes || points > t.max_points || indices > t.max_indices
+    || features > t.max_features
+  then begin
     (* Reserve with some room, so that growing is rare. *)
     let in_bytes = max len t.in_bytes
     and max_points = max points t.max_points
     and max_indices = max indices t.max_indices
-    and max_features = max features t.max_features
-    in
-    if call e "td_reserve" [| num in_bytes; num max_points; num max_indices; num max_features |] <> 1 then
-      raise (Map_format.Container.Format_error "tricodec.wasm: td_reserve failed");
+    and max_features = max features t.max_features in
+    if
+      call e "td_reserve"
+        [| num in_bytes; num max_points; num max_indices; num max_features |]
+      <> 1
+    then
+      raise
+        (Map_format.Container.Format_error "tricodec.wasm: td_reserve failed");
     t.in_bytes <- in_bytes;
     t.max_points <- max_points;
     t.max_indices <- max_indices;
@@ -58,14 +85,23 @@ let run t (buf : Typed_array.arrayBuffer Js.t) ~pos ~len ~points ~features ~indi
   let dst = new%js Typed_array.uint8Array_inBuffer mem input len in
   dst##set_fromTypedArray (new%js Typed_array.uint8Array_inBuffer buf pos len) 0;
   let n = call e "td_decode" [| num len |] in
-  if n < 0 then raise (Map_format.Container.Format_error (Printf.sprintf "tricodec.wasm: decoding error %d" n));
+  if n < 0 then
+    raise
+      (Map_format.Container.Format_error
+         (Printf.sprintf "tricodec.wasm: decoding error %d" n));
   (mem, n)
 
 let index_view t mem n : Typed_array.arrayBufferView Js.t * bool =
   let e = t.exports in
   let out = call e "td_indices" [||] in
-  if call e "td_index_bytes" [||] = 4 then ((new%js Typed_array.uint32Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), true)
-  else ((new%js Typed_array.uint16Array_inBuffer mem out n :> Typed_array.arrayBufferView Js.t), false)
+  if call e "td_index_bytes" [||] = 4 then
+    ( (new%js Typed_array.uint32Array_inBuffer mem out n
+        :> Typed_array.arrayBufferView Js.t),
+      true )
+  else
+    ( (new%js Typed_array.uint16Array_inBuffer mem out n
+        :> Typed_array.arrayBufferView Js.t),
+      false )
 
 let decode t buf ~pos ~len ~points ~features ~indices =
   let mem, n = run t buf ~pos ~len ~points ~features ~indices in
@@ -85,10 +121,16 @@ let decode_v3 t buf ~pos ~len ~points ~features ~indices =
   if np <> points || n <> indices then
     raise
       (Map_format.Container.Format_error
-         (Printf.sprintf "tricodec.wasm: %d points and %d indices, expected %d and %d" np n points indices));
+         (Printf.sprintf
+            "tricodec.wasm: %d points and %d indices, expected %d and %d" np n
+            points indices));
   let view, wide = index_view t mem n in
   {
-    points = new%js Typed_array.float32Array_inBuffer mem (call t.exports "td_points" [||]) (2 * np);
+    points =
+      new%js Typed_array.float32Array_inBuffer
+        mem
+        (call t.exports "td_points" [||])
+        (2 * np);
     point_count = np;
     indices = view;
     index_count = n;

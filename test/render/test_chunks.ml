@@ -42,13 +42,15 @@ module Astring_contains = struct
 end
 
 let raises f =
-  match f () with
-  | _ -> false
-  | exception Container.Format_error _ -> true
+  match f () with _ -> false | exception Container.Format_error _ -> true
 
 let f32 a = Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout a
 let f64 a = Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout a
-let i32 a = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout (Array.map Int32.of_int a)
+
+let i32 a =
+  Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+    (Array.map Int32.of_int a)
+
 let src_of b = Container.source_of_string (Bytes.to_string b)
 let br = Map_pack.break
 
@@ -68,71 +70,146 @@ let synthetic_chunk () : Map_chunk.t =
     points = f32 [| 0.; 0.; 1.; 0.; 0.; 1.; 1.; 1.; 3.; 2.; br; br |];
     groups =
       [|
-        { cls = 2; bucket = 0; point_first = 0; point_count = 3; index_first = 0; index_count = 3; feature_first = 0;
-          feature_count = 1 };
-        { cls = 5; bucket = 1; point_first = 3; point_count = 3; index_first = 3; index_count = 0; feature_first = 1;
-          feature_count = 1 };
+        {
+          cls = 2;
+          bucket = 0;
+          point_first = 0;
+          point_count = 3;
+          index_first = 0;
+          index_count = 3;
+          feature_first = 0;
+          feature_count = 1;
+        };
+        {
+          cls = 5;
+          bucket = 1;
+          point_first = 3;
+          point_count = 3;
+          index_first = 3;
+          index_count = 0;
+          feature_first = 1;
+          feature_count = 1;
+        };
       |];
     coded = { topology = Tri_codec.topology w; bits = Tri_codec.bits w };
     feat_point = i32 [| 0; 3 |];
-    feat_info = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout [| info 2 0; info 5 1 |];
+    feat_info =
+      Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+        [| info 2 0; info 5 1 |];
     feat_id = f64 [| 42.; 1e10 |];
   }
 
 let arr a = Array.init (Bigarray.Array1.dim a) (Bigarray.Array1.get a)
 
 let same_chunk (a : Map_chunk.t) (b : Map_chunk.t) =
-  a.tier = b.tier && a.origin_x = b.origin_x && a.origin_y = b.origin_y && a.box = b.box
-  && arr a.points = arr b.points && a.groups = b.groups && a.coded = b.coded
-  && arr a.feat_point = arr b.feat_point && arr a.feat_info = arr b.feat_info && arr a.feat_id = arr b.feat_id
+  a.tier = b.tier && a.origin_x = b.origin_x && a.origin_y = b.origin_y
+  && a.box = b.box
+  && arr a.points = arr b.points
+  && a.groups = b.groups && a.coded = b.coded
+  && arr a.feat_point = arr b.feat_point
+  && arr a.feat_info = arr b.feat_info
+  && arr a.feat_id = arr b.feat_id
 
 let test_chunk_format () =
   let c = synthetic_chunk () in
   let b = Map_chunk.to_bytes c in
   let r = Map_chunk.read (src_of b) in
   check "chunk round trip" (same_chunk c r) "differs";
-  check "chunk rewrite identical" (Bytes.equal b (Map_chunk.to_bytes r)) "bytes differ";
+  check "chunk rewrite identical"
+    (Bytes.equal b (Map_chunk.to_bytes r))
+    "bytes differ";
   check "chunk decodes its triangle"
-    (match Tri_codec.decode r with U16 a -> arr a = [| 0; 1; 2 |] | U32 _ -> false)
+    (match Tri_codec.decode r with
+    | U16 a -> arr a = [| 0; 1; 2 |]
+    | U32 _ -> false)
     "differs";
   check "chunk round trip, no triangles"
-    (let c0 = { c with coded = { topology = ""; bits = "" };
-                groups = Array.map (fun (g : Map_chunk.group) -> { g with index_count = 0; index_first = 0 }) c.groups } in
-     same_chunk c0 (Map_chunk.read (src_of (Map_chunk.to_bytes c0))) && Map_chunk.triangle_count c0 = 0)
+    (let c0 =
+       {
+         c with
+         coded = { topology = ""; bits = "" };
+         groups =
+           Array.map
+             (fun (g : Map_chunk.group) ->
+               { g with index_count = 0; index_first = 0 })
+             c.groups;
+       }
+     in
+     same_chunk c0 (Map_chunk.read (src_of (Map_chunk.to_bytes c0)))
+     && Map_chunk.triangle_count c0 = 0)
     "differs";
   check "chunk feature info"
-    (Map_chunk.info_cls r.feat_info.{1} = 5 && Map_chunk.info_bucket r.feat_info.{1} = 1
-    && Map_chunk.info_osm_type r.feat_info.{1} = Way && not (Map_chunk.info_piece r.feat_info.{1}))
+    (Map_chunk.info_cls r.feat_info.{1} = 5
+    && Map_chunk.info_bucket r.feat_info.{1} = 1
+    && Map_chunk.info_osm_type r.feat_info.{1} = Way
+    && not (Map_chunk.info_piece r.feat_info.{1}))
     "";
-  let bad name c' = check ("chunk rejected: " ^ name) (raises (fun () -> Map_chunk.read (src_of (Map_chunk.to_bytes c')))) "accepted" in
-  bad "group ranges not contiguous" { c with groups = [| c.groups.(0); { (c.groups.(1)) with point_first = 4 } |] };
+  let bad name c' =
+    check
+      ("chunk rejected: " ^ name)
+      (raises (fun () -> Map_chunk.read (src_of (Map_chunk.to_bytes c'))))
+      "accepted"
+  in
+  bad "group ranges not contiguous"
+    {
+      c with
+      groups = [| c.groups.(0); { (c.groups.(1)) with point_first = 4 } |];
+    };
   bad "groups not sorted" { c with groups = [| c.groups.(1); c.groups.(0) |] };
   bad "index range not a multiple of 3"
-    { c with groups = [| { (c.groups.(0)) with index_count = 2 }; { (c.groups.(1)) with index_first = 2 } |] };
+    {
+      c with
+      groups =
+        [|
+          { (c.groups.(0)) with index_count = 2 };
+          { (c.groups.(1)) with index_first = 2 };
+        |];
+    };
   check "coded triangles beyond their feature rejected"
     (raises (fun () ->
          let w = Tri_codec.writer () in
-         ignore (Tri_codec.add_feature w [| 0; 1; 5 |] : Tri_codec.failure option);
-         Tri_codec.decode { c with coded = { topology = Tri_codec.topology w; bits = Tri_codec.bits w } }))
+         ignore
+           (Tri_codec.add_feature w [| 0; 1; 5 |] : Tri_codec.failure option);
+         Tri_codec.decode
+           {
+             c with
+             coded =
+               { topology = Tri_codec.topology w; bits = Tri_codec.bits w };
+           }))
     "accepted";
   (* Version 1 (explicit indices, rings: M6b, M6c) is refused, saying to rebuild. *)
   let v1 = Bytes.copy b in
   Bytes.set_int32_le v1 8 1l;
   check "chunk of format version 1 rejected, with a hint"
     (match Map_chunk.read (src_of v1) with
-     | _ -> false
-     | exception Container.Format_error m -> Astring_contains.has m "rebuild")
-    "accepted or no hint";  bad "feature class differs from its group"
-    { c with feat_info = Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout [| c.feat_info.{1}; c.feat_info.{1} |] };
-  check "chunk truncated rejected" (raises (fun () -> Map_chunk.read (src_of (Bytes.sub b 0 (Bytes.length b - 1))))) "accepted";
+    | _ -> false
+    | exception Container.Format_error m -> Astring_contains.has m "rebuild")
+    "accepted or no hint";
+  bad "feature class differs from its group"
+    {
+      c with
+      feat_info =
+        Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+          [| c.feat_info.{1}; c.feat_info.{1} |];
+    };
+  check "chunk truncated rejected"
+    (raises (fun () ->
+         Map_chunk.read (src_of (Bytes.sub b 0 (Bytes.length b - 1)))))
+    "accepted";
   let corrupt = Bytes.copy b in
   Bytes.set corrupt 3 'X';
-  check "chunk bad magic rejected" (raises (fun () -> Map_chunk.read (src_of corrupt))) "accepted";
+  check "chunk bad magic rejected"
+    (raises (fun () -> Map_chunk.read (src_of corrupt)))
+    "accepted";
   (* A chunk inside a larger buffer (a coalesced range): read through a sub-source. *)
   let file = Bytes.cat (Bytes.make 128 '\001') b in
   let sub = Container.sub_source (src_of file) ~pos:128 ~len:(Bytes.length b) in
-  check "chunk through a sub-source" (same_chunk c (Map_chunk.read sub)) "differs";
-  check "misaligned sub-source rejected" (raises (fun () -> Container.sub_source (src_of file) ~pos:100 ~len:10)) "accepted"
+  check "chunk through a sub-source"
+    (same_chunk c (Map_chunk.read sub))
+    "differs";
+  check "misaligned sub-source rejected"
+    (raises (fun () -> Container.sub_source (src_of file) ~pos:100 ~len:10))
+    "accepted"
 
 (* Tiers.clip_lines against Clip.line on every line, cell after cell over the lines'
    bounding box: random walks with long and short steps, axis-parallel steps, repeated
@@ -144,11 +221,14 @@ let test_chunk_format () =
 let test_chains () =
   let reference ?(directed = false) links =
     let open Line_merge in
-    let code way last = (2 * way) + Bool.to_int last and way_of e = e asr 1 and is_last e = e land 1 = 1 in
+    let code way last = (2 * way) + Bool.to_int last
+    and way_of e = e asr 1
+    and is_last e = e land 1 = 1 in
     let partner = Hashtbl.create 16 in
     let link e f =
       match Hashtbl.find_opt partner e with
-      | Some g when g <> f -> invalid_arg "Line_merge.chains: an end with two partners"
+      | Some g when g <> f ->
+          invalid_arg "Line_merge.chains: an end with two partners"
       | _ -> Hashtbl.replace partner e f
     in
     Array.iter
@@ -158,7 +238,10 @@ let test_chains () =
         link e f;
         link f e)
       links;
-    let ways = Hashtbl.fold (fun e _ acc -> way_of e :: acc) partner [] |> List.sort_uniq compare |> Array.of_list in
+    let ways =
+      Hashtbl.fold (fun e _ acc -> way_of e :: acc) partner []
+      |> List.sort_uniq compare |> Array.of_list
+    in
     let visited = Hashtbl.create 16 in
     let out = ref [] in
     let walk ~cycle w rev =
@@ -168,12 +251,17 @@ let test_chains () =
         members := (w, rev) :: !members;
         match Hashtbl.find_opt partner (code w (not rev)) with
         | None -> ()
-        | Some e -> if not (Hashtbl.mem visited (way_of e)) then go (way_of e) (is_last e)
+        | Some e ->
+            if not (Hashtbl.mem visited (way_of e)) then
+              go (way_of e) (is_last e)
       in
       go w rev;
       let members = List.rev !members in
       let chain = List.fold_left (fun m (w, _) -> min m w) max_int members in
-      List.iteri (fun seq (member, reversed) -> out := ({ member; chain; seq; reversed }, cycle) :: !out) members
+      List.iteri
+        (fun seq (member, reversed) ->
+          out := ({ member; chain; seq; reversed }, cycle) :: !out)
+        members
     in
     Array.iter
       (fun w ->
@@ -183,17 +271,26 @@ let test_chains () =
           if first_free then walk ~cycle:false w false
           else if last_free && not directed then walk ~cycle:false w true)
       ways;
-    Array.iter (fun w -> if not (Hashtbl.mem visited w) then walk ~cycle:true w false) ways;
+    Array.iter
+      (fun w -> if not (Hashtbl.mem visited w) then walk ~cycle:true w false)
+      ways;
     let a = Array.of_list !out in
-    Array.sort (fun ((p : place), _) ((q : place), _) -> compare p.member q.member) a;
+    Array.sort
+      (fun ((p : place), _) ((q : place), _) -> compare p.member q.member)
+      a;
     a
   in
-  let outcome f = match f () with r -> Ok r | exception Invalid_argument m -> Error m in
+  let outcome f =
+    match f () with r -> Ok r | exception Invalid_argument m -> Error m
+  in
   let rnd = Random.State.make [| 23 |] in
   let bad = ref 0 and faulty = ref 0 in
   for t = 1 to 3000 do
     let n = 1 + Random.State.int rnd 40 in
-    let ids = Array.init n (fun _ -> Random.State.int rnd (if t mod 2 = 0 then 60 else 1_000_000_000)) in
+    let ids =
+      Array.init n (fun _ ->
+          Random.State.int rnd (if t mod 2 = 0 then 60 else 1_000_000_000))
+    in
     let ends = Array.init (2 * n) (fun e -> (ids.(e / 2), e land 1 = 1)) in
     (* A random matching of the ends. *)
     for i = Array.length ends - 1 downto 1 do
@@ -213,15 +310,24 @@ let test_chains () =
     if t mod 10 = 0 && !links <> [] then begin
       incr faulty;
       let w, l, _, _ = List.hd !links in
-      links := (if Random.State.bool rnd then (w, l, w, not l) else (w, l, w + 1, false)) :: !links
+      links :=
+        (if Random.State.bool rnd then (w, l, w, not l) else (w, l, w + 1, false))
+        :: !links
     end;
-    let links = Array.of_list (List.rev !links) and directed = Random.State.bool rnd in
-    if outcome (fun () -> Line_merge.chains_with_cycles ~directed links) <> outcome (fun () -> reference ~directed links)
+    let links = Array.of_list (List.rev !links)
+    and directed = Random.State.bool rnd in
+    if
+      outcome (fun () -> Line_merge.chains_with_cycles ~directed links)
+      <> outcome (fun () -> reference ~directed links)
     then incr bad
   done;
   (* One long path and many short ones (France's largest group: a few million links). *)
   let n = 1_000_000 in
-  let links = Array.init (n - 1) (fun i -> if i mod 1000 = 999 then (3 * i, true, (3 * i) + 1, true) else ((3 * (i + 1)), false, 3 * i, true)) in
+  let links =
+    Array.init (n - 1) (fun i ->
+        if i mod 1000 = 999 then (3 * i, true, (3 * i) + 1, true)
+        else (3 * (i + 1), false, 3 * i, true))
+  in
   let t0 = Unix.gettimeofday () in
   let got = Line_merge.chains_with_cycles links in
   let t1 = Unix.gettimeofday () in
@@ -229,7 +335,8 @@ let test_chains () =
   let t2 = Unix.gettimeofday () in
   check
     (Printf.sprintf
-       "chains_with_cycles = the previous implementation (3000 random cases, %d faulty; %d links: %.2f s, before %.2f s)"
+       "chains_with_cycles = the previous implementation (3000 random cases, \
+        %d faulty; %d links: %.2f s, before %.2f s)"
        !faulty (n - 1) (t1 -. t0) (t2 -. t1))
     (!bad = 0 && got = want)
     (Printf.sprintf "%d cases differ" !bad)
@@ -244,10 +351,18 @@ let test_clip_lines () =
     let out = ref [] in
     for j = fd (mn ys) to fd (mx ys) do
       for i = fd (mn xs) to fd (mx xs) do
-        let r = { Spatial_geom.Clip.xmin = i * cell; xmax = (i + 1) * cell; ymin = j * cell; ymax = (j + 1) * cell } in
+        let r =
+          {
+            Spatial_geom.Clip.xmin = i * cell;
+            xmax = (i + 1) * cell;
+            ymin = j * cell;
+            ymax = (j + 1) * cell;
+          }
+        in
         let b = Geom.Builder.create () in
         List.iter (fun c -> Spatial_geom.Clip.line r c b) lines;
-        if Geom.Builder.num_parts b > 0 then out := Geom.Builder.multi_line b :: !out
+        if Geom.Builder.num_parts b > 0 then
+          out := Geom.Builder.multi_line b :: !out
       done
     done;
     List.rev !out
@@ -258,55 +373,84 @@ let test_clip_lines () =
     let cell = [| 7; 10; 100; 1000 |].(t mod 4) in
     let line () =
       let n = 1 + Random.State.int rnd 30 in
-      let x = ref (Random.State.int rnd (20 * cell) - (10 * cell)) and y = ref (Random.State.int rnd (20 * cell) - (10 * cell)) in
+      let x = ref (Random.State.int rnd (20 * cell) - (10 * cell))
+      and y = ref (Random.State.int rnd (20 * cell) - (10 * cell)) in
       Geom.Coords.of_list
         (List.init n (fun _ ->
              (* Steps of up to a few cells (the bounding box stays small for the reference). *)
-             let step = [| 0; 3; cell / 2; cell; 4 * cell |].(Random.State.int rnd 5) in
+             let step =
+               [| 0; 3; cell / 2; cell; 4 * cell |].(Random.State.int rnd 5)
+             in
              (match Random.State.int rnd 6 with
-             | 0 -> x := !x + Random.State.int rnd (2 * step + 1) - step
-             | 1 -> y := !y + Random.State.int rnd (2 * step + 1) - step
-             | 2 -> x := (!x / cell) * cell (* on a grid line *)
+             | 0 -> x := !x + Random.State.int rnd ((2 * step) + 1) - step
+             | 1 -> y := !y + Random.State.int rnd ((2 * step) + 1) - step
+             | 2 -> x := !x / cell * cell (* on a grid line *)
              | _ ->
-                 x := !x + Random.State.int rnd (2 * step + 1) - step;
-                 y := !y + Random.State.int rnd (2 * step + 1) - step);
+                 x := !x + Random.State.int rnd ((2 * step) + 1) - step;
+                 y := !y + Random.State.int rnd ((2 * step) + 1) - step);
              (!x, !y)))
     in
     let lines = List.init (1 + Random.State.int rnd 4) (fun _ -> line ()) in
-    let got = pieces (Tiers.clip_lines ~cell lines) and want = pieces (reference ~cell lines) in
+    let got = pieces (Tiers.clip_lines ~cell lines)
+    and want = pieces (reference ~cell lines) in
     total := !total + List.length want;
     if got <> want then incr bad
   done;
   check
-    (Printf.sprintf "clip_lines = Clip.line cell by cell (3000 random cases, %d cells with pieces)" !total)
+    (Printf.sprintf
+       "clip_lines = Clip.line cell by cell (3000 random cases, %d cells with \
+        pieces)"
+       !total)
     (!bad = 0)
     (Printf.sprintf "%d cases differ" !bad)
 
 let random_boxes rnd n ~spread ~size =
   Array.init n (fun _ ->
-      let x = Random.State.float rnd spread and y = Random.State.float rnd spread in
+      let x = Random.State.float rnd spread
+      and y = Random.State.float rnd spread in
       let w = Random.State.float rnd size and h = Random.State.float rnd size in
       { Map_chunk.min_x = x; min_y = y; max_x = x +. w; max_y = y +. h })
 
 let synthetic_manifest ~fanout ~counts =
   let rnd = Random.State.make [| 7 |] in
-  let chunks = ref [] and tiers = ref [] and nodes = ref [] and offset = ref 0. and first = ref 0 in
+  let chunks = ref []
+  and tiers = ref []
+  and nodes = ref []
+  and offset = ref 0.
+  and first = ref 0 in
   List.iteri
     (fun k n ->
-      let boxes = random_boxes rnd n ~spread:1000. ~size:(50. *. float (k + 1)) in
+      let boxes =
+        random_boxes rnd n ~spread:1000. ~size:(50. *. float (k + 1))
+      in
       Array.iter
         (fun box ->
           let length = 64 + Random.State.int rnd 1000 in
           chunks :=
-            { Map_manifest.offset = !offset; length; prefix = length; box; features = 1; points = 1; hash = String.make 16 'h';
-              tail_hash = Map_manifest.empty_hash Blake2b_128 }
+            {
+              Map_manifest.offset = !offset;
+              length;
+              prefix = length;
+              box;
+              features = 1;
+              points = 1;
+              hash = String.make 16 'h';
+              tail_hash = Map_manifest.empty_hash Blake2b_128;
+            }
             :: !chunks;
           offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
         boxes;
       nodes := Map_manifest.levels ~fanout boxes :: !nodes;
       tiers :=
-        { Map_manifest.min_zoom = float k; max_zoom = (if k = List.length counts - 1 then infinity else float (k + 1));
-          tolerance_m = 1.; grid_m = 2.; chunk_first = !first; chunk_count = n }
+        {
+          Map_manifest.min_zoom = float k;
+          max_zoom =
+            (if k = List.length counts - 1 then infinity else float (k + 1));
+          tolerance_m = 1.;
+          grid_m = 2.;
+          chunk_first = !first;
+          chunk_count = n;
+        }
         :: !tiers;
       first := !first + n)
     counts;
@@ -320,24 +464,59 @@ let synthetic_manifest ~fanout ~counts =
         (fun box ->
           let length = 64 + Random.State.int rnd 300 in
           chunks :=
-            { Map_manifest.offset = !offset; length; prefix = length; box; features = 3; points = 9; hash = String.make 16 'l';
-              tail_hash = Map_manifest.empty_hash Blake2b_128 }
+            {
+              Map_manifest.offset = !offset;
+              length;
+              prefix = length;
+              box;
+              features = 3;
+              points = 9;
+              hash = String.make 16 'l';
+              tail_hash = Map_manifest.empty_hash Blake2b_128;
+            }
             :: !chunks;
           offset := Float.of_int ((int_of_float !offset + length + 63) / 64 * 64))
         boxes;
       label_nodes := Map_manifest.levels ~fanout boxes :: !label_nodes;
-      label_tiers := { Map_manifest.label_first = !first; label_count = n } :: !label_tiers;
+      label_tiers :=
+        { Map_manifest.label_first = !first; label_count = n } :: !label_tiers;
       first := !first + n)
     counts;
   let style : Map_labels.style =
-    { name = "city"; placement = Point; size_px = 14.; bold = true; italic = false;
-      colour = { r = 0.25; g = 0.25; b = 0.25; a = 1. }; halo = { r = 1.; g = 1.; b = 1.; a = 0.75 }; halo_px = 1.5;
-      repeat_px = 200.; max_angle = 40.; padding_px = 2. }
+    {
+      name = "city";
+      placement = Point;
+      size_px = 14.;
+      bold = true;
+      italic = false;
+      colour = { r = 0.25; g = 0.25; b = 0.25; a = 1. };
+      halo = { r = 1.; g = 1.; b = 1.; a = 0.75 };
+      halo_px = 1.5;
+      repeat_px = 200.;
+      max_angle = 40.;
+      padding_px = 2.;
+    }
   in
-  let paint = { Map_pack.colour = { r = 1.; g = 0.5; b = 0.25; a = 1. }; width = { metres = 2.; min_px = 1.; max_px = 4. }; extra_px = 0.; min_zoom = 3.; fade_zoom = 3.25 } in
+  let paint =
+    {
+      Map_pack.colour = { r = 1.; g = 0.5; b = 0.25; a = 1. };
+      width = { metres = 2.; min_px = 1.; max_px = 4. };
+      extra_px = 0.;
+      min_zoom = 3.;
+      fade_zoom = 3.25;
+    }
+  in
   {
     Map_manifest.frame =
-      { origin_x = 1e6; origin_y = 5e6; min_x = -1.; min_y = -2.; max_x = 3.; max_y = 4.; units_per_metre = 1.5 };
+      {
+        origin_x = 1e6;
+        origin_y = 5e6;
+        min_x = -1.;
+        min_y = -2.;
+        max_x = 3.;
+        max_y = 4.;
+        units_per_metre = 1.5;
+      };
     background = { r = 0.9; g = 0.9; b = 0.9; a = 1. };
     classes = [| "a"; "b" |];
     layers =
@@ -351,7 +530,17 @@ let synthetic_manifest ~fanout ~counts =
     tiers = Array.of_list (List.rev !tiers);
     chunks = Array.of_list (List.rev !chunks);
     nodes = Array.of_list (List.rev !nodes);
-    label_classes = [| style; { style with name = "road"; placement = Line; bold = false; italic = true } |];
+    label_classes =
+      [|
+        style;
+        {
+          style with
+          name = "road";
+          placement = Line;
+          bold = false;
+          italic = true;
+        };
+      |];
     label_tiers = Array.of_list (List.rev !label_tiers);
     label_nodes = Array.of_list (List.rev !label_nodes);
     data = "x.chunks";
@@ -373,7 +562,12 @@ let as_format3 ?(content_hash = Map_manifest.Blake2b_128) (m : Map_manifest.t) =
       Array.mapi
         (fun i (c : Map_manifest.chunk) ->
           if Map_manifest.is_label_chunk m i then c
-          else { c with prefix = c.length - 1 - (i mod 7); tail_hash = String.make 16 (Char.chr (65 + (i mod 26))) })
+          else
+            {
+              c with
+              prefix = c.length - 1 - (i mod 7);
+              tail_hash = String.make 16 (Char.chr (65 + (i mod 26)));
+            })
         m.chunks;
   }
 
@@ -385,40 +579,94 @@ let test_manifest () =
   let r = Map_manifest.read (src_of b) in
   let paints_32 (l : Map_manifest.layer) =
     let p = l.paint in
-    { l with paint = { p with colour = { r = round32 p.colour.r; g = round32 p.colour.g; b = round32 p.colour.b; a = round32 p.colour.a };
-                              width = { metres = round32 p.width.metres; min_px = round32 p.width.min_px; max_px = round32 p.width.max_px };
-                              min_zoom = round32 p.min_zoom; fade_zoom = round32 p.fade_zoom } }
+    {
+      l with
+      paint =
+        {
+          p with
+          colour =
+            {
+              r = round32 p.colour.r;
+              g = round32 p.colour.g;
+              b = round32 p.colour.b;
+              a = round32 p.colour.a;
+            };
+          width =
+            {
+              metres = round32 p.width.metres;
+              min_px = round32 p.width.min_px;
+              max_px = round32 p.width.max_px;
+            };
+          min_zoom = round32 p.min_zoom;
+          fade_zoom = round32 p.fade_zoom;
+        };
+    }
   in
   check "manifest round trip"
-    (r.frame = m.frame && r.classes = m.classes && r.layers = Array.map paints_32 m.layers && r.tiers = m.tiers
-    && r.chunks = m.chunks && r.nodes = m.nodes && r.data = m.data && r.data_length = m.data_length
-    && r.buckets = m.buckets && r.layer_step = m.layer_step && r.label_tiers = m.label_tiers
-    && r.label_nodes = m.label_nodes && r.label_classes = m.label_classes)
+    (r.frame = m.frame && r.classes = m.classes
+    && r.layers = Array.map paints_32 m.layers
+    && r.tiers = m.tiers && r.chunks = m.chunks && r.nodes = m.nodes
+    && r.data = m.data
+    && r.data_length = m.data_length
+    && r.buckets = m.buckets
+    && r.layer_step = m.layer_step
+    && r.label_tiers = m.label_tiers
+    && r.label_nodes = m.label_nodes
+    && r.label_classes = m.label_classes)
     "differs";
-  check "manifest rewrite identical" (Bytes.equal b (Map_manifest.to_bytes r)) "";
+  check "manifest rewrite identical"
+    (Bytes.equal b (Map_manifest.to_bytes r))
+    "";
   Map_manifest.check_tree r;
-  check "manifest tree levels" (Array.map Array.length r.nodes.(3) = [| 75; 19; 5; 2 |]) "";
-  let bad_bytes name b' = check ("manifest rejected: " ^ name) (raises (fun () -> Map_manifest.read (src_of b'))) "accepted" in
+  check "manifest tree levels"
+    (Array.map Array.length r.nodes.(3) = [| 75; 19; 5; 2 |])
+    "";
+  let bad_bytes name b' =
+    check
+      ("manifest rejected: " ^ name)
+      (raises (fun () -> Map_manifest.read (src_of b')))
+      "accepted"
+  in
   let bad name m' = bad_bytes name (Map_manifest.to_bytes m') in
-  bad "overlapping chunks" { m with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.offset = 0. } else c) m.chunks };
+  bad "overlapping chunks"
+    {
+      m with
+      chunks =
+        Array.mapi
+          (fun i c -> if i = 2 then { c with Map_manifest.offset = 0. } else c)
+          m.chunks;
+    };
   bad "chunk beyond the data" { m with data_length = 64. };
   bad "layers not sorted" { m with layers = [| m.layers.(1); m.layers.(0) |] };
   bad "bad bucket" { m with layers = [| { (m.layers.(0)) with bucket = 2 } |] };
   bad "tree of the wrong size" { m with nodes = [| [||]; [||]; [||]; [||] |] };
-  bad "label tree of the wrong size" { m with label_nodes = [| [||]; [||]; [||]; [||] |] };
+  bad "label tree of the wrong size"
+    { m with label_nodes = [| [||]; [||]; [||]; [||] |] };
   bad "label tiers not after the geometry"
-    { m with label_tiers = Array.map (fun (lt : Map_manifest.label_tier) -> { lt with label_first = lt.label_first - 1 }) m.label_tiers };
+    {
+      m with
+      label_tiers =
+        Array.map
+          (fun (lt : Map_manifest.label_tier) ->
+            { lt with label_first = lt.label_first - 1 })
+          m.label_tiers;
+    };
   bad "label tiers missing" { m with label_tiers = [||]; label_nodes = [||] };
-  bad "label style of size 0" { m with label_classes = [| { (m.label_classes.(0)) with size_px = 0. } |] };
-  check "manifest truncated rejected" (raises (fun () -> Map_manifest.read (src_of (Bytes.sub b 0 (Bytes.length b - 8))))) "";
+  bad "label style of size 0"
+    { m with label_classes = [| { (m.label_classes.(0)) with size_px = 0. } |] };
+  check "manifest truncated rejected"
+    (raises (fun () ->
+         Map_manifest.read (src_of (Bytes.sub b 0 (Bytes.length b - 8)))))
+    "";
   List.iter
     (fun v ->
       let old = Bytes.copy b in
       Bytes.set_int32_le old 8 (Int32.of_int v);
-      check (Printf.sprintf "manifest of format version %d rejected, with a hint" v)
+      check
+        (Printf.sprintf "manifest of format version %d rejected, with a hint" v)
         (match Map_manifest.read (src_of old) with
-         | _ -> false
-         | exception Container.Format_error m -> Astring_contains.has m "rebuild")
+        | _ -> false
+        | exception Container.Format_error m -> Astring_contains.has m "rebuild")
         "accepted or no hint")
     [ 1; 2; 4 ];
   (* Format 6: the chunk format recorded; version 5 read as chunk format 2. Format 3:
@@ -427,7 +675,10 @@ let test_manifest () =
   let b3 = Map_manifest.to_bytes m3 in
   let r3 = Map_manifest.read (src_of b3) in
   check "manifest of format 3: version 7, records with prefix and tail hash"
-    (r3.chunk_format = 3 && Bytes.get_int32_le b3 8 = 7l && Bytes.get_int32_le b 8 = 6l && r3.chunks = m3.chunks
+    (r3.chunk_format = 3
+    && Bytes.get_int32_le b3 8 = 7l
+    && Bytes.get_int32_le b 8 = 6l
+    && r3.chunks = m3.chunks
     && Bytes.equal b3 (Map_manifest.to_bytes r3))
     "differs";
   (* Version 8: version 7 with SHA-256/128 hashes, the same sections; read back as such,
@@ -437,13 +688,22 @@ let test_manifest () =
   let r8 = Map_manifest.read (src_of b8) in
   let b8' = Bytes.copy b8 in
   Bytes.set_int32_le b8' 8 7l;
-  check "manifest of format 3, SHA-256/128: version 8, otherwise version 7's bytes"
-    (Bytes.get_int32_le b8 8 = 8l && r8.content_hash = Sha256_128 && r8.chunks = m8.chunks && Bytes.equal b8 (Map_manifest.to_bytes r8)
-    && Bytes.equal b8' b3 && r3.content_hash = Blake2b_128 && (Map_manifest.read (src_of b)).content_hash = Blake2b_128)
+  check
+    "manifest of format 3, SHA-256/128: version 8, otherwise version 7's bytes"
+    (Bytes.get_int32_le b8 8 = 8l
+    && r8.content_hash = Sha256_128
+    && r8.chunks = m8.chunks
+    && Bytes.equal b8 (Map_manifest.to_bytes r8)
+    && Bytes.equal b8' b3
+    && r3.content_hash = Blake2b_128
+    && (Map_manifest.read (src_of b)).content_hash = Blake2b_128)
     "differs";
   check "format 2 with SHA-256/128: not written"
-    ((match Map_manifest.to_bytes { m with content_hash = Sha256_128 } with _ -> false | exception Invalid_argument _ -> true)
-    && raises (fun () -> Map_manifest.check { m with content_hash = Sha256_128 }))
+    ((match Map_manifest.to_bytes { m with content_hash = Sha256_128 } with
+       | _ -> false
+       | exception Invalid_argument _ -> true)
+    && raises (fun () ->
+        Map_manifest.check { m with content_hash = Sha256_128 }))
     "accepted";
   (let b10 = Bytes.copy b8 in
    Bytes.set_int32_le b10 8 10l;
@@ -457,13 +717,27 @@ let test_manifest () =
   let m9 =
     let n = Array.length m8.chunks and nt = Array.length m8.tiers in
     let last = m8.chunks.(n - 1) in
-    let added = Array.init 3 (fun j -> { last with Map_manifest.offset = m8.data_length +. float (j * 1024); box = m8.chunks.(n - 1 - j).box }) in
+    let added =
+      Array.init 3 (fun j ->
+          {
+            last with
+            Map_manifest.offset = m8.data_length +. float (j * 1024);
+            box = m8.chunks.(n - 1 - j).box;
+          })
+    in
     {
       m8 with
       chunks = Array.append m8.chunks added;
       data_length = m8.data_length +. 3072.;
-      label_tiers = Array.append m8.label_tiers [| { Map_manifest.label_first = n; label_count = 3 } |];
-      label_nodes = Array.append m8.label_nodes [| Map_manifest.levels ~fanout:m8.fanout (Array.map (fun (c : Map_manifest.chunk) -> c.box) added) |];
+      label_tiers =
+        Array.append m8.label_tiers
+          [| { Map_manifest.label_first = n; label_count = 3 } |];
+      label_nodes =
+        Array.append m8.label_nodes
+          [|
+            Map_manifest.levels ~fanout:m8.fanout
+              (Array.map (fun (c : Map_manifest.chunk) -> c.box) added);
+          |];
       extras =
         {
           sets = [| { set_tier = nt - 1; set_min_zoom = 16.5 } |];
@@ -471,7 +745,8 @@ let test_manifest () =
             [|
               {
                 icon_name = "dot";
-                view = { Map_chunk.min_x = 0.; min_y = 0.; max_x = 15.; max_y = 15. };
+                view =
+                  { Map_chunk.min_x = 0.; min_y = 0.; max_x = 15.; max_y = 15. };
                 path = "M7.5 0A7.5 7.5 0 1 0 7.5 15A7.5 7.5 0 1 0 7.5 0Z";
                 icon_px = 15.;
                 icon_halo_px = 1.5;
@@ -485,55 +760,139 @@ let test_manifest () =
   let b9 = Map_manifest.to_bytes m9 in
   let r9 = Map_manifest.read (src_of b9) in
   let nt = Array.length m9.tiers and n8 = Array.length m8.chunks in
-  check "manifest of version 9: label sets and icons read back, rewrite identical"
-    (Bytes.get_int32_le b9 8 = 9l && r9.extras = m9.extras && r9.chunks = m9.chunks && r9.label_tiers = m9.label_tiers
-    && Bytes.equal b9 (Map_manifest.to_bytes r9) && r9.content_hash = Sha256_128)
+  check
+    "manifest of version 9: label sets and icons read back, rewrite identical"
+    (Bytes.get_int32_le b9 8 = 9l
+    && r9.extras = m9.extras && r9.chunks = m9.chunks
+    && r9.label_tiers = m9.label_tiers
+    && Bytes.equal b9 (Map_manifest.to_bytes r9)
+    && r9.content_hash = Sha256_128)
     "differs";
-  check "manifest of version 9: the label set's chunks: tier, label tier, search"
-    (Map_manifest.tier_of_chunk r9 n8 = nt - 1 && Map_manifest.label_tier_of_chunk r9 (n8 + 2) = nt
-    && Map_manifest.label_tiers_of r9 ~tier:(nt - 1) = [ nt - 1; nt ] && Map_manifest.label_tiers_of r9 ~tier:0 = [ 0 ]
-    && Map_manifest.label_tier_min_zoom r9 nt = 16.5 && Map_manifest.label_tier_min_zoom r9 0 = 0.
-    && List.sort compare (Map_manifest.search_labels r9 ~tier:nt { Map_chunk.min_x = -1e9; min_y = -1e9; max_x = 1e9; max_y = 1e9 }) = [ n8; n8 + 1; n8 + 2 ]
-    && Map_manifest.class_icon r9 1 = 0 && Map_manifest.class_icon r9 0 = -1 && Map_manifest.class_pass r9 1 = 1
-    && Map_manifest.class_icon m8 1 = -1 && Map_manifest.icons_of_classes m8 = None)
+  check
+    "manifest of version 9: the label set's chunks: tier, label tier, search"
+    (Map_manifest.tier_of_chunk r9 n8 = nt - 1
+    && Map_manifest.label_tier_of_chunk r9 (n8 + 2) = nt
+    && Map_manifest.label_tiers_of r9 ~tier:(nt - 1) = [ nt - 1; nt ]
+    && Map_manifest.label_tiers_of r9 ~tier:0 = [ 0 ]
+    && Map_manifest.label_tier_min_zoom r9 nt = 16.5
+    && Map_manifest.label_tier_min_zoom r9 0 = 0.
+    && List.sort compare
+         (Map_manifest.search_labels r9 ~tier:nt
+            { Map_chunk.min_x = -1e9; min_y = -1e9; max_x = 1e9; max_y = 1e9 })
+       = [ n8; n8 + 1; n8 + 2 ]
+    && Map_manifest.class_icon r9 1 = 0
+    && Map_manifest.class_icon r9 0 = -1
+    && Map_manifest.class_pass r9 1 = 1
+    && Map_manifest.class_icon m8 1 = -1
+    && Map_manifest.icons_of_classes m8 = None)
     "";
   check "manifest of version 9: paged, read back with its index"
-    (let p9, idx = Map_manifest.paginate ~page_chunks:1 ~digest:Map_digest.digest m9 ~index:"x.mapidx" in
+    (let p9, idx =
+       Map_manifest.paginate ~page_chunks:1 ~digest:Map_digest.digest m9
+         ~index:"x.mapidx"
+     in
      let rp = Map_manifest.read (src_of (Map_manifest.to_bytes p9)) in
-     Map_manifest.load_index ~digest:Map_digest.digest rp (Container.source_of_string idx);
-     Array.length rp.paging.pages > 0 && Map_manifest.complete rp && rp.extras = m9.extras && rp.chunks = m9.chunks
+     Map_manifest.load_index ~digest:Map_digest.digest rp
+       (Container.source_of_string idx);
+     Array.length rp.paging.pages > 0
+     && Map_manifest.complete rp && rp.extras = m9.extras
+     && rp.chunks = m9.chunks
      && Array.length rp.label_tiers = nt + 1)
     "";
   let with_extras f = { m9 with extras = f m9.extras } in
-  let with_icon f = with_extras (fun e -> { e with icons = Array.map f e.icons }) in
+  let with_icon f =
+    with_extras (fun e -> { e with icons = Array.map f e.icons })
+  in
   List.iter
-    (fun (name, path) -> bad ("version 9: icon path " ^ name) (with_icon (fun i -> { i with path })))
-    [ ("empty", ""); ("without a move first", "L0 0L1 1"); ("an argument short", "M0 0L1"); ("arc flag 2", "M0 0A1 1 0 2 0 3 3");
-      ("not a number", "M0 0Lx 1"); ("an unknown command", "M0 0B1 1"); ("a newline", "M0 0\nL1 1"); ("an exponent alone", "M0 0L1e 1") ];
+    (fun (name, path) ->
+      bad
+        ("version 9: icon path " ^ name)
+        (with_icon (fun i -> { i with path })))
+    [
+      ("empty", "");
+      ("without a move first", "L0 0L1 1");
+      ("an argument short", "M0 0L1");
+      ("arc flag 2", "M0 0A1 1 0 2 0 3 3");
+      ("not a number", "M0 0Lx 1");
+      ("an unknown command", "M0 0B1 1");
+      ("a newline", "M0 0\nL1 1");
+      ("an exponent alone", "M0 0L1e 1");
+    ];
   bad "version 9: icon size 0" (with_icon (fun i -> { i with icon_px = 0. }));
-  bad "version 9: empty view box" (with_icon (fun i -> { i with view = { i.view with max_x = i.view.min_x } }));
-  bad "version 9: two icons of one name" (with_extras (fun e -> { e with icons = Array.append e.icons e.icons }));
-  bad "version 9: a class's icon out of range" (with_extras (fun e -> { e with class_icon = [| -1; 1 |] }));
-  bad "version 9: second pass without an icon" (with_extras (fun e -> { e with class_icon = [| -1; -1 |] }));
-  bad "version 9: pass 2" (with_extras (fun e -> { e with class_pass = [| 0; 2 |] }));
-  bad "version 9: icons of fewer classes" (with_extras (fun e -> { e with class_icon = [| -1 |]; class_pass = [| 0 |] }));
-  bad "version 9: a label set of a tier out of range" (with_extras (fun e -> { e with sets = [| { set_tier = nt; set_min_zoom = 16.5 } |] }));
-  bad "version 9: a label set of zoom nan" (with_extras (fun e -> { e with sets = [| { set_tier = 0; set_min_zoom = nan } |] }));
-  bad "version 9: label tiers for no label set" (with_extras (fun e -> { e with sets = [||] }));
+  bad "version 9: empty view box"
+    (with_icon (fun i -> { i with view = { i.view with max_x = i.view.min_x } }));
+  bad "version 9: two icons of one name"
+    (with_extras (fun e -> { e with icons = Array.append e.icons e.icons }));
+  bad "version 9: a class's icon out of range"
+    (with_extras (fun e -> { e with class_icon = [| -1; 1 |] }));
+  bad "version 9: second pass without an icon"
+    (with_extras (fun e -> { e with class_icon = [| -1; -1 |] }));
+  bad "version 9: pass 2"
+    (with_extras (fun e -> { e with class_pass = [| 0; 2 |] }));
+  bad "version 9: icons of fewer classes"
+    (with_extras (fun e ->
+         { e with class_icon = [| -1 |]; class_pass = [| 0 |] }));
+  bad "version 9: a label set of a tier out of range"
+    (with_extras (fun e ->
+         { e with sets = [| { set_tier = nt; set_min_zoom = 16.5 } |] }));
+  bad "version 9: a label set of zoom nan"
+    (with_extras (fun e ->
+         { e with sets = [| { set_tier = 0; set_min_zoom = nan } |] }));
+  bad "version 9: label tiers for no label set"
+    (with_extras (fun e -> { e with sets = [||] }));
   check "version 9: label sets and icons on a map of format 2 refused"
-    (raises (fun () -> Map_manifest.check { m9 with chunk_format = 2; content_hash = Blake2b_128 })
-    && (match Map_manifest.version_of ~extras:true ~chunk_format:3 ~content_hash:Blake2b_128 () with
-        | _ -> false
-        | exception Invalid_argument _ -> true))
+    (raises (fun () ->
+         Map_manifest.check
+           { m9 with chunk_format = 2; content_hash = Blake2b_128 })
+    &&
+    match
+      Map_manifest.version_of ~extras:true ~chunk_format:3
+        ~content_hash:Blake2b_128 ()
+    with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
     "accepted";
   bad "chunk format 4" { m with chunk_format = 4 };
-  bad "format 3: a geometry prefix of the whole chunk" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = c.Map_manifest.length } else c) m3.chunks };
-  bad "format 3: a geometry prefix of 0 bytes" { m3 with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = 0 } else c) m3.chunks };
+  bad "format 3: a geometry prefix of the whole chunk"
+    {
+      m3 with
+      chunks =
+        Array.mapi
+          (fun i c ->
+            if i = 2 then { c with Map_manifest.prefix = c.Map_manifest.length }
+            else c)
+          m3.chunks;
+    };
+  bad "format 3: a geometry prefix of 0 bytes"
+    {
+      m3 with
+      chunks =
+        Array.mapi
+          (fun i c -> if i = 2 then { c with Map_manifest.prefix = 0 } else c)
+          m3.chunks;
+    };
   check "manifest rejected: format 2: a prefix shorter than the chunk (check)"
-    (raises (fun () -> Map_manifest.check { m with chunks = Array.mapi (fun i c -> if i = 2 then { c with Map_manifest.prefix = 1 } else c) m.chunks }))
+    (raises (fun () ->
+         Map_manifest.check
+           {
+             m with
+             chunks =
+               Array.mapi
+                 (fun i c ->
+                   if i = 2 then { c with Map_manifest.prefix = 1 } else c)
+                 m.chunks;
+           }))
     "accepted";
   (let lab = m3.label_tiers.(0).label_first in
-   bad "format 3: a label chunk with a prefix" { m3 with chunks = Array.mapi (fun i c -> if i = lab then { c with Map_manifest.prefix = 1 } else c) m3.chunks });
+   bad "format 3: a label chunk with a prefix"
+     {
+       m3 with
+       chunks =
+         Array.mapi
+           (fun i c ->
+             if i = lab then { c with Map_manifest.prefix = 1 } else c)
+           m3.chunks;
+     });
   (* A version 6 manifest of format 3 (chunks of the older layout): refused, saying to
      rebuild; version 7 with format 2: refused. *)
   (let with_format bytes version f =
@@ -545,29 +904,46 @@ let test_manifest () =
    in
    check "manifest version 6 of format 3 rejected, saying to rebuild"
      (match Map_manifest.read (src_of (with_format b 6 3.)) with
-      | _ -> false
-      | exception Container.Format_error msg -> Astring_contains.has msg "rebuild")
+     | _ -> false
+     | exception Container.Format_error msg ->
+         Astring_contains.has msg "rebuild")
      "accepted or no hint";
    bad_bytes "manifest version 7 of format 2" (with_format b3 7 2.);
    bad_bytes "manifest version 8 of format 2" (with_format b8 8 2.));
   (let v5 = Bytes.copy b in
    Bytes.set_int32_le v5 8 5l;
-   check "manifest of version 5 read with chunk format 2" ((Map_manifest.read (src_of v5)).chunk_format = 2) "not read");
+   check "manifest of version 5 read with chunk format 2"
+     ((Map_manifest.read (src_of v5)).chunk_format = 2)
+     "not read");
   (* Tree search against brute force, on random queries of all sizes. *)
   let rnd = Random.State.make [| 11 |] in
   let ok = ref true and hits = ref 0 in
   for _ = 1 to 2000 do
-    let q = (random_boxes rnd 1 ~spread:1100. ~size:(Random.State.float rnd 400.)).(0) in
+    let q =
+      (random_boxes rnd 1 ~spread:1100. ~size:(Random.State.float rnd 400.)).(0)
+    in
     for tier = 0 to 3 do
-      let a = Map_manifest.search r ~tier q and b = Map_manifest.brute_force r ~tier q in
+      let a = Map_manifest.search r ~tier q
+      and b = Map_manifest.brute_force r ~tier q in
       hits := !hits + List.length a;
       if a <> b then ok := false;
-      let a = Map_manifest.search_labels r ~tier q and b = Map_manifest.brute_force_labels r ~tier q in
+      let a = Map_manifest.search_labels r ~tier q
+      and b = Map_manifest.brute_force_labels r ~tier q in
       hits := !hits + List.length a;
-      if a <> b || List.exists (fun i -> not (Map_manifest.is_label_chunk r i) || Map_manifest.tier_of_chunk r i <> tier) a then ok := false
+      if
+        a <> b
+        || List.exists
+             (fun i ->
+               (not (Map_manifest.is_label_chunk r i))
+               || Map_manifest.tier_of_chunk r i <> tier)
+             a
+      then ok := false
     done
   done;
-  check (Printf.sprintf "tree search = brute force (2000 random boxes, %d hits)" !hits) !ok "differs"
+  check
+    (Printf.sprintf "tree search = brute force (2000 random boxes, %d hits)"
+       !hits)
+    !ok "differs"
 
 (* The Rust SHA-256 (Engine_kernels.Sha256, the content hash of manifest version 8)
    through its binding: FIPS 180-4 examples, the SHA extensions against the portable
@@ -575,24 +951,33 @@ let test_manifest () =
 let test_sha256 () =
   let module S = Engine_kernels.Sha256 in
   let hex = Digest.to_hex in
-  let h s = hex (String.sub (S.string s) 0 16) ^ hex (String.sub (S.string s) 16 16) in
-  check "SHA-256: FIPS 180-4 examples (\"\", abc, 448 and 896 bits, a million a)"
+  let h s =
+    hex (String.sub (S.string s) 0 16) ^ hex (String.sub (S.string s) 16 16)
+  in
+  check
+    "SHA-256: FIPS 180-4 examples (\"\", abc, 448 and 896 bits, a million a)"
     (h "" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    && h "abc" = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    && h "abc"
+       = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     && h "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
        = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-    && h "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    && h
+         "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
        = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
-    && h (String.make 1_000_000 'a') = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    && h (String.make 1_000_000 'a')
+       = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
     "";
-  let data = String.init 1000 (fun i -> Char.chr ((i * 7919) land 255)) in
-  check "SHA-256: substrings, accelerated = portable (every length to 300, every offset to 64)"
+  let data = String.init 1000 (fun i -> Char.chr (i * 7919 land 255)) in
+  check
+    "SHA-256: substrings, accelerated = portable (every length to 300, every \
+     offset to 64)"
     (List.for_all
        (fun len ->
          List.for_all
            (fun pos ->
              let d = S.substring data ~pos ~len in
-             d = S.substring_portable data ~pos ~len && d = S.string (String.sub data pos len))
+             d = S.substring_portable data ~pos ~len
+             && d = S.string (String.sub data pos len))
            [ 0; 1; 3; 17; 64 ])
        (List.init 301 Fun.id))
     "";
@@ -602,26 +987,39 @@ let test_sha256 () =
     && Map_digest.digest Sha256_128 "abc" = String.sub (S.string "abc") 0 16)
     "";
   check "SHA-256: out of bounds refused"
-    (match S.substring "abc" ~pos:2 ~len:2 with _ -> false | exception Invalid_argument _ -> true)
+    (match S.substring "abc" ~pos:2 ~len:2 with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
     "accepted"
 
 (* Pages (format 5): the large tiers' chunk records in an index file, loaded lazily. *)
 let test_pages () =
   let full = synthetic_manifest ~fanout:4 ~counts:[ 1; 4; 5; 300 ] in
-  let paged, index = Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full ~index:"x.mapidx" in
+  let paged, index =
+    Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full
+      ~index:"x.mapidx"
+  in
   check "pages: tiers above 16 chunks paged (level 2), the others inline"
-    (Array.to_list paged.paging.level = [ 0; 0; 0; 2 ] && Array.length paged.paging.pages > 0)
-    (Printf.sprintf "levels %s" (String.concat "," (List.map string_of_int (Array.to_list paged.paging.level))));
+    (Array.to_list paged.paging.level = [ 0; 0; 0; 2 ]
+    && Array.length paged.paging.pages > 0)
+    (Printf.sprintf "levels %s"
+       (String.concat ","
+          (List.map string_of_int (Array.to_list paged.paging.level))));
   let b = Map_manifest.to_bytes paged in
   let root () = Map_manifest.read (src_of b) in
   let r = root () in
-  check "pages: manifest smaller than with every chunk" (Bytes.length b < Bytes.length (Map_manifest.to_bytes full)) "";
-  check "pages: none loaded after reading" (not (Array.exists Fun.id r.paging.loaded)) "";
+  check "pages: manifest smaller than with every chunk"
+    (Bytes.length b < Bytes.length (Map_manifest.to_bytes full))
+    "";
+  check "pages: none loaded after reading"
+    (not (Array.exists Fun.id r.paging.loaded))
+    "";
   check "pages: rewrite identical" (Bytes.equal b (Map_manifest.to_bytes r)) "";
   let page_src j =
     let pg = r.paging.pages.(j) in
     let s = String.sub index (int_of_float pg.offset) pg.length in
-    if not (Map_manifest.page_hash_ok ~digest:Map_digest.digest r pg s) then check (Printf.sprintf "page %d hash" j) false "";
+    if not (Map_manifest.page_hash_ok ~digest:Map_digest.digest r pg s) then
+      check (Printf.sprintf "page %d hash" j) false "";
     Container.source_of_string s
   in
   (* Loading only the pages a query names gives the chunks the full manifest gives. *)
@@ -629,60 +1027,133 @@ let test_pages () =
   let ok = ref true and loaded_some = ref 0 in
   for _ = 1 to 300 do
     let r = root () in
-    let q = (random_boxes rnd 1 ~spread:1100. ~size:(Random.State.float rnd 300.)).(0) in
+    let q =
+      (random_boxes rnd 1 ~spread:1100. ~size:(Random.State.float rnd 300.)).(0)
+    in
     for tier = 0 to 3 do
-      List.iter (fun j -> incr loaded_some; Map_manifest.load_page r j (page_src j)) (Map_manifest.missing_pages r ~labels:false ~tier q);
-      List.iter (fun j -> Map_manifest.load_page r j (page_src j)) (Map_manifest.missing_pages r ~labels:true ~tier q);
-      if Map_manifest.missing_pages r ~labels:false ~tier q <> [] then ok := false;
-      if Map_manifest.search r ~tier q <> Map_manifest.search full ~tier q then ok := false;
-      if Map_manifest.search_labels r ~tier q <> Map_manifest.search_labels full ~tier q then ok := false
+      List.iter
+        (fun j ->
+          incr loaded_some;
+          Map_manifest.load_page r j (page_src j))
+        (Map_manifest.missing_pages r ~labels:false ~tier q);
+      List.iter
+        (fun j -> Map_manifest.load_page r j (page_src j))
+        (Map_manifest.missing_pages r ~labels:true ~tier q);
+      if Map_manifest.missing_pages r ~labels:false ~tier q <> [] then
+        ok := false;
+      if Map_manifest.search r ~tier q <> Map_manifest.search full ~tier q then
+        ok := false;
+      if
+        Map_manifest.search_labels r ~tier q
+        <> Map_manifest.search_labels full ~tier q
+      then ok := false
     done
   done;
-  check (Printf.sprintf "pages: the pages a query names suffice for it (300 queries, %d page loads)" !loaded_some) !ok "differs";
+  check
+    (Printf.sprintf
+       "pages: the pages a query names suffice for it (300 queries, %d page \
+        loads)"
+       !loaded_some)
+    !ok "differs";
   let r = root () in
-  Map_manifest.load_index ~digest:Map_digest.digest r (Container.source_of_string index);
-  check "pages: all loaded = every chunk" (Map_manifest.complete r && r.chunks = full.chunks && r.nodes = full.nodes && r.label_nodes = full.label_nodes) "";
+  Map_manifest.load_index ~digest:Map_digest.digest r
+    (Container.source_of_string index);
+  check "pages: all loaded = every chunk"
+    (Map_manifest.complete r && r.chunks = full.chunks && r.nodes = full.nodes
+    && r.label_nodes = full.label_nodes)
+    "";
   Map_manifest.check_tree r;
   (* Bad pages. *)
   let r = root () in
   let j = Array.length r.paging.pages - 1 in
   let pg = r.paging.pages.(j) in
   let s = String.sub index (int_of_float pg.offset) pg.length in
-  let rejected name s' = check ("page rejected: " ^ name) (raises (fun () -> Map_manifest.load_page r j (Container.source_of_string s'))) "accepted" in
-  rejected "another page's bytes" (String.sub index (int_of_float r.paging.pages.(0).offset) r.paging.pages.(0).length);
+  let rejected name s' =
+    check ("page rejected: " ^ name)
+      (raises (fun () ->
+           Map_manifest.load_page r j (Container.source_of_string s')))
+      "accepted"
+  in
+  rejected "another page's bytes"
+    (String.sub index
+       (int_of_float r.paging.pages.(0).offset)
+       r.paging.pages.(0).length);
   (* A chunk box moved (the first f64 of a box in the chunks section): its tree no longer matches. *)
-  let c = Container.read ~magic:Map_manifest.page_magic ~version:1 (* format 2 *) (Container.source_of_string s) in
+  let c =
+    Container.read ~magic:Map_manifest.page_magic ~version:1
+      (* format 2 *) (Container.source_of_string s)
+  in
   let e = Option.get (Container.find c "chunks") in
   let s' = Bytes.of_string s in
   Bytes.set_int64_le s' (e.offset + 16) (Int64.bits_of_float (-1e7));
   rejected "a chunk box changed" (Bytes.to_string s');
   rejected "truncated" (String.sub s 0 (String.length s - 8));
-  check "page hash rejects other bytes" (not (Map_manifest.page_hash_ok ~digest:Map_digest.digest r pg (Bytes.to_string s'))) "";
-  check "the page itself loads" (match Map_manifest.load_page r j (Container.source_of_string s) with () -> true | exception _ -> false) ""
-  ;
+  check "page hash rejects other bytes"
+    (not
+       (Map_manifest.page_hash_ok ~digest:Map_digest.digest r pg
+          (Bytes.to_string s')))
+    "";
+  check "the page itself loads"
+    (match Map_manifest.load_page r j (Container.source_of_string s) with
+    | () -> true
+    | exception _ -> false)
+    "";
   (* Format 3: pages of version 2, with the prefixes and tail hashes; a page of version 1
      refused. *)
   let full3 = as_format3 full in
-  let paged3, index3 = Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full3 ~index:"x.mapidx" in
+  let paged3, index3 =
+    Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full3
+      ~index:"x.mapidx"
+  in
   let r3 = Map_manifest.read (src_of (Map_manifest.to_bytes paged3)) in
-  Map_manifest.load_index ~digest:Map_digest.digest r3 (Container.source_of_string index3);
-  check "pages of format 3: all loaded = every chunk, prefixes and tail hashes kept" (Map_manifest.complete r3 && r3.chunks = full3.chunks) "";
+  Map_manifest.load_index ~digest:Map_digest.digest r3
+    (Container.source_of_string index3);
+  check
+    "pages of format 3: all loaded = every chunk, prefixes and tail hashes kept"
+    (Map_manifest.complete r3 && r3.chunks = full3.chunks)
+    "";
   (* Version 8: the same pages (version 2), hashed with SHA-256/128 in the manifest; a
      page hash of the other function refused. *)
   let full8 = as_format3 ~content_hash:Sha256_128 full in
-  let paged8, index8 = Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full8 ~index:"x.mapidx" in
+  let paged8, index8 =
+    Map_manifest.paginate ~page_chunks:16 ~digest:Map_digest.digest full8
+      ~index:"x.mapidx"
+  in
   let r8 = Map_manifest.read (src_of (Map_manifest.to_bytes paged8)) in
-  Map_manifest.load_index ~digest:Map_digest.digest r8 (Container.source_of_string index8);
+  Map_manifest.load_index ~digest:Map_digest.digest r8
+    (Container.source_of_string index8);
   let pg8 = paged8.paging.pages.(0) in
   let s8 = String.sub index8 (int_of_float pg8.offset) pg8.length in
-  check "pages of version 8: the index file of version 7's, SHA-256/128 page hashes, all loaded = every chunk"
+  check
+    "pages of version 8: the index file of version 7's, SHA-256/128 page \
+     hashes, all loaded = every chunk"
     (index8 = index3 && Map_manifest.complete r8 && r8.chunks = full8.chunks
     && pg8.hash = String.sub (Engine_kernels.Sha256.string s8) 0 16
     && pg8.hash <> paged3.paging.pages.(0).hash)
     "";
-  (let r8 = Map_manifest.read (src_of (Map_manifest.to_bytes { paged8 with paging = { paged8.paging with pages = Array.mapi (fun j (p : Map_manifest.page) -> if j = 0 then { p with hash = paged3.paging.pages.(0).hash } else p) paged8.paging.pages } })) in
+  (let r8 =
+     Map_manifest.read
+       (src_of
+          (Map_manifest.to_bytes
+             {
+               paged8 with
+               paging =
+                 {
+                   paged8.paging with
+                   pages =
+                     Array.mapi
+                       (fun j (p : Map_manifest.page) ->
+                         if j = 0 then
+                           { p with hash = paged3.paging.pages.(0).hash }
+                         else p)
+                       paged8.paging.pages;
+                 };
+             }))
+   in
    check "page of version 8 with a BLAKE2b-128 hash refused"
-     (raises (fun () -> Map_manifest.load_index ~digest:Map_digest.digest r8 (Container.source_of_string index8)))
+     (raises (fun () ->
+          Map_manifest.load_index ~digest:Map_digest.digest r8
+            (Container.source_of_string index8)))
      "accepted");
   let r3 = Map_manifest.read (src_of (Map_manifest.to_bytes paged3)) in
   let pg = r3.paging.pages.(0) in
@@ -690,31 +1161,67 @@ let test_pages () =
   check "page of format 3: version 2" (String.get_int32_le s3 8 = 2l) "";
   let v1 = Bytes.of_string s3 in
   Bytes.set_int32_le v1 8 1l;
-  check "page of format 3 and version 1 rejected" (raises (fun () -> Map_manifest.load_page r3 0 (src_of v1))) "accepted"
+  check "page of format 3 and version 1 rejected"
+    (raises (fun () -> Map_manifest.load_page r3 0 (src_of v1)))
+    "accepted"
 
 let test_policy () =
   let tiers = (synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ]).tiers in
-  let choose current zoom = Chunk_policy.choose_tier tiers ~current ~hysteresis:0.25 ~zoom in
-  check "tier for zoom" (List.map (fun z -> Chunk_policy.tier_for_zoom tiers ~zoom:z) [ -1.; 0.; 0.9; 1.; 2.5; 3.; 30. ] = [ 0; 0; 0; 1; 2; 3; 3 ]) "";
-  check "hysteresis keeps the tier near a boundary" (choose (Some 1) 2.2 = 1 && choose (Some 2) 1.8 = 2) "";
-  check "hysteresis lets go beyond the margin" (choose (Some 1) 2.3 = 2 && choose (Some 2) 1.7 = 1) "";
+  let choose current zoom =
+    Chunk_policy.choose_tier tiers ~current ~hysteresis:0.25 ~zoom
+  in
+  check "tier for zoom"
+    (List.map
+       (fun z -> Chunk_policy.tier_for_zoom tiers ~zoom:z)
+       [ -1.; 0.; 0.9; 1.; 2.5; 3.; 30. ]
+    = [ 0; 0; 0; 1; 2; 3; 3 ])
+    "";
+  check "hysteresis keeps the tier near a boundary"
+    (choose (Some 1) 2.2 = 1 && choose (Some 2) 1.8 = 2)
+    "";
+  check "hysteresis lets go beyond the margin"
+    (choose (Some 1) 2.3 = 2 && choose (Some 2) 1.7 = 1)
+    "";
   check "first view: no hysteresis" (choose None 2.1 = 2) "";
-  let r = Chunk_policy.coalesce ~max_gap:10 [ (200., 50, "c"); (0., 64, "a"); (64., 64, "b"); (260., 4, "d"); (1000., 8, "e") ] in
+  let r =
+    Chunk_policy.coalesce ~max_gap:10
+      [
+        (200., 50, "c");
+        (0., 64, "a");
+        (64., 64, "b");
+        (260., 4, "d");
+        (1000., 8, "e");
+      ]
+  in
   check "coalesce"
     (List.map (fun (x : _ Chunk_policy.range) -> (x.first, x.last, x.items)) r
-    = [ (0., 127., [ "a"; "b" ]); (200., 263., [ "c"; "d" ]); (1000., 1007., [ "e" ]) ])
+    = [
+        (0., 127., [ "a"; "b" ]);
+        (200., 263., [ "c"; "d" ]);
+        (1000., 1007., [ "e" ]);
+      ])
     "";
-  let r = Chunk_policy.coalesce ~max_length:100 ~max_gap:10 [ (0., 64, "a"); (64., 64, "b"); (128., 30, "c") ] in
+  let r =
+    Chunk_policy.coalesce ~max_length:100 ~max_gap:10
+      [ (0., 64, "a"); (64., 64, "b"); (128., 30, "c") ]
+  in
   check "coalesce, bounded length"
-    (List.map (fun (x : _ Chunk_policy.range) -> x.items) r = [ [ "a" ]; [ "b"; "c" ] ])
+    (List.map (fun (x : _ Chunk_policy.range) -> x.items) r
+    = [ [ "a" ]; [ "b"; "c" ] ])
     "";
   let module L = Chunk_policy.Lru in
   let l = L.create () in
-  List.iter (fun (k, b) -> L.add l k ~bytes:b) [ (1, 10); (2, 20); (3, 30); (4, 40) ];
+  List.iter
+    (fun (k, b) -> L.add l k ~bytes:b)
+    [ (1, 10); (2, 20); (3, 30); (4, 40) ];
   L.touch l 1;
   check "lru total" (L.bytes l = 100 && L.length l = 4) "";
-  check "lru victims, least recent first, skipping kept" (L.victims l ~limit:50 ~keep:(fun k -> k = 3) = [ 2; 4 ]) "";
-  check "lru nothing to evict under the limit" (L.victims l ~limit:100 ~keep:(fun _ -> false) = []) "";
+  check "lru victims, least recent first, skipping kept"
+    (L.victims l ~limit:50 ~keep:(fun k -> k = 3) = [ 2; 4 ])
+    "";
+  check "lru nothing to evict under the limit"
+    (L.victims l ~limit:100 ~keep:(fun _ -> false) = [])
+    "";
   L.remove l 2;
   check "lru remove" (L.bytes l = 80 && not (L.mem l 2)) ""
 
@@ -723,15 +1230,28 @@ let test_policy () =
 module Layering = Osm_render.Layering
 
 let test_layering () =
-  let cls name = Option.get (Array.find_index (fun (c : Style.style_class) -> c.name = name) Style.classes) in
-  let primary = cls "primary" and footway = cls "footway" and wood = cls "wood" in
+  let cls name =
+    Option.get
+      (Array.find_index
+         (fun (c : Style.style_class) -> c.name = name)
+         Style.classes)
+  in
+  let primary = cls "primary"
+  and footway = cls "footway"
+  and wood = cls "wood" in
   check "layering buckets"
     (List.map
        (fun (c, tags) -> Layering.bucket c tags)
        [
-         (primary, []); (primary, [ ("bridge", "yes") ]); (primary, [ ("bridge", "viaduct"); ("layer", "2") ]);
-         (primary, [ ("layer", "5") ]); (primary, [ ("layer", "-1"); ("tunnel", "yes") ]); (primary, [ ("bridge", "no") ]);
-         (footway, [ ("bridge", "yes") ]); (wood, [ ("layer", "1") ]); (primary, [ ("layer", "x") ]);
+         (primary, []);
+         (primary, [ ("bridge", "yes") ]);
+         (primary, [ ("bridge", "viaduct"); ("layer", "2") ]);
+         (primary, [ ("layer", "5") ]);
+         (primary, [ ("layer", "-1"); ("tunnel", "yes") ]);
+         (primary, [ ("bridge", "no") ]);
+         (footway, [ ("bridge", "yes") ]);
+         (wood, [ ("layer", "1") ]);
+         (primary, [ ("layer", "x") ]);
        ]
     = [ 0; 1; 2; 2; 0; 0; 1; 0; 0 ])
     "";
@@ -742,29 +1262,46 @@ let test_layering () =
     (List.map
        (fun (c, tags) -> (Layering.bucket c tags, Layering.oneway c tags))
        [
-         (primary, [ ("oneway", "yes") ]); (primary, [ ("oneway", "-1"); ("bridge", "yes") ]);
-         (primary, [ ("junction", "roundabout") ]); (primary, [ ("junction", "roundabout"); ("oneway", "no") ]);
-         (motorway, [ ("highway", "motorway") ]); (motorway, [ ("highway", "motorway_link"); ("oneway", "no") ]);
-         (primary, [ ("oneway", "reversible") ]); (footway, [ ("oneway", "yes") ]);
+         (primary, [ ("oneway", "yes") ]);
+         (primary, [ ("oneway", "-1"); ("bridge", "yes") ]);
+         (primary, [ ("junction", "roundabout") ]);
+         (primary, [ ("junction", "roundabout"); ("oneway", "no") ]);
+         (motorway, [ ("highway", "motorway") ]);
+         (motorway, [ ("highway", "motorway_link"); ("oneway", "no") ]);
+         (primary, [ ("oneway", "reversible") ]);
+         (footway, [ ("oneway", "yes") ]);
        ]
     = [ (4, 1); (5, -1); (4, 1); (0, 0); (4, 1); (0, 0); (0, 0); (0, 0) ])
     "";
   (* Every layer of a bucket-b road, path or railway comes after every layer of the
      lower buckets of those classes, and the casing of a class before its inline. *)
   let layers = Layering.layers () in
-  let pos f = List.filter_map Fun.id (Array.to_list (Array.mapi (fun i l -> if f l then Some i else None) layers)) in
+  let pos f =
+    List.filter_map Fun.id
+      (Array.to_list
+         (Array.mapi (fun i l -> if f l then Some i else None) layers))
+  in
   let ok = ref true in
   for b = 1 to Layering.levels - 1 do
     let level (l : Map_manifest.layer) = Map_manifest.level l.bucket in
-    let lower = pos (fun (l : Map_manifest.layer) -> Layering.layered l.cls && level l < b) in
-    let upper = pos (fun (l : Map_manifest.layer) -> Layering.layered l.cls && level l = b) in
-    if List.fold_left max min_int lower > List.fold_left min max_int upper then ok := false
+    let lower =
+      pos (fun (l : Map_manifest.layer) ->
+          Layering.layered l.cls && level l < b)
+    in
+    let upper =
+      pos (fun (l : Map_manifest.layer) ->
+          Layering.layered l.cls && level l = b)
+    in
+    if List.fold_left max min_int lower > List.fold_left min max_int upper then
+      ok := false
   done;
   Array.iteri
     (fun i (l : Map_manifest.layer) ->
       if l.pass = Inline then
         Array.iteri
-          (fun j (k : Map_manifest.layer) -> if k.pass = Casing && k.cls = l.cls && k.bucket = l.bucket && j > i then ok := false)
+          (fun j (k : Map_manifest.layer) ->
+            if k.pass = Casing && k.cls = l.cls && k.bucket = l.bucket && j > i
+            then ok := false)
           layers)
     layers;
   (* Arrows only for one-way buckets, after the inline of their class and bucket. *)
@@ -773,16 +1310,25 @@ let test_layering () =
       if l.pass = Arrows then begin
         if not (Map_manifest.oneway l.bucket) then ok := false;
         Array.iteri
-          (fun j (k : Map_manifest.layer) -> if k.pass = Inline && k.cls = l.cls && k.bucket = l.bucket && j > i then ok := false)
+          (fun j (k : Map_manifest.layer) ->
+            if k.pass = Inline && k.cls = l.cls && k.bucket = l.bucket && j > i
+            then ok := false)
           layers
       end)
     layers;
-  check "layering: one-way arrows only on one-way buckets" (Array.exists (fun (l : Map_manifest.layer) -> l.pass = Arrows) layers) "";
-  check "layering: higher levels drawn above, casings before inlines, arrows after" !ok "";
-  (* Tiers: the one-way bit only where arrows are drawn, levels only where casings are. *)
-  let tb max_zoom = List.map (Layering.tier_bucket ~max_zoom) [ 0; 1; 2; 4; 5; 6 ] in
+  check "layering: one-way arrows only on one-way buckets"
+    (Array.exists (fun (l : Map_manifest.layer) -> l.pass = Arrows) layers)
+    "";
   check
-    (Printf.sprintf "layering: tier buckets (arrows from %g, casings from %g)" Layering.arrow_zoom Layering.casing_zoom)
+    "layering: higher levels drawn above, casings before inlines, arrows after"
+    !ok "";
+  (* Tiers: the one-way bit only where arrows are drawn, levels only where casings are. *)
+  let tb max_zoom =
+    List.map (Layering.tier_bucket ~max_zoom) [ 0; 1; 2; 4; 5; 6 ]
+  in
+  check
+    (Printf.sprintf "layering: tier buckets (arrows from %g, casings from %g)"
+       Layering.arrow_zoom Layering.casing_zoom)
     (Layering.arrow_zoom = 16. && Layering.casing_zoom = 12.
     && tb infinity = [ 0; 1; 2; 4; 5; 6 ]
     && tb 14. = [ 0; 1; 1; 0; 1; 1 ]
@@ -797,9 +1343,14 @@ let ints = Type.(list int)
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
 let multi_polygon xs ys parts polygons =
-  { Geom.Multi_polygon.coords = Geom.Coords.of_arrays xs ys; rings = parts; polygons }
+  {
+    Geom.Multi_polygon.coords = Geom.Coords.of_arrays xs ys;
+    rings = parts;
+    polygons;
+  }
 
-let shape_area (_, xs, ys, parts, polygons) = Measure.multi_polygon_area_m2 (multi_polygon xs ys parts polygons)
+let shape_area (_, xs, ys, parts, polygons) =
+  Measure.multi_polygon_area_m2 (multi_polygon xs ys parts polygons)
 
 let shape_length (closed, xs, ys, parts, _) =
   let c = Geom.Coords.of_arrays xs ys in
@@ -814,15 +1365,24 @@ let shape_length (closed, xs, ys, parts, _) =
    bounds, ring validity, conservation by shattering. *)
 let check_transform name tables =
   let tiers = Tiers.defaults in
-  let worst_area = Array.make (Array.length tiers) 0. and short_rings = ref 0 and checked = ref 0 in
-  let cut_area_err = ref 0. and cut_len_err = ref 0. and cut = ref 0 and cut_outlines = ref 0 and outline_err = ref 0. in
+  let worst_area = Array.make (Array.length tiers) 0.
+  and short_rings = ref 0
+  and checked = ref 0 in
+  let cut_area_err = ref 0.
+  and cut_len_err = ref 0.
+  and cut = ref 0
+  and cut_outlines = ref 0
+  and outline_err = ref 0. in
   let vertices = Array.make (Array.length tiers) 0 and total = ref 0 in
   Tiers.classified tables
   |> Q.iter_rows (fun r ->
       let get n ty = Row.get r (col ~ty n) in
       let cls = get "cls" Type.int and closed = get "closed" Type.bool in
       let shape : Tiers.shape =
-        ( closed, Array.of_list (get "lons" ints), Array.of_list (get "lats" ints), Array.of_list (get "parts" ints),
+        ( closed,
+          Array.of_list (get "lons" ints),
+          Array.of_list (get "lats" ints),
+          Array.of_list (get "parts" ints),
           Array.of_list (get "polygons" ints) )
       in
       let _, xs, _, parts, _ = shape in
@@ -848,7 +1408,9 @@ let check_transform name tables =
                 incr checked;
                 let a0 = shape_area shape and a1 = shape_area s in
                 let bound = shape_length shape *. Tiers.tolerance_m tier in
-                if bound > 0. then worst_area.(k) <- Float.max worst_area.(k) (Float.abs (a1 -. a0) /. bound)
+                if bound > 0. then
+                  worst_area.(k) <-
+                    Float.max worst_area.(k) (Float.abs (a1 -. a0) /. bound)
             | _ -> ());
             if shattered && tier.tolerance_px = 0. then begin
               (* Cut points are rounded to the 1e-7 degree grid (half a unit, under 1 cm):
@@ -856,32 +1418,59 @@ let check_transform name tables =
                  2 cm per piece end (length). *)
               incr cut;
               let total f = List.fold_left (fun a p -> a +. f p) 0. pieces in
-              let ends = total (fun (_, _, _, parts, _) -> float (2 * (Array.length parts - 1))) in
+              let ends =
+                total (fun (_, _, _, parts, _) ->
+                    float (2 * (Array.length parts - 1)))
+              in
               if fill then
-                cut_area_err := Float.max !cut_area_err
-                    (Float.abs (total shape_area -. shape_area shape) /. (0.01 *. total shape_length))
+                cut_area_err :=
+                  Float.max !cut_area_err
+                    (Float.abs (total shape_area -. shape_area shape)
+                    /. (0.01 *. total shape_length))
               else if closed then begin
                 incr cut_outlines;
                 (* Outline-only areas are cut as lines: no ring left, length conserved. *)
-                if List.exists (fun (c, _, _, _, _) -> c) pieces then outline_err := infinity
-                else outline_err := Float.max !outline_err (Float.abs (total shape_length -. shape_length shape) /. (0.02 *. ends))
+                if List.exists (fun (c, _, _, _, _) -> c) pieces then
+                  outline_err := infinity
+                else
+                  outline_err :=
+                    Float.max !outline_err
+                      (Float.abs (total shape_length -. shape_length shape)
+                      /. (0.02 *. ends))
               end
-              else cut_len_err := Float.max !cut_len_err (Float.abs (total shape_length -. shape_length shape) /. (0.02 *. ends))
+              else
+                cut_len_err :=
+                  Float.max !cut_len_err
+                    (Float.abs (total shape_length -. shape_length shape)
+                    /. (0.02 *. ends))
             end
           end)
         tiers;
       ignore parts);
-  Printf.printf "     vertices: source %d, tiers %s\n" !total (String.concat " / " (Array.to_list (Array.map string_of_int vertices)));
-  check (name ^ ": no simplified ring with fewer than 3 vertices") (!short_rings = 0) (string_of_int !short_rings);
-  check (name ^ ": simplified areas within perimeter x tolerance")
+  Printf.printf "     vertices: source %d, tiers %s\n" !total
+    (String.concat " / " (Array.to_list (Array.map string_of_int vertices)));
+  check
+    (name ^ ": no simplified ring with fewer than 3 vertices")
+    (!short_rings = 0)
+    (string_of_int !short_rings);
+  check
+    (name ^ ": simplified areas within perimeter x tolerance")
     (Array.for_all (fun w -> w <= 1.) worst_area)
     (String.concat " " (Array.to_list (Array.map string_of_float worst_area)));
-  Printf.printf "     %d polygons simplified; worst |area change| / (perimeter x tolerance) per tier: %s\n" !checked
-    (String.concat " " (Array.to_list (Array.map (Printf.sprintf "%.3f") worst_area)));
-  check (name ^ ": shattering conserves area, length, outlines cut as lines")
+  Printf.printf
+    "     %d polygons simplified; worst |area change| / (perimeter x \
+     tolerance) per tier: %s\n"
+    !checked
+    (String.concat " "
+       (Array.to_list (Array.map (Printf.sprintf "%.3f") worst_area)));
+  check
+    (name ^ ": shattering conserves area, length, outlines cut as lines")
     (!cut_area_err <= 1. && !cut_len_err <= 1. && !outline_err <= 1.)
-    (Printf.sprintf "area %g length %g outline %g" !cut_area_err !cut_len_err !outline_err);
-  Printf.printf "     last tier: %d features shattered (%d outlines); worst error / rounding bound: area %.2f, length %.2f, outline %.2f\n"
+    (Printf.sprintf "area %g length %g outline %g" !cut_area_err !cut_len_err
+       !outline_err);
+  Printf.printf
+    "     last tier: %d features shattered (%d outlines); worst error / \
+     rounding bound: area %.2f, length %.2f, outline %.2f\n"
     !cut !cut_outlines !cut_area_err !cut_len_err !outline_err
 
 let tri_area (p : Map_chunk.float32s) i j k =
@@ -892,7 +1481,10 @@ let ring_area (p : Map_chunk.float32s) a n =
   let s = ref 0. in
   for i = 0 to n - 1 do
     let j = if i = n - 1 then a else a + i + 1 in
-    s := !s +. ((p.{2 * (a + i)} *. p.{(2 * j) + 1}) -. (p.{2 * j} *. p.{(2 * (a + i)) + 1}))
+    s :=
+      !s
+      +. ((p.{2 * (a + i)} *. p.{(2 * j) + 1})
+         -. (p.{2 * j} *. p.{(2 * (a + i)) + 1}))
   done;
   !s /. 2.
 
@@ -902,7 +1494,13 @@ let ring_area (p : Map_chunk.float32s) a n =
    expected place names in the expected tiers. *)
 let check_labels name (m : Map_manifest.t) src =
   let ok = ref true and detail = ref "" in
-  let fail fmt = Printf.ksprintf (fun s -> if !ok then detail := s; ok := false) fmt in
+  let fail fmt =
+    Printf.ksprintf
+      (fun s ->
+        if !ok then detail := s;
+        ok := false)
+      fmt
+  in
   let per_tier =
     Array.mapi
       (fun k (lt : Map_manifest.label_tier) ->
@@ -910,32 +1508,58 @@ let check_labels name (m : Map_manifest.t) src =
             let i = lt.label_first + j in
             let c = m.chunks.(i) in
             match
-              Map_labels.read_any ?icons:(Map_manifest.icons_of_classes m) ~inflate:Osm_render.Deflate.inflate_raw
-                (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+              Map_labels.read_any
+                ?icons:(Map_manifest.icons_of_classes m)
+                ~inflate:Osm_render.Deflate.inflate_raw
+                (Container.sub_source src ~pos:(int_of_float c.offset)
+                   ~len:c.length)
             with
             | l ->
                 (* Classes, icons, the tier (a label set's: its tier's) and the pass. *)
-                (try Map_manifest.check_labels m i l with Container.Format_error e -> fail "chunk %d: %s" i e);
-                if l.tier <> Map_manifest.label_tier_tier m k then fail "chunk %d: tier %d filed under %d" i l.tier k;
+                (try Map_manifest.check_labels m i l
+                 with Container.Format_error e -> fail "chunk %d: %s" i e);
+                if l.tier <> Map_manifest.label_tier_tier m k then
+                  fail "chunk %d: tier %d filed under %d" i l.tier k;
                 (* The manifest's box holds the chunk's and the reach of its texts. *)
-                if not (Map_chunk.contains c.box l.box) then fail "chunk %d: box not within the manifest's" i;
-                if Array.length l.labels <> c.features then fail "chunk %d: %d labels, manifest says %d" i (Array.length l.labels) c.features;
+                if not (Map_chunk.contains c.box l.box) then
+                  fail "chunk %d: box not within the manifest's" i;
+                if Array.length l.labels <> c.features then
+                  fail "chunk %d: %d labels, manifest says %d" i
+                    (Array.length l.labels) c.features;
                 for q = 0 to (Bigarray.Array1.dim l.points / 2) - 1 do
-                  let x = l.origin_x +. l.points.{2 * q} and y = l.origin_y +. l.points.{(2 * q) + 1} in
+                  let x = l.origin_x +. l.points.{2 * q}
+                  and y = l.origin_y +. l.points.{(2 * q) + 1} in
                   let b = l.box in
-                  if x < b.min_x -. 1e-3 || x > b.max_x +. 1e-3 || y < b.min_y -. 1e-3 || y > b.max_y +. 1e-3 then
-                    fail "chunk %d: point outside its box" i
+                  if
+                    x < b.min_x -. 1e-3
+                    || x > b.max_x +. 1e-3
+                    || y < b.min_y -. 1e-3
+                    || y > b.max_y +. 1e-3
+                  then fail "chunk %d: point outside its box" i
                 done;
                 l
             | exception Container.Format_error e ->
                 fail "chunk %d: %s" i e;
-                { Map_labels.tier = k; origin_x = 0.; origin_y = 0.; box = Map_chunk.empty_box; labels = [||]; points = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0 }))
+                {
+                  Map_labels.tier = k;
+                  origin_x = 0.;
+                  origin_y = 0.;
+                  box = Map_chunk.empty_box;
+                  labels = [||];
+                  points =
+                    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
+                }))
       m.label_tiers
   in
-  check (name ^ ": label chunks read and check, in their tier and box") !ok !detail;
+  check
+    (name ^ ": label chunks read and check, in their tier and box")
+    !ok !detail;
   ok := true;
   detail := "";
-  let dup_ids = ref 0 and zooms = ref 0 and dup_segments = ref 0 and segments = ref 0 in
+  let dup_ids = ref 0
+  and zooms = ref 0
+  and dup_segments = ref 0
+  and segments = ref 0 in
   Array.iteri
     (fun k chunks ->
       let tier = m.tiers.(Map_manifest.label_tier_tier m k) in
@@ -947,10 +1571,18 @@ let check_labels name (m : Map_manifest.t) src =
               let key = (b.osm_type, b.id, b.piece) in
               if Hashtbl.mem ids key then incr dup_ids;
               Hashtbl.replace ids key ();
-              if not (b.min_zoom < tier.max_zoom +. 0.5 && b.max_zoom > tier.min_zoom -. 0.5) then incr zooms;
+              if
+                not
+                  (b.min_zoom < tier.max_zoom +. 0.5
+                  && b.max_zoom > tier.min_zoom -. 0.5)
+              then incr zooms;
               if m.label_classes.(b.cls).placement = Line then
                 for q = b.point_first to b.point_first + b.point_count - 2 do
-                  let p q = (Float.round ((l.origin_x +. l.points.{2 * q}) *. 10.), Float.round ((l.origin_y +. l.points.{(2 * q) + 1}) *. 10.)) in
+                  let p q =
+                    ( Float.round ((l.origin_x +. l.points.{2 * q}) *. 10.),
+                      Float.round ((l.origin_y +. l.points.{(2 * q) + 1}) *. 10.)
+                    )
+                  in
                   let a = p q and c = p (q + 1) in
                   if a <> c then begin
                     let sk = (b.cls, b.text, min a c, max a c) in
@@ -962,25 +1594,58 @@ let check_labels name (m : Map_manifest.t) src =
             l.labels)
         chunks)
     per_tier;
-  check (name ^ ": label ids unique per tier") (!dup_ids = 0) (string_of_int !dup_ids);
-  check (name ^ ": label zooms meet their tier's") (!zooms = 0) (string_of_int !zooms);
-  check (Printf.sprintf "%s: no line segment twice for one class and text (%d segments, %d repeated)" name !segments !dup_segments) (!dup_segments = 0)
+  check
+    (name ^ ": label ids unique per tier")
+    (!dup_ids = 0) (string_of_int !dup_ids);
+  check
+    (name ^ ": label zooms meet their tier's")
+    (!zooms = 0) (string_of_int !zooms);
+  check
+    (Printf.sprintf
+       "%s: no line segment twice for one class and text (%d segments, %d \
+        repeated)"
+       name !segments !dup_segments)
+    (!dup_segments = 0)
     (Printf.sprintf "%d repeated" !dup_segments);
-  let counts = Array.map (List.fold_left (fun n (l : Map_labels.t) -> n + Array.length l.labels) 0) per_tier in
-  Printf.printf "     labels per tier: %s\n" (String.concat ", " (Array.to_list (Array.map string_of_int counts)));
+  let counts =
+    Array.map
+      (List.fold_left (fun n (l : Map_labels.t) -> n + Array.length l.labels) 0)
+      per_tier
+  in
+  Printf.printf "     labels per tier: %s\n"
+    (String.concat ", " (Array.to_list (Array.map string_of_int counts)));
   let has k text cls =
-    List.exists (fun (l : Map_labels.t) -> Array.exists (fun (b : Map_labels.label) -> b.text = text && m.label_classes.(b.cls).name = cls) l.labels) per_tier.(k)
+    List.exists
+      (fun (l : Map_labels.t) ->
+        Array.exists
+          (fun (b : Map_labels.label) ->
+            b.text = text && m.label_classes.(b.cls).name = cls)
+          l.labels)
+      per_tier.(k)
   in
   let expected =
     match name with
-    | "monaco" -> [ ("Monaco", "town", [ 1; 2; 3 ]); ("Monte-Carlo", "suburb", [ 2; 3 ]); ("Boulevard du Larvotto", "road_primary", [ 2; 3 ]) ]
-    | "liechtenstein" -> [ ("Vaduz", "town", [ 1; 2; 3 ]); ("Schaan", "town", [ 1; 2; 3 ]); ("Rhein", "river", [ 1; 2; 3 ]) ]
+    | "monaco" ->
+        [
+          ("Monaco", "town", [ 1; 2; 3 ]);
+          ("Monte-Carlo", "suburb", [ 2; 3 ]);
+          ("Boulevard du Larvotto", "road_primary", [ 2; 3 ]);
+        ]
+    | "liechtenstein" ->
+        [
+          ("Vaduz", "town", [ 1; 2; 3 ]);
+          ("Schaan", "town", [ 1; 2; 3 ]);
+          ("Rhein", "river", [ 1; 2; 3 ]);
+        ]
     | _ -> []
   in
   List.iter
     (fun (text, cls, tiers) ->
-      check (Printf.sprintf "%s: %s (%s) in tiers %s" name text cls (String.concat ", " (List.map string_of_int tiers)))
-        (List.for_all (fun k -> has k text cls) tiers) "")
+      check
+        (Printf.sprintf "%s: %s (%s) in tiers %s" name text cls
+           (String.concat ", " (List.map string_of_int tiers)))
+        (List.for_all (fun k -> has k text cls) tiers)
+        "")
     expected;
   (* Placement on the real labels of the last tier: deterministic under shuffling. *)
   let k = Array.length m.tiers - 1 in
@@ -993,18 +1658,35 @@ let check_labels name (m : Map_manifest.t) src =
             let line = st.placement = Line && b.point_count >= 2 in
             let n = if line then b.point_count else 1 in
             {
-              Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
-              width = 7. *. float (String.length b.text); height = st.size_px *. 1.5; padding = st.padding_px; repeat = st.repeat_px;
-              max_angle = st.max_angle; icon = 0.;
-              xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
-              ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
+              Label_place.priority = b.priority;
+              osm_type = b.osm_type;
+              id = b.id;
+              piece = b.piece;
+              cls = b.cls;
+              text = b.text;
+              line;
+              width = 7. *. float (String.length b.text);
+              height = st.size_px *. 1.5;
+              padding = st.padding_px;
+              repeat = st.repeat_px;
+              max_angle = st.max_angle;
+              icon = 0.;
+              xs =
+                Array.init n (fun q ->
+                    l.origin_x +. l.points.{2 * (b.point_first + q)});
+              ys =
+                Array.init n (fun q ->
+                    l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
             }))
       per_tier.(k)
     |> Array.of_list
   in
   let ppu = 256. *. (2. ** 17.) /. (2. *. Float.pi *. 6378137.) in
   let sign c (p : Label_place.placed array) =
-    Array.to_list p |> List.map (fun (q : Label_place.placed) -> (c.(q.cand).Label_place.id, c.(q.cand).piece, q.x, q.y)) |> List.sort compare
+    Array.to_list p
+    |> List.map (fun (q : Label_place.placed) ->
+        (c.(q.cand).Label_place.id, c.(q.cand).piece, q.x, q.y))
+    |> List.sort compare
   in
   let p = Label_place.place ~ppu cands in
   let rnd = Random.State.make [| 11 |] in
@@ -1015,14 +1697,24 @@ let check_labels name (m : Map_manifest.t) src =
     shuffled.(i) <- shuffled.(j);
     shuffled.(j) <- t
   done;
-  check (Printf.sprintf "%s: placement of tier %d at zoom 17 (%d of %d labels) independent of order" name k (Array.length p) (Array.length cands))
-    (sign cands p = sign shuffled (Label_place.place ~ppu shuffled)) "";
+  check
+    (Printf.sprintf
+       "%s: placement of tier %d at zoom 17 (%d of %d labels) independent of \
+        order"
+       name k (Array.length p) (Array.length cands))
+    (sign cands p = sign shuffled (Label_place.place ~ppu shuffled))
+    "";
   (* The chain (hysteresis) against a plain placement at each step's zoom, tier by tier:
      point labels the plain placement shows and the chain does not (hidden by labels
      kept from the steps below: the price of the hysteresis), at most 5% (or 3). *)
   Array.iteri
     (fun k chunks ->
-      let labels = List.concat_map (fun (l : Map_labels.t) -> List.map (fun b -> (l, b)) (Array.to_list l.labels)) chunks in
+      let labels =
+        List.concat_map
+          (fun (l : Map_labels.t) ->
+            List.map (fun b -> (l, b)) (Array.to_list l.labels))
+          chunks
+      in
       let cands =
         List.map
           (fun ((l : Map_labels.t), (b : Map_labels.label)) ->
@@ -1030,28 +1722,59 @@ let check_labels name (m : Map_manifest.t) src =
             let line = st.placement = Line && b.point_count >= 2 in
             let n = if line then b.point_count else 1 in
             {
-              Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
-              width = 7. *. float (String.length b.text); height = st.size_px *. 1.5; padding = st.padding_px; repeat = st.repeat_px;
-              max_angle = st.max_angle; icon = 0.;
-              xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
-              ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
+              Label_place.priority = b.priority;
+              osm_type = b.osm_type;
+              id = b.id;
+              piece = b.piece;
+              cls = b.cls;
+              text = b.text;
+              line;
+              width = 7. *. float (String.length b.text);
+              height = st.size_px *. 1.5;
+              padding = st.padding_px;
+              repeat = st.repeat_px;
+              max_angle = st.max_angle;
+              icon = 0.;
+              xs =
+                Array.init n (fun q ->
+                    l.origin_x +. l.points.{2 * (b.point_first + q)});
+              ys =
+                Array.init n (fun q ->
+                    l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
             })
           labels
         |> Array.of_list
       in
-      let zooms = Array.of_list (List.map (fun (_, (b : Map_labels.label)) -> (b.min_zoom, b.max_zoom)) labels) in
+      let zooms =
+        Array.of_list
+          (List.map
+             (fun (_, (b : Map_labels.label)) -> (b.min_zoom, b.max_zoom))
+             labels)
+      in
       let tier = m.tiers.(k) in
-      let base = tier.min_zoom -. 0.5 and top = Float.min (tier.max_zoom +. 0.3) 19. in
+      let base = tier.min_zoom -. 0.5
+      and top = Float.min (tier.max_zoom +. 0.3) 19. in
       if Array.length cands > 0 then begin
         let c = Label_place.chain ~base cands zooms in
         let shown = ref 0 and missed = ref 0 in
         for step = 0 to Label_place.level ~base top do
           let z = Label_place.step_zoom ~base step in
-          let chained = Option.get (Label_place.advance c step ~continue:(fun () -> true)) in
-          let elig = List.filter (fun i -> fst zooms.(i) < z +. Label_place.step && snd zooms.(i) > z) (List.init (Array.length cands) Fun.id) in
+          let chained =
+            Option.get (Label_place.advance c step ~continue:(fun () -> true))
+          in
+          let elig =
+            List.filter
+              (fun i ->
+                fst zooms.(i) < z +. Label_place.step && snd zooms.(i) > z)
+              (List.init (Array.length cands) Fun.id)
+          in
           let sub = Array.of_list (List.map (fun i -> cands.(i)) elig) in
-          let plain = Label_place.place ~ppu:(Mercator.pixels_per_unit ~zoom:z) sub in
-          let mem i = Array.exists (fun (q : Label_place.placed) -> q.cand = i) chained in
+          let plain =
+            Label_place.place ~ppu:(Mercator.pixels_per_unit ~zoom:z) sub
+          in
+          let mem i =
+            Array.exists (fun (q : Label_place.placed) -> q.cand = i) chained
+          in
           Array.iter
             (fun (q : Label_place.placed) ->
               let i = List.nth elig q.cand in
@@ -1062,9 +1785,12 @@ let check_labels name (m : Map_manifest.t) src =
             plain
         done;
         check
-          (Printf.sprintf "%s: tier %d, chain from zoom %.2f: %d of %d point labels of the plain placements hidden by kept ones" name k
-             base !missed !shown)
-          (!missed * 100 <= 5 * max 1 !shown || !missed <= 3) ""
+          (Printf.sprintf
+             "%s: tier %d, chain from zoom %.2f: %d of %d point labels of the \
+              plain placements hidden by kept ones"
+             name k base !missed !shown)
+          (!missed * 100 <= 5 * max 1 !shown || !missed <= 3)
+          ""
       end)
     (Array.sub per_tier 0 (Array.length m.tiers))
 
@@ -1078,69 +1804,113 @@ let check_labels name (m : Map_manifest.t) src =
      of the tests (the cells, the triangulator or the repair made worse otherwise), and
      none in the wood of the Grünewald (Luxembourg, relation 17875238), which square cells
      once painted over its clearings. *)
-let known_inexact = [ ("monaco", [| 0; 0; 0; 0 |]); ("liechtenstein", [| 0; 3; 0; 1 |]); ("luxembourg", [| 0; 40; 23; 10 |]) ]
+let known_inexact =
+  [
+    ("monaco", [| 0; 0; 0; 0 |]);
+    ("liechtenstein", [| 0; 3; 0; 1 |]);
+    ("luxembourg", [| 0; 40; 23; 10 |]);
+  ]
 
 let check_v3_rows name ~base db (m : Map_manifest.t) =
   let grunewald = ref 0 and grunewald_inexact = ref 0 in
   Array.iteri
     (fun k _ ->
       let g = { Tiers.frame = m.frame; quantum = Chunk_build.v3_quantum k } in
-      let side = Tiers.grid_cell g Tiers.defaults.(k) and cx, cy = Tiers.grid_cell_origin g in
+      let side = Tiers.grid_cell g Tiers.defaults.(k)
+      and cx, cy = Tiers.grid_cell_origin g in
       let fd a = if a >= 0 then a / side else -((-a + side - 1) / side) in
-      let pieces = ref 0 and outside = ref 0 and fills = ref 0 and inexact = ref 0 in
+      let pieces = ref 0
+      and outside = ref 0
+      and fills = ref 0
+      and inexact = ref 0 in
       let open Tiers.Feature in
       Q.scan (Db.table db (Printf.sprintf "render/tier%d" k) ~def)
       |> Q.iter_rows (fun r ->
-          let xs = Array.of_list (Row.get r lons) and ys = Array.of_list (Row.get r lats) in
+          let xs = Array.of_list (Row.get r lons)
+          and ys = Array.of_list (Row.get r lats) in
           if Row.get r piece > 0 then begin
             incr pieces;
-            let x0 = Array.fold_left min max_int xs and x1 = Array.fold_left max min_int xs in
-            let y0 = Array.fold_left min max_int ys and y1 = Array.fold_left max min_int ys in
-            if fd (x0 - cx) <> fd (x1 - cx - 1) && x1 > x0 || fd (y0 - cy) <> fd (y1 - cy - 1) && y1 > y0 then incr outside
+            let x0 = Array.fold_left min max_int xs
+            and x1 = Array.fold_left max min_int xs in
+            let y0 = Array.fold_left min max_int ys
+            and y1 = Array.fold_left max min_int ys in
+            if
+              (fd (x0 - cx) <> fd (x1 - cx - 1) && x1 > x0)
+              || (fd (y0 - cy) <> fd (y1 - cy - 1) && y1 > y0)
+            then incr outside
           end;
           let cls_ = Row.get r cls in
           if Row.get r closed && Style.has_fill cls_ then begin
             incr fills;
-            let parts_ = Array.of_list (Row.get r parts) and polys = Array.of_list (Row.get r polygons) in
+            let parts_ = Array.of_list (Row.get r parts)
+            and polys = Array.of_list (Row.get r polygons) in
             let t =
               match Row.get r fallback with
-              | [] -> Array.of_list (Build.triangles (Row.get r lons) (Row.get r lats) (Row.get r parts) (Row.get r polygons))
+              | [] ->
+                  Array.of_list
+                    (Build.triangles (Row.get r lons) (Row.get r lats)
+                       (Row.get r parts) (Row.get r polygons))
               | l -> Array.of_list l
             in
             let want = ref 0 in
             for p = 0 to Array.length polys - 2 do
               for q = polys.(p) to polys.(p + 1) - 1 do
-                let a = abs (Tiers.ring_area2 xs ys parts_.(q) (parts_.(q + 1) - parts_.(q))) in
+                let a =
+                  abs
+                    (Tiers.ring_area2 xs ys parts_.(q)
+                       (parts_.(q + 1) - parts_.(q)))
+                in
                 want := !want + if q = polys.(p) then a else -a
               done
             done;
             let got = ref 0 and cw = ref false in
             for j = 0 to (Array.length t / 3) - 1 do
-              let a = t.(3 * j) and b = t.((3 * j) + 1) and d = t.((3 * j) + 2) in
-              let o = ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) in
+              let a = t.(3 * j)
+              and b = t.((3 * j) + 1)
+              and d = t.((3 * j) + 2) in
+              let o =
+                ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a)))
+                - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a)))
+              in
               if o < 0 then cw := true;
               got := !got + o
             done;
             let bad = !cw || !got <> !want in
             if bad then incr inexact;
-            if Row.get r osm_type = "relation" && Row.get r osm_id = 17875238 then begin
+            if Row.get r osm_type = "relation" && Row.get r osm_id = 17875238
+            then begin
               incr grunewald;
               if bad then incr grunewald_inexact
             end
           end);
       check
-        (Printf.sprintf "%s: tier %d: square cells of %d grid units, each of the %d pieces in one cell" name k side !pieces)
-        (!outside = 0) (Printf.sprintf "%d pieces over two cells" !outside);
+        (Printf.sprintf
+           "%s: tier %d: square cells of %d grid units, each of the %d pieces \
+            in one cell"
+           name k side !pieces)
+        (!outside = 0)
+        (Printf.sprintf "%d pieces over two cells" !outside);
       match List.assoc_opt base known_inexact with
       | Some max ->
           check
-            (Printf.sprintf "%s: tier %d: %d fill rows not covered exactly of %d (at most %d)" name k !inexact !fills max.(k))
-            (!inexact <= max.(k)) ""
-      | None -> Printf.printf "     tier %d: %d fill rows not covered exactly of %d\n" k !inexact !fills)
+            (Printf.sprintf
+               "%s: tier %d: %d fill rows not covered exactly of %d (at most \
+                %d)"
+               name k !inexact !fills max.(k))
+            (!inexact <= max.(k))
+            ""
+      | None ->
+          Printf.printf "     tier %d: %d fill rows not covered exactly of %d\n"
+            k !inexact !fills)
     m.tiers;
   if !grunewald > 0 then
-    check (Printf.sprintf "%s: the Grünewald wood (relation 17875238) covered exactly in its %d rows" name !grunewald)
-      (!grunewald_inexact = 0) (Printf.sprintf "%d rows not" !grunewald_inexact)
+    check
+      (Printf.sprintf
+         "%s: the Grünewald wood (relation 17875238) covered exactly in its %d \
+          rows"
+         name !grunewald)
+      (!grunewald_inexact = 0)
+      (Printf.sprintf "%d rows not" !grunewald_inexact)
 
 (* The labels of the label chunks against the tier tables they come from
    (render/labels<k>): every row in exactly one chunk and nothing else there, its fields
@@ -1155,7 +1925,11 @@ let check_v3_rows name ~base db (m : Map_manifest.t) =
 let check_label_source name db (m : Map_manifest.t) src =
   let module T = Osm_render.Labels.Tier in
   let v3 = m.chunk_format = 3 in
-  let rows = ref 0 and missing = ref 0 and extra = ref 0 and differ = ref 0 and off = ref 0 in
+  let rows = ref 0
+  and missing = ref 0
+  and extra = ref 0
+  and differ = ref 0
+  and off = ref 0 in
   let max_d = ref 0. and max_resid = ref 0. and versions = ref [] in
   let inner_jumps = ref 0 and jump_cuts = ref 0 in
   Array.iteri
@@ -1163,30 +1937,46 @@ let check_label_source name db (m : Map_manifest.t) src =
       let h = Hashtbl.create 4096 in
       for i = lt.label_first to lt.label_first + lt.label_count - 1 do
         let c = m.chunks.(i) in
-        let s = Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length in
+        let s =
+          Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length
+        in
         let v = Map_labels.stored_version s in
         if not (List.mem v !versions) then versions := v :: !versions;
-        let ch = Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw s in
-        Array.iter (fun (l : Map_labels.label) -> Hashtbl.replace h (l.osm_type, l.id, l.piece) (i, ch, l)) ch.labels
+        let ch =
+          Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw s
+        in
+        Array.iter
+          (fun (l : Map_labels.label) ->
+            Hashtbl.replace h (l.osm_type, l.id, l.piece) (i, ch, l))
+          ch.labels
       done;
       let q = Chunk_build.v3_quantum k in
-      let zoom z = if z = infinity then z else Float.round (z *. 100.) /. 100. in
-      let margin = Chunk_build.jump_margin ~format_v3:false ~index:k Tiers.defaults.(k) in
+      let zoom z =
+        if z = infinity then z else Float.round (z *. 100.) /. 100.
+      in
+      let margin =
+        Chunk_build.jump_margin ~format_v3:false ~index:k Tiers.defaults.(k)
+      in
       let last = ref (-1) and run_box = ref (0., 0., 0., 0.) in
       Q.scan (Db.table db (Printf.sprintf "render/labels%d" k) ~def:T.def)
       |> Q.iter_rows (fun r ->
           incr rows;
-          let key = (Row.get r T.osm_type, float (Row.get r T.osm_id), Row.get r T.piece) in
+          let key =
+            (Row.get r T.osm_type, float (Row.get r T.osm_id), Row.get r T.piece)
+          in
           match Hashtbl.find_opt h key with
           | None -> incr missing
           | Some (i, (ch : Map_labels.t), (l : Map_labels.label)) ->
               Hashtbl.remove h key;
-              let lons = Array.of_list (Row.get r T.lons) and lats = Array.of_list (Row.get r T.lats) in
+              let lons = Array.of_list (Row.get r T.lons)
+              and lats = Array.of_list (Row.get r T.lats) in
               let rx, ry =
-                Osm_render.Labels.reach Tiers.defaults.(k) ~cls:(Row.get r T.cls) ~min_zoom:(Row.get r T.min_zoom)
+                Osm_render.Labels.reach Tiers.defaults.(k)
+                  ~cls:(Row.get r T.cls) ~min_zoom:(Row.get r T.min_zoom)
                   ~text:(Row.get r T.text)
               in
-              let xs = Array.map (Map_pack.x_of_lon m.frame) lons and ys = Array.map (Map_pack.y_of_lat m.frame) lats in
+              let xs = Array.map (Map_pack.x_of_lon m.frame) lons
+              and ys = Array.map (Map_pack.y_of_lat m.frame) lats in
               let box =
                 ( Array.fold_left Float.min infinity xs -. rx,
                   Array.fold_left Float.min infinity ys -. ry,
@@ -1199,10 +1989,14 @@ let check_label_source name db (m : Map_manifest.t) src =
                  if i <> !last then box
                  else
                    let x0, y0, x1, y1 = !run_box and a0, b0, a1, b1 = box in
-                   (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1));
+                   ( Float.min x0 a0,
+                     Float.min y0 b0,
+                     Float.max x1 a1,
+                     Float.max y1 b1 ));
               last := i;
               if
-                l.cls <> Row.get r T.cls || l.priority <> Row.get r T.priority
+                l.cls <> Row.get r T.cls
+                || l.priority <> Row.get r T.priority
                 || l.min_zoom <> zoom (Row.get r T.min_zoom)
                 || l.max_zoom <> zoom (Row.get r T.max_zoom)
                 || l.text <> Row.get r T.text
@@ -1212,17 +2006,32 @@ let check_label_source name db (m : Map_manifest.t) src =
                 Array.iteri
                   (fun j lon ->
                     let p = l.point_first + j in
-                    let fx = ch.points.{2 * p} and fy = ch.points.{(2 * p) + 1} in
+                    let fx = ch.points.{2 * p}
+                    and fy = ch.points.{(2 * p) + 1} in
                     let x = ch.origin_x +. fx and y = ch.origin_y +. fy in
-                    let sx = Map_pack.x_of_lon m.frame lon and sy = Map_pack.y_of_lat m.frame lats.(j) in
-                    let d = Float.max (Float.abs (x -. sx)) (Float.abs (y -. sy)) in
+                    let sx = Map_pack.x_of_lon m.frame lon
+                    and sy = Map_pack.y_of_lat m.frame lats.(j) in
+                    let d =
+                      Float.max (Float.abs (x -. sx)) (Float.abs (y -. sy))
+                    in
                     max_d := Float.max !max_d (if v3 then d /. (q /. 2.) else d);
-                    let rounding = 1e-3 +. (Float.max (Float.abs fx) (Float.abs fy) *. 6e-8) in
+                    let rounding =
+                      1e-3 +. (Float.max (Float.abs fx) (Float.abs fy) *. 6e-8)
+                    in
                     if v3 then begin
-                      let gx = Float.round (sx /. q) and gy = Float.round (sy /. q) in
-                      let resid = Float.max (Float.abs (x -. (gx *. q))) (Float.abs (y -. (gy *. q))) in
+                      let gx = Float.round (sx /. q)
+                      and gy = Float.round (sy /. q) in
+                      let resid =
+                        Float.max
+                          (Float.abs (x -. (gx *. q)))
+                          (Float.abs (y -. (gy *. q)))
+                      in
                       max_resid := Float.max !max_resid resid;
-                      if Float.round (x /. q) <> gx || Float.round (y /. q) <> gy || d > (q /. 2.) +. rounding then incr off
+                      if
+                        Float.round (x /. q) <> gx
+                        || Float.round (y /. q) <> gy
+                        || d > (q /. 2.) +. rounding
+                      then incr off
                     end
                     else if d > rounding then incr off)
                   lons);
@@ -1231,18 +2040,27 @@ let check_label_source name db (m : Map_manifest.t) src =
   let versions = List.sort compare !versions in
   check
     (Printf.sprintf
-       "%s: label chunks (version%s %s) hold the tier tables' labels exactly (%d rows; points: largest distance %.4f %s, float32 residual from the grid %.2e m)"
+       "%s: label chunks (version%s %s) hold the tier tables' labels exactly \
+        (%d rows; points: largest distance %.4f %s, float32 residual from the \
+        grid %.2e m)"
        name
        (if List.length versions > 1 then "s" else "")
        (String.concat ", " (List.map string_of_int versions))
-       !rows !max_d (if v3 then "half quanta" else "m") !max_resid)
+       !rows !max_d
+       (if v3 then "half quanta" else "m")
+       !max_resid)
     (!missing = 0 && !extra = 0 && !differ = 0 && !off = 0
-    && versions = if v3 then [ Map_labels.version_2 ] else [ Map_labels.version ])
-    (Printf.sprintf "%d missing, %d extra, %d differ, %d points off" !missing !extra !differ !off);
+    && versions
+       = if v3 then [ Map_labels.version_2 ] else [ Map_labels.version ])
+    (Printf.sprintf "%d missing, %d extra, %d differ, %d points off" !missing
+       !extra !differ !off);
   if v3 then begin
     check
-      (Printf.sprintf "%s: no jump inside a label chunk (%d label chunks end before one)" name !jump_cuts)
-      (!inner_jumps = 0) (Printf.sprintf "%d jumps inside label chunks" !inner_jumps);
+      (Printf.sprintf
+         "%s: no jump inside a label chunk (%d label chunks end before one)"
+         name !jump_cuts)
+      (!inner_jumps = 0)
+      (Printf.sprintf "%d jumps inside label chunks" !inner_jumps);
     (* The largest label chunk truncated anywhere, and corrupted: Format_error, never
        another exception. *)
     let lt = m.label_tiers.(Array.length m.label_tiers - 1) in
@@ -1251,8 +2069,14 @@ let check_label_source name db (m : Map_manifest.t) src =
       if m.chunks.(j).length > m.chunks.(!i).length then i := j
     done;
     let c = m.chunks.(!i) in
-    let s = (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length).sub_string ~pos:0 ~len:c.length in
-    let read s = Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw (Container.source_of_string s) in
+    let s =
+      (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
+        .sub_string ~pos:0 ~len:c.length
+    in
+    let read s =
+      Map_labels.read_any ~inflate:Osm_render.Deflate.inflate_raw
+        (Container.source_of_string s)
+    in
     let other = ref 0 and accepted = ref 0 in
     let try_ s =
       match read s with
@@ -1270,36 +2094,59 @@ let check_label_source name db (m : Map_manifest.t) src =
     for _ = 1 to 500 do
       let b = Bytes.of_string s in
       for _ = 1 to 1 + Random.State.int rnd 4 do
-        Bytes.set b (Random.State.int rnd c.length) (Char.chr (Random.State.int rnd 256))
+        Bytes.set b
+          (Random.State.int rnd c.length)
+          (Char.chr (Random.State.int rnd 256))
       done;
       try_ (Bytes.to_string b)
     done;
     check
-      (Printf.sprintf "%s: label chunk %d (%d bytes): every truncation rejected, 500 corruptions valid or Format_error (%d valid)"
-         name !i c.length (!accepted - truncated_accepted))
+      (Printf.sprintf
+         "%s: label chunk %d (%d bytes): every truncation rejected, 500 \
+          corruptions valid or Format_error (%d valid)"
+         name !i c.length
+         (!accepted - truncated_accepted))
       (truncated_accepted = 0 && !other = 0)
-      (Printf.sprintf "%d truncations accepted, %d other exceptions" truncated_accepted !other)
+      (Printf.sprintf "%d truncations accepted, %d other exceptions"
+         truncated_accepted !other)
   end
 
 let check_map ?(v3 = false) name db ~tables ~dir =
   let base = name in
-  let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
+  let manifest = Filename.concat dir (name ^ ".map")
+  and data = Filename.concat dir (name ^ ".chunks") in
   let name = if v3 then name ^ " (format v3)" else name in
   let c0 = Sys.time () in
   let options = { Chunk_build.default_options with format_v3 = v3 } in
   let m, stats = Chunk_build.build ~options db tables ~manifest ~data in
-  Printf.printf "     built in %.1f s CPU: %d chunks, %.2f MB\n" (Sys.time () -. c0) (Array.length m.chunks) (m.data_length /. 1048576.);
+  Printf.printf "     built in %.1f s CPU: %d chunks, %.2f MB\n"
+    (Sys.time () -. c0)
+    (Array.length m.chunks)
+    (m.data_length /. 1048576.);
   let file = read_file data in
   let src = Container.source_of_string file in
-  let m' = Map_manifest.read (Container.source_of_string (read_file manifest)) in
-  if m'.paging.index <> "" then Map_manifest.load_index ~digest:Map_digest.digest m' (Container.source_of_string (read_file (Filename.concat dir m'.paging.index)));
-  check (name ^ ": manifest read back, with its pages") (m'.chunks = m.chunks && m'.nodes = m.nodes && Map_manifest.complete m') "";
-  (try Map_manifest.check_tree m'; check (name ^ ": tree nodes bound their children") true ""
-   with Container.Format_error e -> check (name ^ ": tree nodes bound their children") false e);
+  let m' =
+    Map_manifest.read (Container.source_of_string (read_file manifest))
+  in
+  if m'.paging.index <> "" then
+    Map_manifest.load_index ~digest:Map_digest.digest m'
+      (Container.source_of_string
+         (read_file (Filename.concat dir m'.paging.index)));
+  check
+    (name ^ ": manifest read back, with its pages")
+    (m'.chunks = m.chunks && m'.nodes = m.nodes && Map_manifest.complete m')
+    "";
+  (try
+     Map_manifest.check_tree m';
+     check (name ^ ": tree nodes bound their children") true ""
+   with Container.Format_error e ->
+     check (name ^ ": tree nodes bound their children") false e);
   (* The geometry chunks (the label chunks follow them: check_labels). *)
   let n_geo = m.label_tiers.(0).label_first in
   let read (c : Map_manifest.chunk) =
-    let s = Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length in
+    let s =
+      Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length
+    in
     if v3 then Map_chunk_v3.to_chunk (Map_chunk_v3.read s) else Map_chunk.read s
   in
   let chunks = Array.map read (Array.sub m.chunks 0 n_geo) in
@@ -1307,21 +2154,33 @@ let check_map ?(v3 = false) name db ~tables ~dir =
      bounds of the points, the manifest's counts the chunk's, and no triangle of zero
      area (on the grid integers). *)
   if v3 then begin
-    let off_grid = ref 0 and boxes = ref 0 and counts = ref 0 and zero = ref 0 and n_points = ref 0 in
+    let off_grid = ref 0
+    and boxes = ref 0
+    and counts = ref 0
+    and zero = ref 0
+    and n_points = ref 0 in
     Array.iteri
       (fun i (c : Map_chunk.t) ->
         let q = Chunk_build.v3_quantum c.tier in
         let on_grid v = Float.abs (v -. Float.round v) < 1e-6 in
-        if not (on_grid (c.origin_x /. q) && on_grid (c.origin_y /. q)) then incr off_grid;
-        let gx = Array.make (Map_chunk.points c) 0 and gy = Array.make (Map_chunk.points c) 0 in
-        let x0 = ref max_int and y0 = ref max_int and x1 = ref min_int and y1 = ref min_int in
+        if not (on_grid (c.origin_x /. q) && on_grid (c.origin_y /. q)) then
+          incr off_grid;
+        let gx = Array.make (Map_chunk.points c) 0
+        and gy = Array.make (Map_chunk.points c) 0 in
+        let x0 = ref max_int
+        and y0 = ref max_int
+        and x1 = ref min_int
+        and y1 = ref min_int in
         for p = 0 to Map_chunk.points c - 1 do
           let x = c.points.{2 * p} and y = c.points.{(2 * p) + 1} in
           if not (Map_pack.is_break x) then begin
             incr n_points;
             (* The f32 point is (integer * q) rounded to f32 (2^-24 relative): within that of
                a multiple of q (a point off the grid would be up to half a quantum off). *)
-            let near v = Float.abs ((v /. q) -. Float.round (v /. q)) <= (Float.abs v *. 1.2e-7 /. q) +. 1e-9 in
+            let near v =
+              Float.abs ((v /. q) -. Float.round (v /. q))
+              <= (Float.abs v *. 1.2e-7 /. q) +. 1e-9
+            in
             if not (near x && near y) then incr off_grid;
             gx.(p) <- Float.to_int (Float.round ((c.origin_x +. x) /. q));
             gy.(p) <- Float.to_int (Float.round ((c.origin_y +. y) /. q));
@@ -1332,20 +2191,39 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           end
         done;
         let b = c.box in
-        if b.min_x <> float !x0 *. q || b.min_y <> float !y0 *. q || b.max_x <> float !x1 *. q || b.max_y <> float !y1 *. q then incr boxes;
+        if
+          b.min_x <> float !x0 *. q
+          || b.min_y <> float !y0 *. q
+          || b.max_x <> float !x1 *. q
+          || b.max_y <> float !y1 *. q
+        then incr boxes;
         let e = m.chunks.(i) in
-        if e.points <> Map_chunk.points c || e.features <> Bigarray.Array1.dim c.feat_point then incr counts;
+        if
+          e.points <> Map_chunk.points c
+          || e.features <> Bigarray.Array1.dim c.feat_point
+        then incr counts;
         let ind = Tri_codec.decode c in
-        for t = 0 to (Map_chunk.triangle_count c) - 1 do
+        for t = 0 to Map_chunk.triangle_count c - 1 do
           let v j = Map_chunk.index_get ind ((3 * t) + j) in
           let ax = gx.(v 0) and ay = gy.(v 0) in
-          if ((gx.(v 1) - ax) * (gy.(v 2) - ay)) - ((gx.(v 2) - ax) * (gy.(v 1) - ay)) = 0 then incr zero
+          if
+            ((gx.(v 1) - ax) * (gy.(v 2) - ay))
+            - ((gx.(v 2) - ax) * (gy.(v 1) - ay))
+            = 0
+          then incr zero
         done)
       chunks;
-    check (Printf.sprintf "%s: origins and points on the grid (%d points)" name !n_points) (!off_grid = 0) (string_of_int !off_grid);
-    check (name ^ ": chunk boxes are the bounds of the grid points; manifest counts") (!boxes = 0 && !counts = 0)
+    check
+      (Printf.sprintf "%s: origins and points on the grid (%d points)" name
+         !n_points)
+      (!off_grid = 0) (string_of_int !off_grid);
+    check
+      (name ^ ": chunk boxes are the bounds of the grid points; manifest counts")
+      (!boxes = 0 && !counts = 0)
       (Printf.sprintf "%d boxes, %d counts" !boxes !counts);
-    check (name ^ ": no triangle of zero area") (!zero = 0) (string_of_int !zero)
+    check
+      (name ^ ": no triangle of zero area")
+      (!zero = 0) (string_of_int !zero)
   end;
   (* Format 3: the hash of the geometry prefix, the tail's apart; the prefix is the one
      the chunk's own tables give. *)
@@ -1360,7 +2238,10 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           else
             let c = m.chunks.(t.chunk_first) in
             let o = int_of_float c.offset in
-            [ (o, c.prefix, c.hash); (o + c.prefix, c.length - c.prefix, c.tail_hash) ])
+            [
+              (o, c.prefix, c.hash);
+              (o + c.prefix, c.length - c.prefix, c.tail_hash);
+            ])
         (Array.to_list m.tiers)
       @
       let c = m.chunks.(m.label_tiers.(0).label_first) in
@@ -1370,7 +2251,8 @@ let check_map ?(v3 = false) name db ~tables ~dir =
     let ok =
       List.for_all
         (fun (pos, len, hash) ->
-          Out_channel.with_open_bin tmp (fun oc -> Out_channel.output_substring oc file pos len);
+          Out_channel.with_open_bin tmp (fun oc ->
+              Out_channel.output_substring oc file pos len);
           let ic = Unix.open_process_in ("sha256sum " ^ Filename.quote tmp) in
           let line = In_channel.input_all ic in
           ignore (Unix.close_process_in ic);
@@ -1378,24 +2260,39 @@ let check_map ?(v3 = false) name db ~tables ~dir =
         pieces
     in
     Sys.remove tmp;
-    check (Printf.sprintf "%s: chunk hashes = the first 32 hex digits of sha256sum (%d pieces)" name (List.length pieces)) ok ""
+    check
+      (Printf.sprintf
+         "%s: chunk hashes = the first 32 hex digits of sha256sum (%d pieces)"
+         name (List.length pieces))
+      ok ""
   end;
   check
-    (Printf.sprintf "%s: hashes are %s of the chunks' prefixes and tails (geometry and labels); manifest version %ld" name
-       (Map_manifest.content_hash_name kind) (String.get_int32_le (read_file manifest) 8))
+    (Printf.sprintf
+       "%s: hashes are %s of the chunks' prefixes and tails (geometry and \
+        labels); manifest version %ld"
+       name
+       (Map_manifest.content_hash_name kind)
+       (String.get_int32_le (read_file manifest) 8))
     (m.content_hash = kind && m'.content_hash = kind
     && String.get_int32_le (read_file manifest) 8 = if v3 then 8l else 6l)
     "";
-  check (name ^ ": the hashes are those of the chunks' prefixes and tails")
+  check
+    (name ^ ": the hashes are those of the chunks' prefixes and tails")
     (List.for_all
        (fun i ->
          let c = m.chunks.(i) in
          let o = int_of_float c.offset in
          Map_digest.substring kind file ~pos:o ~len:c.prefix = c.hash
-         && Map_digest.substring kind file ~pos:(o + c.prefix) ~len:(c.length - c.prefix) = c.tail_hash
-         && (c.prefix = c.length) = (m.chunk_format = 2 || Map_manifest.is_label_chunk m i)
-         && (m.chunk_format = 2 || Map_manifest.is_label_chunk m i
-            || Map_format.Map_chunk_v3.geometry_length (Container.source_of_string (String.sub file o c.length)) = c.prefix))
+         && Map_digest.substring kind file ~pos:(o + c.prefix)
+              ~len:(c.length - c.prefix)
+            = c.tail_hash
+         && c.prefix = c.length
+            = (m.chunk_format = 2 || Map_manifest.is_label_chunk m i)
+         && (m.chunk_format = 2
+            || Map_manifest.is_label_chunk m i
+            || Map_format.Map_chunk_v3.geometry_length
+                 (Container.source_of_string (String.sub file o c.length))
+               = c.prefix))
        (List.init (Array.length m.chunks) Fun.id))
     "";
   (* Boxes contain the geometry. *)
@@ -1410,26 +2307,48 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           (* Format v3's box is exact on the grid, the f32 points of to_chunk are not: each
              is off by up to half an f32 ulp of its value relative to the origin (2^-24
              relative; 1.6 mm in a tier-3 chunk 117 km tall). *)
-          let ex = if v3 then 1e-3 +. (Float.abs x *. 6e-8) else 0. and ey = if v3 then 1e-3 +. (Float.abs y *. 6e-8) else 0. in
+          let ex = if v3 then 1e-3 +. (Float.abs x *. 6e-8) else 0.
+          and ey = if v3 then 1e-3 +. (Float.abs y *. 6e-8) else 0. in
           let x = x +. c.origin_x and y = y +. c.origin_y in
-          if x < b.min_x -. ex || x > b.max_x +. ex || y < b.min_y -. ey || y > b.max_y +. ey then incr outside
+          if
+            x < b.min_x -. ex
+            || x > b.max_x +. ex
+            || y < b.min_y -. ey
+            || y > b.max_y +. ey
+          then incr outside
       done)
     chunks;
-  check (name ^ ": chunk boxes contain their points") (!outside = 0) (string_of_int !outside);
+  check
+    (name ^ ": chunk boxes contain their points")
+    (!outside = 0) (string_of_int !outside);
   (* The triangles (M6c: coded, decoded here by Tri_codec): per group, the same
      triangles, each wound the same way, as a triangulation computed again from the
      tier table's rows (Build.triangles, independently of the chunk builder), mapped to
      the chunk's points by the layout of Chunk_build.point_layout; and per class of the
      last tier, triangle area equal to ring area on the stored float32 points. *)
-  let differ = ref 0 and decode_errors = ref 0 and with_triangles = ref 0 and total_triangles = ref 0 in
+  let differ = ref 0
+  and decode_errors = ref 0
+  and with_triangles = ref 0
+  and total_triangles = ref 0 in
   let fallback_rows = ref 0 in
   let n = Style.count in
-  let tri = Array.make n 0. and tri_abs = Array.make n 0. and rings = Array.make n 0. in
+  let tri = Array.make n 0.
+  and tri_abs = Array.make n 0.
+  and rings = Array.make n 0. in
   let last = Array.length m.tiers - 1 in
-  let canonical a b d = if a <= b && a <= d then (a, b, d) else if b <= d then (b, d, a) else (d, a, b) in
+  let canonical a b d =
+    if a <= b && a <= d then (a, b, d)
+    else if b <= d then (b, d, a)
+    else (d, a, b)
+  in
   let check_chunk (c : Map_chunk.t) rows =
     (* The chunk's features: its rows, stably sorted by draw group, as Chunk_build.encode. *)
-    let rows = List.stable_sort (fun (c1, b1, _, _, _, _, _, _) (c2, b2, _, _, _, _, _, _) -> compare (c1, b1) (c2, b2)) rows in
+    let rows =
+      List.stable_sort
+        (fun (c1, b1, _, _, _, _, _, _) (c2, b2, _, _, _, _, _, _) ->
+          compare (c1, b1) (c2, b2))
+        rows
+    in
     let expected = Hashtbl.create 16 in
     let cursor = ref 0 in
     List.iter
@@ -1444,7 +2363,11 @@ let check_map ?(v3 = false) name db ~tables ~dir =
             incr cursor
           done;
           if closed && c.tier = last && Style.has_fill cls then
-            rings.(cls) <- rings.(cls) +. ring_area c.points at.(parts_a.(k)) (parts_a.(k + 1) - parts_a.(k));
+            rings.(cls) <-
+              rings.(cls)
+              +. ring_area c.points
+                   at.(parts_a.(k))
+                   (parts_a.(k + 1) - parts_a.(k));
           if closed then (if stroke then cursor := !cursor + 2) else incr cursor
         done;
         if closed && Style.has_fill cls then begin
@@ -1454,7 +2377,11 @@ let check_map ?(v3 = false) name db ~tables ~dir =
             incr fallback_rows;
             if not v3 then incr differ
           end;
-          let t = Array.of_list (if fallback <> [] then fallback else Build.triangles lons lats parts polygons) in
+          let t =
+            Array.of_list
+              (if fallback <> [] then fallback
+               else Build.triangles lons lats parts polygons)
+          in
           (* Format v3 drops the triangles of zero area (on the grid integers). *)
           let t =
             if not v3 then t
@@ -1462,17 +2389,26 @@ let check_map ?(v3 = false) name db ~tables ~dir =
               let xs = Array.of_list lons and ys = Array.of_list lats in
               let keep = ref [] in
               for j = (Array.length t / 3) - 1 downto 0 do
-                let a = t.(3 * j) and b = t.((3 * j) + 1) and d = t.((3 * j) + 2) in
-                if ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a))) - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a))) <> 0 then
-                  keep := a :: b :: d :: !keep
+                let a = t.(3 * j)
+                and b = t.((3 * j) + 1)
+                and d = t.((3 * j) + 2) in
+                if
+                  ((xs.(b) - xs.(a)) * (ys.(d) - ys.(a)))
+                  - ((xs.(d) - xs.(a)) * (ys.(b) - ys.(a)))
+                  <> 0
+                then keep := a :: b :: d :: !keep
               done;
               Array.of_list !keep
             end
           in
-          let l = Option.value ~default:[] (Hashtbl.find_opt expected (cls, bucket)) in
+          let l =
+            Option.value ~default:[] (Hashtbl.find_opt expected (cls, bucket))
+          in
           let l = ref l in
           for j = 0 to (Array.length t / 3) - 1 do
-            l := canonical at.(t.(3 * j)) at.(t.((3 * j) + 1)) at.(t.((3 * j) + 2)) :: !l
+            l :=
+              canonical at.(t.(3 * j)) at.(t.((3 * j) + 1)) at.(t.((3 * j) + 2))
+              :: !l
           done;
           Hashtbl.replace expected (cls, bucket) !l
         end)
@@ -1485,7 +2421,9 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           (fun (g : Map_chunk.group) ->
             let got =
               List.init (g.index_count / 3) (fun t ->
-                  let v j = Map_chunk.index_get ind (g.index_first + (3 * t) + j) in
+                  let v j =
+                    Map_chunk.index_get ind (g.index_first + (3 * t) + j)
+                  in
                   total_triangles := !total_triangles + 1;
                   if c.tier = last then begin
                     let a = tri_area c.points (v 0) (v 1) (v 2) in
@@ -1494,7 +2432,10 @@ let check_map ?(v3 = false) name db ~tables ~dir =
                   end;
                   canonical (v 0) (v 1) (v 2))
             in
-            let want = Option.value ~default:[] (Hashtbl.find_opt expected (g.cls, g.bucket)) in
+            let want =
+              Option.value ~default:[]
+                (Hashtbl.find_opt expected (g.cls, g.bucket))
+            in
             if List.sort compare got <> List.sort compare want then incr differ)
           c.groups
     | exception Container.Format_error e ->
@@ -1505,12 +2446,21 @@ let check_map ?(v3 = false) name db ~tables ~dir =
      Hilbert curve in Mercator); no row of a chunk but its first is a jump from the rows
      before it (Chunk_build.jump, on the rows' coordinates in the chunk), and the chunks
      cut at a jump short of the target size are counted. *)
-  let unsorted = ref 0 and bad_key = ref 0 and inner_jumps = ref 0 and jump_cuts = ref 0 in
+  let unsorted = ref 0
+  and bad_key = ref 0
+  and inner_jumps = ref 0
+  and jump_cuts = ref 0 in
   Array.iteri
     (fun k (tr : Map_manifest.tier) ->
-      let table = Db.table db (Printf.sprintf "render/tier%d" k) ~def:Tiers.Feature.def in
-      let next = ref tr.chunk_first and pending = ref [] and n_pending = ref 0 in
-      let margin = Chunk_build.jump_margin ~format_v3:v3 ~index:k Tiers.defaults.(k) in
+      let table =
+        Db.table db (Printf.sprintf "render/tier%d" k) ~def:Tiers.Feature.def
+      in
+      let next = ref tr.chunk_first
+      and pending = ref []
+      and n_pending = ref 0 in
+      let margin =
+        Chunk_build.jump_margin ~format_v3:v3 ~index:k Tiers.defaults.(k)
+      in
       let last_key = ref min_int and box = ref None in
       Q.scan table
       |> Q.iter_rows (fun r ->
@@ -1518,22 +2468,47 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           let key = Row.get r hilbert in
           if key < !last_key then incr unsorted;
           last_key := key;
-          if key <> Tiers.box_key (Row.get r min_lon) (Row.get r min_lat) (Row.get r max_lon) (Row.get r max_lat) then
-            incr bad_key;
-          let xs = List.map (fun x -> if v3 then float x else Map_pack.x_of_lon m.frame x) (Row.get r lons)
-          and ys = List.map (fun y -> if v3 then float y else Map_pack.y_of_lat m.frame y) (Row.get r lats) in
+          if
+            key
+            <> Tiers.box_key (Row.get r min_lon) (Row.get r min_lat)
+                 (Row.get r max_lon) (Row.get r max_lat)
+          then incr bad_key;
+          let xs =
+            List.map
+              (fun x -> if v3 then float x else Map_pack.x_of_lon m.frame x)
+              (Row.get r lons)
+          and ys =
+            List.map
+              (fun y -> if v3 then float y else Map_pack.y_of_lat m.frame y)
+              (Row.get r lats)
+          in
           let rb =
-            ( List.fold_left Float.min infinity xs, List.fold_left Float.min infinity ys,
-              List.fold_left Float.max neg_infinity xs, List.fold_left Float.max neg_infinity ys )
+            ( List.fold_left Float.min infinity xs,
+              List.fold_left Float.min infinity ys,
+              List.fold_left Float.max neg_infinity xs,
+              List.fold_left Float.max neg_infinity ys )
           in
           (match !box with
-          | Some b when Chunk_build.jump ~margin b rb -> if !n_pending > 0 then incr inner_jumps else incr jump_cuts
+          | Some b when Chunk_build.jump ~margin b rb ->
+              if !n_pending > 0 then incr inner_jumps else incr jump_cuts
           | _ -> ());
-          let union (x0, y0, x1, y1) (a0, b0, a1, b1) = (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1) in
-          box := Some (match !box with Some b when !n_pending > 0 -> union b rb | _ -> rb);
+          let union (x0, y0, x1, y1) (a0, b0, a1, b1) =
+            (Float.min x0 a0, Float.min y0 b0, Float.max x1 a1, Float.max y1 b1)
+          in
+          box :=
+            Some
+              (match !box with
+              | Some b when !n_pending > 0 -> union b rb
+              | _ -> rb);
           pending :=
-            ( Row.get r cls, Row.get r bucket, Row.get r closed, Row.get r lons, Row.get r lats, Row.get r parts,
-              Row.get r polygons, Row.get r fallback )
+            ( Row.get r cls,
+              Row.get r bucket,
+              Row.get r closed,
+              Row.get r lons,
+              Row.get r lats,
+              Row.get r parts,
+              Row.get r polygons,
+              Row.get r fallback )
             :: !pending;
           incr n_pending;
           if !n_pending = m.chunks.(!next).features then begin
@@ -1542,58 +2517,94 @@ let check_map ?(v3 = false) name db ~tables ~dir =
             n_pending := 0;
             incr next
           end);
-      if !n_pending <> 0 || !next <> tr.chunk_first + tr.chunk_count then incr differ)
+      if !n_pending <> 0 || !next <> tr.chunk_first + tr.chunk_count then
+        incr differ)
     m.tiers;
   check
-    (Printf.sprintf "%s: tier rows sorted by their key in Mercator; no jump inside a chunk (%d chunks end before one)" name !jump_cuts)
+    (Printf.sprintf
+       "%s: tier rows sorted by their key in Mercator; no jump inside a chunk \
+        (%d chunks end before one)"
+       name !jump_cuts)
     (!unsorted = 0 && !bad_key = 0 && !inner_jumps = 0)
-    (Printf.sprintf "%d rows out of order, %d keys not box_key, %d jumps inside chunks" !unsorted !bad_key !inner_jumps);
+    (Printf.sprintf
+       "%d rows out of order, %d keys not box_key, %d jumps inside chunks"
+       !unsorted !bad_key !inner_jumps);
   check
     (Printf.sprintf
-       "%s: decoded triangles = triangulation of the tier rows (or their fallback triangles, %d rows), per group (%d chunks \
-        with triangles, %d triangles)"
+       "%s: decoded triangles = triangulation of the tier rows (or their \
+        fallback triangles, %d rows), per group (%d chunks with triangles, %d \
+        triangles)"
        name !fallback_rows !with_triangles !total_triangles)
     (!differ = 0 && !decode_errors = 0 && !with_triangles > 0)
-    (Printf.sprintf "%d groups or chunks differ, %d chunks not decoded" !differ !decode_errors);
-  let total_r = Array.fold_left ( +. ) 0. rings and total_t = Array.fold_left ( +. ) 0. tri in
+    (Printf.sprintf "%d groups or chunks differ, %d chunks not decoded" !differ
+       !decode_errors);
+  let total_r = Array.fold_left ( +. ) 0. rings
+  and total_t = Array.fold_left ( +. ) 0. tri in
   let total_abs = Array.fold_left ( +. ) 0. tri_abs in
   for c = 0 to n - 1 do
     if rings.(c) > 0. then
-      Printf.printf "     %-16s rings %14.1f  triangles %+.1e  |triangles| %+.1e (relative, Mercator m2)\n" (Style.name c) rings.(c)
-        ((tri.(c) -. rings.(c)) /. rings.(c)) ((tri_abs.(c) -. rings.(c)) /. rings.(c))
+      Printf.printf
+        "     %-16s rings %14.1f  triangles %+.1e  |triangles| %+.1e \
+         (relative, Mercator m2)\n"
+        (Style.name c) rings.(c)
+        ((tri.(c) -. rings.(c)) /. rings.(c))
+        ((tri_abs.(c) -. rings.(c)) /. rings.(c))
   done;
   (* Polygons the triangulation covers only partly (degenerate input, see test_render)
      lose a little area; overlapping triangles would add some. *)
-  check (name ^ ": last tier: triangle area = ring area (rel. 1e-3)")
-    (Float.abs (total_t -. total_r) <= 1e-3 *. total_r && total_abs -. total_r <= 1e-3 *. total_r)
-    (Printf.sprintf "rings %.1f triangles %.1f |triangles| %.1f" total_r total_t total_abs);
+  check
+    (name ^ ": last tier: triangle area = ring area (rel. 1e-3)")
+    (Float.abs (total_t -. total_r) <= 1e-3 *. total_r
+    && total_abs -. total_r <= 1e-3 *. total_r)
+    (Printf.sprintf "rings %.1f triangles %.1f |triangles| %.1f" total_r total_t
+       total_abs);
   Array.iteri
     (fun k (s : Chunk_build.tier_stats) ->
-      let explicit = List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features in
-      Printf.printf "     tier %d: %d features with triangles, %d explicit%s; coded %d bytes\n" k
-        (s.coded_features + explicit) explicit
+      let explicit =
+        List.fold_left (fun a (_, n) -> a + n) 0 s.explicit_features
+      in
+      Printf.printf
+        "     tier %d: %d features with triangles, %d explicit%s; coded %d bytes\n"
+        k
+        (s.coded_features + explicit)
+        explicit
         (String.concat ""
            (List.filter_map
-              (fun (f, n) -> if n > 0 then Some (Printf.sprintf ", %s %d" (Tri_codec.failure_name f) n) else None)
+              (fun (f, n) ->
+                if n > 0 then
+                  Some (Printf.sprintf ", %s %d" (Tri_codec.failure_name f) n)
+                else None)
               s.explicit_features))
         s.coded_bytes;
-      check (Printf.sprintf "%s: tier %d: no round-trip failure of the codec" name k)
-        (List.assoc Tri_codec.Round_trip s.explicit_features = 0) "")
+      check
+        (Printf.sprintf "%s: tier %d: no round-trip failure of the codec" name k)
+        (List.assoc Tri_codec.Round_trip s.explicit_features = 0)
+        "")
     stats.tiers;
   (* Every row of each tier table is in exactly one chunk of that tier: same multiset of
      (type, id, piece flag, points). *)
   Array.iteri
     (fun k (tr : Map_manifest.tier) ->
-      let table = Db.table db (Printf.sprintf "render/tier%d" k) ~def:Tiers.Feature.def in
+      let table =
+        Db.table db (Printf.sprintf "render/tier%d" k) ~def:Tiers.Feature.def
+      in
       let key t id piece pts = Printf.sprintf "%s %d %b %d" t id piece pts in
       let expected = Hashtbl.create 1024 in
       Q.scan table
       |> Q.iter_rows (fun r ->
           let open Tiers.Feature in
           let cls = Row.get r cls and closed = Row.get r closed in
-          let pts = Chunk_build.point_layout ~cls ~closed (Array.of_list (Row.get r parts)) in
-          let k = key (Row.get r osm_type) (Row.get r osm_id) (Row.get r piece > 0) pts in
-          Hashtbl.replace expected k (1 + Option.value ~default:0 (Hashtbl.find_opt expected k)));
+          let pts =
+            Chunk_build.point_layout ~cls ~closed
+              (Array.of_list (Row.get r parts))
+          in
+          let k =
+            key (Row.get r osm_type) (Row.get r osm_id)
+              (Row.get r piece > 0)
+              pts
+          in
+          Hashtbl.replace expected k
+            (1 + Option.value ~default:0 (Hashtbl.find_opt expected k)));
       let found = Hashtbl.create 1024 and wrong_tier = ref 0 in
       for i = tr.chunk_first to tr.chunk_first + tr.chunk_count - 1 do
         let c = chunks.(i) in
@@ -1602,17 +2613,42 @@ let check_map ?(v3 = false) name db ~tables ~dir =
           (fun (g : Map_chunk.group) ->
             for f = g.feature_first to g.feature_first + g.feature_count - 1 do
               let a = Int32.to_int c.feat_point.{f} in
-              let e = if f + 1 < g.feature_first + g.feature_count then Int32.to_int c.feat_point.{f + 1} else g.point_first + g.point_count in
+              let e =
+                if f + 1 < g.feature_first + g.feature_count then
+                  Int32.to_int c.feat_point.{f + 1}
+                else g.point_first + g.point_count
+              in
               let info = c.feat_info.{f} in
-              let t = match Map_chunk.info_osm_type info with Way -> "way" | Relation -> "relation" | Node -> "node" | Sea -> "sea" in
-              let kk = key t (int_of_float c.feat_id.{f}) (Map_chunk.info_piece info) (e - a) in
-              Hashtbl.replace found kk (1 + Option.value ~default:0 (Hashtbl.find_opt found kk))
+              let t =
+                match Map_chunk.info_osm_type info with
+                | Way -> "way"
+                | Relation -> "relation"
+                | Node -> "node"
+                | Sea -> "sea"
+              in
+              let kk =
+                key t
+                  (int_of_float c.feat_id.{f})
+                  (Map_chunk.info_piece info)
+                  (e - a)
+              in
+              Hashtbl.replace found kk
+                (1 + Option.value ~default:0 (Hashtbl.find_opt found kk))
             done)
           c.groups
       done;
-      let same = Hashtbl.length expected = Hashtbl.length found && Hashtbl.fold (fun k n ok -> ok && Hashtbl.find_opt found k = Some n) expected true in
-      check (Printf.sprintf "%s: tier %d: each of its %d rows in exactly one chunk" name k (Table.length table)) (same && !wrong_tier = 0)
-        (Printf.sprintf "%d distinct expected, %d found" (Hashtbl.length expected) (Hashtbl.length found)))
+      let same =
+        Hashtbl.length expected = Hashtbl.length found
+        && Hashtbl.fold
+             (fun k n ok -> ok && Hashtbl.find_opt found k = Some n)
+             expected true
+      in
+      check
+        (Printf.sprintf "%s: tier %d: each of its %d rows in exactly one chunk"
+           name k (Table.length table))
+        (same && !wrong_tier = 0)
+        (Printf.sprintf "%d distinct expected, %d found"
+           (Hashtbl.length expected) (Hashtbl.length found)))
     m.tiers;
   if v3 then check_v3_rows name ~base db m;
   (* Tree search on the real manifest. *)
@@ -1620,9 +2656,20 @@ let check_map ?(v3 = false) name db ~tables ~dir =
   let f = m.frame in
   let ok = ref true and hits = ref 0 in
   for _ = 1 to 1000 do
-    let w = Random.State.float rnd (f.max_x -. f.min_x) and h = Random.State.float rnd (f.max_y -. f.min_y) in
-    let x = f.min_x +. Random.State.float rnd (f.max_x -. f.min_x) -. (w /. 2.) and y = f.min_y +. Random.State.float rnd (f.max_y -. f.min_y) -. (h /. 2.) in
-    let q = { Map_chunk.min_x = x; min_y = y; max_x = x +. (w /. 8.); max_y = y +. (h /. 8.) } in
+    let w = Random.State.float rnd (f.max_x -. f.min_x)
+    and h = Random.State.float rnd (f.max_y -. f.min_y) in
+    let x = f.min_x +. Random.State.float rnd (f.max_x -. f.min_x) -. (w /. 2.)
+    and y =
+      f.min_y +. Random.State.float rnd (f.max_y -. f.min_y) -. (h /. 2.)
+    in
+    let q =
+      {
+        Map_chunk.min_x = x;
+        min_y = y;
+        max_x = x +. (w /. 8.);
+        max_y = y +. (h /. 8.);
+      }
+    in
     Array.iteri
       (fun tier _ ->
         let a = Map_manifest.search m ~tier q in
@@ -1630,7 +2677,10 @@ let check_map ?(v3 = false) name db ~tables ~dir =
         if a <> Map_manifest.brute_force m ~tier q then ok := false)
       m.tiers
   done;
-  check (Printf.sprintf "%s: tree search = brute force (1000 boxes, %d hits)" name !hits) !ok "";
+  check
+    (Printf.sprintf "%s: tree search = brute force (1000 boxes, %d hits)" name
+       !hits)
+    !ok "";
   check_labels name m src;
   check_label_source name db m src;
   (m, stats, file, read_file manifest)
@@ -1663,62 +2713,111 @@ let check_lines name db tables =
           Row.get r L.complete ));
   let places = Hashtbl.create 4096 in
   Q.scan (Db.table db "render/line_chains" ~def:P.def)
-  |> Q.iter_rows (fun r -> Hashtbl.replace places (Row.get r P.way) (Row.get r P.seq, Row.get r P.reversed, Row.get r P.cycle));
+  |> Q.iter_rows (fun r ->
+      Hashtbl.replace places (Row.get r P.way)
+        (Row.get r P.seq, Row.get r P.reversed, Row.get r P.cycle));
   let segments = Hashtbl.create 4096 in
-  let count k d = Hashtbl.replace segments k (d + Option.value ~default:0 (Hashtbl.find_opt segments k)) in
+  let count k d =
+    Hashtbl.replace segments k
+      (d + Option.value ~default:0 (Hashtbl.find_opt segments k))
+  in
   let add_segments (c, b) xs ys d =
     for i = 0 to Array.length xs - 2 do
       let p = (xs.(i), ys.(i)) and q = (xs.(i + 1), ys.(i + 1)) in
       count (c, b, min p q, max p q) d
     done
   in
-  Hashtbl.iter (fun _ ((c, b, _), xs, ys, _, _, _) -> add_segments (c, b) xs ys 1) src;
-  let seen = Hashtbl.create 4096 and bad_rows = ref 0 and bad_junctions = ref 0 and junctions = ref 0 in
+  Hashtbl.iter
+    (fun _ ((c, b, _), xs, ys, _, _, _) -> add_segments (c, b) xs ys 1)
+    src;
+  let seen = Hashtbl.create 4096
+  and bad_rows = ref 0
+  and bad_junctions = ref 0
+  and junctions = ref 0 in
   let per_node = Hashtbl.create 4096 in
   Q.scan (Db.table db "render/lines" ~def:J.def)
   |> Q.iter_rows (fun r ->
       let ways = Row.get r J.ways in
-      let xs = Array.of_list (Row.get r J.lons) and ys = Array.of_list (Row.get r J.lats) in
+      let xs = Array.of_list (Row.get r J.lons)
+      and ys = Array.of_list (Row.get r J.lats) in
       add_segments (Row.get r J.cls, Row.get r J.bucket) xs ys (-1);
-      List.iter (fun w -> Hashtbl.replace seen w (1 + Option.value ~default:0 (Hashtbl.find_opt seen w))) ways;
+      List.iter
+        (fun w ->
+          Hashtbl.replace seen w
+            (1 + Option.value ~default:0 (Hashtbl.find_opt seen w)))
+        ways;
       let member w =
         let key, xs, ys, first, last, complete = Hashtbl.find src w in
-        let seq, rev, cycle = Option.value ~default:(0, false, false) (Hashtbl.find_opt places w) in
+        let seq, rev, cycle =
+          Option.value ~default:(0, false, false) (Hashtbl.find_opt places w)
+        in
         (key, xs, ys, first, last, complete, seq, rev, cycle)
       in
       let ms = List.map member ways in
       (* Vertices: the members' concatenated. *)
-      let cx, cy = Line_merge.concat (List.map (fun (_, xs, ys, _, _, _, _, rev, _) -> (xs, ys, rev)) ms) in
+      let cx, cy =
+        Line_merge.concat
+          (List.map (fun (_, xs, ys, _, _, _, _, rev, _) -> (xs, ys, rev)) ms)
+      in
       let k0, _, _, _, _, _, _, _, cycle = List.hd ms in
       let starts =
-        List.fold_left (fun (acc, at) (_, mx, _, _, _, _, _, _, _) -> (at :: acc, at + Array.length mx - 1)) ([], 0) ms
+        List.fold_left
+          (fun (acc, at) (_, mx, _, _, _, _, _, _, _) ->
+            (at :: acc, at + Array.length mx - 1))
+          ([], 0) ms
         |> fst |> List.rev
       in
-      if cx <> xs || cy <> ys || Row.get r J.osm_id <> List.fold_left min max_int ways || Row.get r J.starts <> starts
-         || List.mapi (fun i (_, _, _, _, _, _, seq, _, _) -> seq = i) ms |> List.mem false
-         || (let c, b, _ = k0 in (c, b) <> (Row.get r J.cls, Row.get r J.bucket))
+      if
+        cx <> xs || cy <> ys
+        || Row.get r J.osm_id <> List.fold_left min max_int ways
+        || Row.get r J.starts <> starts
+        || List.mapi (fun i (_, _, _, _, _, _, seq, _, _) -> seq = i) ms
+           |> List.mem false
+        ||
+        let c, b, _ = k0 in
+        (c, b) <> (Row.get r J.cls, Row.get r J.bucket)
       then incr bad_rows;
       (* Junctions: consecutive members, and the last with the first in a cycle. *)
       let a = Array.of_list ms in
       let n = Array.length a in
-      let junction (k1, _, _, f1, l1, c1, _, r1, _) (k2, _, _, f2, l2, c2, _, r2, _) =
+      let junction (k1, _, _, f1, l1, c1, _, r1, _)
+          (k2, _, _, f2, l2, c2, _, r2, _) =
         incr junctions;
         let exit = if r1 then f1 else l1 and entry = if r2 then l2 else f2 in
-        if exit <> entry || k1 <> k2 || (not c1) || (not c2) || f1 = l1 || f2 = l2 then incr bad_junctions;
+        if
+          exit <> entry || k1 <> k2 || (not c1) || (not c2) || f1 = l1
+          || f2 = l2
+        then incr bad_junctions;
         let key = (k1, exit) in
-        Hashtbl.replace per_node key (1 + Option.value ~default:0 (Hashtbl.find_opt per_node key))
+        Hashtbl.replace per_node key
+          (1 + Option.value ~default:0 (Hashtbl.find_opt per_node key))
       in
       for i = 0 to n - 2 do
         junction a.(i) a.(i + 1)
       done;
       if n > 1 && cycle then junction a.(n - 1) a.(0));
-  let lost = Hashtbl.fold (fun _ d acc -> if d <> 0 then acc + 1 else acc) segments 0 in
-  let not_once = Hashtbl.fold (fun w _ acc -> if Hashtbl.find_opt seen w <> Some 1 then acc + 1 else acc) src 0 in
-  check (Printf.sprintf "%s: lines joined: every line in exactly one row, rows = members concatenated (%d lines, %d rows)" name
-           (Hashtbl.length src) (Hashtbl.length seen |> fun _ -> Table.length (Db.table db "render/lines" ~def:J.def)))
+  let lost =
+    Hashtbl.fold (fun _ d acc -> if d <> 0 then acc + 1 else acc) segments 0
+  in
+  let not_once =
+    Hashtbl.fold
+      (fun w _ acc ->
+        if Hashtbl.find_opt seen w <> Some 1 then acc + 1 else acc)
+      src 0
+  in
+  check
+    (Printf.sprintf
+       "%s: lines joined: every line in exactly one row, rows = members \
+        concatenated (%d lines, %d rows)"
+       name (Hashtbl.length src)
+       ( Hashtbl.length seen |> fun _ ->
+         Table.length (Db.table db "render/lines" ~def:J.def) ))
     (not_once = 0 && !bad_rows = 0 && Hashtbl.length seen = Hashtbl.length src)
-    (Printf.sprintf "%d lines not exactly once, %d rows wrong" not_once !bad_rows);
-  check (name ^ ": lines joined: segments unchanged (multiset per class and bucket)") (lost = 0)
+    (Printf.sprintf "%d lines not exactly once, %d rows wrong" not_once
+       !bad_rows);
+  check
+    (name ^ ": lines joined: segments unchanged (multiset per class and bucket)")
+    (lost = 0)
     (Printf.sprintf "%d segments with a different count" lost);
   (* Ends per key and node, of the lines that may join. *)
   (* Per key and node: the first ends and the last ends. A one-way key pairs a last
@@ -1729,14 +2828,23 @@ let check_lines name db tables =
       if complete && first <> last then
         List.iter
           (fun (nd, is_last) ->
-            let f, l = Option.value ~default:(0, 0) (Hashtbl.find_opt ends (key, nd)) in
-            Hashtbl.replace ends (key, nd) (if is_last then (f, l + 1) else (f + 1, l)))
+            let f, l =
+              Option.value ~default:(0, 0) (Hashtbl.find_opt ends (key, nd))
+            in
+            Hashtbl.replace ends (key, nd)
+              (if is_last then (f, l + 1) else (f + 1, l)))
           [ (first, false); (last, true) ])
     src;
-  let possible ((_, b, _), _) (f, l) = if Map_manifest.oneway b then min f l else (f + l) / 2 in
+  let possible ((_, b, _), _) (f, l) =
+    if Map_manifest.oneway b then min f l else (f + l) / 2
+  in
   let not_max =
     Hashtbl.fold
-      (fun k fl acc -> if Option.value ~default:0 (Hashtbl.find_opt per_node k) <> possible k fl then acc + 1 else acc)
+      (fun k fl acc ->
+        if
+          Option.value ~default:0 (Hashtbl.find_opt per_node k) <> possible k fl
+        then acc + 1
+        else acc)
       ends 0
   in
   (* One-way chains: no member reversed, so the line runs in the direction of travel. *)
@@ -1744,23 +2852,42 @@ let check_lines name db tables =
   Hashtbl.iter
     (fun w (_, rev, _) ->
       match Hashtbl.find_opt src w with
-      | Some ((_, b, _), _, _, _, _, _) when Map_manifest.oneway b && rev -> incr reversed_oneway
+      | Some ((_, b, _), _, _, _, _, _) when Map_manifest.oneway b && rev ->
+          incr reversed_oneway
       | _ -> ())
     places;
-  check (name ^ ": lines joined: no one-way member reversed") (!reversed_oneway = 0)
+  check
+    (name ^ ": lines joined: no one-way member reversed")
+    (!reversed_oneway = 0)
     (Printf.sprintf "%d reversed" !reversed_oneway);
   let degree = Hashtbl.create 8 in
   Hashtbl.iter
     (fun _ (f, l) ->
       let e = min (f + l) 5 in
-      Hashtbl.replace degree e (1 + Option.value ~default:0 (Hashtbl.find_opt degree e)))
+      Hashtbl.replace degree e
+        (1 + Option.value ~default:0 (Hashtbl.find_opt degree e)))
     ends;
-  check (Printf.sprintf "%s: lines joined: %d junctions, each at a node ending both lines joined (exit, entry), same key" name !junctions)
-    (!bad_junctions = 0) (Printf.sprintf "%d bad junctions" !bad_junctions);
-  check (name ^ ": lines joined: n ends of a key at a node give floor(n / 2) junctions (one-way: min (heads, tails))") (not_max = 0)
+  check
+    (Printf.sprintf
+       "%s: lines joined: %d junctions, each at a node ending both lines \
+        joined (exit, entry), same key"
+       name !junctions)
+    (!bad_junctions = 0)
+    (Printf.sprintf "%d bad junctions" !bad_junctions);
+  check
+    (name
+   ^ ": lines joined: n ends of a key at a node give floor(n / 2) junctions \
+      (one-way: min (heads, tails))")
+    (not_max = 0)
     (Printf.sprintf "%d nodes" not_max);
   Printf.printf "     ends of one key per node: %s\n"
-    (String.concat ", " (List.map (fun k -> Printf.sprintf "%s: %d" (if k = 5 then "5+" else string_of_int k) (Option.value ~default:0 (Hashtbl.find_opt degree k))) [ 1; 2; 3; 4; 5 ]))
+    (String.concat ", "
+       (List.map
+          (fun k ->
+            Printf.sprintf "%s: %d"
+              (if k = 5 then "5+" else string_of_int k)
+              (Option.value ~default:0 (Hashtbl.find_opt degree k)))
+          [ 1; 2; 3; 4; 5 ]))
 
 (* The runs of the last tier (joined lines cut at their ways' junctions, Tiers.chain_px),
    against render/lines and against the same tier built without joining (in [work]):
@@ -1782,13 +2909,15 @@ let check_runs name db tables ~work =
     Q.scan table
     |> Q.filter E.(not T.closed)
     |> Q.iter_rows (fun r ->
-        let xs = Array.of_list (Row.get r T.lons) and ys = Array.of_list (Row.get r T.lats) in
+        let xs = Array.of_list (Row.get r T.lons)
+        and ys = Array.of_list (Row.get r T.lats) in
         let parts = Array.of_list (Row.get r T.parts) in
         for k = 0 to Array.length parts - 2 do
           for i = parts.(k) to parts.(k + 1) - 2 do
             let p = (xs.(i), ys.(i)) and q = (xs.(i + 1), ys.(i + 1)) in
             let key = (Row.get r T.cls, Row.get r T.bucket, min p q, max p q) in
-            Hashtbl.replace segments key (d + Option.value ~default:0 (Hashtbl.find_opt segments key))
+            Hashtbl.replace segments key
+              (d + Option.value ~default:0 (Hashtbl.find_opt segments key))
           done
         done)
   in
@@ -1797,42 +2926,73 @@ let check_runs name db tables ~work =
   let other = Db.create (Filename.concat work "unjoined-db") in
   let unjoined, _ = Tiers.build other tables ~index:last tier in
   add unjoined (-1);
-  let differ = Hashtbl.fold (fun _ d acc -> if d <> 0 then acc + 1 else acc) segments 0 in
-  check (Printf.sprintf "%s: last tier: open polylines' segments as without joining (%d distinct)" name (Hashtbl.length segments))
-    (differ = 0) (Printf.sprintf "%d segments with a different count" differ);
+  let differ =
+    Hashtbl.fold (fun _ d acc -> if d <> 0 then acc + 1 else acc) segments 0
+  in
+  check
+    (Printf.sprintf
+       "%s: last tier: open polylines' segments as without joining (%d \
+        distinct)"
+       name (Hashtbl.length segments))
+    (differ = 0)
+    (Printf.sprintf "%d segments with a different count" differ);
   (* The runs expected from render/lines. *)
-  let expected = Hashtbl.create 4096 and several = Hashtbl.create 4096 and seen = Hashtbl.create 4096 in
+  let expected = Hashtbl.create 4096
+  and several = Hashtbl.create 4096
+  and seen = Hashtbl.create 4096 in
   let bad = ref 0 and cut = ref 0 in
   Q.scan (Db.table db "render/lines" ~def:J.def)
   |> Q.iter_rows (fun r ->
-      let ways = Array.of_list (Row.get r J.ways) and starts = Array.of_list (Row.get r J.starts) in
+      let ways = Array.of_list (Row.get r J.ways)
+      and starts = Array.of_list (Row.get r J.starts) in
       let runs =
-        if Map_manifest.level (Row.get r J.bucket) > 0 then [ (0, Array.length ways - 1) ]
-        else Line_merge.runs ~max_extent (Array.of_list (Row.get r J.lons)) (Array.of_list (Row.get r J.lats)) starts
+        if Map_manifest.level (Row.get r J.bucket) > 0 then
+          [ (0, Array.length ways - 1) ]
+        else
+          Line_merge.runs ~max_extent
+            (Array.of_list (Row.get r J.lons))
+            (Array.of_list (Row.get r J.lats))
+            starts
       in
       if List.length runs > 1 then incr cut;
       List.iter
         (fun (a, b) ->
           let members = Array.sub ways a (b - a + 1) in
-          Array.iter (fun w -> Hashtbl.replace seen w (1 + Option.value ~default:0 (Hashtbl.find_opt seen w))) members;
+          Array.iter
+            (fun w ->
+              Hashtbl.replace seen w
+                (1 + Option.value ~default:0 (Hashtbl.find_opt seen w)))
+            members;
           let id = Array.fold_left min max_int members in
           if Hashtbl.mem expected id then incr bad;
           Hashtbl.replace expected id ();
-          if b > a && Map_manifest.level (Row.get r J.bucket) = 0 then Hashtbl.replace several id ())
+          if b > a && Map_manifest.level (Row.get r J.bucket) = 0 then
+            Hashtbl.replace several id ())
         runs);
-  let not_once = Hashtbl.fold (fun _ n acc -> if n <> 1 then acc + 1 else acc) seen 0 in
+  let not_once =
+    Hashtbl.fold (fun _ n acc -> if n <> 1 then acc + 1 else acc) seen 0
+  in
   let line_classes = Hashtbl.create 64 in
-  Q.scan (Db.table db "render/lines" ~def:J.def) |> Q.iter_rows (fun r -> Hashtbl.replace line_classes (Row.get r J.cls) ());
+  Q.scan (Db.table db "render/lines" ~def:J.def)
+  |> Q.iter_rows (fun r -> Hashtbl.replace line_classes (Row.get r J.cls) ());
   (* The open line rows of the tier, by name: their union box; and rows of a line class
      under another name (an extra cut, a bridge cut). *)
   let lines = Hashtbl.create 4096 and unexpected = ref 0 in
   Q.scan joined
   |> Q.filter E.(T.osm_type = string "way" && not T.closed)
   |> Q.iter_rows (fun r ->
-      if Hashtbl.mem line_classes (Row.get r T.cls) && not (Hashtbl.mem expected (Row.get r T.osm_id)) then incr unexpected;
+      if
+        Hashtbl.mem line_classes (Row.get r T.cls)
+        && not (Hashtbl.mem expected (Row.get r T.osm_id))
+      then incr unexpected;
       if Hashtbl.mem expected (Row.get r T.osm_id) then begin
         let id = Row.get r T.osm_id in
-        let b = (Row.get r T.min_lon, Row.get r T.min_lat, Row.get r T.max_lon, Row.get r T.max_lat) in
+        let b =
+          ( Row.get r T.min_lon,
+            Row.get r T.min_lat,
+            Row.get r T.max_lon,
+            Row.get r T.max_lat )
+        in
         let u =
           match Hashtbl.find_opt lines id with
           | None -> b
@@ -1842,32 +3002,51 @@ let check_runs name db tables ~work =
         in
         Hashtbl.replace lines id u
       end);
-  let missing = Hashtbl.fold (fun id () acc -> if Hashtbl.mem lines id then acc else acc + 1) expected 0 in
+  let missing =
+    Hashtbl.fold
+      (fun id () acc -> if Hashtbl.mem lines id then acc else acc + 1)
+      expected 0
+  in
   let too_big =
     Hashtbl.fold
       (fun id () acc ->
         match Hashtbl.find_opt lines id with
         | Some (x0, y0, x1, y1) ->
             let w = float (x1 - x0) *. Line_merge.unit_m
-            and h = Mercator.y_of_lat (float y1 *. 1e-7) -. Mercator.y_of_lat (float y0 *. 1e-7) in
+            and h =
+              Mercator.y_of_lat (float y1 *. 1e-7)
+              -. Mercator.y_of_lat (float y0 *. 1e-7)
+            in
             if Float.max w h > max_extent *. (1. +. 1e-9) then acc + 1 else acc
         | None -> acc)
       several 0
   in
   check
-    (Printf.sprintf "%s: last tier: %d runs (%d lines cut), each way in exactly one, each run in the tier under its smallest way" name
-       (Hashtbl.length expected) !cut)
+    (Printf.sprintf
+       "%s: last tier: %d runs (%d lines cut), each way in exactly one, each \
+        run in the tier under its smallest way"
+       name (Hashtbl.length expected) !cut)
     (!bad = 0 && not_once = 0 && missing = 0 && !unexpected = 0)
-    (Printf.sprintf "%d duplicate names, %d ways not once, %d runs missing, %d rows of a line class under another name" !bad
-       not_once missing !unexpected);
-  check (Printf.sprintf "%s: last tier: runs of several ways within %.0f m" name max_extent) (too_big = 0)
+    (Printf.sprintf
+       "%d duplicate names, %d ways not once, %d runs missing, %d rows of a \
+        line class under another name"
+       !bad not_once missing !unexpected);
+  check
+    (Printf.sprintf "%s: last tier: runs of several ways within %.0f m" name
+       max_extent)
+    (too_big = 0)
     (Printf.sprintf "%d runs larger" too_big)
 
 let lines_digest db =
   let module J = Line_merge.Joined in
   let b = Buffer.create 1024 in
   Q.scan (Db.table db "render/lines" ~def:J.def)
-  |> Q.iter_rows (fun r -> List.iter (fun v -> Buffer.add_string b (Value.to_string v); Buffer.add_char b ' ') (Row.values r));
+  |> Q.iter_rows (fun r ->
+      List.iter
+        (fun v ->
+          Buffer.add_string b (Value.to_string v);
+          Buffer.add_char b ' ')
+        (Row.values r));
   Digest.BLAKE128.string (Buffer.contents b)
 
 (* Points shared by two features of a tier (whole, not shattered) in format 2's tier table
@@ -1881,35 +3060,50 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
       let path = Printf.sprintf "render/tier%d" k in
       let owners = Hashtbl.create 65536 in
       let open Tiers.Feature in
-      Q.scan (Db.table v2 path ~def) |> Q.filter E.(piece = int 0)
+      Q.scan (Db.table v2 path ~def)
+      |> Q.filter E.(piece = int 0)
       |> Q.iter_rows (fun r ->
           let f = (Row.get r osm_type, Row.get r osm_id) in
           List.iter2
             (fun x y ->
               match Hashtbl.find_opt owners (x, y) with
               | None -> Hashtbl.replace owners (x, y) [ f ]
-              | Some l -> if not (List.mem f l) then Hashtbl.replace owners (x, y) (f :: l))
+              | Some l ->
+                  if not (List.mem f l) then
+                    Hashtbl.replace owners (x, y) (f :: l))
             (Row.get r lons) (Row.get r lats));
       let points = Hashtbl.create 65536 in
-      Q.scan (Db.table v3 path ~def) |> Q.filter E.(piece = int 0)
+      Q.scan (Db.table v3 path ~def)
+      |> Q.filter E.(piece = int 0)
       |> Q.iter_rows (fun r ->
           let f = (Row.get r osm_type, Row.get r osm_id) in
-          List.iter2 (fun x y -> Hashtbl.replace points (f, x, y) ()) (Row.get r lons) (Row.get r lats);
+          List.iter2
+            (fun x y -> Hashtbl.replace points (f, x, y) ())
+            (Row.get r lons) (Row.get r lats);
           Hashtbl.replace points (f, min_int, min_int) ());
       let shared = ref 0 and kept = ref 0 in
       Hashtbl.iter
         (fun (x, y) fs ->
-          if List.length fs >= 2 && List.for_all (fun f -> Hashtbl.mem points (f, min_int, min_int)) fs then begin
+          if
+            List.length fs >= 2
+            && List.for_all
+                 (fun f -> Hashtbl.mem points (f, min_int, min_int))
+                 fs
+          then begin
             incr shared;
             let gx = Tiers.grid_x g x and gy = Tiers.grid_y g y in
-            if List.for_all (fun f -> Hashtbl.mem points (f, gx, gy)) fs then incr kept
+            if List.for_all (fun f -> Hashtbl.mem points (f, gx, gy)) fs then
+              incr kept
           end)
         owners;
       check
-        (Printf.sprintf "%s: tier %d: %d points shared by features before snapping, %d still shared after" name k !shared !kept)
-        (!shared - !kept <= max 2 (!shared / 1000)) "")
+        (Printf.sprintf
+           "%s: tier %d: %d points shared by features before snapping, %d \
+            still shared after"
+           name k !shared !kept)
+        (!shared - !kept <= max 2 (!shared / 1000))
+        "")
     m.tiers
-
 
 (* Points of interest (December 12, 2026): a format v3 map built with them (manifest
    version 9) has the same geometry and label chunks as without (the data file's prefix,
@@ -1923,39 +3117,68 @@ let check_shared name ~v2 ~v3 (m : Map_manifest.t) =
 let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   let dir = Filename.concat work "out-pois" in
   if not (Sys.file_exists dir) then Sys.mkdir dir 0o755;
-  let manifest = Filename.concat dir (name ^ ".map") and data = Filename.concat dir (name ^ ".chunks") in
+  let manifest = Filename.concat dir (name ^ ".map")
+  and data = Filename.concat dir (name ^ ".chunks") in
   let c0 = Sys.time () in
-  let options = { Chunk_build.default_options with format_v3 = true; pois = true } in
+  let options =
+    { Chunk_build.default_options with format_v3 = true; pois = true }
+  in
   let m, stats = Chunk_build.build ~options db tables ~manifest ~data in
   let ps = Option.get stats.poi_sources in
-  Printf.printf "     with points of interest: built in %.1f s CPU, %d chunks, %.2f MB; %d points of interest\n" (Sys.time () -. c0)
-    (Array.length m.chunks) (m.data_length /. 1048576.) ps.rows;
+  Printf.printf
+    "     with points of interest: built in %.1f s CPU, %d chunks, %.2f MB; %d \
+     points of interest\n"
+    (Sys.time () -. c0)
+    (Array.length m.chunks)
+    (m.data_length /. 1048576.)
+    ps.rows;
   let file = read_file data in
   let n0 = Array.length m3.chunks in
-  check (name ^ ": with points of interest, the data file and the chunk records of the map without them first")
+  check
+    (name
+   ^ ": with points of interest, the data file and the chunk records of the \
+      map without them first")
     (String.length file >= String.length data3
     && String.sub file 0 (String.length data3) = data3
     && Array.sub m.chunks 0 n0 = m3.chunks
-    && Array.sub m.label_tiers 0 (Array.length m3.label_tiers) = m3.label_tiers)
+    && Array.sub m.label_tiers 0 (Array.length m3.label_tiers) = m3.label_tiers
+    )
     "";
   let src = Container.source_of_string file in
-  let m' = Map_manifest.read (Container.source_of_string (read_file manifest)) in
+  let m' =
+    Map_manifest.read (Container.source_of_string (read_file manifest))
+  in
   if m'.paging.index <> "" then
-    Map_manifest.load_index ~digest:Map_digest.digest m' (Container.source_of_string (read_file (Filename.concat dir m'.paging.index)));
-  check (name ^ ": with points of interest, manifest version 9 read back")
-    (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras && Map_manifest.has_extras m'.extras
-    && Map_manifest.version_of ~extras:true ~chunk_format:m'.chunk_format ~content_hash:m'.content_hash () = 9)
+    Map_manifest.load_index ~digest:Map_digest.digest m'
+      (Container.source_of_string
+         (read_file (Filename.concat dir m'.paging.index)));
+  check
+    (name ^ ": with points of interest, manifest version 9 read back")
+    (Map_manifest.complete m' && m'.chunks = m.chunks && m'.extras = m.extras
+    && Map_manifest.has_extras m'.extras
+    && Map_manifest.version_of ~extras:true ~chunk_format:m'.chunk_format
+         ~content_hash:m'.content_hash ()
+       = 9)
     "";
   check_labels (name ^ " (points of interest)") m' src;
   ignore manifest3;
   (* The label chunks, read once. *)
   let read i =
     let c = m.chunks.(i) in
-    Map_labels.read_any ?icons:(Map_manifest.icons_of_classes m) ~inflate:Osm_render.Deflate.inflate_raw
+    Map_labels.read_any
+      ?icons:(Map_manifest.icons_of_classes m)
+      ~inflate:Osm_render.Deflate.inflate_raw
       (Container.sub_source src ~pos:(int_of_float c.offset) ~len:c.length)
   in
   let chunks = Hashtbl.create 256 in
-  let get i = match Hashtbl.find_opt chunks i with Some l -> l | None -> let l = read i in Hashtbl.replace chunks i l; l in
+  let get i =
+    match Hashtbl.find_opt chunks i with
+    | Some l -> l
+    | None ->
+        let l = read i in
+        Hashtbl.replace chunks i l;
+        l
+  in
   let cands_of ~pass is =
     let out = ref [] in
     List.iter
@@ -1967,14 +3190,34 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
               let st = m.label_classes.(b.cls) in
               let line = st.placement = Line && b.point_count >= 2 in
               let n = if line then b.point_count else 1 in
-              let icon = match Map_manifest.class_icon m b.cls with -1 -> 0. | k -> m.extras.icons.(k).icon_px in
+              let icon =
+                match Map_manifest.class_icon m b.cls with
+                | -1 -> 0.
+                | k -> m.extras.icons.(k).icon_px
+              in
               let c =
                 {
-                  Label_place.priority = b.priority; osm_type = b.osm_type; id = b.id; piece = b.piece; cls = b.cls; text = b.text; line;
-                  width = (if b.text = "" then 0. else 7. *. float (String.length b.text)); height = (if b.text = "" then 0. else st.size_px *. 1.5);
-                  padding = st.padding_px; repeat = st.repeat_px; max_angle = st.max_angle; icon;
-                  xs = Array.init n (fun q -> l.origin_x +. l.points.{2 * (b.point_first + q)});
-                  ys = Array.init n (fun q -> l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
+                  Label_place.priority = b.priority;
+                  osm_type = b.osm_type;
+                  id = b.id;
+                  piece = b.piece;
+                  cls = b.cls;
+                  text = b.text;
+                  line;
+                  width =
+                    (if b.text = "" then 0.
+                     else 7. *. float (String.length b.text));
+                  height = (if b.text = "" then 0. else st.size_px *. 1.5);
+                  padding = st.padding_px;
+                  repeat = st.repeat_px;
+                  max_angle = st.max_angle;
+                  icon;
+                  xs =
+                    Array.init n (fun q ->
+                        l.origin_x +. l.points.{2 * (b.point_first + q)});
+                  ys =
+                    Array.init n (fun q ->
+                        l.origin_y +. l.points.{(2 * (b.point_first + q)) + 1});
                 }
               in
               out := (c, (b.min_zoom, b.max_zoom)) :: !out
@@ -1987,71 +3230,120 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   (* Views: the frame's centre, Luxembourg-Ville for Luxembourg, and the centres of the
      two densest label chunks of each label set. *)
   let last = Array.length m.tiers - 1 in
-  let sets = List.filter (fun j -> j <> last) (Map_manifest.label_tiers_of m ~tier:last) in
+  let sets =
+    List.filter (fun j -> j <> last) (Map_manifest.label_tiers_of m ~tier:last)
+  in
   let f = m.frame in
   let dense =
     List.concat_map
       (fun j ->
         let lt = m.label_tiers.(j) in
         List.init lt.label_count (fun q -> lt.label_first + q)
-        |> List.map (fun i -> (- m.chunks.(i).features, i))
+        |> List.map (fun i -> (-m.chunks.(i).features, i))
         |> List.sort compare
         |> List.filteri (fun r _ -> r < 2)
-        |> List.map (fun (_, i) -> let b = m.chunks.(i).box in ((b.min_x +. b.max_x) /. 2., (b.min_y +. b.max_y) /. 2.)))
+        |> List.map (fun (_, i) ->
+            let b = m.chunks.(i).box in
+            ((b.min_x +. b.max_x) /. 2., (b.min_y +. b.max_y) /. 2.)))
       sets
   in
   let centres =
-    (((f.min_x +. f.max_x) /. 2.), ((f.min_y +. f.max_y) /. 2.))
-    :: (if name = "luxembourg" then [ (Mercator.x_of_lon 6.1300 -. f.origin_x, Mercator.y_of_lat 49.6110 -. f.origin_y) ] else [])
+    ((f.min_x +. f.max_x) /. 2., (f.min_y +. f.max_y) /. 2.)
+    ::
+    (if name = "luxembourg" then
+       [
+         ( Mercator.x_of_lon 6.1300 -. f.origin_x,
+           Mercator.y_of_lat 49.6110 -. f.origin_y );
+       ]
+     else [])
     @ dense
   in
-  let views = ref 0 and steps = ref 0 and differ = ref 0 and overlaps = ref 0 and pois = ref 0 and first = ref 0 in
+  let views = ref 0
+  and steps = ref 0
+  and differ = ref 0
+  and overlaps = ref 0
+  and pois = ref 0
+  and first = ref 0 in
   List.iter
     (fun (cx, cy) ->
       List.iter
         (fun zoom ->
           incr views;
           let ppu = Mercator.pixels_per_unit ~zoom in
-          let hw = 1280. /. 2. /. ppu *. 1.2 and hh = 800. /. 2. /. ppu *. 1.2 in
-          let box = { Map_chunk.min_x = cx -. hw; min_y = cy -. hh; max_x = cx +. hw; max_y = cy +. hh } in
+          let hw = 1280. /. 2. /. ppu *. 1.2
+          and hh = 800. /. 2. /. ppu *. 1.2 in
+          let box =
+            {
+              Map_chunk.min_x = cx -. hw;
+              min_y = cy -. hh;
+              max_x = cx +. hw;
+              max_y = cy +. hh;
+            }
+          in
           let own = Map_manifest.search_labels m ~tier:last box in
           (* The same chunks as the map without points of interest. *)
-          if own <> Map_manifest.search_labels m3 ~tier:last box then incr differ;
+          if own <> Map_manifest.search_labels m3 ~tier:last box then
+            incr differ;
           let set_chunks =
             List.concat_map
-              (fun j -> if zoom >= Map_manifest.label_tier_min_zoom m j then Map_manifest.search_labels m ~tier:j box else [])
+              (fun j ->
+                if zoom >= Map_manifest.label_tier_min_zoom m j then
+                  Map_manifest.search_labels m ~tier:j box
+                else [])
               sets
           in
           let base = m.tiers.(last).min_zoom -. 0.5 in
-          let cands, zooms = cands_of ~pass:0 own and pcands, pzooms = cands_of ~pass:1 set_chunks in
+          let cands, zooms = cands_of ~pass:0 own
+          and pcands, pzooms = cands_of ~pass:1 set_chunks in
           let alone = Label_place.chain ~base cands zooms in
           let c = Label_place.chain ~base cands zooms in
           let pc = Label_place.chain ~under:c ~base pcands pzooms in
           let top = Label_place.level ~base 19. in
           for k = 0 to top do
             incr steps;
-            let p = Option.get (Label_place.advance pc k ~continue:(fun () -> true)) in
-            let b = Option.get (Label_place.advance c k ~continue:(fun () -> true)) in
+            let p =
+              Option.get (Label_place.advance pc k ~continue:(fun () -> true))
+            in
+            let b =
+              Option.get (Label_place.advance c k ~continue:(fun () -> true))
+            in
             first := !first + Array.length b;
             pois := !pois + Array.length p;
-            if b <> Option.get (Label_place.advance alone k ~continue:(fun () -> true)) then incr differ;
-            let boxes a = List.concat_map (fun (q : Label_place.placed) -> q.boxes) (Array.to_list a) in
-            let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) = a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1 in
+            if
+              b
+              <> Option.get
+                   (Label_place.advance alone k ~continue:(fun () -> true))
+            then incr differ;
+            let boxes a =
+              List.concat_map
+                (fun (q : Label_place.placed) -> q.boxes)
+                (Array.to_list a)
+            in
+            let overlap (a0, b0, a1, b1) (x0, y0, x1, y1) =
+              a0 < x1 && x0 < a1 && b0 < y1 && y0 < b1
+            in
             let bb = boxes b and pb = Array.of_list (boxes p) in
             Array.iteri
               (fun i x ->
                 if List.exists (overlap x) bb then incr overlaps;
-                for j = i + 1 to Array.length pb - 1 do if overlap x pb.(j) then incr overlaps done)
+                for j = i + 1 to Array.length pb - 1 do
+                  if overlap x pb.(j) then incr overlaps
+                done)
               pb
           done)
         [ 14.5; 15.5; 16.5; 17.; 18. ])
     centres;
   check
     (Printf.sprintf
-       "%s: labels placed exactly as without points of interest (%d views, %d steps: %d labels, %d points of interest placed)" name
-       !views !steps !first !pois)
-    (!differ = 0 && !pois > 0) (Printf.sprintf "%d steps differ" !differ);
-  check (Printf.sprintf "%s: no point of interest over a label or another" name) (!overlaps = 0) (Printf.sprintf "%d overlaps" !overlaps);
+       "%s: labels placed exactly as without points of interest (%d views, %d \
+        steps: %d labels, %d points of interest placed)"
+       name !views !steps !first !pois)
+    (!differ = 0 && !pois > 0)
+    (Printf.sprintf "%d steps differ" !differ);
+  check
+    (Printf.sprintf "%s: no point of interest over a label or another" name)
+    (!overlaps = 0)
+    (Printf.sprintf "%d overlaps" !overlaps);
   (m, file, read_file manifest)
 
 let test_db name db ~work =
@@ -2063,10 +3355,17 @@ let test_db name db ~work =
   (* Format v3 writes its tier tables to a database of its own: the checks below read
      format 2's. *)
   let db3 = Db.create (Filename.concat work "v3db") in
-  let m3, _, data3, manifest3 = check_map ~v3:true name db3 ~tables:(Build.tables_of_db db) ~dir:dir3 in
-  let _, _, data, manifest = check_map name db ~tables:(Build.tables_of_db db) ~dir in
+  let m3, _, data3, manifest3 =
+    check_map ~v3:true name db3 ~tables:(Build.tables_of_db db) ~dir:dir3
+  in
+  let _, _, data, manifest =
+    check_map name db ~tables:(Build.tables_of_db db) ~dir
+  in
   let db3p = Db.create (Filename.concat work "v3db-pois") in
-  let _, data3p, manifest3p = check_pois name db3p ~tables:(Build.tables_of_db db) ~work ~m3 ~data3 ~manifest3 in
+  let _, data3p, manifest3p =
+    check_pois name db3p ~tables:(Build.tables_of_db db) ~work ~m3 ~data3
+      ~manifest3
+  in
   check_shared name ~v2:db ~v3:db3 m3;
   check_lines name db (Build.tables_of_db db);
   check_runs name db (Build.tables_of_db db) ~work;
@@ -2079,42 +3378,77 @@ let test_db name db ~work =
     Config.set_domains 2;
     Config.set_parallel_chunk_rows 1024;
     Config.set_memory_budget (Some (16 * 1024 * 1024));
-    let _ = Chunk_build.build db (Build.tables_of_db db) ~manifest:(Filename.concat dir2 (name ^ ".map")) ~data:(Filename.concat dir2 (name ^ ".chunks")) in
+    let _ =
+      Chunk_build.build db (Build.tables_of_db db)
+        ~manifest:(Filename.concat dir2 (name ^ ".map"))
+        ~data:(Filename.concat dir2 (name ^ ".chunks"))
+    in
     let dir3' = Filename.concat work "again-v3" in
     if not (Sys.file_exists dir3') then Sys.mkdir dir3' 0o755;
     let _ =
-      Chunk_build.build ~options:{ Chunk_build.default_options with format_v3 = true } (Db.create (Filename.concat work "v3db-again"))
-        (Build.tables_of_db db) ~manifest:(Filename.concat dir3' (name ^ ".map")) ~data:(Filename.concat dir3' (name ^ ".chunks"))
+      Chunk_build.build
+        ~options:{ Chunk_build.default_options with format_v3 = true }
+        (Db.create (Filename.concat work "v3db-again"))
+        (Build.tables_of_db db)
+        ~manifest:(Filename.concat dir3' (name ^ ".map"))
+        ~data:(Filename.concat dir3' (name ^ ".chunks"))
     in
     let dir3p = Filename.concat work "again-pois" in
     if not (Sys.file_exists dir3p) then Sys.mkdir dir3p 0o755;
     let _ =
-      Chunk_build.build ~options:{ Chunk_build.default_options with format_v3 = true; pois = true }
+      Chunk_build.build
+        ~options:
+          { Chunk_build.default_options with format_v3 = true; pois = true }
         (Db.create (Filename.concat work "v3db-pois-again"))
-        (Build.tables_of_db db) ~manifest:(Filename.concat dir3p (name ^ ".map")) ~data:(Filename.concat dir3p (name ^ ".chunks"))
+        (Build.tables_of_db db)
+        ~manifest:(Filename.concat dir3p (name ^ ".map"))
+        ~data:(Filename.concat dir3p (name ^ ".chunks"))
     in
     Config.set_domains 1;
     Config.set_parallel_chunk_rows 65536;
     Config.set_memory_budget None;
-    check (name ^ ": with points of interest, rebuild byte-identical (2 domains, 16 MB budget)")
-      (read_file (Filename.concat dir3p (name ^ ".chunks")) = data3p && read_file (Filename.concat dir3p (name ^ ".map")) = manifest3p)
+    check
+      (name
+     ^ ": with points of interest, rebuild byte-identical (2 domains, 16 MB \
+        budget)")
+      (read_file (Filename.concat dir3p (name ^ ".chunks")) = data3p
+      && read_file (Filename.concat dir3p (name ^ ".map")) = manifest3p)
       "files differ";
-    check (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
-      (read_file (Filename.concat dir2 (name ^ ".chunks")) = data && read_file (Filename.concat dir2 (name ^ ".map")) = manifest
-      && (let idx d = let f = Filename.concat d (name ^ ".mapidx") in if Sys.file_exists f then Some (read_file f) else None in
-          idx dir2 = idx dir))
+    check
+      (name ^ ": rebuild byte-identical (2 domains, 16 MB budget)")
+      (read_file (Filename.concat dir2 (name ^ ".chunks")) = data
+      && read_file (Filename.concat dir2 (name ^ ".map")) = manifest
+      &&
+      let idx d =
+        let f = Filename.concat d (name ^ ".mapidx") in
+        if Sys.file_exists f then Some (read_file f) else None
+      in
+      idx dir2 = idx dir)
       "files differ";
-    check (name ^ ": render/lines identical on 2 domains, 16 MB budget") (lines_digest db = lines) "";
-    check (name ^ ": format v3 rebuild byte-identical (2 domains, 16 MB budget)")
-      (read_file (Filename.concat dir3' (name ^ ".chunks")) = data3 && read_file (Filename.concat dir3' (name ^ ".map")) = manifest3)
+    check
+      (name ^ ": render/lines identical on 2 domains, 16 MB budget")
+      (lines_digest db = lines)
+      "";
+    check
+      (name ^ ": format v3 rebuild byte-identical (2 domains, 16 MB budget)")
+      (read_file (Filename.concat dir3' (name ^ ".chunks")) = data3
+      && read_file (Filename.concat dir3' (name ^ ".map")) = manifest3)
       "files differ"
   end
 
 let test_extract pbf =
-  let name = Filename.basename pbf |> Filename.remove_extension |> Filename.remove_extension in
-  let name = match String.index_opt name '-' with Some i -> String.sub name 0 i | None -> name in
+  let name =
+    Filename.basename pbf |> Filename.remove_extension
+    |> Filename.remove_extension
+  in
+  let name =
+    match String.index_opt name '-' with
+    | Some i -> String.sub name 0 i
+    | None -> name
+  in
   let work = Filename.temp_dir "osm-ng-chunks-test-" "" in
-  Fun.protect ~finally:(fun () -> ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote work))))
+  Fun.protect ~finally:(fun () ->
+      ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote work))))
   @@ fun () ->
   Printf.printf "\n=== %s\n%!" name;
   let db = Db.create (Filename.concat work "db") in
@@ -2123,10 +3457,13 @@ let test_extract pbf =
   let extract =
     Option.map
       (fun (b : Osm_pbf.Header.bbox) ->
-        Osm_geometry.Coast.extract_of_header ~left:b.left ~bottom:b.bottom ~right:b.right ~top:b.top)
+        Osm_geometry.Coast.extract_of_header ~left:b.left ~bottom:b.bottom
+          ~right:b.right ~top:b.top)
       (Osm_pbf.Reader.with_file pbf (fun r -> (Osm_pbf.Reader.header r).bbox))
   in
-  ignore (Osm_geometry.Assemble.(run ?extract (in_db db) (base_of_db db)) : Osm_geometry.Assemble.result);
+  ignore
+    (Osm_geometry.Assemble.(run ?extract (in_db db) (base_of_db db))
+      : Osm_geometry.Assemble.result);
   test_db name db ~work
 
 let () =
@@ -2139,15 +3476,22 @@ let () =
   test_clip_lines ();
   test_chains ();
   Array.iteri
-    (fun i pbf -> if i > 0 then if Sys.file_exists pbf then test_extract pbf else Printf.printf "SKIP %s: missing\n" pbf)
+    (fun i pbf ->
+      if i > 0 then
+        if Sys.file_exists pbf then test_extract pbf
+        else Printf.printf "SKIP %s: missing\n" pbf)
     Sys.argv;
   (match Sys.getenv_opt "OSM_NG_TEST_DB" with
   | Some dir ->
       let work = Filename.temp_dir "osm-ng-chunks-test-" "" in
-      Fun.protect ~finally:(fun () -> ignore (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote work))))
+      Fun.protect ~finally:(fun () ->
+          ignore
+            (Sys.command (Printf.sprintf "rm -rf %s" (Filename.quote work))))
       @@ fun () ->
       Printf.printf "\n=== %s\n%!" dir;
-      test_db (Filename.basename dir |> Filename.remove_extension) (Db.open_ dir) ~work
+      test_db
+        (Filename.basename dir |> Filename.remove_extension)
+        (Db.open_ dir) ~work
   | None -> ());
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;

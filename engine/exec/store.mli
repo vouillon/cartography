@@ -1,33 +1,37 @@
 (** Buffered rows of a pipeline breaker, within the memory budget.
 
-    Batches are kept in memory (compacted, as chunks) while the budget allows; when a
-    reservation fails, the chunks held so far are written to a run in the query's
-    scratch space and their memory released. Reading gives back the same rows in the
-    same order, wherever they are, in the chunks added, except that a chunk written to
-    disk is cut into pieces of about 1 MB at most (so that a reader holding one chunk of
-    each of many stores holds little); strings keep their dictionaries (they are written
-    as codes, the dictionaries stay in memory). *)
+    Batches are kept in memory (compacted, as chunks) while the budget allows;
+    when a reservation fails, the chunks held so far are written to a run in the
+    query's scratch space and their memory released. Reading gives back the same
+    rows in the same order, wherever they are, in the chunks added, except that
+    a chunk written to disk is cut into pieces of about 1 MB at most (so that a
+    reader holding one chunk of each of many stores holds little); strings keep
+    their dictionaries (they are written as codes, the dictionaries stay in
+    memory). *)
 
 type t
 
 val create : ?first_keys:int list -> Scratch.t -> Type.any array -> t
-(** A store for rows of these column types. When [first_keys] is non-empty, row 0 of those
-    key columns is retained in memory per chunk so {!first_keys} can return it without
-    decoding disk pages. *)
+(** A store for rows of these column types. When [first_keys] is non-empty, row
+    0 of those key columns is retained in memory per chunk so {!first_keys} can
+    return it without decoding disk pages. *)
 
 val of_table : Scratch.t -> Type.any array -> Table.t -> int list -> t
-(** [of_table scratch types table columns]: the chunks of a stored table (these columns,
-    of these types), read where they are, without a copy: for a join's right side that
-    is a plain scan. Nothing can be added; it counts as {!spilled} (its rows are not in
-    memory) and freeing it leaves the table alone. *)
+(** [of_table scratch types table columns]: the chunks of a stored table (these
+    columns, of these types), read where they are, without a copy: for a join's
+    right side that is a plain scan. Nothing can be added; it counts as
+    {!spilled} (its rows are not in memory) and freeing it leaves the table
+    alone. *)
 
 val add : t -> Batch.t -> unit
 val add_columns : t -> Column.any array -> unit
 
 val add_to_disk : t -> Column.any array -> unit
-(** Appends a chunk directly to disk (for runs that are written once and read later). *)
+(** Appends a chunk directly to disk (for runs that are written once and read
+    later). *)
 
 val types : t -> Type.any array
+
 val length : t -> int
 (** Rows. *)
 
@@ -44,12 +48,13 @@ val read : t -> int -> Column.any array
 (** Chunk [i], in the order added (decoded from disk, or the one in memory). *)
 
 val read_columns : t -> int -> int list -> Column.any array
-(** [read_columns t i positions]: the columns at these positions of chunk [i] (only those
-    are decoded). Once closed (by {!chunk_count}, {!chunk_lengths} or a first read), a
-    store may be read from several domains at once. *)
+(** [read_columns t i positions]: the columns at these positions of chunk [i]
+    (only those are decoded). Once closed (by {!chunk_count}, {!chunk_lengths}
+    or a first read), a store may be read from several domains at once. *)
 
 val resident : t -> int -> bool
-(** Chunk [i] is one the store holds in memory (not read from disk or a table). *)
+(** Chunk [i] is one the store holds in memory (not read from disk or a table).
+*)
 
 val iter : t -> (Column.any array -> unit) -> unit
 
@@ -63,7 +68,8 @@ val columns_bytes : Column.any array -> int
 val columns_length : Column.any array -> int
 
 val spill : t -> unit
-(** Moves the chunks held in memory to the scratch files, releasing their reservation. *)
+(** Moves the chunks held in memory to the scratch files, releasing their
+    reservation. *)
 
 val disk_chunk_bytes : int
 (** Target byte size of a chunk written to disk. *)
@@ -73,6 +79,6 @@ val table_key_zone : t -> int -> (int -> Table.zone) option
     {!Table.zone} of column [pos] in chunk [c] without decoding any page. *)
 
 val first_keys : t -> keys:int list -> (int -> Column.any array) option
-(** When the store was created with [~first_keys:keys], returns a function giving a 1-row
-    array containing row 0 of each key column in [keys] for chunk [c] without decoding any
-    disk page. *)
+(** When the store was created with [~first_keys:keys], returns a function
+    giving a 1-row array containing row 0 of each key column in [keys] for chunk
+    [c] without decoding any disk page. *)

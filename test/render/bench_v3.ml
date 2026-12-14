@@ -32,7 +32,9 @@ let () =
   let read f = In_channel.with_open_bin f In_channel.input_all in
   let m = Map_manifest.read (Container.source_of_string (read map)) in
   if m.paging.index <> "" then
-    Map_manifest.load_index ~digest:Osm_render.Map_digest.digest m (Container.source_of_string (read (Filename.concat (Filename.dirname map) m.paging.index)));
+    Map_manifest.load_index ~digest:Osm_render.Map_digest.digest m
+      (Container.source_of_string
+         (read (Filename.concat (Filename.dirname map) m.paging.index)));
   let data = read (Filename.concat (Filename.dirname map) m.data) in
   let src = Container.source_of_string data in
   let chunks =
@@ -41,7 +43,8 @@ let () =
         if Map_manifest.is_label_chunk m i then None
         else
           let e = m.chunks.(i) in
-          Some (Container.sub_source src ~pos:(int_of_float e.offset) ~len:e.length))
+          Some
+            (Container.sub_source src ~pos:(int_of_float e.offset) ~len:e.length))
       (List.init (Array.length m.chunks) Fun.id)
   in
   let n = List.length chunks in
@@ -54,54 +57,110 @@ let () =
           let h = Map_chunk_v3.read_head s in
           let secs = Map_chunk_v3.sections s in
           let nf = Map_chunk_v3.features h in
-          let extra = Array.fold_left (fun a (_, e) -> a + e) 0 (Bp32.decode_multi_parts (List.assoc "multi_parts" secs)) in
+          let extra =
+            Array.fold_left
+              (fun a (_, e) -> a + e)
+              0
+              (Bp32.decode_multi_parts (List.assoc "multi_parts" secs))
+          in
           let pl = List.assoc "part_lens" secs in
-          let stored = Array.fold_left ( + ) 0 (Bp32.decode pl ~count:(nf + extra)) in
-          ((pl, nf + extra), [ (List.assoc "pt_anchors_rice" secs, 2 * nf); (List.assoc "pt_deltas_rice" secs, 2 * (stored - nf)) ]))
+          let stored =
+            Array.fold_left ( + ) 0 (Bp32.decode pl ~count:(nf + extra))
+          in
+          ( (pl, nf + extra),
+            [
+              (List.assoc "pt_anchors_rice" secs, 2 * nf);
+              (List.assoc "pt_deltas_rice" secs, 2 * (stored - nf));
+            ] ))
         chunks
     in
     let coding = "Rice32" in
-    let sum f = List.fold_left (fun (a, b) x -> let c, d = f x in (a + c, b + d)) (0, 0) streams in
+    let sum f =
+      List.fold_left
+        (fun (a, b) x ->
+          let c, d = f x in
+          (a + c, b + d))
+        (0, 0) streams
+    in
     let pl_ints, pl_bytes = sum (fun ((s, k), _) -> (k, String.length s)) in
     let pt_ints, pt_bytes =
-      sum (fun (_, l) -> List.fold_left (fun (a, b) (s, k) -> (a + k, b + String.length s)) (0, 0) l)
+      sum (fun (_, l) ->
+          List.fold_left
+            (fun (a, b) (s, k) -> (a + k, b + String.length s))
+            (0, 0) l)
     in
-    Printf.printf "%s: %d geometry chunks; part_lens %d integers in %d bytes; points (%s) %d integers in %d bytes\n" name n
-      pl_ints pl_bytes coding pt_ints pt_bytes;
-    let out = Array.make (List.fold_left (fun a ((_, k), l) -> List.fold_left (fun a (_, k) -> max a k) (max a k) l) 0 streams) 0 in
-    let dec_pt s k = Rice32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0 in
+    Printf.printf
+      "%s: %d geometry chunks; part_lens %d integers in %d bytes; points (%s) \
+       %d integers in %d bytes\n"
+      name n pl_ints pl_bytes coding pt_ints pt_bytes;
+    let out =
+      Array.make
+        (List.fold_left
+           (fun a ((_, k), l) ->
+             List.fold_left (fun a (_, k) -> max a k) (max a k) l)
+           0 streams)
+        0
+    in
+    let dec_pt s k =
+      Rice32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0
+    in
     List.iter
       (fun (label, ints, bytes, f) ->
         let t = best passes (fun () -> List.iter f streams) in
-        Printf.printf "  %-34s: %7.1f ms, %6.2f ns/integer, %5.0f MB/s decoded (u32), %4.0f MB/s coded\n" label
-          (1e3 *. t)
+        Printf.printf
+          "  %-34s: %7.1f ms, %6.2f ns/integer, %5.0f MB/s decoded (u32), \
+           %4.0f MB/s coded\n"
+          label (1e3 *. t)
           (1e9 *. t /. float ints)
           (4. *. float ints /. t /. 1e6)
           (float bytes /. t /. 1e6))
       [
-        ( "part_lens, Bp32.decode_into", pl_ints, pl_bytes,
-          fun ((s, k), _) -> Bp32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0 );
-        ( Printf.sprintf "points, %s.decode_into" coding, pt_ints, pt_bytes,
+        ( "part_lens, Bp32.decode_into",
+          pl_ints,
+          pl_bytes,
+          fun ((s, k), _) ->
+            Bp32.decode_into s ~pos:0 ~len:(String.length s) ~count:k out ~dst:0
+        );
+        ( Printf.sprintf "points, %s.decode_into" coding,
+          pt_ints,
+          pt_bytes,
           fun (_, l) -> List.iter (fun (s, k) -> dec_pt s k) l );
       ];
     begin
-      let points = List.fold_left (fun a s -> a + Map_chunk_v3.points (Map_chunk_v3.read_head s)) 0 chunks in
+      let points =
+        List.fold_left
+          (fun a s -> a + Map_chunk_v3.points (Map_chunk_v3.read_head s))
+          0 chunks
+      in
       List.iter
         (fun (label, f) ->
           let t = best passes (fun () -> List.iter f chunks) in
-          Printf.printf "  %-34s: %7.1f ms, %6.3f ms/chunk, %5.1f ns/point\n" label (1e3 *. t)
+          Printf.printf "  %-34s: %7.1f ms, %6.3f ms/chunk, %5.1f ns/point\n"
+            label (1e3 *. t)
             (1e3 *. t /. float n)
             (1e9 *. t /. float points))
         [
-          ("Map_chunk_v3.read_head", fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read_head s)));
-          ("Map_chunk_v3.read", fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read s)));
+          ( "Map_chunk_v3.read_head",
+            fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read_head s)) );
+          ( "Map_chunk_v3.read",
+            fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.read s)) );
           ( "read + to_chunk",
-            fun s -> ignore (Sys.opaque_identity (Map_chunk_v3.to_chunk (Map_chunk_v3.read s))) );
+            fun s ->
+              ignore
+                (Sys.opaque_identity
+                   (Map_chunk_v3.to_chunk (Map_chunk_v3.read s))) );
         ]
     end
   end
   else begin
-    let t = best passes (fun () -> List.iter (fun s -> ignore (Sys.opaque_identity (Map_chunk.read s))) chunks) in
-    Printf.printf "%s: %d geometry chunks (format 2), Map_chunk.read: %.1f ms, %.3f ms/chunk\n" name n (1e3 *. t)
+    let t =
+      best passes (fun () ->
+          List.iter
+            (fun s -> ignore (Sys.opaque_identity (Map_chunk.read s)))
+            chunks)
+    in
+    Printf.printf
+      "%s: %d geometry chunks (format 2), Map_chunk.read: %.1f ms, %.3f ms/chunk\n"
+      name n (1e3 *. t)
       (1e3 *. t /. float n)
   end

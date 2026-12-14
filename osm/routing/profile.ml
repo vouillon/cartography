@@ -21,12 +21,14 @@ let find (tags : tags) (k : string) =
 let closed = { forward = None; backward = None }
 
 let is_denied = function
-  | "no" | "private" | "agricultural" | "forestry" | "emergency" | "psv" | "military" | "delivery" ->
+  | "no" | "private" | "agricultural" | "forestry" | "emergency" | "psv"
+  | "military" | "delivery" ->
       true
   | _ -> false
 
 let is_allowed = function
-  | "yes" | "permissive" | "designated" | "destination" | "customers" | "official" | "permit" ->
+  | "yes" | "permissive" | "designated" | "destination" | "customers"
+  | "official" | "permit" ->
       true
   | _ -> false
 
@@ -44,11 +46,15 @@ let decision keys tags =
 
 (* ---- maxspeed ---- *)
 
-let digits s = String.length s > 0 && String.for_all (function '0' .. '9' -> true | _ -> false) s
+let digits s =
+  String.length s > 0
+  && String.for_all (function '0' .. '9' -> true | _ -> false) s
 
 let parse_maxspeed s =
   let in_range n = if n >= 1 && n <= 300 then Some n else None in
-  let number s = if digits s && String.length s <= 9 then Some (int_of_string s) else None in
+  let number s =
+    if digits s && String.length s <= 9 then Some (int_of_string s) else None
+  in
   let with_unit unit =
     let n = String.length s and u = String.length unit in
     if n > u && String.equal (String.sub s (n - u) u) unit then
@@ -69,9 +75,11 @@ let parse_maxspeed s =
       | Some n -> in_range n
       | None -> (
           match with_unit "mph" with
-          | Some n -> in_range (Float.to_int (Float.round (float n *. 1.609344)))
+          | Some n ->
+              in_range (Float.to_int (Float.round (float n *. 1.609344)))
           | None ->
-              List.find_map with_unit [ "km/h"; "kmh"; "kph" ] |> Fun.flip Option.bind in_range))
+              List.find_map with_unit [ "km/h"; "kmh"; "kph" ]
+              |> Fun.flip Option.bind in_range))
 
 (* ---- Ways ---- *)
 
@@ -97,8 +105,11 @@ let vehicle_direction tags cls s =
         | Some ("roundabout" | "circular") -> true
         | _ -> false
       in
-      if is_roundabout || String.equal cls "motorway" || String.equal cls "motorway_link" then
-        fwd s
+      if
+        is_roundabout
+        || String.equal cls "motorway"
+        || String.equal cls "motorway_link"
+      then fwd s
       else both s
 
 let mem_str (x : string) xs = List.exists (String.equal x) xs
@@ -149,30 +160,69 @@ let car =
   profile ~name:"car"
     ~speeds:
       [
-        ("motorway", 110); ("motorway_link", 60); ("trunk", 90); ("trunk_link", 50);
-        ("primary", 70); ("primary_link", 45); ("secondary", 60); ("secondary_link", 40);
-        ("tertiary", 50); ("tertiary_link", 35); ("unclassified", 40); ("residential", 30);
-        ("living_street", 10); ("service", 15); ("road", 30); ("ferry", 10);
+        ("motorway", 110);
+        ("motorway_link", 60);
+        ("trunk", 90);
+        ("trunk_link", 50);
+        ("primary", 70);
+        ("primary_link", 45);
+        ("secondary", 60);
+        ("secondary_link", 40);
+        ("tertiary", 50);
+        ("tertiary_link", 35);
+        ("unclassified", 40);
+        ("residential", 30);
+        ("living_street", 10);
+        ("service", 15);
+        ("road", 30);
+        ("ferry", 10);
       ]
     ~access_keys:[ "motorcar"; "motor_vehicle"; "vehicle"; "access" ]
     ~speed:(fun s m -> Option.value m ~default:s)
     ~direction:vehicle_direction
     ~blocked:
       [
-        "bollard"; "block"; "bus_trap"; "chain"; "cycle_barrier"; "debris"; "fence";
-        "full-height_turnstile"; "hedge"; "jersey_barrier"; "kissing_gate"; "log";
-        "motorcycle_barrier"; "stile"; "turnstile"; "wall";
+        "bollard";
+        "block";
+        "bus_trap";
+        "chain";
+        "cycle_barrier";
+        "debris";
+        "fence";
+        "full-height_turnstile";
+        "hedge";
+        "jersey_barrier";
+        "kissing_gate";
+        "log";
+        "motorcycle_barrier";
+        "stile";
+        "turnstile";
+        "wall";
       ]
 
 let bicycle =
   profile ~name:"bicycle"
     ~speeds:
       [
-        ("trunk", 18); ("trunk_link", 18); ("primary", 18); ("primary_link", 18);
-        ("secondary", 18); ("secondary_link", 18); ("tertiary", 18); ("tertiary_link", 18);
-        ("unclassified", 18); ("residential", 18); ("road", 15); ("living_street", 10);
-        ("service", 15); ("track", 12); ("path", 12); ("cycleway", 18); ("footway", 6);
-        ("pedestrian", 6); ("ferry", 10);
+        ("trunk", 18);
+        ("trunk_link", 18);
+        ("primary", 18);
+        ("primary_link", 18);
+        ("secondary", 18);
+        ("secondary_link", 18);
+        ("tertiary", 18);
+        ("tertiary_link", 18);
+        ("unclassified", 18);
+        ("residential", 18);
+        ("road", 15);
+        ("living_street", 10);
+        ("service", 15);
+        ("track", 12);
+        ("path", 12);
+        ("cycleway", 18);
+        ("footway", 6);
+        ("pedestrian", 6);
+        ("ferry", 10);
       ]
     ~access_keys:[ "bicycle"; "vehicle"; "access" ]
     ~speed:(fun s m -> match m with Some m -> min s m | None -> s)
@@ -190,17 +240,41 @@ let bicycle =
           then both s
           else vehicle_direction tags cls s)
     ~blocked:
-      [ "fence"; "full-height_turnstile"; "hedge"; "kissing_gate"; "stile"; "turnstile"; "wall" ]
+      [
+        "fence";
+        "full-height_turnstile";
+        "hedge";
+        "kissing_gate";
+        "stile";
+        "turnstile";
+        "wall";
+      ]
 
 let foot =
   profile ~name:"foot"
     ~speeds:
       [
-        ("trunk", 5); ("trunk_link", 5); ("primary", 5); ("primary_link", 5);
-        ("secondary", 5); ("secondary_link", 5); ("tertiary", 5); ("tertiary_link", 5);
-        ("unclassified", 5); ("residential", 5); ("road", 5); ("living_street", 5);
-        ("service", 5); ("track", 5); ("path", 5); ("cycleway", 5); ("footway", 5);
-        ("pedestrian", 5); ("bridleway", 5); ("steps", 3); ("ferry", 10);
+        ("trunk", 5);
+        ("trunk_link", 5);
+        ("primary", 5);
+        ("primary_link", 5);
+        ("secondary", 5);
+        ("secondary_link", 5);
+        ("tertiary", 5);
+        ("tertiary_link", 5);
+        ("unclassified", 5);
+        ("residential", 5);
+        ("road", 5);
+        ("living_street", 5);
+        ("service", 5);
+        ("track", 5);
+        ("path", 5);
+        ("cycleway", 5);
+        ("footway", 5);
+        ("pedestrian", 5);
+        ("bridleway", 5);
+        ("steps", 3);
+        ("ferry", 10);
       ]
     ~access_keys:[ "foot"; "access" ]
     ~speed:(fun s _ -> s)
@@ -221,28 +295,47 @@ let routable tags =
       Option.is_some s.forward || Option.is_some s.backward)
     all
 
-let time_ds ~length_dm ~speed_kmh = ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)
+let time_ds ~length_dm ~speed_kmh =
+  ((length_dm * 36) + (5 * speed_kmh)) / (10 * speed_kmh)
 
 let way_keys =
   [|
-    "route";          (* 0 *)
-    "highway";        (* 1 *)
-    "area";           (* 2 *)
-    "maxspeed";       (* 3 *)
-    "oneway";         (* 4 *)
-    "junction";       (* 5 *)
-    "motorcar";       (* 6 *)
-    "motor_vehicle";  (* 7 *)
-    "vehicle";        (* 8 *)
-    "access";         (* 9 *)
-    "bicycle";        (* 10 *)
-    "oneway:bicycle"; (* 11 *)
-    "cycleway";       (* 12 *)
-    "cycleway:left";  (* 13 *)
-    "cycleway:right"; (* 14 *)
-    "cycleway:both";  (* 15 *)
-    "foot";           (* 16 *)
-    "oneway:foot";    (* 17 *)
+    "route";
+    (* 0 *)
+    "highway";
+    (* 1 *)
+    "area";
+    (* 2 *)
+    "maxspeed";
+    (* 3 *)
+    "oneway";
+    (* 4 *)
+    "junction";
+    (* 5 *)
+    "motorcar";
+    (* 6 *)
+    "motor_vehicle";
+    (* 7 *)
+    "vehicle";
+    (* 8 *)
+    "access";
+    (* 9 *)
+    "bicycle";
+    (* 10 *)
+    "oneway:bicycle";
+    (* 11 *)
+    "cycleway";
+    (* 12 *)
+    "cycleway:left";
+    (* 13 *)
+    "cycleway:right";
+    (* 14 *)
+    "cycleway:both";
+    (* 15 *)
+    "foot";
+    (* 16 *)
+    "oneway:foot";
+    (* 17 *)
   |]
 
 let car_class_speed = function
@@ -260,8 +353,10 @@ let car_class_speed = function
   | _ -> 0
 
 let bike_class_speed = function
-  | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary" | "secondary_link"
-  | "tertiary" | "tertiary_link" | "unclassified" | "residential" | "cycleway" -> 18
+  | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary"
+  | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
+  | "residential" | "cycleway" ->
+      18
   | "road" | "service" -> 15
   | "track" | "path" -> 12
   | "living_street" | "ferry" -> 10
@@ -269,9 +364,11 @@ let bike_class_speed = function
   | _ -> 0
 
 let foot_class_speed = function
-  | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary" | "secondary_link"
-  | "tertiary" | "tertiary_link" | "unclassified" | "residential" | "road" | "living_street"
-  | "service" | "track" | "path" | "cycleway" | "footway" | "pedestrian" | "bridleway" -> 5
+  | "trunk" | "trunk_link" | "primary" | "primary_link" | "secondary"
+  | "secondary_link" | "tertiary" | "tertiary_link" | "unclassified"
+  | "residential" | "road" | "living_street" | "service" | "track" | "path"
+  | "cycleway" | "footway" | "pedestrian" | "bridleway" ->
+      5
   | "steps" -> 3
   | "ferry" -> 10
   | _ -> 0
@@ -293,8 +390,11 @@ let vehicle_dir_slots (s : string option array) cls sp =
         | Some ("roundabout" | "circular") -> true
         | _ -> false
       in
-      if is_roundabout || String.equal cls "motorway" || String.equal cls "motorway_link" then
-        fwd sp
+      if
+        is_roundabout
+        || String.equal cls "motorway"
+        || String.equal cls "motorway_link"
+      then fwd sp
       else both sp
 
 let is_opposite_cycleway = function
@@ -363,7 +463,9 @@ let way_from_slots (s : string option array) =
             let base = bike_class_speed cls in
             if base = 0 || is_denied_slots bike_access_slots then closed
             else
-              let sp = match get_ms () with Some m -> min base m | None -> base in
+              let sp =
+                match get_ms () with Some m -> min base m | None -> base
+              in
               bike_dir_slots s cls sp
           in
           let foot_sp =

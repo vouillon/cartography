@@ -17,16 +17,20 @@ let rec remove path =
   | exception Unix.Unix_error _ -> ()
 
 let highway_ways db =
-  let nodes = Nodes.table db and way_tags = Way_tags.table db and way_nodes = Way_nodes.table db in
+  let nodes = Nodes.table db
+  and way_tags = Way_tags.table db
+  and way_nodes = Way_nodes.table db in
   let mid l = E.((list_min l + list_max l) / int 2) in
   Q.scan way_nodes
-  |> Q.semi_join ~on:[ (Way_nodes.way, Way_tags.way) ]
+  |> Q.semi_join
+       ~on:[ (Way_nodes.way, Way_tags.way) ]
        (Q.scan way_tags |> Q.filter E.(Way_tags.key = string "highway"))
   |> Q.join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan nodes)
   |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
   |> Q.group_by [ Way_nodes.way ]
        [ Agg.list Nodes.lon |> as_ "lons"; Agg.list Nodes.lat |> as_ "lats" ]
-  |> Q.with_column "hilbert" (Spatial.Hilbert.expr (mid (col "lons")) (mid (col "lats")))
+  |> Q.with_column "hilbert"
+       (Spatial.Hilbert.expr (mid (col "lons")) (mid (col "lats")))
   |> Q.order_by [ col "hilbert" ]
 
 (* Base statistics, as tables: tag counts per key (a group_by on strings, sorted), and
@@ -55,30 +59,48 @@ let build ?(chunk = 65_536) pbf dir ~memory ~domains =
       stats db;
       Db.materialize db "bench/highway_ways" (highway_ways db);
       ignore
-        (Osm_routing.Extract.run (Osm_routing.Extract.in_db db) (Osm_routing.Extract.base_of_db db)
+        (Osm_routing.Extract.run
+           (Osm_routing.Extract.in_db db)
+           (Osm_routing.Extract.base_of_db db)
           : Osm_routing.Extract.result);
       (* With the sea (the header's rectangle), on a grid ten times finer than the
          default: Monaco's coastline then meets about a hundred cells. *)
       ignore
-        (Osm_geometry.Assemble.run ?extract:(Osm_geometry.Coast.extract_of_db db) ~sea_cell:50_000
-           (Osm_geometry.Assemble.in_db db) (Osm_geometry.Assemble.base_of_db db)
+        (Osm_geometry.Assemble.run
+           ?extract:(Osm_geometry.Coast.extract_of_db db)
+           ~sea_cell:50_000
+           (Osm_geometry.Assemble.in_db db)
+           (Osm_geometry.Assemble.base_of_db db)
           : Osm_geometry.Assemble.result))
 
 let rec files dir rel =
   Array.to_list (Sys.readdir dir)
   |> List.sort compare
   |> List.concat_map (fun f ->
-         let path = Filename.concat dir f and rel = if rel = "" then f else rel ^ "/" ^ f in
-         if Sys.is_directory path then files path rel else [ rel ])
+      let path = Filename.concat dir f
+      and rel = if rel = "" then f else rel ^ "/" ^ f in
+      if Sys.is_directory path then files path rel else [ rel ])
 
 let read path = In_channel.with_open_bin path In_channel.input_all
 
 let compare_dbs a b =
-  let fa = List.filter (fun f -> not (String.starts_with ~prefix:".tmp/" f)) (files a "") in
-  let fb = List.filter (fun f -> not (String.starts_with ~prefix:".tmp/" f)) (files b "") in
+  let fa =
+    List.filter
+      (fun f -> not (String.starts_with ~prefix:".tmp/" f))
+      (files a "")
+  in
+  let fb =
+    List.filter
+      (fun f -> not (String.starts_with ~prefix:".tmp/" f))
+      (files b "")
+  in
   if fa <> fb then Error "different sets of files"
   else
-    match List.find_opt (fun f -> read (Filename.concat a f) <> read (Filename.concat b f)) fa with
+    match
+      List.find_opt
+        (fun f -> read (Filename.concat a f) <> read (Filename.concat b f))
+        fa
+    with
     | Some f -> Error ("different file " ^ f)
     | None -> Ok (List.length fa)
 
@@ -110,10 +132,14 @@ let check pbf configs =
                 let tmp = Sys.readdir (Filename.concat dir ".tmp") in
                 match compare_dbs reference dir with
                 | Ok n when tmp = [||] ->
-                    Printf.printf "ok: %s, %s: %d files byte-identical to the unlimited, 1-domain run\n%!"
+                    Printf.printf
+                      "ok: %s, %s: %d files byte-identical to the unlimited, \
+                       1-domain run\n\
+                       %!"
                       name config n
                 | Ok _ ->
-                    Printf.printf "FAIL: %s, %s: scratch files left in .tmp/\n" name config;
+                    Printf.printf "FAIL: %s, %s: scratch files left in .tmp/\n"
+                      name config;
                     exit 1
                 | Error msg ->
                     Printf.printf "FAIL: %s, %s: %s\n" name config msg;

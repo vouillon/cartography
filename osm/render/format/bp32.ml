@@ -32,7 +32,8 @@ let bit_length v =
   !n
 
 let check_value v =
-  if v < 0 || (wide_ints && v lsr 32 <> 0) then invalid_arg "Bp32.encode: value outside 0 .. 2^32 - 1"
+  if v < 0 || (wide_ints && v lsr 32 <> 0) then
+    invalid_arg "Bp32.encode: value outside 0 .. 2^32 - 1"
 
 let encode values =
   let n = Array.length values in
@@ -55,8 +56,8 @@ let encode values =
     done;
     let bw = bit_length !o in
     put bw;
-    if bw > 0 then begin
-      if bw <= fast_bits then begin
+    if bw > 0 then
+      begin if bw <= fast_bits then begin
         let acc = ref 0 and bits = ref 0 in
         for i = !first to last do
           acc := !acc lor (Array.unsafe_get values i lsl !bits);
@@ -72,7 +73,11 @@ let encode values =
       else begin
         let acc = ref 0L and bits = ref 0 in
         for i = !first to last do
-          acc := Int64.logor !acc (Int64.shift_left (Int64.of_int (Array.unsafe_get values i)) !bits);
+          acc :=
+            Int64.logor !acc
+              (Int64.shift_left
+                 (Int64.of_int (Array.unsafe_get values i))
+                 !bits);
           bits := !bits + bw;
           while !bits >= 8 do
             put (Int64.to_int (Int64.logand !acc 0xffL));
@@ -82,7 +87,7 @@ let encode values =
         done;
         if !bits > 0 then put (Int64.to_int !acc)
       end
-    end;
+      end;
     first := !first + m
   done;
   Bytes.sub_string out 0 !pos
@@ -110,12 +115,17 @@ let unpack_int64 s src n bw out dst =
   let acc = ref 0L and bits = ref 0 and src = ref src in
   for i = dst to dst + n - 1 do
     while !bits < bw do
-      acc := Int64.logor !acc (Int64.shift_left (Int64.of_int (Char.code (String.unsafe_get s !src))) !bits);
+      acc :=
+        Int64.logor !acc
+          (Int64.shift_left
+             (Int64.of_int (Char.code (String.unsafe_get s !src)))
+             !bits);
       incr src;
       bits := !bits + 8
     done;
     let v = Int64.logand !acc mask in
-    if Int64.compare v (Int64.of_int max_int) > 0 then fail "value %Ld does not fit in an int here" v;
+    if Int64.compare v (Int64.of_int max_int) > 0 then
+      fail "value %Ld does not fit in an int here" v;
     Array.unsafe_set out i (Int64.to_int v);
     acc := Int64.shift_right_logical !acc bw;
     bits := !bits - bw
@@ -140,13 +150,17 @@ let path = ref 0
    caller checked they are in [s]). *)
 let unpack_block s ~src ~n ~bw out ~dst =
   if bw = 0 then Array.fill out dst n 0
-  else if wide_ints && n = 32 && src + (4 * bw) + 8 <= String.length s && !path = 0 then unpack_words s src bw out dst
+  else if
+    wide_ints && n = 32 && src + (4 * bw) + 8 <= String.length s && !path = 0
+  then unpack_words s src bw out dst
   else if bw <= fast_bits && !path < 2 then unpack_bytes s src n bw out dst
   else unpack_int64 s src n bw out dst
 
 let decode_into s ~pos ~len ~count out ~dst =
-  if count < 0 || dst < 0 || dst > Array.length out - count then invalid_arg "Bp32.decode_into";
-  if pos < 0 || len < 0 || pos > String.length s - len then invalid_arg "Bp32.decode_into: range";
+  if count < 0 || dst < 0 || dst > Array.length out - count then
+    invalid_arg "Bp32.decode_into";
+  if pos < 0 || len < 0 || pos > String.length s - len then
+    invalid_arg "Bp32.decode_into: range";
   let stop = pos + len in
   let at = ref pos and d = ref dst and remaining = ref count in
   while !remaining > 0 do
@@ -169,16 +183,18 @@ let decode_into s ~pos ~len ~count out ~dst =
    least its header byte. *)
 let decode s ~count =
   if count < 0 then invalid_arg "Bp32.decode: negative count";
-  if count / 32 > String.length s then fail "%d values in %d bytes" count (String.length s);
+  if count / 32 > String.length s then
+    fail "%d values in %d bytes" count (String.length s);
   let out = Array.make count 0 in
   decode_into s ~pos:0 ~len:(String.length s) ~count out ~dst:0;
   out
 
 let zigzag32 d =
-  if wide_ints && (d < -(1 lsl 31) || d >= 1 lsl 31) then invalid_arg "Bp32.zigzag32: outside the i32 range";
-  if d >= 0 then d lsl 1 else ((-d) lsl 1) - 1
+  if wide_ints && (d < -(1 lsl 31) || d >= 1 lsl 31) then
+    invalid_arg "Bp32.zigzag32: outside the i32 range";
+  if d >= 0 then d lsl 1 else (-d lsl 1) - 1
 
-let unzigzag32 z = (z lsr 1) lxor (- (z land 1))
+let unzigzag32 z = (z lsr 1) lxor -(z land 1)
 
 let decode_zigzag s ~count =
   let out = decode s ~count in
@@ -191,7 +207,8 @@ let decode_zigzag s ~count =
 let put_uleb128 b v =
   let v = ref v in
   while Int64.unsigned_compare !v 0x80L >= 0 do
-    Buffer.add_char b (Char.chr (Int64.to_int (Int64.logor (Int64.logand !v 0x7fL) 0x80L)));
+    Buffer.add_char b
+      (Char.chr (Int64.to_int (Int64.logor (Int64.logand !v 0x7fL) 0x80L)));
     v := Int64.shift_right_logical !v 7
   done;
   Buffer.add_char b (Char.chr (Int64.to_int !v))
@@ -200,11 +217,13 @@ let get_uleb128 s ~pos =
   let value = ref 0L and shift = ref 0 in
   let done_ = ref false in
   while not !done_ do
-    if !pos >= String.length s || !shift >= 64 then fail "truncated or overlong uleb128";
+    if !pos >= String.length s || !shift >= 64 then
+      fail "truncated or overlong uleb128";
     let c = Char.code (String.unsafe_get s !pos) in
     incr pos;
     if !shift = 63 && c > 1 then fail "overlong uleb128";
-    value := Int64.logor !value (Int64.shift_left (Int64.of_int (c land 0x7f)) !shift);
+    value :=
+      Int64.logor !value (Int64.shift_left (Int64.of_int (c land 0x7f)) !shift);
     done_ := c land 0x80 = 0;
     shift := !shift + 7
   done;
@@ -215,7 +234,7 @@ let put_uleb_int b v =
   if v < 0 then invalid_arg "Bp32.put_uleb_int: negative value";
   let v = ref v in
   while !v >= 0x80 do
-    Buffer.add_char b (Char.unsafe_chr ((!v land 0x7f) lor 0x80));
+    Buffer.add_char b (Char.unsafe_chr (!v land 0x7f lor 0x80));
     v := !v lsr 7
   done;
   Buffer.add_char b (Char.unsafe_chr !v)
@@ -223,7 +242,8 @@ let put_uleb_int b v =
 let get_uleb_int s ~pos =
   let v = get_uleb128 s ~pos in
   (* Unsigned: a value of 2^63 or more reads as a negative int64. *)
-  if Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int max_int) > 0 then fail "uleb128 value %Lu too large" v;
+  if Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int max_int) > 0 then
+    fail "uleb128 value %Lu too large" v;
   Int64.to_int v
 
 let encode_rle3 values =
@@ -258,7 +278,8 @@ let decode_rle3 s ~count =
 
 let zigzag64 d = Int64.logxor (Int64.shift_left d 1) (Int64.shift_right d 63)
 
-let unzigzag64 z = Int64.logxor (Int64.shift_right_logical z 1) (Int64.neg (Int64.logand z 1L))
+let unzigzag64 z =
+  Int64.logxor (Int64.shift_right_logical z 1) (Int64.neg (Int64.logand z 1L))
 
 let encode_deltas64 values =
   let out = Buffer.create (Array.length values * 2) in
@@ -303,8 +324,10 @@ let decode_multi_parts s =
   while !pos < String.length s do
     let delta = get_uleb_int s ~pos in
     let extra = get_uleb_int s ~pos in
-    if ((not !first) && delta < 1) || extra < 1 then fail "invalid multi_parts entry";
-    if delta > max_int - !previous then fail "multi_parts feature index overflow";
+    if ((not !first) && delta < 1) || extra < 1 then
+      fail "invalid multi_parts entry";
+    if delta > max_int - !previous then
+      fail "multi_parts feature index overflow";
     let feature = !previous + delta in
     out := (feature, extra) :: !out;
     previous := feature;

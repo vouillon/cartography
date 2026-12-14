@@ -40,5 +40,8 @@ let rec to_string = function
   | Bool b -> string_of_bool b
   | String s -> s
   | List l ->
-      let elt = function String s -> Printf.sprintf "%S" s | v -> to_string v in
+      let elt = function
+        | String s -> Printf.sprintf "%S" s
+        | v -> to_string v
+      in
       "[" ^ String.concat "; " (List.map elt l) ^ "]"

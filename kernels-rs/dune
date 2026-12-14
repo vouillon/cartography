@@ -1,4 +1,5 @@
 ; A manual `cargo build` in the source tree creates target/; keep dune out of it.
+
 (dirs :standard \ target)
 
 ; Cargo's target directory is _build/cargo-target, outside the dune context:

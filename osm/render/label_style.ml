@@ -2,7 +2,14 @@ open Map_format
 
 type kind = Place | Area | Road | Waterway
 
-type t = { style : Map_labels.style; kind : kind; min_zoom : float; floor_zoom : float; max_zoom : float; base : int }
+type t = {
+  style : Map_labels.style;
+  kind : kind;
+  min_zoom : float;
+  floor_zoom : float;
+  max_zoom : float;
+  base : int;
+}
 
 let hex ?(a = 1.) c =
   let f k = float ((c lsr k) land 0xff) /. 255. in
@@ -10,12 +17,27 @@ let hex ?(a = 1.) c =
 
 let white = hex ~a:0.9 0xffffff
 
-let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5) ?(repeat_px = 0.) ?(max_angle = 45.)
-    ?(padding_px = 2.) ?(max_zoom = infinity) ?floor ~kind ~size ~min_zoom ~base name colour =
-  let placement : Map_labels.placement = match kind with Road | Waterway -> Line | Place | Area -> Point in
+let label ?(bold = false) ?(italic = false) ?(halo = white) ?(halo_px = 1.5)
+    ?(repeat_px = 0.) ?(max_angle = 45.) ?(padding_px = 2.)
+    ?(max_zoom = infinity) ?floor ~kind ~size ~min_zoom ~base name colour =
+  let placement : Map_labels.placement =
+    match kind with Road | Waterway -> Line | Place | Area -> Point
+  in
   {
     style =
-      { name; placement; size_px = size; bold; italic; colour; halo; halo_px; repeat_px; max_angle; padding_px };
+      {
+        name;
+        placement;
+        size_px = size;
+        bold;
+        italic;
+        colour;
+        halo;
+        halo_px;
+        repeat_px;
+        max_angle;
+        padding_px;
+      };
     kind;
     min_zoom;
     floor_zoom = Option.value floor ~default:min_zoom;
@@ -33,32 +55,50 @@ let dark = hex 0x222222
 
 let classes =
   [|
-    place "country" (hex 0x6d3e6d) ~size:15. ~bold:true ~min_zoom:3. ~max_zoom:9. ~base:950_000;
-    place "state" (hex 0x6d3e6d) ~size:13. ~min_zoom:5. ~max_zoom:10. ~base:900_000;
-    place "city" dark ~size:15. ~bold:true ~floor:4. ~min_zoom:6. ~max_zoom:15. ~base:800_000;
-    place "town" dark ~size:13. ~bold:true ~floor:7. ~min_zoom:9. ~max_zoom:16. ~base:700_000;
-    place "village" (hex 0x333333) ~size:12. ~floor:9. ~min_zoom:12. ~max_zoom:18. ~base:500_000;
-    place "suburb" (hex 0x555555) ~size:12. ~floor:10. ~min_zoom:12. ~max_zoom:17. ~base:450_000;
-    place "island" (hex 0x333333) ~size:12. ~italic:true ~floor:9. ~min_zoom:10. ~base:400_000;
-    place "hamlet" (hex 0x444444) ~size:11. ~floor:12. ~min_zoom:14. ~base:300_000;
-    place "neighbourhood" (hex 0x666666) ~size:11. ~floor:13. ~min_zoom:15. ~base:250_000;
-    place "locality" (hex 0x666666) ~size:11. ~italic:true ~floor:13. ~min_zoom:15. ~base:200_000;
+    place "country" (hex 0x6d3e6d) ~size:15. ~bold:true ~min_zoom:3.
+      ~max_zoom:9. ~base:950_000;
+    place "state" (hex 0x6d3e6d) ~size:13. ~min_zoom:5. ~max_zoom:10.
+      ~base:900_000;
+    place "city" dark ~size:15. ~bold:true ~floor:4. ~min_zoom:6. ~max_zoom:15.
+      ~base:800_000;
+    place "town" dark ~size:13. ~bold:true ~floor:7. ~min_zoom:9. ~max_zoom:16.
+      ~base:700_000;
+    place "village" (hex 0x333333) ~size:12. ~floor:9. ~min_zoom:12.
+      ~max_zoom:18. ~base:500_000;
+    place "suburb" (hex 0x555555) ~size:12. ~floor:10. ~min_zoom:12.
+      ~max_zoom:17. ~base:450_000;
+    place "island" (hex 0x333333) ~size:12. ~italic:true ~floor:9. ~min_zoom:10.
+      ~base:400_000;
+    place "hamlet" (hex 0x444444) ~size:11. ~floor:12. ~min_zoom:14.
+      ~base:300_000;
+    place "neighbourhood" (hex 0x666666) ~size:11. ~floor:13. ~min_zoom:15.
+      ~base:250_000;
+    place "locality" (hex 0x666666) ~size:11. ~italic:true ~floor:13.
+      ~min_zoom:15. ~base:200_000;
     road "road_major" (hex 0x333333) ~min_zoom:10. ~base:600_000;
     road "road_primary" (hex 0x333333) ~min_zoom:12. ~base:590_000;
     road "road_secondary" (hex 0x333333) ~min_zoom:13. ~base:580_000;
     road "road_tertiary" (hex 0x333333) ~min_zoom:14. ~base:570_000;
     road "road_minor" (hex 0x333333) ~size:10.5 ~min_zoom:15. ~base:560_000;
     road "road_path" (hex 0x444444) ~size:10. ~min_zoom:16. ~base:550_000;
-    label "river" (hex 0x1f5f8b) ~kind:Waterway ~size:12. ~italic:true ~repeat_px:500. ~min_zoom:9. ~base:520_000;
-    label "stream" (hex 0x1f5f8b) ~kind:Waterway ~size:10. ~italic:true ~repeat_px:400. ~min_zoom:15. ~base:510_000;
-    label "water" (hex 0x1f5f8b) ~kind:Area ~size:12. ~italic:true ~repeat_px:200. ~min_zoom:8. ~base:350_000;
-    label "park" (hex 0x2f6b2f) ~kind:Area ~size:11. ~italic:true ~repeat_px:200. ~min_zoom:10. ~base:320_000;
+    label "river" (hex 0x1f5f8b) ~kind:Waterway ~size:12. ~italic:true
+      ~repeat_px:500. ~min_zoom:9. ~base:520_000;
+    label "stream" (hex 0x1f5f8b) ~kind:Waterway ~size:10. ~italic:true
+      ~repeat_px:400. ~min_zoom:15. ~base:510_000;
+    label "water" (hex 0x1f5f8b) ~kind:Area ~size:12. ~italic:true
+      ~repeat_px:200. ~min_zoom:8. ~base:350_000;
+    label "park" (hex 0x2f6b2f) ~kind:Area ~size:11. ~italic:true
+      ~repeat_px:200. ~min_zoom:10. ~base:320_000;
   |]
 
 let count = Array.length classes
 
 let index name =
-  let rec go i = if i = count then raise Not_found else if String.equal classes.(i).style.name name then i else go (i + 1) in
+  let rec go i =
+    if i = count then raise Not_found
+    else if String.equal classes.(i).style.name name then i
+    else go (i + 1)
+  in
   go 0
 
 let styles () = Array.map (fun c -> c.style) classes
@@ -69,8 +109,9 @@ let rec assoc_str (key : string) = function
 
 let place_class tags =
   match assoc_str "place" tags with
-  | Some ("country" | "state" | "city" | "town" | "village" | "suburb" | "island" | "hamlet" | "neighbourhood" | "locality" as p)
-    ->
+  | Some
+      (( "country" | "state" | "city" | "town" | "village" | "suburb" | "island"
+       | "hamlet" | "neighbourhood" | "locality" ) as p) ->
       Some (index p)
   | Some ("quarter" | "borough") -> Some (index "suburb")
   | Some ("province" | "region") -> Some (index "state")
@@ -79,7 +120,10 @@ let place_class tags =
   | _ -> None
 
 let area_class cls =
-  match Style.name cls with "water" -> Some (index "water") | "park" | "wood" -> Some (index "park") | _ -> None
+  match Style.name cls with
+  | "water" -> Some (index "water")
+  | "park" | "wood" -> Some (index "park")
+  | _ -> None
 
 let line_class cls =
   match Style.name cls with
@@ -98,7 +142,6 @@ let clean s =
   if String.equal s "" || not (String.is_valid_utf_8 s) then None else Some s
 
 let first_ref s = match String.split_on_char ';' s with r :: _ -> r | [] -> s
-
 let road_major_idx = index "road_major"
 
 let text ~cls tags =
@@ -106,10 +149,11 @@ let text ~cls tags =
   let ref_ () = Option.bind (Option.map first_ref (get "ref")) clean in
   if cls = road_major_idx then
     let is_mw =
-      match assoc_str "highway" tags with Some ("motorway" | "motorway_link") -> true | _ -> false
+      match assoc_str "highway" tags with
+      | Some ("motorway" | "motorway_link") -> true
+      | _ -> false
     in
-    if is_mw then
-      match ref_ () with Some r -> Some r | None -> get "name"
+    if is_mw then match ref_ () with Some r -> Some r | None -> get "name"
     else match get "name" with Some n -> Some n | None -> ref_ ()
   else get "name"
 
@@ -127,7 +171,8 @@ type text_codes = {
   v_motorway_link : int;
 }
 
-let text_cache : text_codes option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+let text_cache : text_codes option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
 
 let assoc_code kc vc k0 v0 len kcode =
   if kcode < 0 then -1
@@ -143,8 +188,10 @@ let compile_text ~keys:kc ~values:vc =
   let d =
     match Domain.DLS.get text_cache with
     | Some d
-      when C.same_dict_key d.k_dict kc && d.k_size = C.dict_size kc
-           && C.same_dict_key d.v_dict vc && d.v_size = C.dict_size vc ->
+      when C.same_dict_key d.k_dict kc
+           && d.k_size = C.dict_size kc
+           && C.same_dict_key d.v_dict vc
+           && d.v_size = C.dict_size vc ->
         d
     | _ ->
         let d =
@@ -177,16 +224,19 @@ let compile_text ~keys:kc ~values:vc =
     if cls = road_major_idx then
       let hv = assoc_code kc vc k0 v0 len d.k_highway in
       let is_mw = hv >= 0 && (hv = d.v_motorway || hv = d.v_motorway_link) in
-      if is_mw then
-        match ref_ () with Some r -> Some r | None -> get d.k_name
+      if is_mw then match ref_ () with Some r -> Some r | None -> get d.k_name
       else match get d.k_name with Some n -> Some n | None -> ref_ ()
     else get d.k_name
 
-let is_capital tags = match assoc_str "capital" tags with Some ("yes" | "2") -> true | _ -> false
+let is_capital tags =
+  match assoc_str "capital" tags with Some ("yes" | "2") -> true | _ -> false
 
 let place_priority ~cls tags =
   let pop =
-    match Option.bind (assoc_str "population" tags) (fun s -> int_of_string_opt (String.trim s)) with
+    match
+      Option.bind (assoc_str "population" tags) (fun s ->
+          int_of_string_opt (String.trim s))
+    with
     | Some p when p > 0 -> p
     | _ -> 0
   in
@@ -206,7 +256,11 @@ let place_floor_zoom ~cls tags =
 let pixel0 = 2. *. Float.pi *. Mercator.radius /. 256.
 
 let area_min_zoom ~cls ~area_m2 =
-  let z = 0.5 *. Float.log2 (6400. *. pixel0 *. pixel0 /. Float.max area_m2 1e-9) in
+  let z =
+    0.5 *. Float.log2 (6400. *. pixel0 *. pixel0 /. Float.max area_m2 1e-9)
+  in
   Float.max classes.(cls).min_zoom (Float.round (z *. 10.) /. 10.)
 
-let size_priority ~cls size = classes.(cls).base + max 0 (min 99_999 (int_of_float (Float.log2 (Float.max 1. size) *. 2000.)))
+let size_priority ~cls size =
+  classes.(cls).base
+  + max 0 (min 99_999 (int_of_float (Float.log2 (Float.max 1. size) *. 2000.)))

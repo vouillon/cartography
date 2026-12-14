@@ -16,13 +16,25 @@ open Engine
 module R = Spatial_rtree.Rtree
 module L = Spatial_rtree.Level_queries
 
-let box_cols = R.Box { min_x = "min_lon"; min_y = "min_lat"; max_x = "max_lon"; max_y = "max_lat" }
+let box_cols =
+  R.Box
+    {
+      min_x = "min_lon";
+      min_y = "min_lat";
+      max_x = "max_lon";
+      max_y = "max_lat";
+    }
 
 let tables =
   [
-    ("points", R.Point { x = "lon"; y = "lat" }, R.Points { x = "lon"; y = "lat" });
+    ( "points",
+      R.Point { x = "lon"; y = "lat" },
+      R.Points { x = "lon"; y = "lat" } );
     ("lines", box_cols, R.Lines { xs = "lons"; ys = "lats" });
-    ("polygons", box_cols, R.Polygons { xs = "lons"; ys = "lats"; rings = "rings"; polygons = "polygons" });
+    ( "polygons",
+      box_cols,
+      R.Polygons
+        { xs = "lons"; ys = "lats"; rings = "rings"; polygons = "polygons" } );
   ]
 
 let row_group_sizes = [ 65_536; 4_096; 1_024 ]
@@ -46,7 +58,10 @@ let us t = t *. 1e6
 
 (* ---- Queries ---- *)
 
-type data = { boxes : (int * int * int * int) array; extent : int * int * int * int }
+type data = {
+  boxes : (int * int * int * int) array;
+  extent : int * int * int * int;
+}
 
 let read_boxes t =
   let table = R.table t in
@@ -62,12 +77,18 @@ let read_boxes t =
       match List.map (fun n -> Row.get r (int n)) names with
       | [ a; b; c; d ] -> l := (a, b, c, d) :: !l
       | _ -> assert false)
-    (Q.scan table |> Q.select (Exprs.of_list (List.map (fun n -> E.Any (int n)) (List.sort_uniq compare names))));
+    (Q.scan table
+    |> Q.select
+         (Exprs.of_list
+            (List.map (fun n -> E.Any (int n)) (List.sort_uniq compare names)))
+    );
   let boxes = Array.of_list (List.rev !l) in
   let extent =
     Array.fold_left
-      (fun (a, b, c, d) (x0, y0, x1, y1) -> (min a x0, min b y0, max c x1, max d y1))
-      (max_int, max_int, min_int, min_int) boxes
+      (fun (a, b, c, d) (x0, y0, x1, y1) ->
+        (min a x0, min b y0, max c x1, max d y1))
+      (max_int, max_int, min_int, min_int)
+      boxes
   in
   { boxes; extent }
 
@@ -77,7 +98,8 @@ let centre rand d =
 
 let uniform rand d =
   let x0, y0, x1, y1 = d.extent in
-  (x0 + Random.State.int rand (x1 - x0 + 1), y0 + Random.State.int rand (y1 - y0 + 1))
+  ( x0 + Random.State.int rand (x1 - x0 + 1),
+    y0 + Random.State.int rand (y1 - y0 + 1) )
 
 type cls = Tiny | Z14 | Region | Nearest1 | Nearest10 | At
 
@@ -110,49 +132,77 @@ let queries rand d cls n =
           let x, y = centre rand d in
           `Box { R.min_x = x; min_y = y; max_x = x + 10; max_y = y + 10 }
       | Z14 ->
-          let x, y = if Random.State.bool rand then centre rand d else uniform rand d in
-          `Box { R.min_x = x - (z14_w / 2); min_y = y - (z14_h / 2); max_x = x + (z14_w / 2); max_y = y + (z14_h / 2) }
+          let x, y =
+            if Random.State.bool rand then centre rand d else uniform rand d
+          in
+          `Box
+            {
+              R.min_x = x - (z14_w / 2);
+              min_y = y - (z14_h / 2);
+              max_x = x + (z14_w / 2);
+              max_y = y + (z14_h / 2);
+            }
       | Region ->
           let x0, y0, x1, y1 = d.extent in
           `Box { R.min_x = x0; min_y = y0; max_x = x1; max_y = y1 }
-      | Nearest1 | Nearest10 -> `Point (if Random.State.bool rand then centre rand d else uniform rand d)
-      | At -> `Point (if Random.State.bool rand then centre rand d else uniform rand d))
+      | Nearest1 | Nearest10 ->
+          `Point
+            (if Random.State.bool rand then centre rand d else uniform rand d)
+      | At ->
+          `Point
+            (if Random.State.bool rand then centre rand d else uniform rand d))
 
 let run_query ?stats t cls q =
   match (cls, q) with
   | (Tiny | Z14 | Region), `Box b -> ignore (R.search ?stats t b : int array)
-  | Nearest1, `Point p -> ignore (R.nearest ?stats ~kx t ~k:1 p : (int * float) list)
-  | Nearest10, `Point p -> ignore (R.nearest ?stats ~kx t ~k:10 p : (int * float) list)
+  | Nearest1, `Point p ->
+      ignore (R.nearest ?stats ~kx t ~k:1 p : (int * float) list)
+  | Nearest10, `Point p ->
+      ignore (R.nearest ?stats ~kx t ~k:10 p : (int * float) list)
   | At, `Point p -> ignore (R.at ?stats t p : int array)
   | _ -> assert false
 
-let traverse t q = match q with `Box b -> ignore (R.leaf_pages t b : int array * int array) | `Point _ -> ()
+let traverse t q =
+  match q with
+  | `Box b -> ignore (R.leaf_pages t b : int array * int array)
+  | `Point _ -> ()
 
 (* ---- Report ---- *)
 
 let pr = Printf.printf
 
-let index_name fanout tiers = Printf.sprintf "b%d%s" fanout (if tiers then "" else "-notiers")
+let index_name fanout tiers =
+  Printf.sprintf "b%d%s" fanout (if tiers then "" else "-notiers")
 
 let build db path ~fanout ~tiers ~box ~geometry =
-  R.build_in_db ~fanout ~oversize:(if tiers then R.default_oversize else R.No_tiers)
+  R.build_in_db ~fanout
+    ~oversize:(if tiers then R.default_oversize else R.No_tiers)
     ~name:(index_name fanout tiers) db path ~box ~geometry
 
 let sizes db =
   pr "\n## Index size (leaf pages of 256 rows, size tiers on)\n\n";
-  pr "| table | rows | table bytes | fanout | boxes per level, tier 0 (bottom-up) | other tiers (features) | index bytes | %% of table | build CPU |\n";
+  pr
+    "| table | rows | table bytes | fanout | boxes per level, tier 0 \
+     (bottom-up) | other tiers (features) | index bytes | %% of table | build \
+     CPU |\n";
   pr "| :-- | --: | --: | --: | :-- | :-- | --: | --: | --: |\n";
   List.iter
     (fun (name, box, geometry) ->
       let path = "geometry/" ^ name in
       List.iter
         (fun fanout ->
-          let i, t = cpu (fun () -> build db path ~fanout ~tiers:true ~box ~geometry) in
+          let i, t =
+            cpu (fun () -> build db path ~fanout ~tiers:true ~box ~geometry)
+          in
           let tb = (Db.info db path).bytes in
-          pr "| %s | %d | %d | %d | %s | %s | %d | %.2f | %.1f ms |\n" name i.rows tb fanout
+          pr "| %s | %d | %d | %d | %s | %s | %d | %.2f | %.1f ms |\n" name
+            i.rows tb fanout
             (String.concat " / " (List.map string_of_int (snd i.tiers.(0))))
             (String.concat ", "
-               (List.filteri (fun k _ -> k > 0) (Array.to_list (Array.map (fun (n, _) -> string_of_int n) i.tiers))))
+               (List.filteri
+                  (fun k _ -> k > 0)
+                  (Array.to_list
+                     (Array.map (fun (n, _) -> string_of_int n) i.tiers))))
             i.bytes
             (100. *. float i.bytes /. float tb)
             (t *. 1e3))
@@ -166,23 +216,33 @@ let n_queries rgs = function
 
 let queries_table db =
   pr "\n## Queries (per query: averages of the work, min-of-5 CPU time)\n\n";
-  pr "Traversal: the tree alone (`Rtree.leaf_pages`). Fetch: reading the leaf pages' rows and testing them (total minus traversal).\n\n";
-  pr "| table | row group | fanout | query | nodes | index pages | leaf pages | row groups | rows scanned | results | selectivity | traversal µs | total µs | fetch µs |\n";
-  pr "| :-- | --: | --: | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |\n";
+  pr
+    "Traversal: the tree alone (`Rtree.leaf_pages`). Fetch: reading the leaf \
+     pages' rows and testing them (total minus traversal).\n\n";
+  pr
+    "| table | row group | fanout | query | nodes | index pages | leaf pages | \
+     row groups | rows scanned | results | selectivity | traversal µs | total \
+     µs | fetch µs |\n";
+  pr
+    "| :-- | --: | --: | :-- | --: | --: | --: | --: | --: | --: | --: | --: | \
+     --: | --: |\n";
   List.iter
     (fun (name, box, geometry) ->
       List.iter
         (fun rgs ->
           let path = Printf.sprintf "bench-m5/%s-%d" name rgs in
-          Db.materialize ~row_group_size:rgs db path (Q.scan (Db.table db ("geometry/" ^ name)));
+          Db.materialize ~row_group_size:rgs db path
+            (Q.scan (Db.table db ("geometry/" ^ name)));
           List.iter
             (fun fanout ->
               if rgs = 65_536 || fanout = 16 then begin
-                ignore (build db path ~fanout ~tiers:true ~box ~geometry : R.info);
+                ignore
+                  (build db path ~fanout ~tiers:true ~box ~geometry : R.info);
                 let t = R.load ~name:(index_name fanout true) db path in
                 let d = read_boxes t in
                 let classes =
-                  [ Tiny; Z14; Region; Nearest1; Nearest10 ] @ if name = "polygons" then [ At ] else []
+                  [ Tiny; Z14; Region; Nearest1; Nearest10 ]
+                  @ if name = "polygons" then [ At ] else []
                 in
                 List.iter
                   (fun cls ->
@@ -191,17 +251,32 @@ let queries_table db =
                     let s = R.stats () in
                     Array.iter (run_query ~stats:s t cls) qs;
                     let runs = if n < 100 then 3 else 5 in
-                    let total = per_query ~runs n (fun () -> Array.iter (run_query t cls) qs) in
-                    let trav = per_query n (fun () -> Array.iter (traverse t) qs) in
+                    let total =
+                      per_query ~runs n (fun () ->
+                          Array.iter (run_query t cls) qs)
+                    in
+                    let trav =
+                      per_query n (fun () -> Array.iter (traverse t) qs)
+                    in
                     let f x = float x /. float n in
-                    let is_box = match cls with Tiny | Z14 | Region -> true | _ -> false in
-                    pr "| %s | %d | %d | %s | %.1f | %.1f | %.1f | %.1f | %.0f | %.1f | %s | %s | %.0f | %s |\n%!" name rgs fanout
-                      (cls_name cls) (f s.nodes) (f s.index_pages) (f s.leaf_pages) (f s.row_groups)
+                    let is_box =
+                      match cls with Tiny | Z14 | Region -> true | _ -> false
+                    in
+                    pr
+                      "| %s | %d | %d | %s | %.1f | %.1f | %.1f | %.1f | %.0f \
+                       | %.1f | %s | %s | %.0f | %s |\n\
+                       %!"
+                      name rgs fanout (cls_name cls) (f s.nodes)
+                      (f s.index_pages) (f s.leaf_pages) (f s.row_groups)
                       (f s.rows_scanned) (f s.results)
-                      (if s.rows_scanned = 0 then "" else Printf.sprintf "%.3f" (float s.results /. float s.rows_scanned))
+                      (if s.rows_scanned = 0 then ""
+                       else
+                         Printf.sprintf "%.3f"
+                           (float s.results /. float s.rows_scanned))
                       (if is_box then Printf.sprintf "%.1f" (us trav) else "")
                       (us total)
-                      (if is_box then Printf.sprintf "%.0f" (us (total -. trav)) else ""))
+                      (if is_box then Printf.sprintf "%.0f" (us (total -. trav))
+                       else ""))
                   classes
               end)
             fanouts;
@@ -210,8 +285,13 @@ let queries_table db =
     tables
 
 let tiers_table db =
-  pr "\n## Size tiers: leaf pages touched per query, with and without (fanout 16)\n\n";
-  pr "| table | query | features in tiers | leaf pages, no tiers | leaf pages, tiers | rows scanned, no tiers | rows scanned, tiers | geometries read, no tiers | tiers | index boxes tested, no tiers | tiers |\n";
+  pr
+    "\n\
+     ## Size tiers: leaf pages touched per query, with and without (fanout 16)\n\n";
+  pr
+    "| table | query | features in tiers | leaf pages, no tiers | leaf pages, \
+     tiers | rows scanned, no tiers | rows scanned, tiers | geometries read, \
+     no tiers | tiers | index boxes tested, no tiers | tiers |\n";
   pr "| :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |\n";
   List.iter
     (fun (name, box, geometry) ->
@@ -232,28 +312,48 @@ let tiers_table db =
           in
           let a = work without and b = work with_ in
           let f x = float x /. float n in
-          pr "| %s | %s | %d | %.2f | %.2f | %.0f | %.0f | %.1f | %.1f | %.1f | %.1f |\n%!" name (cls_name cls)
+          pr
+            "| %s | %s | %d | %.2f | %.2f | %.0f | %.0f | %.1f | %.1f | %.1f | \
+             %.1f |\n\
+             %!"
+            name (cls_name cls)
             (Array.fold_left ( + ) 0 (Array.map fst i.tiers) - fst i.tiers.(0))
-            (f a.leaf_pages) (f b.leaf_pages) (f a.rows_scanned) (f b.rows_scanned) (f a.features)
-            (f b.features) (f a.boxes) (f b.boxes))
+            (f a.leaf_pages) (f b.leaf_pages) (f a.rows_scanned)
+            (f b.rows_scanned) (f a.features) (f b.features) (f a.boxes)
+            (f b.boxes))
         ([ Tiny; Z14; Nearest1 ] @ if name = "polygons" then [ At ] else []))
     tables
 
 let builders_table db =
-  pr "\n## Builder: direct streaming build vs the levels as engine queries (tier 0, no tiers, fanout 16)\n\n";
-  pr "| table | rows | direct build (whole index file) | levels as queries | ratio |\n| :-- | --: | --: | --: | --: |\n";
+  pr
+    "\n\
+     ## Builder: direct streaming build vs the levels as engine queries (tier \
+     0, no tiers, fanout 16)\n\n";
+  pr
+    "| table | rows | direct build (whole index file) | levels as queries | \
+     ratio |\n\
+     | :-- | --: | --: | --: | --: |\n";
   List.iter
     (fun (name, box, geometry) ->
       let path = "geometry/" ^ name in
       let table = Db.table db path in
       let direct =
         per_query ~runs:3 1 (fun () ->
-            ignore (R.build_in_db ~oversize:R.No_tiers ~name:"tmp" db path ~box ~geometry : R.info))
+            ignore
+              (R.build_in_db ~oversize:R.No_tiers ~name:"tmp" db path ~box
+                 ~geometry
+                : R.info))
       in
-      let order = Exprs.[ col ~ty:Type.int "hilbert"; col ~ty:Type.int "osm_id" ] in
+      let order =
+        Exprs.[ col ~ty:Type.int "hilbert"; col ~ty:Type.int "osm_id" ]
+      in
       match
         per_query ~runs:3 1 (fun () ->
-            let q = ref (L.leaf_level table ~order ~leaf_rows:256 ~box ~threshold:Spatial_rtree.Index_file.no_threshold) in
+            let q =
+              ref
+                (L.leaf_level table ~order ~leaf_rows:256 ~box
+                   ~threshold:Spatial_rtree.Index_file.no_threshold)
+            in
             let rec go () =
               let rows = Q.to_table !q in
               if Table.length rows > 16 then begin
@@ -264,19 +364,30 @@ let builders_table db =
             go ())
       with
       | queries ->
-          pr "| %s | %d | %.1f ms | %.1f ms | %.1f |\n%!" name (Table.length table) (direct *. 1e3) (queries *. 1e3)
+          pr "| %s | %d | %.1f ms | %.1f ms | %.1f |\n%!" name
+            (Table.length table) (direct *. 1e3) (queries *. 1e3)
             (queries /. direct)
       | exception Query_error msg ->
-          pr "| %s | %d | %.1f ms | not expressible: %s | |\n%!" name (Table.length table) (direct *. 1e3)
+          pr "| %s | %d | %.1f ms | not expressible: %s | |\n%!" name
+            (Table.length table) (direct *. 1e3)
             (String.sub msg 0 (min 90 (String.length msg))))
     tables
 
 let decode_table db =
-  pr "\n## Fetch cost: reading the rows of one leaf page (256 rows) through Table.slice, by row-group size\n\n";
-  pr "| table | columns | row group | µs per leaf page (min of 5 × 50 pages) |\n| :-- | :-- | --: | --: |\n";
+  pr
+    "\n\
+     ## Fetch cost: reading the rows of one leaf page (256 rows) through \
+     Table.slice, by row-group size\n\n";
+  pr
+    "| table | columns | row group | µs per leaf page (min of 5 × 50 pages) |\n\
+     | :-- | :-- | --: | --: |\n";
   List.iter
     (fun (name, box, geometry) ->
-      let cols_box = match box with R.Box _ -> [ "min_lon"; "min_lat"; "max_lon"; "max_lat" ] | R.Point _ -> [ "lon"; "lat" ] in
+      let cols_box =
+        match box with
+        | R.Box _ -> [ "min_lon"; "min_lat"; "max_lon"; "max_lat" ]
+        | R.Point _ -> [ "lon"; "lat" ]
+      in
       let cols_geom =
         match geometry with
         | R.Points _ -> [ "lon"; "lat" ]
@@ -286,17 +397,23 @@ let decode_table db =
       List.iter
         (fun rgs ->
           let path = Printf.sprintf "bench-m5/%s-%d" name rgs in
-          Db.materialize ~row_group_size:rgs db path (Q.scan (Db.table db ("geometry/" ^ name)));
+          Db.materialize ~row_group_size:rgs db path
+            (Q.scan (Db.table db ("geometry/" ^ name)));
           let table = Db.table db path in
           let n = Table.length table in
           let rand = Random.State.make [| 3 |] in
-          let pages = Array.init 50 (fun _ -> Random.State.int rand (max 1 (n / 256))) in
+          let pages =
+            Array.init 50 (fun _ -> Random.State.int rand (max 1 (n / 256)))
+          in
           List.iter
             (fun (what, cols) ->
               let positions =
                 List.map
                   (fun c ->
-                    let rec find i = function x :: r -> if x = c then i else find (i + 1) r | [] -> assert false in
+                    let rec find i = function
+                      | x :: r -> if x = c then i else find (i + 1) r
+                      | [] -> assert false
+                    in
                     find 0 (Table.column_names table))
                   cols
               in
@@ -305,7 +422,8 @@ let decode_table db =
                     Array.iter
                       (fun p ->
                         Engine_plan.Table.iter_chunks ~columns:positions
-                          (Table.slice table [ (p * 256, min n ((p + 1) * 256)) ])
+                          (Table.slice table
+                             [ (p * 256, min n ((p + 1) * 256)) ])
                           ignore)
                       pages)
               in
@@ -316,9 +434,18 @@ let decode_table db =
     tables;
   (* The checksum verified on every page read, alone. *)
   let words = 1 lsl 20 in
-  let buf = Engine_buffer.init Engine_buffer.int64 words (fun i -> Int64.of_int (i * 7919)) in
-  let t = per_query 1 (fun () -> ignore (Engine_storage.Codec.checksum buf ~pos:0 ~len:words : int)) in
-  pr "\nPage checksum (verified on every read of a page): %.2f ns per 8-byte word.\n" (t *. 1e9 /. float words)
+  let buf =
+    Engine_buffer.init Engine_buffer.int64 words (fun i ->
+        Int64.of_int (i * 7919))
+  in
+  let t =
+    per_query 1 (fun () ->
+        ignore (Engine_storage.Codec.checksum buf ~pos:0 ~len:words : int))
+  in
+  pr
+    "\n\
+     Page checksum (verified on every read of a page): %.2f ns per 8-byte word.\n"
+    (t *. 1e9 /. float words)
 
 let report dir =
   let db = Db.open_ dir in
@@ -328,7 +455,11 @@ let report dir =
   tiers_table db;
   builders_table db;
   decode_table db;
-  List.iter (fun p -> if Db.mem db p then Db.drop db p) (Db.tables db |> List.filter (fun p -> String.length p > 9 && String.sub p 0 9 = "bench-m5/"))
+  List.iter
+    (fun p -> if Db.mem db p then Db.drop db p)
+    (Db.tables db
+    |> List.filter (fun p ->
+        String.length p > 9 && String.sub p 0 9 = "bench-m5/"))
 
 (* ---- perf ---- *)
 
@@ -337,7 +468,8 @@ let perf dir table cls n fanout rgs =
   let _, box, geometry = List.find (fun (t, _, _) -> t = table) tables in
   let path = Printf.sprintf "bench-m5/%s-%d" table rgs in
   if not (Db.mem db path) then begin
-    Db.materialize ~row_group_size:rgs db path (Q.scan (Db.table db ("geometry/" ^ table)));
+    Db.materialize ~row_group_size:rgs db path
+      (Q.scan (Db.table db ("geometry/" ^ table)));
     ignore (build db path ~fanout ~tiers:true ~box ~geometry : R.info)
   end;
   let t = R.load ~name:(index_name fanout true) db path in
@@ -357,14 +489,18 @@ let synthetic n =
   (* Uniform points over a square of 10 degrees, Hilbert-sorted. *)
   let pts =
     Array.init n (fun _ ->
-        let x = 50_000_000 + Random.State.int rand 100_000_000 and y = 400_000_000 + Random.State.int rand 100_000_000 in
+        let x = 50_000_000 + Random.State.int rand 100_000_000
+        and y = 400_000_000 + Random.State.int rand 100_000_000 in
         (Spatial.Hilbert.of_lon_lat x y, x, y))
   in
   Array.sort compare pts;
   let def = Table.define "synthetic" in
   let cx = Table.int def "x" and cy = Table.int def "y" in
   let ch = Table.int def "hilbert" and cid = Table.int def "id" in
-  let buf f = Engine_buffer.init Engine_buffer.int64 n (fun i -> Int64.of_int (f i pts.(i))) in
+  let buf f =
+    Engine_buffer.init Engine_buffer.int64 n (fun i ->
+        Int64.of_int (f i pts.(i)))
+  in
   let table =
     Table.build ~sorted_by:[ ch; cid ] ~unique:[ cid ] def
       [
@@ -379,11 +515,18 @@ let synthetic n =
   let box = R.Point { x = "x"; y = "y" } in
   let direct =
     per_query ~runs:3 1 (fun () ->
-        ignore (R.build ~oversize:R.No_tiers ~file table ~box ~geometry:(R.Points { x = "x"; y = "y" }) : R.info))
+        ignore
+          (R.build ~oversize:R.No_tiers ~file table ~box
+             ~geometry:(R.Points { x = "x"; y = "y" })
+            : R.info))
   in
   let queries =
     per_query ~runs:3 1 (fun () ->
-        let q = ref (L.leaf_level table ~order:[ ch; cid ] ~leaf_rows:256 ~box ~threshold:Spatial_rtree.Index_file.no_threshold) in
+        let q =
+          ref
+            (L.leaf_level table ~order:[ ch; cid ] ~leaf_rows:256 ~box
+               ~threshold:Spatial_rtree.Index_file.no_threshold)
+        in
         let rec go () =
           let rows = Q.to_table !q in
           if Table.length rows > 16 then begin
@@ -393,13 +536,28 @@ let synthetic n =
         in
         go ())
   in
-  pr "\n## Builders on %d Hilbert-sorted points in memory (leaf pages of 256, fanout 16, no tiers)\n\n" n;
-  pr "| direct build (whole index file) | levels as engine queries | ratio |\n| --: | --: | --: |\n";
-  pr "| %.0f ms | %.0f ms | %.1f |\n%!" (direct *. 1e3) (queries *. 1e3) (queries /. direct);
+  pr
+    "\n\
+     ## Builders on %d Hilbert-sorted points in memory (leaf pages of 256, \
+     fanout 16, no tiers)\n\n"
+    n;
+  pr
+    "| direct build (whole index file) | levels as engine queries | ratio |\n\
+     | --: | --: | --: |\n";
+  pr "| %.0f ms | %.0f ms | %.1f |\n%!" (direct *. 1e3) (queries *. 1e3)
+    (queries /. direct);
   Sys.remove file;
-  pr "\n## Traversal alone, %d leaf entries (one point per leaf entry, uniform, Hilbert-sorted)\n\n" n;
-  pr "Query boxes sized to hold about 8 leaf entries on average (a z14 tile over 4-12 leaf pages, as in the design note).\n\n";
-  pr "| fanout | levels (boxes, bottom-up) | index bytes | nodes | boxes tested | index pages | leaf entries | traversal µs (min of 5) |\n";
+  pr
+    "\n\
+     ## Traversal alone, %d leaf entries (one point per leaf entry, uniform, \
+     Hilbert-sorted)\n\n"
+    n;
+  pr
+    "Query boxes sized to hold about 8 leaf entries on average (a z14 tile \
+     over 4-12 leaf pages, as in the design note).\n\n";
+  pr
+    "| fanout | levels (boxes, bottom-up) | index bytes | nodes | boxes tested \
+     | index pages | leaf entries | traversal µs (min of 5) |\n";
   pr "| --: | :-- | --: | --: | --: | --: | --: | --: |\n";
   let file = Filename.temp_file "rtree-synthetic" ".idx" in
   let side = Float.to_int (sqrt (8. /. float n) *. 100_000_000.) in
@@ -412,15 +570,25 @@ let synthetic n =
   List.iter
     (fun fanout ->
       let i =
-        R.build ~leaf_rows:1 ~fanout ~oversize:R.No_tiers ~file table ~box:(R.Point { x = "x"; y = "y" })
+        R.build ~leaf_rows:1 ~fanout ~oversize:R.No_tiers ~file table
+          ~box:(R.Point { x = "x"; y = "y" })
           ~geometry:(R.Points { x = "x"; y = "y" })
       in
       let t = R.open_ ~file table in
       let s = R.stats () in
-      Array.iter (fun q -> ignore (R.leaf_pages ~stats:s t q : int array * int array)) qs;
+      Array.iter
+        (fun q -> ignore (R.leaf_pages ~stats:s t q : int array * int array))
+        qs;
       let pages = ref 0 in
-      Array.iter (fun q -> pages := !pages + Array.length (fst (R.leaf_pages t q))) qs;
-      let tr = per_query 2000 (fun () -> Array.iter (fun q -> ignore (R.leaf_pages t q : int array * int array)) qs) in
+      Array.iter
+        (fun q -> pages := !pages + Array.length (fst (R.leaf_pages t q)))
+        qs;
+      let tr =
+        per_query 2000 (fun () ->
+            Array.iter
+              (fun q -> ignore (R.leaf_pages t q : int array * int array))
+              qs)
+      in
       let f x = float x /. 2000. in
       pr "| %d | %s | %d | %.1f | %.0f | %.1f | %.1f | %.2f |\n%!" fanout
         (String.concat " / " (List.map string_of_int (snd i.tiers.(0))))
@@ -432,8 +600,11 @@ let () =
   match Array.to_list Sys.argv |> List.tl with
   | [ "report"; dir ] -> report dir
   | [ "perf"; dir; table; cls; n; fanout; rgs ] ->
-      perf dir table cls (int_of_string n) (int_of_string fanout) (int_of_string rgs)
+      perf dir table cls (int_of_string n) (int_of_string fanout)
+        (int_of_string rgs)
   | [ "synthetic"; n ] -> synthetic (int_of_string n)
   | _ ->
-      prerr_endline "usage: bench_rtree.exe (report DB | perf DB TABLE CLASS N FANOUT RGS | synthetic N)";
+      prerr_endline
+        "usage: bench_rtree.exe (report DB | perf DB TABLE CLASS N FANOUT RGS \
+         | synthetic N)";
       exit 2

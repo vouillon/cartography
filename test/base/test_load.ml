@@ -22,7 +22,11 @@ let with_dir f =
 
 (* ---- Sorted files ---- *)
 
-type elements = { nodes : E.node list; ways : E.way list; relations : E.relation list }
+type elements = {
+  nodes : E.node list;
+  ways : E.way list;
+  relations : E.relation list;
+}
 
 (* Strictly increasing ids, possibly negative. *)
 let gen_ids n =
@@ -59,7 +63,8 @@ let gen_elements =
     flatten_list
       (List.map
          (fun wid ->
-           let* refs = list_size (int_range 0 8) Pbf_gen.gen_id and* wtags = gen_tags in
+           let* refs = list_size (int_range 0 8) Pbf_gen.gen_id
+           and* wtags = gen_tags in
            return { E.wid; refs; wtags })
          wids)
   in
@@ -128,7 +133,9 @@ let blocks_of ~dense ~cut els =
       })
     (List.concat_map split_group merged)
 
-let sort_tags tags = List.stable_sort (fun (a, _) (b, _) -> String.compare a b) tags
+let sort_tags tags =
+  List.stable_sort (fun (a, _) (b, _) -> String.compare a b) tags
+
 let i x = Value.Int x
 let s x = Value.String x
 
@@ -138,7 +145,8 @@ let expected els =
   in
   let kind = function 0 -> "node" | 1 -> "way" | _ -> "relation" in
   [
-    ("base/nodes", List.map (fun (n : E.node) -> [ i n.nid; i n.lon; i n.lat ]) els.nodes);
+    ( "base/nodes",
+      List.map (fun (n : E.node) -> [ i n.nid; i n.lon; i n.lat ]) els.nodes );
     ( "base/node_tags",
       List.concat_map (fun (n : E.node) -> tag_rows n.nid n.ntags) els.nodes );
     ("base/ways", List.map (fun (w : E.way) -> [ i w.wid ]) els.ways);
@@ -146,8 +154,10 @@ let expected els =
       List.concat_map
         (fun (w : E.way) -> List.mapi (fun k r -> [ i w.wid; i k; i r ]) w.refs)
         els.ways );
-    ("base/way_tags", List.concat_map (fun (w : E.way) -> tag_rows w.wid w.wtags) els.ways);
-    ("base/relations", List.map (fun (r : E.relation) -> [ i r.rid ]) els.relations);
+    ( "base/way_tags",
+      List.concat_map (fun (w : E.way) -> tag_rows w.wid w.wtags) els.ways );
+    ( "base/relations",
+      List.map (fun (r : E.relation) -> [ i r.rid ]) els.relations );
     ( "base/rel_members",
       List.concat_map
         (fun (r : E.relation) ->
@@ -157,7 +167,9 @@ let expected els =
             r.members)
         els.relations );
     ( "base/rel_tags",
-      List.concat_map (fun (r : E.relation) -> tag_rows r.rid r.rtags) els.relations );
+      List.concat_map
+        (fun (r : E.relation) -> tag_rows r.rid r.rtags)
+        els.relations );
   ]
 
 let show_rows rows =
@@ -167,7 +179,8 @@ let show_rows rows =
        rows)
 
 let load_test =
-  QCheck.Test.make ~name:"load: base tables hold the elements of the file" ~count:60
+  QCheck.Test.make ~name:"load: base tables hold the elements of the file"
+    ~count:60
     (QCheck.make
        G.(triple gen_elements bool (int_range 1 7))
        ~print:(fun (e, _, _) ->
@@ -185,22 +198,24 @@ let load_test =
               let db = Db.open_ dir in
               (* The header is kept, and read back as it was in the file. *)
               (Osm_base.header db = Some stats.header
-              || QCheck.Test.fail_reportf "base/header does not give back the file's header")
+              || QCheck.Test.fail_reportf
+                   "base/header does not give back the file's header")
               && Table.length (Db.table db "base/header") = 1
               && List.for_all
-                (fun (name, rows) ->
-                  let actual = Table.to_rows (Db.table db name) in
-                  actual = rows
-                  || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name
-                       (show_rows rows) (show_rows actual))
-                (expected els))))
+                   (fun (name, rows) ->
+                     let actual = Table.to_rows (Db.table db name) in
+                     actual = rows
+                     || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s"
+                          name (show_rows rows) (show_rows actual))
+                   (expected els))))
 
 (* ---- Unsorted files ---- *)
 
 (* The elements of a sorted file, in a random order (types interleaved), cut into
    blocks: the loader takes the sort path, and the tables are those of the sorted file. *)
 let shuffled_test =
-  QCheck.Test.make ~name:"load: shuffled files give the tables of the sorted file" ~count:60
+  QCheck.Test.make
+    ~name:"load: shuffled files give the tables of the sorted file" ~count:60
     (QCheck.make
        G.(
          let* els = gen_elements in
@@ -215,7 +230,8 @@ let shuffled_test =
          return (els, shuffled, cut, memory))
        ~print:(fun (e, _, cut, memory) ->
          Printf.sprintf "%d nodes, %d ways, %d relations, cut %d, memory %s"
-           (List.length e.nodes) (List.length e.ways) (List.length e.relations) cut
+           (List.length e.nodes) (List.length e.ways) (List.length e.relations)
+           cut
            (match memory with None -> "unlimited" | Some m -> string_of_int m)))
     (fun (els, groups, cut, memory) ->
       with_dir (fun dir ->
@@ -223,7 +239,8 @@ let shuffled_test =
           let rec chunks = function
             | [] -> []
             | l ->
-                List.filteri (fun i _ -> i < cut) l :: chunks (List.filteri (fun i _ -> i >= cut) l)
+                List.filteri (fun i _ -> i < cut) l
+                :: chunks (List.filteri (fun i _ -> i >= cut) l)
           in
           let blocks =
             List.map
@@ -255,7 +272,9 @@ let shuffled_test =
                   || QCheck.Test.fail_reportf "%s:\nexpected\n%s\ngot\n%s" name
                        (show_rows rows) (show_rows actual))
                 (expected els)
-              && Db.tables db = List.sort compare ("base/header" :: List.map fst (expected els))
+              && Db.tables db
+                 = List.sort compare
+                     ("base/header" :: List.map fst (expected els))
               && Sys.readdir (Filename.concat dir ".tmp") = [||]
               && not (Sys.file_exists (Filename.concat dir "load-staging")))))
 
@@ -276,10 +295,14 @@ let duplicates_test () =
     [
       ( "node twice, after a way",
         [
-          block [ E.Dense [ node 1 ]; E.Ways [ { wid = 1; refs = []; wtags = [] } ] ];
+          block
+            [
+              E.Dense [ node 1 ]; E.Ways [ { wid = 1; refs = []; wtags = [] } ];
+            ];
           block [ E.Dense [ node 1 ] ];
         ] );
-      ("decreasing ids, then a duplicate", [ block [ E.Dense [ node 5; node 3; node 5 ] ] ]);
+      ( "decreasing ids, then a duplicate",
+        [ block [ E.Dense [ node 5; node 3; node 5 ] ] ] );
     ]
   in
   List.iter
@@ -297,13 +320,15 @@ let duplicates_test () =
                   let contains s sub =
                     let n = String.length sub in
                     let rec go k =
-                      k + n <= String.length s && (String.sub s k n = sub || go (k + 1))
+                      k + n <= String.length s
+                      && (String.sub s k n = sub || go (k + 1))
                     in
                     go 0
                   in
-                  if not (contains msg "not sorted" && contains msg "unique") then
-                    failwith (Printf.sprintf "%s: message %S" name msg);
-                  if Db.tables db <> [] then failwith (name ^ ": tables left behind");
+                  if not (contains msg "not sorted" && contains msg "unique")
+                  then failwith (Printf.sprintf "%s: message %S" name msg);
+                  if Db.tables db <> [] then
+                    failwith (name ^ ": tables left behind");
                   if Sys.readdir (Filename.concat dir ".tmp") <> [||] then
                     failwith (name ^ ": temporary files left behind"))))
     cases
@@ -313,7 +338,9 @@ let () =
     [
       load_test;
       shuffled_test;
-      QCheck.Test.make ~name:"load: unsorted files with duplicate ids rejected, nothing written"
+      QCheck.Test.make
+        ~name:
+          "load: unsorted files with duplicate ids rejected, nothing written"
         ~count:1 QCheck.unit (fun () ->
           duplicates_test ();
           true);

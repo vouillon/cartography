@@ -1,5 +1,5 @@
-(** Geometry in the engine: the area assembly aggregate, conversions between the stored
-    layout and {!Spatial_geom.Geom}, and measures as expressions. *)
+(** Geometry in the engine: the area assembly aggregate, conversions between the
+    stored layout and {!Spatial_geom.Geom}, and measures as expressions. *)
 
 open Engine
 open Spatial_geom
@@ -26,14 +26,15 @@ val assemble :
   lats:int list E.t ->
   complete:bool E.t ->
   Agg.record E.t
-(** The aggregate assembling the member ways of a group (one area) into a multipolygon
-    with {!Ring_assembly.assemble}, members taken in input order. Each input row is a
-    member way: its id, role, first and last node references, located nodes and
-    completeness; [complete] is null for a way missing from the extract.
+(** The aggregate assembling the member ways of a group (one area) into a
+    multipolygon with {!Ring_assembly.assemble}, members taken in input order.
+    Each input row is a member way: its id, role, first and last node
+    references, located nodes and completeness; [complete] is null for a way
+    missing from the extract.
 
-    A member way that is missing, has no node, or has a missing node is left out, and the
-    area is then incomplete (as GDAL and osmium do: a ring with a missing node is not
-    guessed). *)
+    A member way that is missing, has no node, or has a missing node is left
+    out, and the area is then incomplete (as GDAL and osmium do: a ring with a
+    missing node is not guessed). *)
 
 val assemble_way :
   way:int E.t ->
@@ -44,9 +45,9 @@ val assemble_way :
   complete:bool E.t ->
   Q.t ->
   Q.t
-(** Row-level equivalent of {!assemble} for a single outer member way (preserving sort and
-    uniqueness properties without a singleton [group_by]). Outputs the columns of
-    {!Assembled}. *)
+(** Row-level equivalent of {!assemble} for a single outer member way
+    (preserving sort and uniqueness properties without a singleton [group_by]).
+    Outputs the columns of {!Assembled}. *)
 
 val diagnostic_kinds : Ring_assembly.diagnostic list -> string
 (** As in {!Feature_tables.Areas.diagnostics}. *)
@@ -55,7 +56,8 @@ val diagnostic_kinds : Ring_assembly.diagnostic list -> string
 
 val coords : int list -> int list -> Geom.Coords.t
 
-val multi_polygon : int list -> int list -> int list -> int list -> Geom.Multi_polygon.t
+val multi_polygon :
+  int list -> int list -> int list -> int list -> Geom.Multi_polygon.t
 (** [multi_polygon lons lats rings polygons]. *)
 
 (** {1 Measures} *)
@@ -63,11 +65,12 @@ val multi_polygon : int list -> int list -> int list -> int list -> Geom.Multi_p
 val length_m : int list E.t -> int list E.t -> float E.t
 (** [length_m lons lats]: {!Measure.length_m} of a line. *)
 
-val area_m2 : int list E.t -> int list E.t -> int list E.t -> int list E.t -> float E.t
+val area_m2 :
+  int list E.t -> int list E.t -> int list E.t -> int list E.t -> float E.t
 (** [area_m2 lons lats rings polygons]: {!Measure.multi_polygon_area_m2}. *)
 
 (** {1 Bounding box and Hilbert key} *)
 
 val with_bbox : lons:int list E.t -> lats:int list E.t -> Q.t -> Q.t
-(** Adds the columns [min_lon], [min_lat], [max_lon], [max_lat] of the vertices and
-    [hilbert], {!Spatial.Hilbert.expr} of the centre of the box. *)
+(** Adds the columns [min_lon], [min_lat], [max_lon], [max_lat] of the vertices
+    and [hilbert], {!Spatial.Hilbert.expr} of the centre of the box. *)

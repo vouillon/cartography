@@ -1,37 +1,41 @@
-(** The points of interest of the map (December 12, 2026, first milestone): which nodes and
-    areas are drawn as an icon with their name, in which category, from which zoom, and the
-    icons, as plain data like {!Label_style}. Maps of format 3 only
-    ([osmq render-chunks --format-v3]); a map of format 2 has none.
+(** The points of interest of the map (December 12, 2026, first milestone):
+    which nodes and areas are drawn as an icon with their name, in which
+    category, from which zoom, and the icons, as plain data like {!Label_style}.
+    Maps of format 3 only ([osmq render-chunks --format-v3]); a map of format 2
+    has none.
 
-    {b Categories.} Each category is a label class of its own (its colour, its icon),
-    after the classes of {!Label_style}: class [Label_style.count + c] for category [c].
-    A category belongs to a group, which gives the zoom it shows from:
-    - group 1, landmarks and major transport: zoom 14 (railway stations, airports,
-      hospitals, universities, museums, castles, attractions, stadiums, peaks,
-      viewpoints, town halls, monuments);
-    - group 2, civic and major everyday places: zoom 15.5 (metro entrances and tram stops,
-      bus stations, schools, police, post offices, hotels, supermarkets, pharmacies,
-      places of worship, parkings...);
-    - group 3, everyday amenities: zoom 17 (restaurants, cafés, bars, banks, cash
-      machines, doctors, bus stops, toilets, drinking water, food shops, holiday
-      rentals...).
-    Other named shops and offices, street furniture (benches, waste baskets, post boxes,
-    defibrillators...), information boards, unnamed memorials and the like are not
-    points of interest here.
+    {b Categories.} Each category is a label class of its own (its colour, its
+    icon), after the classes of {!Label_style}: class [Label_style.count + c]
+    for category [c]. A category belongs to a group, which gives the zoom it
+    shows from:
+    - group 1, landmarks and major transport: zoom 14 (railway stations,
+      airports, hospitals, universities, museums, castles, attractions,
+      stadiums, peaks, viewpoints, town halls, monuments);
+    - group 2, civic and major everyday places: zoom 15.5 (metro entrances and
+      tram stops, bus stations, schools, police, post offices, hotels,
+      supermarkets, pharmacies, places of worship, parkings...);
+    - group 3, everyday amenities: zoom 17 (restaurants, cafés, bars, banks,
+      cash machines, doctors, bus stops, toilets, drinking water, food shops,
+      holiday rentals...). Other named shops and offices, street furniture
+      (benches, waste baskets, post boxes, defibrillators...), information
+      boards, unnamed memorials and the like are not points of interest here.
 
-    {b Names.} A point of interest is drawn with its [name]. Without one, it is dropped,
-    but for a few categories drawn as an icon alone ([unnamed]): toilets, drinking water,
-    cash machines and public parkings ([access] not [private], [customers], [no],
-    [permit], [delivery]) mapped as areas of at least 2,500 square metres on the ground
-    (about 100 cars: Luxembourg has 6,357 unnamed public parking areas, 248 of that size).
+    {b Names.} A point of interest is drawn with its [name]. Without one, it is
+    dropped, but for a few categories drawn as an icon alone ([unnamed]):
+    toilets, drinking water, cash machines and public parkings ([access] not
+    [private], [customers], [no], [permit], [delivery]) mapped as areas of at
+    least 2,500 square metres on the ground (about 100 cars: Luxembourg has
+    6,357 unnamed public parking areas, 248 of that size).
 
-    {b Not twice.} A node that is labelled as a place (it has a {!Label_style.place_class})
-    and a named area that is labelled as water, a park or a wood ({!Label_style.area_class})
-    are not points of interest (their label is there already).
+    {b Not twice.} A node that is labelled as a place (it has a
+    {!Label_style.place_class}) and a named area that is labelled as water, a
+    park or a wood ({!Label_style.area_class}) are not points of interest (their
+    label is there already).
 
-    {b Order} (the second pass of the placement, {!Map_format.Label_place}): by group, then
-    the category's rank in its group (its order in {!categories}), then named before
-    unnamed, then the larger areas first (nodes last), then type and id: {!priority}. *)
+    {b Order} (the second pass of the placement, {!Map_format.Label_place}): by
+    group, then the category's rank in its group (its order in {!categories}),
+    then named before unnamed, then the larger areas first (nodes last), then
+    type and id: {!priority}. *)
 
 type category = {
   name : string;  (** The label class is ["poi_" ^ name]. *)
@@ -42,43 +46,46 @@ type category = {
 }
 
 val categories : category array
-
 val count : int
 
 val index : string -> int
 (** The category of a name. @raise Not_found *)
 
 val classify : named:bool -> Style.tags -> int
-(** The category of an element ([-1]: none), from its tags: the categories its tags match
-    ([Some k = v] pairs, and [shop] for the food shops), the one of the least group, then
-    of the least index; [-1] when it has no name and the category is not drawn unnamed (or
-    a parking not public). *)
+(** The category of an element ([-1]: none), from its tags: the categories its
+    tags match ([Some k = v] pairs, and [shop] for the food shops), the one of
+    the least group, then of the least index; [-1] when it has no name and the
+    category is not drawn unnamed (or a parking not public). *)
 
 val compile :
-  keys:Engine.Slice.String_list_codes.codes -> values:Engine.Slice.String_list_codes.codes -> int -> bool
-(** A filter on dictionary-coded tag slices: [false] for the rows {!classify} surely
-    gives [-1] (no tag of the table), without decoding the row. *)
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  bool
+(** A filter on dictionary-coded tag slices: [false] for the rows {!classify}
+    surely gives [-1] (no tag of the table), without decoding the row. *)
 
 val unnamed_parking_m2 : float
 (** 2,500. *)
 
 val large_parking : area_m2:float -> lat:int -> bool
-(** An area of [area_m2] square Mercator metres at the latitude [lat] (1e-7 degrees) covers
-    at least {!unnamed_parking_m2} on the ground. *)
+(** An area of [area_m2] square Mercator metres at the latitude [lat] (1e-7
+    degrees) covers at least {!unnamed_parking_m2} on the ground. *)
 
 val group_zoom : int -> float
 (** The zoom a group shows from: 14, 15.5, 17. *)
 
 val priority : cat:int -> group:int -> named:bool -> area_m2:float -> int
-(** The order of the placement's second pass (higher first): by group, the category's rank
-    in it, named before unnamed, then the area ([0.] for a node), below 1,000,000. *)
+(** The order of the placement's second pass (higher first): by group, the
+    category's rank in it, named before unnamed, then the area ([0.] for a
+    node), below 1,000,000. *)
 
 (** {1 Sets of label chunks}
 
-    The points of interest are stored in label chunks of their own, apart from the
-    other labels (whose chunks are those of a map without points of interest), in two
-    {e label sets} of the last tier: groups 1 and 2, loaded with the tier; group 3,
-    loaded from zoom 16.5. *)
+    The points of interest are stored in label chunks of their own, apart from
+    the other labels (whose chunks are those of a map without points of
+    interest), in two {e label sets} of the last tier: groups 1 and 2, loaded
+    with the tier; group 3, loaded from zoom 16.5. *)
 
 val set_count : int
 
@@ -97,8 +104,8 @@ val styles : unit -> Map_format.Map_labels.style array
 (** The label classes of the categories, in order. *)
 
 val icons : (string * (float * float * float * float) * string) array
-(** Name, view box (min x, min y, width, height) and SVG path data of each icon: Maki and
-    Temaki (CC0 1.0), see poi_icons.tsv. *)
+(** Name, view box (min x, min y, width, height) and SVG path data of each icon:
+    Maki and Temaki (CC0 1.0), see poi_icons.tsv. *)
 
 val icon_index : string -> int
 (** @raise Not_found *)
@@ -116,5 +123,6 @@ val class_icons : unit -> int array
 (** The icon of each category. *)
 
 val reach_px : text:string -> float * float
-(** How far a point of interest's icon and text may reach from its anchor, CSS pixels, on
-    each axis (a guess from the text's length, as {!Labels.reach}). *)
+(** How far a point of interest's icon and text may reach from its anchor, CSS
+    pixels, on each axis (a guess from the text's length, as {!Labels.reach}).
+*)

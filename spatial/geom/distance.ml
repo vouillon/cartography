@@ -37,7 +37,9 @@ let edges2 ~kx ~closed px py (c : C.t) =
     let last = if closed then n - 1 else n - 2 in
     for i = 0 to last do
       let j = if i = n - 1 then 0 else i + 1 in
-      let d = point_segment2 ~kx px py (C.x c i) (C.y c i) (C.x c j) (C.y c j) in
+      let d =
+        point_segment2 ~kx px py (C.x c i) (C.y c i) (C.x c j) (C.y c j)
+      in
       if d <. !best then best := d
     done;
     !best
@@ -53,13 +55,16 @@ let point_polygon2 ~kx px py (p : Geom.Polygon.t) =
       let best = ref infinity in
       for k = 0 to Geom.Polygon.num_rings p - 1 do
         let r = Geom.Polygon.ring p k in
-        if C.length r > 0 then best := Float.min !best (point_ring_boundary2 ~kx px py r)
+        if C.length r > 0 then
+          best := Float.min !best (point_ring_boundary2 ~kx px py r)
       done;
       !best
 
 let point_multi_polygon2 ~kx px py (m : Geom.Multi_polygon.t) =
   let best = ref infinity in
   for p = 0 to Geom.Multi_polygon.num_polygons m - 1 do
-    best := Float.min !best (point_polygon2 ~kx px py (Geom.Multi_polygon.polygon m p))
+    best :=
+      Float.min !best
+        (point_polygon2 ~kx px py (Geom.Multi_polygon.polygon m p))
   done;
   !best

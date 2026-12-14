@@ -24,7 +24,9 @@ module Synthetic = struct
   (* way id, tags, node list *)
   let ways =
     [
-      (10, [ ("highway", "residential"); ("name", "Rue Grimaldi") ], [ 1; 2; 3; 4 ]);
+      ( 10,
+        [ ("highway", "residential"); ("name", "Rue Grimaldi") ],
+        [ 1; 2; 3; 4 ] );
       (11, [ ("building", "yes") ], [ 5; 6; 10; 9; 5 ]);
       (12, [ ("highway", "primary"); ("oneway", "yes") ], [ 4; 8; 12; 16 ]);
       (13, [ ("highway", "footway") ], [ 13; 14; 15 ]);
@@ -44,7 +46,8 @@ module Synthetic = struct
   let way_tags =
     let rows =
       List.concat_map
-        (fun (w, tags, _) -> List.sort compare tags |> List.map (fun (k, v) -> (w, k, v)))
+        (fun (w, tags, _) ->
+          List.sort compare tags |> List.map (fun (k, v) -> (w, k, v)))
         ways
     in
     Way_tags.(
@@ -57,7 +60,9 @@ module Synthetic = struct
 
   let way_nodes =
     let rows =
-      List.concat_map (fun (w, _, nodes) -> List.mapi (fun s n -> (w, s, n)) nodes) ways
+      List.concat_map
+        (fun (w, _, nodes) -> List.mapi (fun s n -> (w, s, n)) nodes)
+        ways
     in
     Way_nodes.(
       Table.build def ~sorted_by:[ way; seq ] ~unique:[ way; seq ]
@@ -81,7 +86,11 @@ let rec remove path =
   | exception Unix.Unix_error _ -> ()
 
 let stored db =
-  { nodes = Nodes.table db; way_tags = Way_tags.table db; way_nodes = Way_nodes.table db }
+  {
+    nodes = Nodes.table db;
+    way_tags = Way_tags.table db;
+    way_nodes = Way_nodes.table db;
+  }
 
 let base =
   match Sys.argv with
@@ -93,8 +102,8 @@ let base =
       let db = Db.create dir in
       let t0 = Unix.gettimeofday () in
       let s = Osm_base.load db file in
-      Printf.printf "loaded %s: %d nodes, %d ways, %d way nodes in %.2f s\n\n" file s.nodes
-        s.ways s.way_nodes
+      Printf.printf "loaded %s: %d nodes, %d ways, %d way nodes in %.2f s\n\n"
+        file s.nodes s.ways s.way_nodes
         (Unix.gettimeofday () -. t0);
       stored db
   | [| _; dir |] -> stored (Db.open_ dir)
@@ -116,19 +125,22 @@ let highways =
 
 let highway_nodes =
   Q.scan base.way_nodes
-  |> Q.semi_join ~on:[ Way_nodes.way, Way_tags.way ] highways
+  |> Q.semi_join ~on:[ (Way_nodes.way, Way_tags.way) ] highways
 
 let located =
   highway_nodes
-  |> Q.join ~on:[ Way_nodes.node, Nodes.id ] (Q.scan base.nodes)
+  |> Q.join ~on:[ (Way_nodes.node, Nodes.id) ] (Q.scan base.nodes)
   |> Q.order_by [ Way_nodes.way; Way_nodes.seq ]
 
 let ways =
   located
   |> Q.group_by [ Way_nodes.way ]
-       [ Agg.list Nodes.lon |> as_ "lons"; Agg.list Nodes.lat |> as_ "lats"
-       ; Agg.first Way_nodes.node |> as_ "first_node"
-       ; Agg.last  Way_nodes.node |> as_ "last_node" ]
+       [
+         Agg.list Nodes.lon |> as_ "lons";
+         Agg.list Nodes.lat |> as_ "lats";
+         Agg.first Way_nodes.node |> as_ "first_node";
+         Agg.last Way_nodes.node |> as_ "last_node";
+       ]
   |> Q.with_column "hilbert"
        E.(hilbert (list_mid_range (col "lons")) (list_mid_range (col "lats")))
 
@@ -141,4 +153,5 @@ let () =
   let wall = Unix.gettimeofday () -. t0 and cpu = Sys.time () -. c0 in
   print_string (Table.to_string ~max_rows:5 table);
   if Array.length Sys.argv > 1 then
-    Printf.printf "\n%d ways in %.2f s (%.2f s CPU)\n" (Table.length table) wall cpu
+    Printf.printf "\n%d ways in %.2f s (%.2f s CPU)\n" (Table.length table) wall
+      cpu

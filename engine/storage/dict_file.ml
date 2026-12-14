@@ -23,7 +23,8 @@ let open_ dir =
   (try if not (Sys.is_directory dir) then fail "%s is not a directory" dir
    with Sys_error _ -> Unix.mkdir dir 0o755);
   List.iter
-    (fun p -> if not (Sys.file_exists p) then Out_channel.with_open_bin p ignore)
+    (fun p ->
+      if not (Sys.file_exists p) then Out_channel.with_open_bin p ignore)
     [ data_path dir; ends_path dir ];
   let count = file_size (ends_path dir) / 8 in
   let size = file_size (data_path dir) in
@@ -32,7 +33,9 @@ let open_ dir =
   let dict =
     try Dict.of_buffers ~data ~ends
     with Invalid_argument _ ->
-      fail "%s: the dictionary is corrupted (string ends out of order or past the data)"
+      fail
+        "%s: the dictionary is corrupted (string ends out of order or past the \
+         data)"
         dir
   in
   Dict.set_persistent dict;
@@ -49,8 +52,8 @@ let persist t =
        codes given here would then be wrong. *)
     if file_size (ends_path t.dir) / 8 <> t.persisted then
       fail
-        "%s: the dictionary was extended by another writer since the database was opened \
-         (one writer at a time)"
+        "%s: the dictionary was extended by another writer since the database \
+         was opened (one writer at a time)"
         t.dir;
     let data_fd =
       Unix.openfile (data_path t.dir) [ Unix.O_WRONLY; Unix.O_APPEND ] 0o644
@@ -62,7 +65,9 @@ let persist t =
         Unix.close ends_fd)
       (fun () ->
         let write_all fd buf len =
-          let rec go pos = if pos < len then go (pos + Unix.write fd buf pos (len - pos)) in
+          let rec go pos =
+            if pos < len then go (pos + Unix.write fd buf pos (len - pos))
+          in
           go 0
         in
         (* Drop a partial word left by an interrupted append before streaming new ends. *)

@@ -1,11 +1,24 @@
 (test
  (name test_storage)
  (modules test_storage)
- (libraries engine engine_buffer engine_core engine_storage unix qcheck-core
+ (libraries
+  engine
+  engine_buffer
+  engine_core
+  engine_storage
+  unix
+  qcheck-core
   qcheck-core.runner))
 
 ; Row-range reads (Table.slice) and zone-map pruning of filtered scans.
+
 (test
  (name test_slice)
  (modules test_slice)
- (libraries engine engine_plan engine_core unix qcheck-core qcheck-core.runner))
+ (libraries
+  engine
+  engine_plan
+  engine_core
+  unix
+  qcheck-core
+  qcheck-core.runner))

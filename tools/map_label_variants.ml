@@ -33,11 +33,24 @@ type fields = Fixed | Compact | Compact_pd | Compact_plainid | Compact_zzid
 type points = F32 | Varint | Varint_split | Bp32 | Rice
 type layout = Grouped | Rows
 
-let fields_name = function Fixed -> "fixed" | Compact -> "compact" | Compact_pd -> "compact-pd" | Compact_plainid -> "compact-plainid" | Compact_zzid -> "compact-zzid"
-let points_name = function F32 -> "f32" | Varint -> "varint" | Varint_split -> "varint-split" | Bp32 -> "bp32" | Rice -> "rice"
+let fields_name = function
+  | Fixed -> "fixed"
+  | Compact -> "compact"
+  | Compact_pd -> "compact-pd"
+  | Compact_plainid -> "compact-plainid"
+  | Compact_zzid -> "compact-zzid"
+
+let points_name = function
+  | F32 -> "f32"
+  | Varint -> "varint"
+  | Varint_split -> "varint-split"
+  | Bp32 -> "bp32"
+  | Rice -> "rice"
+
 let layout_name = function Grouped -> "grouped" | Rows -> "rows"
 
-let zoom_code z = if z = infinity then 10000 else int_of_float (Float.round (z *. 100.))
+let zoom_code z =
+  if z = infinity then 10000 else int_of_float (Float.round (z *. 100.))
 
 let add_i32 b v =
   let s = Bytes.create 4 in
@@ -60,19 +73,33 @@ let put_z b v = put_u b (zz v)
 (* The points of a chunk on the grid of quantum [q], frame coordinates / q. *)
 let grid q (c : L.t) =
   let n = Bigarray.Array1.dim c.points / 2 in
-  ( Array.init n (fun i -> Float.to_int (Float.round ((c.origin_x +. c.points.{2 * i}) /. q))),
-    Array.init n (fun i -> Float.to_int (Float.round ((c.origin_y +. c.points.{(2 * i) + 1}) /. q))) )
+  ( Array.init n (fun i ->
+        Float.to_int (Float.round ((c.origin_x +. c.points.{2 * i}) /. q))),
+    Array.init n (fun i ->
+        Float.to_int (Float.round ((c.origin_y +. c.points.{(2 * i) + 1}) /. q)))
+  )
 
 let encode ~fields ~points ~layout ~q (c : L.t) =
   let gx, gy = grid q c in
-  let ox = Float.to_int (Float.round (c.origin_x /. q)) and oy = Float.to_int (Float.round (c.origin_y /. q)) in
+  let ox = Float.to_int (Float.round (c.origin_x /. q))
+  and oy = Float.to_int (Float.round (c.origin_y /. q)) in
   let out = Buffer.create 4096 in
   (* Header. *)
   (match fields with
   | Fixed ->
       (* Format 1: the container's header and 5 section entries, and the chunk's 8 f64. *)
       Buffer.add_string out (String.make (32 + (5 * 48)) '\000');
-      List.iter (add_f64 out) [ float c.tier; c.origin_x; c.origin_y; c.box.min_x; c.box.min_y; c.box.max_x; c.box.max_y; 0. ]
+      List.iter (add_f64 out)
+        [
+          float c.tier;
+          c.origin_x;
+          c.origin_y;
+          c.box.min_x;
+          c.box.min_y;
+          c.box.max_x;
+          c.box.max_y;
+          0.;
+        ]
   | _ ->
       Buffer.add_char out (Char.chr c.tier);
       put_z out ox;
@@ -89,7 +116,16 @@ let encode ~fields ~points ~layout ~q (c : L.t) =
     | Fixed ->
         if col = -1 || col = 0 then
           List.iter (add_i32 b)
-            [ l.cls; l.priority; zoom_code l.min_zoom; zoom_code l.max_zoom; 0; String.length l.text; l.point_first; l.point_count ];
+            [
+              l.cls;
+              l.priority;
+              zoom_code l.min_zoom;
+              zoom_code l.max_zoom;
+              0;
+              String.length l.text;
+              l.point_first;
+              l.point_count;
+            ];
         if col = -1 || col = 1 then begin
           add_f64 b l.id;
           add_f64 b (float tp)
@@ -98,7 +134,8 @@ let encode ~fields ~points ~layout ~q (c : L.t) =
         let w k f = if col = -1 || col = k then f () in
         w 0 (fun () -> Buffer.add_char b (Char.chr l.cls));
         w 1 (fun () ->
-            if fields = Compact_pd then put_z b (l.priority - !prev_pr) else put_u b l.priority;
+            if fields = Compact_pd then put_z b (l.priority - !prev_pr)
+            else put_u b l.priority;
             prev_pr := l.priority);
         w 2 (fun () -> put_u b (zoom_code l.min_zoom));
         w 3 (fun () -> put_u b (zoom_code l.max_zoom));
@@ -106,7 +143,9 @@ let encode ~fields ~points ~layout ~q (c : L.t) =
         w 5 (fun () -> put_u b l.point_count);
         w 6 (fun () -> put_u b tp);
         w 7 (fun () ->
-            if fields = Compact_plainid then put_u b id else if fields = Compact_zzid then put_z b id else put_z b (id - !prev_id);
+            if fields = Compact_plainid then put_u b id
+            else if fields = Compact_zzid then put_z b id
+            else put_z b (id - !prev_id);
             prev_id := id));
     ignore i
   in
@@ -134,7 +173,11 @@ let encode ~fields ~points ~layout ~q (c : L.t) =
     let x, y = anchor_of l in
     put_u b x;
     put_u b y;
-    List.iter (fun (x, y) -> put_u b x; put_u b y) (rest_of l)
+    List.iter
+      (fun (x, y) ->
+        put_u b x;
+        put_u b y)
+      (rest_of l)
   in
   (match layout with
   | Rows ->
@@ -164,7 +207,8 @@ let encode ~fields ~points ~layout ~q (c : L.t) =
               anchors := y :: x :: !anchors;
               List.iter (fun (x, y) -> rest := y :: x :: !rest) (rest_of l))
             c.labels;
-          let a = Array.of_list (List.rev !anchors) and r = Array.of_list (List.rev !rest) in
+          let a = Array.of_list (List.rev !anchors)
+          and r = Array.of_list (List.rev !rest) in
           let stream v =
             match points with
             | Varint_split -> Array.iter (put_u out) v
@@ -184,15 +228,25 @@ let encode ~fields ~points ~layout ~q (c : L.t) =
 
 let variants =
   List.concat_map
-    (fun (f, p, l) -> List.map (fun lv -> (f, p, l, lv)) [ None; Some 1; Some 6; Some 9 ])
-    ([ (Fixed, F32, Grouped); (Fixed, Varint, Grouped); (Fixed, F32, Rows); (Compact, F32, Grouped) ]
+    (fun (f, p, l) ->
+      List.map (fun lv -> (f, p, l, lv)) [ None; Some 1; Some 6; Some 9 ])
+    ([
+       (Fixed, F32, Grouped);
+       (Fixed, Varint, Grouped);
+       (Fixed, F32, Rows);
+       (Compact, F32, Grouped);
+     ]
     @ List.concat_map
-        (fun f -> List.map (fun p -> (f, p, Grouped)) [ Varint; Varint_split; Bp32; Rice ])
+        (fun f ->
+          List.map
+            (fun p -> (f, p, Grouped))
+            [ Varint; Varint_split; Bp32; Rice ])
         [ Compact; Compact_pd; Compact_plainid; Compact_zzid ]
     @ [ (Compact, F32, Rows); (Compact, Varint, Rows) ])
 
 let name (f, p, l, lv) =
-  Printf.sprintf "%-16s %-12s %-8s %s" (fields_name f) (points_name p) (layout_name l)
+  Printf.sprintf "%-16s %-12s %-8s %s" (fields_name f) (points_name p)
+    (layout_name l)
     (match lv with None -> "-" | Some n -> Printf.sprintf "deflate %d" n)
 
 type t = {
@@ -200,7 +254,8 @@ type t = {
   sizes : (string, int array) Hashtbl.t;  (** Variant -> bytes per tier. *)
   mutable order : string list;
   stored : int array;  (** The chunks as stored (format 1), per tier. *)
-  sections : int array array;  (** Per tier: header and table, labels, label_id, points, text. *)
+  sections : int array array;
+      (** Per tier: header and table, labels, label_id, points, text. *)
   counts : int array array;  (** Per tier: chunks, labels, points. *)
 }
 
@@ -230,7 +285,9 @@ let chunk t ~tier ~stored (c : L.t) =
   let q = Osm_render.Chunk_build.v3_quantum tier in
   t.stored.(tier) <- t.stored.(tier) + stored;
   let np = Bigarray.Array1.dim c.points / 2 and nl = Array.length c.labels in
-  let text = Array.fold_left (fun a (l : L.label) -> a + String.length l.text) 0 c.labels in
+  let text =
+    Array.fold_left (fun a (l : L.label) -> a + String.length l.text) 0 c.labels
+  in
   let s = t.sections.(tier) in
   s.(1) <- s.(1) + (32 * nl);
   s.(2) <- s.(2) + (16 * nl);
@@ -244,7 +301,12 @@ let chunk t ~tier ~stored (c : L.t) =
   List.iter
     (fun ((f, p, l, lv) as v) ->
       let raw = encode ~fields:f ~points:p ~layout:l ~q c in
-      let n = match lv with None -> String.length raw | Some level -> String.length (Osm_render.Deflate.deflate_raw ~level raw) in
+      let n =
+        match lv with
+        | None -> String.length raw
+        | Some level ->
+            String.length (Osm_render.Deflate.deflate_raw ~level raw)
+      in
       add t (name v) ~tier n)
     variants
 
@@ -253,23 +315,37 @@ let mb n = float n /. 1e6
 let print t =
   Printf.printf "\nLabel chunks (format 1 as stored; MB = 10^6 bytes):\n";
   Printf.printf "| %-44s |" "";
-  for k = 0 to t.ntiers - 1 do Printf.printf " tier %d MB |" k done;
+  for k = 0 to t.ntiers - 1 do
+    Printf.printf " tier %d MB |" k
+  done;
   Printf.printf "   all MB |  share |\n";
   let total = Array.fold_left ( + ) 0 t.stored in
   let row name a =
     let all = Array.fold_left ( + ) 0 a in
     Printf.printf "| %-44s |" name;
     Array.iter (fun n -> Printf.printf " %9.4f |" (mb n)) a;
-    Printf.printf " %8.4f | %5.1f%% |\n" (mb all) (100. *. float all /. float (max 1 total))
+    Printf.printf " %8.4f | %5.1f%% |\n" (mb all)
+      (100. *. float all /. float (max 1 total))
   in
   List.iteri
     (fun j name -> row name (Array.map (fun s -> s.(j)) t.sections))
-    [ "header, table and padding"; "labels (8 i32)"; "label_id (2 f64)"; "points (2 f32)"; "text" ];
+    [
+      "header, table and padding";
+      "labels (8 i32)";
+      "label_id (2 f64)";
+      "points (2 f32)";
+      "text";
+    ];
   row "(stored)" t.stored;
   Printf.printf "counts per tier (chunks, labels, points):";
   Array.iter (fun k -> Printf.printf " [%d %d %d]" k.(0) k.(1) k.(2)) t.counts;
-  Printf.printf "\n\nLabel chunks coded otherwise (fields, points, layout, deflate level; share of the stored bytes):\n";
-  List.iter (fun name -> row name (Hashtbl.find t.sizes name)) (List.rev t.order)
+  Printf.printf
+    "\n\n\
+     Label chunks coded otherwise (fields, points, layout, deflate level; \
+     share of the stored bytes):\n";
+  List.iter
+    (fun name -> row name (Hashtbl.find t.sizes name))
+    (List.rev t.order)
 
 (* The parts of a label chunk of format 2 (Map_labels): the stored bytes (head and
    deflate stream), and the body once inflated, by section, its sections' sum the body's
@@ -287,16 +363,49 @@ let v2_sections ?icons (src : Map_format.Container.source) =
     f ();
     !p - a
   in
-  let head = 9 + span (fun () -> u (); u (); u ()) in
+  let head =
+    9
+    + span (fun () ->
+        u ();
+        u ();
+        u ())
+  in
   p := !p + nl;
   let cols =
     List.map
-      (fun name -> (name, span (fun () -> for _ = 1 to nl do if name = "body id" then ignore (B.get_uleb128 s ~pos:p) else u () done)))
-      [ "body priority"; "body min_zoom"; "body max_zoom"; "body text_length"; "body point_count"; "body type_piece"; "body id" ]
+      (fun name ->
+        ( name,
+          span (fun () ->
+              for _ = 1 to nl do
+                if name = "body id" then ignore (B.get_uleb128 s ~pos:p)
+                else u ()
+              done) ))
+      [
+        "body priority";
+        "body min_zoom";
+        "body max_zoom";
+        "body text_length";
+        "body point_count";
+        "body type_piece";
+        "body id";
+      ]
   in
-  let stream () = span (fun () -> let l = B.get_uleb_int s ~pos:p in p := !p + l) in
+  let stream () =
+    span (fun () ->
+        let l = B.get_uleb_int s ~pos:p in
+        p := !p + l)
+  in
   let anchors = stream () in
   let deltas = stream () in
-  [ ("stored head", pos); ("stored deflate", src.length - pos); ("body head", head); ("body cls", nl) ]
+  [
+    ("stored head", pos);
+    ("stored deflate", src.length - pos);
+    ("body head", head);
+    ("body cls", nl);
+  ]
   @ cols
-  @ [ ("body anchors", anchors); ("body deltas", deltas); ("body text", String.length s - !p) ]
+  @ [
+      ("body anchors", anchors);
+      ("body deltas", deltas);
+      ("body text", String.length s - !p);
+    ]

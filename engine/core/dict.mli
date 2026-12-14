@@ -1,18 +1,21 @@
 (** String dictionaries: the storage of [string] columns.
 
-    A dictionary maps each distinct string to a dense code. It only grows, so a code, once
-    given, stays valid, and no string has two codes. Codes carry no order: comparing two
-    strings for order always compares the strings. Two columns can compare codes for
-    equality only when they share the same dictionary.
+    A dictionary maps each distinct string to a dense code. It only grows, so a
+    code, once given, stays valid, and no string has two codes. Codes carry no
+    order: comparing two strings for order always compares the strings. Two
+    columns can compare codes for equality only when they share the same
+    dictionary.
 
-    A dictionary may start from a read-only base held in off-heap buffers (typically a
-    memory-mapped file): its strings are then read in place, and the hash index used by
-    {!find} and {!add} is built on first use. {!find} and {!add} may be called from
-    several domains (they take a lock); {!get} and {!compare} read without locking, which
-    is safe for codes obtained before. *)
+    A dictionary may start from a read-only base held in off-heap buffers
+    (typically a memory-mapped file): its strings are then read in place, and
+    the hash index used by {!find} and {!add} is built on first use. {!find} and
+    {!add} may be called from several domains (they take a lock); {!get} and
+    {!compare} read without locking, which is safe for codes obtained before. *)
 
 type t
-type chars = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+type chars =
+  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
 
 val create : unit -> t
 
@@ -23,22 +26,24 @@ val of_array : string array -> t * int array * bool
 
 val of_buffers : data:chars -> ends:Engine_buffer.int64s -> t
 (** A dictionary whose first strings are
-    [String.sub data ends.{i-1} (ends.{i} - ends.{i-1})] ([ends.{-1}] being 0), followed
-    by those added later. The buffers are shared, not copied, and must not change. A
-    duplicated string raises [Invalid_argument] when the index is built.
+    [String.sub data ends.{i-1} (ends.{i} - ends.{i-1})] ([ends.{-1}] being 0),
+    followed by those added later. The buffers are shared, not copied, and must
+    not change. A duplicated string raises [Invalid_argument] when the index is
+    built.
     @raise Invalid_argument if the ends decrease or go past [data]. *)
 
 val of_packed_strings : data:string -> offsets:Engine_buffer.int32s -> t
-(** A read-mostly off-heap dictionary built directly from a packed string table [data]
-    and increasing [n + 1] byte offsets [offsets.{0} .. offsets.{n}], without allocating
-    per-string OCaml values or building a hash index. *)
+(** A read-mostly off-heap dictionary built directly from a packed string table
+    [data] and increasing [n + 1] byte offsets [offsets.{0} .. offsets.{n}],
+    without allocating per-string OCaml values or building a hash index. *)
 
 val add : t -> string -> int
 (** The code of the string, adding it if needed. *)
 
 val can_defer_intern : dst:t -> src:t -> bool
-(** Whether [src] can be pre-interned into [dst] via {!intern_codes} so subsequent
-    {!remap_codes} calls run lock-free in parallel without touching [dst.lock]. *)
+(** Whether [src] can be pre-interned into [dst] via {!intern_codes} so
+    subsequent {!remap_codes} calls run lock-free in parallel without touching
+    [dst.lock]. *)
 
 val intern_codes :
   dst:t ->
@@ -64,9 +69,10 @@ val remap_codes :
   ?validity:Engine_buffer.uint8s ->
   unit ->
   unit
-(** Translates [len] codes from [src] (starting at [pos]) into [dst] (written at [dpos]),
-    interning each distinct string into [dst] in exact first-seen order under a single
-    lock. Null rows (where [validity] is 0) write [0l] without interning. *)
+(** Translates [len] codes from [src] (starting at [pos]) into [dst] (written at
+    [dpos]), interning each distinct string into [dst] in exact first-seen order
+    under a single lock. Null rows (where [validity] is 0) write [0l] without
+    interning. *)
 
 val remap_rows :
   dst:t ->
@@ -79,8 +85,8 @@ val remap_rows :
   ?validity:Engine_buffer.uint8s ->
   unit ->
   unit
-(** Like {!remap_codes}, but gathers scattered rows [rows.(0 .. len - 1)] under a single
-    lock and shared remap table. *)
+(** Like {!remap_codes}, but gathers scattered rows [rows.(0 .. len - 1)] under
+    a single lock and shared remap table. *)
 
 val remap_list_rows :
   dst:t ->
@@ -93,8 +99,8 @@ val remap_list_rows :
   len:int ->
   total_elems:int ->
   unit
-(** Translates the concatenated list slices of [rows.(0 .. len - 1)] from [src] into [dst]
-    under a single lock and shared remap table. *)
+(** Translates the concatenated list slices of [rows.(0 .. len - 1)] from [src]
+    into [dst] under a single lock and shared remap table. *)
 
 val remap_chunks :
   dst:t ->
@@ -108,8 +114,9 @@ val remap_chunks :
   offsets:int array ->
   dst_codes:Engine_buffer.int32s ->
   unit
-(** Translates scattered multi-chunk string rows into [dst] in exact row order under a
-    single lock. Rows with [ids.(k) < 0] or null validity write [0l] without interning. *)
+(** Translates scattered multi-chunk string rows into [dst] in exact row order
+    under a single lock. Rows with [ids.(k) < 0] or null validity write [0l]
+    without interning. *)
 
 val remap_list_chunks :
   dst:t ->
@@ -125,8 +132,8 @@ val remap_list_chunks :
   dst_codes:Engine_buffer.int32s ->
   total_elems:int ->
   unit
-(** Translates scattered multi-chunk [string list] rows into [dst] in exact row/element
-    order under a single lock. *)
+(** Translates scattered multi-chunk [string list] rows into [dst] in exact
+    row/element order under a single lock. *)
 
 val find : t -> string -> int option
 
@@ -137,12 +144,12 @@ val byte_length : t -> int -> int
 (** Byte length of string [code], without allocating a string. *)
 
 val blit_bytes : t -> int -> bytes -> int -> unit
-(** Copy the bytes of string [code] into [dst] starting at [dst_pos], without allocating
-    an intermediate OCaml string. *)
+(** Copy the bytes of string [code] into [dst] starting at [dst_pos], without
+    allocating an intermediate OCaml string. *)
 
 val compare : t -> int -> t -> int -> int
-(** [compare d1 c1 d2 c2] compares string [c1] of [d1] with string [c2] of [d2], in byte
-    order (as [String.compare]), without copying the strings. *)
+(** [compare d1 c1 d2 c2] compares string [c1] of [d1] with string [c2] of [d2],
+    in byte order (as [String.compare]), without copying the strings. *)
 
 val check_sorted_i64 :
   Engine_buffer.int64s ->
@@ -171,7 +178,7 @@ val base_size : t -> int
 (** Number of strings in the base given to {!of_buffers} (0 for {!create}). *)
 
 val set_persistent : t -> unit
-(** Marks the dictionary as one whose codes are stored (a database's): the order in which
-    strings are added to it must not depend on scheduling. *)
+(** Marks the dictionary as one whose codes are stored (a database's): the order
+    in which strings are added to it must not depend on scheduling. *)
 
 val persistent : t -> bool

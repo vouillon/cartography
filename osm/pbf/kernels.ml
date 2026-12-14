@@ -37,7 +37,9 @@ let[@inline] zigzag v = (v lsr 1) lxor -(v land 1)
 
 let delta_zigzag src ~pos ~len (dst : int64s) ~dst_pos =
   check src ~pos ~len;
-  let fast = Engine_kernels.Active.pbf_delta_zigzag src ~pos ~len dst ~dst_pos in
+  let fast =
+    Engine_kernels.Active.pbf_delta_zigzag src ~pos ~len dst ~dst_pos
+  in
   if fast >= 0 then fast
   else
     let limit = pos + len in
@@ -64,7 +66,8 @@ let delta_coords src ~pos ~len (dst : int32s) ~dst_pos ~offset ~granularity =
   check src ~pos ~len;
   if granularity <= 0 then Wire.malformed "granularity %d" granularity;
   let fast =
-    Engine_kernels.Active.pbf_delta_coords src ~pos ~len dst ~dst_pos ~offset ~granularity
+    Engine_kernels.Active.pbf_delta_coords src ~pos ~len dst ~dst_pos ~offset
+      ~granularity
   in
   if fast >= 0 then fast
   else begin
@@ -116,7 +119,9 @@ let[@inline never] bad_string_id v strings =
 
 let string_ids src ~pos ~len (dst : int32s) ~dst_pos ~strings =
   check src ~pos ~len;
-  let fast = Engine_kernels.Active.pbf_string_ids src ~pos ~len dst ~dst_pos ~strings in
+  let fast =
+    Engine_kernels.Active.pbf_string_ids src ~pos ~len dst ~dst_pos ~strings
+  in
   if fast >= 0 then fast
   else
     let limit = pos + len in
@@ -148,8 +153,8 @@ let dense_tags src ~pos ~len ~nodes ~(offsets : int32s) ~offsets_pos
     ~(keys : int32s) ~(values : int32s) ~tags_pos ~strings =
   check src ~pos ~len;
   let fast =
-    Engine_kernels.Active.pbf_dense_tags src ~pos ~len ~nodes ~offsets ~offsets_pos ~keys ~values
-      ~tags_pos ~strings
+    Engine_kernels.Active.pbf_dense_tags src ~pos ~len ~nodes ~offsets
+      ~offsets_pos ~keys ~values ~tags_pos ~strings
   in
   if fast >= 0 then fast
   else begin

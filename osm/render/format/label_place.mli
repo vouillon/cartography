@@ -1,41 +1,45 @@
-(** Label placement (M9): which labels to draw and where, for a zoom. Pure code, shared by
-    the browser client and the native tests (the client runs exactly this).
+(** Label placement (M9): which labels to draw and where, for a zoom. Pure code,
+    shared by the browser client and the native tests (the client runs exactly
+    this).
 
-    {b Space.} Placement works in {e world pixels} at the zoom given: frame coordinates
-    (Mercator metres) times [ppu] (CSS pixels per metre), [y] downwards. It does not
-    depend on the view centre: panning moves every label alike, so the client places
-    again only when the zoom or the set of candidates changes, never while panning,
-    and labels never flicker under a pan.
+    {b Space.} Placement works in {e world pixels} at the zoom given: frame
+    coordinates (Mercator metres) times [ppu] (CSS pixels per metre), [y]
+    downwards. It does not depend on the view centre: panning moves every label
+    alike, so the client places again only when the zoom or the set of
+    candidates changes, never while panning, and labels never flicker under a
+    pan.
 
-    {b Order.} Candidates are taken by decreasing priority, then increasing OSM type,
-    id and piece ({!Map_format.Map_labels.compare_label}): the result depends on the set
-    of candidates, not on their order in the array (so not on the order chunks arrived
-    in).
+    {b Order.} Candidates are taken by decreasing priority, then increasing OSM
+    type, id and piece ({!Map_format.Map_labels.compare_label}): the result
+    depends on the set of candidates, not on their order in the array (so not on
+    the order chunks arrived in).
 
-    {b Point labels} are centred on their anchor; placed when their box (the text's,
-    plus padding) meets no box placed before.
+    {b Point labels} are centred on their anchor; placed when their box (the
+    text's, plus padding) meets no box placed before.
 
-    {b Line labels} follow their path: the text is centred at the middle of the path
-    and, on a path longer than twice the class's [repeat] spacing, also at the middle
-    plus and minus multiples of it (tried nearest the middle first). A position is
-    taken when the text fits on the path, the path under it does not turn by more than
-    [max_angle] within any stretch as long as the text is high (nor by more than twice
-    that over the whole text), its boxes (squares of the text's height along the
-    path) meet no box placed before, and no label of the same class and text is placed
-    within [repeat] pixels. The text reads left to right: when the path runs leftwards
-    under it, it is laid along the path backwards.
+    {b Line labels} follow their path: the text is centred at the middle of the
+    path and, on a path longer than twice the class's [repeat] spacing, also at
+    the middle plus and minus multiples of it (tried nearest the middle first).
+    A position is taken when the text fits on the path, the path under it does
+    not turn by more than [max_angle] within any stretch as long as the text is
+    high (nor by more than twice that over the whole text), its boxes (squares
+    of the text's height along the path) meet no box placed before, and no label
+    of the same class and text is placed within [repeat] pixels. The text reads
+    left to right: when the path runs leftwards under it, it is laid along the
+    path backwards.
 
     {b Collisions} are tested on a grid of 64-pixel cells.
 
-    {b Hysteresis} ({!chain}): the client does not place at the camera's zoom but at
-    steps of a quarter zoom from its tier's least zoom, each step from the one below:
-    the point labels placed at step [k] are tried first at step [k + 1] (they always
-    fit again: their anchors move apart as the zoom grows, their boxes keep their
-    size), then all the others by priority, a line label placed at step [k] trying
-    first the places it had there (the same arc lengths, in metres). Zooming in only
-    adds point labels and zooming out only removes them (but for those whose zoom
-    range ends); a line label stays where it was unless a label of higher priority
-    now needs the room or the path under it bends too much at the new scale. *)
+    {b Hysteresis} ({!chain}): the client does not place at the camera's zoom
+    but at steps of a quarter zoom from its tier's least zoom, each step from
+    the one below: the point labels placed at step [k] are tried first at step
+    [k + 1] (they always fit again: their anchors move apart as the zoom grows,
+    their boxes keep their size), then all the others by priority, a line label
+    placed at step [k] trying first the places it had there (the same arc
+    lengths, in metres). Zooming in only adds point labels and zooming out only
+    removes them (but for those whose zoom range ends); a line label stays where
+    it was unless a label of higher priority now needs the room or the path
+    under it bends too much at the new scale. *)
 
 type candidate = {
   priority : int;
@@ -48,13 +52,15 @@ type candidate = {
   width : float;  (** Of the text's image, CSS pixels. *)
   height : float;
   padding : float;
-  repeat : float;  (** CSS pixels; 0: no repeat, no distance between same texts. *)
+  repeat : float;
+      (** CSS pixels; 0: no repeat, no distance between same texts. *)
   max_angle : float;  (** Degrees. *)
   icon : float;
-      (** The side of its icon, CSS pixels; 0: none. A point label with an icon (a point of
-          interest) has the icon centred on its anchor and its text, if any ([text] may be
-          [""]), on the icon's right ({!icon_gap} between them), both centred
-          vertically; its one box spans both, plus padding. *)
+      (** The side of its icon, CSS pixels; 0: none. A point label with an icon
+          (a point of interest) has the icon centred on its anchor and its text,
+          if any ([text] may be [""]), on the icon's right ({!icon_gap} between
+          them), both centred vertically; its one box spans both, plus padding.
+      *)
   xs : float array;  (** Frame coordinates: the anchor, or the path. *)
   ys : float array;
 }
@@ -62,8 +68,11 @@ type candidate = {
 type placed = {
   cand : int;  (** Index into the array of candidates. *)
   x : float;
-  y : float;  (** Frame coordinates of the text's centre (with an icon: of the icon's). *)
-  s : float;  (** Line labels: arc length of the centre along the path, metres. *)
+  y : float;
+      (** Frame coordinates of the text's centre (with an icon: of the icon's).
+      *)
+  s : float;
+      (** Line labels: arc length of the centre along the path, metres. *)
   reversed : bool;  (** Line labels: laid along the path backwards. *)
   boxes : (float * float * float * float) list;
       (** The boxes it occupies, world pixels: [x0, y0, x1, y1]. *)
@@ -78,20 +87,22 @@ val icon_gap : float
 (** 1: CSS pixels between an icon and its text. *)
 
 val icon_box : candidate -> float -> float -> float * float * float * float
-(** [icon_box c x y]: the box of a label with an icon at the world pixel [(x, y)]. *)
+(** [icon_box c x y]: the box of a label with an icon at the world pixel
+    [(x, y)]. *)
 
 (** {1 The placement chain}
 
-    {b Invariant.} For a candidate array [C] (with each candidate's zoom range) and a
-    zoom [z], the labels shown are [P(level z)], where [P(0)] is {!place} at the base
-    zoom of the candidates eligible there, and [P(k + 1)] is the placement at zoom
-    [base + (k + 1) / 4] of the candidates eligible there, the point labels placed in
-    [P(k)] tried first (by priority), then all the others by priority (the line labels
-    of [P(k)] at their places there first): a function of the set [C] and of [z]
-    only, not of the order of [C] (as {!place}), the zooms visited before, nor of how
-    the work was cut ({!advance}). A
-    candidate of range [\[lo, hi)] is eligible at step [k] of zoom [z_k] when
-    [lo < z_k + step] and [hi > z_k]: it shows from the step whose quarter holds [lo]. *)
+    {b Invariant.} For a candidate array [C] (with each candidate's zoom range)
+    and a zoom [z], the labels shown are [P(level z)], where [P(0)] is {!place}
+    at the base zoom of the candidates eligible there, and [P(k + 1)] is the
+    placement at zoom [base + (k + 1) / 4] of the candidates eligible there, the
+    point labels placed in [P(k)] tried first (by priority), then all the others
+    by priority (the line labels of [P(k)] at their places there first): a
+    function of the set [C] and of [z] only, not of the order of [C] (as
+    {!place}), the zooms visited before, nor of how the work was cut
+    ({!advance}). A candidate of range [\[lo, hi)] is eligible at step [k] of
+    zoom [z_k] when [lo < z_k + step] and [hi > z_k]: it shows from the step
+    whose quarter holds [lo]. *)
 
 val step : float
 (** 0.25. *)
@@ -109,25 +120,26 @@ val chain :
 (** [chain ~base cands zooms]: [zooms.(i)] is the [\[min_zoom, max_zoom)] of
     [cands.(i)]. No work yet.
 
-    [measure i c] (lazy measuring): the candidate [c] (number [i]) with its text measured
-    ([width], [height]), called once, the first time it is tried (the candidates are
-    copied first): the placement is the same as with every candidate measured
-    beforehand, as the order of the candidates does not depend on their size. Candidates
-    that cannot fit even with a minimal box (e.g. a point of interest whose icon alone
-    does not fit, a point label whose anchor is already covered or too close to a same
-    text, or a line shorter than its padding) are left unmeasured until a step where they
-    might fit.
+    [measure i c] (lazy measuring): the candidate [c] (number [i]) with its text
+    measured ([width], [height]), called once, the first time it is tried (the
+    candidates are copied first): the placement is the same as with every
+    candidate measured beforehand, as the order of the candidates does not
+    depend on their size. Candidates that cannot fit even with a minimal box
+    (e.g. a point of interest whose icon alone does not fit, a point label whose
+    anchor is already covered or too close to a same text, or a line shorter
+    than its padding) are left unmeasured until a step where they might fit.
 
-    [min_size i c]: optional lower bound [(min_w, min_h)] on the measured [(width, height)]
-    of [c], used to reject candidates that cannot fit before calling [measure]. Must never
-    exceed the size returned by [measure].
+    [min_size i c]: optional lower bound [(min_w, min_h)] on the measured
+    [(width, height)] of [c], used to reject candidates that cannot fit before
+    calling [measure]. Must never exceed the size returned by [measure].
 
-    [under] (a second pass, the points of interest, December 12, 2026): another chain of
-    the same base, placed first. Step [k] of this chain begins with the boxes of step
-    [k] of [under] in its grid, so its labels take the room the other left and never
-    change it: [under]'s steps are exactly as without this chain. A label of this
-    chain kept from step [k - 1] is tried first at step [k] as usual, but may then not
-    fit (a label of [under] that moved or appeared took its room). *)
+    [under] (a second pass, the points of interest, December 12, 2026): another
+    chain of the same base, placed first. Step [k] of this chain begins with the
+    boxes of step [k] of [under] in its grid, so its labels take the room the
+    other left and never change it: [under]'s steps are exactly as without this
+    chain. A label of this chain kept from step [k - 1] is tried first at step
+    [k] as usual, but may then not fit (a label of [under] that moved or
+    appeared took its room). *)
 
 val candidates : chain -> candidate array
 (** The candidates of a chain, measured as far as tried (with [measure]). *)
@@ -140,11 +152,12 @@ val step_zoom : base:float -> int -> float
 
 val advance : chain -> int -> continue:(unit -> bool) -> placed array option
 (** [advance c k ~continue]: [P(k)], computing the steps up to [k] as long as
-    [continue ()] holds (asked after every candidate tried, so that every call does
-    some work, and before each step begun after one this call finished: a call past
-    its deadline finishes at most one step); [None] when it stopped before. Steps computed are kept (a zoom back costs nothing) and the work resumes
-    where it stopped. The placed labels keep their [boxes] (a chain [under] another needs
-    them). With [under], also advances [under] to [k]. *)
+    [continue ()] holds (asked after every candidate tried, so that every call
+    does some work, and before each step begun after one this call finished: a
+    call past its deadline finishes at most one step); [None] when it stopped
+    before. Steps computed are kept (a zoom back costs nothing) and the work
+    resumes where it stopped. The placed labels keep their [boxes] (a chain
+    [under] another needs them). With [under], also advances [under] to [k]. *)
 
 val computed : chain -> int
 (** Steps computed. *)
@@ -155,18 +168,21 @@ type strip = {
   px : float;
   py : float;  (** Frame coordinates of the path point. *)
   nx : float;
-  ny : float;  (** Unit normal, screen orientation ([y] down), pointing to the text's bottom. *)
+  ny : float;
+      (** Unit normal, screen orientation ([y] down), pointing to the text's
+          bottom. *)
   u : float;  (** Position across the text, 0 (left edge) to 1 (right edge). *)
 }
 
 val ribbon : ppu:float -> candidate -> placed -> step:float -> strip array
-(** The text's image warped along the path: boundaries every [step] CSS pixels (and at
-    both ends) across the text's width; the image's column [u] goes from [p - n h / 2]
-    to [p + n h / 2]. Normals are averaged over the text's height, so that the ribbon
-    turns smoothly at the path's vertices. Beyond the path's ends (after a zoom since
-    placement), the path is extended straight. *)
+(** The text's image warped along the path: boundaries every [step] CSS pixels
+    (and at both ends) across the text's width; the image's column [u] goes from
+    [p - n h / 2] to [p + n h / 2]. Normals are averaged over the text's height,
+    so that the ribbon turns smoothly at the path's vertices. Beyond the path's
+    ends (after a zoom since placement), the path is extended straight. *)
 
 (** {1 For tests} *)
 
 val path_turns : float array -> float array -> (float * float) list
-(** [(arc length, turn in degrees)] at each interior vertex of a path (any units). *)
+(** [(arc length, turn in degrees)] at each interior vertex of a path (any
+    units). *)

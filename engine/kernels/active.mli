@@ -1,6 +1,7 @@
-(** The kernels the engine calls: the OCaml reference or the Rust implementation, chosen
-    globally (default: Rust unless [OSMNG_KERNELS=ocaml] is set in the environment). Both
-    compute the same results; tests check it. *)
+(** The kernels the engine calls: the OCaml reference or the Rust
+    implementation, chosen globally (default: Rust unless [OSMNG_KERNELS=ocaml]
+    is set in the environment). Both compute the same results; tests check it.
+*)
 
 type impl = Ocaml | Rust
 

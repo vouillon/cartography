@@ -1,5 +1,6 @@
 ; Pure geometry algorithms over struct-of-arrays coordinate views.
 ; Depends only on the stable buffer aliases and Rust kernels, not on the engine.
+
 (library
  (name spatial_geom)
  (flags

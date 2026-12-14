@@ -41,13 +41,17 @@ let forsyth ?(cache = 32) ~nverts tris =
     else begin
       let p = pos.(v) in
       let s =
-        if p < 0 then 0. else if p < 3 then last_tri_score else (1. -. (float (p - 3) /. float (cache - 3))) ** decay_power
+        if p < 0 then 0.
+        else if p < 3 then last_tri_score
+        else (1. -. (float (p - 3) /. float (cache - 3))) ** decay_power
       in
       s +. (valence_scale *. (float live.(v) ** -.valence_power))
     end
   in
   let vs = Array.init nverts score in
-  let tscore t = vs.(tris.(3 * t)) +. vs.(tris.((3 * t) + 1)) +. vs.(tris.((3 * t) + 2)) in
+  let tscore t =
+    vs.(tris.(3 * t)) +. vs.(tris.((3 * t) + 1)) +. vs.(tris.((3 * t) + 2))
+  in
   let ts = Array.init nt tscore in
   let drawn = Array.make nt false in
   let out = Array.make (3 * nt) 0 in

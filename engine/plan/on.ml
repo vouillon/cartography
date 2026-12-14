@@ -10,4 +10,6 @@ let to_list (l : t) : pair Stdlib.List.t =
   go Stdlib.List.[] l
 
 let of_list (l : pair Stdlib.List.t) : t =
-  Stdlib.List.fold_right (fun (Pair (a, b)) (acc : t) -> ((a, b) :: acc : t)) l []
+  Stdlib.List.fold_right
+    (fun (Pair (a, b)) (acc : t) -> ((a, b) :: acc : t))
+    l []

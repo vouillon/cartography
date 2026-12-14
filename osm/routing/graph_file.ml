@@ -4,7 +4,12 @@ module C = Engine_core.Column
 module S = Engine_core.Slice
 module PT = Engine_plan.Table
 
-type stats = { nodes : int; arcs : int; length_dm : int; open_arcs : (string * int) list }
+type stats = {
+  nodes : int;
+  arcs : int;
+  length_dm : int;
+  open_arcs : (string * int) list;
+}
 
 type int32s = B.int32s
 type int64s = B.int64s
@@ -36,12 +41,11 @@ let col_pos tbl name =
   in
   find 0
 
-let int_view (col : C.any) = S.Int.of_slice (S.of_column (C.cast Engine_core.Type.Int col))
+let int_view (col : C.any) =
+  S.Int.of_slice (S.of_column (C.cast Engine_core.Type.Int col))
 
 let col_length (col : C.any) = match col with C.Any c -> C.length c
-
 let buf_cap = 65_536
-
 let max_u32 = 0xFFFF_FFFF
 let max_u31 = 0x7FFF_FFFF
 
@@ -66,13 +70,18 @@ let pass1 ~use_parallel ~edges ~edge_cols ~np ~n =
   let p1_pool : B.int32s Queue.t = Queue.create () in
   let acquire_p1 () =
     Mutex.protect p1_lock (fun () ->
-        if Queue.is_empty p1_pool then B.create B.int32 buf_cap else Queue.pop p1_pool)
+        if Queue.is_empty p1_pool then B.create B.int32 buf_cap
+        else Queue.pop p1_pool)
   in
-  let release_p1 buf = Mutex.protect p1_lock (fun () -> Queue.push buf p1_pool) in
+  let release_p1 buf =
+    Mutex.protect p1_lock (fun () -> Queue.push buf p1_pool)
+  in
   let pass1_chunk c =
     let cols = PT.read_chunk ~columns:edge_cols edges c in
     let len_b = col_length cols.(0) in
-    let srcv = int_view cols.(0) and dstv = int_view cols.(1) and lenv = int_view cols.(2) in
+    let srcv = int_view cols.(0)
+    and dstv = int_view cols.(1)
+    and lenv = int_view cols.(2) in
     let fwd = Array.init np (fun k -> int_view cols.(3 + k)) in
     let bwd = Array.init np (fun k -> int_view cols.(3 + np + k)) in
     let tails = acquire_p1 () in
@@ -105,7 +114,8 @@ let pass1 ~use_parallel ~edges ~edge_cols ~np ~n =
         chunk_kept.(c) <- !kr;
         chunk_len.(c) <- !tot)
   in
-  if use_parallel && ne_chunks > 1 then Engine_pool.Pool.iter ~n:ne_chunks pass1_chunk
+  if use_parallel && ne_chunks > 1 then
+    Engine_pool.Pool.iter ~n:ne_chunks pass1_chunk
   else
     for c = 0 to ne_chunks - 1 do
       pass1_chunk c
@@ -114,7 +124,9 @@ let pass1 ~use_parallel ~edges ~edge_cols ~np ~n =
   A.unsafe_set first_out 0 0L;
   let acc = ref 0L in
   for u = 0 to n - 1 do
-    let d_u = Int64.of_int (Int32.to_int (A.unsafe_get deg u) land 0xFFFF_FFFF) in
+    let d_u =
+      Int64.of_int (Int32.to_int (A.unsafe_get deg u) land 0xFFFF_FFFF)
+    in
     acc := Int64.add !acc d_u;
     A.unsafe_set first_out (u + 1) !acc
   done;
@@ -139,31 +151,43 @@ let[@inline] load_weights ~np (w : int32 array) (cols : S.Int.view array) i =
   !any
 
 let check_limits ~need_edge_map ~n ~m ~kept_total ~edges =
-  if n > max_u32 then invalid_arg "Graph_file: graph exceeds 2^32 - 1 nodes for OSMGRAPH v1";
-  if m > max_u32 then invalid_arg "Graph_file.output: graph exceeds 2^32 - 1 arcs for OSMGRAPH v1";
+  if n > max_u32 then
+    invalid_arg "Graph_file: graph exceeds 2^32 - 1 nodes for OSMGRAPH v1";
+  if m > max_u32 then
+    invalid_arg "Graph_file.output: graph exceeds 2^32 - 1 arcs for OSMGRAPH v1";
   if need_edge_map && kept_total > max_u31 then
-    invalid_arg "Graph_file: graph exceeds 2^31 - 1 kept edges for OSMROUTE v3 arc_edge";
+    invalid_arg
+      "Graph_file: graph exceeds 2^31 - 1 kept edges for OSMROUTE v3 arc_edge";
   if need_edge_map && PT.length edges > max_u32 then
-    invalid_arg "Graph_file: edge table exceeds 2^32 - 1 rows for OSMROUTE v3 edge_rows"
+    invalid_arg
+      "Graph_file: edge table exceeds 2^32 - 1 rows for OSMROUTE v3 edge_rows"
 
-let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~edge_cols ~np ~n
-    ~deg ~first_out ~m ~chunk_e0 ~kept_total ~total_length_dm =
+let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges
+    ~edge_cols ~np ~n ~deg ~first_out ~m ~chunk_e0 ~kept_total ~total_length_dm
+    =
   let lon = B.create B.int32 n and lat = B.create B.int32 n in
   B.unsafe_zero_i32 lon 0 n;
   B.unsafe_zero_i32 lat 0 n;
-  let v_cols = [ col_pos vertices "vertex"; col_pos vertices "lon"; col_pos vertices "lat" ] in
+  let v_cols =
+    [
+      col_pos vertices "vertex"; col_pos vertices "lon"; col_pos vertices "lat";
+    ]
+  in
   let nv_chunks = PT.chunk_count vertices in
   let scatter_vertices c =
     let cols = PT.read_chunk ~columns:v_cols vertices c in
     let len_b = col_length cols.(0) in
-    let vv = int_view cols.(0) and lonv = int_view cols.(1) and latv = int_view cols.(2) in
+    let vv = int_view cols.(0)
+    and lonv = int_view cols.(1)
+    and latv = int_view cols.(2) in
     for i = 0 to len_b - 1 do
       let v = S.Int.get vv i in
       A.unsafe_set lon v (Int32.of_int (S.Int.get lonv i));
       A.unsafe_set lat v (Int32.of_int (S.Int.get latv i))
     done
   in
-  if use_parallel && nv_chunks > 1 then Engine_pool.Pool.iter ~n:nv_chunks scatter_vertices
+  if use_parallel && nv_chunks > 1 then
+    Engine_pool.Pool.iter ~n:nv_chunks scatter_vertices
   else
     for c = 0 to nv_chunks - 1 do
       scatter_vertices c
@@ -180,7 +204,9 @@ let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~ed
   let arc_edge = B.create B.int32 (if need_arc_edge then m else 0) in
   let edge_rows = B.create B.int32 (if need_edge_map then kept_total else 0) in
   let p2_lock = Mutex.create () in
-  let p2_pool : (B.int32s * B.int32s * B.int32s * B.int32s * B.int32s * int32 array) Queue.t =
+  let p2_pool :
+      (B.int32s * B.int32s * B.int32s * B.int32s * B.int32s * int32 array)
+      Queue.t =
     Queue.create ()
   in
   let acquire_p2 () =
@@ -194,14 +220,20 @@ let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~ed
             Array.make np inf_i32 )
         else Queue.pop p2_pool)
   in
-  let release_p2 bufs = Mutex.protect p2_lock (fun () -> Queue.push bufs p2_pool) in
+  let release_p2 bufs =
+    Mutex.protect p2_lock (fun () -> Queue.push bufs p2_pool)
+  in
   let pass2_chunk c =
     let cols = PT.read_chunk ~columns:edge_cols edges c in
     let len_b = col_length cols.(0) in
-    let srcv = int_view cols.(0) and dstv = int_view cols.(1) and lenv = int_view cols.(2) in
+    let srcv = int_view cols.(0)
+    and dstv = int_view cols.(1)
+    and lenv = int_view cols.(2) in
     let fwd = Array.init np (fun k -> int_view cols.(3 + k)) in
     let bwd = Array.init np (fun k -> int_view cols.(3 + np + k)) in
-    let ((tails, heads, lengths, arc_edges, w_flat, w) as bufs) = acquire_p2 () in
+    let ((tails, heads, lengths, arc_edges, w_flat, w) as bufs) =
+      acquire_p2 ()
+    in
     Fun.protect
       ~finally:(fun () -> release_p2 bufs)
       (fun () ->
@@ -210,9 +242,10 @@ let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~ed
         let row = ref (PT.chunk_start edges c) in
         let flush () =
           if !nb > 0 then begin
-            Engine_kernels.Active.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges ~w_flat
-              ~w_stride:buf_cap ~np ~len:!nb ~first_out ~cursor ~out_head:head ~out_length:length
-              ~out_arc_edge:arc_edge ~out_metrics:metric_ptrs;
+            Engine_kernels.Active.csr_scatter_arcs ~tails ~heads ~lengths
+              ~arc_edges ~w_flat ~w_stride:buf_cap ~np ~len:!nb ~first_out
+              ~cursor ~out_head:head ~out_length:length ~out_arc_edge:arc_edge
+              ~out_metrics:metric_ptrs;
             nb := 0
           end
         in
@@ -261,8 +294,8 @@ let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~ed
     let nt = min n (max 1 (8 * Engine_pool.Pool.domains ())) in
     Engine_pool.Pool.iter ~n:nt (fun t ->
         let u_start = t * n / nt and u_end = (t + 1) * n / nt in
-        Engine_kernels.Active.csr_sort_tails ~u_start ~u_end ~first_out ~arc_edge ~head ~length
-          ~out_metrics:metric_ptrs)
+        Engine_kernels.Active.csr_sort_tails ~u_start ~u_end ~first_out
+          ~arc_edge ~head ~length ~out_metrics:metric_ptrs)
   end;
   {
     lon;
@@ -270,7 +303,8 @@ let build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~ed
     first_out;
     head;
     length;
-    metrics = List.mapi (fun k (p : Profile.t) -> (p.name, metrics.(k))) Profile.all;
+    metrics =
+      List.mapi (fun k (p : Profile.t) -> (p.name, metrics.(k))) Profile.all;
     arc_edge;
     edge_rows;
     total_length_dm;
@@ -289,21 +323,32 @@ let build_gen ~need_edge_map ~vertices ~edges =
   let n = PT.length vertices in
   let use_parallel =
     Engine_pool.Pool.parallel ()
-    && match Engine_kernels.Active.current () with Rust -> true | Ocaml -> false
+    &&
+    match Engine_kernels.Active.current () with
+    | Rust -> true
+    | Ocaml -> false
   in
   let profiles = Array.of_list Profile.all in
   let np = Array.length profiles in
   let edge_cols =
-    [ col_pos edges "source"; col_pos edges "target"; col_pos edges "length_dm" ]
-    @ Array.to_list (Array.map (fun (p : Profile.t) -> col_pos edges (p.name ^ "_fwd_ds")) profiles)
-    @ Array.to_list (Array.map (fun (p : Profile.t) -> col_pos edges (p.name ^ "_bwd_ds")) profiles)
+    [
+      col_pos edges "source"; col_pos edges "target"; col_pos edges "length_dm";
+    ]
+    @ Array.to_list
+        (Array.map
+           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_fwd_ds"))
+           profiles)
+    @ Array.to_list
+        (Array.map
+           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_bwd_ds"))
+           profiles)
   in
   let deg, first_out, m, chunk_e0, kept_total, total_length_dm =
     pass1 ~use_parallel ~edges ~edge_cols ~np ~n
   in
   check_limits ~need_edge_map ~n ~m ~kept_total ~edges;
-  build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~edge_cols ~np ~n ~deg
-    ~first_out ~m ~chunk_e0 ~kept_total ~total_length_dm
+  build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges
+    ~edge_cols ~np ~n ~deg ~first_out ~m ~chunk_e0 ~kept_total ~total_length_dm
 
 let build ~vertices ~edges = build_gen ~need_edge_map:true ~vertices ~edges
 
@@ -311,7 +356,9 @@ let output oc g =
   let n = A.dim g.lon in
   if Int64.compare (A.unsafe_get g.first_out n) 0xFFFF_FFFFL > 0 then
     invalid_arg "Graph_file.output: graph exceeds 2^32 - 1 arcs for OSMGRAPH v1";
-  let u32_i32 name a = { Flat_out.name; dtype = 4; count = A.dim a; write = Flat_out.int32s a } in
+  let u32_i32 name a =
+    { Flat_out.name; dtype = 4; count = A.dim a; write = Flat_out.int32s a }
+  in
   let i32_i32 name a = { (u32_i32 name a) with dtype = 5 } in
   let u32_i64 name a =
     { Flat_out.name; dtype = 4; count = A.dim a; write = Flat_out.int64s_u32 a }
@@ -347,18 +394,30 @@ let stats g =
 (* Vertex-striped out-of-core CSR writer: produces byte-for-byte identical OSMGRAPH v1
    (and optional raw u32 arc_edge file) while bounding peak arc + coordinate arrays to
    [~stripe_bytes]. *)
-let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vertices ~edges =
+let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
+    ~vertices ~edges =
   let n = PT.length vertices in
   let use_parallel =
     Engine_pool.Pool.parallel ()
-    && match Engine_kernels.Active.current () with Rust -> true | Ocaml -> false
+    &&
+    match Engine_kernels.Active.current () with
+    | Rust -> true
+    | Ocaml -> false
   in
   let profiles = Array.of_list Profile.all in
   let np = Array.length profiles in
   let edge_cols =
-    [ col_pos edges "source"; col_pos edges "target"; col_pos edges "length_dm" ]
-    @ Array.to_list (Array.map (fun (p : Profile.t) -> col_pos edges (p.name ^ "_fwd_ds")) profiles)
-    @ Array.to_list (Array.map (fun (p : Profile.t) -> col_pos edges (p.name ^ "_bwd_ds")) profiles)
+    [
+      col_pos edges "source"; col_pos edges "target"; col_pos edges "length_dm";
+    ]
+    @ Array.to_list
+        (Array.map
+           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_fwd_ds"))
+           profiles)
+    @ Array.to_list
+        (Array.map
+           (fun (p : Profile.t) -> col_pos edges (p.name ^ "_bwd_ds"))
+           profiles)
   in
   let deg, first_out, m, chunk_e0, kept_total, total_length_dm =
     pass1 ~use_parallel ~edges ~edge_cols ~np ~n
@@ -375,19 +434,22 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
     | Some sb -> Some (max 1 sb)
     | None -> (
         match Engine.Config.memory_budget () with
-        | Some budget when arc_bytes + coord_bytes > max (64 lsl 20) (budget / 2) ->
+        | Some budget when arc_bytes + coord_bytes > max (64 lsl 20) (budget / 2)
+          ->
             Some (max (16 lsl 20) (budget / 2))
         | _ -> None)
   in
   match stripe_budget_opt with
   | None ->
       let g =
-        build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges ~edge_cols ~np ~n
-          ~deg ~first_out ~m ~chunk_e0 ~kept_total ~total_length_dm
+        build_in_memory_from_pass1 ~use_parallel ~need_edge_map ~vertices ~edges
+          ~edge_cols ~np ~n ~deg ~first_out ~m ~chunk_e0 ~kept_total
+          ~total_length_dm
       in
       Out_channel.with_open_bin graph_file (fun oc -> output oc g);
       Option.iter
-        (fun f -> Out_channel.with_open_bin f (fun oc -> Flat_out.int32s g.arc_edge oc))
+        (fun f ->
+          Out_channel.with_open_bin f (fun oc -> Flat_out.int32s g.arc_edge oc))
         arc_edge_file;
       (stats g, g.edge_rows, m)
   | Some stripe_budget ->
@@ -402,7 +464,9 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
         @ List.map (fun (p : Profile.t) -> ("edge:" ^ p.name, 4, m)) Profile.all
       in
       let layout = Flat_out.plan ~magic:"OSMGRAPH" ~version:1 section_specs in
-      let edge_rows = B.create B.int32 (if need_edge_map then kept_total else 0) in
+      let edge_rows =
+        B.create B.int32 (if need_edge_map then kept_total else 0)
+      in
       let open_counts = Array.make np 0 in
       let with_opt_out f_opt k =
         match f_opt with
@@ -428,22 +492,31 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
               (* Sections 2 & 3: lon and lat, written in vertex stripes and immediately freed
                  before allocating arc arrays. *)
               let v_cols =
-                [ col_pos vertices "vertex"; col_pos vertices "lon"; col_pos vertices "lat" ]
+                [
+                  col_pos vertices "vertex";
+                  col_pos vertices "lon";
+                  col_pos vertices "lat";
+                ]
               in
               let nv_chunks = PT.chunk_count vertices in
-              let v_stripe_len = max 1 (min (max 1 n) (max 1 (stripe_budget / 8))) in
+              let v_stripe_len =
+                max 1 (min (max 1 n) (max 1 (stripe_budget / 8)))
+              in
               let v0 = ref 0 in
               while !v0 < n do
                 let lo = !v0 in
                 let hi = min n (lo + v_stripe_len) in
                 let vlen = hi - lo in
-                let s_lon = B.create B.int32 vlen and s_lat = B.create B.int32 vlen in
+                let s_lon = B.create B.int32 vlen
+                and s_lat = B.create B.int32 vlen in
                 B.unsafe_zero_i32 s_lon 0 vlen;
                 B.unsafe_zero_i32 s_lat 0 vlen;
                 let scatter_v c =
                   let cols = PT.read_chunk ~columns:v_cols vertices c in
                   let len_b = col_length cols.(0) in
-                  let vv = int_view cols.(0) and lonv = int_view cols.(1) and latv = int_view cols.(2) in
+                  let vv = int_view cols.(0)
+                  and lonv = int_view cols.(1)
+                  and latv = int_view cols.(2) in
                   for i = 0 to len_b - 1 do
                     let v = S.Int.get vv i in
                     if v >= lo && v < hi then begin
@@ -453,14 +526,17 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                     end
                   done
                 in
-                if use_parallel && nv_chunks > 1 then Engine_pool.Pool.iter ~n:nv_chunks scatter_v
+                if use_parallel && nv_chunks > 1 then
+                  Engine_pool.Pool.iter ~n:nv_chunks scatter_v
                 else
                   for c = 0 to nv_chunks - 1 do
                     scatter_v c
                   done;
-                Out_channel.seek oc (Int64.of_int (layout.offsets.(2) + (4 * lo)));
+                Out_channel.seek oc
+                  (Int64.of_int (layout.offsets.(2) + (4 * lo)));
                 Flat_out.int32s s_lon oc;
-                Out_channel.seek oc (Int64.of_int (layout.offsets.(3) + (4 * lo)));
+                Out_channel.seek oc
+                  (Int64.of_int (layout.offsets.(3) + (4 * lo)));
                 Flat_out.int32s s_lat oc;
                 v0 := hi
               done;
@@ -470,7 +546,12 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
               let cur_lo = ref 0 in
               let cur_arcs = ref 0 in
               for u = 0 to n - 1 do
-                let d_u = Int64.to_int (Int64.sub (A.unsafe_get first_out (u + 1)) (A.unsafe_get first_out u)) in
+                let d_u =
+                  Int64.to_int
+                    (Int64.sub
+                       (A.unsafe_get first_out (u + 1))
+                       (A.unsafe_get first_out u))
+                in
                 if !cur_arcs > 0 && !cur_arcs + d_u > max_stripe_arcs then begin
                   let base = Int64.to_int (A.unsafe_get first_out !cur_lo) in
                   stripes_rev := (!cur_lo, u, base, !cur_arcs) :: !stripes_rev;
@@ -485,31 +566,38 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
               end;
               let stripes = Array.of_list (List.rev !stripes_rev) in
               let n_stripes = Array.length stripes in
-              let finalize_stripe ~u_len ~base_arc ~stripe_m ~stripe_fo ~s_head ~s_length ~s_arc_edge
-                  ~s_metrics ~s_metric_ptrs =
+              let finalize_stripe ~u_len ~base_arc ~stripe_m ~stripe_fo ~s_head
+                  ~s_length ~s_arc_edge ~s_metrics ~s_metric_ptrs =
                 if parallel_pass2 && u_len > 0 && stripe_m > 1 then begin
-                  let nt = min u_len (max 1 (8 * Engine_pool.Pool.domains ())) in
+                  let nt =
+                    min u_len (max 1 (8 * Engine_pool.Pool.domains ()))
+                  in
                   Engine_pool.Pool.iter ~n:nt (fun t ->
-                      let u_start = t * u_len / nt and u_end = (t + 1) * u_len / nt in
-                      Engine_kernels.Active.csr_sort_tails ~u_start ~u_end ~first_out:stripe_fo
-                        ~arc_edge:s_arc_edge ~head:s_head ~length:s_length
-                        ~out_metrics:s_metric_ptrs)
+                      let u_start = t * u_len / nt
+                      and u_end = (t + 1) * u_len / nt in
+                      Engine_kernels.Active.csr_sort_tails ~u_start ~u_end
+                        ~first_out:stripe_fo ~arc_edge:s_arc_edge ~head:s_head
+                        ~length:s_length ~out_metrics:s_metric_ptrs)
                 end;
                 for k = 0 to np - 1 do
                   let a = s_metrics.(k) in
                   let cnt = ref 0 in
                   for i = 0 to stripe_m - 1 do
-                    if not (Int32.equal (A.unsafe_get a i) inf_i32) then incr cnt
+                    if not (Int32.equal (A.unsafe_get a i) inf_i32) then
+                      incr cnt
                   done;
                   open_counts.(k) <- open_counts.(k) + !cnt
                 done;
                 let byte_off = 4 * base_arc in
-                Out_channel.seek oc (Int64.of_int (layout.offsets.(1) + byte_off));
+                Out_channel.seek oc
+                  (Int64.of_int (layout.offsets.(1) + byte_off));
                 Flat_out.int32s s_head oc;
-                Out_channel.seek oc (Int64.of_int (layout.offsets.(4) + byte_off));
+                Out_channel.seek oc
+                  (Int64.of_int (layout.offsets.(4) + byte_off));
                 Flat_out.int32s s_length oc;
                 for k = 0 to np - 1 do
-                  Out_channel.seek oc (Int64.of_int (layout.offsets.(5 + k) + byte_off));
+                  Out_channel.seek oc
+                    (Int64.of_int (layout.offsets.(5 + k) + byte_off));
                   Flat_out.int32s s_metrics.(k) oc
                 done;
                 Option.iter (fun aoc -> Flat_out.int32s s_arc_edge aoc) ae_oc
@@ -519,29 +607,55 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                 let stripe_fo = B.create B.int64 (u_len + 1) in
                 let base64 = Int64.of_int base_arc in
                 for u' = 0 to u_len do
-                  A.unsafe_set stripe_fo u' (Int64.sub (A.unsafe_get first_out (u_lo + u')) base64)
+                  A.unsafe_set stripe_fo u'
+                    (Int64.sub (A.unsafe_get first_out (u_lo + u')) base64)
                 done;
                 let stripe_cursor = B.create B.int32 u_len in
                 B.unsafe_zero_i32 stripe_cursor 0 u_len;
                 let s_head = B.create B.int32 stripe_m in
                 let s_length = B.create B.int32 stripe_m in
-                let s_metrics = Array.init np (fun _ -> B.create B.int32 stripe_m) in
-                let s_metric_ptrs = Engine_kernels.Chunk_ptrs.of_i32 s_metrics in
-                let s_arc_edge = B.create B.int32 (if need_ae then stripe_m else 0) in
-                (u_len, stripe_fo, stripe_cursor, s_head, s_length, s_metrics, s_metric_ptrs, s_arc_edge)
+                let s_metrics =
+                  Array.init np (fun _ -> B.create B.int32 stripe_m)
+                in
+                let s_metric_ptrs =
+                  Engine_kernels.Chunk_ptrs.of_i32 s_metrics
+                in
+                let s_arc_edge =
+                  B.create B.int32 (if need_ae then stripe_m else 0)
+                in
+                ( u_len,
+                  stripe_fo,
+                  stripe_cursor,
+                  s_head,
+                  s_length,
+                  s_metrics,
+                  s_metric_ptrs,
+                  s_arc_edge )
               in
               if n_stripes <= 4 then begin
                 (* Direct filtered scan per stripe: zero temporary disk files. *)
                 for s = 0 to n_stripes - 1 do
                   let u_lo, u_hi, base_arc, stripe_m = stripes.(s) in
-                  let u_len, stripe_fo, stripe_cursor, s_head, s_length, s_metrics, s_metric_ptrs,
-                      s_arc_edge =
+                  let ( u_len,
+                        stripe_fo,
+                        stripe_cursor,
+                        s_head,
+                        s_length,
+                        s_metrics,
+                        s_metric_ptrs,
+                        s_arc_edge ) =
                     make_stripe_arrays ~u_lo ~u_hi ~base_arc ~stripe_m
                   in
                   let record_edge_rows = need_edge_map && s = 0 in
                   let p2_lock = Mutex.create () in
                   let p2_pool :
-                      (B.int32s * B.int32s * B.int32s * B.int32s * B.int32s * int32 array) Queue.t =
+                      (B.int32s
+                      * B.int32s
+                      * B.int32s
+                      * B.int32s
+                      * B.int32s
+                      * int32 array)
+                      Queue.t =
                     Queue.create ()
                   in
                   let acquire_p2 () =
@@ -555,14 +669,23 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                             Array.make np inf_i32 )
                         else Queue.pop p2_pool)
                   in
-                  let release_p2 bufs = Mutex.protect p2_lock (fun () -> Queue.push bufs p2_pool) in
+                  let release_p2 bufs =
+                    Mutex.protect p2_lock (fun () -> Queue.push bufs p2_pool)
+                  in
                   let pass2_stripe_chunk c =
                     let cols = PT.read_chunk ~columns:edge_cols edges c in
                     let len_b = col_length cols.(0) in
-                    let srcv = int_view cols.(0) and dstv = int_view cols.(1) and lenv = int_view cols.(2) in
+                    let srcv = int_view cols.(0)
+                    and dstv = int_view cols.(1)
+                    and lenv = int_view cols.(2) in
                     let fwd = Array.init np (fun k -> int_view cols.(3 + k)) in
-                    let bwd = Array.init np (fun k -> int_view cols.(3 + np + k)) in
-                    let ((tails, heads, lengths, arc_edges, w_flat, w) as bufs) = acquire_p2 () in
+                    let bwd =
+                      Array.init np (fun k -> int_view cols.(3 + np + k))
+                    in
+                    let ((tails, heads, lengths, arc_edges, w_flat, w) as bufs)
+                        =
+                      acquire_p2 ()
+                    in
                     Fun.protect
                       ~finally:(fun () -> release_p2 bufs)
                       (fun () ->
@@ -571,16 +694,19 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                         let row = ref (PT.chunk_start edges c) in
                         let flush () =
                           if !nb > 0 then begin
-                            Engine_kernels.Active.csr_scatter_arcs ~tails ~heads ~lengths ~arc_edges
-                              ~w_flat ~w_stride:buf_cap ~np ~len:!nb ~first_out:stripe_fo
-                              ~cursor:stripe_cursor ~out_head:s_head ~out_length:s_length
-                              ~out_arc_edge:s_arc_edge ~out_metrics:s_metric_ptrs;
+                            Engine_kernels.Active.csr_scatter_arcs ~tails ~heads
+                              ~lengths ~arc_edges ~w_flat ~w_stride:buf_cap ~np
+                              ~len:!nb ~first_out:stripe_fo
+                              ~cursor:stripe_cursor ~out_head:s_head
+                              ~out_length:s_length ~out_arc_edge:s_arc_edge
+                              ~out_metrics:s_metric_ptrs;
                             nb := 0
                           end
                         in
                         for i = 0 to len_b - 1 do
                           if !nb + 2 > buf_cap then flush ();
-                          let src = S.Int.get srcv i and dst = S.Int.get dstv i in
+                          let src = S.Int.get srcv i
+                          and dst = S.Int.get dstv i in
                           let len_i = Int32.of_int (S.Int.get lenv i) in
                           let kept = ref false in
                           if load_weights ~np w fwd i then begin
@@ -592,7 +718,9 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                               A.unsafe_set lengths idx len_i;
                               A.unsafe_set arc_edges idx (Int32.of_int (2 * !e));
                               for k = 0 to np - 1 do
-                                A.unsafe_set w_flat ((k * buf_cap) + idx) (Array.unsafe_get w k)
+                                A.unsafe_set w_flat
+                                  ((k * buf_cap) + idx)
+                                  (Array.unsafe_get w k)
                               done;
                               nb := idx + 1
                             end
@@ -604,28 +732,33 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                               A.unsafe_set tails idx (Int32.of_int (dst - u_lo));
                               A.unsafe_set heads idx (Int32.of_int src);
                               A.unsafe_set lengths idx len_i;
-                              A.unsafe_set arc_edges idx (Int32.of_int ((2 * !e) + 1));
+                              A.unsafe_set arc_edges idx
+                                (Int32.of_int ((2 * !e) + 1));
                               for k = 0 to np - 1 do
-                                A.unsafe_set w_flat ((k * buf_cap) + idx) (Array.unsafe_get w k)
+                                A.unsafe_set w_flat
+                                  ((k * buf_cap) + idx)
+                                  (Array.unsafe_get w k)
                               done;
                               nb := idx + 1
                             end
                           end;
                           if !kept then begin
-                            if record_edge_rows then A.unsafe_set edge_rows !e (Int32.of_int !row);
+                            if record_edge_rows then
+                              A.unsafe_set edge_rows !e (Int32.of_int !row);
                             incr e
                           end;
                           incr row
                         done;
                         flush ())
                   in
-                  if parallel_pass2 then Engine_pool.Pool.iter ~n:ne_chunks pass2_stripe_chunk
+                  if parallel_pass2 then
+                    Engine_pool.Pool.iter ~n:ne_chunks pass2_stripe_chunk
                   else
                     for c = 0 to ne_chunks - 1 do
                       pass2_stripe_chunk c
                     done;
-                  finalize_stripe ~u_len ~base_arc ~stripe_m ~stripe_fo ~s_head ~s_length
-                    ~s_arc_edge ~s_metrics ~s_metric_ptrs
+                  finalize_stripe ~u_len ~base_arc ~stripe_m ~stripe_fo ~s_head
+                    ~s_length ~s_arc_edge ~s_metrics ~s_metric_ptrs
                 done
               end
               else begin
@@ -641,45 +774,69 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                   let nb_stripes = b_end - b_start in
                   let u_min, _, _, _ = stripes.(b_start) in
                   let _, u_max, _, _ = stripes.(b_end - 1) in
-                  let b_u_hi = Array.init nb_stripes (fun i -> let _, hi, _, _ = stripes.(b_start + i) in hi) in
-                  let b_u_lo = Array.init nb_stripes (fun i -> let lo, _, _, _ = stripes.(b_start + i) in lo) in
+                  let b_u_hi =
+                    Array.init nb_stripes (fun i ->
+                        let _, hi, _, _ = stripes.(b_start + i) in
+                        hi)
+                  in
+                  let b_u_lo =
+                    Array.init nb_stripes (fun i ->
+                        let lo, _, _, _ = stripes.(b_start + i) in
+                        lo)
+                  in
                   let stripe_of u =
                     let lo = ref 0 and hi = ref (nb_stripes - 1) in
                     while !lo < !hi do
                       let mid = (!lo + !hi) lsr 1 in
-                      if u < Array.unsafe_get b_u_hi mid then hi := mid else lo := mid + 1
+                      if u < Array.unsafe_get b_u_hi mid then hi := mid
+                      else lo := mid + 1
                     done;
                     !lo
                   in
                   let paths =
                     Array.init nb_stripes (fun i ->
-                        Printf.sprintf "%s.stripe.%d.%d" graph_file (Unix.getpid ()) (b_start + i))
+                        Printf.sprintf "%s.stripe.%d.%d" graph_file
+                          (Unix.getpid ()) (b_start + i))
                   in
                   let ocs = Array.map Out_channel.open_bin paths in
-                  let locks = Array.init nb_stripes (fun _ -> Mutex.create ()) in
+                  let locks =
+                    Array.init nb_stripes (fun _ -> Mutex.create ())
+                  in
                   let record_edge_rows = need_edge_map && b_start = 0 in
                   let buf_recs = max 1 (16_384 / rec_bytes) in
                   let buf_bytes = buf_recs * rec_bytes in
                   Fun.protect
                     ~finally:(fun () ->
                       Array.iter Out_channel.close_noerr ocs;
-                      Array.iter (fun p -> try Sys.remove p with Sys_error _ -> ()) paths)
+                      Array.iter
+                        (fun p -> try Sys.remove p with Sys_error _ -> ())
+                        paths)
                     (fun () ->
                       let bucket_chunk c =
                         let cols = PT.read_chunk ~columns:edge_cols edges c in
                         let len_b = col_length cols.(0) in
-                        let srcv = int_view cols.(0) and dstv = int_view cols.(1) and lenv = int_view cols.(2) in
-                        let fwd = Array.init np (fun k -> int_view cols.(3 + k)) in
-                        let bwd = Array.init np (fun k -> int_view cols.(3 + np + k)) in
+                        let srcv = int_view cols.(0)
+                        and dstv = int_view cols.(1)
+                        and lenv = int_view cols.(2) in
+                        let fwd =
+                          Array.init np (fun k -> int_view cols.(3 + k))
+                        in
+                        let bwd =
+                          Array.init np (fun k -> int_view cols.(3 + np + k))
+                        in
                         let w = Array.make np inf_i32 in
-                        let local_bufs = Array.init nb_stripes (fun _ -> Bytes.create buf_bytes) in
+                        let local_bufs =
+                          Array.init nb_stripes (fun _ ->
+                              Bytes.create buf_bytes)
+                        in
                         let local_pos = Array.make nb_stripes 0 in
                         let flush_local si =
                           let n = Array.unsafe_get local_pos si in
                           if n > 0 then begin
                             let buf = Array.unsafe_get local_bufs si in
                             Mutex.protect (Array.unsafe_get locks si) (fun () ->
-                                Out_channel.output (Array.unsafe_get ocs si) buf 0 n);
+                                Out_channel.output (Array.unsafe_get ocs si) buf
+                                  0 n);
                             Array.unsafe_set local_pos si 0
                           end
                         in
@@ -702,7 +859,9 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                               Bytes.set_int32_ne buf (p + 8) len_i;
                               Bytes.set_int32_ne buf (p + 12) ae_i;
                               for k = 0 to np - 1 do
-                                Bytes.set_int32_ne buf (p + 16 + (4 * k)) (Array.unsafe_get w k)
+                                Bytes.set_int32_ne buf
+                                  (p + 16 + (4 * k))
+                                  (Array.unsafe_get w k)
                               done;
                               Array.unsafe_set local_pos si (p + rec_bytes)
                             end
@@ -711,7 +870,8 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                         let e = ref chunk_e0.(c) in
                         let row = ref (PT.chunk_start edges c) in
                         for i = 0 to len_b - 1 do
-                          let src = S.Int.get srcv i and dst = S.Int.get dstv i in
+                          let src = S.Int.get srcv i
+                          and dst = S.Int.get dstv i in
                           let len_i = Int32.of_int (S.Int.get lenv i) in
                           let kept = ref false in
                           if load_weights ~np w fwd i then begin
@@ -723,7 +883,8 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                             emit_arc dst src len_i (Int32.of_int ((2 * !e) + 1))
                           end;
                           if !kept then begin
-                            if record_edge_rows then A.unsafe_set edge_rows !e (Int32.of_int !row);
+                            if record_edge_rows then
+                              A.unsafe_set edge_rows !e (Int32.of_int !row);
                             incr e
                           end;
                           incr row
@@ -732,7 +893,8 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                           flush_local si
                         done
                       in
-                      if parallel_pass2 then Engine_pool.Pool.iter ~n:ne_chunks bucket_chunk
+                      if parallel_pass2 then
+                        Engine_pool.Pool.iter ~n:ne_chunks bucket_chunk
                       else
                         for c = 0 to ne_chunks - 1 do
                           bucket_chunk c
@@ -743,12 +905,22 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                       let lengths = B.create B.int32 buf_cap in
                       let arc_edges = B.create B.int32 buf_cap in
                       let w_flat = B.create B.int32 (np * buf_cap) in
-                      let read_recs = min buf_cap (max 1 (262_144 / rec_bytes)) in
+                      let read_recs =
+                        min buf_cap (max 1 (262_144 / rec_bytes))
+                      in
                       let rbuf = Bytes.create (read_recs * rec_bytes) in
                       for si = 0 to nb_stripes - 1 do
-                        let u_lo, u_hi, base_arc, stripe_m = stripes.(b_start + si) in
-                        let u_len, stripe_fo, stripe_cursor, s_head, s_length, s_metrics,
-                            s_metric_ptrs, s_arc_edge =
+                        let u_lo, u_hi, base_arc, stripe_m =
+                          stripes.(b_start + si)
+                        in
+                        let ( u_len,
+                              stripe_fo,
+                              stripe_cursor,
+                              s_head,
+                              s_length,
+                              s_metrics,
+                              s_metric_ptrs,
+                              s_arc_edge ) =
                           make_stripe_arrays ~u_lo ~u_hi ~base_arc ~stripe_m
                         in
                         In_channel.with_open_bin paths.(si) (fun ic ->
@@ -756,30 +928,41 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
                             while !rem > 0 do
                               let n_take = min read_recs !rem in
                               let nbytes = n_take * rec_bytes in
-                              (match In_channel.really_input ic rbuf 0 nbytes with
+                              (match
+                                 In_channel.really_input ic rbuf 0 nbytes
+                               with
                               | Some () -> ()
-                              | None -> invalid_arg "Graph_file: truncated stripe bucket");
+                              | None ->
+                                  invalid_arg
+                                    "Graph_file: truncated stripe bucket");
                               for r = 0 to n_take - 1 do
                                 let o = r * rec_bytes in
                                 A.unsafe_set tails r (Bytes.get_int32_ne rbuf o);
-                                A.unsafe_set heads r (Bytes.get_int32_ne rbuf (o + 4));
-                                A.unsafe_set lengths r (Bytes.get_int32_ne rbuf (o + 8));
-                                A.unsafe_set arc_edges r (Bytes.get_int32_ne rbuf (o + 12));
+                                A.unsafe_set heads r
+                                  (Bytes.get_int32_ne rbuf (o + 4));
+                                A.unsafe_set lengths r
+                                  (Bytes.get_int32_ne rbuf (o + 8));
+                                A.unsafe_set arc_edges r
+                                  (Bytes.get_int32_ne rbuf (o + 12));
                                 for k = 0 to np - 1 do
-                                  A.unsafe_set w_flat ((k * buf_cap) + r)
+                                  A.unsafe_set w_flat
+                                    ((k * buf_cap) + r)
                                     (Bytes.get_int32_ne rbuf (o + 16 + (4 * k)))
                                 done
                               done;
-                              Engine_kernels.Active.csr_scatter_arcs ~tails ~heads ~lengths
-                                ~arc_edges ~w_flat ~w_stride:buf_cap ~np ~len:n_take
-                                ~first_out:stripe_fo ~cursor:stripe_cursor ~out_head:s_head
-                                ~out_length:s_length ~out_arc_edge:s_arc_edge
+                              Engine_kernels.Active.csr_scatter_arcs ~tails
+                                ~heads ~lengths ~arc_edges ~w_flat
+                                ~w_stride:buf_cap ~np ~len:n_take
+                                ~first_out:stripe_fo ~cursor:stripe_cursor
+                                ~out_head:s_head ~out_length:s_length
+                                ~out_arc_edge:s_arc_edge
                                 ~out_metrics:s_metric_ptrs;
                               rem := !rem - n_take
                             done);
                         (try Sys.remove paths.(si) with Sys_error _ -> ());
-                        finalize_stripe ~u_len ~base_arc ~stripe_m ~stripe_fo ~s_head ~s_length
-                          ~s_arc_edge ~s_metrics ~s_metric_ptrs
+                        finalize_stripe ~u_len ~base_arc ~stripe_m ~stripe_fo
+                          ~s_head ~s_length ~s_arc_edge ~s_metrics
+                          ~s_metric_ptrs
                       done);
                   b0 := b_end
                 done
@@ -791,25 +974,29 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map ~vert
           nodes = n;
           arcs = m;
           length_dm = total_length_dm;
-          open_arcs = List.mapi (fun k (p : Profile.t) -> (p.name, open_counts.(k))) Profile.all;
+          open_arcs =
+            List.mapi
+              (fun k (p : Profile.t) -> (p.name, open_counts.(k)))
+              Profile.all;
         },
         edge_rows,
         m )
 
 let write file ~vertices ~edges =
   let st, _, _ =
-    write_streamed ~stripe_bytes:None ~graph_file:file ~arc_edge_file:None ~need_edge_map:false
-      ~vertices ~edges
+    write_streamed ~stripe_bytes:None ~graph_file:file ~arc_edge_file:None
+      ~need_edge_map:false ~vertices ~edges
   in
   st
 
 let write_striped ?stripe_bytes file ~vertices ~edges =
   let st, _, _ =
-    write_streamed ~stripe_bytes ~graph_file:file ~arc_edge_file:None ~need_edge_map:false
-      ~vertices ~edges
+    write_streamed ~stripe_bytes ~graph_file:file ~arc_edge_file:None
+      ~need_edge_map:false ~vertices ~edges
   in
   st
 
-let write_with_edge_map ?stripe_bytes ~arc_edge_file ~vertices ~edges graph_file =
-  write_streamed ~stripe_bytes ~graph_file ~arc_edge_file:(Some arc_edge_file) ~need_edge_map:true
-    ~vertices ~edges
+let write_with_edge_map ?stripe_bytes ~arc_edge_file ~vertices ~edges graph_file
+    =
+  write_streamed ~stripe_bytes ~graph_file ~arc_edge_file:(Some arc_edge_file)
+    ~need_edge_map:true ~vertices ~edges

@@ -1,12 +1,18 @@
 type decl = Decl : 'a Expr.column_ref -> decl
-type def = { def_id : Expr.table_id; mutable decls : decl list (* in reverse *) }
+
+type def = {
+  def_id : Expr.table_id;
+  mutable decls : decl list (* in reverse *);
+}
 
 type zone = Unknown | No_value | Range of int64 * int64
 
 type data =
   | Columns of Column.any array
   | Chunks of {
-      starts : int array;  (** [count + 1] row offsets: chunk [i] is rows [starts.(i)] to [starts.(i+1) - 1]. *)
+      starts : int array;
+          (** [count + 1] row offsets: chunk [i] is rows [starts.(i)] to
+              [starts.(i+1) - 1]. *)
       read : int -> int list -> Column.any array;
       zone : int -> int -> zone;
     }
@@ -30,18 +36,23 @@ let fresh_id table =
 let define name = { def_id = fresh_id name; decls = [] }
 let def_name def = def.def_id.table
 let def_id def = def.def_id
-let declared def = List.rev_map (fun (Decl c) -> (c.Expr.name, Type.Any c.ty)) def.decls
+
+let declared def =
+  List.rev_map (fun (Decl c) -> (c.Expr.name, Type.Any c.ty)) def.decls
 
 let check_name ~what name =
   if String.equal name "" then Error.fail "%s: empty column name" what;
   if String.contains name '.' then
-    Error.fail "%s: column name %S contains a dot (reserved for alias.name)" what name
+    Error.fail "%s: column name %S contains a dot (reserved for alias.name)"
+      what name
 
 let column def ty name =
   check_name ~what:("table " ^ def.def_id.table) name;
   if List.exists (fun (Decl c) -> String.equal c.name name) def.decls then
     Error.fail "table %s: column %s declared twice" def.def_id.table name;
-  let c = { Expr.table = def.def_id; name; ty; index = List.length def.decls } in
+  let c =
+    { Expr.table = def.def_id; name; ty; index = List.length def.decls }
+  in
   def.decls <- Decl c :: def.decls;
   Expr.Column c
 
@@ -72,7 +83,9 @@ let of_column e col =
 
 (* The columns of an in-memory table. *)
 let columns_of t =
-  match t.data with Columns c -> c | Chunks _ -> invalid_arg "Table: not in memory"
+  match t.data with
+  | Columns c -> c
+  | Chunks _ -> invalid_arg "Table: not in memory"
 
 (* Row [i] restricted to some columns, for error messages. *)
 let show_row t keys i =
@@ -95,13 +108,15 @@ let compare_rows t keys i j =
   in
   go keys
 
-let key_names t keys = String.concat ", " (List.map (fun k -> fst t.schema.(k)) keys)
+let key_names t keys =
+  String.concat ", " (List.map (fun k -> fst t.schema.(k)) keys)
 
 let verify_sorted t =
   for i = 1 to t.length - 1 do
     if compare_rows t t.sorted_by (i - 1) i > 0 then
       Error.fail
-        "table %s is declared sorted by (%s), but row %d %s comes before row %d %s"
+        "table %s is declared sorted by (%s), but row %d %s comes before row \
+         %d %s"
         t.id.table (key_names t t.sorted_by) (i - 1)
         (show_row t t.sorted_by (i - 1))
         i (show_row t t.sorted_by i)
@@ -116,11 +131,13 @@ let verify_unique t key =
     let i = rows.(k - 1) and j = rows.(k) in
     if compare_rows t key i j = 0 then
       if List.is_empty key then
-        Error.fail "table %s has at most one row (unique on the empty key), but has %d"
+        Error.fail
+          "table %s has at most one row (unique on the empty key), but has %d"
           t.id.table t.length
       else
-      Error.fail "table %s is declared unique on (%s), but rows %d and %d are both %s"
-        t.id.table (key_names t key) i j (show_row t key j)
+        Error.fail
+          "table %s is declared unique on (%s), but rows %d and %d are both %s"
+          t.id.table (key_names t key) i j (show_row t key j)
   done
 
 let key_positions ~what def (keys : Exprs.t) =
@@ -132,7 +149,8 @@ let key_positions ~what def (keys : Exprs.t) =
           def.def_id.table;
       let rec index i = function
         | [] -> assert false
-        | Decl d :: r -> if String.equal d.name c.name then i else index (i + 1) r
+        | Decl d :: r ->
+            if String.equal d.name c.name then i else index (i + 1) r
       in
       index 0 (List.rev def.decls))
     (Exprs.to_list keys)
@@ -143,13 +161,17 @@ let bind ~what def values =
   List.iter
     (fun (Values (c, _)) ->
       if c.table.id <> def.def_id.id then
-        Error.fail "%s %s: values given for %s.%s" what table c.table.table c.name)
+        Error.fail "%s %s: values given for %s.%s" what table c.table.table
+          c.name)
     values;
   let column (Decl d) =
-    match List.filter (fun (Values (c, _)) -> String.equal c.name d.name) values with
+    match
+      List.filter (fun (Values (c, _)) -> String.equal c.name d.name) values
+    with
     | [ Values (_, col) ] -> (d.name, Column.Any col)
     | [] -> Error.fail "%s %s: no values for column %s" what table d.name
-    | _ -> Error.fail "%s %s: values for column %s given twice" what table d.name
+    | _ ->
+        Error.fail "%s %s: values for column %s given twice" what table d.name
   in
   let columns = Array.of_list (List.map column decls) in
   (if Array.length columns > 0 then
@@ -157,8 +179,8 @@ let bind ~what def values =
      Array.iter
        (fun (name, Column.Any c) ->
          if Column.length c <> Column.length c0 then
-           Error.fail "%s %s: column %s has %d values, column %s has %d" what table name
-             (Column.length c)
+           Error.fail "%s %s: column %s has %d values, column %s has %d" what
+             table name (Column.length c)
              (fst columns.(0))
              (Column.length c0))
        columns);
@@ -179,7 +201,9 @@ let build ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) def values =
     key_positions def ~what:("Table.build " ^ table ^ " ~sorted_by") sorted_by
   in
   let unique =
-    match key_positions def ~what:("Table.build " ^ table ^ " ~unique") unique with
+    match
+      key_positions def ~what:("Table.build " ^ table ^ " ~unique") unique
+    with
     | [] -> []
     | key -> [ key ]
   in
@@ -237,8 +261,8 @@ let make ?(sorted_by = []) ?(unique = []) ~name columns =
     scratch = None;
   }
 
-let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?scratch ~sorted_by
-    ~unique () =
+let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?scratch
+    ~sorted_by ~unique () =
   if chunk_rows < 1 then invalid_arg "Table.chunked: chunk_rows";
   let count = (length + chunk_rows - 1) / chunk_rows in
   let starts = Array.init (count + 1) (fun i -> min length (i * chunk_rows)) in
@@ -254,7 +278,9 @@ let chunked def ~length ~chunk_rows ~read ?(zone = fun _ _ -> Unknown) ?scratch 
 
 let define_like name columns =
   let def = define name in
-  List.iter (fun (n, Type.Any ty) -> ignore (column def ty n : _ Expr.t)) columns;
+  List.iter
+    (fun (n, Type.Any ty) -> ignore (column def ty n : _ Expr.t))
+    columns;
   def
 
 let name t = t.id.table
@@ -320,8 +346,8 @@ let slice t ranges =
       if a < !previous || b < a || b > t.length then
         invalid_arg
           (Printf.sprintf
-             "Table.slice %s: range [%d, %d) is not increasing, disjoint and within the %d \
-              rows"
+             "Table.slice %s: range [%d, %d) is not increasing, disjoint and \
+              within the %d rows"
              t.id.table a b t.length);
       previous := b;
       (* Split at chunk boundaries. *)
@@ -350,7 +376,8 @@ let slice t ranges =
   let new_starts = Array.make (n + 1) 0 in
   Array.iteri
     (fun k (_, l) ->
-      new_starts.(k + 1) <- new_starts.(k) + Array.fold_left (fun s (_, len) -> s + len) 0 l)
+      new_starts.(k + 1) <-
+        new_starts.(k) + Array.fold_left (fun s (_, len) -> s + len) 0 l)
     groups;
   let read k columns =
     let c, l = groups.(k) in
@@ -359,31 +386,44 @@ let slice t ranges =
     match l with
     | [| (0, len) |] when len = chunk_len -> full
     | [| (pos, len) |] ->
-        Array.map (fun (Column.Any col) -> Column.Any (Column.sub col ~pos ~len)) full
+        Array.map
+          (fun (Column.Any col) -> Column.Any (Column.sub col ~pos ~len))
+          full
     | _ ->
         let rows =
-          Array.concat (Array.to_list (Array.map (fun (pos, len) -> Array.init len (( + ) pos)) l))
+          Array.concat
+            (Array.to_list
+               (Array.map (fun (pos, len) -> Array.init len (( + ) pos)) l))
         in
         Array.map
-          (fun (Column.Any col) -> Column.Any (Column.gather_unchecked ~missing:false col rows))
+          (fun (Column.Any col) ->
+            Column.Any (Column.gather_unchecked ~missing:false col rows))
           full
   in
   {
     t with
-    data = Chunks { starts = new_starts; read; zone = (fun k j -> zone (fst groups.(k)) j) };
+    data =
+      Chunks
+        {
+          starts = new_starts;
+          read;
+          zone = (fun k j -> zone (fst groups.(k)) j);
+        };
     length = new_starts.(n);
   }
 
 let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
   if Bigarray.Array1.dim vals <> t.length then
     invalid_arg
-      (Printf.sprintf "Table.with_int8_column %s: %d values for %d rows" t.id.table
-         (Bigarray.Array1.dim vals) t.length);
+      (Printf.sprintf "Table.with_int8_column %s: %d values for %d rows"
+         t.id.table (Bigarray.Array1.dim vals) t.length);
   check_name ~what:("table " ^ t.id.table) name;
   if Array.exists (fun (n, _) -> String.equal n name) t.schema then
     Error.fail "table %s: column %s already exists" t.id.table name;
   let new_idx = Array.length t.schema in
-  let col_expr = Expr.Column { Expr.table = t.id; name; ty = Type.Int; index = new_idx } in
+  let col_expr =
+    Expr.Column { Expr.table = t.id; name; ty = Type.Int; index = new_idx }
+  in
   let starts, base_read, base_zone = chunk_view t in
   let nc = Array.length starts - 1 in
   let groups_rev = ref [] in
@@ -417,7 +457,9 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
     let c0 = starts.(c) and c1 = starts.(c + 1) in
     let base_cols = List.filter (fun j -> j <> new_idx) columns in
     let need_new = List.exists (fun j -> j = new_idx) columns in
-    let base_data = if List.is_empty base_cols then [||] else base_read c base_cols in
+    let base_data =
+      if List.is_empty base_cols then [||] else base_read c base_cols
+    in
     let base_data, new_col =
       match (kept_opt, keep) with
       | None, _ ->
@@ -427,7 +469,8 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
               let buf = Engine_buffer.create Engine_buffer.int32 len in
               for i = 0 to len - 1 do
                 Bigarray.Array1.unsafe_set buf i
-                  (Int32.of_int (decode (Bigarray.Array1.unsafe_get vals (c0 + i))))
+                  (Int32.of_int
+                     (decode (Bigarray.Array1.unsafe_get vals (c0 + i))))
               done;
               Some (Column.Any (Column.of_ints32 buf))
             end
@@ -436,7 +479,9 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
       | Some kept, Some pred ->
           let rows = Array.make kept 0 in
           let new_buf =
-            if need_new then Some (Engine_buffer.create Engine_buffer.int32 kept) else None
+            if need_new then
+              Some (Engine_buffer.create Engine_buffer.int32 kept)
+            else None
           in
           let w = ref 0 in
           for i = 0 to c1 - c0 - 1 do
@@ -452,10 +497,13 @@ let with_int8_column t ~name (vals : Engine_buffer.uint8s) ~decode ?keep () =
           done;
           let gathered =
             Array.map
-              (fun (Column.Any col) -> Column.Any (Column.gather_unchecked ~missing:false col rows))
+              (fun (Column.Any col) ->
+                Column.Any (Column.gather_unchecked ~missing:false col rows))
               base_data
           in
-          let nc_opt = Option.map (fun b -> Column.Any (Column.of_ints32 b)) new_buf in
+          let nc_opt =
+            Option.map (fun b -> Column.Any (Column.of_ints32 b)) new_buf
+          in
           (gathered, nc_opt)
       | Some _, None -> assert false
     in
@@ -502,7 +550,8 @@ let first_rows ?max t =
          for i = 0 to len - 1 do
            if !n >= max then raise Enough;
            rows :=
-             Array.to_list (Array.map (fun (Column.Any c) -> Column.value c i) columns)
+             Array.to_list
+               (Array.map (fun (Column.Any c) -> Column.value c i) columns)
              :: !rows;
            incr n
          done;
@@ -521,7 +570,9 @@ let format ~header ?(total = 0) rows =
   in
   let line cells =
     let padded =
-      List.map2 (fun w s -> s ^ String.make (w - String.length s) ' ') widths cells
+      List.map2
+        (fun w s -> s ^ String.make (w - String.length s) ' ')
+        widths cells
     in
     let l = String.concat " | " padded in
     (* No trailing blanks. *)
@@ -531,12 +582,17 @@ let format ~header ?(total = 0) rows =
     done;
     String.sub l 0 !n
   in
-  let sep = String.concat "-+-" (List.map (fun w -> String.make w '-') widths) in
+  let sep =
+    String.concat "-+-" (List.map (fun w -> String.make w '-') widths)
+  in
   let more =
-    if total > List.length rows then [ Printf.sprintf "... (%d rows)" total ] else []
+    if total > List.length rows then [ Printf.sprintf "... (%d rows)" total ]
+    else []
   in
   String.concat "\n" ((line header :: sep :: List.map line rows) @ more) ^ "\n"
 
 let to_string ?max_rows t =
-  let rows = first_rows ?max:max_rows t |> List.map (List.map Value.to_string) in
+  let rows =
+    first_rows ?max:max_rows t |> List.map (List.map Value.to_string)
+  in
   format ~header:(column_names t) ~total:t.length rows

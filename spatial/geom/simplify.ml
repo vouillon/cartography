@@ -1,29 +1,40 @@
 module C = Geom.Coords
 
 external rust_simplify_line :
-  Geom.int32s -> Geom.int32s -> (float[@unboxed]) -> int array -> (int[@untagged])
-  = "caml_osmg_simplify_line_byte" "caml_osmg_simplify_line"
+  Geom.int32s ->
+  Geom.int32s ->
+  (float[@unboxed]) ->
+  int array ->
+  (int[@untagged]) = "caml_osmg_simplify_line_byte" "caml_osmg_simplify_line"
 [@@noalloc]
 
 external rust_simplify_ring :
-  Geom.int32s -> Geom.int32s -> (float[@unboxed]) -> (int[@untagged]) -> int array -> (int[@untagged])
-  = "caml_osmg_simplify_ring_byte" "caml_osmg_simplify_ring"
+  Geom.int32s ->
+  Geom.int32s ->
+  (float[@unboxed]) ->
+  (int[@untagged]) ->
+  int array ->
+  (int[@untagged]) = "caml_osmg_simplify_ring_byte" "caml_osmg_simplify_ring"
 [@@noalloc]
 
-external rust_simplify_line_rel : Geom.int32s -> Geom.int32s -> float -> int array -> int
+external rust_simplify_line_rel :
+  Geom.int32s -> Geom.int32s -> float -> int array -> int
   = "caml_osmg_simplify_line_rel"
 
-external rust_simplify_ring_rel : Geom.int32s -> Geom.int32s -> float -> int -> int array -> int
+external rust_simplify_ring_rel :
+  Geom.int32s -> Geom.int32s -> float -> int -> int array -> int
   = "caml_osmg_simplify_ring_rel"
 
 let simplify_line_call xs ys n tol2 buf =
-  if n >= 1024 then rust_simplify_line_rel xs ys tol2 buf else rust_simplify_line xs ys tol2 buf
+  if n >= 1024 then rust_simplify_line_rel xs ys tol2 buf
+  else rust_simplify_line xs ys tol2 buf
 
 let simplify_ring_call xs ys n tol2 keep_min buf =
   if n >= 1024 then rust_simplify_ring_rel xs ys tol2 keep_min buf
   else rust_simplify_ring xs ys tol2 keep_min buf
 
-let idx_buf_dls : int array ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref (Array.make 128 0))
+let idx_buf_dls : int array ref Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> ref (Array.make 128 0))
 
 let scratch_idx n =
   let r = Domain.DLS.get idx_buf_dls in
@@ -31,7 +42,8 @@ let scratch_idx n =
   !r
 
 let tol2_of tolerance =
-  if tolerance <. 0. || Float.is_nan tolerance then invalid_arg "Simplify: negative tolerance";
+  if tolerance <. 0. || Float.is_nan tolerance then
+    invalid_arg "Simplify: negative tolerance";
   tolerance *. tolerance
 
 let line ~tolerance (c : C.t) =

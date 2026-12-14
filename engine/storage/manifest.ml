@@ -31,10 +31,12 @@ let to_string m =
   List.iter
     (fun (name, Type.Any ty) -> line "column %S %s" name (Type.to_string ty))
     m.columns;
-  if not (List.is_empty m.sorted_by) then line "sorted_by %s" (names m.sorted_by);
+  if not (List.is_empty m.sorted_by) then
+    line "sorted_by %s" (names m.sorted_by);
   (* An empty key: at most one row. *)
   List.iter
-    (fun u -> if List.is_empty u then line "unique" else line "unique %s" (names u))
+    (fun u ->
+      if List.is_empty u then line "unique" else line "unique %s" (names u))
     m.unique;
   line "end";
   Buffer.contents b
@@ -47,12 +49,19 @@ let tokens line =
     else if Char.equal line.[i] ' ' then go (i + 1) acc
     else if Char.equal line.[i] '"' then
       let s, len =
-        try Scanf.sscanf (String.sub line i (n - i)) "%S%n" (fun s len -> (s, len))
-        with Scanf.Scan_failure _ | End_of_file | Failure _ -> fail "bad string literal"
+        try
+          Scanf.sscanf
+            (String.sub line i (n - i))
+            "%S%n"
+            (fun s len -> (s, len))
+        with Scanf.Scan_failure _ | End_of_file | Failure _ ->
+          fail "bad string literal"
       in
       go (i + len) (`Name s :: acc)
     else
-      let j = match String.index_from_opt line i ' ' with Some j -> j | None -> n in
+      let j =
+        match String.index_from_opt line i ' ' with Some j -> j | None -> n
+      in
       go j (`Word (String.sub line i (j - i)) :: acc)
   in
   go 0 []
@@ -73,7 +82,9 @@ let of_string text =
   let lines = String.split_on_char '\n' text in
   let lines = List.filter (fun l -> not (String.equal l "")) lines in
   let int_of s =
-    match int_of_string_opt s with Some n when n >= 0 -> n | _ -> fail "bad number %S" s
+    match int_of_string_opt s with
+    | Some n when n >= 0 -> n
+    | _ -> fail "bad number %S" s
   in
   let fields = String_tbl.create 8 in
   let columns = ref [] and sorted = ref None and unique = ref [] in
@@ -84,28 +95,34 @@ let of_string text =
         match tokens line with
         | [ `Word "osm-ng"; `Word "table"; `Word v ] ->
             if i <> 0 then fail "header not on the first line";
-            if int_of v <> version then fail "format version %s, expected %d" v version;
+            if int_of v <> version then
+              fail "format version %s, expected %d" v version;
             header := true
         | _ when not !header -> fail "not a table manifest"
         | _ when !ended -> fail "text after the end line"
         | [ `Word "end" ] -> ended := true
         | [
-         `Word (("rows" | "row_group_size" | "row_groups" | "dictionary") as k); `Word v;
+         `Word (("rows" | "row_group_size" | "row_groups" | "dictionary") as k);
+         `Word v;
         ] ->
             if String_tbl.mem fields k then fail "%s given twice" k;
             String_tbl.replace fields k (int_of v)
-        | `Word "column" :: `Name name :: ty -> columns := (name, type_of ty) :: !columns
+        | `Word "column" :: `Name name :: ty ->
+            columns := (name, type_of ty) :: !columns
         | `Word "sorted_by" :: names ->
             if Option.is_some !sorted then fail "sorted_by given twice";
             sorted := Some names
         | `Word "unique" :: names -> unique := names :: !unique
         | _ -> fail "unexpected line"
-      with Storage_error.Error msg -> fail "manifest line %d: %s: %S" (i + 1) msg line)
+      with Storage_error.Error msg ->
+        fail "manifest line %d: %s: %S" (i + 1) msg line)
     lines;
   if not !header then fail "empty manifest";
   if not !ended then fail "truncated manifest (no end line)";
   let field k =
-    match String_tbl.find_opt fields k with Some v -> v | None -> fail "manifest: no %s" k
+    match String_tbl.find_opt fields k with
+    | Some v -> v
+    | None -> fail "manifest: no %s" k
   in
   let columns = List.rev !columns in
   let position = function
@@ -126,7 +143,10 @@ let of_string text =
   let unique_key names = List.map position names in
   List.iteri
     (fun i (n, _) ->
-      if List.exists (fun (n', _) -> String.equal n' n) (List.filteri (fun j _ -> j < i) columns)
+      if
+        List.exists
+          (fun (n', _) -> String.equal n' n)
+          (List.filteri (fun j _ -> j < i) columns)
       then fail "manifest: column %S declared twice" n)
     columns;
   let m =
@@ -142,9 +162,13 @@ let of_string text =
   in
   if m.row_group_size < 1 then fail "manifest: row_group_size must be positive";
   if List.exists List.is_empty m.unique && m.rows > 1 then
-    fail "manifest: %d rows, but declared unique on the empty key (at most one row)" m.rows;
+    fail
+      "manifest: %d rows, but declared unique on the empty key (at most one \
+       row)"
+      m.rows;
   if m.row_groups <> (m.rows + m.row_group_size - 1) / m.row_group_size then
-    fail "manifest: %d row groups for %d rows of %d" m.row_groups m.rows m.row_group_size;
+    fail "manifest: %d row groups for %d rows of %d" m.row_groups m.rows
+      m.row_group_size;
   m
 
 let read dir =

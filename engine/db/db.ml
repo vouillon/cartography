@@ -15,7 +15,9 @@ let rec mkdir_p dir =
 let rec remove_tree path =
   match (Unix.lstat path).st_kind with
   | Unix.S_DIR ->
-      Array.iter (fun f -> remove_tree (Filename.concat path f)) (Sys.readdir path);
+      Array.iter
+        (fun f -> remove_tree (Filename.concat path f))
+        (Sys.readdir path);
       Unix.rmdir path
   | _ -> Sys.remove path
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
@@ -27,7 +29,8 @@ let open_ path =
   let text =
     In_channel.with_open_bin (Filename.concat path marker) In_channel.input_all
   in
-  if not (String.equal text marker_text) then fail "%s: unsupported database format %S" path text;
+  if not (String.equal text marker_text) then
+    fail "%s: unsupported database format %S" path text;
   { path; strings = Dict_file.open_ (Filename.concat path "_strings") }
 
 let create path =
@@ -55,14 +58,16 @@ let check_name name =
     String.equal name ""
     || List.exists
          (fun s ->
-           String.equal s "" || Char.equal s.[0] '.' || Char.equal s.[0] '_'
+           String.equal s ""
+           || Char.equal s.[0] '.'
+           || Char.equal s.[0] '_'
            || not (String.for_all valid_char s))
          segments
   then
     invalid_arg
       (Printf.sprintf
-         "Db: invalid table name %S (segments separated by '/', of letters, digits, '_', \
-          '-' and '.', not starting with '.' or '_')"
+         "Db: invalid table name %S (segments separated by '/', of letters, \
+          digits, '_', '-' and '.', not starting with '.' or '_')"
          name)
 
 let table_dir db name =
@@ -79,7 +84,11 @@ let tables db =
       Array.fold_left
         (fun acc f ->
           let path = Filename.concat dir f in
-          if Char.equal f.[0] '.' || Char.equal f.[0] '_' || not (Sys.is_directory path) then acc
+          if
+            Char.equal f.[0] '.'
+            || Char.equal f.[0] '_'
+            || not (Sys.is_directory path)
+          then acc
           else walk (if String.equal rel "" then f else rel ^ "/" ^ f) path acc)
         acc (Sys.readdir dir)
   in
@@ -95,10 +104,12 @@ let open_table db name =
 let table ?def db name =
   let tf = open_table db name in
   let m = Table_file.manifest tf in
-  if m.row_group_size < 1 || m.row_groups <> (m.rows + m.row_group_size - 1) / m.row_group_size
+  if
+    m.row_group_size < 1
+    || m.row_groups <> (m.rows + m.row_group_size - 1) / m.row_group_size
   then
-    fail "%s: table %s: %d row groups of %d rows do not hold %d rows" db.path name
-      m.row_groups m.row_group_size m.rows;
+    fail "%s: table %s: %d row groups of %d rows do not hold %d rows" db.path
+      name m.row_groups m.row_group_size m.rows;
   let stored = Array.of_list m.columns in
   let def, order =
     match def with
@@ -125,7 +136,9 @@ let table ?def db name =
                 if i = Array.length stored then mismatch ()
                 else
                   let n', Type.Any ty' = stored.(i) in
-                  if String.equal n n' && Option.is_some (Type.equal ty ty') then i else find (i + 1)
+                  if String.equal n n' && Option.is_some (Type.equal ty ty')
+                  then i
+                  else find (i + 1)
               in
               find 0)
             declared
@@ -139,7 +152,8 @@ let table ?def db name =
   in
   (* Only the requested columns are decoded. *)
   let read i columns =
-    Array.of_list (List.map (fun p -> Table_file.read_column tf i order.(p)) columns)
+    Array.of_list
+      (List.map (fun p -> Table_file.read_column tf i order.(p)) columns)
   in
   (* Zone maps of int columns (those of other types are not used). *)
   let zone i p =
@@ -159,10 +173,14 @@ let table ?def db name =
 let attachment db name file =
   let dir = table_dir db name in
   if not (is_table dir) then fail "%s: no table %s" db.path name;
-  let valid_char = function 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true | _ -> false in
+  let valid_char = function
+    | 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true
+    | _ -> false
+  in
   if String.equal file "" || not (String.for_all valid_char file) then
     invalid_arg
-      (Printf.sprintf "Db.attachment: invalid name %S (letters a-z, digits, '_', '-')" file);
+      (Printf.sprintf
+         "Db.attachment: invalid name %S (letters a-z, digits, '_', '-')" file);
   Filename.concat dir ("attached-" ^ file)
 
 let drop db name =
@@ -184,15 +202,20 @@ module Writer = struct
     mutable state : [ `Open | `Committed | `Aborted ];
   }
 
-  let start ?def ?(row_group_size = Table_file.default_row_group_size) ?(trusted_unique = []) ~sorted_by
-      ~unique db name columns =
+  let start ?def ?(row_group_size = Table_file.default_row_group_size)
+      ?(trusted_unique = []) ~sorted_by ~unique db name columns =
     let target = table_dir db name in
     (* Tables do not nest: replacing one moves its whole directory. *)
     let segments = String.split_on_char '/' name in
     List.iteri
       (fun i _ ->
-        let prefix = String.concat "/" (List.filteri (fun j _ -> j <= i) segments) in
-        if (not (String.equal prefix name)) && is_table (Filename.concat db.path prefix) then
+        let prefix =
+          String.concat "/" (List.filteri (fun j _ -> j <= i) segments)
+        in
+        if
+          (not (String.equal prefix name))
+          && is_table (Filename.concat db.path prefix)
+        then
           fail "%s: cannot create table %s inside table %s" db.path name prefix)
       segments;
     if Sys.file_exists target && not (is_table target) then
@@ -210,8 +233,8 @@ module Writer = struct
     Unix.mkdir tmp 0o755;
     let file =
       try
-        Table_file.create ~trusted_unique ~dir:tmp ~name ~dict:(dict db) ~columns ~sorted_by
-          ~unique ~row_group_size
+        Table_file.create ~trusted_unique ~dir:tmp ~name ~dict:(dict db)
+          ~columns ~sorted_by ~unique ~row_group_size
       with e ->
         remove_tree tmp;
         raise e
@@ -220,9 +243,12 @@ module Writer = struct
 
   let create_columns = start ?def:None
 
-  let create ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) ?row_group_size db name def =
+  let create ?(sorted_by = Exprs.[]) ?(unique = Exprs.[]) ?row_group_size db
+      name def =
     let what = "Db.Writer.create " ^ name in
-    let sorted_by = Table.key_positions ~what:(what ^ " ~sorted_by") def sorted_by in
+    let sorted_by =
+      Table.key_positions ~what:(what ^ " ~sorted_by") def sorted_by
+    in
     let unique =
       match Table.key_positions ~what:(what ^ " ~unique") def unique with
       | [] -> []
@@ -233,7 +259,8 @@ module Writer = struct
   let check_open w =
     match w.state with
     | `Open -> ()
-    | `Committed | `Aborted -> invalid_arg ("Db.Writer: table " ^ w.name ^ " is closed")
+    | `Committed | `Aborted ->
+        invalid_arg ("Db.Writer: table " ^ w.name ^ " is closed")
 
   let abort w =
     match w.state with
@@ -295,18 +322,26 @@ let materialize ?row_group_size ?(unique = Exprs.[]) db name (q : Logical.t) =
   in
   List.iteri
     (fun i (n, _) ->
-      if List.exists (fun (n', _) -> String.equal n n') (List.filteri (fun j _ -> j < i) columns)
+      if
+        List.exists
+          (fun (n', _) -> String.equal n n')
+          (List.filteri (fun j _ -> j < i) columns)
       then
         Error.fail
-          "Db.materialize %s: several output columns are named %s; rename with Q.select \
-           ... as_"
+          "Db.materialize %s: several output columns are named %s; rename with \
+           Q.select ... as_"
           name n)
     columns;
   let extra_unique =
     match Exprs.to_list unique with
     | [] -> []
     | ks ->
-        [ List.map (fun (Expr.Any e) -> Schema.resolve ~context:("Db.materialize " ^ name) schema e) ks ]
+        [
+          List.map
+            (fun (Expr.Any e) ->
+              Schema.resolve ~context:("Db.materialize " ^ name) schema e)
+            ks;
+        ]
   in
   let p = Physical.plan q in
   (* The planner's unique keys are verified when that is a comparison of neighbouring
@@ -315,18 +350,24 @@ let materialize ?row_group_size ?(unique = Exprs.[]) db name (q : Logical.t) =
      Caller-declared [~unique] keys are always verified while writing. *)
   let sorted_by = Physical.sorted_by_positions p in
   let checked, trusted_unique =
-    List.partition (Engine_storage.Order_check.checked_in_order ~sorted_by) (Physical.unique_positions p)
+    List.partition
+      (Engine_storage.Order_check.checked_in_order ~sorted_by)
+      (Physical.unique_positions p)
   in
   let checked =
     List.fold_left
-      (fun acc k -> if List.exists (List.equal Int.equal k) acc then acc else k :: acc)
+      (fun acc k ->
+        if List.exists (List.equal Int.equal k) acc then acc else k :: acc)
       checked extra_unique
   in
   let trusted_unique =
-    List.filter (fun k -> not (List.exists (List.equal Int.equal k) checked)) trusted_unique
+    List.filter
+      (fun k -> not (List.exists (List.equal Int.equal k) checked))
+      trusted_unique
   in
   let w =
-    Writer.create_columns ?row_group_size ~trusted_unique ~sorted_by ~unique:checked db name columns
+    Writer.create_columns ?row_group_size ~trusted_unique ~sorted_by
+      ~unique:checked db name columns
   in
   let push (b : Batch.t) =
     let b = Engine_exec.Keys.compact b in
@@ -364,7 +405,8 @@ let info db name =
     row_group_size = m.row_group_size;
     columns =
       List.map2
-        (fun (name, Type.Any ty) bytes -> { name; ty = Type.to_string ty; bytes })
+        (fun (name, Type.Any ty) bytes ->
+          { name; ty = Type.to_string ty; bytes })
         m.columns sizes;
     sorted_by = names m.sorted_by;
     unique = List.map names m.unique;
@@ -373,4 +415,5 @@ let info db name =
       + (Unix.stat (Filename.concat dir Manifest.file_name)).st_size;
   }
 
-let dictionary_info db = (Dict_file.persisted db.strings, Dict_file.bytes db.strings)
+let dictionary_info db =
+  (Dict_file.persisted db.strings, Dict_file.bytes db.strings)

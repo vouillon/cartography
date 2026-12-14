@@ -19,7 +19,10 @@ type geometry =
   | Polygons of { xs : string; ys : string; rings : string; polygons : string }
 
 type box = { min_x : int; min_y : int; max_x : int; max_y : int }
-type oversize = No_tiers | Tiers of { factor : float; ratio : int; count : int }
+
+type oversize =
+  | No_tiers
+  | Tiers of { factor : float; ratio : int; count : int }
 
 let default_oversize = Tiers { factor = 4.; ratio = 16; count = 2 }
 
@@ -48,7 +51,10 @@ let geometry_names = function
 let spec_string box geometry =
   let b = match box with Box _ -> "box" | Point _ -> "point" in
   let g =
-    match geometry with Points _ -> "points" | Lines _ -> "lines" | Polygons _ -> "polygons"
+    match geometry with
+    | Points _ -> "points"
+    | Lines _ -> "lines"
+    | Polygons _ -> "polygons"
   in
   String.concat " " (b :: box_names box)
   ^ "\n"
@@ -60,7 +66,8 @@ let parse_spec s =
   | [ b; g; [ "" ] ] ->
       let box =
         match b with
-        | [ "box"; min_x; min_y; max_x; max_y ] -> Some (Box { min_x; min_y; max_x; max_y })
+        | [ "box"; min_x; min_y; max_x; max_y ] ->
+            Some (Box { min_x; min_y; max_x; max_y })
         | [ "point"; x; y ] -> Some (Point { x; y })
         | _ -> None
       in
@@ -68,7 +75,8 @@ let parse_spec s =
         match g with
         | [ "points"; x; y ] -> Some (Points { x; y })
         | [ "lines"; xs; ys ] -> Some (Lines { xs; ys })
-        | [ "polygons"; xs; ys; rings; polygons ] -> Some (Polygons { xs; ys; rings; polygons })
+        | [ "polygons"; xs; ys; rings; polygons ] ->
+            Some (Polygons { xs; ys; rings; polygons })
         | _ -> None
       in
       Option.bind box (fun b -> Option.map (fun g -> (b, g)) geometry)
@@ -84,11 +92,13 @@ let position ~fail table name (expected : Ty.any list) =
     else
       let n, Ty.Any ty = schema.(i) in
       if not (String.equal n name) then find (i + 1)
-      else if List.exists (fun (Ty.Any e) -> Option.is_some (Ty.equal ty e)) expected then i
+      else if
+        List.exists (fun (Ty.Any e) -> Option.is_some (Ty.equal ty e)) expected
+      then i
       else
         fail
-          (Printf.sprintf "column %s of table %s has type %s" name (P.Table.name table)
-             (Ty.to_string ty))
+          (Printf.sprintf "column %s of table %s has type %s" name
+             (P.Table.name table) (Ty.to_string ty))
   in
   find 0
 
@@ -96,11 +106,13 @@ let int_ty = Ty.Any Ty.Int
 let list_ty = Ty.Any (Ty.List Ty.Int)
 
 let box_positions ~fail table box =
-  Array.of_list (List.map (fun n -> position ~fail table n [ int_ty ]) (box_names box))
+  Array.of_list
+    (List.map (fun n -> position ~fail table n [ int_ty ]) (box_names box))
 
 let geometry_positions ~fail table geometry =
   let tys = match geometry with Points _ -> [ int_ty ] | _ -> [ list_ty ] in
-  Array.of_list (List.map (fun n -> position ~fail table n tys) (geometry_names geometry))
+  Array.of_list
+    (List.map (fun n -> position ~fail table n tys) (geometry_names geometry))
 
 (* ---- Reading rows ---- *)
 
@@ -108,7 +120,9 @@ let ranges_of_ids ids =
   let r = ref [] in
   Array.iter
     (fun i ->
-      match !r with (a, b) :: rest when b = i -> r := (a, b + 1) :: rest | l -> r := (i, i + 1) :: l)
+      match !r with
+      | (a, b) :: rest when b = i -> r := (a, b + 1) :: rest
+      | l -> r := (i, i + 1) :: l)
     ids;
   List.rev !r
 
@@ -123,7 +137,14 @@ type reader = {
 }
 
 let cache_size = 8
-let reader table positions = { rtable = table; positions = Array.to_list positions; cache = []; decoded = 0 }
+
+let reader table positions =
+  {
+    rtable = table;
+    positions = Array.to_list positions;
+    cache = [];
+    decoded = 0;
+  }
 
 let chunk_cols r c =
   match List.assq_opt c r.cache with
@@ -133,7 +154,8 @@ let chunk_cols r c =
   | None ->
       let cols = P.Table.read_chunk ~columns:r.positions r.rtable c in
       r.decoded <- r.decoded + 1;
-      r.cache <- (c, cols) :: List.filteri (fun i _ -> i < cache_size - 1) r.cache;
+      r.cache <-
+        (c, cols) :: List.filteri (fun i _ -> i < cache_size - 1) r.cache;
       cols
 
 let chunk_of table row =
@@ -153,7 +175,8 @@ let iter_ranges r ranges f =
       let rec go a =
         if a < b then begin
           let c = chunk_of r.rtable a in
-          let s = P.Table.chunk_start r.rtable c and e = P.Table.chunk_start r.rtable (c + 1) in
+          let s = P.Table.chunk_start r.rtable c
+          and e = P.Table.chunk_start r.rtable (c + 1) in
           let stop = min b e in
           f (chunk_cols r c) (a - s) (stop - a) a;
           go stop
@@ -180,14 +203,17 @@ let chunk_boxes (cols : Col.any array) idx =
   let col k = ints cols.(idx.(k)) in
   let get4 a b c d =
     let (x0, c0), (y0, c1), (x1, c2), (y1, c3) = (col a, col b, col c, col d) in
-    let cs = List.filter (fun c -> Option.is_some (Col.validity c)) [ c0; c1; c2; c3 ] in
+    let cs =
+      List.filter (fun c -> Option.is_some (Col.validity c)) [ c0; c1; c2; c3 ]
+    in
     {
       x0;
       y0;
       x1;
       y1;
       nulls =
-        (if List.is_empty cs then None else Some (fun i -> List.exists (fun c -> Col.is_null c i) cs));
+        (if List.is_empty cs then None
+         else Some (fun i -> List.exists (fun c -> Col.is_null c i) cs));
     }
   in
   if Array.length idx = 4 then get4 0 1 2 3 else get4 0 1 0 1
@@ -208,15 +234,16 @@ let extent b i = max (gx1 b i - gx0 b i) (gy1 b i - gy0 b i)
 
 let max_coordinate = 0x7ffffffe
 
-let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file table ~box
-    ~geometry =
+let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
+    table ~box ~geometry =
   let fail s = invalid_arg ("Rtree.build: " ^ s) in
   if leaf_rows < 1 then fail "leaf_rows";
   if fanout < 2 || fanout > Boxes.per_page || fanout land (fanout - 1) <> 0 then
     fail "fanout (a power of 2 from 2 to 256)";
   (match oversize with
   | Tiers { factor; ratio; count } ->
-      if factor <. 0. || ratio < 2 || count < 1 || count > 7 then fail "oversize"
+      if factor <. 0. || ratio < 2 || count < 1 || count > 7 then
+        fail "oversize"
   | No_tiers -> ());
   let positions = box_positions ~fail table box in
   ignore (geometry_positions ~fail table geometry : int array);
@@ -268,24 +295,34 @@ let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
           List.filter_map
             (fun p ->
               if leaves.x0.(p) > leaves.x1.(p) then None
-              else Some (max (leaves.x1.(p) - leaves.x0.(p)) (leaves.y1.(p) - leaves.y0.(p))))
+              else
+                Some
+                  (max
+                     (leaves.x1.(p) - leaves.x0.(p))
+                     (leaves.y1.(p) - leaves.y0.(p))))
             (List.init npages Fun.id)
           |> Array.of_list
         in
         Array.sort Int.compare extents;
-        let median = if Array.length extents = 0 then 0 else extents.(Array.length extents / 2) in
+        let median =
+          if Array.length extents = 0 then 0
+          else extents.(Array.length extents / 2)
+        in
         let t = Float.to_int (Float.min 2e9 (factor *. float_of_int median)) in
         (min t (Index_file.no_threshold - 1), count, ratio)
   in
   (* Tier of an oversized extent: 1 up to threshold * ratio, 2 up to * ratio^2, ... *)
   let tier_of e =
     let rec go k bound =
-      if k = tiers || e <= bound then k else go (k + 1) (min max_int (bound * ratio))
+      if k = tiers || e <= bound then k
+      else go (k + 1) (min max_int (bound * ratio))
     in
     go 1 (min max_int (max 1 threshold * ratio))
   in
   let leaves = empty_level npages in
-  let extra = Array.init tiers (fun _ -> Array.init 5 (fun _ -> Ints.create ())) in
+  let extra =
+    Array.init tiers (fun _ -> Array.init 5 (fun _ -> Ints.create ()))
+  in
   scan (fun row b i ->
       let e = extent b i in
       if e <= threshold then add leaves (row / leaf_rows) b i
@@ -318,7 +355,13 @@ let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
   in
   let data =
     Array.append
-      [| { Index_file.tier_explicit = false; tier_levels = levels leaves; ids = [||] } |]
+      [|
+        {
+          Index_file.tier_explicit = false;
+          tier_levels = levels leaves;
+          ids = [||];
+        };
+      |]
       (Array.map
          (fun v ->
            let a k = Ints.to_array v.(k) in
@@ -333,7 +376,9 @@ let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
     Index_file.write file ~leaf_rows ~fanout ~table_rows:n ~threshold ~ratio
       ~spec:(spec_string box geometry) data
   in
-  let explicit = Array.fold_left (fun acc v -> acc + Ints.length v.(0)) 0 extra in
+  let explicit =
+    Array.fold_left (fun acc v -> acc + Ints.length v.(0)) 0 extra
+  in
   {
     rows = n;
     leaf_rows;
@@ -344,8 +389,9 @@ let build ?(leaf_rows = 256) ?(fanout = 16) ?(oversize = default_oversize) ~file
         (fun t (d : Index_file.tier_data) ->
           ( (if t = 0 then n - explicit else Array.length d.ids),
             Array.to_list
-              (Array.map (fun (l : Index_file.level_boxes) -> Array.length l.x0) d.tier_levels)
-          ))
+              (Array.map
+                 (fun (l : Index_file.level_boxes) -> Array.length l.x0)
+                 d.tier_levels) ))
         data;
     bytes;
   }
@@ -367,10 +413,11 @@ let open_ ~file table =
   let h = f.header in
   if h.table_rows <> P.Table.length table then
     invalid
-      (Printf.sprintf "%s: index of a table of %d rows, table %s has %d" file h.table_rows
-         (P.Table.name table) (P.Table.length table));
+      (Printf.sprintf "%s: index of a table of %d rows, table %s has %d" file
+         h.table_rows (P.Table.name table) (P.Table.length table));
   match parse_spec h.spec with
-  | None -> invalid (Printf.sprintf "%s: invalid column description %S" file h.spec)
+  | None ->
+      invalid (Printf.sprintf "%s: invalid column description %S" file h.spec)
   | Some (box, geometry) ->
       let fail s = invalid (file ^ ": " ^ s) in
       {
@@ -388,7 +435,10 @@ let columns t = (t.box, t.geometry)
 let info t =
   let h = t.file.header in
   let explicit = ref 0 in
-  Array.iteri (fun i (tr : Index_file.tier) -> if i > 0 then explicit := !explicit + tr.entries) h.tiers;
+  Array.iteri
+    (fun i (tr : Index_file.tier) ->
+      if i > 0 then explicit := !explicit + tr.entries)
+    h.tiers;
   {
     rows = h.table_rows;
     leaf_rows = h.leaf_rows;
@@ -398,7 +448,8 @@ let info t =
       Array.mapi
         (fun i (tr : Index_file.tier) ->
           ( (if i = 0 then h.table_rows - !explicit else tr.entries),
-            Array.to_list (Array.map (fun (l : Index_file.level) -> l.count) tr.levels) ))
+            Array.to_list
+              (Array.map (fun (l : Index_file.level) -> l.count) tr.levels) ))
         h.tiers;
     bytes = Index_file.bytes t.file;
   }
@@ -415,7 +466,8 @@ let level t ~tier l =
         max_y = Boxes.max_y w ~page i;
       })
 
-let build_in_db ?leaf_rows ?fanout ?oversize ?(name = "rtree") db path ~box ~geometry =
+let build_in_db ?leaf_rows ?fanout ?oversize ?(name = "rtree") db path ~box
+    ~geometry =
   build ?leaf_rows ?fanout ?oversize
     ~file:(Db.attachment db path name)
     (Db.table db path) ~box ~geometry
@@ -471,8 +523,8 @@ let traverse ?stats ~count_page t (tier : Index_file.tier) q on_leaf =
     let rec visit l first count =
       let level = lv.(l) and out = bufs.(l) in
       let k =
-        Boxes.intersecting w ~page:level.first_page ~first ~count q.min_x q.min_y q.max_x
-          q.max_y out
+        Boxes.intersecting w ~page:level.first_page ~first ~count q.min_x
+          q.min_y q.max_x q.max_y out
       in
       (match stats with
       | Some s ->
@@ -500,7 +552,9 @@ let leaf_pages ?stats t q =
     Array.iteri
       (fun k (tier : Index_file.tier) ->
         if k = 0 then traverse ?stats ~count_page t tier q (Ints.add pages)
-        else traverse ?stats ~count_page t tier q (fun i -> Ints.add extra (Index_file.id t.file tier i)))
+        else
+          traverse ?stats ~count_page t tier q (fun i ->
+              Ints.add extra (Index_file.id t.file tier i)))
       t.file.header.tiers
   end;
   (Ints.to_array pages, Ints.to_array extra)
@@ -511,12 +565,13 @@ let page_ranges t pages =
   Array.iter
     (fun p ->
       let a = p * r and b = min n ((p + 1) * r) in
-      match !l with (a', b') :: rest when b' = a -> l := (a', b) :: rest | l' -> l := (a, b) :: l')
+      match !l with
+      | (a', b') :: rest when b' = a -> l := (a', b) :: rest
+      | l' -> l := (a, b) :: l')
     pages;
   List.rev !l
 
 let in_tier0 t b i = extent b i <= t.file.header.threshold
-
 let identity n = Array.init n Fun.id
 
 (* Separate readers of the box columns and of the geometry columns: a query decodes
@@ -527,7 +582,9 @@ let box_idx t = identity (Array.length t.box_pos)
 let geometry_idx t = identity (Array.length t.geometry_pos)
 
 let count_decoded stats r =
-  match stats with Some s -> s.row_groups <- s.row_groups + r.decoded | None -> ()
+  match stats with
+  | Some s -> s.row_groups <- s.row_groups + r.decoded
+  | None -> ()
 
 (* [r] reads at least the box columns, first. *)
 let search_with ?stats t r q =
@@ -597,7 +654,8 @@ type feature =
 
 let distance2 ~kx x y = function
   | Point_feature (x', y') -> Dist.point_point2 ~kx x y x' y'
-  | Line_feature c -> if Geom.Coords.length c = 0 then infinity else Dist.point_line2 ~kx x y c
+  | Line_feature c ->
+      if Geom.Coords.length c = 0 then infinity else Dist.point_line2 ~kx x y c
   | Polygon_feature m -> Dist.point_multi_polygon2 ~kx x y m
 
 (* The elements of row [i] of an int list column, as [(buffer, first, length)]. *)
@@ -618,7 +676,8 @@ let int32s ((b : Engine_buffer.int64s), first, len) =
   done;
   out
 
-let int_array ((b : Engine_buffer.int64s), first, len) = Array.init len (fun k -> Int64.to_int (A.get b (first + k)))
+let int_array ((b : Engine_buffer.int64s), first, len) =
+  Array.init len (fun k -> Int64.to_int (A.get b (first + k)))
 
 (* The geometry of row [i] of a chunk whose geometry columns are [cols.(idx.(k))]. *)
 let feature_of t (cols : Col.any array) idx i =
@@ -670,7 +729,9 @@ let iter_features t r ranges f =
 
 let feature_with t r row =
   let f = ref (Line_feature Geom.Coords.empty) in
-  iter_ranges r [ (row, row + 1) ] (fun cols pos _ _ -> f := feature_of t cols (geometry_idx t) pos);
+  iter_ranges r
+    [ (row, row + 1) ]
+    (fun cols pos _ _ -> f := feature_of t cols (geometry_idx t) pos);
   !f
 
 let feature t row = feature_with t (geometry_reader t) row
@@ -682,7 +743,8 @@ let contains x y = function
       let cx = Geom.Coords.x c and cy = Geom.Coords.y c in
       (n = 1 && cx 0 = x && cy 0 = y)
       || List.exists
-           (fun i -> Pred.on_segment x y (cx i) (cy i) (cx (i + 1)) (cy (i + 1)))
+           (fun i ->
+             Pred.on_segment x y (cx i) (cy i) (cx (i + 1)) (cy (i + 1)))
            (List.init (max 0 (n - 1)) Fun.id)
   | Polygon_feature m ->
       List.exists
@@ -694,7 +756,9 @@ let contains x y = function
 
 let at ?stats t (x, y) =
   let rb = box_reader t and r = geometry_reader t in
-  let candidates = search_with ?stats t rb { min_x = x; min_y = y; max_x = x; max_y = y } in
+  let candidates =
+    search_with ?stats t rb { min_x = x; min_y = y; max_x = x; max_y = y }
+  in
   count_decoded stats rb;
   let out = Ints.create () in
   iter_features t r (ranges_of_ids candidates) (fun row feature ->
@@ -702,7 +766,8 @@ let at ?stats t (x, y) =
       if contains x y feature then Ints.add out row);
   let result = Ints.to_array out in
   (match stats with
-  | Some s -> s.results <- s.results - Array.length candidates + Array.length result
+  | Some s ->
+      s.results <- s.results - Array.length candidates + Array.length result
   | None -> ());
   count_decoded stats r;
   result
@@ -842,7 +907,10 @@ let nearest ?stats ?(kx = 1.) ?distance t ~k (x, y) =
   while !found < k && heap.size > 0 do
     Heap.pop heap;
     let i = heap.size in
-    let key = heap.key.(i) and a = heap.a.(i) and l = heap.b.(i) and c = heap.c.(i) in
+    let key = heap.key.(i)
+    and a = heap.a.(i)
+    and l = heap.b.(i)
+    and c = heap.c.(i) in
     if heap.tag.(i) = 2 then begin
       result := (c, key) :: !result;
       incr found
@@ -852,7 +920,8 @@ let nearest ?stats ?(kx = 1.) ?distance t ~k (x, y) =
       push_feature c (feature_with t r c)
     else if l > 0 then begin
       let first = c * h.fanout in
-      push_node a (l - 1) first (min h.fanout (h.tiers.(a).levels.(l - 1).count - first))
+      push_node a (l - 1) first
+        (min h.fanout (h.tiers.(a).levels.(l - 1).count - first))
     end
     else if a = 0 then begin
       (* A leaf page: the features of its tier-0 rows. *)
@@ -864,17 +933,31 @@ let nearest ?stats ?(kx = 1.) ?distance t ~k (x, y) =
           s.rows_scanned <- s.rows_scanned + (r1 - r0)
       | None -> ());
       (* A leaf page: its tier-0 rows, keyed by their boxes. *)
-      iter_ranges rb [ (r0, r1) ] (fun cols pos n row0 ->
+      iter_ranges rb
+        [ (r0, r1) ]
+        (fun cols pos n row0 ->
           let b = chunk_boxes cols bidx in
           for j = pos to pos + n - 1 do
             if valid b j && in_tier0 t b j then
-              let box : Pred.bbox = { xmin = gx0 b j; ymin = gy0 b j; xmax = gx1 b j; ymax = gy1 b j } in
-              Heap.push heap (Dist.lower_bound (Dist.point_box2 ~kx x y box)) 1 0 0 (row0 + j - pos)
+              let box : Pred.bbox =
+                {
+                  xmin = gx0 b j;
+                  ymin = gy0 b j;
+                  xmax = gx1 b j;
+                  ymax = gy1 b j;
+                }
+              in
+              Heap.push heap
+                (Dist.lower_bound (Dist.point_box2 ~kx x y box))
+                1 0 0
+                (row0 + j - pos)
           done)
     end
     else
       (* A feature of an explicit tier. *)
-      push_feature (Index_file.id t.file h.tiers.(a) c) (feature_with t r (Index_file.id t.file h.tiers.(a) c))
+      push_feature
+        (Index_file.id t.file h.tiers.(a) c)
+        (feature_with t r (Index_file.id t.file h.tiers.(a) c))
   done;
   (match stats with Some s -> s.results <- s.results + !found | None -> ());
   count_decoded stats rb;

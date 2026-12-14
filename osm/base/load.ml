@@ -34,7 +34,6 @@ type writers = {
    keys (verified while writing). Staged: for an unsorted file, on temporary paths,
    without declarations; the base tables are then written in order from them. *)
 let staging = "load-staging"
-
 let staged_path path = staging ^ "/" ^ Filename.basename path
 
 let create_writers ?(staged = false) db =
@@ -49,16 +48,20 @@ let create_writers ?(staged = false) db =
   in
   try
     {
-      nodes = w ~sorted_by:[ Nodes.id ] ~unique:[ Nodes.id ] Nodes.path Nodes.def;
+      nodes =
+        w ~sorted_by:[ Nodes.id ] ~unique:[ Nodes.id ] Nodes.path Nodes.def;
       node_tags =
-        w ~sorted_by:[ Node_tags.node; Node_tags.key ] Node_tags.path Node_tags.def;
+        w
+          ~sorted_by:[ Node_tags.node; Node_tags.key ]
+          Node_tags.path Node_tags.def;
       ways = w ~sorted_by:[ Ways.id ] ~unique:[ Ways.id ] Ways.path Ways.def;
       way_nodes =
         w
           ~sorted_by:[ Way_nodes.way; Way_nodes.seq ]
           ~unique:[ Way_nodes.way; Way_nodes.seq ]
           Way_nodes.path Way_nodes.def;
-      way_tags = w ~sorted_by:[ Way_tags.way; Way_tags.key ] Way_tags.path Way_tags.def;
+      way_tags =
+        w ~sorted_by:[ Way_tags.way; Way_tags.key ] Way_tags.path Way_tags.def;
       relations =
         w ~sorted_by:[ Relations.id ] ~unique:[ Relations.id ] Relations.path
           Relations.def;
@@ -67,7 +70,8 @@ let create_writers ?(staged = false) db =
           ~sorted_by:[ Rel_members.rel; Rel_members.seq ]
           ~unique:[ Rel_members.rel; Rel_members.seq ]
           Rel_members.path Rel_members.def;
-      rel_tags = w ~sorted_by:[ Rel_tags.rel; Rel_tags.key ] Rel_tags.path Rel_tags.def;
+      rel_tags =
+        w ~sorted_by:[ Rel_tags.rel; Rel_tags.key ] Rel_tags.path Rel_tags.def;
     }
   with e ->
     List.iter Db.Writer.abort !created;
@@ -95,14 +99,16 @@ let owners (ids : B.int64s) (offsets : B.int32s) =
   let n = A.dim offsets - 1 in
   let total = if n < 0 then 0 else int32 offsets n in
   let owner = B.create B.int64 total and seq = B.create B.int32 total in
-  if n > 0 && total > 0 then Engine_kernels.Active.expand_owners_seq ~ids ~offsets ~n ~owner ~seq;
+  if n > 0 && total > 0 then
+    Engine_kernels.Active.expand_owners_seq ~ids ~offsets ~n ~owner ~seq;
   (owner, seq)
 
 let owner_only (ids : B.int64s) (offsets : B.int32s) =
   let n = A.dim offsets - 1 in
   let total = if n < 0 then 0 else int32 offsets n in
   let owner = B.create B.int64 total in
-  if n > 0 && total > 0 then Engine_kernels.Active.expand_owners ~ids ~offsets ~n ~owner;
+  if n > 0 && total > 0 then
+    Engine_kernels.Active.expand_owners ~ids ~offsets ~n ~owner;
   owner
 
 (* Zero-allocation lexicographical comparison of two packed PBF strings. *)
@@ -113,11 +119,19 @@ let compare_packed (data : string) (offs : B.int32s) a b =
   let lb = int32 offs (b + 1) - sb in
   let m = if la <= lb then la else lb in
   let i = ref 0 in
-  while !i < m && Char.equal (String.unsafe_get data (sa + !i)) (String.unsafe_get data (sb + !i)) do
+  while
+    !i < m
+    && Char.equal
+         (String.unsafe_get data (sa + !i))
+         (String.unsafe_get data (sb + !i))
+  do
     incr i
   done;
   if !i = m then Int.compare la lb
-  else Char.compare (String.unsafe_get data (sa + !i)) (String.unsafe_get data (sb + !i))
+  else
+    Char.compare
+      (String.unsafe_get data (sa + !i))
+      (String.unsafe_get data (sb + !i))
 
 let equal_packed (data : string) (offs : B.int32s) a b =
   let sa = int32 offs a in
@@ -127,20 +141,23 @@ let equal_packed (data : string) (offs : B.int32s) a b =
   if la <> lb then false
   else begin
     let i = ref 0 in
-    while !i < la && Char.equal (String.unsafe_get data (sa + !i)) (String.unsafe_get data (sb + !i)) do
+    while
+      !i < la
+      && Char.equal
+           (String.unsafe_get data (sa + !i))
+           (String.unsafe_get data (sb + !i))
+    do
       incr i
     done;
     !i = la
   end
 
 (* Per-domain scratch for [tags]: avoids per-block [ranks] array allocation. *)
-type tag_scratch = {
-  mutable ranks : int array;
-  mutable uniq : int array;
-}
+type tag_scratch = { mutable ranks : int array; mutable uniq : int array }
 
 let tag_scratch_dls =
-  Domain.DLS.new_key (fun () -> { ranks = Array.make 256 (-1); uniq = Array.make 64 0 })
+  Domain.DLS.new_key (fun () ->
+      { ranks = Array.make 256 (-1); uniq = Array.make 64 0 })
 
 (* Tags, sorted by key within each element (tag order carries no meaning in
    OSM; sorting gives the tables the order (owner, key)). Computes dense sorted
@@ -205,7 +222,8 @@ let tags dict (b : Block.t) ids (t : Block.tags) =
       if len = 2 then begin
         let k0 = A.unsafe_get keys lo and k1 = A.unsafe_get keys (lo + 1) in
         if
-          Array.unsafe_get ranks (Int32.to_int k0) > Array.unsafe_get ranks (Int32.to_int k1)
+          Array.unsafe_get ranks (Int32.to_int k0)
+          > Array.unsafe_get ranks (Int32.to_int k1)
         then begin
           A.unsafe_set keys lo k1;
           A.unsafe_set keys (lo + 1) k0;
@@ -226,7 +244,8 @@ let tags dict (b : Block.t) ids (t : Block.tags) =
             let j = ref (a - 2) in
             while
               !j >= lo
-              && Array.unsafe_get ranks (Int32.to_int (A.unsafe_get keys !j)) > ra
+              && Array.unsafe_get ranks (Int32.to_int (A.unsafe_get keys !j))
+                 > ra
             do
               A.unsafe_set keys (!j + 1) (A.unsafe_get keys !j);
               A.unsafe_set vals (!j + 1) (A.unsafe_get vals !j);
@@ -250,7 +269,8 @@ type prepared = {
   block : Block.t;
   p_nodes : (Table.values list * Table.values list) option;
   p_ways : (Table.values list * Table.values list * Table.values list) option;
-  p_relations : (Table.values list * Table.values list * Table.values list) option;
+  p_relations :
+    (Table.values list * Table.values list * Table.values list) option;
 }
 
 let prepare_block (b : Block.t) =
@@ -261,7 +281,8 @@ let prepare_block (b : Block.t) =
     || A.dim b.relations.member_roles > 0
   in
   let dict =
-    if has_strings then Column.packed_dictionary b.strings.data b.strings.offsets
+    if has_strings then
+      Column.packed_dictionary b.strings.data b.strings.offsets
     else empty_dict
   in
   let p_nodes =
@@ -303,7 +324,7 @@ let prepare_block (b : Block.t) =
   in
   let p_relations =
     let r = b.relations in
-    if Block.relation_count b > 0 then
+    if Block.relation_count b > 0 then (
       let rel, seq = owners r.ids r.member_offsets in
       let m = A.dim rel in
       let types = B.create B.int32 m in
@@ -316,7 +337,8 @@ let prepare_block (b : Block.t) =
           [
             Table.of_column Rel_members.rel (Column.ints rel);
             Table.of_column Rel_members.seq (Column.ints_of_int32s seq);
-            Table.of_column Rel_members.member_type (Column.strings member_types types);
+            Table.of_column Rel_members.member_type
+              (Column.strings member_types types);
             Table.of_column Rel_members.member
               (Column.ints (B.sub r.member_ids ~pos:0 ~len:m));
             Table.of_column Rel_members.role
@@ -326,7 +348,7 @@ let prepare_block (b : Block.t) =
             Table.of_column Rel_tags.rel owner;
             Table.of_column Rel_tags.key keys;
             Table.of_column Rel_tags.value values;
-          ] )
+          ] ))
     else None
   in
   { block = b; p_nodes; p_ways; p_relations }
@@ -369,7 +391,8 @@ let write_header db (h : Osm_pbf.Header.t) =
          Table.values_opt H.source [ h.source ];
          Table.values_opt H.writing_program [ h.writing_program ];
          Table.values_opt H.replication_timestamp [ h.replication_timestamp ];
-         Table.values_opt H.replication_sequence_number [ h.replication_sequence_number ];
+         Table.values_opt H.replication_sequence_number
+           [ h.replication_sequence_number ];
          Table.values_opt H.replication_base_url [ h.replication_base_url ];
          Table.values H.required_features [ h.required_features ];
          Table.values H.optional_features [ h.optional_features ];
@@ -383,31 +406,32 @@ let header db =
   if not (Db.mem db Header.path) then None
   else
     let module H = Header in
-        let result = ref None in
-        Q.scan (H.table db)
-        |> Q.limit 1
-        |> Q.iter_rows (fun r ->
-               let get e = Row.get_opt r e in
-               let bbox =
-                 match (get H.left, get H.right, get H.top, get H.bottom) with
-                 | Some left, Some right, Some top, Some bottom ->
-                     Some { Osm_pbf.Header.left; right; top; bottom }
-                 | _ -> None
-               in
-               result :=
-                 Some
-                   {
-                     Osm_pbf.Header.required_features =
-                       Option.value ~default:[] (get H.required_features);
-                     optional_features = Option.value ~default:[] (get H.optional_features);
-                     bbox;
-                     writing_program = get H.writing_program;
-                     source = get H.source;
-                     replication_timestamp = get H.replication_timestamp;
-                     replication_sequence_number = get H.replication_sequence_number;
-                     replication_base_url = get H.replication_base_url;
-                   });
-        !result
+    let result = ref None in
+    Q.scan (H.table db)
+    |> Q.limit 1
+    |> Q.iter_rows (fun r ->
+        let get e = Row.get_opt r e in
+        let bbox =
+          match (get H.left, get H.right, get H.top, get H.bottom) with
+          | Some left, Some right, Some top, Some bottom ->
+              Some { Osm_pbf.Header.left; right; top; bottom }
+          | _ -> None
+        in
+        result :=
+          Some
+            {
+              Osm_pbf.Header.required_features =
+                Option.value ~default:[] (get H.required_features);
+              optional_features =
+                Option.value ~default:[] (get H.optional_features);
+              bbox;
+              writing_program = get H.writing_program;
+              source = get H.source;
+              replication_timestamp = get H.replication_timestamp;
+              replication_sequence_number = get H.replication_sequence_number;
+              replication_base_url = get H.replication_base_url;
+            });
+    !result
 
 let stats_of header blocks w =
   let rows (w : Db.Writer.t) = Db.Writer.rows w in
@@ -445,125 +469,135 @@ let read_blocks ?domains ~check file w =
          [d] (avoiding [d + 1] STW barrier oversubscription). *)
       let prev_pool_domains = Engine_pool.Pool.domains () in
       let pool_d =
-        if use_pool && d >= 3 && d >= Domain.recommended_domain_count () then d - 1 else d
+        if use_pool && d >= 3 && d >= Domain.recommended_domain_count () then
+          d - 1
+        else d
       in
-      if use_pool && pool_d <> prev_pool_domains then Engine_pool.Pool.set_domains pool_d;
+      if use_pool && pool_d <> prev_pool_domains then
+        Engine_pool.Pool.set_domains pool_d;
       Fun.protect
         ~finally:(fun () ->
           if use_pool && Engine_pool.Pool.domains () <> prev_pool_domains then
             Engine_pool.Pool.set_domains prev_pool_domains)
         (fun () ->
-      let str_lock = Mutex.create () in
-      let str_not_empty = Condition.create () in
-      let str_not_full = Condition.create () in
-      let str_queue : (unit -> unit) Queue.t = Queue.create () in
-      let str_cap = 8 in
-      let str_done = ref false in
-      let str_err : (exn * Printexc.raw_backtrace) option ref = ref None in
-      let str_worker () =
-        let rec loop () =
-          Mutex.lock str_lock;
-          while Queue.is_empty str_queue && not !str_done do
-            Condition.wait str_not_empty str_lock
-          done;
-          if Queue.is_empty str_queue then Mutex.unlock str_lock
-          else begin
-            let job = Queue.pop str_queue in
-            Condition.signal str_not_full;
-            Mutex.unlock str_lock;
-            (try job ()
-             with e ->
-               let bt = Printexc.get_raw_backtrace () in
-               Mutex.protect str_lock (fun () ->
-                   if Option.is_none !str_err then str_err := Some (e, bt);
-                   str_done := true;
-                   Queue.clear str_queue;
-                   Condition.broadcast str_not_full));
+          let str_lock = Mutex.create () in
+          let str_not_empty = Condition.create () in
+          let str_not_full = Condition.create () in
+          let str_queue : (unit -> unit) Queue.t = Queue.create () in
+          let str_cap = 8 in
+          let str_done = ref false in
+          let str_err : (exn * Printexc.raw_backtrace) option ref = ref None in
+          let str_worker () =
+            let rec loop () =
+              Mutex.lock str_lock;
+              while Queue.is_empty str_queue && not !str_done do
+                Condition.wait str_not_empty str_lock
+              done;
+              if Queue.is_empty str_queue then Mutex.unlock str_lock
+              else begin
+                let job = Queue.pop str_queue in
+                Condition.signal str_not_full;
+                Mutex.unlock str_lock;
+                (try job ()
+                 with e ->
+                   let bt = Printexc.get_raw_backtrace () in
+                   Mutex.protect str_lock (fun () ->
+                       if Option.is_none !str_err then str_err := Some (e, bt);
+                       str_done := true;
+                       Queue.clear str_queue;
+                       Condition.broadcast str_not_full));
+                loop ()
+              end
+            in
             loop ()
-          end
-        in
-        loop ()
-      in
-      let str_dom = if use_pool then Some (Domain.spawn str_worker) else None in
-      let push_str job =
-        Mutex.lock str_lock;
-        while Queue.length str_queue >= str_cap && Option.is_none !str_err do
-          Condition.wait str_not_full str_lock
-        done;
-        match !str_err with
-        | Some (e, bt) ->
-            Mutex.unlock str_lock;
-            Printexc.raise_with_backtrace e bt
-        | None ->
-            Queue.push job str_queue;
-            Condition.signal str_not_empty;
-            Mutex.unlock str_lock
-      in
-      let finish_str ~abort =
-        match str_dom with
-        | None -> ()
-        | Some dom ->
-            Mutex.protect str_lock (fun () ->
-                str_done := true;
-                if abort then Queue.clear str_queue;
-                Condition.broadcast str_not_empty;
-                Condition.broadcast str_not_full);
-            Domain.join dom;
-            if not abort then
-              match !str_err with
+          in
+          let str_dom =
+            if use_pool then Some (Domain.spawn str_worker) else None
+          in
+          let push_str job =
+            Mutex.lock str_lock;
+            while
+              Queue.length str_queue >= str_cap && Option.is_none !str_err
+            do
+              Condition.wait str_not_full str_lock
+            done;
+            match !str_err with
+            | Some (e, bt) ->
+                Mutex.unlock str_lock;
+                Printexc.raise_with_backtrace e bt
+            | None ->
+                Queue.push job str_queue;
+                Condition.signal str_not_empty;
+                Mutex.unlock str_lock
+          in
+          let finish_str ~abort =
+            match str_dom with
+            | None -> ()
+            | Some dom -> (
+                Mutex.protect str_lock (fun () ->
+                    str_done := true;
+                    if abort then Queue.clear str_queue;
+                    Condition.broadcast str_not_empty;
+                    Condition.broadcast str_not_full);
+                Domain.join dom;
+                if not abort then
+                  match !str_err with
+                  | None -> ()
+                  | Some (e, bt) -> Printexc.raise_with_backtrace e bt)
+          in
+          let write_overlapped (p : prepared) =
+            (match p.p_nodes with
+            | None -> ()
+            | Some (ns, nts) ->
+                push_str (fun () -> Db.Writer.add w.node_tags nts);
+                Db.Writer.add w.nodes ns);
+            (match p.p_ways with
+            | None -> ()
+            | Some (ws, wns, wts) ->
+                push_str (fun () -> Db.Writer.add w.way_tags wts);
+                Db.Writer.add w.ways ws;
+                Db.Writer.add w.way_nodes wns);
+            match p.p_relations with
+            | None -> ()
+            | Some (rs, rms, rts) ->
+                push_str (fun () ->
+                    Db.Writer.add w.rel_members rms;
+                    Db.Writer.add w.rel_tags rts);
+                Db.Writer.add w.relations rs
+          in
+          let consume (p : prepared) =
+            if check then begin
+              Osm_pbf.Order.add order p.block;
+              match Osm_pbf.Order.violation order with
+              | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
               | None -> ()
-              | Some (e, bt) -> Printexc.raise_with_backtrace e bt
-      in
-      let write_overlapped (p : prepared) =
-        (match p.p_nodes with
-        | None -> ()
-        | Some (ns, nts) ->
-            push_str (fun () -> Db.Writer.add w.node_tags nts);
-            Db.Writer.add w.nodes ns);
-        (match p.p_ways with
-        | None -> ()
-        | Some (ws, wns, wts) ->
-            push_str (fun () -> Db.Writer.add w.way_tags wts);
-            Db.Writer.add w.ways ws;
-            Db.Writer.add w.way_nodes wns);
-        match p.p_relations with
-        | None -> ()
-        | Some (rs, rms, rts) ->
-            push_str (fun () ->
-                Db.Writer.add w.rel_members rms;
-                Db.Writer.add w.rel_tags rts);
-            Db.Writer.add w.relations rs
-      in
-      let consume (p : prepared) =
-        if check then begin
-          Osm_pbf.Order.add order p.block;
-          match Osm_pbf.Order.violation order with
-          | Some v -> raise (Unsorted (Osm_pbf.Order.to_string v))
-          | None -> ()
-        end;
-        incr blocks;
-        if use_pool then write_overlapped p else write_prepared w p
-      in
-      (try
-         if use_pool then begin
-           (try
-              Osm_pbf.Reader.map_with ~window:((2 * pool_d) + 2)
-                ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await reader
-                prepare_block consume
-            with e ->
-              let bt = Printexc.get_raw_backtrace () in
-              finish_str ~abort:true;
-              Printexc.raise_with_backtrace e bt);
-           finish_str ~abort:false
-         end
-         else if d > 1 then
-           Osm_pbf.Reader.iter ~domains:d reader (fun b -> consume (prepare_block b))
-         else
-           Osm_pbf.Reader.iter ~domains:1 reader (fun b -> consume (prepare_block b));
-         List.iter Db.Writer.commit (all w)
-       with e ->
-         List.iter Db.Writer.abort (all w);
-         raise e));
+            end;
+            incr blocks;
+            if use_pool then write_overlapped p else write_prepared w p
+          in
+          try
+            if use_pool then begin
+              (try
+                 Osm_pbf.Reader.map_with
+                   ~window:((2 * pool_d) + 2)
+                   ~async:Engine_pool.Pool.async ~await:Engine_pool.Pool.await
+                   reader prepare_block consume
+               with e ->
+                 let bt = Printexc.get_raw_backtrace () in
+                 finish_str ~abort:true;
+                 Printexc.raise_with_backtrace e bt);
+              finish_str ~abort:false
+            end
+            else if d > 1 then
+              Osm_pbf.Reader.iter ~domains:d reader (fun b ->
+                  consume (prepare_block b))
+            else
+              Osm_pbf.Reader.iter ~domains:1 reader (fun b ->
+                  consume (prepare_block b));
+            List.iter Db.Writer.commit (all w)
+          with e ->
+            List.iter Db.Writer.abort (all w);
+            raise e);
       (header, !blocks))
 
 (* The key each base table is sorted by, as the sort of its staged copy. *)
@@ -575,7 +609,9 @@ let sort_keys =
     (Way_nodes.path, Way_nodes.def, Exprs.[ Way_nodes.way; Way_nodes.seq ]);
     (Way_tags.path, Way_tags.def, Exprs.[ Way_tags.way; Way_tags.key ]);
     (Relations.path, Relations.def, Exprs.[ Relations.id ]);
-    (Rel_members.path, Rel_members.def, Exprs.[ Rel_members.rel; Rel_members.seq ]);
+    ( Rel_members.path,
+      Rel_members.def,
+      Exprs.[ Rel_members.rel; Rel_members.seq ] );
     (Rel_tags.path, Rel_tags.def, Exprs.[ Rel_tags.rel; Rel_tags.key ]);
   ]
 
@@ -586,12 +622,16 @@ let sort_keys =
 let load_unsorted ?domains db file =
   let drop_staging () =
     List.iter
-      (fun (path, _, _) -> if Db.mem db (staged_path path) then Db.drop db (staged_path path))
+      (fun (path, _, _) ->
+        if Db.mem db (staged_path path) then Db.drop db (staged_path path))
       sort_keys;
-    try Unix.rmdir (Filename.concat (Db.path db) staging) with Unix.Unix_error _ -> ()
+    try Unix.rmdir (Filename.concat (Db.path db) staging)
+    with Unix.Unix_error _ -> ()
   in
   Fun.protect ~finally:drop_staging (fun () ->
-      let header, blocks = read_blocks ?domains ~check:false file (create_writers ~staged:true db) in
+      let header, blocks =
+        read_blocks ?domains ~check:false file (create_writers ~staged:true db)
+      in
       let w = create_writers db in
       (try
          List.iter2
@@ -604,7 +644,10 @@ let load_unsorted ?domains db file =
        with
       | Storage_error msg ->
           List.iter Db.Writer.abort (all w);
-          raise (Error (Printf.sprintf "%s (not sorted, loaded through a sort): %s" file msg))
+          raise
+            (Error
+               (Printf.sprintf "%s (not sorted, loaded through a sort): %s" file
+                  msg))
       | e ->
           List.iter Db.Writer.abort (all w);
           raise e);

@@ -41,7 +41,8 @@ type chunk = {
   origin_y : float;
   texture : WebGL.texture Js.t;
   width : int;
-  elements : (WebGL.buffer Js.t * WebGL.dataType * int) option;  (** Buffer, type, bytes per index. *)
+  elements : (WebGL.buffer Js.t * WebGL.dataType * int) option;
+      (** Buffer, type, bytes per index. *)
   groups : Map_chunk.group option array;  (** By [cls * buckets + bucket]. *)
   bytes : int;
 }
@@ -61,20 +62,28 @@ type t = {
   mutable check_uploads : bool;
   mutable last_check_ms : float;
   mutable draws : int;
-  flat_layers : Map_manifest.layer array;  (** Sorted by style z: layering off. *)
+  flat_layers : Map_manifest.layer array;
+      (** Sorted by style z: layering off. *)
 }
 
-let now () = Js.to_float (Performance.performance##now)
+let now () = Js.to_float Performance.performance##now
 
 let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
-  Float.equal a.colour.r b.colour.r && Float.equal a.colour.g b.colour.g
-  && Float.equal a.colour.b b.colour.b && Float.equal a.colour.a b.colour.a
-  && Float.equal a.width.metres b.width.metres && Float.equal a.width.min_px b.width.min_px
-  && Float.equal a.width.max_px b.width.max_px && Float.equal a.extra_px b.extra_px
-  && Float.equal a.min_zoom b.min_zoom && Float.equal a.fade_zoom b.fade_zoom
+  Float.equal a.colour.r b.colour.r
+  && Float.equal a.colour.g b.colour.g
+  && Float.equal a.colour.b b.colour.b
+  && Float.equal a.colour.a b.colour.a
+  && Float.equal a.width.metres b.width.metres
+  && Float.equal a.width.min_px b.width.min_px
+  && Float.equal a.width.max_px b.width.max_px
+  && Float.equal a.extra_px b.extra_px
+  && Float.equal a.min_zoom b.min_zoom
+  && Float.equal a.fade_zoom b.fade_zoom
 
 let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
-  let p = Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment in
+  let p =
+    Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment
+  in
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_points") 0;
   let fp =
@@ -90,12 +99,14 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
     Array.to_list m.layers
     |> List.filter (fun (l : Map_manifest.layer) -> l.pass != Arrows)
     |> List.stable_sort (fun (a : Map_manifest.layer) b ->
-        let flat (l : Map_manifest.layer) = l.z - (Map_manifest.level l.bucket * m.layer_step) in
+        let flat (l : Map_manifest.layer) =
+          l.z - (Map_manifest.level l.bucket * m.layer_step)
+        in
         let c = compare (flat a) (flat b) in
-        if c <> 0 then c else
-          let c =  compare a.cls b.cls in
-          if c <> 0 then c else
-            compare a.bucket b.bucket)
+        if c <> 0 then c
+        else
+          let c = compare a.cls b.cls in
+          if c <> 0 then c else compare a.bucket b.bucket)
     |> Array.of_list
   in
   {
@@ -119,7 +130,13 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
 let last_decode_ms t = t.last_decode_ms
 let last_check_ms t = t.last_check_ms
 let set_check_uploads t b = t.check_uploads <- b
-let decoder_name t = match t.decoder with Direct -> "ocaml" | Via_bytes -> "bytes" | Wasm _ -> "wasm"
+
+let decoder_name t =
+  match t.decoder with
+  | Direct -> "ocaml"
+  | Via_bytes -> "bytes"
+  | Wasm _ -> "wasm"
+
 let overlays t = t.overlays
 let set_kinds t k = t.kinds <- k
 let set_layering t b = t.layering <- b
@@ -131,7 +148,10 @@ let tier c = c.tier
 let groups_by_key t (gs : Map_chunk.group array) =
   let m = t.manifest in
   let groups = Array.make (Array.length m.classes * m.buckets) None in
-  Array.iter (fun (g : Map_chunk.group) -> groups.((g.cls * m.buckets) + g.bucket) <- Some g) gs;
+  Array.iter
+    (fun (g : Map_chunk.group) ->
+      groups.((g.cls * m.buckets) + g.bucket) <- Some g)
+    gs;
   groups
 
 let element_buffer t (a, wide) =
@@ -141,7 +161,8 @@ let element_buffer t (a, wide) =
   gl##bindVertexArray_ Js.null;
   if wide then (b, gl##._UNSIGNED_INT_, 4) else (b, gl##._UNSIGNED_SHORT_, 2)
 
-let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices groups =
+let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
+    groups =
   if t.check_uploads then begin
     let t0 = now () in
     Gl.check t.gl "uploading a chunk";
@@ -158,7 +179,8 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices 
     elements;
     groups = groups_by_key t groups;
     bytes =
-      Line_program.texture_bytes ~width ~points + (match elements with Some (_, _, s) -> s * indices | None -> 0);
+      (Line_program.texture_bytes ~width ~points
+      + match elements with Some (_, _, s) -> s * indices | None -> 0);
   }
 
 let upload ?raw t ~index (c : Map_chunk.t) =
@@ -177,13 +199,25 @@ let upload ?raw t ~index (c : Map_chunk.t) =
         match (t.decoder, raw) with
         | Direct, _ | Wasm _, None -> (
             match Tri_codec.decode c with
-            | U16 a -> ((Gl.typed_array Typed_array.Int16_unsigned a :> Typed_array.arrayBufferView Js.t), false)
-            | U32 a -> ((Gl.typed_array Typed_array.Int32_signed a :> Typed_array.arrayBufferView Js.t), true))
+            | U16 a ->
+                ( (Gl.typed_array Typed_array.Int16_unsigned a
+                    :> Typed_array.arrayBufferView Js.t),
+                  false )
+            | U32 a ->
+                ( (Gl.typed_array Typed_array.Int32_signed a
+                    :> Typed_array.arrayBufferView Js.t),
+                  true ))
         | Via_bytes, _ ->
             let b = Tri_codec.decode_bytes c in
-            ((Typed_array.Bytes.to_uint8Array b :> Typed_array.arrayBufferView Js.t), n > Map_chunk.max_u16_points)
+            ( (Typed_array.Bytes.to_uint8Array b
+                :> Typed_array.arrayBufferView Js.t),
+              n > Map_chunk.max_u16_points )
         | Wasm w, Some (buf, pos, len) ->
-            let features = Array.fold_left (fun n (g : Map_chunk.group) -> n + g.feature_count) 0 c.groups in
+            let features =
+              Array.fold_left
+                (fun n (g : Map_chunk.group) -> n + g.feature_count)
+                0 c.groups
+            in
             Tri_wasm.decode w buf ~pos ~len ~points:n ~features
               ~indices:(3 * Map_chunk.triangle_count c)
       in
@@ -191,23 +225,32 @@ let upload ?raw t ~index (c : Map_chunk.t) =
       Some (element_buffer t a)
     end
   in
-  make t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y ~texture ~points:n ~elements
-    ~indices:(3 * Map_chunk.triangle_count c) c.groups
+  make t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y ~texture
+    ~points:n ~elements
+    ~indices:(3 * Map_chunk.triangle_count c)
+    c.groups
 
-let wasm t = match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
+let wasm t =
+  match t.decoder with Wasm w -> Some w | Direct | Via_bytes -> None
 
 let upload_v3 t w ~index (h : Map_chunk_v3.head) buf ~pos ~len =
   let t0 = now () in
   let indices = Map_chunk_v3.index_count h in
   let d =
-    Tri_wasm.decode_v3 w buf ~pos ~len ~points:(Map_chunk_v3.points h) ~features:(Map_chunk_v3.features h) ~indices
+    Tri_wasm.decode_v3 w buf ~pos ~len ~points:(Map_chunk_v3.points h)
+      ~features:(Map_chunk_v3.features h) ~indices
   in
   t.last_decode_ms <- now () -. t0;
   (* Both straight from the module's memory. *)
-  let texture = Line_program.texture_of_view t.gl ~width d.points d.point_count in
-  let elements = if d.index_count = 0 then None else Some (element_buffer t (d.indices, d.wide)) in
-  make t ~index ~tier:h.tier ~origin_x:h.origin_x ~origin_y:h.origin_y ~texture ~points:d.point_count ~elements
-    ~indices (Map_chunk_v3.v2_groups h)
+  let texture =
+    Line_program.texture_of_view t.gl ~width d.points d.point_count
+  in
+  let elements =
+    if d.index_count = 0 then None
+    else Some (element_buffer t (d.indices, d.wide))
+  in
+  make t ~index ~tier:h.tier ~origin_x:h.origin_x ~origin_y:h.origin_y ~texture
+    ~points:d.point_count ~elements ~indices (Map_chunk_v3.v2_groups h)
 
 let free t c =
   let gl = t.gl in
@@ -218,7 +261,8 @@ let free t c =
 
 let draw ?labels t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
-  let w = Float.round (cam.width *. cam.dpr) and h = Float.round (cam.height *. cam.dpr) in
+  let w = Float.round (cam.width *. cam.dpr)
+  and h = Float.round (cam.height *. cam.dpr) in
   gl##viewport 0 0 (int_of_float w) (int_of_float h);
   let r, g, b, a = Line_program.premultiplied m.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
@@ -247,9 +291,15 @@ let draw ?labels t (cam : Camera.t) passes =
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
   let layers = if t.layering then m.layers else t.flat_layers in
-  let butt (l : Map_manifest.layer) = t.layering && (l.pass == Casing || l.pass == Inline) && Map_manifest.level l.bucket > 0 in
+  let butt (l : Map_manifest.layer) =
+    t.layering
+    && (l.pass == Casing || l.pass == Inline)
+    && Map_manifest.level l.bucket > 0
+  in
   (* Arrows about every 90 CSS pixels along a segment. *)
-  let arrows (l : Map_manifest.layer) = if l.pass == Arrows then Some (90. *. cam.dpr, cam.dpr) else None in
+  let arrows (l : Map_manifest.layer) =
+    if l.pass == Arrows then Some (90. *. cam.dpr, cam.dpr) else None
+  in
   (* Consecutive line layers of one class and pass with the same paint (a road's one-way
      and two-way buckets of a level): drawn as one, chunk by chunk, and as one call
      where the chunk's groups are adjacent (the groups are sorted by bucket, so they are
@@ -258,11 +308,16 @@ let draw ?labels t (cam : Camera.t) passes =
      (measured against drawing them apart: 0 to 313 pixels of a 1280 x 813 view differ,
      by 1 or 2 of 255, where two antialiased edges overlap). *)
   let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
-    t.layering && a.kind == Segments && b.kind == Segments && a.cls = b.cls && a.pass == b.pass && a.pass != Arrows
-    && paint_equal a.paint b.paint && Bool.equal (butt a) (butt b)
+    t.layering && a.kind == Segments && b.kind == Segments && a.cls = b.cls
+    && a.pass == b.pass && a.pass != Arrows
+    && paint_equal a.paint b.paint
+    && Bool.equal (butt a) (butt b)
   in
   let n_layers = Array.length layers in
-  let rec run_end i = if i + 1 < n_layers && same layers.(i) layers.(i + 1) then run_end (i + 1) else i in
+  let rec run_end i =
+    if i + 1 < n_layers && same layers.(i) layers.(i + 1) then run_end (i + 1)
+    else i
+  in
   List.iter
     (fun chunks ->
       let i = ref 0 in
@@ -271,75 +326,94 @@ let draw ?labels t (cam : Camera.t) passes =
         let last = run_end !i in
         let first_layer = !i in
         i := last + 1;
-          if cam.zoom >=. l.paint.min_zoom && List.memq l.kind t.kinds && (t.casing || l.pass != Casing) then begin
-            let key = (l.cls * m.buckets) + l.bucket in
-            (* A fade from min_zoom (buildings): the colour's alpha. *)
-            let colour =
-              let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
-              if o >=. 1. then l.paint.colour else { l.paint.colour with a = l.paint.colour.a *. o }
-            in
-            match l.kind with
-            | Triangles ->
-                let first = ref true in
-                List.iter
-                  (fun c ->
-                    match (c.groups.(key), c.elements) with
-                    | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
-                        use `Fill;
-                        if !first then begin
-                          Line_program.set_colour gl t.fp.f_colour colour;
-                          first := false
-                        end;
-                        gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                        gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                        let cx, cy = centre c in
-                        gl##uniform2f t.fp.f_centre (Js.float cx) (Js.float cy);
-                        gl##drawElements gl##._TRIANGLES gr.index_count ty (size * gr.index_first);
-                        incr calls;
-                        triangles := !triangles + (gr.index_count / 3)
-                    | _ -> ())
-                  chunks
-            | Segments ->
-                let half = Map_pack.width_px m.frame l.paint ~zoom:cam.zoom *. cam.dpr /. 2. in
-                List.iter
-                  (fun c ->
-                    (* The ranges of points to draw: the run's groups present, adjacent
-                       ones coalesced. *)
-                    let ranges = ref [] in
-                    for j = first_layer to last do
-                      let lj = layers.(j) in
-                      match c.groups.((lj.cls * m.buckets) + lj.bucket) with
-                      | Some gr when gr.point_count > 1 -> (
-                          match !ranges with
-                          | (f, n) :: rest when f + n = gr.point_first -> ranges := (f, n + gr.point_count) :: rest
-                          | rs -> ranges := (gr.point_first, gr.point_count) :: rs)
-                      | _ -> ()
-                    done;
-                    if not (List.is_empty !ranges) then begin
-                      use `Line;
-                      Line_program.bind_points t.line ~texture:c.texture ~width:c.width;
+        if
+          cam.zoom >=. l.paint.min_zoom
+          && List.memq l.kind t.kinds
+          && (t.casing || l.pass != Casing)
+        then begin
+          let key = (l.cls * m.buckets) + l.bucket in
+          (* A fade from min_zoom (buildings): the colour's alpha. *)
+          let colour =
+            let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
+            if o >=. 1. then l.paint.colour
+            else { l.paint.colour with a = l.paint.colour.a *. o }
+          in
+          match l.kind with
+          | Triangles ->
+              let first = ref true in
+              List.iter
+                (fun c ->
+                  match (c.groups.(key), c.elements) with
+                  | Some gr, Some (buf, ty, size) when gr.index_count > 0 ->
+                      use `Fill;
+                      if !first then begin
+                        Line_program.set_colour gl t.fp.f_colour colour;
+                        first := false
+                      end;
+                      gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                      gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
                       let cx, cy = centre c in
-                      Line_program.set_centre t.line cx cy;
-                      List.iter
-                        (fun (first, count) ->
-                          (* Bridges end square, so that their casing does not cut
+                      gl##uniform2f t.fp.f_centre (Js.float cx) (Js.float cy);
+                      gl##drawElements gl##._TRIANGLES gr.index_count ty
+                        (size * gr.index_first);
+                      incr calls;
+                      triangles := !triangles + (gr.index_count / 3)
+                  | _ -> ())
+                chunks
+          | Segments ->
+              let half =
+                Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+                *. cam.dpr /. 2.
+              in
+              List.iter
+                (fun c ->
+                  (* The ranges of points to draw: the run's groups present, adjacent
+                       ones coalesced. *)
+                  let ranges = ref [] in
+                  for j = first_layer to last do
+                    let lj = layers.(j) in
+                    match c.groups.((lj.cls * m.buckets) + lj.bucket) with
+                    | Some gr when gr.point_count > 1 -> (
+                        match !ranges with
+                        | (f, n) :: rest when f + n = gr.point_first ->
+                            ranges := (f, n + gr.point_count) :: rest
+                        | rs -> ranges := (gr.point_first, gr.point_count) :: rs
+                        )
+                    | _ -> ()
+                  done;
+                  if not (List.is_empty !ranges) then begin
+                    use `Line;
+                    Line_program.bind_points t.line ~texture:c.texture
+                      ~width:c.width;
+                    let cx, cy = centre c in
+                    Line_program.set_centre t.line cx cy;
+                    List.iter
+                      (fun (first, count) ->
+                        (* Bridges end square, so that their casing does not cut
                              across the road they continue. *)
-                          Line_program.draw t.line ~butt:(butt l) ?arrows:(arrows l) ~first ~count ~colour
-                            ~half_width:half;
-                          incr calls;
-                          segments := !segments + count - 1)
-                        (List.rev !ranges)
-                    end)
-                  chunks
-          end
+                        Line_program.draw t.line ~butt:(butt l)
+                          ?arrows:(arrows l) ~first ~count ~colour
+                          ~half_width:half;
+                        incr calls;
+                        segments := !segments + count - 1)
+                      (List.rev !ranges)
+                  end)
+                chunks
+        end
       done)
     passes;
   let lc = match labels with Some f -> f () | None -> 0 in
-  let oc, os = Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr in
+  let oc, os =
+    Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr
+  in
   gl##bindVertexArray_ Js.null;
   (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
      (measured on the zoom benchmark, more while label images are uploaded). Checked
      every 64 frames, and when the errors are read (__map.errors). *)
   t.draws <- t.draws + 1;
   if t.draws land 63 = 1 then Gl.check gl "drawing";
-  { Renderer.draw_calls = !calls + lc + oc; triangles = !triangles; segments = !segments + os }
+  {
+    Renderer.draw_calls = !calls + lc + oc;
+    triangles = !triangles;
+    segments = !segments + os;
+  }

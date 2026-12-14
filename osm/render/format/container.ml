@@ -11,7 +11,13 @@ let fail fmt = Printf.ksprintf (fun s -> raise (Format_error s)) fmt
 
 type dtype = U8 | U16 | U32 | I32 | F32 | F64
 
-let dtype_code = function U8 -> 1 | U16 -> 2 | U32 -> 4 | I32 -> 5 | F32 -> 6 | F64 -> 7
+let dtype_code = function
+  | U8 -> 1
+  | U16 -> 2
+  | U32 -> 4
+  | I32 -> 5
+  | F32 -> 6
+  | F64 -> 7
 
 let dtype_of_code = function
   | 1 -> Some U8
@@ -23,7 +29,14 @@ let dtype_of_code = function
   | _ -> None
 
 let dtype_size = function U8 -> 1 | U16 -> 2 | U32 | I32 | F32 -> 4 | F64 -> 8
-let dtype_name = function U8 -> "u8" | U16 -> "u16" | U32 -> "u32" | I32 -> "i32" | F32 -> "f32" | F64 -> "f64"
+
+let dtype_name = function
+  | U8 -> "u8"
+  | U16 -> "u16"
+  | U32 -> "u32"
+  | I32 -> "i32"
+  | F32 -> "f32"
+  | F64 -> "f64"
 
 let header_len = 32
 let entry_len = 48
@@ -60,15 +73,20 @@ let blit_payload b off = function
       done
   | F32 a ->
       for i = 0 to Array1.dim a - 1 do
-        Bytes.set_int32_le b (off + (4 * i)) (Int32.bits_of_float (Array1.unsafe_get a i))
+        Bytes.set_int32_le b
+          (off + (4 * i))
+          (Int32.bits_of_float (Array1.unsafe_get a i))
       done
   | F64 a ->
       for i = 0 to Array1.dim a - 1 do
-        Bytes.set_int64_le b (off + (8 * i)) (Int64.bits_of_float (Array1.unsafe_get a i))
+        Bytes.set_int64_le b
+          (off + (8 * i))
+          (Int64.bits_of_float (Array1.unsafe_get a i))
       done
 
 let to_bytes_with ~blit ~magic ~version sections =
-  if String.length magic <> 8 then invalid_arg "Container.to_bytes: magic must be 8 bytes";
+  if String.length magic <> 8 then
+    invalid_arg "Container.to_bytes: magic must be 8 bytes";
   let names = List.map fst sections in
   List.iter
     (fun n ->
@@ -103,7 +121,8 @@ let to_bytes_with ~blit ~magic ~version sections =
     placed;
   b
 
-let to_bytes ~magic ~version sections = to_bytes_with ~blit:blit_payload ~magic ~version sections
+let to_bytes ~magic ~version sections =
+  to_bytes_with ~blit:blit_payload ~magic ~version sections
 
 (* ---- Reading ---- *)
 
@@ -119,8 +138,13 @@ type source = {
 let source_of_string s =
   let check pos len size =
     (* Divided, not multiplied: a corrupted length must not overflow. *)
-    if pos < 0 || len < 0 || pos > String.length s || len > (String.length s - pos) / size then
-      fail "range %d+%d*%d out of the file (%d bytes)" pos len size (String.length s)
+    if
+      pos < 0 || len < 0
+      || pos > String.length s
+      || len > (String.length s - pos) / size
+    then
+      fail "range %d+%d*%d out of the file (%d bytes)" pos len size
+        (String.length s)
   in
   {
     length = String.length s;
@@ -149,7 +173,8 @@ let source_of_string s =
         check pos len 4;
         let a = Array1.create float32 c_layout len in
         for i = 0 to len - 1 do
-          Array1.unsafe_set a i (Int32.float_of_bits (String.get_int32_le s (pos + (4 * i))))
+          Array1.unsafe_set a i
+            (Int32.float_of_bits (String.get_int32_le s (pos + (4 * i))))
         done;
         a);
     float64s =
@@ -157,7 +182,8 @@ let source_of_string s =
         check pos len 8;
         let a = Array1.create float64 c_layout len in
         for i = 0 to len - 1 do
-          Array1.unsafe_set a i (Int64.float_of_bits (String.get_int64_le s (pos + (8 * i))))
+          Array1.unsafe_set a i
+            (Int64.float_of_bits (String.get_int64_le s (pos + (8 * i))))
         done;
         a);
   }
@@ -168,21 +194,30 @@ type t = { src : source; entries : entry list }
 let read ?(older = "") ~magic ~version src =
   if src.length < header_len then fail "truncated header (%d bytes)" src.length;
   let h = src.sub_string ~pos:0 ~len:header_len in
-  if not (String.equal (String.sub h 0 8) magic) then fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
+  if not (String.equal (String.sub h 0 8) magic) then
+    fail "bad magic %S (expected %S)" (String.sub h 0 8) magic;
   let v = Int32.to_int (String.get_int32_le h 8) in
-  if v < version && not (String.equal older "") then fail "format version %d, older than %d: %s" v version older;
+  if v < version && not (String.equal older "") then
+    fail "format version %d, older than %d: %s" v version older;
   if v <> version then fail "unsupported version %d (expected %d)" v version;
   let n = Int32.to_int (String.get_int32_le h 12) in
   let file_len = Int64.to_int (String.get_int64_le h 16) in
-  if file_len > src.length then fail "truncated file: %d bytes of %d" src.length file_len;
-  if file_len < src.length then fail "trailing bytes after the declared length %d" file_len;
-  if n < 0 || header_len + (n * entry_len) > file_len then fail "truncated section table";
+  if file_len > src.length then
+    fail "truncated file: %d bytes of %d" src.length file_len;
+  if file_len < src.length then
+    fail "trailing bytes after the declared length %d" file_len;
+  if n < 0 || header_len + (n * entry_len) > file_len then
+    fail "truncated section table";
   let table = src.sub_string ~pos:header_len ~len:(n * entry_len) in
   let entries =
     List.init n (fun k ->
         let e = k * entry_len in
         let raw = String.sub table e name_len in
-        let name = match String.index_opt raw '\000' with Some i -> String.sub raw 0 i | None -> raw in
+        let name =
+          match String.index_opt raw '\000' with
+          | Some i -> String.sub raw 0 i
+          | None -> raw
+        in
         let code = Int32.to_int (String.get_int32_le table (e + 24)) in
         let dtype =
           match dtype_of_code code with
@@ -191,23 +226,26 @@ let read ?(older = "") ~magic ~version src =
         in
         let offset = Int64.to_int (String.get_int64_le table (e + 32)) in
         let count = Int64.to_int (String.get_int64_le table (e + 40)) in
-        if offset mod 64 <> 0 then fail "section %s: payload not aligned on 64 bytes" name;
-        if count < 0 || offset < 0 || offset > file_len || count > (file_len - offset) / dtype_size dtype then
-          fail "section %s: payload out of the file" name;
+        if offset mod 64 <> 0 then
+          fail "section %s: payload not aligned on 64 bytes" name;
+        if
+          count < 0 || offset < 0 || offset > file_len
+          || count > (file_len - offset) / dtype_size dtype
+        then fail "section %s: payload out of the file" name;
         { name; dtype; offset; count })
   in
   { src; entries }
 
 let entries t = t.entries
 let find t name = List.find_opt (fun e -> String.equal e.name name) t.entries
-
 let dtype_equal a b = dtype_code a = dtype_code b
 
 let get t name dtype =
   match find t name with
   | None -> fail "missing section %s" name
   | Some e when not (dtype_equal e.dtype dtype) ->
-      fail "section %s: element type %s, expected %s" name (dtype_name e.dtype) (dtype_name dtype)
+      fail "section %s: element type %s, expected %s" name (dtype_name e.dtype)
+        (dtype_name dtype)
   | Some e -> e
 
 let bytes t name =
@@ -236,9 +274,11 @@ let f64s t name =
 
 let sub_source src ~pos ~len =
   if pos < 0 || len < 0 || pos + len > src.length || pos mod 64 <> 0 then
-    fail "sub-source %d+%d out of the source (%d bytes) or not aligned on 64" pos len src.length;
+    fail "sub-source %d+%d out of the source (%d bytes) or not aligned on 64"
+      pos len src.length;
   let inside p l size =
-    if p < 0 || l < 0 || p > len || l > (len - p) / size then fail "range %d+%d*%d out of the sub-source (%d bytes)" p l size len
+    if p < 0 || l < 0 || p > len || l > (len - p) / size then
+      fail "range %d+%d*%d out of the sub-source (%d bytes)" p l size len
   in
   {
     length = len;

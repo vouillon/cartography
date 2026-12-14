@@ -96,9 +96,9 @@ module Rel_tags : sig
   val value : string E.t
 end
 
-(** The header of the PBF file, as one row (written by {!Osm_base.load}; databases loaded
-    before it existed have no such table). The bounding box is in nanodegrees, as in the
-    file; a field the file does not give is null. *)
+(** The header of the PBF file, as one row (written by {!Osm_base.load};
+    databases loaded before it existed have no such table). The bounding box is
+    in nanodegrees, as in the file; a field the file does not give is null. *)
 module Header : sig
   val path : string
   val def : Table.def

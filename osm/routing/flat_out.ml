@@ -1,6 +1,11 @@
 open Bigarray
 
-type section = { name : string; dtype : int; count : int; write : Out_channel.t -> unit }
+type section = {
+  name : string;
+  dtype : int;
+  count : int;
+  write : Out_channel.t -> unit;
+}
 
 let header_len = 32
 let entry_len = 48
@@ -21,7 +26,8 @@ type planned = {
 }
 
 let plan ~magic ~version specs =
-  if String.length magic <> 8 then invalid_arg "Flat_out.write: magic must be 8 bytes";
+  if String.length magic <> 8 then
+    invalid_arg "Flat_out.write: magic must be 8 bytes";
   List.iter
     (fun (name, _, _) ->
       if String.length name = 0 || String.length name > 24 then
@@ -60,7 +66,10 @@ let plan ~magic ~version specs =
   { header = h; offsets; lengths; file_len }
 
 let write oc ~magic ~version sections =
-  let p = plan ~magic ~version (List.map (fun s -> (s.name, s.dtype, s.count)) sections) in
+  let p =
+    plan ~magic ~version
+      (List.map (fun s -> (s.name, s.dtype, s.count)) sections)
+  in
   Out_channel.output_bytes oc p.header;
   let pos = ref (Bytes.length p.header) in
   List.iteri
@@ -70,7 +79,9 @@ let write oc ~magic ~version sections =
       let start = Out_channel.pos oc in
       s.write oc;
       if Int64.to_int (Out_channel.pos oc) - Int64.to_int start <> len then
-        invalid_arg (Printf.sprintf "Flat_out.write: section %s: wrong payload length" s.name);
+        invalid_arg
+          (Printf.sprintf "Flat_out.write: section %s: wrong payload length"
+             s.name);
       pos := off + len)
     sections;
   p.file_len
@@ -92,7 +103,9 @@ let encoded n ~size set oc =
   done
 
 let ints_u32 a oc =
-  encoded (Array.length a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Int32.of_int (Array.unsafe_get a i))) oc
+  encoded (Array.length a) ~size:4
+    (fun b o i -> Bytes.set_int32_le b o (Int32.of_int (Array.unsafe_get a i)))
+    oc
 
 let stream_ba_raw n ~size a oc =
   let b = Bytes.create block in
@@ -108,22 +121,29 @@ let stream_ba_raw n ~size a oc =
 
 let int32s (a : (int32, int32_elt, c_layout) Array1.t) oc =
   if not Sys.big_endian then stream_ba_raw (Array1.dim a) ~size:4 a oc
-  else encoded (Array1.dim a) ~size:4 (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i)) oc
+  else
+    encoded (Array1.dim a) ~size:4
+      (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i))
+      oc
 
 let int64s_u32 (a : (int64, int64_elt, c_layout) Array1.t) oc =
   encoded (Array1.dim a) ~size:4
-    (fun b o i -> Bytes.set_int32_le b o (Int64.to_int32 (Array1.unsafe_get a i)))
+    (fun b o i ->
+      Bytes.set_int32_le b o (Int64.to_int32 (Array1.unsafe_get a i)))
     oc
 
 let float32s (a : (float, float32_elt, c_layout) Array1.t) oc =
   if not Sys.big_endian then stream_ba_raw (Array1.dim a) ~size:4 a oc
   else
     encoded (Array1.dim a) ~size:4
-      (fun b o i -> Bytes.set_int32_le b o (Int32.bits_of_float (Array1.unsafe_get a i)))
+      (fun b o i ->
+        Bytes.set_int32_le b o (Int32.bits_of_float (Array1.unsafe_get a i)))
       oc
 
 let floats_f64 a oc =
-  encoded (Array.length a) ~size:8 (fun b o i -> Bytes.set_int64_le b o (Int64.bits_of_float a.(i))) oc
+  encoded (Array.length a) ~size:8
+    (fun b o i -> Bytes.set_int64_le b o (Int64.bits_of_float a.(i)))
+    oc
 
 let string s oc = Out_channel.output_string oc s
 

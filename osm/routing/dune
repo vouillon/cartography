@@ -2,4 +2,14 @@
  (name osm_routing)
  (flags
   (:standard -open Prelude -alert ++poly))
- (libraries prelude engine engine_buffer engine_core engine_plan engine_pool engine_kernels osm_base spatial map_format))
+ (libraries
+  prelude
+  engine
+  engine_buffer
+  engine_core
+  engine_plan
+  engine_pool
+  engine_kernels
+  osm_base
+  spatial
+  map_format))

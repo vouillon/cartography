@@ -12,16 +12,19 @@ let columns_length (cols : Column.any array) =
 
 let i32_zone = Some (Int64.of_int32 Int32.min_int, Int64.of_int32 Int32.max_int)
 
-let is_i32_col (Column.Any c) = match Column.data c with Column.Ints32 _ -> true | _ -> false
+let is_i32_col (Column.Any c) =
+  match Column.data c with Column.Ints32 _ -> true | _ -> false
 
 (* Chunks on disk: all columns of a store are multiplexed sequentially into ONE run file
    managed by [Scratch.writer] (bounded open-FD pool while writing, single [mmap] VMA and
    zero open FDs while reading). Dictionaries stay in memory per chunk and column so
    strings are spilled as codes and read back with the same dictionary, never recoded. *)
 type chunk_meta = {
-  offsets : int array;  (** Word offset of each column's page in the run file. *)
+  offsets : int array;
+      (** Word offset of each column's page in the run file. *)
   word_lens : int array;  (** Word length of each column's page. *)
-  is_i32 : bool array;  (** Whether the column was stored as [Ints32] (for zero-copy decode). *)
+  is_i32 : bool array;
+      (** Whether the column was stored as [Ints32] (for zero-copy decode). *)
   dicts : Dict.t option array;
   rows : int;
 }
@@ -31,10 +34,12 @@ type disk = {
   writer : Scratch.writer;
   scratch_buf : Words.t;  (** Reused for single-piece serial writes. *)
   mutable written : int;  (** Total 64-bit words written to [path]. *)
-  mutable words : Engine_buffer.int64s option;  (** Mapped run file once closed. *)
+  mutable words : Engine_buffer.int64s option;
+      (** Mapped run file once closed. *)
   mutable chunks : chunk_meta list;  (** Per chunk, in reverse. *)
   mutable chunks_arr : chunk_meta array;
-  mutable firsts : Column.any array list;  (** Per chunk 1-row key snapshots, in reverse. *)
+  mutable firsts : Column.any array list;
+      (** Per chunk 1-row key snapshots, in reverse. *)
   mutable firsts_arr : Column.any array array;
   mutable count : int;
   mutable bytes : int;
@@ -46,13 +51,15 @@ type t = {
   first_keys : int list;
   mutable mem : Column.any array list;  (** In reverse. *)
   mutable mem_arr : Column.any array array;  (** [mem] in order, once closed. *)
-  mutable mem_firsts : Column.any array list;  (** Per [mem] chunk, in reverse. *)
+  mutable mem_firsts : Column.any array list;
+      (** Per [mem] chunk, in reverse. *)
   mutable mem_firsts_arr : Column.any array array;
   mutable mem_bytes : int;
   mutable disk : disk option;
   mutable rows : int;
   mutable closed : bool;
-  source : (Table.t * int list) option;  (** A stored table's chunks, for {!of_table}. *)
+  source : (Table.t * int list) option;
+      (** A stored table's chunks, for {!of_table}. *)
 }
 
 let create ?(first_keys = []) scratch types =
@@ -129,7 +136,9 @@ let disk t =
 let disk_chunk_bytes = 1 lsl 20
 
 let capture_first keys (cols : Column.any array) =
-  let copy p = match cols.(p) with Column.Any c -> Column.Any (Column.gather c [| 0 |]) in
+  let copy p =
+    match cols.(p) with Column.Any c -> Column.Any (Column.gather c [| 0 |])
+  in
   match keys with
   | [] -> [||]
   | k0 :: rest ->
@@ -173,7 +182,9 @@ let write_piece t d (cols : Column.any array) =
       for j = 0 to ncols - 1 do
         let (Column.Any c) = Array.unsafe_get cols j in
         Words.clear buf;
-        ignore (Page.encode_with_stats ~fast:true buf c : int * (int64 * int64) option);
+        ignore
+          (Page.encode_with_stats ~fast:true buf c
+            : int * (int64 * int64) option);
         let n = Words.length buf in
         Array.unsafe_set offsets j d.written;
         Array.unsafe_set word_lens j n;
@@ -204,7 +215,11 @@ let split_pieces (cols : Column.any array) =
     let acc = ref [] and pos = ref 0 in
     while !pos < n do
       let len = min per (n - !pos) in
-      acc := Array.map (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len)) cols :: !acc;
+      acc :=
+        Array.map
+          (fun (Column.Any c) -> Column.Any (Column.sub c ~pos:!pos ~len))
+          cols
+        :: !acc;
       pos := !pos + len
     done;
     List.rev !acc
@@ -237,11 +252,15 @@ let spill t =
         let free_bufs : Words.t array Queue.t = Queue.create () in
         let acquire () =
           Mutex.protect free_lock (fun () ->
-              if Queue.is_empty free_bufs then Array.init ncols (fun _ -> Words.create ())
+              if Queue.is_empty free_bufs then
+                Array.init ncols (fun _ -> Words.create ())
               else Queue.pop free_bufs)
         in
-        let release bufs = Mutex.protect free_lock (fun () -> Queue.push bufs free_bufs) in
-        Engine_pool.Pool.map_ordered ~n:np ~window:(Engine_pool.Pool.domains ())
+        let release bufs =
+          Mutex.protect free_lock (fun () -> Queue.push bufs free_bufs)
+        in
+        Engine_pool.Pool.map_ordered ~n:np
+          ~window:(Engine_pool.Pool.domains ())
           (fun k ->
             let cols = Array.unsafe_get pieces k in
             let bufs = acquire () in
@@ -249,7 +268,9 @@ let spill t =
               let (Column.Any c) = Array.unsafe_get cols j in
               let buf = Array.unsafe_get bufs j in
               Words.clear buf;
-              ignore (Page.encode_with_stats ~fast:true buf c : int * (int64 * int64) option)
+              ignore
+                (Page.encode_with_stats ~fast:true buf c
+                  : int * (int64 * int64) option)
             done;
             bufs)
           (fun k bufs ->
@@ -347,7 +368,8 @@ let chunk_lengths t =
   | Some (table, _) ->
       let n = Table.chunk_count table in
       Array.init n (fun i ->
-          (if i + 1 < n then Table.chunk_start table (i + 1) else Table.length table)
+          (if i + 1 < n then Table.chunk_start table (i + 1)
+           else Table.length table)
           - Table.chunk_start table i)
   | None ->
       let disk =
@@ -371,7 +393,11 @@ let no_dict = Dict.create ()
 
 let decode_col t d (meta : chunk_meta) j =
   let (Type.Any ty) = Array.unsafe_get t.types j in
-  let dict = match Array.unsafe_get meta.dicts j with Some dict -> dict | None -> no_dict in
+  let dict =
+    match Array.unsafe_get meta.dicts j with
+    | Some dict -> dict
+    | None -> no_dict
+  in
   let zone = if Array.unsafe_get meta.is_i32 j then i32_zone else None in
   let words = Option.get d.words in
   Column.Any
@@ -390,7 +416,8 @@ let read t i =
   | None ->
       close t;
       let disk = disk_chunks t in
-      if i < disk then read_disk t (Option.get t.disk) i else t.mem_arr.(i - disk)
+      if i < disk then read_disk t (Option.get t.disk) i
+      else t.mem_arr.(i - disk)
 
 (* Chunk [i] is held in memory by the store (reading it decodes nothing). *)
 let resident t i =
@@ -406,7 +433,9 @@ let read_columns t i positions =
   match t.source with
   | Some (table, columns) ->
       let columns = Array.of_list columns in
-      Table.read_chunk ~columns:(Array.to_list (Array.map (fun p -> columns.(p)) positions)) table i
+      Table.read_chunk
+        ~columns:(Array.to_list (Array.map (fun p -> columns.(p)) positions))
+        table i
   | None ->
       close t;
       let disk = disk_chunks t in
@@ -457,7 +486,10 @@ let to_columns t =
   if n = 1 then read t 0
   else
     let builders =
-      Array.map (fun (Type.Any ty) -> Column.Builder.Any (Column.Builder.create ~capacity:t.rows ty)) t.types
+      Array.map
+        (fun (Type.Any ty) ->
+          Column.Builder.Any (Column.Builder.create ~capacity:t.rows ty))
+        t.types
     in
     let first = ref true in
     iter t (fun cols ->
@@ -468,18 +500,23 @@ let to_columns t =
             (fun j (Column.Any c) ->
               builders.(j) <-
                 Column.Builder.Any
-                  (Column.Builder.create ~capacity:t.rows ?dict:(Column.dict c) (Column.ty c)))
+                  (Column.Builder.create ~capacity:t.rows ?dict:(Column.dict c)
+                     (Column.ty c)))
             cols
         end;
         Array.iteri
           (fun j (Column.Builder.Any b) ->
-            Column.Builder.append b (Column.cast (Column.Builder.ty b) cols.(j)) ~pos:0
-              ~len:(columns_length cols))
+            Column.Builder.append b
+              (Column.cast (Column.Builder.ty b) cols.(j))
+              ~pos:0 ~len:(columns_length cols))
           builders);
-    Array.map (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b)) builders
+    Array.map
+      (fun (Column.Builder.Any b) -> Column.Any (Column.Builder.finish b))
+      builders
 
 let first_keys t ~keys =
-  if List.is_empty keys || not (List.equal Int.equal t.first_keys keys) then None
+  if List.is_empty keys || not (List.equal Int.equal t.first_keys keys) then
+    None
   else begin
     close t;
     let disk = disk_chunks t in

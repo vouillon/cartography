@@ -1,5 +1,15 @@
 (library
  (name engine_db)
  (flags
-  (:standard -open Prelude -open Engine_core -open Engine_plan -open Engine_storage -alert ++poly))
+  (:standard
+   -open
+   Prelude
+   -open
+   Engine_core
+   -open
+   Engine_plan
+   -open
+   Engine_storage
+   -alert
+   ++poly))
  (libraries prelude engine_core engine_plan engine_exec engine_storage unix))

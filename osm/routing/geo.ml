@@ -9,7 +9,8 @@ let distance_m lon1 lat1 lon2 lat2 =
 
 let length_dm lons lats =
   let rec go acc = function
-    | (x1, y1) :: ((x2, y2) :: _ as rest) -> go (acc +. distance_m x1 y1 x2 y2) rest
+    | (x1, y1) :: ((x2, y2) :: _ as rest) ->
+        go (acc +. distance_m x1 y1 x2 y2) rest
     | _ -> acc
   in
   Float.to_int (Float.round (go 0. (List.combine lons lats) *. 10.))
@@ -18,7 +19,10 @@ let length_dm_arrays lons lats =
   let n = min (Array.length lons) (Array.length lats) in
   let acc = ref 0. in
   for i = 0 to n - 2 do
-    acc := !acc +. distance_m (Array.unsafe_get lons i) (Array.unsafe_get lats i)
-                     (Array.unsafe_get lons (i + 1)) (Array.unsafe_get lats (i + 1))
+    acc :=
+      !acc
+      +. distance_m (Array.unsafe_get lons i) (Array.unsafe_get lats i)
+           (Array.unsafe_get lons (i + 1))
+           (Array.unsafe_get lats (i + 1))
   done;
   Float.to_int (Float.round (!acc *. 10.))

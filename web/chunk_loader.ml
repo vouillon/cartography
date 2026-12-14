@@ -3,17 +3,23 @@ open Map_format
 module Lru = Chunk_policy.Lru
 module Int_tbl = Hashtbl.Make (Int)
 
-let now () = Js.to_float (Performance.performance##now)
+let now () = Js.to_float Performance.performance##now
 
 (* [Stale]: the bytes the server sent do not hash to the manifest's (the map was
    regenerated since the manifest was read): never drawn, not fetched again (until the
    page is reloaded with the new manifest). *)
-type state = Absent | Loading | Loaded of Chunk_renderer.chunk | Labels of Map_labels.t | Stale
+type state =
+  | Absent
+  | Loading
+  | Loaded of Chunk_renderer.chunk
+  | Labels of Map_labels.t
+  | Stale
 
 type request = {
   range : int Chunk_policy.range;
   abort : unit -> unit;
-  stored : bool;  (** A read from the offline store (one chunk), not an HTTP request. *)
+  stored : bool;
+      (** A read from the offline store (one chunk), not an HTTP request. *)
   mutable status : int;  (** 0 in flight, 1 done, 2 aborted, 3 failed *)
   started : float;  (** [now ()] when made. *)
 }
@@ -74,7 +80,12 @@ type stats = {
 }
 
 (* A chunk received, waiting for its turn to be read and uploaded ([budget]). *)
-type pending = { p_chunk : int; p_buf : Typed_array.arrayBuffer Js.t; p_src : Container.source; p_pos : int }
+type pending = {
+  p_chunk : int;
+  p_buf : Typed_array.arrayBuffer Js.t;
+  p_src : Container.source;
+  p_pos : int;
+}
 
 type t = {
   m : Map_manifest.t;
@@ -94,9 +105,13 @@ type t = {
   mutable tier : int option;
   mutable view : Map_chunk.box;
   mutable wanted : bool array;
-  mutable visible : int list;  (** Of the current tier, in the view (no margin). *)
-  mutable label_view : int list;  (** Label chunks of the current tier, in the view (margin). *)
-  mutable label_tiers_on : int list;  (** The label tiers loaded: the current tier's own, and its label sets from their zoom. *)
+  mutable visible : int list;
+      (** Of the current tier, in the view (no margin). *)
+  mutable label_view : int list;
+      (** Label chunks of the current tier, in the view (margin). *)
+  mutable label_tiers_on : int list;
+      (** The label tiers loaded: the current tier's own, and its label sets
+          from their zoom. *)
   mutable label_set : (int * Map_labels.t) list option;
   mutable drawn : Chunk_renderer.chunk list list;
   mutable fallback : int;
@@ -111,27 +126,35 @@ type t = {
   mutable decode_max_ms : float;
   mutable timings : timing list;
   mutable deliveries : delivery list;
-  budget : float option;  (** ms of chunk reading and uploading per frame ({!update}). *)
+  budget : float option;
+      (** ms of chunk reading and uploading per frame ({!update}). *)
   mutable queue : pending list;  (** In the order received. *)
   mutable spent : float;  (** Of the budget, since the last {!update}. *)
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
   store : Store.t option;
   pages : Map_pages.t;
-  mutable pages_ok : bool;  (** The pages of the current tier's view are loaded. *)
-  mutable label_pages_ok : bool;  (** And those of its label chunks (with the margin). *)
-  mutable wide_pages_ok : bool;  (** Every page the view wants (the margin, tier 0, labels) is loaded. *)
-  retry_at : float array;  (** A chunk whose fetch failed waits until then (ms, [now ()]). *)
+  mutable pages_ok : bool;
+      (** The pages of the current tier's view are loaded. *)
+  mutable label_pages_ok : bool;
+      (** And those of its label chunks (with the margin). *)
+  mutable wide_pages_ok : bool;
+      (** Every page the view wants (the margin, tier 0, labels) is loaded. *)
+  retry_at : float array;
+      (** A chunk whose fetch failed waits until then (ms, [now ()]). *)
   failures : int array;  (** Consecutive failed fetches of a chunk. *)
   mutable store_hits : int;
   mutable store_bytes : float;
   mutable stale : int;
   mutable inflating : int;  (** Label chunks of format 2 being inflated. *)
-  mutable generation : int;  (** Incremented by {!reset}: an inflation of before is dropped. *)
+  mutable generation : int;
+      (** Incremented by {!reset}: an inflation of before is dropped. *)
 }
 
-let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6) ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1) ?(hysteresis = 0.3)
-    ?budget ?(check = false) ?store ~pages renderer (m : Map_manifest.t) ~data_url ~on_change =
+let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
+    ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1)
+    ?(hysteresis = 0.3) ?budget ?(check = false) ?store ~pages renderer
+    (m : Map_manifest.t) ~data_url ~on_change =
   let n = Array.length m.chunks in
   Map_pages.on_load pages (fun _ -> on_change ());
   Chunk_renderer.set_check_uploads renderer check;
@@ -193,21 +216,32 @@ let manifest t = t.m
 let set_tier t k = t.forced <- k
 let set_labels t b = t.labels_on <- b
 let set_limit t l = t.limit <- l
-let loaded t i = match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
+
+let loaded t i =
+  match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
+
 let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
 let current_tier t = Option.value t.tier ~default:0
 let key t i = Store.map_key t.m.content_hash t.m.chunks.(i).hash
 
 let view_box (cam : Camera.t) ~margin =
   let s = Camera.pixels_per_unit cam in
-  let hw = cam.width /. 2. /. s *. (1. +. (2. *. margin)) and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
-  { Map_chunk.min_x = cam.cx -. hw; min_y = cam.cy -. hh; max_x = cam.cx +. hw; max_y = cam.cy +. hh }
+  let hw = cam.width /. 2. /. s *. (1. +. (2. *. margin))
+  and hh = cam.height /. 2. /. s *. (1. +. (2. *. margin)) in
+  {
+    Map_chunk.min_x = cam.cx -. hw;
+    min_y = cam.cy -. hh;
+    max_x = cam.cx +. hw;
+    max_y = cam.cy +. hh;
+  }
 
 (* ---- Eviction ---- *)
 
 let drawn_set t =
   let h = Int_tbl.create 64 in
-  List.iter (List.iter (fun c -> Int_tbl.replace h (Chunk_renderer.index c) ())) t.drawn;
+  List.iter
+    (List.iter (fun c -> Int_tbl.replace h (Chunk_renderer.index c) ()))
+    t.drawn;
   h
 
 let evict t =
@@ -225,7 +259,10 @@ let evict t =
       | _ -> Lru.remove t.lru i)
     (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
          t.wanted.(i) || Int_tbl.mem drawn i
-         || match t.label_set with Some l -> List.exists (fun (j, _) -> j = i) l | None -> false))
+         ||
+         match t.label_set with
+         | Some l -> List.exists (fun (j, _) -> j = i) l
+         | None -> false))
 
 (* ---- Fetching ---- *)
 
@@ -233,7 +270,8 @@ let evict t =
 let store_reads = 16
 
 let error_text e : string =
-  Js.to_string (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
+  Js.to_string
+    (Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |])
 
 let finish t r status =
   r.status <- status;
@@ -246,7 +284,10 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
   let e = t.m.chunks.(i) in
   t.failures.(i) <- 0;
   let t0 = now () in
-  let read_ms = ref 0. and decode_ms = ref 0. and check_ms = ref 0. and triangles = ref 0 in
+  let read_ms = ref 0.
+  and decode_ms = ref 0.
+  and check_ms = ref 0.
+  and triangles = ref 0 in
   let len = e.prefix in
   let sub () = Container.sub_source src ~pos ~len in
   (* The geometry prefix as the manifest describes it: its length, points and features
@@ -254,11 +295,18 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
   let head src =
     let h = Map_chunk_v3.read_head src in
     let n = Map_chunk_v3.geometry_length src in
-    if n <> len || Map_chunk_v3.points h <> e.points || Map_chunk_v3.features h <> e.features then
+    if
+      n <> len
+      || Map_chunk_v3.points h <> e.points
+      || Map_chunk_v3.features h <> e.features
+    then
       raise
         (Container.Format_error
-           (Printf.sprintf "geometry prefix of %d bytes, %d points and %d features; the manifest says %d, %d and %d" n
-              (Map_chunk_v3.points h) (Map_chunk_v3.features h) len e.points e.features));
+           (Printf.sprintf
+              "geometry prefix of %d bytes, %d points and %d features; the \
+               manifest says %d, %d and %d"
+              n (Map_chunk_v3.points h) (Map_chunk_v3.features h) len e.points
+              e.features));
     h
   in
   let timed = ref true in
@@ -279,7 +327,10 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
              Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
          | n, p ->
              timed := false;
-             let z = new%js Typed_array.uint8Array_fromBuffer (buf##slice (pos + p) (pos + len)) in
+             let z =
+               new%js Typed_array.uint8Array_fromBuffer
+                 (buf##slice (pos + p) (pos + len))
+             in
              let generation = t.generation in
              let t1 = now () in
              t.inflating <- t.inflating + 1;
@@ -290,7 +341,8 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                let first = !pending in
                if first then t.inflating <- t.inflating - 1;
                pending := false;
-               first && generation = t.generation && match t.states.(i) with Loading -> true | _ -> false
+               first && generation = t.generation
+               && match t.states.(i) with Loading -> true | _ -> false
              in
              let failed msg =
                t.states.(i) <- Absent;
@@ -302,7 +354,11 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                    let t2 = now () in
                    if finish () then begin
                      (match
-                        let l = Map_labels.read_body_v2 ?icons:(Map_manifest.icons_of_classes t.m) body in
+                        let l =
+                          Map_labels.read_body_v2
+                            ?icons:(Map_manifest.icons_of_classes t.m)
+                            body
+                        in
                         Map_manifest.check_labels t.m i l;
                         l
                       with
@@ -352,7 +408,9 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
         only, then points and triangles in one call (upload_v3); with the OCaml one
         (decoder=ocaml, the fallback and the oracle), converted to format 2 (without its
         metadata, not fetched). *)
-     let wasm_v3 = if t.m.chunk_format = 3 then Chunk_renderer.wasm t.renderer else None in
+     let wasm_v3 =
+       if t.m.chunk_format = 3 then Chunk_renderer.wasm t.renderer else None
+     in
      match
        match wasm_v3 with
        | Some w -> `Head (head (sub ()), w)
@@ -374,8 +432,11 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
            | `Chunk (c, raw) ->
                triangles := Map_chunk.triangle_count c;
                (* Format 2: the points section viewed in the fetched bytes. *)
-               t.zero_copy <- Option.is_some (Pack_source.shares_buffer buf c.points);
-               Chunk_renderer.upload ?raw:(if raw then Some (buf, pos, len) else None) t.renderer ~index:i c
+               t.zero_copy <-
+                 Option.is_some (Pack_source.shares_buffer buf c.points);
+               Chunk_renderer.upload
+                 ?raw:(if raw then Some (buf, pos, len) else None)
+                 t.renderer ~index:i c
          with
          | g ->
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
@@ -389,29 +450,30 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          t.states.(i) <- Absent;
          Gl.report (Printf.sprintf "chunk %d: %s" i msg));
   if !timed then begin
-  let dt = now () -. t0 in
-  t.uploads <- t.uploads + 1;
-  t.upload_ms <- t.upload_ms +. dt;
-  t.upload_max_ms <- Float.max t.upload_max_ms dt;
-  t.decode_ms <- t.decode_ms +. !decode_ms;
-  t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
-  t.timings <-
-    {
-      chunk = i;
-      length = len;
-      triangles = !triangles;
-      read_ms = !read_ms;
-      decode_ms = !decode_ms;
-      upload_ms = dt -. !read_ms -. !decode_ms;
-      check_ms = !check_ms;
-      at = t0;
-      nth;
-    }
-    :: t.timings
+    let dt = now () -. t0 in
+    t.uploads <- t.uploads + 1;
+    t.upload_ms <- t.upload_ms +. dt;
+    t.upload_max_ms <- Float.max t.upload_max_ms dt;
+    t.decode_ms <- t.decode_ms +. !decode_ms;
+    t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
+    t.timings <-
+      {
+        chunk = i;
+        length = len;
+        triangles = !triangles;
+        read_ms = !read_ms;
+        decode_ms = !decode_ms;
+        upload_ms = dt -. !read_ms -. !decode_ms;
+        check_ms = !check_ms;
+        at = t0;
+        nth;
+      }
+      :: t.timings
   end
 
 let meets (a : Map_chunk.box) (b : Map_chunk.box) =
-  a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y && b.min_y <=. a.max_y
+  a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y
+  && b.min_y <=. a.max_y
 
 (* The next chunk of the queue: without a budget, the first received; with one, the
    first received of those meeting the view (no margin), else the first. *)
@@ -420,7 +482,10 @@ let take t =
   | [] -> None
   | first :: rest -> (
       let in_view p = meets t.m.chunks.(p.p_chunk).box t.view in
-      match if Option.is_none t.budget || in_view first then None else List.find_opt in_view rest with
+      match
+        if Option.is_none t.budget || in_view first then None
+        else List.find_opt in_view rest
+      with
       | None ->
           t.queue <- rest;
           Some first
@@ -446,7 +511,8 @@ let drain t =
                 let t0 = now () in
                 receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos ~nth:!n;
                 incr n;
-                if Option.is_some t.budget then t.spent <- t.spent +. (now () -. t0)
+                if Option.is_some t.budget then
+                  t.spent <- t.spent +. (now () -. t0)
               end
               else t.states.(p.p_chunk) <- Absent;
             go ())
@@ -454,16 +520,22 @@ let drain t =
   go ();
   !n
 
-let enqueue t i buf src ~pos = t.queue <- t.queue @ [ { p_chunk = i; p_buf = buf; p_src = src; p_pos = pos } ]
+let enqueue t i buf src ~pos =
+  t.queue <-
+    t.queue @ [ { p_chunk = i; p_buf = buf; p_src = src; p_pos = pos } ]
 
 (* A whole answer (no store): every chunk read in place from the response. *)
 let receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole =
   let src = Pack_source.of_array_buffer buf in
   let base = if whole then 0. else r.range.first in
-  List.iter (fun i -> enqueue t i buf src ~pos:(int_of_float (t.m.chunks.(i).offset -. base))) r.range.items
+  List.iter
+    (fun i ->
+      enqueue t i buf src ~pos:(int_of_float (t.m.chunks.(i).offset -. base)))
+    r.range.items
 
 (* One chunk in a buffer of its own (from the store, or cut out and checked by it). *)
-let receive_own t i (buf : Typed_array.arrayBuffer Js.t) = enqueue t i buf (Pack_source.of_array_buffer buf) ~pos:0
+let receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
+  enqueue t i buf (Pack_source.of_array_buffer buf) ~pos:0
 
 (* A failed fetch: the chunk waits 1 s, then 2, 4... up to 30 s before it is asked again
    (offline, every update would otherwise ask again at once, and report again). *)
@@ -477,41 +549,63 @@ let back_off t items =
       t.retry_at.(i) <- now () +. d;
       delay := Float.min !delay d)
     items;
-  ignore (Dom_html.window##setTimeout (Js.wrap_callback (fun () -> t.on_change ())) (Js.float (!delay +. 10.)))
+  ignore
+    (Dom_html.window##setTimeout
+       (Js.wrap_callback (fun () -> t.on_change ()))
+       (Js.float (!delay +. 10.)))
 
 let rec start t (range : int Chunk_policy.range) =
   match t.store with
   | Some store -> start_checked t store range
   | None ->
-  let controller = new%js Abort.controller in
-  let r = { range; abort = (fun () -> controller##abort); stored = false; status = 0; started = now () } in
-  List.iter (fun i -> t.states.(i) <- Loading) range.items;
-  t.live <- r :: t.live;
-  t.log <- r :: t.log;
-  let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-  init##.headers := Fetch.headers_of_list [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" range.first range.last) ];
-  init##.signal := controller##.signal;
-  ignore
-    (Fetch.fetch_with_init (Js.string t.data_url) init
-    |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
-        let status = resp##.status in
-        if status <> 206 && status <> 200 then
-          Promise.reject (Promise.error_of_exn (Failure (Printf.sprintf "%s: HTTP %d" t.data_url status)))
-        else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
-    |> Promise.map (fun (buf, whole) ->
-        if r.status = 0 then begin
-          finish t r 1;
-          t.fetched <- t.fetched +. float buf##.byteLength;
-          deliver t ~source:Network ~bytes:buf##.byteLength (fun () -> receive t r buf ~whole)
-        end)
-    |> Promise.catch (fun e -> failed t r e))
+      let controller = new%js Abort.controller in
+      let r =
+        {
+          range;
+          abort = (fun () -> controller##abort);
+          stored = false;
+          status = 0;
+          started = now ();
+        }
+      in
+      List.iter (fun i -> t.states.(i) <- Loading) range.items;
+      t.live <- r :: t.live;
+      t.log <- r :: t.log;
+      let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
+      init##.headers :=
+        Fetch.headers_of_list
+          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" range.first range.last) ];
+      init##.signal := controller##.signal;
+      ignore
+        (Fetch.fetch_with_init (Js.string t.data_url) init
+        |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
+            let status = resp##.status in
+            if status <> 206 && status <> 200 then
+              Promise.reject
+                (Promise.error_of_exn
+                   (Failure (Printf.sprintf "%s: HTTP %d" t.data_url status)))
+            else Promise.map (fun b -> (b, status = 200)) resp##arrayBuffer)
+        |> Promise.map (fun (buf, whole) ->
+            if r.status = 0 then begin
+              finish t r 1;
+              t.fetched <- t.fetched +. float buf##.byteLength;
+              deliver t ~source:Network ~bytes:buf##.byteLength (fun () ->
+                  receive t r buf ~whole)
+            end)
+        |> Promise.catch (fun e -> failed t r e))
 
 (* With the store: the worker fetches the range, checks every chunk (its geometry
    prefix) against its hash in the manifest, stores it, and sends each one in a buffer
    of its own. *)
 and start_checked t store (range : int Chunk_policy.range) =
-  let items = List.map (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix)) range.items in
-  let p, abort = Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last items in
+  let items =
+    List.map
+      (fun i -> (key t i, t.m.chunks.(i).offset, t.m.chunks.(i).prefix))
+      range.items
+  in
+  let p, abort =
+    Store.fetch store ~url:t.data_url ~first:range.first ~last:range.last items
+  in
   let r = { range; abort; stored = false; status = 0; started = now () } in
   List.iter (fun i -> t.states.(i) <- Loading) range.items;
   t.live <- r :: t.live;
@@ -526,12 +620,16 @@ and start_checked t store (range : int Chunk_policy.range) =
               List.iter2
                 (fun i (_, b) ->
                   match b with
-                  | Some buf -> if t.states.(i) == Loading then receive_own t i buf
+                  | Some buf ->
+                      if t.states.(i) == Loading then receive_own t i buf
                   | None ->
                       t.states.(i) <- Stale;
                       t.stale <- t.stale + 1;
                       Gl.report
-                        (Printf.sprintf "chunk %d: the bytes on the server differ from the manifest (the map was rebuilt: reload the page)" i))
+                        (Printf.sprintf
+                           "chunk %d: the bytes on the server differ from the \
+                            manifest (the map was rebuilt: reload the page)"
+                           i))
                 range.items res.chunks)
         end)
     |> Promise.catch (fun e -> failed t r e))
@@ -540,7 +638,9 @@ and failed t r e =
   if r.status = 0 then begin
     finish t r 3;
     back_off t r.range.items;
-    Gl.report (Printf.sprintf "fetching chunks %.0f-%.0f: %s" r.range.first r.range.last (error_text e))
+    Gl.report
+      (Printf.sprintf "fetching chunks %.0f-%.0f: %s" r.range.first r.range.last
+         (error_text e))
   end;
   (* An aborted request: [update] already reset its chunks, which may be loading
      again by now. *)
@@ -560,14 +660,34 @@ and deliver t ~source ~bytes receive =
   let t3 = now () in
   t.on_change ();
   t.deliveries <-
-    { at = t0; chunks; bytes; source; receive_ms = t1 -. t0; evict_ms = t2 -. t1; refill_ms = t3 -. t2; total_ms = now () -. t0 }
+    {
+      at = t0;
+      chunks;
+      bytes;
+      source;
+      receive_ms = t1 -. t0;
+      evict_ms = t2 -. t1;
+      refill_ms = t3 -. t2;
+      total_ms = now () -. t0;
+    }
     :: t.deliveries
 
 (* A chunk from the offline store; a miss (evicted meanwhile) goes back to the network. *)
 and start_stored t store i =
   let e = t.m.chunks.(i) in
   let r =
-    { range = { first = e.offset; last = e.offset +. float (e.prefix - 1); items = [ i ] }; abort = ignore; stored = true; status = 0; started = now () }
+    {
+      range =
+        {
+          first = e.offset;
+          last = e.offset +. float (e.prefix - 1);
+          items = [ i ];
+        };
+      abort = ignore;
+      stored = true;
+      status = 0;
+      started = now ();
+    }
   in
   t.states.(i) <- Loading;
   t.live <- r :: t.live;
@@ -589,7 +709,8 @@ and start_stored t store i =
         if r.status = 0 then begin
           finish t r 3;
           t.states.(i) <- Absent;
-          Gl.report (Printf.sprintf "store: reading chunk %d: %s" i (error_text e))
+          Gl.report
+            (Printf.sprintf "store: reading chunk %d: %s" i (error_text e))
         end;
         Promise.resolve ()))
 
@@ -600,15 +721,27 @@ and refill t =
   let stored = List.length t.live - net in
   let time = now () in
   let missing = ref [] in
-  Array.iteri (fun i w -> if w && t.states.(i) == Absent && t.retry_at.(i) <=. time then missing := i :: !missing) t.wanted;
+  Array.iteri
+    (fun i w ->
+      if w && t.states.(i) == Absent && t.retry_at.(i) <=. time then
+        missing := i :: !missing)
+    t.wanted;
   if not (List.is_empty !missing) then begin
-    let cx = (t.view.min_x +. t.view.max_x) /. 2. and cy = (t.view.min_y +. t.view.max_y) /. 2. in
+    let cx = (t.view.min_x +. t.view.max_x) /. 2.
+    and cy = (t.view.min_y +. t.view.max_y) /. 2. in
     let priority i =
       let b = t.m.chunks.(i).box in
-      let d = Float.hypot (((b.min_x +. b.max_x) /. 2.) -. cx) (((b.min_y +. b.max_y) /. 2.) -. cy) in
+      let d =
+        Float.hypot
+          (((b.min_x +. b.max_x) /. 2.) -. cx)
+          (((b.min_y +. b.max_y) /. 2.) -. cy)
+      in
       (* Tier 0 (the fallback), then label chunks (small; labels wait for all of the
          view's), then the rest; nearest first. *)
-      ((if Map_manifest.is_label_chunk t.m i then 1 else if Map_manifest.tier_of_chunk t.m i = 0 then 0 else 2), d)
+      ( (if Map_manifest.is_label_chunk t.m i then 1
+         else if Map_manifest.tier_of_chunk t.m i = 0 then 0
+         else 2),
+        d )
     in
     let compare_priority (a, ad) (b, bd) =
       let c = Int.compare a b in
@@ -637,10 +770,15 @@ and refill t =
     if net < t.max_in_flight && not (List.is_empty from_net) then begin
       let ranges =
         Chunk_policy.coalesce ~max_length:t.max_length ~max_gap:t.max_gap
-          (List.map (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).prefix, i)) from_net)
+          (List.map
+             (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).prefix, i))
+             from_net)
         |> List.map (fun (r : int Chunk_policy.range) ->
-               let min_priority p i = let q = priority i in if compare_priority p q <= 0 then p else q in
-               (List.fold_left min_priority (3, infinity) r.items, r))
+            let min_priority p i =
+              let q = priority i in
+              if compare_priority p q <= 0 then p else q
+            in
+            (List.fold_left min_priority (3, infinity) r.items, r))
         |> List.sort (fun (a, _) (b, _) -> compare_priority a b)
       in
       let n = ref net in
@@ -662,15 +800,23 @@ let tier_chunks t k box = Map_manifest.search t.m ~tier:k box
    of the label chunks of tier [k]; asked for, and the view waits for them to look
    for its chunks there. *)
 let request_pages t k ~view ~wide =
-  let missing labels k box = Map_manifest.missing_pages t.m ~labels ~tier:k box in
+  let missing labels k box =
+    Map_manifest.missing_pages t.m ~labels ~tier:k box
+  in
   let geometry = missing false k wide
-  and labels = if t.labels_on then List.concat_map (fun j -> missing true j wide) t.label_tiers_on else [] in
+  and labels =
+    if t.labels_on then
+      List.concat_map (fun j -> missing true j wide) t.label_tiers_on
+    else []
+  in
   let all = geometry @ missing false 0 view @ labels in
   t.wide_pages_ok <- List.is_empty all;
-  Map_pages.request t.pages all
-    ~on_error:(fun msg ->
+  Map_pages.request t.pages all ~on_error:(fun msg ->
       Gl.report msg;
-      ignore (Dom_html.window##setTimeout (Js.wrap_callback (fun () -> t.on_change ())) (Js.float (Map_pages.retry_delay t.pages +. 10.))));
+      ignore
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback (fun () -> t.on_change ()))
+           (Js.float (Map_pages.retry_delay t.pages +. 10.))));
   t.pages_ok <- List.is_empty (missing false k view);
   t.label_pages_ok <- List.is_empty labels
 
@@ -682,7 +828,8 @@ let schedule_slice t =
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () ->
               t.slice <- false;
-              if not (List.is_empty t.queue) then deliver t ~source:Queue ~bytes:0 ignore))
+              if not (List.is_empty t.queue) then
+                deliver t ~source:Queue ~bytes:0 ignore))
          (Js.float 0.))
   end
 
@@ -692,7 +839,9 @@ let update t (cam : Camera.t) =
   let k =
     match t.forced with
     | Some k -> k
-    | None -> Chunk_policy.choose_tier tiers ~current:t.tier ~hysteresis:t.hysteresis ~zoom:cam.zoom
+    | None ->
+        Chunk_policy.choose_tier tiers ~current:t.tier ~hysteresis:t.hysteresis
+          ~zoom:cam.zoom
   in
   t.tier <- Some k;
   (* The label tiers of tier [k]: its own, and its label sets (points of interest) from
@@ -701,7 +850,8 @@ let update t (cam : Camera.t) =
     List.filter
       (fun j ->
         let z = Map_manifest.label_tier_min_zoom t.m j in
-        z <=. 0. || cam.zoom >=. z || (List.memq j t.label_tiers_on && cam.zoom >=. z -. t.hysteresis))
+        z <=. 0. || cam.zoom >=. z
+        || (List.memq j t.label_tiers_on && cam.zoom >=. z -. t.hysteresis))
       (Map_manifest.label_tiers_of t.m ~tier:k);
   let view = view_box cam ~margin:0. in
   t.view <- view;
@@ -711,7 +861,11 @@ let update t (cam : Camera.t) =
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t k wide);
   List.iter (fun i -> wanted.(i) <- true) (tier_chunks t 0 view);
   let label_view =
-    if t.labels_on then List.concat_map (fun j -> Map_manifest.search_labels t.m ~tier:j wide) t.label_tiers_on else []
+    if t.labels_on then
+      List.concat_map
+        (fun j -> Map_manifest.search_labels t.m ~tier:j wide)
+        t.label_tiers_on
+    else []
   in
   List.iter (fun i -> wanted.(i) <- true) label_view;
   t.wanted <- wanted;
@@ -719,10 +873,16 @@ let update t (cam : Camera.t) =
   t.label_view <- label_view;
   (* The labels: a complete set, else the last one (kept as long as its tier is). *)
   (if t.label_pages_ok && List.for_all (loaded t) label_view then
-     t.label_set <- Some (List.filter_map (fun i -> match t.states.(i) with Labels l -> Some (i, l) | _ -> None) label_view)
+     t.label_set <-
+       Some
+         (List.filter_map
+            (fun i ->
+              match t.states.(i) with Labels l -> Some (i, l) | _ -> None)
+            label_view)
    else
      match t.label_set with
-     | Some ((i, _) :: _) when Map_manifest.tier_of_chunk t.m i <> k -> t.label_set <- None
+     | Some ((i, _) :: _) when Map_manifest.tier_of_chunk t.m i <> k ->
+         t.label_set <- None
      | _ -> ());
   (* Cancel what is no longer wanted. *)
   List.iter
@@ -730,7 +890,9 @@ let update t (cam : Camera.t) =
       if not (List.exists (fun i -> wanted.(i)) r.range.items) then begin
         finish t r 2;
         if not r.stored then t.aborted <- t.aborted + 1;
-        List.iter (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent) r.range.items;
+        List.iter
+          (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent)
+          r.range.items;
         r.abort ()
       end)
     t.live;
@@ -739,30 +901,32 @@ let update t (cam : Camera.t) =
   (* A tier is complete in the view when the pages there are loaded too (else the
      chunks found are only some of those there). *)
   let complete k' =
-    List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view) && List.for_all (loaded t) (tier_chunks t k' view)
+    List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view)
+    && List.for_all (loaded t) (tier_chunks t k' view)
   in
-  (if complete k then begin
-     t.drawn <- [ loaded_of t.visible ];
-     t.fallback <- -1
-   end
-   else begin
-     let others =
-       List.init (Array.length tiers) Fun.id
-       |> List.filter (fun j -> j <> k)
-       |> List.sort (fun a b ->
-           let c = compare (abs (a - k)) (abs (b - k)) in
-           if c <> 0 then c else
-             Bool.compare (a > k) (b > k))
-     in
-     match List.find_opt complete others with
-     | Some f ->
-         t.fallback <- f;
-         t.drawn <- [ loaded_of (tier_chunks t f view); loaded_of t.visible ]
-     | None ->
-         t.fallback <- -1;
-         t.drawn <- [ loaded_of t.visible ]
-   end);
-  List.iter (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c))) t.drawn;
+  if complete k then begin
+    t.drawn <- [ loaded_of t.visible ];
+    t.fallback <- -1
+  end
+  else begin
+    let others =
+      List.init (Array.length tiers) Fun.id
+      |> List.filter (fun j -> j <> k)
+      |> List.sort (fun a b ->
+          let c = compare (abs (a - k)) (abs (b - k)) in
+          if c <> 0 then c else Bool.compare (a > k) (b > k))
+    in
+    match List.find_opt complete others with
+    | Some f ->
+        t.fallback <- f;
+        t.drawn <- [ loaded_of (tier_chunks t f view); loaded_of t.visible ]
+    | None ->
+        t.fallback <- -1;
+        t.drawn <- [ loaded_of t.visible ]
+  end;
+  List.iter
+    (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c)))
+    t.drawn;
   Option.iter (List.iter (fun (i, _) -> Lru.touch t.lru i)) t.label_set;
   evict t;
   refill t;
@@ -771,7 +935,10 @@ let update t (cam : Camera.t) =
 let passes t = t.drawn
 let labels t = t.label_set
 
-let in_flight t = List.fold_left (fun n r -> n + List.length r.range.items) (List.length t.queue) t.live
+let in_flight t =
+  List.fold_left
+    (fun n r -> n + List.length r.range.items)
+    (List.length t.queue) t.live
 
 let stats t =
   {
@@ -782,7 +949,8 @@ let stats t =
     cached_bytes = Lru.bytes t.lru;
     limit_bytes = t.limit;
     fetched_bytes = t.fetched;
-    requests = List.length t.log;  (* HTTP requests only: store reads are not logged *)
+    requests = List.length t.log;
+    (* HTTP requests only: store reads are not logged *)
     aborted = t.aborted;
     uploads = t.uploads;
     upload_ms = t.upload_ms;
@@ -805,13 +973,18 @@ let stats t =
   }
 
 let settled t =
-  List.is_empty t.live && List.is_empty t.queue && t.inflating = 0 && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
+  List.is_empty t.live && List.is_empty t.queue && t.inflating = 0
+  && t.wide_pages_ok
+  && List.for_all (loaded t) t.visible
+  && List.for_all (loaded t) t.label_view
+
 let timings t = List.rev t.timings
 let deliveries t = List.rev t.deliveries
 
 let clear_timings t =
   t.timings <- [];
   t.deliveries <- []
+
 let forget_tier t = t.tier <- None
 
 let reset t =
@@ -847,8 +1020,10 @@ let log t =
              (fun r ->
                Js.array
                  [|
-                   Js.number_of_float r.range.first; Js.number_of_float r.range.last;
-                   Js.number_of_float (float (List.length r.range.items)); Js.number_of_float (float r.status);
+                   Js.number_of_float r.range.first;
+                   Js.number_of_float r.range.last;
+                   Js.number_of_float (float (List.length r.range.items));
+                   Js.number_of_float (float r.status);
                    Js.number_of_float r.started;
                  |])
              t.log)))

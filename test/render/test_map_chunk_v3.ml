@@ -13,6 +13,7 @@ let has s sub =
   let n = String.length s and k = String.length sub in
   let rec go i = i + k <= n && (String.sub s i k = sub || go (i + 1)) in
   go 0
+
 let count = ref 0
 
 let check name ok =
@@ -55,7 +56,16 @@ let ref_decode s ~count =
 
 let gen_width_values =
   QCheck.Gen.(
-    let* n = oneof [ int_range 0 4; int_range 0 100; int_range 31 33; int_range 60 70; int_range 0 3000 ] in
+    let* n =
+      oneof
+        [
+          int_range 0 4;
+          int_range 0 100;
+          int_range 31 33;
+          int_range 60 70;
+          int_range 0 3000;
+        ]
+    in
     let* widths = list_size (return ((n + 31) / 32)) (int_range 0 32) in
     let widths = Array.of_list widths in
     let* vals =
@@ -68,25 +78,43 @@ let gen_width_values =
          (List.mapi
             (fun i v ->
               let w = widths.(i / 32) in
-              if w = 0 then 0 else v land ((1 lsl w) - 1) lor (if i mod 7 = 0 then 1 lsl (w - 1) else 0))
+              if w = 0 then 0
+              else
+                v
+                land ((1 lsl w) - 1)
+                lor if i mod 7 = 0 then 1 lsl (w - 1) else 0)
             vals)))
 
 let bp32_tests =
   QCheck.
     [
-      Test.make ~name:"bp32: decode (encode v) = v and = reference, every width and length" ~count:2000
-        (make gen_width_values) (fun v ->
+      Test.make
+        ~name:
+          "bp32: decode (encode v) = v and = reference, every width and length"
+        ~count:2000 (make gen_width_values) (fun v ->
           let s = Bp32.encode v in
-          Bp32.decode s ~count:(Array.length v) = v && ref_decode s ~count:(Array.length v) = v);
-      Test.make ~name:"bp32: decode_into at an offset of a larger string" ~count:300 (make gen_width_values) (fun v ->
+          Bp32.decode s ~count:(Array.length v) = v
+          && ref_decode s ~count:(Array.length v) = v);
+      Test.make ~name:"bp32: decode_into at an offset of a larger string"
+        ~count:300 (make gen_width_values) (fun v ->
           let s = Bp32.encode v in
-          let big = "xyz" ^ s ^ "tail" and out = Array.make (Array.length v + 5) (-1) in
-          Bp32.decode_into big ~pos:3 ~len:(String.length s) ~count:(Array.length v) out ~dst:2;
-          Array.sub out 2 (Array.length v) = v && out.(0) = -1 && out.(Array.length v + 2) = -1);
-      Test.make ~name:"bp32: mutated or truncated streams: same outcome as the reference" ~count:3000
+          let big = "xyz" ^ s ^ "tail"
+          and out = Array.make (Array.length v + 5) (-1) in
+          Bp32.decode_into big ~pos:3 ~len:(String.length s)
+            ~count:(Array.length v) out ~dst:2;
+          Array.sub out 2 (Array.length v) = v
+          && out.(0) = -1
+          && out.(Array.length v + 2) = -1);
+      Test.make
+        ~name:
+          "bp32: mutated or truncated streams: same outcome as the reference"
+        ~count:3000
         (make
            Gen.(
-             let* v = gen_width_values and* k = int_range 0 1000 and* b = int_range 0 255 and* kind = int_range 0 3 in
+             let* v = gen_width_values
+             and* k = int_range 0 1000
+             and* b = int_range 0 255
+             and* kind = int_range 0 3 in
              return (v, k, b, kind)))
         (fun (v, k, b, kind) ->
           let s = Bp32.encode v in
@@ -102,12 +130,23 @@ let bp32_tests =
             | _ -> s
           in
           let count = if kind = 3 then max 0 (n + (k mod 5) - 2) else n in
-          let r f = match f () with x -> Ok x | exception Bp32.Format_error _ -> Error () in
+          let r f =
+            match f () with
+            | x -> Ok x
+            | exception Bp32.Format_error _ -> Error ()
+          in
           r (fun () -> Bp32.decode s ~count) = r (fun () -> ref_decode s ~count));
-      Test.make ~name:"bp32: the byte and Int64 paths (forced): decode = reference, mutated streams too" ~count:1500
+      Test.make
+        ~name:
+          "bp32: the byte and Int64 paths (forced): decode = reference, \
+           mutated streams too"
+        ~count:1500
         (make
            Gen.(
-             let* v = gen_width_values and* k = int_range 0 1000 and* b = int_range 0 255 and* path = int_range 1 2 in
+             let* v = gen_width_values
+             and* k = int_range 0 1000
+             and* b = int_range 0 255
+             and* path = int_range 1 2 in
              return (v, k, b, path)))
         (fun (v, k, b, path) ->
           let s = Bp32.encode v in
@@ -119,54 +158,102 @@ let bp32_tests =
               Bytes.set by (k mod String.length s) (Char.chr b);
               Bytes.to_string by
           in
-          let r f = match f () with x -> Ok x | exception Bp32.Format_error _ -> Error () in
+          let r f =
+            match f () with
+            | x -> Ok x
+            | exception Bp32.Format_error _ -> Error ()
+          in
           Bp32.For_testing.path := path;
           Fun.protect
             ~finally:(fun () -> Bp32.For_testing.path := 0)
             (fun () ->
-              Bp32.decode s ~count:n = v && r (fun () -> Bp32.decode m ~count:n) = r (fun () -> ref_decode m ~count:n)));
+              Bp32.decode s ~count:n = v
+              && r (fun () -> Bp32.decode m ~count:n)
+                 = r (fun () -> ref_decode m ~count:n)));
       Test.make ~name:"bp32: zigzag32 round trip and range" ~count:2000
-        (make Gen.(oneof [ int_range (-1000) 1000; int_range (-(1 lsl 31)) ((1 lsl 31) - 1) ]))
+        (make
+           Gen.(
+             oneof
+               [
+                 int_range (-1000) 1000; int_range (-(1 lsl 31)) ((1 lsl 31) - 1);
+               ]))
         (fun d ->
           let z = Bp32.zigzag32 d in
           z >= 0 && z < 1 lsl 32 && Bp32.unzigzag32 z = d);
       Test.make ~name:"rle3: round trip" ~count:500
-        (make Gen.(array_size (int_range 0 300) (oneof [ return 1; int_range 0 7 ])))
-        (fun v -> Bp32.decode_rle3 (Bp32.encode_rle3 v) ~count:(Array.length v) = v);
+        (make
+           Gen.(
+             array_size (int_range 0 300) (oneof [ return 1; int_range 0 7 ])))
+        (fun v ->
+          Bp32.decode_rle3 (Bp32.encode_rle3 v) ~count:(Array.length v) = v);
       Test.make ~name:"deltas64: round trip (all of int64)" ~count:500
-        (make Gen.(array_size (int_range 0 200) (oneof [ map Int64.of_int (int_range 0 100000); map Int64.of_int int; int64 ])))
-        (fun v -> Bp32.decode_deltas64 (Bp32.encode_deltas64 v) ~count:(Array.length v) = v);
+        (make
+           Gen.(
+             array_size (int_range 0 200)
+               (oneof
+                  [
+                    map Int64.of_int (int_range 0 100000);
+                    map Int64.of_int int;
+                    int64;
+                  ])))
+        (fun v ->
+          Bp32.decode_deltas64 (Bp32.encode_deltas64 v) ~count:(Array.length v)
+          = v);
       Test.make ~name:"multi_parts: round trip" ~count:500
-        (make Gen.(list_size (int_range 0 50) (pair (int_range 1 1000) (int_range 1 300))))
+        (make
+           Gen.(
+             list_size (int_range 0 50)
+               (pair (int_range 1 1000) (int_range 1 300))))
         (fun l ->
-          let _, entries = List.fold_left (fun (f, acc) (d, e) -> (f + d, (f + d - 1, e) :: acc)) (0, []) l in
+          let _, entries =
+            List.fold_left
+              (fun (f, acc) (d, e) -> (f + d, (f + d - 1, e) :: acc))
+              (0, []) l
+          in
           let entries = Array.of_list (List.rev entries) in
           Bp32.decode_multi_parts (Bp32.encode_multi_parts entries) = entries);
     ]
 
 let fixed_bp32 () =
-  let fails f = match f () with _ -> false | exception Bp32.Format_error _ -> true in
-  check "bp32: width 33 rejected" (fails (fun () -> Bp32.decode "\033\000\000\000\000\001" ~count:1));
-  check "bp32: non-zero padding rejected" (fails (fun () -> Bp32.decode "\003\255" ~count:1));
-  check "bp32: trailing byte rejected" (fails (fun () -> Bp32.decode "\000\000" ~count:1));
-  check "bp32: missing header rejected" (fails (fun () -> Bp32.decode "" ~count:1));
+  let fails f =
+    match f () with _ -> false | exception Bp32.Format_error _ -> true
+  in
+  check "bp32: width 33 rejected"
+    (fails (fun () -> Bp32.decode "\033\000\000\000\000\001" ~count:1));
+  check "bp32: non-zero padding rejected"
+    (fails (fun () -> Bp32.decode "\003\255" ~count:1));
+  check "bp32: trailing byte rejected"
+    (fails (fun () -> Bp32.decode "\000\000" ~count:1));
+  check "bp32: missing header rejected"
+    (fails (fun () -> Bp32.decode "" ~count:1));
   check "bp32: count 0 of an empty string" (Bp32.decode "" ~count:0 = [||]);
-  check "bp32: all widths 32" (Bp32.decode (Bp32.encode (Array.make 70 ((1 lsl 32) - 1))) ~count:70 = Array.make 70 ((1 lsl 32) - 1));
+  check "bp32: all widths 32"
+    (Bp32.decode (Bp32.encode (Array.make 70 ((1 lsl 32) - 1))) ~count:70
+    = Array.make 70 ((1 lsl 32) - 1));
   check "bp32: negative value refused"
-    (match Bp32.encode [| -1 |] with _ -> false | exception Invalid_argument _ -> true);
+    (match Bp32.encode [| -1 |] with
+    | _ -> false
+    | exception Invalid_argument _ -> true);
   check "bp32: value of 33 bits refused"
-    (match Bp32.encode [| 1 lsl 32 |] with _ -> false | exception Invalid_argument _ -> true);
-  check "multi_parts: first entry absolute" (Bp32.decode_multi_parts (Bp32.encode_multi_parts [| (5, 2); (9, 1) |]) = [| (5, 2); (9, 1) |])
+    (match Bp32.encode [| 1 lsl 32 |] with
+    | _ -> false
+    | exception Invalid_argument _ -> true);
+  check "multi_parts: first entry absolute"
+    (Bp32.decode_multi_parts (Bp32.encode_multi_parts [| (5, 2); (9, 1) |])
+    = [| (5, 2); (9, 1) |])
 
 (* ---- Rice32 ---- *)
 
 (* Bits, little-endian, as a list built in reverse. *)
 let bits_to_string l =
   let a = Array.of_list (List.rev l) in
-  String.init ((Array.length a + 7) / 8) (fun i ->
+  String.init
+    ((Array.length a + 7) / 8)
+    (fun i ->
       let c = ref 0 in
       for j = 0 to 7 do
-        if (8 * i) + j < Array.length a && a.((8 * i) + j) then c := !c lor (1 lsl j)
+        if (8 * i) + j < Array.length a && a.((8 * i) + j) then
+          c := !c lor (1 lsl j)
       done;
       Char.chr !c)
 
@@ -217,7 +304,8 @@ let rice_ref_decode s ~count =
   let bit_of p = (Char.code s.[p lsr 3] lsr (p land 7)) land 1 in
   let pos = ref 0 in
   let u = Bp32.get_uleb128 s ~pos in
-  if Int64.unsigned_compare u (Int64.of_int (len - !pos)) > 0 then fail "unary length";
+  if Int64.unsigned_compare u (Int64.of_int (len - !pos)) > 0 then
+    fail "unary length";
   let u0 = 8 * !pos and u1 = 8 * (!pos + Int64.to_int u) in
   let q = Array.make count 0 and p = ref u0 in
   for i = 0 to count - 1 do
@@ -235,7 +323,9 @@ let rice_ref_decode s ~count =
   for b = !p to u1 - 1 do
     if bit_of b <> 0 then fail "unary: padding"
   done;
-  let at = ref (u1 / 8) and out = Array.make count 0 and ks = Array.make count 0 in
+  let at = ref (u1 / 8)
+  and out = Array.make count 0
+  and ks = Array.make count 0 in
   let i = ref 0 in
   while !i < count do
     let m = min 32 (count - !i) in
@@ -292,11 +382,15 @@ let rice_ref_decode s ~count =
    and extremes. *)
 let gen_rice_values =
   QCheck.Gen.(
-    let* n = oneof [ int_range 0 100; int_range 0 4; int_range 31 33; int_range 0 700 ] in
+    let* n =
+      oneof [ int_range 0 100; int_range 0 4; int_range 31 33; int_range 0 700 ]
+    in
     let* widths = array_size (return ((n + 31) / 32)) (int_range 0 32) in
     let* vals =
       array_size (return n)
-        (let* r = int_range 0 0x3fff_ffff and* r2 = int_range 0 3 and* kind = int_range 0 40 in
+        (let* r = int_range 0 0x3fff_ffff
+         and* r2 = int_range 0 3
+         and* kind = int_range 0 40 in
          return ((r lsl 2) lor r2, kind))
     in
     return
@@ -313,7 +407,9 @@ let gen_rice_values =
 let gen_rice_ks =
   QCheck.Gen.(
     let* v = gen_rice_values in
-    let* ks = array_size (return ((Array.length v + 31) / 32)) (int_range 0 32) in
+    let* ks =
+      array_size (return ((Array.length v + 31) / 32)) (int_range 0 32)
+    in
     return (v, ks))
 
 (* The encoder's choice of k as it was before its search was bounded (December 11): every
@@ -328,7 +424,9 @@ let rice_exhaustive_ks v =
     done;
     !l
   in
-  Array.init ((n + 31) / 32) (fun b ->
+  Array.init
+    ((n + 31) / 32)
+    (fun b ->
       let first = 32 * b and m = min 32 (n - (32 * b)) in
       let o = ref 0 in
       for i = first to first + m - 1 do
@@ -339,7 +437,8 @@ let rice_exhaustive_ks v =
         let bits = ref (8 * (((m * k) + 7) / 8)) in
         for i = first to first + m - 1 do
           let q = v.(i) lsr k in
-          bits := !bits + if q < 16 then q + 1 else 16 + 1 + 6 + bit_length (q - 16)
+          bits :=
+            !bits + if q < 16 then q + 1 else 16 + 1 + 6 + bit_length (q - 16)
         done;
         if !bits < !best_bits then begin
           best := k;
@@ -354,7 +453,9 @@ let gen_rice_deltas =
   QCheck.Gen.(
     let* n = oneof [ int_range 0 3; int_range 1 40; int_range 30 700 ] in
     let* scales = array_size (return ((n + 31) / 32)) (int_range 0 24) in
-    let* vals = array_size (return n) (pair (int_range 0 0xff_ffff) (int_range 0 30)) in
+    let* vals =
+      array_size (return n) (pair (int_range 0 0xff_ffff) (int_range 0 30))
+    in
     return
       (Array.mapi
          (fun i (r, kind) ->
@@ -364,11 +465,13 @@ let gen_rice_deltas =
            | 1 | 2 -> r lsl (r land 7) (* far above *)
            | 3 -> 0
            | 4 | 5 -> r land 3
-           | _ -> r land ((1 lsl s) - 1) lsr (r land 3))
+           | _ -> r land (((1 lsl s) - 1) lsr (r land 3)))
          vals))
 
 let rice_tests =
-  let r f = match f () with x -> Ok x | exception Bp32.Format_error _ -> Error () in
+  let r f =
+    match f () with x -> Ok x | exception Bp32.Format_error _ -> Error ()
+  in
   let mutate s k b kind =
     match kind with
     | 0 when s <> "" -> String.sub s 0 (k mod String.length s)
@@ -384,7 +487,9 @@ let rice_tests =
     | 3 -> s ^ String.make 1 (Char.chr b)
     | 4 when s <> "" ->
         let i = k mod String.length s in
-        String.sub s 0 i ^ String.make 1 (Char.chr b) ^ String.sub s i (String.length s - i)
+        String.sub s 0 i
+        ^ String.make 1 (Char.chr b)
+        ^ String.sub s i (String.length s - i)
     | 5 when s <> "" ->
         let i = k mod String.length s in
         String.sub s 0 i ^ String.sub s (i + 1) (String.length s - i - 1)
@@ -392,24 +497,38 @@ let rice_tests =
   in
   QCheck.
     [
-      Test.make ~name:"rice32: encode = the reference at the k of the exhaustive search (values)" ~count:5000
-        (make gen_rice_values) (fun v -> Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
-      Test.make ~name:"rice32: encode = the reference at the k of the exhaustive search (deltas)" ~count:20000
-        (make gen_rice_deltas) (fun v -> Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
-      Test.make ~name:"rice32: native Rust encode_zigzag = pure OCaml Rice32.encode_zigzag" ~count:5000
-        (make gen_rice_deltas) (fun v ->
+      Test.make
+        ~name:
+          "rice32: encode = the reference at the k of the exhaustive search \
+           (values)"
+        ~count:5000 (make gen_rice_values) (fun v ->
+          Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
+      Test.make
+        ~name:
+          "rice32: encode = the reference at the k of the exhaustive search \
+           (deltas)"
+        ~count:20000 (make gen_rice_deltas) (fun v ->
+          Rice32.encode v = rice_encode_k v (rice_exhaustive_ks v));
+      Test.make
+        ~name:
+          "rice32: native Rust encode_zigzag = pure OCaml Rice32.encode_zigzag"
+        ~count:5000 (make gen_rice_deltas) (fun v ->
           let signed = Array.map Bp32.unzigzag32 v in
-          String.equal (Engine_kernels.Rust.rice32_encode_zigzag signed) (Rice32.encode_zigzag signed));
-      Test.make ~name:"rice32: decode (encode v) = v = reference" ~count:3000 (make gen_rice_values) (fun v ->
+          String.equal
+            (Engine_kernels.Rust.rice32_encode_zigzag signed)
+            (Rice32.encode_zigzag signed));
+      Test.make ~name:"rice32: decode (encode v) = v = reference" ~count:3000
+        (make gen_rice_values) (fun v ->
           let s = Rice32.encode v in
           let n = Array.length v in
           Rice32.decode s ~count:n = v && rice_ref_decode s ~count:n = v);
-      Test.make ~name:"rice32: every k given per block: decode = v = reference" ~count:3000 (make gen_rice_ks)
-        (fun (v, ks) ->
+      Test.make ~name:"rice32: every k given per block: decode = v = reference"
+        ~count:3000 (make gen_rice_ks) (fun (v, ks) ->
           let s = rice_encode_k v ks in
           let n = Array.length v in
           Rice32.decode s ~count:n = v && rice_ref_decode s ~count:n = v);
-      Test.make ~name:"rice32: the encoder's k: fewest bits, the smallest such" ~count:500 (make gen_rice_values) (fun v ->
+      Test.make ~name:"rice32: the encoder's k: fewest bits, the smallest such"
+        ~count:500 (make gen_rice_values) (fun v ->
           let s = Rice32.encode v in
           let n = Array.length v in
           (* Every other choice of one block's k is no smaller. *)
@@ -458,18 +577,28 @@ let rice_tests =
             done
           done;
           !ok);
-      Test.make ~name:"rice32: mutated, truncated, extended streams, wrong counts: same outcome as the reference"
+      Test.make
+        ~name:
+          "rice32: mutated, truncated, extended streams, wrong counts: same \
+           outcome as the reference"
         ~count:20000
         (make
            Gen.(
-             let* v = gen_rice_values and* k = int_range 0 100_000 and* b = int_range 0 255 and* kind = int_range 0 7 in
+             let* v = gen_rice_values
+             and* k = int_range 0 100_000
+             and* b = int_range 0 255
+             and* kind = int_range 0 7 in
              return (v, k, b, kind)))
         (fun (v, k, b, kind) ->
           let s = mutate (Rice32.encode v) k b kind in
           let n = Array.length v in
           let count = if kind = 7 then max 0 (n + (k mod 5) - 2) else n in
-          r (fun () -> Rice32.decode s ~count) = r (fun () -> rice_ref_decode s ~count));
-      Test.make ~name:"rice32: 32- and 31-bit ints (simulated), BP32's other paths: same outcome as the reference"
+          r (fun () -> Rice32.decode s ~count)
+          = r (fun () -> rice_ref_decode s ~count));
+      Test.make
+        ~name:
+          "rice32: 32- and 31-bit ints (simulated), BP32's other paths: same \
+           outcome as the reference"
         ~count:3000
         (make
            Gen.(
@@ -495,48 +624,68 @@ let rice_tests =
               Rice32.For_testing.int_bits := Sys.int_size;
               Bp32.For_testing.path := 0)
             (fun () -> r (fun () -> Rice32.decode s ~count:n) = expected));
-      Test.make ~name:"rice32: decode_into at an offset of a larger string" ~count:300 (make gen_rice_values) (fun v ->
+      Test.make ~name:"rice32: decode_into at an offset of a larger string"
+        ~count:300 (make gen_rice_values) (fun v ->
           let s = Rice32.encode v in
-          let big = "xyz" ^ s ^ "tail" and out = Array.make (Array.length v + 5) (-1) in
-          Rice32.decode_into big ~pos:3 ~len:(String.length s) ~count:(Array.length v) out ~dst:2;
-          Array.sub out 2 (Array.length v) = v && out.(0) = -1 && out.(Array.length v + 2) = -1);
+          let big = "xyz" ^ s ^ "tail"
+          and out = Array.make (Array.length v + 5) (-1) in
+          Rice32.decode_into big ~pos:3 ~len:(String.length s)
+            ~count:(Array.length v) out ~dst:2;
+          Array.sub out 2 (Array.length v) = v
+          && out.(0) = -1
+          && out.(Array.length v + 2) = -1);
     ]
 
 let fixed_rice () =
-  let fails f = match f () with _ -> false | exception Bp32.Format_error _ -> true in
+  let fails f =
+    match f () with _ -> false | exception Bp32.Format_error _ -> true
+  in
   let dec s n = Rice32.decode s ~count:n in
   (* One value 5 at k = 1: unary 2 zeros then a one (0b100), block [1][0b1]. *)
   check "rice32: one value" (dec "\001\004\001\001" 1 = [| 5 |]);
-  check "rice32: same as the encoder" (Rice32.encode [| 5 |] |> fun s -> dec s 1 = [| 5 |]);
-  check "rice32: empty stream is one zero byte" (Rice32.encode [||] = "\000" && dec "\000" 0 = [||]);
+  check "rice32: same as the encoder"
+    (Rice32.encode [| 5 |] |> fun s -> dec s 1 = [| 5 |]);
+  check "rice32: empty stream is one zero byte"
+    (Rice32.encode [||] = "\000" && dec "\000" 0 = [||]);
   (* 32 values of 64: 256 bits at k = 5, 6 and 7 (more below), the search's first guess
      7: the smallest k of fewest bits, 5. *)
   check "rice32: a tie below the first guess goes to the smaller k"
     (let v = Array.make 32 64 in
      rice_exhaustive_ks v = [| 5 |] && Rice32.encode v = rice_encode_k v [| 5 |]);
   check "rice32: empty string refused" (fails (fun () -> dec "" 0));
-  check "rice32: trailing byte after an empty stream" (fails (fun () -> dec "\000\000" 0));
-  check "rice32: unary length beyond the section" (fails (fun () -> dec "\005\001" 1));
+  check "rice32: trailing byte after an empty stream"
+    (fails (fun () -> dec "\000\000" 0));
+  check "rice32: unary length beyond the section"
+    (fails (fun () -> dec "\005\001" 1));
   check "rice32: too few ones" (fails (fun () -> dec "\001\004\001\001" 2));
   check "rice32: too many ones" (fails (fun () -> dec "\001\005\001\001" 1));
-  check "rice32: trailing zero byte in the unary stream" (fails (fun () -> dec "\002\004\000\001\001" 1));
+  check "rice32: trailing zero byte in the unary stream"
+    (fails (fun () -> dec "\002\004\000\001\001" 1));
   (* 17 zeros, then a one: bit 17 of 3 bytes. *)
-  check "rice32: quotient of 17 refused" (fails (fun () -> dec "\003\000\000\002\000" 1));
-  check "rice32: k = 33 refused" (fails (fun () -> dec "\001\001\033\000\000\000\000\001" 1));
-  check "rice32: non-zero padding of a block refused" (fails (fun () -> dec "\001\004\001\003" 1));
+  check "rice32: quotient of 17 refused"
+    (fails (fun () -> dec "\003\000\000\002\000" 1));
+  check "rice32: k = 33 refused"
+    (fails (fun () -> dec "\001\001\033\000\000\000\000\001" 1));
+  check "rice32: non-zero padding of a block refused"
+    (fails (fun () -> dec "\001\004\001\003" 1));
   check "rice32: truncated block" (fails (fun () -> dec "\001\004\002" 1));
   check "rice32: missing block header" (fails (fun () -> dec "\001\004" 1));
   (* An escape: q = 16 + 3 at k = 0: unary 16 zeros then a one (3 bytes: 0, 0, 1),
      block [0], escape l = 2 (6 bits) then 3 (2 bits): 0b11000010. *)
   check "rice32: escape" (dec "\003\000\000\001\000\194" 1 = [| 19 |]);
-  check "rice32: escape stream truncated" (fails (fun () -> dec "\003\000\000\001\000" 1));
-  check "rice32: escape trailing byte" (fails (fun () -> dec "\003\000\000\001\000\194\000" 1));
+  check "rice32: escape stream truncated"
+    (fails (fun () -> dec "\003\000\000\001\000" 1));
+  check "rice32: escape trailing byte"
+    (fails (fun () -> dec "\003\000\000\001\000\194\000" 1));
   (* l = 1 (6 bits), e = 1 (1 bit): 7 bits, 0b01000001; bit 7 set: non-zero padding. *)
   check "rice32: escape of 7 bits" (dec "\003\000\000\001\000\065" 1 = [| 17 |]);
-  check "rice32: escape non-zero padding" (fails (fun () -> dec "\003\000\000\001\000\193" 1));
-  check "rice32: bytes after the blocks without an escape" (fails (fun () -> dec "\001\004\001\001\000" 1));
+  check "rice32: escape non-zero padding"
+    (fails (fun () -> dec "\003\000\000\001\000\193" 1));
+  check "rice32: bytes after the blocks without an escape"
+    (fails (fun () -> dec "\001\004\001\001\000" 1));
   (* l = 33 (6 bits: 0b100001) then 33 bits. *)
-  check "rice32: escape of 33 bits refused" (fails (fun () -> dec "\003\000\000\001\000\033\000\000\000\000\000" 1));
+  check "rice32: escape of 33 bits refused"
+    (fails (fun () -> dec "\003\000\000\001\000\033\000\000\000\000\000" 1));
   check "rice32: 2^32 - 1 at every k round trip"
     (List.for_all
        (fun k ->
@@ -546,24 +695,43 @@ let fixed_rice () =
   (* q = 16 at k = 28: 2^32 (the escape's own value), refused; q = 1 at k = 32 likewise. *)
   check "rice32: escaped value of 2^32 refused"
     (fails (fun () -> dec "\003\000\000\001\028\000\000\000\000\000" 1));
-  check "rice32: escaped value at k = 27 accepted" (dec "\003\000\000\001\027\000\000\000\000\000" 1 = [| 1 lsl 31 |]);
-  check "rice32: q = 1 at k = 32 refused" (fails (fun () -> dec "\001\002\032\000\000\000\000" 1));
-  check "rice32: q = 8 at k = 29 refused" (fails (fun () -> dec "\002\000\001\029\000\000\000\000" 1));
-  check "rice32: q = 7 at k = 29 accepted" (dec "\001\128\029\000\000\000\000" 1 = [| 7 lsl 29 |]);
-  check "rice32: negative value refused" (match Rice32.encode [| -1 |] with _ -> false | exception Invalid_argument _ -> true);
+  check "rice32: escaped value at k = 27 accepted"
+    (dec "\003\000\000\001\027\000\000\000\000\000" 1 = [| 1 lsl 31 |]);
+  check "rice32: q = 1 at k = 32 refused"
+    (fails (fun () -> dec "\001\002\032\000\000\000\000" 1));
+  check "rice32: q = 8 at k = 29 refused"
+    (fails (fun () -> dec "\002\000\001\029\000\000\000\000" 1));
+  check "rice32: q = 7 at k = 29 accepted"
+    (dec "\001\128\029\000\000\000\000" 1 = [| 7 lsl 29 |]);
+  check "rice32: negative value refused"
+    (match Rice32.encode [| -1 |] with
+    | _ -> false
+    | exception Invalid_argument _ -> true);
   check "rice32: value of 33 bits refused"
-    (match Rice32.encode [| 1 lsl 32 |] with _ -> false | exception Invalid_argument _ -> true);
+    (match Rice32.encode [| 1 lsl 32 |] with
+    | _ -> false
+    | exception Invalid_argument _ -> true);
   (* Chunks of the earlier layouts, in the shared Container: version 3 (format 3, with
      BP32 points or Rice32), version 2 (format 2). Refused by every reader, saying to
      rebuild. *)
   let container version =
     Container.to_bytes ~magic:"OSMCHUNK" ~version
       [
-        ("chunk", Container.F64 (Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout [| 3.; 0.; 0.; 0.; 0.; 1.; 1.; 0.1 |]));
-        ("groups", Container.I32 (Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0));
-        ("part_lens", Container.Bytes ""); ("multi_parts", Container.Bytes ""); ("pt_anchors", Container.Bytes "");
-        ("pt_deltas", Container.Bytes ""); ("tri_topology", Container.Bytes ""); ("tri_bits", Container.Bytes "");
-        ("feat_info_rle", Container.Bytes ""); ("feat_id_delta", Container.Bytes "");
+        ( "chunk",
+          Container.F64
+            (Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout
+               [| 3.; 0.; 0.; 0.; 0.; 1.; 1.; 0.1 |]) );
+        ( "groups",
+          Container.I32
+            (Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 0) );
+        ("part_lens", Container.Bytes "");
+        ("multi_parts", Container.Bytes "");
+        ("pt_anchors", Container.Bytes "");
+        ("pt_deltas", Container.Bytes "");
+        ("tri_topology", Container.Bytes "");
+        ("tri_bits", Container.Bytes "");
+        ("feat_info_rle", Container.Bytes "");
+        ("feat_id_delta", Container.Bytes "");
       ]
   in
   let refused f =
@@ -575,7 +743,12 @@ let fixed_rice () =
     (fun v ->
       let old = source (container v) in
       List.iter
-        (fun (name, f) -> check (Printf.sprintf "v3: a chunk of version %d refused, saying to rebuild (%s)" v name) (refused (fun () -> f old)))
+        (fun (name, f) ->
+          check
+            (Printf.sprintf
+               "v3: a chunk of version %d refused, saying to rebuild (%s)" v
+               name)
+            (refused (fun () -> f old)))
         [
           ("read", fun s -> ignore (Map_chunk_v3.read s));
           ("read_head", fun s -> ignore (Map_chunk_v3.read_head s));
@@ -609,16 +782,26 @@ let fixed_hostile_counts () =
   let refused_cheaply f =
     let a0 = Gc.allocated_bytes () in
     let refused =
-      match f () with _ -> false | exception (Bp32.Format_error _ | Container.Format_error _) -> true
+      match f () with
+      | _ -> false
+      | exception (Bp32.Format_error _ | Container.Format_error _) -> true
     in
     refused && Gc.allocated_bytes () -. a0 < 1e6
   in
   List.iter
     (fun n ->
-      check (Printf.sprintf "bp32: count %d of 2 bytes" n) (refused_cheaply (fun () -> Bp32.decode "\000\000" ~count:n));
-      check (Printf.sprintf "rice32: count %d of 4 bytes" n) (refused_cheaply (fun () -> Rice32.decode "\001\001\000\000" ~count:n));
-      check (Printf.sprintf "rle3: count %d of 1 byte" n) (refused_cheaply (fun () -> Bp32.decode_rle3 "\031" ~count:n));
-      check (Printf.sprintf "deltas64: count %d of 2 bytes" n) (refused_cheaply (fun () -> Bp32.decode_deltas64 "\000\000" ~count:n)))
+      check
+        (Printf.sprintf "bp32: count %d of 2 bytes" n)
+        (refused_cheaply (fun () -> Bp32.decode "\000\000" ~count:n));
+      check
+        (Printf.sprintf "rice32: count %d of 4 bytes" n)
+        (refused_cheaply (fun () -> Rice32.decode "\001\001\000\000" ~count:n));
+      check
+        (Printf.sprintf "rle3: count %d of 1 byte" n)
+        (refused_cheaply (fun () -> Bp32.decode_rle3 "\031" ~count:n));
+      check
+        (Printf.sprintf "deltas64: count %d of 2 bytes" n)
+        (refused_cheaply (fun () -> Bp32.decode_deltas64 "\000\000" ~count:n)))
     [ 1 lsl 22; 1 lsl 40 ];
   (* One Raw feature of 3 vertices; then the group's feature count, point count or
      both set to large values. *)
@@ -634,8 +817,15 @@ let fixed_hostile_counts () =
           groups =
             [|
               {
-                cls = 0; bucket = 0; layout = Raw; point_first = 0; point_count = 3; index_first = 0; index_count = 0;
-                feature_first = 0; feature_count = 1;
+                cls = 0;
+                bucket = 0;
+                layout = Raw;
+                point_first = 0;
+                point_count = 3;
+                index_first = 0;
+                index_count = 0;
+                feature_first = 0;
+                feature_count = 1;
               };
             |];
         };
@@ -649,35 +839,55 @@ let fixed_hostile_counts () =
     }
   in
   let bytes = Map_chunk_v3.to_bytes t in
-  check "hostile counts: the chunk reads back" (Map_chunk_v3.read (source bytes) = t);
+  check "hostile counts: the chunk reads back"
+    (Map_chunk_v3.read (source bytes) = t);
   (* The chunk rewritten field by field, unchecked. *)
   let secs = Map_chunk_v3.sections (source bytes) in
   let sec n = List.assoc n secs in
-  let six = List.map sec [ "part_lens"; "multi_parts"; "pt_anchors_rice"; "pt_deltas_rice"; "tri_topology"; "tri_bits" ] in
+  let six =
+    List.map sec
+      [
+        "part_lens";
+        "multi_parts";
+        "pt_anchors_rice";
+        "pt_deltas_rice";
+        "tri_topology";
+        "tri_bits";
+      ]
+  in
   let tail = sec "tail length" ^ sec "feat_info_rle" ^ sec "feat_id_delta" in
   let one = [ V 0; B 0; V 3; V 0; V 1 ] in
-  let chunk ?(version = 4) ?(groups = [ one ]) ?ng ?lengths ?(sections = six) ?(tail = tail) () =
+  let chunk ?(version = 4) ?(groups = [ one ]) ?ng ?lengths ?(sections = six)
+      ?(tail = tail) () =
     raw
       ([ S "OSMCHUNK"; U32 version ]
       @ List.map (fun f -> F f) [ 0.; 0.; 0.; 0.; 0.; 1.; 1.; 1. ]
       @ [ V (Option.value ng ~default:(List.length groups)) ]
       @ List.concat groups
-      @ List.map (fun n -> V n) (Option.value lengths ~default:(List.map String.length sections))
+      @ List.map
+          (fun n -> V n)
+          (Option.value lengths ~default:(List.map String.length sections))
       @ List.map (fun s -> S s) sections
       @ [ S tail ])
   in
-  check "hostile counts: the chunk written field by field is the chunk" (Bytes.equal (chunk ()) bytes);
+  check "hostile counts: the chunk written field by field is the chunk"
+    (Bytes.equal (chunk ()) bytes);
   let refused name m =
-    check (name ^ ": read") (refused_cheaply (fun () -> Map_chunk_v3.read (source m)));
-    check (name ^ ": read_head") (refused_cheaply (fun () -> Map_chunk_v3.read_head (source m)));
-    check (name ^ ": read_geometry") (refused_cheaply (fun () -> Map_chunk_v3.read_geometry (source m)))
+    check (name ^ ": read")
+      (refused_cheaply (fun () -> Map_chunk_v3.read (source m)));
+    check (name ^ ": read_head")
+      (refused_cheaply (fun () -> Map_chunk_v3.read_head (source m)));
+    check (name ^ ": read_geometry")
+      (refused_cheaply (fun () -> Map_chunk_v3.read_geometry (source m)))
   in
   List.iter
-    (fun (name, fields) -> refused ("v3: group " ^ name) (chunk ~groups:[ fields ] ()))
+    (fun (name, fields) ->
+      refused ("v3: group " ^ name) (chunk ~groups:[ fields ] ()))
     [
       ("features 10^6", [ V 0; B 0; V 3; V 0; V 1_000_000 ]);
       ("features 2^31 - 16", [ V 0; B 0; V 3; V 0; V 0x7fff_fff0 ]);
-      ("points and features 2^31 - 16", [ V 0; B 0; V 0x7fff_fff0; V 0; V 0x7fff_fff0 ]);
+      ( "points and features 2^31 - 16",
+        [ V 0; B 0; V 0x7fff_fff0; V 0; V 0x7fff_fff0 ] );
       ("points 2^31 - 16", [ V 0; B 0; V 0x7fff_fff0; V 0; V 1 ]);
       ("points 10^6", [ V 0; B 0; V 1_000_000; V 0; V 1 ]);
       ("indices 2^31 - 2", [ V 0; B 0; V 3; V 0x7fff_fffe; V 1 ]);
@@ -687,68 +897,110 @@ let fixed_hostile_counts () =
       ("class 256", [ V 256; B 0; V 3; V 0; V 1 ]);
       ("layout 3", [ V 0; B 0x30; V 3; V 0; V 1 ]);
       ("layout 15", [ V 0; B 0xf0; V 3; V 0; V 1 ]);
-      ("count of 11 bytes", [ V 0; B 0; S "\x83\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00"; V 0; V 1 ]);
-      ("count of 10 bytes beyond 64 bits", [ V 0; B 0; S "\x83\x80\x80\x80\x80\x80\x80\x80\x80\x7f"; V 0; V 1 ]);
+      ( "count of 11 bytes",
+        [ V 0; B 0; S "\x83\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00"; V 0; V 1 ]
+      );
+      ( "count of 10 bytes beyond 64 bits",
+        [ V 0; B 0; S "\x83\x80\x80\x80\x80\x80\x80\x80\x80\x7f"; V 0; V 1 ] );
     ];
   (* Group counts: of 2^31 - 1; above 4096; more than the bytes can hold (5 a group);
      two groups announced, one written; two groups of the same class and bucket. *)
   refused "v3: 2^31 - 1 groups" (chunk ~ng:0x7fff_ffff ());
   refused "v3: 2^40 groups" (chunk ~ng:(1 lsl 40) ());
-  refused "v3: 4097 groups (with the bytes for them)" (chunk ~ng:4097 ~tail:(tail ^ String.make 30_000 '\000') ());
+  refused "v3: 4097 groups (with the bytes for them)"
+    (chunk ~ng:4097 ~tail:(tail ^ String.make 30_000 '\000') ());
   refused "v3: 1000 groups in 60 bytes" (chunk ~ng:1000 ());
   refused "v3: 2 groups, 1 written" (chunk ~ng:2 ());
-  refused "v3: groups not sorted" (chunk ~groups:[ one; [ V 0; B 0; V 0; V 0; V 0 ] ] ());
+  refused "v3: groups not sorted"
+    (chunk ~groups:[ one; [ V 0; B 0; V 0; V 0; V 0 ] ] ());
   (* Section lengths: beyond the chunk; of 2^31 - 1; not adding up (the sections then
      decode wrongly or the counts do not match). *)
-  refused "v3: part_lens beyond the chunk" (chunk ~lengths:[ 1000; 0; 1; 1; 0; 0 ] ());
+  refused "v3: part_lens beyond the chunk"
+    (chunk ~lengths:[ 1000; 0; 1; 1; 0; 0 ] ());
   refused "v3: tri_bits of 2^31 - 1 bytes"
-    (chunk ~lengths:(List.rev (0x7fff_ffff :: List.tl (List.rev (List.map String.length six)))) ());
+    (chunk
+       ~lengths:
+         (List.rev
+            (0x7fff_ffff :: List.tl (List.rev (List.map String.length six))))
+       ());
   refused "v3: a length of 11 bytes"
-    (raw [ S (Bytes.sub_string (chunk ()) 0 (76 + 6)); S "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00" ]);
+    (raw
+       [
+         S (Bytes.sub_string (chunk ()) 0 (76 + 6));
+         S "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00";
+       ]);
   refused "v3: pt_anchors_rice too short for its feature (counts bound)"
-    (chunk ~groups:[ [ V 0; B 0; V 3; V 0; V 1 ] ] ~sections:(List.mapi (fun i s -> if i = 2 then "" else s) six) ());
+    (chunk
+       ~groups:[ [ V 0; B 0; V 3; V 0; V 1 ] ]
+       ~sections:(List.mapi (fun i s -> if i = 2 then "" else s) six)
+       ());
   (* Bad magic, version 5, and every truncation of the geometry prefix. *)
-  refused "v3: bad magic" (let b = chunk () in Bytes.set b 0 'X'; b);
+  refused "v3: bad magic"
+    (let b = chunk () in
+     Bytes.set b 0 'X';
+     b);
   refused "v3: version 5" (chunk ~version:5 ());
   let plen = Map_chunk_v3.geometry_length (source bytes) in
-  check "v3: geometry prefix of the chunk" (plen = Bytes.length bytes - String.length tail);
+  check "v3: geometry prefix of the chunk"
+    (plen = Bytes.length bytes - String.length tail);
   for k = 0 to plen - 1 do
     let m = Bytes.sub bytes 0 k in
-    check (Printf.sprintf "v3: prefix truncated to %d bytes refused (read_head)" k)
+    check
+      (Printf.sprintf "v3: prefix truncated to %d bytes refused (read_head)" k)
       (refused_cheaply (fun () -> Map_chunk_v3.read_head (source m)));
-    check (Printf.sprintf "v3: prefix truncated to %d bytes refused (read_geometry)" k)
+    check
+      (Printf.sprintf "v3: prefix truncated to %d bytes refused (read_geometry)"
+         k)
       (refused_cheaply (fun () -> Map_chunk_v3.read_geometry (source m)))
   done;
   (* The prefix alone: decoded as the whole chunk's geometry; read refuses it (no tail). *)
   let prefix = Bytes.sub bytes 0 plen in
   check "v3: the prefix alone: read_geometry = the whole chunk's"
-    (Map_chunk_v3.read_geometry (source prefix) = { t with feat_info = [||]; feat_id = [||] }
-    && Map_chunk_v3.read_geometry (source bytes) = Map_chunk_v3.read_geometry (source prefix));
-  check "v3: the prefix alone: read refused" (refused_cheaply (fun () -> Map_chunk_v3.read (source prefix)));
+    (Map_chunk_v3.read_geometry (source prefix)
+     = { t with feat_info = [||]; feat_id = [||] }
+    && Map_chunk_v3.read_geometry (source bytes)
+       = Map_chunk_v3.read_geometry (source prefix));
+  check "v3: the prefix alone: read refused"
+    (refused_cheaply (fun () -> Map_chunk_v3.read (source prefix)));
   (* The tail: its metadata; truncated, overlong or with a hostile length: refused. *)
   let tail_src s = Container.source_of_string s in
-  check "v3: metadata from the tail" (Map_chunk_v3.read_metadata (tail_src tail) t.head = (t.feat_info, t.feat_id));
+  check "v3: metadata from the tail"
+    (Map_chunk_v3.read_metadata (tail_src tail) t.head
+    = (t.feat_info, t.feat_id));
   List.iter
     (fun (name, s) ->
-      check ("v3: tail " ^ name ^ " refused") (refused_cheaply (fun () -> Map_chunk_v3.read_metadata (tail_src s) t.head)))
+      check
+        ("v3: tail " ^ name ^ " refused")
+        (refused_cheaply (fun () ->
+             Map_chunk_v3.read_metadata (tail_src s) t.head)))
     [
       ("empty", "");
       ("without feat_id_delta", String.sub tail 0 (String.length tail - 1));
-      ("with feat_info_rle beyond it", "\x7f" ^ String.sub tail 1 (String.length tail - 1));
+      ( "with feat_info_rle beyond it",
+        "\x7f" ^ String.sub tail 1 (String.length tail - 1) );
       ("with a length of 2^31 - 1", "\xff\xff\xff\xff\x07");
-      ("with a length of 11 bytes", "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00");
+      ( "with a length of 11 bytes",
+        "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00" );
       ("with a truncated length", "\x80");
       ("with an extra byte", tail ^ "\000");
     ];
   (* Large heads against tiny tails (the feature count bounded by the prefix already,
      the metadata by the tail's bytes). *)
-  let big_head = { t.head with groups = [| { (t.head.groups.(0)) with feature_count = 0x7fff_fff0 } |] } in
+  let big_head =
+    {
+      t.head with
+      groups = [| { (t.head.groups.(0)) with feature_count = 0x7fff_fff0 } |];
+    }
+  in
   check "v3: metadata of 2^31 - 16 features from a tail of 3 bytes refused"
-    (refused_cheaply (fun () -> Map_chunk_v3.read_metadata (tail_src tail) big_head));
+    (refused_cheaply (fun () ->
+         Map_chunk_v3.read_metadata (tail_src tail) big_head));
   (* The densest valid chunks pass the bounds: every anchor and delta 0 (a bit each), parts
      of the shortest lengths (Closed: 3 stored, 5 GPU points; Open: 2 stored, 3). *)
   let dense layout len n =
-    let extra = match layout with Map_chunk_v3.Raw -> 0 | Open -> 1 | Closed -> 2 in
+    let extra =
+      match layout with Map_chunk_v3.Raw -> 0 | Open -> 1 | Closed -> 2
+    in
     {
       Map_chunk_v3.head =
         {
@@ -756,8 +1008,15 @@ let fixed_hostile_counts () =
           groups =
             [|
               {
-                cls = 0; bucket = 0; layout; point_first = 0; point_count = n * (len + extra); index_first = 0; index_count = 0;
-                feature_first = 0; feature_count = n;
+                cls = 0;
+                bucket = 0;
+                layout;
+                point_first = 0;
+                point_count = n * (len + extra);
+                index_first = 0;
+                index_count = 0;
+                feature_first = 0;
+                feature_count = n;
               };
             |];
         };
@@ -773,8 +1032,14 @@ let fixed_hostile_counts () =
   List.iter
     (fun (name, d) ->
       let b = Map_chunk_v3.to_bytes d in
-      check ("v3: densest valid chunk accepted: " ^ name) (Map_chunk_v3.read (source b) = d))
-    [ ("Closed parts of 3", dense Closed 3 5000); ("Open parts of 2", dense Open 2 5000); ("Raw parts of 3", dense Raw 3 5000) ]
+      check
+        ("v3: densest valid chunk accepted: " ^ name)
+        (Map_chunk_v3.read (source b) = d))
+    [
+      ("Closed parts of 3", dense Closed 3 5000);
+      ("Open parts of 2", dense Open 2 5000);
+      ("Raw parts of 3", dense Raw 3 5000);
+    ]
 
 (* ---- Random v3 chunks ---- *)
 
@@ -782,7 +1047,9 @@ let gen_delta =
   QCheck.Gen.(
     oneof_weighted
       [
-        (20, int_range (-8) 8); (10, int_range (-300) 300); (4, int_range (-100_000) 100_000);
+        (20, int_range (-8) 8);
+        (10, int_range (-300) 300);
+        (4, int_range (-100_000) 100_000);
         (1, int_range (-(1 lsl 30)) (1 lsl 30));
       ])
 
@@ -791,28 +1058,42 @@ let gen_v3 =
     let* ngroups = int_range 0 6 in
     let* specs =
       list_size (return ngroups)
-        (let* layout = oneof_list [ Map_chunk_v3.Raw; Open; Closed ] and* nf = int_range 0 12 in
+        (let* layout = oneof_list [ Map_chunk_v3.Raw; Open; Closed ]
+         and* nf = int_range 0 12 in
          let* feats =
            list_size (return nf)
-             (let* nparts = oneof_weighted [ (8, return 1); (2, int_range 2 4) ] in
+             (let* nparts =
+                oneof_weighted [ (8, return 1); (2, int_range 2 4) ]
+              in
               list_size (return nparts) (int_range 0 9))
          in
          return (layout, feats))
     in
-    let* tier = int_range 0 3 and* quantum = oneof_list [ 10.; 1.; 0.1; 0.05 ] in
-    let point = ref 0 and feature = ref 0 and part_lens = ref [] and multi = ref [] in
+    let* tier = int_range 0 3
+    and* quantum = oneof_list [ 10.; 1.; 0.1; 0.05 ] in
+    let point = ref 0
+    and feature = ref 0
+    and part_lens = ref []
+    and multi = ref [] in
     let groups =
       List.mapi
         (fun k (layout, feats) ->
           let p0 = !point and f0 = !feature in
           List.iter
             (fun parts ->
-              if List.length parts > 1 then multi := (!feature, List.length parts - 1) :: !multi;
+              if List.length parts > 1 then
+                multi := (!feature, List.length parts - 1) :: !multi;
               List.iter
                 (fun l ->
-                  let l = l + Map_chunk_v3.(match layout with Raw | Closed -> 3 | Open -> 2) in
+                  let l =
+                    l
+                    + Map_chunk_v3.(
+                        match layout with Raw | Closed -> 3 | Open -> 2)
+                  in
                   part_lens := l :: !part_lens;
-                  point := !point + l + (match layout with Raw -> 0 | Open -> 1 | Closed -> 2))
+                  point :=
+                    !point + l
+                    + match layout with Raw -> 0 | Open -> 1 | Closed -> 2)
                 parts;
               incr feature)
             feats;
@@ -835,7 +1116,10 @@ let gen_v3 =
     let* anchors = array_size (return (2 * nf)) gen_delta in
     let* deltas = array_size (return (2 * (stored - nf))) gen_delta in
     let* feat_info = array_size (return nf) (int_range 0 7) in
-    let* feat_id = array_size (return nf) (oneof [ map Int64.of_int (int_range 0 1_000_000_000); int64 ]) in
+    let* feat_id =
+      array_size (return nf)
+        (oneof [ map Int64.of_int (int_range 0 1_000_000_000); int64 ])
+    in
     let* ox = float_range (-2e7) 2e7 and* oy = float_range (-2e7) 2e7 in
     return
       {
@@ -844,7 +1128,13 @@ let gen_v3 =
             tier;
             origin_x = Float.round (ox /. quantum) *. quantum;
             origin_y = Float.round (oy /. quantum) *. quantum;
-            box = { Map_chunk.min_x = ox; min_y = oy; max_x = ox +. 1.; max_y = oy +. 1. };
+            box =
+              {
+                Map_chunk.min_x = ox;
+                min_y = oy;
+                max_x = ox +. 1.;
+                max_y = oy +. 1.;
+              };
             quantum;
             groups = Array.of_list groups;
           };
@@ -860,28 +1150,40 @@ let gen_v3 =
 let v3_tests =
   QCheck.
     [
-      Test.make ~name:"v3: read (to_bytes t) = t, bytes stable" ~count:500 (make gen_v3) (fun t ->
+      Test.make ~name:"v3: read (to_bytes t) = t, bytes stable" ~count:500
+        (make gen_v3) (fun t ->
           let b = Map_chunk_v3.to_bytes t in
           let r = Map_chunk_v3.read (source b) in
-          r = t && Bytes.equal b (Map_chunk_v3.to_bytes r)
+          r = t
+          && Bytes.equal b (Map_chunk_v3.to_bytes r)
           && Map_chunk_v3.read_head (source b) = t.head
-          && String.concat "" (List.map snd (Map_chunk_v3.sections (source b))) = Bytes.to_string b);
-      Test.make ~name:"v3: the geometry prefix alone decodes as the whole chunk; the tail alone gives the metadata"
-        ~count:500 (make gen_v3) (fun t ->
+          && String.concat "" (List.map snd (Map_chunk_v3.sections (source b)))
+             = Bytes.to_string b);
+      Test.make
+        ~name:
+          "v3: the geometry prefix alone decodes as the whole chunk; the tail \
+           alone gives the metadata" ~count:500 (make gen_v3) (fun t ->
           let b = Map_chunk_v3.to_bytes t in
           let n = Map_chunk_v3.geometry_length (source b) in
-          let prefix = Bytes.sub b 0 n and tail = Bytes.sub b n (Bytes.length b - n) in
+          let prefix = Bytes.sub b 0 n
+          and tail = Bytes.sub b n (Bytes.length b - n) in
           let g = Map_chunk_v3.read_geometry (source prefix) in
           let c = Map_chunk_v3.to_chunk t and cg = Map_chunk_v3.to_chunk g in
           n < Bytes.length b
           && g = { t with feat_info = [||]; feat_id = [||] }
           && Map_chunk_v3.read_geometry (source b) = g
           && Map_chunk_v3.read_head (source prefix) = t.head
-          && Map_chunk_v3.read_metadata (source tail) t.head = (t.feat_info, t.feat_id)
+          && Map_chunk_v3.read_metadata (source tail) t.head
+             = (t.feat_info, t.feat_id)
           (* Without the metadata, to_chunk gives the same points, groups and triangles. *)
-          && cg.points = c.points && cg.groups = c.groups && cg.feat_point = c.feat_point && cg.coded = c.coded
+          && cg.points = c.points
+          && cg.groups = c.groups
+          && cg.feat_point = c.feat_point
+          && cg.coded = c.coded
           && Bigarray.Array1.dim cg.feat_id = Bigarray.Array1.dim c.feat_id);
-      Test.make ~name:"v3: to_chunk: GPU points, breaks and closing vertices per layout" ~count:300 (make gen_v3) (fun t ->
+      Test.make
+        ~name:"v3: to_chunk: GPU points, breaks and closing vertices per layout"
+        ~count:300 (make gen_v3) (fun t ->
           let c = Map_chunk_v3.to_chunk t in
           Map_chunk.check c;
           let h = t.head in
@@ -890,7 +1192,9 @@ let v3_tests =
           Array.iter (fun (f, e) -> extra.(f) <- e) t.multi_parts;
           Array.iter
             (fun (g : Map_chunk_v3.group) ->
-              for f = g.feature_first to g.feature_first + g.feature_count - 1 do
+              for
+                f = g.feature_first to g.feature_first + g.feature_count - 1
+              do
                 let p = ref (Int32.to_int c.feat_point.{f}) in
                 for _ = 0 to extra.(f) do
                   let l = t.part_lens.(!part) in
@@ -900,26 +1204,40 @@ let v3_tests =
                     if Map_pack.is_break c.points.{2 * i} then ok := false
                   done;
                   p := !p + l;
-                  (match g.layout with
+                  match g.layout with
                   | Raw -> ()
                   | Open ->
-                      if not (Map_pack.is_break c.points.{2 * !p}) then ok := false;
+                      if not (Map_pack.is_break c.points.{2 * !p}) then
+                        ok := false;
                       incr p
                   | Closed ->
-                      if c.points.{2 * !p} <> c.points.{2 * first} || c.points.{(2 * !p) + 1} <> c.points.{(2 * first) + 1} then
+                      if
+                        c.points.{2 * !p} <> c.points.{2 * first}
+                        || c.points.{(2 * !p) + 1} <> c.points.{(2 * first) + 1}
+                      then ok := false;
+                      if not (Map_pack.is_break c.points.{2 * (!p + 1)}) then
                         ok := false;
-                      if not (Map_pack.is_break c.points.{2 * (!p + 1)}) then ok := false;
-                      p := !p + 2)
+                      p := !p + 2
                 done;
                 let info = c.feat_info.{f} in
-                if Map_chunk.info_cls info <> g.cls || Map_chunk.info_bucket info <> g.bucket then ok := false
+                if
+                  Map_chunk.info_cls info <> g.cls
+                  || Map_chunk.info_bucket info <> g.bucket
+                then ok := false
               done)
             h.groups;
           !ok);
-      Test.make ~name:"v3: mutated, truncated or misdeclared chunks: Format_error or a valid chunk" ~count:3000
+      Test.make
+        ~name:
+          "v3: mutated, truncated or misdeclared chunks: Format_error or a \
+           valid chunk"
+        ~count:3000
         (make
            Gen.(
-             let* t = gen_v3 and* k = int_range 0 1_000_000 and* b = int_range 0 255 and* kind = int_range 0 3 in
+             let* t = gen_v3
+             and* k = int_range 0 1_000_000
+             and* b = int_range 0 255
+             and* kind = int_range 0 3 in
              return (t, k, b, kind)))
         (fun (t, k, b, kind) ->
           let bytes = Map_chunk_v3.to_bytes t in
@@ -940,7 +1258,11 @@ let v3_tests =
             | _ ->
                 (* A byte of the groups or the section lengths. *)
                 let m = Bytes.copy bytes in
-                let tables = String.length (List.assoc "groups and lengths" (Map_chunk_v3.sections (source bytes))) in
+                let tables =
+                  String.length
+                    (List.assoc "groups and lengths"
+                       (Map_chunk_v3.sections (source bytes)))
+                in
                 Bytes.set m (76 + (k mod tables)) (Char.chr b);
                 m
           in
@@ -974,24 +1296,39 @@ let conversion_ok ?(name = "") ~quantum (c : Map_chunk.t) =
   if r <> t then fail "read <> of_chunk"
   else if e.groups <> c.groups then fail "groups"
   else if e.coded <> c.coded then fail "coded triangles"
-  else if e.feat_point <> c.feat_point || e.feat_info <> c.feat_info || e.feat_id <> c.feat_id then fail "features"
+  else if
+    e.feat_point <> c.feat_point
+    || e.feat_info <> c.feat_info || e.feat_id <> c.feat_id
+  then fail "features"
   else begin
     let ok = ref true and worst = ref 0. in
     for i = 0 to Map_chunk.points c - 1 do
-      let bx = Map_pack.is_break c.points.{2 * i} and ex = Map_pack.is_break e.points.{2 * i} in
+      let bx = Map_pack.is_break c.points.{2 * i}
+      and ex = Map_pack.is_break e.points.{2 * i} in
       if bx <> ex then ok := false
       else if not bx then
         for k = 0 to 1 do
-          let v2 = c.points.{(2 * i) + k} +. if k = 0 then c.origin_x else c.origin_y in
-          let v3 = e.points.{(2 * i) + k} +. if k = 0 then e.origin_x else e.origin_y in
+          let v2 =
+            c.points.{(2 * i) + k} +. if k = 0 then c.origin_x else c.origin_y
+          in
+          let v3 =
+            e.points.{(2 * i) + k} +. if k = 0 then e.origin_x else e.origin_y
+          in
           let d = Float.abs (v3 -. v2) in
           worst := Float.max !worst d;
           (* f32 rounding of both points: relative 2^-24 of the chunk-local value. *)
-          let eps = (Float.abs c.points.{(2 * i) + k} +. Float.abs e.points.{(2 * i) + k}) *. 6e-8 in
+          let eps =
+            (Float.abs c.points.{(2 * i) + k}
+            +. Float.abs e.points.{(2 * i) + k})
+            *. 6e-8
+          in
           if d > (quantum /. 2.) +. eps +. 1e-9 then ok := false
         done
     done;
-    if not !ok then fail (Printf.sprintf "a point moved by %g for a quantum of %g" !worst quantum) else true
+    if not !ok then
+      fail
+        (Printf.sprintf "a point moved by %g for a quantum of %g" !worst quantum)
+    else true
   end
 
 (* Random v2 chunks of the shapes the builder writes: fill-only rings (no break),
@@ -1009,16 +1346,26 @@ let gen_v2 =
         (List.map
            (fun kind ->
              list_size (int_range 1 8)
-               (let* nparts = oneof_weighted [ (6, return 1); (1, int_range 2 3) ] in
+               (let* nparts =
+                  oneof_weighted [ (6, return 1); (1, int_range 2 3) ]
+                in
                 list_size (return nparts)
                   (let* ring = if kind = 3 then bool else return (kind <> 1) in
                    let* n = int_range (if ring then 3 else 2) 12 in
-                   let* cx = float_range (-.extent) extent and* cy = float_range (-.extent) extent in
-                   let* pts = list_size (return n) (pair (float_range (-30.) 30.) (float_range (-30.) 30.)) in
+                   let* cx = float_range (-.extent) extent
+                   and* cy = float_range (-.extent) extent in
+                   let* pts =
+                     list_size (return n)
+                       (pair (float_range (-30.) 30.) (float_range (-30.) 30.))
+                   in
                    return (ring, List.map (fun (x, y) -> (cx +. x, cy +. y)) pts))))
            kinds)
     in
-    let pts = ref [] and np = ref 0 and fp = ref [] and nf = ref 0 and groups = ref [] in
+    let pts = ref []
+    and np = ref 0
+    and fp = ref []
+    and nf = ref 0
+    and groups = ref [] in
     let add (x, y) =
       pts := y :: x :: !pts;
       incr np
@@ -1066,7 +1413,12 @@ let gen_v2 =
         for f = g.feature_first to g.feature_first + g.feature_count - 1 do
           info.(f) <-
             Map_chunk.info ~cls:g.cls ~bucket:g.bucket
-              ~osm_type:(match types.(f) land 3 with 0 -> Node | 1 -> Way | 2 -> Relation | _ -> Sea)
+              ~osm_type:
+                (match types.(f) land 3 with
+                | 0 -> Node
+                | 1 -> Way
+                | 2 -> Relation
+                | _ -> Sea)
               ~piece:(types.(f) >= 4)
         done)
       groups;
@@ -1077,7 +1429,8 @@ let gen_v2 =
     for i = 0 to !np - 1 do
       if not (Map_pack.is_break points.{2 * i}) then
         let x = points.{2 * i} +. ox and y = points.{(2 * i) + 1} +. oy in
-        box := Map_chunk.union !box { min_x = x; min_y = y; max_x = x; max_y = y }
+        box :=
+          Map_chunk.union !box { min_x = x; min_y = y; max_x = x; max_y = y }
     done;
     return
       ( kinds,
@@ -1091,13 +1444,19 @@ let gen_v2 =
           coded = { topology = ""; bits = "" };
           feat_point = i32 (Array.of_list (List.rev_map Int32.of_int !fp));
           feat_info = i32 info;
-          feat_id = Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout (Array.map Float.of_int ids);
+          feat_id =
+            Bigarray.Array1.of_array Bigarray.float64 Bigarray.c_layout
+              (Array.map Float.of_int ids);
         } ))
 
 let conversion_tests =
   QCheck.
     [
-      Test.make ~name:"v2 -> v3 -> v2: same features and triangles, points within quantum / 2, layouts" ~count:500
+      Test.make
+        ~name:
+          "v2 -> v3 -> v2: same features and triangles, points within quantum \
+           / 2, layouts"
+        ~count:500
         (make Gen.(pair gen_v2 (oneof_list [ 0.1; 1.; 10. ])))
         (fun ((kinds, c), quantum) ->
           conversion_ok ~quantum c
@@ -1107,9 +1466,11 @@ let conversion_tests =
             (fun kind (g : Map_chunk_v3.group) ->
               match (kind, g.layout) with
               | 0, Raw | 1, Open | 2, Closed -> true
-              | 3, (Open | Closed) -> true (* Closed when every part drawn was a ring *)
+              | 3, (Open | Closed) ->
+                  true (* Closed when every part drawn was a ring *)
               | _ -> false)
-            kinds (Array.to_list t.head.groups));
+            kinds
+            (Array.to_list t.head.groups));
     ]
 
 (* ---- Real chunks ---- *)
@@ -1122,13 +1483,24 @@ let real_maps maps =
         let read f = In_channel.with_open_bin f In_channel.input_all in
         let m = Map_manifest.read (Container.source_of_string (read map)) in
         if m.paging.index <> "" then
-          Map_manifest.load_index ~digest:Osm_render.Map_digest.digest m (Container.source_of_string (read (Filename.concat (Filename.dirname map) m.paging.index)));
-        let data = Container.source_of_string (read (Filename.concat (Filename.dirname map) m.data)) in
-        let n = ref 0 and v2 = ref 0 and v3 = ref 0 and layouts = Array.make 3 0 in
+          Map_manifest.load_index ~digest:Osm_render.Map_digest.digest m
+            (Container.source_of_string
+               (read (Filename.concat (Filename.dirname map) m.paging.index)));
+        let data =
+          Container.source_of_string
+            (read (Filename.concat (Filename.dirname map) m.data))
+        in
+        let n = ref 0
+        and v2 = ref 0
+        and v3 = ref 0
+        and layouts = Array.make 3 0 in
         Array.iteri
           (fun i (e : Map_manifest.chunk) ->
             if not (Map_manifest.is_label_chunk m i) then begin
-              let src = Container.sub_source data ~pos:(int_of_float e.offset) ~len:e.length in
+              let src =
+                Container.sub_source data ~pos:(int_of_float e.offset)
+                  ~len:e.length
+              in
               let c, quantum =
                 if m.chunk_format = 3 then begin
                   let t = Map_chunk_v3.read src in
@@ -1136,33 +1508,50 @@ let real_maps maps =
                      tail alone, its metadata. *)
                   let pos = int_of_float e.offset in
                   let prefix = Container.sub_source data ~pos ~len:e.prefix in
-                  check (Printf.sprintf "%s chunk %d: geometry prefix" map i)
+                  check
+                    (Printf.sprintf "%s chunk %d: geometry prefix" map i)
                     (Map_chunk_v3.geometry_length src = e.prefix
-                    && Map_chunk_v3.read_geometry prefix = { t with feat_info = [||]; feat_id = [||] }
+                    && Map_chunk_v3.read_geometry prefix
+                       = { t with feat_info = [||]; feat_id = [||] }
                     && Map_chunk_v3.read_metadata
-                         (Container.source_of_string (data.sub_string ~pos:(pos + e.prefix) ~len:(e.length - e.prefix)))
+                         (Container.source_of_string
+                            (data.sub_string ~pos:(pos + e.prefix)
+                               ~len:(e.length - e.prefix)))
                          t.head
                        = (t.feat_info, t.feat_id));
                   (Map_chunk_v3.to_chunk t, t.head.quantum)
                 end
-                else (Map_chunk.read src, match Map_manifest.tier_of_chunk m i with 0 | 1 -> 10. | 2 -> 1. | _ -> 0.1)
+                else
+                  ( Map_chunk.read src,
+                    match Map_manifest.tier_of_chunk m i with
+                    | 0 | 1 -> 10.
+                    | 2 -> 1.
+                    | _ -> 0.1 )
               in
               let t = Map_chunk_v3.of_chunk ~quantum c in
               Array.iter
                 (fun (g : Map_chunk_v3.group) ->
-                  let k = match g.layout with Raw -> 0 | Open -> 1 | Closed -> 2 in
+                  let k =
+                    match g.layout with Raw -> 0 | Open -> 1 | Closed -> 2
+                  in
                   layouts.(k) <- layouts.(k) + 1)
                 t.head.groups;
-              check (Printf.sprintf "%s chunk %d: conversion" map i) (conversion_ok ~name:(string_of_int i) ~quantum c);
-              check (Printf.sprintf "%s chunk %d: manifest points" map i) (Map_chunk_v3.points t.head = e.points);
+              check
+                (Printf.sprintf "%s chunk %d: conversion" map i)
+                (conversion_ok ~name:(string_of_int i) ~quantum c);
+              check
+                (Printf.sprintf "%s chunk %d: manifest points" map i)
+                (Map_chunk_v3.points t.head = e.points);
               incr n;
               v2 := !v2 + Bytes.length (Map_chunk.to_bytes c);
               v3 := !v3 + Bytes.length (Map_chunk_v3.to_bytes t)
             end)
           m.chunks;
         Printf.printf
-          "ok   %s: %d geometry chunks v2 -> v3 -> v2 (same features and triangles, points within quantum / 2): %d -> %d \
-           bytes; groups Raw %d, Open %d, Closed %d\n%!"
+          "ok   %s: %d geometry chunks v2 -> v3 -> v2 (same features and \
+           triangles, points within quantum / 2): %d -> %d bytes; groups Raw \
+           %d, Open %d, Closed %d\n\
+           %!"
           (Filename.basename map) !n !v2 !v3 layouts.(0) layouts.(1) layouts.(2)
       end)
     maps
@@ -1172,6 +1561,9 @@ let () =
   fixed_rice ();
   fixed_hostile_counts ();
   Printf.printf "ok   %d fixed BP32, Rice32 and hostile-count cases\n%!" !count;
-  let r = QCheck_base_runner.run_tests ~verbose:false (bp32_tests @ rice_tests @ v3_tests @ conversion_tests) in
+  let r =
+    QCheck_base_runner.run_tests ~verbose:false
+      (bp32_tests @ rice_tests @ v3_tests @ conversion_tests)
+  in
   if r <> 0 then exit r;
   real_maps (List.tl (Array.to_list Sys.argv))

@@ -23,7 +23,8 @@ val get : 'a t -> int -> 'a
 val get_opt : 'a t -> int -> 'a option
 
 val get_int_array : int list t -> int -> int array
-(** Reads an [int list] row directly into an [int array] without an intermediate list.
+(** Reads an [int list] row directly into an [int array] without an intermediate
+    list.
     @raise Invalid_argument if the value is null or out of bounds. *)
 
 val get_int_array_opt : int list t -> int -> int array option
@@ -33,7 +34,8 @@ val list_length : 'a list t -> int -> int
     @raise Invalid_argument if the value is null or out of bounds. *)
 
 val int_list_min_max_opt : int list t -> int -> (int * int) option
-(** Scans an [int list] row directly for [(min, max)]; [None] if null or empty. *)
+(** Scans an [int list] row directly for [(min, max)]; [None] if null or empty.
+*)
 
 val to_list : 'a t -> 'a list
 (** @raise Invalid_argument if a value is null. *)
@@ -82,7 +84,8 @@ module String_codes : sig
   val code : codes -> int -> int
 end
 
-(** Direct read-only view over an [int list] slice, for zero-allocation element access. *)
+(** Direct read-only view over an [int list] slice, for zero-allocation element
+    access. *)
 module Int_list : sig
   type elems = I64 of Engine_buffer.int64s | I32 of Engine_buffer.int32s
   type view
@@ -94,8 +97,8 @@ module Int_list : sig
   val elem : view -> int -> int
 end
 
-(** Direct read-only view over the dictionary codes of a [string list] slice, for
-    zero-allocation scanning and dictionary-code matching. *)
+(** Direct read-only view over the dictionary codes of a [string list] slice,
+    for zero-allocation scanning and dictionary-code matching. *)
 module String_list_codes : sig
   type codes
   type dict_key
@@ -105,6 +108,7 @@ module String_list_codes : sig
   val dict_key : codes -> dict_key
   val same_dict_key : dict_key -> codes -> bool
   val dict_size : codes -> int
+
   val find_code : codes -> string -> int
   (** Dictionary code of the string, or [-1] if absent. *)
 

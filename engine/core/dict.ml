@@ -16,43 +16,48 @@ type tail_buf = { tdata : chars; tends : Engine_buffer.int64s }
    promote their tail to off-heap Bigarrays so Planet-scale dictionaries (~200M strings)
    hold zero strings in the OCaml heap. *)
 let small_limit = 4096
-
 let next_dict_id = Atomic.make 0
 let fresh_id () = Atomic.fetch_and_add next_dict_id 1
 
 type t = {
-  id : int;  (** Monotonic unique ID for lock-free/GC-free remap cache keying. *)
+  id : int;
+      (** Monotonic unique ID for lock-free/GC-free remap cache keying. *)
   data : chars;  (** Base strings, concatenated. *)
   ends : Engine_buffer.int64s;  (** End offset of each base string. *)
   base : int;
-  mutable small_tail : string array;  (** Non-empty while in small-transient mode. *)
+  mutable small_tail : string array;
+      (** Non-empty while in small-transient mode. *)
   mutable tail_buf : tail_buf;  (** Off-heap strings added after the base. *)
   mutable tail_bytes : int;  (** Bytes used in [tail_buf.tdata]. *)
-  mutable tail_size : int;  (** Number of strings in tail (either small or off-heap). *)
+  mutable tail_size : int;
+      (** Number of strings in tail (either small or off-heap). *)
   mutable offheap_tail : bool;
   mutable index : index option;
-  lock : Mutex.t;  (** For [index], [find] and [add]: queries run on several domains. *)
+  lock : Mutex.t;
+      (** For [index], [find] and [add]: queries run on several domains. *)
   mutable cache : (int * string) array;
-      (** Off-heap strings read recently, direct-mapped by code (allocated on first use):
-          reading the same string again does not copy it again. Each slot holds an
-          immutable pair, so that domains racing on a slot see a consistent one. *)
+      (** Off-heap strings read recently, direct-mapped by code (allocated on
+          first use): reading the same string again does not copy it again. Each
+          slot holds an immutable pair, so that domains racing on a slot see a
+          consistent one. *)
   mutable last_remap_id : int;
-      (** 1-entry cache of the last source dictionary ID remapped into [dst] (protected
-          by [dst.lock]): reuses the code-mapping array across columns sharing a block
-          dictionary without retaining source dictionaries or touching ephemerons. *)
+      (** 1-entry cache of the last source dictionary ID remapped into [dst]
+          (protected by [dst.lock]): reuses the code-mapping array across
+          columns sharing a block dictionary without retaining source
+          dictionaries or touching ephemerons. *)
   mutable last_remap_len : int;
   mutable last_remap : int array;
   mutable src_remap_dst : int;
-      (** Destination dictionary ID cached on [src] by {!intern_codes} ([-1] until bound).
-          Once bound, slots transition at most once from [-1] to [>= 0] before worker
-          tasks read them, enabling lock-free parallel {!remap_codes}. *)
+      (** Destination dictionary ID cached on [src] by {!intern_codes} ([-1]
+          until bound). Once bound, slots transition at most once from [-1] to
+          [>= 0] before worker tasks read them, enabling lock-free parallel
+          {!remap_codes}. *)
   mutable src_remap : int array;
   mutable persistent : bool;
 }
 
 let cache_size = 1 lsl 16
 let no_entry = (-1, "")
-
 let empty_chars = A.create Bigarray.char Bigarray.c_layout 0
 
 let empty_tail_buf () =
@@ -85,8 +90,12 @@ let of_buffers ~data ~ends =
   let prev = ref 0L in
   for i = 0 to n - 1 do
     let e = A.get ends i in
-    if Int64.compare e !prev < 0 || Int64.compare e (Int64.of_int (A.dim data)) > 0 then
-      invalid_arg "Dict.of_buffers: string ends are not increasing within the data";
+    if
+      Int64.compare e !prev < 0
+      || Int64.compare e (Int64.of_int (A.dim data)) > 0
+    then
+      invalid_arg
+        "Dict.of_buffers: string ends are not increasing within the data";
     prev := e
   done;
   {
@@ -118,13 +127,14 @@ let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
   if total < 0 || total > String.length data then
     invalid_arg "Dict.of_packed_strings: offsets out of bounds";
   let buf = A.create Bigarray.char Bigarray.c_layout total in
-  if total > 0 then begin
-    if total = String.length data then Engine_kernels.Active.blit_string_to_chars data buf ~dpos:0
+  if total > 0 then
+    begin if total = String.length data then
+      Engine_kernels.Active.blit_string_to_chars data buf ~dpos:0
     else
       for k = 0 to total - 1 do
         A.unsafe_set buf k (String.unsafe_get data k)
       done
-  end;
+    end;
   let ends = Engine_buffer.create Engine_buffer.int64 n in
   let prev = ref 0 in
   for i = 0 to n - 1 do
@@ -227,14 +237,14 @@ let empty_slot = -1l
 let hash_string s =
   let h = ref 0x4bf29ce484222325 in
   for k = 0 to String.length s - 1 do
-    h := (!h lxor Char.code (String.unsafe_get s k)) * 0x100000001b3
+    h := !h lxor Char.code (String.unsafe_get s k) * 0x100000001b3
   done;
   !h land max_int
 
 let hash_chars (data : chars) o n =
   let h = ref 0x4bf29ce484222325 in
   for k = 0 to n - 1 do
-    h := (!h lxor Char.code (A.unsafe_get data (o + k))) * 0x100000001b3
+    h := !h lxor Char.code (A.unsafe_get data (o + k)) * 0x100000001b3
   done;
   !h land max_int
 
@@ -252,7 +262,8 @@ let hash_code d code =
 
 (* String [code] of [d] equals [s]. *)
 let equal_code d code s =
-  if code >= d.base && not d.offheap_tail then String.equal (Array.unsafe_get d.small_tail (code - d.base)) s
+  if code >= d.base && not d.offheap_tail then
+    String.equal (Array.unsafe_get d.small_tail (code - d.base)) s
   else
     let buf, o, len =
       if code < d.base then
@@ -267,14 +278,18 @@ let equal_code d code s =
     len = String.length s
     &&
     let rec go k =
-      k = len || (Char.equal (A.unsafe_get buf (o + k)) (String.unsafe_get s k) && go (k + 1))
+      k = len
+      || Char.equal (A.unsafe_get buf (o + k)) (String.unsafe_get s k)
+         && go (k + 1)
     in
     go 0
 
 (* Strings [a] and [b] of [d] (read in place: no copy) are equal. *)
 let equal_codes d a b =
-  if b >= d.base && not d.offheap_tail then equal_code d a (Array.unsafe_get d.small_tail (b - d.base))
-  else if a >= d.base && not d.offheap_tail then equal_code d b (Array.unsafe_get d.small_tail (a - d.base))
+  if b >= d.base && not d.offheap_tail then
+    equal_code d a (Array.unsafe_get d.small_tail (b - d.base))
+  else if a >= d.base && not d.offheap_tail then
+    equal_code d b (Array.unsafe_get d.small_tail (a - d.base))
   else
     let ba, oa, na =
       if a < d.base then
@@ -299,7 +314,9 @@ let equal_codes d a b =
     na = nb
     &&
     let rec go k =
-      k = na || (Char.equal (A.unsafe_get ba (oa + k)) (A.unsafe_get bb (ob + k)) && go (k + 1))
+      k = na
+      || Char.equal (A.unsafe_get ba (oa + k)) (A.unsafe_get bb (ob + k))
+         && go (k + 1)
     in
     go 0
 
@@ -316,7 +333,8 @@ let probe d (slots : Engine_buffer.int32s) h s =
   let mask = A.dim slots - 1 in
   let rec go i =
     let c = A.unsafe_get slots i in
-    if Int32.equal c empty_slot || equal_code d (Int32.to_int c) s then i else go ((i + 1) land mask)
+    if Int32.equal c empty_slot || equal_code d (Int32.to_int c) s then i
+    else go ((i + 1) land mask)
   in
   go (h land mask)
 
@@ -324,7 +342,8 @@ let probe d (slots : Engine_buffer.int32s) h s =
 let insert_new (slots : Engine_buffer.int32s) h code =
   let mask = A.dim slots - 1 in
   let rec go i =
-    if Int32.equal (A.unsafe_get slots i) empty_slot then A.unsafe_set slots i (Int32.of_int code)
+    if Int32.equal (A.unsafe_get slots i) empty_slot then
+      A.unsafe_set slots i (Int32.of_int code)
     else go ((i + 1) land mask)
   in
   go (h land mask)
@@ -336,18 +355,24 @@ let index d =
       let n = size d in
       let slots = Engine_buffer.create Engine_buffer.int32 (capacity_for n) in
       let dup =
-        Engine_kernels.Active.dict_build_index ~data:d.data ~ends:d.ends ~n:d.base ~slots
+        Engine_kernels.Active.dict_build_index ~data:d.data ~ends:d.ends
+          ~n:d.base ~slots
       in
       if dup >= 0 then
-        invalid_arg (Printf.sprintf "Dict: string %S appears twice in the dictionary" (get d dup));
+        invalid_arg
+          (Printf.sprintf "Dict: string %S appears twice in the dictionary"
+             (get d dup));
       let mask = A.dim slots - 1 in
       for code = d.base to n - 1 do
         let h = hash_code d code in
         let rec go i =
           let c = A.unsafe_get slots i in
-          if Int32.equal c empty_slot then A.unsafe_set slots i (Int32.of_int code)
+          if Int32.equal c empty_slot then
+            A.unsafe_set slots i (Int32.of_int code)
           else if equal_codes d (Int32.to_int c) code then
-            invalid_arg (Printf.sprintf "Dict: string %S appears twice in the dictionary" (get d code))
+            invalid_arg
+              (Printf.sprintf "Dict: string %S appears twice in the dictionary"
+                 (get d code))
           else go ((i + 1) land mask)
         in
         go (h land mask)
@@ -360,8 +385,9 @@ let find_code d ix s =
   if d.offheap_tail then
     let tb = d.tail_buf in
     let r =
-      Engine_kernels.Active.dict_probe_string ~base_data:d.data ~base_ends:d.ends ~base:d.base
-        ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots:ix.slots s
+      Engine_kernels.Active.dict_probe_string ~base_data:d.data
+        ~base_ends:d.ends ~base:d.base ~tail_data:tb.tdata ~tail_ends:tb.tends
+        ~slots:ix.slots s
     in
     if r >= 0 then Some r else None
   else
@@ -387,7 +413,8 @@ let promote_to_offheap d =
       let s = Array.unsafe_get d.small_tail i in
       let slen = String.length s in
       let o = !pos in
-      if slen > 0 then Engine_kernels.Active.blit_string_to_chars s tdata ~dpos:o;
+      if slen > 0 then
+        Engine_kernels.Active.blit_string_to_chars s tdata ~dpos:o;
       pos := o + slen;
       A.unsafe_set tends i (Int64.of_int !pos)
     done;
@@ -408,7 +435,8 @@ let append_offheap d s =
         if need_ends > cur_ends then begin
           let cap = max need_ends (max 16 (2 * cur_ends)) in
           let e = Engine_buffer.create Engine_buffer.int64 cap in
-          if d.tail_size > 0 then A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
+          if d.tail_size > 0 then
+            A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
           e
         end
         else tb.tends
@@ -417,7 +445,8 @@ let append_offheap d s =
         if need_data > cur_data then begin
           let cap = max need_data (max 256 (2 * cur_data)) in
           let b = A.create Bigarray.char Bigarray.c_layout cap in
-          if d.tail_bytes > 0 then A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
+          if d.tail_bytes > 0 then
+            A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
           b
         end
         else tb.tdata
@@ -436,7 +465,8 @@ let append_offheap d s =
   d.tail_size <- d.tail_size + 1
 
 let append_tail d s =
-  if (not d.offheap_tail) && (d.persistent || d.tail_size >= small_limit) then promote_to_offheap d;
+  if (not d.offheap_tail) && (d.persistent || d.tail_size >= small_limit) then
+    promote_to_offheap d;
   if d.offheap_tail then append_offheap d s
   else begin
     if d.tail_size = Array.length d.small_tail then begin
@@ -449,15 +479,21 @@ let append_tail d s =
   end
 
 let rehash_slots d ix code =
-  let slots = Engine_buffer.create Engine_buffer.int32 (capacity_for (2 * (ix.count + 1))) in
+  let slots =
+    Engine_buffer.create Engine_buffer.int32 (capacity_for (2 * (ix.count + 1)))
+  in
   if d.base = 0 && d.offheap_tail then begin
     let tb = d.tail_buf in
     ignore
-      (Engine_kernels.Active.dict_build_index ~data:tb.tdata ~ends:tb.tends ~n:code ~slots : int)
+      (Engine_kernels.Active.dict_build_index ~data:tb.tdata ~ends:tb.tends
+         ~n:code ~slots
+        : int)
   end
   else if d.base > 0 then begin
     ignore
-      (Engine_kernels.Active.dict_build_index ~data:d.data ~ends:d.ends ~n:d.base ~slots : int);
+      (Engine_kernels.Active.dict_build_index ~data:d.data ~ends:d.ends
+         ~n:d.base ~slots
+        : int);
     for c = d.base to code - 1 do
       insert_new slots (hash_code d c) c
     done
@@ -480,7 +516,8 @@ let append_offheap_chars d (src : chars) ~pos ~len =
         if need_ends > cur_ends then begin
           let cap = max need_ends (max 16 (2 * cur_ends)) in
           let e = Engine_buffer.create Engine_buffer.int64 cap in
-          if d.tail_size > 0 then A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
+          if d.tail_size > 0 then
+            A.blit (A.sub tb.tends 0 d.tail_size) (A.sub e 0 d.tail_size);
           e
         end
         else tb.tends
@@ -489,7 +526,8 @@ let append_offheap_chars d (src : chars) ~pos ~len =
         if need_data > cur_data then begin
           let cap = max need_data (max 256 (2 * cur_data)) in
           let b = A.create Bigarray.char Bigarray.c_layout cap in
-          if d.tail_bytes > 0 then A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
+          if d.tail_bytes > 0 then
+            A.blit (A.sub tb.tdata 0 d.tail_bytes) (A.sub b 0 d.tail_bytes);
           b
         end
         else tb.tdata
@@ -510,13 +548,15 @@ let append_offheap_chars d (src : chars) ~pos ~len =
 let add_chars_unlocked d ix (src : chars) ~pos ~len =
   let tb = d.tail_buf in
   let r =
-    Engine_kernels.Active.dict_probe_chars ~base_data:d.data ~base_ends:d.ends ~base:d.base
-      ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots:ix.slots src ~pos ~len
+    Engine_kernels.Active.dict_probe_chars ~base_data:d.data ~base_ends:d.ends
+      ~base:d.base ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots:ix.slots src
+      ~pos ~len
   in
   if r >= 0 then r
   else begin
     let code = size d in
-    if code > Int32.to_int Int32.max_int then failwith "Dict.add: too many strings";
+    if code > Int32.to_int Int32.max_int then
+      failwith "Dict.add: too many strings";
     append_offheap_chars d src ~pos ~len;
     if 2 * (ix.count + 1) > A.dim ix.slots then begin
       rehash_slots d ix code;
@@ -531,13 +571,15 @@ let add_unlocked d ix s =
   if d.offheap_tail then
     let tb = d.tail_buf in
     let r =
-      Engine_kernels.Active.dict_probe_string ~base_data:d.data ~base_ends:d.ends ~base:d.base
-        ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots:ix.slots s
+      Engine_kernels.Active.dict_probe_string ~base_data:d.data
+        ~base_ends:d.ends ~base:d.base ~tail_data:tb.tdata ~tail_ends:tb.tends
+        ~slots:ix.slots s
     in
     if r >= 0 then r
     else begin
       let code = size d in
-      if code > Int32.to_int Int32.max_int then failwith "Dict.add: too many strings";
+      if code > Int32.to_int Int32.max_int then
+        failwith "Dict.add: too many strings";
       append_offheap d s;
       if 2 * (ix.count + 1) > A.dim ix.slots then begin
         rehash_slots d ix code;
@@ -554,7 +596,8 @@ let add_unlocked d ix s =
     if not (Int32.equal c empty_slot) then Int32.to_int c
     else begin
       let code = size d in
-      if code > Int32.to_int Int32.max_int then failwith "Dict.add: too many strings";
+      if code > Int32.to_int Int32.max_int then
+        failwith "Dict.add: too many strings";
       append_tail d s;
       if 2 * (ix.count + 1) > A.dim ix.slots then begin
         rehash_slots d ix code;
@@ -627,7 +670,9 @@ let of_array (table : string array) =
       total_bytes := !total_bytes + String.length (Array.unsafe_get table i)
     done;
     let tends = Engine_buffer.create Engine_buffer.int64 (max 16 n) in
-    let tdata = A.create Bigarray.char Bigarray.c_layout (max 256 !total_bytes) in
+    let tdata =
+      A.create Bigarray.char Bigarray.c_layout (max 256 !total_bytes)
+    in
     let tb = { tdata; tends } in
     let ix = { slots; count = 0 } in
     let d =
@@ -655,15 +700,17 @@ let of_array (table : string array) =
     for i = 0 to n - 1 do
       let s = Array.unsafe_get table i in
       let r =
-        Engine_kernels.Active.dict_probe_string ~base_data:d.data ~base_ends:d.ends ~base:0
-          ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots s
+        Engine_kernels.Active.dict_probe_string ~base_data:d.data
+          ~base_ends:d.ends ~base:0 ~tail_data:tb.tdata ~tail_ends:tb.tends
+          ~slots s
       in
       let c =
         if r >= 0 then r
         else begin
           let code = d.tail_size in
           let o = d.tail_bytes and slen = String.length s in
-          if slen > 0 then Engine_kernels.Active.blit_string_to_chars s tb.tdata ~dpos:o;
+          if slen > 0 then
+            Engine_kernels.Active.blit_string_to_chars s tb.tdata ~dpos:o;
           let nb = o + slen in
           A.unsafe_set tb.tends code (Int64.of_int nb);
           d.tail_bytes <- nb;
@@ -679,9 +726,7 @@ let of_array (table : string array) =
     (d, codes, !identity)
   end
 
-let add d s =
-  Mutex.protect d.lock @@ fun () ->
-  add_unlocked d (index d) s
+let add d s = Mutex.protect d.lock @@ fun () -> add_unlocked d (index d) s
 
 let fast_get src =
   if src.base = 0 && not src.offheap_tail then
@@ -750,7 +795,8 @@ let can_defer_intern ~dst ~src =
 
 let ensure_src_remap ~dst ~src =
   let src_sz = size src in
-  if src.src_remap_dst = dst.id && Array.length src.src_remap >= src_sz then src.src_remap
+  if src.src_remap_dst = dst.id && Array.length src.src_remap >= src_sz then
+    src.src_remap
   else if src.src_remap_dst = -1 then begin
     let r = Array.make src_sz (-1) in
     src.src_remap <- r;
@@ -764,7 +810,9 @@ let ensure_src_remap ~dst ~src =
     src.src_remap <- r;
     r
   end
-  else invalid_arg "Dict.intern_codes: source dictionary bound to another destination"
+  else
+    invalid_arg
+      "Dict.intern_codes: source dictionary bound to another destination"
 
 type probe_scratch = {
   mutable uniq_ids : Engine_buffer.int32s;
@@ -802,7 +850,7 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
           in
           scan 0
     in
-    if first_miss < len then
+    if first_miss < len then (
       Mutex.protect dst.lock @@ fun () ->
       if (not dst.offheap_tail) && dst.persistent then promote_to_offheap dst;
       let ix = index dst in
@@ -844,16 +892,20 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
           let sdata = src.data and sends = src.ends in
           if n_uniq >= 4 then begin
             let tb = dst.tail_buf in
-            Engine_kernels.Active.dict_probe_batch ~base_data:dst.data ~base_ends:dst.ends
-              ~base:dst.base ~tail_data:tb.tdata ~tail_ends:tb.tends ~slots:ix.slots
-              ~src_data:sdata ~src_ends:sends ~src_ids:uniq ~len:n_uniq ~out_codes:out;
+            Engine_kernels.Active.dict_probe_batch ~base_data:dst.data
+              ~base_ends:dst.ends ~base:dst.base ~tail_data:tb.tdata
+              ~tail_ends:tb.tends ~slots:ix.slots ~src_data:sdata
+              ~src_ends:sends ~src_ids:uniq ~len:n_uniq ~out_codes:out;
             for i = 0 to n_uniq - 1 do
               let sc = Int32.to_int (A.unsafe_get uniq i) in
               let dc = Int32.to_int (A.unsafe_get out i) in
               if dc >= 0 then Array.unsafe_set remap sc dc
               else begin
                 let o = start_in sends sc in
-                let c = add_chars_unlocked dst ix sdata ~pos:o ~len:(stop_in sends sc - o) in
+                let c =
+                  add_chars_unlocked dst ix sdata ~pos:o
+                    ~len:(stop_in sends sc - o)
+                in
                 Array.unsafe_set remap sc c
               end
             done
@@ -862,7 +914,10 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
             for i = 0 to n_uniq - 1 do
               let sc = Int32.to_int (A.unsafe_get uniq i) in
               let o = start_in sends sc in
-              let c = add_chars_unlocked dst ix sdata ~pos:o ~len:(stop_in sends sc - o) in
+              let c =
+                add_chars_unlocked dst ix sdata ~pos:o
+                  ~len:(stop_in sends sc - o)
+              in
               Array.unsafe_set remap sc c
             done
         end
@@ -884,11 +939,12 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
                   Array.unsafe_set remap sc (add_src sc)
               end
             done
-      end
+      end)
   end
 
 let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
-    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
+    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len
+    ?(validity : Engine_buffer.uint8s option) () =
   if len > 0 then begin
     (* Lock-free fast path when [src] was pre-interned into [dst] via {!intern_codes}. *)
     let done_k =
@@ -960,7 +1016,8 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
             done
         | Some v ->
             for k = 0 to len - 1 do
-              if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+              if A.unsafe_get v (pos + k) = 0 then
+                A.unsafe_set dst_codes (dpos + k) 0l
               else begin
                 let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
                 let dc = Array.unsafe_get remap sc in
@@ -985,7 +1042,8 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
             done
         | Some v ->
             for k = 0 to len - 1 do
-              if A.unsafe_get v (pos + k) = 0 then A.unsafe_set dst_codes (dpos + k) 0l
+              if A.unsafe_get v (pos + k) = 0 then
+                A.unsafe_set dst_codes (dpos + k) 0l
               else
                 let sc = Int32.to_int (A.unsafe_get src_codes (pos + k)) in
                 A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
@@ -993,7 +1051,8 @@ let remap_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos
   end
 
 let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
-    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ?(validity : Engine_buffer.uint8s option) () =
+    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len
+    ?(validity : Engine_buffer.uint8s option) () =
   if len > 0 then
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in
@@ -1040,7 +1099,9 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
       match validity with
       | None ->
           for k = 0 to len - 1 do
-            let sc = Int32.to_int (A.unsafe_get src_codes (Array.unsafe_get rows k)) in
+            let sc =
+              Int32.to_int (A.unsafe_get src_codes (Array.unsafe_get rows k))
+            in
             A.unsafe_set dst_codes (dpos + k) (Int32.of_int (add_src sc))
           done
       | Some v ->
@@ -1053,8 +1114,8 @@ let remap_rows ~dst ~src ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
           done
 
 let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
-    ~(src_codes : Engine_buffer.int32s) ~(rows : int array) ~(dst_codes : Engine_buffer.int32s)
-    ~dpos ~len ~total_elems =
+    ~(src_codes : Engine_buffer.int32s) ~(rows : int array)
+    ~(dst_codes : Engine_buffer.int32s) ~dpos ~len ~total_elems =
   if total_elems > 0 then
     Mutex.protect dst.lock @@ fun () ->
     let ix = index dst in
@@ -1096,8 +1157,9 @@ let remap_list_rows ~dst ~src ~(src_offsets : Engine_buffer.int64s)
       done
 
 let remap_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
-    ~(chunk_codes : Engine_buffer.int32s array) ~(validities : Engine_buffer.uint8s option array)
-    ~no_validity ~nulls ~(ids : int array) ~(offsets : int array)
+    ~(chunk_codes : Engine_buffer.int32s array)
+    ~(validities : Engine_buffer.uint8s option array) ~no_validity ~nulls
+    ~(ids : int array) ~(offsets : int array)
     ~(dst_codes : Engine_buffer.int32s) =
   let n = Array.length ids in
   if n > 0 then
@@ -1148,14 +1210,18 @@ let remap_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
         else
           let u = Array.unsafe_get dict_idx c in
           let src = Array.unsafe_get uniq_dicts u in
-          let sc = Int32.to_int (A.unsafe_get (Array.unsafe_get chunk_codes c) row) in
+          let sc =
+            Int32.to_int (A.unsafe_get (Array.unsafe_get chunk_codes c) row)
+          in
           A.unsafe_set dst_codes k (Int32.of_int (translate u src sc))
     done
 
 let remap_list_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
-    ~(chunk_offs : Engine_buffer.int64s array) ~(chunk_codes : Engine_buffer.int32s array)
-    ~(validities : Engine_buffer.uint8s option array) ~no_validity ~nulls ~(ids : int array)
-    ~(offsets : int array) ~(dst_codes : Engine_buffer.int32s) ~total_elems =
+    ~(chunk_offs : Engine_buffer.int64s array)
+    ~(chunk_codes : Engine_buffer.int32s array)
+    ~(validities : Engine_buffer.uint8s option array) ~no_validity ~nulls
+    ~(ids : int array) ~(offsets : int array)
+    ~(dst_codes : Engine_buffer.int32s) ~total_elems =
   let n = Array.length ids in
   if total_elems > 0 && n > 0 then
     Mutex.protect dst.lock @@ fun () ->
@@ -1224,7 +1290,8 @@ let remap_list_chunks ~dst ~(uniq_dicts : t array) ~(dict_idx : int array)
               else
                 for e = lo to hi - 1 do
                   let sc = Int32.to_int (A.unsafe_get scs e) in
-                  A.unsafe_set dst_codes !pos (Int32.of_int (add_unlocked dst ix (get src sc)));
+                  A.unsafe_set dst_codes !pos
+                    (Int32.of_int (add_unlocked dst ix (get src sc)));
                   incr pos
                 done
             end
@@ -1245,12 +1312,14 @@ let compare_chars_str (data : chars) o n1 s =
   go 0
 
 let compare d1 c1 d2 c2 =
-  if c1 < 0 || c1 >= size d1 || c2 < 0 || c2 >= size d2 then invalid_arg "Dict.compare";
+  if c1 < 0 || c1 >= size d1 || c2 < 0 || c2 >= size d2 then
+    invalid_arg "Dict.compare";
   let s1 = c1 >= d1.base && not d1.offheap_tail in
   let s2 = c2 >= d2.base && not d2.offheap_tail in
   match (s1, s2) with
   | true, true ->
-      String.compare (Array.unsafe_get d1.small_tail (c1 - d1.base))
+      String.compare
+        (Array.unsafe_get d1.small_tail (c1 - d1.base))
         (Array.unsafe_get d2.small_tail (c2 - d2.base))
   | false, true ->
       let b1, o1, n1 =
@@ -1275,7 +1344,8 @@ let compare d1 c1 d2 c2 =
           let o = start_in tb.tends j in
           (tb.tdata, o, stop_in tb.tends j - o)
       in
-      -(compare_chars_str b2 o2 n2 (Array.unsafe_get d1.small_tail (c1 - d1.base)))
+      -compare_chars_str b2 o2 n2
+         (Array.unsafe_get d1.small_tail (c1 - d1.base))
   | false, false ->
       let b1, o1, n1 =
         if c1 < d1.base then
@@ -1309,13 +1379,13 @@ let persistent d = d.persistent
 let check_sorted_i64 x0 codes d ~pos ~len ~strict =
   let r =
     if d.base = 0 && not d.offheap_tail then
-      Engine_kernels.Active.check_sorted_i64_small_dict x0 codes ~small_tail:d.small_tail
-        ~tail_size:d.tail_size ~pos ~len ~strict
+      Engine_kernels.Active.check_sorted_i64_small_dict x0 codes
+        ~small_tail:d.small_tail ~tail_size:d.tail_size ~pos ~len ~strict
     else
       let tb = d.tail_buf in
-      Engine_kernels.Active.check_sorted_i64_offheap_dict x0 codes ~pos ~len ~strict
-        ~base_data:d.data ~base_ends:d.ends ~base_n:d.base ~tail_data:tb.tdata
-        ~tail_ends:tb.tends ~tail_n:d.tail_size
+      Engine_kernels.Active.check_sorted_i64_offheap_dict x0 codes ~pos ~len
+        ~strict ~base_data:d.data ~base_ends:d.ends ~base_n:d.base
+        ~tail_data:tb.tdata ~tail_ends:tb.tends ~tail_n:d.tail_size
   in
   if r = -(len + 1) then invalid_arg "Dict.compare";
   r
@@ -1323,13 +1393,13 @@ let check_sorted_i64 x0 codes d ~pos ~len ~strict =
 let check_sorted_i32 x0 codes d ~pos ~len ~strict =
   let r =
     if d.base = 0 && not d.offheap_tail then
-      Engine_kernels.Active.check_sorted_i32_small_dict x0 codes ~small_tail:d.small_tail
-        ~tail_size:d.tail_size ~pos ~len ~strict
+      Engine_kernels.Active.check_sorted_i32_small_dict x0 codes
+        ~small_tail:d.small_tail ~tail_size:d.tail_size ~pos ~len ~strict
     else
       let tb = d.tail_buf in
-      Engine_kernels.Active.check_sorted_i32_offheap_dict x0 codes ~pos ~len ~strict
-        ~base_data:d.data ~base_ends:d.ends ~base_n:d.base ~tail_data:tb.tdata
-        ~tail_ends:tb.tends ~tail_n:d.tail_size
+      Engine_kernels.Active.check_sorted_i32_offheap_dict x0 codes ~pos ~len
+        ~strict ~base_data:d.data ~base_ends:d.ends ~base_n:d.base
+        ~tail_data:tb.tdata ~tail_ends:tb.tends ~tail_n:d.tail_size
   in
   if r = -(len + 1) then invalid_arg "Dict.compare";
   r

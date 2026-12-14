@@ -4,8 +4,24 @@ type colour = { r : float; g : float; b : float; a : float }
 type width = { metres : float; min_px : float; max_px : float }
 type kind = Triangles | Segments
 type pass = Fill | Outline | Casing | Inline | Arrows
-type paint = { colour : colour; width : width; extra_px : float; min_zoom : float; fade_zoom : float }
-type batch = { cls : int; kind : kind; pass : pass; z : int; first : int; count : int; paint : paint }
+
+type paint = {
+  colour : colour;
+  width : width;
+  extra_px : float;
+  min_zoom : float;
+  fade_zoom : float;
+}
+
+type batch = {
+  cls : int;
+  kind : kind;
+  pass : pass;
+  z : int;
+  first : int;
+  count : int;
+  paint : paint;
+}
 
 type frame = {
   origin_x : float;
@@ -36,7 +52,13 @@ let break = 1e30
 let is_break x = Float.abs x >. 1e29
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 let kind_code = function Triangles -> 0 | Segments -> 1
-let pass_code = function Fill -> 0 | Outline -> 1 | Casing -> 2 | Inline -> 3 | Arrows -> 4
+
+let pass_code = function
+  | Fill -> 0
+  | Outline -> 1
+  | Casing -> 2
+  | Inline -> 3
+  | Arrows -> 4
 
 let pass_name = function
   | Fill -> "fill"
@@ -58,12 +80,25 @@ let pass_of_code = function
   | 4 -> Arrows
   | p -> fail "unknown batch pass %d" p
 
-let x_of_lon (f : frame) lon = Mercator.x_of_lon (float lon *. 1e-7) -. f.origin_x
-let y_of_lat (f : frame) lat = Mercator.y_of_lat (float lat *. 1e-7) -. f.origin_y
+let x_of_lon (f : frame) lon =
+  Mercator.x_of_lon (float lon *. 1e-7) -. f.origin_x
+
+let y_of_lat (f : frame) lat =
+  Mercator.y_of_lat (float lat *. 1e-7) -. f.origin_y
+
 let project f ~lon ~lat = (x_of_lon f lon, y_of_lat f lat)
 
 let frame_floats f =
-  [| f.origin_x; f.origin_y; f.min_x; f.min_y; f.max_x; f.max_y; f.units_per_metre; 0. |]
+  [|
+    f.origin_x;
+    f.origin_y;
+    f.min_x;
+    f.min_y;
+    f.max_x;
+    f.max_y;
+    f.units_per_metre;
+    0.;
+  |]
 
 let frame_of_floats fr =
   if Array1.dim fr < 7 then fail "frame: %d values" (Array1.dim fr);
@@ -83,7 +118,10 @@ let width_px f p ~zoom =
   Float.min w.max_px (Float.max w.min_px px) +. p.extra_px
 
 let opacity p ~zoom =
-  if p.fade_zoom <=. p.min_zoom then 1. else Float.min 1. (Float.max 0. ((zoom -. p.min_zoom) /. (p.fade_zoom -. p.min_zoom)))
+  if p.fade_zoom <=. p.min_zoom then 1.
+  else
+    Float.min 1.
+      (Float.max 0. ((zoom -. p.min_zoom) /. (p.fade_zoom -. p.min_zoom)))
 
 (* ---- Writing ---- *)
 
@@ -107,16 +145,30 @@ let to_bytes t =
       List.iteri
         (fun j v -> floats.{(i * paint_floats) + j} <- v)
         [
-          p.colour.r; p.colour.g; p.colour.b; p.colour.a; p.width.metres; p.width.min_px;
-          p.width.max_px; p.extra_px; p.min_zoom; p.fade_zoom;
+          p.colour.r;
+          p.colour.g;
+          p.colour.b;
+          p.colour.a;
+          p.width.metres;
+          p.width.min_px;
+          p.width.max_px;
+          p.extra_px;
+          p.min_zoom;
+          p.fade_zoom;
         ])
     t.batches;
-  let names = String.concat "" (Array.to_list (Array.map (fun s -> s ^ "\n") t.classes)) in
+  let names =
+    String.concat "" (Array.to_list (Array.map (fun s -> s ^ "\n") t.classes))
+  in
   Container.to_bytes ~magic ~version
     [
       ("frame", F64 frame);
       ( "background",
-        F32 (Array1.of_array float32 c_layout [| t.background.r; t.background.g; t.background.b; t.background.a |]) );
+        F32
+          (Array1.of_array float32 c_layout
+             [|
+               t.background.r; t.background.g; t.background.b; t.background.a;
+             |]) );
       ("class_names", Bytes names);
       ("batches", I32 ints);
       ("paints", F32 floats);
@@ -142,15 +194,23 @@ let check ?(indices = true) t =
   let prev_z = ref min_int and seen_inline = Int_tbl.create 8 in
   Array.iteri
     (fun i b ->
-      if b.cls < 0 || b.cls >= Array.length t.classes then fail "batch %d: class %d" i b.cls;
-      if b.z < !prev_z then fail "batch %d: z %d after %d (not sorted)" i b.z !prev_z;
+      if b.cls < 0 || b.cls >= Array.length t.classes then
+        fail "batch %d: class %d" i b.cls;
+      if b.z < !prev_z then
+        fail "batch %d: z %d after %d (not sorted)" i b.z !prev_z;
       prev_z := b.z;
-      let limit, unit = match b.kind with Triangles -> (ni, 3) | Segments -> (np, 1) in
-      if b.first < 0 || b.count < 0 || b.first + b.count > limit || b.count mod unit <> 0 then
-        fail "batch %d: range %d+%d out of %d" i b.first b.count limit;
+      let limit, unit =
+        match b.kind with Triangles -> (ni, 3) | Segments -> (np, 1)
+      in
+      if
+        b.first < 0 || b.count < 0
+        || b.first + b.count > limit
+        || b.count mod unit <> 0
+      then fail "batch %d: range %d+%d out of %d" i b.first b.count limit;
       (match (b.kind, b.pass) with
       | Triangles, Fill | Segments, (Outline | Casing | Inline | Arrows) -> ()
-      | _ -> fail "batch %d: pass %s does not match its kind" i (pass_name b.pass));
+      | _ ->
+          fail "batch %d: pass %s does not match its kind" i (pass_name b.pass));
       match b.pass with
       | Inline -> Int_tbl.replace seen_inline b.cls ()
       | Casing when Int_tbl.mem seen_inline b.cls ->
@@ -171,10 +231,13 @@ let read ?indices src =
     | [] -> [||]
     | l -> Array.of_list (List.filteri (fun i _ -> i < List.length l - 1) l)
   in
-  let ints = Container.i32s c "batches" and floats = Container.f32s c "paints" in
+  let ints = Container.i32s c "batches"
+  and floats = Container.f32s c "paints" in
   let n = Array1.dim ints / batch_ints in
-  if Array1.dim ints <> n * batch_ints || Array1.dim floats <> n * paint_floats then
-    fail "batches and paints: sizes %d and %d do not match" (Array1.dim ints) (Array1.dim floats);
+  if Array1.dim ints <> n * batch_ints || Array1.dim floats <> n * paint_floats
+  then
+    fail "batches and paints: sizes %d and %d do not match" (Array1.dim ints)
+      (Array1.dim floats);
   let batches =
     Array.init n (fun i ->
         let int j = Int32.to_int ints.{(i * batch_ints) + j} in
@@ -215,6 +278,7 @@ let triangles t = Array1.dim t.fill_idx / 3
 let segments t =
   let n = Array1.dim t.line_xy / 2 and k = ref 0 in
   for i = 0 to n - 2 do
-    if not (is_break t.line_xy.{2 * i} || is_break t.line_xy.{2 * (i + 1)}) then incr k
+    if not (is_break t.line_xy.{2 * i} || is_break t.line_xy.{2 * (i + 1)}) then
+      incr k
   done;
   !k

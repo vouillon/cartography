@@ -6,5 +6,7 @@
 
 let () =
   let rand = Random.State.make [| 2026; 12; 1 |] in
-  let blocks = QCheck.Gen.generate ~rand ~n:40 (Pbf_gen.block ~binary:false ()) in
+  let blocks =
+    QCheck.Gen.generate ~rand ~n:40 (Pbf_gen.block ~binary:false ())
+  in
   Pbf_encoder.write_file Sys.argv.(1) (Pbf_encoder.encode_file blocks)

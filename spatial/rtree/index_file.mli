@@ -33,15 +33,16 @@
     512 ..  the spec string (bytes, padded with zeros)
     v}
 
-    Tier 0 is implicit: its level-0 box [p] is the bounding box of the tier-0 rows
-    [p * R .. (p + 1) * R - 1] of the table (rows are not listed: the leaf pages are
-    the table). The other tiers are explicit: level-0 box [i] is the box of the row
-    [ids.(i)], in increasing row order. In every tier, box [j] of level [l + 1] bounds
-    the boxes [j * B .. (j + 1) * B - 1] of level [l]; the top level has at most [B]
-    boxes (it is the root node). A tier with no box has no level.
+    Tier 0 is implicit: its level-0 box [p] is the bounding box of the tier-0
+    rows [p * R .. (p + 1) * R - 1] of the table (rows are not listed: the leaf
+    pages are the table). The other tiers are explicit: level-0 box [i] is the
+    box of the row [ids.(i)], in increasing row order. In every tier, box [j] of
+    level [l + 1] bounds the boxes [j * B .. (j + 1) * B - 1] of level [l]; the
+    top level has at most [B] boxes (it is the root node). A tier with no box
+    has no level.
 
-    Checksums: FNV-1a (on 63-bit ints) over the 32-bit words, then a final xor-shift-multiply
-    mix, truncated to 31 bits. *)
+    Checksums: FNV-1a (on 63-bit ints) over the 32-bit words, then a final
+    xor-shift-multiply mix, truncated to 31 bits. *)
 
 type level = { first_page : int; count : int }
 
@@ -70,10 +71,20 @@ val no_threshold : int
 
 (** {1 Writing} *)
 
-type level_boxes = { x0 : int array; y0 : int array; x1 : int array; y1 : int array }
-(** Boxes of a level, as four arrays of the same length (empty boxes allowed). *)
+type level_boxes = {
+  x0 : int array;
+  y0 : int array;
+  x1 : int array;
+  y1 : int array;
+}
+(** Boxes of a level, as four arrays of the same length (empty boxes allowed).
+*)
 
-type tier_data = { tier_explicit : bool; tier_levels : level_boxes array; ids : int array }
+type tier_data = {
+  tier_explicit : bool;
+  tier_levels : level_boxes array;
+  ids : int array;
+}
 (** Levels bottom-up; [ids] for an explicit tier (as many as level-0 boxes). *)
 
 val write :
@@ -86,17 +97,17 @@ val write :
   spec:string ->
   tier_data array ->
   int
-(** Writes the file (into a temporary file renamed into place) and returns its size in
-    bytes. *)
+(** Writes the file (into a temporary file renamed into place) and returns its
+    size in bytes. *)
 
 (** {1 Reading} *)
 
 exception Invalid of string
 
 val open_ : string -> t
-(** Maps the file and verifies it: magic, version, checksums, sizes, every level and id
-    page within the file, level counts consistent with the fanout, row ids increasing and
-    below the table rows.
+(** Maps the file and verifies it: magic, version, checksums, sizes, every level
+    and id page within the file, level counts consistent with the fanout, row
+    ids increasing and below the table rows.
     @raise Invalid if anything is wrong (truncated, corrupted, not an index). *)
 
 val id : t -> tier -> int -> int

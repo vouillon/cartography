@@ -31,22 +31,31 @@ let gen_int =
 let strings = [| ""; "a"; "ab"; "b"; "highway"; "z"; "\xff" |]
 
 (* A column of [n] values, with nulls or not. *)
-let gen_opt ~nulls g = if nulls then G.(option ~ratio:0.8 g) else G.map Option.some g
+let gen_opt ~nulls g =
+  if nulls then G.(option ~ratio:0.8 g) else G.map Option.some g
 
 let gen_column (type a) (ty : a T.t) n ~nulls : a C.t G.t =
-  let col g = G.(map (C.of_options ty) (list_size (return n) (gen_opt ~nulls g))) in
+  let col g =
+    G.(map (C.of_options ty) (list_size (return n) (gen_opt ~nulls g)))
+  in
   match ty with
   | T.Int -> col gen_int
-  | T.Float -> col G.(oneof_list [ 0.; -0.; 1.5; -2.; nan; infinity; neg_infinity ])
+  | T.Float ->
+      col G.(oneof_list [ 0.; -0.; 1.5; -2.; nan; infinity; neg_infinity ])
   | T.Bool -> col G.bool
-  | T.String -> col G.(map (fun i -> strings.(i)) (int_range 0 (Array.length strings - 1)))
+  | T.String ->
+      col
+        G.(map (fun i -> strings.(i)) (int_range 0 (Array.length strings - 1)))
   | T.List T.Int -> col G.(list_size (int_range 0 3) gen_int)
   | _ -> assert false
 
 (* A batch of five columns (int, int, bool, string, float) and a random selection. *)
 let gen_batch =
   G.(
-    let* n = oneof_weighted [ (1, return 1); (3, int_range 2 40); (1, int_range 41 300) ] in
+    let* n =
+      oneof_weighted
+        [ (1, return 1); (3, int_range 2 40); (1, int_range 41 300) ]
+    in
     let* nulls = list_size (return 6) bool in
     let nl k = List.nth nulls k in
     let* i1 = gen_column T.Int n ~nulls:(nl 0) in
@@ -57,12 +66,18 @@ let gen_batch =
     let* l = gen_column (T.List T.Int) n ~nulls:(nl 5) in
     let* select = bool in
     let+ keep = list_size (return n) (float_bound_inclusive 1.) in
-    let columns = [| C.Any i1; C.Any i2; C.Any b; C.Any s; C.Any f; C.Any l |] in
+    let columns =
+      [| C.Any i1; C.Any i2; C.Any b; C.Any s; C.Any f; C.Any l |]
+    in
     let selection =
       if not select then None
       else
-        let rows = List.filteri (fun i _ -> List.nth keep i < 0.6) (List.init n Fun.id) in
-        Some (B.init B.int32 (List.length rows) (fun k -> Int32.of_int (List.nth rows k)))
+        let rows =
+          List.filteri (fun i _ -> List.nth keep i < 0.6) (List.init n Fun.id)
+        in
+        Some
+          (B.init B.int32 (List.length rows) (fun k ->
+               Int32.of_int (List.nth rows k)))
     in
     { Engine_core.Batch.length = n; columns; selection })
 
@@ -101,14 +116,21 @@ let rec gen_int_expr d : int R.t G.t =
           ( 3,
             map3
               (fun o x y -> R.Int_op (ops.(o), x, y))
-              (int_range 0 4) (gen_int_expr (d - 1)) (gen_int_expr (d - 1)) );
+              (int_range 0 4)
+              (gen_int_expr (d - 1))
+              (gen_int_expr (d - 1)) );
           (1, map (fun c -> R.Int_of_bool c) (gen_bool_expr (d - 1)));
           ( 1,
-            map2 (fun x y -> R.Coalesce (x, y)) (gen_int_expr (d - 1)) (gen_int_expr (d - 1)) );
+            map2
+              (fun x y -> R.Coalesce (x, y))
+              (gen_int_expr (d - 1))
+              (gen_int_expr (d - 1)) );
           ( 1,
             map3
               (fun c x y -> R.If (c, x, y))
-              (gen_bool_expr (d - 1)) (gen_int_expr (d - 1)) (gen_int_expr (d - 1)) );
+              (gen_bool_expr (d - 1))
+              (gen_int_expr (d - 1))
+              (gen_int_expr (d - 1)) );
         ])
 
 and gen_bool_expr d : bool R.t G.t =
@@ -122,10 +144,24 @@ and gen_bool_expr d : bool R.t G.t =
           return b;
           return (R.Const (T.Bool, true));
           return (R.Null T.Bool);
-          cmp (oneof [ return s; map (fun i -> R.Const (T.String, strings.(i))) (int_range 0 6); return (R.Const (T.String, "absent")) ]);
-          cmp (oneof [ return f; return (R.Const (T.Float, 0.)); return (R.Const (T.Float, nan)) ]);
+          cmp
+            (oneof
+               [
+                 return s;
+                 map (fun i -> R.Const (T.String, strings.(i))) (int_range 0 6);
+                 return (R.Const (T.String, "absent"));
+               ]);
+          cmp
+            (oneof
+               [
+                 return f;
+                 return (R.Const (T.Float, 0.));
+                 return (R.Const (T.Float, nan));
+               ]);
           cmp (oneof [ return b; return (R.Const (T.Bool, false)) ]);
-          return (R.Is_null i1); return (R.Is_null s); return (R.Is_null l);
+          return (R.Is_null i1);
+          return (R.Is_null s);
+          return (R.Is_null l);
         ])
   in
   if d = 0 then leaf
@@ -135,8 +171,16 @@ and gen_bool_expr d : bool R.t G.t =
         [
           (2, leaf);
           (2, cmp (gen_int_expr (d - 1)));
-          (1, map2 (fun x y -> R.And (x, y)) (gen_bool_expr (d - 1)) (gen_bool_expr (d - 1)));
-          (1, map2 (fun x y -> R.Or (x, y)) (gen_bool_expr (d - 1)) (gen_bool_expr (d - 1)));
+          ( 1,
+            map2
+              (fun x y -> R.And (x, y))
+              (gen_bool_expr (d - 1))
+              (gen_bool_expr (d - 1)) );
+          ( 1,
+            map2
+              (fun x y -> R.Or (x, y))
+              (gen_bool_expr (d - 1))
+              (gen_bool_expr (d - 1)) );
           (1, map (fun x -> R.Not x) (gen_bool_expr (d - 1)));
         ])
 
@@ -149,7 +193,9 @@ let gen_any_expr =
         map (fun e -> R.Any (R.Float_of_int e)) (gen_int_expr 2);
         map
           (fun (x, y) -> R.Any (R.Float_op (Engine_plan.Expr.Fdiv, x, y)))
-          (pair (oneof [ return f; return (R.Float_of_int i1) ]) (oneof [ return f; return (R.Const (T.Float, 0.)) ]));
+          (pair
+             (oneof [ return f; return (R.Float_of_int i1) ])
+             (oneof [ return f; return (R.Const (T.Float, 0.)) ]));
         map (fun e -> R.Any (R.List_append (l, e))) (gen_int_expr 1);
         map
           (fun e ->
@@ -171,12 +217,17 @@ let show_batch (bt : Engine_core.Batch.t) =
            (if
               match bt.selection with
               | None -> true
-              | Some sel -> List.mem (Int32.of_int i) (List.init (B.length sel) (Bigarray.Array1.get sel))
+              | Some sel ->
+                  List.mem (Int32.of_int i)
+                    (List.init (B.length sel) (Bigarray.Array1.get sel))
             then "*"
             else " ")
            i
            (String.concat ", "
-              (Array.to_list (Array.map (fun (C.Any c) -> V.to_string (C.value c i)) bt.columns)))))
+              (Array.to_list
+                 (Array.map
+                    (fun (C.Any c) -> V.to_string (C.value c i))
+                    bt.columns)))))
 
 let values_at (bt : Engine_core.Batch.t) c =
   let out = ref [] in
@@ -184,13 +235,18 @@ let values_at (bt : Engine_core.Batch.t) c =
   List.rev !out
 
 let eval_test =
-  QCheck.Test.make ~name:"Eval = Eval_ref (typed paths against the generic evaluator)" ~count:2000
+  QCheck.Test.make
+    ~name:"Eval = Eval_ref (typed paths against the generic evaluator)"
+    ~count:2000
     (QCheck.make
        G.(pair gen_batch gen_any_expr)
        ~print:(fun (bt, R.Any e) ->
-         Printf.sprintf "%s\n%s" (R.to_string (Printf.sprintf "c%d") e) (show_batch bt)))
+         Printf.sprintf "%s\n%s"
+           (R.to_string (Printf.sprintf "c%d") e)
+           (show_batch bt)))
     (fun (bt, R.Any e) ->
-      let typed = values_at bt (X.Eval.eval e bt) and generic = values_at bt (X.Eval_ref.eval e bt) in
+      let typed = values_at bt (X.Eval.eval e bt)
+      and generic = values_at bt (X.Eval_ref.eval e bt) in
       (* NaN compares equal to itself in the engine's order. *)
       List.compare V.compare typed generic = 0
       || QCheck.Test.fail_reportf "typed:   %s\ngeneric: %s"
@@ -199,8 +255,12 @@ let eval_test =
 
 let filter_test =
   QCheck.Test.make ~name:"Eval.filter = rows where Eval_ref is true" ~count:1000
-    (QCheck.make G.(pair gen_batch (gen_bool_expr 3)) ~print:(fun (bt, e) ->
-         Printf.sprintf "%s\n%s" (R.to_string (Printf.sprintf "c%d") e) (show_batch bt)))
+    (QCheck.make
+       G.(pair gen_batch (gen_bool_expr 3))
+       ~print:(fun (bt, e) ->
+         Printf.sprintf "%s\n%s"
+           (R.to_string (Printf.sprintf "c%d") e)
+           (show_batch bt)))
     (fun (bt, e) ->
       let generic = X.Eval_ref.eval e bt in
       let expected = ref [] in
@@ -209,7 +269,8 @@ let filter_test =
       let actual =
         match X.Eval.filter e bt with
         | None -> []
-        | Some b' -> List.init (Engine_core.Batch.rows b') (Engine_core.Batch.row b')
+        | Some b' ->
+            List.init (Engine_core.Batch.rows b') (Engine_core.Batch.row b')
       in
       actual = List.rev !expected)
 
@@ -223,9 +284,12 @@ let gen_sort_case =
     (bt, if with_float then keys @ [ 4 ] else keys))
 
 let permutation_test =
-  QCheck.Test.make ~name:"Permutation.sort (radix) = stable comparison sort" ~count:2000
+  QCheck.Test.make ~name:"Permutation.sort (radix) = stable comparison sort"
+    ~count:2000
     (QCheck.make gen_sort_case ~print:(fun (bt, keys) ->
-         Printf.sprintf "keys=%s\n%s" (String.concat "," (List.map string_of_int keys)) (show_batch bt)))
+         Printf.sprintf "keys=%s\n%s"
+           (String.concat "," (List.map string_of_int keys))
+           (show_batch bt)))
     (fun (bt, keys) ->
       let prev = Engine_kernels.Active.current () in
       Engine_kernels.Active.set Engine_kernels.Active.Ocaml;
@@ -240,13 +304,25 @@ let permutation_test =
 
 let gen_keys =
   G.(
-    let* n = oneof_weighted [ (1, return 0); (1, return 1); (3, int_range 2 50); (1, int_range 51 2000) ] in
+    let* n =
+      oneof_weighted
+        [
+          (1, return 0);
+          (1, return 1);
+          (3, int_range 2 50);
+          (1, int_range 51 2000);
+        ]
+    in
     let* kind = int_range 0 3 in
     let key =
       match kind with
-      | 0 -> int_range 0 (2 * n + 1) (* dense *)
+      | 0 -> int_range 0 ((2 * n) + 1) (* dense *)
       | 1 -> int (* sparse, any sign *)
-      | 2 -> map (fun i -> (i / 10 * 100_000) + (i mod 10)) (int_range 0 (3 * n + 1)) (* clustered *)
+      | 2 ->
+          map
+            (fun i -> (i / 10 * 100_000) + (i mod 10))
+            (int_range 0 ((3 * n) + 1))
+          (* clustered *)
       | _ -> gen_int
     in
     let* keys = list_size (return n) (option ~ratio:0.95 key) in
@@ -254,10 +330,14 @@ let gen_keys =
     (keys, probes))
 
 let key_index_test =
-  QCheck.Test.make ~name:"Key_index.find = first row of the key (or -1)" ~count:1000
+  QCheck.Test.make ~name:"Key_index.find = first row of the key (or -1)"
+    ~count:1000
     (QCheck.make gen_keys ~print:(fun (keys, probes) ->
          Printf.sprintf "keys=%s\nprobes=%s"
-           (String.concat "," (List.map (function None -> "null" | Some k -> string_of_int k) keys))
+           (String.concat ","
+              (List.map
+                 (function None -> "null" | Some k -> string_of_int k)
+                 keys))
            (String.concat "," (List.map string_of_int probes))))
     (fun (keys, probes) ->
       let c = C.of_options T.Int keys in
@@ -274,10 +354,14 @@ let key_index_test =
         List.length (List.sort_uniq compare present) = List.length present
       in
       let lookup = X.Key_index.build ~unique:false c in
-      List.for_all (fun k -> X.Key_index.find lookup k = first k) (probes @ List.filter_map Fun.id keys)
+      List.for_all
+        (fun k -> X.Key_index.find lookup k = first k)
+        (probes @ List.filter_map Fun.id keys)
       &&
       match X.Key_index.build c with
-      | idx -> unique && List.for_all (fun k -> X.Key_index.find idx k = first k) probes
+      | idx ->
+          unique
+          && List.for_all (fun k -> X.Key_index.find idx k = first k) probes
       | exception Invalid_argument _ -> not unique)
 
 (* ---- Domain pool ---- *)
@@ -287,7 +371,9 @@ module Pool = Engine_pool.Pool
 exception Task of int
 
 let pool_test =
-  QCheck.Test.make ~name:"Pool.map_ordered: results in order, first exception by index" ~count:200
+  QCheck.Test.make
+    ~name:"Pool.map_ordered: results in order, first exception by index"
+    ~count:200
     (QCheck.make
        G.(triple (int_range 1 6) (int_range 0 200) (option (int_range 0 199)))
        ~print:(fun (d, n, f) ->
@@ -302,18 +388,24 @@ let pool_test =
           let f i =
             (* Uneven work, so that tasks finish out of order. *)
             let s = ref 0 in
-            for k = 0 to (i * 7919 mod 13) * 1000 do
+            for k = 0 to i * 7919 mod 13 * 1000 do
               s := !s + k
             done;
             ignore (Sys.opaque_identity !s);
-            match fail with Some j when i >= j && i mod 2 = j mod 2 -> raise (Task i) | _ -> i * i
+            match fail with
+            | Some j when i >= j && i mod 2 = j mod 2 -> raise (Task i)
+            | _ -> i * i
           in
           let result =
-            match Pool.map_ordered ~n f (fun i v -> seen := (i, v) :: !seen) with
+            match
+              Pool.map_ordered ~n f (fun i v -> seen := (i, v) :: !seen)
+            with
             | () -> None
             | exception Task i -> Some i
           in
-          let expected_fail = match fail with Some j when j < n -> Some j | _ -> None in
+          let expected_fail =
+            match fail with Some j when j < n -> Some j | _ -> None
+          in
           let upto = match expected_fail with Some j -> j | None -> n in
           result = expected_fail
           && List.rev !seen = List.init upto (fun i -> (i, i * i))
@@ -321,7 +413,9 @@ let pool_test =
           && Pool.map_ordered ~n:3 (fun i -> i) (fun _ _ -> ()) = ()))
 
 let pool_iter_test =
-  QCheck.Test.make ~name:"Pool.iter: lock-free dispatch, lowest exception, mixed async" ~count:200
+  QCheck.Test.make
+    ~name:"Pool.iter: lock-free dispatch, lowest exception, mixed async"
+    ~count:200
     (QCheck.make
        G.(triple (int_range 1 8) (int_range 0 300) (option (int_range 0 299)))
        ~print:(fun (d, n, f) ->
@@ -340,19 +434,24 @@ let pool_iter_test =
             if Pool.parallel () then Atomic.set nested_ok false;
             ignore (Atomic.fetch_and_add counts.(i) 1 : int);
             let s = ref 0 in
-            for k = 0 to (i * 7919 mod 11) * 200 do
+            for k = 0 to i * 7919 mod 11 * 200 do
               s := !s + k
             done;
             ignore (Sys.opaque_identity !s);
-            match fail with Some j when i >= j && i mod 3 = j mod 3 -> raise (Task i) | _ -> ()
+            match fail with
+            | Some j when i >= j && i mod 3 = j mod 3 -> raise (Task i)
+            | _ -> ()
           in
           let result =
-            match Pool.iter ~n f with
-            | () -> None
-            | exception Task i -> Some i
+            match Pool.iter ~n f with () -> None | exception Task i -> Some i
           in
-          let bg_ok = Array.for_all Fun.id (Array.mapi (fun k p -> Pool.await p = k * 3) bg) in
-          let expected_fail = match fail with Some j when j < n -> Some j | _ -> None in
+          let bg_ok =
+            Array.for_all Fun.id
+              (Array.mapi (fun k p -> Pool.await p = k * 3) bg)
+          in
+          let expected_fail =
+            match fail with Some j when j < n -> Some j | _ -> None
+          in
           let counts_ok =
             match expected_fail with
             | None -> Array.for_all (fun a -> Atomic.get a = 1) counts
@@ -370,7 +469,9 @@ let pool_iter_test =
    at most 1 MB stays whole. Rows of equal size, so that a piece is at most 1 MB and a
    row. *)
 let store_pieces_test =
-  QCheck.Test.make ~name:"Store: spilled chunks cut into pieces of about 1 MB, same rows" ~count:30
+  QCheck.Test.make
+    ~name:"Store: spilled chunks cut into pieces of about 1 MB, same rows"
+    ~count:30
     (QCheck.make
        ~print:(fun (n, len) -> Printf.sprintf "%d rows of %d ints" n len)
        G.(pair (int_range 1 6000) (oneof_list [ 0; 1; 10; 100; 400 ])))
@@ -394,14 +495,17 @@ let store_pieces_test =
           in
           let bytes = X.Store.columns_bytes col in
           back = rows
-          && List.for_all (fun p -> X.Store.columns_bytes p <= mb + (bytes / n)) pieces
-          && (List.length pieces = 1) = (bytes <= mb)))
+          && List.for_all
+               (fun p -> X.Store.columns_bytes p <= mb + (bytes / n))
+               pieces
+          && List.length pieces = 1 = (bytes <= mb)))
 
 (* 200 interleaved spilled multi-column stores: open writer FDs stay strictly bounded by
    [Scratch.max_open_writers], drop to 0 once closed, and every chunk + cached first_key
    round-trips identically across multiple rounds of LRU eviction and reopen. *)
 let store_fd_cap_test =
-  QCheck.Test.make ~name:"Store: 200 spilled stores stay within FD cap and round-trip" ~count:1
+  QCheck.Test.make
+    ~name:"Store: 200 spilled stores stay within FD cap and round-trip" ~count:1
     QCheck.unit (fun () ->
       Pool.set_domains 4;
       Fun.protect
@@ -409,17 +513,21 @@ let store_fd_cap_test =
         (fun () ->
           X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
               let n_stores = X.Scratch.max_open_writers + 100 in
-              let types = [| T.Any T.Int; T.Any T.String; T.Any (T.List T.Int) |] in
+              let types =
+                [| T.Any T.Int; T.Any T.String; T.Any (T.List T.Int) |]
+              in
               let dict = D.create () in
               let stores =
-                Array.init n_stores (fun _ -> X.Store.create ~first_keys:[ 0 ] scratch types)
+                Array.init n_stores (fun _ ->
+                    X.Store.create ~first_keys:[ 0 ] scratch types)
               in
               let peak_fds = Atomic.make 0 in
               let record_fds () =
                 let cur = X.Scratch.open_writers scratch in
                 let rec bump () =
                   let p = Atomic.get peak_fds in
-                  if cur > p && not (Atomic.compare_and_set peak_fds p cur) then bump ()
+                  if cur > p && not (Atomic.compare_and_set peak_fds p cur) then
+                    bump ()
                 in
                 bump ()
               in
@@ -434,16 +542,22 @@ let store_fd_cap_test =
                       C.Builder.add b (Printf.sprintf "z%d" k0);
                       C.Builder.finish b
                     in
-                    let lists = C.of_list (T.List T.Int) [ [ p; round ]; []; [ k0 ] ] in
-                    X.Store.add_to_disk stores.(p) [| C.Any ints; C.Any strs; C.Any lists |];
+                    let lists =
+                      C.of_list (T.List T.Int) [ [ p; round ]; []; [ k0 ] ]
+                    in
+                    X.Store.add_to_disk stores.(p)
+                      [| C.Any ints; C.Any strs; C.Any lists |];
                     record_fds ())
               done;
               let ok_peak = Atomic.get peak_fds <= X.Scratch.max_open_writers in
-              Pool.iter ~n:n_stores (fun p -> ignore (X.Store.chunk_count stores.(p) : int));
+              Pool.iter ~n:n_stores (fun p ->
+                  ignore (X.Store.chunk_count stores.(p) : int));
               let ok_closed = X.Scratch.open_writers scratch = 0 in
               let ok_data = Atomic.make true in
               Pool.iter ~n:n_stores (fun p ->
-                  let fk = Option.get (X.Store.first_keys stores.(p) ~keys:[ 0 ]) in
+                  let fk =
+                    Option.get (X.Store.first_keys stores.(p) ~keys:[ 0 ])
+                  in
                   for round = 0 to 2 do
                     let cols = X.Store.read stores.(p) round in
                     let fcols = fk round in
@@ -452,12 +566,17 @@ let store_fd_cap_test =
                     let fc0 = C.cast T.Int fcols.(0) in
                     let c1 = C.cast T.String cols.(1) in
                     let c2 = C.cast (T.List T.Int) cols.(2) in
-                    if C.get c0 0 <> k0 || C.get c0 2 <> k0 + 2 || C.get fc0 0 <> k0
-                       || not (String.equal (C.get c1 0) (Printf.sprintf "s%d_%d" p round))
-                       || not (String.equal (C.get c1 1) "shared")
-                       || not (List.equal Int.equal (C.get c2 0) [ p; round ])
-                       || not (List.equal Int.equal (C.get c2 1) [])
-                       || not (List.equal Int.equal (C.get c2 2) [ k0 ])
+                    if
+                      C.get c0 0 <> k0
+                      || C.get c0 2 <> k0 + 2
+                      || C.get fc0 0 <> k0
+                      || (not
+                            (String.equal (C.get c1 0)
+                               (Printf.sprintf "s%d_%d" p round)))
+                      || (not (String.equal (C.get c1 1) "shared"))
+                      || (not (List.equal Int.equal (C.get c2 0) [ p; round ]))
+                      || (not (List.equal Int.equal (C.get c2 1) []))
+                      || not (List.equal Int.equal (C.get c2 2) [ k0 ])
                     then Atomic.set ok_data false
                   done);
               Array.iter X.Store.free stores;
@@ -469,22 +588,36 @@ let store_fd_cap_test =
    be searched back to its start on every push, copying the batch list at each step:
    cubic in the run's batches). *)
 let chunked_test =
-  QCheck.Test.make ~name:"Chunked.sink: rows in order, runs never split, long runs" ~count:40
+  QCheck.Test.make
+    ~name:"Chunked.sink: rows in order, runs never split, long runs" ~count:40
     (QCheck.make
        ~print:(fun (d, runs, bs) ->
-         Printf.sprintf "domains=%d batch=%d runs=%s" d bs (String.concat "," (List.map string_of_int runs)))
-       G.(triple (int_range 1 4) (list_size (int_range 1 12) (oneof_list [ 1; 2; 5; 40; 4000 ])) (int_range 1 3)))
+         Printf.sprintf "domains=%d batch=%d runs=%s" d bs
+           (String.concat "," (List.map string_of_int runs)))
+       G.(
+         triple (int_range 1 4)
+           (list_size (int_range 1 12) (oneof_list [ 1; 2; 5; 40; 4000 ]))
+           (int_range 1 3)))
     (fun (domains, runs, batch_size) ->
-      let keys = List.concat (List.mapi (fun k n -> List.init n (fun _ -> k)) runs) in
+      let keys =
+        List.concat (List.mapi (fun k n -> List.init n (fun _ -> k)) runs)
+      in
       let batches =
         let rec go acc = function
           | [] -> List.rev acc
           | l ->
               let n = min batch_size (List.length l) in
-              go (List.filteri (fun i _ -> i < n) l :: acc) (List.filteri (fun i _ -> i >= n) l)
+              go
+                (List.filteri (fun i _ -> i < n) l :: acc)
+                (List.filteri (fun i _ -> i >= n) l)
         in
         List.map
-          (fun ks -> { Engine_core.Batch.length = List.length ks; columns = [| C.Any (C.of_list T.Int ks) |]; selection = None })
+          (fun ks ->
+            {
+              Engine_core.Batch.length = List.length ks;
+              columns = [| C.Any (C.of_list T.Int ks) |];
+              selection = None;
+            })
           (go [] keys)
       in
       Pool.set_domains domains;
@@ -507,7 +640,11 @@ let chunked_test =
                     (fun () ->
                       if !seen <> [] then
                         down.push
-                          { Engine_core.Batch.length = List.length !seen; columns = [| C.Any (C.of_list T.Int !seen) |]; selection = None });
+                          {
+                            Engine_core.Batch.length = List.length !seen;
+                            columns = [| C.Any (C.of_list T.Int !seen) |];
+                            selection = None;
+                          });
                 }
               in
               let out = ref [] in
@@ -517,10 +654,16 @@ let chunked_test =
               in
               List.iter sink.push batches;
               sink.finish ();
-              let chunks = List.rev_map (fun (b : Engine_core.Batch.t) -> List.init b.length (C.get (C.cast T.Int b.columns.(0)))) !out in
+              let chunks =
+                List.rev_map
+                  (fun (b : Engine_core.Batch.t) ->
+                    List.init b.length (C.get (C.cast T.Int b.columns.(0))))
+                  !out
+              in
               let last l = List.nth l (List.length l - 1) in
               List.concat chunks = keys
-              && List.for_all2 (fun a b -> last a <> List.hd b)
+              && List.for_all2
+                   (fun a b -> last a <> List.hd b)
                    (List.filteri (fun i _ -> i < List.length chunks - 1) chunks)
                    (List.tl chunks))))
 
@@ -532,20 +675,28 @@ let chunked_test =
    [lookup_join] over one empty chunk, in the left order (null keys, a batch with a
    selection); nothing left reserved. *)
 let empty_partitioned_test =
-  QCheck.Test.make ~name:"Join_op: partitioned lookup join over an empty right store = lookup join"
+  QCheck.Test.make
+    ~name:
+      "Join_op: partitioned lookup join over an empty right store = lookup join"
     ~count:1 QCheck.unit (fun () ->
       let n = 1000 and batch = 64 in
-      let keys = C.of_options T.Int (List.init n (fun i -> if i mod 7 = 0 then None else Some (i mod 13))) in
+      let keys =
+        C.of_options T.Int
+          (List.init n (fun i -> if i mod 7 = 0 then None else Some (i mod 13)))
+      in
       let strs = C.of_list T.String (List.init n string_of_int) in
       let left_types = [| T.Any T.Int; T.Any T.String |] in
       let right_types = [| T.Any T.Int; T.Any T.Int |] in
       let batches =
-        List.init ((n + batch - 1) / batch) (fun k ->
+        List.init
+          ((n + batch - 1) / batch)
+          (fun k ->
             let pos = k * batch in
             let len = min batch (n - pos) in
             {
               Engine_core.Batch.length = len;
-              columns = [| C.Any (C.sub keys ~pos ~len); C.Any (C.sub strs ~pos ~len) |];
+              columns =
+                [| C.Any (C.sub keys ~pos ~len); C.Any (C.sub strs ~pos ~len) |];
               selection =
                 (if k = 1 then begin
                    let sel = B.create B.int32 (len / 2) in
@@ -559,15 +710,25 @@ let empty_partitioned_test =
       in
       let run join =
         let out = ref [] in
-        let sink = join { X.Sink.push = (fun b -> out := X.Keys.compact b :: !out); finish = ignore } in
+        let sink =
+          join
+            {
+              X.Sink.push = (fun b -> out := X.Keys.compact b :: !out);
+              finish = ignore;
+            }
+        in
         List.iter sink.X.Sink.push batches;
         sink.finish ();
         List.concat_map
           (fun (b : Engine_core.Batch.t) ->
-            List.init b.length (fun i -> Array.to_list (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
+            List.init b.length (fun i ->
+                Array.to_list
+                  (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
           (List.rev !out)
       in
-      let empty = [| C.Any (C.of_list T.Int []); C.Any (C.of_list T.Int []) |] in
+      let empty =
+        [| C.Any (C.of_list T.Int []); C.Any (C.of_list T.Int []) |]
+      in
       List.for_all
         (fun (kind : Engine_plan.Logical.join_kind) ->
           let expected = run (X.Join_op.lookup_join kind 0 0 [| empty |]) in
@@ -583,21 +744,27 @@ let empty_partitioned_test =
                     X.Settings.set_memory None;
                     Pool.set_domains 1)
                   (fun () ->
-                    X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
+                    X.Scratch.with_scratch (Filename.get_temp_dir_name ())
+                      (fun scratch ->
                         let build = X.Store.create scratch right_types in
-                        if X.Store.chunk_count build <> 0 then failwith "a store of no chunk expected";
+                        if X.Store.chunk_count build <> 0 then
+                          failwith "a store of no chunk expected";
                         run
-                          (X.Join_op.lookup_join_partitioned ~sorted ~batch_size:batch ~scratch ~budget:1 kind
-                             0 0 left_types right_types build)))
+                          (X.Join_op.lookup_join_partitioned ~sorted
+                             ~batch_size:batch ~scratch ~budget:1 kind 0 0
+                             left_types right_types build)))
               in
               (rows = expected && X.Budget.reserved () = 0)
-              || QCheck.Test.fail_reportf "kind %s, %d domains, sorted %b: %d rows, %d expected, %d bytes reserved"
+              || QCheck.Test.fail_reportf
+                   "kind %s, %d domains, sorted %b: %d rows, %d expected, %d \
+                    bytes reserved"
                    (match kind with
                    | Engine_plan.Logical.Inner -> "inner"
                    | Left -> "left"
                    | Semi -> "semi"
                    | Anti -> "anti")
-                   domains sorted (List.length rows) (List.length expected) (X.Budget.reserved ()))
+                   domains sorted (List.length rows) (List.length expected)
+                   (X.Budget.reserved ()))
             [ (1, false); (1, true); (2, false); (2, true) ])
         [ Engine_plan.Logical.Inner; Left; Semi; Anti ])
 
@@ -609,24 +776,42 @@ let empty_partitioned_test =
 let parallel_merge_test =
   let gen =
     G.(
-      let row = pair (option ~ratio:0.85 (int_range 0 12)) (option ~ratio:0.9 (oneof_list [ "a"; "b"; "zz" ])) in
-      let run = pair (list_size (int_range 0 200) row) (list_size (int_range 1 8) (oneof_list [ 0; 1; 3; 17; 60 ])) in
+      let row =
+        pair
+          (option ~ratio:0.85 (int_range 0 12))
+          (option ~ratio:0.9 (oneof_list [ "a"; "b"; "zz" ]))
+      in
+      let run =
+        pair
+          (list_size (int_range 0 200) row)
+          (list_size (int_range 1 8) (oneof_list [ 0; 1; 3; 17; 60 ]))
+      in
       let* runs = list_size (int_range 1 6) (triple run bool bool) in
-      let+ params = quad (oneof_list [ [ 0 ]; [ 0; 1 ]; [ 1 ] ]) (oneof_list [ 1; 2; 5; 40; 1000 ]) (int_range 1 4) (oneof_list [ 1; 3; 64 ]) in
+      let+ params =
+        quad
+          (oneof_list [ [ 0 ]; [ 0; 1 ]; [ 1 ] ])
+          (oneof_list [ 1; 2; 5; 40; 1000 ])
+          (int_range 1 4)
+          (oneof_list [ 1; 3; 64 ])
+      in
       (runs, params))
   in
-  QCheck.Test.make ~name:"Merge.parallel_merge = Merge.merge (ranges of keys on the pool)" ~count:400
+  QCheck.Test.make
+    ~name:"Merge.parallel_merge = Merge.merge (ranges of keys on the pool)"
+    ~count:400
     (QCheck.make
        ~print:(fun (runs, (keys, range_rows, d, bs)) ->
          Printf.sprintf "runs=%s keys=%s range_rows=%d domains=%d batch=%d"
            (String.concat ";"
               (List.map
                  (fun ((rows, cuts), stored, persistent) ->
-                   Printf.sprintf "%d rows%s%s cut %s" (List.length rows) (if stored then " stored" else "")
+                   Printf.sprintf "%d rows%s%s cut %s" (List.length rows)
+                     (if stored then " stored" else "")
                      (if persistent then " persistent" else "")
                      (String.concat "," (List.map string_of_int cuts)))
                  runs))
-           (String.concat "," (List.map string_of_int keys)) range_rows d bs)
+           (String.concat "," (List.map string_of_int keys))
+           range_rows d bs)
        gen)
     (fun (runs, (keys, range_rows, domains, batch_size)) ->
       let types = [| T.Any T.Int; T.Any T.String; T.Any T.Int |] in
@@ -635,12 +820,18 @@ let parallel_merge_test =
          is on [db]. *)
       let sorted_run db r ((rows, _), _, persistent) =
         let strings =
-          let b = C.Builder.create ?dict:(if persistent then Some db else None) T.String in
+          let b =
+            C.Builder.create
+              ?dict:(if persistent then Some db else None)
+              T.String
+          in
           List.iter
             (fun (_, s) ->
               match s with
               | None -> C.Builder.add_null b
-              | Some s -> C.Builder.add b (if persistent then s else s ^ string_of_int r))
+              | Some s ->
+                  C.Builder.add b
+                    (if persistent then s else s ^ string_of_int r))
             rows;
           C.Builder.finish b
         in
@@ -659,19 +850,26 @@ let parallel_merge_test =
          (an endless list of empty chunks took 9 GB before the kernel killed it). *)
       let cut cols cuts =
         let n = X.Store.columns_length cols in
-        let cuts = Array.of_list (if List.for_all (( = ) 0) cuts then cuts @ [ 5 ] else cuts) in
+        let cuts =
+          Array.of_list
+            (if List.for_all (( = ) 0) cuts then cuts @ [ 5 ] else cuts)
+        in
         let rec go pos k acc =
           if pos >= n then List.rev acc
           else
             let len = min (n - pos) cuts.(k mod Array.length cuts) in
-            go (pos + len) (k + 1) (Array.map (fun (C.Any c) -> C.Any (C.sub c ~pos ~len)) cols :: acc)
+            go (pos + len) (k + 1)
+              (Array.map (fun (C.Any c) -> C.Any (C.sub c ~pos ~len)) cols
+              :: acc)
         in
         Array.of_list (go 0 0 [])
       in
       let rows_of batches =
         List.concat_map
           (fun (b : Engine_core.Batch.t) ->
-            List.init b.length (fun i -> Array.to_list (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
+            List.init b.length (fun i ->
+                Array.to_list
+                  (Array.map (fun (C.Any c) -> C.value c i) b.columns)))
           batches
       in
       let new_db () =
@@ -684,7 +882,12 @@ let parallel_merge_test =
       X.Scratch.with_scratch (Filename.get_temp_dir_name ()) (fun scratch ->
           (* Two copies of the runs, each with its database dictionary: one merged by
              [merge], the other by [parallel_merge]. *)
-          let chunked db = List.mapi (fun r ((_, cuts), _, _ as run) -> cut (sorted_run db r run) cuts) runs in
+          let chunked db =
+            List.mapi
+              (fun r (((_, cuts), _, _) as run) ->
+                cut (sorted_run db r run) cuts)
+              runs
+          in
           let db1 = new_db () and db2 = new_db () in
           let serial_chunks = chunked db1 and parallel_chunks = chunked db2 in
           let stores = ref [] in
@@ -735,28 +938,51 @@ let parallel_merge_test =
               Pool.set_domains 1;
               List.iter X.Store.free !stores)
             (fun () ->
-              X.Merge.parallel_merge ~scratch ~batch_size ~keys ~range_rows types as_runs (fun b ->
+              X.Merge.parallel_merge ~scratch ~batch_size ~keys ~range_rows
+                types as_runs (fun b ->
                   write2 b;
                   parallel := b :: !parallel));
-          let expected = rows_of (List.rev !serial) and actual = rows_of (List.rev !parallel) in
+          let expected = rows_of (List.rev !serial)
+          and actual = rows_of (List.rev !parallel) in
           (List.compare (List.compare V.compare) expected actual = 0
-          || QCheck.Test.fail_reportf "serial %d rows, parallel %d rows" (List.length expected) (List.length actual))
+          || QCheck.Test.fail_reportf "serial %d rows, parallel %d rows"
+               (List.length expected) (List.length actual))
           && (db_strings db1 = db_strings db2
-             || QCheck.Test.fail_reportf "database dictionary: serial %s, parallel %s"
-                  (String.concat "," (db_strings db1)) (String.concat "," (db_strings db2)))))
+             || QCheck.Test.fail_reportf
+                  "database dictionary: serial %s, parallel %s"
+                  (String.concat "," (db_strings db1))
+                  (String.concat "," (db_strings db2)))))
 
 (* Dictionaries: a base read in place, strings added after it (enough to grow the index
    several times), against an association list. *)
 
 let dict_test =
-  let gen_string = G.(oneof_weighted [ (4, string_size ~gen:(char_range 'a' 'e') (int_range 0 4)); (1, string_size (int_range 0 40)) ]) in
-  QCheck.Test.make ~name:"Dict: find and add (index off the heap) = association list" ~count:300
+  let gen_string =
+    G.(
+      oneof_weighted
+        [
+          (4, string_size ~gen:(char_range 'a' 'e') (int_range 0 4));
+          (1, string_size (int_range 0 40));
+        ])
+  in
+  QCheck.Test.make
+    ~name:"Dict: find and add (index off the heap) = association list"
+    ~count:300
     (QCheck.make
-       ~print:(fun (b, a) -> Printf.sprintf "base %s, added %s" (String.concat "," (List.map String.escaped b)) (String.concat "," (List.map String.escaped a)))
-       G.(pair (list_size (int_range 0 60) gen_string) (list_size (int_range 0 300) gen_string)))
+       ~print:(fun (b, a) ->
+         Printf.sprintf "base %s, added %s"
+           (String.concat "," (List.map String.escaped b))
+           (String.concat "," (List.map String.escaped a)))
+       G.(
+         pair
+           (list_size (int_range 0 60) gen_string)
+           (list_size (int_range 0 300) gen_string)))
     (fun (base, added) ->
       let base = List.sort_uniq compare base in
-      let data = Bigarray.Array1.create Bigarray.char Bigarray.c_layout (List.fold_left (fun n s -> n + String.length s) 0 base) in
+      let data =
+        Bigarray.Array1.create Bigarray.char Bigarray.c_layout
+          (List.fold_left (fun n s -> n + String.length s) 0 base)
+      in
       let ends = B.create B.int64 (List.length base) in
       let pos = ref 0 in
       List.iteri
@@ -774,22 +1000,31 @@ let dict_test =
              D.find d s = expected
              &&
              let code = D.add d s in
-             (match expected with Some c -> code = c | None -> code = List.length !known)
-             && (if expected = None then known := (s, code) :: !known;
-                 D.get d code = s))
+             (match expected with
+               | Some c -> code = c
+               | None -> code = List.length !known)
+             &&
+             (if expected = None then known := (s, code) :: !known;
+              D.get d code = s))
            added
-      && List.for_all (fun (s, i) -> D.find d s = Some i && D.get d i = s) !known
+      && List.for_all
+           (fun (s, i) -> D.find d s = Some i && D.get d i = s)
+           !known
       && D.size d = List.length !known
       && D.find d "not\000there" = None)
 
 let dict_duplicate_test =
-  QCheck.Test.make ~name:"Dict: a duplicated base string is refused when indexed" ~count:1 QCheck.unit (fun () ->
+  QCheck.Test.make
+    ~name:"Dict: a duplicated base string is refused when indexed" ~count:1
+    QCheck.unit (fun () ->
       let data = Bigarray.Array1.create Bigarray.char Bigarray.c_layout 4 in
       String.iteri (fun k c -> Bigarray.Array1.set data k c) "abab";
       let ends = B.create B.int64 2 in
       Bigarray.Array1.set ends 0 2L;
       Bigarray.Array1.set ends 1 4L;
-      match D.find (D.of_buffers ~data ~ends) "ab" with _ -> false | exception Invalid_argument _ -> true)
+      match D.find (D.of_buffers ~data ~ends) "ab" with
+      | _ -> false
+      | exception Invalid_argument _ -> true)
 
 let rows_of_batches batches =
   List.concat_map
@@ -803,8 +1038,9 @@ let rows_of_batches batches =
    frees every input run via [on_run_done], and produces bit-exact identical output to
    single-pass [Merge.merge]. *)
 let multipass_merge_test =
-  QCheck.Test.make ~name:"Sort_op.merge_runs: bounded fan-in multi-pass merge = Merge.merge" ~count:1
-    QCheck.unit (fun () ->
+  QCheck.Test.make
+    ~name:"Sort_op.merge_runs: bounded fan-in multi-pass merge = Merge.merge"
+    ~count:1 QCheck.unit (fun () ->
       Pool.set_domains 4;
       Fun.protect
         ~finally:(fun () -> Pool.set_domains 1)
@@ -820,9 +1056,14 @@ let multipass_merge_test =
                       for c = 0 to 2 do
                         let base_k = c * 30 in
                         let len = 40 in
-                        let kcol = C.of_list T.Int (List.init len (fun i -> base_k + (i / 3))) in
+                        let kcol =
+                          C.of_list T.Int
+                            (List.init len (fun i -> base_k + (i / 3)))
+                        in
                         let vcol =
-                          C.of_list T.Int (List.init len (fun i -> (r * 100_000) + (c * 1000) + i))
+                          C.of_list T.Int
+                            (List.init len (fun i ->
+                                 (r * 100_000) + (c * 1000) + i))
                         in
                         X.Store.add_to_disk st [| C.Any kcol; C.Any vcol |]
                       done
@@ -830,7 +1071,9 @@ let multipass_merge_test =
                     ignore (X.Store.chunk_count st : int);
                     st)
               in
-              let rows = Array.fold_left (fun a st -> a + X.Store.length st) 0 stores in
+              let rows =
+                Array.fold_left (fun a st -> a + X.Store.length st) 0 stores
+              in
               let sources () =
                 Array.map
                   (fun st ->
@@ -844,8 +1087,8 @@ let multipass_merge_test =
                   stores
               in
               let expected = ref [] in
-              X.Merge.merge ~batch_size:37 ~keys:[ 0 ] types (sources ()) (fun b ->
-                  expected := b :: !expected);
+              X.Merge.merge ~batch_size:37 ~keys:[ 0 ] types (sources ())
+                (fun b -> expected := b :: !expected);
               let freed = Array.make n_runs false in
               let actual = ref [] in
               Fun.protect
@@ -855,7 +1098,8 @@ let multipass_merge_test =
                     ~on_run_done:(fun i ->
                       freed.(i) <- true;
                       X.Store.free stores.(i))
-                    ~batch_size:37 ~scratch ~keys:[ 0 ] ~rows ~bytes:(rows * 16) types
+                    ~batch_size:37 ~scratch ~keys:[ 0 ] ~rows ~bytes:(rows * 16)
+                    types
                     (Array.map (X.Merge.run_of_store ~keys:[ 0 ]) stores)
                     sources
                     (fun b -> actual := b :: !actual));
@@ -869,8 +1113,9 @@ let multipass_merge_test =
    across domains while preserving exact input-order stability. *)
 let heavy_hitter_test =
   QCheck.Test.make
-    ~name:"Merge.parallel_merge & Sort_op: heavy-hitter equal keys split stably across domains"
-    ~count:1 QCheck.unit (fun () ->
+    ~name:
+      "Merge.parallel_merge & Sort_op: heavy-hitter equal keys split stably \
+       across domains" ~count:1 QCheck.unit (fun () ->
       Pool.set_domains 4;
       let old_cr = X.Settings.chunk_rows () in
       X.Settings.set_chunk_rows 64;
@@ -895,7 +1140,9 @@ let heavy_hitter_test =
                                  else 42))
                         in
                         let vcol =
-                          C.of_list T.Int (List.init len (fun i -> (r * 10_000) + (c * 100) + i))
+                          C.of_list T.Int
+                            (List.init len (fun i ->
+                                 (r * 10_000) + (c * 100) + i))
                         in
                         [| C.Any kcol; C.Any vcol |]))
               in
@@ -912,13 +1159,15 @@ let heavy_hitter_test =
                   runs_data
               in
               let exp_m = ref [] and act_m = ref [] in
-              X.Merge.merge ~batch_size:50 ~keys:[ 0 ] types2 (sources ()) (fun b ->
-                  exp_m := b :: !exp_m);
-              X.Merge.parallel_merge ~scratch ~batch_size:50 ~keys:[ 0 ] ~range_rows:80 types2
-                (Array.map X.Merge.run_of_chunks runs_data)
-                (fun b -> act_m := b :: !act_m);
+              X.Merge.merge ~batch_size:50 ~keys:[ 0 ] types2 (sources ())
+                (fun b -> exp_m := b :: !exp_m);
+              X.Merge.parallel_merge ~scratch ~batch_size:50 ~keys:[ 0 ]
+                ~range_rows:80 types2
+                (Array.map X.Merge.run_of_chunks runs_data) (fun b ->
+                  act_m := b :: !act_m);
               let ok_merge =
-                List.compare (List.compare V.compare) (rows_of_batches (List.rev !exp_m))
+                List.compare (List.compare V.compare)
+                  (rows_of_batches (List.rev !exp_m))
                   (rows_of_batches (List.rev !act_m))
                 = 0
               in
@@ -941,7 +1190,9 @@ let heavy_hitter_test =
                                let g = (b * len) + i in
                                if g mod 13 = 0 then g mod 3 else 11))
                       in
-                      let seq = C.of_list T.Int (List.init len (fun i -> (b * len) + i)) in
+                      let seq =
+                        C.of_list T.Int (List.init len (fun i -> (b * len) + i))
+                      in
                       {
                         Engine_core.Batch.length = len;
                         columns = [| C.Any k0; C.Any k1; C.Any seq |];
@@ -967,6 +1218,19 @@ let heavy_hitter_test =
 let () =
   QCheck_base_runner.run_tests_main
     [
-      eval_test; filter_test; permutation_test; key_index_test; pool_test; pool_iter_test; store_pieces_test; store_fd_cap_test; chunked_test; empty_partitioned_test;
-      parallel_merge_test; multipass_merge_test; heavy_hitter_test; dict_test; dict_duplicate_test;
+      eval_test;
+      filter_test;
+      permutation_test;
+      key_index_test;
+      pool_test;
+      pool_iter_test;
+      store_pieces_test;
+      store_fd_cap_test;
+      chunked_test;
+      empty_partitioned_test;
+      parallel_merge_test;
+      multipass_merge_test;
+      heavy_hitter_test;
+      dict_test;
+      dict_duplicate_test;
     ]

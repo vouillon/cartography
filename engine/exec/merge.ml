@@ -4,11 +4,17 @@ module A = Bigarray.Array1
 
 let compare_column (Column.Any a) i b j =
   let b = Column.cast (Column.ty a) b in
-  match (Column.data a, Column.data b, Column.validity a, Column.validity b) with
+  match
+    (Column.data a, Column.data b, Column.validity a, Column.validity b)
+  with
   | Column.Ints x, Column.Ints y, None, None ->
-      Int.compare (Int64.to_int (A.unsafe_get x i)) (Int64.to_int (A.unsafe_get y j))
+      Int.compare
+        (Int64.to_int (A.unsafe_get x i))
+        (Int64.to_int (A.unsafe_get y j))
   | Column.Ints32 x, Column.Ints32 y, None, None ->
-      Int.compare (Int32.to_int (A.unsafe_get x i)) (Int32.to_int (A.unsafe_get y j))
+      Int.compare
+        (Int32.to_int (A.unsafe_get x i))
+        (Int32.to_int (A.unsafe_get y j))
   | _ -> Column.compare_at a i b j
 
 let compare_rows keys (a : Column.any array) i (b : Column.any array) j =
@@ -35,7 +41,8 @@ let extract_key_col (cols : Column.any array) k =
   | _ -> K_other
 
 type source = {
-  next : unit -> Column.any array option;  (** The next chunk, or [None] at the end. *)
+  next : unit -> Column.any array option;
+      (** The next chunk, or [None] at the end. *)
   mutable cols : Column.any array;
   mutable len : int;
 }
@@ -120,13 +127,16 @@ type merge_state = {
   mutable buf_n : int;
   mutable batch_src : int;
   drain_state : int array;
-  mutable gatherers : (len:int -> int array -> int array -> Column.any) array option;
+  mutable gatherers :
+    (len:int -> int array -> int array -> Column.any) array option;
 }
 
-let create_state ~batch_size ~keys (types : Type.any array) (sources : source array)
-    (emit : Batch.t -> unit) =
+let create_state ~batch_size ~keys (types : Type.any array)
+    (sources : source array) (emit : Batch.t -> unit) =
   let k = Array.length sources in
-  let is_int_col idx = match types.(idx) with Type.Any Type.Int -> true | _ -> false in
+  let is_int_col idx =
+    match types.(idx) with Type.Any Type.Int -> true | _ -> false
+  in
   let k0_idx, k1_idx, rest_keys =
     match keys with
     | k0 :: k1 :: rest when is_int_col k0 && is_int_col k1 -> (k0, k1, rest)
@@ -177,8 +187,12 @@ let recompute_modes st =
     st.k1_mode <- 3
   end
   else begin
-    let has0_64 = ref false and has0_32 = ref false and has0_other = ref false in
-    let has1_64 = ref false and has1_32 = ref false and has1_other = ref (st.k1_idx < 0) in
+    let has0_64 = ref false
+    and has0_32 = ref false
+    and has0_other = ref false in
+    let has1_64 = ref false
+    and has1_32 = ref false
+    and has1_other = ref (st.k1_idx < 0) in
     for i = 0 to k - 1 do
       if Array.unsafe_get st.alive_b i then begin
         (match Array.unsafe_get st.k0_col i with
@@ -253,7 +267,7 @@ let setup_cols st i cols len =
   if st.k0_idx >= 0 then begin
     let kc = extract_key_col cols st.k0_idx in
     Array.unsafe_set st.k0_col i kc;
-    (match kc with
+    match kc with
     | K_i64 x ->
         Array.unsafe_set st.k0_i64 i x;
         Array.unsafe_set st.k0_is32 i false;
@@ -267,12 +281,12 @@ let setup_cols st i cols len =
     | K_other ->
         Array.unsafe_set st.k0_is32 i false;
         Array.unsafe_set st.k0_fast i false;
-        Array.unsafe_set st.cur_k0 i 0)
+        Array.unsafe_set st.cur_k0 i 0
   end;
   if st.k1_idx >= 0 then begin
     let kc = extract_key_col cols st.k1_idx in
     Array.unsafe_set st.k1_col i kc;
-    (match kc with
+    match kc with
     | K_i64 x ->
         Array.unsafe_set st.k1_i64 i x;
         Array.unsafe_set st.k1_is32 i false;
@@ -286,7 +300,7 @@ let setup_cols st i cols len =
     | K_other ->
         Array.unsafe_set st.k1_is32 i false;
         Array.unsafe_set st.k1_fast i false;
-        Array.unsafe_set st.cur_k1 i 0)
+        Array.unsafe_set st.cur_k1 i 0
   end;
   st.gatherers <- None;
   recompute_modes st
@@ -306,33 +320,54 @@ let beats_general st a b =
   else if not (Array.unsafe_get st.alive_b b) then true
   else
     let k0_idx = st.k0_idx and k1_idx = st.k1_idx in
-    if k0_idx >= 0 && Array.unsafe_get st.k0_fast a && Array.unsafe_get st.k0_fast b then
-      let ka = Array.unsafe_get st.cur_k0 a and kb = Array.unsafe_get st.cur_k0 b in
+    if
+      k0_idx >= 0
+      && Array.unsafe_get st.k0_fast a
+      && Array.unsafe_get st.k0_fast b
+    then
+      let ka = Array.unsafe_get st.cur_k0 a
+      and kb = Array.unsafe_get st.cur_k0 b in
       if ka <> kb then ka < kb
       else if k1_idx < 0 && List.is_empty st.rest_keys then a < b
-      else if k1_idx >= 0 && Array.unsafe_get st.k1_fast a && Array.unsafe_get st.k1_fast b then
-        let k1a = Array.unsafe_get st.cur_k1 a and k1b = Array.unsafe_get st.cur_k1 b in
+      else if
+        k1_idx >= 0
+        && Array.unsafe_get st.k1_fast a
+        && Array.unsafe_get st.k1_fast b
+      then
+        let k1a = Array.unsafe_get st.cur_k1 a
+        and k1b = Array.unsafe_get st.cur_k1 b in
         if k1a <> k1b then k1a < k1b
         else if List.is_empty st.rest_keys then a < b
         else
-          let sa = Array.unsafe_get st.sources a and sb = Array.unsafe_get st.sources b in
+          let sa = Array.unsafe_get st.sources a
+          and sb = Array.unsafe_get st.sources b in
           let c =
-            compare_rows st.rest_keys sa.cols (Array.unsafe_get st.src_pos a) sb.cols
+            compare_rows st.rest_keys sa.cols
+              (Array.unsafe_get st.src_pos a)
+              sb.cols
               (Array.unsafe_get st.src_pos b)
           in
           c < 0 || (c = 0 && a < b)
       else
-        let sa = Array.unsafe_get st.sources a and sb = Array.unsafe_get st.sources b in
-        let tail = if k1_idx >= 0 then k1_idx :: st.rest_keys else st.rest_keys in
+        let sa = Array.unsafe_get st.sources a
+        and sb = Array.unsafe_get st.sources b in
+        let tail =
+          if k1_idx >= 0 then k1_idx :: st.rest_keys else st.rest_keys
+        in
         let c =
-          compare_rows tail sa.cols (Array.unsafe_get st.src_pos a) sb.cols
+          compare_rows tail sa.cols
+            (Array.unsafe_get st.src_pos a)
+            sb.cols
             (Array.unsafe_get st.src_pos b)
         in
         c < 0 || (c = 0 && a < b)
     else
-      let sa = Array.unsafe_get st.sources a and sb = Array.unsafe_get st.sources b in
+      let sa = Array.unsafe_get st.sources a
+      and sb = Array.unsafe_get st.sources b in
       let c =
-        compare_rows st.keys sa.cols (Array.unsafe_get st.src_pos a) sb.cols
+        compare_rows st.keys sa.cols
+          (Array.unsafe_get st.src_pos a)
+          sb.cols
           (Array.unsafe_get st.src_pos b)
       in
       c < 0 || (c = 0 && a < b)
@@ -378,7 +413,8 @@ let[@inline always] replay_alive1 ~k ~tree ~cur_k0 ~alive_b w kw =
     if node >= 1 then
       let other = Array.unsafe_get tree node in
       let ko = Array.unsafe_get cur_k0 other in
-      if ko < kw || (ko = kw && other < w && Array.unsafe_get alive_b other) then begin
+      if ko < kw || (ko = kw && other < w && Array.unsafe_get alive_b other)
+      then begin
         Array.unsafe_set tree node w;
         up other ko (node lsr 1)
       end
@@ -416,7 +452,8 @@ let build_gatherers st (fallback_cols : Column.any array) =
       let chunks =
         Array.init k (fun i ->
             if Array.unsafe_get alive_b i then
-              Column.cast ty (Array.unsafe_get (Array.unsafe_get sources i).cols j)
+              Column.cast ty
+                (Array.unsafe_get (Array.unsafe_get sources i).cols j)
             else fb)
       in
       let g = Column.chunk_gatherer_unchecked chunks in
@@ -432,7 +469,8 @@ let flush_buf st =
       let sw = Array.unsafe_get st.sources bsrc in
       let start = Array.unsafe_get st.buf_row 0 in
       let columns =
-        if start = 0 && n = sw.len then sw.cols else copy_slice st.types sw.cols ~pos:start ~len:n
+        if start = 0 && n = sw.len then sw.cols
+        else copy_slice st.types sw.cols ~pos:start ~len:n
       in
       st.emit { Batch.length = n; columns; selection = None }
     end
@@ -441,7 +479,9 @@ let flush_buf st =
         match st.gatherers with
         | Some gs -> gs
         | None ->
-            let fb = (Array.unsafe_get st.sources (Array.unsafe_get st.buf_src 0)).cols in
+            let fb =
+              (Array.unsafe_get st.sources (Array.unsafe_get st.buf_src 0)).cols
+            in
             let gs = build_gatherers st fb in
             st.gatherers <- Some gs;
             gs
@@ -463,11 +503,13 @@ let drain_until st ~stream_idx =
     let s = Array.unsafe_get st.sources 0 in
     let batch_size = st.batch_size in
     let rec loop () =
-      let p = Array.unsafe_get st.src_pos 0 and len = Array.unsafe_get st.src_len 0 in
+      let p = Array.unsafe_get st.src_pos 0
+      and len = Array.unsafe_get st.src_len 0 in
       if p < len then begin
         let n = min batch_size (len - p) in
         let columns =
-          if p = 0 && n = len then s.cols else copy_slice st.types s.cols ~pos:p ~len:n
+          if p = 0 && n = len then s.cols
+          else copy_slice st.types s.cols ~pos:p ~len:n
         in
         st.emit { Batch.length = n; columns; selection = None };
         let p' = p + n in
@@ -485,17 +527,27 @@ let drain_until st ~stream_idx =
     let batch_size = st.batch_size in
     let buf_src = st.buf_src and buf_row = st.buf_row in
     let src_pos = st.src_pos and src_len = st.src_len in
-    let tree = st.tree and cur_k0 = st.cur_k0 and cur_k1 = st.cur_k1 and alive_b = st.alive_b in
+    let tree = st.tree
+    and cur_k0 = st.cur_k0
+    and cur_k1 = st.cur_k1
+    and alive_b = st.alive_b in
     let k0_i64 = st.k0_i64 and k0_i32 = st.k0_i32 and k0_is32 = st.k0_is32 in
     let k1_i64 = st.k1_i64 and k1_i32 = st.k1_i32 and k1_is32 = st.k1_is32 in
     let drain_state = st.drain_state in
     let fast1 = st.k0_idx >= 0 && st.k1_idx < 0 && List.is_empty st.rest_keys in
-    let fast2 = st.k0_idx >= 0 && st.k1_idx >= 0 && List.is_empty st.rest_keys in
+    let fast2 =
+      st.k0_idx >= 0 && st.k1_idx >= 0 && List.is_empty st.rest_keys
+    in
     let rec loop_slow w bn bsrc =
       let p = Array.unsafe_get src_pos w in
       Array.unsafe_set buf_src bn w;
       Array.unsafe_set buf_row bn p;
-      let bsrc = if bsrc = -2 then -2 else if bsrc = -1 then w else if bsrc = w then bsrc else -2 in
+      let bsrc =
+        if bsrc = -2 then -2
+        else if bsrc = -1 then w
+        else if bsrc = w then bsrc
+        else -2
+      in
       let bn' = bn + 1 and p' = p + 1 in
       Array.unsafe_set src_pos w p';
       if p' < Array.unsafe_get src_len w then begin
@@ -525,9 +577,9 @@ let drain_until st ~stream_idx =
         Array.unsafe_set drain_state 0 w;
         Array.unsafe_set drain_state 1 st.buf_n;
         Array.unsafe_set drain_state 2 st.batch_src;
-        Engine_kernels.Active.merge_drain1 ~k ~batch_size ~k0_mode:st.k0_mode ~k0_i64 ~k0_i32
-          ~k0_is32 ~src_pos ~src_len ~alive:alive_b ~tree ~cur_k0 ~buf_src ~buf_row
-          ~state:drain_state;
+        Engine_kernels.Active.merge_drain1 ~k ~batch_size ~k0_mode:st.k0_mode
+          ~k0_i64 ~k0_i32 ~k0_is32 ~src_pos ~src_len ~alive:alive_b ~tree
+          ~cur_k0 ~buf_src ~buf_row ~state:drain_state;
         st.winner <- Array.unsafe_get drain_state 0;
         st.buf_n <- Array.unsafe_get drain_state 1;
         st.batch_src <- Array.unsafe_get drain_state 2
@@ -536,9 +588,10 @@ let drain_until st ~stream_idx =
         Array.unsafe_set drain_state 0 w;
         Array.unsafe_set drain_state 1 st.buf_n;
         Array.unsafe_set drain_state 2 st.batch_src;
-        Engine_kernels.Active.merge_drain2 ~k ~batch_size ~k0_mode:st.k0_mode ~k1_mode:st.k1_mode
-          ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32 ~src_pos ~src_len ~alive:alive_b ~tree
-          ~cur_k0 ~cur_k1 ~buf_src ~buf_row ~state:drain_state;
+        Engine_kernels.Active.merge_drain2 ~k ~batch_size ~k0_mode:st.k0_mode
+          ~k1_mode:st.k1_mode ~k0_i64 ~k0_i32 ~k0_is32 ~k1_i64 ~k1_i32 ~k1_is32
+          ~src_pos ~src_len ~alive:alive_b ~tree ~cur_k0 ~cur_k1 ~buf_src
+          ~buf_row ~state:drain_state;
         st.winner <- Array.unsafe_get drain_state 0;
         st.buf_n <- Array.unsafe_get drain_state 1;
         st.batch_src <- Array.unsafe_get drain_state 2
@@ -551,15 +604,18 @@ let drain_until st ~stream_idx =
         if w = stream_idx then mark_exhausted st w
         else begin
           ignore (refill_i st w : bool);
-          if Array.unsafe_get alive_b w then begin
-            if fast1 && st.k0_mode <= 2 then
-              st.winner <- replay_alive1 ~k ~tree ~cur_k0 ~alive_b w (Array.unsafe_get cur_k0 w)
+          if Array.unsafe_get alive_b w then
+            begin if fast1 && st.k0_mode <= 2 then
+              st.winner <-
+                replay_alive1 ~k ~tree ~cur_k0 ~alive_b w
+                  (Array.unsafe_get cur_k0 w)
             else if fast2 && st.k0_mode <= 2 && st.k1_mode <= 2 then
               st.winner <-
-                replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w (Array.unsafe_get cur_k0 w)
+                replay_alive2 ~k ~tree ~cur_k0 ~cur_k1 ~alive_b w
+                  (Array.unsafe_get cur_k0 w)
                   (Array.unsafe_get cur_k1 w)
             else replay_general st
-          end
+            end
           else replay_general st
         end
       end
@@ -570,8 +626,8 @@ let drain_until st ~stream_idx =
 (* [strict] is preserved in the signature for [parallel_merge]; [flush_buf] never mutates
    a source's dictionary (shared dicts are reused read-only; mixed dicts remap into fresh
    transient dicts), so concurrent merges are always deterministic. *)
-let merge_gen ~strict:_ ~batch_size ~keys (types : Type.any array) (sources : source array)
-    (emit : Batch.t -> unit) =
+let merge_gen ~strict:_ ~batch_size ~keys (types : Type.any array)
+    (sources : source array) (emit : Batch.t -> unit) =
   let st = create_state ~batch_size ~keys types sources emit in
   for i = 0 to st.k - 1 do
     ignore (refill_i st i : bool)
@@ -580,10 +636,11 @@ let merge_gen ~strict:_ ~batch_size ~keys (types : Type.any array) (sources : so
   drain_until st ~stream_idx:(-1);
   flush_buf st
 
-let merge ~batch_size ~keys types sources emit = merge_gen ~strict:false ~batch_size ~keys types sources emit
+let merge ~batch_size ~keys types sources emit =
+  merge_gen ~strict:false ~batch_size ~keys types sources emit
 
-let merge_sink ~batch_size ~keys ~stream_idx (types : Type.any array) (sources : source array)
-    (sink : Sink.t) : Sink.t =
+let merge_sink ~batch_size ~keys ~stream_idx (types : Type.any array)
+    (sources : source array) (sink : Sink.t) : Sink.t =
   let st = create_state ~batch_size ~keys types sources sink.push in
   for i = 0 to st.k - 1 do
     if i <> stream_idx then ignore (refill_i st i : bool)
@@ -609,8 +666,7 @@ let merge_sink ~batch_size ~keys ~stream_idx (types : Type.any array) (sources :
   in
   let finish () =
     if st.k > 0 then begin
-      if not !started then build_tree st
-      else if st.k > 1 then replay_general st;
+      if not !started then build_tree st else if st.k > 1 then replay_general st;
       drain_until st ~stream_idx:(-1)
     end;
     flush_buf st;
@@ -628,16 +684,24 @@ let merge_sink ~batch_size ~keys ~stream_idx (types : Type.any array) (sources :
 
 type run = {
   lengths : int array;  (** Rows of each chunk, none empty. *)
-  read : int -> Column.any array;  (** Chunk [c] (several domains may read at once). *)
+  read : int -> Column.any array;
+      (** Chunk [c] (several domains may read at once). *)
   read_keys : int -> Column.any array;
-      (** Chunk [c] with at least its key columns (the others may be anything). *)
+      (** Chunk [c] with at least its key columns (the others may be anything).
+      *)
   read_first : (int -> Column.any array) option;
-      (** Optional cached 1-row key snapshot of row 0 of chunk [c] (no disk decode). *)
+      (** Optional cached 1-row key snapshot of row 0 of chunk [c] (no disk
+          decode). *)
 }
 
 (* The non-empty chunks of [lengths], numbered anew. *)
 let non_empty lengths read read_keys read_first =
-  let ids = Array.of_list (List.filter (fun c -> lengths.(c) > 0) (List.init (Array.length lengths) Fun.id)) in
+  let ids =
+    Array.of_list
+      (List.filter
+         (fun c -> lengths.(c) > 0)
+         (List.init (Array.length lengths) Fun.id))
+  in
   {
     lengths = Array.map (fun c -> lengths.(c)) ids;
     read = (fun c -> read ids.(c));
@@ -646,7 +710,6 @@ let non_empty lengths read read_keys read_first =
   }
 
 let run_chunks r = Array.length r.lengths
-
 let run_rows r = Array.fold_left ( + ) 0 r.lengths
 
 let source_of_run r =
@@ -659,7 +722,11 @@ let source_of_run r =
       else None)
 
 let run_of_chunks (cs : Column.any array array) =
-  non_empty (Array.map Store.columns_length cs) (fun c -> cs.(c)) (fun c -> cs.(c)) None
+  non_empty
+    (Array.map Store.columns_length cs)
+    (fun c -> cs.(c))
+    (fun c -> cs.(c))
+    None
 
 let run_of_store ~keys st =
   let width = Array.length (Store.types st) in
@@ -675,13 +742,15 @@ let run_of_store ~keys st =
 (* The first row's key columns of [cols], as 1-row copies (the chunk can go); the other
    positions hold one of them (never compared). *)
 let first_row keys (cols : Column.any array) =
-  let copy p = match cols.(p) with Column.Any c -> Column.Any (Column.gather c [| 0 |]) in
+  let copy p =
+    match cols.(p) with Column.Any c -> Column.Any (Column.gather c [| 0 |])
+  in
   let a = Array.make (Array.length cols) (copy (List.hd keys)) in
   List.iter (fun p -> a.(p) <- copy p) keys;
   a
 
-let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.any array)
-    (runs : run array) (emit : Batch.t -> unit) =
+let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows
+    (types : Type.any array) (runs : run array) (emit : Batch.t -> unit) =
   let nr = Array.length runs in
   let starts =
     Array.map
@@ -694,9 +763,14 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
   (* The first row of every chunk: read directly from cached per-chunk snapshots when
      available, otherwise decoded on the domain pool. *)
   let index =
-    Array.of_list (List.concat (List.init nr (fun r -> List.init (Array.length runs.(r).lengths) (fun c -> (r, c)))))
+    Array.of_list
+      (List.concat
+         (List.init nr (fun r ->
+              List.init (Array.length runs.(r).lengths) (fun c -> (r, c)))))
   in
-  let firsts = Array.map (fun r -> Array.make (Array.length r.lengths) [||]) runs in
+  let firsts =
+    Array.map (fun r -> Array.make (Array.length r.lengths) [||]) runs
+  in
   if Array.for_all (fun r -> Option.is_some r.read_first) runs then
     for r = 0 to nr - 1 do
       let rf = Option.get runs.(r).read_first in
@@ -713,7 +787,10 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
           | Some rf -> rf c
           | None -> first_row keys (runs.(r).read_keys c)));
   let samples = Array.copy index in
-  Array.stable_sort (fun (r, c) (r', c') -> compare_rows keys firsts.(r).(c) 0 firsts.(r').(c') 0) samples;
+  Array.stable_sort
+    (fun (r, c) (r', c') ->
+      compare_rows keys firsts.(r).(c) 0 firsts.(r').(c') 0)
+    samples;
   (* Splitters: a new range at the first sample after [range_rows] rows. Because [samples]
      is stably sorted in ascending [(key, run, chunk)] order (matching the exact total
      order of a stable merge), we do NOT skip equal keys: a heavy-hitter key spanning many
@@ -746,7 +823,8 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
           let lo = ref (-1) and hi = ref (Array.length runs.(r).lengths - 1) in
           while !lo < !hi do
             let mid = (!lo + !hi + 1) / 2 in
-            if compare_rows keys firsts.(r).(mid) 0 s 0 <= 0 then lo := mid else hi := mid - 1
+            if compare_rows keys firsts.(r).(mid) 0 s 0 <= 0 then lo := mid
+            else hi := mid - 1
           done;
           let c = !lo in
           bounds.(p + 1).(r) <-
@@ -756,7 +834,8 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
                let a = ref 0 and b = ref runs.(r).lengths.(c) in
                while !a < !b do
                  let mid = (!a + !b) / 2 in
-                 if compare_rows keys cols mid s 0 <= 0 then a := mid + 1 else b := mid
+                 if compare_rows keys cols mid s 0 <= 0 then a := mid + 1
+                 else b := mid
                done;
                starts.(r).(c) + !a
              end)
@@ -767,7 +846,8 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
           let lo = ref (-1) and hi = ref (Array.length runs.(r).lengths - 1) in
           while !lo < !hi do
             let mid = (!lo + !hi + 1) / 2 in
-            if compare_rows keys firsts.(r).(mid) 0 s 0 < 0 then lo := mid else hi := mid - 1
+            if compare_rows keys firsts.(r).(mid) 0 s 0 < 0 then lo := mid
+            else hi := mid - 1
           done;
           let c = !lo in
           bounds.(p + 1).(r) <-
@@ -777,7 +857,8 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
                let a = ref 0 and b = ref runs.(r).lengths.(c) in
                while !a < !b do
                  let mid = (!a + !b) / 2 in
-                 if compare_rows keys cols mid s 0 < 0 then a := mid + 1 else b := mid
+                 if compare_rows keys cols mid s 0 < 0 then a := mid + 1
+                 else b := mid
                done;
                starts.(r).(c) + !a
              end)
@@ -803,7 +884,12 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
             let len = min (b - !pos) (st.(c + 1) - !pos) in
             pos := !pos + len;
             if off = 0 && len = runs.(r).lengths.(c) then Some cols
-            else Some (Array.map (fun (Column.Any col) -> Column.Any (Column.sub col ~pos:off ~len)) cols)
+            else
+              Some
+                (Array.map
+                   (fun (Column.Any col) ->
+                     Column.Any (Column.sub col ~pos:off ~len))
+                   cols)
           end);
       cols = [||];
       len = 0;
@@ -811,7 +897,9 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
   in
   (* A range's output waits in memory until pushed (counted in the budget: [forced.(p)]
      until then). *)
-  let force n = Option.iter (fun s -> Scratch.force ~site:"merge range output" s n) scratch in
+  let force n =
+    Option.iter (fun s -> Scratch.force ~site:"merge range output" s n) scratch
+  in
   let release n = Option.iter (fun s -> Scratch.release s n) scratch in
   let forced = Array.make ranges 0 and emitted = ref 0 in
   let release_unemitted () =
@@ -820,7 +908,9 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
       forced.(p) <- 0
     done
   in
-  let window = max 1 (Option.value window ~default:(Engine_pool.Pool.domains () + 1)) in
+  let window =
+    max 1 (Option.value window ~default:(Engine_pool.Pool.domains () + 1))
+  in
   match
     Engine_pool.Pool.map_ordered ~n:ranges ~window
       (fun p ->
@@ -837,7 +927,9 @@ let parallel_merge ?scratch ?window ~batch_size ~keys ~range_rows (types : Type.
         let bytes = forced.(p) in
         forced.(p) <- 0;
         emitted := p + 1;
-        Fun.protect ~finally:(fun () -> release bytes) (fun () -> List.iter emit batches))
+        Fun.protect
+          ~finally:(fun () -> release bytes)
+          (fun () -> List.iter emit batches))
   with
   | () -> ()
   | exception e ->

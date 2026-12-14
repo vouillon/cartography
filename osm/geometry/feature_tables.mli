@@ -1,21 +1,25 @@
 (** The tables of assembled geometry, stored under [geometry/].
 
     Conventions shared by all of them:
-    - Coordinates are integers in 1e-7 degree, as in the base tables. A line or ring is
-      two parallel lists [lons], [lats].
-    - Tags are the element's stored tags (all but the discarded keys, see {!Rules}) as two
-      parallel lists [tag_keys], [tag_values], sorted by key. This is a CSR layout (the
-      list offsets, then key and value codes in the database dictionary), one row per
-      feature, so a style rule is a function of the row: see {!Rules.tag}.
-    - A feature has a bounding box [min_lon], [min_lat], [max_lon], [max_lat] (a point is
-      its own box: [lon], [lat]) and a [hilbert] key, {!Spatial.Hilbert.of_lon_lat} of the
-      centre of the box. The feature tables are sorted by [hilbert], then the OSM id.
-    - [complete] is false when some node or member way referenced by the feature is
-      missing from the extract (the geometry is then built from what is present).
+    - Coordinates are integers in 1e-7 degree, as in the base tables. A line or
+      ring is two parallel lists [lons], [lats].
+    - Tags are the element's stored tags (all but the discarded keys, see
+      {!Rules}) as two parallel lists [tag_keys], [tag_values], sorted by key.
+      This is a CSR layout (the list offsets, then key and value codes in the
+      database dictionary), one row per feature, so a style rule is a function
+      of the row: see {!Rules.tag}.
+    - A feature has a bounding box [min_lon], [min_lat], [max_lon], [max_lat] (a
+      point is its own box: [lon], [lat]) and a [hilbert] key,
+      {!Spatial.Hilbert.of_lon_lat} of the centre of the box. The feature tables
+      are sorted by [hilbert], then the OSM id.
+    - [complete] is false when some node or member way referenced by the feature
+      is missing from the extract (the geometry is then built from what is
+      present).
 
-    Feature tables: {!Points}, {!Lines}, {!Polygons}, {!Coastlines}, {!Sea}. Intermediate
-    stages, kept for inspection and validation: {!Way_shapes}, {!Ways}, {!Relations},
-    {!Absorbed}, {!Areas}, {!Sea_cells}, {!Sea_assembly}. *)
+    Feature tables: {!Points}, {!Lines}, {!Polygons}, {!Coastlines}, {!Sea}.
+    Intermediate stages, kept for inspection and validation: {!Way_shapes},
+    {!Ways}, {!Relations}, {!Absorbed}, {!Areas}, {!Sea_cells}, {!Sea_assembly}.
+*)
 
 open Engine
 
@@ -27,12 +31,13 @@ module Way_shapes : sig
   val path : string
   val def : Table.def
   val way : int E.t
-
   val lons : int list E.t
+
   val lats : int list E.t
   (** The located nodes, in way order (missing nodes are skipped). *)
 
   val first_node : int E.t
+
   val last_node : int E.t
   (** The first and last node references (located or not). *)
 
@@ -46,8 +51,8 @@ module Way_shapes : sig
 end
 
 module Ways : sig
-  (** The ways that are features (a significant tag), with their shape and what they are.
-      Sorted by [way], unique. *)
+  (** The ways that are features (a significant tag), with their shape and what
+      they are. Sorted by [way], unique. *)
 
   val path : string
   val def : Table.def
@@ -67,8 +72,9 @@ module Ways : sig
 end
 
 module Relations : sig
-  (** The relations assembled as areas ([type=multipolygon] or [type=boundary]) that have
-      way members, with their tags ({!Rules.lift}). Sorted by [rel], unique. *)
+  (** The relations assembled as areas ([type=multipolygon] or [type=boundary])
+      that have way members, with their tags ({!Rules.lift}). Sorted by [rel],
+      unique. *)
 
   val path : string
   val def : Table.def
@@ -83,9 +89,9 @@ module Relations : sig
 end
 
 module Absorbed : sig
-  (** Member ways absorbed by a relation (see {!Rules}) that is emitted (it gave a
-      polygon and has a significant tag): not emitted on their own. Sorted by [way],
-      unique. *)
+  (** Member ways absorbed by a relation (see {!Rules}) that is emitted (it gave
+      a polygon and has a significant tag): not emitted on their own. Sorted by
+      [way], unique. *)
 
   val path : string
   val def : Table.def
@@ -94,9 +100,9 @@ module Absorbed : sig
 end
 
 module Areas : sig
-  (** Every area assembled: the relations of {!Relations} and the closed area ways of
-      {!Ways} (absorbed or not), whether or not they gave a polygon. Sorted by [osm_type],
-      [osm_id], unique. *)
+  (** Every area assembled: the relations of {!Relations} and the closed area
+      ways of {!Ways} (absorbed or not), whether or not they gave a polygon.
+      Sorted by [osm_type], [osm_id], unique. *)
 
   val path : string
   val def : Table.def
@@ -105,11 +111,11 @@ module Areas : sig
   (** ["way"] or ["relation"]. *)
 
   val osm_id : int E.t
-
   val lons : int list E.t
+
   val lats : int list E.t
-  (** The vertices of every ring, without closing vertex; outer rings counter-clockwise,
-      holes clockwise. *)
+  (** The vertices of every ring, without closing vertex; outer rings
+      counter-clockwise, holes clockwise. *)
 
   val rings : int list E.t
   (** Ring offsets into the vertices: ring [k] is vertices [rings[k]] to
@@ -117,16 +123,17 @@ module Areas : sig
 
   val polygons : int list E.t
   (** Polygon offsets into the rings: polygon [p] is rings [polygons[p]] to
-      [polygons[p+1] - 1], the first being its outer ring. Together, {!Geom.Multi_polygon}
-      ([of_arrays lons lats], [rings], [polygons]). No polygon: [[0]]. *)
+      [polygons[p+1] - 1], the first being its outer ring. Together,
+      {!Geom.Multi_polygon} ([of_arrays lons lats], [rings], [polygons]). No
+      polygon: [[0]]. *)
 
   val complete : bool E.t
 
   val diagnostics : string E.t
-  (** The kinds of {!Spatial_geom.Ring_assembly.diagnostic} reported, sorted, separated by
-      commas (["unclosed,role-mismatch"]); [""] when none. Kinds: [empty-member],
-      [duplicate-member], [unclosed], [degenerate], [self-intersection], [coincident],
-      [role-mismatch]. *)
+  (** The kinds of {!Spatial_geom.Ring_assembly.diagnostic} reported, sorted,
+      separated by commas (["unclosed,role-mismatch"]); [""] when none. Kinds:
+      [empty-member], [duplicate-member], [unclosed], [degenerate],
+      [self-intersection], [coincident], [role-mismatch]. *)
 
   val table : Db.t -> Table.t
 end
@@ -134,8 +141,8 @@ end
 (** {1 Features} *)
 
 module Points : sig
-  (** Nodes that are features: a significant tag ({!Rules}). Sorted by [hilbert],
-      [osm_id]. *)
+  (** Nodes that are features: a significant tag ({!Rules}). Sorted by
+      [hilbert], [osm_id]. *)
 
   val path : string
   val def : Table.def
@@ -157,6 +164,7 @@ module type LINES = sig
   (** Way id. *)
 
   val lons : int list E.t
+
   val lats : int list E.t
   (** At least 2 located nodes (ways with fewer are not emitted). *)
 
@@ -174,13 +182,13 @@ module type LINES = sig
 end
 
 module Lines : LINES
-(** Ways that are features and not areas: open ways, and closed ways that are not areas
-    ({!Rules}), except coastlines and absorbed member ways. Sorted by [hilbert],
-    [osm_id]. *)
+(** Ways that are features and not areas: open ways, and closed ways that are
+    not areas ({!Rules}), except coastlines and absorbed member ways. Sorted by
+    [hilbert], [osm_id]. *)
 
 module Coastlines : LINES
-(** [natural=coastline] ways (closed or not). The water they bound is {!Sea}. Sorted by
-    [hilbert], [osm_id]. *)
+(** [natural=coastline] ways (closed or not). The water they bound is {!Sea}.
+    Sorted by [hilbert], [osm_id]. *)
 
 (** The columns of {!Polygons} and {!Sea}. *)
 module type POLYGONS = sig
@@ -191,6 +199,7 @@ module type POLYGONS = sig
   val lons : int list E.t
   val lats : int list E.t
   val rings : int list E.t
+
   val polygons : int list E.t
   (** As in {!Areas}. *)
 
@@ -208,56 +217,60 @@ end
 
 module Polygons : POLYGONS
 (** Areas that gave at least one polygon and are features: closed area ways (not
-    absorbed) and multipolygon or boundary relations with a significant tag (after
-    lifting). One row per OSM element, holding a multipolygon. Sorted by [hilbert],
-    [osm_type], [osm_id]. *)
+    absorbed) and multipolygon or boundary relations with a significant tag
+    (after lifting). One row per OSM element, holding a multipolygon. Sorted by
+    [hilbert], [osm_type], [osm_id]. *)
 
 module Sea : POLYGONS
-(** The water inside the extract's rectangle, built from {!Coastlines} (see {!Sea_assembly}
-    and {!Spatial_geom.Coastline}), cut on a grid: one row per grid cell holding water,
-    with the layout of {!Polygons} so that it is drawn and indexed like any polygon
-    table. [osm_type] is ["sea"], [osm_id] a synthetic id, a function of the cell
-    ([1 + (j - j0) * columns + (i - i0)] on the grid [i0..], [j0..] of
-    {!Spatial_geom.Coastline.grid}: increasing by row from the south, then from the
-    west; the id of a cell does not depend on the other cells), the tags are
-    [natural=sea], [diagnostics] are the kinds reported by the assembly (the same on
-    every row), [complete] is false when a coastline way has a missing node. Sorted by
-    [hilbert], [osm_type], [osm_id]. Empty without coastline in the rectangle (or
-    without rectangle). *)
+(** The water inside the extract's rectangle, built from {!Coastlines} (see
+    {!Sea_assembly} and {!Spatial_geom.Coastline}), cut on a grid: one row per
+    grid cell holding water, with the layout of {!Polygons} so that it is drawn
+    and indexed like any polygon table. [osm_type] is ["sea"], [osm_id] a
+    synthetic id, a function of the cell ([1 + (j - j0) * columns + (i - i0)] on
+    the grid [i0..], [j0..] of {!Spatial_geom.Coastline.grid}: increasing by row
+    from the south, then from the west; the id of a cell does not depend on the
+    other cells), the tags are [natural=sea], [diagnostics] are the kinds
+    reported by the assembly (the same on every row), [complete] is false when a
+    coastline way has a missing node. Sorted by [hilbert], [osm_type], [osm_id].
+    Empty without coastline in the rectangle (or without rectangle). *)
 
 module Sea_cells : sig
-  (** The water of each grid cell that some coastline meets (sorted by [j], [i], unique),
-      before the cells without coastline are decided ({!Sea_assembly}): see the grid
-      assembly of {!Spatial_geom.Coastline}. *)
+  (** The water of each grid cell that some coastline meets (sorted by [j], [i],
+      unique), before the cells without coastline are decided ({!Sea_assembly}):
+      see the grid assembly of {!Spatial_geom.Coastline}. *)
 
   val path : string
   val def : Table.def
-
   val j : int E.t
+
   val i : int E.t
-  (** The cell: [[i cell, (i + 1) cell] x [j cell, (j + 1) cell]], clipped to the
-      rectangle. *)
+  (** The cell: [[i cell, (i + 1) cell] x [j cell, (j + 1) cell]], clipped to
+      the rectangle. *)
 
   val crossed : bool E.t
-  (** A piece of coastline crosses the cell. Otherwise (its coastline only touches it,
-      or rings inside it) it is water or land around its rings like a cell without
-      coastline, decided by the fill. *)
+  (** A piece of coastline crosses the cell. Otherwise (its coastline only
+      touches it, or rings inside it) it is water or land around its rings like
+      a cell without coastline, decided by the fill. *)
 
   val lons : int list E.t
   val lats : int list E.t
   val rings : int list E.t
+
   val polygons : int list E.t
   (** The water (as in {!Areas}); of a cell not crossed, with water around. *)
 
   val land_lons : int list E.t
   val land_lats : int list E.t
   val land_rings : int list E.t
+
   val land_polygons : int list E.t
-  (** Of a cell not crossed, the water with land around (lakes); empty otherwise. *)
+  (** Of a cell not crossed, the water with land around (lakes); empty
+      otherwise. *)
 
   val west : bool E.t
   val east : bool E.t
   val south : bool E.t
+
   val north : bool E.t
   (** Water along each side. *)
 
@@ -266,15 +279,18 @@ module Sea_cells : sig
   val walk_rings : int E.t
   val inner_rings : int E.t
   val islands : int E.t
+
   val lakes : int E.t
   (** {!Spatial_geom.Coastline.stats} of the cell. *)
 
   val kinds : string list E.t
+
   val messages : string list E.t
-  (** The cell's diagnostics (kind and line), of the variant with water around for a
-      cell not crossed. *)
+  (** The cell's diagnostics (kind and line), of the variant with water around
+      for a cell not crossed. *)
 
   val land_kinds : string list E.t
+
   val land_messages : string list E.t
   (** Of the variant with land around. *)
 
@@ -287,10 +303,10 @@ module Sea_assembly : sig
 
   val path : string
   val def : Table.def
-
   val min_lon : int E.t
   val min_lat : int E.t
   val max_lon : int E.t
+
   val max_lat : int E.t
   (** The rectangle; null when none was given. *)
 
@@ -323,26 +339,30 @@ module Sea_assembly : sig
   val crossings : int E.t
   val walk_rings : int E.t
   val islands : int E.t
+
   val lakes : int E.t
-  (** Sums over the cells with coastline (of the variant kept for cells not crossed). *)
+  (** Sums over the cells with coastline (of the variant kept for cells not
+      crossed). *)
 
   val background : string E.t
-  (** ["walk"] (coastlines cross the rectangle's border), ["sea"] or ["land"] (they do
-      not: the status of the rectangle's lower left corner). *)
+  (** ["walk"] (coastlines cross the rectangle's border), ["sea"] or ["land"]
+      (they do not: the status of the rectangle's lower left corner). *)
 
   val diagnostics : string E.t
-  (** The kinds of {!Spatial_geom.Coastline.diagnostic} reported, sorted, separated by
-      commas; [""] when none. Also ["no-rectangle"] when there are coastline ways but no
-      rectangle was given. *)
+  (** The kinds of {!Spatial_geom.Coastline.diagnostic} reported, sorted,
+      separated by commas; [""] when none. Also ["no-rectangle"] when there are
+      coastline ways but no rectangle was given. *)
 
   val messages : string list E.t
-  (** One line per diagnostic (at most 1000): of the chain ends, then of the cells. *)
+  (** One line per diagnostic (at most 1000): of the chain ends, then of the
+      cells. *)
 
   val run_j : int list E.t
   val run_first : int list E.t
+
   val run_last : int list E.t
-  (** The runs of water cells decided by the fill: row [j], cells [i] from [first] to
-      [last]. *)
+  (** The runs of water cells decided by the fill: row [j], cells [i] from
+      [first] to [last]. *)
 
   val table : Db.t -> Table.t
 end

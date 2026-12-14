@@ -42,11 +42,12 @@ type stats = { draw_calls : int; triangles : int; segments : int }
 
 let gl t = t.gl
 let set_kinds t k = t.kinds <- k
-
 let overlays t = t.overlays
 
 let create (gl : Gl.ctx) (pack : Map_pack.t) =
-  let fp = Gl.program gl ~name:"fill" ~vertex:fill_vertex ~fragment:fill_fragment in
+  let fp =
+    Gl.program gl ~name:"fill" ~vertex:fill_vertex ~fragment:fill_fragment
+  in
   let fill =
     {
       fp;
@@ -60,12 +61,15 @@ let create (gl : Gl.ctx) (pack : Map_pack.t) =
      are views into the fetched file: no copy on our side. *)
   let fill_vao = gl##createVertexArray in
   gl##bindVertexArray fill_vao;
-  ignore (Gl.static_buffer gl gl##._ARRAY_BUFFER_ (Gl.typed_array Typed_array.Float32 pack.fill_xy));
+  ignore
+    (Gl.static_buffer gl gl##._ARRAY_BUFFER_
+       (Gl.typed_array Typed_array.Float32 pack.fill_xy));
   let a_pos = Gl.attrib gl fp "a_pos" in
   gl##enableVertexAttribArray a_pos;
   gl##vertexAttribPointer a_pos 2 gl##._FLOAT Js._false 8 0;
   ignore
-    (Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_
+    (Gl.static_buffer gl
+       gl##._ELEMENT_ARRAY_BUFFER_
        (Gl.typed_array Typed_array.Int32_signed pack.fill_idx));
   let points_width = Line_program.max_width gl in
   let points = Line_program.texture gl ~width:points_width pack.line_xy in
@@ -87,7 +91,8 @@ let premultiplied = Line_program.premultiplied
 
 let draw t (cam : Camera.t) =
   let gl = t.gl in
-  let w = Float.round (cam.width *. cam.dpr) and h = Float.round (cam.height *. cam.dpr) in
+  let w = Float.round (cam.width *. cam.dpr)
+  and h = Float.round (cam.height *. cam.dpr) in
   gl##viewport 0 0 (int_of_float w) (int_of_float h);
   let r, g, b, a = premultiplied t.pack.background in
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
@@ -111,12 +116,15 @@ let draw t (cam : Camera.t) =
           gl##bindVertexArray t.fill_vao;
           if not !fill_set then begin
             gl##uniform2f t.fill.f_centre cx cy;
-            gl##uniform2f t.fill.f_scale (Js.float (2. *. ppu /. w)) (Js.float (2. *. ppu /. h));
+            gl##uniform2f t.fill.f_scale
+              (Js.float (2. *. ppu /. w))
+              (Js.float (2. *. ppu /. h));
             fill_set := true
           end
       | `Line ->
           Line_program.use t.line ~ppu ~w ~h;
-          Line_program.bind_points t.line ~texture:t.points ~width:t.points_width;
+          Line_program.bind_points t.line ~texture:t.points
+            ~width:t.points_width;
           if not !line_set then begin
             Line_program.set_centre t.line cam.cx cam.cy;
             line_set := true
@@ -134,18 +142,28 @@ let draw t (cam : Camera.t) =
         | Triangles when bt.count > 0 ->
             use `Fill;
             colour t.fill.f_colour c;
-            gl##drawElements gl##._TRIANGLES bt.count gl##._UNSIGNED_INT_ (4 * bt.first);
+            gl##drawElements gl##._TRIANGLES bt.count gl##._UNSIGNED_INT_
+              (4 * bt.first);
             incr calls;
             triangles := !triangles + (bt.count / 3)
         | Segments when bt.count > 1 ->
             use `Line;
-            let px = Map_pack.width_px t.pack.frame bt.paint ~zoom:cam.zoom *. cam.dpr in
-            Line_program.draw t.line ~first:bt.first ~count:bt.count ~colour:c ~half_width:(px /. 2.);
+            let px =
+              Map_pack.width_px t.pack.frame bt.paint ~zoom:cam.zoom *. cam.dpr
+            in
+            Line_program.draw t.line ~first:bt.first ~count:bt.count ~colour:c
+              ~half_width:(px /. 2.);
             incr calls;
             segments := !segments + bt.count - 1
         | _ -> ())
     t.pack.batches;
-  let oc, os = Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr in
+  let oc, os =
+    Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr
+  in
   gl##bindVertexArray_ Js.null;
   Gl.check gl "drawing";
-  { draw_calls = !calls + oc; triangles = !triangles; segments = !segments + os }
+  {
+    draw_calls = !calls + oc;
+    triangles = !triangles;
+    segments = !segments + os;
+  }

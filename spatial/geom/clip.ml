@@ -16,19 +16,25 @@ let small = 0x8000_0000 (* 2^31 *)
    while the other one goes from 0 to [dt] (dt > 0). *)
 let interpolate a0 da t dt =
   if abs t < small && abs da < small then a0 + round_div (t * da) dt
-  else a0 + Float.to_int (Float.round (float_of_int t *. float_of_int da /. float_of_int dt))
+  else
+    a0
+    + Float.to_int
+        (Float.round (float_of_int t *. float_of_int da /. float_of_int dt))
 
 let crossing_x ax ay bx by x =
   if ax = bx then invalid_arg "Clip.crossing_x: vertical segment";
-  if ax < bx || (ax = bx && ay <= by) then interpolate ay (by - ay) (x - ax) (bx - ax)
+  if ax < bx || (ax = bx && ay <= by) then
+    interpolate ay (by - ay) (x - ax) (bx - ax)
   else interpolate by (ay - by) (x - bx) (ax - bx)
 
 let crossing_y ax ay bx by y =
   if ay = by then invalid_arg "Clip.crossing_y: horizontal segment";
-  if ay < by || (ay = by && ax <= bx) then interpolate ax (bx - ax) (y - ay) (by - ay)
+  if ay < by || (ay = by && ax <= bx) then
+    interpolate ax (bx - ax) (y - ay) (by - ay)
   else interpolate bx (ax - bx) (y - by) (ay - by)
 
-let clamp (lo : int) (hi : int) (v : int) = if v < lo then lo else if v > hi then hi else v
+let clamp (lo : int) (hi : int) (v : int) =
+  if v < lo then lo else if v > hi then hi else v
 
 (* ---------- Lines ---------- *)
 
@@ -38,7 +44,8 @@ let frac_lt n1 d1 n2 d2 = P.det_sign n1 d2 n2 d1 < 0
 let add_distinct b x y =
   if B.part_length b = 0 || B.last_x b <> x || B.last_y b <> y then B.add b x y
 
-let close_piece b = if B.part_length b >= 2 then B.end_part b else B.discard_part b
+let close_piece b =
+  if B.part_length b >= 2 then B.end_part b else B.discard_part b
 
 let line r c b =
   let n = C.length c in
@@ -52,7 +59,10 @@ let line r c b =
     | _ -> (clamp r.xmin r.xmax (crossing_y x1 y1 x2 y2 r.ymax), r.ymax)
   in
   for i = 0 to n - 2 do
-    let x1 = C.x c i and y1 = C.y c i and x2 = C.x c (i + 1) and y2 = C.y c (i + 1) in
+    let x1 = C.x c i
+    and y1 = C.y c i
+    and x2 = C.x c (i + 1)
+    and y2 = C.y c (i + 1) in
     let dx = x2 - x1 and dy = y2 - y1 in
     (* Liang-Barsky: t0 = n0/d0 entering, t1 = n1/d1 leaving. *)
     let n0 = ref 0 and d0 = ref 1 and e0 = ref (-1) in
@@ -62,13 +72,13 @@ let line r c b =
       if p = 0 then (if q < 0 then reject := true)
       else begin
         let num, den = if p > 0 then (q, p) else (-q, -p) in
-        if p < 0 then begin
-          if frac_lt !n0 !d0 num den then begin
+        if p < 0 then
+          begin if frac_lt !n0 !d0 num den then begin
             n0 := num;
             d0 := den;
             e0 := k
           end
-        end
+          end
         else if frac_lt num den !n1 !d1 then begin
           n1 := num;
           d1 := den;
@@ -106,26 +116,44 @@ let line r c b =
 (* ---------- Polygons ---------- *)
 
 external rust_clip_ring_x :
-  Geom.int32s -> Geom.int32s -> (int[@untagged]) -> (int[@untagged]) -> (int[@untagged])
-  = "caml_osmg_clip_ring_x_byte" "caml_osmg_clip_ring_x"
+  Geom.int32s ->
+  Geom.int32s ->
+  (int[@untagged]) ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmg_clip_ring_x_byte" "caml_osmg_clip_ring_x"
 [@@noalloc]
 
-external rust_clip_ring_x_drain : int array -> int array -> int array -> (int[@untagged]) -> unit
+external rust_clip_ring_x_drain :
+  int array -> int array -> int array -> (int[@untagged]) -> unit
   = "caml_osmg_clip_ring_x_drain_byte" "caml_osmg_clip_ring_x_drain"
 [@@noalloc]
 
 external rust_clip_ring_y_finish :
-  Geom.int32s -> Geom.int32s -> int array -> int array -> int array -> rect -> int array -> int array ->
-  (int[@untagged]) -> (int[@untagged])
+  Geom.int32s ->
+  Geom.int32s ->
+  int array ->
+  int array ->
+  int array ->
+  rect ->
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged])
   = "caml_osmg_clip_ring_y_finish_byte" "caml_osmg_clip_ring_y_finish"
 [@@noalloc]
 
 external rust_clip_ring_full :
-  Geom.int32s -> Geom.int32s -> rect -> int array -> int array -> (int[@untagged]) -> (int[@untagged])
-  = "caml_osmg_clip_ring_full_byte" "caml_osmg_clip_ring_full"
+  Geom.int32s ->
+  Geom.int32s ->
+  rect ->
+  int array ->
+  int array ->
+  (int[@untagged]) ->
+  (int[@untagged]) = "caml_osmg_clip_ring_full_byte" "caml_osmg_clip_ring_full"
 [@@noalloc]
 
-external rust_clip_out_drain : int array -> int array -> (int[@untagged]) -> (int[@untagged])
+external rust_clip_out_drain :
+  int array -> int array -> (int[@untagged]) -> (int[@untagged])
   = "caml_osmg_clip_out_drain_byte" "caml_osmg_clip_out_drain"
 [@@noalloc]
 
@@ -148,7 +176,9 @@ let x_clipped r (c : C.t) =
   in
   if m = 0 then { wxs = [||]; wys = [||]; wsrc = [||] }
   else begin
-    let wxs = Array.make m 0 and wys = Array.make m 0 and wsrc = Array.make m 0 in
+    let wxs = Array.make m 0
+    and wys = Array.make m 0
+    and wsrc = Array.make m 0 in
     rust_clip_ring_x_drain wxs wys wsrc m;
     { wxs; wys; wsrc }
   end
@@ -182,7 +212,9 @@ let finish_ring r (c : C.t) (w : work) b =
     let est = wn + 8 in
     let ox = Geom.Ints.unsafe_ensure bxs est in
     let oy = Geom.Ints.unsafe_ensure bys est in
-    let res = rust_clip_ring_y_finish c.xs c.ys w.wxs w.wys w.wsrc r ox oy pos in
+    let res =
+      rust_clip_ring_y_finish c.xs c.ys w.wxs w.wys w.wsrc r ox oy pos
+    in
     commit_clip b pos res
   end
 
@@ -216,7 +248,11 @@ let column ~xmin ~xmax (p : Geom.Polygon.t) =
     rings =
       Array.init (Geom.Polygon.num_rings p) (fun k ->
           let c = Geom.Polygon.ring p k in
-          let bb = if C.length c = 0 then { P.xmin = 0; ymin = 0; xmax = -1; ymax = -1 } else P.bbox c in
+          let bb =
+            if C.length c = 0 then
+              { P.xmin = 0; ymin = 0; xmax = -1; ymax = -1 }
+            else P.bbox c
+          in
           { coords = c; bb; clipped = None });
   }
 
@@ -237,7 +273,8 @@ let column_ring r cr b =
   end
 
 let polygon_in_column r col b =
-  if r.xmin <> col.cxmin || r.xmax <> col.cxmax then invalid_arg "Clip.polygon_in_column";
+  if r.xmin <> col.cxmin || r.xmax <> col.cxmax then
+    invalid_arg "Clip.polygon_in_column";
   let rings = col.rings in
   let nr = Array.length rings in
   if nr = 0 || not (column_ring r rings.(0) b) then false

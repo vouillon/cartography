@@ -1,4 +1,5 @@
-(** The overlay in the top left corner: zoom, frame time, draw calls, counts, errors. *)
+(** The overlay in the top left corner: zoom, frame time, draw calls, counts,
+    errors. *)
 
 type t
 
@@ -13,7 +14,9 @@ val average_ms : t -> float
 
 val frames : t -> int
 
-val show : ?lines:string list -> t -> zoom:float -> Renderer.stats -> info:string -> unit
+val show :
+  ?lines:string list -> t -> zoom:float -> Renderer.stats -> info:string -> unit
 (** Also lists [lines] (routing) and the errors recorded by {!Gl}. *)
+
 val show_errors : t -> unit
 (** Only the errors recorded by {!Gl.report} (when the map could not start). *)

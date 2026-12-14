@@ -1,8 +1,8 @@
 (** Logical column types.
 
-    A logical type says what a value means, not how it is stored: an [int] column may be
-    stored with any width, a [string] column is always dictionary-encoded. The type
-    parameter is the OCaml type of one value. *)
+    A logical type says what a value means, not how it is stored: an [int]
+    column may be stored with any width, a [string] column is always
+    dictionary-encoded. The type parameter is the OCaml type of one value. *)
 
 type _ t =
   | Int : int t  (** 63-bit OCaml integers. *)
@@ -21,5 +21,5 @@ val to_string : _ t -> string
 (** For error messages: ["int"], ["string list"], ... *)
 
 val compare : 'a t -> 'a -> 'a -> int
-(** The engine's total order on values: [Float.compare] on floats (so NaN is equal to
-    itself), byte order on strings, lexicographic order on lists. *)
+(** The engine's total order on values: [Float.compare] on floats (so NaN is
+    equal to itself), byte order on strings, lexicographic order on lists. *)
