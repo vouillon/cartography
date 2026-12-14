@@ -207,7 +207,7 @@ let contour_style : Map_labels.style =
     colour = { r = 0.39; g = 0.23; b = 0.11; a = 0.94 };
     halo = { r = 1.; g = 0.98; b = 0.91; a = 0.93 };
     halo_px = 1.6;
-    repeat_px = 320.;
+    repeat_px = 250.;
     max_angle = 0.;
     padding_px = 0.;
   }
@@ -738,7 +738,7 @@ let set_contours t cam candidates =
     let accepted = ref [] in
     let free (a : Relief.contour) =
       let close (b : Relief.contour) =
-        let d = if a.metres = b.metres then contour_style.repeat_px else 155. in
+        let d = if a.metres = b.metres then contour_style.repeat_px else 110. in
         let dx = (a.x -. b.x) *. ppu and dy = (a.y -. b.y) *. ppu in
         (dx *. dx) +. (dy *. dy) <. d *. d
       in

@@ -69,11 +69,12 @@ in metres. Below z9 only hillshade is drawn. Use `contourlabels=0` to hide
 just the numbers, or `labels=0` to hide all labels.
 
 For each decoded tile the Wasm worker looks for 50 m crossings along two
-short transects per 16×16 patch. It projects each candidate onto the
+short transects per 8×8 patch. It projects each candidate onto the
 shader's cubic B-spline with two Newton steps and rejects sharp bends.
-The worker keeps at most one candidate per patch in 6 KiB of scratch space.
-The viewer selects the current major interval, checks spacing and avoids
-placed vector labels, then draws upright, rotated numbers with the same
+The worker keeps at most one candidate per patch in 24 KiB of scratch space.
+The viewer selects the current major interval and leaves at least 110 CSS
+pixels between numbers, or 250 for the same elevation. It avoids placed
+vector labels and draws upright, rotated numbers with the same
 text atlas as the map. This samples contours sparsely. Small loops and
 highly overzoomed views can have no numbers. A manifest already using all
 96 shader classes also leaves no room for contour text.
@@ -155,8 +156,8 @@ node dem-rs/bench.mjs web/data/liechtenstein.dempack
 
 Measured on the 48 Liechtenstein tiles, relative to the 0.25 m grid.
 Raw u16 takes 135,200 bytes per tile, or 105,333 on average with gzip.
-One local Node run measured median 1.69 ms and p95 2.43 ms per Wasm decode.
-Contour candidate extraction added a median 0.50 ms and p95 0.88 ms per tile.
+One local Node run measured median 1.39 ms and p95 1.54 ms per Wasm decode.
+Contour candidate extraction added a median 0.83 ms and p95 1.48 ms per tile.
 
 | Profile (HL1/LH1/HH1) | Mean bytes | RMS error | Max error | Unequal edges | Max gap |
 | --- | ---: | ---: | ---: | ---: | ---: |

@@ -1,9 +1,11 @@
 //! Sparse contour seeds reused across zooms. Intersect two offset
-//! transects of each 16x16 patch with the 50 m family of index contours.
+//! transects of each 8x8 patch with the 50 m family of index contours.
 //! No vector line geometry or per-tile heap allocations.
 use super::{N, SIZE};
 
-pub const PATCHES: usize = 16 * 16;
+const PATCH: usize = 8;
+const SIDE: usize = 256 / PATCH;
+pub const PATCHES: usize = SIDE * SIDE;
 pub type Anchor = [f32; 6]; // x, y (core texels), tangent x/y, elevation, gradient
 
 fn weights(t: f32) -> ([f32; 4], [f32; 4]) {
@@ -89,16 +91,17 @@ fn snap(
 
 pub fn extract(q: &[u16; SIZE], base: f32, step: f32, out: &mut [Anchor; PATCHES]) -> usize {
     let mut count = 0;
-    for cy in (8..256).step_by(16) {
-        for cx in (8..256).step_by(16) {
+    for row in 0..SIDE {
+        for col in 0..SIDE {
             let mut best = f32::INFINITY;
+            // Jitter the transects deterministically so labels do not
+            // line up in regular screen rows under overzoom.
+            let seed = ((row * SIDE + col) as u32).wrapping_mul(2654435761);
+            let offset = |bits: u32| 1 + bits as usize % (PATCH - 1);
             for (dx, dy) in [(1, 0), (0, 1)] {
-                // Jitter the transects deterministically so labels do not
-                // line up in regular screen rows under overzoom.
-                let seed = ((cy * 16 + cx) as u32).wrapping_mul(2654435761);
-                let x0 = cx - 8 + dy * (3 + ((seed >> 16) % 11) as usize);
-                let y0 = cy - 8 + dx * (3 + ((seed >> 24) % 11) as usize);
-                for k in 0..16 {
+                let x0 = col * PATCH + dy * offset(seed >> 16);
+                let y0 = row * PATCH + dx * offset(seed >> 24);
+                for k in 0..PATCH {
                     let x = x0 + dx * k;
                     let y = y0 + dy * k;
                     let i = (y + 2) * N + x + 2;
@@ -144,6 +147,23 @@ pub fn extract(q: &[u16; SIZE], base: f32, step: f32, out: &mut [Anchor; PATCHES
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_positions_along_a_straight_contour() {
+        // One 50 m contour crosses the tile from north to south. Even
+        // after overzoom there should be a choice of nearby positions.
+        let mut q = [0; SIZE];
+        for (i, h) in q.iter_mut().enumerate() {
+            *h = (i % N) as u16;
+        }
+        let mut out = [[0.; 6]; PATCHES];
+        let count = extract(&q, 0., 0.25, &mut out);
+        assert!(count >= 30);
+        for &[x, _, _, _, z, _] in &out[..count] {
+            assert!((x - 198.).abs() < 0.001);
+            assert_eq!(z, 50.);
+        }
+    }
+
     #[test]
     fn plane_and_plateau() {
         let mut out = [[0.; 6]; PATCHES];
