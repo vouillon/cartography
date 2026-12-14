@@ -7,6 +7,8 @@ const LL: usize = 17;
 const HEADER: usize = 20;
 const ESC: u32 = 24;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod anchors;
 mod encode;
 pub use encode::encode;
 #[cfg(not(target_arch = "wasm32"))]

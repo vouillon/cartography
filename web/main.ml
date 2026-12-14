@@ -122,7 +122,19 @@ let draw_scene app =
       let labels =
         Option.map
           (fun ll ->
-            Label_layer.update ll app.cam (Chunk_loader.labels l);
+            let chunks = Chunk_loader.labels l in
+            Label_layer.update ll app.cam chunks;
+            Option.iter
+              (fun d ->
+                (* Admit numbers as a batch, after both layers have arrived.
+                   Otherwise the order in the shared atlas depends on I/O. *)
+                let candidates =
+                  if Relief.settled d && Option.is_some chunks then
+                    Relief.contours d app.frame app.cam
+                  else []
+                in
+                Label_layer.set_contours ll app.cam candidates)
+              app.relief;
             fun () -> Label_layer.draw ll app.cam)
           app.labels
       in
@@ -571,7 +583,13 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
       set "settled" settled;
       Option.iter
         (fun d ->
-          set "demStats" (f (Js.wrap_callback (fun () -> Relief.stats d))))
+          set "demStats"
+            (f
+               (Js.wrap_callback (fun () ->
+                    Relief.stats d
+                      ~labels:
+                        (Option.fold ~none:0 ~some:Label_layer.contour_count
+                           app.labels)))))
         app.relief;
       set "decoder" (f (Js.string (decoder_name r)));
       set "setTier"
@@ -1030,7 +1048,11 @@ let start_map hud url buf ~fetch_ms ~routing =
           Option.bind (param "demslots") int_of_string_opt
           |> Option.value ~default:128 |> max 1 |> min 256
         in
-        Relief.create gl ~store:!Offline.store ~url ~capacity ~on_change)
+        let labels =
+          Option.is_some labels
+          && match param "contourlabels" with Some "0" -> false | _ -> true
+        in
+        Relief.create gl ~labels ~store:!Offline.store ~url ~capacity ~on_change)
       (param "dem")
   in
   let a =

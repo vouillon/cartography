@@ -67,6 +67,11 @@ val update :
 (** Before drawing a frame: the label chunks of the view when they are all
     loaded ([None] otherwise). Places and lays out as said above. *)
 
+val set_contours : t -> Camera.t -> Relief.contour list -> unit
+(** Select index contour numbers after vector placement and before drawing. *)
+
+val contour_count : t -> int
+
 val draw : t -> Camera.t -> int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or
     1). *)

@@ -64,7 +64,19 @@ optional. Without it, the viewer makes no terrain requests. With it, the
 viewer streams visible tiles, draws hillshade and contours between landcover
 and water, and reuses the highest available grid at closer zooms. Minor
 intervals are 100 m from z9, 50 m from z11, 20 m from z13 and 10 m from z15.
-Every fifth contour is heavier. Below z9 only hillshade is drawn.
+Every fifth contour is heavier and carries occasional elevation numbers
+in metres. Below z9 only hillshade is drawn. Use `contourlabels=0` to hide
+just the numbers, or `labels=0` to hide all labels.
+
+For each decoded tile the Wasm worker looks for 50 m crossings along two
+short transects per 16×16 patch. It projects each candidate onto the
+shader's cubic B-spline with two Newton steps and rejects sharp bends.
+The worker keeps at most one candidate per patch in 6 KiB of scratch space.
+The viewer selects the current major interval, checks spacing and avoids
+placed vector labels, then draws upright, rotated numbers with the same
+text atlas as the map. This samples contours sparsely. Small loops and
+highly overzoomed views can have no numbers. A manifest already using all
+96 shader classes also leaves no room for contour text.
 
 ### Liechtenstein example
 
@@ -130,7 +142,8 @@ rights reserved.
 
 Run the following on an existing pack with Node 22+ after building the Wasm
 decoder. The benchmark times warm lossless decoding, including the two JS
-copies. It then uses the native encoder to measure two experimental
+copies, and times candidate extraction separately. It then uses the
+native encoder to measure two experimental
 profiles. They truncate detail coefficients towards zero, reconstruct the
 midpoint of each nonzero bin and clamp heights to the original tile range.
 Sizes include the 12-byte quantization table. Only lossless D1 ships.
@@ -142,7 +155,8 @@ node dem-rs/bench.mjs web/data/liechtenstein.dempack
 
 Measured on the 48 Liechtenstein tiles, relative to the 0.25 m grid.
 Raw u16 takes 135,200 bytes per tile, or 105,333 on average with gzip.
-One local Node run measured median 1.41 ms and p95 1.48 ms per Wasm decode.
+One local Node run measured median 1.69 ms and p95 2.43 ms per Wasm decode.
+Contour candidate extraction added a median 0.50 ms and p95 0.88 ms per tile.
 
 | Profile (HL1/LH1/HH1) | Mean bytes | RMS error | Max error | Unequal edges | Max gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -180,7 +194,8 @@ sets the capacity (1–256, default 128 or 17.3 MB, capped by the number of
 unique blobs). The viewer steps down to a coarser level if needed to fit
 the view. If even the lowest level exceeds capacity the layer is hidden.
 `__map.demStats()` reports visible tiles, resident slices, cumulative
-evictions and quads drawn from ancestors in the last frame.
+evictions, contour numbers in the label buffer and quads drawn from
+ancestors in the last frame.
 
 Run the checks from the repository root. The last two use the example
 above, Node 22+ and, for the offline comparison, headless Chrome.

@@ -7,6 +7,7 @@ struct Arena {
     input: [u8; 1 << 19],
     scratch: [i32; SIZE],
     output: [u16; SIZE],
+    anchors: [anchors::Anchor; anchors::PATCHES],
 }
 
 thread_local! {
@@ -14,6 +15,7 @@ thread_local! {
         input: [0; 1 << 19],
         scratch: [0; SIZE],
         output: [0; SIZE],
+        anchors: [[0.; 6]; anchors::PATCHES],
     }) };
 }
 
@@ -31,4 +33,14 @@ pub extern "C" fn dem_decode(len: usize) -> *const u16 {
             std::ptr::null()
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dem_labels(base: f32, step: f32) -> usize {
+    ARENA.with_borrow_mut(|a| anchors::extract(&a.output, base, step, &mut a.anchors))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dem_anchors() -> *const anchors::Anchor {
+    ARENA.with_borrow(|a| a.anchors.as_ptr())
 }

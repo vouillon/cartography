@@ -10,11 +10,13 @@ type decoded = {
   base : float;
   step : float;
   samples : Typed_array.uint16Array Js.t;
+  labels : Typed_array.float32Array Js.t;
 }
 
 type t
 
 val open_pack :
+  labels:bool ->
   store:Store.t option ->
   url:string ->
   on_ready:(t -> unit) ->

@@ -8,6 +8,7 @@ type decoded = {
   base : float;
   step : float;
   samples : Typed_array.uint16Array Js.t;
+  labels : Typed_array.float32Array Js.t;
 }
 
 type blob = { offset : float; len : int; key : string }
@@ -78,7 +79,7 @@ let load url =
           let length = if flags = 0 then size else data in
           range url 0. (length -. 1.) |> Promise.map fst)
 
-let open_pack ~store ~url ~on_ready ~on_tile ~on_failure ~on_error =
+let open_pack ~labels ~store ~url ~on_ready ~on_tile ~on_failure ~on_error =
   ignore
     (Store.fetch_manifest ~load store url
     |> Promise.map (fun (m : Store.manifest) ->
@@ -107,6 +108,7 @@ let open_pack ~store ~url ~on_ready ~on_tile ~on_failure ~on_error =
                 base = number msg "base";
                 step = number msg "step";
                 samples = field msg "samples";
+                labels = field msg "labels";
               }
           else begin
             let tiles =
@@ -155,7 +157,9 @@ let open_pack ~store ~url ~on_ready ~on_tile ~on_failure ~on_error =
         Js.Unsafe.set worker "onmessage" (Js.wrap_callback message);
         Js.Unsafe.set worker "onerror"
           (Js.wrap_callback (fun _ -> fail "worker failed"));
-        post worker [| ("open", inj m.buf) |] [| m.buf |])
+        post worker
+          [| ("open", inj m.buf); ("labels", inj (Js.bool labels)) |]
+          [| m.buf |])
     |> Promise.catch (fun _ ->
         on_error ("could not load " ^ url);
         Promise.resolve ()))

@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {gzipSync} from 'node:zlib';
-import {directory, decode} from '../web/dem_worker.js';
+import {directory, decode, anchors} from '../web/dem_worker.js';
 
 const file = Uint8Array.from(readFileSync(process.argv[2]));
 const {tiles, blobs} = directory(file.buffer);
@@ -18,16 +18,20 @@ function summary(values) {
   return {mean, median: percentile(.5), p95: percentile(.95)};
 }
 
-const times = [];
-for (let i=0; i<20; i++) unpack(blobs[i % blobs.length]);
+const times = [], labelTimes = [];
+for (let i=0; i<20; i++) anchors(unpack(blobs[i % blobs.length]), instance.exports);
 for (let i=0; i<Math.max(200, blobs.length); i++) {
   const blob = blobs[i % blobs.length];
   const start = performance.now();
-  unpack(blob);
-  times.push(performance.now()-start);
+  const tile = unpack(blob);
+  const decoded = performance.now();
+  times.push(decoded-start);
+  anchors(tile, instance.exports);
+  labelTimes.push(performance.now()-decoded);
 }
 console.log(blobs.length, 'unique blobs, warm Wasm decode including JS copies (ms)', summary(times));
 
+console.log('Index contour candidates including JS copy (ms)', summary(labelTimes));
 const profiles = ['Lossless','Balanced','Ultra'].map(name =>
   ({name, sizes: [], sum2: 0, peak: 0, edges: [], mismatches: 0, gap: 0}));
 const gzip = [];
@@ -60,6 +64,7 @@ const grid = new Map(tiles.map(t => [pos(t.z,t.x,t.y),t.index]));
 let pairs = 0;
 for (const {z,x,y,index} of tiles) {
   for (const dir of [0,1]) {
+    if (x+1-dir >= 2**z || y+dir >= 2**z) continue;
     const next = grid.get(pos(z,x+1-dir,y+dir));
     if (next === undefined) continue;
     pairs++;

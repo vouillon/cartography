@@ -2,11 +2,30 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {directory, decode} from '../../web/dem_worker.js';
+import {directory, decode, anchors} from '../../web/dem_worker.js';
 
 const wasm = readFileSync(new URL('../../web/data/dem.wasm', import.meta.url));
 const {instance} = await WebAssembly.instantiate(wasm);
 const bytes = Uint8Array.from(readFileSync(process.argv[2]));
+// Evaluate the shader spline independently, with double-precision weights.
+function weights(v) {
+  const t = v - Math.floor(v);
+  return [(1-t)**3, 4-6*t*t+3*t**3, 4-6*(1-t)**2+3*(1-t)**3, t**3];
+}
+function checkAnchors(tile) {
+  const a = anchors(tile, instance.exports);
+  assert(a.length <= 6 * 256 && a.length % 6 === 0);
+  for (let i=0; i<a.length; i+=6) {
+    const [x,y,tx,ty,z,g] = a.subarray(i,i+6);
+    assert(x>=4 && x<252 && y>=4 && y<252 && tx>=0 && g>=0.19 && z%50===0);
+    assert(Math.abs(tx*tx + ty*ty - 1) < 1e-5);
+    const wx = weights(x), wy = weights(y);
+    let h = tile.base;
+    for (let j=0; j<4; j++) for (let k=0; k<4; k++)
+      h += tile.step*tile.samples[(Math.floor(y)+1+j)*260+Math.floor(x)+1+k]*wx[k]*wy[j]/36;
+    assert(Math.abs(h-z) < 0.011*g + 0.005, 'anchor is off the rendered contour');
+  }
+}
 function read(b) {
   const {tiles, blobs, whole} = directory(b.buffer);
   assert(whole);
@@ -17,7 +36,9 @@ function read(b) {
   const slices = blobs.map(({offset, len, key}) => {
     const blob = b.subarray(offset, offset+len);
     if (key) assert.equal(key, 's' + createHash('sha256').update(blob).digest('hex').slice(0, 32));
-    return decode(blob, instance.exports);
+    const tile = decode(blob, instance.exports);
+    checkAnchors(tile);
+    return tile;
   });
   return {tiles, slices};
 }

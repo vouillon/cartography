@@ -6,6 +6,7 @@ type t
 
 val create :
   Gl.ctx ->
+  labels:bool ->
   store:Store.t option ->
   url:string ->
   capacity:int ->
@@ -16,7 +17,19 @@ val directory : t -> Dem_source.t option Js_of_ocaml.Promise.t
 val settled : t -> bool
 val ready : t -> bool
 val update : t -> Map_format.Map_pack.frame -> Camera.t -> unit
-val stats : t -> Js_of_ocaml.Js.Unsafe.any
+val stats : t -> labels:int -> Js_of_ocaml.Js.Unsafe.any
+
+type contour = {
+  x : float;
+  y : float;
+  tx : float;
+  ty : float;
+  metres : int;
+  priority : int;
+}
+(** Position in frame metres and upright tangent in screen space. *)
+
+val contours : t -> Map_format.Map_pack.frame -> Camera.t -> contour list
 
 val draw : t -> Map_format.Map_pack.frame -> Camera.t -> int
 (** Draw the visible tiles, returning the number of draws. Expects premultiplied

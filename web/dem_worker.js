@@ -96,12 +96,20 @@ function decode(bytes, wasm) {
   return {base: view.getFloat32(8, true), step: view.getFloat32(12, true), samples};
 }
 
-if (typeof module !== 'undefined') module.exports = {directory, decode};
+// Six floats per candidate in core texel coordinates. Copy before the
+// next decode reuses the worker's fixed-size Wasm arena.
+function anchors(tile, wasm) {
+  const count = wasm.dem_labels(tile.base, tile.step);
+  return new Float32Array(wasm.memory.buffer, wasm.dem_anchors(), count * 6).slice();
+}
+
+if (typeof module !== 'undefined') module.exports = {directory, decode, anchors};
 else {
-  let wasm, pack, file;
+  let wasm, pack, file, label;
   self.onmessage = async ({data}) => {
     try {
       if (data.open) {
+        label = data.labels;
         pack = directory(data.open);
         if (pack.whole) file = data.open;
         const response = await fetch('data/dem.wasm');
@@ -115,7 +123,8 @@ else {
         const bytes = file ? new Uint8Array(file, offset, len) : new Uint8Array(buffer);
         check(bytes.length === len);
         const tile = decode(bytes, wasm);
-        self.postMessage({index, ...tile}, [tile.samples.buffer]);
+        const labels = label ? anchors(tile, wasm) : new Float32Array();
+        self.postMessage({index, ...tile, labels}, [tile.samples.buffer, labels.buffer]);
       }
     } catch (e) {
       self.postMessage({error: String(e), index: data.index});

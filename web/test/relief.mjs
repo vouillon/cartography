@@ -49,6 +49,11 @@ try {
       assert(await ev('__map.shellCached'));
     }
     const hash = await pixels();
+    if (query.includes('&dem=')) {
+      const count = await ev('__map.demStats().labels');
+      if (query.includes('labels=0')) assert.equal(count, 0);
+      else assert(count > 0, 'expected index contour numbers');
+    }
     if (pan) {
       // The starting view straddles a z12 boundary. Only these two blobs
       // should be fetched, coalesced if consecutive in the archive.
@@ -108,6 +113,7 @@ try {
   const query = '&dem=' + file + '&demslots=4';
   const terrain = await frame(query, true, {pan: true});
   assert.notEqual(terrain, await frame('', true));
+  assert.notEqual(terrain, await frame(query + '&contourlabels=0', true));
   assert.equal(terrain, await frame('&dem=' + file + '&store=0', true));
   // Label atlas placement can change rounding by one channel value after
   // a zoom, even on a vector-only map. Isolate terrain for this comparison.

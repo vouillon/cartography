@@ -149,6 +149,9 @@ type t = {
   mutable job : job option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
   mutable items : item list;
+  mutable previous_contours : Relief.contour list;
+  mutable contours : Relief.contour list;
+  mutable contour_count : int;
   mutable drawn : item list;  (** Of the last layout. *)
   mutable raster_box : float * float * float * float;
       (** Every item in it (by its centre) is in the atlas, unless the atlas is
@@ -194,6 +197,21 @@ let floats = 10
    WebGL 2 vertex shader has at least): 20 of labels and 58 of points of interest. *)
 let max_classes = 96
 
+let contour_style : Map_labels.style =
+  {
+    name = "contour";
+    placement = Line;
+    size_px = 11.;
+    bold = true;
+    italic = false;
+    colour = { r = 0.39; g = 0.23; b = 0.11; a = 0.94 };
+    halo = { r = 1.; g = 0.98; b = 0.91; a = 0.93 };
+    halo_px = 1.6;
+    repeat_px = 320.;
+    max_angle = 0.;
+    padding_px = 0.;
+  }
+
 let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
   let styles = m.label_classes in
   if Array.length styles > max_classes then
@@ -201,6 +219,11 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
       (Printf.sprintf
          "Label_layer.create: %d label classes exceed shader limit of %d"
          (Array.length styles) max_classes);
+  (* Keep all manifest classes, even if a map uses the last shader slot. *)
+  let atlas_styles =
+    if Array.length styles = max_classes then styles
+    else Array.append styles [| contour_style |]
+  in
   let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
   let fills = new%js Typed_array.float32Array (4 * max_classes)
   and halos = new%js Typed_array.float32Array (4 * max_classes) in
@@ -214,7 +237,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
       in
       put fills s.colour;
       put halos s.halo)
-    styles;
+    atlas_styles;
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_tex") 0;
   let u_fill = Js.Unsafe.inject (Gl.uniform gl p "u_fill") in
@@ -241,7 +264,8 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     gl;
     manifest = m;
     styles;
-    atlas = Text_atlas.create ?rows:atlas_rows ~icons:m.extras.icons gl styles;
+    atlas =
+      Text_atlas.create ?rows:atlas_rows ~icons:m.extras.icons gl atlas_styles;
     program = p;
     u_centre = Gl.uniform gl p "u_centre";
     u_ppu = Gl.uniform gl p "u_ppu";
@@ -256,6 +280,9 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     shown = None;
     items = [];
     drawn = [];
+    previous_contours = [];
+    contours = [];
+    contour_count = 0;
     raster_box = (0., 0., 0., 0.);
     dropped = 0;
     raster_pending = false;
@@ -694,6 +721,54 @@ let update t (cam : Camera.t) set =
   end;
   t.update_ms <- now () -. t_start
 
+(* Contour numbers have the lowest priority. Test against the placed vector
+   labels before touching the atlas. A line label fits inside its half-length
+   around the anchor, in any orientation. *)
+let contour_count t = if t.enabled then t.contour_count else 0
+
+let set_contours t cam candidates =
+  let candidates = if t.pending || t.raster_pending then [] else candidates in
+  if
+    t.enabled
+    && Array.length t.styles < max_classes
+    && (t.dirty || t.previous_contours != candidates)
+  then begin
+    t.previous_contours <- candidates;
+    let ppu = Camera.pixels_per_unit cam in
+    let accepted = ref [] in
+    let free (a : Relief.contour) =
+      let close (b : Relief.contour) =
+        let d = if a.metres = b.metres then contour_style.repeat_px else 155. in
+        let dx = (a.x -. b.x) *. ppu and dy = (a.y -. b.y) *. ppu in
+        (dx *. dx) +. (dy *. dy) <. d *. d
+      in
+      let overlaps it =
+        let c = it.cand.c in
+        let dx = (a.x -. it.p.x) *. ppu and dy = (a.y -. it.p.y) *. ppu in
+        let radius = 21. +. c.padding in
+        let w = c.width /. 2. and h = c.height /. 2. in
+        if it.dir <. 0. then false
+        else if c.line then
+          (dx *. dx) +. (dy *. dy) <. (radius +. w +. h) *. (radius +. w +. h)
+        else if c.icon >. 0. then
+          dx >. -.radius -. (c.icon /. 2.)
+          && dx <. radius +. (c.icon /. 2.) +. P.icon_gap +. c.width
+          && abs_float dy <. radius +. Float.max h (c.icon /. 2.)
+        else abs_float dx <. radius +. w && abs_float dy <. radius +. h
+      in
+      not (List.exists close !accepted || List.exists overlaps t.items)
+    in
+    List.iter (fun a -> if free a then accepted := a :: !accepted) candidates;
+    let same (a : Relief.contour) (b : Relief.contour) =
+      a.x =. b.x && a.y =. b.y && a.metres = b.metres && a.tx =. b.tx
+      && a.ty =. b.ty
+    in
+    if not (List.equal same !accepted t.contours) then begin
+      t.contours <- !accepted;
+      t.dirty <- true
+    end
+  end
+
 (* ---- Layout ---- *)
 
 let grow t ~vertices ~indices =
@@ -774,7 +849,21 @@ let layout t (cam : Camera.t) =
         + if Array.length s = 0 then 0 else 6 * (Array.length s - 1))
       0 entries
   in
-  grow t ~vertices ~indices;
+  (* All vector images above are marked for this pass. Skip a number if
+     the atlas has no room left. *)
+  let cls = Array.length t.styles in
+  let numbers =
+    List.filter_map
+      (fun (a : Relief.contour) ->
+        Option.map
+          (fun entry -> (a, entry))
+          (Text_atlas.get t.atlas ~cls (string_of_int a.metres)))
+      t.contours
+  in
+  t.contour_count <- List.length numbers;
+  grow t
+    ~vertices:(vertices + (4 * t.contour_count))
+    ~indices:(indices + (6 * t.contour_count));
   let v = t.verts and ix = t.idx in
   let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap =
     let o = floats * !nv in
@@ -797,6 +886,25 @@ let layout t (cam : Camera.t) =
         incr ni)
       [ a; b; c; a; c; d ]
   in
+  List.iter
+    (fun ((a : Relief.contour), (e : Text_atlas.entry)) ->
+      let corner x y =
+        let dx = float x -. (float e.w /. 2.)
+        and dy = float y -. (float e.h /. 2.) in
+        vert ~ax:a.x ~ay:a.y
+          ~ox:((dx *. a.tx) -. (dy *. a.ty))
+          ~oy:((dx *. a.ty) +. (dy *. a.tx))
+          ~u:(float (e.x + x))
+          ~w:(float (e.y + y))
+          ~cls ~t0:(-.fade_in_ms) ~dir:1. ~snap:0.
+      in
+      let b = !nv in
+      corner 0 0;
+      corner e.w 0;
+      corner e.w e.h;
+      corner 0 e.h;
+      quad b (b + 1) (b + 2) (b + 3))
+    numbers;
   List.iter
     (fun (it, text, icon, strips) ->
       let c = it.cand.c in

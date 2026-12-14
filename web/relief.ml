@@ -94,7 +94,12 @@ void main() {
 module Lru = Chunk_policy.Lru
 module Int_tbl = Hashtbl.Make (Int)
 
-type resident = { slot : int; base : float; step : float }
+type resident = {
+  slot : int;
+  base : float;
+  step : float;
+  anchors : Typed_array.float32Array Js.t;
+}
 
 type status =
   | Missing
@@ -102,6 +107,15 @@ type status =
   | Queued of Dem_source.decoded
   | Resident of resident
   | Failed
+
+type contour = {
+  x : float;
+  y : float;
+  tx : float;
+  ty : float;
+  metres : int;
+  priority : int;
+}
 
 type layer = {
   source : Dem_source.t;
@@ -122,6 +136,7 @@ type layer = {
   mutable visible : Dem_source.tile list;
   mutable evictions : int;
   mutable fallbacks : int;
+  mutable cached : (Camera.t * contour list) option;
 }
 
 type state = Loading | Loaded of layer | Empty
@@ -188,9 +203,10 @@ let make_layer (gl : Gl.ctx) source capacity =
     visible = [];
     evictions = 0;
     fallbacks = 0;
+    cached = None;
   }
 
-let create gl ~store ~url ~capacity ~on_change =
+let create gl ~labels ~store ~url ~capacity ~on_change =
   let directory, resolve, _ = Promise.with_resolvers () in
   let t = { gl; state = Loading; on_change; settled = false; directory } in
   let empty () =
@@ -220,7 +236,7 @@ let create gl ~store ~url ~capacity ~on_change =
         on_change ()
     | _ -> ()
   in
-  Dem_source.open_pack ~store ~url ~on_ready ~on_error
+  Dem_source.open_pack ~labels ~store ~url ~on_ready ~on_error
     ~on_tile:(fun d -> finish d.index (Queued d))
     ~on_failure:(fun i -> finish i Failed);
   t
@@ -304,8 +320,10 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   in
   gl##texSubImage3D_fromView target 0 0 0 slot 260 260 1 gl##._RED_INTEGER_
     ushort d.samples;
+  l.cached <- None;
   Lru.add l.lru d.index ~bytes:1;
-  l.states.(d.index) <- Resident { slot; base = d.base; step = d.step }
+  l.states.(d.index) <-
+    Resident { slot; base = d.base; step = d.step; anchors = d.labels }
 
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
@@ -367,19 +385,88 @@ let resolve l (tile : Dem_source.tile) =
   in
   find tile.z tile.x tile.y
 
+let style (cam : Camera.t) =
+  match int_of_float cam.zoom with
+  | n when n < 9 -> (1.5, 0.)
+  | 9 | 10 -> (1.5, 100.)
+  | 11 | 12 -> (1.3, 50.)
+  | 13 | 14 -> (1.15, 20.)
+  | _ -> (1., 10.)
+
+(* Keep numbers on the target grid only. An ancestor can cover several
+   disjoint quads and is temporary. Do not duplicate its labels. *)
+let contours t (frame : Map_pack.frame) (cam : Camera.t) =
+  let interval = int_of_float (5. *. snd (style cam)) in
+  match t.state with
+  | Loaded { cached = Some (c, items); _ }
+    when c.cx =. cam.cx && c.cy =. cam.cy && c.zoom =. cam.zoom
+         && c.dpr =. cam.dpr && c.width =. cam.width && c.height =. cam.height
+    ->
+      items
+  | Loaded ({ visible = first :: _; _ } as l) when interval > 0 ->
+      let world = Mercator.radius *. 2. *. Float.pi in
+      let size = world /. float (1 lsl first.z) in
+      let cell = size /. 256. in
+      let ppu = Camera.pixels_per_unit cam in
+      let labels = ref [] in
+      List.iter
+        (fun (v : Dem_source.tile) ->
+          match l.states.(v.index) with
+          | Resident r ->
+              let x0 = (float v.x *. size) -. (world /. 2.) -. frame.origin_x
+              and y0 = (world /. 2.) -. (float v.y *. size) -. frame.origin_y in
+              let get i =
+                Js.float_of_number (Typed_array.unsafe_get r.anchors i)
+              in
+              for k = 0 to (r.anchors##.length / 6) - 1 do
+                let i = k * 6 in
+                let metres = int_of_float (get (i + 4)) in
+                let slope = get (i + 5) /. (cell *. ppu *. float interval) in
+                if
+                  metres mod interval = 0
+                  && slope >. 0.002 *. cam.dpr
+                  && slope <. 0.075
+                then
+                  let x = x0 +. (cell *. get i)
+                  and y = y0 -. (cell *. get (i + 1)) in
+                  let px, py = Camera.to_screen cam (x, y) in
+                  if
+                    px >. 24.
+                    && px <. cam.width -. 24.
+                    && py >. 24.
+                    && py <. cam.height -. 24.
+                  then
+                    (* A stable order independent of the worker and the pan direction. *)
+                    let priority =
+                      v.x * 73856093 lxor (v.y * 19349663) lxor (k * 83492791)
+                      land 0xffffff
+                    in
+                    labels :=
+                      {
+                        x;
+                        y;
+                        tx = get (i + 2);
+                        ty = get (i + 3);
+                        metres;
+                        priority;
+                      }
+                      :: !labels
+              done
+          | _ -> ())
+        l.visible;
+      let items =
+        List.sort (fun a b -> compare a.priority b.priority) !labels
+      in
+      l.cached <- Some ({ cam with cx = cam.cx }, items);
+      items
+  | _ -> []
+
 let draw t frame (cam : Camera.t) =
   match t.state with
   | Loaded ({ visible = first :: _; _ } as l) ->
       let gl = t.gl in
       let x, y, _, _ = geometry frame cam first.z in
-      let ex, interval =
-        match int_of_float cam.zoom with
-        | n when n < 9 -> (1.5, 0.)
-        | 9 | 10 -> (1.5, 100.)
-        | 11 | 12 -> (1.3, 50.)
-        | 13 | 14 -> (1.15, 20.)
-        | _ -> (1., 10.)
-      in
+      let ex, interval = style cam in
       gl##useProgram l.program;
       gl##bindVertexArray_ Js.null;
       gl##activeTexture gl##._TEXTURE0;
@@ -416,7 +503,7 @@ let draw t frame (cam : Camera.t) =
       !calls
   | _ -> 0
 
-let stats t =
+let stats t ~labels =
   let resident, evictions, visible, fallbacks =
     match t.state with
     | Loaded l ->
@@ -430,6 +517,7 @@ let stats t =
   Js.Unsafe.obj
     [|
       ("resident", n resident);
+      ("labels", n labels);
       ("evictions", n evictions);
       ("visible", n visible);
       ("fallbacks", n fallbacks);
