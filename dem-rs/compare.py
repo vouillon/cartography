@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Measure spatial and wavelet quantization against the unrounded DEM pyramid."""
+"""Measure spatial quantization against the unrounded DEM pyramid."""
 
 import argparse
 import struct
-import subprocess
 
 import numpy as np
 
-from build import encode_tile, gradient_squared, planned_tiles, region_args, vertical_step
+from build import (RULES, common_edges, encode_tile, gradient_squared, region_args,
+                   relief_step, source_tiles, vertical_step)
 
 
 def shape(source, step):
@@ -78,46 +78,52 @@ def main():
     parser.add_argument("--extra-step", type=vertical_step, action="append", default=[],
                         help="additional shared grid spacing to measure in metres")
     parser.add_argument("--shape", action="store_true", help="test alternate-sample error feedback")
+    parser.add_argument("--sweep", action="store_true", help="compare additional block thresholds")
+    parser.add_argument("--adaptive-only", action="store_true", help="skip the standard fixed steps")
     args, encoder = region_args(parser)
-    profiles = encoder.parent / "examples" / "profiles"
-    if not profiles.is_file():
-        parser.error("build the release profiles example first")
-    cases = {0.25: ["lossless", "balanced", "ultra", "rim"],
-             0.5: ["lossless", "rim"], 0.75: ["lossless"], 1.: ["lossless"]}
-    for step in args.extra_step:
-        cases.setdefault(step, ["lossless"])
-    batches = [(step, names, False) for step, names in cases.items()]
-    if args.shape:
-        batches.extend((step, ["shaped"], True) for step in (0.5, 1.))
-    results = {(s, p): Metrics() for s, names, _ in batches for p in names}
-    adaptive = Metrics()
-    record = np.dtype([("size", "<u4"), ("samples", "<u2", (260, 260))])
+    rules = RULES.copy()
+    if args.sweep:
+        rules.update({"2m80": (4, 80, 2.), "2m95": (4, 95, 2.),
+                      "1m80": (4, 80, 1.), "1m90": (4, 90, 1.)})
+    fixed = set(args.extra_step)
+    if not args.adaptive_only:
+        fixed.update([0.25, 0.5, 0.75, 1.])
+    plans = {name: {} for name in rules}
+    for xyz, grid in source_tiles(args):
+        for name, options in rules.items():
+            plans[name][xyz] = relief_step(grid, *options)
 
-    def reconstruct(grid, step, modes):
-        blob = encode_tile(encoder, grid, step)
-        base, actual = struct.unpack_from("<ff", blob, 8)
-        assert actual == step
-        data = subprocess.check_output([profiles, str(len(blob)), *modes], input=blob)
-        for row in np.frombuffer(data, record):
-            yield row["size"], base + step*row["samples"].astype(np.float64)
-
-    for xyz, grid, adjusted, local in planned_tiles(args, "adaptive"):
+    results = {}
+    groups = {}
+    for xyz, grid in source_tiles(args):
         source = grid.astype(np.float64)
         gentle = gradient_squared(source) < 2**2
-        for step, tests, shaped in batches:
-            modes = ["lossless"] if shaped else tests
-            output = reconstruct(shape(source, step) if shaped else grid, step, modes)
-            for name, (size, decoded) in zip(tests, output, strict=True):
-                results[step, name].add(xyz, size, decoded, source, gentle)
-                if name == "lossless" and step == local and adjusted is grid:
-                    adaptive.add(xyz, size, decoded, source, gentle)
-        if adjusted is not grid:
-            size, decoded = next(reconstruct(adjusted, local, ["lossless"]))
-            adaptive.add(xyz, size, decoded, source, gentle)
-    print("  step_m profile    tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
-    for (step, name), metrics in sorted(results.items(), key=lambda item: item[0][0]):
-        metrics.report(step, name)
-    adaptive.report("adaptive", "lossless")
+
+        def measure(name, mode, adjusted, steps):
+            data = encode_tile(encoder, adjusted, steps, roundtrip=True)
+            base, actual = struct.unpack_from("<ff", data, 8)
+            assert actual == steps.min()
+            size = len(data) - 260*260*2
+            q = np.frombuffer(data, "<u2", offset=size).reshape(260, 260)
+            decoded = base + actual*q.astype(np.float64)
+            results.setdefault((name, mode), Metrics()).add(xyz, size, decoded, source, gentle)
+            return size
+
+        for step in sorted(fixed):
+            measure(step, "fixed", grid, np.array([[step]]))
+            if args.shape and step in (0.5, 1.):
+                measure(step, "shaped", shape(source, step), np.array([[step]]))
+        for name, plan in plans.items():
+            size = measure(name, "D1", common_edges(grid, xyz, plan), plan[xyz])
+            key = plans["adaptive"][xyz].item()
+            groups.setdefault(key, {}).setdefault(name, []).append(size)
+    print("  step_m mode       tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
+    for (name, mode), metrics in results.items():
+        metrics.report(name, mode)
+    print("Mean bytes grouped by original tile step")
+    for step, modes in sorted(groups.items()):
+        print(f"{step:g} m ({len(modes['adaptive'])} tiles)", " ".join(
+            f"{name}={np.mean(values):.0f}" for name, values in modes.items()))
 
 
 if __name__ == "__main__":

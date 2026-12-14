@@ -56,6 +56,30 @@ const file = Uint8Array.from(readFileSync(path));
 const {blobs} = directory(file.buffer);
 assert(blobs.length > 0);
 const samples = blobs.map(({offset,len}) => file.subarray(offset,offset+len));
+if (samples.some(b => b[1] === 0x44)) {
+  // Half steps on both sides of zero, plus the 65th column of each
+  // block. Compute the expected local-grid rounding independently.
+  const shifts = 0xe4e4e4e4;
+  const input = Float32Array.from({length:260*260}, (_,i) =>
+    i === 0 ? -19.75 : i%260 >= 195 && i < 65*260 ? 10 : (i%291-144)/8);
+  const expected = Uint16Array.from(input, (z,i) => {
+    const unit = 0.25 * (1 << Math.floor(i%260/65));
+    const height = Math.sign(z)*Math.floor(Math.abs(z)/unit+0.5)*unit;
+    return (height+20)*4;
+  });
+  const {stdout, status} = spawnSync(encoder, ['0.25', String(shifts)], {input, timeout:10000});
+  assert.equal(status, 0);
+  assert.equal(stdout[1], 0x44);
+  assert.equal(stdout.readFloatLE(8), -20);
+  assert.equal(stdout.readUInt32LE(20), shifts);
+  check(stdout, expected);
+  for (const {wasm} of decoders) {
+    assert.throws(() => decode(stdout.subarray(0,-1), wasm), /Invalid/);
+    const bad = Buffer.from(stdout);
+    bad.writeUInt32LE(0xffffffff,20);
+    assert.throws(() => decode(bad, wasm), /Invalid/);
+  }
+}
 for (const bytes of samples) check(bytes);
 console.log(path, samples.length, 'blobs: identical heights and contour candidates');
 

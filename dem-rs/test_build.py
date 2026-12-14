@@ -38,6 +38,7 @@ class Builder(unittest.TestCase):
         source = (x - 3*y + 500.5).astype(np.float32)
         original = source.copy()
         steps = {(1, 0, 0): 0.25, (1, 0, 1): 0.5, (1, 1, 0): 0.25, (1, 1, 1): 1.}
+        steps = {k: np.array([[v]]) for k, v in steps.items()}
         encoded = {}
         for xyz, step in steps.items():
             _, i, j = xyz
@@ -50,6 +51,35 @@ class Builder(unittest.TestCase):
             np.testing.assert_array_equal(encoded[0, k][:, -4:], encoded[1, k][:, :4])
             np.testing.assert_array_equal(encoded[k, 0][-4:], encoded[k, 1][:4])
         self.assertEqual(encoded[0, 0][256, 256], -12.)
+
+    def test_block_steps_and_overlaps(self):
+        # Four strips with different rises, with cuts at stored sample indices.
+        rise = np.repeat([0., 2.5, 5., 9.], 65)
+        grid = np.tile(rise.cumsum(), (260, 1))
+        expected = np.tile([0.25, 0.5, 1., 2.], (4, 1))
+        np.testing.assert_array_equal(relief_step(grid, 4, 90, 2.), expected)
+        np.testing.assert_array_equal(relief_step(grid, 4, 85, 1.), expected.clip(max=1.))
+
+        # Construct an independent per-sample oracle for all overlap strips.
+        rng = np.random.default_rng(42)
+        source = rng.integers(-100, 100, size=(516, 516)).astype(np.float32)/8
+        coarsest = np.zeros_like(source)
+        steps = {}
+        for y in range(2):
+            for x in range(2):
+                block = rng.choice([0.25, 0.5, 1., 2.], size=(4, 4))
+                steps[1, x, y] = block
+                part = coarsest[256*y:256*y+260, 256*x:256*x+260]
+                np.maximum(part, block.repeat(65, 0).repeat(65, 1), out=part)
+        def snap(a, step):
+            return step*np.copysign(np.floor(np.abs(a)/step + 0.5), a)
+        expected = snap(source, coarsest)
+        for xyz, block in steps.items():
+            _, x, y = xyz
+            area = np.s_[256*y:256*y+260, 256*x:256*x+260]
+            grid = common_edges(source[area], xyz, steps)
+            result = snap(grid, block.repeat(65, 0).repeat(65, 1))
+            np.testing.assert_array_equal(result, expected[area])
 
     def test_vertex_alignment(self):
         # A plane sampled exactly at z10 vertices around the world centre.

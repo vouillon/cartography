@@ -38,10 +38,24 @@ function read(b) {
     const blob = b.subarray(offset, offset+len);
     if (key) assert.equal(key, 's' + createHash('sha256').update(blob).digest('hex').slice(0, 32));
     const tile = decode(blob, instance.exports);
+    tile.shifts = blob[1] === 0x44 ? new DataView(blob.buffer, blob.byteOffset).getUint32(20, true) : 0;
+    if (tile.shifts) {
+      for (let i=0; i<tile.samples.length; i++) {
+        const block = Math.floor(i/(260*65))*4 + Math.floor(i%260/65);
+        assert.equal(tile.samples[i] % (1 << shift(tile, block)), 0);
+      }
+    }
     checkAnchors(tile);
     return tile;
   });
   return {tiles, slices};
+}
+function shift(tile, i) {
+  return (tile.shifts >>> (2*i)) & 3;
+}
+function edgeStep(t, block) {
+  const tile = slices[t.index];
+  return tile.step * (1 << shift(tile, block));
 }
 const {tiles, slices} = read(bytes);
 function height(tile, x, y) {
@@ -55,7 +69,13 @@ for (const a of tiles) {
     const b = byCoord.get(a.z + '/' + (a.x+dx) + '/' + (a.y+dy));
     if (!b) continue;
     edges++;
-    if (slices[a.index].step !== slices[b.index].step) mixed++;
+    for (let i=0; i<4; i++) {
+      const block = dx ? 4*i : i;
+      if (edgeStep(a, block+(dx ? 3 : 12)) !== edgeStep(b, block)) {
+        mixed++;
+        break;
+      }
+    }
     for (let j = 0; j < 260; j++) {
       for (let i = 0; i < 4; i++) {
         const x = dx ? i : j, y = dy ? i : j;

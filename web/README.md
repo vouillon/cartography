@@ -151,7 +151,7 @@ rights reserved.
   for a single pass with fixed half-metre spacing. Fixed steps range from
   0.125 to 4 m in increments of 1/64 m. Rebuild from source to change steps.
 - The native filter rounds elevations before subtracting each tile's
-  minimum. D1 is lossless on this grid. Four 5/3 levels use horizontal
+  base elevation. D1 is lossless on this grid. Four 5/3 levels use horizontal
   then vertical lifting, MED prediction of LL4, and dense or sparse Rice
   coding of detail blocks. The last byte is zero-padded. The builder writes
   uncompressed DEMPACK1 leaves in Hilbert order, deduplicates identical
@@ -172,102 +172,119 @@ rights reserved.
   All 2,234 neighbouring pairs of non-flat tiles agreed across the four
   overlapping rows or columns, including 323 pairs with different steps.
 
+### Precision within a tile
+
+Use `--step blocks` to select spacing independently for each of 16
+disjoint 65×65 blocks. The threshold is four steps of rise per texel
+at 85% of each block's core vertices, with steps of 0.25, 0.5 or 1 m.
+For `--step blocks2`, the threshold rises to 90% and the choices include
+2 m. The outer four samples use the coarsest spacing of all touching
+blocks, including diagonal neighbours at tile corners. Half a step
+bounds the rounding error using that shared spacing.
+
+For example, replace the step and output arguments in the Liechtenstein
+build with `--step blocks --out web/data/liechtenstein-blocks.dempack`
+and open [Steg with block precision](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein-blocks.dempack&view=9.568,47.119,14.4&routing=0).
+Rebuild `dem.wasm` before using these modes. The updated decoder also
+reads existing packs. Tiles using a single step retain the original
+D1 encoding.
+
+Mixed tiles use a local D1 extension (flags `0x44`). The header step is
+the finest spacing. The base is the rounded minimum floored to a multiple
+of the coarsest spacing. Bytes 6–7 store the minimum sample relative to
+that base in fine units. Bytes 20–23 hold 16 two-bit shifts in little-endian
+order, starting with the top-left block in the low bits and moving across
+rows. Each local step is the header step times two raised to its shift.
+
+Each block starts with a bit. Zero introduces a constant 16-bit sample
+in local units. One introduces a 13-bit band mask followed by ordinary
+D1 bands with a bias of `tile_bias >> shift`. Each transform operates on
+local integers and reduces 65 → 33 → 17 → 9 → 5. Only the end of the tile
+is byte-padded. Decoding reuses 4,225 scratch integers per block, shifts
+the output back to fine units and writes directly into the same 260×260
+texture. The Wasm arena retains capacity for whole-tile decoding.
+
 ### D1 compression benchmark
 
 Run the following on an existing pack with Node 22+ after building the Wasm
-decoder. The benchmark times warm lossless decoding, including the two JS
-copies, and times candidate extraction separately. It then uses the
-native encoder to measure three experimental profiles. They truncate detail coefficients towards zero, reconstruct the
-midpoint of each nonzero bin and clamp heights to the original tile range.
-Sizes include the 12-byte quantization table. Only lossless D1 ships.
+decoder. The benchmark reports payload sizes, warm decoding time including
+both JS copies, and contour candidate extraction time. The pack test checks
+the actual local steps, all shared samples between non-flat neighbours,
+and label placement on the reconstructed spline.
 
 ```sh
-cargo build --offline --release --manifest-path dem-rs/Cargo.toml --example profiles
-node dem-rs/bench.mjs web/data/liechtenstein.dempack
+node dem-rs/bench.mjs web/data/liechtenstein-blocks.dempack
+node dem-rs/tests/pack.mjs web/data/liechtenstein-blocks.dempack
 ```
 
-Measured on the 48 Liechtenstein tiles, relative to the 0.25 m grid.
-Raw u16 takes 135,200 bytes per tile, or 105,333 on average with gzip.
-The Wasm build uses SIMD128 by default, like the map decoder. For a
-scalar-only deployment run `SIMD=0 dem-rs/build-wasm.sh`. Both variants
-read short Rice codes directly from the word containing their prefix.
-The SIMD decoder performs four inverse lifts at a time and checks the
-extrema before narrowing to u16. A local Node run with input and output
-copies took 0.605 ms per tile at the median (p95 0.763 ms), compared
-with 1.021 ms scalar and 1.410 ms before either optimization. This excludes
-label extraction. To compare the builds and verify sample and label parity,
+The Wasm build uses SIMD128 by default. For a scalar-only deployment
+run `SIMD=0 dem-rs/build-wasm.sh`. To compare both builds and check
+sample and label parity, first build the native release encoder and run
 
 ```sh
 SIMD=0 dem-rs/build-wasm.sh dem-rs/target/scalar.wasm
 dem-rs/build-wasm.sh
-node dem-rs/tests/decoders.mjs web/data/liechtenstein.dempack \
+node dem-rs/tests/decoders.mjs web/data/liechtenstein-blocks.dempack \
   dem-rs/target/scalar.wasm web/data/dem.wasm
 ```
-
-| Profile (HL1/LH1/HH1) | Mean bytes | RMS error | Max error | Unequal edges | Max gap |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Lossless (1/1/1) | 47,482 | 0 m | 0 m | 0/73 | 0 m |
-| Balanced (2/2/4) | 37,813 | 0.24 m | 1.25 m | 73/73 | 1.50 m |
-| Balanced with a three-coefficient rim | 38,913 | 0.23 m | 1.25 m | 0/73 | 0 m |
-| Ultra (4/4/8 and HH2 at 2) | 30,433 | 0.43 m | 2.50 m | 73/73 | 2.75 m |
-
-The larger five-page example showed the same issue. Both unprotected profiles
-changed at least one overlapping sample on 2,229 of 2,234 edges, with
-gaps up to 3.75 m. Independent quantization needs a way to preserve shared
-samples before these profiles can be used for continuous contours.
 
 ### Comparing vertical steps against the source
 
 Run this from the repository root with the two example GeoTIFFs. The
-comparison encodes each step directly from the same unrounded float32
-pyramid. It includes all 260×260 samples per tile in the height errors
-and checks every 4×260 overlap. Spline RMS compares both surfaces at
-the 257×257 core vertices. Gentle RMS uses the subset where the original
-spline gradient is below 2 m per texel. The script also reports the RMS
-magnitude of the difference between gradients in metres per texel.
+comparison encodes and decodes each tile from the same unrounded float32
+pyramid. It includes all 260×260 samples in the height errors and checks
+every 4×260 overlap. Spline RMS compares both surfaces at the 257×257
+core vertices. Gentle RMS uses the subset where the original spline
+gradient is below 2 m per texel. The script also reports the RMS magnitude
+of the difference between gradients in metres per texel.
 
 ```sh
-cargo build --offline --release --manifest-path dem-rs/Cargo.toml --bin dem --example profiles
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
 python3 dem-rs/compare.py --bbox 9.40 47.035 9.68 47.29 \
-  --shape --extra-step 0.59375 --extra-step 0.625 --extra-step 1.203125 \
+  --sweep --shape --extra-step 0.625 \
   "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
   "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
 ```
 
-| Grid (m) | Mode | Mean bytes | Bits/sample | RMS (m) | Peak (m) | Spline RMS (m) | Gentle RMS (m) | Unequal edges |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.25 | D1 | 47,482 | 5.619 | 0.072 | 0.125 | 0.036 | 0.036 | 0/73 |
-| 0.25 | Balanced | 37,813 | 4.475 | 0.244 | 1.374 | 0.126 | 0.115 | 73/73 |
-| 0.25 | Ultra | 30,433 | 3.602 | 0.430 | 2.584 | 0.204 | 0.180 | 73/73 |
-| 0.25 | Balanced + rim | 38,913 | 4.605 | 0.235 | 1.374 | 0.122 | 0.111 | 0/73 |
-| 0.50 | D1 | 39,575 | 4.683 | 0.144 | 0.250 | 0.072 | 0.072 | 0/73 |
-| 0.50 | Balanced + rim | 30,757 | 3.640 | 0.453 | 2.743 | 0.241 | 0.197 | 0/73 |
-| 0.50 | Shaped | 39,690 | 4.697 | 0.152 | 0.479 | 0.062 | 0.062 | 0/73 |
-| 0.59375 | D1 | 37,684 | 4.460 | 0.171 | 0.297 | 0.086 | 0.090 | 0/73 |
-| 0.625 | D1 | 37,129 | 4.394 | 0.181 | 0.3125 | 0.091 | 0.095 | 0/73 |
-| 0.75 | D1 | 35,191 | 4.165 | 0.217 | 0.375 | 0.109 | 0.113 | 0/73 |
-| 1.00 | D1 | 32,255 | 3.817 | 0.289 | 0.500 | 0.146 | 0.153 | 0/73 |
-| 1.00 | Shaped | 32,550 | 3.852 | 0.306 | 0.973 | 0.125 | 0.126 | 0/73 |
-| 1.203125 | D1 | 30,434 | 3.602 | 0.348 | 0.602 | 0.177 | 0.194 | 0/73 |
-| adaptive | D1 | 37,154 | 4.397 | 0.234 | 0.500 | 0.117 | 0.082 | 0/73 |
+| Step or mode | Mean bytes | Bits/sample | RMS (m) | Peak (m) | Spline RMS (m) | Gentle RMS (m) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.25 m | 47,482 | 5.619 | 0.072 | 0.125 | 0.036 | 0.036 |
+| 0.50 m | 39,575 | 4.683 | 0.144 | 0.250 | 0.072 | 0.072 |
+| 0.625 m | 37,129 | 4.394 | 0.181 | 0.3125 | 0.091 | 0.095 |
+| 0.75 m | 35,191 | 4.165 | 0.217 | 0.375 | 0.109 | 0.113 |
+| 1.00 m | 32,255 | 3.817 | 0.289 | 0.500 | 0.146 | 0.153 |
+| adaptive | 37,154 | 4.397 | 0.234 | 0.500 | 0.117 | 0.082 |
+| blocks | 37,078 | 4.388 | 0.236 | 0.500 | 0.118 | 0.048 |
+| blocks2 | 35,738 | 4.229 | 0.350 | 1.000 | 0.175 | 0.048 |
 
-Adaptive and fixed 0.625 m differ by just 25 bytes per tile here. Adaptive
-reduces spline RMS on gentle terrain by 14%. Fixed 0.625 m gives lower
-overall RMS and a smaller peak error. The adaptive default prioritizes
-contour placement on gentle terrain.
+All 73 edges matched. On the 14 tiles where whole-tile adaptive selected
+0.25 m, `blocks` reduced mean payload from 41,730 to 36,922 bytes. On the
+29 tiles originally at 1 m it increased mean payload from 34,936 to 37,422
+bytes. Most of the benefit across this region is better accuracy on
+gentle terrain. In the Steg cold-load test, `blocks` took 68,538 bytes
+across three requests.
 
-Fixed steps of 0.59375 and 1.203125 m approximate the rates of Balanced
-and Ultra respectively on this sample.
-On 169 Alpine tiles (bounds `9.06 46.92 9.94 47.48`), they averaged
-36,797 and 29,619 bytes versus 36,942 and 29,567 for Balanced and Ultra.
-Both grids kept all 297 shared edges exact.
+The optional `--sweep` compares additional combinations of coverage and
+maximum step. For example, at 2 m and 80% coverage the mean fell to
+33,260 bytes at 0.417 m RMS. At 2 m and 95% it rose to 38,013 bytes at
+0.293 m RMS. The separate `--shape` experiment adjusts alternate interior
+samples by the opposite of their four neighbours' mean rounding error.
+At 0.5 m, spline RMS fell to 0.062 m and peak error rose to 0.479 m.
 
-The experimental rim leaves the outer three rows and columns of each
-finest-level detail band unquantized. Shaping adjusts alternate interior
-samples by the mean rounding error of their four neighbours, with opposite
-sign. The four overlap samples on every side keep ordinary rounding.
-Shaping improves spline RMS here at the expense of higher point errors.
-Only standard D1 with a configurable step is exposed by the builder.
+On the 1,174-tile example, `compare.py --adaptive-only` found exact
+agreement on all 2,242 edges, including those touching constant tiles.
+The following sizes include the directory and hashes.
+
+| Mode | Pack bytes | RMS (m) | Peak (m) | Gentle RMS (m) |
+| --- | ---: | ---: | ---: | ---: |
+| adaptive | 41,076,866 | 0.235 | 0.500 | 0.0675 |
+| blocks | 41,498,102 | 0.232 | 0.500 | 0.0482 |
+| blocks2 | 40,067,351 | 0.349 | 1.000 | 0.0506 |
+
+In a local Node run on these three packs, median SIMD decode times
+including JS copies were 0.643, 0.665 and 0.674 ms per tile respectively.
+For each pack, scalar and SIMD decoding produced identical samples and
+contour candidates for all 1,172 distinct non-flat tiles.
 
 ### Streaming and offline use
 

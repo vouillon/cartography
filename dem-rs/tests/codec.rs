@@ -47,9 +47,6 @@ fn ramp_and_invalid_streams() {
         *q = (i % N + 3 * (i / N)) as u16;
     }
     let blob = check(&tile);
-    let (size, reconstructed) = dem::profile(&tile, [1; 12], 0);
-    assert_eq!(size, blob.len() + 12);
-    assert_eq!(reconstructed, tile);
     let mut work = [0; SIZE];
     let mut out = [0; SIZE];
     for n in 0..blob.len() {
@@ -74,22 +71,57 @@ fn ramp_and_invalid_streams() {
 }
 
 #[test]
-fn three_coefficient_rim_preserves_the_full_overlap() {
+fn mixed_blocks_roundtrip_and_validation() {
+    // All four shifts, negative base, nonzero aligned minimum, one
+    // constant block and both high and low extrema on block boundaries.
     let mut tile = [0; SIZE];
-    let mut seed = 41_u32;
-    for q in &mut tile[1..] {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        *q = (seed >> 16) as u16;
+    for (i, q) in tile.iter_mut().enumerate() {
+        let x = i % N;
+        let y = i / N;
+        let shift = x / 65;
+        *q = if x >= 195 && y < 65 {
+            80
+        } else {
+            (((x + 3 * y) % 900 + 8) << shift) as u16
+        };
     }
-    let mut steps = [1; 12];
-    steps[9..].copy_from_slice(&[2, 2, 4]);
-    let (_, approx) = dem::profile(&tile, steps, 3);
-    assert_ne!(&tile[..], &approx);
-    for i in 0..SIZE {
-        if !(4..N - 4).contains(&(i % N)) || !(4..N - 4).contains(&(i / N)) {
-            assert_eq!(tile[i], approx[i], "overlap sample {i}");
-        }
+    tile[64] = 3;
+    tile[65 * N] = 65535;
+    let blob = dem::encode_blocks(&tile, -420., 0.25, 0xe4e4e4e4);
+    assert_eq!(blob[1], 0x44);
+    assert_eq!(blob[6], 3);
+    assert_eq!(&blob[20..24], &[0xe4; 4]);
+    let mut work = [0; SIZE];
+    let mut out = [0; SIZE];
+    decode(&blob, &mut work, &mut out).unwrap();
+    assert!(tile == out);
+    for n in [19, 20, 23, 24, blob.len() / 2, blob.len() - 1] {
+        assert!(decode(&blob[..n], &mut work, &mut out).is_none());
     }
+    for (index, value) in [(6, 2), (6, 8), (16, 254)] {
+        let mut bad = blob.clone();
+        bad[index] = value;
+        assert!(decode(&bad, &mut work, &mut out).is_none());
+    }
+    let mut bad = blob.clone();
+    bad[20..24].fill(0xff);
+    assert!(decode(&bad, &mut work, &mut out).is_none());
+    let mut bad = blob;
+    bad.push(0);
+    assert!(decode(&bad, &mut work, &mut out).is_none());
+}
+
+#[test]
+fn constant_blocks() {
+    let mut tile = [0; SIZE];
+    for (i, q) in tile.iter_mut().enumerate() {
+        *q = 8 * ((i / N / 65) * 4 + i % N / 65) as u16;
+    }
+    let blob = dem::encode_blocks(&tile, -420., 0.25, 0xe4e4e4e4);
+    assert_eq!(blob.len(), 24 + 16 * 17 / 8);
+    let mut out = [0; SIZE];
+    decode(&blob, &mut [0; SIZE], &mut out).unwrap();
+    assert!(tile == out);
 }
 
 #[test]

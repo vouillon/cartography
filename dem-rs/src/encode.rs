@@ -25,7 +25,7 @@ impl Writer {
             self.put(k, u);
         }
     }
-    fn block(&mut self, a: &[i32], r: Rect) {
+    fn block<const W: usize>(&mut self, a: &[i32], r: Rect<W>) {
         let mut dense = [0; 64];
         let mut runs = [0; 64];
         let mut values = [0; 64];
@@ -94,97 +94,101 @@ fn best(values: &[u32], max: u32) -> (u32, u32) {
         .unwrap()
 }
 
-/// Input must already be on the shared grid, with its minimum subtracted.
-pub fn encode(q: &[u16; SIZE], base: f32, step: f32) -> Vec<u8> {
-    assert_eq!(q.iter().min(), Some(&0));
-    let max = *q.iter().max().unwrap();
-    let bias = max / 2;
-    let mut h = vec![0xd1, if max == 0 { 0x41 } else { 0x40 }];
-    for v in [N as u16, N as u16, 0] {
+fn header(mode: u8, base: f32, step: f32, max: u16, field: u16) -> Writer {
+    let mut h = vec![0xd1, mode];
+    for v in [N as u16, N as u16, field] {
         h.extend(v.to_le_bytes());
     }
     h.extend(base.to_le_bytes());
     h.extend(step.to_le_bytes());
     h.extend(max.to_le_bytes());
-    h.extend(bias.to_le_bytes());
-    if max == 0 {
-        return h;
+    h.extend((max / 2).to_le_bytes());
+    Writer {
+        bit: HEADER * 8,
+        bytes: h,
     }
-    let mut a: Vec<_> = q.iter().map(|&v| v as i32 - bias as i32).collect();
-    transform(&mut a, false);
-    write_bands(h, &a)
 }
 
-fn write_bands(header: Vec<u8>, a: &[i32]) -> Vec<u8> {
-    let mut b = Writer {
-        bit: header.len() * 8,
-        bytes: header,
-    };
-    let mut mask = 0u16;
-    if LOW.indices().any(|i| a[i] != 0) {
-        mask |= 1;
-        let residuals: Vec<_> = LOW.indices().map(|i| fold(a[i] - med(a, i))).collect();
-        let (_, k) = best(&residuals, 14);
-        b.put(4, k);
-        for u in residuals {
-            b.rice(k, u);
-        }
+/// Input must already be on the shared grid, with its minimum subtracted.
+pub fn encode(q: &[u16; SIZE], base: f32, step: f32) -> Vec<u8> {
+    assert_eq!(q.iter().min(), Some(&0));
+    let max = *q.iter().max().unwrap();
+    if max == 0 {
+        return header(0x41, base, step, 0, 0).bytes;
     }
-    for (bit, band) in details() {
-        if band.indices().any(|i| a[i] != 0) {
-            mask |= bit;
-            for r in band.blocks() {
-                b.block(a, r);
-            }
-        }
-    }
-    b.bytes[6..8].copy_from_slice(&mask.to_le_bytes());
+    let mut a: Vec<_> = q.iter().map(|&v| v as i32 - (max / 2) as i32).collect();
+    transform::<N>(&mut a, false);
+    let mask = band_mask::<N>(&a);
+    let mut b = header(0x40, base, step, max, mask);
+    b.bands::<N>(&a, mask);
     b.bytes
 }
 
-/// Measure an experimental dead-zone profile without emitting a lossy pack.
-/// Returns the encoded length (including the quantization table) and the
-/// reconstructed grid, clamped to the original tile's height range.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn profile(q: &[u16; SIZE], steps: [u8; 12], rim: usize) -> (usize, Vec<u16>) {
-    // Limit both passes to the same subband interior. The outer coefficients
-    // are still entropy-coded and counted in the measured payload.
-    let interiors = || {
-        details().zip(steps).filter_map(|((_, band), step)| {
-            if step == 1 {
-                return None;
+/// Mixed precision. q uses the finest grid and base is aligned to the
+/// coarsest grid. Blocks are in row-major order, two bits each, low first.
+pub fn encode_blocks(q: &[u16; SIZE], base: f32, step: f32, shifts: u32) -> Vec<u8> {
+    let min = *q.iter().min().unwrap();
+    let max = *q.iter().max().unwrap();
+    let largest = blocks(shifts).map(|(_, s)| s).max().unwrap();
+    assert!(min < 1 << largest && blocks(shifts).any(|(_, s)| s == 0));
+    if min == max || shifts == 0 {
+        return encode(q, base, step);
+    }
+    let mut b = header(MIXED, base, step, max, min);
+    b.bytes.extend(shifts.to_le_bytes());
+    b.bit += 32;
+    let mut a = [0; BLOCK * BLOCK];
+    for (start, shift) in blocks(shifts) {
+        let bias = i32::from((max / 2) >> shift);
+        for (src, dst) in q[start..].chunks(N).zip(a.as_chunks_mut::<BLOCK>().0) {
+            for (&v, p) in src.iter().zip(dst) {
+                assert_eq!(v & ((1 << shift) - 1), 0);
+                *p = i32::from(v >> shift) - bias;
             }
-            assert!(step > 0 && rim <= band.w.min(band.h) / 2);
-            Some((
-                Rect {
-                    start: band.start + rim * (N + 1),
-                    w: band.w - 2 * rim,
-                    h: band.h - 2 * rim,
-                },
-                i32::from(step),
-            ))
-        })
-    };
-    let max = *q.iter().max().unwrap() as i32;
-    let bias = max / 2;
-    let mut a: Vec<_> = q.iter().map(|&v| v as i32 - bias).collect();
-    transform(&mut a, false);
-    for (band, step) in interiors() {
-        for i in band.indices() {
-            a[i] /= step;
+        }
+        if a.iter().all(|&v| v == a[0]) {
+            b.put(1, 0);
+            b.put(16, u32::from(q[start] >> shift));
+        } else {
+            b.put(1, 1);
+            transform::<BLOCK>(&mut a, false);
+            let mask = band_mask::<BLOCK>(&a);
+            b.put(13, mask.into());
+            b.bands::<BLOCK>(&a, mask);
         }
     }
-    let bytes = write_bands(vec![0; HEADER + steps.len()], &a).len();
-    for (band, step) in interiors() {
-        for i in band.indices() {
-            a[i] = a[i] * step + a[i].signum() * ((step - 1) / 2);
+    b.bytes
+}
+
+fn band_mask<const W: usize>(a: &[i32]) -> u16 {
+    let mut mask = u16::from(low::<W>().indices().any(|i| a[i] != 0));
+    for (bit, band) in details::<W>() {
+        if band.indices().any(|i| a[i] != 0) {
+            mask |= bit;
         }
     }
-    transform(&mut a, true);
-    (
-        bytes,
-        a.into_iter()
-            .map(|z| (z + bias).clamp(0, max) as u16)
-            .collect(),
-    )
+    mask
+}
+
+impl Writer {
+    fn bands<const W: usize>(&mut self, a: &[i32], mask: u16) {
+        if mask & 1 != 0 {
+            let residuals: Vec<_> = low::<W>()
+                .indices()
+                .map(|i| fold(a[i] - med::<W>(a, i)))
+                .collect();
+            let (_, k) = best(&residuals, 14);
+            self.put(4, k);
+            for u in residuals {
+                self.rice(k, u);
+            }
+        }
+        for (bit, band) in details::<W>() {
+            if mask & bit != 0 {
+                for r in band.blocks() {
+                    self.block(a, r);
+                }
+            }
+        }
+    }
 }
