@@ -79,8 +79,15 @@ impl Split {
         let g = r.manifest().part_group[p];
         for ch in r.missing(p) {
             match r.manifest().chunk_kind[ch as usize] {
-                Chunk::Part(q) => assert_eq!(r.manifest().part_group[q as usize], g, "a chunk of another group"),
-                Chunk::Geom(q) => assert!(r.manifest().geom_part_of(q as usize, g as usize).is_some(), "geometry of another group"),
+                Chunk::Part(q) => assert_eq!(
+                    r.manifest().part_group[q as usize],
+                    g,
+                    "a chunk of another group"
+                ),
+                Chunk::Geom(q) => assert!(
+                    r.manifest().geom_part_of(q as usize, g as usize).is_some(),
+                    "geometry of another group"
+                ),
                 Chunk::Defaults(_) => panic!("defaults to load a part"),
             }
             self.load(r, ch as usize);
@@ -90,15 +97,27 @@ impl Split {
     /// The parts of group `g`: T, then its cells.
     fn parts(r: &CellRouter, g: usize) -> (usize, Vec<usize>) {
         let t = r.manifest().t_part(g);
-        (t, (t + 1..t + 1 + r.manifest().group_info(g, GROUP_CELLS) as usize).collect())
+        (
+            t,
+            (t + 1..t + 1 + r.manifest().group_info(g, GROUP_CELLS) as usize).collect(),
+        )
     }
 }
 
 /// Monolithic path of the last query as (pack edge, along its shape).
 fn mono_path(pack: &Pack, cch: &Cch, q: &mut Query, metric: &Metric) -> Vec<(u32, bool)> {
     let (mut edges, mut nodes) = (Vec::new(), Vec::new());
-    q.path(cch, metric, &mut edges, &mut nodes).expect("monolithic path");
-    edges.iter().map(|&a| (pack.arc_edge[a as usize] / 2, pack.arc_edge[a as usize] % 2 == 0)).collect()
+    q.path(cch, metric, &mut edges, &mut nodes)
+        .expect("monolithic path");
+    edges
+        .iter()
+        .map(|&a| {
+            (
+                pack.arc_edge[a as usize] / 2,
+                pack.arc_edge[a as usize] % 2 == 0,
+            )
+        })
+        .collect()
 }
 
 /// The vertices of a topology (those with a rank).
@@ -123,7 +142,10 @@ fn check_cut(cch: &Cch, max: u32) {
             let y = cch.up_head[a];
             let (cx, cy) = (cell_of[x as usize], cell_of[y as usize]);
             if cx != INVALID {
-                assert!(cy == cx || cy == INVALID, "arc {x}->{y} joins cells {cx} and {cy}");
+                assert!(
+                    cy == cx || cy == INVALID,
+                    "arc {x}->{y} joins cells {cx} and {cy}"
+                );
                 if cy == INVALID {
                     assert!(y >= cells[cx as usize].1, "boundary vertex below its cell");
                 }
@@ -154,17 +176,27 @@ fn check_all_loaded(name: &str, pack: &Pack, s: &Split, pairs: usize, seed: u64)
         for a in 0..cch.arc_count() {
             let x = cch.arc_tail(a as u32);
             let y = cch.up_head[a];
-            assert_eq!(r.arc_weight_by_rank(k, x, y), Some(metric.w[a]), "{name}: metric {k}: arc {x} -> {y}");
+            assert_eq!(
+                r.arc_weight_by_rank(k, x, y),
+                Some(metric.w[a]),
+                "{name}: metric {k}: arc {x} -> {y}"
+            );
         }
         let vs = members(cch);
         for _ in 0..pairs {
             if vs.is_empty() {
                 break;
             }
-            let (su, tu) = (vs[rng.below_u32(vs.len() as u32) as usize], vs[rng.below_u32(vs.len() as u32) as usize]);
+            let (su, tu) = (
+                vs[rng.below_u32(vs.len() as u32) as usize],
+                vs[rng.below_u32(vs.len() as u32) as usize],
+            );
             let (rs, rt) = (cch.rank[su as usize], cch.rank[tu as usize]);
             let d = q.distance(cch, &metric, su, tu);
-            let (hs, ht) = (r.handle_of_rank(g, rs).unwrap(), r.handle_of_rank(g, rt).unwrap());
+            let (hs, ht) = (
+                r.handle_of_rank(g, rs).unwrap(),
+                r.handle_of_rank(g, rt).unwrap(),
+            );
             let dc = r.distance(k, hs, ht);
             assert_eq!(dc, d, "{name}: metric {k}: distance {su} -> {tu}");
             if d != INF && su != tu {
@@ -184,7 +216,15 @@ fn strict_weights(pack: &Pack, k: usize, unloaded_rank: &[bool]) -> Vec<u32> {
     let tails = g.tails();
     let w = pack.weights(k);
     let out = |u: u32| cch.rank_of(u).is_none_or(|r| unloaded_rank[r as usize]);
-    (0..g.edge_count()).map(|a| if out(tails[a]) || out(g.head[a]) { INF } else { w[a] }).collect()
+    (0..g.edge_count())
+        .map(|a| {
+            if out(tails[a]) || out(g.head[a]) {
+                INF
+            } else {
+                w[a]
+            }
+        })
+        .collect()
 }
 
 fn check_path_in(pack: &Pack, w: &[u32], path: &[(u32, bool)], s: u32, t: u32, d: u32) {
@@ -229,24 +269,38 @@ fn check_subsets(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize
         for (i, &p) in cells.iter().enumerate() {
             if !loaded[i] {
                 let c = r.manifest().part_cell(p).unwrap();
-                let (b, e) = (r.manifest().cell_rank[2 * c], r.manifest().cell_rank[2 * c + 1]);
+                let (b, e) = (
+                    r.manifest().cell_rank[2 * c],
+                    r.manifest().cell_rank[2 * c + 1],
+                );
                 for x in b..e {
                     unloaded_rank[x as usize] = true;
                 }
             }
         }
-        let avail: Vec<u32> = members(cch).into_iter().filter(|&u| !unloaded_rank[cch.rank[u as usize] as usize]).collect();
+        let avail: Vec<u32> = members(cch)
+            .into_iter()
+            .filter(|&u| !unloaded_rank[cch.rank[u as usize] as usize])
+            .collect();
         if avail.is_empty() {
             continue;
         }
         r.customize(k).unwrap();
         let w = strict_weights(pack, k, &unloaded_rank);
-        let handle = |r: &CellRouter, u: u32| -> Handle { r.handle_of_rank(g, cch.rank[u as usize]).unwrap() };
+        let handle = |r: &CellRouter, u: u32| -> Handle {
+            r.handle_of_rank(g, cch.rank[u as usize]).unwrap()
+        };
         for _ in 0..pairs {
-            let (su, tu) = (avail[rng.below_u32(avail.len() as u32) as usize], avail[rng.below_u32(avail.len() as u32) as usize]);
+            let (su, tu) = (
+                avail[rng.below_u32(avail.len() as u32) as usize],
+                avail[rng.below_u32(avail.len() as u32) as usize],
+            );
             let expected = dij.run(&pack.graph, &w, su, Some(tu));
             let d = r.distance(k, handle(&r, su), handle(&r, tu));
-            assert_eq!(d, expected, "{name} round {round}: strict distance {su} -> {tu}");
+            assert_eq!(
+                d, expected,
+                "{name} round {round}: strict distance {su} -> {tu}"
+            );
             if d != INF && su != tu {
                 match r.last_path(k) {
                     Ok(p) => check_path_in(pack, &w, &p, su, tu, d),
@@ -256,19 +310,34 @@ fn check_subsets(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize
         }
         // Load the rest: one more cell recomputes only it; then everything
         // equals the full graph.
-        let rest: Vec<usize> = cells.iter().enumerate().filter(|&(i, _)| !loaded[i]).map(|(_, &p)| p).collect();
+        let rest: Vec<usize> = cells
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !loaded[i])
+            .map(|(_, &p)| p)
+            .collect();
         if let Some(&p) = rest.first() {
             s.load_part(&mut r, p);
             r.customize(k).unwrap();
-            assert_eq!(r.last_customized_cells, 1, "{name}: re-customisation after one load");
+            assert_eq!(
+                r.last_customized_cells, 1,
+                "{name}: re-customisation after one load"
+            );
             // Unload it again: back to the strict answer.
             r.unload(r.manifest().part_chunk[p] as usize).unwrap();
             r.customize(k).unwrap();
             assert_eq!(r.last_customized_cells, 0);
             for _ in 0..pairs / 4 {
-                let (su, tu) = (avail[rng.below_u32(avail.len() as u32) as usize], avail[rng.below_u32(avail.len() as u32) as usize]);
+                let (su, tu) = (
+                    avail[rng.below_u32(avail.len() as u32) as usize],
+                    avail[rng.below_u32(avail.len() as u32) as usize],
+                );
                 let expected = dij.run(&pack.graph, &w, su, Some(tu));
-                assert_eq!(r.distance(k, handle(&r, su), handle(&r, tu)), expected, "{name}: after unload");
+                assert_eq!(
+                    r.distance(k, handle(&r, su), handle(&r, tu)),
+                    expected,
+                    "{name}: after unload"
+                );
             }
         }
         for &p in &rest {
@@ -278,9 +347,16 @@ fn check_subsets(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize
         let full = pack.weights(k);
         let vs = members(cch);
         for _ in 0..pairs {
-            let (su, tu) = (vs[rng.below_u32(vs.len() as u32) as usize], vs[rng.below_u32(vs.len() as u32) as usize]);
+            let (su, tu) = (
+                vs[rng.below_u32(vs.len() as u32) as usize],
+                vs[rng.below_u32(vs.len() as u32) as usize],
+            );
             let expected = dij.run(&pack.graph, full, su, Some(tu));
-            assert_eq!(r.distance(k, handle(&r, su), handle(&r, tu)), expected, "{name}: converged");
+            assert_eq!(
+                r.distance(k, handle(&r, su), handle(&r, tu)),
+                expected,
+                "{name}: converged"
+            );
         }
     }
 }
@@ -312,19 +388,35 @@ fn check_hybrid(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize,
         }
         r.customize(k).unwrap();
         for _ in 0..pairs {
-            let (su, tu) = (vs[rng.below_u32(vs.len() as u32) as usize], vs[rng.below_u32(vs.len() as u32) as usize]);
+            let (su, tu) = (
+                vs[rng.below_u32(vs.len() as u32) as usize],
+                vs[rng.below_u32(vs.len() as u32) as usize],
+            );
             let (rs, rt) = (cch.rank[su as usize], cch.rank[tu as usize]);
-            let (Some(_), Some(_)) = (r.handle_of_rank(g, rs), r.handle_of_rank(g, rt)) else { continue };
+            let (Some(_), Some(_)) = (r.handle_of_rank(g, rs), r.handle_of_rank(g, rt)) else {
+                continue;
+            };
             let d = q.distance(cch, &metric, su, tu);
             loop {
-                let (hs, ht) = (r.handle_of_rank(g, rs).unwrap(), r.handle_of_rank(g, rt).unwrap());
-                assert_eq!(r.distance(k, hs, ht), d, "{name}: hybrid distance {su} -> {tu}");
+                let (hs, ht) = (
+                    r.handle_of_rank(g, rs).unwrap(),
+                    r.handle_of_rank(g, rt).unwrap(),
+                );
+                assert_eq!(
+                    r.distance(k, hs, ht),
+                    d,
+                    "{name}: hybrid distance {su} -> {tu}"
+                );
                 if d == INF || su == tu {
                     break;
                 }
                 match r.last_path(k) {
                     Ok(p) => {
-                        assert_eq!(p, mono_path(pack, cch, &mut q, &metric), "{name}: hybrid path");
+                        assert_eq!(
+                            p,
+                            mono_path(pack, cch, &mut q, &metric),
+                            "{name}: hybrid path"
+                        );
                         break;
                     }
                     Err(CellError::NeedCell(c)) => {
@@ -341,9 +433,16 @@ fn check_hybrid(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize,
                         r.customize(k).unwrap();
                         assert_eq!(r.last_customized_cells as usize, all.len());
                         // Loading them is enough: the next unpacking succeeds.
-                        let (hs, ht) = (r.handle_of_rank(g, rs).unwrap(), r.handle_of_rank(g, rt).unwrap());
+                        let (hs, ht) = (
+                            r.handle_of_rank(g, rs).unwrap(),
+                            r.handle_of_rank(g, rt).unwrap(),
+                        );
                         assert_eq!(r.distance(k, hs, ht), d);
-                        assert_eq!(r.last_path(k).ok(), Some(mono_path(pack, cch, &mut q, &metric)), "{name}: hybrid path after loading the cells named");
+                        assert_eq!(
+                            r.last_path(k).ok(),
+                            Some(mono_path(pack, cch, &mut q, &metric)),
+                            "{name}: hybrid path after loading the cells named"
+                        );
                         break;
                     }
                     Err(e) => panic!("{name}: hybrid unpacking: {e:?}"),
@@ -351,7 +450,10 @@ fn check_hybrid(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize,
             }
         }
     }
-    let _ = writeln!(std::io::stderr(), "{name}: hybrid: {needed} lazy cell loads");
+    let _ = writeln!(
+        std::io::stderr(),
+        "{name}: hybrid: {needed} lazy cell loads"
+    );
 }
 
 fn run_all(name: &str, bytes: &[u8], maxes: &[u32], pairs: usize) {
@@ -364,16 +466,46 @@ fn run_all(name: &str, bytes: &[u8], maxes: &[u32], pairs: usize) {
             for cch in &pack.cchs {
                 check_cut(cch, max);
             }
-            (format!("max {max}"), CutOptions { max_vertices: max, max_bytes: u64::MAX, cells: 0, ..Default::default() })
+            (
+                format!("max {max}"),
+                CutOptions {
+                    max_vertices: max,
+                    max_bytes: u64::MAX,
+                    cells: 0,
+                    ..Default::default()
+                },
+            )
         })
         .collect();
     for cells in [8, 40] {
-        opts.push((format!("bytes / {cells}"), CutOptions { max_bytes: 0, cells, ..Default::default() }));
+        opts.push((
+            format!("bytes / {cells}"),
+            CutOptions {
+                max_bytes: 0,
+                cells,
+                ..Default::default()
+            },
+        ));
     }
     for (what, opt) in opts {
         let cp = split_with(&pack, &opt);
-        let s = Split { manifest: cp.manifest, chunks: cp.chunks.into() };
-        let cells: Vec<String> = cp.stats.groups.iter().map(|g| format!("{}: {} cells, T {}", g.metrics.join(","), g.cells, g.t_nodes)).collect();
+        let s = Split {
+            manifest: cp.manifest,
+            chunks: cp.chunks.into(),
+        };
+        let cells: Vec<String> = cp
+            .stats
+            .groups
+            .iter()
+            .map(|g| {
+                format!(
+                    "{}: {} cells, T {}",
+                    g.metrics.join(","),
+                    g.cells,
+                    g.t_nodes
+                )
+            })
+            .collect();
         let label = format!("{name} {what} ({})", cells.join("; "));
         check_all_loaded(&label, &pack, &s, pairs, 11);
         check_subsets(&label, &pack, &s, 2 * pack.metric_count(), pairs / 2, 12);
@@ -388,7 +520,12 @@ fn synthetic_cells() {
         let n = [3, 10, 40, 200, 800, 1500][seed as usize % 6];
         let groups = synth::groups_of_seed(seed);
         let s = synth::pack_grouped(&mut rng, n, 1000.0, seed % 2 == 1, &groups);
-        run_all(&format!("synthetic {seed} groups {groups:?}"), &s.bytes, &[1, 7, 50, 300, u32::MAX], 150);
+        run_all(
+            &format!("synthetic {seed} groups {groups:?}"),
+            &s.bytes,
+            &[1, 7, 50, 300, u32::MAX],
+            150,
+        );
     }
 }
 
@@ -396,8 +533,12 @@ fn synthetic_cells() {
 /// $OSM_NG_ROUTING_DATA (a heavy pack kept out of web/data).
 fn real_pack(name: &str) -> Option<Vec<u8>> {
     let file = format!("{name}.routing");
-    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/data").join(&file);
-    std::fs::read(web).ok().or_else(|| std::fs::read(PathBuf::from(std::env::var_os("OSM_NG_ROUTING_DATA")?).join(&file)).ok())
+    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/data")
+        .join(&file);
+    std::fs::read(web).ok().or_else(|| {
+        std::fs::read(PathBuf::from(std::env::var_os("OSM_NG_ROUTING_DATA")?).join(&file)).ok()
+    })
 }
 
 #[test]
@@ -406,10 +547,17 @@ fn real_cells() {
     // run: through the memory-capped wrapper.
     for name in ["monaco", "liechtenstein", "luxembourg"] {
         let Some(bytes) = real_pack(name) else {
-            let _ = writeln!(std::io::stderr(), "SKIPPED {name}: no {name}.routing in web/data or $OSM_NG_ROUTING_DATA");
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED {name}: no {name}.routing in web/data or $OSM_NG_ROUTING_DATA"
+            );
             continue;
         };
-        let maxes: &[u32] = if name == "luxembourg" { &[10_000] } else { &[500, 4000] };
+        let maxes: &[u32] = if name == "luxembourg" {
+            &[10_000]
+        } else {
+            &[500, 4000]
+        };
         run_all(name, &bytes, maxes, 300);
     }
 }
@@ -420,7 +568,14 @@ fn real_cells() {
 /// their geometry; the metric changes at every query (a profile switch
 /// mid-session); every result equals the monolithic runtime's. Returns the
 /// lazy loads and the routes.
-fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, seed: u64) -> (usize, usize) {
+fn ffi_lazy(
+    name: &str,
+    bytes: &[u8],
+    max: u32,
+    queries: usize,
+    hybrid: bool,
+    seed: u64,
+) -> (usize, usize) {
     use cch_build::cch::ffi::*;
     use cch_build::runtime::Runtime;
     let pack = Pack::from_bytes(bytes).unwrap();
@@ -436,7 +591,9 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
     // Loads part `p` and the geometry it needs.
     let load_part = |cells: &mut Runtime, loaded: &mut Vec<bool>, p: usize| {
         for &q in mf.geoms_of(p) {
-            let c = mf.geom_chunk_of(q as usize, mf.part_group[p] as usize).unwrap();
+            let c = mf
+                .geom_chunk_of(q as usize, mf.part_group[p] as usize)
+                .unwrap();
             if !loaded[c] {
                 assert_eq!(cells.load(c as u32, chunk(c)), OK);
                 loaded[c] = true;
@@ -469,25 +626,46 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
         assert_eq!(mono.customize(k), OK);
         assert_eq!(cells.customize(k), OK);
     }
-    let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut ext = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     for p in pack.shape_xy.as_chunks::<2>().0 {
-        ext = [ext[0].min(p[0] as f64), ext[1].min(p[1] as f64), ext[2].max(p[0] as f64), ext[3].max(p[1] as f64)];
+        ext = [
+            ext[0].min(p[0] as f64),
+            ext[1].min(p[1] as f64),
+            ext[2].max(p[0] as f64),
+            ext[3].max(p[1] as f64),
+        ];
     }
     let mut rng = Rng::new(seed);
     let mut loads = 0;
     let mut routes = 0;
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
-        (ext[0] + u(rng) * (ext[2] - ext[0]), ext[1] + u(rng) * (ext[3] - ext[1]))
+        (
+            ext[0] + u(rng) * (ext[2] - ext[0]),
+            ext[1] + u(rng) * (ext[3] - ext[1]),
+        )
     };
     for q in 0..queries {
         let k = (q % metrics as usize) as u32;
         let (a, b) = (pt(&mut rng), pt(&mut rng));
         let s0 = mono.snap(0, k, a.0, a.1, f64::INFINITY);
         let s1 = mono.snap(1, k, b.0, b.1, f64::INFINITY);
-        let r = if s0 == OK && s1 == OK { mono.route(k) } else { ERR_NO_SNAP };
+        let r = if s0 == OK && s1 == OK {
+            mono.route(k)
+        } else {
+            ERR_NO_SNAP
+        };
         let expect = mono.out().to_vec();
-        let expect_poly = if r == OK { mono.polyline().to_vec() } else { Vec::new() };
+        let expect_poly = if r == OK {
+            mono.polyline().to_vec()
+        } else {
+            Vec::new()
+        };
         // The cell runtime, loading what it asks for: a cell of the
         // metric's group.
         // A route names every cell it needs (a snap one).
@@ -499,7 +677,11 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
             }
             assert_eq!(all[0] as usize, c);
             for &c in &all {
-                assert_eq!(mf.cell_group(c as usize), mf.metric_group[k as usize] as usize, "{name}: a cell of another group");
+                assert_eq!(
+                    mf.cell_group(c as usize),
+                    mf.metric_group[k as usize] as usize,
+                    "{name}: a cell of another group"
+                );
                 load_part(cells, loaded, mf.cell_part(c as usize));
             }
             assert_eq!(cells.customize(k), OK);
@@ -521,7 +703,11 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
                 fetch(&mut cells, &mut loaded, k);
                 continue;
             }
-            cr = if c0 == OK && c1 == OK { cells.route(k) } else { ERR_NO_SNAP };
+            cr = if c0 == OK && c1 == OK {
+                cells.route(k)
+            } else {
+                ERR_NO_SNAP
+            };
             if cr == NEEDS_CELL {
                 assert!(hybrid, "{name}: strict mode needed a cell");
                 fetch(&mut cells, &mut loaded, k);
@@ -532,7 +718,9 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
         assert_eq!((c0, c1, cr), (s0, s1, r), "{name}: statuses, query {q}");
         let got = cells.out().to_vec();
         for slot in 0..2 {
-            for f in [SNAP_FOUND, SNAP_EDGE, SNAP_SEG, SNAP_T, SNAP_X, SNAP_Y, SNAP_DIST, SNAP_FRAC] {
+            for f in [
+                SNAP_FOUND, SNAP_EDGE, SNAP_SEG, SNAP_T, SNAP_X, SNAP_Y, SNAP_DIST, SNAP_FRAC,
+            ] {
                 let i = OUT_SNAP + SNAP_LEN * slot + f;
                 assert_eq!(got[i], expect[i], "{name}: query {q} snap {slot} field {f}");
             }
@@ -542,7 +730,11 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
             for f in [OUT_COST, OUT_LENGTH_DM, OUT_POINTS, OUT_PATH_ARCS, OUT_KIND] {
                 assert_eq!(got[f], expect[f], "{name}: query {q} metric {k} field {f}");
             }
-            assert_eq!(cells.polyline(), &expect_poly[..], "{name}: query {q} polyline");
+            assert_eq!(
+                cells.polyline(),
+                &expect_poly[..],
+                "{name}: query {q} polyline"
+            );
         }
     }
     (loads, routes)
@@ -552,17 +744,35 @@ fn ffi_lazy(name: &str, bytes: &[u8], max: u32, queries: usize, hybrid: bool, se
 fn ffi_routes_equal_monolithic() {
     for seed in 0..6u64 {
         let mut rng = Rng::new(seed + 900);
-        let s = synth::pack_grouped(&mut rng, [40, 300, 1200][seed as usize % 3], 1000.0, seed % 2 == 0, &synth::groups_of_seed(seed));
+        let s = synth::pack_grouped(
+            &mut rng,
+            [40, 300, 1200][seed as usize % 3],
+            1000.0,
+            seed % 2 == 0,
+            &synth::groups_of_seed(seed),
+        );
         for (max, hybrid) in [(30, true), (200, true), (200, false)] {
-            ffi_lazy(&format!("synthetic {seed}"), &s.bytes, max, 300, hybrid, seed);
+            ffi_lazy(
+                &format!("synthetic {seed}"),
+                &s.bytes,
+                max,
+                300,
+                hybrid,
+                seed,
+            );
         }
     }
     for name in ["monaco", "liechtenstein", "luxembourg"] {
-        let Some(bytes) = real_pack(name) else { continue };
+        let Some(bytes) = real_pack(name) else {
+            continue;
+        };
         let max = if name == "luxembourg" { 10_000 } else { 1000 };
         for hybrid in [true, false] {
             let (loads, routes) = ffi_lazy(name, &bytes, max, 1000, hybrid, 3);
-            let _ = writeln!(std::io::stderr(), "{name} max {max} hybrid {hybrid}: {routes} routes = monolithic, {loads} lazy loads");
+            let _ = writeln!(
+                std::io::stderr(),
+                "{name} max {max} hybrid {hybrid}: {routes} routes = monolithic, {loads} lazy loads"
+            );
         }
     }
 }
@@ -572,7 +782,13 @@ fn ffi_routes_equal_monolithic() {
 /// defaults changes, with the metrics customised in turn, and the switch to
 /// the full pass part way at random thresholds (0: as soon as any work was
 /// done; never).
-fn check_incremental(name: &str, pack: &Pack, s: &Split, steps: usize, seed: u64) -> (u64, u64, [u64; 4]) {
+fn check_incremental(
+    name: &str,
+    pack: &Pack,
+    s: &Split,
+    steps: usize,
+    seed: u64,
+) -> (u64, u64, [u64; 4]) {
     let mut rng = Rng::new(seed);
     let mut r = s.router();
     let metrics = pack.metric_count();
@@ -602,7 +818,11 @@ fn check_incremental(name: &str, pack: &Pack, s: &Split, steps: usize, seed: u64
             }
             4 => {
                 let c = r.manifest().defaults_of(k).unwrap();
-                if r.is_loaded(c) { r.unload(c).unwrap() } else { s.load(&mut r, c) }
+                if r.is_loaded(c) {
+                    r.unload(c).unwrap()
+                } else {
+                    s.load(&mut r, c)
+                }
             }
             _ => {}
         }
@@ -613,12 +833,18 @@ fn check_incremental(name: &str, pack: &Pack, s: &Split, steps: usize, seed: u64
         }
         total += 1;
         modes[r.last_t_mode as usize] += 1;
-        let (w, h) = r.skeleton_metric(k).map(|(w, h)| (w.to_vec(), h.to_vec())).unwrap();
+        let (w, h) = r
+            .skeleton_metric(k)
+            .map(|(w, h)| (w.to_vec(), h.to_vec()))
+            .unwrap();
         r.incremental = false;
         r.forget(t, k);
         r.customize(k).unwrap();
         let (fw, fh) = r.skeleton_metric(k).unwrap();
-        assert!(w == fw && h == fh, "{name}: step {step}: metric {k}: incremental T differs from full");
+        assert!(
+            w == fw && h == fh,
+            "{name}: step {step}: metric {k}: incremental T differs from full"
+        );
         r.incremental = true;
     }
     (partial, total, modes)
@@ -635,22 +861,46 @@ fn incremental_skeleton_equals_full() {
         let pack = Pack::from_bytes(&sy.bytes).unwrap();
         for max in [7, 50, 300] {
             let cp = split(&pack, max, true);
-            let s = Split { manifest: cp.manifest, chunks: cp.chunks.into() };
-            let (p, _, md) = check_incremental(&format!("synthetic {seed} max {max}"), &pack, &s, 60, seed);
+            let s = Split {
+                manifest: cp.manifest,
+                chunks: cp.chunks.into(),
+            };
+            let (p, _, md) =
+                check_incremental(&format!("synthetic {seed} max {max}"), &pack, &s, 60, seed);
             partial += p;
             (0..4).for_each(|i| modes[i] += md[i]);
         }
     }
-    assert!(partial > 100 && modes[1] > 100 && modes[2] > 30 && modes[3] > 100, "the incremental paths were hardly exercised: {partial} {modes:?}");
-    let _ = writeln!(std::io::stderr(), "synthetic: customisations of T in full, decrease-only, recomputing, switched to full part way: {modes:?}");
+    assert!(
+        partial > 100 && modes[1] > 100 && modes[2] > 30 && modes[3] > 100,
+        "the incremental paths were hardly exercised: {partial} {modes:?}"
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "synthetic: customisations of T in full, decrease-only, recomputing, switched to full part way: {modes:?}"
+    );
     for name in ["monaco", "liechtenstein", "luxembourg"] {
-        let Some(bytes) = real_pack(name) else { continue };
+        let Some(bytes) = real_pack(name) else {
+            continue;
+        };
         let pack = Pack::from_bytes(&bytes).unwrap();
         let max = if name == "luxembourg" { 10_000 } else { 1000 };
         let cp = split(&pack, max, true);
-        let s = Split { manifest: cp.manifest, chunks: cp.chunks.into() };
-        let (p, t, md) = check_incremental(name, &pack, &s, if name == "luxembourg" { 40 } else { 80 }, 5);
-        let _ = writeln!(std::io::stderr(), "{name}: {p} of {t} customisations of T touched fewer than all vertices; full/decrease-only/recomputing/switched {md:?}; all equal to full");
+        let s = Split {
+            manifest: cp.manifest,
+            chunks: cp.chunks.into(),
+        };
+        let (p, t, md) = check_incremental(
+            name,
+            &pack,
+            &s,
+            if name == "luxembourg" { 40 } else { 80 },
+            5,
+        );
+        let _ = writeln!(
+            std::io::stderr(),
+            "{name}: {p} of {t} customisations of T touched fewer than all vertices; full/decrease-only/recomputing/switched {md:?}; all equal to full"
+        );
     }
 }
 
@@ -665,7 +915,14 @@ fn layout_and_version() {
         let mut rng = Rng::new(seed + 1300);
         let sy = synth::pack_grouped(&mut rng, 800, 1000.0, false, &synth::groups_of_seed(seed));
         let pack = Pack::from_bytes(&sy.bytes).unwrap();
-        let cp = split_with(&pack, &CutOptions { max_bytes: 0, cells: 20, ..Default::default() });
+        let cp = split_with(
+            &pack,
+            &CutOptions {
+                max_bytes: 0,
+                cells: 20,
+                ..Default::default()
+            },
+        );
         let mf = Manifest::from_bytes(&cp.manifest).unwrap();
         let bytes = |c: usize| {
             let (b, e) = mf.range(c);
@@ -675,14 +932,22 @@ fn layout_and_version() {
         // group needing it, but the copies (the same bytes) of a later
         // group's T and of small chunks.
         for q in 0..mf.geom_edges.len() {
-            let copies: Vec<usize> = (0..mf.groups()).filter_map(|g| mf.geom_chunk_of(q, g)).collect();
+            let copies: Vec<usize> = (0..mf.groups())
+                .filter_map(|g| mf.geom_chunk_of(q, g))
+                .collect();
             assert!(!copies.is_empty());
-            assert!(copies.iter().all(|&c| bytes(c) == bytes(copies[0])), "copies differ");
+            assert!(
+                copies.iter().all(|&c| bytes(c) == bytes(copies[0])),
+                "copies differ"
+            );
             for g in 0..mf.groups() {
                 if let Some(c) = mf.geom_chunk_of(q, g) {
                     let p = mf.geom_part[q * mf.groups() + g] as usize;
                     let small = bytes(c).len() < cch_build::cells::SHARE_MIN;
-                    assert!(c == copies[0] || p == mf.t_part(g) || small, "geometry chunk {q} copied for a cell");
+                    assert!(
+                        c == copies[0] || p == mf.t_part(g) || small,
+                        "geometry chunk {q} copied for a cell"
+                    );
                 }
             }
         }
@@ -695,22 +960,31 @@ fn layout_and_version() {
                 let mut cs: Vec<usize> = Vec::new();
                 for &q in mf.geoms_of(p) {
                     let c = mf.geom_chunk_of(q as usize, g).unwrap();
-                    if !stored[q as usize] || p == t || bytes(c).len() < cch_build::cells::SHARE_MIN {
+                    if !stored[q as usize] || p == t || bytes(c).len() < cch_build::cells::SHARE_MIN
+                    {
                         stored[q as usize] = true;
                         cs.push(mf.geom_chunk_of(q as usize, g).unwrap());
                     } else {
-                        assert!(mf.geom_chunk_of(q as usize, g).unwrap() < mf.part_chunk[p] as usize, "part {p}: shared geometry after it");
+                        assert!(
+                            mf.geom_chunk_of(q as usize, g).unwrap() < mf.part_chunk[p] as usize,
+                            "part {p}: shared geometry after it"
+                        );
                     }
                 }
                 cs.push(mf.part_chunk[p] as usize);
-                assert!(cs.windows(2).all(|w| w[1] == w[0] + 1), "part {p}: not contiguous: {cs:?}");
+                assert!(
+                    cs.windows(2).all(|w| w[1] == w[0] + 1),
+                    "part {p}: not contiguous: {cs:?}"
+                );
             }
         }
         // Versions 3 and 4: refused.
         for v in [3u32, 4] {
             let mut old = cp.manifest.clone();
             old[8..12].copy_from_slice(&v.to_le_bytes());
-            assert!(matches!(Manifest::from_bytes(&old), Err(cch_build::cch::Error::BadVersion(x)) if x == v));
+            assert!(
+                matches!(Manifest::from_bytes(&old), Err(cch_build::cch::Error::BadVersion(x)) if x == v)
+            );
         }
     }
 }
@@ -727,23 +1001,45 @@ fn layout_and_version() {
 #[test]
 #[ignore]
 fn idf_cells_route_by_route() {
-    let dir = PathBuf::from(std::env::var_os("OSM_NG_ROUTING_DATA").expect("$OSM_NG_ROUTING_DATA: the directory of idf.routing, idf.rcells, idf.rchunks"));
+    let dir = PathBuf::from(
+        std::env::var_os("OSM_NG_ROUTING_DATA")
+            .expect("$OSM_NG_ROUTING_DATA: the directory of idf.routing, idf.rcells, idf.rchunks"),
+    );
     let name = std::env::var("IDF_NAME").unwrap_or_else(|_| "idf".into());
     let bytes = std::fs::read(dir.join(format!("{name}.routing"))).expect("the monolithic pack");
     let pack = Pack::from_bytes(&bytes).unwrap();
     let s = Split {
         manifest: std::fs::read(dir.join(format!("{name}.rcells"))).expect("the manifest"),
-        chunks: Chunks::File(std::fs::File::open(dir.join(format!("{name}.rchunks"))).expect("the chunks")),
+        chunks: Chunks::File(
+            std::fs::File::open(dir.join(format!("{name}.rchunks"))).expect("the chunks"),
+        ),
     };
-    let num = |v: &str, d: usize| std::env::var(v).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
+    let num = |v: &str, d: usize| {
+        std::env::var(v)
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(d)
+    };
     let (rounds, pairs) = (num("IDF_ROUNDS", 8), num("IDF_PAIRS", 20));
     let t0 = std::time::Instant::now();
     check_subsets(&name, &pack, &s, rounds, pairs, 7001);
-    let _ = writeln!(std::io::stderr(), "{name}: strict, {rounds} rounds of {pairs} pairs (random subsets): ok, {:.0} s", t0.elapsed().as_secs_f64());
+    let _ = writeln!(
+        std::io::stderr(),
+        "{name}: strict, {rounds} rounds of {pairs} pairs (random subsets): ok, {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
     let t0 = std::time::Instant::now();
     check_hybrid(&name, &pack, &s, rounds, pairs, 7002);
-    let _ = writeln!(std::io::stderr(), "{name}: hybrid, {rounds} rounds of {pairs} pairs: ok, {:.0} s", t0.elapsed().as_secs_f64());
+    let _ = writeln!(
+        std::io::stderr(),
+        "{name}: hybrid, {rounds} rounds of {pairs} pairs: ok, {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
     let t0 = std::time::Instant::now();
     check_all_loaded(&name, &pack, &s, pairs, 7003);
-    let _ = writeln!(std::io::stderr(), "{name}: all loaded, every arc and {pairs} pairs per metric: ok, {:.0} s", t0.elapsed().as_secs_f64());
+    let _ = writeln!(
+        std::io::stderr(),
+        "{name}: all loaded, every arc and {pairs} pairs per metric: ok, {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
 }

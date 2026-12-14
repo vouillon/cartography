@@ -93,7 +93,15 @@ impl<'a> Chunk<'a> {
         if groups.len() % (9 * 4) != 0 || feat_point.len() % 4 != 0 {
             return Err(Error::Container);
         }
-        let mut chunk = Chunk { points, groups, group_ints: 9, feat_point, topology, bits, index_count: 0 };
+        let mut chunk = Chunk {
+            points,
+            groups,
+            group_ints: 9,
+            feat_point,
+            topology,
+            bits,
+            index_count: 0,
+        };
         chunk.check()?;
         Ok(chunk)
     }
@@ -104,7 +112,9 @@ impl<'a> Chunk<'a> {
         let c = Container::parse(bytes, CHUNK_MAGIC, CHUNK_VERSION)?;
         let (topology, bits) = match (c.find(b"tri_topology"), c.find(b"tri_bits")) {
             (None, None) => return Err(Error::NoCoded),
-            (Some(t), Some(b)) if t.dtype == DType::U8 && b.dtype == DType::U8 => (t.bytes, b.bytes),
+            (Some(t), Some(b)) if t.dtype == DType::U8 && b.dtype == DType::U8 => {
+                (t.bytes, b.bytes)
+            }
             _ => return Err(Error::Container),
         };
         let points = c.section(b"points", DType::F32)?;
@@ -131,7 +141,9 @@ impl<'a> Chunk<'a> {
     fn check(&mut self) -> Result<(), Error> {
         let np = self.points as i64;
         let nf = self.feature_count() as i64;
-        let total: i64 = (0..self.group_count()).map(|k| self.group(k).index_count.max(0)).sum();
+        let total: i64 = (0..self.group_count())
+            .map(|k| self.group(k).index_count.max(0))
+            .sum();
         // The groups' index ranges are into the decoded buffer.
         let ni = total;
         let (mut p, mut i, mut f) = (0i64, 0i64, 0i64);
@@ -161,7 +173,11 @@ impl<'a> Chunk<'a> {
             let gend = g.point_first + g.point_count;
             for j in g.feature_first..f {
                 let a = self.feat_point(j as usize);
-                let b = if j + 1 < f { self.feat_point(j as usize + 1) } else { gend };
+                let b = if j + 1 < f {
+                    self.feat_point(j as usize + 1)
+                } else {
+                    gend
+                };
                 if a < g.point_first || b < a || b > gend {
                     return Err(Error::Groups);
                 }
@@ -234,7 +250,12 @@ impl<'a> Chunk<'a> {
 
     /// Decodes into `u16` indices ([`Error::Output`] if the chunk's are
     /// `u32`). See [`crate::decode()`].
-    pub fn decode_u16(&self, out: &mut [u16], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+    pub fn decode_u16(
+        &self,
+        out: &mut [u16],
+        walk: &mut [u32],
+        stack: &mut [u32],
+    ) -> Result<usize, Error> {
         if self.wide() {
             return Err(Error::Output);
         }
@@ -242,13 +263,23 @@ impl<'a> Chunk<'a> {
     }
 
     /// Decodes into `u32` indices (for any chunk). See [`crate::decode()`].
-    pub fn decode_u32(&self, out: &mut [u32], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+    pub fn decode_u32(
+        &self,
+        out: &mut [u32],
+        walk: &mut [u32],
+        stack: &mut [u32],
+    ) -> Result<usize, Error> {
         self.run(out, walk, stack)
     }
 
     /// Decodes into a byte buffer, as `u16` or `u32` ([`Chunk::index_bytes`]),
     /// little-endian. See [`crate::decode()`].
-    pub fn decode_bytes(&self, out: &mut [u8], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+    pub fn decode_bytes(
+        &self,
+        out: &mut [u8],
+        walk: &mut [u32],
+        stack: &mut [u32],
+    ) -> Result<usize, Error> {
         let size = self.index_bytes();
         if out.as_ptr() as usize % size != 0 {
             return Err(Error::Output);
@@ -268,7 +299,12 @@ impl<'a> Chunk<'a> {
         }
     }
 
-    fn run<T: Index>(&self, out: &mut [T], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+    fn run<T: Index>(
+        &self,
+        out: &mut [T],
+        walk: &mut [u32],
+        stack: &mut [u32],
+    ) -> Result<usize, Error> {
         if out.len() < self.index_count {
             return Err(Error::Output);
         }

@@ -172,7 +172,11 @@ impl<'a> Container<'a> {
             let offset = u64_at(e, 32) as usize;
             let count = u64_at(e, 40) as usize;
             let bytes = self.bytes.get(offset..offset + count * dtype.size())?;
-            Some(Section { dtype, count, bytes })
+            Some(Section {
+                dtype,
+                count,
+                bytes,
+            })
         })
     }
 

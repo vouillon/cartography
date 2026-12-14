@@ -40,7 +40,7 @@
 //! in child order.
 
 use crate::cutter::{FlowCutter, LocalGraph};
-use crate::flow::{self, FlowGraph, FREE, SINK, SOURCE};
+use crate::flow::{self, FREE, FlowGraph, SINK, SOURCE};
 use crate::reduce::{Reduced, bisection_order};
 use crate::undirected::SymGraph;
 use cch::{INVALID, SeparatorTree};
@@ -97,7 +97,12 @@ impl OrderConfig {
     /// The M7 order: inertial flow on the whole graph, four directions, one
     /// thread.
     pub fn legacy() -> Self {
-        OrderConfig { cutter: Cutter::Inertial, reduce: false, threads: 1, ..OrderConfig::default() }
+        OrderConfig {
+            cutter: Cutter::Inertial,
+            reduce: false,
+            threads: 1,
+            ..OrderConfig::default()
+        }
     }
 }
 
@@ -135,7 +140,10 @@ impl Part {
         first_out.push(0);
         let mut head = Vec::new();
         for &v in keep {
-            let (b, e) = (self.first_out[v as usize] as usize, self.first_out[v as usize + 1] as usize);
+            let (b, e) = (
+                self.first_out[v as usize] as usize,
+                self.first_out[v as usize + 1] as usize,
+            );
             for &w in &self.head[b..e] {
                 let l = scratch[w as usize];
                 if l != INVALID {
@@ -145,7 +153,11 @@ impl Part {
             first_out.push(head.len() as u32);
         }
         // Local ids are increasing with core ids, so lists stay sorted.
-        Part { ids: keep.iter().map(|&v| self.ids[v as usize]).collect(), first_out, head }
+        Part {
+            ids: keep.iter().map(|&v| self.ids[v as usize]).collect(),
+            first_out,
+            head,
+        }
     }
 }
 
@@ -176,7 +188,12 @@ struct Ctx<'a> {
 
 /// Computes a nested-dissection order of `g` using node coordinates (1e-7
 /// degrees) for the inertial projections.
-pub fn nested_dissection(g: &SymGraph, lon: &[i32], lat: &[i32], cfg: &OrderConfig) -> NestedDissection {
+pub fn nested_dissection(
+    g: &SymGraph,
+    lon: &[i32],
+    lat: &[i32],
+    cfg: &OrderConfig,
+) -> NestedDissection {
     let n = g.node_count();
     assert!(lon.len() == n && lat.len() == n);
     let mut cfg = cfg.clone();
@@ -185,20 +202,46 @@ pub fn nested_dissection(g: &SymGraph, lon: &[i32], lat: &[i32], cfg: &OrderConf
     cfg.directions = cfg.directions.clamp(1, 16);
     cfg.min_balance = cfg.min_balance.clamp(0.0, 0.5);
     if cfg.threads == 0 {
-        cfg.threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
+        cfg.threads = std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .min(8);
     }
-    let red = if cfg.reduce { Reduced::new(g) } else { Reduced::identity(g) };
+    let red = if cfg.reduce {
+        Reduced::new(g)
+    } else {
+        Reduced::identity(g)
+    };
     // Equirectangular projection around the mean latitude.
-    let mean_lat = if n == 0 { 0.0 } else { lat.iter().map(|&l| l as f64).sum::<f64>() / n as f64 };
+    let mean_lat = if n == 0 {
+        0.0
+    } else {
+        lat.iter().map(|&l| l as f64).sum::<f64>() / n as f64
+    };
     let k = (mean_lat * 1e-7).to_radians().cos();
-    let x: Vec<f64> = red.core_nodes.iter().map(|&u| lon[u as usize] as f64 * k).collect();
-    let y: Vec<f64> = red.core_nodes.iter().map(|&u| lat[u as usize] as f64).collect();
-    let ctx = Ctx { cfg: &cfg, x: &x, y: &y };
+    let x: Vec<f64> = red
+        .core_nodes
+        .iter()
+        .map(|&u| lon[u as usize] as f64 * k)
+        .collect();
+    let y: Vec<f64> = red
+        .core_nodes
+        .iter()
+        .map(|&u| lat[u as usize] as f64)
+        .collect();
+    let ctx = Ctx {
+        cfg: &cfg,
+        x: &x,
+        y: &y,
+    };
     let nc = red.core_count();
     let core_tree = if nc == 0 {
         Tree::default()
     } else {
-        let part = Part { ids: (0..nc as u32).collect(), first_out: red.first_out.clone(), head: red.head.clone() };
+        let part = Part {
+            ids: (0..nc as u32).collect(),
+            first_out: red.first_out.clone(),
+            head: red.head.clone(),
+        };
         dissect(&ctx, part, cfg.threads)
     };
     assemble(g, &red, core_tree, &cfg)
@@ -212,7 +255,10 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         return dissect_seq(ctx, part);
     }
     let (own, children) = split(ctx, &part, threads);
-    let mut t = Tree { parent: vec![INVALID], own: vec![own] };
+    let mut t = Tree {
+        parent: vec![INVALID],
+        own: vec![own],
+    };
     // Large children share the threads; small ones run here.
     let big = children.iter().filter(|c| c.n() >= PARALLEL_MIN).count();
     let subtrees: Vec<Tree> = if big >= 2 {
@@ -220,7 +266,13 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         std::thread::scope(|s| {
             let handles: Vec<_> = children
                 .into_iter()
-                .map(|c| if c.n() >= PARALLEL_MIN { Err(s.spawn(move || dissect(ctx, c, share))) } else { Ok(c) })
+                .map(|c| {
+                    if c.n() >= PARALLEL_MIN {
+                        Err(s.spawn(move || dissect(ctx, c, share)))
+                    } else {
+                        Ok(c)
+                    }
+                })
                 .collect();
             handles
                 .into_iter()
@@ -231,7 +283,10 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                 .collect()
         })
     } else {
-        children.into_iter().map(|c| dissect(ctx, c, threads)).collect()
+        children
+            .into_iter()
+            .map(|c| dissect(ctx, c, threads))
+            .collect()
     };
     for st in subtrees {
         t.graft(0, st);
@@ -260,7 +315,10 @@ fn split(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<Part>) {
     let n = p.n();
     let leaf = ctx.cfg.leaf_size;
     if n <= leaf {
-        let own = min_degree_order(&p.first_out, &p.head).into_iter().map(|i| p.ids[i as usize]).collect();
+        let own = min_degree_order(&p.first_out, &p.head)
+            .into_iter()
+            .map(|i| p.ids[i as usize])
+            .collect();
         return (own, Vec::new());
     }
     let mut scratch = Vec::new();
@@ -292,17 +350,32 @@ fn split(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<Part>) {
         return (Vec::new(), children);
     }
     let (sep, a, b) = cut(ctx, p, threads);
-    let children: Vec<Part> = [a, b].into_iter().filter(|s| !s.is_empty()).map(|s| p.sub(&s, &mut scratch)).collect();
-    (sep.into_iter().map(|i| p.ids[i as usize]).collect(), children)
+    let children: Vec<Part> = [a, b]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| p.sub(&s, &mut scratch))
+        .collect();
+    (
+        sep.into_iter().map(|i| p.ids[i as usize]).collect(),
+        children,
+    )
 }
 
 /// The inertial order of a part for direction `d` of `k`.
 fn inertial_order(ctx: &Ctx, p: &Part, d: usize, k: usize) -> Vec<u32> {
     let a = std::f64::consts::PI * d as f64 / k as f64;
     let (dx, dy) = (a.cos(), a.sin());
-    let proj: Vec<f64> = p.ids.iter().map(|&u| dx * ctx.x[u as usize] + dy * ctx.y[u as usize]).collect();
+    let proj: Vec<f64> = p
+        .ids
+        .iter()
+        .map(|&u| dx * ctx.x[u as usize] + dy * ctx.y[u as usize])
+        .collect();
     let mut idx: Vec<u32> = (0..p.n() as u32).collect();
-    idx.sort_unstable_by(|&i, &j| proj[i as usize].total_cmp(&proj[j as usize]).then(i.cmp(&j)));
+    idx.sort_unstable_by(|&i, &j| {
+        proj[i as usize]
+            .total_cmp(&proj[j as usize])
+            .then(i.cmp(&j))
+    });
     idx
 }
 
@@ -311,7 +384,10 @@ fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let cfg = ctx.cfg;
     let k = cfg.directions;
     if cfg.cutter == Cutter::FlowCutter {
-        let g = LocalGraph { first_out: &p.first_out, head: &p.head };
+        let g = LocalGraph {
+            first_out: &p.first_out,
+            head: &p.head,
+        };
         let init = ((p.n() as f64 * cfg.init_fraction) as usize).max(1);
         let run = |d: usize| -> Option<crate::cutter::Cut> {
             let order = inertial_order(ctx, p, d, k);
@@ -320,7 +396,9 @@ fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         let results: Vec<Option<crate::cutter::Cut>> = if threads > 1 && k > 1 {
             std::thread::scope(|s| {
                 let hs: Vec<_> = (0..k).map(|d| s.spawn(move || run(d))).collect();
-                hs.into_iter().map(|h| h.join().expect("cutter thread")).collect()
+                hs.into_iter()
+                    .map(|h| h.join().expect("cutter thread"))
+                    .collect()
             })
         } else {
             (0..k).map(run).collect()
@@ -328,7 +406,9 @@ fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         // Least expansion, then better balance, then direction order.
         let mut best: Option<crate::cutter::Cut> = None;
         for c in results.into_iter().flatten() {
-            let score = |c: &crate::cutter::Cut| (c.sep.len() as u64, c.a.len().min(c.b.len()).max(1) as u64);
+            let score = |c: &crate::cutter::Cut| {
+                (c.sep.len() as u64, c.a.len().min(c.b.len()).max(1) as u64)
+            };
             let take = match &best {
                 None => true,
                 Some(b) => {
@@ -352,7 +432,11 @@ fn cut(ctx: &Ctx, p: &Part, threads: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 /// Inertial flow: best separator over the directions (edge cut + cover).
 fn inertial_flow_cut(ctx: &Ctx, p: &Part) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let n = p.n();
-    let mut fg = FlowGraph { first_out: p.first_out.clone(), head: p.head.clone(), twin: Vec::new() };
+    let mut fg = FlowGraph {
+        first_out: p.first_out.clone(),
+        head: p.head.clone(),
+        twin: Vec::new(),
+    };
     fg.compute_twins();
     let k = ((n as f64 * ctx.cfg.source_fraction) as usize).clamp(1, n / 2);
     // The M7 directions: east, north, north-east, south-east (for 4).
@@ -379,7 +463,11 @@ fn inertial_flow_cut(ctx: &Ctx, p: &Part) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
         for (i, v) in idx.iter_mut().enumerate() {
             *v = i as u32;
         }
-        idx.sort_unstable_by(|&a, &b| proj[a as usize].total_cmp(&proj[b as usize]).then(a.cmp(&b)));
+        idx.sort_unstable_by(|&a, &b| {
+            proj[a as usize]
+                .total_cmp(&proj[b as usize])
+                .then(a.cmp(&b))
+        });
         role.fill(FREE);
         for &i in &idx[..k] {
             role[i as usize] = SOURCE;
@@ -489,7 +577,12 @@ fn assemble(g: &SymGraph, red: &Reduced, core: Tree, cfg: &OrderConfig) -> Neste
         if red.root[u as usize] == INVALID {
             // Its neighbours peeled earlier hang from it: same component. The
             // last peeled node of a component has no remaining neighbour.
-            let c = g.neighbors(u).iter().map(|&w| comp_of[w as usize]).find(|&c| c != INVALID).unwrap_or(INVALID);
+            let c = g
+                .neighbors(u)
+                .iter()
+                .map(|&w| comp_of[w as usize])
+                .find(|&c| c != INVALID)
+                .unwrap_or(INVALID);
             let c = if c == INVALID {
                 tree_comps.push(Vec::new());
                 (tree_comps.len() - 1) as u32
@@ -543,7 +636,11 @@ fn assemble(g: &SymGraph, red: &Reduced, core: Tree, cfg: &OrderConfig) -> Neste
     let mut extra_chain: Vec<Vec<u32>> = vec![Vec::new(); k_core];
     for ch in &red.chains {
         let (oa, ob) = (owner[ch.a as usize], owner[ch.b as usize]);
-        let o = if depth[oa as usize] >= depth[ob as usize] { oa } else { ob };
+        let o = if depth[oa as usize] >= depth[ob as usize] {
+            oa
+        } else {
+            ob
+        };
         let start = extra_chain[o as usize].len();
         bisection_order(&ch.nodes, &mut extra_chain[o as usize]);
         for &c in &extra_chain[o as usize][start..] {

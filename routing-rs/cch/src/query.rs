@@ -110,7 +110,9 @@ impl Query {
         self.reset(cch);
         self.visited = 0;
         let n = cch.node_count();
-        let (Some(rs), Some(rt)) = (cch.rank_of(s), cch.rank_of(t)) else { return INF };
+        let (Some(rs), Some(rt)) = (cch.rank_of(s), cch.rank_of(t)) else {
+            return INF;
+        };
         if self.fwd.len() != n || metric.w.len() != cch.arc_count() {
             return INF;
         }
@@ -130,15 +132,47 @@ impl Query {
                     best = d;
                     meet = x;
                 }
-                relax(cch, &metric.w, 0, &mut self.fwd, &mut self.fwd_pred, x, best);
-                relax(cch, &metric.w, 1, &mut self.bwd, &mut self.bwd_pred, x, best);
+                relax(
+                    cch,
+                    &metric.w,
+                    0,
+                    &mut self.fwd,
+                    &mut self.fwd_pred,
+                    x,
+                    best,
+                );
+                relax(
+                    cch,
+                    &metric.w,
+                    1,
+                    &mut self.bwd,
+                    &mut self.bwd_pred,
+                    x,
+                    best,
+                );
                 x = cch.parent[x as usize];
                 y = x;
             } else if x < y {
-                relax(cch, &metric.w, 0, &mut self.fwd, &mut self.fwd_pred, x, best);
+                relax(
+                    cch,
+                    &metric.w,
+                    0,
+                    &mut self.fwd,
+                    &mut self.fwd_pred,
+                    x,
+                    best,
+                );
                 x = cch.parent[x as usize];
             } else {
-                relax(cch, &metric.w, 1, &mut self.bwd, &mut self.bwd_pred, y, best);
+                relax(
+                    cch,
+                    &metric.w,
+                    1,
+                    &mut self.bwd,
+                    &mut self.bwd_pred,
+                    y,
+                    best,
+                );
                 y = cch.parent[y as usize];
             }
         }
@@ -150,7 +184,13 @@ impl Query {
     /// Unpacks the path of the last [`Query::distance`] into the original
     /// edge ids (`edges`, in travel order) and original node ids (`nodes`,
     /// `edges.len() + 1` entries from `s` to `t`). Both are cleared first.
-    pub fn path(&mut self, cch: &Cch, metric: &Metric, edges: &mut Vec<u32>, nodes: &mut Vec<u32>) -> Result<(), UnpackError> {
+    pub fn path(
+        &mut self,
+        cch: &Cch,
+        metric: &Metric,
+        edges: &mut Vec<u32>,
+        nodes: &mut Vec<u32>,
+    ) -> Result<(), UnpackError> {
         edges.clear();
         nodes.clear();
         nodes.push(match self.last_s {
@@ -171,7 +211,12 @@ impl Query {
     /// Unpacks the path of the last [`Query::distance`] into `edges` (in
     /// travel order) without allocating; returns the number of edges, or
     /// [`UnpackError::Overflow`] if `edges` is too short.
-    pub fn path_into(&mut self, cch: &Cch, metric: &Metric, edges: &mut [u32]) -> Result<usize, UnpackError> {
+    pub fn path_into(
+        &mut self,
+        cch: &Cch,
+        metric: &Metric,
+        edges: &mut [u32],
+    ) -> Result<usize, UnpackError> {
         let mut k = 0;
         self.unpack(cch, metric, |e, _| {
             if k == edges.len() {
@@ -186,7 +231,12 @@ impl Query {
 
     /// Calls `emit(edge, head node)` for each original edge of the path, in
     /// travel order; `emit` returns false to stop with an overflow.
-    fn unpack(&mut self, cch: &Cch, metric: &Metric, mut emit: impl FnMut(u32, u32) -> bool) -> Result<(), UnpackError> {
+    fn unpack(
+        &mut self,
+        cch: &Cch,
+        metric: &Metric,
+        mut emit: impl FnMut(u32, u32) -> bool,
+    ) -> Result<(), UnpackError> {
         if self.meet == INVALID || self.dist == INF {
             return Err(UnpackError::NoPath);
         }
@@ -207,7 +257,15 @@ impl Query {
                 return Err(UnpackError::Inconsistent);
             }
             let lo = cch.arc_tail(arc);
-            push(&mut self.top, Step { arc, lo, hi: v, up: true })?;
+            push(
+                &mut self.top,
+                Step {
+                    arc,
+                    lo,
+                    hi: v,
+                    up: true,
+                },
+            )?;
             v = lo;
         }
         self.top.reverse();
@@ -218,7 +276,15 @@ impl Query {
                 return Err(UnpackError::Inconsistent);
             }
             let lo = cch.arc_tail(arc);
-            push(&mut self.top, Step { arc, lo, hi: v, up: false })?;
+            push(
+                &mut self.top,
+                Step {
+                    arc,
+                    lo,
+                    hi: v,
+                    up: false,
+                },
+            )?;
             v = lo;
         }
         for i in 0..self.top.len() {
@@ -231,7 +297,10 @@ impl Query {
                     return Err(UnpackError::Inconsistent);
                 }
                 if !is_mid(h) {
-                    if !emit(h & !EDGE, cch.order[if st.up { st.hi } else { st.lo } as usize]) {
+                    if !emit(
+                        h & !EDGE,
+                        cch.order[if st.up { st.hi } else { st.lo } as usize],
+                    ) {
                         return Err(UnpackError::Overflow);
                     }
                     continue;
@@ -240,13 +309,34 @@ impl Query {
                 // The middle node is strictly below both endpoints, so the
                 // recursion (here an explicit stack) terminates, and the stack
                 // holds at most one pending arc per rank below the top one.
-                let (Some(z_lo), Some(z_hi)) = (cch.find_arc(mid, st.lo), cch.find_arc(mid, st.hi)) else {
+                let (Some(z_lo), Some(z_hi)) = (cch.find_arc(mid, st.lo), cch.find_arc(mid, st.hi))
+                else {
                     return Err(UnpackError::Inconsistent);
                 };
-                let to_lo_down = Step { arc: z_lo, lo: mid, hi: st.lo, up: false }; // lo → mid
-                let from_lo_up = Step { arc: z_lo, lo: mid, hi: st.lo, up: true }; // mid → lo
-                let to_hi_down = Step { arc: z_hi, lo: mid, hi: st.hi, up: false }; // hi → mid
-                let from_hi_up = Step { arc: z_hi, lo: mid, hi: st.hi, up: true }; // mid → hi
+                let to_lo_down = Step {
+                    arc: z_lo,
+                    lo: mid,
+                    hi: st.lo,
+                    up: false,
+                }; // lo → mid
+                let from_lo_up = Step {
+                    arc: z_lo,
+                    lo: mid,
+                    hi: st.lo,
+                    up: true,
+                }; // mid → lo
+                let to_hi_down = Step {
+                    arc: z_hi,
+                    lo: mid,
+                    hi: st.hi,
+                    up: false,
+                }; // hi → mid
+                let from_hi_up = Step {
+                    arc: z_hi,
+                    lo: mid,
+                    hi: st.hi,
+                    up: true,
+                }; // mid → hi
                 if st.up {
                     // lo → mid → hi: push in reverse travel order.
                     push(&mut self.stack, from_hi_up)?;
@@ -264,7 +354,15 @@ impl Query {
 
 /// Relaxes the upward arcs of `x` with `weights` unless `x` is pruned.
 #[inline]
-fn relax(cch: &Cch, weights: &[Pair], d: usize, dist: &mut [u32], pred: &mut [u32], x: u32, best: u32) {
+fn relax(
+    cch: &Cch,
+    weights: &[Pair],
+    d: usize,
+    dist: &mut [u32],
+    pred: &mut [u32],
+    x: u32,
+    best: u32,
+) {
     let dx = dist[x as usize];
     if dx >= best {
         return;

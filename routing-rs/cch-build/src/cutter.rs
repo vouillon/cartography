@@ -78,7 +78,16 @@ struct Side {
 
 impl Side {
     fn new(term: u8, n: usize, key_flip: bool) -> Self {
-        Side { term, reach_in: vec![false; n], reach_out: vec![false; n], frontier: Vec::new(), pending: Vec::new(), count: 0, dirty: false, key_flip }
+        Side {
+            term,
+            reach_in: vec![false; n],
+            reach_out: vec![false; n],
+            frontier: Vec::new(),
+            pending: Vec::new(),
+            count: 0,
+            dirty: false,
+            key_flip,
+        }
     }
 }
 
@@ -176,7 +185,11 @@ impl<'g> FlowCutter<'g> {
     }
 
     fn key(&self, side: &Side, v: u32) -> u32 {
-        if side.key_flip { (self.n as u32 - 1) - self.pos[v as usize] } else { self.pos[v as usize] }
+        if side.key_flip {
+            (self.n as u32 - 1) - self.pos[v as usize]
+        } else {
+            self.pos[v as usize]
+        }
     }
 
     /// Search in the residual network (active side as source)
@@ -210,7 +223,10 @@ impl<'g> FlowCutter<'g> {
             let v = (s / 2) as usize;
             if s & 1 == 1 {
                 // out-state: to the in-state of every neighbour.
-                let (b, e) = (self.g.first_out[v] as usize, self.g.first_out[v + 1] as usize);
+                let (b, e) = (
+                    self.g.first_out[v] as usize,
+                    self.g.first_out[v + 1] as usize,
+                );
                 for i in b..e {
                     let w = self.g.head[i];
                     if let Some(t) = self.visit(2 * w, s, st) {
@@ -227,7 +243,11 @@ impl<'g> FlowCutter<'g> {
                 // in-state of a free node: through it if it is free of flow,
                 // else back along the edge that brings its flow.
                 let f = self.flow_in[v];
-                let t = if f == NONE { 2 * v as u32 + 1 } else { 2 * f + 1 };
+                let t = if f == NONE {
+                    2 * v as u32 + 1
+                } else {
+                    2 * f + 1
+                };
                 if let Some(t) = self.visit(t, s, st) {
                     return Some(t);
                 }
@@ -249,7 +269,11 @@ impl<'g> FlowCutter<'g> {
         if side != FREE || self.stamp[ti] == st {
             return None;
         }
-        let known = if t & 1 == 1 { self.act.reach_out[w] } else { self.act.reach_in[w] };
+        let known = if t & 1 == 1 {
+            self.act.reach_out[w]
+        } else {
+            self.act.reach_in[w]
+        };
         if known {
             return None;
         }
@@ -339,7 +363,10 @@ impl<'g> FlowCutter<'g> {
         self.stats[2] += 1;
         let term = self.act.term;
         let starts: Vec<u32> = (0..self.n as u32)
-            .filter(|&v| self.side[v as usize] == term && self.g.nb(v).iter().any(|&w| self.side[w as usize] != term))
+            .filter(|&v| {
+                self.side[v as usize] == term
+                    && self.g.nb(v).iter().any(|&w| self.side[w as usize] != term)
+            })
             .collect();
         self.act.reach_in.fill(false);
         self.act.reach_out.fill(false);
@@ -445,8 +472,14 @@ impl<'g> FlowCutter<'g> {
             debug_assert!(a + flow <= n);
             let b = n - a - flow;
             let small = a.min(b) as u32;
-            if small as f64 >= min_balance * (n - flow) as f64 && better(flow as u32, small, &best) {
-                best = Some(Best { flow: flow as u32, small, term: self.act.term, time });
+            if small as f64 >= min_balance * (n - flow) as f64 && better(flow as u32, small, &best)
+            {
+                best = Some(Best {
+                    flow: flow as u32,
+                    small,
+                    term: self.act.term,
+                    time,
+                });
             }
             // No later cut can do better than flow / ((n - flow) / 2).
             if let Some(bb) = best
@@ -514,7 +547,11 @@ impl<'g> FlowCutter<'g> {
                 _ => cut.b.push(v as u32),
             }
         }
-        debug_assert_eq!(cut.sep.len(), bb.flow as usize, "separator size is not the flow");
+        debug_assert_eq!(
+            cut.sep.len(),
+            bb.flow as usize,
+            "separator size is not the flow"
+        );
         Some(cut)
     }
 }
@@ -552,14 +589,23 @@ mod tests {
     fn grid_cut_is_a_column() {
         let (w, h) = (40u32, 25u32);
         let (f, hd) = grid(w, h);
-        let g = LocalGraph { first_out: &f, head: &hd };
+        let g = LocalGraph {
+            first_out: &f,
+            head: &hd,
+        };
         // Order by x then y.
         let mut order: Vec<u32> = (0..w * h).collect();
         order.sort_by_key(|&i| (i % w, i / w));
         for init in [1, 10, 100] {
             let mut fc = FlowCutter::new(&g);
             let c = fc.run(&order, init, 0.2).expect("a cut");
-            eprintln!("init {init}: sep {} sides {} {} stats {:?}", c.sep.len(), c.a.len(), c.b.len(), fc.stats);
+            eprintln!(
+                "init {init}: sep {} sides {} {} stats {:?}",
+                c.sep.len(),
+                c.a.len(),
+                c.b.len(),
+                fc.stats
+            );
             assert_eq!(c.sep.len(), h as usize, "init {init}");
             assert!(c.a.len().min(c.b.len()) >= (w * h) as usize * 2 / 5);
             // Separates.

@@ -40,7 +40,12 @@ pub fn cch_stats(cch: &Cch) -> CchStats {
     let mut arcs_above = vec![0u64; n];
     for x in (0..n).rev() {
         let p = cch.parent[x];
-        arcs_above[x] = cch.up_arcs(x as u32).len() as u64 + if p == INVALID { 0 } else { arcs_above[p as usize] };
+        arcs_above[x] = cch.up_arcs(x as u32).len() as u64
+            + if p == INVALID {
+                0
+            } else {
+                arcs_above[p as usize]
+            };
     }
     let t = &cch.tree;
     let mut largest_child = vec![INVALID; t.len()];
@@ -82,12 +87,29 @@ impl fmt::Display for CchStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "nodes                 {}", self.nodes)?;
         writeln!(f, "original edges        {}", self.edges)?;
-        writeln!(f, "cch arcs              {} ({:.2} per node)", self.arcs, self.arcs as f64 / self.nodes.max(1) as f64)?;
+        writeln!(
+            f,
+            "cch arcs              {} ({:.2} per node)",
+            self.arcs,
+            self.arcs as f64 / self.nodes.max(1) as f64
+        )?;
         writeln!(f, "triangles             {}", self.triangles)?;
-        writeln!(f, "separator tree nodes  {} ({} leaf cells)", self.tree_nodes, self.leaves)?;
+        writeln!(
+            f,
+            "separator tree nodes  {} ({} leaf cells)",
+            self.tree_nodes, self.leaves
+        )?;
         writeln!(f, "top separator         {}", self.top_separator)?;
         writeln!(f, "elimination tree h.   {}", self.etree_height)?;
-        writeln!(f, "search space nodes    max {} avg {:.1}", self.max_search_nodes, self.avg_search_nodes)?;
-        write!(f, "search space arcs     max {} avg {:.1}", self.max_search_arcs, self.avg_search_arcs)
+        writeln!(
+            f,
+            "search space nodes    max {} avg {:.1}",
+            self.max_search_nodes, self.avg_search_nodes
+        )?;
+        write!(
+            f,
+            "search space arcs     max {} avg {:.1}",
+            self.max_search_arcs, self.avg_search_arcs
+        )
     }
 }

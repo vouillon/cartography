@@ -1,0 +1,28 @@
+(rule
+ (alias fmt)
+ (action
+  (progn
+   (run
+    cargo
+    fmt
+    --manifest-path
+    ../../routing-rs/Cargo.toml
+    --all
+    --
+    --check)
+   (run
+    cargo
+    fmt
+    --manifest-path
+    ../../tricodec-rs/Cargo.toml
+    --all
+    --
+    --check)
+   (run
+    cargo
+    fmt
+    --manifest-path
+    ../../kernels-rs/Cargo.toml
+    --all
+    --
+    --check))))

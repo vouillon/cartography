@@ -129,9 +129,16 @@ impl<'a> Router<'a> {
     /// Allocates everything for `pack`. Metrics start uncustomised.
     pub fn new(pack: Pack<'a>) -> Self {
         let tree = SnapTree::new(&pack);
-        let metrics = (0..pack.metric_count()).map(|k| Metric::new(pack.cch(k))).collect();
+        let metrics = (0..pack.metric_count())
+            .map(|k| Metric::new(pack.cch(k)))
+            .collect();
         let query = pack.cchs.iter().map(Query::new).collect();
-        let max_points = pack.shape_first.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
+        let max_points = pack
+            .shape_first
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0);
         let poly_cap = pack.shape_xy.len() / 2 + 2 * max_points + 4;
         Router {
             customized: vec![false; pack.metric_count()],
@@ -157,7 +164,12 @@ impl<'a> Router<'a> {
         let tree = SnapTree::new(&pack);
         let metrics = (0..pack.metric_count()).map(|_| Metric::empty()).collect();
         let query = pack.cchs.iter().map(Query::new).collect();
-        let max_points = pack.shape_first.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0);
+        let max_points = pack
+            .shape_first
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0);
         let poly_cap = pack.shape_xy.len() / 2 + 2 * max_points + 4;
         Router {
             customized: vec![false; pack.metric_count()],
@@ -195,8 +207,15 @@ impl<'a> Router<'a> {
 
     /// Bytes allocated by the router beyond the pack's own arrays (estimate).
     pub fn bytes(&self) -> usize {
-        (0..self.metrics.len()).map(|k| 16 * self.pack.cch(k).arc_count() + 4 * self.pack.graph.edge_count()).sum::<usize>()
-            + self.pack.cchs.iter().map(|c| 16 * c.node_count() + 24 * (c.node_count() + 2)).sum::<usize>()
+        (0..self.metrics.len())
+            .map(|k| 16 * self.pack.cch(k).arc_count() + 4 * self.pack.graph.edge_count())
+            .sum::<usize>()
+            + self
+                .pack
+                .cchs
+                .iter()
+                .map(|c| 16 * c.node_count() + 24 * (c.node_count() + 2))
+                .sum::<usize>()
             + self.tree.bytes()
             + 4 * (self.path.len() + self.polyline.len())
     }
@@ -233,7 +252,14 @@ impl<'a> Router<'a> {
         self.metrics[k].customize(self.pack.cch(k), weights)?;
         let cch = self.pack.cch(k);
         for (a, (d, &w)) in self.weights[k].iter_mut().zip(weights).enumerate() {
-            *d = if cch.edge_arc[a] == INVALID && cch.edge_dir[a] == crate::topology::DIR_NONE && !self_loop_in(cch, &self.pack, a) { INF } else { w };
+            *d = if cch.edge_arc[a] == INVALID
+                && cch.edge_dir[a] == crate::topology::DIR_NONE
+                && !self_loop_in(cch, &self.pack, a)
+            {
+                INF
+            } else {
+                w
+            };
         }
         self.customized[k] = true;
         Ok(())
@@ -254,13 +280,24 @@ impl<'a> Router<'a> {
             }
             total += l;
         }
-        if total > 0.0 { (at / total).clamp(0.0, 1.0) } else { 0.0 }
+        if total > 0.0 {
+            (at / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// Snaps `(x, y)` (frame coordinates) for metric `k` into `slot` (0 or
     /// 1), within `max_dist` (frame units); the slot is emptied when no open
     /// road is that close. Returns whether a road was found.
-    pub fn snap(&mut self, slot: usize, k: usize, x: f64, y: f64, max_dist: f64) -> Result<bool, RouteError> {
+    pub fn snap(
+        &mut self,
+        slot: usize,
+        k: usize,
+        x: f64,
+        y: f64,
+        max_dist: f64,
+    ) -> Result<bool, RouteError> {
         if slot > 1 {
             return Err(RouteError::NoSnap);
         }
@@ -268,12 +305,22 @@ impl<'a> Router<'a> {
             return Err(RouteError::BadMetric);
         }
         self.endpoints[slot] = None;
-        let max_d2 = if max_dist.is_finite() { max_dist * max_dist } else { f64::INFINITY };
+        let max_d2 = if max_dist.is_finite() {
+            max_dist * max_dist
+        } else {
+            f64::INFINITY
+        };
         let Some(snap) = self.tree.nearest(&self.pack, k, x, y, max_d2) else {
             return Ok(false);
         };
         let frac = self.fraction(snap.edge, snap.seg, snap.t);
-        self.endpoints[slot] = Some(Endpoint { qx: x, qy: y, metric: k as u32, snap, frac });
+        self.endpoints[slot] = Some(Endpoint {
+            qx: x,
+            qy: y,
+            metric: k as u32,
+            snap,
+            frac,
+        });
         Ok(true)
     }
 
@@ -301,8 +348,16 @@ impl<'a> Router<'a> {
         let mut best = (u64::from(INF), 0usize, 0usize);
         let mut route = Route::default();
         if es == et {
-            let c = if t.frac >= s.frac { part(weight(sf), t.frac - s.frac) } else { INF };
-            let c2 = if t.frac <= s.frac { part(weight(sb), s.frac - t.frac) } else { INF };
+            let c = if t.frac >= s.frac {
+                part(weight(sf), t.frac - s.frac)
+            } else {
+                INF
+            };
+            let c2 = if t.frac <= s.frac {
+                part(weight(sb), s.frac - t.frac)
+            } else {
+                INF
+            };
             // Direction 0: along the shape, 1: against it.
             if c != INF && u64::from(c) < best.0 {
                 best = (u64::from(c), 0, 0);
@@ -314,8 +369,14 @@ impl<'a> Router<'a> {
                 route.kind = Kind::Direct;
             }
         }
-        let exits = [(sv, part(weight(sf), 1.0 - s.frac)), (su, part(weight(sb), s.frac))];
-        let entries = [(tu, part(weight(tf), t.frac)), (tv, part(weight(tb), 1.0 - t.frac))];
+        let exits = [
+            (sv, part(weight(sf), 1.0 - s.frac)),
+            (su, part(weight(sb), s.frac)),
+        ];
+        let entries = [
+            (tu, part(weight(tf), t.frac)),
+            (tv, part(weight(tb), 1.0 - t.frac)),
+        ];
         let (cch, metric) = (pack.cch(k), &self.metrics[k]);
         let query = &mut self.query[pack.metric_group[k]];
         let mut last = (INVALID, INVALID);
@@ -342,7 +403,10 @@ impl<'a> Router<'a> {
             }
         }
         if best.0 >= u64::from(INF) {
-            return Ok(Route { kind: Kind::None, ..route });
+            return Ok(Route {
+                kind: Kind::None,
+                ..route
+            });
         }
         route.cost = best.0 as u32;
         if !path {
@@ -350,7 +414,10 @@ impl<'a> Router<'a> {
         }
         let len = |e: usize, x: f64| u64::from(part(pack.edge_length[e], x));
         let mut length: u64;
-        let mut out = Poly { buf: &mut self.polyline, n: 0 };
+        let mut out = Poly {
+            buf: &mut self.polyline,
+            n: 0,
+        };
         match route.kind {
             Kind::Direct => {
                 let forward = best.1 == 0;
@@ -446,7 +513,9 @@ impl<'a> Router<'a> {
 /// mapped to no arc).
 fn self_loop_in(cch: &crate::topology::Cch, pack: &Pack, a: usize) -> bool {
     let v = pack.graph.head[a];
-    pack.graph.first_out[v as usize] as usize <= a && a < pack.graph.first_out[v as usize + 1] as usize && cch.rank_of(v).is_some()
+    pack.graph.first_out[v as usize] as usize <= a
+        && a < pack.graph.first_out[v as usize + 1] as usize
+        && cch.rank_of(v).is_some()
 }
 
 /// The polyline being written, bounded by its buffer.

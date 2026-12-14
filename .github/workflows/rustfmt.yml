@@ -1,0 +1,20 @@
+name: Rust formatting
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  rustfmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.4
+          opam-install: dune
+          dune-cache: true
+      - run: opam exec -- dune build @fmt

@@ -55,13 +55,21 @@ impl Payload<'_> {
 }
 
 /// Writes a container; returns its length in bytes.
-pub fn write(w: &mut impl Write, magic: &[u8; 8], version: u32, sections: &[(&str, Payload)]) -> io::Result<usize> {
+pub fn write(
+    w: &mut impl Write,
+    magic: &[u8; 8],
+    version: u32,
+    sections: &[(&str, Payload)],
+) -> io::Result<usize> {
     let align = |x: usize| x.div_ceil(ALIGN) * ALIGN;
     let table_end = HEADER_LEN + ENTRY_LEN * sections.len();
     let mut offsets = Vec::with_capacity(sections.len());
     let mut end = table_end;
     for (name, p) in sections {
-        assert!(!name.is_empty() && name.len() <= NAME_LEN && name.is_ascii() && !name.contains('\0'), "bad section name {name:?}");
+        assert!(
+            !name.is_empty() && name.len() <= NAME_LEN && name.is_ascii() && !name.contains('\0'),
+            "bad section name {name:?}"
+        );
         let off = align(end);
         offsets.push(off);
         end = off + p.byte_len();

@@ -132,13 +132,7 @@ static SHIFT64_B: [[i64; 4]; 32] = make_shift64_table(true);
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn unpack_i64_tail(
-    words: &[u64],
-    width: usize,
-    base: i64,
-    out: &mut [i64],
-    start: usize,
-) {
+unsafe fn unpack_i64_tail(words: &[u64], width: usize, base: i64, out: &mut [i64], start: usize) {
     let len = out.len();
     if start >= len {
         return;
@@ -192,13 +186,7 @@ unsafe fn unpack_i64_tail(
 }
 
 #[inline(always)]
-unsafe fn unpack_i32_tail(
-    words: &[u64],
-    width: usize,
-    base: i64,
-    out: &mut [i32],
-    start: usize,
-) {
+unsafe fn unpack_i32_tail(words: &[u64], width: usize, base: i64, out: &mut [i32], start: usize) {
     let len = out.len();
     if start >= len {
         return;
@@ -232,9 +220,7 @@ unsafe fn unpack_i32_tail(
         }
         while bit < end_bit {
             let r = unsafe { bytes.add(bit >> 3).cast::<u64>().read_unaligned() }.to_le();
-            unsafe {
-                *out_ptr.add(k) = base.wrapping_add(((r >> (bit & 7)) & mask) as i64) as i32
-            };
+            unsafe { *out_ptr.add(k) = base.wrapping_add(((r >> (bit & 7)) & mask) as i64) as i32 };
             k += 1;
             bit += width;
         }
@@ -468,7 +454,9 @@ pub(crate) unsafe fn unpack_i32_avx2(
                     _mm256_srlv_epi32(_mm256_shuffle_epi8(raw, shuf), shifts),
                     mask,
                 );
-                unsafe { _mm256_storeu_si256(out_ptr.add(k) as *mut __m256i, _mm256_add_epi32(v, base32)) };
+                unsafe {
+                    _mm256_storeu_si256(out_ptr.add(k) as *mut __m256i, _mm256_add_epi32(v, base32))
+                };
                 k += 8;
                 p += width;
             }
@@ -547,10 +535,7 @@ pub(crate) unsafe fn unpack_i32_avx2(
                     mask,
                 );
                 unsafe {
-                    _mm256_storeu_si256(
-                        out_ptr.add(k) as *mut __m256i,
-                        _mm256_add_epi32(v, base32),
-                    )
+                    _mm256_storeu_si256(out_ptr.add(k) as *mut __m256i, _mm256_add_epi32(v, base32))
                 };
                 k += 8;
                 p += width;
@@ -590,10 +575,7 @@ pub(crate) unsafe fn unpack_i32_avx2(
         while k + 8 <= len && p + 32 <= nbytes {
             let v = unsafe { _mm256_loadu_si256(bytes.add(p) as *const __m256i) };
             unsafe {
-                _mm256_storeu_si256(
-                    out_ptr.add(k) as *mut __m256i,
-                    _mm256_add_epi32(v, base32),
-                )
+                _mm256_storeu_si256(out_ptr.add(k) as *mut __m256i, _mm256_add_epi32(v, base32))
             };
             k += 8;
             p += 32;
@@ -628,10 +610,7 @@ pub(crate) unsafe fn unpack_i64_avx2(
         while k + 4 <= len {
             let v = unsafe { _mm256_loadu_si256(words_ptr.add(k) as *const __m256i) };
             unsafe {
-                _mm256_storeu_si256(
-                    out_ptr.add(k) as *mut __m256i,
-                    _mm256_add_epi64(v, base64),
-                )
+                _mm256_storeu_si256(out_ptr.add(k) as *mut __m256i, _mm256_add_epi64(v, base64))
             };
             k += 4;
         }
@@ -793,7 +772,9 @@ pub(crate) unsafe fn unpack_delta_i32_checked_avx2(
         return 1;
     }
     if !delta_block_guaranteed_i32(width, base, acc, len) {
-        return unsafe { unpack_delta_i32_checked_scalar(words_ptr, width, base, acc, out_ptr, len) };
+        return unsafe {
+            unpack_delta_i32_checked_scalar(words_ptr, width, base, acc, out_ptr, len)
+        };
     }
     // Every intermediate & final running sum is guaranteed to stay in [i32::MIN, i32::MAX].
     if width == 0 {
@@ -952,11 +933,7 @@ pub(crate) unsafe fn unpack_delta_i32_checked_avx2(
 
     if k < len {
         let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, len) };
-        let mut a = if k == 0 {
-            acc as i32
-        } else {
-            out[k - 1]
-        };
+        let mut a = if k == 0 { acc as i32 } else { out[k - 1] };
         unsafe { unpack_i32_tail(words, width, base, out, k) };
         for idx in k..len {
             a = a.wrapping_add(out[idx]);
@@ -1008,7 +985,10 @@ unsafe fn store_8_packed_u32_avx2(
         };
         unsafe {
             dst_bytes.add(p).cast::<u64>().write_unaligned(lo64.to_le());
-            dst_bytes.add(p + 8).cast::<u64>().write_unaligned(hi64.to_le());
+            dst_bytes
+                .add(p + 8)
+                .cast::<u64>()
+                .write_unaligned(hi64.to_le());
         }
     } else if width <= 21 {
         let even = _mm256_and_si256(v, lo32_mask);
@@ -1023,8 +1003,14 @@ unsafe fn store_8_packed_u32_avx2(
             | ((tmp[3] as u128) << (3 * w2));
         let hi64 = tmp[3] >> (128 - 3 * w2);
         unsafe {
-            dst_bytes.add(p).cast::<u128>().write_unaligned(lo128.to_le());
-            dst_bytes.add(p + 16).cast::<u64>().write_unaligned(hi64.to_le());
+            dst_bytes
+                .add(p)
+                .cast::<u128>()
+                .write_unaligned(lo128.to_le());
+            dst_bytes
+                .add(p + 16)
+                .cast::<u64>()
+                .write_unaligned(hi64.to_le());
         }
     } else if width <= 31 {
         let even = _mm256_and_si256(v, lo32_mask);
@@ -1034,11 +1020,16 @@ unsafe fn store_8_packed_u32_avx2(
         unsafe { _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, pairs) };
         let w2 = 2 * width;
         let lo128 = (tmp[0] as u128) | ((tmp[1] as u128) << w2) | ((tmp[2] as u128) << (2 * w2));
-        let hi128 =
-            ((tmp[2] as u128) >> (128 - 2 * w2)) | ((tmp[3] as u128) << (3 * w2 - 128));
+        let hi128 = ((tmp[2] as u128) >> (128 - 2 * w2)) | ((tmp[3] as u128) << (3 * w2 - 128));
         unsafe {
-            dst_bytes.add(p).cast::<u128>().write_unaligned(lo128.to_le());
-            dst_bytes.add(p + 16).cast::<u128>().write_unaligned(hi128.to_le());
+            dst_bytes
+                .add(p)
+                .cast::<u128>()
+                .write_unaligned(lo128.to_le());
+            dst_bytes
+                .add(p + 16)
+                .cast::<u128>()
+                .write_unaligned(hi128.to_le());
         }
     } else {
         unsafe { _mm256_storeu_si256(dst_bytes.add(p) as *mut __m256i, v) };
@@ -1195,10 +1186,8 @@ pub(crate) unsafe fn pack_deltas_i32_avx2(
             while k + 8 <= count && p + margin <= nbytes {
                 let v0 = unsafe { _mm256_loadu_si256(src_ptr.add(k) as *const __m256i) };
                 let v1 = unsafe { _mm256_loadu_si256(src_ptr.add(k + 1) as *const __m256i) };
-                let v = _mm256_and_si256(
-                    _mm256_sub_epi32(_mm256_sub_epi32(v1, v0), base32),
-                    mask32,
-                );
+                let v =
+                    _mm256_and_si256(_mm256_sub_epi32(_mm256_sub_epi32(v1, v0), base32), mask32);
                 unsafe { store_8_packed_u32_avx2(v, width, sh1, sh2, lo32_mask, dst_bytes, p) };
                 k += 8;
                 p += width;
@@ -1263,10 +1252,7 @@ pub(crate) unsafe fn pack_i64_avx2(
         while i + 4 <= len {
             let v = unsafe { _mm256_loadu_si256(src_ptr.add(i) as *const __m256i) };
             unsafe {
-                _mm256_storeu_si256(
-                    dst_ptr.add(i) as *mut __m256i,
-                    _mm256_sub_epi64(v, base64),
-                )
+                _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, _mm256_sub_epi64(v, base64))
             };
             i += 4;
         }
@@ -1528,7 +1514,11 @@ pub(crate) unsafe fn page_plan_i32_avx2(
     let mut overall_min = src[0];
     let mut overall_max = src[0];
     let limit = len / 2;
-    let mut runs = if runs_allowed != 0 && len > 1 { 1usize } else { 0usize };
+    let mut runs = if runs_allowed != 0 && len > 1 {
+        1usize
+    } else {
+        0usize
+    };
 
     for b in 0..nb_frame {
         let p = b * PAGE_MINIBLOCK;
@@ -1552,7 +1542,8 @@ pub(crate) unsafe fn page_plan_i32_avx2(
                 let mut i = 8usize;
                 while i < PAGE_MINIBLOCK {
                     let v0 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i) as *const __m256i) };
-                    let v1 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
+                    let v1 =
+                        unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
                     vmin = _mm256_min_epi32(vmin, v0);
                     vmax = _mm256_max_epi32(vmax, v0);
                     let d = _mm256_sub_epi32(v1, v0);
@@ -1565,7 +1556,8 @@ pub(crate) unsafe fn page_plan_i32_avx2(
                 let mut i = 8usize;
                 while i < PAGE_MINIBLOCK {
                     let v0 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i) as *const __m256i) };
-                    let v1 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
+                    let v1 =
+                        unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
                     vmin = _mm256_min_epi32(vmin, v0);
                     vmax = _mm256_max_epi32(vmax, v0);
                     let d = _mm256_sub_epi32(v1, v0);
@@ -1593,7 +1585,8 @@ pub(crate) unsafe fn page_plan_i32_avx2(
             let span_mn = mn32.min(next_v) as i64;
             let span_mx = mx32.max(next_v) as i64;
             let (dmn, dmx) = if span_mx - span_mn <= i32::MAX as i64 {
-                (unsafe { hmin_i32(dmin) } as i64, unsafe { hmax_i32(dmax) } as i64)
+                (unsafe { hmin_i32(dmin) } as i64, unsafe { hmax_i32(dmax) }
+                    as i64)
             } else {
                 let d0 = (src[p + 1] as i64) - (src[p] as i64);
                 let mut lo = d0;
@@ -1702,7 +1695,11 @@ pub(crate) unsafe fn page_plan_i64_avx2(
     let mut overall_min = src[0];
     let mut overall_max = src[0];
     let limit = len / 2;
-    let mut runs = if runs_allowed != 0 && len > 1 { 1usize } else { 0usize };
+    let mut runs = if runs_allowed != 0 && len > 1 {
+        1usize
+    } else {
+        0usize
+    };
 
     for b in 0..nb_frame {
         let p = b * PAGE_MINIBLOCK;
@@ -1725,7 +1722,8 @@ pub(crate) unsafe fn page_plan_i64_avx2(
                 let mut i = 4usize;
                 while i < PAGE_MINIBLOCK {
                     let v0 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i) as *const __m256i) };
-                    let v1 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
+                    let v1 =
+                        unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
                     vmin = unsafe { min_i64x4(vmin, v0) };
                     vmax = unsafe { max_i64x4(vmax, v0) };
                     let d = _mm256_sub_epi64(v1, v0);
@@ -1738,7 +1736,8 @@ pub(crate) unsafe fn page_plan_i64_avx2(
                 let mut i = 4usize;
                 while i < PAGE_MINIBLOCK {
                     let v0 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i) as *const __m256i) };
-                    let v1 = unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
+                    let v1 =
+                        unsafe { _mm256_loadu_si256(src_ptr.add(p + i + 1) as *const __m256i) };
                     vmin = unsafe { min_i64x4(vmin, v0) };
                     vmax = unsafe { max_i64x4(vmax, v0) };
                     let d = _mm256_sub_epi64(v1, v0);
@@ -2232,11 +2231,7 @@ unsafe fn copy_i64_to_tagged_ints_avx2(src: *const i64, dst: *mut i64, len: usiz
 
 /// Copies `len` `i32` values into OCaml tagged `int` slots (`(v << 1) | 1`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn osmk_copy_i32_to_tagged_ints(
-    src: *const i32,
-    dst: *mut i64,
-    len: usize,
-) {
+pub unsafe extern "C" fn osmk_copy_i32_to_tagged_ints(src: *const i32, dst: *mut i64, len: usize) {
     if len == 0 {
         return;
     }
@@ -2253,11 +2248,7 @@ pub unsafe extern "C" fn osmk_copy_i32_to_tagged_ints(
 
 /// Copies `len` `i64` values into OCaml tagged `int` slots (`(v << 1) | 1`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn osmk_copy_i64_to_tagged_ints(
-    src: *const i64,
-    dst: *mut i64,
-    len: usize,
-) {
+pub unsafe extern "C" fn osmk_copy_i64_to_tagged_ints(src: *const i64, dst: *mut i64, len: usize) {
     if len == 0 {
         return;
     }
@@ -2316,11 +2307,7 @@ pub unsafe extern "C" fn osmk_try_copy_tagged_ints_to_i32(
 
 /// Copies `len` OCaml tagged `int` values into `i64` slots.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn osmk_copy_tagged_ints_to_i64(
-    src: *const i64,
-    dst: *mut i64,
-    len: usize,
-) {
+pub unsafe extern "C" fn osmk_copy_tagged_ints_to_i64(src: *const i64, dst: *mut i64, len: usize) {
     let mut k = 0usize;
     while k + 4 <= len {
         unsafe {
@@ -2342,7 +2329,9 @@ mod tests {
     use super::*;
 
     fn lcg(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state
     }
 
@@ -2387,7 +2376,9 @@ mod tests {
             return;
         }
         let mut rng = 0x1234_5678_9abc_def0u64;
-        let lens = [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 256];
+        let lens = [
+            0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 256,
+        ];
         for &len in &lens {
             for width in 0..=64usize {
                 let mask: u64 = if width == 0 {
@@ -2420,7 +2411,10 @@ mod tests {
                 unsafe {
                     pack_i64_avx2(src64.as_ptr(), len, base64, width, got_words.as_mut_ptr());
                 }
-                assert_eq!(got_words, expected_words, "pack_i64 mismatch len={len} w={width}");
+                assert_eq!(
+                    got_words, expected_words,
+                    "pack_i64 mismatch len={len} w={width}"
+                );
 
                 let mut out64 = vec![0i64; len];
                 unsafe {
@@ -2445,7 +2439,10 @@ mod tests {
                     unsafe {
                         pack_i32_avx2(src32.as_ptr(), len, base32, width, got_w32.as_mut_ptr());
                     }
-                    assert_eq!(got_w32, expected_w32, "pack_i32 mismatch len={len} w={width}");
+                    assert_eq!(
+                        got_w32, expected_w32,
+                        "pack_i32 mismatch len={len} w={width}"
+                    );
 
                     let mut out32 = vec![0i32; len];
                     unsafe {
@@ -2558,16 +2555,35 @@ mod tests {
                     .map(|i| match pattern {
                         0 => lcg(&mut rng) as i32,
                         1 => ((i / 5) as i32) * 17,
-                        2 => if i % 2 == 0 { i32::MIN } else { i32::MAX },
+                        2 => {
+                            if i % 2 == 0 {
+                                i32::MIN
+                            } else {
+                                i32::MAX
+                            }
+                        }
                         _ => 42,
                     })
                     .collect();
                 let nb_f = len.div_ceil(PAGE_MINIBLOCK);
-                let nb_d = if len > 1 { (len - 1).div_ceil(PAGE_MINIBLOCK) } else { 0 };
-                let (mut fb1, mut fw1, mut db1, mut dw1, mut st1) =
-                    (vec![0i64; nb_f], vec![0u8; nb_f], vec![0i64; nb_d], vec![0u8; nb_d], [0i64; 5]);
-                let (mut fb2, mut fw2, mut db2, mut dw2) =
-                    (vec![0i64; nb_f], vec![0u8; nb_f], vec![0i64; nb_d], vec![0u8; nb_d]);
+                let nb_d = if len > 1 {
+                    (len - 1).div_ceil(PAGE_MINIBLOCK)
+                } else {
+                    0
+                };
+                let (mut fb1, mut fw1, mut db1, mut dw1, mut st1) = (
+                    vec![0i64; nb_f],
+                    vec![0u8; nb_f],
+                    vec![0i64; nb_d],
+                    vec![0u8; nb_d],
+                    [0i64; 5],
+                );
+                let (mut fb2, mut fw2, mut db2, mut dw2) = (
+                    vec![0i64; nb_f],
+                    vec![0u8; nb_f],
+                    vec![0i64; nb_d],
+                    vec![0u8; nb_d],
+                );
                 unsafe {
                     page_plan_i32_avx2(
                         data32.as_ptr(),
@@ -2624,7 +2640,11 @@ mod tests {
                     }
                 }
                 let st2 = [fc, dc, runs as i64, omin as i64, omax as i64];
-                assert_eq!((&fb1, &fw1, &db1, &dw1, st1), (&fb2, &fw2, &db2, &dw2, st2), "plan_i32 len={len} pat={pattern}");
+                assert_eq!(
+                    (&fb1, &fw1, &db1, &dw1, st1),
+                    (&fb2, &fw2, &db2, &dw2, st2),
+                    "plan_i32 len={len} pat={pattern}"
+                );
 
                 // Same for i64
                 let data64: Vec<i64> = data32.iter().map(|&x| (x as i64) * 3).collect();
@@ -2672,7 +2692,11 @@ mod tests {
                     dc64 += 2 + ((m * dw).div_ceil(64) as i64);
                 }
                 let st2 = [fc64, dc64, runs as i64, omin64, omax64];
-                assert_eq!((&fb1, &fw1, &db1, &dw1, st1), (&fb2, &fw2, &db2, &dw2, st2), "plan_i64 len={len} pat={pattern}");
+                assert_eq!(
+                    (&fb1, &fw1, &db1, &dw1, st1),
+                    (&fb2, &fw2, &db2, &dw2, st2),
+                    "plan_i64 len={len} pat={pattern}"
+                );
             }
         }
     }

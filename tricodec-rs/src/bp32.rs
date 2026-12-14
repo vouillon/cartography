@@ -87,7 +87,11 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     /// A reader of `count` values from the whole of `bytes`.
     pub fn new(bytes: &'a [u8], count: usize) -> Self {
-        Reader { bytes, at: 0, left: count }
+        Reader {
+            bytes,
+            at: 0,
+            left: count,
+        }
     }
 
     /// Values still to read.
@@ -100,7 +104,11 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn block(&mut self, out: &mut [u32; 32]) -> Result<usize, Error> {
         if self.left == 0 {
-            return if self.at == self.bytes.len() { Ok(0) } else { Err(Error::Mismatch) };
+            return if self.at == self.bytes.len() {
+                Ok(0)
+            } else {
+                Err(Error::Mismatch)
+            };
         }
         let bytes = self.bytes;
         let bw = *bytes.get(self.at).ok_or(Error::Varint)? as u32;
@@ -291,7 +299,8 @@ pub mod simd {
             // Values 8g .. 8g+3 start at byte g * bw; 8g+4 .. 8g+7 at g * bw + b1
             // (`3 * 25 + 12 + 16 < WINDOW`).
             let a = g * bw;
-            for (off, idx, mul, slot) in [(a, p.i0, p.m0, 8 * g), (a + p.b1, p.i1, p.m1, 8 * g + 4)] {
+            for (off, idx, mul, slot) in [(a, p.i0, p.m0, 8 * g), (a + p.b1, p.i1, p.m1, 8 * g + 4)]
+            {
                 let v = v128_and(lanes(w, off, idx, mul), p.mask);
                 let dst: &mut [u32; 4] = (&mut out[slot..slot + 4]).try_into().unwrap();
                 // SAFETY: `dst` is 16 writable bytes.

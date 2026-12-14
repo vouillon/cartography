@@ -53,12 +53,12 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+pub mod bp32;
 pub mod chunk;
+pub mod chunk_v3;
 pub mod container;
 pub mod decode;
 pub mod ffi;
-pub mod bp32;
-pub mod chunk_v3;
 pub mod rice;
 
 pub use chunk::Chunk;
@@ -142,6 +142,11 @@ impl Error {
 /// [`Chunk::index_count`].
 ///
 /// `out` must be aligned on the index size ([`Error::Output`] otherwise).
-pub fn decode(chunk: &[u8], out: &mut [u8], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+pub fn decode(
+    chunk: &[u8],
+    out: &mut [u8],
+    walk: &mut [u32],
+    stack: &mut [u32],
+) -> Result<usize, Error> {
     Chunk::parse(chunk)?.decode_bytes(out, walk, stack)
 }

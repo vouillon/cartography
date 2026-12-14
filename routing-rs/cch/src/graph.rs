@@ -52,7 +52,12 @@ pub struct Graph<'a> {
 
 impl Graph<'static> {
     /// Builds an owned graph from its arrays, checking them.
-    pub fn new(first_out: Vec<u32>, head: Vec<u32>, lon: Vec<i32>, lat: Vec<i32>) -> Result<Self, Error> {
+    pub fn new(
+        first_out: Vec<u32>,
+        head: Vec<u32>,
+        lon: Vec<i32>,
+        lat: Vec<i32>,
+    ) -> Result<Self, Error> {
         let g = Graph {
             first_out: Cow::Owned(first_out),
             head: Cow::Owned(head),
@@ -67,7 +72,12 @@ impl Graph<'static> {
     /// Builds an owned graph from an edge list `(tail, head)`; edge ids
     /// follow the order of a stable sort by tail. Returns the graph and,
     /// for each input edge, its edge id.
-    pub fn from_edges(n: usize, edges: &[(u32, u32)], lon: Vec<i32>, lat: Vec<i32>) -> Result<(Self, Vec<u32>), Error> {
+    pub fn from_edges(
+        n: usize,
+        edges: &[(u32, u32)],
+        lon: Vec<i32>,
+        lat: Vec<i32>,
+    ) -> Result<(Self, Vec<u32>), Error> {
         let mut first_out = alloc::vec![0u32; n + 1];
         for &(u, v) in edges {
             if u as usize >= n || v as usize >= n {
@@ -111,14 +121,20 @@ impl<'a> Graph<'a> {
     pub fn tails(&self) -> Vec<u32> {
         let mut t = Vec::with_capacity(self.edge_count());
         for u in 0..self.node_count() {
-            t.extend(core::iter::repeat_n(u as u32, self.out_edges(u as u32).len()));
+            t.extend(core::iter::repeat_n(
+                u as u32,
+                self.out_edges(u as u32).len(),
+            ));
         }
         t
     }
 
     /// Edge attribute by name (without the `edge:` prefix).
     pub fn attr(&self, name: &str) -> Option<&[u32]> {
-        self.attrs.iter().find(|(n, _)| n == name).map(|(_, a)| &**a)
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| &**a)
     }
 
     /// Adds or replaces an edge attribute.
@@ -126,7 +142,11 @@ impl<'a> Graph<'a> {
         if values.len() != self.edge_count() {
             return Err(Error::Invalid("attribute length differs from edge count"));
         }
-        if name.is_empty() || name.len() + ATTR_PREFIX.len() > crate::flat::NAME_LEN || !name.is_ascii() || name.contains('\0') {
+        if name.is_empty()
+            || name.len() + ATTR_PREFIX.len() > crate::flat::NAME_LEN
+            || !name.is_ascii()
+            || name.contains('\0')
+        {
             return Err(Error::Invalid("attribute name"));
         }
         match self.attrs.iter_mut().find(|(n, _)| n == name) {
@@ -182,7 +202,13 @@ impl<'a> Graph<'a> {
                 attrs.push((String::from(name), crate::flat::u32_view(s.bytes)));
             }
         }
-        let g = Graph { first_out, head, lon, lat, attrs };
+        let g = Graph {
+            first_out,
+            head,
+            lon,
+            lat,
+            attrs,
+        };
         g.validate()?;
         Ok(g)
     }
@@ -190,7 +216,10 @@ impl<'a> Graph<'a> {
     /// Serialises the graph.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new(MAGIC, VERSION);
-        w.u32s("first_out", &self.first_out).u32s("head", &self.head).i32s("lon", &self.lon).i32s("lat", &self.lat);
+        w.u32s("first_out", &self.first_out)
+            .u32s("head", &self.head)
+            .i32s("lon", &self.lon)
+            .i32s("lat", &self.lat);
         for (name, a) in &self.attrs {
             let mut full = String::from(ATTR_PREFIX);
             full.push_str(name);
@@ -206,7 +235,11 @@ impl<'a> Graph<'a> {
             head: Cow::Owned(self.head.into_owned()),
             lon: Cow::Owned(self.lon.into_owned()),
             lat: Cow::Owned(self.lat.into_owned()),
-            attrs: self.attrs.into_iter().map(|(n, a)| (n, Cow::Owned(a.into_owned()))).collect(),
+            attrs: self
+                .attrs
+                .into_iter()
+                .map(|(n, a)| (n, Cow::Owned(a.into_owned())))
+                .collect(),
         }
     }
 }

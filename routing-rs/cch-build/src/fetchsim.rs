@@ -72,7 +72,17 @@ impl<'a> Sim<'a> {
         let (b, l) = boxed(manifest);
         let r = CellRouter::new(b, l).expect("manifest");
         let cells = r.manifest().cells();
-        Sim { chunks, r, gap, requests: 0, bytes: manifest.len() as u64, cause: vec![None; cells], last: None, custom_s: 0.0, peak_bytes: 0 }
+        Sim {
+            chunks,
+            r,
+            gap,
+            requests: 0,
+            bytes: manifest.len() as u64,
+            cause: vec![None; cells],
+            last: None,
+            custom_s: 0.0,
+            peak_bytes: 0,
+        }
     }
 
     /// Customises metric `k`, timed.
@@ -87,7 +97,11 @@ impl<'a> Sim<'a> {
     /// when at most `gap` apart; loaded geometry first, then skeletons,
     /// cells, defaults.
     pub fn fetch(&mut self, chunks: &[u32]) {
-        let mut todo: Vec<u32> = chunks.iter().copied().filter(|&c| !self.r.is_loaded(c as usize)).collect();
+        let mut todo: Vec<u32> = chunks
+            .iter()
+            .copied()
+            .filter(|&c| !self.r.is_loaded(c as usize))
+            .collect();
         todo.sort_unstable_by_key(|&c| self.r.manifest().range(c as usize).0);
         todo.dedup();
         let mut end = None::<u64>;
@@ -133,7 +147,10 @@ impl<'a> Sim<'a> {
         for &c in cells {
             self.cause[c as usize].get_or_insert(cause);
         }
-        let parts: Vec<usize> = cells.iter().map(|&c| self.r.manifest().cell_part(c as usize)).collect();
+        let parts: Vec<usize> = cells
+            .iter()
+            .map(|&c| self.r.manifest().cell_part(c as usize))
+            .collect();
         self.fetch_parts(&parts);
     }
 
@@ -160,10 +177,17 @@ impl<'a> Sim<'a> {
     /// The cells of the group of `k` whose box meets the endpoints' box
     /// grown by a quarter of its diagonal and 500 units (strict mode).
     pub fn around_endpoints(&self, k: usize) -> Vec<u32> {
-        let (Some(a), Some(b)) = (self.r.endpoints[0], self.r.endpoints[1]) else { return Vec::new() };
+        let (Some(a), Some(b)) = (self.r.endpoints[0], self.r.endpoints[1]) else {
+            return Vec::new();
+        };
         let (ax, ay, bx, by) = (a.snap.x, a.snap.y, b.snap.x, b.snap.y);
         let m = 500.0 + 0.25 * (ax - bx).hypot(ay - by);
-        let (x0, y0, x1, y1) = (ax.min(bx) - m, ay.min(by) - m, ax.max(bx) + m, ay.max(by) + m);
+        let (x0, y0, x1, y1) = (
+            ax.min(bx) - m,
+            ay.min(by) - m,
+            ax.max(bx) + m,
+            ay.max(by) + m,
+        );
         let mf = self.r.manifest();
         let g = self.r.group_of(k);
         let first = mf.group_info(g, GROUP_FIRST_CELL) as usize;
@@ -173,7 +197,9 @@ impl<'a> Sim<'a> {
                     let (b0, b1, b2, b3) = (bb[0] as f64, bb[1] as f64, bb[2] as f64, bb[3] as f64);
                     b0 <= b2 && b0 <= x1 && b2 >= x0 && b1 <= y1 && b3 >= y0
                 };
-                !self.r.part_loaded(mf.cell_part(c)) && meets(&mf.cell_bbox[4 * c..4 * c + 4]) && mf.boxes_of(c).chunks_exact(4).any(meets)
+                !self.r.part_loaded(mf.cell_part(c))
+                    && meets(&mf.cell_bbox[4 * c..4 * c + 4])
+                    && mf.boxes_of(c).chunks_exact(4).any(meets)
             })
             .map(|c| c as u32)
             .collect()
@@ -230,10 +256,14 @@ impl<'a> Sim<'a> {
         let mf = self.r.manifest();
         let (b, e) = mf.range(mf.part_chunk[p] as usize);
         let grp = mf.part_group[p] as usize;
-        let g: u64 = mf.geoms_of(p).iter().map(|&q| {
-            let (b, e) = mf.range(mf.geom_chunk_of(q as usize, grp).expect("copy"));
-            e - b
-        }).sum();
+        let g: u64 = mf
+            .geoms_of(p)
+            .iter()
+            .map(|&q| {
+                let (b, e) = mf.range(mf.geom_chunk_of(q as usize, grp).expect("copy"));
+                e - b
+            })
+            .sum();
         e - b + g
     }
 }

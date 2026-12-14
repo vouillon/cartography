@@ -33,14 +33,22 @@ impl Runtime {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             ffi::rt_open(p, bytes.len())
         };
-        if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+        if h.is_null() {
+            Err(ffi::rt_error())
+        } else {
+            Ok(Runtime { h })
+        }
     }
 
     /// Opens bytes that live for the rest of the program (a mapped file never
     /// unmapped) in place: [`Runtime::open`] without its copy (`rt_open_static`).
     pub fn open_static(bytes: &'static [u8]) -> Result<Self, i32> {
         let h = ffi::rt_open_static(bytes);
-        if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+        if h.is_null() {
+            Err(ffi::rt_error())
+        } else {
+            Ok(Runtime { h })
+        }
     }
 
     /// Opens a cell pack's manifest (`rt_cells_open`).
@@ -51,7 +59,11 @@ impl Runtime {
         }
         // SAFETY: `p` holds the bytes; `rt_cells_open` takes it.
         let h = unsafe { ffi::rt_cells_open(p, manifest.len()) };
-        if h.is_null() { Err(ffi::rt_error()) } else { Ok(Runtime { h }) }
+        if h.is_null() {
+            Err(ffi::rt_error())
+        } else {
+            Ok(Runtime { h })
+        }
     }
 
     /// `rt_cells_load` of a chunk.
@@ -78,7 +90,11 @@ impl Runtime {
         let n = self.out()[ffi::OUT_NEED_COUNT] as usize;
         // SAFETY: open cell handle; the list has at least `n` entries.
         let p = unsafe { ffi::rt_cells_needed(self.h) };
-        if p.is_null() || n == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(p, n) }.to_vec() }
+        if p.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { core::slice::from_raw_parts(p, n) }.to_vec()
+        }
     }
 
     /// The result record.

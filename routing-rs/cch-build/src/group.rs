@@ -12,7 +12,9 @@ use std::borrow::Cow;
 pub fn open_arcs(g: &Graph, names: &[&str]) -> Result<Vec<bool>, String> {
     let mut keep = vec![false; g.edge_count()];
     for name in names {
-        let w = g.attr(name).ok_or_else(|| format!("no edge attribute {name}"))?;
+        let w = g
+            .attr(name)
+            .ok_or_else(|| format!("no edge attribute {name}"))?;
         for (k, &x) in keep.iter_mut().zip(w.iter()) {
             *k |= x != INF;
         }
@@ -27,7 +29,8 @@ pub fn open_arcs(g: &Graph, names: &[&str]) -> Result<Vec<bool>, String> {
 pub fn subgraph(g: &Graph, keep: &[bool]) -> (Graph<'static>, Vec<u32>, Vec<u32>) {
     let (mut sub, vertex, arc) = subgraph_topology(g, keep);
     for (name, a) in &g.attrs {
-        sub.set_attr(name, arc.iter().map(|&x| a[x as usize]).collect()).expect("attribute");
+        sub.set_attr(name, arc.iter().map(|&x| a[x as usize]).collect())
+            .expect("attribute");
     }
     (sub, vertex, arc)
 }
@@ -47,11 +50,21 @@ pub fn subgraph_topology(g: &Graph, keep: &[bool]) -> (Graph<'static>, Vec<u32>,
     for (i, &u) in vertex.iter().enumerate() {
         local[u as usize] = i as u32;
     }
-    let arc: Vec<u32> = (0..g.edge_count() as u32).filter(|&a| keep[a as usize]).collect();
+    let arc: Vec<u32> = (0..g.edge_count() as u32)
+        .filter(|&a| keep[a as usize])
+        .collect();
     // Arcs are grouped by tail in increasing order in the whole graph, and
     // local vertex ids increase with global ones: the stable sort of
     // `from_edges` keeps the arcs in this order (local arc i = arc[i]).
-    let edges: Vec<(u32, u32)> = arc.iter().map(|&a| (local[tails[a as usize] as usize], local[g.head[a as usize] as usize])).collect();
+    let edges: Vec<(u32, u32)> = arc
+        .iter()
+        .map(|&a| {
+            (
+                local[tails[a as usize] as usize],
+                local[g.head[a as usize] as usize],
+            )
+        })
+        .collect();
     let lon = vertex.iter().map(|&u| g.lon[u as usize]).collect();
     let lat = vertex.iter().map(|&u| g.lat[u as usize]).collect();
     drop((tails, used, local));
@@ -94,8 +107,16 @@ pub fn expand(sub: Cch<'static>, vertex: &[u32], arc: &[u32], n: usize, m: usize
 
 /// Builds the topology of the arcs open to some profile of `names` (all
 /// arcs when `names` is empty), in the whole graph's ids.
-pub fn build_group(g: &Graph, names: &[&str], cfg: &OrderConfig) -> Result<(Cch<'static>, BuildTimes), String> {
-    let keep = if names.is_empty() { vec![true; g.edge_count()] } else { open_arcs(g, names)? };
+pub fn build_group(
+    g: &Graph,
+    names: &[&str],
+    cfg: &OrderConfig,
+) -> Result<(Cch<'static>, BuildTimes), String> {
+    let keep = if names.is_empty() {
+        vec![true; g.edge_count()]
+    } else {
+        open_arcs(g, names)?
+    };
     if keep.iter().all(|&k| k) {
         return Ok(build(g, cfg));
     }
@@ -103,5 +124,8 @@ pub fn build_group(g: &Graph, names: &[&str], cfg: &OrderConfig) -> Result<(Cch<
     drop(keep);
     let (cch, t) = build(&sub, cfg);
     drop(sub);
-    Ok((expand(cch, &vertex, &arc, g.node_count(), g.edge_count()), t))
+    Ok((
+        expand(cch, &vertex, &arc, g.node_count(), g.edge_count()),
+        t,
+    ))
 }

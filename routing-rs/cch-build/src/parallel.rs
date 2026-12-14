@@ -27,7 +27,11 @@ pub fn plan(cch: &Cch, tasks: usize, min_size: u32) -> (Vec<(u32, u32)>, Vec<(u3
     let mut open: Vec<u32> = vec![0];
     let mut top: Vec<(u32, u32)> = Vec::new();
     loop {
-        let Some((k, &big)) = open.iter().enumerate().filter(|(_, i)| !children[**i as usize].is_empty()).max_by_key(|(_, i)| (size(**i), u32::MAX - **i))
+        let Some((k, &big)) = open
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| !children[**i as usize].is_empty())
+            .max_by_key(|(_, i)| (size(**i), u32::MAX - **i))
         else {
             break;
         };
@@ -40,7 +44,11 @@ pub fn plan(cch: &Cch, tasks: usize, min_size: u32) -> (Vec<(u32, u32)>, Vec<(u3
             top.push((t.own_begin[big as usize], t.end[big as usize]));
         }
     }
-    let mut ranges: Vec<(u32, u32)> = open.iter().map(|&i| (t.begin[i as usize], t.end[i as usize])).filter(|r| r.0 < r.1).collect();
+    let mut ranges: Vec<(u32, u32)> = open
+        .iter()
+        .map(|&i| (t.begin[i as usize], t.end[i as usize]))
+        .filter(|r| r.0 < r.1)
+        .collect();
     ranges.sort_unstable();
     top.sort_unstable();
     (ranges, top)
@@ -48,7 +56,12 @@ pub fn plan(cch: &Cch, tasks: usize, min_size: u32) -> (Vec<(u32, u32)>, Vec<(u3
 
 /// Customises `metric` for `weights` with `threads` threads (see the module
 /// documentation). Same result as [`Metric::customize`].
-pub fn customize(cch: &Cch, metric: &mut Metric, weights: &[u32], threads: usize) -> Result<(), Error> {
+pub fn customize(
+    cch: &Cch,
+    metric: &mut Metric,
+    weights: &[u32],
+    threads: usize,
+) -> Result<(), Error> {
     if threads <= 1 {
         return metric.customize(cch, weights);
     }
@@ -59,11 +72,15 @@ pub fn customize(cch: &Cch, metric: &mut Metric, weights: &[u32], threads: usize
     let (w, how, node_arc) = metric.parts_mut();
     {
         // Disjoint arc slices, one per range.
-        let mut slices: Vec<Mutex<Option<(u32, u32, usize, &mut [Pair], &mut [[How; 2]])>>> = Vec::new();
+        let mut slices: Vec<Mutex<Option<(u32, u32, usize, &mut [Pair], &mut [[How; 2]])>>> =
+            Vec::new();
         let (mut wr, mut hr): (&mut [Pair], &mut [[How; 2]]) = (&mut w[..], &mut how[..]);
         let mut at = 0usize;
         for &(b, e) in &ranges {
-            let (ab, ae) = (cch.up_first_out[b as usize] as usize, cch.up_first_out[e as usize] as usize);
+            let (ab, ae) = (
+                cch.up_first_out[b as usize] as usize,
+                cch.up_first_out[e as usize] as usize,
+            );
             let (_, rest) = std::mem::take(&mut wr).split_at_mut(ab - at);
             let (mine, rest) = rest.split_at_mut(ae - ab);
             wr = rest;
@@ -88,8 +105,11 @@ pub fn customize(cch: &Cch, metric: &mut Metric, weights: &[u32], threads: usize
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&i) = todo.get(k) else { break };
-                        let Some((b, e, ab, ws, hs)) = slices[i].lock().unwrap().take() else { continue };
-                        if let Err(err) = relax::<false>(&up, b..e, ab, ws, hs, &mut scratch, |z| z) {
+                        let Some((b, e, ab, ws, hs)) = slices[i].lock().unwrap().take() else {
+                            continue;
+                        };
+                        if let Err(err) = relax::<false>(&up, b..e, ab, ws, hs, &mut scratch, |z| z)
+                        {
                             *failed.lock().unwrap() = Some(err);
                         }
                     }

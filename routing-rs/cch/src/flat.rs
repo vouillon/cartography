@@ -119,7 +119,11 @@ impl<'a> Container<'a> {
     /// checked here; payload contents are the caller's business.
     pub fn parse(bytes: &'a [u8], magic: &[u8; 8], version: u32) -> Result<Self, Error> {
         if bytes.len() < HEADER_LEN {
-            return Err(if bytes.len() >= 8 && &bytes[..8] != magic { Error::BadMagic } else { Error::Truncated });
+            return Err(if bytes.len() >= 8 && &bytes[..8] != magic {
+                Error::BadMagic
+            } else {
+                Error::Truncated
+            });
         }
         if &bytes[..8] != magic {
             return Err(Error::BadMagic);
@@ -138,7 +142,11 @@ impl<'a> Container<'a> {
             return Err(Error::BadContainer("trailing bytes after file_len"));
         }
         let table_end = (HEADER_LEN as u64)
-            .checked_add(count.checked_mul(ENTRY_LEN as u64).ok_or(Error::Truncated)?)
+            .checked_add(
+                count
+                    .checked_mul(ENTRY_LEN as u64)
+                    .ok_or(Error::Truncated)?,
+            )
             .ok_or(Error::Truncated)?;
         if table_end > len {
             return Err(Error::Truncated);
@@ -151,11 +159,13 @@ impl<'a> Container<'a> {
             if name_len == 0 || raw_name[name_len..].iter().any(|&c| c != 0) {
                 return Err(Error::BadContainer("section name"));
             }
-            let name = core::str::from_utf8(&raw_name[..name_len]).map_err(|_| Error::BadContainer("section name"))?;
+            let name = core::str::from_utf8(&raw_name[..name_len])
+                .map_err(|_| Error::BadContainer("section name"))?;
             if !name.is_ascii() {
                 return Err(Error::BadContainer("section name"));
             }
-            let dtype = DType::from_code(le_u32(bytes, e + 24)).ok_or(Error::BadContainer("section dtype"))?;
+            let dtype = DType::from_code(le_u32(bytes, e + 24))
+                .ok_or(Error::BadContainer("section dtype"))?;
             let offset = le_u64(bytes, e + 32);
             let n = le_u64(bytes, e + 40);
             if !offset.is_multiple_of(ALIGN as u64) || offset < table_end {
@@ -170,7 +180,12 @@ impl<'a> Container<'a> {
                 return Err(Error::BadContainer("duplicate section name"));
             }
             // Bounds were checked in u64 against bytes.len(), so these fit usize.
-            sections.push(Section { name, dtype, count: n as usize, bytes: &bytes[offset as usize..end as usize] });
+            sections.push(Section {
+                name,
+                dtype,
+                count: n as usize,
+                bytes: &bytes[offset as usize..end as usize],
+            });
         }
         Ok(Container { sections })
     }
@@ -185,7 +200,12 @@ impl<'a> Container<'a> {
         self.sections.iter().find(|s| s.name == name)
     }
 
-    fn typed(&self, name: &'static str, dtype: DType, len: Option<usize>) -> Result<&'a [u8], Error> {
+    fn typed(
+        &self,
+        name: &'static str,
+        dtype: DType,
+        len: Option<usize>,
+    ) -> Result<&'a [u8], Error> {
         let s = self.get(name).ok_or(Error::MissingSection(name))?;
         if s.dtype != dtype || len.is_some_and(|l| l != s.count) {
             return Err(Error::BadSection(name));
@@ -235,7 +255,14 @@ pub fn u32_view(bytes: &[u8]) -> Cow<'_, [u32]> {
             return Cow::Borrowed(mid);
         }
     }
-    Cow::Owned(bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
+    Cow::Owned(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect(),
+    )
 }
 
 /// Same as [`u32_view`] for `i32`.
@@ -249,7 +276,14 @@ pub fn i32_view(bytes: &[u8]) -> Cow<'_, [i32]> {
             return Cow::Borrowed(mid);
         }
     }
-    Cow::Owned(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect())
+    Cow::Owned(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect(),
+    )
 }
 
 /// Same as [`u32_view`] for `f32` (any bit pattern is a valid `f32`).
@@ -263,7 +297,14 @@ pub fn f32_view(bytes: &[u8]) -> Cow<'_, [f32]> {
             return Cow::Borrowed(mid);
         }
     }
-    Cow::Owned(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+    Cow::Owned(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+    )
 }
 
 /// Same as [`u32_view`] for `f64` (borrowed when 8-aligned).
@@ -277,7 +318,14 @@ pub fn f64_view(bytes: &[u8]) -> Cow<'_, [f64]> {
             return Cow::Borrowed(mid);
         }
     }
-    Cow::Owned(bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect())
+    Cow::Owned(
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect(),
+    )
 }
 
 /// Builds a container in memory.
@@ -290,36 +338,67 @@ pub struct Writer {
 impl Writer {
     /// New, empty container.
     pub fn new(magic: &[u8; 8], version: u32) -> Self {
-        Writer { magic: *magic, version, sections: Vec::new() }
+        Writer {
+            magic: *magic,
+            version,
+            sections: Vec::new(),
+        }
     }
 
     fn add(&mut self, name: &str, dtype: DType, count: usize, bytes: Vec<u8>) {
-        assert!(!name.is_empty() && name.len() <= NAME_LEN && name.is_ascii() && !name.contains('\0'), "bad section name {name:?}");
-        assert!(self.sections.iter().all(|s| s.0 != name), "duplicate section {name:?}");
-        self.sections.push((String::from(name), dtype, count, bytes));
+        assert!(
+            !name.is_empty() && name.len() <= NAME_LEN && name.is_ascii() && !name.contains('\0'),
+            "bad section name {name:?}"
+        );
+        assert!(
+            self.sections.iter().all(|s| s.0 != name),
+            "duplicate section {name:?}"
+        );
+        self.sections
+            .push((String::from(name), dtype, count, bytes));
     }
 
     /// Adds a `u32` section.
     pub fn u32s(&mut self, name: &str, data: &[u32]) -> &mut Self {
-        self.add(name, DType::U32, data.len(), data.iter().flat_map(|x| x.to_le_bytes()).collect());
+        self.add(
+            name,
+            DType::U32,
+            data.len(),
+            data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        );
         self
     }
 
     /// Adds an `i32` section.
     pub fn i32s(&mut self, name: &str, data: &[i32]) -> &mut Self {
-        self.add(name, DType::I32, data.len(), data.iter().flat_map(|x| x.to_le_bytes()).collect());
+        self.add(
+            name,
+            DType::I32,
+            data.len(),
+            data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        );
         self
     }
 
     /// Adds an `f32` section.
     pub fn f32s(&mut self, name: &str, data: &[f32]) -> &mut Self {
-        self.add(name, DType::F32, data.len(), data.iter().flat_map(|x| x.to_le_bytes()).collect());
+        self.add(
+            name,
+            DType::F32,
+            data.len(),
+            data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        );
         self
     }
 
     /// Adds an `f64` section.
     pub fn f64s(&mut self, name: &str, data: &[f64]) -> &mut Self {
-        self.add(name, DType::F64, data.len(), data.iter().flat_map(|x| x.to_le_bytes()).collect());
+        self.add(
+            name,
+            DType::F64,
+            data.len(),
+            data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        );
         self
     }
 

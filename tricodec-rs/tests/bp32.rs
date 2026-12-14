@@ -32,7 +32,11 @@ fn every_width_and_length() {
             let v = values(&mut rng, n, &[w]);
             let s = bp32_encode(&v);
             let mut out = vec![u32::MAX; n + rng.below(40)];
-            assert_eq!(bp32::decode(&s, n, &mut out), Ok(s.len()), "width {w}, {n} values");
+            assert_eq!(
+                bp32::decode(&s, n, &mut out),
+                Ok(s.len()),
+                "width {w}, {n} values"
+            );
             assert_eq!(&out[..n], &v[..], "width {w}, {n} values");
             assert_eq!(bp32_reference(&s, n), Ok(v));
             cases += 1;
@@ -41,7 +45,9 @@ fn every_width_and_length() {
     // Mixed widths per block.
     for _ in 0..2000 {
         let n = rng.below(600);
-        let widths: Vec<u32> = (0..1 + rng.below(8)).map(|_| rng.below(33) as u32).collect();
+        let widths: Vec<u32> = (0..1 + rng.below(8))
+            .map(|_| rng.below(33) as u32)
+            .collect();
         let v = values(&mut rng, n, &widths);
         let s = bp32_encode(&v);
         let mut out = vec![0; n];
@@ -58,7 +64,9 @@ fn malformed_streams_as_the_reference() {
     let (mut rejected, mut accepted) = (0, 0);
     for round in 0..40000 {
         let n = rng.below(300);
-        let widths: Vec<u32> = (0..1 + rng.below(4)).map(|_| rng.below(33) as u32).collect();
+        let widths: Vec<u32> = (0..1 + rng.below(4))
+            .map(|_| rng.below(33) as u32)
+            .collect();
         let v = values(&mut rng, n, &widths);
         let mut s = bp32_encode(&v);
         let mut count = n;

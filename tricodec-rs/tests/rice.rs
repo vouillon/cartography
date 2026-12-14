@@ -118,7 +118,11 @@ fn malformed_like_the_reference() {
             }
             _ => {}
         }
-        let count = if round % 9 == 8 { (n + rng.below(5)).saturating_sub(2) } else { n };
+        let count = if round % 9 == 8 {
+            (n + rng.below(5)).saturating_sub(2)
+        } else {
+            n
+        };
         let a = decode(&s, count);
         let b = rice_reference(&s, count);
         match (&a, &b) {
@@ -127,10 +131,14 @@ fn malformed_like_the_reference() {
                 same_ok += 1;
             }
             (Err(_), Err(())) => same_err += 1,
-            _ => panic!("round {round}: decoder {a:?}, reference {b:?}, stream {s:?}, {count} values"),
+            _ => panic!(
+                "round {round}: decoder {a:?}, reference {b:?}, stream {s:?}, {count} values"
+            ),
         }
     }
-    println!("rice: mutated streams: {same_err} refused by both, {same_ok} accepted by both with the same values");
+    println!(
+        "rice: mutated streams: {same_err} refused by both, {same_ok} accepted by both with the same values"
+    );
 }
 
 #[test]
@@ -153,7 +161,10 @@ fn fixed_cases() {
     assert!(decode(&[3, 0, 0, 1, 0, 193], 1).is_err());
     // Escape at k = 28: 2^32, refused; at k = 27: 2^31.
     assert!(decode(&[3, 0, 0, 1, 28, 0, 0, 0, 0, 0], 1).is_err());
-    assert_eq!(decode(&[3, 0, 0, 1, 27, 0, 0, 0, 0, 0], 1), Ok(vec![1 << 31]));
+    assert_eq!(
+        decode(&[3, 0, 0, 1, 27, 0, 0, 0, 0, 0], 1),
+        Ok(vec![1 << 31])
+    );
     // Scratch too small: an error, not a panic.
     let mut out = [0u32; 1];
     assert!(rice::decode(&[1, 4, 1, 1], 1, &mut out, &mut [0u8; 32], &mut [0u32; 1]).is_err());
@@ -171,7 +182,9 @@ fn real_streams() {
     let mut rng = Rng::new(17);
     let (mut streams, mut values, mut mutated, mut accepted) = (0usize, 0usize, 0usize, 0usize);
     for name in ["monaco", "liechtenstein", "luxembourg"] {
-        let Some((_, chunks)) = geometry_chunks(&std::path::PathBuf::from(&dir), name) else { continue };
+        let Some((_, chunks)) = geometry_chunks(&std::path::PathBuf::from(&dir), name) else {
+            continue;
+        };
         for (_, b) in &chunks {
             let mut g = vec![0u32; tricodec::chunk_v3::groups_len(b.len())];
             let c = tricodec::chunk_v3::ChunkV3::parse(b, &mut g).unwrap();
@@ -219,7 +232,9 @@ fn real_streams() {
             }
         }
     }
-    println!("rice: {streams} real streams, {values} values: as the reference, and as Rice32.encode codes them; {mutated} mutated: same outcome ({accepted} accepted)");
+    println!(
+        "rice: {streams} real streams, {values} values: as the reference, and as Rice32.encode codes them; {mutated} mutated: same outcome ({accepted} accepted)"
+    );
 }
 
 /// With `$TRICODEC_RICE_CASES` (a file name): writes streams and the reference's outcome
@@ -299,7 +314,9 @@ fn wasm_cases() {
     }
     if let Some(dir) = std::env::var_os("TRICODEC_V3_DIR") {
         for name in ["monaco", "liechtenstein", "luxembourg"] {
-            let Some((_, chunks)) = geometry_chunks(&std::path::PathBuf::from(&dir), name) else { continue };
+            let Some((_, chunks)) = geometry_chunks(&std::path::PathBuf::from(&dir), name) else {
+                continue;
+            };
             for (_, b) in chunks.iter().step_by(4) {
                 let mut g = vec![0u32; tricodec::chunk_v3::groups_len(b.len())];
                 let c = tricodec::chunk_v3::ChunkV3::parse(b, &mut g).unwrap();
@@ -317,5 +334,8 @@ fn wasm_cases() {
         }
     }
     std::fs::write(&file, &out).unwrap();
-    println!("rice: {cases} cases for wasm ({ok} decoded by the reference), {} bytes", out.len());
+    println!(
+        "rice: {cases} cases for wasm ({ok} decoded by the reference), {} bytes",
+        out.len()
+    );
 }

@@ -30,14 +30,25 @@ fn against_ocaml() {
         let mut listed = std::collections::HashSet::new();
         let mut i = 0;
         while 4 * i < dump.len() {
-            let (k, off, len, n) = (u32_at(i), u32_at(i + 1) as usize, u32_at(i + 2) as usize, u32_at(i + 3) as usize);
+            let (k, off, len, n) = (
+                u32_at(i),
+                u32_at(i + 1) as usize,
+                u32_at(i + 2) as usize,
+                u32_at(i + 3) as usize,
+            );
             let reference = &dump[4 * (i + 4)..4 * (i + 4 + n)];
             i += 4 + n;
             let bytes = &data[off..off + len];
             let mine = decode_u32s(bytes).unwrap_or_else(|e| panic!("{name}: chunk {k}: {e:?}"));
             assert_eq!(mine.len(), n, "{name}: chunk {k}: index count");
-            let same = mine.iter().zip(reference.chunks_exact(4)).all(|(&a, b)| a.to_le_bytes() == b);
-            assert!(same, "{name}: chunk {k}: indices differ from the OCaml decoder's");
+            let same = mine
+                .iter()
+                .zip(reference.chunks_exact(4))
+                .all(|(&a, b)| a.to_le_bytes() == b);
+            assert!(
+                same,
+                "{name}: chunk {k}: indices differ from the OCaml decoder's"
+            );
             if Chunk::parse(bytes).unwrap().wide() {
                 wide += 1;
             }
@@ -51,7 +62,11 @@ fn against_ocaml() {
         if let Some((_, records)) = map_chunks(&data_dir(), &name) {
             for (off, len) in records {
                 if &data[off..off + 8] == b"OSMCHUNK" && !listed.contains(&off) {
-                    assert_eq!(decode_u32s(&data[off..off + len]).map(|v| v.len()), Ok(0), "{name}: chunk at {off}");
+                    assert_eq!(
+                        decode_u32s(&data[off..off + len]).map(|v| v.len()),
+                        Ok(0),
+                        "{name}: chunk at {off}"
+                    );
                     others += 1;
                 }
             }

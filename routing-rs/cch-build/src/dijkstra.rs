@@ -23,7 +23,13 @@ const UNSEEN: u64 = u64::MAX;
 impl Dijkstra {
     /// Allocates state for graphs of `n` nodes.
     pub fn new(n: usize) -> Self {
-        Dijkstra { dist: vec![UNSEEN; n], pred: vec![INVALID; n], touched: Vec::new(), heap: BinaryHeap::new(), settled: 0 }
+        Dijkstra {
+            dist: vec![UNSEEN; n],
+            pred: vec![INVALID; n],
+            touched: Vec::new(),
+            heap: BinaryHeap::new(),
+            settled: 0,
+        }
     }
 
     /// Runs from `s`, stopping when `target` is settled (if given). Returns

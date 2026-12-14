@@ -28,7 +28,12 @@ pub fn contract(graph: &Graph, sym: &SymGraph, nd: &NestedDissection) -> Cch<'st
 }
 
 /// Same as [`contract`] with an explicit order (rank → node) and tree.
-pub fn contract_with_order(graph: &Graph, sym: &SymGraph, order: &[u32], tree: SeparatorTree<'static>) -> Cch<'static> {
+pub fn contract_with_order(
+    graph: &Graph,
+    sym: &SymGraph,
+    order: &[u32],
+    tree: SeparatorTree<'static>,
+) -> Cch<'static> {
     let n = graph.node_count();
     assert_eq!(order.len(), n);
     assert_eq!(sym.node_count(), n);
@@ -58,7 +63,10 @@ pub fn contract_with_order(graph: &Graph, sym: &SymGraph, order: &[u32], tree: S
         }
         let mut c = first_child[x as usize];
         while c != INVALID {
-            let (b, e) = (up_first_out[c as usize] as usize, up_first_out[c as usize + 1] as usize);
+            let (b, e) = (
+                up_first_out[c as usize] as usize,
+                up_first_out[c as usize + 1] as usize,
+            );
             for y in up_head[b..e].iter().copied() {
                 if y != x && stamp[y as usize] != x {
                     stamp[y as usize] = x;
@@ -69,7 +77,10 @@ pub fn contract_with_order(graph: &Graph, sym: &SymGraph, order: &[u32], tree: S
         }
         buf.sort_unstable();
         up_head.extend_from_slice(&buf);
-        assert!(up_head.len() < INVALID as usize, "too many arcs for u32 ids");
+        assert!(
+            up_head.len() < INVALID as usize,
+            "too many arcs for u32 ids"
+        );
         up_first_out.push(up_head.len() as u32);
         if let Some(&p) = buf.first() {
             parent[x as usize] = p;
@@ -113,7 +124,9 @@ pub fn contract_with_order(graph: &Graph, sym: &SymGraph, order: &[u32], tree: S
             }
             let (lo, hi) = (ru.min(rv), ru.max(rv));
             let r = up_first_out[lo as usize] as usize..up_first_out[lo as usize + 1] as usize;
-            let i = up_head[r.clone()].binary_search(&hi).expect("original edge missing from the chordal graph");
+            let i = up_head[r.clone()]
+                .binary_search(&hi)
+                .expect("original edge missing from the chordal graph");
             edge_arc[e] = (r.start + i) as u32;
             edge_dir[e] = if ru < rv { DIR_UP } else { DIR_DOWN };
         }

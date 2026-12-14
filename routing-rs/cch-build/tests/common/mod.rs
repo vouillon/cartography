@@ -14,19 +14,38 @@ pub enum Pairs {
 
 /// Checks that an unpacked path is a path of `g` from `s` to `t` whose
 /// weight under `w` is `dist`.
-pub fn check_path(g: &Graph, tails: &[u32], w: &[u32], s: u32, t: u32, dist: u32, edges: &[u32], nodes: &[u32]) {
+pub fn check_path(
+    g: &Graph,
+    tails: &[u32],
+    w: &[u32],
+    s: u32,
+    t: u32,
+    dist: u32,
+    edges: &[u32],
+    nodes: &[u32],
+) {
     assert_eq!(nodes.len(), edges.len() + 1, "node/edge count {s}->{t}");
     assert_eq!(nodes[0], s, "path start {s}->{t}");
     assert_eq!(*nodes.last().unwrap(), t, "path end {s}->{t}");
     let mut total: u64 = 0;
     for (i, &e) in edges.iter().enumerate() {
         assert!((e as usize) < g.edge_count());
-        assert_eq!(tails[e as usize], nodes[i], "edge {e} tail in path {s}->{t}");
-        assert_eq!(g.head[e as usize], nodes[i + 1], "edge {e} head in path {s}->{t}");
+        assert_eq!(
+            tails[e as usize], nodes[i],
+            "edge {e} tail in path {s}->{t}"
+        );
+        assert_eq!(
+            g.head[e as usize],
+            nodes[i + 1],
+            "edge {e} head in path {s}->{t}"
+        );
         assert_ne!(w[e as usize], INF, "path uses an absent edge");
         total += w[e as usize] as u64;
     }
-    assert_eq!(total, dist as u64, "path weight differs from distance {s}->{t}");
+    assert_eq!(
+        total, dist as u64,
+        "path weight differs from distance {s}->{t}"
+    );
 }
 
 /// Every CCH arc goes from a node to one owned by the same separator tree
@@ -36,7 +55,10 @@ pub fn check_tree_invariants(cch: &Cch) {
     let n = cch.node_count();
     cch.tree.validate(n).unwrap();
     let owner = cch.tree.owner_of_ranks(n);
-    assert!(owner.iter().all(|&o| o != INVALID), "every rank has an owner");
+    assert!(
+        owner.iter().all(|&o| o != INVALID),
+        "every rank has an owner"
+    );
     let is_ancestor_or_self = |anc: u32, mut x: u32| {
         while x != INVALID {
             if x == anc {
@@ -49,7 +71,10 @@ pub fn check_tree_invariants(cch: &Cch) {
     for x in 0..n as u32 {
         for a in cch.up_arcs(x) {
             let y = cch.up_head[a];
-            assert!(is_ancestor_or_self(owner[y as usize], owner[x as usize]), "arc {x}->{y} crosses sibling cells");
+            assert!(
+                is_ancestor_or_self(owner[y as usize], owner[x as usize]),
+                "arc {x}->{y} crosses sibling cells"
+            );
         }
     }
 }
@@ -102,7 +127,12 @@ pub fn check_metric(g: &Graph, cch: &Cch, metric: &mut Metric, w: &[u32], pairs:
 
 /// Builds the CCH of `g`, checks its invariants and round trip, then checks
 /// every metric. Returns the CCH.
-pub fn check_graph(g: &Graph, cfg: &OrderConfig, metrics: &[Vec<u32>], pairs: &Pairs) -> Cch<'static> {
+pub fn check_graph(
+    g: &Graph,
+    cfg: &OrderConfig,
+    metrics: &[Vec<u32>],
+    pairs: &Pairs,
+) -> Cch<'static> {
     let (cch, _) = build(g, cfg);
     cch.validate().unwrap();
     check_tree_invariants(&cch);

@@ -176,7 +176,13 @@ fn radix_scatter_buffered(
     });
 }
 
-fn radix_sort(keys: &mut [u64], idx: &mut [u32], tmp_keys: &mut [u64], tmp_idx: &mut [u32], bits: usize) {
+fn radix_sort(
+    keys: &mut [u64],
+    idx: &mut [u32],
+    tmp_keys: &mut [u64],
+    tmp_idx: &mut [u32],
+    bits: usize,
+) {
     let len = keys.len();
     let max_passes = bits.min(64).div_ceil(RADIX_BITS);
     let mut counts = [[0usize; RADIX_BUCKETS]; 8];
@@ -1383,7 +1389,6 @@ pub unsafe extern "C" fn osmk_check_sorted_i32_i32(
     0
 }
 
-
 /// Counts varints in `ptr[0..len]` (bytes with bit 7 clear), using 8-byte SWAR + POPCNT.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_pbf_packed_count(ptr: *const u8, len: usize) -> usize {
@@ -1779,7 +1784,13 @@ pub unsafe extern "C" fn osmk_gather_i32_to_i64(
     } else {
         for (k, &tr) in rows.iter().enumerate() {
             let i = tr >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { *src.add(i as usize) as i64 } else { 0 } };
+            unsafe {
+                *dst.add(k) = if i >= 0 {
+                    *src.add(i as usize) as i64
+                } else {
+                    0
+                }
+            };
         }
     }
 }
@@ -1805,7 +1816,13 @@ pub unsafe extern "C" fn osmk_gather_bool(
     } else {
         for (k, &tr) in rows.iter().enumerate() {
             let i = tr >> 1;
-            unsafe { *dst.add(k) = if i >= 0 { (*src.add(i as usize) != 0) as u8 } else { 0 } };
+            unsafe {
+                *dst.add(k) = if i >= 0 {
+                    (*src.add(i as usize) != 0) as u8
+                } else {
+                    0
+                }
+            };
         }
     }
 }
@@ -1834,7 +1851,11 @@ pub unsafe extern "C" fn osmk_gather_validity(
     } else {
         for (k, &tr) in rows.iter().enumerate() {
             let i = tr >> 1;
-            let ok = if i >= 0 { unsafe { *src.add(i as usize) } } else { 0 };
+            let ok = if i >= 0 {
+                unsafe { *src.add(i as usize) }
+            } else {
+                0
+            };
             unsafe { *dst.add(k) = ok };
             has_null |= (ok == 0) as u8;
         }
@@ -2792,7 +2813,11 @@ pub unsafe extern "C" fn osmk_page_plan_i64(
     let mut overall_min = src[0];
     let mut overall_max = src[0];
     let limit = len / 2;
-    let mut runs = if runs_allowed != 0 && len > 1 { 1usize } else { 0usize };
+    let mut runs = if runs_allowed != 0 && len > 1 {
+        1usize
+    } else {
+        0usize
+    };
     let mut prev_run = src[0];
 
     for b in 0..nb_frame {
@@ -2906,7 +2931,11 @@ pub unsafe extern "C" fn osmk_page_plan_i32(
     let mut overall_min = src[0];
     let mut overall_max = src[0];
     let limit = len / 2;
-    let mut runs = if runs_allowed != 0 && len > 1 { 1usize } else { 0usize };
+    let mut runs = if runs_allowed != 0 && len > 1 {
+        1usize
+    } else {
+        0usize
+    };
     let mut prev_run = src[0];
 
     for b in 0..nb_frame {
@@ -4101,13 +4130,17 @@ pub unsafe extern "C" fn osmk_check_sorted_i64_offheap_dict(
                 }
             } else {
                 let s_prev = match unsafe {
-                    offheap_dict_slice(p1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                    offheap_dict_slice(
+                        p1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n,
+                    )
                 } {
                     Some(s) => s,
                     None => return -(len as i64) - 1,
                 };
                 let s_cur = match unsafe {
-                    offheap_dict_slice(c1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                    offheap_dict_slice(
+                        c1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n,
+                    )
                 } {
                     Some(s) => s,
                     None => return -(len as i64) - 1,
@@ -4162,13 +4195,17 @@ pub unsafe extern "C" fn osmk_check_sorted_i32_offheap_dict(
                 }
             } else {
                 let s_prev = match unsafe {
-                    offheap_dict_slice(p1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                    offheap_dict_slice(
+                        p1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n,
+                    )
                 } {
                     Some(s) => s,
                     None => return -(len as i64) - 1,
                 };
                 let s_cur = match unsafe {
-                    offheap_dict_slice(c1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n)
+                    offheap_dict_slice(
+                        c1, base_data, base_ends, base_n, tail_data, tail_ends, tail_n,
+                    )
                 } {
                     Some(s) => s,
                     None => return -(len as i64) - 1,
@@ -5431,7 +5468,13 @@ fn to_ocaml_int(v: i64) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn load_key(ptrs: &[*const u8; MERGE_MAX_K], is32: &[u8; MERGE_MAX_K], mode: usize, w: usize, p: usize) -> i64 {
+unsafe fn load_key(
+    ptrs: &[*const u8; MERGE_MAX_K],
+    is32: &[u8; MERGE_MAX_K],
+    mode: usize,
+    w: usize,
+    p: usize,
+) -> i64 {
     unsafe {
         let ptr = *ptrs.get_unchecked(w);
         if mode == 1 || (mode != 0 && *is32.get_unchecked(w) != 0) {
@@ -5545,16 +5588,49 @@ pub unsafe extern "C" fn osmk_merge_drain1(
 
         let (w, bn, bsrc) = match k0_mode {
             0 => merge_drain1_impl::<0>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             1 => merge_drain1_impl::<1>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             _ => merge_drain1_impl::<2>(
-                k, batch_size, &ptrs, &is32, &mut pos, &len, &mut tree, &mut cur_k0,
-                buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs,
+                &is32,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
         };
 
@@ -5698,20 +5774,76 @@ pub unsafe extern "C" fn osmk_merge_drain2(
 
         let (w, bn, bsrc) = match (k0_mode, k1_mode) {
             (0, 0) => merge_drain2_impl::<0, 0>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
-                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (0, 1) => merge_drain2_impl::<0, 1>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
-                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             (1, 1) => merge_drain2_impl::<1, 1>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
-                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
             _ => merge_drain2_impl::<2, 2>(
-                k, batch_size, &ptrs0, &is32_0, &ptrs1, &is32_1, &mut pos, &len, &mut tree,
-                &mut cur_k0, &mut cur_k1, buf_src_t, buf_row_t, w0, bn0, bsrc0,
+                k,
+                batch_size,
+                &ptrs0,
+                &is32_0,
+                &ptrs1,
+                &is32_1,
+                &mut pos,
+                &len,
+                &mut tree,
+                &mut cur_k0,
+                &mut cur_k1,
+                buf_src_t,
+                buf_row_t,
+                w0,
+                bn0,
+                bsrc0,
             ),
         };
 
@@ -6314,7 +6446,11 @@ fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -
     let mut best_bits = rice_cost(blk, m, o, guess, u32::MAX);
 
     let try_k = |k: usize, best: &mut usize, best_bits: &mut u32| {
-        let limit = if k < *best { *best_bits } else { *best_bits - 1 };
+        let limit = if k < *best {
+            *best_bits
+        } else {
+            *best_bits - 1
+        };
         let rem_bits = ((m * k + 7) & !7) as u32;
         let lb = rem_bits
             + (m as u32)
@@ -6324,7 +6460,11 @@ fn rice_choose_k(blk: &[u32; 32], m: usize, o: u32, sum: u32, cnt: &[u32; 38]) -
             + (cnt[k + 4] << 3)
             + 22 * suf[k + 5];
         if lb <= limit {
-            let c = if k + 1 >= w { lb } else { rice_cost(blk, m, o, k, limit) };
+            let c = if k + 1 >= w {
+                lb
+            } else {
+                rice_cost(blk, m, o, k, limit)
+            };
             if c <= limit {
                 *best = k;
                 *best_bits = c;
@@ -6432,7 +6572,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         u_bits += c + 1;
                         if u_bits >= 32 {
                             unsafe {
-                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                                (u_ptr.add(u_len) as *mut u32)
+                                    .write_unaligned((u_acc as u32).to_le());
                             }
                             u_len += 4;
                             u_acc >>= 32;
@@ -6447,7 +6588,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         u_bits += c + 1;
                         if u_bits >= 32 {
                             unsafe {
-                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                                (u_ptr.add(u_len) as *mut u32)
+                                    .write_unaligned((u_acc as u32).to_le());
                             }
                             u_len += 4;
                             u_acc >>= 32;
@@ -6477,7 +6619,11 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                 }
             } else if k == 32 {
                 // Every q = 0: emit m one-bits to unary and raw u32s to blocks.
-                let ones = if m == 32 { 0xffff_ffffu64 } else { (1u64 << m) - 1 };
+                let ones = if m == 32 {
+                    0xffff_ffffu64
+                } else {
+                    (1u64 << m) - 1
+                };
                 u_acc |= ones << u_bits;
                 u_bits += m;
                 if u_bits >= 32 {
@@ -6506,7 +6652,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         b_bits += k;
                         if b_bits >= 32 {
                             unsafe {
-                                (b_ptr.add(b_len) as *mut u32).write_unaligned((b_acc as u32).to_le());
+                                (b_ptr.add(b_len) as *mut u32)
+                                    .write_unaligned((b_acc as u32).to_le());
                             }
                             b_len += 4;
                             b_acc >>= 32;
@@ -6516,7 +6663,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         u_bits += c + 1;
                         if u_bits >= 32 {
                             unsafe {
-                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                                (u_ptr.add(u_len) as *mut u32)
+                                    .write_unaligned((u_acc as u32).to_le());
                             }
                             u_len += 4;
                             u_acc >>= 32;
@@ -6531,7 +6679,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         b_bits += k;
                         if b_bits >= 32 {
                             unsafe {
-                                (b_ptr.add(b_len) as *mut u32).write_unaligned((b_acc as u32).to_le());
+                                (b_ptr.add(b_len) as *mut u32)
+                                    .write_unaligned((b_acc as u32).to_le());
                             }
                             b_len += 4;
                             b_acc >>= 32;
@@ -6542,7 +6691,8 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         u_bits += c + 1;
                         if u_bits >= 32 {
                             unsafe {
-                                (u_ptr.add(u_len) as *mut u32).write_unaligned((u_acc as u32).to_le());
+                                (u_ptr.add(u_len) as *mut u32)
+                                    .write_unaligned((u_acc as u32).to_le());
                             }
                             u_len += 4;
                             u_acc >>= 32;
@@ -6634,7 +6784,9 @@ mod item234_tests {
             let mut words = Vec::with_capacity(len);
             let mut s = 0x1234_5678_9abc_def0u64;
             for _ in 0..len {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 words.push(s);
             }
             let sc = checksum_v2_scalar(&words);
@@ -6647,7 +6799,14 @@ mod item234_tests {
     fn test_normalize_i32_and_i64() {
         let a32: Vec<i32> = (-20..50).map(|x| x * 13 - 7).collect();
         let mut out32 = vec![0u64; a32.len()];
-        let w32 = unsafe { osmk_normalize_i32(a32.as_ptr(), core::ptr::null(), a32.len(), out32.as_mut_ptr()) };
+        let w32 = unsafe {
+            osmk_normalize_i32(
+                a32.as_ptr(),
+                core::ptr::null(),
+                a32.len(),
+                out32.as_mut_ptr(),
+            )
+        };
         let mn32 = *a32.iter().min().unwrap() as i64;
         let mx32 = *a32.iter().max().unwrap() as i64;
         assert_eq!(w32, norm_bit_width((mx32 - mn32) as u64));
@@ -6657,7 +6816,14 @@ mod item234_tests {
 
         let a64: Vec<i64> = (-20..50).map(|x| x * 1_000_000_003 - 7).collect();
         let mut out64 = vec![0u64; a64.len()];
-        let w64 = unsafe { osmk_normalize_i64(a64.as_ptr(), core::ptr::null(), a64.len(), out64.as_mut_ptr()) };
+        let w64 = unsafe {
+            osmk_normalize_i64(
+                a64.as_ptr(),
+                core::ptr::null(),
+                a64.len(),
+                out64.as_mut_ptr(),
+            )
+        };
         let mn64 = *a64.iter().min().unwrap();
         let mx64 = *a64.iter().max().unwrap();
         assert_eq!(w64, norm_bit_width((mx64 - mn64) as u64));
@@ -6693,17 +6859,28 @@ mod item234_tests {
             (10000, 38),
         ] {
             let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (len as u64);
-            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
             let mut keys = Vec::with_capacity(len);
             let mut idx = Vec::with_capacity(len);
             for i in 0..len {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 // Force some duplicate keys to verify stability.
-                let k = if i % 7 == 0 && i > 0 { keys[i - 1] } else { s & mask };
+                let k = if i % 7 == 0 && i > 0 {
+                    keys[i - 1]
+                } else {
+                    s & mask
+                };
                 keys.push(k);
                 idx.push(i as u32);
             }
-            let mut expected: Vec<(u64, u32)> = keys.iter().copied().zip(idx.iter().copied()).collect();
+            let mut expected: Vec<(u64, u32)> =
+                keys.iter().copied().zip(idx.iter().copied()).collect();
             expected.sort_by_key(|&(k, _)| k);
 
             let mut tk = vec![0u64; len];
@@ -6740,7 +6917,9 @@ mod item234_tests {
     #[test]
     fn test_split_chunk_order_dir_matches_bsearch() {
         // Non-uniform chunk sizes including empty chunks.
-        let lens = [0i64, 17, 1000, 0, 3, 50000, 12345, 7, 99999, 0, 4096, 8192, 1, 25000];
+        let lens = [
+            0i64, 17, 1000, 0, 3, 50000, 12345, 7, 99999, 0, 4096, 8192, 1, 25000,
+        ];
         let nchunks = lens.len();
         let mut starts = vec![0i64; nchunks + 1];
         let mut acc = 0i64;
@@ -6756,7 +6935,9 @@ mod item234_tests {
         let mut order_i32 = Vec::with_capacity(len);
         let mut order_tag = Vec::with_capacity(len);
         for _ in 0..len {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let r = (s as usize) % total;
             order_i32.push(r as i32);
             order_tag.push(((r as i64) << 1) | 1);

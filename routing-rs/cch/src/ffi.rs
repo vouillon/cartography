@@ -223,7 +223,12 @@ pub struct Handle {
 /// `ptr` and `len` come from one `rt_alloc` call, not freed.
 unsafe fn take(ptr: *mut u8, len: usize) -> Box<[u64]> {
     // SAFETY: by contract, `ptr` is a `Box<[u64]>` of `words(len)` words.
-    unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u64, words(len))) }
+    unsafe {
+        Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+            ptr as *mut u64,
+            words(len),
+        ))
+    }
 }
 
 static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
@@ -251,7 +256,12 @@ pub extern "C" fn rt_alloc(len: usize) -> *mut u8 {
 pub unsafe extern "C" fn rt_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         // SAFETY: by contract, `ptr` is a `Box<[u64]>` of `words(len)` words.
-        drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u64, words(len))) });
+        drop(unsafe {
+            Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                ptr as *mut u64,
+                words(len),
+            ))
+        });
     }
 }
 
@@ -281,14 +291,19 @@ fn put_sizes(h: &mut Handle) {
             let m = r.manifest();
             o[OUT_PROFILES] = m.profiles.len() as f64;
             o[OUT_POLY_CAPACITY] = r.polyline_capacity() as f64;
-            o[OUT_NODES] = (0..m.groups()).map(|g| m.group_info(g, crate::cells::GROUP_RANKS)).max().unwrap_or(0) as f64;
+            o[OUT_NODES] = (0..m.groups())
+                .map(|g| m.group_info(g, crate::cells::GROUP_RANKS))
+                .max()
+                .unwrap_or(0) as f64;
             o[OUT_EDGES] = m.sizes[crate::cells::SIZE_EDGES] as f64;
             o[OUT_SEGMENTS] = m.sizes[crate::cells::SIZE_SEGMENTS] as f64;
             o[OUT_BYTES] = r.bytes() as f64;
             o[OUT_CELLS] = m.cells() as f64;
             o[OUT_LOADED] = r.loaded_cells() as f64;
             o[OUT_HYBRID] = if r.hybrid() { 1.0 } else { 0.0 };
-            o[OUT_SKELETON] = (0..m.groups()).filter(|&g| r.skeleton_loaded(g)).fold(0u32, |a, g| a | 1 << g) as f64;
+            o[OUT_SKELETON] = (0..m.groups())
+                .filter(|&g| r.skeleton_loaded(g))
+                .fold(0u32, |a, g| a | 1 << g) as f64;
             o[OUT_ZERO_COPY] = 0.0;
         }
     }
@@ -379,7 +394,12 @@ fn cells(h: &mut Handle) -> Option<&mut CellRouter> {
 /// # Safety
 /// `h` is null or an open handle; `ptr` and `len` as for [`rt_open`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, chunk: u32, ptr: *mut u8, len: usize) -> i32 {
+pub unsafe extern "C" fn rt_cells_load(
+    h: *mut Handle,
+    chunk: u32,
+    ptr: *mut u8,
+    len: usize,
+) -> i32 {
     if ptr.is_null() || len == 0 {
         // SAFETY: by contract.
         return match unsafe { handle(h) } {
@@ -390,12 +410,16 @@ pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, chunk: u32, ptr: *mut u8,
     // SAFETY: by contract.
     let buf = unsafe { take(ptr, len) };
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     let s = match cells(h) {
         None => ERR_ARG,
         Some(r) => match r.load(chunk as usize, buf, len) {
             Ok(()) => OK,
-            Err(Error::Invalid("no such chunk" | "load the skeleton first" | "load the part's geometry first")) => ERR_ARG,
+            Err(Error::Invalid(
+                "no such chunk" | "load the skeleton first" | "load the part's geometry first",
+            )) => ERR_ARG,
             Err(_) => ERR_FORMAT,
         },
     };
@@ -411,7 +435,9 @@ pub unsafe extern "C" fn rt_cells_load(h: *mut Handle, chunk: u32, ptr: *mut u8,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_cells_unload(h: *mut Handle, chunk: u32) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     let s = match cells(h) {
         Some(r) => {
             if r.unload(chunk as usize).is_ok() {
@@ -433,7 +459,9 @@ pub unsafe extern "C" fn rt_cells_unload(h: *mut Handle, chunk: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_cells_customize(h: *mut Handle, metric: u32, step: u32) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     let s = match cells(h) {
         Some(r) => {
             let res = match step {
@@ -463,7 +491,9 @@ pub unsafe extern "C" fn rt_cells_customize(h: *mut Handle, metric: u32, step: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_cells_hybrid(h: *mut Handle, on: u32) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     let s = match cells(h) {
         Some(r) => {
             if r.set_hybrid(on == 1).is_ok() {
@@ -485,7 +515,9 @@ pub unsafe extern "C" fn rt_cells_hybrid(h: *mut Handle, on: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_cells_incremental(h: *mut Handle, on: u32) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     let s = match cells(h) {
         Some(r) => {
             r.incremental = on == 1;
@@ -505,7 +537,9 @@ pub unsafe extern "C" fn rt_cells_incremental(h: *mut Handle, on: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_cells_needed(h: *mut Handle) -> *const u32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return core::ptr::null() };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return core::ptr::null();
+    };
     match cells(h) {
         Some(r) => r.needed_cells().as_ptr(),
         None => core::ptr::null(),
@@ -585,7 +619,9 @@ fn customize_status(r: Result<(), Error>) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_customize(h: *mut Handle, metric: u32) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     let s = match &mut h.engine {
         Engine::Mono(r) => customize_status(r.customize(metric as usize)),
         Engine::Cells(r) => match r.customize(metric as usize) {
@@ -608,9 +644,16 @@ pub unsafe extern "C" fn rt_customize(h: *mut Handle, metric: u32) -> i32 {
 /// `h` is null or an open handle; `weights` points to `count` readable,
 /// 4-aligned `u32`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_customize_weights(h: *mut Handle, metric: u32, weights: *const u32, count: usize) -> i32 {
+pub unsafe extern "C" fn rt_customize_weights(
+    h: *mut Handle,
+    metric: u32,
+    weights: *const u32,
+    count: usize,
+) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     if weights.is_null() || !weights.is_aligned() {
         return status(h, ERR_ARG);
     }
@@ -647,9 +690,18 @@ fn route_error(e: RouteError) -> i32 {
 /// # Safety
 /// `h` is null or an open handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rt_snap(h: *mut Handle, slot: u32, metric: u32, x: f64, y: f64, max_dist: f64) -> i32 {
+pub unsafe extern "C" fn rt_snap(
+    h: *mut Handle,
+    slot: u32,
+    metric: u32,
+    x: f64,
+    y: f64,
+    max_dist: f64,
+) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     if slot > 1 {
         return status(h, ERR_ARG);
     }
@@ -662,8 +714,19 @@ pub unsafe extern "C" fn rt_snap(h: *mut Handle, slot: u32, metric: u32, x: f64,
                 let e = r.endpoints[slot as usize].unwrap_or_default();
                 let [u, v] = r.pack.edge_ends[e.snap.edge as usize];
                 Ok(Some([
-                    1.0, e.qx, e.qy, e.metric as f64, e.snap.edge as f64, e.snap.seg as f64, e.snap.t, e.snap.x, e.snap.y, e.snap.d2, e.frac,
-                    u as f64, v as f64,
+                    1.0,
+                    e.qx,
+                    e.qy,
+                    e.metric as f64,
+                    e.snap.edge as f64,
+                    e.snap.seg as f64,
+                    e.snap.t,
+                    e.snap.x,
+                    e.snap.y,
+                    e.snap.d2,
+                    e.frac,
+                    u as f64,
+                    v as f64,
                 ]))
             }
             Ok(false) => Ok(None),
@@ -673,7 +736,21 @@ pub unsafe extern "C" fn rt_snap(h: *mut Handle, slot: u32, metric: u32, x: f64,
             Ok(SnapResult::Found) => {
                 let e = r.endpoints[slot as usize].unwrap_or_default();
                 let (edge, seg, u, v) = r.endpoint_ids(&e);
-                Ok(Some([1.0, e.qx, e.qy, e.metric as f64, edge as f64, seg as f64, e.snap.t, e.snap.x, e.snap.y, e.snap.d2, e.frac, u as f64, v as f64]))
+                Ok(Some([
+                    1.0,
+                    e.qx,
+                    e.qy,
+                    e.metric as f64,
+                    edge as f64,
+                    seg as f64,
+                    e.snap.t,
+                    e.snap.x,
+                    e.snap.y,
+                    e.snap.d2,
+                    e.frac,
+                    u as f64,
+                    v as f64,
+                ]))
             }
             Ok(SnapResult::None) => Ok(None),
             Ok(SnapResult::NeedCell(c)) => {
@@ -726,7 +803,9 @@ pub unsafe extern "C" fn rt_snap(h: *mut Handle, slot: u32, metric: u32, x: f64,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i32 {
     // SAFETY: by contract.
-    let Some(h) = (unsafe { handle(h) }) else { return ERR_ARG };
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
     for i in OUT_COST..=OUT_VISITED {
         h.out[i] = 0.0;
     }

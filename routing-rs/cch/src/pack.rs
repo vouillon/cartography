@@ -105,7 +105,11 @@ impl<'a> Pack<'a> {
 
     /// Weights of metric `k` (one per arc).
     pub fn weights(&self, k: usize) -> &[u32] {
-        if k == self.profiles.len() { &self.length_weights } else { &self.graph.attrs[self.metric_attr[k]].1 }
+        if k == self.profiles.len() {
+            &self.length_weights
+        } else {
+            &self.graph.attrs[self.metric_attr[k]].1
+        }
     }
 
     /// The topology metric `k` routes on.
@@ -147,9 +151,23 @@ impl<'a> Pack<'a> {
         let g = &self.graph;
         let topo = |c: &Cch| {
             let t = &c.tree;
-            [&c.order, &c.rank, &c.up_first_out, &c.up_head, &c.parent, &c.down_first_out, &c.down_tail, &c.down_arc, &c.edge_arc].iter().all(|a| b(a))
+            [
+                &c.order,
+                &c.rank,
+                &c.up_first_out,
+                &c.up_head,
+                &c.parent,
+                &c.down_first_out,
+                &c.down_tail,
+                &c.down_arc,
+                &c.edge_arc,
+            ]
+            .iter()
+            .all(|a| b(a))
                 && b(&c.edge_dir)
-                && [&t.parent, &t.begin, &t.own_begin, &t.end].iter().all(|a| b(a))
+                && [&t.parent, &t.begin, &t.own_begin, &t.end]
+                    .iter()
+                    .all(|a| b(a))
         };
         self.cchs.iter().all(topo)
             && b(&self.frame)
@@ -171,7 +189,8 @@ impl<'a> Pack<'a> {
         if frame.len() < 7 {
             return Err(Error::BadSection("frame"));
         }
-        let names = core::str::from_utf8(c.u8s("profiles", None)?).map_err(|_| Error::BadSection("profiles"))?;
+        let names = core::str::from_utf8(c.u8s("profiles", None)?)
+            .map_err(|_| Error::BadSection("profiles"))?;
         let profiles: Vec<&'a str> = match names.strip_suffix('\n') {
             Some(body) => body.split('\n').collect(),
             None if names.is_empty() => Vec::new(),
@@ -184,13 +203,26 @@ impl<'a> Pack<'a> {
         let m = graph.edge_count();
         let mut metric_attr = Vec::with_capacity(profiles.len() + 1);
         for name in profiles.iter().copied().chain(core::iter::once(LENGTH)) {
-            let k = graph.attrs.iter().position(|(n, _)| n == name).ok_or(Error::MissingSection("edge:<profile>"))?;
+            let k = graph
+                .attrs
+                .iter()
+                .position(|(n, _)| n == name)
+                .ok_or(Error::MissingSection("edge:<profile>"))?;
             metric_attr.push(k);
         }
         // Groups and their topologies.
-        let metric_group: Vec<usize> = c.u32s("groups", Some(profiles.len() + 1))?.iter().map(|&g| g as usize).collect();
-        let ng = metric_group[..profiles.len()].iter().max().map_or(0, |&g| g + 1);
-        if (0..ng).any(|g| !metric_group[..profiles.len()].contains(&g)) || metric_group[profiles.len()] >= ng.max(1) {
+        let metric_group: Vec<usize> = c
+            .u32s("groups", Some(profiles.len() + 1))?
+            .iter()
+            .map(|&g| g as usize)
+            .collect();
+        let ng = metric_group[..profiles.len()]
+            .iter()
+            .max()
+            .map_or(0, |&g| g + 1);
+        if (0..ng).any(|g| !metric_group[..profiles.len()].contains(&g))
+            || metric_group[profiles.len()] >= ng.max(1)
+        {
             return Err(Error::Invalid("groups: each group needs a profile"));
         }
         let tails = graph.tails();
@@ -210,7 +242,10 @@ impl<'a> Pack<'a> {
                 return Err(Error::Invalid("graph and cch sizes differ"));
             }
             // The arcs of the group: open to one of its profiles.
-            let ws: Vec<&[u32]> = (0..profiles.len()).filter(|&k| metric_group[k] == g).map(|k| &*graph.attrs[metric_attr[k]].1).collect();
+            let ws: Vec<&[u32]> = (0..profiles.len())
+                .filter(|&k| metric_group[k] == g)
+                .map(|k| &*graph.attrs[metric_attr[k]].1)
+                .collect();
             let open = |a: usize| ws.iter().any(|w| w[a] != INF);
             for a in 0..m {
                 let (u, v) = (tails[a], graph.head[a]);
@@ -223,7 +258,12 @@ impl<'a> Pack<'a> {
                         (Some(ru), Some(rv), d) if d != crate::topology::DIR_NONE => {
                             let (lo, hi) = (ru.min(rv), ru.max(rv));
                             let arc = cch.edge_arc[a];
-                            d == if ru < rv { crate::topology::DIR_UP } else { crate::topology::DIR_DOWN } && cch.arc_tail(arc) == lo && cch.up_head[arc as usize] == hi
+                            d == if ru < rv {
+                                crate::topology::DIR_UP
+                            } else {
+                                crate::topology::DIR_DOWN
+                            } && cch.arc_tail(arc) == lo
+                                && cch.up_head[arc as usize] == hi
                         }
                         _ => false,
                     }
@@ -269,7 +309,9 @@ impl<'a> Pack<'a> {
                 return Err(Error::Invalid("arc_edge: no such edge"));
             }
             if edge_arcs[e][r] != INVALID {
-                return Err(Error::Invalid("arc_edge: two arcs in one direction of an edge"));
+                return Err(Error::Invalid(
+                    "arc_edge: two arcs in one direction of an edge",
+                ));
             }
             edge_arcs[e][r] = a as u32;
             let (u, v) = (tails[a], graph.head[a]);
@@ -286,11 +328,18 @@ impl<'a> Pack<'a> {
         }
         let mut edge_mask = vec![0u32; ne];
         for k in 0..metric_attr.len() {
-            let w: &[u32] = if k == profiles.len() { &length_weights } else { &graph.attrs[metric_attr[k]].1 };
+            let w: &[u32] = if k == profiles.len() {
+                &length_weights
+            } else {
+                &graph.attrs[metric_attr[k]].1
+            };
             let main = largest_scc(&graph.first_out, &graph.head, |a| w[a] != INF);
             for (e, arcs) in edge_arcs.iter().enumerate() {
                 let [u, v] = edge_ends[e];
-                if arcs.iter().any(|&a| a != INVALID && w[a as usize] != INF) && main[u as usize] && main[v as usize] {
+                if arcs.iter().any(|&a| a != INVALID && w[a as usize] != INF)
+                    && main[u as usize]
+                    && main[v as usize]
+                {
                     edge_mask[e] |= 1 << k;
                 }
             }
@@ -415,7 +464,9 @@ pub fn largest_scc(first_out: &[u32], head: &[u32], open: impl Fn(usize) -> bool
             big = c;
         }
     }
-    comp.iter().map(|&c| c as usize == big && !sizes.is_empty()).collect()
+    comp.iter()
+        .map(|&c| c as usize == big && !sizes.is_empty())
+        .collect()
 }
 
 /// The parts of a pack, to write one (tests and tools; the production

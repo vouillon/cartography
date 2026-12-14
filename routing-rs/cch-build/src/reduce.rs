@@ -71,7 +71,10 @@ impl Reduced {
         let mut attach = vec![INVALID; n];
         let mut peeled = Vec::new();
         // Peel in id order, then as degrees drop (deterministic).
-        let mut stack: Vec<u32> = (0..n as u32).rev().filter(|&u| deg[u as usize] <= 1).collect();
+        let mut stack: Vec<u32> = (0..n as u32)
+            .rev()
+            .filter(|&u| deg[u as usize] <= 1)
+            .collect();
         while let Some(u) = stack.pop() {
             if gone[u as usize] {
                 continue;
@@ -119,7 +122,11 @@ impl Reduced {
             let mut nodes = vec![first];
             let (mut prev, mut cur) = (a, first);
             loop {
-                let next = *g.neighbors(cur).iter().find(|&&w| live(w) && w != prev).unwrap_or(&prev);
+                let next = *g
+                    .neighbors(cur)
+                    .iter()
+                    .find(|&&w| live(w) && w != prev)
+                    .unwrap_or(&prev);
                 // A 2-cycle a - cur - a cannot happen (no parallel edges), so
                 // `next` differs from `prev` unless cur's two live neighbours
                 // are both... impossible in a simple graph with deg 2.
@@ -150,7 +157,11 @@ impl Reduced {
             if live(u) && core_of[u as usize] == INVALID && chain_of[u as usize] == INVALID {
                 core_of[u as usize] = core_nodes.len() as u32;
                 core_nodes.push(u);
-                let first = *g.neighbors(u).iter().find(|&&w| live(w)).expect("cycle node has live neighbours");
+                let first = *g
+                    .neighbors(u)
+                    .iter()
+                    .find(|&&w| live(w))
+                    .expect("cycle node has live neighbours");
                 let (nodes, b) = walk(u, first, &core_of);
                 debug_assert_eq!(b, u);
                 let id = chains.len() as u32;
@@ -187,7 +198,16 @@ impl Reduced {
             head.extend_from_slice(l);
             first_out.push(head.len() as u32);
         }
-        Reduced { core_of, core_nodes, first_out, head, chains, chain_of, peeled, root }
+        Reduced {
+            core_of,
+            core_nodes,
+            first_out,
+            head,
+            chains,
+            chain_of,
+            peeled,
+            root,
+        }
     }
 
     /// Number of core nodes.

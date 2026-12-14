@@ -124,7 +124,9 @@ impl<T: Index> State<'_, '_, T> {
         let mut v = 0u32;
         let mut shift = 0u32;
         loop {
-            let Some(&c) = self.topo.get(self.tp) else { return Err(Error::Varint) };
+            let Some(&c) = self.topo.get(self.tp) else {
+                return Err(Error::Varint);
+            };
             if shift > 21 {
                 return Err(Error::Varint);
             }
@@ -297,12 +299,26 @@ impl<T: Index> State<'_, '_, T> {
 
 /// Decodes `chunk` into `out`, exactly `chunk.index_count()` long. Returns
 /// the number of indices.
-pub(crate) fn run<T: Index>(chunk: &Chunk, out: &mut [T], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+pub(crate) fn run<T: Index>(
+    chunk: &Chunk,
+    out: &mut [T],
+    walk: &mut [u32],
+    stack: &mut [u32],
+) -> Result<usize, Error> {
     debug_assert_eq!(out.len(), chunk.index_count());
     let total = out.len();
     let np = chunk.points() as i64;
     let nf = chunk.feature_count() as i64;
-    let mut st = State { topo: chunk.topology, tp: 0, bits: chunk.bits, mp: 0, out, ni: 0, walk, stack };
+    let mut st = State {
+        topo: chunk.topology,
+        tp: 0,
+        bits: chunk.bits,
+        mp: 0,
+        out,
+        ni: 0,
+        walk,
+        stack,
+    };
     for k in 0..chunk.group_count() {
         let g = chunk.group(k);
         if g.index_count <= 0 {
@@ -323,7 +339,11 @@ pub(crate) fn run<T: Index>(chunk: &Chunk, out: &mut [T], walk: &mut [u32], stac
         let gend = g.point_first + g.point_count;
         for f in g.feature_first..=last {
             let base = chunk.feat_point(f as usize);
-            let stop = if f < last { chunk.feat_point(f as usize + 1) } else { gend };
+            let stop = if f < last {
+                chunk.feat_point(f as usize + 1)
+            } else {
+                gend
+            };
             if base < 0 || stop < base || stop > np {
                 return Err(Error::Groups);
             }

@@ -85,9 +85,15 @@ static CT: [u16; 256] = tables().1;
 #[inline(never)]
 pub fn unary(quot: &[u8], n: usize, q: &mut [u8]) -> Result<(), Error> {
     if n == 0 {
-        return if quot.is_empty() { Ok(()) } else { Err(Error::Mismatch) };
+        return if quot.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Mismatch)
+        };
     }
-    let Some(q) = q.get_mut(..n + 32) else { return Err(Error::Scratch) };
+    let Some(q) = q.get_mut(..n + 32) else {
+        return Err(Error::Scratch);
+    };
     let qp = q.as_mut_ptr();
     let (mut pos, mut i, mut carry, mut bad) = (0usize, 0usize, 0u64, 0u64);
     macro_rules! step {
@@ -95,7 +101,9 @@ pub fn unary(quot: &[u8], n: usize, q: &mut [u8]) -> Result<(), Error> {
             let b = ($b) as usize & 255;
             // SAFETY: `pos < n` at the start of a group of at most four bytes, each
             // adding at most 8: `pos < n + 24` here, and `q` has `n + 32` bytes.
-            unsafe { (qp.add(pos) as *mut u64).write_unaligned(VALS[b].wrapping_add(carry).to_le()) };
+            unsafe {
+                (qp.add(pos) as *mut u64).write_unaligned(VALS[b].wrapping_add(carry).to_le())
+            };
             let ct = CT[b];
             pos += (ct & 255) as usize;
             carry = if b == 0 { carry + 8 } else { (ct >> 8) as u64 };
@@ -114,18 +122,28 @@ pub fn unary(quot: &[u8], n: usize, q: &mut [u8]) -> Result<(), Error> {
         step!(quot[i]);
         i += 1;
     }
-    if bad < 32 && pos == n && i == quot.len() && quot[i - 1] != 0 { Ok(()) } else { Err(Error::Mismatch) }
+    if bad < 32 && pos == n && i == quot.len() && quot[i - 1] != 0 {
+        Ok(())
+    } else {
+        Err(Error::Mismatch)
+    }
 }
 
 // ---- 2. Remainders and quotients ----
 
 /// Bits 4 to 7 of every byte: set in an OR of quotient bytes iff one is 16 or more.
-#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    allow(dead_code)
+)]
 const HIGH: u64 = 0xF0F0_F0F0_F0F0_F0F0;
 
 /// A full block of constant `K` (1 to 32): `o = r | q << K`; for `K >= 29` the bits of
 /// the quotients that `q << K` would lose (a value of 2^32 or more), else 0.
-#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn block<const K: u32>(w: &[u8; WINDOW], qq: &[u8; 32], o: &mut [u32; 32]) -> u32 {
     let m = mask(K);
@@ -158,7 +176,10 @@ fn block_any(w: &[u8; WINDOW], k: u32, qq: &[u8; 32], o: &mut [u32; 32]) -> u32 
     lost
 }
 
-#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(unused_macros))]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    allow(unused_macros)
+)]
 macro_rules! dispatch {
     ($k:expr, $w:expr, $qq:expr, $o:expr, [$($K:literal)*]) => {
         match $k {
@@ -169,7 +190,10 @@ macro_rules! dispatch {
 }
 
 /// The OR of 32 quotient bytes, as a u64 (a lane per byte).
-#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn or32(qq: &[u8; 32]) -> u64 {
     let w = |j: usize| u64::from_le_bytes(qq[8 * j..8 * j + 8].try_into().unwrap());
@@ -185,7 +209,12 @@ mod simd {
     #[inline(always)]
     pub fn load_q(qq: &[u8; 32]) -> (v128, v128) {
         // SAFETY: `qq` is 32 readable bytes; v128_load has no alignment need.
-        unsafe { (v128_load(qq.as_ptr() as *const v128), v128_load(qq.as_ptr().add(16) as *const v128)) }
+        unsafe {
+            (
+                v128_load(qq.as_ptr() as *const v128),
+                v128_load(qq.as_ptr().add(16) as *const v128),
+            )
+        }
     }
 
     #[inline(always)]
@@ -199,23 +228,43 @@ mod simd {
     #[inline(always)]
     pub fn mask_max(qv0: v128, qv1: v128) -> (u32, v128) {
         let sixteen = u8x16_splat(16);
-        let e = i8x16_bitmask(i8x16_eq(qv0, sixteen)) as u32 | (i8x16_bitmask(i8x16_eq(qv1, sixteen)) as u32) << 16;
+        let e = i8x16_bitmask(i8x16_eq(qv0, sixteen)) as u32
+            | (i8x16_bitmask(i8x16_eq(qv1, sixteen)) as u32) << 16;
         (e, u8x16_max(qv0, qv1))
     }
 
     /// A full block of `k` in 1..=25: `o = r | q << k`; its escape mask and maximum.
     #[inline(always)]
-    pub fn block(w: &[u8; WINDOW], k: u32, p: &Pat, qq: &[u8; 32], o: &mut [u32; 32]) -> (u32, v128) {
+    pub fn block(
+        w: &[u8; WINDOW],
+        k: u32,
+        p: &Pat,
+        qq: &[u8; 32],
+        o: &mut [u32; 32],
+    ) -> (u32, v128) {
         let kk = k as usize;
         let (qv0, qv1) = load_q(qq);
-        let q16 = [u16x8_extend_low_u8x16(qv0), u16x8_extend_high_u8x16(qv0), u16x8_extend_low_u8x16(qv1), u16x8_extend_high_u8x16(qv1)];
+        let q16 = [
+            u16x8_extend_low_u8x16(qv0),
+            u16x8_extend_high_u8x16(qv0),
+            u16x8_extend_low_u8x16(qv1),
+            u16x8_extend_high_u8x16(qv1),
+        ];
         for g in 0..4 {
             // `3 * 25 + 12 + 16 < WINDOW`.
             let a = g * kk;
             let r0 = v128_and(lanes(w, a, p.i0, p.m0), p.mask);
-            store(o, 8 * g, v128_or(r0, i32x4_shl(u32x4_extend_low_u16x8(q16[g]), k)));
+            store(
+                o,
+                8 * g,
+                v128_or(r0, i32x4_shl(u32x4_extend_low_u16x8(q16[g]), k)),
+            );
             let r1 = v128_and(lanes(w, a + p.b1, p.i1, p.m1), p.mask);
-            store(o, 8 * g + 4, v128_or(r1, i32x4_shl(u32x4_extend_high_u16x8(q16[g]), k)));
+            store(
+                o,
+                8 * g + 4,
+                v128_or(r1, i32x4_shl(u32x4_extend_high_u16x8(q16[g]), k)),
+            );
         }
         mask_max(qv0, qv1)
     }
@@ -247,7 +296,13 @@ mod simd {
 /// `blocks`, and whether any value may be escaped (SIMD: the masks in `escm`; else a
 /// quotient byte of 16 or more, to be checked by the post-pass).
 #[inline(never)]
-fn combine(blocks: &[u8], n: usize, q: &[u8], out: &mut [u32], escm: &mut [u32]) -> Result<(usize, bool), Error> {
+fn combine(
+    blocks: &[u8],
+    n: usize,
+    q: &[u8],
+    out: &mut [u32],
+    escm: &mut [u32],
+) -> Result<(usize, bool), Error> {
     let mut at = 0usize;
     let mut copy = [0u8; WINDOW];
     let mut lost = 0u32;
@@ -312,7 +367,11 @@ fn combine(blocks: &[u8], n: usize, q: &[u8], out: &mut [u32], escm: &mut [u32])
             let mut top = 0u8;
             let mk = mask(k);
             for (i, v) in tmp.iter_mut().enumerate().take(m) {
-                let r = if k == 0 { 0 } else { (load64(w, (i * k as usize) >> 3) >> ((i * k as usize) & 7)) & mk };
+                let r = if k == 0 {
+                    0
+                } else {
+                    (load64(w, (i * k as usize) >> 3) >> ((i * k as usize) & 7)) & mk
+                };
                 let x = (qq[i] as u64) << k;
                 lost |= (x >> 32) as u32 & ((qq[i] < CAP) as u32).wrapping_neg();
                 *v = r as u32 | x as u32;
@@ -395,7 +454,14 @@ fn patch_one(esc: &[u8], bit: &mut usize, i: usize, k: u32, out: &mut [u32]) -> 
 /// stream must end there (its last byte holding the last escape, zero padding bits).
 #[cold]
 #[inline(never)]
-fn escapes(blocks: &[u8], end: usize, n: usize, q: &[u8], out: &mut [u32], escm: &[u32]) -> Result<(), Error> {
+fn escapes(
+    blocks: &[u8],
+    end: usize,
+    n: usize,
+    q: &[u8],
+    out: &mut [u32],
+    escm: &[u32],
+) -> Result<(), Error> {
     let esc = &blocks[end..];
     let mut bit = 0usize;
     let mut at = 0usize;
@@ -446,7 +512,13 @@ fn end_of(esc: &[u8], bits: usize) -> Result<(), Error> {
 /// Decodes exactly `n` values from the whole of `bytes` into `out[..n]`, with scratch
 /// `q` (at least `n + 32` bytes) and `escm` (at least `ceil(n / 32)`). The number of
 /// bytes read (`bytes.len()`).
-pub fn decode(bytes: &[u8], n: usize, out: &mut [u32], q: &mut [u8], escm: &mut [u32]) -> Result<usize, Error> {
+pub fn decode(
+    bytes: &[u8],
+    n: usize,
+    out: &mut [u32],
+    q: &mut [u8],
+    escm: &mut [u32],
+) -> Result<usize, Error> {
     if out.len() < n {
         return Err(Error::Output);
     }

@@ -105,7 +105,11 @@ impl<'a> Up<'a> {
 
     #[inline]
     fn head_of(&self, a: usize) -> u32 {
-        if a < self.own_arcs { self.head[a] } else { self.head_extra[a - self.own_arcs] }
+        if a < self.own_arcs {
+            self.head[a]
+        } else {
+            self.head_extra[a - self.own_arcs]
+        }
     }
 }
 
@@ -131,11 +135,17 @@ pub fn relax<const TIE: bool>(
 ) -> Result<(), Error> {
     let mut result = Ok(());
     'nodes: for x in xs {
-        let (xb, xe) = (g.first_out[x as usize] as usize, g.first_out[x as usize + 1] as usize);
+        let (xb, xe) = (
+            g.first_out[x as usize] as usize,
+            g.first_out[x as usize + 1] as usize,
+        );
         for a in xb..xe {
             node_arc[g.head_of(a) as usize] = a as u32;
         }
-        let (db, de) = (g.down_first_out[x as usize] as usize, g.down_first_out[x as usize + 1] as usize);
+        let (db, de) = (
+            g.down_first_out[x as usize] as usize,
+            g.down_first_out[x as usize + 1] as usize,
+        );
         for k in db..de {
             let z = g.down_tail[k];
             let zx = g.down_arc[k] as usize;
@@ -151,7 +161,9 @@ pub fn relax<const TIE: bool>(
             for (i, &y) in heads.iter().enumerate() {
                 let xy = node_arc[y as usize];
                 if xy == INVALID {
-                    result = Err(Error::Invalid("upper triangle not closed: not a chordal completion"));
+                    result = Err(Error::Invalid(
+                        "upper triangle not closed: not a chordal completion",
+                    ));
                     break 'nodes;
                 }
                 let [up_zy, down_zy] = wz[i];
@@ -184,13 +196,21 @@ impl Metric {
     /// [`Metric::customize`] runs.
     pub fn new(cch: &Cch) -> Self {
         let a = cch.arc_count();
-        Metric { w: vec![[INF; 2]; a], how: vec![[NO_HOW; 2]; a], node_arc: vec![INVALID; cch.node_count()] }
+        Metric {
+            w: vec![[INF; 2]; a],
+            how: vec![[NO_HOW; 2]; a],
+            node_arc: vec![INVALID; cch.node_count()],
+        }
     }
 
     /// No arrays yet: [`Router::new_lazy`](crate::route::Router::new_lazy)
     /// allocates a metric at its first customisation.
     pub fn empty() -> Self {
-        Metric { w: Vec::new(), how: Vec::new(), node_arc: Vec::new() }
+        Metric {
+            w: Vec::new(),
+            how: Vec::new(),
+            node_arc: Vec::new(),
+        }
     }
 
     /// Whether the arrays are allocated (always, but for [`Metric::empty`]).
@@ -240,7 +260,15 @@ impl Metric {
     pub fn customize(&mut self, cch: &Cch, weights: &[u32]) -> Result<(), Error> {
         self.init(cch, weights)?;
         let n = cch.node_count() as u32;
-        relax::<false>(&Up::of(cch), 0..n, 0, &mut self.w, &mut self.how, &mut self.node_arc, |z| z)
+        relax::<false>(
+            &Up::of(cch),
+            0..n,
+            0,
+            &mut self.w,
+            &mut self.how,
+            &mut self.node_arc,
+            |z| z,
+        )
     }
 
     /// The parts of the metric, for customisations driven from outside

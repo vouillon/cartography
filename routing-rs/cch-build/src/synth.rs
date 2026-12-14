@@ -3,8 +3,8 @@
 //! zero-length segments, built into a pack the way `osmq routing-pack` does
 //! (graph, CCH, arc → edge map, shapes, segments).
 
-use crate::rng::Rng;
 use crate::OrderConfig;
+use crate::rng::Rng;
 use cch::pack::{LENGTH, Parts};
 use cch::{Graph, INF};
 
@@ -50,9 +50,21 @@ pub fn pack(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool) -> Synth {
 }
 
 /// [`pack`] with the groups of the metrics.
-pub fn pack_grouped(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool, groups: &[u32; 4]) -> Synth {
-    let pts: Vec<(f32, f32)> =
-        (0..n).map(|_| ((rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32, (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32)).collect();
+pub fn pack_grouped(
+    rng: &mut Rng,
+    n: u32,
+    size: f64,
+    shuffle_segments: bool,
+    groups: &[u32; 4],
+) -> Synth {
+    let pts: Vec<(f32, f32)> = (0..n)
+        .map(|_| {
+            (
+                (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32,
+                (rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size) as f32,
+            )
+        })
+        .collect();
     // Undirected edges: to a few near vertices (in a random sample), a few
     // long ones, parallel edges and loops.
     let mut pairs: Vec<(u32, u32)> = Vec::new();
@@ -61,7 +73,10 @@ pub fn pack_grouped(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool, gr
             .map(|_| rng.below_u32(n))
             .filter(|&v| v != u)
             .map(|v| {
-                let (dx, dy) = (pts[u as usize].0 - pts[v as usize].0, pts[u as usize].1 - pts[v as usize].1);
+                let (dx, dy) = (
+                    pts[u as usize].0 - pts[v as usize].0,
+                    pts[u as usize].1 - pts[v as usize].1,
+                );
                 (dx * dx + dy * dy, v)
             })
             .collect();
@@ -90,11 +105,19 @@ pub fn pack_grouped(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool, gr
     for &(u, v) in &pairs {
         let (a, b) = (pts[u as usize], pts[v as usize]);
         let mut s = vec![a];
-        let inner = if u == v { 2 + rng.below_u32(3) } else { rng.below_u32(4) };
+        let inner = if u == v {
+            2 + rng.below_u32(3)
+        } else {
+            rng.below_u32(4)
+        };
         for i in 1..=inner {
             let f = i as f32 / (inner + 1) as f32;
-            let j = |r: &mut Rng| (r.below_u32(2001) as f32 - 1000.0) / 1000.0 * (size as f32 / 200.0);
-            let p = (a.0 + (b.0 - a.0) * f + j(rng), a.1 + (b.1 - a.1) * f + j(rng));
+            let j =
+                |r: &mut Rng| (r.below_u32(2001) as f32 - 1000.0) / 1000.0 * (size as f32 / 200.0);
+            let p = (
+                a.0 + (b.0 - a.0) * f + j(rng),
+                a.1 + (b.1 - a.1) * f + j(rng),
+            );
             s.push(p);
             if rng.below_u32(8) == 0 {
                 s.push(p); // a zero-length segment
@@ -157,8 +180,14 @@ pub fn pack_grouped(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool, gr
     let ng = groups[..3].iter().max().map_or(0, |&x| x + 1) as usize;
     let cchs: Vec<Vec<u8>> = (0..ng as u32)
         .map(|gr| {
-            let names: Vec<&str> = (0..3).filter(|&k| groups[k] == gr).map(|k| PROFILES[k]).collect();
-            crate::group::build_group(&g, &names, &OrderConfig::default()).expect("group").0.to_bytes()
+            let names: Vec<&str> = (0..3)
+                .filter(|&k| groups[k] == gr)
+                .map(|k| PROFILES[k])
+                .collect();
+            crate::group::build_group(&g, &names, &OrderConfig::default())
+                .expect("group")
+                .0
+                .to_bytes()
         })
         .collect();
     let cch_refs: Vec<&[u8]> = cchs.iter().map(|c| &c[..]).collect();
@@ -184,5 +213,8 @@ pub fn pack_grouped(rng: &mut Rng, n: u32, size: f64, shuffle_segments: bool, gr
         snap_seg: &segs,
     }
     .to_bytes();
-    Synth { bytes, extent: [0.0, 0.0, size, size] }
+    Synth {
+        bytes,
+        extent: [0.0, 0.0, size, size],
+    }
 }

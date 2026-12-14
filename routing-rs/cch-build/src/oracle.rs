@@ -21,14 +21,24 @@ pub fn fraction(pack: &Pack, e: u32, seg: u32, t: f64) -> f64 {
         })
         .collect();
     let total: f64 = lens.iter().fold(0.0, |a, l| a + l);
-    let before: f64 = lens[..(seg - r.start) as usize].iter().fold(0.0, |a, l| a + l);
+    let before: f64 = lens[..(seg - r.start) as usize]
+        .iter()
+        .fold(0.0, |a, l| a + l);
     let at = before + t * lens[(seg - r.start) as usize];
-    if total > 0.0 { (at / total).clamp(0.0, 1.0) } else { 0.0 }
+    if total > 0.0 {
+        (at / total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// A snapped position and its fraction.
 pub fn snap(pack: &Pack, metric: usize, x: f64, y: f64, max_dist: f64) -> Option<(Snap, f64)> {
-    let max_d2 = if max_dist.is_finite() { max_dist * max_dist } else { f64::INFINITY };
+    let max_d2 = if max_dist.is_finite() {
+        max_dist * max_dist
+    } else {
+        f64::INFINITY
+    };
     nearest_brute(pack, metric, x, y, max_d2).map(|s| (s, fraction(pack, s.edge, s.seg, s.t)))
 }
 
@@ -40,7 +50,9 @@ pub struct RouteOracle {
 impl RouteOracle {
     /// State for a pack.
     pub fn new(pack: &Pack) -> Self {
-        RouteOracle { dij: Dijkstra::new(pack.graph.node_count()) }
+        RouteOracle {
+            dij: Dijkstra::new(pack.graph.node_count()),
+        }
     }
 
     /// The least cost from `s` to `t` (edge, fraction) with weights `w`, or

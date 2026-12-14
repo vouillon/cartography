@@ -33,7 +33,11 @@ impl Rng {
 }
 
 /// A container: magic, version, sections `(name, dtype code, count, payload)`.
-pub fn container(magic: &[u8; 8], version: u32, sections: &[(&str, u32, usize, Vec<u8>)]) -> Vec<u8> {
+pub fn container(
+    magic: &[u8; 8],
+    version: u32,
+    sections: &[(&str, u32, usize, Vec<u8>)],
+) -> Vec<u8> {
     let align = |x: usize| x.div_ceil(64) * 64;
     let mut off = align(32 + 48 * sections.len());
     let mut offsets = Vec::new();
@@ -68,7 +72,13 @@ pub type Group = [i32; 8];
 
 /// A chunk with `points` points (all zero), its groups and features, and
 /// the two coded streams.
-pub fn chunk(points: usize, groups: &[Group], feat_point: &[i32], topo: &[u8], bits: &[u8]) -> Vec<u8> {
+pub fn chunk(
+    points: usize,
+    groups: &[Group],
+    feat_point: &[i32],
+    topo: &[u8],
+    bits: &[u8],
+) -> Vec<u8> {
     let flat: Vec<i32> = groups.iter().flatten().copied().collect();
     let nf = feat_point.len();
     // feat_info is not read by the decoder: zeros.
@@ -105,7 +115,16 @@ pub fn groups(layout: &[Vec<(usize, usize)>]) -> (Vec<Group>, Vec<i32>, usize) {
             i += idx;
             f += 1;
         }
-        gs.push([k as i32, 0, p0 as i32, (p - p0) as i32, i0 as i32, (i - i0) as i32, f0 as i32, (f - f0) as i32]);
+        gs.push([
+            k as i32,
+            0,
+            p0 as i32,
+            (p - p0) as i32,
+            i0 as i32,
+            (i - i0) as i32,
+            f0 as i32,
+            (f - f0) as i32,
+        ]);
     }
     (gs, fp, p)
 }
@@ -119,7 +138,11 @@ pub fn put_varint(b: &mut Vec<u8>, mut v: u64) {
 }
 
 pub fn zigzag(v: i64) -> u64 {
-    if v >= 0 { 2 * v as u64 } else { (-2 * v - 1) as u64 }
+    if v >= 0 {
+        2 * v as u64
+    } else {
+        (-2 * v - 1) as u64
+    }
 }
 
 /// Masks, four to a byte from the low bits up.
@@ -144,13 +167,27 @@ impl Bits {
 /// the iterative decoder is checked against. `None` if the masks do not make
 /// one tree from the first point of the walk to its last.
 pub fn reference_tree(walk: &[u32], masks: &[u8]) -> Option<Vec<u32>> {
-    fn node(i: usize, walk: &[u32], masks: &[u8], mp: &mut usize, out: &mut Vec<u32>) -> Option<usize> {
+    fn node(
+        i: usize,
+        walk: &[u32],
+        masks: &[u8],
+        mp: &mut usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         let msk = *masks.get(*mp)?;
         *mp += 1;
         let slot = out.len();
         out.extend([0, 0, 0]);
-        let k = if msk & 1 != 0 { node(i, walk, masks, mp, out)? } else { i + 1 };
-        let j = if msk & 2 != 0 { node(k, walk, masks, mp, out)? } else { k + 1 };
+        let k = if msk & 1 != 0 {
+            node(i, walk, masks, mp, out)?
+        } else {
+            i + 1
+        };
+        let j = if msk & 2 != 0 {
+            node(k, walk, masks, mp, out)?
+        } else {
+            k + 1
+        };
         out[slot..slot + 3].copy_from_slice(&[*walk.get(i)?, *walk.get(k)?, *walk.get(j)?]);
         Some(j)
     }
@@ -202,7 +239,11 @@ pub fn random_feature(rng: &mut Rng, base: usize, npts: usize, max_tris: usize) 
     let mut topo = Vec::new();
     let mut masks = Vec::new();
     let mut indices = Vec::new();
-    let form = if npts < 3 || max_tris == 0 { 0 } else { rng.below(4) };
+    let form = if npts < 3 || max_tris == 0 {
+        0
+    } else {
+        rng.below(4)
+    };
     match form {
         0 => put_varint(&mut topo, 0),
         1 => {
@@ -260,7 +301,11 @@ pub fn random_feature(rng: &mut Rng, base: usize, npts: usize, max_tris: usize) 
             }
         }
     }
-    Feature { topo, masks, indices }
+    Feature {
+        topo,
+        masks,
+        indices,
+    }
 }
 
 /// A random valid chunk and the indices it decodes to. `wide`: more than
@@ -281,7 +326,11 @@ pub fn random_chunk(rng: &mut Rng, wide: bool) -> (Vec<u8>, Vec<u32>) {
         let mut gind = Vec::new();
         let coded = rng.chance(3, 4);
         for _ in 0..nfeat {
-            let npts = if rng.chance(1, 8) { rng.below(3) } else { 3 + rng.below(60) };
+            let npts = if rng.chance(1, 8) {
+                rng.below(3)
+            } else {
+                3 + rng.below(60)
+            };
             fp.push(p as i32);
             let ft = random_feature(rng, p, npts, 30);
             gtopo.extend(ft.topo);
@@ -308,7 +357,16 @@ pub fn random_chunk(rng: &mut Rng, wide: bool) -> (Vec<u8>, Vec<u32>) {
             }
             expected.extend(gind);
         }
-        groups.push([k as i32, 0, p0 as i32, (p - p0) as i32, i0 as i32, (expected.len() - i0) as i32, f0 as i32, (f - f0) as i32]);
+        groups.push([
+            k as i32,
+            0,
+            p0 as i32,
+            (p - p0) as i32,
+            i0 as i32,
+            (expected.len() - i0) as i32,
+            f0 as i32,
+            (f - f0) as i32,
+        ]);
     }
     (chunk(p, &groups, &fp, &topo, &bits.bytes), expected)
 }
@@ -328,9 +386,19 @@ pub fn read_dump(path: &Path) -> Vec<Reference> {
     let mut i = 0;
     let mut out = Vec::new();
     while 4 * i < b.len() {
-        let (chunk, offset, length, n) = (u32_at(i), u32_at(i + 1) as usize, u32_at(i + 2) as usize, u32_at(i + 3) as usize);
+        let (chunk, offset, length, n) = (
+            u32_at(i),
+            u32_at(i + 1) as usize,
+            u32_at(i + 2) as usize,
+            u32_at(i + 3) as usize,
+        );
         let indices = (0..n).map(|j| u32_at(i + 4 + j)).collect();
-        out.push(Reference { chunk, offset, length, indices });
+        out.push(Reference {
+            chunk,
+            offset,
+            length,
+            indices,
+        });
         i += 4 + n;
     }
     out
@@ -339,12 +407,18 @@ pub fn read_dump(path: &Path) -> Vec<Reference> {
 /// The reference dumps (`<name>.ref.bin` in `$TRICODEC_REFERENCE_DIR`), by
 /// name, sorted.
 pub fn dumps() -> Vec<(String, PathBuf)> {
-    let Some(dir) = std::env::var_os("TRICODEC_REFERENCE_DIR") else { return Vec::new() };
+    let Some(dir) = std::env::var_os("TRICODEC_REFERENCE_DIR") else {
+        return Vec::new();
+    };
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.filter_map(|e| {
                 let p = e.ok()?.path();
-                let name = p.file_name()?.to_str()?.strip_suffix(".ref.bin")?.to_string();
+                let name = p
+                    .file_name()?
+                    .to_str()?
+                    .strip_suffix(".ref.bin")?
+                    .to_string();
                 Some((name, p))
             })
             .collect()
@@ -371,14 +445,17 @@ pub fn decode_u32s(chunk: &[u8]) -> Result<Vec<u32>, tricodec::Error> {
     let mut walk = vec![0u32; tricodec::decode::scratch_len(n)];
     let mut stack = vec![0u32; tricodec::decode::scratch_len(n)];
     // A u32 vector is aligned for either index size.
-    let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 4 * out.len()) };
+    let bytes: &mut [u8] =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 4 * out.len()) };
     let k = tricodec::decode(chunk, bytes, &mut walk, &mut stack)?;
     assert_eq!(k, n);
     if c.wide() {
         out.truncate(k);
         Ok(out)
     } else {
-        Ok((0..k).map(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) as u32).collect())
+        Ok((0..k)
+            .map(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) as u32)
+            .collect())
     }
 }
 
@@ -392,23 +469,53 @@ pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, us
     let map = std::fs::read(dir.join(format!("{name}.map"))).ok()?;
     let (c, version) = [7, 6, 5]
         .into_iter()
-        .find_map(|v| Container::parse(&map, b"OSMMAP\0\0", v).ok().map(|c| (c, v)))
+        .find_map(|v| {
+            Container::parse(&map, b"OSMMAP\0\0", v)
+                .ok()
+                .map(|c| (c, v))
+        })
         .expect("manifest of version 5, 6 or 7");
-    let f64s = |b: &[u8]| -> Vec<f64> { b.chunks_exact(8).map(|x| f64::from_le_bytes(x.try_into().unwrap())).collect() };
+    let f64s = |b: &[u8]| -> Vec<f64> {
+        b.chunks_exact(8)
+            .map(|x| f64::from_le_bytes(x.try_into().unwrap()))
+            .collect()
+    };
     let meta = f64s(c.section(b"meta", DType::F64).expect("meta").bytes);
     let format = if version >= 6 { meta[2] as u32 } else { 2 };
     let w = if version == 7 { 9 } else { 8 };
     let records = |v: Vec<f64>| -> Vec<(usize, usize, usize)> {
-        v.chunks_exact(w).map(|r| (r[0] as usize, r[1] as usize, r[if w == 9 { 8 } else { 1 }] as usize)).collect()
+        v.chunks_exact(w)
+            .map(|r| {
+                (
+                    r[0] as usize,
+                    r[1] as usize,
+                    r[if w == 9 { 8 } else { 1 }] as usize,
+                )
+            })
+            .collect()
     };
-    let mut all = records(f64s(c.section(b"chunks", DType::F64).expect("chunks").bytes));
-    let index = c.section(b"index_file", DType::U8).expect("index_file").bytes;
+    let mut all = records(f64s(
+        c.section(b"chunks", DType::F64).expect("chunks").bytes,
+    ));
+    let index = c
+        .section(b"index_file", DType::U8)
+        .expect("index_file")
+        .bytes;
     if !index.is_empty() {
         let idx = std::fs::read(dir.join(std::str::from_utf8(index).unwrap())).expect("index file");
         for p in f64s(c.section(b"pages", DType::F64).expect("pages").bytes).chunks_exact(4) {
             let (off, len) = (p[0] as usize, p[1] as usize);
-            let page = Container::parse(&idx[off..off + len], b"OSMMPAGE", if version == 7 { 2 } else { 1 }).expect("page");
-            all.extend(records(f64s(page.section(b"chunks", DType::F64).expect("page chunks").bytes)));
+            let page = Container::parse(
+                &idx[off..off + len],
+                b"OSMMPAGE",
+                if version == 7 { 2 } else { 1 },
+            )
+            .expect("page");
+            all.extend(records(f64s(
+                page.section(b"chunks", DType::F64)
+                    .expect("page chunks")
+                    .bytes,
+            )));
         }
     }
     all.sort();
@@ -418,7 +525,10 @@ pub fn map_records(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize, us
 /// Every chunk record `(offset, length)` of a map (see [`map_records`]).
 pub fn map_chunks(dir: &Path, name: &str) -> Option<(u32, Vec<(usize, usize)>)> {
     let (format, records) = map_records(dir, name)?;
-    Some((format, records.into_iter().map(|(o, l, _)| (o, l)).collect()))
+    Some((
+        format,
+        records.into_iter().map(|(o, l, _)| (o, l)).collect(),
+    ))
 }
 
 /// The geometry chunks of a map (magic `OSMCHUNK`, label chunks left out).
@@ -447,18 +557,29 @@ pub fn decode_v3(bytes: &[u8]) -> Result<(Vec<f32>, Vec<u32>), tricodec::Error> 
     let mut values = vec![0u32; 2 * np];
     let mut quot = vec![0u8; 2 * np + 32];
     let mut escm = vec![0u32; (2 * np).div_ceil(32)];
-    c.decode_points(&mut points, &mut feat, &mut lens, &mut extra, &mut values, &mut quot, &mut escm)?;
+    c.decode_points(
+        &mut points,
+        &mut feat,
+        &mut lens,
+        &mut extra,
+        &mut values,
+        &mut quot,
+        &mut escm,
+    )?;
     let mut out = vec![0u32; ni.max(1)];
     let mut walk = vec![0u32; tricodec::decode::scratch_len(ni)];
     let mut stack = vec![0u32; tricodec::decode::scratch_len(ni)];
     // SAFETY: a u32 vector viewed as bytes (aligned for either index size).
-    let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 4 * out.len()) };
+    let bytes: &mut [u8] =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 4 * out.len()) };
     let n = c.decode_indices(&feat, bytes, &mut walk, &mut stack)?;
     let idx = if c.index_bytes() == 4 {
         out[..n].to_vec()
     } else {
         let b = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, 2 * n) };
-        b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]]) as u32).collect()
+        b.chunks_exact(2)
+            .map(|x| u16::from_le_bytes([x[0], x[1]]) as u32)
+            .collect()
     };
     Ok((points, idx))
 }
@@ -526,7 +647,10 @@ pub struct LsbBits {
 
 impl LsbBits {
     pub fn new() -> LsbBits {
-        LsbBits { out: Vec::new(), n: 0 }
+        LsbBits {
+            out: Vec::new(),
+            n: 0,
+        }
     }
     /// The `n` low bits of `v` (`n <= 64`).
     pub fn put(&mut self, v: u64, n: u32) {
@@ -588,7 +712,13 @@ fn rice_cost(block: &[u32], k: u32) -> u64 {
             .iter()
             .map(|&v| {
                 let q = (v as u64) >> k;
-                q.min(16) + 1 + if q >= 16 { 6 + bit_length(q - 16) as u64 } else { 0 }
+                q.min(16)
+                    + 1
+                    + if q >= 16 {
+                        6 + bit_length(q - 16) as u64
+                    } else {
+                        0
+                    }
             })
             .sum::<u64>()
 }

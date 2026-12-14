@@ -235,7 +235,9 @@ pub fn hash64(bytes: &[u8]) -> u64 {
     if !tail.is_empty() {
         let mut last = [0u8; 8];
         last[..tail.len()].copy_from_slice(tail);
-        h = (h ^ u64::from_le_bytes(last)).rotate_left(29).wrapping_mul(K);
+        h = (h ^ u64::from_le_bytes(last))
+            .rotate_left(29)
+            .wrapping_mul(K);
     }
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -298,13 +300,16 @@ pub struct Manifest<'a> {
 }
 
 fn profile_names<'a>(c: &Container<'a>) -> Result<Vec<&'a str>, Error> {
-    let names = core::str::from_utf8(c.u8s("profiles", None)?).map_err(|_| Error::BadSection("profiles"))?;
+    let names = core::str::from_utf8(c.u8s("profiles", None)?)
+        .map_err(|_| Error::BadSection("profiles"))?;
     let profiles: Vec<&str> = match names.strip_suffix('\n') {
         Some(body) => body.split('\n').collect(),
         None if names.is_empty() => Vec::new(),
         None => return Err(Error::BadSection("profiles")),
     };
-    if profiles.len() > crate::pack::MAX_PROFILES || profiles.iter().any(|p| p.is_empty() || p.len() > 18) {
+    if profiles.len() > crate::pack::MAX_PROFILES
+        || profiles.iter().any(|p| p.is_empty() || p.len() > 18)
+    {
         return Err(Error::BadSection("profiles"));
     }
     Ok(profiles)
@@ -321,13 +326,25 @@ impl<'a> Manifest<'a> {
         let profiles = profile_names(&c)?;
         let sizes = c.u32s("sizes", Some(SIZES))?;
         let metrics = profiles.len() + 1;
-        let (ng, m, nq, nc) = (sizes[SIZE_GROUPS] as usize, sizes[SIZE_CELLS] as usize, sizes[SIZE_GEOMS] as usize, sizes[SIZE_CHUNKS] as usize);
-        if sizes[SIZE_METRICS] as usize != metrics || m >= (1 << 24) || nq >= (1 << 24) || ng > metrics || nc >= (1 << 26) {
+        let (ng, m, nq, nc) = (
+            sizes[SIZE_GROUPS] as usize,
+            sizes[SIZE_CELLS] as usize,
+            sizes[SIZE_GEOMS] as usize,
+            sizes[SIZE_CHUNKS] as usize,
+        );
+        if sizes[SIZE_METRICS] as usize != metrics
+            || m >= (1 << 24)
+            || nq >= (1 << 24)
+            || ng > metrics
+            || nc >= (1 << 26)
+        {
             return Err(Error::BadSection("sizes"));
         }
         let np = ng + m;
         let metric_group = c.u32s("metric_group", Some(metrics))?;
-        if metric_group.iter().any(|&g| g as usize >= ng) || (0..ng as u32).any(|g| !metric_group[..metrics - 1].contains(&g)) {
+        if metric_group.iter().any(|&g| g as usize >= ng)
+            || (0..ng as u32).any(|g| !metric_group[..metrics - 1].contains(&g))
+        {
             return Err(Error::Invalid("metric groups"));
         }
         let group = c.u32s("group", Some(6 * ng))?;
@@ -363,15 +380,21 @@ impl<'a> Manifest<'a> {
         let (mut cell, mut part) = (0u32, 0u32);
         for g in 0..ng {
             let gr = &mf.group[6 * g..6 * g + 6];
-            if gr[GROUP_FIRST_CELL] != cell || gr[GROUP_FIRST_PART] != part || gr[GROUP_T_NODES] > gr[GROUP_RANKS] {
+            if gr[GROUP_FIRST_CELL] != cell
+                || gr[GROUP_FIRST_PART] != part
+                || gr[GROUP_T_NODES] > gr[GROUP_RANKS]
+            {
                 return Err(Error::Invalid("groups"));
             }
             cell += gr[GROUP_CELLS];
             part += 1 + gr[GROUP_CELLS];
-            mf.part_group.extend(core::iter::repeat_n(g as u32, 1 + gr[GROUP_CELLS] as usize));
+            mf.part_group
+                .extend(core::iter::repeat_n(g as u32, 1 + gr[GROUP_CELLS] as usize));
             let n = gr[GROUP_RANKS];
             let mut prev = 0u32;
-            for i in gr[GROUP_FIRST_CELL] as usize..(gr[GROUP_FIRST_CELL] + gr[GROUP_CELLS]) as usize {
+            for i in
+                gr[GROUP_FIRST_CELL] as usize..(gr[GROUP_FIRST_CELL] + gr[GROUP_CELLS]) as usize
+            {
                 let (b, e) = (mf.cell_rank[2 * i], mf.cell_rank[2 * i + 1]);
                 if b < prev || b >= e || e > n {
                     return Err(Error::Invalid("cell ranks"));
@@ -412,9 +435,16 @@ impl<'a> Manifest<'a> {
                 name(ch, Chunk::Defaults(k as u32))?;
             }
         }
-        mf.chunk_kind = kind.into_iter().collect::<Option<Vec<Chunk>>>().ok_or(Error::Invalid("chunk table"))?;
+        mf.chunk_kind = kind
+            .into_iter()
+            .collect::<Option<Vec<Chunk>>>()
+            .ok_or(Error::Invalid("chunk table"))?;
         let hybrid = mf.sizes[SIZE_HYBRID] == 1;
-        if mf.defaults_chunk.iter().any(|&ch| (ch != INVALID) != hybrid) {
+        if mf
+            .defaults_chunk
+            .iter()
+            .any(|&ch| (ch != INVALID) != hybrid)
+        {
             return Err(Error::Invalid("defaults"));
         }
         // Part geometry: increasing ids, each geometry in at most one part
@@ -441,19 +471,39 @@ impl<'a> Manifest<'a> {
             mf.part_edges.push(edges as u32);
         }
         // A copy for each group needing a geometry chunk, and only those.
-        if seen.iter().zip(mf.geom_chunk.iter()).any(|(&p, &ch)| (p == INVALID) != (ch == INVALID)) || (0..nq).any(|q| seen[q * ng..(q + 1) * ng].iter().all(|&p| p == INVALID)) {
+        if seen
+            .iter()
+            .zip(mf.geom_chunk.iter())
+            .any(|(&p, &ch)| (p == INVALID) != (ch == INVALID))
+            || (0..nq).any(|q| seen[q * ng..(q + 1) * ng].iter().all(|&p| p == INVALID))
+        {
             return Err(Error::Invalid("geometry copies"));
         }
         mf.geom_part = seen;
         if !mf.cell_boxes.len().is_multiple_of(4) {
             return Err(Error::BadSection("cell_boxes"));
         }
-        check_first_out(&mf.cell_box_first, m, mf.cell_boxes.len() / 4, "cell_box_first")?;
-        if mf.cell_boxes.as_chunks::<4>().0.iter().any(|b| !(b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3])) {
+        check_first_out(
+            &mf.cell_box_first,
+            m,
+            mf.cell_boxes.len() / 4,
+            "cell_box_first",
+        )?;
+        if mf
+            .cell_boxes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| !(b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3]))
+        {
             return Err(Error::Invalid("cell boxes"));
         }
         let o = &mf.chunk_offset;
-        if o.iter().any(|&x| !(x >= 0.0 && x <= 9.0e15 && x.fract() == 0.0)) || o.windows(2).any(|w| w[0] > w[1]) || o[0] != 0.0 {
+        if o.iter()
+            .any(|&x| !(x >= 0.0 && x <= 9.0e15 && x.fract() == 0.0))
+            || o.windows(2).any(|w| w[0] > w[1])
+            || o[0] != 0.0
+        {
             return Err(Error::Invalid("chunk offsets"));
         }
         Ok(mf)
@@ -502,7 +552,9 @@ impl<'a> Manifest<'a> {
 
     /// The group of cell `c`.
     pub fn cell_group(&self, c: usize) -> usize {
-        (0..self.groups()).rfind(|&g| self.group_info(g, GROUP_FIRST_CELL) as usize <= c).unwrap_or(0)
+        (0..self.groups())
+            .rfind(|&g| self.group_info(g, GROUP_FIRST_CELL) as usize <= c)
+            .unwrap_or(0)
     }
 
     /// The cell of part `p`, if not a T.
@@ -526,7 +578,8 @@ impl<'a> Manifest<'a> {
 
     /// The boxes of cell `c`'s segments (4 values each).
     pub fn boxes_of(&self, c: usize) -> &[f32] {
-        &self.cell_boxes[4 * self.cell_box_first[c] as usize..4 * self.cell_box_first[c + 1] as usize]
+        &self.cell_boxes
+            [4 * self.cell_box_first[c] as usize..4 * self.cell_box_first[c + 1] as usize]
     }
 
     /// The part of group `g` needing geometry chunk `q`, if any.
@@ -537,12 +590,19 @@ impl<'a> Manifest<'a> {
 
     /// Chunk of the defaults of metric `k`, if the pack has them.
     pub fn defaults_of(&self, k: usize) -> Option<usize> {
-        self.defaults_chunk.get(k).copied().filter(|&c| c != INVALID).map(|c| c as usize)
+        self.defaults_chunk
+            .get(k)
+            .copied()
+            .filter(|&c| c != INVALID)
+            .map(|c| c as usize)
     }
 
     /// Byte range of a chunk.
     pub fn range(&self, chunk: usize) -> (u64, u64) {
-        (self.chunk_offset[chunk] as u64, self.chunk_offset[chunk + 1] as u64)
+        (
+            self.chunk_offset[chunk] as u64,
+            self.chunk_offset[chunk + 1] as u64,
+        )
     }
 
     /// Hash of a chunk.
@@ -589,7 +649,14 @@ pub struct Edges<'a> {
 }
 
 impl<'a> Edges<'a> {
-    fn parse(c: &Container<'a>, mf: &Manifest, g: usize, ne: usize, handles: usize, arcs: usize) -> Result<Self, Error> {
+    fn parse(
+        c: &Container<'a>,
+        mf: &Manifest,
+        g: usize,
+        ne: usize,
+        handles: usize,
+        arcs: usize,
+    ) -> Result<Self, Error> {
         let arc = c.u32s("e_arc", Some(ne))?;
         let mut w = Vec::new();
         let mut name = alloc::string::String::new();
@@ -603,7 +670,12 @@ impl<'a> Edges<'a> {
             }
             w.push(crate::flat::u32_view(s.bytes));
         }
-        let e = Edges { end: c.u32s("e_end", Some(2 * ne))?, flags: c.u8s("e_flags", Some(ne))?, w, arc };
+        let e = Edges {
+            end: c.u32s("e_end", Some(2 * ne))?,
+            flags: c.u8s("e_flags", Some(ne))?,
+            w,
+            arc,
+        };
         if e.end.iter().any(|&h| h as usize >= handles) {
             return Err(Error::Invalid("edge end"));
         }
@@ -704,7 +776,10 @@ impl<'a> Geom<'a> {
     /// Point `i`.
     #[inline]
     pub fn point_xy(&self, i: u32) -> (f64, f64) {
-        (self.shape_xy[2 * i as usize] as f64, self.shape_xy[2 * i as usize + 1] as f64)
+        (
+            self.shape_xy[2 * i as usize] as f64,
+            self.shape_xy[2 * i as usize + 1] as f64,
+        )
     }
 
     /// Edge of each snappable segment (checks them).
@@ -728,7 +803,10 @@ fn check_up(first_out: &[u32], head: &[u32], nodes: usize, handles: usize) -> Re
     check_first_out(first_out, nodes, head.len(), "up_first_out")?;
     for x in 0..nodes {
         let hs = &head[first_out[x] as usize..first_out[x + 1] as usize];
-        if hs.first().is_some_and(|&h| h as usize <= x) || hs.last().is_some_and(|&h| h as usize >= handles) || hs.windows(2).any(|w| w[0] >= w[1]) {
+        if hs.first().is_some_and(|&h| h as usize <= x)
+            || hs.last().is_some_and(|&h| h as usize >= handles)
+            || hs.windows(2).any(|w| w[0] >= w[1])
+        {
             return Err(Error::Invalid("upward heads"));
         }
     }
@@ -775,8 +853,11 @@ impl<'a> Skeleton<'a> {
         if rank.windows(2).any(|w| w[0] >= w[1]) || rank.last().is_some_and(|&r| r >= n) {
             return Err(Error::Invalid("T ranks"));
         }
-        let cells: usize = (first..first + m).map(|i| (mf.cell_rank[2 * i + 1] - mf.cell_rank[2 * i]) as usize).sum();
-        if rank.iter().any(|&r| mf.cell_of_rank(g, r).is_some()) || rank.len() + cells != n as usize {
+        let cells: usize = (first..first + m)
+            .map(|i| (mf.cell_rank[2 * i + 1] - mf.cell_rank[2 * i]) as usize)
+            .sum();
+        if rank.iter().any(|&r| mf.cell_of_rank(g, r).is_some()) || rank.len() + cells != n as usize
+        {
             return Err(Error::Invalid("T and cells do not partition the ranks"));
         }
         let boundary_first = c.u32s("boundary_first", Some(m + 1))?;
@@ -788,12 +869,22 @@ impl<'a> Skeleton<'a> {
                 return Err(Error::Invalid("boundary"));
             }
             // Boundary vertices rank above the whole cell.
-            if b.first().is_some_and(|&v| rank[v as usize] < mf.cell_rank[2 * (first + i) + 1]) {
+            if b.first()
+                .is_some_and(|&v| rank[v as usize] < mf.cell_rank[2 * (first + i) + 1])
+            {
                 return Err(Error::Invalid("boundary below its cell"));
             }
         }
         let edges = Edges::parse(&c, mf, g, ne, nt, at)?;
-        Ok(Skeleton { group: g as u32, rank, up_first_out, up_head, boundary_first, boundary, edges })
+        Ok(Skeleton {
+            group: g as u32,
+            rank,
+            up_first_out,
+            up_head,
+            boundary_first,
+            boundary,
+            edges,
+        })
     }
 
     /// Number of vertices.
@@ -864,7 +955,12 @@ pub struct Cell<'a> {
 impl<'a> Cell<'a> {
     /// Reads and checks cell chunk `id` (over all groups) against its
     /// manifest and its group's skeleton.
-    pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest, t: &Skeleton) -> Result<Self, Error> {
+    pub fn from_bytes(
+        bytes: &'a [u8],
+        id: usize,
+        mf: &Manifest,
+        t: &Skeleton,
+    ) -> Result<Self, Error> {
         let c = Container::parse(bytes, CELL_MAGIC, VERSION)?;
         let head = c.u32s("head", Some(6))?;
         let g = mf.cell_group(id);
@@ -872,7 +968,14 @@ impl<'a> Cell<'a> {
         let (b, e) = (mf.cell_rank[2 * id], mf.cell_rank[2 * id + 1]);
         let nb = t.boundary_of(local).len();
         let ne = mf.part_edges[mf.cell_part(id)] as usize;
-        if t.group as usize != g || head[0] as usize != g || head[1] as usize != local || head[2] != b || head[3] != e - b || head[4] as usize != nb || head[5] as usize != ne {
+        if t.group as usize != g
+            || head[0] as usize != g
+            || head[1] as usize != local
+            || head[2] != b
+            || head[3] != e - b
+            || head[4] as usize != nb
+            || head[5] as usize != ne
+        {
             return Err(Error::Invalid("cell header"));
         }
         let k = (e - b) as usize;
@@ -886,6 +989,15 @@ impl<'a> Cell<'a> {
                 return Err(Error::Invalid("cell edge outside the cell"));
             }
         }
-        Ok(Cell { id: id as u32, group: g as u32, rank_begin: b, k: k as u32, b: nb as u32, up_first_out, up_head, edges })
+        Ok(Cell {
+            id: id as u32,
+            group: g as u32,
+            rank_begin: b,
+            k: k as u32,
+            b: nb as u32,
+            up_first_out,
+            up_head,
+            edges,
+        })
     }
 }

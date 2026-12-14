@@ -13,7 +13,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 fn fixture(name: &str) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/generated").join(format!("{name}.graph"));
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/generated")
+        .join(format!("{name}.graph"));
     let Ok(bytes) = std::fs::read(&path) else {
         // Written to the stderr handle directly: libtest captures the print
         // macros of passing tests, and the skip must be visible.
@@ -27,8 +29,20 @@ fn fixture(name: &str) {
     let g = Graph::from_bytes(&bytes).expect("fixture graph loads");
     let metrics: Vec<Vec<u32>> = g.attrs.iter().map(|(_, a)| a.to_vec()).collect();
     assert!(!metrics.is_empty());
-    let cch = check_graph(&g, &OrderConfig::default(), &metrics, &Pairs::Random(1000, 77));
-    let _ = writeln!(std::io::stderr(), "fixture {name}: {} nodes, {} edges, {} arcs: 1000 pairs x {} metrics agree", g.node_count(), g.edge_count(), cch.arc_count(), metrics.len());
+    let cch = check_graph(
+        &g,
+        &OrderConfig::default(),
+        &metrics,
+        &Pairs::Random(1000, 77),
+    );
+    let _ = writeln!(
+        std::io::stderr(),
+        "fixture {name}: {} nodes, {} edges, {} arcs: 1000 pairs x {} metrics agree",
+        g.node_count(),
+        g.edge_count(),
+        cch.arc_count(),
+        metrics.len()
+    );
 }
 
 #[test]

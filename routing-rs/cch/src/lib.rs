@@ -113,7 +113,12 @@ impl core::fmt::Display for Error {
 
 /// Checks a CSR offset array: length `n + 1`, starts at 0, non-decreasing,
 /// ends at `m`.
-pub(crate) fn check_first_out(first_out: &[u32], n: usize, m: usize, what: &'static str) -> Result<(), Error> {
+pub(crate) fn check_first_out(
+    first_out: &[u32],
+    n: usize,
+    m: usize,
+    what: &'static str,
+) -> Result<(), Error> {
     if first_out.len() != n + 1 || first_out[0] != 0 || first_out[n] as usize != m {
         return Err(Error::BadSection(what));
     }

@@ -21,12 +21,18 @@ pub struct EdgeList {
 impl EdgeList {
     /// Converts to a CSR graph.
     pub fn into_graph(self) -> Graph<'static> {
-        Graph::from_edges(self.n as usize, &self.edges, self.lon, self.lat).expect("generated graph is valid").0
+        Graph::from_edges(self.n as usize, &self.edges, self.lon, self.lat)
+            .expect("generated graph is valid")
+            .0
     }
 
     fn connect(&mut self, rng: &mut Rng, u: u32, v: u32, oneway_prob: f64) {
         if rng.chance(oneway_prob) {
-            if rng.chance(0.5) { self.edges.push((u, v)) } else { self.edges.push((v, u)) }
+            if rng.chance(0.5) {
+                self.edges.push((u, v))
+            } else {
+                self.edges.push((v, u))
+            }
         } else {
             self.edges.push((u, v));
             self.edges.push((v, u));
@@ -36,7 +42,10 @@ impl EdgeList {
     /// `w × h` grid; each grid link is kept with probability `keep`, and is
     /// one-way (random direction) with probability `oneway_prob`.
     pub fn grid(rng: &mut Rng, w: u32, h: u32, keep: f64, oneway_prob: f64) -> Self {
-        let mut g = EdgeList { n: w * h, ..Default::default() };
+        let mut g = EdgeList {
+            n: w * h,
+            ..Default::default()
+        };
         for y in 0..h {
             for x in 0..w {
                 g.lon.push(x as i32 * 1000 + rng.below_u32(100) as i32);
@@ -60,7 +69,10 @@ impl EdgeList {
     /// `n` random points, each linked to its `k` nearest neighbours
     /// (quadratic, for test sizes only). Planar-ish, like road networks.
     pub fn geometric(rng: &mut Rng, n: u32, k: usize, oneway_prob: f64) -> Self {
-        let mut g = EdgeList { n, ..Default::default() };
+        let mut g = EdgeList {
+            n,
+            ..Default::default()
+        };
         for _ in 0..n {
             g.lon.push(rng.below_u32(1_000_000) as i32);
             g.lat.push(rng.below_u32(1_000_000) as i32);
@@ -95,7 +107,10 @@ impl EdgeList {
     /// `m` uniformly random directed edges over `n` nodes (dense, not
     /// planar: stresses separators and fill-in). May contain loops.
     pub fn random(rng: &mut Rng, n: u32, m: usize) -> Self {
-        let mut g = EdgeList { n, ..Default::default() };
+        let mut g = EdgeList {
+            n,
+            ..Default::default()
+        };
         for _ in 0..n {
             g.lon.push(rng.below_u32(1_000_000) as i32);
             g.lat.push(rng.below_u32(1_000_000) as i32);
@@ -131,7 +146,8 @@ impl EdgeList {
         let mut g = EdgeList::default();
         for p in parts {
             let off = g.n;
-            g.edges.extend(p.edges.iter().map(|&(u, v)| (u + off, v + off)));
+            g.edges
+                .extend(p.edges.iter().map(|&(u, v)| (u + off, v + off)));
             g.lon.extend(p.lon);
             g.lat.extend(p.lat);
             g.n += p.n;

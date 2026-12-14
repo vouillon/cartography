@@ -108,7 +108,11 @@ pub struct Snap {
 pub fn point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> (f64, f64, f64, f64) {
     let (dx, dy) = (bx - ax, by - ay);
     let l2 = dx * dx + dy * dy;
-    let mut t = if l2 > 0.0 { ((px - ax) * dx + (py - ay) * dy) / l2 } else { 0.0 };
+    let mut t = if l2 > 0.0 {
+        ((px - ax) * dx + (py - ay) * dy) / l2
+    } else {
+        0.0
+    };
     t = t.clamp(0.0, 1.0);
     let (qx, qy) = (ax + t * dx, ay + t * dy);
     let (ex, ey) = (px - qx, py - qy);
@@ -138,7 +142,15 @@ pub fn better(d2: f64, tie: u32, best: &Option<Snap>) -> bool {
     }
 }
 
-fn consider<S: Segments + ?Sized>(segs: &S, i: usize, mask: u32, px: f64, py: f64, max_d2: f64, best: &mut Option<Snap>) {
+fn consider<S: Segments + ?Sized>(
+    segs: &S,
+    i: usize,
+    mask: u32,
+    px: f64,
+    py: f64,
+    max_d2: f64,
+    best: &mut Option<Snap>,
+) {
     if segs.mask(i) & mask == 0 {
         return;
     }
@@ -148,12 +160,26 @@ fn consider<S: Segments + ?Sized>(segs: &S, i: usize, mask: u32, px: f64, py: f6
     let (d2, t, x, y) = point_segment(px, py, ax, ay, bx, by);
     let tie = segs.tie(i);
     if d2 <= max_d2 && better(d2, tie, best) {
-        *best = Some(Snap { seg: s, tie, edge: segs.edge(i), t, x, y, d2 });
+        *best = Some(Snap {
+            seg: s,
+            tie,
+            edge: segs.edge(i),
+            t,
+            x,
+            y,
+            d2,
+        });
     }
 }
 
 /// The nearest segment by exhaustive search: the oracle of [`SnapTree::nearest`].
-pub fn nearest_brute<S: Segments + ?Sized>(segs: &S, metric: usize, px: f64, py: f64, max_d2: f64) -> Option<Snap> {
+pub fn nearest_brute<S: Segments + ?Sized>(
+    segs: &S,
+    metric: usize,
+    px: f64,
+    py: f64,
+    max_d2: f64,
+) -> Option<Snap> {
     let mut best = None;
     for i in 0..segs.count() {
         consider(segs, i, 1 << metric, px, py, max_d2, &mut best);
@@ -170,7 +196,12 @@ impl SnapTree {
         let mut masks = Vec::new();
         let mut level_start = vec![0];
         for j in 0..s.div_ceil(FANOUT) {
-            let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            let mut b = [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ];
             let mut m = 0;
             for i in j * FANOUT..((j + 1) * FANOUT).min(s) {
                 let p = segs.first_point(i);
@@ -186,13 +217,26 @@ impl SnapTree {
         }
         level_start.push(boxes.len());
         while level_start[level_start.len() - 1] - level_start[level_start.len() - 2] > 1 {
-            let (lo, hi) = (level_start[level_start.len() - 2], level_start[level_start.len() - 1]);
+            let (lo, hi) = (
+                level_start[level_start.len() - 2],
+                level_start[level_start.len() - 1],
+            );
             for j in 0..(hi - lo).div_ceil(FANOUT) {
-                let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+                let mut b = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
                 let mut m = 0;
                 for c in lo + j * FANOUT..(lo + (j + 1) * FANOUT).min(hi) {
                     let cb = boxes[c];
-                    b = [b[0].min(cb[0]), b[1].min(cb[1]), b[2].max(cb[2]), b[3].max(cb[3])];
+                    b = [
+                        b[0].min(cb[0]),
+                        b[1].min(cb[1]),
+                        b[2].max(cb[2]),
+                        b[3].max(cb[3]),
+                    ];
                     m |= masks[c];
                 }
                 boxes.push(b);
@@ -201,12 +245,21 @@ impl SnapTree {
             level_start.push(boxes.len());
         }
         let levels = level_start.len() - 1;
-        SnapTree { boxes, masks, level_start, stack: Vec::with_capacity(levels * FANOUT + 1) }
+        SnapTree {
+            boxes,
+            masks,
+            level_start,
+            stack: Vec::with_capacity(levels * FANOUT + 1),
+        }
     }
 
     /// Number of levels (0 for an empty tree).
     pub fn levels(&self) -> usize {
-        if self.boxes.is_empty() { 0 } else { self.level_start.len() - 1 }
+        if self.boxes.is_empty() {
+            0
+        } else {
+            self.level_start.len() - 1
+        }
     }
 
     /// Bytes held.
@@ -217,7 +270,14 @@ impl SnapTree {
     /// The nearest segment to `(px, py)` of an edge open to metric `metric`
     /// (bit `metric` of its mask), within squared distance `max_d2`, ties to
     /// the smallest segment id. Allocates nothing.
-    pub fn nearest<S: Segments + ?Sized>(&mut self, segs: &S, metric: usize, px: f64, py: f64, max_d2: f64) -> Option<Snap> {
+    pub fn nearest<S: Segments + ?Sized>(
+        &mut self,
+        segs: &S,
+        metric: usize,
+        px: f64,
+        py: f64,
+        max_d2: f64,
+    ) -> Option<Snap> {
         self.nearest_from(segs, metric, px, py, max_d2, None)
     }
 
@@ -242,7 +302,8 @@ impl SnapTree {
         self.stack.clear();
         let root = self.level_start[levels - 1];
         if self.masks[root] & mask != 0 {
-            self.stack.push(((levels - 1) as u32, 0, box_d2(&self.boxes[root], px, py)));
+            self.stack
+                .push(((levels - 1) as u32, 0, box_d2(&self.boxes[root], px, py)));
         }
         let s = segs.count();
         while let Some((level, node, bd2)) = self.stack.pop() {

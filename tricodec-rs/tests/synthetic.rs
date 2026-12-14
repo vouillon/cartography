@@ -25,13 +25,22 @@ fn varints(v: &[u64]) -> Vec<u8> {
 fn simple_quad_right_then_left() {
     // h = 4 * 4: the walk 0 1 2 3; root on (0, 3).
     // Masks 2, 0: root apex 1, (0, 1, 3); right child (1, 2, 3).
-    assert_eq!(one_group(&[(4, 6)], &[16], &[0b0000_0010]).unwrap(), [0, 1, 3, 1, 2, 3]);
+    assert_eq!(
+        one_group(&[(4, 6)], &[16], &[0b0000_0010]).unwrap(),
+        [0, 1, 3, 1, 2, 3]
+    );
     // Masks 1, 0: root apex 2, (0, 2, 3); left child (0, 1, 2).
-    assert_eq!(one_group(&[(4, 6)], &[16], &[0b0000_0001]).unwrap(), [0, 2, 3, 0, 1, 2]);
+    assert_eq!(
+        one_group(&[(4, 6)], &[16], &[0b0000_0001]).unwrap(),
+        [0, 2, 3, 0, 1, 2]
+    );
     // A feature of 6 points walking only its first 5 (m <= npts), after a
     // feature with no triangle (h = 0), so at base 2: a pentagon, masks 3, 0, 0:
     // root (0, 2, 4), left (0, 1, 2), right (2, 3, 4), plus 2.
-    assert_eq!(one_group(&[(2, 0), (6, 9)], &[0, 20], &[0b0000_0011]).unwrap(), [2, 4, 6, 2, 3, 4, 4, 5, 6]);
+    assert_eq!(
+        one_group(&[(2, 0), (6, 9)], &[0, 20], &[0b0000_0011]).unwrap(),
+        [2, 4, 6, 2, 3, 4, 4, 5, 6]
+    );
 }
 
 #[test]
@@ -50,9 +59,29 @@ fn general_components_runs_up_and_down() {
     //   then 0. Masks 3, 0, 0: root (5, 7, 1), left (5, 6, 7), right (7, 2, 1).
     // Component 2: runs (9, -2), (0, +1): walk 9 8 0; cursor 0 then 7, then
     //   1. Mask 0: (9, 8, 0).
-    let topo = varints(&[10, 2, zigzag(5), zigzag(3), zigzag(2 - 8), zigzag(-2), 2, zigzag(9), zigzag(-2), zigzag(0 - 7), zigzag(1)]);
-    let out = one_group(&[(7, 0), (10, 12)], &[&[0u8][..], &topo].concat(), &[0b0000_0011]).unwrap();
-    let expected: Vec<u32> = [5, 7, 1, 5, 6, 7, 7, 2, 1, 9, 8, 0].iter().map(|v| v + 7).collect();
+    let topo = varints(&[
+        10,
+        2,
+        zigzag(5),
+        zigzag(3),
+        zigzag(2 - 8),
+        zigzag(-2),
+        2,
+        zigzag(9),
+        zigzag(-2),
+        zigzag(0 - 7),
+        zigzag(1),
+    ]);
+    let out = one_group(
+        &[(7, 0), (10, 12)],
+        &[&[0u8][..], &topo].concat(),
+        &[0b0000_0011],
+    )
+    .unwrap();
+    let expected: Vec<u32> = [5, 7, 1, 5, 6, 7, 7, 2, 1, 9, 8, 0]
+        .iter()
+        .map(|v| v + 7)
+        .collect();
     assert_eq!(out, expected);
 }
 
@@ -73,14 +102,23 @@ fn masks_across_features_groups_and_bytes() {
 #[test]
 fn h_two_is_no_component() {
     // h = 4 * 0 + 2: zero components, accepted by the OCaml decoder too.
-    assert_eq!(one_group(&[(3, 0), (4, 6)], &[2, 16], &[0b10]).unwrap(), [3, 4, 6, 4, 5, 6]);
+    assert_eq!(
+        one_group(&[(3, 0), (4, 6)], &[2, 16], &[0b10]).unwrap(),
+        [3, 4, 6, 4, 5, 6]
+    );
 }
 
 /// A fan of `m` points: all left (masks 1 ... 1 0) or all right (2 ... 2 0).
 fn fan(m: usize, left: bool) {
     let mut bits = Bits::default();
     for t in 0..m - 2 {
-        bits.put(if t == m - 3 { 0 } else if left { 1 } else { 2 });
+        bits.put(if t == m - 3 {
+            0
+        } else if left {
+            1
+        } else {
+            2
+        });
     }
     let topo = varints(&[4 * m as u64]);
     let out = one_group(&[(m, 3 * (m - 2))], &topo, &bits.bytes).unwrap();
@@ -137,7 +175,10 @@ fn long_general_walk() {
     let mut bits = Bits::default();
     masks.iter().for_each(|&m| bits.put(m));
     let expected = reference_tree(&walk, &masks).unwrap();
-    assert_eq!(one_group(&[(npts, expected.len())], &topo, &bits.bytes).unwrap(), expected);
+    assert_eq!(
+        one_group(&[(npts, expected.len())], &topo, &bits.bytes).unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -169,7 +210,10 @@ fn wide_chunk_is_u32() {
     let n = chunk.index_count();
     let (mut w, mut s) = (vec![0; scratch_len(n)], vec![0; scratch_len(n)]);
     let mut o16 = vec![0u16; n];
-    assert_eq!(chunk.decode_u16(&mut o16, &mut w, &mut s), Err(Error::Output));
+    assert_eq!(
+        chunk.decode_u16(&mut o16, &mut w, &mut s),
+        Err(Error::Output)
+    );
     let mut o32 = vec![0u32; n];
     assert_eq!(chunk.decode_u32(&mut o32, &mut w, &mut s), Ok(n));
     assert_eq!(o32, expected);
@@ -184,7 +228,11 @@ fn errors() {
     let plain = container(
         b"OSMCHUNK",
         2,
-        &[("points", 6, 2 * np, vec![0; 8 * np]), ("groups", 5, 8, i32s(&flat)), ("feat_point", 5, 1, i32s(&fp))],
+        &[
+            ("points", 6, 2 * np, vec![0; 8 * np]),
+            ("groups", 5, 8, i32s(&flat)),
+            ("feat_point", 5, 1, i32s(&fp)),
+        ],
     );
     assert_eq!(decode_u32s(&plain), Err(Error::NoCoded));
     let good = chunk(np, &gs, &fp, &[16], &[2]);
@@ -207,19 +255,37 @@ fn errors() {
     // Groups: index range not contiguous; feature out of its group.
     let mut g2 = gs.clone();
     g2[0][4] = 3;
-    assert_eq!(decode_u32s(&chunk(np, &g2, &fp, &[16], &[2])), Err(Error::Groups));
-    assert_eq!(decode_u32s(&chunk(np, &gs, &[5], &[16], &[2])), Err(Error::Groups));
+    assert_eq!(
+        decode_u32s(&chunk(np, &g2, &fp, &[16], &[2])),
+        Err(Error::Groups)
+    );
+    assert_eq!(
+        decode_u32s(&chunk(np, &gs, &[5], &[16], &[2])),
+        Err(Error::Groups)
+    );
     let mut g2 = gs.clone();
     g2[0][7] = i32::MAX;
-    assert_eq!(decode_u32s(&chunk(np, &g2, &fp, &[16], &[2])), Err(Error::Groups));
+    assert_eq!(
+        decode_u32s(&chunk(np, &g2, &fp, &[16], &[2])),
+        Err(Error::Groups)
+    );
     // Varint: truncated, too long.
     assert_eq!(quad(&[0x90], &[2]), Err(Error::Varint));
-    assert_eq!(quad(&[0x90, 0x80, 0x80, 0x80, 0x00], &[2]), Err(Error::Varint));
+    assert_eq!(
+        quad(&[0x90, 0x80, 0x80, 0x80, 0x00], &[2]),
+        Err(Error::Varint)
+    );
     // Range: a walk longer than the feature, of 2 points, a run out of it.
     assert_eq!(quad(&[20], &[2]), Err(Error::Range));
     assert_eq!(quad(&[8], &[2]), Err(Error::Range));
-    assert_eq!(quad(&varints(&[6, 1, zigzag(2), zigzag(3)]), &[2]), Err(Error::Range));
-    assert_eq!(quad(&varints(&[6, 1, zigzag(0), zigzag(0)]), &[2]), Err(Error::Range));
+    assert_eq!(
+        quad(&varints(&[6, 1, zigzag(2), zigzag(3)]), &[2]),
+        Err(Error::Range)
+    );
+    assert_eq!(
+        quad(&varints(&[6, 1, zigzag(0), zigzag(0)]), &[2]),
+        Err(Error::Range)
+    );
     assert_eq!(quad(&varints(&[3, 0, 1, 4]), &[]), Err(Error::Range));
     // Tree: masks stepping past the end, or ending early.
     assert_eq!(quad(&[16], &[0b0000]), Err(Error::Tree));
@@ -233,13 +299,29 @@ fn errors() {
     // Output and scratch too small, misaligned output.
     let c = Chunk::parse(&good).unwrap();
     let (mut w, mut s) = (vec![0; 4], vec![0; 4]);
-    assert_eq!(c.decode_u16(&mut [0; 5], &mut w, &mut s), Err(Error::Output));
-    assert_eq!(c.decode_u16(&mut [0; 6], &mut w[..3], &mut s), Err(Error::Scratch));
-    assert_eq!(c.decode_u16(&mut [0; 6], &mut w, &mut s[..2]), Err(Error::Scratch));
+    assert_eq!(
+        c.decode_u16(&mut [0; 5], &mut w, &mut s),
+        Err(Error::Output)
+    );
+    assert_eq!(
+        c.decode_u16(&mut [0; 6], &mut w[..3], &mut s),
+        Err(Error::Scratch)
+    );
+    assert_eq!(
+        c.decode_u16(&mut [0; 6], &mut w, &mut s[..2]),
+        Err(Error::Scratch)
+    );
     let mut buf = [0u32; 8];
-    let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, 32) };
-    assert_eq!(tricodec::decode(&good, &mut bytes[1..], &mut w, &mut s), Err(Error::Output));
-    assert_eq!(tricodec::decode(&good, &mut bytes[2..], &mut w, &mut s), Ok(6));
+    let bytes: &mut [u8] =
+        unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, 32) };
+    assert_eq!(
+        tricodec::decode(&good, &mut bytes[1..], &mut w, &mut s),
+        Err(Error::Output)
+    );
+    assert_eq!(
+        tricodec::decode(&good, &mut bytes[2..], &mut w, &mut s),
+        Ok(6)
+    );
     // Codes are distinct and negative.
     let all = [
         Error::NoCoded,
@@ -273,7 +355,15 @@ fn export_table() {
         assert_eq!(td_decode(c.len() as u32), Error::Arg.code());
     }
     let c_info = tricodec::Chunk::parse(&c).unwrap();
-    assert_eq!(td_reserve(c.len() as u32, c_info.points() as u32, expected.len() as u32, c_info.feature_count() as u32), 1);
+    assert_eq!(
+        td_reserve(
+            c.len() as u32,
+            c_info.points() as u32,
+            expected.len() as u32,
+            c_info.feature_count() as u32
+        ),
+        1
+    );
     let input = td_input();
     let copy = |c: &[u8]| unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), td_input(), c.len()) };
     copy(&c);
@@ -295,10 +385,26 @@ fn export_table() {
         }
     };
     let c2_info = tricodec::Chunk::parse(&c2).unwrap();
-    assert_eq!(td_reserve(c2.len() as u32, c2_info.points() as u32, 0, c2_info.feature_count() as u32), 1);
+    assert_eq!(
+        td_reserve(
+            c2.len() as u32,
+            c2_info.points() as u32,
+            0,
+            c2_info.feature_count() as u32
+        ),
+        1
+    );
     copy(&c2);
     assert_eq!(td_decode(c2.len() as u32), Error::Output.code());
-    assert_eq!(td_reserve(0, c2_info.points() as u32, e2.len() as u32, c2_info.feature_count() as u32), 1);
+    assert_eq!(
+        td_reserve(
+            0,
+            c2_info.points() as u32,
+            e2.len() as u32,
+            c2_info.feature_count() as u32
+        ),
+        1
+    );
     copy(&c2);
     assert_eq!(td_decode(c2.len() as u32), e2.len() as i32);
     assert_eq!(td_index_bytes(), 4);

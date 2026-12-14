@@ -118,7 +118,11 @@ impl SeparatorTree<'_> {
             return Err(Error::BadSection("separator tree"));
         }
         if k == 0 {
-            return if n == 0 { Ok(()) } else { Err(Error::Invalid("empty separator tree")) };
+            return if n == 0 {
+                Ok(())
+            } else {
+                Err(Error::Invalid("empty separator tree"))
+            };
         }
         if self.parent[0] != INVALID || self.begin[0] != 0 || self.end[0] as usize != n {
             return Err(Error::Invalid("separator tree root"));
@@ -248,7 +252,10 @@ impl<'a> Cch<'a> {
     pub fn find_arc(&self, lo: u32, hi: u32) -> Option<u32> {
         let r = self.up_arcs(lo);
         let start = r.start;
-        self.up_head[r].binary_search(&hi).ok().map(|i| (start + i) as u32)
+        self.up_head[r]
+            .binary_search(&hi)
+            .ok()
+            .map(|i| (start + i) as u32)
     }
 
     /// Lower endpoint of an arc (binary search on the offsets).
@@ -285,16 +292,22 @@ impl<'a> Cch<'a> {
         }
         for (x, &u) in self.order.iter().enumerate() {
             if u as usize >= self.rank.len() || self.rank[u as usize] as usize != x {
-                return Err(Error::Invalid("order and rank are not inverse permutations"));
+                return Err(Error::Invalid(
+                    "order and rank are not inverse permutations",
+                ));
             }
         }
         if self.rank.iter().filter(|&&r| r != INVALID).count() != n {
-            return Err(Error::Invalid("order and rank are not inverse permutations"));
+            return Err(Error::Invalid(
+                "order and rank are not inverse permutations",
+            ));
         }
         check_first_out(&self.up_first_out, n, a, "up_first_out")?;
         for x in 0..n as u32 {
             let heads = &self.up_head[self.up_arcs(x)];
-            if heads.first().is_some_and(|&h| h <= x) || heads.last().is_some_and(|&h| h as usize >= n) {
+            if heads.first().is_some_and(|&h| h <= x)
+                || heads.last().is_some_and(|&h| h as usize >= n)
+            {
                 return Err(Error::Invalid("upward head not above its tail"));
             }
             if heads.windows(2).any(|w| w[0] >= w[1]) {
@@ -314,10 +327,15 @@ impl<'a> Cch<'a> {
             for k in self.down_entries(y) {
                 let (z, arc) = (self.down_tail[k], self.down_arc[k]);
                 if z >= y || prev.is_some_and(|p| p >= z) {
-                    return Err(Error::Invalid("downward tails not strictly increasing below head"));
+                    return Err(Error::Invalid(
+                        "downward tails not strictly increasing below head",
+                    ));
                 }
                 prev = Some(z);
-                if arc as usize >= a || !self.up_arcs(z).contains(&(arc as usize)) || self.up_head[arc as usize] != y {
+                if arc as usize >= a
+                    || !self.up_arcs(z).contains(&(arc as usize))
+                    || self.up_head[arc as usize] != y
+                {
                     return Err(Error::Invalid("downward entry does not match its arc"));
                 }
             }

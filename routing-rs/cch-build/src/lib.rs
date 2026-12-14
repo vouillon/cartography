@@ -16,9 +16,9 @@ pub mod flow;
 pub mod generate;
 pub mod group;
 pub mod oracle;
-pub mod reduce;
 pub mod order;
 pub mod parallel;
+pub mod reduce;
 pub mod rng;
 pub mod runtime;
 pub mod stats;
@@ -61,7 +61,14 @@ pub fn build(graph: &Graph, cfg: &OrderConfig) -> (Cch<'static>, BuildTimes) {
     let cch = contract(graph, &sym, &nd);
     crate::memtrace("contract");
     let t3 = Instant::now();
-    (cch, BuildTimes { symmetrize: t1 - t0, order: t2 - t1, contract: t3 - t2 })
+    (
+        cch,
+        BuildTimes {
+            symmetrize: t1 - t0,
+            order: t2 - t1,
+            contract: t3 - t2,
+        },
+    )
 }
 
 /// Returns the free memory of the allocator to the system (glibc's
@@ -115,7 +122,14 @@ mod sys {
     pub const PROT_READ: i32 = 1;
     pub const MAP_PRIVATE: i32 = 2;
     unsafe extern "C" {
-        pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> i32;
     }
 }
@@ -128,13 +142,28 @@ impl Mapped {
         let f = std::fs::File::open(path)?;
         let len = f.metadata()?.len() as usize;
         if len == 0 {
-            return Ok(Mapped { ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(), len: 0 });
+            return Ok(Mapped {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: 0,
+            });
         }
-        let p = unsafe { sys::mmap(std::ptr::null_mut(), len, sys::PROT_READ, sys::MAP_PRIVATE, f.as_raw_fd(), 0) };
+        let p = unsafe {
+            sys::mmap(
+                std::ptr::null_mut(),
+                len,
+                sys::PROT_READ,
+                sys::MAP_PRIVATE,
+                f.as_raw_fd(),
+                0,
+            )
+        };
         if p as isize == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Mapped { ptr: p as *const u8, len })
+        Ok(Mapped {
+            ptr: p as *const u8,
+            len,
+        })
     }
 }
 
@@ -164,6 +193,18 @@ pub fn memtrace(stage: &str) {
         return;
     }
     let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let f = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) / 1024;
-    eprintln!("[mem] {stage:<28} rss {:>6} MB  hwm {:>6} MB  anon {:>6} MB", f("VmRSS:"), f("VmHWM:"), f("RssAnon:"));
+    let f = |k: &str| {
+        s.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|x| x.parse::<u64>().ok())
+            .unwrap_or(0)
+            / 1024
+    };
+    eprintln!(
+        "[mem] {stage:<28} rss {:>6} MB  hwm {:>6} MB  anon {:>6} MB",
+        f("VmRSS:"),
+        f("VmHWM:"),
+        f("RssAnon:")
+    );
 }

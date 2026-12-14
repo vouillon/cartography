@@ -8,8 +8,8 @@
 mod common;
 
 use common::*;
-use tricodec::container::{Container, DType};
 use tricodec::Chunk;
+use tricodec::container::{Container, DType};
 
 /// Byte ranges of a chunk's sections, by name.
 fn section_range(bytes: &[u8], name: &[u8], dtype: DType) -> Option<(usize, usize)> {
@@ -20,11 +20,17 @@ fn section_range(bytes: &[u8], name: &[u8], dtype: DType) -> Option<(usize, usiz
 }
 
 fn real_chunks() -> Vec<Vec<u8>> {
-    let Some((_, chunks)) = geometry_chunks(&data_dir(), "liechtenstein") else { return Vec::new() };
+    let Some((_, chunks)) = geometry_chunks(&data_dir(), "liechtenstein") else {
+        return Vec::new();
+    };
     chunks
         .into_iter()
         .map(|(_, b)| b)
-        .filter(|b| Chunk::parse(b).map(|c| c.index_count() > 0).unwrap_or(false))
+        .filter(|b| {
+            Chunk::parse(b)
+                .map(|c| c.index_count() > 0)
+                .unwrap_or(false)
+        })
         .take(12)
         .collect()
 }
@@ -78,6 +84,10 @@ fn mutated_chunks() {
     println!(
         "fuzz on {} {} chunks: {runs} mutated, {errors} rejected, {accepted} accepted with indices within the points",
         chunks.len(),
-        if real { "real (liechtenstein-coded)" } else { "synthetic" }
+        if real {
+            "real (liechtenstein-coded)"
+        } else {
+            "synthetic"
+        }
     );
 }

@@ -48,7 +48,9 @@ impl FlowGraph {
             for a in self.arcs(u) {
                 let v = self.head[a];
                 let r = self.arcs(v);
-                let i = self.head[r.clone()].binary_search(&u).expect("graph is not symmetric");
+                let i = self.head[r.clone()]
+                    .binary_search(&u)
+                    .expect("graph is not symmetric");
                 self.twin[a] = (r.start + i) as u32;
             }
         }
@@ -73,7 +75,9 @@ pub fn min_cut(g: &FlowGraph, role: &[u8]) -> Cut {
     let mut queue: Vec<u32> = Vec::with_capacity(n);
     let mut path: Vec<u32> = Vec::new(); // arcs of the current DFS path
     let mut total = 0u32;
-    let sources: Vec<u32> = (0..n as u32).filter(|&u| role[u as usize] == SOURCE).collect();
+    let sources: Vec<u32> = (0..n as u32)
+        .filter(|&u| role[u as usize] == SOURCE)
+        .collect();
     let residual = |flow: &[i8], a: usize| 1 - flow[a] as i32;
 
     loop {
@@ -172,7 +176,10 @@ pub fn min_cut(g: &FlowGraph, role: &[u8]) -> Cut {
         }
     }
     debug_assert!((0..n).all(|u| !(source_side[u] && role[u] == SINK)));
-    Cut { flow: total, source_side }
+    Cut {
+        flow: total,
+        source_side,
+    }
 }
 
 /// Minimum set of nodes covering every cut edge (an edge between the source
@@ -257,7 +264,9 @@ pub fn cut_cover(g: &FlowGraph, source_side: &[bool]) -> Vec<bool> {
     // alternating paths. Cover = (left \ Z) ∪ (right ∩ Z).
     let mut z_l = vec![false; nl];
     let mut z_r = vec![false; nr];
-    let mut queue: Vec<u32> = (0..nl as u32).filter(|&l| match_l[l as usize] == NONE).collect();
+    let mut queue: Vec<u32> = (0..nl as u32)
+        .filter(|&l| match_l[l as usize] == NONE)
+        .collect();
     for &l in &queue {
         z_l[l as usize] = true;
     }
@@ -297,7 +306,10 @@ mod tests {
             lists[u as usize].push(v);
             lists[v as usize].push(u);
         }
-        let mut g = FlowGraph { first_out: vec![0], ..Default::default() };
+        let mut g = FlowGraph {
+            first_out: vec![0],
+            ..Default::default()
+        };
         for l in &mut lists {
             l.sort();
             l.dedup();
@@ -337,7 +349,17 @@ mod tests {
             }
         }
         let g = sym(16, &e);
-        let role: Vec<u8> = (0..16).map(|i| if i % 4 == 0 { SOURCE } else if i % 4 == 3 { SINK } else { FREE }).collect();
+        let role: Vec<u8> = (0..16)
+            .map(|i| {
+                if i % 4 == 0 {
+                    SOURCE
+                } else if i % 4 == 3 {
+                    SINK
+                } else {
+                    FREE
+                }
+            })
+            .collect();
         let cut = min_cut(&g, &role);
         assert_eq!(cut.flow, 4);
         let cover = cut_cover(&g, &cut.source_side);

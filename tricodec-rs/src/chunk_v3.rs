@@ -36,8 +36,8 @@
 //!    having been checked, the loop has one bounds check per part, none per vertex.
 
 use crate::bp32::{self, unzigzag32};
-use crate::rice;
 use crate::chunk::Chunk;
+use crate::rice;
 use crate::{CHUNK_MAGIC, Error, MAX_U16_POINTS};
 
 const GROUP_INTS: usize = 9;
@@ -146,7 +146,9 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         if bytes.len() < 12 || &bytes[..8] != CHUNK_MAGIC {
             return Err(Error::Container);
         }
-        if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION || bytes.len() < HEADER_LEN {
+        if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
+            || bytes.len() < HEADER_LEN
+        {
             return Err(Error::Container);
         }
         let quantum = f64_at(bytes, 7);
@@ -189,8 +191,21 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
                     return Err(Error::Groups);
                 }
             }
-            let record = [cls, bucket, layout as i64, points, point_count, indices, index_count, features, feature_count];
-            for (dst, v) in groups[GROUP_INTS * k..GROUP_INTS * (k + 1)].iter_mut().zip(record) {
+            let record = [
+                cls,
+                bucket,
+                layout as i64,
+                points,
+                point_count,
+                indices,
+                index_count,
+                features,
+                feature_count,
+            ];
+            for (dst, v) in groups[GROUP_INTS * k..GROUP_INTS * (k + 1)]
+                .iter_mut()
+                .zip(record)
+            {
                 *dst = (v as u32).to_le();
             }
             // At most 4,096 counts below 2^31 each: no overflow in i64.
@@ -199,7 +214,10 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
             features += feature_count;
             previous = Some((cls, bucket));
         }
-        if points > i32::MAX as i64 || features > i32::MAX as i64 || indices > crate::chunk::MAX_INDICES as i64 {
+        if points > i32::MAX as i64
+            || features > i32::MAX as i64
+            || indices > crate::chunk::MAX_INDICES as i64
+        {
             return Err(Error::Groups);
         }
         let mut lengths = [0usize; 6];
@@ -221,7 +239,10 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         // 3 varints of tri_topology. (u64: the lengths are below 2^31.)
         let len = |s: &[u8]| s.len() as u64;
         let (np, nf, ni) = (points as u64, features as u64, indices as u64);
-        if nf > 4 * len(anchors) || np > 2 * nf + 8 * len(deltas) || ni > 12 * len(bits) + len(topology) {
+        if nf > 4 * len(anchors)
+            || np > 2 * nf + 8 * len(deltas)
+            || ni > 12 * len(bits) + len(topology)
+        {
             return Err(Error::Groups);
         }
         let groups: &'g [u32] = groups;
@@ -267,7 +288,14 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
     /// The sections of the geometry prefix, in order: `part_lens`, `multi_parts`,
     /// `pt_anchors_rice`, `pt_deltas_rice`, `tri_topology`, `tri_bits`.
     pub fn streams(&self) -> [&'a [u8]; 6] {
-        [self.part_lens, self.multi_parts, self.anchors, self.deltas, self.topology, self.bits]
+        [
+            self.part_lens,
+            self.multi_parts,
+            self.anchors,
+            self.deltas,
+            self.topology,
+            self.bits,
+        ]
     }
 
     /// The bytes after the geometry prefix (the tail, when the chunk was given whole).
@@ -328,14 +356,23 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         for _ in 0..self.features {
             bp32::uleb128(ids, &mut at)?;
         }
-        if at == ids.len() { Ok(()) } else { Err(Error::Mismatch) }
+        if at == ids.len() {
+            Ok(())
+        } else {
+            Err(Error::Mismatch)
+        }
     }
 
     /// Pass 1: the extra parts of every feature (`extra`), the part lengths
     /// (`part_lens`), checked against the groups; the first unpacked point of every
     /// feature (`feat_point`, little-endian `u32`). The number of parts and of stored
     /// vertices.
-    fn topology_pass(&self, feat_point: &mut [u32], part_lens: &mut [u32], extra: &mut [u32]) -> Result<(usize, usize), Error> {
+    fn topology_pass(
+        &self,
+        feat_point: &mut [u32],
+        part_lens: &mut [u32],
+        extra: &mut [u32],
+    ) -> Result<(usize, usize), Error> {
         let nf = self.features;
         if feat_point.len() < nf || extra.len() < nf {
             return Err(Error::Scratch);
@@ -497,7 +534,13 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
     /// Decodes the triangles once [`Self::decode_points`] has derived `feat_point`
     /// (little-endian `u32`, one per feature), into `out` (`u16` or `u32`,
     /// [`Self::index_bytes`]; aligned on that size). The number of indices.
-    pub fn decode_indices(&self, feat_point: &[u32], out: &mut [u8], walk: &mut [u32], stack: &mut [u32]) -> Result<usize, Error> {
+    pub fn decode_indices(
+        &self,
+        feat_point: &[u32],
+        out: &mut [u8],
+        walk: &mut [u32],
+        stack: &mut [u32],
+    ) -> Result<usize, Error> {
         if feat_point.len() < self.features {
             return Err(Error::Scratch);
         }
@@ -506,7 +549,9 @@ impl<'a, 'g> ChunkV3<'a, 'g> {
         // lifetime); the values were stored little-endian.
         let fp = unsafe { core::slice::from_raw_parts(fp.as_ptr() as *const u8, 4 * fp.len()) };
         // SAFETY: likewise, the groups' records (little-endian `i32` values).
-        let groups = unsafe { core::slice::from_raw_parts(self.groups.as_ptr() as *const u8, 4 * self.groups.len()) };
+        let groups = unsafe {
+            core::slice::from_raw_parts(self.groups.as_ptr() as *const u8, 4 * self.groups.len())
+        };
         let chunk = Chunk::from_v3_parts(self.points, groups, fp, self.topology, self.bits)?;
         chunk.decode_bytes(out, walk, stack)
     }

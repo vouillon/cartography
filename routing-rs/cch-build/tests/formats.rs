@@ -11,13 +11,24 @@ use std::borrow::Cow;
 
 fn sample() -> (Graph<'static>, Cch<'static>) {
     let mut rng = Rng::new(42);
-    let mut el = EdgeList::union(vec![EdgeList::grid(&mut rng, 6, 5, 0.85, 0.3), EdgeList::geometric(&mut rng, 12, 2, 0.3)]);
+    let mut el = EdgeList::union(vec![
+        EdgeList::grid(&mut rng, 6, 5, 0.85, 0.3),
+        EdgeList::geometric(&mut rng, 12, 2, 0.3),
+    ]);
     el.add_noise(&mut rng, 3, 2);
     let mut g = el.into_graph();
     let m = g.edge_count();
-    g.set_attr("length_dm", random_metric(&mut rng, m, 1000, 0.0, 0.0)).unwrap();
-    g.set_attr("time_ds", random_metric(&mut rng, m, 100, 0.1, 0.1)).unwrap();
-    let (cch, _) = build(&g, &OrderConfig { leaf_size: 4, ..Default::default() });
+    g.set_attr("length_dm", random_metric(&mut rng, m, 1000, 0.0, 0.0))
+        .unwrap();
+    g.set_attr("time_ds", random_metric(&mut rng, m, 100, 0.1, 0.1))
+        .unwrap();
+    let (cch, _) = build(
+        &g,
+        &OrderConfig {
+            leaf_size: 4,
+            ..Default::default()
+        },
+    );
     (g, cch)
 }
 
@@ -50,7 +61,11 @@ fn graph_round_trip_zero_copy_and_unaligned() {
     let back = Graph::from_bytes(view(&words, 0, bytes.len())).unwrap();
     assert_eq!(back, g);
     assert!(matches!(back.head, Cow::Borrowed(_)) && matches!(back.lon, Cow::Borrowed(_)));
-    assert!(back.attrs.iter().all(|(_, a)| matches!(a, Cow::Borrowed(_))));
+    assert!(
+        back.attrs
+            .iter()
+            .all(|(_, a)| matches!(a, Cow::Borrowed(_)))
+    );
     assert_eq!(back.attr("time_ds"), g.attr("time_ds"));
     // Misaligned by one byte: arrays are copied, contents identical.
     let (words, s) = placed(&bytes, 1);
@@ -72,7 +87,13 @@ fn cch_round_trip_zero_copy_and_unaligned() {
         assert_eq!(matches!(back.up_head, Cow::Borrowed(_)), shift % 4 == 0);
         // The loaded topology works.
         let mut metric = Metric::new(&back);
-        common::check_metric(&g, &back, &mut metric, g.attr("time_ds").unwrap(), &common::Pairs::All);
+        common::check_metric(
+            &g,
+            &back,
+            &mut metric,
+            g.attr("time_ds").unwrap(),
+            &common::Pairs::All,
+        );
     }
     assert_eq!(Cch::from_bytes(&bytes).unwrap().to_bytes(), bytes);
 }
@@ -111,7 +132,10 @@ fn truncation_is_an_error() {
         for len in 0..bytes.len() {
             let r1 = Graph::from_bytes(&bytes[..len]).map(|_| ());
             let r2 = Cch::from_bytes(&bytes[..len]).map(|_| ());
-            assert!(r1.is_err() && r2.is_err(), "prefix of length {len} accepted");
+            assert!(
+                r1.is_err() && r2.is_err(),
+                "prefix of length {len} accepted"
+            );
         }
         // Trailing garbage is rejected too.
         let mut longer = bytes.clone();
@@ -130,23 +154,44 @@ fn wrong_magic_version_and_sections() {
     assert_eq!(Graph::from_bytes(&v), Err(Error::BadVersion(9)));
     // Missing section.
     let mut w = Writer::new(b"OSMGRAPH", 1);
-    w.u32s("first_out", &[0, 0]).u32s("head", &[]).i32s("lon", &[0]);
-    assert_eq!(Graph::from_bytes(&w.finish()), Err(Error::MissingSection("lat")));
+    w.u32s("first_out", &[0, 0])
+        .u32s("head", &[])
+        .i32s("lon", &[0]);
+    assert_eq!(
+        Graph::from_bytes(&w.finish()),
+        Err(Error::MissingSection("lat"))
+    );
     // Wrong type.
     let mut w = Writer::new(b"OSMGRAPH", 1);
-    w.u32s("first_out", &[0, 0]).u32s("head", &[]).u32s("lon", &[0]).i32s("lat", &[0]);
-    assert_eq!(Graph::from_bytes(&w.finish()), Err(Error::BadSection("lon")));
+    w.u32s("first_out", &[0, 0])
+        .u32s("head", &[])
+        .u32s("lon", &[0])
+        .i32s("lat", &[0]);
+    assert_eq!(
+        Graph::from_bytes(&w.finish()),
+        Err(Error::BadSection("lon"))
+    );
     // Head out of range.
     let mut w = Writer::new(b"OSMGRAPH", 1);
-    w.u32s("first_out", &[0, 1]).u32s("head", &[1]).i32s("lon", &[0]).i32s("lat", &[0]);
+    w.u32s("first_out", &[0, 1])
+        .u32s("head", &[1])
+        .i32s("lon", &[0])
+        .i32s("lat", &[0]);
     assert!(Graph::from_bytes(&w.finish()).is_err());
     // Non-monotone offsets.
     let mut w = Writer::new(b"OSMGRAPH", 1);
-    w.u32s("first_out", &[0, 2, 1]).u32s("head", &[0]).i32s("lon", &[0, 0]).i32s("lat", &[0, 0]);
+    w.u32s("first_out", &[0, 2, 1])
+        .u32s("head", &[0])
+        .i32s("lon", &[0, 0])
+        .i32s("lat", &[0, 0]);
     assert!(Graph::from_bytes(&w.finish()).is_err());
     // Unknown sections are ignored.
     let mut w = Writer::new(b"OSMGRAPH", 1);
-    w.u32s("first_out", &[0, 0]).u32s("head", &[]).i32s("lon", &[0]).i32s("lat", &[0]).u8s("future", &[1, 2, 3]);
+    w.u32s("first_out", &[0, 0])
+        .u32s("head", &[])
+        .i32s("lon", &[0])
+        .i32s("lat", &[0])
+        .u8s("future", &[1, 2, 3]);
     assert!(Graph::from_bytes(&w.finish()).is_ok());
     // A CCH whose order is not a permutation.
     let mut bad = cch.clone();
@@ -190,7 +235,11 @@ fn non_chordal_topology_fails_customisation() {
     for o in down_first_out.iter_mut().skip(hi as usize + 1) {
         *o -= 1;
     }
-    let k = cch.down_arc.iter().position(|&a| a as usize == victim).unwrap();
+    let k = cch
+        .down_arc
+        .iter()
+        .position(|&a| a as usize == victim)
+        .unwrap();
     let mut down_tail = cch.down_tail.to_vec();
     down_tail.remove(k);
     let mut down_arc: Vec<u32> = cch.down_arc.to_vec();
@@ -235,7 +284,11 @@ fn random_corruption_never_panics() {
     let mut rng = Rng::new(7);
     let (mut loaded_g, mut loaded_c) = (0, 0);
     for round in 0..4000 {
-        let mut b = if round % 2 == 0 { gb.clone() } else { cb.clone() };
+        let mut b = if round % 2 == 0 {
+            gb.clone()
+        } else {
+            cb.clone()
+        };
         let flips = 1 + rng.below(3) as usize;
         for _ in 0..flips {
             let i = rng.below(b.len() as u64) as usize;
@@ -259,7 +312,11 @@ fn random_corruption_never_panics() {
         if let Ok(c2) = Cch::from_bytes(&b) {
             loaded_c += 1;
             let mut m = Metric::new(&c2);
-            let w2 = if w.len() == c2.edge_count() { w.clone() } else { vec![1; c2.edge_count()] };
+            let w2 = if w.len() == c2.edge_count() {
+                w.clone()
+            } else {
+                vec![1; c2.edge_count()]
+            };
             if m.customize(&c2, &w2).is_ok() {
                 let mut q = Query::new(&c2);
                 let n = c2.node_count() as u32;
@@ -272,7 +329,9 @@ fn random_corruption_never_panics() {
             }
         }
     }
-    eprintln!("corruption: {loaded_g} graph and {loaded_c} cch files still loaded (others rejected)");
+    eprintln!(
+        "corruption: {loaded_g} graph and {loaded_c} cch files still loaded (others rejected)"
+    );
     // Sanity: the container parser rejects a bad table entry offset.
     let mut b = gb.clone();
     b[32 + 32] = 1; // first section offset no longer 64-aligned

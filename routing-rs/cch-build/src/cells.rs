@@ -6,8 +6,9 @@
 //! manifest.
 
 use cch::cells::{
-    CELL_MAGIC, DEFAULTS_MAGIC, E_BWD, E_FWD, E_SOURCE_LOW, GEOM_MAGIC, MANIFEST_MAGIC, SIZE_CELLS, SIZE_CHUNKS, SIZE_EDGES, SIZE_GEOMS,
-    SIZE_GROUPS, SIZE_HYBRID, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_POINTS, SIZE_SEGMENTS, SIZES, SKELETON_MAGIC, VERSION, hash64,
+    CELL_MAGIC, DEFAULTS_MAGIC, E_BWD, E_FWD, E_SOURCE_LOW, GEOM_MAGIC, MANIFEST_MAGIC, SIZE_CELLS,
+    SIZE_CHUNKS, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_HYBRID, SIZE_MAX_EDGE_POINTS,
+    SIZE_METRICS, SIZE_POINTS, SIZE_SEGMENTS, SIZES, SKELETON_MAGIC, VERSION, hash64,
 };
 use cch::flat::Writer;
 use cch::pack::Pack;
@@ -143,7 +144,9 @@ struct EdgeData {
 
 impl EdgeData {
     fn write(&self, w: &mut Writer, profiles: &[&str]) {
-        w.u32s("e_end", &self.end).u32s("e_arc", &self.arc).u8s("e_flags", &self.flags);
+        w.u32s("e_end", &self.end)
+            .u32s("e_arc", &self.arc)
+            .u8s("e_flags", &self.flags);
         for (p, name) in profiles.iter().enumerate() {
             w.u32s(&format!("e_w:{name}"), &self.w[p]);
         }
@@ -189,7 +192,9 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
             cell_of[r as usize] = c as u32;
         }
     }
-    let t_ranks: Vec<u32> = (0..n as u32).filter(|&r| cell_of[r as usize] == INVALID).collect();
+    let t_ranks: Vec<u32> = (0..n as u32)
+        .filter(|&r| cell_of[r as usize] == INVALID)
+        .collect();
     let mut t_local = vec![INVALID; n];
     for (i, &r) in t_ranks.iter().enumerate() {
         t_local[r as usize] = i as u32;
@@ -225,7 +230,11 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
         for r in b..e {
             for a in cch.up_arcs(r) {
                 let h = cch.up_head[a];
-                head.push(if cell_of[h as usize] == c as u32 { h - b } else { k + boundary.binary_search(&t_local[h as usize]).unwrap() as u32 });
+                head.push(if cell_of[h as usize] == c as u32 {
+                    h - b
+                } else {
+                    k + boundary.binary_search(&t_local[h as usize]).unwrap() as u32
+                });
             }
             first.push(head.len() as u32);
         }
@@ -233,14 +242,28 @@ fn cut<'c>(cch: &'c Cch<'c>, cells: Vec<(u32, u32)>) -> GroupCut<'c> {
         c_head.push(head);
         bounds.push(boundary);
     }
-    GroupCut { cch, cells, cell_of, t_ranks, t_local, t_first, t_head, c_first, c_head, boundary: bounds }
+    GroupCut {
+        cch,
+        cells,
+        cell_of,
+        t_ranks,
+        t_local,
+        t_first,
+        t_head,
+        c_first,
+        c_head,
+        boundary: bounds,
+    }
 }
 
 impl GroupCut<'_> {
     /// The part (0: T, `c + 1`: cell `c`) of rank pair `(ru, rv)` of an edge.
     fn part_of(&self, ru: u32, rv: u32) -> u32 {
         let (cu, cv) = (self.cell_of[ru as usize], self.cell_of[rv as usize]);
-        assert!(cu == INVALID || cv == INVALID || cu == cv, "an edge joins two cells");
+        assert!(
+            cu == INVALID || cv == INVALID || cu == cv,
+            "an edge joins two cells"
+        );
         let c = if cu != INVALID { cu } else { cv };
         if c == INVALID { 0 } else { c + 1 }
     }
@@ -252,14 +275,30 @@ impl GroupCut<'_> {
         }
         let c = part as usize - 1;
         let (b, e) = self.cells[c];
-        if r >= b && r < e { r - b } else { (e - b) + self.boundary[c].binary_search(&self.t_local[r as usize]).unwrap() as u32 }
+        if r >= b && r < e {
+            r - b
+        } else {
+            (e - b)
+                + self.boundary[c]
+                    .binary_search(&self.t_local[r as usize])
+                    .unwrap() as u32
+        }
     }
 
     /// The local arc of part `part` joining local handles `lo < hi`.
     fn arc(&self, part: u32, lo: u32, hi: u32) -> u32 {
-        let (first, head) = if part == 0 { (&self.t_first, &self.t_head) } else { (&self.c_first[part as usize - 1], &self.c_head[part as usize - 1]) };
+        let (first, head) = if part == 0 {
+            (&self.t_first, &self.t_head)
+        } else {
+            (
+                &self.c_first[part as usize - 1],
+                &self.c_head[part as usize - 1],
+            )
+        };
         let r = first[lo as usize] as usize..first[lo as usize + 1] as usize;
-        let i = head[r.clone()].binary_search(&hi).expect("edge arc in its part");
+        let i = head[r.clone()]
+            .binary_search(&hi)
+            .expect("edge arc in its part");
         (r.start + i) as u32
     }
 
@@ -268,14 +307,20 @@ impl GroupCut<'_> {
     fn defaults(&self, weights: &[u32]) -> Vec<u32> {
         let cch = self.cch;
         let mut metric = Metric::new(cch);
-        metric.customize(cch, weights).expect("customisation of the pack");
+        metric
+            .customize(cch, weights)
+            .expect("customisation of the pack");
         let (t_first, t_head) = (&self.t_first, &self.t_head);
         let mut x = [INF, INF, INVALID, INVALID].repeat(t_head.len());
         for &(b, e) in &self.cells {
             for z in b..e {
                 let arcs = cch.up_arcs(z);
                 let from = cch.up_head[arcs.clone()].partition_point(|&h| h < e);
-                let bs: Vec<(u32, usize)> = arcs.clone().skip(from).map(|a| (self.t_local[cch.up_head[a] as usize], a)).collect();
+                let bs: Vec<(u32, usize)> = arcs
+                    .clone()
+                    .skip(from)
+                    .map(|a| (self.t_local[cch.up_head[a] as usize], a))
+                    .collect();
                 for i in 0..bs.len() {
                     for j in i + 1..bs.len() {
                         let ((u, au), (v, av)) = (bs[i], bs[j]);
@@ -323,23 +368,48 @@ pub struct CutOptions {
 
 impl Default for CutOptions {
     fn default() -> Self {
-        CutOptions { max_vertices: u32::MAX, max_bytes: 512 << 10, cells: 100, hybrid: true, boxes: 16 }
+        CutOptions {
+            max_vertices: u32::MAX,
+            max_bytes: 512 << 10,
+            cells: 100,
+            hybrid: true,
+            boxes: 16,
+        }
     }
 }
 
 /// Splits a monolithic pack into cells of at most `max_cell` vertices per
 /// group; with `hybrid`, the default contributions of the cells per metric.
 pub fn split(pack: &Pack, max_cell: u32, hybrid: bool) -> CellPack {
-    split_with(pack, &CutOptions { max_vertices: max_cell, max_bytes: u64::MAX, cells: 0, hybrid, ..Default::default() })
+    split_with(
+        pack,
+        &CutOptions {
+            max_vertices: max_cell,
+            max_bytes: u64::MAX,
+            cells: 0,
+            hybrid,
+            ..Default::default()
+        },
+    )
 }
 
 /// Boxes covering segments (`[min x, min y, max x, max y]` each): the
 /// leaves of a k-d split of depth `depth` (each node cut at the median of
 /// its segments' centres along its box's longer side).
 fn kd_boxes(segs: &mut [[f32; 4]], depth: u32, out: &mut Vec<[f32; 4]>) {
-    let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
     for s in segs.iter() {
-        b = [b[0].min(s[0]), b[1].min(s[1]), b[2].max(s[2]), b[3].max(s[3])];
+        b = [
+            b[0].min(s[0]),
+            b[1].min(s[1]),
+            b[2].max(s[2]),
+            b[3].max(s[3]),
+        ];
     }
     if segs.is_empty() {
         return;
@@ -359,7 +429,11 @@ fn kd_boxes(segs: &mut [[f32; 4]], depth: u32, out: &mut Vec<[f32; 4]>) {
 pub fn split_with(pack: &Pack, opt: &CutOptions) -> CellPack {
     let mut chunks = Vec::new();
     let (manifest, stats) = split_into(pack, opt, &mut chunks).expect("writing to memory");
-    CellPack { manifest, chunks, stats }
+    CellPack {
+        manifest,
+        chunks,
+        stats,
+    }
 }
 
 /// The chunks file being written: each chunk's offset and hash, for the
@@ -391,15 +465,36 @@ impl<W: Write> ChunkSink<'_, W> {
 /// [`split_with`], the chunks file written to `out` as the chunks are made
 /// (at the scale of a country it is several gigabytes); returns the manifest
 /// and the figures.
-pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::io::Result<(Vec<u8>, CellStats)> {
+pub fn split_into<W: Write>(
+    pack: &Pack,
+    opt: &CutOptions,
+    out: &mut W,
+) -> std::io::Result<(Vec<u8>, CellStats)> {
     let hybrid = opt.hybrid;
     let ng = pack.group_count();
     let nk = pack.metric_count();
     let ne = pack.edge_count();
     let profiles: Vec<&str> = pack.profiles.clone();
-    let group_profiles: Vec<Vec<usize>> = (0..ng).map(|g| (0..profiles.len()).filter(|&k| pack.metric_group[k] == g).collect()).collect();
-    let group_mask: Vec<u32> = (0..ng).map(|g| (0..nk).filter(|&k| pack.metric_group[k] == g).fold(0, |m, k| m | 1 << k)).collect();
-    let open_in = |g: usize, a: u32| a != INVALID && group_profiles[g].iter().any(|&k| pack.weights(k)[a as usize] != INF);
+    let group_profiles: Vec<Vec<usize>> = (0..ng)
+        .map(|g| {
+            (0..profiles.len())
+                .filter(|&k| pack.metric_group[k] == g)
+                .collect()
+        })
+        .collect();
+    let group_mask: Vec<u32> = (0..ng)
+        .map(|g| {
+            (0..nk)
+                .filter(|&k| pack.metric_group[k] == g)
+                .fold(0, |m, k| m | 1 << k)
+        })
+        .collect();
+    let open_in = |g: usize, a: u32| {
+        a != INVALID
+            && group_profiles[g]
+                .iter()
+                .any(|&k| pack.weights(k)[a as usize] != INF)
+    };
     // Bytes of each rank of each group (its arcs; the routing data and the
     // geometry of the edges whose lower end it is), for the cut.
     let mut segs_of = vec![0u32; ne];
@@ -412,7 +507,9 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         .enumerate()
         .map(|(g, cch)| {
             let n = cch.node_count();
-            let mut w: Vec<u64> = (0..n as u32).map(|r| 4 + 4 * cch.up_arcs(r).len() as u64).collect();
+            let mut w: Vec<u64> = (0..n as u32)
+                .map(|r| 4 + 4 * cch.up_arcs(r).len() as u64)
+                .collect();
             for e in 0..ne {
                 let [fa, ba] = pack.edge_arcs[e];
                 if !(open_in(g, fa) || open_in(g, ba)) {
@@ -421,7 +518,11 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
                 let [u, v] = pack.edge_ends[e];
                 let r = cch.rank[u as usize].min(cch.rank[v as usize]);
                 let pts = pack.points(e as u32);
-                w[r as usize] += 13 + 8 * group_profiles[g].len() as u64 + 20 + 8 * (pts.end - pts.start) as u64 + 4 * segs_of[e] as u64;
+                w[r as usize] += 13
+                    + 8 * group_profiles[g].len() as u64
+                    + 20
+                    + 8 * (pts.end - pts.start) as u64
+                    + 4 * segs_of[e] as u64;
             }
             let mut prefix = Vec::with_capacity(n + 1);
             prefix.push(0u64);
@@ -429,8 +530,15 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
                 prefix.push(prefix.last().unwrap() + x);
             }
             let total = *prefix.last().unwrap();
-            let max_bytes = if opt.cells == 0 { opt.max_bytes } else { opt.max_bytes.max(total / u64::from(opt.cells)) };
-            let cells = choose_cells_by(&cch.tree, |b, e| e - b <= opt.max_vertices.max(1) && prefix[e as usize] - prefix[b as usize] <= max_bytes);
+            let max_bytes = if opt.cells == 0 {
+                opt.max_bytes
+            } else {
+                opt.max_bytes.max(total / u64::from(opt.cells))
+            };
+            let cells = choose_cells_by(&cch.tree, |b, e| {
+                e - b <= opt.max_vertices.max(1)
+                    && prefix[e as usize] - prefix[b as usize] <= max_bytes
+            });
             cut(cch, cells)
         })
         .collect();
@@ -453,7 +561,10 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
             if open_in(g, fa) || open_in(g, ba) {
                 let cch = &pack.cchs[g];
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
-                assert!(ru != INVALID && rv != INVALID, "an edge of a group outside its topology");
+                assert!(
+                    ru != INVALID && rv != INVALID,
+                    "an edge of a group outside its topology"
+                );
                 key[g] = first_part[g] + cuts[g].part_of(ru, rv);
             }
         }
@@ -469,7 +580,8 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         let first = key.iter().copied().filter(|&p| p != INVALID).min().unwrap();
         by_key.entry((first, key)).or_default().push(e as u32);
     }
-    let (geom_keys, geom_edges): (Vec<&[u32]>, Vec<Vec<u32>>) = by_key.into_iter().map(|(k, es)| (k.1, es)).unzip();
+    let (geom_keys, geom_edges): (Vec<&[u32]>, Vec<Vec<u32>>) =
+        by_key.into_iter().map(|(k, es)| (k.1, es)).unzip();
     let nq = geom_edges.len();
     let mut edge_geom = vec![(0u32, 0u32); ne];
     for (q, es) in geom_edges.iter().enumerate() {
@@ -503,12 +615,19 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
             fill[e as usize] += 1;
         }
     }
-    let segs_of_edge = |e: u32| &eseg[eseg_first[e as usize] as usize..eseg_first[e as usize + 1] as usize];
-    let max_points = (0..ne as u32).map(|e| pack.points(e).len() as u32).max().unwrap_or(0);
+    let segs_of_edge =
+        |e: u32| &eseg[eseg_first[e as usize] as usize..eseg_first[e as usize + 1] as usize];
+    let max_points = (0..ne as u32)
+        .map(|e| pack.points(e).len() as u32)
+        .max()
+        .unwrap_or(0);
     // The bytes of geometry chunk `q`: its edges' geometry, its snapping
     // segments in the pack's (Hilbert) order.
     let geom_bytes = |q: usize| -> Vec<u8> {
-        let mut gd = GeomData { shape_first: vec![0], ..Default::default() };
+        let mut gd = GeomData {
+            shape_first: vec![0],
+            ..Default::default()
+        };
         let mut snap: Vec<(u32, u32)> = Vec::new();
         for (le, &e) in geom_edges[q].iter().enumerate() {
             gd.len.push(pack.edge_length[e as usize]);
@@ -518,7 +637,10 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
             gd.point.push(pr.start);
             let base = gd.shape_first[le];
             for &i in segs_of_edge(e) {
-                snap.push((i, base + (pack.snap_seg[i as usize] - pack.shape_first[e as usize])));
+                snap.push((
+                    i,
+                    base + (pack.snap_seg[i as usize] - pack.shape_first[e as usize]),
+                ));
             }
             for p in pr {
                 let (x, y) = pack.point(p);
@@ -542,7 +664,15 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
     // Boxes and masks of cells, from their segments (those of the edges of
     // their geometry chunks), in the pack's order.
     let total_cells: usize = cuts.iter().map(|c| c.cells.len()).sum();
-    let mut bbox = vec![[f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]; total_cells];
+    let mut bbox = vec![
+        [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY
+        ];
+        total_cells
+    ];
     let mut cmask = vec![0u32; total_cells];
     let mut first_cell = Vec::with_capacity(ng);
     let mut acc = 0usize;
@@ -557,7 +687,12 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
         let s = pack.snap_seg[i as usize];
         let (x0, y0) = pack.point(s);
         let (x1, y1) = pack.point(s + 1);
-        [(x0 as f32).min(x1 as f32), (y0 as f32).min(y1 as f32), (x0 as f32).max(x1 as f32), (y0 as f32).max(y1 as f32)]
+        [
+            (x0 as f32).min(x1 as f32),
+            (y0 as f32).min(y1 as f32),
+            (x0 as f32).max(x1 as f32),
+            (y0 as f32).max(y1 as f32),
+        ]
     };
     let mut segs: Vec<[f32; 4]> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
@@ -580,7 +715,12 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
             for &i in &ids {
                 let sb = seg_box(i);
                 let b = &mut bbox[c];
-                *b = [b[0].min(sb[0]), b[1].min(sb[1]), b[2].max(sb[2]), b[3].max(sb[3])];
+                *b = [
+                    b[0].min(sb[0]),
+                    b[1].min(sb[1]),
+                    b[2].max(sb[2]),
+                    b[3].max(sb[3]),
+                ];
                 segs.push(sb);
             }
             kd_boxes(&mut segs, depth, &mut boxes);
@@ -594,7 +734,10 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
     // its chunk is written).
     let edata_of = |p: usize| -> EdgeData {
         let g = first_part.iter().rposition(|&f| f as usize <= p).unwrap();
-        let mut ed = EdgeData { w: vec![Vec::new(); group_profiles[g].len()], ..Default::default() };
+        let mut ed = EdgeData {
+            w: vec![Vec::new(); group_profiles[g].len()],
+            ..Default::default()
+        };
         let cutg = &cuts[g];
         let cch = &pack.cchs[g];
         let lp = p as u32 - first_part[g];
@@ -603,7 +746,13 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
                 let [u, v] = pack.edge_ends[e as usize];
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
                 let (lu, lv) = (cutg.local(lp, ru), cutg.local(lp, rv));
-                let arc = if ru == rv { INVALID } else if ru < rv { cutg.arc(lp, lu, lv) } else { cutg.arc(lp, lv, lu) };
+                let arc = if ru == rv {
+                    INVALID
+                } else if ru < rv {
+                    cutg.arc(lp, lu, lv)
+                } else {
+                    cutg.arc(lp, lv, lu)
+                };
                 let [fa, ba] = pack.edge_arcs[e as usize];
                 let mut flags = 0u8;
                 if ru < rv {
@@ -632,25 +781,41 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
     // written yet (format 5: one copy, shared by the groups, next to the
     // first part needing it), then its routing chunk; after T, the group's
     // defaults.
-    let mut chunks = ChunkSink { w: out, offsets: Vec::new(), hashes: Vec::new(), len: 0 };
+    let mut chunks = ChunkSink {
+        w: out,
+        offsets: Vec::new(),
+        hashes: Vec::new(),
+        len: 0,
+    };
     let mut part_chunk = vec![0u32; np as usize];
     let mut geom_chunk = vec![INVALID; nq * ng];
     let mut geom_written = vec![INVALID; nq];
     let mut geom_size = vec![0usize; nq];
-    let mut stats = CellStats { geoms: nq, ..Default::default() };
-    let metric_names: Vec<String> = profiles.iter().map(|s| s.to_string()).chain(std::iter::once("length_dm".into())).collect();
+    let mut stats = CellStats {
+        geoms: nq,
+        ..Default::default()
+    };
+    let metric_names: Vec<String> = profiles
+        .iter()
+        .map(|s| s.to_string())
+        .chain(std::iter::once("length_dm".into()))
+        .collect();
     let mut defaults_chunk = vec![INVALID; nk];
     let mut cell_stats: Vec<u32> = Vec::with_capacity(4 * total_cells);
     for g in 0..ng {
         let cutg = &cuts[g];
         let gprof: Vec<&str> = group_profiles[g].iter().map(|&k| profiles[k]).collect();
         let mut gs = GroupStats {
-            metrics: (0..nk).filter(|&k| pack.metric_group[k] == g).map(|k| metric_names[k].clone()).collect(),
+            metrics: (0..nk)
+                .filter(|&k| pack.metric_group[k] == g)
+                .map(|k| metric_names[k].clone())
+                .collect(),
             nodes: cutg.cch.node_count(),
             cells: cutg.cells.len(),
             t_nodes: cutg.t_ranks.len(),
             t_arcs: cutg.t_head.len(),
-            boxes: (box_first[first_cell[g] + cutg.cells.len()] - box_first[first_cell[g]]) as usize,
+            boxes: (box_first[first_cell[g] + cutg.cells.len()] - box_first[first_cell[g]])
+                as usize,
             ..Default::default()
         };
         for lp in 0..=cutg.cells.len() {
@@ -708,13 +873,29 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
                 let k = e - b;
                 let (first, head) = (&cutg.c_first[c], &cutg.c_head[c]);
                 let mut w = Writer::new(CELL_MAGIC, VERSION);
-                w.u32s("head", &[g as u32, c as u32, b, k, cutg.boundary[c].len() as u32, ne_p]).u32s("up_first_out", first).u32s("up_head", head);
+                w.u32s(
+                    "head",
+                    &[
+                        g as u32,
+                        c as u32,
+                        b,
+                        k,
+                        cutg.boundary[c].len() as u32,
+                        ne_p,
+                    ],
+                )
+                .u32s("up_first_out", first)
+                .u32s("up_head", head);
                 ed.write(&mut w, &gprof);
                 let bytes = w.finish();
                 // Contribution pairs (as the runtime derives them), for the report.
                 let mut pairs: Vec<(u32, u32)> = Vec::new();
                 for x in 0..k as usize {
-                    let bs: Vec<u32> = head[first[x] as usize..first[x + 1] as usize].iter().copied().filter(|&h| h >= k).collect();
+                    let bs: Vec<u32> = head[first[x] as usize..first[x + 1] as usize]
+                        .iter()
+                        .copied()
+                        .filter(|&h| h >= k)
+                        .collect();
                     for i in 0..bs.len() {
                         for j in i + 1..bs.len() {
                             pairs.push((bs[i], bs[j]));
@@ -723,15 +904,30 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
                 }
                 pairs.sort_unstable();
                 pairs.dedup();
-                gs.per_cell.push([k as usize, cutg.boundary[c].len(), head.len(), bytes.len(), pairs.len(), bytes.len() + geom_all]);
-                cell_stats.extend_from_slice(&[k, cutg.boundary[c].len() as u32, head.len() as u32, ne_p]);
+                gs.per_cell.push([
+                    k as usize,
+                    cutg.boundary[c].len(),
+                    head.len(),
+                    bytes.len(),
+                    pairs.len(),
+                    bytes.len() + geom_all,
+                ]);
+                cell_stats.extend_from_slice(&[
+                    k,
+                    cutg.boundary[c].len() as u32,
+                    head.len() as u32,
+                    ne_p,
+                ]);
                 bytes
             };
             part_chunk[p] = chunks.push(&bytes)?;
             if lp == 0 && hybrid {
                 for k in (0..nk).filter(|&k| pack.metric_group[k] == g) {
                     let x = cutg.defaults(pack.weights(k));
-                    gs.ext_set += x.chunks_exact(4).map(|e| (e[2] != INVALID) as usize + (e[3] != INVALID) as usize).sum::<usize>();
+                    gs.ext_set += x
+                        .chunks_exact(4)
+                        .map(|e| (e[2] != INVALID) as usize + (e[3] != INVALID) as usize)
+                        .sum::<usize>();
                     gs.ext_all += x.len() / 2;
                     // Sparse: a bit per arc direction, then the weights and
                     // middle vertices of the directions set.
@@ -760,7 +956,12 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
     // Chunks file: the chunks one after the other (each is copied into an
     // aligned buffer when loaded), written as they were made.
     let nchunks = chunks.count();
-    let ChunkSink { mut offsets, hashes, len, .. } = chunks;
+    let ChunkSink {
+        mut offsets,
+        hashes,
+        len,
+        ..
+    } = chunks;
     offsets.push(len as f64);
     // Manifest.
     let mut sizes = vec![0u32; SIZES];
@@ -781,9 +982,21 @@ pub fn split_into<W: Write>(pack: &Pack, opt: &CutOptions, out: &mut W) -> std::
     }
     let metric_group: Vec<u32> = pack.metric_group.iter().map(|&g| g as u32).collect();
     let group: Vec<u32> = (0..ng)
-        .flat_map(|g| [cuts[g].cch.node_count() as u32, cuts[g].t_ranks.len() as u32, cuts[g].t_head.len() as u32, first_cell[g] as u32, cuts[g].cells.len() as u32, first_part[g]])
+        .flat_map(|g| {
+            [
+                cuts[g].cch.node_count() as u32,
+                cuts[g].t_ranks.len() as u32,
+                cuts[g].t_head.len() as u32,
+                first_cell[g] as u32,
+                cuts[g].cells.len() as u32,
+                first_part[g],
+            ]
+        })
         .collect();
-    let cell_rank: Vec<u32> = cuts.iter().flat_map(|c| c.cells.iter().flat_map(|&(b, e)| [b, e])).collect();
+    let cell_rank: Vec<u32> = cuts
+        .iter()
+        .flat_map(|c| c.cells.iter().flat_map(|&(b, e)| [b, e]))
+        .collect();
     let cell_bbox: Vec<f32> = bbox.iter().flatten().copied().collect();
     let cell_boxes: Vec<f32> = boxes.iter().flatten().copied().collect();
     let mut pg_first = vec![0u32];

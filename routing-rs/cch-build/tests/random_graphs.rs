@@ -9,7 +9,10 @@ use cch_build::{OrderConfig, build};
 use common::*;
 
 fn cfg(leaf: usize) -> OrderConfig {
-    OrderConfig { leaf_size: leaf, ..Default::default() }
+    OrderConfig {
+        leaf_size: leaf,
+        ..Default::default()
+    }
 }
 
 /// Leaf sizes: 1 and 2 force inertial flow down to tiny parts, 32 is the
@@ -36,7 +39,12 @@ fn empty_graph() {
 
 #[test]
 fn single_node() {
-    let mut g = EdgeList { n: 1, lon: vec![5], lat: vec![7], ..Default::default() };
+    let mut g = EdgeList {
+        n: 1,
+        lon: vec![5],
+        lat: vec![7],
+        ..Default::default()
+    };
     check_graph(&g.clone().into_graph(), &cfg(1), &[vec![]], &Pairs::All);
     g.edges.push((0, 0)); // self-loop
     let g = g.into_graph();
@@ -45,9 +53,25 @@ fn single_node() {
 
 #[test]
 fn two_nodes_one_way_and_parallel() {
-    let g = EdgeList { n: 2, edges: vec![(0, 1), (0, 1), (1, 1)], lon: vec![0, 0], lat: vec![0, 0] }.into_graph();
+    let g = EdgeList {
+        n: 2,
+        edges: vec![(0, 1), (0, 1), (1, 1)],
+        lon: vec![0, 0],
+        lat: vec![0, 0],
+    }
+    .into_graph();
     for leaf in [1, 32] {
-        check_graph(&g, &cfg(leaf), &[vec![3, 2, 1], vec![2, 3, 0], vec![INF, 7, 0], vec![INF, INF, 0]], &Pairs::All);
+        check_graph(
+            &g,
+            &cfg(leaf),
+            &[
+                vec![3, 2, 1],
+                vec![2, 3, 0],
+                vec![INF, 7, 0],
+                vec![INF, INF, 0],
+            ],
+            &Pairs::All,
+        );
     }
 }
 
@@ -110,7 +134,12 @@ fn disconnected_components_and_isolated_nodes() {
         let mut rng = Rng::new(4000 + seed);
         let parts = vec![
             EdgeList::grid(&mut rng, 5, 4, 0.7, 0.3),
-            EdgeList { n: 3, lon: vec![1, 2, 3], lat: vec![1, 2, 3], ..Default::default() }, // isolated nodes
+            EdgeList {
+                n: 3,
+                lon: vec![1, 2, 3],
+                lat: vec![1, 2, 3],
+                ..Default::default()
+            }, // isolated nodes
             EdgeList::geometric(&mut rng, 25, 2, 0.3),
             EdgeList::random(&mut rng, 6, 8),
             EdgeList::grid(&mut rng, 1, 7, 1.0, 1.0), // one-way chain
@@ -141,7 +170,11 @@ fn larger_graphs_random_pairs() {
 #[test]
 fn recustomisation_on_same_topology() {
     let mut rng = Rng::new(6000);
-    let g: Graph = EdgeList::union(vec![EdgeList::grid(&mut rng, 12, 9, 0.85, 0.2), EdgeList::geometric(&mut rng, 40, 3, 0.2)]).into_graph();
+    let g: Graph = EdgeList::union(vec![
+        EdgeList::grid(&mut rng, 12, 9, 0.85, 0.2),
+        EdgeList::geometric(&mut rng, 40, 3, 0.2),
+    ])
+    .into_graph();
     let m = g.edge_count();
     let (cch, _) = build(&g, &cfg(4));
     let mut metric = Metric::new(&cch);
