@@ -230,11 +230,11 @@ let use t ~ppu ~w ~h =
   gl##useProgram t.program;
   gl##bindVertexArray t.vao;
   gl##activeTexture gl##._TEXTURE0;
-  if ppu <> t.last_ppu then begin
+  if ppu <>. t.last_ppu then begin
     gl##uniform1f t.ppu (Js.float ppu);
     t.last_ppu <- ppu
   end;
-  if w <> t.last_w || h <> t.last_h then begin
+  if w <>. t.last_w || h <>. t.last_h then begin
     gl##uniform2f t.half_viewport (Js.float (w /. 2.)) (Js.float (h /. 2.));
     t.last_w <- w;
     t.last_h <- h

@@ -103,7 +103,7 @@ let draw t (cam : Camera.t) =
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
   let current = ref `None and fill_set = ref false and line_set = ref false in
   let use p =
-    if !current <> p then begin
+    if !current != p then begin
       current := p;
       match p with
       | `Fill ->
@@ -126,10 +126,10 @@ let draw t (cam : Camera.t) =
   in
   Array.iter
     (fun (bt : Map_pack.batch) ->
-      if cam.zoom >= bt.paint.min_zoom && List.mem bt.kind t.kinds then
+      if cam.zoom >=. bt.paint.min_zoom && List.memq bt.kind t.kinds then
         let o = Map_pack.opacity bt.paint ~zoom:cam.zoom in
         let c = bt.paint.colour in
-        let c = if o >= 1. then c else { c with a = c.a *. o } in
+        let c = if o >=. 1. then c else { c with a = c.a *. o } in
         match bt.kind with
         | Triangles when bt.count > 0 ->
             use `Fill;

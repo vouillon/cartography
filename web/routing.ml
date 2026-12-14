@@ -23,12 +23,14 @@ let out_need_count = 57
 
 type float64s = (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
 
+module Int_tbl = Hashtbl.Make (Int)
+
 type cells = {
   manifest : Route_pack.cells_manifest;
   chunks_url : string;
   loaded : bool array;  (** Per chunk. *)
   kind : int array;  (** Per chunk, its loading rank: 0 geometry, 1 a T, 2 a cell, 3 defaults. *)
-  pending : (int, unit Promise.t) Hashtbl.t;
+  pending : unit Promise.t Int_tbl.t;
   mutable fetched : float;  (** Bytes fetched (manifest included). *)
   mutable fetches : int;  (** HTTP requests. *)
   mutable cell_ms : float;  (** Last customisation: the cells' step. *)
@@ -87,7 +89,7 @@ let now () = Js.to_float (Performance.performance##now)
 let copy_in exports (buf : Typed_array.arrayBuffer Js.t) =
   let len = buf##.byteLength in
   let ptr = call exports "rt_alloc" [| int len |] in
-  if ptr = 0. then failwith "routing: rt_alloc failed";
+  if ptr =. 0. then failwith "routing: rt_alloc failed";
   let dst = new%js Typed_array.uint8Array_inBuffer (memory exports) (int_of_float ptr) len in
   dst##set_fromTypedArray (new%js Typed_array.uint8Array_fromBuffer buf) 0;
   (ptr, len)
@@ -96,12 +98,12 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   let header = Route_pack.read_header (Pack_source.of_array_buffer pack) in
   let len = pack##.byteLength in
   let ptr = call exports "rt_alloc" [| int len |] in
-  if ptr = 0. then failwith "routing: rt_alloc failed";
+  if ptr =. 0. then failwith "routing: rt_alloc failed";
   (* rt_alloc may have grown the memory: take its buffer now. *)
   let dst = new%js Typed_array.uint8Array_inBuffer (memory exports) (int_of_float ptr) len in
   dst##set_fromTypedArray (new%js Typed_array.uint8Array_fromBuffer pack) 0;
   let handle = call exports "rt_open" [| num ptr; int len |] in
-  if handle = 0. then
+  if handle =. 0. then
     failwith (Printf.sprintf "routing: rt_open rejected the pack (error %.0f)" (call exports "rt_error" [||]));
   let dummy = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0 in
   let t =
@@ -127,7 +129,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
 
 let chunk_kinds (m : Route_pack.cells_manifest) =
   let k = Array.make (Route_pack.chunk_count m) 0 in
-  Array.iteri (fun p ch -> k.(ch) <- (if Array.mem p m.c_group_t_part then 1 else 2)) m.c_part_chunk;
+  Array.iteri (fun p ch -> k.(ch) <- (if Array.memq p m.c_group_t_part then 1 else 2)) m.c_part_chunk;
   Array.iter (fun ch -> if ch >= 0 then k.(ch) <- 3) m.c_defaults_chunk;
   k
 
@@ -156,7 +158,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_
   in
   let ptr, len = copy_in exports manifest in
   let handle = call exports "rt_cells_open" [| num ptr; int len |] in
-  if handle = 0. then
+  if handle =. 0. then
     failwith (Printf.sprintf "routing: rt_cells_open rejected the manifest (error %.0f)" (call exports "rt_error" [||]));
   let t =
     {
@@ -169,7 +171,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~chunks_
             chunks_url;
             loaded = Array.make (Route_pack.chunk_count m) false;
             kind = chunk_kinds m;
-            pending = Hashtbl.create 16;
+            pending = Int_tbl.create 16;
             fetched = float len;
             fetches = 0;
             cell_ms = nan;
@@ -242,10 +244,10 @@ let runs m chunks =
     (fun acc ch ->
       let o, _ = range ch in
       match acc with
-      | (a, b, l) :: rest when o -. (fst (range b) +. float (snd (range b))) <= float gap -> (a, ch, ch :: l) :: rest
+      | (a, b, l) :: rest when o -. (fst (range b) +. float (snd (range b))) <=. float gap -> (a, ch, ch :: l) :: rest
       | _ -> (ch, ch, [ ch ]) :: acc)
     []
-    (List.sort (fun a b -> compare (fst (range a)) (fst (range b))) chunks)
+    (List.sort (fun a b -> Float.compare (fst (range a)) (fst (range b))) chunks)
   |> List.rev_map (fun (a, b, l) -> (a, b, List.rev l))
 
 (* Fetches and loads chunks, from the offline store when it has them (a chunk the
@@ -255,9 +257,9 @@ let runs m chunks =
 let rec fetch_chunks t chunks =
   let c = cells_exn t in
   let chunks = List.sort_uniq compare chunks in
-  let todo = List.filter (fun ch -> not (c.loaded.(ch) || Hashtbl.mem c.pending ch)) chunks in
-  let waits = List.filter_map (fun ch -> Hashtbl.find_opt c.pending ch) chunks in
-  if todo = [] then Promise.all waits |> Promise.map ignore
+  let todo = List.filter (fun ch -> not (c.loaded.(ch) || Int_tbl.mem c.pending ch)) chunks in
+  let waits = List.filter_map (fun ch -> Int_tbl.find_opt c.pending ch) chunks in
+  if List.is_empty todo then Promise.all waits |> Promise.map ignore
   else begin
     let range = Route_pack.chunk_range c.manifest in
     let fetch (a, b, l) =
@@ -308,14 +310,14 @@ let rec fetch_chunks t chunks =
       from_store
       |> Promise.then_ (fun hits ->
           let found = List.filter_map (fun (ch, b) -> Option.map (fun b -> (ch, b, true)) b) hits in
-          let missed = List.filter_map (fun (ch, b) -> if b = None then Some ch else None) hits in
+          let missed = List.filter_map (fun (ch, b) -> if Option.is_none b then Some ch else None) hits in
           Promise.all (List.map fetch (runs c.manifest (List.sort compare (net @ missed))))
           |> Promise.map (fun l -> found @ List.concat l))
       |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
       |> Promise.map (fun bufs ->
           List.iter
             (fun (ch, buf, from_store) ->
-              Hashtbl.remove c.pending ch;
+              Int_tbl.remove c.pending ch;
               if not c.loaded.(ch) then
                 if not from_store then load_chunk t ch buf
                 else
@@ -327,12 +329,12 @@ let rec fetch_chunks t chunks =
                       Console.console##warn (Js.string (Printf.sprintf "routing: stored %s, fetching it again" msg));
                       Option.iter (fun s -> Store.remove s [ c.keys.(ch) ]) c.store;
                       retry := ch :: !retry)
-            (List.sort (fun (a, _, _) (b, _, _) -> compare (c.kind.(a), a) (c.kind.(b), b)) bufs))
-      |> Promise.then_ (fun () -> if !retry = [] then Promise.resolve () else fetch_chunks t !retry)
+            (List.sort (fun (a, _, _) (b, _, _) -> let c = compare c.kind.(a) c.kind.(b) in if c <> 0  then c else compare a b) bufs))
+      |> Promise.then_ (fun () -> if List.is_empty !retry then Promise.resolve () else fetch_chunks t !retry)
     in
-    List.iter (fun ch -> Hashtbl.replace c.pending ch p) todo;
+    List.iter (fun ch -> Int_tbl.replace c.pending ch p) todo;
     (* A failure (offline, a refused chunk) must not leave the chunks pending forever. *)
-    ignore (Promise.catch (fun _ -> List.iter (fun ch -> if Hashtbl.find_opt c.pending ch == Some p then Hashtbl.remove c.pending ch) todo; Promise.resolve ()) p);
+    ignore (Promise.catch (fun _ -> List.iter (fun ch -> if Int_tbl.find_opt c.pending ch == Some p then Int_tbl.remove c.pending ch) todo; Promise.resolve ()) p);
     p
   end
 
@@ -431,7 +433,7 @@ type snapped = { found : bool; qx : float; qy : float; edge : int; seg : int; x 
 let snapped t slot =
   let r i = t.out.{out_snap + (snap_len * slot) + i} in
   {
-    found = r 0 = 1.;
+    found = r 0 =. 1.;
     qx = r 2;
     qy = r 3;
     edge = int_of_float (r 4);
@@ -450,7 +452,7 @@ let close t =
 
 let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url ~hybrid =
   let magic = Js.to_string (Js.Unsafe.fun_call (Js.Unsafe.pure_js_expr "(b => String.fromCharCode(...new Uint8Array(b, 0, Math.min(8, b.byteLength))))") [| Js.Unsafe.inject buf |]) in
-  if magic <> Route_pack.cells_magic then Promise.resolve (open_ exports buf)
+  if not (String.equal magic Route_pack.cells_magic) then Promise.resolve (open_ exports buf)
   else begin
     let t = open_cells ?store exports buf ~chunks_url:(Filename.remove_extension url ^ ".rchunks") in
     if hybrid && not (set_hybrid t true) then failwith "routing: this cell pack has no hybrid defaults";

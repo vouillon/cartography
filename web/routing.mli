@@ -54,12 +54,14 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
     copy of every loaded chunk (copied into its memory), so the store may evict a
     loaded chunk at any time: only a later page load then fetches it again. *)
 
+module Int_tbl : Hashtbl.S with type key = int
+
 type cells = {
   manifest : Map_format.Route_pack.cells_manifest;
   chunks_url : string;
   loaded : bool array;  (** Per chunk. *)
   kind : int array;  (** Per chunk, its loading rank: 0 geometry, 1 a T, 2 a cell, 3 defaults. *)
-  pending : (int, unit Promise.t) Hashtbl.t;
+  pending : unit Promise.t Int_tbl.t;
   mutable fetched : float;  (** Bytes fetched, manifest included. *)
   mutable fetches : int;  (** HTTP requests, manifest excluded. *)
   mutable cell_ms : float;  (** Last customisation: the cells' step, ms. *)

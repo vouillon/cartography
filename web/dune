@@ -5,7 +5,10 @@
 (executable
  (name main)
  (modes js wasm)
+ (flags
+  (:standard -open Prelude -alert ++poly))
  (libraries js_of_ocaml map_format)
+ (wasm_of_ocaml (flags --pretty))
  (preprocess
   (pps js_of_ocaml-ppx)))
 

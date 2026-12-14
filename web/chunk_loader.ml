@@ -1,6 +1,7 @@
 open Js_of_ocaml
 open Map_format
 module Lru = Chunk_policy.Lru
+module Int_tbl = Hashtbl.Make (Int)
 
 let now () = Js.to_float (Performance.performance##now)
 
@@ -205,8 +206,8 @@ let view_box (cam : Camera.t) ~margin =
 (* ---- Eviction ---- *)
 
 let drawn_set t =
-  let h = Hashtbl.create 64 in
-  List.iter (List.iter (fun c -> Hashtbl.replace h (Chunk_renderer.index c) ())) t.drawn;
+  let h = Int_tbl.create 64 in
+  List.iter (List.iter (fun c -> Int_tbl.replace h (Chunk_renderer.index c) ())) t.drawn;
   h
 
 let evict t =
@@ -223,8 +224,8 @@ let evict t =
           Lru.remove t.lru i
       | _ -> Lru.remove t.lru i)
     (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
-         t.wanted.(i) || Hashtbl.mem drawn i
-         || match t.label_set with Some l -> List.mem_assoc i l | None -> false))
+         t.wanted.(i) || Int_tbl.mem drawn i
+         || match t.label_set with Some l -> List.exists (fun (j, _) -> j = i) l | None -> false))
 
 (* ---- Fetching ---- *)
 
@@ -373,7 +374,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
            | `Chunk (c, raw) ->
                triangles := Map_chunk.triangle_count c;
                (* Format 2: the points section viewed in the fetched bytes. *)
-               t.zero_copy <- Pack_source.shares_buffer buf c.points <> None;
+               t.zero_copy <- Option.is_some (Pack_source.shares_buffer buf c.points);
                Chunk_renderer.upload ?raw:(if raw then Some (buf, pos, len) else None) t.renderer ~index:i c
          with
          | g ->
@@ -410,7 +411,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
   end
 
 let meets (a : Map_chunk.box) (b : Map_chunk.box) =
-  a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+  a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y && b.min_y <=. a.max_y
 
 (* The next chunk of the queue: without a budget, the first received; with one, the
    first received of those meeting the view (no margin), else the first. *)
@@ -419,7 +420,7 @@ let take t =
   | [] -> None
   | first :: rest -> (
       let in_view p = meets t.m.chunks.(p.p_chunk).box t.view in
-      match if t.budget = None || in_view first then None else List.find_opt in_view rest with
+      match if Option.is_none t.budget || in_view first then None else List.find_opt in_view rest with
       | None ->
           t.queue <- rest;
           Some first
@@ -435,17 +436,17 @@ let drain t =
   let n = ref 0 in
   let rec go () =
     match t.budget with
-    | Some b when t.spent >= b -> ()
+    | Some b when t.spent >=. b -> ()
     | _ -> (
         match take t with
         | None -> ()
         | Some p ->
-            if t.states.(p.p_chunk) = Loading then
-              if t.budget = None || t.wanted.(p.p_chunk) then begin
+            if t.states.(p.p_chunk) == Loading then
+              if Option.is_none t.budget || t.wanted.(p.p_chunk) then begin
                 let t0 = now () in
                 receive_chunk t p.p_chunk p.p_buf p.p_src ~pos:p.p_pos ~nth:!n;
                 incr n;
-                if t.budget <> None then t.spent <- t.spent +. (now () -. t0)
+                if Option.is_some t.budget then t.spent <- t.spent +. (now () -. t0)
               end
               else t.states.(p.p_chunk) <- Absent;
             go ())
@@ -470,7 +471,7 @@ let back_off t items =
   let delay = ref 30000. in
   List.iter
     (fun i ->
-      if t.states.(i) = Loading then t.states.(i) <- Absent;
+      if t.states.(i) == Loading then t.states.(i) <- Absent;
       let d = Float.min 30000. (1000. *. (2. ** float t.failures.(i))) in
       t.failures.(i) <- t.failures.(i) + 1;
       t.retry_at.(i) <- now () +. d;
@@ -525,7 +526,7 @@ and start_checked t store (range : int Chunk_policy.range) =
               List.iter2
                 (fun i (_, b) ->
                   match b with
-                  | Some buf -> if t.states.(i) = Loading then receive_own t i buf
+                  | Some buf -> if t.states.(i) == Loading then receive_own t i buf
                   | None ->
                       t.states.(i) <- Stale;
                       t.stale <- t.stale + 1;
@@ -599,8 +600,8 @@ and refill t =
   let stored = List.length t.live - net in
   let time = now () in
   let missing = ref [] in
-  Array.iteri (fun i w -> if w && t.states.(i) = Absent && t.retry_at.(i) <= time then missing := i :: !missing) t.wanted;
-  if !missing <> [] then begin
+  Array.iteri (fun i w -> if w && t.states.(i) == Absent && t.retry_at.(i) <=. time then missing := i :: !missing) t.wanted;
+  if not (List.is_empty !missing) then begin
     let cx = (t.view.min_x +. t.view.max_x) /. 2. and cy = (t.view.min_y +. t.view.max_y) /. 2. in
     let priority i =
       let b = t.m.chunks.(i).box in
@@ -608,6 +609,10 @@ and refill t =
       (* Tier 0 (the fallback), then label chunks (small; labels wait for all of the
          view's), then the rest; nearest first. *)
       ((if Map_manifest.is_label_chunk t.m i then 1 else if Map_manifest.tier_of_chunk t.m i = 0 then 0 else 2), d)
+    in
+    let compare_priority (a, ad) (b, bd) =
+      let c = Int.compare a b in
+      if c <> 0 then c else Float.compare ad bd
     in
     let from_store, from_net =
       match t.store with
@@ -623,14 +628,20 @@ and refill t =
               incr n;
               start_stored t s i
             end)
-          (List.sort compare (List.map (fun i -> (priority i, i)) from_store))
+          (List.sort
+             (fun (p1, i1) (p2, i2) ->
+               let c = compare_priority p1 p2 in
+               if c <> 0 then c else Int.compare i1 i2)
+             (List.map (fun i -> (priority i, i)) from_store))
     | None -> ());
-    if net < t.max_in_flight && from_net <> [] then begin
+    if net < t.max_in_flight && not (List.is_empty from_net) then begin
       let ranges =
         Chunk_policy.coalesce ~max_length:t.max_length ~max_gap:t.max_gap
           (List.map (fun i -> (t.m.chunks.(i).offset, t.m.chunks.(i).prefix, i)) from_net)
-        |> List.map (fun (r : int Chunk_policy.range) -> (List.fold_left (fun p i -> min p (priority i)) (3, infinity) r.items, r))
-        |> List.sort (fun (a, _) (b, _) -> compare a b)
+        |> List.map (fun (r : int Chunk_policy.range) ->
+               let min_priority p i = let q = priority i in if compare_priority p q <= 0 then p else q in
+               (List.fold_left min_priority (3, infinity) r.items, r))
+        |> List.sort (fun (a, _) (b, _) -> compare_priority a b)
       in
       let n = ref net in
       List.iter
@@ -655,23 +666,23 @@ let request_pages t k ~view ~wide =
   let geometry = missing false k wide
   and labels = if t.labels_on then List.concat_map (fun j -> missing true j wide) t.label_tiers_on else [] in
   let all = geometry @ missing false 0 view @ labels in
-  t.wide_pages_ok <- all = [];
+  t.wide_pages_ok <- List.is_empty all;
   Map_pages.request t.pages all
     ~on_error:(fun msg ->
       Gl.report msg;
       ignore (Dom_html.window##setTimeout (Js.wrap_callback (fun () -> t.on_change ())) (Js.float (Map_pages.retry_delay t.pages +. 10.))));
-  t.pages_ok <- missing false k view = [];
-  t.label_pages_ok <- labels = []
+  t.pages_ok <- List.is_empty (missing false k view);
+  t.label_pages_ok <- List.is_empty labels
 
 (* The queue, after a frame: a task of its own (so that the frame is not delayed). *)
 let schedule_slice t =
-  if (not t.slice) && t.queue <> [] then begin
+  if (not t.slice) && not (List.is_empty t.queue) then begin
     t.slice <- true;
     ignore
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () ->
               t.slice <- false;
-              if t.queue <> [] then deliver t ~source:Queue ~bytes:0 ignore))
+              if not (List.is_empty t.queue) then deliver t ~source:Queue ~bytes:0 ignore))
          (Js.float 0.))
   end
 
@@ -690,7 +701,7 @@ let update t (cam : Camera.t) =
     List.filter
       (fun j ->
         let z = Map_manifest.label_tier_min_zoom t.m j in
-        z <= 0. || cam.zoom >= z || (List.mem j t.label_tiers_on && cam.zoom >= z -. t.hysteresis))
+        z <=. 0. || cam.zoom >=. z || (List.memq j t.label_tiers_on && cam.zoom >=. z -. t.hysteresis))
       (Map_manifest.label_tiers_of t.m ~tier:k);
   let view = view_box cam ~margin:0. in
   t.view <- view;
@@ -719,7 +730,7 @@ let update t (cam : Camera.t) =
       if not (List.exists (fun i -> wanted.(i)) r.range.items) then begin
         finish t r 2;
         if not r.stored then t.aborted <- t.aborted + 1;
-        List.iter (fun i -> if t.states.(i) = Loading then t.states.(i) <- Absent) r.range.items;
+        List.iter (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent) r.range.items;
         r.abort ()
       end)
     t.live;
@@ -728,7 +739,7 @@ let update t (cam : Camera.t) =
   (* A tier is complete in the view when the pages there are loaded too (else the
      chunks found are only some of those there). *)
   let complete k' =
-    Map_manifest.missing_pages t.m ~labels:false ~tier:k' view = [] && List.for_all (loaded t) (tier_chunks t k' view)
+    List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k' view) && List.for_all (loaded t) (tier_chunks t k' view)
   in
   (if complete k then begin
      t.drawn <- [ loaded_of t.visible ];
@@ -738,7 +749,10 @@ let update t (cam : Camera.t) =
      let others =
        List.init (Array.length tiers) Fun.id
        |> List.filter (fun j -> j <> k)
-       |> List.sort (fun a b -> compare (abs (a - k), a > k) (abs (b - k), b > k))
+       |> List.sort (fun a b ->
+           let c = compare (abs (a - k)) (abs (b - k)) in
+           if c <> 0 then c else
+             Bool.compare (a > k) (b > k))
      in
      match List.find_opt complete others with
      | Some f ->
@@ -791,7 +805,7 @@ let stats t =
   }
 
 let settled t =
-  t.live = [] && t.queue = [] && t.inflating = 0 && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
+  List.is_empty t.live && List.is_empty t.queue && t.inflating = 0 && t.wide_pages_ok && List.for_all (loaded t) t.visible && List.for_all (loaded t) t.label_view
 let timings t = List.rev t.timings
 let deliveries t = List.rev t.deliveries
 

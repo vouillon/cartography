@@ -66,6 +66,13 @@ type t = {
 
 let now () = Js.to_float (Performance.performance##now)
 
+let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
+  Float.equal a.colour.r b.colour.r && Float.equal a.colour.g b.colour.g
+  && Float.equal a.colour.b b.colour.b && Float.equal a.colour.a b.colour.a
+  && Float.equal a.width.metres b.width.metres && Float.equal a.width.min_px b.width.min_px
+  && Float.equal a.width.max_px b.width.max_px && Float.equal a.extra_px b.extra_px
+  && Float.equal a.min_zoom b.min_zoom && Float.equal a.fade_zoom b.fade_zoom
+
 let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
   let p = Gl.program gl ~name:"chunk fill" ~vertex:fill_vertex ~fragment:fill_fragment in
   gl##useProgram p;
@@ -81,10 +88,14 @@ let create ?(decoder = Direct) (gl : Gl.ctx) (m : Map_manifest.t) =
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
   let flat_layers =
     Array.to_list m.layers
-    |> List.filter (fun (l : Map_manifest.layer) -> l.pass <> Arrows)
+    |> List.filter (fun (l : Map_manifest.layer) -> l.pass != Arrows)
     |> List.stable_sort (fun (a : Map_manifest.layer) b ->
         let flat (l : Map_manifest.layer) = l.z - (Map_manifest.level l.bucket * m.layer_step) in
-        compare (flat a, a.cls, a.bucket) (flat b, b.cls, b.bucket))
+        let c = compare (flat a) (flat b) in
+        if c <> 0 then c else
+          let c =  compare a.cls b.cls in
+          if c <> 0 then c else
+            compare a.bucket b.bucket)
     |> Array.of_list
   in
   {
@@ -219,7 +230,7 @@ let draw ?labels t (cam : Camera.t) passes =
   let calls = ref 0 and triangles = ref 0 and segments = ref 0 in
   let current = ref `None and fill_scale_set = ref false in
   let use p =
-    if !current <> p then begin
+    if !current != p then begin
       current := p;
       match p with
       | `Fill ->
@@ -236,9 +247,9 @@ let draw ?labels t (cam : Camera.t) passes =
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
   let layers = if t.layering then m.layers else t.flat_layers in
-  let butt (l : Map_manifest.layer) = t.layering && (l.pass = Casing || l.pass = Inline) && Map_manifest.level l.bucket > 0 in
+  let butt (l : Map_manifest.layer) = t.layering && (l.pass == Casing || l.pass == Inline) && Map_manifest.level l.bucket > 0 in
   (* Arrows about every 90 CSS pixels along a segment. *)
-  let arrows (l : Map_manifest.layer) = if l.pass = Arrows then Some (90. *. cam.dpr, cam.dpr) else None in
+  let arrows (l : Map_manifest.layer) = if l.pass == Arrows then Some (90. *. cam.dpr, cam.dpr) else None in
   (* Consecutive line layers of one class and pass with the same paint (a road's one-way
      and two-way buckets of a level): drawn as one, chunk by chunk, and as one call
      where the chunk's groups are adjacent (the groups are sorted by bucket, so they are
@@ -247,8 +258,8 @@ let draw ?labels t (cam : Camera.t) passes =
      (measured against drawing them apart: 0 to 313 pixels of a 1280 x 813 view differ,
      by 1 or 2 of 255, where two antialiased edges overlap). *)
   let same (a : Map_manifest.layer) (b : Map_manifest.layer) =
-    t.layering && a.kind = Segments && b.kind = Segments && a.cls = b.cls && a.pass = b.pass && a.pass <> Arrows
-    && a.paint = b.paint && butt a = butt b
+    t.layering && a.kind == Segments && b.kind == Segments && a.cls = b.cls && a.pass == b.pass && a.pass != Arrows
+    && paint_equal a.paint b.paint && Bool.equal (butt a) (butt b)
   in
   let n_layers = Array.length layers in
   let rec run_end i = if i + 1 < n_layers && same layers.(i) layers.(i + 1) then run_end (i + 1) else i in
@@ -260,12 +271,12 @@ let draw ?labels t (cam : Camera.t) passes =
         let last = run_end !i in
         let first_layer = !i in
         i := last + 1;
-          if cam.zoom >= l.paint.min_zoom && List.mem l.kind t.kinds && (t.casing || l.pass <> Casing) then begin
+          if cam.zoom >=. l.paint.min_zoom && List.memq l.kind t.kinds && (t.casing || l.pass != Casing) then begin
             let key = (l.cls * m.buckets) + l.bucket in
             (* A fade from min_zoom (buildings): the colour's alpha. *)
             let colour =
               let o = Map_pack.opacity l.paint ~zoom:cam.zoom in
-              if o >= 1. then l.paint.colour else { l.paint.colour with a = l.paint.colour.a *. o }
+              if o >=. 1. then l.paint.colour else { l.paint.colour with a = l.paint.colour.a *. o }
             in
             match l.kind with
             | Triangles ->
@@ -304,7 +315,7 @@ let draw ?labels t (cam : Camera.t) passes =
                           | rs -> ranges := (gr.point_first, gr.point_count) :: rs)
                       | _ -> ()
                     done;
-                    if !ranges <> [] then begin
+                    if not (List.is_empty !ranges) then begin
                       use `Line;
                       Line_program.bind_points t.line ~texture:c.texture ~width:c.width;
                       let cx, cy = centre c in

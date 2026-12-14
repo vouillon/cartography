@@ -22,15 +22,15 @@ let create ?(msaa = true) canvas =
   | None -> failwith "WebGL2 is not available"
 
 let error_name (gl : ctx) e =
-  if e = gl##._INVALID_ENUM_ then "INVALID_ENUM"
-  else if e = gl##._INVALID_VALUE_ then "INVALID_VALUE"
-  else if e = gl##._INVALID_OPERATION_ then "INVALID_OPERATION"
-  else if e = gl##._OUT_OF_MEMORY_ then "OUT_OF_MEMORY"
+  if e == gl##._INVALID_ENUM_ then "INVALID_ENUM"
+  else if e == gl##._INVALID_VALUE_ then "INVALID_VALUE"
+  else if e == gl##._INVALID_OPERATION_ then "INVALID_OPERATION"
+  else if e == gl##._OUT_OF_MEMORY_ then "OUT_OF_MEMORY"
   else "GL error"
 
 let check (gl : ctx) where =
   let e = gl##getError in
-  if e <> gl##._NO_ERROR_ then report (Printf.sprintf "WebGL %s after %s" (error_name gl e) where)
+  if e != gl##._NO_ERROR_ then report (Printf.sprintf "WebGL %s after %s" (error_name gl e) where)
 
 let compile (gl : ctx) kind source =
   let s = gl##createShader kind in

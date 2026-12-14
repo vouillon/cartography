@@ -26,6 +26,12 @@ type stats = {
   used : float;
 }
 
+module Pair_tbl = Hashtbl.Make (struct
+  type t = int * string
+  let equal (a, b) (c, d) = a = c && String.equal b d
+  let hash (a, b) = (a * 31) lxor String.hash b
+end)
+
 type t = {
   gl : Gl.ctx;
   styles : Map_labels.style array;
@@ -38,8 +44,8 @@ type t = {
   rows : int option;
   mutable ah : int;
   mutable dpr : float;
-  entries : (int * string, entry * shelf) Hashtbl.t;
-  widths : (int * string, float) Hashtbl.t;  (** Text width, device pixels. *)
+  entries : (entry * shelf) Pair_tbl.t;
+  widths : float Pair_tbl.t;  (** Text width, device pixels. *)
   mutable shelves : shelf list;
   mutable bottom : int;
   mutable font : string;  (** Of the canvas context, to set it only when it changes. *)
@@ -79,7 +85,7 @@ let make_texture (gl : Gl.ctx) w h =
     [ gl##._TEXTURE_WRAP_S_; gl##._TEXTURE_WRAP_T_ ];
   tex
 
-let atlas_height ?rows dpr = match rows with Some r -> r | None -> if dpr > 1.5 then 2048 else 1024
+let atlas_height ?rows dpr = match rows with Some r -> r | None -> if dpr >. 1.5 then 2048 else 1024
 
 (* The canvas is a copy of the atlas, in CPU memory ([willReadFrequently]): texts are
    drawn in place, and the rows drawn since the last {!flush} uploaded at once (one
@@ -106,8 +112,8 @@ let create ?rows ?(icons = [||]) gl styles =
     rows;
     font = "";
     dpr = 1.;
-    entries = Hashtbl.create 1024;
-    widths = Hashtbl.create 4096;
+    entries = Pair_tbl.create 1024;
+    widths = Pair_tbl.create 4096;
     shelves = [];
     bottom = 0;
     rasterised = 0;
@@ -131,7 +137,7 @@ let clear_canvas t =
   call "restore" [||]
 
 let reset t =
-  Hashtbl.reset t.entries;
+  Pair_tbl.reset t.entries;
   t.shelves <- [];
   t.bottom <- 0;
   clear_canvas t;
@@ -140,10 +146,10 @@ let reset t =
   t.resets <- t.resets + 1
 
 let set_dpr t dpr =
-  if dpr = t.dpr then false
+  if dpr =. t.dpr then false
   else begin
     t.dpr <- dpr;
-    Hashtbl.reset t.widths;
+    Pair_tbl.reset t.widths;
     let h = atlas_height ?rows:t.rows dpr in
     if h <> t.ah then begin
       t.canvas##.height := h;
@@ -165,20 +171,20 @@ let pixel_size t ~cls text_w =
 
 let set_font t cls =
   let f = font t cls in
-  if f <> t.font then begin
+  if not (String.equal f t.font) then begin
     set t.ctx "font" (str f);
     t.font <- f
   end
 
 let text_width t ~cls text =
-  match Hashtbl.find_opt t.widths (cls, text) with
+  match Pair_tbl.find_opt t.widths (cls, text) with
   | Some w -> w
   | None ->
       let t0 = now () in
       set_font t cls;
       let m = Js.Unsafe.meth_call t.ctx "measureText" [| str text |] in
       let w = Js.float_of_number (Js.Unsafe.get m (Js.string "width")) in
-      Hashtbl.replace t.widths (cls, text) w;
+      Pair_tbl.replace t.widths (cls, text) w;
       t.measured <- t.measured + 1;
       t.measure_ms <- t.measure_ms +. (now () -. t0);
       w
@@ -188,7 +194,7 @@ let size t ~cls text =
   (float w /. t.dpr, float h /. t.dpr)
 
 let min_size t ~cls text =
-  match Hashtbl.find_opt t.widths (cls, text) with
+  match Pair_tbl.find_opt t.widths (cls, text) with
   | Some tw ->
       let w, h = pixel_size t ~cls tw in
       (float w /. t.dpr, float h /. t.dpr)
@@ -242,7 +248,7 @@ let alloc t w h =
           match lru with
           | None -> None
           | Some s ->
-              List.iter (Hashtbl.remove t.entries) s.keys;
+              List.iter (Pair_tbl.remove t.entries) s.keys;
               s.keys <- [];
               s.sx <- 0;
               t.evictions <- t.evictions + 1;
@@ -272,7 +278,7 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
   set c "direction" (str "inherit");
   set c "lineJoin" (str "round");
   let x = num (float x0 +. halo +. 1.) and y = num (float y0 +. (float h /. 2.)) in
-  if halo > 0. then begin
+  if halo >. 0. then begin
     set c "lineWidth" (num (2. *. halo));
     set c "strokeStyle" (str "#0f0");
     set c "fillStyle" (str "#0f0");
@@ -327,7 +333,7 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   call "scale" [| num scale; num scale |];
   call "translate" [| num (-.(v.min_x +. (vw /. 2.))); num (-.(v.min_y +. (vh /. 2.))) |];
   set c "lineJoin" (str "round");
-  if halo > 0. then begin
+  if halo >. 0. then begin
     (* In view box units: the scale applies to the line width too. *)
     set c "lineWidth" (num (2. *. halo /. scale));
     set c "strokeStyle" (str "#0f0");
@@ -342,7 +348,7 @@ let rasterise_icon t i ~x0 ~y0 ~sh (w, h) =
   t.font <- ""
 
 let find_icon t i =
-  match Hashtbl.find_opt t.entries (icon_key i) with
+  match Pair_tbl.find_opt t.entries (icon_key i) with
   | Some (e, s) ->
       s.stamp <- t.pass;
       Some e
@@ -362,7 +368,7 @@ let get_icon t i =
           s.dx1 <- max s.dx1 (min t.aw (x + w + 1));
           let e = { x; y; w; h } in
           let k = icon_key i in
-          Hashtbl.replace t.entries k (e, s);
+          Pair_tbl.replace t.entries k (e, s);
           s.keys <- k :: s.keys;
           s.stamp <- t.pass;
           t.rasterised <- t.rasterised + 1;
@@ -374,7 +380,7 @@ let fits t ~cls text =
   w <= t.aw && h <= t.ah / 4
 
 let find t ~cls text =
-  match Hashtbl.find_opt t.entries (cls, text) with
+  match Pair_tbl.find_opt t.entries (cls, text) with
   | Some (e, s) ->
       s.stamp <- t.pass;
       Some e
@@ -393,7 +399,7 @@ let get t ~cls text =
           s.dx0 <- min s.dx0 x;
           s.dx1 <- max s.dx1 (min t.aw (x + w + 1));
           let e = { x; y; w; h } in
-          Hashtbl.replace t.entries (cls, text) (e, s);
+          Pair_tbl.replace t.entries (cls, text) (e, s);
           s.keys <- (cls, text) :: s.keys;
           s.stamp <- t.pass;
           t.rasterised <- t.rasterised + 1;
@@ -439,7 +445,7 @@ let height t = t.ah
 
 let stats t =
   {
-    entries = Hashtbl.length t.entries;
+    entries = Pair_tbl.length t.entries;
     rasterised = t.rasterised;
     raster_ms = t.raster_ms;
     measured = t.measured;

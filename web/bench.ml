@@ -34,7 +34,7 @@ let paths =
     { name = "monaco-pan"; keys = [ k 7.4150 43.7320 16.0; k 7.4300 43.7400 16.0 ]; frames = 120; doc = "Monaco, street level (tests)" };
   ]
 
-let find name = List.find_opt (fun p -> p.name = name) paths
+let find name = List.find_opt (fun p -> String.equal p.name name) paths
 
 type mode = Warm | Cold
 
@@ -120,7 +120,7 @@ let round3 x = if Float.is_nan x then x else Float.round (x *. 1000.) /. 1000.
 
 let summary values =
   let s = Array.of_list values in
-  Array.sort compare s;
+  Array.sort Float.compare s;
   let n = Array.length s in
   let mean = if n = 0 then nan else Array.fold_left ( +. ) 0. s /. float n in
   let q p = round3 (percentile s p) in
@@ -185,7 +185,7 @@ let of_spec (spec : Js.Unsafe.any) =
                     let c j = Js.float_of_number (Js.Optdef.get (Js.array_get e j) (fun () -> Js.number_of_float nan)) in
                     { lon = c 0; lat = c 1; zoom = c 2 })
               in
-              if keys = [] || List.exists (fun k -> Float.is_nan k.lon || Float.is_nan k.lat || Float.is_nan k.zoom) keys then
+              if List.is_empty keys || List.exists (fun k -> Float.is_nan k.lon || Float.is_nan k.lat || Float.is_nan k.zoom) keys then
                 Error "bench: path must be [[lon, lat, zoom], ...]"
               else Ok ({ name; keys; frames = Option.value frames ~default:240; doc = "custom" }, mode, frames)
           | None -> (
@@ -264,7 +264,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
             let waiting = ref false in
             (* The canvas may still change size (a phone settling its layout). *)
             env.resize ();
-            while (not !waiting) && !i < frames && now () < budget do
+            while (not !waiting) && !i < frames && now () <. budget do
               place env path ~frames !i;
               if settled () then begin
                 if uploads () <> !drawn_uploads then begin
@@ -329,13 +329,13 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
           let fetched_run = fetched () -. fetched0 and uploads_run = uploads () - uploads0 in
           (* 4. The last view until settled. *)
           let rec settle _ =
-            if settled () || now () -. path_end > 60000. then begin
+            if settled () || now () -. path_end >. 60000. then begin
               let settle_ms = now () -. path_end in
               let t_poll = now () in
               (* 5. The GPU times, once available. *)
               let rec gpu _ =
                 match Js.Opt.to_option (timer.poll ()) with
-                | None when now () -. t_poll < 5000. -> raf gpu
+                | None when now () -. t_poll <. 5000. -> raf gpu
                 | r -> finish ~warm_ms ~path_ms:(path_end -. !t_start) ~settle_ms ~fetched_run ~uploads_run r
               in
               raf gpu
@@ -350,15 +350,15 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
       and finish ~warm_ms ~path_ms ~settle_ms ~fetched_run ~uploads_run gpu =
         let period =
           let s = Array.of_list !stamps in
-          Array.sort compare s;
+          Array.sort Float.compare s;
           let iv = Array.init (Array.length s - 1) (fun i -> s.(i + 1) -. s.(i)) in
-          Array.sort compare iv;
+          Array.sort Float.compare iv;
           percentile iv 0.5
         in
         let intervals = List.init (frames - 1) (fun i -> ts.(i + 1) -. ts.(i)) in
         let dropped =
           List.fold_left
-            (fun a iv -> if iv > 1.5 *. period then a + int_of_float (Float.round (iv /. period)) - 1 else a)
+            (fun a iv -> if iv >. 1.5 *. period then a + int_of_float (Float.round (iv /. period)) - 1 else a)
             0 intervals
         in
         let frame_s, frame_q = summary intervals in
@@ -419,7 +419,7 @@ let run env ?(mode = Warm) ?frames ?(cache_mb = 1000.) ?(detail = false) path =
         let tris_s, _ = summary (Array.to_list (Array.map float tris)) in
         let ls = Option.map Chunk_loader.stats env.loader in
         let cached = match ls with Some s -> float s.cached_bytes | None -> nan in
-        let valid = mode = Cold || (fetched_run = 0. && uploads_run = 0) in
+        let valid = mode == Cold || (fetched_run =. 0. && uploads_run = 0) in
         let build = match Sys.backend_type with Other s -> s | Native -> "native" | Bytecode -> "bytecode" in
         let w = env.canvas##.width and h = env.canvas##.height in
         let renderer = Gl.renderer_name env.gl in

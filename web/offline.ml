@@ -22,29 +22,32 @@ let start param =
   | Some p -> p
   | None ->
       let p =
-        if param "store" = Some "0" then Promise.resolve ()
-        else
+        match param "store" with
+          Some "0" -> Promise.resolve ()
+        | _ ->
           let cap = Option.bind (param "storecap") float_of_string_opt |> Option.map (fun m -> m *. 1048576.) in
-          Store.create ?cap ~clear:(param "storeclear" = Some "1") ~verify:(param "storeverify" = Some "1") ()
+          Store.create ?cap ~clear:(match param "storeclear" with Some "1" -> true | _ -> false) ~verify:(match param "storeverify" with Some "1" -> true | _ -> false) ()
           |> Promise.map (fun s -> store := s)
           |> Promise.catch (fun _ -> Promise.resolve ())
       in
       started := Some p;
       p
 
+module String_tbl = Hashtbl.Make(String)
+
 (* Per manifest URL: its identity and where it came from. *)
-let manifests : (string, Store.manifest) Hashtbl.t = Hashtbl.create 4
+let manifests : Store.manifest String_tbl.t = String_tbl.create 4
 let routing_url = ref None
 
 let fetch_manifest url =
   let is_manifest = Filename.check_suffix url ".map" || Filename.check_suffix url ".rcells" in
   Store.fetch_manifest (if is_manifest then !store else None) url
   |> Promise.map (fun (m : Store.manifest) ->
-      Hashtbl.replace manifests url m;
-      if m.origin = Stored then Console.console##log (Js.string (Printf.sprintf "offline: %s from the store" url));
+      String_tbl.replace manifests url m;
+      if m.origin == Stored then Console.console##log (Js.string (Printf.sprintf "offline: %s from the store" url));
       m.buf)
 
-let identity url = match Hashtbl.find_opt manifests url with Some m -> m.identity | None -> ""
+let identity url = match String_tbl.find_opt manifests url with Some m -> m.identity | None -> ""
 
 let warn_dropped what n = if n > 0 then Console.console##log (Js.string (Printf.sprintf "store: %s changed, %d old files removed" what n))
 
@@ -53,9 +56,9 @@ let warn_dropped what n = if n > 0 then Console.console##log (Js.string (Printf.
 let register_map ~url pages =
   let m = Map_pages.manifest pages in
   match !store with
-  | Some s when identity url <> "" ->
+  | Some s when not (String.equal (identity url) "") ->
       let id = identity url in
-      let chunks = List.filter_map (fun (c : Map_manifest.chunk) -> if c.hash = "" then None else Some (Store.map_key m.content_hash c.hash)) (Array.to_list m.chunks) in
+      let chunks = List.filter_map (fun (c : Map_manifest.chunk) -> if String.equal c.hash "" then None else Some (Store.map_key m.content_hash c.hash)) (Array.to_list m.chunks) in
       let page_keys = List.init (Array.length m.paging.pages) (Map_pages.key m) in
       ignore (Store.dataset s ~url ~identity:id (page_keys @ chunks) |> Promise.map (warn_dropped url));
       Map_pages.on_load pages (fun ps -> ignore (Store.dataset s ~url ~identity:id (List.concat_map (Map_pages.chunk_keys m) ps)))
@@ -65,7 +68,7 @@ let register_routing ~url r =
   match (!store, Routing.cells r) with
   | Some s, Some c ->
       routing_url := Some url;
-      if identity url <> "" then
+      if not (String.equal (identity url) "") then
         ignore (Store.dataset s ~url ~identity:(identity url) (Array.to_list c.keys) |> Promise.map (warn_dropped url))
   | _ -> ()
 
@@ -87,7 +90,7 @@ let install_hook () =
     (inj
        (Js.Unsafe.obj
           (Array.of_list
-             (Hashtbl.fold
+             (String_tbl.fold
                 (fun url (m : Store.manifest) acc ->
                   ( url,
                     inj
@@ -134,7 +137,7 @@ let install_hook () =
                       loop 0
                       |> Promise.map (fun () ->
                           let a = Array.of_list !times in
-                          Array.sort compare a;
+                          Array.sort Float.compare a;
                           let m = Array.length a in
                           let q f = if m = 0 then 0. else a.(min (m - 1) (int_of_float (f *. float m))) in
                           inj
@@ -166,7 +169,10 @@ let shell_urls () =
   Js.Unsafe.fun_call f [||]
 
 let register_shell param =
-  if param "sw" <> Some "0" then begin
+  match param "sw" with
+  | Some "0" ->
+    ()
+  | _ ->
     let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
     let sw : Js.Unsafe.any = Js.Unsafe.get nav "serviceWorker" in
     if not (Js.Unsafe.equals sw Js.null) then
@@ -190,7 +196,6 @@ let register_shell param =
         |> Promise.catch (fun e ->
             Console.console##warn (Js.string ("service worker: " ^ error_text e));
             Promise.resolve ()))
-  end
 
 (* ---- Regions ---- *)
 
@@ -312,7 +317,7 @@ let download store p ~name ~map_url ~data_url ~index_url ~routing ~progress =
         |> Promise.map (fun (res : Store.fetched) ->
             fetched := !fetched +. float res.bytes;
             List.iter
-              (fun (k, b) -> if b = None then failwith (Printf.sprintf "%s: chunk %s differs from its manifest (rebuilt on the server: reload)" url k))
+              (fun (k, b) -> if Option.is_none b then failwith (Printf.sprintf "%s: chunk %s differs from its manifest (rebuilt on the server: reload)" url k))
               res.chunks;
             done_bytes := !done_bytes +. List.fold_left (fun a it -> a +. float it.length) 0. r.items;
             progress !done_bytes))

@@ -147,7 +147,7 @@ let update_markers t =
     t.points;
   Overlay.set_points t.overlays t.marker_layer t.markers ~points:6;
   (* Outlines first, then fills, so a marker's outline never covers the other's fill. *)
-  let pick k = List.filter_map (fun (k', b) -> if k = k' then Some b else None) (List.rev !batches) in
+  let pick k = List.filter_map (fun (k', b) -> if k == k' then Some b else None) (List.rev !batches) in
   Overlay.set_batches t.marker_layer (pick `Outline @ pick `Fill)
 
 let update_route t =
@@ -251,8 +251,8 @@ let around_endpoints t =
      endpoint would fetch the cells towards it). *)
   | Some c
     when (not c.hybrid)
-         && t.points.(0) <> None
-         && t.points.(1) <> None
+         && Option.is_some t.points.(0)
+         && Option.is_some t.points.(1)
          && (Routing.snapped t.routing 0).found
          && (Routing.snapped t.routing 1).found ->
       let a = Routing.snapped t.routing 0 and b = Routing.snapped t.routing 1 in
@@ -317,7 +317,7 @@ let set_point t slot x y =
   (* Markers show the query point until the snap is done. *)
   update_markers t
 
-let click t x y = set_point t (if t.points.(0) = None then 0 else 1) x y
+let click t x y = set_point t (if Option.is_none t.points.(0) then 0 else 1) x y
 
 let set_profile t k =
   if k >= 0 && k < Array.length (profile_names t) then begin
@@ -343,7 +343,7 @@ let marker_at t cam (px, py) =
         let s = Routing.snapped t.routing slot in
         let x, y = if s.found then (s.x, s.y) else (p.qx, p.qy) in
         let sx, sy = Camera.to_screen cam (x, y) in
-        Float.hypot (sx -. px) (sy -. py) <= marker_radius +. 6.
+        Float.hypot (sx -. px) (sy -. py) <=. marker_radius +. 6.
   in
   if near 1 then Some 1 else if near 0 then Some 0 else None
 
@@ -365,8 +365,8 @@ let loaded_cells t g =
 
 let duration ds =
   let s = Float.round (ds /. 10.) in
-  if s < 60. then Printf.sprintf "%.0f s" s
-  else if s < 3600. then Printf.sprintf "%.0f min %02.0f s" (Float.of_int (truncate (s /. 60.))) (Float.rem s 60.)
+  if s <. 60. then Printf.sprintf "%.0f s" s
+  else if s <. 3600. then Printf.sprintf "%.0f min %02.0f s" (Float.of_int (truncate (s /. 60.))) (Float.rem s 60.)
   else Printf.sprintf "%.0f h %02.0f min" (Float.of_int (truncate (s /. 3600.))) (Float.rem (s /. 60.) 60.)
 
 let hud_lines t =
@@ -390,12 +390,12 @@ let hud_lines t =
           (if Routing.kind r = 1 then "along one edge" else Printf.sprintf "%d CCH queries" (Routing.queries r))
           (Routing.path_arcs r) (Routing.points r)
     | 1 -> Printf.sprintf "route %s: no route between these points" name
-    | 2 when t.points.(0) = None -> Printf.sprintf "route %s: click to set the origin" name
+    | 2 when Option.is_none t.points.(0) -> Printf.sprintf "route %s: click to set the origin" name
     | 2 -> Printf.sprintf "route %s: click to set the destination" name
     | s -> Printf.sprintf "route %s: error %d" name s
   in
   (* performance.now() is coarse (0.1 ms in Chrome without cross-origin isolation). *)
-  let ms x = if Float.is_nan x then "-" else if x < 0.1 then "<0.1 ms" else Printf.sprintf "%.1f ms" x in
+  let ms x = if Float.is_nan x then "-" else if x <. 0.1 then "<0.1 ms" else Printf.sprintf "%.1f ms" x in
   [
     route;
     Printf.sprintf "snap %s · route %s (queries + unpack + polyline) · customise %s" (ms t.snap_ms) (ms t.route_ms) custom;
@@ -497,7 +497,7 @@ let state t =
                       ("hybrid", inj (Js.bool c.hybrid));
                     |]) );
          ("runtimeBytes", jfloat (float (Routing.runtime_bytes r)));
-         ("zeroCopy", inj (Js.bool (Routing.record r 48 = 1.)));
+         ("zeroCopy", inj (Js.bool (Routing.record r 48 =. 1.)));
        |])
 
 let route_many t (queries : Js.Unsafe.any) =

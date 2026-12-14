@@ -3,11 +3,13 @@ open Map_format
 
 let now () = Js.to_float (Performance.performance##now)
 
+module Int_tbl = Hashtbl.Make (Int)
+
 type t = {
   m : Map_manifest.t;
   url : string;
   store : Store.t option;
-  loading : (int, unit Promise.t) Hashtbl.t;
+  loading : unit Promise.t Int_tbl.t;
   retry_at : float array;
   failures : int array;
   mutable listeners : (int list -> unit) list;
@@ -22,7 +24,7 @@ let create ?store (m : Map_manifest.t) ~url =
     m;
     url;
     store;
-    loading = Hashtbl.create 16;
+    loading = Int_tbl.create 16;
     retry_at = Array.make n 0.;
     failures = Array.make n 0;
     listeners = [];
@@ -123,10 +125,10 @@ let back_off t ps =
    it, the others by range requests (consecutive pages coalesced, up to 1 MB). The
    promises of the loads started. *)
 let start t ps =
-  let todo = List.sort_uniq compare (List.filter (fun p -> (not (loaded t p)) && not (Hashtbl.mem t.loading p)) ps) in
+  let todo = List.sort_uniq compare (List.filter (fun p -> (not (loaded t p)) && not (Int_tbl.mem t.loading p)) ps) in
   let pages = t.m.paging.pages in
   let network ps =
-    if ps = [] then []
+    if List.is_empty ps then []
     else
       Chunk_policy.coalesce ~max_length:(1024 * 1024) ~max_gap:4096 (List.map (fun p -> (pages.(p).offset, pages.(p).length, p)) ps)
       |> List.map (fun (r : int Chunk_policy.range) -> (r.items, fun () -> fetch_range t r |> Promise.map (fun () -> installed t r.items)))
@@ -153,19 +155,19 @@ let start t ps =
     (fun (ps, job) ->
       let pr =
         job ()
-        |> Promise.map (fun () -> List.iter (Hashtbl.remove t.loading) ps)
+        |> Promise.map (fun () -> List.iter (Int_tbl.remove t.loading) ps)
         |> Promise.catch (fun e ->
-            List.iter (Hashtbl.remove t.loading) ps;
+            List.iter (Int_tbl.remove t.loading) ps;
             back_off t ps;
             Promise.reject e)
       in
-      List.iter (fun q -> Hashtbl.replace t.loading q pr) ps;
+      List.iter (fun q -> Int_tbl.replace t.loading q pr) ps;
       pr)
     jobs
 
 let load t ps =
   ignore (start t ps);
-  Promise.all (List.filter_map (fun p -> if loaded t p then None else Hashtbl.find_opt t.loading p) (List.sort_uniq compare ps))
+  Promise.all (List.filter_map (fun p -> if loaded t p then None else Int_tbl.find_opt t.loading p) (List.sort_uniq compare ps))
   |> Promise.then_ (fun _ ->
       match List.filter (fun p -> not (loaded t p)) ps with
       | [] -> Promise.resolve ()
@@ -173,7 +175,7 @@ let load t ps =
 
 let request t ps ~on_error =
   let time = now () in
-  let ps = List.filter (fun p -> t.retry_at.(p) <= time) ps in
+  let ps = List.filter (fun p -> t.retry_at.(p) <=. time) ps in
   List.iter
     (fun pr ->
       ignore
@@ -186,4 +188,4 @@ let request t ps ~on_error =
 
 let retry_delay t =
   let time = now () in
-  Array.fold_left (fun d r -> if r > time then Float.min d (r -. time) else d) infinity t.retry_at
+  Array.fold_left (fun d r -> if r >. time then Float.min d (r -. time) else d) infinity t.retry_at

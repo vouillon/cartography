@@ -1,10 +1,13 @@
 open Js_of_ocaml
 
+module Int_tbl = Hashtbl.Make(Int)
+module String_tbl = Hashtbl.Make(String)
+
 type t = {
   worker : Js.Unsafe.any;
-  waiting : (int, Js.Unsafe.any -> unit) Hashtbl.t;
+  waiting : (Js.Unsafe.any -> unit) Int_tbl.t;
   mutable next : int;
-  keys : (string, unit) Hashtbl.t;  (** The keys present, as the worker last said. *)
+  keys : unit String_tbl.t;  (** The keys present, as the worker last said. *)
   mutable persisted : bool option;
   verify : bool;  (** Hash what is read, too. *)
 }
@@ -30,7 +33,7 @@ let request ?(transfer = [||]) t (fields : (string * Js.Unsafe.any) list) : Js.U
   let id = t.next in
   t.next <- id + 1;
   let p, resolve, _ = Promise.with_resolvers () in
-  Hashtbl.replace t.waiting id resolve;
+  Int_tbl.replace t.waiting id resolve;
   let msg = Js.Unsafe.obj (Array.of_list (("id", inj id) :: fields)) in
   ignore (Js.Unsafe.meth_call t.worker "postMessage" [| inj msg; inj (Js.array transfer) |]);
   p
@@ -39,14 +42,14 @@ let on_message t (ev : Js.Unsafe.any) =
   let d = get_field ev "data" in
   if defined d "ev" then
     match to_string (get_field d "ev") with
-    | "stored" -> Hashtbl.replace t.keys (to_string (get_field d "key")) ()
-    | "removed" -> List.iter (Hashtbl.remove t.keys) (strings (get_field d "keys"))
+    | "stored" -> String_tbl.replace t.keys (to_string (get_field d "key")) ()
+    | "removed" -> List.iter (String_tbl.remove t.keys) (strings (get_field d "keys"))
     | _ -> ()
   else
     let id = int_of_float (to_float (get_field d "id")) in
-    match Hashtbl.find_opt t.waiting id with
+    match Int_tbl.find_opt t.waiting id with
     | Some k ->
-        Hashtbl.remove t.waiting id;
+        Int_tbl.remove t.waiting id;
         k d
     | None -> ()
 
@@ -81,7 +84,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false) ?(script = "store_wor
     match Js.Unsafe.new_obj (Js.Unsafe.get g "Worker") [| str script |] with
     | exception _ -> Promise.resolve None
     | worker ->
-        let t = { worker; waiting = Hashtbl.create 64; next = 1; keys = Hashtbl.create 4096; persisted = None; verify } in
+        let t = { worker; waiting = Int_tbl.create 64; next = 1; keys = String_tbl.create 4096; persisted = None; verify } in
         Js.Unsafe.set worker (Js.string "onmessage") (inj (Js.wrap_callback (fun ev -> on_message t ev)));
         let init =
           request t [ ("op", str "init"); ("cap", num cap); ("clear", inj (Js.bool clear)) ]
@@ -91,7 +94,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false) ?(script = "store_wor
                 None
               end
               else begin
-                List.iter (fun k -> Hashtbl.replace t.keys k ()) (strings (get_field d "keys"));
+                List.iter (fun k -> String_tbl.replace t.keys k ()) (strings (get_field d "keys"));
                 ask_persist t;
                 Some t
               end)
@@ -103,17 +106,17 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false) ?(script = "store_wor
         in
         Promise.race [ init; timeout ]
         |> Promise.map (fun r ->
-            if r = None then ignore (Js.Unsafe.meth_call worker "terminate" [||]);
+            if Option.is_none r then ignore (Js.Unsafe.meth_call worker "terminate" [||]);
             r)
 
-let has t k = Hashtbl.mem t.keys k
-let key_count t = Hashtbl.length t.keys
+let has t k = String_tbl.mem t.keys k
+let key_count t = String_tbl.length t.keys
 
 let get t key ~length =
   request t [ ("op", str "get"); ("key", str key); ("length", inj length); ("verify", inj (Js.bool t.verify)) ]
   |> Promise.map (fun d ->
       if defined d "miss" then begin
-        Hashtbl.remove t.keys key;
+        String_tbl.remove t.keys key;
         None
       end
       else Some (Js.Unsafe.coerce (get_field d "buf") : Typed_array.arrayBuffer Js.t))
@@ -163,7 +166,7 @@ let put t key (buf : Typed_array.arrayBuffer Js.t) =
   ignore (request t ~transfer:[| inj buf |] [ ("op", str "put"); ("key", str key); ("buf", inj buf) ])
 
 let remove t keys =
-  List.iter (Hashtbl.remove t.keys) keys;
+  List.iter (String_tbl.remove t.keys) keys;
   ignore (request t [ ("op", str "remove"); ("keys", js_strings keys) ])
 
 (* ---- Manifests ---- *)
@@ -213,7 +216,7 @@ let fetch_manifest store url =
              request t ~transfer:[| inj copy |] [ ("op", str "manifest"); ("url", str key); ("bytes", inj copy) ]
              |> Promise.map (fun d ->
                  let identity = to_string (get_field d "identity") in
-                 let previous = match opt_string d "previous" with Some p when p <> identity -> Some p | _ -> None in
+                 let previous = match opt_string d "previous" with Some p when not (String.equal p identity) -> Some p | _ -> None in
                  { buf; origin = Network; identity; previous }))
 
 let dataset t ~url ~identity keys =
@@ -242,7 +245,7 @@ let idle t = request t [ ("op", str "idle") ] |> Promise.map ignore
 
 let clear t =
   request t [ ("op", str "clear") ]
-  |> Promise.map (fun _ -> Hashtbl.reset t.keys)
+  |> Promise.map (fun _ -> String_tbl.reset t.keys)
 
 let set_cap t cap = ignore (request t [ ("op", str "cap"); ("cap", num cap) ])
 

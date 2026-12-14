@@ -1,6 +1,13 @@
 open Js_of_ocaml
 open Map_format
 module P = Label_place
+module Key_tbl = Hashtbl.Make (struct
+  type t = int * float * int * int * int
+  let equal (a, b, c, d, e) (a', b', c', d', e') =
+    a = a' && Float.equal b b' && c = c' && d = d' && e = e'
+  let hash (a, b, c, d, e) =
+    a lxor (Int64.to_int (Int64.bits_of_float b) * 31) lxor (c * 997) lxor (d * 31_051) lxor (e * 961_651)
+end)
 
 let vertex =
   {|#version 300 es
@@ -287,7 +294,7 @@ let candidates t ~pass (set : (int * Map_labels.t) list) =
         (fun (l : Map_labels.label) ->
           if l.cls >= 0 && l.cls < Array.length t.styles && Map_manifest.class_pass m l.cls = pass then begin
             let s = t.styles.(l.cls) in
-            let line = s.placement = Line && l.point_count >= 2 in
+            let line = s.placement == Line && l.point_count >= 2 in
             let n = if line then l.point_count else 1 in
             let xs = Array.init n (fun k -> ch.origin_x +. ch.points.{2 * (l.point_first + k)}) in
             let ys = Array.init n (fun k -> ch.origin_y +. ch.points.{(2 * (l.point_first + k)) + 1}) in
@@ -319,7 +326,7 @@ let candidates t ~pass (set : (int * Map_labels.t) list) =
 (* ---- Placement ---- *)
 
 let key_of (c : cand) (p : P.placed) =
-  let q = if c.c.line && c.total_m > 0. then int_of_float (Float.round (p.s /. c.total_m *. 32.)) else 0 in
+  let q = if c.c.line && c.total_m >. 0. then int_of_float (Float.round (p.s /. c.total_m *. 32.)) else 0 in
   (c.c.osm_type, c.c.id, c.c.piece, c.c.cls, q)
 
 (* The view box widened by [margin] of its size on each side, frame coordinates. *)
@@ -333,8 +340,8 @@ let view_box (cam : Camera.t) margin =
    rasterised too. *)
 let within ~ppu (x0, y0, x1, y1) it =
   let c = it.cand.c in
-  let r = (if c.icon > 0. then c.width +. c.icon else c.width /. 2.) /. ppu in
-  it.p.x >= x0 -. r && it.p.x <= x1 +. r && it.p.y >= y0 -. r && it.p.y <= y1 +. r
+  let r = (if c.icon >. 0. then c.width +. c.icon else c.width /. 2.) /. ppu in
+  it.p.x >=. x0 -. r && it.p.x <=. x1 +. r && it.p.y >=. y0 -. r && it.p.y <=. y1 +. r
 
 (* The images of the items near the view (a quarter of the view around it), when the view
    leaves the box last rasterised for (or [force]): a placement rasterises only what may
@@ -352,12 +359,12 @@ let icon_of t (c : P.candidate) = Map_manifest.class_icon t.manifest c.cls
 (* The images of an item are in the atlas: its text's (unless empty) and its icon's. *)
 let ready t it =
   let c = it.cand.c in
-  (c.text = "" || Option.is_some (Text_atlas.find t.atlas ~cls:c.cls c.text))
-  && (c.icon <= 0. || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c)))
+  (String.equal c.text "" || Option.is_some (Text_atlas.find t.atlas ~cls:c.cls c.text))
+  && (c.icon <=. 0. || Option.is_some (Text_atlas.find_icon t.atlas (icon_of t c)))
 
 let rasterise t (cam : Camera.t) ~force =
   let x0, y0, x1, y1 = view_box cam 0. and a0, b0, a1, b1 = t.raster_box in
-  let moved = force || x0 < a0 || y0 < b0 || x1 > a1 || y1 > b1 in
+  let moved = force || x0 <. a0 || y0 <. b0 || x1 >. a1 || y1 >. b1 in
   if moved || t.raster_pending then begin
     if moved then begin
       t.raster_box <- view_box cam 0.25;
@@ -372,16 +379,16 @@ let rasterise t (cam : Camera.t) ~force =
          atlas evicts none of them), then the missing ones are drawn. *)
       Text_atlas.begin_pass t.atlas;
       let missing = ref 0 and pending = ref false and added = ref false and batch = ref 0 in
-      let wanted = List.filter (fun it -> it.dir > 0. && within ~ppu box it && not (ready t it)) t.items in
+      let wanted = List.filter (fun it -> it.dir >. 0. && within ~ppu box it && not (ready t it)) t.items in
       List.iter
         (fun it ->
           let c = it.cand.c in
           (* Two labels of one text (or icon): the second finds the first's image. *)
           if not (ready t it) then
-            if now () -. start > raster_budget_ms then pending := true
+            if now () -. start >. raster_budget_ms then pending := true
             else if
-              (c.text <> "" && Option.is_none (Text_atlas.get t.atlas ~cls:c.cls c.text))
-              || (c.icon > 0. && Option.is_none (Text_atlas.get_icon t.atlas (icon_of t c)))
+              (not (String.equal c.text "") && Option.is_none (Text_atlas.get t.atlas ~cls:c.cls c.text))
+              || (c.icon >. 0. && Option.is_none (Text_atlas.get_icon t.atlas (icon_of t c)))
             then incr missing
             else begin
               (* The canvas draws when read: uploading every few texts makes the
@@ -389,7 +396,7 @@ let rasterise t (cam : Camera.t) ~force =
               incr batch;
               if !batch land 3 = 0 then Text_atlas.flush t.atlas;
               added := true;
-              if it.dir > 0. && not force then it.t0 <- time
+              if it.dir >. 0. && not force then it.t0 <- time
             end)
         wanted;
       (!missing, !pending, !added)
@@ -416,8 +423,8 @@ let rasterise t (cam : Camera.t) ~force =
    new ones fade in, the others fade out. *)
 let apply t (cam : Camera.t) j k (placed : P.placed array) (pois : P.placed array) =
   let time = now () -. t.base in
-  let old = Hashtbl.create 256 in
-  List.iter (fun it -> if it.dir > 0. then Hashtbl.replace old it.key it) t.items;
+  let old = Key_tbl.create 256 in
+  List.iter (fun it -> if it.dir >. 0. then Key_tbl.replace old it.key it) t.items;
   (* The candidates as the chains measured them. *)
   let of_chain cands chain (p : P.placed) =
     let cand = cands.(p.cand) in
@@ -432,24 +439,24 @@ let apply t (cam : Camera.t) j k (placed : P.placed array) (pois : P.placed arra
     placed
     |> List.map (fun (cand, (p : P.placed)) ->
         let key = key_of cand p in
-        match Hashtbl.find_opt old key with
+        match Key_tbl.find_opt old key with
         | Some it ->
-            Hashtbl.remove old key;
+            Key_tbl.remove old key;
             { it with cand; p }
         | None -> { cand; p; key; t0 = time; dir = 1. })
   in
   let dying =
     List.filter_map
       (fun it ->
-        if it.dir > 0. then if Hashtbl.mem old it.key then Some { it with t0 = time; dir = -1. } else None
-        else if time -. it.t0 < fade_out_ms then Some it
+        if it.dir >. 0. then if Key_tbl.mem old it.key then Some { it with t0 = time; dir = -1. } else None
+        else if time -. it.t0 <. fade_out_ms then Some it
         else None)
       t.items
   in
   t.items <- fresh @ dying;
   t.shown <- Some (j.key, k);
   let z = P.step_zoom ~base:j.base k in
-  let eligible a = Array.fold_left (fun n (c : cand) -> if c.min_zoom < z +. P.step && c.max_zoom > z then n + 1 else n) 0 a in
+  let eligible a = Array.fold_left (fun n (c : cand) -> if c.min_zoom <. z +. P.step && c.max_zoom >. z then n + 1 else n) 0 a in
   t.n_candidates <- eligible j.cands;
   t.n_poi_candidates <- eligible j.pois;
   rasterise t cam ~force:true;
@@ -464,10 +471,13 @@ let first_budget_ms = 12.
 
 let work t (cam : Camera.t) (j : job) =
   let t0 = now () in
-  let deadline = t0 +. if t.items = [] then first_budget_ms else budget_ms in
-  let continue () = now () < deadline in
+  let deadline = t0 +. if List.is_empty t.items then first_budget_ms else budget_ms in
+  let continue () = now () <. deadline in
   let k = P.level ~base:j.base cam.zoom in
-  if t.shown <> Some (j.key, k) then begin
+  begin match t.shown with
+  | Some (key, k') when List.equal Int.equal key j.key && k' = k ->
+    ()
+  | _ ->
     (* The points of interest's chain advances the labels' first (under it). *)
     let r =
       match j.poi_chain with
@@ -492,7 +502,7 @@ let work t (cam : Camera.t) (j : job) =
       t.job_work_ms <- j.work_ms;
       t.job_max_work_ms <- Float.max t.job_max_work_ms j.work_ms
   | _ -> ());
-  if dt > 0.05 then begin
+  if dt >. 0.05 then begin
     t.placements <- t.placements + 1;
     t.place_ms <- dt;
     t.place_max_ms <- Float.max t.place_max_ms dt;
@@ -502,14 +512,14 @@ let work t (cam : Camera.t) (j : job) =
 (* A text is measured the first time the chain tries it (only the labels eligible up to
    the step asked are); a text larger than the atlas keeps a width of 0: never placed. *)
 let measure t _ (c : P.candidate) =
-  if c.text <> "" && Text_atlas.fits t.atlas ~cls:c.cls c.text then begin
+  if not (String.equal c.text "") && Text_atlas.fits t.atlas ~cls:c.cls c.text then begin
     let width, height = Text_atlas.size t.atlas ~cls:c.cls c.text in
     { c with width; height }
   end
   else c
 
 let min_size t _ (c : P.candidate) =
-  if c.text <> "" then Text_atlas.min_size t.atlas ~cls:c.cls c.text else (0., 0.)
+  if not (String.equal c.text "") then Text_atlas.min_size t.atlas ~cls:c.cls c.text else (0., 0.)
 
 let make_chain ?under t ~base cands =
   P.chain ?under ~measure:(measure t) ~min_size:(min_size t) ~base (Array.map (fun (c : cand) -> c.c) cands)
@@ -533,13 +543,13 @@ let new_job t (s : (int * Map_labels.t) list) (prev : job option) =
   let base_key = List.map fst own in
   let cands, chain =
     match prev with
-    | Some p when p.base_key = base_key && p.base = base -> (p.cands, p.chain)
+    | Some p when List.equal Int.equal p.base_key base_key && p.base =. base -> (p.cands, p.chain)
     | _ ->
         let c = candidates t ~pass:0 own in
         (c, make_chain t ~base c)
   in
   let pois = candidates t ~pass:1 sets in
-  let poi_chain = if pois = [||] then None else Some (make_chain ~under:chain t ~base pois) in
+  let poi_chain = if Array.length pois = 0 then None else Some (make_chain ~under:chain t ~base pois) in
   {
     key = List.map fst s;
     base_key;
@@ -564,16 +574,21 @@ let update t (cam : Camera.t) set =
   (match set with
   | Some s ->
       let key = List.map fst s in
-      if match t.job with Some j -> j.key <> key | None -> true then t.job <- Some (new_job t s t.job)
+      if match t.job with Some j -> not (List.equal Int.equal j.key key) | None -> true then t.job <- Some (new_job t s t.job)
   | None -> ());
   (match t.job with Some j -> work t cam j | None -> ());
   t.pending <-
-    (match t.job with Some j -> t.shown <> Some (j.key, P.level ~base:j.base cam.zoom) | None -> false);
+    (match t.job with
+    | Some j ->
+        (match t.shown with
+        | Some (key, k) -> not (List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom)
+        | None -> true)
+    | None -> false);
   rasterise t cam ~force:false;
   (* Drop finished fade-outs. *)
   let time = now () -. t.base in
-  if List.exists (fun it -> it.dir < 0. && time -. it.t0 >= fade_out_ms) t.items then begin
-    t.items <- List.filter (fun it -> it.dir > 0. || time -. it.t0 < fade_out_ms) t.items;
+  if List.exists (fun it -> it.dir <. 0. && time -. it.t0 >=. fade_out_ms) t.items then begin
+    t.items <- List.filter (fun it -> it.dir >. 0. || time -. it.t0 <. fade_out_ms) t.items;
     t.dirty <- true
   end;
   t.update_ms <- now () -. t_start
@@ -590,12 +605,12 @@ let layout t (cam : Camera.t) =
   let t0 = now () in
   (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
   let elapsed = t0 -. t.base in
-  if elapsed > 3_600_000. then begin
+  if elapsed >. 3_600_000. then begin
     t.base <- t0;
     List.iter
       (fun it ->
         let shifted = it.t0 -. elapsed in
-        it.t0 <- if it.dir > 0. && shifted < -.fade_in_ms then -.fade_in_ms else shifted)
+        it.t0 <- if it.dir >. 0. && shifted <. -.fade_in_ms then -.fade_in_ms else shifted)
       t.items
   end;
   let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
@@ -607,15 +622,15 @@ let layout t (cam : Camera.t) =
     List.filter_map
       (fun it ->
         let c = it.cand.c in
-        let text = if c.text = "" then None else Text_atlas.find t.atlas ~cls:c.cls c.text in
-        let icon = if c.icon > 0. then Text_atlas.find_icon t.atlas (icon_of t c) else None in
-        if (c.text <> "" && Option.is_none text) || (c.icon > 0. && Option.is_none icon) then None
+        let text = if String.equal c.text "" then None else Text_atlas.find t.atlas ~cls:c.cls c.text in
+        let icon = if c.icon >. 0. then Text_atlas.find_icon t.atlas (icon_of t c) else None in
+        if (not (String.equal c.text "") && Option.is_none text) || (c.icon >. 0. && Option.is_none icon) then None
         else
           let strips = if c.line then P.ribbon ~ppu c it.p ~step:(Float.max 3. (c.height /. 2.5)) else [||] in
           Some (it, text, icon, strips))
       t.items
   in
-  t.drawn <- List.filter_map (fun (it, _, _, _) -> if it.dir > 0. then Some it else None) entries;
+  t.drawn <- List.filter_map (fun (it, _, _, _) -> if it.dir >. 0. then Some it else None) entries;
   let quads (_, text, icon, s) = if Array.length s > 0 then 0 else (if Option.is_some text then 1 else 0) + if Option.is_some icon then 1 else 0 in
   let vertices = List.fold_left (fun n ((_, _, _, s) as e) -> n + (4 * quads e) + if Array.length s = 0 then 0 else 2 * Array.length s) 0 entries in
   let indices =
@@ -710,7 +725,7 @@ let draw t (cam : Camera.t) =
   t.draw_ms <- 0.;
   if not t.enabled then 0
   else begin
-    if t.dirty || cam.zoom <> t.layout_zoom then layout t cam;
+    if t.dirty || cam.zoom <>. t.layout_zoom then layout t cam;
     if t.n_indices = 0 then 0
     else begin
       let gl = t.gl in
@@ -740,20 +755,24 @@ let animating t =
   let time = now () -. t.base in
   t.pending || t.raster_pending || (t.enabled && t.dirty)
   || List.exists
-       (fun it -> if it.dir > 0. then time -. it.t0 < fade_in_ms else time -. it.t0 < fade_out_ms)
+       (fun it -> if it.dir >. 0. then time -. it.t0 <. fade_in_ms else time -. it.t0 <. fade_out_ms)
        t.items
 
 let settled t (cam : Camera.t) =
   match t.job with
-  | Some j -> t.shown = Some (j.key, P.level ~base:j.base cam.zoom) && not (animating t)
+  | Some j ->
+      (match t.shown with
+      | Some (key, k) -> List.equal Int.equal key j.key && k = P.level ~base:j.base cam.zoom
+      | None -> false)
+      && not (animating t)
   | None -> false
 
 let stats t =
   {
     candidates = t.n_candidates;
-    placed = List.length (List.filter (fun it -> it.dir > 0. && it.cand.c.icon <= 0.) t.items);
+    placed = List.length (List.filter (fun it -> it.dir >. 0. && it.cand.c.icon <=. 0.) t.items);
     poi_candidates = t.n_poi_candidates;
-    pois = List.length (List.filter (fun it -> it.dir > 0. && it.cand.c.icon > 0.) t.items);
+    pois = List.length (List.filter (fun it -> it.dir >. 0. && it.cand.c.icon >. 0.) t.items);
     drawn = List.length t.drawn;
     dropped = t.dropped;
     placements = t.placements;

@@ -128,11 +128,13 @@ let position app (e : #Dom_html.mouseEvent Js.t) =
   let r = app.canvas##getBoundingClientRect in
   (Js.to_float e##.clientX -. Js.to_float r##.left, Js.to_float e##.clientY -. Js.to_float r##.top)
 
+module Int_tbl = Hashtbl.Make(Int)
+
 (* With routing: a click (press and release within 4 pixels, not the second click of
    a double click) sets the origin, then the destination; pressing a marker drags it,
    rerouting at every move. Anything else pans and zooms as before. *)
 let install_input app =
-  let pointers = Hashtbl.create 4 in
+  let pointers = Int_tbl.create 4 in
   let canvas = app.canvas in
   let dragging = ref None and on_marker = ref false and down_at = ref (0., 0.) and moved = ref 0. in
   let on typ f = ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false) in
@@ -140,19 +142,19 @@ let install_input app =
   on Dom_html.Event.pointerdown (fun e ->
       canvas##setPointerCapture e##.pointerId;
       let p = position app e in
-      if Hashtbl.length pointers = 0 then begin
+      if Int_tbl.length pointers = 0 then begin
         down_at := p;
         moved := 0.
       end;
       (match app.route with
-      | Some r when Hashtbl.length pointers = 0 -> dragging := Route_ui.marker_at r app.cam p
+      | Some r when Int_tbl.length pointers = 0 -> dragging := Route_ui.marker_at r app.cam p
       | _ -> dragging := None);
-      on_marker := !dragging <> None;
-      Hashtbl.replace pointers e##.pointerId p;
+      on_marker := Option.is_some !dragging;
+      Int_tbl.replace pointers e##.pointerId p;
       Js._false);
   on Dom_html.Event.pointermove (fun e ->
       let id = e##.pointerId in
-      (match Hashtbl.find_opt pointers id with
+      (match Int_tbl.find_opt pointers id with
       | None -> ()
       | Some (x0, y0) ->
           let ((x1, y1) as p1) = position app e in
@@ -162,7 +164,7 @@ let install_input app =
               let x, y = frame_point p1 in
               Route_ui.set_point r slot x y
           | _ -> (
-              match Hashtbl.fold (fun k p acc -> if k = id then acc else p :: acc) pointers [] with
+              match Int_tbl.fold (fun k p acc -> if k = id then acc else p :: acc) pointers [] with
               | [] -> Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0)
               | (ox, oy) :: _ ->
                   (* Pinch: the midpoint pans, the distance zooms. *)
@@ -170,20 +172,20 @@ let install_input app =
                   let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
                   Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
                   let d0 = Float.hypot (x0 -. ox) (y0 -. oy) and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
-                  if d0 > 1. && d1 > 1. then Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0))));
-          Hashtbl.replace pointers id p1;
+                  if d0 >. 1. && d1 >. 1. then Camera.zoom_at app.cam (mx1, my1) (Float.log2 (d1 /. d0))));
+          Int_tbl.replace pointers id p1;
           request app);
       Js._false);
   let up e =
-    Hashtbl.remove pointers e##.pointerId;
-    if Hashtbl.length pointers = 0 then dragging := None;
+    Int_tbl.remove pointers e##.pointerId;
+    if Int_tbl.length pointers = 0 then dragging := None;
     Js._false
   in
   on Dom_html.Event.pointerup up;
   on Dom_html.Event.pointercancel up;
   on Dom_html.Event.click (fun e ->
       (match app.route with
-      | Some r when !moved <= 4. && (Js.Unsafe.coerce e)##.detail <= 1 && not !on_marker ->
+      | Some r when !moved <=. 4. && (Js.Unsafe.coerce e)##.detail <= 1 && not !on_marker ->
           let x, y = frame_point (position app e) in
           Route_ui.click r x y;
           request app
@@ -272,18 +274,18 @@ let pixel_stats app =
   let bg = app.background in
   let b c = int_of_float (Float.round (c *. 255.)) in
   let br = b bg.r and bgg = b bg.g and bb = b bg.b in
-  let differ = ref 0 and colours = Hashtbl.create 64 in
+  let differ = ref 0 and colours = Int_tbl.create 64 in
   for i = 0 to (w * h) - 1 do
     let r = a.{4 * i} and g = a.{(4 * i) + 1} and bl = a.{(4 * i) + 2} in
     if abs (r - br) + abs (g - bgg) + abs (bl - bb) > 12 then incr differ;
-    Hashtbl.replace colours ((r lsr 3) lor ((g lsr 3) lsl 5) lor ((bl lsr 3) lsl 10)) ()
+    Int_tbl.replace colours ((r lsr 3) lor ((g lsr 3) lsl 5) lor ((bl lsr 3) lsl 10)) ()
   done;
   Js.Unsafe.obj
     [|
       ("width", Js.Unsafe.inject w);
       ("height", Js.Unsafe.inject h);
       ("nonBackground", Js.Unsafe.inject (Js.float (float !differ /. float (w * h))));
-      ("colours", Js.Unsafe.inject (Hashtbl.length colours));
+      ("colours", Js.Unsafe.inject (Int_tbl.length colours));
     |]
 
 (* Draws, then reads the colours (r, g, b) at CSS positions [[x, y], ...]. *)
@@ -430,7 +432,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
   (* bench(n): n frames to completion; bench(name or {...}): the benchmark mode. *)
   set "bench"
     (f (Js.wrap_callback (fun (arg : Js.Unsafe.any) ->
-            if Js.to_string (Js.typeof arg) = "number" then f (Js.float (bench app (int_of_float (Js.float_of_number (Js.Unsafe.coerce arg)))))
+            if String.equal (Js.to_string (Js.typeof arg)) "number" then f (Js.float (bench app (int_of_float (Js.float_of_number (Js.Unsafe.coerce arg)))))
             else
               match Bench.of_spec arg with
               | Ok (path, mode, frames) -> Promise.to_any (Bench.run (bench_env app) ?mode ?frames path)
@@ -560,7 +562,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             Js.array [| Js.float fx; Js.float fy |])));
   set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
   set "readCanvas" (f (Js.wrap_callback (fun () -> read_canvas app)));
-  set "routing" (f (Js.bool (app.route <> None)));
+  set "routing" (f (Js.bool (Option.is_some app.route)));
   Option.iter
     (fun r ->
       set "routeState" (f (Js.wrap_callback (fun () -> Route_ui.state r)));
@@ -568,7 +570,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
       set "clearRouteLog" (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
       set "setProfile"
         (f (Js.wrap_callback (fun name ->
-                (match Array.find_index (( = ) (Js.to_string name)) (Route_ui.profile_names r) with
+                (match Array.find_index (fun s -> String.equal s (Js.to_string name)) (Route_ui.profile_names r) with
                 | Some k -> Route_ui.set_profile r k
                 | None -> ());
                 render app)));
@@ -605,7 +607,7 @@ let param name =
   List.find_map
     (fun kv ->
       match String.index_opt kv '=' with
-      | Some i when String.sub kv 0 i = name ->
+      | Some i when String.equal (String.sub kv 0 i) name ->
           Some (Js.to_string (Js.decodeURIComponent (Js.string (String.sub kv (i + 1) (String.length kv - i - 1)))))
       | _ -> None)
     (String.split_on_char '&' search)
@@ -639,18 +641,18 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
   | None -> ()
   | Some (r, routing_info) ->
       let h = Routing.header r in
-      if h.h_frame.origin_x <> frame.origin_x || h.h_frame.origin_y <> frame.origin_y then
+      if h.h_frame.origin_x <>. frame.origin_x || h.h_frame.origin_y <>. frame.origin_y then
         Gl.report
           (Printf.sprintf "routing pack framed at (%.0f, %.0f), map at (%.0f, %.0f): routing disabled"
              h.h_frame.origin_x h.h_frame.origin_y frame.origin_x frame.origin_y)
       else begin
         let profile =
           match param "profile" with
-          | Some p -> Option.value (Array.find_index (( = ) p) h.h_profiles) ~default:0
+          | Some p -> Option.value (Array.find_index (fun s -> String.equal s p) h.h_profiles) ~default:0
           | None -> 0
         in
         (* routeprefetch=1: the skeleton fetched at load, not at the first point (M10). *)
-        let ru = Route_ui.create ~prefetch:(param "routeprefetch" = Some "1") overlays r ~profile in
+        let ru = Route_ui.create ~prefetch:(match param "routeprefetch" with Some "1" -> true | _ -> false) overlays r ~profile in
         app.route <- Some ru;
         install_panel app ru;
         Js.Unsafe.set (Js.Unsafe.get Js.Unsafe.global (Js.string "__map")) (Js.string "routingInfo")
@@ -694,9 +696,9 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
             (Printf.sprintf "bench: no path named %s (%s)" name
                (String.concat ", " (List.map (fun (p : Bench.path) -> p.name) Bench.paths)))
       | Some path ->
-          let mode = if param "benchmode" = Some "cold" then Bench.Cold else Warm in
+          let mode = match param "benchmode" with Some "cold" -> Bench.Cold | _ -> Warm in
           let frames = Option.bind (param "frames") int_of_string_opt in
-          let detail = param "benchdetail" = Some "1" in
+          let detail = match param "benchdetail" with Some "1" -> true | _ -> false in
           ignore (Bench.run (bench_env app) ~mode ?frames ~detail path : Js.Unsafe.any Promise.t))
   | None -> ());
   app
@@ -705,7 +707,7 @@ let new_canvas () =
   let canvas = Dom_html.createCanvas document in
   canvas##.id := Js.string "map";
   Dom.appendChild document##.body canvas;
-  (canvas, Gl.create ~msaa:(param "msaa" <> Some "0") canvas)
+  (canvas, Gl.create ~msaa:(match param "msaa" with Some "0" -> false | _ -> true) canvas)
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -714,7 +716,7 @@ let start_pack hud url buf ~fetch_ms ~routing =
   let read_ms = now () -. t0 in
   (* Evidence that reading did not copy: the vertex Bigarray is a view of the fetched
      buffer, at the offset of its section. *)
-  let zero_copy = Pack_source.shares_buffer buf pack.fill_xy <> None in
+  let zero_copy = Option.is_some (Pack_source.shares_buffer buf pack.fill_xy) in
   let canvas, gl = new_canvas () in
   let t1 = now () in
   let renderer = Renderer.create gl pack in
@@ -745,7 +747,9 @@ let start_map hud url buf ~fetch_ms ~routing =
   in
   let renderer = Chunk_renderer.create ~decoder gl m in
   (* M9: [casing=0] leaves road casings out (to measure their cost). *)
-  if param "casing" = Some "0" then Chunk_renderer.set_casing renderer false;
+  (match param "casing" with
+   | Some "0" -> Chunk_renderer.set_casing renderer false
+   | _ -> ());
   let data_url = Filename.concat (Filename.dirname url) m.data in
   let app = ref None in
   let on_change () = Option.iter request !app in
@@ -754,19 +758,22 @@ let start_map hud url buf ~fetch_ms ~routing =
   let pages = Map_pages.create ?store:!Offline.store m ~url:(Filename.concat (Filename.dirname url) m.paging.index) in
   (* chunkbudget=MS: ms of chunk reading and uploading per frame (default 16; 0: none). *)
   let budget = Option.bind (param "chunkbudget") float_of_string_opt |> Option.value ~default:16. in
-  let budget = if budget > 0. then Some budget else None in
+  let budget = if budget >. 0. then Some budget else None in
   (* rangemax=BYTES: the longest request (several chunks coalesced), default 1 MB. *)
   let max_length = Option.bind (param "rangemax") int_of_string_opt |> Option.map (max 1) in
   (* uploadcheck=1: getError after each chunk uploaded (default none: a wait for the GPU
      process, 2 ms per chunk on a phone; errors are still found, without the chunk). *)
-  let check = param "uploadcheck" = Some "1" in
+  let check = match param "uploadcheck" with Some "1" -> true | _ -> false in
   let loader = Chunk_loader.create ?store:!Offline.store ~pages ?limit ?budget ~check ?max_length renderer m ~data_url ~on_change in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
-  if param "layering" = Some "0" then Chunk_renderer.set_layering renderer false;
+  (match param "layering" with
+   | Some "0" -> Chunk_renderer.set_layering renderer false
+   | _ -> ());
   (* labels=0: none (M9). *)
   let labels =
-    if param "labels" = Some "0" then None
-    else Some (Label_layer.create ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt) gl m)
+    match param "labels" with
+    | Some "0" -> None
+    | _ -> Some (Label_layer.create ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt) gl m)
   in
   if Option.is_none labels then Chunk_loader.set_labels loader false;
   let info =
@@ -794,8 +801,11 @@ let fetch_buffer url =
       else r##arrayBuffer)
 
 let load_tricodec ~chunked =
-  if (not chunked) || param "decoder" = Some "ocaml" || param "decoder" = Some "bytes" then Promise.resolve ()
-  else
+  match chunked, param "decoder" with
+  | false, _
+  | _, Some ("ocaml" | "bytes") ->
+    Promise.resolve ()
+  | _ ->
     fetch_buffer (Option.value (param "tricodec") ~default:"data/tricodec.wasm")
     |> Promise.then_ Tri_wasm.instantiate
     |> Promise.map (fun t -> tricodec := Some t)
@@ -825,7 +835,7 @@ and load_routing_from url =
                 let t1 = now () in
                 (* A pack refused (an older format...): its message, not an OCaml exception
                    the page's handler can only show as "[object WebAssembly.Exception]". *)
-                (match Routing.open_any ?store:!Offline.store exports p ~url ~hybrid:(param "routemode" = Some "hybrid") with
+                (match Routing.open_any ?store:!Offline.store exports p ~url ~hybrid:(match param "routemode" with Some "hybrid" -> true | _ -> false) with
                 | r -> r
                 | exception (Container.Format_error m | Failure m) ->
                     Promise.reject (Promise.error_of_any (Js.Unsafe.inject (new%js Js.error_constr (Js.string (url ^ ": " ^ m))))))
