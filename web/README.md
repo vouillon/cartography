@@ -57,6 +57,81 @@ Controls: drag to pan, wheel or pinch to zoom around the cursor, double-click to
 in. The overlay shows the zoom, draw calls, triangles and segments drawn, the mean CPU
 time to issue a frame (last 60 frames), and the load timings.
 
+## Shaded relief and contours (regional prototype)
+
+Add `&dem=data/liechtenstein.dempack` to a chunked map URL. The layer is
+optional. Without it, the viewer makes no terrain requests. With it, the
+viewer loads one small pack, draws hillshade and contours between landcover
+and water, and reuses the highest available grid at closer zooms. Minor
+intervals are 100 m from z9, 50 m from z11, 20 m from z13 and 10 m from z15.
+Every fifth contour is heavier. Below z9 only hillshade is drawn.
+
+### Liechtenstein example
+
+Start with `web/data/liechtenstein.map` and `.chunks` built as above, and
+`web/data/tricodec.wasm` from `tricodec-rs/build-wasm.sh`. The terrain
+builder needs Python 3, NumPy, GDAL's Python bindings and Cargo. The decoder
+needs the Rust `wasm32-unknown-unknown` target. From the repository root,
+with the two Copernicus GLO-30 GeoTIFFs in `$DEM`, run
+
+```sh
+DEM="$HOME/mountains/data"
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml
+dem-rs/build-wasm.sh
+python3 dem-rs/build.py --bbox 9.40 47.035 9.68 47.29 \
+  --out web/data/liechtenstein.dempack \
+  "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
+  "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
+web/serve.sh
+```
+
+Open [the Rhine valley](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.553,47.135,12.5&routing=0)
+or [the slopes near Steg](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.568,47.119,14.4&routing=0).
+This example produced 48 tiles across z10–12 and 2,279,974 bytes.
+Map © OpenStreetMap contributors. Elevation produced using Copernicus
+WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH
+2014–2018 provided under COPERNICUS by the European Union and ESA. All
+rights reserved.
+
+### Format and limits
+
+- `dem-rs/build.py` accepts west, south, east and north in degrees and
+  single-band heights in metres on a common datum. Supply enough coverage
+  for complete tiles at `--min-zoom` (default 10) including filter margins.
+  It warps one mosaic to Web Mercator with Lanczos at `--max-zoom` (default
+  12), low-pass filters before each 2× reduction, and cuts 260×260 tiles
+  with core vertices at 2..258. It rejects missing samples. Water masking
+  uses the map's vector fills. Source datum conversion and water flattening
+  are left to data preparation.
+- The native filter rounds to a shared 0.25 m grid before subtracting each
+  tile's minimum. D1 is lossless on that grid. Four 5/3 levels use horizontal
+  then vertical lifting, MED prediction of LL4, and dense or sparse Rice
+  coding of detail blocks. The last byte is zero-padded. The builder writes
+  one uncompressed DEMPACK1 leaf in Hilbert order, deduplicates identical
+  blobs and stores constant elevations inline. The example uses a single
+  local process per tile for encoding.
+- The builder limits the mosaic to 32 million samples and the pack to 128
+  tiles. The worker reads the whole directory and decodes each unique blob
+  once with scalar Wasm. The viewer uploads up to four R16UI slices per
+  frame and shows the layer when all are ready. At most 17.3 MB of texture
+  storage is needed. There is no range streaming, eviction, multi-pack
+  fallback, lossy profile or contour labelling yet.
+- With the default store and service worker on localhost or HTTPS, the pack
+  is saved whole by URL like a manifest in OPFS, separately from the region
+  download and chunk eviction budget. After the first complete load, the
+  same view can be reloaded offline. The usual vector coverage rules apply.
+
+Run the checks from the repository root. The last two use the example
+above, Node 22+ and, for the offline comparison, headless Chrome.
+
+```sh
+cargo test --offline --manifest-path dem-rs/Cargo.toml
+python3 dem-rs/test_build.py
+node dem-rs/tests/pack.mjs web/data/liechtenstein.dempack
+dune build --build-dir _build-web @web/site
+node web/test/relief.mjs _build-web/default/web
+```
+
 ## Chunked maps (M6b)
 
 `osmq render-chunks DB --out DIR [--name NAME] [--chunk-kb 128] [--no-join-lines] [--chain-px 256] [--no-labels] [--label-kb 32]`

@@ -11,10 +11,10 @@
 //   answer cached), the cache when the network fails. A navigation matches any cached
 //   copy of the page whatever its query string (?map=..., ?view=...).
 // - Never answered here: range requests, the data files (.map .mapidx .chunks .rcells .rchunks
-//   .routing .pack), other origins. The browser then fetches them itself.
+//   .routing .pack .dempack), other origins. The browser then fetches them itself.
 'use strict';
 const CACHE = 'osm-ng-shell-v1';
-const DATA = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack)$/;
+const DATA = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)$/;
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));

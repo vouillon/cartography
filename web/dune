@@ -37,6 +37,8 @@
   main.bc.wasm.js
   (glob_files_rec main.bc.wasm.assets/**)
   (glob_files data/*.pack)
+  (glob_files data/*.dempack)
+  dem_worker.js
   (glob_files data/*.map)
   (glob_files data/*.mapidx)
   (glob_files data/*.chunks)

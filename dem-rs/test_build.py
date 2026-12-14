@@ -1,0 +1,53 @@
+"""Small synthetic checks, no external DEM or compiled binaries needed."""
+import struct
+import unittest
+
+import numpy as np
+from osgeo import gdal
+
+from build import WORLD, archive, tile_id, tiles
+
+
+class Builder(unittest.TestCase):
+    def test_vertex_alignment(self):
+        # A plane sampled exactly at z10 vertices around the world centre.
+        # The small box straddles both axes and touches four z9 parent tiles.
+        gdal.UseExceptions()
+        path = "/vsimem/plane.tif"
+        raster = gdal.GetDriverByName("GTiff").Create(path, 1100, 1100, 1, gdal.GDT_Float32)
+        step = WORLD / (256 * 2**10)
+        raster.SetGeoTransform((-550.5*step, step, 0, 550.5*step, 0, -step))
+        raster.SetProjection('EPSG:3857')
+        y, x = np.indices((1100, 1100))
+        raster.GetRasterBand(1).WriteArray(x-550 + 2*(y-550))
+        raster = None
+        try:
+            grids = dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10))
+        finally:
+            gdal.Unlink(path)
+        self.assertEqual(len(grids), 8)
+        y, x = np.indices((260, 260))
+        for z in (9, 10):
+            c = 2**(z-1)
+            for dx in (-1, 0):
+                for dy in (-1, 0):
+                    tile = grids[tile_id(z, c+dx, c+dy)]
+                    expected = ((x-2+256*dx) + 2*(y-2+256*dy)) * 2**(10-z)
+                    # Compare on the stored grid. GDAL approximates the Lanczos kernel.
+                    np.testing.assert_array_equal(np.rint(tile * 4), expected * 4)
+
+    def test_directory(self):
+        self.assertEqual([tile_id(1, x, y) for x, y in [(0,0), (0,1), (1,1), (1,0)]],
+                         [1, 2, 3, 4])
+        flat = bytes([0xd1, 0x41]) + bytes(6) + struct.pack("<f", -10.5) + bytes(8)
+        blob = bytes([0xd1, 0x40]) + bytes(50)
+        pack = archive([(4, blob), (2, flat), (3, flat), (1, blob)], 1, 1)
+        self.assertEqual(struct.unpack_from("<II", pack, 48), (4, 1))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 0, 48, 3))
+        self.assertEqual(struct.unpack_from("<IIfI", pack, 96), (2, 2, -10.5, 1 << 31))
+        self.assertEqual(pack[88:96], pack[120:128])
+        self.assertEqual(pack[128:], blob)
+
+
+if __name__ == "__main__":
+    unittest.main()

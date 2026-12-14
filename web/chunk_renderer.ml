@@ -259,7 +259,7 @@ let free t c =
 
 (* ---- Drawing ---- *)
 
-let draw ?labels t (cam : Camera.t) passes =
+let draw ?labels ?relief t (cam : Camera.t) passes =
   let gl = t.gl and m = t.manifest in
   let w = Float.round (cam.width *. cam.dpr)
   and h = Float.round (cam.height *. cam.dpr) in
@@ -318,8 +318,8 @@ let draw ?labels t (cam : Camera.t) passes =
     if i + 1 < n_layers && same layers.(i) layers.(i + 1) then run_end (i + 1)
     else i
   in
-  List.iter
-    (fun chunks ->
+  let draw_layers accept =
+    let draw_chunks chunks =
       let i = ref 0 in
       while !i < n_layers do
         let l = layers.(!i) in
@@ -327,7 +327,8 @@ let draw ?labels t (cam : Camera.t) passes =
         let first_layer = !i in
         i := last + 1;
         if
-          cam.zoom >=. l.paint.min_zoom
+          accept l
+          && cam.zoom >=. l.paint.min_zoom
           && List.memq l.kind t.kinds
           && (t.casing || l.pass != Casing)
         then begin
@@ -400,8 +401,22 @@ let draw ?labels t (cam : Camera.t) passes =
                   end)
                 chunks
         end
-      done)
-    passes;
+      done
+    in
+    List.iter draw_chunks passes
+  in
+  (match relief with
+  | Some dem when Relief.ready dem ->
+      (* Style: landcover at 10..18. Keep the sea (5) with water (20)
+         above terrain. Composite once even with a fallback tier. *)
+      let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
+      draw_layers landcover;
+      let n = Relief.draw dem m.frame cam in
+      current := `None;
+      calls := !calls + n;
+      triangles := !triangles + (2 * n);
+      draw_layers (fun l -> not (landcover l))
+  | _ -> draw_layers (fun _ -> true));
   let lc = match labels with Some f -> f () | None -> 0 in
   let oc, os =
     Overlay.draw t.overlays t.line ~cx:cam.cx ~cy:cam.cy ~ppu ~w ~h ~dpr:cam.dpr

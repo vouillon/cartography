@@ -15,3 +15,5 @@ data/*/
 # Routing cell packs: osmq routing-pack ... --cells N (NAME.rcells, NAME.rchunks)
 data/*.rcells
 data/*.rchunks
+# Regional terrain packs built by dem-rs/build.py
+data/*.dempack

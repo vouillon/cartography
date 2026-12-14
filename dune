@@ -2,6 +2,7 @@
  (alias fmt)
  (action
   (progn
+   (run cargo fmt --manifest-path ../../dem-rs/Cargo.toml --all -- --check)
    (run
     cargo
     fmt

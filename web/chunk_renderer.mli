@@ -110,9 +110,15 @@ val set_layering : t -> bool -> unit
     [web/test/chunks.sh] compares with a pack); default [true]. *)
 
 val draw :
-  ?labels:(unit -> int) -> t -> Camera.t -> chunk list list -> Renderer.stats
+  ?labels:(unit -> int) ->
+  ?relief:Relief.t ->
+  t ->
+  Camera.t ->
+  chunk list list ->
+  Renderer.stats
 (** Clears, then draws each list of chunks in turn (all its layers), then
-    [labels] (which gives its draw calls), then the overlays. Consecutive line
-    layers of a class and pass with the same paint (a road's one-way and two-way
-    buckets) are drawn chunk by chunk, in one call where the chunk's groups are
-    adjacent. *)
+    [labels] (which gives its draw calls), then the overlays. With [relief],
+    landcover from all passes is drawn first, then terrain once, then water and
+    the other layers. Consecutive line layers of a class and pass with the same
+    paint (a road's one-way and two-way buckets) are drawn chunk by chunk, in
+    one call where the chunk's groups are adjacent. *)

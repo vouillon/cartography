@@ -237,9 +237,12 @@ let shell_urls () =
   let f =
     Js.Unsafe.pure_js_expr
       {|(function () {
-          var data = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack)(\?|$)/;
+          var data = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)(\?|$)/;
           var urls = [location.href, new URL('index.html', location.href).href,
                       new URL('store_worker.js', location.href).href, new URL('store_hash.js', location.href).href];
+          if (new URL(location.href).searchParams.has('dem')) {
+            urls.push(new URL('dem_worker.js', location.href).href, new URL('data/dem.wasm', location.href).href);
+          }
           performance.getEntriesByType('resource').forEach(function (e) {
             var u = new URL(e.name);
             if (u.origin === location.origin && !data.test(u.pathname) && !/\.wasm\.map$/.test(u.pathname)) urls.push(u.href);

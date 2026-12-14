@@ -37,6 +37,7 @@ type app = {
   dpr_override : float option;
       (** [dpr=]: the device pixel ratio to draw at. *)
   mutable route : Route_ui.t option;
+  relief : Relief.t option;
   labels : Label_layer.t option;  (** Chunked maps (M9). *)
 }
 
@@ -124,7 +125,8 @@ let draw_scene app =
             fun () -> Label_layer.draw ll app.cam)
           app.labels
       in
-      Chunk_renderer.draw ?labels r app.cam (Chunk_loader.passes l)
+      Chunk_renderer.draw ?labels ?relief:app.relief r app.cam
+        (Chunk_loader.passes l)
 
 let rec render app =
   resize app;
@@ -557,7 +559,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                    | Some ll when Label_layer.animating ll -> request app
                    | _ -> ());
                    Js.bool
-                     (Chunk_loader.settled l
+                     (Option.fold ~none:true ~some:Relief.settled app.relief
+                     && Chunk_loader.settled l
                      &&
                      match app.labels with
                      | Some ll -> Label_layer.settled ll app.cam
@@ -778,8 +781,8 @@ let fail hud msg =
     (Js.string "failed")
     (Js.Unsafe.inject (Js.string msg))
 
-let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
-    ~zero_copy ~routing =
+let start ?labels ?relief hud ~url ~scene ~gl ~canvas ~frame ~background ~info
+    ~overlays ~zero_copy ~routing =
   let app =
     {
       canvas;
@@ -798,6 +801,7 @@ let start ?labels hud ~url ~scene ~gl ~canvas ~frame ~background ~info ~overlays
         Option.bind (param "dpr") float_of_string_opt
         |> Option.map (Float.max 0.25);
       route = None;
+      relief;
       labels;
     }
   in
@@ -1014,8 +1018,13 @@ let start_map hud url buf ~fetch_ms ~routing =
       (Js.wrap_callback (fun () ->
            Js.bool (Chunk_loader.stats loader).zero_copy))
   in
+  let relief =
+    Option.map
+      (fun url -> Relief.create gl ~store:!Offline.store ~url ~on_change)
+      (param "dem")
+  in
   let a =
-    start ?labels hud ~url
+    start ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
       ~gl ~canvas ~frame:m.frame ~background:m.background ~info
       ~overlays:(Chunk_renderer.overlays renderer)
