@@ -2,6 +2,7 @@
 """Build a regional, lossless DEMPACK1 from local, datum-matched DEMs in metres."""
 
 import argparse
+from collections import Counter
 import hashlib
 import math
 import os
@@ -101,7 +102,7 @@ def pyramid(grid, x0, y0, bounds, lo):
                 tile = grid[j:j+260, i:i+260]
                 if tile.shape != (260, 260) or not np.isfinite(tile).all():
                     raise ValueError(f"missing heights in {z}/{x}/{y}, supply neighbouring DEMs")
-                yield tile_id(z, x, y), tile
+                yield (z, x, y), tile
         if z > lo:
             grid = reduce_axis(reduce_axis(grid).T).T
             x0, y0 = (x0+2)//2, (y0+2)//2
@@ -139,6 +140,72 @@ def archive(blobs, lo, hi):
     return header + root + leaf + hashes + data
 
 
+def gradient_squared(grid):
+    """Squared slope in metres per texel at the 257 x 257 core vertices."""
+    def partial(a):
+        d = a[3:, 1:] - a[1:-2, 1:]
+        return (d[:, :-2] + 4*d[:, 1:-1] + d[:, 2:])/12
+
+    return partial(grid)**2 + partial(grid.T).T**2
+
+
+def relief_step(grid):
+    """Choose precision from the gradient of the rendered core, in m/texel.
+
+    For a 0.5 or 1 m grid, require at least 80% of core samples to rise by
+    four steps per texel. At such points half a step moves the contour by
+    at most 1/8 texel in the local linear approximation. Otherwise use 0.25.
+    """
+    # Count each vertex once in the pyramid, excluding the far endpoints.
+    gradient2 = gradient_squared(grid)[:-1, :-1]
+    for step in (1., 0.5):
+        if np.count_nonzero(gradient2 < (4*step)**2)*5 <= gradient2.size:
+            return step
+    return 0.25
+
+
+def common_edges(grid, xyz, steps):
+    """Round each overlap exactly once, including diagonal corner neighbours.
+
+    Steps are nested so the coarsest incident grid is representable by
+    every tile. Keep the original pyramid untouched for subsequent levels.
+    """
+    z, x, y = xyz
+    step = steps[xyz]
+    if step == 1.:
+        return grid
+    result = grid
+    strips = [((-1, 0), slice(4)), ((0,), slice(4, -4)), ((0, 1), slice(-4, None))]
+    for ys, rows in strips:
+        for xs, cols in strips:
+            shared = max(steps.get((z, x+dx, y+dy), step) for dy in ys for dx in xs)
+            if shared > step:
+                if result is grid:
+                    result = grid.copy()
+                # Match Rust f64::round, including negative halfway cases.
+                a = grid[rows, cols].astype(np.float64)
+                result[rows, cols] = shared * np.copysign(np.floor(np.abs(a)/shared + 0.5), a)
+    return result
+
+
+def planned_tiles(args, step):
+    """Yield the original and encoder grids with their D1 step.
+
+    Plan globally before cutting the overlaps so ordering and GDAL window
+    boundaries cannot affect the result. Only the step map spans windows.
+    """
+    def read():
+        return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom)
+
+    if step == "adaptive":
+        steps = {xyz: relief_step(grid) for xyz, grid in read()}
+        for xyz, grid in read():
+            yield xyz, grid, common_edges(grid, xyz, steps), steps[xyz]
+    else:
+        for xyz, grid in read():
+            yield xyz, grid, grid, step
+
+
 def encode_tile(encoder, grid, step):
     return subprocess.check_output([encoder, str(step)], input=grid.astype("<f4", copy=False).tobytes())
 
@@ -174,17 +241,21 @@ def vertical_step(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--step", type=vertical_step, default=0.25,
-                        help="shared vertical grid in metres, multiples of 1/64 (default: 0.25)")
+    parser.add_argument("--step", default="adaptive",
+                        type=lambda s: s if s == "adaptive" else vertical_step(s),
+                        help="adaptive (default) or fixed metres in multiples of 1/64")
     args, encoder = region_args(parser)
     lo, hi = args.min_zoom, args.max_zoom
     blobs = []
-    for key, grid in tiles(args.sources, args.bbox, lo, hi):
-        blob = encode_tile(encoder, grid, args.step)
-        blobs.append((key, blob))
+    counts = Counter()
+    for xyz, _, grid, step in planned_tiles(args, args.step):
+        blob = encode_tile(encoder, grid, step)
+        blobs.append((tile_id(*xyz), blob))
+        counts[step] += 1
     pack = archive(blobs, lo, hi)
     args.out.write_bytes(pack)
     print(f"{args.out}: {len(blobs)} tiles, {len(pack):,} bytes")
+    print("Vertical steps:", ", ".join(f"{n} × {s:g} m" for s, n in sorted(counts.items())))
 
 
 if __name__ == "__main__":

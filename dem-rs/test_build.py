@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from osgeo import gdal
 
-from build import WORLD, archive, tile_id, tiles, vertical_step
+from build import WORLD, archive, common_edges, relief_step, tile_id, tiles, vertical_step
 from compare import shape
 
 
@@ -24,6 +24,32 @@ class Builder(unittest.TestCase):
         for a, b in [(shaped, grid), (shaped.T, grid.T)]:
             np.testing.assert_array_equal(a[:4], b[:4])
             np.testing.assert_array_equal(a[-4:], b[-4:])
+
+    def test_relief_step(self):
+        y, x = np.indices((260, 260), dtype=np.float32)
+        self.assertEqual(relief_step(3000 + x*0.1), 0.25)
+        self.assertEqual(relief_step(2*x - 500), 0.5)
+        self.assertEqual(relief_step(3*x + 3*y), 1.)
+        # A steep ridge sharing a tile with a broad, flat valley.
+        self.assertEqual(relief_step(np.maximum(0, 12*(x-90))), 0.25)
+
+    def test_mixed_edges_and_four_tile_corner(self):
+        y, x = np.indices((516, 516))
+        source = (x - 3*y + 500.5).astype(np.float32)
+        original = source.copy()
+        steps = {(1, 0, 0): 0.25, (1, 0, 1): 0.5, (1, 1, 0): 0.25, (1, 1, 1): 1.}
+        encoded = {}
+        for xyz, step in steps.items():
+            _, i, j = xyz
+            raw = source[j*256:j*256+260, i*256:i*256+260]
+            grid = common_edges(raw, xyz, steps)
+            encoded[i, j] = step*np.copysign(np.floor(np.abs(grid)/step + 0.5), grid)
+            np.testing.assert_array_equal(grid[4:-4, 4:-4], raw[4:-4, 4:-4])
+        np.testing.assert_array_equal(source, original)
+        for k in (0, 1):
+            np.testing.assert_array_equal(encoded[0, k][:, -4:], encoded[1, k][:, :4])
+            np.testing.assert_array_equal(encoded[k, 0][-4:], encoded[k, 1][:4])
+        self.assertEqual(encoded[0, 0][256, 256], -12.)
 
     def test_vertex_alignment(self):
         # A plane sampled exactly at z10 vertices around the world centre.
@@ -54,7 +80,7 @@ class Builder(unittest.TestCase):
             c = 2**(z-1)
             for dx in (-1, 0):
                 for dy in (-1, 0):
-                    tile = grids[tile_id(z, c+dx, c+dy)]
+                    tile = grids[z, c+dx, c+dy]
                     expected = ((x-2+256*dx) + 2*(y-2+256*dy)) * 2**(10-z)
                     # Compare on the stored grid. GDAL approximates the Lanczos kernel.
                     np.testing.assert_array_equal(np.rint(tile * 4), expected * 4)

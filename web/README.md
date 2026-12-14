@@ -104,7 +104,7 @@ DEM="$HOME/mountains/data"
 cargo build --offline --release --manifest-path dem-rs/Cargo.toml
 dem-rs/build-wasm.sh
 python3 dem-rs/build.py --bbox 9.40 47.035 9.68 47.29 \
-  --out web/data/liechtenstein.dempack \
+  --step 0.25 --out web/data/liechtenstein.dempack \
   "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
   "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
 web/serve.sh
@@ -115,6 +115,13 @@ or [the slopes near Steg](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=
 This example produced 48 tiles across z10–12 and 2,280,742 bytes. On a
 cold load at Steg (800×600 CSS pixels), the header, directory and two
 adjacent tiles took three requests and 92,258 bytes in total.
+
+To try the adaptive default, omit `--step 0.25` and set
+`--out web/data/liechtenstein-adaptive.dempack`. The [adaptive Steg view](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein-adaptive.dempack&view=9.568,47.119,14.4&routing=0)
+took 76,659 bytes on a cold load. The pack used 1,785,025 bytes, with
+14 tiles at 0.25 m, five at 0.5 m and 29 at 1 m. All 73 shared edges
+matched exactly, including 33 between tiles with different steps.
+
 Map © OpenStreetMap contributors. Elevation produced using Copernicus
 WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH
 2014–2018 provided under COPERNICUS by the European Union and ESA. All
@@ -130,11 +137,21 @@ rights reserved.
   with core vertices at 2..258. It rejects missing samples. Water masking
   uses the map's vector fills. Source datum conversion and water flattening
   are left to data preparation.
-- The native filter rounds to one shared vertical grid before subtracting
-  each tile's minimum. Use `--step 0.5` for half-metre spacing. The default
-  is 0.25 m. Steps from 0.125 to 4 m in increments of 1/64 m keep the
-  reconstructed heights exactly representable in float32. Rebuild from
-  source when changing step. D1 is lossless on that grid. Four 5/3 levels use horizontal
+- By default, `--step adaptive` measures the gradient of the cubic spline
+  at 256×256 core vertices per tile at each zoom. It chooses 1 m spacing
+  if at least 80% of these vertices have a gradient magnitude of at least
+  4 m per texel. Otherwise it chooses 0.5 m if at least 80% reach 2 m
+  per texel, and 0.25 m elsewhere. At those thresholds a half-step
+  height error shifts a locally straight contour by about 1/8 texel.
+  This estimate does not bound displacement across the whole tile.
+- Adaptive builds read the pyramid twice. The first pass selects steps.
+  The second rounds the four shared samples on each side to the coarsest
+  step among all incident tiles, including diagonal neighbours at corners.
+  Every finer step can represent these heights exactly. Use `--step 0.5`
+  for a single pass with fixed half-metre spacing. Fixed steps range from
+  0.125 to 4 m in increments of 1/64 m. Rebuild from source to change steps.
+- The native filter rounds elevations before subtracting each tile's
+  minimum. D1 is lossless on this grid. Four 5/3 levels use horizontal
   then vertical lifting, MED prediction of LL4, and dense or sparse Rice
   coding of detail blocks. The last byte is zero-padded. The builder writes
   uncompressed DEMPACK1 leaves in Hilbert order, deduplicates identical
@@ -149,10 +166,11 @@ rights reserved.
   directory resident (up to 525,376 bytes on disk), and probes the visible
   coordinates within each level. It opens one pack at a time.
 - A five-page test with the six GLO-30 sources at N46–47 and E008–010,
-  bounds `8.19 46.14 10.80 47.84` and default zooms, produced 1,174 tiles
-  in 53,213,217 bytes. The Steg view took three ranges totalling 128,322
-  bytes. All 2,234 neighbouring pairs of non-flat tiles agreed across the
-  four overlapping rows or columns.
+  bounds `8.19 46.14 10.80 47.84` and default zooms, produced 1,174 tiles.
+  Switching from 0.25 m to adaptive reduced the pack from 53,213,217 to
+  41,076,866 bytes and the three Steg ranges from 128,322 to 112,723 bytes.
+  All 2,234 neighbouring pairs of non-flat tiles agreed across the four
+  overlapping rows or columns, including 323 pairs with different steps.
 
 ### D1 compression benchmark
 
@@ -204,33 +222,42 @@ Run this from the repository root with the two example GeoTIFFs. The
 comparison encodes each step directly from the same unrounded float32
 pyramid. It includes all 260×260 samples per tile in the height errors
 and checks every 4×260 overlap. Spline RMS compares both surfaces at
-the 257×257 core vertices. The script also reports the RMS magnitude of
-the difference between their gradients in metres per texel.
+the 257×257 core vertices. Gentle RMS uses the subset where the original
+spline gradient is below 2 m per texel. The script also reports the RMS
+magnitude of the difference between gradients in metres per texel.
 
 ```sh
 cargo build --offline --release --manifest-path dem-rs/Cargo.toml --bin dem --example profiles
 python3 dem-rs/compare.py --bbox 9.40 47.035 9.68 47.29 \
-  --shape --extra-step 0.59375 --extra-step 1.203125 \
+  --shape --extra-step 0.59375 --extra-step 0.625 --extra-step 1.203125 \
   "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
   "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
 ```
 
-| Grid (m) | Mode | Mean bytes | RMS (m) | Peak (m) | Spline RMS (m) | Unequal edges |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 0.25 | D1 | 47,482 | 0.072 | 0.125 | 0.036 | 0/73 |
-| 0.25 | Balanced | 37,813 | 0.244 | 1.374 | 0.126 | 73/73 |
-| 0.25 | Ultra | 30,433 | 0.430 | 2.584 | 0.204 | 73/73 |
-| 0.25 | Balanced + rim | 38,913 | 0.235 | 1.374 | 0.122 | 0/73 |
-| 0.50 | D1 | 39,575 | 0.144 | 0.250 | 0.072 | 0/73 |
-| 0.50 | Balanced + rim | 30,757 | 0.453 | 2.743 | 0.241 | 0/73 |
-| 0.50 | Shaped | 39,690 | 0.152 | 0.479 | 0.062 | 0/73 |
-| 0.59375 | D1 | 37,684 | 0.171 | 0.297 | 0.086 | 0/73 |
-| 0.75 | D1 | 35,191 | 0.217 | 0.375 | 0.109 | 0/73 |
-| 1.00 | D1 | 32,255 | 0.289 | 0.500 | 0.146 | 0/73 |
-| 1.00 | Shaped | 32,550 | 0.306 | 0.973 | 0.125 | 0/73 |
-| 1.203125 | D1 | 30,434 | 0.348 | 0.602 | 0.177 | 0/73 |
+| Grid (m) | Mode | Mean bytes | Bits/sample | RMS (m) | Peak (m) | Spline RMS (m) | Gentle RMS (m) | Unequal edges |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.25 | D1 | 47,482 | 5.619 | 0.072 | 0.125 | 0.036 | 0.036 | 0/73 |
+| 0.25 | Balanced | 37,813 | 4.475 | 0.244 | 1.374 | 0.126 | 0.115 | 73/73 |
+| 0.25 | Ultra | 30,433 | 3.602 | 0.430 | 2.584 | 0.204 | 0.180 | 73/73 |
+| 0.25 | Balanced + rim | 38,913 | 4.605 | 0.235 | 1.374 | 0.122 | 0.111 | 0/73 |
+| 0.50 | D1 | 39,575 | 4.683 | 0.144 | 0.250 | 0.072 | 0.072 | 0/73 |
+| 0.50 | Balanced + rim | 30,757 | 3.640 | 0.453 | 2.743 | 0.241 | 0.197 | 0/73 |
+| 0.50 | Shaped | 39,690 | 4.697 | 0.152 | 0.479 | 0.062 | 0.062 | 0/73 |
+| 0.59375 | D1 | 37,684 | 4.460 | 0.171 | 0.297 | 0.086 | 0.090 | 0/73 |
+| 0.625 | D1 | 37,129 | 4.394 | 0.181 | 0.3125 | 0.091 | 0.095 | 0/73 |
+| 0.75 | D1 | 35,191 | 4.165 | 0.217 | 0.375 | 0.109 | 0.113 | 0/73 |
+| 1.00 | D1 | 32,255 | 3.817 | 0.289 | 0.500 | 0.146 | 0.153 | 0/73 |
+| 1.00 | Shaped | 32,550 | 3.852 | 0.306 | 0.973 | 0.125 | 0.126 | 0/73 |
+| 1.203125 | D1 | 30,434 | 3.602 | 0.348 | 0.602 | 0.177 | 0.194 | 0/73 |
+| adaptive | D1 | 37,154 | 4.397 | 0.234 | 0.500 | 0.117 | 0.082 | 0/73 |
 
-The two extra steps approximate Balanced and Ultra's rates on this sample.
+Adaptive and fixed 0.625 m differ by just 25 bytes per tile here. Adaptive
+reduces spline RMS on gentle terrain by 14%. Fixed 0.625 m gives lower
+overall RMS and a smaller peak error. The adaptive default prioritizes
+contour placement on gentle terrain.
+
+Fixed steps of 0.59375 and 1.203125 m approximate the rates of Balanced
+and Ultra respectively on this sample.
 On 169 Alpine tiles (bounds `9.06 46.92 9.94 47.48`), they averaged
 36,797 and 29,619 bytes versus 36,942 and 29,567 for Balanced and Ultra.
 Both grids kept all 297 shared edges exact.
