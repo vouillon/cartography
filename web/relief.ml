@@ -27,6 +27,7 @@ uniform vec3 u_scale;           // top Mercator ordinate (radians), span, texels
 uniform vec3 u_style;           // exaggeration, minor interval, device pixel ratio
 uniform float u_texelsPerPx;    // texels per device pixel
 uniform vec2 u_phase;           // CPU float64: fract(u_height.x / vec2(minor, major))
+uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
 in vec2 uv;
 out vec4 colour;
@@ -76,7 +77,8 @@ vec4 shade(vec3 n) {
 }
 
 float line(float h0, float relH, float grad, float worldSlope,
-           float interval, float phaseBase, float width, vec2 cliff) {
+           float interval, float phaseBase, vec2 stepSplit,
+           float width, vec2 cliff) {
   // Reciprocal line spacing in CSS pixels. Keep antialiasing in device pixels.
   float density = grad * u_style.z / interval;
   // Fade out on truly flat terrain (0.5% to 2% grade) regardless of zoom,
@@ -84,8 +86,8 @@ float line(float h0, float relH, float grad, float worldSlope,
   float flatFade = smoothstep(0.005, 0.02, worldSlope);
   float fade = flatFade * (1.-smoothstep(cliff.x, cliff.y, density));
   // Phase-reduced contour distance to avoid float32 mantissa loss at high elevation.
-  float stepInIntervals = u_height.y / interval;
-  float phase = fract(phaseBase + fract(h0 * stepInIntervals) + (relH / interval) + 0.5) - 0.5;
+  float h0Phase = fract(fract(h0 * stepSplit.x) + fract(h0 * stepSplit.y));
+  float phase = fract(phaseBase + h0Phase + (relH / interval) + 0.5) - 0.5;
   float dist = abs(phase) * interval / max(grad, 1e-7);
   float radius = 0.5 * width * u_style.z;
   return fade * (1.-smoothstep(radius-0.5, radius+0.5, dist));
@@ -117,8 +119,8 @@ void main() {
     float worldSlope = length(rawSlope);
     // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
     // The heavier fifth line survives until it too is crowded (6 to 3 px).
-    float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, 1.45, vec2(1./6., 1./3.));
-    float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, 0.85, vec2(1./8., 1./4.));
+    float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.45, vec2(1./6., 1./3.));
+    float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.85, vec2(1./8., 1./4.));
     float a = major*0.66 + (1.-major)*minor*0.40;
     if (u_hasGaps != 0) a *= inkMask();
     colour = vec4(vec3(0.43, 0.26, 0.13)*a, a) + (1.-a)*colour;
@@ -167,6 +169,7 @@ type layer = {
   style : [ `vec3 ] WebGL.uniformLocation Js.t;
   texels_per_px : Js.number_t WebGL.uniformLocation Js.t;
   phase : [ `vec2 ] WebGL.uniformLocation Js.t;
+  step_split : [ `vec4 ] WebGL.uniformLocation Js.t;
   slot : int WebGL.uniformLocation Js.t;
   capacity : int;
   lru : int Lru.t;
@@ -203,6 +206,11 @@ let ready t =
 (* z <= 15: the packed x,y pair fits a 31-bit OCaml int. *)
 let key x y = (y lsl 15) lor x
 let fract x = x -. Float.floor x
+
+let split_step step interval =
+  let s = fract (step /. interval) in
+  let hi = Float.floor (s *. 256.) /. 256. in
+  (hi, s -. hi)
 
 let make_layer (gl : Gl.ctx) source capacity =
   let count = Dem_source.count source in
@@ -251,6 +259,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     style = uniform "u_style";
     texels_per_px = uniform "u_texelsPerPx";
     phase = uniform "u_phase";
+    step_split = uniform "u_stepSplit";
     slot = uniform "u_slot";
     capacity;
     lookup;
@@ -627,11 +636,18 @@ let draw t frame (cam : Camera.t) =
               let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
               let texels_per_m = 256. /. (Mercator.radius *. span) in
               let texels_per_px = texels_per_m /. dev_ppu in
-              let phase_x, phase_y =
+              let phase_x, phase_y, min_hi, min_lo, maj_hi, maj_lo =
                 if interval >. 0. then
+                  let major = 5. *. interval in
+                  let min_hi, min_lo = split_step r.step interval in
+                  let maj_hi, maj_lo = split_step r.step major in
                   ( fract (r.base /. interval),
-                    fract (r.base /. (5. *. interval)) )
-                else (0., 0.)
+                    fract (r.base /. major),
+                    min_hi,
+                    min_lo,
+                    maj_hi,
+                    maj_lo )
+                else (0., 0., 0., 0., 0., 0.)
               in
               gl##uniform3f l.uv (offset tile.x ax) (offset tile.y ay)
                 (Js.float scale);
@@ -646,6 +662,8 @@ let draw t frame (cam : Camera.t) =
                 (Js.float span) (Js.float texels_per_m);
               gl##uniform1f l.texels_per_px (Js.float texels_per_px);
               gl##uniform2f l.phase (Js.float phase_x) (Js.float phase_y);
+              gl##uniform4f l.step_split (Js.float min_hi) (Js.float min_lo)
+                (Js.float maj_hi) (Js.float maj_lo);
               gl##uniform1i l.slot r.slot;
               gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
               incr calls)
