@@ -22,9 +22,11 @@ precision highp int;
 uniform highp usampler2DArray u_grid;
 uniform highp sampler2D u_gaps; // one label per 32 CSS pixel cell
 uniform int u_slot;
-uniform vec2 u_height; // base, step in metres
-uniform vec3 u_scale;  // top Mercator ordinate (radians), span, texels/equatorial metre
-uniform vec3 u_style;  // exaggeration, minor interval, device pixel ratio
+uniform vec2 u_height;          // base, step in metres
+uniform vec3 u_scale;           // top Mercator ordinate (radians), span, texels/equatorial metre
+uniform vec3 u_style;           // exaggeration, minor interval, device pixel ratio
+uniform float u_texelsPerPx;    // texels per device pixel
+uniform vec2 u_phase;           // CPU float64: fract(u_height.x / vec2(minor, major))
 in vec2 uv;
 out vec4 colour;
 
@@ -34,23 +36,24 @@ void weights(float t, out vec4 w, out vec4 dw) {
   dw = 0.5 * vec4(-s*s, 3.*t2 - 4.*t, -3.*t2 + 2.*t + 1., t2);
 }
 
-// Evaluate the cubic B-spline and its two partials in metres per texel.
+// Evaluate the cubic B-spline relative to a local anchor h0 (in raw texels)
+// to prevent catastrophic cancellation in the derivatives.
 // At p=258 the last cell has t=1, so even the zero-weight tap stays in bounds.
-vec3 surface(vec2 p) {
+vec3 surface(vec2 p, out float h0) {
   ivec2 i = clamp(ivec2(floor(p)), ivec2(2), ivec2(257));
   vec2 f = p - vec2(i);
   vec4 wx, dx, wy, dy, rows, slopes;
   weights(f.x, wx, dx);
   weights(f.y, wy, dy);
+  h0 = float(texelFetch(u_grid, ivec3(i, u_slot), 0).r);
   for (int j = 0; j < 4; j++) {
     vec4 h;
     for (int k = 0; k < 4; k++)
-      h[k] = float(texelFetch(u_grid, ivec3(i + ivec2(k-1, j-1), u_slot), 0).r);
+      h[k] = float(texelFetch(u_grid, ivec3(i + ivec2(k-1, j-1), u_slot), 0).r) - h0;
     rows[j] = dot(h, wx);
     slopes[j] = dot(h, dx);
   }
-  return vec3(u_height.x, 0., 0.) +
-    u_height.y * vec3(dot(rows, wy), dot(slopes, wy), dot(rows, dy));
+  return u_height.y * vec3(dot(rows, wy), dot(slopes, wy), dot(rows, dy));
 }
 
 vec4 shade(vec3 n) {
@@ -68,12 +71,18 @@ vec4 shade(vec3 n) {
   return cliff*vec4(shadow*0.55, 1.) + (1.-cliff)*relief;
 }
 
-float line(float z, float grad, float interval, float width, vec2 cliff) {
+float line(float h0, float relH, float grad, float worldSlope,
+           float interval, float phaseBase, float width, vec2 cliff) {
   // Reciprocal line spacing in CSS pixels. Keep antialiasing in device pixels.
   float density = grad * u_style.z / interval;
-  float fade = smoothstep(0.001, 0.004, density) *
-               (1.-smoothstep(cliff.x, cliff.y, density));
-  float dist = abs(fract(z/interval + 0.5)-0.5) * interval / max(grad, 1e-5);
+  // Fade out on truly flat terrain (0.5% to 2% grade) regardless of zoom,
+  // and fade out when lines crowd together on steep cliffs.
+  float flatFade = smoothstep(0.005, 0.02, worldSlope);
+  float fade = flatFade * (1.-smoothstep(cliff.x, cliff.y, density));
+  // Phase-reduced contour distance to avoid float32 mantissa loss at high elevation.
+  float stepInIntervals = u_height.y / interval;
+  float phase = fract(phaseBase + fract(h0 * stepInIntervals) + (relH / interval) + 0.5) - 0.5;
+  float dist = abs(phase) * interval / max(grad, 1e-7);
   float radius = 0.5 * width * u_style.z;
   return fade * (1.-smoothstep(radius-0.5, radius+0.5, dist));
 }
@@ -93,16 +102,19 @@ float inkMask() {
 
 void main() {
   vec2 p = 2. + 256.*uv;
-  vec3 h = surface(p);
+  float h0;
+  vec3 h = surface(p, h0);
   float invMetres = u_scale.z * cosh(u_scale.x - u_scale.y * uv.y);
-  vec2 slope = h.yz * invMetres * u_style.x;
+  vec2 rawSlope = h.yz * invMetres;
+  vec2 slope = rawSlope * u_style.x;
   colour = shade(normalize(vec3(-slope.x, slope.y, 1.)));
   if (u_style.y > 0.) {
-    float grad = length(vec2(dot(h.yz, dFdx(p)), dot(h.yz, dFdy(p))));
+    float grad = length(h.yz) * u_texelsPerPx;
+    float worldSlope = length(rawSlope);
     // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
     // The heavier fifth line survives until it too is crowded (6 to 3 px).
-    float major = line(h.x, grad, 5.*u_style.y, 1.45, vec2(1./6., 1./3.));
-    float minor = line(h.x, grad, u_style.y, 0.85, vec2(1./8., 1./4.));
+    float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, 1.45, vec2(1./6., 1./3.));
+    float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, 0.85, vec2(1./8., 1./4.));
     float a = (major*0.66 + (1.-major)*minor*0.40) * inkMask();
     colour = vec4(vec3(0.43, 0.26, 0.13)*a, a) + (1.-a)*colour;
   }
@@ -148,6 +160,8 @@ type layer = {
   height : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `vec3 ] WebGL.uniformLocation Js.t;
   style : [ `vec3 ] WebGL.uniformLocation Js.t;
+  texels_per_px : Js.number_t WebGL.uniformLocation Js.t;
+  phase : [ `vec2 ] WebGL.uniformLocation Js.t;
   slot : int WebGL.uniformLocation Js.t;
   capacity : int;
   lru : int Lru.t;
@@ -179,6 +193,7 @@ let ready t =
 
 (* z <= 15: the packed x,y pair fits a 31-bit OCaml int. *)
 let key x y = (y lsl 15) lor x
+let fract x = x -. Float.floor x
 
 let make_layer (gl : Gl.ctx) source capacity =
   let count = Dem_source.count source in
@@ -225,6 +240,8 @@ let make_layer (gl : Gl.ctx) source capacity =
     height = uniform "u_height";
     scale = uniform "u_scale";
     style = uniform "u_style";
+    texels_per_px = uniform "u_texelsPerPx";
+    phase = uniform "u_phase";
     slot = uniform "u_slot";
     capacity;
     lookup;
@@ -453,34 +470,41 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
               for k = 0 to (r.anchors##.length / 7) - 1 do
                 let i = k * 7 in
                 let metres = int_of_float (get (i + 4)) in
-                let slope = get (i + 5) /. (cell *. ppu *. float interval) in
-                if metres mod interval = 0 && slope >. 0.002 && slope <. 0.075
-                then
-                  let x = x0 +. (cell *. get i)
-                  and y = y0 -. (cell *. get (i + 1)) in
-                  let px, py = Camera.to_screen cam (x, y) in
-                  if
-                    px >. 24.
-                    && px <. cam.width -. 24.
-                    && py >. 24.
-                    && py <. cam.height -. 24.
-                  then
-                    (* A stable order independent of the worker and the pan direction. *)
-                    let priority =
-                      v.x * 73856093 lxor (v.y * 19349663) lxor (k * 83492791)
-                      land 0xffffff
-                    in
-                    labels :=
-                      {
-                        x;
-                        y;
-                        tx = get (i + 2);
-                        ty = get (i + 3);
-                        metres;
-                        span = get (i + 6) *. cell *. ppu;
-                        priority;
-                      }
-                      :: !labels
+                let grad_per_texel = get (i + 5) in
+                let density =
+                  grad_per_texel /. (cell *. ppu *. float interval)
+                in
+                if metres mod interval = 0 && density <. 0.075 then
+                  let y = y0 -. (cell *. get (i + 1)) in
+                  let merc_y = (y +. frame.origin_y) /. Mercator.radius in
+                  let world_slope =
+                    grad_per_texel /. cell *. Float.cosh merc_y
+                  in
+                  if world_slope >. 0.02 then
+                    let x = x0 +. (cell *. get i) in
+                    let px, py = Camera.to_screen cam (x, y) in
+                    if
+                      px >. 24.
+                      && px <. cam.width -. 24.
+                      && py >. 24.
+                      && py <. cam.height -. 24.
+                    then
+                      (* A stable order independent of the worker and the pan direction. *)
+                      let priority =
+                        v.x * 73856093 lxor (v.y * 19349663) lxor (k * 83492791)
+                        land 0xffffff
+                      in
+                      labels :=
+                        {
+                          x;
+                          y;
+                          tx = get (i + 2);
+                          ty = get (i + 3);
+                          metres;
+                          span = get (i + 6) *. cell *. ppu;
+                          priority;
+                        }
+                        :: !labels
               done
           | _ -> ())
         l.visible;
@@ -554,6 +578,7 @@ let draw t frame (cam : Camera.t) =
       let gl = t.gl in
       let x, y, _, _ = geometry frame cam first.z in
       let ex, interval = style cam in
+      let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
       gl##useProgram l.program;
       gl##bindVertexArray_ Js.null;
       bind_mask gl l cam;
@@ -572,6 +597,14 @@ let draw t frame (cam : Camera.t) =
               if dz > 0 then l.fallbacks <- l.fallbacks + 1;
               let scale = 1. /. float (1 lsl dz) in
               let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
+              let texels_per_m = 256. /. (Mercator.radius *. span) in
+              let texels_per_px = texels_per_m /. dev_ppu in
+              let phase_x, phase_y =
+                if interval >. 0. then
+                  ( fract (r.base /. interval),
+                    fract (r.base /. (5. *. interval)) )
+                else (0., 0.)
+              in
               gl##uniform3f l.uv (offset tile.x ax) (offset tile.y ay)
                 (Js.float scale);
               gl##uniform4f l.bounds
@@ -582,8 +615,9 @@ let draw t frame (cam : Camera.t) =
               gl##uniform2f l.height (Js.float r.base) (Js.float r.step);
               gl##uniform3f l.scale
                 (Js.float (Float.pi -. (float ay *. span)))
-                (Js.float span)
-                (Js.float (256. /. (Mercator.radius *. span)));
+                (Js.float span) (Js.float texels_per_m);
+              gl##uniform1f l.texels_per_px (Js.float texels_per_px);
+              gl##uniform2f l.phase (Js.float phase_x) (Js.float phase_y);
               gl##uniform1i l.slot r.slot;
               gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
               incr calls)
