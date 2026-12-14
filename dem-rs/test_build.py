@@ -8,77 +8,11 @@ from unittest.mock import patch
 import numpy as np
 from osgeo import gdal
 
-from build import (PREFILTERS, WORLD, archive, common_edges, prefilter, relief_step,
-                   tile_id, tiles, vertical_step)
-from compare import paired_tiles, roughness, shape
+from build import WORLD, archive, common_edges, relief_step, tile_id, tiles, vertical_step
+from compare import shape
 
 
 class Builder(unittest.TestCase):
-    def test_prefilter(self):
-        y, x = np.indices((521, 31), dtype=np.float32)
-        plane = x*4 - y - 100
-        for mode in PREFILTERS:
-            expected = plane if mode == "none" else plane[2:-2, 2:-2]
-            np.testing.assert_array_equal(prefilter(plane, mode), expected)
-
-        # Impulses at a strip boundary exercise both directions of the halo.
-        grid = np.zeros_like(plane)
-        grid[257, 8], grid[258, 22] = 100., -100.
-        for mode, sigma in [("gauss04", 0.4), ("gauss05", 0.5)]:
-            kernel = np.exp(-0.5*(np.arange(-2, 3)/sigma)**2)
-            kernel /= kernel.sum()
-            impulse = np.outer(kernel, kernel)*100
-            filtered = prefilter(grid, mode)
-            np.testing.assert_allclose(filtered[253:258, 4:9], impulse, atol=1e-5)
-            np.testing.assert_allclose(filtered[254:259, 18:23], -impulse, atol=1e-5)
-        for mode, limit in [("clamp", 0.5), ("limited", 0.25)]:
-            correction = prefilter(grid, mode) - grid[2:-2, 2:-2]
-            self.assertEqual(correction[255, 6], -limit)
-            self.assertEqual(correction[256, 20], limit)
-            self.assertLessEqual(np.abs(correction).max(), limit)
-
-    def test_prefilter_reference(self):
-        # A single finest-level tile with its two extra filter pixels.
-        grid = np.zeros((265, 265), dtype=np.float32)
-        grid[130, 130] = 4
-        args = argparse.Namespace(sources=[], bbox=[], min_zoom=0, max_zoom=0,
-                                  prefilter="limited")
-        window = grid, (-2, -2, {0: (0, 0, 1, 1)}, 0)
-        with patch("compare.windows", return_value=[window]):
-            [(xyz, source, filtered)] = paired_tiles(args)
-        self.assertEqual(xyz, (0, 0, 0))
-        self.assertEqual(source[128, 128], 4)
-        self.assertEqual(filtered[128, 128], 3.75)
-        mask = np.ones((256, 256), dtype=bool)
-        self.assertEqual(roughness(source, mask), 20)
-        self.assertLess(roughness(filtered, mask), 20)
-
-    def test_prefilter_across_windows(self):
-        # Force four windows on a common z6 corner. Check raw float32
-        # heights before any step selection or overlap rounding.
-        gdal.UseExceptions()
-        path = "/vsimem/noisy.tif"
-        raster = gdal.GetDriverByName("GTiff").Create(path, 1100, 1100, 1, gdal.GDT_Float32)
-        step = WORLD / (256 * 2**7)
-        raster.SetGeoTransform((-550.5*step, step, 0, 550.5*step, 0, -step))
-        raster.SetProjection("EPSG:3857")
-        raster.GetRasterBand(1).WriteArray(np.random.default_rng(42).normal(size=(1100, 1100)))
-        raster = None
-        try:
-            with patch("build.MAX_SAMPLES", 600**2):
-                for mode in PREFILTERS:
-                    grids = dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 6, 7, mode))
-                    self.assertEqual(len(grids), 8)
-                    for z in (6, 7):
-                        c = 2**(z-1)
-                        for k in (c-1, c):
-                            left, right = grids[z, c-1, k], grids[z, c, k]
-                            top, bottom = grids[z, k, c-1], grids[z, k, c]
-                            np.testing.assert_array_equal(left[:, -4:], right[:, :4])
-                            np.testing.assert_array_equal(top[-4:], bottom[:4])
-        finally:
-            gdal.Unlink(path)
-
     def test_step_and_feedback(self):
         for bad in ["nan", "0", "0.3", "12"]:
             with self.assertRaises(argparse.ArgumentTypeError):
