@@ -32,7 +32,7 @@ for (let i=0; i<Math.max(200, blobs.length); i++) {
 console.log(blobs.length, 'unique blobs, warm Wasm decode including JS copies (ms)', summary(times));
 
 console.log('Index contour candidates including JS copy (ms)', summary(labelTimes));
-const profiles = ['Lossless','Balanced','Ultra'].map(name =>
+const profiles = ['Lossless','Balanced','Ultra','Balanced + rim'].map(name =>
   ({name, sizes: [], sum2: 0, peak: 0, edges: [], mismatches: 0, gap: 0}));
 const gzip = [];
 const n = 260 * 260;
@@ -40,8 +40,8 @@ for (const blob of blobs) {
   const {offset, len} = blob;
   const {base, step, samples} = unpack(blob);
   gzip.push(gzipSync(samples).length);
-  const {stdout, status, stderr, error} = spawnSync(exe, [String(len)], {timeout: 10000, input:file.subarray(offset,offset+len)});
-  if (status !== 0 || stdout.length !== 2*(4+2*n)) throw error || Error(String(stderr));
+  const {stdout, status, stderr, error} = spawnSync(exe, [String(len), 'balanced', 'ultra', 'rim'], {timeout: 10000, input:file.subarray(offset,offset+len)});
+  if (status !== 0 || stdout.length !== (profiles.length-1)*(4+2*n)) throw error || Error(String(stderr));
   profiles.forEach((p,j) => {
     const off = (j-1)*(4+2*n);
     p.sizes.push(j ? stdout.readUInt32LE(off) : len);

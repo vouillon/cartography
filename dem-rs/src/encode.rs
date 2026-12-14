@@ -146,19 +146,36 @@ fn write_bands(header: Vec<u8>, a: &[i32]) -> Vec<u8> {
 /// Returns the encoded length (including the quantization table) and the
 /// reconstructed grid, clamped to the original tile's height range.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn profile(q: &[u16; SIZE], steps: [u8; 12]) -> (usize, Vec<u16>) {
+pub fn profile(q: &[u16; SIZE], steps: [u8; 12], rim: usize) -> (usize, Vec<u16>) {
+    // Limit both passes to the same subband interior. The outer coefficients
+    // are still entropy-coded and counted in the measured payload.
+    let interiors = || {
+        details().zip(steps).filter_map(|((_, band), step)| {
+            if step == 1 {
+                return None;
+            }
+            assert!(step > 0 && rim <= band.w.min(band.h) / 2);
+            Some((
+                Rect {
+                    start: band.start + rim * (N + 1),
+                    w: band.w - 2 * rim,
+                    h: band.h - 2 * rim,
+                },
+                i32::from(step),
+            ))
+        })
+    };
     let max = *q.iter().max().unwrap() as i32;
     let bias = max / 2;
     let mut a: Vec<_> = q.iter().map(|&v| v as i32 - bias).collect();
     transform(&mut a, false);
-    for ((_, band), step) in details().zip(steps) {
+    for (band, step) in interiors() {
         for i in band.indices() {
-            a[i] /= i32::from(step);
+            a[i] /= step;
         }
     }
     let bytes = write_bands(vec![0; HEADER + steps.len()], &a).len();
-    for ((_, band), step) in details().zip(steps) {
-        let step = i32::from(step);
+    for (band, step) in interiors() {
         for i in band.indices() {
             a[i] = a[i] * step + a[i].signum() * ((step - 1) / 2);
         }

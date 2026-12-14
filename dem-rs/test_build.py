@@ -1,4 +1,5 @@
 """Small synthetic checks, no external DEM or compiled binaries needed."""
+import argparse
 import hashlib
 import struct
 import unittest
@@ -7,10 +8,23 @@ from unittest.mock import patch
 import numpy as np
 from osgeo import gdal
 
-from build import WORLD, archive, tile_id, tiles
+from build import WORLD, archive, tile_id, tiles, vertical_step
+from compare import shape
 
 
 class Builder(unittest.TestCase):
+    def test_step_and_feedback(self):
+        for bad in ["nan", "0", "0.3", "12"]:
+            with self.assertRaises(argparse.ArgumentTypeError):
+                vertical_step(bad)
+        self.assertEqual(vertical_step("1.203125"), 77/64)
+        grid = np.random.default_rng(42).normal(size=(260, 260))
+        shaped = shape(grid, 0.5)
+        self.assertTrue(np.any(shaped != grid))
+        for a, b in [(shaped, grid), (shaped.T, grid.T)]:
+            np.testing.assert_array_equal(a[:4], b[:4])
+            np.testing.assert_array_equal(a[-4:], b[-4:])
+
     def test_vertex_alignment(self):
         # A plane sampled exactly at z10 vertices around the world centre.
         # The small box straddles both axes and touches four z9 parent tiles.

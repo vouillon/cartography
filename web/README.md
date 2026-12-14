@@ -130,8 +130,11 @@ rights reserved.
   with core vertices at 2..258. It rejects missing samples. Water masking
   uses the map's vector fills. Source datum conversion and water flattening
   are left to data preparation.
-- The native filter rounds to a shared 0.25 m grid before subtracting each
-  tile's minimum. D1 is lossless on that grid. Four 5/3 levels use horizontal
+- The native filter rounds to one shared vertical grid before subtracting
+  each tile's minimum. Use `--step 0.5` for half-metre spacing. The default
+  is 0.25 m. Steps from 0.125 to 4 m in increments of 1/64 m keep the
+  reconstructed heights exactly representable in float32. Rebuild from
+  source when changing step. D1 is lossless on that grid. Four 5/3 levels use horizontal
   then vertical lifting, MED prediction of LL4, and dense or sparse Rice
   coding of detail blocks. The last byte is zero-padded. The builder writes
   uncompressed DEMPACK1 leaves in Hilbert order, deduplicates identical
@@ -156,8 +159,7 @@ rights reserved.
 Run the following on an existing pack with Node 22+ after building the Wasm
 decoder. The benchmark times warm lossless decoding, including the two JS
 copies, and times candidate extraction separately. It then uses the
-native encoder to measure two experimental
-profiles. They truncate detail coefficients towards zero, reconstruct the
+native encoder to measure three experimental profiles. They truncate detail coefficients towards zero, reconstruct the
 midpoint of each nonzero bin and clamp heights to the original tile range.
 Sizes include the 12-byte quantization table. Only lossless D1 ships.
 
@@ -175,12 +177,57 @@ Contour candidate extraction added a median 1.28 ms and p95 2.10 ms per tile.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Lossless (1/1/1) | 47,482 | 0 m | 0 m | 0/73 | 0 m |
 | Balanced (2/2/4) | 37,813 | 0.24 m | 1.25 m | 73/73 | 1.50 m |
+| Balanced with a three-coefficient rim | 38,913 | 0.23 m | 1.25 m | 0/73 | 0 m |
 | Ultra (4/4/8 and HH2 at 2) | 30,433 | 0.43 m | 2.50 m | 73/73 | 2.75 m |
 
-The larger five-page example showed the same issue. Both lossy profiles
+The larger five-page example showed the same issue. Both unprotected profiles
 changed at least one overlapping sample on 2,229 of 2,234 edges, with
 gaps up to 3.75 m. Independent quantization needs a way to preserve shared
 samples before these profiles can be used for continuous contours.
+
+### Comparing vertical steps against the source
+
+Run this from the repository root with the two example GeoTIFFs. The
+comparison encodes each step directly from the same unrounded float32
+pyramid. It includes all 260×260 samples per tile in the height errors
+and checks every 4×260 overlap. Spline RMS compares both surfaces at
+the 257×257 core vertices. The script also reports the RMS magnitude of
+the difference between their gradients in metres per texel.
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml --bin dem --example profiles
+python3 dem-rs/compare.py --bbox 9.40 47.035 9.68 47.29 \
+  --shape --extra-step 0.59375 --extra-step 1.203125 \
+  "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
+  "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
+```
+
+| Grid (m) | Mode | Mean bytes | RMS (m) | Peak (m) | Spline RMS (m) | Unequal edges |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0.25 | D1 | 47,482 | 0.072 | 0.125 | 0.036 | 0/73 |
+| 0.25 | Balanced | 37,813 | 0.244 | 1.374 | 0.126 | 73/73 |
+| 0.25 | Ultra | 30,433 | 0.430 | 2.584 | 0.204 | 73/73 |
+| 0.25 | Balanced + rim | 38,913 | 0.235 | 1.374 | 0.122 | 0/73 |
+| 0.50 | D1 | 39,575 | 0.144 | 0.250 | 0.072 | 0/73 |
+| 0.50 | Balanced + rim | 30,757 | 0.453 | 2.743 | 0.241 | 0/73 |
+| 0.50 | Shaped | 39,690 | 0.152 | 0.479 | 0.062 | 0/73 |
+| 0.59375 | D1 | 37,684 | 0.171 | 0.297 | 0.086 | 0/73 |
+| 0.75 | D1 | 35,191 | 0.217 | 0.375 | 0.109 | 0/73 |
+| 1.00 | D1 | 32,255 | 0.289 | 0.500 | 0.146 | 0/73 |
+| 1.00 | Shaped | 32,550 | 0.306 | 0.973 | 0.125 | 0/73 |
+| 1.203125 | D1 | 30,434 | 0.348 | 0.602 | 0.177 | 0/73 |
+
+The two extra steps approximate Balanced and Ultra's rates on this sample.
+On 169 Alpine tiles (bounds `9.06 46.92 9.94 47.48`), they averaged
+36,797 and 29,619 bytes versus 36,942 and 29,567 for Balanced and Ultra.
+Both grids kept all 297 shared edges exact.
+
+The experimental rim leaves the outer three rows and columns of each
+finest-level detail band unquantized. Shaping adjusts alternate interior
+samples by the mean rounding error of their four neighbours, with opposite
+sign. The four overlap samples on every side keep ordinary rounding.
+Shaping improves spline RMS here at the expense of higher point errors.
+Only standard D1 with a configurable step is exposed by the builder.
 
 ### Streaming and offline use
 

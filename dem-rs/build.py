@@ -139,13 +139,15 @@ def archive(blobs, lo, hi):
     return header + root + leaf + hashes + data
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def encode_tile(encoder, grid, step):
+    return subprocess.check_output([encoder, str(step)], input=grid.astype("<f4", copy=False).tobytes())
+
+
+def region_args(parser):
     parser.add_argument("--bbox", nargs=4, type=float, required=True,
                         metavar=("WEST", "SOUTH", "EAST", "NORTH"))
     parser.add_argument("--min-zoom", type=int, default=10)
     parser.add_argument("--max-zoom", type=int, default=12)
-    parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("sources", nargs="+")
     args = parser.parse_args()
     w, s, e, n = args.bbox
@@ -159,9 +161,26 @@ def main():
     encoder = target / "release" / "dem"
     if not encoder.is_file():
         parser.error("first run cargo build --offline --release --manifest-path dem-rs/Cargo.toml")
+    return args, encoder
+
+
+def vertical_step(value):
+    step = float(value)
+    if not 0.125 <= step <= 4 or not (step*64).is_integer():
+        raise argparse.ArgumentTypeError("expected 0.125..4 m in increments of 1/64 m")
+    return step
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--step", type=vertical_step, default=0.25,
+                        help="shared vertical grid in metres, multiples of 1/64 (default: 0.25)")
+    args, encoder = region_args(parser)
+    lo, hi = args.min_zoom, args.max_zoom
     blobs = []
     for key, grid in tiles(args.sources, args.bbox, lo, hi):
-        blob = subprocess.check_output([encoder], input=grid.astype("<f4", copy=False).tobytes())
+        blob = encode_tile(encoder, grid, args.step)
         blobs.append((key, blob))
     pack = archive(blobs, lo, hi)
     args.out.write_bytes(pack)
