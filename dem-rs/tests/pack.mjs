@@ -26,10 +26,11 @@ function height(tile, x, y) {
   const {base, step, samples} = slices[tile.index];
   return base + step * samples[260*y+x];
 }
+const byCoord = new Map(tiles.map(t => [t.z + '/' + t.x + '/' + t.y, t]));
 let edges = 0;
 for (const a of tiles) {
   for (const [dx, dy] of [[1,0], [0,1]]) {
-    const b = tiles.find(t => t.z === a.z && t.x === a.x+dx && t.y === a.y+dy);
+    const b = byCoord.get(a.z + '/' + (a.x+dx) + '/' + (a.y+dy));
     if (!b) continue;
     edges++;
     for (let j = 0; j < 260; j++) {
@@ -42,9 +43,13 @@ for (const a of tiles) {
 }
 assert(edges > 0, 'expected at least one pair of adjacent non-flat tiles');
 assert.throws(() => read(bytes.slice(0, -1)));
-for (const index of [0, 9, 13, 14, 32, 48, 64, 84, Number(new DataView(bytes.buffer).getBigUint64(32, true))]) {
+const header = new DataView(bytes.buffer);
+const pages = header.getUint16(14, true);
+const corrupt = [0, 9, 13, 14, 32, 48, 64, header.getUint32(24, true)+4, header.getUint32(32, true)];
+if (pages > 1) corrupt.push(80, 84, 88, 92);
+for (const index of corrupt) {
   const bad = bytes.slice();
   bad[index] ^= 0xff;
   assert.throws(() => read(bad));
 }
-console.log(tiles.length, 'non-flat tiles,', edges, 'edges checked (4 x 260 heights each)');
+console.log(pages, 'pages,', tiles.length, 'non-flat tiles,', edges, 'edges checked (4 x 260 heights each)');

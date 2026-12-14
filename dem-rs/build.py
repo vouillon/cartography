@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a small, lossless DEMPACK1 from local, datum-matched DEMs in metres."""
+"""Build a regional, lossless DEMPACK1 from local, datum-matched DEMs in metres."""
 
 import argparse
 import hashlib
@@ -13,7 +13,9 @@ import numpy as np
 from osgeo import gdal
 
 WORLD = 2 * math.pi * 6378137
-LIMIT = 1024  # One uncompressed 16 KiB leaf, independent of GPU capacity
+LIMIT = 16384  # Resident directory, independent of GPU capacity
+PAGE = 256  # 4 KiB of uncompressed run entries
+MAX_SAMPLES = 32_000_000
 
 
 def tile_id(z, x, y):
@@ -60,24 +62,41 @@ def tiles(paths, bbox, lo, hi):
     x0, y0 = l*256*scale-margin, t*256*scale-margin
     x1, y1 = r*256*scale+margin, b*256*scale+margin
     w, h = x1-x0+1, y1-y0+1
-    if w*h > 32_000_000:
-        raise ValueError("regional mosaic too large, raise --min-zoom")
+    block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // (256*scale)
+    if block < 1:
+        raise ValueError("zoom span too large, raise --min-zoom")
     step = WORLD / (256 * 2**hi)
     # GDAL's bounds describe pixel edges. Centres must land on XYZ vertices.
     edges = ((x0-0.5)*step-WORLD/2, WORLD/2-(y1+0.5)*step,
              (x1+0.5)*step-WORLD/2, WORLD/2-(y0-0.5)*step)
     src = gdal.BuildVRT("", paths, strict=True, VRTNodata="nan")
-    warped = gdal.Warp("", src, format="MEM", dstSRS="EPSG:3857",
+    # For larger grids use one virtual warp. All windows read the same GDAL
+    # blocks, including overlapping halos, so resampling agrees at the seams.
+    small = w*h <= MAX_SAMPLES
+    warped = gdal.Warp("", src, format="MEM" if small else "VRT", dstSRS="EPSG:3857",
                        outputBounds=edges, width=w, height=h, errorThreshold=0,
                        outputType=gdal.GDT_Float32, dstNodata=float("nan"),
                        resampleAlg="lanczos", overviewLevel="NONE")
-    grid = warped.ReadAsArray()
+    if small:
+        block = max(r-l, b-t)
+    for top in range(t, b, block):
+        for left in range(l, r, block):
+            width, height = min(block, r-left), min(block, b-top)
+            pitch = 256*scale
+            grid = warped.ReadAsArray((left-l)*pitch, (top-t)*pitch,
+                                      width*pitch+2*margin+1, height*pitch+2*margin+1)
+            yield from pyramid(grid, left*pitch-margin, top*pitch-margin, bounds, lo)
+
+
+def pyramid(grid, x0, y0, bounds, lo):
     if grid.ndim != 2:
         raise ValueError("expected single-band height rasters")
     for z in reversed(bounds):
         l, t, r, b = bounds[z]
-        for y in range(t, b):
-            for x in range(l, r):
+        # Only the cores assigned to this block, clipped to the requested ROI.
+        margin = 4 * (2**(z-lo)) - 2
+        for y in range(max(t, (y0+margin)//256), min(b, (y0+grid.shape[0]-margin)//256)):
+            for x in range(max(l, (x0+margin)//256), min(r, (x0+grid.shape[1]-margin)//256)):
                 i, j = x*256-x0-2, y*256-y0-2
                 tile = grid[j:j+260, i:i+260]
                 if tile.shape != (260, 260) or not np.isfinite(tile).all():
@@ -89,7 +108,7 @@ def tiles(paths, bbox, lo, hi):
 
 
 def archive(blobs, lo, hi):
-    # One uncompressed leaf for a regional pack. bytes keys compare actual
+    # Deduplicate across all leaves. bytes keys compare actual
     # contents on hash collisions. First occurrence determines data order.
     entries, offsets, data = [], {}, bytearray()
     for key, blob in sorted(blobs):
@@ -107,12 +126,16 @@ def archive(blobs, lo, hi):
         else:
             entries.append([key, 1, ref])
     leaf = b"".join(struct.pack("<IIQ", *e) for e in entries)
-    root = struct.pack("<IIII", entries[0][0], 0, len(leaf), len(entries))
+    root = bytearray()
+    for i in range(0, len(entries), PAGE):
+        count = min(PAGE, len(entries)-i)
+        root.extend(struct.pack("<IIII", entries[i][0], i*16, count*16, count))
+    leaves = 64 + len(root)
     # Flag bit 1 (mask 2): SHA-256/128 keys for the offline store, indexed
     # by first occurrence, once per distinct blob. Keep offsets data-relative.
     hashes = b"".join(hashlib.sha256(blob).digest()[:16] for blob in offsets)
-    header = struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 2, 1,
-                         64, 80, 80+len(leaf)+len(hashes), len(data), len(blobs), len(offsets), 0)
+    header = struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 2, len(root)//16,
+                         64, leaves, leaves+len(leaf)+len(hashes), len(data), len(blobs), len(offsets), 0)
     return header + root + leaf + hashes + data
 
 

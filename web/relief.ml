@@ -233,7 +233,14 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
   let px = size *. Camera.pixels_per_unit cam *. cam.dpr in
   let sx = 2. *. px /. Float.round (cam.width *. cam.dpr)
   and sy = 2. *. px /. Float.round (cam.height *. cam.dpr) in
-  ((fun i -> (float i -. cx) *. sx), fun j -> (cy -. float j) *. sy)
+  let bounds c s =
+    ( max 0 (int_of_float (floor (c -. (1. /. s)))),
+      min (1 lsl z) (int_of_float (ceil (c +. (1. /. s)))) )
+  in
+  ( (fun i -> (float i -. cx) *. sx),
+    (fun j -> (cy -. float j) *. sy),
+    bounds cx sx,
+    bounds cy sy )
 
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
@@ -242,21 +249,28 @@ let visible l frame (cam : Camera.t) =
   let rec select z =
     if z < lo then []
     else
-      let x, y = geometry frame cam z in
-      let tiles =
-        Array.fold_right
-          (fun (tile : Dem_source.tile) acc ->
-            if
-              tile.z = z
-              && x tile.x <. 1.
-              && x (tile.x + 1) >. -1.
-              && y (tile.y + 1) <. 1.
-              && y tile.y >. -1.
-            then tile :: acc
-            else acc)
-          (Dem_source.tiles l.source)
-          []
-      in
+      let _, _, (left, right), (top, bottom) = geometry frame cam z in
+      let level = l.lookup.(z) in
+      let found = ref [] in
+      let add x y index = found := { Dem_source.z; x; y; index } :: !found in
+      (* Probe only the viewport, unless it spans more cells than the
+         entire level (e.g. zoomed far out of a small regional pack). *)
+      if
+        float (right - left) *. float (bottom - top)
+        >. float (Int_tbl.length level)
+      then
+        Int_tbl.iter
+          (fun k i ->
+            let x = k land 32767 and y = k lsr 15 in
+            if left <= x && x < right && top <= y && y < bottom then add x y i)
+          level
+      else
+        for y = top to bottom - 1 do
+          for x = left to right - 1 do
+            Option.iter (add x y) (Int_tbl.find_opt level (key x y))
+          done
+        done;
+      let tiles = !found in
       let distinct =
         List.map (fun (t : Dem_source.tile) -> t.index) tiles
         |> List.sort_uniq compare
@@ -299,36 +313,42 @@ let update t frame cam =
   match t.state with
   | Loading | Empty -> ()
   | Loaded l ->
+      let previous = l.visible in
       l.visible <- visible l frame cam;
-      Array.fill l.wanted 0 (Array.length l.wanted) false;
+      List.iter
+        (fun (v : Dem_source.tile) -> l.wanted.(v.index) <- false)
+        previous;
       List.iter
         (fun (v : Dem_source.tile) -> l.wanted.(v.index) <- true)
         l.visible;
+      List.iter
+        (fun (v : Dem_source.tile) ->
+          if not l.wanted.(v.index) then
+            match l.states.(v.index) with
+            | Queued _ | Failed -> l.states.(v.index) <- Missing
+            | _ -> ())
+        previous;
       let budget = ref 4 and missing = ref [] in
       t.settled <- true;
-      Array.iteri
-        (fun i state ->
-          if l.wanted.(i) then
-            match state with
-            | Queued d when !budget > 0 ->
-                decr budget;
-                upload t.gl l d
-            | Queued _ ->
-                t.settled <- false;
-                t.on_change ()
-            | Pending -> t.settled <- false
-            | Missing ->
-                t.settled <- false;
-                if l.pending < 12 then (
-                  l.states.(i) <- Pending;
-                  l.pending <- l.pending + 1;
-                  missing := i :: !missing)
-            | Resident _ | Failed -> ()
-          else
-            match state with
-            | Queued _ | Failed -> l.states.(i) <- Missing
-            | _ -> ())
-        l.states;
+      List.iter
+        (fun (v : Dem_source.tile) ->
+          let i = v.index in
+          match l.states.(i) with
+          | Queued d when !budget > 0 ->
+              decr budget;
+              upload t.gl l d
+          | Queued _ ->
+              t.settled <- false;
+              t.on_change ()
+          | Pending -> t.settled <- false
+          | Missing ->
+              t.settled <- false;
+              if l.pending < 12 then (
+                l.states.(i) <- Pending;
+                l.pending <- l.pending + 1;
+                missing := i :: !missing)
+          | Resident _ | Failed -> ())
+        l.visible;
       if not (List.is_empty !missing) then
         Dem_source.request l.source ~wanted:(fun i -> l.wanted.(i)) !missing
 
@@ -351,7 +371,7 @@ let draw t frame (cam : Camera.t) =
   match t.state with
   | Loaded ({ visible = first :: _; _ } as l) ->
       let gl = t.gl in
-      let x, y = geometry frame cam first.z in
+      let x, y, _, _ = geometry frame cam first.z in
       let ex, interval =
         match int_of_float cam.zoom with
         | n when n < 9 -> (1.5, 0.)

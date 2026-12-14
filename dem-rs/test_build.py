@@ -2,6 +2,7 @@
 import hashlib
 import struct
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from osgeo import gdal
@@ -23,7 +24,14 @@ class Builder(unittest.TestCase):
         raster.GetRasterBand(1).WriteArray(x-550 + 2*(y-550))
         raster = None
         try:
-            grids = dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10))
+            def read():
+                return dict(tiles([path], (-0.01, -0.01, 0.01, 0.01), 9, 10))
+            grids = read()
+            with patch("build.MAX_SAMPLES", 600**2):
+                windows = read()
+            self.assertEqual(grids.keys(), windows.keys())
+            for key, grid in grids.items():
+                np.testing.assert_array_equal(np.rint(grid*4), np.rint(windows[key]*4))
         finally:
             gdal.Unlink(path)
         self.assertEqual(len(grids), 8)
@@ -36,6 +44,16 @@ class Builder(unittest.TestCase):
                     expected = ((x-2+256*dx) + 2*(y-2+256*dy)) * 2**(10-z)
                     # Compare on the stored grid. GDAL approximates the Lanczos kernel.
                     np.testing.assert_array_equal(np.rint(tile * 4), expected * 4)
+
+    def test_pages(self):
+        blob = bytes([0xd1, 0x40]) + bytes(50)
+        pack = archive([(i*2, blob) for i in range(513)], 0, 5)
+        self.assertEqual(struct.unpack_from("<H", pack, 14), (3,))
+        self.assertEqual(struct.unpack_from("<II", pack, 48), (513, 1))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 80), (512, 4096, 4096, 256))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 96), (1024, 8192, 16, 1))
+        self.assertEqual(pack[120:128], pack[120+8192:128+8192])
+        self.assertEqual(pack[112+513*16+16:], blob)
 
     def test_directory(self):
         self.assertEqual([tile_id(1, x, y) for x, y in [(0,0), (0,1), (1,1), (1,0)]],

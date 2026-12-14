@@ -109,18 +109,27 @@ rights reserved.
   tile's minimum. D1 is lossless on that grid. Four 5/3 levels use horizontal
   then vertical lifting, MED prediction of LL4, and dense or sparse Rice
   coding of detail blocks. The last byte is zero-padded. The builder writes
-  one uncompressed DEMPACK1 leaf in Hilbert order, deduplicates identical
+  uncompressed DEMPACK1 leaves in Hilbert order, deduplicates identical
   blobs and stores constant elevations inline. The example uses a single
   local process per tile for encoding.
-- The regional builder limits the mosaic to 32 million samples and the
-  directory to 1,024 logical tiles. The directory is always resident.
-  The viewer does not yet support multiple leaves, multiple packs,
-  lossy profiles or contour labelling.
+- Larger mosaics use one virtual GDAL warp read in windows of up to 32
+  million samples, including the filter margins. The maximum zoom span
+  is four levels above the minimum. Compressed blobs still fit in RAM.
+  A regional pack has up to 16,384 tiles and 64 leaves of 256 runs each.
+  Each root entry records the leaf's first ID, byte offset relative to the
+  leaf section, byte length and run count. The viewer keeps the complete
+  directory resident (up to 525,376 bytes on disk), and probes the visible
+  coordinates within each level. It opens one pack at a time.
+- A five-page test with the six GLO-30 sources at N46–47 and E008–010,
+  bounds `8.19 46.14 10.80 47.84` and default zooms, produced 1,174 tiles
+  in 53,213,217 bytes. The Steg view took three ranges totalling 128,322
+  bytes. All 2,234 neighbouring pairs of non-flat tiles agreed across the
+  four overlapping rows or columns.
 
 ### Streaming and offline use
 
 The builder sets header flag bit 1 (mask `0x02`), a local extension to
-DEMPACK1. After the leaf and before `data_offset`, each unique blob has a
+DEMPACK1. After the leaves and before `data_offset`, each unique blob has a
 16-byte key (the first 16 bytes of SHA-256, in first-seen order). Blob
 offsets remain relative to `data_offset`. The updated viewer also reads
 older packs without keys. Those packs and servers that ignore HTTP Range

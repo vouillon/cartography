@@ -32,17 +32,26 @@ function directory(buffer) {
   const min = view.getUint8(8), max = view.getUint8(9);
   const data = u64(32), count = u32(48), unique = u32(52);
   const flags = view.getUint8(13), hashed = flags === 2;
-  const hashes = 80 + u32(72), size = data + u64(40);
+  const pages = u16(14), leaves = u64(24), size = data + u64(40);
   const whole = size === buffer.byteLength;
   check((flags === 0 || hashed) && (whole || (hashed && data === buffer.byteLength)));
-  check(min <= max && max <= 15 && u16(10) === 256 && view.getUint8(12) === 2 && u16(14) === 1);
-  check(u64(16) === 64 && u64(24) === 80 && u64(56) === 0);
-  check(count > 0 && count <= 1024 && unique <= count && u32(76) <= count);
-  check(u32(68) === 0 && u32(72) === 16 * u32(76) && data === hashes + (hashed ? 16 * unique : 0) && u32(64) === u32(80));
+  check(min <= max && max <= 15 && u16(10) === 256 && view.getUint8(12) === 2);
+  check(count > 0 && count <= 16384 && unique <= count && pages > 0 && pages <= 64);
+  check(u64(16) === 64 && leaves === 64 + 16 * pages && u64(56) === 0);
+  const hashes = data - (hashed ? 16 * unique : 0);
+  let cursor = leaves;
+  for (let r = 64; r < leaves; r += 16) {
+    const n = u32(r + 12);
+    // Older single-page packs can have up to 1024 entries per leaf.
+    check(n > 0 && n <= 1024 && cursor + 16 * n <= hashes);
+    check(u32(r + 4) === cursor - leaves && u32(r + 8) === 16 * n && u32(r) === u32(cursor));
+    cursor += 16 * n;
+  }
+  check(cursor === hashes && hashes - leaves <= 16 * count);
 
   const tiles = [], blobs = [], seen = new Map();
   let end = (4 ** min - 1) / 3, total = 0, next = data, z = min;
-  for (let p = 80; p < hashes; p += 16) {
+  for (let p = leaves; p < hashes; p += 16) {
     const first = u32(p), run = u32(p + 4), hi = u32(p + 12);
     check(first >= end && run > 0);
     end = first + run;

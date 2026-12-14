@@ -55,10 +55,10 @@ let range url first last =
    splice two different headers. Cache the resulting prefix as one manifest.
    Without content keys, keep the original whole-file offline behaviour. *)
 let load url =
-  (* 64-byte header + 16-byte root, then at most 1024 pairs of 16-byte
+  (* 64-byte header + up to 64 roots, then at most 16384 pairs of 16-byte
      entries and hashes. Each data length occupies 19 bits. *)
-  let max_prefix = 80. +. (1024. *. 32.) in
-  let max_size = max_prefix +. (1024. *. 524287.) in
+  let max_prefix = 64. +. (64. *. 16.) +. (16384. *. 32.) in
+  let max_size = max_prefix +. (16384. *. 524287.) in
   range url 0. 63.
   |> Promise.then_ (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
       if whole then Promise.resolve buf
