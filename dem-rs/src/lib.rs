@@ -10,9 +10,13 @@ const ESC: u32 = 24;
 #[cfg(any(target_arch = "wasm32", test))]
 mod anchors;
 mod encode;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd;
 pub use encode::encode;
 #[cfg(not(target_arch = "wasm32"))]
 pub use encode::profile;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use simd::reconstruct;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -187,7 +191,15 @@ impl Reader<'_> {
                 u32::from_be_bytes(buf)
             }
         };
-        let q = (word << (self.bit % 8)).leading_zeros();
+        let aligned = word << (self.bit % 8);
+        let q = aligned.leading_zeros();
+        // Most codes fit in the same word used to count leading zeros.
+        // Leave truncated tails, long remainders and escapes to take().
+        let bits = q + 1 + k;
+        if tail.len() >= 4 && q < ESC && bits <= 25 {
+            self.bit += bits as usize;
+            return Some((q << k) | ((aligned >> (32 - bits)) & ((1 << k) - 1)));
+        }
         if q >= ESC {
             self.bit += ESC as usize;
             self.take(24)
@@ -281,6 +293,11 @@ pub fn decode(bytes: &[u8], a: &mut [i32; SIZE], out: &mut [u16; SIZE]) -> Optio
     if b.bit.div_ceil(8) != bytes.len() || b.take((bytes.len() * 8 - b.bit) as u32)? != 0 {
         return None;
     }
+    reconstruct(a, out, bias, max)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn reconstruct(a: &mut [i32; SIZE], out: &mut [u16; SIZE], bias: u16, max: u16) -> Option<()> {
     transform(a, true);
     let (mut low, mut high) = (u16::MAX, 0);
     for (q, &v) in out.iter_mut().zip(a.iter()) {

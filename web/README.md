@@ -170,8 +170,21 @@ node dem-rs/bench.mjs web/data/liechtenstein.dempack
 
 Measured on the 48 Liechtenstein tiles, relative to the 0.25 m grid.
 Raw u16 takes 135,200 bytes per tile, or 105,333 on average with gzip.
-One local Node run measured median 1.69 ms and p95 2.00 ms per Wasm decode.
-Contour candidate extraction added a median 1.28 ms and p95 2.10 ms per tile.
+The Wasm build uses SIMD128 by default, like the map decoder. For a
+scalar-only deployment run `SIMD=0 dem-rs/build-wasm.sh`. Both variants
+read short Rice codes directly from the word containing their prefix.
+The SIMD decoder performs four inverse lifts at a time and checks the
+extrema before narrowing to u16. A local Node run with input and output
+copies took 0.605 ms per tile at the median (p95 0.763 ms), compared
+with 1.021 ms scalar and 1.410 ms before either optimization. This excludes
+label extraction. To compare the builds and verify sample and label parity,
+
+```sh
+SIMD=0 dem-rs/build-wasm.sh dem-rs/target/scalar.wasm
+dem-rs/build-wasm.sh
+node dem-rs/tests/decoders.mjs web/data/liechtenstein.dempack \
+  dem-rs/target/scalar.wasm web/data/dem.wasm
+```
 
 | Profile (HL1/LH1/HH1) | Mean bytes | RMS error | Max error | Unequal edges | Max gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
