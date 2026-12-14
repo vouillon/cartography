@@ -72,6 +72,9 @@ val large_parking : area_m2:float -> lat:int -> bool
 (** An area of [area_m2] square Mercator metres at the latitude [lat] (1e-7
     degrees) covers at least {!unnamed_parking_m2} on the ground. *)
 
+val label_text : cat:int -> name:string -> (String.t * string) list -> string
+(** Name with elevation for saddles and peaks *)
+
 val group_zoom : int -> float
 (** The zoom a group shows from: 14, 15.5, 17. *)
 

@@ -112,6 +112,8 @@ module Geom = struct
 end
 
 let parking = Poi_style.index "parking"
+let building_cls = Label_style.index "building"
+let landuse_cls = Label_style.index "landuse"
 
 let set_row out ~cat ~named ~text ~osm_type ~osm_id ~lon ~lat
     ~box:(x0, y0, x1, y1) ~area =
@@ -185,9 +187,13 @@ let nodes (t : Build.tables) =
              end;
              if cat >= 0 && (not place) && not small then
                let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
-               set_row out ~cat ~named
-                 ~text:(Option.value text ~default:"")
-                 ~osm_type:0 ~osm_id:(Slice.get osm_id_c row) ~lon ~lat
+               let text =
+                 Poi_style.label_text ~cat
+                   ~name:(Option.value text ~default:"")
+                   tags
+               in
+               set_row out ~cat ~named ~text ~osm_type:0
+                 ~osm_id:(Slice.get osm_id_c row) ~lon ~lat
                  ~box:(lon, lat, lon, lat) ~area:0.
            end)
   |> Q.select row_cols
@@ -232,7 +238,11 @@ let areas (t : Build.tables) =
                named
                &&
                let sc = style_class row in
-               sc >= 0 && Option.is_some (Label_style.area_class sc)
+               sc >= 0
+               &&
+               match Label_style.area_class sc with
+               | Some c -> c <> building_cls && c <> landuse_cls
+               | None -> false
              in
              let labelled = cat >= 0 && labelled () in
              if labelled then lc.labelled <- lc.labelled + 1;
@@ -257,10 +267,13 @@ let areas (t : Build.tables) =
                      | "relation" -> 2
                      | _ -> 1
                    in
-                   set_row out ~cat ~named
-                     ~text:(Option.value text ~default:"")
-                     ~osm_type ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y
-                     ~box ~area
+                   let text =
+                     Poi_style.label_text ~cat
+                       ~name:(Option.value text ~default:"")
+                       tags
+                   in
+                   set_row out ~cat ~named ~text ~osm_type
+                     ~osm_id:(Slice.get osm_id_c row) ~lon:x ~lat:y ~box ~area
            end)
   |> Q.select row_cols
 

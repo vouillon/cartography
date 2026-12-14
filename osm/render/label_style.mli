@@ -58,13 +58,17 @@ val area_class : int -> int option
 val line_class : int -> int option
 (** The label class of a line of a {!Style} class (roads, rivers, streams). *)
 
-val text : cls:int -> Style.tags -> string option
+val housenumber_class : (String.t * 'a) list -> int option
+(** The label class of a house number. *)
+
+val text : ?lang:string -> cls:int -> Style.tags -> string option
 (** The text of a label of class [cls] for an element's tags: [name], or for
     major roads [ref] when present (motorways: [ref] first; trunks: [name]
     first). [None] when empty or not valid UTF-8. Leading and trailing blanks
     removed; [;]-separated refs keep their first value. *)
 
 val compile_text :
+  ?lang:string ->
   keys:Engine.Slice.String_list_codes.codes ->
   values:Engine.Slice.String_list_codes.codes ->
   cls:int ->

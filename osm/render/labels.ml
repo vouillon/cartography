@@ -342,17 +342,24 @@ let places (t : Build.tables) =
            let vals_c = Batch.column b Pt.tag_values in
            let kc = Slice.String_list_codes.of_slice keys_c in
            let k_place = Slice.String_list_codes.find_code kc "place" in
+           let k_natural = Slice.String_list_codes.find_code kc "natural" in
            let k_name = Slice.String_list_codes.find_code kc "name" in
+           let k_int_name = Slice.String_list_codes.find_code kc "int_name" in
            fun row out ->
-             if k_place >= 0 && k_name >= 0 then
+             if
+               (k_place >= 0 || k_natural >= 0)
+               && (k_name >= 0 || k_int_name >= 0)
+             then
                let k0 = Slice.String_list_codes.row_start kc row
                and k1 = Slice.String_list_codes.row_end kc row in
-               let rec scan j hp hn =
-                 if hp && hn then true
+               let rec scan j hk ht =
+                 if hk && ht then true
                  else if j = k1 then false
                  else
                    let c = Slice.String_list_codes.code kc j in
-                   scan (j + 1) (hp || c = k_place) (hn || c = k_name)
+                   scan (j + 1)
+                     (hk || c = k_place || c = k_natural)
+                     (ht || c = k_name || c = k_int_name)
                in
                if scan k0 false false then
                  let tags =
@@ -944,6 +951,122 @@ let chains ways places =
   in
   Q.union [ singletons; joined ] |> finish
 
+let housenumber_cls = Label_style.index "housenumber"
+let motorway_junction_cls = Label_style.index "motorway_junction"
+
+let fixed_point_labels (t : Build.tables) =
+  let hn_c = Label_style.classes.(housenumber_cls) in
+  let mj_c = Label_style.classes.(motorway_junction_cls) in
+  let module Pt = F.Points in
+  let nodes =
+    Q.scan t.points
+    |> Q.flat_map_batch ~at_most_one:true "fixed_pt_label" Label.def
+         [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b ->
+           let osm_id_c = Batch.column b Pt.osm_id
+           and lon_c = Batch.column b Pt.lon
+           and lat_c = Batch.column b Pt.lat in
+           let kc =
+             Slice.String_list_codes.of_slice (Batch.column b Pt.tag_keys)
+           and vc =
+             Slice.String_list_codes.of_slice (Batch.column b Pt.tag_values)
+           in
+           let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
+           let k_hw = Slice.String_list_codes.find_code kc "highway" in
+           let v_mj =
+             Slice.String_list_codes.find_code vc "motorway_junction"
+           in
+           let text_of = Label_style.compile_text ~keys:kc ~values:vc in
+           fun row out ->
+             let k0 = Slice.String_list_codes.row_start kc row
+             and k1 = Slice.String_list_codes.row_end kc row in
+             let v0 = Slice.String_list_codes.row_start vc row in
+             let is_mj = ref false and has_hn = ref false in
+             if k_hn >= 0 || (k_hw >= 0 && v_mj >= 0) then
+               for j = k0 to k1 - 1 do
+                 let k = Slice.String_list_codes.code kc j in
+                 if
+                   k = k_hw && v_mj >= 0
+                   && Slice.String_list_codes.code vc (v0 + (j - k0)) = v_mj
+                 then is_mj := true
+                 else if k = k_hn then has_hn := true
+               done;
+             let emit_pt cls (c : Label_style.t) =
+               match text_of ~cls row with
+               | None -> ()
+               | Some text ->
+                   emit out ~cls ~priority:c.base ~min_zoom:c.min_zoom
+                     ~max_zoom:c.max_zoom ~text ~osm_type:0
+                     ~osm_id:(Slice.get osm_id_c row)
+                     ~lons:[| Slice.get lon_c row |]
+                     ~lats:[| Slice.get lat_c row |]
+             in
+             if !is_mj then emit_pt motorway_junction_cls mj_c
+             else if !has_hn then emit_pt housenumber_cls hn_c)
+    |> finish
+  in
+  let polys =
+    Q.scan t.polygons
+    |> Q.flat_map_batch ~at_most_one:true "hn_poly" Label.def
+         [
+           P.osm_type;
+           P.osm_id;
+           P.lons;
+           P.lats;
+           P.rings;
+           P.polygons;
+           P.tag_keys;
+           P.tag_values;
+         ] (fun b ->
+           let osm_type_c = Batch.column b P.osm_type
+           and osm_id_c = Batch.column b P.osm_id in
+           let lons_c = Batch.column b P.lons
+           and lats_c = Batch.column b P.lats
+           and rings_c = Batch.column b P.rings
+           and polygons_c = Batch.column b P.polygons in
+           let kc = Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+           and vc =
+             Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
+           in
+           let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
+           let k_name = Slice.String_list_codes.find_code kc "name" in
+           let text_of = Label_style.compile_text ~keys:kc ~values:vc in
+           fun row out ->
+             if k_hn >= 0 then
+               match text_of ~cls:housenumber_cls row with
+               | None -> ()
+               | Some text -> (
+                   (* Skip polygons that already have a name label. *)
+                   let k0 = Slice.String_list_codes.row_start kc row
+                   and k1 = Slice.String_list_codes.row_end kc row in
+                   let rec has_name j =
+                     if j = k1 then false
+                     else if Slice.String_list_codes.code kc j = k_name then
+                       true
+                     else has_name (j + 1)
+                   in
+                   if k_name < 0 || not (has_name k0) then
+                     match
+                       area_anchor
+                         (Slice.get_int_array lons_c row)
+                         (Slice.get_int_array lats_c row)
+                         (Slice.get_int_array rings_c row)
+                         (Slice.get_int_array polygons_c row)
+                     with
+                     | None -> ()
+                     | Some (x, y, _) ->
+                         let osm_type =
+                           match Slice.get osm_type_c row with
+                           | "relation" -> 2
+                           | _ -> 1
+                         in
+                         emit out ~cls:housenumber_cls ~priority:hn_c.base
+                           ~min_zoom:hn_c.min_zoom ~max_zoom:hn_c.max_zoom ~text
+                           ~osm_type ~osm_id:(Slice.get osm_id_c row)
+                           ~lons:[| x |] ~lats:[| y |]))
+    |> finish
+  in
+  Q.union [ nodes; polys ] |> finish
+
 (* ---- All of them ---- *)
 
 let ways_path = "render/label_ways"
@@ -981,9 +1104,12 @@ let materialize db (t : Build.tables) =
   Db.materialize ~unique:[ Line_merge.Place.way ] db chains_path
     (Line_merge.places lines |> Q.order_by [ Line_merge.Place.way ]);
   let places_t = Db.table db chains_path ~def:Line_merge.Place.def in
-  let p = places t and a = areas t and c = chains ways places_t in
+  let p = places t
+  and f = fixed_point_labels t
+  and a = areas t
+  and c = chains ways places_t in
   Db.materialize db labels_path
-    (Q.union [ p; a; c ]
+    (Q.union [ p; f; a; c ]
     |> Q.bind Label.def
     |> Q.order_by [ Label.hilbert; Label.osm_type; Label.osm_id ]);
   Build.clear_polygon_classes ();

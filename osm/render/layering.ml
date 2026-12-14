@@ -1,6 +1,7 @@
 let min (a : int) (b : int) = if a <= b then a else b
 let max (a : int) (b : int) = if a >= b then a else b
-let levels = 3
+let levels = 4
+let underpass_level = 3
 let oneway_bit = 4
 let buckets = 8
 let step = 50
@@ -15,6 +16,7 @@ let layered_names =
     "minor";
     "pedestrian";
     "service";
+    "service_minor";
     "footway";
     "cycleway";
     "track";
@@ -73,7 +75,7 @@ let level c tags =
       | None -> false
     in
     let l = match layer with Some l -> l | None -> if bridge then 1 else 0 in
-    max 0 (min (levels - 1) l)
+    if l < 0 then underpass_level else min 2 l
 
 let bucket c tags = level c tags + if oneway c tags <> 0 then oneway_bit else 0
 
@@ -203,7 +205,7 @@ let compile ~keys:kc ~values:vc =
         | Some l -> l
         | None -> if !bv >= 0 && !bv <> d.v_no then 1 else 0
       in
-      max 0 (min (levels - 1) l)
+      if l < 0 then underpass_level else min 2 l
   in
   let bucket_row c row =
     level_row c row + if oneway_row c row <> 0 then oneway_bit else 0
@@ -236,18 +238,33 @@ let tier_bucket ~max_zoom b =
   let level = b land 3 in
   let level =
     if max_zoom <=. casing_zoom then 0
-    else if max_zoom <=. stack_zoom then min level 1
+    else if max_zoom <=. stack_zoom then
+      if level = underpass_level then 0 else min level 1
     else level
   in
   oneway lor level
 
-(* Bridges: a darker casing, as OSM Carto's (its bridges have a black one). *)
+(* Bridges: a darker casing, as OSM Carto's (its bridges have a black one). For
+   layered classes without a casing of their own (paths, tracks, rails), synthesize
+   a dark bridge edge and a light deck under the inline at level > 0. *)
 let darker (k : Map_format.Map_pack.colour) =
   { k with r = k.r *. 0.55; g = k.g *. 0.55; b = k.b *. 0.55 }
+
+let bridge_casing : Map_format.Map_pack.colour =
+  { r = 0.27; g = 0.27; b = 0.27; a = 1. }
+
+let bridge_deck : Map_format.Map_pack.colour =
+  { r = 0.94; g = 0.94; b = 0.94; a = 1. }
 
 let layers () =
   Style.classes |> Array.to_list
   |> List.mapi (fun c (cls : Style.style_class) ->
+      let has_casing =
+        List.exists
+          (fun (l : Style.layer) ->
+            match l.pass with Casing -> true | _ -> false)
+          cls.layers
+      in
       let bs =
         if not (layered c) then [ 0 ]
         else
@@ -257,29 +274,59 @@ let layers () =
       in
       List.concat_map
         (fun b ->
-          List.filter_map
+          let level = b land 3 and oneway = b land oneway_bit <> 0 in
+          let signed_level = if level = underpass_level then -1 else level in
+          let is_bridge = signed_level > 0 in
+          let z_offset = if layered c then (signed_level + 1) * step else 0 in
+          List.concat_map
             (fun (l : Style.layer) ->
-              let level = b land 3 and oneway = b land oneway_bit <> 0 in
               if (match l.pass with Arrows -> true | _ -> false) && not oneway
-              then None
+              then []
               else
-                let paint =
-                  if
-                    (match l.pass with Casing -> true | _ -> false)
-                    && level > 0
-                  then { l.paint with colour = darker l.paint.colour }
-                  else l.paint
-                in
-                Some
+                let make ~pass ~z ~paint =
                   {
                     Map_format.Map_manifest.cls = c;
                     bucket = b;
                     kind =
-                      (match l.pass with Fill -> Triangles | _ -> Segments);
-                    pass = l.pass;
-                    z = l.z + (level * step);
+                      (match pass with
+                      | Map_format.Map_pack.Fill -> Triangles
+                      | _ -> Segments);
+                    pass;
+                    z;
                     paint;
-                  })
+                  }
+                in
+                let z = l.z + z_offset in
+                match l.pass with
+                | Inline when is_bridge && not has_casing ->
+                    let min_zoom = Float.max 13. l.paint.min_zoom in
+                    let casing =
+                      {
+                        l.paint with
+                        colour = bridge_casing;
+                        extra_px = l.paint.extra_px +. 3.5;
+                        min_zoom;
+                      }
+                    in
+                    let deck =
+                      {
+                        l.paint with
+                        colour = bridge_deck;
+                        extra_px = l.paint.extra_px +. 1.5;
+                        min_zoom;
+                      }
+                    in
+                    [
+                      make ~pass:Casing ~z:(z - 2) ~paint:casing;
+                      make ~pass:Casing ~z:(z - 1) ~paint:deck;
+                      make ~pass:Inline ~z ~paint:l.paint;
+                    ]
+                | Casing when is_bridge ->
+                    let paint =
+                      { l.paint with colour = darker l.paint.colour }
+                    in
+                    [ make ~pass:Casing ~z ~paint ]
+                | pass -> [ make ~pass ~z ~paint:l.paint ])
             cls.layers)
         bs)
   |> List.concat

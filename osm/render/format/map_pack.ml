@@ -212,9 +212,14 @@ let check ?(indices = true) t =
       | _ ->
           fail "batch %d: pass %s does not match its kind" i (pass_name b.pass));
       match b.pass with
-      | Inline -> Int_tbl.replace seen_inline b.cls ()
-      | Casing when Int_tbl.mem seen_inline b.cls ->
-          fail "batch %d: casing of class %d after its inline" i b.cls
+      | Inline -> Int_tbl.replace seen_inline b.cls b.z
+      | Casing -> (
+          match Int_tbl.find_opt seen_inline b.cls with
+          | Some iz when b.z - iz < 20 ->
+              fail
+                "batch %d: casing of class %d after its inline (z %d after %d)"
+                i b.cls b.z iz
+          | _ -> ())
       | _ -> ())
     t.batches
 

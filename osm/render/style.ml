@@ -52,7 +52,8 @@ let any ps = Any ps
 let all ps = All ps
 let not_ p = Not p
 let int_tag key ~low ~high = Int_tag (key, low, high)
-let in_tunnel = is "tunnel" [ "yes"; "culvert" ]
+let in_tunnel = is "tunnel" [ "yes"; "culvert"; "building_passage" ]
+let minor_service = is "service" [ "parking_aisle"; "driveway" ]
 
 (* ---- Paints ---- *)
 
@@ -136,16 +137,21 @@ let rails =
    rivers, boundaries and the coastline at every zoom.
 
    Colours mostly follow OSM Carto, some from the old Cairo renderer (osm_display.ml).
-   z: landuse 10..18, water 20..25, tunnels 26..29, pedestrian areas 30, buildings 40,
-   paths 50, road casings 60, road inlines and arrows 70, rail 80, boundaries 90,
-   coastline 95. Buildings fade in over half a zoom level (fill from 14, outline from
-   16) instead of popping. *)
+   z: landuse 10..18, water 20..26, tunnels 26..29, pedestrian areas 30, buildings 40,
+   paths/aeroways/cliffs 50..55, road casings 60, road inlines and arrows 70, rail/aerialway
+   80..82, boundaries 139..141, coastline 145. Buildings fade in over half a zoom level
+   (fill from 14, outline from 16) instead of popping. *)
 
 let class_defs =
   [|
     (* Areas, most specific first. *)
     area "building"
-      (all [ has "building" ])
+      (all
+         [
+           has "building";
+           not_ (is "location" [ "underground" ]);
+           not_ (int_tag "layer" ~low:min_int ~high:(-1));
+         ])
       [
         fill ~min_zoom:14. ~fade:14.5 ~z:40 (hex 0xd9d0c9);
         stroke ~pass:Outline ~min_zoom:16. ~fade:16.5 ~z:41 (hex 0xb9a99c)
@@ -162,9 +168,18 @@ let class_defs =
            is "waterway" [ "riverbank"; "dock"; "canal" ];
          ])
       [ fill ~z:20 (hex 0xaad3df) ];
+    area "wetland"
+      (is "natural" [ "wetland"; "mud"; "shoal" ])
+      [ fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8) ];
     area "pier"
       (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ])
       [ fill ~z:22 (hex 0xe6e1da) ];
+    area "bridge_deck"
+      (is "man_made" [ "bridge" ])
+      [
+        fill ~min_zoom:13. ~z:35 (hex 0xb8b8b8);
+        stroke ~pass:Outline ~min_zoom:15. ~z:36 (hex 0x777777) (pixels 1.);
+      ];
     area "pedestrian_area"
       (any
          [
@@ -191,6 +206,7 @@ let class_defs =
            is "leisure"
              [ "park"; "garden"; "playground"; "dog_park"; "golf_course" ];
            is "landuse" [ "recreation_ground"; "cemetery"; "village_green" ];
+           is "amenity" [ "grave_yard" ];
          ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xc8facc) ];
     area "grass"
@@ -209,6 +225,9 @@ let class_defs =
     area "glacier"
       (is "natural" [ "glacier" ])
       [ fill ~min_zoom:10. ~z:14 (hex 0xddecec) ];
+    area "aerodrome"
+      (is "aeroway" [ "aerodrome"; "apron"; "helipad" ])
+      [ fill ~min_zoom:10. ~z:11 (hex 0xe9e7e2) ];
     area "farmland"
       (is "landuse"
          [
@@ -238,24 +257,34 @@ let class_defs =
            "garages";
          ])
       [ fill ~min_zoom:10. ~z:10 (hex 0xebdbe8) ];
-    (* Boundaries are areas (relations) drawn by their rings only: never filled. *)
+    area "military"
+      (is "landuse" [ "military" ])
+      [ fill ~min_zoom:10. ~z:11 (hex 0xf5d7d7) ];
+    (* Boundaries and protected areas are drawn by their rings only: never filled. *)
+    area "protected_area"
+      (any
+         [
+           is "boundary" [ "national_park"; "protected_area" ];
+           is "leisure" [ "nature_reserve" ];
+         ])
+      [ stroke ~pass:Outline ~min_zoom:10. ~z:139 (hex 0x4ca64c) (pixels 1.5) ];
     area "admin_boundary"
       (all
          [
            is "boundary" [ "administrative" ];
            int_tag "admin_level" ~low:2 ~high:4;
          ])
-      [ stroke ~pass:Outline ~z:91 (hex 0xa77ca9) (pixels 2.) ];
+      [ stroke ~pass:Outline ~z:141 (hex 0xa77ca9) (pixels 2.) ];
     area "admin_local"
       (all
          [
            is "boundary" [ "administrative" ];
            int_tag "admin_level" ~low:5 ~high:8;
          ])
-      [ stroke ~pass:Outline ~min_zoom:12. ~z:90 (hex 0xc3a6c4) (pixels 1.) ];
+      [ stroke ~pass:Outline ~min_zoom:12. ~z:140 (hex 0xc3a6c4) (pixels 1.) ];
     (* Lines. Vehicle roads in tunnels are drawn faded (a light casing and a pale
        inline), major and minor roads apart, under buildings (z 26 to 29); railways in
-       tunnels muted; other tunnels (footways) are not drawn. *)
+       tunnels muted; other tunnels (footways, culverts) are not drawn. *)
     line "tunnel_major"
       (all [ in_tunnel; is "highway" major_roads ])
       [
@@ -293,6 +322,13 @@ let class_defs =
     road "pedestrian" ~rank:1 ~values:[ "pedestrian" ] ~m:6. ~min_px:0.8
       ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xdddde8)
       ~casing:(hex 0xa5a5a5) ();
+    line "service_minor"
+      (all [ is "highway" [ "service" ]; minor_service; not_ in_tunnel ])
+      [
+        stroke ~pass:Casing ~min_zoom:15. ~extra_px:2. ~z:60 (hex 0xb5b5b5)
+          (metres 3.5 ~min_px:0.6);
+        stroke ~min_zoom:15. ~z:70 (hex 0xffffff) (metres 3.5 ~min_px:0.6);
+      ];
     road "service" ~rank:0 ~values:[ "service" ] ~m:5. ~min_px:0.6
       ~casing_zoom:14. ~min_zoom:13. ~colour:(hex 0xffffff)
       ~casing:(hex 0xb5b5b5) ();
@@ -331,17 +367,49 @@ let class_defs =
           (metres 2.5 ~min_px:1.2 ~max_px:5.);
       ];
     line "river"
-      (is "waterway" [ "river"; "canal" ])
+      (all [ is "waterway" [ "river"; "canal" ]; not_ in_tunnel ])
       [ stroke ~z:24 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
     line "stream"
-      (is "waterway" [ "stream"; "ditch"; "drain" ])
+      (all [ is "waterway" [ "stream"; "ditch"; "drain" ]; not_ in_tunnel ])
       [
         stroke ~min_zoom:12. ~z:25 (hex 0xaad3df)
           (metres 2. ~min_px:0.7 ~max_px:6.);
       ];
+    line "dam"
+      (is "waterway" [ "dam"; "weir" ])
+      [
+        stroke ~min_zoom:13. ~z:26 (hex 0x888888)
+          (metres 3. ~min_px:1. ~max_px:6.);
+      ];
+    line "runway"
+      (is "aeroway" [ "runway" ])
+      [
+        stroke ~min_zoom:10. ~z:55 (hex 0xbbbbcc)
+          (metres 45. ~min_px:2. ~max_px:40.);
+      ];
+    line "taxiway"
+      (is "aeroway" [ "taxiway" ])
+      [
+        stroke ~min_zoom:12. ~z:54 (hex 0xbbbbcc)
+          (metres 15. ~min_px:1. ~max_px:20.);
+      ];
+    line "aerialway"
+      (is "aerialway"
+         [ "cable_car"; "gondola"; "chair_lift"; "mixed_lift"; "drag_lift" ])
+      [ stroke ~min_zoom:12. ~z:82 (hex 0x555555) (pixels 1.2) ];
+    line "pier_line"
+      (is "man_made" [ "pier"; "breakwater"; "groyne" ])
+      [
+        stroke ~min_zoom:13. ~z:23 (hex 0xe6e1da)
+          (metres 3. ~min_px:1. ~max_px:8.);
+      ];
+    line "ferry" (is "route" [ "ferry" ])
+      [ stroke ~min_zoom:10. ~z:23 (hex 0x6666aa) (pixels 1.2) ];
+    line "cliff" (is "natural" [ "cliff" ])
+      [ stroke ~min_zoom:13. ~z:54 (hex 0x888888) (pixels 1.5) ];
     line "coastline"
       (is "natural" [ "coastline" ])
-      [ stroke ~z:95 (hex 0x4a7fae) (pixels 1.5) ];
+      [ stroke ~z:145 (hex 0x4a7fae) (pixels 1.5) ];
     (* The sea pieces of geometry/sea (tagged natural=sea), under everything. *)
     area "sea" (is "natural" [ "sea" ]) [ fill ~z:5 (hex 0xaad3df) ];
   |]
@@ -429,10 +497,18 @@ let build_line_classifier kc vc =
   let k_hw = C.find_code kc "highway" in
   let k_rw = C.find_code kc "railway" in
   let k_ww = C.find_code kc "waterway" in
+  let k_aero = C.find_code kc "aeroway" in
+  let k_aerial = C.find_code kc "aerialway" in
+  let k_mm = C.find_code kc "man_made" in
+  let k_route = C.find_code kc "route" in
   let k_nat = C.find_code kc "natural" in
   let k_tun = C.find_code kc "tunnel" in
+  let k_svc = C.find_code kc "service" in
   let v_yes = C.find_code vc "yes" in
   let v_culvert = C.find_code vc "culvert" in
+  let v_bldg_pass = C.find_code vc "building_passage" in
+  let v_parking_aisle = C.find_code vc "parking_aisle" in
+  let v_driveway = C.find_code vc "driveway" in
   let make_val_map key extra =
     let vals = collect_values Line key in
     let pairs =
@@ -448,25 +524,53 @@ let build_line_classifier kc vc =
     make_int_map pairs
   in
   let hw_normal = make_val_map "highway" [] in
+  let hw_service_minor =
+    make_val_map "highway" [ ("service", "parking_aisle") ]
+  in
   let hw_tunnel = make_val_map "highway" [ ("tunnel", "yes") ] in
   let rw_normal = make_val_map "railway" [] in
   let rw_tunnel = make_val_map "railway" [ ("tunnel", "yes") ] in
-  let ww_map = make_val_map "waterway" [] in
+  let ww_normal = make_val_map "waterway" [] in
+  let ww_tunnel = make_val_map "waterway" [ ("tunnel", "yes") ] in
+  let aero_map = make_val_map "aeroway" [] in
+  let aerial_map = make_val_map "aerialway" [] in
+  let mm_map = make_val_map "man_made" [] in
+  let route_map = make_val_map "route" [] in
   let nat_map = make_val_map "natural" [] in
   fun kc vc k0 v0 len ->
     let v_hw = ref (-1) and v_rw = ref (-1) and v_ww = ref (-1) in
-    let v_nat = ref (-1) and v_tun = ref (-1) in
+    let v_aero = ref (-1) and v_aerial = ref (-1) and v_mm = ref (-1) in
+    let v_route = ref (-1) and v_nat = ref (-1) and v_tun = ref (-1) in
+    let v_svc = ref (-1) in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
       else if k = k_tun then (if !v_tun < 0 then v_tun := C.code vc (v0 + j))
+      else if k = k_svc then (if !v_svc < 0 then v_svc := C.code vc (v0 + j))
       else if k = k_rw then (if !v_rw < 0 then v_rw := C.code vc (v0 + j))
       else if k = k_ww then (if !v_ww < 0 then v_ww := C.code vc (v0 + j))
+      else if k = k_aero then (if !v_aero < 0 then v_aero := C.code vc (v0 + j))
+      else if k = k_aerial then (
+        if !v_aerial < 0 then v_aerial := C.code vc (v0 + j))
+      else if k = k_mm then (if !v_mm < 0 then v_mm := C.code vc (v0 + j))
+      else if k = k_route then (
+        if !v_route < 0 then v_route := C.code vc (v0 + j))
       else if k = k_nat then if !v_nat < 0 then v_nat := C.code vc (v0 + j)
     done;
-    let tun = !v_tun >= 0 && (!v_tun = v_yes || !v_tun = v_culvert) in
+    let tun =
+      !v_tun >= 0
+      && (!v_tun = v_yes || !v_tun = v_culvert || !v_tun = v_bldg_pass)
+    in
     let r =
-      if !v_hw >= 0 then map_find (if tun then hw_tunnel else hw_normal) !v_hw
+      if !v_hw >= 0 then
+        let tbl =
+          if tun then hw_tunnel
+          else if
+            !v_svc >= 0 && (!v_svc = v_parking_aisle || !v_svc = v_driveway)
+          then hw_service_minor
+          else hw_normal
+        in
+        map_find tbl !v_hw
       else -1
     in
     if r >= 0 then r
@@ -477,14 +581,37 @@ let build_line_classifier kc vc =
       in
       if r >= 0 then r
       else
-        let r = if !v_ww >= 0 then map_find ww_map !v_ww else -1 in
+        let r =
+          if !v_ww >= 0 then
+            map_find (if tun then ww_tunnel else ww_normal) !v_ww
+          else -1
+        in
         if r >= 0 then r
-        else if !v_nat >= 0 then map_find nat_map !v_nat
-        else -1
+        else
+          let r = if !v_aero >= 0 then map_find aero_map !v_aero else -1 in
+          if r >= 0 then r
+          else
+            let r =
+              if !v_aerial >= 0 then map_find aerial_map !v_aerial else -1
+            in
+            if r >= 0 then r
+            else
+              let r = if !v_mm >= 0 then map_find mm_map !v_mm else -1 in
+              if r >= 0 then r
+              else
+                let r =
+                  if !v_route >= 0 then map_find route_map !v_route else -1
+                in
+                if r >= 0 then r
+                else if !v_nat >= 0 then map_find nat_map !v_nat
+                else -1
 
 let build_area_classifier kc vc =
   let v_no = C.find_code vc "no" in
   let k_building = C.find_code kc "building" in
+  let k_location = C.find_code kc "location" in
+  let v_underground = C.find_code vc "underground" in
+  let k_layer = C.find_code kc "layer" in
   let v_admin = C.find_code vc "administrative" in
   let key_info : (int ref * int Int_tbl.t) String_tbl.t =
     String_tbl.create 32
@@ -522,6 +649,13 @@ let build_area_classifier kc vc =
         ] ->
         admin_rules := (cls, low, high) :: !admin_rules;
         if cls < !cls_admin_min then cls_admin_min := cls
+    | All
+        [
+          Has "building";
+          Not (Is ("location", [ "underground" ]));
+          Not (Int_tag ("layer", _, -1));
+        ] ->
+        register cls (Has "building")
     | _ ->
         invalid_arg
           "Style.build_area_classifier: unsupported area predicate shape"
@@ -536,6 +670,7 @@ let build_area_classifier kc vc =
   let slots_vmaps = ref [ empty_int_map ] in
   let key_pairs = ref [] in
   let next_slot = ref 1 in
+  let slot_boundary = ref (-1) in
   String_tbl.iter
     (fun k (has_cls, vtbl) ->
       if not (String.equal k "building") then
@@ -543,6 +678,7 @@ let build_area_classifier kc vc =
         if kcode >= 0 then begin
           let slot = !next_slot in
           incr next_slot;
+          if String.equal k "boundary" then slot_boundary := slot;
           key_pairs := (kcode, slot) :: !key_pairs;
           slots_has := !has_cls :: !slots_has;
           let vpairs =
@@ -552,16 +688,18 @@ let build_area_classifier kc vc =
         end)
     key_info;
   let slot_boundary =
-    let kcode = C.find_code kc "boundary" in
-    if kcode >= 0 && v_admin >= 0 && Array.length admin_rules > 0 then begin
-      let slot = !next_slot in
-      incr next_slot;
-      key_pairs := (kcode, slot) :: !key_pairs;
-      slots_has := max_int :: !slots_has;
-      slots_vmaps := empty_int_map :: !slots_vmaps;
-      slot
-    end
-    else -1
+    if !slot_boundary >= 0 then !slot_boundary
+    else
+      let kcode = C.find_code kc "boundary" in
+      if kcode >= 0 && v_admin >= 0 && Array.length admin_rules > 0 then begin
+        let slot = !next_slot in
+        incr next_slot;
+        key_pairs := (kcode, slot) :: !key_pairs;
+        slots_has := max_int :: !slots_has;
+        slots_vmaps := empty_int_map :: !slots_vmaps;
+        slot
+      end
+      else -1
   in
   let slot_admin_level =
     let kcode = C.find_code kc "admin_level" in
@@ -586,20 +724,24 @@ let build_area_classifier kc vc =
   fun kc vc k0 v0 len ->
     let best = ref max_int in
     let seen = ref 0 in
+    let has_building = ref false in
+    let underground = ref false in
+    let layer_code = ref (-1) in
     let has_admin = ref false in
     let admin_lv_code = ref (-1) in
-    let j = ref 0 in
-    while !j < len do
-      let idx = !j in
+    for idx = 0 to len - 1 do
       let k = C.code kc (k0 + idx) in
       if k = k_building then
         begin if !seen land 1 = 0 then begin
           seen := !seen lor 1;
-          if C.code vc (v0 + idx) <> v_no then begin
-            best := has_building_cls;
-            if has_building_cls = 0 then j := len
-          end
+          if C.code vc (v0 + idx) <> v_no then has_building := true
         end
+        end
+      else if k = k_location then
+        begin if C.code vc (v0 + idx) = v_underground then underground := true
+        end
+      else if k = k_layer then
+        begin if !layer_code < 0 then layer_code := C.code vc (v0 + idx)
         end
       else begin
         let slot = map_find key_map k in
@@ -608,9 +750,9 @@ let build_area_classifier kc vc =
           if !seen land bit = 0 then begin
             seen := !seen lor bit;
             let v = C.code vc (v0 + idx) in
-            if slot = slot_boundary then (if v = v_admin then has_admin := true)
-            else if slot = slot_admin_level then admin_lv_code := v
+            if slot = slot_admin_level then admin_lv_code := v
             else begin
+              if slot = slot_boundary && v = v_admin then has_admin := true;
               let hc = Array.unsafe_get slot_has_cls slot in
               if hc < !best && v <> v_no then best := hc;
               let vm = Array.unsafe_get slot_val_maps slot in
@@ -620,9 +762,17 @@ let build_area_classifier kc vc =
             end
           end
         end
-      end;
-      j := !j + 1
+      end
     done;
+    (if !has_building && (not !underground) && has_building_cls < !best then
+       let ok =
+         if !layer_code < 0 then true
+         else
+           match int_of_string_opt (C.get_string vc !layer_code) with
+           | Some l -> l >= 0
+           | None -> true
+       in
+       if ok then best := has_building_cls);
     (if !has_admin && !admin_lv_code >= 0 && !best > cls_admin_min then
        match int_of_string_opt (C.get_string vc !admin_lv_code) with
        | Some n ->

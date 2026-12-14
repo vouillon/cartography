@@ -29,6 +29,8 @@ ICONS = [
     ('bar', 'maki', 'bar'), ('bank', 'maki', 'bank'), ('atm', 'temaki', 'atm'), ('toilet', 'maki', 'toilet'),
     ('drinking-water', 'maki', 'drinking-water'), ('bicycle-share', 'maki', 'bicycle-share'),
     ('car-rental', 'maki', 'car-rental'), ('charging-station', 'maki', 'charging-station'), ('shop', 'maki', 'shop'),
+    ('water', 'maki', 'water'), ('saddle', 'temaki', 'saddle'),
+    ('tunnel', 'maki', 'tunnel')
 ]
 REPO = {'maki': 'https://github.com/mapbox/maki (branch main), icons/{}.svg',
         'temaki': 'https://github.com/rapideditor/temaki (branch main), icons/{}.svg'}

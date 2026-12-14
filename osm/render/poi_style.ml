@@ -39,6 +39,7 @@ let categories =
     c 1 "townhall" brown "town-hall";
     c 1 "monument" brown "monument";
     c 2 "subway_entrance" transport "rail-metro";
+    c 2 "subway_station" transport "rail-metro";
     c 2 "tram_stop" transport "rail-light";
     c 2 "bus_station" transport "bus";
     c 2 "ferry" transport "ferry";
@@ -64,7 +65,10 @@ let categories =
     c 2 "manor" brown "castle";
     c 2 "memorial" brown "monument";
     c 2 "tower" grey "tower";
-    c 2 "natural" water "waterfall";
+    c 2 "saddle" landform "saddle";
+    c 2 "waterfall" water "waterfall";
+    c 2 "spring" water "water";
+    c 2 "cave" landform "tunnel";
     c 2 "shelter" brown "shelter";
     c 3 "restaurant" food "restaurant";
     c 3 "cafe" food "cafe";
@@ -84,6 +88,7 @@ let categories =
     c 3 "holiday_rental" transport "lodging";
     c 3 "fitness" leisure "pitch";
     c 3 "artwork" brown "art-gallery";
+    c 3 "picnic_site" leisure "campsite";
   |]
 
 let count = Array.length categories
@@ -193,13 +198,11 @@ let table =
           ("man_made", "windmill");
           ("man_made", "watermill");
         ];
-      t "natural"
-        [
-          ("natural", "cave_entrance");
-          ("natural", "spring");
-          ("natural", "waterfall");
-          ("waterway", "waterfall");
-        ];
+      t "saddle" [ ("natural", "saddle"); ("mountain_pass", "yes") ];
+      t "waterfall" [ ("natural", "waterfall"); ("waterway", "waterfall") ];
+      t "spring" [ ("natural", "spring") ];
+      t "cave" [ ("natural", "cave_entrance") ];
+      t "picnic_site" [ ("tourism", "picnic_site") ];
       t "shelter" [ ("amenity", "shelter") ];
       t "restaurant" [ ("amenity", "restaurant") ];
       t "cafe" [ ("amenity", "cafe"); ("amenity", "ice_cream") ];
@@ -262,6 +265,18 @@ let food_shop = index "food_shop"
 let information = index "information"
 let parking = index "parking"
 let sports_centre = index "sports_centre"
+let rail_station = index "rail_station"
+let subway_station = index "subway_station"
+let peak = index "peak"
+let saddle = index "saddle"
+let toilets = index "toilets"
+let drinking_water = index "drinking_water"
+let charging_station = index "charging_station"
+let shelter = index "shelter"
+
+let private_filtered cat =
+  cat = toilets || cat = drinking_water || cat = charging_station
+  || cat = shelter
 
 module Str_pair_tbl = Hashtbl.Make (struct
   type t = string * string
@@ -311,6 +326,12 @@ let classify ~named tags =
           when cat = sports_centre && String.equal k "leisure"
                && String.equal v "swimming_pool" ->
             if not_public tags then -1 else cat
+        | Some cat when cat = rail_station -> (
+            match assoc "station" tags with
+            | Some "subway" -> subway_station
+            | _ -> cat)
+        | Some cat when private_filtered cat ->
+            if not_public tags then -1 else cat
         | Some cat -> cat
         | None ->
             if String.equal k "shop" && List.exists (String.equal v) food_shops
@@ -356,6 +377,22 @@ let unnamed_parking_m2 = 2500.
 let large_parking ~area_m2 ~lat =
   let c = Float.cos (float lat *. 1e-7 *. Float.pi /. 180.) in
   area_m2 *. c *. c >=. unnamed_parking_m2
+
+let format_ele tags =
+  match
+    Option.bind (assoc "ele" tags) (fun s ->
+        float_of_string_opt (String.trim s))
+  with
+  | Some e when Float.is_finite e -> Printf.sprintf "%.0f m" (Float.round e)
+  | _ -> ""
+
+let label_text ~cat ~name tags =
+  if cat <> peak && cat <> saddle then name
+  else
+    match (name, format_ele tags) with
+    | "", e -> e
+    | n, "" -> n
+    | n, e -> Printf.sprintf "%s (%s)" n e
 
 let group_zoom = function 1 -> 14. | 2 -> 15.5 | _ -> 17.
 
