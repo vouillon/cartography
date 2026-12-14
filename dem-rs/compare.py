@@ -6,8 +6,8 @@ import struct
 
 import numpy as np
 
-from build import (RULES, common_edges, encode_tile, gradient_squared, region_args,
-                   relief_step, source_tiles, vertical_step)
+from build import (HYBRIDS, POLICIES, RULES, common_edges, encode_tile, gradient_squared, hybrid_steps,
+                   region_args, source_tiles, steps_from_gradient, vertical_step)
 
 
 def shape(source, step):
@@ -67,7 +67,7 @@ class Metrics:
         count = len(self.sizes)
         mean = np.mean(self.sizes)
         gentle = np.sqrt(self.gentle/self.gentle_count) if self.gentle_count else np.nan
-        print(f"{step:>8} {name:10} {count:5} {mean:10.2f} {mean/8450:6.3f} "
+        print(f"{step:>16} {name:10} {count:5} {mean:10.2f} {mean/8450:6.3f} "
               f"{np.sqrt(self.square/count)/260:8.5f} {self.peak:8.5f} "
               f"{np.sqrt(self.filtered/count)/257:8.5f} {gentle:8.5f} "
               f"{np.sqrt(self.slope/count)/257:8.5f} {self.unequal:4}/{self.pairs:<4} {self.gap:6.3f}")
@@ -89,23 +89,36 @@ def main():
     if not args.adaptive_only:
         fixed.update([0.25, 0.5, 0.75, 1.])
     plans = {name: {} for name in rules}
+    hybrids = {(mode if policy == "balanced" else mode+"+"+policy): (target, policy)
+               for mode, target in HYBRIDS.items() for policy in POLICIES}
+    plans.update({name: {} for name in hybrids})
     for xyz, grid in source_tiles(args):
+        gradient2 = gradient_squared(grid)[:-1, :-1]
         for name, options in rules.items():
-            plans[name][xyz] = relief_step(grid, *options)
+            plans[name][xyz] = steps_from_gradient(gradient2, *options)
+        whole = plans["adaptive"][xyz].item()
+        for name, (target, policy) in hybrids.items():
+            plans[name][xyz] = hybrid_steps(whole, plans[target][xyz], policy)
 
     results = {}
     groups = {}
     for xyz, grid in source_tiles(args):
         source = grid.astype(np.float64)
         gentle = gradient_squared(source) < 2**2
+        decoded_tiles = {}
 
         def measure(name, mode, adjusted, steps):
-            data = encode_tile(encoder, adjusted, steps, roundtrip=True)
-            base, actual = struct.unpack_from("<ff", data, 8)
-            assert actual == steps.min()
-            size = len(data) - 260*260*2
-            q = np.frombuffer(data, "<u2", offset=size).reshape(260, 260)
-            decoded = base + actual*q.astype(np.float64)
+            # Candidate plans often agree. Reuse an encode only when both
+            # the steps and the input (including rounded overlaps) agree.
+            key = (np.broadcast_to(steps, (4, 4)).tobytes(), adjusted.tobytes())
+            if key not in decoded_tiles:
+                data = encode_tile(encoder, adjusted, steps, roundtrip=True)
+                base, actual = struct.unpack_from("<ff", data, 8)
+                assert actual == steps.min()
+                size = len(data) - 260*260*2
+                q = np.frombuffer(data, "<u2", offset=size).reshape(260, 260)
+                decoded_tiles[key] = size, base + actual*q.astype(np.float64)
+            size, decoded = decoded_tiles[key]
             results.setdefault((name, mode), Metrics()).add(xyz, size, decoded, source, gentle)
             return size
 
@@ -117,9 +130,11 @@ def main():
             size = measure(name, "D1", common_edges(grid, xyz, plan), plan[xyz])
             key = plans["adaptive"][xyz].item()
             groups.setdefault(key, {}).setdefault(name, []).append(size)
-    print("  step_m mode       tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
+    print("          step_m mode       tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
     for (name, mode), metrics in results.items():
         metrics.report(name, mode)
+    print("Split tiles:", " ".join(
+        f"{name}={sum(s.min() != s.max() for s in plan.values())}" for name, plan in plans.items()))
     print("Mean bytes grouped by original tile step")
     for step, modes in sorted(groups.items()):
         print(f"{step:g} m ({len(modes['adaptive'])} tiles)", " ".join(

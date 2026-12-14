@@ -149,12 +149,11 @@ def gradient_squared(grid):
     return partial(grid)**2 + partial(grid.T).T**2
 
 
-def relief_step(grid, divisions=1, coverage=80, maximum=1.):
+def steps_from_gradient(gradient2, divisions, coverage, maximum):
     """Select the coarsest grid with four steps of rise per texel at
     the requested fraction of core vertices, falling back to 0.25 m.
     Each unique core vertex belongs to the block containing its sample.
     """
-    gradient2 = gradient_squared(grid)[:-1, :-1]
     # Core vertices occupy indices 2..257. Clip the outside 65-sample
     # blocks accordingly, keeping the interior cuts at 65, 130 and 195.
     cuts = [0] + [i*260//divisions - 2 for i in range(1, divisions)] + [256]
@@ -205,13 +204,40 @@ def source_tiles(args):
 
 
 RULES = {"adaptive": (1, 80, 1.), "blocks": (4, 85, 1.), "blocks2": (4, 90, 2.)}
+HYBRIDS = {"hybrid": "blocks", "hybrid2": "blocks2"}
+POLICIES = ("balanced", "size", "valleys")
+
+
+def hybrid_steps(whole, blocks, policy):
+    """Lock the 16 effective steps before any shared edges are rounded.
+
+    Equal entries produce a zero shift word and the whole-tile transform,
+    even when the common block step differs from the whole-tile estimate.
+    """
+    finest = blocks.min()
+    if finest == blocks.max() or (policy == "valleys" and whole >= 1. and finest == 0.25):
+        return blocks
+    # Each doubling saves about 475 bytes. Splitting alone costs about
+    # 256 bytes on the Alpine sample. The size policy charges refinements
+    # against savings. The other policies count only coarser blocks.
+    changes = np.log2(blocks/whole)
+    split = changes.sum() >= 1 if policy == "size" else np.maximum(changes, 0).sum() >= 4
+    return blocks if split else np.full_like(blocks, whole)
+
+
+def plan_steps(grid, mode, policy="balanced"):
+    gradient2 = gradient_squared(grid)[:-1, :-1]
+    target = steps_from_gradient(gradient2, *RULES[HYBRIDS.get(mode, mode)])
+    if mode not in HYBRIDS:
+        return target
+    whole = steps_from_gradient(gradient2, *RULES["adaptive"]).item()
+    return hybrid_steps(whole, target, policy)
 
 
 def planned_tiles(args, step):
     """Plan all steps before cutting overlaps across GDAL window boundaries."""
-    if step in RULES:
-        options = RULES[step]
-        steps = {xyz: relief_step(grid, *options) for xyz, grid in source_tiles(args)}
+    if step in RULES or step in HYBRIDS:
+        steps = {xyz: plan_steps(grid, step, args.hybrid_policy) for xyz, grid in source_tiles(args)}
         for xyz, grid in source_tiles(args):
             yield xyz, common_edges(grid, xyz, steps), steps[xyz]
     else:
@@ -258,10 +284,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--step", default="adaptive",
-                        type=lambda s: s if s in RULES else vertical_step(s),
-                        help="adaptive (default), blocks (4x4, up to 1 m), blocks2 (up to 2 m), "
-                             "or fixed metres in multiples of 1/64")
+                        type=lambda s: s if s in RULES or s in HYBRIDS else vertical_step(s),
+                        help="adaptive (default), blocks or hybrid (up to 1 m), blocks2 or "
+                             "hybrid2 (up to 2 m), or fixed metres in multiples of 1/64")
+    parser.add_argument("--hybrid-policy", choices=POLICIES,
+                        help="hybrid selection policy (default: balanced)")
     args, encoder = region_args(parser)
+    if args.hybrid_policy and args.step not in HYBRIDS:
+        parser.error("--hybrid-policy requires --step hybrid or hybrid2")
+    args.hybrid_policy = args.hybrid_policy or "balanced"
     lo, hi = args.min_zoom, args.max_zoom
     blobs = []
     counts = Counter()
@@ -272,8 +303,10 @@ def main():
     pack = archive(blobs, lo, hi)
     args.out.write_bytes(pack)
     print(f"{args.out}: {len(blobs)} tiles, {len(pack):,} bytes")
-    label = "Block steps:" if args.step in ("blocks", "blocks2") else "Tile steps:"
+    label = "Block steps:" if sum(counts.values()) > len(blobs) else "Tile steps:"
     print(label, ", ".join(f"{n} × {s:g} m" for s, n in sorted(counts.items())))
+    if args.step in HYBRIDS:
+        print("Split tiles:", sum(blob[1] == 0x44 for _, blob in blobs))
 
 
 if __name__ == "__main__":

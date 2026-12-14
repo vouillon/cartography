@@ -204,6 +204,33 @@ is byte-padded. Decoding reuses 4,225 scratch integers per block, shifts
 the output back to fine units and writes directly into the same 260×260
 texture. The Wasm arena retains capacity for whole-tile decoding.
 
+### Hybrid selection
+
+`--step hybrid` uses the 1 m block rule and `--step hybrid2` uses the
+2 m rule. Both compare the 16 target steps with the whole-tile adaptive
+step during the first pass. A uniform target always uses one transform
+at that spacing. For mixed targets, choose a `--hybrid-policy` from
+the following table. One doubling means one block moving from 0.25 to
+0.5 m, for example. A move from 0.25 to 1 m counts twice.
+
+| Policy | When to split a mixed tile |
+| --- | --- |
+| `balanced` (default for hybrid modes) | At least four doublings across coarser blocks |
+| `size` | At least one net doubling after subtracting refinements |
+| `valleys` | Same as balanced, plus any 1 m tile containing a 0.25 m block |
+
+The first pass records 16 effective steps for every tile, repeating the
+whole-tile spacing when necessary. The second pass rounds each shared
+65×4 strip and each 4×4 corner using all incident steps, then encodes
+once. This uses the existing D1 formats. The builder still defaults to
+`--step adaptive`.
+
+To preview the four-doubling rule, use `--step hybrid2` and
+`--out web/data/liechtenstein-hybrid2.dempack` in the example above.
+The [Steg view](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein-hybrid2.dempack&view=9.568,47.119,14.4&routing=0)
+took 66,365 bytes in three cold requests. For the 0.5 m peak error
+bound with valley protection use `--step hybrid --hybrid-policy valleys`.
+
 ### D1 compression benchmark
 
 Run the following on an existing pack with Node 22+ after building the Wasm
@@ -256,6 +283,11 @@ python3 dem-rs/compare.py --bbox 9.40 47.035 9.68 47.29 \
 | adaptive | 37,154 | 4.397 | 0.234 | 0.500 | 0.117 | 0.082 |
 | blocks | 37,078 | 4.388 | 0.236 | 0.500 | 0.118 | 0.048 |
 | blocks2 | 35,738 | 4.229 | 0.350 | 1.000 | 0.175 | 0.048 |
+| hybrid | 35,598 | 4.213 | 0.253 | 0.500 | 0.127 | 0.082 |
+| hybrid + valleys | 36,859 | 4.362 | 0.239 | 0.500 | 0.120 | 0.050 |
+| hybrid2 | 35,175 | 4.163 | 0.351 | 1.000 | 0.175 | 0.058 |
+| hybrid2 + size | 34,800 | 4.118 | 0.332 | 1.000 | 0.166 | 0.077 |
+| hybrid2 + valleys | 35,680 | 4.222 | 0.350 | 1.000 | 0.175 | 0.049 |
 
 All 73 edges matched. On the 14 tiles where whole-tile adaptive selected
 0.25 m, `blocks` reduced mean payload from 41,730 to 36,922 bytes. On the
@@ -280,11 +312,58 @@ The following sizes include the directory and hashes.
 | adaptive | 41,076,866 | 0.235 | 0.500 | 0.0675 |
 | blocks | 41,498,102 | 0.232 | 0.500 | 0.0482 |
 | blocks2 | 40,067,351 | 0.349 | 1.000 | 0.0506 |
+| hybrid + valleys | 41,222,694 | 0.234 | 0.500 | 0.0505 |
+| hybrid2 | 39,334,327 | 0.348 | 1.000 | 0.0582 |
+| hybrid2 + size | 39,107,346 | 0.343 | 1.000 | 0.0666 |
+| hybrid2 + valleys | 39,801,636 | 0.347 | 1.000 | 0.0523 |
 
-In a local Node run on these three packs, median SIMD decode times
+In a local Node run on the first three packs, median SIMD decode times
 including JS copies were 0.643, 0.665 and 0.674 ms per tile respectively.
-For each pack, scalar and SIMD decoding produced identical samples and
-contour candidates for all 1,172 distinct non-flat tiles.
+Separate runs measured 0.670 ms for hybrid with valley protection and
+0.727 ms for balanced hybrid2. Scalar and SIMD decoding produced identical
+samples and contour candidates for all 1,172 distinct non-flat tiles in
+each of these five packs. Balanced hybrid2 split 569 tiles. The pack test
+checked 608 boundaries between split and whole tiles.
+
+### Plains, woodland and foothills
+
+These are z12-only samples. Run `dem-rs/compare.py --min-zoom 12` with
+the indicated `--bbox` and GLO-30 raster. Every hybrid policy used a
+single 0.25 m grid on all 61 tiles. All 96 shared edges agreed. Mean
+bytes below exclude the directory. The fixed 0.5 m column shows the
+size tradeoff of allowing twice the rounding error.
+
+| Sample | GLO-30 | Bounds | Tiles | Hybrid bytes | Fixed 0.5 m bytes | Gentle vertices |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Po plain | N45 E009 | `9.18 45.11 9.87 45.36` | 45 | 28,558 | 22,288 | 92.2% |
+| Fontainebleau | N48 E002 | `2.48 48.355 2.735 48.455` | 8 | 37,817 | 30,505 | 57.6% |
+| Chaux | N47 E005 | `5.57 47.057 5.84 47.129` | 8 | 38,689 | 31,248 | 53.8% |
+
+The Po sample was 84.8% agricultural. Fontainebleau and Chaux were
+68.0% and 61.1% forested. These are area shares of the complete z12
+tile footprints intersected with CORINE Land Cover 2018 in EPSG:3035
+(classes 2xx and 31x). Generated using European Union's Copernicus Land
+Monitoring Service information. The two small forest samples also include
+other land uses. Land cover plays no role in step selection.
+
+Across 115 mixed plain and foothill tiles at z10–12 (bounds
+`9.16 45.45 9.86 45.93`, N45–46 E009–010), adaptive averaged 34,237
+bytes and balanced hybrid2 averaged 33,331 bytes. The latter split 38
+tiles and preserved all 196 overlaps.
+
+### Cost of splitting a tile
+
+An offline encoder experiment forced 16 transforms on the same decoded
+adaptive samples at unchanged precision. Restricting that comparison
+to the 728 tiles split by `blocks` isolated 187,019 bytes of the
+421,236-byte increase. The remaining 234,217 bytes came from changes
+in precision and shared rounding. For `blocks2`, splitting cost 236,425
+bytes and the new grids saved 1,245,940 bytes across the pack.
+
+A second experiment folded 1×8 and 8×1 Rice strips into adjacent blocks.
+Re-encoding the same split tiles saved 73,905 bytes for `blocks` and
+97,821 for `blocks2`, under 0.25% of either pack. The shipped codec keeps
+the existing 8×8 partition for compatibility.
 
 ### Streaming and offline use
 

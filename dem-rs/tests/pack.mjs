@@ -63,12 +63,13 @@ function height(tile, x, y) {
   return base + step * samples[260*y+x];
 }
 const byCoord = new Map(tiles.map(t => [t.z + '/' + t.x + '/' + t.y, t]));
-let edges = 0, mixed = 0;
+let edges = 0, mixed = 0, transitions = 0;
 for (const a of tiles) {
   for (const [dx, dy] of [[1,0], [0,1]]) {
     const b = byCoord.get(a.z + '/' + (a.x+dx) + '/' + (a.y+dy));
     if (!b) continue;
     edges++;
+    if (Boolean(slices[a.index].shifts) !== Boolean(slices[b.index].shifts)) transitions++;
     for (let i=0; i<4; i++) {
       const block = dx ? 4*i : i;
       if (edgeStep(a, block+(dx ? 3 : 12)) !== edgeStep(b, block)) {
@@ -96,4 +97,5 @@ for (const index of corrupt) {
   assert.throws(() => read(bad));
 }
 console.log(pages, 'pages,', tiles.length, 'non-flat tiles,', edges,
-            'edges checked (4 x 260 heights each),', mixed, 'between different steps');
+            'edges checked (4 x 260 heights each),', mixed, 'between different steps,',
+            transitions, 'between whole and split tiles');

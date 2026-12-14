@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from osgeo import gdal
 
-from build import WORLD, archive, common_edges, relief_step, tile_id, tiles, vertical_step
+from build import WORLD, archive, common_edges, hybrid_steps, plan_steps, tile_id, tiles, vertical_step
 from compare import shape
 
 
@@ -27,11 +27,44 @@ class Builder(unittest.TestCase):
 
     def test_relief_step(self):
         y, x = np.indices((260, 260), dtype=np.float32)
-        self.assertEqual(relief_step(3000 + x*0.1), 0.25)
-        self.assertEqual(relief_step(2*x - 500), 0.5)
-        self.assertEqual(relief_step(3*x + 3*y), 1.)
+        self.assertEqual(plan_steps(3000 + x*0.1, "adaptive").item(), 0.25)
+        self.assertEqual(plan_steps(2*x - 500, "adaptive").item(), 0.5)
+        self.assertEqual(plan_steps(3*x + 3*y, "adaptive").item(), 1.)
         # A steep ridge sharing a tile with a broad, flat valley.
-        self.assertEqual(relief_step(np.maximum(0, 12*(x-90))), 0.25)
+        self.assertEqual(plan_steps(np.maximum(0, 12*(x-90)), "adaptive").item(), 0.25)
+
+    def test_hybrid_selection(self):
+        blocks = np.full((4, 4), 0.25)
+        np.testing.assert_array_equal(hybrid_steps(0.5, blocks, "balanced"), blocks)
+        # One two-step change and one single step fall just short of four.
+        blocks[0, :2] = 1., 0.5
+        np.testing.assert_array_equal(hybrid_steps(0.25, blocks, "balanced"), 0.25)
+        np.testing.assert_array_equal(hybrid_steps(0.25, blocks, "size"), blocks)
+        blocks[0, 1] = 1.
+        np.testing.assert_array_equal(hybrid_steps(0.25, blocks, "balanced"), blocks)
+        blocks.fill(1.)
+        blocks[1, 1] = 0.25
+        np.testing.assert_array_equal(hybrid_steps(1., blocks, "balanced"), 1.)
+        np.testing.assert_array_equal(hybrid_steps(1., blocks, "valleys"), blocks)
+        # Four doublings pay for two refinements of two steps each.
+        blocks[0] = 2.
+        blocks[2, 1] = 0.25
+        np.testing.assert_array_equal(hybrid_steps(1., blocks, "balanced"), blocks)
+        np.testing.assert_array_equal(hybrid_steps(1., blocks, "size"), 1.)
+        blocks[3, 0] = 2.
+        np.testing.assert_array_equal(hybrid_steps(1., blocks, "size"), blocks)
+
+    def test_hybrid_edge(self):
+        # The west tile keeps a single transform. Each of its four
+        # shared strips must still follow the east tile's local precision.
+        west, east = (1, 0, 0), (1, 1, 0)
+        steps = {west: np.full((4, 4), 0.25),
+                 east: np.repeat([[0.25], [0.5], [1.], [2.]], 4, axis=1)}
+        grid = np.full((260, 260), -0.625, dtype=np.float32)
+        adjusted = common_edges(grid, west, steps)
+        np.testing.assert_array_equal(adjusted[:, :-4], grid[:, :-4])
+        expected = np.repeat([[-0.625], [-0.5], [-1.], [0.]], 65, axis=0)
+        np.testing.assert_array_equal(adjusted[:, -4:], expected.repeat(4, axis=1))
 
     def test_mixed_edges_and_four_tile_corner(self):
         y, x = np.indices((516, 516))
@@ -57,8 +90,8 @@ class Builder(unittest.TestCase):
         rise = np.repeat([0., 2.5, 5., 9.], 65)
         grid = np.tile(rise.cumsum(), (260, 1))
         expected = np.tile([0.25, 0.5, 1., 2.], (4, 1))
-        np.testing.assert_array_equal(relief_step(grid, 4, 90, 2.), expected)
-        np.testing.assert_array_equal(relief_step(grid, 4, 85, 1.), expected.clip(max=1.))
+        np.testing.assert_array_equal(plan_steps(grid, "blocks2"), expected)
+        np.testing.assert_array_equal(plan_steps(grid, "blocks"), expected.clip(max=1.))
 
         # Construct an independent per-sample oracle for all overlap strips.
         rng = np.random.default_rng(42)
