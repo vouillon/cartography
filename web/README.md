@@ -286,6 +286,55 @@ including JS copies were 0.643, 0.665 and 0.674 ms per tile respectively.
 For each pack, scalar and SIMD decoding produced identical samples and
 contour candidates for all 1,172 distinct non-flat tiles.
 
+### Filtering the elevation mosaic
+
+`build.py` and `compare.py` accept `--prefilter` (default `none`). The
+builder filters once at the finest Web Mercator resolution before
+selecting steps, slicing tiles or reducing the pyramid. The regular
+binomial filter still runs before each 2× reduction. Both adaptive
+passes use the same filtered grid. D1 coding and the viewer are unchanged.
+
+Filtered builds need two extra finest-level pixels of source coverage
+on all sides. Each GDAL window reads this halo from the same virtual
+warp. Each strip reads its neighbours from the original window, then
+discards the halo. A regional build shares one step plan across windows.
+Separate z6 shard builds would also need consistent resampling and a
+shared plan for the incident tiles or blocks on each shard boundary.
+
+The two Gaussian modes use normalized, separable five-tap kernels with
+σ of 0.4 or 0.5 pixels. `limited` caps the σ 0.4 correction at ±0.25 m
+before quantization. `clamp` moves isolated extrema towards the range of
+their eight neighbours by up to 0.5 m. To compare the filters on the
+Liechtenstein example, run
+
+```sh
+for mode in none clamp limited gauss04 gauss05; do
+  python3 dem-rs/compare.py --adaptive-only --prefilter "$mode" \
+    --bbox 9.40 47.035 9.68 47.29 \
+    "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
+    "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
+done
+```
+
+The 48 whole-tile adaptive results below include both filtering and
+rounding errors relative to the original unfiltered float32 pyramid.
+All 73 overlaps matched exactly in each run.
+
+| Prefilter | Mean bytes | RMS (m) | Peak (m) | Spline RMS (m) | Gentle z12 roughness (m) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| none | 37,154 | 0.234 | 0.500 | 0.117 | 0.737 |
+| clamp | 37,096 | 0.237 | 0.999 | 0.119 | 0.694 |
+| limited | 36,669 | 0.274 | 0.750 | 0.154 | 0.679 |
+| gauss04 | 36,392 | 0.356 | 4.543 | 0.225 | 0.660 |
+| gauss05 | 35,146 | 0.737 | 11.293 | 0.519 | 0.553 |
+
+Roughness measures the RMS difference from the mean of the four adjacent
+heights before quantization, at unique vertices with original gradient
+below 2 m per texel. It includes both measurement noise and terrain detail.
+On the 1,174-tile example, `limited` reduced the adaptive pack from
+41,076,866 to 40,495,583 bytes. All 2,234 neighbouring pairs of non-flat
+tiles matched across the full four-sample overlap.
+
 ### Streaming and offline use
 
 The builder sets header flag bit 1 (mask `0x02`), a local extension to

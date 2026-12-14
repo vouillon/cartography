@@ -1,13 +1,37 @@
 #!/usr/bin/env python3
-"""Measure spatial quantization against the unrounded DEM pyramid."""
+"""Measure filtering and spatial quantization against the original DEM pyramid."""
 
 import argparse
 import struct
 
 import numpy as np
 
-from build import (RULES, common_edges, encode_tile, gradient_squared, region_args,
-                   relief_step, source_tiles, vertical_step)
+from build import (RULES, common_edges, encode_tile, gradient_squared, prefilter, pyramid,
+                   region_args, relief_step, source_tiles, vertical_step, windows)
+
+
+def paired_tiles(args):
+    """Keep the original unfiltered pyramid as reference for every metric."""
+    if args.prefilter == "none":
+        for xyz, grid in source_tiles(args):
+            yield xyz, grid, grid
+        return
+    for grid, region in windows(args.sources, args.bbox, args.min_zoom, args.max_zoom, 2):
+        raw = pyramid(grid[2:-2, 2:-2], *region)
+        filtered = pyramid(prefilter(grid, args.prefilter), *region)
+        for (xyz, source), (key, adjusted) in zip(raw, filtered, strict=True):
+            assert xyz == key
+            yield xyz, source, adjusted
+
+
+def roughness(grid, gentle):
+    """Squared departure from a local plane proxy at unique core vertices.
+
+    This high-frequency signal includes real terrain detail as well as noise.
+    """
+    a = grid.astype(np.float64, copy=False)
+    mean = (a[1:-3, 2:-2] + a[3:-1, 2:-2] + a[2:-2, 1:-3] + a[2:-2, 3:-1])/4
+    return np.sum((a[2:-2, 2:-2] - mean)[gentle]**2)
 
 
 def shape(source, step):
@@ -95,9 +119,15 @@ def main():
 
     results = {}
     groups = {}
-    for xyz, grid in source_tiles(args):
-        source = grid.astype(np.float64)
+    before = after = count = 0
+    for xyz, original, grid in paired_tiles(args):
+        source = original.astype(np.float64)
         gentle = gradient_squared(source) < 2**2
+        if args.prefilter != "none" and xyz[0] == args.max_zoom:
+            mask = gentle[:-1, :-1]
+            before += roughness(source, mask)
+            after += roughness(grid, mask)
+            count += np.count_nonzero(mask)
 
         def measure(name, mode, adjusted, steps):
             data = encode_tile(encoder, adjusted, steps, roundtrip=True)
@@ -112,11 +142,15 @@ def main():
         for step in sorted(fixed):
             measure(step, "fixed", grid, np.array([[step]]))
             if args.shape and step in (0.5, 1.):
-                measure(step, "shaped", shape(source, step), np.array([[step]]))
+                measure(step, "shaped", shape(grid.astype(np.float64), step), np.array([[step]]))
         for name, plan in plans.items():
             size = measure(name, "D1", common_edges(grid, xyz, plan), plan[xyz])
             key = plans["adaptive"][xyz].item()
             groups.setdefault(key, {}).setdefault(name, []).append(size)
+    print("Mosaic prefilter:", args.prefilter)
+    if count:
+        print(f"Gentle z{args.max_zoom} roughness before quantization (m RMS): "
+              f"{np.sqrt(before/count):.5f} -> {np.sqrt(after/count):.5f}")
     print("  step_m mode       tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
     for (name, mode), metrics in results.items():
         metrics.report(name, mode)

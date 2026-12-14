@@ -17,6 +17,7 @@ WORLD = 2 * math.pi * 6378137
 LIMIT = 16384  # Resident directory, independent of GPU capacity
 PAGE = 256  # 4 KiB of uncompressed run entries
 MAX_SAMPLES = 32_000_000
+PREFILTERS = ("none", "gauss04", "gauss05", "clamp", "limited")
 
 
 def tile_id(z, x, y):
@@ -51,7 +52,49 @@ def reduce_axis(grid):
             4 * grid[3:-1:2] + grid[4::2]) * (1 / 16)
 
 
-def tiles(paths, bbox, lo, hi):
+def prefilter(grid, mode):
+    """Filter the highest-resolution mosaic once, consuming its 2 px halo."""
+    if mode == "none":
+        return grid
+    # Keep temporary arrays small even for a 32-million-sample warp window.
+    # Read each strip's halo from the original grid, never from filtered rows.
+    result = np.empty_like(grid[2:-2, 2:-2])
+    for y in range(0, len(result), 256):
+        result[y:y+256] = filter_strip(grid[y:y+256+4], mode)
+    return result
+
+
+def filter_strip(grid, mode):
+    centre = grid[2:-2, 2:-2]
+    if mode == "clamp":
+        # Move isolated extrema towards the range of their eight neighbours.
+        neighbours = [grid[y:y+centre.shape[0], x:x+centre.shape[1]]
+                      for y in range(1, 4) for x in range(1, 4) if (x, y) != (2, 2)]
+        low = neighbours[0].copy()
+        high = low.copy()
+        for neighbour in neighbours[1:]:
+            np.minimum(low, neighbour, out=low)
+            np.maximum(high, neighbour, out=high)
+        change = np.clip(centre, low, high) - centre
+        return centre + np.clip(change, -0.5, 0.5)
+
+    sigma = {"gauss04": 0.4, "gauss05": 0.5, "limited": 0.4}[mode]
+    w1, w2 = (math.exp(-0.5*(i/sigma)**2) for i in (1, 2))
+    norm = 1 + 2*(w1 + w2)
+
+    def axis(a):
+        # Differences keep constant elevations exactly constant in float32.
+        c = a[2:-2]
+        return (c + (w1/norm)*((a[1:-3]-c) + (a[3:-1]-c))
+                + (w2/norm)*((a[:-4]-c) + (a[4:]-c)))
+
+    filtered = axis(axis(grid).T).T
+    if mode == "limited":
+        return centre + np.clip(filtered-centre, -0.25, 0.25)
+    return filtered
+
+
+def windows(paths, bbox, lo, hi, halo):
     bounds = {z: extent(bbox, z) for z in range(lo, hi + 1)}
     if sum((r-l)*(b-t) for l, t, r, b in bounds.values()) > LIMIT:
         raise ValueError(f"region exceeds {LIMIT} tiles, reduce bounds or zoom")
@@ -59,7 +102,7 @@ def tiles(paths, bbox, lo, hi):
     # support of every subsequent low-pass filter. Warp once, never per tile.
     l, t, r, b = bounds[lo]
     scale = 2**(hi-lo)
-    margin = 4 * scale - 2
+    margin = 4 * scale - 2 + halo
     x0, y0 = l*256*scale-margin, t*256*scale-margin
     x1, y1 = r*256*scale+margin, b*256*scale+margin
     w, h = x1-x0+1, y1-y0+1
@@ -86,7 +129,13 @@ def tiles(paths, bbox, lo, hi):
             pitch = 256*scale
             grid = warped.ReadAsArray((left-l)*pitch, (top-t)*pitch,
                                       width*pitch+2*margin+1, height*pitch+2*margin+1)
-            yield from pyramid(grid, left*pitch-margin, top*pitch-margin, bounds, lo)
+            yield grid, (left*pitch-margin+halo, top*pitch-margin+halo, bounds, lo)
+
+
+def tiles(paths, bbox, lo, hi, mode="none"):
+    halo = 0 if mode == "none" else 2
+    for grid, region in windows(paths, bbox, lo, hi, halo):
+        yield from pyramid(prefilter(grid, mode), *region)
 
 
 def pyramid(grid, x0, y0, bounds, lo):
@@ -201,7 +250,7 @@ def common_edges(grid, xyz, steps):
 
 
 def source_tiles(args):
-    return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom)
+    return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom, args.prefilter)
 
 
 RULES = {"adaptive": (1, 80, 1.), "blocks": (4, 85, 1.), "blocks2": (4, 90, 2.)}
@@ -231,6 +280,8 @@ def region_args(parser):
                         metavar=("WEST", "SOUTH", "EAST", "NORTH"))
     parser.add_argument("--min-zoom", type=int, default=10)
     parser.add_argument("--max-zoom", type=int, default=12)
+    parser.add_argument("--prefilter", choices=PREFILTERS, default="none",
+                        help="filter the finest mosaic before slicing (default: none)")
     parser.add_argument("sources", nargs="+")
     args = parser.parse_args()
     w, s, e, n = args.bbox
