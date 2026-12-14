@@ -110,16 +110,20 @@ pub fn encode(q: &[u16; SIZE], base: f32, step: f32) -> Vec<u8> {
     if max == 0 {
         return h;
     }
-    let mut b = Writer {
-        bytes: h,
-        bit: HEADER * 8,
-    };
     let mut a: Vec<_> = q.iter().map(|&v| v as i32 - bias as i32).collect();
     transform(&mut a, false);
+    write_bands(h, &a)
+}
+
+fn write_bands(header: Vec<u8>, a: &[i32]) -> Vec<u8> {
+    let mut b = Writer {
+        bit: header.len() * 8,
+        bytes: header,
+    };
     let mut mask = 0u16;
     if LOW.indices().any(|i| a[i] != 0) {
         mask |= 1;
-        let residuals: Vec<_> = LOW.indices().map(|i| fold(a[i] - med(&a, i))).collect();
+        let residuals: Vec<_> = LOW.indices().map(|i| fold(a[i] - med(a, i))).collect();
         let (_, k) = best(&residuals, 14);
         b.put(4, k);
         for u in residuals {
@@ -130,10 +134,40 @@ pub fn encode(q: &[u16; SIZE], base: f32, step: f32) -> Vec<u8> {
         if band.indices().any(|i| a[i] != 0) {
             mask |= bit;
             for r in band.blocks() {
-                b.block(&a, r);
+                b.block(a, r);
             }
         }
     }
     b.bytes[6..8].copy_from_slice(&mask.to_le_bytes());
     b.bytes
+}
+
+/// Measure an experimental dead-zone profile without emitting a lossy pack.
+/// Returns the encoded length (including the quantization table) and the
+/// reconstructed grid, clamped to the original tile's height range.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn profile(q: &[u16; SIZE], steps: [u8; 12]) -> (usize, Vec<u16>) {
+    let max = *q.iter().max().unwrap() as i32;
+    let bias = max / 2;
+    let mut a: Vec<_> = q.iter().map(|&v| v as i32 - bias).collect();
+    transform(&mut a, false);
+    for ((_, band), step) in details().zip(steps) {
+        for i in band.indices() {
+            a[i] /= i32::from(step);
+        }
+    }
+    let bytes = write_bands(vec![0; HEADER + steps.len()], &a).len();
+    for ((_, band), step) in details().zip(steps) {
+        let step = i32::from(step);
+        for i in band.indices() {
+            a[i] = a[i] * step + a[i].signum() * ((step - 1) / 2);
+        }
+    }
+    transform(&mut a, true);
+    (
+        bytes,
+        a.into_iter()
+            .map(|z| (z + bias).clamp(0, max) as u16)
+            .collect(),
+    )
 }

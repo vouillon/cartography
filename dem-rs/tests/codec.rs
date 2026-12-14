@@ -47,6 +47,9 @@ fn ramp_and_invalid_streams() {
         *q = (i % N + 3 * (i / N)) as u16;
     }
     let blob = check(&tile);
+    let (size, reconstructed) = dem::profile(&tile, [1; 12]);
+    assert_eq!(size, blob.len() + 12);
+    assert_eq!(reconstructed, tile);
     let mut work = [0; SIZE];
     let mut out = [0; SIZE];
     for n in 0..blob.len() {

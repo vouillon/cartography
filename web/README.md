@@ -126,6 +126,35 @@ rights reserved.
   bytes. All 2,234 neighbouring pairs of non-flat tiles agreed across the
   four overlapping rows or columns.
 
+### D1 compression benchmark
+
+Run the following on an existing pack with Node 22+ after building the Wasm
+decoder. The benchmark times warm lossless decoding, including the two JS
+copies. It then uses the native encoder to measure two experimental
+profiles. They truncate detail coefficients towards zero, reconstruct the
+midpoint of each nonzero bin and clamp heights to the original tile range.
+Sizes include the 12-byte quantization table. Only lossless D1 ships.
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml --example profiles
+node dem-rs/bench.mjs web/data/liechtenstein.dempack
+```
+
+Measured on the 48 Liechtenstein tiles, relative to the 0.25 m grid.
+Raw u16 takes 135,200 bytes per tile, or 105,333 on average with gzip.
+One local Node run measured median 1.41 ms and p95 1.48 ms per Wasm decode.
+
+| Profile (HL1/LH1/HH1) | Mean bytes | RMS error | Max error | Unequal edges | Max gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lossless (1/1/1) | 47,482 | 0 m | 0 m | 0/73 | 0 m |
+| Balanced (2/2/4) | 37,813 | 0.24 m | 1.25 m | 73/73 | 1.50 m |
+| Ultra (4/4/8 and HH2 at 2) | 30,433 | 0.43 m | 2.50 m | 73/73 | 2.75 m |
+
+The larger five-page example showed the same issue. Both lossy profiles
+changed at least one overlapping sample on 2,229 of 2,234 edges, with
+gaps up to 3.75 m. Independent quantization needs a way to preserve shared
+samples before these profiles can be used for continuous contours.
+
 ### Streaming and offline use
 
 The builder sets header flag bit 1 (mask `0x02`), a local extension to

@@ -9,6 +9,8 @@ const ESC: u32 = 24;
 
 mod encode;
 pub use encode::encode;
+#[cfg(not(target_arch = "wasm32"))]
+pub use encode::profile;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
