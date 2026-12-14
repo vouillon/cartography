@@ -133,7 +133,8 @@ let draw_scene app =
                     Relief.contours d app.frame app.cam
                   else []
                 in
-                Label_layer.set_contours ll app.cam candidates)
+                Label_layer.set_contours ll app.cam candidates;
+                Relief.set_gaps d (Label_layer.contour_gaps ll app.cam))
               app.relief;
             fun () -> Label_layer.draw ll app.cam)
           app.labels

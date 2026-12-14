@@ -68,14 +68,26 @@ Every fifth contour is heavier and carries occasional elevation numbers
 in metres. Below z9 only hillshade is drawn. Use `contourlabels=0` to hide
 just the numbers, or `labels=0` to hide all labels.
 
+The shader estimates spacing from the local height gradient. It fades minor
+lines as their spacing drops from 8 to 4 CSS pixels. Major lines remain
+until their own spacing falls from 6 to 3 CSS pixels. A high-DPI screen
+uses the same spacing thresholds, with antialiasing in device pixels.
+
 For each decoded tile the Wasm worker looks for 50 m crossings along two
 short transects per 8×8 patch. It projects each candidate onto the
 shader's cubic B-spline with two Newton steps and rejects sharp bends.
-The worker keeps at most one candidate per patch in 24 KiB of scratch space.
-The viewer selects the current major interval and leaves at least 110 CSS
-pixels between numbers, or 250 for the same elevation. It avoids placed
-vector labels and draws upright, rotated numbers with the same
-text atlas as the map. This samples contours sparsely. Small loops and
+It follows the contour up to 20 texels on either side of the best candidate
+in each patch, recording the shorter straight span in a 28 KiB buffer.
+The viewer favours longer straight runs, allowing bends near the rounded
+ends of a label. It leaves at least 110 CSS pixels between numbers, or 250
+for the same elevation, and avoids previously placed map labels.
+
+Numbers use the map's text atlas. Once the images are available, the viewer
+marks their rotated positions in a small texture with one texel per 32×32
+CSS pixels. The shader interrupts the contour strokes under each number,
+preserving the underlying hillshade. Disabling labels restores the lines.
+
+Placement samples contours sparsely. Small loops and
 highly overzoomed views can have no numbers. A manifest already using all
 96 shader classes also leaves no room for contour text.
 
@@ -156,8 +168,8 @@ node dem-rs/bench.mjs web/data/liechtenstein.dempack
 
 Measured on the 48 Liechtenstein tiles, relative to the 0.25 m grid.
 Raw u16 takes 135,200 bytes per tile, or 105,333 on average with gzip.
-One local Node run measured median 1.39 ms and p95 1.54 ms per Wasm decode.
-Contour candidate extraction added a median 0.83 ms and p95 1.48 ms per tile.
+One local Node run measured median 1.69 ms and p95 2.00 ms per Wasm decode.
+Contour candidate extraction added a median 1.28 ms and p95 2.10 ms per tile.
 
 | Profile (HL1/LH1/HH1) | Mean bytes | RMS error | Max error | Unequal edges | Max gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -195,8 +207,8 @@ sets the capacity (1–256, default 128 or 17.3 MB, capped by the number of
 unique blobs). The viewer steps down to a coarser level if needed to fit
 the view. If even the lowest level exceeds capacity the layer is hidden.
 `__map.demStats()` reports visible tiles, resident slices, cumulative
-evictions, contour numbers in the label buffer and quads drawn from
-ancestors in the last frame.
+evictions, contour numbers in the label buffer, gaps in the contour lines
+and quads drawn from ancestors in the last frame.
 
 Run the checks from the repository root. The last two use the example
 above, Node 22+ and, for the offline comparison, headless Chrome.

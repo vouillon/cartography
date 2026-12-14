@@ -15,7 +15,7 @@ thread_local! {
         input: [0; 1 << 19],
         scratch: [0; SIZE],
         output: [0; SIZE],
-        anchors: [[0.; 6]; anchors::PATCHES],
+        anchors: [[0.; 7]; anchors::PATCHES],
     }) };
 }
 

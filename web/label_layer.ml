@@ -151,7 +151,7 @@ type t = {
   mutable items : item list;
   mutable previous_contours : Relief.contour list;
   mutable contours : Relief.contour list;
-  mutable contour_count : int;
+  mutable gaps : (Relief.contour * float) list;
   mutable drawn : item list;  (** Of the last layout. *)
   mutable raster_box : float * float * float * float;
       (** Every item in it (by its centre) is in the atlas, unless the atlas is
@@ -282,7 +282,7 @@ let create ?atlas_rows (gl : Gl.ctx) (m : Map_manifest.t) =
     drawn = [];
     previous_contours = [];
     contours = [];
-    contour_count = 0;
+    gaps = [];
     raster_box = (0., 0., 0., 0.);
     dropped = 0;
     raster_pending = false;
@@ -724,7 +724,7 @@ let update t (cam : Camera.t) set =
 (* Contour numbers have the lowest priority. Test against the placed vector
    labels before touching the atlas. A line label fits inside its half-length
    around the anchor, in any orientation. *)
-let contour_count t = if t.enabled then t.contour_count else 0
+let contour_count t = if t.enabled then List.length t.gaps else 0
 
 let set_contours t cam candidates =
   let candidates = if t.pending || t.raster_pending then [] else candidates in
@@ -756,7 +756,15 @@ let set_contours t cam candidates =
           && abs_float dy <. radius +. Float.max h (c.icon /. 2.)
         else abs_float dx <. radius +. w && abs_float dy <. radius +. h
       in
-      not (List.exists close !accepted || List.exists overlaps t.items)
+      (* Long spans have first choice. In the remaining space allow the
+         contour to bend within the rounded ends of the gap. *)
+      let width, _ =
+        Text_atlas.size t.atlas ~cls:(Array.length t.styles)
+          (string_of_int a.metres)
+      in
+      a.span
+      >=. Float.max 5. ((width /. 2.) -. contour_style.halo_px -. 1. -. 6.)
+      && not (List.exists close !accepted || List.exists overlaps t.items)
     in
     List.iter (fun a -> if free a then accepted := a :: !accepted) candidates;
     let same (a : Relief.contour) (b : Relief.contour) =
@@ -860,10 +868,14 @@ let layout t (cam : Camera.t) =
           (Text_atlas.get t.atlas ~cls (string_of_int a.metres)))
       t.contours
   in
-  t.contour_count <- List.length numbers;
+  t.gaps <-
+    List.map
+      (fun (a, (e : Text_atlas.entry)) -> (a, float e.w /. (2. *. dpr)))
+      numbers;
+  let number_count = List.length numbers in
   grow t
-    ~vertices:(vertices + (4 * t.contour_count))
-    ~indices:(indices + (6 * t.contour_count));
+    ~vertices:(vertices + (4 * number_count))
+    ~indices:(indices + (6 * number_count));
   let v = t.verts and ix = t.idx in
   let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap =
     let o = floats * !nv in
@@ -985,6 +997,13 @@ let layout t (cam : Camera.t) =
   t.dirty <- false;
   t.layouts <- t.layouts + 1;
   t.layout_ms <- now () -. t0
+
+let contour_gaps t (cam : Camera.t) =
+  if not t.enabled then []
+  else begin
+    if t.dirty || cam.zoom <>. t.layout_zoom then layout t cam;
+    t.gaps
+  end
 
 let draw t (cam : Camera.t) =
   let t_start = now () in

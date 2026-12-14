@@ -25,12 +25,17 @@ type contour = {
   tx : float;
   ty : float;
   metres : int;
+  span : float;  (** Straight half-span in CSS pixels. *)
   priority : int;
 }
 (** Position in frame metres and upright tangent in screen space. *)
 
 val contours : t -> Map_format.Map_pack.frame -> Camera.t -> contour list
 
+val set_gaps : t -> (contour * float) list -> unit
+(** Cut contour strokes under the labels in the current layout. Widths are half
+    the text image width in CSS pixels. *)
+
 val draw : t -> Map_format.Map_pack.frame -> Camera.t -> int
 (** Draw the visible tiles, returning the number of draws. Expects premultiplied
-    blending. Changes the program, VAO and texture unit 0. *)
+    blending. Changes the program, VAO and texture units 0 and 1. *)

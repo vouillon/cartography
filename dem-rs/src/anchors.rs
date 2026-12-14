@@ -6,7 +6,8 @@ use super::{N, SIZE};
 const PATCH: usize = 8;
 const SIDE: usize = 256 / PATCH;
 pub const PATCHES: usize = SIDE * SIDE;
-pub type Anchor = [f32; 6]; // x, y (core texels), tangent x/y, elevation, gradient
+// Position (core texels), unit tangent, elevation, gradient, straight half-span.
+pub type Anchor = [f32; 7];
 
 fn weights(t: f32) -> ([f32; 4], [f32; 4]) {
     let s = 1. - t;
@@ -86,7 +87,52 @@ fn snap(
             .max((z - target).abs() / g)
             .max((u * tx + v * ty).abs() / g);
     }
-    (cost < 0.55).then_some(([x, y, tx, ty, elevation, g * step], cost))
+    (cost < 0.55).then_some(([x, y, tx, ty, elevation, g * step, 0.], cost))
+}
+
+// Starting at the snapped anchor, follow the level set in both directions.
+// Advance along the text baseline, predicting the next lateral offset from
+// the last tangent and correcting along the normal. Stop at a turn, saddle,
+// tile boundary or excessive departure from the baseline. Only trace the
+// winning seed of each patch. One span serves all display zooms.
+fn straight_span(q: &[u16; SIZE], base: f32, step: f32, a: Anchor) -> f32 {
+    let [x, y, tx, ty, elevation, gradient, _] = a;
+    let target = (elevation - base) / step;
+    // Keep the high side consistent: a sign reversal would jump across
+    // a ridge onto a neighbouring contour with the same elevation.
+    let (_, gx, gy) = surface(q, x, y);
+    let initial_normal = gy * tx - gx * ty;
+    let mut span = 20.;
+    for sign in [-1., 1.] {
+        let mut offset = 0.;
+        let mut slope = 0.;
+        let mut reached = 0.;
+        for distance in [1.5, 3., 5., 7., 9., 12., 15., 18., 20.] {
+            if distance > span {
+                break;
+            }
+            offset += slope * sign * (distance - reached);
+            let u = x + sign * distance * tx - offset * ty;
+            let v = y + sign * distance * ty + offset * tx;
+            if !(0.0..256.).contains(&u) || !(0.0..256.).contains(&v) {
+                break;
+            }
+            let (h, gx, gy) = surface(q, u, v);
+            let normal = gy * tx - gx * ty;
+            if normal * initial_normal <= 0. || normal.abs() * step < 0.3 * gradient {
+                break;
+            }
+            slope = -(gx * tx + gy * ty) / normal;
+            let correction = (target - h) / normal;
+            offset += correction;
+            if slope.abs() > 0.7 || correction.abs() > 1. || offset.abs() > 0.24 * distance {
+                break;
+            }
+            reached = distance;
+        }
+        span = reached;
+    }
+    span
 }
 
 pub fn extract(q: &[u16; SIZE], base: f32, step: f32, out: &mut [Anchor; PATCHES]) -> usize {
@@ -137,7 +183,11 @@ pub fn extract(q: &[u16; SIZE], base: f32, step: f32, out: &mut [Anchor; PATCHES
                 }
             }
             if best.is_finite() {
-                count += 1;
+                let span = straight_span(q, base, step, out[count]);
+                if span > 0. {
+                    out[count][6] = span;
+                    count += 1;
+                }
             }
         }
     }
@@ -155,18 +205,38 @@ mod tests {
         for (i, h) in q.iter_mut().enumerate() {
             *h = (i % N) as u16;
         }
-        let mut out = [[0.; 6]; PATCHES];
+        let mut out = [[0.; 7]; PATCHES];
         let count = extract(&q, 0., 0.25, &mut out);
         assert!(count >= 30);
-        for &[x, _, _, _, z, _] in &out[..count] {
+        for &[x, _, _, _, z, _, _] in &out[..count] {
             assert!((x - 198.).abs() < 0.001);
             assert_eq!(z, 50.);
         }
     }
 
     #[test]
+    fn trace_shortens_at_bends_and_edges() {
+        let mut q = [0; SIZE];
+        for (i, h) in q.iter_mut().enumerate() {
+            *h = (i / N * 8) as u16;
+        }
+        // A straight east-west contour at y=128, then the same contour
+        // close to the left edge, then a sharp bend just to the east.
+        let mut a = [128., 128., 1., 0., 260., 2., 0.];
+        assert_eq!(straight_span(&q, 0., 0.25, a), 20.);
+        a[0] = 8.;
+        assert_eq!(straight_span(&q, 0., 0.25, a), 7.);
+        a[0] = 128.;
+        for (i, h) in q.iter_mut().enumerate() {
+            *h += (i % N).saturating_sub(136) as u16 * 8;
+        }
+        let span = straight_span(&q, 0., 0.25, a);
+        assert!((3.0..7.).contains(&span));
+    }
+
+    #[test]
     fn plane_and_plateau() {
-        let mut out = [[0.; 6]; PATCHES];
+        let mut out = [[0.; 7]; PATCHES];
         let mut q = [0; SIZE];
         assert_eq!(extract(&q, 100., 0.25, &mut out), 0);
         for (i, h) in q.iter_mut().enumerate() {
@@ -174,7 +244,7 @@ mod tests {
         }
         let count = extract(&q, -206., 0.25, &mut out);
         assert!(count > 50);
-        for &[x, y, tx, ty, z, g] in &out[..count] {
+        for &[x, y, tx, ty, z, g, _] in &out[..count] {
             assert_eq!(z % 50., 0.);
             assert!((x + 2. * y - 200. - z).abs() < 0.001);
             assert!(tx >= 0. && (tx + 2. * ty).abs() < 0.001);

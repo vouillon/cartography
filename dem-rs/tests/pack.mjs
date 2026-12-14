@@ -14,9 +14,10 @@ function weights(v) {
 }
 function checkAnchors(tile) {
   const a = anchors(tile, instance.exports);
-  assert(a.length <= 6 * 1024 && a.length % 6 === 0);
-  for (let i=0; i<a.length; i+=6) {
-    const [x,y,tx,ty,z,g] = a.subarray(i,i+6);
+  assert(a.length <= 7 * 1024 && a.length % 7 === 0);
+  for (let i=0; i<a.length; i+=7) {
+    const [x,y,tx,ty,z,g,span] = a.subarray(i,i+7);
+    assert(span > 0 && span <= 20);
     assert(x>=4 && x<252 && y>=4 && y<252 && tx>=0 && g>=0.19 && z%50===0);
     assert(Math.abs(tx*tx + ty*ty - 1) < 1e-5);
     const wx = weights(x), wy = weights(y);

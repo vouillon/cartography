@@ -22,7 +22,7 @@ const base = 'http://127.0.0.1:' + port + '/?map=data/liechtenstein.map&routing=
 const tried = [];
 const requests = () => readFileSync(log, 'utf8').trim().split('\n')
   .filter(line => line.startsWith('GET /' + file + ' '));
-let browser;
+let browser, withoutLabels;
 try {
   browser = await start({}, tried);
   assert(browser, tried.join(' '));
@@ -50,9 +50,10 @@ try {
     }
     const hash = await pixels();
     if (query.includes('&dem=')) {
-      const count = await ev('__map.demStats().labels');
-      if (query.includes('labels=0')) assert.equal(count, 0);
-      else assert(count > 0, 'expected index contour numbers');
+      const {labels, gaps} = await ev('__map.demStats()');
+      assert.equal(gaps, labels, 'exactly one gap per rendered number');
+      if (query.includes('labels=0')) assert.equal(labels, 0);
+      else assert(labels > 0, 'expected index contour numbers');
     }
     if (pan) {
       // The starting view straddles a z12 boundary. Only these two blobs
@@ -105,6 +106,12 @@ try {
         console.log('Region kept all four DEM blobs under a zero cache budget.');
       }
     }
+    if (pan) {
+      // Removing all labels must restore continuous contours immediately.
+      await ev('__map.setLabels(false)');
+      assert.equal(await ev('__map.demStats().gaps'), 0);
+      withoutLabels = await pixels();
+    }
     if (online) assert.deepEqual(page.errors, []);
     assert.deepEqual(await ev('__map.errors()'), []);
     await page.detach();
@@ -118,7 +125,8 @@ try {
   // Label atlas placement can change rounding by one channel value after
   // a zoom, even on a vector-only map. Isolate terrain for this comparison.
   const noLabels = '&dem=' + file + '&store=0&labels=0';
-  assert.equal(await frame(noLabels, true), await frame(noLabels, true, {zoom: true}));
+  assert.equal(await frame(noLabels, true), withoutLabels);
+  assert.equal(await frame(noLabels, true, {zoom: true}), withoutLabels);
   assert.notEqual(await frame(query + '&target=js', true), await frame('&target=js', true));
   const exited = once(server, 'exit');
   server.kill();

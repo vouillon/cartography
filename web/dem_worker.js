@@ -96,11 +96,11 @@ function decode(bytes, wasm) {
   return {base: view.getFloat32(8, true), step: view.getFloat32(12, true), samples};
 }
 
-// Six floats per candidate in core texel coordinates. Copy before the
+// Seven floats per candidate, including the straight half-span in texels. Copy before the
 // next decode reuses the worker's fixed-size Wasm arena.
 function anchors(tile, wasm) {
   const count = wasm.dem_labels(tile.base, tile.step);
-  return new Float32Array(wasm.memory.buffer, wasm.dem_anchors(), count * 6).slice();
+  return new Float32Array(wasm.memory.buffer, wasm.dem_anchors(), count * 7).slice();
 }
 
 if (typeof module !== 'undefined') module.exports = {directory, decode, anchors};

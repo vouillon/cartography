@@ -20,6 +20,7 @@ let fragment =
 precision highp float;
 precision highp int;
 uniform highp usampler2DArray u_grid;
+uniform highp sampler2D u_gaps; // one label per 32 CSS pixel cell
 uniform int u_slot;
 uniform vec2 u_height; // base, step in metres
 uniform vec3 u_scale;  // top Mercator ordinate (radians), span, texels/equatorial metre
@@ -68,11 +69,26 @@ vec4 shade(vec3 n) {
 }
 
 float line(float z, float grad, float interval, float width, vec2 cliff) {
-  float slope = grad / interval;
-  float fade = smoothstep(0.001, 0.004, slope) * (1.-smoothstep(cliff.x, cliff.y, slope));
+  // Reciprocal line spacing in CSS pixels. Keep antialiasing in device pixels.
+  float density = grad * u_style.z / interval;
+  float fade = smoothstep(0.001, 0.004, density) *
+               (1.-smoothstep(cliff.x, cliff.y, density));
   float dist = abs(fract(z/interval + 0.5)-0.5) * interval / max(grad, 1e-5);
   float radius = 0.5 * width * u_style.z;
   return fade * (1.-smoothstep(radius-0.5, radius+0.5, dist));
+}
+
+// Soft ends on a capsule aligned with the actual text quad. The mask
+// only affects ink, leaving relief, landcover and vector overlays intact.
+float inkMask() {
+  vec2 p = gl_FragCoord.xy / u_style.z;
+  ivec2 cell = ivec2(p / 32.);
+  vec4 gap = texelFetch(u_gaps, cell, 0);
+  float len2 = dot(gap.zw, gap.zw);
+  if (len2 == 0.) return 1.;
+  vec2 d = p - gap.xy;
+  d -= gap.zw * clamp(dot(d, gap.zw)/len2, -1., 1.);
+  return smoothstep(5.5, 7., length(d));
 }
 
 void main() {
@@ -83,9 +99,11 @@ void main() {
   colour = shade(normalize(vec3(-slope.x, slope.y, 1.)));
   if (u_style.y > 0.) {
     float grad = length(vec2(dot(h.yz, dFdx(p)), dot(h.yz, dFdy(p))));
-    float major = line(h.x, grad, 5.*u_style.y, 1.45, vec2(0.25, 0.50));
-    float minor = line(h.x, grad, u_style.y, 0.85, vec2(0.18, 0.35));
-    float a = major*0.66 + (1.-major)*minor*0.40;
+    // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
+    // The heavier fifth line survives until it too is crowded (6 to 3 px).
+    float major = line(h.x, grad, 5.*u_style.y, 1.45, vec2(1./6., 1./3.));
+    float minor = line(h.x, grad, u_style.y, 0.85, vec2(1./8., 1./4.));
+    float a = (major*0.66 + (1.-major)*minor*0.40) * inkMask();
     colour = vec4(vec3(0.43, 0.26, 0.13)*a, a) + (1.-a)*colour;
   }
 }
@@ -114,6 +132,7 @@ type contour = {
   tx : float;
   ty : float;
   metres : int;
+  span : float;  (** Straight half-span in CSS pixels. *)
   priority : int;
 }
 
@@ -121,6 +140,9 @@ type layer = {
   source : Dem_source.t;
   program : WebGL.program Js.t;
   texture : WebGL.texture Js.t;
+  mask : WebGL.texture Js.t;
+  mutable gaps : (contour * float) list;
+  mutable mask_view : Camera.t option;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   height : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -170,6 +192,13 @@ let make_layer (gl : Gl.ctx) source capacity =
   let uniform name = Gl.uniform gl program name in
   gl##useProgram program;
   gl##uniform1i (uniform "u_grid") 0;
+  gl##uniform1i (uniform "u_gaps") 1;
+  let mask = gl##createTexture in
+  gl##activeTexture gl##._TEXTURE1;
+  gl##bindTexture gl##._TEXTURE_2D_ mask;
+  List.iter
+    (fun p -> gl##texParameteri gl##._TEXTURE_2D_ p gl##._NEAREST)
+    [ gl##._TEXTURE_MIN_FILTER_; gl##._TEXTURE_MAG_FILTER_ ];
   let texture = gl##createTexture in
   let target = gl##._TEXTURE_2D_ARRAY_ in
   gl##activeTexture gl##._TEXTURE0;
@@ -186,6 +215,9 @@ let make_layer (gl : Gl.ctx) source capacity =
     [ gl##._TEXTURE_WRAP_S_; gl##._TEXTURE_WRAP_T_ ];
   {
     program;
+    mask;
+    gaps = [];
+    mask_view = None;
     texture;
     source;
     bounds = uniform "u_bounds";
@@ -393,16 +425,16 @@ let style (cam : Camera.t) =
   | 13 | 14 -> (1.15, 20.)
   | _ -> (1., 10.)
 
+let same_view (a : Camera.t) (b : Camera.t) =
+  a.cx =. b.cx && a.cy =. b.cy && a.zoom =. b.zoom && a.dpr =. b.dpr
+  && a.width =. b.width && a.height =. b.height
+
 (* Keep numbers on the target grid only. An ancestor can cover several
    disjoint quads and is temporary. Do not duplicate its labels. *)
 let contours t (frame : Map_pack.frame) (cam : Camera.t) =
   let interval = int_of_float (5. *. snd (style cam)) in
   match t.state with
-  | Loaded { cached = Some (c, items); _ }
-    when c.cx =. cam.cx && c.cy =. cam.cy && c.zoom =. cam.zoom
-         && c.dpr =. cam.dpr && c.width =. cam.width && c.height =. cam.height
-    ->
-      items
+  | Loaded { cached = Some (c, items); _ } when same_view c cam -> items
   | Loaded ({ visible = first :: _; _ } as l) when interval > 0 ->
       let world = Mercator.radius *. 2. *. Float.pi in
       let size = world /. float (1 lsl first.z) in
@@ -418,14 +450,11 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
               let get i =
                 Js.float_of_number (Typed_array.unsafe_get r.anchors i)
               in
-              for k = 0 to (r.anchors##.length / 6) - 1 do
-                let i = k * 6 in
+              for k = 0 to (r.anchors##.length / 7) - 1 do
+                let i = k * 7 in
                 let metres = int_of_float (get (i + 4)) in
                 let slope = get (i + 5) /. (cell *. ppu *. float interval) in
-                if
-                  metres mod interval = 0
-                  && slope >. 0.002 *. cam.dpr
-                  && slope <. 0.075
+                if metres mod interval = 0 && slope >. 0.002 && slope <. 0.075
                 then
                   let x = x0 +. (cell *. get i)
                   and y = y0 -. (cell *. get (i + 1)) in
@@ -448,6 +477,7 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
                         tx = get (i + 2);
                         ty = get (i + 3);
                         metres;
+                        span = get (i + 6) *. cell *. ppu;
                         priority;
                       }
                       :: !labels
@@ -455,11 +485,68 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
           | _ -> ())
         l.visible;
       let items =
-        List.sort (fun a b -> compare a.priority b.priority) !labels
+        (* Give longer straight sections first choice. Cap the preference
+           once both sides comfortably fit a number. *)
+        List.sort
+          (fun a b ->
+            let rank c = Float.min 30. c.span in
+            let order = Float.compare (rank b) (rank a) in
+            if order = 0 then compare a.priority b.priority else order)
+          !labels
       in
       l.cached <- Some ({ cam with cx = cam.cx }, items);
       items
   | _ -> []
+
+let set_gaps t gaps =
+  match t.state with
+  | Loaded l when gaps != l.gaps ->
+      l.gaps <- gaps;
+      l.mask_view <- None
+  | _ -> ()
+
+(* One texel per 32 CSS pixels. Every cell intersecting the bounding square
+   stores the centre and half-axis of the same capsule. The 110 px minimum
+   centre spacing exceeds the diagonal of (32 + 2*22) px, so two squares
+   cannot occupy the same cell. Use bottom-up screen coordinates like GL. *)
+let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
+  gl##activeTexture gl##._TEXTURE1;
+  gl##bindTexture gl##._TEXTURE_2D_ l.mask;
+  let reuse (c : Camera.t) =
+    if List.is_empty l.gaps then
+      c.width =. cam.width && c.height =. cam.height && c.dpr =. cam.dpr
+    else same_view cam c
+  in
+  if not (Option.fold ~none:false ~some:reuse l.mask_view) then begin
+    let dpr = cam.dpr in
+    let w = Float.round (cam.width *. dpr) /. dpr
+    and h = Float.round (cam.height *. dpr) /. dpr in
+    let cells n = max 1 (int_of_float (ceil (n /. 32.))) in
+    let cols = cells w and rows = cells h in
+    let data = new%js Typed_array.float32Array (4 * cols * rows) in
+    let ppu = Camera.pixels_per_unit cam in
+    let cell x = int_of_float (floor (x /. 32.)) in
+    List.iter
+      (fun ((a : contour), half) ->
+        let x = (w /. 2.) +. ((a.x -. cam.cx) *. ppu)
+        and y = (h /. 2.) +. ((a.y -. cam.cy) *. ppu) in
+        let length = Float.min 15. (Float.max 1. (half -. 4.)) in
+        let r = length +. 7. in
+        for j = max 0 (cell (y -. r)) to min (rows - 1) (cell (y +. r)) do
+          for i = max 0 (cell (x -. r)) to min (cols - 1) (cell (x +. r)) do
+            let k = 4 * ((j * cols) + i) in
+            Typed_array.set data k (Js.float x);
+            Typed_array.set data (k + 1) (Js.float y);
+            Typed_array.set data (k + 2) (Js.float (length *. a.tx));
+            Typed_array.set data (k + 3) (Js.float (-.length *. a.ty))
+          done
+        done)
+      l.gaps;
+    let float_texels : WebGL.pixelType = Js.Unsafe.get gl (Js.string "FLOAT") in
+    gl##texImage2D_fromView gl##._TEXTURE_2D_ 0 gl##._RGBA32F_ cols rows 0
+      gl##._RGBA float_texels data;
+    l.mask_view <- Some { cam with cx = cam.cx }
+  end
 
 let draw t frame (cam : Camera.t) =
   match t.state with
@@ -469,6 +556,7 @@ let draw t frame (cam : Camera.t) =
       let ex, interval = style cam in
       gl##useProgram l.program;
       gl##bindVertexArray_ Js.null;
+      bind_mask gl l cam;
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
       gl##uniform3f l.style (Js.float ex) (Js.float interval) (Js.float cam.dpr);
@@ -518,6 +606,7 @@ let stats t ~labels =
     [|
       ("resident", n resident);
       ("labels", n labels);
+      ("gaps", n (match t.state with Loaded l -> List.length l.gaps | _ -> 0));
       ("evictions", n evictions);
       ("visible", n visible);
       ("fallbacks", n fallbacks);
