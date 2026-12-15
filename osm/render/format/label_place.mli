@@ -39,7 +39,15 @@
     lengths, in metres). Zooming in only adds point labels and zooming out only
     removes them (but for those whose zoom range ends); a line label stays where
     it was unless a label of higher priority now needs the room or the path
-    under it bends too much at the new scale. *)
+    under it bends too much at the new scale.
+
+    {b Bands} (December 15, 2026): the labels with an icon (points of interest)
+    are tried before those without (in the second pass, the house numbers), and
+    the labels kept are tried first only within their band: a house number kept
+    from step [k] is tried at step [k + 1] after every point of interest, and
+    gives its room to one that now fits there (it may then disappear while
+    zooming in). A chain without icons (the first pass) is one band, its order
+    as before. *)
 
 type candidate = {
   priority : int;
@@ -145,15 +153,16 @@ val ranking_order : ranking -> int array
 
     {b Invariant.} For a candidate array [C] (with each candidate's zoom range)
     and a zoom [z], the labels shown are [P(level z)], where [P(0)] is {!place}
-    at the base zoom of the candidates eligible there, and [P(k + 1)] is the
-    placement at zoom [base + (k + 1) / 4] of the candidates eligible there, the
-    point labels placed in [P(k)] tried first (by priority), then all the others
-    by priority (the line labels of [P(k)] at their places there first): a
-    function of the set [C] and of [z] only, not of the order of [C] (as
-    {!place}), the zooms visited before, nor of how the work was cut
-    ({!advance}). A candidate of range [\[lo, hi)] is eligible at step [k] of
-    zoom [z_k] when [lo < z_k + step] and [hi > z_k]: it shows from the step
-    whose quarter holds [lo]. *)
+    at the base zoom of the candidates eligible there (but by band: those with
+    an icon first), and [P(k + 1)] is the placement at zoom [base + (k + 1) / 4]
+    of the candidates eligible there, by band (those with an icon, then the
+    others), within a band the point labels placed in [P(k)] tried first (by
+    priority), then all the others by priority (the line labels of [P(k)] at
+    their places there first): a function of the set [C] and of [z] only, not of
+    the order of [C] (as {!place}), the zooms visited before, nor of how the
+    work was cut ({!advance}). A candidate of range [\[lo, hi)] is eligible at
+    step [k] of zoom [z_k] when [lo < z_k + step] and [hi > z_k]: it shows from
+    the step whose quarter holds [lo]. *)
 
 val step : float
 (** 0.25. *)
@@ -192,9 +201,10 @@ val chain :
     chain of the same base, placed first. Step [k] of this chain begins with the
     boxes of step [k] of [under] in its grid, so its labels take the room the
     other left and never change it: [under]'s steps are exactly as without this
-    chain. A label of this chain kept from step [k - 1] is tried first at step
-    [k] as usual, but may then not fit (a label of [under] that moved or
-    appeared took its room). *)
+    chain. A label of this chain kept from step [k - 1] is tried first in its
+    band at step [k] as usual, but may then not fit (a label of [under] that
+    moved or appeared took its room, or, a house number, a point of interest of
+    the band before). *)
 
 val candidates : chain -> candidate array
 (** The candidates of a chain, measured as far as tried (with [measure]). *)
