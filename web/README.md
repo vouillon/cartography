@@ -1464,8 +1464,19 @@ the candidates eligible up to the step placed), the same placement as measuring 
 The chain of the labels is kept when only the label sets change (group 3 arriving at
 16.5). A point of interest whose icon alone does not fit is not measured (its box holds
 the icon's). The house numbers of the second chain come after the points of interest
-(lower priority), but with the chain's hysteresis: one placed at a step is tried first at
-the next, before the points of interest not placed at the step below.
+(lower priority), with the chain's hysteresis within their band only (December 15, 2026,
+`Label_place.step_order`): at each step the chain tries the labels with an icon, those
+of the step below first, then the labels without, those of the step below first. Before,
+the hysteresis covered the whole chain: a house number placed at a step where a point of
+interest at its place was refused (a label of the first chain in its way at that step
+only) was tried first at the next, and kept the room at every step above (the Carrefour
+Market of 37 rue de Lyon, Paris, hidden by its "37" from zoom 17.25 up). Now a house
+number can disappear while zooming in, at the step where a point of interest takes its
+room; the first chain, without icons, is one band, placed exactly as before (checked on
+Paris and Luxembourg, every step of 29 views). Tested by `test_labels` (the case above,
+synthetic) and `test_label_kept` (on maps with points of interest given as arguments: at
+every step of views at zooms 16.5 to 19, no point of interest refused with only house
+numbers in its way; the default run has none and prints SKIP).
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

@@ -1287,14 +1287,27 @@ let cache_grid c d g =
   c.last_grid_step <- d;
   c.last_grid <- Some g
 
-(* Step [k]'s candidates, in the order they are tried: the point labels placed at step
-   [k - 1] (by priority), then all the others by priority. Kept points first, because
-   they surely fit again (their anchors only move apart). Kept line labels are not
-   ahead of the rest: a place becoming eligible must not lose to a road name placed
+(* Step [k]'s candidates, in the order they are tried, by band: the labels with an icon
+   (points of interest), then those without; within a band, the point labels placed at
+   step [k - 1] (by priority), then all the others by priority. Kept points first,
+   because they surely fit again (their anchors only move apart). Kept line labels are
+   not ahead of the rest: a place becoming eligible must not lose to a road name placed
    before it was (a village at its latest zoom hidden by a street at every step
    above). A line label tries first the places it had (their arc lengths in metres),
    then the usual ones: zooming in, it stays where it was unless a label of higher
-   priority now needs the room. *)
+   priority now needs the room.
+
+   The bands (December 15, 2026): the privilege of the labels kept holds within a band,
+   never against a band before. A house number (no icon, after every point of interest
+   in priority) placed while a point of interest was refused (a label of the first
+   chain in its way at that step only) otherwise held the room at every step above,
+   tried before it (the Carrefour Market of 37 rue de Lyon, Paris, hidden by "37" from
+   zoom 17.25 up). By icon rather than by a threshold of priority: what makes a point of
+   interest is its class (its icon, in the manifest), and the first chain, without
+   icons, is one band: its order is as before. The labels of a band before are no more
+   than tried first: a house number kept may not fit again (a point of interest took
+   its room), so only the kept points of the first band, or of both when every
+   candidate of the first is kept, are placed without a test. *)
 let step_order c k =
   let n = Array.length c.all in
   let z = step_zoom ~base:c.base k in
@@ -1317,34 +1330,58 @@ let step_order c k =
     | Some pr -> Int_tbl.iter (fun _ r -> r := List.rev !r) pr
     | None -> ()
   end;
+  (* The first band (with an icon) from the start of the buffers, the second from their
+     end (in reverse order): one pass, no other buffer. *)
   let order_buf = c.order_buf and rest_buf = c.rest_buf in
   let by_rank = c.by_rank and zooms = c.zooms and all = c.all in
-  let np = ref 0 and nr = ref 0 in
+  let np = ref 0 and nr = ref 0 and kp = ref n and kr = ref n in
   for idx = 0 to n - 1 do
     let i = by_rank.(idx) in
     let lo, hi = zooms.(i) in
-    if lo <. z_hi && hi >. z then
-      if before.(i) && not all.(i).line then begin
-        order_buf.(!np) <- i;
-        incr np
+    if lo <. z_hi && hi >. z then begin
+      let l = all.(i) in
+      let kept = before.(i) && not l.line in
+      if l.icon >. 0. then
+        if kept then begin
+          order_buf.(!np) <- i;
+          incr np
+        end
+        else begin
+          rest_buf.(!nr) <- i;
+          incr nr
+        end
+      else if kept then begin
+        decr kp;
+        order_buf.(!kp) <- i
       end
       else begin
-        rest_buf.(!nr) <- i;
-        incr nr
+        decr kr;
+        rest_buf.(!kr) <- i
       end
+    end
   done;
   if k > 0 then Array.iter (fun (p : placed) -> before.(p.cand) <- false) prev;
-  let total = !np + !nr in
+  let mp = n - !kp and mr = n - !kr in
+  let total = !np + !nr + mp + mr in
   let order =
     if total = 0 then [||]
     else begin
       let a = Array.make total 0 in
       if !np > 0 then Array.blit order_buf 0 a 0 !np;
       if !nr > 0 then Array.blit rest_buf 0 a !np !nr;
+      let o = !np + !nr in
+      for j = 0 to mp - 1 do
+        a.(o + j) <- order_buf.(n - 1 - j)
+      done;
+      let o = o + mp in
+      for j = 0 to mr - 1 do
+        a.(o + j) <- rest_buf.(n - 1 - j)
+      done;
       a
     end
   in
-  (order, !np, prior)
+  (* The prefix of kept points: placed at step [k - 1] together, they fit again. *)
+  (order, (if !nr = 0 then !np + mp else !np), prior)
 
 let rec advance c k ~continue =
   (* [continue] is also asked before a step is begun once another was finished by this

@@ -1284,6 +1284,89 @@ let test_two_pass () =
     && P.icon_box { c with text = "" } 0. 0. = (-8.5, -8.5, 8.5, 8.5))
     ""
 
+(* A house number kept against a point of interest (December 15, 2026; the Carrefour
+   Market of 37 rue de Lyon, Paris, hidden by "37" from zoom 17.25 up). At step 0 a label
+   of the first chain (eligible at that step only) covers the icon of a point of
+   interest, which is not placed; a house number at the same spot (on its text), of lower
+   priority, is placed. At step 1 the label is gone: the point of interest is tried
+   before the house number kept (labels with an icon are a band of their own, tried
+   first), placed; the house number no longer fits. In a single chain (no [under]), a
+   house number kept after a point of interest is tried, not placed blindly. *)
+let test_kept_band () =
+  let base = 17. in
+  let ppu = Mercator.pixels_per_unit ~zoom:base in
+  let m px = px /. ppu in
+  let blocker =
+    cand ~id:1 ~priority:450_000 ~width:20. ~height:12. ~padding:1.
+      [ m (-15.) ]
+      [ 0. ]
+  in
+  let poi =
+    cand ~id:2 ~cls:1 ~priority:689_500 ~padding:1. ~icon:15. ~width:100.
+      ~height:21.5 ~text:"Carrefour Market" [ 0. ] [ 0. ]
+  and hn =
+    cand ~id:3 ~cls:2 ~priority:100_000 ~width:14. ~height:16. ~padding:1.
+      ~text:"37"
+      [ m 40. ]
+      [ 0. ]
+  in
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let has c (a : P.placed array) id =
+    Array.exists
+      (fun (q : P.placed) ->
+        Float.equal (P.candidates c).(q.cand).id (float id))
+      a
+  in
+  (* Two chains: the blocker in the first; the point of interest and the house number
+     in the second (in both orders of the array). *)
+  let two second =
+    let c = P.chain ~base [| blocker |] [| (base, base +. P.step) |] in
+    let pc =
+      P.chain ~under:c ~base second
+        (Array.map (fun _ -> (base, infinity)) second)
+    in
+    let s0 = step pc 0 and s1 = step pc 1 and s2 = step pc 2 in
+    Array.length (step c 0) = 1
+    && Array.length (step c 1) = 0
+    && (not (has pc s0 2))
+    && has pc s0 3 && has pc s1 2
+    && (not (has pc s1 3))
+    && has pc s2 2
+    && not (has pc s2 3)
+  in
+  check
+    "a house number kept does not keep the room of a point of interest from \
+     the step below (two chains)"
+    (two [| poi; hn |] && two [| hn; poi |])
+    "";
+  (* One chain (no [under]): the labels with an icon are tried first even at step 0, so
+     the point of interest is eligible from step 1 only. Its band is tried before the
+     house numbers kept: the one at its place is tried, not placed blindly as a kept
+     label (it no longer fits); another one, elsewhere, stays. *)
+  let one =
+    let far =
+      cand ~id:4 ~cls:2 ~priority:100_000 ~width:14. ~height:16. ~padding:1.
+        ~text:"39"
+        [ m 400. ]
+        [ 0. ]
+    in
+    let all = [| hn; poi; far |] in
+    let c =
+      P.chain ~base all
+        [| (base, infinity); (base +. P.step, infinity); (base, infinity) |]
+    in
+    let s0 = step c 0 and s1 = step c 1 in
+    has c s0 3 && has c s0 4
+    && (not (has c s0 2))
+    && has c s1 2
+    && (not (has c s1 3))
+    && has c s1 4 && no_overlaps s1
+  in
+  check
+    "a house number kept does not keep the room of a point of interest from \
+     the step below (one chain)"
+    one ""
+
 (* Instances (December 15, 2026): a long street's name repeated along it, from zoom 18.5
    to 21.75 (the client keeps fades by instance). At every step its instances have
    distinct values; one kept in place from a step to the next keeps its value, as does
@@ -1400,6 +1483,7 @@ let () =
   test_chain ();
   test_instances ();
   test_two_pass ();
+  test_kept_band ();
   test_format ();
   test_format_v2 ();
   test_style ();
