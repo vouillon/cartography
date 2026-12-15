@@ -45,7 +45,8 @@ instead of the Rust decoder) or `decoder=bytes` (the same, through OCaml bytes),
 measure their cost), `labels=0` (no labels: none fetched
 nor drawn), `labelatlas=ROWS` (a smaller label atlas, to test it full),
 `chunkbudget=MS` (ms of chunk reading and uploading per frame, the rest queued for the
-next frames, those in the view first; default 16; 0: none, every chunk of an answer at once;
+next frames in the order of the requests, the geometry in the view first; default 16;
+0: none, every chunk of an answer at once;
 `chunk_loader.mli`, "Budget"), `uploadcheck=1` (`getError` after each chunk uploaded, to
 tell which upload made a WebGL error; off by default: each call waits for the GPU
 process, about 2 ms per chunk on a phone and 8 to 9 ms right after a frame, and errors
@@ -1101,8 +1102,11 @@ OSM id, and one range per draw group (class, layering bucket).
 `osm/render/format/chunk_policy.mli`, shared with the native tests): the tier from the
 zoom with 0.3 levels of hysteresis; the chunks of the view (plus 10% on each side) by a
 walk of the manifest's tree, and those of tier 0; missing ones fetched by HTTP range,
-adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first then
-nearest first, 6 requests at a time, aborted when none of their chunks is wanted any
+adjacent ones coalesced (gaps up to 32 kB, up to 1 MB per request), tier 0 first, then
+the geometry in the view, its label chunks, the geometry of the margin and its label
+chunks, nearest first within each (the map of the view before its labels: at zoom 14 over
+Paris, 445 label chunks delayed the map of a reload by 0.6 s), 6 requests at a
+time, aborted when none of their chunks is wanted any
 more; each chunk read in place from the response and uploaded (points texture, element
 buffer), then the response dropped; an LRU of uploaded chunks bounded in GPU bytes
 (default 96 MB, `cache=MB`), never evicting what is wanted or drawn. Until all the
@@ -1963,7 +1967,11 @@ December 10 data the pan needed a single request); four views on fresh pages
 (bytes, requests, time to the settled frame, GPU time by timer queries, CPU time) for
 each fill path and at two canvas sizes; the two fill paths compared pixel by pixel;
 the four views with `chunkbudget=1` (chunks spread over frames) against `chunkbudget=0`, pixel
-for pixel once settled; tiers 1 and 2 against the full data (measured only).
+for pixel once settled; tiers 1 and 2 against the full data (measured only); the map of
+the view before its labels: the city at zoom 14 reloaded from the offline store (the
+benchmark's cold mode, with the default budget and with 1 ms), at most 2 of its 14 label
+chunks read before its geometry is loaded (`earlyLabels` in `__map.stats()`; 14 with the
+order of before), and labels shown (`ONLY=order` runs this suite alone).
 
 Labels (M9): `test/render/test_labels.ml` (placement independent of the order of the
 candidates, no overlap, priorities, upright and repeated line labels, bent and short
@@ -2020,7 +2028,7 @@ error otherwise):
 | `project(lon, lat)` | CSS pixel `[x, y]` (from the top left) of a point, with the camera used by the shaders |
 | `unproject(x, y)` | `[lon, lat]` |
 | `setView(lon, lat, zoom)` | moves and draws now |
-| `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier |
+| `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier, label chunks of the view (`labelChunks`, `labelsComplete`), label chunks read (`labelReads`) and of them before the view's geometry was loaded (`earlyLabels`) |
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |

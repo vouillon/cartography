@@ -8225,3 +8225,105 @@ gained. Every loss is explained as above.
 
 **Not verified.** No phone (it was not connected); the phone viewport was emulated in
 desktop Chrome. The load on the machine was not controlled. France was not rebuilt.
+
+## Map chunks before label chunks
+
+December 15, 2026. HEAD 16c8d70 (the before build, exported with `git archive`) against
+the working tree at 8f40e1c plus this patch (the after build; the two commits in between
+touch the style only, and the working tree also held uncommitted relief work, not used
+by these pages). Release builds, headless Chrome on the laptop's GPU.
+
+**The cause.** On a reload of Paris at zoom 14 the chunk loader asked for 445 label
+chunks of the view (points of interest and house numbers included, with the margin)
+before its 240 geometry chunks: tier 0 first, then label chunks, then the rest. With the
+offline store, reads go 16 at a time and complete about 16 per frame, so the first 560
+ms after the fallback tier went to label chunks: only tier 0 was drawn until 0.75 s, and
+the map was complete at 1.1 s. The per-frame budget was not the cause: the geometry
+chunks took 75 ms of main-thread time in all, and a label chunk of version 2 is inflated
+and decoded outside the budget.
+
+**The change** (`web/chunk_loader.ml`). One order for the requests, from the store and
+from the network, and for the queue of chunks received: tier 0, the geometry meeting the
+view, the label chunks meeting it, the geometry of the margin, its label chunks; nearest
+to the view centre first within each, as before; in the queue, chunks no longer wanted
+come first (they are dropped). Labels still appear only once the whole set of the view
+is loaded. Label chunks follow every geometry chunk in the data file, so a coalesced
+request hardly ever holds both, and the requests and bytes of a load are unchanged. A
+label chunk that arrives no longer asks for a frame unless the set is then complete:
+with the map drawn first, a frame of the whole map for each of the 445 answers put the
+labels on screen 350 ms later (1.62 s instead of 1.25 s, four reloads each). No share of
+the work is kept for labels: on fast pans at zoom 14 the label chunks were read during
+the pan as before (370 to 390 of them), and sets of labels were placed during the pan as
+before. The queue stays a list: at most 200 chunks queued, 4 ms of taking in all over a
+load of 700 chunks.
+
+**Measured.** Medians, in ms from the start of the navigation. "Map" is the frame where
+every visible chunk of the tier is drawn, "labels" the first frame with a placed label
+set. Warm: a reload with the chunks in the offline store (5 runs). Cold: an empty store
+(`storeclear=1`) or none (`store=0`), on the local server or with `LATENCY=100` (3
+runs). Laptop 1650x1000; phone viewport 411x788 at a pixel ratio of 2.625 (emulated).
+
+| view, load | device | map before | map after | labels before | labels after |
+| :-- | :-- | --: | --: | --: | --: |
+| Paris z14, warm | laptop | 1,143 | 546 | 1,016 | 1,187 |
+| Paris z15.5, warm | laptop | 310 | 202 | 335 | 361 |
+| Paris z17, warm | laptop | 177 | 162 | 226 | 231 |
+| Luxembourg-Ville z15, warm | laptop | 184 | 191 | 183 | 186 |
+| Paris z14, warm | phone | 386 | 243 | 377 | 411 |
+| Paris z15.5, warm | phone | 215 | 179 | 230 | 234 |
+| Paris z14, empty store | laptop | 669 | 622 | 1,115 | 1,185 |
+| Paris z14, no store | laptop | 520 | 442 | 876 | 1,162 |
+| Paris z14, empty store, 100 ms | laptop | 1,756 | 1,583 | 1,910 | 2,371 |
+| Paris z14, no store, 100 ms | laptop | 3,289 | 2,002 | 2,999 | 3,764 |
+| Paris z14, empty store | phone | 420 | 372 | 490 | 558 |
+| Paris z14, no store, 100 ms | phone | 2,394 | 1,483 | 2,382 | 2,573 |
+
+- The first frame (tier 0) is unchanged (150 to 200 ms warm). Half of the view's chunks:
+  930 → 359 ms at zoom 14 on the laptop, warm.
+- Labels come later by at most the time the map took before: the largest delays are 765
+  ms (no store, 100 ms of latency, where the map took 2.65 s after the first frame) and
+  461 ms (empty store, 100 ms; 550 ms). Against the time the map now takes (complete
+  minus first frame), the delay is smaller on reloads (171 ms against 352 at zoom 14,
+  warm) and with no store and latency (765 against 1,370), but at parity in two cold
+  cases, with 3 runs each: 461 against 465 (empty store, 100 ms) and 286 against 270 (no
+  store, local server).
+- Putting the label chunks of the margin before its geometry (measured, not kept):
+  labels of zoom 14 on the laptop 1.29 s instead of 1.25 s warm (4 runs each), 3.53 s
+  instead of 3.73 with no store and 100 ms, but 2.30 s instead of 2.12 with an empty
+  store and 100 ms and 0.97 s instead of 0.90 with no store on the local server (3 runs
+  each).
+- Requests and bytes of a cold load are the same: 28 requests and 10.41 MB at zoom 14 on
+  the laptop, 19 and 3.57 MB on the phone, 9 and 1.31 MB at Luxembourg-Ville. When the
+  map is complete fewer have been made (20 requests and 7.99 MB instead of 28 and 10.28
+  MB, no store, 100 ms).
+- Intervals between `requestAnimationFrame` callbacks while loading (p95 and maximum;
+  the CPU time of each frame was not recorded) are within the runs' spread: 32 and 45 ms
+  against 33 and 40 at zoom 14 warm. No long task over 50 ms warm; cold, a median of 0
+  to 2 per load at zoom 14 on the laptop (0 to 1 before).
+- Luxembourg-Ville does not change: in that map the label chunks are in the manifest and
+  the geometry in pages of the index, so on a fresh page the label chunks are asked for
+  while the pages load, before any geometry is known. With an empty store (and with no
+  store on the local server, phone viewport), 88 to 377 of the label chunks of Paris
+  were read before the map was complete (none with no store over a slow link);
+  presumably label answers arriving while the last geometry answers are on the way (not
+  verified).
+- Fast pan at zoom 14 over Paris (120 frames, about three screen widths, 2 to 5 s;
+  longer pans were not measured): on the laptop every frame of the pan drew the complete
+  tier (113 of 121 before); on the phone 38 of 121 (26). With no store and 100 ms of
+  latency the map of the last view was complete 0.9 s after the pan instead of 2.3 s,
+  its labels 2.2 s instead of 1.9 s.
+
+**Checked.** A new suite of `web/test/chunks.sh` (`order`, `ONLY=order` alone): the city
+of Luxembourg at zoom 14, 1600x1200, reloaded from the store (the benchmark's cold
+mode), with the default budget and with `chunkbudget=1`: 0 of its 14 label chunks read
+before its geometry was loaded in 5 runs out of 5 (at most 2 allowed), labels shown;
+with the old order restored in the same build, 14 of 14 and the suite fails. It checks
+the order of the requests: with only the order of the queue restored it still passes
+(from the store each answer is one chunk); the queue's order is not tested on its own.
+`__map.stats()` gives `labelReads` and `earlyLabels` for it, and `labelChunks` and
+`labelsComplete`. Since label chunks alone ask for no frame, the HUD's chunk counts are
+not redrawn while they load. `dune test`, `chunks.sh`, `smoke.sh` and `offline.sh`
+(`REGIONS=luxembourg`) pass.
+
+**Not verified.** No phone (it was not connected); the phone viewport was emulated in
+desktop Chrome. The load on the machine was not controlled.

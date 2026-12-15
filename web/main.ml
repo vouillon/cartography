@@ -517,6 +517,10 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                     ("pagesLoaded", f c.pages_loaded);
                     ("pageRequests", f c.page_requests);
                     ("pageBytes", f (Js.float c.page_bytes));
+                    ("labelChunks", f c.label_chunks);
+                    ("labelsComplete", f (Js.bool c.labels_complete));
+                    ("labelReads", f c.label_reads);
+                    ("earlyLabels", f c.early_labels);
                   ]);
             o)));
   set "pixelStats" (f (Js.wrap_callback (fun () -> pixel_stats app)));

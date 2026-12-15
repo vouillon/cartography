@@ -77,6 +77,8 @@ type stats = {
   pages_loaded : int;
   page_requests : int;
   page_bytes : float;
+  label_reads : int;
+  early_labels : int;
 }
 
 (* A chunk received, waiting for its turn to be read and uploaded ([budget]). *)
@@ -149,6 +151,12 @@ type t = {
   mutable inflating : int;  (** Label chunks of format 2 being inflated. *)
   mutable generation : int;
       (** Incremented by {!reset}: an inflation of before is dropped. *)
+  mutable touched : int;
+      (** Geometry chunks handled and chunks refused: what may change the
+          drawing (label chunks change it only once their set is complete). *)
+  mutable label_reads : int;  (** Label chunks whose reading started. *)
+  mutable early_labels : int;
+      (** Of which while the view's geometry was not all loaded. *)
 }
 
 let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
@@ -210,6 +218,9 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     stale = 0;
     inflating = 0;
     generation = 0;
+    touched = 0;
+    label_reads = 0;
+    early_labels = 0;
   }
 
 let manifest t = t.m
@@ -221,6 +232,10 @@ let loaded t i =
   match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
 
 let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
+
+(* The label chunks of the view (with the margin) are all loaded, their pages too: the
+   next {!update} takes them as the set to show. *)
+let labels_ready t = t.label_pages_ok && List.for_all (loaded t) t.label_view
 let current_tier t = Option.value t.tier ~default:0
 let key t i = Store.map_key t.m.content_hash t.m.chunks.(i).hash
 
@@ -310,7 +325,14 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
     h
   in
   let timed = ref true in
-  (if Map_manifest.is_label_chunk t.m i then
+  let label = Map_manifest.is_label_chunk t.m i in
+  if label then begin
+    t.label_reads <- t.label_reads + 1;
+    if not (t.pages_ok && List.for_all (loaded t) t.visible) then
+      t.early_labels <- t.early_labels + 1
+  end
+  else t.touched <- t.touched + 1;
+  (if label then
      match Map_labels.stored_version (sub ()) with
      | exception Container.Format_error msg ->
          t.states.(i) <- Absent;
@@ -381,7 +403,10 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
                          nth;
                        }
                        :: t.timings;
-                     t.on_change ()
+                     (* A frame once the set is complete, or to ask again for a
+                        chunk refused. *)
+                     if labels_ready t || t.states.(i) == Absent then
+                       t.on_change ()
                    end)
                |> Promise.catch (fun e ->
                    if finish () then begin
@@ -475,27 +500,54 @@ let meets (a : Map_chunk.box) (b : Map_chunk.box) =
   a.min_x <=. b.max_x && b.min_x <=. a.max_x && a.min_y <=. b.max_y
   && b.min_y <=. a.max_y
 
+(* The order of the chunks, for their requests and in the queue: 0 tier 0 (the
+   fallback, a few small chunks), 1 the geometry meeting the view (no margin), 2 the
+   label chunks meeting it, 3 the geometry of the margin, 4 the label chunks of the
+   margin. The map of the view comes before its labels: since points of interest and
+   house numbers, a dense view has hundreds of label chunks, which took the store's
+   reads and the requests while only tier 0 was drawn. The labels, shown once the whole
+   set of the view (margin included) is loaded, follow it; they are not starved while
+   panning (the geometry that enters the view is a strip at its edge, and from the
+   store or a request, labels take the slots it leaves; measured on fast pans at zoom
+   14 over Paris), so no share is kept for them. *)
+let rank t i =
+  let label = Map_manifest.is_label_chunk t.m i in
+  if (not label) && Map_manifest.tier_of_chunk t.m i = 0 then 0
+  else
+    match (label, meets t.m.chunks.(i).box t.view) with
+    | false, true -> 1
+    | true, true -> 2
+    | false, false -> 3
+    | true, false -> 4
+
 (* The next chunk of the queue: without a budget, the first received; with one, the
-   first received of those meeting the view (no margin), else the first. *)
+   first received of the least {!rank}, a chunk no longer wanted before all (dropped, it
+   costs nothing). A scan of a list: at most 200 chunks queued at zoom 14 over Paris,
+   4 ms of [take] in all for its 700 chunks. *)
 let take t =
   match t.queue with
   | [] -> None
-  | first :: rest -> (
-      let in_view p = meets t.m.chunks.(p.p_chunk).box t.view in
-      match
-        if Option.is_none t.budget || in_view first then None
-        else List.find_opt in_view rest
-      with
-      | None ->
-          t.queue <- rest;
-          Some first
-      | Some p ->
-          t.queue <- List.filter (fun q -> q != p) t.queue;
-          Some p)
+  | first :: rest when Option.is_none t.budget ->
+      t.queue <- rest;
+      Some first
+  | first :: rest ->
+      let key p = if t.wanted.(p.p_chunk) then rank t p.p_chunk else -1 in
+      let best, _ =
+        List.fold_left
+          (fun ((_, k) as b) p ->
+            if k <= -1 then b
+            else
+              let k' = key p in
+              if k' < k then (p, k') else b)
+          (first, key first)
+          rest
+      in
+      t.queue <- List.filter (fun q -> q != best) t.queue;
+      Some best
 
 (* Without a budget, a chunk received is read and uploaded at once. With one, it is
    queued (still [Loading]) and the queue worked on while the chunks of this frame took
-   less than the budget (at least one chunk per frame), those in the view first; a chunk
+   less than the budget (at least one chunk per frame), in the order of {!take}; a chunk
    no longer wanted when its turn comes is dropped. Returns the chunks read. *)
 let drain t =
   let n = ref 0 in
@@ -624,6 +676,7 @@ and start_checked t store (range : int Chunk_policy.range) =
                       if t.states.(i) == Loading then receive_own t i buf
                   | None ->
                       t.states.(i) <- Stale;
+                      t.touched <- t.touched + 1;
                       t.stale <- t.stale + 1;
                       Gl.report
                         (Printf.sprintf
@@ -651,6 +704,7 @@ and failed t r e =
    ({!deliveries}). *)
 and deliver t ~source ~bytes receive =
   let t0 = now () in
+  let touched = t.touched in
   receive ();
   let chunks = drain t in
   let t1 = now () in
@@ -658,7 +712,13 @@ and deliver t ~source ~bytes receive =
   let t2 = now () in
   refill t;
   let t3 = now () in
-  t.on_change ();
+  (* A frame when the drawing may change, or to go on with the queue (a frame renews
+     the budget). Label chunks alone change nothing drawn until their set is complete:
+     no frame for them (now that they come after the map, a frame of the whole map for
+     each answer put the 445 label chunks of zoom 14 over Paris on screen 350 ms later,
+     on a laptop). *)
+  if t.touched <> touched || (not (List.is_empty t.queue)) || labels_ready t
+  then t.on_change ();
   t.deliveries <-
     {
       at = t0;
@@ -736,12 +796,8 @@ and refill t =
           (((b.min_x +. b.max_x) /. 2.) -. cx)
           (((b.min_y +. b.max_y) /. 2.) -. cy)
       in
-      (* Tier 0 (the fallback), then label chunks (small; labels wait for all of the
-         view's), then the rest; nearest first. *)
-      ( (if Map_manifest.is_label_chunk t.m i then 1
-         else if Map_manifest.tier_of_chunk t.m i = 0 then 0
-         else 2),
-        d )
+      (* By {!rank}, then nearest first. *)
+      (rank t i, d)
     in
     let compare_priority (a, ad) (b, bd) =
       let c = Int.compare a b in
@@ -778,7 +834,7 @@ and refill t =
               let q = priority i in
               if compare_priority p q <= 0 then p else q
             in
-            (List.fold_left min_priority (3, infinity) r.items, r))
+            (List.fold_left min_priority (max_int, infinity) r.items, r))
         |> List.sort (fun (a, _) (b, _) -> compare_priority a b)
       in
       let n = ref net in
@@ -970,6 +1026,8 @@ let stats t =
     pages_loaded = Map_pages.loaded_count t.pages;
     page_requests = Map_pages.requests t.pages;
     page_bytes = Map_pages.bytes t.pages;
+    label_reads = t.label_reads;
+    early_labels = t.early_labels;
   }
 
 let settled t =
