@@ -1,15 +1,18 @@
 """Small synthetic checks, no external DEM or compiled binaries needed."""
 import argparse
 import hashlib
+from pathlib import Path
 import struct
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 from osgeo import gdal
 
+import shards
 from build import (WORLD, archive, common_edges, gradient_squared, hybrid_steps,
-                   plan_steps, planned_tiles, tile_id, tiles, vertical_step)
+                   plan_steps, planned_tiles, region_bounds, tile_id, tiles, vertical_step)
 from compare import contour_bands, lowland_steps, shape, spline
 
 
@@ -72,8 +75,9 @@ class Builder(unittest.TestCase):
         noisy[:, :4] = smooth[:, -4:]
         sources = [((11, 0, 0), noisy), ((12, 0, 0), smooth), ((12, 1, 0), noisy)]
         args = argparse.Namespace(hybrid_policy="balanced")
+        bounds = {11: (0, 0, 1, 1), 12: (0, 0, 2, 1)}
         with patch("build.source_tiles", return_value=sources):
-            parent, west, east = planned_tiles(args, "rough")
+            parent, west, east = planned_tiles(args, "rough", bounds=bounds)
         np.testing.assert_array_equal(parent[2], 0.25)
         np.testing.assert_array_equal(west[2], 0.25)
         expected.fill(0.25)
@@ -219,6 +223,94 @@ class Builder(unittest.TestCase):
                     expected = ((x-2+256*dx) + 2*(y-2+256*dy)) * 2**(10-z)
                     # Compare on the stored grid. GDAL approximates the Lanczos kernel.
                     np.testing.assert_array_equal(np.rint(tile * 4), expected * 4)
+
+    def test_independent_regions(self):
+        # A steep slope starts in the SE region. Its precision affects
+        # both adjacent edges and the diagonally opposite NW corner.
+        gdal.UseExceptions()
+        path = "/vsimem/regions.tif"
+        step = WORLD / (256 * 2**12)
+        raster = gdal.GetDriverByName("GTiff").Create(path, 1100, 1100, 1, gdal.GDT_Float32)
+        raster.SetGeoTransform((-550.5*step, step, 0, 550.5*step, 0, -step))
+        raster.SetProjection("EPSG:3857")
+        y, x = np.indices((1100, 1100))
+        raster.GetRasterBand(1).WriteArray(0.625 + 10*np.maximum(0, np.minimum(x, y)-550))
+        raster = None
+
+        def build(box):
+            args = argparse.Namespace(sources=[path], bbox=box, min_zoom=11, max_zoom=12,
+                                      hybrid_policy="balanced")
+            return {xyz: (grid.copy(), steps) for xyz, grid, steps in planned_tiles(args, "rough")}
+
+        try:
+            # 2 x 2 at z11, 4 x 4 at z12. No data beyond the outer gutters.
+            whole = build((-0.15, -0.15, 0.15, 0.15))
+            self.assertEqual(len(whole), 20)
+            self.assertEqual(whole[12, 2048, 2048][1][0, 0], 2.)
+            self.assertEqual(whole[12, 2047, 2047][0][-2, -2], 0.)
+            spans = [(-0.15, 0.), (0., 0.15)]
+            with patch("build.MAX_SAMPLES", 600**2), patch("build.LIMIT", 5):
+                for west, east in spans:
+                    for south, north in spans:
+                        part = build((west, south, east, north))
+                        self.assertEqual(len(part), 5)
+                        for xyz, (grid, steps) in part.items():
+                            reference, plan = whole.pop(xyz)
+                            np.testing.assert_array_equal(steps, plan)
+                            np.testing.assert_array_equal(grid, reference)
+            self.assertFalse(whole)
+            # Missing halo tiles are optional, missing output data is fatal.
+            with self.assertRaisesRegex(ValueError, "missing heights"):
+                build((0., 0., 0.25, 0.15))
+        finally:
+            gdal.Unlink(path)
+
+    def test_shard_coverage(self):
+        bounds = region_bounds((8.19, 46.14, 10.80, 47.84), 10, 12)
+
+        def coords(region):
+            return {(z, x, y) for z, (l, t, r, b) in region.items()
+                    for x in range(l, r) for y in range(t, b)}
+
+        remaining = coords(bounds)
+        for part in shards.partitions(bounds):
+            xyz = coords(part)
+            self.assertTrue(xyz)
+            self.assertLessEqual(part[12][2] - part[12][0], 16)
+            self.assertTrue(xyz <= remaining)
+            remaining -= xyz
+        self.assertFalse(remaining)
+
+    def test_checkpoint_recovery(self):
+        bounds = {12: (15, 0, 17, 1)}
+        calls = []
+
+        def encode(part):
+            x = part[12][0]
+            calls.append(x)
+            yield x, bytes([x])*32, np.full((4, 4), 0.25)
+            if len(calls) == 2:
+                raise InterruptedError()
+
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print"):
+            directory = Path(tmp)
+
+            def run(key=b"version1"):
+                return [(i, blob, tuple(steps.flat)) for i, blob, steps in
+                        shards.resume(directory, key, bounds, encode)]
+
+            with self.assertRaises(InterruptedError):
+                run()
+            saved, = directory.glob("*.shard")
+            expected = run()
+            self.assertEqual(calls, [15, 16, 16])
+            self.assertEqual(run(), expected)
+            self.assertEqual(calls, [15, 16, 16])
+            saved.write_bytes(saved.read_bytes()[:-1])
+            self.assertEqual(run(), expected)
+            self.assertEqual(calls, [15, 16, 16, 15])
+            self.assertEqual(run(b"version2"), expected)
+            self.assertEqual(calls[-2:], [15, 16])
 
     def test_pages(self):
         blob = bytes([0xd1, 0x40]) + bytes(50)

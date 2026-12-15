@@ -113,7 +113,7 @@ web/serve.sh
 Open [the Rhine valley](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.553,47.135,12.5&routing=0)
 or [the slopes near Steg](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/liechtenstein.dempack&view=9.568,47.119,14.4&routing=0).
 The default profile (`--step rough`) produced 48 tiles across z10–12
-and 1,711,140 bytes. It split 45 tiles and preserved all 73 shared edges.
+and 1,711,172 bytes. It split 45 tiles and preserved all 73 shared edges.
 For comparison, `--step 0.25` produced 2,280,742 bytes. With that fixed
 spacing, on a cold load at Steg (800×600 CSS pixels), the header, directory and two
 adjacent tiles took three requests and 92,258 bytes in total.
@@ -149,8 +149,9 @@ rights reserved.
   per texel, and 0.25 m elsewhere. At those thresholds a half-step
   height error shifts a locally straight contour by about 1/8 texel.
   This estimate does not bound displacement across the whole tile.
-- Adaptive builds read the pyramid twice. The first pass selects steps.
-  The second rounds the four shared samples on each side to the coarsest
+- Adaptive builds read the pyramid once. The first pass selects steps
+  and saves the requested float32 tiles. The second pass replays those
+  samples and rounds the four shared samples on each side to the coarsest
   step among all incident tiles, including diagonal neighbours at corners.
   Every finer step can represent these heights exactly. Use `--step 0.5`
   for a single pass with fixed half-metre spacing. Fixed steps range from
@@ -160,9 +161,8 @@ rights reserved.
   then vertical lifting, MED prediction of LL4, and dense or sparse Rice
   coding of detail blocks. The last byte is zero-padded. The builder writes
   uncompressed DEMPACK1 leaves in Hilbert order, deduplicates identical
-  blobs and stores constant elevations inline. The example uses a single
-  local process per tile for encoding.
-- Larger mosaics use one virtual GDAL warp read in windows of up to 32
+  blobs and stores constant elevations inline.
+- The builder reads a virtual GDAL warp in windows of up to 32
   million samples, including the filter margins. The maximum zoom span
   is four levels above the minimum. Compressed blobs still fit in RAM.
   A regional pack has up to 16,384 tiles and 64 leaves of 256 runs each.
@@ -176,6 +176,68 @@ rights reserved.
   41,076,866 bytes and the three Steg ranges from 128,322 to 112,723 bytes.
   All 2,234 neighbouring pairs of non-flat tiles agreed across the four
   overlapping rows or columns, including 323 pairs with different steps.
+
+### Parallel and resumable builds
+
+Rebuild the release encoder before using the updated builder. By default
+it runs up to four persistent Rust processes. Set `--jobs N` to choose
+the number of workers, including `--jobs 1` for serial encoding. The
+builder keeps GDAL on the main thread, queues at most two tiles per
+worker, and writes the final archive in Hilbert order.
+
+For resumable builds add `--shard-dir` to the build command. For example,
+with the same inputs as above, run
+
+```sh
+python3 dem-rs/build.py --bbox 9.40 47.035 9.68 47.29 \
+  --jobs 4 --shard-dir _build-relief/checkpoints \
+  --out web/data/liechtenstein.dempack \
+  "$DEM/Copernicus_DSM_COG_10_N46_00_E009_00_DEM.tif" \
+  "$DEM/Copernicus_DSM_COG_10_N47_00_E009_00_DEM.tif"
+```
+
+Rerun the command after an interruption. Completed shards are reused
+after a checksum check. Changing the job count or output file preserves
+reuse. The cache key includes each shard's tile bounds, precision profile,
+ordered local inputs and their GDAL sidecars, builder and encoder contents,
+and GDAL and NumPy versions. Input files are hashed on every run. Only
+the final `.dempack` is needed by the viewer.
+
+The builder checkpoints regions of up to 16×16 tiles at the finest zoom
+with all their coarser levels. Each shard plans its own neighbouring
+tiles, so a first checkpointed build can take longer. The saved float32
+samples fit in memory for one shard. Without checkpoints the sample
+buffer spills to a temporary file above 128 MB, using 270,400 bytes per
+requested tile. The final archive is still assembled in memory.
+
+### Building adjoining regions
+
+Use the same ordered source mosaic, maximum zoom, encoder settings and
+GDAL version for all regions. Split on tile boundaries at the minimum
+zoom to avoid duplicate tiles. The builder anchors the virtual warp to
+the world grid so that changing the bounds leaves the resampling grid
+and GDAL blocks unchanged.
+
+The planning pass automatically includes a one-tile ring at every zoom.
+Each side of a join can see the other side's precision, including the
+diagonal neighbours of a four-way corner. Only requested tiles count
+towards the archive limit and appear in the output. Missing samples in a
+requested tile remain an error. The planner skips incomplete neighbours
+outside the requested area. If cropping the source files separately,
+retain enough data for the full neighbouring tiles and filter margins
+along each join. Without that coverage the two sides can disagree.
+
+The 1,174-tile example above was split at longitude `9.4921875` and
+latitude `47.04018214480666` (z10 column 539 and row 360). Before the
+change, 72 of 106 cross-region edges differed, by up to 1 m. With the
+same six inputs for each build, all 1,174 tile payloads matched the
+single build byte for byte, including the two inline constant tiles.
+All 2,242 overlaps matched. To check a disjoint partition against its
+reference pack, run
+
+```sh
+node dem-rs/tests/regions.mjs all.dempack nw.dempack ne.dempack sw.dempack se.dempack
+```
 
 ### Precision within a tile
 
@@ -327,7 +389,7 @@ The following sizes include the directory and hashes.
 | hybrid2 | 39,334,327 | 0.348 | 1.000 | 0.0582 |
 | hybrid2 + size | 39,107,346 | 0.343 | 1.000 | 0.0666 |
 | hybrid2 + valleys | 39,801,636 | 0.347 | 1.000 | 0.0523 |
-| rough (default) | 39,735,619 | 0.348 | 1.000 | 0.0535 |
+| rough (default) | 39,735,755 | 0.348 | 1.000 | 0.0535 |
 
 In a local Node run on the first three packs, median SIMD decode times
 including JS copies were 0.643, 0.665 and 0.674 ms per tile respectively.

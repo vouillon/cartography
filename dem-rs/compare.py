@@ -8,7 +8,7 @@ import numpy as np
 
 from build import (HYBRIDS, POLICIES, RULES, block_roughness, common_edges, core_cuts,
                    encode_tile, gradient_squared, hybrid_steps, region_args, rough_steps,
-                   source_tiles, steps_from_gradient, vertical_step)
+                   planned_sources, steps_from_gradient, vertical_step)
 
 
 def spline(grid):
@@ -132,7 +132,8 @@ def main():
     hybrids = {(mode if policy == "balanced" else mode+"+"+policy): (target, policy)
                for mode, target in HYBRIDS.items() for policy in POLICIES}
     plans.update({name: {} for name in hybrids})
-    for xyz, grid in source_tiles(args):
+
+    def plan_tile(xyz, grid):
         gradient2 = gradient_squared(grid)
         for name, options in rules.items():
             plans[name][xyz] = steps_from_gradient(gradient2[:-1, :-1], *options)
@@ -147,11 +148,15 @@ def main():
     results = {}
     groups = {}
     band_errors = {}
-    for xyz, grid in source_tiles(args):
+    splits = {}
+    vertices = 0
+    for xyz, grid in planned_sources(args, plan_tile):
         source = grid.astype(np.float64)
         gentle = gradient_squared(source) < 2**2
         decoded_tiles = {}
         bands = contour_bands(source) if args.lowlands and xyz[0] == 12 else None
+        if bands is not None:
+            vertices += bands.size
 
         def measure(name, mode, adjusted, steps):
             # Candidate plans often agree. Reuse an encode only when both
@@ -178,17 +183,16 @@ def main():
                 measure(step, "shaped", shape(source, step), np.array([[step]]))
         for name, plan in plans.items():
             size = measure(name, "D1", common_edges(grid, xyz, plan), plan[xyz])
+            splits[name] = splits.get(name, 0) + int(plan[xyz].min() != plan[xyz].max())
             key = plans["adaptive"][xyz].item()
             groups.setdefault(key, {}).setdefault(name, []).append(size)
     print("          step_m mode       tiles mean_bytes    bpp    rms_m    max_m spline_m gentle_m gradient     edges  gap_m")
     for (name, mode), metrics in results.items():
         metrics.report(name, mode)
     if band_errors:
-        count = sum(z == 12 for z, _, _ in plans["adaptive"])*256**2
-        print(f"Vertices in a different 10 m band from source (of {count} at z12)")
+        print(f"Vertices in a different 10 m band from source (of {vertices} at z12)")
         print(" ".join(f"{name}={errors}" for name, errors in band_errors.items()))
-    print("Split tiles:", " ".join(
-        f"{name}={sum(s.min() != s.max() for s in plan.values())}" for name, plan in plans.items()))
+    print("Split tiles:", " ".join(f"{name}={count}" for name, count in splits.items()))
     print("Mean bytes grouped by original tile step")
     for step, modes in sorted(groups.items()):
         print(f"{step:g} m ({len(modes['adaptive'])} tiles)", " ".join(

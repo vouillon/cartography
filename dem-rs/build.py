@@ -2,16 +2,21 @@
 """Build a regional DEMPACK1 from local, datum-matched DEMs in metres."""
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import math
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import struct
 import subprocess
+import tempfile
 
 import numpy as np
 from osgeo import gdal
+import shards
 
 WORLD = 2 * math.pi * 6378137
 LIMIT = 16384  # Resident directory, independent of GPU capacity
@@ -51,45 +56,63 @@ def reduce_axis(grid):
             4 * grid[3:-1:2] + grid[4::2]) * (1 / 16)
 
 
-def tiles(paths, bbox, lo, hi):
-    bounds = {z: extent(bbox, z) for z in range(lo, hi + 1)}
-    if sum((r-l)*(b-t) for l, t, r, b in bounds.values()) > LIMIT:
+def region_bounds(bbox, lo, hi):
+    requested = {z: extent(bbox, z) for z in range(lo, hi + 1)}
+    if sum((r-l)*(b-t) for l, t, r, b in requested.values()) > LIMIT:
         raise ValueError(f"region exceeds {LIMIT} tiles, reduce bounds or zoom")
+    return requested
+
+
+WARP_PAD = 256
+
+
+def warp(paths, hi):
+    # Anchor the virtual warp AND its GDAL blocks to the world grid.
+    # Changing the requested bounds must not change Lanczos sampling.
+    # Pixel centres land on XYZ vertices. Pad beyond the outer vertices
+    # for gutters and filter support. Only requested windows are read.
+    n = 256 * 2**hi
+    step = WORLD / n
+    pad = WARP_PAD
+    start = -WORLD/2 - (pad+0.5)*step
+    end = WORLD/2 + (pad-0.5)*step
+    src = gdal.BuildVRT("", paths, strict=True, VRTNodata="nan")
+    warped = gdal.Warp("", src, format="VRT", dstSRS="EPSG:3857",
+                       outputBounds=(start, -end, end, -start),
+                       width=n+2*pad, height=n+2*pad, errorThreshold=0,
+                       outputType=gdal.GDT_Float32, dstNodata=float("nan"),
+                       resampleAlg="lanczos", overviewLevel="NONE")
+    return warped
+
+
+def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None):
+    requested = region_bounds(bbox, lo, hi) if bounds is None else bounds
+    # Each overlap depends on at most the eight immediate neighbours at
+    # its own zoom. Include diagonals for the four-way corner decisions.
+    bounds = requested
+    if planning:
+        bounds = {z: (max(0, l-1), max(0, t-1), min(2**z, r+1), min(2**z, b+1))
+                  for z, (l, t, r, b) in requested.items()}
     # Include the complete coarsest tiles, two gutter samples, and the
     # support of every subsequent low-pass filter. Warp once, never per tile.
     l, t, r, b = bounds[lo]
     scale = 2**(hi-lo)
     margin = 4 * scale - 2
-    x0, y0 = l*256*scale-margin, t*256*scale-margin
-    x1, y1 = r*256*scale+margin, b*256*scale+margin
-    w, h = x1-x0+1, y1-y0+1
-    block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // (256*scale)
+    pitch = 256*scale
+    block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // pitch
     if block < 1:
         raise ValueError("zoom span too large, raise --min-zoom")
-    step = WORLD / (256 * 2**hi)
-    # GDAL's bounds describe pixel edges. Centres must land on XYZ vertices.
-    edges = ((x0-0.5)*step-WORLD/2, WORLD/2-(y1+0.5)*step,
-             (x1+0.5)*step-WORLD/2, WORLD/2-(y0-0.5)*step)
-    src = gdal.BuildVRT("", paths, strict=True, VRTNodata="nan")
-    # For larger grids use one virtual warp. All windows read the same GDAL
-    # blocks, including overlapping halos, so resampling agrees at the seams.
-    small = w*h <= MAX_SAMPLES
-    warped = gdal.Warp("", src, format="MEM" if small else "VRT", dstSRS="EPSG:3857",
-                       outputBounds=edges, width=w, height=h, errorThreshold=0,
-                       outputType=gdal.GDT_Float32, dstNodata=float("nan"),
-                       resampleAlg="lanczos", overviewLevel="NONE")
-    if small:
-        block = max(r-l, b-t)
+    warped = warp(paths, hi)
     for top in range(t, b, block):
         for left in range(l, r, block):
             width, height = min(block, r-left), min(block, b-top)
-            pitch = 256*scale
-            grid = warped.ReadAsArray((left-l)*pitch, (top-t)*pitch,
+            x0, y0 = left*pitch-margin, top*pitch-margin
+            grid = warped.ReadAsArray(x0+WARP_PAD, y0+WARP_PAD,
                                       width*pitch+2*margin+1, height*pitch+2*margin+1)
-            yield from pyramid(grid, left*pitch-margin, top*pitch-margin, bounds, lo)
+            yield from pyramid(grid, x0, y0, bounds, lo, requested)
 
 
-def pyramid(grid, x0, y0, bounds, lo):
+def pyramid(grid, x0, y0, bounds, lo, requested):
     if grid.ndim != 2:
         raise ValueError("expected single-band height rasters")
     for z in reversed(bounds):
@@ -101,6 +124,10 @@ def pyramid(grid, x0, y0, bounds, lo):
                 i, j = x*256-x0-2, y*256-y0-2
                 tile = grid[j:j+260, i:i+260]
                 if tile.shape != (260, 260) or not np.isfinite(tile).all():
+                    # The input mosaic can end inside the planning ring.
+                    west, north, east, south = requested[z]
+                    if not (west <= x < east and north <= y < south):
+                        continue
                     raise ValueError(f"missing heights in {z}/{x}/{y}, supply neighbouring DEMs")
                 yield (z, x, y), tile
         if z > lo:
@@ -226,8 +253,30 @@ def common_edges(grid, xyz, steps):
     return result
 
 
-def source_tiles(args):
-    return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom)
+def source_tiles(args, *, planning=False, bounds=None):
+    return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom,
+                 planning=planning, bounds=bounds)
+
+
+def planned_sources(args, plan, bounds=None):
+    """Plan through the halo once, then replay just the requested float32 tiles."""
+    if bounds is None:
+        bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
+    keys = []
+    # A complete checkpoint shard fits in RAM. Larger builds spill to a
+    # temporary file, retaining no references to the original GDAL windows.
+    with tempfile.SpooledTemporaryFile(max_size=4*MAX_SAMPLES) as samples:
+        for xyz, grid in source_tiles(args, planning=True, bounds=bounds):
+            plan(xyz, grid)
+            z, x, y = xyz
+            l, t, r, b = bounds[z]
+            if l <= x < r and t <= y < b:
+                keys.append(xyz)
+                samples.write(grid.astype("<f4", copy=False).tobytes())
+        samples.seek(0)
+        for xyz in keys:
+            grid = np.frombuffer(samples.read(260*260*4), "<f4").reshape(260, 260)
+            yield xyz, grid
 
 
 RULES = {"adaptive": (1, 80, 1.), "blocks": (4, 85, 1.), "blocks2": (4, 90, 2.)}
@@ -266,23 +315,70 @@ def plan_steps(grid, mode, policy="balanced", *, z=12):
     return rough_steps(base, block_roughness(z, grid, gradient2)) if use_roughness else base
 
 
-def planned_tiles(args, step):
-    """Plan all steps before cutting overlaps across GDAL window boundaries."""
+def planned_tiles(args, step, *, bounds=None):
+    """Lock all steps before rounding any overlap, including shard boundaries."""
     if step in PROFILES:
-        steps = {xyz: plan_steps(grid, step, args.hybrid_policy, z=xyz[0])
-                 for xyz, grid in source_tiles(args)}
-        for xyz, grid in source_tiles(args):
+        steps = {}
+
+        def plan(xyz, grid):
+            steps[xyz] = plan_steps(grid, step, args.hybrid_policy, z=xyz[0])
+
+        for xyz, grid in planned_sources(args, plan, bounds):
             yield xyz, common_edges(grid, xyz, steps), steps[xyz]
     else:
-        for xyz, grid in source_tiles(args):
+        for xyz, grid in source_tiles(args, bounds=bounds):
             yield xyz, grid, np.array([[step]])
 
 
-def encode_tile(encoder, grid, steps, roundtrip=False):
+def parameters(steps):
     finest = steps.min()
     shifts = sum(int(math.log2(s/finest)) << (2*i) for i, s in enumerate(steps.flat))
+    return finest, shifts
+
+
+def encode_tile(encoder, grid, steps, roundtrip=False):
+    finest, shifts = parameters(steps)
     cmd = [encoder] + (["--roundtrip"] if roundtrip else []) + [str(finest), str(shifts)]
     return subprocess.check_output(cmd, input=grid.astype("<f4", copy=False).tobytes())
+
+
+def encoded_tiles(encoder, jobs, tiles):
+    """Keep GDAL on the caller thread and bound the queue of detached rasters."""
+    workers = SimpleQueue()
+
+    def encode(xyz, data, steps):
+        worker = workers.get()
+        try:
+            worker.stdin.write(struct.pack("<fI", *parameters(steps)))
+            worker.stdin.write(data)
+            worker.stdin.flush()
+            header = worker.stdout.read(4)
+            size = int.from_bytes(header, "little")
+            if len(header) != 4 or not 20 <= size < 1 << 19:
+                raise OSError("invalid or missing D1 length")
+            blob = worker.stdout.read(size)
+            if len(blob) != size:
+                raise OSError("truncated D1 tile")
+            return xyz, blob, steps
+        except OSError as exc:
+            raise RuntimeError(f"encoder failed for {xyz}: {exc}") from exc
+        finally:
+            workers.put(worker)
+
+    with ExitStack() as stack:
+        for _ in range(jobs):
+            worker = subprocess.Popen([encoder, "--stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            workers.put(stack.enter_context(worker))
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for xyz, grid, steps in tiles:
+                # Never retain views into complete GDAL windows in queued work.
+                data = grid.astype("<f4", copy=False).tobytes()
+                pending.append(pool.submit(encode, xyz, data, steps))
+                if len(pending) >= 2*jobs:
+                    yield pending.popleft().result()
+            for future in pending:
+                yield future.result()
 
 
 def region_args(parser):
@@ -313,9 +409,33 @@ def vertical_step(value):
     return step
 
 
+def build_region(args, encoder):
+    def encode(bounds):
+        planned = planned_tiles(args, args.step, bounds=bounds)
+        for xyz, blob, steps in encoded_tiles(encoder, args.jobs, planned):
+            yield tile_id(*xyz), blob, steps
+
+    bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
+    if args.shard_dir:
+        key = shards.build_key(args, encoder, Path(__file__))
+        records = shards.resume(args.shard_dir, key, bounds, encode)
+    else:
+        records = encode(bounds)
+    blobs = []
+    counts = Counter()
+    for key, blob, steps in records:
+        blobs.append((key, blob))
+        counts.update(steps.flat)
+    return blobs, counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1),
+                        help="persistent encoder workers (default: %(default)s)")
+    parser.add_argument("--shard-dir", type=Path,
+                        help="checkpoint completed regional shards here and reuse them on the next run")
     parser.add_argument("--step", default="rough",
                         type=lambda s: s if s in PROFILES else vertical_step(s),
                         help="rough (default, hybrid2 with valley protection and z12 roughness), "
@@ -324,18 +444,18 @@ def main():
     parser.add_argument("--hybrid-policy", choices=POLICIES,
                         help="selection policy for hybrid and hybrid2 only (default: balanced)")
     args, encoder = region_args(parser)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
     args.hybrid_policy = args.hybrid_policy or "balanced"
     lo, hi = args.min_zoom, args.max_zoom
-    blobs = []
-    counts = Counter()
-    for xyz, grid, step in planned_tiles(args, args.step):
-        blob = encode_tile(encoder, grid, step)
-        blobs.append((tile_id(*xyz), blob))
-        counts.update(step.flat)
+    blobs, counts = build_region(args, encoder)
     pack = archive(blobs, lo, hi)
-    args.out.write_bytes(pack)
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
+        tmp = Path(scratch) / args.out.name
+        tmp.write_bytes(pack)
+        tmp.replace(args.out)
     print(f"{args.out}: {len(blobs)} tiles, {len(pack):,} bytes")
     label = "Block steps:" if sum(counts.values()) > len(blobs) else "Tile steps:"
     print(label, ", ".join(f"{n} × {s:g} m" for s, n in sorted(counts.items())))

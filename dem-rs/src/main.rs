@@ -1,32 +1,69 @@
-//! Native tile filter for build.py. Read one little-endian float32 raster
-//! (metres), write one D1 blob. Quantize before rebasing to keep gutters exact.
+//! Native tile filter for build.py. Quantize before rebasing to keep gutters exact.
 use dem::{BLOCK, N, SIZE, decode, encode, encode_blocks};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 fn main() -> io::Result<()> {
-    // Multiples of 1/64 m keep both base and step*q exact in f32
-    // throughout the supported elevation range, even across different bases.
     let mut args = std::env::args().skip(1).peekable();
+    let mut input = io::stdin().lock();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if args.next_if(|s| s == "--stream").is_some() {
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected arguments after --stream"));
+        }
+        return stream(&mut input, &mut out);
+    }
     let roundtrip = args.next_if(|s| s == "--roundtrip").is_some();
     let step = args
         .next()
         .map_or(Some(0.25), |v| v.parse::<f32>().ok())
-        .filter(|s| (0.125..=4.0).contains(s) && (s * 64.).fract() == 0.)
-        .ok_or_else(|| io::Error::other("expected 0.125..4 m in increments of 1/64 m"))?;
+        .ok_or_else(|| io::Error::other("invalid step"))?;
     let shifts = args
         .next()
         .map(|v| v.parse::<u32>())
         .transpose()
         .map_err(|_| io::Error::other("invalid block shifts"))?
         .unwrap_or(0);
-    let shift = |i: usize| (shifts >> (2 * i)) & 3;
-    let largest = (0..16).map(shift).max().unwrap();
-    if !(0..16).any(|i| shift(i) == 0) || step * (1 << largest) as f32 > 4. || args.next().is_some()
-    {
-        return Err(io::Error::other("invalid block steps"));
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected arguments"));
     }
     let mut data = vec![0; SIZE * 4];
-    io::stdin().read_exact(&mut data)?;
+    input.read_exact(&mut data)?;
+    let blob = tile(&data, step, shifts, roundtrip)?;
+    out.write_all(&blob)?;
+    out.flush()
+}
+
+// Each request is a little-endian (f32 step, u32 shifts) and 260² f32
+// samples. Reply with a u32 byte count and D1 bytes before reading again.
+fn stream(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
+    let mut data = vec![0; SIZE * 4];
+    while !input.fill_buf()?.is_empty() {
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let step = f32::from_le_bytes(header[..4].try_into().unwrap());
+        let shifts = u32::from_le_bytes(header[4..].try_into().unwrap());
+        input.read_exact(&mut data)?;
+        let blob = tile(&data, step, shifts, false)?;
+        out.write_all(&(blob.len() as u32).to_le_bytes())?;
+        out.write_all(&blob)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn tile(data: &[u8], step: f32, shifts: u32, roundtrip: bool) -> io::Result<Vec<u8>> {
+    // Multiples of 1/64 m keep both base and step*q exact in f32
+    // throughout the supported elevation range, even across different bases.
+    if !(0.125..=4.0).contains(&step) || (step * 64.).fract() != 0. {
+        return Err(io::Error::other(
+            "expected 0.125..4 m in increments of 1/64 m",
+        ));
+    }
+    let shift = |i: usize| (shifts >> (2 * i)) & 3;
+    let largest = (0..16).map(shift).max().unwrap();
+    if !(0..16).any(|i| shift(i) == 0) || step * (1 << largest) as f32 > 4. {
+        return Err(io::Error::other("invalid block steps"));
+    }
     let mut heights = Vec::with_capacity(SIZE);
     for (i, &b) in data.as_chunks::<4>().0.iter().enumerate() {
         let z = f32::from_le_bytes(b);
@@ -43,13 +80,11 @@ fn main() -> io::Result<()> {
         *v = u16::try_from(z - base).map_err(|_| io::Error::other("elevation span exceeds u16"))?;
     }
     let base = base as f32 * step;
-    let blob = if shifts == 0 {
+    let mut blob = if shifts == 0 {
         encode(&q, base, step)
     } else {
         encode_blocks(&q, base, step, shifts)
     };
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    out.write_all(&blob)?;
     if roundtrip {
         let mut decoded = [0; SIZE];
         decode(&blob, &mut [0; SIZE], &mut decoded)
@@ -58,8 +93,47 @@ fn main() -> io::Result<()> {
             return Err(io::Error::other("round-trip mismatch"));
         }
         for v in decoded {
-            out.write_all(&v.to_le_bytes())?;
+            blob.extend_from_slice(&v.to_le_bytes());
         }
     }
-    out.flush()
+    Ok(blob)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_switches_steps_and_transforms() {
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for (step, shifts) in [(0.25f32, 0), (0.25, 0xe4e4e4e4u32), (1., 0)] {
+            let data: Vec<_> = (0..SIZE)
+                .flat_map(|i| ((i % 317) as f32 - 100.5).to_le_bytes())
+                .collect();
+            input.extend(step.to_le_bytes());
+            input.extend(shifts.to_le_bytes());
+            input.extend(&data);
+            let blob = tile(&data, step, shifts, false).unwrap();
+            expected.extend((blob.len() as u32).to_le_bytes());
+            expected.extend(blob);
+        }
+        let mut output = Vec::new();
+        stream(&mut input.as_slice(), &mut output).unwrap();
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn stream_rejects_truncated_headers_and_payloads() {
+        let mut bytes = vec![0; 8 + SIZE * 4];
+        bytes[..4].copy_from_slice(&0.25f32.to_le_bytes());
+        for n in [1, 7, 8, bytes.len() - 1] {
+            let mut out = Vec::new();
+            let err = stream(&mut &bytes[..n], &mut out).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(out.is_empty());
+        }
+        bytes[4..8].fill(0xff);
+        assert!(stream(&mut bytes.as_slice(), &mut Vec::new()).is_err());
+    }
 }
