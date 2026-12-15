@@ -20,18 +20,26 @@ const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 
 // Drag and wheel through real input events: the point under the cursor must follow the
 // drag, then stay under the cursor while zooming (zoom +1 for a wheel delta of -400).
+// The pointer stands still 200 ms before the release, so that the drag does not fling
+// (web/test/inertia.mjs tests flings); the wheel's ease is waited for.
 async function interact(cdp, session) {
   const mouse = (type, x, y, extra = {}) =>
     cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', ...extra }, session);
   const L = await evaluate(cdp, session, '__map.unproject(300, 200)');
   const proj = () => evaluate(cdp, session, `__map.project(${L[0]}, ${L[1]})`);
+  const still = async () => {
+    for (let i = 0; i < 100 && (await evaluate(cdp, session, '__map.moving ? __map.moving() : false')); i++) await sleep(20);
+  };
   const z0 = (await evaluate(cdp, session, '__map.stats()')).zoom;
   await mouse('mousePressed', 300, 200, { clickCount: 1, buttons: 1 });
   for (let i = 1; i <= 4; i++) await mouse('mouseMoved', 300 + 25 * i, 200 + 12.5 * i, { buttons: 1 });
+  await sleep(200);
   await mouse('mouseReleased', 400, 250, { clickCount: 1 });
+  await still();
   const afterDrag = await proj();
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 400, y: 250, deltaX: 0, deltaY: -400 }, session);
   await sleep(100);
+  await still();
   const afterWheel = await proj();
   const z1 = (await evaluate(cdp, session, '__map.stats()')).zoom;
   return { lonlat: L, after_drag: afterDrag, expected_after_drag: [400, 250], after_wheel: afterWheel, zoom_before: z0, zoom_after: z1 };

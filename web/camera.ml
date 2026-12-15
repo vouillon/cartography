@@ -30,13 +30,19 @@ let pan c ~dx ~dy =
   c.cx <- c.cx -. (dx /. s);
   c.cy <- c.cy +. (dy /. s)
 
-let zoom_at c p dz =
-  let x, y = of_screen c p in
-  c.zoom <- Float.min max_zoom (Float.max min_zoom (c.zoom +. dz));
+let clamp_zoom z = Float.min max_zoom (Float.max min_zoom z)
+
+let zoom_to c ~centre:(cx, cy) ~anchor:(x, y) p z =
+  c.cx <- cx;
+  c.cy <- cy;
+  c.zoom <- clamp_zoom z;
   (* Put (x, y) back under p. *)
   let x', y' = of_screen c p in
   c.cx <- c.cx +. (x -. x');
   c.cy <- c.cy +. (y -. y')
+
+let zoom_at c p dz =
+  zoom_to c ~centre:(c.cx, c.cy) ~anchor:(of_screen c p) p (c.zoom +. dz)
 
 let fit c ~min_x ~min_y ~max_x ~max_y =
   c.cx <- (min_x +. max_x) /. 2.;
