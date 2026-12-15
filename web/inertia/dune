@@ -1,0 +1,9 @@
+; The physics of map motion after input (pan and pinch flings, wheel easing): pure
+; code, standard library only, linked into the viewer (web/) and tested natively
+; (test/inertia/).
+
+(library
+ (name inertia)
+ (libraries prelude)
+ (flags
+  (:standard -open Prelude -alert ++poly)))
