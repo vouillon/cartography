@@ -51,7 +51,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "building the site (release profile, $BUILD)"
-dune build --build-dir "$BUILD" --profile release @web/site
+dune build --root . --build-dir "$BUILD" --profile release @web/site
 mkdir -p "$SITE/data"
 cp -rL "$BUILD/default/web/index.html" "$BUILD/default/web/main.bc.js" "$BUILD/default/web/main.bc.wasm.js" \
   "$BUILD/default/web/main.bc.wasm.assets" "$SITE/"

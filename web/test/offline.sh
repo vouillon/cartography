@@ -30,7 +30,7 @@ ROOT=$(pwd)
 DATA=${OFFLINE_DATA:-$ROOT/../osm-ng-scratch/offline/data}
 PACKS=${PACKS:-$ROOT/../osm-ng-scratch/m8r/packs3}
 WORK=${WORK:-$ROOT/../osm-ng-scratch/offline/run}
-dune build --build-dir "$BUILD" @web/site
+dune build --root . --build-dir "$BUILD" @web/site
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
 rm -rf "$WORK"
 mkdir -p "$WORK/site/data/idf"

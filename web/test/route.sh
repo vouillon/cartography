@@ -20,7 +20,7 @@ BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_
 cd "$(dirname "$0")/../.."
 routing-rs/build-wasm.sh > /dev/null   # cargo does nothing when it is up to date
 (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
-dune build --build-dir "$BUILD" @web/site
+dune build --root . --build-dir "$BUILD" @web/site
 SITE=$BUILD/default/web
 CCH=${CARGO_TARGET_DIR:-routing-rs/target}/release/cch; export CCH
 # Cell packs (M8) of the routing packs, written into the site (they are derived from

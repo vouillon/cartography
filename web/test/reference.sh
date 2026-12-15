@@ -10,7 +10,7 @@ DB=$1
 [ -d "$DB" ] || { echo "usage: $0 MONACO_DB"; exit 2; }
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
-dune build --build-dir "$BUILD" ./tools/osmq.exe @web/site
+dune build --root . --build-dir "$BUILD" ./tools/osmq.exe @web/site
 OSMQ=$PWD/$BUILD/default/tools/osmq.exe
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-reference-XXXXXX")
 PORT=${PORT:-8767}
