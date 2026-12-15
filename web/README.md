@@ -209,15 +209,37 @@ Rerun the command after an interruption. Completed shards are reused
 after a checksum check. Changing either worker count or the output file
 preserves reuse. The cache key includes each shard's tile bounds,
 precision profile, ordered local inputs and their GDAL sidecars, builder
-and encoder contents, and GDAL and NumPy versions. Input files are hashed on every run. Only
-the final `.dempack` is needed by the viewer.
+and encoder contents, and GDAL and NumPy versions. Input files are hashed
+on every run. Only the final `.dempack` is needed by the viewer.
 
 The builder checkpoints regions of up to 16×16 tiles at the finest zoom
-with all their coarser levels. Each shard plans its own neighbouring
-tiles, so a first checkpointed build can take longer. The saved float32
-samples fit in memory for one shard. Without checkpoints the sample
-buffer spills to a temporary file above 128 MB, using 270,400 bytes per
-requested tile.
+with all their coarser levels. Missing shards share the GDAL readers
+for the duration of a build. As the builder moves east and then south,
+it keeps the precision choices along the next shard boundaries. It can
+skip a strip of neighbouring tiles once it knows the entire strip,
+including the corners. A reused checkpoint supplies encoded tiles only.
+If a plan is missing after a restart, the builder reads the required
+neighbours again. Every requested tile still needs complete height data.
+
+The saved float32 samples fit in memory for one shard. Without
+checkpoints the sample buffer spills to a temporary file above 128 MB,
+using 270,400 bytes per requested tile.
+
+The 1,174-tile Alpine example above used six shards, one GDAL reader,
+four encoders, a 512 MiB GDAL cache and the default `rough` profile.
+Two runs in opposite order produced the following results. Memory is
+the peak RSS of the Python builder, excluding the Rust workers.
+
+| Build | Elapsed, first and second runs | Peak RSS | Precision decisions | Windows |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 24.7 s / 21.3 s | 906–909 MiB | 1,312 | 4 |
+| New checkpoints, separate readers per shard | 50.6 s / 35.9 s | 714 MiB | 1,668 | 16 |
+| New checkpoints, shared readers and plans | 22.6 s / 19.3 s | 976–981 MiB | 1,312 | 9 |
+
+All archives matched byte for byte. Replaying all six checkpoints took
+0.41 s without creating a warp. A separate recovery test used two readers
+with three valid shards, two absent and one truncated. It rebuilt only
+the three affected shards and reproduced the same 39,735,755 bytes.
 
 ### Archive assembly
 

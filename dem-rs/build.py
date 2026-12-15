@@ -4,7 +4,7 @@
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import io
 import math
@@ -193,24 +193,77 @@ def window_reader(paths, hi, jobs):
         yield read
 
 
-def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None, warp_jobs=1):
+def planning_bounds(requested, known=None):
+    """Omit a halo strip only if all its plans, including corners, are known."""
+    result = {}
+    for z, (l, t, r, b) in requested.items():
+        west, north = max(0, l-1), max(0, t-1)
+        east, south = min(2**z, r+1), min(2**z, b+1)
+        if known and all((z, west, y) in known for y in range(north, south)):
+            west = l
+        if known and all((z, x, north) in known for x in range(west, east)):
+            north = t
+        result[z] = west, north, east, south
+    return result
+
+
+class ShardCache:
+    """Share the reader and border plans, never the source height grids."""
+
+    def __init__(self, read):
+        self.read = read
+        self.row = None
+        self.known = {}
+
+    def begin(self, bounds):
+        # Shards arrive west to east, then north to south. A resumed
+        # build can skip whole shards, so only reuse observed coordinates.
+        top = bounds[min(bounds)][1]
+        if self.row != top:
+            self.known = {k: v for k, v in self.known.items() if k[2] >= bounds[k[0]][1]-1}
+            self.row = top
+        return {key: self.known[key] for key in self.area(bounds) if self.known.get(key) is not None}
+
+    @staticmethod
+    def area(bounds):
+        for z, (l, t, r, b) in planning_bounds(bounds).items():
+            for y in range(t, b):
+                for x in range(l, r):
+                    yield z, x, y
+
+    def finish(self, bounds, steps):
+        # Keep the last core and first halo tiles on the east and south.
+        # None records an incomplete optional neighbour. A later shard
+        # still reads and validates every tile in its own requested area.
+        for key in self.area(bounds):
+            z, x, y = key
+            _, _, right, bottom = bounds[z]
+            if x >= right-1 or y >= bottom-1:
+                self.known[key] = steps.get(key)
+            else:
+                self.known.pop(key, None)
+
+
+def tiles(paths, bbox, lo, hi, *, planning=False, bounds=None, warp_jobs=1, cache=None):
     requested = region_bounds(bbox, lo, hi) if bounds is None else bounds
-    # Each overlap depends on at most the eight immediate neighbours at
-    # its own zoom. Include diagonals for the four-way corner decisions.
     bounds = requested
     if planning:
-        bounds = {z: (max(0, l-1), max(0, t-1), min(2**z, r+1), min(2**z, b+1))
-                  for z, (l, t, r, b) in requested.items()}
+        bounds = planning_bounds(requested, cache.known if cache else None)
     # Include the complete coarsest tiles, two gutter samples, and the
     # support of every subsequent low-pass filter. Warp once, never per tile.
-    l, t, r, b = bounds[lo]
+    _, _, r, b = bounds[lo]
+    # A missing finer halo may still require a coarser tile whose own
+    # plan is cached. Read the union required by all zoom levels.
+    l = min(box[0] >> (z-lo) for z, box in bounds.items())
+    t = min(box[1] >> (z-lo) for z, box in bounds.items())
     scale = 2**(hi-lo)
     margin = 4 * scale - 2
     pitch = 256*scale
     block = (math.isqrt(MAX_SAMPLES) - 2*margin - 1) // pitch
     if block < 1:
         raise ValueError("zoom span too large, raise --min-zoom")
-    with window_reader(paths, hi, warp_jobs) as read:
+    reader = nullcontext(cache.read) if cache else window_reader(paths, hi, warp_jobs)
+    with reader as read:
         for top in range(t, b, block):
             for left in range(l, r, block):
                 width, height = min(block, r-left), min(block, b-top)
@@ -435,12 +488,12 @@ def common_edges(grid, xyz, steps):
     return result
 
 
-def source_tiles(args, *, planning=False, bounds=None):
+def source_tiles(args, *, planning=False, bounds=None, cache=None):
     return tiles(args.sources, args.bbox, args.min_zoom, args.max_zoom,
-                 planning=planning, bounds=bounds, warp_jobs=getattr(args, "warp_jobs", 1))
+                 planning=planning, bounds=bounds, warp_jobs=getattr(args, "warp_jobs", 1), cache=cache)
 
 
-def planned_sources(args, plan, bounds=None):
+def planned_sources(args, plan, bounds=None, *, cache=None):
     """Plan through the halo once, then replay just the requested float32 tiles."""
     if bounds is None:
         bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
@@ -448,7 +501,7 @@ def planned_sources(args, plan, bounds=None):
     # A complete checkpoint shard fits in RAM. Larger builds spill to a
     # temporary file, retaining no references to the original GDAL windows.
     with tempfile.SpooledTemporaryFile(max_size=4*MAX_SAMPLES) as samples:
-        for xyz, grid in source_tiles(args, planning=True, bounds=bounds):
+        for xyz, grid in source_tiles(args, planning=True, bounds=bounds, cache=cache):
             plan(xyz, grid)
             z, x, y = xyz
             l, t, r, b = bounds[z]
@@ -497,18 +550,21 @@ def plan_steps(grid, mode, policy="balanced", *, z=12):
     return rough_steps(base, block_roughness(z, grid, gradient2)) if use_roughness else base
 
 
-def planned_tiles(args, step, *, bounds=None):
+def planned_tiles(args, step, *, bounds=None, cache=None):
     """Lock all steps before rounding any overlap, including shard boundaries."""
     if step in PROFILES:
-        steps = {}
+        steps = cache.begin(bounds) if cache else {}
 
         def plan(xyz, grid):
-            steps[xyz] = plan_steps(grid, step, args.hybrid_policy, z=xyz[0])
+            if xyz not in steps:
+                steps[xyz] = plan_steps(grid, step, args.hybrid_policy, z=xyz[0])
 
-        for xyz, grid in planned_sources(args, plan, bounds):
+        for xyz, grid in planned_sources(args, plan, bounds, cache=cache):
             yield xyz, common_edges(grid, xyz, steps), steps[xyz]
+        if cache:
+            cache.finish(bounds, steps)
     else:
-        for xyz, grid in source_tiles(args, bounds=bounds):
+        for xyz, grid in source_tiles(args, bounds=bounds, cache=cache):
             yield xyz, grid, np.array([[step]])
 
 
@@ -592,17 +648,19 @@ def vertical_step(value):
 
 
 def build_region(args, encoder):
-    def encode(bounds):
-        planned = planned_tiles(args, args.step, bounds=bounds)
+    def encode(bounds, cache=None):
+        planned = planned_tiles(args, args.step, bounds=bounds, cache=cache)
         for xyz, blob, steps in encoded_tiles(encoder, args.jobs, planned):
             yield tile_id(*xyz), blob, steps
 
-    bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
-    if args.shard_dir:
+    def checkpointed(bounds):
         key = shards.build_key(args, encoder, Path(__file__))
-        records = shards.resume(args.shard_dir, key, bounds, encode)
-    else:
-        records = encode(bounds)
+        with window_reader(args.sources, args.max_zoom, args.warp_jobs) as read:
+            cache = ShardCache(read)
+            yield from shards.resume(args.shard_dir, key, bounds, lambda part: encode(part, cache))
+
+    bounds = region_bounds(args.bbox, args.min_zoom, args.max_zoom)
+    records = checkpointed(bounds) if args.shard_dir else encode(bounds)
     counts = Counter()
     count = split = 0
 

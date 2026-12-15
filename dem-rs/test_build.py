@@ -13,9 +13,10 @@ import numpy as np
 from osgeo import gdal
 
 import shards
-from build import (WORLD, archive, build_region, common_edges, glo30_grid, gradient_squared,
-                   hybrid_steps, mosaic, plan_steps, planned_tiles, read_blocks, region_bounds,
-                   tile_id, tiles, vertical_step, window_reader, write_archive)
+from build import (WORLD, WARP_PAD, ShardCache, archive, build_region, common_edges,
+                   glo30_grid, gradient_squared, hybrid_steps, mosaic, plan_steps, planned_tiles,
+                   read_blocks, region_bounds, tile_id, tiles, vertical_step, window_reader,
+                   write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
 
@@ -398,6 +399,78 @@ class Builder(unittest.TestCase):
             self.assertTrue(xyz <= remaining)
             remaining -= xyz
         self.assertFalse(remaining)
+
+    def test_shard_border_plans(self):
+        # Four shards meet at a transition from gentle to steep terrain.
+        # Compare the inputs to the encoder, including the four-way corner.
+        bounds = {11: (1023, 1023, 1025, 1025), 12: (2046, 2046, 2050, 2050)}
+        args = argparse.Namespace(sources=[], bbox=None, min_zoom=11, max_zoom=12,
+                                  hybrid_policy="balanced")
+        origin = 2048*256 + WARP_PAD
+
+        def read(x, y, width, height):
+            xx = np.arange(x-origin, x-origin+width, dtype=np.float32)
+            yy = np.arange(y-origin, y-origin+height, dtype=np.float32)
+            return 0.625 + 10*np.maximum(0, np.minimum(xx, yy[:, None]))
+
+        def collect(parts):
+            cache = ShardCache(read)
+            return {k: (grid.tobytes(), steps.tobytes()) for part in parts
+                    for k, grid, steps in planned_tiles(args, "rough", bounds=part, cache=cache)}
+
+        parts = list(shards.partitions(bounds))
+        self.assertEqual(len(parts), 4)
+        reference = collect([bounds])
+        with patch("build.plan_steps", wraps=plan_steps) as plan:
+            self.assertEqual(collect(parts), reference)
+            # One plan per distinct tile, including the one-tile ring at each zoom.
+            self.assertEqual(plan.call_count, 4*4 + 6*6)
+        # Reused checkpoints do not populate the cache. A diagonal alone
+        # must not suppress a strip with unknown neighbours.
+        diagonal = collect([parts[0], parts[3]])
+        self.assertEqual(len(diagonal), 10)
+        for k, payload in diagonal.items():
+            self.assertEqual(payload, reference[k])
+
+    def test_missing_halo_later_required(self):
+        bounds = {12: (1023, 1000, 1025, 1001)}
+        west, east = shards.partitions(bounds)
+        args = argparse.Namespace(sources=[], bbox=None, min_zoom=12, max_zoom=12,
+                                  hybrid_policy="balanced")
+
+        def read(x, y, width, height):
+            grid = np.zeros((height, width), np.float32)
+            grid[:, 1024*256+WARP_PAD+128-x:] = np.nan
+            return grid
+
+        cache = ShardCache(read)
+        self.assertEqual(len(list(planned_tiles(args, "rough", bounds=west, cache=cache))), 1)
+        self.assertIsNone(cache.known[12, 1024, 1000])
+        with self.assertRaisesRegex(ValueError, "missing heights in 12/1024/1000"):
+            list(planned_tiles(args, "rough", bounds=east, cache=cache))
+
+    def test_shard_reader_lifetime(self):
+        def fill(warped, x, y, grid, stripe, stripes):
+            grid.fill(1.)
+
+        def encode(encoder, jobs, tiles):
+            for xyz, grid, steps in tiles:
+                yield xyz, struct.pack("<BB6xf8x", 0xd1, 0x41, grid[0, 0]), steps
+
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print"), \
+                patch("shards.build_key", return_value=b"fixed"), patch("build.warp") as warp, \
+                patch("build.read_blocks", side_effect=fill), patch("build.encoded_tiles", encode):
+            args = argparse.Namespace(sources=[], out=Path(tmp)/"test.dempack",
+                                      bbox=(-0.01, -0.01, 0.01, 0.01), min_zoom=10, max_zoom=10,
+                                      jobs=1, warp_jobs=1, shard_dir=Path(tmp)/"parts", step=0.25)
+            self.assertEqual(build_region(args, None)[0], 4)
+            self.assertEqual(len(list(args.shard_dir.glob("*.shard"))), 4)
+            warp.assert_called_once()
+            first = args.out.read_bytes()
+            warp.reset_mock()
+            self.assertEqual(build_region(args, None)[0], 4)
+            warp.assert_not_called()
+            self.assertEqual(first, args.out.read_bytes())
 
     def test_checkpoint_recovery(self):
         bounds = {12: (15, 0, 17, 1)}
