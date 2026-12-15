@@ -21,8 +21,8 @@ uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
-uniform vec4 u_fill[96];   // premultiplied
-uniform vec4 u_halo[96];
+uniform vec4 u_fill[120];  // premultiplied
+uniform vec4 u_halo[120];
 in vec2 a_anchor;          // frame metres - reference point
 in vec2 a_offset;          // device pixels, y down
 in vec2 a_uv;              // atlas pixels
@@ -48,7 +48,7 @@ void main() {
   p += a_offset;
   gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
   v_uv = a_uv / u_atlas;
-  int cls = clamp(int(a_misc.x + 0.5), 0, 95);
+  int cls = clamp(int(a_misc.x + 0.5), 0, 119);
   v_fill = u_fill[cls];
   v_halo = u_halo[cls];
   v_alpha = alpha;
@@ -193,9 +193,11 @@ let fade_out_ms = 150.
 let fade_in_ms = 200.
 let floats = 10
 
-(* The classes the shader holds colours for (2 x 96 vec4 uniforms of the 256 vectors a
-   WebGL 2 vertex shader has at least): 20 of labels and 58 of points of interest. *)
-let max_classes = 96
+(* The classes the shader holds colours for: 2 x 120 vec4 uniforms and the 5 other
+   uniforms of the vertex shader within the 256 vectors a WebGL 2 vertex shader has at
+   least. In use: 36 of labels and 63 of points of interest, and the contour labels' own
+   class. The arrays and the clamp in [vertex] have this size. *)
+let max_classes = 120
 
 let contour_style : Map_labels.style =
   {
