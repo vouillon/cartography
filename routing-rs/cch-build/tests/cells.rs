@@ -397,56 +397,52 @@ fn check_hybrid(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: usize,
                 continue;
             };
             let d = q.distance(cch, &metric, su, tu);
-            loop {
-                let (hs, ht) = (
-                    r.handle_of_rank(g, rs).unwrap(),
-                    r.handle_of_rank(g, rt).unwrap(),
-                );
-                assert_eq!(
-                    r.distance(k, hs, ht),
-                    d,
-                    "{name}: hybrid distance {su} -> {tu}"
-                );
-                if d == INF || su == tu {
-                    break;
+            let (hs, ht) = (
+                r.handle_of_rank(g, rs).unwrap(),
+                r.handle_of_rank(g, rt).unwrap(),
+            );
+            assert_eq!(
+                r.distance(k, hs, ht),
+                d,
+                "{name}: hybrid distance {su} -> {tu}"
+            );
+            if d == INF || su == tu {
+                continue;
+            }
+            match r.last_path(k) {
+                Ok(p) => {
+                    assert_eq!(
+                        p,
+                        mono_path(pack, cch, &mut q, &metric),
+                        "{name}: hybrid path"
+                    );
                 }
-                match r.last_path(k) {
-                    Ok(p) => {
-                        assert_eq!(
-                            p,
-                            mono_path(pack, cch, &mut q, &metric),
-                            "{name}: hybrid path"
-                        );
-                        break;
+                Err(CellError::NeedCell(c)) => {
+                    // Every cell the path needs, named at once.
+                    let all = r.needed_cells().to_vec();
+                    assert_eq!(all.first(), Some(&c));
+                    for &c in &all {
+                        let p = r.manifest().cell_part(c as usize);
+                        assert!(!r.part_loaded(p));
+                        assert_eq!(r.manifest().cell_group(c as usize), g);
+                        needed += 1;
+                        s.load_part(&mut r, p);
                     }
-                    Err(CellError::NeedCell(c)) => {
-                        // Every cell the path needs, named at once.
-                        let all = r.needed_cells().to_vec();
-                        assert_eq!(all.first(), Some(&c));
-                        for &c in &all {
-                            let p = r.manifest().cell_part(c as usize);
-                            assert!(!r.part_loaded(p));
-                            assert_eq!(r.manifest().cell_group(c as usize), g);
-                            needed += 1;
-                            s.load_part(&mut r, p);
-                        }
-                        r.customize(k).unwrap();
-                        assert_eq!(r.last_customized_cells as usize, all.len());
-                        // Loading them is enough: the next unpacking succeeds.
-                        let (hs, ht) = (
-                            r.handle_of_rank(g, rs).unwrap(),
-                            r.handle_of_rank(g, rt).unwrap(),
-                        );
-                        assert_eq!(r.distance(k, hs, ht), d);
-                        assert_eq!(
-                            r.last_path(k).ok(),
-                            Some(mono_path(pack, cch, &mut q, &metric)),
-                            "{name}: hybrid path after loading the cells named"
-                        );
-                        break;
-                    }
-                    Err(e) => panic!("{name}: hybrid unpacking: {e:?}"),
+                    r.customize(k).unwrap();
+                    assert_eq!(r.last_customized_cells as usize, all.len());
+                    // Loading them is enough: the next unpacking succeeds.
+                    let (hs, ht) = (
+                        r.handle_of_rank(g, rs).unwrap(),
+                        r.handle_of_rank(g, rt).unwrap(),
+                    );
+                    assert_eq!(r.distance(k, hs, ht), d);
+                    assert_eq!(
+                        r.last_path(k).ok(),
+                        Some(mono_path(pack, cch, &mut q, &metric)),
+                        "{name}: hybrid path after loading the cells named"
+                    );
                 }
+                Err(e) => panic!("{name}: hybrid unpacking: {e:?}"),
             }
         }
     }
