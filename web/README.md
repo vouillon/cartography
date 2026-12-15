@@ -524,6 +524,7 @@ one-tile constant overlay.
 
 ```sh
 PYTHONPATH=dem-rs python3 dem-rs/tests/stack.py web/data
+dem-rs/build-wasm.sh
 dune build --build-dir _build-web @web/site
 web/serve.sh
 ```
@@ -538,17 +539,28 @@ Where detail ends over a continuous coarser layer, the shader blends
 elevations over the outer 24 detail texels (about 620 m at z12 near
 Steg). A cubic smoothstep reaches the base with zero weight derivative.
 Hillshade and contour widths use the derivative of the blended surface,
-including the slope introduced by the changing weight. Contour numbers
-whose original anchors fall in the transition are omitted. The shader
+including the slope introduced by the changing weight. The shader
 samples the base only inside the transition. Equal-resolution neighbours
 from separate packs keep their original detail, as do boundaries without
 an underlying surface. Each cell blends with at most one coarser level.
 This assumes compatible elevations and aligned grids across packs.
 
+For contour numbers the worker repeats the crossing search on boundary
+tiles once both surfaces arrive. Projection, tangents and straight spans
+use the same blended spline and derivatives as the shader. Placement and
+collision checks are unchanged. With contour labels enabled, stacks with
+different maximum zooms retain the compressed bytes of resident tiles so
+the worker can reconstruct both grids without extra network requests.
+The viewer caches the results by detail payload, parent payload, parent
+coordinates, scale and edge mask. Panning or overzooming the same tile
+reuses these candidates. Rebuild `dem.wasm` for the new label exports.
+
 The viewer checks all eight neighbours, including those outside the
 viewport, so the transition stays fixed while panning. A diagonal contact
 rounds an inside corner. `__map.demStats().blended` counts cells drawn with
 a transition mask, even when its feathered strip is off screen.
+`blendedLabels` counts displayed numbers inside the strip and `blendJobs`
+counts cumulative worker requests for blended candidates.
 
 Each pack opens its own directory and worker. The GPU cache, upload
 budget and request limit are shared. Blob indices are local to a pack,
@@ -556,12 +568,75 @@ so equal numbers in different directories cannot overwrite each other.
 On a zoom-in, a resident parent from another pack can cover a cell
 while its detail loads.
 
+Run `node dem-rs/tests/blended.mjs web/data` to check anchor positions,
+gradients and tangents against an independent double-precision spline.
+Append the scalar Wasm path to compare both builds.
 Run `node web/test/terrain_stack.mjs _build-web/default/web` with these
 fixtures and the paged `swiss-region.dempack`. At Steg the western and
 eastern extracts share one visible z12 tile. In either URL order the
 two extracts together reproduce the original pack's pixels. The
 offline download needs eight distinct terrain payloads across the
 three packs, including the six coarser levels.
+
+### Steg LiDAR overlay
+
+The [2026 swissALTI3D release](https://www.swisstopo.admin.ch/en/height-model-swissalti3d-update-20260928)
+includes Liechtenstein. This fixture uses the [2 m bare-earth model](https://www.swisstopo.admin.ch/en/height-model-swissalti3d)
+from the Federal Office of Topography swisstopo (©swisstopo), with the
+Copernicus credits above. Keep the [source attribution](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices)
+with the derived pack and any published maps.
+
+Start with the Liechtenstein map, the Swiss z6–12 pack above and the
+release encoder. The first command needs Python 3.11+, NumPy, GDAL with
+PROJ and curl. It caches 40 GeoTIFFs from the federal STAC catalogue
+and two [PROJ grids](https://cdn.proj.org/) under the build directory.
+The source checksums come from STAC and the grid checksums are pinned.
+The script converts LV95/LN02 heights to EGM2008 on the original 2 m
+grid. The measured correction was −0.434 to −0.108 m. The resulting
+GeoTIFF carries the horizontal CRS only so the warp in `build.py` leaves
+the corrected heights alone.
+
+```sh
+python3 dem-rs/tests/steg.py _build-relief/lidar
+python3 dem-rs/build.py --min-zoom 13 --max-zoom 15 \
+  --bbox 9.537 47.101 9.579 47.159 --out web/data/steg-lidar.dempack \
+  _build-relief/lidar/steg-egm2008.tif
+dem-rs/build-wasm.sh
+dune build --build-dir _build-web @web/site
+node dem-rs/tests/pack.mjs web/data/steg-lidar.dempack
+node dem-rs/tests/lidar.mjs web/data
+node web/test/lidar.mjs _build-web/default/web _build-relief/lidar
+```
+
+Open [the interior](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-lidar.dempack&dem=data/swiss-wide.dempack&view=9.55810546875,47.123,16.3&routing=0)
+or [the eastern boundary](http://127.0.0.1:8000/?map=data/liechtenstein.map&dem=data/steg-lidar.dempack&dem=data/swiss-wide.dempack&view=9.580078125,47.119,16.3&routing=0).
+The two z13 tiles, eight z14 tiles and 32 z15 tiles cover the same
+rectangle, about 3.3 × 6.7 km. The pack occupies 1,077,174 bytes. All
+63 shared edges matched exactly, including 22 with different precision.
+The 960 × 640 browser check reproduced the base overview and detail
+interior pixel for pixel. Pinning the boundary view took 12 terrain
+payloads and reproduced the same pixels with the server stopped.
+At the eastern boundary the mean absolute RGB difference from the base
+on the final detail column fell from 15.50 to 0.23 on a 0–255 scale
+with feathering enabled. This comparison uses zoom 16.3 with labels off.
+
+The spatial feather does not remove changes when switching sources at
+z13. The following differences use 131,072 fixed positions at z13 texel
+centres, evaluating each decoded cubic spline and its 24-texel transition
+at the same ground positions. Each change is the finer surface minus the
+coarser one. These are differences between rendered surfaces, not errors
+against surveyed elevations.
+
+| Level change | Mean signed (m) | Median absolute (m) | 95th percentile absolute (m) |
+| --- | ---: | ---: | ---: |
+| z12 → z13 | −7.25 | 4.98 | 23.16 |
+| z13 → z14 | −0.74 | 0.55 | 6.17 |
+| z14 → z15 | −0.36 | 0.26 | 3.35 |
+
+The largest change occurs where Copernicus surface heights give way
+to bare ground. At z15 the 24-texel strip is about 78 m wide here,
+compared with 312 m at z13. The test deliberately preserves the
+existing renderer settings to expose both effects.
 
 ### Building adjoining regions
 
@@ -1499,10 +1574,24 @@ only) was tried first at the next, and kept the room at every step above (the Ca
 Market of 37 rue de Lyon, Paris, hidden by its "37" from zoom 17.25 up). Now a house
 number can disappear while zooming in, at the step where a point of interest takes its
 room; the first chain, without icons, is one band, placed exactly as before (checked on
-Paris and Luxembourg, every step of 29 views). Tested by `test_labels` (the case above,
+Paris and Luxembourg, every step of 29 views). Among the points of interest, a label of
+the step below keeps its privilege only against those of its class (one class a
+category, `poi_<name>` in the manifest; December 15, 2026): the band is tried by
+priority, but a kept label just before the best label of its class not kept when that
+one outranks it. A kept café is still tried before the other cafés, no longer before a
+museum or a pharmacy that outranks it (before, zooming in at the Louvre, the kept
+supermarket "Carrousel du Louvre" hid the "Musée du Louvre" at zooms 16 to 16.5). A point
+of interest can then disappear
+while zooming in for one of another category of higher priority (in 24 views of Paris
+and Luxembourg, 2,022 such drops over their steps, for 5,552 by labels of the first
+chain). The categories have bands of priority of their own (1,000 each); were two to
+interleave, a kept label goes ahead of a better one of another class only when a label of
+its own class not kept outranks that one. Tested by `test_labels` (the cases above,
 synthetic) and `test_label_kept` (on maps with points of interest given as arguments: at
 every step of views at zooms 16.5 to 19, no point of interest refused with only house
-numbers in its way; the default run has none and prints SKIP).
+numbers in its way, nor with only points of interest kept of another class and lower
+priority; the default run has none and prints SKIP); the latter property also by
+`test_chunks` on Monaco and Liechtenstein.
 
 **Tests and benchmarks**: `__map.labelStats()` and the benchmark's results add
 `poiCandidates` and `pois` (points of interest eligible and placed, those with an icon;

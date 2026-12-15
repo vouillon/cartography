@@ -170,15 +170,16 @@
  (action
   (run %{test} %{project_root}/web/data/luxembourg.map)))
 
-; A house number kept against a point of interest (December 15, 2026): on maps with
-; points of interest (arguments; without a second pass: SKIP), at views and every step,
-; no point of interest refused where only house numbers are in its way. Also, by hand,
-; the placement of a few labels step by step at a view, digests of the placements, and
-; labels kept against others of higher priority, the chains' CPU time (texts measured
-; approximately):
+; Labels kept among the points of interest (December 15, 2026): on maps with points of
+; interest (arguments; without a second pass: SKIP), at views and every step, no point
+; of interest refused where only house numbers are in its way, nor where only points of
+; interest kept of another class and lower priority are. Also, by hand, the placement of
+; a few labels step by step at a view, digests of the placements, labels kept against
+; others of higher priority, those dropped while zooming in, the chains' CPU time
+; (texts measured approximately):
 ;   test_label_kept.exe [MAP.map ...]
 ;   test_label_kept.exe trace MAP.map LON LAT WIDTH HEIGHT ZOOMS FROM IDS
-;   test_label_kept.exe dump|count MAP.map WIDTH HEIGHT LON:LAT:ZOOM,...
+;   test_label_kept.exe dump|count|zoomin MAP.map WIDTH HEIGHT LON:LAT:ZOOM,...
 ;   test_label_kept.exe time MAP.map WIDTH HEIGHT LON:LAT:ZOOM,... REPEAT
 
 (test

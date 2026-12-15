@@ -1367,6 +1367,208 @@ let test_kept_band () =
      the step below (one chain)"
     one ""
 
+(* Kept by class (December 15, 2026): among the labels with an icon, one kept from the
+   step below is tried ahead of the labels of its class (category) not kept only: just
+   before the best of them when it outranks it; the others by priority. A café kept
+   (class 1) and a museum (class 2, of higher priority) eligible from step 1 at its
+   place: the museum is placed at step 1, the café no longer. Two of a class: the one
+   kept stays. Classes whose priorities interleave: a label kept is tried ahead of one
+   of another class of higher priority only when a label of its class not kept outranks
+   that one. The result does not depend on the order of the candidates. In one chain (no
+   [under]), a label kept tried after another is tested, not placed blindly (no
+   overlaps). *)
+let test_kept_class () =
+  let base = 17. in
+  let ppu = Mercator.pixels_per_unit ~zoom:base in
+  let m px = px /. ppu in
+  let poi ~id ~cls ~priority x =
+    cand ~id ~cls ~priority ~padding:1. ~icon:15. ~width:100. ~height:20.
+      [ m x ]
+      [ 0. ]
+  in
+  let step c k = Option.get (P.advance c k ~continue:(fun () -> true)) in
+  let has c (a : P.placed array) id =
+    Array.exists
+      (fun (q : P.placed) ->
+        Float.equal (P.candidates c).(q.cand).id (float id))
+      a
+  in
+  let from0 = (base, infinity) and from1 = (base +. P.step, infinity) in
+  (* The second chain under a first one with nothing in the way, or one chain alone. *)
+  let chains ~two cands zooms =
+    if two then
+      let c = P.chain ~base [||] [||] in
+      P.chain ~under:c ~base cands zooms
+    else P.chain ~base cands zooms
+  in
+  (* [placed0] and [placed1]: the ids placed at steps 0 and 1, in each of the two
+     configurations and orders of the input (reversed). *)
+  let expect cands zooms ~placed0 ~placed1 =
+    let ids = Array.to_list (Array.map (fun c -> int_of_float c.P.id) cands) in
+    List.for_all
+      (fun (two, rev) ->
+        let cands, zooms =
+          if rev then
+            ( Array.of_list (List.rev (Array.to_list cands)),
+              Array.of_list (List.rev (Array.to_list zooms)) )
+          else (cands, zooms)
+        in
+        let c = chains ~two cands zooms in
+        let s0 = step c 0 and s1 = step c 1 in
+        List.for_all
+          (fun id ->
+            has c s0 id = List.mem id placed0
+            && has c s1 id = List.mem id placed1)
+          ids
+        && no_overlaps s0 && no_overlaps s1)
+      [ (true, false); (true, true); (false, false); (false, true) ]
+  in
+  let cafe = poi ~id:1 ~cls:1 ~priority:600_000 0.
+  and museum = poi ~id:2 ~cls:2 ~priority:790_000 30.
+  and bigger_cafe = poi ~id:3 ~cls:1 ~priority:600_400 30. in
+  check
+    "kept by class: a point of interest kept does not keep the room of one of \
+     another class and higher priority"
+    (expect [| cafe; museum |] [| from0; from1 |] ~placed0:[ 1 ] ~placed1:[ 2 ])
+    "";
+  check "kept by class: a point of interest kept stays against one of its class"
+    (expect [| cafe; bigger_cafe |] [| from0; from1 |] ~placed0:[ 1 ]
+       ~placed1:[ 1 ])
+    "";
+  (* Interleaved: class 1 has 800,000 (far away, kept) and 300,000 (kept); class 2 has
+     500,000 at the place of the second, eligible from step 1. No label of class 1 not
+     kept: 300,000 is tried at its place, after 500,000, and gives it its room (the
+     800,000 kept does not lift it). With a label of class 1 not kept of 850,000 (far
+     away, eligible from step 1), 300,000 is tried just before it, ahead of 500,000:
+     kept. The same when 800,000 is not eligible at step 1. *)
+  let c1_hi = poi ~id:11 ~cls:1 ~priority:800_000 1000.
+  and c1_lo = poi ~id:12 ~cls:1 ~priority:300_000 0.
+  and c1_new = poi ~id:13 ~cls:1 ~priority:850_000 2000.
+  and c2_mid = poi ~id:21 ~cls:2 ~priority:500_000 30. in
+  check
+    "kept by class, interleaved priorities: none of its class not kept above, \
+     a kept label tried at its place"
+    (expect [| c1_hi; c1_lo; c2_mid |] [| from0; from0; from1 |]
+       ~placed0:[ 11; 12 ] ~placed1:[ 11; 21 ])
+    "";
+  check
+    "kept by class, interleaved priorities: one of its class not kept above, a \
+     kept label tried just before it"
+    (expect
+       [| c1_hi; c1_lo; c1_new; c2_mid |]
+       [| from0; from0; from1; from1 |]
+       ~placed0:[ 11; 12 ] ~placed1:[ 11; 12; 13 ]
+    && expect
+         [| c1_hi; c1_lo; c1_new; c2_mid |]
+         [| (base, base +. P.step); from0; from1; from1 |]
+         ~placed0:[ 11; 12 ] ~placed1:[ 12; 13 ])
+    "";
+  (* Random: 120 points of interest in a small area, five classes (in bands of
+     priority, or interleaved), eligible from steps 0 to 3; the placements at steps 0
+     to 7, the same in any order of the input; with classes in bands, no point of
+     interest refused with only labels kept of another class and lower priority in its
+     way (its box meets no other). *)
+  let rnd = Random.State.make [| 15; 12; 2026 |] in
+  let random ~interleaved =
+    Array.init 120 (fun i ->
+        let cls = 1 + Random.State.int rnd 5 in
+        let priority =
+          if interleaved then 100_000 + Random.State.int rnd 500_000
+          else (cls * 100_000) + Random.State.int rnd 1000
+        in
+        cand ~id:(i + 1) ~cls ~priority ~padding:1. ~icon:15.
+          ~width:(float (20 + Random.State.int rnd 80))
+          ~height:16.
+          [ m (Random.State.float rnd 400.) ]
+          [ m (Random.State.float rnd 300.) ])
+  in
+  let same = ref true
+  and refused = ref 0
+  and own = ref 0
+  and kept = ref 0
+  and overlaps = ref false in
+  List.iter
+    (fun (interleaved, two) ->
+      for _ = 1 to 5 do
+        let cands = random ~interleaved in
+        let zooms =
+          Array.map
+            (fun _ ->
+              (base +. (float (Random.State.int rnd 4) *. P.step), infinity))
+            cands
+        in
+        let run (cands, zooms) =
+          let c = chains ~two cands zooms in
+          Array.init 8 (fun k ->
+              let a = step c k in
+              if not (no_overlaps a) then overlaps := true;
+              signature (P.candidates c) a)
+        in
+        let reference = run (cands, zooms) in
+        for _ = 1 to 6 do
+          let perm = shuffle rnd (Array.init (Array.length cands) Fun.id) in
+          let s =
+            run
+              ( Array.map (fun i -> cands.(i)) perm,
+                Array.map (fun i -> zooms.(i)) perm )
+          in
+          if s <> reference then same := false
+        done;
+        if not interleaved then begin
+          let c = chains ~two cands zooms in
+          let prev = ref [||] in
+          for k = 0 to 7 do
+            let z = P.step_zoom ~base k in
+            let ppu = Mercator.pixels_per_unit ~zoom:z in
+            let a = step c k in
+            let on = Array.make (Array.length cands) false
+            and before = Array.make (Array.length cands) false in
+            Array.iter (fun (q : P.placed) -> on.(q.cand) <- true) a;
+            Array.iter (fun (q : P.placed) -> before.(q.cand) <- true) !prev;
+            Array.iter
+              (fun (q : P.placed) -> if before.(q.cand) then incr kept)
+              a;
+            Array.iteri
+              (fun i (x : P.candidate) ->
+                let lo, _ = zooms.(i) in
+                if (not on.(i)) && lo < z +. P.step then begin
+                  let b = P.icon_box x (x.xs.(0) *. ppu) (-.x.ys.(0) *. ppu) in
+                  let meet =
+                    List.filter
+                      (fun (q : P.placed) -> List.exists (overlap b) q.boxes)
+                      (Array.to_list a)
+                  in
+                  let kept_lower (q : P.placed) =
+                    before.(q.cand) && cands.(q.cand).priority < x.priority
+                  in
+                  if meet <> [] && List.for_all kept_lower meet then
+                    if
+                      List.for_all
+                        (fun (q : P.placed) -> cands.(q.cand).cls = x.cls)
+                        meet
+                    then incr own
+                    else if
+                      List.for_all
+                        (fun (q : P.placed) -> cands.(q.cand).cls <> x.cls)
+                        meet
+                    then incr refused
+                end)
+              cands;
+            prev := a
+          done
+        end
+      done)
+    [ (false, true); (false, false); (true, true); (true, false) ];
+  check
+    (Printf.sprintf
+       "kept by class, random: the same placements in any order of the input, \
+        no overlaps; in bands, none refused with only kept labels of another \
+        class and lower priority in its way (%d labels kept, %d refused by \
+        kept ones of its class)"
+       !kept !own)
+    (!same && (not !overlaps) && !refused = 0 && !kept > 0 && !own > 0)
+    (Printf.sprintf "same %b, overlaps %b, %d refused" !same !overlaps !refused)
+
 (* Instances (December 15, 2026): a long street's name repeated along it, from zoom 18.5
    to 21.75 (the client keeps fades by instance). At every step its instances have
    distinct values; one kept in place from a step to the next keeps its value, as does
@@ -1484,6 +1686,7 @@ let () =
   test_instances ();
   test_two_pass ();
   test_kept_band ();
+  test_kept_class ();
   test_format ();
   test_format_v2 ();
   test_style ();

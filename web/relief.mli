@@ -27,6 +27,7 @@ type contour = {
   metres : int;
   span : float;  (** Straight half-span in CSS pixels. *)
   priority : int;
+  blended : bool;
 }
 (** Position in frame metres and upright tangent in screen space. *)
 

@@ -47,7 +47,19 @@
     from step [k] is tried at step [k + 1] after every point of interest, and
     gives its room to one that now fits there (it may then disappear while
     zooming in). A chain without icons (the first pass) is one band, its order
-    as before. *)
+    as before.
+
+    {b Kept by class} (December 15, 2026): in the band with an icon, a point
+    label kept from step [k] is tried ahead of the labels of its class only (one
+    class a category of points of interest), not of the others: at step [k + 1]
+    the candidates are by priority, but a kept label is tried just before the
+    best label of its class not kept when that one outranks it. A kept café is
+    still tried before the other cafés, no longer before a museum or a pharmacy
+    that outranks it (and may then disappear while zooming in). The categories
+    have bands of priority of their own; were two classes to interleave, a kept
+    label goes ahead of one of another class of higher priority only when a
+    label of its own class not kept outranks that one. Without an icon, the
+    labels kept are tried first, as above. *)
 
 type candidate = {
   priority : int;
@@ -156,7 +168,9 @@ val ranking_order : ranking -> int array
     at the base zoom of the candidates eligible there (but by band: those with
     an icon first), and [P(k + 1)] is the placement at zoom [base + (k + 1) / 4]
     of the candidates eligible there, by band (those with an icon, then the
-    others), within a band the point labels placed in [P(k)] tried first (by
+    others); with an icon, by priority but each point label placed in [P(k)]
+    just before the best label of its class not placed in [P(k)] when that one
+    outranks it; without, the point labels placed in [P(k)] tried first (by
     priority), then all the others by priority (the line labels of [P(k)] at
     their places there first): a function of the set [C] and of [z] only, not of
     the order of [C] (as {!place}), the zooms visited before, nor of how the
@@ -201,10 +215,11 @@ val chain :
     chain of the same base, placed first. Step [k] of this chain begins with the
     boxes of step [k] of [under] in its grid, so its labels take the room the
     other left and never change it: [under]'s steps are exactly as without this
-    chain. A label of this chain kept from step [k - 1] is tried first in its
-    band at step [k] as usual, but may then not fit (a label of [under] that
-    moved or appeared took its room, or, a house number, a point of interest of
-    the band before). *)
+    chain. A label of this chain kept from step [k - 1] is tried at step [k] as
+    usual (first in its band, or ahead of its class), but may then not fit (a
+    label of [under] that moved or appeared took its room, a point of interest
+    of another class tried before it, or, a house number, a point of interest of
+    the band before): in this chain every label is tested. *)
 
 val candidates : chain -> candidate array
 (** The candidates of a chain, measured as far as tried (with [measure]). *)
