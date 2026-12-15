@@ -36,6 +36,10 @@ val name : int -> string
 val classify : geometry -> tags -> int
 (** The class id of a feature, or [-1] when it has none. *)
 
+val line_values : string -> string list
+(** The values of the key that the predicates of the line classes test (in no
+    particular order): ["highway"] gives the kinds of roads and paths drawn. *)
+
 val compile_classifier :
   geometry ->
   keys:Engine.Slice.String_list_codes.codes ->

@@ -65,8 +65,7 @@ let () =
       scan t.points F.Points.tag_keys F.Points.tag_values (fun tags ->
           LS.place_class tags <> None);
       scan t.lines F.Lines.tag_keys F.Lines.tag_values (fun tags ->
-          let c = Style.classify Line tags in
-          c >= 0 && LS.line_class c <> None);
+          LS.line_label_class tags <> None);
       scan t.polygons F.Polygons.tag_keys F.Polygons.tag_values (fun tags ->
           let c = Style.classify Area tags in
           c >= 0 && LS.area_class c <> None);

@@ -735,7 +735,20 @@ let test_style () =
     (Label_style.place_class [ ("place", "city") ] = Some city
     && Label_style.place_class [ ("place", "quarter") ]
        = Some (Label_style.index "suburb")
-    && Label_style.place_class [ ("place", "farm") ] = None)
+    && Label_style.place_class [ ("place", "farm") ]
+       = Some (Label_style.index "hamlet"))
+    "";
+  let road = Label_style.line_label_class in
+  check "roads in tunnels: the label class of the road outside a tunnel"
+    (road [ ("highway", "primary"); ("tunnel", "yes") ]
+     = Some (Label_style.index "road_primary")
+    && road [ ("highway", "secondary"); ("tunnel", "building_passage") ]
+       = Some (Label_style.index "road_secondary")
+    && road [ ("highway", "motorway"); ("tunnel", "yes") ] = Some major
+    && road [ ("highway", "residential"); ("tunnel", "yes") ]
+       = Some (Label_style.index "road_minor")
+    && road [ ("highway", "primary") ] = Some (Label_style.index "road_primary")
+    && road [ ("waterway", "river") ] = Some (Label_style.index "river"))
     "";
   let p pop = Label_style.place_priority ~cls:city [ ("population", pop) ] in
   check "larger population, higher priority; capitals higher"

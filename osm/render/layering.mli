@@ -3,10 +3,10 @@
 
     A line feature of a {e layered} class (roads, paths, railways) gets a
     {e level} from its [layer] and [bridge] tags: its [layer] value when it is
-    an integer, else 1 for a bridge, else 0; clamped to [0 .. levels - 1]
-    (tunnels and negative layers are 0: tunnels of vehicle roads and railways
-    have their own classes, drawn under buildings). Every other feature is at
-    level 0.
+    an integer, else 1 for a bridge, else 0; at most 2, and a negative value is
+    the underpass level ({!underpass_level}, below level 0; tunnels of vehicle
+    roads and railways have their own classes, drawn under buildings, and are
+    not layered). Every other feature is at level 0.
 
     A road of a {e directed} class (motorway to service) that is one-way
     ({!oneway}) also gets the one-way bit (4) in its bucket:
@@ -19,24 +19,30 @@
     more draw group per road class in chunks that have both kinds (measured in
     the report of M9's second round).
 
-    A layer of the style at [z] is drawn, for a bucket of level [l], at
-    [z + l * step]: every level-1 road (casings, then inlines) above every
-    level-0 road, rail and path, and so on. Casings of levels above 0 (bridges)
-    are darker. The draw calls grow only by the buckets actually present in a
-    chunk. *)
+    A layer of a layered class at [z] in the style is drawn, for a bucket of
+    level [l] (-1 for the underpass level), at [z + (l + 1) * step]: every
+    level-1 road (casings, then inlines) above every level-0 road, rail and
+    path, and so on. Casings of levels above 0 (bridges) are darker; layered
+    classes without a casing (paths, railways) get a dark edge and a light deck
+    under their inline there. The draw calls grow only by the buckets actually
+    present in a chunk. *)
 
 val levels : int
-(** 3. *)
+(** 4: levels 0, 1, 2 and the underpass level. *)
+
+val underpass_level : int
+(** 3: the level of the features of a layered class with a negative [layer],
+    drawn below level 0. *)
 
 val oneway_bit : int
 (** 4. *)
 
 val buckets : int
-(** 8: levels [0 .. 2] and [4 .. 6] (3 and 7 unused). *)
+(** 8: levels [0 .. 3] and [4 .. 7] (one-way). *)
 
 val step : int
-(** 50: above every z of the style (0 .. 95), so bridges are drawn over the
-    boundaries and the coastline too. *)
+(** 50: more than the span of the z's of the layers of the layered classes (48
+    .. 80), so that the levels do not interleave. *)
 
 val layered : int -> bool
 (** The class is layered. *)
@@ -85,12 +91,12 @@ val tier_bucket : max_zoom:float -> int -> int
     - at level 0 when it draws no casing ([max_zoom <= casing_zoom]): a bridge
       is then a line among others, drawn in the style's order, which changes
       only the order at a crossing, a pixel or two;
-    - at level 1 at most when [max_zoom <= stack_zoom]: a bridge over a bridge
-      (an interchange) is a few pixels there, and both are drawn above the
-      ground. Each bucket costs a draw group, so a draw call, per chunk that has
-      it: in M9's second round, Paris at zoom 12 (tier 2, 1280 x 813) drew 3,701
-      calls against 2,795 in the first, mostly for the one-way buckets; levels
-      above 1 were another 136 calls of a view there. *)
+    - at level 1 at most when [max_zoom <= stack_zoom] (the underpass level at
+      0): a bridge over a bridge (an interchange) is a few pixels there, and
+      both are drawn above the ground. Each bucket costs a draw group, so a draw
+      call, per chunk that has it: in M9's second round, Paris at zoom 12 (tier
+      2, 1280 x 813) drew 3,701 calls against 2,795 in the first, mostly for the
+      one-way buckets; levels above 1 were another 136 calls of a view there. *)
 
 val layers : unit -> Map_format.Map_manifest.layer array
 (** Every layer of the style, for every bucket its class can have (arrows for

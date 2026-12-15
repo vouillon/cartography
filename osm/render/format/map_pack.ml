@@ -179,6 +179,16 @@ let to_bytes t =
 
 (* ---- Checking ---- *)
 
+(* A casing comes before the inline of its class, but a class drawn at several levels
+   (bridges, {!Osm_render.Layering}, which this library cannot see: batches carry no
+   level) has the casing of a level after the inline of the level below. The levels are
+   [Layering.step] = 50 apart in z and a casing is at most 10 below its inline within a
+   level (roads: z 60 + rank and 70 + rank in {!Osm_render.Style}; synthesized bridge
+   edges of paths and rails 2 to 5 below), so that casing comes at least 40 after the
+   inline below. A casing less than [level_gap] after an inline of its class is thus
+   of the same level, drawn over its inline. *)
+let level_gap = 20
+
 let check ?(indices = true) t =
   let nv = Array1.dim t.fill_xy / 2 and ni = Array1.dim t.fill_idx in
   let np = Array1.dim t.line_xy / 2 in
@@ -215,7 +225,7 @@ let check ?(indices = true) t =
       | Inline -> Int_tbl.replace seen_inline b.cls b.z
       | Casing -> (
           match Int_tbl.find_opt seen_inline b.cls with
-          | Some iz when b.z - iz < 20 ->
+          | Some iz when b.z - iz < level_gap ->
               fail
                 "batch %d: casing of class %d after its inline (z %d after %d)"
                 i b.cls b.z iz

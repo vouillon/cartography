@@ -56,25 +56,48 @@ val area_class : int -> int option
 (** The label class of an area of a {!Style} class (water, parks, woods). *)
 
 val line_class : int -> int option
-(** The label class of a line of a {!Style} class (roads, rivers, streams). *)
+(** The label class of a line of a {!Style} class (roads, rivers, streams).
+    [None] for the classes of roads in tunnels (["tunnel_major"],
+    ["tunnel_minor"]), whose label class depends on the road: see
+    {!line_label_class}. *)
 
-val housenumber_class : (String.t * 'a) list -> int option
-(** The label class of a house number. *)
+val line_label_class : Style.tags -> int option
+(** The label class of a line from its tags: {!line_class} of its {!Style}
+    class, except for a road in a tunnel, which gets the label class of a road
+    of the same [highway] value outside a tunnel (a tunnelled [primary] is a
+    [road_primary], not a [road_major]). *)
+
+val compile_line_class :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int ->
+  int
+(** [compile_line_class ~keys ~values sc row]: {!line_label_class} over
+    dictionary-coded tag slices, given the {!Style} class [sc] of the row; [-1]
+    for none. Zero-allocation; looks at the row's tags for the tunnel classes
+    only. *)
 
 val text : ?lang:string -> cls:int -> Style.tags -> string option
-(** The text of a label of class [cls] for an element's tags: [name], or for
-    major roads [ref] when present (motorways: [ref] first; trunks: [name]
-    first). [None] when empty or not valid UTF-8. Leading and trailing blanks
-    removed; [;]-separated refs keep their first value. *)
+(** The text of a label of class [cls] for an element's tags. A name is
+    [name:<lang>] when [~lang] is given and the tag present, else [name], else
+    [int_name]. By class: house numbers [addr:housenumber]; motorway junctions
+    [ref] first, then the name; major roads ([road_major]): motorways
+    ([highway=motorway] or [motorway_link]) [ref] first, then the name, others
+    (trunks) the name first, then [ref]; primary, secondary and tertiary roads
+    the name, else [ref]; other classes the name only. [None] when empty or not
+    valid UTF-8. Leading and trailing blanks removed; [;]-separated refs keep
+    their first value. *)
 
 val compile_text :
-  ?lang:string ->
+  lang:string option ->
   keys:Engine.Slice.String_list_codes.codes ->
   values:Engine.Slice.String_list_codes.codes ->
   cls:int ->
   int ->
   string option
-(** Zero-allocation {!text} over dictionary-coded tag slices. *)
+(** Zero-allocation {!text} over dictionary-coded tag slices (apply it to
+    [~lang ~keys ~values] once per batch). *)
 
 val place_priority : cls:int -> Style.tags -> int
 (** The base of the class plus a population term (and a capital bonus). *)

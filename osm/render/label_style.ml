@@ -169,7 +169,7 @@ let area_class cls =
 
 let line_class cls =
   match Style.name cls with
-  | "motorway" | "trunk" | "tunnel_major" -> Some (index "road_major")
+  | "motorway" | "trunk" -> Some (index "road_major")
   | "primary" -> Some (index "road_primary")
   | "secondary" -> Some (index "road_secondary")
   | "tertiary" -> Some (index "road_tertiary")
@@ -180,10 +180,40 @@ let line_class cls =
   | "stream" -> Some (index "stream")
   | _ -> None
 
-let housenumber_class tags =
-  match assoc_str "addr:housenumber" tags with
-  | Some _ -> Some (index "housenumber")
-  | None -> None
+let line_label_of_style =
+  Array.init Style.count (fun c ->
+      match line_class c with Some l -> l | None -> -1)
+
+(* Roads in tunnels (the {!Style} classes "tunnel_major" and "tunnel_minor", one for
+   several kinds of roads) get the label class of the same road outside a tunnel, by
+   their [highway] value alone. *)
+let style_index name =
+  let rec go i =
+    if i = Style.count then -1
+    else if String.equal (Style.name i) name then i
+    else go (i + 1)
+  in
+  go 0
+
+let tunnel_major_sc = style_index "tunnel_major"
+let tunnel_minor_sc = style_index "tunnel_minor"
+let is_tunnel_road sc = sc >= 0 && (sc = tunnel_major_sc || sc = tunnel_minor_sc)
+
+(* The label class of each [highway] value of the line classes, outside a tunnel. *)
+let highway_classes =
+  Style.line_values "highway"
+  |> List.filter_map (fun v ->
+      let sc = Style.classify Line [ ("highway", v) ] in
+      if sc < 0 || is_tunnel_road sc then None
+      else Option.map (fun lc -> (v, lc)) (line_class sc))
+
+let line_label_class tags =
+  let sc = Style.classify Line tags in
+  if sc < 0 then None
+  else if is_tunnel_road sc then
+    Option.bind (assoc_str "highway" tags) (fun v ->
+        assoc_str v highway_classes)
+  else line_class sc
 
 let clean s =
   let s = String.trim s in
@@ -260,7 +290,7 @@ let assoc_code kc vc k0 v0 len kcode =
     in
     go 0
 
-let compile_text ?lang ~keys:kc ~values:vc =
+let compile_text ~lang ~keys:kc ~values:vc =
   let d =
     match Domain.DLS.get text_cache with
     | Some d
@@ -322,6 +352,71 @@ let compile_text ?lang ~keys:kc ~values:vc =
     else if has_ref_fallback cls then
       match name () with Some n -> Some n | None -> ref_ ()
     else name ()
+
+type line_codes = {
+  lk_dict : C.dict_key;
+  lk_size : int;
+  lv_dict : C.dict_key;
+  lv_size : int;
+  lk_highway : int;
+  (* The codes of the values of [highway_classes] present, and their classes. *)
+  hw_codes : int array;
+  hw_classes : int array;
+}
+
+let line_cache : line_codes option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let compile_line_class ~keys:kc ~values:vc =
+  let d =
+    match Domain.DLS.get line_cache with
+    | Some d
+      when C.same_dict_key d.lk_dict kc
+           && d.lk_size = C.dict_size kc
+           && C.same_dict_key d.lv_dict vc
+           && d.lv_size = C.dict_size vc ->
+        d
+    | _ ->
+        let present =
+          List.filter_map
+            (fun (v, lc) ->
+              let code = C.find_code vc v in
+              if code < 0 then None else Some (code, lc))
+            highway_classes
+        in
+        let d =
+          {
+            lk_dict = C.dict_key kc;
+            lk_size = C.dict_size kc;
+            lv_dict = C.dict_key vc;
+            lv_size = C.dict_size vc;
+            lk_highway = C.find_code kc "highway";
+            hw_codes = Array.of_list (List.map fst present);
+            hw_classes = Array.of_list (List.map snd present);
+          }
+        in
+        Domain.DLS.set line_cache (Some d);
+        d
+  in
+  let hw_codes = d.hw_codes and hw_classes = d.hw_classes in
+  let n = Array.length hw_codes in
+  fun sc row ->
+    if sc < 0 || sc >= Style.count then -1
+    else if is_tunnel_road sc then
+      let k0 = C.row_start kc row and k1 = C.row_end kc row in
+      let hv =
+        assoc_code kc vc k0 (C.row_start vc row) (k1 - k0) d.lk_highway
+      in
+      if hv < 0 then -1
+      else
+        let rec find i =
+          if i = n then -1
+          else if Array.unsafe_get hw_codes i = hv then
+            Array.unsafe_get hw_classes i
+          else find (i + 1)
+        in
+        find 0
+    else Array.unsafe_get line_label_of_style sc
 
 let is_capital tags =
   match assoc_str "capital" tags with Some ("yes" | "2") -> true | _ -> false

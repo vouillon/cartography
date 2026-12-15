@@ -1253,7 +1253,7 @@ let test_layering () =
          (wood, [ ("layer", "1") ]);
          (primary, [ ("layer", "x") ]);
        ]
-    = [ 0; 1; 2; 2; 0; 0; 1; 0; 0 ])
+    = [ 0; 1; 2; 2; Layering.underpass_level; 0; 1; 0; 0 ])
     "";
   (* One-way roads: the one-way bit (4), implied on motorways and roundabouts, not on
      paths. *)
@@ -1273,8 +1273,9 @@ let test_layering () =
        ]
     = [ (4, 1); (5, -1); (4, 1); (0, 0); (4, 1); (0, 0); (0, 0); (0, 0) ])
     "";
-  (* Every layer of a bucket-b road, path or railway comes after every layer of the
-     lower buckets of those classes, and the casing of a class before its inline. *)
+  (* Every layer of a level-b road, path or railway comes after every layer of the
+     lower levels of those classes (underpasses, -1, < 0 < 1 < 2), and the casing of a
+     class before its inline. *)
   let layers = Layering.layers () in
   let pos f =
     List.filter_map Fun.id
@@ -1282,8 +1283,11 @@ let test_layering () =
          (Array.mapi (fun i l -> if f l then Some i else None) layers))
   in
   let ok = ref true in
-  for b = 1 to Layering.levels - 1 do
-    let level (l : Map_manifest.layer) = Map_manifest.level l.bucket in
+  let level (l : Map_manifest.layer) =
+    let v = Map_manifest.level l.bucket in
+    if v = Layering.underpass_level then -1 else v
+  in
+  for b = 0 to Layering.levels - 2 do
     let lower =
       pos (fun (l : Map_manifest.layer) ->
           Layering.layered l.cls && level l < b)
@@ -1322,6 +1326,24 @@ let test_layering () =
   check
     "layering: higher levels drawn above, casings before inlines, arrows after"
     !ok "";
+  (* Bridges of paths: the synthesized edges and decks of all the path classes of a
+     level come before every inline of those classes of that level, so that bridges of
+     different paths meeting merge. *)
+  let paths = List.map cls [ "footway"; "cycleway"; "track"; "steps" ] in
+  let bridge_ok =
+    List.for_all
+      (fun b ->
+        let of_pass p =
+          pos (fun (l : Map_manifest.layer) ->
+              l.bucket = b && l.pass = p && List.mem l.cls paths)
+        in
+        let edges = of_pass Casing and inlines = of_pass Inline in
+        List.length edges = 2 * List.length paths
+        && List.fold_left max min_int edges < List.fold_left min max_int inlines)
+      [ 1; 2 ]
+  in
+  check "layering: bridge edges of paths below every path inline of the level"
+    bridge_ok "";
   (* Tiers: the one-way bit only where arrows are drawn, levels only where casings are. *)
   let tb max_zoom =
     List.map (Layering.tier_bucket ~max_zoom) [ 0; 1; 2; 4; 5; 6 ]
@@ -1607,6 +1629,45 @@ let check_labels name (m : Map_manifest.t) src =
        name !segments !dup_segments)
     (!dup_segments = 0)
     (Printf.sprintf "%d repeated" !dup_segments);
+  (* A named building or landuse area that is a point of interest has its name on the
+     point of interest only, not also as an area label (in the label sets of a tier:
+     points of interest have label sets of their own). *)
+  let poi_areas = ref 0 and both = ref 0 in
+  let area_ids = Array.map (fun _ -> Hashtbl.create 1024) m.tiers
+  and poi_ids = Array.map (fun _ -> Hashtbl.create 1024) m.tiers in
+  Array.iteri
+    (fun k chunks ->
+      let t = Map_manifest.label_tier_tier m k in
+      List.iter
+        (fun (l : Map_labels.t) ->
+          Array.iter
+            (fun (b : Map_labels.label) ->
+              let key = (b.osm_type, b.id) in
+              if b.osm_type <> 0 then
+                if b.cls >= Osm_render.Label_style.count then begin
+                  incr poi_areas;
+                  Hashtbl.replace poi_ids.(t) key ()
+                end
+                else
+                  match m.label_classes.(b.cls).name with
+                  | "building" | "landuse" ->
+                      Hashtbl.replace area_ids.(t) key ()
+                  | _ -> ())
+            l.labels)
+        chunks)
+    per_tier;
+  Array.iteri
+    (fun t ids ->
+      Hashtbl.iter
+        (fun key () -> if Hashtbl.mem area_ids.(t) key then incr both)
+        ids)
+    poi_ids;
+  check
+    (Printf.sprintf
+       "%s: no building or landuse area label on a point of interest (%d \
+        labels of areas of interest)"
+       name !poi_areas)
+    (!both = 0) (string_of_int !both);
   let counts =
     Array.map
       (List.fold_left (fun n (l : Map_labels.t) -> n + Array.length l.labels) 0)

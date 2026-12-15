@@ -562,7 +562,23 @@ let area_label_of_style =
   Array.init Style.count (fun c ->
       match Label_style.area_class c with Some lc -> lc | None -> -1)
 
-(* Named areas of the classes with an area label (water, parks, woods).
+let building_label = Label_style.index "building"
+let landuse_label = Label_style.index "landuse"
+
+(* A named building or landuse area that is a point of interest (a museum, a shopping
+   centre) shows its name as one ({!Pois} keeps its text for these label classes), so
+   it gets no area label. The same test as {!Pois.areas}: [maybe_poi] is
+   {!Poi_style.compile} of the batch; the tags are only decoded for these two label
+   classes. *)
+let is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row =
+  (cls = building_label || cls = landuse_label)
+  && maybe_poi row
+  && Poi_style.classify ~named:true
+       (Rules.zip (Slice.get keys_c row) (Slice.get vals_c row))
+     >= 0
+
+(* Named areas of the classes with an area label (water, parks, woods, ...), except
+   points of interest among buildings and landuse ({!is_poi_area}).
    When {!Build.cached_polygon_classes} is available, bit 7 filters to named area-label
    polygons via {!Table.with_int8_column}, skipping chunks without any named areas before
    decoding geometry. *)
@@ -597,17 +613,20 @@ let areas (t : Build.tables) =
              let lats_c = Batch.column b P.lats in
              let rings_c = Batch.column b P.rings in
              let polygons_c = Batch.column b P.polygons in
-             let kc =
-               Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
+             let keys_c = Batch.column b P.tag_keys
+             and vals_c = Batch.column b P.tag_values in
+             let kc = Slice.String_list_codes.of_slice keys_c in
+             let vc = Slice.String_list_codes.of_slice vals_c in
+             let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
+             let text_of =
+               Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
-             let vc =
-               Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
-             in
-             let text_of = Label_style.compile_text ~keys:kc ~values:vc in
              fun row out ->
                let cls = Slice.get cls_c row in
                match text_of ~cls row with
                | None -> ()
+               | Some _ when is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row ->
+                   ()
                | Some text -> (
                    match
                      area_anchor
@@ -649,15 +668,16 @@ let areas (t : Build.tables) =
              let lats_c = Batch.column b P.lats in
              let rings_c = Batch.column b P.rings in
              let polygons_c = Batch.column b P.polygons in
-             let kc =
-               Slice.String_list_codes.of_slice (Batch.column b P.tag_keys)
-             in
-             let vc =
-               Slice.String_list_codes.of_slice (Batch.column b P.tag_values)
-             in
+             let keys_c = Batch.column b P.tag_keys
+             and vals_c = Batch.column b P.tag_values in
+             let kc = Slice.String_list_codes.of_slice keys_c in
+             let vc = Slice.String_list_codes.of_slice vals_c in
+             let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
              let k_name = Slice.String_list_codes.find_code kc "name" in
              let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
-             let text_of = Label_style.compile_text ~keys:kc ~values:vc in
+             let text_of =
+               Label_style.compile_text ~lang:None ~keys:kc ~values:vc
+             in
              fun row out ->
                if k_name >= 0 then
                  let k0 = Slice.String_list_codes.row_start kc row
@@ -674,6 +694,9 @@ let areas (t : Build.tables) =
                      if cls >= 0 then
                        match text_of ~cls row with
                        | None -> ()
+                       | Some _
+                         when is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row ->
+                           ()
                        | Some text -> (
                            match
                              area_anchor
@@ -759,7 +782,12 @@ let label_ways (t : Build.tables) =
            let k_name = Slice.String_list_codes.find_code kc "name" in
            let k_ref = Slice.String_list_codes.find_code kc "ref" in
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
-           let text_of = Label_style.compile_text ~keys:kc ~values:vc in
+           let line_class =
+             Label_style.compile_line_class ~keys:kc ~values:vc
+           in
+           let text_of =
+             Label_style.compile_text ~lang:None ~keys:kc ~values:vc
+           in
            fun row out ->
              if k_name >= 0 || k_ref >= 0 then
                let k0 = Slice.String_list_codes.row_start kc row
@@ -772,27 +800,22 @@ let label_ways (t : Build.tables) =
                    else has_label_key (j + 1)
                in
                if has_label_key k0 then
-                 let sc = classify row in
-                 if sc >= 0 then
-                   match Label_style.line_class sc with
+                 let cls = line_class (classify row) row in
+                 if cls >= 0 then
+                   match text_of ~cls row with
                    | None -> ()
-                   | Some cls -> (
-                       match text_of ~cls row with
-                       | None -> ()
-                       | Some text ->
-                           Rows.add out (fun o ->
-                               Record.set o Way.osm_id (Slice.get osm_id_c row);
-                               Record.set o Way.cls cls;
-                               Record.set o Way.bucket 0;
-                               Record.set o Way.state (text_key text);
-                               Record.set o Way.text text;
-                               Record.copy_from o Way.lons lons_c row;
-                               Record.copy_from o Way.lats lats_c row;
-                               Record.set o Way.first_node
-                                 (Slice.get first_c row);
-                               Record.set o Way.last_node (Slice.get last_c row);
-                               Record.set o Way.complete
-                                 (Slice.get complete_c row))))
+                   | Some text ->
+                       Rows.add out (fun o ->
+                           Record.set o Way.osm_id (Slice.get osm_id_c row);
+                           Record.set o Way.cls cls;
+                           Record.set o Way.bucket 0;
+                           Record.set o Way.state (text_key text);
+                           Record.set o Way.text text;
+                           Record.copy_from o Way.lons lons_c row;
+                           Record.copy_from o Way.lats lats_c row;
+                           Record.set o Way.first_node (Slice.get first_c row);
+                           Record.set o Way.last_node (Slice.get last_c row);
+                           Record.set o Way.complete (Slice.get complete_c row)))
     |> Q.select
          [
            Way.osm_id;
@@ -972,15 +995,20 @@ let fixed_point_labels (t : Build.tables) =
            in
            let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
            let k_hw = Slice.String_list_codes.find_code kc "highway" in
+           let k_name = Slice.String_list_codes.find_code kc "name" in
            let v_mj =
              Slice.String_list_codes.find_code vc "motorway_junction"
            in
-           let text_of = Label_style.compile_text ~keys:kc ~values:vc in
+           let text_of =
+             Label_style.compile_text ~lang:None ~keys:kc ~values:vc
+           in
            fun row out ->
              let k0 = Slice.String_list_codes.row_start kc row
              and k1 = Slice.String_list_codes.row_end kc row in
              let v0 = Slice.String_list_codes.row_start vc row in
-             let is_mj = ref false and has_hn = ref false in
+             let is_mj = ref false
+             and has_hn = ref false
+             and has_name = ref false in
              if k_hn >= 0 || (k_hw >= 0 && v_mj >= 0) then
                for j = k0 to k1 - 1 do
                  let k = Slice.String_list_codes.code kc j in
@@ -989,6 +1017,7 @@ let fixed_point_labels (t : Build.tables) =
                    && Slice.String_list_codes.code vc (v0 + (j - k0)) = v_mj
                  then is_mj := true
                  else if k = k_hn then has_hn := true
+                 else if k = k_name then has_name := true
                done;
              let emit_pt cls (c : Label_style.t) =
                match text_of ~cls row with
@@ -1000,8 +1029,10 @@ let fixed_point_labels (t : Build.tables) =
                      ~lons:[| Slice.get lon_c row |]
                      ~lats:[| Slice.get lat_c row |]
              in
+             (* No house number on a named node (a shop, ...), as on a named
+                polygon below. *)
              if !is_mj then emit_pt motorway_junction_cls mj_c
-             else if !has_hn then emit_pt housenumber_cls hn_c)
+             else if !has_hn && not !has_name then emit_pt housenumber_cls hn_c)
     |> finish
   in
   let polys =
@@ -1029,7 +1060,9 @@ let fixed_point_labels (t : Build.tables) =
            in
            let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
            let k_name = Slice.String_list_codes.find_code kc "name" in
-           let text_of = Label_style.compile_text ~keys:kc ~values:vc in
+           let text_of =
+             Label_style.compile_text ~lang:None ~keys:kc ~values:vc
+           in
            fun row out ->
              if k_hn >= 0 then
                match text_of ~cls:housenumber_cls row with

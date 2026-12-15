@@ -493,6 +493,8 @@ let collect_values geometry key =
   done;
   String_tbl.fold (fun v () acc -> v :: acc) seen []
 
+let line_values key = collect_values Line key
+
 let build_line_classifier kc vc =
   let k_hw = C.find_code kc "highway" in
   let k_rw = C.find_code kc "railway" in

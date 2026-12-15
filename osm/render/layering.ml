@@ -1,5 +1,4 @@
 let min (a : int) (b : int) = if a <= b then a else b
-let max (a : int) (b : int) = if a >= b then a else b
 let levels = 4
 let underpass_level = 3
 let oneway_bit = 4
@@ -246,7 +245,19 @@ let tier_bucket ~max_zoom b =
 
 (* Bridges: a darker casing, as OSM Carto's (its bridges have a black one). For
    layered classes without a casing of their own (paths, tracks, rails), synthesize
-   a dark bridge edge and a light deck under the inline at level > 0. *)
+   a dark bridge edge and a light deck under the inline at level > 0.
+
+   The edge and the deck go just below the decade of the inline's z: at 10 * (z / 10)
+   - 2 and - 1 (paths, z 50 to 53: 48 and 49; rails, z 80: 78 and 79), plus the level's
+   offset. So the edges of all the path classes of a level come first, then all their
+   decks, then all their inlines: bridges of different paths meeting merge, with no
+   edge drawn across the junction (as the casings and inlines of roads). No layer of a
+   layered class is in these two z's.
+
+   Levels: a layer of a layered class at [z] in the style is drawn at
+   [z + (level + 1) * step] (level -1 for underpasses). The z of these layers (the
+   synthesized ones included) span 48 to 80, less than [step]: every layer of a level
+   comes after every layer of the levels below. *)
 let darker (k : Map_format.Map_pack.colour) =
   { k with r = k.r *. 0.55; g = k.g *. 0.55; b = k.b *. 0.55 }
 
@@ -316,9 +327,10 @@ let layers () =
                         min_zoom;
                       }
                     in
+                    let edge_z = l.z - (l.z mod 10) - 2 + z_offset in
                     [
-                      make ~pass:Casing ~z:(z - 2) ~paint:casing;
-                      make ~pass:Casing ~z:(z - 1) ~paint:deck;
+                      make ~pass:Casing ~z:edge_z ~paint:casing;
+                      make ~pass:Casing ~z:(edge_z + 1) ~paint:deck;
                       make ~pass:Inline ~z ~paint:l.paint;
                     ]
                 | Casing when is_bridge ->
