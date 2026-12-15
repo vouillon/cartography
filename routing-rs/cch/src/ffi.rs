@@ -17,7 +17,7 @@
 //! | `rt_polyline(handle) -> *f32` | no | the polyline arena, `OUT_POLY_CAPACITY` points of `x, y`; fixed address on a monolithic handle; on a cell handle it moves when `rt_route` grows it (`OUT_POLY_CAPACITY` changes) |
 //! | `rt_customize(handle, metric) -> status` | no | customises a metric with the pack's weights |
 //! | `rt_customize_weights(handle, metric, ptr, count) -> status` | no | same with caller weights (`u32` per arc, e.g. in an `rt_alloc` buffer) |
-//! | `rt_snap(handle, slot, metric, x, y, max_dist) -> status` | no | snaps a point (frame coordinates) into slot 0 (origin) or 1 (destination) |
+//! | `rt_snap(handle, slot, metric, x, y, max_dist) -> status` | cells only | snaps a point (frame coordinates) into slot 0 (origin) or 1 (destination); on a cell handle it builds the snapping tree of a geometry chunk the first time a snap reaches it |
 //! | `rt_route(handle, metric, flags) -> status` | cells only | routes from slot 0 to slot 1, writes the record and the polyline; flag `ROUTE_COST_ONLY` skips the unpacking (cost, kind and query counts only); on a cell handle the unpacking buffers and the polyline arena grow to fit the route (doubling), which may move the arena |
 //! | `rt_cells_open(ptr, len) -> handle` | yes | a router over a cell pack ([`crate::cells`]): the manifest in an `rt_alloc` buffer, which it now owns; nothing loaded yet |
 //! | `rt_cells_load(handle, chunk, ptr, len) -> status` | yes | loads a chunk (numbered as in the manifest: a geometry chunk, a group's skeleton T or cell, or a metric's defaults) from an `rt_alloc` buffer, which it now owns (freed at once if invalid: `ERR_FORMAT`; `ERR_ARG` when what it needs is not loaded: its geometry chunks, its group's T); the polyline arena may move |
@@ -56,10 +56,11 @@
 //! call is cheap and catches a violation.
 //!
 //! Cell packs: `rt_alloc`, `rt_cells_open`, `rt_cells_load`,
-//! `rt_customize` and `rt_route` (the unpacking buffers and the polyline
-//! arena, grown to fit the route: they were sized to every loaded chunk at
-//! each load before, ABI 2) may allocate; `rt_snap` and `rt_cells_unload`
-//! do not. A caller re-creates its views after those calls if
+//! `rt_customize`, `rt_snap` (a geometry chunk's snapping tree, built when a
+//! snap first reaches the chunk) and `rt_route` (the unpacking buffers and
+//! the polyline arena, grown to fit the route: they were sized to every
+//! loaded chunk at each load before, ABI 2) may allocate; `rt_cells_unload`
+//! does not. A caller re-creates its views after those calls if
 //! `memory.buffer` changed, and asks `rt_polyline` again when
 //! `out[OUT_POLY_CAPACITY]` changed (only `rt_route` changes it).
 //!
@@ -92,7 +93,8 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 /// Version of this interface, in `out[OUT_VERSION]`. 3: on a cell handle
-/// `rt_route` may allocate and move the polyline arena.
+/// `rt_snap` and `rt_route` may allocate, and `rt_route` may move the
+/// polyline arena.
 pub const ABI_VERSION: u32 = 3;
 
 /// Status: success.
@@ -796,6 +798,10 @@ pub unsafe extern "C" fn rt_snap(
             e
         }
     };
+    if matches!(h.engine, Engine::Cells(_)) {
+        // A snapping tree may have been built.
+        put_sizes(h);
+    }
     status(h, s)
 }
 

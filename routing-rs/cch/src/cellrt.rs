@@ -55,7 +55,7 @@ use crate::cells::{
 };
 use crate::customize::{EDGE, How, NO_HOW, Pair, Up, is_mid, relax};
 use crate::route::{Kind, Route, RouteError, part};
-use crate::snap::{Segments, Snap, SnapTree};
+use crate::snap::{Segments, Snap, SnapTree, box_d2, may_hold};
 use crate::{Error, INF, INVALID};
 use alloc::boxed::Box;
 use alloc::vec;
@@ -172,11 +172,15 @@ struct Part {
     inc: Option<Box<TInc>>,
 }
 
-/// A loaded geometry chunk and its snapping tree.
+/// A loaded geometry chunk and its snapping tree, built by the first snap
+/// that reaches the chunk (never for a chunk only used to unpack routes).
 struct GeomPart {
     g: Owned<Geom<'static>>,
-    tree: SnapTree,
-    seg_edge: Vec<u32>,
+    /// Extent of its points, union of its edges' snapping masks.
+    bbox: [f32; 4],
+    mask: u32,
+    /// The tree and the edge of each segment, once built.
+    tree: Option<(SnapTree, Vec<u32>)>,
     bytes: usize,
 }
 
@@ -502,8 +506,12 @@ pub struct CellRouter {
     top: Vec<Step>,
     path: Vec<PathEdge>,
     polyline: Vec<f32>,
+    /// Scratch of [`CellRouter::snap`]: the geometry chunks to search.
+    snap_cand: Vec<(f64, u32)>,
     /// Tree nodes visited by the last query.
     pub visited: u32,
+    /// Snapping trees built so far (one per geometry chunk a snap reached).
+    pub trees_built: u32,
     /// The cells the last route's unpacking needs (allocated at open: one
     /// per cell, never grown), and a mark per cell.
     needed: Vec<u32>,
@@ -554,7 +562,9 @@ impl CellRouter {
             top: Vec::new(),
             path: Vec::new(),
             polyline: Vec::new(),
+            snap_cand: Vec::new(),
             visited: 0,
+            trees_built: 0,
             mf,
         };
         Ok(r)
@@ -661,6 +671,7 @@ impl CellRouter {
             + 20 * (self.stack.capacity() + self.top.capacity())
             + 12 * self.path.capacity()
             + 4 * self.polyline.capacity()
+            + 16 * self.snap_cand.capacity()
     }
 
     /// Selects the hybrid mode (default contributions of unloaded cells),
@@ -767,17 +778,27 @@ impl CellRouter {
                 }
                 let mf: &Manifest = &self.mf;
                 let g = Owned::new(buf, len, |b| Geom::from_bytes(b, q, mf))?;
-                let seg_edge = g.segment_edges()?;
-                let tree = SnapTree::new(&GeomSegs {
-                    g: &g,
-                    seg_edge: &seg_edge,
-                });
-                let bytes = len + tree.bytes() + 4 * seg_edge.len();
+                let mut bbox = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                for p in g.shape_xy.as_chunks::<2>().0 {
+                    bbox = [
+                        bbox[0].min(p[0]),
+                        bbox[1].min(p[1]),
+                        bbox[2].max(p[0]),
+                        bbox[3].max(p[1]),
+                    ];
+                }
+                let mask = g.mask.iter().fold(0, |m, &x| m | x);
                 self.geoms[q] = Some(GeomPart {
                     g,
-                    tree,
-                    seg_edge,
-                    bytes,
+                    bbox,
+                    mask,
+                    tree: None,
+                    bytes: len,
                 });
                 return Ok(());
             }
@@ -1887,6 +1908,10 @@ impl CellRouter {
         };
         let mut best: Option<Snap> = None;
         let mut best_geom = INVALID;
+        // The loaded chunks of the group with a road open to the metric,
+        // nearest first; a chunk's tree is built when the search reaches it.
+        let mut cand = core::mem::take(&mut self.snap_cand);
+        cand.clear();
         for q in 0..self.geoms.len() {
             let Some(p) = self.mf.geom_part_of(q, g) else {
                 continue;
@@ -1894,19 +1919,39 @@ impl CellRouter {
             if self.parts[p].is_none() {
                 continue;
             }
-            let Some(gp) = &mut self.geoms[q] else {
-                continue;
-            };
-            let segs = GeomSegs {
-                g: &gp.g,
-                seg_edge: &gp.seg_edge,
-            };
-            let before = best.map(|s| (s.d2.to_bits(), s.tie));
-            best = gp.tree.nearest_from(&segs, k, x, y, max_d2, best);
-            if best.map(|s| (s.d2.to_bits(), s.tie)) != before {
-                best_geom = q as u32;
+            if let Some(gp) = &self.geoms[q]
+                && gp.mask & (1 << k) != 0
+            {
+                cand.push((box_d2(&gp.bbox, x, y), q as u32));
             }
         }
+        cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for &(bd2, q) in &cand {
+            if !may_hold(bd2, best.map_or(max_d2, |b| b.d2.min(max_d2))) {
+                break;
+            }
+            let gp = self.geoms[q as usize].as_mut().expect("loaded geometry");
+            if gp.tree.is_none() {
+                let seg_edge =
+                    gp.g.segment_edges()
+                        .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
+                let tree = SnapTree::new(&GeomSegs {
+                    g: &gp.g,
+                    seg_edge: &seg_edge,
+                });
+                gp.bytes += tree.bytes() + 4 * seg_edge.len();
+                gp.tree = Some((tree, seg_edge));
+                self.trees_built += 1;
+            }
+            let (tree, seg_edge) = gp.tree.as_mut().expect("built");
+            let segs = GeomSegs { g: &gp.g, seg_edge };
+            let before = best.map(|s| (s.d2.to_bits(), s.tie));
+            best = tree.nearest_from(&segs, k, x, y, max_d2, best);
+            if best.map(|s| (s.d2.to_bits(), s.tie)) != before {
+                best_geom = q;
+            }
+        }
+        self.snap_cand = cand;
         // An unloaded cell whose box is as near may hold a nearer segment.
         let bound = best.map_or(max_d2, |b| b.d2.min(max_d2));
         let mut need: Option<(f64, u32)> = None;

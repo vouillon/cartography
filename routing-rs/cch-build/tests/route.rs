@@ -649,8 +649,11 @@ fn largest_scc_is_a_largest_component() {
 }
 
 #[test]
-fn cell_pack_snap_and_route_do_not_allocate() {
-    // Loads and the first customisation allocate; snaps and routes do not.
+fn cell_pack_snap_and_route_allocate_only_to_grow() {
+    // Loads and the first customisation allocate; a snap allocates only to
+    // build the snapping tree of a geometry chunk it reaches for the first
+    // time, a route only to grow its buffers: the same queries again
+    // allocate nothing.
     for seed in 0..4u64 {
         let mut rng = Rng::new(seed + 40);
         let s = synth::pack(&mut rng, 600, 1000.0, true);
@@ -667,31 +670,46 @@ fn cell_pack_snap_and_route_do_not_allocate() {
         for k in 0..metrics {
             assert_eq!(rt.customize(k), OK);
         }
-        let mut allocs = 0u64;
-        let mut routes = 0;
-        for q in 0..400 {
-            let k = q % metrics;
-            let (a, b) = (
-                query_point(&mut rng, &pack, s.extent),
-                query_point(&mut rng, &pack, s.extent),
-            );
-            let (s0, s1) = counted(&mut allocs, || {
+        let queries: Vec<_> = (0..400)
+            .map(|q| {
                 (
-                    rt.snap(0, k, a.0, a.1, f64::INFINITY),
-                    rt.snap(1, k, b.0, b.1, f64::INFINITY),
+                    q % metrics,
+                    query_point(&mut rng, &pack, s.extent),
+                    query_point(&mut rng, &pack, s.extent),
                 )
-            });
-            if s0 == OK && s1 == OK && counted(&mut allocs, || rt.route(k)) == OK {
-                routes += 1;
-                counted(&mut allocs, || rt.route_cost(k));
+            })
+            .collect();
+        let mut first = 0u64;
+        for pass in 0..2 {
+            let mut allocs = 0u64;
+            let mut routes = 0;
+            for &(k, a, b) in &queries {
+                let (s0, s1) = counted(&mut allocs, || {
+                    (
+                        rt.snap(0, k, a.0, a.1, f64::INFINITY),
+                        rt.snap(1, k, b.0, b.1, f64::INFINITY),
+                    )
+                });
+                if s0 == OK && s1 == OK && counted(&mut allocs, || rt.route(k)) == OK {
+                    routes += 1;
+                    counted(&mut allocs, || rt.route_cost(k));
+                }
+            }
+            assert!(routes > 100);
+            if pass == 0 {
+                first = allocs;
+            } else {
+                assert_eq!(
+                    allocs, 0,
+                    "snaps and routes on a cell pack allocated the second time ({first} the first)"
+                );
             }
         }
-        assert!(routes > 100);
-        assert_eq!(allocs, 0, "snaps and routes on a cell pack allocated");
+        assert!(first > 0, "the trees and buffers are built on demand");
 
         // Hybrid mode, every other cell missing: snaps and routes that answer
         // NEEDS_CELL (a route naming every cell its path needs) do not
-        // allocate either.
+        // allocate either, the second time.
         use cch_build::cch::cells::Chunk;
         // Small cells, so that paths cross unloaded ones.
         let cp = cch_build::cells::split(&pack, 25, true);
@@ -724,57 +742,67 @@ fn cell_pack_snap_and_route_do_not_allocate() {
             let (b, e) = mf.range(ch);
             assert_eq!(rt.load(ch as u32, &cp.chunks[b as usize..e as usize]), OK);
         };
-        let (mut allocs, mut routes, mut needs) = (0u64, 0, 0);
-        for q in 0..400 {
-            let k = q % metrics;
-            let (a, b) = (
-                query_point(&mut rng, &pack, s.extent),
-                query_point(&mut rng, &pack, s.extent),
-            );
-            let mut ok = true;
-            for (slot, pt) in [(0, a), (1, b)] {
-                loop {
-                    match counted(&mut allocs, || rt.snap(slot, k, pt.0, pt.1, f64::INFINITY)) {
+        let queries: Vec<_> = (0..400)
+            .map(|q| {
+                (
+                    q % metrics,
+                    query_point(&mut rng, &pack, s.extent),
+                    query_point(&mut rng, &pack, s.extent),
+                )
+            })
+            .collect();
+        // Twice the same sequence, from the same state (every other cell
+        // missing); the allocations of the second pass are counted.
+        for pass in 0..2 {
+            let (mut allocs, mut routes, mut needs) = (0u64, 0, 0);
+            for (q, &(k, a, b)) in queries.iter().enumerate() {
+                let mut ok = true;
+                for (slot, pt) in [(0, a), (1, b)] {
+                    loop {
+                        match counted(&mut allocs, || rt.snap(slot, k, pt.0, pt.1, f64::INFINITY)) {
+                            NEEDS_CELL => {
+                                let c = rt.out()[OUT_NEED_CELL] as usize;
+                                load_cell(&mut rt, c);
+                                assert_eq!(rt.customize(k), OK);
+                            }
+                            st => {
+                                ok &= st == OK;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    match counted(&mut allocs, || rt.route(k)) {
+                        OK => routes += 1,
                         NEEDS_CELL => {
-                            let c = rt.out()[OUT_NEED_CELL] as usize;
-                            load_cell(&mut rt, c);
-                            assert_eq!(rt.customize(k), OK);
+                            needs += 1;
+                            assert!(rt.out()[OUT_NEED_COUNT] >= 1.0);
                         }
-                        st => {
-                            ok &= st == OK;
-                            break;
-                        }
+                        _ => {}
+                    }
+                }
+                // Back to every other cell missing, now and then.
+                if q % 2 == 1 {
+                    for c in (1..mf.cells()).step_by(2) {
+                        let ch = mf.part_chunk[mf.cell_part(c)] as usize;
+                        rt.unload(ch as u32);
+                    }
+                    for k in 0..metrics {
+                        assert_eq!(rt.customize(k), OK);
                     }
                 }
             }
-            if ok {
-                match counted(&mut allocs, || rt.route(k)) {
-                    OK => routes += 1,
-                    NEEDS_CELL => {
-                        needs += 1;
-                        assert!(rt.out()[OUT_NEED_COUNT] >= 1.0);
-                    }
-                    _ => {}
-                }
-            }
-            // Back to every other cell missing, now and then.
-            if q % 2 == 1 {
-                for c in (1..mf.cells()).step_by(2) {
-                    let ch = mf.part_chunk[mf.cell_part(c)] as usize;
-                    rt.unload(ch as u32);
-                }
-                for k in 0..metrics {
-                    assert_eq!(rt.customize(k), OK);
-                }
+            assert!(
+                routes > 20 && needs > 10,
+                "hybrid: {routes} routes, {needs} needing cells"
+            );
+            if pass == 1 {
+                assert_eq!(
+                    allocs, 0,
+                    "hybrid snaps and routes on a cell pack allocated the second time"
+                );
             }
         }
-        assert!(
-            routes > 20 && needs > 10,
-            "hybrid: {routes} routes, {needs} needing cells"
-        );
-        assert_eq!(
-            allocs, 0,
-            "hybrid snaps and routes on a cell pack allocated"
-        );
     }
 }

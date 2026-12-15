@@ -119,8 +119,9 @@ pub fn point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> (f
     (ex * ex + ey * ey, t, qx, qy)
 }
 
+/// Squared distance from a point to a box (0 inside).
 #[inline]
-fn box_d2(b: &[f32; 4], px: f64, py: f64) -> f64 {
+pub(crate) fn box_d2(b: &[f32; 4], px: f64, py: f64) -> f64 {
     let dx = (b[0] as f64 - px).max(0.0).max(px - b[2] as f64);
     let dy = (b[1] as f64 - py).max(0.0).max(py - b[3] as f64);
     dx * dx + dy * dy
@@ -129,7 +130,7 @@ fn box_d2(b: &[f32; 4], px: f64, py: f64) -> f64 {
 /// Whether a box at squared distance `bd2` may hold a segment at most as far
 /// as `best` (a margin covers the rounding of the segment distances).
 #[inline]
-fn may_hold(bd2: f64, best: f64) -> bool {
+pub(crate) fn may_hold(bd2: f64, best: f64) -> bool {
     bd2 <= best * (1.0 + 1e-9) + 1e-12
 }
 
