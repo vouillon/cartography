@@ -173,7 +173,7 @@ let class_defs =
       [ fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8) ];
     area "pier"
       (is "man_made" [ "pier"; "breakwater"; "quay"; "groyne" ])
-      [ fill ~z:22 (hex 0xe6e1da) ];
+      [ fill ~z:23 (hex 0xe6e1da) ];
     area "bridge_deck"
       (is "man_made" [ "bridge" ])
       [
@@ -360,14 +360,14 @@ let class_defs =
           (metres 2.5 ~min_px:1.2 ~max_px:5.);
       ];
     (* Rivers and streams (one colour, one z) under what crosses or stands in water:
-       pier lines, ferries, dams, aerialways. *)
+       piers (areas and lines), ferries, dams, aerialways. *)
     line "river"
       (all [ is "waterway" [ "river"; "canal" ]; not_ in_tunnel ])
-      [ stroke ~z:23 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
+      [ stroke ~z:22 (hex 0xaad3df) (metres 12. ~min_px:1.2 ~max_px:40.) ];
     line "stream"
       (all [ is "waterway" [ "stream"; "ditch"; "drain" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:12. ~z:23 (hex 0xaad3df)
+        stroke ~min_zoom:12. ~z:22 (hex 0xaad3df)
           (metres 2. ~min_px:0.7 ~max_px:6.);
       ];
     line "dam"
