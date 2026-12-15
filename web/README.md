@@ -164,12 +164,13 @@ rights reserved.
   blobs and stores constant elevations inline.
 - The builder reads a virtual GDAL warp in windows of up to 32
   million samples, including the filter margins. The maximum zoom span
-  is four levels above the minimum. Compressed blobs still fit in RAM.
-  A regional pack has up to 16,384 tiles and 64 leaves of 256 runs each.
-  Each root entry records the leaf's first ID, byte offset relative to the
-  leaf section, byte length and run count. The viewer keeps the complete
-  directory resident (up to 525,376 bytes on disk), and probes the visible
-  coordinates within each level. It opens one pack at a time.
+  is four levels above the minimum.
+  The viewer opens one pack at a time. Up to 16,384 tiles, it loads the
+  full directory (at most 525,376 bytes). Larger packs use a paged
+  directory with up to 65,535 leaves of 256 runs. The builder caps the
+  region at 16,776,960 tiles across all zooms, even when runs compress
+  well. This is a format limit. Builder RAM for metadata and available
+  disk space can impose lower practical limits.
 - A five-page test with the six GLO-30 sources at N46–47 and E008–010,
   bounds `8.19 46.14 10.80 47.84` and default zooms, produced 1,174 tiles.
   Switching from 0.25 m to adaptive reduced the pack from 53,213,217 to
@@ -208,7 +209,28 @@ with all their coarser levels. Each shard plans its own neighbouring
 tiles, so a first checkpointed build can take longer. The saved float32
 samples fit in memory for one shard. Without checkpoints the sample
 buffer spills to a temporary file above 128 MB, using 270,400 bytes per
-requested tile. The final archive is still assembled in memory.
+requested tile.
+
+### Archive assembly
+
+The builder streams each unique compressed tile to a temporary file on
+the output filesystem. It compares bytes on matching hash and length,
+stores flat heights directly in the directory, then writes the directory,
+content keys and unique payloads in Hilbert order. The first occurrence in
+that order determines the offset, regardless of worker or shard order.
+The output replaces the previous pack only after the write succeeds.
+
+Allow about twice the new pack size in free space beside the output
+for staged payloads and the new file, plus any checkpoints and temporary
+height samples. Assembly keeps tile metadata and bounded buffers in RAM.
+Checkpoint validation reads up to 1 MiB at a time before replaying records.
+
+On the 1,174-tile example, reassembling the six existing shards reduced
+peak process memory from 216 MiB to 88 MiB. A separate assembly test
+used 16,384 distinct synthetic 32 KiB payloads in shuffled order. Peak
+process memory fell from 1,622 MiB to 86 MiB. Both outputs matched their
+previous versions byte for byte. These measurements exclude terrain
+generation, which still needs memory for the GDAL windows.
 
 ### Building adjoining regions
 
@@ -510,41 +532,73 @@ the existing 8×8 partition for compatibility.
 
 ### Streaming and offline use
 
-The builder sets header flag bit 1 (mask `0x02`), a local extension to
-DEMPACK1. After the leaves and before `data_offset`, each unique blob has a
-16-byte key (the first 16 bytes of SHA-256, in first-seen order). Blob
-offsets remain relative to `data_offset`. The updated viewer also reads
-older packs without keys. Those packs and servers that ignore HTTP Range
-use a whole-file download. Rebuild old packs to enable streaming.
+The viewer reads the 64-byte DEMPACK1 header, then fetches the resident
+part of the directory, including the header again. The builder selects
+the layout automatically. Both layouts use the first 16 bytes of SHA-256
+for content keys and store blob offsets relative to `data_offset`.
 
-The viewer reads the 64-byte header to size the directory, then reads the
-prefix ending just before `data_offset`. Adjacent visible blobs are fetched
-together, up to 1 MiB per range. On localhost or HTTPS the default offline
-store checks blob hashes and caches the directory by URL and the blobs
-by content. Visited tiles share the map's eviction budget. **Offline
-region downloads** also pin the terrain intersecting the view at every
-stored zoom. Reopen with the same `dem=` URL. With `store=0`, terrain is
-read directly from the network without hash verification or persistence.
+- **Small packs** keep flags `0x02` and the existing byte layout. Each
+  16-byte root entry contains the first Hilbert ID, relative leaf offset,
+  byte length and run count. The resident prefix extends to `data_offset`
+  and includes the leaves followed by one key per distinct blob.
+- **Large packs** use flags `0x06` and require the updated viewer. Only
+  the header and root stay resident across all views. Each 32-byte root
+  entry contains four little-endian uint32 values (first Hilbert ID,
+  exclusive end ID, relative leaf offset and byte length) and the leaf
+  key. Each 36-byte run contains the usual 16 bytes (first ID, run
+  length, 64-bit blob reference or inline height), a uint32 blob index
+  and a key. Inline heights use a zero index and zero key. Repeated blob
+  references carry the same index and key across pages. No separate key
+  table is needed.
+- The worker converts visible XYZ rectangles into Hilbert intervals and
+  requests intersecting leaves in batches of up to six. It keeps the 32
+  most recently used leaves (up to 288 KiB encoded) and checks their
+  hashes when Web Crypto is available. The renderer keeps one recent
+  rectangle per zoom and tracks requested and resident blobs by index.
+
+Adjacent visible blobs share ranges up to 1 MiB. On localhost or HTTPS
+the default offline store checks blob hashes and caches the resident
+prefix by URL, with pages and blobs stored by content. Visited tiles
+share the map's eviction budget. **Offline region downloads** pin the
+required leaves and terrain at every stored zoom. Reopen with the same
+`dem=` URL. With `store=0`, terrain loads directly from the network
+without persistence or payload hash checks. Older packs without keys
+and servers that ignore HTTP Range require a whole-file download.
+Use a Range-capable server for large packs.
 
 The Wasm worker decodes on demand. A frame uploads up to four R16UI
 slices before drawing, keeping visible tiles in a GPU LRU. A resident
 ancestor can fill a quad until the finer tile arrives. `demslots=N`
 sets the capacity (1–256, default 128 or 17.3 MB, capped by the number of
 unique blobs). The viewer steps down to a coarser level if needed to fit
-the view. If even the lowest level exceeds capacity the layer is hidden.
+the view. A paged viewport also steps down if it spans over 1,024 cells
+to bound work when zoomed far out. If even the lowest level exceeds
+capacity the layer is hidden.
 `__map.demStats()` reports visible tiles, resident slices, cumulative
 evictions, contour numbers in the label buffer, gaps in the contour lines
-and quads drawn from ancestors in the last frame.
+and quads drawn from ancestors in the last frame. `directoryPages` counts
+cached leaves and `pageRequests` counts cumulative leaf loads, including
+loads from the offline store. `__map.regionPlan()` reports `demPages` and
+`demChunks` separately.
 
-Run the checks from the repository root. The last two use the example
-above, Node 22+ and, for the offline comparison, headless Chrome.
+Run the checks from the repository root with the Liechtenstein example
+above, Node 22+ and headless Chrome. The second fixture surrounds the
+48 real tiles with synthetic inline heights to exercise 105 pages.
+On the 26,880-tile fixture, the initial Steg view read one 9,216-byte
+leaf, a 3,424-byte prefix, the initial 64-byte header and two payloads.
+That used 103,282 bytes in four requests with the original 0.25 m pack.
+The full directory would have been 971,104 bytes before any payload.
 
 ```sh
 cargo test --offline --manifest-path dem-rs/Cargo.toml
 python3 dem-rs/test_build.py
 node dem-rs/tests/pack.mjs web/data/liechtenstein.dempack
+PYTHONPATH=dem-rs python3 dem-rs/tests/paged.py web/data/liechtenstein.dempack web/data/liechtenstein-large.dempack
+node dem-rs/tests/pack.mjs web/data/liechtenstein-large.dempack
+node dem-rs/tests/paging.mjs web/data/liechtenstein-large.dempack
 dune build --build-dir _build-web @web/site
 node web/test/relief.mjs _build-web/default/web
+node web/test/relief.mjs _build-web/default/web data/liechtenstein-large.dempack data/liechtenstein.dempack
 ```
 
 ## Chunked maps (M6b)

@@ -30,7 +30,7 @@ function checkAnchors(tile) {
 function read(b) {
   const {tiles, blobs, whole} = directory(b.buffer);
   assert(whole);
-  if (b[13] === 2) {
+  if (b[13] & 2) {
     const prefix = b.slice(0, new DataView(b.buffer).getUint32(32, true));
     assert.deepEqual(directory(prefix.buffer).blobs, blobs);
   }

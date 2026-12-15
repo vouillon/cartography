@@ -6,6 +6,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
+import io
 import math
 import os
 from pathlib import Path
@@ -19,8 +20,9 @@ from osgeo import gdal
 import shards
 
 WORLD = 2 * math.pi * 6378137
-LIMIT = 16384  # Resident directory, independent of GPU capacity
-PAGE = 256  # 4 KiB of uncompressed run entries
+PAGE = 256
+RESIDENT_LIMIT = 16384
+LIMIT = 65535 * PAGE  # u16 root count, at most one run per tile
 MAX_SAMPLES = 32_000_000
 
 
@@ -135,36 +137,110 @@ def pyramid(grid, x0, y0, bounds, lo, requested):
             x0, y0 = (x0+2)//2, (y0+2)//2
 
 
-def archive(blobs, lo, hi):
-    # Deduplicate across all leaves. bytes keys compare actual
-    # contents on hash collisions. First occurrence determines data order.
-    entries, offsets, data = [], {}, bytearray()
-    for key, blob in sorted(blobs):
+def stage_tiles(data, blobs):
+    """Write unique D1 payloads once in arrival order, retaining only metadata."""
+    index = {}
+    candidates = {}
+    for key, blob in blobs:
+        if key in index:
+            raise ValueError(f"duplicate DEM tile ID {key}")
+        if len(index) >= LIMIT:
+            raise ValueError(f"region exceeds {LIMIT} tiles")
         if blob[1] & 1:
-            ref = (1 << 63) | int.from_bytes(blob[8:12], "little")
+            index[key] = (1 << 63) | int.from_bytes(blob[8:12], "little")
+            continue
+        size = len(blob)
+        if size >= 1 << 19:
+            raise ValueError("D1 blob exceeds 19-bit length")
+        digest = hashlib.sha256(blob).digest()[:16]
+        # Never merge unequal payloads solely because their store keys match.
+        positions = candidates.setdefault((digest, size), [])
+        for pos in positions:
+            data.seek(pos)
+            if data.read(size) == blob:
+                break
         else:
-            if blob not in offsets:
-                if len(blob) >= 1 << 19:
-                    raise ValueError("D1 blob exceeds 19-bit length")
-                offsets[blob] = len(data)
-                data.extend(blob)
-            ref = offsets[blob] | len(blob) << 44
-        if entries and entries[-1][0]+entries[-1][1] == key and entries[-1][2] == ref:
-            entries[-1][1] += 1
-        else:
-            entries.append([key, 1, ref])
-    leaf = b"".join(struct.pack("<IIQ", *e) for e in entries)
-    root = bytearray()
+            pos = data.seek(0, os.SEEK_END)
+            data.write(blob)
+            positions.append(pos)
+        index[key] = (pos, size, digest)
+    return index
+
+
+def write_directory(out, lo, hi, count, entries, hashes, length):
+    """Keep small packs compatible. Larger packs have independently verifiable leaves."""
+    pages = (len(entries)+PAGE-1)//PAGE
+    paged = count > RESIDENT_LIMIT
+    leaves = 64 + pages * (32 if paged else 16)
+    start = leaves + (len(entries)*36 if paged else len(entries)*16 + len(hashes))
+    out.write(struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 6 if paged else 2,
+                          pages, 64, leaves, start, length, count, len(hashes)//16, 0))
+    if not paged:
+        for i in range(0, len(entries), PAGE):
+            n = min(PAGE, len(entries)-i)
+            out.write(struct.pack("<IIII", entries[i][0], i*16, n*16, n))
+        for key, run, ref, _ in entries:
+            out.write(struct.pack("<IIQ", key, run, ref))
+        out.write(hashes)
+        return
+
+    # Each leaf carries the global blob index and content key, including
+    # references to payloads first encountered in a different leaf.
+    def leaf(rows):
+        buf = bytearray()
+        for key, run, ref, index in rows:
+            digest = hashes[index*16:index*16+16] if index is not None else bytes(16)
+            buf.extend(struct.pack("<IIQI16s", key, run, ref, index or 0, digest))
+        return buf
+
     for i in range(0, len(entries), PAGE):
-        count = min(PAGE, len(entries)-i)
-        root.extend(struct.pack("<IIII", entries[i][0], i*16, count*16, count))
-    leaves = 64 + len(root)
-    # Flag bit 1 (mask 2): SHA-256/128 keys for the offline store, indexed
-    # by first occurrence, once per distinct blob. Keep offsets data-relative.
-    hashes = b"".join(hashlib.sha256(blob).digest()[:16] for blob in offsets)
-    header = struct.pack("<8sBBHBBHQQQQIIQ", b"DEMPACK1", lo, hi, 256, 2, 2, len(root)//16,
-                         64, leaves, leaves+len(leaf)+len(hashes), len(data), len(blobs), len(offsets), 0)
-    return header + root + leaf + hashes + data
+        rows = entries[i:i+PAGE]
+        buf = leaf(rows)
+        end = rows[-1][0] + rows[-1][1]
+        out.write(struct.pack("<IIII16s", rows[0][0], end, i*36, len(buf),
+                              hashlib.sha256(buf).digest()[:16]))
+    for i in range(0, len(entries), PAGE):
+        out.write(leaf(entries[i:i+PAGE]))
+
+
+def write_archive(out, blobs, lo, hi, *, scratch=None):
+    """Assemble DEMPACK1 in Hilbert order from a single pass over arbitrary input."""
+    with tempfile.TemporaryFile(dir=scratch) as data:
+        index = stage_tiles(data, blobs)
+        entries, offsets = [], {}
+        hashes = bytearray()
+        length = 0
+        for key in sorted(index):
+            ref = index[key]
+            ordinal = None
+            if isinstance(ref, tuple):
+                pos, size, digest = ref
+                # First occurrence in sorted order determines both the
+                # payload offset and the position in the store key table.
+                if pos not in offsets:
+                    offsets[pos] = (length | size << 44, len(offsets))
+                    hashes.extend(digest)
+                    length += size
+                ref, ordinal = offsets[pos]
+            if entries and entries[-1][0]+entries[-1][1] == key and entries[-1][2] == ref:
+                entries[-1][1] += 1
+            else:
+                entries.append([key, 1, ref, ordinal])
+        write_directory(out, lo, hi, len(index), entries, hashes, length)
+        for pos, (ref, _) in offsets.items():
+            data.seek(pos)
+            size = ref >> 44
+            blob = data.read(size)
+            if len(blob) != size:
+                raise OSError("truncated staged D1 tile")
+            out.write(blob)
+
+
+def archive(blobs, lo, hi):
+    """Convenience wrapper for small in-memory packs."""
+    out = io.BytesIO()
+    write_archive(out, blobs, lo, hi)
+    return out.getvalue()
 
 
 def gradient_squared(grid):
@@ -421,12 +497,24 @@ def build_region(args, encoder):
         records = shards.resume(args.shard_dir, key, bounds, encode)
     else:
         records = encode(bounds)
-    blobs = []
     counts = Counter()
-    for key, blob, steps in records:
-        blobs.append((key, blob))
-        counts.update(steps.flat)
-    return blobs, counts
+    count = split = 0
+
+    def blobs():
+        nonlocal count, split
+        for key, blob, steps in records:
+            count += 1
+            split += blob[1] == 0x44
+            counts.update(steps.flat)
+            yield key, blob
+
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
+        tmp = Path(scratch) / args.out.name
+        with tmp.open("wb") as out:
+            write_archive(out, blobs(), args.min_zoom, args.max_zoom, scratch=scratch)
+            size = out.tell()
+        tmp.replace(args.out)
+    return count, size, counts, split
 
 
 def main():
@@ -449,18 +537,12 @@ def main():
     if args.hybrid_policy and args.step not in HYBRIDS:
         parser.error("--hybrid-policy requires --step hybrid or hybrid2")
     args.hybrid_policy = args.hybrid_policy or "balanced"
-    lo, hi = args.min_zoom, args.max_zoom
-    blobs, counts = build_region(args, encoder)
-    pack = archive(blobs, lo, hi)
-    with tempfile.TemporaryDirectory(dir=args.out.parent) as scratch:
-        tmp = Path(scratch) / args.out.name
-        tmp.write_bytes(pack)
-        tmp.replace(args.out)
-    print(f"{args.out}: {len(blobs)} tiles, {len(pack):,} bytes")
-    label = "Block steps:" if sum(counts.values()) > len(blobs) else "Tile steps:"
+    count, size, counts, split = build_region(args, encoder)
+    print(f"{args.out}: {count} tiles, {size:,} bytes")
+    label = "Block steps:" if sum(counts.values()) > count else "Tile steps:"
     print(label, ", ".join(f"{n} × {s:g} m" for s, n in sorted(counts.items())))
     if args.step in HYBRIDS or args.step == "rough":
-        print("Split tiles:", sum(blob[1] == 0x44 for _, blob in blobs))
+        print("Split tiles:", split)
 
 
 if __name__ == "__main__":

@@ -173,8 +173,8 @@ type layer = {
   slot : int WebGL.uniformLocation Js.t;
   capacity : int;
   lru : int Lru.t;
-  states : status array;
-  wanted : bool array;
+  states : status Int_tbl.t;
+  wanted : unit Int_tbl.t;
   lookup : int Int_tbl.t array;
   mutable pending : int;
   mutable visible : Dem_source.tile list;
@@ -263,8 +263,8 @@ let make_layer (gl : Gl.ctx) source capacity =
     slot = uniform "u_slot";
     capacity;
     lookup;
-    states = Array.make count Missing;
-    wanted = Array.make count false;
+    states = Int_tbl.create capacity;
+    wanted = Int_tbl.create capacity;
     lru = Lru.create ();
     pending = 0;
     visible = [];
@@ -276,6 +276,11 @@ let make_layer (gl : Gl.ctx) source capacity =
     mask_rows = 0;
     mask_buf = new%js Typed_array.float32Array 0;
   }
+
+let status l i =
+  match Int_tbl.find_opt l.states i with None -> Missing | Some s -> s
+
+let wanted l i = Int_tbl.mem l.wanted i
 
 let create gl ~labels ~store ~url ~capacity ~on_change =
   let directory, resolve, _ = Promise.with_resolvers () in
@@ -303,7 +308,8 @@ let create gl ~labels ~store ~url ~capacity ~on_change =
     match t.state with
     | Loaded l ->
         l.pending <- l.pending - 1;
-        l.states.(index) <- (if l.wanted.(index) then result else Missing);
+        if wanted l index then Int_tbl.replace l.states index result
+        else Int_tbl.remove l.states index;
         on_change ()
     | _ -> ()
   in
@@ -331,38 +337,74 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
 
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
-let visible l frame (cam : Camera.t) =
+let visible l frame (cam : Camera.t) ~on_change =
   let lo, hi = Dem_source.levels l.source in
   let rec select z =
-    if z < lo then []
+    if z < lo then ([], true)
     else
       let _, _, (left, right), (top, bottom) = geometry frame cam z in
       let level = l.lookup.(z) in
-      let found = ref [] in
-      let add x y index = found := { Dem_source.z; x; y; index } :: !found in
-      (* Probe only the viewport, unless it spans more cells than the
-         entire level (e.g. zoomed far out of a small regional pack). *)
-      if
-        float (right - left) *. float (bottom - top)
-        >. float (Int_tbl.length level)
-      then
-        Int_tbl.iter
-          (fun k i ->
-            let x = k land 32767 and y = k lsr 15 in
-            if left <= x && x < right && top <= y && y < bottom then add x y i)
-          level
+      if Dem_source.paged l.source then (
+        (* Bound directory queries even far below the lowest stored zoom.
+           Keep the last viewport per level for resident ancestor fallback. *)
+        let cells = float (right - left) *. float (bottom - top) in
+        if left >= right || top >= bottom then ([], true)
+          (* Flat and duplicate cells cost no extra slots. Bound work for a
+           far zoom-out independently of the number of GPU slots. *)
+        else if cells >. 1024. then select (z - 1)
+        else
+          match
+            Dem_source.window l.source z left top right bottom ~on_change
+          with
+          | Some (_, count) when count > l.capacity -> select (z - 1)
+          | Some (tiles, _) ->
+              if tiles != l.visible then (
+                l.cached <- None;
+                Int_tbl.clear level;
+                List.iter
+                  (fun (v : Dem_source.tile) ->
+                    Int_tbl.replace level (key v.x v.y) v.index)
+                  tiles);
+              (tiles, true)
+          | None ->
+              let pending = ref [] in
+              for y = top to bottom - 1 do
+                for x = left to right - 1 do
+                  let index =
+                    Option.value ~default:(-1)
+                      (Int_tbl.find_opt level (key x y))
+                  in
+                  pending := { Dem_source.z; x; y; index } :: !pending
+                done
+              done;
+              (!pending, false))
       else
-        for y = top to bottom - 1 do
-          for x = left to right - 1 do
-            Option.iter (add x y) (Int_tbl.find_opt level (key x y))
-          done
-        done;
-      let tiles = !found in
-      let distinct =
-        List.map (fun (t : Dem_source.tile) -> t.index) tiles
-        |> List.sort_uniq compare
-      in
-      if List.length distinct <= l.capacity then tiles else select (z - 1)
+        let found = ref [] in
+        let add x y index = found := { Dem_source.z; x; y; index } :: !found in
+        (* Probe only the viewport, unless it spans more cells than the
+         entire level (e.g. zoomed far out of a small regional pack). *)
+        if
+          float (right - left) *. float (bottom - top)
+          >. float (Int_tbl.length level)
+        then
+          Int_tbl.iter
+            (fun k i ->
+              let x = k land 32767 and y = k lsr 15 in
+              if left <= x && x < right && top <= y && y < bottom then add x y i)
+            level
+        else
+          for y = top to bottom - 1 do
+            for x = left to right - 1 do
+              Option.iter (add x y) (Int_tbl.find_opt level (key x y))
+            done
+          done;
+        let tiles = !found in
+        let distinct =
+          List.map (fun (t : Dem_source.tile) -> t.index) tiles
+          |> List.sort_uniq compare
+        in
+        if List.length distinct <= l.capacity then (tiles, true)
+        else select (z - 1)
   in
   select (max lo (min hi (int_of_float cam.zoom)))
 
@@ -370,14 +412,12 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
   let slot =
     if Lru.length l.lru < l.capacity then Lru.length l.lru
     else
-      match
-        Lru.victims l.lru ~limit:(l.capacity - 1) ~keep:(fun i -> l.wanted.(i))
-      with
+      match Lru.victims l.lru ~limit:(l.capacity - 1) ~keep:(wanted l) with
       | i :: _ -> (
-          match l.states.(i) with
+          match status l i with
           | Resident r ->
               Lru.remove l.lru i;
-              l.states.(i) <- Missing;
+              Int_tbl.remove l.states i;
               l.evictions <- l.evictions + 1;
               r.slot
           | _ -> assert false)
@@ -393,8 +433,8 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
     ushort d.samples;
   l.cached <- None;
   Lru.add l.lru d.index ~bytes:1;
-  l.states.(d.index) <-
-    Resident { slot; base = d.base; step = d.step; anchors = d.labels }
+  Int_tbl.replace l.states d.index
+    (Resident { slot; base = d.base; step = d.step; anchors = d.labels })
 
 (* A frame first protects its entire target set, then uploads, then resolves
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
@@ -403,43 +443,44 @@ let update t frame cam =
   | Loading | Empty -> ()
   | Loaded l ->
       let previous = l.visible in
-      l.visible <- visible l frame cam;
-      List.iter
-        (fun (v : Dem_source.tile) -> l.wanted.(v.index) <- false)
-        previous;
-      List.iter
-        (fun (v : Dem_source.tile) -> l.wanted.(v.index) <- true)
-        l.visible;
+      let tiles, ready = visible l frame cam ~on_change:t.on_change in
+      l.visible <- tiles;
+      Int_tbl.clear l.wanted;
       List.iter
         (fun (v : Dem_source.tile) ->
-          if not l.wanted.(v.index) then
-            match l.states.(v.index) with
-            | Queued _ | Failed -> l.states.(v.index) <- Missing
+          if v.index >= 0 then Int_tbl.replace l.wanted v.index ())
+        tiles;
+      List.iter
+        (fun (v : Dem_source.tile) ->
+          if not (wanted l v.index) then
+            match status l v.index with
+            | Queued _ | Failed -> Int_tbl.remove l.states v.index
             | _ -> ())
         previous;
       let budget = ref 4 and missing = ref [] in
-      t.settled <- true;
-      List.iter
-        (fun (v : Dem_source.tile) ->
-          let i = v.index in
-          match l.states.(i) with
-          | Queued d when !budget > 0 ->
-              decr budget;
-              upload t.gl l d
-          | Queued _ ->
-              t.settled <- false;
-              t.on_change ()
-          | Pending -> t.settled <- false
-          | Missing ->
-              t.settled <- false;
-              if l.pending < 12 then (
-                l.states.(i) <- Pending;
-                l.pending <- l.pending + 1;
-                missing := i :: !missing)
-          | Resident _ | Failed -> ())
-        l.visible;
+      t.settled <- ready;
+      if ready then
+        List.iter
+          (fun (v : Dem_source.tile) ->
+            let i = v.index in
+            match status l i with
+            | Queued d when !budget > 0 ->
+                decr budget;
+                upload t.gl l d
+            | Queued _ ->
+                t.settled <- false;
+                t.on_change ()
+            | Pending -> t.settled <- false
+            | Missing ->
+                t.settled <- false;
+                if l.pending < 12 then (
+                  Int_tbl.replace l.states i Pending;
+                  l.pending <- l.pending + 1;
+                  missing := i :: !missing)
+            | Resident _ | Failed -> ())
+          l.visible;
       if not (List.is_empty !missing) then
-        Dem_source.request l.source ~wanted:(fun i -> l.wanted.(i)) !missing
+        Dem_source.request l.source ~wanted:(wanted l) !missing
 
 let resolve l (tile : Dem_source.tile) =
   let lo, _ = Dem_source.levels l.source in
@@ -449,7 +490,7 @@ let resolve l (tile : Dem_source.tile) =
       match Int_tbl.find_opt l.lookup.(z) (key x y) with
       | Some i when Lru.mem l.lru i -> (
           Lru.touch l.lru i;
-          match l.states.(i) with
+          match status l i with
           | Resident r -> Some (r, z, x, y)
           | _ -> assert false)
       | _ -> find (z - 1) (x lsr 1) (y lsr 1)
@@ -482,7 +523,7 @@ let contours t (frame : Map_pack.frame) (cam : Camera.t) =
       let labels = ref [] in
       List.iter
         (fun (v : Dem_source.tile) ->
-          match l.states.(v.index) with
+          match status l v.index with
           | Resident r ->
               let x0 = (float v.x *. size) -. (world /. 2.) -. frame.origin_x
               and y0 = (world /. 2.) -. (float v.y *. size) -. frame.origin_y in
@@ -681,10 +722,15 @@ let stats t ~labels =
           if List.is_empty l.visible then 0 else l.fallbacks )
     | _ -> (0, 0, 0, 0)
   in
+  let pages, requests =
+    match t.state with Loaded l -> Dem_source.stats l.source | _ -> (0, 0)
+  in
   let n i = Js.Unsafe.inject (Js.number_of_float (float i)) in
   Js.Unsafe.obj
     [|
       ("resident", n resident);
+      ("directoryPages", n pages);
+      ("pageRequests", n requests);
       ("labels", n labels);
       ("gaps", n (match t.state with Loaded l -> List.length l.gaps | _ -> 0));
       ("evictions", n evictions);

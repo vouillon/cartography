@@ -64,22 +64,34 @@ def write_shard(path, records):
         tmp.replace(path)
 
 
-def read_shard(path):
-    data = path.read_bytes()
+def valid_shard(path):
+    """Validate before sending any records to the archive writer."""
     digest = hashlib.sha256(path.name.encode())
-    digest.update(memoryview(data)[:-32])
-    if len(data) < 32 or digest.digest() != data[-32:]:
-        return None
-    records = []
-    pos = 0
-    while pos < len(data)-32:
-        key, size, n = RECORD.unpack_from(data, pos)
-        pos += RECORD.size
-        steps = np.frombuffer(data, "<f4", n, pos)
-        pos += 4*n
-        records.append((key, data[pos:pos+size], steps))
-        pos += size
-    return records
+    with path.open("rb") as f:
+        remaining = path.stat().st_size - digest.digest_size
+        if remaining <= 0:
+            return False
+        while remaining:
+            block = f.read(min(remaining, 1024*1024))
+            if not block:
+                return False
+            digest.update(block)
+            remaining -= len(block)
+        return digest.digest() == f.read(digest.digest_size)
+
+
+def read_shard(path):
+    with path.open("rb") as f:
+        end = path.stat().st_size - hashlib.sha256().digest_size
+        while f.tell() < end:
+            key, size, n = RECORD.unpack(f.read(RECORD.size))
+            if n not in (1, 16) or not 20 <= size < 1 << 19 or f.tell()+4*n+size > end:
+                raise ValueError(f"invalid shard record in {path}")
+            steps = np.frombuffer(f.read(4*n), "<f4", n)
+            blob = f.read(size)
+            if len(blob) != size:
+                raise ValueError(f"truncated shard record in {path}")
+            yield key, blob, steps
 
 
 def resume(directory, key, bounds, encode):
@@ -87,12 +99,11 @@ def resume(directory, key, bounds, encode):
     for part in partitions(bounds):
         name = hashlib.sha256(key + json.dumps(part).encode()).hexdigest()
         path = directory / (name + ".shard")
-        records = read_shard(path) if path.exists() else None
-        if records is None:
-            records = list(encode(part))
-            write_shard(path, records)
+        if not path.exists() or not valid_shard(path):
+            write_shard(path, encode(part))
             action = "Saved"
         else:
             action = "Reused"
-        print(f"{action} shard {part[min(part)]} ({len(records)} tiles)", flush=True)
-        yield from records
+        count = sum((r-l)*(b-t) for l, t, r, b in part.values())
+        print(f"{action} shard {part[min(part)]} ({count} tiles)", flush=True)
+        yield from read_shard(path)

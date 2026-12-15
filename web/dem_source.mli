@@ -28,6 +28,21 @@ val open_pack :
 val tiles : t -> tile array
 val levels : t -> int * int
 val count : t -> int
+val paged : t -> bool
+val stats : t -> int * int
+
+val window :
+  t ->
+  int ->
+  int ->
+  int ->
+  int ->
+  int ->
+  on_change:(unit -> unit) ->
+  (tile list * int) option
+(** [window t z left top right bottom] returns the non-flat tiles and number of
+    distinct blobs in a half-open rectangle, or [None] while loading. Call
+    [request] on indices from the selected window. *)
 
 val request : t -> wanted:(int -> bool) -> int list -> unit
 (** One completion per requested blob. Obsolete replies are dropped before
@@ -37,7 +52,8 @@ val region :
   t ->
   Map_format.Map_pack.frame ->
   Map_format.Map_chunk.box ->
-  string * (string * float * int) list
-(** The URL and distinct (store key, offset, length) triples for all zoom levels
-    intersecting a map-relative region. A whole-file download is already held as
-    the manifest and has no separate blobs to pin. *)
+  (string * (string * float * int) list * (string * float * int) list) Promise.t
+(** The URL and distinct (store key, offset, length) triples for payloads and
+    pages at all zoom levels intersecting a map-relative region. A whole-file
+    download is already held as the manifest and has no separate blobs to pin.
+*)

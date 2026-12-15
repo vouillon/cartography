@@ -1,5 +1,5 @@
 // With the Liechtenstein example in web/README.md, from the repository root:
-// node web/test/relief.mjs _build-web/default/web [data/another.dempack]
+// node web/test/relief.mjs _build-web/default/web [data/another.dempack [data/reference.dempack]]
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -8,13 +8,14 @@ import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Cdp, evaluate, openPage, sleep, start, stop} from './cdp.mjs';
-import {directory} from '../dem_worker.js';
+import {directory, pagedRoot, pager} from '../dem_worker.js';
 
 const port = process.env.PORT || '8953';
 const site = process.argv[2];
 const file = process.argv[3] || 'data/liechtenstein.dempack';
 const bytes = Uint8Array.from(readFileSync(join(site, file)));
 const {tiles, blobs} = directory(bytes.buffer);
+const root = bytes[13] === 6 ? pagedRoot(bytes.buffer) : null;
 const work = mkdtempSync(join(tmpdir(), 'osm-ng-dem-'));
 const log = join(work, 'http.log');
 const server = spawn('python3', ['web/serve.py', site, '--port', port, '--log', log], {stdio: 'inherit'});
@@ -62,7 +63,7 @@ try {
       assert.equal(stats.visible, 2);
       assert.equal(stats.resident, 2);
       const initial = requests();
-      if (bytes[13] === 2) {
+      if (bytes[13] & 2) {
         const first = tiles.filter(t => t.z === 12 && (t.x === 2156 || t.x === 2157) && t.y === 1438);
         const ranges = initial.map(line => {
           const [, , range, status, sent] = line.split(' ');
@@ -76,7 +77,16 @@ try {
         for (const {offset, len} of expected)
           assert(payload.some(([start,end]) => start <= offset && end >= offset + len));
         const total = ranges.reduce((sum,[a,b]) => sum + b - a, 0);
-        assert.equal(total, 64 + prefix + expected.reduce((sum,b) => sum + b.len, 0));
+        let metadata = prefix;
+        if (root) {
+          const get = pager(root, async p => bytes.buffer.slice(p.offset, p.offset + p.len));
+          const {pages} = await get([{z:12, left:2156, right:2158, top:1438, bottom:1439}]);
+          assert.equal(stats.pageRequests, pages.length);
+          assert.equal(stats.directoryPages, pages.length);
+          metadata = root.pages[0].offset + pages.reduce((sum,p) => sum + p.len, 0);
+          assert(metadata < prefix);
+        }
+        assert.equal(total, 64 + metadata + expected.reduce((sum,b) => sum + b.len, 0));
         console.log('Initial DEM bytes:', total, 'of', bytes.length, 'in', initial.length, 'ranges');
       }
       const move = async (lon, lat) => {
@@ -92,15 +102,17 @@ try {
       await move(9.568, 47.119);
       assert.equal(await pixels(), hash);
       assert.equal(requests().length, before, 'evicted tiles should come from OPFS');
-      if (bytes[13] === 2) {
+      if (bytes[13] & 2) {
         const plan = await ev('__map.regionPlan()');
         // Two z12 blobs and their z11 and z10 parents.
         assert.equal(plan.demChunks, 4);
+        if (root) assert(plan.demPages > 0 && plan.demPages < root.pages.length);
         const result = await ev('__map.downloadRegion("Steg")');
         assert(result.ok, result.error);
         await ev('__map.storeCap(0); __map.storeIdle()');
         const stored = await ev('__map.store(true)');
         const keys = new Set(stored.keys);
+        if (root) assert.equal(root.pages.filter(p => keys.has(p.key)).length, plan.demPages);
         assert.equal(blobs.filter(b => keys.has(b.key)).length, 4);
         assert.equal((await ev('__map.regionPlan()')).missingBytes, 0);
         console.log('Region kept all four DEM blobs under a zero cache budget.');
@@ -122,6 +134,9 @@ try {
   assert.notEqual(terrain, await frame('', true));
   assert.notEqual(terrain, await frame(query + '&contourlabels=0', true));
   assert.equal(terrain, await frame('&dem=' + file + '&store=0', true));
+  if (process.argv[4])
+    assert.equal(terrain, await frame('&dem=' + process.argv[4] + '&store=0', true),
+                 'directory layout changed the rendered pixels');
   // Label atlas placement can change rounding by one channel value after
   // a zoom, even on a vector-only map. Isolate terrain for this comparison.
   const noLabels = '&dem=' + file + '&store=0&labels=0';

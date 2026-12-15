@@ -1,6 +1,7 @@
 """Small synthetic checks, no external DEM or compiled binaries needed."""
 import argparse
 import hashlib
+import io
 from pathlib import Path
 import struct
 import tempfile
@@ -11,8 +12,9 @@ import numpy as np
 from osgeo import gdal
 
 import shards
-from build import (WORLD, archive, common_edges, gradient_squared, hybrid_steps,
-                   plan_steps, planned_tiles, region_bounds, tile_id, tiles, vertical_step)
+from build import (WORLD, archive, build_region, common_edges, gradient_squared, hybrid_steps,
+                   plan_steps, planned_tiles, region_bounds, tile_id, tiles, vertical_step,
+                   write_archive)
 from compare import contour_bands, lowland_steps, shape, spline
 
 
@@ -321,6 +323,77 @@ class Builder(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<IIII", pack, 96), (1024, 8192, 16, 1))
         self.assertEqual(pack[120:128], pack[120+8192:128+8192])
         self.assertEqual(pack[112+513*16+16:], blob)
+
+    def test_paged_directory(self):
+        a = bytes([0xd1, 0x40]) + bytes(18)
+        b = a[:-1] + b"b"
+        flat = struct.pack("<BB6xf8x", 0xd1, 0x41, -5.0)
+        records = [(i, (a, b)[i % 2]) for i in range(16384)]
+        self.assertEqual(archive(records, 0, 7)[13], 2)
+        records[255] = (255, flat)
+        # Last two entries are the same payload. Keep them disjoint to
+        # exercise a final one-record leaf referencing a previous blob.
+        records.append((16386, b))
+        pack = archive(reversed(records), 0, 7)
+        self.assertEqual(struct.unpack_from("<BH", pack, 13), (6, 65))
+        self.assertEqual(struct.unpack_from("<II", pack, 48), (16385, 2))
+        leaves, start = struct.unpack_from("<QQ", pack, 24)
+        self.assertEqual(leaves, 64+65*32)
+        self.assertEqual(start, leaves+16385*36)
+        self.assertEqual(pack[start:], a+b)
+        for i in range(65):
+            first, stop, offset, length, digest = struct.unpack_from("<IIII16s", pack, 64+i*32)
+            rows = records[i*256:i*256+256]
+            self.assertEqual((first, stop), (rows[0][0], rows[-1][0]+1))
+            self.assertEqual((offset, length), (i*256*36, len(rows)*36))
+            page = pack[leaves+offset:leaves+offset+length]
+            self.assertEqual(digest, hashlib.sha256(page).digest()[:16])
+            for (key, blob), row in zip(rows, struct.iter_unpack("<IIQI16s", page), strict=True):
+                if blob == flat:
+                    ref = (1 << 63) | int.from_bytes(flat[8:12], "little")
+                    self.assertEqual(row, (key, 1, ref, 0, bytes(16)))
+                else:
+                    index = int(blob == b)
+                    ref = (len(blob) << 44) + index*len(a)
+                    self.assertEqual(row, (key, 1, ref, index, hashlib.sha256(blob).digest()[:16]))
+
+    def test_stream_order_and_deduplication(self):
+        a = bytes([0xd1, 0x40]) + bytes(100)
+        b = a[:-1] + b"b"
+        c = a[:-1] + b"c"
+        # Arrival order C, B, A differs from first occurrence in Hilbert order.
+        records = [(6, c), (4, b), (1, a), (5, a), (3, b), (2, a)]
+        out = io.BytesIO()
+        write_archive(out, iter(records), 1, 2)
+        pack = out.getvalue()
+        self.assertEqual(struct.unpack_from("<II", pack, 48), (6, 3))
+        self.assertEqual(struct.unpack_from("<IIII", pack, 64), (1, 0, 64, 4))
+        ref = len(a) << 44
+        self.assertEqual(list(struct.iter_unpack("<IIQ", pack[80:144])),
+                         [(1, 2, ref), (3, 2, ref+len(a)), (5, 1, ref), (6, 1, ref+2*len(a))])
+        self.assertEqual(pack[144:192], b"".join(hashlib.sha256(v).digest()[:16] for v in (a, b, c)))
+        self.assertEqual(pack[192:], a+b+c)
+        # Even equal store keys cannot merge distinct bytes.
+        with patch("build.hashlib.sha256") as digest:
+            digest.return_value.digest.return_value = bytes(32)
+            self.assertEqual(archive(records, 1, 2)[192:], a+b+c)
+        with self.assertRaisesRegex(ValueError, "duplicate DEM tile"):
+            archive([(1, a), (1, b)], 1, 1)
+
+    def test_stream_failure_preserves_output(self):
+        def partial(*args):
+            yield (1, 0, 0), bytes([0xd1, 0x40]) + bytes(32), np.array([[0.25]])
+            raise InterruptedError()
+
+        with tempfile.TemporaryDirectory() as tmp, patch("build.encoded_tiles", partial):
+            out = Path(tmp) / "region.dempack"
+            out.write_bytes(b"previous")
+            args = argparse.Namespace(out=out, bbox=(-1, -1, 1, 1), min_zoom=1, max_zoom=1,
+                                      jobs=1, shard_dir=None, step=0.25)
+            with self.assertRaises(InterruptedError):
+                build_region(args, None)
+            self.assertEqual(out.read_bytes(), b"previous")
+            self.assertEqual(list(out.parent.iterdir()), [out])
 
     def test_directory(self):
         self.assertEqual([tile_id(1, x, y) for x, y in [(0,0), (0,1), (1,1), (1,0)]],
